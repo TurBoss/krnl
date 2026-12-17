@@ -532,6 +532,7 @@ void           glBlendFunciARB(GLuint buf, GLenum src, GLenum dst);
 void           glBlendFuncSeparateiARB(GLuint buf, GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha);
 // GL_EXT_provoking_vertex, GL_ARB_provoking_vertex
 void           glProvokingVertexEXT(GLenum mode);
+void           glClipControl(GLenum origin, GLenum depth); // GL_ARB_clip_control
 void           glClampColor(GLenum target, GLenum clamp);
 void           glDisable(GLenum cap);
 GLboolean      glIsEnabled(GLenum cap);
@@ -2149,6 +2150,10 @@ void   glStencilMaskSeparate(GLenum face, GLuint mask);
 #define GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION 0x8E4Cu
 #define GL_FIRST_VERTEX_CONVENTION              0x8E4Du
 #define GL_LAST_VERTEX_CONVENTION               0x8E4Eu
+#define GL_CLIP_ORIGIN                          0x935Cu
+#define GL_CLIP_DEPTH_MODE                      0x935Du
+#define GL_NEGATIVE_ONE_TO_ONE                  0x935Eu
+#define GL_ZERO_TO_ONE                          0x935Fu
 #define GL_PROVOKING_VERTEX                     0x8E4Fu
 #define GL_BLEND_EQUATION                       0x8009u
 #define GL_QUERY_COUNTER_BITS                   0x8864u

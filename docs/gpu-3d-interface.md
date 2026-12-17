@@ -34,6 +34,7 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_viewport_array, ARB_fragment_layer_viewport | `kPipeFeat2MultiViewport`, geometry shaders |
 | AMD_vertex_shader_layer | `kPipeFeat2VertexLayer`, geometry shaders; AMD_vertex_shader_viewport_index also `kPipeFeat2MultiViewport` |
 | ARB_cull_distance | `kPipeFeat2CullDistance`, integers in shaders |
+| ARB_clip_control | nothing: every backend has `kPipeRsClipHalfZ`, the origin turns the viewport and the front face in libGL |
 | ARB_stencil_texturing | `kFmtCapTexture` of `kS8Uint`, integers in shaders |
 | ARB_framebuffer_no_attachments | `kPipeFeat2EmptySamples` |
 | ARB_texture_compression_bptc | `kPipeFeat2TexBptc`, two- and three-dimensional images |

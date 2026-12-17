@@ -58,6 +58,7 @@ constexpr Ext kExts[] = {
     {"GL_ARB_buffer_storage", kGlsl},
     {"GL_ARB_clear_buffer_object", kGlsl},
     {"GL_ARB_clear_texture", kImgRaw},
+    {"GL_ARB_clip_control", kGlsl},
     {"GL_ARB_color_buffer_float", kColorFloat},
     {"GL_ARB_compatibility", kCompat},
     {"GL_ARB_conservative_depth", kInteger},

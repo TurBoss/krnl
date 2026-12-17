@@ -1994,6 +1994,7 @@ void glPushAttrib(GLbitfield mask) {
     s.fog_en = g.fog_en; s.stencil_test = g.stencil_test;
     s.poly_offset_fill = g.poly_offset_fill; s.poly_offset_line = g.poly_offset_line;
     s.poly_offset_point = g.poly_offset_point; s.clip_plane_mask = g.clip_plane_mask;
+    s.clip_upper = g.clip_upper, s.clip_zero = g.clip_zero;
     for (size_t i = 0; i < kMaxGlLights; ++i) s.lights[i] = g.lights[i];
     s.misc_caps = g.misc_caps, s.point = g, s.pixel = g, s.read_buffer = g.read_buffer;
     if (mask & GL_PIXEL_MODE_BIT)
@@ -2116,6 +2117,7 @@ void glPopAttrib() {
     if (m & GL_TRANSFORM_BIT) {
         g.mat_mode = s.mat_mode;
         g.normalize_en = s.normalize_en; g.rescale_norm_en = s.rescale_norm_en; g.clip_plane_mask = s.clip_plane_mask;
+        g.clip_upper = s.clip_upper, g.clip_zero = s.clip_zero;
         __builtin_memcpy(g.clip_planes, s.clip_planes, sizeof(g.clip_planes));
         caps(GL_DEPTH_CLAMP);
     }
@@ -2374,6 +2376,8 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_SAMPLE_COVERAGE_INVERT:        return p[0] = g.sample_cov_inv ? 1.0f : 0.0f, 1;
     case GL_POLYGON_MODE:
         return p[0] = static_cast<float>(g.poly_mode_front), p[1] = static_cast<float>(g.poly_mode_back), 2;
+    case GL_CLIP_ORIGIN:                   return p[0] = static_cast<float>(g.clip_upper ? GL_UPPER_LEFT : GL_LOWER_LEFT), g.glsl ? 1 : 0;
+    case GL_CLIP_DEPTH_MODE:               return p[0] = static_cast<float>(g.clip_zero ? GL_ZERO_TO_ONE : GL_NEGATIVE_ONE_TO_ONE), g.glsl ? 1 : 0;
     case GL_PROVOKING_VERTEX:              return p[0] = static_cast<float>(g.provoking), 1;
     case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION: return p[0] = 0.0f, !(g.core && gl33()); // not in core profiles since 3.3
     case GL_INDEX_BITS:                    return p[0] = 0.0f, 1;
@@ -3313,14 +3317,13 @@ void glRasterPos4f(GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
         cw = m.m[3] * x + m.m[7] * y + m.m[11] * z + m.m[15] * w;
     }
     g.raster_valid = !rv.user_clipped && cw > 0.0f && cx >= -cw && cx <= cw && cy >= -cw && cy <= cw &&
-                     ((cz >= -cw && cz <= cw) || misc_cap_on<GL_DEPTH_CLAMP>());
+                     ((cz >= (g.clip_zero ? 0.0f : -cw) && cz <= cw) || misc_cap_on<GL_DEPTH_CLAMP>());
     if (!g.raster_valid) return;
     const float iw = 1.0f / cw;
-    const float vy = g.vp_gl_y;
     g.raster_pos[0] = g.vp.x + (cx * iw + 1.0f) * 0.5f * g.vp.width;
-    g.raster_pos[1] = vy + (cy * iw + 1.0f) * 0.5f * g.vp.height;
-    const float zn = cz * iw < -1.0f ? -1.0f : cz * iw > 1.0f ? 1.0f : cz * iw; // beyond the planes with depth clamp
-    g.raster_pos[2] = g.vp.min_depth + (zn + 1.0f) * 0.5f * (g.vp.max_depth - g.vp.min_depth);
+    g.raster_pos[1] = window_y(g, cy * iw);
+    const float zmin = g.clip_zero ? 0.0f : -1.0f;
+    g.raster_pos[2] = window_z(g, cz * iw < zmin ? zmin : cz * iw > 1.0f ? 1.0f : cz * iw); // beyond the planes with depth clamp
     g.raster_pos[3] = cw;
     const bool vclamp = vertex_clamp(g);
     auto lim = [vclamp](float f) { return vclamp ? clamp01(f) : f; };
@@ -7066,6 +7069,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glBindImageTexture),
         GL_PROC(glMemoryBarrier),
         GL_PROC(glDispatchCompute),
+        GL_PROC(glClipControl),
         GL_PROC(glDispatchComputeIndirect),
         GL_PROC(glProgramUniform1f),
         GL_PROC(glProgramUniform1fv),

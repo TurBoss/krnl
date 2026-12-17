@@ -47,10 +47,7 @@ void write_hit_record() {
     ++g.sel_hits;
 }
 
-float window_z(const FbVert& v) {
-    const GlContext& g = ctx();
-    return g.vp.min_depth + (v.clip[2] / v.clip[3] + 1.0f) * 0.5f * (g.vp.max_depth - g.vp.min_depth);
-}
+float vertex_z(const FbVert& v) { return window_z(ctx(), v.clip[2] / v.clip[3]); }
 
 // Window coordinates, clip w, colour and texture coordinates of a vertex for the feedback type
 void feedback_vertex(const float win[4], const float col[4], const float tc[4]) {
@@ -65,11 +62,11 @@ void feedback_vertex(const float win[4], const float col[4], const float tc[4]) 
 }
 
 void emit_vertex(const FbVert& v) {
-    if (selecting()) return hit(window_z(v));
+    if (selecting()) return hit(vertex_z(v));
     const GlContext& g = ctx();
     const float iw = 1.0f / v.clip[3];
     const float win[4] = {g.vp.x + (v.clip[0] * iw + 1.0f) * 0.5f * g.vp.width,
-                          g.vp_gl_y + (v.clip[1] * iw + 1.0f) * 0.5f * g.vp.height, window_z(v), v.clip[3]};
+                          window_y(g, v.clip[1] * iw), vertex_z(v), v.clip[3]};
     feedback_vertex(win, v.col, v.tc);
 }
 
@@ -81,6 +78,7 @@ void token(GLenum t) {
 float plane_dist(const FbVert& v, uint32_t p) {
     if (p < 6u) {
         const float c = v.clip[p >> 1];
+        if (p == 4u && ctx().clip_zero) return c;
         return v.clip[3] + ((p & 1u) ? -c : c);
     }
     const float* e = ctx().clip_planes[p - 6u];

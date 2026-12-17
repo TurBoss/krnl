@@ -562,6 +562,7 @@ struct SavedAttrib {
     bool lighting_en, color_mat_en, normalize_en, rescale_norm_en, fog_en, stencil_test;
     bool poly_offset_fill, poly_offset_line, poly_offset_point;
     uint8_t clip_plane_mask;
+    bool clip_upper, clip_zero;
     GlLight lights[kMaxGlLights]; // enables, and GL_LIGHTING_BIT
     bool tex_en[kMaxTexUnits][kTgtCount];
     uint8_t gen_en[kMaxTexUnits];
@@ -760,6 +761,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     bool      multisample_en, sample_cov_en, sample_cov_inv, z_is_24s8;
     uint64_t  misc_caps; // enables without an implementation of their own, bit per kMiscCaps entry
     bool      front_ccw, color_mask_all;
+    bool      clip_upper, clip_zero; // glClipControl
     GLenum    depth_func, alpha_func, provoking, shade_model, poly_mode, poly_mode_front, poly_mode_back;
     GLenum    color_ctrl, color_mat_mode;
     GLenum    draw_bufs[kMaxDrawBuffers], read_buffer; // window draw buffers
@@ -1086,6 +1088,8 @@ bool cull_distance_ok(); // GL_ARB_cull_distance
 bool no_attach_ok();     // GL_ARB_framebuffer_no_attachments
 bool stencil_tex_ok(); // GL_ARB_stencil_texturing
 uint32_t max_viewports();
+float window_y(const GlContext& g, float ndc); // window coordinates of the first viewport
+float window_z(const GlContext& g, float ndc);
 bool vertex_layer_ok(); // gl_Layer and gl_ViewportIndex in vertex shaders
 GlViewRect view_rect(const GlContext& g, uint32_t i);
 const int32_t* view_scissor(const GlContext& g, uint32_t i);

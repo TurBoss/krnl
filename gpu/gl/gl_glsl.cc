@@ -2001,7 +2001,8 @@ void emit_views(ProgObj& p) {
     for (uint32_t i = 0; i < kMaxViewports; ++i) {
         const GlViewRect r = view_rect(g, i);
         uint32_t* v = w + 2 + i * abi::kPipeViewportWords;
-        v[0] = fbits(r.x), v[1] = fbits(up ? r.y : rows - r.y), v[2] = fbits(r.w), v[3] = fbits(up ? r.h : -r.h);
+        const float edge = g.clip_upper ? r.y + r.h : r.y; // of clip y -1
+        v[0] = fbits(r.x), v[1] = fbits(up ? edge : rows - edge), v[2] = fbits(r.w), v[3] = fbits(up != g.clip_upper ? r.h : -r.h);
         v[4] = fbits(r.n), v[5] = fbits(r.f);
         uint32_t sc[4];
         scissor_storage(view_scissor(g, i), sc);
@@ -2112,14 +2113,15 @@ void emit_raster() {
     const bool upper = coord_upper_left(), up = draw_up(g);
     uint32_t w[13];
     hdr(w, GpuCmdOp::kPipeSetViewport, 7);
-    w[1] = fbits(g.vp.x), w[2] = fbits(up ? g.vp_gl_y : g.vp.y + g.vp.height);
-    w[3] = fbits(g.vp.width), w[4] = fbits(up ? g.vp.height : -g.vp.height);
+    const bool rising = up != g.clip_upper; // clip y and target rows
+    w[1] = fbits(g.vp.x), w[2] = fbits((up ? g.vp_gl_y : g.vp.y) + (rising ? 0.0f : g.vp.height));
+    w[3] = fbits(g.vp.width), w[4] = fbits(rising ? g.vp.height : -g.vp.height);
     w[5] = fbits(g.vp.min_depth), w[6] = fbits(g.vp.max_depth);
     emit(key_of(GpuCmdOp::kPipeSetViewport), w, 7);
 
     hdr(w, GpuCmdOp::kPipeSetRaster, 12);
     const bool prog_size = glsl_active() ? g.prog_point_size : S()->points && point_attenuated(g);
-    w[1] = (g.front_ccw != up ? abi::kPipeRsFrontCcw : 0u) | (prog_size ? abi::kPipeRsProgPointSize : 0u) |
+    w[1] = (g.front_ccw != rising ? abi::kPipeRsFrontCcw : 0u) | (g.clip_zero ? abi::kPipeRsClipHalfZ : 0u) | (prog_size ? abi::kPipeRsProgPointSize : 0u) |
            (g.sprite_lower_left != up ? abi::kPipeRsPointSpriteLowerLeft : 0u) |
            (g.poly_offset_fill ? abi::kPipeRsOffsetFill : 0u) |
            (g.poly_offset_line ? abi::kPipeRsOffsetLine : 0u) |
