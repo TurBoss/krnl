@@ -219,6 +219,7 @@ void chan_lost(Device& d) {
     if (c.lost) return;
     // Queued work is lost: work without a fence takes the next sequence, all fences count as reached
     c.lost = true;
+    d.base.hw_lost = true;
     const uint32_t hung = fence_value(d) + 1;
     if (c.work) ++c.seq, c.work = false;
     const bool named = static_cast<int32_t>(c.seq - hung) >= 0;

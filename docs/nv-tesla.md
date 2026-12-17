@@ -174,7 +174,8 @@ abandoned).
   no depth with a linear target), M2MF copies, pixel SIFC and 2D blits between pitch and block-linear views.
   Checked: the boot self-test, a depth draw through colour and zeta copies with the write-back at flush, a
   colour-only draw into the pitch target, a 2D fill after a depth draw, a refused Z16 draw writing the copies
-  back, and the lost channel dropping the 3D hooks.
+  back, and the lost channel dropping the fixed-function hooks; hw_lost is set and the pipe hooks stay,
+  gpu-srv refuses their work (docs/gpu-3d-interface.md, GPU resets).
 - `tmp/g80-test` (`run_tests.sh g80_test`) covers the code generator: golden encodings, the driver contract
   and differential execution against the IR interpreter on a quad simulator.
 - `tmp/nvdisp-test` covers the Tesla display path (G80 EVO, cold G94 start with EDID, nv50/gt215 PLLs,

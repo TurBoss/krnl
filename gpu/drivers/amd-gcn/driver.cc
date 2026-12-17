@@ -1348,6 +1348,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
     if (fence_ok) {
         d->fence_wptr = d->ring_wptr;
         d->ring_ready = true;
+        d->base.hw_lost = false;
         d->pipeline_inited = false;
         d->gs_rings_dirty = d->tess_rings_dirty = true; // a reset loses the ring registers
         gcn_invalidate_cache(d);
@@ -1405,6 +1406,7 @@ void gcn_ring_disable(GcnDev* d, char where) {
     }
     ++d->reset_count;
     d->ring_ready = false;
+    d->base.hw_lost = true;
     d->base.hw_2d_accel = false;
     d->base.hw_3d_accel = false;
     d->base.hw_warp1    = false;
