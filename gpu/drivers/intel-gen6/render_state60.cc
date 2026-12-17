@@ -2,8 +2,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Field values follow Mesa crocus (crocus_state.c) and isl unless noted. All addresses are in the global GTT, whose entries
-// choose the caching: the memory object control fields stay 0.
+// Sections are those of the Sandy Bridge PRM: V2P1 (3D pipeline), V4P1 (surfaces, samplers, data port). All addresses are in
+// the global GTT, whose entries choose the caching: the memory object control fields stay 0.
 
 #include "render_cmd60.h"
 #include "render_gen.h"
@@ -36,8 +36,7 @@ void flush(Batch& b, PIPE_CONTROL pc, uint64_t addr = 0, bool local = false) {
     if (uint32_t* p = put_cmd(b, pc); p && local) b.reloc_cmd(p + 2);
 }
 
-// Has to come before flushes of the render cache and depth stalls, also those of state commands
-// (crocus_emit_post_sync_nonzero_flush).
+// Has to come before flushes of the render cache and depth stalls, also those of state commands (V2P1 1.7.4, workarounds).
 void before_flush(Batch& b) {
     PIPE_CONTROL stall, write;
     stall.CommandStreamerStallEnable = stall.StallAtPixelScoreboard = true;
@@ -86,7 +85,7 @@ void store_count(Batch& b, uint32_t kind, uint64_t addr) {
     for (uint32_t k = 0; k < 8; k += 4) store_reg(b, (kind == kCountGenerated ? kClInvocations : kSoPrimsWritten) + k, addr + k);
 }
 
-// Elements of pitch bytes (isl_buffer_fill_state)
+// Elements of pitch bytes, one less in three fields (V4P1 2.11.2.1.1)
 void buffer_size(RENDER_SURFACE_STATE& r, uint32_t elements) {
     const uint32_t n = elements - 1;
     r.Width = n & 0x7f, r.Height = n >> 7 & 0x1fff, r.Depth = n >> 20 & 0x7f;
@@ -94,7 +93,7 @@ void buffer_size(RENDER_SURFACE_STATE& r, uint32_t elements) {
 
 } // namespace
 
-// isl_surf_fill_state for the subset the driver uses. The shaders select the channels.
+// V4P1 2.11.2.1.1. The shaders select the channels.
 void snb::fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
     RENDER_SURFACE_STATE r;
     r.SurfaceType = h.type;
@@ -136,7 +135,7 @@ void snb::fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes) {
     r.pack(p);
 }
 
-// The colour in every encoding a texel may have (crocus_upload_border_color)
+// The colour in every encoding a texel may have
 uint32_t snb::border_color(Batch& b, const P::Sampler& s, const HwSurf&) {
     SAMPLER_BORDER_COLOR_STATE bc;
 #define CHANNEL(c, v)                                                                                 \
@@ -385,7 +384,7 @@ template <class T> void put_constants(Batch& b, uint32_t regs, uint32_t data) {
     put_cmd(b, c);
 }
 
-// A typed buffer per output, as many elements as fit completely (crocus emit_sol_surface)
+// A typed buffer per output, as many elements as fit completely (V4P1 3.9.11)
 bool stream_surfaces(Batch& b, const DrawSetup& s, const StageState& st) {
     constexpr uint32_t kFloat[4] = {216, 133, 64, 0}; // R32_FLOAT, R32G32_FLOAT, R32G32B32_FLOAT, R32G32B32A32_FLOAT
     for (uint32_t k = 0; k < s.so.ndecl; ++k) {
