@@ -244,8 +244,8 @@ section 4.7.1, which are those of Vulkan for single precision:
 | log(), log2() | 3 ulp, 2^-21 absolute in [0.5, 2] | 3 ulp | 0.5 ulp | 2^-21 relative (4 to 8 ulp), absolute in [0.5, 2] |
 | pow() | as exp2(y * log2(x)) | 16 ulp | 0.5 ulp | from the two |
 
-So the manual of DG1 promises less than the table for `inversesqrt` and for `log2` outside [0.5, 2]. That is a bound and not
-a measured error. The manuals at hand give no limits for the functions of NVIDIA.
+So the manual of DG1 promises less than the table for `inversesqrt` and for `log2` outside [0.5, 2]. That is a bound:
+a DG1 measured with `glsuite --precision` stays within the table (docs/intel-xe.md). The manuals at hand give no limits for the functions of NVIDIA.
 
 ### Tessellation
 

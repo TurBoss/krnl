@@ -957,29 +957,30 @@ tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
 8. **Engine workarounds:** whether the gen12 indirect-context timestamp WA and the AUX-table invalidation
    (`FLUSH_DW_CCS`, `GEN12_BCS0_AUX_INV`) are needed when CCS is never used.
 
-9. **Precision of `inversesqrt()` and `log2()`**, on which the version of OpenGL depends as well. The PRM promises less than section
-   4.7.1 of GLSL 4.60 asks:
 
-   | Function | GLSL | PRM (volume 9, "math") |
-   |---|---|---|
-   | `inversesqrt()` | 2 ulp | 3 ulp |
-   | `log2()` outside of [0.5, 2] | 3 ulp | relative 2^-21, 4 to 8 ulp |
-   | `log2()` in [0.5, 2] | absolute 2^-21 | the same |
-   | `1.0 / x`; `exp2()` | 2.5 ulp; 3 + 2 * abs(x) | 1 ulp; 3 ulp |
+## Precision of single precision functions
 
-   `glsuite --precision` measures them and the functions built on them. If the card exceeds a limit, these are the corrections
-   (instructions of the compiler, accuracy computed on the host with fused `mad`):
-   - one Newton step for `inversesqrt()`: 5 more instructions and at most 1.0 ulp from a start value 3 ulp off; 10 more with a
-     test that keeps the results for 0 and infinity;
-   - `log2()` from the exponent and a polynomial of the mantissa: 32 more instructions, at most 0.88 ulp outside of [0.5, 2] and
-     0.16 * 2^-21 inside.
-   - The exponent plus LOG of the mantissa does not suffice: its absolute error of 2^-21 is 4 ulp for results between 1 and 2.
-   - RSQRTM returns the same as RSQ with more bits by the PRM; whether it helps here has not been examined.
-10. **Doubles:** nothing of them has run on the card; `GL_ARB_gpu_shader_fp64` of `glsuite` compares them with those of the CPU.
+The version of OpenGL depends on section 4.7.1 of GLSL 4.60. The PRM (volume 9, "math") promises less than it for two functions,
+but the card keeps every limit. Largest errors of `glsuite --precision 64` on a DG1, 2026-12-17:
+
+| Function | GLSL | PRM | Measured |
+|---|---|---|---|
+| `inversesqrt()` | 2 ulp | 3 ulp | 0.97 ulp |
+| `log2()` outside of [0.5, 2] | 3 ulp | relative 2^-21, 4 to 8 ulp | 0.79 ulp |
+| `x / y`; `1.0 / x` | 2.5 ulp | 1 ulp for `1.0 / x` | 2.39 ulp; 0.99 ulp |
+| `exp2()` | 3 + 2 * abs(x) ulp | 3 ulp | 1.69 ulp, where 5 are allowed |
+
+These are samples and no proof. Should another card exceed a limit: a Newton step for `inversesqrt()` takes 5 instructions more,
+10 with a test that keeps the results for 0 and infinity, and `log2()` from the exponent and a polynomial of the mantissa 32 more.
+The exponent plus LOG of the mantissa does not suffice, as its absolute error of 2^-21 is 4 ulp for results between 1 and 2.
 
 ## Hardware status
 
 First run on 2026-12-15: DG1 `8086:4905` in an AMD Zen 2 machine whose firmware assigned neither BAR.
+
+Run of 2026-12-17 (72abe417): `glsuite` 183/183, `vksuite` 4570/4570, `2dsuite` 2203/2203, `vklost` in all modes. New on the card
+were native tiling, HiZ, GPU resets, tessellation, storage buffers and images, Vulkan compute and doubles. `glbench`, clear, 16
+layers and swap at 1920x1080: 2.25 ms, 3.30 ms with `set hiz 0` and `set tile_tex 0`.
 
 - **Working:** pcode, LMEM (4024 MiB), GGTT, HDMI output at 1920x1080, BCS0 and RCS0 self-tests, GL and Vulkan
   through the 3D pipeline without software draws (`gltest` 30/30, `glsuite` 83/83, `2dsuite` 2195/2195, `vksuite` 22/22).
