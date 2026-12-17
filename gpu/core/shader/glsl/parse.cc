@@ -1399,7 +1399,9 @@ bool Parser::parse_quals(Quals& q) {
     for (uint32_t last = 0;; advance()) {
         const Token t = cur();
         const uint16_t interp = is(T::kFlat) ? kSymFlat : is(T::kSmooth) ? kSymSmooth : is(T::kNoPerspective) ? kSymNoPersp : 0;
-        const bool io = (v130() && (is(T::kIn) || is(T::kOut) || is(T::kInout))) || ((is(T::kIn) || is(T::kOut)) && (t.flags & kTokIo) && global());
+        // GL_EXT_gpu_shader4 also takes a global 'out' for fragment shader outputs (Mesa ast_to_hir.cpp)
+        const bool io = (v130() && (is(T::kIn) || is(T::kOut) || is(T::kInout))) || ((is(T::kIn) || is(T::kOut)) && (t.flags & kTokIo) && global()) ||
+                        (fs && ext[kExtGpuShader4] && is(T::kOut) && global());
         const bool storage = io || is(T::kConst) || is(T::kAttribute) || is(T::kUniform) || is(T::kVarying);
         const bool prec = relaxed() && (is(T::kLowp) || is(T::kMediump) || is(T::kHighp));
         const uint32_t rank = is(T::kLayout) ? 0 : is(T::kInvariant) ? 1 : interp || is(T::kCentroid) ? 2 : 3;

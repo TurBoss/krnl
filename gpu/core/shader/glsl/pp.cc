@@ -1272,6 +1272,7 @@ bool Pp::run(Vec<Token>& out) {
         for (uint32_t i = kExtAoA; i <= kExtDrawParams; ++i)
             if (!unsupported(i)) predefine(kExtNames[i], 1);
         if (sh.opt.cube_array) predefine("GL_ARB_texture_cube_map_array", 1);
+        if (!unsupported(kExtGpuShader4)) predefine("GL_EXT_gpu_shader4", 1);
         if (sh.opt.texture_gather) predefine("GL_ARB_texture_gather", 1), predefine("GL_ARB_texture_query_lod", 1);
     }
     while (pos < raw.size()) {
