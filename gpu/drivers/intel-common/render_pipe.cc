@@ -102,8 +102,8 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     if (hw.cube_arrays) c.features |= abi::kPipeFeatTexCubeArray;
     if (kCompute && hw.compute) {
         c.features |= abi::kPipeFeatCompute;
-        // 64 threads of 16 channels; shared memory of a subslice a workgroup gets at most (INTERFACE_DESCRIPTOR_DATA)
-        c.max_cs_threads = c.max_cs_size_x = c.max_cs_size_y = c.max_cs_size_z = eu::kMaxCsThreads * 16;
+        // threads of 16 channels; shared memory of a subslice a workgroup gets at most (INTERFACE_DESCRIPTOR_DATA)
+        c.max_cs_threads = c.max_cs_size_x = c.max_cs_size_y = c.max_cs_size_z = hw.cs_threads * 16;
         c.max_cs_shared = 65536, c.max_cs_storage_bufs = eu::kMaxBufs, c.max_cs_images = eu::kMaxImageUnits;
     }
     c.max_gs_vertices = 256, c.max_gs_vec4s = 256, c.max_gs_inputs = c.max_gs_outputs = eu::kMaxAttrs;
@@ -801,18 +801,22 @@ bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup&
     if (!setup_images(d, st, s, images)) return false;
     for (const S::StorageBuf& sb : ir.sbufs)
         if (!storage_buffer(d, st.sbuf[sb.binding], sb.writes, s.stage.buf[sb.binding])) return false;
+        else s.driver[eu::kCsSizes + sb.binding / 4][sb.binding % 4] = s.stage.buf[sb.binding].bytes / 4;
     if (x.indirect.size) {
         if (!before_gpu_read(d, x.indirect)) return no(d, "indirect buffer sync");
         s.indirect = pool_va(d, x.indirect);
     }
     for (uint32_t k = 0; k < 3; ++k) s.groups[k] = s.driver[0][k] = x.groups[k], s.local_size[k] = ir.local_size[k];
     s.shared_bytes = ir.shared_bytes;
-    VarKey key;
-    key.clamp = clamp_mask(st, P::kStageCs);
-    gather_ones(st, P::kStageCs, any_program(ps(st.cs)), key);
+    const VarKey key = stage_key(d, st, P::kStageCs, st.cs);
     s.cs = !key.plain() || !ir.images.empty() ? variant(d, ps(st.cs), ir, key, {}, &images) : ps(st.cs)->var[0][0];
     if (!s.cs) return no_else(d, "compute program variant");
     return setup_stage(d, st, P::kStageCs, *s.cs, s.stage) && (scratch_grow(d, kScratchCs, s.cs->prog.scratch) || no(d, "scratch space"));
+}
+
+[[maybe_unused]] bool dispatch_supported_hook(FbDev* self, const P::State&, const P::Dispatch& x) {
+    Device& d = dev(self);
+    return !x.indirect.size || hw_caps(d).cs_indirect || no(d, "indirect dispatch");
 }
 
 [[maybe_unused]] bool dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& x) {
@@ -827,7 +831,7 @@ bool setup_dispatch(Device& d, P::State& st, const P::Dispatch& x, ComputeSetup&
     ++d.r3d->serial;
     Batch b;
     bool ok = setup_dispatch(d, st, x, *s);
-    ok = ok && ((emit_compute(d, b, *s) && render_submit(d, b)) || no(d, "dispatch batch"));
+    ok = ok && ((emit_compute(d, b, *s) && render_submit(d, b)) || no_else(d, "dispatch batch"));
     gpu::destroy(s);
     if (!ok) return false;
     for (const S::StorageBuf& sb : st.cs_ir->sbufs)
@@ -1070,7 +1074,7 @@ void render_hook(Device& d) {
     b.pipe_shader_destroy = shader_destroy_hook;
     b.pipe_draw = draw_hook;
     if constexpr (kCompute)
-        if (hw_caps(d).compute) b.pipe_dispatch = dispatch_hook;
+        if (hw_caps(d).compute) b.pipe_dispatch = dispatch_hook, b.pipe_dispatch_supported = dispatch_supported_hook;
     b.pipe_draw_supported = supported_hook;
     b.pipe_clear = clear_hook;
     b.pipe_blit = blit_hook, b.pipe_blit_region = blit_region_hook, b.pipe_tex_size = tex_size_hook;

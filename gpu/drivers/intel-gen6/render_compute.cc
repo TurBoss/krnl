@@ -58,7 +58,7 @@ uint32_t slm_code(uint32_t bytes) { // a power of two in units of 4 KB
 
 } // namespace
 
-bool emit_compute(Device& d, Batch& b, const ComputeSetup& s) {
+bool compute75(Device& d, Batch& b, const ComputeSetup& s) {
     const Render& r = *d.r3d;
     const eu::Program& p = s.cs->prog;
     ComputeThreads t;
