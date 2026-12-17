@@ -376,7 +376,7 @@ Tested on the DG1: several replacements in a row, and a kill followed by a new g
   order), HDC untyped, typed, byte, dword and OWORD block, A64, integer and float atomics, fences, render
   target read and write (dual source, replicated, per sample, coarse, slot groups), URB, pixel interpolator,
   gateway and barrier, thread end, and LSC load, store, atomic, 2D block and fence.
-- SLM is the HDC with binding table index 254, scratch is index 253 (255 before Gfx8, `Gen::stateless_bti`) with the
+- SLM is the HDC with binding table index 254, scratch is index 253 (`Gen::scratch_bti`: 255 before Gfx7, a buffer at 240 on Gfx7.5) with the
   per-thread offset in the header.
 - **Verified:** `msg_old_test` compares Gfx7.5 to Gfx12 with Mesa 21.3.9 (18834 checks), `msg_test` compares
   Gfx9 to Xe2 with Mesa 27 (536688 checks).
