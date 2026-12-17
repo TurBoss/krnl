@@ -171,6 +171,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_transform_feedback", kXfb},
     {"GL_EXT_vertex_array_bgra", kGlsl},
     {"GL_NV_primitive_restart", kGlsl, true},
+    {"GL_NV_half_float", kNone, true},
     {"GL_NV_texture_rectangle", kGlsl, true},
     {"GL_OES_read_format", kGlsl, true},
 };
