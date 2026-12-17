@@ -267,15 +267,6 @@ void emit_shared(Batch& b, const DrawSetup& s, const UrbLimits& l, const UrbSpli
     put_cmd(b, g);
 }
 
-// In the format of the buffer
-uint32_t clear_value(const HwSurf& z) {
-    uint32_t v = 0;
-    if (z.format == T3DSTATE_DEPTH_BUFFER::D16_UNORM) return gpu::sw::unorm(z.hiz.clear, 65535);
-    if (z.format == T3DSTATE_DEPTH_BUFFER::D24_UNORM_X8_UINT) return gpu::sw::unorm24(z.hiz.clear);
-    __builtin_memcpy(&v, &z.hiz.clear, 4);
-    return v;
-}
-
 // The stencil buffer takes size and layers from the depth buffer, which is there without depth for that
 // (isl_emit_depth_stencil_hiz).
 void emit_depth(Batch& b, const DrawSetup& s) {
@@ -302,7 +293,7 @@ void emit_depth(Batch& b, const DrawSetup& s) {
     if (s.has_depth && s.depth.hiz.bound()) {
         db.HierarchicalDepthBufferEnable = true;
         hz.SurfacePitch = s.depth.hiz.pitch - 1, hz.SurfaceBaseAddress = s.depth.hiz.addr;
-        clear.DepthClearValue = clear_value(s.depth), clear.DepthClearValueValid = true;
+        clear.DepthClearValue = clear_value<T3DSTATE_DEPTH_BUFFER>(s.depth), clear.DepthClearValueValid = true;
     }
     put_cmd(b, db);
     put_cmd(b, hz);

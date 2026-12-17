@@ -14,7 +14,6 @@ the table of names in V1P1. The text covers several generations: marks like [Dev
 |---|---|---|
 | Pipeline statistics | GL 4.6, Vulkan `pipelineStatisticsQuery` | V2P1 1.6.7 |
 | Constants pushed straight from GPU memory | no pull messages | V2P1, `3DSTATE_CONSTANT_*` |
-| Hierarchical depth, separate stencil, fast depth clear | speed | V2P1 7.5.3 to 7.5.5 |
 | Stores and atomics of draws | GL 4.2 and 4.3, Vulkan | V4P1 3.3, 3.9.7, 3.9.8 |
 | Workgroups of 1024 and more | GL 4.3 | V4P2, execution mask of 32 bits; V1P1 3.2.1.1 |
 | Vertex count of transform feedback from a register, `MEDIA_OBJECT_WALKER`, batches that end on a condition | no CPU in between | V2P1 4.2.1.1, V2P2 1.7.9, V1P1 table 5-3 |
@@ -142,9 +141,9 @@ Black borders with alpha 0 are right in any case.
 | Logic op | 8.1.11: "only supported on *_UNORM surfaces (excluding _SRGB variants)" | other kinds declined; sRGB targets not told apart in the check | look at sRGB |
 | Depth formats | D32F_S8X24, D32F, D24S8, D24X8, D16 | offered | none |
 | Depth bounds | absent | no | none |
-| HiZ | 7.5.5: not with the combined depth/stencil formats; separate stencil "[DevSNB]: must be set to the same value" as HiZ | null HiZ and stencil buffers, combined formats | **missing** |
-| Fast depth clear, resolves | 7.5.3.1 and following, 3DSTATE_CLEAR_PARAMS | none | **missing**, with HiZ |
-| HiZ restrictions | not with antialiased lines; GT1 P0 errata with centroid at 4 samples; no LOD field, so one buffer per level; "[DevSNBCO+]" 0x2084[7] | | to obey |
+| HiZ | 7.5.5: not with the combined depth/stencil formats; separate stencil "[DevSNB]: must be set to the same value" as HiZ | textures: both, with separate stencil; 4 samples and linear surfaces: combined formats | not yet run |
+| Fast depth clear, resolves | 7.5.3.1 and following, 3DSTATE_CLEAR_PARAMS | `emit_hiz60()` | not yet run |
+| HiZ restrictions | not with antialiased lines; GT1 P0 errata with centroid at 4 samples; no LOD field, so one buffer per level; "[DevSNBCO+]" 0x2084[7] | obeyed, no HiZ with 4 samples | host tested |
 | Framebuffer fetch | Media Block Read, Render Target UNORM Read | no | GL_EXT_shader_framebuffer_fetch conceivable [inference] |
 
 ## Memory writes from shaders (V4P1 chapter 3)

@@ -6,6 +6,7 @@
 // the global GTT, whose entries choose the caching: the memory object control fields stay 0.
 
 #include "render_cmd60.h"
+#include "regs.h"
 #include "render_gen.h"
 #include "core/mem.h"
 #include "core/util/sw_fmt.h"
@@ -20,6 +21,7 @@ constexpr uint32_t kEdgeVb = 30;      // vertex buffer slot of the polygon edge 
 constexpr uint32_t kConstVb = 31;     // of constant attributes and the element with the vertex and instance id
 static_assert(P::kMaxVertexBuffers <= kEdgeVb);
 constexpr uint32_t kSlotBytes = 16;   // constant attribute bytes per location
+constexpr uint32_t kRectList = 15;    // 3DPRIM_RECTLIST
 constexpr uint32_t kClInvocations = 0x2338, kSoPrimsWritten = 0x2288;
 
 // Threads and URB of a GT (PRM volume 1 part 1, 3.2.1.1; volume 2 part 1, 1.4.7, 3DSTATE_VS, GS and WM; volume 4 part 2, 2.1).
@@ -95,12 +97,13 @@ void buffer_size(RENDER_SURFACE_STATE& r, uint32_t elements) {
 
 // V4P1 2.11.2.1.1. The shaders select the channels.
 void snb::fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
+    constexpr uint32_t kRgba8Unorm = 0xc7; // the only format of null surfaces
     RENDER_SURFACE_STATE r;
     r.SurfaceType = h.type;
     if (h.type == kSurftypeNull) {
-        r.SurfaceFormat = fmt_uint_alias(4);
+        r.SurfaceFormat = kRgba8Unorm;
         r.TiledSurface = true, r.TileWalk = RENDER_SURFACE_STATE::TILEWALK_YMAJOR;
-        r.Width = h.width - 1, r.Height = h.height - 1, r.Depth = r.RenderTargetViewExtent = h.depth - 1;
+        r.Width = h.width - 1, r.Height = h.height - 1, r.Depth = r.RenderTargetViewExtent = h.depth - 1, r.MIPCountLOD = h.lod;
         r.SurfaceBaseAddress = h.addr;
         return r.pack(p);
     }
@@ -275,9 +278,8 @@ uint32_t emit_urb(const Device& d, Batch& b, const UrbRows& rows) {
     return rows.gs && (!gs_urb || vs_end < gs_urb) ? vs_end : gs_urb;
 }
 
-// Depth and stencil share a buffer of D24_UNORM_S8_UINT or D32_FLOAT_S8X24_UINT (HwCaps::zs_combined): the stencil buffer of
-// its own needs the hierarchical depth buffer.
-void emit_depth(Batch& b, const HwSurf* zs) {
+// Stencil is in a buffer of its own exactly with hierarchical depth, else in that of D24_UNORM_S8_UINT or D32_FLOAT_S8X24_UINT
+void emit_depth(Batch& b, const DrawSetup& s) {
     PIPE_CONTROL wait, clean;
     wait.DepthStallEnable = true, clean.DepthCacheFlushEnable = true;
     flush(b, wait), flush(b, clean), flush(b, wait);
@@ -285,16 +287,26 @@ void emit_depth(Batch& b, const HwSurf* zs) {
     T3DSTATE_DEPTH_BUFFER db;
     db.SurfaceType = T3DSTATE_DEPTH_BUFFER::SURFTYPE_NULL, db.SurfaceFormat = T3DSTATE_DEPTH_BUFFER::D32_FLOAT;
     db.TiledSurface = true, db.TileWalk = T3DSTATE_DEPTH_BUFFER::TILEWALK_YMAJOR;
-    if (zs) {
+    T3DSTATE_HIER_DEPTH_BUFFER hz;
+    T3DSTATE_STENCIL_BUFFER sb;
+    T3DSTATE_CLEAR_PARAMS clear;
+    if (s.has_depth) {
+        const HwSurf* zs = &s.depth;
         db.SurfaceType = T3DSTATE_DEPTH_BUFFER::SURFTYPE_2D, db.SurfaceFormat = zs->format;
         db.SurfacePitch = zs->pitch - 1, db.SurfaceBaseAddress = zs->addr;
         db.Width = zs->width - 1, db.Height = zs->height - 1, db.LOD = zs->lod, db.MinimumArrayElement = zs->layer;
         db.Depth = db.RenderTargetViewExtent = zs->depth - 1;
+        if (zs->hiz.bound()) {
+            db.HierarchicalDepthBufferEnable = db.SeparateStencilBufferEnable = true;
+            hz.SurfacePitch = zs->hiz.pitch - 1, hz.SurfaceBaseAddress = zs->hiz.addr;
+            clear.DepthClearValue = clear_value<T3DSTATE_DEPTH_BUFFER>(*zs), clear.DepthClearValueValid = true;
+        }
     }
+    if (s.has_stencil) sb.SurfacePitch = s.stencil.pitch - 1, sb.SurfaceBaseAddress = s.stencil.addr;
     put_cmd(b, db);
-    put_cmd(b, T3DSTATE_HIER_DEPTH_BUFFER{});
-    put_cmd(b, T3DSTATE_STENCIL_BUFFER{});
-    put_cmd(b, T3DSTATE_CLEAR_PARAMS{});
+    put_cmd(b, hz);
+    put_cmd(b, sb);
+    put_cmd(b, clear);
 }
 
 void emit_viewports(Batch& b, const DrawSetup& s) {
@@ -317,7 +329,25 @@ void emit_viewports(Batch& b, const DrawSetup& s) {
     put_cmd(b, scp);
 }
 
-bool emit_blend(Batch& b, const DrawSetup& s, const HwSurf* zs) {
+bool one_buffer(const HwSurf& zs) {
+    return zs.format == T3DSTATE_DEPTH_BUFFER::D24_UNORM_S8_UINT || zs.format == T3DSTATE_DEPTH_BUFFER::D32_FLOAT_S8X24_UINT;
+}
+
+// V2P1 7.5.3.1 to 7.5.3.3
+DEPTH_STENCIL_STATE op_depth(const DrawSetup& s, HizOp op) {
+    DEPTH_STENCIL_STATE ds;
+    ds.DepthBufferWriteEnable = true, ds.DepthTestEnable = op == HizOp::kResolve;
+    ds.DepthTestFunction = cmp_func(abi::PipeCompare::kNever, kCmp);
+    if (s.has_stencil) {
+        ds.StencilTestEnable = ds.StencilBufferWriteEnable = true;
+        ds.StencilTestFunction = cmp_func(abi::PipeCompare::kAlways, kCmp);
+        ds.StencilPassDepthPassOp = stencil_op(abi::PipeStencilOp::kReplace);
+        ds.StencilTestMask = ds.StencilWriteMask = 0xff;
+    }
+    return ds;
+}
+
+bool emit_blend(Batch& b, const DrawSetup& s, const HizOp* op) {
     constexpr uint32_t kEntry = BLEND_STATE_ENTRY::kLength;
     const bool a2c = s.ms.alpha_to_coverage, to_one = s.ms.alpha_to_one;
     const uint32_t n = s.nrt ? s.nrt : 1;
@@ -344,12 +374,10 @@ bool emit_blend(Batch& b, const DrawSetup& s, const HwSurf* zs) {
     p.ColorCalcStatePointer = b.state_of(cc, 64);
 
     DEPTH_STENCIL_STATE ds;
-    ds.DepthTestEnable = zs && s.ds.depth_test;
+    ds.DepthTestEnable = s.has_depth && s.ds.depth_test;
     ds.DepthBufferWriteEnable = ds.DepthTestEnable && s.ds.depth_write;
     ds.DepthTestFunction = cmp_func(s.ds.depth_func, kCmp);
-    const bool stencil = zs && (zs->format == T3DSTATE_DEPTH_BUFFER::D24_UNORM_S8_UINT ||
-                                zs->format == T3DSTATE_DEPTH_BUFFER::D32_FLOAT_S8X24_UINT);
-    if (stencil && s.ds.stencil) {
+    if (s.ds.stencil && (s.has_stencil || (s.has_depth && one_buffer(s.depth)))) {
         const P::Stencil &f = s.ds.front, &k = s.ds.back;
         ds.StencilTestEnable = ds.DoubleSidedStencilEnable = true;
         ds.StencilBufferWriteEnable = f.writemask || k.writemask;
@@ -360,7 +388,7 @@ bool emit_blend(Batch& b, const DrawSetup& s, const HwSurf* zs) {
         ds.StencilTestMask = f.mask, ds.BackfaceStencilTestMask = k.mask;
         ds.StencilWriteMask = f.writemask, ds.BackfaceStencilWriteMask = k.writemask;
     }
-    p.PointertoDEPTH_STENCIL_STATE = b.state_of(ds, 64);
+    p.PointertoDEPTH_STENCIL_STATE = b.state_of(op ? op_depth(s, *op) : ds, 64);
     put_cmd(b, p);
     return !b.oom;
 }
@@ -464,7 +492,8 @@ void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageSt
     put_cmd(b, g);
 }
 
-bool emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
+// op: a rectangle in pixels, for which clipping and the viewport are off (V2P1, RECTLIST)
+bool emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last, bool op) {
     const eu::Program& fs = s.fs->prog;
     const bool last_pv = !(s.rs.flags & abi::kPipeRsFlatFirst), multisample = s.samples > 1 && (s.rs.flags & abi::kPipeRsMultisample);
     T3DSTATE_CLIP c;
@@ -480,6 +509,7 @@ bool emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
     if (s.rs.flags & abi::kPipeRsDiscard) c.ClipMode = T3DSTATE_CLIP::CLIPMODE_REJECT_ALL;
     c.TriangleStripListProvokingVertexSelect = last_pv ? 2 : 0, c.TriangleFanProvokingVertexSelect = last_pv ? 2 : 1;
     c.LineStripListProvokingVertexSelect = last_pv ? 1 : 0;
+    if (op) c = {}, c.ForceZeroRTAIndexEnable = true;
     put_cmd(b, c);
 
     T3DSTATE_SF f;
@@ -489,6 +519,11 @@ bool emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
         a.ConstantSource = SF_OUTPUT_ATTRIBUTE_DETAIL::PRIM_ID;
     };
     if (!sbe_attributes(s, last, fs, f, f.Attribute, prim_id)) return false;
+    if (op) {
+        f.CullMode = T3DSTATE_SF::CULLMODE_NONE;
+        put_cmd(b, f);
+        return true;
+    }
     f.ViewportTransformEnable = f.StatisticsEnable = true;
     f.FrontWinding = s.rs.flags & abi::kPipeRsFrontCcw ? T3DSTATE_SF::FRONTWINDING_CCW : T3DSTATE_SF::FRONTWINDING_CW;
     f.CullMode = cull_mode(s.rs.cull), f.ScissorRectangleEnable = true;
@@ -526,7 +561,7 @@ bool emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
     return true;
 }
 
-void emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st) {
+void emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, const HizOp* op) {
     const eu::Program& fs = s.fs->prog;
     const Render& r = *d.r3d;
     const bool a2c = s.ms.alpha_to_coverage;
@@ -539,6 +574,10 @@ void emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st) {
 
     T3DSTATE_WM x;
     x.StatisticsEnable = s.statistics;
+    if (op) {
+        x.DepthBufferClear = *op == HizOp::kClear, x.DepthBufferResolveEnable = *op == HizOp::kResolve;
+        x.HierarchicalDepthBufferResolveEnable = *op == HizOp::kAmbiguate;
+    }
     x.KernelStartPointer0 = s.fs->ksp, x.BindingTableEntryCount = st.nbt, x.SamplerCount = sampler_count(st.nsamp);
     // Sample masks need SIMD16 and depth that for pixels, so a program with both runs for samples
     const bool by_sample = s.samples > 1 && (fs.per_sample || (fs.sample_mask && fs.writes_depth));
@@ -615,10 +654,21 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
     }
 }
 
-// pixel: T3DSTATE_MULTISAMPLE::PixelLocation
-bool draw_at(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows, uint32_t pixel) {
+// DevSNBCO+: set where hierarchical depth is on without depth statistics and operation, only with an idle pipeline (V2P1,
+// 3DSTATE_WM, Statistics Enable)
+void no_depth_count(Batch& b, bool on) {
+    constexpr uint32_t kBit = 1u << 7;
+    end_of_pipe(b);
+    MI_LOAD_REGISTER_IMM l;
+    l.RegisterOffset = reg::kChicken3d, l.DataDWord = on ? intel::masked_en(kBit) : intel::masked_dis(kBit);
+    put_cmd(b, l);
+}
+
+// pixel: T3DSTATE_MULTISAMPLE::PixelLocation; op: the operation that the rectangle is for
+bool draw_at(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows, uint32_t pixel, const HizOp* op = nullptr) {
     if (!s.vs || !s.fs || (s.so.nbuf && !s.gs) || s.vs->prog.vue_slots > 4 * rows.vs) return false;
     if (s.gs && s.gs->prog.gs_entry_rows > rows.gs) return false;
+    if (s.has_stencil && !(s.has_depth && s.depth.hiz.bound())) return false;
     const eu::Program& vs = s.vs->prog;
     StageState st[3]; // VS, PS, GS
 
@@ -631,22 +681,25 @@ bool draw_at(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& 
         if (!q || x.bt >= 0x10000) return false;
     }
     HwSurf none;
-    none.type = kSurftypeNull, none.width = s.fb_width, none.height = s.fb_height, none.depth = s.layers;
+    none.width = s.fb_width, none.height = s.fb_height, none.depth = s.layers;
+    if (s.has_depth) none = s.depth; // has to agree in size and level
+    none.type = kSurftypeNull, none.addr = 0;
     uint32_t* nq = nullptr;
     const uint32_t null_ss = b.alloc(Hw::kSurf, Hw::kSurf, &nq);
     if (!nq) return false;
     fill_surface(nq, none, true);
 
-    const HwSurf* zs = s.has_depth ? &s.depth : s.has_stencil ? &s.stencil : nullptr;
     if (!next) emit_base(b);
+    const bool uncounted = !op && !s.statistics && s.has_depth && s.depth.hiz.bound();
+    if (uncounted) no_depth_count(b, true);
     before_flush(b);
-    if (!next) emit_shared(b, s, pixel), emit_depth(b, zs);
+    if (!next) emit_shared(b, s, pixel), emit_depth(b, s);
     emit_viewports(b, s);
     const uint32_t gs_urb = next ? d.gs_urb : emit_urb(d, b, rows);
-    if (!emit_blend(b, s, zs) || !gather_constants(b, s, st) || !emit_tables(b, s, st, null_ss)) return false;
+    if (!emit_blend(b, s, op) || !gather_constants(b, s, st) || !emit_tables(b, s, st, null_ss)) return false;
     emit_geometry_stages(d, b, s, st);
-    if (!emit_raster(b, s, s.gs ? s.gs->prog : vs)) return false;
-    emit_pixel(d, b, s, st[1]);
+    if (!emit_raster(b, s, s.gs ? s.gs->prog : vs, op != nullptr)) return false;
+    emit_pixel(d, b, s, st[1], op);
     emit_vertex_fetch(b, s, vs);
 
     if (s.draw.indexed) {
@@ -659,7 +712,7 @@ bool draw_at(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& 
     for (uint32_t k = 0; k < kCountKinds; ++k) store_count(b, k, s.count[k].begin);
     store_count(b, kCountWritten, s.so_count);
     T3DPRIMITIVE p;
-    p.PrimitiveTopologyType = topology(s);
+    p.PrimitiveTopologyType = op ? kRectList : topology(s);
     p.VertexAccessType = s.draw.indexed ? T3DPRIMITIVE::RANDOM : T3DPRIMITIVE::SEQUENTIAL;
     p.VertexCountPerInstance = s.draw.count, p.StartVertexLocation = s.draw.first;
     p.InstanceCount = s.draw.instances, p.StartInstanceLocation = s.draw.base_instance;
@@ -667,6 +720,7 @@ bool draw_at(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& 
     put_cmd(b, p);
     for (uint32_t k = 0; k < kCountKinds; ++k) store_count(b, k, s.count[k].end);
     if (s.so_count) store_count(b, kCountWritten, s.so_count + 8);
+    if (uncounted) no_depth_count(b, false);
     if (b.oom) return false;
     d.gs_urb = gs_urb;
     return true;
@@ -691,6 +745,28 @@ void threads(const Device& d, uint32_t n[3]) {
 }
 
 } // namespace
+
+bool emit_hiz60(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* stencil, uint8_t value) {
+    auto* s = gpu::make<DrawSetup>();
+    if (!s) return false;
+    const uint32_t w = (depth.level_w() + 7) & ~7u, h = (depth.level_h() + 3) & ~3u;
+    const float x = static_cast<float>(w), y = static_cast<float>(h);
+    const float v[3][4] = {{x, y, 0, 1}, {0, y, 0, 1}, {0, 0, 0, 1}};
+    s->vb[0].addr = b.put(v, sizeof(v), 64), s->vb[0].size = sizeof(v), s->vb[0].stride = sizeof(v[0]), s->vb[0].local = true;
+    s->elem_valid[0] = true; // R32G32B32A32_FLOAT
+    s->vs = d.r3d->rect_vs, s->fs = d.r3d->empty_fs;
+    s->draw.prim = abi::PipePrim::kTriangles, s->draw.count = 3, s->draw.instances = 1;
+    s->view[0].vp = {0, 0, x, y, 0, 1}, s->fb_width = w, s->fb_height = h;
+    s->has_depth = true, s->depth = depth, s->depth.depth = 1;
+    if (!depth.lod) s->depth.width = w, s->depth.height = h;
+    if (stencil) s->has_stencil = true, s->stencil = *stencil, s->ds.front.ref = s->ds.back.ref = value;
+    const bool ok = draw_at(d, b, *s, false, {}, T3DSTATE_MULTISAMPLE::CENTER, &op);
+    gpu::destroy(s);
+    PIPE_CONTROL wait, clean;
+    wait.DepthStallEnable = true, clean.DepthCacheFlushEnable = true;
+    before_flush(b), flush(b, wait), flush(b, clean);
+    return ok && !b.oom;
+}
 
 constexpr StateGen kState60 = {draw, end_of_pipe, timestamp, threads};
 

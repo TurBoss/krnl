@@ -226,9 +226,8 @@ pool does not help, as the first texture grows with it; this needs buffers that 
 `render_gen.cc` holds the limits of each generation (`HwCaps`) and calls the state packets through a `StateGen` table.
 What differs from Gen7.5:
 
-- Depth and stencil share one Y-tiled buffer, `D24_UNORM_S8_UINT` or `D32_FLOAT_S8X24_UINT`, with the same texels as the
-  linear surface. A separate stencil buffer forces the hierarchical depth buffer on, which would need its own memory
-  and resolves, and neither has a layout for array layers. The price is no hierarchical depth test.
+- Depth and stencil of linear surfaces and with 4 samples share one Y-tiled buffer, `D24_UNORM_S8_UINT` or
+  `D32_FLOAT_S8X24_UINT`, with the same texels as the linear surface. Textures have them apart, see below.
 - Stencil views read the byte out of these texels, also with 4 samples, and the shader moves it to red. Haswell has no
   stencil views: its multisampled stencil is a W-tiled surface of its own, which the sampler cannot read.
 - Multisampled draws without targets (`HwCaps::empty_samples`) use the null surface in `R32_UINT`. An old Mesa commit
@@ -445,16 +444,28 @@ not yet run on the Air.
 |---|---|
 | colour with texels up to 8 bytes, blocks of compressed formats | Y tiles |
 | colour with texels of 16 bytes | X tiles; the PRM has no targets of 128 bits in Y tiles |
-| depth, stencil | one buffer in Y tiles |
+| depth | Y tiles, hierarchical buffers behind it |
+| stencil of textures with one level | W tiles behind the depth |
+| stencil of textures with several levels, with layers whose height is no multiple of 8, or wider than 4096 | in the depth buffer |
 
 - Levels of colour are aligned to 4x2 texels, those of depth to 4x4.
 - All targets of a draw have to have the same size unless they have one level and one layer. So a level or a slice of a volume
   is bound as a surface of its own with `X Offset` and `Y Offset` (`HwCaps::level_targets`, `slice_surface()`).
 - A lower level of depth needs the same level of colour textures of the same size, then both are bound with their level. Else the
   draw gets a copy of the level in a buffer of its own, which is written back behind it (`zs_borrow()`).
+- The PRM allows separate stencil only together with hierarchical depth, and that only with separate stencil (volume 2 part 1,
+  3DSTATE_DEPTH_BUFFER). Neither has levels. So `zs_combined()` chooses once for each texture, from its format and size only, and
+  `set hiz 0` turns hierarchical depth off just where no stencil depends on it.
+- Each level has a hierarchical buffer of its own, with 16 bytes for 8x4 pixels. Its layers are apart by the height of level 0 (7.5.3).
+  A smaller level whose size is no multiple of 8x4 has none, nor has `Z16` of a width that is no multiple of 16 (7.5.3.1), nor
+  have buffers with 4 samples.
+- Antialiased lines must not have hierarchical depth. Where they use the stencil of such a texture, the draw gets a copy with both in one
+  buffer. Other draws with `GL_LINE_SMOOTH` draw no lines and go without the bit.
+- A draw that does not count samples while others do has to set bit 7 of 0x2084 with an idle pipeline (3DSTATE_WM, DevSNBCO+).
 - Copies of compressed blocks of 16 bytes draw them as two texels of 64 bits.
 - The host test computes the place of each texel with the formulas of the PRM, for random sizes, levels and layers, and compares
-  samplers, targets, copies, stores and images with it.
+  samplers, targets, copies, stores and images with it. Another one reads the state of each primitive back and follows what depth
+  and its hierarchical buffer hold through random clears, draws and accesses.
 
 ## Native layouts (design)
 
@@ -550,8 +561,7 @@ HiZ takes 16 bytes for 8x4 samples, an eighth of 32-bit depth [P, M]. Operations
 - Gen6: no fast clear of D16 when the width is not a multiple of 16, and a valid clear value in `3DSTATE_CLEAR_PARAMS` before
   the first use [P].
 - The PRM forbids HiZ while `3DSTATE_SF` antialiases lines, from Sandy Bridge on. Our smooth lines use that bit. On Gen6 a
-  separate stencil needs HiZ, so it cannot just be turned off for them. crocus sets the bit and has no check for this. To
-  check on the Air; if it matters, such lines need their coverage from the fragment program, which we do not have yet.
+  separate stencil needs HiZ, so such lines draw into a copy with both in one buffer, see "Native layouts of Sandy Bridge".
 - Flushes around each operation differ: Gen6 wants a write cache flush before, then a depth stall and a depth flush after it.
   On Haswell flush and stall must be two commands, together they lock up the engine [M].
 

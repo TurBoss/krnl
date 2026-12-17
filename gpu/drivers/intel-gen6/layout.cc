@@ -14,7 +14,7 @@ namespace {
 
 namespace P = gpu::pipe;
 
-constexpr uint32_t kAlign = 4, kStencilAlign = 8, kHizAlign = 8;
+constexpr uint32_t kAlign = 4, kStencilAlign = 8, kHizAlign = 8, kTileRows = 32;
 
 uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 uint32_t block(const P::Texture& t) { return P::fmt_info(t.fmt).compressed ? 4 : 1; }
@@ -105,11 +105,10 @@ TexImage tex_image(const Device& d, const P::Texture& t, const TexLayout& y, uin
 TexLayout native_layout(const Device& d, const P::Texture& t, ShadowKind kind, uint32_t bytes) {
     const bool color = kind == ShadowKind::kColor;
     if (color && is_1d(t)) return tex_layout(d, t);
-    if (d.snb() && kind == ShadowKind::kStencil) return {}; // in the depth buffer
     TexLayout y;
     y.tiled = true, y.w_tiled = kind == ShadowKind::kStencil, y.volume = is_3d(t);
     y.tiled_x = color && bytes > hw_caps(d).max_tiled_bytes && block(t) == 1;
-    if (y.w_tiled) y.halign = y.valign = kStencilAlign;
+    if (y.w_tiled) y.halign = d.snb() ? kAlign : kStencilAlign, y.valign = d.snb() ? 2 : kStencilAlign;
     if (color) y.valign = static_cast<uint8_t>(valign(d, t));
     if (kind == ShadowKind::kDepth && bytes == 2 && !d.snb()) y.halign = 8;
     uint32_t w, h;
@@ -118,6 +117,8 @@ TexLayout native_layout(const Device& d, const P::Texture& t, ShadowKind kind, u
     uint64_t rows = h / bw;
     if (y.volume) {
         y.qpitch = ah(t, 0, y.valign) / bw;
+    } else if (y.w_tiled && d.snb()) { // it has no levels
+        y.qpitch = h, rows += uint64_t{h} * (layer_count(t) - 1);
     } else {
         y.mip_rows = !color || t.levels > 1 || d.snb();
         y.qpitch = (y.mip_rows ? full_rows(d, t.height, y.valign) : h) / bw;
@@ -135,10 +136,32 @@ TexPos native_pos(const Device&, const P::Texture& t, const TexLayout& y, uint32
     return p;
 }
 
+// Sandy Bridge PRM, volume 2 part 1, 7.5.3: a buffer without levels for each level, whose layers are apart by the height of
+// level 0. Operations cover whole blocks of 8 x 4 pixels, so smaller levels have to consist of those.
+static bool snb_hiz_level(const P::Texture& t, uint32_t level) {
+    return !level || (minify(t.width, level) % 8 == 0 && minify(t.height, level) % 4 == 0);
+}
+
+static uint64_t snb_hiz_bytes(const P::Texture& t, uint32_t level, uint32_t& pitch) {
+    pitch = align(minify(t.width, level), 128);
+    const uint64_t rows = uint64_t{align(t.height, 8) / 2} * (layer_count(t) - 1) + align(minify(t.height, level), 8) / 2;
+    return (rows + kTileRows - 1) / kTileRows * kTileRows * pitch;
+}
+
+static uint64_t snb_hiz_size(const P::Texture& t, uint32_t levels) {
+    uint64_t n = 0;
+    uint32_t pitch;
+    for (uint32_t l = 0; l < levels; ++l)
+        if (snb_hiz_level(t, l)) n += snb_hiz_bytes(t, l, pitch);
+    return n;
+}
+
 // Hierarchical depth of Haswell: 16 bytes for 8 x 4 samples in Y tiles. The hardware derives everything from the depth buffer.
 // Haswell PRM, "Hierarchical Depth Buffer": the distance of layers is that of depth with an alignment of 8, halved.
 uint64_t hiz_size(const Device& d, const P::Texture& t) {
-    if (d.snb() || is_3d(t)) return 0;
+    if (is_3d(t)) return 0;
+    if (d.snb()) // 7.5.3.1: no fast clear of 16 bits in other widths
+        return t.samples > 1 || (t.fmt == P::PipeFmt::kZ16Unorm && t.width % 16) ? 0 : snb_hiz_size(t, t.levels);
     const uint64_t rows = align(full_rows(d, SampleSize(t, 0).h, kHizAlign) * layer_count(t) / 2, kHizAlign);
     return (rows + 31) / 32 * 32 * hiz_pitch(t);
 }
@@ -148,6 +171,12 @@ uint64_t hiz_size(const Device& d, const P::Texture& t) {
 bool hiz_place(const Device& d, const P::Texture& t, uint32_t level, HizSurf& out) {
     const auto [w, h] = SampleSize(t, level);
     const uint32_t tall = align(h, 4);
+    if (d.snb()) {
+        if (!snb_hiz_level(t, level)) return false;
+        if (!level && layer_count(t) > 1 && full_rows(d, tall, kAlign) != full_rows(d, h, kAlign)) return false;
+        out.addr = snb_hiz_size(t, level), out.qpitch = align(t.height, 8);
+        return snb_hiz_bytes(t, level, out.pitch) != 0;
+    }
     if (level ? w % 8 || h % 4 : layer_count(t) > 1 && (full_rows(d, tall, kAlign) != full_rows(d, h, kAlign) ||
                                                        full_rows(d, tall, kHizAlign) != full_rows(d, h, kHizAlign)))
         return false;
