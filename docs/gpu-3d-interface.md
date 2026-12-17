@@ -170,8 +170,8 @@ The multiplications in it have factors of 14 bits.
 The Newton steps need start values from `kRcp`, `kRsq` and `kSqrt` with a relative error of at most 2^-14. The results stay
 within 1.7 ulp then. For the quotient: the error e of the start value is at most 2^-14 + 2^-24 with the rounding of the
 divisor to a float. One step leaves e^2 < 2^-27.9 in the reciprocal and as much in the first quotient. The correction
-q + (n - d q) v multiplies both: 2^-55.9, or 0.14 ulp, next to the rounding. With 2^-13 the reciprocal is 3 ulp off and the
-roots 8, only division stays within its limit. Each backend with native addition and multiplication has to check its functions
+q + (n - d q) v multiplies both: 2^-55.9, or 0.14 ulp, next to the rounding. With 2^-13 the quotient is
+3.5 ulp off, the reciprocal 3 and the roots 8. Each backend with native addition and multiplication has to check its functions
 against this.
 
 A backend states a smaller error as `start_error`. From 2^-22 on one step is enough for the others, too, and the results stay
