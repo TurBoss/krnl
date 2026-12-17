@@ -223,6 +223,10 @@ What differs from Gen7.5:
 - 4x multisampling keeps the colour samples interleaved: resolves fetch by sample number, clears draw with all samples.
   Formats up to 64 bits a pixel and surfaces up to 4096×4094.
 - Render targets of 128 bits a pixel cannot be Y-tiled and stay linear, layered ones through a linear shadow.
+- From the errata of the PRM, checked in host tests and not on hardware yet: at most 28 GS threads, a draw of one point after
+  power up (`power_up60()`), and a rejected draw before the VS takes URB space of the GS (`emit_gs_fence()`).
+- 3D textures have no border colour in R: samples outside read 0 (PRM volume 4 part 1, 2.11.3.1.1). Not handled, see
+  [intel-gen6-prm.md](intel-gen6-prm.md).
 - `gather4` is only right for texels up to 32 bits. Texture gather becomes four samples in the shader.
 - Barycentrics at the centroid are invalid for unlit pixels; those take the values at the pixel centre, which
   derivatives need.
@@ -232,8 +236,9 @@ What differs from Gen7.5:
   scratch memory. Together they may emit up to 1024, the most primitives FF_SYNC counts for a thread (Sandy Bridge PRM,
   volume 4 part 2, 2.4.4.1). Above that the draw runs in software, counted as `geometry shader invocations`.
 - Compute shaders of Sandy Bridge run through the media pipeline, too (`render_compute60.cc`). The PRM documents threads,
-  16 barriers and atomics on buffers with the old value returned. There is no shared local memory, no typed image access, no
-  write below 32 bits and no `GPGPU_WALKER`. Mesa has compute from Gfx7 on.
+  16 barriers and atomics on buffers with the old value returned. There is no shared local memory, no write below 32 bits and
+  no `GPGPU_WALKER`. `SIMD8_IMAGE_WR` and `MEDIA_OBJECT_WALKER` exist (volume 4 part 1, 3.9.9.2.1; volume 2 part 2, 1.7.9),
+  but are not used. Mesa has compute from Gfx7 on.
   Measured with a probe on the MacBook Air, one `MEDIA_OBJECT` a thread:
   - All 13 atomic operations from 480 lanes on one dword: old values and result are those of one order of the operations.
   - Barriers of 8 and 48 threads, eight in a row: no thread went on early. Without them 375 of 384 checks were early.
