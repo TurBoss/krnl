@@ -190,9 +190,15 @@ private:
     struct ImmReg {
         uint32_t bits, v;
         uint8_t k, bank; // kImm or kCb (c[bank][bits])
+        bool top;        // made outside control flow: every lane holds it
+        bool named;      // a temp took this register: no reuse in other blocks, where the temp may change
+        uint32_t blk, loops; // block and number of open loops where it was made
     };
-    Vec<ImmReg> imm_cache_; // immediates and c[] words in registers since the block start
-    size_t imm_scan_ = 0;
+    Vec<ImmReg> imm_cache_; // immediates and c[] words in registers that dominate the code being selected
+    Vec<uint32_t> imm_marks_; // imm_cache_ size at the start of each open IF arm and loop
+    size_t imm_scan_ = 0, in_scan_ = 0;
+    uint32_t imm_blk_ = 0;
+    bool quad_on_ = false; // in a quadon region: lanes that skipped the branch run too
     uint32_t a1_vtx_ = kNoV; // GP: vertex whose address $a1 holds from LIR index a1_at_ on
     size_t a1_at_ = 0;
     uint32_t w_ = kNoV;      // FP perspective multiplier w = 1 / interpolated (1 / w)
@@ -212,6 +218,7 @@ private:
         size_t on = L_.code.size();
         while (on-- > 0 && L_.code[on].bits != g80::flow(kQuadOn, false)) {}
         L_.put(g80::flow(kQuadPop, false));
+        quad_on_ = false;
         bool in_if = false;
         for (const Cf& c : cf_) in_if |= c.op == Op::kIf;
         if (!in_if) return;
@@ -291,18 +298,31 @@ private:
         mov_to(vr(t), s);
         emit(mov(0, 0, lanes), d, vr(t));
     }
-    // Immediate in a register: the block's earlier copy if any (CSE). Labels, branches, joins and quadon / quadpop
-    // end the block: lanes reaching code from elsewhere did not run the copy
+    static bool ends_block(const LInst& in) {
+        const uint32_t l = lo(in.bits), h = hi(in.bits);
+        return in.kind != Kind::kNormal || (l & 3) == 3 || ((l & 3) == 1 && (h & 3) == 2);
+    }
+    // Input loads are per block. Labels, branches, joins and quadon / quadpop end it: lanes reaching code from
+    // elsewhere did not run the load
     void block_scan() {
-        for (; imm_scan_ < L_.code.size(); ++imm_scan_) {
-            const LInst& in = L_.code[imm_scan_];
-            const uint32_t l = lo(in.bits), h = hi(in.bits);
-            if (in.kind != Kind::kNormal || (l & 3) == 3 || ((l & 3) == 1 && (h & 3) == 2)) {
-                imm_cache_.clear();
+        for (; in_scan_ < L_.code.size(); ++in_scan_)
+            if (ends_block(L_.code[in_scan_])) {
                 for (const uint32_t k : incache_list_) inv_[k] = kNoV;
                 incache_list_.clear();
             }
-        }
+    }
+    // Immediates and c[] words of outer IF arms and loops dominate the code inside (flow() keeps the scopes); other
+    // labels and branches (lane loops, kill, quadon) drop the copies of the current scope only
+    void imm_scan() {
+        for (; imm_scan_ < L_.code.size(); ++imm_scan_)
+            if (ends_block(L_.code[imm_scan_])) imm_cache_.resize(imm_marks_.empty() ? 0 : imm_marks_.back()), ++imm_blk_;
+    }
+    // After the branches and labels of structured flow (flow() scanned the code before them)
+    void imm_flow(Op op) {
+        imm_scan_ = L_.code.size(), ++imm_blk_;
+        if (op == Op::kIf || op == Op::kLoop) imm_marks_.push(static_cast<uint32_t>(imm_cache_.size()));
+        else if (!imm_marks_.empty()) imm_cache_.resize(imm_marks_.back());
+        if ((op == Op::kEndIf || op == Op::kEndLoop) && !imm_marks_.empty()) imm_marks_.pop();
     }
     // Input component k (input * 4 + c): its load of this block
     uint32_t input_vreg(uint32_t k) {
@@ -319,18 +339,25 @@ private:
         }
         inv_[k] = v;
         incache_list_.push(k);
-        imm_scan_ = L_.code.size();
+        in_scan_ = L_.code.size();
         return v;
     }
-    Val imm_reg(uint32_t bits) { return const_reg(imm(bits)); }
-    // Immediate or c[] word in a register: the block's earlier copy if any (CSE)
-    Val const_reg(const Val& x) {
-        block_scan();
-        for (const ImmReg& e : imm_cache_)
-            if (e.k == x.k && e.bits == x.v && (x.k != kCb || e.bank == x.bank)) return vr(e.v);
+    Val imm_reg(uint32_t bits, bool name = false) { return const_reg(imm(bits), name); }
+    // Immediate or c[] word in a register: an earlier copy if any (CSE), of another block only from outside a loop
+    // around and not taken by a temp. name: a temp takes the register, only a copy of this block qualifies
+    Val const_reg(const Val& x, bool name = false) {
+        imm_scan();
+        uint32_t loops = 0;
+        for (const Cf& c : cf_) loops += c.op == Op::kLoop;
+        for (ImmReg& e : imm_cache_)
+            if (e.k == x.k && e.bits == x.v && (x.k != kCb || e.bank == x.bank) && (e.top || !quad_on_) &&
+                (e.blk == imm_blk_ || (!name && !e.named && e.loops < loops))) {
+                e.named |= name;
+                return vr(e.v);
+            }
         const uint32_t t = vnew();
         mov_to(vr(t), x);
-        imm_cache_.push(ImmReg{x.v, t, x.k, x.bank});
+        imm_cache_.push(ImmReg{x.v, t, x.k, x.bank, cf_.empty(), name, imm_blk_, loops});
         imm_scan_ = L_.code.size();
         return vr(t);
     }
@@ -1352,7 +1379,7 @@ void Isel::alu(const Inst& in) {
         if (in.op == Op::kMov && !sat && (stored || reg_temp)) {
             const Val k = fmods(s0);
             if (k.k == kImm || k.k == kZero || (k.k == kCb && reg_temp)) {
-                res[c] = (k.k == kCb ? const_reg(k) : imm_reg(k.v)).v;
+                res[c] = (k.k == kCb ? const_reg(k, reg_temp) : imm_reg(k.v, reg_temp)).v;
                 continue;
             }
         }
@@ -1652,7 +1679,7 @@ void Isel::tex(const Inst& in) {
     // that skip the branch still hold the values computed before it
     const bool quad = fp_ && !cf_.empty() &&
                       (in.op == Op::kTex || in.op == Op::kTxp || (in.op == Op::kTxb && src(in, 1, 0).k != kVReg));
-    if (quad) L_.put(g80::flow(kQuadOn, false));
+    if (quad) L_.put(g80::flow(kQuadOn, false)), quad_on_ = true;
     // Projection divides the coordinates and the reference by s0.w
     if (in.op == Op::kTxp) {
         const uint32_t rq = vnew();
@@ -1757,7 +1784,7 @@ void Isel::tex(const Inst& in) {
         uint32_t out[4];
         for (uint8_t k = 0; k < nres; ++k) out[k] = vnew();
         for (uint8_t l = 0; l < 4; ++l) {
-            L_.put(g80::flow(kQuadOn, false));
+            L_.put(g80::flow(kQuadOn, false)), quad_on_ = true;
             Val cl[3];
             for (uint8_t k = 0; k < t.nc; ++k) {
                 cl[k] = vr(vnew());
@@ -2322,6 +2349,7 @@ void Isel::image(const Inst& in) {
 void Isel::flow(const Inst& in, size_t idx) {
     cnext_ = 0;
     if (in.op != Op::kKill && in.op != Op::kRet) unrename(idx);
+    imm_scan();
     switch (in.op) {
     case Op::kIf: { // [joinat end]; bra (x == 0) else
         // "if (x) break / continue" and its else form: one predicated brk / bra (Mesa nv50: (lg $c0) break)
@@ -2344,6 +2372,7 @@ void Isel::flow(const Inst& in, size_t idx) {
         if (c.join) L_.put(g80::flow(kJoinAt, false), Kind::kJoinAt, c.l_end);
         L_.put(with_pred(g80::flow(kBra, true), kSetFalse(cc)), Kind::kBra, c.l_else);
         cf_.push(c);
+        imm_flow(in.op);
         break;
     }
     case Op::kElse: {
@@ -2351,6 +2380,7 @@ void Isel::flow(const Inst& in, size_t idx) {
         c.has_else = true;
         L_.put(g80::flow(kBra, true), Kind::kBra, c.l_end);
         L_.place(c.l_else);
+        imm_flow(in.op);
         break;
     }
     case Op::kEndIf: {
@@ -2367,6 +2397,7 @@ void Isel::flow(const Inst& in, size_t idx) {
             quad_keep_.clear();
         }
         if (c.join) L_.put(set_join(nop()));
+        imm_flow(in.op);
         break;
     }
     case Op::kLoop: { // prebreak end; head: (nv50_ir_from_nir visit(nir_loop)), continue is a branch to head
@@ -2374,6 +2405,7 @@ void Isel::flow(const Inst& in, size_t idx) {
         L_.put(g80::flow(kPreBrk, false), Kind::kPreBrk, c.l_end);
         L_.place(c.l_head);
         cf_.push(c);
+        imm_flow(in.op);
         break;
     }
     case Op::kEndLoop: {
@@ -2381,6 +2413,7 @@ void Isel::flow(const Inst& in, size_t idx) {
         cf_.pop();
         L_.put(g80::flow(kBra, true), Kind::kBra, c.l_head);
         L_.place(c.l_end);
+        imm_flow(in.op);
         break;
     }
     case Op::kBreak:
