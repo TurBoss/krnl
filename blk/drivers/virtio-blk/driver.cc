@@ -64,7 +64,6 @@ struct VirtioBlkDev {
     bool is_pci = false;
     bool is_pci_mmio = false;
     bool is_pci_modern = false;
-    bool irq_wait_broken = false;
     uintptr_t mmio = 0;
     uintptr_t modern_notify = 0;
     uintptr_t modern_isr = 0;
@@ -108,70 +107,23 @@ struct VirtioBlkDev {
         }
     }
 
+    // All that is in flight belongs to one call, so it is done once the used index has caught up with the available one.
     bool wait_completion(abi::IoRing& ring, volatile uint16_t* used_idx_ptr) {
-        // Only one submission (possibly two chains) is in flight. All its
-        // descriptors and DMA buffers remain owned by the device until the
-        // 16-bit used index catches up with the published available index.
-        for (uint32_t spin = 0; spin < 64u; ++spin) {
-            blk_mb();
-            if (*used_idx_ptr == avail_idx) {
-                if (base.irq_id != 0) ack_isr();
-                return true;
-            }
-        }
-
-        if (base.irq_id != 0 && !irq_wait_broken) {
-            for (uint32_t tries = 0; tries < 200u; ++tries) {
-                const int32_t r = usr::ring_call(
-                    ring, usr::make_sqe(abi::OpCode::kIrqWait, base.irq_id, 0, 0, 10u, 108));
-                if (r > 0) {
-                    ++base.irq_wakeups;
-                }
-                // Acknowledge before looking: a completion after this raises a new interrupt.
-                ack_isr();
-                blk_mb();
-                if (*used_idx_ptr == avail_idx) {
-                    if (r == 0) {
-                        irq_wait_broken = true;
-                    }
-                    return true;
-                }
-                if (r < 0) break;
-            }
-        }
-
-        // A shared PCI line can wake us repeatedly for another device.
-        // Exhausting the IRQ budget only switches us to polling.
-        for (uint32_t spins = 0; spins < 65536u; ++spins) {
-            blk_mb();
-            if (*used_idx_ptr == avail_idx) {
-                if (base.irq_id != 0) ack_isr();
-                return true;
-            }
-            if ((spins & 0xFFFu) == 0xFFFu) {
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 110));
-            }
-        }
-        // A spin count is not a disk timeout. Give slow writes up to
-        // another two seconds without monopolizing the CPU.
-        const auto sleep = usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 1u, 111);
-        const uint64_t until = usr::clock_us(ring) + 2000000u;
-        while (*used_idx_ptr != avail_idx && usr::clock_us(ring) < until) {
-            while (usr::ring_call(ring, sleep) == abi::kErrAgain) {}
-            blk_mb();
-        }
-        if (base.irq_id != 0) ack_isr();
-        if (*used_idx_ptr == avail_idx) return true;
+        const bool done = wait_done(ring, &base.irq, kIoTimeoutMs, [&] { blk_mb(); return *used_idx_ptr == avail_idx; },
+                                    [&] { if (base.irq.id != 0) ack_isr(); });
+        if (done) return true;
         // A late completion must never be mistaken for the next request: reset the
         // device, which drops the request, and set the queue up again from scratch.
         ready = false;
-        for (uint32_t i = used_off; i < buf_off; ++i) reinterpret_cast<volatile uint8_t*>(dma_va)[i] = 0;
-        for (uint32_t i = avail_off; i < used_off; ++i) reinterpret_cast<volatile uint8_t*>(dma_va)[i] = 0;
+        stop(ring);
+        for (uint32_t i = avail_off; i < buf_off; ++i) reinterpret_cast<volatile uint8_t*>(dma_va)[i] = 0;
         avail_idx = 0;
         ready = program();
         return false;
     }
 
+    // Resets the device and waits until it has let go of the queue.
+    void stop(abi::IoRing& ring);
     // Resets the device and programs queue 0 over the already allocated DMA area.
     bool program();
 };
@@ -396,10 +348,7 @@ void bind_ops(VirtioBlkDev& d, abi::IoRing& ring, uint32_t irq) {
     d.base.write_sector = vblk_write_sector;
     d.base.io_direct_batch = vblk_io_direct_batch;
     d.base.io_direct_sg = vblk_io_direct_sg;
-    if (irq != 0 &&
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 106)) == 0) {
-        d.base.irq_id = irq;
-    }
+    d.base.irq.claim(ring, irq);
 }
 
 bool init_mmio(VirtioBlkDev& d, abi::IoRing& ring, uintptr_t mmio_va, uintptr_t va) {
@@ -423,6 +372,26 @@ bool init_mmio(VirtioBlkDev& d, abi::IoRing& ring, uintptr_t mmio_va, uintptr_t 
     }
     d.ready = d.program();
     return d.ready;
+}
+
+void VirtioBlkDev::stop(abi::IoRing& ring) {
+    auto status = [&](bool write) -> uint32_t {
+        if (is_pci_modern || is_pci_mmio) {
+            const uintptr_t at = mmio + (is_pci_modern ? 0x14u : 0x12u);
+            if (write) pci_mmio_w8(at, 0);
+            return pci_mmio_r8(at);
+        }
+        if (is_pci) {
+#if defined(__i386__) || defined(__x86_64__)
+            if (write) io_w8(static_cast<uint16_t>(io_port + 0x12), 0);
+            return io_r8(static_cast<uint16_t>(io_port + 0x12));
+#endif
+        }
+        if (write) mmio_w32(mmio + kVirtioStatus, 0);
+        return mmio_r32(mmio + kVirtioStatus);
+    };
+    (void)status(true);
+    (void)wait_done(ring, nullptr, 1000u, [&] { return status(false) == 0; });
 }
 
 bool VirtioBlkDev::program() {
