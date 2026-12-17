@@ -471,7 +471,8 @@ constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kE
                    kExtEnhanced = 24, kExtDrawParams = 25, kExtViewport = 26, kExtFragLayer = 27, kExtVsLayer = 28,
                    kExtVsViewport = 29, kExtCullDist = 30, kExtSsbo = 31, kExtCounters = 32, kExtCounterOps = 33, kExtImages = 34,
                     kExtImageSize = 35, kExtCompute = 36, kExtTess = 37, kExtGpuShader5 = 38, kExtGpuShader4 = 39,
-                   kExtSubroutine = 40, kExtDerivControl = 41, kExtTexSamples = 42, kExtGroupVote = 43, kExtEs31 = 44, kNumExt = 45;
+                   kExtSubroutine = 40, kExtDerivControl = 41, kExtTexSamples = 42, kExtGroupVote = 43, kExtEs31 = 44,
+                   kExtPrecision = 45, kNumExt = 46;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -522,9 +523,9 @@ inline bool has_effects(In in) {
     return in == In::kMemoryBarrier || in == In::kBarrier || is_mem_atomic(in) || (is_counter(in) && in != In::kCounterRead) || in == In::kImageStore ||
            is_image_atomic(in);
 }
-// Argument index of the constant texel offset, 0 without one and for gathers
-inline uint32_t tex_offset_arg(In in) {
-    if (in == In::kTexelFetchOffset) return 3;
+// Argument index of the constant texel offset, 0 without one and for gathers; texelFetchOffset of a rectangle has no lod
+inline uint32_t tex_offset_arg(In in, Samp s) {
+    if (in == In::kTexelFetchOffset) return s == Samp::k2DRect ? 2 : 3;
     const uint32_t k = static_cast<uint32_t>(in) - static_cast<uint32_t>(In::kTex);
     if (in < In::kTex || k >= 16 || !(k & kTexOffset)) return 0;
     return (k & 3) == kTexGrad ? 4 : (k & 3) == kTexLod ? 3 : 2;

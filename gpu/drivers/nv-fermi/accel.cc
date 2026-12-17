@@ -672,6 +672,11 @@ bool init_classes(Device& d) {
         pb.sq(k3d, 0x1234, 0);
     }
     {
+        Pb pb(d, kCpSetupWords);
+        if (!pb.ok()) return false;
+        cp_setup(d, pb);
+    }
+    {
         Pb pb(d, 160);
         if (!pb.ok()) return false;
         emit_fixed_defaults(pb);
@@ -735,9 +740,10 @@ bool tls_reserve(Device& d, uint32_t bytes) {
     if (!m) return d.fail("accel: TLS area lost");
     a.tls = m;
     if (grown) a.tls_thread = bytes;
-    Pb pb(d, 6);
+    Pb pb(d, 12);
     if (!pb.ok()) return false;
     pb.sq(k3d, 0x0790, hi(m.va()), lo(m.va()), static_cast<uint32_t>(m.size >> 32), static_cast<uint32_t>(m.size));
+    pb.sq(kCp, 0x0790, hi(m.va()), lo(m.va()), static_cast<uint32_t>(m.size >> 32), static_cast<uint32_t>(m.size));
     if (grown) d.log("accel: TLS area grown to ", bytes, " bytes per thread");
     return grown;
 }
@@ -759,9 +765,10 @@ bool code_grow(Device& d, uint64_t bytes) {
     else d.gpu_heap.release(old.vram, old.size);
     a.code = m;
     a.code_heap.release(used, size - used);
-    Pb pb(d, 3);
+    Pb pb(d, 6);
     if (!pb.ok()) return false;
     pb.sq(k3d, 0x1608, hi(m.va()), lo(m.va()));
+    pb.sq(kCp, 0x1608, hi(m.va()), lo(m.va()));
     a.code_dirty = true;
     d.log("accel: code segment grown to ", size, " bytes");
     return true;

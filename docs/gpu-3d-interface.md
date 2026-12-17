@@ -171,6 +171,13 @@ Denormal 32-bit floats may be kept or flushed to zero, GLSL and SPIR-V allow bot
 Haswell and DG1 as we set it up flush them, the software pipe keeps them. No pass may depend on either. piglit's
 `fs-underflow-fma-compare-zero` expects the flush and fails on the software pipe; that is no fault of it.
 
+Three IR operations are defined loosely, as GLSL and SPIR-V allow, so that backends need no extra instructions. `Fract`
+is x - floor(x) as computed and may give 1.0 for tiny negative x; ARB `FRC` is [0, 1) and arb.cc clamps it itself. `F2I`
+and `F2U` saturate; NaN gives one unspecified value for each execution, so that all uses of the result see the same one
+(a bounds check and the access it guards agree). `Pow` is undefined for x < 0 and for x = 0 with y <= 0; for finite
+x > 0, pow(x, 0) = 1 comes from exp2(y * log2 x). Constant folding and the interpreter keep their exact results; tests
+that compare a backend with the interpreter leave these inputs out.
+
 Shader writes follow these rules:
 
 - `kPipeFeat2FragmentStores` lets fragment shaders write storage buffers and images, `kPipeFeat2VertexStores` vertex,
@@ -251,8 +258,8 @@ libvk records commands and sends them with vkQueueSubmit, which does not wait fo
 - Draws of pipelines with rasterizer discard run their vertex stages (stores, statistics) with `kPipeRsDiscard`.
 
 Threads: every thread sends its requests through a ring and a shared memory window of its own, taken from a pool that
-grows with the number of threads at once. Requests and answers share the one `/dev/dri/card0` descriptor, so a lock
-keeps each request together with its answer. Entry points that change device state (memory, objects that upload, the
+grows with the number of threads at once. A lock per open of `/dev/dri/card0` keeps each request together with its
+answer, as gpu-srv answers the descriptor. Entry points that change device state (memory, objects that upload, the
 queue, fences, events, queries, pipeline caches) take the device lock; `vkWaitForFences` and `vkQueueWaitIdle` drop it
 between polls, so another thread can set an event the queue waits for. Recording into command buffers takes no lock,
 as Vulkan has the application keep a pool to one thread. Locks wait on `usr::heap_ring()`, the calling thread's ring.
@@ -532,6 +539,19 @@ Open: libGL creates the first of its two buffers with `kGemFlagScanout`. One of 
 display would change its tiling with every flip. Proposal: libGL sets the flag only for windows with a single buffer. Then
 both are tiled, for one screen more of video memory (4 MB at 1366x768, 12 MB at 2160x1440).
 
+## Clients
+
+A client of gpu-srv is an open of `/dev/dri/card0`, not a process. The server serves the path with `kServeOpenNotify`,
+answers each `kOpen` with a new fid and gets one `kClose` when the last descriptor of that open is closed, also when a
+fork inherited it and closes last. Buffers, pipe state, shaders, queries and losses belong to the open
+(`gpusrv::FileId`); handles are numbered for all clients but only the open that made one can use it. Two opens of one
+process share nothing, except through shared buffers (`docs/gpu-shared-memory.md`). libGL keeps one open for all its
+contexts; libvk opens one per VkDevice (`vki::DrmFile`) beside the instance's, which only asks what the device offers.
+The screen (`can_access_scanout`), the memory objects that the server maps and
+the guilty resets stay with the process: the screen and the mappings are given up with its last open. A request with a
+fid the server does not know, from an open of a server before it, is answered with `kErrReset`. Unfinished command
+streams take turns by process first, then by open.
+
 ## GPU resets
 
 A reset takes all queued work of an engine, also that of other clients. Each client learns about its own losses:
@@ -549,9 +569,10 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
 - Work that makes progress without end is stopped, too: on Intel one request has 10 s (`intel-common/hang.h`).
   Until then the server may wait and answer nobody. The kernel ends a request after 5 s (`kErrTimedOut`), so a program beside it
   can lose a frame with an error before the reset comes: in GL `GL_INVALID_OPERATION`, and glgears ends.
-- After three guilty resets (`kMaxGuilty`) the server refuses all commands of that process with `kErrReset` and reports
-  `kResetGpuDown` to it: a new Vulkan device fails with `VK_ERROR_DEVICE_LOST`, a GL context with reset notification is lost.
-  Closing the device does not help, the count stays until the process ends. Requests shared by several clients count for none.
+- After three guilty resets (`kMaxGuilty`) of all opens of a process the server refuses all its commands with `kErrReset`
+  and reports `kResetGpuDown` to it: a new Vulkan device fails with `VK_ERROR_DEVICE_LOST`, a GL context with reset
+  notification is lost. Each open reports only its own guilty resets. Closing the device does not help, the count stays
+  until the process ends (`Offenders`). Requests shared by several clients count for none.
 - Known limit: a child process starts at 0, and work of a process that has ended or closed the device before the reset is not
   counted. A program that wants to do harm can still take the GPU for 10 s at a time. GPU time would have to be shared out
   fairly between processes; more counting does not solve it.
@@ -575,6 +596,8 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   `wide_*` and `tall_stencil` copy depth and stencil that take more than one surface of 16384 texels on Intel GPUs.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.
+- `gpu/gpu-srv/test/run_file.sh`: two opens of one process, forks that close first or last, handles of another open,
+  guilty resets over two opens, the screen until the last open.
 - `vklost` (`user/vklost/main.cc`): an endless draw on real hardware with two other processes (`vklost busy` while
   other programs draw); `vklost long`: a draw that makes progress for hours; `vklost refused`: three resets, then the refusal.
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,
