@@ -294,7 +294,7 @@ void direct_state() {
 
 } // namespace
 
-void gl4_tests(void (*check)(const char* name, bool ok)) {
+void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char* name)) {
     GLint major = 0, minor = 0;
     glGetIntegerv(GL_MAJOR_VERSION, &major), glGetIntegerv(GL_MINOR_VERSION, &minor);
     if (major * 10 + minor < 32) return;
@@ -303,6 +303,7 @@ void gl4_tests(void (*check)(const char* name, bool ok)) {
     GLuint vao, fb, tex;
     auto run = [&](const char* name, auto&& test) {
         if (!has(name)) return;
+        if (skip(name)) return (void)printf("[SKIP] %s\n", name);
         g_ok = true;
         glGenVertexArrays(1, &vao), glBindVertexArray(vao);
         glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex), glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, kN, kN, 0, GL_RGBA, GL_FLOAT, nullptr);

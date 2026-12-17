@@ -2300,6 +2300,7 @@ void glFinish() {
 }
 
 GLenum glGetError() {
+    if (!ctx().ready) return GL_NO_ERROR;
     if (ctx().in_begin) return set_err(GL_INVALID_OPERATION), GL_NO_ERROR;
     const GLenum e = ctx().last_error;
     ctx().last_error = GL_NO_ERROR;
@@ -2350,7 +2351,7 @@ uint32_t glint::max_cube_size() {
 uint32_t max_rect_size() { return ctx().glsl && fixed_target_ok(kTgtRect) ? max_tex_size() : 0u; }
 
 const GLubyte* glGetString(GLenum name) {
-    if (begin_reject()) return nullptr;
+    if (query_reject()) return nullptr;
     if (name == GL_VENDOR)     return reinterpret_cast<const GLubyte*>("krnl");
     if (name == GL_RENDERER)   return reinterpret_cast<const GLubyte*>(ctx().driver[0] ? ctx().driver : "krnl-sw");
     if (name == GL_VERSION && hw_fixed(ctx())) return reinterpret_cast<const GLubyte*>(fixed_version());
@@ -2365,7 +2366,7 @@ const GLubyte* glGetString(GLenum name) {
 }
 
 const GLubyte* glGetStringi(GLenum name, GLuint index) {
-    if (begin_reject()) return nullptr;
+    if (query_reject()) return nullptr;
     if (name != GL_EXTENSIONS) return set_err(GL_INVALID_ENUM), nullptr;
     const char* s = extension_name(index);
     if (!s) set_err(GL_INVALID_VALUE);
@@ -2626,7 +2627,7 @@ static int array_state(const GlContext& g, GLenum pname) {
 }
 
 void glGetIntegerv(GLenum pname, GLint* params) {
-    if (begin_reject()) return;
+    if (query_reject()) return;
     if (enum_removed(pname)) return set_err(GL_INVALID_ENUM);
     if (!params || glsl_get_integer(pname, params)) return;
     if (GLint64 ns; pname == GL_TIMESTAMP && gl_timestamp(ns)) return (void)(*params = static_cast<GLint>(ns < 0x7fffffff ? ns : 0x7fffffff));
@@ -2907,7 +2908,7 @@ int glint::state_count(GLenum pname) {
 }
 
 void glGetFloatv(GLenum pname, GLfloat* params) {
-    if (begin_reject()) return;
+    if (query_reject()) return;
     if (enum_removed(pname)) return set_err(GL_INVALID_ENUM);
     if (!params || get_float_state(pname, params)) return;
     const GlContext& g = ctx();
@@ -2934,7 +2935,7 @@ void glGetFloatv(GLenum pname, GLfloat* params) {
 }
 
 void glGetDoublev(GLenum pname, GLdouble* params) {
-    if (begin_reject()) return;
+    if (query_reject()) return;
     if (enum_removed(pname)) return set_err(GL_INVALID_ENUM);
     if (!params) return;
     GLfloat fv[16]{};
@@ -3640,7 +3641,7 @@ void glGetTexEnviv(GLenum target, GLenum pname, GLint* params) {
 }
 
 void glGetBooleanv(GLenum pname, GLboolean* params) {
-    if (begin_reject()) return;
+    if (query_reject()) return;
     if (enum_removed(pname)) return set_err(GL_INVALID_ENUM);
     if (!params) return;
     if (const int v = cap_state(pname); v >= 0) {
@@ -7805,16 +7806,27 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glUniform3iv),
         GL_PROC(glUniform4iv),
         GL_PROC(glUniform1ui),
+        GL_PROC_ALIAS(glUniform1uiEXT, glUniform1ui),
         GL_PROC(glUniform2ui),
+        GL_PROC_ALIAS(glUniform2uiEXT, glUniform2ui),
         GL_PROC(glUniform3ui),
+        GL_PROC_ALIAS(glUniform3uiEXT, glUniform3ui),
         GL_PROC(glUniform4ui),
+        GL_PROC_ALIAS(glUniform4uiEXT, glUniform4ui),
         GL_PROC(glUniform1uiv),
+        GL_PROC_ALIAS(glUniform1uivEXT, glUniform1uiv),
         GL_PROC(glUniform2uiv),
+        GL_PROC_ALIAS(glUniform2uivEXT, glUniform2uiv),
         GL_PROC(glUniform3uiv),
+        GL_PROC_ALIAS(glUniform3uivEXT, glUniform3uiv),
         GL_PROC(glUniform4uiv),
+        GL_PROC_ALIAS(glUniform4uivEXT, glUniform4uiv),
         GL_PROC(glGetUniformuiv),
+        GL_PROC_ALIAS(glGetUniformuivEXT, glGetUniformuiv),
         GL_PROC(glBindFragDataLocation),
+        GL_PROC_ALIAS(glBindFragDataLocationEXT, glBindFragDataLocation),
         GL_PROC(glGetFragDataLocation),
+        GL_PROC_ALIAS(glGetFragDataLocationEXT, glGetFragDataLocation),
         GL_PROC(glBindFragDataLocationIndexed),
         GL_PROC(glGetFragDataIndex),
         GL_PROC(glUniformMatrix2fv),

@@ -1319,6 +1319,8 @@ inline bool begin_reject(const char* where = __builtin_FUNCTION()) {
     set_err(GL_INVALID_OPERATION, where);
     return true;
 }
+// Queries without a current context return nothing, as in Mesa (the spec leaves them undefined)
+inline bool query_reject() { return !ctx().ready || begin_reject(); }
 
 // Shared prologue of display-list commands (GL 2.1 section 5.4): records fn while a list is compiled,
 // runs it once unrecorded in GL_COMPILE_AND_EXECUTE, else rejects it between Begin and End.

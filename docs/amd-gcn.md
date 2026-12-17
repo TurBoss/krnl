@@ -343,6 +343,41 @@ verified.
 - **Queries:** results that are not collected once the ring is down are kLost, with or without
   waiting.
 - **Open:** no GRBM/SRBM soft reset and CP restart after a timeout (amdgpu gfx_v*_soft_reset).
+- **Scratch ring:** SPI_TMPRING_SIZE / COMPUTE_TMPRING_SIZE WAVES is 32 per active CU, at least
+  32, as radeonsi's max_scratch_waves. WAVESIZE is in 1 KiB units, with one KiB added to make it
+  odd. The CU count comes from the per-engine bitmaps CC_GC_SHADER_ARRAY_CONFIG |
+  GC_USER_SHADER_ARRAY_CONFIG (INACTIVE_CUS), with engines and CUs per array taken from amdgpu's
+  early init. Polaris has neither in a table here (amdgpu reads them from ATOM GFX_Info), so it
+  counts up to 4 engines of 16 CUs. A count that is too high only costs VRAM.
+  - The Kabini (2 CUs) locks up on the first scratch draw with WAVES 1024 or 2048. WAVES 64 through
+    1023 and 1100 run. The count therefore never is a multiple of 1024. This does not depend on the
+    ring size (819 and 820 waves of 5 KiB both run).
+- **/dev/fb0/ctl:** resets=, gart_kib=, scratch=<waves>x<bytes per wave>, and cus= (active CUs). After a timeout,
+  lost= gives where (s: ring space, i: idle fence), GRBM_STATUS/2, CP_STAT, rptr/wptr, the last
+  packet header, the fences done and waited for, and ops: the last 32 pipe operations, oldest
+  first. The letters are D draw, C clear, W write, Y copy, T/R texture write/read, B blit,
+  G blit region, X dispatch, and i idle fence. draw= describes the last draw: primitive, count,
+  indexed, instances; colour 0 and depth format:size; VS and FS VGPRs/SGPRs/scratch/params; and
+  the fragment textures unit:format:size:target:levels:layout:pitch@VRAM KiB+bytes. tex= then
+  gives the raw fragment T# and S# dwords of units 0 and 1.
+- **Display:** scanout=<offset in VRAM, decimal>:<GRPH_PITCH>:<GRPH_CONTROL>:<GRPH_UPDATE>:<X
+  end>x<Y end>, and cursor=<offset>:<CUR_CONTROL>:<CUR_POSITION>:<CUR_SIZE>. Both are read back
+  from the DCE registers. A vsync flip goes through the ring: an EOP fence after the frame, the
+  address written by WRITE_DATA, then WAIT_REG_MEM until GRPH_SURFACE_UPDATE_PENDING (bit 2) clears,
+  so later draws into the old front buffer wait for vblank and gpu-srv does not (ring_flips= in ctl).
+- **Debug settings** (`echo set <key> <value> > /dev/fb0/ctl`): scratch_waves N caps the
+  scratch ring at N waves (0: computed). scratch_even 1 drops the extra KiB that makes WAVESIZE
+  odd. sync 1 waits for the GPU after every draw, so lost= names the draw that hangs.
+  tex_2d 0 keeps compressed textures created afterwards in 1D tiling (default 1: 2D where radeonsi
+  picks it).
+  tex_nobc 1 samples compressed textures as 32-bit block channels. cpu_flip 1 waits for vsync flips
+  on the CPU. trace 1 follows the ring's context registers and shows, for the last 12 draws, trace=<draw
+  serial>,<register>=<value> of the DB, scissor, viewport 0, CB_COLOR0 and MSAA registers that are not 0. It also logs
+  op=<name>:<values>/ok|no(reason) for the 2D fills and blits, pipe blits, texture writes and draws (vertex and
+  index sums as the CPU sees them), and vbnow= the vertex sums read again. upload_gpu 0 makes texture uploads CPU copies after an idle wait. novsync 1 makes every flip immediate (Quake timedemo: 45.3 fps, 30.8 with vsync).
+  ctl also shows mc= (MC_VM_FB_LOCATION, AGP_TOP/BOT/BASE, system aperture low/high/default) and vga=
+  (VGA_RENDER_CONTROL, VGA_HDP_CONTROL, VGA_MEMORY_BASE_ADDRESS and _HIGH, D1..D6VGA_CONTROL). Init turns the legacy
+  VGA render engine and its memory access off as amdgpu does; left on, it redraws its text buffer into VRAM on a timer.
 
 ## Rasterization
 

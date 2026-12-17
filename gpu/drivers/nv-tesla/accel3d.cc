@@ -676,19 +676,6 @@ uint32_t emit_linkage(Pb* pb_, const Prog& vs, const Prog& fp, uint32_t rs_flags
     return m;
 }
 
-void zeta_bind(Pb& pb, const ZSurf* z) {
-    if (!z) {
-        pb.mthd(k3d, mZetaEnable, 0);
-        return;
-    }
-    constexpr uint32_t kFmt[] = {kZetaZ24S8, kZetaZ32, kZetaZ32S8};
-    const uint64_t va = z->va ? z->va : zeta_view(z->fmt) + z->vram;
-    // tile mode 0: one GOB per block; layers layer_bytes apart (nv50_validate_fb: bit 16 for a single layer)
-    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), kFmt[z->fmt], 0, static_cast<uint32_t>(z->layer_bytes >> 2));
-    pb.mthd(k3d, mZetaEnable, 1);
-    pb.mthd(k3d, mZetaHoriz, z->width_al, z->height_al, (z->layers > 1 ? 0u : 1u << 16) | z->layers);
-}
-
 namespace {
 
 void rt_pitch(Pb& pb, uint64_t vram, uint32_t pitch_bytes, uint32_t w, uint32_t h) {
@@ -886,6 +873,7 @@ void csurf_dirty(Device& d, uint64_t vram, uint64_t bytes) {
     Accel* a = d.accel;
     if (!a) return;
     pad_dirty(d, vram, bytes);
+    pipe_texels(d, vram, bytes);
     for (size_t i = 0; i < a->cs.size(); ++i) {
         CSurf& c = a->cs[i];
         if (bytes && (c.key >= vram + bytes || vram >= c.key + csurf_span(c))) continue;
@@ -1695,7 +1683,7 @@ void hw_wait_idle(FbDev* self) {
     batch_flush(d);
     resolve(d);
     csurf_dirty(d); // the CPU may write any surface next
-    if (fence_wait(d, fence_emit(d))) (void)d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
+    (void)gr_drain(d);
 }
 
 // A CPU read needs only the read rectangle of a colour copy written back; the copy keeps rendering.
@@ -1731,7 +1719,7 @@ bool hw_sync_read(FbDev* self, uint64_t vram_off, uint32_t x, uint32_t y, uint32
         if (a.zs[i].active && key >= a.zs[i].key && key < a.zs[i].key + zeta_span(a.zs[i]) && !zeta_resolve_one(d, a.zs[i]))
             return false;
     // Also covers engines still writing the pitch surface directly: the fence passes before PGRAPH finishes
-    return fence_wait(d, fence_emit(d)) && d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
+    return gr_drain(d);
 }
 
 } // namespace
@@ -1782,7 +1770,7 @@ bool report_wait(Device& d, uint32_t seq) {
     // A fence timeout reports a lost channel; PGRAPH idle without the report is a driver error
     ++d.stage.stats.idle_waits;
     d.log("stage: no report after 2 s, waiting for ", seq, " report holds ", abi::le32_to_cpu(*stage_report(d)));
-    return fence_wait(d, fence_emit(d)) && d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); }) && done();
+    return gr_drain(d) && done();
 }
 
 bool slot_wait(Device& d, uint32_t& seq) {
@@ -2029,7 +2017,7 @@ bool init_classes(Device& d) {
 // Readback self-test: 3D clears of a pitch colour target and of a Z24S8 zeta, compared with the CPU.
 // Any mismatch keeps the device on 2D.
 void gpu_idle(Device& d) {
-    if (fence_wait(d, fence_emit(d))) (void)d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
+    (void)gr_drain(d);
     gr_poll_errors(d);
     fifo_poll_errors(d);
 }
@@ -2553,7 +2541,7 @@ bool hw_fence_passed(FbDev* self, uint64_t token) { return report_done(dev(self)
 void hw_vram_retire(FbDev* self, uint64_t vram_off, uint64_t bytes) {
     Device& d = dev(self);
     batch_flush(d);
-    if (fence_wait(d, fence_emit(d))) (void)d.mmio.wait(2000 * kMsec, [&] { return gr_idle(d); });
+    (void)gr_drain(d);
     hw_vram_free(self, vram_off, bytes);
 }
 
@@ -2630,8 +2618,7 @@ void accel3d_lost(Device& d) {
     b.pipe_tex_views = false;
     b.pipe_query_create = nullptr; // pipe_query_destroy stays: gpu-srv still frees its objects
     b.pipe_query_begin = nullptr;
-    b.pipe_query_end = nullptr;
-    b.pipe_query_result = nullptr;
+    b.pipe_query_end = nullptr; // pipe_query_result stays: results not collected yet are lost
     d.log("accel3d: channel lost, 3D acceleration disabled");
 }
 
