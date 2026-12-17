@@ -2430,6 +2430,13 @@ void Parser::io_block(const Quals& q) {
     if (mem.empty()) error(nm, "interface block must have at least one member");
     if (q.loc == kNone && with_loc && without) error(nm, "either all or none of the members need a location in a block without one");
     if (q.component != kNone) error(q.at, "layout(component) does not apply to blocks");
+    // GL_ARB_enhanced_layouts: the offset of an aggregate containing a double is a multiple of 8
+    if (q.xfb_offset != kNone && q.xfb_offset % 8)
+        for (const Symbol& s : mem)
+            if (has_base(sh, s.type, Base::kDouble)) {
+                error(q.at, "layout(xfb_offset) of a block with doubles must be a multiple of 8");
+                break;
+            }
     IoBlock b;
     b.name = nm.val, b.qual = q.q, b.count = static_cast<uint32_t>(mem.size());
     Token inst = nm;
