@@ -186,10 +186,11 @@ constexpr uint32_t active_slot(abi::PipeQueryType t, uint32_t stream) {
 }
 
 // Queries counting draws, whose driver intervals may be open: draws of other clients must not reach them.
-constexpr bool prims_query(abi::PipeQueryType t) {
-    return t == abi::PipeQueryType::kPrimsGenerated || t == abi::PipeQueryType::kPrimsWritten;
-}
-constexpr bool draw_query(abi::PipeQueryType t) { return t == abi::PipeQueryType::kSamplesPassed || prims_query(t); }
+using QT = abi::PipeQueryType;
+constexpr bool prims_query(QT t) { return t == QT::kPrimsGenerated || t == QT::kPrimsWritten; }
+constexpr bool stat_query(QT t) { return static_cast<uint32_t>(t) >= abi::kPipeQueryStatFirst; }
+constexpr bool dispatch_query(QT t) { return t == QT::kCsInvocations; }
+constexpr bool draw_query(QT t) { return t == QT::kSamplesPassed || prims_query(t) || (stat_query(t) && !dispatch_query(t)); }
 QueryObj* g_open[kQuerySlots] = {};
 
 float f32(uint32_t u) {
@@ -368,20 +369,27 @@ QueryObj* find_query(PipeClient& pc, uint32_t id) {
     return nullptr;
 }
 
-// Opens the driver intervals of the client's draw queries for a hardware draw; other intervals close first.
-void query_for_draw(fb::FbDev* dev, PipeClient& pc) {
+// Opens the driver intervals of the client's draw (dispatch) queries for hardware work; other intervals close first.
+void query_for(fb::FbDev* dev, PipeClient& pc, bool (*kind)(QT), bool sw) {
     for (uint32_t i = 0; i < kQuerySlots; ++i) {
         QueryObj* q = pc.active_q[i];
         QueryObj*& open = g_open[i];
         if (open && open != q) query_close(dev, open);
-        if (!q || !draw_query(q->type) || pc.sw_draw || open == q || !hw_queries(dev)) continue;
+        if (!q || !kind(q->type) || sw || open == q || !hw_queries(dev)) continue;
         reason_clear(dev);
         if (query_hw(dev, *q) && dev->pipe_query_begin(dev, q->hw)) open = q;
-        else sw_used_driver(dev, kOpQuery); // this draw is not counted
+        else sw_used_driver(dev, kOpQuery); // this work is not counted
     }
+}
+
+void query_for_draw(fb::FbDev* dev, PipeClient& pc) {
+    query_for(dev, pc, draw_query, pc.sw_draw);
     pc.st.count_samples = query_open(pc.samples_q());
-    pc.st.count_prims = false;
-    for (const QueryObj* q : g_open) pc.st.count_prims |= q && prims_query(q->type);
+    pc.st.count_prims = pc.st.count_stats = false;
+    for (const QueryObj* q : g_open) {
+        pc.st.count_prims |= q && prims_query(q->type);
+        pc.st.count_stats |= q && stat_query(q->type) && draw_query(q->type);
+    }
 }
 
 // Software addressing of surfaces resolved now: a lost channel clears pipe_draw and must not switch it later.
@@ -1469,12 +1477,15 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Draw&
     bool count = pc.so_append;
     for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i)
         count |= pc.active(abi::PipeQueryType::kPrimsGenerated, i) || pc.active(abi::PipeQueryType::kPrimsWritten, i);
+    for (uint32_t i = 0; i < abi::kPipeQueryStats; ++i) count |= pc.active_q[abi::kPipeQueryStatFirst + i] != nullptr;
     if (!g_sw_backend.draw(sm.base, sm.extent, pc.st, d, samples, count ? &prims : nullptr)) return abi::kErrInval;
     for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i) {
         if (QueryObj* q = pc.active(abi::PipeQueryType::kPrimsGenerated, i)) q->sw += prims.stream[i].generated;
         if (QueryObj* q = pc.active(abi::PipeQueryType::kPrimsWritten, i)) q->sw += prims.stream[i].written;
         pc.so_vertices[i] += prims.stream[i].vertices;
     }
+    for (uint32_t i = 0; i < abi::kPipeQueryStats; ++i)
+        if (QueryObj* q = pc.active_q[abi::kPipeQueryStatFirst + i]) q->sw += prims.stats[i];
     pc.st.dirty = 0;
     return 0;
 }
@@ -1527,9 +1538,20 @@ bool sw_linear_compute(const pipe::State& st) {
 }
 
 // Commands run in order: software dispatches wait for the GPU, which then sees their writes in memory.
+// Invocations of a software dispatch; indirect group counts are read where the backend reads them
+uint64_t cs_invocations(const SwMem& sm, const pipe::State& st, const pipe::Dispatch& d) {
+    uint64_t n = uint64_t{st.cs_ir->local_size[0]} * st.cs_ir->local_size[1] * st.cs_ir->local_size[2];
+    if (d.indirect.size < 12) return n * d.groups[0] * d.groups[1] * d.groups[2];
+    if (d.indirect.vram > sm.extent || sm.extent - d.indirect.vram < 12) return 0;
+    const auto* p = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(sm.base) + d.indirect.vram);
+    for (uint32_t i = 0; i < 3; ++i) n *= abi::rd_le32(p + i * 4);
+    return n;
+}
+
 int32_t run_dispatch(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::Dispatch& d) {
     if (const int32_t r = resolve_compute(dev, pc, pid, false)) return r;
     const SwMem sm(dev);
+    query_for(dev, pc, dispatch_query, pc.sw_dispatch);
     if (!pc.sw_dispatch) {
         reason_clear(dev);
         if (dev->pipe_dispatch(dev, pc.st, d)) return driver_ok(dev, kOpDispatch), ++g_pipe_hw_dispatches, 0;
@@ -1539,7 +1561,9 @@ int32_t run_dispatch(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const pipe::D
     if (hw_mode(dev)) sw_used(dev, kOpDispatch, dev->pipe_dispatch ? "compute shader in software" : "no driver compute");
     ++g_pipe_sw_dispatches;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
-    return g_sw_backend.dispatch(sm.base, sm.extent, pc.st, d) ? 0 : abi::kErrInval;
+    if (!g_sw_backend.dispatch(sm.base, sm.extent, pc.st, d)) return abi::kErrInval;
+    if (QueryObj* q = pc.active(abi::PipeQueryType::kCsInvocations)) q->sw += cs_invocations(sm, pc.st, d);
+    return 0;
 }
 
 // Time queries: a driver timer brackets the GPU work, otherwise the CPU clock after the GPU idles.
@@ -1605,6 +1629,11 @@ int32_t query_begin(fb::FbDev* dev, PipeClient& pc, uint32_t id, uint32_t what, 
         q->id = id;
     }
     if (g_fixed && draw_query(t)) return abi::kErrNotImpl; // nothing counts samples or primitives
+    if (stat_query(t)) {
+        abi::PipeCaps caps;
+        pipe_caps(dev, caps);
+        if (!(caps.features2 & abi::kPipeFeat2PipelineStats)) return abi::kErrNotImpl;
+    }
     if (!(flags & abi::kPipeQueryResume) || q->type != t || q->stream != stream) {
         query_reset(dev, *q);
         q->losses = pc.losses ? pc.losses->total() : 0;
@@ -1627,7 +1656,7 @@ int32_t query_end(fb::FbDev* dev, PipeClient& pc, uint32_t id) {
         timestamp_end(dev, *q);
     } else {
         // A query without draws still completes after the work before it
-        if (!q->hw && hw_queries(dev)) query_for_draw(dev, pc);
+        if (!q->hw && hw_queries(dev)) dispatch_query(q->type) ? query_for(dev, pc, dispatch_query, false) : query_for_draw(dev, pc);
         if (query_open(q)) query_close(dev, g_open[active_slot(q->type, q->stream)]);
     }
     q->active = false;
@@ -2025,6 +2054,13 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, uint32_t pid, const uint8_t* c
         st.ds.stencil = arg(1) & abi::kPipeDsStencil;
         st.ds.depth_func = static_cast<abi::PipeCompare>(arg(2) & 7);
         st.ds.front = stencil(cmd + 12), st.ds.back = stencil(cmd + 40);
+        st.ds.bounds = arg(1) & abi::kPipeDsDepthBounds;
+        if (st.ds.bounds) {
+            abi::PipeCaps caps;
+            pipe_caps(dev, caps);
+            if (!need(19) || !(caps.features2 & abi::kPipeFeat2DepthBounds)) return abi::kErrInval;
+            st.ds.zmin = argf(17), st.ds.zmax = argf(18);
+        }
         st.dirty |= pipe::kDirtyDs;
         return 0;
     case GpuCmdOp::kPipeSetRaster: {

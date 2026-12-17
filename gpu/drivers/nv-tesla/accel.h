@@ -109,7 +109,19 @@ struct Prog {
     bool img_shell = false, img_failed = false;
     G80ImgFmt img_key[32] = {}; // per IR image unit
     gpu::Vec<Prog*> img_variants;
+    // Fragment program variants: colour results clamped per render target (blend shadows), antialiased line
+    // coverage (line_aa_fs); key clamp_unorm | clamp_snorm << 8 | broadcast targets << 16 | kVariantLineAa
+    uint32_t variant_key = 0;
+    gpu::Vec<Prog*> variants;
+    uint32_t line_cb = 0; // program c[line_cb] (0 = none) holds the line_aa_params() constants
+    // Vertex programs: geometry programs for antialiased lines (line_aa_gs), per flat output mask and provoking vertex
+    struct LineGs {
+        uint64_t key;
+        Prog* gs;
+    };
+    gpu::Vec<LineGs> line_gs;
 };
+inline constexpr uint32_t kVariantLineAa = 1u << 24;
 
 // Zeta surface: a block-linear Z24S8 copy (storage type 0x20) of a pitch Z24S8 gpu-srv BO. The BO stays the
 // CPU-visible layout; `active` means the copy is newer and resolve() writes it back with a 2D copy.
@@ -121,7 +133,8 @@ struct ZSurf {
     uint32_t last_use = 0;
     bool active = false;
     uint8_t fmt = 0; // ZetaFmt
-    uint64_t va = 0; // set: bound in place at this address (multisampled depth), no copy
+    uint64_t va = 0; // set: bound in place at this address (multisampled or driver-layout depth), no copy
+    uint32_t tile = 0; // tile mode of the storage
     // layered target: layers images src_stride apart in the BO and layer_bytes apart in the copy
     uint32_t layers = 1;
     uint64_t src_stride = 0, layer_bytes = 0;
@@ -206,7 +219,7 @@ enum : uint32_t {
     mClearStencil = 0x0da0, mPolyModeFront = 0x0dac, mPolySmooth = 0x0db4, mPolyOffsetPoint = 0x0dc0,
     mWatchdog = 0x0de4, mPrimRestartDa = 0x0de8, mWindowOffset = 0x0df8, mScissorEnable = 0x0e00,
     mCbAddr = 0x0f00, mCbData = 0x0f04, mGpAddress = 0x0f70, mVpAddress = 0x0f7c, mRunout = 0x0f84,
-    mColorMaskCommon = 0x0f90, mFpAddress = 0x0fa4, mUnk0fdc = 0x0fdc, mZetaAddress = 0x0fe0,
+    mColorMaskCommon = 0x0f90, mDepthBoundsRange = 0x0f9c, mFpAddress = 0x0fa4, mUnk0fdc = 0x0fdc, mZetaAddress = 0x0fe0,
     mScreenScissor = 0x0ff4, mVtxPerInstance = 0x1000, mVtxLimit = 0x1080, mVertexIdBase = 0x1118,
     mRtControl = 0x121c, mRtArrayMode = 0x1224, mZetaHoriz = 0x1228, mLinkedTsc = 0x1234, mRtHoriz = 0x1240,
     mCbDefAddress = 0x1280, mFpResultCount = 0x1298, mDepthTest = 0x12cc, mShadeModel = 0x12d4,
@@ -355,6 +368,7 @@ void pipe_after_cp(Device& d, Pb& pb);
 // Compute sampler units: TIC/TSC index of unit u in tic[u] for the bits of mask (kHwUnits entries)
 bool pipe_cp_textures(Device& d, const gpu::pipe::State& st, const Prog& pr, uint32_t* tic, uint32_t& mask, bool& written);
 const Prog* pipe_cp_variant(Device& d, Prog& base, const gpu::pipe::State& st);
+void pipe_cs_invocations(Device& d, uint64_t n); // adds a dispatch to the open kCsInvocations query
 inline constexpr uint32_t kPipeAfterCpWords = 8;
 void code_free(Device& d, Prog& pr);
 void batch_flush(Device& d);
@@ -405,8 +419,8 @@ template <class W> void zeta_bind(W& pb, const ZSurf* z) {
     }
     constexpr uint32_t kFmt[] = {kZetaZ24S8, kZetaZ32, kZetaZ32S8};
     const uint64_t va = z->va ? z->va : zeta_view(z->fmt) + z->vram;
-    // tile mode 0: one GOB per block; layers layer_bytes apart (nv50_validate_fb: bit 16 for a single layer)
-    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), kFmt[z->fmt], 0, static_cast<uint32_t>(z->layer_bytes >> 2));
+    // layers layer_bytes apart (nv50_validate_fb: bit 16 for a single layer)
+    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), kFmt[z->fmt], z->tile, static_cast<uint32_t>(z->layer_bytes >> 2));
     pb.mthd(k3d, mZetaEnable, 1);
     pb.mthd(k3d, mZetaHoriz, z->width_al, z->height_al, (z->layers > 1 ? 0u : 1u << 16) | z->layers);
 }

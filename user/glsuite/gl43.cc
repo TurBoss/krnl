@@ -21,7 +21,7 @@ constexpr GLuint kAny = 0x5a5a5a5au; // an expected word that is not compared
 
 struct Words {
     explicit Words(size_t count) : n(count), w(static_cast<GLuint*>(calloc(count ? count : 1, 4))) {
-        if (!w) printf("  no memory for %u words\n", static_cast<unsigned>(count)), n = 0, g_ok = false;
+        if (!w) printf("  no memory for %u words\n", static_cast<unsigned>(count)), n = 0, g_ok = false, g_no_memory = true;
     }
     ~Words() { free(w); }
     Words(const Words&) = delete;
@@ -1048,6 +1048,31 @@ void clip_control() {
     glDeleteProgram(p);
 }
 
+// Depth clamping limits the tested and stored depth to the depth range, also one that the shader writes, but not gl_FragCoord.z
+void clamped_depth() {
+    DepthStencil ds(GL_DEPTH_COMPONENT32F);
+    const char* const vs = "uniform float z; void main() { gl_Position = vec4((gl_VertexID & 1) * 4 - 2, (gl_VertexID >> 1) * 4 - 2, z, 1); }";
+    const GLuint p[2] = {pipeline(vs, "out vec4 o; void main() { o = vec4(gl_FragCoord.z, 0, 0, 1); }"),
+                         pipeline(vs, "uniform float d; out vec4 o; void main() { gl_FragDepth = d; o = vec4(gl_FragCoord.z, 0, 0, 1); }")};
+    static const struct { bool clamp; float z, write, coord, depth; } kCase[] = { // range 0.25 to 0.75; write < -1: no depth from the shader
+        {true, 3, -2, 1.25f, 0.75f},  {true, -3, -2, -0.25f, 0.25f}, {true, 0.5f, -2, 0.625f, 0.625f}, {true, 0, 0.875f, 0.5f, 0.75f},
+        {true, 3, 0.125f, 1.25f, 0.25f}, {true, -3, 0.5f, -0.25f, 0.5f}, {false, 0.5f, -2, 0.625f, 0.625f}, {false, 0, 0.875f, 0.5f, 0.875f}};
+    glEnable(GL_DEPTH_TEST), glDepthFunc(GL_ALWAYS), glDepthRange(0.25, 0.75);
+    for (const auto& c : kCase) {
+        const GLuint prog = p[c.write > -1];
+        glUseProgram(prog), c.clamp ? glEnable(GL_DEPTH_CLAMP) : glDisable(GL_DEPTH_CLAMP);
+        glUniform1f(glGetUniformLocation(prog, "z"), c.z), glUniform1f(glGetUniformLocation(prog, "d"), c.write);
+        clear(), glClear(GL_DEPTH_BUFFER_BIT), glDrawArrays(GL_TRIANGLE_STRIP, 0, 4), read(), expect(13, 9, c.coord, 0, 0, 1e-5f);
+        GLfloat z = -1;
+        glReadPixels(13, 9, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &z);
+        if (!close(z, c.depth, 1e-6f))
+            printf("  depth %d instead of %d, z %d, written %d (1/1000)\n", static_cast<int>(z * 1000), static_cast<int>(c.depth * 1000),
+                   static_cast<int>(c.z * 1000), static_cast<int>(c.write * 1000)), g_ok = false;
+    }
+    glDisable(GL_DEPTH_CLAMP), glDepthRange(0, 1), glDepthFunc(GL_LESS), glDisable(GL_DEPTH_TEST);
+    for (const GLuint x : p) glDeleteProgram(x);
+}
+
 void texture_sub_image() {
     static const Shape kCase[] = {{GL_TEXTURE_2D_ARRAY, "", "", "", 16, 16, 5, nullptr}, {GL_TEXTURE_3D, "", "", "", 16, 16, 10, nullptr}, {GL_TEXTURE_CUBE_MAP, "", "", "", 16, 16, 6, nullptr}};
     for (const Shape& s : kCase) {
@@ -1502,6 +1527,7 @@ constexpr Test kTests[] = {
     {"vs_atomic_counters", vs_counters, {COUNTER}, GL_MAX_VERTEX_ATOMIC_COUNTERS},
     {"gs_storage", gs_storage, {SSBO}, GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS},
     {"clip_control", clip_control, {"GL_ARB_clip_control", "GL_ARB_depth_buffer_float"}},
+    {"clamped_depth", clamped_depth, {"GL_ARB_depth_clamp", "GL_ARB_depth_buffer_float"}},
     {"texture_sub_image", texture_sub_image, {"GL_ARB_get_texture_sub_image", "GL_ARB_texture_storage"}},
     {"compressed_levels", compressed_levels, {"GL_EXT_texture_compression_s3tc"}},
     {"depth_levels", depth_levels, {"GL_ARB_texture_storage"}},
@@ -1530,17 +1556,17 @@ void gl43_tests(void (*check)(const char* name, bool ok), void (*skip)(const cha
             skip(t.name, missing);
             continue;
         }
-        g_ok = true;
+        g_ok = true, g_no_memory = false;
         GLuint vao, fb, tex;
         glGenVertexArrays(1, &vao), glBindVertexArray(vao);
         glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex), glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, kN, kN, 0, GL_RGBA, GL_FLOAT, nullptr), glBindTexture(GL_TEXTURE_2D, 0);
         glGenFramebuffers(1, &fb), glBindFramebuffer(GL_FRAMEBUFFER, fb), glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
         glViewport(0, 0, kN, kN);
         t.run();
-        if (const GLenum e = glGetError()) printf("  error %x\n", e), g_ok = false;
-        while (glGetError()) {}
+        while (const GLenum e = glGetError()) printf("  error %x\n", e), g_ok = false, g_no_memory |= e == GL_OUT_OF_MEMORY;
         glUseProgram(0), glBindFramebuffer(GL_FRAMEBUFFER, 0), glBindVertexArray(0);
         glDeleteFramebuffers(1, &fb), glDeleteTextures(1, &tex), glDeleteVertexArrays(1, &vao);
+        if (g_no_memory) printf("  no memory\n");
         check(t.name, g_ok);
     }
     if (gl32) glPopAttrib(), glViewport(vp[0], vp[1], vp[2], vp[3]);

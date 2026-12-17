@@ -2490,10 +2490,11 @@ void stage_stats(Device& d) {
     constexpr uint32_t kStatFlips = 256;
     Staging::Stats& s = d.stage.stats;
     if (++s.flips < kStatFlips) return;
-    if (s.writes || s.tex || s.waits) {
+    if (s.writes || s.tex || s.tex_bar1 || s.waits) {
         d.log("stage: flips ", s.flips, " pipe writes ", s.writes);
         d.log("stage:  bar1 ", s.bar1, " staged ", s.staged);
         d.log("stage:  staged bytes ", s.staged_bytes, " tex ", s.tex);
+        if (s.tex_bar1) d.log("stage:  tex bar1 ", s.tex_bar1);
         d.log("stage:  slot waits ", s.waits, " pgraph idle waits ", s.idle_waits);
         if (s.grown) d.log("stage:  grown by ", s.grown, " allocations, slots ", d.stage.slots.size());
         if (s.shrunk) d.log("stage:  shrunk ", s.shrunk, " times");
@@ -2647,9 +2648,9 @@ void accel3d_lost(Device& d) {
     b.hw_vram_clear = nullptr;
     b.pipe_copy = nullptr;
     b.pipe_blit = nullptr;
-    b.pipe_tex_size = nullptr;
+    b.pipe_tex_size = nullptr, b.pipe_zs_size = nullptr;
     b.pipe_tex_write = nullptr;
-    b.pipe_tex_read = nullptr;
+    b.pipe_tex_read = nullptr, b.pipe_tex_copy = nullptr;
     b.pipe_tex_views = false;
     b.pipe_query_create = nullptr; // pipe_query_destroy stays: gpu-srv still frees its objects
     b.pipe_query_begin = nullptr;

@@ -495,7 +495,9 @@ uint32_t gem_buffer(uint32_t bytes) {
     abi::DrmReq r{};
     r.flags = abi::kGemFlagBuffer;
     r.width = bytes;
-    return gem_create(r);
+    const uint32_t h = gem_create(r);
+    if (!h) set_err(GL_OUT_OF_MEMORY);
+    return h;
 }
 
 // --- Object names -------------------------------------------------------------------------------
@@ -1823,7 +1825,7 @@ uint32_t mirror(uint32_t id, size_t at = 0, size_t n = ~size_t{0}) {
     const GlBuffer* gb = find_buf(g, id);
     if (!gb || !gb->ptr) return 0;
     Mirror* mp = st->mirrors.ensure(id);
-    if (!mp) return 0;
+    if (!mp) return set_err(GL_OUT_OF_MEMORY), 0u;
     Mirror& m = *mp;
     if (gb->seen) glsl_buffer_refresh(id, at, n);
     if (m.gpu) return m.handle;
