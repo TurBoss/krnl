@@ -631,6 +631,9 @@ verified.
 - **Two-sided colours:** an FS variant (kGcnFsTwoSide) interpolates the back colour as the
   parameter after each colour input and selects it where FRONT_FACE is 0. The VS exports
   kBackColor outputs. Without one, SPI_PS_INPUT_CNTL routes the front colour.
+- **Unwritten inputs:** SPI_PS_INPUT_CNTL OFFSET 0x20 takes DEFAULT_VAL: 1 (0, 0, 0, 1) for
+  varyings, 0 for gl_Layer, gl_ViewportIndex and gl_PrimitiveID, which read 0 when nothing
+  writes them. 3 would be (1, 1, 1, 1), as 1.0f bits a huge layer.
 - **Colour clamp:** an FS variant clamps the outputs of float and normalized targets other than
   UNORM to [0, 1] (v_max / v_min, NaN to 0). The CB clamps UNORM targets itself.
 - **FragCoord:** x and z come from the SPI as given. y = POS_Y * s5 + s4, where the PS user

@@ -3283,7 +3283,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     pm4_set_context_reg(emit, kCtxSpiPsInputAddr, fs->ps_input_ena);
     for (uint32_t k = 0u; k < fs->num_params; ++k) {
         const auto& fi = fs->varyings[k];
-        uint32_t cntl = (3u << 8) | (1u << 5); // default (0,0,0,1) if unmatched
+        // unmatched: DEFAULT_VAL 1 (0,0,0,1); integer system values nobody writes read 0 (DEFAULT_VAL 0)
+        const bool sysval = fi.sem == S::Sem::kLayer || fi.sem == S::Sem::kViewport || fi.sem == S::Sem::kPrimitiveId;
+        uint32_t cntl = (sysval ? 0u : 1u << 8) | (1u << 5);
         // unqualified colour inputs follow the flat shading state
         const bool col = fi.sem == S::Sem::kColor || fi.sem == S::Sem::kBackColor;
         const bool flat = fi.interp == S::Interp::kFlat || (col && (st.rs.flags & abi::kPipeRsFlatShade));
