@@ -3159,7 +3159,7 @@ void Parser::function(const Type& ret, const Token& name, const Quals* sub) {
     advance(); // '('
     const char* nm = sh.names.str(name.val);
     if (!builtin && starts_with(nm, "gl_")) error(name, "identifiers starting with 'gl_' are reserved");
-    if ((sh.es || sh.es3) && is_builtin_fn(sh, nm)) error(name, "built-in functions cannot be redefined in GLSL ES");
+    if (sh.es3 && is_builtin_fn(sh, nm)) error(name, "built-in functions cannot be redefined or overloaded in GLSL ES 3.00");
     if (const Ent* e = lookup(name.val); e && (type ? e->kind != kEntSubType : e->kind != kEntFn && (e->kind != kEntVar || !fn_namespace()))) {
         Str m;
         m << "'" << nm << "' redeclared as a " << (type ? "subroutine type" : "function");
@@ -3235,6 +3235,15 @@ void Parser::function(const Type& ret, const Token& name, const Quals* sub) {
     if (!expect(T::kRParen, "expected ')' after parameters")) {
         pop_scope();
         return;
+    }
+    // GLSL ES 1.00 section 8: user code may overload built-in functions but not redefine them
+    if (sh.es && !builtin && params.size() <= sizeof(BuiltinMatch::params) / sizeof(Type)) {
+        Type pt[sizeof(BuiltinMatch::params) / sizeof(Type)];
+        for (size_t i = 0; i < params.size(); ++i) pt[i] = sh.syms[params[i]].type;
+        BuiltinMatch bm;
+        const char* msg = nullptr;
+        if (resolve_builtin(sh, sh.names.str(name.val), pt, static_cast<uint32_t>(params.size()), false, ext.data(), bm, &msg) == 1)
+            error(name, "built-in functions cannot be redefined in GLSL ES");
     }
     // Match an earlier declaration with the same parameter types
     uint32_t fid = kNone;
