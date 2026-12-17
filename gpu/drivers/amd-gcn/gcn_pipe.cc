@@ -4020,18 +4020,19 @@ bool zs_convert_blit(GcnDev* d, const P::Surface& ds, const P::Surface& ss, cons
     return ms_zs_copy(d, ds, dr, ss, tc, aspects, 0u, 0u, b.filter == abi::PipeFilter::kLinear && !P::unscaled(b));
 }
 
-// Scaled single-sampled colour blits that the clip or the surface edges cut (no rectangles for pipe_blit): one draw
-// over the clipped pixels with the source coordinates at their ends
+// Single-sampled colour blits that the clip or the surface edges cut (no rectangles for pipe_blit), unscaled ones only
+// past the source's edges (gpu-srv clips the rest exactly): one draw over the clipped pixels with the source
+// coordinates at their ends
 bool col_span_blit(GcnDev* d, const P::Surface& dsurf, const P::Surface& ssurf, const P::Blit& b) {
-    if (!(b.mask & abi::kPipeBlitColor) || P::unscaled(b) || P::fmt_info(dsurf.fmt).kind == P::kDepth ||
-        P::fmt_info(ssurf.fmt).kind == P::kDepth)
+    if (!(b.mask & abi::kPipeBlitColor) || P::fmt_info(dsurf.fmt).kind == P::kDepth || P::fmt_info(ssurf.fmt).kind == P::kDepth)
         return false;
     auto lo_hi = [](int32_t a, int32_t z, int64_t& l, int64_t& h) { l = a < z ? a : z, h = a < z ? z : a; };
     int64_t dx0, dx1, dy0, dy1, sx0, sx1, sy0, sy1;
     lo_hi(b.dst[0], b.dst[2], dx0, dx1), lo_hi(b.dst[1], b.dst[3], dy0, dy1);
     lo_hi(b.src[0], b.src[2], sx0, sx1), lo_hi(b.src[1], b.src[3], sy0, sy1);
-    if (dx0 >= b.clip.x && dy0 >= b.clip.y && dx1 <= int64_t{b.clip.x} + b.clip.w && dy1 <= int64_t{b.clip.y} + b.clip.h &&
-        dx1 <= dsurf.width && dy1 <= dsurf.height && sx0 >= 0 && sy0 >= 0 && sx1 <= ssurf.width && sy1 <= ssurf.height)
+    const bool src_in = sx0 >= 0 && sy0 >= 0 && sx1 <= ssurf.width && sy1 <= ssurf.height;
+    if (src_in && (P::unscaled(b) || (dx0 >= b.clip.x && dy0 >= b.clip.y && dx1 <= int64_t{b.clip.x} + b.clip.w &&
+                                      dy1 <= int64_t{b.clip.y} + b.clip.h && dx1 <= dsurf.width && dy1 <= dsurf.height)))
         return false;
     if (!d->ring_ready) return no(d, "no command ring");
     const P::Surface ds = col_linear(d, dsurf), ss = col_linear(d, ssurf);
