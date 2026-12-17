@@ -34,6 +34,7 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_viewport_array, ARB_fragment_layer_viewport | `kPipeFeat2MultiViewport`, geometry shaders |
 | AMD_vertex_shader_layer | `kPipeFeat2VertexLayer`, geometry shaders; AMD_vertex_shader_viewport_index also `kPipeFeat2MultiViewport` |
 | ARB_cull_distance | `kPipeFeat2CullDistance`, integers in shaders |
+| ARB_compressed_texture_pixel_storage | nothing |
 | ARB_clip_control | nothing: every backend has `kPipeRsClipHalfZ`, the origin turns the viewport and the front face in libGL |
 | KHR_robustness, ARB_robustness | `DrmOp::kResetStatus`; robust buffer access is what gpu-srv does for every context |
 | KHR_debug, ARB_debug_output | nothing: libGL reports its errors with the command that raised them, `glContextDebug()` asks for a debug context |

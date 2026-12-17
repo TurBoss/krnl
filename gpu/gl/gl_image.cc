@@ -531,16 +531,19 @@ void glGetCompressedTextureSubImage(GLuint texture, GLint level, GLint xoffset, 
     if (!blocks_aligned(r, {im->w, im->h, 1u})) return set_err(GL_INVALID_VALUE);
     if (!r.w || !r.h || !r.d) return;
     const uint32_t bw = blocks(static_cast<uint32_t>(r.w)), bh = blocks(static_cast<uint32_t>(r.h)), bb = gpu::bc::block_bytes(im->fmt);
-    const uint64_t bytes = uint64_t{bw} * bh * bb * static_cast<uint32_t>(r.d);
+    const bool sliced = cube || tex_layered(*t) || t->target == GL_TEXTURE_3D;
+    if (!block_store_ok(true, sliced)) return;
+    const BlockStore st = block_store(true, sliced, im->fmt, static_cast<uint32_t>(r.w), static_cast<uint32_t>(r.h), static_cast<uint32_t>(r.d));
     const void* p = pixels;
-    if (bytes > static_cast<uint64_t>(bufSize)) return set_err(GL_INVALID_OPERATION);
-    if (!px_buffer_range(true, bytes, 1u, p) || !p) return;
-    auto* dst = static_cast<uint8_t*>(const_cast<void*>(p));
-    for (uint32_t z = static_cast<uint32_t>(r.z), end = z + static_cast<uint32_t>(r.d); z < end; ++z) {
+    if (st.bytes > static_cast<uint64_t>(bufSize)) return set_err(GL_INVALID_OPERATION);
+    if (!px_buffer_range(true, st.bytes, 1u, p) || !p) return;
+    auto* image = static_cast<uint8_t*>(const_cast<void*>(p)) + st.skip;
+    for (uint32_t z = static_cast<uint32_t>(r.z), end = z + static_cast<uint32_t>(r.d); z < end; ++z, image += st.image) {
         if (cube && !(im = comp_find(*t, l, z))) break;
+        uint8_t* dst = image;
         const GlCompImage one = comp_layer(*im, cube ? 0u : z);
         const uint8_t* src = block_at(one, static_cast<uint32_t>(r.x), static_cast<uint32_t>(r.y));
-        for (uint32_t y = 0; y < bh; ++y, dst += size_t{bw} * bb, src += size_t{blocks(one.w)} * bb) __builtin_memcpy(dst, src, size_t{bw} * bb);
+        for (uint32_t y = 0; y < bh; ++y, dst += st.row, src += size_t{blocks(one.w)} * bb) __builtin_memcpy(dst, src, size_t{bw} * bb);
     }
     px_buffer_written();
 }

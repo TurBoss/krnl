@@ -808,6 +808,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     DynArray<FbVert> fb_verts;
     uint32_t  unpack_align, unpack_row_len, unpack_skip_px, unpack_skip_rows, unpack_img_height, unpack_skip_imgs;
     uint32_t  pack_align, pack_row_len, pack_skip_px, pack_skip_rows, pack_img_height, pack_skip_imgs;
+    uint32_t  unpack_block[4], pack_block[4]; // GL_UNPACK_COMPRESSED_BLOCK_WIDTH, _HEIGHT, _DEPTH, _SIZE
     uint8_t   clip_plane_mask;
     float     clip_planes[kMaxClipPlanes][4]; // eye space
     DynArray<GlQuery>     queries;
@@ -1338,15 +1339,19 @@ template <class F> bool gl_compile(const F& fn, const char* where = __builtin_FU
 struct UnpackState {
     uint32_t align, row_len, skip_px, skip_rows, img_height, skip_imgs;
     bool lsb, swap;
+    uint32_t block[4] = {};
     static UnpackState save() {
         const GlContext& g = ctx();
-        return {g.unpack_align, g.unpack_row_len, g.unpack_skip_px, g.unpack_skip_rows, g.unpack_img_height,
-                g.unpack_skip_imgs, g.unpack_lsb, g.unpack_swap};
+        UnpackState s{g.unpack_align, g.unpack_row_len, g.unpack_skip_px, g.unpack_skip_rows, g.unpack_img_height,
+                      g.unpack_skip_imgs, g.unpack_lsb, g.unpack_swap};
+        __builtin_memcpy(s.block, g.unpack_block, sizeof(s.block));
+        return s;
     }
     void apply() const {
         GlContext& g = ctx();
         g.unpack_align = align, g.unpack_row_len = row_len, g.unpack_skip_px = skip_px, g.unpack_skip_rows = skip_rows;
         g.unpack_img_height = img_height, g.unpack_skip_imgs = skip_imgs, g.unpack_lsb = lsb, g.unpack_swap = swap;
+        __builtin_memcpy(g.unpack_block, block, sizeof(block));
     }
 };
 bool px_buffer_ptr(bool pack, GLenum format, GLenum type, GLsizei w, GLsizei h, GLsizei d, const void*& p);
@@ -1379,7 +1384,7 @@ public:
 struct SavedClientAttrib {
     GLbitfield      mask;
     UnpackState     unpack;
-    uint32_t        pack_align, pack_row_len, pack_skip_px, pack_skip_rows, pack_img_height, pack_skip_imgs;
+    uint32_t        pack_align, pack_row_len, pack_skip_px, pack_skip_rows, pack_img_height, pack_skip_imgs, pack_block[4];
     bool            pack_lsb, pack_swap;
     GlClientArrays  arrays;
     GlTexCoordArray tex[kMaxTexUnits];
@@ -1415,6 +1420,13 @@ template <class F> void index_tex_image(GLsizei w, GLsizei h, GLsizei d, GLenum 
     rgba.release();
 }
 
+// Place of compressed blocks in client memory with the pixel store state (GL_ARB_compressed_texture_pixel_storage)
+struct BlockStore {
+    uint64_t skip, row, image; // bytes to the first block, between rows of blocks and between images
+    uint64_t bytes;            // to the end of the last block
+};
+BlockStore block_store(bool pack, bool sliced, abi::PipeFmt f, uint32_t w, uint32_t h, uint32_t d);
+bool block_store_ok(bool pack, bool sliced); // false after an error
 uint64_t image_bytes(bool pack, GLsizei w, GLsizei h, GLsizei d, GLenum format, GLenum type);
 uint32_t px_elem_bytes(GLenum type);
 // Components of a pixel of a packed integer type in format order; store clamps to their widths. False: not packed

@@ -3282,6 +3282,16 @@ void glDebugMessageInsertARB(GLenum source, GLenum type, GLuint id, GLenum sever
 void glDebugMessageCallbackARB(GLDEBUGPROC callback, const void *userParam);
 GLuint glGetDebugMessageLogARB(GLuint count, GLsizei bufSize, GLenum *sources, GLenum *types, GLuint *ids, GLenum *severities, GLsizei *lengths, GLchar *messageLog);
 
+// GL_ARB_compressed_texture_pixel_storage
+#define GL_UNPACK_COMPRESSED_BLOCK_WIDTH       0x9127
+#define GL_UNPACK_COMPRESSED_BLOCK_HEIGHT      0x9128
+#define GL_UNPACK_COMPRESSED_BLOCK_DEPTH       0x9129
+#define GL_UNPACK_COMPRESSED_BLOCK_SIZE        0x912A
+#define GL_PACK_COMPRESSED_BLOCK_WIDTH         0x912B
+#define GL_PACK_COMPRESSED_BLOCK_HEIGHT        0x912C
+#define GL_PACK_COMPRESSED_BLOCK_DEPTH         0x912D
+#define GL_PACK_COMPRESSED_BLOCK_SIZE          0x912E
+
 // GL_KHR_robustness, GL_ARB_robustness
 #define GL_CONTEXT_LOST                        0x0507
 #define GL_LOSE_CONTEXT_ON_RESET               0x8252

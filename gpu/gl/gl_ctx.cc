@@ -1948,6 +1948,10 @@ void glPixelStorei(GLenum pname, GLint param) {
     } else if (pname == GL_PACK_IMAGE_HEIGHT || pname == GL_PACK_SKIP_IMAGES) {
         if (param < 0) { set_err(GL_INVALID_VALUE); return; }
         (pname == GL_PACK_IMAGE_HEIGHT ? g.pack_img_height : g.pack_skip_imgs) = static_cast<uint32_t>(param);
+    } else if (pname >= GL_UNPACK_COMPRESSED_BLOCK_WIDTH && pname <= GL_PACK_COMPRESSED_BLOCK_SIZE && g.glsl) {
+        if (param < 0) { set_err(GL_INVALID_VALUE); return; }
+        const uint32_t i = pname - GL_UNPACK_COMPRESSED_BLOCK_WIDTH;
+        (i < 4u ? g.unpack_block : g.pack_block)[i & 3u] = static_cast<uint32_t>(param);
     } else if (pname == GL_PACK_LSB_FIRST) {
         g.pack_lsb = param != 0;
     } else {
@@ -2789,6 +2793,9 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         params[0] = static_cast<GLint>(max_cube_size());
     } else if (pname == GL_UNPACK_IMAGE_HEIGHT) {
         params[0] = static_cast<GLint>(g.unpack_img_height);
+    } else if (pname >= GL_UNPACK_COMPRESSED_BLOCK_WIDTH && pname <= GL_PACK_COMPRESSED_BLOCK_SIZE && g.glsl) {
+        const uint32_t i = pname - GL_UNPACK_COMPRESSED_BLOCK_WIDTH;
+        params[0] = static_cast<GLint>((i < 4u ? g.unpack_block : g.pack_block)[i & 3u]);
     } else if (pname == GL_UNPACK_SKIP_IMAGES) {
         params[0] = static_cast<GLint>(g.unpack_skip_imgs);
     } else if (pname == GL_PACK_ALIGNMENT) {
@@ -5512,6 +5519,7 @@ void glPushClientAttrib(GLbitfield mask) {
     s.pack_align = g.pack_align, s.pack_row_len = g.pack_row_len, s.pack_skip_px = g.pack_skip_px;
     s.pack_skip_rows = g.pack_skip_rows, s.pack_lsb = g.pack_lsb, s.pack_swap = g.pack_swap;
     s.pack_img_height = g.pack_img_height, s.pack_skip_imgs = g.pack_skip_imgs;
+    __builtin_memcpy(s.pack_block, g.pack_block, sizeof(s.pack_block));
     s.arrays = g;
     for (size_t i = 0; i < kMaxTexUnits; ++i) s.tex[i] = g.tex_units[i];
     for (size_t i = 0; i < gpu::pipe::kMaxAttribs; ++i) s.attribs[i] = g.attribs[i];
@@ -5532,6 +5540,7 @@ void glPopClientAttrib() {
         g.pack_align = s.pack_align, g.pack_row_len = s.pack_row_len, g.pack_skip_px = s.pack_skip_px;
         g.pack_skip_rows = s.pack_skip_rows, g.pack_lsb = s.pack_lsb, g.pack_swap = s.pack_swap;
         g.pack_img_height = s.pack_img_height, g.pack_skip_imgs = s.pack_skip_imgs;
+        __builtin_memcpy(g.pack_block, s.pack_block, sizeof(g.pack_block));
         g.bound_pack_buf = s.bound_pack_buf, g.bound_unpack_buf = s.bound_unpack_buf;
     }
     if ((s.mask & GL_CLIENT_VERTEX_ARRAY_BIT) && vao_restore(s.bound_vao, s.vao_apple)) {
