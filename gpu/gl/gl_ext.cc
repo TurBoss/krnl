@@ -148,6 +148,7 @@ constexpr Ext kExts[] = {
     {"GL_EXT_framebuffer_blit", kGlsl},
     {"GL_EXT_framebuffer_multisample", kSamples},
     {"GL_EXT_framebuffer_sRGB", kSrgb},
+    {"GL_EXT_gpu_shader4", kInteger},
     {"GL_EXT_packed_depth_stencil", kGlsl},
     {"GL_EXT_packed_float", kPackedFloat},
     {"GL_EXT_provoking_vertex", kGlsl},
