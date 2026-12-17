@@ -680,8 +680,17 @@ without depth test 1.16 ms, blended ones 0.08 ms, models 0.04 ms.
 
 - A flip waits for the GPU. Without that the GPU is idle for 0.7 instead of 6.8 % of the time, but the rate only goes from 138.4 to
   139.4 fps, most likely as the power limit then lowers its clock. At 640x480 it goes from 526 to 557 fps.
-- gpu-srv polls the fence for 90 % of a CPU. Sleeping until the interrupt of the fence saves 1.6 W and is slower: 114.9 instead of
-  139.4 fps, 132.5 with `clock_floor`. A CPU that sleeps slows the ring between the GPU and the memory.
+- gpu-srv polls the fence for 90 % of a CPU. Sleeping until the interrupt of each fence takes 23 % and is slower: 114.9 instead of
+  139.4 fps, 132.5 with `clock_floor`. A CPU that sleeps slows the ring between the GPU and the memory. (2160x1440, flipped, no vsync)
+  - The package is at its limit of 16.9 W either way. The 1.6 W that the cores save go to the GPU, so a game that draws as fast as
+    it can saves no energy: 121 mJ per frame polling, 127 with interrupts and `clock_floor`.
+  - A frame has 22 fences and the server sleeps 15 times, as each of them wakes it. Only the last one ends the wait. The GPU has
+    nothing to do then until the flip is written, so the time that the CPU takes to wake adds to the frame.
+  - With `clock_floor` the ring has at least 1.8 GHz for a GT clock of 750 MHz, more than the 1.7 GHz of a polling CPU. So it does not
+    explain the last 5 % (0.37 ms per frame). The time to wake does if the CPU leaves C7, 166 us by the table of the kernel, once
+    or twice per frame: not measured yet.
+  - A short poll before the sleep does not help, as waits last most of the frame. Polling after it does if the CPU knows that the end
+    is near: `irq_sleep()` sleeps until only the last request is left.
 
 ## Testing without a reboot
 
