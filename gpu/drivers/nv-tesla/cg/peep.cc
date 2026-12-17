@@ -28,7 +28,7 @@ bool out_capable(Insn b) {
     const uint32_t l = lo(b), h = hi(b);
     if ((l & 3) != 1 || (h & 3) != 0 || (h & 0x48) || g80::predicated(b)) return false;
     switch (l >> 28) {
-    case 0x1: return b == g80::mov(0, 0) || (b & ~(Insn{0x7f} << 9)) == g80::ld_a(0, 0);
+    case 0x1: return b == g80::mov(0, 0) || b == g80::mov(0, g80::kRZ) || (b & ~(Insn{0x7f} << 9)) == g80::ld_a(0, 0);
     case 0x2: case 0x3: case 0xa: case 0xe: return true;
     case 0xb: return (h & 0xe0000000u) != 0xc0000000u; // not preop
     case 0xc: return !(h & 0x80000000u);               // not quadop
@@ -124,6 +124,70 @@ bool l_range(const LInst& in, uint32_t& a, uint32_t& b) {
 
 // Definitions dead after their instruction go, repeated for the inputs of the removed ones (zero initialized
 // temps overwritten before any read, unused results)
+// "mov $s $r63; ...; [(cc $c)] mov $d $s" in one block with no write of $s in between: the copy reads $r63, and the
+// first move goes once nothing else reads $s (a temp named after the block's zero copied into results)
+const char* zero_copies(Lir& L) {
+    Live lv;
+    if (const char* e = liveness(L, lv)) return e;
+    Vec<uint32_t> zero_blk; // 1 + block in which the vreg holds zero
+    if (!zero_blk.resize(L.vregs.size())) return "out of memory";
+    for (uint32_t& z : zero_blk) z = 0;
+    for (size_t b = 0; b < lv.nb; ++b)
+        for (uint32_t i = lv.bstart[b]; i < lv.bstart[b + 1]; ++i) {
+            LInst& in = L.code[i];
+            const uint32_t blk = static_cast<uint32_t>(b + 1);
+            if (in.kind == Kind::kNormal && g80::with_pred(in.bits, g80::Pred{}) == g80::mov(0, 0) && in.slot[1].v != kNoV &&
+                !in.slot[1].sub && !in.slot[1].half && zero_blk[in.slot[1].v] == blk) {
+                in.bits |= Insn{g80::kRZ} << g80::kPosA;
+                in.slot[1] = Ref{};
+            }
+            for_defs(in, [&](uint32_t v) { zero_blk[v] = 0; });
+            if (in.kind == Kind::kNormal && in.bits == g80::mov(0, g80::kRZ) && in.defs == 1 && !in.partial &&
+                in.slot[0].v != kNoV && !in.slot[0].sub && !in.slot[0].half && L.vregs[in.slot[0].v].size == 1)
+                zero_blk[in.slot[0].v] = blk;
+        }
+    return nullptr;
+}
+
+// "mov $d $s; ...; [(p)] mov $d $s" in one block with neither register written in between: the second move goes
+// (results set to a default and set again in an if-converted arm)
+const char* same_moves(Lir& L) {
+    Live lv;
+    if (const char* e = liveness(L, lv)) return e;
+    Vec<uint8_t> drop;
+    if (!drop.resize(L.code.size())) return "out of memory";
+    for (uint8_t& d : drop) d = 0;
+    bool any = false;
+    const Insn pm = Insn{0x7f} << 39;
+    auto is_mov = [&](const LInst& in) {
+        const Insn b = in.bits & ~pm;
+        return in.kind == Kind::kNormal && in.defs == 1 && !in.slot[0].sub && !in.slot[0].half && !in.slot[1].sub &&
+               !in.slot[1].half && in.slot[0].v != kNoV &&
+               ((b == (g80::mov(0, 0) & ~pm) && in.slot[1].v != kNoV) || (b == (g80::mov(0, g80::kRZ) & ~pm) && in.slot[1].v == kNoV));
+    };
+    for (size_t b = 0; b < lv.nb; ++b)
+        for (uint32_t i = lv.bstart[b]; i < lv.bstart[b + 1]; ++i) {
+            const LInst& y = L.code[i];
+            if (!is_mov(y) || y.partial) continue;
+            for (uint32_t j = i; j-- > lv.bstart[b];) {
+                const LInst& x = L.code[j];
+                if (drop[j]) continue;
+                bool defs = false;
+                for_defs(x, [&](uint32_t v) { defs |= v == y.slot[0].v || v == y.slot[1].v; });
+                if (!defs) continue;
+                if (is_mov(x) && !x.predicated() && !x.partial && x.slot[0].v == y.slot[0].v && x.slot[1].v == y.slot[1].v &&
+                    (x.bits & ~pm) == (y.bits & ~pm))
+                    drop[i] = 1, any = true;
+                break;
+            }
+        }
+    if (!any) return nullptr;
+    size_t w = 0;
+    for (size_t i = 0; i < L.code.size(); ++i)
+        if (!drop[i]) L.code[w++] = L.code[i];
+    return L.code.resize(w) ? nullptr : "out of memory";
+}
+
 const char* drop_dead(Lir& L) {
     Vec<uint32_t> live;
     Vec<uint8_t> dead;
@@ -637,6 +701,105 @@ const char* tuple_moves(Lir& L, bool results) {
     return nullptr;
 }
 
+namespace {
+bool reads_c(const LInst& in, uint8_t c) { return in.predicated() && ((in.bits >> 44) & 3) == c; }
+bool writes_c(const LInst& in, uint8_t c) {
+    const uint32_t l = lo(in.bits), h = hi(in.bits);
+    return in.kind == Kind::kNormal && (l & 3) == 1 && (h & 3) != 3 && (h & 0x40) && ((h >> 4) & 3) == c;
+}
+
+// "set $c # ne u32 $r 0" after the set that wrote $r in the block moves onto that set when nothing in between
+// reads or writes the $c; the set keeps $r if anything else reads it
+const char* fuse_tests(Lir& L) {
+    Live lv;
+    if (const char* e = liveness(L, lv)) return e;
+    Vec<uint32_t> live;
+    Vec<uint8_t> drop;
+    if (!live.resize(lv.words) || !drop.resize(L.code.size())) return "out of memory";
+    for (uint8_t& d : drop) d = 0;
+    bool any = false;
+    for (size_t b = 0; b < lv.nb; ++b) {
+        for (size_t w = 0; w < lv.words; ++w) live[w] = lv.lout[b * lv.words + w];
+        for (uint32_t i = lv.bstart[b + 1]; i-- > lv.bstart[b];) {
+            LInst& y = L.code[i];
+            const int c = y.kind == Kind::kNormal ? ne0_test(y.bits) : -1;
+            const Ref r = y.slot[1];
+            if (c >= 0 && r.v != kNoV && !r.sub && !r.half && L.vregs[r.v].fixed < 0) {
+                bool used = (live[r.v / 32] >> (r.v % 32)) & 1;
+                for (uint32_t j = i; j-- > lv.bstart[b];) {
+                    LInst& x = L.code[j];
+                    bool def = false;
+                    for_defs(x, [&](uint32_t v) { def |= v == r.v; });
+                    if (def) {
+                        if (is_set(x.bits) && x.kind == Kind::kNormal && x.defs == 1 && !x.partial && x.slot[0].v == r.v &&
+                            !x.slot[0].sub && !x.slot[0].half) {
+                            x.bits = g80::cwrite(used ? x.bits : g80::discard_dst(x.bits), static_cast<uint8_t>(c));
+                            if (!used) x.slot[0] = Ref{}, x.defs = 0;
+                            drop[i] = 1, any = true;
+                        }
+                        break;
+                    }
+                    if (reads_c(x, static_cast<uint8_t>(c)) || writes_c(x, static_cast<uint8_t>(c)) || x.kind != Kind::kNormal) break;
+                    for_uses(L, x, [&](uint32_t v) { used |= v == r.v; });
+                }
+            }
+            if (drop[i]) continue;
+            for_defs(y, [&](uint32_t v) {
+                if (!y.partial && !y.predicated()) live[v / 32] &= ~(1u << (v % 32));
+            });
+            for_uses(L, y, [&](uint32_t v) { live[v / 32] |= 1u << (v % 32); });
+        }
+    }
+    if (!any) return nullptr;
+    size_t w = 0;
+    for (size_t i = 0; i < L.code.size(); ++i)
+        if (!drop[i]) L.code[w++] = L.code[i];
+    return L.code.resize(w) ? nullptr : "out of memory";
+}
+// A compare into $c equal to the last write of that $c in the block, with its operands unchanged since, goes
+// (IFs on one condition each test it again)
+const char* redundant_tests(Lir& L) {
+    Live lv;
+    if (const char* e = liveness(L, lv)) return e;
+    Vec<uint8_t> drop;
+    if (!drop.resize(L.code.size())) return "out of memory";
+    for (uint8_t& d : drop) d = 0;
+    bool any = false;
+    for (size_t b = 0; b < lv.nb; ++b) {
+        uint32_t last[4] = {~0u, ~0u, ~0u, ~0u}; // per $c: the flag-only compare that wrote it last
+        for (uint32_t i = lv.bstart[b]; i < lv.bstart[b + 1]; ++i) {
+            const LInst& in = L.code[i];
+            const bool test = in.kind == Kind::kNormal && in.defs == 0 && !in.predicated() && (lo(in.bits) & 3) == 1 &&
+                              (hi(in.bits) & 3) != 3 && (hi(in.bits) & 0x48) == 0x48 && (lo(in.bits) >> 28 == 0x3 || lo(in.bits) >> 28 == 0xb);
+            const uint8_t c = static_cast<uint8_t>((hi(in.bits) >> 4) & 3);
+            if (test && last[c] != ~0u) {
+                const LInst& p = L.code[last[c]];
+                bool same = p.bits == in.bits;
+                for (unsigned k = 0; k < kSlots && same; ++k)
+                    same = p.slot[k].v == in.slot[k].v && p.slot[k].sub == in.slot[k].sub && p.slot[k].half == in.slot[k].half;
+                if (same) {
+                    drop[i] = 1, any = true;
+                    continue;
+                }
+            }
+            for (uint8_t k = 0; k < 4; ++k)
+                if (writes_c(in, k)) last[k] = ~0u;
+            for_defs(in, [&](uint32_t v) {
+                for (uint32_t& l : last)
+                    for (unsigned k = 0; l != ~0u && k < kSlots; ++k)
+                        if (L.code[l].slot[k].v == v) l = ~0u;
+            });
+            if (test) last[c] = i;
+        }
+    }
+    if (!any) return nullptr;
+    size_t w = 0;
+    for (size_t i = 0; i < L.code.size(); ++i)
+        if (!drop[i]) L.code[w++] = L.code[i];
+    return L.code.resize(w) ? nullptr : "out of memory";
+}
+} // namespace
+
 // "set $r cc a b; set $c # ne u32 $r 0" with $r dead after the test becomes "set $c # cc a b": the set results
 // are 0 / ~0, so the flags of either agree (Mesa nv50 emits the compare into $c directly)
 const char* fuse_conditions(Lir& L) {
@@ -648,12 +811,18 @@ const char* fuse_conditions(Lir& L) {
             x.slot[0] = y.slot[0];
         });
     if (e) return e;
-    return fuse_pairs(
-        L, 2, [](const LInst& x, const LInst& y) { return ne0_test(y.bits) >= 0 && is_set(x.bits); },
-        [](LInst& x, const LInst& y) {
-            x.bits = g80::cwrite(g80::discard_dst(x.bits), static_cast<uint8_t>(ne0_test(y.bits)));
-            x.slot[0] = Ref{}, x.defs = 0;
-        });
+    // "(p) op $a ...; (p) mov $c $a" (an if-converted arm result and its commit) becomes "(p) op $c ..."
+    e = fuse_pairs(
+        L, 2,
+        [](const LInst& x, const LInst& y) {
+            const Insn pm = Insn{0x7f} << 39;
+            return x.predicated() && y.predicated() && (x.bits & pm) == (y.bits & pm) && pure(x.bits) &&
+                   (y.bits & ~pm) == (g80::mov(0, 0) & ~pm) && !y.partial;
+        },
+        [](LInst& x, const LInst& y) { x.slot[0] = y.slot[0]; });
+    if (e) return e;
+    if ((e = fuse_tests(L))) return e;
+    return redundant_tests(L);
 }
 
 // "op $r ...; ...; st b32 o[w] $r" in one block, with $r read only by the store and dead after it, becomes

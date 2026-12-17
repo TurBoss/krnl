@@ -2287,6 +2287,18 @@ void env_default(abi::IoRing& ring, const char* name, const char* value) {
              (rc == 0) ? "[sh] demand_paging OK (lazy=OK stack_grow=OK guard=OK exit=0)\n"
                        : "[sh] demand_paging FAIL\n");
 
+    const int32_t mid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kMod),
+                                                           sizeof(kMod) - 1, 22u, 226));
+    const uint32_t lost = mid >= 0 ? static_cast<uint32_t>(wait_retry(ring, mid)) : ~0u;
+    char line[112];
+    size_t n = usr::append_str(line, 0, lost == 0 ? "[sh] lost_memory OK (perf=" : "[sh] lost_memory FAIL (perf=");
+    n = usr::append_str(line, n, lost & 1u ? "FAIL" : "OK");
+    n = usr::append_str(line, n, lost & 2u ? " init=FAIL" : " init=OK");
+    n = usr::append_str(line, n, lost & 4u ? " blk=FAIL" : " blk=OK");
+    n = usr::append_str(line, n, lost & 8u ? " killed=FAIL)\n" : " killed=OK)\n");
+    line[n] = '\0';
+    sh_print(ring, cons_fd, shm_id, shm_buf, line);
+
     // Dynamic long-argv spawn (> 128 B and > 15 args) via kSpawnArgv.
     ShText argv_blk;
     size_t pos = 0;
@@ -5589,23 +5601,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "ps")) {
-        const int32_t pfd = usr::p9_open(ring, "/proc/ps", abi::kOpenRead);
-        if (pfd >= 0) {
-            char pbuf[256];
-            const int32_t n = usr::p9_read(ring, pfd, pbuf, sizeof(pbuf) - 1);
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pfd), 0, 0, 0, 70));
-            if (n > 0) {
-                pbuf[n] = '\0';
-                pos = 0;
-                pos = usr::append_str(line, pos, "[sh] ");
-                for (int32_t i = 0; i < n && pos + 2 < sizeof(line); ++i) {
-                    if (pbuf[i] != '\0') line[pos++] = pbuf[i];
-                }
-                line[pos++] = '\n';
-                line[pos] = '\0';
-                sh_print(ring, cons_fd, shm_id, shm_buf, line);
-            }
-        }
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/proc/ps");
     } else if (cmd_eq(cmd, "bind /my/note /tmp/note")) {
         usr::bind(ring, "/my/note", "/tmp/note");
         cat_path(ring, cons_fd, shm_id, shm_buf, "/my/note");

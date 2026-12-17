@@ -76,6 +76,12 @@ extern "C" int main(int argc, char** argv) {
     glMatrixMode(GL_PROJECTION), glLoadIdentity(), glOrtho(0, 1024, 0, 768, -1, 1);
     glMatrixMode(GL_MODELVIEW), glLoadIdentity();
     glDisable(GL_DEPTH_TEST);
+    if (argc > 1 && strcmp(argv[1], "glsl") == 0) {
+        const uint32_t bad = glsl_tests();
+        gpu_status("after shaders");
+        printf("[glbench] %u programs not built\n", bad);
+        return bad != 0;
+    }
     auto* px = static_cast<uint8_t*>(malloc(1024u * 768u * 4u));
     if (!px) return 1;
     GLuint tex = 0;

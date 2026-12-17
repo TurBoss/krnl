@@ -12,6 +12,9 @@ Citations point at the read-only reference trees:
 | `XE/` | Linux 7.2.10 `drivers/gpu/drm/xe` |
 | `M/` | Mesa `src/intel` |
 
+Intel's own manuals for the DG1 are public: "Volume 2d" and the like are the files of https://www.x.org/docs/intel/DG1/. They
+decide where they differ from the trees above.
+
 This file started as `docs/intel-dg1.md` from the krnl-gpu-pipe worktree (requirements review). The sections
 below replace its phase plan.
 
@@ -542,6 +545,14 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   - The operations are `3DSTATE_WM_HZ_OP` on one level and layer. `set hiz 0` in `/dev/fb0/ctl` turns all of it off; buffers in
     use are resolved at their next use.
   - Not done: multisampled depth, depth compression (CCS), sampling without a resolve. Not yet run on a DG1.
+  - Checked against the DG1 manual (volume 9, "Hierarchical Depth Buffer" and "Optimized Depth Buffer Clear"): order of the
+    commands, clear value within the depth range of the viewport, whole 8x4 blocks, and a flush of the depth cache after
+    clears and set-ups, which the start of the next batch does. Only software tiled rendering excludes it, antialiased lines
+    do not, as they do on Sandy Bridge.
+- **Antialiased lines** are drawn without antialiasing when a target has an integer format, on all generations (volume 2d,
+  `3DSTATE_RASTER`).
+- **Texel buffers:** the manual wants the address aligned to the size of a texel (volume 2d, `RENDER_SURFACE_STATE`), which an
+  offset of 16 bytes is not for RGB32. Mesa relies on the sampler taking any address. To be tested on a DG1.
 - **Order:** a batch ends before a draw that samples what the open draws wrote, for which a native texture counts with all its
   levels. Depth and stencil that draws only test do not end it.
 - **Shadows** (`render_shadow.cc`) serve the surfaces that are still linear, with levels outer and layers inner
@@ -653,8 +664,9 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
     32 bytes. `Program::gs_streams` is the number of streams.
   - `3DSTATE_SO_DECL_LIST` has declarations and buffer selects per stream. Its length is that of the longest one.
   - Streams without declarations get a hole in a disabled buffer. Without entries the hardware does no overflow
-    detection for them (Haswell PRM), with one it counts in `SO_PRIM_STORAGE_NEEDED` and writes nothing. When all four buffers
-    are in use they have no entries, and their count of generated primitives is not certain.
+    detection for them, with one it counts in `SO_PRIM_STORAGE_NEEDED` and writes nothing (DG1 manual, volume 2d,
+    `3DSTATE_SO_BUFFER_INDEX`: SO Buffer Enable). When all four buffers are in use they have no entries, and their count of
+    generated primitives is not certain.
   - The stream output stage stays on for these programs, also without buffers: off, it ignores `RenderStreamSelect` and
     would rasterize all streams.
   - Queries: `CL_INVOCATION_COUNT` and `SO_PRIM_STORAGE_NEEDED1..3` for generated primitives, `SO_NUM_PRIMS_WRITTEN0..3`.

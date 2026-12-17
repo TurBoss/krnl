@@ -14,8 +14,8 @@ const StateGen& gen(const Device& d) { return d.snb() ? kState60 : kState75; }
 
 const HwCaps& hw_caps(const Device& d) {
     static constexpr HwCaps kGen75 = {.samples = 1 | 4 | 8, .system_copies = true, .polygon_ids = false, .storage_range = 1u << 30,
-                                      .raw_images = 4, .raw_range = 1u << 30, .gfx_stores = true, .empty_samples = true,
-                                      .native_layout = true, .max_store = 1024};
+                                      .raw_images = 4, .raw_range = 1u << 30, .gfx_stores = true, .stencil_views = true,
+                                      .empty_samples = true, .native_layout = true, .max_store = 1024};
     constexpr uint32_t kGt1Threads = 24, kGt2Threads = 60; // PRM volume 1 part 1, 3.2.1
     // crocus_screen.c, genxml field widths; a vertex URB entry has at most 5 x 128 bytes
     static constexpr HwCaps kGen60 = {
@@ -37,6 +37,10 @@ const HwCaps& hw_caps(const Device& d) {
 bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) { return gen(d).draw(d, b, s, next, rows); }
 
 bool emit_compute(Device& d, Batch& b, const ComputeSetup& s) { return d.snb() ? compute60(d, b, s) : compute75(d, b, s); }
+
+bool emit_hiz(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* stencil, uint8_t value, bool) {
+    return !d.snb() && emit_hiz75(d, b, depth, op, stencil, value);
+}
 
 void emit_finish(Batch&) {} // the fence behind every batch flushes
 

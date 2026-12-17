@@ -374,7 +374,9 @@ void gcn_ring_commit(GcnDev* d) {
     if (d->ring_wptr == d->ring_committed_wptr) return;
     // CP_RB0_CNTL.RB_BLKSZ = 8 dwords: pad WPTR to an 8-dword boundary so CP always fetches
     // the trailing packets (including EVENT_WRITE_EOP fences) immediately.
+    const uint32_t work = d->ring_work; // padding is no work (ring_work, busy tracking)
     while ((d->ring_wptr & 7u) != 0u) gcn_ring_emit(d, pm4_type2());
+    d->ring_work = work;
     if (d->dbg_trace) gcn_trace_ring(d);
     gcn_hdp_flush(d);
     w32(d, kRegCpRb0Wptr, d->ring_wptr);
@@ -1224,6 +1226,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
         d->ring_wptr = cur_rptr;
         d->ring_committed_wptr = cur_rptr;
         d->fence_seq = 1u;
+        d->draw_fence = 0u;
     } else {
         for (uint32_t i = 0; i < kRingDwords; ++i) ring_mem[i] = abi::cpu_to_le32(pm4_type2());
         for (uint32_t i = 0; i < 64u; ++i) wb[i] = 0u;
@@ -1272,6 +1275,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
         d->ring_wptr = 0u;
         d->ring_committed_wptr = 0u;
         d->fence_seq = 1u;
+        d->draw_fence = 0u;
     }
 
     // Submit CLEAR_STATE (resets internal CP/SPI/VGT/PA/SC/DB/CB state machines on cold boot)
@@ -1410,6 +1414,8 @@ void gcn_ring_disable(GcnDev* d, char where) {
     const uint32_t hung = abi::le32_to_cpu(wb[kWbFenceIdx]) + 1u;
     if (d->ring_wptr != d->fence_wptr) ++d->fence_seq, d->fence_wptr = d->ring_wptr;
     wb[kWbFenceIdx] = abi::cpu_to_le32(d->fence_seq);
+    wb[kWbDrawIdx] = abi::cpu_to_le32(d->draw_fence);
+    d->busy.clear(), d->untracked = true;
     if (d->base.gpu_reset) d->base.gpu_reset(&d->base, {false, true, 0u, hung, d->fence_seq});
 }
 
@@ -1445,6 +1451,11 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
         hex(":", r32(d, kRegCurPosition + o)), hex(":", r32(d, kRegCurSize + o));
     }
     if (d->lost.where) buf[p++] = ' ', p = gcn_lost_str(d, buf, p);
+    for (size_t i = 0; i < p; ++i) (void)out.push(buf[i]);
+    p = usr::append_str(buf, 0, " cpu_waits=");
+    for (uint32_t i = 0; i < 4u; ++i) p = usr::append_uint(buf, p, d->cpu_waits[i]), buf[p++] = i < 3u ? ',' : ':';
+    for (uint32_t i = 0; i < 64u; ++i)
+        if (d->cpu_wait_op[i]) buf[p++] = static_cast<char>(i | 64u), p = usr::append_uint(buf, p, d->cpu_wait_op[i]), buf[p++] = ',';
     for (size_t i = 0; i < p; ++i) (void)out.push(buf[i]);
     if (d->mmio) { // MC_VM_FB_LOCATION, AGP_TOP, AGP_BOT, AGP_BASE, SYSTEM_APERTURE_LOW, _HIGH, _DEFAULT
         char sw[96];
@@ -1613,6 +1624,7 @@ void gcn_wait_idle(FbDev* self) {
             d->last_desc_valid = false;
             d->tc_dirty = true;
             d->pipe_cb_dirty = false;
+            d->busy.clear(), d->untracked = false, d->tracked_work = d->ring_work, ++d->idles;
             return;
         }
         asm volatile("" ::: "memory");
@@ -2592,12 +2604,14 @@ bool fill_rect_2d(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     return true;
 }
 
-bool blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
+bool blit_2d_do(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
                     uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
     auto* d = reinterpret_cast<GcnDev*>(self);
+    gcn_op(d, 'b');
     if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u) return false;
     if (dst_vram_off >= d->base.vram_bytes || src_vram_off >= d->base.vram_bytes) return false;
     gcn_pipe_flush_rt(d);
+    if (d->blit_draw && gcn_blit_2d_draw(d, dst_vram_off, src_vram_off, pitch_px, dx, dy, sx, sy, w, h)) return true;
 
     const bool reverse = (dst_vram_off == src_vram_off && dy > sy);
     // Same-scanline right-shift overlap cannot be done safely with forward CP DMA
@@ -2630,8 +2644,24 @@ bool blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t
     return true;
 }
 
+// The copy as a tracked operation: CPU writes to its source wait for its fence, to its destination for idle
+bool blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
+                    uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    auto* d = reinterpret_cast<GcnDev*>(self);
+    const bool clean = gcn_track_clean(d);
+    if (!blit_2d_do(self, dst_vram_off, src_vram_off, pitch_px, dx, dy, sx, sy, w, h)) return false;
+    const uint64_t pb = uint64_t{pitch_px} * 4u;
+    auto rows = [&](uint32_t off, uint32_t x, uint32_t y) { return uint64_t{off} + y * pb + uint64_t{x} * 4u; };
+    const bool ok = gcn_ring_wait_space(d, 6u) && gcn_track_fence(d) && clean &&
+                    gcn_track_add(d, rows(src_vram_off, sx, sy), rows(src_vram_off, sx + w, sy + h - 1u), false) &&
+                    gcn_track_add(d, rows(dst_vram_off, dx, dy), rows(dst_vram_off, dx + w, dy + h - 1u), true);
+    gcn_track_done(d, ok);
+    return true;
+}
+
 bool gcn_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                       uint32_t rgb) {
+    gcn_op(reinterpret_cast<GcnDev*>(self), 'f');
     const bool ok = fill_rect_2d(self, dst_vram_off, pitch_px, x, y, w, h, rgb);
     const uint32_t v[7] = {dst_vram_off, pitch_px, x, y, w, h, rgb};
     gcn_trace_op(reinterpret_cast<GcnDev*>(self), "fill", v, 7u, ok);

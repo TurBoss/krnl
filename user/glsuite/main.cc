@@ -15,7 +15,7 @@ namespace {
 
 int g_pass = 0;
 int g_fail = 0;
-char** g_argv = nullptr; // --skip <test name>: the OpenGL 4 tests not to run
+char** g_argv = nullptr; // --skip <test name>: tests not to run (OpenGL 4 tests and those that check skipped())
 int g_argc = 0;
 
 int g_skip = 0;
@@ -2079,7 +2079,8 @@ extern "C" int main(int argc, char** argv) {
             glUseProgram(0), glDeleteTextures(1, &tex), glDeleteShader(fs), glDeleteProgram(p);
         }
 
-        if (ext && strstr(ext, "GL_ARB_texture_multisample") && strstr(ext, "GL_EXT_transform_feedback")) {
+        if (ext && strstr(ext, "GL_ARB_texture_multisample") && strstr(ext, "GL_EXT_transform_feedback") &&
+            !skipped("multisample_feedback", nullptr)) {
             // One pixel covered sample by sample: a vertex shader records its samples, a fragment shader shows them
             constexpr int kSteps = 8;
             const char* src[4] = {"#version 130\nattribute vec2 pos;\nvoid main() { gl_Position = vec4(pos, 0.0, 1.0); }\n",
@@ -2147,7 +2148,7 @@ extern "C" int main(int argc, char** argv) {
             for (GLuint p : prg) glDeleteProgram(p);
         }
 
-        if (ext && strstr(ext, "GL_ARB_texture_multisample")) {
+        if (ext && strstr(ext, "GL_ARB_texture_multisample") && !skipped("multisample_textures", nullptr)) {
             // A slanted edge in multisampled textures: its samples averaged by a shader match the resolve
             const char* fs_s = "#version 130\n#extension GL_ARB_texture_multisample : require\nuniform sampler2DMS t; uniform int n;\n"
                                "void main() { vec4 c = vec4(0.0); for (int i = 0; i < n; ++i) c += texelFetch(t, ivec2(gl_FragCoord.xy), i);"
@@ -2157,30 +2158,45 @@ extern "C" int main(int argc, char** argv) {
             glAttachShader(p, fs), glLinkProgram(p);
             GLuint tex[2] = {}, fb = 0;
             glGenTextures(2, tex), glGenFramebuffers(1, &fb);
-            GLint max = 0;
+            GLint max = 0, linked = 0;
             glGetIntegerv(GL_MAX_COLOR_TEXTURE_SAMPLES, &max);
+            glGetProgramiv(p, GL_LINK_STATUS, &linked);
             ok = glGetError() == GL_NO_ERROR && max >= 4;
+            if (!ok || !linked) printf("  max samples %d, linked %d\n", max, linked);
+            // the step whose commands the server refuses: their errors come with the flush
+            auto step = [](int n, int zs, const char* what) {
+                glFinish();
+                if (const GLenum e = glGetError(); e != GL_NO_ERROR) printf("  %d samples %s: error %x after %s\n", n, zs ? "depth" : "colour", e, what);
+            };
             for (int n = 2; n <= max; n *= 2)
                 for (int zs = 0; zs < 2; ++zs) {
+                    step(n, zs, "the previous case");
                     glBindFramebuffer(GL_FRAMEBUFFER, fb);
                     for (int i = 0; i < 2; ++i) {
                         glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, tex[i]);
                         glTexImage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, n, i ? GL_DEPTH24_STENCIL8 : GL_RGBA8, 64, 64, GL_TRUE);
                         glFramebufferTexture2D(GL_FRAMEBUFFER, i ? GL_DEPTH_STENCIL_ATTACHMENT : GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, tex[i], 0);
+                        step(n, zs, i ? "the depth texture" : "the colour texture");
                     }
+                    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                        printf("  %d samples: framebuffer %x\n", n, glCheckFramebufferStatus(GL_FRAMEBUFFER));
                     ok = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE && ok;
                     glViewport(0, 0, 64, 64);
                     glMatrixMode(GL_PROJECTION), glPushMatrix(), glLoadIdentity(), glMatrixMode(GL_MODELVIEW);
                     glEnable(GL_DEPTH_TEST), glDepthFunc(GL_ALWAYS);
                     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+                    step(n, zs, "the clear");
                     glColor4f(1, 1, 1, 1);
                     glBegin(GL_TRIANGLES), glVertex3f(-0.9f, -0.8f, -1), glVertex3f(0.8f, -0.7f, -1), glVertex3f(-0.3f, 0.95f, -1), glEnd();
+                    step(n, zs, "the triangle");
                     glDisable(GL_DEPTH_TEST), glDepthFunc(GL_LESS);
                     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
                     glMatrixMode(GL_PROJECTION), glPopMatrix(), glMatrixMode(GL_MODELVIEW);
                     glViewport(0, 0, g_W, g_H);
                     glClear(GL_COLOR_BUFFER_BIT);
+                    step(n, zs, "the window clear");
                     glBlitFramebuffer(0, 0, 64, 64, 100, 0, 164, 64, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                    step(n, zs, "the resolve");
                     glBindFramebuffer(GL_FRAMEBUFFER, 0);
                     glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, tex[zs]);
                     glUseProgram(p);
@@ -2188,8 +2204,10 @@ extern "C" int main(int argc, char** argv) {
                     glGetTexLevelParameteriv(GL_TEXTURE_2D_MULTISAMPLE, 0, GL_TEXTURE_SAMPLES, &got);
                     ok = got >= n && ok;
                     glUniform1i(glGetUniformLocation(p, "n"), got);
+                    step(n, zs, "the uniform");
                     glRecti(0, 0, 64, 64);
                     glUseProgram(0);
+                    step(n, zs, "the sampling draw");
                     static uint8_t a[64 * 64 * 4], b[64 * 64 * 4];
                     glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, a);
                     glReadPixels(100, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, b);

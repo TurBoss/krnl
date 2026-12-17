@@ -109,6 +109,10 @@ struct Prog {
     bool img_shell = false, img_failed = false;
     G80ImgFmt img_key[32] = {}; // per IR image unit
     gpu::Vec<Prog*> img_variants;
+    // Fragment programs with colour results clamped per render target (blend shadows):
+    // clamp_unorm | clamp_snorm << 8 | broadcast targets << 16
+    uint32_t clamp_key = 0;
+    gpu::Vec<Prog*> clamp_variants;
 };
 
 // Zeta surface: a block-linear Z24S8 copy (storage type 0x20) of a pitch Z24S8 gpu-srv BO. The BO stays the
@@ -121,7 +125,8 @@ struct ZSurf {
     uint32_t last_use = 0;
     bool active = false;
     uint8_t fmt = 0; // ZetaFmt
-    uint64_t va = 0; // set: bound in place at this address (multisampled depth), no copy
+    uint64_t va = 0; // set: bound in place at this address (multisampled or driver-layout depth), no copy
+    uint32_t tile = 0; // tile mode of the storage
     // layered target: layers images src_stride apart in the BO and layer_bytes apart in the copy
     uint32_t layers = 1;
     uint64_t src_stride = 0, layer_bytes = 0;
@@ -406,8 +411,8 @@ template <class W> void zeta_bind(W& pb, const ZSurf* z) {
     }
     constexpr uint32_t kFmt[] = {kZetaZ24S8, kZetaZ32, kZetaZ32S8};
     const uint64_t va = z->va ? z->va : zeta_view(z->fmt) + z->vram;
-    // tile mode 0: one GOB per block; layers layer_bytes apart (nv50_validate_fb: bit 16 for a single layer)
-    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), kFmt[z->fmt], 0, static_cast<uint32_t>(z->layer_bytes >> 2));
+    // layers layer_bytes apart (nv50_validate_fb: bit 16 for a single layer)
+    pb.mthd(k3d, mZetaAddress, hi(va), lo(va), kFmt[z->fmt], z->tile, static_cast<uint32_t>(z->layer_bytes >> 2));
     pb.mthd(k3d, mZetaEnable, 1);
     pb.mthd(k3d, mZetaHoriz, z->width_al, z->height_al, (z->layers > 1 ? 0u : 1u << 16) | z->layers);
 }
