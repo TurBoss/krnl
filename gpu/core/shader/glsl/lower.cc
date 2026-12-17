@@ -2549,7 +2549,10 @@ Val Lower::expr(uint32_t id) {
         }
         if (n.op == kNot || n.op == kBitNot) return alu(Op::kNot, n.type, load(expr(n.a)));
         return incdec(n, true);
-    case NK::kBinary: return binary(n.op, load(expr(n.a)), load(expr(n.b)), n.type);
+    case NK::kBinary: {
+        const Val a = load(expr(n.a)); // before b, whichever argument the compiler evaluates first
+        return binary(n.op, a, load(expr(n.b)), n.type);
+    }
     case NK::kAssign: return assign(n, true);
     case NK::kComma: expr_void(n.a); return expr(n.b);
     case NK::kAnd:
