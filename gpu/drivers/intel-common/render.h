@@ -125,6 +125,8 @@ struct HwSurf {
     uint32_t pitch = 0, qpitch = 0;      // bytes, element rows between layers
     uint32_t levels = 1, min_lod = 0;    // sampled: MIP count and base level
     uint32_t lod = 0, layer = 0;         // render target level, first array layer
+    uint32_t volume = 0;                 // depth of level 0 where a render target is a 3D surface
+    uint16_t x_off = 0, y_off = 0;       // sampled: texels from addr to the first one, below a tile (Gen7)
     uint32_t samples = 1;
     uint8_t halign = 4, valign = 4;      // elements the levels are aligned to
     bool interleaved = false; // MSFMT_DEPTH_STENCIL
@@ -430,7 +432,9 @@ struct TexLayout {
     uint64_t bytes = 0;
     bool mip_rows = false; // HwSurf::mip_rows
     uint8_t halign = 4, valign = 4;
-    bool tiled = false;
+    bool tiled = false;    // Y tiles, or
+    bool w_tiled = false;  // W tiles as well: the pitch counts two rows
+    bool volume = false;   // 3D levels are not laid out like arrays (HwSurf::volume)
 };
 struct TexImage {
     uint64_t offset = 0;
@@ -511,6 +515,7 @@ gpu::pipe::Texture native_texture(const gpu::pipe::Surface& s); // all of the te
 bool native_tex_surface(const Device& d, const gpu::pipe::Texture& t, HwSurf& out); // completes tex_surface()
 // Level and layers of s as render target, depth or stencil buffer, or for reads of that level
 bool native_surface(const Device& d, const gpu::pipe::Surface& s, ShadowKind kind, HwSurf& out);
+bool native_source(const Device& d, const gpu::pipe::Surface& s, HwSurf& out); // colour to sample: a slice of a 3D texture is 2D
 bool native_image(const Device& d, const gpu::pipe::Image& im, HwSurf& out); // for typed messages, without a format
 bool native_write(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_t slice, const gpu::pipe::Rect& r, const void* data);
 bool native_read(Device& d, const gpu::pipe::Texture& t, uint32_t level, uint32_t slice, const gpu::pipe::Rect& r, void* data);
@@ -562,7 +567,7 @@ void timestamp(Device& d, Batch& b, uint64_t addr); // render_state.cc: stores t
 // render_rect.cc: internal rectangle draws
 struct CopyRect {
     HwSurf dst, src;     // single-level 2D views
-    uint32_t w = 0, h = 0, dx = 0, dy = 0, sx = 0, sy = 0; // W tiles: whole images from (0, 0)
+    uint32_t w = 0, h = 0, dx = 0, dy = 0, sx = 0, sy = 0;
     uint8_t mask = 0xf;  // destination channels written
 };
 bool rect_init(Device& d);

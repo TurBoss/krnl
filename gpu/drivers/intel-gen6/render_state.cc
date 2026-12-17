@@ -81,6 +81,7 @@ void fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
     }
     r.TiledSurface = h.tiled_y || h.tiled_x;
     r.TileWalk = h.tiled_y ? RENDER_SURFACE_STATE::TILEWALK_YMAJOR : RENDER_SURFACE_STATE::TILEWALK_XMAJOR;
+    if (h.halign == 8) r.SurfaceHorizontalAlignment = RENDER_SURFACE_STATE::HALIGN_8;
     r.SurfaceArray = h.type != kSurftype3D;
     r.SurfaceArraySpacing = h.mip_rows ? RENDER_SURFACE_STATE::ARYSPC_FULL : RENDER_SURFACE_STATE::ARYSPC_LOD0;
     r.Width = h.width - 1, r.Height = h.height - 1;
@@ -88,8 +89,9 @@ void fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
     if (h.interleaved) r.MultisampledSurfaceStorageFormat = RENDER_SURFACE_STATE::MSFMT_DEPTH_STENCIL;
     r.CubeFaceEnablePositiveX = r.CubeFaceEnableNegativeX = r.CubeFaceEnablePositiveY = true;
     r.CubeFaceEnableNegativeY = r.CubeFaceEnablePositiveZ = r.CubeFaceEnableNegativeZ = true;
-    r.MinimumArrayElement = h.layer;
+    r.MinimumArrayElement = h.layer, r.XOffset = h.x_off / 4, r.YOffset = h.y_off / 2;
     r.Depth = h.type == kSurftypeCube ? h.depth / 6 - 1 : h.depth - 1;
+    if (rt && h.volume) r.Depth = h.volume - 1;
     if (rt) r.MIPCountLOD = h.lod, r.RenderTargetViewExtent = h.depth - 1;
     else r.MIPCountLOD = h.levels - 1, r.SurfaceMinLOD = h.min_lod;
     r.pack(p);
@@ -275,7 +277,7 @@ void emit_depth(Batch& b, const DrawSetup& s) {
     if (s.has_depth || s.has_stencil) {
         const HwSurf& z = s.has_depth ? s.depth : s.stencil;
         db.SurfaceType = T3DSTATE_DEPTH_BUFFER::SURFTYPE_2D;
-        db.Width = z.width - 1, db.Height = z.height - 1, db.MinimumArrayElement = z.layer;
+        db.Width = z.width - 1, db.Height = z.height - 1, db.MinimumArrayElement = z.layer, db.LOD = z.lod;
         db.Depth = db.RenderTargetViewExtent = z.depth - 1;
         db.StencilWriteEnable = s.has_stencil;
     }

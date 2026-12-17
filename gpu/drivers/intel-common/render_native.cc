@@ -17,6 +17,7 @@ namespace {
 namespace P = gpu::pipe;
 
 constexpr uint32_t kTileBytes = 128, kTileRows = 32, kTileColumn = 16; // a tile is stored by columns of 16 bytes
+constexpr uint32_t kTileW = 64;                                        // W tiles: bytes and rows
 constexpr uint32_t kReadSlots = 4, kSlotBytes = 512u << 10;            // the GPU fills some while the CPU empties others
 constexpr uint32_t kMaxBulk = 2u << 20;
 
@@ -52,7 +53,7 @@ uint32_t planes(const Device& d, const P::Texture& t, Plane p[2]) {
 void place(const Device& d, const P::Mem& m, const Plane& p, HwSurf& s) {
     s.addr = pool_gtt(d) + m.vram + p.start, s.bytes = p.y.bytes;
     s.pitch = p.y.pitch, s.qpitch = p.y.qpitch, s.mip_rows = p.y.mip_rows;
-    s.halign = p.y.halign, s.valign = p.y.valign, s.tiled_y = p.y.tiled, s.native = true;
+    s.halign = p.y.halign, s.valign = p.y.valign, s.tiled_y = p.y.tiled, s.w_tiled = p.y.w_tiled, s.native = true;
 }
 
 // One image of a plane for copies of its elements as unsigned integers, where x and y have to be added. Elements are blocks
@@ -62,7 +63,7 @@ HwSurf elements(const Device& d, const P::Texture& t, const Plane& p, uint32_t l
     place(d, t.mem, p, s);
     s.format = p.a.view, s.integer = true, x = y = 0;
     const uint32_t bw = block(t), w = (minify(t.width, level) + bw - 1) / bw, h = (minify(t.height, level) + bw - 1) / bw;
-    if (p.y.tiled && bw == 1) {
+    if (p.y.tiled && !p.y.w_tiled && !p.y.volume && bw == 1) {
         s.width = t.width, s.height = t.height, s.lod = s.min_lod = level, s.layer = slice;
         return s;
     }
@@ -73,9 +74,9 @@ HwSurf elements(const Device& d, const P::Texture& t, const Plane& p, uint32_t l
         s.pitch = align(w * p.a.bytes, 64), s.width = w, s.height = h, s.bytes = s.pitch;
         return s;
     }
-    const uint32_t columns = kTileBytes / p.a.bytes;
-    s.addr += uint64_t{at.y / kTileRows * kTileRows} * s.pitch + uint64_t{at.x / columns} * (kTileBytes * kTileRows);
-    x = at.x % columns, y = at.y % kTileRows;
+    const uint32_t columns = p.y.w_tiled ? kTileW : kTileBytes / p.a.bytes, rows = p.y.w_tiled ? kTileW : kTileRows;
+    s.addr += uint64_t{at.y / rows * kTileRows} * s.pitch + uint64_t{at.x / columns} * (kTileBytes * kTileRows);
+    x = at.x % columns, y = at.y % rows;
     s.width = x + w, s.height = y + h, s.bytes = 0;
     return s;
 }
@@ -133,7 +134,7 @@ bool store_small(Device& d, const P::Texture& t, uint32_t level, uint32_t slice,
     if (!n || uint64_t{row} * r.h > hw_caps(d).max_store) return false;
     uint8_t part[kTileColumn * kTileRows];
     for (uint32_t i = 0; i < n; ++i) // all of it or nothing
-        if ((native_pos(d, t, p[i].y, level, slice).x + r.x) * p[i].a.bytes & 3 || r.w * p[i].a.bytes & 3) return false;
+        if (p[i].y.w_tiled || (native_pos(d, t, p[i].y, level, slice).x + r.x) * p[i].a.bytes & 3 || r.w * p[i].a.bytes & 3) return false;
     for (uint32_t i = 0; i < n; ++i) {
         const TexPos at = native_pos(d, t, p[i].y, level, slice);
         const uint32_t bytes = p[i].a.bytes, first = (at.x + r.x) * bytes, end = first + r.w * bytes, y0 = at.y + r.y;
@@ -231,8 +232,23 @@ bool native_surface(const Device& d, const P::Surface& s, ShadowKind kind, HwSur
         out.width = t.width, out.height = t.height, out.lod = out.min_lod = s.level;
         out.layer = s.layer, out.depth = s.layers;
         if (!p.y.tiled) out.type = kSurftype1D;
+        if (p.y.volume) out.type = kSurftype3D, out.volume = t.depth;
     }
     out.format = color ? fmt_tex(s.fmt) : p.a.hw, out.integer = color && P::fmt_is_integer(s.fmt);
+    return true;
+}
+
+bool native_source(const Device& d, const P::Surface& s, HwSurf& out) {
+    if (!native_surface(d, s, ShadowKind::kColor, out)) return false;
+    if (!out.volume) return true;
+    const P::Texture t = native_texture(s);
+    Plane p;
+    uint32_t x, y;
+    if (block(t) != 1 || !plane_of(d, t, ShadowKind::kColor, p)) return false;
+    HwSurf e = elements(d, t, p, s.level, s.layer, x, y);
+    e.format = out.format, e.integer = out.integer, e.width -= x, e.height -= y;
+    e.x_off = static_cast<uint16_t>(x), e.y_off = static_cast<uint16_t>(y);
+    out = e;
     return true;
 }
 
