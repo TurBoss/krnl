@@ -295,7 +295,7 @@ consteval Need need_of(const char* name) {
         while (name[i] && name[i] == e.name[i]) ++i;
         if (name[i] == e.name[i]) return e.need;
     }
-    throw "not in kExts";
+    __builtin_unreachable(); // not in kExts: an error when evaluated by the compiler
 }
 
 // What a version adds: the extensions of the "New Features" lists of the core profile specifications of OpenGL 3.3 to
