@@ -3463,6 +3463,14 @@ bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
     g.edge(last, endb);
     for (uint32_t b : g.rets) g.edge(b, endb);
     if (g.has_kill_or_ret) g.sop1(kSMovB64, H(kExec), R(g.r_live));
+    if (g.fs && out_meta.uses_kill) { // all lanes killed: the NULL export with DONE and EXEC 0, as LLVM and ACO
+        const uint32_t live = g.new_label();
+        g.branch(kPExecnz, live);
+        const Opd v[4] = {};
+        g.exp(9u, v, 0x0, kFVm | kFDone);
+        g.sopp(kPEnd);
+        g.place_label(live);
+    }
 
     // Exports. ES: the outputs the GS reads to their ESGS slots, k * 16 + c * 4 in a V# swizzled across the lanes
     // at the es2gs offset (radeonsi gfx6 layout); GS: GS_DONE

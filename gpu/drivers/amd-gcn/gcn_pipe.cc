@@ -1535,11 +1535,17 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
 
         volatile uint32_t* t = ttab + u * 12u;
         const uint64_t base256 = tex_mc >> 8;
+        // debug (set tex_nobc 1): compressed textures sample their blocks as 32-bit channels
+        const bool nobc = d->dbg_nobc && P::fmt_info(tb.tex.fmt).compressed;
+        const uint32_t t_fmt = !nobc ? tf.data_fmt : P::fmt_info(tb.tex.fmt).bytes == 8u ? kGcnImgFmt32_32
+                                                                                          : kGcnImgFmt32_32_32_32;
+        const uint32_t t_w = nobc ? (tb.tex.width + 3u) / 4u : tb.tex.width;
+        const uint32_t t_h = nobc ? (tb.tex.height + 3u) / 4u : tb.tex.height;
         t[0] = abi::cpu_to_le32(static_cast<uint32_t>(base256 & 0xFFFFFFFFu));
         t[1] = abi::cpu_to_le32(static_cast<uint32_t>((base256 >> 32) & 0xFFu) |
-                                ((tf.data_fmt & 0x3Fu) << 20) |
-                                ((tf.num_fmt & 0xFu) << 26));
-        t[2] = abi::cpu_to_le32(((tb.tex.width - 1u) & 0x3FFFu) | (((tb.tex.height - 1u) & 0x3FFFu) << 14) |
+                                ((t_fmt & 0x3Fu) << 20) |
+                                ((nobc ? kGcnImgNumUint : tf.num_fmt & 0xFu) << 26));
+        t[2] = abi::cpu_to_le32(((t_w - 1u) & 0x3FFFu) | (((t_h - 1u) & 0x3FFFu) << 14) |
                                 4u << 28); // PERF_MOD 4, radeonsi's value
         t[3] = abi::cpu_to_le32(static_cast<uint32_t>(s0) |
                                 (static_cast<uint32_t>(s1) << 3) |
@@ -1552,7 +1558,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
                                   : kGcnTileLinearGeneral) << 20) |
                                 ((chain && tb.tex.levels > 1u ? 1u : 0u) << 25) | // POW2_PAD: stored mip chains
                                 (hw_type << 28));  // TYPE: SQ_RSRC_IMG_*
-        t[4] = abi::cpu_to_le32(((t_depth - 1u) & 0x1FFFu) | (((pitch_px * blk - 1u) & 0x3FFFu) << 13));
+        t[4] = abi::cpu_to_le32(((t_depth - 1u) & 0x1FFFu) | (((pitch_px * (nobc ? 1u : blk) - 1u) & 0x3FFFu) << 13));
         t[5] = abi::cpu_to_le32((first & 0x1FFFu) | ((last & 0x1FFFu) << 13)); // BASE_ARRAY, LAST_ARRAY
         t[6] = 0u;
         t[7] = 0u;
@@ -1813,6 +1819,9 @@ void describe_draw(GcnDev* d, const P::State& st, const P::Draw& dr, const GcnPi
         num("@", static_cast<uint32_t>(tb.tex.mem.vram >> 10)), num("k+", static_cast<uint32_t>(tb.tex.mem.size));
     }
     b[p] = 0;
+    d->dbg_fs.clear();
+    if (d->dbg_sync && fs->code)
+        for (uint32_t i = 0u; i < fs->code_bytes / 4u; ++i) (void)d->dbg_fs.push(fs->code[i]);
 }
 
 bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
@@ -2125,8 +2134,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         pm4_set_context_reg(emit, kCtxDbStencilInfo, 0u);
         pm4_set_context_reg(emit, kCtxDbDepthControl, 0u);
     }
-    // LATE_Z vs EARLY_Z_THEN_LATE_Z; Z_EXPORT, KILL and MASK_EXPORT_ENABLE; MRTZ 32_R, 32_ABGR with the mask
-    const uint32_t z_order = (fs->uses_kill || fs->writes_depth || fs->writes_mask) ? (2u << 4) : (1u << 4);
+    // Z_ORDER as radeonsi: EARLY_Z_THEN_LATE_Z, LATE_Z with EXEC_ON_HIER_FAIL for storage access (never RE_Z: the
+    // Kabini locked up with it in alpha-tested draws); Z_EXPORT, KILL and MASK_EXPORT_ENABLE; MRTZ 32_R, 32_ABGR
+    const uint32_t z_order = fs->sbuf_mask ? (0u << 4 | 1u << 9) : (1u << 4);
     pm4_set_context_reg(emit, kCtxDbShaderControl, z_order | (fs->writes_depth ? (1u << 0) : 0u) |
                                                        (fs->uses_kill ? (1u << 6) : 0u) | (fs->writes_mask ? 1u << 8 : 0u));
     pm4_set_context_reg(emit, kCtxSpiShaderZFormat, fs->writes_mask ? 9u : fs->writes_depth ? 1u : 0u);
@@ -3949,6 +3959,7 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     if (is("scratch_even")) return d->scratch_even = v != 0u, scratch_release(d), true;
     if (is("sync")) return d->dbg_sync = v != 0u, true;
     if (is("tex_2d")) return d->tex_2d = v != 0u, true; // for textures sized afterwards
+    if (is("tex_nobc")) return d->dbg_nobc = v != 0u, true;
     return false;
 }
 

@@ -846,8 +846,10 @@ struct GcnDev {
     uint32_t     scratch_cap = 0u; // debug (set scratch_waves N in /dev/fb0/ctl): at most N waves, 0 = computed
     bool         scratch_even = false; // debug (set scratch_even 1): WAVESIZE without the odd extra KiB
     bool         dbg_sync = false; // debug (set sync 1): wait for the GPU after every draw
+    bool         dbg_nobc = false; // debug (set tex_nobc 1): compressed textures sample as 32-bit block channels
     char         dbg_last[256] = {}; // the last draw's state, shown with lost=
     uint32_t     dbg_tex[24] = {};   // the FS T# and S# of units 0 and 1 then
+    gpu::Vec<uint32_t> dbg_fs, lost_fs; // with sync: the last draw's FS code, and that at the timeout (fscode=)
     // Query slots (gcn_pipe.cc): pages, free slots, those of destroyed queries the GPU may still write, the next fence
     gpu::Vec<uint64_t>  qfree;
     gpu::Vec<uint64_t>  qpages; // VRAM pages of the slots

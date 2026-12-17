@@ -1332,6 +1332,8 @@ void gcn_ring_disable(GcnDev* d, char where) {
     for (uint32_t i = 0; i < sizeof(l.ops); ++i) l.ops[i] = d->ops[i];
     for (uint32_t i = 0; i < sizeof(l.draw); ++i) l.draw[i] = d->dbg_last[i];
     for (uint32_t i = 0; i < 24u; ++i) l.tex[i] = d->dbg_tex[i];
+    d->lost_fs.clear();
+    for (size_t i = 0; i < d->dbg_fs.size(); ++i) (void)d->lost_fs.push(d->dbg_fs[i]);
     l.nops = d->nops;
     l.pkt = abi::le32_to_cpu(reinterpret_cast<volatile uint32_t*>(d->ring_va)[l.rptr]);
     l.done = d->wb_va ? abi::le32_to_cpu(reinterpret_cast<volatile uint32_t*>(d->wb_va)[kWbFenceIdx]) : 0u;
@@ -1396,6 +1398,13 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
             for (int sh = 28; sh >= -4; sh -= 4) {
                 const uint32_t nib = sh < 0 ? 16u : (d->lost.tex[i] >> sh) & 0xFu;
                 (void)out.push(nib == 16u ? (i + 1u < 24u ? ',' : ' ') : static_cast<char>(nib < 10u ? '0' + nib : 'a' + nib - 10u));
+            }
+        if (d->lost_fs.size()) for (const char* c = "fscode="; *c; ++c) (void)out.push(*c);
+        for (size_t i = 0; i < d->lost_fs.size(); ++i)
+            for (int sh = 28; sh >= -4; sh -= 4) {
+                const uint32_t nib = sh < 0 ? 16u : (d->lost_fs[i] >> sh) & 0xFu;
+                (void)out.push(nib == 16u ? (i + 1u < d->lost_fs.size() ? ',' : ' ')
+                                          : static_cast<char>(nib < 10u ? '0' + nib : 'a' + nib - 10u));
             }
     }
 }
