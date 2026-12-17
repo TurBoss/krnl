@@ -1411,6 +1411,166 @@ bool builds(const char* vs, const char* fs, const char* cs, const char* head = k
     return ok;
 }
 
+// int() and uint() round toward zero, saturate and make 0 of NaN (gpu/core/shader/ir.h), in both stages
+void conversions() {
+    static const struct { GLuint bits; GLint i; GLuint u; } kValue[16] = {
+        {0x7fc00000u, 0, 0}, {0xffc00000u, 0, 0}, {0x7f800000u, 0x7fffffff, ~0u}, {0xff800000u, -0x7fffffff - 1, 0},
+        {0x4f000000u, 0x7fffffff, 0x80000000u}, {0xcf000000u, -0x7fffffff - 1, 0}, {0x4f800000u, 0x7fffffff, ~0u},
+        {0x4f7fffffu, 0x7fffffff, 0xffffff00u}, {0x4effffffu, 0x7fffff80, 0x7fffff80u}, {0x60ad78ecu, 0x7fffffff, ~0u},
+        {0xe0ad78ecu, -0x7fffffff - 1, 0}, {0xbf7d70a4u, 0, 0},
+        {0xc0200000u, -2, 0}, {0x4b000001u, 8388609, 8388609}, {0x80000001u, 0, 0}, {0x47800040u, 65536, 65536}};
+    GLfloat v[16];
+    GLint i[16];
+    GLuint u[16];
+    for (int k = 0; k < 16; ++k) memcpy(&v[k], &kValue[k].bits, 4), i[k] = kValue[k].i, u[k] = kValue[k].u;
+    const char* const head = "#version 330\nuniform float v[16]; uniform int i[16]; uniform uint u[16];\n"
+                             "ivec2 same(int k) { return ivec2(int(v[k]) == i[k], uint(v[k]) == u[k]); }\n";
+    const GLuint p = glCreateProgram();
+    attach(p, GL_VERTEX_SHADER, "flat out ivec2 vs;\n"
+                                "void main() { vs = ivec2(0); for (int k = 0; k < 16; ++k) vs += same(k) << k;\n"
+                                "  gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0.5, 1); }", head);
+    attach(p, GL_FRAGMENT_SHADER, "flat in ivec2 vs; out vec4 o;\n"
+                                  "void main() { int k = int(gl_FragCoord.x) & 15; o = vec4(same(k), vs >> k & 1); }", head);
+    glUseProgram(link(p));
+    glUniform1fv(glGetUniformLocation(p, "v"), 16, v), glUniform1iv(glGetUniformLocation(p, "i"), 16, i);
+    glUniform1uiv(glGetUniformLocation(p, "u"), 16, u);
+    draw(), read();
+    for (int k = 0; k < 16; ++k) {
+        const GLfloat* r = g_px[0][k];
+        if (r[0] == 1 && r[1] == 1 && r[2] == 1 && r[3] == 1) continue;
+        printf("  %x: fragment int %d uint %d, vertex int %d uint %d\n", kValue[k].bits, r[0] == 1, r[1] == 1,
+               r[2] == 1, r[3] == 1);
+        g_ok = false;
+    }
+    glDeleteProgram(p);
+}
+
+// Draws add to what the ones before them wrote to the same level and layer, also after a clear and beside other levels
+void texture_barrier() {
+    constexpr GLsizei kSize = 256; // enough for tiles
+    static const struct { GLenum target; GLsizei levels, layers; bool depth; } kCase[] = {
+        {GL_TEXTURE_2D, 1, 1, false}, {GL_TEXTURE_2D, 3, 1, false}, {GL_TEXTURE_2D_ARRAY, 1, 3, false},
+        {GL_TEXTURE_2D, 1, 1, true}, {GL_TEXTURE_2D, 3, 1, true}, {GL_TEXTURE_2D_ARRAY, 1, 3, true}};
+    static GLfloat out[kSize][kSize];
+    GLuint fb;
+    glGenFramebuffers(1, &fb);
+    for (const auto& c : kCase) {
+        const bool array = c.target == GL_TEXTURE_2D_ARRAY;
+        GLuint t;
+        glGenTextures(1, &t), glBindTexture(c.target, t), nearest(c.target);
+        if (array) glTexStorage3D(c.target, c.levels, c.depth ? GL_DEPTH_COMPONENT32F : GL_R32F, kSize, kSize, c.layers);
+        else glTexStorage2D(c.target, c.levels, c.depth ? GL_DEPTH_COMPONENT32F : GL_R32F, kSize, kSize);
+        glBindFramebuffer(GL_FRAMEBUFFER, fb), glViewport(0, 0, kSize, kSize);
+        const GLenum at = c.depth ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0;
+        if (array) glFramebufferTextureLayer(GL_FRAMEBUFFER, at, t, 0, c.layers - 1);
+        else glFramebufferTexture2D(GL_FRAMEBUFFER, at, c.target, t, 0);
+        glDrawBuffer(c.depth ? GL_NONE : GL_COLOR_ATTACHMENT0), glReadBuffer(c.depth ? GL_NONE : GL_COLOR_ATTACHMENT0);
+        glClearDepth(0.125), glClearColor(0.125f, 0, 0, 0), glClear(c.depth ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT);
+        glClearDepth(1);
+        char fs[512];
+        snprintf(fs, sizeof fs, "#version 330\nuniform %s t; %svoid main() { ivec2 c = ivec2(gl_FragCoord.xy);\n"
+                                "  %s = texelFetch(t, %s, 0).x + (c.x + c.y) %% 2 * 0.125 + 0.0625; }",
+                 array ? "sampler2DArray" : "sampler2D", c.depth ? "" : "out float o; ", c.depth ? "gl_FragDepth" : "o",
+                 array ? "ivec3(c, 2)" : "c");
+        const GLuint p = program(kVs, fs);
+        glUseProgram(p), glDepthFunc(GL_ALWAYS);
+        if (c.depth) glEnable(GL_DEPTH_TEST);
+        for (int k = 0; k < 4; ++k) draw(), glTextureBarrier();
+        glDisable(GL_DEPTH_TEST);
+        glReadPixels(0, 0, kSize, kSize, c.depth ? GL_DEPTH_COMPONENT : GL_RED, GL_FLOAT, out);
+        int bad = 0;
+        for (int y = 0; y < kSize; ++y)
+            for (int x = 0; x < kSize; ++x) bad += out[y][x] != 0.375f + static_cast<float>((x + y) % 2) * 0.5f;
+        if (bad) {
+            printf("  %s of %d levels, %d layers: %d pixels, the first is %d/10000\n", c.depth ? "depth" : "colour",
+                   c.levels, c.layers, bad, static_cast<int>(out[0][0] * 10000));
+            g_ok = false;
+        }
+        glDeleteProgram(p), glDeleteTextures(1, &t);
+    }
+    glDeleteFramebuffers(1, &fb);
+}
+
+// The product of the coordinates grows by y along the pixel's own row and by x along its column
+void fine_derivatives() {
+    const GLuint p = program(kVs, "#version 330\n#extension GL_ARB_derivative_control : enable\nout vec4 o;\n"
+                                  "void main() { vec2 c = floor(gl_FragCoord.xy); float f = c.x * c.y;\n"
+                                  "  o = vec4(dFdxFine(f), dFdyFine(f), fwidthFine(f), 1); }");
+    glUseProgram(p), draw(), read();
+    for (int y = 0; y < kN; ++y)
+        for (int x = 0; x < kN; ++x) expect(x, y, static_cast<float>(y), static_cast<float>(x), static_cast<float>(x + y), 0);
+    glDeleteProgram(p);
+}
+
+// A point lights one pixel, the others of its quad only serve the derivatives
+void helper_invocations() {
+    const GLuint p = program("#version 330\nvoid main() { ivec2 c = ivec2(gl_VertexID % 8, gl_VertexID / 8) * 3;\n"
+                             "  gl_Position = vec4((vec2(c) + 0.5) / 16 - 1, 0, 1); }",
+                             "#version 330\n#extension GL_ARB_ES3_1_compatibility : enable\nout vec4 o;\n"
+                             "void main() { float h = gl_HelperInvocation ? 1.0 : 0.25;\n"
+                             "  o = vec4(h, abs(dFdx(h)), abs(dFdy(h)), 1); }");
+    clear(), glPointSize(1), glUseProgram(p), glDrawArrays(GL_POINTS, 0, 64), read();
+    for (int y = 0; y < 24; ++y)
+        for (int x = 0; x < 24; ++x)
+            if (x % 3 || y % 3) expect(x, y, 0, 0, 0, 0);
+            else expect(x, y, 0.25f, 0.75f, 0.75f, 0);
+    glDeleteProgram(p);
+}
+
+// Groups are up to the driver: what holds for any of them, for conditions that all, some and no invocations meet
+void votes() {
+    const char* const head = "#version 330\n#extension GL_ARB_shader_group_vote : enable\n"
+                             "float vote(bool b) { bool any = anyInvocationARB(b), all = allInvocationsARB(b);\n"
+                             "  bool eq = allInvocationsEqualARB(b);\n"
+                             "  return float((any || !b) && (b || !all) && (any || !all) && eq == (any == all)); }\n";
+    const GLuint p = glCreateProgram();
+    attach(p, GL_VERTEX_SHADER, "flat out float v;\n"
+                                "void main() { v = vote(gl_VertexID == 1) * vote(gl_VertexID % 2 == 0) * vote(gl_VertexID < 3);\n"
+                                "  v *= float(anyInvocationARB(gl_VertexID < 3));\n"
+                                "  gl_Position = vec4(gl_VertexID == 1 ? 3 : -1, gl_VertexID == 2 ? 3 : -1, 0.5, 1); }", head);
+    attach(p, GL_FRAGMENT_SHADER, "flat in float v; out vec4 o; void main() { ivec2 c = ivec2(gl_FragCoord.xy);\n"
+                                  "  float r = vote(c.x % 3 == 0) * vote(c.y > 15);\n"
+                                  "  if ((c.x & 1) == 0) r *= vote(c.x % 4 == 0);\n"
+                                  "  else r *= vote(c.y % 5 < 2) * float(!anyInvocationARB((c.x & 1) == 0));\n"
+                                  "  bool ends = allInvocationsARB(c.x >= 0) && !anyInvocationARB(c.x < 0);\n"
+                                  "  o = vec4(r, v, float(ends), 1); }", head);
+    glUseProgram(link(p)), draw(), read();
+    for (int y = 0; y < kN; ++y)
+        for (int x = 0; x < kN; ++x) expect(x, y, 1, 1, 1, 0);
+    glDeleteProgram(p);
+}
+
+// Texels of floats change places with values of two draws, then the same texture is sampled
+void float_exchange() {
+    GLuint t;
+    static GLfloat in[kN][kN];
+    for (int y = 0; y < kN; ++y)
+        for (int x = 0; x < kN; ++x) in[y][x] = static_cast<float>(x - y) * 0.75f;
+    glGenTextures(1, &t), glBindTexture(GL_TEXTURE_2D, t), glTexStorage2D(GL_TEXTURE_2D, 1, GL_R32F, kN, kN);
+    nearest(GL_TEXTURE_2D), glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kN, kN, GL_RED, GL_FLOAT, in);
+    glBindImageTexture(0, t, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32F);
+    const GLuint swap = program(kVs, "#version 330\n#extension GL_ARB_shader_image_load_store : enable\n"
+                                     "#extension GL_ARB_ES3_1_compatibility : enable\n"
+                                     "layout(r32f) coherent uniform image2D im; out vec4 o;\n"
+                                     "void main() { ivec2 c = ivec2(gl_FragCoord.xy); float n = -2.5 * c.x - 100 * c.y;\n"
+                                     "  float a = imageAtomicExchange(im, c, n), b = imageAtomicExchange(im, c, n - 0.125);\n"
+                                     "  o = vec4(a, b - n, imageLoad(im, c).x - n, 1); }");
+    const GLuint look = program(kVs, "#version 330\nuniform sampler2D t; out vec4 o;\n"
+                                     "void main() { ivec2 c = ivec2(gl_FragCoord.xy);\n"
+                                     "  o = vec4(texture(t, gl_FragCoord.xy / 32).x, texelFetch(t, c, 0).x, 0, 1); }");
+    glUseProgram(swap), draw(), glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT | GL_FRAMEBUFFER_BARRIER_BIT), read();
+    for (int y = 0; y < kN; ++y)
+        for (int x = 0; x < kN; ++x) expect(x, y, in[y][x], 0, -0.125f, 0);
+    glUseProgram(look), draw(), read();
+    for (int y = 0; y < kN; ++y)
+        for (int x = 0; x < kN; ++x) {
+            const float n = -2.5f * static_cast<float>(x) - 100.0f * static_cast<float>(y) - 0.125f;
+            expect(x, y, n, n, 0, 0);
+        }
+    glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_WRITE, GL_R32F);
+    glDeleteProgram(swap), glDeleteProgram(look), glDeleteTextures(1, &t);
+}
+
 void refusal() {
     const char* const kPlainFs = "out vec4 o; void main() { o = vec4(1); }";
     static const struct { const char *ext, *use; } kExt[] = {
@@ -1535,6 +1695,12 @@ constexpr Test kTests[] = {
     {"depth_samples", depth_samples, {"GL_ARB_texture_multisample"}},
     {"stencil_texturing", stencil_texturing, {"GL_ARB_stencil_texturing", "GL_ARB_texture_storage"}},
     {"stencil_updates", stencil_updates, {"GL_ARB_stencil_texturing"}},
+    {"float_to_integer", conversions, {}},
+    {"texture_barrier", texture_barrier, {"GL_ARB_texture_barrier", "GL_ARB_texture_storage", "GL_ARB_depth_buffer_float"}},
+    {"derivative_control", fine_derivatives, {"GL_ARB_derivative_control"}},
+    {"helper_invocation", helper_invocations, {"GL_ARB_ES3_1_compatibility"}},
+    {"group_vote", votes, {"GL_ARB_shader_group_vote"}},
+    {"float_exchange", float_exchange, {IMAGE, "GL_ARB_ES3_1_compatibility"}, GL_MAX_FRAGMENT_IMAGE_UNIFORMS},
     {"gl43_refusal", refusal, {}},
 };
 
