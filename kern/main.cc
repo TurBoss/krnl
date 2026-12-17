@@ -6962,55 +6962,64 @@ hal::PhysAddr dma_alloc_pages(size_t num_pages, uint64_t limit) {
     return g_pmm.alloc_contiguous_below(num_pages, static_cast<hal::PhysAddr>(limit), 0);
 }
 
+// A page that ends at or below `limit` (0 = anywhere). `from` is 0 for the first page of an object.
+hal::PhysAddr dma_alloc_page(uint64_t limit, size_t& from) {
+    if (from == 0) {
+        const hal::PhysAddr pa = g_pmm.alloc_page();
+        if (pa == 0 || limit == 0 || static_cast<uint64_t>(pa) + g_boot->page_size <= limit) return pa;
+        g_pmm.free_page(pa);
+    }
+    return g_pmm.alloc_page_below(static_cast<hal::PhysAddr>(limit), from);
+}
+
+// Physical addresses of shared memory for direct DMA: of one byte (kDmaShm) or of each page in a range (kDmaShmPages).
+int32_t dma_pin_shm(Task* t, const abi::Sqe& sqe) {
+    const uint32_t page_sz = g_boot->page_size, page_shift = static_cast<uint32_t>(__builtin_ctz(page_sz));
+    const uint32_t shm_id = sqe.handle, page_off = static_cast<uint32_t>(sqe.offset & (page_sz - 1u));
+    const bool range = sqe.op_flags == abi::kDmaShmPages;
+    {
+        kern::SpinLockGuard sg(g_shm_lock);
+        const ShmObject* o = shm_obj_locked(shm_id);
+        if (!o) return abi::kErrInval;
+        if (!shm_can_access_locked(process_idx(), shm_id)) return abi::kErrPerm;
+        const uint64_t size = static_cast<uint64_t>(o->npages) << page_shift;
+        if (sqe.len == 0 || sqe.offset >= size || sqe.len > size - sqe.offset) return abi::kErrInval;
+        if (range ? ((page_off | sqe.len) & (page_sz - 1u)) != 0 : sqe.len > page_sz - page_off) return abi::kErrInval;
+    }
+    // The pin reference keeps the pages alive for the device until kShmUnmap or exit, also when not all addresses get out.
+    kern::ShmRef* r = process_of(t).vm.shm_add(shm_id);
+    if (!r) return abi::kErrNoMem;
+    if (!r->owned) {
+        kern::SpinLockGuard sg(g_shm_lock);
+        ShmObject* o = shm_obj_locked(shm_id);
+        if (!o) {
+            process_of(t).vm.shm_drop_if_unused(shm_id);
+            return abi::kErrInval;
+        }
+        r->owned = 1;
+        ++o->refs;
+    }
+    r->dma = 1;
+    const size_t first = static_cast<size_t>(sqe.offset >> page_shift), count = range ? sqe.len >> page_shift : 1u;
+    uint64_t pa[32];
+    for (size_t at = 0, n; at < count; at += n) {
+        n = count - at < 32u ? count - at : 32u;
+        {
+            kern::SpinLockGuard sg(g_shm_lock);
+            const ShmObject* o = shm_obj_locked(shm_id);
+            for (size_t i = 0; i < n; ++i) pa[i] = static_cast<uint64_t>(o->page(first + at + i)) + page_off;
+        }
+        if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]) + at * sizeof(*pa), pa, n * sizeof(*pa))) return abi::kErrPerm;
+    }
+    return abi::kErrOk;
+}
+
 int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->pid)) {
         return abi::kErrPerm;
     }
     const uint32_t page_sz = g_boot->page_size;
-    // op_flags == 1: resolve physical address of a pinned SHM slice for zero-copy direct DMA.
-    if (sqe.op_flags == 1) {
-        const uint32_t shm_id = sqe.handle;
-        hal::PhysAddr base_pa = 0;
-        uint32_t page_off = 0;
-        {
-            kern::SpinLockGuard sg(g_shm_lock);
-            const ShmObject* o = shm_obj_locked(shm_id);
-            if (!o) {
-                return abi::kErrInval;
-            }
-            if (!shm_can_access_locked(process_idx(), shm_id)) {
-                return abi::kErrPerm;
-            }
-            if (sqe.offset >= static_cast<uint64_t>(o->npages) * page_sz) {
-                return abi::kErrInval;
-            }
-            const uint64_t page_idx = sqe.offset >> __builtin_ctz(page_sz);
-            page_off = static_cast<uint32_t>(sqe.offset & (page_sz - 1u));
-            if (sqe.len == 0 || sqe.len > page_sz - page_off) {
-                return abi::kErrInval;
-            }
-            base_pa = o->page(static_cast<size_t>(page_idx));
-        }
-        const uint64_t pa = static_cast<uint64_t>(base_pa) + page_off;
-        if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]), &pa, sizeof(pa))) {
-            return abi::kErrPerm;
-        }
-        // The pin reference keeps the pages alive for the device until kShmUnmap or exit.
-        kern::ShmRef* r = process_of(t).vm.shm_add(shm_id);
-        if (!r) return abi::kErrNoMem;
-        if (!r->owned) {
-            kern::SpinLockGuard sg(g_shm_lock);
-            ShmObject* o = shm_obj_locked(shm_id);
-            if (!o) {
-                process_of(t).vm.shm_drop_if_unused(shm_id);
-                return abi::kErrInval;
-            }
-            r->owned = 1;
-            ++o->refs;
-        }
-        r->dma = 1;
-        return abi::kErrOk;
-    }
+    if (sqe.op_flags == abi::kDmaShm || sqe.op_flags == abi::kDmaShmPages) return dma_pin_shm(t, sqe);
     size_t num_pages = (sqe.len == 0) ? 1 : ((sqe.len + page_sz - 1) / page_sz);
     if (num_pages > abi::kDmaAllocMaxPages || (sqe.addr & (page_sz - 1u)) != 0) {
         return abi::kErrInval;
@@ -7035,8 +7044,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if (!owned.reserve(g_pmm, owned.size() + num_pages)) {
         return abi::kErrNoMem;
     }
-    // op_flags == 2: 24-bit ISA DMA allocation (< 16 MiB, not crossing a 64 KiB boundary).
-    const hal::PhysAddr pa = (sqe.op_flags == 2)
+    const hal::PhysAddr pa = (sqe.op_flags == abi::kDmaIsa)
         ? g_pmm.alloc_contiguous_below(num_pages, 0x01000000u, 0x10000u)
         : dma_alloc_pages(num_pages, sqe.aux[2]);
     if (pa == 0) {
@@ -7083,7 +7091,7 @@ void shm_free_if_unreferenced(size_t idx) {
 }
 
 // Creates a zeroed SHM object of npages with one reference; returns its id, or 0 when out of memory.
-// With `dma` the pages are contiguous and end at or below `limit` (0 = anywhere).
+// All pages end at or below `limit` (0 = anywhere), with `dma` they are contiguous.
 uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dma = false, uint64_t limit = 0) {
     if (npages == 0 || npages > g_pmm.free_pages() || npages > 0xFFFFFFFFu) return 0;
     ShmObject obj{};
@@ -7102,8 +7110,9 @@ uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dm
         obj.more.release();
         return 0;
     }
+    size_t from = 0;
     for (size_t p = 0; p < npages; ++p) {
-        const hal::PhysAddr pa = dma ? base + static_cast<hal::PhysAddr>(p) * g_boot->page_size : g_pmm.alloc_page();
+        const hal::PhysAddr pa = dma ? base + static_cast<hal::PhysAddr>(p) * g_boot->page_size : dma_alloc_page(limit, from);
         if (pa == 0) {
             discard();
             return 0;
@@ -7173,12 +7182,12 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
     const uint64_t npages64 = (sqe.len > page_sz)
         ? ((static_cast<uint64_t>(sqe.len) + page_sz - 1ULL) >> page_shift)
         : 1ULL;
-    const bool dma = (sqe.op_flags & abi::kShmDma) != 0;
-    if (dma && (npages64 > abi::kDmaAllocMaxPages || sqe.aux[0] == 0)) return abi::kErrInval;
-    if (dma && (t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->pid)) return abi::kErrPerm;
+    const bool dma = (sqe.op_flags & abi::kShmDma) != 0, pages = (sqe.op_flags & abi::kShmDmaPages) != 0;
+    if (dma && (pages || npages64 > abi::kDmaAllocMaxPages || sqe.aux[0] == 0)) return abi::kErrInval;
+    if ((dma || pages) && (t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->pid)) return abi::kErrPerm;
     SlotList allow;
     (void)allow.add(static_cast<uint32_t>(process_idx()));
-    if (dma) {
+    if (dma || pages) {
         const Task* client = sqe.handle ? find_task_by_id(sqe.handle) : nullptr;
         if (client) (void)allow.add(client->slot);
     } else if (t->is_server) {
@@ -7190,7 +7199,7 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
             }
         }
     }
-    const uint32_t sid = shm_alloc(static_cast<size_t>(npages64), t->pid, allow, dma, sqe.aux[2]); // takes over the list
+    const uint32_t sid = shm_alloc(static_cast<size_t>(npages64), t->pid, allow, dma, dma || pages ? sqe.aux[2] : 0); // takes over the list
     if (sid == 0) {
         allow.release();
         return abi::kErrNoMem;
