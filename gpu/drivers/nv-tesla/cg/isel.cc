@@ -93,6 +93,17 @@ uint8_t logical_read(const Inst& in, int s) {
     case Op::kDp4: return 0xf;
     default: break;
     }
+    if (op_info(in.op).cls == OpClass::kMem) { // as mem() / image(): address or coordinates, store data, atomic operands
+        const bool img = in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg;
+        const bool st = in.op == Op::kStImg || in.op == Op::kStG || in.op == Op::kStS;
+        if (s == 0 && img)
+            switch (in.target) {
+            case TexTarget::k1D: case TexTarget::kBuffer: return 1;
+            case TexTarget::k1DArray: case TexTarget::k2D: case TexTarget::kRect: return 3;
+            default: return 7;
+            }
+        return s == 1 && st ? (in.op == Op::kStImg ? 0xf : in.dst.mask) : 1;
+    }
     if (op_info(in.op).cls != OpClass::kTex) return in.dst.mask;
     const TexInfo t = tex_info(in.target);
     const unsigned crd = t.nc + t.array;
