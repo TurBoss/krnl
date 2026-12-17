@@ -5555,9 +5555,9 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         run_ipctest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "sync")) {
         // Finish filesystem writeback before flushing the shared block cache.
-        auto sync_ctl = [&](const char* path, bool optional = false) {
+        auto sync_ctl = [&](const char* path) { // one that is not there has nothing to write
             const int32_t fd = open_retry(ring, path, abi::kOpenWrite);
-            if (fd < 0) return optional && fd == abi::kErrNoEnt;
+            if (fd < 0) return fd == abi::kErrNoEnt;
             static constexpr char request[] = "sync";
             abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
                                         reinterpret_cast<uintptr_t>(request), sizeof(request) - 1, 0, 170);
@@ -5566,7 +5566,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
             usr::close(ring, fd);
             return n == static_cast<int32_t>(wr.len);
         };
-        const bool ext2_ok = sync_ctl("/ext2/.ctl", true), fat_ok = sync_ctl("/fat/.ctl", true);
+        const bool ext2_ok = sync_ctl("/ext2/.ctl"), fat_ok = sync_ctl("/fat/.ctl");
         const bool kpfs_ok = sync_ctl("/fs/ctl");
         const bool disk_ok = sync_ctl("/dev/blk0.ctl");
         g_last_status = ext2_ok && fat_ok && kpfs_ok && disk_ok ? 0 : 1;
