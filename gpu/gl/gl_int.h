@@ -803,6 +803,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  active_tex_unit, client_tex_unit;
     uint32_t  bound_vbo, bound_ibo, active_prog, bound_fbo, read_fbo, bound_rbo;
     uint32_t  bound_pack_buf, bound_unpack_buf; // GL_PIXEL_PACK_BUFFER, GL_PIXEL_UNPACK_BUFFER
+    size_t    pack_at, pack_bytes;              // what the current pack operation may write of its buffer
     uint32_t  bound_copy_read, bound_copy_write; // ARB_copy_buffer
     uint32_t  bound_tex_buf;
     uint32_t  bound_indirect; // ARB_draw_indirect
@@ -1754,7 +1755,7 @@ void tex_image_12(GLenum target, GLint level, GLint internalformat, GLsizei widt
 void copy_tex_sub_12(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLint x, GLint y, GLsizei width,
                      GLsizei height);
 bool tex_pipe_primary(const GlTexture& t);
-void glsl_buffer_changed(uint32_t id);
+void glsl_buffer_changed(uint32_t id, size_t at = 0, size_t n = ~size_t{0}); // bytes [at, at + n) of the CPU copy
 // What the client wrote to bytes [at, at + n) through a persistent mapping since the last command that read them
 void glsl_buffer_refresh(uint32_t id, size_t at = 0, size_t n = ~size_t{0});
 // Persistently mapped buffers the GPU wrote become current for the client

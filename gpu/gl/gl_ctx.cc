@@ -5399,7 +5399,7 @@ void glBufferSubData(GLenum target, ptrdiff_t offset, ptrdiff_t size, const void
     if (!size || !data || !bo.ptr) return;
     glsl_buffer_sync(bid);
     __builtin_memcpy(bo.ptr + static_cast<size_t>(offset), data, static_cast<size_t>(size));
-    glsl_buffer_changed(bid);
+    glsl_buffer_changed(bid, static_cast<size_t>(offset), static_cast<size_t>(size));
 }
 
 void glCopyBufferSubData(GLenum read_target, GLenum write_target, GLintptr read_offset, GLintptr write_offset,
@@ -5417,7 +5417,7 @@ void glCopyBufferSubData(GLenum read_target, GLenum write_target, GLintptr read_
     if (!n) return;
     glsl_buffer_sync(src_id), glsl_buffer_sync(dst_id);
     __builtin_memcpy(dst->ptr + w, src->ptr + r, n);
-    glsl_buffer_changed(dst_id);
+    glsl_buffer_changed(dst_id, w, n);
 }
 
 // GL_ARB_clear_buffer_object
@@ -5445,7 +5445,7 @@ static void clear_buffer(GLenum target, bool all, GLenum ifmt, GLintptr offset, 
         __builtin_memcpy(p + done, p, k);
         done += k;
     }
-    glsl_buffer_changed(id);
+    glsl_buffer_changed(id, at, bytes);
 }
 void glClearBufferData(GLenum target, GLenum internalformat, GLenum format, GLenum type, const void* data) {
     clear_buffer(target, true, internalformat, 0, 0, format, type, data);
@@ -6174,7 +6174,7 @@ template <typename T> void query_get(GLuint id, GLenum pname, T* params, uint64_
     if (b) {
         glsl_buffer_sync(g.bound_query_buf);
         __builtin_memcpy(b->ptr + off, &r, sizeof(T));
-        glsl_buffer_changed(g.bound_query_buf);
+        glsl_buffer_changed(g.bound_query_buf, off, sizeof(T));
     } else if (params) {
         *params = r;
     }
@@ -6823,7 +6823,8 @@ void glFlushMappedBufferRange(GLenum target, GLintptr offset, GLsizeiptr length)
     if (offset < 0 || length < 0 || static_cast<size_t>(offset) + static_cast<size_t>(length) > bp->map_len)
         return set_err(GL_INVALID_VALUE);
     if (!bp->mapped || !(bp->map_access & GL_MAP_FLUSH_EXPLICIT_BIT)) return set_err(GL_INVALID_OPERATION);
-    glsl_buffer_changed(bid);
+    glsl_buffer_sync(bid);
+    if (length) glsl_buffer_changed(bid, bp->map_off + static_cast<size_t>(offset), static_cast<size_t>(length));
 }
 
 GLboolean glUnmapBuffer(GLenum target) {
@@ -6837,11 +6838,13 @@ GLboolean glUnmapBuffer(GLenum target) {
 }
 
 void glint::buffer_unmap(uint32_t id, GlBuffer& b) {
-    const bool wrote = (b.map_access & GL_MAP_WRITE_BIT) && !b.seen;
+    // Of explicitly flushed mappings the flushed ranges count
+    const bool wrote = (b.map_access & (GL_MAP_WRITE_BIT | GL_MAP_FLUSH_EXPLICIT_BIT)) == GL_MAP_WRITE_BIT && !b.seen;
+    const size_t at = b.map_off, n = b.map_len;
     if (!b.locked()) --ctx().persistent_maps;
     if (b.seen) glsl_buffer_sync(id), glsl_buffer_refresh(id), usr::free(b.seen), b.seen = nullptr;
     b.mapped = false, b.map_access = 0, b.map_off = b.map_len = 0;
-    if (wrote) glsl_buffer_changed(id);
+    if (wrote) glsl_buffer_changed(id, at, n);
 }
 
 // Pixel operations with a pixel buffer bound take their pointer as an offset into it (GL 2.1 sections 3.6.1, 4.3.5);
@@ -6862,6 +6865,7 @@ bool glint::px_buffer_range(bool pack, uint64_t bytes, uint32_t elem, const void
     if (!bp || bp->locked() || (off & (elem - 1u)) || off > bp->size || bytes > bp->size - off)
         return set_err(GL_INVALID_OPERATION), false;
     glsl_buffer_sync(id);
+    if (pack) g.pack_at = static_cast<size_t>(off), g.pack_bytes = static_cast<size_t>(bytes);
     p = bp->ptr ? bp->ptr + off : nullptr;
     return true;
 }
@@ -6869,7 +6873,7 @@ bool glint::px_buffer_range(bool pack, uint64_t bytes, uint32_t elem, const void
 // Pack operations wrote into the bound pixel pack buffer
 void glint::px_buffer_written() {
     const uint32_t id = ctx().bound_pack_buf;
-    if (id) glsl_buffer_changed(id);
+    if (id && ctx().pack_bytes) glsl_buffer_changed(id, ctx().pack_at, ctx().pack_bytes);
 }
 
 static bool gl_streq(const char* a, const char* b) {

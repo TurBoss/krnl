@@ -5,6 +5,7 @@
 #include "core/util/bc.h"
 #include "core/util/sw_fmt.h"
 #include "gl/gl_int.h"
+#include "gl/gl_spans.h"
 #include "core/mem.h"
 #include "core/shader/fmath.h"
 #include "core/shader/glsl.h"
@@ -107,6 +108,7 @@ struct Obj {
 struct Mirror {
     uint32_t handle, bytes;
     bool dirty;   // the CPU copy is newer
+    Spans parts;  // unless dirty: what is newer in it
     bool gpu;     // the GPU copy is newer
     uint32_t gen; // data generation (GlslState::buf_seq at the last change), 0 before any data
 };
@@ -1767,8 +1769,13 @@ uint32_t mirror(uint32_t id, size_t at = 0, size_t n = ~size_t{0}) {
         m.handle = gem_buffer(bytes), m.bytes = bytes, m.dirty = true;
         if (!m.handle) return 0;
     }
-    if (m.dirty && gb->seen) __builtin_memcpy(gb->seen, gb->ptr, bytes);
-    if (m.dirty) buf_write(m.handle, 0, gb->seen ? gb->seen : gb->ptr, bytes);
+    auto upload = [&](size_t lo, size_t hi) {
+        if (gb->seen) __builtin_memcpy(gb->seen + lo, gb->ptr + lo, hi - lo);
+        buf_write(m.handle, static_cast<uint32_t>(lo), (gb->seen ? gb->seen : gb->ptr) + lo, static_cast<uint32_t>(hi - lo));
+    };
+    if (m.dirty) upload(0, bytes);
+    for (size_t i = 0; !m.dirty && i < m.parts.v.count; ++i) upload(m.parts.v[i].lo, m.parts.v[i].hi);
+    m.parts.clear();
     m.dirty = m.gpu = false;
     return m.handle;
 }
@@ -3326,7 +3333,7 @@ void glsl_shutdown() {
     for (size_t i = 0; i < st->objs.size(); ++i) {
         if (st->objs[i].kind == kObjShader) free_shader(static_cast<GLuint>(i + 1u));
     }
-    st->mirrors.each([](uint32_t, Mirror& m) { gem_close(m.handle); });
+    st->mirrors.each([](uint32_t, Mirror& m) { gem_close(m.handle), m.parts.release(); });
     st->mirrors.release();
     gem_close(st->stream_h), gem_close(st->probe_h);
     for (auto& tgt : st->absent)
@@ -5594,7 +5601,7 @@ void glsl_maps_sync() {
         ctx().buffers.each([](uint32_t id, GlBuffer& b) { if (b.mapped && !b.locked()) glsl_buffer_sync(id); });
 }
 
-void glsl_buffer_changed(uint32_t id) {
+void glsl_buffer_changed(uint32_t id, size_t at, size_t n) {
     GlslState* st = S();
     Mirror* mp = st ? st->mirrors.ensure(id) : nullptr;
     if (!mp) return;
@@ -5603,7 +5610,17 @@ void glsl_buffer_changed(uint32_t id) {
     const bool texels = b && b->texels;
     if (ctx().imm_pending && (texels || ubo_is_bound(id))) glsl_imm_flush(); // collected vertices read the old contents
     if (texels) state_changed(kSgTex); // the copy may move
-    m.dirty = true, m.gpu = false, m.gen = ++st->buf_seq;
+    const size_t size = b ? b->size : 0u;
+    constexpr size_t kAlign = 16;
+    if (at < size && n < size - at) {
+        const size_t lo = at & ~(kAlign - 1u), hi = (at + n + kAlign - 1u) & ~(kAlign - 1u);
+        if (!m.dirty && !m.parts.add(lo, hi < size ? hi : size)) m.dirty = true;
+    } else if (at && at < size) {
+        if (!m.dirty && !m.parts.add(at & ~(kAlign - 1u), size)) m.dirty = true;
+    } else {
+        m.dirty = true;
+    }
+    m.gpu = false, m.gen = ++st->buf_seq;
 }
 
 namespace {
@@ -5724,7 +5741,7 @@ void glsl_buffer_deleted(uint32_t id) {
     GlslState* st = S();
     Mirror* m = st ? st->mirrors.find(id) : nullptr;
     if (!m) return;
-    gem_close(m->handle);
+    gem_close(m->handle), m->parts.release();
     *m = {};
     m->gen = ++st->buf_seq;
 }
