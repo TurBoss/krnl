@@ -154,6 +154,13 @@ private:
     Vec<uint32_t> tcanon_;   // IR temp component -> vreg it is in at control flow (tv_ renamed in between)
     Vec<uint32_t> renamed_;  // temp components with tv_ != tcanon_
     Vec<uint32_t> tlast_;    // IR temp -> last instruction reading it (past the end of the outermost loop around a read)
+    struct MadFuse {
+        uint32_t mul = kNoV; // IR multiply whose product this add lane takes, kNoV: none
+        uint8_t lane = 0, slot = 0;
+    };
+    Vec<MadFuse> mad_;       // per IR instruction lane: add fused with a multiply into one MAD
+    Vec<uint8_t> mad_skip_;  // per IR instruction: multiply lanes computed by the MAD of a later add
+    size_t cur_ = 0;         // IR instruction being selected
     Vec<int32_t> tarr_;      // IR temp -> local array index or -1
     Vec<uint32_t> abase_;    // local array byte base (per Module::arrays entry, ~0 if in registers)
     Vec<uint8_t> acomp_, ashift_; // per array: components used, log2 of the element stride in l[]
@@ -835,6 +842,7 @@ private:
     void exit_seq();
     void store_outputs();
     bool prepass();
+    bool mad_scan();
     bool assign_fp_outputs();
     void flow(const Inst& in, size_t idx);
 };
@@ -1045,7 +1053,124 @@ bool Isel::prepass() {
         p_.shared_bytes = (kG80SharedBase + (p_.vram_shared ? 0 : m_.shared_bytes) + 0x3f) & ~0x3fu;
         p_.cbuf_mask |= 1;
     }
+    if (!mad_scan()) return false;
     return fp_ ? assign_fp_outputs() : true;
+}
+
+// Mul + Add -> MAD (GLSL allows contraction unless exact): a multiply lane whose temp result is read once, by an
+// add later in the same block, and is dead after it; neither the result nor the multiply's sources change between
+bool Isel::mad_scan() {
+    const size_t n = m_.code.size();
+    if (!mad_.resize(n * 4) || !mad_skip_.resize(n)) return fail("out of memory");
+    for (uint8_t& k : mad_skip_) k = 0;
+    auto reads_of = [](const Inst& in, int s) -> uint8_t {
+        const OpClass c = op_info(in.op).cls;
+        if (c != OpClass::kMem && c != OpClass::kCtl) return phys_read(in, s);
+        uint8_t m = 0;
+        for (uint8_t k = 0; k < 4; ++k) m |= static_cast<uint8_t>(1u << swz_comp(in.src[s].swizzle, k));
+        return m;
+    };
+    auto in_array = [&](uint32_t t, uint32_t at) { // temp t in the array of temp at (relative access base)
+        for (const TempArray& a : m_.arrays)
+            if (at >= a.first && at - a.first < a.len) return t >= a.first && t - a.first < a.len;
+        return t == at;
+    };
+    // reads of temp component (t, c) by an instruction
+    auto reads = [&](const Inst& in, uint32_t t, uint8_t c) {
+        unsigned r = 0;
+        for (int s = 0; s < op_info(in.op).srcs && s < 3; ++s) {
+            const auto& x = in.src[s];
+            if (x.file == File::kTemp && (x.rel != kNoRel ? in_array(t, x.index) : x.index == t && (reads_of(in, s) & (1u << c))))
+                ++r;
+            if (x.rel == t && x.rel_comp == c) ++r;
+        }
+        return r + (in.dst.rel == t && in.dst.rel_comp == c);
+    };
+    // structured flow targets: IF -> ELSE or ENDIF, ELSE -> ENDIF, ENDLOOP -> LOOP, BREAK / CONT -> ENDLOOP
+    Vec<uint32_t> tgt, st, loops;
+    if (!tgt.resize(n)) return fail("out of memory");
+    for (size_t k = 0; k < n; ++k) {
+        tgt[k] = kNoV;
+        switch (m_.code[k].op) {
+        case Op::kIf: st.push(static_cast<uint32_t>(k)); break;
+        case Op::kElse: tgt[st.back()] = static_cast<uint32_t>(k), st.back() = static_cast<uint32_t>(k); break;
+        case Op::kEndIf: tgt[st.back()] = static_cast<uint32_t>(k), st.pop(); break;
+        case Op::kLoop: st.push(static_cast<uint32_t>(k)), loops.push(static_cast<uint32_t>(k)); break;
+        case Op::kEndLoop: tgt[k] = st.back(), tgt[st.back()] = static_cast<uint32_t>(k), st.pop(), loops.pop(); break;
+        case Op::kBreak: case Op::kCont: tgt[k] = loops.back(); break;
+        default: break;
+        }
+    }
+    if (st.failed() || loops.failed()) return fail("out of memory");
+    for (size_t k = 0; k < n; ++k) // BREAK / CONT: the ENDLOOP of their loop
+        if (m_.code[k].op == Op::kBreak || m_.code[k].op == Op::kCont) tgt[k] = tgt[tgt[k]];
+    // (t, c) is read on some path from instruction `from` before a write of it
+    Vec<uint32_t> seen, work;
+    if (!seen.resize(n)) return fail("out of memory");
+    for (uint32_t& v : seen) v = kNoV;
+    uint32_t query = 0;
+    auto live = [&](size_t from, uint32_t t, uint8_t c) {
+        ++query, work.clear();
+        auto go = [&](size_t k) {
+            if (k < n && seen[k] != query) seen[k] = query, work.push(static_cast<uint32_t>(k));
+        };
+        go(from);
+        while (!work.empty()) {
+            const uint32_t k = work.back();
+            work.pop();
+            const Inst& in = m_.code[k];
+            if (reads(in, t, c)) return true;
+            const auto& d = in.dst;
+            if (d.file == File::kTemp && d.rel == kNoRel && d.index == t && (d.mask & (1u << c)) && op_info(in.op).cls != OpClass::kCtl)
+                continue;
+            switch (in.op) {
+            case Op::kIf: go(k + 1), go(m_.code[tgt[k]].op == Op::kElse ? tgt[k] + 1 : tgt[k]); break;
+            case Op::kElse: go(tgt[k]); break;
+            case Op::kEndLoop: go(tgt[k]); break;
+            case Op::kBreak: go(tgt[k] + 1); break;
+            case Op::kCont: go(tgt[k]); break;
+            case Op::kRet: break;
+            default: go(k + 1); break;
+            }
+        }
+        return work.failed();
+    };
+    auto same = [](File f, uint32_t i, const gpu::shader::Src& x) { return x.file == f && x.index == i; };
+    for (size_t i = 0; i < n; ++i) {
+        const Inst& mu = m_.code[i];
+        const auto& md = mu.dst;
+        if (mu.op != Op::kMul || mu.exact || md.sat || md.file != File::kTemp || md.rel != kNoRel || in_local(md.index) ||
+            aliases(mu) || mu.src[0].rel != kNoRel || mu.src[1].rel != kNoRel)
+            continue;
+        for (uint8_t c = 0; c < 4; ++c) {
+            if (!(md.mask & (1u << c))) continue;
+            for (size_t j = i + 1; j < n; ++j) {
+                const Inst& y = m_.code[j];
+                if (op_info(y.op).cls == OpClass::kCtl) break;
+                if (reads(y, md.index, c)) { // the first read of the product, the only one in y
+                    int hit = -1;
+                    unsigned lanes = 0;
+                    uint8_t lane = 0;
+                    for (int s = 0; s < 2 && s < op_info(y.op).srcs; ++s)
+                        if (same(File::kTemp, md.index, y.src[s]) && y.src[s].rel == kNoRel)
+                            for (uint8_t k = 0; k < 4; ++k)
+                                if ((y.dst.mask & (1u << k)) && swz_comp(y.src[s].swizzle, k) == c) hit = s, lane = k, ++lanes;
+                    if (y.op == Op::kAdd && !y.exact && lanes == 1 && reads(y, md.index, c) == 1 && !y.src[hit].abs &&
+                        mad_[j * 4 + lane].mul == kNoV && !live(j + 1, md.index, c)) {
+                        mad_[j * 4 + lane] = MadFuse{static_cast<uint32_t>(i), c, static_cast<uint8_t>(hit)};
+                        mad_skip_[i] |= static_cast<uint8_t>(1u << c);
+                    }
+                    break;
+                }
+                // the product or a multiply source changes before the read
+                const auto& yd = y.dst;
+                if (yd.file == File::kTemp && (yd.rel != kNoRel || in_local(yd.index))) break;
+                if (yd.file == File::kTemp && yd.index == md.index && (yd.mask & (1u << c))) break;
+                if (yd.file != File::kNone && (same(yd.file, yd.index, mu.src[0]) || same(yd.file, yd.index, mu.src[1]))) break;
+            }
+        }
+    }
+    return !work.failed();
 }
 
 // FP results: colour n in $r(4n + c), depth after the last colour block (nv50_fragprog_assign_slots)
@@ -1387,7 +1512,14 @@ void Isel::op_f2i(uint32_t d, Val a, bool sgn) {
 }
 
 void Isel::alu(const Inst& in) {
-    const bool alias = aliases(in);
+    bool alias = aliases(in);
+    if (in.op == Op::kAdd) // a fused multiply's sources are read by the add too
+        for (uint8_t c = 0; c < 4; ++c)
+            if (const uint32_t f = mad_[cur_ * 4 + c].mul; f != kNoV) {
+                Inst t = m_.code[f];
+                t.dst = in.dst;
+                alias |= aliases(t);
+            }
     // neg / abs and saturation apply to float class ops only (Mov / Sel included, compares excluded)
     const OpClass cls = op_info(in.op).cls;
     const bool int_op = cls == OpClass::kI;
@@ -1412,7 +1544,7 @@ void Isel::alu(const Inst& in) {
     }
 
     for (uint8_t c = 0; c < 4; ++c) {
-        if (!(mask & (1u << c))) continue;
+        if (!(mask & (1u << c)) || (mad_skip_[cur_] & (1u << c))) continue;
         cnext_ = 0;
         const uint32_t d = res[c] = res_vreg(in, c, alias);
         const uint8_t ns = op_info(in.op).srcs;
@@ -1451,7 +1583,18 @@ void Isel::alu(const Inst& in) {
             if (sat) sat_to(d, vr(t));
             break;
         }
-        case Op::kAdd: op_fadd(d, s0, s1, sat); break;
+        case Op::kAdd: {
+            const MadFuse& f = mad_[cur_ * 4 + c];
+            if (f.mul == kNoV) {
+                op_fadd(d, s0, s1, sat);
+                break;
+            }
+            const Inst& mu = m_.code[f.mul];
+            Val a = src(mu, 0, f.lane);
+            a.neg = a.neg != (f.slot ? s1 : s0).neg;
+            op_fmad(d, a, src(mu, 1, f.lane), f.slot ? s0 : s1, sat);
+            break;
+        }
         case Op::kMul: op_fmul(d, s0, s1, sat); break;
         case Op::kMad: op_fmad(d, s0, s1, s2, sat); break;
         case Op::kDiv: { // a * rcp(b) (NV50LoweringPreSSA::handleDIV)
@@ -2596,6 +2739,7 @@ const char* Isel::run() {
     for (size_t i = 0; i < m_.code.size() && !err_; ++i) {
         const Inst& in = m_.code[i];
         const OpClass cls = op_info(in.op).cls;
+        cur_ = i;
         if (cls == OpClass::kCtl) flow(in, i), i += skip_, skip_ = 0;
         else if (cls == OpClass::kTex) tex(in);
         else if (cls == OpClass::kMem) mem(in);
