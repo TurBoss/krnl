@@ -714,6 +714,7 @@ struct GcnDev {
     uint32_t     last_z_clear_h = 0u;
     uintptr_t    vb_va = 0;
     uint32_t     vb_write_off = 0;
+    uint32_t     vb_hold = 0;      // draws being built: gcn_wait_idle keeps their pool allocations
     uint32_t     shader_vram_off = 0;
     uintptr_t    shader_va = 0;
     uint32_t     mono_vram_off = 0;

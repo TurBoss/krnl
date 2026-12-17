@@ -1502,7 +1502,7 @@ void gcn_wait_idle(FbDev* self) {
         if ((spin & 31u) == 0u) gcn_hdp_flush(d);
         if (abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq) {
             if (d->ih_enabled) gcn_ih_drain(d);
-            d->vb_write_off = 0u;
+            if (!d->vb_hold) d->vb_write_off = 0u;
             d->last_desc_valid = false;
             d->tc_dirty = true;
             d->pipe_cb_dirty = false;

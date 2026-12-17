@@ -1074,6 +1074,13 @@ uint64_t pipe_zs_size_hook(FbDev*, abi::PipeFmt fmt, uint32_t width, uint32_t he
     return gcn_zs_layout(fmt, width, height, pitch, l) ? l.total : 0u;
 }
 
+// Holds the vertex pool while a draw is built: idle waits inside it (shader eviction, scratch) keep its allocations
+struct VbHold {
+    GcnDev* d;
+    explicit VbHold(GcnDev* x) : d(x) { ++d->vb_hold; }
+    ~VbHold() { --d->vb_hold; }
+};
+
 // Colour textures with mip chains: the LINEAR_ALIGNED chain the texture unit addresses from level 0 (POW2_PAD);
 // compressed textures, also single levels, in ARRAY_1D_TILED_THIN1 (GCN samples them tiled only)
 bool col_chain(const P::Texture& t) {
@@ -1468,12 +1475,19 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
                 d->vb_write_off = (d->vb_write_off + 255u) & ~255u;
                 volatile uint32_t* scratch = nullptr;
                 tex_mc = gcn_alloc_vb(d, need, &scratch);
-                auto* dst8 = reinterpret_cast<volatile uint8_t*>(scratch);
                 const uint32_t dst_stride = apitch * tf.bpp;
-                for (uint32_t y = 0u; y < total_rows; ++y) {
-                    for (uint32_t x = 0u; x < row_bytes; ++x) {
-                        dst8[y * dst_stride + x] = src8[size_t{y} * src_stride + x];
-                    }
+                // Copied in ring order after the draws and blits that may still write the texels: CP DMA rows, or
+                // the CPU once the GPU is idle
+                gcn_pipe_flush_rt(d);
+                const uint64_t src_mc = d->vram_mc_base + tb.tex.mem.vram;
+                bool dma = !((row_bytes | src_stride | src_mc) & 3u);
+                for (uint32_t y = 0u; dma && y < total_rows; ++y)
+                    dma = gcn_emit_dma_copy(d, tex_mc + uint64_t{y} * dst_stride, src_mc + uint64_t{y} * src_stride, row_bytes);
+                if (!dma) {
+                    gcn_wait_idle(&d->base);
+                    auto* dst8 = reinterpret_cast<volatile uint8_t*>(scratch);
+                    for (uint32_t y = 0u; y < total_rows; ++y)
+                        for (uint32_t x = 0u; x < row_bytes; ++x) dst8[size_t{y} * dst_stride + x] = src8[size_t{y} * src_stride + x];
                 }
                 pitch_px = apitch;
             }
@@ -1778,6 +1792,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!st.vs || !st.fs) return no(d, "program pair");
     if (dr.count == 0u) return true;
     if (d->vb_write_off + 65536u > d->vb_pool_bytes) gcn_wait_idle(self);
+    const VbHold hold(d);
     if (!d->pipeline_inited) gcn_emit_static_init(d);
 
     DrawShaders dsh;
@@ -2494,6 +2509,7 @@ float ndc(uint32_t v, uint32_t size) { return 2.0f * static_cast<float>(v) / sta
 bool rect_draw(GcnDev* d, P::State& st, const P::Rect& r, uint32_t w, uint32_t h, float z, const float tc[4]) {
     if (!st.vs || !st.fs || !r.w || !r.h) return st.vs && st.fs;
     gcn_reserve_vb(d, 65536u + 256u); // the vertices and the draw's tables come from one pass over the pool
+    const VbHold hold(d);
     volatile uint32_t* v = nullptr;
     const uint64_t mc = gcn_alloc_vb(d, 4u * 32u, &v);
     const float x0 = ndc(r.x, w), x1 = ndc(r.x + r.w, w), y0 = ndc(r.y, h), y1 = ndc(r.y + r.h, h);
@@ -3603,6 +3619,7 @@ bool pipe_dispatch_hook(FbDev* self, P::State& st, const P::Dispatch& dp) {
             return no(d, "storage buffer alignment", b);
     if (!tex_stage_ok(d, st, 2u, cs)) return false;
     if (d->vb_write_off + 65536u > d->vb_pool_bytes) gcn_wait_idle(self);
+    const VbHold hold(d);
     if (!d->pipeline_inited) gcn_emit_static_init(d);
     ++d->draw_serial;
     GcnPipeShader* clamp = indirect ? meta_shader(d, kMetaClampGroups) : nullptr;
