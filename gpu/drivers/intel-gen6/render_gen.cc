@@ -25,7 +25,8 @@ const HwCaps& hw_caps(const Device& d) {
         .surface_swizzle = false, .copy_consts = false, .system_copies = true,
         .any_restart = false, .zs_combined = true, .logic_int = false, .gather = false, .ms_blocks = true,
         .polygon_ids = false, .raw_images = 16, .sample_shading = true, .multi_viewport = true, .cs_threads = kGt2Threads, .cs_indirect = false,
-        .cull_distance = true, .stencil_views = true, .empty_samples = true, .gs_streams = true, .max_store = 2048,
+        .cull_distance = true, .stencil_views = true, .empty_samples = true, .gs_streams = true, .native_layout = true,
+        .max_store = 2048, .level_targets = false,
     };
     static constexpr HwCaps kGen60Gt1 = [] {
         HwCaps c = kGen60;

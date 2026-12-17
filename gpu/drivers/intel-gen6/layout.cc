@@ -98,16 +98,20 @@ TexImage tex_image(const Device& d, const P::Texture& t, const TexLayout& y, uin
     return {uint64_t{p.y} * y.pitch + uint64_t{p.x} * P::fmt_info(t.fmt).bytes, y.pitch};
 }
 
-// Y tiles have 128 bytes x 32 rows, the W tiles of stencil 64 bytes x 64 rows. 1D colour stays linear. The alignments are
-// those of "Alignment Unit Size" in the Ivy Bridge PRM; depth and stencil always have room for a second level between layers.
+// Y tiles have 128 bytes x 32 rows, X tiles 512 bytes x 8 rows, the W tiles of stencil 64 bytes x 64 rows. 1D colour stays
+// linear. The alignments are those of "Alignment Unit Size" in the Ivy Bridge PRM; depth and stencil always have room for a
+// second level between layers. Sandy Bridge PRM: volume 1 part 1, 7.18.3.4 and 7.18.3.7.1; volume 4 part 1, 2.11.2.1.1 has no
+// targets of 128 bits in Y tiles, which blocks never are.
 TexLayout native_layout(const Device& d, const P::Texture& t, ShadowKind kind, uint32_t bytes) {
-    if (d.snb()) return {};
     const bool color = kind == ShadowKind::kColor;
     if (color && is_1d(t)) return tex_layout(d, t);
+    if (d.snb() && kind == ShadowKind::kStencil) return {}; // in the depth buffer
     TexLayout y;
     y.tiled = true, y.w_tiled = kind == ShadowKind::kStencil, y.volume = is_3d(t);
+    y.tiled_x = color && bytes > hw_caps(d).max_tiled_bytes && block(t) == 1;
     if (y.w_tiled) y.halign = y.valign = kStencilAlign;
-    if (kind == ShadowKind::kDepth && bytes == 2) y.halign = 8;
+    if (color) y.valign = static_cast<uint8_t>(valign(d, t));
+    if (kind == ShadowKind::kDepth && bytes == 2 && !d.snb()) y.halign = 8;
     uint32_t w, h;
     slice_size(t, y.halign, y.valign, w, h);
     const uint32_t bw = block(t);
@@ -115,12 +119,13 @@ TexLayout native_layout(const Device& d, const P::Texture& t, ShadowKind kind, u
     if (y.volume) {
         y.qpitch = ah(t, 0, y.valign) / bw;
     } else {
-        y.mip_rows = !color || t.levels > 1;
+        y.mip_rows = !color || t.levels > 1 || d.snb();
         y.qpitch = (y.mip_rows ? full_rows(d, t.height, y.valign) : h) / bw;
         rows += uint64_t{y.qpitch} * (layer_count(t) - 1);
     }
-    y.pitch = y.w_tiled ? align(w, 64) * 2 : align(w / bw * bytes, 128);
-    if (y.pitch <= hw_caps(d).max_pitch) y.bytes = y.w_tiled ? (rows + 63) / 64 * 32 * y.pitch : (rows + 31) / 32 * 32 * y.pitch;
+    const uint32_t tall = y.tiled_x ? 8 : 32;
+    y.pitch = y.w_tiled ? align(w, 64) * 2 : align(w / bw * bytes, y.tiled_x ? 512 : 128);
+    if (y.pitch <= hw_caps(d).max_pitch) y.bytes = y.w_tiled ? (rows + 63) / 64 * 32 * y.pitch : (rows + tall - 1) / tall * tall * y.pitch;
     return y;
 }
 

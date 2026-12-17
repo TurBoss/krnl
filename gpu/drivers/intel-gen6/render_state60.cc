@@ -119,8 +119,8 @@ void snb::fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
         r.CubeFaceEnablePositiveX = r.CubeFaceEnableNegativeX = r.CubeFaceEnablePositiveY = true;
         r.CubeFaceEnableNegativeY = r.CubeFaceEnablePositiveZ = r.CubeFaceEnableNegativeZ = true;
     }
-    r.MinimumArrayElement = h.layer;
-    r.Depth = h.type == kSurftypeCube ? h.depth / 6 - 1 : h.depth - 1;
+    r.MinimumArrayElement = h.layer, r.XOffset = h.x_off / 4, r.YOffset = h.y_off / 2;
+    r.Depth = h.type == kSurftypeCube ? h.depth / 6 - 1 : (rt && h.volume ? h.volume : h.depth) - 1;
     if (rt) r.MIPCountLOD = h.lod, r.RenderTargetViewExtent = h.depth - 1;
     else r.MIPCountLOD = h.levels - 1, r.SurfaceMinLOD = h.min_lod;
     r.pack(p);

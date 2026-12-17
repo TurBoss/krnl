@@ -436,6 +436,24 @@ Surface Pro 3, one build, `set hiz 0` and 1; Quake X-tiled, modes as the game re
 
 `glsuite` `depth_clears` and `depth_samples` compare clears, draws, blits and reads in random order with a model.
 
+## Native layouts of Sandy Bridge
+
+Like those of Haswell, with what the PRM has in another way (volume 1 part 1, 7.18; volume 4 part 1, 2.11.2). Host tested only,
+not yet run on the Air.
+
+| Surface | Layout |
+|---|---|
+| colour with texels up to 8 bytes, blocks of compressed formats | Y tiles |
+| colour with texels of 16 bytes | X tiles; the PRM has no targets of 128 bits in Y tiles |
+| depth, stencil | one buffer in Y tiles |
+
+- Levels of colour are aligned to 4x2 texels, those of depth to 4x4.
+- All targets of a draw have to have the same size unless they have one level and one layer. So a level or a slice of a volume
+  is bound as a surface of its own with `X Offset` and `Y Offset` (`HwCaps::level_targets`, `slice_surface()`).
+- Copies of compressed blocks of 16 bytes draw them as two texels of 64 bits.
+- The host test computes the place of each texel with the formulas of the PRM, for random sizes, levels and layers, and compares
+  samplers, targets, copies, stores and images with it.
+
 ## Native layouts (design)
 
 Textures and depth are built for Haswell, see above. This section stays as the plan for Gen6 and for fast colour clears on both.
