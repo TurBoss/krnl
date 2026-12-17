@@ -3038,10 +3038,10 @@ bool query_get(Device& d, const QSlot& s, uint32_t get) {
 
 // STRMOUT writes the time once the vertices before passed; SERIALIZE first waits for their pixels too
 bool time_get(Device& d, const QSlot& s) {
-    Pb pb(d, 7);
+    Pb pb(d, 9);
     if (!pb.ok()) return false;
     const uint64_t va = kVmBase + s.vram;
-    pb.mthd(k3d, mSerialize, 0);
+    pb.mthd(k2d, mSerialize, 0), pb.mthd(k3d, mSerialize, 0);
     pb.mthd(k3d, mQueryAddress, hi(va), lo(va), s.seq, kQueryGetTime);
     return true;
 }
@@ -3104,7 +3104,8 @@ bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[2][2], 
 
 P::Query* query_create(FbDev*, abi::PipeQueryType type) {
     const bool prims = type == abi::PipeQueryType::kPrimsGenerated || type == abi::PipeQueryType::kPrimsWritten;
-    const bool stamp = type == abi::PipeQueryType::kTimestamp;
+    // a fence is a timestamp report after 2D and 3D serialize, its value unused
+    const bool stamp = type == abi::PipeQueryType::kTimestamp || type == abi::PipeQueryType::kFence;
     if (type != abi::PipeQueryType::kSamplesPassed && type != abi::PipeQueryType::kTimeElapsed && !prims && !stamp)
         return nullptr;
     HwQuery* h = gpu::make<HwQuery>();
