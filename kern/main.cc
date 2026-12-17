@@ -1396,6 +1396,7 @@ struct Task {
     bool woke;     // it has made another task ready since it last waited
     int8_t hands_over; // how often it waited soon after that, below 0 after it went on running instead
     uint8_t ran_on;    // how often it did, up to kMaxRanOn
+    uint32_t held_by;  // CPU + 1 that keeps it for itself (PerCpu::held), 0 without one
     int32_t running_on_cpu;
     uint32_t last_cpu;
     hal::VirtAddr blocked_futex_va; // in shared memory offset | 1, 0 = none
@@ -2198,6 +2199,7 @@ inline bool task_eligible_for_cpu(size_t idx, hal::CpuId cpu) {
     const Task& t = g_tasks[idx];
     if (!t.runnable()) return false;
     if (t.running_on_cpu != -1 && t.running_on_cpu != static_cast<int32_t>(cpu)) return false;
+    if (t.held_by != 0 && t.held_by != cpu + 1u) return false;
     return affinity(t).test(cpu);
 }
 
@@ -2217,9 +2219,9 @@ bool has_passed(uint64_t at) { return at != 0 && g_hal->timer_now() >= at; }
 bool deadline_due(const uint64_t& next = g_next_deadline) { return has_passed(load_deadline(next)); }
 uint64_t reply_deadline() { return g_hal->timer_now() + static_cast<uint64_t>(kIpcReplyTimeoutTicks) * g_tick_interval; }
 
-// A ready task that no CPU runs.
+// A ready task that no CPU runs or keeps for itself.
 bool waits_for_cpu(const Task& t) {
-    return !__atomic_load_n(&t.stopped, __ATOMIC_RELAXED) && __atomic_load_n(&t.running_on_cpu, __ATOMIC_ACQUIRE) == -1;
+    return !__atomic_load_n(&t.stopped, __ATOMIC_RELAXED) && __atomic_load_n(&t.held_by, __ATOMIC_RELAXED) == 0 && __atomic_load_n(&t.running_on_cpu, __ATOMIC_ACQUIRE) == -1;
 }
 
 // Lock-free hint for an idle CPU: something to run here, a deadline, or another CPU asked for a look. May be
@@ -3109,6 +3111,7 @@ void hold_ready_task(Task& waker, PerCpu& pc, hal::CpuId cpu) {
     g_to_place.clear(i);
     g_place_due = false;
     pc.held = i;
+    g_tasks[i].held_by = cpu + 1u;
     pc.held_seen = false;
     if (pc.hold_at != 0) return;
     pc.hold_at = g_hal->timer_now() + g_hold_time;
@@ -3120,6 +3123,7 @@ void release_held(PerCpu& pc) {
     if (pc.held == kNoTask) return;
     g_to_place.set(static_cast<uint32_t>(pc.held));
     g_place_due = true;
+    __atomic_store_n(&g_tasks[pc.held].held_by, 0u, __ATOMIC_RELAXED);
     pc.held = kNoTask;
 }
 
@@ -3135,6 +3139,7 @@ bool held_too_long(PerCpu& pc) {
         pc.hold_at = now + g_hold_time;
         return false;
     }
+    __atomic_store_n(&g_tasks[pc.held].held_by, 0u, __ATOMIC_RELAXED);
     pc.held = kNoTask;
     if (pc.current_idx < g_task_count) { // each wrong guess doubles the waits until the next one
         Task& t = g_tasks[pc.current_idx];
