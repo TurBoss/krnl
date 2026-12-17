@@ -10,6 +10,10 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
 - **Component-wise ALU destinations:** each component is written in place unless a component
   evaluated after it reads the same register. Components are evaluated after the other components
   that read their register. Only cycles (swaps, rotations) go through a temp, one per cycle.
+- **VoteAny** (kPipeFeat2GroupVote): v_cmp of the operand, ANDed with EXEC, then each half of the mask
+  compared against 0 by v_cmp and the two ORed, so every lane gets the same bool without SCC.
+- **Helper input** (kPipeFeat2HelperInput): true in the lanes s_wqm adds to the starting pixels and
+  in those the stipple drops (not in r_live at the start of the fragment shader).
 
 ## Compute
 
@@ -39,7 +43,8 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     are allowed. buffer_load/store_format_xyzw and buffer_atomic_* use the byte offset
     (x << shift) + y * pitch + z * slice.
   - EXEC is limited to lanes whose coordinates are inside the level; loads of other lanes return 0.
-    Atomics only work on R32 integer texels.
+    Atomics only work on R32 integer texels; R32 float ones take exchanges (kPipeFeat2FloatExchange,
+    image/buffer_atomic_swap moving the bits as radeonsi's float imageAtomicExchange).
   - Linear textures are addressed as gpu::sw does. The driver's colour chains are addressed through
     gcn_tex_level, and buffer images directly.
   - The texture unit's linear modes need a 256-byte base and are not used for single-level tight
@@ -280,7 +285,11 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
   256 per SE, at most 64 MiB per SE. Growing waits for the GPU; the next GS draw sends
   VS_PARTIAL_FLUSH, VGT_FLUSH and VGT_ESGS/GSVS_RING_SIZE (config on SI, uconfig later). Video memory
   pressure gives them back after the scratch ring.
-- **Position exports** come packed: POS0, the misc vector (point size x, layer z) with
+- **Edge flags:** polygons drawn as lines or points, without a GS or tessellation, take a VS variant.
+  It reads the vertex's byte through an R8 UINT V# at kGcnVtxEdgeOff (stride from the state), so
+  vertices past the buffer read 0. It exports min(byte, 1) in the misc vector's y and sets
+  USE_VTX_EDGE_FLAG (radeonsi).
+- **Position exports** come packed: POS0, the misc vector (point size x, edge flag y, layer z) with
   VS_OUT_MISC_VEC_ENA and _SIDE_BUS_ENA, then the 8 distances with VS_OUT_CCDIST0/1_VEC_ENA.
   USE_VTX_RENDER_TARGET_INDX is set for layered targets only.
 - **Clip and cull distances** (kPipeFeat2CullDistance): clip distance k sits in distance slot k,
@@ -299,6 +308,53 @@ counts as a vec4 of the GSVS stride), 32 inputs and 32 outputs.
   polygons is not checked on hardware yet.
 - **Refused by name:** "geometry output size" (a GS lane's vertices reach 16 KiB), "geometry input
   primitive", "geometry rings".
+
+## Tessellation
+
+The GFX6-8 tessellation pipeline as radeonsi runs it (si_shader_tess, ac_nir_lower_tess_io_to_mem,
+ac_compute_num_tess_patches), with kPipeFeat2Tessellation: 32 patch vertices, level 64, 32 vec4s per
+vertex, 30 per patch besides the levels, 1024 in all. The `tess` switch (`echo set tess 0 > /dev/fb0/ctl`)
+takes the feature away from contexts created afterwards and refuses the draws. Untested on GCN hardware;
+the Kabini boot script keeps it at 0.
+- **Stages:** VGT_SHADER_STAGES_EN = LS_EN, HS_EN, DYNAMIC_HS and VS_EN DS, or ES_EN DS in front of a GS.
+  - The vertex shader runs as LS: a variant keyed by the control shader's per-vertex inputs
+    (GcnSoKey::ls) stores them to LDS at RelAutoIndex (v1) * stride + slot * 16, stride slots * 16 + 4.
+    The instance id moves to v2 (VGPR_COMP_CNT 2).
+  - The control shader runs as HS, a variant keyed by the evaluation shader's inputs and domain
+    (GcnSoKey::tes_vtx, tes_patch). v0 is the patch id, v1 the patch in the workgroup (bits 0-7) and the
+    invocation (bits 8-12). Its 12 user SGPRs: the ring table (offchip V#, TF V#), constants, textures,
+    then the layout (input patch bytes, LDS output base, offchip attribute stride, patch base and stride,
+    input vertices); then the offchip and TF offsets. Outputs it reads back and all patch outputs are
+    also written to LDS after the inputs of all patches.
+  - At its end, after a barrier, each invocation stores its vertex's outputs the TES reads to the offchip
+    ring at slot * attribute stride + (patch * vertices + vertex) * 16. Invocation 0 stores the patch
+    outputs from LDS at patch base + slot * patch stride + patch * 16, the dynamic control word
+    0x80000000 (patch 0) and the factors at 4 + patch * factors * 4 of the TF ring: outer, then inner,
+    isolines with the two outer levels swapped.
+  - The evaluation shader runs in the VS (or ES) stage with u, v, the patch in the workgroup and the
+    patch id in v0-v3 (VGPR_COMP_CNT 3 with the patch id), 10 user SGPRs (its table with the offchip V#,
+    constants, textures, attribute stride, patch base, patch stride, output vertices) and the offchip
+    offset (OC_LDS_EN) after the stream output SGPRs, or before an unused one and the es2gs offset.
+- **Workgroups:** patches per HS workgroup 192 / max(input, output vertices), at most 127, at most 16
+  on multi-SE parts without distributed tessellation, within the 32 KiB LDS and a workgroup's offchip
+  buffer (each attribute aligned to 256), without a partly filled last wave; GFX6 one wave.
+  VGT_LS_HS_CONFIG has them with the vertex counts, SET_CONTEXT_REG INDEX 2 from GFX7 on. LDS_SIZE of
+  RSRC2_LS (512 byte granules, 256 on GFX6) is written twice on GFX7 but Hawaii. IA_MULTI_VGT_PARAM
+  PRIMGROUP_SIZE is patches - 1, with SWITCH_ON_EOI and PARTIAL_ES_WAVE_ON for patch ids and
+  PARTIAL_VS_WAVE_ON where radeonsi has it.
+- **VGT_TF_PARAM:** the domain type, partitioning, topology (GL's counter-clockwise triangles as
+  OUTPUT_TRIANGLE_CW, points in point mode), DISTRIBUTION_MODE on GFX8 parts of two or more SEs
+  (DONUTS on Tonga, TRAPEZOIDS later). VGT_HOS_MAX_TESS_LEVEL 64, MIN 0.
+- **Rings:** from vram_take, the offchip ring for 4 workgroups per CU (127 per SE from GFX7 but
+  Carrizo and Stoney, 63 on GFX6) of 8K dwords (4K on Hawaii, with OFFCHIP_GRANULARITY), the TF ring
+  3 KiB per CU behind it. The next tessellated draw sends VS_PARTIAL_FLUSH, VGT_FLUSH,
+  VGT_TF_RING_SIZE, VGT_HS_OFFCHIP_PARAM (OFFCHIP_BUFFERING minus 1 on GFX8) and VGT_TF_MEMORY_BASE.
+  Video memory pressure gives them back after the GS rings.
+- **Refused by name:** "tessellation switched off", "tessellation shaders", "tessellation of" (other
+  primitives than patches), "patches without tessellation", "tessellation layout" (patch vertices),
+  "tessellation rings".
+- The host test runs LS, HS and TES end to end on the GFX8 emulator for each domain and spacing with
+  the driver's layout and compares the domain points of the stored factors with the sw tessellator.
 
 ## System memory BOs (GART)
 
@@ -434,6 +490,11 @@ verified.
   {storage needed, written} with bit 63 set at begin and 16 bytes further at end. Draws with
   State::count_prims and no stream output enable STREAMOUT_0_EN without buffers, as radeonsi does
   for generated queries.
+- **Pipeline statistics** (kPipeFeat2PipelineStats): PIPELINESTAT_START, then SAMPLE_PIPELINESTAT
+  (EVENT_INDEX 2) writes the 11 64-bit counters at begin and 88 bytes further at end. The hardware
+  order is PS invocations, clipper primitives out and in, VS, GS invocations, GS primitives, IA
+  primitives and vertices, HS, DS and CS invocations (radeonsi). The counters keep running. The
+  driver's own blit and clear draws count too, which Vulkan allows for clears.
 - **Slots:** come from 4 KiB pages of vram_take.
   - Slots of destroyed queries return once their fence passes.
   - hw_vram_reclaim gives back the pages once no slot is in use.
@@ -539,9 +600,34 @@ verified.
 - **Exec mask:** the fragment shader saves the starting pixels as the live mask before
   s_wqm adds the helper lanes, and restores it before the exports, as LLVM and ACO do: helper
   lanes never export with VM set.
+- **Smooth lines** (core/util/prim_aa.h, shared with nv-tesla): the rasterizer's smooth lines do not
+  cover pixels as GL says. Line lists, strips and loops get a line geometry shader per VS (keyed by
+  flat outputs and provoking vertex) that makes a quad per segment, and the FS coverage variant
+  (line_aa_fs). line_aa_params() goes into GS buffer 0 and the variant's buffer. For the quads,
+  hardware stipple, culling, offset and two-sided colour are off. A GS was chosen over a VS-only
+  expansion (stream output, then 4 or 6 vertices per segment read back from the buffer). Emulator
+  wave steps per 64 segments with 3 VS outputs, measured for the GS path: about 760 (ES 2 x 36,
+  GS 570, copy 4 x 30). For the VS-only path, estimated from the measured parts (segment setup
+  about 160 steps, one corner about 100): about 1080 with quads and 1590 with triangles, because
+  every vertex repeats the setup. The VS-only path also needs a second pass, a buffer sized by
+  the draw, and a vertex count the CPU knows.
+- **Smooth points:** point sprites with the FS variant point_aa_fs. It weights alpha by
+  clamp(size / 2 - distance, 0, 1), with the size taken from the PointCoord derivative. This covers
+  point lists, and polygons drawn as points on both sides.
+- With multisampling, smoothing is ignored (GL 4.6 sections 14.4.3, 14.5.4).
+- **Depth bounds** (kPipeFeat2DepthBounds): DB_DEPTH_CONTROL DEPTH_BOUNDS_ENABLE with
+  DB_DEPTH_BOUNDS_MIN/MAX. On its own it enables the DB; without a depth target, samples pass.
+- **Viewport arrays** (kPipeFeat2MultiViewport): a VS or GS copy shader that writes the viewport index
+  exports it in w of the misc position vector, read with USE_VTX_VIEWPORT_INDX. Every index in use
+  gets its own PA_CL_VPORT transform, PA_SC_VPORT_ZMIN/ZMAX and PA_SC_VPORT_SCISSOR. The screen,
+  window and generic scissors then cover the target. Without the output, only viewport 0 is set.
 - **Refused, named:**
-  - "smooth points";
-  - "smooth lines".
+  - "smooth points" (polygons with one face filled and the other drawn as points);
+  - "smooth lines" (polygons drawn as lines);
+  - "stippled smooth line strips" (the stipple runs on across segments);
+  - "smooth lines after a geometry or tessellation shader", "smooth points after a geometry or
+    tessellation shader";
+  - "smooth lines with stream output", "smooth lines in several viewports".
 
 ## Render targets and colour exports
 

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/shader/glsl/internal.h"
+#include "common/lock.h"
 
 namespace gpu::shader::glsl {
 namespace {
@@ -150,16 +151,22 @@ void diag(Vec<char>& log, bool error, uint32_t file, uint32_t line, uint32_t col
 // dimension lists compiled
 const int32_t* intern_dims(const int32_t* d, uint32_t n) {
     static constinit Vec<int32_t*> pool;
-    for (int32_t* e : pool) {
-        bool same = static_cast<uint32_t>(e[0]) == n;
-        for (uint32_t i = 0; i < n && same; ++i) same = e[1 + i] == d[i];
-        if (same) return e + 1;
-    }
-    auto* e = static_cast<int32_t*>(usr::malloc((n + 1) * sizeof(int32_t)));
-    if (!e) return nullptr;
-    e[0] = static_cast<int32_t>(n);
-    for (uint32_t i = 0; i < n; ++i) e[1 + i] = d[i];
-    if (!pool.push(e)) return usr::free(e), nullptr;
+    static constinit usr::Lock lock;
+    int32_t* e = nullptr;
+    usr::Session::outside([&] {
+        usr::Guard g(lock);
+        for (int32_t* p : pool) {
+            bool same = static_cast<uint32_t>(p[0]) == n;
+            for (uint32_t i = 0; i < n && same; ++i) same = p[1 + i] == d[i];
+            if (same) return void(e = p);
+        }
+        if (pool.reserve(pool.size() + 1)) e = static_cast<int32_t*>(usr::malloc((n + 1) * sizeof(int32_t)));
+        if (!e) return;
+        e[0] = static_cast<int32_t>(n);
+        for (uint32_t i = 0; i < n; ++i) e[1 + i] = d[i];
+        pool.push(e);
+    });
+    if (!e) return usr::Session::give_up(), nullptr;
     return e + 1;
 }
 
@@ -218,7 +225,8 @@ Std140 std140(const Shader& sh, const Type& t, bool rowm, bool tight) {
     if (t.arr()) {
         if (!tight) l.align = 16;
         l.stride = (l.size + l.align - 1) & ~(l.align - 1);
-        l.size = l.stride * t.count();
+        const uint64_t n = uint64_t{l.stride} * t.count();
+        l.size = n > kMaxBlockBytes ? kMaxBlockBytes : static_cast<uint32_t>(n); // saturates: such a block never links
     }
     return l;
 }
@@ -229,17 +237,19 @@ uint32_t std140_stride(const Shader& sh, const Type& t, bool rowm, bool tight) {
 
 // Offset of a member; for member == s.count the size of the structure
 uint32_t std140_offset(const Shader& sh, const Struct& s, uint32_t member, bool rowm, bool tight) {
-    uint32_t off = 0, max = tight ? 4 : 16;
+    uint64_t off = 0, max = tight ? 4 : 16;
     for (uint32_t i = 0; i < s.count; ++i) {
         const Member& m = sh.members[s.first + i];
         const Std140 l = std140(sh, m.type, rowm || m.row_major, tight);
         if (l.align > max) max = l.align;
-        off = (off + l.align - 1) & ~(l.align - 1);
+        off = (off + l.align - 1) & ~uint64_t{l.align - 1};
         if (m.offset != kNone) off = m.offset;
-        if (i == member) return off;
+        if (off > kMaxBlockBytes) off = kMaxBlockBytes;
+        if (i == member) return static_cast<uint32_t>(off);
         off += l.size;
     }
-    return (off + max - 1) & ~(max - 1);
+    off = (off + max - 1) & ~(max - 1);
+    return off > kMaxBlockBytes ? kMaxBlockBytes : static_cast<uint32_t>(off);
 }
 
 uint32_t samplers(const Shader& sh, const Type& t) {

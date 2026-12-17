@@ -131,13 +131,52 @@ tessellation and compute shaders are errors in contexts without these stages. In
 stencil images, the capture pass of polygons, the vertex of `glRasterPos`) pause the queries. Quads and polygons count as
 the triangles they are drawn with, which the extension leaves undefined.
 
-Doubles are the one large part of OpenGL 4.0: types, uniforms, varyings and built-in functions in the compiler, 64-bit
-operations in the IR and in every backend. Mesa lists DG1 without 64-bit floats and integers and builds doubles from 32-bit
-integer operations there; intel-xe would need the same.
+Doubles (ARB_gpu_shader_fp64) are the one large part of OpenGL 4.0 that is missing. The IR, its interpreter and the shared
+lowering have them. The compiler does not, so no driver reports `kPipeFeat2Doubles` yet, the software pipe neither.
+
+- A double is two 32-bit components of a register, low word first: `xy` is double 0, `zw` double 1. A dvec3 or dvec4 takes
+  two registers. Plain moves, selects, loads, stores, constants, inputs and outputs carry the words, so there are no
+  operations to pack or unpack a double.
+- The operations of class `kD` work on whole doubles. Bits 0 and 1 of their write mask are doubles 0 and 1, and the first two
+  swizzle entries pick double 0 or 1 of the source; `validate()` refuses anything else. A comparison or a conversion to 32 bits
+  writes component k for double k, a conversion from 32 bits reads component k. `neg` and `abs` apply to sources that
+  are doubles, `sat` to results that are doubles. `double_words()` and `double_swizzle()` give the components behind them.
+- Section 4.7.1 of GLSL 4.60 and the precision tables of Vulkan ask of doubles no more than of floats, let denormals become
+  0 and leave the rounding mode open within one ulp. The IR rounds to nearest even and wants division and roots within 2.5 ulp
+  of a double. The comment at `is_double()` in `ir.h` lists what is open.
+- `kDMad` may round after the multiplication or not, `kDFma` rounds once and has its own bit, `kPipeFeat2DoubleFma`. GLSL
+  `fma()` takes either. The server refuses modules with operations the driver does not report.
+
+`lower_doubles()` (`gpu/core/shader/doubles.cc`) is a pass for backends: it leaves the operations that the hardware has and
+replaces the others. With native addition and multiplication, division and roots are two Newton steps from a single
+precision start value on the mantissas alone. Without them everything is 32-bit code. That is large. These are the
+instructions of one operation on a register, thus on two doubles; a scalar backend needs about twice as many:
+
+| Operation | Integers | Add, mul, mad, compare, convert native |
+|---|---|---|
+| add; mul; mad; fma | 118; 133; 252; 297 | native; native; native; 297 |
+| div; rcp | 140; 121, with a loop of 5 rounds | 47; 31 |
+| sqrt; rsq | 118; 237, with loops of 4 and 5 rounds | 28; 27 |
+| floor; ceil; trunc; round; fract | 34; 35; 21; 45; 158 | 14; 17; 14; 11; 20 |
+| min, max; sign | 23; 8 | 3; 8 |
+| compare: less, equal | 33; 16 | native |
+| float, int, uint to double | 14; 20; 17 | native |
+| double to float, int, uint | 22; 17; 16 | native |
+
+`in_turn` puts the large ones in a loop over both doubles: for a scalar backend 150 instead of 236 instructions for an
+addition, 165 instead of 266 for a multiplication, 291 instead of 506 for `kDMad`, but 11 to 20 percent more are executed.
+The multiplications in it have factors of 14 bits.
 
 Denormal 32-bit floats may be kept or flushed to zero, GLSL and SPIR-V allow both and the IR does not choose. Sandy Bridge,
 Haswell and DG1 as we set it up flush them, the software pipe keeps them. No pass may depend on either. piglit's
 `fs-underflow-fma-compare-zero` expects the flush and fails on the software pipe; that is no fault of it.
+
+Three IR operations are defined loosely, as GLSL and SPIR-V allow, so that backends need no extra instructions. `Fract`
+is x - floor(x) as computed and may give 1.0 for tiny negative x; ARB `FRC` is [0, 1) and arb.cc clamps it itself. `F2I`
+and `F2U` saturate; NaN gives one unspecified value for each execution, so that all uses of the result see the same one
+(a bounds check and the access it guards agree). `Pow` is undefined for x < 0 and for x = 0 with y <= 0; for finite
+x > 0, pow(x, 0) = 1 comes from exp2(y * log2 x). Constant folding and the interpreter keep their exact results; tests
+that compare a backend with the interpreter leave these inputs out.
 
 Shader writes follow these rules:
 
@@ -216,6 +255,14 @@ libvk records commands and sends them with vkQueueSubmit, which does not wait fo
 - Mapped memory is memory of the program. `Memory::known` is what the GPU buffer holds. A submission sends the bytes that
   the host changed, reading back takes only the bytes that the GPU changed, so both may write into the same memory object.
 - A command the server refuses makes the call return `VK_ERROR_UNKNOWN`, the device stays usable.
+- Draws of pipelines with rasterizer discard run their vertex stages (stores, statistics) with `kPipeRsDiscard`.
+
+Threads: every thread sends its requests through a ring and a shared memory window of its own, taken from a pool that
+grows with the number of threads at once. A lock per open of `/dev/dri/card0` keeps each request together with its
+answer, as gpu-srv answers the descriptor. Entry points that change device state (memory, objects that upload, the
+queue, fences, events, queries, pipeline caches) take the device lock; `vkWaitForFences` and `vkQueueWaitIdle` drop it
+between polls, so another thread can set an event the queue waits for. Recording into command buffers takes no lock,
+as Vulkan has the application keep a pool to one thread. Locks wait on `usr::heap_ring()`, the calling thread's ring.
 
 ## Commands
 
@@ -492,6 +539,19 @@ Open: libGL creates the first of its two buffers with `kGemFlagScanout`. One of 
 display would change its tiling with every flip. Proposal: libGL sets the flag only for windows with a single buffer. Then
 both are tiled, for one screen more of video memory (4 MB at 1366x768, 12 MB at 2160x1440).
 
+## Clients
+
+A client of gpu-srv is an open of `/dev/dri/card0`, not a process. The server serves the path with `kServeOpenNotify`,
+answers each `kOpen` with a new fid and gets one `kClose` when the last descriptor of that open is closed, also when a
+fork inherited it and closes last. Buffers, pipe state, shaders, queries and losses belong to the open
+(`gpusrv::FileId`); handles are numbered for all clients but only the open that made one can use it. Two opens of one
+process share nothing, except through shared buffers (`docs/gpu-shared-memory.md`). libGL keeps one open for all its
+contexts; libvk opens one per VkDevice (`vki::DrmFile`) beside the instance's, which only asks what the device offers.
+The screen (`can_access_scanout`), the memory objects that the server maps and
+the guilty resets stay with the process: the screen and the mappings are given up with its last open. A request with a
+fid the server does not know, from an open of a server before it, is answered with `kErrReset`. Unfinished command
+streams take turns by process first, then by open.
+
 ## GPU resets
 
 A reset takes all queued work of an engine, also that of other clients. Each client learns about its own losses:
@@ -507,11 +567,12 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
   `glGetGraphicsResetStatus()`. From a reported reset on it is lost: commands raise GL_CONTEXT_LOST. libGL looks for
   resets in this query only.
 - Work that makes progress without end is stopped, too: on Intel one request has 10 s (`intel-common/hang.h`).
-  Until then the server may wait and answer nobody. The kernel ends a request after 5 s (`kErrTimedOut`), so a program beside it
-  can lose a frame with an error before the reset comes: in GL `GL_INVALID_OPERATION`, and glgears ends.
-- After three guilty resets (`kMaxGuilty`) the server refuses all commands of that process with `kErrReset` and reports
-  `kResetGpuDown` to it: a new Vulkan device fails with `VK_ERROR_DEVICE_LOST`, a GL context with reset notification is lost.
-  Closing the device does not help, the count stays until the process ends. Requests shared by several clients count for none.
+  Until then the server may wait and answer nobody. It tells the kernel that it works (`kReplyWorking`), so programs beside it
+  wait for up to 30 s instead of 5 s and lose no frame. A driver does that in its blocking waits, on Intel in `HangWatch::look()`.
+- After three guilty resets (`kMaxGuilty`) of all opens of a process the server refuses all its commands with `kErrReset`
+  and reports `kResetGpuDown` to it: a new Vulkan device fails with `VK_ERROR_DEVICE_LOST`, a GL context with reset
+  notification is lost. Each open reports only its own guilty resets. Closing the device does not help, the count stays
+  until the process ends (`Offenders`). Requests shared by several clients count for none.
 - Known limit: a child process starts at 0, and work of a process that has ended or closed the device before the reset is not
   counted. A program that wants to do harm can still take the GPU for 10 s at a time. GPU time would have to be shared out
   fairly between processes; more counting does not solve it.
@@ -526,12 +587,17 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
 
 - `gl_glsl_test` (not in the repository) draws the GL tests on the software pipe, on the fixed-function level with the T&L
   layer, and random GL 1.x scenes on both.
+- `fp64_test` (not in the repository) compares every operation on doubles, in the interpreter and after `lower_doubles()` for
+  different sets of native ones, with the host: bit for bit, only division and roots from Newton steps within 2.5 ulp.
 - `glsuite` (`user/glsuite/gl4.cc`): pixels of the OpenGL 4 extensions that the driver has.
 - `glsuite --gl43 [part of a name]` (`user/glsuite/gl43.cc`, also part of the whole `glsuite`): storage buffers, compute
   shaders, images, atomic counters, stores of fragment and vertex shaders, clip control and texture reads. Tests that need
   something the context lacks are reported as skipped; `gl43_refusal` checks that it is refused.
+  `wide_*` and `tall_stencil` copy depth and stencil that take more than one surface of 16384 texels on Intel GPUs.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.
+- `gpu/gpu-srv/test/run_file.sh`: two opens of one process, forks that close first or last, handles of another open,
+  guilty resets over two opens, the screen until the last open.
 - `vklost` (`user/vklost/main.cc`): an endless draw on real hardware with two other processes (`vklost busy` while
   other programs draw); `vklost long`: a draw that makes progress for hours; `vklost refused`: three resets, then the refusal.
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,

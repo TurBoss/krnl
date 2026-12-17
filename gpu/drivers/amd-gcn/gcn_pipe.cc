@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/mem.h"
+#include "core/util/prim_aa.h"
 #include "core/util/sw_pipe.h"
 #include "drivers/amd-gcn/gcn_internal.h"
 
@@ -16,7 +17,7 @@ size_t gcn_settings_str(const GcnDev* d, char* buf, size_t p) {
         bool on;
     } set[] = {{" upload_gpu=", d->upload_gpu}, {" ring_write=", d->ring_write}, {" tex_2d=", d->tex_2d},
                {" fast_clear=", d->fast_clear}, {" hiz=", d->hiz}, {" dma_clear=", d->dma_clear}, {" blit_draw=", d->blit_draw},
-               {" gfx_stores=", d->gfx_stores}, {" msaa=", d->msaa_caps}};
+               {" gfx_stores=", d->gfx_stores}, {" msaa=", d->msaa_caps}, {" tess=", d->tess}};
     for (const auto& s : set) p = usr::append_str(buf, p, s.key), buf[p++] = s.on ? '1' : '0';
     return p;
 }
@@ -189,6 +190,7 @@ bool scratch_ring(GcnDev* d, uint32_t lane_bytes) {
 // theirs back
 bool query_pages_release(GcnDev* d);
 void gs_rings_release(GcnDev* d);
+void tess_rings_release(GcnDev* d);
 
 bool gcn_vram_reclaim(FbDev* self) {
     GcnDev* d = gcn_dev(self);
@@ -196,6 +198,10 @@ bool gcn_vram_reclaim(FbDev* self) {
     if (scratch_release(d)) return true;
     if (d->esgs_bytes || d->gsvs_bytes) {
         gs_rings_release(d);
+        return true;
+    }
+    if (d->tess_bytes) {
+        tess_rings_release(d);
         return true;
     }
     return code_evict(d, nullptr, 0u, false);
@@ -362,6 +368,14 @@ ImgFmtDesc map_tex_fmt(P::PipeFmt f) {
     return d;
 }
 
+// Row pitch in texels of LINEAR_GENERAL images: 256 bytes and at least 64 texels (addrlib's interleaved rule;
+// Kabini reads rows of 8-byte texels 32 apart from 64)
+uint32_t lin_pitch_align(uint32_t bpp) { return bpp >= 4u ? 64u : 256u / bpp; }
+uint32_t lin_pitch_bytes(uint32_t row, uint32_t bpp) {
+    const uint32_t a = lin_pitch_align(bpp) * bpp;
+    return (row + a - 1u) / a * a;
+}
+
 struct VtxFmtDesc {
     uint32_t data_fmt = 0u;
     uint32_t num_fmt = 0u;
@@ -479,6 +493,7 @@ uint32_t map_prim(abi::PipePrim p, bool* ok) {
         case abi::PipePrim::kLineStripAdj:  return kVgtPrimLineStripAdj;
         case abi::PipePrim::kTrianglesAdj:  return kVgtPrimTriListAdj;
         case abi::PipePrim::kTriangleStripAdj: return kVgtPrimTriStripAdj;
+        case abi::PipePrim::kPatches:       return kVgtPrimPatch; // VGT_LS_HS_CONFIG has the vertices
         default: *ok = false; return kVgtPrimTriList;
     }
 }
@@ -584,7 +599,9 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatTexCompressed | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatGeometry;
-    c.features2 = abi::kPipeFeat2TexBptc | abi::kPipeFeat2CullDistance | abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads;
+    c.features2 = abi::kPipeFeat2TexBptc | abi::kPipeFeat2CullDistance | abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads |
+                  abi::kPipeFeat2MultiViewport | abi::kPipeFeat2DepthBounds | abi::kPipeFeat2PipelineStats |
+                  abi::kPipeFeat2GroupVote | abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange;
     // multisampled targets and textures in 2D macro tiles on CIK / VI, at the standard sample locations; sample
     // shading runs every sample
     c.sample_counts = 1u;
@@ -621,6 +638,13 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
     // GSVS stride (below 16 KiB per GS lane)
     c.max_gs_vertices = 256u, c.max_gs_vec4s = 256u, c.max_gs_inputs = 32u, c.max_gs_outputs = GcnPipeShader::kMaxParams;
     c.max_vertex_streams = S::kMaxVertexStreams; // a GSVS region per stream, those above 0 for stream output
+    // tessellation as radeonsi GFX6-8 (LS, HS, the TES in the VS or ES stage): 32 vec4s per vertex, 30 per patch
+    // besides the levels; the outputs of all a patch's vertices within an offchip workgroup and the 32 KiB LDS
+    if (gcn_dev(self)->tess) {
+        c.features2 |= abi::kPipeFeat2Tessellation;
+        c.max_patch_vertices = S::kMaxPatchVertices, c.max_tess_level = S::kMaxTessLevel;
+        c.max_tess_vec4s = 32u, c.max_patch_vec4s = 30u, c.max_tess_total_vec4s = 1024u;
+    }
     c.max_gather_comps = 4u; // TG4 with offsets on every target and format, LODQ
     c.max_aniso = 16u; // MAX_ANISO_RATIO 16:1
     c.max_xfb_components = 64u; // the stores of the VS (radeonsi: 4 vec4 x 16 per buffer)
@@ -668,19 +692,39 @@ GcnPipeShader* shader_upload(GcnDev* d, const S::Module& ir, const GcnCgOpts& op
         for (uint32_t b = 0; b < opts.so->nbuf; ++b)
             sh->so->stride[b] = opts.so->buf[b].stride, sh->so->stream[b] = opts.so->buf[b].stream;
     }
-    if (opts.es) { // the GS inputs an ES variant stores
-        sh->so = gpu::make<GcnSoKey>();
-        if (!sh->so || !sh->so->es.resize(opts.es_slots)) {
-            pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
-            return no(d, "out of memory"), nullptr;
-        }
-        for (uint32_t i = 0; i < opts.es_slots; ++i) sh->so->es[i] = opts.es[i];
+    // the GS inputs an ES variant stores, the TCS inputs an LS variant stores, the TES inputs an HS variant stores
+    auto keep = [&](gpu::Vec<GcnGsIn>& v, const GcnGsIn* in, uint32_t n) {
+        if (!v.resize(n)) return false;
+        for (uint32_t i = 0; i < n; ++i) v[i] = in[i];
+        return true;
+    };
+    const bool hs_key = opts.hs;
+    if ((opts.es || opts.ls || hs_key) && !sh->so) sh->so = gpu::make<GcnSoKey>();
+    if (((opts.es || opts.ls || hs_key) && !sh->so) || (opts.es && !keep(sh->so->es, opts.es, opts.es_slots)) ||
+        (opts.ls && !keep(sh->so->ls, opts.ls, opts.ls_slots)) ||
+        (hs_key && (!keep(sh->so->tes_vtx, opts.tes_vtx, opts.tes_vtx_n) || !keep(sh->so->tes_patch, opts.tes_patch, opts.tes_patch_n)))) {
+        pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
+        return no(d, "out of memory"), nullptr;
     }
-    const bool base = opts.col_fmt == kGcnColFmtAuto && !opts.so && !opts.es && !opts.vs_primid;
-    if (base && (ir.stage == S::Stage::kFragment || ir.stage == S::Stage::kVertex) &&
+    const bool base = opts.col_fmt == kGcnColFmtAuto && !opts.so && !opts.es && !opts.vs_primid && !opts.ls && !hs_key;
+    const bool vstage = ir.stage == S::Stage::kVertex || ir.stage == S::Stage::kTessCtrl || ir.stage == S::Stage::kTessEval;
+    if (base && (ir.stage == S::Stage::kFragment || vstage) &&
         (!(sh->variants = gpu::make<GcnPsVariants>()) || !S::serialize(ir, sh->variants->wire))) {
         pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
         return no(d, "out of memory"), nullptr;
+    }
+    if (base && (ir.stage == S::Stage::kTessCtrl || ir.stage == S::Stage::kTessEval)) { // the inputs that key variants
+        bool ok = (sh->tio = gpu::make<GcnTessIo>()) != nullptr;
+        for (uint32_t i = 0; ok && i < ir.inputs.size(); ++i) {
+            const S::Io& in = ir.inputs[i];
+            if (S::patch_io(in.sem)) ok = sh->tio->patch.push({in.sem, in.index});
+            else if (!S::prim_input(in.sem)) ok = sh->tio->vtx.push({in.sem, in.index});
+        }
+        if (!ok) {
+            pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
+            return no(d, "out of memory"), nullptr;
+        }
+        sh->tio->domain = ir.domain, sh->tio->spacing = ir.spacing, sh->tio->ccw = ir.ccw, sh->tio->points = ir.point_mode;
     }
     if (!code_resident(d, &sh, 1u)) {
         pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(sh));
@@ -720,12 +764,14 @@ void gs_copy_module(const GcnGsInfo& gi, S::Module& cm) {
     cm.emit(S::Op::kRet);
 }
 // primid: without a GS the VS exports the VGT primitive id for an FS that reads it (radeonsi vs_export_prim_id)
+// edge: the VS exports the edge flags of polygon edges (edge_flags)
 GcnPipeShader* vs_for_stream(GcnDev* d, GcnPipeShader* vs, const P::State& st, const GcnGsInfo* gi = nullptr,
-                             bool primid = false) {
-    if (!st.so.nbuf && !primid) return vs;
+                             bool primid = false, bool edge = false) {
+    if (!st.so.nbuf && !primid && !edge) return vs;
     if (!vs->variants) return no(d, "stream output variant"), nullptr;
     for (GcnPipeShader* v : vs->variants->list)
-        if (!v->es && v->vs_primid == primid && (st.so.nbuf ? so_same(v->so, st.so) : !v->so)) return v;
+        if (!v->es && v->vs_primid == primid && v->edge_flag == edge && (st.so.nbuf ? so_same(v->so, st.so) : !v->so))
+            return v;
     S::Module m;
     if (gi) gs_copy_module(*gi, m);
     else if (!S::deserialize(vs->variants->wire.data(), vs->variants->wire.size(), m))
@@ -733,7 +779,7 @@ GcnPipeShader* vs_for_stream(GcnDev* d, GcnPipeShader* vs, const P::State& st, c
     GcnCgOpts o;
     o.so = &st.so;
     o.gs_copy_max = vs->gs_copy ? vs->gs_max_vert : 0u, o.gs_copy_streams = vs->gs_copy ? vs->gs_streams : 1u;
-    o.vs_primid = primid;
+    o.vs_primid = primid, o.edge_flag = edge;
     GcnPipeShader* v = shader_upload(d, m, o);
     if (!v) return no(d, "stream output variant"), nullptr;
     if (!vs->variants->list.push(v)) {
@@ -768,6 +814,48 @@ GcnPipeShader* es_for(GcnDev* d, GcnPipeShader* vs, const GcnGsInfo& gi) {
     return v;
 }
 
+bool same_ins(const gpu::Vec<GcnGsIn>& a, const GcnGsIn* b, uint32_t n) {
+    if (a.size() != n) return false;
+    for (uint32_t i = 0; i < n; ++i)
+        if (a[i].sem != b[i].sem || a[i].index != b[i].index) return false;
+    return true;
+}
+// A variant of the shader created from a module, compiled on first use for these options
+template <typename Same>
+GcnPipeShader* variant_for(GcnDev* d, GcnPipeShader* sh, const GcnCgOpts& o, Same&& same) {
+    if (!sh->variants) return no(d, "shader variant"), nullptr;
+    for (GcnPipeShader* v : sh->variants->list)
+        if (same(v)) return v;
+    S::Module m;
+    if (!S::deserialize(sh->variants->wire.data(), sh->variants->wire.size(), m)) return no(d, "shader variant"), nullptr;
+    GcnPipeShader* v = shader_upload(d, m, o);
+    if (!v) return no(d, "shader variant"), nullptr;
+    if (!sh->variants->list.push(v)) {
+        pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(v));
+        return no(d, "out of memory"), nullptr;
+    }
+    return v;
+}
+// The vertex shader before a control shader (radeonsi's LS): a variant storing the outputs the TCS reads to their
+// LDS slots
+GcnPipeShader* ls_for(GcnDev* d, GcnPipeShader* vs, const GcnTessIo& tcs) {
+    GcnCgOpts o;
+    o.ls = tcs.vtx.data(), o.ls_slots = tcs.vtx.size();
+    return variant_for(d, vs, o, [&](const GcnPipeShader* v) { return v->ls && v->so && same_ins(v->so->ls, o.ls, o.ls_slots); });
+}
+// The control shader as HS: a variant storing the outputs the TES reads to their offchip slots and the tess factors
+// of its domain
+GcnPipeShader* hs_for(GcnDev* d, GcnPipeShader* tcs, const GcnTessIo& tes) {
+    GcnCgOpts o;
+    o.tes_vtx = tes.vtx.data(), o.tes_vtx_n = tes.vtx.size(), o.tes_patch = tes.patch.data(), o.tes_patch_n = tes.patch.size();
+    o.tes_domain = static_cast<uint8_t>(tes.domain), o.hs = true;
+    auto same = [&](const GcnPipeShader* v) {
+        return v != tcs && v->hs_domain == o.tes_domain && v->so && same_ins(v->so->tes_vtx, o.tes_vtx, o.tes_vtx_n) &&
+               same_ins(v->so->tes_patch, o.tes_patch, o.tes_patch_n);
+    };
+    return variant_for(d, tcs, o, same);
+}
+
 // Vertices per input primitive of a geometry shader, and whether draws of p feed it
 uint32_t gs_in_verts(S::GsPrim p) {
     switch (p) {
@@ -791,23 +879,52 @@ bool gs_takes(S::GsPrim g, abi::PipePrim p) {
     return false;
 }
 
+// Edge flags of the draw's vertices matter for polygons drawn as lines or points; the edges of geometry shader
+// output all are boundaries
+bool edge_flags(const P::State& st, abi::PipePrim p) {
+    using PP = abi::PipePrim;
+    const bool poly = p == PP::kTriangles || p == PP::kTriangleStrip || p == PP::kTriangleFan || p == PP::kQuads ||
+                      p == PP::kQuadStrip || p == PP::kPolygon;
+    return st.edge.on && !st.gs && !st.tes_ir && poly &&
+           (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill);
+}
+
 // The hardware stages of a draw: the vertex shader (as ES before a geometry shader), the GS and the shader in the
-// VS stage (the vertex shader, else the GS copy shader), each with the stream output variant where it applies
+// VS stage (the vertex shader, else the GS copy shader), each with the stream output variant where it applies. With
+// tessellation the vertex shader runs as LS, the control shader as HS, and the evaluation shader takes the vertex
+// shader's place after them.
 struct DrawShaders {
-    GcnPipeShader *vx = nullptr, *gs = nullptr, *vs = nullptr, *fs = nullptr;
+    GcnPipeShader *vx = nullptr, *gs = nullptr, *vs = nullptr, *fs = nullptr, *ls = nullptr, *hs = nullptr, *tes = nullptr;
 };
+// The primitives the tessellator makes of the evaluation shader's patches
+abi::PipePrim tes_prim(const GcnTessIo& t) {
+    return t.points ? abi::PipePrim::kPoints : t.domain == S::Domain::kIsolines ? abi::PipePrim::kLines : abi::PipePrim::kTriangles;
+}
 bool draw_shaders(GcnDev* d, const P::State& st, abi::PipePrim prim, DrawShaders& ds) {
+    GcnPipeShader* first = gcn_sh(st.vs);
+    if (st.tes) {
+        GcnPipeShader *tcs = gcn_sh(st.tcs), *tes = gcn_sh(st.tes);
+        if (!d->tess) return no(d, "tessellation switched off");
+        if (!tcs || !tcs->tio || !tes->tio) return no(d, "tessellation shaders");
+        if (prim != abi::PipePrim::kPatches) return no(d, "tessellation of", pipe_ev(prim));
+        ds.ls = ls_for(d, first, *tcs->tio);
+        ds.hs = ds.ls ? hs_for(d, tcs, *tes->tio) : nullptr;
+        if (!ds.hs) return false;
+        first = ds.tes = tes, prim = tes_prim(*tes->tio);
+    } else if (prim == abi::PipePrim::kPatches) {
+        return no(d, "patches without tessellation");
+    }
     if (!st.gs) {
         bool primid = false;
         const GcnPipeShader* fs = gcn_sh(st.fs);
         for (uint32_t k = 0u; k < fs->num_params; ++k) primid |= fs->varyings[k].sem == S::Sem::kPrimitiveId;
-        ds.vx = ds.vs = vs_for_stream(d, gcn_sh(st.vs), st, nullptr, primid);
+        ds.vx = ds.vs = vs_for_stream(d, first, st, nullptr, primid, !st.tes && edge_flags(st, prim));
         return ds.vs != nullptr;
     }
     ds.gs = gcn_sh(st.gs);
     if (!ds.gs->gsi) return no(d, "geometry shader");
     if (!gs_takes(ds.gs->gsi->in_prim, prim)) return no(d, "geometry input primitive", pipe_ev(prim));
-    ds.vx = es_for(d, gcn_sh(st.vs), *ds.gs->gsi);
+    ds.vx = es_for(d, first, *ds.gs->gsi);
     ds.vs = ds.vx ? vs_for_stream(d, ds.gs->gsi->copy, st, ds.gs->gsi) : nullptr;
     return ds.vs != nullptr;
 }
@@ -866,6 +983,74 @@ bool gs_rings(GcnDev* d, uint32_t esgs, uint32_t gsvs) {
             return false;
         }
     d->esgs_off = eo, d->gsvs_off = go, d->esgs_bytes = esgs, d->gsvs_bytes = gsvs, d->gs_rings_dirty = true;
+    return true;
+}
+
+// --- Tessellation (radeonsi GFX6-8, ac_fill_tess_info, ac_compute_num_tess_patches) ---
+bool dev_in(const GcnDev* d, uint16_t lo, uint16_t hi) { return d->device_id >= lo && d->device_id <= hi; }
+bool gcn_hawaii(const GcnDev* d) { return dev_in(d, 0x67A0u, 0x67BFu); }
+// GFX8 parts of two or more SEs distribute patches over them (DISTRIBUTION_MODE)
+bool distributed_tess(const GcnDev* d) { return d->gen == GcnGen::kVi && gcn_num_se(d) >= 2u; }
+// The offchip ring of a workgroup's HS outputs: 8K dwords, 4K on Hawaii (more than 256 workgroups of 8K hang it)
+uint32_t gcn_offchip_wg_bytes(const GcnDev* d) { return gcn_hawaii(d) ? 4096u * 4u : 8192u * 4u; }
+
+void tess_rings_release(GcnDev* d) {
+    if (!d->tess_bytes) return;
+    if (d->ring_ready) gcn_wait_idle(&d->base);
+    if (d->base.vram_give) d->base.vram_give(&d->base, d->tess_off, d->tess_bytes + d->tf_bytes);
+    d->tess_bytes = d->tf_bytes = d->hs_offchip_wg = 0u;
+}
+// The offchip ring for 4 workgroups per CU (127 per SE from GFX7 but Carrizo and Stoney, 63 before) and the TF ring
+// for 3 workgroups of 64 triangles per CU; the next tessellated draw programs them
+bool tess_rings(GcnDev* d) {
+    if (d->tess_bytes) return true;
+    if (!d->base.vram_take) return false;
+    const uint32_t se = gcn_num_se(d), cu = d->num_cu > se ? d->num_cu : se;
+    const bool cz = dev_in(d, 0x9870u, 0x987Fu) || d->device_id == 0x98E4u;
+    const uint32_t cap = d->gen != GcnGen::kSi && !cz ? 127u : 63u, per_se = 4u * (cu / se);
+    const uint32_t wg = (per_se < cap ? per_se : cap) * se;
+    const uint32_t off = wg * gcn_offchip_wg_bytes(d), tf = 64u * 16u * 3u * cu;
+    uint64_t o = 0;
+    while (!d->base.vram_take(&d->base, off + tf, 256u, o))
+        if (!code_evict(d, nullptr, 0u, false)) return false;
+    d->tess_off = o, d->tess_bytes = off, d->tf_bytes = tf, d->hs_offchip_wg = wg, d->tess_rings_dirty = true;
+    return true;
+}
+
+// A tessellated draw's workgroups: patches per HS workgroup, LDS bytes, the HS and TES layout SGPRs
+struct TessLayout {
+    uint32_t patches = 0u, lds = 0u;
+    uint32_t hs[6] = {}, tes[4] = {};
+};
+uint32_t offchip_bytes(uint32_t ocp, uint32_t vslots, uint32_t pslots, uint32_t np) {
+    return (np * ocp * 16u + 255u) / 256u * 256u * vslots + (np * 16u + 255u) / 256u * 256u * pslots;
+}
+bool tess_layout(const GcnDev* d, const GcnPipeShader* hs, uint32_t icp, bool primid, TessLayout& t) {
+    const uint32_t ocp = hs->hs_out_cp, wgb = gcn_offchip_wg_bytes(d);
+    if (!icp || icp > S::kMaxPatchVertices || !ocp) return false;
+    const uint32_t lds_patch = icp * hs->lds_in_stride + hs->lds_out_patch;
+    const uint32_t tpp = icp > ocp ? icp : ocp;
+    uint32_t np = 192u / tpp;
+    if (np > 127u) np = 127u;
+    if (gcn_num_se(d) > 1u && !distributed_tess(d) && np > 16u) np = 16u; // balanced over the SEs by the IA
+    while (np > 1u && offchip_bytes(ocp, hs->tess_vtx_slots, hs->tess_patch_slots, np) > wgb) --np;
+    if (lds_patch && np > 32768u / lds_patch) np = 32768u / lds_patch;
+    if (!np) np = 1u;
+    const uint32_t threads = np * tpp; // without a partly filled last wave
+    if (threads > 64u && 64u - threads % 64u >= (tpp > 8u ? tpp : 8u)) np = (threads & ~63u) / tpp;
+    if (d->gen == GcnGen::kSi) { // GFX6 power management: one wave per workgroup, one patch with the primitive id
+        if (np > 64u / tpp) np = 64u / tpp;
+        if (primid && gcn_num_se(d) == 1u) np = 1u;
+    }
+    if (!np) np = 1u;
+    if (np * lds_patch > 32768u || offchip_bytes(ocp, hs->tess_vtx_slots, hs->tess_patch_slots, np) > wgb) return false;
+    const uint32_t attr = (np * ocp * 16u + 255u) / 256u * 256u, pstr = (np * 16u + 255u) / 256u * 256u;
+    t.patches = np, t.lds = np * lds_patch;
+    const uint32_t in_patch = icp * hs->lds_in_stride;
+    const uint32_t h[6] = {in_patch, np * in_patch, attr, attr * hs->tess_vtx_slots, pstr, icp};
+    const uint32_t e[4] = {attr, attr * hs->tess_vtx_slots, pstr, ocp};
+    for (uint32_t i = 0; i < 6; ++i) t.hs[i] = h[i];
+    for (uint32_t i = 0; i < 4; ++i) t.tes[i] = e[i];
     return true;
 }
 
@@ -1010,9 +1195,13 @@ void pipe_shader_destroy_hook(FbDev* self, P::Shader* s) {
         }
     if (sh->variants) {
         for (GcnPipeShader* v : sh->variants->list) pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(v));
+        for (const GcnLineGs& g : sh->variants->line_gs) pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(g.gs));
+        pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(sh->variants->line_fs));
+        pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(sh->variants->point_fs));
         gpu::destroy(sh->variants);
     }
     if (sh->so) gpu::destroy(sh->so);
+    if (sh->tio) gpu::destroy(sh->tio);
     if (sh->gsi) {
         if (sh->gsi->copy) pipe_shader_destroy_hook(self, reinterpret_cast<P::Shader*>(sh->gsi->copy));
         gpu::destroy(sh->gsi);
@@ -1491,6 +1680,11 @@ bool tex_stage_ok(GcnDev* d, const P::State& st, uint32_t stg, const GcnPipeShad
     return true;
 }
 
+// The depth bounds test applies to targets with depth; without, samples pass (kPipeDsDepthBounds)
+bool zs_bounds(const P::State& st) {
+    return st.ds.bounds && st.zs.valid() && st.zs.fmt != P::PipeFmt::kS8Uint;
+}
+
 // Multisampled targets: CIK / VI with one sample count for all targets; alpha to one is not done, alpha to coverage
 // takes the colour export (the DB would read a depth export's alpha instead)
 const char* samples_refusal(const GcnDev* d, const P::State& st) {
@@ -1507,19 +1701,138 @@ const char* samples_refusal(const GcnDev* d, const P::State& st) {
     return nullptr;
 }
 
-// Raster state the draw would not follow
+// Raster state the draw would not follow; multisampling replaces smoothing (GL 4.6 section 14.4.3, 14.5.4)
+bool ms_raster(const P::State& st) { return (st.rs.flags & abi::kPipeRsMultisample) && P::target_samples(st) > 1u; }
 const char* raster_refusal(const P::State& st, abi::PipePrim p, const GcnPipeShader* fs) {
     const uint32_t f = st.rs.flags;
     (void)fs;
-    if ((f & abi::kPipeRsPointSmooth) && point_raster(st, p)) return "smooth points";
-    if ((f & abi::kPipeRsLineSmooth) && line_raster(st, p)) return "smooth lines";
+    if ((f & abi::kPipeRsPointSmooth) && point_raster(st, p) && !ms_raster(st)) return "smooth points";
+    if ((f & abi::kPipeRsLineSmooth) && line_raster(st, p) && !ms_raster(st)) return "smooth lines";
     return nullptr;
+}
+
+// Antialiased lines as quads (core/util/prim_aa.h): the rasterizer's smooth lines do not cover pixels as GL
+// 4.6 compatibility section 14.5.2.2 says. Line lists, strips and loops go through a geometry shader that makes
+// the quads and a fragment shader variant that weights alpha by coverage and stipple.
+bool aa_lines(const P::State& st, const P::Draw& dr) {
+    using PP = abi::PipePrim;
+    return (st.rs.flags & abi::kPipeRsLineSmooth) && !ms_raster(st) &&
+           (dr.prim == PP::kLines || dr.prim == PP::kLineStrip || dr.prim == PP::kLineLoop);
+}
+
+// The line geometry shader of the vertex shader for the flat inputs of the fragment shader and the provoking vertex
+GcnPipeShader* line_gs(GcnDev* d, const P::State& st) {
+    GcnPsVariants& vv = *gcn_sh(st.vs)->variants;
+    const GcnPipeShader* fs = gcn_sh(st.fs);
+    if (!vv.outs_read) {
+        S::Module m;
+        if (!S::deserialize(vv.wire.data(), vv.wire.size(), m)) return no(d, "line geometry shader"), nullptr;
+        for (const S::Io& o : m.outputs)
+            if (!vv.outs.push(o)) return no(d, "out of memory"), nullptr;
+        vv.outs_read = true;
+    }
+    if (vv.outs.size() > 63u) return no(d, "line geometry shader outputs", vv.outs.size()), nullptr;
+    uint64_t flat = 0u;
+    for (uint32_t i = 0u; i < vv.outs.size(); ++i) {
+        const S::Io& o = vv.outs[i];
+        bool f = (o.sem == S::Sem::kColor || o.sem == S::Sem::kBackColor) && (st.rs.flags & abi::kPipeRsFlatShade);
+        for (uint32_t k = 0u; k < fs->num_params; ++k)
+            f = f || (fs->varyings[k].sem == o.sem && fs->varyings[k].index == o.index && fs->varyings[k].interp == S::Interp::kFlat);
+        flat |= uint64_t{f} << i;
+    }
+    const bool first = st.rs.flags & abi::kPipeRsFlatFirst;
+    const uint64_t key = flat | uint64_t{first} << 63;
+    for (const GcnLineGs& g : vv.line_gs)
+        if (g.key == key) return g.gs;
+    S::Module m;
+    if (!gpu::core::util::line_aa_gs(vv.outs, flat, first, m)) return no(d, "line geometry shader"), nullptr;
+    GcnPipeShader* g = gs_create(d, m);
+    if (!g) return nullptr;
+    if (!vv.line_gs.push({key, g})) {
+        pipe_shader_destroy_hook(&d->base, reinterpret_cast<P::Shader*>(g));
+        return no(d, "out of memory"), nullptr;
+    }
+    return g;
+}
+
+// The fragment shader's coverage variant, a shader of its own with variants for the targets
+GcnPipeShader* line_fs(GcnDev* d, const P::State& st) {
+    GcnPsVariants& fv = *gcn_sh(st.fs)->variants;
+    if (fv.line_fs) return fv.line_fs;
+    S::Module m, lm;
+    uint16_t b = 0u;
+    if (!S::deserialize(fv.wire.data(), fv.wire.size(), m) || !gpu::core::util::line_aa_fs(m, lm, &b))
+        return no(d, "line coverage fragment shader"), nullptr;
+    if (b >= kPipeMaxCbufs) return no(d, "line coverage constant buffer", b), nullptr;
+    fv.line_fs = shader_upload(d, lm, GcnCgOpts{});
+    fv.line_cb = b;
+    return fv.line_fs;
+}
+
+// The state of a draw of antialiased line quads; nullptr with the reason noted. Stippled strips and loops carry
+// the stipple across their segments, which the quads do not. The quads are neither culled, offset nor two-sided.
+P::State* aa_line_state(GcnDev* d, const P::State& st, const P::Draw& dr) {
+    using PP = abi::PipePrim;
+    const uint32_t f = st.rs.flags;
+    if (st.gs || st.tes) return no(d, "smooth lines after a geometry or tessellation shader"), nullptr;
+    if (st.so.nbuf) return no(d, "smooth lines with stream output"), nullptr;
+    if ((f & abi::kPipeRsLineStipple) && dr.prim != PP::kLines) return no(d, "stippled smooth line strips"), nullptr;
+    if (st.views > 1u) return no(d, "smooth lines in several viewports", st.views), nullptr;
+    if (!gcn_sh(st.vs)->variants || !gcn_sh(st.fs)->variants) return no(d, "smooth line shaders"), nullptr;
+    GcnPipeShader* gs = line_gs(d, st);
+    GcnPipeShader* fs = gs ? line_fs(d, st) : nullptr;
+    if (!fs) return nullptr;
+    if (!d->aa_st && !(d->aa_st = gpu::make<P::State>())) return no(d, "out of memory"), nullptr;
+    static_assert(sizeof(d->aa_cb) == 16u * gpu::core::util::kLineAaVec4s);
+    gpu::core::util::line_aa_params(st.vp.w, st.vp.h, st.rs.line_width, f & abi::kPipeRsLineStipple, st.rs.line_factor,
+                                    st.rs.line_pattern, d->aa_cb);
+    P::State& as = *d->aa_st;
+    as = st;
+    as.gs = reinterpret_cast<P::Shader*>(gs), as.gs_ir = nullptr, as.fs = reinterpret_cast<P::Shader*>(fs);
+    as.rs.flags &= ~(abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple | abi::kPipeRsTwoSide | abi::kPipeRsFlatShade |
+                     abi::kPipeRsPolyStipple | abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint);
+    as.rs.cull = abi::PipeCull::kNone, as.rs.poly_front = as.rs.poly_back = abi::PipePolyMode::kFill;
+    P::CBuf cb;
+    cb.cpu = reinterpret_cast<const uint8_t*>(d->aa_cb), cb.bytes = sizeof(d->aa_cb);
+    as.cb[P::kStageGs][0] = cb, as.cb[1][gcn_sh(st.fs)->variants->line_cb] = cb;
+    return &as;
+}
+
+// Smooth points: the rasterizer's squares with a fragment shader variant weighting alpha by the circle
+// (point_aa_fs), for points and polygons drawn as points on both sides
+bool aa_points(const P::State& st, const P::Draw& dr) {
+    const bool poly = tri_prim(dr.prim) && st.rs.poly_front == abi::PipePolyMode::kPoint && st.rs.poly_back == abi::PipePolyMode::kPoint;
+    return (st.rs.flags & abi::kPipeRsPointSmooth) && !ms_raster(st) && (dr.prim == abi::PipePrim::kPoints || poly);
+}
+P::State* aa_point_state(GcnDev* d, const P::State& st) {
+    if (st.gs || st.tes) return no(d, "smooth points after a geometry or tessellation shader"), nullptr;
+    GcnPsVariants* fv = gcn_sh(st.fs)->variants;
+    if (!fv) return no(d, "smooth point fragment shader"), nullptr;
+    if (!fv->point_fs) {
+        S::Module m, pm;
+        if (!S::deserialize(fv->wire.data(), fv->wire.size(), m) || !gpu::core::util::point_aa_fs(m, pm))
+            return no(d, "smooth point fragment shader"), nullptr;
+        if (!(fv->point_fs = shader_upload(d, pm, GcnCgOpts{}))) return nullptr;
+    }
+    if (!d->aa_st && !(d->aa_st = gpu::make<P::State>())) return no(d, "out of memory"), nullptr;
+    P::State& as = *d->aa_st;
+    as = st;
+    as.fs = reinterpret_cast<P::Shader*>(fv->point_fs), as.rs.flags &= ~abi::kPipeRsPointSmooth;
+    return &as;
 }
 
 bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr) {
     GcnDev* d = gcn_dev(self);
     if (!d->ring_ready) return no(d, "no command ring");
     if (!st.vs || !st.fs) return no(d, "program pair");
+    if (aa_lines(st, dr)) {
+        const P::State* as = aa_line_state(d, st, dr);
+        return as && pipe_draw_supported_hook(self, *as, dr);
+    }
+    if (aa_points(st, dr)) {
+        const P::State* as = aa_point_state(d, st);
+        return as && pipe_draw_supported_hook(self, *as, dr);
+    }
     if (dr.instances == 0u) return no(d, "no instances");
     bool prim_ok = false;
     (void)map_prim(dr.prim, &prim_ok);
@@ -1540,7 +1853,7 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     (void)logic_rop3(st, &logic_mixed);
     if (logic_mixed) return no(d, "logic op with targets it does not apply to");
     if (st.so.nbuf) { // VGT writes points, lines and triangles; strips decompose, the others are not captured
-        if (!st.gs && (dr.prim == abi::PipePrim::kLineLoop || dr.prim >= abi::PipePrim::kQuads))
+        if (!st.gs && !st.tes && (dr.prim == abi::PipePrim::kLineLoop || dr.prim >= abi::PipePrim::kQuads))
             return no(d, "stream output primitive", pipe_ev(dr.prim));
         for (uint32_t b = 0u; b < st.so.nbuf; ++b) {
             const P::StreamBuffer& sb = st.so.buf[b];
@@ -1554,14 +1867,15 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     DrawShaders dsh;
     if (!draw_shaders(d, st, dr.prim, dsh)) return false;
     const GcnPipeShader* vs = dsh.vs;
+    const abi::PipePrim rprim = dsh.tes ? tes_prim(*dsh.tes->tio) : dr.prim; // what the VS stage passes on
     for (uint32_t i = 0u; i < st.ncolor; ++i) {
         const P::Surface cs = col_linear(d, st.color[i]);
         if (cs.valid() && (!map_cb_fmt(cs.fmt).valid || map_cb_fmt(cs.fmt).internal))
             return no(d, "colour target format", pipe_ev(cs.fmt));
     }
-    const GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st, dr.prim);
+    const GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st, rprim);
     if (!fs) return false;
-    if (const char* why = raster_refusal(st, dr.prim, fs)) return no(d, why);
+    if (const char* why = raster_refusal(st, rprim, fs)) return no(d, why);
     if (dual_src(st)) { // the second colour takes MRT1, target 1's slot
         // a shader without colours draws nothing (CB_TARGET_MASK 0)
         if (fs->dual_src ? !(fs->mrt_mask & 2u) : (fs->mrt_mask & 1u) || fs->writes_color1)
@@ -1575,9 +1889,12 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
     auto too_big = [](const GcnPipeShader* sh) {
         return sh->uses_scratch && uint64_t{sh->scratch_lane_bytes} * 64u > 0x1FFFu * 1024u - 1024u;
     };
-    const GcnPipeShader* const stages[4] = {dsh.vx, dsh.gs, vs, fs};
+    const GcnPipeShader* const stages[6] = {dsh.vx, dsh.gs, vs, fs, dsh.ls, dsh.hs};
     for (const GcnPipeShader* sh : stages)
         if (sh && too_big(sh)) return no(d, "scratch space", sh->scratch_lane_bytes);
+    TessLayout tl;
+    if (dsh.hs && (!tess_layout(d, dsh.hs, st.patch_vertices, dsh.hs->uses_tess_primid || dsh.tes->uses_tess_primid, tl)))
+        return no(d, "tessellation layout", st.patch_vertices);
     if ((st.rs.clip_mask & ~uint32_t(vs->clip_dist_mask)) != 0u) return no(d, "clip planes", st.rs.clip_mask);
     for (uint32_t i = 0u; i < st.ncolor; ++i) {
         const P::Surface cs = col_linear(d, st.color[i]);
@@ -1587,7 +1904,7 @@ bool pipe_draw_supported_hook(FbDev* self, const P::State& st, const P::Draw& dr
         if ((cs.mem.vram & 255u) != 0u) return no(d, "colour target alignment");
     }
 
-    if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil)) {
+    if (st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil || zs_bounds(st))) {
         GcnZsLayout l;
         uint32_t val = FbDev::kPipeNoReasonVal;
         if (const char* why = zs_refusal(d, st.zs, l, val)) return no(d, why, val);
@@ -1787,8 +2104,8 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
             if (tb.tex.stencil) tex_mc += zl.s_off;
         }
         if (db_tiled) pitch_px = (pitch_px + 7u) & ~7u;
-        // GCN LINEAR_GENERAL requires 256-byte row pitch and 256-byte base alignment
-        const uint32_t align_px = (tf.bpp >= 256u) ? 1u : (256u / tf.bpp);
+        // LINEAR_GENERAL needs its row pitch and a 256-byte base alignment
+        const uint32_t align_px = lin_pitch_align(tf.bpp);
         if (ms) tex_mc = mv.mc, pitch_px = mv.pitch, last_lvl = static_cast<uint32_t>(__builtin_ctz(tb.tex.samples));
         if (!ms && !db_tiled && !col_drv && ((pitch_px & (align_px - 1u)) != 0u || (tb.tex.mem.vram & 255u) != 0u)) {
             const uint32_t apitch = (ew + align_px - 1u) & ~(align_px - 1u);
@@ -1902,6 +2219,7 @@ uint64_t build_tex_table(GcnDev* d, const P::State& st, uint32_t stg, uint32_t m
 // each range or, appending, after the last vertex written there, and are stored after the draw
 constexpr uint32_t kSoDwords = 2u * 12u + 2u * 4u + abi::kPipeMaxStreamBuffers * 19u; // 2 flushes, configs, buffers
 constexpr uint32_t kGsDwords = 160u; // ring sizes, ES and GS programs, VGT geometry state and its reset
+constexpr uint32_t kTessDwords = 96u; // ring registers, LS and HS programs, VGT tessellation state
 template <typename Emit>
 void so_flush(GcnDev* d, Emit&& emit) {
     if (d->gen == GcnGen::kSi) pm4_set_config_reg(emit, kCfgCpStrmoutCntlSi, 0u);
@@ -1970,7 +2288,7 @@ void stage_program(GcnDev* d, uint32_t lo, const GcnPipeShader* sh, uint32_t rsr
 // shader in the VS stage; ring sizes change only after VS_PARTIAL_FLUSH and VGT_FLUSH
 template <typename Emit>
 void gs_program(GcnDev* d, const GcnPipeShader* es, const GcnPipeShader* gs, const uint32_t* es_ud, uint64_t gstab_mc,
-                uint64_t gs_cb_mc, uint64_t gs_tex_mc, Emit&& emit) {
+                uint64_t gs_cb_mc, uint64_t gs_tex_mc, Emit&& emit, bool tess = false) {
     if (d->gs_rings_dirty) {
         emit(pm4_type3(kPm4EventWrite, 1u));
         emit(kEventVsPartialFlush | 4u << 8);
@@ -1983,10 +2301,12 @@ void gs_program(GcnDev* d, const GcnPipeShader* es, const GcnPipeShader* gs, con
         }
         d->gs_rings_dirty = false;
     }
-    // ES: VGPR_COMP_CNT 3 for INSTANCE_ID, USER_SGPR as the VS; GS: the GS table, its constants and textures
-    stage_program(d, kShSpiPgmLoEs, es, es->uses_instance_id ? 3u << 24 : 0u,
-                  kGcnVsUserSgprs << 1 | (es->uses_scratch ? 1u : 0u), emit);
-    pm4_set_sh_reg_seq(emit, kShSpiUserDataEs0, es_ud, kGcnVsUserSgprs);
+    // ES: VGPR_COMP_CNT 3 for INSTANCE_ID, USER_SGPR as the VS; the TES: u, v, rel patch (and the patch id),
+    // OC_LDS_EN; GS: the GS table, its constants and textures
+    const uint32_t eu = tess ? kGcnTesUserSgprs : kGcnVsUserSgprs;
+    stage_program(d, kShSpiPgmLoEs, es, tess ? (es->tes_primid ? 3u : 2u) << 24 : es->uses_instance_id ? 3u << 24 : 0u,
+                  eu << 1 | (es->uses_scratch ? 1u : 0u) | (tess ? 1u << 7 : 0u), emit);
+    pm4_set_sh_reg_seq(emit, kShSpiUserDataEs0, es_ud, eu);
     stage_program(d, kShSpiPgmLoGs, gs, 0u, kGcnGsUserSgprs << 1 | (gs->uses_scratch ? 1u : 0u), emit);
     const uint32_t gs_ud[kGcnGsUserSgprs] = {
         static_cast<uint32_t>(gstab_mc), static_cast<uint32_t>(gstab_mc >> 32),
@@ -2001,8 +2321,9 @@ void gs_program(GcnDev* d, const GcnPipeShader* es, const GcnPipeShader* gs, con
 
     const GcnGsInfo& gi = *gs->gsi;
     const uint32_t mv = gs->gs_max_vert, item = uint32_t{gs->gsvs_comps} * mv; // dwords per GS lane and stream
-    // ES_EN REAL, GS_EN, VS_EN COPY_SHADER
-    pm4_set_context_reg(emit, kCtxVgtShaderStagesEn, 2u << 3 | 1u << 5 | 2u << 6);
+    // ES_EN REAL (tessellation: DS, after LS_EN, HS_EN and DYNAMIC_HS), GS_EN, VS_EN COPY_SHADER
+    pm4_set_context_reg(emit, kCtxVgtShaderStagesEn,
+                        (tess ? 1u | 1u << 2 | 1u << 3 | 1u << 8 : 2u << 3) | 1u << 5 | 2u << 6);
     // SCENARIO_G, CUT_MODE by the vertex count, ES_WRITE_OPTIMIZE and GS_WRITE_OPTIMIZE
     const uint32_t cut = mv <= 128u ? 3u : mv <= 256u ? 2u : mv <= 512u ? 1u : 0u;
     pm4_set_context_reg(emit, kCtxVgtGsMode, 3u | cut << 4 | 1u << 19 | 1u << 20);
@@ -2023,6 +2344,61 @@ void gs_program(GcnDev* d, const GcnPipeShader* es, const GcnPipeShader* gs, con
     const uint32_t inv = gi.invocations ? gi.invocations : 1u;
     pm4_set_context_reg(emit, kCtxVgtGsInstanceCnt, 1u | (inv < 127u ? inv : 127u) << 2);
 }
+// Tessellation (radeonsi GFX6-8): the rings, the LS with its LDS allocation and the HS, VGT_LS_HS_CONFIG and
+// VGT_TF_PARAM of the TES; the stage enables follow the VS stage (or gs_program)
+template <typename Emit>
+void tess_program(GcnDev* d, const GcnPipeShader* ls, const GcnPipeShader* hs, const GcnTessIo& tes, const TessLayout& tl,
+                  const uint32_t* ls_ud, const uint32_t* hs_ud, Emit&& emit) {
+    if (d->tess_rings_dirty) {
+        emit(pm4_type3(kPm4EventWrite, 1u));
+        emit(kEventVsPartialFlush | 4u << 8);
+        emit(pm4_type3(kPm4EventWrite, 1u));
+        emit(kEventVgtFlush);
+        // OFFCHIP_BUFFERING: workgroups (GFX8: minus 1), OFFCHIP_GRANULARITY 8K dwords (Hawaii 4K); TF ring dwords
+        const uint32_t param = (d->hs_offchip_wg - (d->gen == GcnGen::kVi ? 1u : 0u)) | (gcn_hawaii(d) ? 1u << 9 : 0u);
+        const uint64_t tf = d->vram_mc_base + d->tess_off + d->tess_bytes;
+        if (d->gen == GcnGen::kSi) {
+            pm4_set_config_reg(emit, kCfgVgtTfRingSizeSi, d->tf_bytes / 4u);
+            pm4_set_config_reg(emit, kCfgVgtTfMemoryBaseSi, static_cast<uint32_t>(tf >> 8));
+            pm4_set_config_reg(emit, kCfgVgtHsOffchipParamSi, param);
+        } else {
+            pm4_set_uconfig_reg(emit, kUcVgtTfRingSize, d->tf_bytes / 4u);
+            pm4_set_uconfig_reg(emit, kUcVgtTfRingSize + 4u, param);
+            pm4_set_uconfig_reg(emit, kUcVgtTfRingSize + 8u, static_cast<uint32_t>(tf >> 8));
+        }
+        d->tess_rings_dirty = false;
+    }
+    // LS: VGPR_COMP_CNT 1 for RelAutoIndex, 2 with INSTANCE_ID; LDS_SIZE in 256 (GFX6) or 512 byte granules. CIK
+    // but Hawaii takes RSRC2_LS only when written twice with another LS register between (radeonsi)
+    const uint32_t gran = d->gen == GcnGen::kSi ? 256u : 512u;
+    const uint32_t rsrc2_ls = kGcnVsUserSgprs << 1 | (ls->uses_scratch ? 1u : 0u) | ((tl.lds + gran - 1u) / gran) << 7;
+    if (d->gen == GcnGen::kCik && !gcn_hawaii(d)) pm4_set_sh_reg(emit, kShSpiPgmRsrc2Ls, rsrc2_ls);
+    stage_program(d, kShSpiPgmLoLs, ls, (ls->uses_instance_id ? 2u : 1u) << 24, rsrc2_ls, emit);
+    pm4_set_sh_reg_seq(emit, kShSpiUserDataLs0, ls_ud, kGcnVsUserSgprs);
+    // HS: OC_LDS_EN, the layout user SGPRs
+    stage_program(d, kShSpiPgmLoHs, hs, 0u, kGcnHsUserSgprs << 1 | (hs->uses_scratch ? 1u : 0u) | 1u << 7, emit);
+    pm4_set_sh_reg_seq(emit, kShSpiUserDataHs0, hs_ud, kGcnHsUserSgprs);
+    if (d->gen != GcnGen::kSi) { // CU_EN, WAVE_LIMIT as the other stages
+        pm4_set_sh_reg(emit, kShSpiPgmRsrc3Ls, 0x003FFFFFu);
+        pm4_set_sh_reg(emit, kShSpiPgmRsrc3Hs, 0x3Fu);
+    }
+    // NUM_PATCHES, HS_NUM_INPUT_CP, HS_NUM_OUTPUT_CP; SET_CONTEXT_REG index 2 from CIK on (radeonsi)
+    const uint32_t cfg = tl.patches | tl.hs[5] << 8 | uint32_t{hs->hs_out_cp} << 14;
+    emit(pm4_type3(kPm4SetContextReg, 2u));
+    emit(((kCtxVgtLsHsConfig - kPm4ContextRegBase) >> 2) | (d->gen != GcnGen::kSi ? 2u << 28 : 0u));
+    emit(cfg);
+    // TYPE, PARTITIONING, TOPOLOGY (GL's counter-clockwise triangles are the VGT's clockwise ones, as v points down
+    // there), DISTRIBUTION_MODE on GFX8 parts of several SEs: DONUTS on Tonga, TRAPEZOIDS on Fiji and Polaris
+    const uint32_t type = tes.domain == S::Domain::kIsolines ? 0u : tes.domain == S::Domain::kTriangles ? 1u : 2u;
+    const uint32_t part = tes.spacing == S::Spacing::kFractionalOdd ? 2u : tes.spacing == S::Spacing::kFractionalEven ? 3u : 0u;
+    const uint32_t topo = tes.points ? 0u : tes.domain == S::Domain::kIsolines ? 1u : tes.ccw ? 2u : 3u;
+    uint32_t dist = 0u;
+    if (distributed_tess(d)) dist = dev_in(d, 0x6920u, 0x693Fu) ? 2u : 3u;
+    pm4_set_context_reg(emit, kCtxVgtTfParam, type | part << 2 | topo << 5 | dist << 17);
+    const uint32_t lv[2] = {0x42800000u, 0u}; // 64.0, 0.0
+    pm4_set_context_reg_seq(emit, kCtxVgtHosMaxTessLevel, lv, 2u);
+}
+
 template <typename Emit>
 void gs_reset(Emit&& emit) {
     pm4_set_context_reg(emit, kCtxVgtShaderStagesEn, 0u);
@@ -2235,10 +2611,18 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!d->ring_ready) return no(d, "no command ring");
     if (!st.vs || !st.fs) return no(d, "program pair");
     if (dr.count == 0u) return true;
+    if (aa_lines(st, dr)) {
+        P::State* as = aa_line_state(d, st, dr);
+        return as && pipe_draw_hook(self, *as, dr);
+    }
+    if (aa_points(st, dr)) {
+        P::State* as = aa_point_state(d, st);
+        return as && pipe_draw_hook(self, *as, dr);
+    }
     if (!fc_resolve_state(d, st) || !hz_resolve_state(d, st)) return false;
     const bool clean = gcn_track_clean(d); // resolves are untracked work
     const uint32_t idles = d->idles;
-    const bool has_zs = st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil || d->db_decompress);
+    const bool has_zs = st.zs.valid() && (st.ds.depth_test || st.ds.depth_write || st.ds.stencil || zs_bounds(st) || d->db_decompress);
     if (has_zs) hz_of(d, st.zs, true);
     if (d->vb_write_off + 65536u > d->vb_pool_bytes) gcn_wait_idle(self);
     const VbHold hold(d);
@@ -2264,9 +2648,10 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
 
     DrawShaders dsh;
     if (!draw_shaders(d, st, dr.prim, dsh)) return false;
-    GcnPipeShader *vx = dsh.vx, *gs = dsh.gs, *vs = dsh.vs;
+    GcnPipeShader *vx = dsh.vx, *gs = dsh.gs, *vs = dsh.vs, *ls = dsh.ls, *hs = dsh.hs;
+    const abi::PipePrim rprim = dsh.tes ? tes_prim(*dsh.tes->tio) : dr.prim;
     const ColorViews views(d, st);
-    GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st, dr.prim);
+    GcnPipeShader* fs = fs_for_targets(d, gcn_sh(st.fs), st, rprim);
     if (!fs) return false;
     ++d->draw_serial;
     describe_draw(d, st, dr, vs, fs);
@@ -2297,7 +2682,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                                 st.ib.index_bytes, isum, i0, ilast};
         gcn_trace_op(d, "draw", v, 14u, true);
     }
-    GcnPipeShader* const set[4] = {vx, gs, vs == vx ? nullptr : vs, fs};
+    GcnPipeShader* const set[6] = {vx, gs, vs == vx ? nullptr : vs, fs, ls, hs};
     uint32_t lane = 0u;
     for (const GcnPipeShader* sh : set)
         if (sh && sh->uses_scratch && sh->scratch_lane_bytes > lane) lane = sh->scratch_lane_bytes;
@@ -2307,12 +2692,23 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         gs_ring_bytes(d, gs, esgs_bytes, gsvs_bytes);
         if (!gs_rings(d, esgs_bytes, gsvs_bytes)) return no(d, "geometry rings", esgs_bytes + gsvs_bytes);
     }
-    if (!code_resident(d, set, 4u)) return no(d, "shader pool full");
+    TessLayout tl;
+    if (hs) {
+        if (!tess_layout(d, hs, st.patch_vertices, hs->uses_tess_primid || dsh.tes->uses_tess_primid, tl))
+            return no(d, "tessellation layout", st.patch_vertices);
+        if (!tess_rings(d)) return no(d, "tessellation rings");
+    }
+    // the shader reading the attributes and the stage 0 tables: the LS with tessellation
+    GcnPipeShader* const vfirst = ls ? ls : vx;
+    if (!code_resident(d, set, 6u)) return no(d, "shader pool full");
 
     // Flush CB+DB only when switching render targets or sampling a previously rendered target (RTT)
-    uint64_t cur_cb[kPipeMaxTargets];
-    for (uint32_t i = 0u; i < kPipeMaxTargets; ++i) cur_cb[i] = i < st.ncolor && st.color[i].valid() ? st.color[i].mem.vram : ~0ULL;
-    const uint64_t cur_zs = st.zs.valid() ? st.zs.mem.vram : ~0ULL;
+    uint64_t cur_cb[kPipeMaxTargets], cur_cb_bytes[kPipeMaxTargets];
+    for (uint32_t i = 0u; i < kPipeMaxTargets; ++i) {
+        const bool on = i < st.ncolor && st.color[i].valid();
+        cur_cb[i] = on ? st.color[i].mem.vram : ~0ULL, cur_cb_bytes[i] = on ? st.color[i].mem.size : 0u;
+    }
+    const uint64_t cur_zs = st.zs.valid() ? st.zs.mem.vram : ~0ULL, cur_zs_bytes = st.zs.valid() ? st.zs.mem.size : 0u;
     bool need_rt_flush = false;
     if (d->pipe_cb_dirty) {
         if (__builtin_memcmp(cur_cb, d->last_pipe_cb_vram, sizeof(cur_cb)) || cur_zs != d->last_pipe_zs_vram) {
@@ -2322,18 +2718,20 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                 for (uint32_t u = 0u; u < kPipeMaxUnits; ++u) {
                     if (!((mask >> u) & 1u)) continue;
                     const P::TexBinding& tb = st.tex[stg][u];
-                    // the target may be a level or layer inside the texture
-                    const uint64_t b = tb.tex.mem.vram;
-                    auto in = [&](uint64_t v) { return v == b || (v > b && v - b < tb.tex.mem.size); };
-                    bool own = in(d->last_pipe_zs_vram);
-                    for (const uint64_t cb : d->last_pipe_cb_vram) own = own || in(cb);
+                    // the target may be a level or layer inside the texture, the texture a view inside the target
+                    const uint64_t b = tb.tex.mem.vram, e = b + (tb.tex.mem.size ? tb.tex.mem.size : 1u);
+                    auto in = [&](uint64_t v, uint64_t n) { return v != ~0ULL && v < e && b < v + (n ? n : 1u); };
+                    bool own = in(d->last_pipe_zs_vram, d->last_pipe_zs_bytes);
+                    for (uint32_t i = 0u; i < kPipeMaxTargets; ++i) own = own || in(d->last_pipe_cb_vram[i], d->last_pipe_cb_bytes[i]);
                     if (tb.bound() && own) {
                         need_rt_flush = true;
                         return;
                     }
                 }
             };
-            check_rtt(0u, vx->tex_mask);
+            check_rtt(0u, vfirst->tex_mask);
+            if (!need_rt_flush && hs) check_rtt(P::kStageTcs, hs->tex_mask);
+            if (!need_rt_flush && hs) check_rtt(P::kStageTes, vx->tex_mask);
             if (!need_rt_flush) check_rtt(1u, fs->tex_mask);
             if (!need_rt_flush && gs) check_rtt(P::kStageGs, gs->tex_mask);
         }
@@ -2348,7 +2746,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     bool loc_bound[16]{};
     for (uint32_t i = 0u; i < st.nattrib; ++i) {
         const P::Attrib& a = st.attrib[i];
-        if (a.location >= 16u || !((vx->attrib_mask >> a.location) & 1u)) continue;
+        if (a.location >= 16u || !((vfirst->attrib_mask >> a.location) & 1u)) continue;
         const P::VertexBuffer& vb = st.vb[a.slot];
         const VtxFmtDesc vf = map_vtx_fmt(a.fmt);
         if (!vf.valid || vb.mem.size <= a.offset) continue;
@@ -2369,7 +2767,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         loc_bound[a.location] = true;
     }
     for (uint32_t loc = 0u; loc < 16u; ++loc) {
-        if (!((vx->attrib_mask >> loc) & 1u) || loc_bound[loc]) continue;
+        if (!((vfirst->attrib_mask >> loc) & 1u) || loc_bound[loc]) continue;
         volatile uint32_t* cmem = nullptr;
         const uint64_t cmc = gcn_alloc_vb(d, 16u, &cmem);
         for (uint32_t k = 0u; k < 4u; ++k) cmem[k] = abi::cpu_to_le32(st.attrib_value[loc][k]);
@@ -2378,11 +2776,25 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     }
     // Geometry: the ES stores to the ESGS ring through its table, the copy shader has a table of its own with the
     // GSVS ring and the stream buffers; the GS table holds the ESGS ring it reads and the GSVS ring it writes
-    volatile uint32_t* cvtab = vtab;
-    uint64_t cvtab_mc = vtab_mc, gstab_mc = 0u;
+    // Tessellation: the TES (ES or VS) has a table of its own with the offchip ring, the HS one with the offchip
+    // and TF rings
+    volatile uint32_t* etab = vtab;
+    uint64_t etab_mc = vtab_mc, ttab_mc = 0u;
+    if (hs) {
+        etab_mc = gcn_alloc_vb(d, kGcnVtxTabBytes, &etab);
+        for (uint32_t i = 0u; i < kGcnVtxTabBytes / 4u; ++i) etab[i] = 0u;
+        const uint64_t tmc = d->vram_mc_base + d->tess_off;
+        write_ring_vsharp(etab + kGcnVtxTessOff / 4u, tmc, 0u, d->tess_bytes, false, 0u, d->gen);
+        volatile uint32_t* ttab = nullptr;
+        ttab_mc = gcn_alloc_vb(d, kGcnTessTabBytes, &ttab);
+        write_ring_vsharp(ttab, tmc, 0u, d->tess_bytes, false, 0u, d->gen);
+        write_ring_vsharp(ttab + 4u, tmc + d->tess_bytes, 0u, d->tf_bytes, false, 0u, d->gen);
+    }
+    volatile uint32_t* cvtab = etab;
+    uint64_t cvtab_mc = etab_mc, gstab_mc = 0u;
     if (gs) {
         const uint64_t esgs_mc = d->vram_mc_base + d->esgs_off, gsvs_mc = d->vram_mc_base + d->gsvs_off;
-        write_ring_vsharp(vtab + kGcnVtxRingOff / 4u, esgs_mc, 0u, d->esgs_bytes, true, 3u, d->gen);
+        write_ring_vsharp(etab + kGcnVtxRingOff / 4u, esgs_mc, 0u, d->esgs_bytes, true, 3u, d->gen);
         cvtab_mc = gcn_alloc_vb(d, kGcnVtxTabBytes, &cvtab);
         for (uint32_t i = 0u; i < kGcnVtxTabBytes / 4u; ++i) cvtab[i] = 0u;
         write_ring_vsharp(cvtab + kGcnVtxRingOff / 4u, gsvs_mc, 0u, d->gsvs_bytes, false, 0u, d->gen);
@@ -2393,6 +2805,13 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         for (uint32_t s = 0u; s < gs->gs_streams; ++s) // the streams' regions of a wave one after another
             write_ring_vsharp(gstab + 4u + s * 4u, gsvs_mc + uint64_t{s} * stride * 64u, stride, 64u, true, 1u, d->gen);
     }
+    if (vs->edge_flag) { // a byte per vertex as R8 UINT; vertices past the buffer read 0 (no edge)
+        const uint8_t swz[4] = {4u, 0u, 0u, 0u};
+        const uint32_t stride = st.edge.stride ? st.edge.stride : 1u;
+        const uint64_t n = st.edge.mem.size / stride;
+        write_vsharp(vtab + kGcnVtxEdgeOff / 4u, d->vram_mc_base + st.edge.mem.vram, stride,
+                     static_cast<uint32_t>(n > 0xFFFFFFFFu ? 0xFFFFFFFFu : n), kGcnBufFmt8, kGcnBufNumUint, swz);
+    }
     for (uint32_t b = 0u; b < st.so.nbuf; ++b) { // raw V#s of the stream buffers, stores bounded by their size
         const uint8_t swz[4] = {4u, 5u, 6u, 7u};
         const P::StreamBuffer& sb = st.so.buf[b];
@@ -2401,13 +2820,24 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     }
 
     // 2. and 3. Constant buffer and texture tables of the stages
-    const uint64_t vs_cb_mc = build_cbuf_table(d, st, 0u, vx->cbuf_mask);
+    const uint64_t vs_cb_mc = build_cbuf_table(d, st, 0u, vfirst->cbuf_mask);
     const uint64_t fs_cb_mc = build_cbuf_table(d, st, 1u, fs->cbuf_mask);
-    uint64_t img_mc[3] = {};
-    if (!build_img_table(d, st.gfx_img[0], vx, img_mc[0]) || !build_img_table(d, st.gfx_img[1], fs, img_mc[1]) ||
-        !build_img_table(d, st.gfx_img[P::kStageGs], gs, img_mc[2]))
+    uint64_t img_mc[5] = {};
+    if (!build_img_table(d, st.gfx_img[0], vfirst, img_mc[0]) || !build_img_table(d, st.gfx_img[1], fs, img_mc[1]) ||
+        !build_img_table(d, st.gfx_img[P::kStageGs], gs, img_mc[2]) ||
+        !build_img_table(d, st.gfx_img[P::kStageTcs], hs, img_mc[3]) ||
+        !build_img_table(d, st.gfx_img[P::kStageTes], hs ? vx : nullptr, img_mc[4]))
         return false;
-    const uint64_t vs_tex_mc = build_tex_table(d, st, 0u, vx->tex_mask, vx->uses_scratch, false, vx->sbuf_mask, img_mc[0]);
+    const uint64_t vs_tex_mc =
+        build_tex_table(d, st, 0u, vfirst->tex_mask, vfirst->uses_scratch, false, vfirst->sbuf_mask, img_mc[0]);
+    // the stage tables of the HS and the TES
+    uint64_t tcb[2] = {}, ttex[2] = {};
+    for (uint32_t k = 0u; hs && k < 2u; ++k) {
+        const GcnPipeShader* sh = k ? vx : hs;
+        const uint32_t stage = k ? P::kStageTes : P::kStageTcs;
+        tcb[k] = build_cbuf_table(d, st, stage, sh->cbuf_mask);
+        ttex[k] = build_tex_table(d, st, stage, sh->tex_mask, sh->uses_scratch, false, sh->sbuf_mask, img_mc[3u + k]);
+    }
     const uint64_t gs_cb_mc = gs ? build_cbuf_table(d, st, P::kStageGs, gs->cbuf_mask) : 0u;
     const uint64_t gs_tex_mc =
         gs ? build_tex_table(d, st, P::kStageGs, gs->tex_mask, gs->uses_scratch, false, gs->sbuf_mask, img_mc[2]) : 0u;
@@ -2418,7 +2848,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     for (uint32_t b = 0u; b < st.so.nbuf; ++b)
         if (!so_position(d, st.so.buf[b].mem.vram, st.so.buf[b].mem.vram + st.so.buf[b].mem.size, st.so.append, so_pos[b]))
             return false;
-    if (!gcn_ring_wait_space(d, 477u + (st.so.nbuf || st.count_prims ? kSoDwords : 0u) + (gs ? kGsDwords : 0u)))
+    if (!gcn_ring_wait_space(d, 477u + (st.so.nbuf || st.count_prims ? kSoDwords : 0u) + (gs ? kGsDwords : 0u) +
+                                    (hs ? kTessDwords : 0u)))
         return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
 
@@ -2625,6 +3056,11 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         }
         if (st.ds.depth_test)  db_ctl |= (1u << 1) | ((map_cmp(st.ds.depth_func) & 7u) << 4);
         if (st.ds.depth_write) db_ctl |= (1u << 2);
+        if (zs_bounds(st)) { // DEPTH_BOUNDS_ENABLE: the stored depth within DB_DEPTH_BOUNDS_MIN / MAX
+            db_ctl |= 1u << 3;
+            const uint32_t zb[2] = {f32_bits(st.ds.zmin), f32_bits(st.ds.zmax)};
+            pm4_set_context_reg_seq(emit, 0x28020u, zb, 2u);
+        }
         pm4_set_context_reg(emit, kCtxDbDepthControl, db_ctl);
 
         const uint32_t st_ops = (map_stencil_op(st.ds.front.fail) << 0) |
@@ -2669,21 +3105,22 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     // 6. Viewport, Clip Space, Scissor, Rasterizer/Culling
     const bool half_z = (st.rs.flags & abi::kPipeRsClipHalfZ) != 0u;
     const bool depth_clamp = (st.rs.flags & abi::kPipeRsDepthClamp) != 0u;
-    const float xs = st.vp.w * 0.5f;
-    const float xo = st.vp.x + st.vp.w * 0.5f;
-    const float ys = st.vp.h * 0.5f;
-    const float yo = st.vp.y + st.vp.h * 0.5f;
-    const float zs = half_z ? (st.vp.zfar - st.vp.znear) : ((st.vp.zfar - st.vp.znear) * 0.5f);
-    const float zo = half_z ? st.vp.znear : ((st.vp.zfar + st.vp.znear) * 0.5f);
-    const uint32_t vport[6] = {
-        f32_bits(xs), f32_bits(xo), f32_bits(ys), f32_bits(yo), f32_bits(zs), f32_bits(zo),
-    };
-    pm4_set_context_reg_seq(emit, kCtxPaClVportXscale0, vport, 6u);
+    // the viewport indices the shader selects from (USE_VTX_VIEWPORT_INDX), each with its transform and depth range;
     // the DB clamps depth to the depth range only when clamping, otherwise to [0, 1] (radv RADV_DEPTH_CLAMP_MODE_ZERO_TO_ONE)
-    const float zmin = !depth_clamp ? 0.0f : (st.vp.znear < st.vp.zfar) ? st.vp.znear : st.vp.zfar;
-    const float zmax = !depth_clamp ? 1.0f : (st.vp.znear > st.vp.zfar) ? st.vp.znear : st.vp.zfar;
-    pm4_set_context_reg(emit, kCtxPaScVportZmin0, f32_bits(zmin));
-    pm4_set_context_reg(emit, kCtxPaScVportZmax0, f32_bits(zmax));
+    const uint32_t vp_n = vs->writes_viewport ? (st.views ? (st.views < abi::kPipeMaxViewports ? st.views : abi::kPipeMaxViewports) : 1u) : 1u;
+    for (uint32_t v = 0u; v < vp_n; ++v) {
+        const P::Viewport& vp = P::view(st, v).vp;
+        const float zs = half_z ? (vp.zfar - vp.znear) : ((vp.zfar - vp.znear) * 0.5f);
+        const float zo = half_z ? vp.znear : ((vp.zfar + vp.znear) * 0.5f);
+        const uint32_t vport[6] = {
+            f32_bits(vp.w * 0.5f), f32_bits(vp.x + vp.w * 0.5f), f32_bits(vp.h * 0.5f), f32_bits(vp.y + vp.h * 0.5f),
+            f32_bits(zs), f32_bits(zo),
+        };
+        pm4_set_context_reg_seq(emit, kCtxPaClVportXscale0 + v * 0x18u, vport, 6u);
+        const uint32_t zr[2] = {f32_bits(!depth_clamp ? 0.0f : vp.znear < vp.zfar ? vp.znear : vp.zfar),
+                                f32_bits(!depth_clamp ? 1.0f : vp.znear > vp.zfar ? vp.znear : vp.zfar)};
+        pm4_set_context_reg_seq(emit, kCtxPaScVportZmin0 + v * 8u, zr, 2u);
+    }
     pm4_set_context_reg(emit, kCtxPaClVteCntl, 0x0000043Fu); // enable X/Y/Z viewport scale+offset, divide by W, VTX_W0_FMT=1 (1/W)
     uint32_t clip_cntl = (half_z ? (1u << 19) : 0u) |
                          (depth_clamp ? ((1u << 26) | (1u << 27)) : 0u) |
@@ -2728,9 +3165,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     pm4_set_context_reg(emit, kCtxPaSuPointMinmax, vtx_psize ? half_12p4(1.0f) | half_12p4(kGcnMaxPointSize) << 16
                                                              : psize | psize << 16);
     pm4_set_context_reg(emit, kCtxPaSuLineCntl, half_12p4(st.rs.line_width));
-    const bool stipple = (st.rs.flags & abi::kPipeRsLineStipple) && line_raster(st, dr.prim);
+    const bool stipple = (st.rs.flags & abi::kPipeRsLineStipple) && line_raster(st, rprim);
     if (stipple) {
-        const bool per_line = dr.prim == abi::PipePrim::kLines || dr.prim == abi::PipePrim::kLinesAdj;
+        const bool per_line = rprim == abi::PipePrim::kLines || rprim == abi::PipePrim::kLinesAdj;
         pm4_set_context_reg(emit, kCtxPaScLineStipple, st.rs.line_pattern | ((st.rs.line_factor - 1u) & 0xFFu) << 16 |
                                                            (per_line ? 1u : 2u) << 29); // AUTO_RESET_CNTL
     }
@@ -2740,8 +3177,20 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
               fs->raster & kGcnFsPerSample, dst_linear);
     // the stipple needs SWITCH_ON_EOP (and WD_SWITCH_ON_EOP from CIK)
     // PARTIAL_VS_WAVE_ON with a GS on GFX8, which radeonsi needs on Tonga, Fiji and Polaris against a hang
-    const uint32_t ia_multi = 0x7Fu | (stipple ? (1u << 17) | (d->gen != GcnGen::kSi ? 1u << 20 : 0u) : 0u) |
-                              (gs && d->gen == GcnGen::kVi ? 1u << 16 : 0u);
+    uint32_t ia_multi = (hs ? tl.patches - 1u : 0x7Fu) | (stipple ? (1u << 17) | (d->gen != GcnGen::kSi ? 1u << 20 : 0u) : 0u) |
+                        (gs && d->gen == GcnGen::kVi ? 1u << 16 : 0u);
+    // tessellation (radeonsi si_get_init_multi_vgt_param): a primitive group per HS workgroup; SWITCH_ON_EOI with
+    // PARTIAL_ES_WAVE_ON for patch ids, PARTIAL_VS_WAVE_ON against the Tahiti, Pitcairn and Bonaire GS hang, for
+    // distributed patches, and with SWITCH_ON_EOI on Hawaii, GFX8 with a GS and instanced Bonaire draws
+    if (hs) {
+        const bool eoi = hs->uses_tess_primid || dsh.tes->uses_tess_primid;
+        const bool old2se = dev_in(d, 0x6780u, 0x679Fu) || dev_in(d, 0x6800u, 0x681Fu) || dev_in(d, 0x6640u, 0x665Fu);
+        if (eoi) ia_multi |= 1u << 19 | 1u << 18;
+        if (gs && old2se) ia_multi |= 1u << 16;
+        if (distributed_tess(d)) ia_multi |= gs ? 1u << 18 : 1u << 16;
+        if (eoi && (gcn_hawaii(d) || (d->gen == GcnGen::kVi && gs))) ia_multi |= 1u << 16;
+        if (eoi && dev_in(d, 0x6640u, 0x665Fu) && dr.instances > 1u) ia_multi |= 1u << 16;
+    }
     if (d->gen == GcnGen::kCik) pm4_set_uconfig_reg(emit, kUcIaMultiVgtParam, ia_multi);
     else pm4_set_context_reg(emit, kCtxIaMultiVgtParam, ia_multi);
     // FLAT_SHADE inputs take the provoking vertex; point sprites replace PT_SPRITE_TEX inputs by (s, t, 0, 1)
@@ -2750,27 +3199,32 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                             1u << 11 | ((st.rs.flags & abi::kPipeRsPointSpriteLowerLeft) ? 1u << 14 : 0u));
 
     if (fb_w == 0u) fb_w = fb_h = kGcnMaxRtDim; // no target: the viewport and the scissor alone limit the draw
-    uint32_t sc_x0 = 0u, sc_y0 = 0u, sc_x1 = fb_w, sc_y1 = fb_h;
-    if (st.scissor_en) {
-        sc_x0 = st.scissor.x;
-        sc_y0 = st.scissor.y;
-        sc_x1 = st.scissor.x + st.scissor.w;
-        sc_y1 = st.scissor.y + st.scissor.h;
-        if (sc_x0 > fb_w) sc_x0 = fb_w;
-        if (sc_y0 > fb_h) sc_y0 = fb_h;
-        if (sc_x1 > fb_w) sc_x1 = fb_w;
-        if (sc_y1 > fb_h) sc_y1 = fb_h;
-    }
-    const uint32_t sc_tl = (sc_x0 & 0x7FFFu) | ((sc_y0 & 0x7FFFu) << 16);
-    const uint32_t sc_br = (sc_x1 & 0x7FFFu) | ((sc_y1 & 0x7FFFu) << 16);
+    // the scissor of viewport index v within the targets; with several indices only the viewport scissors cut
+    auto scissor = [&](uint32_t v, uint32_t& tl, uint32_t& br) {
+        const P::View vw = P::view(st, v);
+        uint32_t x0 = 0u, y0 = 0u, x1 = fb_w, y1 = fb_h;
+        if (vw.scissor_en) {
+            x0 = vw.scissor.x < fb_w ? vw.scissor.x : fb_w, y0 = vw.scissor.y < fb_h ? vw.scissor.y : fb_h;
+            const uint64_t ex = uint64_t{vw.scissor.x} + vw.scissor.w, ey = uint64_t{vw.scissor.y} + vw.scissor.h;
+            x1 = ex < fb_w ? static_cast<uint32_t>(ex) : fb_w, y1 = ey < fb_h ? static_cast<uint32_t>(ey) : fb_h;
+        }
+        tl = (x0 & 0x7FFFu) | ((y0 & 0x7FFFu) << 16), br = (x1 & 0x7FFFu) | ((y1 & 0x7FFFu) << 16);
+    };
+    uint32_t sc_tl = 0u, sc_br = 0u;
+    if (vp_n > 1u) sc_br = (fb_w & 0x7FFFu) | ((fb_h & 0x7FFFu) << 16);
+    else scissor(0u, sc_tl, sc_br);
     pm4_set_context_reg(emit, kCtxPaScScreenScissorTl, sc_tl);
     pm4_set_context_reg(emit, kCtxPaScScreenScissorBr, sc_br);
     pm4_set_context_reg(emit, kCtxPaScWindowScissorTl, sc_tl | (1u << 31));
     pm4_set_context_reg(emit, kCtxPaScWindowScissorBr, sc_br);
     pm4_set_context_reg(emit, kCtxPaScGenericScissorTl, sc_tl | (1u << 31));
     pm4_set_context_reg(emit, kCtxPaScGenericScissorBr, sc_br);
-    pm4_set_context_reg(emit, kCtxPaScVportScissor0Tl, sc_tl | (1u << 31));
-    pm4_set_context_reg(emit, kCtxPaScVportScissor0Br, sc_br);
+    for (uint32_t v = 0u; v < vp_n; ++v) {
+        uint32_t tl = 0u, br = 0u;
+        scissor(v, tl, br);
+        pm4_set_context_reg(emit, kCtxPaScVportScissor0Tl + v * 8u, tl | (1u << 31));
+        pm4_set_context_reg(emit, kCtxPaScVportScissor0Br + v * 8u, br);
+    }
 
     // 7. SPI Varying Routing (VS exports -> FS inputs)
     const uint32_t vs_ec = (vs->num_params > 0u) ? (vs->num_params - 1u) : 0u;
@@ -2782,10 +3236,12 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     // USE_VTX_POINT_SIZE, USE_VTX_RENDER_TARGET_INDX on layered targets, VS_OUT_MISC_VEC_ENA and _SIDE_BUS_ENA,
     // VS_OUT_CCDIST0/1_VEC_ENA, CLIP_DIST_ENA of the enabled clip distances and CULL_DIST_ENA of the written cull
     // distances (radeonsi si_get_vs_out_cntl)
-    const bool misc = vs->writes_point_size || vs->writes_layer;
+    const bool misc = vs->writes_point_size || vs->writes_layer || vs->writes_viewport || vs->edge_flag;
     const uint32_t dists = vs->clip_dist_mask | vs->cull_dist_mask;
     const uint32_t vs_out_cntl = (st.rs.clip_mask & 0xFFu) | uint32_t{vs->cull_dist_mask} << 8 | (vtx_psize ? 1u << 16 : 0u) |
+                                 (vs->edge_flag ? 1u << 17 : 0u) | // USE_VTX_EDGE_FLAG
                                  (vs->writes_layer && layered_targets(st) ? 1u << 18 : 0u) |
+                                 (vs->writes_viewport ? 1u << 19 : 0u) | // USE_VTX_VIEWPORT_INDX
                                  (misc ? 1u << 21 | 1u << 24 : 0u) | ((dists & 0x0Fu) ? 1u << 22 : 0u) |
                                  ((dists & 0xF0u) ? 1u << 23 : 0u);
     pm4_set_context_reg(emit, kCtxPaClVsOutCntl, vs_out_cntl);
@@ -2814,6 +3270,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     }
 
     // 8. Bind VS & PS Shaders + User Data SGPRs
+    const bool tes_vs = hs && !gs, vs_vgt_primid = vs->vs_primid && vs->stage == S::Stage::kVertex;
     if (lane) pm4_set_context_reg(emit, kCtxSpiTmpringSize, d->scratch_waves | (d->scratch_wave_bytes >> 10) << 12);
     const uint64_t vs_mc = (d->vram_mc_base + vs->code_off) >> 8;
     // si_shader_encode_vgprs / _sgprs: allocated registers in granules of 4 VGPRs and 8 SGPRs, minus one
@@ -2823,10 +3280,12 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         static_cast<uint32_t>(vs_mc & 0xFFFFFFFFu),
         static_cast<uint32_t>(vs_mc >> 32),
         (vs_vgpr_blk & 0x3Fu) | ((vs_sgpr_blk & 0xFu) << 6) | (0xC0u << 12) | (1u << 21) /*DX10_CLAMP*/ |
-            (vs->uses_instance_id ? 3u << 24 : vs->vs_primid ? 2u << 24 : 0u), // VGPR_COMP_CNT: INSTANCE_ID in v3, VSPrimID v2
-        // USER_SGPR (vtab, vs_cb, vs_tex, base_instance), SCRATCH_EN, SO_BASEn_EN and SO_EN: streamout config,
-        // write index and buffer offsets follow the user SGPRs, then the scratch wave offset
-        (kGcnVsUserSgprs << 1) | (vs->uses_scratch ? 1u : 0u) |
+            // VGPR_COMP_CNT: INSTANCE_ID in v3, VSPrimID v2; the TES: u, v, rel patch, the patch id in v3
+            (tes_vs ? (vs->tes_primid ? 3u : 2u) << 24 : vs->uses_instance_id ? 3u << 24 : vs_vgt_primid ? 2u << 24 : 0u),
+        // USER_SGPR (vtab, vs_cb, vs_tex, base_instance; the TES layout), SCRATCH_EN, SO_BASEn_EN and SO_EN: streamout
+        // config, write index and buffer offsets follow the user SGPRs, the TES's offchip offset (OC_LDS_EN), then
+        // the scratch wave offset
+        ((tes_vs ? kGcnTesUserSgprs : kGcnVsUserSgprs) << 1) | (vs->uses_scratch ? 1u : 0u) | (tes_vs ? 1u << 7 : 0u) |
             (vs->so_nbuf ? ((1u << vs->so_nbuf) - 1u) << 8 | 1u << 12 : 0u),
     };
     pm4_set_sh_reg_seq(emit, kShSpiPgmLoVs, vs_pgm, 4u);
@@ -2839,15 +3298,28 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
         static_cast<uint32_t>(vs_tex_mc >> 32),
         dr.base_instance,
     };
+    // the TES: its table, constants and textures, then the attribute stride, patch base, patch stride, output vertices;
+    // the HS: the tess table, constants, textures and its layout
+    auto lo = [](uint64_t a) { return static_cast<uint32_t>(a); };
+    auto hi = [](uint64_t a) { return static_cast<uint32_t>(a >> 32); };
+    const uint32_t tes_ud[kGcnTesUserSgprs] = {lo(etab_mc), hi(etab_mc), lo(tcb[1]), hi(tcb[1]), lo(ttex[1]), hi(ttex[1]),
+                                               tl.tes[0], tl.tes[1], tl.tes[2], tl.tes[3]};
+    const uint32_t hs_ud[kGcnHsUserSgprs] = {lo(ttab_mc), hi(ttab_mc), lo(tcb[0]), hi(tcb[0]), lo(ttex[0]), hi(ttex[0]),
+                                             tl.hs[0], tl.hs[1], tl.hs[2], tl.hs[3], tl.hs[4], tl.hs[5]};
+    if (hs) tess_program(d, ls, hs, *dsh.tes->tio, tl, vx_ud, hs_ud, emit);
     if (gs) { // the copy shader takes its table only
         const uint32_t cp_ud[7] = {static_cast<uint32_t>(cvtab_mc), static_cast<uint32_t>(cvtab_mc >> 32), 0u, 0u, 0u, 0u, 0u};
         pm4_set_sh_reg_seq(emit, kShSpiUserDataVs0, cp_ud, 7u);
-        gs_program(d, vx, gs, vx_ud, gstab_mc, gs_cb_mc, gs_tex_mc, emit);
+        gs_program(d, vx, gs, hs ? tes_ud : vx_ud, gstab_mc, gs_cb_mc, gs_tex_mc, emit, hs != nullptr);
+    } else if (hs) { // LS_EN, HS_EN, VS_EN DS, DYNAMIC_HS
+        pm4_set_sh_reg_seq(emit, kShSpiUserDataVs0, tes_ud, kGcnTesUserSgprs);
+        pm4_set_context_reg(emit, kCtxVgtShaderStagesEn, 1u | 1u << 2 | 1u << 6 | 1u << 8);
+        pm4_set_context_reg(emit, kCtxVgtGsMode, 0u);
     } else {
         pm4_set_sh_reg_seq(emit, kShSpiUserDataVs0, vx_ud, 7u);
-        pm4_set_context_reg(emit, kCtxVgtGsMode, vs->vs_primid ? 1u : 0u); // VSPrimID needs GS SCENARIO_A
+        pm4_set_context_reg(emit, kCtxVgtGsMode, vs_vgt_primid ? 1u : 0u); // VSPrimID needs GS SCENARIO_A
     }
-    pm4_set_context_reg(emit, kCtxVgtPrimitiveIdEn, vs->vs_primid ? 1u : 0u);
+    pm4_set_context_reg(emit, kCtxVgtPrimitiveIdEn, vs_vgt_primid ? 1u : 0u);
 
     const uint64_t ps_mc = (d->vram_mc_base + fs->code_off) >> 8;
     const uint32_t ps_vgpr_blk = (fs->num_vgprs > 0u) ? ((fs->num_vgprs - 1u) >> 2) : 0u;
@@ -2909,7 +3381,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     }
 
     if (st.so.nbuf) so_end(d, st, so_pos, emit);
-    if (gs) gs_reset(emit); // later draws, blits and the 2D path run VS and PS only
+    if (gs || hs) gs_reset(emit); // later draws, blits and the 2D path run VS and PS only
     else if (st.count_prims) pm4_set_context_reg(emit, kCtxVgtStrmoutConfig, 0u);
     if (st.gfx_stores) { // later commands see the stores: the shaders done, L1 (and L2 write-back) as after dispatches
         emit(pm4_type3(kPm4EventWrite, 1u)), emit((4u << 8) | 0x0Fu); // VS_PARTIAL_FLUSH
@@ -2924,7 +3396,8 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     d->pipe_active = true;
     d->pipe_cb_dirty = true;
     __builtin_memcpy(d->last_pipe_cb_vram, cur_cb, sizeof(cur_cb));
-    d->last_pipe_zs_vram = cur_zs;
+    __builtin_memcpy(d->last_pipe_cb_bytes, cur_cb_bytes, sizeof(cur_cb_bytes));
+    d->last_pipe_zs_vram = cur_zs, d->last_pipe_zs_bytes = cur_zs_bytes;
     gcn_invalidate_cache(d);
     if (d->dbg_sync) gcn_wait_idle(self);
     return true;
@@ -3629,7 +4102,9 @@ const char* blit_draw_refusal(const P::Surface& ds, const P::Surface& ss, uint32
     // integer texels pass through as raw words: both sides integer or neither
     if (!depth && P::fmt_is_integer(ss.fmt) != P::fmt_is_integer(ds.fmt))
         return val = pipe_ev(ss.fmt), "blit between integer and other formats";
-    if (ds.mem.vram & 255u) return "blit destination alignment";
+    // linear colour destinations off the CB's 256-byte base alignment take the staged draw (CP DMA rows of dwords)
+    if ((ds.mem.vram & 255u) && (depth || !ds.pitch || col_layout(ds) || ((ds.mem.vram | ds.pitch) & 3u)))
+        return "blit destination alignment";
     if (depth && (ss.mem.vram & 255u)) return "blit source alignment";
     return nullptr;
 }
@@ -3690,7 +4165,8 @@ bool blit_draw_staged(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const 
 bool blit_draw_tc(GcnDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const float tc_px[4],
                   abi::PipeFilter filter, bool scaled) {
     const bool depth = is_draw_depth(ds.fmt);
-    if (!depth && !cb_linear_pitch_ok(ds)) return blit_draw_staged(d, ds, dr, ss, tc_px, filter, scaled);
+    if (!depth && (!cb_linear_pitch_ok(ds) || (ds.mem.vram & 255u)))
+        return blit_draw_staged(d, ds, dr, ss, tc_px, filter, scaled);
     if (col_layout(ss) && !ss.level && !fc_eliminate(d, ss.mem.vram)) return false;
     if (!ss.level && !hz_decompress(d, ss.mem.vram)) return false;
     P::State* st = meta_state(d);
@@ -3883,7 +4359,7 @@ bool zs_write(GcnDev* d, const P::Surface& ds, uint32_t x, uint32_t y, uint32_t 
     uint32_t val = FbDev::kPipeNoReasonVal;
     if (const char* why = zs_refusal(nullptr, ds, l, val)) return no(d, why, val);
     if (uint64_t{x} + w > ds.width || uint64_t{y} + h > ds.height) return no(d, "depth write region");
-    const uint32_t bpp = P::fmt_info(ds.fmt).bytes, pitch = (w * bpp + 255u) & ~255u;
+    const uint32_t bpp = P::fmt_info(ds.fmt).bytes, pitch = lin_pitch_bytes(w * bpp, bpp);
     const uint32_t band = zs_band_rows(d, pitch, h);
     if (!band) return no(d, "depth write width", w);
     gcn_pipe_flush_rt(d);
@@ -4502,7 +4978,8 @@ const char* img_entry(const GcnDev* d, const P::Image& im, GcnImgEntry& e, uint3
     const uint32_t type = t.target == abi::PipeTexTarget::kBuffer ? 0u : is3d || cube ? kGcnImgType2DArray : img_type(t);
     GcnTexLevel cl;
     const bool chain = t.driver_layout && col_chain_level(d, t, l, 0u, cl);
-    const bool lin = !t.driver_layout && !((va | pitch) & 255u) && (n <= 1u || slice == pitch * h) && pitch / bpp <= 0x4000u;
+    const bool lin = !t.driver_layout && !(va & 255u) && !(pitch % bpp) && !(pitch / bpp % lin_pitch_align(bpp)) &&
+                     (n <= 1u || slice == pitch * h) && pitch / bpp <= 0x4000u;
     if (tf.valid && !tf.internal && (type == kGcnImgType1D || type == kGcnImgType2D || type == kGcnImgType1DArray ||
                                      type == kGcnImgType2DArray) && (chain || lin)) {
         const uint32_t first = chain && !is3d ? t.first_layer : 0u;
@@ -4523,7 +5000,8 @@ const char* img_entry(const GcnDev* d, const P::Image& im, GcnImgEntry& e, uint3
     uint32_t sh = 0u;
     while ((1u << sh) < bpp) ++sh;
     e.shift = abi::cpu_to_le32(sh);
-    e.atomics = abi::cpu_to_le32(t.fmt == P::PipeFmt::kR32Uint || t.fmt == P::PipeFmt::kR32Sint ? 1u : 0u);
+    const bool i32 = t.fmt == P::PipeFmt::kR32Uint || t.fmt == P::PipeFmt::kR32Sint;
+    e.atomics = abi::cpu_to_le32(i32 ? 1u : t.fmt == P::PipeFmt::kR32Float ? 2u : 0u);
     return nullptr;
 }
 
@@ -4666,7 +5144,7 @@ bool col_upload(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer, 
     const uint32_t ex = x / blk, ey = y / blk, ew = (w + blk - 1u) / blk, eh = (h + blk - 1u) / blk;
     const uint32_t lew = (lw + blk - 1u) / blk, leh = (lh + blk - 1u) / blk;
     const bool dma = cl.tile_index == kGcnTileLinearAligned && ex == 0u && ew == lew;
-    const uint32_t row = ew * bpe, pitch = dma ? cl.pitch_px * bpe : (row + 255u) & ~255u;
+    const uint32_t row = ew * bpe, pitch = dma ? cl.pitch_px * bpe : lin_pitch_bytes(row, bpe);
     const uint32_t band = zs_band_rows(d, pitch, eh);
     GcnPipeShader* cs = dma ? nullptr : meta_shader(d, kMetaUpload);
     if (!band || (!dma && (!cs || pitch / bpe > 0x4000u))) return done = false, true;
@@ -4731,7 +5209,7 @@ bool col_download(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer
     if (x > lw || w > lw - x || y > lh || h > lh - y || (x | y) % blk || layer >= n || !w || !h) return true;
     const uint32_t ex = x / blk, ey = y / blk, ew = (w + blk - 1u) / blk, eh = (h + blk - 1u) / blk;
     const uint32_t lew = (lw + blk - 1u) / blk, leh = (lh + blk - 1u) / blk;
-    const uint32_t row = ew * bpe, pitch = (row + 255u) & ~255u;
+    const uint32_t row = ew * bpe, pitch = lin_pitch_bytes(row, bpe);
     const uint32_t band = zs_band_rows(d, pitch, eh);
     GcnPipeShader* cs = meta_shader(d, kMetaDownload);
     if (!band || !cs || pitch / bpe > 0x4000u) return true;
@@ -4839,12 +5317,17 @@ constexpr uint32_t kQueryPage = 4096u;
 
 // Primitive queries (radeonsi): SAMPLE_STREAMOUTSTATS writes {storage needed, written} of stream 0, 64 bits
 // each with bit 63 set, at the start of the slot and 16 bytes further; generated needs STREAMOUT_0_EN in draws
+// Statistics (radeonsi si_query_pipestat_dw_offset): SAMPLE_PIPELINESTAT writes 11 64-bit counters at the start
+// of the slot and kQueryStatEnd further, in the order PS invocations, clipper primitives out and in, VS, GS
+// invocations, GS primitives, IA primitives and vertices, HS, DS and CS invocations
+constexpr uint32_t kQueryStatEnd = 11u * 8u;
 struct GcnQuery {
     gpu::Vec<GcnQSlot> pend; // ended intervals whose writes are outstanding
     GcnQSlot open{};
     bool active = false;
     bool fence = false;
     int8_t prims = -1; // dword of the count in a SAMPLE_STREAMOUTSTATS record: 0 generated, 2 written
+    int8_t stat = -1;  // dword of the counter in a SAMPLE_PIPELINESTAT record
     uint8_t stream = 0;
     uint64_t total = 0;
 };
@@ -4972,6 +5455,18 @@ bool emit_streamstats(GcnDev* d, uint64_t off, uint8_t stream) {
     gcn_ring_emit(d, static_cast<uint32_t>(mc >> 32) & 0xFFFFu);
     return true;
 }
+// PIPELINESTAT_START before the sample, as radeonsi keeps the counters running while statistics queries are open
+bool emit_pipestat(GcnDev* d, uint64_t off) {
+    if (!gcn_ring_wait_space(d, 6u)) return false;
+    const uint64_t mc = d->vram_mc_base + off;
+    gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 1u));
+    gcn_ring_emit(d, kEventPipelineStatStart);
+    gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 3u));
+    gcn_ring_emit(d, kEventSamplePipelineStat | 2u << 8);
+    gcn_ring_emit(d, static_cast<uint32_t>(mc));
+    gcn_ring_emit(d, static_cast<uint32_t>(mc >> 32) & 0xFFFFu);
+    return true;
+}
 bool emit_fence(GcnDev* d, const GcnQSlot& s) {
     if (!gcn_ring_wait_space(d, 6u)) return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
@@ -4981,13 +5476,16 @@ bool emit_fence(GcnDev* d, const GcnQSlot& s) {
 
 P::Query* query_create_hook(FbDev* self, abi::PipeQueryType type, uint32_t stream) {
     using T = abi::PipeQueryType;
-    if (type != T::kSamplesPassed && type != T::kFence && type != T::kPrimsGenerated && type != T::kPrimsWritten)
+    static constexpr int8_t kStatDw[abi::kPipeQueryStats] = {14, 12, 6, 8, 10, 4, 2, 0, 16, 18, 20};
+    const uint32_t si = static_cast<uint32_t>(type) - abi::kPipeQueryStatFirst;
+    const bool stat = si < abi::kPipeQueryStats;
+    if (type != T::kSamplesPassed && type != T::kFence && type != T::kPrimsGenerated && type != T::kPrimsWritten && !stat)
         return no(gcn_dev(self), "query type", pipe_ev(type)), nullptr;
     if (stream >= S::kMaxVertexStreams || (stream && type != T::kPrimsGenerated && type != T::kPrimsWritten))
         return no(gcn_dev(self), "query of a vertex stream", stream), nullptr;
     GcnQuery* q = gpu::make<GcnQuery>();
     if (q) q->fence = type == T::kFence, q->prims = type == T::kPrimsGenerated ? 0 : type == T::kPrimsWritten ? 2 : -1;
-    if (q) q->stream = static_cast<uint8_t>(stream);
+    if (q) q->stream = static_cast<uint8_t>(stream), q->stat = stat ? kStatDw[si] : int8_t{-1};
     return reinterpret_cast<P::Query*>(q);
 }
 
@@ -5008,7 +5506,7 @@ bool query_begin_hook(FbDev* self, P::Query* hq) {
     if (q->active || !q->pend.reserve(q->pend.size() + 1u)) return no(d, "query open");
     if (q->fence) return q->active = true;
     if (!slot_alloc(d, q->open)) return no(d, "query memory");
-    if (!(q->prims < 0 ? emit_zpass(d, q->open.off) : emit_streamstats(d, q->open.off, q->stream)))
+    if (!(q->stat >= 0 ? emit_pipestat(d, q->open.off) : q->prims < 0 ? emit_zpass(d, q->open.off) : emit_streamstats(d, q->open.off, q->stream)))
         return (void)d->qfree.push(q->open.off), no(d, "no command ring");
     gcn_ring_commit(d);
     return q->active = true;
@@ -5019,7 +5517,9 @@ bool query_end_hook(FbDev* self, P::Query* hq) {
     GcnQuery* q = gq(hq);
     if (!q->active || !d->ring_ready) return false;
     if (q->fence && !slot_alloc(d, q->open)) return no(d, "query memory");
-    const bool sample = q->fence || (q->prims < 0 ? emit_zpass(d, q->open.off + 8u) : emit_streamstats(d, q->open.off + 16u, q->stream));
+    const bool sample = q->fence || (q->stat >= 0      ? emit_pipestat(d, q->open.off + kQueryStatEnd)
+                                     : q->prims < 0 ? emit_zpass(d, q->open.off + 8u)
+                                                    : emit_streamstats(d, q->open.off + 16u, q->stream));
     if (!sample || !emit_fence(d, q->open)) return no(d, "no command ring");
     gcn_ring_commit(d);
     q->active = false;
@@ -5040,7 +5540,8 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
             }
             volatile uint32_t* p = qmem(d, s.off);
             auto u64 = [&](uint32_t w) { return abi::le32_to_cpu(p[w]) | uint64_t{abi::le32_to_cpu(p[w + 1u])} << 32; };
-            for (uint32_t rb = 0; !q->fence && q->prims < 0 && rb < kQueryRbs; ++rb) {
+            if (q->stat >= 0) q->total += u64(kQueryStatEnd / 4u + static_cast<uint32_t>(q->stat)) - u64(static_cast<uint32_t>(q->stat));
+            for (uint32_t rb = 0; !q->fence && q->prims < 0 && q->stat < 0 && rb < kQueryRbs; ++rb) {
                 const uint64_t b = u64(rb * 4u), e = u64(rb * 4u + 2u);
                 if ((b >> 63) && (e >> 63)) q->total += e - b;
             }
@@ -5066,7 +5567,7 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
 } // namespace
 
 // Debug settings of /dev/fb0/ctl "set <key> <value>": scratch_waves (cap, 0 = computed), scratch_even, sync, tex_2d,
-// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, dma_clear, blit_draw, gfx_stores and msaa
+// tex_nobc, cpu_flip, novsync, upload_gpu, ring_write, fast_clear, hiz, dma_clear, blit_draw, gfx_stores, msaa and tess
 // (caps of contexts created afterwards), trace
 bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     GcnDev* d = gcn_dev(self);
@@ -5094,6 +5595,7 @@ bool hw_set_hook(FbDev* self, const char* key, size_t len, uint32_t v) {
     if (is("blit_draw")) return d->blit_draw = v != 0u, true;
     if (is("gfx_stores")) return d->gfx_stores = v != 0u, true;
     if (is("msaa")) return d->msaa_caps = v != 0u, true;
+    if (is("tess")) return d->tess = v != 0u, true;
     if (is("trace")) {
         d->dbg_trace = v != 0u, d->trace_copies = v == 2u, d->trace_next = 0u, d->trace_parsed = d->ring_wptr, d->trace_ops.clear(), d->trace_vb.clear();
         return true;

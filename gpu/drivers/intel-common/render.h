@@ -50,6 +50,7 @@ struct HwCaps {
     bool gs_loops = false;       // one thread runs all invocations of a geometry shader
     bool gs_streams = false;     // geometry programs write stream output, vertices are URB entries of their own
     bool tessellation = false;
+    bool tess_domain = false;    // control programs depend on the domain and the spacing of the evaluation shader
     uint32_t vertex_streams = 0; // of geometry shaders, 0: stream 0 only
     bool native_layout = false;  // textures and depth live in the hardware's layout only (render_native.cc)
     uint32_t max_store = 16384;  // bytes of an ordered write with store commands, a draw copies more than that faster
@@ -509,6 +510,8 @@ Shadow* tiled_newer(Device& d, uint64_t vram, uint32_t pitch, uint32_t bytes);
 bool vram_reclaim(Device& d); // gives a surface copy's memory back to gpu-srv
 void shadows_free(Device& d, const gpu::pipe::Mem& m);                // the linear range no longer exists
 void shadows_gpu_wrote(Device& d, const gpu::pipe::Mem& m);           // linear range written by the GPU
+// A target that is a shadow has the newest texels, also after the draw sampled them from the linear range
+void shadow_drawn(Device& d, const HwSurf& target);
 void stencil_wrote(Device& d, const gpu::pipe::Mem& m);               // in the driver's layout, also by draws
 bool before_gpu_read(Device& d, const gpu::pipe::Mem& m);             // linear range read by the GPU next
 bool before_gpu_write(Device& d, const gpu::pipe::Mem& m);            // ... written next (partially)

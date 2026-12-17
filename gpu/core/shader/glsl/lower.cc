@@ -1764,7 +1764,7 @@ Val Lower::sample_unit(In in, const Type& rt, const Val* a) {
     const uint8_t mode = form & 3;
     Val extra[2];
     for (int i = 0; i < (mode == kTexGrad ? 2 : mode != kTexImplicit ? 1 : 0); ++i) extra[i] = plain(a[2 + i]);
-    const uint32_t oi = tex_offset_arg(in);
+    const uint32_t oi = tex_offset_arg(in, a[0].t.samp);
     Val off;
     if (oi) {
         off = a[mode == kTexBias ? 2 : oi];
@@ -2785,7 +2785,8 @@ void Lower::tess_io(uint32_t i) {
     const Symbol& s = sh.syms[i];
     const SymLink& l = links[i];
     const bool vertex = vertex_qual(s.qual), patch = patch_qual(s.qual), out = s.qual == Qual::kVertOut || s.qual == Qual::kPatchOut;
-    const bool dist = is_distance(s.bi), user = s.bi == Bi::kNone || s.bi == Bi::kClipVertex, level = patch && !user;
+    const bool dist = is_distance(s.bi), user = s.bi == Bi::kNone || s.bi == Bi::kClipVertex || s.bi == Bi::kBoundingBox;
+    const bool level = s.bi == Bi::kTessOuter || s.bi == Bi::kTessInner;
     const Type t = eff_type(i);
     Vec<SlotDesc> sl;
     slot_list(sh, vertex ? t.elem() : t, sl);

@@ -93,6 +93,17 @@ uint8_t logical_read(const Inst& in, int s) {
     case Op::kDp4: return 0xf;
     default: break;
     }
+    if (op_info(in.op).cls == OpClass::kMem) { // as mem() / image(): address or coordinates, store data, atomic operands
+        const bool img = in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg;
+        const bool st = in.op == Op::kStImg || in.op == Op::kStG || in.op == Op::kStS;
+        if (s == 0 && img)
+            switch (in.target) {
+            case TexTarget::k1D: case TexTarget::kBuffer: return 1;
+            case TexTarget::k1DArray: case TexTarget::k2D: case TexTarget::kRect: return 3;
+            default: return 7;
+            }
+        return s == 1 && st ? (in.op == Op::kStImg ? 0xf : in.dst.mask) : 1;
+    }
     if (op_info(in.op).cls != OpClass::kTex) return in.dst.mask;
     const TexInfo t = tex_info(in.target);
     const unsigned crd = t.nc + t.array;
@@ -439,6 +450,8 @@ private:
             for (size_t i = at; i < L_.code.size(); ++i) {
                 const LInst& in = L_.code[i];
                 const uint32_t l = lo(in.bits), h = hi(in.bits);
+                // a conditional branch's fall through and joinat keep the registers; labels and joins do not
+                if (in.kind == Kind::kJoinAt || (in.kind == Kind::kBra && in.predicated())) continue;
                 if (in.kind != Kind::kNormal || ((l & 3) == 1 && (h & 3) == 2)) return uint8_t{0xff};
                 if ((l & 0xf0000003u) == 1 && (h >> 29) == 6) aw |= static_cast<uint8_t>(1u << ((l >> 2) & 7));
                 if ((l & 3) == 1 && (h & 3) != 3 && (h & 0x40) && ((h >> 4) & 3) == cc) c_ok = false;
@@ -852,6 +865,8 @@ private:
     }
     void op_imul(uint32_t d, Val a, Val b);
     void op_idiv(uint32_t d, Val a, Val b, bool sgn, bool mod);
+    bool op_idiv_const(uint32_t d, Val a, uint32_t dbits, bool sgn, bool mod);
+    Val mulhi_const(const Val& n, uint32_t m);
     void op_f2i(uint32_t d, Val a, bool sgn);
 
     void alu(const Inst& in);
@@ -946,8 +961,10 @@ bool Isel::prepass() {
             if (in.unit >= 32 || !o_.image_fmt || !o_.image_fmt[in.unit].bits[0]) return fail("image format not supported");
             if (is_ms(in.target)) return fail("multisampled images are not implemented");
             const G80ImgFmt& f = o_.image_fmt[in.unit];
-            if (in.op == Op::kAtomImg && (f.bits[0] != 32 || f.bits[1] || (f.kind != kImgUint && f.kind != kImgSint)))
-                return fail("image atomics need an r32ui / r32i format");
+            // exchange moves the 32 bits unchanged, so r32f takes it too
+            const bool xchg_f = in.atom == AtomOp::kXchg && f.kind == kImgFloat;
+            if (in.op == Op::kAtomImg && (f.bits[0] != 32 || f.bits[1] || (f.kind != kImgUint && f.kind != kImgSint && !xchg_f)))
+                return fail("image atomics need an r32ui / r32i format (r32f: exchange only)");
             p_.img_units |= 1u << in.unit;
         }
         if (in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG) {
@@ -1528,14 +1545,86 @@ void Isel::op_idiv(uint32_t d, Val a, Val b, bool sgn, bool mod) {
     emitp(mov(0, kRZ), kSetTrue(z), vr(d));
 }
 
-// Truncating saturating conversion; NaN -> 0 by masking with (x == x)
+// High word of the 64-bit product n * m from 16-bit halves through imad24 (every partial sum fits 32 bits)
+Val Isel::mulhi_const(const Val& n, uint32_t m) {
+    const Val ml = imm_reg(m & 0xffffu), mh = imm_reg(m >> 16);
+    const Val nl = vr(vnew()), nh = vr(vnew()), p0 = vr(vnew()), t = vr(vnew()), m1 = vr(vnew()), u = vr(vnew());
+    const Val m2 = vr(vnew()), a = vr(vnew()), b = vr(vnew()), h = vr(vnew()), r = vr(vnew());
+    emit(logic_imm(0, kAnd, 0, 0xffffu), nl, n);
+    emit(shift_imm(0, 0, 16, true, false), nh, n);
+    emit(imad24(0, 0, R(rf(ml)), R(kRZ)), p0, nl, ml);
+    emit(shift_imm(0, 0, 16, true, false), t, p0);
+    emit(imad24(0, 0, R(rf(mh)), R(0)), m1, nl, mh, t);
+    emit(logic_imm(0, kAnd, 0, 0xffffu), u, m1);
+    emit(imad24(0, 0, R(rf(ml)), R(0)), m2, nh, ml, u);
+    emit(shift_imm(0, 0, 16, true, false), a, m1);
+    emit(shift_imm(0, 0, 16, true, false), b, m2);
+    emit(imad24(0, 0, R(rf(mh)), R(0)), h, nh, mh, a);
+    emit(iadd(0, 0, R(0)), r, h, kZ, b);
+    return r;
+}
+
+// Division and remainder by a constant (not 0): the magnitude quotient as a multiply-high by a magic number
+// (Granlund, Montgomery: Division by Invariant Integers using Multiplication, 1994), signs as op_idiv
+bool Isel::op_idiv_const(uint32_t d, Val a, uint32_t dbits, bool sgn, bool mod) {
+    const bool dneg = sgn && static_cast<int32_t>(dbits) < 0;
+    const uint32_t D = dneg ? 0u - dbits : dbits;
+    if (!D) return false;
+    a = reg(a, false);
+    Val n = a;
+    if (sgn) {
+        const Val na = vr(vnew());
+        n = vr(vnew());
+        emit(iadd(0, kRZ, R(rf(a)), false, true), na, kZ, kZ, a);
+        emit(iminmax(0, rf(a), R(0), true, true), n, a, na);
+    }
+    Val q = n;
+    if (!(D & (D - 1))) {
+        if (D > 1) emit(shift_imm(0, 0, static_cast<uint32_t>(__builtin_ctz(D)), true, false), q = vr(vnew()), n);
+    } else {
+        const uint32_t l = 32u - static_cast<uint32_t>(__builtin_clz(D - 1)), p = l - 1; // l = ceil(log2 D)
+        const uint64_t m = ((uint64_t{1} << (32 + p)) + D - 1) / D;
+        if (m >> 32 == 0 && m * D - (uint64_t{1} << (32 + p)) <= (uint64_t{1} << p)) { // q = mulhi(n, m) >> p
+            const Val t = mulhi_const(n, static_cast<uint32_t>(m));
+            q = vr(vnew());
+            emit(shift_imm(0, 0, p, true, false), q, t);
+        } else { // 33-bit magic: q = (t + ((n - t) >> 1)) >> (l - 1)
+            const uint32_t m2 = static_cast<uint32_t>(((uint64_t{1} << 32) * ((uint64_t{1} << l) - D)) / D + 1);
+            const Val t = mulhi_const(n, m2), u = vr(vnew()), v = vr(vnew()), w = vr(vnew());
+            emit(iadd(0, 0, R(0), false, true), u, n, kZ, t);
+            emit(shift_imm(0, 0, 1, true, false), v, u);
+            emit(iadd(0, 0, R(0)), w, v, kZ, t);
+            q = vr(vnew());
+            emit(shift_imm(0, 0, l - 1, true, false), q, w);
+        }
+    }
+    Val res = q;
+    if (mod) {
+        const Val pr = vr(vnew()), dv = imm_reg(D);
+        res = vr(vnew());
+        if (D > 0xffu && D < 0x1000000u) emit(imad24(0, 0, R(rf(dv)), R(kRZ)), pr, q, dv); // q < 2^24
+        else op_imul(pr.v, q, dv);
+        emit(iadd(0, 0, R(0), false, true), res, n, kZ, pr);
+    }
+    if (!sgn) {
+        mov_to(vr(d), res);
+        return true;
+    }
+    // quotient sign: a ^ D, remainder sign: a
+    Val s = res;
+    if (!mod && dneg) emit(iadd(0, kRZ, R(0), false, true), s = vr(vnew()), kZ, kZ, res);
+    const uint8_t c = cnew();
+    emit(discard_dst(cwrite(iset(0, kLt, 0, R(kRZ), true), c)), kZ, a, kZ, kZ, 0);
+    mov_to(vr(d), s);
+    emitp(iadd(0, kRZ, R(0), false, true), kSetTrue(c), vr(d), kZ, kZ, vr(d));
+    return true;
+}
+
+// Truncating saturating conversion; NaN gives the hardware's one value (the IR leaves it unspecified)
 void Isel::op_f2i(uint32_t d, Val a, bool sgn) {
     a.neg = a.abs = false;
     a = reg(a, false);
-    const Val t = vr(vnew()), ok = vr(vnew());
-    emit(cvt(0, rf(a), sgn ? kS32F32 : kU32F32, kRz), t, a);
-    emit(fset(0, kEq, rf(a), R(rf(a)), FMods{}), ok, a, a);
-    emit(logic(0, kAnd, 0, R(0)), vr(d), t, ok);
+    emit(cvt(0, rf(a), sgn ? kS32F32 : kU32F32, kRz), vr(d), a);
 }
 
 void Isel::alu(const Inst& in) {
@@ -1651,20 +1740,11 @@ void Isel::alu(const Inst& in) {
         }
         case Op::kExp2: op_pre_sfu(d, kEx2, s0, sat); break;
         case Op::kLog2: op_sfu(d, kLg2, s0, sat); break;
-        case Op::kPow: { // ex2(lg2(x) * y), pow(x, 0) = 1
-            const uint32_t l = vnew(), mm = vnew(), t = vnew();
-            const Val y = reg(fmods(s1), false);
+        case Op::kPow: { // ex2(lg2(x) * y): pow(x > 0, 0) = 1 and pow(0, y > 0) = 0 follow (IR: undefined otherwise)
+            const uint32_t l = vnew(), mm = vnew();
             op_sfu(l, kLg2, s0, false);
-            op_fmul(mm, vr(l), y, false);
-            op_pre_sfu(t, kEx2, vr(mm), false);
-            const uint32_t isz = vnew();
-            emit(fset(0, kEq, rf(y), R(kRZ), FMods{}), vr(isz), y);
-            const Val one = vr(vnew());
-            emit(mov_imm(0, f2u(1.0f)), one);
-            const uint8_t cc = cond_ne0(vr(isz));
-            emitp(mov(0, 0), kSetTrue(cc), vr(t), one);
-            if (sat) sat_to(d, vr(t));
-            else mov_to(vr(d), vr(t));
+            op_fmul(mm, vr(l), s1, false);
+            op_pre_sfu(d, kEx2, vr(mm), sat);
             break;
         }
         case Op::kSin: op_pre_sfu(d, kSin, s0, sat); break;
@@ -1682,14 +1762,11 @@ void Isel::alu(const Inst& in) {
             if (sat) sat_to(d, vr(t));
             break;
         }
-        case Op::kFract: { // x - floor(x), at most the largest float below 1 (as the IR)
+        case Op::kFract: { // x - floor(x) (the IR does not clamp below 1)
             const Val x = reg(fmods(s0), false);
-            const uint32_t fl = vnew(), df = vnew(), one = vnew();
+            const uint32_t fl = vnew(), t = sat ? vnew() : d;
             emit(cvt(0, rf(x), kF32F32, kRmi), vr(fl), x);
-            emit(fadd(0, rf(x), R(0), false, true), vr(df), x, kZ, vr(fl));
-            emit(mov_imm(0, 0x3f7fffffu), vr(one));
-            const uint32_t t = sat ? vnew() : d;
-            emit(fminmax(0, 0, R(0), false, FMods{}), vr(t), vr(df), vr(one));
+            emit(fadd(0, rf(x), R(0), false, true), vr(t), x, kZ, vr(fl));
             if (sat) sat_to(d, vr(t));
             break;
         }
@@ -1739,10 +1816,14 @@ void Isel::alu(const Inst& in) {
         case Op::kIMax: op_bin(d, s0, s1, true, [](uint8_t a, Opnd b) { return iminmax(0, a, b, true, true); }); break;
         case Op::kUMin: op_bin(d, s0, s1, true, [](uint8_t a, Opnd b) { return iminmax(0, a, b, false, false); }); break;
         case Op::kUMax: op_bin(d, s0, s1, true, [](uint8_t a, Opnd b) { return iminmax(0, a, b, true, false); }); break;
-        case Op::kIDiv: op_idiv(d, s0, s1, true, false); break;
-        case Op::kUDiv: op_idiv(d, s0, s1, false, false); break;
-        case Op::kIMod: op_idiv(d, s0, s1, true, true); break;
-        case Op::kUMod: op_idiv(d, s0, s1, false, true); break;
+        case Op::kIDiv:
+        case Op::kUDiv:
+        case Op::kIMod:
+        case Op::kUMod: {
+            const bool sg = in.op == Op::kIDiv || in.op == Op::kIMod, md = in.op == Op::kIMod || in.op == Op::kUMod;
+            if (s1.k != kImm || !op_idiv_const(d, s0, s1.v, sg, md)) op_idiv(d, s0, s1, sg, md);
+            break;
+        }
         case Op::kShl:
         case Op::kIShr:
         case Op::kUShr: { // count & 31 made explicit

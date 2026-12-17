@@ -2,8 +2,9 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "prog.h"
+#include "pipe_int.h"
 #include "sm20.h"
+#include "cg/sm20_cg.h"
 
 #include "core/mem.h"
 #include "core/vec.h"
@@ -13,71 +14,15 @@
 // nvc0_vbo.c, nvc0_tex.c, nvc0_miptree.c, nvc0_transfer.c) as summarized in docs/nv-fermi-3d.md.
 namespace fb::nvf {
 
-namespace P = gpu::pipe;
 using abi::PipeFmt;
-
-struct QSlot {
-    uint64_t vram;
-    uint32_t seq;
-    bool fence = false; // seq is the fence sequence of a report without a sequence word
-};
-namespace {
-struct HwQuery;
-// Query types the 3D counters report, per draw
-constexpr abi::PipeQueryType kCounterType[] = {
-    abi::PipeQueryType::kPrimsGenerated, abi::PipeQueryType::kIaVertices, abi::PipeQueryType::kIaPrims,
-    abi::PipeQueryType::kVsInvocations,  abi::PipeQueryType::kGsInvocations, abi::PipeQueryType::kGsPrims,
-    abi::PipeQueryType::kClipInvocations, abi::PipeQueryType::kClipPrims,  abi::PipeQueryType::kFsInvocations};
-constexpr uint32_t kCounters = sizeof(kCounterType) / sizeof(kCounterType[0]);
-}
-
-struct PipeCtx {
-    struct Slot { // per stage constant buffer slot c[n] as last bound
-        uint64_t va = 0;
-        uint32_t size = 0;
-    };
-    struct TexCache {
-        uint32_t words[16]{};
-        uint32_t idx = 0;
-        bool valid = false;
-    };
-    Mem aux, ucb;
-    Ring staging;
-    uint32_t aux_shadow[P::kGfxStages][8]{};
-    gpu::Vec<uint32_t> cb_shadow[P::kGfxStages][P::kMaxCbufs];
-    Slot slot[P::kGfxStages][16];
-    TexCache tex[P::kGfxStages][P::kMaxUnits];
-    uint32_t tex_seq[kTexEntries - kTexAccel]{};
-    uint16_t tex_owner[kTexEntries - kTexAccel]{};
-    uint32_t tex_next = 0;
-    gpu::Vec<P::Mem> rt_written; // render target ranges written since the last texture-cache barrier
-    P::State last;               // state as emitted, compared section by section
-    bool valid = false;          // `last` and the slot/aux shadows match the hardware
-    bool mem_dirty = true;       // buffer contents changed since the last draw
-    bool tex_dirty = true;       // texture contents changed since the last draw
-    bool gr_busy = false;        // 3D work since the last SERIALIZE
-    uint32_t index_bias = 0, restart = ~0u, restart_index = 0;
-    Program* null_fs = nullptr; // bound when the state has no fragment shader (depth-only passes)
-    // Query reports: 16-byte slots in CPU-visible VRAM pages
-    gpu::Vec<Mem> qpages;
-    gpu::Vec<uint64_t> qfree;
-    gpu::Vec<QSlot> qorphans; // slots of destroyed queries the GPU may still write
-    uint32_t qseq = 0;
-    HwQuery* prims[kCounters]{}; // open counter intervals, counted per draw
-    bool samplecnt = false;      // SAMPLECNT_ENABLE as last emitted
-};
 
 namespace {
 
 constexpr uint32_t kHwStage[P::kGfxStages] = {0, 4}; // VP, FP bind groups
-constexpr uint32_t kAuxBytes = 256, kCbMax = 65536, kCbUser = 15;
-constexpr uint32_t kHwUnits = 16; // TEX_LIMITS 0x54: 16 samplers, 32 textures per stage
 constexpr uint32_t kTexPipe = kTexEntries - kTexAccel;
 constexpr uint32_t kStagingShift = 18, kStagingSegs = 8; // 8 x 256 KiB: one maximum texture row per segment
 constexpr uint32_t kMaxStride = 4095, kMaxOffset = 1u << 14;
 constexpr uint32_t kInactiveAttr = 0x3a400040, kConstAttr = 0x38200040; // FLOAT 32 (x4 for VTX_ATTR_DEFINE) | CONST
-
-PipeCtx& ctx(Device& d) { return *d.accel->pipe; }
 
 // SAMPLECNT_ENABLE: draws count samples only with count_samples (FbDev::pipe_query_*); clears and fixed-function draws never
 void samplecnt(Pb& pb, PipeCtx& c, bool on) {
@@ -87,7 +32,6 @@ void samplecnt(Pb& pb, PipeCtx& c, bool on) {
 }
 bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[kCounters][2], uint32_t e);
 
-uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 uint32_t mip(uint32_t v, uint32_t l) { return (v >> l) ? v >> l : 1; }
 
 // ---- formats ----
@@ -172,7 +116,6 @@ Layout tex_layout(const P::Texture& t, uint32_t want = ~0u, Level* out = nullptr
     return tex_layout(t.fmt, t.target, t.width, t.height, t.depth, t.levels, want, out);
 }
 
-uint64_t gpu_va(const Device& d, uint64_t base, const P::Mem& m) { return base + d.scanout_vram + m.vram; }
 
 // ---- TIC / TSC ----
 
@@ -205,6 +148,8 @@ void make_tic(const Device& d, const P::Texture& t, uint32_t* w) {
 
 using nv::g80::make_tsc;
 
+} // namespace
+
 // Pipe-owned TIC/TSC pair for (stage, unit); rewritten only when its contents change. May wait.
 bool tex_entry(Device& d, uint32_t stage, uint32_t unit, const P::TexBinding& tb, uint32_t& idx, bool& written) {
     PipeCtx& c = ctx(d);
@@ -233,6 +178,8 @@ bool tex_entry(Device& d, uint32_t stage, uint32_t unit, const P::TexBinding& tb
     idx = kTexAccel + tc.idx;
     return true;
 }
+
+namespace {
 
 // ---- framebuffer ----
 
@@ -350,6 +297,7 @@ void emit_raster(Pb& pb, const P::Raster& rs) {
     pb.imm(k3d, 0x2600, 0);
     pb.sq(k3d, 0x13a8, (f & abi::kPipeRsClampFragColor) ? 0x11111111u : 0u); // FRAG_COLOR_CLAMP_EN (nvc0_state.c)
     pb.imm(k3d, 0x1534, 0);
+    pb.imm(k3d, 0x037c, (f & abi::kPipeRsDiscard) ? 0 : 1); // RASTERIZE_ENABLE
     const bool smooth = f & abi::kPipeRsLineSmooth;
     pb.imm(k3d, 0x1570, smooth ? 1 : 0);
     pb.sq(k3d, smooth ? 0x13b0 : 0x13b4, fu(rs.line_width));
@@ -457,19 +405,23 @@ void emit_ds(Pb& pb, const P::State& st) {
 
 void aux_words(const P::State& st, const Fb& fb, uint32_t* w) { nv::g80::aux_words(st.rs.flags, st.rs.coord_row, fb.w, fb.h, w); }
 
+} // namespace
+
 // CB_POS/CB_DATA upload into the selected buffer: ordered with draws, no fence needed (nvc0_cb_bo_push).
-void cb_data(Device& d, uint64_t va, uint32_t size, uint32_t off, const uint32_t* w, uint32_t n) {
+void cb_data(Device& d, uint32_t subc, uint64_t va, uint32_t size, uint32_t off, const uint32_t* w, uint32_t n) {
     while (n) {
         const uint32_t k = n < 2046 ? n : 2046;
         Pb pb(d, 6 + k);
         if (!pb.ok()) return;
-        pb.sq(k3d, 0x2380, size, hi(va), lo(va));
-        pb.one_inc(k3d, 0x238c, 1 + k);
+        pb.sq(subc, 0x2380, size, hi(va), lo(va));
+        pb.one_inc(subc, 0x238c, 1 + k);
         pb.word(off);
         for (uint32_t i = 0; i < k; ++i) pb.word(w[i]);
         w += k, off += k * 4, n -= k;
     }
 }
+
+namespace {
 
 void cb_bind(Pb& pb, PipeCtx& c, uint32_t s, uint32_t slot, uint64_t va, uint32_t size) {
     PipeCtx::Slot& sl = c.slot[s][slot];
@@ -478,6 +430,41 @@ void cb_bind(Pb& pb, PipeCtx& c, uint32_t s, uint32_t slot, uint64_t va, uint32_
     pb.imm(k3d, 0x2410 + kHwStage[s] * 0x20, slot << 4 | 1);
     sl = {va, size};
 }
+
+} // namespace
+
+// Stage s uploads its user constants on its own subchannel: compute into its ucb range on the COMPUTE object
+bool cb_source(Device& d, uint32_t s, uint32_t b, const P::CBuf& cb, uint64_t& va, uint32_t& size) {
+    PipeCtx& c = ctx(d);
+    if (cb.mem.size) { // buffer object: 256-byte aligned start keeps the rounded size inside the 4 KiB BO
+        if ((cb.mem.vram & 0xff) || !cb.bytes) return no(d, "constant buffer alignment or size");
+        va = gpu_va(d, kVmBase, cb.mem);
+        size = static_cast<uint32_t>(align_up(cb.bytes < kCbMax ? cb.bytes : kCbMax, 256));
+        return true;
+    }
+    if (!cb.cpu || !cb.bytes) return no(d, "constant buffer source");
+    const uint32_t words = (cb.bytes < kCbMax ? cb.bytes : kCbMax) / 4;
+    va = c.ucb.va() + (uint64_t{s} * P::kMaxCbufs + b) * kCbMax;
+    size = static_cast<uint32_t>(align_up(words * 4ull, 256));
+    gpu::Vec<uint32_t>& sh = c.cb_shadow[s][b];
+    const bool fresh = sh.size() != words || (s != kStageCs && !c.valid);
+    if (fresh && !sh.resize(words)) return no(d, "out of memory");
+    uint32_t first = words, last = 0;
+    for (uint32_t i = 0; i < words; ++i) {
+        uint32_t v;
+        __builtin_memcpy(&v, cb.cpu + i * 4, 4);
+        v = abi::le32_to_cpu(v);
+        if (fresh || sh[i] != v) {
+            if (first == words) first = i;
+            last = i;
+            sh[i] = v;
+        }
+    }
+    if (first < words) cb_data(d, s == kStageCs ? kCp : k3d, va, size, first * 4, sh.data() + first, last - first + 1);
+    return true;
+}
+
+namespace {
 
 bool emit_cbufs(Device& d, const P::State& st, const Fb& fb, const Program* const* progs) {
     PipeCtx& c = ctx(d);
@@ -488,7 +475,7 @@ bool emit_cbufs(Device& d, const P::State& st, const Fb& fb, const Program* cons
         aux_words(st, fb, aux);
         const uint64_t aux_va = c.aux.va() + s * kAuxBytes;
         if (!c.valid || __builtin_memcmp(aux, c.aux_shadow[s], sizeof(aux)) != 0) {
-            cb_data(d, aux_va, kAuxBytes, 0, aux, 8);
+            cb_data(d, k3d, aux_va, kAuxBytes, 0, aux, 8);
             __builtin_memcpy(c.aux_shadow[s], aux, sizeof(aux));
         }
         {
@@ -499,35 +486,9 @@ bool emit_cbufs(Device& d, const P::State& st, const Fb& fb, const Program* cons
         for (uint32_t b = 0; b < P::kMaxCbufs; ++b) {
             if (!(p->cbuf_mask & (1u << b))) continue;
             if (b >= kCbUser) return no(d, "constant buffer slot", b + 1);
-            const P::CBuf& cb = st.cb[s][b];
             uint64_t va;
             uint32_t size;
-            if (cb.mem.size) { // buffer object: 256-byte aligned start keeps the rounded size inside the 4 KiB BO
-                if ((cb.mem.vram & 0xff) || !cb.bytes) return no(d, "constant buffer alignment or size");
-                va = gpu_va(d, kVmBase, cb.mem);
-                size = static_cast<uint32_t>(align_up(cb.bytes < kCbMax ? cb.bytes : kCbMax, 256));
-            } else if (cb.cpu && cb.bytes) {
-                const uint32_t words = (cb.bytes < kCbMax ? cb.bytes : kCbMax) / 4;
-                va = c.ucb.va() + (uint64_t{s} * P::kMaxCbufs + b) * kCbMax;
-                size = static_cast<uint32_t>(align_up(words * 4ull, 256));
-                gpu::Vec<uint32_t>& sh = c.cb_shadow[s][b];
-                const bool fresh = sh.size() != words || !c.valid;
-                if (fresh && !sh.resize(words)) return no(d, "out of memory");
-                uint32_t first = words, last = 0;
-                for (uint32_t i = 0; i < words; ++i) {
-                    uint32_t v;
-                    __builtin_memcpy(&v, cb.cpu + i * 4, 4);
-                    v = abi::le32_to_cpu(v);
-                    if (fresh || sh[i] != v) {
-                        if (first == words) first = i;
-                        last = i;
-                        sh[i] = v;
-                    }
-                }
-                if (first < words) cb_data(d, va, size, first * 4, sh.data() + first, last - first + 1);
-            } else {
-                return no(d, "constant buffer source");
-            }
+            if (!cb_source(d, s, b, st.cb[s][b], va, size)) return false;
             Pb pb(d, 8);
             if (!pb.ok()) return no(d, "push buffer");
             cb_bind(pb, c, s, b + 1, va, size);
@@ -593,10 +554,13 @@ bool emit_vertex(Device& d, Pb& pb, const P::State& st, const Program& vs) {
 
 // Ranges a draw renders into; sampling them later needs a texture cache barrier.
 void note_written(PipeCtx& c, const P::State& st) {
+    c.cp_tex_dirty = true;
     for (uint32_t i = 0; i < st.ncolor; ++i)
         if (st.color[i].valid() && !c.rt_written.push(st.color[i].mem)) c.rt_written.clear();
     if (st.zs.valid() && !c.rt_written.push(st.zs.mem)) c.rt_written.clear();
 }
+
+} // namespace
 
 bool overlaps(const P::Mem& a, const P::Mem& b) { return a.vram < b.vram + b.size && b.vram < a.vram + a.size; }
 
@@ -608,6 +572,8 @@ void serialize_if_busy(Device& d) {
     pb.imm(k3d, 0x0110, 0);
     c.gr_busy = false;
 }
+
+namespace {
 
 bool same(const void* a, const void* b, size_t n) { return __builtin_memcmp(a, b, n) == 0; }
 
@@ -819,7 +785,7 @@ bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     Device& d = dev(self);
     serialize_if_busy(d);
     m2mf_push(d, d.scanout_vram + dst, data, bytes);
-    ctx(d).mem_dirty = ctx(d).tex_dirty = true;
+    ctx(d).mem_dirty = ctx(d).tex_dirty = ctx(d).cp_tex_dirty = true;
     return true;
 }
 
@@ -838,7 +804,7 @@ bool pipe_copy(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
         pb.sq(kM2mf, 0x0300, 0x100110);
         dva += n, sva += n, bytes -= n;
     }
-    ctx(d).mem_dirty = ctx(d).tex_dirty = true;
+    ctx(d).mem_dirty = ctx(d).tex_dirty = ctx(d).cp_tex_dirty = true;
     return true;
 }
 
@@ -890,7 +856,7 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
         src += uint64_t{row} * lines;
         done += lines;
     }
-    c.tex_dirty = true;
+    c.tex_dirty = c.cp_tex_dirty = true;
     return true;
 }
 
@@ -1003,17 +969,21 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
 // Occlusion interval: COUNTER_RESET at begin, a SAMPLECNT short report {sequence, count, time} (QUERY_GET 0x0100f002)
 // at end, complete once the slot's first word holds the sequence. gpu-srv keeps one interval open at a time.
 // Counter intervals: every draw while one is open gets a pair of long reports {u64 count, u64 time} around it; they
-// carry no sequence, so the pair completes with the fence after the draw. Fence: the channel fence (write_fence).
-// No geometry or tessellation stages and no compute here: their counters stay 0.
+// No geometry or tessellation stages here: their counters stay 0; compute invocations are counted by the CPU.
+} // namespace
+
 struct HwQuery {
     gpu::Vec<QSlot> pend; // ended intervals whose reports are outstanding; counters: begin and end pairs
     QSlot open{};         // occlusion: the end report's slot
     bool active = false;
     bool fence = false, cpu = false;
+    bool cs = false;   // kCsInvocations, counted by pipe_dispatch
     int8_t prims = -1; // counter: index into kQueryGetCounter
     uint32_t seq = 0;  // fence: its sequence once ended
     uint64_t total = 0;
 };
+
+namespace {
 
 // QUERY_GET of the counters by kCounterType (nvc0_hw_query_begin, PIPE_QUERY_PIPELINE_STATISTICS)
 constexpr uint32_t kQueryGetCounter[kCounters] = {
@@ -1104,7 +1074,7 @@ P::Query* query_create(FbDev*, abi::PipeQueryType type, uint32_t stream) {
     const bool cpu = type == T::kCsInvocations || type == T::kTcsPatches || type == T::kTesInvocations;
     if (type != T::kSamplesPassed && type != T::kFence && counter < 0 && !cpu) return nullptr;
     HwQuery* h = gpu::make<HwQuery>();
-    if (h) h->fence = type == T::kFence, h->cpu = cpu, h->prims = static_cast<int8_t>(counter);
+    if (h) h->fence = type == T::kFence, h->cpu = cpu, h->cs = type == T::kCsInvocations, h->prims = static_cast<int8_t>(counter);
     return reinterpret_cast<P::Query*>(h);
 }
 
@@ -1115,6 +1085,7 @@ void query_destroy(FbDev* self, P::Query* q) {
     if (!d.chan.lost && d.accel && d.accel->pipe) {
         PipeCtx& c = ctx(d);
         for (const QSlot& s : h->pend) (void)c.qorphans.push(s);
+        if (c.cs_inv == h) c.cs_inv = nullptr;
         if (h->prims >= 0 && c.prims[h->prims] == h) c.prims[h->prims] = nullptr;
         else if (h->active && !h->fence && !h->cpu) (void)c.qfree.push(h->open.vram); // no report was requested
     }
@@ -1126,6 +1097,7 @@ bool query_begin(FbDev* self, P::Query* q) {
     PipeCtx& c = ctx(d);
     HwQuery* h = hwq(q);
     if (h->active) return no(d, "query open");
+    if (h->cs) c.cs_inv = h;
     if (h->fence || h->cpu) return h->active = true;
     if (h->prims >= 0) {
         if (c.prims[h->prims]) return no(d, "counter query open");
@@ -1146,6 +1118,7 @@ bool query_end(FbDev* self, P::Query* q) {
     HwQuery* h = hwq(q);
     if (!h->active) return false;
     if (h->fence) return h->seq = fence_emit(d), h->active = false, true;
+    if (h->cs && c.cs_inv == h) c.cs_inv = nullptr;
     if (h->cpu) return h->active = false, true;
     if (h->prims >= 0) return c.prims[h->prims] = nullptr, h->active = false, true;
     Pb pb(d, 7);
@@ -1211,14 +1184,19 @@ QueryState query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
 
 } // namespace
 
+void pipe_cs_invocations(Device& d, uint64_t n) {
+    if (ctx(d).cs_inv) ctx(d).cs_inv->total += n;
+}
+
 bool pipe_init(Device& d) {
     auto* c = gpu::make<PipeCtx>();
     if (!c) return d.fail("pipe: no memory");
     d.accel->pipe = c;
     c->aux = d.alloc(d.gpu_heap, kAuxBytes * P::kGfxStages, 0x100);
-    c->ucb = d.alloc(d.gpu_heap, uint64_t{kCbMax} * P::kGfxStages * P::kMaxCbufs, 0x100);
+    c->ucb = d.alloc(d.gpu_heap, uint64_t{kCbMax} * kCbStages * P::kMaxCbufs, 0x100);
+    c->cp_aux = d.alloc(d.gpu_heap, kCpAuxBytes, 0x100);
     if (!d.accel->code_heap.init(kCodeAccel, kCodeSize - kCodeAccel)) return d.fail("pipe: no memory");
-    if (!c->aux || !c->ucb || !c->staging.init(d, d.cpu_heap, kStagingShift, kStagingSegs))
+    if (!c->aux || !c->ucb || !c->cp_aux || !c->staging.init(d, d.cpu_heap, kStagingShift, kStagingSegs))
         return d.fail("pipe: no vram");
     return true;
 }
@@ -1236,6 +1214,7 @@ void pipe_leave(Device& d, Pb& pb) {
     pb.sq(k3d, 0x1510, 0);
     pb.sq(k3d, 0x1604, 0);
     pb.sq(k3d, 0x0210, 0);
+    pb.sq(k3d, 0x037c, 1);
     for (uint32_t i = 1; i < 32; ++i) pb.sq(k3d, 0x1c00 + i * 0x10, 0);
     const uint64_t cbva = a.cb.va();
     pb.sq(k3d, 0x2380, cb::kSize, hi(cbva), lo(cbva));
@@ -1270,6 +1249,11 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.features2 |= abi::kPipeFeat2DepthBounds | abi::kPipeFeat2PipelineStats; // Mesa nvc0: depth_bounds_test, PIPELINE_STATISTICS
     c.features2 |= abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads;
     c.samples_bits = 32; // per report; intervals sum in 64 bits
+    // Mesa nvc0 on Fermi: 1024 threads, 48 KiB shared (CACHE_SPLIT); storage buffers by the c[0] table of the
+    // SM20 contract, no storage images yet
+    c.features |= abi::kPipeFeatCompute;
+    c.max_cs_threads = 1024, c.max_cs_size_x = 1024, c.max_cs_size_y = 1024, c.max_cs_size_z = 64;
+    c.max_cs_shared = 48 * 1024, c.max_cs_storage_bufs = kSm20MaxBufs, c.max_cs_images = 0;
     c.point_size_gran = c.line_width_gran = fu(0.1f);
 }
 
@@ -1312,6 +1296,7 @@ void pipe_hook(Device& d) {
     b.pipe_query_begin = query_begin;
     b.pipe_query_end = query_end;
     b.pipe_query_result = query_result;
+    b.pipe_dispatch = pipe_dispatch;
 }
 
 } // namespace fb::nvf

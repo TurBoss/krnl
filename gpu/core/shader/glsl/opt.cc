@@ -70,7 +70,7 @@ struct Opt {
                 const Src& sr = in.src[s];
                 if (sr.rel != kNoRel) rel_use[sr.rel] = 1, ++uses[sr.rel], rmask[sr.rel] |= static_cast<uint8_t>(1u << sr.rel_comp);
                 if (sr.file != File::kTemp) continue;
-                if (arr_of[sr.index] != kNone) arr_read[arr_of[sr.index]] = 1;
+                if (arr_of[sr.index] != kNone && sr.rel != kNoRel) arr_read[arr_of[sr.index]] = 1;
                 rmask[sr.index] |= read_mask(in, sr);
                 ++uses[sr.index], use_at[sr.index] = i;
             }
@@ -89,6 +89,93 @@ struct Opt {
         for (uint32_t a = 0; a < m.arrays.size(); ++a)
             if (arr_read[a])
                 for (uint32_t k = 0; k < m.arrays[a].len; ++k) rmask[m.arrays[a].first + k] = kMaskAll;
+    }
+
+    // Repeated relative reads of the same element, with neither index nor array written in between, load once
+    bool share_rel_reads() {
+        struct Load {
+            uint32_t at, tmp;
+            uint8_t mask;
+            Src src;
+        };
+        Vec<Load> loads;
+        auto same = [](const Src& a, const Src& b) {
+            return a.file == b.file && a.index == b.index && a.rel == b.rel && a.rel_comp == b.rel_comp && a.buf == b.buf;
+        };
+        auto relative = [&](const Src& sr) {
+            return sr.rel != kNoRel && ((sr.file == File::kTemp && arr_of[sr.index] != kNone) || sr.file == File::kConst);
+        };
+        auto clobbers = [&](const Inst& in, const Src& sr) {
+            if (is_ctl(in.op) || in.dst.file != File::kTemp) return false;
+            if (in.dst.index == sr.rel && in.dst.rel == kNoRel && (in.dst.mask >> sr.rel_comp & 1u)) return true;
+            return sr.file == File::kTemp && arr_of[in.dst.index] == arr_of[sr.index];
+        };
+        // Visits the sources equal to key from i to the end of i's block; nested loops that clobber end the walk
+        auto walk = [&](uint32_t i, const Src& key, auto&& fn) {
+            int depth = 0;
+            for (uint32_t j = i; j < m.code.size(); ++j) {
+                Inst& in = m.code[j];
+                if (j > i) {
+                    if ((in.op == Op::kElse || in.op == Op::kEndIf || in.op == Op::kEndLoop) && depth-- == 0) return;
+                    if (in.op == Op::kLoop)
+                        for (uint32_t k = j + 1, d = 0; k < m.code.size(); ++k) {
+                            if (m.code[k].op == Op::kLoop) ++d;
+                            else if (m.code[k].op == Op::kEndLoop && d-- == 0) break;
+                            if (clobbers(m.code[k], key)) return;
+                        }
+                    if (in.op == Op::kIf || in.op == Op::kLoop || in.op == Op::kElse) ++depth;
+                }
+                for (uint32_t s = 0; s < nsrc(in); ++s)
+                    if (same(in.src[s], key)) fn(in, in.src[s]);
+                if (clobbers(in, key)) return;
+            }
+        };
+        for (uint32_t i = 0; i < m.code.size(); ++i)
+            for (uint32_t s0 = 0; s0 < nsrc(m.code[i]); ++s0) {
+                const Src key = m.code[i].src[s0];
+                if (!relative(key)) continue;
+                uint32_t n = 0;
+                uint8_t mask = 0;
+                walk(i, key, [&](const Inst& in, const Src& sr) { ++n, mask |= read_mask(in, sr); });
+                if (n < 2) continue;
+                const Load l{i, m.temps, mask, key};
+                if (!loads.push(l)) return false;
+                ++m.temps;
+                walk(i, key, [&](const Inst&, Src& sr) { sr.file = File::kTemp, sr.index = l.tmp, sr.rel = kNoRel, sr.buf = 0; });
+            }
+        if (loads.empty()) return false;
+        Vec<Inst> code;
+        if (!code.reserve(m.code.size() + loads.size())) return false;
+        for (uint32_t i = 0, l = 0; i < m.code.size(); ++i) {
+            for (; l < loads.size() && loads[l].at == i; ++l) {
+                Inst mv;
+                mv.op = Op::kMov;
+                mv.dst.file = File::kTemp, mv.dst.index = loads[l].tmp, mv.dst.mask = loads[l].mask;
+                mv.src[0] = loads[l].src, mv.src[0].swizzle = kSwzId, mv.src[0].neg = mv.src[0].abs = false;
+                code.push(mv);
+            }
+            code.push(m.code[i]);
+        }
+        m.code = static_cast<Vec<Inst>&&>(code);
+        return true;
+    }
+
+    // Arrays nothing addresses relatively any more are plain temps
+    bool drop_arrays() {
+        Vec<uint8_t> rel;
+        if (!rel.resize(m.arrays.size())) return false;
+        for (uint8_t& r : rel) r = 0;
+        for (const Inst& in : m.code) {
+            for (uint32_t s = 0; s < nsrc(in); ++s)
+                if (in.src[s].file == File::kTemp && in.src[s].rel != kNoRel && arr_of[in.src[s].index] != kNone) rel[arr_of[in.src[s].index]] = 1;
+            if (!is_ctl(in.op) && in.dst.file == File::kTemp && in.dst.rel != kNoRel && arr_of[in.dst.index] != kNone) rel[arr_of[in.dst.index]] = 1;
+        }
+        uint32_t n = 0;
+        for (uint32_t a = 0; a < m.arrays.size(); ++a)
+            if (rel[a]) m.arrays[n++] = m.arrays[a];
+        if (n == m.arrays.size()) return false;
+        m.arrays.resize(n);
+        return true;
     }
 
     static bool foldable(Op op) {
@@ -225,10 +312,45 @@ struct Opt {
             default:
                 break;
             }
+            // relative accesses with a known index become direct ones; temp arrays read 0 out of range, writes drop
+            auto rel_known = [&](uint32_t rel, uint8_t rc, int64_t& v) {
+                if (rel == kNoRel || !known[size_t{rel} * 4 + (rc & 3)]) return false;
+                v = static_cast<int32_t>(val[size_t{rel} * 4 + (rc & 3)]);
+                return true;
+            };
+            int64_t off = 0;
+            for (uint32_t s = 0; s < nsrc(in); ++s) {
+                Src& sr = in.src[s];
+                if (!rel_known(sr.rel, sr.rel_comp, off)) continue;
+                const int64_t at = int64_t{sr.index} + off;
+                if (sr.file == File::kTemp && arr_of[sr.index] != kNone) {
+                    const TempArray& a = m.arrays[arr_of[sr.index]];
+                    if (at >= a.first && at < int64_t{a.first} + a.len) sr.index = static_cast<uint32_t>(at), sr.rel = kNoRel, changed = true;
+                    else if (foldable(in.op)) {
+                        const bool ng = sr.neg, ab = sr.abs;
+                        sr = msrc(m.imm_u(0, 0, 0, 0)), sr.neg = ng, sr.abs = ab, changed = true;
+                    }
+                } else if (sr.file == File::kConst) {
+                    for (const ConstBuf& cb : m.cbufs)
+                        if (cb.binding == sr.buf && at >= 0 && at < int64_t{cb.vec4s})
+                            sr.index = static_cast<uint32_t>(at), sr.rel = kNoRel, changed = true;
+                }
+            }
+            if (!is_ctl(in.op) && in.dst.file == File::kTemp && arr_of[in.dst.index] != kNone &&
+                rel_known(in.dst.rel, in.dst.rel_comp, off)) {
+                const TempArray& a = m.arrays[arr_of[in.dst.index]];
+                const int64_t at = int64_t{in.dst.index} + off;
+                if (at >= a.first && at < int64_t{a.first} + a.len) {
+                    in.dst.index = static_cast<uint32_t>(at), in.dst.rel = kNoRel, changed = true;
+                } else if (foldable(in.op)) {
+                    in = Inst{}, changed = true;
+                    continue;
+                }
+            }
             if (foldable(in.op))
                 for (uint32_t s = 0; s < nsrc(in); ++s) {
                     Src& sr = in.src[s];
-                    if (sr.file != File::kTemp || sr.rel != kNoRel || arr_of[sr.index] != kNone) continue;
+                    if (sr.file != File::kTemp || sr.rel != kNoRel) continue;
                     const uint8_t rd = read_mask(in, sr);
                     bool all = true;
                     for (uint8_t c = 0; c < 4; ++c)
@@ -247,7 +369,7 @@ struct Opt {
             changed |= fold_inst(in);
             clobber(in);
             if (in.op == Op::kMov && in.dst.file == File::kTemp && in.dst.rel == kNoRel && !in.dst.sat &&
-                arr_of[in.dst.index] == kNone && in.src[0].file == File::kImm && in.src[0].rel == kNoRel && !in.src[0].neg &&
+                in.src[0].file == File::kImm && in.src[0].rel == kNoRel && !in.src[0].neg &&
                 !in.src[0].abs)
                 for (uint8_t c = 0; c < 4; ++c)
                     if (in.dst.mask & (1u << c)) {
@@ -368,7 +490,11 @@ struct Opt {
                 continue;
             }
             if (in.dst.rel != kNoRel) {
-                if (arr_of[t] != kNone && !arr_read[arr_of[t]]) in = Inst{}, changed = true;
+                if (arr_of[t] == kNone) continue;
+                const TempArray& a = m.arrays[arr_of[t]];
+                uint8_t read = 0;
+                for (uint32_t k = 0; k < a.len; ++k) read |= rmask[a.first + k];
+                if (!(read & in.dst.mask)) in = Inst{}, changed = true;
                 continue;
             }
             const uint8_t live = in.dst.mask & rmask[t];
@@ -416,8 +542,62 @@ struct Opt {
     }
     static void to_mov(Inst& in, const Src& s) {
         const Dst d = in.dst;
+        const bool exact = in.exact;
         in = Inst{};
-        in.op = Op::kMov, in.dst = d, in.src[0] = s;
+        in.op = Op::kMov, in.dst = d, in.src[0] = s, in.exact = exact;
+    }
+
+    // Division and remainder by immediate powers of two 2^k <= 2^30 (per lane) as shifts and masks, truncating like the
+    // IR: signed ones add the bias (x >> 31) & (2^k - 1) first
+    bool div_pow2() {
+        Vec<Inst> code;
+        bool changed = false;
+        for (uint32_t i = 0; i < m.code.size(); ++i) {
+            const Inst in = m.code[i];
+            const bool sgn = in.op == Op::kIDiv || in.op == Op::kIMod;
+            uint32_t k[4] = {}, ok = sgn || in.op == Op::kUDiv || in.op == Op::kUMod;
+            const Src x = in.src[0], d = in.src[1];
+            ok = ok && d.file == File::kImm && d.rel == kNoRel && !x.neg && !x.abs && !d.neg && !d.abs;
+            for (uint8_t c = 0; c < 4 && ok; ++c) {
+                if (!(in.dst.mask & (1u << c))) continue;
+                const uint32_t v = m.imm[d.index * 4 + swz_comp(d.swizzle, c)];
+                ok = v && !(v & (v - 1)) && (!sgn || v <= 1u << 30);
+                k[c] = ok ? static_cast<uint32_t>(__builtin_ctz(v)) : 0;
+            }
+            if (!ok) {
+                if (changed && !code.push(in)) return false;
+                continue;
+            }
+            if (!changed) {
+                changed = true;
+                if (!code.append(m.code.data(), i)) return false;
+            }
+            auto emit = [&](Op op, const Dst& dst, const Src& a, const Src& b) {
+                Inst n;
+                n.op = op, n.dst = dst, n.src[0] = a, n.src[1] = b, n.exact = in.exact;
+                code.push(n);
+            };
+            const uint32_t lo[4] = {(1u << k[0]) - 1, (1u << k[1]) - 1, (1u << k[2]) - 1, (1u << k[3]) - 1};
+            const Src mask = msrc(m.imm_u(lo[0], lo[1], lo[2], lo[3])), shift = msrc(m.imm_u(k[0], k[1], k[2], k[3]));
+            if (!sgn) {
+                emit(in.op == Op::kUDiv ? Op::kUShr : Op::kAnd, in.dst, x, in.op == Op::kUDiv ? shift : mask);
+                continue;
+            }
+            const Dst t = rdst(m.temps, in.dst.mask);
+            const Src ts = rsrc(m.temps++);
+            emit(Op::kIShr, t, x, msrc(m.imm_u(31, 31, 31, 31)));
+            emit(Op::kAnd, t, ts, mask);
+            emit(Op::kIAdd, t, x, ts);
+            if (in.op == Op::kIDiv) {
+                emit(Op::kIShr, in.dst, ts, shift);
+            } else {
+                emit(Op::kAnd, t, ts, msrc(m.imm_u(~lo[0], ~lo[1], ~lo[2], ~lo[3])));
+                emit(Op::kISub, in.dst, x, ts);
+            }
+        }
+        if (!changed || code.failed()) return false;
+        m.code = static_cast<Vec<Inst>&&>(code);
+        return true;
     }
 
     // Exact algebraic identities (IEEE signed zero, infinities and NaN; integers wrap): x * 1, x + -0.0, mad by 1,
@@ -573,11 +753,14 @@ void optimize(Module& m) {
         bool changed = o.fold_consts();
         o.analyze();
         changed |= o.propagate();
+        if (o.drop_arrays()) changed = true, o.analyze();
+        if (o.share_rel_reads()) changed = true, o.analyze();
         changed |= o.forward();
         changed |= o.backward();
         o.analyze();
         changed |= o.dce();
         changed |= o.simplify();
+        changed |= o.div_pow2();
         changed |= o.peephole();
         o.compact_code();
         if (!changed) break;

@@ -5,10 +5,30 @@
 #pragma once
 
 #include "core/shader/glsl.h"
+#include "common/mem.h"
+#include "common/session.h"
 
 namespace gpu::shader::glsl {
 
 constexpr uint32_t kNone = 0xffffffffu;
+
+void log_str(Vec<char>& log, const char* s);
+
+// body(made) fills a Shader or a Program, which goes to out as the last step. Without memory for all of it out is empty but for
+// no_memory. Code in body() does not have to check allocations. Process-wide tables grow in Session::outside().
+template <class T, class Body> bool fill(T& out, Body&& body) {
+    out.~T(); // what out had is from before the session
+    new (&out) T();
+    const bool fits = usr::Session::run([&] {
+        T made;
+        made.ok = body(made);
+        out = static_cast<T&&>(made);
+    });
+    if (fits) return out.ok;
+    out.no_memory = true;
+    if (out.log.reserve(32)) log_str(out.log, "error: out of memory\n");
+    return false;
+}
 
 // kImage: samp is its dimension, ret the component type; kAtomic: atomic_uint
 enum class Base : uint8_t { kError, kVoid, kBool, kInt, kUint, kFloat, kSampler, kImage, kAtomic, kStruct };
@@ -160,6 +180,7 @@ enum class Bi : uint8_t {
     kInvocationId, kPatchVertices, kTessCoord, kTessOuter, kTessInner, // GL_ARB_tessellation_shader
     kSampleMaskIn,           // GL_ARB_gpu_shader5
     kHelper,                 // GL_ARB_ES3_1_compatibility
+    kBoundingBox,            // GLSL ES 3.20: control shader patch output without a fixed semantic
     kNumGroups, kGroupSize, kGroupId, kLocalId, kGlobalId, kLocalIndex, // GL_ARB_compute_shader
 };
 
@@ -192,6 +213,7 @@ struct Block {
     Packing packing = Packing::kShared;
     uint32_t sym = 0;       // the instance, or the first member's symbol
     uint32_t binding = kNone; // layout(binding) of the first instance
+    bool oversize = false;  // larger than 2 GiB: past any GL_MAX_*_BLOCK_SIZE, a link error
     bool tight() const { return packing == Packing::kStd430; }
 };
 
@@ -277,6 +299,7 @@ constexpr uint8_t kFnSubType = 16; // a subroutine type: calls the function of i
 struct Function {
     uint32_t name;
     Type ret;
+    uint8_t ret_prec = 0;     // GLSL ES precision of the result
     uint32_t params, nparams; // symbol ids in Shader::lists
     uint32_t body = kNone;
     uint32_t line = 0;
@@ -331,7 +354,6 @@ struct Str {
 
 // Log line "FILE:LINE(COL): error: msg"
 void diag(Vec<char>& log, bool error, uint32_t file, uint32_t line, uint32_t col, const char* msg);
-void log_str(Vec<char>& log, const char* s);
 
 // Type helpers
 void type_str(const Shader& sh, const Type& t, Str& out);
@@ -347,6 +369,8 @@ const Member& member(const Shader& sh, const Type& t, uint32_t i);
 
 // std140 layout in bytes (GL_ARB_uniform_buffer_object); rowm: matrices are stored by rows; tight: std430, where arrays
 // and structures are not padded to multiples of a vec4
+// Sizes saturate here: a block or structure this large is past every GL_MAX_*_BLOCK_SIZE
+constexpr uint32_t kMaxBlockBytes = 0x80000000u;
 struct Std140 {
     uint32_t align = 4, size = 0, stride = 0; // stride: distance of array elements
 };
@@ -452,7 +476,8 @@ constexpr uint32_t kExtTexRect = 0, kExtDerivatives = 1, kExtDrawBuffers = 2, kE
                    kExtEnhanced = 24, kExtDrawParams = 25, kExtViewport = 26, kExtFragLayer = 27, kExtVsLayer = 28,
                    kExtVsViewport = 29, kExtCullDist = 30, kExtSsbo = 31, kExtCounters = 32, kExtCounterOps = 33, kExtImages = 34,
                     kExtImageSize = 35, kExtCompute = 36, kExtTess = 37, kExtGpuShader5 = 38, kExtGpuShader4 = 39,
-                   kExtSubroutine = 40, kExtDerivControl = 41, kExtTexSamples = 42, kExtGroupVote = 43, kExtEs31 = 44, kNumExt = 45;
+                   kExtSubroutine = 40, kExtDerivControl = 41, kExtTexSamples = 42, kExtGroupVote = 43, kExtEs31 = 44,
+                   kExtPrecision = 45, kNumExt = 46;
 
 // Built-in functions
 enum class In : uint8_t {
@@ -503,9 +528,9 @@ inline bool has_effects(In in) {
     return in == In::kMemoryBarrier || in == In::kBarrier || is_mem_atomic(in) || (is_counter(in) && in != In::kCounterRead) || in == In::kImageStore ||
            is_image_atomic(in);
 }
-// Argument index of the constant texel offset, 0 without one and for gathers
-inline uint32_t tex_offset_arg(In in) {
-    if (in == In::kTexelFetchOffset) return 3;
+// Argument index of the constant texel offset, 0 without one and for gathers; texelFetchOffset of a rectangle has no lod
+inline uint32_t tex_offset_arg(In in, Samp s) {
+    if (in == In::kTexelFetchOffset) return s == Samp::k2DRect ? 2 : 3;
     const uint32_t k = static_cast<uint32_t>(in) - static_cast<uint32_t>(In::kTex);
     if (in < In::kTex || k >= 16 || !(k & kTexOffset)) return 0;
     return (k & 3) == kTexGrad ? 4 : (k & 3) == kTexLod ? 3 : 2;

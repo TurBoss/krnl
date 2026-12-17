@@ -15,30 +15,24 @@ namespace {
 
 constexpr size_t kChunk = 32u * 1024u; // payload bytes per kBufWrite / kPipeShaderCreate
 
-size_t cs_cap() {
-    uint32_t id;
-    size_t bytes;
-    drm_shm(id, bytes);
-    return bytes - sizeof(abi::DrmReq);
-}
+constexpr size_t cs_cap() { return kWindowBytes - sizeof(abi::DrmReq); }
 
 } // namespace
 
 bool cs_flush(VkDevice_T& d) {
     Vec<uint32_t>& w = d.cs.words;
     if (w.empty()) return true;
-    uint32_t id;
-    size_t bytes;
-    uint8_t* shm = drm_shm(id, bytes);
-    uint8_t* dst = shm + sizeof(abi::DrmReq);
+    Window win(d.file);
+    if (!win.slot || win.payload_bytes() < w.size() * 4u) return ++d.cs.errors, w.clear(), false;
+    uint8_t* dst = win.payload();
     for (size_t i = 0; i < w.size(); ++i) abi::wr_le32(dst + i * 4u, w[i]);
     abi::DrmReq req{};
     req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
-    req.cs_shm_id = id, req.cs_shm_off = sizeof(abi::DrmReq), req.cs_bytes = static_cast<uint32_t>(w.size() * 4u);
+    req.cs_shm_id = win.id, req.cs_shm_off = sizeof(abi::DrmReq), req.cs_bytes = static_cast<uint32_t>(w.size() * 4u);
     w.clear();
     d.cs.idle = false, ++d.cs.sent;
     abi::DrmResp resp{};
-    if (!drm_call(req, &resp)) {
+    if (!win.call(req, &resp)) {
         ++d.cs.errors;
         d.cs.lost |= !resp.status; // no answer
         return false;
@@ -47,14 +41,14 @@ bool cs_flush(VkDevice_T& d) {
     return true;
 }
 
-bool losses_read(Stream& s) {
-    uint32_t id;
-    size_t bytes;
-    const uint8_t* res = drm_shm(id, bytes) + sizeof(abi::DrmReq);
+bool losses_read(VkDevice_T& d) {
+    Stream& s = d.cs;
+    Window win(d.file);
+    const uint8_t* res = win.payload();
     abi::DrmReq r{};
     r.op = static_cast<uint32_t>(abi::DrmOp::kResetStatus);
-    r.cs_shm_id = id, r.cs_shm_off = sizeof(abi::DrmReq);
-    if (!drm_call(r, nullptr)) return true; // a server that does not count them
+    r.cs_shm_id = win.id, r.cs_shm_off = sizeof(abi::DrmReq);
+    if (!win.call(r, nullptr)) return true; // a server that does not count them
     s.losses = abi::rd_le32(res + 4) + abi::rd_le32(res + 8) + abi::rd_le32(res + 12);
     return !(abi::rd_le32(res + 16) & abi::kResetGpuDown);
 }
@@ -76,10 +70,10 @@ void cs_data(VkDevice_T& d, GpuCmdOp op, const uint32_t* args, size_t nargs, con
     if (bytes) __builtin_memcpy(&w[pos + 1 + nargs], data, bytes);
 }
 
-uint32_t gem_create(abi::DrmReq& r) {
+uint32_t gem_create(VkDevice_T& d, abi::DrmReq& r) {
     r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     abi::DrmResp resp{};
-    return drm_call(r, &resp) ? resp.handle : 0u;
+    return drm_call(r, &resp, d.file) ? resp.handle : 0u;
 }
 
 void gem_close(VkDevice_T& d, uint32_t h) {
@@ -88,7 +82,7 @@ void gem_close(VkDevice_T& d, uint32_t h) {
     abi::DrmReq r{};
     r.op = static_cast<uint32_t>(abi::DrmOp::kGemClose);
     r.handle = h;
-    drm_call(r, nullptr);
+    drm_call(r, nullptr, d.file);
 }
 
 namespace {
@@ -97,13 +91,12 @@ enum class Poll : uint8_t { kPending, kReady, kFailed };
 
 // Result of an ended query whose commands were submitted
 Poll query_poll(VkDevice_T& d, uint32_t query, uint64_t& value) {
-    uint32_t id;
-    size_t bytes;
-    const uint8_t* res = drm_shm(id, bytes) + sizeof(abi::DrmReq);
+    Window win(d.file);
+    const uint8_t* res = win.payload();
     abi::DrmReq r{};
     r.op = static_cast<uint32_t>(abi::DrmOp::kPipeQuery);
-    r.handle = query, r.cs_shm_id = id, r.cs_shm_off = sizeof(abi::DrmReq);
-    if (!drm_call(r, nullptr)) return ++d.cs.errors, Poll::kFailed;
+    r.handle = query, r.cs_shm_id = win.id, r.cs_shm_off = sizeof(abi::DrmReq);
+    if (!win.call(r, nullptr)) return ++d.cs.errors, Poll::kFailed;
     const uint32_t state = abi::rd_le32(res + 4);
     if (state == abi::kPipeQueryLost) return d.cs.lost = true, Poll::kFailed;
     if (!state) return Poll::kPending;
@@ -190,17 +183,17 @@ struct Changes {
 
 // Bytes of a buffer the GPU does not write to, in parts: f(data, position, bytes)
 template <class F> bool buf_parts(VkDevice_T& d, uint32_t gem, uint64_t off, uint64_t bytes, F f) {
-    uint32_t id;
-    size_t shm_bytes;
-    const uint8_t* shm = drm_shm(id, shm_bytes) + sizeof(abi::DrmReq);
-    const uint64_t cap = shm_bytes - sizeof(abi::DrmReq);
+    Window win(d.file);
+    const uint8_t* shm = win.payload();
+    const uint64_t cap = win.payload_bytes();
+    if (!cap) return ++d.cs.errors, false;
     for (uint64_t pos = 0; pos < bytes;) {
         const auto n = static_cast<size_t>(bytes - pos < cap ? bytes - pos : cap);
         abi::DrmReq r{};
         r.op = static_cast<uint32_t>(abi::DrmOp::kBufRead);
         r.handle = gem, r.x = static_cast<uint32_t>(off + pos), r.width = static_cast<uint32_t>(n);
-        r.cs_shm_id = id, r.cs_shm_off = sizeof(abi::DrmReq);
-        if (!drm_call(r, nullptr)) return ++d.cs.errors, false;
+        r.cs_shm_id = win.id, r.cs_shm_off = sizeof(abi::DrmReq);
+        if (!win.call(r, nullptr)) return ++d.cs.errors, false;
         f(shm, static_cast<size_t>(pos), n);
         pos += n;
     }
@@ -252,7 +245,7 @@ bool mem_host(VkDevice_T& d, Memory& m) {
         r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate), r.flags = abi::kGemFlagBuffer | abi::kGemFlagShm;
         r.width = static_cast<uint32_t>(m.size);
         abi::DrmResp a{};
-        if (!drm_call(r, &a)) return false;
+        if (!drm_call(r, &a, d.file)) return false;
         m.gem = a.handle, m.shm_id = a.shm_id;
         return m.shm_id && (m.host = buf_map(m.shm_id, n));
     }
@@ -270,7 +263,7 @@ bool mem_gem(VkDevice_T& d, Memory& m) {
         abi::DrmReq r{};
         r.flags = abi::kGemFlagBuffer;
         r.width = static_cast<uint32_t>(m.size);
-        m.gem = gem_create(r); // zeroed, as known is
+        m.gem = gem_create(d, r); // zeroed, as known is
         if (!m.gem) return false;
         if (m.known) m.host_dirty = true;
     }
@@ -314,7 +307,7 @@ uint32_t upload_shader(VkDevice_T& d, const gpu::shader::Module& mod) {
 uint32_t upload_wire(VkDevice_T& d, const uint8_t* wire, size_t bytes) {
     static uint32_t next_id = 1; // shader ids are per process (one gpu-srv client)
     if (!bytes || bytes > 0xffffffffu) return 0;
-    const uint32_t id = next_id++;
+    const uint32_t id = __atomic_fetch_add(&next_id, 1u, __ATOMIC_RELAXED);
     if (bytes <= kChunk) {
         const uint32_t a[2] = {id, static_cast<uint32_t>(bytes)};
         cs_data(d, GpuCmdOp::kPipeShaderCreate, a, 2, wire, bytes);
@@ -323,7 +316,7 @@ uint32_t upload_wire(VkDevice_T& d, const uint8_t* wire, size_t bytes) {
     abi::DrmReq r{};
     r.flags = abi::kGemFlagBuffer;
     r.width = static_cast<uint32_t>(bytes);
-    const uint32_t bo = gem_create(r);
+    const uint32_t bo = gem_create(d, r);
     if (!bo) return 0;
     for (size_t off = 0; off < bytes; off += kChunk) {
         const size_t n = bytes - off < kChunk ? bytes - off : kChunk;
@@ -344,7 +337,7 @@ void shader_destroy(VkDevice_T& d, uint32_t id) {
 
 uint32_t query_id() {
     static uint32_t next = kIdleQuery + 1; // per process, as it is one client of gpu-srv
-    return next++;
+    return __atomic_fetch_add(&next, 1u, __ATOMIC_RELAXED);
 }
 
 void query_fetch(VkDevice_T& d, QueryPool& q, uint32_t index, bool wait) {
@@ -693,7 +686,7 @@ struct Exec {
         r.width = w, r.height = h, r.levels = 1, r.depth = 1;
         r.fmt = static_cast<uint32_t>(f), r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
         cs_flush(d);
-        const uint32_t tex = gem_create(r);
+        const uint32_t tex = gem_create(d, r);
         if (!tex || !d.tex_temp.push(tex)) return tex ? (gem_close(d, tex), 0u) : 0u;
         return tex;
     }
@@ -823,6 +816,7 @@ struct Exec {
         if (r.depthClampEnable) f |= abi::kPipeRsDepthClamp;
         if (pipe->samples > 1) f |= abi::kPipeRsMultisample;
         if (r.depthBiasEnable) f |= abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint;
+        if (pipe->discard) f |= abi::kPipeRsDiscard; // pre-rasterization stages still run
         const StageProgram& last = pipe->gs.id ? pipe->gs : pipe->tes.id ? pipe->tes : pipe->vs;
         if (last.point_size) f |= abi::kPipeRsProgPointSize;
         const uint32_t pm = r.polygonMode == VK_POLYGON_MODE_LINE ? 1u : r.polygonMode == VK_POLYGON_MODE_POINT ? 2u : 0u;
@@ -855,6 +849,7 @@ struct Exec {
     }
 
     void emit_viewport_scissor() {
+        if (pipe->discard) return; // the pipeline's viewport state is ignored, the dynamic one may be unset
         if (pipe->viewports > 1) {
             if (!vp_dirty && !sc_dirty) return;
             uint32_t w[2 + abi::kPipeMaxViewports * abi::kPipeViewportWords], *o = w + 2;
@@ -909,7 +904,7 @@ struct Exec {
         r.width = n, r.height = 1, r.levels = 1, r.depth = 1;
         r.fmt = static_cast<uint32_t>(fi.pipe), r.target = static_cast<uint32_t>(abi::PipeTexTarget::k1D);
         cs_flush(d);
-        const uint32_t tex = gem_create(r);
+        const uint32_t tex = gem_create(d, r);
         if (!tex || !d.tex_temp.push(tex)) return tex ? (gem_close(d, tex), 0u) : 0u;
         const uint32_t row = n * fi.bytes;
         const uint32_t w[14] = {abi::gpu_cmd_hdr(GpuCmdOp::kPipeCopyTexBuffer, 14), 0, tex, 0, 0, 0, 0, n, 1, 1,
@@ -1136,7 +1131,7 @@ struct Exec {
     }
 
     bool prepare_draw(bool indexed) {
-        if (!pipe || pipe->discard || !pipe->prim_ok) return false;
+        if (!pipe || !pipe->prim_ok) return false;
         if (pipe_dirty) emit_pipeline();
         if (rs_dirty) emit_raster();
         if (ds_dirty) emit_ds();
@@ -1277,7 +1272,7 @@ struct Exec {
         abi::DrmReq r{};
         r.flags = abi::kGemFlagBuffer;
         r.width = static_cast<uint32_t>(bytes);
-        d.scratch = gem_create(r);
+        d.scratch = gem_create(d, r);
         d.scratch_bytes = d.scratch ? static_cast<uint32_t>(bytes) : 0u;
         return d.scratch != 0;
     }
@@ -1798,6 +1793,7 @@ bool queue_add(VkQueue_T& q, Submission* s) {
 
 // The batches are queued and run at once until a command buffer waits for an event the host sets later.
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t n, const VkSubmitInfo* subs, VkFence fence) {
+    Guard g(queue->dev->lock);
     VkDevice_T& d = *queue->dev;
     const uint32_t errors = d.cs.errors;
     for (uint32_t i = 0; i < n || (!n && fence); ++i) {
@@ -1817,6 +1813,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t n, const Vk
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pi) {
+    Guard g(queue->dev->lock);
     Submission* s = make<Submission>(queue->dev->a());
     if (s) {
         for (uint32_t i = 0; i < pi->waitSemaphoreCount; ++i) s->wait.push(VKO(Semaphore, pi->pWaitSemaphores[i]));
@@ -1833,6 +1830,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(VkQueue queue, const VkPresentI
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueBindSparse(VkQueue queue, uint32_t n, const VkBindSparseInfo* info, VkFence fence) {
+    Guard g(queue->dev->lock);
     // no sparse binding support: only the synchronization of the batches takes effect
     VkDevice_T& d = *queue->dev;
     const uint32_t errors = d.cs.errors;

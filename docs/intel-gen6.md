@@ -56,14 +56,15 @@ Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt
   a pipeline counter that moves, so a long batch or draw goes on. The windower counts started pixel threads for this in
   all draws except the rectangles of the driver.
 - Pipeline statistics (`kPipeFeat2PipelineStats`, registers 0x2290 and 0x2300 to 0x2348, the same on both chips) are read before
-  and after the draws of a query. Not measured on hardware yet; a host test runs the batches on a model of the counters.
+  and after the draws of a query. Measured on Haswell with vksuite, not yet on Sandy Bridge; a host test runs the batches on a
+  model of the counters.
   - The rectangles, clears, blits and HiZ operations of the driver have the statistics off in all stages. Before, they
     counted in `kPrimsGenerated` when they came between two draws of the query.
   - An interval ends where a draw of the program must not count: without a geometry shader (the driver's own program for stream
     output runs in that stage on Sandy Bridge), and for the clipper and fragments when the draw discards.
   - Sandy Bridge runs all invocations of a geometry shader in one thread and counts threads: the driver multiplies.
   - Haswell's `PS_INVOCATION_COUNT` is divided by 4. The PRM does not say so, only that helper pixels count; the factor is
-    `WaDividePSInvocationCountBy4` in Mesa.
+    `WaDividePSInvocationCountBy4` in Mesa. Measured: 1024 for a triangle over 1024 pixels, 3840 for 960 triangles of one pixel.
   - Compute invocations: dispatches with counts known to the CPU are added up there, as all of Sandy Bridge, which has no
     such counter. `TS_GPGPU_THREADS_DISPATCHED` counts the active channels of indirect ones on Haswell.
   - The VS counter depends on the vertex cache. The last line of a line loop is not in `IA_PRIMITIVES_COUNT` (PRM, "Objects Generated").
@@ -178,16 +179,42 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 - Array slices: the hardware derives the rows between them (`ARYSPC_LOD0` or `ARYSPC_FULL`, depth and stencil always the
   latter), so `layer_of()` selects a layer by number and not by address.
 - Stencil buffers are W tiles. Draws read and write them as Y tiles twice as wide and half as high, with the swizzle in
-  the shader (`tile_swizzle()` in `render_rect.cc`). That view is limited to 16384 bytes, which is a pixel width of
-  8192 with one sample, 4096 with 4 and 2048 with 8, for copies only.
+  the shader (`tile_swizzle()` in `render_rect.cc`). That view, and samples of depth seen as texels next to each other,
+  may be larger than the 16384 texels of a surface: copies are drawn in parts then, whose surfaces start at a tile
+  (`TileParts`). Gfx12 takes the same way for depth and stencil with several samples.
 - Multisampling has 4 and 8 samples. Colour samples are array slices, depth and stencil samples are interleaved. There is
   no compression (MCS, HiZ). The PRM forbids signed integer targets with several samples when a channel is masked. The
   driver does not handle that case, and it was not tested.
+- 16 viewports with scissors, chosen by the last stage before the rasterizer. The index and the layer are in the vertex
+  header whatever stage wrote it (PRM: the GS unit reads them "even if disabled"), so vertex shaders choose them, too.
+- Cull distances have a mask of their own in `3DSTATE_CLIP`, with the clip distances eight in all.
+- Sample shading (PRM, `MSDISPMODE_PERSAMPLE`): subspans of a thread hold consecutive samples, from the pair in bits 7:6
+  of g0.0 on, so the number of a sample follows from its slot. Only one of the SIMD8 and SIMD16 programs may run. The
+  coverage of the pixel is in the payload, a sample mask goes with the colours in either width, and the pixel interpolator
+  gives the barycentrics for `interpolateAtSample()` and `interpolateAtOffset()`, as on Gfx12. Those of the centroid
+  may be wrong for unlit pixels (PRM, `3DSTATE_WM`, Barycentric Interpolation Mode), which take the pixel centre. This follows
+  the PRM only: on a Surface Pro 3 `centroid_inputs()` of glsuite gives the same largest error with and without it.
 - There is no viewport extents test before Gen8. The scissor rectangle is always on and cut at the viewport, as drawing
   inside the guardband would reach the pixels around it.
 - Tiled copies of textures and targets come from the pool. When it is full and no copy can go, they use system memory
   (`HwCaps::system_copies`).
 - Stream output keeps its write offsets in registers, saved to memory after each draw.
+- Four vertex streams. The control data of a geometry program holds two bits of stream for each vertex instead of the strip
+  ends, and the topology has to be points (PRM, `3DSTATE_GS`, Control Data Format). The stream output stage stays on for such
+  a program also without buffers: off, it ignores Render Stream Select and points of all streams are drawn. It ignores
+  a stream without declarations, also for the counters (PRM, Stream Output Function), so that one gets a declaration for
+  a buffer that is off. With all four buffers in use there is none, and the primitives of such a stream are not counted:
+  a declaration for a buffer in use would move its offset by the pitch for each vertex, also without data (PRM,
+  `SO_WRITE_OFFSET`). The PRM does not say what an empty one without any buffer does.
+- Tessellation uses the hull shader, tessellator and domain shader (`emit_tessellation()`). Not run on hardware yet. From the PRM:
+  - The semaphores of the hull shader are a region of the URB of 16 rows of 64 bytes (2b, `3DSTATE_HS`, Semaphore Handle: "64 DWs
+    (16 - 512b URB entries)"; `3DSTATE_GS` says 256 dwords for the same 16 rows, so the larger size is reserved). `urb_split()` puts it
+    behind the entries of the hull shader. A batch that draws patches clears it with `MI_URB_CLEAR` behind a pipeline flush, each
+    patch leaves its semaphore at 0.
+  - Hull shader entries are limited to 128 (GT1: 64), those of the domain shader to 10 up to 960 (GT1: 384), in multiples of 8 below
+    9 rows. Where the stages want more than there is, each gets its minimum and a share of the rest. Programs at all announced
+    limits at once need entries of 10, 305, 10 and 409 rows (VS, HS, DS, GS), which just fit on GT1. Larger ones together would
+    be refused (`UrbSplit::fits`).
 - Compute shaders run through the media pipeline (`render_compute.cc`): `MEDIA_VFE_STATE`, push constants by `MEDIA_CURBE_LOAD`,
   `GPGPU_WALKER`, shared memory in an L3 partition. Images are raw buffers (`HwCaps::raw_images`), the program packs and unpacks
   the texels: typed reads do not have all formats. The PRM (3D-Media-GPGPU Engine, p. 213) has two lists with the same title and an
@@ -364,6 +391,32 @@ The failures, from the logs of that run unless stated:
 
 Haswell passes 140 tests that are skipped here. 54 ask for `GL_ARB_texture_cube_map_array`, 80 for 6 or 8 samples, and
 `blit-mismatched-samples` for more than one sample count. 5 print no reason, by name they want 8 samples.
+
+## Votes, helper invocations, derivatives, own targets and exchanges
+
+`caps_hook()` reports these for every Intel chip. Checked for Haswell and Sandy Bridge against the PRM, programs of the compiler
+in the EU simulator and the batches of host tests, not yet on hardware. The simulator ran votes in all graphics stages, helper
+invocations, derivatives and conversions for both chips. It ran compute programs of Sandy Bridge only, with votes and the exchange
+of floats; those of Haswell were compiled and validated.
+
+- `kPipeFeat2GroupVote`: a thread is the group. That is 8 or 16 pixels or work items, and two vertices, also of
+  evaluation shaders. Two control shader invocations. Two primitives in geometry shaders of Haswell, or one where a thread has
+  one: with instances, with many registers, and always on Sandy Bridge.
+- `kPipeFeat2HelperInput`: R1.7 of the pixel payload has the mask of the lit pixels, with a copy in bits 15:0 that kills may
+  change (Haswell PRM, 3D-Media-GPGPU Engine, page 622; Sandy Bridge PRM, volume 2 part 1, page 342).
+- `kPipeFeat2FineDerivatives`: one `Align16` add whose swizzles take both operands from the pixel's own row or column. Sandy
+  Bridge does it for 8 pixels at a time.
+- `kPipeFeat2FloatExchange`: images are raw buffers here, so there is no surface format that limits atomics, and the surface that
+  samples the same texture keeps its own.
+- `kPipeFeat2TargetReads`: a draw that reads a range which open draws write starts a batch. The fence behind a batch flushes
+  colour and depth, and the next one starts by invalidating the texture cache (`emit_fence()`, `emit_invalidate()`). Depth with a
+  hierarchical buffer is resolved before it is sampled.
+  - With a shadow in between (all of Sandy Bridge, linear textures on Haswell) the texture makes the shadow of its own target
+    write back its texels. The draw then goes into the shadow again, which `shadow_drawn()` notes. Without that the linear
+    texels counted as current, and what depth, layered and mipmapped targets had got from the draw was lost.
+  - Stencil in one buffer with depth counts as a write to the depth buffer.
+- Conversions to integers round toward zero, saturate and make 0 of NaN in one move (Sandy Bridge PRM, volume 4 part 2, 4.4.1;
+  the same table in the Haswell PRM, Type Conversion).
 
 ## Native layouts of Haswell
 

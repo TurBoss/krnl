@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <time.h>
 
 #include "core/util/bptc.h"
@@ -22,10 +23,10 @@ constexpr VkFormat kColorFmt = VK_FORMAT_R8G8B8A8_UNORM;
 int g_checks = 0, g_failures = 0;
 const char* g_test = "";
 
-bool check(bool ok, const char* what) {
-    ++g_checks;
+bool check(bool ok, const char* what) { // also from the threads of test_threads
+    __atomic_fetch_add(&g_checks, 1, __ATOMIC_RELAXED);
     if (!ok) {
-        ++g_failures;
+        __atomic_fetch_add(&g_failures, 1, __ATOMIC_RELAXED);
         printf("[vksuite] FAIL %s: %s\n", g_test, what);
     }
     return ok;
@@ -246,7 +247,7 @@ struct PipeDesc {
     VkPipelineCache cache = VK_NULL_HANDLE;
     uint32_t samples = 1, sample_mask = ~0u;
     bool alpha_to_coverage = false, alpha_to_one = false;
-    bool sample_shading = false, discard = false;
+    bool sample_shading = false;
     const VkViewport* viewports = nullptr; // with a scissor for each, else one over the target
     const VkRect2D* scissors = nullptr;
     uint32_t nviewports = 1;
@@ -254,6 +255,7 @@ struct PipeDesc {
     bool depth_bounds = false, dynamic_depth_bounds = false;
     float zmin = 0.0f, zmax = 1.0f;
     VkFormat color_fmt = VK_FORMAT_R32G32B32A32_SFLOAT; // vertex format of the colour attribute (location 1)
+    bool discard = false; // rasterizerDiscardEnable
 };
 
 VkPipeline make_pipeline(const PipeDesc& d) {
@@ -284,10 +286,10 @@ VkPipeline make_pipeline(const PipeDesc& d) {
     vps.viewportCount = vps.scissorCount = d.nviewports;
     vps.pViewports = d.viewports ? d.viewports : &vp, vps.pScissors = d.scissors ? d.scissors : &sc;
     VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    rs.rasterizerDiscardEnable = d.discard;
     rs.polygonMode = VK_POLYGON_MODE_FILL, rs.cullMode = d.cull, rs.frontFace = d.front;
     rs.lineWidth = 1.0f;
     rs.depthBiasEnable = d.depth_bias, rs.depthBiasConstantFactor = d.bias_constant;
+    rs.rasterizerDiscardEnable = d.discard;
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = static_cast<VkSampleCountFlagBits>(d.samples), ms.pSampleMask = &d.sample_mask;
     ms.alphaToCoverageEnable = d.alpha_to_coverage, ms.alphaToOneEnable = d.alpha_to_one;
@@ -5172,7 +5174,7 @@ void test_pipeline_statistics() {
     const VkDeviceSize off = 0;
     quad(reinterpret_cast<Vtx*>(G.vb.map), -1, -1, 0, 1, 1, 0.5f, 0); // left half
 
-    // every counter around one draw
+    // every counter around one draw; those of stages that the pipeline does not have are undefined
     VkQueryPool all = stats_pool(kAll);
     begin();
     vkCmdResetQueryPool(C.cmd, all, 0, 1);
@@ -5190,14 +5192,9 @@ void test_pipeline_statistics() {
         stats_check("input assembly vertices", v[0], 6, 6);
         stats_check("input assembly primitives", v[1], 2, 2);
         stats_check("vertex shader invocations", v[2], 4, 6);
-        stats_check("geometry shader invocations", v[3], 0, 0);
-        stats_check("geometry shader primitives", v[4], 0, 0);
-        stats_check("clipping invocations", v[5], 2, 2);
-        stats_check("clipping primitives", v[6], 2, 2);
+        stats_check("clipping invocations", v[5], 2, UINT64_MAX); // may process or output a primitive more than once
+        stats_check("clipping primitives", v[6], 2, UINT64_MAX);
         stats_check("fragment shader invocations", v[7], px, 2 * px);
-        stats_check("control shader patches", v[8], 0, 0);
-        stats_check("evaluation shader invocations", v[9], 0, 0);
-        stats_check("compute shader invocations", v[10], 0, 0);
     }
 
     // a clear, which the driver may draw as a rectangle, and a draw that discards are between two counted draws
@@ -5221,12 +5218,15 @@ void test_pipeline_statistics() {
     vkCmdEndRenderPass(C.cmd);
     submit();
     if (stats_results(all, v, 11)) {
-        stats_check("clears: input assembly vertices", v[0], 12, 18); // libvk leaves draws out that discard
-        stats_check("clears: input assembly primitives", v[1], 4, 6);
-        stats_check("clears: vertex shader invocations", v[2], 12, 18);
-        stats_check("clears: clipping invocations", v[5], 4, 4);
-        stats_check("clears: clipping primitives", v[6], 4, 4);
-        stats_check("clears: fragment shader invocations", v[7], 2 * px, 2 * px + px / 2); // helper invocations may count
+        // clears may count, and the clipper may leave out draws that discard (Vulkan, Query Operation and Pipeline Statistics)
+        const uint64_t least[8] = {18, 6, 12, 0, 0, 4, 4, 2 * px};
+        const char* const names[8] = {"input assembly vertices", "input assembly primitives", "vertex shader invocations", nullptr, nullptr,
+                                      "clipping invocations", "clipping primitives", "fragment shader invocations"};
+        for (uint32_t i = 0; i < 8; ++i) {
+            if (!names[i]) continue;
+            printf("[vksuite] clears: %s: %llu\n", names[i], static_cast<unsigned long long>(v[i]));
+            stats_check(names[i], v[i], least[i], UINT64_MAX);
+        }
     }
     vkDestroyPipeline(C.dev, none, nullptr);
 
@@ -5303,7 +5303,6 @@ void test_pipeline_statistics() {
     const auto* r = reinterpret_cast<const uint64_t*>(res.map);
     stats_check("secondary: vertex shader invocations", r[0], 4, 6);
     stats_check("secondary: fragment shader invocations", r[1], px, 2 * px);
-    stats_check("secondary: compute shader invocations", r[2], 0, 0);
     stats_check("secondary: availability", r[3], 1, 1);
     vkFreeCommandBuffers(C.dev, C.pool, 1, &sec);
     free_buffer(res);
@@ -5331,10 +5330,50 @@ void test_pipeline_statistics() {
             stats_check("geometry: input assembly primitives", v[1], 1, 1);
             stats_check("geometry: geometry shader invocations", v[3], 32, 32);
             stats_check("geometry: geometry shader primitives", v[4], 32 * 30, 32 * 30);
-            stats_check("geometry: clipping invocations", v[5], 32 * 30, 32 * 30);
-            stats_check("geometry: fragment shader invocations", v[7], 30 * 32, 2 * 30 * 32);
+            stats_check("geometry: clipping invocations", v[5], 32 * 30, UINT64_MAX);
+            stats_check("geometry: fragment shader invocations", v[7], 30 * 32, 4 * 30 * 32); // with helper pixels
         }
         vkDestroyPipeline(C.dev, gp, nullptr);
+        vkDestroyPipelineLayout(C.dev, layout, nullptr);
+        for (VkShaderModule s : m) vkDestroyShaderModule(C.dev, s, nullptr);
+    }
+
+    // two patches of quads in point mode with 21 points each, control shaders with four invocations
+    if (C.features.tessellationShader) {
+        VkShaderModule m[4] = {MODULE(kSpv_gs_adj_vert), MODULE(kSpv_tess_levels_tesc), MODULE(kSpv_tess_pt_quad_tese),
+                               MODULE(kSpv_gs_color_frag)};
+        const VkPushConstantRange pcr{VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, 24};
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        plci.pushConstantRangeCount = 1, plci.pPushConstantRanges = &pcr;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
+        PipeDesc td;
+        td.vs = m[0], td.tcs = m[1], td.tes = m[2], td.fs = m[3], td.layout = layout, td.rp = rp;
+        td.topo = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, td.patch = 4;
+        VkPipeline tp = make_pipeline(td);
+        static constexpr float kLevels[6] = {6, 3, 2, 4, 4, 3};
+        constexpr uint32_t kPoints = 6 + 3 + 2 + 4 + 3 * 2;
+        begin();
+        vkCmdResetQueryPool(C.cmd, all, 0, 1);
+        begin_pass(rp, fb, &cc, 1);
+        vkCmdBeginQuery(C.cmd, all, 0, 0);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, tp);
+        vkCmdBindVertexBuffers(C.cmd, 0, 1, &G.vb.buf, &off);
+        vkCmdPushConstants(C.cmd, layout, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, sizeof(kLevels), kLevels);
+        vkCmdDraw(C.cmd, 8, 1, 0, 0);
+        vkCmdEndQuery(C.cmd, all, 0);
+        vkCmdEndRenderPass(C.cmd);
+        submit();
+        if (stats_results(all, v, 11)) {
+            stats_check("tessellation: input assembly vertices", v[0], 8, 8);
+            stats_check("tessellation: control shader patches", v[8], 2, 2);
+            stats_check("tessellation: evaluation shader invocations", v[9], 2 * kPoints, 4 * 2 * kPoints);
+            stats_check("tessellation: geometry shader invocations", v[3], 0, 0);
+            stats_check("tessellation: clipping invocations", v[5], 2 * kPoints, 2 * kPoints);
+            printf("[vksuite] two patches: %llu evaluation shader invocations for %u points\n",
+                   static_cast<unsigned long long>(v[9]), 2 * kPoints);
+        }
+        vkDestroyPipeline(C.dev, tp, nullptr);
         vkDestroyPipelineLayout(C.dev, layout, nullptr);
         for (VkShaderModule s : m) vkDestroyShaderModule(C.dev, s, nullptr);
     }
@@ -5353,10 +5392,7 @@ void test_pipeline_statistics() {
         vkCmdDispatch(C.cmd, 3, 2, 1);
         vkCmdEndQuery(C.cmd, some, 0);
         submit();
-        if (stats_results(some, v, 3)) {
-            stats_check("dispatch: vertex shader invocations", v[0], 0, 0);
-            stats_check("dispatch: compute shader invocations", v[2], 24, 24);
-        }
+        if (stats_results(some, v, 3)) stats_check("dispatch: compute shader invocations", v[2], 24, 24);
         // direct and indirect ones, one of them empty
         static const uint32_t kCounts[2][3] = {{2, 2, 1}, {3, 0, 1}};
         Buf n = make_buffer(sizeof(kCounts), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
@@ -5667,6 +5703,290 @@ void test_graphics_stores() {
     check(!bad_hits, msg);
     snprintf(msg, sizeof(msg), "storage image stores of the covered pixels: %u wrong", bad_img);
     check(!bad_img, msg);
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyFramebuffer(C.dev, fbo, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    vkDestroyShaderModule(C.dev, vs, nullptr);
+    vkDestroyShaderModule(C.dev, fs, nullptr);
+    vkDestroyDescriptorPool(C.dev, pool, nullptr);
+    vkDestroyPipelineLayout(C.dev, layout, nullptr);
+    vkDestroyDescriptorSetLayout(C.dev, dsl, nullptr);
+    free_image(rt), free_image(img), free_buffer(vb), free_buffer(fb);
+}
+
+// Two devices of one process are two gpu-srv clients: they draw in turn with objects of their own, then one is
+// destroyed and the other goes on
+void test_two_devices() {
+    g_test = "two-devices";
+    struct Side {
+        Ctx c;
+        Common g;
+        Img rt;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VkPipeline p = VK_NULL_HANDLE;
+    };
+    const Ctx c0 = C;
+    const Common g0 = G;
+    Side s[2];
+    s[0].c = s[1].c = C, s[0].g = G;
+    const float prio = 1;
+    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qci.queueCount = 1, qci.pQueuePriorities = &prio;
+    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.queueCreateInfoCount = 1, dci.pQueueCreateInfos = &qci;
+    if (!check_vk(vkCreateDevice(C.phys, &dci, nullptr, &s[1].c.dev), "a second vkCreateDevice")) return;
+    C = s[1].c;
+    vkGetDeviceQueue(C.dev, 0, 0, &C.queue);
+    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    vkCreateCommandPool(C.dev, &cpci, nullptr, &C.pool);
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = C.pool, ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, ai.commandBufferCount = 1;
+    vkAllocateCommandBuffers(C.dev, &ai, &C.cmd);
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    vkCreateFence(C.dev, &fci, nullptr, &C.fence);
+    G = Common{};
+    G.color_vs = MODULE(kSpv_color_vert), G.color_fs = MODULE(kSpv_color_frag);
+    const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(PushBlock)};
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.pushConstantRangeCount = 1, plci.pPushConstantRanges = &pcr;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &G.push_layout);
+    G.vb = make_buffer(64 * 6 * sizeof(Vtx), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    s[1].c = C, s[1].g = G;
+    for (Side& d : s) {
+        C = d.c, G = d.g;
+        d.rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        d.rp = make_pass(1, VK_FORMAT_UNDEFINED);
+        d.fb = make_fb(d.rp, &d.rt.view, 1);
+        PipeDesc pd;
+        pd.vs = G.color_vs, pd.fs = G.color_fs, pd.layout = G.push_layout, pd.rp = d.rp;
+        d.p = make_pipeline(pd);
+    }
+    // a quad of the side's colour over the left half of a cleared target, then its pixels
+    auto draw = [&](Side& d, uint32_t round, uint32_t i) {
+        C = d.c, G = d.g;
+        const float r = i ? 0.0f : 1.0f, g = round & 1 ? 1.0f : 0.0f;
+        quad(reinterpret_cast<Vtx*>(G.vb.map), -1, -1, 0, 1, r, g, 1.0f - r);
+        begin();
+        const VkClearValue cc = clear_color(0, 0, 0, 1);
+        begin_pass(d.rp, d.fb, &cc, 1);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, d.p);
+        bind_vb();
+        push(0, 0, 0, kWhite);
+        vkCmdDraw(C.cmd, 6, 1, 0, 0);
+        vkCmdEndRenderPass(C.cmd);
+        submit();
+        Rgba px[W * H];
+        readback(d.rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+        const uint8_t want_r = i ? 0 : 255, want_g = round & 1 ? 255 : 0;
+        return expect_px(px, W, 4, 4, {want_r, want_g, static_cast<uint8_t>(255 - want_r), 255}) &&
+               expect_px(px, W, 24, 4, {0, 0, 0, 255});
+    };
+    for (uint32_t round = 0; round < 3; ++round)
+        for (uint32_t i = 0; i < 2; ++i) draw(s[i], round, i);
+    auto release = [&](Side& d) {
+        C = d.c, G = d.g;
+        vkDestroyPipeline(C.dev, d.p, nullptr);
+        vkDestroyFramebuffer(C.dev, d.fb, nullptr);
+        vkDestroyRenderPass(C.dev, d.rp, nullptr);
+        free_image(d.rt);
+    };
+    release(s[1]);
+    free_buffer(G.vb);
+    vkDestroyPipelineLayout(C.dev, G.push_layout, nullptr);
+    vkDestroyShaderModule(C.dev, G.color_vs, nullptr), vkDestroyShaderModule(C.dev, G.color_fs, nullptr);
+    vkDestroyFence(C.dev, C.fence, nullptr);
+    vkDestroyCommandPool(C.dev, C.pool, nullptr);
+    vkDestroyDevice(C.dev, nullptr);
+    check(draw(s[0], 3, 0), "the first device draws after the second is gone");
+    release(s[0]);
+    C = c0, G = g0;
+}
+
+// Threads at once on one device: each creates buffers, memory, shader modules and pipelines, records copies in a
+// command buffer of its own pool and submits them (the queue under a lock, as Vulkan requires), then waits on its
+// fence while the others go on
+struct ThreadJob {
+    uint32_t index = 0;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    pthread_mutex_t* queue_lock = nullptr;
+    uint32_t bad = 0, rounds = 0;
+};
+
+void* thread_job(void* arg) {
+    auto& j = *static_cast<ThreadJob*>(arg);
+    constexpr uint32_t kRounds = 6, kWords = 1024;
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    if (vkCreateCommandPool(C.dev, &pci, nullptr, &pool) != VK_SUCCESS) return ++j.bad, nullptr;
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = pool, ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, ai.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    const VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (vkAllocateCommandBuffers(C.dev, &ai, &cb) != VK_SUCCESS || vkCreateFence(C.dev, &fci, nullptr, &fence) != VK_SUCCESS)
+        return ++j.bad, nullptr;
+    for (uint32_t r = 0; r < kRounds; ++r) {
+        Buf src = make_buffer(kWords * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT), dst = make_buffer(kWords * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        if (!src.map || !dst.map) {
+            ++j.bad;
+            continue;
+        }
+        auto* sw = reinterpret_cast<uint32_t*>(src.map);
+        for (uint32_t k = 0; k < kWords; ++k) sw[k] = j.index << 24 | r << 16 | k;
+        memset(dst.map, 0, kWords * 4);
+        VkShaderModule vs = MODULE(kSpv_color_vert), fs = MODULE(kSpv_color_frag);
+        PipeDesc pd;
+        pd.vs = vs, pd.fs = fs, pd.layout = G.push_layout, pd.rp = j.rp, pd.cull = r & 1 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
+        VkPipeline p = make_pipeline(pd);
+        j.bad += p == VK_NULL_HANDLE;
+        vkResetCommandBuffer(cb, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cb, &bi);
+        const VkBufferCopy half[2] = {{0, 0, kWords * 2}, {kWords * 2, kWords * 2, kWords * 2}};
+        vkCmdCopyBuffer(cb, src.buf, dst.buf, 2, half);
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        vkEndCommandBuffer(cb);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1, si.pCommandBuffers = &cb;
+        vkResetFences(C.dev, 1, &fence);
+        pthread_mutex_lock(j.queue_lock);
+        const VkResult sr = vkQueueSubmit(C.queue, 1, &si, fence);
+        pthread_mutex_unlock(j.queue_lock);
+        if (sr != VK_SUCCESS || vkWaitForFences(C.dev, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) ++j.bad;
+        const auto* dw = reinterpret_cast<const uint32_t*>(dst.map);
+        for (uint32_t k = 0; k < kWords; ++k) j.bad += dw[k] != sw[k];
+        if (p) vkDestroyPipeline(C.dev, p, nullptr);
+        vkDestroyShaderModule(C.dev, vs, nullptr), vkDestroyShaderModule(C.dev, fs, nullptr);
+        free_buffer(src), free_buffer(dst);
+        ++j.rounds;
+    }
+    vkDestroyFence(C.dev, fence, nullptr);
+    vkDestroyCommandPool(C.dev, pool, nullptr);
+    return nullptr;
+}
+
+void test_threads() {
+    g_test = "threads";
+    constexpr uint32_t kThreads = 4;
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    pthread_mutex_t ql;
+    pthread_mutex_init(&ql, nullptr);
+    ThreadJob jobs[kThreads];
+    pthread_t th[kThreads];
+    bool started[kThreads] = {};
+    for (uint32_t i = 0; i < kThreads; ++i) {
+        jobs[i].index = i, jobs[i].rp = rp, jobs[i].queue_lock = &ql;
+        started[i] = pthread_create(&th[i], nullptr, thread_job, &jobs[i]) == 0;
+        check(started[i], "pthread_create");
+    }
+    for (uint32_t i = 0; i < kThreads; ++i) {
+        if (!started[i]) continue;
+        pthread_join(th[i], nullptr);
+        char msg[96];
+        snprintf(msg, sizeof(msg), "thread %u: %u rounds, %u wrong words or failed calls", i, jobs[i].rounds, jobs[i].bad);
+        check(jobs[i].rounds == 6 && !jobs[i].bad, msg);
+    }
+    pthread_mutex_destroy(&ql);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+}
+
+// Rasterizer discard: the draw still runs its vertex shader, whose stores and atomics land and whose input
+// stages count in pipeline statistics; no fragment runs and the target keeps its clear colour
+void test_discard_stores() {
+    g_test = "discard-stores";
+    if (!C.features.vertexPipelineStoresAndAtomics || !C.features.fragmentStoresAndAtomics) {
+        printf("[vksuite] skip %s: vertex %u fragment %u\n", g_test, C.features.vertexPipelineStoresAndAtomics,
+               C.features.fragmentStoresAndAtomics);
+        return;
+    }
+    const VkDescriptorSetLayoutBinding lb[3] = {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+                                                {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 3, lci.pBindings = lb;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    check_vk(vkCreateDescriptorSetLayout(C.dev, &lci, nullptr, &dsl), "vkCreateDescriptorSetLayout");
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1, plci.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
+    const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = 1, pci.poolSizeCount = 2, pci.pPoolSizes = ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    vkCreateDescriptorPool(C.dev, &pci, nullptr, &pool);
+    VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    sai.descriptorPool = pool, sai.descriptorSetCount = 1, sai.pSetLayouts = &dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    check_vk(vkAllocateDescriptorSets(C.dev, &sai, &set), "vkAllocateDescriptorSets");
+    Buf vb = make_buffer(16 + 6 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), fb = make_buffer(4 + W * H * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    memset(vb.map, 0, vb.size), memset(fb.map, 0, fb.size);
+    Img img = make_image(VK_FORMAT_R32_UINT, W, H, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    const VkDescriptorBufferInfo bi[2] = {{vb.buf, 0, VK_WHOLE_SIZE}, {fb.buf, 0, VK_WHOLE_SIZE}};
+    const VkDescriptorImageInfo ii{VK_NULL_HANDLE, img.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    w[0].dstSet = set, w[0].descriptorCount = 2, w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, w[0].pBufferInfo = bi;
+    w[1].dstSet = set, w[1].dstBinding = 2, w[1].descriptorCount = 1, w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    w[1].pImageInfo = &ii;
+    vkUpdateDescriptorSets(C.dev, 2, w, 0, nullptr);
+    VkShaderModule vs = MODULE(kSpv_stores_vert), fs = MODULE(kSpv_stores_frag);
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fbo = make_fb(rp, &rt.view, 1);
+    PipeDesc pd;
+    pd.vs = vs, pd.fs = fs, pd.layout = layout, pd.rp = rp, pd.discard = true;
+    VkPipeline p = make_pipeline(pd);
+    if (!check(p != VK_NULL_HANDLE, "pipeline with rasterizer discard")) return;
+    const bool stats = C.features.pipelineStatisticsQuery;
+    VkQueryPool qp = stats ? stats_pool(0x7ff) : VK_NULL_HANDLE;
+    quad(reinterpret_cast<Vtx*>(G.vb.map), -1, -1, 0, 1, 0, 1, 0); // left half
+    begin();
+    barrier(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    if (stats) vkCmdResetQueryPool(C.cmd, qp, 0, 1);
+    const VkClearValue cc = clear_color(0, 0.5f, 1, 1);
+    begin_pass(rp, fbo, &cc, 1);
+    if (stats) vkCmdBeginQuery(C.cmd, qp, 0, 0);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+    bind_vb();
+    vkCmdDraw(C.cmd, 6, 1, 0, 0);
+    if (stats) vkCmdEndQuery(C.cmd, qp, 0);
+    vkCmdEndRenderPass(C.cmd);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(C.cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                         &mb, 0, nullptr, 0, nullptr);
+    submit();
+    const auto* v = reinterpret_cast<const uint32_t*>(vb.map);
+    char msg[128];
+    snprintf(msg, sizeof(msg), "vertex invocations counted: %u, at least 6", v[0]);
+    check(v[0] >= 6, msg);
+    bool pos = true;
+    const float* f = reinterpret_cast<const float*>(vb.map + 16);
+    const Vtx* q = reinterpret_cast<const Vtx*>(G.vb.map);
+    for (uint32_t i = 0; i < 6; ++i)
+        pos &= f[i * 4] == q[i].x && f[i * 4 + 1] == q[i].y && f[i * 4 + 2] == static_cast<float>(i) && f[i * 4 + 3] == 1.0f;
+    check(pos, "vertex positions stored by gl_VertexIndex");
+    const auto* fr = reinterpret_cast<const uint32_t*>(fb.map);
+    snprintf(msg, sizeof(msg), "fragments counted: %u expected 0", fr[0]);
+    check(fr[0] == 0, msg);
+    Rgba px[W * H];
+    readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+    expect_px(px, W, 2, H / 2, Rgba{0, 128, 255, 255});
+    uint64_t sv[11] = {};
+    if (stats && stats_results(qp, sv, 11)) {
+        stats_check("input assembly vertices", sv[0], 6, 6);
+        stats_check("input assembly primitives", sv[1], 2, 2);
+        stats_check("vertex shader invocations", sv[2], 4, 6);
+        stats_check("fragment shader invocations", sv[7], 0, 0);
+    }
+    if (qp) vkDestroyQueryPool(C.dev, qp, nullptr);
     vkDestroyPipeline(C.dev, p, nullptr);
     vkDestroyFramebuffer(C.dev, fbo, nullptr);
     vkDestroyRenderPass(C.dev, rp, nullptr);
@@ -6012,6 +6332,9 @@ extern "C" int main() { // krnl libc entry
         test_storage_graphics(true);
         test_texture_units();
         test_graphics_stores();
+        test_discard_stores();
+        test_two_devices();
+        test_threads();
         shutdown();
     }
     printf("[vksuite] %d checks, %d failures\n", g_checks, g_failures);
