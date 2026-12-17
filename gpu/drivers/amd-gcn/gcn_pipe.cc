@@ -594,7 +594,7 @@ void pipe_caps_hook(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | abi::kPipeFeatStreamOut |
                  abi::kPipeFeatGeometry;
     c.features2 = abi::kPipeFeat2TexBptc | abi::kPipeFeat2CullDistance | abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads |
-                  abi::kPipeFeat2MultiViewport | abi::kPipeFeat2DepthBounds;
+                  abi::kPipeFeat2MultiViewport | abi::kPipeFeat2DepthBounds | abi::kPipeFeat2PipelineStats;
     // multisampled targets and textures in 2D macro tiles on CIK / VI, at the standard sample locations; sample
     // shading runs every sample
     c.sample_counts = 1u;
@@ -5020,12 +5020,17 @@ constexpr uint32_t kQueryPage = 4096u;
 
 // Primitive queries (radeonsi): SAMPLE_STREAMOUTSTATS writes {storage needed, written} of stream 0, 64 bits
 // each with bit 63 set, at the start of the slot and 16 bytes further; generated needs STREAMOUT_0_EN in draws
+// Statistics (radeonsi si_query_pipestat_dw_offset): SAMPLE_PIPELINESTAT writes 11 64-bit counters at the start
+// of the slot and kQueryStatEnd further, in the order PS invocations, clipper primitives out and in, VS, GS
+// invocations, GS primitives, IA primitives and vertices, HS, DS and CS invocations
+constexpr uint32_t kQueryStatEnd = 11u * 8u;
 struct GcnQuery {
     gpu::Vec<GcnQSlot> pend; // ended intervals whose writes are outstanding
     GcnQSlot open{};
     bool active = false;
     bool fence = false;
     int8_t prims = -1; // dword of the count in a SAMPLE_STREAMOUTSTATS record: 0 generated, 2 written
+    int8_t stat = -1;  // dword of the counter in a SAMPLE_PIPELINESTAT record
     uint8_t stream = 0;
     uint64_t total = 0;
 };
@@ -5153,6 +5158,18 @@ bool emit_streamstats(GcnDev* d, uint64_t off, uint8_t stream) {
     gcn_ring_emit(d, static_cast<uint32_t>(mc >> 32) & 0xFFFFu);
     return true;
 }
+// PIPELINESTAT_START before the sample, as radeonsi keeps the counters running while statistics queries are open
+bool emit_pipestat(GcnDev* d, uint64_t off) {
+    if (!gcn_ring_wait_space(d, 6u)) return false;
+    const uint64_t mc = d->vram_mc_base + off;
+    gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 1u));
+    gcn_ring_emit(d, kEventPipelineStatStart);
+    gcn_ring_emit(d, pm4_type3(kPm4EventWrite, 3u));
+    gcn_ring_emit(d, kEventSamplePipelineStat | 2u << 8);
+    gcn_ring_emit(d, static_cast<uint32_t>(mc));
+    gcn_ring_emit(d, static_cast<uint32_t>(mc >> 32) & 0xFFFFu);
+    return true;
+}
 bool emit_fence(GcnDev* d, const GcnQSlot& s) {
     if (!gcn_ring_wait_space(d, 6u)) return false;
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
@@ -5162,13 +5179,16 @@ bool emit_fence(GcnDev* d, const GcnQSlot& s) {
 
 P::Query* query_create_hook(FbDev* self, abi::PipeQueryType type, uint32_t stream) {
     using T = abi::PipeQueryType;
-    if (type != T::kSamplesPassed && type != T::kFence && type != T::kPrimsGenerated && type != T::kPrimsWritten)
+    static constexpr int8_t kStatDw[abi::kPipeQueryStats] = {14, 12, 6, 8, 10, 4, 2, 0, 16, 18, 20};
+    const uint32_t si = static_cast<uint32_t>(type) - abi::kPipeQueryStatFirst;
+    const bool stat = si < abi::kPipeQueryStats;
+    if (type != T::kSamplesPassed && type != T::kFence && type != T::kPrimsGenerated && type != T::kPrimsWritten && !stat)
         return no(gcn_dev(self), "query type", pipe_ev(type)), nullptr;
     if (stream >= S::kMaxVertexStreams || (stream && type != T::kPrimsGenerated && type != T::kPrimsWritten))
         return no(gcn_dev(self), "query of a vertex stream", stream), nullptr;
     GcnQuery* q = gpu::make<GcnQuery>();
     if (q) q->fence = type == T::kFence, q->prims = type == T::kPrimsGenerated ? 0 : type == T::kPrimsWritten ? 2 : -1;
-    if (q) q->stream = static_cast<uint8_t>(stream);
+    if (q) q->stream = static_cast<uint8_t>(stream), q->stat = stat ? kStatDw[si] : int8_t{-1};
     return reinterpret_cast<P::Query*>(q);
 }
 
@@ -5189,7 +5209,7 @@ bool query_begin_hook(FbDev* self, P::Query* hq) {
     if (q->active || !q->pend.reserve(q->pend.size() + 1u)) return no(d, "query open");
     if (q->fence) return q->active = true;
     if (!slot_alloc(d, q->open)) return no(d, "query memory");
-    if (!(q->prims < 0 ? emit_zpass(d, q->open.off) : emit_streamstats(d, q->open.off, q->stream)))
+    if (!(q->stat >= 0 ? emit_pipestat(d, q->open.off) : q->prims < 0 ? emit_zpass(d, q->open.off) : emit_streamstats(d, q->open.off, q->stream)))
         return (void)d->qfree.push(q->open.off), no(d, "no command ring");
     gcn_ring_commit(d);
     return q->active = true;
@@ -5200,7 +5220,9 @@ bool query_end_hook(FbDev* self, P::Query* hq) {
     GcnQuery* q = gq(hq);
     if (!q->active || !d->ring_ready) return false;
     if (q->fence && !slot_alloc(d, q->open)) return no(d, "query memory");
-    const bool sample = q->fence || (q->prims < 0 ? emit_zpass(d, q->open.off + 8u) : emit_streamstats(d, q->open.off + 16u, q->stream));
+    const bool sample = q->fence || (q->stat >= 0      ? emit_pipestat(d, q->open.off + kQueryStatEnd)
+                                     : q->prims < 0 ? emit_zpass(d, q->open.off + 8u)
+                                                    : emit_streamstats(d, q->open.off + 16u, q->stream));
     if (!sample || !emit_fence(d, q->open)) return no(d, "no command ring");
     gcn_ring_commit(d);
     q->active = false;
@@ -5221,7 +5243,8 @@ QueryState query_result_hook(FbDev* self, P::Query* hq, bool wait, uint64_t& val
             }
             volatile uint32_t* p = qmem(d, s.off);
             auto u64 = [&](uint32_t w) { return abi::le32_to_cpu(p[w]) | uint64_t{abi::le32_to_cpu(p[w + 1u])} << 32; };
-            for (uint32_t rb = 0; !q->fence && q->prims < 0 && rb < kQueryRbs; ++rb) {
+            if (q->stat >= 0) q->total += u64(kQueryStatEnd / 4u + static_cast<uint32_t>(q->stat)) - u64(static_cast<uint32_t>(q->stat));
+            for (uint32_t rb = 0; !q->fence && q->prims < 0 && q->stat < 0 && rb < kQueryRbs; ++rb) {
                 const uint64_t b = u64(rb * 4u), e = u64(rb * 4u + 2u);
                 if ((b >> 63) && (e >> 63)) q->total += e - b;
             }

@@ -341,6 +341,8 @@ constexpr uint32_t  kEventZpassDone             = 21u; // EVENT_INDEX 1: each RB
 constexpr uint32_t  kPm4DrawIndex2              = 0x27u;
 // Stream output (legacy, GFX6-8): VGT counts what fits, the VS stores
 constexpr uint32_t  kEventSoVgtStreamoutFlush   = 31u;
+constexpr uint32_t  kEventPipelineStatStart     = 25u; // the statistics counters count (EVENT_INDEX 0)
+constexpr uint32_t  kEventSamplePipelineStat    = 30u; // EVENT_INDEX 2: the 11 64-bit statistics counters
 constexpr uint32_t  kEventSampleStreamoutStats  = 32u; // EVENT_INDEX 3: stream 0 {storage needed, written}
 constexpr uint32_t  kPm4StrmoutBufferUpdate     = 0x34u;
 constexpr uint32_t  kCtxTaBcBaseAddr            = 0x28080u; // _HI at 0x28084 from CIK

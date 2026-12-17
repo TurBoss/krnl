@@ -438,6 +438,11 @@ verified.
   {storage needed, written} with bit 63 set at begin and 16 bytes further at end. Draws with
   State::count_prims and no stream output enable STREAMOUT_0_EN without buffers, as radeonsi does
   for generated queries.
+- **Pipeline statistics** (kPipeFeat2PipelineStats): PIPELINESTAT_START, then SAMPLE_PIPELINESTAT
+  (EVENT_INDEX 2) writes the 11 64-bit counters at begin and 88 bytes further at end. The hardware
+  order is PS invocations, clipper primitives out and in, VS, GS invocations, GS primitives, IA
+  primitives and vertices, HS, DS and CS invocations (radeonsi). The counters keep running. The
+  driver's own blit and clear draws count too, which Vulkan allows for clears.
 - **Slots:** come from 4 KiB pages of vram_take.
   - Slots of destroyed queries return once their fence passes.
   - hw_vram_reclaim gives back the pages once no slot is in use.
