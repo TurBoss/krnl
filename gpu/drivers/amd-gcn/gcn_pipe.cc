@@ -365,6 +365,10 @@ ImgFmtDesc map_tex_fmt(P::PipeFmt f) {
 // Row pitch in texels of LINEAR_GENERAL images: 256 bytes and at least 64 texels (addrlib's interleaved rule;
 // Kabini reads rows of 8-byte texels 32 apart from 64)
 uint32_t lin_pitch_align(uint32_t bpp) { return bpp >= 4u ? 64u : 256u / bpp; }
+uint32_t lin_pitch_bytes(uint32_t row, uint32_t bpp) {
+    const uint32_t a = lin_pitch_align(bpp) * bpp;
+    return (row + a - 1u) / a * a;
+}
 
 struct VtxFmtDesc {
     uint32_t data_fmt = 0u;
@@ -3896,7 +3900,7 @@ bool zs_write(GcnDev* d, const P::Surface& ds, uint32_t x, uint32_t y, uint32_t 
     uint32_t val = FbDev::kPipeNoReasonVal;
     if (const char* why = zs_refusal(nullptr, ds, l, val)) return no(d, why, val);
     if (uint64_t{x} + w > ds.width || uint64_t{y} + h > ds.height) return no(d, "depth write region");
-    const uint32_t bpp = P::fmt_info(ds.fmt).bytes, pitch = (w * bpp + 255u) & ~255u;
+    const uint32_t bpp = P::fmt_info(ds.fmt).bytes, pitch = lin_pitch_bytes(w * bpp, bpp);
     const uint32_t band = zs_band_rows(d, pitch, h);
     if (!band) return no(d, "depth write width", w);
     gcn_pipe_flush_rt(d);
@@ -4680,7 +4684,7 @@ bool col_upload(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer, 
     const uint32_t ex = x / blk, ey = y / blk, ew = (w + blk - 1u) / blk, eh = (h + blk - 1u) / blk;
     const uint32_t lew = (lw + blk - 1u) / blk, leh = (lh + blk - 1u) / blk;
     const bool dma = cl.tile_index == kGcnTileLinearAligned && ex == 0u && ew == lew;
-    const uint32_t row = ew * bpe, pitch = dma ? cl.pitch_px * bpe : (row + 255u) & ~255u;
+    const uint32_t row = ew * bpe, pitch = dma ? cl.pitch_px * bpe : lin_pitch_bytes(row, bpe);
     const uint32_t band = zs_band_rows(d, pitch, eh);
     GcnPipeShader* cs = dma ? nullptr : meta_shader(d, kMetaUpload);
     if (!band || (!dma && (!cs || pitch / bpe > 0x4000u))) return done = false, true;
@@ -4745,7 +4749,7 @@ bool col_download(GcnDev* d, const P::Texture& t, uint32_t level, uint32_t layer
     if (x > lw || w > lw - x || y > lh || h > lh - y || (x | y) % blk || layer >= n || !w || !h) return true;
     const uint32_t ex = x / blk, ey = y / blk, ew = (w + blk - 1u) / blk, eh = (h + blk - 1u) / blk;
     const uint32_t lew = (lw + blk - 1u) / blk, leh = (lh + blk - 1u) / blk;
-    const uint32_t row = ew * bpe, pitch = (row + 255u) & ~255u;
+    const uint32_t row = ew * bpe, pitch = lin_pitch_bytes(row, bpe);
     const uint32_t band = zs_band_rows(d, pitch, eh);
     GcnPipeShader* cs = meta_shader(d, kMetaDownload);
     if (!band || !cs || pitch / bpe > 0x4000u) return true;
