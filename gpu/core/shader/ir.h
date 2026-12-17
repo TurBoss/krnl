@@ -249,7 +249,9 @@ struct Module {
     GsPrim gs_in = GsPrim::kPoints, gs_out = GsPrim::kPoints;
     uint16_t gs_max_vertices = 0; // per invocation, later ones are dropped
     uint8_t gs_invocations = 1;   // runs per input primitive, their output is in the order of kInvocationId
-    bool early_depth = false; // FS without discard / depth write may run depth test first
+    // FS: depth, stencil and samples count before the shader, whose discard and depth output then do not change them.
+    // Without it a shader that stores has them after it
+    bool early_depth = false;
     bool color0_all = false;  // FS kColor 0 is written to every bound render target (gl_FragColor)
     uint32_t temps = 0;
     Vec<Io> inputs, outputs;

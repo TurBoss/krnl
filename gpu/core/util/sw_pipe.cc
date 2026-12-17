@@ -7,6 +7,7 @@
 #include "core/shader/fmath.h"
 #include "core/shader/interp.h"
 #include "core/util/sw_fmt.h"
+#include "core/util/sw_mem.h"
 #include "core/util/sw_tex.h"
 
 namespace gpu::sw {
@@ -376,58 +377,6 @@ struct Setup {
     float b1x, b1y, b2x, b2y; // barycentric steps of a pixel
 };
 
-// Storage buffers of one graphics stage (State::gfx_sbuf), clipped to VRAM
-struct GfxSbufs {
-    uint8_t* p[pipe::kMaxGfxStorageBufs] = {};
-    uint64_t n[pipe::kMaxGfxStorageBufs] = {};
-};
-
-uint32_t gfx_atom(shader::AtomOp op, uint32_t old, uint32_t v, uint32_t cmp) {
-    using A = shader::AtomOp;
-    switch (op) {
-    case A::kAdd: return old + v;
-    case A::kIMin: return static_cast<int32_t>(v) < static_cast<int32_t>(old) ? v : old;
-    case A::kIMax: return static_cast<int32_t>(v) > static_cast<int32_t>(old) ? v : old;
-    case A::kUMin: return v < old ? v : old;
-    case A::kUMax: return v > old ? v : old;
-    case A::kAnd: return old & v;
-    case A::kOr: return old | v;
-    case A::kXor: return old ^ v;
-    case A::kXchg: return v;
-    case A::kCmpXchg: return old == cmp ? v : old;
-    }
-    return old;
-}
-
-// Storage buffer accesses of graphics stages: whole dwords inside the range, reads outside return 0
-void gfx_mem(void* user, const ip::MemReq& q) {
-    const GfxSbufs& b = *static_cast<const GfxSbufs*>(user);
-    if (q.op != shader::Op::kLdG && q.op != shader::Op::kStG && q.op != shader::Op::kAtomG) return;
-    uint8_t* base = q.unit < pipe::kMaxGfxStorageBufs ? b.p[q.unit] : nullptr;
-    const uint64_t n = base ? b.n[q.unit] : 0;
-    auto dw = [&](uint32_t a) -> uint8_t* { return (a & 3) || uint64_t{a} + 4 > n ? nullptr : base + a; };
-    for (uint32_t l = 0; l < ip::kLanes; ++l) {
-        if (!(q.lanes >> l & 1)) continue;
-        const uint32_t a = q.src[0]->v[0][l];
-        if (q.op == shader::Op::kAtomG) {
-            uint8_t* p = dw(a);
-            const uint32_t old = p ? ld32(p) : 0;
-            if (p) st32(p, gfx_atom(q.atom, old, q.src[1]->v[0][l], q.src[2]->v[0][l]));
-            q.dst->v[0][l] = old;
-            continue;
-        }
-        for (uint32_t c = 0; c < 4; ++c) {
-            if (!(q.mask >> c & 1)) continue;
-            uint8_t* p = dw(a + 4 * c);
-            if (q.op == shader::Op::kStG) {
-                if (p) st32(p, q.src[1]->v[c][l]);
-            } else {
-                q.dst->v[c][l] = p ? ld32(p) : 0;
-            }
-        }
-    }
-}
-
 // Viewport transform, guard band planes in NDC and render areas of one viewport index
 struct View {
     bool on = false;
@@ -454,7 +403,7 @@ struct Ctx {
     int32_t hist[kHistory]; // last vertices of primitives with adjacency, the latest at an - 1
     pipe::PrimCount* prims = nullptr;
     TexStage* tex[pipe::kStages] = {};
-    GfxSbufs gsb[pipe::kStages];
+    StageMem mem[pipe::kStages];
 
     Vec<VsIn> vins;
     Vec<VsOut> vouts;
@@ -593,14 +542,8 @@ bool Ctx::setup_stage(ip::Machine& m, const ip::Program* p, uint32_t stage) {
     if (!tex[stage]) return false;
     tex_stage_init(*tex[stage], vram, vram_size, st->tex[stage]);
     m.set_tex(tex_sample, tex[stage]);
-    GfxSbufs& g = gsb[stage];
-    for (uint32_t b = 0; b < pipe::kMaxGfxStorageBufs; ++b) {
-        const pipe::Mem& mm = st->gfx_sbuf[stage][b];
-        g.p[b] = nullptr, g.n[b] = 0;
-        if (!mm.size || mm.vram >= vram_size) continue;
-        g.p[b] = mem_at(vram, mm.vram), g.n[b] = mm.size < vram_size - mm.vram ? mm.size : vram_size - mm.vram;
-    }
-    m.set_mem(gfx_mem, &g);
+    stage_mem_init(mem[stage], vram, vram_size, st->gfx_sbuf[stage], pipe::kMaxGfxStorageBufs, st->gfx_img[stage], pipe::kMaxGfxImages);
+    m.set_mem(stage_mem_access, &mem[stage]);
     return true;
 }
 
@@ -913,7 +856,9 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
             else if (ip::output(fsp, o).sem == Sem::kColor1) src1 = o;
             else if (ip::output(fsp, o).sem == Sem::kSampleMask) smask = o;
         fsm.set_interp([](void* c, shader::Op op, uint32_t i, const ip::Reg* at, ip::Reg* d) { static_cast<Ctx*>(c)->interp(op, i, at, d); }, this);
-        early = ds_on && depth_out == kNone && ((!fi.kills && ms_alpha < 0.0f && smask == kNone) || fi.early_depth);
+        // Tests before the shader: asked for, or without a difference to tests after it
+        early = ds_on && (fi.early_depth || (depth_out == kNone && !fi.stores && !fi.kills && ms_alpha < 0.0f && smask == kNone));
+        if (fi.early_depth) depth_out = kNone; // the shader's depth has no effect then
         count_early = early && fi.early_depth;
         for (const FsIn& in : fins) {
             ip::Reg* r = fsm.in(in.reg);
@@ -1822,6 +1767,7 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
         }
     }
     qs = &s, qb1 = b1, qb2 = b2;
+    mem[1].writers = mask;
     mask &= fsm.run(fs_derivs ? ip::kAllLanes : mask, true);
     if (smask != kNone)
         for (uint32_t l = 0; l < 4; ++l)
@@ -1965,7 +1911,7 @@ void sw_pipe_caps(abi::PipeCaps& c) {
                  abi::kPipeFeatDualSrc;
     c.features2 = abi::kPipeFeat2SampleShading | abi::kPipeFeat2MultiViewport | abi::kPipeFeat2VertexLayer |
                   abi::kPipeFeat2TexBptc | abi::kPipeFeat2EmptySamples |
-                  abi::kPipeFeat2CullDistance;
+                  abi::kPipeFeat2CullDistance | abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores;
     c.max_gather_comps = 4;
     c.max_gs_vertices = shader::kMaxGsVertices, c.max_gs_vec4s = 4096, c.max_gs_inputs = c.max_gs_outputs = 32;
     c.max_tex_size = c.max_cube_size = kMaxDim, c.max_tex3d_size = 2048, c.max_layers = 2048;
@@ -1978,7 +1924,7 @@ void sw_pipe_caps(abi::PipeCaps& c) {
     c.max_texel_buffer = 1u << 27; // byte offsets of 16-byte texels stay below 2^31
     c.max_cs_threads = 1024, c.max_cs_size_x = c.max_cs_size_y = 1024, c.max_cs_size_z = 64;
     c.max_cs_shared = 32768, c.max_cs_storage_bufs = pipe::kMaxStorageBufs, c.max_cs_images = pipe::kMaxImages;
-    c.max_gfx_storage_bufs = pipe::kMaxGfxStorageBufs;
+    c.max_gfx_storage_bufs = pipe::kMaxGfxStorageBufs, c.max_gfx_images = pipe::kMaxGfxImages;
     c.max_storage_range = 1u << 31; // 32-bit byte addresses of the interpreter
 }
 

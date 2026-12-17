@@ -341,12 +341,13 @@ enum class GpuCmdOp : uint16_t {
                                   //  kPipeFeat2MultiViewport; shaders select one per primitive with Sem::kViewport,
                                   //  without it or beyond n they get number 0
     // Compute (kPipeFeatCompute): stage 2 of kPipeSetConstBuffer, kPipeBindConstBuffer, kPipeSetTexture and
-    // kPipeSetSampler addresses the compute shader. Commands run in order: a dispatch's writes are visible to
-    // every later command.
+    // kPipeSetSampler addresses the compute shader. Commands run in order: the writes of a dispatch, and of the
+    // shaders of a draw, are visible to every later command.
     kPipeSetStorageBuffer = 0x0230, // [hdr, stage, slot, buf_handle (kPipeNone), offset, size]: read/write range;
-                                  //  stages 0, 1 and 3 (read only) when PipeCaps::max_gfx_storage_bufs, slot below it
+                                  //  stages 0, 1 and 3 when PipeCaps::max_gfx_storage_bufs, slot below it
     kPipeSetImage       = 0x0231, // [hdr, stage, slot, tex_handle (kPipeNone), fmt (PipeFmt), level, first_layer,
-                                  //  layers (0 = to the end)]: texel load, store and atomics on one level
+                                  //  layers (0 = to the end)]: texel load, store and atomics on one level;
+                                  //  stages 0, 1 and 3 when PipeCaps::max_gfx_images, slot below it
     kPipeDispatch       = 0x0232, // [hdr, groups_x, groups_y, groups_z] runs the bound compute shader
     kPipeDispatchIndirect = 0x0233, // [hdr, buf_handle, offset]: three u32 group counts from the buffer
     kPipeBindCompute    = 0x0234, // [hdr, cs_id (kPipeNone)]: independent of kPipeBindShaders
@@ -492,6 +493,9 @@ constexpr uint32_t kPipeFeat2VertexLayer   = 1u << 2; // vertex shaders write Se
 constexpr uint32_t kPipeFeat2TexBptc       = 1u << 3; // BC6H and BC7 textures
 constexpr uint32_t kPipeFeat2EmptySamples = 1u << 4; // kPipeSetTargets samples of draws without targets
 constexpr uint32_t kPipeFeat2CullDistance = 1u << 5; // Sem::kCullDist, at most 8 clip and cull distances together
+// Stores and atomics on storage buffers and images, MemBar; without the bit the stage only reads them
+constexpr uint32_t kPipeFeat2FragmentStores = 1u << 6; // fragment shaders, with Module::early_depth deciding their tests
+constexpr uint32_t kPipeFeat2VertexStores = 1u << 7;   // vertex and geometry shaders
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {
@@ -521,7 +525,7 @@ struct PipeCaps {
     // Sample locations of 2, 4, 8 and 16 samples, x | y << 4 in 1/16 pixel from the top-left corner of a
     // pixel in memory; a count with all zero entries has the standard locations (gpu::pipe::sample_positions)
     uint8_t sample_pos[4][16];
-    // kPipeSetStorageBuffer slots of each graphics stage, read only; 0 = graphics stages read storage buffers
+    // kPipeSetStorageBuffer slots of each graphics stage; 0 = graphics stages read storage buffers
     // through constant buffers (gpu::shader::kMaxStorageBufferBytes)
     uint32_t max_gfx_storage_bufs;
     uint32_t max_storage_range; // bytes of one storage buffer binding in every stage; 0 = kMaxStorageBufferBytes
@@ -536,8 +540,9 @@ struct PipeCaps {
     uint32_t tex_wraps;            // PipeWrap
     uint32_t fixed_flags;          // kPipeFixed*
     uint32_t target_align;         // rendered images are a multiple of this many pixels wide and of one size; 0 = any
+    uint32_t max_gfx_images;       // kPipeSetImage slots of each graphics stage
 };
-static_assert(sizeof(PipeCaps) == 268);
+static_assert(sizeof(PipeCaps) == 272);
 
 constexpr uint32_t kPipeCapsFixed = 1u << 0; // DrmOp::kPipeCaps: the client can drive PipeLevel::kFixed
 
