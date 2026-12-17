@@ -274,3 +274,56 @@ before any overlapping linear access, including software draws and clears.
 Discard tiles on buffer release. Test those transitions with
 `gpu/drivers/amd-rdna/test/depth_test.sh` and on hardware. The host tests
 cover shader encoding and ownership but cannot establish device coherency.
+
+## 2D status (notes for the generic 2D work)
+
+Baseline on the RX 7600 (Navi 33, 800×600 boot display, no 2D changes):
+2dsuite passed 2,203 checks and reported "composition on the CPU". The
+counters went from `draw_hw=0 draw_sw=0` to `draw_hw=22 draw_sw=2118`.
+`2dsuite --bench` (offscreen, average per operation): fill 127 µs, scroll by
+16 rows 152 µs, over with a scaled 512×512 source 9,228 µs (nearest) and
+19,163 µs (linear), text over all character cells 870 µs.
+
+Why almost everything runs on the CPU:
+
+* The driver has `pipe_raster` but no `pipe_draw`. `bo_home` in gpu-srv
+  therefore places 2D surfaces in system memory, and the 2D hooks only reach
+  the screen and `kGemFlagVram` surfaces.
+* `kComposite`, `kText` and format-converting `kBlit2d` use
+  `composite_pipe`/`text_pipe` in `draw2d.cc`. These require `pipe_draw` and
+  `pipe_2d_pitch`. If `pipe_draw` is set, gpu-srv switches GL and Vulkan to
+  `hw_mode` (VRAM offsets, no `pipe_raster`), so the driver cannot add
+  `pipe_draw` as a 2D-only adapter.
+* The draw2d programs need what the RDNA graphics path does not provide yet:
+  general fragment programs (FragCoord, Floor, F2I/F2U, integer and bit
+  operations, Min/Max/Mad, one constant buffer, up to three float4 varyings
+  plus two RGBA8 colour attributes for text); two sampled textures with
+  `kTxf` and `kTex`, nearest and linear filtering, clamp to edge and view
+  swizzles; the 13 Porter-Duff blend factor sets of `kOps`; R8, B5G6R5,
+  B5G5R5A1, B4G4R4A4, R10G10B10A2 and RGBA/BGRA8 targets and linear sources
+  at the `pipe_2d_pitch` multiple; and R32G32B32A32_FLOAT and R8G8B8A8_UNORM
+  vertex attributes from one non-indexed stream.
+
+SDMA has not been implemented. Findings for a later queue, from AMD's
+`sdma_v6_0.c` and `gc_11_0_0_offset.h`, not yet checked on hardware:
+
+* The kernel SDMA ring on GC 11 is programmed directly, even when MES is
+  enabled (`sdma_v6_0_gfx_resume_instance`). Without a doorbell, the write
+  pointer is written to `QUEUE0_RB_WPTR`/`_HI` in bytes. Lowering it requires
+  `MINOR_PTR_UPDATE=1`.
+* SDMA0 registers are in GC segment 0: CNTL 0x1c, STATUS_REG 0x25,
+  WATCHDOG_CNTL 0x2e, UTCL1_CNTL 0x3c, UTCL1_PAGE 0x3f, QUEUE0_RB_CNTL 0x80
+  (RB_ENABLE bit 0, RB_SIZE log2 dwords from bit 1, F32_WPTR_POLL_ENABLE bit 11,
+  RPTR_WRITEBACK_ENABLE bit 12, RB_PRIV bit 23), RB_BASE/HI 0x81/0x82 (>>8, >>40),
+  RB_RPTR/HI 0x83/0x84, RB_WPTR/HI 0x85/0x86, RPTR_ADDR_HI/LO 0x88/0x89,
+  IB_CNTL 0x8a, DOORBELL 0x92, DOORBELL_OFFSET 0xab, WPTR_POLL_ADDR_HI/LO
+  0xb2/0xb3, MINOR_PTR_UPDATE 0xb5. F32_CNTL (HALT bit 0, TH1_RESET bit 13)
+  is in GC segment 1 at 0x589a. SDMA1 adds 0x600 in segment 0 and 0x20 in
+  segment 1.
+* `sdma_6_0_2.bin` is already loaded by the PSP. SDMA 5.2 (Navi 23) offsets
+  were not extracted.
+* For overlapping copies, an in-queue barrier is a FENCE followed by
+  POLL_REGMEM on the fence address, as in `emit_pipeline_sync`. Copy through
+  a staging range with such a barrier, or copy row bands away from the overlap.
+* Before choosing SDMA or compute for each operation, measure the submission
+  latency of both. The compute queue currently waits for every dispatch.
