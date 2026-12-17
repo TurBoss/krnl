@@ -214,7 +214,7 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
   a buffer that is off. With all four buffers in use there is none, and the primitives of such a stream are not counted:
   a declaration for a buffer in use would move its offset by the pitch for each vertex, also without data (PRM,
   `SO_WRITE_OFFSET`). The PRM does not say what an empty one without any buffer does.
-- Tessellation uses the hull shader, tessellator and domain shader (`emit_tessellation()`). Not run on hardware yet. From the PRM:
+- Tessellation uses the hull shader, tessellator and domain shader (`emit_tessellation()`). It runs on a Surface Pro 3 (GT3). From the PRM:
   - The semaphores of the hull shader are a region of the URB of 16 rows of 64 bytes (2b, `3DSTATE_HS`, Semaphore Handle: "64 DWs
     (16 - 512b URB entries)"; `3DSTATE_GS` says 256 dwords for the same 16 rows, so the larger size is reserved). `urb_split()` puts it
     behind the entries of the hull shader. A batch that draws patches clears it with `MI_URB_CLEAR` behind a pipeline flush, each
@@ -223,6 +223,20 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
     9 rows. Where the stages want more than there is, each gets its minimum and a share of the rest. Programs at all announced
     limits at once need entries of 10, 305, 10 and 409 rows (VS, HS, DS, GS), which just fit on GT1. Larger ones together would
     be refused (`UrbSplit::fits`).
+- Scratch memory on Haswell is a raw buffer in the binding table of the stage, entry 240 (`eu::kBtScratch`), not the stateless
+  surface of index 255. The PRM allows that one (volume 7, Stateless Model), but byte scattered reads on it now and then used the
+  surface state behind entry 255 of the table instead of the base in their header:
+  - Proof: with an entry 255 that pointed to a page with a known pattern, the failing reads returned that page, and followed when
+    it was moved. Without one they used old state memory behind the table. The header was right before and after the message.
+  - On a Surface Pro 3, 31 to 78 of 900 draws with 1920 bytes of scratch memory in the hull shader were wrong. The render engine
+    also stopped in 4 of 19,871 draws and in none of 21,600 with null surfaces in the whole table, so wrong surface states were most
+    likely the cause of that, too. With the surface: none wrong and no stop in 130,000 draws.
+  - What makes a message go wrong is open. Dword scattered messages showed no error in 1800 draws, a compute shader with byte
+    scattered ones none in 6500 dispatches. OWord blocks (spills) were not tested on the stateless surface.
+  - The scratch pointer in the commands is 0, so that g0.5 is the offset of the thread in the buffer (`scratch_surface()`). Accesses
+    outside of it read 0 and write nothing. Scattered messages need no header then.
+  - The table of a stage with scratch memory has all 256 entries, with null surfaces where nothing is used. The entry count in the
+    commands is only for prefetching (PRM volume 2b) and stays at the used ones.
 - Compute shaders run through the media pipeline (`render_compute.cc`): `MEDIA_VFE_STATE`, push constants by `MEDIA_CURBE_LOAD`,
   `GPGPU_WALKER`, shared memory in an L3 partition. Images are raw buffers (`HwCaps::raw_images`), the program packs and unpacks
   the texels: typed reads do not have all formats. The PRM (3D-Media-GPGPU Engine, p. 213) has two lists with the same title and an
