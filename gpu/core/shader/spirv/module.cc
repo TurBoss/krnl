@@ -693,7 +693,7 @@ bool Front::define_type(const In& in) {
             if (e->depth + 1 > t.depth) t.depth = static_cast<uint8_t>(e->depth + 1);
             members_.push(mb);
         }
-        t.slots = slot;
+        t.slots = t.count ? slot : 1; // of padding, so that the slots bound what a walk through the members visits
         if (t.block || !opt_.opengl) t.elems = 1; // a block is one descriptor
         if (!mhead_.empty()) {
             for (uint32_t r = mhead_[in[1]]; r != kNo; r = mrecs_[r].next) {
@@ -977,6 +977,18 @@ bool Front::spec_op(const In& in) {
     return true;
 }
 
+// Inputs and outputs the entry point does not list are those of another one in the module
+bool Front::mark_interface() {
+    const In e = fetch(entry_);
+    uint32_t words;
+    if (!str_ok(e, 3, words)) return fail("bad entry point");
+    for (uint32_t i = 3 + words; i < e.wc; ++i) {
+        if (e[i] >= bound_) return fail("id out of bounds", e[i]);
+        ids_[e[i]].listed = 1;
+    }
+    return true;
+}
+
 bool Front::define_var(const In& in, bool local) {
     if (in.wc < 4) return fail("short instruction", in.op);
     Id& x = id(in[2]);
@@ -987,6 +999,10 @@ bool Front::define_var(const In& in, bool local) {
     const Type* t = ty(vtype);
     if (!t) return false;
     if (local != (sc == ScFunction)) return fail("bad variable storage class", sc);
+    if (((sc == ScInput || sc == ScOutput) && !x.listed) || (sc == ScWorkgroup && m_.stage != Stage::kCompute)) {
+        x.kind = kIdIgnore;
+        return true;
+    }
     Var v;
     v.id = in[2], v.sc = sc, v.type = vtype;
     if (opt_.opengl && !gl_var(v, *t)) return false;
@@ -1039,7 +1055,6 @@ bool Front::define_var(const In& in, bool local) {
         if (!opt_.opengl) v.backing = kBRes;
         break;
     case ScWorkgroup: {
-        if (m_.stage != Stage::kCompute) return fail("workgroup variable outside a compute shader");
         const uint32_t size = mem_size(vtype);
         if (size == kNo || size > (1u << 16) - shared_) return fail("too much shared memory");
         v.backing = kBShared, v.base = shared_;
@@ -1095,7 +1110,7 @@ bool Front::collect_io(uint32_t type, const Deco& d, uint32_t& loc, uint32_t slo
     if (!t || depth > kMaxTypeDepth) return fail("bad interface type");
     switch (t->kind) {
     case kTBool: case kTInt: case kTFloat: case kTVec: {
-        const uint32_t words = uint32_t{t->comps} << t->wide, at = depth == 0 ? d.component : 0;
+        const uint32_t words = uint32_t{t->comps} << t->wide, at = d.component;
         if (at > 3 || at + words > 4 * t->slots || (t->wide && at & 1)) return fail("bad Component decoration");
         return words_io(*t, slot, loc, builtin, static_cast<uint8_t>(at), flags);
     }
@@ -1517,7 +1532,7 @@ bool Front::run() {
     for (uint32_t& d : deco_index_) d = kNo;
     upper_left_ = opt_.stage != Stage::kFragment;
     tess_ = opt_.tess;
-    if (!pass_a() || (tess_stage() && !tess_modes()) || !finish_decorations() || !pass_b()) return false;
+    if (!pass_a() || (tess_stage() && !tess_modes()) || !finish_decorations() || !mark_interface() || !pass_b()) return false;
     if (opt_.opengl ? !gl_interface() : opt_.stage == Stage::kFragment && !upper_left_) return opt_.opengl ? false : fail("fragment shader without OriginUpperLeft");
     if (opt_.stage == Stage::kCompute && !compute_modes()) return false;
     if (opt_.stage == Stage::kGeometry && gs_modes_ != 7) return fail("geometry shader without primitive types or vertex count");

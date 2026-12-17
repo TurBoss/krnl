@@ -141,6 +141,7 @@ uint32_t Front::gl_unit(uint32_t var, uint32_t elem) {
 
 uint32_t Front::counter_key(uint32_t var, bool writes) {
     const uint32_t binding = deco(vars_[var].id).binding;
+    vars_[var].used = 1;
     for (uint32_t i = 0; i < sbufs_.size(); ++i)
         if (sbufs_[i].counter && deco(vars_[sbufs_[i].var].id).binding == binding) return sbufs_[i].writes |= writes, i;
     if (sbufs_.size() >= 32) return fail("too many storage and atomic counter buffers"), kNo;

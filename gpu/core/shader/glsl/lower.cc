@@ -3287,12 +3287,7 @@ bool Lower::run(LowerIn& in) {
         if (m.output(io.sem, io.index, io.mask) == had) emit(Op::kMov, odst(had, io.mask), src(fimm(0.0f)));
     }
     if (m.stage == Stage::kFragment) {
-        bool late = false;
-        for (const Inst& i : m.code) late |= i.op == Op::kKill;
-        for (const Io& o : m.outputs) late |= o.sem == Sem::kDepth || o.sem == Sem::kSampleMask;
-        for (const StorageBuf& b : m.sbufs) late |= b.writes;
-        for (const Image& i : m.images) late |= i.writes;
-        m.early_depth = !late || (sh.flags & kShEarlyTests);
+        m.early_depth = early_tests(m, sh.flags & kShEarlyTests);
         m.color0_all = (sh.flags & kShFragColor) != 0;
     }
     if (m.failed()) fail("out of memory");
@@ -3437,12 +3432,25 @@ void collect_uses(const Shader& sh, Vec<Use>& uses, Vec<uint8_t>& fn_used) {
     uses.resize(sh.syms.size());
     fn_used.clear();
     fn_used.resize(sh.fns.size());
+    if (sh.flags & kShSpirv) { // compile_spirv() found them in the IR
+        for (uint32_t i = 0; i < sh.syms.size(); ++i) uses[i].flags = sh.syms[i].flags;
+        return;
+    }
     UseWalk w{sh, uses, fn_used};
     for (uint32_t d : sh.inits) w.stmt(d);
     if (sh.main != kNone) {
         fn_used[sh.main] = 1;
         w.stmt(sh.fns[sh.main].body);
     }
+}
+
+bool early_tests(const Module& m, bool forced) {
+    bool late = false;
+    for (const Inst& i : m.code) late |= i.op == Op::kKill;
+    for (const Io& o : m.outputs) late |= o.sem == Sem::kDepth || o.sem == Sem::kSampleMask;
+    for (const StorageBuf& b : m.sbufs) late |= b.writes;
+    for (const Image& i : m.images) late |= i.writes;
+    return !late || forced;
 }
 
 bool lower_shader(LowerIn& in, Module& m) {

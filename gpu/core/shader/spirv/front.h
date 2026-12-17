@@ -25,6 +25,7 @@ struct Id {
     uint8_t kind = kIdNone;
     uint8_t local = 0; // result of a function body instruction (reset per inlined call)
     uint8_t phi = 0;
+    uint8_t listed = 0; // in the interface of the entry point
     uint32_t type = 0; // result type id
     uint32_t a = 0;    // payload: type / cpool slot / srcs index / ptr / res / func / block
     uint32_t blk = kNo; // defining block of a phi
@@ -221,6 +222,7 @@ public:
     bool define_const(const In& in);
     bool spec_op(const In& in);
     bool define_var(const In& in, bool local);
+    bool mark_interface();
     bool assign_bindings();
     bool map_input(Var& v);
     bool collect_io(uint32_t type, const Deco& d, uint32_t& loc, uint32_t slot, uint16_t flags, uint32_t builtin, uint32_t depth);
