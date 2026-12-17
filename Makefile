@@ -633,6 +633,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/scsi_lsi.o \
 	$(USER_DIR)/scsi_aic7xxx.o \
 	$(USER_DIR)/blk_usb_msc.o \
+	$(USER_DIR)/blk_usb_uas.o \
 	$(USB_CLIENT_OBJS) \
 	$(USER_DIR)/firewire_core.o \
 	$(USER_DIR)/firewire_ohci.o \
@@ -662,7 +663,11 @@ $(USER_DIR)/blk_pata.o: blk/drivers/pata/driver.cc blk/drivers/blk_drv.h user/co
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_usb_msc.o: blk/drivers/usb-msc/driver.cc blk/drivers/blk_drv.h $(USB_HDRS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+$(USER_DIR)/blk_usb_msc.o: blk/drivers/usb-msc/driver.cc blk/drivers/blk_drv.h blk/drivers/usb-uas/uas.h blk/scsi/scsi.h $(USB_HDRS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -Iusb -c $< -o $@
+
+$(USER_DIR)/blk_usb_uas.o: blk/drivers/usb-uas/driver.cc blk/drivers/blk_drv.h blk/drivers/usb-uas/uas.h blk/scsi/scsi.h $(USB_HDRS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -Iusb -c $< -o $@
 

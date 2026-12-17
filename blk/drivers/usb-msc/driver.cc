@@ -5,6 +5,7 @@
 #include "drivers/blk_drv.h"
 #include "common/mem.h"
 #include "core/usb_client.h"
+#include "drivers/usb-uas/uas.h"
 
 namespace blk {
 namespace {
@@ -127,12 +128,17 @@ BlkDev* open_disk(const abi::UsbDevInfo& info, const usb::UsbMscEndpoint& ep) {
     if (!d) return nullptr;
     d->hcd = usb::client_open(info);
     d->ep = ep;
-    if (!d->hcd || !usb::client_claim(d->hcd, ep.iface_num, "blk-srv") || !msc_start(d)) {
+    auto select = [&] {
+        return !ep.alt || d->hcd->control_xfer(d->hcd, info.addr, static_cast<usb::UsbSpeed>(info.speed), info.ep0_max_pkt,
+                                               usb::make_setup(0x01u, usb::kReqSetInterface, ep.alt, ep.iface_num, 0u), nullptr, 0u) >= 0;
+    };
+    if (!d->hcd || !usb::client_claim(d->hcd, ep.iface_num, "blk-srv") || !select() || !msc_start(d)) {
         usb::client_close(d->hcd);
         usr::destroy(d);
         return nullptr;
     }
     d->base.name = "usb-msc";
+    d->base.max_copy_bytes = 4096u;
     d->base.read_sector = msc_read_sector;
     d->base.write_sector = msc_write_sector;
     return &d->base;
@@ -148,10 +154,23 @@ size_t probe_usb_msc(abi::IoRing& ring, BlkDev** out, size_t max) {
     for (uint32_t id = 0; n < max && usb::client_next(id, &info); id = info.id) {
         usr::Vec<uint8_t> cfg;
         usb::UsbFunctions f;
+        usr::Vec<usb::UsbUasFunction> uas;
         if (!usb::client_selected_config(info, &cfg)) continue;
-        usb::parse_functions(cfg.data(), static_cast<uint16_t>(cfg.size()), &f);
+        const auto len = static_cast<uint16_t>(cfg.size());
+        usr::Vec<uint8_t> taken; // interfaces in use by USB Attached SCSI; most offer Bulk-Only as well
+        (void)usb::parse_uas(cfg.data(), len, &uas);
+        for (const usb::UsbUasFunction& fn : uas) {
+            if (n >= max || !uas_suitable(info, cfg.data(), fn) || (out[n] = open_uas_disk(info, fn)) == nullptr) continue;
+            ++n;
+            (void)taken.push(fn.iface_num);
+        }
+        auto is_taken = [&](uint8_t iface) {
+            for (const uint8_t t : taken) if (t == iface) return true;
+            return false;
+        };
+        usb::parse_functions(cfg.data(), len, &f);
         for (const usb::UsbMscEndpoint& ep : f.msc) {
-            if (n < max && ep.present() && (out[n] = open_disk(info, ep)) != nullptr) ++n;
+            if (n < max && ep.present() && !is_taken(ep.iface_num) && (out[n] = open_disk(info, ep)) != nullptr) ++n;
         }
     }
     return n;
