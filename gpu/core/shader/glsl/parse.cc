@@ -40,6 +40,7 @@ struct Quals {
     uint8_t mem = 0;                     // kMem*
     uint8_t format = 0;                  // image format: index into kImageFormats + 1
     bool early = false;                  // layout(early_fragment_tests)
+    uint16_t blend = 0;                  // layout(blend_support_*): bit per kBlendSupport entry
     bool sub = false;                    // 'subroutine', for a function with nsub types at sub_types in Shader::lists
     uint32_t sub_types = 0, nsub = 0;
     uint32_t sub_type = kNone;           // type of a subroutine uniform, a Function
@@ -1558,6 +1559,11 @@ struct GsLayout {
     GsPrim prim;
     uint8_t use;
 };
+// GLSL ES 3.20 section 4.4.2.3, in the order of the KHR_blend_equation_advanced equations
+static constexpr const char* kBlendSupport[] = {"blend_support_multiply", "blend_support_screen", "blend_support_overlay", "blend_support_darken",
+                                                "blend_support_lighten", "blend_support_colordodge", "blend_support_colorburn", "blend_support_hardlight",
+                                                "blend_support_softlight", "blend_support_difference", "blend_support_exclusion", "blend_support_hsl_hue",
+                                                "blend_support_hsl_saturation", "blend_support_hsl_color", "blend_support_hsl_luminosity"};
 static constexpr GsLayout kGsLayouts[] = {
     {"points", GsPrim::kPoints, 3}, {"lines", GsPrim::kLines, 1}, {"lines_adjacency", GsPrim::kLinesAdj, 1},
     {"triangles", GsPrim::kTriangles, 1}, {"triangles_adjacency", GsPrim::kTrianglesAdj, 1},
@@ -1649,6 +1655,14 @@ bool Parser::parse_layout(Quals& q, uint8_t member) {
             if (f) q.format = f;
             if (f || early) continue;
         }
+        if (sh.es3 >= 320 && sh.stage == Stage::kFragment && !member) {
+            uint16_t bit = 0;
+            for (uint32_t k = 0; k < sizeof(kBlendSupport) / sizeof(kBlendSupport[0]); ++k)
+                if (named(kBlendSupport[k])) bit = static_cast<uint16_t>(1u << k);
+            if (named("blend_support_all_equations")) bit = (1u << sizeof(kBlendSupport) / sizeof(kBlendSupport[0])) - 1;
+            q.blend |= bit;
+            if (bit) continue;
+        }
         const bool gs = sh.stage == Stage::kGeometry && sh.v150() && !member;
         if (gs) {
             uint8_t bit = 0;
@@ -1725,6 +1739,7 @@ bool Parser::check_layout(const Quals& q) {
     const bool uni = q.q == Qual::kUniform || buf, size = q.size_x != kNone || q.size_y != kNone || q.size_z != kNone;
     if (size && (q.q != Qual::kIn || sh.stage != Stage::kCompute || !is(T::kSemi))) return bad("the local size only applies to 'in' alone in compute shaders");
     if (q.early && (q.q != Qual::kVarying || !q.io || !is(T::kSemi))) return bad("layout(early_fragment_tests) only applies to 'in' alone");
+    if (q.blend && (q.q != Qual::kFragOut || !is(T::kSemi))) return bad("layout(blend_support_*) only applies to 'out' alone");
     if (q.format && (!uni || buf)) return bad("format layout qualifiers only apply to image uniforms");
     if (q.packing == Packing::kStd430 && !buf) return bad("layout(std430) only applies to shader storage blocks");
     if (buf && q.loc != kNone) return bad("layout(location) does not apply to shader storage blocks");
@@ -2218,6 +2233,10 @@ void Parser::stage_layout(const Quals& q) {
     if (q.size_x != kNone || q.size_y != kNone || q.size_z != kNone) return local_size(q);
     if (q.early) {
         sh.flags |= kShEarlyTests;
+        return;
+    }
+    if (q.blend) {
+        sh.blend_support |= q.blend;
         return;
     }
     if (q.tess || q.vertices != kNone) return tess_layout(q);
