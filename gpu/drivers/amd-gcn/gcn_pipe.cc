@@ -1757,14 +1757,14 @@ void gs_reset(Emit&& emit) {
 // samples with kPipeRsMultisample, else every sample follows the pixel centre. The standard locations (gpu::pipe)
 // in 1/16 pixel from the centre for all four pixels of the quad, centroid priority by distance from the centre.
 // Registers change only with their values (gcn_emit_static_init resets the copy in GcnDev).
-void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0, bool iter) {
+void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0, bool iter, bool dst_linear) {
     auto emit = [d](uint32_t dw) { gcn_ring_emit(d, dw); };
     const uint32_t n = P::target_samples(st), ln = static_cast<uint32_t>(__builtin_ctz(n));
     const bool on = n > 1u && (st.rs.flags & abi::kPipeRsMultisample);
     static constexpr uint32_t kMaxDist[4] = {0u, 4u, 6u, 7u};
     GcnMsaaRegs r;
     if (n > 1u) {
-        r.eqaa = ln | ln << 8 | ln << 12 | 1u << 16 | 1u << 17 | 1u << 20; // anchors, mask export, alpha to mask
+        r.eqaa |= ln | ln << 8 | ln << 12; // anchors, mask export, alpha to mask
         r.locs_n = n;
     }
     if (on) {
@@ -1817,10 +1817,9 @@ void emit_msaa(GcnDev* d, const P::State& st, const P::Blend& b0, bool int0, boo
         pm4_set_context_reg_seq(emit, kCtxPaScAaMaskX0Y0X1Y0, v, 2u);
     }
     if (r.a2m != c.a2m) pm4_set_context_reg(emit, 0x28B70u, r.a2m); // DB_ALPHA_TO_MASK
-    if (r.iter != c.iter) {
-        pm4_set_context_reg(emit, kCtxPaScModeCntl1, kGcnPaScModeCntl1 | (r.iter ? 1u << 16 : 0u));
-        pm4_set_context_reg(emit, kCtxSpiBarycCntl, r.iter ? 2u << 16 : 0u);
-    }
+    r.mode1 = gcn_sc_mode_cntl1(gcn_tile_pipes(d), dst_linear, r.iter);
+    if (r.mode1 != c.mode1) pm4_set_context_reg(emit, kCtxPaScModeCntl1, r.mode1);
+    if (r.iter != c.iter) pm4_set_context_reg(emit, kCtxSpiBarycCntl, r.iter ? 2u << 16 : 0u);
     c = r;
 }
 
@@ -2042,6 +2041,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     // 4. Color Targets (CB_COLOR0..n) + Blend State
     uint32_t fb_w = 0u, fb_h = 0u;
     uint32_t target_mask = 0u;
+    bool dst_linear = false;
     uint32_t shader_mask = 0u;
     const bool dual = dual_src(st) && fs->dual_src;
     for (uint32_t i = 0u; i < kPipeMaxTargets; ++i) {
@@ -2072,7 +2072,9 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
                 8u, // TILE_MODE_INDEX = 8 (ARRAY_LINEAR_ALIGNED)
             };
             GcnMsLayout ml;
-            if (ms_surf_layout(d, s, ml)) {
+            const bool ms_cb = ms_surf_layout(d, s, ml);
+            dst_linear |= !ms_cb;
+            if (ms_cb) {
                 // 2D macro tiles without FMASK and compression: FMASK and CMASK registers as radeonsi without FMASK
                 const uint32_t ns = static_cast<uint32_t>(__builtin_ctz(s.samples));
                 const uint32_t pt = ml.c.pitch / 8u - 1u, sl = ml.c.pitch / 8u * (ml.c.height / 8u) - 1u;
@@ -2291,7 +2293,7 @@ bool pipe_draw_hook(FbDev* self, P::State& st, const P::Draw& dr) {
     const bool msaa = P::target_samples(st) > 1u && (st.rs.flags & abi::kPipeRsMultisample);
     pm4_set_context_reg(emit, kCtxPaScModeCntl0, (stipple ? 1u << 2 : 0u) | (msaa ? 1u : 0u)); // LINE_STIPPLE, MSAA_ENABLE
     emit_msaa(d, st, st.blend[0], st.ncolor && st.color[0].valid() && P::fmt_is_integer(st.color[0].fmt),
-              fs->raster & kGcnFsPerSample);
+              fs->raster & kGcnFsPerSample, dst_linear);
     // the stipple needs SWITCH_ON_EOP (and WD_SWITCH_ON_EOP from CIK)
     // PARTIAL_VS_WAVE_ON with a GS on GFX8, which radeonsi needs on Tonga, Fiji and Polaris against a hang
     const uint32_t ia_multi = 0x7Fu | (stipple ? (1u << 17) | (d->gen != GcnGen::kSi ? 1u << 20 : 0u) : 0u) |
