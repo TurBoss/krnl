@@ -5022,6 +5022,113 @@ void test_storage_graphics(bool big) {
     for (uint32_t i = big ? 2 : 0; i < 3; ++i) free_buffer(b[i]);
 }
 
+// Stores and atomics of vertex and fragment shaders: counters, per-vertex and per-pixel results in storage buffers
+// and a storage image, read on the host after the submission
+void test_graphics_stores() {
+    g_test = "graphics-stores";
+    if (!C.features.vertexPipelineStoresAndAtomics || !C.features.fragmentStoresAndAtomics) {
+        printf("[vksuite] skip %s: vertex %u fragment %u\n", g_test, C.features.vertexPipelineStoresAndAtomics,
+               C.features.fragmentStoresAndAtomics);
+        return;
+    }
+    VkFormatProperties fp;
+    vkGetPhysicalDeviceFormatProperties(C.phys, VK_FORMAT_R32_UINT, &fp);
+    if (!check(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, "R32_UINT storage images")) return;
+    const VkDescriptorSetLayoutBinding lb[3] = {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+                                                {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                                                {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
+    VkDescriptorSetLayoutCreateInfo lci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    lci.bindingCount = 3, lci.pBindings = lb;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    check_vk(vkCreateDescriptorSetLayout(C.dev, &lci, nullptr, &dsl), "vkCreateDescriptorSetLayout");
+    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plci.setLayoutCount = 1, plci.pSetLayouts = &dsl;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
+    const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
+    VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pci.maxSets = 1, pci.poolSizeCount = 2, pci.pPoolSizes = ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    vkCreateDescriptorPool(C.dev, &pci, nullptr, &pool);
+    VkDescriptorSetAllocateInfo sai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    sai.descriptorPool = pool, sai.descriptorSetCount = 1, sai.pSetLayouts = &dsl;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    check_vk(vkAllocateDescriptorSets(C.dev, &sai, &set), "vkAllocateDescriptorSets");
+    Buf vb = make_buffer(16 + 6 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), fb = make_buffer(4 + W * H * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    memset(vb.map, 0, vb.size), memset(fb.map, 0, fb.size);
+    Img img = make_image(VK_FORMAT_R32_UINT, W, H, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    const VkDescriptorBufferInfo bi[2] = {{vb.buf, 0, VK_WHOLE_SIZE}, {fb.buf, 0, VK_WHOLE_SIZE}};
+    const VkDescriptorImageInfo ii{VK_NULL_HANDLE, img.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
+    w[0].dstSet = set, w[0].descriptorCount = 2, w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, w[0].pBufferInfo = bi;
+    w[1].dstSet = set, w[1].dstBinding = 2, w[1].descriptorCount = 1, w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    w[1].pImageInfo = &ii;
+    vkUpdateDescriptorSets(C.dev, 2, w, 0, nullptr);
+    VkShaderModule vs = MODULE(kSpv_stores_vert), fs = MODULE(kSpv_stores_frag);
+    Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
+    VkFramebuffer fbo = make_fb(rp, &rt.view, 1);
+    PipeDesc pd;
+    pd.vs = vs, pd.fs = fs, pd.layout = layout, pd.rp = rp;
+    VkPipeline p = make_pipeline(pd);
+    if (!check(p != VK_NULL_HANDLE, "pipeline with vertex and fragment stores")) return;
+    quad(reinterpret_cast<Vtx*>(G.vb.map), -1, -1, 0, 1, 0, 1, 0); // left half
+    begin();
+    barrier(img, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    const VkClearColorValue zero{};
+    const VkImageSubresourceRange all{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(C.cmd, img.img, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
+    barrier(img, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+    const VkClearValue cc = clear_color(0, 0, 0, 0);
+    begin_pass(rp, fbo, &cc, 1);
+    vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+    vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+    bind_vb();
+    vkCmdDraw(C.cmd, 6, 1, 0, 0);
+    vkCmdEndRenderPass(C.cmd);
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(C.cmd, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                         &mb, 0, nullptr, 0, nullptr);
+    submit();
+    const auto* v = reinterpret_cast<const uint32_t*>(vb.map);
+    char msg[128];
+    snprintf(msg, sizeof(msg), "vertex invocations counted: %u, at least 6", v[0]);
+    check(v[0] >= 6, msg);
+    bool pos = true;
+    const float* f = reinterpret_cast<const float*>(vb.map + 16);
+    const Vtx* q = reinterpret_cast<const Vtx*>(G.vb.map);
+    for (uint32_t i = 0; i < 6; ++i)
+        pos &= f[i * 4] == q[i].x && f[i * 4 + 1] == q[i].y && f[i * 4 + 2] == static_cast<float>(i) && f[i * 4 + 3] == 1.0f;
+    check(pos, "vertex positions stored by gl_VertexIndex");
+    const auto* fr = reinterpret_cast<const uint32_t*>(fb.map);
+    snprintf(msg, sizeof(msg), "fragments counted: %u expected %u", fr[0], W / 2 * H);
+    check(fr[0] == W / 2 * H, msg);
+    Rgba px[W * H];
+    readback(img, VK_IMAGE_LAYOUT_GENERAL, px);
+    const auto* iv = reinterpret_cast<const uint32_t*>(px);
+    uint32_t bad_hits = 0, bad_img = 0;
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x) {
+            const bool in = x < W / 2;
+            bad_hits += fr[1 + y * W + x] != (in ? 1u : 0u);
+            bad_img += iv[y * W + x] != (in ? y * 1000 + x + 1 : 0u);
+        }
+    snprintf(msg, sizeof(msg), "one atomic hit per covered pixel: %u wrong", bad_hits);
+    check(!bad_hits, msg);
+    snprintf(msg, sizeof(msg), "storage image stores of the covered pixels: %u wrong", bad_img);
+    check(!bad_img, msg);
+    vkDestroyPipeline(C.dev, p, nullptr);
+    vkDestroyFramebuffer(C.dev, fbo, nullptr);
+    vkDestroyRenderPass(C.dev, rp, nullptr);
+    vkDestroyShaderModule(C.dev, vs, nullptr);
+    vkDestroyShaderModule(C.dev, fs, nullptr);
+    vkDestroyDescriptorPool(C.dev, pool, nullptr);
+    vkDestroyPipelineLayout(C.dev, layout, nullptr);
+    vkDestroyDescriptorSetLayout(C.dev, dsl, nullptr);
+    free_image(rt), free_image(img), free_buffer(vb), free_buffer(fb);
+}
+
 // 16 sampled and 4 storage images in one fragment shader: 20 texture units, within the per-type minimums
 void test_texture_units() {
     g_test = "texture-units";
@@ -5344,6 +5451,7 @@ extern "C" int main() { // krnl libc entry
         test_storage_graphics(false);
         test_storage_graphics(true);
         test_texture_units();
+        test_graphics_stores();
         shutdown();
     }
     printf("[vksuite] %d checks, %d failures\n", g_checks, g_failures);
