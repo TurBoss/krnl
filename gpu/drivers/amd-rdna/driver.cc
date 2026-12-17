@@ -137,6 +137,19 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     hex(" mec=", d.read(d.regs.mec_cntl));
     hex(" me=", d.read(d.regs.me_cntl));
     hex(" rlc_boot=", d.read(d.regs.rlc_boot));
+    if (d.isa == Isa::kGfx11 && !d.gfx.ready) {
+        // CP state of a graphics ring that failed to start (gc_11_0_0_offset.h)
+        static constexpr struct { const char* name; uint32_t reg; } cp[] = {
+            {" grbm_status=", 0xda4}, {" grbm_status2=", 0xda2}, {" cp_stalled1=", 0xf3d},
+            {" cp_stalled2=", 0xf3e}, {" cp_stalled3=", 0xf3c}, {" cp_busy=", 0xf3f},
+            {" me_hdr=", 0xf41}, {" pfp_hdr=", 0xf42}, {" pfp_ip=", 0xf45}, {" me_ip=", 0xf46},
+            {" rb_rptr=", 0xf60}, {" rb_cntl=", 0x1de1}, {" rb_bell=", 0x1e8d}, {" cp_int0=", 0x1e0a},
+            {" rb_wptr=", 0x1df4}, {" hqd_active=", 0x1e80}, {" hqd_base=", 0x1e86}, {" hqd_rptr=", 0x1e88},
+            {" hqd_cntl=", 0x1e8f}, {" hqd_wptr=", 0x1e91}, {" hqd_mapped=", 0x1e94}, {" hqd_hq0=", 0x1e98},
+            {" mqd_cntl=", 0x1e9a}, {" mqd_base=", 0x1e7e}, {" rb_base=", 0x1de0}, {" rb_active=", 0x1f40},
+        };
+        for (const auto& c : cp) hex(c.name, d.read(d.regs.cp(c.reg)));
+    }
     hex(" q_wptr=", static_cast<uint32_t>(d.queue.wptr));
     if (!d.queue.ready && (d.queue.offset || d.queue.active)) {
         hex(" q_base=", d.queue.base);
