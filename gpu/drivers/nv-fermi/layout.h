@@ -70,8 +70,19 @@ inline Layout tex_layout(abi::PipeFmt fmt, abi::PipeTexTarget target, uint32_t w
     return ly;
 }
 
+// Multisampled images are block-linear images of (w << sx) x (h << sy) samples per layer, sample s of pixel (x, y)
+// at ((x << sx) + (s & 1 | s >> 1 & 2), (y << sy) + (s >> 1 & 1)): envytools g80-surface MS2 2x1, MS4 2x2, MS8 4x2.
+// mode is MULTISAMPLE_MODE and the TIC MULTI_SAMPLE_COUNT (g80_msaa_mode); 0 for other counts.
+struct MsShape {
+    uint32_t sx = 0, sy = 0, mode = 0;
+};
+inline MsShape ms_shape(uint32_t samples) {
+    return samples == 2 ? MsShape{1, 0, 1} : samples == 4 ? MsShape{1, 1, 2} : samples == 8 ? MsShape{2, 1, 3} : MsShape{};
+}
+
 inline Layout tex_layout(const P::Texture& t, uint32_t want = ~0u, Level* out = nullptr) {
-    return tex_layout(t.fmt, t.target, t.width, t.height, t.depth, t.levels, want, out);
+    const MsShape m = ms_shape(t.samples);
+    return tex_layout(t.fmt, t.target, t.width << m.sx, t.height << m.sy, t.depth, t.levels, want, out);
 }
 
 // Storage image slot of a bound image (Sm20 contract, Mesa nvc0_validate_suf / nvc0_set_surface_info): the

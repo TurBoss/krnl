@@ -68,6 +68,7 @@ struct PipeCtx {
     bool cp_tex_dirty = true;    // texture contents changed since the last dispatch
     uint32_t index_bias = 0, restart = ~0u, restart_index = 0;
     Program* null_fs = nullptr; // bound when the state has no fragment shader (depth-only passes)
+    Program *blit_vs = nullptr, *resolve_fs[3] = {}; // multisampled colour resolves of 2, 4 and 8 samples
     // Query reports: 16-byte slots in CPU-visible VRAM pages
     gpu::Vec<Mem> qpages;
     gpu::Vec<uint64_t> qfree;
@@ -114,6 +115,8 @@ bool cb_source(Device& d, uint32_t s, uint32_t b, const P::CBuf& cb, uint64_t& v
 void serialize_if_busy(Device& d);
 bool overlaps(const P::Mem& a, const P::Mem& b);
 void pipe_cs_invocations(Device& d, uint64_t n);
+
+uint32_t pipe_fmt_caps(FbDev*, abi::PipeFmt f);
 
 // compute.cc
 bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp);

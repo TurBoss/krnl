@@ -494,6 +494,8 @@ enum class SuDim : uint8_t { k1d = 0, k2d = 1, kE2d = 3 }; // e2d: x, y and a th
 // One set of constant texel offsets in the s1 tuple after the lod / derivatives, before the reference (emitTEX
 // useOffsets == 1, packed by NVC0LoweringPass::handleTEX)
 [[nodiscard]] constexpr Insn tex_offsets(Insn i) { return i | Insn{1} << 54; }
+// TLD of a multisampled TIC: the sample index follows lod and offsets in s1 (envydis texms, bit 55)
+[[nodiscard]] constexpr Insn tex_ms(Insn i) { return i | Insn{1} << 55; }
 [[nodiscard]] constexpr uint32_t tex_offset_word(const int8_t* o) {
     return (o[0] & 0xfu) | (o[1] & 0xfu) << 4 | (o[2] & 0xfu) << 8;
 }

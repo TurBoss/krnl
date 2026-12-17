@@ -99,7 +99,9 @@ void make_tic(const Device& d, const P::Texture& t, uint32_t* w) {
     case T::k1DArray: type = 0x10000; break;
     case T::k2DArray: type = 0x14000; break;
     case T::kCubeArray: type = 0x20000, depth_field /= 6; break;
-    case T::kBuffer: case T::k2DMS: case T::k2DMSArray: break; // buffers above, multisampling not offered
+    case T::k2DMS: type = 0x4000; break;
+    case T::k2DMSArray: type = 0x14000; break;
+    case T::kBuffer: break; // above
     }
     w[1] = lo(va);
     w[2] = 0x00001000 | 0x40000000 | (t.target == T::kRect ? 0u : 0x80000000u) | hi(va) | type |
@@ -108,7 +110,8 @@ void make_tic(const Device& d, const P::Texture& t, uint32_t* w) {
     w[4] = 0x80000000 | t.width;
     w[5] = (t.height & 0xffff) | (depth_field & 0xfff) << 16 | (t.levels - 1) << 28;
     w[6] = 0x03000000;
-    w[7] = (t.max_level & 0xf) << 4 | (t.base_level & 0xf);
+    // MULTISAMPLE_COUNT: the sizes stay in pixels, TLD takes the sample (envytools g80_texture.xml)
+    w[7] = (t.max_level & 0xf) << 4 | (t.base_level & 0xf) | ms_shape(t.samples).mode << 12;
 }
 
 using nv::g80::make_tsc;
@@ -217,6 +220,7 @@ bool int_target(const P::Surface& s) { return s.valid() && P::fmt_is_integer(s.f
 struct Fb {
     uint32_t w = 0, h = 0;
     bool any_linear = false;
+    uint32_t samples = 0; // of the targets, 0 none bound
 };
 
 // Level extent and address of a render surface; linear surfaces carry their own pitch.
@@ -227,9 +231,19 @@ bool surf_level(const P::Surface& s, Level& lv, Layout& ly) {
         return uint64_t{s.pitch} * s.height <= s.mem.size;
     }
     if (s.level >= s.levels) return false;
-    ly = tex_layout(s.fmt, s.target, s.tex_width, s.tex_height, s.depth, s.levels, s.level, &lv);
+    const MsShape m = ms_shape(s.samples); // multisampled: the extent in samples
+    ly = tex_layout(s.fmt, s.target, s.tex_width << m.sx, s.tex_height << m.sy, s.depth, s.levels, s.level, &lv);
     const uint32_t slices = ly.l3d ? lv.depth : ly.layers;
     return s.layer < slices && ly.size <= s.mem.size;
+}
+
+// Targets render in the sample count they agree on: RT and ZETA sizes count samples, MULTISAMPLE_MODE the pattern
+bool fb_samples(Device& d, Fb& fb, const P::Surface& s) {
+    const uint32_t n = s.samples ? s.samples : 1;
+    if (n > 1 && (s.pitch || !ms_shape(n).mode)) return no(d, "multisampled target layout or count", n);
+    if (fb.samples && fb.samples != n) return no(d, "targets of different sample counts");
+    fb.samples = n;
+    return true;
 }
 
 bool emit_color(Device& d, Pb& pb, uint32_t i, const P::Surface& s, Fb& fb) {
@@ -242,6 +256,7 @@ bool emit_color(Device& d, Pb& pb, uint32_t i, const P::Surface& s, Fb& fb) {
     Layout ly;
     if (!rt) return no(d, "colour target format", ev(s.fmt));
     if (!surf_level(s, lv, ly)) return no(d, "colour target level or size");
+    if (!fb_samples(d, fb, s)) return false;
     if (s.pitch) {
         const uint64_t va = gpu_va(d, kVmBase, s.mem);
         pb.sq(k3d, 0x0800 + i * 0x40, hi(va), lo(va), s.pitch, s.height, rt, 0x1000, 1, 0, 0);
@@ -251,8 +266,9 @@ bool emit_color(Device& d, Pb& pb, uint32_t i, const P::Surface& s, Fb& fb) {
         pb.sq(k3d, 0x0800 + i * 0x40, hi(va), lo(va), lv.width, lv.height, rt, (ly.l3d ? 1u << 16 : 0u) | lv.tile,
               s.layer + 1, static_cast<uint32_t>(ly.layer_stride >> 2), s.layer);
     }
-    fb.w = fb.w < lv.width ? fb.w : lv.width;
-    fb.h = fb.h < lv.height ? fb.h : lv.height;
+    const MsShape m = ms_shape(s.samples);
+    fb.w = fb.w < lv.width >> m.sx ? fb.w : lv.width >> m.sx;
+    fb.h = fb.h < lv.height >> m.sy ? fb.h : lv.height >> m.sy;
     return true;
 }
 
@@ -268,14 +284,16 @@ bool emit_fb(Device& d, Pb& pb, const P::State& st, Fb& fb) {
         if (fb.any_linear || z.pitch) return no(d, "linear colour or depth target with a depth target");
         if (!tex_fmt(z.fmt).zeta) return no(d, "depth target format", ev(z.fmt));
         if (!surf_level(z, lv, ly)) return no(d, "depth target level or size");
+        if (!fb_samples(d, fb, z)) return false;
         const uint64_t va = gpu_va(d, bl_base(z.fmt), z.mem) + lv.off;
         const bool two_d = z.target == abi::PipeTexTarget::k2D || z.target == abi::PipeTexTarget::kRect;
         pb.sq(k3d, 0x0fe0, hi(va), lo(va), tex_fmt(z.fmt).zeta, lv.tile, static_cast<uint32_t>(ly.layer_stride >> 2));
         pb.imm(k3d, 0x1538, 1);
         pb.sq(k3d, 0x1228, lv.width, lv.height, (two_d ? 1u << 16 : 0u) | (z.layer + 1));
         pb.sq(k3d, 0x179c, z.layer);
-        fb.w = fb.w < lv.width ? fb.w : lv.width;
-        fb.h = fb.h < lv.height ? fb.h : lv.height;
+        const MsShape m = ms_shape(fb.samples);
+        fb.w = fb.w < lv.width >> m.sx ? fb.w : lv.width >> m.sx;
+        fb.h = fb.h < lv.height >> m.sy ? fb.h : lv.height >> m.sy;
     } else {
         pb.imm(k3d, 0x1538, 0);
     }
@@ -288,7 +306,7 @@ bool emit_fb(Device& d, Pb& pb, const P::State& st, Fb& fb) {
     if (fb.w > 16384) fb.w = fb.h = 16384;
     pb.sq(k3d, 0x0ff4, fb.w << 16, fb.h << 16);
     pb.sq(k3d, 0x121c, 076543210u << 4 | count);
-    pb.imm(k3d, 0x15d0, 0);
+    pb.imm(k3d, 0x15d0, ms_shape(fb.samples).mode);
     return true;
 }
 
@@ -322,13 +340,22 @@ void emit_viewport(Pb& pb, const P::State& st) {
     }
 }
 
+// MULTISAMPLE_ENABLE, MSAA_MASK and MULTISAMPLE_CTRL (gf100_3d.xml); alpha to coverage and alpha to one also apply
+// to single-sampled targets (pipe contract, as nv-tesla)
+void emit_ms(Pb& pb, const P::State& st, uint32_t samples) {
+    const bool ms = samples > 1, alpha = st.ms.alpha_to_coverage || st.ms.alpha_to_one;
+    const uint32_t m = st.ms.mask & 0xffffu;
+    pb.imm(k3d, 0x1534, (ms && (st.rs.flags & abi::kPipeRsMultisample)) || (!ms && alpha) ? 1 : 0);
+    pb.sq(k3d, 0x0fbc, m, m, m, m);
+    pb.imm(k3d, 0x153c, (st.ms.alpha_to_coverage ? 1u : 0u) | (st.ms.alpha_to_one ? 0x10u : 0u));
+}
+
 void emit_raster(Pb& pb, const P::Raster& rs) {
     const uint32_t f = rs.flags;
     pb.imm(k3d, 0x1684, (f & abi::kPipeRsFlatFirst) ? 0 : 1);
     pb.imm(k3d, 0x1688, 0);
     pb.imm(k3d, 0x2600, 0);
     pb.sq(k3d, 0x13a8, (f & abi::kPipeRsClampFragColor) ? 0x11111111u : 0u); // FRAG_COLOR_CLAMP_EN (nvc0_state.c)
-    pb.imm(k3d, 0x1534, 0);
     pb.imm(k3d, 0x037c, (f & abi::kPipeRsDiscard) ? 0 : 1); // RASTERIZE_ENABLE
     const bool smooth = f & abi::kPipeRsLineSmooth;
     pb.imm(k3d, 0x1570, smooth ? 1 : 0);
@@ -814,6 +841,7 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
             !same(&l.scissor, &st.scissor, sizeof(st.scissor)) || (l.rs.flags ^ st.rs.flags) & abi::kPipeRsClipHalfZ)
             emit_viewport(pb, st);
         if (!c.valid || !same(&l.rs, &st.rs, sizeof(st.rs))) emit_raster(pb, st.rs);
+        emit_ms(pb, st, fb.samples);
         if (!c.valid || l.rs.clip_mask != st.rs.clip_mask || c.last_prog[0] != progs[0])
             pb.sq(k3d, 0x1510, st.rs.clip_mask & progs[0]->clip_mask);
         bool ints_same = true; // integer targets turn blending off
@@ -1043,6 +1071,10 @@ bool pipe_copy(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
 
 uint64_t pipe_tex_size(FbDev*, const P::Texture& t) {
     if (!P::fmt_is_texture(t.fmt) || !tex_fmt(t.fmt).size || !t.levels || t.levels > 15) return 0;
+    if (t.samples > 1 && (!(pipe_fmt_caps(nullptr, t.fmt) & abi::kFmtCapMultisample) || !ms_shape(t.samples).mode ||
+                          t.levels != 1 || (t.target != abi::PipeTexTarget::k2DMS && t.target != abi::PipeTexTarget::k2DMSArray &&
+                                            t.target != abi::PipeTexTarget::k2D)))
+        return 0;
     return align_up(tex_layout(t).size, 4096);
 }
 
@@ -1150,7 +1182,7 @@ bool surf_2d(Device& d, Pb& pb, uint32_t mthd, const P::Surface& s, uint32_t fmt
         pb.sq(k2d, mthd, fmt, 1);
         pb.sq(k2d, mthd + 0x14, s.pitch, s.width, s.height, hi(va), lo(va));
     } else {
-        const uint64_t va = gpu_va(d, kVmBlBase, s.mem) + lv.off + (ly.l3d ? 0 : uint64_t{s.layer} * ly.layer_stride);
+        const uint64_t va = gpu_va(d, bl_base(s.fmt), s.mem) + lv.off + (ly.l3d ? 0 : uint64_t{s.layer} * ly.layer_stride);
         pb.sq(k2d, mthd, fmt, 0, lv.tile, lv.depth, ly.l3d ? s.layer : 0);
         pb.sq(k2d, mthd + 0x18, lv.width, lv.height, hi(va), lo(va));
     }
@@ -1195,6 +1227,158 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     if (!c.rt_written.push(dst.mem)) c.rt_written.clear();
     c.tex_dirty = c.gr_busy = true;
     return true;
+}
+
+// ---- multisampled blits (kPipeBlitRegion) ----
+// The samples of a pixel are a 2^sx x 2^sy block of a plain block-linear image (envytools g80-surface): copies
+// between equal counts, from 1 to all samples and of sample 0 run on the 2D engine in sample space; colour
+// resolves average the samples in a draw that fetches each with TLD.
+
+// 2D surface format copying texels of this size unconverted (the same format on both sides)
+uint32_t raw_2d(uint32_t bytes) {
+    return bytes == 1 ? 0xf3u : bytes == 2 ? 0xeeu : bytes == 4 ? 0xcfu : bytes == 8 ? 0xcau : bytes == 16 ? 0xc0u : 0u;
+}
+
+// Destination pixels [x0, x0 + w) x [y0, y0 + h) from source pixels shifted by (ox, oy): spans of 2D positions
+// (centre origin, pixel i reads o + step * i) on the sample grids of both surfaces
+bool ms_blit_2d(Device& d, const P::Surface& dst, const P::Surface& src, uint32_t df, uint32_t sf, uint32_t x0, uint32_t y0,
+                uint32_t w, uint32_t h, int32_t ox, int32_t oy) {
+    PipeCtx& c = ctx(d);
+    const MsShape md = ms_shape(dst.samples), ms = ms_shape(src.samples);
+    nv::g80::BlitSpan xs[2], ys[2];
+    uint32_t nx = 1, ny = 1;
+    const uint32_t sx0 = static_cast<uint32_t>(int32_t(x0) + ox), sy0 = static_cast<uint32_t>(int32_t(y0) + oy);
+    if (md.mode && !ms.mode) { // every sample of a pixel from it: GL nearest upscaling
+        nx = nv::g80::blit_axis(x0 << md.sx, w << md.sx, sx0, w, false, true, xs);
+        ny = nv::g80::blit_axis(y0 << md.sy, h << md.sy, sy0, h, false, true, ys);
+    } else { // equal counts sample by sample, or sample 0 (the block's top-left) of each pixel
+        const uint32_t kx = md.mode ? 1u : 1u << ms.sx, ky = md.mode ? 1u : 1u << ms.sy;
+        xs[0] = {x0 << md.sx, w << md.sx, int64_t{sx0} << ms.sx << 32, int64_t{kx} << 32};
+        ys[0] = {y0 << md.sy, h << md.sy, int64_t{sy0} << ms.sy << 32, int64_t{ky} << 32};
+    }
+    serialize_if_busy(d);
+    Pb pb(d, 32 + 4 * 13);
+    if (!pb.ok()) return no(d, "push buffer");
+    if (!surf_2d(d, pb, 0x0200, dst, df) || !surf_2d(d, pb, 0x0230, src, sf)) return false;
+    pb.imm(k2d, 0x02b8, 0);
+    pb.imm(k2d, 0x088c, 0); // point sampling
+    const auto frac32 = [](int64_t v) { return static_cast<uint32_t>(v); };
+    const auto int32 = [](int64_t v) { return static_cast<uint32_t>(static_cast<uint64_t>(v) >> 32); };
+    for (uint32_t j = 0; j < ny; ++j)
+        for (uint32_t i = 0; i < nx; ++i) {
+            const nv::g80::BlitSpan &x = xs[i], &y = ys[j];
+            pb.sq(k2d, 0x08b0, x.d0, y.d0, x.n, y.n, frac32(x.step), int32(x.step), frac32(y.step), int32(y.step),
+                  frac32(x.o), int32(x.o), frac32(y.o), int32(y.o));
+        }
+    if (!c.rt_written.push(dst.mem)) c.rt_written.clear();
+    c.tex_dirty = c.gr_busy = true;
+    return true;
+}
+
+// One triangle over the viewport from the vertex id: (-1, -1), (3, -1), (-1, 3)
+Program* blit_vs(Device& d) {
+    namespace S = gpu::shader;
+    PipeCtx& c = ctx(d);
+    if (c.blit_vs) return c.blit_vs;
+    S::Module m;
+    m.stage = S::Stage::kVertex;
+    const uint32_t id = m.input(S::Sem::kVertexId, 0, S::Interp::kFlat, 0x1);
+    const uint32_t out = m.output(S::Sem::kPosition);
+    const uint32_t k = m.imm_u(1, 2, 1, 0), f = m.imm_f(4.0f, -1.0f, 0.0f, 1.0f), r = m.temp();
+    m.emit(S::Op::kAnd, S::rdst(r, 0x3), S::isrc(id, S::swz_rep(0)), S::msrc(k)); // id & 1, id & 2
+    m.emit(S::Op::kShl, S::rdst(r, 0x2), S::rsrc(r), S::msrc(k, S::swz_rep(2)));  // (id & 2) << 1
+    m.emit(S::Op::kShl, S::rdst(r, 0x1), S::rsrc(r), S::msrc(k, S::swz_rep(1)));  // (id & 1) << 2
+    m.emit(S::Op::kI2F, S::rdst(r, 0x3), S::rsrc(r));
+    m.emit(S::Op::kAdd, S::odst(out, 0x3), S::rsrc(r), S::msrc(f, S::swz_rep(1)));
+    m.emit(S::Op::kMov, S::odst(out, 0xc), S::msrc(f, S::swz(0, 0, 2, 3)));
+    if (!m.failed()) c.blit_vs = program_create(d, m);
+    return c.blit_vs;
+}
+
+// The average of the n samples of source pixel (window position + c0.xy, layer c0.z) of unit 0
+Program* resolve_fs(Device& d, uint32_t n) {
+    namespace S = gpu::shader;
+    PipeCtx& c = ctx(d);
+    Program*& p = c.resolve_fs[__builtin_ctz(n) - 1];
+    if (p) return p;
+    S::Module m;
+    m.stage = S::Stage::kFragment;
+    const uint32_t pos = m.input(S::Sem::kFragCoord, 0, S::Interp::kNoPerspective, 0x3);
+    const uint32_t out = m.output(S::Sem::kColor, 0);
+    m.cbuf(0, 1);
+    m.sampler(0, S::TexTarget::k2DMSArray);
+    const uint32_t r = m.temp(), t = m.temp(), acc = m.temp();
+    m.emit(S::Op::kF2I, S::rdst(r, 0x3), S::isrc(pos));
+    m.emit(S::Op::kIAdd, S::rdst(r, 0x3), S::rsrc(r), S::csrc(0, 0));
+    m.emit(S::Op::kMov, S::rdst(r, 0x4), S::csrc(0, 0));
+    for (uint32_t s = 0; s < n; ++s) {
+        S::Inst& in = m.emit(S::Op::kTxf, S::rdst(s ? t : acc), S::rsrc(r, S::swz(0, 1, 2, 2)), S::msrc(m.imm_u(s, 0, 0, 0)));
+        in.unit = 0, in.target = S::TexTarget::k2DMSArray;
+        if (s) m.emit(S::Op::kAdd, S::rdst(acc), S::rsrc(acc), S::rsrc(t));
+    }
+    m.emit(S::Op::kMul, S::odst(out), S::rsrc(acc), S::msrc(m.imm_f(1.0f / float(n), 0, 0, 0), S::swz_rep(0)));
+    if (!m.failed()) p = program_create(d, m);
+    return p;
+}
+
+bool ms_resolve(Device& d, const P::Surface& dst, const P::Surface& src, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h,
+                int32_t ox, int32_t oy) {
+    Program *vs = blit_vs(d), *fs = resolve_fs(d, src.samples);
+    if (!vs || !fs) return no(d, "resolve programs");
+    P::State st;
+    st.vs = handle(vs), st.fs = handle(fs);
+    st.ncolor = 1, st.color[0] = dst;
+    st.vp = {float(x0), float(y0), float(w), float(h), 0.0f, 1.0f};
+    st.scissor_en = true, st.scissor = {x0, y0, w, h};
+    P::Texture& t = st.tex[1][0].tex;
+    t.mem = src.mem, t.fmt = src.fmt, t.target = abi::PipeTexTarget::k2DMSArray, t.driver_layout = true;
+    t.width = src.tex_width, t.height = src.tex_height, t.depth = src.depth, t.levels = 1, t.samples = src.samples;
+    const uint32_t cb[4] = {static_cast<uint32_t>(ox), static_cast<uint32_t>(oy), src.layer, 0};
+    st.cb[1][0] = {reinterpret_cast<const uint8_t*>(cb), {}, sizeof cb};
+    P::Draw dr;
+    dr.count = 3;
+    return pipe_draw(&d.base, st, dr);
+}
+
+bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
+    Device& d = dev(self);
+    if (dst.samples <= 1 && src.samples <= 1) return false; // pipe_blit and the 2D engine
+    // gpu-srv passes unscaled blits between equal counts or with one side single-sampled
+    const bool mx = (b.dst[0] > b.dst[2]) != (b.src[0] > b.src[2]), my = (b.dst[1] > b.dst[3]) != (b.src[1] > b.src[3]);
+    if (mx || my) return no(d, "mirrored multisampled blit");
+    if (dst.pitch || src.pitch || dst.level || src.level) return no(d, "multisampled blit layout");
+    const auto lo = [](int32_t a, int32_t z) { return a < z ? a : z; };
+    const int32_t dx = lo(b.dst[0], b.dst[2]), dy = lo(b.dst[1], b.dst[3]), ox = lo(b.src[0], b.src[2]) - dx,
+                  oy = lo(b.src[1], b.src[3]) - dy;
+    const int64_t w = b.dst[2] > b.dst[0] ? int64_t{b.dst[2]} - b.dst[0] : int64_t{b.dst[0]} - b.dst[2];
+    const int64_t h = b.dst[3] > b.dst[1] ? int64_t{b.dst[3]} - b.dst[1] : int64_t{b.dst[1]} - b.dst[3];
+    // the destination pixels inside the clip, the destination and the source
+    const auto span = [](int64_t a, int64_t n, int64_t clip0, int64_t clipn, int64_t dn, int64_t o, int64_t sn, uint32_t& p0,
+                         uint32_t& p1) {
+        int64_t s = a, e = a + n;
+        s = s > clip0 ? s : clip0, e = e < clip0 + clipn ? e : clip0 + clipn;
+        s = s > 0 ? s : 0, e = e < dn ? e : dn;
+        s = s > -o ? s : -o, e = e < sn - o ? e : sn - o;
+        p0 = static_cast<uint32_t>(s), p1 = static_cast<uint32_t>(e > s ? e : s);
+    };
+    uint32_t x0, x1, y0, y1;
+    span(dx, w, b.clip.x, b.clip.w, dst.width, ox, src.width, x0, x1);
+    span(dy, h, b.clip.y, b.clip.h, dst.height, oy, src.height, y0, y1);
+    if (x0 == x1 || y0 == y1) return true;
+    const bool zs = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
+    if (zs) { // the whole texels of one depth format; single aspects of packed depth/stencil are not here
+        const uint32_t all = abi::kPipeBlitDepth | (P::fmt_has_stencil(dst.fmt) ? abi::kPipeBlitStencil : 0u);
+        if (dst.fmt != src.fmt || (b.mask & all) != all) return no(d, "multisampled depth/stencil blit aspects");
+        const uint32_t f = raw_2d(P::fmt_info(dst.fmt).bytes);
+        return f && ms_blit_2d(d, dst, src, f, f, x0, y0, x1 - x0, y1 - y0, ox, oy);
+    }
+    const bool resolve = src.samples > 1 && dst.samples <= 1;
+    if (resolve && !P::fmt_is_integer(src.fmt)) return ms_resolve(d, dst, src, x0, y0, x1 - x0, y1 - y0, ox, oy);
+    uint32_t df = tex_fmt(dst.fmt).rt, sf = tex_fmt(src.fmt).rt;
+    if (dst.fmt == src.fmt) df = sf = raw_2d(P::fmt_info(dst.fmt).bytes);
+    if (!df || !sf || (df != sf && (nv::g80::noconv_2d(df) || nv::g80::noconv_2d(sf))))
+        return no(d, "multisampled blit formats dst<<8|src", ev(dst.fmt) << 8 | ev(src.fmt));
+    return ms_blit_2d(d, dst, src, df, sf, x0, y0, x1 - x0, y1 - y0, ox, oy);
 }
 
 // ---- queries (Mesa nvc0_query_hw.c) ----
@@ -1505,10 +1689,17 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
     c.max_storage_range = 1u << 31; // 32-bit offsets in the shader
     c.max_texel_buffer = kTexelBufferMax;
     c.point_size_gran = c.line_width_gran = fu(0.1f);
+    // MS2/MS4/MS8 (g80_msaa_mode); TLD fetches by sample. Locations as Mesa nvc0_get_sample_locations reports them
+    c.sample_counts = 1 | 2 | 4 | 8;
+    c.features |= abi::kPipeFeatTexMs;
+    static constexpr uint8_t kMs2[] = {0x44, 0xcc}, kMs4[] = {0x26, 0x6e, 0xa2, 0xea},
+                             kMs8[] = {0x71, 0x35, 0xd3, 0xb7, 0x59, 0x1f, 0xfb, 0x9d};
+    __builtin_memcpy(c.sample_pos[0], kMs2, sizeof kMs2), __builtin_memcpy(c.sample_pos[1], kMs4, sizeof kMs4);
+    __builtin_memcpy(c.sample_pos[2], kMs8, sizeof kMs8);
 }
 
 // Formats as this backend's draws, textures and vertex fetch accept them: colour targets of nv::g80::rt_fmt
-// (integer ones without blending), texel buffers, no multisampling
+// (integer ones without blending), texel buffers, multisampled targets
 uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     uint32_t c = vtx_fmt(f) ? abi::kFmtCapVertex : 0u;
     if (f == PipeFmt::kNone || f >= PipeFmt::kCount) return c;
@@ -1519,7 +1710,7 @@ uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     if (t.size && !integer) c |= abi::kFmtCapFilter;
     const bool zs = t.zeta != 0;
     const bool colour = rt_code(f) != 0;
-    if (zs || colour) c |= abi::kFmtCapRender;
+    if (zs || colour) c |= abi::kFmtCapRender | abi::kFmtCapMultisample; // uncompressed kinds of any sample count
     if (colour && !integer) c |= abi::kFmtCapBlend;
     return c;
 }
@@ -1537,6 +1728,7 @@ void pipe_hook(Device& d) {
     b.pipe_write = pipe_write;
     b.pipe_copy = pipe_copy;
     b.pipe_blit = pipe_blit;
+    b.pipe_blit_region = pipe_blit_region;
     b.pipe_tex_size = pipe_tex_size;
     b.pipe_tex_write = pipe_tex_write;
     b.pipe_2d_pitch = 128;

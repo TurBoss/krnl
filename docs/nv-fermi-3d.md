@@ -916,8 +916,31 @@ missing. Each step below has to keep its extensions in that list (tmp/run_tests.
   reads back (waiting for it) as its BUFFER_OFFSET. Recording a range drops the positions of ranges it overlaps.
   Quads and polygons are refused, as on nv-tesla; RASTERIZE_ENABLE 0x037c follows kPipeRsDiscard. Later reads of
   the buffers go through the SERIALIZE and cache invalidations that stores take.
+- **Multisampling** (sample_counts 1|2|4|8, kFmtCapMultisample on every colour and depth target format,
+  kPipeFeatTexMs): a multisampled image is a block-linear image of (w << sx) x (h << sy) samples, sample s of a
+  pixel at (s & 1 | s >> 1 & 2, s >> 1 & 1) of its block (envytools g80-surface: MS2 2x1, MS4 2x2, MS8 4x2); one
+  level, targets k2D, k2DMS and k2DMSArray. The uncompressed storage kinds do not depend on the count (Mesa
+  nvc0_choose_tiled_storage_type). RT and ZETA sizes count samples, SCREEN_SCISSOR and the viewport pixels;
+  MULTISAMPLE_MODE 0x15d0 (g80_msaa_mode 0, 1, 2, 3) follows the targets, which have to agree.
+  MULTISAMPLE_ENABLE 0x1534 follows kPipeRsMultisample on multisampled targets and alpha to coverage / one on
+  single-sampled ones (as nv-tesla), MSAA_MASK 0x0fbc x4 holds the low 16 bits of the sample mask,
+  MULTISAMPLE_CTRL 0x153c alpha to coverage (bit 0) and alpha to one (bit 4).
+  Textures are fetched natively: the TIC keeps the pixel sizes with MULTI_SAMPLE_COUNT in word 7 bits 12-15
+  (g80_texture.xml, "dimensions are unaffected"), texelFetch is TLD with the ms flag (bit 55, envydis `texms`)
+  and the sample index after lod and offset in the second tuple (envydis texfsrc2 "l, o, ms"), textureSize a
+  TXQ of level 0. Storage images stay single-sampled (that would take the coordinate math in the shader).
+  Sample locations as Mesa nvc0_get_sample_locations reports them (2x and 8x differ from the standard ones).
+  kPipeBlitRegion blits run in sample space on the 2D engine with point sampling: equal counts sample by
+  sample, single to multisampled with GL nearest upscaling (each sample gets its pixel), and sample 0 of each
+  pixel for depth/stencil and integer resolves (a step of 2^sx samples from the block's corner). Depth/stencil
+  formats copy raw through a colour format of their size (as Mesa's equal-format 2D copies) at their zeta VM
+  alias; a single aspect of a packed depth/stencil format is refused. Colour resolves draw a triangle whose
+  fragment program averages the n samples fetched with TLD (resolve_fs).
 
 UNVERIFIED on hardware:
+- Multisampling: the sample positions, TLD's ms operand order, MULTISAMPLE_ENABLE on single-sampled targets for
+  alpha to coverage, the 2D engine reading and writing zeta kind aliases with colour formats, and point-sampled
+  2D positions on exact sample centres picking that sample.
 - Kind 0xc3 together with ZETA_FORMAT 0x19, and the texture unit reading that kind as ZF32_X24S8 and as 0x05.
 - SEAMLESS_CUBE_MAP in bit 1 of the compute class's TEX_MISC (envytools names it there, Mesa never writes it).
 - That nothing before GK104 has a per-sampler seamless bit (envytools lists only the GK104 TSC bit; Mesa nvc0 takes

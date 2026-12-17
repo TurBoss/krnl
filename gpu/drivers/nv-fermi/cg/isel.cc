@@ -1023,7 +1023,6 @@ void Isel::alu(const Inst& in) {
 // Texture sampling: s0 = [layer] + coordinates, s1 = [lod / bias] + [depth reference] (NVC0LoweringPass::handleTEX)
 void Isel::tex(const Inst& in) {
     pnext_ = 0;
-    if (is_ms(in.target)) return void(fail("multisampled textures are not implemented"));
     const TexInfo t = tex_info(in.target);
     const uint8_t unit = hw_unit(in.unit);
     const bool sat = in.dst.sat && in.op != Op::kTxs; // as the IR interpreter: float_result()
@@ -1063,7 +1062,7 @@ void Isel::tex(const Inst& in) {
     };
 
     if (in.op == Op::kTxs) {
-        const Val lod = reg(src(in, 0, 0), false);
+        const Val lod = is_ms(in.target) ? kZ : reg(src(in, 0, 0), false); // the TIC holds pixel sizes
         const uint32_t r = L_.vreg(popcount4(mask));
         texinst(txq(kPh, R(lod), unit, unit, mask), vr(r), lod, kZ);
         finish(r, mask, false);
@@ -1106,17 +1105,19 @@ void Isel::tex(const Inst& in) {
             c.neg = c.abs = false;
             s0v[n0++] = c;
         }
-        Val lod = src(in, 1, 0);
+        Val lod = src(in, 1, 0); // multisampled: the sample index, as the hardware takes it
         lod.neg = lod.abs = false;
-        const bool lz = lod.k == kZero || in.target == TexTarget::kBuffer; // buffers have no levels
-        Val s1v[2];
+        const bool ms = is_ms(in.target);
+        const bool lz = ms || lod.k == kZero || in.target == TexTarget::kBuffer; // buffers have no levels
+        Val s1v[3];
         unsigned n1 = 0;
         if (!lz) s1v[n1++] = lod;
         if (offs) s1v[n1++] = offw;
+        if (ms) s1v[n1++] = lod;
         const Val a = tuple(s0v, n0), b = tuple(s1v, n1);
         const uint32_t r = L_.vreg(popcount4(mask));
-        texinst(texop(TexOp::kTld, kPh, R(a), R(b), unit, unit, mask, dim, false, lz ? TexLod::kZero : TexLod::kLod),
-                vr(r), a, b);
+        const Insn ti = texop(TexOp::kTld, kPh, R(a), R(b), unit, unit, mask, dim, false, lz ? TexLod::kZero : TexLod::kLod);
+        texinst(ms ? tex_ms(ti) : ti, vr(r), a, b);
         finish(r, mask, false);
         return;
     }
