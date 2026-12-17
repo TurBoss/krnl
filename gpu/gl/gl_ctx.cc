@@ -6377,6 +6377,10 @@ void glDrawBuffers(GLsizei n, const GLenum* bufs) {
     GlFbo* f = find_fbo(g, g.bound_fbo);
     for (GLsizei i = 0; i < n; ++i) {
         const GLenum b = bufs[i];
+        if (b == GL_BACK && es31_ok()) { // the left one
+            if (f || n != 1) return set_err(GL_INVALID_OPERATION);
+            break;
+        }
         // Buffers that name several colour buffers are not accepted, nor one buffer twice
         if (b == GL_FRONT || b == GL_BACK || b == GL_LEFT || b == GL_RIGHT || b == GL_FRONT_AND_BACK)
             return set_err(GL_INVALID_ENUM);
@@ -7153,7 +7157,7 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glShaderStorageBlockBinding),
         GL_PROC(glGetActiveAtomicCounterBufferiv),
         GL_PROC(glBindImageTexture),
-        GL_PROC(glMemoryBarrier), GL_PROC(glTextureBarrier), GL_PROC(glTextureBarrierNV),
+        GL_PROC(glMemoryBarrier), GL_PROC(glMemoryBarrierByRegion), GL_PROC(glTextureBarrier), GL_PROC(glTextureBarrierNV),
         GL_PROC(glMultiDrawArraysIndirectCount), GL_PROC(glMultiDrawArraysIndirectCountARB),
         GL_PROC(glMultiDrawElementsIndirectCount), GL_PROC(glMultiDrawElementsIndirectCountARB),
         GL_PROC(glDispatchCompute),

@@ -193,7 +193,8 @@ bool has_tex_offset(const Inst& i);
     kTessOuter,  /* TCS output / TES input: outer levels; a patch with one <= 0 or NaN that its domain uses is dropped */ \
     kTessInner,  /* TCS output / TES input: inner levels in .xy */                                                     \
     kTessCoord,  /* TES input: position in the domain in .xyz (u, v, and w = 1 - u - v for triangles, else 0) */       \
-    kPatchVertices /* TCS / TES input: i32 in .x, vertices of the input patch */
+    kPatchVertices, /* TCS / TES input: i32 in .x, vertices of the input patch */                                      \
+    kHelper      /* FS input: bool in .x, an invocation only for derivatives of its neighbours */
 enum class Sem : uint8_t { GPU_SHADER_SEMS };
 
 #define GPU_SHADER_INTERPS kSmooth, kFlat, kNoPerspective

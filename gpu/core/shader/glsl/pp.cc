@@ -1103,6 +1103,7 @@ bool Pp::in_version(uint32_t id) const {
     constexpr Part kEs3[] = {
         {300, kExtExplicitAttribLoc}, {300, kExtUbo}, {300, kExtInstanced}, {310, kExtAoA}, {310, kExtUniformLoc}, {310, kExtSsbo}, {310, kExtCounters},
         {310, kExtImages}, {310, kExtImageSize}, {310, kExtCompute}, {310, kExtSeparate}, {310, kExtTexMs},
+        {310, kExtEs31},
     };
     for (const auto& p : kEs3)
         if (p.ext == id && sh.es3 >= p.version) return true;

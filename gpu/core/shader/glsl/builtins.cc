@@ -758,6 +758,7 @@ constexpr BiVar kBiVars[] = {
     {"gl_SamplePosition", Bi::kSamplePos, bFs, 0, true},
     {"gl_SampleMask", Bi::kSampleMask, bFs, 0, false},
     {"gl_SampleMaskIn", Bi::kSampleMaskIn, bFs, 0, true},
+    {"gl_HelperInvocation", Bi::kHelper, bFs, 0, true},
     {"gl_Color", Bi::kColor, bFs, 0, true},
     {"gl_SecondaryColor", Bi::kSecondaryColor, bFs, 0, true},
 };
@@ -909,7 +910,7 @@ void prelude_es3(const Shader& sh, Str& s) {
         line(s, "const mediump int gl_MaxComputeTextureImageUnits = ", o.max_compute_texture_units);
     }
     if (sh.stage == Stage::kVertex) s << "highp int gl_VertexID;\nhighp int gl_InstanceID;\nhighp vec4 gl_Position;\nhighp float gl_PointSize;\n";
-    else if (sh.stage == Stage::kFragment) s << "highp vec4 gl_FragCoord;\nbool gl_FrontFacing;\nmediump vec2 gl_PointCoord;\nhighp float gl_FragDepth;\n";
+    else if (sh.stage == Stage::kFragment) s << "highp vec4 gl_FragCoord;\nbool gl_FrontFacing;\nmediump vec2 gl_PointCoord;\nhighp float gl_FragDepth;\n" << (sh.es3 >= 310 ? "bool gl_HelperInvocation;\n" : "");
     else prelude_compute(s);
 }
 }
@@ -1018,6 +1019,7 @@ void prelude_text(const Shader& sh, bool gpu_shader4, Str& s) {
         line(s, "const int gl_MaxCombinedShaderOutputResources = ", o.max_shader_outputs);
         line(s, "const int gl_MaxImageSamples = ", 0);
     }
+    if (o.max_es >= 310 && v13) line(s, "const int gl_MaxSamples = ", o.max_samples);
     if (o.compute && v13) {
         s << "const ivec3 gl_MaxComputeWorkGroupCount = ivec3(" << o.max_group_count[0] << ", " << o.max_group_count[1] << ", " << o.max_group_count[2]
           << ");\nconst ivec3 gl_MaxComputeWorkGroupSize = ivec3(" << o.max_group_size[0] << ", " << o.max_group_size[1] << ", " << o.max_group_size[2] << ");\n";
@@ -1075,6 +1077,7 @@ void prelude_text(const Shader& sh, bool gpu_shader4, Str& s) {
         if (v13 && o.max_viewports) s << "int gl_Layer;\nint gl_ViewportIndex;\n";
         if (sh.opt.sample_shading) s << "uniform int gl_NumSamples;\nint gl_SampleID;\nvec2 gl_SamplePosition;\nint gl_SampleMask[1];\n";
         if (o.gpu_shader5) s << "int gl_SampleMaskIn[1];\n";
+        if (o.max_es >= 310 && v13) s << "bool gl_HelperInvocation;\n";
     }
 }
 

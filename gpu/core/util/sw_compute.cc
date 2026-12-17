@@ -275,7 +275,7 @@ void mem_access(void* user, const ip::MemReq& q) {
             const ImgUnit& u = cs.img[q.unit];
             uint8_t* p = texel(u, q.target, a, l);
             if (q.op == Op::kAtomImg) {
-                const bool w32 = u.fmt == PipeFmt::kR32Uint || u.fmt == PipeFmt::kR32Sint;
+                const bool w32 = u.fmt == PipeFmt::kR32Uint || u.fmt == PipeFmt::kR32Sint || u.fmt == PipeFmt::kR32Float;
                 const uint32_t old = p && w32 ? ld32(p) : 0;
                 if (p && w32 && w) st32(p, atom(q.atom, old, s.v[0][l], q.src[2]->v[0][l]));
                 d.v[0][l] = old;

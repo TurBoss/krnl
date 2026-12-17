@@ -159,6 +159,7 @@ enum class Bi : uint8_t {
     kDrawParam,              // GL_ARB_shader_draw_parameters: uniforms listed as attributes
     kInvocationId, kPatchVertices, kTessCoord, kTessOuter, kTessInner, // GL_ARB_tessellation_shader
     kSampleMaskIn,           // GL_ARB_gpu_shader5
+    kHelper,                 // GL_ARB_ES3_1_compatibility
     kNumGroups, kGroupSize, kGroupId, kLocalId, kGlobalId, kLocalIndex, // GL_ARB_compute_shader
 };
 

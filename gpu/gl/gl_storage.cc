@@ -72,6 +72,10 @@ void storage_limits(sl::Options& o) {
         const uint32_t units = o.max_combined_texture_units + o.max_compute_texture_units;
         o.max_combined_texture_units = units < kMaxTexUnits ? units : kMaxTexUnits;
     }
+    // GL_ARB_ES3_1_compatibility
+    constexpr uint32_t kNeed = abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange;
+    if (o.max_es == 300 && o.compute && o.atomic_counters && o.gpu_shader5 && o.texture_ms && o.max_storage_block_size >= 1u << 27 && (c.features2 & kNeed) == kNeed)
+        o.max_es = 310;
 }
 
 bool buf_slots(GLenum target, BufSlots& s) {
@@ -360,6 +364,16 @@ void glMemoryBarrier(GLbitfield barriers) {
                              GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_COMMAND_BARRIER_BIT | GL_PIXEL_BUFFER_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT |
                              GL_BUFFER_UPDATE_BARRIER_BIT | GL_FRAMEBUFFER_BARRIER_BIT | GL_TRANSFORM_FEEDBACK_BARRIER_BIT | GL_ATOMIC_COUNTER_BARRIER_BIT |
                              GL_SHADER_STORAGE_BARRIER_BIT | GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT | GL_QUERY_BUFFER_BARRIER_BIT;
+    if (barriers != GL_ALL_BARRIER_BITS && (barriers & ~known)) set_err(GL_INVALID_VALUE);
+}
+
+// Only between fragment shaders at the same place
+void glMemoryBarrierByRegion(GLbitfield barriers) {
+    if (gl_compile([=] { glMemoryBarrierByRegion(barriers); })) return;
+    if (begin_reject()) return;
+    if (!es31_ok()) return set_err(GL_INVALID_OPERATION);
+    const GLbitfield known = GL_ATOMIC_COUNTER_BARRIER_BIT | GL_FRAMEBUFFER_BARRIER_BIT | GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT |
+                             GL_TEXTURE_FETCH_BARRIER_BIT | GL_UNIFORM_BARRIER_BIT;
     if (barriers != GL_ALL_BARRIER_BITS && (barriers & ~known)) set_err(GL_INVALID_VALUE);
 }
 

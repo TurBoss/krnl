@@ -42,6 +42,7 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_framebuffer_no_attachments | `kPipeFeat2EmptySamples` |
 | ARB_texture_compression_bptc | `kPipeFeat2TexBptc`, two- and three-dimensional images |
 | ARB_ES3_compatibility | OpenGL 3.3; without `kPipeFeat2TexEtc2` libGL decodes ETC2 and EAC textures when they are loaded |
+| ARB_ES3_1_compatibility | the former, compute shaders, atomic counters, ARB_gpu_shader5, storage buffers of 128 MiB, `kPipeFeat2HelperInput`, `kPipeFeat2FloatExchange` |
 | ARB_shader_draw_parameters | instancing, buffer textures |
 | ARB_shader_storage_buffer_object | `kPipeFeat2FragmentStores`, `max_gfx_storage_bufs` of 16, `max_storage_range` of 16 MiB |
 | ARB_shader_atomic_counters, ARB_shader_atomic_counter_ops | the same: counters are storage buffers 8 to 15 |
@@ -76,7 +77,6 @@ of each version is there as extensions, where the caps have what they need:
 |---|---|
 | 4.0 | ARB_gpu_shader_fp64 |
 | 4.1 | ARB_vertex_attrib_64bit, ARB_shader_precision on hardware |
-| 4.5 | ARB_ES3_1_compatibility |
 | 4.6 | ARB_pipeline_statistics_query, ARB_gl_spirv, ARB_spirv_extensions |
 
 `kPipeFeat2ShaderPrecision` promises the error limits of ARB_shader_precision: 2.5 ulp for a division, 2 for an inverse
@@ -120,6 +120,10 @@ arrays and cube maps take images. Otherwise libGL keeps the blocks for `glGetCom
 decoded texels, RGBA8 or half floats for the 11 bits of EAC. `gpu/core/util/etc2.h` is the codec of both cases and of the
 software pipe. The base format of the punchthrough formats is RGBA: the table of the specification says RGB, with which
 the alpha bit could never be seen.
+
+`kPipeFeat2HelperInput` is for `Sem::kHelper`: an invocation that only runs for the derivatives of its neighbours
+(`gl_HelperInvocation`). `kPipeFeat2FloatExchange` lets `kAtomImg` exchange texels of a `kR32Float` image
+(`imageAtomicExchange()`). The software pipe and the Intel drivers have both bits.
 
 Doubles are the one large part of OpenGL 4.0: types, uniforms, varyings and built-in functions in the compiler, 64-bit
 operations in the IR and in every backend. Mesa lists DG1 without 64-bit floats and integers and builds doubles from 32-bit

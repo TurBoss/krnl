@@ -377,6 +377,7 @@ uint32_t Parser::sym_ref(uint32_t sid, const Token& at) {
     if (s.hidden) error(at, "not a member of the redeclared gl_PerVertex");
     if (s.bi == Bi::kGroupSize && !sh.local_size[0]) error(at, "gl_WorkGroupSize used before the declaration of the local size");
     if (const char* x = s.qual == Qual::kVertIn ? view_ext(s) : nullptr) need_ext(at, s, x);
+    if (s.bi == Bi::kHelper && !ext[kExtEs31]) need_ext(at, s, "GL_ARB_ES3_1_compatibility");
     coord_used |= s.bi == Bi::kFragCoord;
     depth_used |= s.bi == Bi::kFragDepth;
     if (const bool in = s.qual == Qual::kVertIn; sh.stage != Stage::kFragment && per_vertex_member(s.bi) && !pv_decl[in]) sh.per_vertex_bare[in] = true;
@@ -1057,7 +1058,8 @@ bool Parser::check_image(In in, uint32_t arg) {
     const char* why = nullptr;
     if (in != In::kImageStore && !is_image_query(in) && (f & kMemWriteOnly)) why = "image is writeonly";
     else if (in != In::kImageLoad && !is_image_query(in) && (f & kMemReadOnly)) why = "image is readonly";
-    else if (is_image_atomic(in) && s && s->format && s->format != 0x8235 && s->format != 0x8236) // GL_R32I, GL_R32UI
+    else if (is_image_atomic(in) && s && s->format && s->format != 0x8235 && s->format != 0x8236 && // GL_R32I, GL_R32UI, GL_R32F
+             !(in == In::kImageExchange && s->format == 0x822E))
         why = "atomic operations require an image of format r32i or r32ui";
     if (why) error_n(arg, why);
     return !why;

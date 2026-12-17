@@ -85,6 +85,7 @@ struct Options {
     uint32_t max_version = 120; // highest desktop #version accepted; 130 needs integer shader support, 140 buffer textures, 150 geometry
                                 // shaders, 330 the other OpenGL 3.3 features; 400 to 460 take those of their OpenGL version
     uint32_t max_es = 100; // highest GLSL ES #version accepted: 300 of GL_ARB_ES3_compatibility, 310 of GL_ARB_ES3_1_compatibility
+    uint32_t max_samples = 4; // gl_MaxSamples
     bool compat = true; // GL_ARB_compatibility: the fixed-function built-ins of GLSL 1.30 stay in later versions
     uint32_t max_uniform_vec4s = 4096; // per stage constant buffer
     uint32_t max_uniform_locations = 65536; // GL_ARB_explicit_uniform_location

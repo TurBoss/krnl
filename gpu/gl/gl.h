@@ -3130,6 +3130,7 @@ void glGetActiveAtomicCounterBufferiv(GLuint program, GLuint bufferIndex, GLenum
 #define GL_MAX_COMBINED_IMAGE_UNIFORMS                       0x90CF
 void glBindImageTexture(GLuint unit, GLuint texture, GLint level, GLboolean layered, GLint layer, GLenum access, GLenum format);
 void glMemoryBarrier(GLbitfield barriers);
+void glMemoryBarrierByRegion(GLbitfield barriers); // GL_ARB_ES3_1_compatibility
 void glTextureBarrier();
 void glTextureBarrierNV();
 void glMultiDrawArraysIndirectCount(GLenum mode, const GLvoid* indirect, GLintptr drawcount, GLsizei maxdrawcount, GLsizei stride);

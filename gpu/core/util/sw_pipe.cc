@@ -82,7 +82,7 @@ struct VsOut {
     uint32_t dst[4]; // attribute offsets per component (kNone = unused)
 };
 
-enum : uint8_t { kFsVary, kFsFlat, kFsFragCoord, kFsFrontFace, kFsPointCoord, kFsPrimId, kFsLayer, kFsView, kFsSamplePos, kFsConst };
+enum : uint8_t { kFsVary, kFsFlat, kFsFragCoord, kFsFrontFace, kFsPointCoord, kFsPrimId, kFsLayer, kFsView, kFsSamplePos, kFsHelper, kFsConst };
 struct FsIn {
     uint32_t reg;
     uint8_t kind;
@@ -768,6 +768,7 @@ bool Ctx::setup_link() {
             else if (io.sem == Sem::kLayer) in.kind = kFsLayer;
             else if (io.sem == Sem::kViewport) in.kind = kFsView;
             else if (io.sem == Sem::kSamplePos) in.kind = kFsSamplePos;
+            else if (io.sem == Sem::kHelper) in.kind = kFsHelper;
             else if (vs_find(io.sem, io.index) != kNone) {
                 const bool flat = io.interp == Interp::kFlat || io.sem == Sem::kPrimitiveId || (io.sem == Sem::kColor && (s.rs.flags & abi::kPipeRsFlatShade));
                 const uint32_t g = flat ? 2 : io.interp == Interp::kNoPerspective ? 1 : 0;
@@ -2064,6 +2065,10 @@ void Ctx::flush(const Tri& t, const Setup& s) {
                 r[g].v[2][l] = u(frags.z[g][l]), r[g].v[3][l] = u(wi[g][l]);
             }
             break;
+        case kFsHelper:
+            for (uint32_t k = 0; k < n * ip::kLanes; ++k)
+                for (auto& c : r[k / ip::kLanes].v) c[k % ip::kLanes] = live >> k & 1 ? 0u : ~0u;
+            break;
         case kFsPointCoord:
             for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
                 const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
@@ -2235,7 +2240,7 @@ void sw_pipe_caps(abi::PipeCaps& c) {
                   abi::kPipeFeat2TexBptc | abi::kPipeFeat2TexEtc2 | abi::kPipeFeat2EmptySamples | abi::kPipeFeat2MirrorClamp |
                   abi::kPipeFeat2CullDistance | abi::kPipeFeat2Tessellation | abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores |
                   abi::kPipeFeat2ShaderPrecision | abi::kPipeFeat2GroupVote | abi::kPipeFeat2FineDerivatives |
-                  abi::kPipeFeat2TargetReads;
+                  abi::kPipeFeat2TargetReads | abi::kPipeFeat2HelperInput | abi::kPipeFeat2FloatExchange;
     c.max_patch_vertices = shader::kMaxPatchVertices, c.max_tess_level = shader::kMaxTessLevel;
     c.max_tess_vec4s = 32, c.max_patch_vec4s = 32, c.max_tess_total_vec4s = 1024;
     c.max_gather_comps = 4, c.max_vertex_streams = shader::kMaxVertexStreams;

@@ -152,8 +152,9 @@ bool fmt_image(PipeFmt f, bool raw, eu::ImageAccess& a, uint32_t& surface) {
     if (!gpu::pipe::fmt_is_texture(f) || !gpu::sw::chan_layout(f, l)) return false;
     a = eu::ImageAccess{};
     a.srgb = i.srgb, a.integer = i.kind == gpu::pipe::kUint || i.kind == gpu::pipe::kSint;
-    a.atomic = f == PipeFmt::kR32Uint || f == PipeFmt::kR32Sint;
-    a.channels = i.comps, surface = fmt_tex(f);
+    a.atomic = f == PipeFmt::kR32Uint || f == PipeFmt::kR32Sint || f == PipeFmt::kR32Float;
+    // Atomics need an integer surface (PRM, Typed Atomic Integer Operation); 32 bit texels are the same bits in both
+    a.channels = i.comps, surface = f == PipeFmt::kR32Float ? fmt_uint_alias(4) : fmt_tex(f);
     switch (f) {
     case PipeFmt::kR11G11B10Float: a.pack = eu::ImageAccess::Pack::kUfloat; break;
     case PipeFmt::kR10G10B10A2Uint: a.pack = eu::ImageAccess::Pack::kUint; break;

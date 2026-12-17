@@ -3030,6 +3030,7 @@ Sem out_sem(Bi bi, uint8_t& idx) {
     case Bi::kFogFragCoord: return Sem::kFog;
     case Bi::kFragCoord: return Sem::kFragCoord;
     case Bi::kFrontFacing: return Sem::kFrontFace;
+    case Bi::kHelper: return Sem::kHelper;
     case Bi::kInstanceId: return Sem::kInstanceId;
     case Bi::kVertexId: return Sem::kVertexId;
     case Bi::kPointCoord: return Sem::kPointCoord;

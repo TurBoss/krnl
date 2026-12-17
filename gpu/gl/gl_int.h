@@ -1095,6 +1095,7 @@ inline GLenum float_enum(GLfloat v) { return v >= 0.0f && v < 65536.0f ? static_
 void array_element(GLint i); // glArrayElement without GL_PRIMITIVE_RESTART
 inline bool restart_ok() { return has_glsl(ctx()); } // GL_PRIMITIVE_RESTART
 bool es3_ok();   // GL_ARB_ES3_compatibility
+bool es31_ok();  // GL_ARB_ES3_1_compatibility
 // Buffer textures (gl_texbuf.cc)
 constexpr GLintptr kTexBufferAlign = 16;
 struct TexBufferView {
