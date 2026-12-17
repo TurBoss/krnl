@@ -1370,19 +1370,21 @@ bool g_boot_services_taken = false;
 
 // Where the memory went that the kernel does not get.
 void report_efi_memory(hal::Report& r) {
-    static constexpr const char* kNames[] = {"reserved", "loader code", "loader data", "boot services code", "boot services data",
-                                             "runtime services code", "runtime services data", "free", "unusable", "acpi tables",
-                                             "acpi nvs", "mmio", "mmio ports", "pal code", "persistent", "unaccepted"};
+    static constexpr const char* kNames[] = {"reserved", "loader_code", "loader_data", "boot_code", "boot_data",
+                                             "runtime_code", "runtime_data", "free", "unusable", "acpi_tables",
+                                             "acpi_nvs", "mmio", "mmio_ports", "pal_code", "persistent", "unaccepted"};
     constexpr uint32_t kTypes = sizeof(kNames) / sizeof(kNames[0]);
+    if (g_efi_mmap_desc == 0) return;
+    r.s("[efi] memory:");
     for (uint32_t t = 0; t <= kTypes; ++t) { // the last: types of the vendor
         uint64_t pages = 0;
-        uint32_t ranges = 0;
         each_efi_range([&](const EfiMemoryDescriptor& d) {
-            if ((d.type < kTypes ? d.type : kTypes) == t) pages += d.number_of_pages, ++ranges;
+            if ((d.type < kTypes ? d.type : kTypes) == t) pages += d.number_of_pages;
         });
         const bool large = pages >= (1ULL << 18); // 1 GiB
-        if (ranges) r.s("[efi] memory ").s(t < kTypes ? kNames[t] : "others").s(": ").u(static_cast<uint32_t>(large ? pages >> 8 : pages * 4u)).s(large ? " MiB" : " KiB").s(" in ").u(ranges).s(ranges == 1u ? " range\n" : " ranges\n");
+        if (pages) r.s(" ").s(t < kTypes ? kNames[t] : "others").s("=").u(static_cast<uint32_t>(large ? pages >> 8 : pages * 4u)).s(large ? "M" : "K");
     }
+    r.s("\n");
 }
 
 void boot_report(void (*put)(const char* s, size_t len)) {

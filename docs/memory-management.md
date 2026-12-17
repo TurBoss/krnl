@@ -181,7 +181,7 @@ the margin for the first time can still be killed.
 
 ### Memory of the UEFI firmware (x86_64)
 
-The boot log has a line for each type of the UEFI memory map (`[efi] memory ...`). The kernel gets the free ranges.
+The boot log has a line with the size of each type of the UEFI memory map (`[efi] memory: ...`). The kernel gets the free ranges.
 With the boot option `efi=take` it also gets those of the boot services (43 MiB with OVMF, at every RAM size), in
 `take_boot_services_memory()`. The firmware's page tables, stack, GDT, IDT and the wait loop of the other CPUs are in
 there. By then the kernel runs on its own ones, and an INIT has taken the other CPUs out of that loop. Before that,

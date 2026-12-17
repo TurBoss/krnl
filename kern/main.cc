@@ -231,18 +231,32 @@ struct CorePmmCache {
 
 CorePmmCache g_c1_pmm{};
 
-char g_klog_boot[8192];
-char* g_klog = g_klog_boot;          // moves to a larger place once the memory size is known (grow_klog)
+char g_klog_boot[8192];              // keeps the start of the log after that
+char* g_klog = g_klog_boot;          // moves to its own place once the memory size is known (grow_klog)
 size_t g_klog_cap = sizeof(g_klog_boot); // power of two: byte seq is at g_klog[seq % cap]
 uint64_t g_klog_seq = 0; // bytes ever logged
+size_t g_klog_kept = 0;  // the first bytes, which stay in g_klog_boot
+uint64_t g_klog_base = 0; // oldest byte that the moved ring got
 
 // Oldest byte still in the ring.
-uint64_t klog_first() { return g_klog_seq > g_klog_cap ? g_klog_seq - g_klog_cap : 0; }
+uint64_t klog_first() { return g_klog_seq > g_klog_cap + g_klog_base ? g_klog_seq - g_klog_cap : g_klog_base; }
 
 // Copies up to cap bytes from seq on (g_klog_lock held).
 size_t klog_copy(char* dst, uint64_t seq, size_t cap) {
     size_t n = 0;
     for (; n < cap && seq + n < g_klog_seq; ++n) dst[n] = g_klog[static_cast<size_t>(seq + n) & (g_klog_cap - 1u)];
+    return n;
+}
+
+// What /dev/klog has at off: the start of the boot also when the ring has lost it, then a line that says so, then the ring.
+size_t klog_read(char* dst, uint64_t off, size_t cap) {
+    static constexpr char kGap[] = "\n[kern] a part of the log is missing here\n";
+    const uint64_t first = klog_first();
+    const bool gap = first > g_klog_kept;
+    const uint64_t head = gap ? g_klog_kept + sizeof(kGap) - 1u : g_klog_kept < g_klog_seq ? g_klog_kept : g_klog_seq;
+    if (off >= head) return klog_copy(dst, gap ? first + off - head : off, cap);
+    size_t n = 0;
+    for (; n < cap && off + n < head; ++n) dst[n] = off + n < g_klog_kept ? g_klog_boot[off + n] : kGap[off + n - g_klog_kept];
     return n;
 }
 
@@ -255,7 +269,10 @@ bool     g_kcons_waiting = false; // owner blocks in kIpcRecvAny with kIpcRecvWa
 
 void kwrite_buf(const char* s, size_t len) {
     kern::SpinLockGuard guard(g_klog_lock);
-    for (size_t i = 0; i < len; ++i) g_klog[static_cast<size_t>(g_klog_seq++) & (g_klog_cap - 1u)] = s[i];
+    for (size_t i = 0; i < len; ++i, ++g_klog_seq) {
+        if (g_klog_seq < g_klog_kept) g_klog_boot[g_klog_seq] = s[i];
+        g_klog[static_cast<size_t>(g_klog_seq) & (g_klog_cap - 1u)] = s[i];
+    }
     if (__atomic_load_n(&g_kcons_owner_id, __ATOMIC_ACQUIRE) >= 0) {
         __atomic_store_n(&g_kcons_pending, 1u, __ATOMIC_RELEASE);
         if (g_hal && g_hal->console_write_screen) g_hal->console_write_screen(s, len);
@@ -5055,7 +5072,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             size_t n = 0;
             {
                 kern::SpinLockGuard klg(g_klog_lock);
-                n = klog_copy(tmp, klog_first() + off + done, sqe.len - done < sizeof(tmp) ? sqe.len - done : sizeof(tmp));
+                n = klog_read(tmp, off + done, sqe.len - done < sizeof(tmp) ? sqe.len - done : sizeof(tmp));
             }
             if (n == 0) break;
             if (shm) shm_write_bytes(shm_id, sqe.offset + done, tmp, n);
@@ -11614,20 +11631,22 @@ bool TaskTable::grow() {
 }
 
 // One task per 128 KiB of RAM, so tasks run out of memory before the table is full on ordinary loads.
-// 1/8192 of the memory and a page per CPU, at most 16 MiB.
+// 1/8192 of the memory and a page per CPU, at most 16 MiB; never the first buffer, as that keeps the start of the log.
 void grow_klog(uint64_t ram, uint32_t cpus) {
     uint64_t want = (ram >> 13) + static_cast<uint64_t>(cpus) * 4096u;
     if (want > (16u << 20)) want = 16u << 20;
     size_t cap = g_klog_cap;
     while (cap * 2u <= want) cap *= 2u;
-    if (cap == g_klog_cap) return;
     auto* mem = boot_array<char>(cap);
     if (!mem) return;
     kern::SpinLockGuard guard(g_klog_lock);
-    for (uint64_t seq = klog_first(); seq < g_klog_seq; ++seq)
+    const uint64_t first = klog_first();
+    for (uint64_t seq = first; seq < g_klog_seq; ++seq)
         mem[static_cast<size_t>(seq) & (cap - 1u)] = g_klog[static_cast<size_t>(seq) & (g_klog_cap - 1u)];
     g_klog = mem;
     g_klog_cap = cap;
+    g_klog_base = first;
+    if (g_klog_seq <= sizeof(g_klog_boot)) g_klog_kept = sizeof(g_klog_boot);
 }
 
 void init_limits(uint32_t cpus) {
