@@ -47,15 +47,27 @@ public:
     // Grows with value-initialized elements or shrinks.
     bool resize(size_t n) {
         if (!reserve(n)) return false;
-        for (size_t i = n_; i < n; ++i) p_[i] = T{};
+        if (n > n_) {
+            if constexpr (__is_trivial(T)) {
+                __builtin_memset(static_cast<void*>(p_ + n_), 0, (n - n_) * sizeof(T));
+            } else {
+                for (size_t i = n_; i < n; ++i) p_[i] = T{};
+            }
+        }
         n_ = n;
         return true;
     }
     bool append(const T* v, size_t n) {
         if (!reserve(n_ + n)) return false;
-        T* const d = p_ + n_; // a char store may alias p_: a local lets the copy become memcpy
-        for (size_t i = 0; i < n; ++i) d[i] = v[i];
-        n_ += n;
+        if (n) {
+            T* const d = p_ + n_;
+            if constexpr (__is_trivially_copyable(T)) {
+                __builtin_memcpy(d, v, n * sizeof(T));
+            } else {
+                for (size_t i = 0; i < n; ++i) d[i] = v[i];
+            }
+            n_ += n;
+        }
         return true;
     }
     bool copy_from(const Vec& o) {
@@ -64,6 +76,12 @@ public:
     }
 
     void clear() { n_ = 0; }
+    void swap(Vec& o) noexcept {
+        T* tp = p_; p_ = o.p_; o.p_ = tp;
+        size_t tn = n_; n_ = o.n_; o.n_ = tn;
+        size_t tc = cap_; cap_ = o.cap_; o.cap_ = tc;
+        bool te = err_; err_ = o.err_; o.err_ = te;
+    }
     void pop() { if (n_) --n_; }
     void reset() {
         free(p_);
