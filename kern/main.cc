@@ -12043,7 +12043,6 @@ void on_irq(hal::IrqId irq) {
     irq_look_for_stray(irq, line);
     msi_check_storm(irq, line);
     const hal::CpuId cpu = current_cpu();
-    const size_t cur = g_per_cpu[cpu].current_idx;
     const bool preempt = irq_wake_claims(irq, cpu);
     const bool idle = __atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u;
     if (preempt && !idle) schedule_next();
