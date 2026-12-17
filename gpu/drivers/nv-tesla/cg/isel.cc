@@ -93,6 +93,17 @@ uint8_t logical_read(const Inst& in, int s) {
     case Op::kDp4: return 0xf;
     default: break;
     }
+    if (op_info(in.op).cls == OpClass::kMem) { // as mem() / image(): address or coordinates, store data, atomic operands
+        const bool img = in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg;
+        const bool st = in.op == Op::kStImg || in.op == Op::kStG || in.op == Op::kStS;
+        if (s == 0 && img)
+            switch (in.target) {
+            case TexTarget::k1D: case TexTarget::kBuffer: return 1;
+            case TexTarget::k1DArray: case TexTarget::k2D: case TexTarget::kRect: return 3;
+            default: return 7;
+            }
+        return s == 1 && st ? (in.op == Op::kStImg ? 0xf : in.dst.mask) : 1;
+    }
     if (op_info(in.op).cls != OpClass::kTex) return in.dst.mask;
     const TexInfo t = tex_info(in.target);
     const unsigned crd = t.nc + t.array;
@@ -950,8 +961,10 @@ bool Isel::prepass() {
             if (in.unit >= 32 || !o_.image_fmt || !o_.image_fmt[in.unit].bits[0]) return fail("image format not supported");
             if (is_ms(in.target)) return fail("multisampled images are not implemented");
             const G80ImgFmt& f = o_.image_fmt[in.unit];
-            if (in.op == Op::kAtomImg && (f.bits[0] != 32 || f.bits[1] || (f.kind != kImgUint && f.kind != kImgSint)))
-                return fail("image atomics need an r32ui / r32i format");
+            // exchange moves the 32 bits unchanged, so r32f takes it too
+            const bool xchg_f = in.atom == AtomOp::kXchg && f.kind == kImgFloat;
+            if (in.op == Op::kAtomImg && (f.bits[0] != 32 || f.bits[1] || (f.kind != kImgUint && f.kind != kImgSint && !xchg_f)))
+                return fail("image atomics need an r32ui / r32i format (r32f: exchange only)");
             p_.img_units |= 1u << in.unit;
         }
         if (in.op == Op::kLdG || in.op == Op::kStG || in.op == Op::kAtomG) {
@@ -1607,14 +1620,11 @@ bool Isel::op_idiv_const(uint32_t d, Val a, uint32_t dbits, bool sgn, bool mod) 
     return true;
 }
 
-// Truncating saturating conversion; NaN -> 0 by masking with (x == x)
+// Truncating saturating conversion; NaN gives the hardware's one value (the IR leaves it unspecified)
 void Isel::op_f2i(uint32_t d, Val a, bool sgn) {
     a.neg = a.abs = false;
     a = reg(a, false);
-    const Val t = vr(vnew()), ok = vr(vnew());
-    emit(cvt(0, rf(a), sgn ? kS32F32 : kU32F32, kRz), t, a);
-    emit(fset(0, kEq, rf(a), R(rf(a)), FMods{}), ok, a, a);
-    emit(logic(0, kAnd, 0, R(0)), vr(d), t, ok);
+    emit(cvt(0, rf(a), sgn ? kS32F32 : kU32F32, kRz), vr(d), a);
 }
 
 void Isel::alu(const Inst& in) {
@@ -1730,20 +1740,11 @@ void Isel::alu(const Inst& in) {
         }
         case Op::kExp2: op_pre_sfu(d, kEx2, s0, sat); break;
         case Op::kLog2: op_sfu(d, kLg2, s0, sat); break;
-        case Op::kPow: { // ex2(lg2(x) * y), pow(x, 0) = 1
-            const uint32_t l = vnew(), mm = vnew(), t = vnew();
-            const Val y = reg(fmods(s1), false);
+        case Op::kPow: { // ex2(lg2(x) * y): pow(x > 0, 0) = 1 and pow(0, y > 0) = 0 follow (IR: undefined otherwise)
+            const uint32_t l = vnew(), mm = vnew();
             op_sfu(l, kLg2, s0, false);
-            op_fmul(mm, vr(l), y, false);
-            op_pre_sfu(t, kEx2, vr(mm), false);
-            const uint32_t isz = vnew();
-            emit(fset(0, kEq, rf(y), R(kRZ), FMods{}), vr(isz), y);
-            const Val one = vr(vnew());
-            emit(mov_imm(0, f2u(1.0f)), one);
-            const uint8_t cc = cond_ne0(vr(isz));
-            emitp(mov(0, 0), kSetTrue(cc), vr(t), one);
-            if (sat) sat_to(d, vr(t));
-            else mov_to(vr(d), vr(t));
+            op_fmul(mm, vr(l), s1, false);
+            op_pre_sfu(d, kEx2, vr(mm), sat);
             break;
         }
         case Op::kSin: op_pre_sfu(d, kSin, s0, sat); break;
@@ -1761,14 +1762,11 @@ void Isel::alu(const Inst& in) {
             if (sat) sat_to(d, vr(t));
             break;
         }
-        case Op::kFract: { // x - floor(x), at most the largest float below 1 (as the IR)
+        case Op::kFract: { // x - floor(x) (the IR does not clamp below 1)
             const Val x = reg(fmods(s0), false);
-            const uint32_t fl = vnew(), df = vnew(), one = vnew();
+            const uint32_t fl = vnew(), t = sat ? vnew() : d;
             emit(cvt(0, rf(x), kF32F32, kRmi), vr(fl), x);
-            emit(fadd(0, rf(x), R(0), false, true), vr(df), x, kZ, vr(fl));
-            emit(mov_imm(0, 0x3f7fffffu), vr(one));
-            const uint32_t t = sat ? vnew() : d;
-            emit(fminmax(0, 0, R(0), false, FMods{}), vr(t), vr(df), vr(one));
+            emit(fadd(0, rf(x), R(0), false, true), vr(t), x, kZ, vr(fl));
             if (sat) sat_to(d, vr(t));
             break;
         }

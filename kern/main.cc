@@ -2095,7 +2095,8 @@ inline Task* current_task() {
     return (idx < g_task_count) ? &g_tasks[idx] : nullptr;
 }
 
-bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write);
+enum class PageFault : uint8_t { kResolved, kRefused, kNoPage };
+PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write);
 bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write);
 
 bool copy_from_user(void* dst, hal::VirtAddr src, size_t len) {
@@ -6198,13 +6199,19 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
             t->sleep_until = 0;
             return status;
         };
+        // The oldest message of all endpoints: a read of one file must not overtake the write to another before it.
+        size_t oldest = g_services.size();
+        uint32_t oldest_id = 0;
         for (uint64_t mask = g_ready_services; mask; mask &= mask - 1) {
             for (size_t i = static_cast<size_t>(__builtin_ctzll(mask)); i < g_services.size(); i += 64) {
                 ServiceEndpoint& svc = g_services[i];
-                if (svc.active && svc.owner_task_idx == process_idx() && svc.head != svc.tail) {
-                    return ended(dequeue_ipc_msg(static_cast<uint32_t>(i), static_cast<hal::VirtAddr>(sqe.addr)));
-                }
+                if (!svc.active || svc.owner_task_idx != process_idx() || svc.head == svc.tail) continue;
+                const uint32_t id = svc.at(svc.head).req_id;
+                if (oldest == g_services.size() || static_cast<int32_t>(id - oldest_id) < 0) oldest = i, oldest_id = id;
             }
+        }
+        if (oldest != g_services.size()) {
+            return ended(dequeue_ipc_msg(static_cast<uint32_t>(oldest), static_cast<hal::VirtAddr>(sqe.addr)));
         }
         const bool kcons_owner = __atomic_load_n(&g_kcons_owner_id, __ATOMIC_ACQUIRE) == static_cast<int32_t>(t->pid);
         if (kcons_owner) g_kcons_waiting = false;
@@ -8422,7 +8429,7 @@ bool debug_page(Task& p, hal::VirtAddr va, bool write, hal::PhysAddr* pa) {
     }
     if (write && (flags & kPageFlagShared) != 0) return false;
     if (!g_hal->aspace_query_page(p.aspace, va, pa, nullptr) || *pa == 0) {
-        if (!fault_user_page(&p, va, false) || !g_hal->aspace_query_page(p.aspace, va, pa, nullptr)) return false;
+        if (fault_user_page(&p, va, false) != PageFault::kResolved || !g_hal->aspace_query_page(p.aspace, va, pa, nullptr)) return false;
         ++p.page_changes;
     }
     if (!write || g_pmm.ref_count(*pa) <= 1) return true;
@@ -9765,7 +9772,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
         hal::PhysAddr pa = 0;
         uint32_t hw = 0;
         if (v && (v->flags & kPageFlagCow) != 0 && g_hal->aspace_query_page(aspace, va, &pa, &hw) &&
-            (hw & hal::kMapWrite) == 0 && !fault_user_page(&child, va, true)) {
+            (hw & hal::kMapWrite) == 0 && fault_user_page(&child, va, true) != PageFault::kResolved) {
             reap_task(child);
             return fork_failed("page of child ring", *parent);
         }
@@ -11097,16 +11104,16 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
     return abi::kErrNotImpl;
 }
 
-bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
+PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
     const uint32_t page_sz = g_boot->page_size;
     Task& vt = process_of(t);
     // 1. VMA-backed demand paging (lazy anon, lazy stack, demand-paged file) & VMA CoW write faults.
     const size_t vi = vt.vm.first_extent_above(page_va, page_sz);
     if (g_hal->aspace_query_page != nullptr && vi < vt.vm.vmas.size() && vt.vm.vmas[vi].start <= page_va) {
         Vma& v = vt.vm.vmas[vi];
-        if (v.has_guard && page_va == v.end) return false; // Guard page: always trap!
+        if (v.has_guard && page_va == v.end) return PageFault::kRefused; // Guard page: always trap!
         const uint32_t orig_flags = static_cast<uint32_t>(v.flags & (hal::kMapRead | hal::kMapWrite | hal::kMapExec));
-        if (orig_flags == 0 || (for_write && (orig_flags & hal::kMapWrite) == 0)) return false;
+        if (orig_flags == 0 || (for_write && (orig_flags & hal::kMapWrite) == 0)) return PageFault::kRefused;
         hal::PhysAddr old_pa = 0;
         uint32_t hw_flags = 0;
         if (g_hal->aspace_query_page(t->aspace, page_va, &old_pa, &hw_flags) && old_pa != 0) {
@@ -11116,58 +11123,59 @@ bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
                 if (g_pmm.ref_count(old_pa) <= 1) {
                     g_hal->aspace_map_page(t->aspace, page_va, old_pa, orig_flags);
                     ++g_cow_faults;
-                    return true;
+                    return PageFault::kResolved;
                 }
                 const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
-                if (new_pa != 0 && g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
+                if (new_pa == 0) return PageFault::kNoPage;
+                if (g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
                     g_hal->phys_write(new_pa, g_fork_page_buf, page_sz);
                     if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
                         tlb_shootdown_broadcast(t->aspace);
                         g_pmm.free_page(old_pa);
                         ++g_cow_faults;
-                        return true;
+                        return PageFault::kResolved;
                     }
                 }
-                if (new_pa != 0) g_pmm.free_page(new_pa);
+                g_pmm.free_page(new_pa);
             }
-            return false;
+            return PageFault::kRefused;
         }
         // Non-resident page inside VMA: demand-zero or demand-paged file fill
         const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
-        if (new_pa != 0) {
-            g_hal->phys_zero(new_pa, page_sz);
-            if (v.kind == VmaKind::kFile && v.mod_idx < g_boot->module_count) {
-                const hal::BootModule& m = g_boot->modules[v.mod_idx];
-                const size_t off = v.file_off + static_cast<size_t>(page_va - v.start);
-                if (off < m.size) {
-                    size_t cn = m.size - off;
-                    if (cn > page_sz) cn = page_sz;
-                    g_hal->phys_write(new_pa, m.data + off, cn);
-                }
+        if (new_pa == 0) return PageFault::kNoPage;
+        g_hal->phys_zero(new_pa, page_sz);
+        if (v.kind == VmaKind::kFile && v.mod_idx < g_boot->module_count) {
+            const hal::BootModule& m = g_boot->modules[v.mod_idx];
+            const size_t off = v.file_off + static_cast<size_t>(page_va - v.start);
+            if (off < m.size) {
+                size_t cn = m.size - off;
+                if (cn > page_sz) cn = page_sz;
+                g_hal->phys_write(new_pa, m.data + off, cn);
             }
-            if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
-                ++g_demand_faults;
-                if (page_va >= user_stack_low()) ++g_stack_grows;
-                return true;
-            }
-            g_pmm.free_page(new_pa);
         }
-        return false;
+        if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
+            ++g_demand_faults;
+            if (page_va >= user_stack_low()) ++g_stack_grows;
+            return PageFault::kResolved;
+        }
+        g_pmm.free_page(new_pa);
+        return PageFault::kNoPage; // for the page table
     }
     for (size_t i = 0; i < vt.owned.size(); ++i) {
         if (vt.owned[i].pa != 0 && vt.owned[i].va == page_va &&
             (vt.owned[i].flags & kPageFlagCow) != 0) {
             const hal::PhysAddr old_pa = vt.owned[i].pa;
             const uint32_t orig_flags = static_cast<uint32_t>(vt.owned[i].flags & ~kPageFlagCow);
-            if (for_write && (orig_flags & hal::kMapWrite) == 0) return false;
+            if (for_write && (orig_flags & hal::kMapWrite) == 0) return PageFault::kRefused;
             if (g_pmm.ref_count(old_pa) <= 1) {
                 g_hal->aspace_map_page(t->aspace, page_va, old_pa, orig_flags);
                 vt.owned[i].flags = static_cast<uint8_t>(orig_flags);
                 ++g_cow_faults;
-                return true;
+                return PageFault::kResolved;
             }
             const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
-            if (new_pa != 0 && g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
+            if (new_pa == 0) return PageFault::kNoPage;
+            if (g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
                 g_hal->phys_write(new_pa, g_fork_page_buf, page_sz);
                 if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
                     tlb_shootdown_broadcast(t->aspace);
@@ -11175,32 +11183,31 @@ bool fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
                     vt.owned[i].pa = new_pa;
                     vt.owned[i].flags = static_cast<uint8_t>(orig_flags);
                     ++g_cow_faults;
-                    return true;
+                    return PageFault::kResolved;
                 }
             }
-            if (new_pa != 0) g_pmm.free_page(new_pa);
-            return false;
+            g_pmm.free_page(new_pa);
+            return PageFault::kRefused;
         }
         // Demand-zero lazy kMap reservation: allocate and zero physical page on first touch.
         if (vt.owned[i].pa == 0 && vt.owned[i].va == page_va &&
             (vt.owned[i].flags & kPageFlagLazy) != 0) {
             const uint32_t orig_flags = static_cast<uint32_t>(vt.owned[i].flags & ~kPageFlagLazy);
-            if (for_write && (orig_flags & hal::kMapWrite) == 0) return false;
+            if (for_write && (orig_flags & hal::kMapWrite) == 0) return PageFault::kRefused;
             const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
-            if (new_pa != 0) {
-                g_hal->phys_zero(new_pa, page_sz);
-                if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
-                    vt.owned[i].pa = new_pa;
-                    vt.owned[i].flags = static_cast<uint8_t>(orig_flags);
-                    ++g_demand_faults;
-                    return true;
-                }
-                g_pmm.free_page(new_pa);
+            if (new_pa == 0) return PageFault::kNoPage;
+            g_hal->phys_zero(new_pa, page_sz);
+            if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
+                vt.owned[i].pa = new_pa;
+                vt.owned[i].flags = static_cast<uint8_t>(orig_flags);
+                ++g_demand_faults;
+                return PageFault::kResolved;
             }
-            return false;
+            g_pmm.free_page(new_pa);
+            return PageFault::kNoPage; // for the page table
         }
     }
-    return false;
+    return PageFault::kRefused;
 }
 
 // Another thread resolved the same fault first, or this CPU had an old translation: try the access again. The page
@@ -11236,7 +11243,7 @@ bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write) {
             }
         }
         if (!resident) {
-            if (!fault_user_page(t, page_va, for_write)) return false;
+            if (fault_user_page(t, page_va, for_write) != PageFault::kResolved) return false;
             ++process_of(t).page_changes;
         }
         const hal::VirtAddr next = page_va + page_sz;
@@ -11338,7 +11345,8 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
     }
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_va = fault_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
-    if (fault_user_page(t, page_va, false)) {
+    const PageFault res = fault_user_page(t, page_va, false);
+    if (res == PageFault::kResolved) {
         ++process_of(t).page_changes;
         return;
     }
@@ -11349,7 +11357,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
     }
     {
         KlogBuf log;
-        log.puts("[kern] user fault isolated! killing task #");
+        log.puts(res == PageFault::kNoPage ? "[kern] no free page: killing task #" : "[kern] user fault isolated! killing task #");
         log.put_uint(t->id);
         log.puts(" (");
         log.puts(t->name);
