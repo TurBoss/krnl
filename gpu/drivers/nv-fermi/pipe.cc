@@ -147,6 +147,16 @@ bool tex_entry(Device& d, uint32_t stage, uint32_t unit, const P::TexBinding& tb
     return true;
 }
 
+bool cube_vote(const P::TexBinding& tb, int& seamless) {
+    using T = abi::PipeTexTarget;
+    if ((tb.tex.target != T::kCube && tb.tex.target != T::kCubeArray) || P::fmt_is_integer(tb.tex.fmt)) return true;
+    if (tb.samp.min != abi::PipeFilter::kLinear && tb.samp.mag != abi::PipeFilter::kLinear) return true; // no edge crossing
+    const int v = tb.samp.cube_faces ? 0 : 1;
+    if (seamless >= 0 && seamless != v) return false;
+    seamless = v;
+    return true;
+}
+
 namespace {
 
 // ---- framebuffer ----
@@ -597,12 +607,14 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
     uint32_t tic[P::kGfxStages][kHwUnits]{};
     uint32_t tex_mask[P::kGfxStages]{};
     bool tex_written = false, tex_barrier = c.tex_dirty;
+    int seamless = -1;
     for (uint32_t s = 0; s < P::kGfxStages; ++s)
         for (uint32_t u = 0; u < P::kMaxUnits; ++u) {
             if (!(progs[s]->tex_mask & (1u << u))) continue;
             if (u >= kHwUnits) return no(d, "texture unit", u);
             const P::TexBinding& tb = st.tex[s][progs[s]->unit_src[u]];
             if (!tb.bound()) return no(d, "unbound texture unit", u);
+            if (!cube_vote(tb, seamless)) return no(d, "seamless and per-face cube filtering in one draw");
             if (!tex_entry(d, s, u, tb, tic[s][u], tex_written)) return false;
             tex_mask[s] |= 1u << u;
             for (const P::Mem& m : c.rt_written)
@@ -676,11 +688,15 @@ bool pipe_draw(FbDev* self, P::State& st, const P::Draw& dr) {
         }
     }
     {
-        Pb pb(d, 8 + 2 * (2 + 2 * kHwUnits));
+        Pb pb(d, 9 + 2 * (2 + 2 * kHwUnits));
         if (!pb.ok()) return no(d, "push buffer");
         if (tex_written) {
             pb.imm(k3d, 0x1334, 0);
             pb.imm(k3d, 0x1330, 0);
+        }
+        if (seamless >= 0 && (!c.valid || seamless != c.tex_misc)) {
+            pb.imm(k3d, 0x1664, seamless ? 4 : 0); // TEX_MISC.SEAMLESS_CUBE_MAP (envytools gf100_3d.xml)
+            c.tex_misc = static_cast<int8_t>(seamless);
         }
         for (uint32_t s = 0; s < P::kGfxStages; ++s) {
             if (!tex_mask[s]) continue;
@@ -1294,7 +1310,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
-                 abi::kPipeFeatTexCubeArray | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc;
+                 abi::kPipeFeatTexCubeArray | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc | abi::kPipeFeatCubeFaces;
     c.features |= abi::kPipeFeatTexRgtc; // TIC formats DXN1 0x27 and DXN2 0x28 (envytools g80_texture.xml)
     // zeta Z32_S8_X24_FLOAT 0x19 (g80_defs.xml) through the Z32_S8 storage kind alias, TIC ZF32_X24S8
     c.features |= abi::kPipeFeatDepthFloat;

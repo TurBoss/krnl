@@ -19,7 +19,7 @@ enum : uint32_t {
     cBlockDimYx = 0x03ac, cStartId = 0x03b4, cMpLimit = 0x0758, cLocalBase = 0x077c, cGridId = 0x0780,
     cTempAddress = 0x0790, cWarpTempAlloc = 0x07a0, cComputeEnd = 0x0a04, cUnk0a08 = 0x0a08, cCallLimitLog = 0x0d64,
     cWaitForIdle = 0x0110, cTscFlush = 0x1330, cTicFlush = 0x1334, cTexCacheCtl = 0x1338, cTscAddress = 0x155c,
-    cTicAddress = 0x1574, cCodeAddress = 0x1608, cCbSize = 0x2380, cCbBind = 0x1694, cFlush = 0x1698,
+    cTicAddress = 0x1574, cTexMisc = 0x1664, cCodeAddress = 0x1608, cCbSize = 0x2380, cCbBind = 0x1694, cFlush = 0x1698,
 };
 // FLUSH bits as Mesa names them
 constexpr uint32_t kFlushCode = 0x1, kFlushGlobal = 0x10, kFlushUnk8 = 0x100, kFlushCb = 0x1000;
@@ -136,11 +136,13 @@ bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
     // textures first: entries may wait on fences
     uint32_t tic[kHwUnits]{}, tex_mask = 0;
     bool tex_written = false;
+    int seamless = -1;
     for (uint32_t u = 0; u < P::kMaxUnits; ++u) {
         if (!(p->tex_mask >> u & 1)) continue;
         if (u >= kHwUnits) return nv::no(d, "texture unit", u);
         const P::TexBinding& tb = st.tex[kStageCs][p->unit_src[u]];
         if (!tb.bound()) return nv::no(d, "unbound texture unit", u);
+        if (!cube_vote(tb, seamless)) return nv::no(d, "seamless and per-face cube filtering in one dispatch");
         if (!tex_entry(d, kStageCs, u, tb, tic[u], tex_written)) return false;
         tex_mask |= 1u << u;
     }
@@ -157,7 +159,7 @@ bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
 
     pipe_cs_invocations(d, uint64_t{g[0]} * g[1] * g[2] * threads); // counted by the CPU, as Mesa nvc0
     {
-        Pb pb(d, 80 + 8 * kCbUser + 4 * kHwUnits + (nimg ? 14 * kSm20MaxImages : 0));
+        Pb pb(d, 82 + 8 * kCbUser + 4 * kHwUnits + (nimg ? 14 * kSm20MaxImages : 0));
         if (!pb.ok()) return nv::no(d, "push buffer");
         pb.sq(kCp, cCbSize, kCpAuxBytes, hi(aux_va), lo(aux_va));
         pb.sq(kCp, cCbBind, 0u << 8 | 1);
@@ -175,6 +177,8 @@ bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
             }
         }
         if (tex_written) pb.sq(kCp, cTicFlush, 0), pb.sq(kCp, cTscFlush, 0);
+        if (seamless >= 0 && seamless != c.cp_tex_misc) // the compute class has SEAMLESS_CUBE_MAP in bit 1 (gf100_compute.xml)
+            pb.sq(kCp, cTexMisc, seamless ? 2u : 0u), c.cp_tex_misc = static_cast<int8_t>(seamless);
         if (tex_mask && c.cp_tex_dirty) pb.sq(kCp, cTexCacheCtl, 0), c.cp_tex_dirty = false;
         for (uint32_t u = 0; u < kHwUnits; ++u)
             if (tex_mask >> u & 1) {

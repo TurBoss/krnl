@@ -75,6 +75,7 @@ struct PipeCtx {
     HwQuery* prims[kCounters]{}; // open counter intervals, counted per draw
     HwQuery* cs_inv = nullptr;   // open compute invocation interval, counted by the CPU (as Mesa nvc0)
     bool samplecnt = false;      // SAMPLECNT_ENABLE as last emitted
+    int8_t tex_misc = -1, cp_tex_misc = -1; // seamless cube filtering as last emitted on 3D (with `valid`) and compute
 };
 
 inline PipeCtx& ctx(Device& d) { return *d.accel->pipe; }
@@ -88,6 +89,9 @@ inline constexpr uint32_t kTexelBufferMax = 1u << 27;
 // pipe.cc
 // Pipe-owned TIC/TSC pair for (stage, unit); rewritten only when its contents change. May wait.
 bool tex_entry(Device& d, uint32_t stage, uint32_t unit, const P::TexBinding& tb, uint32_t& idx, bool& written);
+// TEX_MISC SEAMLESS_CUBE_MAP is one switch for all units: the filtered cube samplings agree on it (seamless 1, faces
+// apart 0, -1 none yet); false on a conflict
+bool cube_vote(const P::TexBinding& tb, int& seamless);
 // CB_POS/CB_DATA upload on subchannel subc into the buffer at va
 void cb_data(Device& d, uint32_t subc, uint64_t va, uint32_t size, uint32_t off, const uint32_t* w, uint32_t n);
 // Address and bound size of IR constant buffer b of stage s; user constants are uploaded first. May fail.

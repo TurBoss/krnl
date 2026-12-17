@@ -894,9 +894,15 @@ missing. Each step below has to keep its extensions in that list (tmp/run_tests.
   (g80_defs.xml) and the VM alias kVmZ32S8Base, whose PTEs carry the uncompressed storage kind 0xc3 Z32_S8
   (gf100_vm.xml); textures read it as ZF32_X24S8 0x30, its stencil as format 0x05 like the G80. Stencil tests and
   clears apply to it as to Z24_S8.
+- **Seamless cube maps** (kPipeFeatCubeFaces): TEX_MISC 0x1664 is one switch for all units, SEAMLESS_CUBE_MAP in bit 2
+  on the 3D class (gf100_3d.xml) and in bit 1 on the compute class (gf100_compute.xml). Each draw or dispatch sets it
+  from its cube and cube array samplings with linear filtering of a non-integer format (nearest filtering never reads
+  across an edge); kPipeSamplerCubeFaces asks for faces apart. Samplings that disagree in one draw are refused: no
+  API that nv-fermi serves mixes them (GL's switch is global, Vulkan's cube maps are seamless).
 
 UNVERIFIED on hardware:
 - Kind 0xc3 together with ZETA_FORMAT 0x19, and the texture unit reading that kind as ZF32_X24S8 and as 0x05.
+- SEAMLESS_CUBE_MAP in bit 1 of the compute class's TEX_MISC (envytools names it there, Mesa never writes it).
 
 # Part B: push buffer, 2D class 0x902D, M2MF 0x9039, TIC/TSC
 
