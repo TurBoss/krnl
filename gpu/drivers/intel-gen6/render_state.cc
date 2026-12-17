@@ -526,6 +526,7 @@ void emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
     c.ViewportXYClipTestEnable = !points_or_lines(s), c.ViewportZClipTestEnable = !(s.rs.flags & abi::kPipeRsDepthClamp);
     c.MinimumPointWidth = 0.125f, c.MaximumPointWidth = kMaxPointSize;
     c.UserClipDistanceClipTestEnableBitmask = s.rs.clip_mask & last.clip_mask;
+    c.UserClipDistanceCullTestEnableBitmask = last.cull_mask;
     c.NonPerspectiveBarycentricEnable = (fs.bary_mask & kBaryNonPersp) != 0;
     c.ForceZeroRTAIndexEnable = s.layers == 1 || !last.layer;
     c.MaximumVPIndex = last.viewport ? s.views - 1 : 0; // indices above it read as 0
