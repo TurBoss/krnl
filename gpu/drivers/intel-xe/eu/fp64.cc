@@ -46,6 +46,8 @@ uint32_t native_doubles(const Gen& g) {
     for (const S::Op op : kOps) set |= S::double_bit(op);
     return g.has(Type::kDF) ? set : 0;
 }
+// Measured on Haswell, the PRM states none (docs/intel-gen6.md)
+float start_error(const Gen& g) { return g.verx10 == 75 ? 0x1p-22f : 0x1p-14f; }
 
 Inst keep_denormals() {
     constexpr uint32_t kDoubleDenormals = 1u << 6;

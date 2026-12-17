@@ -441,8 +441,8 @@ were compiled and validated only.
   channel is missing between them, as it does for messages (`lanes()` in `ra.cc`).
 
 Instructions of one operation for 8 doubles, operands packed: 1 for addition, multiplication, minimum and maximum, 2 for MAD,
-comparisons and conversions, 14 to 36 for the kinds of rounding. In a chain of the same operation each `kDRsq` takes 41,
-`kDSqrt` 43, `kDRcp` 52 and `kDDiv` 69.
+comparisons and conversions, 14 to 36 for the kinds of rounding. In a chain of the same operation each `kDRsq` takes 38,
+`kDSqrt` 41, `kDRcp` 49 and `kDDiv` 69.
 
 Denormal doubles follow bit 6 of cr0.0, which thread dispatch sets (Haswell PRM, 3D-Media-GPGPU Engine, "Control Register"):
 
