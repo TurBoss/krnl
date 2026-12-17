@@ -135,6 +135,7 @@ struct SphDesc {
     Vec<uint8_t> out; // VP: 1 = written
     uint8_t color_rts = 0;        // FP
     bool depth = false, kills = false, broadcast = false;
+    bool mem_access = false, stores = false; // global memory loads or stores / stores and atomics
     uint32_t local_bytes = 0;
 };
 

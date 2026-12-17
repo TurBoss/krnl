@@ -1567,6 +1567,19 @@ struct GcnPsVariants {
     gpu::Vec<GcnLineGs> line_gs;
 };
 
+// Operations on doubles (gpu::shader::double_bit()) the compiler emits natively
+constexpr uint32_t gcn_native_doubles(GcnGen gen) {
+    using gpu::shader::Op;
+    constexpr Op kAll[] = {Op::kDAdd, Op::kDMul, Op::kDMad, Op::kDFma, Op::kDMin, Op::kDMax, Op::kF2D, Op::kI2D,
+                           Op::kU2D, Op::kDLt, Op::kDGe, Op::kDEq, Op::kDNe, Op::kD2F, Op::kD2I, Op::kD2U};
+    constexpr Op kGfx7[] = {Op::kDFloor, Op::kDCeil, Op::kDTrunc, Op::kDRound}; // v_floor/ceil/trunc/rndne_f64
+    uint32_t n = 0;
+    for (Op o : kAll) n |= gpu::shader::double_bit(o);
+    if (gen != GcnGen::kSi)
+        for (Op o : kGfx7) n |= gpu::shader::double_bit(o);
+    return n;
+}
+
 // Implemented in gcn_cg.cc
 bool gcn_compile_pipe_shader(GcnGen gen, const gpu::shader::Module& ir,
                              GcnShaderProg& out_prog, GcnPipeShader& out_meta,
