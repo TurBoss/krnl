@@ -68,6 +68,16 @@ bool shm_reserve(size_t bytes) {
     return true;
 }
 
+uint8_t* shm_buf_map(uint32_t shm_id, uint32_t bytes) {
+    if (!shm_id || !bytes) return nullptr;
+    const uintptr_t va = usr::shm_map(ctx().ring, shm_id, bytes);
+    return reinterpret_cast<uint8_t*>(va);
+}
+
+void shm_buf_unmap(uint32_t shm_id) {
+    if (shm_id) usr::shm_unmap(ctx().ring, shm_id);
+}
+
 RectReader::RectReader(uint32_t handle, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t words)
     : handle_(handle), level_(level), x_(x), y_(y), w_(w), h_(h), words_(words) {
     sync_finish(); // the server would block on the GPU

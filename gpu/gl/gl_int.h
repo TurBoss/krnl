@@ -139,6 +139,8 @@ constexpr uint32_t kFinishQuery = kSyncQuery - 1u, kNowQuery = kSyncQuery - 2u;
 bool gl_timestamp(GLint64& ns); // GL_TIMESTAMP, false without GL_ARB_timer_query
 bool glsl_buffer_reserve(uint32_t id); // GPU memory for the buffer's current size, gl_glsl.cc
 void sync_finish(); // waits until the GPU completed every command, gl_sync.cc
+uint8_t* shm_buf_map(uint32_t shm_id, uint32_t bytes);
+void shm_buf_unmap(uint32_t shm_id);
 
 // Shader stages of a program apart from compute, in the order of gpu::shader::glsl::LinkStage
 constexpr uint32_t kGlStages = 5;

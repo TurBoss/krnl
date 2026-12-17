@@ -742,12 +742,37 @@ void px_texels(GLenum format, GLenum type, const uint8_t* src, uint32_t n, GLenu
             // Little-endian RGBA bytes load as ABGR words; BGRA bytes are the ARGB word already
             const uint32_t a = base == GL_RGB ? 0xff000000u : 0u;
             if (ri) {
-                for (uint32_t i = 0; i < n; ++i, src += 4) out[i] = load<uint32_t>(src) | a;
-            } else {
-                for (uint32_t i = 0; i < n; ++i, src += 4) {
-                    const uint32_t v = load<uint32_t>(src);
-                    out[i] = (v & 0xff00ff00u) | (v >> 16 & 0xffu) | (v & 0xffu) << 16 | a;
+                if (!a) {
+                    __builtin_memcpy(out, src, size_t{n} * 4u);
+                } else {
+                    for (uint32_t i = 0; i < n; ++i, src += 4) out[i] = load<uint32_t>(src) | a;
                 }
+            } else {
+                uint32_t i = 0;
+                for (; i + 4u <= n; i += 4u, src += 16) {
+                    const uint32_t v0 = __builtin_bswap32(load<uint32_t>(src));
+                    const uint32_t v1 = __builtin_bswap32(load<uint32_t>(src + 4));
+                    const uint32_t v2 = __builtin_bswap32(load<uint32_t>(src + 8));
+                    const uint32_t v3 = __builtin_bswap32(load<uint32_t>(src + 12));
+                    out[i]     = ((v0 >> 8) | (v0 << 24)) | a;
+                    out[i + 1] = ((v1 >> 8) | (v1 << 24)) | a;
+                    out[i + 2] = ((v2 >> 8) | (v2 << 24)) | a;
+                    out[i + 3] = ((v3 >> 8) | (v3 << 24)) | a;
+                }
+                for (; i < n; ++i, src += 4) {
+                    const uint32_t v = __builtin_bswap32(load<uint32_t>(src));
+                    out[i] = ((v >> 8) | (v << 24)) | a;
+                }
+            }
+            return;
+        }
+        if (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__ && rgb && (base == GL_RGBA || base == GL_RGB)) {
+            if (!ri) {
+                for (uint32_t i = 0; i < n; ++i, src += 3)
+                    out[i] = 0xff000000u | (uint32_t{src[0]} << 16) | (uint32_t{src[1]} << 8) | src[2];
+            } else {
+                for (uint32_t i = 0; i < n; ++i, src += 3)
+                    out[i] = 0xff000000u | (uint32_t{src[2]} << 16) | (uint32_t{src[1]} << 8) | src[0];
             }
             return;
         }

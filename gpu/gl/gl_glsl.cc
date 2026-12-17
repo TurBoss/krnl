@@ -250,7 +250,8 @@ struct GlslState {
     Vec<FfEntry> ff_cache;
     ProgObj* ff_cur = nullptr;
     uint32_t next_pipe_id = 1;
-    uint32_t stream_h = 0, stream_bytes = 0, stream_pos = 0;
+    uint32_t stream_h = 0, stream_bytes = 0, stream_pos = 0, stream_shm_id = 0;
+    uint8_t* stream_cpu = nullptr;
     uint32_t probe_h = 0, probe_bytes = 0; // outputs of raster_vertex_gpu
     uint32_t instances = 1; // of the draw being emitted
     uint32_t first_vertex = 0; // vertex the draw starts at, nonzero for programs reading gl_VertexID
@@ -480,11 +481,13 @@ void buf_write(uint32_t handle, uint32_t off, const void* data, uint32_t n) {
     }
 }
 
-uint32_t gem_create(abi::DrmReq& r) {
+uint32_t gem_create(abi::DrmReq& r, abi::DrmResp* out = nullptr) {
     flush_cs();
     r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     abi::DrmResp resp{};
-    return drm_call(r, &resp) ? resp.handle : 0u;
+    if (!drm_call(r, &resp)) return 0u;
+    if (out) *out = resp;
+    return resp.handle;
 }
 
 } // namespace
@@ -1936,21 +1939,67 @@ bool stream_reserve(uint32_t bytes) {
     if (2u * bytes > st->stream_bytes) {
         uint32_t sz = st->stream_bytes ? st->stream_bytes : 1u << 20;
         while (sz < 2u * bytes) sz *= 2u;
-        const uint32_t h = gem_buffer(sz);
+        uint32_t h = 0, shm_id = 0;
+        uint8_t* cpu = nullptr;
+        if (ctx().caps & abi::kDrmCapShmBuffer) {
+            abi::DrmReq r{};
+            r.flags = abi::kGemFlagBuffer | abi::kGemFlagShm;
+            r.width = sz;
+            abi::DrmResp resp{};
+            h = gem_create(r, &resp);
+            if (h && resp.shm_id) {
+                cpu = shm_buf_map(resp.shm_id, sz);
+                if (cpu) shm_id = resp.shm_id;
+            }
+        }
+        if (!h) h = gem_buffer(sz);
         if (!h) return false;
+        if (st->stream_shm_id) {
+            flush_cs();
+            if (!hw_fixed(ctx())) sync_finish();
+            shm_buf_unmap(st->stream_shm_id);
+        }
         gem_close(st->stream_h);
         st->stream_h = h, st->stream_bytes = sz, st->stream_pos = 0;
+        st->stream_shm_id = shm_id, st->stream_cpu = cpu;
     }
-    if (st->stream_pos + bytes > st->stream_bytes) st->stream_pos = 0;
+    if (st->stream_pos + bytes > st->stream_bytes) {
+        if (st->stream_cpu) {
+            flush_cs();
+            if (!hw_fixed(ctx())) sync_finish();
+        }
+        st->stream_pos = 0;
+    }
     return true;
 }
 
 uint32_t stream_put(const void* data, uint32_t n) {
     GlslState* st = S();
     const uint32_t off = st->stream_pos;
-    buf_write(st->stream_h, off, data, n);
+    if (st->stream_cpu) {
+        if (n) __builtin_memcpy(st->stream_cpu + off, data, n);
+    } else {
+        buf_write(st->stream_h, off, data, n);
+    }
     st->stream_pos = (off + n + 15u) & ~15u;
     return off;
+}
+
+bool stream_alloc_direct(uint32_t n, uint32_t& off, uint8_t*& dst) {
+    GlslState* st = S();
+    if (st->stream_cpu) {
+        off = st->stream_pos;
+        dst = st->stream_cpu + off;
+        st->stream_pos = (off + n + 15u) & ~15u;
+        return true;
+    }
+    if (n > kCsPayload || n > payload_room(n)) return false;
+    off = st->stream_pos;
+    const uint32_t a[3] = {st->stream_h, off, n};
+    dst = push_payload(GpuCmdOp::kBufWrite, a, 3, n);
+    if (!dst) return false;
+    st->stream_pos = (off + n + 15u) & ~15u;
+    return true;
 }
 
 uint32_t stream_handle() { return S()->stream_h; }
@@ -2698,7 +2747,16 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
     const uint32_t nverts = hi - lo + 1u;
     // gl_VertexID counts from the start of the arrays, so programs reading it draw from vertex lo instead
     const uint32_t first = st->first_vertex = p.prg.flags & sl::kPrgVertexId ? lo : 0u;
-    struct Bind { uint32_t loc, lo, n; Src s; bool array, direct; abi::PipeFmt fmt; float cur[4]; };
+    struct Bind {
+        uint32_t loc, lo, n;
+        Src s;
+        bool array, direct;
+        abi::PipeFmt fmt;
+        float cur[4];
+        int8_t group = -1; // >= 0: index of group leader for interleaved client-array copy
+        uint32_t group_off = 0, group_bytes = 0;
+        const uint8_t* group_base = nullptr;
+    };
     Bind binds[kMaxAttribs];
     uint32_t nb = 0, stream_bytes = 0;
     bool usable = true;
@@ -2715,11 +2773,54 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
         if (b.s.size < 1 || b.s.words() > 4u || (b.s.vbo && (!vb || b.s.off + end > vb->size))) return void(usable = false);
         b.fmt = direct_fmt(b.s);
         b.direct = b.s.vbo && b.fmt != abi::PipeFmt::kNone && !(b.s.off & 3u) && !(b.s.stride & 3u) && b.s.stride <= kMaxVertexStride;
-        // Streamed in the source format when the pipe fetches it, else converted to floats
-        const uint32_t elem = b.fmt != abi::PipeFmt::kNone ? elem_bytes(b.s.size, b.s.type) : b.s.words() * 4u;
-        if (!b.direct) stream_bytes += ((b.n + (b.s.divisor ? 0u : first)) * elem + 15u) & ~15u;
     });
     if (!usable) return false;
+    // Coalesce interleaved client-side vertex arrays into one contiguous copy (better copy throughput and GPU L1 locality).
+    if (!first) {
+        for (uint32_t i = 0; i < nb; ++i) {
+            Bind& bi = binds[i];
+            if (!bi.array || bi.direct || bi.s.vbo || bi.fmt == abi::PipeFmt::kNone || bi.s.divisor || bi.group >= 0) continue;
+            const uint32_t st_b = bi.s.stride;
+            if (!st_b || (st_b & 3u) || st_b > kMaxVertexStride || !bi.n) continue;
+            const uintptr_t p0 = reinterpret_cast<uintptr_t>(bi.s.cpu);
+            uintptr_t lo_p = p0, hi_p = p0 + elem_bytes(bi.s.size, bi.s.type);
+            uint32_t members[kMaxAttribs], nm = 1u, sum_e = elem_bytes(bi.s.size, bi.s.type);
+            members[0] = i;
+            for (uint32_t j = i + 1u; j < nb; ++j) {
+                const Bind& bj = binds[j];
+                if (!bj.array || bj.direct || bj.s.vbo || bj.fmt == abi::PipeFmt::kNone || bj.s.divisor || bj.group >= 0) continue;
+                if (bj.s.stride != st_b || bj.lo != bi.lo || bj.n != bi.n) continue;
+                const uintptr_t pj = reinterpret_cast<uintptr_t>(bj.s.cpu);
+                const uint32_t ej = elem_bytes(bj.s.size, bj.s.type);
+                const uintptr_t nlo = pj < lo_p ? pj : lo_p;
+                const uintptr_t nhi = pj + ej > hi_p ? pj + ej : hi_p;
+                if (nhi - nlo <= st_b && ((pj - nlo) & 3u) == 0u && ((lo_p - nlo) & 3u) == 0u) {
+                    lo_p = nlo, hi_p = nhi, sum_e += ej;
+                    members[nm++] = j;
+                }
+            }
+            if (nm >= 2u && sum_e * 2u >= st_b) {
+                const uint32_t span = static_cast<uint32_t>(hi_p - lo_p);
+                const uint32_t gbytes = (bi.n - 1u) * st_b + span;
+                bi.group_base = reinterpret_cast<const uint8_t*>(lo_p);
+                bi.group_bytes = gbytes;
+                for (uint32_t k = 0; k < nm; ++k) {
+                    binds[members[k]].group = static_cast<int8_t>(i);
+                    binds[members[k]].group_off = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(binds[members[k]].s.cpu) - lo_p);
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0; i < nb; ++i) {
+        const Bind& b = binds[i];
+        if (!b.array || b.direct) continue;
+        if (b.group >= 0) {
+            if (static_cast<uint32_t>(b.group) == i) stream_bytes += (b.group_bytes + 15u) & ~15u;
+            continue;
+        }
+        const uint32_t elem = b.fmt != abi::PipeFmt::kNone ? elem_bytes(b.s.size, b.s.type) : b.s.words() * 4u;
+        stream_bytes += ((b.n + (b.s.divisor ? 0u : first)) * elem + 15u) & ~15u;
+    }
     if ((stream_bytes || extra) && !stream_reserve(stream_bytes + extra)) return false;
     uint32_t w[2 + 4 * kMaxAttribs];
     uint32_t na = 0;
@@ -2740,18 +2841,59 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
             handle = mirror(b.s.vbo, b.s.off + size_t{b.lo} * b.s.stride, size_t{b.n - 1u} * b.s.stride + elem_bytes(b.s.size, b.s.type));
             off = b.s.off + (b.lo - pad) * b.s.stride, stride = b.s.stride;
             if (!handle) return false;
+        } else if (b.group >= 0) {
+            Bind& leader = binds[static_cast<uint32_t>(b.group)];
+            if (static_cast<uint32_t>(b.group) == i) {
+                leader.group_bytes = stream_put(leader.group_base + size_t{leader.lo} * leader.s.stride, leader.group_bytes);
+            }
+            handle = st->stream_h, off = leader.group_bytes + b.group_off, stride = b.s.stride;
         } else if (fmt != abi::PipeFmt::kNone) {
             const uint32_t elem = elem_bytes(b.s.size, b.s.type);
             glsl_buffer_sync(b.s.vbo);
             const uint8_t* src = b.s.cpu + size_t{b.lo} * b.s.stride;
+            const uint32_t total = (b.n + pad) * elem;
             if (b.s.stride != elem || pad) {
-                if (!st->scratch.resize(size_t{b.n + pad} * elem)) return false;
-                __builtin_memset(st->scratch.data(), 0, size_t{pad} * elem);
-                for (uint32_t vi = 0; vi < b.n; ++vi)
-                    __builtin_memcpy(st->scratch.data() + size_t{vi + pad} * elem, src + size_t{vi} * b.s.stride, elem);
-                src = st->scratch.data();
+                auto copy_strided = [&](uint8_t* dst) {
+                    if (pad) __builtin_memset(dst, 0, size_t{pad} * elem), dst += size_t{pad} * elem;
+                    const uint32_t st_b = b.s.stride;
+                    if (elem == 12u) {
+                        for (uint32_t vi = 0; vi < b.n; ++vi, src += st_b, dst += 12u) {
+                            auto* d32 = reinterpret_cast<uint32_t*>(dst);
+                            const auto* s32 = reinterpret_cast<const uint32_t*>(src);
+                            d32[0] = s32[0], d32[1] = s32[1], d32[2] = s32[2];
+                        }
+                    } else if (elem == 8u) {
+                        for (uint32_t vi = 0; vi < b.n; ++vi, src += st_b, dst += 8u) {
+                            auto* d32 = reinterpret_cast<uint32_t*>(dst);
+                            const auto* s32 = reinterpret_cast<const uint32_t*>(src);
+                            d32[0] = s32[0], d32[1] = s32[1];
+                        }
+                    } else if (elem == 4u) {
+                        for (uint32_t vi = 0; vi < b.n; ++vi, src += st_b, dst += 4u)
+                            *reinterpret_cast<uint32_t*>(dst) = *reinterpret_cast<const uint32_t*>(src);
+                    } else if (elem == 16u) {
+                        for (uint32_t vi = 0; vi < b.n; ++vi, src += st_b, dst += 16u) {
+                            auto* d32 = reinterpret_cast<uint32_t*>(dst);
+                            const auto* s32 = reinterpret_cast<const uint32_t*>(src);
+                            d32[0] = s32[0], d32[1] = s32[1], d32[2] = s32[2], d32[3] = s32[3];
+                        }
+                    } else {
+                        for (uint32_t vi = 0; vi < b.n; ++vi, src += st_b, dst += elem)
+                            __builtin_memcpy(dst, src, elem);
+                    }
+                };
+                uint8_t* direct_dst = nullptr;
+                if (stream_alloc_direct(total, off, direct_dst)) {
+                    copy_strided(direct_dst);
+                } else {
+                    if (!st->scratch.resize(total)) return false;
+                    copy_strided(st->scratch.data());
+                    off = stream_put(st->scratch.data(), total);
+                }
+            } else {
+                off = stream_put(src, total);
             }
-            handle = st->stream_h, off = stream_put(src, (b.n + pad) * elem), stride = elem;
+            handle = st->stream_h, stride = elem;
         } else {
             const uint32_t n = b.s.words();
             if (!st->scratch.resize(size_t{b.n + pad} * n * 4u)) return false;
@@ -3739,6 +3881,7 @@ void glsl_shutdown() {
     }
     st->mirrors.each([](uint32_t, Mirror& m) { gem_close(m.handle), m.parts.release(); });
     st->mirrors.release();
+    if (st->stream_shm_id) shm_buf_unmap(st->stream_shm_id);
     gem_close(st->stream_h), gem_close(st->probe_h);
     for (auto& tgt : st->absent)
         for (const uint32_t h : tgt) gem_close(h);
@@ -5210,40 +5353,73 @@ void imm_draw(const uint8_t* edges) {
     if (!n || !(jn.native || nidx)) return jn.v.clear(), jn.idx.clear(), void(jn.n = 0);
     // Attributes equal for every vertex become current values; the others keep only the components that
     // differ from the fetch defaults (0, 0, 0, 1) somewhere
-    constexpr uint32_t kDef[4] = {0u, 0u, 0u, 0x3f800000u};
     const float* data = jn.v.data();
+    const auto* udata = reinterpret_cast<const uint32_t*>(data);
+    const size_t vstep = size_t{nlocs} * 4u;
     uint32_t comps[kMaxAttribs], sz = 0;
     bool same[kMaxAttribs], any = false;
     for (uint32_t i = 0; i < nlocs; ++i) {
-        uint32_t v0[4], diff = 0, set = jn.prog && attr_int(*jn.prog, jn.locs[i]) ? 8u : 0u; // integers stay whole
-        __builtin_memcpy(v0, data + i * 4u, 16);
-        for (uint32_t v = 0; v < n; ++v) {
-            uint32_t q[4];
-            __builtin_memcpy(q, data + (size_t{v} * nlocs + i) * 4u, 16);
-            for (uint32_t c = 0; c < 4; ++c) diff |= (q[c] != v0[c]) << c, set |= (q[c] != kDef[c]) << c;
+        const uint32_t* p = udata + i * 4u;
+        const uint32_t v0_0 = p[0], v0_1 = p[1], v0_2 = p[2], v0_3 = p[3];
+        uint32_t diff = 0, set = jn.prog && attr_int(*jn.prog, jn.locs[i]) ? 8u : 0u; // integers stay whole
+        for (uint32_t v = 0; v < n; ++v, p += vstep) {
+            const uint32_t q0 = p[0], q1 = p[1], q2 = p[2], q3 = p[3];
+            diff |= (q0 ^ v0_0) | (q1 ^ v0_1) | (q2 ^ v0_2) | (q3 ^ v0_3);
+            if (q0 != 0u) set |= 1u;
+            if (q1 != 0u) set |= 2u;
+            if (q2 != 0u) set |= 4u;
+            if (q3 != 0x3f800000u) set |= 8u;
         }
         same[i] = !diff, comps[i] = set ? 32u - static_cast<uint32_t>(__builtin_clz(set)) : 0u;
         any |= !same[i];
     }
     if (!any) same[0] = false; // one array carries the vertex count
+    uint32_t var_idx[kMaxAttribs], var_cnt = 0;
     for (uint32_t i = 0; i < nlocs; ++i) {
         if (!same[i] && !comps[i]) comps[i] = 1u;
-        if (!same[i]) sz += comps[i];
+        if (!same[i]) {
+            sz += comps[i];
+            var_idx[var_cnt++] = i;
+        }
     }
     // 16-bit indices when every vertex fits
     const uint32_t ib = n <= 0x10000u ? 2u : 4u, stride = sz * 4u;
-    bool ok = jn.packed.resize(size_t{n} * sz) && (jn.native || ib == 4u || jn.idx16.resize(nidx));
-    if (ok) {
-        for (uint32_t v = 0, k = 0; v < n; ++v)
-            for (uint32_t i = 0; i < nlocs; ++i)
-                if (!same[i]) __builtin_memcpy(jn.packed.data() + k, data + (size_t{v} * nlocs + i) * 4u, comps[i] * 4u), k += comps[i];
-        if (!jn.native && ib == 2u)
-            for (uint32_t i = 0; i < nidx; ++i) jn.idx16[i] = static_cast<uint16_t>(jn.idx[i]);
-    } else {
-        set_err(GL_OUT_OF_MEMORY);
+    const uint32_t vbytes = n * stride;
+    bool ok = jn.native || ib == 4u || jn.idx16.resize(nidx);
+    if (ok && !jn.native && ib == 2u) {
+        uint16_t* idst = jn.idx16.data();
+        const uint32_t* isrc = jn.idx.data();
+        for (uint32_t i = 0; i < nidx; ++i) idst[i] = static_cast<uint16_t>(isrc[i]);
     }
-    if (ok && stream_reserve(n * stride + 16u + nidx * ib + 16u + (edges ? edge_bytes(n) : 0u))) {
-        const uint32_t off = stream_put(jn.packed.data(), n * stride);
+    auto pack_into = [&](uint32_t* dst) {
+        const uint32_t* row = udata;
+        for (uint32_t v = 0; v < n; ++v, row += vstep) {
+            for (uint32_t j = 0; j < var_cnt; ++j) {
+                const uint32_t i = var_idx[j];
+                const uint32_t* src = row + i * 4u;
+                const uint32_t c = comps[i];
+                dst[0] = src[0];
+                if (c > 1u) dst[1] = src[1];
+                if (c > 2u) dst[2] = src[2];
+                if (c > 3u) dst[3] = src[3];
+                dst += c;
+            }
+        }
+    };
+    if (!ok) set_err(GL_OUT_OF_MEMORY);
+    if (ok && stream_reserve(vbytes + 16u + nidx * ib + 16u + (edges ? edge_bytes(n) : 0u))) {
+        uint32_t off = 0;
+        uint8_t* direct_dst = nullptr;
+        if (stream_alloc_direct(vbytes, off, direct_dst)) {
+            pack_into(reinterpret_cast<uint32_t*>(direct_dst));
+        } else if (jn.packed.resize(size_t{n} * sz)) {
+            pack_into(reinterpret_cast<uint32_t*>(jn.packed.data()));
+            off = stream_put(jn.packed.data(), vbytes);
+        } else {
+            set_err(GL_OUT_OF_MEMORY);
+            ok = false;
+        }
+        if (ok) {
         emit_edge_flags(edges, n);
         uint32_t w[2 + 4 * kMaxAttribs], na = 0, at = 0;
         for (uint32_t i = 0; i < nlocs; ++i) {
@@ -5275,6 +5451,7 @@ void imm_draw(const uint8_t* edges) {
                                 nidx, ib, 0, 0, n - 1u);
         }
         st->instances = instances;
+        }
     }
     jn.v.clear(), jn.idx.clear(), jn.n = 0;
 }
@@ -5319,8 +5496,16 @@ void glsl_imm_end() {
                       (jn.n + used) * stride <= kMaxJoinedBytes;
     if (!join) glsl_imm_flush();
     const size_t old_idx = jn.idx.size();
-    bool ok = jn.v.append(st->imm.data(), size_t{used} * st->imm_nlocs * 4u);
-    if (!native) ok = ok && jn.idx.append(st->idx.data(), st->idx.size());
+    bool ok = true;
+    if (!join && used == n && jn.v.empty()) {
+        jn.v.swap(st->imm);
+    } else {
+        ok = jn.v.append(st->imm.data(), size_t{used} * st->imm_nlocs * 4u);
+    }
+    if (!native) {
+        if (!join && jn.idx.empty()) jn.idx.swap(st->idx);
+        else ok = ok && jn.idx.append(st->idx.data(), st->idx.size());
+    }
     st->imm.clear();
     if (!ok) {
         jn.v.clear(), jn.idx.clear(), jn.n = 0, g.imm_pending = false;
