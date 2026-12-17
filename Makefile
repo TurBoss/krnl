@@ -1640,6 +1640,17 @@ $(USER_DIR)/shmbuf.elf: user/shmbuf/main.cc gpu/vk/vk_int.h $(VK_HDRS) $(ABI_HDR
 	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Igpu -c user/shmbuf/main.cc -o $(USER_DIR)/shmbuf.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/shmbuf.o $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB)
 
+# Speed of transfers between programs and the GPU: run by hand
+XFER_OBJS := $(patsubst %,$(USER_DIR)/xfer_%.o,main gl vk)
+
+$(XFER_OBJS): $(USER_DIR)/xfer_%.o: user/xferbench/%.cc user/xferbench/xferbench.h include/GL/gl.h gpu/gl/gl.h $(VK_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -c $< -o $@
+
+$(USER_DIR)/xferbench.elf: $(XFER_OBJS) $(USER_GL_LIB) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(XFER_OBJS) $(USER_GL_LIB) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB)
+
 # Boot modules are embedded without symbol tables; the unstripped ELFs stay in $(USER_DIR) for symbolizing
 BOOT_STRIP ?= llvm-strip
 BOOT_ELFS := $(patsubst $(USER_DIR)/%,$(USER_DIR)/boot/%,$(USER_ELFS))
