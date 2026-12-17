@@ -107,6 +107,19 @@ void gart_program(const GcnDev* d, uint64_t start) {
 
 } // namespace
 
+// SH_MEM_* are per VMID (SRBM_GFX_CNTL.VMID): ALIGNMENT_MODE UNALIGNED, APE1 UC and off; VMID 0 MTYPE NC (CIK), UC (VI)
+void gcn_sh_mem_init(GcnDev* d) {
+    for (uint32_t vmid = 0u; vmid < 16u; ++vmid) {
+        const uint32_t mtype = vmid == 0u && d->gen == GcnGen::kVi ? 3u : 1u;
+        wr(d, kRegSrbmGfxCntl, vmid << 4);
+        wr(d, kRegShMemConfig, 3u << 2 | mtype << 4 | 3u << 7);
+        wr(d, kRegShMemApe1Base, 1u); // above LIMIT: no APE1
+        wr(d, kRegShMemApe1Limit, 0u);
+        wr(d, kRegShMemBases, 0u);
+    }
+    wr(d, kRegSrbmGfxCntl, 0u);
+}
+
 const char* gcn_gart_init(GcnDev* d, uint64_t want) {
     if (d->gart_heap) return nullptr;
     const uint32_t fb_loc = rd(d, kRegMcVmFbLocation);
@@ -118,9 +131,8 @@ const char* gcn_gart_init(GcnDev* d, uint64_t want) {
     bytes &= ~(kGartAlign - 1u);
     if (!bytes) return "no system memory for the GART";
     uint64_t start = ((ap_end > fb_end ? ap_end : fb_end) + kGartAlign - 1u) & ~(kGartAlign - 1u);
-    const uint32_t agp_bot = rd(d, kRegMcVmAgpBot), agp_top = rd(d, kRegMcVmAgpTop);
-    const uint64_t agp_lo = uint64_t{agp_bot} << 22, agp_end = (uint64_t{agp_top} + 1u) << 22;
-    if (agp_bot <= agp_top && start < agp_end && start + bytes > agp_lo) start = agp_end;
+    // Firmware leaves AGP 0..0 live: MC [0, 4 MiB) would reach host RAM 0..4 MiB; BOT above TOP closes it
+    wr(d, kRegMcVmAgpBase, 0u), wr(d, kRegMcVmAgpTop, 0u), wr(d, kRegMcVmAgpBot, 0x3FFFFu);
     if (start + bytes > kMcLimit) return "MC address space";
     uint64_t dummy = 0u;
     uint32_t dh = 0u;

@@ -32,6 +32,12 @@ constexpr uintptr_t kRegMcVmSysAperHigh         = 0x2038;
 constexpr uintptr_t kRegMcVmSysAperDefault      = 0x203C;
 constexpr uintptr_t kRegMcVmAgpTop              = 0x2028; // 4 MiB units
 constexpr uintptr_t kRegMcVmAgpBot              = 0x202C;
+constexpr uintptr_t kRegMcVmAgpBase             = 0x2030;
+constexpr uintptr_t kRegSrbmGfxCntl             = 0x0E44; // PIPEID, MEID, VMID bits 7:4, QUEUEID
+constexpr uintptr_t kRegShMemBases              = 0x8C28;
+constexpr uintptr_t kRegShMemApe1Base           = 0x8C2C;
+constexpr uintptr_t kRegShMemApe1Limit          = 0x8C30;
+constexpr uintptr_t kRegShMemConfig             = 0x8C34;
 constexpr uintptr_t kRegMcVmMxL1TlbCntl         = 0x2064;
 // VM context 0 serves as the GART (gmc_6_0_d.h, gmc_7_1_d.h, gmc_8_1_d.h)
 constexpr uintptr_t kRegVmL2Cntl                = 0x1400;
@@ -1087,6 +1093,8 @@ bool gcn_ms_layout(const GcnDev* d, gpu::pipe::PipeFmt fmt, uint32_t samples, ui
                    uint32_t layers, GcnMsLayout& o);
 
 // --- GART (gcn_gart.cc) ---
+// SH_MEM_* apertures of all 16 VMIDs, SRBM_GFX_CNTL back at VMID 0
+void gcn_sh_mem_init(GcnDev* d);
 // Places the GART after the FB in MC space with up to `want` bytes and sets hw_sys_take/give; nullptr or the refusal
 const char* gcn_gart_init(GcnDev* d, uint64_t want);
 // CPU view of [off, off + bytes) in VRAM or one system map, nullptr otherwise

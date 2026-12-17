@@ -51,6 +51,13 @@ emulated and the results are compared with `gpu::sw`. It has not been tested on 
     it writes all three as 0.
   - Then PFP_SYNC_ME, SET_BASE and DISPATCH_INDIRECT read the copied counts.
 - **After every dispatch:** CS_PARTIAL_FLUSH, then L2 write-back and invalidate.
+- **SH_MEM_CONFIG, SH_MEM_BASES, SH_MEM_APE1_BASE/LIMIT** are per VMID, selected by
+  SRBM_GFX_CNTL.VMID (bits 7:4). gcn_sh_mem_init writes all 16 as gfx_v7_0/gfx_v8_0_constants_init:
+  ALIGNMENT_MODE UNALIGNED (bits 3:2 = 3), DEFAULT_MTYPE NC (VMID 0 on VI: UC), APE1_MTYPE UC,
+  APE1_BASE 1 above APE1_LIMIT 0 (no APE1), BASES 0. Offsets and fields are from Linux's
+  gfx_7_2_d.h / gfx_7_2_sh_mask.h; the CIK 3D register reference does not list these registers.
+  Earlier bug: the driver wrote 0x1 (PTR32, not UNALIGNED) for one VMID only, 1 into APE1_LIMIT
+  (0x8C30) instead of APE1_BASE, and 0 into 0x8C38, which is SQC_POLICY.
 - **Storage images:**
   - Accessed as typed buffers, not through MIMG. s[8:9] points to a table of up to 16 entries, one
     per image the shader declares. Each entry holds a format V# of the bound level and its geometry:
@@ -390,8 +397,15 @@ the Kabini boot script keeps it at 0.
   - PAGE_TABLE_START/END/BASE.
   - Range, valid, read and write faults go to a dummy system page.
   - Every PTE change is followed by an HDP flush and VM_INVALIDATE_REQUEST bit 0.
+- **AGP aperture closed:** firmware leaves MC_VM_AGP_TOP = AGP_BOT = 0, which leaves MC addresses
+  [0, 4 MiB) live and mapped to host physical memory 0..4 MiB. A null or small GPU address would
+  then read or write host RAM. gcn_gart_init writes AGP_BASE 0, AGP_TOP 0, AGP_BOT 0x3FFFF (BOT above
+  TOP disables the aperture, as gmc_v7_0_mc_program does without AGP; the fields are 18 bits in
+  4 MiB units, gmc_7_1_sh_mask.h). Such accesses now go to MC_VM_SYSTEM_APERTURE_DEFAULT_ADDR,
+  which firmware leaves at the VRAM base. amdgpu points it at a reserved VRAM scratch page; that is
+  still open here.
 - **Placement:** the range starts at the first 2 MiB boundary past the FB location and the system
-  aperture, and moves past an enabled AGP window. Offsets are relative to the VRAM base, like
+  aperture. Offsets are relative to the VRAM base, like
   VRAM offsets, so T#, V#, CB, DB and CP DMA addresses need no special case.
 - **Size:** half the system RAM (gpu-srv's sys_limit), but at most 8 times the VRAM, so the PTEs
   take at most 1/64 of it. The table sits at the top of gpu-srv's VRAM and lowers vram_bytes.
