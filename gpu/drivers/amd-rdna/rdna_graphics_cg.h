@@ -30,6 +30,32 @@ uint32_t sample_pitch(uint32_t width);
 bool sample_supported(Isa target, const gpu::pipe::TexBinding& binding);
 bool sample_descriptor(Isa target, uint64_t mc, const gpu::pipe::TexBinding& binding, uint32_t out[12]);
 
+// General pixel shaders. User SGPRs: s[0:1] image table with kImageStride
+// bytes per unit (T# then S#), s[2:3] constant buffer table as for compute,
+// s4 and s5 the FragCoord.y scale and offset (pipe::coord_rows). The
+// primitive mask follows in s6.
+constexpr uint32_t kPixelUserSgprs = 6, kImageStride = 64;
+constexpr uint32_t kMaxParams = 32;
+
+struct PixelKey {
+    bool flat_colors = false; // kPipeRsFlatShade
+    uint8_t targets = 1; // bound colour targets for Module::color0_all
+    bool operator==(const PixelKey&) const = default;
+};
+
+struct PixelShader {
+    FragmentShader fs;
+    uint32_t input_ena = 0; // SPI_PS_INPUT_ENA and SPI_PS_INPUT_ADDR
+    uint32_t col_format = 0; // SPI_SHADER_COL_FORMAT
+    uint32_t z_format = 0; // SPI_SHADER_Z_FORMAT
+    uint32_t db_control = 0; // DB_SHADER_CONTROL shader bits
+    uint8_t mrt_mask = 0; // exported colour targets
+    // Interpolated parameter p reads FS input params[p], flat when flat[p].
+    gpu::Vec<uint8_t> params, flat;
+};
+
+bool compile_pixel(Isa target, const gpu::shader::Module& ir, const PixelKey& key, PixelShader& out);
+
 namespace isa { struct Encoder; }
 // Shared by PS and CS. Registers are absolute indices. The result is a
 // float4 in VGPRs [dst,dst+3] and the normalized coordinates are a float2.

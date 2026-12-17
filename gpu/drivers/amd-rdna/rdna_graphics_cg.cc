@@ -59,7 +59,188 @@ uint32_t clamp_code(abi::PipeWrap wrap) {
     default: return UINT32_MAX;
     }
 }
+namespace S = gpu::shader;
+constexpr uint32_t kPrimMask = kPixelUserSgprs, kLive = kPixelUserSgprs + 1;
+constexpr uint32_t kImage = 88, kSampler = 96, kScratch = 10;
+
+// Address components per target: coordinates, layer index and MIMG DIM.
+struct ImageDims {
+    uint8_t coords, layer, dim;
+};
+bool image_dims(S::TexTarget t, ImageDims& out) {
+    switch (t) {
+    case S::TexTarget::k1D: out = {1, 0, 0}; return true;
+    case S::TexTarget::k2D: case S::TexTarget::kRect: out = {2, 0, 1}; return true;
+    case S::TexTarget::k3D: out = {3, 0, 2}; return true;
+    case S::TexTarget::k1DArray: out = {1, 1, 4}; return true;
+    case S::TexTarget::k2DArray: out = {2, 1, 5}; return true;
+    default: return false;
+    }
+}
+
+struct PixelIo final : FragmentIo {
+    const PixelKey& key;
+    PixelShader& out;
+    PixelIo(const PixelKey& k, PixelShader& o) : key(k), out(o) {}
+
+    bool inputs(isa::Encoder& enc, const S::Module& ir, uint32_t first) override {
+        bool linear = false, pos = false, face = false;
+        for (const auto& in : ir.inputs) {
+            linear |= in.interp == S::Interp::kNoPerspective;
+            pos |= in.sem == S::Sem::kFragCoord;
+            face |= in.sem == S::Sem::kFrontFace;
+        }
+        // PERSP_CENTER, LINEAR_CENTER, POS_{X,Y,Z,W}_FLOAT, FRONT_FACE in VGPR order.
+        out.input_ena = 2u | (linear ? 1u << 5 : 0) | (pos ? 0xfu << 8 : 0) | (face ? 1u << 12 : 0);
+        const uint32_t lin = 2, xyzw = linear ? 4 : 2, facing = xyzw + (pos ? 4 : 0);
+        enc.smov(enc.gfx11() ? 125 : 124, kPrimMask); // M0
+        for (uint32_t n = 0; n < ir.inputs.size(); ++n) {
+            const auto& in = ir.inputs[n];
+            const uint32_t dst = first + 4 * n;
+            switch (in.sem) {
+            case S::Sem::kFragCoord:
+                enc.copy(dst, xyzw);
+                enc.v2(isa::Mul, dst + 1, 4, xyzw + 1);
+                enc.v2(isa::Add, dst + 1, 5, dst + 1);
+                enc.copy(dst + 2, xyzw + 2);
+                enc.copy(dst + 3, xyzw + 3);
+                continue;
+            case S::Sem::kFrontFace:
+                enc.cmp(isa::FLt, isa::kZero, facing);
+                enc.v1(isa::Mov, dst, isa::kMinusOne);
+                enc.v2(isa::Select, dst, isa::kZero, dst);
+                for (uint32_t c = 1; c < 4; ++c) enc.imm(dst + c, 0);
+                continue;
+            case S::Sem::kGeneric: case S::Sem::kColor: case S::Sem::kTexCoord: case S::Sem::kFog: break;
+            default: return false;
+            }
+            const uint32_t attr = static_cast<uint32_t>(out.params.size());
+            const bool flat = in.interp == S::Interp::kFlat || (key.flat_colors && in.sem == S::Sem::kColor);
+            if (attr >= kMaxParams || !out.params.push(static_cast<uint8_t>(n)) || !out.flat.push(flat)) return false;
+            const bool noperspective = in.interp == S::Interp::kNoPerspective;
+            for (uint32_t c = 0; c < 4; ++c) {
+                if (in.mask >> c & 1u) enc.interpolate(dst + c, attr, c, flat, noperspective ? lin : 0, kScratch);
+                else enc.imm(dst + c, 0);
+            }
+        }
+        return enc.ok;
+    }
+
+    bool texture(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t dst) override {
+        using S::Op;
+        ImageDims d;
+        const bool offset = S::has_tex_offset(i);
+        if (!image_dims(i.target, d) || (offset && (i.op == Op::kTxs || i.op == Op::kTxp))) return false;
+        uint32_t op10, op11;
+        bool sampled = true;
+        switch (i.op) {
+        case Op::kTex: case Op::kTxp: op10 = offset ? 48 : 32, op11 = offset ? 37 : 27; break;
+        case Op::kTxd: op10 = offset ? 50 : 34, op11 = offset ? 38 : 28; break;
+        case Op::kTxl: op10 = offset ? 52 : 36, op11 = offset ? 39 : 29; break;
+        case Op::kTxb: op10 = offset ? 53 : 37, op11 = offset ? 40 : 30; break;
+        case Op::kTxf: op10 = op11 = 1, sampled = false; break; // IMAGE_LOAD_MIP
+        case Op::kTxs: op10 = 14, op11 = 23, sampled = false; break; // IMAGE_GET_RESINFO
+        default: return false;
+        }
+        // Address order: offset, bias, derivatives, coordinates, layer, LOD.
+        const uint32_t base = ops + 12;
+        uint32_t n = 0;
+        auto at = [&] { return base + n++; };
+        if (i.op == Op::kTxs) enc.copy(at(), ops);
+        else {
+            if (offset && sampled)
+                enc.imm(at(), (uint32_t(i.offset[0]) & 63) | (uint32_t(i.offset[1]) & 63) << 8 | (uint32_t(i.offset[2]) & 63) << 16);
+            if (i.op == Op::kTxb) enc.copy(at(), ops + 4);
+            if (i.op == Op::kTxd) {
+                for (uint32_t k = 0; k < d.coords; ++k) enc.copy(at(), ops + 4 + k);
+                for (uint32_t k = 0; k < d.coords; ++k) enc.copy(at(), ops + 8 + k);
+            }
+            if (i.op == Op::kTxp) enc.v1(isa::Rcp, kScratch, isa::v(ops + 3));
+            for (uint32_t k = 0; k < d.coords; ++k) {
+                const uint32_t r = at();
+                if (i.op == Op::kTxp) enc.v2(isa::Mul, r, isa::v(ops + k), kScratch);
+                else if (i.op == Op::kTxf && i.offset[k]) enc.v2_imm(isa::IAdd, r, uint32_t(int32_t(i.offset[k])), ops + k);
+                else enc.copy(r, ops + k);
+            }
+            if (d.layer) {
+                const uint32_t r = at();
+                if (sampled) {
+                    // Nearest layer as in gpu::sw. Clamping is part of the descriptor.
+                    enc.v2_imm(isa::Add, r, 0x3f000000u, ops + d.coords);
+                    enc.v1(isa::Floor, r, isa::v(r));
+                } else enc.copy(r, ops + d.coords);
+            }
+            if (i.op == Op::kTxl || i.op == Op::kTxf) enc.copy(at(), ops + 4);
+        }
+        const uint32_t table = i.unit * kImageStride;
+        enc.word(0xf40c0000u | kImage << 6); // S_LOAD_DWORDX8 s[88:95], s[0:1]
+        enc.word((enc.gfx11() ? 0xf8000000u : 0xfa000000u) | table);
+        if (sampled) {
+            enc.word(0xf4080000u | kSampler << 6); // S_LOAD_DWORDX4 s[96:99], s[0:1]
+            enc.word((enc.gfx11() ? 0xf8000000u : 0xfa000000u) | (table + 32));
+        }
+        enc.wait_lgkm();
+        const uint32_t samp = sampled ? kSampler / 4 : 0;
+        if (enc.gfx11()) {
+            enc.word(0xf0000f00u | op11 << 18 | uint32_t{d.dim} << 2 | (sampled ? 0 : 1u << 7));
+            enc.word(base | dst << 8 | (kImage / 4) << 16 | samp << 26);
+        } else {
+            enc.word(0xf0000f00u | op10 << 18 | uint32_t{d.dim} << 3 | (sampled ? 0 : 1u << 12));
+            enc.word(base | dst << 8 | (kImage / 4) << 16 | samp << 21);
+        }
+        enc.wait_vm();
+        return enc.ok;
+    }
+
+    void export4(isa::Encoder& enc, uint32_t target, uint32_t first, uint32_t en, bool done) {
+        const uint32_t flags = done ? (enc.gfx11() ? 0x800u : 0x1800u) : 0;
+        enc.word(0xf8000000u | en | target << 4 | flags);
+        enc.word(en ? first | (first + 1) << 8 | (first + 2) << 16 | (first + 3) << 24 : 0);
+    }
+
+    // MRTZ first, colour targets in order, DONE and the valid mask on the last.
+    bool exports(isa::Encoder& enc, const S::Module& ir, uint32_t first) override {
+        uint32_t color[8], depth = S::kNoRel;
+        for (auto& c : color) c = S::kNoRel;
+        for (uint32_t o = 0; o < ir.outputs.size(); ++o) {
+            const auto& io = ir.outputs[o];
+            if (io.sem == S::Sem::kDepth) depth = first + 4 * o;
+            else if (io.sem == S::Sem::kColor && io.index < 8) color[io.index] = first + 4 * o;
+            else return false;
+        }
+        if (ir.color0_all && color[0] != S::kNoRel)
+            for (uint32_t t = 1; t < key.targets && t < 8; ++t) color[t] = color[0];
+        uint32_t last = 9;
+        for (uint32_t t = 0; t < 8; ++t)
+            if (color[t] != S::kNoRel) last = t;
+        if (depth != S::kNoRel) {
+            out.z_format = 1; // SPI_SHADER_32_R
+            out.db_control |= 1; // Z_EXPORT_ENABLE
+            export4(enc, 8, depth, 1, last == 9);
+        }
+        for (uint32_t t = 0; t < 8; ++t) {
+            if (color[t] == S::kNoRel) continue;
+            out.col_format |= 9u << (4 * t); // SPI_SHADER_32_ABGR
+            out.mrt_mask |= static_cast<uint8_t>(1u << t);
+            export4(enc, t, color[t], 15, t == last);
+        }
+        // Without outputs, end with an empty export: NULL on GFX10, MRT0 on GFX11.
+        if (last == 9 && depth == S::kNoRel) export4(enc, enc.gfx11() ? 0 : 9, 0, 0, true);
+        return enc.ok;
+    }
+};
 } // namespace
+
+bool compile_pixel(Isa target, const S::Module& ir, const PixelKey& key, PixelShader& out) {
+    out = {};
+    PixelIo io{key, out};
+    if (!compile_fragment(target, ir, io, kLive, out.fs)) {
+        out = {};
+        return false;
+    }
+    if (out.fs.kills) out.db_control |= 1u << 6; // KILL_ENABLE
+    return true;
+}
 
 bool compile_graphics(Isa target, bool flat, GraphicsShaders& out) {
     return compile(target, flat, false, out);

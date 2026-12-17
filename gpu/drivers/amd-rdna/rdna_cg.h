@@ -33,4 +33,29 @@ struct ComputeShader {
 // Unsupported modules and allocation failures return false with an empty output.
 bool compile_compute(Isa isa, const gpu::shader::Module& ir, ComputeShader& out);
 
+namespace isa { struct Encoder; }
+
+// Pixel shader stage interface of the graphics backend. The shared compiler
+// lowers arithmetic, constants, flow control, discard and derivatives.
+struct FragmentIo {
+    // VGPRs per texture op: three gathered vec4 operands, then free address space.
+    static constexpr uint32_t kTexRegs = 12 + 16;
+    // Write input i to VGPRs [first + 4i, first + 4i + 4) from the hardware inputs.
+    virtual bool inputs(isa::Encoder& enc, const gpu::shader::Module& ir, uint32_t first) = 0;
+    // Operand k of i is in [ops + 4k, ops + 4k + 4), followed by free VGPRs.
+    // The result vec4 goes to [dst, dst + 4).
+    virtual bool texture(isa::Encoder& enc, const gpu::shader::Inst& i, uint32_t ops, uint32_t dst) = 0;
+    // EXEC is the pixel valid mask. Output o is in [first + 4o, first + 4o + 4).
+    virtual bool exports(isa::Encoder& enc, const gpu::shader::Module& ir, uint32_t first) = 0;
+};
+
+// The hardware SGPR inputs start with the backend's user data. The first
+// free SGPR after them holds the live pixel mask.
+struct FragmentShader {
+    gpu::Vec<uint32_t> code;
+    uint32_t num_vgprs = 0;
+    bool kills = false, derivatives = false;
+};
+bool compile_fragment(Isa isa, const gpu::shader::Module& ir, FragmentIo& io, uint32_t live_sgpr, FragmentShader& out);
+
 } // namespace fb::rdna
