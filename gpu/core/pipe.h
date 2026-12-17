@@ -397,6 +397,7 @@ struct State {
     StreamOut so;
     bool count_samples = false; // the draw adds its passing samples to the open kSamplesPassed query
     bool count_prims = false;   // a primitive query is open
+    bool count_stats = false;   // a statistics query of draws is open
     // Compute: the shader and its storage bindings; constants and textures are stage 2 of cb / tex
     Shader* cs = nullptr;
     const shader::Module* cs_ir = nullptr;

@@ -382,6 +382,8 @@ void query_for_draw(fb::FbDev* dev, PipeClient& pc) {
     pc.st.count_samples = query_open(pc.samples_q());
     pc.st.count_prims = query_open(pc.active(abi::PipeQueryType::kPrimsGenerated)) ||
                         query_open(pc.active(abi::PipeQueryType::kPrimsWritten));
+    pc.st.count_stats = false;
+    for (abi::PipeQueryType t : kDrawQueries) pc.st.count_stats |= stat_query(t) && query_open(pc.active(t));
 }
 
 // Software addressing of surfaces resolved now: a lost channel clears pipe_draw and must not switch it later.
