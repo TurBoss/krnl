@@ -208,6 +208,9 @@ struct PipeClient {
     bool sw_draw = false; // resolved draw runs in software on mapped VRAM (shader beyond the hardware)
     const char* sw_why = nullptr; // why, for a hardware driver
     bool tex_views = false; // resolved textures use views or unnormalized samplers
+    uint32_t cb_set[pipe::kStages] = {};  // st.cb entries resolve_stage may have filled
+    uint64_t tex_set[pipe::kStages] = {}; // st.tex entries it may have filled
+    static_assert(pipe::kMaxUnits < 64 && pipe::kMaxCbufs <= 32, "the masks of cb_set, tex_set and resolve_stage");
     Vec<ShaderObj> shaders;
     Vec<PassControl> pass;
     uint32_t vs_id = 0, fs_id = 0, gs_id = 0, tcs_id = 0, tes_id = 0;
@@ -537,7 +540,11 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
         for (const shader::Sampler& sm : mod->samplers)
             if (sm.unit < pipe::kMaxUnits) tex_used |= uint64_t{1} << sm.unit;
     }
-    for (uint32_t b = 0; b < pipe::kMaxCbufs; ++b) {
+    // Entries resolved before are cleared, the used ones filled: the others are still empty
+    const uint32_t cb_visit = pc.cb_set[s] | cb_used;
+    pc.cb_set[s] = cb_visit;
+    for (uint32_t left = cb_visit; left; left &= left - 1) {
+        const auto b = static_cast<uint32_t>(__builtin_ctz(left));
         pipe::CBuf& c = st.cb[s][b];
         c = {};
         const CbBind& cb = pc.cb[s][b];
@@ -551,7 +558,12 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
             c.cpu = pc.cb_data[s][b].data(), c.bytes = static_cast<uint32_t>(pc.cb_data[s][b].size());
         }
     }
-    for (uint32_t u = 0; u < pipe::kMaxUnits; ++u) {
+    pc.cb_set[s] = cb_used;
+    tex_used &= (uint64_t{1} << pipe::kMaxUnits) - 1;
+    const uint64_t tex_visit = pc.tex_set[s] | tex_used;
+    pc.tex_set[s] = tex_visit;
+    for (uint64_t left = tex_visit; left; left &= left - 1) {
+        const auto u = static_cast<uint32_t>(__builtin_ctzll(left));
         pipe::TexBinding& tb = st.tex[s][u];
         const TexBind& b = pc.tex[s][u];
         tb.tex = {};
@@ -596,6 +608,7 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, uint32_t pid, uint32_t s, 
         tb.tex.base_level = b.base < v.tex.levels ? b.base : v.tex.levels - 1;
         tb.tex.max_level = b.max < v.tex.levels - 1 ? b.max : v.tex.levels - 1;
     }
+    pc.tex_set[s] = tex_used;
     if (s == pipe::kStageCs) return 0;
     for (pipe::Mem& m : st.gfx_sbuf[s]) m = {};
     if (mod)
@@ -2260,7 +2273,10 @@ int32_t pipe_query_result(fb::FbDev* dev, PipeClient& pc, uint32_t id, bool wait
     const QueryObj* q = find_query(pc, id);
     if (!q || q->active) return abi::kErrInval;
     uint64_t hw = 0;
-    const fb::QueryState s = q->hw && hw_queries(dev) ? dev->pipe_query_result(dev, q->hw, wait, hw) : fb::QueryState::kReady;
+    // A lost device keeps at most pipe_query_result of its query hooks
+    const fb::QueryState s = !q->hw                 ? fb::QueryState::kReady
+                             : dev->pipe_query_result ? dev->pipe_query_result(dev, q->hw, wait, hw)
+                                                      : fb::QueryState::kLost;
     if (s == fb::QueryState::kPending) return wait ? abi::kErrIo : 0;
     bool lost = q->lost || s == fb::QueryState::kLost;
     if (s == fb::QueryState::kLost && pc.losses) {

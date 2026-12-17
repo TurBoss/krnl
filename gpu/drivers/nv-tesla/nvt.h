@@ -77,6 +77,7 @@ struct Chan {
     uint32_t seq_done = 0; // last completed sequence read from USERD, refreshed only when it is behind
     bool work = false; // methods or data queued after the last fence
     bool lost = false; // a fence timed out: the channel is not used again
+    uint32_t work_count = 0; // GpuWork::count: changes with every push, not with fences
     uint64_t waits = 0, wait_ns = 0, yields = 0, slow = 0; // fence_poll calls that waited, their time, yields, waits over 1 ms
     // Slow waits by what was still busy 1 ms in: PFIFO fetching, PGRAPH, or neither; PGRAPH status and method then
     uint64_t slow_fetch = 0, slow_gr = 0, slow_idle = 0;
@@ -204,6 +205,8 @@ uint32_t fence_emit(Device& d);
 bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns = 2000 * kMsec);
 [[nodiscard]] bool fence_done(Device& d, uint32_t seq);
 [[nodiscard]] bool fence_poll(Device& d, uint32_t seq, uint64_t timeout_ns);
+uint32_t fence_reached(Device& d); // reference word of USERD, read now
+bool hw_work(FbDev* self, uint32_t n, GpuWork& w);
 
 // gr.cc / grctx.cc
 bool gr_init(Device& d);
@@ -218,7 +221,10 @@ void grctx_fill(Device& d, uint64_t ctx_vram);
 // accel.cc
 bool accel_init(Device& d);
 void accel_hook(Device& d);
-void accel_lost(Device& d);
+// Gives the channel up and reports the reset; named: the request that did not complete is the one after the reached
+// fence
+void accel_lost(Device& d, bool named = true);
+bool gr_drain(Device& d); // fence, then PGRAPH idle; a timeout gives the channel up
 
 // accel3d.cc: 3D (class cls_3d) and M2MF (0x5039); false leaves the device 2D only.
 bool accel3d_init(Device& d);
@@ -243,8 +249,11 @@ public:
 
     [[nodiscard]] bool ok() const { return p_ != nullptr; }
     void word(uint32_t v) {
-        if (p_ && p_ < end_) *p_++ = abi::cpu_to_le32(v);
-        else if (p_) over_ = true, d_.fail("push: reservation overflow"); // submission is dropped
+        if (p_ < end_) [[likely]] *p_++ = abi::cpu_to_le32(v); // a failed reservation has p_ == end_ == nullptr
+        else overflow();
+    }
+    void words(const uint32_t* v, uint32_t n) {
+        for (uint32_t i = 0; i < n; ++i) word(v[i]);
     }
     void hdr(uint32_t subc, uint32_t mthd, uint32_t n, bool ni = false) {
         word((ni ? 0x40000000u : 0u) | n << 18 | subc << 13 | (mthd & 0x1ffc));
@@ -259,6 +268,9 @@ public:
     }
 
 private:
+    [[gnu::noinline, gnu::cold]] void overflow() {
+        if (p_) over_ = true, d_.fail("push: reservation overflow"); // submission is dropped
+    }
     void trace(uint32_t subc, uint32_t m, uint32_t v) {
         EngTrace& t = d_.trace;
         auto hi_lo = [](const uint32_t* s, uint32_t h, uint32_t l) { return uint64_t{s[h / 4] & 0xff} << 32 | s[l / 4]; };
