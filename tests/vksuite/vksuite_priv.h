@@ -187,6 +187,7 @@ void test_doubles();
 void test_depth_bounds();
 void test_depth_coord();
 void test_depth_stencil();
+void test_early_discard();
 void test_depth_clear_copy();
 void test_ubo_dynamic();
 void test_texture();

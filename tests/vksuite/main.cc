@@ -520,6 +520,7 @@ extern "C" int main() { // krnl libc entry
     RUN(test_cull_distance());
     RUN(test_doubles());
         RUN(test_depth_stencil());
+        RUN(test_early_discard());
         RUN(test_depth_bounds());
         RUN(test_depth_coord());
         RUN(test_depth_clear_copy());

@@ -854,7 +854,8 @@ void fs_storage() {
 // The left half fails the depth test, the lower half the stencil test
 void fs_early_tests() {
     DepthStencil ds;
-    glEnable(GL_DEPTH_TEST), glEnable(GL_STENCIL_TEST);
+    GLuint q, passed = 0;
+    glGenQueries(1, &q), glEnable(GL_DEPTH_TEST), glEnable(GL_STENCIL_TEST);
     for (int early = 0; early < 2; ++early)
         for (int cut = 0; cut < 2; ++cut) {
             char src[512];
@@ -866,9 +867,11 @@ void fs_early_tests() {
             glClearDepth(1), glClearStencil(0), clear(), glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
             glEnable(GL_SCISSOR_TEST), glScissor(0, 0, kN / 2, kN), glClearDepth(0.25), glClear(GL_DEPTH_BUFFER_BIT);
             glScissor(0, kN / 2, kN, kN / 2), glClearStencil(3), glClear(GL_STENCIL_BUFFER_BIT), glDisable(GL_SCISSOR_TEST);
-            glDepthFunc(GL_LESS), glStencilFunc(GL_EQUAL, 3, 255), glStencilOp(GL_KEEP, GL_KEEP, GL_INCR), draw(); // depth 0.75
+            glDepthFunc(GL_LESS), glStencilFunc(GL_EQUAL, 3, 255), glStencilOp(GL_KEEP, GL_KEEP, GL_INCR); // depth 0.75
+            glBeginQuery(GL_SAMPLES_PASSED, q), draw(), glEndQuery(GL_SAMPLES_PASSED), glGetQueryObjectuiv(q, GL_QUERY_RESULT, &passed);
             const GLuint want = early ? kN * kN / 4 : kN * kN;
             bool ok = holds("invocations", b, &want, 1);
+            if (passed != (early || !cut ? kN * kN / 4 : 0)) printf("  %u samples passed\n", passed), g_ok = ok = false;
             static GLfloat z[kN][kN];
             static GLubyte s[kN][kN];
             glReadPixels(0, 0, kN, kN, GL_DEPTH_COMPONENT, GL_FLOAT, z), glReadPixels(0, 0, kN, kN, GL_STENCIL_INDEX, GL_UNSIGNED_BYTE, s), read();
@@ -883,6 +886,33 @@ void fs_early_tests() {
             glDeleteProgram(p);
         }
     glDisable(GL_DEPTH_TEST), glDisable(GL_STENCIL_TEST), glClearDepth(1), glClearStencil(0), glStencilFunc(GL_ALWAYS, 0, ~0u), glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+    glDeleteQueries(1, &q);
+}
+
+// Pixels beside some that fail the early test: derivatives of what a loop has made, whose discard takes whole quads
+void fs_early_helpers() {
+    DepthStencil ds;
+    for (int cut = 0; cut < 3; ++cut) {
+        char src[700];
+        snprintf(src, sizeof src, "layout(early_fragment_tests) in;\nlayout(std430, binding = 0) coherent buffer B { uint n; };\nuniform int turns; out vec4 o;\n"
+                 "void main() { float v = 0.0; for (int i = 0; i < turns; ++i) { v += gl_FragCoord.x * 2.0 + gl_FragCoord.y * 5.0;%s }\n"
+                 "  atomicAdd(n, 1u); o = vec4(dFdx(v), dFdy(v), 1, 1); }",
+                 !cut ? "" : cut == 1 ? " if (gl_FragCoord.x < 0.0) discard;" : " if ((int(gl_FragCoord.x) & 6) == 2) discard;");
+        const GLuint p = pipeline(nullptr, src);
+        Buffer b(1);
+        b.bind(0), glUseProgram(p), glUniform1i(glGetUniformLocation(p, "turns"), 3), glClearDepth(1), clear(), glClear(GL_DEPTH_BUFFER_BIT);
+        glEnable(GL_SCISSOR_TEST), glClearDepth(0.25);
+        for (int x = 0; x < kN; x += 4) glScissor(x, 0, 1, kN), glClear(GL_DEPTH_BUFFER_BIT), glScissor(x + 3, 0, 1, kN), glClear(GL_DEPTH_BUFFER_BIT);
+        glDisable(GL_SCISSOR_TEST), glEnable(GL_DEPTH_TEST), glDepthFunc(GL_LESS), draw(), glDisable(GL_DEPTH_TEST), read();
+        GLuint want = 0;
+        for (int y = 0; y < kN; ++y)
+            for (int x = 0; x < kN; ++x) {
+                const bool in = x % 4 == 1 || x % 4 == 2, on = in && !(cut == 2 && (x & 6) == 2);
+                want += on, on ? expect(x, y, 6, 15, 1) : expect(x, y, 0, 0, 0);
+            }
+        holds("invocations", b, &want, 1), glDeleteProgram(p);
+    }
+    glClearDepth(1);
 }
 
 // The counter gives each fragment a number of its own, as many as the occlusion query counts
@@ -2413,6 +2443,7 @@ constexpr Test kTests[] = {
     {"render_then_image", render_then_image, {COMPUTE, IMAGE}},
     {"fs_storage", fs_storage, {SSBO}, GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS},
     {"fs_early_tests", fs_early_tests, {SSBO, IMAGE}, GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS},
+    {"fs_early_helpers", fs_early_helpers, {SSBO, IMAGE}, GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS},
     {"fs_atomic_counters", fs_counters, {SSBO, COUNTER, "GL_ARB_occlusion_query2"}, GL_MAX_FRAGMENT_ATOMIC_COUNTERS},
     {"atomic_counter_ops", counter_ops, {COMPUTE, COUNTER, "GL_ARB_shader_atomic_counter_ops"}},
     {"fs_images", fs_images, {IMAGE}, GL_MAX_FRAGMENT_IMAGE_UNIFORMS},

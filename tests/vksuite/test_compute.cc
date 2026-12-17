@@ -1355,12 +1355,12 @@ void test_storage_graphics(bool big) {
 }
 
 // Stores and atomics of vertex and fragment shaders: counters, per-vertex and per-pixel results in storage buffers
-// and a storage image, read on the host after the submission
+// and a storage image, read on the host after the submission; the vertex shader stores where it can
 void test_graphics_stores() {
     g_test = "graphics-stores";
-    if (!C.features.vertexPipelineStoresAndAtomics || !C.features.fragmentStoresAndAtomics) {
-        printf("[vksuite] skip %s: vertex %u fragment %u\n", g_test, C.features.vertexPipelineStoresAndAtomics,
-               C.features.fragmentStoresAndAtomics);
+    const bool vstores = C.features.vertexPipelineStoresAndAtomics;
+    if (!C.features.fragmentStoresAndAtomics) {
+        printf("[vksuite] skip %s: vertex %u fragment 0\n", g_test, vstores);
         return;
     }
     VkFormatProperties fp;
@@ -1374,7 +1374,8 @@ void test_graphics_stores() {
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     check_vk(vkCreateDescriptorSetLayout(C.dev, &lci, nullptr, &dsl), "vkCreateDescriptorSetLayout");
     VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    plci.setLayoutCount = 1, plci.pSetLayouts = &dsl;
+    const VkPushConstantRange pcr{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(PushBlock)}; // of color.vert
+    plci.setLayoutCount = 1, plci.pSetLayouts = &dsl, plci.pushConstantRangeCount = 1, plci.pPushConstantRanges = &pcr;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     vkCreatePipelineLayout(C.dev, &plci, nullptr, &layout);
     const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
@@ -1401,7 +1402,7 @@ void test_graphics_stores() {
     VkRenderPass rp = make_pass(1, VK_FORMAT_UNDEFINED);
     VkFramebuffer fbo = make_fb(rp, &rt.view, 1);
     PipeDesc pd;
-    pd.vs = vs, pd.fs = fs, pd.layout = layout, pd.rp = rp;
+    pd.vs = vstores ? vs : G.color_vs, pd.fs = fs, pd.layout = layout, pd.rp = rp;
     VkPipeline p = make_pipeline(pd);
     if (!check(p != VK_NULL_HANDLE, "pipeline with vertex and fragment stores")) return;
     quad(reinterpret_cast<Vtx*>(G.vb.map), -1, -1, 0, 1, 0, 1, 0); // left half
@@ -1416,6 +1417,8 @@ void test_graphics_stores() {
     vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     vkCmdBindDescriptorSets(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
     bind_vb();
+    const PushBlock at{};
+    vkCmdPushConstants(C.cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(at), &at);
     vkCmdDraw(C.cmd, 6, 1, 0, 0);
     vkCmdEndRenderPass(C.cmd);
     VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1426,13 +1429,13 @@ void test_graphics_stores() {
     const auto* v = reinterpret_cast<const uint32_t*>(vb.map);
     char msg[128];
     snprintf(msg, sizeof(msg), "vertex invocations counted: %u, at least 6", v[0]);
-    check(v[0] >= 6, msg);
+    if (vstores) check(v[0] >= 6, msg);
     bool pos = true;
     const float* f = reinterpret_cast<const float*>(vb.map + 16);
     const Vtx* q = reinterpret_cast<const Vtx*>(G.vb.map);
     for (uint32_t i = 0; i < 6; ++i)
         pos &= f[i * 4] == q[i].x && f[i * 4 + 1] == q[i].y && f[i * 4 + 2] == static_cast<float>(i) && f[i * 4 + 3] == 1.0f;
-    check(pos, "vertex positions stored by gl_VertexIndex");
+    if (vstores) check(pos, "vertex positions stored by gl_VertexIndex");
     const auto* fr = reinterpret_cast<const uint32_t*>(fb.map);
     snprintf(msg, sizeof(msg), "fragments counted: %u expected %u", fr[0], W / 2 * H);
     check(fr[0] == W / 2 * H, msg);

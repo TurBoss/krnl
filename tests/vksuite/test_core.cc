@@ -655,6 +655,54 @@ void test_depth_coord() {
     vkDestroyShaderModule(C.dev, vs, nullptr), vkDestroyShaderModule(C.dev, rd, nullptr), vkDestroyShaderModule(C.dev, wr, nullptr);
 }
 
+// early_fragment_tests with a discard: depth is written and the samples count before the shader discards
+void test_early_discard() {
+    g_test = "early-discard";
+    const VkFormat fmt[3] = {C.ds_fmt, C.depth_fmt, VK_FORMAT_D16_UNORM};
+    VkShaderModule fs = MODULE(kSpv_early_discard_frag);
+    Vtx* v = reinterpret_cast<Vtx*>(G.vb.map);
+    quad(v, -1, -1, 1, 1, 1, 0, 0), quad(v + 6, -1, -1, 1, 1, 0, 1, 0);
+    VkQueryPoolCreateInfo qci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qci.queryType = VK_QUERY_TYPE_OCCLUSION, qci.queryCount = 1;
+    VkQueryPool qp = VK_NULL_HANDLE;
+    check_vk(vkCreateQueryPool(C.dev, &qci, nullptr, &qp), "occlusion query pool");
+    for (const VkFormat zf : fmt) {
+        if (zf == VK_FORMAT_UNDEFINED) continue;
+        Img rt = make_image(kColorFmt, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        Img z = make_image(zf, W, H, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+        VkRenderPass rp = make_pass(1, zf);
+        const VkImageView views[2] = {rt.view, z.view};
+        VkFramebuffer fb = make_fb(rp, views, 2);
+        PipeDesc pd;
+        pd.vs = G.color_vs, pd.fs = fs, pd.layout = G.push_layout, pd.rp = rp, pd.depth = true;
+        VkPipeline cut = make_pipeline(pd);
+        pd.fs = G.color_fs;
+        VkPipeline plain = make_pipeline(pd);
+        begin();
+        vkCmdResetQueryPool(C.cmd, qp, 0, 1);
+        const VkClearValue cc[2] = {clear_color(0, 0, 0, 1), clear_ds(1.0f, 0)};
+        begin_pass(rp, fb, cc, 2), bind_vb(), push(0, 0, 0.5f, kWhite);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cut);
+        vkCmdBeginQuery(C.cmd, qp, 0, C.features.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+        vkCmdDraw(C.cmd, 6, 1, 0, 0), vkCmdEndQuery(C.cmd, qp, 0);
+        vkCmdBindPipeline(C.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, plain);
+        push(0, 0, 0.7f, kWhite), vkCmdDraw(C.cmd, 6, 1, 6, 0); // behind, also where the first one was discarded
+        vkCmdEndRenderPass(C.cmd), submit();
+        Rgba px[W * H];
+        readback(rt, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, px);
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < W * H; ++i) bad += px[i].r != (i & 1 ? 255 : 0) || px[i].g;
+        uint64_t n = 0;
+        check_vk(vkGetQueryPoolResults(C.dev, qp, 0, 1, sizeof(n), &n, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "occlusion result");
+        char msg[96];
+        snprintf(msg, sizeof(msg), "format %u: %u wrong pixels, %llu samples of %u", uint32_t(zf), bad, static_cast<unsigned long long>(n), W * H);
+        check(!bad && (C.features.occlusionQueryPrecise ? n == W * H : n > 0), msg);
+        vkDestroyPipeline(C.dev, cut, nullptr), vkDestroyPipeline(C.dev, plain, nullptr), vkDestroyFramebuffer(C.dev, fb, nullptr);
+        vkDestroyRenderPass(C.dev, rp, nullptr), free_image(z), free_image(rt);
+    }
+    vkDestroyQueryPool(C.dev, qp, nullptr), vkDestroyShaderModule(C.dev, fs, nullptr);
+}
+
 void test_depth_stencil() {
     g_test = "depth-stencil";
     const bool stencil = C.ds_fmt != VK_FORMAT_UNDEFINED;
