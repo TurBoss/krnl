@@ -34,7 +34,9 @@ namespace fb::nvf {
 //    blocks side by side (Mesa nvc0_validate_suf), arrays and cubes from their first layer. With img_global the
 //    shader addresses the texels itself from words 7..13 and converts both ways. Texels convert per
 //    Sm20Options::images; accesses outside the level are dropped in the shader (loads give 0, the components the
-//    format lacks 0 and alpha 1, atomics 0).
+//    format lacks 0 and alpha 1, atomics 0). Buffer images (TexTarget::kBuffer) always take the global path:
+//    word 0 texels, 8/9 the address of texel 0 (linear, aligned to the texel size), no surface slot.
+//  - Sampler units of buffer textures: TIC ONE_D_BUFFER, texel fetches at level zero.
 inline constexpr uint32_t kSm20BufInfo = 0x20, kSm20MaxBufs = 16; // after the 0x20 bytes above, up to 0x120
 inline constexpr uint32_t kSm20ImgInfo = 0x120, kSm20ImgInfoStride = 0x40, kSm20MaxImages = 8; // up to 0x320
 inline constexpr uint32_t kSm20AuxBytes = kSm20ImgInfo + kSm20ImgInfoStride * kSm20MaxImages;
@@ -73,6 +75,7 @@ struct Sm20Program {
     bool writes_depth = false; // FP: depth output (SPH flag set; deactivate ZCULL as Mesa does)
     bool early_depth = false;  // FP: tests before the shader (API_MANDATED_EARLY_Z), its depth output dropped
     bool point_size = false;   // VP: writes point size
+    uint32_t out_words[8] = {}; // VP: output words written, bit a / 4 of the attribute address a (sm20_attr_addr)
     bool vertex_id = false, instance_id = false; // VP: system value inputs
     uint32_t shared_bytes = 0; // CP: s[] per block
     uint32_t sbuf_mask = 0;    // storage buffer bindings accessed (buffer info in c[0])

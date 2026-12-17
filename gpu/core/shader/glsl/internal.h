@@ -490,6 +490,8 @@ struct Token {
     uint32_t off = 0, len = 0;  // source range (raw tokens)
     uint32_t text = 0xffffffffu; // name holding the spelling of a pasted token
 };
+// Token::val is a name id: identifiers, the text of doubles and keywords but type names
+inline bool val_is_name(const Token& t) { return t.kind == T::kIdent || t.kind == T::kDoubleLit || (t.kind >= T::kAttribute && t.kind != T::kTypeName); }
 
 // Built-in type keywords (T::kTypeName, Token::val indexes kTypeNames)
 struct TypeKw {
@@ -503,7 +505,10 @@ extern const TypeKw kTypeKws[];
 extern const uint32_t kNumTypeKws;
 
 // Preprocesses src into parser tokens (keywords classified); sets sh.version/es. False on error.
-bool preprocess(Shader& sh, const char* src, size_t len, Vec<Token>& out, Vec<uint32_t>& extensions);
+// The cached keyword and macro tables: keys and bytes held
+void pp_stats(uint32_t& count, size_t& bytes);
+// earlier: tokens of units before, whose names are renamed with those of sh
+bool preprocess(Shader& sh, const char* src, size_t len, Vec<Token>& out, Vec<uint32_t>& extensions, Vec<Token>& earlier);
 // Tokenizes builtin prelude text without directives.
 bool tokenize_plain(Shader& sh, const char* src, size_t len, Vec<Token>& out);
 uint32_t ext_id(const char* name); // known extension index or kNone

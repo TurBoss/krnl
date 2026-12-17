@@ -2493,11 +2493,8 @@ void cpu_write_wait(GcnDev* d, uint64_t lo, uint64_t hi) {
     if (!used) return;
     const auto* wb = reinterpret_cast<const volatile uint32_t*>(d->wb_va);
     if (d->ring_wptr != d->ring_committed_wptr) gcn_ring_commit(d);
-    for (uint32_t spin = 0u; spin < 5000000u; ++spin) {
-        if ((spin & 31u) == 0u) gcn_hdp_flush(d);
-        if (static_cast<int32_t>(abi::le32_to_cpu(wb[kWbDrawIdx]) - need) >= 0) return;
-        asm volatile("" ::: "memory");
-    }
+    if (gcn_poll(d, 5000000u, 31u, [&](uint32_t) { return static_cast<int32_t>(abi::le32_to_cpu(wb[kWbDrawIdx]) - need) >= 0; }))
+        return;
     gcn_wait_idle(&d->base); // the idle path takes down a hung ring
 }
 

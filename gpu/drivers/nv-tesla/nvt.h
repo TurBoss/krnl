@@ -209,6 +209,7 @@ bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns = 2000 * kMsec);
 [[nodiscard]] bool fence_done(Device& d, uint32_t seq);
 [[nodiscard]] bool fence_poll(Device& d, uint32_t seq, uint64_t timeout_ns);
 uint32_t fence_reached(Device& d); // reference word of USERD, read now
+uint64_t chan_progress(Device& d); // GP_GET and reference word: changes while the channel advances
 bool hw_work(FbDev* self, uint32_t n, GpuWork& w);
 
 // gr.cc / grctx.cc

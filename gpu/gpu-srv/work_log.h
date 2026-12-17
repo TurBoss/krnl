@@ -75,6 +75,9 @@ public:
     }
 
     // FbDev::gpu_reset
+    // The driver has a new ring: later losses are those of new work, clients of before keep theirs
+    void revive() { down_ = false; }
+
     void reset(fb::FbDev* dev, const fb::GpuReset& r) {
         down_ |= !r.ok;
         if (fb::GpuWork w; r.named && r.engine < marks_.size() && dev->hw_work(dev, r.engine, w)) {

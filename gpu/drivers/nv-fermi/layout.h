@@ -70,8 +70,19 @@ inline Layout tex_layout(abi::PipeFmt fmt, abi::PipeTexTarget target, uint32_t w
     return ly;
 }
 
+// Multisampled images are block-linear images of (w << sx) x (h << sy) samples per layer, sample s of pixel (x, y)
+// at ((x << sx) + (s & 1 | s >> 1 & 2), (y << sy) + (s >> 1 & 1)): envytools g80-surface MS2 2x1, MS4 2x2, MS8 4x2.
+// mode is MULTISAMPLE_MODE and the TIC MULTI_SAMPLE_COUNT (g80_msaa_mode); 0 for other counts.
+struct MsShape {
+    uint32_t sx = 0, sy = 0, mode = 0;
+};
+inline MsShape ms_shape(uint32_t samples) {
+    return samples == 2 ? MsShape{1, 0, 1} : samples == 4 ? MsShape{1, 1, 2} : samples == 8 ? MsShape{2, 1, 3} : MsShape{};
+}
+
 inline Layout tex_layout(const P::Texture& t, uint32_t want = ~0u, Level* out = nullptr) {
-    return tex_layout(t.fmt, t.target, t.width, t.height, t.depth, t.levels, want, out);
+    const MsShape m = ms_shape(t.samples);
+    return tex_layout(t.fmt, t.target, t.width << m.sx, t.height << m.sy, t.depth, t.levels, want, out);
 }
 
 // Storage image slot of a bound image (Sm20 contract, Mesa nvc0_validate_suf / nvc0_set_surface_info): the
@@ -83,6 +94,7 @@ struct ImgSlot {
     Sm20Image key;
     bool raw = false;
 };
+// va: the texture in the kVmBlBase view, a buffer in the kVmBase view (img_va)
 inline bool img_slot(const P::Image& im, uint64_t va, ImgSlot& s) {
     using abi::PipeFmt;
     using T = abi::PipeTexTarget;
@@ -90,7 +102,16 @@ inline bool img_slot(const P::Image& im, uint64_t va, ImgSlot& s) {
     s = ImgSlot{};
     s.key.fmt = nv::img_fmt(t.fmt);
     const uint32_t bytes = s.key.fmt.bytes();
-    if (!s.key.fmt.bits[0] || im.level >= t.levels || t.samples > 1 || t.target == T::kBuffer || t.target == T::k2DMS ||
+    if (t.target == T::kBuffer) { // the shader addresses texels linearly; no surface slot
+        if (!s.key.fmt.bits[0] || P::fmt_info(t.fmt).bytes != bytes || !t.width || uint64_t{t.width} * bytes > t.mem.size ||
+            (va & (bytes - 1)))
+            return false;
+        s.info[0] = t.width, s.info[1] = s.info[2] = 1;
+        s.info[8] = static_cast<uint32_t>(va), s.info[9] = static_cast<uint32_t>(va >> 32);
+        s.words[4] = 0x14000; // unbound
+        return true;
+    }
+    if (!s.key.fmt.bits[0] || im.level >= t.levels || t.samples > 1 || t.target == T::k2DMS ||
         t.target == T::k2DMSArray || P::fmt_info(t.fmt).bytes != bytes || (im.slice && t.target != T::k3D))
         return false;
     Level lv;
