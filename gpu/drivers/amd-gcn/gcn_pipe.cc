@@ -366,9 +366,11 @@ struct VtxFmtDesc {
 };
 
 // Vertex attribute formats by component size and kind (ac_get_vtx_format_info): 8 / 16 / 32-bit components, one,
-// two or four of them (three only of 32 bits); missing components read 0, 0, 1
+// two or four of them (three only of 32 bits), and the packed 2_10_10_10 and 10_11_11; missing components read 0, 0, 1
 VtxFmtDesc map_vtx_fmt(P::PipeFmt f) {
     if (!P::fmt_is_vertex(f)) return {};
+    if (f == P::PipeFmt::kR10G10B10A2Unorm) return {kGcnBufFmt2_10_10_10, kGcnBufNumUnorm, {4u, 5u, 6u, 7u}, true};
+    if (f == P::PipeFmt::kR11G11B10Float) return {kGcnBufFmt10_11_11, kGcnBufNumFloat, {4u, 5u, 6u, 1u}, true};
     const P::FmtInfo& fi = P::fmt_info(f);
     const uint32_t cb = fi.comps ? fi.bytes / fi.comps : 0u;
     if (fi.srgb || fi.comps * cb != fi.bytes || (fi.comps == 3u && cb != 4u) || (cb == 1u && fi.kind == P::kFloat))
