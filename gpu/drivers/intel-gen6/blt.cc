@@ -284,7 +284,7 @@ bool tiles_test(Device& d, uint64_t off, const TestArea& linear) {
     ok = ok && mono_test(d, a);
     if (ok) (void)overlap_test(d, a, d.overlap_x);
     fences_drop(d, a.off, 2 * area_bytes(a));
-    return ok && d.bcs->ok;
+    return ok && d.bcs->ok && !d.bcs->reset_log.count(); // nor after a lock-up
 }
 
 } // namespace
