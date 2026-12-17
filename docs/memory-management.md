@@ -74,6 +74,10 @@ otherwise. `kProtect` splits VMAs at the range boundaries, so a partial
 protection change also changes how later demand faults map pages. Before, VMA
 flags were only updated when the whole VMA was covered.
 
+A first access that finds no free page ends the program. The kernel log then says
+`no free page: killing task #N`, and `user fault isolated!` for an access that is
+not allowed.
+
 ## SHM objects
 
 `g_shm` is a `kern::Vec<ShmObject>`. The index is `shm_id - 1`. A slot is

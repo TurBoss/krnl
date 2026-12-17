@@ -645,6 +645,15 @@ void set_log(Vec<char>& log, const char* msg) {
     log.push('\0');
 }
 
+// Result of the compiler for a Shader or a Program; without memory it is also an error of GL
+template <class T> bool built(const T& made) {
+    if (made.no_memory) set_err(GL_OUT_OF_MEMORY);
+    return made.ok;
+}
+
+bool log_no_memory(Vec<char>& log) { return set_err(GL_OUT_OF_MEMORY), set_log(log, "error: out of memory"), false; }
+void log_copy(Vec<char>& log, const Vec<char>& from) { log.clear(), log.append(from.data(), from.size()); }
+
 GLint log_len(const Vec<char>& log) { return log.size() > 1 ? static_cast<GLint>(log.size()) : 0; }
 
 void copy_str(const char* src, size_t n, GLsizei bufsize, GLsizei* length, GLchar* out) {
@@ -1344,7 +1353,8 @@ constexpr char kFfFragment[] = "void main() { gl_FragColor = gl_Color; }\n";
 
 bool compile_ff(gpu::shader::Stage stage, sl::Shader& out) {
     const char* src = stage == gpu::shader::Stage::kVertex ? kFfVertex : kFfFragment;
-    if (!sl::compile(stage, src, cstr_len(src), S()->opt, out)) return false;
+    sl::compile(stage, src, cstr_len(src), S()->opt, out);
+    if (!built(out)) return false;
     out.flags |= sl::kShFixedFunction;
     return true;
 }
@@ -1380,14 +1390,10 @@ bool compile_combined_stage(const ProgObj& p, GLenum gl_stage, gpu::shader::Stag
     for (GLuint name : p.attached) {
         Obj* o = obj(name);
         if (!o || o->kind != kObjShader || o->s->type != gl_stage) continue;
-        if (!srcs.push(o->s->src.data()) || !lens.push(o->s->src.size())) return set_log(log, "error: out of memory"), false;
+        if (!srcs.push(o->s->src.data()) || !lens.push(o->s->src.size())) return log_no_memory(log);
     }
-    if (!sl::compile_units(stage, srcs.data(), lens.data(), static_cast<uint32_t>(srcs.size()), S()->opt, out)) {
-        log.clear();
-        log.append(out.log.data(), out.log.size());
-        return false;
-    }
-    return true;
+    sl::compile_units(stage, srcs.data(), lens.data(), static_cast<uint32_t>(srcs.size()), S()->opt, out);
+    return built(out) || (log_copy(log, out.log), false);
 }
 
 // Components transform feedback records per vertex, and per varying in separate mode, within the pipe's limit
@@ -1447,11 +1453,8 @@ void link_program(ProgObj& p) {
         shs[s] = &joined[s];
     }
     if (num[kCs]) {
-        if (!sl::link_compute(*shs[kCs], np, p.separable)) {
-            p.log.clear();
-            p.log.append(np.log.data(), np.log.size());
-            return;
-        }
+        sl::link_compute(*shs[kCs], np, p.separable);
+        if (!built(np)) return log_copy(p.log, np.log);
         return install_program(p, np, keep, false, false);
     }
     if (!num[0] && others > num[1] && !p.separable) return set_log(p.log, "error: geometry and tessellation shaders need a vertex shader");
@@ -1462,7 +1465,7 @@ void link_program(ProgObj& p) {
     }
     for (uint32_t s = 0; s < 2; ++s) {
         if (shs[s]) continue;
-        if (!compile_ff(kStageKinds[s].stage, joined[s])) return set_log(p.log, "error: fixed-function stage");
+        if (!compile_ff(kStageKinds[s].stage, joined[s])) return log_copy(p.log, joined[s].log);
         shs[s] = &joined[s];
     }
     Vec<sl::AttribBinding> binds, frag;
@@ -1470,14 +1473,12 @@ void link_program(ProgObj& p) {
     for (size_t i = 0; i < p.frag_off.size(); ++i) frag.push({p.bind_names.data() + p.frag_off[i], p.frag_loc[i] & ~kFragIndex1, p.frag_loc[i] >> 31});
     Vec<const char*> names;
     for (uint32_t off : p.cap_off) names.push(p.cap_names.data() + off);
+    if (binds.failed() || frag.failed() || names.failed()) return void(log_no_memory(p.log));
     const sl::Capture cap{names.data(), static_cast<uint32_t>(names.size()), p.cap_separate,
                           p.cap_separate ? max_cap_sep_comps() : max_cap_comps()};
-    if (!sl::link(*shs[0], *shs[1], binds.data(), binds.size(), np, frag.data(), frag.size(), cap, shs[sl::kLinkGeometry], p.separable,
-                  shs[sl::kLinkControl], shs[sl::kLinkEval])) {
-        p.log.clear();
-        p.log.append(np.log.data(), np.log.size());
-        return;
-    }
+    sl::link(*shs[0], *shs[1], binds.data(), binds.size(), np, frag.data(), frag.size(), cap, shs[sl::kLinkGeometry], p.separable,
+             shs[sl::kLinkControl], shs[sl::kLinkEval]);
+    if (!built(np)) return log_copy(p.log, np.log);
     install_program(p, np, keep, num[0] != 0, num[1] != 0);
 }
 
@@ -1487,8 +1488,7 @@ void install_program(ProgObj& p, sl::Program& np, bool keep, bool own_vs, bool o
     if (keep) release_link(p);
     p.exec = false;
     p.prg = static_cast<sl::Program&&>(np);
-    p.log.clear();
-    p.log.append(p.prg.log.data(), p.prg.log.size());
+    log_copy(p.log, p.prg.log);
     bool cb_ok = true;
     for (uint32_t s = 0; s < sl::kLinkStages; ++s) {
         p.cb[s].clear();
@@ -1507,7 +1507,7 @@ void install_program(ProgObj& p, sl::Program& np, bool keep, bool own_vs, bool o
     p.num_samples = 0u;
     for (uint32_t i = 0; i < p.prg.uniforms.size(); ++i) {
         const sl::Uniform& u = p.prg.uniforms[i];
-        if (u.builtin) add_builtin(p, i);
+        if (u.builtin) cb_ok &= add_builtin(p, i);
         for (uint32_t k = 0; u.binding != sl::kNoSlot && k < u.array && u.sampler + k < p.units.size(); ++k)
             p.units[u.sampler + k] = static_cast<uint8_t>(u.binding + k);
         for (uint32_t k = 0; u.binding != sl::kNoSlot && u.image != sl::kNoSlot && k < u.array && u.image + k < p.image_unit.size(); ++k)
@@ -1521,7 +1521,7 @@ void install_program(ProgObj& p, sl::Program& np, bool keep, bool own_vs, bool o
     flush_tris();
     if (!create_stages(p) || !cb_ok || p.units.failed() || p.block_bind.failed()) {
         release_link(p);
-        return set_log(p.log, "error: out of memory creating pipeline shaders");
+        return void(log_no_memory(p.log));
     }
     p.linked = p.exec = p.user_fs = true, p.linked_retrievable = p.retrievable;
     p.own_vs = own_vs && !p.prg.compute, p.own_fs = own_fs && !p.prg.compute;
@@ -3381,29 +3381,22 @@ constexpr const char* kPixFs[kPixPrograms] = {
     "}\n",
 };
 
+ProgObj* finish_program(ProgObj* p);
+
 ProgObj* pix_program(uint32_t k) {
     GlslState* st = S();
-    if (st->pix[k]) return st->pix[k]->linked ? st->pix[k] : nullptr;
+    if (st->pix[k]) return st->pix[k];
     ProgObj* p = gpu::make<ProgObj>();
     if (!p) return nullptr;
-    st->pix[k] = p;
     sl::Shader vs, fs;
     const sl::AttribBinding binds[2] = {{"pos", 0}, {"tc", 1}};
     if (!sl::compile(gpu::shader::Stage::kVertex, kPixVs, cstr_len(kPixVs), st->opt, vs) ||
         !sl::compile(gpu::shader::Stage::kFragment, kPixFs[k], cstr_len(kPixFs[k]), st->opt, fs) ||
         !sl::link(vs, fs, binds, 2, p->prg))
-        return nullptr;
+        return gpu::destroy(p), nullptr;
     for (uint32_t s = 0; s < 2; ++s) p->cb[s].append(p->prg.defaults[s].data(), p->prg.defaults[s].size());
     p->units.resize(p->prg.samplers.size());
-    flush_tris();
-    p->vs_id = create_vertex_shader(p->prg.vs, true);
-    p->fs_id = create_pipe_shader(p->prg.fs);
-    if (!p->vs_id || !p->fs_id || p->cb[0].failed() || p->cb[1].failed() || p->units.failed()) {
-        release_link(*p);
-        return nullptr;
-    }
-    p->linked = p->exec = true;
-    return p;
+    return st->pix[k] = finish_program(p); // after a failure the next use tries again
 }
 
 void pix_uniform(ProgObj& p, const char* name, const float* v, uint32_t n) {
@@ -3848,6 +3841,8 @@ ProgObj* pipeline_program(const GLuint (&name)[sl::kLinkStages], const char*& ba
     __builtin_memcpy(e.src, src, sizeof src);
     if (p && st->join_cache.push(e)) return p;
     if (p) release_link(*p), gpu::destroy(p);
+    set_err(GL_OUT_OF_MEMORY);
+    st->pipe_stale = true; // the next use tries again
     return bad = "error: out of memory", nullptr;
 }
 
@@ -4396,15 +4391,16 @@ bool ff_link(const FfKey& key, uint32_t pix, uint32_t pvm, ProgObj& p, uint32_t&
     Vec<char> vsrc, fsrc;
     build_ff_sources(key, vsrc, fsrc);
     sl::Shader vs, fs;
-    if (!sl::compile(gpu::shader::Stage::kVertex, vsrc.data(), vsrc.size(), st->opt, vs) ||
-        !sl::compile(gpu::shader::Stage::kFragment, fsrc.data(), fsrc.size(), st->opt, fs)) {
-        return false;
-    }
+    if (vsrc.failed() || fsrc.failed()) return set_err(GL_OUT_OF_MEMORY), false;
+    sl::compile(gpu::shader::Stage::kVertex, vsrc.data(), vsrc.size(), st->opt, vs);
+    sl::compile(gpu::shader::Stage::kFragment, fsrc.data(), fsrc.size(), st->opt, fs);
+    if (!built(vs) || !built(fs)) return false;
     sl::AttribBinding binds[kPvmSlots] = {{"pos", 0}, {"tc", 1}};
     size_t nb = pix ? 2u : 0u;
     for (uint32_t s = 0; s < kPvmSlots; ++s)
         if (pvm >> s & 1u) binds[nb++] = sl::AttribBinding{kPvmNames[s], kPvmLocs[s]};
-    if (!sl::link(vs, fs, nb ? binds : nullptr, nb, p.prg)) return false;
+    sl::link(vs, fs, nb ? binds : nullptr, nb, p.prg);
+    if (!built(p.prg)) return false;
     for (uint32_t s = 0; s < 2; ++s) p.cb[s].append(p.prg.defaults[s].data(), p.prg.defaults[s].size());
     p.units.resize(p.prg.samplers.size());
     alpha_off = sl::kNoSlot;
@@ -4454,11 +4450,12 @@ bool ff_fixed_prog(const FfKey& key, ProgObj& p) {
         su.target = kTargets[key.unit[u].target], su.stages = 2, su.unit[1] = static_cast<uint8_t>(u);
         ok = ok && p.prg.samplers.push(su) && p.units.push(static_cast<uint8_t>(u));
     }
+    if (!ok) set_err(GL_OUT_OF_MEMORY);
     p.pvm = key.pvm, p.linked = p.exec = ok;
     return ok;
 }
 
-// Pipe shaders of a built program; destroys p on failure
+// Pipe shaders of a built program; destroys p on failure, which is one of memory
 ProgObj* finish_program(ProgObj* p) {
     flush_tris();
     p->vs_id = create_vertex_shader(p->prg.vs, true);
@@ -4466,7 +4463,7 @@ ProgObj* finish_program(ProgObj* p) {
     if (!p->vs_id || !p->fs_id || p->cb[0].failed() || p->cb[1].failed() || p->units.failed()) {
         release_link(*p);
         gpu::destroy(p);
-        return nullptr;
+        return set_err(GL_OUT_OF_MEMORY), nullptr;
     }
     p->linked = p->exec = true;
     ++p->cb_gen[0], ++p->cb_gen[1];
@@ -4501,7 +4498,7 @@ ProgObj* ff_resolve_program(uint32_t pix, uint32_t pvm) {
     }
     if (!found) {
         ProgObj* p = gpu::make<ProgObj>();
-        if (!p) return nullptr;
+        if (!p) return set_err(GL_OUT_OF_MEMORY), nullptr;
         uint32_t alpha_off = sl::kNoSlot;
         if (!(fixed ? ff_fixed_prog(key, *p) : ff_link(key, pix == kFfCpu ? 0u : pix, pvm, *p, alpha_off))) {
             gpu::destroy(p);
@@ -4511,7 +4508,7 @@ ProgObj* ff_resolve_program(uint32_t pix, uint32_t pvm) {
         if (!st->ff_cache.push(FfEntry{key, p, alpha_off})) {
             release_link(*p);
             gpu::destroy(p);
-            return nullptr;
+            return set_err(GL_OUT_OF_MEMORY), nullptr;
         }
         st->ff_entry = static_cast<uint32_t>(st->ff_cache.size() - 1u);
         found = &st->ff_cache[st->ff_entry];
@@ -4682,7 +4679,7 @@ bool arb_lower_color_material(ProgObj& p, const ArbProg& vp, uint32_t cm, uint32
 ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& key, uint32_t cm, uint32_t plain, uint32_t& alpha_off) {
     namespace S = gpu::shader;
     ProgObj* p = gpu::make<ProgObj>();
-    if (!p) return nullptr;
+    if (!p) return set_err(GL_OUT_OF_MEMORY), nullptr;
     alpha_off = sl::kNoSlot;
     if ((!vp || !fp) && !ff_link(key, 0, 0, *p, alpha_off)) {
         gpu::destroy(p);
@@ -4739,7 +4736,7 @@ ProgObj* arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& ke
     }
     if (!ok) {
         gpu::destroy(p);
-        return nullptr;
+        return set_err(GL_OUT_OF_MEMORY), nullptr;
     }
     return finish_program(p);
 }
@@ -4863,7 +4860,7 @@ ProgObj* arb_resolve_program() {
     if (!st->arb_cache.push(ArbEntry{vp, vp ? vp->serial : 0u, fp, fp ? fp->serial : 0u, plain, key, cm, p, alpha_off})) {
         release_link(*p);
         gpu::destroy(p);
-        return nullptr;
+        return set_err(GL_OUT_OF_MEMORY), nullptr;
     }
     set_alpha_ref(*p, alpha_off);
     return st->ff_cur = p;
@@ -6619,7 +6616,8 @@ void glCompileShader(GLuint shader_name) {
     if (!s) return;
     const gpu::shader::Stage stage = kStageKinds[stage_of(s->type)].stage;
     s->sh = sl::Shader{};
-    s->compiled = sl::compile(stage, s->src.data(), s->src.size(), S()->opt, s->sh);
+    sl::compile(stage, s->src.data(), s->src.size(), S()->opt, s->sh);
+    s->compiled = built(s->sh);
 }
 
 void glDeleteShader(GLuint shader_name) {
@@ -7140,8 +7138,9 @@ void glProgramBinary(GLuint prog, GLenum binaryFormat, const GLvoid* binary, GLs
     const auto* b = static_cast<const uint8_t*>(binary);
     if (b && length == 1 && !b[0] && !ctx().core) return install_empty(*p, keep);
     sl::Program np;
-    if (!b || !length || !sl::load(b + 1, static_cast<size_t>(length) - 1u, binary_key(), np))
-        return set_log(p->log, "error: the program binary is damaged or from another implementation");
+    if (b && length) sl::load(b + 1, static_cast<size_t>(length) - 1u, binary_key(), np);
+    if (np.no_memory) return void(log_no_memory(p->log));
+    if (!np.ok) return set_log(p->log, "error: the program binary is damaged or from another implementation");
     p->separable = np.separable;
     install_program(*p, np, keep, b[0] & kBinVs, b[0] & kBinFs);
 }

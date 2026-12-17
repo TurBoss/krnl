@@ -100,4 +100,6 @@ To move device register I/O completely out of the HAL into standalone user-space
   the same path.
 - A descriptor with a fid (`kServePrefix`, `kServeOpenNotify`) ends with its server, as fids mean nothing to the next one.
   Once there is one, reads and writes fail with `kErrReset`; closing it tells the new server nothing. Open the file again.
+- `kIpcRecvAny` hands out the messages of all endpoints of a server in the order of arrival. A read of one file thus
+  sees what the same program wrote to another file of the server before, also when it did not wait for the write.
 - Test: `libctest serve`, part of the shell's `libctest` (`[sh] server_descriptors OK`). It needs the right to run servers.
