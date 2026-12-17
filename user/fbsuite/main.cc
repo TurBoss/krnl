@@ -130,13 +130,16 @@ void begin_frame(int f) {
     rect(g_W - 5, g_H - 2, g_W, g_H, 0x00ffffu);
 }
 
-// Shows the frame and compares the whole screen: the window at the top left, the rest as it was
+// Shows the frame and compares the whole screen: the window, the rest as it was
 void end_frame(bool dbl, const char* what, int f, int tol = 0) {
     if (dbl) glSwapBuffers(false);
     glFinish();
     g_want.copy(g_outside);
-    for (int y = 0; y < g_H && y < int(g_want.h); ++y)
-        for (int x = 0; x < g_W && x < int(g_want.w); ++x) g_want.at(uint32_t(x), uint32_t(y)) = g_ref.img.at(uint32_t(x), uint32_t(y));
+    // the window is the bottom left of the screen (gl_ctx.cc glCreateWindowContext)
+    const int top = int(g_want.h) - g_H;
+    for (int y = 0; y < g_H; ++y)
+        for (int x = 0; x < g_W && x < int(g_want.w); ++x)
+            if (top + y >= 0) g_want.at(uint32_t(x), uint32_t(top + y)) = g_ref.img.at(uint32_t(x), uint32_t(y));
     const char* why = nullptr;
     bool ok = glGetError() == GL_NO_ERROR && g_shown.capture(g_got);
     if (!ok) why = "GL error or read-back failed";
@@ -144,8 +147,18 @@ void end_frame(bool dbl, const char* what, int f, int tol = 0) {
     fbshown::Diff d;
     if (ok && (d = fbshown::compare(g_got, g_want, tol)).count) {
         ok = false;
-        printf("[FAIL] %s frame %d: %u pixels differ, first at %u,%u is %06x, expected %06x\n", what, f, d.count, d.x, d.y,
-               d.got, d.want);
+        uint32_t outside = 0;
+        for (uint32_t y = 0; y < g_want.h; ++y)
+            for (uint32_t x = 0; x < g_want.w; ++x)
+                outside += (x >= uint32_t(g_W) || int(y) < top) && g_got.at(x, y) != g_want.at(x, y);
+        printf("[FAIL] %s frame %d: %u pixels differ (%u outside the window), first at %u,%u is %06x, expected %06x\n", what,
+               f, d.count, outside, d.x, d.y, d.got, d.want);
+        // where the expected colour of the first wrong pixel shows instead, to tell an offset or flip
+        for (uint32_t i = 0; i < g_got.w * g_got.h; ++i)
+            if (g_got.px[i] == d.want) {
+                printf("       %06x first shows at %u,%u\n", d.want, i % g_got.w, i / g_got.w);
+                break;
+            }
     } else if (!ok) {
         printf("[FAIL] %s frame %d: %s\n", what, f, why);
     } else {
@@ -283,7 +296,7 @@ void run_config(bool dbl, int ww, int wh) {
         printf("[FAIL] %s context %dx%d: cannot create\n", dbl ? "double-buffered" : "single-buffered", ww, wh);
         return void(++g_fail);
     }
-    g_W = int(glGetWidth()), g_H = int(glGetHeight());
+    g_W = ww ? ww : int(glGetWidth()), g_H = wh ? wh : int(glGetHeight());
     const bool depth = glHasDepthBuffer();
     snprintf(what, sizeof(what), "%s %s %dx%d", dbl ? "double" : "single", ww ? "window" : "screen", g_W, g_H);
     // the screen outside the window stays as it is now
@@ -334,8 +347,11 @@ void run_config(bool dbl, int ww, int wh) {
 extern "C" int main(int argc, char** argv) {
     fbshown::Fault fault = fbshown::Fault::kNone;
     const char* inject = "";
-    for (int i = 1; i < argc; ++i)
+    int only = -1; // --config=0..3: one of double screen, double window, single screen, single window
+    for (int i = 1; i < argc; ++i) {
         if (!strncmp(argv[i], "--inject=", 9)) inject = argv[i] + 9, fault = fbshown::parse_fault(inject);
+        if (!strncmp(argv[i], "--config=", 9)) only = atoi(argv[i] + 9);
+    }
     if (!g_shown.open_fb(fault) || !g_got.alloc(g_shown.w, g_shown.h) || !g_want.alloc(g_shown.w, g_shown.h) ||
         !g_outside.alloc(g_shown.w, g_shown.h)) {
         printf("[fbsuite] no 32-bit screen in /dev/fb0/ctl or no /dev/fb0/data\n");
@@ -345,10 +361,8 @@ extern "C" int main(int argc, char** argv) {
            strstr(g_shown.ctl, " scanout") ? "compared" : "not reported", *inject ? ", injected " : "", inject);
     // odd window sizes so that the window pitch differs from the screen pitch
     const int ww = int(g_shown.w) * 3 / 4 | 1, wh = int(g_shown.h) * 2 / 3 | 1;
-    run_config(true, 0, 0);
-    run_config(true, ww, wh);
-    run_config(false, 0, 0);
-    run_config(false, ww, wh);
+    for (int c = 0; c < 4; ++c)
+        if (only < 0 || only == c) run_config(c < 2, c & 1 ? ww : 0, c & 1 ? wh : 0);
     printf("[fbsuite] SUMMARY: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }
