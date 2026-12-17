@@ -1649,6 +1649,11 @@ bool Linker::lower(uint32_t s, Module& m) {
     LowerIn in{&st(s), links[s].data(), p.uniform_vec4s[s], targets.data(), static_cast<uint32_t>(targets.size()), &p.log, p.sampler_lod[s],
                next(s) != kNone && next(s) != kLinkFragment ? &p.stage(next(s)).inputs : nullptr, p.sbuf_size[s], p.image_size[s], 0, {}};
     if (!lower_shader(in, m)) return false;
+    // precise and invariant results may not be contracted or reassociated: their shaders keep every float op apart
+    bool exact = (st(s).flags & (kShPrecise | kShInvariantAll)) != 0;
+    for (const Symbol& y : st(s).syms) exact |= (y.flags & kSymInvariant) != 0;
+    if (exact)
+        for (Inst& i : m.code) i.exact = true;
     // Constant array data follows the stage's uniforms and size slots in its constant buffer
     if (!in.const_data.empty()) {
         const size_t at = p.defaults[s].size();
