@@ -395,6 +395,8 @@ struct TexBorder {
     bool operator==(const TexBorder&) const = default;
 };
 bool int_tex_borders(const Module& in, const TexBorder* borders, uint32_t units, Module& out);
+// Copy of a fragment shader that writes the depth of its fragment, for hardware that otherwise tests it before the shader runs
+bool write_own_depth(const Module& in, Module& out);
 // Geometry shader with gs_invocations > 1 for backends without GS instancing: the body runs once per invocation
 // in one thread, kInvocationId reads the loop counter, EndPrim separates the runs. Error text, or nullptr.
 const char* lower_gs_invocations(const Module& in, Module& out);

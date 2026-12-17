@@ -311,13 +311,13 @@ void push_data(Batch& b, const eu::Program& p, const StageBind& bind, const HwCb
 template <class Copy>
 bool push_constants(Batch& b, const eu::Program& p, const StageBind& bind, const uint32_t drv[4], uint32_t& out, bool& copied, Copy&& copy) {
     if (!p.push_regs) return true;
-    uint32_t all[eu::kCsSizes][4]; // with the sizes of images
-    const bool images = bind.image_end;
+    uint32_t all[sizeof(bind.driver) / 16][4]; // with the sizes of images and storage buffers
+    const bool sizes = bind.image_end || p.sbuf_mask;
     __builtin_memcpy(all[0], drv, 16);
-    if (images) __builtin_memcpy(all[1], bind.driver[1], sizeof(all) - 16);
+    if (sizes) __builtin_memcpy(all[1], bind.driver[1], sizeof(all) - 16);
     uint32_t* q = nullptr;
     out = b.alloc(p.push_regs * 32, 32, &q);
-    if (q) push_data(b, p, bind, {reinterpret_cast<const uint8_t*>(all), 0, images ? uint32_t{sizeof(all)} : 16u}, out, copied, copy);
+    if (q) push_data(b, p, bind, {reinterpret_cast<const uint8_t*>(all), 0, sizes ? uint32_t{sizeof(all)} : 16u}, out, copied, copy);
     return !b.oom;
 }
 

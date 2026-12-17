@@ -990,6 +990,15 @@ const char* passthrough_control(const Module& tes, uint32_t patch_vertices, Modu
     return out.failed() ? "out of memory" : nullptr;
 }
 
+bool write_own_depth(const Module& in, Module& out) {
+    if (!out.copy_header(in)) return false;
+    out.code.clear();
+    const uint32_t at = out.input(Sem::kFragCoord);
+    out.emit(Op::kMov, odst(out.output(Sem::kDepth)), isrc(at, swz_rep(2))); // first, as the shader may return anywhere
+    for (const Inst& i : in.code) out.code.push(i);
+    return !out.failed();
+}
+
 // Coordinates of a sample that wrap: s for 1D, s and t for 2D and rectangles, s, t and r for 3D; those of cube maps do not
 static uint8_t wrapped_coords(const Inst& i) {
     switch (i.op) {
