@@ -55,7 +55,8 @@ struct Bus {
 
 // Server state lives on the heap: no static constructors or destructors in the runtime.
 struct State {
-    Vec<Bus> buses;
+    Vec<i2c::SmbusHost*> hosts;
+    Vec<Bus> buses;              // of the same hosts
     Vec<Fid*> fids;
     Vec<Pending> waiting;        // FIFO of requests blocked behind a lease
     Vec<i2c::Sensor*> sensors;
@@ -173,9 +174,26 @@ void detect_all() {
     g->sensors.clear();
     g->dimms.clear();
     for (size_t i = 0; i < g->buses.size(); ++i) {
+        if (!g->buses[i].host->ad.detect) continue;
         i2c::sensors_detect(g->buses[i].host->ad, static_cast<uint32_t>(i), g->sensors, g->dimms);
     }
     for (i2c::Sensor* sp : g->sensors) g->hwmon.add(sp->dev);
+}
+
+// Adds controllers that came since the last scan.
+void scan(abi::IoRing& ring) {
+    i2c::probe_pci_hosts(ring, g->hosts);
+    i2c::probe_acpi_hosts(ring, g->hosts);
+    if (g->hosts.size() == g->buses.size()) return;
+    while (g->buses.size() < g->hosts.size()) {
+        Bus b;
+        b.host = g->hosts[g->buses.size()];
+        if (!g->buses.push(b)) break;
+    }
+    detect_all();
+    i2c::Line l;
+    l.s("[i2c] ").u(g->buses.size()).s(" adapter(s), ").u(g->sensors.size()).s(" sensor(s), ").u(g->dimms.size()).s(" SPD module(s)");
+    l.log();
 }
 
 Fid* fid_get(uint32_t id) {
@@ -213,10 +231,11 @@ bool lease_active(Bus& b) {
 }
 
 bool protected_addr(uint16_t a) {
-    return (a >= 0x50 && a <= 0x57) || (a >= 0x30 && a <= 0x37);
+    return (a >= 0x50 && a <= 0x57) || (a >= 0x30 && a <= 0x37) || (a >= 0x09 && a <= 0x0B);
 }
 
-// SPD EEPROMs and their write-protect/page commands are off limits unless root forces it.
+// SPD EEPROMs and their write-protect/page commands, and the charger, manager and battery of a Smart Battery System
+// are off limits unless root forces it.
 int32_t check_policy(const abi::I2cReq& r, const abi::I2cMsg* msgs, const Fid& f) {
     const bool force = (r.flags & abi::kI2cReqForce) != 0;
     if (force) return f.uid == 0 ? 0 : abi::kErrPerm;
@@ -461,20 +480,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     for (uint32_t t = 0; t < 100u && g_cons < 0; ++t) g_cons = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
     i2c::clock_init(ring);
 
-    Vec<i2c::SmbusHost*> hosts;
-    i2c::probe_pci_hosts(ring, hosts);
-    for (i2c::SmbusHost* h : hosts) {
-        Bus b;
-        b.host = h;
-        g->buses.push(b);
-    }
-    detect_all();
-    {
-        i2c::Line l;
-        l.s("[i2c] ").u(g->buses.size()).s(" adapter(s), ").u(g->sensors.size()).s(" sensor(s), ").u(g->dimms.size()).s(" SPD module(s)");
-        l.log();
-    }
-
     static constexpr char kI2cPath[] = "/dev/i2c";
     static constexpr char kHwmonPath[] = "/dev/hwmon/i2c";
     const int32_t ep_i2c = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kI2cPath),
@@ -487,6 +492,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         usr::exit(ring, 1);
     }
 
+    scan(ring); // after kServe: who cannot open the files yet has no need to ask for a scan
     usr::ShmVaMap shm{};
     abi::IpcMsg msg{};
     for (;;) {
@@ -566,6 +572,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     for (size_t i = 0; i < n; ++i) shm_buf[i] = static_cast<char>(f->resp[i]);
                     status = static_cast<int32_t>(n);
                 }
+            } else if (op == abi::OpCode::kWrite && f->kind == FidKind::kList) {
+                const char* cmd = shm_buf ? shm_buf : (msg.shm_id || msg.len > sizeof(msg.data)) ? nullptr : msg.data;
+                const bool ok = cmd && msg.len >= 4 && cmd[0] == 's' && cmd[1] == 'c' && cmd[2] == 'a' && cmd[3] == 'n' && (msg.len == 4 || cmd[4] == '\n');
+                status = msg.client_uid ? static_cast<int32_t>(abi::kErrPerm) : ok ? static_cast<int32_t>(msg.len) : static_cast<int32_t>(abi::kErrInval);
+                if (status > 0) scan(ring);
             } else if (op == abi::OpCode::kWrite && f->kind == FidKind::kAdapter) {
                 const char* src = shm_buf ? shm_buf : (msg.shm_id ? nullptr : msg.data);
                 const size_t n = msg.len;

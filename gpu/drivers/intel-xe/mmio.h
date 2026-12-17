@@ -58,6 +58,16 @@ public:
         q.aux[0] = bdf, q.aux[1] = keep;
         return ring_ ? usr::ring_call(*ring_, q) : abi::kErrInval;
     }
+    bool irq_claim(uint32_t irq) const {
+        return ring_ && irq && usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 0)) == 0;
+    }
+    // Sleeps until the interrupt, one that came before counts, too: 1, 0 after the time, negative on errors
+    int32_t irq_wait(uint32_t irq, uint32_t ms) const {
+        int32_t r = abi::kErrInval;
+        do r = ring_ ? usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kIrqWait, irq, 0, 0, ms, 0)) : r;
+        while (r == abi::kErrAgain && !stopping());
+        return r;
+    }
     // Zeroed memory the device reaches as well; bus[i] is the address of its i-th 4 KiB page
     uint8_t* dma_alloc(uint32_t pages, uint64_t* bus, uint32_t* handle = nullptr) const {
         if (!ring_) return nullptr;

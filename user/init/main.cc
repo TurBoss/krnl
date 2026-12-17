@@ -164,26 +164,12 @@ void supervise_daemon(abi::IoRing& ring, ManagedSvc& d, uint32_t& restarts) {
 }
 
 bool file_contains(abi::IoRing& ring, const char* path, const char* tag) {
-    const size_t tag_len = usr::cstr_len(tag);
-    const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
-    if (fd < 0) return false;
-    char buf[1024];
-    size_t keep = 0; // the tag may lie across two reads
-    bool found = false;
-    for (uint64_t at = 0; !found;) {
-        abi::Sqe q = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(buf + keep),
-                                   static_cast<uint32_t>(sizeof(buf) - keep), 0, 2);
-        q.aux[1] = at; // the kernel keeps no position
-        const int32_t n = usr::ring_call(ring, q);
-        if (n <= 0) break;
-        at += static_cast<uint32_t>(n);
-        const size_t have = keep + static_cast<size_t>(n);
-        for (size_t i = 0; i + tag_len <= have && !found; ++i) found = __builtin_memcmp(buf + i, tag, tag_len) == 0;
-        keep = have < tag_len ? have : tag_len - 1;
-        for (size_t i = 0; i < keep; ++i) buf[i] = buf[have - keep + i];
-    }
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 37));
-    return found;
+    usr::Vec<char> text;
+    if (!usr::read_all(ring, path, text)) return false;
+    const size_t len = usr::cstr_len(tag);
+    for (size_t i = 0; i + len < text.size(); ++i)
+        if (__builtin_memcmp(text.data() + i, tag, len) == 0) return true;
+    return false;
 }
 
 // Remote login is enabled by default (default password "test") unless rshd.disable is set.

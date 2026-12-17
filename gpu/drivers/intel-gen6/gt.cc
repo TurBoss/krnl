@@ -38,6 +38,7 @@ void status_hook(FbDev* self, gpu::Vec<char>& out) {
     // Looking at its clock would wake the GT.
     if (d.power.awake) add(out, " gt_mhz=", (d.rd(reg::kRpStat) >> (d.hsw() ? 7 : 8) & 0x7f) * kStepMhz);
     add(out, " gt_request_mhz=", d.power.clock * kStepMhz);
+    if (d.irq.on) add(out, " irq_sleeps=", d.irq.sleeps);
     add(out, " rc6=", d.power.rc6 ? 1u : 0u);
     add(out, " rc6_ms=", uint64_t{d.rd(reg::kRc6Time)} * 128 / 100000);
     const uint32_t plane = d.disp.pipe;
@@ -62,6 +63,8 @@ bool set_hook(FbDev* self, const char* key, size_t len, uint32_t value) {
     if (is("rc6")) return rc6_enable(d, value != 0), true;
     if (is("crc")) return crc_set(d, value);
     if (is("plane_tiled")) return !value && d.disp.crc && show_untiled(d);
+    if (is("fence_irq")) return value ? irq_start(d, d.irq.line) : irq_stop(d), true;
+    if (is("fence_near")) return d.irq.near = value, true;
     if (is("watermarks")) return watermarks(d, value != 0), true;
     if (is("clock_floor")) return clock_floor(d, value != 0), true;
     return render_set(d, key, len, value);
