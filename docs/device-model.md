@@ -115,6 +115,11 @@ Frames leave at once while fewer than two transfers are under way. Behind those 
 `kErrIo`. `ext2-srv` does the same with its blocks, and `fsync()` returns `EIO`. `fs-srv` still hands out zeros for a sector that it cannot read. It keeps `/fs` in fixed sectors of `/dev/blk0` and only
 serves it when the disk starts with the USTAR archive of a krnl image; on any other disk it ends without writing.
 
+`ext2-srv` mounts an ext2, ext3 or ext4 volume without writing to it. It stays read only, with the reason in the kernel log ("[ext2]
+mounted read only: ..."), if its journal has to be replayed, if it was not unmounted cleanly, or if it has features that writes would
+break (RO_COMPAT flags that the server does not keep up to date, such as `metadata_csum` and `uninit_bg`, so the usual ext4 of Linux).
+A volume with unknown INCOMPAT flags is not mounted. Requests that would change a read only volume fail with `kErrPerm`.
+
 `scripts/test-nvme.cc` and `scripts/test-virtio-blk.cc` run the drivers on the host against a device that answers late, out of order or never, with a
 clock of their own (`scripts/fake-kernel.h`). `/ext2/bin/bench_disk` reads and writes a known pattern from several processes; to see late
 answers, slow the disk of QEMU down once it is loaded (`block_set_io_throttle`).
