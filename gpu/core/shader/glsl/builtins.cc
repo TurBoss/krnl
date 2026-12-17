@@ -394,6 +394,7 @@ constexpr TexFn kTexFns[] = {
     {"textureProj", kTexImplicit | tProj, f130, sProjR, false},
     {"textureLod", kTexLod, f130, sPlain | sC | sCA | sArr | s1S | s2S | s1AS, false},
     {"textureOffset", kTexImplicit | tOff, f130, sRect | sPlain | sArr | s1S | s2S | s1AS, false},
+    {"textureOffset", kTexImplicit | tOff, f130 | fDesk, s2AS, false},
     {"textureProjOffset", kTexImplicit | tProj | tOff, f130, sProjR, false},
     {"textureLodOffset", kTexLod | tOff, f130, sPlain | sArr | s1S | s2S | s1AS, false},
     {"textureProjLod", kTexLod | tProj, f130, sProj, false},

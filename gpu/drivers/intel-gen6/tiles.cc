@@ -21,9 +21,11 @@ void fence_write(const Device& d, uint32_t i, const Fence& f) {
     (void)d.rd(lo);
 }
 
+uint32_t arbiter_bit(const Device& d) { return 1u << (d.snb() ? 4 : 5); }
+
 // With two memory channels address bits may be swizzled, by the GPU, its arbiter and the display alike or not at all.
 bool swizzle_agrees(const Device& d) {
-    const bool gpu = d.rd(reg::kTileCtl) & reg::kTileSwizzle, arbiter = d.rd(reg::kArbMode) >> (d.snb() ? 4 : 5) & 1;
+    const bool gpu = d.rd(reg::kTileCtl) & reg::kTileSwizzle, arbiter = d.rd(reg::kArbMode) & arbiter_bit(d);
     const bool display = d.rd(reg::kArbCtl) & reg::kArbCtlSwizzle;
     if (gpu == arbiter && gpu == display) return true;
     d.log("tiling: no X tiles, swizzling differs: GPU ", gpu, " display ", display);
@@ -64,6 +66,22 @@ void vram_free_hook(FbDev* self, uint64_t off, uint64_t bytes) {
 
 uint32_t fence_count(const Device& d) { return d.gen7() ? 32 : 16; }
 
+// Store commands write tiles at plain addresses, so the GPU may not swizzle (i915_gem_init_swizzling() has the registers). No
+// engine uses tiles yet. The display keeps its setting while a plane shows tiles of the firmware.
+void swizzle_off(Device& d) {
+    const uint32_t ctl = d.rd(reg::kTileCtl), mode = d.rd(reg::kArbMode), display = d.rd(reg::kArbCtl), planes = tiled_planes(d);
+    const auto on = [&] { return d.rd(reg::kTileCtl) & reg::kTileSwizzle || d.rd(reg::kArbMode) & arbiter_bit(d); };
+    if (planes) d.log("tiling: planes of the firmware still show tiles: ", planes);
+    const bool gpu = on(), show = display & reg::kArbCtlSwizzle && !planes;
+    if (show) d.wr(reg::kArbCtl, display & ~reg::kArbCtlSwizzle);
+    if (gpu) d.wr(reg::kTileCtl, ctl & ~reg::kTileSwizzle), d.wr(reg::kArbMode, arbiter_bit(d) << 16); // masked
+    if (!gpu && !show) return;
+    d.log("tiling: swizzling off, control ", ctl, " -> ", d.rd(reg::kTileCtl));
+    d.log("tiling: arbiter mode ", mode, " -> ", d.rd(reg::kArbMode));
+    d.log("tiling: display arbiter ", display, " -> ", d.rd(reg::kArbCtl));
+    if ((d.swizzled = on())) d.log("tiling: the GPU still swizzles, textures stay linear");
+}
+
 void fences_clear(Device& d) {
     d.fences.clear();
     for (uint32_t i = 0; i < fence_count(d); ++i) fence_write(d, i, {});
@@ -94,7 +112,7 @@ bool fence_take(Device& d, uint64_t off, uint64_t bytes, uint32_t pitch) {
 
 void color_hooks(Device& d) {
     if (!d.r3d || !d.r3d->ok || !d.tiles_x || !swizzle_agrees(d)) return;
-    d.tile_scanout = d.hsw(); // Sandy Bridge: not tried on hardware yet
+    d.tile_scanout = true;
     d.color_layout = color_layout_hook, d.color_show = color_show_hook, d.color_2d = color_2d_hook;
     d.color_cpu_begin = color_cpu_begin_hook, d.color_cpu_end = color_cpu_end_hook;
     d.pipe_vram_free = d.hw_vram_free, d.hw_vram_free = vram_free_hook;

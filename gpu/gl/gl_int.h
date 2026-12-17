@@ -1846,6 +1846,17 @@ constexpr uint32_t kArrPackedFloat = 1u << 30;
 inline bool attr_packed(GLenum t) { return t == GL_INT_2_10_10_10_REV || t == GL_UNSIGNED_INT_2_10_10_10_REV; }
 inline bool attr_word(GLenum t) { return attr_packed(t) || t == GL_UNSIGNED_INT_10F_11F_11F_REV; }
 float packed_comp(uint32_t v, GLenum type, uint32_t c, bool norm);
+// Signed normalized integers of `bits` bits as floats and back: OpenGL 4.2 replaced the rule without an exact zero
+inline double from_snorm(double c, uint32_t bits) {
+    const double max = static_cast<double>((uint64_t{1} << (bits - 1u)) - 1u);
+    if (ctx().version < 42u) return (2.0 * c + 1.0) / (2.0 * max + 1.0);
+    return c < -max ? -1.0 : c / max;
+}
+inline GLint to_snorm32(double f) {
+    double v = ctx().version < 42u ? (4294967295.0 * f - 1.0) / 2.0 : 2147483647.0 * (f < -1.0 ? -1.0 : f);
+    v = v < 0.0 ? v - 0.5 : v + 0.5;
+    return static_cast<GLint>(v > 2147483647.0 ? 2147483647.0 : v < -2147483648.0 ? -2147483648.0 : v);
+}
 bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint size, GLenum type, GLsizei stride, const void* ptr);
 void buffer_free(uint32_t id);
 void buffer_unmap(uint32_t id, GlBuffer& b);
