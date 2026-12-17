@@ -823,6 +823,7 @@ struct Exec {
         if (r.depthClampEnable) f |= abi::kPipeRsDepthClamp;
         if (pipe->samples > 1) f |= abi::kPipeRsMultisample;
         if (r.depthBiasEnable) f |= abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint;
+        if (pipe->discard) f |= abi::kPipeRsDiscard; // pre-rasterization stages still run
         const StageProgram& last = pipe->gs.id ? pipe->gs : pipe->tes.id ? pipe->tes : pipe->vs;
         if (last.point_size) f |= abi::kPipeRsProgPointSize;
         const uint32_t pm = r.polygonMode == VK_POLYGON_MODE_LINE ? 1u : r.polygonMode == VK_POLYGON_MODE_POINT ? 2u : 0u;
@@ -855,6 +856,7 @@ struct Exec {
     }
 
     void emit_viewport_scissor() {
+        if (pipe->discard) return; // the pipeline's viewport state is ignored, the dynamic one may be unset
         if (pipe->viewports > 1) {
             if (!vp_dirty && !sc_dirty) return;
             uint32_t w[2 + abi::kPipeMaxViewports * abi::kPipeViewportWords], *o = w + 2;
@@ -1136,7 +1138,7 @@ struct Exec {
     }
 
     bool prepare_draw(bool indexed) {
-        if (!pipe || pipe->discard || !pipe->prim_ok) return false;
+        if (!pipe || !pipe->prim_ok) return false;
         if (pipe_dirty) emit_pipeline();
         if (rs_dirty) emit_raster();
         if (ds_dirty) emit_ds();
