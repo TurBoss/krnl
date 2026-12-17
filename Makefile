@@ -1254,7 +1254,7 @@ $(USER_DIR)/snd-srv.elf: snd/snd-srv/main.cc snd/snd-srv/convert.h user/common/v
 
 GPU_CORE_HDRS := $(wildcard gpu/core/*.h gpu/core/shader/*.h gpu/core/util/*.h) $(ABI_HDRS) user/common/vec.h user/common/mem.h
 FB_DRV_H := gpu/drivers/fb_drv.h $(GPU_CORE_HDRS)
-GPU_SHADER_OBJS := $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_shader_interp.o $(USER_DIR)/gpu_pipe.o \
+GPU_SHADER_OBJS := $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_shader_doubles.o $(USER_DIR)/gpu_shader_interp.o $(USER_DIR)/gpu_pipe.o \
 	$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_tess.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o $(USER_DIR)/gpu_sw_compute.o
 GPU_SRV_OBJS := $(USER_DIR)/gpu_srv_pipe.o $(USER_DIR)/gpu_srv_sw.o $(USER_DIR)/gpu_srv_draw2d.o $(USER_DIR)/gpu_srv_draw2d_fs.o
 
