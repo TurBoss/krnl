@@ -704,10 +704,12 @@ void emit_hiz_state(Batch& b, const DrawSetup& s, HizOp op) {
     put_cmd(b, c);
     T3DSTATE_SF f;
     f.CullMode = T3DSTATE_SF::CULLMODE_NONE, f.DepthBufferSurfaceFormat = s.depth.format;
+    if (s.samples > 1) f.MultisampleRasterizationMode = T3DSTATE_WM::MSRASTMODE_ON_PATTERN;
     put_cmd(b, f);
     T3DSTATE_WM wm;
     wm.DepthBufferClear = op == HizOp::kClear, wm.DepthBufferResolveEnable = op == HizOp::kResolve;
     wm.HierarchicalDepthBufferResolveEnable = op == HizOp::kAmbiguate;
+    if (s.samples > 1) wm.MultisampleRasterizationMode = T3DSTATE_WM::MSRASTMODE_ON_PATTERN, wm.MultisampleDispatchMode = T3DSTATE_WM::MSDISPMODE_PERPIXEL;
     put_cmd(b, wm);
     DEPTH_STENCIL_STATE ds;
     ds.DepthBufferWriteEnable = true, ds.DepthTestEnable = op == HizOp::kResolve;
@@ -804,7 +806,9 @@ void threads(const Device& d, uint32_t n[3]) {
 bool emit_hiz75(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* stencil, uint8_t value) {
     auto* s = gpu::make<DrawSetup>();
     if (!s) return false;
-    const uint32_t w = (depth.level_w() + 7) & ~7u, h = (depth.level_h() + 3) & ~3u;
+    const auto n = static_cast<uint32_t>(__builtin_ctz(depth.samples)); // the samples are part of the 8 x 4
+    const uint32_t bw = 8u >> ((n + 1) / 2), bh = 4u >> (n / 2);
+    const uint32_t w = (depth.level_w() + bw - 1) & ~(bw - 1), h = (depth.level_h() + bh - 1) & ~(bh - 1);
     const float x = static_cast<float>(w), y = static_cast<float>(h);
     const float v[3][4] = {{x, y, 0, 1}, {0, y, 0, 1}, {0, 0, 0, 1}};
     s->vb[0].addr = b.put(v, sizeof(v), 64), s->vb[0].size = sizeof(v), s->vb[0].stride = sizeof(v[0]), s->vb[0].local = true;
@@ -812,7 +816,7 @@ bool emit_hiz75(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf
     s->vs = d.r3d->rect_vs, s->fs = d.r3d->empty_fs;
     s->draw.prim = abi::PipePrim::kTriangles, s->draw.count = 3, s->draw.instances = 1;
     s->view[0].vp = {0, 0, x, y, 0, 1}, s->fb_width = w, s->fb_height = h;
-    s->has_depth = true, s->depth = depth, s->depth.depth = 1;
+    s->has_depth = true, s->depth = depth, s->depth.depth = 1, s->samples = depth.samples;
     if (!depth.lod) s->depth.width = w, s->depth.height = h;
     if (stencil) s->has_stencil = true, s->stencil = *stencil, s->ds.front.ref = s->ds.back.ref = value;
     const bool ok = draw_or_op(d, b, *s, false, {}, &op);
