@@ -2577,6 +2577,15 @@ static void clamp_int(PipeFmt fmt, const uint32_t c[4], uint32_t out[4]) {
     }
 }
 
+bool sw_pack_clear(abi::PipeFmt fmt, const pipe::Clear& clear, uint8_t out[16]) {
+    ChanLayout cl;
+    if (!chan_layout(fmt, cl)) return false;
+    if (!pipe::fmt_is_integer(fmt)) return pack_any(fmt, clear.color, out);
+    uint32_t c[4];
+    clamp_int(fmt, clear.color_bits, c);
+    return pack_int(fmt, c, out);
+}
+
 bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Clear& clear) {
     if (const uint32_t n = pipe::target_samples(st); n > 1) {
         pipe::State* s = gpu::make<pipe::State>();
