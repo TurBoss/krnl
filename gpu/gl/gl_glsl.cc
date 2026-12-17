@@ -1734,7 +1734,7 @@ bool attr_source(const AttrIn& in, Src& s, float* cur, bool arrays = true) {
     set4(cur, 0.0f, 0.0f, 0.0f, 1.0f);
     if (builtin) {
         // Generic attribute 0 aliases gl_Vertex and takes precedence over the vertex array (GL 2.1 section 2.7)
-        if (loc == 0 && arrays && g.attribs[0].enabled) return attrib_src(g, 0, s);
+        if (loc == 0 && arrays && g.attribs[0].enabled) return attrib_src(g, 0, s) && attr_half(s, false);
         if (loc == 0 && arrays && g.va_pos_en)
             return make_src(g.va_pos_ptr, g.va_pos_vbo, g.va_pos_sz, g.va_pos_type, false, g.va_pos_stride, s);
         if (loc == 2) {
@@ -1822,7 +1822,7 @@ void read_elem(const Src& s, const uint8_t* p, float* out) {
 abi::PipeFmt uint_fmt(uint32_t n) {
     constexpr abi::PipeFmt f[] = {abi::PipeFmt::kR32Uint, abi::PipeFmt::kR32G32Uint, abi::PipeFmt::kR32G32B32Uint,
                                   abi::PipeFmt::kR32G32B32A32Uint};
-    return f[n - 1];
+    return n - 1u < 4u ? f[n - 1u] : abi::PipeFmt::kNone;
 }
 
 // Input of the linked program read as words: int, uint, double and their vectors
@@ -2684,7 +2684,7 @@ bool emit_vertices(const ProgObj& p, uint32_t lo, uint32_t hi, uint32_t extra) {
         b.lo = b.s.divisor ? g.base_instance : lo, b.n = b.s.divisor ? (st->instances - 1u) / b.s.divisor + 1u : nverts;
         const uint64_t end = uint64_t{b.s.stride} * (uint64_t{b.lo} + b.n - 1u) + elem_bytes(b.s.size < 1 ? 1 : b.s.size, b.s.type);
         const GlBuffer* vb = b.s.vbo ? find_buf(g, b.s.vbo) : nullptr;
-        if (b.s.size < 1 || b.s.size > 4 || (b.s.vbo && (!vb || b.s.off + end > vb->size))) return void(usable = false);
+        if (b.s.size < 1 || b.s.words() > 4u || (b.s.vbo && (!vb || b.s.off + end > vb->size))) return void(usable = false);
         b.fmt = direct_fmt(b.s);
         b.direct = b.s.vbo && b.fmt != abi::PipeFmt::kNone && !(b.s.off & 3u) && !(b.s.stride & 3u) && b.s.stride <= kMaxVertexStride;
         // Streamed in the source format when the pipe fetches it, else converted to floats
@@ -7296,7 +7296,8 @@ void glint::array_element(GLint i) {
         if (!at.enabled || !(at.integer || at.dbl)) return false;
         if (at.dbl) {
             GLdouble d[4] = {0.0, 0.0, 0.0, 1.0};
-            for (GLint c = 0; generic(a, v) && c < at.size; ++c)
+            const bool have = generic(a, v);
+            for (GLint c = 0; have && c < at.size; ++c)
                 d[c] = __builtin_bit_cast(double, uint64_t{bits_at(v + c * 2 + 1)} << 32 | bits_at(v + c * 2));
             return glVertexAttribL4dv(a, d), true;
         }
