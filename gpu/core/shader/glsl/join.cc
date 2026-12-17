@@ -91,7 +91,7 @@ void feed(Module& vs, const Module& gs) {
 
 } // namespace
 
-bool join(const Program* const (&src)[kLinkStages], Program& out) {
+static bool join_all(const Program* const (&src)[kLinkStages], Program& out) {
     out.has_gs = src[kLinkGeometry], out.has_tc = src[kLinkControl], out.has_te = src[kLinkEval], out.separable = true;
     const Program *v = src[kLinkVertex], *f = src[kLinkFragment], *last = src[out.last()];
     bool ok = true;
@@ -176,7 +176,11 @@ bool join(const Program* const (&src)[kLinkStages], Program& out) {
     ok = copy(out.capture_decls, last->capture_decls) && !out.strings.failed() && !out.uniforms.failed() && !out.blocks.failed() &&
          !out.samplers.failed() && !out.storage.failed() && !out.counters.failed() && !out.buffer_vars.failed() && !out.images.failed() && !out.subroutines.failed() && !out.sub_uniforms.failed() && !out.sub_compat.failed() && !out.attribs.failed() && !out.frag_outputs.failed() && !out.captured.failed();
     for (uint32_t s = 0; s < kLinkStages; ++s) ok = ok && !out.stage(s).failed();
-    return out.ok = ok;
+    return ok;
+}
+
+bool join(const Program* const (&src)[kLinkStages], Program& out) {
+    return fill(out, [&](Program& made) { return join_all(src, made); });
 }
 
 } // namespace gpu::shader::glsl
