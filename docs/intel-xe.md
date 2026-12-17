@@ -515,7 +515,9 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   writes copy their data behind the header.
 - **Test:** `cg_test 75` (`tmp/xe-cg-test75`) runs the programs above on the simulator in SIMD4x2 (VS, GS with two or one
   primitives) and at both FS widths, with elk's validator, a decode and encode round trip, and the region rules of compressed
-  instructions. 11288749 checks; `tmp/mut75.sh` seeds faults to show that they are found.
+  instructions. 11288749 checks. `mut75.sh` there seeds faults in copies of the sources to show that they are found. Scratch
+  memory is one area for each stage, with the thread numbers of a GT3 and what earlier threads left in it. Accesses to the part
+  of another thread, outside of the area or before the thread wrote the place are errors.
 - **On hardware:** the results are in [intel-gen6.md](intel-gen6.md).
 
 ### 3D pipe (`render*.cc`, phase 4)
