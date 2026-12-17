@@ -435,7 +435,7 @@ bool setup_images(Device& d, const S::Module& ir, const P::Image* img, StageBind
                 if (raw && im.tex.tiling) return no(d, "image of a tiled colour buffer");
                 if (bti >= eu::kBtEnd || !native_image(d, im, h)) return no(d, "image level or layers");
                 if (im.tex.tiling && !before_gpu_write(d, im.tex.mem)) return no(d, "image sync");
-                const uint32_t dims[4] = {minify(im.tex.width, im.level), minify(im.tex.height, im.level), h.depth, h.pitch * 32};
+                const uint32_t dims[4] = {minify(im.tex.width, im.level), minify(im.tex.height, im.level), h.depth, h.pitch * (h.tiled_x ? 8 : 32)};
                 __builtin_memcpy(s.driver[1 + i.unit], dims, sizeof(dims));
                 if (raw && !raw_image(d, im, s.driver[eu::kImagePlace + i.unit], h)) return no(d, "image too large");
                 h.format = surface, a.tiled = true, a.bti = static_cast<uint8_t>(bti);
@@ -745,7 +745,7 @@ using Range = OpenDraws::Range;
 // Of native textures all levels and layers
 Range range_of(const HwSurf& s) {
     if (s.bytes) return {s.addr, s.addr + s.bytes};
-    const uint32_t rows = s.qpitch > s.height ? s.qpitch : s.height;
+    const uint32_t end = s.y_off + s.height, rows = s.qpitch > end ? s.qpitch : end;
     const uint64_t all = uint64_t{rows} * (s.depth ? s.depth : 1) + uint64_t{s.layer} * s.qpitch;
     return {s.addr, s.addr + s.pitch * (s.tiled_y ? (all + 31) & ~uint64_t{31} : s.tiled_x ? (all + 7) & ~uint64_t{7} : all)};
 }
@@ -753,6 +753,7 @@ bool meet(const Range& a, const Range& b) { return a.start < b.end && b.start < 
 bool same_surf(const HwSurf& a, const HwSurf& b) {
     return a.addr == b.addr && a.format == b.format && a.pitch == b.pitch && a.width == b.width && a.height == b.height &&
            a.tiled_y == b.tiled_y && a.tiled_x == b.tiled_x && a.depth == b.depth && a.lod == b.lod && a.layer == b.layer &&
+           a.x_off == b.x_off && a.y_off == b.y_off &&
            a.hiz.addr == b.hiz.addr && a.hiz.clear == b.hiz.clear;
 }
 

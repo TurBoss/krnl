@@ -49,6 +49,7 @@ struct HwCaps {
     uint32_t vertex_streams = 0; // of geometry shaders, 0: stream 0 only
     bool native_layout = false;  // textures and depth live in the hardware's layout only (render_native.cc)
     uint32_t max_store = 16384;  // bytes of an ordered write with store commands, a draw copies more than that faster
+    bool level_targets = true;   // targets of different sizes may be levels and slices, otherwise single surfaces in them
 };
 const HwCaps& hw_caps(const Device& d); // of each driver
 
@@ -126,14 +127,14 @@ struct HwSurf {
     uint32_t levels = 1, min_lod = 0;    // sampled: MIP count and base level
     uint32_t lod = 0, layer = 0;         // render target level, first array layer
     uint32_t volume = 0;                 // depth of level 0 where a render target is a 3D surface
-    uint16_t x_off = 0, y_off = 0;       // sampled: texels from addr to the first one, below a tile (Gen7)
+    uint16_t x_off = 0, y_off = 0;       // texels from addr to the first one, below a tile (Gen6, Gen7)
     uint32_t samples = 1;
     uint8_t halign = 4, valign = 4;      // elements the levels are aligned to
     bool interleaved = false; // MSFMT_DEPTH_STENCIL
     uint64_t bytes = 0;                  // extent in memory of multisampled and buffer surfaces
     bool tiled_y = false, integer = false, local = false;
     bool w_tiled = false;                // stencil before Gen12
-    bool tiled_x = false;                // colour buffers of gen6 for the screen
+    bool tiled_x = false;                // colour buffers of gen6 for the screen, and its textures with large texels
     void set_tiling(uint32_t tiling) { tiled_x = tiling == kTilesX, tiled_y = tiling == kTilesY; }
     bool mip_rows = false;               // Gen7: layers are apart as if each had mip levels
     bool native = false;                 // in the layout of a texture: width and height are those of level 0, layers count
@@ -438,6 +439,7 @@ struct TexLayout {
     bool mip_rows = false; // HwSurf::mip_rows
     uint8_t halign = 4, valign = 4;
     bool tiled = false;    // Y tiles, or
+    bool tiled_x = false;  // X tiles as well, or
     bool w_tiled = false;  // W tiles as well: the pitch counts two rows
     bool volume = false;   // 3D levels are not laid out like arrays (HwSurf::volume)
 };

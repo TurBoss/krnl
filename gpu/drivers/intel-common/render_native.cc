@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // The only copy of their texels (FbDev::pipe_tex_size, pipe_zs_size): drawn to, sampled and cleared where they are. Y tiles
-// except for 1D colour; depth comes first, its stencil follows as a surface of its own with all levels and layers.
+// except for 1D colour and the X tiles of large texels on Gfx6; depth comes first, its stencil follows as a surface of its
+// own with all levels and layers.
 // The CPU never addresses them. Writes travel in the batch, reads go through system memory, and buffers of clients are the
 // other side of a copy draw themselves (native_copy).
 
@@ -16,7 +17,7 @@ namespace {
 
 namespace P = gpu::pipe;
 
-constexpr uint32_t kTileBytes = 128, kTileRows = 32, kTileColumn = 16; // a tile is stored by columns of 16 bytes
+constexpr uint32_t kTileBytes = 128, kTileRows = 32, kTileColumn = 16; // a Y tile is stored by columns of 16 bytes
 constexpr uint32_t kTileW = 64;                                        // W tiles: bytes and rows
 constexpr uint32_t kReadSlots = 4, kSlotBytes = 512u << 10;            // the GPU fills some while the CPU empties others
 constexpr uint32_t kMaxBulk = 2u << 20;
@@ -25,6 +26,11 @@ uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
 bool is_color(const P::Texture& t) { return P::fmt_info(t.fmt).kind != P::kDepth; }
 uint32_t block(const P::Texture& t) { return P::fmt_info(t.fmt).compressed ? 4 : 1; }
+
+struct Tile {
+    uint32_t bytes, rows, column;
+};
+Tile tile_of(const TexLayout& y) { return y.tiled_x ? Tile{512, 8, 512} : Tile{kTileBytes, kTileRows, kTileColumn}; }
 
 // One aspect of a texture
 struct Plane {
@@ -52,17 +58,19 @@ uint32_t planes(const Device& d, const P::Texture& t, Plane p[2]) {
 void place(const Device& d, const P::Mem& m, const Plane& p, HwSurf& s) {
     s.addr = pool_gtt(d) + m.vram + p.start, s.bytes = p.y.bytes;
     s.pitch = p.y.pitch, s.qpitch = p.y.qpitch, s.mip_rows = p.y.mip_rows;
-    s.halign = p.y.halign, s.valign = p.y.valign, s.tiled_y = p.y.tiled, s.w_tiled = p.y.w_tiled, s.native = true;
+    s.halign = p.y.halign, s.valign = p.y.valign, s.w_tiled = p.y.w_tiled, s.native = true;
+    s.tiled_x = p.y.tiled_x, s.tiled_y = p.y.tiled && !p.y.tiled_x;
 }
 
 // One image of a plane for copies of its elements as unsigned integers, where x and y have to be added. Elements are blocks
 // for compressed formats, whose levels are parts of one large image as the hardware aligns those of other formats differently.
-HwSurf elements(const Device& d, const P::Texture& t, const Plane& p, uint32_t level, uint32_t slice, uint32_t& x, uint32_t& y) {
+// flat: without levels, layers and the layout of such
+HwSurf elements(const Device& d, const P::Texture& t, const Plane& p, uint32_t level, uint32_t slice, uint32_t& x, uint32_t& y, bool flat = false) {
     HwSurf s;
     place(d, t.mem, p, s);
     s.format = p.a.view, s.integer = true, x = y = 0;
     const uint32_t bw = block(t), w = (minify(t.width, level) + bw - 1) / bw, h = (minify(t.height, level) + bw - 1) / bw;
-    if (p.y.tiled && !p.y.w_tiled && !p.y.volume && bw == 1) {
+    if (!flat && p.y.tiled && !p.y.w_tiled && !p.y.volume && bw == 1) {
         s.width = t.width, s.height = t.height, s.lod = s.min_lod = level, s.layer = slice;
         return s;
     }
@@ -73,10 +81,19 @@ HwSurf elements(const Device& d, const P::Texture& t, const Plane& p, uint32_t l
         s.pitch = align(w * p.a.bytes, 64), s.width = w, s.height = h, s.bytes = s.pitch;
         return s;
     }
-    const uint32_t columns = p.y.w_tiled ? kTileW : kTileBytes / p.a.bytes, rows = p.y.w_tiled ? kTileW : kTileRows;
-    s.addr += uint64_t{at.y / rows * kTileRows} * s.pitch + uint64_t{at.x / columns} * (kTileBytes * kTileRows);
+    const Tile tile = tile_of(p.y);
+    const uint32_t columns = p.y.w_tiled ? kTileW : tile.bytes / p.a.bytes, rows = p.y.w_tiled ? kTileW : tile.rows;
+    s.addr += uint64_t{at.y / rows * tile.rows} * s.pitch + uint64_t{at.x / columns} * (kTileBytes * kTileRows);
     x = at.x % columns, y = at.y % rows;
     s.width = x + w, s.height = y + h, s.bytes = 0;
+    return s;
+}
+
+// The same as a surface with one level and one layer
+HwSurf slice_surface(const Device& d, const P::Texture& t, const Plane& p, uint32_t level, uint32_t slice) {
+    uint32_t x, y;
+    HwSurf s = elements(d, t, p, level, slice, x, y, true);
+    s.width -= x, s.height -= y, s.x_off = static_cast<uint16_t>(x), s.y_off = static_cast<uint16_t>(y);
     return s;
 }
 
@@ -91,8 +108,24 @@ bool region_draws(const Device& d, const P::Texture& t, uint32_t level, uint32_t
                   const HwSurf& linear, bool to_linear, gpu::Vec<CopyRect>& out) {
     Plane p[2];
     const uint32_t n = planes(d, t, p);
-    const bool split = n == 2 || (aspect && P::fmt_has_stencil(t.fmt));
-    if (!n || (split && n < 2)) return false;
+    const bool split = n == 2;
+    if (!n) return false;
+    if (aspect && !split && P::fmt_has_stencil(t.fmt)) { // some channels of the buffer with both
+        const bool stencil = aspect == abi::kPipeCopyStencil;
+        Aspect a;
+        CopyRect c;
+        uint32_t x, y;
+        HwSurf tex = elements(d, t, p[0], level, slice, x, y), lin = linear;
+        if (!fb::INTEL_NS::aspect(t.fmt, stencil ? ShadowKind::kStencil : ShadowKind::kDepth, a)) return false;
+        lin.integer = true, lin.width = r.w, lin.height = r.h, lin.format = a.view;
+        HwSurf& from = to_linear ? tex : lin;
+        if (stencil) from.swizzle[to_linear ? 0 : a.channel] = static_cast<uint8_t>(to_linear ? 4 + a.channel : 4);
+        else if (to_linear && a.view != fmt_uint_alias(4)) from.swizzle[3] = 0;
+        c.dst = to_linear ? lin : tex, c.src = from, c.w = r.w, c.h = r.h;
+        (to_linear ? c.sx : c.dx) = x + r.x, (to_linear ? c.sy : c.dy) = y + r.y;
+        if (!to_linear) c.mask = a.mask;
+        return out.push(c);
+    }
     for (uint32_t i = 0; i < n; ++i) {
         const bool stencil = p[i].kind == ShadowKind::kStencil;
         if (aspect && stencil != (aspect == abi::kPipeCopyStencil)) continue;
@@ -126,7 +159,7 @@ uint32_t copy_bytes(const P::Texture& t, uint32_t aspect) { // of an element
     return aspect && P::fmt_has_stencil(t.fmt) ? 4 : P::fmt_info(t.fmt).bytes;
 }
 
-// Small writes into tiles without a draw: the command streamer stores the 16 byte columns
+// Small writes into tiles without a draw: the command streamer stores the columns
 bool store_small(Device& d, const P::Texture& t, uint32_t level, uint32_t slice, const P::Rect& r, const uint8_t* data) {
     Plane p[2];
     const uint32_t n = planes(d, t, p), texel = P::fmt_info(t.fmt).bytes, row = r.w * texel;
@@ -144,22 +177,24 @@ bool store_small(Device& d, const P::Texture& t, uint32_t level, uint32_t slice,
                 if (!open_store(d, base + uint64_t{y0 + y} * p[i].y.pitch + first, row, data + size_t{y} * row, row, 1)) return false;
             continue;
         }
+        const Tile tile = tile_of(p[i].y);
         for (uint32_t y = 0, rows; y < r.h; y += rows) {
-            const uint32_t in_tile = (y0 + y) % kTileRows;
-            rows = kTileRows - in_tile < r.h - y ? kTileRows - in_tile : r.h - y;
-            const uint64_t tiles = base + uint64_t{(y0 + y) / kTileRows * kTileRows} * p[i].y.pitch;
+            const uint32_t in_tile = (y0 + y) % tile.rows;
+            rows = tile.rows - in_tile < r.h - y ? tile.rows - in_tile : r.h - y;
+            const uint64_t tiles = base + uint64_t{(y0 + y) / tile.rows * tile.rows} * p[i].y.pitch;
             for (uint32_t x = first, w; x < end; x += w) {
-                const uint32_t in_column = x % kTileColumn;
-                w = kTileColumn - in_column < end - x ? kTileColumn - in_column : end - x;
+                const uint32_t in_column = x % tile.column, fits = sizeof(part) / tile.rows;
+                w = tile.column - in_column < end - x ? tile.column - in_column : end - x;
+                w = w < fits ? w : fits;
                 for (uint32_t k = 0; k < rows; ++k) {
                     const uint8_t* from = data + size_t{y + k} * row;
                     if (bytes == texel) __builtin_memcpy(part + size_t{k} * w, from + (x - first), w);
                     else
                         for (uint32_t b = 0; b < w; ++b) part[size_t{k} * w + b] = from[(x - first + b) / bytes * texel + skip + (x - first + b) % bytes];
                 }
-                const uint64_t to = tiles + x / kTileBytes * (kTileBytes * kTileRows) +
-                                    x % kTileBytes / kTileColumn * (kTileColumn * kTileRows) + in_tile * kTileColumn + in_column;
-                if (!open_store(d, to, kTileColumn, part, w, rows)) return false;
+                const uint64_t to = tiles + x / tile.bytes * (kTileBytes * kTileRows) +
+                                    x % tile.bytes / tile.column * (tile.column * tile.rows) + in_tile * tile.column + in_column;
+                if (!open_store(d, to, tile.column, part, w, rows)) return false;
             }
         }
     }
@@ -264,9 +299,8 @@ bool native_surface(const Device& d, const P::Surface& s, ShadowKind kind, HwSur
     if (!plane_of(d, t, kind, p)) return false;
     const bool color = kind == ShadowKind::kColor;
     out = HwSurf{};
-    if (!p.y.tiled && s.layers == 1) {
-        uint32_t x, y;
-        out = elements(d, t, p, s.level, s.layer, x, y);
+    if (s.layers == 1 && (!p.y.tiled || (color && !hw_caps(d).level_targets && (s.level || p.y.volume)))) {
+        out = slice_surface(d, t, p, s.level, s.layer);
     } else {
         place(d, t.mem, p, out);
         out.width = t.width, out.height = t.height, out.lod = out.min_lod = s.level;
@@ -283,12 +317,9 @@ bool native_source(const Device& d, const P::Surface& s, HwSurf& out) {
     if (!out.volume) return true;
     const P::Texture t = native_texture(s);
     Plane p;
-    uint32_t x, y;
     if (block(t) != 1 || !plane_of(d, t, ShadowKind::kColor, p)) return false;
-    HwSurf e = elements(d, t, p, s.level, s.layer, x, y);
-    e.format = out.format, e.integer = out.integer, e.width -= x, e.height -= y;
-    e.x_off = static_cast<uint16_t>(x), e.y_off = static_cast<uint16_t>(y);
-    out = e;
+    HwSurf e = slice_surface(d, t, p, s.level, s.layer);
+    e.format = out.format, e.integer = out.integer, out = e;
     return true;
 }
 
