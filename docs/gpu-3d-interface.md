@@ -71,20 +71,11 @@ selection belongs to the program in use and goes back to the first function that
 changes. With `layout(index)` some indices may stay unused; `GL_ACTIVE_SUBROUTINES` is then the highest index plus one, so
 that every valid index is below it.
 
-libGL reports OpenGL 3.3 at most. These features of later versions are missing for every driver. The rest
-of each version is there as extensions, where the caps have what they need:
-
-| Version | Missing |
-|---|---|
-| 4.0 | ARB_gpu_shader_fp64 |
-| 4.1 | ARB_vertex_attrib_64bit, ARB_shader_precision on hardware |
-| 4.6 | ARB_gl_spirv, ARB_spirv_extensions |
-
 `kPipeFeat2ShaderPrecision` promises the error limits of ARB_shader_precision: 2.5 ulp for a division, 2 for an inverse
 square root, 3 for a square root, exponent and logarithm, 16 for a power. The software pipe has it: at most 1.5 ulp for
 the inverse square root and half an ulp for the others, measured against extended precision. No hardware driver has the
 bit. They build a power as `exp2(y * log2(x))` from single precision steps, where half an ulp of a product near 100 is
-already an error of 22 to 44 ulp in the result, and the manuals at hand give no limits for the functions of Intel and NVIDIA.
+already an error of 22 to 44 ulp in the result.
 
 `kPipeFeat2FineDerivatives` says that `kDdx` takes the difference within the pixel's own row of the 2x2 quad and `kDdy`
 within its own column. The coarse functions may return the same, so the three kinds of derivatives are one operation. The
@@ -105,8 +96,8 @@ An overflow of transform feedback is the difference between the primitives a str
 recording was on. libGL knows both numbers for plain draws. With geometry and tessellation shaders it has the driver count
 them (`kPrimsGenerated`, `kPrimsWritten`), with one query of each kind per stream for all GL queries together.
 
-The GLSL compiler knows `#version` up to 460, with the features of these versions that exist as extensions. `#version 400`
-and later stay errors in libGL as long as it reports 3.3.
+The GLSL compiler knows `#version` up to 460, with the features of these versions that exist as extensions. libGL accepts
+those up to the version it reports.
 
 It also takes `#version 300 es` and `310 es` up to `Options::max_es`. `Shader::es3` then holds the version, and the shader
 is based on the desktop version with the same features (3.30 or 4.30), so later stages need no distinction. The front end
@@ -131,8 +122,17 @@ tessellation and compute shaders are errors in contexts without these stages. In
 stencil images, the capture pass of polygons, the vertex of `glRasterPos`) pause the queries. Quads and polygons count as
 the triangles they are drawn with, which the extension leaves undefined.
 
-Doubles (ARB_gpu_shader_fp64) are the one large part of OpenGL 4.0 that is missing. The IR, its interpreter and the shared
-lowering have them. The compiler does not, so no driver reports `kPipeFeat2Doubles` yet, the software pipe neither.
+`kPipeFeat2Doubles` gives an application doubles: ARB_gpu_shader_fp64 and ARB_vertex_attrib_64bit in libGL, `shaderFloat64`
+in libvk. The software pipe and amd-gcn have it, and `kPipeFeat2DoubleFma` with it; intel-xe has the
+first only. A driver needs no format and no command for them:
+
+- Shaders read uniforms, blocks and storage buffers low word first. Uniforms and attributes are set that way on every CPU.
+  Doubles that an application on a big-endian CPU writes into a buffer itself have the other order; that is not handled yet.
+- Attributes are fetched as 32-bit integers of two or four words. A dvec3 or dvec4 needs a second fetch 16 bytes further;
+  libGL gives it an attribute of its own in the command, and an array of it the same buffer, stride and divisor.
+- Varyings are flat into fragment shaders. A dvec3 or dvec4 takes two locations there, but one as a vertex attribute in GL.
+
+In the IR:
 
 - A double is two 32-bit components of a register, low word first: `xy` is double 0, `zw` double 1. A dvec3 or dvec4 takes
   two registers. Plain moves, selects, loads, stores, constants, inputs and outputs carry the words, so there are no
@@ -148,14 +148,15 @@ lowering have them. The compiler does not, so no driver reports `kPipeFeat2Doubl
   `fma()` takes either. The server refuses modules with operations the driver does not report.
 
 `lower_doubles()` (`gpu/core/shader/doubles.cc`) is a pass for backends: it leaves the operations that the hardware has and
-replaces the others. With native addition and multiplication, division and roots are two Newton steps from a single
-precision start value on the mantissas alone. Without them everything is 32-bit code. That is large. These are the
-instructions of one operation on a register, thus on two doubles; a scalar backend needs about twice as many:
+replaces the others. With native addition and multiplication, division and roots are Newton steps from a single
+precision start value on the mantissas alone: one and a correction for the quotient, two for the others. Without them
+everything is 32-bit code. That is large. These are the instructions of one operation on a register, thus on two doubles; a
+scalar backend needs about twice as many:
 
 | Operation | Integers | Add, mul, mad, compare, convert native |
 |---|---|---|
 | add; mul; mad; fma | 118; 133; 252; 297 | native; native; native; 297 |
-| div; rcp | 140; 121, with a loop of 5 rounds | 47; 31 |
+| div; rcp | 140; 121, with a loop of 5 rounds | 45; 31 |
 | sqrt; rsq | 118; 237, with loops of 4 and 5 rounds | 28; 27 |
 | floor; ceil; trunc; round; fract | 34; 35; 21; 45; 158 | 14; 17; 14; 11; 20 |
 | min, max; sign | 23; 8 | 3; 8 |
@@ -167,9 +168,25 @@ instructions of one operation on a register, thus on two doubles; a scalar backe
 addition, 165 instead of 266 for a multiplication, 291 instead of 506 for `kDMad`, but 11 to 20 percent more are executed.
 The multiplications in it have factors of 14 bits.
 
+The Newton steps need start values from `kRcp`, `kRsq` and `kSqrt` with a relative error of at most 2^-14. The results stay
+within 1.7 ulp then. For the quotient: the error e of the start value is at most 2^-14 + 2^-24 with the rounding of the
+divisor to a float. One step leaves e^2 < 2^-27.9 in the reciprocal and as much in the first quotient. The correction
+q + (n - d q) v multiplies both: 2^-55.9, or 0.14 ulp, next to the rounding. With 2^-13 the quotient is
+3.5 ulp off, the reciprocal 3 and the roots 8. Each backend with native addition and multiplication has to check its functions
+against this.
+
+A backend states a smaller error as `start_error`. From 2^-22 on one step is enough for the others, too, and the results stay
+within 1.5 ulp. The start value has an error e below 2^-21.6 with the rounding of the operand:
+
+- Reciprocal, 30 instead of 31 instructions: v + v (r + r^2) with r = 1 - d v leaves e^3 < 2^-64.
+- Square root, 27 instead of 28: h, half the inverse root, keeps the error e. After a step the root has 1.5 e^2, and the
+  correction g + (n - g^2) h leaves the product of both, below 2^-64.
+- Inverse square root, 24 instead of 27: v + v r (1/2 + 3/8 r) with r = 1 - n v^2 leaves 5/16 r^3, 2.5 e^3 < 2^-63.
+
 Denormal 32-bit floats may be kept or flushed to zero, GLSL and SPIR-V allow both and the IR does not choose. Sandy Bridge,
 Haswell and DG1 as we set it up flush them, the software pipe keeps them. No pass may depend on either. piglit's
-`fs-underflow-fma-compare-zero` expects the flush and fails on the software pipe; that is no fault of it.
+`fs-underflow-fma-compare-zero` expects the flush and fails on the software pipe; that is no fault of it. So
+does `fs-underflow-pow-compare-zero` of GLSL 4.10, where the rounded result is the smallest denormal.
 
 Three IR operations are defined loosely, as GLSL and SPIR-V allow, so that backends need no extra instructions. `Fract`
 is x - floor(x) as computed and may give 1.0 for tiny negative x; ARB `FRC` is [0, 1) and arb.cc clamps it itself. `F2I`
@@ -202,6 +219,62 @@ Buffer objects exist twice, in the program and on the GPU. libGL keeps the range
 sends them with the next command that reads the buffer. Persistent maps (ARB_buffer_storage) are memory of the program.
 libGL compares it with the last state before each draw and sends what changed. Writes of the GPU are visible after a
 fence or glFinish.
+
+### Versions
+
+libGL reports the highest version whose features and limits the device has, up to 4.6. Both lists stand in
+`gpu/gl/gl_ext.cc`: `kParts` names the extensions that each specification lists as new, with the conditions of the
+extension table, and `kLimits` the least values of its tables of limits, which are read through
+`glGetIntegerv`. `GL_VERSION`, the numbers, the list of GLSL versions, the `#version` that compiles and the choice of a
+context all follow from it.
+
+intel-xe reaches 4.6. 4.5 is the version of Haswell (intel-gen6), whose driver has no pipeline statistics, and of the software
+pipe, which does not filter anisotropically. The others stay at 3.3 until they have all that 4.0 asks for, doubles among it.
+One limit of 3.2 counts from 4.0 on only: the G80 has fewer than 128 components of fragment inputs and
+everything else of 3.3.
+
+`glContextAttribs()` and GLUT ask for a version by the rules of GLX_ARB_create_context:
+
+| Asked for | Context |
+|---|---|
+| nothing, or up to 3.0 | the highest version, compatibility profile |
+| 3.1 | 3.1 |
+| 3.2 and later | the highest version in the profile asked for: no version since 3.2 removed a feature |
+| a version that does not exist or is above the highest | none |
+
+A context of 3.1 still compiles shaders of later versions, as far as the device has them.
+
+ARB_shader_precision belongs to 4.1, but the version does not wait for its bit. GLSL 4.60 replaced its limits with those of
+section 4.7.1, which are those of Vulkan for single precision:
+
+| Function | GLSL 4.60 | ARB_shader_precision | Software pipe | DG1, limits of its manual |
+|---|---|---|---|---|
+| a + b, a - b, a * b | correctly rounded | the same | the same | the same |
+| a / b, 1 / b | 2.5 ulp for b in [2^-126, 2^126] | 2.5 ulp | 0.5 ulp | `INV` 1 ulp, then a multiplication |
+| fma() | as a * b + c | - | 0.5 ulp | 0.5 ulp |
+| inversesqrt() | 2 ulp | 2 ulp | 1.5 ulp | 3 ulp |
+| sqrt() | as 1 / inversesqrt() | 3 ulp | 0.5 ulp | 1 ulp |
+| exp(), exp2() | 3 + 2 * abs(x) ulp | 3 ulp | 0.5 ulp | 3 ulp |
+| log(), log2() | 3 ulp, 2^-21 absolute in [0.5, 2] | 3 ulp | 0.5 ulp | 2^-21 relative (4 to 8 ulp), absolute in [0.5, 2] |
+| pow() | as exp2(y * log2(x)) | 16 ulp | 0.5 ulp | from the two |
+
+So the manual of DG1 promises less than the table for `inversesqrt` and for `log2` outside [0.5, 2]. That is a bound:
+a DG1 measured with `glsuite --precision` stays within the table (docs/intel-xe.md). The manuals at hand give no limits for the functions of NVIDIA.
+
+### SPIR-V modules in OpenGL
+
+`glSpecializeShader()` translates a module with the front end of libvk (`gpu/core/shader/spirv/`) into the IR. The option
+`opengl` selects the conventions of appendix C of OpenGL 4.6, which the module does not tell: the window origin below, the
+depth range, `VertexId` and `InstanceId`, atomic counters, no push constants and descriptor sets.
+
+`gpu/core/shader/glsl/spirv.cc` describes the result to the GLSL linker as a shader with symbols instead of a syntax tree.
+Their names come from locations, bindings and offsets ("uniform 4", "binding 2"), so stages match as in GLSL; after linking
+the names are empty, which section 7.3.1 allows. Packing, limits, program binaries, pipelines and queries have no second path.
+
+- Only what the entry point uses is active.
+- Not taken: separate images and samplers, one sampler used with and without a depth comparison, captured members in
+  arrays of structures, and several shaders of one stage with a module among them.
+- Blocks of two stages that differ at the same binding are two blocks, as optimizers remove members.
 
 ### Tessellation
 
@@ -588,11 +661,16 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
 - `gl_glsl_test` (not in the repository) draws the GL tests on the software pipe, on the fixed-function level with the T&L
   layer, and random GL 1.x scenes on both.
 - `fp64_test` (not in the repository) compares every operation on doubles, in the interpreter and after `lower_doubles()` for
-  different sets of native ones, with the host: bit for bit, only division and roots from Newton steps within 2.5 ulp.
+  different sets of native ones, with the host: bit for bit, only division and roots from Newton steps within 2.5 ulp,
+  also from start values with an error of 2^-14.
+- `f64_test` (not in the repository) runs SPIR-V modules with Float64 from glslang and glslc on the interpreter.
 - `glsuite` (`user/glsuite/gl4.cc`): pixels of the OpenGL 4 extensions that the driver has.
+- `glsuite --precision [batches]` (`user/glsuite/precision.cc`, also part of the whole `glsuite` with fewer values): the
+  functions of GLSL against the table in section 4.7.1 of GLSL 4.60, with the error closest to its limit; doubles against the CPU.
 - `glsuite --gl43 [part of a name]` (`user/glsuite/gl43.cc`, also part of the whole `glsuite`): storage buffers, compute
   shaders, images, atomic counters, stores of fragment and vertex shaders, clip control and texture reads. Tests that need
   something the context lacks are reported as skipped; `gl43_refusal` checks that it is refused.
+  `spirv_*` run modules from `user/glsuite/shaders`, which `user/vksuite/gen_shaders.sh glsuite opengl` puts into `shaders.h`.
   `wide_*` and `tall_stencil` copy depth and stencil that take more than one surface of 16384 texels on Intel GPUs.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.

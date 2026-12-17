@@ -264,6 +264,9 @@ GRUB passes the option on: `chainloader /BOOTX64.EFI efi=take`.
   shader compilers in all programs. Both are TLSF (`user/common/tlsf.h`) with a lock that takes no system call when it is free.
 - The heap of libusr grows and waits with `usr::heap_ring()`, the ring of the calling thread. libusr has a weak function for
   programs with one thread, libc replaces it. The build checks that in all programs with both libraries (`heap-ring.ok`).
+- Each growth maps a pool. One that has been without a block for 4096 allocations is unmapped (`Tlsf::take_idle()`), so a server does
+  not keep the memory of its largest request. Pools in regular use stay, such as the one of a buffer for each frame. A program that
+  allocates nothing any more keeps what it has. Host test: `tmp/tlsf-test/tlsf_test.cc`.
 - A fork child finds both heaps unlocked, also when another thread of the parent was in one.
 - A session (`usr::Session::run()`, `user/common/session.h`) is work that gives up as a whole when an allocation fails: all blocks that
   the thread allocated in it are freed, and `run()` returns false. The code in it needs no checks. No destructor runs, so it may own

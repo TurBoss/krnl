@@ -340,7 +340,7 @@ endif
 EXT2_TOOLS := $(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(EXT2_CXX_TOOLS)
 EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/hello_rivr.elf
 
-BENCH_NAMES := bench_ipc bench_timer bench_vm bench_smp bench_stress bench_fs
+BENCH_NAMES := bench_ipc bench_timer bench_vm bench_smp bench_stress bench_fs bench_disk
 BENCH_ELFS := $(BENCH_NAMES:%=$(USER_DIR)/%.elf)
 
 .PHONY: all run test test-gl-lists test-glgears clean bench
@@ -638,10 +638,15 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/scsi_lsi.o \
 	$(USER_DIR)/scsi_aic7xxx.o \
 	$(USER_DIR)/blk_usb_msc.o \
+	$(USER_DIR)/blk_usb_uas.o \
 	$(USB_CLIENT_OBJS) \
 	$(USER_DIR)/firewire_core.o \
 	$(USER_DIR)/firewire_ohci.o \
 	$(USER_DIR)/blk_sbp2.o
+
+$(USER_DIR)/blk_partitions.o: blk/blk-srv/partitions.cc blk/blk-srv/partitions.h $(BLK_DRV_H) user/common/vec.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
 $(USER_DIR)/blk_probe.o: blk/drivers/probe.cc $(BLK_DRV_H) user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
@@ -667,7 +672,11 @@ $(USER_DIR)/blk_pata.o: blk/drivers/pata/driver.cc $(BLK_DRV_H) user/common/ring
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_usb_msc.o: blk/drivers/usb-msc/driver.cc $(BLK_DRV_H) $(USB_HDRS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+$(USER_DIR)/blk_usb_msc.o: blk/drivers/usb-msc/driver.cc $(BLK_DRV_H) blk/drivers/usb-uas/uas.h blk/scsi/scsi.h $(USB_HDRS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -Iusb -c $< -o $@
+
+$(USER_DIR)/blk_usb_uas.o: blk/drivers/usb-uas/driver.cc $(BLK_DRV_H) blk/drivers/usb-uas/uas.h blk/scsi/scsi.h $(USB_HDRS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -Iusb -c $< -o $@
 
@@ -718,10 +727,10 @@ $(USER_DIR)/ahci-drv.elf: blk/drivers/ahci/main.cc blk/drivers/rawblk_main.h $(U
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/drivers/ahci/main.cc -o $(USER_DIR)/ahci-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ahci-drv.o $(USER_DIR)/blk_ahci.o $(USER_LIB)
 
-$(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc $(BLK_DRV_H) $(BLK_DRV_OBJS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc blk/blk-srv/partitions.h $(USER_DIR)/blk_partitions.o user/common/lru_cache.h $(BLK_DRV_H) $(BLK_DRV_OBJS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/blk-srv/main.cc -o $(USER_DIR)/blk-srv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(BLK_DRV_OBJS) $(USER_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(BLK_DRV_OBJS) $(USER_LIB)
 
 $(USER_DIR)/fs-srv.elf: fs/fs-srv/main.cc user/common/open_files.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -1265,12 +1274,12 @@ GPU_SHADER_OBJS := $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_shader_doubles.o 
 	$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_tess.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o $(USER_DIR)/gpu_sw_compute.o
 GPU_SRV_OBJS := $(USER_DIR)/gpu_srv_pipe.o $(USER_DIR)/gpu_srv_sw.o $(USER_DIR)/gpu_srv_draw2d.o $(USER_DIR)/gpu_srv_draw2d_fs.o
 
-$(USER_DIR)/gpu_shader_spirv.o: $(wildcard gpu/core/shader/spirv/*)
+$(USER_DIR)/gpu_shader_spirv.o $(USER_DIR)/gpu_glsl_spirv.o: $(wildcard gpu/core/shader/spirv/*)
 $(USER_DIR)/gpu_shader_%.o: gpu/core/shader/%.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-GLSL_SRCS := binary builtins eval join link lower opt parse pp util
+GLSL_SRCS := binary builtins decimal eval join link lower opt parse pp spirv util
 GLSL_OBJS := $(patsubst %,$(USER_DIR)/gpu_glsl_%.o,$(GLSL_SRCS))
 
 $(USER_DIR)/gpu_glsl_%.o: gpu/core/shader/glsl/%.cc gpu/core/shader/glsl/internal.h $(GPU_CORE_HDRS)
@@ -1312,7 +1321,7 @@ GPU_CORE_OBJS := \
 NVC_SRCS := bios init pll ddc disp
 NVC_OBJS := $(patsubst %,$(USER_DIR)/fb_nvc_%.o,$(NVC_SRCS))
 NVC_HDRS := gpu/drivers/nv-common/nv_mmio.h gpu/drivers/nv-common/gpu.h gpu/drivers/nv-common/bios.h \
-	gpu/drivers/nv-common/g80_state.h \
+	gpu/drivers/nv-common/g80_state.h gpu/drivers/nv-common/img_fmt.h \
 	gpu/drivers/nv-common/init.h gpu/drivers/nv-common/pll.h gpu/drivers/nv-common/ddc.h \
 	gpu/drivers/nv-common/disp.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) \
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h $(FB_DRV_H) $(ABI_HDRS)
@@ -1320,7 +1329,7 @@ NVC_HDRS := gpu/drivers/nv-common/nv_mmio.h gpu/drivers/nv-common/gpu.h gpu/driv
 NVF_SRCS := driver vm fifo gr accel pipe compute prog sm20
 NVF_CG_SRCS := isel ra emit
 NVF_OBJS := $(patsubst %,$(USER_DIR)/fb_nvf_%.o,$(NVF_SRCS)) $(patsubst %,$(USER_DIR)/fb_nvf_cg_%.o,$(NVF_CG_SRCS))
-NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/pipe_int.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h \
+NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/pipe_int.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h gpu/drivers/nv-fermi/layout.h \
 	$(NVC_HDRS) user/common/ring_client.h user/common/shm_map.h
 
 NVT_SRCS := driver vm fifo gr grctx accel accel3d pipe compute
@@ -1339,7 +1348,7 @@ GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/dri
 	include/abi/pci.h user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
 XE_SRCS := driver uncore mem disp_core dpll ddi gmbus modeset display engine blt tiles rcs render_state render_depth render_compute layout $(INTEL_RENDER)
-XE_EU_SRCS := gen encode flow msg swsb isel stage geom geom60 tess tess75 compute compute60 opt sched ra spill legalize cg
+XE_EU_SRCS := gen encode flow msg swsb isel fp64 stage geom geom60 tess tess75 compute compute60 opt sched ra spill legalize cg
 XE_OBJS := $(patsubst %,$(USER_DIR)/fb_xe_%.o,$(XE_SRCS)) $(patsubst %,$(USER_DIR)/fb_xe_eu_%.o,$(XE_EU_SRCS))
 XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-xe/gt.h $(INTEL_RENDER_HDRS) \
 	gpu/drivers/intel-xe/xe_genxml.h gpu/drivers/intel-xe/eu/cg.h gpu/core/util/sw_fmt.h gpu/drivers/intel-xe/regs.h gpu/drivers/intel-xe/mmio.h \
@@ -1577,7 +1586,7 @@ $(USER_DIR)/gl_glut.o: gpu/gl/gl_glut.cc include/GL/glut.h include/EGL/egl.h gpu
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_GL_LIB): $(USER_DIR)/gl_ctx.o $(USER_DIR)/gl_drm.o $(USER_DIR)/gl_fbo.o $(USER_DIR)/gl_glsl.o $(USER_DIR)/gl_variants.o $(USER_DIR)/gl_pixels.o $(USER_DIR)/gl_eval.o $(USER_DIR)/gl_select.o $(USER_DIR)/gl_compress.o $(USER_DIR)/gl_vao.o $(USER_DIR)/gl_ext.o $(USER_DIR)/gl_sampler.o $(USER_DIR)/gl_multisample.o $(USER_DIR)/gl_integer.o $(USER_DIR)/gl_xfb.o $(USER_DIR)/gl_ubo.o $(USER_DIR)/gl_storage.o $(USER_DIR)/gl_tess.o $(USER_DIR)/gl_subroutine.o $(USER_DIR)/gl_debug.o $(USER_DIR)/gl_robust.o $(USER_DIR)/gl_texbuf.o $(USER_DIR)/gl_core.o $(USER_DIR)/gl_sync.o $(USER_DIR)/gl_blend.o $(USER_DIR)/gl_arb.o $(USER_DIR)/gl_ifmt.o $(USER_DIR)/gl_sso.o $(USER_DIR)/gl_bind.o $(USER_DIR)/gl_dsa.o $(USER_DIR)/gl_viewport.o $(USER_DIR)/gl_resource.o $(USER_DIR)/gl_image.o $(USER_DIR)/gl_fixed.o $(USER_DIR)/gpu_bc.o $(USER_DIR)/gpu_pipe.o $(USER_DIR)/gl_glut.o $(USER_DIR)/gpu_sw_tnl.o $(GLSL_OBJS) $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gl_shader_interp.o $(USER_DIR)/gpu_shader_arb.o
+$(USER_GL_LIB): $(USER_DIR)/gl_ctx.o $(USER_DIR)/gl_drm.o $(USER_DIR)/gl_fbo.o $(USER_DIR)/gl_glsl.o $(USER_DIR)/gl_variants.o $(USER_DIR)/gl_pixels.o $(USER_DIR)/gl_eval.o $(USER_DIR)/gl_select.o $(USER_DIR)/gl_compress.o $(USER_DIR)/gl_vao.o $(USER_DIR)/gl_ext.o $(USER_DIR)/gl_sampler.o $(USER_DIR)/gl_multisample.o $(USER_DIR)/gl_integer.o $(USER_DIR)/gl_xfb.o $(USER_DIR)/gl_ubo.o $(USER_DIR)/gl_storage.o $(USER_DIR)/gl_tess.o $(USER_DIR)/gl_subroutine.o $(USER_DIR)/gl_debug.o $(USER_DIR)/gl_robust.o $(USER_DIR)/gl_texbuf.o $(USER_DIR)/gl_core.o $(USER_DIR)/gl_sync.o $(USER_DIR)/gl_blend.o $(USER_DIR)/gl_arb.o $(USER_DIR)/gl_ifmt.o $(USER_DIR)/gl_sso.o $(USER_DIR)/gl_bind.o $(USER_DIR)/gl_dsa.o $(USER_DIR)/gl_viewport.o $(USER_DIR)/gl_resource.o $(USER_DIR)/gl_image.o $(USER_DIR)/gl_fixed.o $(USER_DIR)/gpu_bc.o $(USER_DIR)/gpu_pipe.o $(USER_DIR)/gl_glut.o $(USER_DIR)/gpu_sw_tnl.o $(GLSL_OBJS) $(USER_DIR)/gpu_shader_spirv.o $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gl_shader_interp.o $(USER_DIR)/gpu_shader_arb.o
 	@mkdir -p $(dir $@)
 	rm -f $@ && $(AR) rcs $@ $^
 
@@ -1592,6 +1601,18 @@ $(USER_DIR)/sdl_render.o: user/libsdl/sdl_render.cc user/common/drm2d.h user/com
 $(USER_SDL_LIB): $(USER_DIR)/sdl.o $(USER_DIR)/sdl_render.o
 	@mkdir -p $(dir $@)
 	rm -f $@ && $(AR) rcs $@ $^
+
+# What programs outside this tree are built with (ports/): absolute paths, read as a part of their Makefile
+SDK_MK   := build/$(ARCH)/sdk.mk
+SDK_LIBS := $(USER_SDL_LIB) $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
+.PHONY: sdk
+sdk: $(SDK_LIBS)
+	@{ echo 'KRNL_CC := clang'; echo 'KRNL_CXX := $(CXX)'; echo 'KRNL_AR := $(AR)'; echo 'KRNL_LD := $(LD)'; \
+	echo 'KRNL_CFLAGS := --target=$(USER_TRIPLE) $(USER_AFLAGS) -ffreestanding -fno-pic -fno-pie -ftls-model=local-exec -ffunction-sections -fdata-sections -nostdinc $(foreach d,include/libc include include/SDL,-isystem $(CURDIR)/$(d)) -isystem $(shell clang -print-resource-dir)/include'; \
+	echo 'KRNL_LDFLAGS := -T $(CURDIR)/$(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib'; \
+	echo 'KRNL_LIBS := $(addprefix $(CURDIR)/,$(SDK_LIBS))'; \
+	echo 'KRNL_HEADERS := $$(shell find $(CURDIR)/include -name "*.h")'; } > $(SDK_MK).new
+	@cmp -s $(SDK_MK).new $(SDK_MK) && rm $(SDK_MK).new || mv $(SDK_MK).new $(SDK_MK)
 
 $(USER_DIR)/gldemo.elf: user/gldemo/main.cc include/usr/usr.h gpu/gl/gl.h $(USER_GL_LIB) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -1608,12 +1629,13 @@ $(USER_DIR)/gltest.elf: user/gltest/main.cc include/GL/gl.h $(USER_GL_LIB) $(LIB
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/gltest/main.cc -o $(USER_DIR)/gltest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gltest.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/glsuite.elf: user/glsuite/main.cc user/glsuite/gl4.cc user/glsuite/gl43.cc user/glsuite/gl4.h user/glsuite/gltest.h include/GL/gl.h $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/glsuite.elf: user/glsuite/main.cc user/glsuite/gl4.cc user/glsuite/gl43.cc user/glsuite/precision.cc user/glsuite/shaders.h user/glsuite/gl4.h user/glsuite/gltest.h include/GL/gl.h $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glsuite/main.cc -o $(USER_DIR)/glsuite.o
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glsuite/gl4.cc -o $(USER_DIR)/glsuite_gl4.o
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glsuite/gl43.cc -o $(USER_DIR)/glsuite_gl43.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glsuite.o $(USER_DIR)/glsuite_gl4.o $(USER_DIR)/glsuite_gl43.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glsuite/precision.cc -o $(USER_DIR)/glsuite_precision.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glsuite.o $(USER_DIR)/glsuite_gl4.o $(USER_DIR)/glsuite_gl43.o $(USER_DIR)/glsuite_precision.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
 
 # What drawing puts on the screen: OpenGL frames read back from /dev/fb0/data; deployed over NFS with 2dsuite and glbench
 all: $(USER_DIR)/fbsuite.elf $(USER_DIR)/2dsuite.elf $(USER_DIR)/glbench.elf
@@ -1623,12 +1645,13 @@ $(USER_DIR)/fbsuite.elf: user/fbsuite/main.cc user/common/fbshown.h include/GL/g
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/fbsuite/main.cc -o $(USER_DIR)/fbsuite.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fbsuite.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/glbench.elf: user/glbench/main.cc user/glbench/raster.cc user/glbench/glsl.cc user/glbench/bench.h include/GL/gl.h $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/glbench.elf: user/glbench/main.cc user/glbench/raster.cc user/glbench/read.cc user/glbench/glsl.cc user/glbench/bench.h include/GL/gl.h $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glbench/main.cc -o $(USER_DIR)/glbench.o
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glbench/raster.cc -o $(USER_DIR)/glbench_raster.o
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glbench/read.cc -o $(USER_DIR)/glbench_read.o
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glbench/glsl.cc -o $(USER_DIR)/glbench_glsl.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glbench.o $(USER_DIR)/glbench_raster.o $(USER_DIR)/glbench_glsl.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glbench.o $(USER_DIR)/glbench_raster.o $(USER_DIR)/glbench_read.o $(USER_DIR)/glbench_glsl.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/2dsuite.elf: user/2dsuite/main.cc user/common/fbshown.h user/common/drm2d.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) include/SDL/SDL.h $(USER_SDL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -1776,7 +1799,7 @@ test-gl-lists:
 	@mkdir -p build
 	$(CXX) -std=c++20 -O2 -Wall -Wextra -Werror -Igpu -Iinclude -Iuser -ffunction-sections -Wl,--gc-sections \
 		scripts/test_gl_lists.cc gpu/gl/gl_ctx.cc gpu/gl/gl_drm.cc gpu/gl/gl_fbo.cc gpu/gl/gl_glsl.cc gpu/gl/gl_variants.cc gpu/gl/gl_pixels.cc gpu/gl/gl_eval.cc gpu/gl/gl_select.cc gpu/gl/gl_compress.cc gpu/gl/gl_vao.cc gpu/gl/gl_ext.cc gpu/gl/gl_sampler.cc gpu/gl/gl_multisample.cc gpu/gl/gl_integer.cc gpu/gl/gl_xfb.cc gpu/gl/gl_ubo.cc gpu/gl/gl_storage.cc gpu/gl/gl_tess.cc gpu/gl/gl_subroutine.cc gpu/gl/gl_debug.cc gpu/gl/gl_robust.cc gpu/gl/gl_texbuf.cc gpu/gl/gl_core.cc gpu/gl/gl_sync.cc gpu/gl/gl_blend.cc gpu/gl/gl_arb.cc gpu/gl/gl_ifmt.cc gpu/gl/gl_sso.cc gpu/gl/gl_bind.cc gpu/gl/gl_dsa.cc gpu/gl/gl_viewport.cc gpu/gl/gl_resource.cc gpu/gl/gl_image.cc gpu/gl/gl_fixed.cc gpu/core/util/bc.cc gpu/core/util/sw_tnl.cc \
-		$(patsubst %,gpu/core/shader/glsl/%.cc,$(GLSL_SRCS)) gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/arb.cc \
+		$(patsubst %,gpu/core/shader/glsl/%.cc,$(GLSL_SRCS)) gpu/core/shader/spirv.cc gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/arb.cc \
 		-o build/test_gl_lists
 	@build/test_gl_lists
 

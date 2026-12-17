@@ -121,6 +121,11 @@ const FormatInfo& format_info(VkFormat f) {
         t[VK_FORMAT_R16G16B16A16_SSCALED] = mk(PipeFmt::kR16G16B16A16Sscaled, 8, kVtx);
         t[VK_FORMAT_R32G32B32_UINT] = mk(PipeFmt::kR32G32B32Uint, 12, kVtx);
         t[VK_FORMAT_R32G32B32_SINT] = mk(PipeFmt::kR32G32B32Sint, 12, kVtx);
+        // doubles as words for shaders with Float64; what is past 16 bytes is an attribute of its own
+        t[VK_FORMAT_R64_SFLOAT] = mk(PipeFmt::kR32G32Uint, 8, kVtx);
+        t[VK_FORMAT_R64G64_SFLOAT] = mk(PipeFmt::kR32G32B32A32Uint, 16, kVtx);
+        t[VK_FORMAT_R64G64B64_SFLOAT] = mk(PipeFmt::kR32G32B32A32Uint, 24, kVtx);
+        t[VK_FORMAT_R64G64B64A64_SFLOAT] = mk(PipeFmt::kR32G32B32A32Uint, 32, kVtx);
         t[VK_FORMAT_A8B8G8R8_USCALED_PACK32] = t[VK_FORMAT_R8G8B8A8_USCALED];
         __atomic_store_n(&init, 2u, __ATOMIC_RELEASE);
     }
@@ -148,6 +153,8 @@ VkFormatProperties format_props(const Conn& c, VkFormat f) {
     VkFormatProperties p{};
     const FormatInfo& fi = format_info(f);
     if (fi.pipe == abi::PipeFmt::kNone) return p;
+    const bool doubles = f >= VK_FORMAT_R64_SFLOAT && f <= VK_FORMAT_R64G64B64A64_SFLOAT;
+    if (doubles && !(c.pipe.features2 & abi::kPipeFeat2Doubles)) return p;
     const uint32_t feat = c.pipe.features;
     const bool hw = feat & abi::kPipeFeatHw;
     const bool fl = static_cast<uint32_t>(fi.pipe) >= static_cast<uint32_t>(abi::PipeFmt::kR16G16B16A16Float) &&

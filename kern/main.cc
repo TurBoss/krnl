@@ -826,7 +826,13 @@ void pci_stop_dma(PciDevice& d) {
 
 // A device may still run as its last driver or the firmware left it: DMA waits until the new driver has reset it and asks.
 // Displays keep showing a picture from memory.
-uint32_t pci_dma_bit(const PciDevice& d) { return d.cls == abi::kPciClassDisplay ? abi::kPciCmdBusMaster : 0u; }
+// USB controllers keep what they have: the firmware may serve its keyboard until the driver takes over.
+uint32_t pci_command_for_driver(const PciDevice& d, uint32_t cmd) {
+    const bool usb = d.cls == abi::kPciClassSerial && d.sub == 0x03u;
+    if (d.cls == abi::kPciClassDisplay) cmd |= abi::kPciCmdBusMaster;
+    else if (!d.dma_on && !usb) cmd &= ~uint32_t{abi::kPciCmdBusMaster};
+    return cmd | pci_decode_bits(d);
+}
 
 int32_t pci_start_dma(PciDevice& d) {
     d.dma_on = true;
@@ -4528,7 +4534,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 if (g_hal && g_hal->pci_read32 && g_hal->pci_write32) {
                     pci_enable_bridges(d);
                     const uint32_t cur = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu;
-                    const uint32_t en = cur | pci_dma_bit(d) | pci_decode_bits(d);
+                    const uint32_t en = pci_command_for_driver(d, cur);
                     g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, en);
                     d.cmd = static_cast<uint16_t>(
                         g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & 0xFFFFu);
@@ -6831,12 +6837,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 info.virtio     = d.virtio;
                 const bool is_pata = (d.cls == abi::kPciClassStorage && d.sub == 0x01u);
                 const bool is_uhci = (d.cls == abi::kPciClassSerial && d.sub == 0x03u && d.prog_if == 0x00u);
-                const uint32_t decode = pci_decode_bits(d);
                 if (g_hal->pci_read32 && g_hal->pci_write32) {
                     const uint32_t cs = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
-                    const uint32_t need = pci_dma_bit(d) | decode | (is_pata ? abi::kPciCmdIoSpace : 0u);
-                    const uint32_t next_cs = d.msi_enabled ? (((cs & 0xFFFFu) | need) | (1u << 10))
-                                                           : (((cs & 0xFFFFu) | need) & ~(1u << 10));
+                    const uint32_t next = pci_command_for_driver(d, cs & 0xFFFFu) | (is_pata ? abi::kPciCmdIoSpace : 0u);
+                    const uint32_t next_cs = d.msi_enabled ? next | (1u << 10) : next & ~(1u << 10);
                     if (next_cs != (cs & 0xFFFFu)) {
                         g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, next_cs);
                     }
@@ -6850,7 +6854,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 // SMBus hosts (PIIX4 PM function, AMD FCH) decode their ports from config space, not a BAR.
                 const bool owned_smbus = d.owner_pid != 0 && d.owner_pid == t->pid &&
                     ((d.cls == abi::kPciClassSerial && d.sub == 0x05u) || (d.cls == abi::kPciClassBridge && d.sub == 0x80u));
-                if ((decode & abi::kPciCmdIoSpace) != 0u || is_pata || d.cls == abi::kPciClassDisplay || owned_smbus) {
+                if ((pci_decode_bits(d) & abi::kPciCmdIoSpace) != 0u || is_pata || d.cls == abi::kPciClassDisplay || owned_smbus) {
                     g_hal->task_grant_io(&t->ctx);
                 }
                 // Register BARs first so large prefetchable apertures cannot starve them of device VA.
@@ -8236,28 +8240,42 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     return static_cast<int32_t>(new_id);
 }
 
+// Requests that the server has not taken yet fail.
+void end_service(size_t i) {
+    ServiceEndpoint& svc = g_services[i];
+    while (svc.head != svc.tail) {
+        const abi::IpcMsg& m = svc.at(svc.head);
+        wake_req_waiters(m.req_id, abi::kErrReset, kReqOwnerAny);
+        ++svc.head;
+    }
+    service_drained(i);
+    for (size_t k = g_lost_opens.size(); k-- > 0;)
+        if (g_lost_opens[k].svc_idx == i) g_lost_opens.erase(k);
+    svc.active = false;
+    svc.free_queue();
+    svc.late_notes.release();
+    if (svc.polls) forget_readiness(static_cast<uint32_t>(i));
+    wake_space_waiters(static_cast<uint32_t>(i));
+    svc.remote_cpu = 0;
+}
+
+int32_t handle_unserve(Task* t, const abi::Sqe& sqe) {
+    if (sqe.handle >= g_services.size() || !g_services[sqe.handle].active) return abi::kErrBadFd;
+    const ServiceEndpoint& svc = g_services[sqe.handle];
+    if (svc.remote_cpu != 0 || svc.owner_task_idx != process_of(t).slot) return abi::kErrPerm;
+    end_service(sqe.handle);
+    return abi::kErrOk;
+}
+
 void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
     bool served = remote_only;
     for (size_t i = 0; i < g_services.size(); ++i) {
-        ServiceEndpoint& svc = g_services[i];
+        const ServiceEndpoint& svc = g_services[i];
         if (!svc.active) continue;
         const bool match = remote_only ? (svc.remote_cpu != 0) : (svc.remote_cpu == 0 && svc.owner_task_idx == owner_idx);
         if (!match) continue;
         served = true;
-        while (svc.head != svc.tail) {
-            const abi::IpcMsg& m = svc.at(svc.head);
-            wake_req_waiters(m.req_id, abi::kErrReset, kReqOwnerAny);
-            ++svc.head;
-        }
-        service_drained(i);
-        for (size_t k = g_lost_opens.size(); k-- > 0;)
-            if (g_lost_opens[k].svc_idx == i) g_lost_opens.erase(k);
-        svc.active = false;
-        svc.free_queue();
-        svc.late_notes.release();
-        if (svc.polls) forget_readiness(static_cast<uint32_t>(i));
-        wake_space_waiters(static_cast<uint32_t>(i));
-        svc.remote_cpu = 0;
+        end_service(i);
     }
     // Wake any client blocked on an already-popped in-flight single or batch request to this server.
     const uint32_t match_owner = remote_only ? kReqOwnerCore1 : owner_idx;
@@ -10141,6 +10159,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_close(t, sqe);
         case abi::OpCode::kServe:
             return handle_serve(t, sqe);
+        case abi::OpCode::kUnserve:
+            return handle_unserve(t, sqe);
         case abi::OpCode::kIpcRecv: {
             int32_t res = handle_ipc_recv(t, sqe);
             if (res == abi::kErrAgain) {

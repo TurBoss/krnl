@@ -63,6 +63,7 @@ constexpr uint32_t kDrmCapCompositeHw= 1u << 14; // kComposite and kText execute
 constexpr uint32_t kDrmCapHwScanout  = 1u << 15; // Can switch the displayed BO instead of copying to a fixed framebuffer
 constexpr uint32_t kDrmCapShmBuffer  = 1u << 16; // kGemFlagShm with kGemFlagBuffer: buffers shared with the GPU, for all uses of one
 constexpr uint32_t kDrmCapTileScanout= 1u << 17; // Flips between buffers in the GPU's layout, which kGemFlagScanout ones do not have
+constexpr uint32_t kDrmCapBoScanout  = 1u << 18; // Answer to kGemCreate with kGemFlagScanout: the BO is the screen. Only one can be, others are private
 
 // Most the server maps of one client SHM object; offsets and sizes are checked against the object's own size.
 constexpr uint32_t kDrmShmWindowMax = 64u << 20;

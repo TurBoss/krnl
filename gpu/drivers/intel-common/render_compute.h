@@ -49,7 +49,7 @@ bool compute_payload(Batch& b, const ComputeSetup& s, const ComputeThreads& t, u
     uint32_t* q = nullptr;
     if (t.regs) out = b.alloc((t.regs * 32 + kCurbeAlign - 1) & ~(kCurbeAlign - 1), kCurbeAlign, &q);
     if (b.oom) return false;
-    push_data(b, p, s.stage.cb, {reinterpret_cast<const uint8_t*>(s.stage.driver), 0, sizeof(s.stage.driver)}, out, copied, copy);
+    push_data(b, p, s.stage, {reinterpret_cast<const uint8_t*>(s.stage.driver), 0, sizeof(s.stage.driver)}, out, copied, copy);
     if (s.indirect)
         for (uint32_t k = 0; k < p.push.size(); ++k)
             for (uint32_t c = 0; c < 3 && p.push[k].binding == eu::kDriverCb && !p.push[k].vec4; ++c)

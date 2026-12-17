@@ -4,8 +4,10 @@
 
 #include "core/shader/spirv/module.cc"
 #include "core/shader/spirv/inst.cc"
+#include "core/shader/spirv/double.cc"
 #include "core/shader/spirv/cfg.cc"
 #include "core/shader/spirv/glsl.cc"
 #include "core/shader/spirv/image.cc"
 #include "core/shader/spirv/tess.cc"
 #include "core/shader/spirv/compute.cc"
+#include "core/shader/spirv/opengl.cc"

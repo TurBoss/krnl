@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "core/shader/fmath.h"
 #include "core/shader/spirv/front.h"
 
 namespace gpu::shader::spv {
@@ -36,11 +37,21 @@ bool str_prefix(const In& in, uint32_t at, const char* s) {
     return true;
 }
 
-constexpr const char* kExtensions[] = {
-    "SPV_KHR_storage_buffer_storage_class", "SPV_GOOGLE_decorate_string", "SPV_GOOGLE_hlsl_functionality1",
-    "SPV_GOOGLE_user_type", "SPV_KHR_non_semantic_info", "SPV_KHR_terminate_invocation",
-    "SPV_EXT_shader_viewport_index_layer",
+enum : uint8_t { kExtVulkan = 1, kExtOpenGl = 2, kExtDrawParams = 4 }; // the last: OpenGL with SpirvOptions::draw_parameters
+struct ExtRow {
+    const char* name;
+    uint8_t env;
 };
+constexpr ExtRow kExtensions[] = {
+    {"SPV_KHR_storage_buffer_storage_class", kExtVulkan | kExtOpenGl}, {"SPV_GOOGLE_decorate_string", kExtVulkan | kExtOpenGl},
+    {"SPV_GOOGLE_hlsl_functionality1", kExtVulkan | kExtOpenGl}, {"SPV_GOOGLE_user_type", kExtVulkan | kExtOpenGl},
+    {"SPV_KHR_non_semantic_info", kExtVulkan | kExtOpenGl}, {"SPV_KHR_terminate_invocation", kExtVulkan | kExtOpenGl},
+    {"SPV_EXT_shader_viewport_index_layer", kExtVulkan}, {"SPV_KHR_shader_draw_parameters", kExtDrawParams},
+    {"SPV_KHR_subgroup_vote", kExtOpenGl}, {"SPV_KHR_shader_atomic_counter_ops", kExtOpenGl},
+};
+bool takes(const SpirvOptions& o, const ExtRow& e) {
+    return e.env & (o.opengl ? (o.draw_parameters ? kExtOpenGl | kExtDrawParams : kExtOpenGl) : kExtVulkan);
+}
 
 constexpr uint32_t kCaps[] = {
     CapMatrix, CapShader, CapClipDistance, CapCullDistance, CapImageCubeArray, CapSampled1D, CapImage1D,
@@ -48,7 +59,7 @@ constexpr uint32_t kCaps[] = {
     CapSampledImageArrayDynamicIndexing, CapStorageImageExtendedFormats, CapStorageImageReadWithoutFormat,
     CapStorageImageWriteWithoutFormat, CapInputAttachment, CapSampledBuffer, CapImageBuffer, CapGeometry, CapGeometryPointSize,
     CapTessellation, CapTessellationPointSize,
-    CapSampleRateShading, CapInterpolationFunction, CapMultiViewport, CapShaderViewportIndexLayerEXT,
+    CapSampleRateShading, CapInterpolationFunction, CapMultiViewport, CapShaderViewportIndexLayerEXT, CapFloat64,
 };
 
 void apply_deco(Deco& d, uint32_t kind, uint32_t v) {
@@ -68,12 +79,17 @@ void apply_deco(Deco& d, uint32_t kind, uint32_t v) {
     case DecSample: d.flags |= kDSample; break;
     case DecInvariant: d.flags |= kDInvariant; break;
     case DecLocation: d.location = v; break;
-    case DecComponent: d.component = v; break;
+    case DecComponent: d.component = v, d.flags |= kDComponent; break;
     case DecIndex: d.index = v; break;
-    case DecBinding: d.binding = v; break;
+    case DecBinding: d.binding = v, d.flags |= kDBinding; break;
     case DecDescriptorSet: d.set = v; break;
     case DecOffset: d.offset = v; break;
     case DecInputAttachmentIndex: d.input_index = v; break;
+    case DecNoContraction: d.flags |= kDNoContract; break;
+    case DecGLSLShared: case DecGLSLPacked: d.flags |= kDShared; break;
+    case DecXfbBuffer: d.xfb_buffer = v; break;
+    case DecXfbStride: d.xfb_stride = v; break;
+    case DecStream: d.stream = v; break;
     default: break;
     }
 }
@@ -90,6 +106,9 @@ void merge_deco(Deco& d, const Deco& g) {
     if (g.spec_id != kNo) d.spec_id = g.spec_id;
     if (g.index) d.index = g.index;
     if (g.input_index != kNo) d.input_index = g.input_index;
+    if (g.xfb_buffer != kNo) d.xfb_buffer = g.xfb_buffer;
+    if (g.xfb_stride != kNo) d.xfb_stride = g.xfb_stride;
+    if (g.stream) d.stream = g.stream;
     d.flags |= g.flags;
 }
 
@@ -197,17 +216,17 @@ bool Front::const_u32(uint32_t vid, uint32_t& v) {
     return true;
 }
 
-uint8_t Front::slot_comps(uint32_t tid, uint32_t slot) {
+// The scalar, vector or matrix a slot belongs to; slot becomes the register in the vector
+const Type* Front::slot_type(uint32_t tid, uint32_t& slot) {
     for (uint32_t guard = 0; guard <= kMaxTypeDepth; ++guard) {
         const Type* t = ty(tid);
-        if (!t) return 4;
+        if (!t) return nullptr;
         switch (t->kind) {
-        case kTBool: case kTInt: case kTFloat: return 1;
-        case kTVec: return t->comps;
-        case kTMat: return t->comps;
+        case kTBool: case kTInt: case kTFloat: case kTVec: return t;
+        case kTMat: slot %= t->slots / t->count; return t;
         case kTArr: {
             const Type* e = ty(t->elem);
-            if (!e || !e->slots || e->slots == kNo) return 4;
+            if (!e || !e->slots || e->slots == kNo) return nullptr;
             slot %= e->slots;
             tid = t->elem;
             break;
@@ -220,10 +239,18 @@ uint8_t Front::slot_comps(uint32_t tid, uint32_t slot) {
             tid = members_[t->first + k].type;
             break;
         }
-        default: return 4;
+        default: return nullptr;
         }
     }
-    return 4;
+    return nullptr;
+}
+
+// Words in use of a register
+uint8_t Front::slot_comps(uint32_t tid, uint32_t slot) {
+    const Type* t = slot_type(tid, slot);
+    if (!t) return 4;
+    if (!t->wide) return t->comps;
+    return t->comps >= 2 * slot + 2 ? 4 : 2;
 }
 
 bool Front::pass_a() {
@@ -236,11 +263,14 @@ bool Front::pass_a() {
             if (in.wc < 2) return fail("short instruction", in.op);
             bool known = false;
             for (uint32_t c : kCaps) known |= c == in[1];
+            if (opt_.opengl) known = gl_capability(in[1]);
+            write_any_ |= in[1] == CapStorageImageWriteWithoutFormat;
             if (!known) return fail("unsupported capability", in[1]);
             if (!opt_.cube_arrays && (in[1] == CapImageCubeArray || in[1] == CapSampledCubeArray))
                 return fail("cube map arrays not supported by the device", in[1]);
             if (!opt_.sample_shading && (in[1] == CapSampleRateShading || in[1] == CapInterpolationFunction))
                 return fail("sample shading not supported by the device", in[1]);
+            if (!opt_.float64 && in[1] == CapFloat64) return fail("doubles not supported by the device");
             if (!opt_.cull_distance && in[1] == CapCullDistance) return fail("cull distances not supported by the device");
             if ((!opt_.multi_viewport && in[1] == CapMultiViewport) || (!opt_.vertex_layer && in[1] == CapShaderViewportIndexLayerEXT))
                 return fail("viewport indices not supported by the device", in[1]);
@@ -248,7 +278,7 @@ bool Front::pass_a() {
         }
         case OpExtension: {
             bool known = false;
-            for (const char* e : kExtensions) known |= str_eq(in, 1, e);
+            for (const ExtRow& e : kExtensions) known |= takes(opt_, e) && str_eq(in, 1, e.name);
             if (!known) return fail("unsupported extension");
             break;
         }
@@ -278,13 +308,17 @@ bool Front::pass_a() {
         case OpExecutionModeId:
             if (in.wc < 3) return fail("short instruction", in.op);
             if (in[1] != entry_func_) break;
+            if (in[2] == ModeXfb && opt_.opengl) {
+                xfb_ = true;
+                break;
+            }
             if (tess_stage()) {
                 if (!tess_mode(in[2], in.wc >= 4 ? in[3] : 0, tess_)) return fail("unsupported execution mode", in[2]);
                 break;
             }
             switch (in[2]) {
-            case ModeOriginUpperLeft: upper_left_ = true; break;
-            case ModeOriginLowerLeft: upper_left_ = false; break;
+            case ModeOriginUpperLeft: upper_left_ = origin_ = true; break;
+            case ModeOriginLowerLeft: upper_left_ = false, origin_ = true; break;
             case ModePixelCenterInteger: pixel_int_ = true; break;
             case ModeEarlyFragmentTests: early_ = true; break;
             case ModeDepthReplacing: depth_repl_ = true; break;
@@ -309,6 +343,7 @@ bool Front::pass_a() {
             case ModeLocalSizeId:
                 if (in.wc < 6) return fail("short instruction", in.op);
                 for (uint32_t k = 0; k < 3; ++k) {
+                    sized_ = true;
                     if (in[2] == ModeLocalSize) local_size_[k] = in[3 + k];
                     else local_id_[k] = in[3 + k];
                 }
@@ -566,6 +601,18 @@ const Deco& Front::deco(uint32_t x) {
     return decos_[deco_index_[x]];
 }
 
+// The type inside of the arrays of tid
+uint32_t Front::leaf_id(uint32_t tid) {
+    for (uint32_t i = 0; i <= kMaxTypeDepth; ++i) {
+        const Type* t = ty(tid);
+        if (!t || (t->kind != kTArr && t->kind != kTRtArr)) return tid;
+        tid = t->elem;
+    }
+    return tid;
+}
+
+const Type* Front::leaf_type(uint32_t tid) { return ty(leaf_id(tid)); }
+
 bool Front::define_type(const In& in) {
     if (in.wc < 2) return fail("short instruction", in.op);
     Id& x = id(in[1]);
@@ -581,31 +628,33 @@ bool Front::define_type(const In& in) {
         t.kind = t.scalar = kTInt, t.sign = in[3] != 0, t.slots = 1;
         break;
     case OpTypeFloat:
-        if (in.wc < 3 || in[2] != 32) return fail("unsupported float width", in[2]);
-        t.kind = t.scalar = kTFloat, t.slots = 1;
+        if (in.wc < 3 || (in[2] != 32 && (in[2] != 64 || !opt_.float64))) return fail("unsupported float width", in[2]);
+        t.kind = t.scalar = kTFloat, t.slots = 1, t.wide = in[2] == 64;
         break;
     case OpTypeVector: {
         const Type* c = in.wc >= 4 ? ty(in[2]) : nullptr;
         if (!c || c->kind > kTFloat || c->kind < kTBool || in[3] < 2 || in[3] > 4) return fail("bad vector type");
-        t.kind = kTVec, t.scalar = c->kind, t.sign = c->sign, t.comps = static_cast<uint8_t>(in[3]), t.elem = in[2], t.slots = 1;
-        t.depth = 1;
+        t.kind = kTVec, t.scalar = c->kind, t.sign = c->sign, t.comps = static_cast<uint8_t>(in[3]), t.elem = in[2];
+        t.slots = c->wide && in[3] > 2 ? 2 : 1, t.wide = c->wide, t.depth = 1;
         break;
     }
     case OpTypeMatrix: {
         const Type* c = in.wc >= 4 ? ty(in[2]) : nullptr;
         if (!c || c->kind != kTVec || c->scalar != kTFloat || in[3] < 2 || in[3] > 4) return fail("bad matrix type");
-        t.kind = kTMat, t.scalar = kTFloat, t.comps = c->comps, t.count = in[3], t.elem = in[2], t.slots = in[3], t.depth = 2;
+        t.kind = kTMat, t.scalar = kTFloat, t.comps = c->comps, t.count = in[3], t.elem = in[2], t.slots = in[3] * c->slots, t.depth = 2;
+        t.wide = c->wide;
         break;
     }
     case OpTypeImage: {
         const Type* s = in.wc >= 9 ? ty(in[2]) : nullptr;
         if (!s || (s->kind != kTFloat && s->kind != kTInt && s->kind != kTVoid)) return fail("bad image type");
-        t.kind = kTImage, t.elem = in[2], t.dim = static_cast<uint8_t>(in[3] > 7 ? 7 : in[3]);
+        if (opt_.opengl && (s->kind == kTVoid || s->wide)) return fail("bad sampled type of an image");
+        t.kind = kTImage, t.elems = 1, t.elem = in[2], t.dim = static_cast<uint8_t>(in[3] > 7 ? 7 : in[3]);
         t.shadow = in[4] == 1, t.arrayed = in[5] != 0, t.ms = in[6] != 0, t.sampled = static_cast<uint8_t>(in[7] > 2 ? 2 : in[7]);
         t.scalar = s->kind, t.sign = s->sign, t.format = static_cast<uint8_t>(in[8] > 255 ? 255 : in[8]);
         break;
     }
-    case OpTypeSampler: t.kind = kTSampler; break;
+    case OpTypeSampler: t.kind = kTSampler, t.elems = 1; break;
     case OpTypeSampledImage: {
         const Type* i = in.wc >= 3 ? ty(in[2]) : nullptr;
         if (!i || i->kind != kTImage) return fail("bad sampled image type");
@@ -626,6 +675,7 @@ bool Front::define_type(const In& in) {
     case OpTypeRuntimeArray: {
         const Type* e = in.wc >= 3 ? ty(in[2]) : nullptr;
         if (!e) return false;
+        if (opt_.opengl && e->elems) return fail("runtime array of descriptors");
         t.kind = kTRtArr, t.elem = in[2], t.slots = kNo, t.elems = kNo, t.stride = d.array_stride;
         t.depth = static_cast<uint8_t>(e->depth + 1);
         break;
@@ -638,12 +688,13 @@ bool Front::define_type(const In& in) {
             const Type* e = ty(in[i]);
             if (!e || e->kind == kTVoid || e->kind == kTFunc) return fail("bad struct member");
             Member mb;
-            mb.type = in[i], mb.slot = slot;
-            slot = sat_add(slot, e->slots);
+            mb.type = in[i], mb.slot = slot, mb.elem = t.elems;
+            slot = sat_add(slot, e->slots), t.elems = sat_add(t.elems, e->elems);
             if (e->depth + 1 > t.depth) t.depth = static_cast<uint8_t>(e->depth + 1);
             members_.push(mb);
         }
-        t.slots = slot;
+        t.slots = t.count ? slot : 1; // of padding, so that the slots bound what a walk through the members visits
+        if (t.block || !opt_.opengl) t.elems = 1; // a block is one descriptor
         if (!mhead_.empty()) {
             for (uint32_t r = mhead_[in[1]]; r != kNo; r = mrecs_[r].next) {
                 const DecRec& rec = mrecs_[r];
@@ -687,24 +738,27 @@ bool Front::define_const(const In& in) {
     const Type* t = ty(in[1]);
     if (!t) return false;
     if (!t->slots || t->slots == kNo) return fail("constant of unsupported type", in.op);
-    const uint32_t tslots = t->slots, tkind = t->kind, tcomps = t->comps;
+    const uint32_t tslots = t->slots, tkind = t->kind, twide = t->wide, tcomps = t->comps;
     const uint32_t base = cpool_alloc(tslots);
     if (!ok()) return false;
     uint32_t* p = &cpool_[size_t{base} * 4];
-    auto spec_value = [&](uint32_t& v, bool is_bool) {
+    auto spec_value = [&](uint32_t* v, bool is_bool) {
+        const uint32_t words = twide ? 2 : 1;
         const uint32_t sid = deco(in[2]).spec_id;
         if (sid == kNo || !opt_.spec) return;
         for (uint32_t i = 0; i < opt_.spec_count; ++i) {
             const SpecEntry& e = opt_.spec[i];
             if (e.id != sid) continue;
-            if ((e.size != 4 && !(is_bool && e.size == 1)) || e.offset > opt_.spec_size || e.size > opt_.spec_size - e.offset || !opt_.spec_data) {
+            if ((e.size != 4 * words && !(is_bool && e.size == 1)) || e.offset > opt_.spec_size || e.size > opt_.spec_size - e.offset || !opt_.spec_data) {
                 fail("bad specialization entry", sid);
                 return;
             }
             const uint8_t* s = static_cast<const uint8_t*>(opt_.spec_data) + e.offset;
-            uint32_t u = 0;
-            for (uint32_t k = 0; k < e.size; ++k) u |= uint32_t{s[k]} << (8 * k);
-            v = is_bool ? (u ? ~0u : 0u) : u;
+            for (uint32_t w = 0; w < words; ++w) { // the low word first
+                uint32_t u = 0;
+                for (uint32_t k = 0; k < 4 && k < e.size; ++k) u |= uint32_t{s[4 * w + k]} << (8 * k);
+                v[w] = is_bool ? (u ? ~0u : 0u) : u;
+            }
             return;
         }
     };
@@ -712,12 +766,13 @@ bool Front::define_const(const In& in) {
     case OpConstantTrue: case OpConstantFalse: case OpSpecConstantTrue: case OpSpecConstantFalse:
         if (tkind != kTBool) return fail("bad boolean constant");
         p[0] = (in.op == OpConstantTrue || in.op == OpSpecConstantTrue) ? ~0u : 0u;
-        if (in.op >= OpSpecConstantTrue) spec_value(p[0], true);
+        if (in.op >= OpSpecConstantTrue) spec_value(p, true);
         break;
     case OpConstant: case OpSpecConstant:
-        if (in.wc < 4 || (tkind != kTInt && tkind != kTFloat)) return fail("bad scalar constant");
+        if (in.wc < 4u + twide || (tkind != kTInt && tkind != kTFloat)) return fail("bad scalar constant");
         p[0] = in[3];
-        if (in.op == OpSpecConstant) spec_value(p[0], false);
+        if (twide) p[1] = in[4];
+        if (in.op == OpSpecConstant) spec_value(p, false);
         break;
     case OpConstantComposite: case OpSpecConstantComposite: {
         const uint32_t n = in.wc - 3;
@@ -725,12 +780,12 @@ bool Front::define_const(const In& in) {
             uint32_t lane = 0;
             for (uint32_t i = 0; i < n; ++i) {
                 const Type* ct = val_type(in[3 + i]);
-                if (!ct || ids_[in[3 + i]].kind != kIdConst || (ct->kind != kTVec && ct->slots != 1)) return fail("bad vector constant");
+                if (!ct || ids_[in[3 + i]].kind != kIdConst || ct->kind > kTVec || ct->wide != twide) return fail("bad vector constant");
                 const uint32_t* c = cslot(in[3 + i], 0);
                 p = &cpool_[size_t{base} * 4];
-                for (uint32_t k = 0; k < ct->comps && lane < 4; ++k) p[lane++] = c[k];
+                for (uint32_t k = 0; k < uint32_t{ct->comps} << twide && lane < 4 * tslots; ++k) p[lane++] = c[k];
             }
-            if (lane != tcomps) return fail("vector constant size mismatch");
+            if (lane != tcomps << twide) return fail("vector constant size mismatch");
         } else {
             uint32_t slot = 0;
             uint32_t want = tkind == kTMat || tkind == kTArr ? t->count : tkind == kTStruct ? t->count : 0;
@@ -757,13 +812,19 @@ bool Front::define_const(const In& in) {
     return ok();
 }
 
+namespace {
+bool double_spec_op(uint32_t op) {
+    return op == OpCompositeExtract || op == OpCompositeInsert || op == OpVectorShuffle || op == OpSelect || op == OpFConvert;
+}
+} // namespace
+
 bool Front::spec_op(const In& in) {
     if (in.wc < 5) return fail("short instruction", in.op);
     Id& x = id(in[2]);
     if (!ok() || x.kind != kIdNone) return fail("duplicate id", in[2]);
     const Type* t = ty(in[1]);
     if (!t || !t->slots || t->slots == kNo) return fail("bad spec constant op type");
-    const uint32_t op = in[3], tslots = t->slots, n = t->kind == kTVec ? t->comps : 1;
+    const uint32_t op = in[3], tslots = t->slots, n = t->kind == kTVec ? t->comps : 1, w = 1u << t->wide;
     const uint32_t base = cpool_alloc(tslots);
     if (!ok()) return false;
     auto opnd = [&](uint32_t i) -> const uint32_t* {
@@ -774,7 +835,8 @@ bool Front::spec_op(const In& in) {
         }
         return cslot(in[4 + i], 0);
     };
-    uint32_t r[4] = {};
+    uint32_t r[8] = {};
+    if (t->kind <= kTVec && t->wide && !double_spec_op(op)) return fail("unsupported OpSpecConstantOp on doubles", op);
     switch (op) {
     case OpCompositeExtract: {
         const Type* ct = val_type(in[4]);
@@ -805,7 +867,7 @@ bool Front::spec_op(const In& in) {
             const uint32_t* c = cslot(in[4], slot + s);
             uint32_t l[4] = {c[0], c[1], c[2], c[3]};
             uint32_t* p = &cpool_[(size_t{base} + s) * 4];
-            if (comp_sel) p[0] = l[cc];
+            if (comp_sel) for (uint32_t k = 0; k < w; ++k) p[k] = cslot(in[4], slot)[cc * w + k];
             else for (uint32_t k = 0; k < 4; ++k) p[k] = l[k];
         }
         x.kind = kIdConst, x.type = in[1], x.a = base;
@@ -820,7 +882,7 @@ bool Front::spec_op(const In& in) {
         const uint32_t* cb = opnd(1);
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t k = in[6 + i];
-            r[i] = k == kNo ? 0 : k < na ? ca[k] : k - na < nb ? cb[k - na] : 0;
+            for (uint32_t j = 0; j < w; ++j) r[i * w + j] = k == kNo ? 0 : k < na ? ca[k * w + j] : k - na < nb ? cb[(k - na) * w + j] : 0;
         }
         break;
     }
@@ -828,10 +890,10 @@ bool Front::spec_op(const In& in) {
         if (in.wc < 7) return fail("bad spec insert");
         // object, composite, single level index into vectors only (common case)
         const Type* ct = val_type(in[5]);
-        if (!ct || ct->slots != 1 || in.wc != 7 || in[6] >= 4) return fail("unsupported spec insert");
+        if (!ct || ct->kind != kTVec || ct->slots != tslots || in.wc != 7 || in[6] >= ct->comps) return fail("unsupported spec insert");
         const uint32_t* c = opnd(1);
-        for (uint32_t i = 0; i < 4; ++i) r[i] = c[i];
-        r[in[6]] = opnd(0)[0];
+        for (uint32_t i = 0; i < 4 * tslots; ++i) r[i] = c[i];
+        for (uint32_t j = 0; j < w; ++j) r[in[6] * w + j] = opnd(0)[j];
         break;
     }
     case OpSelect: {
@@ -839,8 +901,8 @@ bool Front::spec_op(const In& in) {
         const uint32_t* a = opnd(1);
         const uint32_t* b = opnd(2);
         const Type* cty = val_type(in[4]);
-        if (!cty || tslots != 1) return fail("unsupported spec select");
-        for (uint32_t i = 0; i < n; ++i) r[i] = (cty->kind == kTVec ? c[i] : c[0]) ? a[i] : b[i];
+        if (!cty || t->kind > kTVec) return fail("unsupported spec select");
+        for (uint32_t i = 0; i < n * w; ++i) r[i] = (cty->kind == kTVec ? c[i / w] : c[0]) ? a[i] : b[i];
         break;
     }
     default: {
@@ -849,7 +911,17 @@ bool Front::spec_op(const In& in) {
                            op == OpNot || op == OpLogicalNot || op == OpQuantizeToF16;
         const uint32_t* b = unary ? a : opnd(1);
         const Type* at = val_type(in[4]);
-        if (!ok() || !at || at->slots != 1) return fail("bad spec constant operand");
+        if (!ok() || !at || (at->slots != 1 && !at->wide)) return fail("bad spec constant operand");
+        if (at->wide || w == 2) { // conversions between the two sizes, else one of them is a copy
+            if (op != OpFConvert || at->comps != n) return fail("unsupported OpSpecConstantOp on doubles", op);
+            for (uint32_t i = 0; i < n; ++i) {
+                const double x = at->wide ? fmath::from_dbits(uint64_t{a[2 * i + 1]} << 32 | a[2 * i]) : static_cast<double>(u2f(a[i]));
+                const uint64_t d = fmath::dbits(x);
+                if (w == 2) r[2 * i] = static_cast<uint32_t>(d), r[2 * i + 1] = static_cast<uint32_t>(d >> 32);
+                else r[i] = f2u(static_cast<float>(x));
+            }
+            break;
+        }
         for (uint32_t i = 0; i < n; ++i) {
             const uint32_t u = a[at->kind == kTVec ? i : 0], v = b[at->kind == kTVec ? i : 0];
             const int32_t s = static_cast<int32_t>(u), sv = static_cast<int32_t>(v);
@@ -900,8 +972,20 @@ bool Front::spec_op(const In& in) {
     }
     if (!ok()) return false;
     uint32_t* p = &cpool_[size_t{base} * 4];
-    for (uint32_t i = 0; i < 4; ++i) p[i] = r[i];
+    for (uint32_t i = 0; i < 4 * tslots && i < 8; ++i) p[i] = r[i];
     x.kind = kIdConst, x.type = in[1], x.a = base;
+    return true;
+}
+
+// Inputs and outputs the entry point does not list are those of another one in the module
+bool Front::mark_interface() {
+    const In e = fetch(entry_);
+    uint32_t words;
+    if (!str_ok(e, 3, words)) return fail("bad entry point");
+    for (uint32_t i = 3 + words; i < e.wc; ++i) {
+        if (e[i] >= bound_) return fail("id out of bounds", e[i]);
+        ids_[e[i]].listed = 1;
+    }
     return true;
 }
 
@@ -915,8 +999,13 @@ bool Front::define_var(const In& in, bool local) {
     const Type* t = ty(vtype);
     if (!t) return false;
     if (local != (sc == ScFunction)) return fail("bad variable storage class", sc);
+    if (((sc == ScInput || sc == ScOutput) && !x.listed) || (sc == ScWorkgroup && m_.stage != Stage::kCompute)) {
+        x.kind = kIdIgnore;
+        return true;
+    }
     Var v;
     v.id = in[2], v.sc = sc, v.type = vtype;
+    if (opt_.opengl && !gl_var(v, *t)) return false;
     const uint32_t init = in.wc >= 5 ? in[4] : kNo;
     switch (sc) {
     case ScInput: {
@@ -959,9 +1048,13 @@ bool Front::define_var(const In& in, bool local) {
         v.backing = kBUbo;
         break;
     case ScPushConstant: v.backing = kBPush; break;
-    case ScUniformConstant: v.backing = kBRes; break;
+    case ScAtomicCounter:
+        if (!opt_.opengl) return fail("unsupported storage class", sc);
+        break; // gl_var()
+    case ScUniformConstant:
+        if (!opt_.opengl) v.backing = kBRes;
+        break;
     case ScWorkgroup: {
-        if (m_.stage != Stage::kCompute) return fail("workgroup variable outside a compute shader");
         const uint32_t size = mem_size(vtype);
         if (size == kNo || size > (1u << 16) - shared_) return fail("too much shared memory");
         v.backing = kBShared, v.base = shared_;
@@ -980,7 +1073,11 @@ bool Front::define_var(const In& in, bool local) {
     ptrs_.push(p);
     if (vars_.failed() || ptrs_.failed()) return fail("out of memory");
     x.kind = kIdPtr, x.type = in[1], x.a = static_cast<uint32_t>(ptrs_.size() - 1);
-    if (init != kNo) {
+    if (init != kNo && v.backing == kBUni) {
+        const Type* it = val_type(init);
+        if (!it || ids_[init].kind != kIdConst || it->slots != t->slots || ids_[init].type != vtype) return fail("bad uniform initializer");
+        vars_.back().init = init;
+    } else if (init != kNo) {
         if (v.backing != kBReg && v.backing != kBOut && v.backing != kBControl) return fail("unsupported variable initializer");
         Vec<Inst>* saved = out_;
         if (!local) out_ = &pro_;
@@ -994,20 +1091,32 @@ bool Front::define_var(const In& in, bool local) {
     return ok();
 }
 
+// The registers of a scalar or vector, a column of a matrix: one location each
+bool Front::words_io(const Type& t, uint32_t slot, uint32_t& loc, uint32_t builtin, uint8_t at, uint16_t flags) {
+    if (t.wide && builtin != kNo) return fail("built-in of doubles", builtin);
+    for (uint32_t k = 0, left = uint32_t{t.comps} << t.wide; left; ++k) {
+        const uint8_t n = static_cast<uint8_t>(left > 4 ? 4 : left);
+        if (!leaves_.push({slot + k, loc, builtin, 0, at, n, t.scalar, t.sign, t.wide, flags})) return fail("out of memory");
+        if (loc != kNo && !attribs_) ++loc;
+        else if (loc != kNo) loc |= kAttribHalf; // the third and fourth double of an attribute have no location of their own
+        left -= n;
+    }
+    if (loc != kNo && attribs_) loc = (loc & ~kAttribHalf) + 1;
+    return true;
+}
+
 bool Front::collect_io(uint32_t type, const Deco& d, uint32_t& loc, uint32_t slot, uint16_t flags, uint32_t builtin, uint32_t depth) {
     const Type* t = ty(type);
     if (!t || depth > kMaxTypeDepth) return fail("bad interface type");
     switch (t->kind) {
     case kTBool: case kTInt: case kTFloat: case kTVec: {
-        IoLeaf l{slot, loc, builtin, 0, static_cast<uint8_t>(depth == 0 ? d.component : 0), t->comps, t->scalar, t->sign, flags};
-        if (l.comp + l.n > 4) return fail("bad Component decoration");
-        if (loc != kNo) ++loc;
-        return leaves_.push(l) || fail("out of memory");
+        const uint32_t words = uint32_t{t->comps} << t->wide, at = d.component;
+        if (at > 3 || at + words > 4 * t->slots || (t->wide && at & 1)) return fail("bad Component decoration");
+        return words_io(*t, slot, loc, builtin, static_cast<uint8_t>(at), flags);
     }
     case kTMat:
         for (uint32_t c = 0; c < t->count; ++c) {
-            if (!leaves_.push({slot + c, loc, builtin, 0, 0, t->comps, kTFloat, 0, flags})) return fail("out of memory");
-            if (loc != kNo) ++loc;
+            if (!words_io(*t, slot + c * (t->slots / t->count), loc, builtin, 0, flags)) return false;
         }
         return true;
     case kTArr: {
@@ -1043,7 +1152,10 @@ bool Front::map_input(Var& v) {
     const Deco d = deco(v.id);
     uint32_t loc = d.location;
     const uint32_t nv = v.vslots ? t->count : 1;
-    if (!collect_io(v.vslots ? t->elem : v.type, d, loc, 0, d.flags, d.builtin, 0)) return false;
+    attribs_ = opt_.opengl && m_.stage == Stage::kVertex;
+    const bool got = collect_io(v.vslots ? t->elem : v.type, d, loc, 0, d.flags, d.builtin, 0);
+    attribs_ = false;
+    if (!got) return false;
     const uint32_t base = srcs_alloc(t->slots);
     if (!ok()) return false;
     const bool fs = m_.stage == Stage::kFragment;
@@ -1080,7 +1192,16 @@ bool Front::map_input(Var& v) {
             default: return fail("unsupported input built-in", l.builtin);
             }
         } else if (l.builtin != kNo) {
+            if (opt_.opengl && !fs && l.builtin >= BiBaseVertex && l.builtin <= BiDrawIndex && opt_.draw_parameters) {
+                srcs_[base + l.slot] = gl_draw_param(l.builtin);
+                continue;
+            }
+            if (opt_.opengl && (l.builtin == BiVertexIndex || l.builtin == BiInstanceIndex)) return fail("built-in of Vulkan", l.builtin);
             switch (l.builtin) {
+            case BiClipDistance:
+                if (!fs || !opt_.opengl || l.belem >= 8) return fail("unsupported input built-in", l.builtin);
+                sem = Sem::kClipDist, index = l.belem / 4, l.comp = static_cast<uint8_t>(l.belem % 4);
+                break;
             case BiVertexIndex: case BiVertexId: if (fs) return fail("bad input built-in", l.builtin); sem = Sem::kVertexId; break;
             case BiInstanceIndex: case BiInstanceId: if (fs) return fail("bad input built-in", l.builtin); sem = Sem::kInstanceId; break;
             case BiFragCoord: if (!fs) return fail("bad input built-in", l.builtin); sem = Sem::kFragCoord; break;
@@ -1108,14 +1229,14 @@ bool Front::map_input(Var& v) {
             default: return fail("unsupported input built-in", l.builtin);
             }
         } else {
-            if (l.loc == kNo || l.loc >= 64) return fail("input without valid Location");
+            if (l.loc == kNo || (l.loc & ~(opt_.opengl ? kAttribHalf : 0u)) >= 64) return fail("input without valid Location");
             if (l.flags & kDPatch && m_.stage == Stage::kTessEval) sem = Sem::kPatch;
             else if (l.flags & kDPatch || (l.flags & kDSample && !opt_.sample_shading)) return fail("unsupported input interpolation");
             index = l.loc;
         }
         Interp ip = Interp::kSmooth;
         if (m_.stage == Stage::kCompute || sem == Sem::kPrimitiveId || sem == Sem::kLayer || sem == Sem::kHelper || (sem >= Sem::kSampleId && sem < Sem::kPatch)) ip = Interp::kFlat;
-        else if (l.flags & kDFlat || (fs && l.scalar != kTFloat && l.builtin == kNo)) ip = Interp::kFlat;
+        else if (l.flags & kDFlat || (fs && (l.scalar != kTFloat || l.wide) && l.builtin == kNo)) ip = Interp::kFlat;
         else if (l.flags & kDNoPersp) ip = Interp::kNoPerspective;
         const uint8_t mask = static_cast<uint8_t>(mask_n(l.n) << l.comp);
         const uint32_t r = m_.input(sem, static_cast<uint8_t>(index), ip, mask);
@@ -1126,10 +1247,20 @@ bool Front::map_input(Var& v) {
         const uint8_t c = l.comp;
         const uint8_t sw = swz(c, static_cast<uint8_t>(c + 1 > 3 ? 3 : c + 1), static_cast<uint8_t>(c + 2 > 3 ? 3 : c + 2), 3);
         for (uint32_t k = 0; k < nv; ++k) srcs_[base + k * v.vslots + l.slot] = gsrc(k, r, sw);
+        // The IR has pixel centres at half-integers, and sample positions along the axes of kFragCoord
+        const bool center = sem == Sem::kFragCoord && pixel_int_, flip = sem == Sem::kSamplePos && upper_left_;
+        if (opt_.opengl && (center || flip)) {
+            Vec<Inst>* saved = out_;
+            out_ = &pro_;
+            Src& s = srcs_[base + l.slot];
+            if (flip) s = op2(Op::kMul, 2, s, imm4f(1.0f, -1.0f, 0.0f, 0.0f));
+            s = center ? op2(Op::kAdd, 4, s, imm4f(-0.5f, -0.5f, 0.0f, 0.0f)) : op2(Op::kAdd, 2, s, imm4f(0.0f, 1.0f, 0.0f, 0.0f));
+            out_ = saved;
+        }
         if (refl_) {
             IoBinding b;
             b.location = l.builtin == kNo ? l.loc : kNo, b.builtin = l.builtin, b.component = l.comp, b.comps = l.n;
-            b.type = l.scalar == kTFloat ? BaseType::kFloat : l.scalar == kTBool ? BaseType::kBool : l.sign ? BaseType::kInt : BaseType::kUint;
+            b.type = l.wide ? BaseType::kDouble : l.scalar == kTFloat ? BaseType::kFloat : l.scalar == kTBool ? BaseType::kBool : l.sign ? BaseType::kInt : BaseType::kUint;
             b.reg = r;
             refl_->inputs.push(b);
         }
@@ -1181,6 +1312,7 @@ bool Front::map_outputs() {
                 }
             } else {
                 if (l.loc == kNo || l.loc >= 64) return fail("output without valid Location");
+                if (fs && l.wide) return fail("fragment shader output of doubles");
                 if (fs && d.index && (!opt_.dual_source || d.index > 1 || l.loc)) return fail("dual source blending unsupported");
                 sem = !fs ? Sem::kGeneric : d.index ? Sem::kColor1 : Sem::kColor, index = l.loc;
             }
@@ -1194,7 +1326,7 @@ bool Front::map_outputs() {
             if (refl_) {
                 IoBinding b;
                 b.location = l.builtin == kNo ? l.loc : kNo, b.builtin = l.builtin, b.component = static_cast<uint8_t>(comp), b.comps = static_cast<uint8_t>(n);
-                b.type = l.scalar == kTFloat ? BaseType::kFloat : l.scalar == kTBool ? BaseType::kBool : l.sign ? BaseType::kInt : BaseType::kUint;
+                b.type = l.wide ? BaseType::kDouble : l.scalar == kTFloat ? BaseType::kFloat : l.scalar == kTBool ? BaseType::kBool : l.sign ? BaseType::kInt : BaseType::kUint;
                 b.reg = r;
                 refl_->outputs.push(b);
             }
@@ -1211,8 +1343,7 @@ uint32_t buf_size(Front& f, uint32_t tid, uint32_t mstride, bool row_major, uint
     const Type* t = f.ty(tid);
     if (!t || depth > kMaxTypeDepth) return 0;
     switch (t->kind) {
-    case kTBool: case kTInt: case kTFloat: return 4;
-    case kTVec: return 4u * t->comps;
+    case kTBool: case kTInt: case kTFloat: case kTVec: return comp_bytes(t) * t->comps;
     case kTMat: return mstride * (row_major ? t->comps : t->count);
     case kTArr: {
         const uint64_t s = uint64_t{t->stride} * t->count;
@@ -1235,6 +1366,7 @@ uint32_t buf_size(Front& f, uint32_t tid, uint32_t mstride, bool row_major, uint
 } // namespace
 
 bool Front::assign_bindings() {
+    if (opt_.opengl && !gl_number()) return false;
     // Uniform buffers: rank used (set, binding, element) keys.
     Vec<uint32_t> idx;
     for (uint32_t i = 0; i < cbufs_.size(); ++i) idx.push(i);
@@ -1257,12 +1389,13 @@ bool Front::assign_bindings() {
         const Deco& d = deco(vars_[c.var].id);
         int b = static_cast<int>(rank + 1);
         if (opt_.resolver && opt_.resolver->ubo) b = opt_.resolver->ubo(opt_.resolver->ctx, d.set, d.binding, c.elem);
+        if (opt_.opengl) b = static_cast<int>(cbuf_at_[c.var] + c.elem);
         if (b < 1 || b > 15) return fail("uniform buffer binding out of range", static_cast<uint32_t>(b));
         final_buf[idx[i]] = static_cast<uint16_t>(b);
     }
     // Storage buffer range sizes for OpArrayLength: lowest binding no buffer uses.
     uint16_t sizes = 0;
-    if (nsizes_) {
+    if (nsizes_ && !opt_.opengl) {
         for (uint16_t b = 1; b <= 15 && !sizes; ++b) {
             bool used = false;
             for (uint16_t f : final_buf) used |= f == b;
@@ -1304,6 +1437,7 @@ bool Front::assign_bindings() {
         int unit = static_cast<int>(i);
         tb.unit = static_cast<uint8_t>(i);
         if (opt_.resolver && opt_.resolver->texture) unit = opt_.resolver->texture(opt_.resolver->ctx, tb);
+        if (opt_.opengl) unit = static_cast<int>(gl_unit(u.ivar, u.ielem));
         if (unit < 0 || unit > 31) return fail("texture unit out of range", static_cast<uint32_t>(unit));
         for (uint32_t k = 0; k < i; ++k)
             if (final_unit[idx[k]] == unit) return fail("duplicate texture unit", static_cast<uint32_t>(unit));
@@ -1312,10 +1446,16 @@ bool Front::assign_bindings() {
         m_.sampler(tb.unit, tb.target, tb.ret);
         if (refl_) refl_->textures.push(tb);
     }
+    if (opt_.opengl) {
+        unit_at_ = static_cast<Vec<uint8_t>&&>(final_unit);
+        if (!gl_sizes()) return false;
+        final_unit = static_cast<Vec<uint8_t>&&>(unit_at_);
+    }
     // Patch placeholders in the code.
     for (Inst& in : m_.code) {
         if (op_info(in.op).cls == OpClass::kTex) {
             if (in.unit >= final_unit.size()) return fail("internal: bad unit");
+            if (opt_.opengl) in.target = unit_info_[in.unit].target; // queries before the first comparison
             in.unit = final_unit[in.unit];
         }
         for (Src& s : in.src)
@@ -1331,7 +1471,7 @@ bool Front::assign_bindings() {
         const Var& v = vars_[c.var];
         const Type* t = ty(v.type);
         if (!t) return false;
-        const uint32_t st = t->kind == kTArr ? t->elem : v.type;
+        const uint32_t st = leaf_id(v.type);
         const uint32_t size = buf_size(*this, st, 0, false, 0);
         const Type* bt = ty(st);
         if (!bt) return false;
@@ -1396,8 +1536,8 @@ bool Front::run() {
     for (uint32_t& d : deco_index_) d = kNo;
     upper_left_ = opt_.stage != Stage::kFragment;
     tess_ = opt_.tess;
-    if (!pass_a() || (tess_stage() && !tess_modes()) || !finish_decorations() || !pass_b()) return false;
-    if (opt_.stage == Stage::kFragment && !upper_left_) return fail("fragment shader without OriginUpperLeft");
+    if (!pass_a() || (tess_stage() && !tess_modes()) || !finish_decorations() || !mark_interface() || !pass_b()) return false;
+    if (opt_.opengl ? !gl_interface() : opt_.stage == Stage::kFragment && !upper_left_) return opt_.opengl ? false : fail("fragment shader without OriginUpperLeft");
     if (opt_.stage == Stage::kCompute && !compute_modes()) return false;
     if (opt_.stage == Stage::kGeometry && gs_modes_ != 7) return fail("geometry shader without primitive types or vertex count");
     work_max_ = uint64_t{n_} * 64 + (1u << 20);
@@ -1421,6 +1561,7 @@ bool Front::run() {
     if (!map_outputs() || !assemble() || !assign_bindings()) return false;
     const char* e = nullptr;
     if (!gpu::shader::compact_temps(m_, &tcls_, &e)) return fail(e ? e : "temp compaction failed");
+    if (opt_.opengl) return true; // the linker gives the inputs and outputs their numbers, and validates
     if (!validate(m_, &e)) return fail(e ? e : "IR validation failed");
     if (refl_) {
         refl_->stage = m_.stage;
@@ -1436,6 +1577,12 @@ bool Front::run() {
 } // namespace gpu::shader::spv
 
 namespace gpu::shader {
+
+const char* spirv_extension(const SpirvOptions& opt, uint32_t n) {
+    for (const spv::ExtRow& e : spv::kExtensions)
+        if (spv::takes(opt, e) && !n--) return e.name;
+    return nullptr;
+}
 
 bool spirv_to_ir(const uint32_t* words, size_t count, const SpirvOptions& opt, Module& out, SpirvReflection* refl,
                  SpirvError* err) {

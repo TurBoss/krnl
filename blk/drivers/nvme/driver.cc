@@ -2,7 +2,9 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/klog.h"
 #include "drivers/blk_drv.h"
+#include "usr/usr.h"
 
 namespace blk {
 namespace {
@@ -41,19 +43,34 @@ constexpr uint32_t kPrpEntriesPerSlot = 16u;
 constexpr uint32_t kPrpSlotStride = kPrpEntriesPerSlot * sizeof(uint64_t);
 static_assert(kQDepth * kPrpSlotStride <= 4096u, "Per-slot PRP lists must fit in one 4 KiB page");
 
+constexpr uintptr_t kRegCap = 0x00, kRegIntmc = 0x10, kRegCc = 0x14, kRegCsts = 0x1C, kRegAqa = 0x24, kRegAsq = 0x28, kRegAcq = 0x30;
+constexpr uint32_t kCcEnable = 1u, kCstsReady = 1u, kCstsFatal = 2u;
+constexpr uint32_t kCcShutdown = 1u << 14, kCstsShutdown = 3u << 2, kCstsShutdownDone = 2u << 2;
+
+// Submission and completion queue of the same number; every command in flight is known by its identifier.
+struct NvmeQueue {
+    uintptr_t sq_va = 0, cq_va = 0;
+    uint64_t  sq_pa = 0, cq_pa = 0;
+    uint16_t  tail = 0, head = 0, phase = 1;
+    uint16_t  pending = 0;         // commands without their completion
+    uint16_t  next_cid = 0;
+    bool      failed = false;      // one of the commands since the last wait ended with an error
+    uint32_t  cids[kQDepth] = {};  // by submission slot: kCidUsed | identifier while in flight
+};
+constexpr uint32_t kCidUsed = 0x10000u;
+
 struct NvmeDev {
     BlkDev base;
     uintptr_t mmio = 0;
+    uint32_t  bdf = 0;
     uint32_t  dstrd_bytes = 4;
-    uintptr_t asq_va = 0, acq_va = 0, iosq_va = 0, iocq_va = 0, data_va = 0, prp_va = 0;
-    uint64_t  asq_pa = 0, acq_pa = 0, iosq_pa = 0, iocq_pa = 0, data_pa = 0, prp_pa = 0;
-    uint16_t  asq_tail = 0, acq_head = 0, acq_phase = 1;
-    uint16_t  iosq_tail = 0, iocq_head = 0, iocq_phase = 1;
-    uint16_t  next_cid = 1;
-    bool      irq_wait_broken = false;
+    uint32_t  ready_ms = 500; // the controller's own limit for becoming ready or stopping
+    bool      running = false;
+    NvmeQueue admin, io;
+    DmaMem    mem;
+    uintptr_t data_va = 0, prp_va = 0;
+    uint64_t  data_pa = 0, prp_pa = 0;
 };
-
-NvmeDev g_nvme{};
 
 inline uint32_t nv_r32(uintptr_t mmio, uintptr_t off) {
     return abi::le32_to_cpu(*reinterpret_cast<const volatile uint32_t*>(mmio + off));
@@ -74,283 +91,227 @@ inline void nv_w64(uintptr_t mmio, uintptr_t off, uint64_t v) {
     nv_w32(mmio, off + 4, static_cast<uint32_t>(v >> 32));
 }
 
-bool nvme_alloc_dma(abi::IoRing& ring, uintptr_t va, uint64_t* pa_out) {
-    uint64_t pa = 0;
-    abi::Sqe sq = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, 4096, 0, 120);
-    sq.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, sq) != 0 || pa == 0) return false;
-    auto* p = reinterpret_cast<volatile uint8_t*>(va);
-    for (size_t i = 0; i < 4096; ++i) p[i] = 0;
-    *pa_out = pa;
-    return true;
+// Writes a command into the next slot and returns the slot; the caller keeps at most kMaxBatch in flight.
+uint16_t nvme_post(NvmeQueue& q, NvmeSqe cmd) {
+    const uint16_t slot = q.tail;
+    const uint16_t cid = q.next_cid++;
+    cmd.cdw0 |= static_cast<uint32_t>(cid) << 16;
+    q.cids[slot] = kCidUsed | cid;
+    ++q.pending;
+    q.tail = static_cast<uint16_t>((q.tail + 1u) % kQDepth);
+
+    auto* dst = reinterpret_cast<volatile NvmeSqe*>(q.sq_va) + slot;
+    dst->cdw0  = abi::cpu_to_le32(cmd.cdw0);
+    dst->nsid  = abi::cpu_to_le32(cmd.nsid);
+    dst->rsvd2 = 0;
+    dst->rsvd3 = 0;
+    dst->mptr  = 0;
+    dst->prp1  = abi::cpu_to_le64(cmd.prp1);
+    dst->prp2  = abi::cpu_to_le64(cmd.prp2);
+    dst->cdw10 = abi::cpu_to_le32(cmd.cdw10);
+    dst->cdw11 = abi::cpu_to_le32(cmd.cdw11);
+    dst->cdw12 = abi::cpu_to_le32(cmd.cdw12);
+    dst->cdw13 = 0;
+    dst->cdw14 = 0;
+    dst->cdw15 = 0;
+    return slot;
 }
 
-bool nvme_admin_cmd(NvmeDev* d, abi::IoRing& ring, const NvmeSqe& cmd) {
-    auto* asq = reinterpret_cast<volatile NvmeSqe*>(d->asq_va);
-    auto* acq = reinterpret_cast<volatile NvmeCqe*>(d->acq_va);
-    const uint16_t slot = d->asq_tail;
-    const auto* src = reinterpret_cast<const uint32_t*>(&cmd);
-    auto* dst = reinterpret_cast<volatile uint32_t*>(&asq[slot]);
-    for (size_t i = 0; i < 16; ++i) dst[i] = abi::cpu_to_le32(src[i]);
-    d->asq_tail = static_cast<uint16_t>((d->asq_tail + 1u) % kQDepth);
+inline uintptr_t nvme_doorbell(const NvmeDev* d, const NvmeQueue& q, bool completion) {
+    return 0x1000u + (2u * (&q == &d->io) + completion) * d->dstrd_bytes;
+}
+
+// Takes the new completions; one that fits no command in flight is dropped. Returns whether all commands have ended.
+bool nvme_reap(NvmeDev* d, abi::IoRing& ring, NvmeQueue& q) {
+    bool moved = false;
+    for (;;) {
+        auto* cqe = reinterpret_cast<volatile NvmeCqe*>(q.cq_va) + q.head;
+        const uint16_t st = abi::le16_to_cpu(cqe->status);
+        if ((st & 1u) != q.phase) break;
+        blk_mb(); // the rest of the entry is valid once the phase is
+        const uint16_t cid = abi::le16_to_cpu(cqe->cid);
+        uint32_t slot = 0;
+        while (slot < kQDepth && q.cids[slot] != (kCidUsed | cid)) ++slot;
+        if (slot < kQDepth) {
+            q.cids[slot] = 0;
+            --q.pending;
+            if (((st >> 1) & 0x7FFu) != 0) q.failed = true;
+        } else {
+            usr::KlogLine(ring).s("nvme: dropped the completion of unknown command ").u(cid);
+        }
+        q.head = static_cast<uint16_t>((q.head + 1u) % kQDepth);
+        if (q.head == 0) q.phase ^= 1u;
+        moved = true;
+    }
+    if (moved) nv_w32(d->mmio, nvme_doorbell(d, q, true), q.head);
+    return q.pending == 0;
+}
+
+// Submits what was posted and waits for all of it; false after an error or the time limit (then q.pending is not 0).
+bool nvme_execute(NvmeDev* d, abi::IoRing& ring, NvmeQueue& q, uint32_t ms) {
+    q.failed = false;
     blk_mb();
-    nv_w32(d->mmio, 0x1000u, d->asq_tail); // Admin SQ Tail Doorbell
-
-    for (uint32_t spin = 0; spin < 2000000u; ++spin) {
-        blk_mb();
-        const uint16_t st = abi::le16_to_cpu(acq[d->acq_head].status);
-        if ((st & 1u) == d->acq_phase) {
-            d->acq_head = static_cast<uint16_t>((d->acq_head + 1u) % kQDepth);
-            if (d->acq_head == 0) d->acq_phase ^= 1u;
-            nv_w32(d->mmio, 0x1000u + d->dstrd_bytes, d->acq_head); // Admin CQ Head Doorbell
-            return ((st >> 1) & 0x7FFu) == 0;
-        }
-        if ((spin & 0x3FFFu) == 0x3FFFu) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 121));
-        }
-    }
-    return false;
+    nv_w32(d->mmio, nvme_doorbell(d, q, false), q.tail);
+    return wait_done(ring, &q == &d->io ? &d->base.irq : nullptr, ms, [&] { return nvme_reap(d, ring, q); }) && !q.failed;
 }
 
-bool nvme_fill_sqe(NvmeDev* d, uint16_t slot, bool is_write, uint64_t sector, uint64_t phys_buf, uint32_t byte_len) {
-    if (byte_len == 0 || byte_len > kMaxDmaBytes) return false;
-    const uint32_t page_off = static_cast<uint32_t>(phys_buf & 0xFFFu);
-    const uint64_t first_page = phys_buf & ~0xFFFULL;
-    const uint32_t num_pages = (page_off + byte_len + 4095u) >> 12;
-    if (num_pages == 0 || (num_pages > 2u && (num_pages - 1u) > kPrpEntriesPerSlot)) {
-        return false;
+bool nvme_wait_ready(NvmeDev* d, abi::IoRing& ring, bool ready) {
+    uint32_t csts = 0;
+    wait_done(ring, nullptr, d->ready_ms, [&] {
+        csts = nv_r32(d->mmio, kRegCsts);
+        return ((csts & kCstsReady) != 0) == ready || (ready && (csts & kCstsFatal) != 0);
+    });
+    return csts != ~0u && ((csts & kCstsReady) != 0) == ready;
+}
+
+void nvme_clear_queue(NvmeQueue& q) {
+    for (size_t i = 0; i < 4096u; i += 4u) {
+        *reinterpret_cast<volatile uint32_t*>(q.sq_va + i) = 0;
+        *reinterpret_cast<volatile uint32_t*>(q.cq_va + i) = 0;
     }
+    q.tail = q.head = q.pending = 0;
+    q.phase = 1;
+    for (uint32_t& c : q.cids) c = 0;
+}
 
-    uint64_t prp2 = 0;
-    if (num_pages == 2u) {
-        prp2 = first_page + 4096ULL;
-    } else if (num_pages > 2u) {
-        const uintptr_t slice_off = static_cast<uintptr_t>(slot) * kPrpSlotStride;
-        auto* prp_list = reinterpret_cast<volatile uint64_t*>(d->prp_va + slice_off);
-        for (uint32_t p = 0; p < num_pages - 1u; ++p) {
-            const uint64_t page_pa = first_page + static_cast<uint64_t>(p + 1u) * 4096ULL;
-            prp_list[p] = abi::cpu_to_le64(page_pa);
-        }
-        prp2 = d->prp_pa + static_cast<uint64_t>(slice_off);
+// Resets the controller, which ends all commands and their DMA.
+bool nvme_stop(NvmeDev* d, abi::IoRing& ring) {
+    d->running = false;
+    const uint32_t cc = nv_r32(d->mmio, kRegCc);
+    if ((cc & kCcEnable) != 0) {
+        (void)nvme_wait_ready(d, ring, true); // it must not be disabled while it starts
+        nv_w32(d->mmio, kRegCc, cc & ~(kCcEnable | kCcShutdown));
     }
+    return nvme_wait_ready(d, ring, false);
+}
 
-    const uint32_t nsecs = (byte_len + 511u) >> 9;
-    const uint16_t cid = d->next_cid++;
-    NvmeSqe sqe{};
-    sqe.cdw0  = (is_write ? 0x01u : 0x02u) | (static_cast<uint32_t>(cid) << 16);
-    sqe.nsid  = 1u;
-    sqe.prp1  = phys_buf;
-    sqe.prp2  = prp2;
-    sqe.cdw10 = static_cast<uint32_t>(sector & 0xFFFFFFFFu);
-    sqe.cdw11 = static_cast<uint32_t>(sector >> 32);
-    sqe.cdw12 = nsecs - 1u;
+void nvme_release(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<NvmeDev*>(self);
+    if (d->running) { // normal shutdown, before the power may go
+        nv_w32(d->mmio, kRegCc, nv_r32(d->mmio, kRegCc) | kCcShutdown);
+        (void)wait_done(ring, nullptr, 5000u, [&] { return (nv_r32(d->mmio, kRegCsts) & kCstsShutdown) == kCstsShutdownDone; });
+    }
+    if (nvme_stop(d, ring)) d->mem.free(ring);
+    usr::destroy(d);
+}
 
-    auto* iosq = reinterpret_cast<volatile NvmeSqe*>(d->iosq_va);
-    // Write SQE in little-endian dwords (prp1 at dwords 6..7, prp2 at dwords 8..9).
-    auto* dst = reinterpret_cast<volatile uint32_t*>(&iosq[slot]);
-    dst[0]  = abi::cpu_to_le32(sqe.cdw0);
-    dst[1]  = abi::cpu_to_le32(sqe.nsid);
-    dst[2]  = 0; dst[3] = 0; dst[4] = 0; dst[5] = 0;
-    dst[6]  = abi::cpu_to_le32(static_cast<uint32_t>(sqe.prp1 & 0xFFFFFFFFu));
-    dst[7]  = abi::cpu_to_le32(static_cast<uint32_t>(sqe.prp1 >> 32));
-    dst[8]  = abi::cpu_to_le32(static_cast<uint32_t>(sqe.prp2 & 0xFFFFFFFFu));
-    dst[9]  = abi::cpu_to_le32(static_cast<uint32_t>(sqe.prp2 >> 32));
-    dst[10] = abi::cpu_to_le32(sqe.cdw10);
-    dst[11] = abi::cpu_to_le32(sqe.cdw11);
-    dst[12] = abi::cpu_to_le32(sqe.cdw12);
-    dst[13] = 0; dst[14] = 0; dst[15] = 0;
+// Sets the controller up with empty queues.
+bool nvme_start(NvmeDev* d, abi::IoRing& ring) {
+    if (!nvme_stop(d, ring)) return false;
+    usr::pci_dma_on(ring, d->bdf);
+
+    nvme_clear_queue(d->admin);
+    nvme_clear_queue(d->io);
+    blk_mb();
+    nv_w32(d->mmio, kRegAqa, ((kQDepth - 1u) << 16) | (kQDepth - 1u));
+    nv_w64(d->mmio, kRegAsq, d->admin.sq_pa);
+    nv_w64(d->mmio, kRegAcq, d->admin.cq_pa);
+    nv_w32(d->mmio, kRegCc, (4u << 20) | (6u << 16) | kCcEnable); // entries of 16 and 64 bytes
+    if (!nvme_wait_ready(d, ring, true)) return false;
+
+    NvmeSqe cq{};
+    cq.cdw0  = 0x05u; // create completion queue 1, contiguous and with interrupts
+    cq.prp1  = d->io.cq_pa;
+    cq.cdw10 = ((kQDepth - 1u) << 16) | 1u;
+    cq.cdw11 = 3u;
+    (void)nvme_post(d->admin, cq);
+    if (!nvme_execute(d, ring, d->admin, kIoTimeoutMs)) return false;
+    NvmeSqe sq{};
+    sq.cdw0  = 0x01u; // create submission queue 1 for completion queue 1
+    sq.prp1  = d->io.sq_pa;
+    sq.cdw10 = ((kQDepth - 1u) << 16) | 1u;
+    sq.cdw11 = (1u << 16) | 1u;
+    (void)nvme_post(d->admin, sq);
+    if (!nvme_execute(d, ring, d->admin, kIoTimeoutMs)) return false;
+
+    nv_w32(d->mmio, kRegIntmc, 1u);
+    d->running = true;
     return true;
 }
 
-bool nvme_wait_cqe(NvmeDev* d, abi::IoRing& ring, uint16_t* status_out) {
-    auto* iocq = reinterpret_cast<volatile NvmeCqe*>(d->iocq_va);
-
-    // Fast path: brief 64-iteration poll before blocking on IRQ.
-    for (uint32_t spin = 0; spin < 64u; ++spin) {
-        blk_mb();
-        const uint16_t st = abi::le16_to_cpu(iocq[d->iocq_head].status);
-        if ((st & 1u) == d->iocq_phase) {
-            *status_out = st;
-            return true;
-        }
-    }
-
-    if (d->base.irq_id != 0 && !d->irq_wait_broken) {
-        // Bounded IRQ-driven wait: up to 200 waits of 20 ms (~4 s total).
-        bool irq_err = false;
-        for (uint32_t tries = 0; tries < 200u; ++tries) {
-            const int32_t r = usr::ring_call(
-                ring, usr::make_sqe(abi::OpCode::kIrqWait, d->base.irq_id, 0, 0, 20u, 124));
-            if (r > 0) {
-                ++d->base.irq_wakeups;
-            }
-            blk_mb();
-            const uint16_t st = abi::le16_to_cpu(iocq[d->iocq_head].status);
-            if ((st & 1u) == d->iocq_phase) {
-                if (r == 0) {
-                    d->irq_wait_broken = true;
-                }
-                *status_out = st;
-                return true;
-            }
-            if (r < 0) {
-                irq_err = true;
-                break;
-            }
-        }
-        if (!irq_err) return false;
-    }
-
-    // Fallback bounded polling when no IRQ is claimed or kIrqWait is unavailable.
-    for (uint32_t spin = 0; spin < 2000000u; ++spin) {
-        blk_mb();
-        const uint16_t st = abi::le16_to_cpu(iocq[d->iocq_head].status);
-        if ((st & 1u) == d->iocq_phase) {
-            *status_out = st;
-            return true;
-        }
-        if ((spin & 0xFFu) == 0xFFu) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 122));
-        }
-    }
+// Runs the posted reads and writes. After the time limit only a reset makes sure that the device leaves the buffers alone.
+bool nvme_execute_io(NvmeDev* d, abi::IoRing& ring) {
+    if (nvme_execute(d, ring, d->io, kIoTimeoutMs)) return true;
+    if (d->io.pending == 0) return false;
+    usr::KlogLine(ring).s("nvme: no answer to ").u(d->io.pending).s(" commands, resetting the controller");
+    if (!nvme_start(d, ring)) usr::KlogLine(ring).s("nvme: the controller does not come back, the disk is off");
     return false;
+}
+
+// Posts one read or write over the pages at pa[]; all but the first are page aligned.
+void nvme_post_io(NvmeDev* d, bool is_write, uint64_t sector, const uint64_t* pa, size_t pages, uint32_t bytes) {
+    NvmeSqe sqe{};
+    sqe.cdw0 = is_write ? 0x01u : 0x02u;
+    sqe.nsid = 1u;
+    sqe.prp1 = pa[0];
+    if (pages == 2u) {
+        sqe.prp2 = pa[1];
+    } else if (pages > 2u) {
+        const uint32_t list = d->io.tail * kPrpSlotStride;
+        auto* prp = reinterpret_cast<volatile uint64_t*>(d->prp_va + list);
+        for (size_t p = 1; p < pages; ++p) prp[p - 1u] = abi::cpu_to_le64(pa[p]);
+        sqe.prp2 = d->prp_pa + list;
+    }
+    sqe.cdw10 = static_cast<uint32_t>(sector);
+    sqe.cdw11 = static_cast<uint32_t>(sector >> 32);
+    sqe.cdw12 = (bytes >> 9) - 1u;
+    (void)nvme_post(d->io, sqe);
+}
+
+bool nvme_sync(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<NvmeDev*>(self);
+    if (!d->running) return false;
+    NvmeSqe flush{};
+    flush.nsid = 1u;
+    (void)nvme_post(d->io, flush);
+    return nvme_execute_io(d, ring);
+}
+
+constexpr size_t kMaxPages = kPrpEntriesPerSlot + 1u;
+
+// Adds the pages of a segment; 0 when it does not fit a page list.
+size_t nvme_add_pages(uint64_t* pa, size_t n, uint64_t addr, uint32_t len) {
+    for (uint64_t at = addr; at < addr + len; at = (at & ~0xFFFULL) + 4096u) {
+        if (n == kMaxPages || (n && (at & 0xFFFu) != 0)) return 0;
+        pa[n++] = at;
+    }
+    return n;
 }
 
 bool nvme_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector,
                        const SgSeg* segs, size_t seg_count) {
     auto* d = reinterpret_cast<NvmeDev*>(self);
-    if (!segs || seg_count == 0 || seg_count > 16u) return false;
-
+    if (!d->running || !segs || seg_count == 0) return false;
+    uint64_t pa[kMaxPages];
+    size_t pages = 0;
     uint32_t total = 0;
     for (size_t i = 0; i < seg_count; ++i) {
-        if (segs[i].phys_addr == 0 || segs[i].byte_len == 0) return false;
-        if (segs[i].byte_len > kMaxDmaBytes - total) return false;
-        if (i > 0 && (segs[i].phys_addr & 0xFFFu) != 0) return false;
+        if (segs[i].phys_addr == 0 || segs[i].byte_len == 0 || segs[i].byte_len > kMaxDmaBytes - total) return false;
         if (i + 1u < seg_count && ((segs[i].phys_addr + segs[i].byte_len) & 0xFFFu) != 0) return false;
+        pages = nvme_add_pages(pa, pages, segs[i].phys_addr, segs[i].byte_len);
+        if (!pages) return false;
         total += segs[i].byte_len;
     }
-    if (total == 0 || (total & 511u) != 0 || total > kMaxDmaBytes) return false;
-
-    uint64_t page_addrs[17];
-    size_t npages = 0;
-    for (size_t i = 0; i < seg_count; ++i) {
-        uint64_t addr = segs[i].phys_addr;
-        uint32_t rem = segs[i].byte_len;
-        if (i == 0) {
-            if (npages >= 17u) return false;
-            page_addrs[npages++] = addr;
-            const uint32_t first_chunk = 4096u - static_cast<uint32_t>(addr & 0xFFFu);
-            if (rem <= first_chunk) {
-                rem = 0;
-            } else {
-                rem -= first_chunk;
-                addr = (addr & ~0xFFFULL) + 4096ULL;
-            }
-        }
-        while (rem > 0) {
-            if (npages >= 17u) return false;
-            page_addrs[npages++] = addr;
-            if (rem <= 4096u) {
-                rem = 0;
-            } else {
-                rem -= 4096u;
-                addr += 4096ULL;
-            }
-        }
-    }
-    if (npages == 0 || (npages > 2u && (npages - 1u) > kPrpEntriesPerSlot)) {
-        return false;
-    }
-
-    const uint16_t slot = d->iosq_tail;
-    uint64_t prp2 = 0;
-    if (npages == 2u) {
-        prp2 = page_addrs[1];
-    } else if (npages > 2u) {
-        const uintptr_t slice_off = static_cast<uintptr_t>(slot) * kPrpSlotStride;
-        auto* prp_list = reinterpret_cast<volatile uint64_t*>(d->prp_va + slice_off);
-        for (size_t p = 0; p < npages - 1u; ++p) {
-            prp_list[p] = abi::cpu_to_le64(page_addrs[p + 1u]);
-        }
-        prp2 = d->prp_pa + static_cast<uint64_t>(slice_off);
-    }
-
-    const uint32_t nsecs = total >> 9;
-    const uint16_t cid = d->next_cid++;
-    NvmeSqe sqe{};
-    sqe.cdw0  = (is_write ? 0x01u : 0x02u) | (static_cast<uint32_t>(cid) << 16);
-    sqe.nsid  = 1u;
-    sqe.prp1  = page_addrs[0];
-    sqe.prp2  = prp2;
-    sqe.cdw10 = static_cast<uint32_t>(sector & 0xFFFFFFFFu);
-    sqe.cdw11 = static_cast<uint32_t>(sector >> 32);
-    sqe.cdw12 = nsecs - 1u;
-
-    auto* iosq = reinterpret_cast<volatile NvmeSqe*>(d->iosq_va);
-    auto* dst = reinterpret_cast<volatile uint32_t*>(&iosq[slot]);
-    dst[0]  = abi::cpu_to_le32(sqe.cdw0);
-    dst[1]  = abi::cpu_to_le32(sqe.nsid);
-    dst[2]  = 0; dst[3] = 0; dst[4] = 0; dst[5] = 0;
-    dst[6]  = abi::cpu_to_le32(static_cast<uint32_t>(sqe.prp1 & 0xFFFFFFFFu));
-    dst[7]  = abi::cpu_to_le32(static_cast<uint32_t>(sqe.prp1 >> 32));
-    dst[8]  = abi::cpu_to_le32(static_cast<uint32_t>(sqe.prp2 & 0xFFFFFFFFu));
-    dst[9]  = abi::cpu_to_le32(static_cast<uint32_t>(sqe.prp2 >> 32));
-    dst[10] = abi::cpu_to_le32(sqe.cdw10);
-    dst[11] = abi::cpu_to_le32(sqe.cdw11);
-    dst[12] = abi::cpu_to_le32(sqe.cdw12);
-    dst[13] = 0; dst[14] = 0; dst[15] = 0;
-
-    d->iosq_tail = static_cast<uint16_t>((d->iosq_tail + 1u) % kQDepth);
-    blk_mb();
-    nv_w32(d->mmio, 0x1000u + 2u * d->dstrd_bytes, d->iosq_tail); // I/O SQ #1 Tail Doorbell
-
-    uint16_t st = 0;
-    if (!nvme_wait_cqe(d, ring, &st)) return false;
-    d->iocq_head = static_cast<uint16_t>((d->iocq_head + 1u) % kQDepth);
-    if (d->iocq_head == 0) d->iocq_phase ^= 1u;
-    nv_w32(d->mmio, 0x1000u + 3u * d->dstrd_bytes, d->iocq_head); // I/O CQ #1 Head Doorbell
-    return ((st >> 1) & 0x7FFu) == 0;
+    if ((total & 511u) != 0) return false;
+    nvme_post_io(d, is_write, sector, pa, pages, total);
+    return nvme_execute_io(d, ring);
 }
 
 bool nvme_io_direct_batch(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) {
     auto* d = reinterpret_cast<NvmeDev*>(self);
-    size_t offset = 0;
-    while (offset < count) {
-        const size_t rem = count - offset;
-        const size_t batch = (rem > kMaxBatch) ? kMaxBatch : rem;
-
-        for (size_t j = 0; j < batch; ++j) {
-            const uint16_t slot = static_cast<uint16_t>((d->iosq_tail + j) % kQDepth);
-            const DirectReq& r = reqs[offset + j];
-            if (!nvme_fill_sqe(d, slot, r.is_write, r.sector, r.phys_buf, r.byte_len)) {
-                return false;
-            }
+    uint64_t pa[kMaxPages];
+    for (size_t i = 0; i < count; ++i) {
+        const DirectReq& r = reqs[i];
+        if (r.phys_buf == 0 || r.byte_len == 0 || r.byte_len > kMaxDmaBytes || (r.byte_len & 511u) != 0) return false;
+        if (!nvme_add_pages(pa, 0, r.phys_buf, r.byte_len)) return false;
+    }
+    for (size_t at = 0; at < count;) {
+        if (!d->running) return false;
+        for (uint32_t n = 0; n < kMaxBatch && at < count; ++n, ++at) {
+            const DirectReq& r = reqs[at];
+            nvme_post_io(d, r.is_write, r.sector, pa, nvme_add_pages(pa, 0, r.phys_buf, r.byte_len), r.byte_len);
         }
-
-        d->iosq_tail = static_cast<uint16_t>((d->iosq_tail + batch) % kQDepth);
-        blk_mb();
-        nv_w32(d->mmio, 0x1000u + 2u * d->dstrd_bytes, d->iosq_tail); // I/O SQ #1 Tail Doorbell
-
-        bool batch_ok = true;
-        size_t reaped = 0;
-        for (; reaped < batch; ++reaped) {
-            uint16_t st = 0;
-            if (!nvme_wait_cqe(d, ring, &st)) {
-                batch_ok = false;
-                break;
-            }
-            if (((st >> 1) & 0x7FFu) != 0) {
-                batch_ok = false;
-            }
-            d->iocq_head = static_cast<uint16_t>((d->iocq_head + 1u) % kQDepth);
-            if (d->iocq_head == 0) d->iocq_phase ^= 1u;
-        }
-
-        if (reaped > 0) {
-            nv_w32(d->mmio, 0x1000u + 3u * d->dstrd_bytes, d->iocq_head); // I/O CQ #1 Head Doorbell
-        }
-        if (!batch_ok) return false;
-        offset += batch;
+        if (!nvme_execute_io(d, ring)) return false;
     }
     return true;
 }
@@ -401,74 +362,37 @@ bool nvme_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
 
 BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!pinfo.present || abi::pci_bar_va(pinfo, 0) == 0) return nullptr; // BAR0 = controller registers
-    auto& d = g_nvme;
-    d = NvmeDev{};
+    const uint64_t cap = nv_r64(abi::pci_bar_va(pinfo, 0), kRegCap);
+    if (cap == ~0ULL) return nullptr;
+    usr::init_heap(&ring);
+    auto* dev = usr::make<NvmeDev>();
+    if (!dev) return nullptr;
+    NvmeDev& d = *dev;
     d.mmio = abi::pci_bar_va(pinfo, 0);
+    d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
+    d.dstrd_bytes = 4u << (static_cast<uint32_t>(cap >> 32) & 0xFu);
+    const uint32_t to = static_cast<uint32_t>(cap >> 24) & 0xFFu; // CAP.TO, in units of 500 ms
+    d.ready_ms = (to ? to : 1u) * 500u;
 
-    const uint64_t cap = nv_r64(d.mmio, 0x00);
-    const uint32_t dstrd = static_cast<uint32_t>((cap >> 32) & 0xFu);
-    d.dstrd_bytes = 4u << dstrd;
-
-    // 1. Disable controller and wait for CSTS.RDY == 0.
-    nv_w32(d.mmio, 0x14, nv_r32(d.mmio, 0x14) & ~1u);
-    for (uint32_t i = 0; i < 500000u && (nv_r32(d.mmio, 0x1C) & 1u) != 0; ++i) {}
-    if ((nv_r32(d.mmio, 0x1C) & 1u) != 0) return nullptr;
-    usr::pci_dma_on(ring, pinfo);
-
-    // 2. Allocate Admin SQ/CQ, I/O SQ/CQ, bounce page, and per-slot PRP list page.
-    const uintptr_t base = blk_dma_va_base();
-    d.asq_va  = base + 0x0000;
-    d.acq_va  = base + 0x1000;
-    d.iosq_va = base + 0x2000;
-    d.iocq_va = base + 0x3000;
-    d.data_va = base + 0x4000;
-    d.prp_va  = base + 0x5000;
-    if (!nvme_alloc_dma(ring, d.asq_va,  &d.asq_pa) ||
-        !nvme_alloc_dma(ring, d.acq_va,  &d.acq_pa) ||
-        !nvme_alloc_dma(ring, d.iosq_va, &d.iosq_pa) ||
-        !nvme_alloc_dma(ring, d.iocq_va, &d.iocq_pa) ||
-        !nvme_alloc_dma(ring, d.data_va, &d.data_pa) ||
-        !nvme_alloc_dma(ring, d.prp_va,  &d.prp_pa)) {
+    uintptr_t* const vas[] = {&d.admin.sq_va, &d.admin.cq_va, &d.io.sq_va, &d.io.cq_va, &d.data_va, &d.prp_va};
+    uint64_t* const pas[] = {&d.admin.sq_pa, &d.admin.cq_pa, &d.io.sq_pa, &d.io.cq_pa, &d.data_pa, &d.prp_pa};
+    constexpr uint32_t kPages = sizeof(vas) / sizeof(vas[0]);
+    const bool mem = d.mem.alloc(ring, kPages * 4096u);
+    for (uint32_t i = 0; i < kPages; ++i) *vas[i] = d.mem.va + i * 4096u, *pas[i] = d.mem.pa + i * 4096u;
+    if (!mem || !nvme_start(&d, ring)) {
+        nvme_release(&d.base, ring);
         return nullptr;
     }
 
-    // 3. Configure AQA, ASQ, ACQ and enable controller (IOSQES=6 -> 64B, IOCQES=4 -> 16B, EN=1).
-    nv_w32(d.mmio, 0x24, ((kQDepth - 1u) << 16) | (kQDepth - 1u));
-    nv_w64(d.mmio, 0x28, d.asq_pa);
-    nv_w64(d.mmio, 0x30, d.acq_pa);
-    nv_w32(d.mmio, 0x14, (4u << 20) | (6u << 16) | 1u);
-
-    for (uint32_t i = 0; i < 500000u && (nv_r32(d.mmio, 0x1C) & 1u) == 0; ++i) {}
-    if ((nv_r32(d.mmio, 0x1C) & 1u) == 0) return nullptr;
-
-    // 4. Create I/O Completion Queue #1 (opcode 0x05, PC=1 | IEN=1).
-    NvmeSqe ccq{};
-    ccq.cdw0  = 0x05u | (static_cast<uint32_t>(d.next_cid++) << 16);
-    ccq.prp1  = d.iocq_pa;
-    ccq.cdw10 = ((kQDepth - 1u) << 16) | 1u;
-    ccq.cdw11 = 3u; // Physically Contiguous (PC=1) | Interrupts Enabled (IEN=1)
-    if (!nvme_admin_cmd(&d, ring, ccq)) return nullptr;
-
-    // 5. Create I/O Submission Queue #1 (opcode 0x01, CQID=1, PC=1).
-    NvmeSqe csq{};
-    csq.cdw0  = 0x01u | (static_cast<uint32_t>(d.next_cid++) << 16);
-    csq.prp1  = d.iosq_pa;
-    csq.cdw10 = ((kQDepth - 1u) << 16) | 1u;
-    csq.cdw11 = (1u << 16) | 1u; // CQID=1 | PC=1
-    if (!nvme_admin_cmd(&d, ring, csq)) return nullptr;
-
-    nv_w32(d.mmio, 0x10u, 1u); // INTMC: unmask interrupt vector 0
     d.base.name = "nvme-pci";
     d.base.max_dma_bytes = kMaxDmaBytes;
-    if (pinfo.irq > 0) {
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 125)) == 0) {
-            d.base.irq_id = pinfo.irq;
-        }
-    }
+    d.base.irq.claim(ring, pinfo.irq);
     d.base.read_sector = nvme_read_sector;
     d.base.write_sector = nvme_write_sector;
     d.base.io_direct_batch = nvme_io_direct_batch;
     d.base.io_direct_sg = nvme_io_direct_sg;
+    d.base.sync = nvme_sync;
+    d.base.release = nvme_release;
     return &d.base;
 }
 

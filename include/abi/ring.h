@@ -118,6 +118,8 @@ enum class OpCode : uint8_t {
     kFilePosition = 60, // handle = fd, addr = uint64_t*: gets the position of the open file there. op_flags = kPositionHold: others wait
                        // until the thread sets it, for files of kServeFiles servers and of /boot; kPositionSet: sets it from there -> 0,
                        // kErrInval for pipes and terminals
+    kUnserve = 61, // handle = endpoint of the caller, which ends as if its server had: waiting requests fail, descriptors
+                   // of kServePrefix and kServeOpenNotify paths stay dead -> 0
 };
 
 // kServe op_flags.

@@ -174,6 +174,7 @@ bool Front::ext_inst(const In& in) {
     const uint32_t rtype = in[1], rid = in[2], g = in[4];
     const Type* t = ty(rtype);
     if (!t) return false;
+    if (const Type* at = in.wc > 5 && is_value(in[5]) ? val_type(in[5]) : nullptr; t->wide || (at && at->wide)) return double_ext(in);
     const uint8_t n = t->kind == kTVec ? t->comps : 1;
     const uint32_t nargs = in.wc - 5u;
     auto arg = [&](uint32_t i) -> Src {
@@ -204,7 +205,9 @@ bool Front::ext_inst(const In& in) {
     if (g >= GInterpolateAtCentroid && g <= GInterpolateAtOffset) {
         if (!opt_.sample_shading || nargs < (g == GInterpolateAtCentroid ? 1 : 2)) return fail("unsupported interpolation function", g);
         const Op op = g == GInterpolateAtCentroid ? Op::kInterpC : g == GInterpolateAtSample ? Op::kInterpS : Op::kInterpO;
-        return interpolate(rid, rtype, in[5], op, op == Op::kInterpC ? Src{} : arg(1));
+        Src at = op == Op::kInterpC ? Src{} : arg(1);
+        if (op == Op::kInterpO && opt_.opengl && upper_left_) at = op2(Op::kMul, 2, at, imm4f(1.0f, -1.0f, 0.0f, 0.0f)); // y of the offset points up
+        return interpolate(rid, rtype, in[5], op, at);
     }
     if (g == GModfStruct || g == GFrexpStruct) {
         if (t->kind != kTStruct || t->count != 2) return fail("bad struct result");

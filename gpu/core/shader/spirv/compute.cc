@@ -15,15 +15,14 @@ uint8_t image_coords(TexTarget t) {
 
 } // namespace
 
-// Workgroup variables: packed, every scalar takes one dword.
+// Workgroup variables: packed, every scalar takes one dword, a double two.
 uint32_t Front::mem_size(uint32_t tid, uint32_t depth) {
     const Type* t = ty(tid);
     if (!t || depth > kMaxTypeDepth) return kNo;
     uint64_t n = 0;
     switch (t->kind) {
-    case kTBool: case kTInt: case kTFloat: return 4;
-    case kTVec: return t->comps * 4u;
-    case kTMat: return t->count * t->comps * 4u;
+    case kTBool: case kTInt: case kTFloat: case kTVec: return t->comps * comp_bytes(t);
+    case kTMat: return t->count * t->comps * comp_bytes(t);
     case kTArr: {
         const uint32_t cnt = t->count, e = mem_size(t->elem, depth + 1);
         if (e == kNo) return kNo;
@@ -46,7 +45,7 @@ uint32_t Front::mem_size(uint32_t tid, uint32_t depth) {
 
 uint32_t Front::sbuf_key(uint32_t var, uint32_t elem, bool writes) {
     for (uint32_t i = 0; i < sbufs_.size(); ++i)
-        if (sbufs_[i].var == var && sbufs_[i].elem == elem) {
+        if (sbufs_[i].var == var && sbufs_[i].elem == elem && !sbufs_[i].counter) {
             sbufs_[i].writes |= writes;
             return i;
         }
@@ -54,7 +53,7 @@ uint32_t Front::sbuf_key(uint32_t var, uint32_t elem, bool writes) {
         fail("too many storage buffers");
         return kNo;
     }
-    if (!sbufs_.push({var, elem, kNo, writes})) {
+    if (!sbufs_.push({var, elem, kNo, writes, false})) {
         fail("out of memory");
         return kNo;
     }
@@ -65,7 +64,7 @@ bool Front::img_unit(const Res& r, bool writes, uint8_t& unit, const Type*& it) 
     it = ty(r.itype);
     if (!it || it->kind != kTImage || r.ivar == kNo) return fail("image operation without image");
     if (r.dyn != kNo) return fail("dynamic storage image indexing unsupported");
-    if (it->ms || it->sampled != 2) return fail("not a storage image");
+    if ((it->ms && !opt_.opengl) || it->sampled != 2) return fail("not a storage image");
     ImageBinding b;
     const bool arr = it->arrayed;
     switch (it->dim) {
@@ -75,6 +74,10 @@ bool Front::img_unit(const Res& r, bool writes, uint8_t& unit, const Type*& it) 
     case DimCube:
         if (arr && !opt_.cube_arrays) return fail("cube map arrays not supported by the device");
         b.target = TexTarget::k2DArray;
+        break;
+    case DimRect:
+        if (arr || !opt_.opengl) return fail("unsupported storage image dimension", it->dim);
+        b.target = TexTarget::k2D;
         break;
     case DimBuffer: if (arr) return fail("arrayed texel buffer"); b.target = TexTarget::kBuffer, b.buffer = true; break;
     default: return fail("unsupported storage image dimension", it->dim);
@@ -99,6 +102,7 @@ bool Front::img_unit(const Res& r, bool writes, uint8_t& unit, const Type*& it) 
 Src Front::mem_addr(const Ptr& p, uint32_t boff) {
     const Var& v = vars_[p.var];
     if (v.backing == kBShared) boff += v.base;
+    if (v.backing == kBCounter) boff += deco(v.id).offset == kNo ? 0 : deco(v.id).offset;
     if (p.dyn == kNo) return imm_s(boff);
     const Src d = rsrc(p.dyn, swz_rep(p.dyn_c));
     return boff ? op2(Op::kIAdd, 1, d, imm_s(boff)) : d;
@@ -140,8 +144,8 @@ bool Front::mem_access(const Ptr& p0, uint32_t type, uint32_t base, uint32_t vid
                 }
                 if (uint64_t{it.off} + moff > kMaxMemBytes) return fail("offset too large");
                 const Type* mt = ty(mb.type);
-                const uint32_t ms = sh ? (mt && mt->kind == kTMat ? mt->comps * 4u : 0) : mb.d.matrix_stride;
-                stk.push({mb.type, it.off + moff, 4, ms, it.slot + mb.slot, static_cast<uint8_t>(!sh && (mb.d.flags & kDRowMajor))});
+                const uint32_t ms = sh ? (mt && mt->kind == kTMat ? mt->comps * comp_bytes(mt) : 0) : mb.d.matrix_stride;
+                stk.push({mb.type, it.off + moff, 0, ms, it.slot + mb.slot, static_cast<uint8_t>(!sh && (mb.d.flags & kDRowMajor))});
             }
             continue;
         }
@@ -151,43 +155,39 @@ bool Front::mem_access(const Ptr& p0, uint32_t type, uint32_t base, uint32_t vid
             if (!e || !stride || stride == kNo) return fail("array without ArrayStride");
             const uint32_t es = e->slots, cnt = t->count, et = t->elem;
             if (es == kNo || uint64_t{it.off} + uint64_t{stride} * cnt > kMaxMemBytes) return fail("array too large");
-            for (uint32_t i = 0; i < cnt; ++i) stk.push({et, it.off + i * stride, 4, it.mstride, it.slot + i * es, it.row_major});
+            for (uint32_t i = 0; i < cnt; ++i) stk.push({et, it.off + i * stride, 0, it.mstride, it.slot + i * es, it.row_major});
             continue;
         }
         case kTMat: {
-            const uint32_t ms = sh ? t->comps * 4u : it.mstride;
+            const uint32_t ms = sh ? t->comps * comp_bytes(t) : it.mstride, regs = t->slots / t->count;
             if (!ms) return fail("matrix without MatrixStride");
             const uint32_t cols = t->count, et = t->elem;
             for (uint32_t c = 0; c < cols; ++c)
-                stk.push({et, it.off + (it.row_major ? c * 4 : c * ms), it.row_major ? ms : 4, ms, it.slot + c, 0});
+                stk.push({et, it.off + c * (it.row_major ? comp_bytes(t) : ms), it.row_major ? ms : 0, ms, it.slot + c * regs, 0});
             continue;
         }
         case kTBool: case kTInt: case kTFloat: case kTVec: break;
         default: return fail("bad storage member type");
         }
-        const uint8_t n = t->comps;
-        const bool bl = t->scalar == kTBool;
+        const bool bl = t->scalar == kTBool, wide = t->wide, tight = !it.cstride || it.cstride == comp_bytes(t);
+        const uint32_t regs = t->slots;
         if (it.off & 3) return fail("misaligned storage member");
-        if (st) {
-            Src v = vsrc(vid, base + it.slot);
-            if (bl) v = op2(Op::kAnd, n, v, imm_s(1));
-            if (it.cstride == 4) {
-                emit(sto, Dst{File::kNone, mask_n(n), false, 0, 0, kNoRel}, mem_addr(p0, it.off), v).unit = unit;
+        for (uint32_t r = 0; r < regs && ok(); ++r) {
+            const uint8_t n = slot_comps(it.tid, r);
+            const uint8_t step = tight ? n : wide ? 2 : 1;
+            // dword k of an access sits at s0.x + 4k: offset the address of components apart back by 4k
+            auto at = [&](uint32_t k) { return tight ? it.off + 16 * r : it.off + (2 * r + k / step) * it.cstride - k * 4u; };
+            if (st) {
+                Src v = vsrc(vid, base + it.slot + r);
+                if (bl) v = op2(Op::kAnd, n, v, imm_s(1));
+                for (uint8_t k = 0; k < n && ok(); k = static_cast<uint8_t>(k + step))
+                    emit(sto, Dst{File::kNone, static_cast<uint8_t>(mask_n(step) << k), false, 0, 0, kNoRel}, mem_addr(p0, at(k)), v).unit = unit;
             } else {
-                // dword k of a store sits at s0.x + 4k: offset the address back by 4k
-                for (uint8_t k = 0; k < n && ok(); ++k)
-                    emit(sto, Dst{File::kNone, static_cast<uint8_t>(1u << k), false, 0, 0, kNoRel},
-                         mem_addr(p0, it.off + k * it.cstride - k * 4u), v).unit = unit;
+                const uint32_t tt = temp();
+                for (uint8_t k = 0; k < n && ok(); k = static_cast<uint8_t>(k + step))
+                    emit(ld, rdst(tt, static_cast<uint8_t>(mask_n(step) << k)), mem_addr(p0, at(k))).unit = unit;
+                srcs_[base + it.slot + r] = bl ? op2(Op::kINe, n, rsrc(tt), imm_s(0)) : rsrc(tt);
             }
-        } else {
-            const uint32_t tt = temp();
-            if (it.cstride == 4) {
-                emit(ld, rdst(tt, mask_n(n)), mem_addr(p0, it.off)).unit = unit;
-            } else {
-                for (uint8_t k = 0; k < n && ok(); ++k)
-                    emit(ld, rdst(tt, static_cast<uint8_t>(1u << k)), mem_addr(p0, it.off + k * it.cstride - k * 4u)).unit = unit;
-            }
-            srcs_[base + it.slot] = bl ? op2(Op::kINe, n, rsrc(tt), imm_s(0)) : rsrc(tt);
         }
     }
     stk.resize(st_base);
@@ -206,7 +206,8 @@ bool Front::atomic(const In& in) {
     if (!pt || pt->kind != kTInt) return fail("atomic on a non-integer");
     const Var& v = vars_[p.var];
     const bool img = p.texel != kNo, sh = v.backing == kBShared;
-    if (!img && v.backing != kBSsbo && !sh) return fail("atomic on unsupported storage", v.sc);
+    const bool counter = v.backing == kBCounter;
+    if (!img && v.backing != kBSsbo && !sh && !counter) return fail("atomic on unsupported storage", v.sc);
     AtomOp a = AtomOp::kAdd;
     Src val, cmp;
     if (!stor && op != OpAtomicLoad) {
@@ -248,7 +249,8 @@ bool Front::atomic(const In& in) {
             addr = rsrc(texels_[q.texel].coord);
         } else {
             if (!sh) {
-                const uint32_t key = sbuf_key(q.var, q.elem, op != OpAtomicLoad);
+                const bool wr = op != OpAtomicLoad;
+                const uint32_t key = counter ? counter_key(q.var, wr) : sbuf_key(q.var, q.elem, wr);
                 if (key == kNo) return false;
                 unit = static_cast<uint8_t>(key);
             }
@@ -301,18 +303,22 @@ bool Front::texel_ptr(const In& in) {
     const Type* rt = ty(in[1]);
     if (!ok() || ii.kind != kIdPtr || !rt || rt->kind != kTPtr) return fail("bad OpImageTexelPointer");
     const Ptr ip = ptrs_[ii.a];
-    if (vars_[ip.var].backing != kBRes) return fail("bad OpImageTexelPointer image");
+    Var& iv = vars_[ip.var];
+    iv.used = 1;
+    if (iv.backing != kBRes && iv.backing != kBUni) return fail("bad OpImageTexelPointer image");
     uint32_t sample = 0;
-    if (!const_u32(in[5], sample) || sample) return fail("multisampled image atomics unsupported");
+    const Type* pt = ty(ip.type);
+    const bool ms = opt_.opengl && pt && pt->kind == kTImage && pt->ms; // no image unit has samples
+    if (!ms && (!const_u32(in[5], sample) || sample)) return fail("multisampled image atomics unsupported");
     TexelPtr tp;
-    tp.r.ivar = ip.var, tp.r.ielem = ip.elem, tp.r.itype = ip.type;
+    tp.r.ivar = ip.var, tp.r.ielem = ip.elem, tp.r.itype = tp.r.etype = ip.type;
     uint8_t unit;
     const Type* it;
     if (!img_unit(tp.r, true, unit, it)) return false; // the first element gives the coordinates
-    if (ip.dyn != kNo) {
+    if (ip.edyn != kNo) {
         const Type* vt = ty(vars_[ip.var].type);
         if (!vt || vt->elems <= ip.elem) return fail("bad OpImageTexelPointer image");
-        tp.r.dyn = ip.dyn, tp.r.dyn_c = ip.dyn_c, tp.r.count = vt->elems - ip.elem;
+        tp.r.dyn = ip.edyn, tp.r.dyn_c = ip.edyn_c, tp.r.count = vt->elems - ip.elem, tp.r.step = ip.estep;
     }
     const uint8_t nc = image_coords(imgs_[unit].info.target);
     const Type* ct = val_type(in[4]);
@@ -328,7 +334,8 @@ bool Front::texel_ptr(const In& in) {
     return ok();
 }
 
-// OpImageQuerySize of storage images and texel buffers: the bound view size, which libvk keeps in the sizes cbuf
+// OpImageQuerySize of storage images and texel buffers: the bound view size, which libvk keeps in the sizes cbuf; OpenGL
+// has the samples in its last component
 bool Front::image_size_cs(const In& in) {
     const Type* rt = ty(in[1]);
     if (!rt || rt->scalar != kTInt || rt->slots != 1) return fail("bad image size query");
@@ -341,11 +348,9 @@ bool Front::image_size_cs(const In& in) {
         const Type* it;
         if (!img_unit(q, false, unit, it)) return false;
         uint32_t& so = imgs_[unit].info.size_offset;
-        if (so == kNoBinding) {
-            nsizes_ = (nsizes_ + 3) & ~3u;
-            so = nsizes_ * 4, nsizes_ += 4;
-        }
+        if (so == kNoBinding) so = size_slot(kSizeImage, unit);
         size = csrc(kSizesBuf, so / 16);
+        if (in.op == OpImageQuerySamples) size.swizzle = swz_rep(3);
         if (r.dyn != kNo) emit(Op::kMov, rdst(t), size);
         return ok();
     });
@@ -360,10 +365,13 @@ bool Front::image_cs(const In& in) {
     if (in.wc < (wr ? 4u : 5u)) return fail("short instruction", in.op);
     const uint32_t iid = wr ? in[1] : in[3], cid = wr ? in[2] : in[4];
     const uint32_t mask_at = wr ? 4 : 5;
-    if (in.wc > mask_at && in[mask_at]) return fail("unsupported image operand", in[mask_at]);
     const Id& ii = id(iid);
     if (!ok() || ii.kind != kIdRes) return fail("image operand is not a resource", iid);
     const Res r = res_[ii.a];
+    const uint32_t operands = in.wc > mask_at ? in[mask_at] : 0;
+    const Type* at = ty(r.itype);
+    if (operands != (opt_.opengl && at && at->ms ? uint32_t{ImSample} : 0u)) return fail("unsupported image operand", operands);
+    if (wr && opt_.opengl && !write_any_ && at && !at->format) return fail("store to an image without format");
     Res r0 = r;
     r0.dyn = kNo;
     uint8_t unit;
@@ -465,6 +473,7 @@ bool Front::assign_compute() {
         const SbufKey& s = sbufs_[idx[i]];
         const Deco& d = deco(vars_[s.var].id);
         int u = static_cast<int>(rank);
+        if (opt_.opengl) u = static_cast<int>(sbuf_unit_[idx[i]]);
         if (opt_.resolver && opt_.resolver->sbuf) u = opt_.resolver->sbuf(opt_.resolver->ctx, d.set, d.binding, s.elem);
         if (u < 0 || u > 31) return fail("storage buffer binding out of range", static_cast<uint32_t>(u));
         if (m_.stage != Stage::kCompute && u >= opt_.gfx_storage_buffers)
@@ -492,6 +501,7 @@ bool Front::assign_compute() {
         const Deco& d = deco(vars_[k.var].id);
         k.info.set = d.set, k.info.binding = d.binding, k.info.index = k.elem, k.info.unit = static_cast<uint8_t>(i);
         int u = static_cast<int>(i);
+        if (opt_.opengl) u = static_cast<int>(gl_unit(k.var, k.elem));
         if (opt_.resolver && opt_.resolver->image) u = opt_.resolver->image(opt_.resolver->ctx, k.info);
         if (u < 0 || u > 31) return fail("image unit out of range", static_cast<uint32_t>(u));
         if (m_.stage != Stage::kCompute && u >= opt_.gfx_images)

@@ -144,7 +144,6 @@ bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint
     return true;
 }
 
-// Signed components as GL 2.1 table 2.9 for the other signed types
 float packed_comp(uint32_t v, GLenum type, uint32_t c, bool norm) {
     if (type == GL_UNSIGNED_INT_10F_11F_11F_REV) {
         float f[4] = {0.0f, 0.0f, 0.0f, 1.0f};
@@ -159,7 +158,7 @@ float packed_comp(uint32_t v, GLenum type, uint32_t c, bool norm) {
         return norm ? u / max : u;
     }
     const float i = static_cast<float>(static_cast<int32_t>(v) >> (32u - bits));
-    return norm ? (2.0f * i + 1.0f) / max : i;
+    return norm ? static_cast<float>(from_snorm(i, bits)) : i;
 }
 
 bool vao_is_apple() {
@@ -351,7 +350,7 @@ void glDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const GLvo
     GlContext& g = ctx();
     if (!pipe_draws(g)) return per_instance(instances, [=] { glDrawElements(mode, count, type, indices); });
     if (!draw_mode_valid(mode)) return set_err(GL_INVALID_ENUM);
-    if (g.in_begin || draw_invalid() || (g.core && !g.bound_ibo)) return set_err(GL_INVALID_OPERATION);
+    if (g.in_begin || draw_invalid() || (g.core && !g.bound_ibo && !indices)) return set_err(GL_INVALID_OPERATION); // client memory: undefined
     if (xfb_mode_ok(mode) && fb_draw_ok()) glsl_draw_elements(mode, count, type, indices, static_cast<uint32_t>(instances));
 }
 

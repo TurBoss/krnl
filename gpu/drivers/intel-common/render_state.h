@@ -281,12 +281,19 @@ struct StageState {
 // Writes eu::Program::push vec4s, gathered from the constant buffers and the driver values, to the state at offset out.
 // copied: the command streamer fills in some of them, copy(b, to, from) with the state offset and GPU address of a dword
 template <class Copy>
-void push_data(Batch& b, const eu::Program& p, const HwCbuf* cb, const HwCbuf& drv, uint32_t out, bool& copied, Copy&& copy) {
+void push_data(Batch& b, const eu::Program& p, const StageBind& bind, const HwCbuf& drv, uint32_t out, bool& copied, Copy&& copy) {
     for (uint32_t k = 0; k < p.push.size() && k < 2 * p.push_regs; ++k) {
         const eu::PushRef& r = p.push[k];
         uint32_t* dst = &b.state[out / 4 + 4 * k];
         if (r.binding != eu::kDriverCb && r.binding >= P::kMaxCbufs) continue;
-        const HwCbuf& c = r.binding == eu::kDriverCb ? drv : cb[r.binding];
+        if (r.binding == eu::kDriverCb && r.vec4 >= eu::kTexSizes) {
+            for (uint32_t c = 0; c < 4; ++c) {
+                const HwSurf& t = bind.tex[(r.vec4 - eu::kTexSizes) * 4 + c];
+                dst[c] = t.type == kSurftypeBuffer ? t.width : 0;
+            }
+            continue;
+        }
+        const HwCbuf& c = r.binding == eu::kDriverCb ? drv : bind.cb[r.binding];
         const uint64_t at = uint64_t{r.vec4} * 16;
         if (at >= c.bytes) continue; // beyond the bound range: zero, also the rest of a vec4
         const uint32_t n = c.bytes - at < 16 ? static_cast<uint32_t>(c.bytes - at) / 4 : 4;
@@ -310,7 +317,7 @@ bool push_constants(Batch& b, const eu::Program& p, const StageBind& bind, const
     if (images) __builtin_memcpy(all[1], bind.driver[1], sizeof(all) - 16);
     uint32_t* q = nullptr;
     out = b.alloc(p.push_regs * 32, 32, &q);
-    if (q) push_data(b, p, bind.cb, {reinterpret_cast<const uint8_t*>(all), 0, images ? uint32_t{sizeof(all)} : 16u}, out, copied, copy);
+    if (q) push_data(b, p, bind, {reinterpret_cast<const uint8_t*>(all), 0, images ? uint32_t{sizeof(all)} : 16u}, out, copied, copy);
     return !b.oom;
 }
 
@@ -380,7 +387,7 @@ bool stage_surfaces(Batch& b, const HwSurf* rt, uint32_t nrt, const StageBind& b
         const uint32_t off = b.alloc(Hw::kSurf, Hw::kSurf, &q);
         if (!q) return false;
         if (i.surf.pitch == 1 && !i.surf.format) Hw::raw(q, i.surf.addr, i.surf.width);
-        else Hw::surf(q, i.surf, i.surf.native); // one level, as a target
+        else Hw::surf(q, i.surf, false); // typed access takes the level from SurfaceMinLOD
         b.state[st.bt / 4 + i.bti] = off;
     }
     // samplers and border colours

@@ -105,7 +105,7 @@ void usb_pipe_endpoint(UsbPipe* p, const UsbDevice& dev, uint8_t ep, bool is_in,
 
 bool usb_pipe_open(UsbHcd* hcd, UsbPipe* p) {
     if (!hcd->pipe_open || !p->slots || (p->slots & (p->slots - 1u)) || !p->bufs || !p->buf_size || p->buf_size > hcd->max_buf ||
-        (p->buf_size & (p->buf_size - 1u))) return false;
+        (p->buf_size & (p->buf_size - 1u)) || p->streams > hcd->max_streams || (p->streams && (p->is_intr || p->is_isoc))) return false;
     p->tail = p->done = p->head = 0;
     p->xfer = static_cast<UsbXfer*>(usr::malloc(p->slots * sizeof(UsbXfer)));
     p->own_buf = !p->buf_va && !hcd->remote;
@@ -120,8 +120,10 @@ bool usb_pipe_open(UsbHcd* hcd, UsbPipe* p) {
     }
     if (!p->xfer || (!p->buf_va && !hcd->remote) || !hcd->pipe_open(hcd, p)) {
         usr::free(p->xfer);
+        usr::free(p->hc_streams);
         if (p->own_buf) usb_dma_free(p->buf_va);
         p->xfer = nullptr;
+        p->hc_streams = nullptr;
         p->buf_va = 0;
         return false;
     }
@@ -141,12 +143,14 @@ void usb_pipe_close(UsbHcd* hcd, UsbPipe* p) {
     if (!hcd->remote) usb_dma_free(p->hc_va);
     if (p->own_buf) usb_dma_free(p->buf_va);
     usr::free(p->xfer);
+    usr::free(p->hc_streams);
     if (p->on_heap) usr::free(p); else *p = UsbPipe{};
 }
 
-bool usb_pipe_submit(UsbHcd* hcd, UsbPipe* p, uint32_t buf, uint32_t len) {
-    if (p->tail - p->head >= p->slots || (buf != kNoBuf && (buf >= p->bufs || len > p->buf_size))) return false;
-    p->slot(p->tail) = UsbXfer{buf, buf == kNoBuf ? 0u : len, 0u, XferState::kPending};
+bool usb_pipe_submit(UsbHcd* hcd, UsbPipe* p, uint32_t buf, uint32_t len, uint32_t stream) {
+    if (p->tail - p->head >= p->slots || (buf != kNoBuf && (buf >= p->bufs || len > p->buf_size)) || stream > p->streams ||
+        (p->streams && !stream)) return false;
+    p->slot(p->tail) = UsbXfer{buf, buf == kNoBuf ? 0u : len, 0u, XferState::kPending, static_cast<uint16_t>(stream)};
     hcd->pipe_queue(hcd, p, p->tail++);
     return true;
 }
@@ -172,7 +176,12 @@ bool usb_pipe_recover(UsbHcd* hcd, UsbPipe* p) {
                              make_setup(0x02u, kReqClearFeature, 0u, ep, 0u), nullptr, 0u) >= 0;
 }
 
-constexpr uint32_t kBulkTimeoutMs = 10000; // a drive may take seconds to spin up
+bool usb_clear_halt(UsbHcd* hcd, const UsbDevice& dev, uint8_t ep, bool is_in, uint16_t max_pkt) {
+    UsbPipe* p = sync_pipe(hcd, dev, ep, is_in, max_pkt);
+    return p && usb_pipe_recover(hcd, p);
+}
+
+constexpr uint32_t kBulkTimeoutMs = 20000; // a drive may take 10 to 15 s to spin up
 
 int32_t usb_bulk_xfer(UsbHcd* hcd, const UsbDevice& dev, uint8_t ep, bool is_in, uint16_t max_pkt, void* buf, uint32_t len) {
     if (len && !buf) return -1;
@@ -186,6 +195,7 @@ int32_t usb_bulk_xfer(UsbHcd* hcd, const UsbDevice& dev, uint8_t ep, bool is_in,
         UsbXfer x{};
         bool got = usb_pipe_submit(hcd, p, 0, chunk) && usb_pipe_next(hcd, p, &x);
         for (uint32_t ms = 0; !got && ms < kBulkTimeoutMs;) {
+            usr::still_working(*hcd->ring);
             if (usb_pipe_wait(hcd, p, 10u)) ms += 10u;
             got = usb_pipe_next(hcd, p, &x);
         }

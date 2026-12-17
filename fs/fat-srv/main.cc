@@ -155,7 +155,7 @@ struct Fat32Fs {
     bool sec_io_slot(bool is_write, uint32_t sec, size_t slot) {
         abi::Sqe sq = usr::make_sqe(is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
                                     static_cast<uint32_t>(blk_fd), 0, 512, 0, is_write ? 301 : 300);
-        sq.flags = abi::kSqeFlagShm;
+        sq.flags = abi::kSqeFlagShm | (is_write ? abi::kSqeFlagWaitReply : 0u);
         sq.aux[0] = shm_id;
         sq.offset = static_cast<uint32_t>(slot) * 512u;
         sq.aux[1] = static_cast<uint64_t>(sec) << 9;
@@ -167,7 +167,7 @@ struct Fat32Fs {
             sync.flags = abi::kSqeFlagShm;
             sync.aux[0] = shm_id;
             sync.offset = 0;
-            while (usr::ring_call(*ring, sync) == abi::kErrAgain) {}
+            return usr::call_service(*ring, sync) >= 0;
         }
         return true;
     }

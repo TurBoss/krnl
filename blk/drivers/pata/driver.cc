@@ -2,7 +2,9 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/klog.h"
 #include "drivers/blk_drv.h"
+#include "usr/usr.h"
 
 // Native PATA / IDE Block Driver (PCI cls=01:01: PIIX3/PIIX4, NVIDIA nForce3 PATA/SATA-IDE).
 // Supports legacy (0x1F0/0x170) & PCI native-mode channels, LBA28 + LBA48 addressing,
@@ -58,12 +60,12 @@ struct PataDev {
     uint8_t      drive = 0; // 0 = master, 1 = slave
     bool         lba48 = false;
     bool         dma_ok = false;
+    bool         timed_out = false; // the last request ended with a reset
     uint64_t     sectors = 0;
+    DmaMem       mem;
     PataDmaPage* dma = nullptr;
     uint32_t     dma_pa = 0;
 };
-
-PataDev g_pata{};
 
 inline uint8_t inb(uint16_t port) {
     uint8_t v = 0;
@@ -93,25 +95,40 @@ inline void ata_delay400(uint16_t ctrl) {
     (void)inb(ctrl); (void)inb(ctrl); (void)inb(ctrl); (void)inb(ctrl);
 }
 
-bool ata_wait_not_busy(uint16_t io, uint8_t* out_st = nullptr) {
-    for (uint32_t spin = 0; spin < 500000u; ++spin) {
-        const uint8_t st = inb(static_cast<uint16_t>(io + kAtaStatus));
-        if ((st & kStBsy) == 0u) {
-            if (out_st) *out_st = st;
-            return true;
-        }
-    }
-    return false;
+bool ata_wait_not_busy(abi::IoRing& ring, uint16_t io, uint32_t ms, uint8_t* out_st = nullptr) {
+    uint8_t st = 0;
+    const bool ok = wait_done(ring, nullptr, ms, [&] {
+        st = inb(static_cast<uint16_t>(io + kAtaStatus));
+        return (st & kStBsy) == 0u;
+    });
+    if (out_st) *out_st = st;
+    return ok;
 }
 
-bool ata_wait_drq(uint16_t io) {
-    for (uint32_t spin = 0; spin < 500000u; ++spin) {
-        const uint8_t st = inb(static_cast<uint16_t>(io + kAtaStatus));
-        if ((st & kStBsy) != 0u) continue;
-        if ((st & (kStErr | kStDf)) != 0u) return false;
-        if ((st & kStDrq) != 0u) return true;
+// False without data to transfer; *timed_out tells whether the drive is still busy.
+bool ata_wait_drq(abi::IoRing& ring, uint16_t io, uint32_t ms, bool* timed_out = nullptr) {
+    uint8_t st = 0;
+    const bool ok = wait_done(ring, nullptr, ms, [&] {
+        st = inb(static_cast<uint16_t>(io + kAtaStatus));
+        return (st & kStBsy) == 0u && (st & (kStErr | kStDf | kStDrq)) != 0u;
+    });
+    if (timed_out) *timed_out = !ok;
+    return ok && (st & (kStErr | kStDf)) == 0u;
+}
+
+// Software reset of both drives of the channel, which ends the command of a drive that does not answer.
+void pata_reset(PataDev* d, abi::IoRing& ring) {
+    usr::KlogLine(ring).s("pata: no answer from the disk, resetting the channel");
+    d->timed_out = true;
+    if (d->bm_base) {
+        outb(static_cast<uint16_t>(d->bm_base + kBmCmd), 0u);
+        outb(static_cast<uint16_t>(d->bm_base + kBmSts), 0x06u);
     }
-    return false;
+    outb(d->ctrl_base, 0x06u); // SRST | nIEN, at least 5 us
+    for (int i = 0; i < 16; ++i) ata_delay400(d->ctrl_base);
+    outb(d->ctrl_base, 0x02u);
+    usr::sleep_ms(ring, 3u);
+    if (!ata_wait_not_busy(ring, d->io_base, 10000u)) usr::KlogLine(ring).s("pata: the channel does not come back");
 }
 
 void ata_setup_lba(uint16_t io, uint16_t ctrl, uint8_t drive, uint64_t lba, uint32_t sec_cnt, bool use_lba48) {
@@ -183,27 +200,28 @@ bool pata_io_dma_sg(PataDev* d, abi::IoRing& ring, uint64_t sector, bool is_writ
     const uint8_t dir_bit = is_write ? 0x00u : 0x08u;         // Bit 3 = 1 for disk->RAM read
     outb(static_cast<uint16_t>(d->bm_base + kBmCmd), dir_bit);
 
-    if (!ata_wait_not_busy(d->io_base)) return false;
+    if (!ata_wait_not_busy(ring, d->io_base, kIoTimeoutMs)) {
+        pata_reset(d, ring);
+        return false;
+    }
     ata_setup_lba(d->io_base, d->ctrl_base, d->drive, sector, sec_cnt, use_48);
 
     const uint8_t cmd = is_write ? (use_48 ? 0x35u : 0xCAu) : (use_48 ? 0x25u : 0xC8u);
     outb(static_cast<uint16_t>(d->io_base + kAtaCmd), cmd);
     outb(static_cast<uint16_t>(d->bm_base + kBmCmd), static_cast<uint8_t>(dir_bit | 0x01u)); // Start DMA
 
-    bool ok = false;
-    for (uint32_t spin = 0; spin < 500000u; ++spin) {
-        const uint8_t bm_st = inb(static_cast<uint16_t>(d->bm_base + kBmSts));
-        if ((bm_st & 0x04u) != 0u || (bm_st & 0x01u) == 0u) {
-            const uint8_t ata_st = inb(static_cast<uint16_t>(d->io_base + kAtaStatus));
-            if ((ata_st & kStBsy) == 0u) {
-                ok = ((bm_st & 0x02u) == 0u) && ((ata_st & (kStErr | kStDf)) == 0u);
-                break;
-            }
-        }
-        if ((spin & 0xFFu) == 0xFFu) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 116));
-        }
+    uint8_t bm_st = 0, ata_st = 0;
+    const bool ended = wait_done(ring, nullptr, kIoTimeoutMs, [&] {
+        bm_st = inb(static_cast<uint16_t>(d->bm_base + kBmSts));
+        if ((bm_st & 0x04u) == 0u && (bm_st & 0x01u) != 0u) return false;
+        ata_st = inb(static_cast<uint16_t>(d->io_base + kAtaStatus));
+        return (ata_st & kStBsy) == 0u;
+    });
+    if (!ended) {
+        pata_reset(d, ring);
+        return false;
     }
+    const bool ok = ((bm_st & 0x02u) == 0u) && ((ata_st & (kStErr | kStDf)) == 0u);
     outb(static_cast<uint16_t>(d->bm_base + kBmCmd), 0u);
     outb(static_cast<uint16_t>(d->bm_base + kBmSts), 0x06u);
     blk_mb();
@@ -258,42 +276,75 @@ bool pata_io_direct_batch(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs
     return true;
 }
 
-bool pata_io_pio(PataDev* d, uint64_t sector, bool is_write, void* buf) {
+bool pata_io_pio(PataDev* d, abi::IoRing& ring, uint64_t sector, bool is_write, void* buf) {
     const bool use_48 = d->lba48 && (sector >= 0x10000000ULL);
-    if (!ata_wait_not_busy(d->io_base)) return false;
+    auto idle = [&](uint8_t* st) {
+        if (ata_wait_not_busy(ring, d->io_base, kIoTimeoutMs, st)) return true;
+        pata_reset(d, ring);
+        return false;
+    };
+    if (!idle(nullptr)) return false;
     ata_setup_lba(d->io_base, d->ctrl_base, d->drive, sector, 1u, use_48);
 
     const uint8_t cmd = is_write ? (use_48 ? 0x34u : 0x30u) : (use_48 ? 0x24u : 0x20u);
     outb(static_cast<uint16_t>(d->io_base + kAtaCmd), cmd);
-    if (!ata_wait_drq(d->io_base)) return false;
+    ata_delay400(d->ctrl_base); // the status is valid only then
+    bool late = false;
+    if (!ata_wait_drq(ring, d->io_base, kIoTimeoutMs, &late)) {
+        if (late) pata_reset(d, ring);
+        return false;
+    }
 
     const uint16_t data_port = static_cast<uint16_t>(d->io_base + kAtaData);
+    uint8_t st = 0;
     if (is_write) {
         outsw(data_port, buf, 256u);
+        ata_delay400(d->ctrl_base);
+        if (!idle(&st) || (st & (kStErr | kStDf)) != 0u) return false;
         outb(static_cast<uint16_t>(d->io_base + kAtaCmd), use_48 ? 0xEAu : 0xE7u); // FLUSH CACHE
-        uint8_t st = 0;
-        return ata_wait_not_busy(d->io_base, &st) && ((st & (kStErr | kStDf)) == 0u);
+        ata_delay400(d->ctrl_base);
+    } else {
+        insw(data_port, buf, 256u);
     }
-    insw(data_port, buf, 256u);
-    uint8_t st = 0;
-    return ata_wait_not_busy(d->io_base, &st) && ((st & (kStErr | kStDf)) == 0u);
+    return idle(&st) && ((st & (kStErr | kStDf)) == 0u);
 }
 
 bool pata_read_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) {
     auto* d = reinterpret_cast<PataDev*>(self);
     if (!out_buf || len < 512u || (d->sectors > 0 && sector >= d->sectors)) return false;
+    d->timed_out = false;
     if (d->dma_ok && pata_io_dma(d, ring, sector, false, out_buf)) return true;
-    return pata_io_pio(d, sector, false, out_buf);
+    return !d->timed_out && pata_io_pio(d, ring, sector, false, out_buf);
 }
 
 bool pata_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const char* in_buf, size_t len) {
     auto* d = reinterpret_cast<PataDev*>(self);
     if (!in_buf || len < 512u || (d->sectors > 0 && sector >= d->sectors)) return false;
+    d->timed_out = false;
     if (d->dma_ok && pata_io_dma(d, ring, sector, true, const_cast<char*>(in_buf))) return true;
-    return pata_io_pio(d, sector, true, const_cast<char*>(in_buf));
+    return !d->timed_out && pata_io_pio(d, ring, sector, true, const_cast<char*>(in_buf));
 }
 
-bool identify_drive(uint16_t io, uint16_t ctrl, uint8_t drive, uint64_t* out_sectors, bool* out_lba48) {
+bool pata_sync(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<PataDev*>(self);
+    outb(static_cast<uint16_t>(d->io_base + kAtaDrive), static_cast<uint8_t>(0xE0u | ((d->drive & 1u) << 4)));
+    ata_delay400(d->ctrl_base);
+    outb(static_cast<uint16_t>(d->io_base + kAtaCmd), d->lba48 ? 0xEAu : 0xE7u); // FLUSH CACHE
+    ata_delay400(d->ctrl_base);
+    uint8_t st = 0;
+    if (ata_wait_not_busy(ring, d->io_base, kIoTimeoutMs, &st)) return (st & (kStErr | kStDf)) == 0u;
+    pata_reset(d, ring);
+    return false;
+}
+
+void pata_release(BlkDev* self, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<PataDev*>(self);
+    if (d->bm_base) outb(static_cast<uint16_t>(d->bm_base + kBmCmd), 0u);
+    d->mem.free(ring);
+    usr::destroy(d);
+}
+
+bool identify_drive(abi::IoRing& ring, uint16_t io, uint16_t ctrl, uint8_t drive, uint64_t* out_sectors, bool* out_lba48) {
     // Disable IRQ on control port (nIEN = bit 1)
     outb(ctrl, 0x02u);
     outb(static_cast<uint16_t>(io + kAtaDrive), static_cast<uint8_t>(0xA0u | ((drive & 1u) << 4)));
@@ -311,14 +362,14 @@ bool identify_drive(uint16_t io, uint16_t ctrl, uint8_t drive, uint64_t* out_sec
 
     uint8_t st = inb(static_cast<uint16_t>(io + kAtaStatus));
     if (st == 0x00u || st == 0xFFu) return false;
-    if (!ata_wait_not_busy(io, &st)) return false;
+    if (!ata_wait_not_busy(ring, io, 2000u, &st)) return false;
 
     // Skip ATAPI optical drives (0x14/0xEB or 0x69/0x96)
     const uint8_t lm = inb(static_cast<uint16_t>(io + kAtaLbaMid));
     const uint8_t lh = inb(static_cast<uint16_t>(io + kAtaLbaHi));
     if (lm != 0u || lh != 0u) return false;
 
-    if (!ata_wait_drq(io)) return false;
+    if (!ata_wait_drq(ring, io, 2000u)) return false;
     uint16_t id[256]{};
     insw(static_cast<uint16_t>(io + kAtaData), id, 256u);
 
@@ -337,9 +388,9 @@ bool identify_drive(uint16_t io, uint16_t ctrl, uint8_t drive, uint64_t* out_sec
     return true;
 }
 
-bool is_fat_esp(PataDev* d) {
+bool is_fat_esp(PataDev* d, abi::IoRing& ring) {
     uint8_t sec0[512]{};
-    if (!pata_io_pio(d, 0u, false, sec0)) return false;
+    if (!pata_io_pio(d, ring, 0u, false, sec0)) return false;
     if (sec0[510] != 0x55u || sec0[511] != 0xAAu) return false;
     // Check FAT16 ("FAT" at 54) or FAT32 ("FAT" at 82) or QEMU VVFAT MBR partition
     if ((sec0[54] == 'F' && sec0[55] == 'A' && sec0[56] == 'T') ||
@@ -356,6 +407,7 @@ bool is_fat_esp(PataDev* d) {
 BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (pinfo.cls != abi::kPciClassStorage || pinfo.sub != 0x01u) return nullptr;
 
+    usr::init_heap(&ring); // for the log
     const uint16_t pri_port = abi::pci_bar_port(pinfo, 0), sec_port = abi::pci_bar_port(pinfo, 2);
     const bool pri_native = (pinfo.prog_if & 0x01u) != 0u && pri_port != 0u;
     const bool sec_native = (pinfo.prog_if & 0x04u) != 0u && sec_port != 0u;
@@ -378,13 +430,13 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         for (uint8_t drv = 0; drv < 2u; ++drv) {
             uint64_t secs = 0;
             bool lba48 = false;
-            if (!identify_drive(ch_io[ch], ch_ctrl[ch], drv, &secs, &lba48)) continue;
+            if (!identify_drive(ring, ch_io[ch], ch_ctrl[ch], drv, &secs, &lba48)) continue;
             Cand c{ch_io[ch], ch_ctrl[ch], bm, drv, secs, lba48};
             if (!has_first) { first = c; has_first = true; }
             PataDev tmp{};
             tmp.io_base = c.io; tmp.ctrl_base = c.ctrl; tmp.drive = c.drv; tmp.lba48 = c.lba48; tmp.sectors = c.secs;
             // Prefer a non-FAT-ESP data disk (e.g., ext2 drive) over the read-only UEFI FAT ESP if present.
-            if (!is_fat_esp(&tmp)) {
+            if (!is_fat_esp(&tmp, ring)) {
                 chosen = c;
                 has_chosen = true;
                 break;
@@ -396,8 +448,9 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         chosen = first;
     }
 
-    PataDev& d = g_pata;
-    d = PataDev{};
+    auto* dev = usr::make<PataDev>();
+    if (!dev) return nullptr;
+    PataDev& d = *dev;
     d.io_base   = chosen.io;
     d.ctrl_base = chosen.ctrl;
     d.bm_base   = chosen.bm;
@@ -409,15 +462,9 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (d.bm_base != 0u) {
         for (uint32_t ch = 0; ch < 2u; ++ch) outb(static_cast<uint16_t>(bm_root + ch * 8u + kBmCmd), 0u); // no transfer goes on
         usr::pci_dma_on(ring, pinfo);
-        uint64_t pa = 0;
-        const uintptr_t va = blk_dma_va_base();
-        abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, 4096u, 0, 115);
-        sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-        if (usr::ring_call(ring, sqe) == 0 && pa != 0 && pa + 4096u <= 0xFFFFFFFFULL) {
-            d.dma    = reinterpret_cast<PataDmaPage*>(va);
-            d.dma_pa = static_cast<uint32_t>(pa);
-            d.dma_ok = true;
-        }
+        d.dma_ok = d.mem.alloc(ring, 4096u, kDma32);
+        d.dma    = reinterpret_cast<PataDmaPage*>(d.mem.va);
+        d.dma_pa = static_cast<uint32_t>(d.mem.pa);
     }
 
     d.base.name            = d.dma_ok ? "pata-dma" : "pata-pio";
@@ -426,6 +473,9 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.write_sector    = pata_write_sector;
     d.base.io_direct_batch = d.dma_ok ? pata_io_direct_batch : nullptr;
     d.base.io_direct_sg    = d.dma_ok ? pata_io_direct_sg : nullptr;
+    d.base.dma32           = true;
+    d.base.sync            = pata_sync;
+    d.base.release         = pata_release;
     return &d.base;
 }
 #else

@@ -36,6 +36,7 @@ bool has_result(uint16_t op) {
     case OpSampledImage: case OpImageFetch: case OpImage: case OpImageQuerySizeLod: case OpImageQuerySize:
     case OpImageQueryLevels: case OpImageQuerySamples: case OpImageGather: case OpImageDrefGather: case OpImageQueryLod: case OpBitcast: case OpCopyLogical: case OpSelect: case OpIAddCarry: case OpISubBorrow:
     case OpUMulExtended: case OpSMulExtended: case OpArrayLength: case OpImageRead: case OpImageTexelPointer:
+    case OpSubgroupAllKHR: case OpSubgroupAnyKHR: case OpSubgroupAllEqualKHR:
         return true;
     default: break;
     }
@@ -204,8 +205,14 @@ Src Front::vsrc(uint32_t vid, uint32_t slot) {
     }
     if (x.kind == kIdConst) {
         const uint32_t* l = cslot(vid, slot);
-        const uint32_t v[4] = {l[0], l[1], l[2], l[3]};
-        if (slot_comps(x.type, slot) == 1) return imm_s(v[0]);
+        uint32_t v[4] = {l[0], l[1], l[2], l[3]};
+        uint32_t reg = slot;
+        const uint8_t n = slot_comps(x.type, slot);
+        if (const Type* t = slot_type(x.type, reg); t && t->wide) { // doubles stay in pairs of words
+            if (n == 2) v[2] = v[0], v[3] = v[1];
+            return msrc(imm_lookup(v, false));
+        }
+        if (n == 1) return imm_s(v[0]);
         return imm4(v[0], v[1], v[2], v[3]);
     }
     fail(x.local && x.kind == kIdNone ? "use of undefined value" : "operand is not a value", vid);
@@ -267,7 +274,10 @@ bool Front::emit_block(const Block& b) {
         if (!in.wc) return fail("bad instruction length");
         work_ += in.wc;
         if (work_ > work_max_) return fail("shader too complex (inlining budget)");
+        const size_t first = out_->size();
         if (in.op != OpLine && in.op != OpNoLine && in.op != OpNop && !emit_inst(in)) return false;
+        if (in.wc > 2 && has_result(in.op) && deco(in[2]).flags & kDNoContract)
+            for (size_t i = first; i < out_->size(); ++i) (*out_)[i].exact = true;
         off += in.wc;
     }
     return ok();
@@ -296,6 +306,7 @@ bool Front::emit_inst(const In& in) {
         const Type* it = ok() && ii.kind == kIdRes ? ty(res_[ii.a].itype) : nullptr;
         if (it && it->kind == kTImage && it->sampled == 2) return image_size_cs(in);
     }
+    if (opt_.opengl && op == OpImageQuerySamples && in.wc >= 4 && storage(in[3])) return image_size_cs(in);
     switch (op) {
     case OpUndef: return define_const(in);
     case OpVariable: return define_var(in, true);
@@ -356,6 +367,17 @@ bool Front::emit_inst(const In& in) {
         if (in.op == OpEmitVertex) emit(Op::kNop).unit = 1; // output copies
         emit(in.op == OpEmitVertex ? Op::kEmit : Op::kEndPrim);
         return ok();
+    case OpEmitStreamVertex: case OpEndStreamPrimitive: {
+        uint32_t stream = 0;
+        if (m_.stage != Stage::kGeometry || !opt_.opengl) return fail("vertex streams unsupported", in.op);
+        if (in.wc < 2 || !const_u32(in[1], stream)) return fail("vertex stream is not a constant");
+        streams_ |= stream != 0, bad_stream_ |= stream >= kMaxVertexStreams;
+        if (in.op == OpEmitStreamVertex) emit(Op::kNop).unit = 1;
+        emit(in.op == OpEmitStreamVertex ? Op::kEmit : Op::kEndPrim).unit = static_cast<uint8_t>(stream % kMaxVertexStreams);
+        return ok();
+    }
+    case OpSubgroupAllKHR: case OpSubgroupAnyKHR: case OpSubgroupAllEqualKHR:
+        return opt_.opengl ? vote(in) : fail("unsupported instruction", op);
     default: break;
     }
     if (op >= OpAtomicLoad && op <= OpAtomicXor) return atomic(in);
@@ -373,6 +395,7 @@ bool Front::arith(const In& in) {
     const uint32_t rtype = in[1], rid = in[2];
     const Type* t = ty(rtype);
     if (!t) return false;
+    if (t->wide) return double_arith(in);
     if (op == OpSelect) {
         if (in.wc < 6) return fail("short instruction", op);
         const Type* ct = val_type(in[3]);
@@ -424,6 +447,7 @@ bool Front::arith(const In& in) {
             r = op2(Op::kAdd, n, abs(dx), abs(dy));
         } else {
             r = op1(op == OpDPdx || op == OpDPdxFine || op == OpDPdxCoarse ? Op::kDdx : Op::kDdy, n, a);
+            if (opt_.opengl && (op == OpDPdy || op == OpDPdyFine || op == OpDPdyCoarse)) r = op2(Op::kMul, n, r, imm_f(-1.0f)); // y points up
         }
         break;
     default:
@@ -520,6 +544,9 @@ bool Front::compare(const In& in) {
     const uint16_t op = in.op;
     const Type* t = ty(in[1]);
     if (!t || t->slots != 1 || t->scalar != kTBool || in.wc < 4) return fail("bad comparison", op);
+    const Type* at = val_type(in[3]);
+    if (!at) return false;
+    if (at->wide) return double_compare(in);
     const uint8_t n = t->comps;
     const Src a = vsrc(in[3]);
     if (op == OpIsNan || op == OpIsInf) {
@@ -564,6 +591,7 @@ bool Front::convert(const In& in) {
     const uint16_t op = in.op;
     const Type* t = ty(in[1]);
     const Type* at = in.wc >= 4 ? val_type(in[3]) : nullptr;
+    if (t && at && (t->wide || at->wide)) return double_convert(in);
     if (!t || !at || t->slots != 1 || at->slots != 1 || t->comps != at->comps) return fail("bad conversion", op);
     const uint8_t n = t->comps;
     const Src a = vsrc(in[3]);
@@ -638,6 +666,7 @@ bool Front::matrix_op(const In& in) {
     const uint32_t rtype = in[1], rid = in[2];
     const Type* t = ty(rtype);
     if (!t || in.wc < 4) return fail("bad matrix operation", op);
+    if (t->wide) return double_matrix(in);
     const Type* at = val_type(in[3]);
     const Type* bt = in.wc >= 5 ? val_type(in[4]) : nullptr;
     if (!at) return false;
@@ -705,7 +734,7 @@ bool Front::matrix_op(const In& in) {
 
 namespace {
 
-// Resolves a literal index path; comp = 0xff when no vector component is selected.
+// Resolves a literal index path; comp = 0xff when no vector component is selected, else that of the register at slot.
 bool walk_path(Front& f, uint32_t tid, const In& in, uint32_t first, uint32_t& slot, uint8_t& comp_sel, uint32_t& rtype) {
     slot = 0, comp_sel = 0xff;
     for (uint32_t i = first; i < in.wc; ++i) {
@@ -715,7 +744,7 @@ bool walk_path(Front& f, uint32_t tid, const In& in, uint32_t first, uint32_t& s
         switch (t->kind) {
         case kTVec:
             if (k >= t->comps) return f.fail("composite index out of range");
-            comp_sel = static_cast<uint8_t>(k), tid = t->elem;
+            slot += k >> 1 & t->wide, comp_sel = static_cast<uint8_t>(t->wide ? k & 1 : k), tid = t->elem;
             break;
         case kTMat:
         case kTArr: {
@@ -743,6 +772,8 @@ bool Front::composite(const In& in) {
     const uint32_t rtype = in[1], rid = in[2];
     const Type* t = ty(rtype);
     if (!t || t->slots == kNo || !t->slots || in.wc < 4) return fail("bad composite operation", op);
+    const bool vec_op = op == OpVectorShuffle || op == OpVectorExtractDynamic || op == OpVectorInsertDynamic;
+    if (t->wide && (vec_op || (op == OpCompositeConstruct && t->kind == kTVec))) return double_composite(in);
     switch (op) {
     case OpCompositeConstruct: {
         if (t->kind == kTVec) {
@@ -785,7 +816,7 @@ bool Front::composite(const In& in) {
         if (!is_value(in[3]) || !walk_path(*this, src.type, in, 4, slot, c, et)) return fail("bad OpCompositeExtract");
         if (et != rtype && !(ty(et) && ty(et)->kind == t->kind && ty(et)->slots == t->slots)) return fail("extract type mismatch");
         if (c != 0xff) {
-            set_src(rid, rtype, comp(vsrc(in[3], slot), c));
+            set_src(rid, rtype, comp_words(vsrc(in[3], slot), c, t->wide));
         } else if (src.kind == kIdVal) {
             set_val(rid, rtype, src.a + slot);
         } else {
@@ -811,8 +842,9 @@ bool Front::composite(const In& in) {
             uint8_t k[4];
             const uint8_t n = slot_comps(rtype, slot);
             for (uint8_t i = 0; i < n; ++i) s[i] = srcs_[base + slot], k[i] = i;
-            if (c >= n) return fail("bad insert component");
-            s[c] = vsrc(in[3]), k[c] = 0;
+            const uint8_t w = static_cast<uint8_t>(1u << ot->wide);
+            if (c * w >= n || ot->kind > kTFloat) return fail("bad insert component");
+            for (uint8_t i = 0; i < w; ++i) s[c * w + i] = vsrc(in[3]), k[c * w + i] = i;
             const Src g = gather(s, k, n);
             srcs_[base + slot] = g;
         } else {
@@ -862,26 +894,14 @@ bool Front::composite(const In& in) {
 // ---- memory ----
 
 uint8_t Front::res_kind(uint32_t var) {
-    uint32_t tid = vars_[var].type;
-    for (uint32_t i = 0; i <= kMaxTypeDepth; ++i) {
-        const Type* t = ty(tid);
-        if (!t) return kTVoid;
-        if (t->kind != kTArr) return t->kind;
-        tid = t->elem;
-    }
-    return kTVoid;
+    const Type* t = leaf_type(vars_[var].type);
+    return t ? t->kind : uint8_t{kTVoid};
 }
 
 bool Front::storage_var(uint32_t var) {
     if (vars_[var].sc == ScStorageBuffer) return true;
-    uint32_t tid = vars_[var].type;
-    for (uint32_t i = 0; i <= kMaxTypeDepth; ++i) {
-        const Type* t = ty(tid);
-        if (!t) return false;
-        if (t->kind != kTArr) return t->kind == kTStruct && t->block == 2;
-        tid = t->elem;
-    }
-    return false;
+    const Type* t = leaf_type(vars_[var].type);
+    return t && t->kind == kTStruct && t->block == 2;
 }
 
 uint32_t Front::cbuf_key(uint32_t var, uint32_t elem) {
@@ -910,7 +930,7 @@ bool Front::array_length(const In& in) {
     const Type* rt = ty(in[1]);
     const Type* vt = ty(v.type);
     if (!st || !rt || !vt || (v.backing != kBUbo && v.backing != kBSsbo) || !storage_var(p.var) ||
-        (vt->kind == kTArr ? vt->elem : v.type) != p.type || st->kind != kTStruct || !st->count ||
+        leaf_id(v.type) != p.type || st->kind != kTStruct || !st->count ||
         in[4] != st->count - 1 || rt->kind != kTInt || rt->sign)
         return fail("bad OpArrayLength");
     const Member mb = members_[st->first + in[4]];
@@ -923,7 +943,7 @@ bool Front::array_length(const In& in) {
         const uint32_t key = ss ? sbuf_key(q.var, q.elem, false) : cbuf_key(q.var, q.elem);
         if (key == kNo) return false;
         uint32_t& size_off = ss ? sbufs_[key].size_off : cbufs_[key].size_off;
-        if (size_off == kNo) size_off = nsizes_++ * 4;
+        if (size_off == kNo) size_off = size_slot(kSizeSbuf, key);
         const uint32_t so = size_off;
         const Src size = csrc(kSizesBuf, so / 16, swz_rep(static_cast<uint8_t>((so / 4) & 3)));
         Src n = op2(Op::kISub, 1, op2(Op::kUMax, 1, size, imm_s(off)), imm_s(off));
@@ -958,16 +978,29 @@ bool Front::materialize_input(Var& v) {
     return declare_array(v);
 }
 
-bool Front::dyn_index(Ptr& p, uint32_t idx_id, uint32_t scale, bool bytes) {
-    (void)bytes;
+// Adds idx * scale to the temp component sum names
+bool Front::index_sum(uint32_t& sum, uint8_t& sum_c, uint32_t idx_id, uint32_t scale) {
     const Type* it = val_type(idx_id);
     if (!it || it->kind != kTInt) return fail("bad dynamic index");
     Src i = comp(vsrc(idx_id), 0);
     if (scale != 1) i = is_pow2(scale) ? op2(Op::kShl, 1, i, imm_s(log2u(scale))) : op2(Op::kIMul, 1, i, imm_s(scale));
-    if (p.dyn != kNo) i = op2(Op::kIAdd, 1, rsrc(p.dyn, swz_rep(p.dyn_c)), i);
+    if (sum != kNo) i = op2(Op::kIAdd, 1, rsrc(sum, swz_rep(sum_c)), i);
     i = to_temp(i, 1);
-    p.dyn = i.index, p.dyn_c = swz_comp(i.swizzle, 0);
+    sum = i.index, sum_c = swz_comp(i.swizzle, 0);
     return ok();
+}
+
+bool Front::dyn_index(Ptr& p, uint32_t idx_id, uint32_t scale) { return index_sum(p.dyn, p.dyn_c, idx_id, scale); }
+
+bool Front::dyn_elem(Ptr& p, uint32_t idx_id, uint32_t scale) {
+    uint32_t step = scale;
+    if (p.edyn != kNo)
+        for (uint32_t a = p.estep; a;) { // greatest common divisor
+            const uint32_t r = step % a;
+            step = a, a = r;
+        }
+    p.estep = step;
+    return index_sum(p.edyn, p.edyn_c, idx_id, scale);
 }
 
 Src Front::dyn_rel(const Ptr& p, Src s) {
@@ -990,9 +1023,9 @@ bool Front::access_chain(const In& in) {
         if (!cst && !is_value(xi)) return fail("bad access chain index", xi);
         const bool sh = v.backing == kBShared;
         const bool buf = v.backing == kBUbo || v.backing == kBPush || v.backing == kBSsbo || sh;
-        const bool reg = v.backing == kBReg || v.backing == kBOut, tio = tess_io(v);
+        const bool tio = tess_io(v);
         auto dyn_slots = [&](uint32_t n, uint32_t step) {
-            if (!dyn_index(p, xi, step, false)) return false;
+            if (!dyn_index(p, xi, step)) return false;
             if (!p.dlen) p.dfirst = p.off, p.dlen = n * step, p.dstep = step;
             for (uint32_t a = step; a;) { // greatest common divisor
                 const uint32_t r = p.dstep % a;
@@ -1016,9 +1049,10 @@ bool Front::access_chain(const In& in) {
             } else if (buf) {
                 if (mb.d.offset == kNo) return fail("block member without Offset");
                 if (p.dyn == kNo && uint64_t{p.off} + mb.d.offset > (1u << 28)) return fail("offset too large");
+                p.inner = 1;
                 p.off += mb.d.offset, p.mstride = mb.d.matrix_stride, p.row_major = (mb.d.flags & kDRowMajor) != 0;
             } else if (v.backing != kBRes) {
-                p.off += mb.slot;
+                p.off += mb.slot, p.elem += mb.elem;
             } else {
                 return fail("bad resource access chain");
             }
@@ -1030,23 +1064,28 @@ bool Front::access_chain(const In& in) {
             const Type* e = ty(t->elem);
             if (!e) return false;
             const uint32_t eslots = e->slots, eelems = e->elems, stride = sh ? mem_size(t->elem) : t->stride, len = t->count, et = t->elem;
-            if (v.backing == kBRes && !cst) {
-                if (p.dyn != kNo || !dyn_index(p, xi, eelems, false)) return fail("unsupported dynamic descriptor indexing");
-            } else if ((v.backing == kBUbo || v.backing == kBSsbo) && p.type == v.type && !cst) {
-                const Type* xt = val_type(xi);
-                if (t->kind != kTArr || p.edyn != kNo || !xt || xt->kind != kTInt) return fail("bad dynamic block array index");
-                const Src s = to_temp(comp(vsrc(xi), 0), 1);
-                p.edyn = s.index, p.edyn_c = swz_comp(s.swizzle, 0), p.ecount = len;
-            } else if (v.backing == kBRes || ((v.backing == kBUbo || v.backing == kBSsbo) && p.type == v.type)) {
-                if (t->kind == kTArr && k >= len) return fail("descriptor index out of range");
-                p.elem += k * (v.backing == kBRes ? eelems : 1);
+            const bool desc = v.backing == kBRes || ((v.backing == kBUbo || v.backing == kBSsbo) && !p.inner);
+            if (desc || (v.backing == kBUni && eelems)) {
+                if (t->kind != kTArr || (cst && k >= len)) return fail("descriptor index out of range");
+                if (cst) p.elem += k * eelems;
+                else if (!dyn_elem(p, xi, eelems)) return false;
+            }
+            if (desc) {
+            } else if (v.backing == kBUni) {
+                if (t->kind != kTArr || (cst && k >= len)) return fail("constant index out of range");
+                if (cst) p.off += k * eslots;
+                else if (eslots && !dyn_index(p, xi, eslots)) return false;
+            } else if (v.backing == kBCounter) {
+                if (t->kind != kTArr || (cst && k >= len)) return fail("constant index out of range");
+                if (cst) p.off += k * eslots * 4;
+                else if (!dyn_index(p, xi, eslots * 4)) return false;
             } else if (buf) {
                 if (!stride || stride == kNo) return fail("array without ArrayStride");
                 if (cst) {
                     if (p.dyn == kNo && uint64_t{p.off} + uint64_t{k} * stride > (1u << 28)) return fail("offset too large");
                     p.off += k * stride;
                 } else {
-                    if (!dyn_index(p, xi, stride, true)) return false;
+                    if (!dyn_index(p, xi, stride)) return false;
                     p.dyn16 &= stride % 16 == 0;
                 }
             } else {
@@ -1063,56 +1102,55 @@ bool Front::access_chain(const In& in) {
                     if (!dyn_slots(len, eslots)) return false;
                 } else {
                     if (v.backing == kBIn && !materialize_input(v)) return false;
-                    if (!declare_array(vars_[p.var]) || !dyn_index(p, xi, eslots, false)) return false;
+                    if (!declare_array(vars_[p.var]) || !dyn_index(p, xi, eslots)) return false;
                 }
             }
             p.type = et;
             break;
         }
         case kTMat: {
-            const uint32_t ms = sh ? t->comps * 4u : p.mstride, cols = t->count, et = t->elem;
+            const uint32_t ms = sh ? t->comps * comp_bytes(t) : p.mstride, cols = t->count, et = t->elem, regs = t->slots / cols;
             if (buf) {
                 if (!ms) return fail("matrix without MatrixStride");
-                const uint32_t step = p.row_major ? 4 : ms;
+                const uint32_t step = p.row_major ? comp_bytes(t) : ms;
                 if (cst) {
                     if (k >= cols) return fail("column index out of range");
                     p.off += k * step;
                 } else {
-                    if (!dyn_index(p, xi, step, true)) return false;
+                    if (!dyn_index(p, xi, step)) return false;
                     p.dyn16 &= step % 16 == 0;
                 }
                 if (p.row_major) p.cstride = ms;
             } else if (cst) {
                 if (k >= cols) return fail("column index out of range");
-                p.off += k;
+                p.off += k * regs;
             } else if (tio) {
-                if (!dyn_slots(cols, 1)) return false;
+                if (!dyn_slots(cols, regs)) return false;
             } else {
                 if (v.backing == kBIn && !materialize_input(v)) return false;
-                if (!declare_array(vars_[p.var]) || !dyn_index(p, xi, 1, false)) return false;
+                if ((v.backing != kBUni && !declare_array(vars_[p.var])) || !dyn_index(p, xi, regs)) return false;
             }
             p.type = et;
             break;
         }
         case kTVec: {
-            const uint32_t et = t->elem;
+            const uint32_t et = t->elem, step = p.cstride ? p.cstride : comp_bytes(t);
             p.vcomps = t->comps;
             if (buf) {
                 if (cst) {
                     if (k >= t->comps) return fail("component index out of range");
-                    p.off += k * p.cstride;
+                    p.off += k * step;
                 } else {
-                    if (!dyn_index(p, xi, p.cstride, true)) return false;
+                    if (!dyn_index(p, xi, step)) return false;
                     p.dyn16 = 0;
                 }
             } else if (cst) {
                 if (k >= t->comps) return fail("component index out of range");
-                p.comp = static_cast<uint8_t>(k);
+                p.off += k >> 1 & t->wide, p.comp = static_cast<uint8_t>(t->wide ? k & 1 : k);
             } else {
                 const Src s = to_temp(comp(vsrc(xi), 0), 1);
                 p.dcomp = s.index, p.dcomp_c = swz_comp(s.swizzle, 0);
             }
-            (void)reg;
             p.type = et;
             break;
         }
@@ -1123,7 +1161,7 @@ bool Front::access_chain(const In& in) {
     const Type* rt = ty(in[1]);
     if (!rt || rt->kind != kTPtr || rt->elem != p.type) return fail("access chain result type mismatch");
     const Var& v = vars_[p.var];
-    if (v.backing == kBReg || v.backing == kBOut || v.backing == kBIn || v.backing == kBControl) {
+    if (v.backing == kBReg || v.backing == kBOut || v.backing == kBIn || v.backing == kBControl || (v.backing == kBUni && ty(p.type) && !ty(p.type)->elems)) {
         const Type* vt = ty(v.type);
         const Type* pt = ty(p.type);
         if (!vt || !pt || pt->slots == kNo || uint64_t{p.off} + (p.comp != 0xff || p.dcomp != kNo ? 1 : pt->slots) > vt->slots)
@@ -1155,7 +1193,7 @@ bool Front::interpolate(uint32_t rid, uint32_t type, uint32_t pid, Op op, const 
     Ptr p = ptrs_[pi.a];
     Var& v = vars_[p.var];
     const Type *t = ty(type), *vt = ty(v.type);
-    if (v.sc != ScInput || m_.stage != Stage::kFragment || !t || t->slots != 1 || !vt) return fail("bad interpolation operand");
+    if (v.sc != ScInput || m_.stage != Stage::kFragment || !t || t->slots != 1 || t->wide || !vt) return fail("bad interpolation operand");
     if (!map_input(v)) return false;
     const uint32_t n = vt->slots;
     auto one = [&](uint32_t dst, uint32_t s) {
@@ -1192,6 +1230,8 @@ bool Front::load_ptr(const Ptr& p0, uint32_t rid, uint32_t type) {
     if (!t) return false;
     switch (v.backing) {
     case kBRes: return load_res(p, rid, type);
+    case kBUni: return uni_load(p, rid, type);
+    case kBCounter: return fail("load from an atomic counter");
     case kBSsbo:
     case kBShared:
         if (!t->slots || t->slots == kNo || p.texel != kNo) return fail("bad memory load type");
@@ -1216,19 +1256,24 @@ bool Front::load_ptr(const Ptr& p0, uint32_t rid, uint32_t type) {
     case kBIn:
         if (tess_io(v) && (p.vdyn != kNo || p.dyn != kNo)) return tess_load(p, rid, type);
         if (!map_input(v)) return false;
-        if (p.vdyn != kNo) {
-            const uint32_t n = t->slots, r = val_temps(rid, type, n);
+        if (p.vdyn != kNo || p.comp != 0xff || p.dcomp != kNo) {
+            const bool whole = p.comp == 0xff && p.dcomp == kNo;
+            const uint32_t n = whole ? t->slots : p.dcomp != kNo && t->wide ? (p.vcomps + 1u) / 2 : 1, r = p.vdyn != kNo ? temp(n) : 0;
+            Src at[2];
+            const uint32_t words = uint32_t{p.comp != 0xff ? p.comp + 1u : p.vcomps} << t->wide;
             for (uint32_t s = 0; s < n && ok(); ++s) {
                 Src src = srcs_[v.base + p.off + s];
-                if (src.file == File::kInput) src.rel = p.vdyn, src.rel_comp = p.vdyn_c;
-                if (p.comp != 0xff) src = comp(src, p.comp);
-                else if (p.dcomp != kNo) src = sel_comp(to_temp(src, p.vcomps), rsrc(p.dcomp, swz_rep(p.dcomp_c)), p.vcomps);
-                emit(Op::kMov, rdst(r + s, slot_mask(type, s)), src);
+                if (p.vdyn != kNo) {
+                    if (src.file == File::kInput) src.rel = p.vdyn, src.rel_comp = p.vdyn_c;
+                    emit(Op::kMov, rdst(r + s, whole ? slot_mask(type, s) : mask_n(words - 4 * s)), src);
+                    src = rsrc(r + s);
+                }
+                if (!whole) at[s] = src;
             }
-        } else if (p.comp != 0xff) {
-            set_src(rid, type, comp(srcs_[v.base + p.off], p.comp));
-        } else if (p.dcomp != kNo) {
-            set_src(rid, type, sel_comp(srcs_[v.base + p.off], rsrc(p.dcomp, swz_rep(p.dcomp_c)), p.vcomps));
+            if (!whole) return set_comp(rid, type, p, at), ok();
+            const uint32_t b = srcs_alloc(n);
+            for (uint32_t s = 0; s < n && ok(); ++s) srcs_[b + s] = rsrc(r + s);
+            if (ok()) set_val(rid, type, b);
         } else {
             set_val(rid, type, v.base + p.off);
         }
@@ -1238,9 +1283,11 @@ bool Front::load_ptr(const Ptr& p0, uint32_t rid, uint32_t type) {
     if (!t->slots || t->slots == kNo) return fail("bad load type");
     const Src at = dyn_rel(p, rsrc(v.base + p.off));
     if (p.comp != 0xff) {
-        set_src(rid, type, op1(Op::kMov, 1, comp(at, p.comp)));
+        set_src(rid, type, op1(Op::kMov, t->wide ? 2 : 1, comp_words(at, p.comp, t->wide)));
     } else if (p.dcomp != kNo) {
-        set_src(rid, type, sel_comp(at, rsrc(p.dcomp, swz_rep(p.dcomp_c)), p.vcomps));
+        Src v2[2] = {at, at};
+        ++v2[1].index;
+        set_comp(rid, type, p, v2);
     } else {
         const uint32_t n = t->slots, r = val_temps(rid, type, n);
         for (uint32_t s = 0; s < n && ok(); ++s) {
@@ -1267,7 +1314,7 @@ void Front::mark_written(const Ptr& p, uint32_t type) {
     const Type* vt = ty(v.type);
     const Type* t = ty(type);
     if (!vt || !t) return;
-    uint32_t first = p.off, n = p.comp != 0xff || p.dcomp != kNo ? 1 : t->slots;
+    uint32_t first = p.off, n = p.comp != 0xff ? 1 : p.dcomp == kNo ? t->slots : t->wide ? (p.vcomps + 1u) / 2 : 1;
     if (p.dyn != kNo) first = 0, n = vt->slots;
     for (uint32_t s = 0; s < n && first + s < vt->slots; ++s) written_[v.wbase + first + s] = 1;
 }
@@ -1307,12 +1354,16 @@ bool Front::store_ptr(const Ptr& p, uint32_t vid, uint32_t slot0) {
     Dst d{File::kTemp, kMaskAll, false, 0, v.base + p.off, kNoRel};
     if (p.dyn != kNo) d.rel = p.dyn, d.rel_comp = p.dyn_c;
     if (p.comp != 0xff) {
-        d.mask = static_cast<uint8_t>(1u << p.comp);
-        emit(Op::kMov, d, comp(vsrc(vid, slot0), 0));
+        d.mask = static_cast<uint8_t>(t->wide ? 3u << 2 * p.comp : 1u << p.comp);
+        emit(Op::kMov, d, comp_words(vsrc(vid, slot0), 0, t->wide));
     } else if (p.dcomp != kNo) {
         const Src eq = op2(Op::kIEq, 4, rsrc(p.dcomp, swz_rep(p.dcomp_c)), imm4(0, 1, 2, 3));
-        d.mask = mask_n(p.vcomps);
-        emit(Op::kSel, d, eq, comp(vsrc(vid, slot0), 0), dyn_rel(p, rsrc(v.base + p.off)));
+        const uint32_t words = uint32_t{p.vcomps} << t->wide;
+        for (uint32_t r = 0; 4 * r < words; ++r, ++d.index) {
+            d.mask = mask_n(words - 4 * r);
+            const Src c = !t->wide ? eq : r ? swizzled(eq, swz(2, 2, 3, 3)) : swizzled(eq, swz(0, 0, 1, 1));
+            emit(Op::kSel, d, c, comp_words(vsrc(vid, slot0), 0, t->wide), dyn_rel(p, rsrc(v.base + p.off + r)));
+        }
     } else {
         for (uint32_t s = 0; s < t->slots && ok(); ++s) {
             Dst ds = d;
@@ -1361,7 +1412,7 @@ bool Front::buf_load(const Ptr& p0, uint32_t type, uint32_t out_base, uint32_t d
                 if (mb.d.offset == kNo) return fail("block member without Offset");
                 const uint64_t off = uint64_t{it.off} + mb.d.offset;
                 if (off > (1u << 28)) return fail("offset too large");
-                st.push({mb.type, static_cast<uint32_t>(off), 4, mb.d.matrix_stride, it.slot + mb.slot, static_cast<uint8_t>((mb.d.flags & kDRowMajor) != 0)});
+                st.push({mb.type, static_cast<uint32_t>(off), 0, mb.d.matrix_stride, it.slot + mb.slot, static_cast<uint8_t>((mb.d.flags & kDRowMajor) != 0)});
             }
             continue;
         case kTArr: {
@@ -1369,77 +1420,80 @@ bool Front::buf_load(const Ptr& p0, uint32_t type, uint32_t out_base, uint32_t d
             if (!e || !t->stride) return fail("array without ArrayStride");
             const uint32_t es = e->slots, cnt = t->count, stride = t->stride, et = t->elem;
             if (uint64_t{it.off} + uint64_t{stride} * cnt > (1u << 28)) return fail("offset too large");
-            for (uint32_t i = cnt; i-- > 0;) st.push({et, it.off + i * stride, 4, it.mstride, it.slot + i * es, it.row_major});
+            for (uint32_t i = cnt; i-- > 0;) st.push({et, it.off + i * stride, 0, it.mstride, it.slot + i * es, it.row_major});
             continue;
         }
         case kTMat: {
             if (!it.mstride) return fail("matrix without MatrixStride");
-            const uint32_t cols = t->count, et = t->elem;
+            const uint32_t cols = t->count, et = t->elem, regs = t->slots / cols, cb = comp_bytes(t);
             if (uint64_t{it.off} + uint64_t{it.mstride} * 4 > (1u << 28)) return fail("offset too large");
             for (uint32_t c = cols; c-- > 0;)
-                st.push({et, it.off + (it.row_major ? c * 4 : c * it.mstride), it.row_major ? it.mstride : 4, it.mstride, it.slot + c, 0});
+                st.push({et, it.off + c * (it.row_major ? cb : it.mstride), it.row_major ? it.mstride : 0, it.mstride, it.slot + c * regs, 0});
             continue;
         }
         case kTBool: case kTInt: case kTFloat: case kTVec: break;
         default: return fail("bad buffer member type");
         }
-        const uint8_t n = t->comps;
-        uint32_t boff[4];
-        for (uint8_t k = 0; k < n; ++k) {
-            boff[k] = it.off + k * it.cstride;
-            if (boff[k] & 3) return fail("misaligned buffer member");
-        }
-        // Slots past the largest constant buffer (runtime arrays) read 0.
-        constexpr uint32_t lim = kMaxStorageBufferBytes / 16;
-        bool big = false;
-        for (uint8_t k = 0; k < n; ++k) big |= (boff[k] >> 4) >= lim;
-        Src out;
-        if (p0.dyn == kNo || (shr != kNo && !big)) {
-            bool one = !big;
-            for (uint8_t k = 1; k < n; ++k) one &= (boff[k] >> 4) == (boff[0] >> 4);
-            for (uint8_t k = 0; k < n; ++k)
-                if ((boff[k] >> 4) < lim && (boff[k] >> 4) > max_slot) max_slot = boff[k] >> 4;
-            auto csrc_at = [&](uint32_t slot, uint8_t sw) {
-                Src s = csrc(buf, slot, sw);
-                if (shr != kNo) s.rel = shr, s.rel_comp = shr_c;
-                return s;
-            };
-            uint8_t lane[4] = {0, 0, 0, 0};
-            for (uint8_t k = 0; k < n; ++k) lane[k] = static_cast<uint8_t>((boff[k] >> 2) & 3);
-            for (uint8_t k = n; k < 4; ++k) lane[k] = lane[n - 1];
-            if (one && shr == kNo) {
-                out = csrc_at(boff[0] >> 4, swz(lane[0], lane[1], lane[2], lane[3]));
+        const uint32_t regs = t->slots, cstride = it.cstride ? it.cstride : comp_bytes(t);
+        const bool wide = t->wide;
+        for (uint32_t r = 0; r < regs && ok(); ++r) {
+            const uint8_t n = slot_comps(it.tid, r);
+            uint32_t boff[4];
+            for (uint8_t k = 0; k < n; ++k) {
+                boff[k] = it.off + (wide ? (2 * r + k / 2) * cstride + (k & 1) * 4 : k * cstride);
+                if (boff[k] & 3) return fail("misaligned buffer member");
+            }
+            // Slots past the largest constant buffer (runtime arrays) read 0.
+            constexpr uint32_t lim = kMaxStorageBufferBytes / 16;
+            bool big = false;
+            for (uint8_t k = 0; k < n; ++k) big |= (boff[k] >> 4) >= lim;
+            Src out;
+            if (p0.dyn == kNo || (shr != kNo && !big)) {
+                bool one = !big;
+                for (uint8_t k = 1; k < n; ++k) one &= (boff[k] >> 4) == (boff[0] >> 4);
+                for (uint8_t k = 0; k < n; ++k)
+                    if ((boff[k] >> 4) < lim && (boff[k] >> 4) > max_slot) max_slot = boff[k] >> 4;
+                auto csrc_at = [&](uint32_t slot, uint8_t sw) {
+                    Src s = csrc(buf, slot, sw);
+                    if (shr != kNo) s.rel = shr, s.rel_comp = shr_c;
+                    return s;
+                };
+                uint8_t lane[4] = {0, 0, 0, 0};
+                for (uint8_t k = 0; k < n; ++k) lane[k] = static_cast<uint8_t>((boff[k] >> 2) & 3);
+                for (uint8_t k = n; k < 4; ++k) lane[k] = lane[n - 1];
+                if (one && shr == kNo) {
+                    out = csrc_at(boff[0] >> 4, swz(lane[0], lane[1], lane[2], lane[3]));
+                } else {
+                    const uint32_t tt = temp();
+                    uint8_t done = 0;
+                    for (uint8_t k = 0; k < n; ++k) {
+                        if (done & (1u << k)) continue;
+                        uint8_t m = 0, sw[4] = {0, 0, 0, 0};
+                        for (uint8_t j = k; j < n; ++j)
+                            if ((boff[j] >> 4) == (boff[k] >> 4)) m |= static_cast<uint8_t>(1u << j), sw[j] = lane[j];
+                        done |= m;
+                        if ((boff[k] >> 4) >= lim) emit(Op::kMov, rdst(tt, m), imm_s(0));
+                        else emit(Op::kMov, rdst(tt, m), csrc_at(boff[k] >> 4, swz(sw[0], sw[1], sw[2], sw[3])));
+                    }
+                    out = rsrc(tt);
+                }
             } else {
+                // Dynamic offset not known to be vec4 aligned: select each component.
                 const uint32_t tt = temp();
-                uint8_t done = 0;
                 for (uint8_t k = 0; k < n; ++k) {
-                    if (done & (1u << k)) continue;
-                    uint8_t m = 0, sw[4] = {0, 0, 0, 0};
-                    for (uint8_t j = k; j < n; ++j)
-                        if ((boff[j] >> 4) == (boff[k] >> 4)) m |= static_cast<uint8_t>(1u << j), sw[j] = lane[j];
-                    done |= m;
-                    if ((boff[k] >> 4) >= lim) emit(Op::kMov, rdst(tt, m), imm_s(0));
-                    else emit(Op::kMov, rdst(tt, m), csrc_at(boff[k] >> 4, swz(sw[0], sw[1], sw[2], sw[3])));
+                    const Src byte = op2(Op::kIAdd, 1, rsrc(p0.dyn, swz_rep(p0.dyn_c)), imm_s(boff[k]));
+                    const Src slot = op2(Op::kUShr, 1, byte, imm_s(4));
+                    const Src lane = op2(Op::kAnd, 1, op2(Op::kUShr, 1, byte, imm_s(2)), imm_s(3));
+                    Src c = csrc(buf, 0);
+                    c.rel = slot.index, c.rel_comp = 0;
+                    const Src v4 = op1(Op::kMov, 4, c);
+                    const Src x = sel_comp(v4, lane, 4);
+                    emit(Op::kMov, rdst(tt, static_cast<uint8_t>(1u << k)), comp(x, 0));
                 }
                 out = rsrc(tt);
             }
-        } else {
-            // Dynamic offset not known to be vec4 aligned: select each component.
-            const uint32_t tt = temp();
-            for (uint8_t k = 0; k < n; ++k) {
-                const Src byte = op2(Op::kIAdd, 1, rsrc(p0.dyn, swz_rep(p0.dyn_c)), imm_s(boff[k]));
-                const Src slot = op2(Op::kUShr, 1, byte, imm_s(4));
-                const Src lane = op2(Op::kAnd, 1, op2(Op::kUShr, 1, byte, imm_s(2)), imm_s(3));
-                Src c = csrc(buf, 0);
-                c.rel = slot.index, c.rel_comp = 0;
-                const Src v4 = op1(Op::kMov, 4, c);
-                const Src x = sel_comp(v4, lane, 4);
-                emit(Op::kMov, rdst(tt, static_cast<uint8_t>(1u << k)), comp(x, 0));
-            }
-            max_slot = 0;
-            out = rsrc(tt);
+            srcs_[out_base + it.slot + r] = wide ? word_pairs(out, n) : out;
         }
-        srcs_[out_base + it.slot] = out;
     }
     st.resize(st_base);
     if (st.failed()) return fail("out of memory");

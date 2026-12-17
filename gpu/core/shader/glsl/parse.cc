@@ -258,24 +258,30 @@ struct Parser {
     Type arith(Bop op, uint32_t& l, uint32_t& r, const Token& at);
     Type int_arith(Bop op, uint32_t& l, uint32_t& r, const Token& at);
     bool to_uint(uint32_t& l, uint32_t& r, Type& a, Type& b);
-    // The only function found or, since GLSL 4.00, the one that converts fewer of n arguments than any other and none
-    // that the other does not; kNone if it is ambiguous
-    template <class F> uint32_t best_of(const Vec<uint32_t>& found, uint32_t n, const F& exact) const {
+    // The only function found or, since GLSL 4.00, the one that is better than every other for an argument and worse for
+    // none: better(f, g, i) for argument i; kNone if it is ambiguous
+    template <class F> uint32_t best_of(const Vec<uint32_t>& found, uint32_t n, const F& better) const {
         if (found.size() == 1) return found[0];
-        auto better = [&](uint32_t f, uint32_t g) {
-            bool less = false;
+        auto wins = [&](uint32_t f, uint32_t g) {
+            bool some = false;
             for (uint32_t i = 0; i < n; ++i) {
-                if (!exact(f, i) && exact(g, i)) return false;
-                less |= exact(f, i) && !exact(g, i);
+                if (better(g, f, i)) return false;
+                some |= better(f, g, i);
             }
-            return less;
+            return some;
         };
         for (uint32_t f : found) {
-            bool first = ext[kExtGpuShader5];
-            for (uint32_t g : found) first = first && (f == g || better(f, g));
+            bool first = ext[kExtGpuShader5] || ext[kExtFp64];
+            for (uint32_t g : found) first = first && (f == g || wins(f, g));
             if (first) return f;
         }
         return kNone;
+    }
+    // Whether argument i of type t is better passed to f than to g; outputs convert the other way round
+    bool arg_better(const Type& t, uint32_t f, uint32_t g, uint32_t i) const {
+        const Symbol& a = sh.syms[sh.lists[sh.fns[f].params + i]];
+        const Type& b = sh.syms[sh.lists[sh.fns[g].params + i]].type;
+        return a.qual == Qual::kOut ? a.type == t && b != t : conv_better(t, a.type, b);
     }
     uint32_t logical(T op, uint32_t l, uint32_t r, const Token& at);
     uint32_t assign(Bop op, uint32_t l, uint32_t r, const Token& at);
@@ -310,6 +316,7 @@ struct Parser {
     bool layout_value(uint32_t& out);
     uint8_t xfb_buffer(const Quals& q, uint8_t def);
     uint8_t check_component(const Quals& q, const Type& t, const Token& nm);
+    void check_xfb_offset(const Type& t, uint32_t offset, const Token& nm);
     bool check_layout(const Quals& q);
     uint32_t init_list(Type t);
     // GLSL 4.20: qualifiers in any order and the other changes of GL_ARB_shading_language_420pack
@@ -555,8 +562,8 @@ Type Parser::arith(Bop op, uint32_t& l, uint32_t& r, const Token& at) {
         return err_type();
     }
     if (a.base != b.base && !to_uint(l, r, a, b)) {
-        if (b.base == Base::kFloat && allow_conv()) l = conv(l, a = a.with(Base::kFloat));
-        else if (a.base == Base::kFloat && allow_conv()) r = conv(r, b = b.with(Base::kFloat));
+        if ((b.dbl() || (b.real() && !a.dbl())) && allow_conv()) l = conv(l, a = a.with(b.base));
+        else if (a.real() && allow_conv()) r = conv(r, b = b.with(a.base));
         else {
             type_error(l, "operand types do not match:", a, " and ", &b);
             return err_type();
@@ -565,9 +572,9 @@ Type Parser::arith(Bop op, uint32_t& l, uint32_t& r, const Token& at) {
     if (a.scalar()) return b;
     if (b.scalar()) return a;
     if (op == kMul && (a.matrix() || b.matrix())) {
-        if (a.matrix() && b.matrix() && a.cols == b.rows) return mk(Base::kFloat, a.rows, b.cols);
-        if (a.vector() && b.matrix() && a.rows == b.rows) return mk(Base::kFloat, b.cols);
-        if (a.matrix() && b.vector() && a.cols == b.rows) return mk(Base::kFloat, a.rows);
+        if (a.matrix() && b.matrix() && a.cols == b.rows) return mk(a.base, a.rows, b.cols);
+        if (a.vector() && b.matrix() && a.rows == b.rows) return mk(a.base, b.cols);
+        if (a.matrix() && b.vector() && a.cols == b.rows) return mk(a.base, a.rows);
     } else if (a == b) {
         return a;
     }
@@ -993,8 +1000,8 @@ uint32_t Parser::user_call(uint32_t name, Vec<uint32_t>& args, const Token& at) 
             if (ok) found.push(f);
         }
     }
-    auto exact = [&](uint32_t f, uint32_t i) { return sh.syms[sh.lists[sh.fns[f].params + i]].type == ty(args[i]); };
-    const uint32_t best = best_of(found, static_cast<uint32_t>(args.size()), exact);
+    auto better = [&](uint32_t f, uint32_t g, uint32_t i) { return arg_better(ty(args[i]), f, g, i); };
+    const uint32_t best = best_of(found, static_cast<uint32_t>(args.size()), better);
     if (found.empty()) {
         Str m;
         m << "no matching overload for call to '" << shown(sh.names.str(name)) << "'";
@@ -1116,6 +1123,17 @@ uint32_t Parser::call(uint32_t name, Vec<uint32_t>& args, const Token& at) {
                                                      ext.data(), bm, &msg)
                                    : (is_builtin_fn(sh, nm) ? -1 : 0);
     if (user && r != 1) return user_call(name, args, at);
+    if (r == 1 && is_interpolate(bm.in) && sh.version >= 440) {
+        // Components selected from an interpolant are those of the result (GLSL 4.40, vector subscripts 4.60)
+        Node sel = sh.nodes[args[0]];
+        if (sel.kind == NK::kSwizzle || (sel.kind == NK::kIndex && ty(sel.a).vector())) {
+            args[0] = sel.a;
+            sel.a = call(name, args, at);
+            if (erroneous(sel.a)) return sel.a;
+            sh.nodes.push(sel);
+            return static_cast<uint32_t>(sh.nodes.size() - 1);
+        }
+    }
     if (r == 1) {
         for (uint32_t i = 0; i < bm.n; ++i)
             if (bm.conv_mask & (1u << i)) args[i] = conv(args[i], bm.params[i]);
@@ -1378,6 +1396,12 @@ uint32_t Parser::primary() {
     case T::kIntLit: advance(); return cnode(mk(Base::kInt), &t.val, 1, t);
     case T::kUintLit: advance(); return cnode(mk(Base::kUint), &t.val, 1, t);
     case T::kFloatLit: advance(); return cnode(mk(Base::kFloat), &t.val, 1, t);
+    case T::kDoubleLit: {
+        uint32_t w[2];
+        put_double(w, parse_double(sh.names.str(t.val)));
+        advance();
+        return cnode(mk(Base::kDouble), w, 2, t);
+    }
     case T::kTrue:
     case T::kFalse: {
         advance();
@@ -1802,7 +1826,7 @@ bool Parser::parse_quals(Quals& q) {
         }
         const uint16_t interp = is(T::kFlat) ? kSymFlat : is(T::kSmooth) ? kSymSmooth : is(T::kNoPerspective) ? kSymNoPersp : 0;
         // GL_EXT_gpu_shader4 also takes a global 'out' for fragment shader outputs (Mesa ast_to_hir.cpp)
-        const bool io = (v130() && (is(T::kIn) || is(T::kOut) || is(T::kInout))) || ((is(T::kIn) || is(T::kOut)) && (t.flags & kTokIo) && global()) ||
+        const bool io = (v130() && (is(T::kIn) || is(T::kOut) || is(T::kInout))) || ((is(T::kIn) || is(T::kOut)) && ((t.flags & kTokIo) || sh.stage == Stage::kTessCtrl || sh.stage == Stage::kTessEval) && global()) ||
                         (fs && ext[kExtGpuShader4] && is(T::kOut) && global());
         const bool storage = io || is(T::kConst) || is(T::kAttribute) || is(T::kUniform) || is(T::kVarying) || is(T::kBuffer) || is(T::kShared);
         const uint8_t prec = any_order() ? prec_qual(t.kind) : 0;
@@ -2001,7 +2025,7 @@ bool Parser::block_members(const Quals& q, Vec<Member>& mem, bool& oversize) {
             if (!expect(T::kIdent, "expected member name")) return false;
             const Type t = array_suffix(base);
             if (t.err()) return false;
-            if (t.unsized() && !buf) error(nm, "uniform block member arrays must be sized");
+            if (t.unsized() && !buf && sh.es3) error(nm, "uniform block member arrays must be sized");
             if (is(T::kAssign)) {
                 error(cur(), "block members cannot be initialized");
                 return false;
@@ -2276,7 +2300,7 @@ void Parser::stage_layout(const Quals& q) {
 // Shader inputs and outputs are numeric, from GLSL 1.50 on also structures of such members
 bool Parser::io_base_ok(const Type& t) const {
     if (t.base == Base::kStruct) return sh.v150() && !has_base(sh, t, Base::kBool) && !has_sampler(sh, t);
-    return t.base == Base::kFloat || (t.integer() && int130());
+    return t.real() || (t.integer() && int130());
 }
 
 // Redeclaration of the built-in block: gives arrays their size and hides the members it leaves out
@@ -2372,8 +2396,7 @@ void Parser::io_block(const Quals& q) {
             if (s.type.err()) break;
             if (!io_base_ok(s.type.base_elem())) error(mt, "interface block members must be numeric");
             const uint16_t interp = mq.interp ? mq.interp : q.interp;
-            const bool ints = s.type.integer() || (s.type.base == Base::kStruct && (has_base(sh, s.type, Base::kInt) || has_base(sh, s.type, Base::kUint)));
-            if (ints && sh.stage == Stage::kFragment && interp != kSymFlat) error(n, "integer fragment shader inputs must be qualified 'flat'");
+            if (needs_flat(sh, s.type) && sh.stage == Stage::kFragment && interp != kSymFlat) error(n, "integer and double fragment shader inputs must be qualified 'flat'");
             s.stream = stream;
             s.flags = static_cast<uint16_t>(kSymGlobal | interp | (mq.aux() ? mq.aux() : q.aux()) |
                                             (mq.invariant || q.invariant ? kSymInvariant : 0));
@@ -2388,7 +2411,9 @@ void Parser::io_block(const Quals& q) {
             if (mq.component != kNone) s.comp = check_component(mq, s.type, n);
             if (mq.xfb_offset != kNone) next_xfb = mq.xfb_offset;
             // Without an offset of the block only members with their own are captured
-            if (mq.xfb_offset != kNone || q.xfb_offset != kNone) s.xfb_offset = next_xfb, next_xfb += comps(sh, s.type) * 4;
+            const bool captured = mq.xfb_offset != kNone || q.xfb_offset != kNone, wide = captured && has_base(sh, s.type, Base::kDouble);
+            if (mq.xfb_offset != kNone) check_xfb_offset(s.type, next_xfb, n);
+            if (captured) s.xfb_offset = wide ? (next_xfb + 7) & ~7u : next_xfb, next_xfb = capture_end(sh, s.type, s.xfb_offset);
             s.xfb_buffer = xfb;
             if (s.xfb_offset != kNone && s.type.unsized()) error(n, "unsized arrays cannot be captured by transform feedback");
             const char* ms = sh.names.str(n.val);
@@ -2672,9 +2697,16 @@ void Parser::precise_stmt() {
 // The component a layout places the first one of a variable in (GL_ARB_enhanced_layouts)
 uint8_t Parser::check_component(const Quals& q, const Type& t, const Token& nm) {
     if (t.base == Base::kStruct || t.cols > 1) error(nm, "layout(component) does not apply to matrices and structures");
-    else if (q.component + t.rows > 4) error(nm, "layout(component) leaves too few components for the type");
+    else if (t.rows > 2 && t.dbl()) error(nm, "layout(component) does not apply to dvec3 and dvec4");
+    else if (t.dbl() && q.component % 2) error(nm, "layout(component) of doubles must be 0 or 2");
+    else if (q.component + t.words() > 4) error(nm, "layout(component) leaves too few components for the type");
     else return static_cast<uint8_t>(q.component);
     return kNoComp;
+}
+
+// Offset a layout gives a variable in a transform feedback buffer
+void Parser::check_xfb_offset(const Type& t, uint32_t offset, const Token& nm) {
+    if (offset % 8 && has_base(sh, t, Base::kDouble)) error(nm, "layout(xfb_offset) of a variable with doubles must be a multiple of 8");
 }
 
 // Elements of a built-in array at most
@@ -2762,8 +2794,7 @@ void Parser::es3_type(const Quals& q, const Type& t, const Token& nm) {
     for (uint32_t i = 0; st && i < sh.structs[t.strct].count; ++i)
         if (const Type& m = sh.members[sh.structs[t.strct].first + i].type; m.arr() || m.base == Base::kStruct)
             return error(nm, "structures of vertex shader outputs and fragment shader inputs cannot contain arrays or structures");
-    const bool ints = t.integer() || (st && (has_base(sh, t, Base::kInt) || has_base(sh, t, Base::kUint)));
-    if (ints && q.interp != kSymFlat && sh.stage == Stage::kVertex) error(nm, "integer vertex shader outputs must be qualified 'flat'");
+    if (needs_flat(sh, t) && q.interp != kSymFlat && sh.stage == Stage::kVertex) error(nm, "integer vertex shader outputs must be qualified 'flat'");
 }
 
 // Types of shader inputs and outputs (GLSL 1.30 sections 4.3.4 and 4.3.6; only floating point before)
@@ -2781,14 +2812,14 @@ void Parser::check_io_type(const Quals& q, const Type& t, const Token& nm) {
     } else if (q.q == Qual::kAttribute) {
         if (sh.stage != Stage::kVertex) error(nm, "attributes are only allowed in vertex shaders");
         if (!ok_base || (t.arr() && !sh.v150()) || t.base == Base::kStruct) error(nm, "vertex shader inputs must be numeric scalars, vectors or matrices");
+        else if (t.dbl() && !ext[kExtVertex64]) error(nm, "vertex shader inputs of doubles require GLSL 4.10 or '#extension GL_ARB_vertex_attrib_64bit'");
     } else if (q.q == Qual::kVarying) {
         if (!ok_base) error(nm, "varyings must be numeric scalars, vectors, matrices or arrays of these");
         // GLSL 1.30 asks for flat on the output; later versions and all implementations on the input instead
-        else if ((t.integer() || (t.base == Base::kStruct && (has_base(sh, t, Base::kInt) || has_base(sh, t, Base::kUint)))) && q.interp != kSymFlat &&
-                 sh.stage == Stage::kFragment && !builtin)
-            error(nm, "integer fragment shader inputs must be qualified 'flat'");
+        else if (needs_flat(sh, t) && q.interp != kSymFlat && sh.stage == Stage::kFragment && !builtin)
+            error(nm, "integer and double fragment shader inputs must be qualified 'flat'");
     } else if (q.q == Qual::kFragOut) {
-        if (!ok_base || t.cols > 1 || t.base == Base::kStruct) error(nm, "fragment shader outputs must be numeric scalars, vectors or arrays of these");
+        if (!ok_base || t.cols > 1 || t.base == Base::kStruct || t.dbl()) error(nm, "fragment shader outputs must be 32-bit numeric scalars, vectors or arrays of these");
     }
 }
 
@@ -2885,6 +2916,7 @@ uint32_t Parser::declarator(const Quals& q, Type t, const Token& nm, bool local)
     const bool gout = qq == Qual::kVarying && sh.stage != Stage::kFragment;
     const uint8_t xfb = gout ? xfb_buffer(q, def_xfb) : 0, stream = gout ? stream_of(q) : 0;
     if (q.xfb_offset != kNone && t.unsized()) error(nm, "unsized arrays cannot be captured by transform feedback");
+    if (gout && q.xfb_offset != kNone) check_xfb_offset(t, q.xfb_offset, nm);
     if (q.binding != kNone) {
         if (!has_sampler(sh, t) || t.base == Base::kStruct) error(nm, "layout(binding) only applies to samplers, images, atomic counters and blocks");
         else if (t.base == Base::kSampler && uint64_t{q.binding} + t.count() > sh.opt.max_combined_texture_units) error(nm, "layout(binding) exceeds gl_MaxCombinedTextureImageUnits");
@@ -3735,8 +3767,8 @@ void Parser::resolve_prototypes() {
             }
             if (ok) found.push(g);
         }
-        auto exact = [&](uint32_t g, uint32_t i) { return sh.syms[sh.lists[sh.fns[g].params + i]].type == sh.syms[sh.lists[a.params + i]].type; };
-        if (const uint32_t g = best_of(found, a.nparams, exact); g != kNone) to[f] = g, any = true;
+        auto better = [&](uint32_t g, uint32_t h, uint32_t i) { return arg_better(sh.syms[sh.lists[a.params + i]].type, g, h, i); };
+        if (const uint32_t g = best_of(found, a.nparams, better); g != kNone) to[f] = g, any = true;
     }
     if (!any) return;
     for (uint32_t i = 0, nn = static_cast<uint32_t>(sh.nodes.size()); i < nn; ++i) {
@@ -3921,14 +3953,14 @@ static bool compile_all(Stage stage, const char* const* src, const size_t* len, 
         if (s.io_block == kNone && s.qual != Qual::kVarying && !patch_qual(s.qual)) continue;
         s.type = s.type.with_dim(sd, s.max_index >= 0 ? s.max_index + 1 : 1);
     }
-    // The same holds for arrays of storage blocks other than the last member
+    // The same holds for arrays of uniform and storage blocks, other than the last member of the latter
     for (const Block& b : out.blocks) {
         const Struct& st = out.structs[b.strct];
-        for (uint32_t i = 0; i + 1 < st.count && b.storage; ++i) {
+        for (uint32_t i = 0; i + b.storage < st.count; ++i) {
             Member& m = out.members[st.first + i];
             if (!m.type.unsized()) continue;
-            if (m.max_index < 0 || m.dyn_index) out.flags |= kShNoSize;
-            else m.type = m.type.with_length(m.max_index + 1);
+            if (m.dyn_index || (m.max_index < 0 && b.storage)) out.flags |= kShNoSize;
+            else m.type = m.type.with_length(m.max_index < 0 ? 1 : m.max_index + 1); // 1 without an access
             if (!b.instance) out.syms[b.sym + i].type = m.type;
         }
     }

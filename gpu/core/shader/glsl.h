@@ -40,6 +40,10 @@
 // kColor 0 / n, gl_FragDepth kDepth. A written gl_ClipVertex becomes clip distances
 // dot(gl_ClipVertex, gl_ClipPlane[i]) for i = 0..7 in kClipDist 0 (planes 0-3) and 1 (4-7); a written
 // gl_ClipDistance supplies elements 0..Program::clip_distances-1 of them instead. gl_CullDistance becomes kCullDist 0 and 1.
+namespace gpu::shader {
+struct SpirvOptions;
+}
+
 namespace gpu::shader::glsl {
 
 constexpr uint32_t kNoSlot = 0xffffffffu;
@@ -105,6 +109,8 @@ struct Options {
     uint32_t max_control_texture_units = 16, max_eval_texture_units = 16;
     bool gpu_shader5 = false; // GL_ARB_gpu_shader5
     bool derivative_control = false; // GL_ARB_derivative_control
+    bool fp64 = false, vertex_attrib_64bit = false; // GL_ARB_gpu_shader_fp64, GL_ARB_vertex_attrib_64bit
+    bool double_fma = false; // the driver has Op::kDFma
     bool shader_precision = false; // GL_ARB_shader_precision (no language changes)
     bool es_derivatives = true; // GL_OES_standard_derivatives in GLSL ES 1.00 (the context advertises it)
     bool group_vote = false;  // the driver has Op::kVoteAny, else the groups of GL_ARB_shader_group_vote have one invocation
@@ -158,7 +164,13 @@ enum class GlType : uint32_t {
     kSampler2DMSArray = 0x910B, kISampler2DMSArray = 0x910C, kUSampler2DMSArray = 0x910D,
     kImage1D = 0x904C, kUImage2DMSArray = 0x906C, // first and last of the 33 image types
     kAtomicCounter = 0x92DB,
+    kDouble = 0x140A, kDVec2 = 0x8FFC, kDVec3 = 0x8FFD, kDVec4 = 0x8FFE,
+    kDMat2 = 0x8F46, kDMat3 = 0x8F47, kDMat4 = 0x8F48, kDMat2x3 = 0x8F49, kDMat2x4 = 0x8F4A,
+    kDMat3x2 = 0x8F4B, kDMat3x4 = 0x8F4C, kDMat4x2 = 0x8F4D, kDMat4x3 = 0x8F4E,
 };
+constexpr bool is_double(GlType t) {
+    return t == GlType::kDouble || (t >= GlType::kDVec2 && t <= GlType::kDVec4) || (t >= GlType::kDMat2 && t <= GlType::kDMat4x3);
+}
 bool image_format(uint32_t gl_enum); // format layout qualifiers exist for (GL 4.2 table 8.26)
 constexpr bool is_image(GlType t) { return t >= GlType::kImage1D && t <= GlType::kUImage2DMSArray; }
 
@@ -181,6 +193,7 @@ struct Function;
 struct Edge;
 struct Block;
 struct IoBlock;
+struct Xfb;
 } // namespace detail
 
 // Layout qualifiers of evaluation shaders
@@ -198,7 +211,8 @@ constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 
                    kShNoSize = 1u << 13, // a storage block array that is not the last member has no size
                    kShStreams = 1u << 14, kShBadStream = 1u << 15, // emits to a vertex stream other than 0, beyond the limit
                    kShPrecise = 1u << 16, // declares a precise variable, member or parameter
-                   kShTexSamples = 1u << 17; // textureSamples()
+                   kShTexSamples = 1u << 17, // textureSamples()
+                   kShSpirv = 1u << 18, kShXfb = 1u << 19; // from a SPIR-V module, whose execution mode Xfb selects the captured outputs
 
 // A compiled shader: log plus the checked AST link() consumes. Move-only.
 struct Shader {
@@ -244,6 +258,11 @@ struct Shader {
     uint32_t per_vertex[2] = {0, 0};
     bool per_vertex_bare[2] = {false, false};
     uint32_t prelude_syms = 0; // symbols [0, prelude_syms) are built-in
+    // Of a SPIR-V module: the IR with the numbers of Symbol::place, locations instead of varying slots and constant buffer 0 of
+    // uni_vec4s, in which the sizes of Program::sbuf_size, image_size and tex_samples follow the uniforms
+    Module ir;
+    uint32_t uni_vec4s = 0, sbuf_size = kNoSlot, image_size = kNoSlot, tex_samples = kNoSlot;
+    Vec<detail::Xfb> xfb;
 
     bool v140() const { return !es && version >= 140; }
     bool v150() const { return !es && version >= 150; }
@@ -256,6 +275,17 @@ bool compile(Stage stage, const char* src, size_t len, const Options& opt, Shade
 // Compiles the n shaders attached to one stage of a program as separate compilation units: each is
 // preprocessed on its own and globals declared in several units are one variable.
 bool compile_units(Stage stage, const char* const* src, const size_t* len, uint32_t n, const Options& opt, Shader& out);
+
+// glSpecializeShader(): an entry point and values for specialization constants
+struct SpirvSpec {
+    const char* entry = nullptr;
+    const uint32_t *ids = nullptr, *values = nullptr;
+    uint32_t count = 0;
+};
+// Translates an entry point of a SPIR-V module, which may come from anywhere; returns out.ok. Shaders from modules link with
+// each other, without names: uniforms and varyings match by location, blocks, samplers and images by binding.
+bool compile_spirv(Stage stage, const uint32_t* words, size_t count, const SpirvSpec& spec, const Options& opt, Shader& out);
+void spirv_options(Stage stage, const Options& opt, SpirvOptions& out);
 
 // glBindAttribLocation / glBindFragDataLocation pair
 struct AttribBinding {
@@ -270,9 +300,11 @@ struct Uniform {
     uint32_t array = 1;        // active element count (1 for non-arrays)
     bool is_array = false;
     // First word in each stage's constant buffer, kNoSlot if the stage does not use it and for samplers;
-    // element k, column c, row r at offset[stage] + (k * cols + c) * 4 + r
+    // element k, column c, word r at offset[stage] + (k * cols + c) * col_slots() * 4 + r
     StageWords offset;
-    uint8_t cols = 1, rows = 1; // matrix columns (slots per element) and components per slot
+    uint8_t cols = 1, rows = 1; // matrix columns and components of one
+    uint32_t words() const { return is_double(type) ? 2u * rows : rows; } // of a column
+    uint32_t col_slots() const { return (words() + 3) / 4; }
     uint32_t sampler = kNoSlot; // first sampler index (element k uses sampler + k)
     uint32_t location = kNoSlot; // first index into Program::locations, none for built-ins and block members
     bool builtin = false;       // gl_* state, filled by libGL from fixed-function state
@@ -347,6 +379,11 @@ struct Attribute {
     uint8_t array = 1;              // elements of an array (GLSL 1.50)
     bool builtin = false;           // locs 0: gl_VertexID, gl_InstanceID or a draw parameter, without a location
     bool is_array = false;
+};
+
+// A dvec3 or dvec4 attribute has one location and two inputs: the third and fourth double come in input instead
+struct AttribHalf {
+    uint8_t location = 0, input = 0; // Sem::kGeneric indices
 };
 
 // User-defined fragment output; element k of an array is draw buffer location + k
@@ -441,6 +478,7 @@ struct Program {
     Vec<SamplerUnit> samplers;   // indexed by sampler index
     Vec<ImageUnit> images;       // indexed by image index
     Vec<Attribute> attribs;
+    Vec<AttribHalf> attrib_halves;
     Vec<FragOutput> frag_outputs;
     Vec<Captured> captured;
     Vec<CaptureDecl> capture_decls; // ascending offsets per buffer
@@ -469,6 +507,7 @@ struct Program {
     Vec<uint32_t> sub_compat;
     Vec<char> log;               // NUL-terminated link log
     const char* str(uint32_t off) const { return strings.data() + off; }
+    bool suffixed(uint32_t name, bool array) const { return array && *str(name); } // shown with "[0]"
 };
 
 // Links one vertex and one fragment shader with optional tessellation and geometry shaders between them; returns out.ok. binds are glBindAttribLocation pairs,
@@ -486,9 +525,10 @@ bool link_compute(const Shader& cs, Program& out, bool separable = false);
 // program follow each other in stage order and keep their places in the stages' constant buffers.
 bool join(const Program* const (&src)[kLinkStages], Program& out);
 
-// Writes a linked program for load(), which refuses it under another key or from another build
+// Writes a linked program for load(), which refuses it under another key or from another build. Equal programs give equal
+// binaries. The bytes may come from anywhere: load() refuses values outside of the limits in opt and of the program itself.
 bool save(const Program& p, uint32_t key, Vec<uint8_t>& out);
-bool load(const uint8_t* data, size_t n, uint32_t key, Program& p);
+bool load(const uint8_t* data, size_t n, uint32_t key, const Options& opt, Program& p);
 
 // Resolves a glGetUniformLocation name ("a", "a[3]", "s[1].m", "arr[0]") to a uniform entry and
 // array element; returns false if not active.

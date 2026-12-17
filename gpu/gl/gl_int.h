@@ -194,7 +194,7 @@ struct GlXfb : GlXfbObject {
 };
 
 // Uniform buffer binding points (gl_ubo.cc)
-constexpr uint32_t kMaxUboBindings = 60u, kUboAlign = 256u;
+constexpr uint32_t kMaxUboBindings = 84u, kUboAlign = 256u;
 struct GlUboBinding {
     uint32_t buf;
     size_t   off, size; // size 0: up to the end of the buffer
@@ -593,7 +593,8 @@ struct SavedAttrib {
     float grid1_u[2], grid2_u[2], grid2_v[2];
     // GL_CURRENT_BIT
     float cur_r, cur_g, cur_b, cur_a, cur_nx, cur_ny, cur_nz, cur_sec_r, cur_sec_g, cur_sec_b, cur_fog_coord;
-    float cur_index, cur_tex[kMaxTexCoords][4], attr_cur[gpu::pipe::kMaxAttribs][4];
+    float cur_index, cur_tex[kMaxTexCoords][4];
+    uint32_t attr_cur[gpu::pipe::kMaxAttribs][8];
     float raster_pos[4], raster_color[4], raster_color2[4], raster_tex[kMaxTexCoords][4], raster_dist, raster_index;
     bool raster_valid, edge_flag;
     // GL_VIEWPORT_BIT
@@ -684,6 +685,7 @@ struct GlVertexBinding {
 
 struct GlVertexAttrib {
     bool        enabled, normalized, integer; // integer: glVertexAttribIPointer, read without conversion
+    bool        dbl; // glVertexAttribLPointer, for inputs of doubles
     GLint       size;
     GLenum      type;
     GLsizei     stride; // as given to gl*Pointer, with ptr
@@ -863,6 +865,8 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     bool      core;          // core profile: fixed function and the other removed features do not exist
     bool      no_error;      // created with GL_CONTEXT_FLAG_NO_ERROR_BIT
     bool      fwd_compat;    // created with the forward-compatible flag
+    uint32_t  device_version, version; // of OpenGL, 33 for 3.3: what the device can do from 3.0 on, and what the context is
+    char      gl_string[16], glsl_string[8];
     bool      debug_ctx, debug_output; // created as debug context, GL_DEBUG_OUTPUT
     struct DebugState* debug; // gl_debug.cc, with the first use
     bool      robust, lose_on_reset, lost; // GL_KHR_robustness, see glContextRobustness
@@ -925,7 +929,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     // Generic vertex attributes (GL 2.0)
     using GlAttrib = GlVertexAttrib;
     GlAttrib  attribs[gpu::pipe::kMaxAttribs];
-    uint32_t  attr_cur[gpu::pipe::kMaxAttribs][4]; // bits of the float or integer values
+    uint32_t  attr_cur[gpu::pipe::kMaxAttribs][8]; // bits of the float, integer or double values
     GLenum    cull_face;      // GL_FRONT, GL_BACK, GL_FRONT_AND_BACK
     bool      prog_point_size; // GL_VERTEX_PROGRAM_POINT_SIZE
 
@@ -1089,6 +1093,7 @@ inline bool buf_name_ok(const GlContext& g, uint32_t id) {
 }
 bool xfb_ok();
 bool gs5_ok(); // GL_ARB_gpu_shader5
+bool fp64_ok(), attrib64_ok(); // GL_ARB_gpu_shader_fp64, GL_ARB_vertex_attrib_64bit
 inline GLuint vertex_streams() { return gs5_ok() ? kMaxStreams : 1u; }
 // Enum passed as a float parameter; 0 for values that are none
 inline GLenum float_enum(GLfloat v) { return v >= 0.0f && v < 65536.0f ? static_cast<GLenum>(v) : 0u; }
@@ -1096,6 +1101,8 @@ void array_element(GLint i); // glArrayElement without GL_PRIMITIVE_RESTART
 inline bool restart_ok() { return has_glsl(ctx()); } // GL_PRIMITIVE_RESTART
 bool es3_ok();   // GL_ARB_ES3_compatibility
 bool es31_ok();  // GL_ARB_ES3_1_compatibility
+bool spirv_ok(); // GL_ARB_gl_spirv
+const char* spirv_extension_name(uint32_t i); // nullptr after the last
 bool stats_ok(); // GL_ARB_pipeline_statistics_query
 // Buffer textures (gl_texbuf.cc)
 constexpr GLintptr kTexBufferAlign = 16;
@@ -1774,7 +1781,8 @@ void glsl_draw_elements(GLenum mode, GLsizei count, GLenum type, const void* ind
 // Vertex array objects (gl_vao.cc)
 void attribs_init(GlVertexAttrib* a);
 // State of gl{Vertex,VertexAttrib,VertexAttribI}Pointer for a generic array; the arguments are valid
-void attrib_pointer(GLuint index, GLint size, GLenum type, bool norm, bool integer, GLsizei stride, const void* ptr);
+enum class AttribKind : uint8_t { kFloat, kNorm, kInt, kDouble }; // of what the shader reads
+void attrib_pointer(GLuint index, GLint size, GLenum type, AttribKind kind, GLsizei stride, const void* ptr);
 uint32_t attrib_bytes(GLint size, GLenum type);
 bool vertex_indexed(GLenum target, GLuint index, GLint64& v); // as xfb_indexed
 bool vertex_binding_get(const GlVertexBinding& b, GLenum pname, GLint64& v);
@@ -1782,7 +1790,7 @@ bool attrib_get(const GlVertexAttrib* a, GLuint index, GLenum pname, GLint& v); 
 void vao_create(GLsizei n, GLuint* ids); // glCreateVertexArrays
 // Calls on the arrays a of an array object (gl_bind.cc)
 constexpr uint32_t kMaxVertexStride = 2048; // of buffers the pipe reads directly; offsets in an element are below it
-void attrib_format(GlVertexAttrib* a, GLuint index, GLint size, GLenum type, bool norm, bool integer, GLuint rel);
+void attrib_format(GlVertexAttrib* a, GLuint index, GLint size, GLenum type, AttribKind kind, GLuint rel);
 void attrib_binding(GlVertexAttrib* a, GLuint index, GLuint binding);
 void vertex_divisor(GlVertexAttrib* a, GLuint binding, GLuint divisor);
 void vertex_buffer(GlVertexAttrib* a, GLuint binding, GLuint buffer, GLintptr offset, GLsizei stride);
@@ -1812,10 +1820,16 @@ bool fixed_image_ok(uint32_t k, GLenum base, uint32_t w, uint32_t h); // texture
 bool s3tc_ok();                               // S3TC images, decoded where a programmable device does not sample them
 abi::PipeFmt fixed_store_fmt(GLenum ifmt);    // storage of a colour texture: 16-bit formats for few components
 void fixed_pack16(abi::PipeFmt f, const uint32_t* src, uint32_t n, uint8_t* dst); // texels of kColorFmt to them
-bool gl30(); // the device has everything OpenGL 3.0 requires
-bool gl31(); // and OpenGL 3.1
-bool gl32(); // and OpenGL 3.2
-bool gl33(); // and OpenGL 3.3
+// The device has everything the version of OpenGL requires; GlContext::version is that of the context
+inline bool gl30() { return ctx().device_version >= 30u; }
+inline bool gl31() { return ctx().device_version >= 31u; }
+inline bool gl32() { return ctx().device_version >= 32u; }
+inline bool gl33() { return ctx().device_version >= 33u; }
+uint32_t device_version(); // finds GlContext::device_version, with the compiler's options set
+struct VersionRequest { GLint major, minor; bool core, forward; };
+bool choose_version(const VersionRequest& want); // the context's version for a request, false: there is none
+const char* version_string(bool glsl);
+const char* glsl_version_text(uint32_t i); // GL_SHADING_LANGUAGE_VERSION, nullptr past the last one
 uint32_t max_cube_size(); // 0 without cube maps
 uint32_t max_tex_layers(); // 0 without array textures
 bool vao_is_apple();                    // rules of the bound object: APPLE or ARB
@@ -1834,6 +1848,17 @@ constexpr uint32_t kArrPackedFloat = 1u << 30;
 inline bool attr_packed(GLenum t) { return t == GL_INT_2_10_10_10_REV || t == GL_UNSIGNED_INT_2_10_10_10_REV; }
 inline bool attr_word(GLenum t) { return attr_packed(t) || t == GL_UNSIGNED_INT_10F_11F_11F_REV; }
 float packed_comp(uint32_t v, GLenum type, uint32_t c, bool norm);
+// Signed normalized integers of `bits` bits as floats and back: OpenGL 4.2 replaced the rule without an exact zero
+inline double from_snorm(double c, uint32_t bits) {
+    const double max = static_cast<double>((uint64_t{1} << (bits - 1u)) - 1u);
+    if (ctx().version < 42u) return (2.0 * c + 1.0) / (2.0 * max + 1.0);
+    return c < -max ? -1.0 : c / max;
+}
+inline GLint to_snorm32(double f) {
+    double v = ctx().version < 42u ? (4294967295.0 * f - 1.0) / 2.0 : 2147483647.0 * (f < -1.0 ? -1.0 : f);
+    v = v < 0.0 ? v - 0.5 : v + 0.5;
+    return static_cast<GLint>(v > 2147483647.0 ? 2147483647.0 : v < -2147483648.0 ? -2147483648.0 : v);
+}
 bool array_args(uint32_t types, GLint min_size, GLint max_size, bool bgra, GLint size, GLenum type, GLsizei stride, const void* ptr);
 void buffer_free(uint32_t id);
 void buffer_unmap(uint32_t id, GlBuffer& b);

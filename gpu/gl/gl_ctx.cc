@@ -1108,7 +1108,7 @@ GLboolean glCreateContextWithBuffering(GLboolean double_buffer) { return glCreat
 
 namespace {
 bool g_win_alpha = true;
-struct { GLint version; bool core, forward; } g_attribs{}; // of the next context
+VersionRequest g_attribs{1, 0, false, false}; // of the next context
 bool g_debug = false, g_robust = false, g_lose = false, g_no_error = false;
 } // namespace
 
@@ -1119,7 +1119,7 @@ void glContextRobustness(GLboolean access, GLboolean lose_on_reset) { g_robust =
 static void set_gl_cap(GLenum cap, bool en, const char* where = __builtin_FUNCTION());
 
 void glContextAttribs(GLint major, GLint minor, GLboolean core, GLboolean forward) {
-    g_attribs = {major * 10 + minor, core != GL_FALSE, forward != GL_FALSE};
+    g_attribs = {major ? major : 1, minor, core != GL_FALSE, forward != GL_FALSE};
 }
 
 void glWindowAlpha(GLboolean alpha) { g_win_alpha = alpha != GL_FALSE; }
@@ -1273,7 +1273,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     abi::DrmResp r0{};
     if (drm_call(gc, &r0) && r0.handle != 0u) {
         g.bo[0] = g.bo[1] = r0.handle;
-        g.front_present = !framebuffer;
+        g.front_present = !(r0.caps & abi::kDrmCapBoScanout); // the screen may belong to another program
         gc.flags = abi::kGemFlagVram;
         abi::DrmResp r1{};
         if (double_buffer && drm_call(gc, &r1) && r1.handle != 0u) {
@@ -1296,11 +1296,9 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
 
     g.cur_buf = g.double_buf ? 1u : 0u;
     g.ready = true;
-    // Versions as WGL/GLX_ARB_create_context: 3.1 is core when forward compatible, the profile counts from 3.2 on
-    const auto want = g_attribs;
-    g_attribs = {};
-    g.core = want.version >= 32 ? want.core : want.version == 31 && want.forward;
-    g.fwd_compat = want.version >= 30 && want.forward;
+    const VersionRequest want = g_attribs;
+    g_attribs = {1, 0, false, false};
+    g.core = want.major == 3 && want.minor == 1 ? want.forward : (want.major > 3 || (want.major == 3 && want.minor > 1)) && want.core;
     g.debug_ctx = g_debug, g_debug = false;
     if (g.debug_ctx) debug_enable(GL_DEBUG_OUTPUT, true);
     if ((g.caps & abi::kDrmCapPipe) != 0u) glsl_init();
@@ -1310,8 +1308,8 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
         glDestroyContext();
         return false;
     }
-    const int have = gl33() ? 33 : gl32() ? 32 : gl31() ? 31 : gl30() ? 30 : has_glsl(g) ? 21 : hw_fixed(g) ? 10 + (fixed_version()[2] - '0') : 15;
-    if (want.version > have) {
+    if (!g.version) g.version = device_version(); // without glsl_init()
+    if (!choose_version(want)) {
         glDestroyContext();
         return false;
     }
@@ -2358,11 +2356,8 @@ const GLubyte* glGetString(GLenum name) {
     if (query_reject()) return nullptr;
     if (name == GL_VENDOR)     return reinterpret_cast<const GLubyte*>("krnl");
     if (name == GL_RENDERER)   return reinterpret_cast<const GLubyte*>(ctx().driver[0] ? ctx().driver : "krnl-sw");
-    if (name == GL_VERSION && hw_fixed(ctx())) return reinterpret_cast<const GLubyte*>(fixed_version());
-    if (name == GL_VERSION)
-        return reinterpret_cast<const GLubyte*>(gl33() ? "3.3 krnl-gl" : gl32() ? "3.2 krnl-gl" : gl31() ? "3.1 krnl-gl" : gl30() ? "3.0 krnl-gl" : ctx().glsl ? "2.1 krnl-gl" : "1.5 krnl-gl");
-    if (name == GL_SHADING_LANGUAGE_VERSION && has_glsl(ctx()))
-        return reinterpret_cast<const GLubyte*>(glsl_max_version() >= 330u ? "3.30" : glsl_max_version() >= 150u ? "1.50" : glsl_max_version() >= 140u ? "1.40" : glsl_max_version() >= 130u ? "1.30" : "1.20");
+    if (name == GL_VERSION)    return reinterpret_cast<const GLubyte*>(version_string(false));
+    if (name == GL_SHADING_LANGUAGE_VERSION && has_glsl(ctx())) return reinterpret_cast<const GLubyte*>(version_string(true));
     if (name == GL_PROGRAM_ERROR_STRING_ARB && ctx().arb) return reinterpret_cast<const GLubyte*>(arb_error_string());
     if (name == GL_EXTENSIONS && !ctx().core) return reinterpret_cast<const GLubyte*>(extension_string());
     set_err(GL_INVALID_ENUM);
@@ -2371,8 +2366,10 @@ const GLubyte* glGetString(GLenum name) {
 
 const GLubyte* glGetStringi(GLenum name, GLuint index) {
     if (query_reject()) return nullptr;
-    if (name != GL_EXTENSIONS) return set_err(GL_INVALID_ENUM), nullptr;
-    const char* s = extension_name(index);
+    const bool glsl = name == GL_SHADING_LANGUAGE_VERSION && has_glsl(ctx());
+    const bool spirv = name == GL_SPIR_V_EXTENSIONS && spirv_ok();
+    if (!glsl && !spirv && name != GL_EXTENSIONS) return set_err(GL_INVALID_ENUM), nullptr;
+    const char* s = glsl ? glsl_version_text(index) : spirv ? spirv_extension_name(index) : extension_name(index);
     if (!s) set_err(GL_INVALID_VALUE);
     return reinterpret_cast<const GLubyte*>(s);
 }
@@ -2413,7 +2410,7 @@ int get_float_state(GLenum pname, GLfloat* p) {
     case GL_PATCH_DEFAULT_INNER_LEVEL:     return tess_ok() ? put(g.patch_levels + 4, 2) : 0;
     case GL_MIN_FRAGMENT_INTERPOLATION_OFFSET: return p[0] = -0.5f, gs5_ok();
     case GL_MAX_FRAGMENT_INTERPOLATION_OFFSET: return p[0] = 0.5f, gs5_ok();
-    case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION: return p[0] = 0.0f, !(g.core && gl33()); // not in core profiles since 3.3
+    case GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION: return p[0] = 0.0f, !(g.core && g.version >= 33u); // not in core profiles since 3.3
     case GL_INDEX_BITS:                    return p[0] = 0.0f, 1;
     case GL_ATTRIB_STACK_DEPTH:            return p[0] = static_cast<float>(g.attrib_stack.count), 1;
     case GL_MODELVIEW_STACK_DEPTH:         return p[0] = static_cast<float>(g.mv_top + 1u), 1;
@@ -2648,8 +2645,11 @@ void glGetIntegerv(GLenum pname, GLint* params) {
                            pname == GL_CURRENT_SECONDARY_COLOR || pname == GL_CURRENT_NORMAL || pname == GL_COLOR_CLEAR_VALUE ||
                            pname == GL_BLEND_COLOR || pname == GL_DEPTH_RANGE || pname == GL_DEPTH_CLEAR_VALUE;
         for (int i = 0; i < n; ++i) {
-            double v = color ? (4294967295.0 * fs[i] - 1.0) / 2.0 : fs[i];
-            v = v < 0.0 ? v - 0.5 : v + 0.5;
+            if (color) {
+                params[i] = to_snorm32(fs[i]);
+                continue;
+            }
+            const double v = fs[i] < 0.0f ? fs[i] - 0.5 : fs[i] + 0.5;
             params[i] = static_cast<GLint>(v > 2147483647.0 ? 2147483647.0 : v < -2147483648.0 ? -2147483648.0 : v);
         }
         if (pname == GL_INDEX_WRITEMASK) params[0] = static_cast<GLint>(ctx().index_mask);
@@ -2892,12 +2892,14 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_INDEX_MODE || pname == GL_STEREO) {
         params[0] = 0;
     } else if (pname == GL_MAJOR_VERSION) {
-        params[0] = gl30() ? 3 : has_glsl(g) ? 2 : 1;
+        params[0] = static_cast<GLint>(g.version / 10u);
     } else if (pname == GL_MINOR_VERSION) {
-        params[0] = gl33() ? 3 : gl32() ? 2 : gl31() ? 1 : gl30() ? 0 : has_glsl(g) ? 1 : hw_fixed(g) ? fixed_version()[2] - '0' : 5;
+        params[0] = static_cast<GLint>(g.version % 10u);
+    } else if (pname == GL_NUM_SHADING_LANGUAGE_VERSIONS && has_glsl(g)) {
+        for (params[0] = 0; glsl_version_text(static_cast<uint32_t>(params[0]));) ++params[0];
     } else if (pname == GL_NUM_EXTENSIONS) {
         params[0] = static_cast<GLint>(extension_count());
-    } else if (pname == GL_CONTEXT_PROFILE_MASK && gl32()) {
+    } else if (pname == GL_CONTEXT_PROFILE_MASK && g.version >= 32u) {
         params[0] = static_cast<GLint>(g.core ? GL_CONTEXT_CORE_PROFILE_BIT : GL_CONTEXT_COMPATIBILITY_PROFILE_BIT);
     } else if (pname == GL_CONTEXT_FLAGS) {
         params[0] = (g.fwd_compat ? GL_CONTEXT_FLAG_FORWARD_COMPATIBLE_BIT : 0) | (g.debug_ctx ? GL_CONTEXT_FLAG_DEBUG_BIT : 0) | (g.robust ? GL_CONTEXT_FLAG_ROBUST_ACCESS_BIT : 0) |
@@ -2920,7 +2922,7 @@ int glint::state_count(GLenum pname) {
     case GL_VIEWPORT: case GL_SCISSOR_BOX: case GL_COLOR_WRITEMASK: return 4;
     case GL_MAX_VIEWPORT_DIMS: return 2;
     case GL_COMPRESSED_TEXTURE_FORMATS: return static_cast<int>(comp_query_formats(nullptr));
-    case GL_SHADER_BINARY_FORMATS: return 0;
+    case GL_SHADER_BINARY_FORMATS: return spirv_ok();
     default: return 1;
     }
 }
@@ -3610,7 +3612,7 @@ void glGetTexParameteriv(GLenum target, GLenum pname, GLint* params) {
     if (!err.ok()) return;
     // Border colour components map to the full integer range (GL 2.1 section 6.1.2).
     if (pname == GL_TEXTURE_BORDER_COLOR) {
-        for (int i = 0; i < 4; ++i) params[i] = static_cast<GLint>(static_cast<double>(f[i]) * 2147483647.0);
+        for (int i = 0; i < 4; ++i) params[i] = to_snorm32(f[i]);
     } else if (pname == GL_TEXTURE_SWIZZLE_RGBA) {
         for (int i = 0; i < 4; ++i) params[i] = static_cast<GLint>(f[i]);
     } else {
@@ -3660,7 +3662,7 @@ void glGetTexEnviv(GLenum target, GLenum pname, GLint* params) {
     glGetTexEnvfv(target, pname, f);
     if (!err.ok()) return;
     if (pname == GL_TEXTURE_ENV_COLOR) {
-        for (int i = 0; i < 4; ++i) params[i] = static_cast<GLint>(static_cast<double>(f[i]) * 2147483647.0);
+        for (int i = 0; i < 4; ++i) params[i] = to_snorm32(f[i]);
     } else {
         params[0] = static_cast<GLint>(f[0]);
     }
@@ -4006,7 +4008,7 @@ void glGetLightiv(GLenum light, GLenum pname, GLint* params) {
     // Colours map to the full integer range (GL 2.1 section 6.1.2)
     const bool color = pname == GL_AMBIENT || pname == GL_DIFFUSE || pname == GL_SPECULAR;
     for (int i = 0; i < light_count(pname); ++i)
-        params[i] = color ? static_cast<GLint>((4294967295.0 * f[i] - 1.0) / 2.0) : static_cast<GLint>(f[i] < 0 ? f[i] - 0.5f : f[i] + 0.5f);
+        params[i] = color ? to_snorm32(f[i]) : static_cast<GLint>(f[i] < 0 ? f[i] - 0.5f : f[i] + 0.5f);
 }
 
 void glLightModelfv(GLenum pname, const GLfloat* params) {
@@ -4095,7 +4097,7 @@ void glGetMaterialiv(GLenum face, GLenum pname, GLint* params) {
     const int n = pname == GL_SHININESS ? 1 : pname == GL_COLOR_INDEXES ? 3 : 4;
     const bool color = n == 4;
     for (int i = 0; i < n; ++i)
-        params[i] = color ? static_cast<GLint>((4294967295.0 * f[i] - 1.0) / 2.0) : static_cast<GLint>(f[i] + 0.5f);
+        params[i] = color ? to_snorm32(f[i]) : static_cast<GLint>(f[i] + 0.5f);
 }
 
 void glColorMaterial(GLenum face, GLenum mode) {
@@ -5857,7 +5859,7 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices
     if (!draw_mode_valid(mode) || (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_SHORT && type != GL_UNSIGNED_INT))
         return set_err(GL_INVALID_ENUM);
     if (count < 0) return set_err(GL_INVALID_VALUE);
-    if (g.in_begin || draw_invalid() || (g.core && !g.bound_ibo)) return set_err(GL_INVALID_OPERATION);
+    if (g.in_begin || draw_invalid() || (g.core && !g.bound_ibo && !indices)) return set_err(GL_INVALID_OPERATION); // client memory: undefined
     if (!xfb_mode_ok(mode) || !fb_draw_ok()) return;
     if (fb_mode()) {
         const size_t sz = type == GL_UNSIGNED_BYTE ? 1u : type == GL_UNSIGNED_SHORT ? 2u : 4u;
@@ -6348,7 +6350,7 @@ namespace {
 // Colour buffer selection: GL_NONE or a colour attachment on framebuffer objects, front / back on the window
 bool color_buffer_ok(GLenum mode, bool fbo) {
     if (mode == GL_NONE) return true;
-    if (mode >= GL_COLOR_ATTACHMENT0 && mode <= GL_COLOR_ATTACHMENT15) {
+    if (mode >= GL_COLOR_ATTACHMENT0 && mode < GL_COLOR_ATTACHMENT0 + 32) { // the tokens OpenGL 4.5 defines
         if (fbo && mode - GL_COLOR_ATTACHMENT0 < max_draw_buffers(ctx())) return true;
         set_err(GL_INVALID_OPERATION);
         return false;
@@ -6418,7 +6420,6 @@ void glReadBuffer(GLenum mode) {
     if (gl_compile([=] { glReadBuffer(mode); })) return;
     GlContext& g = ctx();
     GlFbo* f = find_fbo(g, g.read_fbo);
-    if (mode == GL_FRONT_AND_BACK) return set_err(GL_INVALID_ENUM);
     if (!color_buffer_ok(mode, f != nullptr)) return;
     if (f) {
         f->read_buf = mode;
@@ -7261,6 +7262,53 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glProgramUniformMatrix4x2fv),
         GL_PROC(glProgramUniformMatrix3x4fv),
         GL_PROC(glProgramUniformMatrix4x3fv),
+        GL_PROC(glUniform1d),
+        GL_PROC(glUniform1dv),
+        GL_PROC(glUniform2d),
+        GL_PROC(glUniform2dv),
+        GL_PROC(glUniform3d),
+        GL_PROC(glUniform3dv),
+        GL_PROC(glUniform4d),
+        GL_PROC(glUniform4dv),
+        GL_PROC(glUniformMatrix2dv),
+        GL_PROC(glUniformMatrix3dv),
+        GL_PROC(glUniformMatrix4dv),
+        GL_PROC(glUniformMatrix2x3dv),
+        GL_PROC(glUniformMatrix3x2dv),
+        GL_PROC(glUniformMatrix2x4dv),
+        GL_PROC(glUniformMatrix4x2dv),
+        GL_PROC(glUniformMatrix3x4dv),
+        GL_PROC(glUniformMatrix4x3dv),
+        GL_PROC(glProgramUniform1d),
+        GL_PROC(glProgramUniform1dv),
+        GL_PROC(glProgramUniform2d),
+        GL_PROC(glProgramUniform2dv),
+        GL_PROC(glProgramUniform3d),
+        GL_PROC(glProgramUniform3dv),
+        GL_PROC(glProgramUniform4d),
+        GL_PROC(glProgramUniform4dv),
+        GL_PROC(glProgramUniformMatrix2dv),
+        GL_PROC(glProgramUniformMatrix3dv),
+        GL_PROC(glProgramUniformMatrix4dv),
+        GL_PROC(glProgramUniformMatrix2x3dv),
+        GL_PROC(glProgramUniformMatrix3x2dv),
+        GL_PROC(glProgramUniformMatrix2x4dv),
+        GL_PROC(glProgramUniformMatrix4x2dv),
+        GL_PROC(glProgramUniformMatrix3x4dv),
+        GL_PROC(glProgramUniformMatrix4x3dv),
+        GL_PROC(glGetUniformdv),
+        GL_PROC(glGetnUniformdv),
+        GL_PROC(glVertexAttribL1d),
+        GL_PROC(glVertexAttribL1dv),
+        GL_PROC(glVertexAttribL2d),
+        GL_PROC(glVertexAttribL2dv),
+        GL_PROC(glVertexAttribL3d),
+        GL_PROC(glVertexAttribL3dv),
+        GL_PROC(glVertexAttribL4d),
+        GL_PROC(glVertexAttribL4dv),
+        GL_PROC(glVertexAttribLPointer),
+        GL_PROC(glGetVertexAttribLdv),
+        GL_PROC_ALIAS(glGetnUniformdvARB, glGetnUniformdv),
         GL_PROC(glInvalidateTexSubImage),
         GL_PROC(glInvalidateTexImage),
         GL_PROC(glInvalidateBufferSubData),
@@ -7874,6 +7922,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glGetShaderPrecisionFormat),
         GL_PROC(glReleaseShaderCompiler),
         GL_PROC(glShaderBinary),
+        GL_PROC(glSpecializeShader),
+        GL_PROC_ALIAS(glSpecializeShaderARB, glSpecializeShader),
         GL_PROC(glCreateProgram),
         GL_PROC(glAttachShader),
         GL_PROC(glDetachShader),

@@ -25,14 +25,7 @@ bool ipc_read_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out
     rd.aux[0] = d->shm_id;
     rd.offset = 0;
     rd.aux[1] = sector << 9; // 64-bit byte offset
-    int32_t r = abi::kErrAgain;
-    for (uint32_t tries = 0; r == abi::kErrAgain && tries < 10000u; ++tries) {
-        r = usr::ring_call(ring, rd);
-        if (r == abi::kErrAgain) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 147));
-        }
-    }
-    if (r < 0) return false;
+    if (usr::call_service(ring, rd) != static_cast<int32_t>(len)) return false;
     const auto* src = reinterpret_cast<const char*>(d->shm_va);
     for (size_t i = 0; i < len; ++i) out_buf[i] = src[i];
     return true;
@@ -45,18 +38,11 @@ bool ipc_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const ch
     for (size_t i = 0; i < len; ++i) dst[i] = in_buf[i];
     abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(d->fd),
                                 0, static_cast<uint32_t>(len), 0, 146);
-    wr.flags = abi::kSqeFlagShm;
+    wr.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
     wr.aux[0] = d->shm_id;
     wr.offset = 0;
     wr.aux[1] = sector << 9; // 64-bit byte offset
-    int32_t r = abi::kErrAgain;
-    for (uint32_t tries = 0; r == abi::kErrAgain && tries < 10000u; ++tries) {
-        r = usr::ring_call(ring, wr);
-        if (r == abi::kErrAgain) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 148));
-        }
-    }
-    return r >= 0;
+    return usr::call_service(ring, wr) == static_cast<int32_t>(len);
 }
 
 } // namespace

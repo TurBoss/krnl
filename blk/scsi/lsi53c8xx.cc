@@ -2,7 +2,9 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/klog.h"
 #include "scsi/scsi.h"
+#include "usr/usr.h"
 
 // Native Symbios Logic / NCR 53C8xx (53C810 / 53C875 / 53C895A) SCSI HBA Driver
 // (PCI vendor 0x1000, BAR1 MMIO + SCRIPTS DMA engine). Endian-clean for LE & BE hosts.
@@ -10,6 +12,7 @@
 namespace blk::scsi {
 namespace {
 
+constexpr uintptr_t kLsiScntl1  = 0x01;
 constexpr uintptr_t kLsiScid    = 0x04;
 constexpr uintptr_t kLsiDstat   = 0x0C;
 constexpr uintptr_t kLsiIstat   = 0x14;
@@ -46,11 +49,10 @@ static_assert(offsetof(LsiDmaMem, data) == 0x1000u);
 struct LsiHba {
     ScsiHba    base;
     uintptr_t  mmio = 0;
+    DmaMem     mem;
     LsiDmaMem* dma = nullptr;
     uint32_t   dma_pa = 0;
 };
-
-LsiHba g_lsi{};
 
 inline uint8_t  r8(uintptr_t b, uintptr_t o)  { return *reinterpret_cast<volatile uint8_t*>(b + o); }
 inline uint32_t r32(uintptr_t b, uintptr_t o) { return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(b + o)); }
@@ -130,6 +132,8 @@ bool lsi_exec_cdb_sg(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lu
     if (has_data) j_data = emit(0x800B0000u | (data_ph << 24), 0u); // JUMP @do_data, WHEN DATA_IN/OUT
     const size_t j_stat = emit(0x830B0000u, 0u);                    // JUMP @do_status, WHEN STATUS
     const size_t j_msgi = emit(0x870B0000u, 0u);                    // JUMP @do_msgin,  WHEN MSG_IN
+    size_t j_drop = 0;
+    if (!has_data) j_drop = emit(0x810B0000u, 0u);                  // JUMP @do_drop, WHEN DATA_IN
     emit(0x98080000u, 0x000000FEu);                                 // INT 0xFE (unexpected phase)
 
     // 3. Data phase (chained scatter-gather MOVE instructions)
@@ -139,6 +143,12 @@ bool lsi_exec_cdb_sg(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lu
             emit((data_ph << 24) | (segs[i].byte_len & 0x00FFFFFFu),
                  static_cast<uint32_t>(segs[i].phys_addr)); // MOVE seg_len, seg_pa, WHEN DATA
         }
+        emit(0x80080000u, loop_pa);                                 // JUMP @loop
+    }
+
+    if (!has_data) { // what a target sends without being asked is dropped
+        patch(j_drop, cur_pa());
+        emit(0x01000001u, d->dma_pa + static_cast<uint32_t>(offsetof(LsiDmaMem, data))); // MOVE 1, data, WHEN DATA_IN
         emit(0x80080000u, loop_pa);                                 // JUMP @loop
     }
 
@@ -173,28 +183,26 @@ bool lsi_exec_cdb_sg(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lu
     w32(d->mmio, kLsiDsp, d->dma_pa);
 
     bool ok = false;
-    for (uint32_t spin = 0; spin < 1000000u; ++spin) {
-        const uint8_t istat = r8(d->mmio, kLsiIstat);
-        if ((istat & 0x03u) != 0u) {
-            const uint8_t s0 = r8(d->mmio, kLsiSist0);
-            const uint8_t s1 = r8(d->mmio, kLsiSist1);
-            const uint8_t ds = r8(d->mmio, kLsiDstat);
-            if ((istat & 0x02u) != 0u || (s0 != 0u) || (s1 != 0u)) {
-                // SCSI interrupt (e.g. Selection Timeout STO or phase mismatch): reset cleanly
-                lsi_reset(d->mmio);
-                return false;
-            }
-            if ((ds & 0x04u) != 0u) { // SIR (SCRIPTS INT)
-                ok = (r32(d->mmio, kLsiDsps) == 1u);
-                break;
-            }
+    uint8_t istat = 0, s0 = 0, s1 = 0, ds = 0;
+    for (uint32_t drops = 0;; ++drops) {
+        if (!wait_done(ring, nullptr, kIoTimeoutMs, [&] { return ((istat = r8(d->mmio, kLsiIstat)) & 0x03u) != 0u; })) {
+            // The bus reset makes the target forget the command, the chip reset ends its SCRIPTS and DMA.
+            usr::KlogLine(ring).s("lsi53c8xx: no answer from the disk, resetting the bus");
+            w8(d->mmio, kLsiScntl1, 0x08u); // RST, at least 25 us
+            usr::sleep_ms(ring, 1u);
+            w8(d->mmio, kLsiScntl1, 0x00u);
             lsi_reset(d->mmio);
+            usr::sleep_ms(ring, 250u); // targets may take that long to accept a selection
             return false;
         }
-        if ((spin & 0x3FFFu) == 0x3FFFu) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 128));
-        }
+        s0 = r8(d->mmio, kLsiSist0);
+        s1 = r8(d->mmio, kLsiSist1);
+        ds = r8(d->mmio, kLsiDstat);
+        if (has_data || s0 != 0x80u || s1 != 0u || drops == 16u) break;
+        w32(d->mmio, kLsiDsp, loop_pa); // phase mismatch: the target has ended the data to drop
     }
+    // SCSI interrupts are a selection timeout or a phase mismatch; the end of the SCRIPTS is SIR with 1.
+    if ((istat & 0x02u) == 0u && s0 == 0u && s1 == 0u && (ds & 0x04u) != 0u) ok = r32(d->mmio, kLsiDsps) == 1u;
     if (!ok) {
         lsi_reset(d->mmio);
         return false;
@@ -234,6 +242,13 @@ bool lsi_exec_cdb(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
     return true;
 }
 
+void lsi_release(ScsiHba* hba, abi::IoRing& ring) {
+    auto* d = reinterpret_cast<LsiHba*>(hba);
+    lsi_reset(d->mmio); // ends SCRIPTS
+    d->mem.free(ring);
+    usr::destroy(d);
+}
+
 } // namespace
 
 BlkDev* probe_lsi53c8xx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -242,21 +257,17 @@ BlkDev* probe_lsi53c8xx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (pinfo.vendor != 0x1000u || mmio == 0) return nullptr;
     if (pinfo.cls != abi::kPciClassStorage || pinfo.sub != 0x00u) return nullptr;
 
-    LsiHba& d = g_lsi;
-    d = LsiHba{};
+    usr::init_heap(&ring);
+    auto* hba = usr::make<LsiHba>();
+    if (!hba) return nullptr;
+    LsiHba& d = *hba;
     d.mmio = mmio;
-
-    // Allocate 8 KiB contiguous <4 GiB DMA memory (SCRIPTS + CDB + 4 KiB data buffer)
-    uint64_t pa = 0;
-    const uintptr_t va = blk_dma_va_base();
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, sizeof(LsiDmaMem), 0, 129);
-    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, sqe) != 0 || pa == 0 || pa + sizeof(LsiDmaMem) > 0xFFFFFFFFULL) return nullptr;
-
-    d.dma    = reinterpret_cast<LsiDmaMem*>(va);
-    d.dma_pa = static_cast<uint32_t>(pa);
-    auto* raw = reinterpret_cast<uint8_t*>(va);
-    for (size_t i = 0; i < sizeof(LsiDmaMem); ++i) raw[i] = 0u;
+    if (!d.mem.alloc(ring, sizeof(LsiDmaMem), kDma32)) { // SCRIPTS, CDB and 4 KiB data buffer
+        usr::destroy(hba);
+        return nullptr;
+    }
+    d.dma    = reinterpret_cast<LsiDmaMem*>(d.mem.va);
+    d.dma_pa = static_cast<uint32_t>(d.mem.pa);
 
     lsi_reset(d.mmio);
     usr::pci_dma_on(ring, pinfo);
@@ -267,7 +278,9 @@ BlkDev* probe_lsi53c8xx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.max_dma_bytes = 65536u;
     d.base.exec_cdb      = lsi_exec_cdb;
     d.base.exec_cdb_sg   = lsi_exec_cdb_sg;
-    return attach_scsi_disk(&d.base, ring);
+    d.base.dma32         = true;
+    d.base.release       = lsi_release;
+    return attach_scsi_adapter(&d.base, ring);
 }
 
 } // namespace blk::scsi

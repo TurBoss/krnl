@@ -1,4 +1,4 @@
-// SPIR-V (Vulkan 1.0 graphics shaders) to shader IR frontend
+// SPIR-V (Vulkan 1.0 and OpenGL 4.6) to shader IR frontend
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -42,6 +42,10 @@
 // - Numbering is per module and stage: libvk maps descriptors through the reflection of each stage.
 // - Location based varyings and vertex attributes map to Sem::kGeneric with index = Location (+ slot for
 //   matrices / arrays); fragment outputs map to Sem::kColor with index = Location, and Index 1 to Sem::kColor1.
+// - Float64 (SpirvOptions::float64): a double is two words, low word first; vectors of three and four and columns of
+//   matrices with as many rows take two locations, and fragment inputs of doubles are flat whatever the module says.
+// - SpirvOptions::opengl selects the environment of OpenGL 4.6 appendix C, where uniforms outside of blocks live in IR
+//   constant buffer 0. core/shader/glsl/spirv.cc drives the front end then and passes its numbering to the GLSL linker.
 namespace gpu::shader {
 
 constexpr uint32_t kNoBinding = 0xffffffffu;
@@ -100,12 +104,12 @@ struct ImageBinding {
     uint32_t size_offset = kNoBinding;
 };
 
-enum class BaseType : uint8_t { kFloat, kInt, kUint, kBool };
+enum class BaseType : uint8_t { kFloat, kInt, kUint, kBool, kDouble };
 
 struct IoBinding {
     uint32_t location = kNoBinding; // kNoBinding for built-ins
     uint32_t builtin = kNoBinding;  // SPIR-V BuiltIn
-    uint8_t component = 0, comps = 4;
+    uint8_t component = 0, comps = 4; // in 32-bit words
     BaseType type = BaseType::kFloat;
     uint32_t reg = 0; // index into Module::inputs / Module::outputs
 };
@@ -161,6 +165,8 @@ struct SpirvOptions {
     bool multi_viewport = false; // ViewportIndex of geometry and fragment shaders
     bool cull_distance = false;  // CullDistance (Sem::kCullDist)
     bool vertex_layer = false;   // Layer and ViewportIndex of vertex shaders (SPV_EXT_shader_viewport_index_layer)
+    bool float64 = false;        // the Float64 capability, as operations on doubles of the IR (kPipeFeat2Doubles)
+    bool double_fma = false;     // ... with one rounding in kDFma (kPipeFeat2DoubleFma)
     bool layered_inputs = false; // input attachments are arrays read at the layer of the fragment (geometry shaders)
     // Graphics stages read storage buffers as IR storage buffers 0..n-1 (read only, PipeCaps::max_gfx_storage_bufs);
     // 0: through constant buffers
@@ -169,6 +175,9 @@ struct SpirvOptions {
     // 0: read through texture units
     uint8_t gfx_images = 0;
     bool gfx_stores = false; // graphics stages store to and take atomics on storage buffers and images
+    bool opengl = false;          // the environment of OpenGL instead of that of Vulkan, without resolver and reflection
+    bool draw_parameters = false; // OpenGL: BaseVertex, BaseInstance and DrawIndex
+    bool group_vote = false;      // OpenGL: the driver has Op::kVoteAny, else every group has one invocation
     SpirvTessModes tess;          // modes of the other tessellation stage (spirv_tess_modes)
     bool tess_upper_left = false; // the origin of the domain is its upper left corner (Vulkan default)
 };
@@ -187,5 +196,15 @@ bool spirv_to_ir(const uint32_t* words, size_t count, const SpirvOptions& opt, M
 
 // Adds the tessellation modes an entry point of a control or evaluation shader declares; false: no such entry point
 bool spirv_tess_modes(const uint32_t* words, size_t count, const char* entry, Stage stage, SpirvTessModes& out);
+
+// Name of the nth SPIR-V extension the front end takes with opt, nullptr after the last
+const char* spirv_extension(const SpirvOptions& opt, uint32_t n);
+
+// Whether the words start as a module does, in either byte order
+bool spirv_header(const uint32_t* words, size_t count);
+
+// Looks for an entry point and the specialization constants ids without translating the module
+enum class SpirvEntry : uint8_t { kFound, kNone, kStage /* only of other stages */, kConstant /* an unknown id */ };
+SpirvEntry spirv_find_entry(const uint32_t* words, size_t count, const char* entry, Stage stage, const uint32_t* ids, uint32_t nids);
 
 } // namespace gpu::shader
