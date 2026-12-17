@@ -364,7 +364,10 @@ Depth textures (Z24S8, Z32F, Z32F_S8X24) take the same layout in the window of t
 `driver_zs`) are one such level. Both are bound in place as ZETA with the level's tile mode in ZETA_ADDRESS word 3,
 sampled in place, written by M2MF (the 2D engine traps in ZF32_X24S8 pages) and copied unscaled by M2MF. Other
 depth blits draw (Mesa nv50_blit_3d): the source sampled in its depth format, the destination bound in place as
-the colour view of its format (RGBA8 for Z24S8 and Z32F, RG32UI for Z32F_S8X24), as for multisampled depth.
+the colour view of its format (Mesa nv50_blit_zeta_to_colour_format: RGBA8 for Z24S8, R32_FLOAT for Z32F,
+R32G32_FLOAT for Z32F_S8X24), as for multisampled depth. MEASURED on the G86: RG32UI in Z32_S8_X24 pages traps
+PROP RT_STORAGE_TYPE_MISMATCH (piglit getteximage-depth). Copies through colour copies and pitch surfaces keep the
+exact views (RGBA8 for Z32F, RG32UI for Z32F_S8X24).
 
 MEASURED on the G86: flips to these buffers (`tile_scanout` on by default); Quake in a 640x480 window 220 fps
 against 175 fps with linear buffers, whose presents copy the colour copy back first.
