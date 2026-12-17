@@ -2333,16 +2333,52 @@ bool request_waits(uint32_t req_id, uint32_t owner) {
     return false;
 }
 
+bool send_note(uint32_t svc_idx, const ServiceNote& n);
+
+// Opens whose task ended or stopped waiting before the answer: the server closes them again.
+struct LostOpen {
+    uint32_t req_id, svc_idx;
+    ServiceNote close;
+};
+kern::Vec<LostOpen> g_lost_opens;
+
+// The task will not take the file that it asked a server to open.
+void give_up_open(Task& t) {
+    if (t.pending_ipc_op != static_cast<uint8_t>(abi::OpCode::kOpen)) return;
+    ServiceNote close{abi::OpCode::kClose, t.pid, 0, 0, t.uid, t.gid};
+    if (t.pending_ipc_done) {
+        close.fid = static_cast<uint32_t>(t.pending_ipc_status);
+        if (t.pending_ipc_status > 0 && g_services[t.pending_ipc_svc].active) (void)send_note(t.pending_ipc_svc, close);
+        t.pending_ipc_done = false;
+    } else if (t.blocked_needs_reply && t.blocked_req_id != 0) {
+        (void)g_lost_opens.push_back(LostOpen{t.blocked_req_id, t.pending_ipc_svc, close});
+    }
+}
+
+void close_lost_open(uint32_t req_id, int32_t reply_status, uint32_t caller_owner) {
+    for (size_t i = 0; i < g_lost_opens.size(); ++i) {
+        LostOpen lost = g_lost_opens[i];
+        const ServiceEndpoint& svc = g_services[lost.svc_idx];
+        const uint32_t owner = svc.remote_cpu != 0 ? kReqOwnerCore1 : svc.owner_task_idx;
+        if (lost.req_id != req_id || (caller_owner != kReqOwnerAny && caller_owner != owner)) continue;
+        g_lost_opens.erase(i);
+        lost.close.fid = static_cast<uint32_t>(reply_status);
+        if (reply_status > 0) (void)send_note(lost.svc_idx, lost.close);
+        return;
+    }
+}
+
 void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_owner) {
     if (req_id == 0) return;
     const ReqSender& sender = g_req_senders[req_id & g_req_sender_mask];
     if (sender.req_id == req_id) {
-        (void)finish_request(sender.slot, req_id, reply_status, caller_owner);
-        return;
+        if (finish_request(sender.slot, req_id, reply_status, caller_owner)) return;
+    } else {
+        for (uint32_t i : tasks_in(TaskState::kBlocked)) {
+            if (finish_request(i, req_id, reply_status, caller_owner)) return;
+        }
     }
-    for (uint32_t i : tasks_in(TaskState::kBlocked)) {
-        if (finish_request(i, req_id, reply_status, caller_owner)) return;
-    }
+    close_lost_open(req_id, reply_status, caller_owner);
 }
 
 // Wakes as many tasks as the queue has room for, all of them when the service is gone.
@@ -2816,6 +2852,7 @@ void interrupt_task(const Task& t) {
 
 // Drops whatever an ending task waits for.
 void forget_waits(Task& t) {
+    give_up_open(t);
     t.sleep_until = 0;
     t.poll_until = 0;
     t.poll_interrupted = false;
@@ -3626,13 +3663,13 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kOpen)) {
         release_pending_path_shm(t);
+        const int32_t fd = t->pending_ipc_status < 0 ? t->pending_ipc_status
+                         : alloc_fd(t, FdKind::kService, t->pending_ipc_svc, t->pending_open_flags,
+                                    static_cast<uint32_t>(t->pending_ipc_status));
+        if (fd < 0) give_up_open(*t);
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
-        if (t->pending_ipc_status < 0) {
-            return t->pending_ipc_status;
-        }
-        return alloc_fd(t, FdKind::kService, t->pending_ipc_svc, t->pending_open_flags,
-                        static_cast<uint32_t>(t->pending_ipc_status));
+        return fd;
     }
     kern::String raw_path;
     const int32_t cerr = copy_user_path(static_cast<hal::VirtAddr>(sqe.addr), sqe.len, raw_path);
@@ -8040,6 +8077,8 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
             ++svc.head;
         }
         service_drained(i);
+        for (size_t k = g_lost_opens.size(); k-- > 0;)
+            if (g_lost_opens[k].svc_idx == i) g_lost_opens.erase(k);
         svc.active = false;
         svc.free_queue();
         svc.late_notes.release();
@@ -8181,6 +8220,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
             t.blocked_futex_va = 0;
             t.blocked_svc_idx = -1;
             if (t.blocked_needs_reply) {
+                give_up_open(t);
                 t.blocked_needs_reply = false;
                 t.blocked_deadline = 0;
                 t.blocked_req_id = 0;
@@ -10690,6 +10730,7 @@ void expire_deadlines(bool busy) {
             if (waits_for_debugged(g_tasks[i])) {
                 g_tasks[i].blocked_deadline = reply_deadline();
             } else if (g_tasks[i].blocked_needs_reply) {
+                give_up_open(g_tasks[i]);
                 g_tasks[i].blocked_needs_reply = false;
                 g_tasks[i].blocked_deadline = 0;
                 g_tasks[i].blocked_req_id = 0;
