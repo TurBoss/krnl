@@ -85,12 +85,13 @@ coordinates from 8 on. Cards with shaders never see this state, libGL generates 
 
 | Device | State and vertices | Textures |
 |---|---|---|
-| cards with shaders | generated shaders, or the program of the client | pipe |
+| cards with shaders, displays without a GPU | generated shaders, or the program of the client | pipe |
 | fixed-function cards with the pipe | fixed-function state (`gl/gl_fixed.cc`) and the buffers | pipe |
-| cards with the triangle commands only, software displays | vertex work in libGL, triangle commands | plain buffers, and a copy for the pipe |
+| cards with the triangle commands only | vertex work in libGL, triangle commands | plain buffers, and a copy for the pipe |
 
-`old_3d()` tells the last row, `hw_fixed()` the one before, `has_glsl()` whether there are shaders. Software displays stay
-there for speed until step 5 is decided:
+`old_3d()` tells the last row, `hw_fixed()` the one before, `has_glsl()` whether there are shaders. Displays without
+a GPU (`sw_display()`) use the software pipe with Z24S8 because it is correct: `glsuite` passes 110 of 110 tests there, with the triangle commands
+it failed 13, and `gltest` 29 of 29, where 4 failed. It is slower for simple scenes:
 
 | QEMU with KVM, 1280x800, three runs each | triangle commands | software pipe |
 |---|---|---|

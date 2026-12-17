@@ -1266,9 +1266,9 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
             g.double_buf = true;
         }
     }
-    // Z24S8 for hardware without 16-bit depth, and for pipe drivers, whose visual reports 24 depth and 8 stencil bits
+    // Z24S8 for hardware without 16-bit depth, and for the pipe, whose visual reports 24 depth and 8 stencil bits
     constexpr uint32_t kPipeStencil = abi::kDrmCapPipe | abi::kDrmCapStencil;
-    const bool z24 = (g.caps & abi::kDrmCapDepth24) != 0u || (g.caps & kPipeStencil) == kPipeStencil;
+    const bool z24 = (g.caps & abi::kDrmCapDepth24) != 0u || (g.caps & kPipeStencil) == kPipeStencil || sw_display(g.caps);
     abi::DrmReq zgc{};
     zgc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     zgc.flags = abi::kGemFlagVram | (z24 ? abi::kGemFlagDepth24S8 : abi::kGemFlagDepth);

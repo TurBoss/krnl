@@ -936,9 +936,10 @@ inline GlContext& ctx() { return *reinterpret_cast<GlContext*>(g_gl_storage); }
 // Cards without shaders take the fixed-function state itself (gl_fixed.cc)
 inline bool hw_fixed(const GlContext& g) { return g.glsl && g.pipe_caps.level == static_cast<uint32_t>(abi::PipeLevel::kFixed); }
 inline bool has_glsl(const GlContext& g) { return g.glsl && !hw_fixed(g); }
-// Drivers with the triangle commands (k3d*) only and software displays, where these are faster than shaders in software:
-// vertex work on the CPU, 2D textures in plain BOs
-inline bool old_3d(const GlContext& g) { return !g.glsl || !((g.caps & abi::kDrmCapPipeHw) || hw_fixed(g)); }
+// No GPU draws here: the software pipe does
+inline bool sw_display(uint32_t caps) { return (caps & (abi::kDrmCapPipe | abi::kDrmCapPipeHw | abi::kDrmCap3dAccel)) == abi::kDrmCapPipe; }
+// Drivers with the triangle commands (k3d*) only: vertex work on the CPU, 2D textures in plain BOs
+inline bool old_3d(const GlContext& g) { return !g.glsl || !((g.caps & abi::kDrmCapPipeHw) || hw_fixed(g) || sw_display(g.caps)); }
 
 inline void state_changed(uint32_t groups) {
     GlContext& g = ctx();
