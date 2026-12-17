@@ -1451,10 +1451,9 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
     if (d->lost.where) buf[p++] = ' ', p = gcn_lost_str(d, buf, p);
     for (size_t i = 0; i < p; ++i) (void)out.push(buf[i]);
     if (d->mmio) { // MC_VM_FB_LOCATION, AGP_TOP, AGP_BOT, AGP_BASE, SYSTEM_APERTURE_LOW, _HIGH, _DEFAULT
-        for (const char* c = " upload_gpu="; *c; ++c) (void)out.push(*c);
-        (void)out.push(d->upload_gpu ? '1' : '0');
-        for (const char* c = " ring_write="; *c; ++c) (void)out.push(*c);
-        (void)out.push(d->ring_write ? '1' : '0');
+        char sw[96];
+        const size_t n = gcn_settings_str(d, sw, 0u);
+        for (size_t i = 0; i < n; ++i) (void)out.push(sw[i]);
         for (const char* c = " mc="; *c; ++c) (void)out.push(*c);
         static constexpr uintptr_t kMc[7] = {kRegMcVmFbLocation, kRegMcVmAgpTop, kRegMcVmAgpBot, 0x2030u,
                                              kRegMcVmSysAperLow, kRegMcVmSysAperHigh, kRegMcVmSysAperDefault};

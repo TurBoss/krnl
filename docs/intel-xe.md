@@ -240,6 +240,8 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
     `MI_ARB_ON_OFF` and `MI_ARB_CHECK` (`gen12_emit_fini_breadcrumb_xcs`), with the tail 8-byte aligned.
   - `hw_wait_idle` polls the seqno. A lock-up logs HEAD/ACTHD/EIR/ESR/EXECLIST_STATUS and disables the
     blitter; the hooks then return false and gpu-srv uses the CPU.
+- **Time limits** (`intel-common/hang.h`): an engine without any progress for 4 s is reset, and so is one whose request takes
+  10 s, even with progress. `rest_hook` looks every 50 ms while work is unfinished, also when no program waits.
 - **Ring:** 64 KiB. As in i915, a request stays below half the ring. Only moving to the other ring half waits, for the
   last request that used it. The wrap is padded with `MI_NOOP`.
 - **PPGTT mirror:** `d.on_map`/`d.on_unmap` mirror every GGTT mapping. A change while the engine runs is
@@ -529,6 +531,17 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   - The CPU has no linear view of tiles in LMEM. Its rows are blitter copies in system memory.
   - Copies that overlap go in bands of rows, or through system memory within the same rows.
   - `tile_rt` is on. `tile_scanout` is off until `tiletest` ran on a DG1 with a monitor.
+- **Hierarchical depth** (`render_hiz.cc`; on Gfx12 `render_depth.cc`). Single-sampled native depth has a buffer with 16 bytes
+  for 8 x 4 pixels behind its planes, which costs an eighth of 32-bit depth. Depth tests reject whole blocks with it, and a
+  clear of a whole level writes only this buffer, together with the stencil.
+  - Each level and layer has a state (`HizState`), as only depth tests know both buffers. Sampling, copies, blits and reads
+    resolve the levels and layers that they touch first (`hiz_access`). After a write by anything else the next depth test
+    sets the hierarchical buffer up again.
+  - There is one clear value for an image. Before it changes, all other levels and layers that may use it are resolved.
+  - After a reset of the engine all states count as invalid. The stencil has no such buffer and needs no resolve.
+  - The operations are `3DSTATE_WM_HZ_OP` on one level and layer. `set hiz 0` in `/dev/fb0/ctl` turns all of it off; buffers in
+    use are resolved at their next use.
+  - Not done: multisampled depth, depth compression (CCS), sampling without a resolve. Not yet run on a DG1.
 - **Order:** a batch ends before a draw that samples what the open draws wrote, for which a native texture counts with all its
   levels. Depth and stencil that draws only test do not end it.
 - **Shadows** (`render_shadow.cc`) serve the surfaces that are still linear, with levels outer and layers inner

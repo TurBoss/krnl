@@ -349,6 +349,16 @@ bool engine_reset(Engine& e) {
     return ok;
 }
 
+// Submits open requests, and finds those that hang or take too long while no client waits
+bool rest_hook(FbDev* self) {
+    Device& d = dev(self);
+    bool rest = true;
+    Engine* const engines[] = {d.rcs, d.bcs};
+    for (Engine* e : engines)
+        if (e && !engine_poll(*e, request_seqno(*e))) rest = false;
+    return rest;
+}
+
 void stop_hook(FbDev* self) {
     Device& d = dev(self);
     if (self->hw_cursor_move) (void)self->hw_cursor_move(self, 0, 0, false);
@@ -473,7 +483,7 @@ void engine_dump(Engine& e) {
 
 namespace {
 bool lost(Engine& e, uint32_t s) {
-    e.d->log(e.name, ~0ull, ": timeout waiting for seqno ", s);
+    e.d->log(e.name, ~0ull, e.watch.overtime() ? ": request takes too long, seqno " : ": timeout waiting for seqno ", s);
     engine_dump(e);
     return engine_reset(e);
 }
@@ -646,7 +656,7 @@ bool gt_init(Device& d) {
     for (const Mem& m : d.maps)
         if (!ppgtt_map(d, m)) return d.fail("gt: PPGTT mapping failed");
     gt_set_max_clock(d);
-    d.base.hw_status = gt_status, d.base.hw_stop = stop_hook;
+    d.base.hw_status = gt_status, d.base.hw_stop = stop_hook, d.base.hw_rest = rest_hook;
     d.on_map = on_map;
     d.on_unmap = on_unmap;
     return true;
