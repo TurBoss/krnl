@@ -128,7 +128,8 @@ handle, SRCCOPY, no clip, no colour key, safe overlap, COND ALWAYS. Surfaces are
   for both orders and keeps the one that matches the CPU expansion
   (`Device::sifc_order`). If neither matches, the hook stays unset and gpu-srv expands glyphs in software.
 - `hw_wait_idle`: fence round trip, then `0x400700 == 0`.
-- Lost channel: a fence that does not signal within 2 s (also at a ring wrap) marks the channel lost,
+- Lost channel: a fence that does not signal within 2 s of the channel's last progress (GP_GET or the reference
+  word, `chan_progress`; also at a ring wrap) marks the channel lost,
   reports the PFIFO/PGRAPH error, and withdraws all 2D hooks, so gpu-srv continues in software instead of
   waiting 2 s per request. Nothing is submitted afterwards.
 

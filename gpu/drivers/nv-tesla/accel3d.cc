@@ -1766,7 +1766,13 @@ bool report_wait(Device& d, uint32_t seq) {
     if (done()) return true;
     ++d.stage.stats.waits;
     push_kick(d);
-    if (d.mmio.wait(2000 * kMsec, done)) return true;
+    // A lagging GPU that still advances is waited for; only 2 s without any progress count as a stall
+    for (uint64_t mark = chan_progress(d), rep = abi::le32_to_cpu(*stage_report(d));;) {
+        if (d.mmio.wait(2000 * kMsec, done)) return true;
+        const uint64_t now = chan_progress(d), now_rep = abi::le32_to_cpu(*stage_report(d));
+        if (now == mark && now_rep == rep) break;
+        mark = now, rep = now_rep;
+    }
     // A fence timeout reports a lost channel; PGRAPH idle without the report is a driver error
     ++d.stage.stats.idle_waits;
     d.log("stage: no report after 2 s, waiting for ", seq, " report holds ", abi::le32_to_cpu(*stage_report(d)));

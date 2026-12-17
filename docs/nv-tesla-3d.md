@@ -274,7 +274,8 @@ GPU reset status (`FbDev::hw_work`, `gpu_reset`):
 - **Requests:** the channel fences (`chan.seq`), engine 0. Work pushed after the newest fence completes with
   seq + 1. The count (`chan.work_count`) changes with every push and `push_data`, not with fences. `done` is the
   cached USERD reference (`seq_done`).
-- **Channel given up:** a fence timeout (also at a ring wrap) or a full GPFIFO. There is no channel recovery, so
+- **Channel given up:** a fence timeout (also at a ring wrap) or a full GPFIFO. Fence and staging report waits
+  time out 2 s after the channel's last progress, so a GPU that lags behind but advances is waited for. There is no channel recovery, so
   gpu_reset gets {ok = false, hung = USERD reference + 1, last = seq}; unfenced work takes seq + 1 first, and
   every fence counts as reached afterwards. This is reported once.
 - **PGRAPH busy 2 s after its fence passed** (`gr_drain`): the channel is given up too, unnamed. The fence only
