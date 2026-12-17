@@ -27,6 +27,7 @@ struct HwCaps {
     bool surface_swizzle = true; // surfaces select the channels, otherwise the shaders do (CgOptions::tex_swizzle)
     bool copy_consts = true;     // constants in GPU memory can be copied into push buffers, otherwise they are pulled
     bool system_copies = false;  // tiled copies may use system memory when the pool is full
+    bool int_borders = true;     // samplers have borders for integer textures, also without half a texel of the edge
     bool edge_quads = true;      // edge flags of quads
     bool any_restart = true;     // any restart index with all primitives, otherwise all ones with lists and strips
     bool zs_combined = false;    // depth and stencil are one buffer

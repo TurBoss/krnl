@@ -15,6 +15,8 @@ namespace S = gpu::shader;
 // What a program depends on besides its module
 struct VarKey {
     uint64_t clamp = 0;             // coordinates of GL_CLAMP samplers, 3 bits per unit
+    uint32_t borders = 0;           // units with a border without HwCaps::int_borders
+    S::TexBorder border[eu::kMaxTexUnits];
     uint32_t targets = 1;           // a broadcast colour goes to
     bool flat = false, a0 = false;  // shade model, CgOptions::alpha_to_coverage
     uint32_t pull = 0;              // constant buffers in GPU memory the hardware cannot copy
@@ -33,7 +35,7 @@ struct VarKey {
     S::Spacing spacing = S::Spacing::kEqual;
     bool operator==(const VarKey& k) const {
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u)
-            if (swizzle[u] != k.swizzle[u]) return false;
+            if (swizzle[u] != k.swizzle[u] || ((borders | k.borders) >> u & 1 && !(border[u] == k.border[u]))) return false;
         return clamp == k.clamp && targets == k.targets && flat == k.flat && a0 == k.a0 && pull == k.pull && pass == k.pass &&
                pass_id == k.pass_id && polygon == k.polygon && pv_first == k.pv_first && strip == k.strip && id_shift == k.id_shift &&
                samples == k.samples && per_sample == k.per_sample && patch_vertices == k.patch_vertices && patch_slots == k.patch_slots &&
@@ -43,7 +45,7 @@ struct VarKey {
     bool plain() const {
         for (uint16_t s : swizzle)
             if (s) return false;
-        return !clamp && !a0 && !pull && !id_shift && !samples;
+        return !clamp && !borders && !a0 && !pull && !id_shift && !samples;
     }
 };
 
@@ -185,6 +187,8 @@ HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
         for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) units[u] = static_cast<uint8_t>(key.clamp >> (u * 3) & 7);
         ok = S::clamp_tex_coords(ir, units, eu::kMaxTexUnits, m);
     }
+    S::Module n;
+    if (ok && key.borders) ok = S::int_tex_borders(key.clamp ? m : ir, key.border, eu::kMaxTexUnits, n);
     if (ok && key.pass) ok = eu::stream_pass(ir, static_cast<S::GsPrim>(key.pass - 1), key.pass_id, m);
     eu::CgOptions o;
     o.rt_count = static_cast<uint8_t>(key.targets), o.flatshade = key.flat, o.alpha_to_coverage = key.a0;
@@ -202,7 +206,7 @@ HwShader* variant(Device& d, PipeShader* p, const S::Module& ir, const VarKey& k
     if (ns) o.streams = &v->streams, o.gs_pass = key.pass, o.gs_polygon = key.polygon;
     o.pv_first = key.pv_first, o.gs_strip = key.strip;
     if (images) o.images = images->access;
-    if (!ok || !(v->sh = shader_create(d, key.clamp || key.pass ? m : ir, o))) return gpu::destroy(v), nullptr;
+    if (!ok || !(v->sh = shader_create(d, key.borders ? n : key.clamp || key.pass ? m : ir, o))) return gpu::destroy(v), nullptr;
     (void)p->variants.push(v);
     return v->sh;
 }
@@ -303,6 +307,19 @@ void gather_ones(const P::State& st, uint32_t stage, const eu::Program& prog, Va
     }
 }
 
+// The border of an integer texture as its program sees it
+bool int_border(const P::TexBinding& tb, S::TexBorder& b) {
+    if (!tb.tex.stencil && !P::fmt_is_integer(tb.tex.fmt)) return false;
+    for (uint32_t k = 0; k < 3; ++k)
+        if (tb.samp.wrap[k] == abi::PipeWrap::kClampToBorder) b.wrap |= static_cast<uint8_t>(1u << k);
+    const uint32_t comps = tb.tex.stencil ? 1 : P::fmt_info(tb.tex.fmt).comps;
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint32_t s = tb.tex.swizzle[c];
+        b.color[c] = s < comps ? fbits(tb.samp.border[s]) : s == abi::kPipeSwzA || s == abi::kPipeSwz1;
+    }
+    return b.wrap;
+}
+
 // What the program of a stage has to know about the bound textures and constant buffers
 VarKey stage_key(const Device& d, const P::State& st, uint32_t stage, P::Shader* s) {
     VarKey k;
@@ -321,6 +338,8 @@ VarKey stage_key(const Device& d, const P::State& st, uint32_t stage, P::Shader*
         for (uint32_t c = 0; c < 4; ++c) v |= uint32_t{channel_select(d, tb.tex, c)} << (3 * c);
         k.swizzle[u] = v == kIdentity ? 0 : static_cast<uint16_t>(v | eu::CgOptions::kTexSwizzle);
     }
+    for (uint32_t u = 0; !hw_caps(d).int_borders && u < eu::kMaxTexUnits; ++u)
+        if (units >> u & 1 && st.tex[stage][u].bound() && int_border(st.tex[stage][u], k.border[u])) k.borders |= 1u << u;
     gather_ones(st, stage, any, k);
     if (hw_caps(d).copy_consts) return k;
     const auto in_gpu = [&](uint32_t b) { return b < P::kMaxCbufs && !st.cb[stage][b].cpu && st.cb[stage][b].mem.size; };
@@ -495,6 +514,8 @@ bool setup_stage(Device& d, const P::State& st, uint32_t stage, const HwShader& 
         if (tb.tex.tiling) out.tex[u].set_tiling(tb.tex.tiling);
         out.samp[u] = sh.gather_mask >> u & 1 ? P::gather_sampler(tb.samp) : tb.samp;
         out.samp[u].unnormalized |= prog.rect_mask >> u & 1;
+        if (!hw_caps(d).int_borders && out.tex[u].integer) // the program has the border
+            for (abi::PipeWrap& w : out.samp[u].wrap) w = w == abi::PipeWrap::kClampToBorder ? abi::PipeWrap::kClampToEdge : w;
         // the surface moves the stencil to red, also that of the border
         if (tb.tex.stencil)
             for (float& c : out.samp[u].border) c = tb.samp.border[0];

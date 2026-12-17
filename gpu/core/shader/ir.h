@@ -387,6 +387,14 @@ bool validate(const Module& m, const char** err = nullptr);
 // Copy of in with the coordinates of texture ops on units whose clamp[unit] bits are set (bit 0 s, 1 t, 2 r)
 // clamped to [0, 1], or [0, size] for rectangles: GL_CLAMP for hardware that only clamps to the border.
 bool clamp_tex_coords(const Module& in, const uint8_t* clamp, uint32_t units, Module& out);
+// Copy of in where samples of integer textures outside of [0, 1] give a colour, for hardware without such borders: the sampler
+// has to clamp to the edge. Texel offsets count at the base level.
+struct TexBorder {
+    uint8_t wrap = 0; // coordinates with a border: bit 0 s, 1 t, 2 r
+    uint32_t color[4] = {};
+    bool operator==(const TexBorder&) const = default;
+};
+bool int_tex_borders(const Module& in, const TexBorder* borders, uint32_t units, Module& out);
 // Geometry shader with gs_invocations > 1 for backends without GS instancing: the body runs once per invocation
 // in one thread, kInvocationId reads the loop counter, EndPrim separates the runs. Error text, or nullptr.
 const char* lower_gs_invocations(const Module& in, Module& out);

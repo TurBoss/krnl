@@ -521,6 +521,10 @@ would be a sequence of 32 bit integer ones. Both are large, and neither was meas
   by two atomics, which clear its bits and then set them, so texels beside it are not touched. A read of the same texel at the
   same time may see 0 and two different writes may mix; both need synchronisation in the API anyway. The base of a surface is
   aligned to 16 bytes, the program adds the rest. Gfx6 has no `f16to32` and `f32to16`, integer instructions convert half floats.
+- The sampler has no border colour for integer textures: with nearest filtering it returns 0 outside, and also for the outer half
+  of every edge texel. The PRM does not mention it, all eight formats of `integer_border` in `glsuite` show it. The sampler
+  clamps to the edge and the program selects the colour (`HwCaps::int_borders`, `int_tex_borders()` in `shader/ir.cc`). Texel
+  offsets count at the base level there, so `textureOffset()` is wrong beside the edge of the other levels.
 - `:uv` immediates do not work, although Mesa lists them for Gfx6: lanes 4 to 7 numbered with one shared the scratch memory
   of lanes 0 to 3. `:v` does, and the encoder refuses `:uv`. Scattered dword messages work for scratch memory, where Mesa
   uses them from Gfx7 on only.
