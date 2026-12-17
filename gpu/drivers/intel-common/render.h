@@ -398,7 +398,7 @@ struct Render {
         uint32_t key;
         HwShader* fs;
     };
-    gpu::Vec<CopyFs> rect_swizzled;  // rect_fetch and rect_w with channel selects, without HwCaps::surface_swizzle
+    gpu::Vec<CopyFs> rect_swizzled;  // rect_fetch, rect_w and rect_zs with channel selects, without HwCaps::surface_swizzle
     HwShader* rect_resolve[4] = {}; // by log2(samples) - 1, created on first use
     Mem scratch[kScratchStages];  // shader scratch memory, grown on demand
     uint32_t scratch_thread[kScratchStages] = {}; // bytes per thread, a power of two
