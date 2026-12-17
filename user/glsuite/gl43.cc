@@ -1423,6 +1423,34 @@ void integer_border() {
     glDeleteTextures(1, &t), glDeleteProgram(p[0][0]), glDeleteProgram(p[0][1]), glDeleteProgram(p[1][0]), glDeleteProgram(p[1][1]);
 }
 
+// Bytes of red, and of red and green, read from textures and framebuffers with more, as many or fewer components
+void red_rows() {
+    constexpr int kW = 37, kH = 11;
+    static GLubyte src[kH][kW][4], got[kH * kW * 2 + 1];
+    for (int i = 0; i < kH * kW * 4; ++i) src[0][0][i] = static_cast<GLubyte>(i * 59 + i / 7);
+    GLuint t, f;
+    GLint old = 0;
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old);
+    glGenFramebuffers(1, &f), glBindFramebuffer(GL_FRAMEBUFFER, f), glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    static const GLenum formats[] = {GL_R8, GL_RG8, GL_RGB8, GL_RGBA8};
+    for (int k = 0; k < 4; ++k) {
+        glGenTextures(1, &t), glBindTexture(GL_TEXTURE_2D, t), nearest(GL_TEXTURE_2D);
+        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(formats[k]), kW, kH, 0, GL_RGBA, GL_UNSIGNED_BYTE, src);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
+        for (int way = 0; way < 4; ++way) {
+            const int n = 1 + (way & 1), size = kW * kH * n;
+            got[size] = 0xa5;
+            if (way < 2) glGetTexImage(GL_TEXTURE_2D, 0, n == 1 ? GL_RED : GL_RG, GL_UNSIGNED_BYTE, got);
+            else glReadPixels(0, 0, kW, kH, n == 1 ? GL_RED : GL_RG, GL_UNSIGNED_BYTE, got);
+            int bad = got[size] != 0xa5;
+            for (int i = 0; i < size; ++i) bad += got[i] != (i % n <= k ? src[0][i / n][i % n] : 0);
+            if (bad) printf("  format %x, way %d: %d bytes are wrong\n", formats[k], way, bad), g_ok = false;
+        }
+        glDeleteTextures(1, &t);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(old)), glDeleteFramebuffers(1, &f), glPixelStorei(GL_PACK_ALIGNMENT, 4);
+}
+
 // Depth and stencil from two images: cleared, drawn, read, blitted, copied, exchanged and deleted
 void depth_stencil_apart() {
     const GLuint at = pipeline(nullptr, "uniform float z; out vec4 o; void main() { gl_FragDepth = z; o = vec4(1); }");
@@ -2309,6 +2337,7 @@ constexpr Test kTests[] = {
     {"one_sample_mask", one_sample, {"GL_ARB_texture_multisample"}},
     {"stencil_texturing", stencil_texturing, {"GL_ARB_stencil_texturing", "GL_ARB_texture_storage"}},
     {"integer_border", integer_border, {"GL_EXT_texture_integer"}},
+    {"red_rows", red_rows, {"GL_ARB_texture_rg"}},
     {"depth_stencil_apart", depth_stencil_apart, {"GL_ARB_depth_buffer_float"}},
     {"stencil_layers", stencil_layers, {"GL_ARB_stencil_texturing"}},
     {"stencil_updates", stencil_updates, {"GL_ARB_stencil_texturing"}},
