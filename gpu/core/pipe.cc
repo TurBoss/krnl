@@ -38,6 +38,11 @@ constexpr FmtInfo kFmt[] = {
     {16, 3, kFloat, true, false}, {16, 3, kFloat, true, false},                                // BC6H
     {16, 4, kUnorm, true, false}, {16, 4, kUnorm, true, false, true},                          // BC7, BC7 sRGB
     {1, 1, kUint, false, false},                                                               // S8 (stencil views)
+    {8, 3, kUnorm, true, false},  {8, 3, kUnorm, true, false, true},                           // ETC2 RGB8, sRGB
+    {8, 4, kUnorm, true, false},  {8, 4, kUnorm, true, false, true},                           // ETC2 RGB8 A1, sRGB
+    {16, 4, kUnorm, true, false}, {16, 4, kUnorm, true, false, true},                          // ETC2 RGBA8, sRGB
+    {8, 1, kUnorm, true, false},  {8, 1, kSnorm, true, false},                                 // EAC R11
+    {16, 2, kUnorm, true, false}, {16, 2, kSnorm, true, false},                                // EAC RG11
 };
 static_assert(sizeof(kFmt) / sizeof(kFmt[0]) == static_cast<size_t>(PipeFmt::kCount));
 

@@ -178,8 +178,9 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 - Array slices: the hardware derives the rows between them (`ARYSPC_LOD0` or `ARYSPC_FULL`, depth and stencil always the
   latter), so `layer_of()` selects a layer by number and not by address.
 - Stencil buffers are W tiles. Draws read and write them as Y tiles twice as wide and half as high, with the swizzle in
-  the shader (`tile_swizzle()` in `render_rect.cc`). That view is limited to 16384 bytes, which is a pixel width of
-  8192 with one sample, 4096 with 4 and 2048 with 8, for copies only.
+  the shader (`tile_swizzle()` in `render_rect.cc`). That view, and samples of depth seen as texels next to each other,
+  may be larger than the 16384 texels of a surface: copies are drawn in parts then, whose surfaces start at a tile
+  (`TileParts`). Gfx12 takes the same way for depth and stencil with several samples.
 - Multisampling has 4 and 8 samples. Colour samples are array slices, depth and stencil samples are interleaved. There is
   no compression (MCS, HiZ). The PRM forbids signed integer targets with several samples when a channel is masked. The
   driver does not handle that case, and it was not tested.

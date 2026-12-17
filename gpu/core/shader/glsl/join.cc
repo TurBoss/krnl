@@ -99,7 +99,7 @@ bool join(const Program* const (&src)[kLinkStages], Program& out) {
         if (!src[s]) continue;
         ok = ok && copy_module(src[s]->stage(s), out.stage(s)) && copy(out.defaults[s], src[s]->defaults[s]);
         out.uniform_vec4s[s] = src[s]->uniform_vec4s[s], out.spare[s] = src[s]->spare[s], out.sampler_lod[s] = src[s]->sampler_lod[s];
-        out.sbuf_size[s] = src[s]->sbuf_size[s], out.image_size[s] = src[s]->image_size[s];
+        out.sbuf_size[s] = src[s]->sbuf_size[s], out.image_size[s] = src[s]->image_size[s], out.tex_samples[s] = src[s]->tex_samples[s];
     }
     if (!ok) return false;
     uint32_t a = kLinkVertex;

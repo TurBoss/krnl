@@ -226,3 +226,21 @@ of memory surfaces at the first touch (the task is killed), not as
 - Host: `tmp/vmmap_test.cc` (randomized `VmMap` insert, first fit and
   split/unmap against a page bitmap) and `tmp/pmm_test.cc` (randomized
   single and contiguous PMM allocations).
+
+## Heaps of a program
+
+- libc has its heap (`malloc`), libusr has another one (`usr::malloc`): that of programs without libc, and of libGL, libvk and the
+  shader compilers in all programs. Both are TLSF (`user/common/tlsf.h`) with a lock that takes no system call when it is free.
+- The heap of libusr grows and waits with `usr::heap_ring()`, the ring of the calling thread. libusr has a weak function for
+  programs with one thread, libc replaces it. The build checks that in all programs with both libraries (`heap-ring.ok`).
+- A fork child finds both heaps unlocked, also when another thread of the parent was in one.
+- A session (`usr::Session::run()`, `user/common/session.h`) is work that gives up as a whole when an allocation fails: all blocks that
+  the thread allocated in it are freed, and `run()` returns false. The code in it needs no checks. No destructor runs, so it may own
+  nothing but such blocks, hold no lock, and not free or grow blocks from before.
+  - The blocks are in a list with its links at the end of each block, and a flag in the block header: 16 bytes per block on 64 bits,
+    nothing outside of a session. A block that grows or moves stays in the list.
+  - The list changes under the heap lock, so another thread may free a block of a session. It may not keep one: if the session
+    fails later, the block is freed.
+  - In a session inside another one, a failure ends only the inner one. If it succeeds, its blocks belong to the outer one.
+  - Each thread has its own session, `heap_session()` works like `heap_ring()`.
+- `threadtest` covers it. A `usr::malloc` with its `usr::free` took 21 ns, 11 ns without the lock (x86_64, QEMU with KVM).
