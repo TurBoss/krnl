@@ -1295,6 +1295,9 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
                  abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
                  abi::kPipeFeatTexCubeArray | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc;
+    // snorm, 16-bit normalized, packed float and integer formats sample (the TIC table) and render (rt_fmt); sRGB
+    // targets encode with FRAMEBUFFER_SRGB, sRGB textures decode
+    c.features |= abi::kPipeFeatFmtWide | abi::kPipeFeatSrgb;
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = kHwUnits, c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
     c.max_varyings = 0x1f0 / 16, c.max_cbuf_vec4s = kCbMax / 16;
