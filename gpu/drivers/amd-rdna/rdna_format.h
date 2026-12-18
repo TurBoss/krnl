@@ -43,7 +43,7 @@ bool sampler_descriptor(Isa isa, const gpu::pipe::TexBinding& b, uint32_t out[4]
 bool vertex_descriptor(Isa isa, abi::PipeFmt fmt, uint32_t stride, uint64_t mc, uint64_t bytes, uint32_t out[4], const char*& why);
 
 // CB_BLENDn_CONTROL, or why the state is not representable
-bool blend_control(const gpu::pipe::Blend& b, uint32_t& out, const char*& why);
+bool blend_control(Isa isa, const gpu::pipe::Blend& b, uint32_t& out, const char*& why);
 uint32_t rop3(abi::PipeLogicOp op);
 
 } // namespace fb::rdna

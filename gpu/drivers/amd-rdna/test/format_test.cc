@@ -158,17 +158,18 @@ void blending() {
     P::Blend b;
     uint32_t c = 1;
     const char* why = nullptr;
-    assert(blend_control(b, c, why) && c == 0);
+    assert(blend_control(Isa::kGfx103, b, c, why) && c == 0);
     b.enable = true;
     b.src_rgb = abi::PipeBlendFactor::kSrcAlpha, b.dst_rgb = abi::PipeBlendFactor::kOneMinusSrcAlpha;
     b.src_a = abi::PipeBlendFactor::kOne, b.dst_a = abi::PipeBlendFactor::kZero;
     b.eq_rgb = abi::PipeBlendEq::kAdd, b.eq_a = abi::PipeBlendEq::kReverseSubtract;
-    assert(blend_control(b, c, why) && c == (4u | 0u << 5 | 5u << 8 | 1u << 16 | 4u << 21 | 0u << 24 | 3u << 29));
+    assert(blend_control(Isa::kGfx103, b, c, why) && c == (4u | 0u << 5 | 5u << 8 | 1u << 16 | 4u << 21 | 0u << 24 | 3u << 29));
     b.src_rgb = abi::PipeBlendFactor::kConstAlpha, b.dst_rgb = abi::PipeBlendFactor::kDstColor;
     b.eq_a = abi::PipeBlendEq::kMax;
-    assert(blend_control(b, c, why) && c == (19u | 8u << 8 | 1u << 16 | 3u << 21 | 1u << 24 | 3u << 29));
+    assert(blend_control(Isa::kGfx103, b, c, why) && c == (19u | 8u << 8 | 1u << 16 | 3u << 21 | 1u << 24 | 3u << 29));
+    assert(blend_control(Isa::kGfx11, b, c, why) && c == (13u | 8u << 8 | 1u << 16 | 3u << 21 | 1u << 24 | 3u << 29));
     b.dst_rgb = abi::PipeBlendFactor::kSrc1Color;
-    assert(blend_control(b, c, why) && c == (19u | 15u << 8 | 1u << 16 | 3u << 21 | 1u << 24 | 3u << 29));
+    assert(blend_control(Isa::kGfx103, b, c, why) && c == (19u | 15u << 8 | 1u << 16 | 3u << 21 | 1u << 24 | 3u << 29));
     assert(rop3(abi::PipeLogicOp::kCopy) == 0xcc && rop3(abi::PipeLogicOp::kXor) == 0x66 &&
            rop3(abi::PipeLogicOp::kCopyInverted) == 0x33 && rop3(abi::PipeLogicOp::kSet) == 0xff);
 }

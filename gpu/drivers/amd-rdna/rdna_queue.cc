@@ -139,7 +139,7 @@ bool submit(Device& d, Queue& q, Batch& b) {
     b(pm4_type3(kPm4Nop, kSlotDw - kReleaseDw - b.n - 1));
     while (b.n < kSlotDw - kReleaseDw) b(0);
     b(pm4_type3(0x49, 7)); // RELEASE_MEM, CACHE_FLUSH_AND_INV_TS_EVENT, event index 5
-    b(0x14u | (5u << 8) | (3u << 12) | (1u << 21) | (1u << 22) | (3u << 25)); // GLM WB/INV, GL2 WB, forward, bypass
+    b(0x14u | (5u << 8) | (3u << 12) | (3u << 14) | (3u << 20) | (1u << 22) | (3u << 25)); // GLM/GLV/GL1/GL2 WB+INV, forward, bypass
     b(1u << 29); // low dword to MC, no interrupt
     b(static_cast<uint32_t>(fence));
     b(static_cast<uint32_t>(fence >> 32));

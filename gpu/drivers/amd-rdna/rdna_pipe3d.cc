@@ -293,7 +293,7 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
         uint32_t ctl;
         const char* why = nullptr;
         if (i && b.dual_source()) return "dual-source blending on target";
-        if (!P::fmt_is_integer(c.fmt) && !b.logic && !blend_control(b, ctl, why)) return why;
+        if (!P::fmt_is_integer(c.fmt) && !b.logic && !blend_control(d.isa, b, ctl, why)) return why;
         if (b.logic && P::fmt_info(c.fmt).kind == P::kFloat) return "logic op on float target";
         if (c.width < pl.width) pl.width = c.width;
         if (c.height < pl.height) pl.height = c.height;
@@ -699,7 +699,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         t.format = fi->cb, t.number = fi->number, t.swap = fi->swap;
         t.mask = exported ? st.blend[i].color_mask & 15 : 0;
         const char* why;
-        if (!P::fmt_is_integer(c.fmt) && !st.blend[i].logic) blend_control(st.blend[i], t.blend, why);
+        if (!P::fmt_is_integer(c.fmt) && !st.blend[i].logic) blend_control(d.isa, st.blend[i], t.blend, why);
         logic |= st.blend[i].logic;
         if (exported) s.shader_mask |= 15u << (4 * i);
     }

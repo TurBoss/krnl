@@ -162,7 +162,7 @@ uint32_t emit_fence_async(Device& d, GfxRing& r, Stream& s) {
     }
     const uint32_t seq = static_cast<uint32_t>(s.pos + 8);
     s(pm4_type3(0x49, 7)); // RELEASE_MEM, CACHE_FLUSH_AND_INV_TS_EVENT, EOP
-    s(0x14u | (5u << 8) | (3u << 12) | (1u << 21) | (1u << 22) | (3u << 25));
+    s(0x14u | (5u << 8) | (3u << 12) | (3u << 14) | (3u << 20) | (1u << 22) | (3u << 25)); // GLM/GLV/GL1/GL2 WB+INV
     s(1u << 29); // 32-bit write, no interrupt
     s(static_cast<uint32_t>(addr));
     s(static_cast<uint32_t>(addr >> 32));
@@ -184,6 +184,7 @@ bool wait_seq(Device& d, GfxRing& r, uint32_t seq) {
         const uint32_t cur = abi::le32_to_cpu(*fence);
         const bool done = seq == r.fence_seq ? cur == seq : static_cast<int32_t>(cur - seq) >= 0;
         if (done) {
+            d.invalidate();
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (seq == r.fence_seq) r.done_wptr = r.wptr;
             return true;
@@ -356,6 +357,17 @@ bool gfx_ring_submit_async(Device& d, GfxRing& r, const uint32_t* pm4, uint32_t 
         if (!gfx_ring_wait_idle(d, r)) return false;
     }
     Stream s{reinterpret_cast<volatile uint32_t*>(d.vram + r.offset), r.wptr};
+    // Wait for the previous submission's EOP CB/DB flush before starting the next one.
+    if (r.wptr != r.done_wptr) {
+        const uint64_t fence = d.mc + r.offset + kFence;
+        s(pm4_type3(0x3c, 6)); // WAIT_REG_MEM: ME, memory, EQUAL
+        s(3u | (1u << 4));
+        s(static_cast<uint32_t>(fence));
+        s(static_cast<uint32_t>(fence >> 32));
+        s(r.fence_seq);
+        s(~0u);
+        s(4u);
+    }
     s(pm4_type3(kPm4AcquireMem, 7));
     s(0); s(~0u); s(0xffffff); s(0); s(0); s(10);
     s(1u | (3u << 4) | (7u << 7) | (3u << 14)); // GLI, GLM, GLK, GLV, GL1, GL2

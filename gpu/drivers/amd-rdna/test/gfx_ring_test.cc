@@ -78,7 +78,7 @@ void consume(const Device& d) {
         consumed += ((nop >> 16) & 0x3fff) + 1;
     }
     assert(consumed + 8 == end && take() == 0xc0064900);
-    assert(take() == 0x06603514 && take() == (1u << 29));
+    assert(take() == 0x0670f514 && take() == (1u << 29));
     uint64_t fence = take();
     fence |= uint64_t{take()} << 32;
     assert(fence == ring + 65792);

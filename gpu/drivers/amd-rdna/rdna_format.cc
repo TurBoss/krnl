@@ -121,6 +121,8 @@ uint32_t ufixed(float v, float lo, float hi, uint32_t frac) {
 }
 
 constexpr uint8_t kBlendFactors[] = {0, 1, 2, 3, 8, 9, 4, 5, 6, 7, 13, 14, 19, 20, 10, 15, 16, 17, 18};
+// GFX11 removed BOTH_SRC_ALPHA/BOTH_INV_SRC_ALPHA (11/12) and moved CONSTANT_{COLOR,ALPHA} to 11..14.
+constexpr uint8_t kBlendFactors11[] = {0, 1, 2, 3, 8, 9, 4, 5, 6, 7, 11, 12, 13, 14, 10, 15, 16, 17, 18};
 constexpr uint8_t kBlendEq[] = {0, 1, 4, 2, 3};
 constexpr uint8_t kRop3[] = {0x00, 0x88, 0x44, 0xcc, 0x22, 0xaa, 0x66, 0xee,
                              0x11, 0x99, 0x55, 0xdd, 0x33, 0xbb, 0x77, 0xff};
@@ -383,12 +385,13 @@ bool sampler_descriptor(Isa, const P::TexBinding& b, uint32_t out[4], const char
     return true;
 }
 
-bool blend_control(const P::Blend& b, uint32_t& out, const char*& why) {
+bool blend_control(Isa isa, const P::Blend& b, uint32_t& out, const char*& why) {
     out = 0;
     if (!b.enable) return true;
-    auto factor = [](abi::PipeBlendFactor f) {
+    const uint8_t* tab = isa == Isa::kGfx11 ? kBlendFactors11 : kBlendFactors;
+    auto factor = [&](abi::PipeBlendFactor f) {
         const auto i = static_cast<uint32_t>(f);
-        return i < sizeof kBlendFactors ? kBlendFactors[i] : 0xffu;
+        return i < sizeof kBlendFactors ? tab[i] : 0xffu;
     };
     const auto eq_rgb = static_cast<uint32_t>(b.eq_rgb), eq_a = static_cast<uint32_t>(b.eq_a);
     if (eq_rgb >= sizeof kBlendEq || eq_a >= sizeof kBlendEq) {
