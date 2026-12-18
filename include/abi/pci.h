@@ -182,6 +182,7 @@ constexpr uint16_t kPciVendNec      = 0x1033u; // NEC
 constexpr uint16_t kPciVendAgere    = 0x11C1u; // Agere / LSI
 constexpr uint16_t kPciVendRicoh    = 0x1180u; // Ricoh
 constexpr uint16_t kPciVendBroadcom = 0x14E4u;
+constexpr uint16_t kPciVendMarvell  = 0x11ABu; // Marvell Technology Group
 constexpr uint16_t kPciVendSis      = 0x1039u; // Silicon Integrated Systems
 constexpr uint16_t kPciVendWinbond  = 0x1050u;
 constexpr uint16_t kPciVendCompex   = 0x11F6u;
@@ -289,6 +290,20 @@ constexpr uint16_t kPciDevBcm57785         = 0x16B5u;
 constexpr uint16_t kPciDevBcm57786         = 0x16B3u;
 constexpr uint16_t kPciDevBcm57791         = 0x16B2u; // 10/100 only
 constexpr uint16_t kPciDevBcm57795         = 0x16B6u; // 10/100 only
+constexpr uint16_t kPciDevMarvell88E8036   = 0x4351u; // Marvell Yukon-2 FE
+constexpr uint16_t kPciDevMarvell88E8038   = 0x4352u; // Marvell Yukon-2 FE
+constexpr uint16_t kPciDevMarvell88E8039   = 0x4353u; // Marvell Yukon-2 FE
+constexpr uint16_t kPciDevMarvell88E8040   = 0x4354u; // Marvell Yukon-2 FE+
+constexpr uint16_t kPciDevMarvell88E8040T  = 0x4355u; // Marvell Yukon-2 FE+
+constexpr uint16_t kPciDevMarvell88E8052   = 0x4360u; // Marvell Yukon-2 EC
+constexpr uint16_t kPciDevMarvell88E8050   = 0x4361u; // Marvell Yukon-2 EC
+constexpr uint16_t kPciDevMarvell88E8053   = 0x4362u; // Marvell Yukon-2 EC
+constexpr uint16_t kPciDevMarvell88E8055   = 0x4363u; // Marvell Yukon-2 EC Ultra
+constexpr uint16_t kPciDevMarvell88E8056   = 0x4364u; // Marvell Yukon-2 EC Ultra
+constexpr uint16_t kPciDevMarvell88E8071   = 0x436Bu; // Marvell Yukon-2 Extreme
+constexpr uint16_t kPciDevMarvell88E8072   = 0x436Cu; // Marvell Yukon-2 Extreme
+constexpr uint16_t kPciDevMarvell88E8057   = 0x4380u; // Marvell Yukon-2 Optima (Sony VAIO P)
+constexpr uint16_t kPciDevMarvell88E8059   = 0x4381u; // Marvell Yukon-2 Optima 2
 constexpr uint16_t kPciDev3Com3c905B       = 0x9055u; // 3Com 3c905B-TX Cyclone
 constexpr uint16_t kPciDev3Com3c905BCombo  = 0x9058u; // 3Com 3c905B-Combo
 constexpr uint16_t kPciDev3Com3c905BFx     = 0x905Au; // 3Com 3c905B-FX
@@ -538,6 +553,25 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevBcm57786:
             case kPciDevBcm57791:
             case kPciDevBcm57795:    return "tg3";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendMarvell) {
+        switch (device) {
+            case kPciDevMarvell88E8036:
+            case kPciDevMarvell88E8038:
+            case kPciDevMarvell88E8039:
+            case kPciDevMarvell88E8040:
+            case kPciDevMarvell88E8040T:
+            case kPciDevMarvell88E8052:
+            case kPciDevMarvell88E8050:
+            case kPciDevMarvell88E8053:
+            case kPciDevMarvell88E8055:
+            case kPciDevMarvell88E8056:
+            case kPciDevMarvell88E8071:
+            case kPciDevMarvell88E8072:
+            case kPciDevMarvell88E8057:
+            case kPciDevMarvell88E8059: return "marvell-sky2";
             default: break;
         }
     }

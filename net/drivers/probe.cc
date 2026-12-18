@@ -72,6 +72,20 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendBroadcom, abi::kPciDevBcm57786,         probe_tg3_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm57791,         probe_tg3_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm57795,         probe_tg3_pci},
+    {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8036,   probe_sky2_pci},
+    {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8038,   probe_sky2_pci},
+    {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8039,   probe_sky2_pci},
+    {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8040,   probe_sky2_pci},
+    {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8040T,  probe_sky2_pci},
+    {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8052,   probe_sky2_pci},
+    {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8050,   probe_sky2_pci},
+    {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8053,   probe_sky2_pci},
+    {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8055,   probe_sky2_pci},
+    {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8056,   probe_sky2_pci},
+    {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8071,   probe_sky2_pci},
+    {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8072,   probe_sky2_pci},
+    {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8057,   probe_sky2_pci},
+    {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8059,   probe_sky2_pci},
 };
 
 uint16_t parse_hex_n(const char* s, int digs) {
