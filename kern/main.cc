@@ -6851,15 +6851,16 @@ void pci_map_bar(Task* t, const PciDevice& d, uint32_t n, bool wc, abi::PciBar& 
     const hal::PhysAddr pa = static_cast<hal::PhysAddr>(phys & ~(page_sz - 1u));
     const uint64_t sub = phys - pa;
     const bool pref = (b.flags & abi::kPciBarPrefetch) != 0u;
-    const uint32_t attr = hal::kMapDevice | ((wc && pref) ? hal::kMapWriteCombine : 0u);
+    const bool want_wc = wc && !io;
+    const uint32_t attr = hal::kMapDevice | (want_wc ? hal::kMapWriteCombine : 0u);
     uint64_t bytes = (sub + b.size + page_sz - 1u) & ~(page_sz - 1u);
     if (bytes > static_cast<uint64_t>(~static_cast<size_t>(0))) bytes = static_cast<uint64_t>(~static_cast<size_t>(0)) & ~(page_sz - 1u);
-    if (wc && pref && g_hal->mtrr_add) {
+    if (want_wc && g_hal->mtrr_add) {
         (void)g_hal->mtrr_add(pa, bytes, hal::MemCacheType::kWriteCombine);
     }
     hal::VirtAddr va = 0;
     int32_t rc = dev_map_alloc(t, pa, bytes, attr, &va);
-    while (rc != abi::kErrOk && pref && bytes > page_sz) {
+    while (rc != abi::kErrOk && (pref || want_wc) && bytes > page_sz) {
         bytes = (bytes >> 1) & ~(page_sz - 1u);
         rc = dev_map_alloc(t, pa, bytes, attr, &va);
     }
@@ -7948,9 +7949,11 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
     if (!vm.shm_add(sid)) {
         return abi::kErrNoMem;
     }
+    const bool want_wc = !is_sealed && (sqe.op_flags & abi::kMapWc) != 0u &&
+                         ((t->caps & (kCapConsole | kCapBlk | kCapNet)) != 0u || task_owns_pci_dev(t->pid));
     const uint32_t map_flags = is_sealed
         ? (hal::kMapRead | ((sqe.op_flags & abi::kProtExec) ? hal::kMapExec : 0u))
-        : (hal::kMapRead | hal::kMapWrite);
+        : (hal::kMapRead | hal::kMapWrite | (want_wc ? (hal::kMapDevice | hal::kMapWriteCombine) : 0u));
     invalidate_pinned_rings(process_of(t), va, va + static_cast<hal::VirtAddr>(map_bytes));
     for (size_t p = 0; p < map_pages; ++p) {
         const hal::PhysAddr pa = shm_page_pa(sid, p);

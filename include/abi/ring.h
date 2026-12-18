@@ -172,6 +172,7 @@ enum ProtFlags : uint32_t {
     kMapFile   = 1u << 4, // File-backed kMap: handle = open fd, aux[1] = file offset
     kMapLazy   = 1u << 5, // Demand-zero lazy reservation: allocate & zero page on first fault
     kMapGuard  = 1u << 6, // Reserve an unmapped guard page immediately after the VMA
+    kMapWc     = 1u << 7, // kShmMap: map DMA buffer write-combining (PCI/DMA owners only)
 };
 
 enum AdviseOp : uint32_t {
