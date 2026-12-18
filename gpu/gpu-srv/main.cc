@@ -677,6 +677,7 @@ void finish_flip(fb::FbDev* dev) {
         c.flip_error = abi::kErrReset;
         return;
     }
+    const WorkScope scope(dev, c.losses);
     const uint32_t off = static_cast<uint32_t>(g_flip.src.vram_off);
     if (dev->hw_flip_fenced(dev, off, g_flip.fence)) {
         g_scanout = off, g_scanout_pitch = 0;

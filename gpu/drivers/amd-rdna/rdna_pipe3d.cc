@@ -2227,6 +2227,7 @@ void attach_pipe3d(Device& d) {
         b.pipe_write = [](FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
             auto& dev = *reinterpret_cast<Device*>(self);
             if (dst > self->vram_bytes || bytes > self->vram_bytes - dst) return false;
+            if (!bytes) return true;
             if (!dev.gfx.ready) return false;
             ++dev.gfx.uploads;
             const uintptr_t addr = host_address(dev, dst);

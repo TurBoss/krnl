@@ -1334,7 +1334,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
 
     // Allocate the optional third colour buffer last so a tight VRAM budget
     // never trades the depth buffer for queued presentation.
-    if (g.double_buf && !g.front_present && (g.caps & abi::kDrmCapBufferedFlip)) {
+    if (g.double_buf && g.covers && !g.front_present && (g.caps & abi::kDrmCapBufferedFlip)) {
         abi::DrmResp spare{};
         if (drm_call(gc, &spare)) g.spare_bo = spare.handle;
     }
