@@ -344,7 +344,7 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
 
     for (uint32_t t = 0; t < ntex_issues; ++t) {
         issues[t].texissue  = static_cast<uint8_t>(t); // 0-based TC0/TC1 matching Group 14 TexSize
-        issues[t].texdim    = 3u; // TEXPROJ_T (2) matching UVT 3-float coord sets (u, v, 1.0)
+        issues[t].texdim    = (t < d.ntex) ? 2u : 1u;  // TEXPROJ_RHW (1) for perspective-correct UVs, none for dummy
         issues[t].useissue  = (t == 0u) ? static_cast<uint8_t>(kDoutiColour0) : static_cast<uint8_t>(kDoutiNone);
         issues[t].usedim    = (t == 0u) ? 4u : 1u;
         issues[t].unpacked  = 0u;

@@ -252,6 +252,30 @@ bool Pipe::copy_target_to_host() {
     return true;
 }
 
+bool Pipe::copy_depth_to_host() {
+    if (!resident_depth_valid_ || !dev_ || !dev_->depth_buf()) return true;
+    const auto& s = resident_zs_;
+    if (!fb::raster32::valid_surface(s) || s.fmt != abi::PipeFmt::kZ24UnormS8Uint) {
+        resident_depth_valid_ = false;
+        return true;
+    }
+    const uint32_t z_stride_px = (s.width + 15u) & ~15u;
+    const uint32_t src_pitch = z_stride_px * 4u;
+    const uint8_t* src = dev_->depth_buf();
+    if (!resident_zs_cpu_inval_) {
+        dev_->inval_cache(src, src_pitch * ((s.height + 15u) & ~15u));
+        resident_zs_cpu_inval_ = true;
+    }
+    const uint32_t row_bytes = s.width * 4u;
+    for (uint32_t y = 0; y < s.height; ++y) {
+        uint8_t* dst = fb::raster32::at(s, 0u, y);
+        const uint8_t* srow = src + static_cast<size_t>(y) * src_pitch;
+        __builtin_memcpy(dst, srow, row_bytes);
+    }
+    resident_depth_valid_ = false;
+    return true;
+}
+
 bool Pipe::copy_host_to_target(const P::Surface& surf) {
     if (!dev_ || !fb::raster32::valid_surface(surf)) return false;
     const uint32_t sp = (surf.width + 31u) & ~31u;
@@ -317,9 +341,10 @@ bool Pipe::execute_pass(bool for_cpu_read) {
     cfg.dummy_tex_va   = kTexBaseVa;
     cfg.clear_color_en = pass_clear_color_en_;
     cfg.clear_color    = pass_clear_color_;
+    const bool store_z = pass_zs_.valid() && (pass_writes_depth_ || pass_clear_depth_en_);
     cfg.clear_depth_en = pass_clear_depth_en_;
     cfg.clear_depth    = pass_clear_depth_;
-    cfg.store_depth    = pass_writes_depth_;
+    cfg.store_depth    = store_z;
     cfg.load_depth     = pass_needs_z_load_;
     cfg.scissor_en       = pass_scissor_en_;
     cfg.sc_x             = pass_scissor_.x;
@@ -333,11 +358,15 @@ bool Pipe::execute_pass(bool for_cpu_read) {
 
     const bool ok = dev_->submit_3d(cfg, draws_, ndraws_);
     if (ok) {
-        resident_valid_       = true;
-        resident_depth_valid_ = pass_writes_depth_ || pass_clear_depth_en_;
-        resident_cpu_inval_   = for_cpu_read;
-        resident_color_       = pass_color_;
-        resident_stride_px_   = sp;
+        resident_valid_        = true;
+        resident_cpu_inval_    = for_cpu_read;
+        resident_color_        = pass_color_;
+        resident_stride_px_    = sp;
+        if (store_z) {
+            resident_depth_valid_  = true;
+            resident_zs_cpu_inval_ = false;
+            resident_zs_           = pass_zs_;
+        }
     }
 
     pass_active_ = false;
@@ -350,15 +379,31 @@ bool Pipe::execute_pass(bool for_cpu_read) {
     return ok;
 }
 
-bool Pipe::upload_texture(const P::TexBinding& binding, DrawTexUnit& out_unit) {
+bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, DrawTexUnit& out_unit) {
     if (!binding.bound() || !dev_) return false;
     const auto& t = binding.tex;
     const auto& s = binding.samp;
-    if (t.target != abi::PipeTexTarget::k2D || t.driver_layout || t.driver_zs || t.samples > 1u) {
+    if (t.target != abi::PipeTexTarget::k2D || t.driver_layout || t.driver_zs || t.samples > 1u || t.stencil) {
+        return false;
+    }
+    if (t.base_level != 0u || (s.mip != abi::PipeMipFilter::kNone && t.levels > 1u && t.max_level > t.base_level)) {
+        return false;
+    }
+    if (s.compare != abi::kPipeNone || s.unnormalized || s.cube_faces) return false;
+    if (t.swizzle[0] != abi::kPipeSwzR || t.swizzle[1] != abi::kPipeSwzG ||
+        t.swizzle[2] != abi::kPipeSwzB || t.swizzle[3] != abi::kPipeSwzA) {
         return false;
     }
     if (t.width == 0u || t.height == 0u || t.width > 2048u || t.height > 2048u) return false;
     if (!t.mem.vram || t.mem.vram > UINTPTR_MAX) return false;
+
+    // If this texture's backing buffer was just rendered to by SGX (FBO RTT), flush & resolve it first!
+    if (pass_active_ && overlaps_mem(pass_color_.mem, t.mem.vram, t.mem.size)) {
+        if (!flush(display, false)) return false;
+    }
+    if (resident_valid_ && overlaps_mem(resident_color_.mem, t.mem.vram, t.mem.size)) {
+        if (!copy_target_to_host()) return false;
+    }
 
     bool fmt_ok = true;
     const uint32_t hw_fmt = map_tex_fmt(t.fmt, fmt_ok);
@@ -632,6 +677,7 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
     if (!dev_ || !dev_->threed_ready()) return Result::kDeclined;
     if (!st.fs_ir || !st.vs_ir || st.ncolor != 1u || P::target_samples(st) != 1u) return Result::kDeclined;
     if (st.ds.stencil || st.ds.bounds || st.stencil.valid()) return Result::kDeclined;
+    if (st.rs.clip_mask != 0u || (st.rs.flags & abi::kPipeRsDepthClamp) != 0u) return Result::kDeclined;
 
     const auto& c = st.color[0];
     if (!fb::raster32::valid_surface(c) || c.width > 2048u || c.height > 2048u) return Result::kDeclined;
@@ -721,7 +767,7 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
         pass_clear_color_en_ = false;
         pass_clear_depth_en_ = false;
         pass_needs_bg_load_  = true;
-        pass_needs_z_load_   = z_en && same_res && resident_depth_valid_;
+        pass_needs_z_load_   = z_en && resident_depth_valid_ && same_surface(resident_zs_, st.zs);
         pass_writes_depth_   = z_en && st.ds.depth_write;
         pass_scissor_en_     = want_scissor;
         pass_scissor_        = want_sc_rect;
@@ -736,7 +782,7 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
     for (uint32_t t = 0; t < cf.ntex; ++t) {
         const uint32_t unit = cf.tex_unit[t];
         if (unit >= P::kMaxUnits) return Result::kDeclined;
-        if (!upload_texture(st.tex[1][unit], tex_units[t])) {
+        if (!upload_texture(display, st.tex[1][unit], tex_units[t])) {
             return Result::kDeclined;
         }
     }
@@ -824,8 +870,15 @@ bool Pipe::flush(fb::FbDev* display, bool slice_end) {
     }
     if (!pass_active_) return true;
     if (ndraws_ == 0u && deferred_clear_) {
-        // Clear-only pass: execute directly on SGX535 so target_buf holds the cleared frame.
         deferred_clear_ = false;
+        if (!slice_end) {
+            // Host-side flush (e.g. before a SwPipe fallback draw or occlusion query):
+            // clear host color + depth directly so SwPipe sees both!
+            pass_active_ = false;
+            resident_valid_ = false;
+            resident_depth_valid_ = false;
+            return gpu::sw::sw_pipe_clear(nullptr, UINT64_MAX, deferred_clear_st_, deferred_clear_op_);
+        }
         return execute_pass();
     }
     return execute_pass();
@@ -861,7 +914,10 @@ bool Pipe::resolve(fb::FbDev* display, uintptr_t start, uint64_t bytes) {
         if (!flush(display, false)) return false;
     }
     if (resident_valid_ && overlaps_mem(resident_color_.mem, start, bytes)) {
-        return copy_target_to_host();
+        if (!copy_target_to_host()) return false;
+    }
+    if (resident_depth_valid_ && overlaps_mem(resident_zs_.mem, start, bytes)) {
+        if (!copy_depth_to_host()) return false;
     }
     return true;
 }
@@ -873,10 +929,14 @@ void Pipe::discard(fb::FbDev* display, uintptr_t start, uint64_t bytes) {
     }
     if (resident_valid_ && overlaps_mem(resident_color_.mem, start, bytes)) {
         resident_valid_ = false;
-        resident_depth_valid_ = false;
         resident_cpu_inval_ = false;
     }
-    if (deferred_clear_ && overlaps_mem(deferred_clear_st_.color[0].mem, start, bytes)) {
+    if (resident_depth_valid_ && overlaps_mem(resident_zs_.mem, start, bytes)) {
+        resident_depth_valid_ = false;
+        resident_zs_cpu_inval_ = false;
+    }
+    if (deferred_clear_ && (overlaps_mem(deferred_clear_st_.color[0].mem, start, bytes) ||
+                            overlaps_mem(deferred_clear_st_.zs.mem, start, bytes))) {
         deferred_clear_ = false;
     }
 }

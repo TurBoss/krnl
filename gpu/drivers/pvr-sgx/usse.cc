@@ -633,8 +633,16 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
     const uint8_t r_tex   = 8u;
     const uint8_t r_temps = static_cast<uint8_t>(r_tex + ntex * 4u);
     const uint8_t r_scr   = static_cast<uint8_t>(r_temps + ir.temps * 4u);
-    if (static_cast<uint32_t>(r_scr) + 16u > 120u) return false;
+    if (static_cast<uint32_t>(r_scr) + 16u > 96u) return false;
     out.ntemps = static_cast<uint32_t>(r_scr) + 16u;
+
+    auto emit_ir = [&](UsseInsn in) -> bool {
+        if (in.op != kUsseLimm && in.op != kUsseSopwm && in.repeat == 0u && in.mask == 0u) {
+            in.mask = 1u;
+        }
+        in.skipinv = 1u;
+        return append_insn(out, in);
+    };
 
     // 3. Prologue: unpack pa0 (packed vertex color) and pa[1+t] (pre-iterated texels) into f32 quads.
     // Note: packed vertex color in pa0 is in target byte order (BGRA if !dst_rgba, RGBA if dst_rgba).
@@ -687,8 +695,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
             li.op = kUsseLimm;
             li.dst = reg(kUsseTemp, scr_reg);
             li.imm = bits;
-            li.skipinv = 1u;
-            if (!append_insn(out, li)) return false;
+            if (!emit_ir(li)) return false;
             opnd = reg(kUsseTemp, scr_reg);
             return true;
         }
@@ -713,13 +720,13 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
         mx.dst = reg(kUsseTemp, reg_num);
         mx.src[1] = reg(kUsseTemp, reg_num);
         mx.src[2] = reg(kUsseConst, kUsseCZero);
-        if (!append_insn(out, mx)) return false;
+        if (!emit_ir(mx)) return false;
         UsseInsn mn{};
         mn.op = kUsseMin;
         mn.dst = reg(kUsseTemp, reg_num);
         mn.src[1] = reg(kUsseTemp, reg_num);
         mn.src[2] = reg(kUsseConst, kUsseCOne);
-        return append_insn(out, mn);
+        return emit_ir(mn);
     };
 
     // 4. Lower each IR instruction.
@@ -743,7 +750,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                 mv.op = kUsseMov;
                 mv.dst = reg(kUsseTemp, static_cast<uint8_t>(dbase + c));
                 mv.src[1] = reg(kUsseTemp, static_cast<uint8_t>(tbase + c));
-                if (!append_insn(out, mv)) return false;
+                if (!emit_ir(mv)) return false;
             }
             continue;
         }
@@ -761,7 +768,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                     mv.op = kUsseMov;
                     mv.dst = reg(kUsseTemp, static_cast<uint8_t>(r_scr + 1u));
                     mv.src[1] = reg(static_cast<UsseBank>(a.bank), a.num);
-                    if (!append_insn(out, mv)) return false;
+                    if (!emit_ir(mv)) return false;
                     a.bank = kUsseTemp;
                     a.num = static_cast<uint8_t>(r_scr + 1u);
                 }
@@ -771,7 +778,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                 m.src[0] = a;
                 m.src[1] = b;
                 m.src[2] = (c == 0u) ? reg(kUsseConst, kUsseCZero) : reg(kUsseTemp, r_scr);
-                if (!append_insn(out, m)) return false;
+                if (!emit_ir(m)) return false;
             }
             if (ins.dst.sat && !emit_sat_clamp(r_scr)) return false;
             for (uint32_t c = 0; c < 4u; ++c) {
@@ -780,7 +787,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                 mv.op = kUsseMov;
                 mv.dst = reg(kUsseTemp, static_cast<uint8_t>(dbase + c));
                 mv.src[1] = reg(kUsseTemp, r_scr);
-                if (!append_insn(out, mv)) return false;
+                if (!emit_ir(mv)) return false;
             }
             continue;
         }
@@ -797,7 +804,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                 mv.op = kUsseMov;
                 mv.dst = reg(kUsseTemp, tmp_r);
                 mv.src[1] = reg(static_cast<UsseBank>(opnd.bank), opnd.num);
-                if (!append_insn(out, mv)) return false;
+                if (!emit_ir(mv)) return false;
                 opnd.bank = kUsseTemp;
                 opnd.num = tmp_r;
                 return true;
@@ -814,13 +821,13 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                         m.src[0] = s0;
                         m.src[1] = reg(kUsseConst, kUsseCOne);
                         m.src[2] = reg(kUsseConst, kUsseCZero);
-                        if (!append_insn(out, m)) return false;
+                        if (!emit_ir(m)) return false;
                     } else {
                         UsseInsn mv{};
                         mv.op = kUsseMov;
                         mv.dst = reg(kUsseTemp, cdst);
                         mv.src[1] = s0;
-                        if (!append_insn(out, mv)) return false;
+                        if (!emit_ir(mv)) return false;
                     }
                     break;
 
@@ -835,7 +842,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                         m.src[0] = s0;
                         m.src[1] = reg(kUsseConst, kUsseCOne);
                         m.src[2] = s1;
-                        if (!append_insn(out, m)) return false;
+                        if (!emit_ir(m)) return false;
                     }
                     break;
 
@@ -850,7 +857,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                         m.src[0] = s0;
                         m.src[1] = s1;
                         m.src[2] = reg(kUsseConst, kUsseCZero);
-                        if (!append_insn(out, m)) return false;
+                        if (!emit_ir(m)) return false;
                     }
                     break;
 
@@ -866,7 +873,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                         m.src[0] = s0;
                         m.src[1] = s1;
                         m.src[2] = s2;
-                        if (!append_insn(out, m)) return false;
+                        if (!emit_ir(m)) return false;
                     }
                     break;
 
@@ -880,7 +887,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                         m.dst = reg(kUsseTemp, cdst);
                         m.src[1] = s0;
                         m.src[2] = s1;
-                        if (!append_insn(out, m)) return false;
+                        if (!emit_ir(m)) return false;
                     }
                     break;
 
@@ -896,7 +903,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                                (ins.op == S::Op::kExp2) ? kUsseExp : kUsseLog;
                         m.dst = reg(kUsseTemp, cdst);
                         m.src[1] = s0;
-                        if (!append_insn(out, m)) return false;
+                        if (!emit_ir(m)) return false;
                     }
                     break;
 
@@ -907,12 +914,12 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                         rs.op = kUsseRsq;
                         rs.dst = reg(kUsseTemp, static_cast<uint8_t>(r_scr + 5u));
                         rs.src[1] = s0;
-                        if (!append_insn(out, rs)) return false;
+                        if (!emit_ir(rs)) return false;
                         UsseInsn rc{};
                         rc.op = kUsseRcp;
                         rc.dst = reg(kUsseTemp, cdst);
                         rc.src[1] = reg(kUsseTemp, static_cast<uint8_t>(r_scr + 5u));
-                        if (!append_insn(out, rc)) return false;
+                        if (!emit_ir(rc)) return false;
                     }
                     break;
 
@@ -924,7 +931,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                         sf.dst = reg(kUsseTemp, cdst);
                         sf.src[1] = s0;
                         sf.src[2] = s0;
-                        if (!append_insn(out, sf)) return false;
+                        if (!emit_ir(sf)) return false;
                     }
                     break;
 
@@ -936,7 +943,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                         sf.dst = reg(kUsseTemp, static_cast<uint8_t>(r_scr + 5u));
                         sf.src[1] = s0;
                         sf.src[2] = s0;
-                        if (!append_insn(out, sf)) return false;
+                        if (!emit_ir(sf)) return false;
                         if (!ensure_s0_temp(s0, static_cast<uint8_t>(r_scr + 4u))) return false;
                         UsseInsn sub{};
                         sub.op = kUsseMad;
@@ -944,7 +951,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                         sub.src[0] = s0;
                         sub.src[1] = reg(kUsseConst, kUsseCOne);
                         sub.src[2] = reg(kUsseTemp, static_cast<uint8_t>(r_scr + 5u), 1u, 0u);
-                        if (!append_insn(out, sub)) return false;
+                        if (!emit_ir(sub)) return false;
                     }
                     break;
 
@@ -961,16 +968,11 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
             mv.op = kUsseMov;
             mv.dst = reg(kUsseTemp, static_cast<uint8_t>(dbase + c));
             mv.src[1] = reg(kUsseTemp, static_cast<uint8_t>(r_scr + c));
-            if (!append_insn(out, mv)) return false;
+            if (!emit_ir(mv)) return false;
         }
     }
 
-    // 5. Epilogue: pack r_out[0..3] to 8888 and apply hardware blend (or write o0 directly).
-    const bool needs_blend = blend.enable || (blend.mask != 0xFu);
-    if (!needs_blend) {
-        if (!emit_pack_f32_to_u8(out, kUsseOut, 0u, r_out, dst_rgba, true)) return false;
-        return usse_program_has_end(out.code, out.ninsns);
-    }
+    // 5. Epilogue: pack r_out[0..3] into r_scr, then move or blend into o0.
     if (!emit_pack_f32_to_u8(out, kUsseTemp, r_scr, r_out, dst_rgba, false)) return false;
     if (!emit_packed_epilogue(out, kUsseTemp, r_scr, blend, blend_const, static_cast<uint8_t>(r_scr + 1u))) {
         return false;

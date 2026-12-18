@@ -32,9 +32,10 @@ public:
 private:
     bool execute_pass(bool for_cpu_read = false);
     bool copy_target_to_host();
+    bool copy_depth_to_host();
     bool copy_host_to_target(const gpu::pipe::Surface& surf);
     void reset_pass_buffers();
-    bool upload_texture(const gpu::pipe::TexBinding& binding, DrawTexUnit& out_unit);
+    bool upload_texture(fb::FbDev* display, const gpu::pipe::TexBinding& binding, DrawTexUnit& out_unit);
     bool append_clipped_geom(const gpu::pipe::State& st, const gpu::pipe::Draw& draw,
                              const CompiledFrag& cf, uint32_t& out_vtx_off, uint32_t& out_idx_off,
                              uint32_t& out_idx_count, uint32_t& out_vtx_floats, bool& out_cpu_flat);
@@ -66,7 +67,9 @@ private:
     bool                resident_valid_ = false;
     bool                resident_depth_valid_ = false;
     bool                resident_cpu_inval_ = false;
+    bool                resident_zs_cpu_inval_ = false;
     gpu::pipe::Surface  resident_color_{};
+    gpu::pipe::Surface  resident_zs_{};
     uint32_t            resident_stride_px_ = 0u;
 
     // Per-frame bump allocators into Device's DMA buffers
