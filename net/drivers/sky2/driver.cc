@@ -601,12 +601,13 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w8(mmio, kRegB0PowerCtrl, kPcVauxEna | kPcVauxOff | kPcVccEna | kPcVccOn);
     w32(mmio, kRegB2Y2ClkCtrl, kY2ClkDivDis);
     w8(mmio, kRegB2Y2ClkGate, 0);
-    pci_cfg_write_masked(ring, bdf, static_cast<uint32_t>(kPciDevReg1), kPciY2Phy1Powd | kPciY2Phy1Coma, 0u);
+    // Clear PCI_Y2_PHY1_POWD (bit 26 = 0) and SET PCI_Y2_PHY1_COMA (bit 28 = 1, active-low wake!)
+    pci_cfg_write_masked(ring, bdf, static_cast<uint32_t>(kPciDevReg1), kPciY2Phy1Powd | kPciY2Phy1Coma, kPciY2Phy1Coma);
     pci_cfg_write_masked(ring, bdf, kPciDevReg3, 0xFFFFFFFFu, 0u);
     pci_cfg_write_masked(ring, bdf, kPciDevReg4, ~0x0000F100u, 0u);     // preserve P_ASPM_CONTROL_MSK
     pci_cfg_write_masked(ring, bdf, kPciDevReg5, ~(3u << 27), 0u);      // preserve P_CTL_TIM_VMAIN_AV_MSK
     const uint32_t dev1 = r32(mmio, kRegB7CfgSpc + kPciDevReg1);
-    w32(mmio, kRegB7CfgSpc + kPciDevReg1, dev1 & ~(kPciY2Phy1Powd | kPciY2Phy1Coma));
+    w32(mmio, kRegB7CfgSpc + kPciDevReg1, (dev1 & ~kPciY2Phy1Powd) | kPciY2Phy1Coma);
     w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOff);
     w8(mmio, kRegB0Ctst, kCsMrstClr);
     usr::sleep_ms(ring, 5);
