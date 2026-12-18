@@ -667,17 +667,69 @@ inline uint32_t pds_desc_word(uint32_t gpu_addr, uint32_t data_dwords) {
 }
 
 inline uint32_t pds_dms_word(uint32_t cur, uint32_t pixel_regs, uint32_t temps, uint32_t sa_dwords) {
+    // Ported 1:1 from xpsb_pds_dms_word() (CalculatePixelDMSInfo for SGX535).
     // EURASIA_PDS_PIXELSIZE [6:0], USETASKSIZE [17:16], SECATTRSIZE [24:18], PDSTASKSIZE [29:25]
+    constexpr uint32_t kDmsChunk       = 32u;
+    constexpr uint32_t kDmsBlockPixels = 4u;
+    constexpr uint32_t kDmsSecSubdiv   = 3u;
+    constexpr uint32_t kDmsDmSubdiv    = 4u;
+    constexpr uint32_t kDmsMaxVsSec    = 300u;
+    constexpr uint32_t kDmsUseTaskMax  = 4u;
+    constexpr uint32_t kDmsPdsTaskMax  = 32u;
+    constexpr uint32_t kDmsUsePdsRatio = 8u;
+    constexpr uint32_t kDmsUnifiedRegs = 2048u;
+    constexpr uint32_t kDmsTempTotal   = 384u;
+    constexpr uint32_t kDmsTempRegs    = kDmsTempTotal / 2u; // 192
+    constexpr uint32_t kDmsAttrRegs    = kDmsUnifiedRegs - kDmsTempTotal - (64u * 6u) - kDmsChunk; // 1248
+
+    auto align_up = [](uint32_t v, uint32_t a) -> uint32_t {
+        return a ? ((v + a - 1u) / a) * a : v;
+    };
+
+    const uint32_t pa_px = align_up(pixel_regs, 4u);
+    if (!pa_px) return cur;
+
+    uint32_t sa_chunks = (sa_dwords + kDmsChunk - 1u) / kDmsChunk;
+    sa_chunks += (kDmsMaxVsSec + kDmsChunk - 1u) / kDmsChunk;
+    const uint32_t attr_chunks = kDmsAttrRegs / kDmsChunk;
+    if (attr_chunks <= sa_chunks) return cur;
+    const uint32_t pa_chunks = attr_chunks - sa_chunks;
+
+    uint32_t use_task = kDmsUseTaskMax;
+    if (temps) {
+        const uint32_t tchunk = align_up(temps * kDmsBlockPixels, kDmsChunk);
+        use_task = (tchunk && kDmsTempRegs >= tchunk) ? (kDmsTempRegs / tchunk) : 1u;
+        if (use_task > kDmsUseTaskMax) use_task = kDmsUseTaskMax;
+    }
+    uint32_t use_chunks = (pa_chunks + kDmsSecSubdiv - 1u) / kDmsSecSubdiv;
+    if (use_task * kDmsBlockPixels * pa_px > use_chunks * kDmsChunk) {
+        use_task = (use_chunks * kDmsChunk) / (kDmsBlockPixels * pa_px);
+    }
+    if (!use_task) use_task = 1u;
+
+    use_chunks = align_up(use_task * kDmsBlockPixels * pa_px, kDmsChunk) / kDmsChunk;
+    if (!use_chunks) use_chunks = 1u;
+    uint32_t pds_chunks = (kDmsSecSubdiv - 1u) * (use_chunks - 1u);
+    pds_chunks = (pa_chunks > pds_chunks) ? (pa_chunks - pds_chunks) : 1u;
+    uint32_t pds_blocks = (pds_chunks / use_chunks) * use_task +
+                          ((pds_chunks % use_chunks) * kDmsChunk) / (kDmsBlockPixels * pa_px);
+
+    const uint32_t quarter = (pa_chunks * kDmsChunk) / kDmsDmSubdiv;
+    if (pds_blocks * kDmsBlockPixels * pa_px > quarter) {
+        pds_blocks = (quarter > kDmsBlockPixels * pa_px) ? (quarter / (kDmsBlockPixels * pa_px)) : 1u;
+    }
+    if (pds_blocks > kDmsPdsTaskMax) pds_blocks = kDmsPdsTaskMax;
+    if (pds_blocks > kDmsUsePdsRatio * use_task) pds_blocks = kDmsUsePdsRatio * use_task;
+    if (pds_blocks > use_task) pds_blocks = use_task; // 1 USE task per PDS task (xpsb_frame.c:1647)
+    if (!pds_blocks) pds_blocks = 1u;
+
     uint32_t w = cur;
-    w = (w & ~0x7Fu) | (pixel_regs & 0x7Fu);
-    const uint32_t blocks = (sa_dwords * 4u + 0x7Fu) >> 7;
-    w = (w & ~0x01FC0000u) | ((blocks & 0x7Fu) << 18);
-    // Keep conservative task sizing matching SGX535 DMS budgets
-    const uint32_t per_pix = pixel_regs + temps;
-    uint32_t use_sz = 3u;
-    if (per_pix > 24u) use_sz = 1u;
-    else if (per_pix > 12u) use_sz = 2u;
-    w = (w & ~0x00030000u) | (use_sz << 16);
+    w &= ~(0x7Fu | (3u << 16) | (0x7Fu << 18) | (0x1Fu << 25));
+    w |= (pixel_regs & 0x7Fu);
+    w |= ((use_task - 1u) & 3u) << 16;
+    const uint32_t sa_blocks = (sa_dwords * 4u + 0x7Fu) >> 7;
+    w |= (sa_blocks & 0x7Fu) << 18;
+    w |= (pds_blocks & 0x1Fu) << 25;
     return w;
 }
 

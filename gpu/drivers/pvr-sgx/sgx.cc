@@ -77,6 +77,9 @@ bool Device::alloc_dma_buf(DmaBuf& buf, uint32_t gpu_va, uint32_t bytes, bool ca
     buf.gpu_va = gpu_va;
     buf.pages  = pages;
     buf.handle = handle;
+    // Flush dirty WB cache lines left by kernel zero-fill so later CPU L2 evictions
+    // cannot overwrite non-coherent SGX535 DMA writes in RAM.
+    clean_cache(buf.ptr(), static_cast<size_t>(pages) * kMmuPageBytes);
     return true;
 }
 

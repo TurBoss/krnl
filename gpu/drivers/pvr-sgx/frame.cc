@@ -205,9 +205,9 @@ void synth_base_heap(uint32_t* h, const FrameConfig& cfg, UseRegs& use) {
         h[dw + 2u] = 0x00010002u; // {2, 1}
     };
 
-    const bool clear_quad = cfg.clear_depth_en && !cfg.load_depth;
-    const float qw = clear_quad ? static_cast<float>(w) : 0.0f;
-    const float qh = clear_quad ? static_cast<float>(hgt) : 0.0f;
+    const bool clear_z = cfg.clear_depth_en && !cfg.load_depth;
+    const float qw = static_cast<float>(w);
+    const float qh = static_cast<float>(hgt);
     const float qz = cfg.clear_depth;
 
     // Record 0 geometry + vertex PDS + primary/secondary PDS + state block + state PDS
@@ -226,7 +226,8 @@ void synth_base_heap(uint32_t* h, const FrameConfig& cfg, UseRegs& use) {
     h[0x0B0] = kPdsHalt;
 
     h[0x0B1] = 0x000054C5u; // ISP A + ISP C + PDS + RGNCLIP + OutSel + MTECTRL + TexSize
-    h[0x0B2] = 0x01E00100u; // ALWAYS, depth write on, TAGWRITEDISABLE, CPRES
+    // Bit 20 = DEPTH_WRITE_DISABLE: write clear_depth when clearing Z, preserve Z when loading/keeping Z.
+    h[0x0B2] = clear_z ? 0x01E00100u : 0x01F00100u; // ALWAYS, TAGWRITEDISABLE, CPRES
     h[0x0B3] = 0x0E000000u; // ISP C
     h[0x0B4] = pds_desc_word(kHeapBaseVa + 0x02C0u, 0u);
     h[0x0B5] = 0x00030000u;
@@ -643,8 +644,8 @@ bool frame_build(const FrameConfig& cfg,
     }
 
     const uint32_t zls_extent = (((cfg.width + 15u) / 16u - 1u) & 0xFFu) << 8;
-    uint32_t zls_ctl = 0x00050000u | zls_extent; // Format: I24ZI8S load & store
-    if (cfg.store_depth) zls_ctl |= kZlsZstoreEn | kZlsForceZstore | kZlsSstoreEn | kZlsStoreMask;
+    uint32_t zls_ctl = 0x00450000u | zls_extent; // Format: I24ZI8S load & store + STOREMASK (xpsb_frame.c:3451)
+    if (cfg.store_depth) zls_ctl |= kZlsZstoreEn | kZlsForceZstore | kZlsSstoreEn;
     if (cfg.load_depth)  zls_ctl |= kZlsZloadEn | kZlsForceZload | kZlsSloadEn;
 
     const uint32_t bg_off = cfg.clear_color_en ? 0x00u : 0x50u;

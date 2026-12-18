@@ -34,6 +34,7 @@ private:
     bool copy_target_to_host();
     bool copy_depth_to_host();
     bool copy_host_to_target(const gpu::pipe::Surface& surf);
+    bool copy_host_to_depth(const gpu::pipe::Surface& zs);
     void reset_pass_buffers();
     bool upload_texture(fb::FbDev* display, const gpu::pipe::TexBinding& binding, DrawTexUnit& out_unit);
     bool append_clipped_geom(const gpu::pipe::State& st, const gpu::pipe::Draw& draw,

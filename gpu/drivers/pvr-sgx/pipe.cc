@@ -292,6 +292,23 @@ bool Pipe::copy_host_to_target(const P::Surface& surf) {
     return true;
 }
 
+bool Pipe::copy_host_to_depth(const P::Surface& zs) {
+    if (!dev_ || !fb::raster32::valid_surface(zs) || zs.fmt != abi::PipeFmt::kZ24UnormS8Uint) return false;
+    const uint32_t z_stride_px = (zs.width + 15u) & ~15u;
+    const uint32_t z_h = (zs.height + 15u) & ~15u;
+    const uint32_t bytes = z_stride_px * z_h * 4u;
+    if (!dev_->ensure_depth_buf(bytes)) return false;
+    uint8_t* dst = dev_->depth_buf();
+    const uint32_t dst_pitch = z_stride_px * 4u;
+    const uint32_t row_bytes = zs.width * 4u;
+    for (uint32_t y = 0; y < zs.height; ++y) {
+        const uint8_t* srow = fb::raster32::at(zs, 0u, y);
+        __builtin_memcpy(dst + static_cast<size_t>(y) * dst_pitch, srow, row_bytes);
+    }
+    dev_->clean_cache(dst, bytes);
+    return true;
+}
+
 bool Pipe::execute_pass(bool for_cpu_read) {
     if (!pass_active_ || !dev_) return true;
     if (ndraws_ == 0u && !pass_clear_color_en_) {
@@ -326,6 +343,15 @@ bool Pipe::execute_pass(bool for_cpu_read) {
         }
     }
 
+    // If this pass uses depth without clearing it and depth is not already resident in depth_buf,
+    // upload host depth to depth_buf and enable ZLS load so untouched tiles keep their host depth!
+    bool load_z = pass_needs_z_load_;
+    if (pass_zs_.valid() && !pass_clear_depth_en_ && !load_z) {
+        if (copy_host_to_depth(pass_zs_)) {
+            load_z = true;
+        }
+    }
+
     // Clean any uploaded textures in tex_buf_
     if (tex_cursor_ > 4096u) {
         dev_->clean_cache(dev_->tex_buf() + 4096u, tex_cursor_ - 4096u);
@@ -345,7 +371,7 @@ bool Pipe::execute_pass(bool for_cpu_read) {
     cfg.clear_depth_en = pass_clear_depth_en_;
     cfg.clear_depth    = pass_clear_depth_;
     cfg.store_depth    = store_z;
-    cfg.load_depth     = pass_needs_z_load_;
+    cfg.load_depth     = load_z;
     cfg.scissor_en       = pass_scissor_en_;
     cfg.sc_x             = pass_scissor_.x;
     cfg.sc_y             = pass_scissor_.y;
@@ -630,7 +656,7 @@ Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
 
     const auto& c = st.color[0];
     if (!fb::raster32::valid_surface(c) || c.width > 2048u || c.height > 2048u) return Result::kDeclined;
-    if (c.fmt != abi::PipeFmt::kB8G8R8A8Unorm && c.fmt != abi::PipeFmt::kR8G8B8A8Unorm) return Result::kDeclined;
+    if (c.fmt != abi::PipeFmt::kB8G8R8A8Unorm) return Result::kDeclined;
     if ((op.mask & abi::kPipeClearStencil) != 0u) return Result::kDeclined;
     if ((op.mask & abi::kPipeClearColor) == 0u) return Result::kDeclined;
     if (!(op.mask & abi::kPipeClearNoMasks) && st.blend[0].color_mask != 0xFu) return Result::kDeclined;
@@ -652,12 +678,12 @@ Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
     reset_pass_buffers();
     pass_active_         = true;
     pass_color_          = c;
-    pass_zs_             = st.zs.valid() ? st.zs : P::Surface{};
     pass_stride_px_      = (c.width + 31u) & ~31u;
     pass_clear_color_en_ = true;
     pass_clear_color_    = pack_argb8888(op.color);
     pass_clear_depth_en_ = (op.mask & abi::kPipeClearDepth) != 0u;
     pass_clear_depth_    = pass_clear_depth_en_ ? op.depth : 1.0f;
+    pass_zs_             = (pass_clear_depth_en_ && st.zs.valid()) ? st.zs : P::Surface{};
     pass_needs_bg_load_  = false;
     pass_needs_z_load_   = false;
     pass_writes_depth_   = false;
@@ -675,13 +701,26 @@ Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
 
 Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw) {
     if (!dev_ || !dev_->threed_ready()) return Result::kDeclined;
-    if (!st.fs_ir || !st.vs_ir || st.ncolor != 1u || P::target_samples(st) != 1u) return Result::kDeclined;
+    if (!st.fs_ir || !st.vs_ir || st.gs || st.gs_ir || st.tcs || st.tcs_ir || st.tes || st.tes_ir) {
+        return Result::kDeclined;
+    }
+    if (st.so.nbuf || st.views != 1u || st.ncolor != 1u || P::target_samples(st) != 1u) return Result::kDeclined;
+    if (draw.instances != 1u || draw.prim < abi::PipePrim::kTriangles || draw.prim > abi::PipePrim::kPolygon) {
+        return Result::kDeclined;
+    }
+    if (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill) {
+        return Result::kDeclined;
+    }
+    if (!(st.ms.mask & 1u) || st.ms.alpha_to_coverage || st.ms.alpha_to_one) return Result::kDeclined;
     if (st.ds.stencil || st.ds.bounds || st.stencil.valid()) return Result::kDeclined;
-    if (st.rs.clip_mask != 0u || (st.rs.flags & abi::kPipeRsDepthClamp) != 0u) return Result::kDeclined;
+    if (st.rs.clip_mask != 0u || (st.rs.flags & (abi::kPipeRsDepthClamp | abi::kPipeRsDiscard |
+                                                 abi::kPipeRsPolyStipple | abi::kPipeRsOffsetFill)) != 0u) {
+        return Result::kDeclined;
+    }
 
     const auto& c = st.color[0];
     if (!fb::raster32::valid_surface(c) || c.width > 2048u || c.height > 2048u) return Result::kDeclined;
-    if (c.fmt != abi::PipeFmt::kB8G8R8A8Unorm && c.fmt != abi::PipeFmt::kR8G8B8A8Unorm) return Result::kDeclined;
+    if (c.fmt != abi::PipeFmt::kB8G8R8A8Unorm) return Result::kDeclined;
 
     // SGX535 RENDBOX scissor is 16x16 tile-granular; decline non-tile-aligned sub-surface scissor to SwPipe.
     bool want_scissor = false;
@@ -778,12 +817,16 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
     }
 
     // 5. Upload textures (if any) into SGX texture pool.
+    auto decline_clean = [&]() -> Result {
+        if (ndraws_ == 0u && !deferred_clear_) pass_active_ = false;
+        return Result::kDeclined;
+    };
     DrawTexUnit tex_units[kMaxFragTexUnits]{};
     for (uint32_t t = 0; t < cf.ntex; ++t) {
         const uint32_t unit = cf.tex_unit[t];
-        if (unit >= P::kMaxUnits) return Result::kDeclined;
+        if (unit >= P::kMaxUnits) return decline_clean();
         if (!upload_texture(display, st.tex[1][unit], tex_units[t])) {
-            return Result::kDeclined;
+            return decline_clean();
         }
     }
 
@@ -791,7 +834,7 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
     uint32_t vtx_off = 0u, idx_off = 0u, idx_count = 0u, vtx_floats = 11u;
     bool cpu_flat = false;
     if (!append_clipped_geom(st, draw, cf, vtx_off, idx_off, idx_count, vtx_floats, cpu_flat)) {
-        return Result::kDeclined;
+        return decline_clean();
     }
     if (idx_count == 0u) {
         deferred_clear_ = false;
@@ -811,11 +854,14 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
         frag_size = last_frag_size_;
     } else {
         frag_off = frame_upload_frag(dev_->usse_buf(), usse_cursor_, cf.code, cf.ninsns, frag_size);
-        if (!frag_off) return Result::kDeclined;
+        if (!frag_off) return decline_clean();
         last_frag_      = cf;
         last_frag_off_  = frag_off;
         last_frag_size_ = frag_size;
     }
+
+    if (z_en && !pass_zs_.valid()) pass_zs_ = st.zs;
+    if (z_en && st.ds.depth_write) pass_writes_depth_ = true;
 
     // 8. Encode ISP depth/colormask state & MTE rasterizer state.
     DsaState dsa{};
