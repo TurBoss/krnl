@@ -281,13 +281,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t) {
     power::IdleCount states;
     Platform platform(ring);
     power::FirmwarePerf control(acpi, platform.access(), perf);
-    if (processors.load(ring, acpi)) {
+    const bool has_procs = processors.load(ring, acpi);
+    if (has_procs) {
         processors.announce(acpi, facts.perf_ctl || facts.hw_pstates || facts.fidvid, method == power::Method::kHwp);
         states = power::add_firmware_idle_states(ring, acpi, processors);
+    }
+    if (has_procs || facts.k6_powernow) {
         facts.steady_clock = clock_is_steady(ring, facts);
         usr::Vec<char> pcct;
         if (method == power::Method::kNone && platform.init()) {
-            (void)usr::read_all(ring, "/acpi/tables/PCCT", pcct);
+            if (has_procs) (void)usr::read_all(ring, "/acpi/tables/PCCT", pcct);
             method = control.load(processors, pcct, platform.fadt, facts, power::kBalanced);
             set = static_cast<uint32_t>(control.cpus()) - control.given_up();
         }
@@ -303,6 +306,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t) {
     if (control.method() == power::Method::kNone) usr::exit(ring, 0);
     static Events events;
     events.processors = &processors;
-    (void)usr::thread_spawn(ring, reinterpret_cast<uintptr_t>(&Events::run), reinterpret_cast<uintptr_t>(events.stack + sizeof(events.stack)), reinterpret_cast<uintptr_t>(&events));
+    if (has_procs) {
+        (void)usr::thread_spawn(ring, reinterpret_cast<uintptr_t>(&Events::run), reinterpret_cast<uintptr_t>(events.stack + sizeof(events.stack)), reinterpret_cast<uintptr_t>(&events));
+    }
     service.run(events);
 }

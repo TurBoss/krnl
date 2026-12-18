@@ -56,7 +56,8 @@ Method FirmwarePerf::load(const Processors& processors, const usr::Vec<char>& pc
     preference_ = preference;
     if (!pcct.empty()) (void)regs_.add_channels(reinterpret_cast<const uint8_t*>(pcct.data()), pcct.size() - 1); // it has a final 0
     if (load_cpc(processors)) return method_;
-    if (!load_pss(processors, fadt, facts)) method_ = Method::kNone;
+    if (load_pss(processors, fadt, facts)) return method_;
+    if (!load_k6(facts)) method_ = Method::kNone;
     return method_;
 }
 
@@ -113,6 +114,89 @@ bool FirmwarePerf::load_pss(const Processors& processors, const acpi::Fadt& fadt
     apply();
     for (const Domain& d : domains_) if (d.speed) return true;
     return problem_ = "the performance states of _PSS cannot be set", false;
+}
+
+bool FirmwarePerf::load_k6(const CpuFacts& facts) {
+    if (!facts.k6_powernow) return false;
+    if (!facts.steady_clock) return problem_ = "the clock of the kernel depends on the speed", false;
+    constexpr uint32_t kK6Epmr = 0xC0000086u;
+    // BF2:0 -> multiplier * 2 (AMD App Note 23446), and BF codes sorted from fastest (6.0x) to slowest (2.0x).
+    constexpr uint8_t kRatioX2[8] = {9, 10, 8, 11, 4, 6, 12, 7};
+    constexpr uint8_t kOrder[8]   = {6, 3, 1, 0, 2, 7, 5, 4};
+
+    const Access& m = regs_.machine();
+    constexpr uint64_t kK6Port = 0xFFF0u;
+    uint64_t en = kK6Port | 1u, dis = 0u, raw = 0;
+    if (!m.unit(m.ctx, 0, acpi::kFixedHardware, kK6Epmr, 8, true, &en)) return false;
+    const bool read_ok = m.unit(m.ctx, 0, acpi::kSystemIo, kK6Port + 8u, 4, false, &raw);
+    (void)m.unit(m.ctx, 0, acpi::kFixedHardware, kK6Epmr, 8, true, &dis);
+    if (!read_ok) return false;
+    const uint32_t cur_bf = static_cast<uint32_t>((raw >> 5) & 7u);
+    const uint32_t max_bf = cur_bf;
+    const uint32_t cur_rx2 = kRatioX2[cur_bf];
+    const uint32_t max_rx2 = kRatioX2[max_bf];
+
+    // Measure current CPU MHz against the monotonic clock over ~10 ms to infer Socket 7 FSB.
+    uint32_t fsb_mhz = 100u;
+#if defined(__i386__) || defined(__x86_64__)
+    auto rdtsc64 = []() -> uint64_t {
+        uint32_t lo = 0, hi = 0;
+        asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
+        return (static_cast<uint64_t>(hi) << 32) | lo;
+    };
+    const uint64_t t0 = m.now_us(m.ctx);
+    const uint64_t c0 = rdtsc64();
+    uint64_t t1 = t0;
+    while (t1 >= t0 && t1 - t0 < 10'000u) t1 = m.now_us(m.ctx);
+    const uint64_t c1 = rdtsc64();
+    if (t1 > t0 && c1 > c0) {
+        const uint64_t dt = t1 - t0;
+        const uint64_t dc = c1 - c0;
+        if (dt <= 0xFFFFFFFFull && dc <= 0xFFFFFFFFull) {
+            const uint32_t cur_mhz = (static_cast<uint32_t>(dc) + static_cast<uint32_t>(dt) / 2u) / static_cast<uint32_t>(dt);
+            const uint32_t est_fsb = (cur_mhz * 2u + cur_rx2 / 2u) / cur_rx2;
+            if (est_fsb >= 50u && est_fsb <= 150u) {
+                fsb_mhz = est_fsb;
+                constexpr uint32_t kStdFsb[] = {66u, 75u, 83u, 95u, 100u, 133u};
+                for (uint32_t s : kStdFsb) {
+                    const uint32_t diff = est_fsb > s ? est_fsb - s : s - est_fsb;
+                    if (diff <= 3u) { fsb_mhz = s; break; }
+                }
+            }
+        }
+    }
+#endif
+
+    method_ = Method::kPss;
+    how_ = PStateMethod::kK6;
+    cpc_.clear();
+    states_.clear();
+    cpus_.clear();
+    index_.clear();
+    domains_.clear();
+
+    uint32_t idx = 0;
+    for (uint8_t bf : kOrder) {
+        if (kRatioX2[bf] > max_rx2) continue;
+        const uint32_t mhz = (fsb_mhz * kRatioX2[bf] + 1u) / 2u;
+        if (!states_.push(PState{mhz, 100u, bf, bf, idx++})) return false;
+    }
+    if (states_.size() < 2) return false;
+
+    Cpu c{};
+    c.id = 0, c.group = 0;
+    if (!cpus_.push(c) || !index_.push(1)) return false;
+
+    Domain d{};
+    d.first = 0, d.count = 1, d.first_state = 0, d.states = static_cast<uint32_t>(states_.size());
+    d.nominal = d.highest = states_[0].mhz;
+    d.lowest = states_.back().mhz;
+    d.speed = (fsb_mhz * cur_rx2 + 1u) / 2u;
+    d.want = d.highest;
+    if (!domains_.push(d)) return false;
+
+    apply();
+    return domains_[0].speed != 0;
 }
 
 void FirmwarePerf::read_limit(Domain& d) {
@@ -236,6 +320,7 @@ void FirmwarePerf::apply() {
 }
 
 void FirmwarePerf::limits_changed() {
+    if (how_ == PStateMethod::kK6) return;
     regs_.refresh();
     for (Domain& d : domains_) {
         if (method_ == Method::kPss) {
