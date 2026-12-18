@@ -140,6 +140,9 @@ constexpr uint32_t kBmuFifoOpOn        = 1u << 7;
 constexpr uint32_t kBmuStart           = 1u << 8;
 constexpr uint32_t kBmuClrIrqChk       = 1u << 10;
 constexpr uint32_t kBmuClrIrqPar       = 1u << 11;
+constexpr uint32_t kBmuDisRxChksum     = 1u << 12;
+constexpr uint32_t kBmuDisRxRssHash    = 1u << 14;
+constexpr uint32_t kBmuWmPex           = 0x0080u;
 constexpr uint32_t kBmuClrReset        = kBmuFifoRst | kBmuOpOff | kBmuRstClr;
 constexpr uint32_t kBmuOperInit        = kBmuClrIrqPar | kBmuClrIrqChk | kBmuStart | kBmuFifoEna | kBmuOpOn;
 
@@ -380,7 +383,9 @@ void sky2_poll_status(Sky2Dev* d) {
             const uint16_t ring_idx = d->rx_cons;
             const uint16_t buf_idx = d->rx_buf_of[ring_idx];
             d->rx_cons = static_cast<uint16_t>((d->rx_cons + 1u) & (kRxRing - 1u));
-            const bool ok = (status & kGmrFsRxOk) != 0 && length >= 14u && length <= kRxBufLen;
+            const uint16_t count = static_cast<uint16_t>(status >> 16);
+            const bool ok = (status & kGmfRxFMask) == 0 && (status & kGmrFsRxOk) != 0 &&
+                            length == count && length >= 14u && length <= kRxBufLen;
             const uint16_t next_tail = static_cast<uint16_t>((d->ready_tail + 1u) & (kRxRing - 1u));
             if (ok && next_tail != d->ready_head) {
                 d->ready_slot[d->ready_tail] = buf_idx;
@@ -686,18 +691,19 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         init_ram_buffer(mmio, kQueueXa1, tx_start, tx_end, false);
     }
 
-    // Initialize RX & TX BMUs (matches Linux sky2_qset)
+    // Initialize RX & TX BMUs (matches Linux sky2_qset / sky2_rx_start)
     w32(mmio, q_addr(kQueueR1, kQCtr), kBmuRstSet);
     w32(mmio, q_addr(kQueueR1, kQCtr), kBmuClrReset);
     w32(mmio, q_addr(kQueueR1, kQCtr), kBmuOperInit);
     w32(mmio, q_addr(kQueueR1, kQCtr), kBmuFifoOpOn);
-    w16(mmio, q_addr(kQueueR1, kQWm), 0x0600u);
+    w32(mmio, q_addr(kQueueR1, kQCtr), kBmuDisRxChksum | kBmuDisRxRssHash);
+    w32(mmio, q_addr(kQueueR1, kQWm), kBmuWmPex);
 
     w32(mmio, q_addr(kQueueXa1, kQCtr), kBmuRstSet);
     w32(mmio, q_addr(kQueueXa1, kQCtr), kBmuClrReset);
     w32(mmio, q_addr(kQueueXa1, kQCtr), kBmuOperInit);
     w32(mmio, q_addr(kQueueXa1, kQCtr), kBmuFifoOpOn);
-    w16(mmio, q_addr(kQueueXa1, kQWm), 0x0600u);
+    w32(mmio, q_addr(kQueueXa1, kQWm), kBmuWmPex);
 
     // Initialize RX & TX Prefetch Units
     init_prefetch(mmio, kQueueR1, d->rx_ring_pa, kRxRing - 1u);
