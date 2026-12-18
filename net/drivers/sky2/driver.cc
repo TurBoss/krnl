@@ -20,6 +20,8 @@ constexpr uintptr_t kRegB2ChipId       = 0x011B; // Chip ID (8-bit)
 constexpr uintptr_t kRegB2E0           = 0x011C; // RAM size in 4 KiB units (0 on RAM-less chips)
 constexpr uintptr_t kRegB2Y2ClkGate    = 0x011D; // Yukon-2 Clock Gating Control
 constexpr uintptr_t kRegB2TstCtrl1     = 0x0158; // Test Control 1 (config write unlock)
+constexpr uintptr_t kRegB7CfgSpc       = 0x0380; // Mirrored PCI config space
+constexpr uintptr_t kPciDevReg1        = 0x0040; // Device Register 1 (PHY power/coma)
 
 // Queue & Prefetch Unit bases
 constexpr uintptr_t kRegB8QRegs        = 0x0400; // BMU queue registers base
@@ -30,7 +32,7 @@ constexpr uintptr_t kQueueR1           = 0x0000; // Port 0 RX queue
 constexpr uintptr_t kQueueXa1          = 0x0280; // Port 0 TX async queue
 
 constexpr uintptr_t kQCtr              = 0x0034; // Q_CSR (BMU Control/Status)
-constexpr uintptr_t kQWm               = 0x0030; // Q_WM (BMU Watermark)
+constexpr uintptr_t kQWm               = 0x0040; // Q_WM (BMU Watermark, 16-bit)
 
 constexpr uintptr_t kPrefCtrl          = 0x0000; // Prefetch Unit Control
 constexpr uintptr_t kPrefLastIdx       = 0x0004; // Prefetch Unit Last Index (16-bit)
@@ -126,12 +128,23 @@ constexpr uint32_t kRbEnaStfwd         = 1u << 5;
 
 constexpr uint32_t kBmuRstSet          = 1u << 0;
 constexpr uint32_t kBmuRstClr          = 1u << 1;
+constexpr uint32_t kBmuOpOff           = 1u << 2;
 constexpr uint32_t kBmuOpOn            = 1u << 3;
+constexpr uint32_t kBmuFifoRst         = 1u << 4;
 constexpr uint32_t kBmuFifoEna         = 1u << 5;
-constexpr uint32_t kBmuStart           = 1u << 7;
+constexpr uint32_t kBmuFifoOpOn        = 1u << 7;
+constexpr uint32_t kBmuStart           = 1u << 8;
 constexpr uint32_t kBmuClrIrqChk       = 1u << 10;
 constexpr uint32_t kBmuClrIrqPar       = 1u << 11;
+constexpr uint32_t kBmuClrReset        = kBmuFifoRst | kBmuOpOff | kBmuRstClr;
 constexpr uint32_t kBmuOperInit        = kBmuClrIrqPar | kBmuClrIrqChk | kBmuStart | kBmuFifoEna | kBmuOpOn;
+
+constexpr uint32_t kPciY2Phy1Powd      = 1u << 26;
+constexpr uint32_t kPciY2Phy1Coma      = 1u << 28;
+constexpr uint8_t  kPcVauxEna          = 1u << 7;
+constexpr uint8_t  kPcVccEna           = 1u << 5;
+constexpr uint8_t  kPcVauxOff          = 1u << 2;
+constexpr uint8_t  kPcVccOn            = 1u << 1;
 
 constexpr uint32_t kGmfRstSet          = 1u << 0;
 constexpr uint32_t kGmfRstClr          = 1u << 1;
@@ -148,15 +161,15 @@ constexpr uint32_t kScStatClrIrq       = 1u << 4;
 constexpr uint8_t  kTimStop            = 1u << 0;
 constexpr uint8_t  kTimStart           = 1u << 1;
 
-constexpr uint8_t  kGmcRstClr          = 1u << 0;
-constexpr uint8_t  kGmcRstSet          = 1u << 1;
-constexpr uint8_t  kGmcLoopbOff        = 1u << 2;
-constexpr uint8_t  kGmcPauseOn         = 1u << 4;
-constexpr uint16_t kGmlcRstClr         = 1u << 0;
-constexpr uint16_t kGmlcRstSet         = 1u << 1;
+constexpr uint8_t  kGmcRstSet          = 1u << 0;
+constexpr uint8_t  kGmcRstClr          = 1u << 1;
+constexpr uint8_t  kGmcPauseOn         = 1u << 3;
+constexpr uint8_t  kGmcLoopbOff        = 1u << 6;
+constexpr uint16_t kGmlcRstSet         = 1u << 0;
+constexpr uint16_t kGmlcRstClr         = 1u << 1;
 
-constexpr uint32_t kGpcRstClr          = 1u << 0;
-constexpr uint32_t kGpcRstSet          = 1u << 1;
+constexpr uint32_t kGpcRstSet          = 1u << 0;
+constexpr uint32_t kGpcRstClr          = 1u << 1;
 constexpr uint32_t kGpcDisFc           = 1u << 16;
 constexpr uint32_t kGpcDisSleep        = 1u << 17;
 constexpr uint32_t kGpcHwcfgGmiiCop    = 0xFu << 20;
@@ -177,10 +190,16 @@ constexpr uint16_t kGmSmiOpRead        = 1u << 5;
 
 // Marvell Alaska PHY registers
 constexpr uint16_t kPhyBmcr            = 0;
+constexpr uint16_t kPhyBmsr            = 1;
+constexpr uint16_t kPhyId1             = 2;
 constexpr uint16_t kPhyAnar            = 4;
 constexpr uint16_t kPhyGbcr            = 9;
 constexpr uint16_t kPhyMarvCtrl        = 16;
 constexpr uint16_t kPhyMarvExtAdr      = 22;
+
+constexpr uint32_t kPciDevReg3         = 0x80u;
+constexpr uint32_t kPciDevReg4         = 0x84u;
+constexpr uint32_t kPciDevReg5         = 0x88u;
 
 // List Element (LE) opcodes & control flags
 constexpr uint8_t  kLeCtrlEop          = 0x80u;
@@ -258,6 +277,14 @@ inline void     gm_w16(uintptr_t b, uintptr_t reg, uint16_t v) { w16(b, kRegGmac
 inline uintptr_t q_addr(uintptr_t q, uintptr_t reg)    { return kRegB8QRegs + q + reg; }
 inline uintptr_t pref_addr(uintptr_t q, uintptr_t reg) { return kRegY2B8PrefRegs + q + reg; }
 inline uintptr_t rb_addr(uintptr_t q, uintptr_t reg)   { return kRegB16RamRegs + q + reg; }
+
+void pci_cfg_write_masked(abi::IoRing& ring, uint32_t bdf, uint32_t reg, uint32_t mask, uint32_t value) {
+    abi::PciCfgWrite w{value, mask};
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), abi::kDevMapPciCfgWrite, 116);
+    q.aux[0] = bdf;
+    q.aux[1] = reg;
+    (void)usr::ring_call(ring, q);
+}
 
 void delay_spin(uint32_t loops) {
     for (uint32_t i = 0; i < loops; ++i) asm volatile("" ::: "memory");
@@ -461,8 +488,15 @@ void sky2_stop(NicDev* self, abi::IoRing& ring) {
 
 void sky2_init_phy(Sky2Dev* d) {
     const uintptr_t b = d->mmio;
+    // Release GMAC first so GMAC SMI (MDIO) is out of reset when configuring the PHY
+    w8(b, kRegGmacCtrl, kGmcRstSet);
+    w8(b, kRegGmacCtrl, kGmcRstClr);
+    w8(b, kRegGmacCtrl, kGmcLoopbOff | kGmcPauseOn);
+    w16(b, kRegGmacLinkCtrl, kGmlcRstSet);
+    w16(b, kRegGmacLinkCtrl, kGmlcRstClr);
+
     // Release GPHY from reset with copper autonegotiation enabled
-    w32(b, kRegGphyCtrl, kGpcRstSet);
+    w8(b, kRegGphyCtrl, static_cast<uint8_t>(kGpcRstSet));
     delay_spin(2000);
     uint32_t gpc = kGpcDisFc | kGpcDisSleep | kGpcEnaXc | kGpcAnegAdvAll | kGpcEnaPause | kGpcRstClr;
     if (!d->is_fe) gpc |= kGpcHwcfgGmiiCop;
@@ -556,18 +590,23 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     usr::pci_dma_on(ring, bdf);
 
-    // Bring controller out of reset and ungate clocks / power
+    // Master SW reset pulse first, then ungate clocks, power on VCC, and wake PHY from coma/power-down
     w16(mmio, kRegB0Ctst, kCsRstClr);
-    w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOn);
-    w8(mmio, kRegB2Y2ClkGate, 0);
-    w8(mmio, kRegB0PowerCtrl, 0xA6u); // PC_VAUX_ENA | PC_VCC_ENA | PC_VAUX_OFF | PC_VCC_ON
-    w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOff);
-
-    // Master SW reset pulse
     w16(mmio, kRegB0Ctst, kCsRstSet);
     delay_spin(2000);
     w16(mmio, kRegB0Ctst, kCsRstClr);
     delay_spin(2000);
+
+    w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOn);
+    w8(mmio, kRegB2Y2ClkGate, 0);
+    w8(mmio, kRegB0PowerCtrl, kPcVauxEna | kPcVauxOff | kPcVccEna | kPcVccOn);
+    pci_cfg_write_masked(ring, bdf, static_cast<uint32_t>(kPciDevReg1), kPciY2Phy1Powd | kPciY2Phy1Coma, 0u);
+    pci_cfg_write_masked(ring, bdf, kPciDevReg3, 0xFFFFFFFFu, 0u);
+    pci_cfg_write_masked(ring, bdf, kPciDevReg4, 0xFFFFFFFFu, 0u);
+    pci_cfg_write_masked(ring, bdf, kPciDevReg5, 0xFFFFFFFFu, 0u);
+    const uint32_t dev1 = r32(mmio, kRegB7CfgSpc + kPciDevReg1);
+    w32(mmio, kRegB7CfgSpc + kPciDevReg1, dev1 & ~(kPciY2Phy1Powd | kPciY2Phy1Coma));
+    w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOff);
 
     // Disable ASF & mask all interrupts
     w8(mmio, kRegB28Y2AsfCtrl, 0);
@@ -627,16 +666,18 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         init_ram_buffer(mmio, kQueueXa1, tx_start, tx_end, false);
     }
 
-    // Initialize RX & TX BMUs
+    // Initialize RX & TX BMUs (matches Linux sky2_qset)
     w32(mmio, q_addr(kQueueR1, kQCtr), kBmuRstSet);
-    w32(mmio, q_addr(kQueueR1, kQCtr), kBmuRstClr);
-    w32(mmio, q_addr(kQueueR1, kQWm), 0x0600u);
+    w32(mmio, q_addr(kQueueR1, kQCtr), kBmuClrReset);
     w32(mmio, q_addr(kQueueR1, kQCtr), kBmuOperInit);
+    w32(mmio, q_addr(kQueueR1, kQCtr), kBmuFifoOpOn);
+    w16(mmio, q_addr(kQueueR1, kQWm), 0x0600u);
 
     w32(mmio, q_addr(kQueueXa1, kQCtr), kBmuRstSet);
-    w32(mmio, q_addr(kQueueXa1, kQCtr), kBmuRstClr);
-    w32(mmio, q_addr(kQueueXa1, kQWm), 0x0600u);
+    w32(mmio, q_addr(kQueueXa1, kQCtr), kBmuClrReset);
     w32(mmio, q_addr(kQueueXa1, kQCtr), kBmuOperInit);
+    w32(mmio, q_addr(kQueueXa1, kQCtr), kBmuFifoOpOn);
+    w16(mmio, q_addr(kQueueXa1, kQWm), 0x0600u);
 
     // Initialize RX & TX Prefetch Units
     init_prefetch(mmio, kQueueR1, d->rx_ring_pa, kRxRing - 1u);
@@ -669,7 +710,13 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d->base.stop = sky2_stop;
     (void)nic_claim_irq(&d->base, ring, pinfo.irq);
 
+    uint16_t phy_id = 0, bmsr = 0;
+    (void)gm_phy_read(mmio, kPhyId1, &phy_id);
+    (void)gm_phy_read(mmio, kPhyBmsr, &bmsr);
+    (void)gm_phy_read(mmio, kPhyBmsr, &bmsr);
     usr::KlogLine(ring).s("sky2: Yukon-2 chip=0x").x(d->chip_id, 2).s(" rev=").u(d->chip_rev)
+                       .s(" phy=0x").x(phy_id, 4).s(" bmsr=0x").x(bmsr, 4)
+                       .s(" gpstat=0x").x(gm_r16(mmio, kGmGpStat), 4)
                        .s(" irq=").u(pinfo.irq).s(" link=").u(sky2_link_up(&d->base) ? 1u : 0u);
     return probe.done();
 }
