@@ -617,6 +617,53 @@ struct Ctx {
         for (ip::Machine::Context* c : tctx) gpu::destroy(c);
     }
 
+    // Resets per-draw state while keeping Vec buffers, Machine register files, and TexStage slots allocated.
+    void reset_for_draw() {
+        ip::destroy(own_vs); own_vs = nullptr;
+        ip::destroy(own_fs); own_fs = nullptr;
+        ip::destroy(own_gs); own_gs = nullptr;
+        ip::destroy(own_tc); own_tc = nullptr;
+        ip::destroy(own_te); own_te = nullptr;
+        for (ip::Machine::Context* c : tctx) gpu::destroy(c);
+        tctx.clear();
+        for (TexStage* t : tex) if (t) *t = TexStage{};
+        for (StageMem& m : mem) m = StageMem{};
+        batch = nullptr; batch_failed = false;
+        vram = nullptr; vram_size = 0; st = nullptr; draw = pipe::Draw{};
+        vsp = fsp = gsp = tcp = tep = lastp = nullptr;
+        tins.clear(); pmem.clear(); tlink.clear();
+        gins.clear();
+        gprim_in = ginv_in = kNone; gcount = gn = gnext = 0;
+        ga = gb = -1; in_gs = false;
+        prim_id = 0; layers = 1; cur_layer = 0;
+        prims = nullptr; fs_count = nullptr;
+        vins.clear(); vouts.clear(); fins.clear();
+        nattr = n_lin = n_np = n_flat = cd_off = ncd = vstride = nplanes_fs = 0;
+        cull_mask = ncull = 0; depth_out = kNone;
+        need_w = varying = fs_all = fs_pass = false;
+        caps.clear(); cap_off = 0;
+        for (uint32_t& v : so_verts) v = 0;
+        for (bool& f : so_full) f = false;
+        raster_on = false;
+        vbuf.clear(); scratch.clear(); planes.clear();
+        scratch_used = scratch_cap = 0;
+        eslot.clear(); hash.clear(); gen = 0;
+        poly[0].clear(); poly[1].clear(); pflag[0].clear(); pflag[1].clear();
+        snap.clear();
+        nrt = 0; ds = Ds{}; ds_on = early = false;
+        samples = nullptr; count_early = false;
+        msx = msy = 0; ms_alpha = -1;
+        sample = 0; nsamples = 1; ms = per_sample = false;
+        smask = kNone; qs = nullptr; frags = Frags{};
+        src1 = color0 = kNone; fbw = fbh = 0; zres = 0.0f;
+        cur_view = 0; line_w = line_aw = point_size = 1;
+        line_aa = point_aa = false; plane_mask = 0;
+        flat_first = false; front_ccw = true;
+        half_z = depth_clamp = fc_lower = pc_lower = false;
+        fc = {1.0f, 0.0f};
+        an = instance = 0; stip = 0; aa = ab = af = -1;
+    }
+
     Vtx* vtx(int32_t slot) { return reinterpret_cast<Vtx*>(vbuf.data() + size_t(slot) * vstride); }
 
     bool setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::Draw& d);
@@ -2372,17 +2419,22 @@ void sw_shader_destroy(pipe::Shader* sh) {
 }
 
 namespace {
+Ctx* g_sw_ctx = nullptr;
+Ctx* sw_ctx() {
+    if (!g_sw_ctx) g_sw_ctx = gpu::make<Ctx>();
+    else g_sw_ctx->reset_for_draw();
+    return g_sw_ctx;
+}
+
 bool draw_pass(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, uint64_t* samples,
                pipe::PrimCount* prims, uint64_t* fs_count, uint32_t sample, uint32_t n) {
-    Ctx* c = gpu::make<Ctx>();
+    Ctx* c = sw_ctx();
     if (!c) return false;
     c->samples = samples, c->prims = prims, c->fs_count = fs_count, c->sample = sample, c->nsamples = n;
     c->ms = n > 1 && (st.rs.flags & abi::kPipeRsMultisample);
     if (c->ms) c->msx = pipe::sample_positions(n)[sample][0] - 0.5f, c->msy = pipe::sample_positions(n)[sample][1] - 0.5f;
     if (st.ms.alpha_to_coverage) c->ms_alpha = (static_cast<float>(sample) + 0.5f) / static_cast<float>(n);
-    const bool ok = c->setup(vram, vram_size, st, draw);
-    gpu::destroy(c);
-    return ok;
+    return c->setup(vram, vram_size, st, draw);
 }
 } // namespace
 
@@ -2396,13 +2448,11 @@ bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatc
         st.rs.flags & (abi::kPipeRsDiscard | abi::kPipeRsPolyStipple | abi::kPipeRsDepthClamp | abi::kPipeRsOffsetFill) ||
         pipe::target_samples(st) != 1 || !(st.ms.mask & 1) || st.ms.alpha_to_coverage || st.ms.alpha_to_one ||
         ip::info(sw_shader_program(st.vs)).stores || ip::info(sw_shader_program(st.fs)).stores) return false;
-    Ctx* c = gpu::make<Ctx>();
+    Ctx* c = sw_ctx();
     if (!c) return false;
     c->batch = &batch;
     batch.vertices.clear();
-    const bool ok = c->setup(nullptr, UINT64_MAX, st, draw) && !c->batch_failed && !batch.vertices.failed();
-    gpu::destroy(c);
-    return ok;
+    return c->setup(nullptr, UINT64_MAX, st, draw) && !c->batch_failed && !batch.vertices.failed();
 }
 
 bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, uint64_t* samples,
