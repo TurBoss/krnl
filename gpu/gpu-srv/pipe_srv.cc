@@ -1951,6 +1951,10 @@ void pipe_caps(fb::FbDev* dev, abi::PipeCaps& c, const PipeClient* pc) {
             c.max_cs_size_z = s.max_cs_size_z, c.max_cs_shared = s.max_cs_shared;
             c.max_cs_storage_bufs = s.max_cs_storage_bufs, c.max_cs_images = s.max_cs_images;
         }
+    } else if (dev->pipe_raster && dev->pipe_caps) {
+        dev->pipe_caps(dev, c);
+        c.features |= abi::kPipeFeatHw;
+        c.hw_level = c.level;
     } else {
         if (g_sw_backend.caps) g_sw_backend.caps(c);
         c.features &= ~(abi::kPipeFeatHw | abi::kPipeFeatFallback);

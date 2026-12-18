@@ -599,12 +599,23 @@ bool Device::threed_self_test() {
 
 bool Device::map_surface_page(uint32_t surface_off, uint32_t phys_addr, bool cached) {
     if (!mmu_.valid()) return false;
-    return mmu_.map_page(kSurfaceBaseVa + (surface_off & ~0xFFFu), phys_addr, cached);
+    const uint32_t aligned = surface_off & ~0xFFFu;
+    if (aligned >= (kTargetBaseVa - kSurfaceBaseVa)) return false;
+    if (!mmu_.map_page(kSurfaceBaseVa + aligned, phys_addr, cached)) return false;
+    if (aligned + kMmuPageBytes > surface_mapped_bytes_) {
+        surface_mapped_bytes_ = aligned + kMmuPageBytes;
+    }
+    return true;
 }
 
 bool Device::map_surface_range(uint32_t surface_off, uint32_t phys_base, uint32_t bytes, bool cached) {
     if (!mmu_.valid()) return false;
-    return mmu_.map_range(kSurfaceBaseVa + (surface_off & ~0xFFFu), phys_base, bytes, cached);
+    const uint32_t aligned = surface_off & ~0xFFFu;
+    const uint32_t end = aligned + ((bytes + 0xFFFu) & ~0xFFFu);
+    if (end > (kTargetBaseVa - kSurfaceBaseVa)) return false;
+    if (!mmu_.map_range(kSurfaceBaseVa + aligned, phys_base, bytes, cached)) return false;
+    if (end > surface_mapped_bytes_) surface_mapped_bytes_ = end;
+    return true;
 }
 
 void Device::commit_mmu() {

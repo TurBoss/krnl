@@ -55,6 +55,7 @@ public:
     bool map_surface_page(uint32_t surface_off, uint32_t phys_addr, bool cached = false);
     bool map_surface_range(uint32_t surface_off, uint32_t phys_base, uint32_t bytes, bool cached = false);
     void commit_mmu();
+    uint32_t surface_mapped_bytes() const { return surface_mapped_bytes_; }
 
     // Hardware 2D blitter operations (offsets are relative to kSurfaceBaseVa).
     bool twod_fill(uint32_t dst_off, uint32_t stride_bytes,
@@ -172,6 +173,7 @@ private:
     uint32_t    prof_store_z_ = 0;
     uint32_t    prof_rb_w_ = 0;
     uint32_t    prof_rb_h_ = 0;
+    uint32_t    surface_mapped_bytes_ = 0;
 
     // 3D DMA buffers and scene/DPM state
     DmaBuf      param_buf_{};

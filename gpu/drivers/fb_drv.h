@@ -336,6 +336,7 @@ struct FbDev {
     // tight level_bytes, right only at 0.
     uint32_t pipe_tex_row_align = 0;
     bool pipe_cpu_upload = false; // CPU writes to VRAM without queued users reach the next draw, no pipe_write needed
+    bool pipe_buf_sys = false;    // driver reads kGemFlagBuffer on the CPU; keep buffers in cached system memory
     bool pipe_2d_host = false;    // the GPU renders only front and back buffer, other surfaces are current for the CPU only
     // Optional: the CPU changed this range of an offscreen surface the driver may hold a copy of.
     void (*pipe_cpu_wrote)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;

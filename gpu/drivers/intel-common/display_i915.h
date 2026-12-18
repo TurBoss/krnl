@@ -265,12 +265,16 @@ inline void wait_vblank(uintptr_t mmio, Pipe pipe) {
 }
 
 inline uint32_t set_plane_scanout(uintptr_t mmio, Pipe pipe, uint32_t vram_off, bool vsync, bool write_surf) {
-    if (vsync) wait_vblank(mmio, pipe);
     const uint32_t aligned = vram_off & ~0x3Fu;
     disp_w32(mmio, dsp_addr_reg(pipe), aligned);
+    (void)disp_r32(mmio, dsp_addr_reg(pipe));
     if (write_surf) {
         disp_w32(mmio, dsp_surf_reg(pipe), aligned);
+        (void)disp_r32(mmio, dsp_surf_reg(pipe));
     }
+    // Wait for vblank AFTER programming the new base so the CRTC has latched the new buffer
+    // and finished scanning out the previous buffer before the caller reuses it (prevents flicker).
+    if (vsync) wait_vblank(mmio, pipe);
     return aligned;
 }
 

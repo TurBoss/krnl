@@ -395,6 +395,28 @@ bool hook_resolve(fb::FbDev* d, uintptr_t start, uint64_t bytes) {
 void hook_discard(fb::FbDev* d, uintptr_t start, uint64_t bytes) {
     if (g_active_pipe) g_active_pipe->discard(d, start, bytes);
 }
+void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
+    // Report PowerVR SGX535's actual hardware capabilities (OpenGL 2.1 / GLSL 1.20),
+    // without advertising GL 3.x/4.x features SGX535 silicon cannot execute.
+    c.level          = static_cast<uint32_t>(abi::PipeLevel::kSm3);
+    c.hw_level       = static_cast<uint32_t>(abi::PipeLevel::kSm3);
+    c.features       = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatFallback |
+                       abi::kPipeFeatFlowControl | abi::kPipeFeatNpot | abi::kPipeFeatTexCube;
+    c.max_tex_size   = 2048u;
+    c.max_cube_size  = 2048u;
+    c.max_fs_units   = 4u;
+    c.max_vs_units   = 0u;
+    c.max_targets    = 1u;
+    c.max_attribs    = 16u; // OpenGL 2.1 minimum; libGL maps glTexCoord0..3 to attribs 8..11
+    c.max_varyings   = 16u;
+    c.max_cbuf_vec4s = 256u;
+    c.max_vs_insts   = 0u;  // 0 = no fixed instruction limit
+    c.max_fs_insts   = 0u;
+    c.max_temps      = 32u;
+    c.max_point_size = 0x42800000u; // 64.0f
+    c.max_line_width = 0x41800000u; // 16.0f
+    c.sample_counts  = 1u;
+}
 
 } // namespace
 
@@ -421,15 +443,37 @@ bool Pipe::init(Device* dev, bool scanout_in_sgx_surface0) {
 }
 
 void Pipe::attach(fb::FbDev& fb) {
-    g_active_pipe         = this;
-    fb.pipe_raster        = hook_raster;
-    fb.pipe_raster_clear  = hook_clear;
-    fb.pipe_raster_flush  = hook_flush;
+    g_active_pipe          = this;
+    fb_cpu_base_           = reinterpret_cast<uintptr_t>(fb.pixels);
+    fb_vram_bytes_         = fb.vram_bytes;
+    fb.pipe_raster         = hook_raster;
+    fb.pipe_raster_clear   = hook_clear;
+    fb.pipe_raster_flush   = hook_flush;
     fb.pipe_raster_present = scanout_at_surf0_ ? hook_present : nullptr;
-    fb.pipe_resolve_host  = hook_resolve;
-    fb.pipe_discard_host  = hook_discard;
-    fb.hw_3d_accel        = true;
-    fb.hw_depth24         = true;
+    fb.pipe_resolve_host   = hook_resolve;
+    fb.pipe_discard_host   = hook_discard;
+    fb.pipe_caps           = hook_caps;
+    fb.pipe_buf_sys        = true;
+    fb.hw_3d_accel         = true;
+    fb.hw_depth24          = true;
+}
+
+bool Pipe::try_direct_vram_off(const P::Surface& s, uint32_t& out_vram_off) const {
+    if (!dev_ || !scanout_at_surf0_ || fb_cpu_base_ == 0u) return false;
+    if (s.fmt != abi::PipeFmt::kB8G8R8A8Unorm) return false;
+    // SGX535 PBE emits 16x16 tiles and requires 32-pixel (128-byte for 32bpp) row stride alignment.
+    // Restrict direct-VRAM rendering to whole, tile-aligned surfaces so tile overhang never clobbers
+    // pixels outside a single-buffered sub-window on surf0.
+    if (s.mem.vram < fb_cpu_base_ || s.pitch == 0u || (s.pitch & 127u) != 0u) return false;
+    if (s.width * 4u != s.pitch || (s.width & 15u) != 0u || (s.height & 15u) != 0u) return false;
+    const uint64_t off = s.mem.vram - fb_cpu_base_;
+    if ((off & 0xFFFu) != 0u) return false;
+    const uint64_t bytes = static_cast<uint64_t>(s.pitch) * s.height;
+    if (bytes == 0u || off + bytes > fb_vram_bytes_ || off + bytes > dev_->surface_mapped_bytes()) {
+        return false;
+    }
+    out_vram_off = static_cast<uint32_t>(off);
+    return true;
 }
 
 void Pipe::reset_pass_buffers() {
@@ -437,6 +481,7 @@ void Pipe::reset_pass_buffers() {
     vtx_cursor_      = kVtxDataOff;
     idx_cursor_      = kVtxIdxOff;
     vtx_usse_cursor_ = kUsseVtxPoolOff;
+    vtx_dedup_count_ = 0u;
 }
 
 bool Pipe::complete_pending_3d(bool wait_2d, uint32_t who) {
@@ -453,7 +498,7 @@ bool Pipe::complete_pending_3d(bool wait_2d, uint32_t who) {
     if (pending_present_) {
         pending_present_ = false;
         if (ok && pending_present_display_ && pending_present_stride_px_ > 0u) {
-            const uint32_t src_off = kTargetBaseVa - kSurfaceBaseVa;
+            const uint32_t src_off = pending_present_src_off_;
             const uint32_t src_stride = pending_present_stride_px_ * 4u;
             const auto& r = pending_present_rect_;
             const uint64_t t_p0 = dev_->time_us();
@@ -469,6 +514,16 @@ bool Pipe::complete_pending_3d(bool wait_2d, uint32_t who) {
 }
 
 bool Pipe::wait_idle() {
+    return complete_pending_3d(true, 1u << 1);
+}
+
+bool Pipe::flush_for_flip(uint32_t vram_off) {
+    if (!dev_ || !dev_->threed_ready()) return true;
+    if (pass_active_) {
+        uint32_t pass_vram = 0u;
+        const bool same_target = try_direct_vram_off(pass_color_, pass_vram) && pass_vram == vram_off;
+        if (!execute_pass(false, same_target, false)) return false;
+    }
     return complete_pending_3d(true, 1u << 1);
 }
 
@@ -574,8 +629,10 @@ bool Pipe::execute_pass(bool for_cpu_read, bool discard_zs, bool async_3d) {
 
     const uint32_t w = pass_color_.width;
     const uint32_t h = pass_color_.height;
-    const uint32_t sp = pass_stride_px_;
-    if (!dev_->ensure_target_buf(sp * h * 4u)) {
+    uint32_t direct_vram_off = 0u;
+    const bool direct_vram = try_direct_vram_off(pass_color_, direct_vram_off);
+    const uint32_t sp = direct_vram ? (pass_color_.pitch / 4u) : pass_stride_px_;
+    if (!direct_vram && !dev_->ensure_target_buf(sp * h * 4u)) {
         pass_active_ = false;
         reset_pass_buffers();
         return false;
@@ -589,7 +646,8 @@ bool Pipe::execute_pass(bool for_cpu_read, bool discard_zs, bool async_3d) {
 
     // If this pass draws over existing host pixels (no clear and not already resident in target_buf),
     // upload the host pixels into target_buf first so SGX's loadback background object preserves them!
-    if (pass_needs_bg_load_) {
+    // Direct-VRAM passes already render in-place into the live GTT VRAM BO, so no upload is needed.
+    if (!direct_vram && pass_needs_bg_load_) {
         if (!(resident_valid_ && same_surface(resident_color_, pass_color_) && resident_stride_px_ == sp)) {
             const uint64_t t0 = dev_->time_us();
             const bool ok_bg = copy_host_to_target(pass_color_);
@@ -626,7 +684,7 @@ bool Pipe::execute_pass(bool for_cpu_read, bool discard_zs, bool async_3d) {
     cfg.height         = h;
     cfg.stride_px      = sp;
     cfg.target_fmt     = (pass_color_.fmt == abi::PipeFmt::kR8G8B8A8Unorm) ? kFmtBgr8888 : kFmt8888;
-    cfg.target_va      = kTargetBaseVa;
+    cfg.target_va      = direct_vram ? (kSurfaceBaseVa + direct_vram_off) : kTargetBaseVa;
     cfg.depth_va       = kDepthBaseVa;
     cfg.dummy_tex_va   = kTexBaseVa;
     cfg.clear_color_en = pass_clear_color_en_;
@@ -648,7 +706,7 @@ bool Pipe::execute_pass(bool for_cpu_read, bool discard_zs, bool async_3d) {
     cfg.idx_dirty_bytes      = (idx_cursor_ > kVtxIdxOff) ? (idx_cursor_ - kVtxIdxOff) : 0u;
     cfg.usse_dirty_bytes     = usse_dirty_ ? (usse_cursor_ - kUsseFragPoolOff) : 0u;
     cfg.vtx_usse_dirty_bytes = (vtx_usse_cursor_ > kUsseVtxPoolOff) ? (vtx_usse_cursor_ - kUsseVtxPoolOff) : 0u;
-    cfg.inval_target_cpu     = for_cpu_read;
+    cfg.inval_target_cpu     = !direct_vram && for_cpu_read;
 
     const uint64_t t_sub0 = dev_->time_us();
     const bool ok = async_3d ? dev_->submit_3d_async(cfg, draws_, ndraws_)
@@ -657,11 +715,27 @@ bool Pipe::execute_pass(bool for_cpu_read, bool discard_zs, bool async_3d) {
     ++prof_frames_;
     usse_dirty_ = false;
     if (ok) {
-        resident_valid_        = true;
-        resident_presented_    = false;
-        resident_cpu_inval_    = for_cpu_read;
-        resident_color_        = pass_color_;
-        resident_stride_px_    = sp;
+        if (direct_vram) {
+            direct_vram_valid_     = true;
+            direct_vram_color_     = pass_color_;
+            direct_vram_off_       = direct_vram_off;
+            direct_vram_stride_px_ = sp;
+            for (uint32_t i = 0u; i < tex_cache_count_; ) {
+                const auto& e = tex_cache_[i];
+                if (e.mem_start < pass_color_.mem.vram + pass_color_.mem.size &&
+                    pass_color_.mem.vram < e.mem_start + e.mem_size) {
+                    tex_cache_[i] = tex_cache_[--tex_cache_count_];
+                } else {
+                    ++i;
+                }
+            }
+        } else {
+            resident_valid_        = true;
+            resident_presented_    = false;
+            resident_cpu_inval_    = for_cpu_read;
+            resident_color_        = pass_color_;
+            resident_stride_px_    = sp;
+        }
         if (store_z) {
             resident_depth_valid_  = true;
             resident_zs_cpu_inval_ = false;
@@ -968,23 +1042,13 @@ bool Pipe::try_append_hwtcl_draw(const P::State& st, const P::Draw& draw,
     const bool flatshade = (st.rs.flags & abi::kPipeRsFlatShade) != 0u;
     const bool flat_first = (st.rs.flags & abi::kPipeRsFlatFirst) != 0u;
 
-    // Check scissor: allow full-surface scissor or exact viewport-matching scissor (MTE frustum clips to viewport).
+    // Check scissor: SGX535 MTE guardband does not clip X/Y to sub-rect viewports, so only
+    // full-surface scissor is safe for HW T&L; sub-rect scissors use exact CPU clipping.
     const auto& c = st.color[0];
     if (st.scissor_en) {
         const bool full_sc = (st.scissor.x == 0u && st.scissor.y == 0u &&
                               st.scissor.w == c.width && st.scissor.h == c.height);
-        if (!full_sc) {
-            const float vx0 = (st.vp.w >= 0.0f) ? st.vp.x : (st.vp.x + st.vp.w);
-            const float vy0 = (st.vp.h >= 0.0f) ? st.vp.y : (st.vp.y + st.vp.h);
-            const float vpw = (st.vp.w >= 0.0f) ? st.vp.w : -st.vp.w;
-            const float vph = (st.vp.h >= 0.0f) ? st.vp.h : -st.vp.h;
-            const bool vp_sc = (vx0 >= 0.0f && vy0 >= 0.0f &&
-                                static_cast<uint32_t>(vx0) == st.scissor.x &&
-                                static_cast<uint32_t>(vy0) == st.scissor.y &&
-                                static_cast<uint32_t>(vpw) == st.scissor.w &&
-                                static_cast<uint32_t>(vph) == st.scissor.h);
-            if (!vp_sc) return false;
-        }
+        if (!full_sc) return false;
     }
 
     // Front+Back cull discards all triangles cleanly.
@@ -1273,6 +1337,8 @@ bool Pipe::try_append_hwtcl_draw(const P::State& st, const P::Draw& draw,
         vce = &vs_cache_[slot];
     }
     if (!vce->valid) return false;
+    if (use_fast_mvp) ++prof_mvp_hits_;
+    else ++prof_mvp_misses_;
     const CompiledVert& cv = vce->cv;
 
     // 2. Bind vertex attribute streams for each used VS input.
@@ -1375,19 +1441,41 @@ bool Pipe::try_append_hwtcl_draw(const P::State& st, const P::Draw& draw,
     const uint32_t idx_need = idx_count * sizeof(uint16_t);
     if (vtx_off + vtx_need > kVtxIdxOff || idx_off + idx_need > kVtxBytes) return false;
 
-    // 5. Upload & patch per-draw USSE vertex shader copy into [kUsseVtxPoolOff..kUsseBytes).
-    uint32_t vtx_usse_size = 0u;
-    const uint32_t vtx_usse_off = frame_upload_vert(dev_->usse_buf(), vtx_usse_cursor_,
-                                                    cv.code, cv.ninsns, vtx_usse_size);
-    if (!vtx_usse_off) return false;
-
+    // 5. Upload & patch per-draw USSE vertex shader copy into [kUsseVtxPoolOff..kUsseBytes),
+    //    reusing identical (vce, uniforms) within the same pass to keep SGX535 USSE i-cache hot!
     const uint32_t* cbuf_ptrs[P::kMaxCbufs]{};
     uint32_t        cbuf_dwords[P::kMaxCbufs]{};
     for (uint32_t b = 0u; b < P::kMaxCbufs; ++b) {
         cbuf_ptrs[b]   = reinterpret_cast<const uint32_t*>(st.cb[0][b].cpu);
         cbuf_dwords[b] = st.cb[0][b].bytes / 4u;
     }
-    patch_vertex_uniforms(dev_->usse_buf(), vtx_usse_off, cv, cbuf_ptrs, cbuf_dwords, P::kMaxCbufs);
+    uint64_t uni_hash = 14695981039346656037ULL ^ cv.nlimms;
+    for (uint32_t i = 0u; i < cv.nlimms; ++i) {
+        const LimRef& r = cv.limms[i];
+        uint32_t bits = 0u;
+        if (r.cb_buf < P::kMaxCbufs && cbuf_ptrs[r.cb_buf] && r.cb_dword < cbuf_dwords[r.cb_buf]) {
+            bits = cbuf_ptrs[r.cb_buf][r.cb_dword];
+        }
+        uni_hash = (uni_hash ^ bits) * 1099511628211ULL;
+    }
+    uint32_t vtx_usse_off = 0u;
+    uint32_t vtx_usse_size = 0u;
+    for (uint32_t i = 0u; i < vtx_dedup_count_; ++i) {
+        if (vtx_dedup_[i].vce == vce && vtx_dedup_[i].uni_hash == uni_hash) {
+            vtx_usse_off  = vtx_dedup_[i].off;
+            vtx_usse_size = vtx_dedup_[i].size;
+            break;
+        }
+    }
+    if (!vtx_usse_off) {
+        vtx_usse_off = frame_upload_vert(dev_->usse_buf(), vtx_usse_cursor_,
+                                         cv.code, cv.ninsns, vtx_usse_size);
+        if (!vtx_usse_off) return false;
+        patch_vertex_uniforms(dev_->usse_buf(), vtx_usse_off, cv, cbuf_ptrs, cbuf_dwords, P::kMaxCbufs);
+        if (vtx_dedup_count_ < kVtxDedupSize) {
+            vtx_dedup_[vtx_dedup_count_++] = VtxDedupEntry{vce, uni_hash, vtx_usse_off, vtx_usse_size};
+        }
+    }
 
     // 6. Stream object-space vertices into vtx_buf_.
     auto* vdst = reinterpret_cast<float*>(dev_->vtx_buf() + vtx_off);
@@ -2911,17 +2999,24 @@ Result Pipe::present(fb::FbDev* display, uintptr_t start, uint32_t pitch, const 
     if (!dev_ || !display || !scanout_at_surf0_ || !dev_->twod_ready()) return Result::kDeclined;
     if (pass_active_ && pass_color_.mem.vram == start &&
         pass_color_.fmt == abi::PipeFmt::kB8G8R8A8Unorm) {
+        uint32_t dv_off = 0u;
+        const bool is_dv = try_direct_vram_off(pass_color_, dv_off);
+        const P::Surface pcol = pass_color_;
+        const uint32_t pstr = is_dv ? (pass_color_.pitch / 4u) : pass_stride_px_;
         if (!execute_pass(false, true, true)) return Result::kFailed;
         if (dev_->threed_pending()) {
             pending_present_           = true;
             pending_present_display_   = display;
             pending_present_rect_      = r;
-            pending_present_stride_px_ = resident_stride_px_;
-            resident_presented_        = true;
-            last_presented_valid_      = true;
-            last_presented_display_    = display;
-            last_presented_color_      = resident_color_;
-            last_presented_rect_       = r;
+            pending_present_src_off_   = is_dv ? dv_off : (kTargetBaseVa - kSurfaceBaseVa);
+            pending_present_stride_px_ = pstr;
+            if (!is_dv) {
+                resident_presented_    = true;
+                last_presented_valid_  = true;
+                last_presented_display_ = display;
+                last_presented_color_  = pcol;
+                last_presented_rect_   = r;
+            }
             ++hw_presents_;
             return Result::kSubmitted;
         }
@@ -2929,11 +3024,22 @@ Result Pipe::present(fb::FbDev* display, uintptr_t start, uint32_t pitch, const 
         if (!execute_pass(false, true, false)) return Result::kFailed;
     }
     if (!complete_pending_3d(false, 1u << 7)) return Result::kFailed;
-    if (!resident_valid_ || resident_color_.mem.vram != start) return Result::kDeclined;
-    if (resident_color_.fmt != abi::PipeFmt::kB8G8R8A8Unorm) return Result::kDeclined;
 
-    const uint32_t src_off = kTargetBaseVa - kSurfaceBaseVa;
-    const uint32_t src_stride = resident_stride_px_ * 4u;
+    uint32_t src_off = 0u;
+    uint32_t src_stride = 0u;
+    bool from_direct = false;
+    if (direct_vram_valid_ && direct_vram_color_.mem.vram == start) {
+        src_off     = direct_vram_off_;
+        src_stride  = direct_vram_stride_px_ * 4u;
+        from_direct = true;
+    } else if (resident_valid_ && resident_color_.mem.vram == start &&
+               resident_color_.fmt == abi::PipeFmt::kB8G8R8A8Unorm) {
+        src_off    = kTargetBaseVa - kSurfaceBaseVa;
+        src_stride = resident_stride_px_ * 4u;
+    } else {
+        return Result::kDeclined;
+    }
+
     const uint64_t t_pres0 = dev_->time_us();
     if (!dev_->twod_copy(0u, display->pitch, src_off, src_stride,
                          r.x, r.y, r.x, r.y, r.w, r.h, 4u, false)) {
@@ -2941,11 +3047,13 @@ Result Pipe::present(fb::FbDev* display, uintptr_t start, uint32_t pitch, const 
         return Result::kDeclined;
     }
     prof_present_us_ += dev_->time_us() - t_pres0;
-    resident_presented_     = true;
-    last_presented_valid_   = true;
-    last_presented_display_ = display;
-    last_presented_color_   = resident_color_;
-    last_presented_rect_    = r;
+    if (!from_direct) {
+        resident_presented_     = true;
+        last_presented_valid_   = true;
+        last_presented_display_ = display;
+        last_presented_color_   = resident_color_;
+        last_presented_rect_    = r;
+    }
     ++hw_presents_;
     return Result::kSubmitted;
 }
@@ -2959,6 +3067,10 @@ bool Pipe::resolve(fb::FbDev* display, uintptr_t start, uint64_t bytes) {
             return gpu::sw::sw_pipe_clear(nullptr, UINT64_MAX, deferred_clear_st_, deferred_clear_op_);
         }
         if (!flush(display, false)) return false;
+    }
+    if (direct_vram_valid_ && overlaps_mem(direct_vram_color_.mem, start, bytes)) {
+        // Pixels were rendered directly into the GTT VRAM BO — just wait for SGX 3D to finish (zero memcpy!).
+        if (!complete_pending_3d(true, 1u << 2)) return false;
     }
     if (resident_valid_ && overlaps_mem(resident_color_.mem, start, bytes)) {
         if (!copy_target_to_host()) return false;
@@ -3002,12 +3114,16 @@ void Pipe::discard(fb::FbDev* display, uintptr_t start, uint64_t bytes) {
         (void)flush(display, false);
     }
     const bool hit_col = resident_valid_ && overlaps_mem(resident_color_.mem, start, bytes);
+    const bool hit_dv  = direct_vram_valid_ && overlaps_mem(direct_vram_color_.mem, start, bytes);
     const bool hit_zs  = resident_depth_valid_ && overlaps_mem(resident_zs_.mem, start, bytes);
-    if (hit_col || hit_zs) {
+    if (hit_col || hit_dv || hit_zs) {
         (void)complete_pending_3d(true, 1u << 4);
         if (hit_col) {
             resident_valid_ = false;
             resident_cpu_inval_ = false;
+        }
+        if (hit_dv) {
+            direct_vram_valid_ = false;
         }
         if (hit_zs) {
             resident_depth_valid_ = false;

@@ -601,11 +601,15 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::
     // Only bypass host resolution when a bitwise copy has blit_2d's semantics.
     // Textures and buffers (kNative) are not 2D surfaces. Other layouts may
     // need conversion or may be shown directly by a display engine.
-    out->raster_present = for_present && dev->pipe_raster_present && (!dev->hw_set_scanout || dev->scanout_dma) &&
+    // A flippable VRAM scanout BO will be flushed directly by hw_set_scanout (with dead Z/S discard).
+    const bool flip_defer = for_present && dev->pipe_raster_present && dev->hw_set_scanout &&
+                            bo->in_vram && dev->hw_present && !bo->color.tiling && bo->bpp == 32 &&
+                            bo->pitch == dev->pitch && bo->height >= dev->height;
+    out->raster_present = for_present && dev->pipe_raster_present && !flip_defer &&
                           !g_scanout &&
                           bo->pixels && !bo->color.tiling && bo->bpp == 32 &&
                           (bo->fmt == abi::Fmt2d::kArgb8888 || bo->fmt == abi::Fmt2d::kXrgb8888);
-    if (!out->raster_present && dev->pipe_resolve_host &&
+    if (!out->raster_present && !flip_defer && dev->pipe_resolve_host &&
         !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(bo->pixels), bo->size))
         return false;
     const uint32_t bps = (bo->bpp >= 8u) ? (bo->bpp / 8u) : 4u;
@@ -1989,14 +1993,15 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     for (uint32_t k = 0; k + 1u < mip_levels; ++k) bo.mip_rel[k] = mip_rel[k];
     const uint64_t aligned = (bytes + 4095u) & ~uint64_t{4095};
     // Fixed-function cards sample their own VRAM, the server reads vertices and indices.
-    const bool fixed = pipe_bo && gpusrv::pipe_is_fixed(cctx.pipe), fixed_buf = fixed && (req.flags & abi::kGemFlagBuffer);
+    const bool fixed = pipe_bo && gpusrv::pipe_is_fixed(cctx.pipe);
+    const bool cpu_buf = (fixed || dev->pipe_buf_sys) && (req.flags & abi::kGemFlagBuffer);
     // A host-addressed raster driver can fetch linear buffers and render
     // into resident attachments. Keep sample-only textures close to the
     // interpreter when the driver implements only a subset of samplers.
     const bool raster_bo = dev->pipe_raster && ((req.flags & abi::kGemFlagBuffer) ||
         ((req.flags & abi::kGemFlagTexture) && tex.samples == 1 &&
          (req.x & (abi::kTexUseTarget | abi::kTexUseDepth | abi::kTexUseStorage))));
-    const BoHome home = fixed_buf ? BoHome::kSystem : bo_home(req.flags, dev->pipe_draw || fixed || raster_bo, host_2d);
+    const BoHome home = cpu_buf ? BoHome::kSystem : bo_home(req.flags, dev->pipe_draw || fixed || raster_bo, host_2d);
     const bool want_vram = home == BoHome::kVram;
     if (shared) {
         gpusrv::SharedBuf s;

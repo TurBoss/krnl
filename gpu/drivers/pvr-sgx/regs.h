@@ -238,10 +238,10 @@ constexpr uint32_t kOomPtBaseVa            = 0x40700000u; // Private DPM OOM reg
 constexpr uint32_t kSceneBaseVa            = 0x40800000u; // Scene macrotile / region headers
 constexpr uint32_t kDpmPtBaseVa            = 0x41000000u; // DPM page table
 constexpr uint32_t kTwodBaseVa             = 0x7FF00000u; // 1 MiB below surface window; fence page at offset 0
-constexpr uint32_t kSurfaceBaseVa          = 0x80000000u; // Linear scanout / GTT VRAM (0x80000000..0x807FFFFF)
-constexpr uint32_t kTargetBaseVa           = 0x80800000u; // 3D DMA render target (16 MiB slot)
-constexpr uint32_t kDepthBaseVa            = 0x81800000u; // 3D DMA depth/stencil buffer (16 MiB slot)
-constexpr uint32_t kTexBaseVa              = 0x82800000u; // 3D DMA texture pool (16 MiB slot)
+constexpr uint32_t kSurfaceBaseVa          = 0x80000000u; // Linear scanout / GTT VRAM (64 MiB: 0x80000000..0x83FFFFFF)
+constexpr uint32_t kTargetBaseVa           = 0x84000000u; // 3D DMA render target (16 MiB slot)
+constexpr uint32_t kDepthBaseVa            = 0x85000000u; // 3D DMA depth/stencil buffer (16 MiB slot)
+constexpr uint32_t kTexBaseVa              = 0x86000000u; // 3D DMA texture pool (16 MiB slot)
 constexpr uint32_t kTwodFencePixelOff      = 0x800u;      // Offset inside fence page (away from 0x000)
 
 // --- ISP ZLS Control (EUR_CR_ISP_ZLSCTL, 0x0480) ---

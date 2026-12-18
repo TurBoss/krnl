@@ -25,6 +25,7 @@ public:
     bool resolve(fb::FbDev* display, uintptr_t start, uint64_t bytes);
     void discard(fb::FbDev* display, uintptr_t start, uint64_t bytes);
     bool wait_idle();
+    bool flush_for_flip(uint32_t vram_off);
 
     uint32_t hw_draws() const { return hw_draws_; }
     uint32_t hw_clears() const { return hw_clears_; }
@@ -46,9 +47,12 @@ public:
     uint32_t prof_tcl_hw() const { return prof_tcl_hw_; }
     uint32_t prof_tcl_sw() const { return prof_tcl_sw_; }
     uint32_t prof_tcl_bail() const { return prof_tcl_bail_; }
+    uint32_t prof_mvp_hits() const { return prof_mvp_hits_; }
+    uint32_t prof_mvp_misses() const { return prof_mvp_misses_; }
 
 private:
     bool complete_pending_3d(bool wait_2d, uint32_t who = 0u);
+    bool try_direct_vram_off(const gpu::pipe::Surface& surf, uint32_t& out_vram_off) const;
     bool execute_pass(bool for_cpu_read = false, bool discard_zs = false, bool async_3d = false);
     bool copy_target_to_host();
     bool copy_depth_to_host();
@@ -64,6 +68,8 @@ private:
 
     Device*  dev_ = nullptr;
     bool     scanout_at_surf0_ = false;
+    uintptr_t fb_cpu_base_ = 0u;
+    uint64_t fb_vram_bytes_ = 0u;
 
     // Active batched render pass
     bool                pass_active_ = false;
@@ -103,7 +109,14 @@ private:
     bool                pending_present_ = false;
     fb::FbDev*          pending_present_display_ = nullptr;
     gpu::pipe::Rect     pending_present_rect_{};
+    uint32_t            pending_present_src_off_ = 0u;
     uint32_t            pending_present_stride_px_ = 0u;
+
+    // Last direct-VRAM rendered surface (pixels live directly in GTT VRAM BO; resolve only waits for 3D idle)
+    bool                direct_vram_valid_ = false;
+    gpu::pipe::Surface  direct_vram_color_{};
+    uint32_t            direct_vram_off_ = 0u;
+    uint32_t            direct_vram_stride_px_ = 0u;
 
     // Last presented front-buffer surface (allows zero-cost GL_FRONT readback after SwapBuffers)
     bool                last_presented_valid_ = false;
@@ -181,6 +194,17 @@ private:
     VertCacheEntry      vs_cache_[kVertCacheSize]{};
     uint32_t            vs_cache_count_ = 0u;
 
+    // Per-pass USSE vertex program deduplication (keeps SGX535 USSE i-cache hot across draws sharing MVP!)
+    struct VtxDedupEntry {
+        const VertCacheEntry* vce = nullptr;
+        uint64_t uni_hash = 0u;
+        uint32_t off = 0u;
+        uint32_t size = 0u;
+    };
+    static constexpr uint32_t kVtxDedupSize = 16u;
+    VtxDedupEntry       vtx_dedup_[kVtxDedupSize]{};
+    uint32_t            vtx_dedup_count_ = 0u;
+
     // Persistent cross-frame texture cache in Device::tex_buf() (invalidated via discard())
     struct TexCacheEntry {
         uintptr_t      mem_start = 0u;
@@ -224,6 +248,8 @@ private:
     uint32_t            prof_tcl_hw_ = 0u;
     uint32_t            prof_tcl_sw_ = 0u;
     uint32_t            prof_tcl_bail_ = 0u;
+    uint32_t            prof_mvp_hits_ = 0u;
+    uint32_t            prof_mvp_misses_ = 0u;
 };
 
 } // namespace pvr::sgx

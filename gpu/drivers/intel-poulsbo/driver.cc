@@ -23,6 +23,9 @@ constexpr uintptr_t kPsbSgxOffset       = 0x40000u;
 constexpr size_t    kPsbSgxMaxSize      = 0x10000u;
 constexpr uint32_t  kPsbCursorBytes     = 16384u; // 64x64 ARGB8888 (physically contiguous <4 GiB)
 constexpr size_t    kPsbMaxVramBytes    = 64u * 1024u * 1024u;
+constexpr uint32_t  kPsbTargetVramBytes = 32u * 1024u * 1024u; // Expand GTT VRAM to 32 MiB for zero-copy page flips
+constexpr uint32_t  kPsbMaxGttChunks    = 16u;
+constexpr uint32_t  kPsbGttChunkPages   = 512u; // 2 MiB per chunk
 
 struct PoulsboDev {
     FbDev           base{};
@@ -35,7 +38,10 @@ struct PoulsboDev {
     bool            gtt_enabled = false;
     uintptr_t       gtt_va = 0;
     uint32_t        gtt_max_entries = 0;
+    uint32_t        gtt_stolen_pages = 0;
     uint32_t        gtt_valid_pages = 0;
+    uint32_t        gtt_extra_handles[kPsbMaxGttChunks]{};
+    uint32_t        gtt_extra_count = 0;
 
     // Display & active pipe state (Pipe B for LVDS on Sony VAIO P, Pipe A for SDVO/CRT)
     Pipe            active_pipe = Pipe::kB;
@@ -189,11 +195,27 @@ void psb_flush(FbDev* self) {
 void psb_stop(FbDev* self) {
     auto* d = reinterpret_cast<PoulsboDev*>(self);
     d->sgx.stop();
+    if (d->gtt_va != 0 && d->gtt_valid_pages > d->gtt_stolen_pages) {
+        for (uint32_t p = d->gtt_stolen_pages; p < d->gtt_valid_pages; ++p) {
+            mmio_w32(d->gtt_va, static_cast<uintptr_t>(p) * 4u, 0u);
+        }
+        (void)mmio_r32(d->gtt_va, static_cast<uintptr_t>(d->gtt_valid_pages - 1u) * 4u);
+        d->gtt_valid_pages = d->gtt_stolen_pages;
+    }
+    if (d->ring) {
+        for (uint32_t i = 0u; i < d->gtt_extra_count; ++i) {
+            if (d->gtt_extra_handles[i] != 0u) {
+                usr::shm_unmap(*d->ring, d->gtt_extra_handles[i]);
+                d->gtt_extra_handles[i] = 0u;
+            }
+        }
+    }
+    d->gtt_extra_count = 0u;
 }
 
 bool psb_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     auto* d = reinterpret_cast<PoulsboDev*>(self);
-    (void)d->sgx_pipe.wait_idle();
+    (void)d->sgx_pipe.flush_for_flip(vram_off);
     if (d->sgx.twod_ready()) {
         (void)d->sgx.twod_wait_idle();
     }
@@ -493,6 +515,10 @@ void psb_hw_status(FbDev* self, gpu::Vec<char>& out) {
                 append_u32(out, d->sgx.prof_max_vs_insns());
                 append_str(out, "/");
                 append_u32(out, d->sgx.prof_max_vs_ntemps());
+                append_str(out, " mvp=");
+                append_u32(out, d->sgx_pipe.prof_mvp_hits());
+                append_str(out, "/");
+                append_u32(out, d->sgx_pipe.prof_mvp_misses());
             }
             if (d->sgx_pipe.prof_tcl_bail()) {
                 append_str(out, " tb=");
@@ -553,7 +579,6 @@ void psb_init_sgx(PoulsboDev& d) {
 
     if (d.sgx.twod_ready() && d.sgx_vram_mapped) {
         d.base.hw_2d_accel  = true;
-        d.base.scanout_dma  = true;
         d.base.hw_fill_rect = psb_hw_fill_rect;
         d.base.hw_blit_2d   = psb_hw_blit_2d;
         d.base.hw_fill_area = psb_hw_fill_area;
@@ -609,7 +634,39 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
     if (vram_bytes > kPsbMaxVramBytes) vram_bytes = kPsbMaxVramBytes;
     if (d.gtt_enabled && d.gtt_va != 0) {
         const uint32_t max_pages = static_cast<uint32_t>(vram_bytes >> 12);
-        d.gtt_valid_pages = intel_disp::count_valid_gtt_pages(d.gtt_va, d.gtt_max_entries, max_pages);
+        d.gtt_valid_pages  = intel_disp::count_valid_gtt_pages(d.gtt_va, d.gtt_max_entries, max_pages);
+        d.gtt_stolen_pages = d.gtt_valid_pages;
+
+        // Expand GTT VRAM up to min(BAR2, 32 MiB) so fullscreen double/triple-buffered BOs fit in VRAM
+        // for zero-copy CRTC page flips (and 1:1 SGX MMU direct-to-VRAM rendering).
+        uint32_t target_pages = kPsbTargetVramBytes >> 12;
+        if (target_pages > max_pages) target_pages = max_pages;
+        if (target_pages > d.gtt_max_entries) target_pages = d.gtt_max_entries;
+        uint32_t pas[kPsbGttChunkPages]{};
+        uint32_t chunk_max = kPsbGttChunkPages;
+        while (d.gtt_valid_pages < target_pages && d.gtt_extra_count < kPsbMaxGttChunks && chunk_max >= 16u) {
+            uint32_t want = target_pages - d.gtt_valid_pages;
+            if (want > chunk_max) want = chunk_max;
+            uintptr_t va = 0u;
+            uint32_t handle = 0u;
+            if (!psb_sgx_dma_alloc_buf(&d, want, pas, va, handle, true)) {
+                chunk_max >>= 1;
+                continue;
+            }
+            for (uint32_t i = 0u; i < want; ++i) {
+                mmio_w32(d.gtt_va, static_cast<uintptr_t>(d.gtt_valid_pages) * 4u,
+                         (pas[i] & 0xFFFFF000u) | kGttPteValid);
+                ++d.gtt_valid_pages;
+            }
+            d.gtt_extra_handles[d.gtt_extra_count++] = handle;
+        }
+        if (d.gtt_valid_pages > d.gtt_stolen_pages) {
+            (void)mmio_r32(d.gtt_va, static_cast<uintptr_t>(d.gtt_valid_pages - 1u) * 4u);
+            usr::KlogLine(ring)
+                .s("[poulsbo] expanded GTT VRAM: stolen=").u(d.gtt_stolen_pages)
+                .s(" total=").u(d.gtt_valid_pages)
+                .s(" pages (").u((d.gtt_valid_pages * 4u) >> 10).s(" MiB)");
+        }
         if (d.gtt_valid_pages > 0u) {
             const size_t gtt_bytes = static_cast<size_t>(d.gtt_valid_pages) * 4096u;
             if (gtt_bytes < vram_bytes) vram_bytes = gtt_bytes;
