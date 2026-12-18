@@ -195,7 +195,6 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     if (st.gs_ir || st.tcs_ir || st.tes_ir) return "geometry or tessellation stage";
     if (st.so.nbuf) return "stream output";
     if (st.count_samples || st.count_prims || st.count_stats) return "queries";
-    if (st.gfx_stores) return "fragment stores";
     if (st.views != 1) return "viewports";
     const uint32_t rs = st.rs.flags;
     if (rs & abi::kPipeRsDiscard) {
@@ -245,6 +244,7 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
         const auto& b = st.blend[i];
         uint32_t ctl;
         const char* why = nullptr;
+        if (i && b.dual_source()) return "dual-source blending on target";
         if (!P::fmt_is_integer(c.fmt) && !b.logic && !blend_control(b, ctl, why)) return why;
         if (b.logic && P::fmt_info(c.fmt).kind == P::kFloat) return "logic op on float target";
         if (c.width < pl.width) pl.width = c.width;
@@ -310,6 +310,12 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
             const auto& c = st.cb[s][u.binding];
             if (!c.cpu && c.bytes && !in_vram(d, c.mem)) return "constant buffer memory";
         }
+        const auto& sbs = s ? st.fs_ir->sbufs : st.vs_ir->sbufs;
+        for (const auto& sb : sbs) {
+            if (sb.binding >= P::kMaxStorageBufs) return "storage buffer";
+            const auto& b = st.sbuf[sb.binding];
+            if (b.size && !in_vram(d, b)) return "storage buffer memory";
+        }
     }
     PixelKey key;
     key.flat_colors = rs & abi::kPipeRsFlatShade;
@@ -353,6 +359,20 @@ bool constants(Frame& f, const P::State& st, uint32_t stage, const S::Module& ir
             mc = vram_mc(f.d, c.mem.vram);
         }
         raw_descriptor(f.d.isa, t + 16 * u.binding, mc, c.cpu ? c.bytes : c.mem.size < c.bytes ? c.mem.size : c.bytes);
+    }
+    return true;
+}
+
+bool storage_bufs(Frame& f, const P::State& st, const S::Module& ir, uint64_t& table) {
+    table = 0;
+    if (ir.sbufs.empty()) return true;
+    auto* t = f.alloc(16 * P::kMaxStorageBufs, table);
+    if (!t) return false;
+    __builtin_memset(t, 0, 16 * P::kMaxStorageBufs);
+    for (const auto& sb : ir.sbufs) {
+        const auto& b = st.sbuf[sb.binding];
+        if (!b.size) continue;
+        raw_descriptor(f.d.isa, t + 16 * sb.binding, vram_mc(f.d, b.vram), b.size & ~3ull);
     }
     return true;
 }
@@ -481,6 +501,9 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     for (uint32_t i = 0; i < pl.ntargets; ++i)
         if (st.color[i].valid()) overlap_resolve(d, st.color[i].mem.vram, st.color[i].mem.size);
     for (const auto& smp : st.fs_ir->samplers) overlap_resolve(d, st.tex[1][smp.unit].tex.mem.vram, st.tex[1][smp.unit].tex.mem.size);
+    for (uint32_t stg = 0; stg < 2; ++stg)
+        for (const auto& sb : (stg ? st.fs_ir->sbufs : st.vs_ir->sbufs))
+            overlap_resolve(d, st.sbuf[sb.binding].vram, st.sbuf[sb.binding].size);
     for (uint32_t a = 0; a < st.nattrib; ++a) overlap_resolve(d, st.vb[st.attrib[a].slot].mem.vram, st.vb[st.attrib[a].slot].mem.size);
     if (draw.indexed) overlap_resolve(d, st.ib.mem.vram, st.ib.mem.size);
     DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
@@ -536,21 +559,29 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     }
     s.vs = vs->mc, s.ps = ps->mc;
     int64_t base;
-    uint64_t in_table, vs_cb, ps_cb, img;
+    uint64_t in_table, vs_cb, ps_cb, vs_sb, ps_sb, img;
     if (!indices(f, st, draw, s, base) || !inputs(f, st, draw, base, in_table) ||
-        !constants(f, st, 0, *st.vs_ir, vs_cb) || !constants(f, st, 1, *st.fs_ir, ps_cb) || !images(f, st, img)) {
+        !constants(f, st, 0, *st.vs_ir, vs_cb) || !constants(f, st, 1, *st.fs_ir, ps_cb) ||
+        !storage_bufs(f, st, *st.vs_ir, vs_sb) || !storage_bufs(f, st, *st.fs_ir, ps_sb) ||
+        !images(f, st, img)) {
         self->pipe_reason = "draw memory";
         return false;
     }
     s.vs_user[0] = static_cast<uint32_t>(in_table), s.vs_user[1] = static_cast<uint32_t>(in_table >> 32);
     s.vs_user[2] = static_cast<uint32_t>(vs_cb), s.vs_user[3] = static_cast<uint32_t>(vs_cb >> 32);
-    s.vs_user_count = 4;
+    if (vs_sb) {
+        s.vs_user[4] = static_cast<uint32_t>(vs_sb), s.vs_user[5] = static_cast<uint32_t>(vs_sb >> 32);
+        s.vs_user_count = 6;
+    } else {
+        s.vs_user_count = 4;
+    }
     const uint32_t min_vgprs = d.isa == Isa::kGfx11 && vs->vs.instance_id ? 9u : 8u;
     s.vs_vgprs = vs->vs.num_vgprs < min_vgprs ? min_vgprs : vs->vs.num_vgprs;
     const auto rows = P::coord_rows(st.rs.flags, st.rs.coord_row, s.height);
     s.ps_user[0] = static_cast<uint32_t>(img), s.ps_user[1] = static_cast<uint32_t>(img >> 32);
     s.ps_user[2] = static_cast<uint32_t>(ps_cb), s.ps_user[3] = static_cast<uint32_t>(ps_cb >> 32);
     s.ps_user[4] = gpu::fmath::bits(rows.scale), s.ps_user[5] = gpu::fmath::bits(rows.offset);
+    s.ps_user[6] = static_cast<uint32_t>(ps_sb), s.ps_user[7] = static_cast<uint32_t>(ps_sb >> 32);
     s.ps_user_count = kPixelUserSgprs;
     const auto& pso = ps->ps;
     s.ps_general = true;
@@ -595,8 +626,16 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         logic |= st.blend[i].logic;
         if (exported) s.shader_mask |= 15u << (4 * i);
     }
+    if (pl.ntargets && st.color[0].valid() && !P::fmt_is_integer(st.color[0].fmt) && !st.blend[0].logic &&
+        st.blend[0].dual_source()) {
+        s.dual_source = true;
+        if (pso.mrt_mask & 2u) s.shader_mask |= 15u << 4;
+        if (!(pso.mrt_mask & 3u)) s.targets[0].mask = 0; // no export at all hangs dual-source
+    }
     if (logic) s.rop3 = rop3(st.blend[0].logic_op);
     for (uint32_t c = 0; c < 4; ++c) s.blend_color[c] = st.blend_color[c];
+    s.clip_mask = static_cast<uint8_t>(vs->vs.clip_mask & st.rs.clip_mask);
+    s.cull_mask = vs->vs.cull_mask;
     // Raster state
     s.native_vs = true;
     s.prim = draw.prim;
@@ -1203,7 +1242,7 @@ P::Shader* graphics_create(Device& d, const S::Module& ir) {
         d.base.pipe_reason = "graphics stage";
         return nullptr;
     }
-    if (!ir.sbufs.empty() || !ir.images.empty()) {
+    if (!ir.images.empty()) {
         d.base.pipe_reason = "storage access";
         return nullptr;
     }

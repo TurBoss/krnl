@@ -109,17 +109,24 @@ struct Compiler : Encoder {
         return ok;
     }
 
+    uint32_t sbuf_sgpr() const {
+        return ir.stage == S::Stage::kCompute ? 0u : ir.stage == S::Stage::kVertex ? 8u : 6u;
+    }
+
     // Exports the outputs listed in params as PARAM0.., kUnlinked as filler.
     static constexpr uint8_t kUnlinked = 0xff;
-    bool vertex(const gpu::pipe::State& st, uint32_t pos, const uint8_t* params, uint32_t count) {
+    bool vertex(const gpu::pipe::State& st, uint32_t pos, const uint8_t* params, uint32_t count,
+                uint32_t pos1 = 0, uint32_t pos2 = 0) {
         // Unlike a compute return, every VS return must reach the exports
         // with its accumulated outputs. Preserve the original live lanes.
-        if (gfx11()) ngg_begin();
-        else smov(4, kExec);
+        if (gfx11()) ngg_begin(!ir.sbufs.empty());
+        else {
+            if (!ir.sbufs.empty()) word(0xbe800104u | 8u << 16); // S_MOV_B64 s[8:9], s[4:5]
+            smov(4, kExec);
+        }
         if (!fetch_inputs(st)) return false;
-        // The supported VS has no storage accesses after vertex fetch.
-        // Keep a single uniform V# live across control flow and loops.
-        if (ir.cbufs.size() == 1) {
+        // Keep a single uniform V# live across control flow and loops when no SSBOs clobber s[12:15].
+        if (ir.cbufs.size() == 1 && ir.sbufs.empty()) {
             uniform_binding = ir.cbufs[0].binding;
             if (uniform_binding >= gpu::pipe::kMaxCbufs) return false;
             descriptor(true, uniform_binding);
@@ -132,11 +139,13 @@ struct Compiler : Encoder {
         if (count > 32) return false;
         for (uint32_t n = 0; n < count; ++n) regs[n] = params[n] == kUnlinked ? filler : vs_output(params[n]);
         if (gfx11()) {
-            ngg_end(vs_output(pos), regs, count, T);
+            ngg_end(vs_output(pos), regs, count, T, pos1, pos2);
             return ok;
         }
         smov(kExec, 4);
-        export4(12, vs_output(pos)); // POS0
+        export4(12, vs_output(pos), !pos1 && !pos2); // POS0
+        if (pos1) export4(13, pos1, !pos2);
+        if (pos2) export4(14, pos2, true);
         for (uint32_t n = 0; n < count; ++n) export4(32 + n, regs[n]);
         if (!count) export4(32, filler); // VS_EXPORT_COUNT covers at least one parameter
         end();
@@ -150,7 +159,7 @@ struct Compiler : Encoder {
         smov(live, kExec);
         if (wqm || gfx11()) word(gfx11() ? 0xbefe1c7eu : 0xbefe097eu); // S_WQM_B32 EXEC
         if (!io->inputs(*this, ir, vs_input(0), bary)) return false;
-        if (ir.cbufs.size() == 1) {
+        if (ir.cbufs.size() == 1 && ir.sbufs.empty()) {
             uniform_binding = ir.cbufs[0].binding;
             if (uniform_binding >= gpu::pipe::kMaxCbufs) return false;
             descriptor(true, uniform_binding);
@@ -299,7 +308,8 @@ struct Compiler : Encoder {
         const bool atom = i.op == Op::kAtomG || i.op == Op::kAtomS;
         const bool store = i.op == Op::kStG || i.op == Op::kStS;
         if ((global && i.unit >= gpu::pipe::kMaxStorageBufs) ||
-            (!global && !atom && !store && i.op != Op::kLdS) || (atom && i.dst.mask != 1)) {
+            (!global && (ir.stage != S::Stage::kCompute || (!atom && !store && i.op != Op::kLdS))) ||
+            (atom && i.dst.mask != 1)) {
             ok = false;
             return;
         }
@@ -309,7 +319,7 @@ struct Compiler : Encoder {
             if (store || atom) src(B, i.src[1], c);
             const bool cas = atom && i.atom == S::AtomOp::kCmpXchg;
             if (cas) src(C, i.src[2], 0);
-            if (global) descriptor(false, i.unit);
+            if (global) descriptor_from(sbuf_sgpr(), i.unit);
             // Compute the address as a u32, as gpu::sw does. Restrict EXEC per
             // dword, including atomics. Invalid lanes retain their zero result.
             if (!store) imm(D + c, 0);
@@ -320,6 +330,8 @@ struct Compiler : Encoder {
             if (global) cmp(UGt, 14, Addr); // V#.NUM_RECORDS
             else cmp_imm(UGt, ir.shared_bytes, Addr);
             narrow();
+            if (ir.stage == S::Stage::kFragment && (store || atom))
+                word((gfx11() ? 0x8b7e007eu : 0x877e007eu) | (live << 8)); // S_AND_B32 EXEC, EXEC, live (skip helper lanes)
             if (global) {
                 buffer(i.op, i.atom, Addr, store || atom ? B : D + c);
                 if (atom) copy(D, B);
@@ -611,10 +623,7 @@ struct Compiler : Encoder {
         for (const S::Inst& i : ir.code) {
             const auto& info = S::op_info(i.op);
             if (info.cls == S::OpClass::kCtl) control(i);
-            else if (info.cls == S::OpClass::kMem) {
-                if (ir.stage != S::Stage::kCompute) return fail(info.name);
-                memory(i);
-            }
+            else if (info.cls == S::OpClass::kMem) memory(i);
             else if (info.cls == S::OpClass::kTex) {
                 if (!io) return fail(info.name);
                 texture(i, info);
@@ -658,7 +667,7 @@ bool compile_compute(Isa target, const S::Module& ir, ComputeShader& out) {
 bool compile_fragment(Isa target, const S::Module& ir, FragmentIo& io, uint32_t live_sgpr, FragmentShader& out) {
     out = {};
     if (target > Isa::kGfx11 || ir.stage != S::Stage::kFragment || live_sgpr >= 11 || !S::validate(ir) ||
-        !ir.sbufs.empty() || !ir.images.empty()) return false;
+        !ir.images.empty()) return false;
     bool tex = false, has_interp = false, has_ms_in = false;
     for (const auto& in : ir.inputs)
         has_ms_in |= in.sem == S::Sem::kSampleId || in.sem == S::Sem::kSamplePos || in.sem == S::Sem::kSampleMask ||
@@ -697,20 +706,21 @@ bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_in
     const auto& ir = *st.vs_ir;
     if (ir.stage != S::Stage::kVertex || st.fs_ir->stage != S::Stage::kFragment || !S::validate(ir) || ir.shared_bytes)
         return false;
-    out.why = !ir.sbufs.empty() || !ir.images.empty() ? "vertex storage access" : !ir.samplers.empty() ? "vertex textures"
-            : st.rs.clip_mask ? "clip planes" : nullptr;
+    out.why = !ir.images.empty() ? "vertex storage access" : !ir.samplers.empty() ? "vertex textures" : nullptr;
     if (out.why) return false;
     const uint32_t regs = wave32_vgpr_alloc(target, FirstTemp + (ir.temps + ir.inputs.size() + ir.outputs.size()) * 4);
     if (regs > 256) return (out.why = "vertex registers"), false;
-    uint32_t pos = S::kNoRel;
-    uint8_t params[32];
+    uint32_t pos = S::kNoRel, clip_idx[2] = {S::kNoRel, S::kNoRel}, cull_idx[2] = {S::kNoRel, S::kNoRel};
+    uint8_t params[32], clip_mask = 0, cull_mask = 0;
     for (uint32_t n = 0; n < count; ++n) params[n] = Compiler::kUnlinked;
     for (uint32_t i = 0; i < ir.outputs.size(); ++i) {
         const auto& o = ir.outputs[i];
-        if (o.sem == S::Sem::kViewport || o.sem == S::Sem::kLayer || o.sem == S::Sem::kCullDist)
-            return (out.why = "viewport, layer or cull output"), false;
+        if (o.sem == S::Sem::kViewport || o.sem == S::Sem::kLayer)
+            return (out.why = "viewport or layer output"), false;
         if (o.sem == S::Sem::kBackColor && (st.rs.flags & abi::kPipeRsTwoSide)) return (out.why = "two-sided colour"), false;
         if (o.sem == S::Sem::kPosition && !o.index) pos = i;
+        if (o.sem == S::Sem::kClipDist && o.index < 2) clip_idx[o.index] = i, clip_mask |= static_cast<uint8_t>((o.mask & 0xfu) << (4 * o.index));
+        if (o.sem == S::Sem::kCullDist && o.index < 2) cull_idx[o.index] = i, cull_mask |= static_cast<uint8_t>((o.mask & 0xfu) << (4 * o.index));
         for (uint32_t n = 0; n < count; ++n) {
             if (fs_inputs[n] >= st.fs_ir->inputs.size()) return false;
             const auto& in = st.fs_ir->inputs[fs_inputs[n]];
@@ -718,14 +728,22 @@ bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_in
         }
     }
     if (pos == S::kNoRel || ir.outputs.size() >= Compiler::kUnlinked) return (out.why = "no position"), false;
+    uint32_t cc_out[2]{}, ncc = 0;
+    for (uint32_t k = 0; k < 2; ++k) {
+        if (clip_idx[k] != S::kNoRel && cull_idx[k] != S::kNoRel) return (out.why = "mixed clip/cull"), false;
+        const uint32_t idx = clip_idx[k] != S::kNoRel ? clip_idx[k] : cull_idx[k];
+        if (idx != S::kNoRel) cc_out[ncc++] = FirstTemp + (ir.temps + ir.inputs.size() + idx) * 4;
+    }
     Compiler cg(target, ir, out.code);
-    if (!cg.vertex(st, pos, params, count)) {
+    if (!cg.vertex(st, pos, params, count, cc_out[0], cc_out[1])) {
         out = {};
         out.why = cg.why ? cg.why : "vertex interface";
         return false;
     }
     out.num_vgprs = regs;
     out.instance_id = cg.instance_id;
+    out.clip_mask = clip_mask;
+    out.cull_mask = cull_mask;
     return true;
 }
 

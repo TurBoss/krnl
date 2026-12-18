@@ -443,6 +443,13 @@ bool compile_pixel(Isa target, const S::Module& ir, const PixelKey& key, PixelSh
         return false;
     }
     if (out.fs.kills) out.db_control |= 1u << 6; // KILL_ENABLE
+    bool writes_mem = false;
+    for (const auto& ins : ir.code)
+        writes_mem |= ins.op == S::Op::kStG || ins.op == S::Op::kAtomG;
+    if (writes_mem) {
+        if (ir.early_depth) out.db_control |= (1u << 4) | (1u << 12); // EARLY_Z_THEN_LATE_Z, DEPTH_BEFORE_SHADER
+        else out.db_control |= (2u << 4) | (1u << 10); // LATE_Z, EXEC_ON_NOOP
+    }
     return true;
 }
 

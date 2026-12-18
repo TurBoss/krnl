@@ -63,8 +63,9 @@ struct DrawState {
     uint32_t ntargets = 0, rop3 = 0xcc;
     float blend_color[4]{};
     uint8_t samples = 1; // 1, 2, 4, 8
-    bool msaa_en = false, alpha_to_cov = false, sample_shading = false;
+    bool msaa_en = false, alpha_to_cov = false, sample_shading = false, dual_source = false;
     uint32_t sample_mask = ~0u;
+    uint8_t clip_mask = 0, cull_mask = 0;
     uint64_t stencil = 0; // 64 KiB aligned S8 plane
     uint8_t z_format_db = 3; // 1 = Z16_UNORM, 3 = Z32_FLOAT
     uint16_t z_slice_start = 0, z_slice_max = 0;
