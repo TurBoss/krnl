@@ -54,6 +54,7 @@ bool FirmwarePerf::group(bool use_psd, bool by_package) {
 
 Method FirmwarePerf::load(const Processors& processors, const usr::Vec<char>& pcct, const acpi::Fadt& fadt, const CpuFacts& facts, uint8_t preference) {
     preference_ = preference;
+    steady_tsc_ = facts.steady_tsc;
     if (!pcct.empty()) (void)regs_.add_channels(reinterpret_cast<const uint8_t*>(pcct.data()), pcct.size() - 1); // it has a final 0
     if (load_cpc(processors)) return method_;
     if (load_pss(processors, fadt, facts)) return method_;
@@ -300,7 +301,11 @@ bool FirmwarePerf::change(Domain& d, bool& ok) {
     d.want = to.mhz;
     if (d.want == d.speed) return false;
     const uint32_t writers = how_ == PStateMethod::kK8 ? 1 : d.count; // both cores of a K8 have the same register
+    const Access& m = regs_.machine();
+    const bool rescale = !steady_tsc_ && cpus_.size() == 1 && m.clock_scale != nullptr;
+    if (rescale) m.clock_scale(m.ctx, 0u, 0u);
     for (uint32_t i = d.first; i < d.first + writers; ++i) ok &= set_pstate(regs_, how_, control_, cpus_[i].id, to);
+    if (rescale) m.clock_scale(m.ctx, ok ? to.mhz : d.speed, d.nominal);
     return true;
 }
 

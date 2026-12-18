@@ -84,6 +84,7 @@ private:
     Method method_ = Method::kNone;
     const char* problem_ = nullptr;
     PStateMethod how_ = PStateMethod::kNone;
+    bool steady_tsc_ = true;
     Register control_;
     uint8_t preference_ = kBalanced;
     uint64_t interval_us_ = 30'000;

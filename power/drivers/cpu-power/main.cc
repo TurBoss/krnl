@@ -40,7 +40,13 @@ public:
 
     power::Access access() {
         return {this, unit, [](void* c, uint64_t us) { if (us) static_cast<Platform*>(c)->hw().sleep_us(static_cast<Platform*>(c)->hw().ctx, us); },
-                [](void* c) { return static_cast<Platform*>(c)->now_us(); }};
+                [](void* c) { return static_cast<Platform*>(c)->now_us(); },
+                [](void* c, uint32_t new_mhz, uint32_t nom_mhz) {
+                    auto& r = static_cast<Platform*>(c)->ring_;
+                    abi::Sqe q = usr::make_sqe(abi::OpCode::kClock, 0, 0, 0, new_mhz ? abi::kClockScaleEnd : abi::kClockScaleBegin, 7);
+                    q.aux[0] = new_mhz, q.aux[1] = nom_mhz;
+                    (void)usr::ring_call(r, q);
+                }};
     }
     const acpi::Machine& hw() const { return hw_.machine(); }
 
