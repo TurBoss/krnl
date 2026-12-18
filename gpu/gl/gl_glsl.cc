@@ -269,6 +269,7 @@ struct GlslState {
     Vec<uint8_t> imm_edge; // glEdgeFlag per immediate vertex
     Vec<float> imm_mat;    // kPvmFloats material floats per immediate vertex, once glMaterial ran in Begin/End
     bool imm_mat_on = false;
+    bool imm_edges_on = false;
     uint8_t imm_locs[kMaxAttribs];
     uint32_t imm_nlocs = 0;
     GLenum imm_mode = 0;
@@ -5257,6 +5258,7 @@ void glsl_imm_begin(GLenum mode) {
     st->imm_edge.clear();
     st->imm_mat.clear();
     st->imm_mat_on = false;
+    st->imm_edges_on = edge_flags_used(mode);
     st->imm_nlocs = 0;
     if (!p) return; // no program, no vertices
     each_input(p->prg, [st](const AttrIn& in) {
@@ -5267,23 +5269,36 @@ void glsl_imm_begin(GLenum mode) {
 
 void glsl_imm_vertex(float x, float y, float z, float w) {
     GlslState* st = S();
-    for (uint32_t i = 0; i < st->imm_nlocs; ++i) {
+    const uint32_t nlocs = st->imm_nlocs;
+    const size_t base = st->imm.size();
+    if (!st->imm.resize(base + size_t{nlocs} * 4u)) return set_err(GL_OUT_OF_MEMORY);
+    float* dst = st->imm.data() + base;
+    const GlContext& g = ctx();
+    const bool ff_only = !glsl_active() && !arb_active();
+    for (uint32_t i = 0; i < nlocs; ++i, dst += 4u) {
         const uint32_t loc = st->imm_locs[i];
-        float v[4];
-        if (loc == 0) {
-            set4(v, x, y, z, w);
+        if (loc == 0u) {
+            set4(dst, x, y, z, w);
+        } else if (ff_only) {
+            if (loc == 3u) set4(dst, g.cur_r, g.cur_g, g.cur_b, g.cur_a);
+            else if (loc >= 8u && loc - 8u < kMaxTexUnits) {
+                const GlTexUnit& tu = g.tex_units[loc - 8u];
+                set4(dst, tu.cur_u, tu.cur_v, tu.cur_r, tu.cur_q);
+            } else if (loc == 2u) set4(dst, g.cur_nx, g.cur_ny, g.cur_nz, 1.0f);
+            else if (loc == 4u) set4(dst, g.cur_sec_r, g.cur_sec_g, g.cur_sec_b, 1.0f);
+            else if (loc == 5u) set4(dst, g.cur_fog_coord, 0.0f, 0.0f, 1.0f);
+            else set4(dst, 0.0f, 0.0f, 0.0f, 1.0f);
         } else {
             Src s;
-            attr_source(imm_input(loc), s, v, false); // arrays do not apply inside Begin/End
+            attr_source(imm_input(loc), s, dst, false); // arrays do not apply inside Begin/End
         }
-        st->imm.append(v, 4);
     }
     if (st->imm_mat_on) {
         float m[kPvmFloats];
-        mat_snapshot(ctx().mat, ctx().mat_back, m);
-        st->imm_mat.append(m, kPvmFloats);
+        mat_snapshot(g.mat, g.mat_back, m);
+        if (!st->imm_mat.append(m, kPvmFloats)) set_err(GL_OUT_OF_MEMORY);
     }
-    if (!st->imm_edge.push(ctx().edge_flag ? 1u : 0u) || st->imm.failed() || st->imm_mat.failed())
+    if (st->imm_edges_on && !st->imm_edge.push(g.edge_flag ? 1u : 0u))
         set_err(GL_OUT_OF_MEMORY);
 }
 
@@ -5362,14 +5377,19 @@ void imm_draw(const uint8_t* edges) {
         const uint32_t* p = udata + i * 4u;
         const uint32_t v0_0 = p[0], v0_1 = p[1], v0_2 = p[2], v0_3 = p[3];
         uint32_t diff = 0, set = jn.prog && attr_int(*jn.prog, jn.locs[i]) ? 8u : 0u; // integers stay whole
+        uint32_t or0 = 0, or1 = 0, or2 = 0, or3 = 0;
         for (uint32_t v = 0; v < n; ++v, p += vstep) {
             const uint32_t q0 = p[0], q1 = p[1], q2 = p[2], q3 = p[3];
             diff |= (q0 ^ v0_0) | (q1 ^ v0_1) | (q2 ^ v0_2) | (q3 ^ v0_3);
-            if (q0 != 0u) set |= 1u;
-            if (q1 != 0u) set |= 2u;
-            if (q2 != 0u) set |= 4u;
-            if (q3 != 0x3f800000u) set |= 8u;
+            or0 |= q0;
+            or1 |= q1;
+            or2 |= q2;
+            or3 |= (q3 ^ 0x3f800000u);
         }
+        if (or0) set |= 1u;
+        if (or1) set |= 2u;
+        if (or2) set |= 4u;
+        if (or3) set |= 8u;
         same[i] = !diff, comps[i] = set ? 32u - static_cast<uint32_t>(__builtin_clz(set)) : 0u;
         any |= !same[i];
     }
