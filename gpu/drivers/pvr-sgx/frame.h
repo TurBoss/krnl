@@ -34,6 +34,8 @@ constexpr uint32_t kUsseVtxCopyOff     = 0x2400u;
 constexpr uint32_t kUsseVtxCopySlot    = 0x20u;
 constexpr uint32_t kUsseVtxCopyMax     = 48u;
 constexpr uint32_t kUsseFragPoolOff    = 0x3000u;
+constexpr uint32_t kUsseFragPoolEnd    = 0x20000u;            // 116 KiB persistent fragment shader cache
+constexpr uint32_t kUsseVtxPoolOff     = 0x20000u;            // 128 KiB per-pass HW T&L vertex shader pool
 
 constexpr uint32_t kTaStreamDwords     = 14u;
 constexpr uint32_t kRasterStreamDwords = 52u;
@@ -67,6 +69,15 @@ struct FrameDrawDesc {
     uint32_t     frag_ntemps = 4u;
     const uint32_t* sa_consts = nullptr;
     uint32_t     sa_dwords = 0u;
+
+    // Optional SGX535 HW T&L vertex shader + MTE viewport
+    bool         hw_tcl = false;
+    uint32_t     vtx_in_floats = 11u;
+    uint32_t     vtx_usse_off = 0u;
+    uint32_t     vtx_usse_size = 0u;
+    uint32_t     vtx_ntemps = 8u;
+    float        vp_trans[3]{};
+    float        vp_scale[3]{};
 };
 
 struct FrameConfig {
@@ -92,10 +103,11 @@ struct FrameConfig {
     uint32_t sc_x = 0u, sc_y = 0u, sc_w = 0u, sc_h = 0u;
 
     // Dirty byte ranges for minimal CPU cache clean/invalidate (0 = fallback to full buffer)
-    uint32_t vtx_dirty_bytes = 0u;   // Bytes written starting at kVtxDataOff
-    uint32_t idx_dirty_bytes = 0u;   // Bytes written starting at kVtxIdxOff
-    uint32_t usse_dirty_bytes = 0u;  // Bytes written starting at kUsseFragPoolOff
-    bool     inval_target_cpu = true; // Invalidate target_buf_ for CPU readback (skip when presenting via 2D blit)
+    uint32_t vtx_dirty_bytes = 0u;      // Bytes written starting at kVtxDataOff
+    uint32_t idx_dirty_bytes = 0u;      // Bytes written starting at kVtxIdxOff
+    uint32_t usse_dirty_bytes = 0u;     // Bytes written starting at kUsseFragPoolOff
+    uint32_t vtx_usse_dirty_bytes = 0u; // Bytes written starting at kUsseVtxPoolOff
+    bool     inval_target_cpu = true;   // Invalidate target_buf_ for CPU readback (skip when presenting via 2D blit)
 };
 
 struct FrameStreams {
@@ -110,6 +122,10 @@ void frame_init_usse(uint32_t* usse_buf, uint32_t clear_argb);
 // Upload a compiled fragment shader into the USSE buffer at `cursor_off` (32-byte aligned).
 // Advances `cursor_off` and returns the shader's byte offset (0 on overflow).
 uint32_t frame_upload_frag(uint32_t* usse_buf, uint32_t& cursor_off,
+                           const uint64_t* insns, uint32_t ninsns, uint32_t& out_size);
+
+// Upload a compiled HW T&L vertex shader into the per-pass USSE vertex pool [kUsseVtxPoolOff..kUsseBytes).
+uint32_t frame_upload_vert(uint32_t* usse_buf, uint32_t& cursor_off,
                            const uint64_t* insns, uint32_t ninsns, uint32_t& out_size);
 
 // Build the complete SGX535 frame (heap, rastgeom, VDM draw records, register streams, USE regs)

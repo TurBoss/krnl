@@ -105,6 +105,8 @@ public:
     uint32_t    prof_ta_avg_us() const { return threed_frames_ ? static_cast<uint32_t>(prof_ta_us_ / threed_frames_) : 0u; }
     uint32_t    prof_ras_avg_us() const { return threed_frames_ ? static_cast<uint32_t>(prof_ras_us_ / threed_frames_) : 0u; }
     uint32_t    prof_max_ntemps() const { return prof_max_ntemps_; }
+    uint32_t    prof_max_vs_insns() const { return prof_max_vs_insns_; }
+    uint32_t    prof_max_vs_ntemps() const { return prof_max_vs_ntemps_; }
     uint32_t    prof_fast_draws() const { return prof_fast_draws_; }
     uint32_t    prof_slow_draws() const { return prof_slow_draws_; }
     uint32_t    prof_rmw_draws() const { return prof_rmw_draws_; }
@@ -160,6 +162,8 @@ private:
     uint64_t    prof_ta_us_ = 0;
     uint64_t    prof_ras_us_ = 0;
     uint32_t    prof_max_ntemps_ = 0;
+    uint32_t    prof_max_vs_insns_ = 0;
+    uint32_t    prof_max_vs_ntemps_ = 0;
     uint32_t    prof_fast_draws_ = 0;
     uint32_t    prof_slow_draws_ = 0;
     uint32_t    prof_rmw_draws_ = 0;

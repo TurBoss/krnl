@@ -391,8 +391,8 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
     const bool has_b = ((d.isp_ff.a & kIspBpres) != 0u) || force_isp_b;
     const bool has_c = (d.isp_ff.a & kIspCpres) != 0u;
     const bool has_2s = (d.isp_ff.a & kIsp2Sided) != 0u;
-    const bool has_mte = (d.raster_word != 0u) || force_mte;
-    const uint32_t mte_ctrl = d.raster_word | (1u << 16);
+    const bool has_mte = d.hw_tcl || (d.raster_word != 0u) || force_mte;
+    const uint32_t mte_ctrl = d.hw_tcl ? (d.raster_word & ~(1u << 16)) : (d.raster_word | (1u << 16));
 
     uint32_t mask = (1u << 0)  // ISP A
                   | (1u << 6)  // PDS state ptr (3 dwords)
@@ -429,15 +429,22 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
     sb[sn++] = pds_dms_word(0x30030002u, pix_regs, d.frag_ntemps, d.sa_dwords);
     sb[sn++] = pds_desc_word(kHeapBaseVa + pri_pds_off, pri_nd);
 
-    // Group 8: Viewport (centre + scale, unused on pre-transformed path but kept valid)
-    const float hw2 = static_cast<float>(cfg.width) * 0.5f;
-    const float hh2 = static_cast<float>(cfg.height) * 0.5f;
-    sb[sn++] = f32_bits(hw2);
-    sb[sn++] = f32_bits(hw2);
-    sb[sn++] = f32_bits(hh2);
-    sb[sn++] = f32_bits(-hh2);
-    sb[sn++] = f32_bits(0.5f);
-    sb[sn++] = f32_bits(0.5f);
+    // Group 8: Viewport (centre + scale for HW T&L, identity for pre-transformed path)
+    if (d.hw_tcl) {
+        sb[sn++] = f32_bits(d.vp_trans[0]);
+        sb[sn++] = f32_bits(d.vp_scale[0]);
+        sb[sn++] = f32_bits(d.vp_trans[1]);
+        sb[sn++] = f32_bits(d.vp_scale[1]);
+        sb[sn++] = f32_bits(d.vp_trans[2]);
+        sb[sn++] = f32_bits(d.vp_scale[2]);
+    } else {
+        sb[sn++] = f32_bits(0.0f);
+        sb[sn++] = f32_bits(1.0f);
+        sb[sn++] = f32_bits(0.0f);
+        sb[sn++] = f32_bits(1.0f);
+        sb[sn++] = f32_bits(0.0f);
+        sb[sn++] = f32_bits(1.0f);
+    }
 
     // Group 9: Wrap
     sb[sn++] = 0u;
@@ -481,23 +488,33 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
     copy_u32(spds + 12u, kPdsProgConst, sizeof(kPdsProgConst) / 4u);
 
     // 4. Vertex-fetch PDS program at `vtx_pds_off`
-    const uint32_t vtx_dma = dma_ctl(vtx_rec_floats, 0u);
+    const uint32_t vtx_in_rec = d.hw_tcl ? record_floats(d.vtx_in_floats) : vtx_rec_floats;
+    if (!vtx_in_rec || (d.hw_tcl && vtx_in_rec > 32u)) return false;
+    const uint32_t vtx_dma = dma_ctl(vtx_in_rec, 0u);
     if (!vtx_dma) return false;
-    const uint32_t vtx_copy_off  = kUsseVtxCopyOff + (vtx_rec_floats - 1u) * kUsseVtxCopySlot;
-    const uint32_t vtx_copy_size = ((vtx_rec_floats + 15u) / 16u + 1u) * 8u;
 
     uint32_t* vpds = heap_buf + (vtx_pds_off / 4u);
     vpds[0]  = kVtxBaseVa + d.vtx_byte_off;
     vpds[1]  = vtx_dma;
-    vpds[4]  = encode_doutu(use, vtx_copy_off, vtx_copy_size, kUseDmVertex, 0x00200000u);
-    vpds[8]  = vtx_rec_floats * 4u; // Vertex stride in bytes
+    if (d.hw_tcl) {
+        if (!d.vtx_usse_off || !d.vtx_usse_size || d.vtx_ntemps > 0x1FFu) return false;
+        vpds[4] = encode_doutu(use, d.vtx_usse_off, d.vtx_usse_size, kUseDmVertex, 0x00200000u);
+        vpds[5] = (d.vtx_ntemps & 0x1Fu) << 27;
+        vpds[9] = (d.vtx_ntemps >> 5) & 0xFu;
+    } else {
+        const uint32_t vtx_copy_off  = kUsseVtxCopyOff + (vtx_rec_floats - 1u) * kUsseVtxCopySlot;
+        const uint32_t vtx_copy_size = ((vtx_rec_floats + 15u) / 16u + 1u) * 8u;
+        vpds[4] = encode_doutu(use, vtx_copy_off, vtx_copy_size, kUseDmVertex, 0x00200000u);
+    }
+    vpds[8]  = vtx_in_rec * 4u; // Input vertex stride in bytes
     copy_u32(vpds + 12u, kPdsProgVtx, sizeof(kPdsProgVtx) / 4u);
 
     // 5. Emit 7-dword VDM draw record
-    const uint32_t state_regs = (state_carried + 3u) / 4u;
-    const uint32_t vtx_granules = (vtx_rec_floats + 3u) / 4u;
-    const uint32_t draw_kind = 0x3u | (vtx_granules << 8) | (vtx_granules << 25);
-    const uint32_t idx_word4 = flat_corner ? (((flat_corner - 1u) & 3u) << 25) : 0u;
+    const uint32_t state_regs   = (state_carried + 3u) / 4u;
+    const uint32_t in_granules  = (vtx_in_rec + 3u) / 4u;
+    const uint32_t out_granules = (vtx_rec_floats + 3u) / 4u;
+    const uint32_t draw_kind    = 0x3u | (in_granules << 8) | (out_granules << 25);
+    const uint32_t idx_word4    = flat_corner ? (((flat_corner - 1u) & 3u) << 25) : 0u;
 
     vdm_rec[0] = 0x40000000u | (((kHeapBaseVa + state_pds_off) >> 4) & 0x0FFFFFFFu);
     vdm_rec[1] = 0x0C02A200u | (state_regs & 0xFFu);
@@ -554,7 +571,23 @@ uint32_t frame_upload_frag(uint32_t* usse_buf, uint32_t& cursor_off,
     if (!usse_buf || !insns || ninsns == 0u || !usse_program_has_end(insns, ninsns)) return 0u;
     const uint32_t bytes = ninsns * 8u;
     const uint32_t aligned = (cursor_off + 31u) & ~31u;
-    if (aligned + bytes > kUsseBytes) return 0u;
+    if (aligned + bytes > kUsseFragPoolEnd) return 0u;
+    uint32_t* dst = usse_buf + (aligned / 4u);
+    for (uint32_t i = 0; i < ninsns; ++i) {
+        dst[i * 2u]      = static_cast<uint32_t>(insns[i]);
+        dst[i * 2u + 1u] = static_cast<uint32_t>(insns[i] >> 32);
+    }
+    out_size = bytes;
+    cursor_off = aligned + ((bytes + 31u) & ~31u);
+    return aligned;
+}
+
+uint32_t frame_upload_vert(uint32_t* usse_buf, uint32_t& cursor_off,
+                           const uint64_t* insns, uint32_t ninsns, uint32_t& out_size) {
+    if (!usse_buf || !insns || ninsns == 0u || !usse_program_has_end(insns, ninsns)) return 0u;
+    const uint32_t bytes = ninsns * 8u;
+    const uint32_t aligned = (cursor_off + 31u) & ~31u;
+    if (aligned < kUsseVtxPoolOff || aligned + bytes > kUsseBytes) return 0u;
     uint32_t* dst = usse_buf + (aligned / 4u);
     for (uint32_t i = 0; i < ninsns; ++i) {
         dst[i * 2u]      = static_cast<uint32_t>(insns[i]);
@@ -612,7 +645,7 @@ bool frame_build(const FrameConfig& cfg,
         if (!build_draw_slot(heap_buf, slot_off, cfg, draws[i], dirty_mte, any_isp_b, use_regs, vtx_buf + (2u + i) * 7u)) {
             return false;
         }
-        dirty_mte = (draws[i].raster_word != 0u);
+        dirty_mte = draws[i].hw_tcl || (draws[i].raster_word != 0u);
     }
 
     // 4. VDM terminator record (points to heap+0x180 terminate state block)

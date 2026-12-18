@@ -484,6 +484,20 @@ void psb_hw_status(FbDev* self, gpu::Vec<char>& out) {
             append_u32(out, d->sgx.prof_rb_w());
             append_str(out, "x");
             append_u32(out, d->sgx.prof_rb_h());
+            append_str(out, " tcl=");
+            append_u32(out, d->sgx_pipe.prof_tcl_hw());
+            append_str(out, "/");
+            append_u32(out, d->sgx_pipe.prof_tcl_sw());
+            if (d->sgx.prof_max_vs_insns()) {
+                append_str(out, " vs=");
+                append_u32(out, d->sgx.prof_max_vs_insns());
+                append_str(out, "/");
+                append_u32(out, d->sgx.prof_max_vs_ntemps());
+            }
+            if (d->sgx_pipe.prof_tcl_bail()) {
+                append_str(out, " tb=");
+                append_hex32(out, d->sgx_pipe.prof_tcl_bail());
+            }
             append_str(out, " fvs=");
             append_u32(out, d->sgx_pipe.prof_fvs_hits());
             append_str(out, "/");

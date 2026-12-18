@@ -43,6 +43,9 @@ public:
     uint32_t prof_slow_bail() const { return prof_slow_bail_; }
     uint32_t prof_fvs_hits() const { return prof_fvs_hits_; }
     uint32_t prof_fvs_misses() const { return prof_fvs_misses_; }
+    uint32_t prof_tcl_hw() const { return prof_tcl_hw_; }
+    uint32_t prof_tcl_sw() const { return prof_tcl_sw_; }
+    uint32_t prof_tcl_bail() const { return prof_tcl_bail_; }
 
 private:
     bool complete_pending_3d(bool wait_2d, uint32_t who = 0u);
@@ -53,6 +56,8 @@ private:
     bool copy_host_to_depth(const gpu::pipe::Surface& zs);
     void reset_pass_buffers();
     bool upload_texture(fb::FbDev* display, const gpu::pipe::TexBinding& binding, DrawTexUnit& out_unit);
+    bool try_append_hwtcl_draw(const gpu::pipe::State& st, const gpu::pipe::Draw& draw,
+                               const CompiledFrag& cf, FrameDrawDesc& out_dd, uint32_t& out_idx_count);
     bool append_clipped_geom(const gpu::pipe::State& st, const gpu::pipe::Draw& draw,
                              const CompiledFrag& cf, uint32_t& out_vtx_off, uint32_t& out_idx_off,
                              uint32_t& out_idx_count, uint32_t& out_vtx_floats, bool& out_cpu_flat);
@@ -112,6 +117,7 @@ private:
     uint32_t            vtx_cursor_ = kVtxDataOff;
     uint32_t            idx_cursor_ = kVtxIdxOff;
     uint32_t            usse_cursor_ = kUsseFragPoolOff;
+    uint32_t            vtx_usse_cursor_ = kUsseVtxPoolOff;
     uint32_t            tex_cursor_ = 4096u; // 0..4095 reserved for dummy white texture
 
     // Per-draw constant buffer copies (up to kMaxFrameDraws * 32 dwords)
@@ -162,6 +168,19 @@ private:
     FastVsDesc          fast_vs_cache_[kFastVsCacheSize]{};
     uint32_t            fast_vs_count_ = 0u;
 
+    // Persistent USSE HW T&L vertex shader cache (keyed by VS IR + FS varying layout)
+    struct VertCacheEntry {
+        const gpu::shader::Module* vs_ir = nullptr;
+        uint32_t     ir_code_size = 0u;
+        uint32_t     ir_sig = 0u;
+        uint32_t     fs_layout_sig = 0u;
+        bool         valid = false;
+        CompiledVert cv{};
+    };
+    static constexpr uint32_t kVertCacheSize = 16u;
+    VertCacheEntry      vs_cache_[kVertCacheSize]{};
+    uint32_t            vs_cache_count_ = 0u;
+
     // Persistent cross-frame texture cache in Device::tex_buf() (invalidated via discard())
     struct TexCacheEntry {
         uintptr_t      mem_start = 0u;
@@ -202,6 +221,9 @@ private:
     uint32_t            prof_slow_bail_ = 0u;
     uint32_t            prof_fvs_hits_ = 0u;
     uint32_t            prof_fvs_misses_ = 0u;
+    uint32_t            prof_tcl_hw_ = 0u;
+    uint32_t            prof_tcl_sw_ = 0u;
+    uint32_t            prof_tcl_bail_ = 0u;
 };
 
 } // namespace pvr::sgx

@@ -373,6 +373,9 @@ bool Device::submit_3d_async(const FrameConfig& cfg, const FrameDrawDesc* draws,
     if (cfg.usse_dirty_bytes > 0u) {
         clean_buf(usse_buf_, kUsseFragPoolOff, cfg.usse_dirty_bytes);
     }
+    if (cfg.vtx_usse_dirty_bytes > 0u) {
+        clean_buf(usse_buf_, kUsseVtxPoolOff, cfg.vtx_usse_dirty_bytes);
+    }
     // VDM draw records (2 setup + ndraws + terminator)
     clean_buf(vtx_buf_, 0u, (2u + ndraws) * 28u + 16u);
     if (cfg.vtx_dirty_bytes > 0u) {
@@ -424,6 +427,11 @@ bool Device::submit_3d_async(const FrameConfig& cfg, const FrameDrawDesc* draws,
         if (draws[i].frag_ntemps <= 8u) ++prof_fast_draws_;
         else ++prof_slow_draws_;
         if (draws[i].blend_rmw) ++prof_rmw_draws_;
+        if (draws[i].hw_tcl) {
+            const uint32_t vi = draws[i].vtx_usse_size / 8u;
+            if (vi > prof_max_vs_insns_) prof_max_vs_insns_ = vi;
+            if (draws[i].vtx_ntemps > prof_max_vs_ntemps_) prof_max_vs_ntemps_ = draws[i].vtx_ntemps;
+        }
     }
 
     // 7. Fire TA pass and handle DPM out-of-memory partial-render cycles if needed.

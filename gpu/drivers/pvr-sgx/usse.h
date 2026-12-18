@@ -190,4 +190,52 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                          bool dst_rgba, CompiledFrag& out,
                          uint32_t* fail_reason = nullptr);
 
+// Compiled SGX535 hardware vertex shader (HW T&L, uniforms materialized via LIMM).
+constexpr uint32_t kMaxVertInsns  = 1024u;
+constexpr uint32_t kMaxVertLimms  = 512u;
+constexpr uint32_t kMaxVertInputs = 8u;
+
+struct LimRef {
+    uint16_t insn     = 0u; // Instruction index in CompiledVert::code[]
+    uint16_t cb_dword = 0u; // Dword index inside constant buffer (vec4_index * 4 + comp)
+    uint8_t  cb_buf   = 0u; // Constant buffer slot
+};
+
+struct CompiledVert {
+    uint64_t code[kMaxVertInsns]{};
+    uint32_t ninsns = 0u;
+    uint32_t ntemps = 8u;
+
+    LimRef   limms[kMaxVertLimms]{};
+    uint32_t nlimms = 0u;
+
+    uint32_t ninputs = 0u;
+    uint8_t  in_idx[kMaxVertInputs]{};    // Index into vs.inputs[]
+    uint8_t  in_pa_off[kMaxVertInputs]{}; // Starting PA register in [0..vtx_in_floats-1]
+    uint8_t  in_ncomp[kMaxVertInputs]{};  // Component count (1..4)
+    uint32_t vtx_in_floats  = 0u;         // Padded input width (record_floats() <= 32)
+    uint32_t vtx_out_floats = 11u;        // Emitted MTE output width
+};
+
+// Compile a krnl gpu::shader::Module vertex shader to SGX535 USSE machine code for HW T&L.
+// Emits homogeneous clip-space position o[0..3], base color o[4..7], and texcoords o[8..].
+bool compile_vertex_ir(const gpu::shader::Module& vs,
+                       const gpu::shader::Module& fs,
+                       const CompiledFrag& cf,
+                       CompiledVert& out,
+                       uint32_t* fail_reason = nullptr);
+
+// Ultra-compact ~38-instruction, 8-temp USSE vertex shader for MVP * pos + passthrough color/texcoords.
+bool build_vert_mvp(uint16_t mvp_cb, uint16_t mvp_vec4,
+                    uint8_t pos_in_idx, bool has_col, uint8_t col_in_idx, bool col_sat,
+                    uint32_t ntex, const uint8_t* tex_in_idx,
+                    bool color_unpacked_f32, CompiledVert& out);
+
+// Patch LIMM uniform immediates in a per-draw USSE vertex shader copy at `usse_buf + byte_off/4`.
+void patch_vertex_uniforms(uint32_t* usse_buf, uint32_t byte_off,
+                           const CompiledVert& cv,
+                           const uint32_t* const* cbuf_ptrs,
+                           const uint32_t* cbuf_dwords,
+                           uint32_t ncbufs);
+
 } // namespace pvr::sgx
