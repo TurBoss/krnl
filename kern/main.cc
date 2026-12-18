@@ -7172,6 +7172,26 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                 const bool is_pata = (d.cls == abi::kPciClassStorage && d.sub == 0x01u);
                 const bool is_uhci = (d.cls == abi::kPciClassSerial && d.sub == 0x03u && d.prog_if == 0x00u);
                 if (g_hal->pci_read32 && g_hal->pci_write32) {
+                    // Wake PCI device from D1/D2/D3hot to D0 via Power Management capability (ID 0x01).
+                    const uint32_t sts = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) >> 16;
+                    if ((sts & 0x10u) != 0u) {
+                        uint8_t cp = static_cast<uint8_t>(g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCapPtr) & 0xFCu);
+                        for (uint32_t step = 0; step < 32u && cp >= 0x40u; ++step) {
+                            const uint32_t cap = g_hal->pci_read32(d.bus, d.slot, d.func, cp);
+                            if (cap == 0xFFFFFFFFu) break;
+                            if ((cap & 0xFFu) == 0x01u) {
+                                const uint32_t pmcsr = g_hal->pci_read32(d.bus, d.slot, d.func, static_cast<uint8_t>(cp + 4u));
+                                if ((pmcsr & 0x03u) != 0u) {
+                                    g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(cp + 4u),
+                                                       (pmcsr & ~0x03u) | 0x8000u);
+                                }
+                                break;
+                            }
+                            const uint8_t next = static_cast<uint8_t>((cap >> 8) & 0xFCu);
+                            if (next == 0u || next == cp) break;
+                            cp = next;
+                        }
+                    }
                     const uint32_t cs = g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand);
                     const uint32_t next = pci_command_for_driver(d, cs & 0xFFFFu) | (is_pata ? abi::kPciCmdIoSpace : 0u);
                     const uint32_t next_cs = d.msi_enabled ? next | (1u << 10) : next & ~(1u << 10);
