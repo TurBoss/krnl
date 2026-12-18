@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/klog.h"
+#include "common/read_all.h"
 #include "drivers/blk_drv.h"
 #include "usr/usr.h"
 
@@ -66,6 +67,7 @@ struct NvmeDev {
     uint32_t  dstrd_bytes = 4;
     uint32_t  ready_ms = 500; // the controller's own limit for becoming ready or stopping
     uint32_t  lba_shift = 9;  // log2(sector_size): 9 = 512 B, 12 = 4096 B
+    uint32_t  io_timeouts = 0;
     bool      running = false;
     NvmeQueue admin, io;
     DmaMem    mem;
@@ -210,6 +212,15 @@ bool nvme_start(NvmeDev* d, abi::IoRing& ring) {
     nv_w32(d->mmio, kRegCc, (4u << 20) | (6u << 16) | kCcEnable); // entries of 16 and 64 bytes
     if (!nvme_wait_ready(d, ring, true)) return false;
 
+    // Request 1 I/O SQ + 1 I/O CQ (0-based counts) before creating queues;
+    // many NVMe controllers require Set Features FID 0x07 prior to I/O queue creation.
+    NvmeSqe feat{};
+    feat.cdw0  = 0x09u; // Set Features
+    feat.cdw10 = 0x07u; // Number of Queues
+    feat.cdw11 = 0u;
+    (void)nvme_post(d->admin, feat);
+    (void)nvme_execute(d, ring, d->admin, kIoTimeoutMs);
+
     NvmeSqe cq{};
     cq.cdw0  = 0x05u; // create completion queue 1, contiguous and with interrupts
     cq.prp1  = d->io.cq_pa;
@@ -232,8 +243,17 @@ bool nvme_start(NvmeDev* d, abi::IoRing& ring) {
 
 // Runs the posted reads and writes. After the time limit only a reset makes sure that the device leaves the buffers alone.
 bool nvme_execute_io(NvmeDev* d, abi::IoRing& ring) {
-    if (nvme_execute(d, ring, d->io, kIoTimeoutMs)) return true;
+    if (nvme_execute(d, ring, d->io, kIoTimeoutMs)) {
+        d->io_timeouts = 0;
+        return true;
+    }
     if (d->io.pending == 0) return false;
+    ++d->io_timeouts;
+    if (d->io_timeouts >= 2u) {
+        usr::KlogLine(ring).s("nvme: repeated timeouts, taking controller offline");
+        (void)nvme_stop(d, ring);
+        return false;
+    }
     usr::KlogLine(ring).s("nvme: no answer to ").u(d->io.pending).s(" commands, resetting the controller");
     if (!nvme_start(d, ring)) usr::KlogLine(ring).s("nvme: the controller does not come back, the disk is off");
     return false;
@@ -360,10 +380,26 @@ bool nvme_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
     return true;
 }
 
+bool cmdline_has_token(abi::IoRing& ring, const char* tok) {
+    usr::Vec<char> line;
+    if (!usr::read_all(ring, "/proc/cmdline", line)) return false;
+    size_t tlen = 0;
+    while (tok[tlen]) ++tlen;
+    const char* s = line.data();
+    for (size_t i = 0; s[i]; ++i) {
+        if (i != 0 && s[i - 1] != ' ' && s[i - 1] != '\t') continue;
+        size_t j = 0;
+        while (j < tlen && s[i + j] == tok[j]) ++j;
+        if (j == tlen && (!s[i + j] || s[i + j] == ' ' || s[i + j] == '\t' || s[i + j] == '\n')) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!pinfo.present || abi::pci_bar_va(pinfo, 0) == 0) return nullptr; // BAR0 = controller registers
+    if (cmdline_has_token(ring, "nonvme")) return nullptr;
     const uint64_t cap = nv_r64(abi::pci_bar_va(pinfo, 0), kRegCap);
     if (cap == ~0ULL) return nullptr;
     usr::init_heap(&ring);
