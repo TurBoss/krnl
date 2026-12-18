@@ -65,6 +65,7 @@ struct NvmeDev {
     uint32_t  bdf = 0;
     uint32_t  dstrd_bytes = 4;
     uint32_t  ready_ms = 500; // the controller's own limit for becoming ready or stopping
+    uint32_t  lba_shift = 9;  // log2(sector_size): 9 = 512 B, 12 = 4096 B
     bool      running = false;
     NvmeQueue admin, io;
     DmaMem    mem;
@@ -254,7 +255,7 @@ void nvme_post_io(NvmeDev* d, bool is_write, uint64_t sector, const uint64_t* pa
     }
     sqe.cdw10 = static_cast<uint32_t>(sector);
     sqe.cdw11 = static_cast<uint32_t>(sector >> 32);
-    sqe.cdw12 = (bytes >> 9) - 1u;
+    sqe.cdw12 = (bytes >> d->lba_shift) - 1u;
     (void)nvme_post(d->io, sqe);
 }
 
@@ -292,17 +293,18 @@ bool nvme_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t 
         if (!pages) return false;
         total += segs[i].byte_len;
     }
-    if ((total & 511u) != 0) return false;
+    if (total == 0 || (total & (d->base.sector_size - 1u)) != 0) return false;
     nvme_post_io(d, is_write, sector, pa, pages, total);
     return nvme_execute_io(d, ring);
 }
 
 bool nvme_io_direct_batch(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) {
     auto* d = reinterpret_cast<NvmeDev*>(self);
+    const uint32_t ss_mask = d->base.sector_size - 1u;
     uint64_t pa[kMaxPages];
     for (size_t i = 0; i < count; ++i) {
         const DirectReq& r = reqs[i];
-        if (r.phys_buf == 0 || r.byte_len == 0 || r.byte_len > kMaxDmaBytes || (r.byte_len & 511u) != 0) return false;
+        if (r.phys_buf == 0 || r.byte_len == 0 || r.byte_len > kMaxDmaBytes || (r.byte_len & ss_mask) != 0) return false;
         if (!nvme_add_pages(pa, 0, r.phys_buf, r.byte_len)) return false;
     }
     for (size_t at = 0; at < count;) {
@@ -332,7 +334,7 @@ bool nvme_read_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* ou
     size_t done = 0;
     while (done < len) {
         const size_t chunk = (len - done > 4096u) ? 4096u : (len - done);
-        if (!nvme_io_one(d, ring, false, sector + (done >> 9), d->data_pa, static_cast<uint32_t>(chunk))) {
+        if (!nvme_io_one(d, ring, false, sector + (done >> d->lba_shift), d->data_pa, static_cast<uint32_t>(chunk))) {
             return false;
         }
         const auto* src = reinterpret_cast<const volatile uint8_t*>(d->data_va);
@@ -350,7 +352,7 @@ bool nvme_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
         const size_t chunk = (len - done > 4096u) ? 4096u : (len - done);
         auto* dst = reinterpret_cast<volatile uint8_t*>(d->data_va);
         for (size_t i = 0; i < chunk; ++i) dst[i] = static_cast<uint8_t>(in_buf[done + i]);
-        if (!nvme_io_one(d, ring, true, sector + (done >> 9), d->data_pa, static_cast<uint32_t>(chunk))) {
+        if (!nvme_io_one(d, ring, true, sector + (done >> d->lba_shift), d->data_pa, static_cast<uint32_t>(chunk))) {
             return false;
         }
         done += chunk;
@@ -384,8 +386,27 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return nullptr;
     }
 
+    // Query Identify Namespace (CNS=0, NSID=1) to discover native LBA size (512 B or 4096 B).
+    NvmeSqe id{};
+    id.cdw0  = 0x06u; // Admin Identify
+    id.nsid  = 1u;
+    id.prp1  = d.data_pa;
+    id.cdw10 = 0x00u; // CNS = Identify Namespace
+    (void)nvme_post(d.admin, id);
+    if (nvme_execute(&d, ring, d.admin, kIoTimeoutMs)) {
+        const auto* ns = reinterpret_cast<const volatile uint8_t*>(d.data_va);
+        const uint8_t flbas = ns[26] & 0x0Fu;
+        const uint32_t lbaf = abi::le32_to_cpu(*reinterpret_cast<const volatile uint32_t*>(d.data_va + 128u + flbas * 4u));
+        const uint32_t lbads = (lbaf >> 16) & 0xFFu;
+        if (lbads == 9u || lbads == 11u || lbads == 12u) {
+            d.lba_shift = lbads;
+            d.base.sector_size = 1u << lbads;
+        }
+    }
+
     d.base.name = "nvme-pci";
     d.base.max_dma_bytes = kMaxDmaBytes;
+    d.base.max_copy_bytes = 4096u;
     d.base.irq.claim(ring, pinfo.irq);
     d.base.read_sector = nvme_read_sector;
     d.base.write_sector = nvme_write_sector;
