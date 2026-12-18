@@ -7078,6 +7078,11 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             const PciDevice& d = g_pci_devs[i];
             if (d.bus == bus && d.slot == slot && d.func == func) {
+                const bool hwmon_bridge = (sqe.op_flags == 4 && d.cls == abi::kPciClassBridge && d.sub == 0x00u &&
+                                           (t->caps & abi::kCapHwmon) != 0);
+                if (d.owner_pid != 0 && d.owner_pid != t->pid && (t->caps & abi::kCapSuper) == 0 && !hwmon_bridge) {
+                    return abi::kErrPerm;
+                }
                 const bool allowed =
                     ((t->caps & abi::kCapSuper) != 0) ||
                     (d.owner_pid != 0 && d.owner_pid == t->pid) ||
@@ -7090,8 +7095,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                      (t->caps & kCapConsole) != 0) ||
                     (d.vendor == abi::kPciVendVirtio && (d.device == 0x1009u || d.device == 0x1049u) &&
                      (t->caps & kCapBlk) != 0) ||
-                    (sqe.op_flags == 4 && d.cls == abi::kPciClassBridge && d.sub == 0x00u &&
-                     (t->caps & abi::kCapHwmon) != 0);
+                    hwmon_bridge;
                 if (!allowed) {
                     return abi::kErrPerm;
                 }
