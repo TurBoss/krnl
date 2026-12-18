@@ -29,11 +29,10 @@ struct TcpDir {
 };
 
 enum class File : uint8_t {
-    kRoot, kTcpDir, kUdpDir, kConvDir, kIfDir, kWifiDir, // directories
+    kRoot, kTcpDir, kUdpDir, kConvDir, kIfDir, // directories
     kMac, kArp, kIp, kIp6, kDhcp, kRoute, kCtl, kStats, kInterfaces,
     kPing, kPing6, kDns, kNtp, kTftp, // in the order of QueryKind
     kIfAddr, kIfCtl, kIfStatus, kIfScan,
-    kWifiStatus, kWifiScan, kWifiCtl,
 };
 
 struct Entry {
@@ -46,7 +45,6 @@ constexpr Entry kRootFiles[] = {
     {"route", File::kRoute}, {"stats", File::kStats}, {"tftp", File::kTftp},
 };
 constexpr Entry kIfFiles[] = {{"addr", File::kIfAddr}, {"ctl", File::kIfCtl}, {"status", File::kIfStatus}, {"scan", File::kIfScan}};
-constexpr Entry kWifiFiles[] = {{"ctl", File::kWifiCtl}, {"scan", File::kWifiScan}, {"status", File::kWifiStatus}};
 
 struct Session { // an open text file or directory
     File file = File::kRoot;
@@ -534,11 +532,6 @@ void ip6_text(const Iface* i, Text& t) {
     t.str(" tx6=").num(i ? i->tx6 : 0).str(" rx6=").num(i ? i->rx6 : 0).str(" ndp=").num(i ? i->ndp : 0).str("\n");
 }
 
-Iface* iface_wifi() {
-    for (Iface* i : g_ifaces) if (i->kind == IfKind::kWifi && i->nic && i->nic->wifi) return i;
-    return nullptr;
-}
-
 void signed_num(Text& t, int32_t v) {
     if (v < 0) t.str("-").num(static_cast<uint32_t>(-v));
     else t.num(static_cast<uint32_t>(v));
@@ -599,12 +592,10 @@ void listing(const Session* s, Text& t) {
     if (s->file == File::kRoot) {
         for (const Entry& e : kRootFiles) t.str(e.name).str(" ");
         for (const Iface* i : g_ifaces) t.str(i->name).str("/ ");
-        t.str("tcp/ udp/ wifi/");
+        t.str("tcp/ udp/");
     } else if (s->file == File::kIfDir) {
         const Iface* i = iface_named(s->name, usr::cstr_len(s->name));
         t.str(i && i->kind == IfKind::kWifi ? "addr ctl scan status" : "addr ctl status");
-    } else if (s->file == File::kWifiDir) {
-        t.str("ctl scan status");
     } else if (s->file == File::kConvDir) {
         t.str(s->tcp ? "ctl data listen local remote" : "ctl data local remote");
     } else {
@@ -676,17 +667,11 @@ int32_t fill(Request& r, Session* s) {
     case File::kIfStatus:
         if (!i) return abi::kErrNoEnt;
         status_text(i, t);
+        if (i->kind == IfKind::kWifi && i->nic && i->nic->wifi) wifi_status_text(i, t);
         break;
     case File::kIfScan:
         if (!i) return abi::kErrNoEnt;
         scan_text(i, t);
-        break;
-    case File::kWifiStatus:
-    case File::kWifiCtl:
-        wifi_status_text(iface_wifi(), t);
-        break;
-    case File::kWifiScan:
-        scan_text(iface_wifi(), t);
         break;
     default:
         listing(s, t);
@@ -942,14 +927,12 @@ int32_t session_write(Request& r, Session* s) {
         return status ? status : r.taken;
     }
     const bool global = s->file == File::kCtl;
-    const bool wifictl = s->file == File::kWifiCtl;
-    if (!global && !wifictl && s->file != File::kIfCtl) return abi::kErrPerm;
+    if (!global && s->file != File::kIfCtl) return abi::kErrPerm;
     const char* cmd = source(m, &n);
     if (!cmd) return abi::kErrInval;
     Words w(cmd, n);
     const int32_t e = global ? net_command(w)
-                             : (wifictl ? wifi_command(iface_wifi(), w)
-                                        : iface_command(iface_named(s->name, usr::cstr_len(s->name)), w));
+                             : iface_command(iface_named(s->name, usr::cstr_len(s->name)), w);
     s->filled = false;
     s->text.v.clear();
     return e < 0 ? e : static_cast<int32_t>(n);
@@ -1036,12 +1019,6 @@ bool lookup(const char* p, size_t n, Name* out) {
         for (const auto& l : kLeaves) if (word_is(rest + k + 1, rn - k - 1, l.name)) out->leaf = l.leaf;
         return out->leaf && (tcp || out->leaf != kListen);
     }
-    if (word_is(p, e, "wifi")) {
-        out->file = File::kWifiDir;
-        if (!rn) return true;
-        for (const Entry& f : kWifiFiles) if (word_is(rest, rn, f.name)) return out->file = f.file, true;
-        return false;
-    }
     if (!rn)
         for (const Entry& f : kRootFiles) if (word_is(p, n, f.name)) return out->file = f.file, true;
     if (!(out->ifc = iface_named(p, e)) || !word_is(p, e, out->ifc->name)) return false;
@@ -1069,7 +1046,7 @@ int32_t open_file(const abi::IpcMsg& m) {
     Name f;
     if (!path.ok() || !lookup(path.data(), path.len(), &f)) return abi::kErrNoEnt;
     if (f.text) {
-        const bool admin = f.file == File::kCtl || f.file == File::kIfCtl || f.file == File::kWifiCtl;
+        const bool admin = f.file == File::kCtl || f.file == File::kIfCtl;
         if (admin && (m.file_offset & abi::kOpenWrite) && m.client_uid) return abi::kErrPerm;
         Session* s = make<Session>();
         const int32_t id = s ? take_slot(g_sessions, s) : -1;
@@ -1096,7 +1073,7 @@ int32_t stat_file(const abi::IpcMsg& m) {
     const usr::IpcPathView path(g_ring, m);
     Name f;
     if (!path.ok() || !lookup(path.data(), path.len(), &f)) return abi::kErrNoEnt;
-    return (f.text && f.file <= File::kWifiDir ? 2 : 4) << 28;
+    return (f.text && f.file <= File::kIfDir ? 2 : 4) << 28;
 }
 
 int32_t handle(Request& r) {
