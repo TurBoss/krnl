@@ -270,7 +270,6 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     if (samples == 1 && !(st.ms.mask & 1)) return "sample mask";
     if (st.ds.stencil && samples == 1) return "stencil";
     if (st.stencil.valid()) return "separate stencil";
-    if (st.ib.restart && draw.indexed && st.ib.index_bytes == 1) return "8-bit restart";
     // Targets: linear 256-byte aligned (1x) or native 64 KiB tiled (2x/4x/8x) in VRAM.
     pl.width = pl.height = UINT32_MAX;
     for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
@@ -315,10 +314,7 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
         if (!pl.ntargets) pl.width = z.width, pl.height = z.height;
         if (z.width != pl.width || z.height != pl.height) return "depth size";
     }
-    if (!pl.ntargets && !pl.depth) {
-        if (rs & abi::kPipeRsDiscard) pl.width = pl.height = 1;
-        else return "no targets";
-    }
+    if (!pl.ntargets && !pl.depth) pl.width = pl.height = (rs & abi::kPipeRsDiscard) ? 1u : 16384u;
     if (pl.width > 16384 || pl.height > 16384 || !pl.width || !pl.height) return "target size";
     // Viewport within the signed rasterizer range.
     const auto& vp = st.vp;
@@ -527,7 +523,7 @@ bool indices(Frame& f, const P::State& st, const P::Draw& draw, DrawState& s, in
     }
     // Rewrite: apply a negative base vertex, widen 8-bit indices.
     const auto* src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(host_address(f.d, ib.mem.vram))) + first;
-    const uint32_t restart = ib.restart_index & (n == 1 ? 0xffu : n == 2 ? 0xffffu : ~0u);
+    const uint32_t restart = ib.restart_index;
     s.index_bytes = 4;
     s.restart_index = ~0u;
     auto* dst = f.alloc(uint64_t{draw.count} * 4, s.index_mc);

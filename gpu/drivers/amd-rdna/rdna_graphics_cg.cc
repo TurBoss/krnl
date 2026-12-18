@@ -106,6 +106,7 @@ struct PixelIo final : FragmentIo {
             if (ins.op == S::Op::kInterpC) (np ? lcen : pc) = true;
             else if (np) lc = true;
         }
+        if (cov && out.per_sample && key.samples > 1) anc = true;
         // VGPR order: PERSP_SAMPLE(0), PERSP_CENTER(1), PERSP_CENTROID(2),
         // LINEAR_SAMPLE(4), LINEAR_CENTER(5), LINEAR_CENTROID(6),
         // POS_{X,Y,Z,W}(8..11), FRONT_FACE(12), ANCILLARY(13), SAMPLE_COVERAGE(14).
@@ -180,7 +181,15 @@ struct PixelIo final : FragmentIo {
                 continue;
             }
             case S::Sem::kSampleMask:
-                enc.copy(dst, coverage);
+                if (out.per_sample && key.samples > 1) {
+                    enc.v2_imm(isa::UShr, scratch, 8, ancillary);
+                    enc.v2_imm(isa::And, scratch, 15, scratch);
+                    enc.imm(dst, 1);
+                    enc.v2(isa::Shl, scratch, isa::v(scratch), dst);
+                    enc.v2(isa::And, dst, isa::v(coverage), scratch);
+                } else {
+                    enc.copy(dst, coverage);
+                }
                 for (uint32_t c = 1; c < 4; ++c) enc.imm(dst + c, 0);
                 continue;
             case S::Sem::kLayer:
