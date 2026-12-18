@@ -24,6 +24,7 @@ struct Device {
     uint8_t ec_base = 0, id = 0;
     bool manager = false, shared = false; // smart: presence comes from a manager, which also selects one of several
     bool known = false;     // read at least once
+    bool logged = false;    // initial presence already logged to klog
     bool present = false, online = false;
     bool warned = false;
     uint64_t info_at = 0;   // 0: the rarely changing values have to be read
@@ -154,11 +155,12 @@ private:
             return;
         }
         if (!(d.kind == Device::Kind::kSmart ? read_smart(d, &present) : read_methods(d, &present, now))) return void(d.known = false);
-        if (present && (!d.known || !d.present)) {
+        if (present && (!d.logged || !d.present)) {
             Text t;
             battery::format(t, index_of(d), d.info, d.status), t.push('\0');
             usr::KlogLine(ring_).s("[battery] ").s(t.data());
-        } else if (!present && d.known && d.present) {
+            d.logged = true;
+        } else if (!present && d.logged && d.present) {
             usr::KlogLine(ring_).s("[battery] battery").u(index_of(d)).s(" removed");
         }
         d.present = present, d.known = true;
