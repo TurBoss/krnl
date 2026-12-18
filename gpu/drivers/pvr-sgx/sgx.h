@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "drivers/pvr-sgx/frame.h"
 #include "drivers/pvr-sgx/hw.h"
 #include "drivers/pvr-sgx/mmu.h"
 #include <stddef.h>
@@ -21,13 +22,31 @@ struct PlatformOps {
     void     (*delay_us)(void* ctx, uint32_t us) = nullptr;
     bool     (*dma_alloc_page)(void* ctx, uint32_t& out_pa, uintptr_t& out_va) = nullptr;
     void     (*dma_free_page)(void* ctx, uintptr_t va) = nullptr;
+    // Optional multi-page scatter-gather DMA buffer allocator (contiguous CPU VA, <4 GiB PAs).
+    // Required for 3D rendering; if nullptr, 2D-only mode is used.
+    bool     (*dma_alloc_buf)(void* ctx, uint32_t pages, uint32_t* out_pas,
+                              uintptr_t& out_va, uint32_t& out_handle) = nullptr;
+    void     (*dma_free_buf)(void* ctx, uint32_t handle, uintptr_t va, uint32_t pages) = nullptr;
     void     (*cache_clean)(void* ctx, const void* addr, size_t bytes) = nullptr;
     void     (*cache_invalidate)(void* ctx, const void* addr, size_t bytes) = nullptr;
+};
+
+struct DmaBuf {
+    uintptr_t cpu_va = 0u;
+    uint32_t  gpu_va = 0u;
+    uint32_t  pages  = 0u;
+    uint32_t  handle = 0u;
+
+    bool     valid() const { return cpu_va != 0u && pages != 0u; }
+    uint32_t bytes() const { return pages * kMmuPageBytes; }
+    uint8_t* ptr()   const { return reinterpret_cast<uint8_t*>(cpu_va); }
+    uint32_t* u32()  const { return reinterpret_cast<uint32_t*>(cpu_va); }
 };
 
 class Device {
 public:
     bool init(const PlatformOps& ops);
+    bool init_3d();
     void stop();
 
     // Map physical 4 KiB pages into the SGX linear surface window (kSurfaceBaseVa + offset).
@@ -46,17 +65,41 @@ public:
                    uint32_t w, uint32_t h, uint32_t bpp_bytes);
     bool twod_wait_idle();
 
+    // Hardware 3D scene submission and buffer accessors.
+    bool ensure_target_buf(uint32_t min_bytes);
+    bool ensure_depth_buf(uint32_t min_bytes);
+    bool submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint32_t ndraws);
+
+    uint32_t* usse_buf()   const { return usse_buf_.u32(); }
+    uint8_t*  vtx_buf()    const { return vtx_buf_.ptr(); }
+    uint8_t*  tex_buf()    const { return tex_buf_.ptr(); }
+    uint32_t  tex_bytes()  const { return tex_buf_.bytes(); }
+    uint8_t*  target_buf() const { return target_buf_.ptr(); }
+    uint32_t  target_bytes() const { return target_buf_.bytes(); }
+    uint8_t*  depth_buf()  const { return depth_buf_.ptr(); }
+    uint32_t  depth_bytes() const { return depth_buf_.bytes(); }
+    void      clean_cache(const void* addr, size_t bytes) const;
+    void      inval_cache(const void* addr, size_t bytes) const;
+
     bool        ready() const { return ready_; }
     bool        twod_ready() const { return twod_ready_; }
+    bool        threed_ready() const { return threed_ready_; }
     uint32_t    core_id() const { return core_id_; }
     uint32_t    core_rev() const { return core_rev_; }
     const char* core_name() const;
     uint32_t    twod_jobs() const { return twod_jobs_; }
+    uint32_t    threed_frames() const { return threed_frames_; }
+    uint32_t    threed_ooms() const { return threed_ooms_; }
     uint32_t    fault_count() const { return fault_count_; }
     uint32_t    last_fault_addr() const { return last_fault_addr_; }
     uint32_t    last_fault_stat() const { return last_fault_stat_; }
 
 private:
+    bool alloc_dma_buf(DmaBuf& buf, uint32_t gpu_va, uint32_t bytes, bool cached = false);
+    void free_dma_buf(DmaBuf& buf);
+    bool oom_cycle(const FrameStreams& streams, uint32_t& fire_flags);
+    bool threed_self_test();
+
     bool twod_push(const uint32_t* words, uint32_t count);
     bool twod_is_idle() const;
     uint32_t twod_read_fence() const;
@@ -70,6 +113,7 @@ private:
 
     bool        ready_ = false;
     bool        twod_ready_ = false;
+    bool        threed_ready_ = false;
     uint32_t    core_id_ = 0;
     uint32_t    core_rev_ = 0;
     uint8_t     vopt_[kVoptCount]{};
@@ -79,9 +123,34 @@ private:
     uint32_t    twod_seq_ = 0;
     bool        twod_pending_ = false;
     uint32_t    twod_jobs_ = 0;
+    uint32_t    threed_frames_ = 0;
+    uint32_t    threed_ooms_ = 0;
     uint32_t    fault_count_ = 0;
     uint32_t    last_fault_addr_ = 0;
     uint32_t    last_fault_stat_ = 0;
+
+    // 3D DMA buffers and scene/DPM state
+    DmaBuf      param_buf_{};
+    DmaBuf      dpm_pt_buf_{};
+    DmaBuf      oom_pt_buf_{};
+    DmaBuf      scene_buf_{};
+    DmaBuf      heap_buf_{};
+    DmaBuf      usse_buf_{};
+    DmaBuf      rastgeom_buf_{};
+    DmaBuf      vtx_buf_{};
+    DmaBuf      tex_buf_{};
+    DmaBuf      target_buf_{};
+    DmaBuf      depth_buf_{};
+
+    SceneEnv    scene_env_{};
+    bool        dpm_loaded_ = false;
+    uint32_t    dpm_cookie_[16]{};
+    uint32_t    scene_w_ = 0u;
+    uint32_t    scene_h_ = 0u;
+    uint32_t    scene_cookie_[kCookieDwords]{};
+    uint32_t    scene_need_ = 0u;
+    uint32_t    scene_clear_start_ = 0u;
+    uint32_t    scene_clear_pages_ = 0u;
 };
 
 } // namespace pvr::sgx

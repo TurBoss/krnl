@@ -10,7 +10,15 @@ namespace pvr::sgx {
 namespace {
 
 constexpr uint32_t kTwodSurfaceBias   = kSurfaceBaseVa - kTwodBaseVa; // 0x00100000 (1 MiB)
-constexpr uint32_t kTwodTimeoutUs     = 200000u; // 200 ms
+constexpr uint32_t kTwodTimeoutUs     = 200000u;   // 200 ms
+constexpr uint32_t kFireTimeoutUs     = 1000000u;  // 1000 ms
+constexpr uint32_t kParamDefaultBytes = 32u * 1024u * 1024u; // 32 MiB (8192 pages; DPM gets 2048 pages = 1:4 ratio)
+constexpr uint32_t kParamMinBytes     = 16u * 1024u * 1024u; // 16 MiB fallback
+constexpr uint32_t kSceneMaxBytes     = 1024u * 1024u;       // 1 MiB (covers up to 2048x2048)
+constexpr uint32_t kTexPoolBytes      = 8u * 1024u * 1024u;  // 8 MiB texture staging pool
+constexpr uint32_t kTargetMaxBytes    = 16u * 1024u * 1024u; // 16 MiB target slot
+constexpr uint32_t kDepthMaxBytes     = 16u * 1024u * 1024u; // 16 MiB depth slot
+constexpr uint32_t kMaxOomRecoveries  = 8u;
 
 } // namespace
 
@@ -28,16 +36,77 @@ const char* Device::core_name() const {
     }
 }
 
+void Device::clean_cache(const void* addr, size_t bytes) const {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (ops_.cache_clean && addr && bytes > 0u) {
+        ops_.cache_clean(ops_.ctx, addr, bytes);
+    }
+}
+
+void Device::inval_cache(const void* addr, size_t bytes) const {
+    if (ops_.cache_invalidate && addr && bytes > 0u) {
+        ops_.cache_invalidate(ops_.ctx, addr, bytes);
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+bool Device::alloc_dma_buf(DmaBuf& buf, uint32_t gpu_va, uint32_t bytes, bool cached) {
+    if (!ops_.dma_alloc_buf || !mmu_.valid() || bytes == 0u) return false;
+    const uint32_t pages = (bytes + kMmuPageBytes - 1u) >> kMmuPteShift;
+    if (pages == 0u || pages > 16384u) return false;
+
+    // Static page-address scratch (max 64 MiB = 16384 pages = 64 KiB, reused per alloc).
+    static uint32_t s_pas[16384];
+    uintptr_t cpu_va = 0u;
+    uint32_t handle = 0u;
+    if (!ops_.dma_alloc_buf(ops_.ctx, pages, s_pas, cpu_va, handle) || cpu_va == 0u) {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < pages; ++i) {
+        if (!mmu_.map_page(gpu_va + i * kMmuPageBytes, s_pas[i], cached)) {
+            for (uint32_t j = 0; j < i; ++j) {
+                mmu_.unmap_page(gpu_va + j * kMmuPageBytes);
+            }
+            if (ops_.dma_free_buf) ops_.dma_free_buf(ops_.ctx, handle, cpu_va, pages);
+            return false;
+        }
+    }
+
+    buf.cpu_va = cpu_va;
+    buf.gpu_va = gpu_va;
+    buf.pages  = pages;
+    buf.handle = handle;
+    return true;
+}
+
+void Device::free_dma_buf(DmaBuf& buf) {
+    if (!buf.valid()) return;
+    for (uint32_t i = 0; i < buf.pages; ++i) {
+        mmu_.unmap_page(buf.gpu_va + i * kMmuPageBytes);
+    }
+    if (ops_.dma_free_buf) {
+        ops_.dma_free_buf(ops_.ctx, buf.handle, buf.cpu_va, buf.pages);
+    }
+    buf = DmaBuf{};
+}
+
 bool Device::init(const PlatformOps& ops) {
     ops_ = ops;
     ready_ = false;
     twod_ready_ = false;
+    threed_ready_ = false;
     twod_pending_ = false;
+    dpm_loaded_ = false;
     twod_seq_ = 0u;
     twod_jobs_ = 0u;
+    threed_frames_ = 0u;
+    threed_ooms_ = 0u;
     fault_count_ = 0u;
     last_fault_addr_ = 0u;
     last_fault_stat_ = 0u;
+    scene_w_ = 0u;
+    scene_h_ = 0u;
 
     if (!ops_.mmio_base || ops_.mmio_size < 0x5000u || !ops_.dma_alloc_page) {
         return false;
@@ -72,8 +141,7 @@ bool Device::init(const PlatformOps& ops) {
     }
     auto* fz = reinterpret_cast<volatile uint32_t*>(fence_va_);
     for (uint32_t i = 0; i < kMmuPageBytes / 4u; ++i) fz[i] = 0u;
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (ops_.cache_clean) ops_.cache_clean(ops_.ctx, reinterpret_cast<const void*>(fence_va_), kMmuPageBytes);
+    clean_cache(reinterpret_cast<const void*>(fence_va_), kMmuPageBytes);
 
     if (!mmu_.map_page(kTwodBaseVa, fence_pa_, false)) {
         stop();
@@ -94,6 +162,50 @@ bool Device::init(const PlatformOps& ops) {
     return true;
 }
 
+bool Device::init_3d() {
+    if (!ready_ || !ops_.dma_alloc_buf) return false;
+    if (threed_ready_) return true;
+
+    // Allocate fixed SGX 3D DMA buffers and map into their dedicated hardware requestor windows.
+    if (!alloc_dma_buf(param_buf_, kParamBaseVa, kParamDefaultBytes, false)) {
+        if (!alloc_dma_buf(param_buf_, kParamBaseVa, kParamMinBytes, false)) return false;
+    }
+    const uint32_t pt_bytes = dpm_pt_bytes(kParamBaseVa, param_buf_.pages);
+    if (!alloc_dma_buf(dpm_pt_buf_, kDpmPtBaseVa, pt_bytes, false) ||
+        !alloc_dma_buf(oom_pt_buf_, kOomPtBaseVa, kMmuPageBytes, false) ||
+        !alloc_dma_buf(scene_buf_, kSceneBaseVa, kSceneMaxBytes, false) ||
+        !alloc_dma_buf(heap_buf_, kHeapBaseVa, kHeapBytes, false) ||
+        !alloc_dma_buf(usse_buf_, kUsseBaseVa, kUsseBytes, false) ||
+        !alloc_dma_buf(rastgeom_buf_, kRastgeomBaseVa, kRastgeomBytes, false) ||
+        !alloc_dma_buf(vtx_buf_, kVtxBaseVa, kVtxBytes, false) ||
+        !alloc_dma_buf(tex_buf_, kTexBaseVa, kTexPoolBytes, false)) {
+        return false;
+    }
+
+    // Populate dummy 32x32 white texture at kTexBaseVa + 0 (first 4 KiB).
+    auto* tex0 = tex_buf_.u32();
+    for (uint32_t i = 0; i < 1024u; ++i) tex0[i] = 0xFFFFFFFFu;
+    clean_cache(tex0, 4096u);
+
+    // Initialize static USSE system slots + state/vertex copy programs.
+    frame_init_usse(usse_buf_.u32(), 0xFF000000u);
+    clean_cache(usse_buf_.ptr(), kUsseFragPoolOff);
+
+    // Commit all new MMU mappings to the BIF.
+    commit_mmu();
+
+    scene_env_.k              = env_;
+    scene_env_.alloc_mode     = 0u;
+    scene_env_.isp_reset      = true;
+    scene_env_.zls            = false;
+    scene_env_.oom_page_table = kOomPtBaseVa;
+    scene_env_.regions        = reinterpret_cast<volatile uint32_t (*)[2]>(oom_pt_buf_.cpu_va);
+
+    // Run end-to-end 3D self-test (DPM heap load + clear + colored triangle + pixel readback).
+    threed_ready_ = threed_self_test();
+    return threed_ready_;
+}
+
 void Device::stop() {
     if (ready_) {
         (void)twod_wait_idle();
@@ -105,13 +217,254 @@ void Device::stop() {
     }
     ready_ = false;
     twod_ready_ = false;
+    threed_ready_ = false;
     twod_pending_ = false;
+    dpm_loaded_ = false;
+
+    free_dma_buf(depth_buf_);
+    free_dma_buf(target_buf_);
+    free_dma_buf(tex_buf_);
+    free_dma_buf(vtx_buf_);
+    free_dma_buf(rastgeom_buf_);
+    free_dma_buf(usse_buf_);
+    free_dma_buf(heap_buf_);
+    free_dma_buf(scene_buf_);
+    free_dma_buf(oom_pt_buf_);
+    free_dma_buf(dpm_pt_buf_);
+    free_dma_buf(param_buf_);
+
     if (fence_va_ && ops_.dma_free_page) {
         ops_.dma_free_page(ops_.ctx, fence_va_);
         fence_va_ = 0;
         fence_pa_ = 0;
     }
     mmu_.teardown();
+}
+
+bool Device::ensure_target_buf(uint32_t min_bytes) {
+    if (min_bytes == 0u || min_bytes > kTargetMaxBytes) return false;
+    if (target_buf_.valid() && target_buf_.bytes() >= min_bytes) return true;
+    free_dma_buf(target_buf_);
+    const uint32_t alloc_bytes = (min_bytes + 0xFFFFFu) & ~0xFFFFFu; // 1 MiB granularity
+    const uint32_t clamped = (alloc_bytes > kTargetMaxBytes) ? kTargetMaxBytes : alloc_bytes;
+    if (!alloc_dma_buf(target_buf_, kTargetBaseVa, clamped, false)) return false;
+    commit_mmu();
+    return true;
+}
+
+bool Device::ensure_depth_buf(uint32_t min_bytes) {
+    if (min_bytes == 0u || min_bytes > kDepthMaxBytes) return false;
+    if (depth_buf_.valid() && depth_buf_.bytes() >= min_bytes) return true;
+    free_dma_buf(depth_buf_);
+    const uint32_t alloc_bytes = (min_bytes + 0xFFFFFu) & ~0xFFFFFu;
+    const uint32_t clamped = (alloc_bytes > kDepthMaxBytes) ? kDepthMaxBytes : alloc_bytes;
+    if (!alloc_dma_buf(depth_buf_, kDepthBaseVa, clamped, false)) return false;
+    commit_mmu();
+    return true;
+}
+
+bool Device::oom_cycle(const FrameStreams& streams, uint32_t& fire_flags) {
+    uint32_t bca = 0u, rca = 0u, oflags = 0u;
+    env_.wr(kRegTaZlsBase, kSceneBaseVa + scene_cookie_[9]);
+    oom_abort(scene_env_, scene_cookie_, bca, rca, oflags);
+    fire_flags |= oflags;
+    if (bca != kActionRasterBlock || rca != kActionTa) return false;
+
+    if (!wait_event_no_oom(env_, kEvTaTerminate, kFireTimeoutUs)) return false;
+
+    for (uint32_t pass = 0; pass < 2u; ++pass) {
+        fire_raster(scene_env_, 0u, streams.raster, kRasterStreamDwords,
+                    scene_cookie_, kSceneBaseVa, streams.oom, kOomStreamDwords,
+                    fire_flags, rca);
+        if (!wait_event_no_oom(env_, kEvEndRender, kFireTimeoutUs)) return false;
+        if (rca != kActionRaster && !wait_event_no_oom(env_, kEvDpm3dMemFree, kFireTimeoutUs)) {
+            return false;
+        }
+        if (rca == kActionTa) break;
+        if (rca != kActionRaster) return false;
+    }
+    if (rca != kActionTa) return false;
+
+    scene_switch_fire(scene_env_, fire_flags, 0u, scene_cookie_, kSceneBaseVa,
+                      kSceneEngineTa,
+                      kSceneFlagSetup | kSceneFlagSetupOnly | kSceneFlagDirty | kSceneFlagComplete,
+                      nullptr, 0u, rca);
+    return true;
+}
+
+bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint32_t ndraws) {
+    if (!ready_ || !param_buf_.valid() || !scene_buf_.valid() || !target_buf_.valid()) return false;
+    if (!twod_wait_idle()) return false;
+
+    // 1. Update scene cookie when render target dimensions change.
+    if (scene_w_ != cfg.width || scene_h_ != cfg.height) {
+        if (!scene_info(cfg.width, cfg.height, scene_cookie_,
+                        scene_need_, scene_clear_start_, scene_clear_pages_)) {
+            return false;
+        }
+        if (scene_need_ > scene_buf_.bytes()) return false;
+        scene_w_ = cfg.width;
+        scene_h_ = cfg.height;
+    }
+
+    // 2. Build frame (heap, rastgeom, VDM records, register streams, USE base registers).
+    UseRegs use_regs{};
+    FrameStreams streams{};
+    if (!frame_build(cfg, draws, ndraws,
+                     heap_buf_.u32(), rastgeom_buf_.u32(),
+                     usse_buf_.u32(), vtx_buf_.u32(),
+                     use_regs, streams)) {
+        return false;
+    }
+
+    // 3. Clear scene region-header pages before TA runs (prevents DPM page leaks).
+    if (scene_clear_pages_ > 0u) {
+        const uint32_t at = scene_clear_start_ << kMmuPteShift;
+        const uint32_t bytes = scene_clear_pages_ << kMmuPteShift;
+        if (at + bytes > scene_buf_.bytes()) return false;
+        auto* p = reinterpret_cast<uint32_t*>(scene_buf_.ptr() + at);
+        for (uint32_t i = 0; i < bytes / 4u; ++i) p[i] = 0u;
+        clean_cache(p, bytes);
+    }
+
+    // 4. Flush CPU caches for all GPU-read buffers (SGX BIF is non-snooping).
+    clean_cache(heap_buf_.ptr(), kHeapDrawBaseOff + (ndraws + 1u) * kHeapDrawSlotBytes);
+    clean_cache(rastgeom_buf_.ptr(), 0x120u);
+    clean_cache(usse_buf_.ptr(), kUsseBytes);
+    clean_cache(vtx_buf_.ptr(), kVtxBytes);
+
+    // 5. Arm USE code base registers.
+    use_regs.arm(env_);
+
+    // 6. Once-per-boot DPM parameter heap load (1:4 ratio for overrun headroom).
+    if (!dpm_loaded_) {
+        uint32_t dp = param_buf_.pages / 4u;
+        if (dp <= 0x61Fu) dp = 0x680u;
+        if (dp > param_buf_.pages) return false;
+        uint32_t dummy_sz = 0u;
+        if (!ta_mem_info(dp, dpm_cookie_, dummy_sz)) return false;
+        clean_cache(dpm_pt_buf_.ptr(), dpm_pt_buf_.bytes());
+        if (!ta_mem_load(env_, kDpmPtBaseVa, kParamBaseVa,
+                         kDpmMemFlagTa | kDpmMemFlagRaster | kDpmMemFlagHosta |
+                         kDpmMemFlagHostd | kDpmMemFlagInit, dpm_cookie_)) {
+            check_and_clear_faults();
+            return false;
+        }
+        dpm_loaded_ = true;
+    }
+
+    // 7. Fire TA pass and handle DPM out-of-memory partial-render cycles if needed.
+    scene_env_.k = env_;
+    uint32_t fire_flags = kFireFlagRasterDealloc;
+    uint32_t rca = 0u;
+    fire_ta(scene_env_, 0u, streams.ta, kTaStreamDwords,
+            scene_cookie_, kSceneBaseVa, streams.oom, kOomStreamDwords,
+            fire_flags, rca);
+
+    uint32_t ooms = 0u;
+    for (;;) {
+        const int wr = wait_event_oom(env_, kEvTaFinished, kFireTimeoutUs);
+        if (wr == 0) break;
+        if (wr < 0) {
+            check_and_clear_faults();
+            return false;
+        }
+        if (++ooms > kMaxOomRecoveries) {
+            check_and_clear_faults();
+            return false;
+        }
+        if (!oom_cycle(streams, fire_flags)) {
+            check_and_clear_faults();
+            return false;
+        }
+        ++threed_ooms_;
+    }
+
+    // 8. Fire 3D raster pass and wait for END_RENDER + DPM_3D_MEM_FREE.
+    fire_raster(scene_env_, 0u, streams.raster, kRasterStreamDwords,
+                scene_cookie_, kSceneBaseVa, streams.oom, kOomStreamDwords,
+                fire_flags, rca);
+
+    if (!wait_event(env_, kEvEndRender, kFireTimeoutUs)) {
+        check_and_clear_faults();
+        return false;
+    }
+    (void)wait_event(env_, kEvDpm3dMemFree, kFireTimeoutUs);
+
+    // 9. Invalidate CPU cache on rendered surface(s) so CPU reads see GPU output.
+    const uint32_t rt_bytes = cfg.stride_px * cfg.height * 4u;
+    inval_cache(target_buf_.ptr(), rt_bytes);
+    if (cfg.store_depth && depth_buf_.valid()) {
+        inval_cache(depth_buf_.ptr(), ((cfg.width + 15u) & ~15u) * ((cfg.height + 15u) & ~15u) * 4u);
+    }
+
+    check_and_clear_faults();
+    ++threed_frames_;
+    return true;
+}
+
+bool Device::threed_self_test() {
+    constexpr uint32_t kW = 32u, kH = 32u, kStride = 32u;
+    constexpr uint32_t kClear = 0xFF123456u;
+    if (!ensure_target_buf(kStride * kH * 4u)) return false;
+    if (!ensure_depth_buf(kStride * kH * 4u)) return false;
+
+    // Upload simple color passthrough fragment shader.
+    CompiledFrag cf{};
+    BlendDesc no_blend{};
+    if (!build_frag_color(no_blend, 0u, false, cf)) return false;
+    uint32_t frag_cursor = kUsseFragPoolOff;
+    uint32_t frag_size = 0u;
+    const uint32_t frag_off = frame_upload_frag(usse_buf_.u32(), frag_cursor, cf.code, cf.ninsns, frag_size);
+    if (!frag_off) return false;
+
+    // Emit one bright red triangle covering (4,4)-(28,4)-(4,28) in vtx_buf_.
+    auto* v = reinterpret_cast<float*>(vtx_buf_.ptr() + kVtxDataOff);
+    auto put_v = [&](uint32_t i, float x, float y) {
+        float* o = v + i * 11u;
+        o[0] = x;    o[1] = y;    o[2] = 0.5f; o[3] = 1.0f;
+        o[4] = 0.0f; o[5] = 0.0f; o[6] = 1.0f; o[7] = 1.0f; // B=0, G=0, R=1, A=1 (BGRA order)
+        o[8] = 0.0f; o[9] = 0.0f; o[10] = 1.0f;
+    };
+    put_v(0u, 4.0f,  4.0f);
+    put_v(1u, 28.0f, 4.0f);
+    put_v(2u, 4.0f,  28.0f);
+
+    auto* idx = reinterpret_cast<uint16_t*>(vtx_buf_.ptr() + kVtxIdxOff);
+    idx[0] = 0u; idx[1] = 1u; idx[2] = 2u;
+
+    FrameDrawDesc draw{};
+    draw.vtx_byte_off   = kVtxDataOff;
+    draw.vtx_floats     = 11u;
+    draw.idx_byte_off   = kVtxIdxOff;
+    draw.idx_count      = 3u;
+    draw.prim_type      = 0u;
+    draw.isp_ff.a       = 0x01D00000u; // depth off
+    draw.frag_usse_off  = frag_off;
+    draw.frag_usse_size = frag_size;
+    draw.frag_ntemps    = cf.ntemps;
+
+    FrameConfig cfg{};
+    cfg.width          = kW;
+    cfg.height         = kH;
+    cfg.stride_px      = kStride;
+    cfg.target_fmt     = kFmt8888;
+    cfg.target_va      = kTargetBaseVa;
+    cfg.depth_va       = kDepthBaseVa;
+    cfg.dummy_tex_va   = kTexBaseVa;
+    cfg.clear_color_en = true;
+    cfg.clear_color    = kClear;
+    cfg.clear_depth_en = true;
+    cfg.clear_depth    = 1.0f;
+
+    const uint32_t faults_before = fault_count_;
+    if (!submit_3d(cfg, &draw, 1u)) return false;
+    if (fault_count_ != faults_before) return false;
+
+    const auto* px = target_buf_.u32();
+    const uint32_t outside = abi::le32_to_cpu(px[30u * kStride + 30u]);
+    const uint32_t inside  = abi::le32_to_cpu(px[8u * kStride + 8u]);
+    return (outside == kClear) && (inside != kClear);
 }
 
 bool Device::map_surface_page(uint32_t surface_off, uint32_t phys_addr, bool cached) {
@@ -296,7 +649,6 @@ bool Device::twod_copy(uint32_t dst_off, uint32_t dst_stride,
     if ((dst_off & 3u) != 0u || dst_off >= k2dReach - kTwodSurfaceBias) return false;
     if ((src_off & 3u) != 0u || src_off >= k2dReach - kTwodSurfaceBias) return false;
 
-    // Choose copy order for safe overlapping copies (memmove semantics).
     bool xback = false;
     bool yback = false;
     if (dst_off == src_off) {

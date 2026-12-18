@@ -229,12 +229,58 @@ constexpr uint32_t twod_surf_word(uint32_t bh, uint32_t fmt, uint32_t stride) {
 
 // --- SGX Virtual Address Windows ---
 constexpr uint32_t kPdsExecVa              = 0x20000000u;
-constexpr uint32_t kRastgeomBaseVa         = 0x30000000u;
-constexpr uint32_t kParamBaseVa            = 0x31000000u;
-constexpr uint32_t kSceneBaseVa            = 0x40800000u;
-constexpr uint32_t kDpmPtBaseVa            = 0x41000000u;
+constexpr uint32_t kHeapBaseVa             = 0x20010000u; // PDS/state/control heap
+constexpr uint32_t kUsseBaseVa             = 0x20800000u; // USSE shader programs
+constexpr uint32_t kRastgeomBaseVa         = 0x30000000u; // Background clear/loadback geometry
+constexpr uint32_t kParamBaseVa            = 0x31000000u; // DPM parameter buffer
+constexpr uint32_t kVtxBaseVa              = 0x40000000u; // VDM draw records + vertices + indices
+constexpr uint32_t kOomPtBaseVa            = 0x40700000u; // Private DPM OOM region table (1 page)
+constexpr uint32_t kSceneBaseVa            = 0x40800000u; // Scene macrotile / region headers
+constexpr uint32_t kDpmPtBaseVa            = 0x41000000u; // DPM page table
 constexpr uint32_t kTwodBaseVa             = 0x7FF00000u; // 1 MiB below surface window; fence page at offset 0
-constexpr uint32_t kSurfaceBaseVa          = 0x80000000u; // Linear render targets / scanout / BOs
+constexpr uint32_t kSurfaceBaseVa          = 0x80000000u; // Linear scanout / GTT VRAM (0x80000000..0x807FFFFF)
+constexpr uint32_t kTargetBaseVa           = 0x80800000u; // 3D DMA render target (16 MiB slot)
+constexpr uint32_t kDepthBaseVa            = 0x81800000u; // 3D DMA depth/stencil buffer (16 MiB slot)
+constexpr uint32_t kTexBaseVa              = 0x82800000u; // 3D DMA texture pool (16 MiB slot)
 constexpr uint32_t kTwodFencePixelOff      = 0x800u;      // Offset inside fence page (away from 0x000)
+
+// --- ISP ZLS Control (EUR_CR_ISP_ZLSCTL, 0x0480) ---
+constexpr uint32_t kZlsSloadEn             = 0x00000002u;
+constexpr uint32_t kZlsZloadEn             = 0x00000004u;
+constexpr uint32_t kZlsZstoreEn            = 0x00000010u;
+constexpr uint32_t kZlsForceZload          = 0x00000020u;
+constexpr uint32_t kZlsForceZstore         = 0x00000040u;
+constexpr uint32_t kZlsSstoreEn            = 0x00000080u;
+constexpr uint32_t kZlsLoadMask            = 0x00200000u;
+constexpr uint32_t kZlsStoreMask           = 0x00400000u;
+
+// --- Scene / DPM Fire Flags & Events ---
+constexpr uint32_t kEvTaSetup              = 0x00100A40u;
+constexpr uint32_t kSceneFlagDirty         = 1u << 0;
+constexpr uint32_t kSceneFlagComplete      = 1u << 1;
+constexpr uint32_t kSceneFlagSetup         = 1u << 2;
+constexpr uint32_t kSceneFlagSetupOnly     = 1u << 3;
+constexpr uint32_t kFireFlagRasterDealloc  = 1u << 0;
+constexpr uint32_t kFireFlagXhwOom         = 1u << 24;
+constexpr uint32_t kSceneEngineTa          = 0u;
+constexpr uint32_t kSceneEngineRaster      = 1u;
+
+constexpr uint32_t kActionRasterBlock      = 0u;
+constexpr uint32_t kActionRaster           = 1u;
+constexpr uint32_t kActionReturn           = 2u;
+constexpr uint32_t kActionTa               = 3u;
+
+constexpr uint32_t kDpmMemFlagTa           = 1u << 0;
+constexpr uint32_t kDpmMemFlagRaster       = 1u << 1;
+constexpr uint32_t kDpmMemFlagHosta        = 1u << 2;
+constexpr uint32_t kDpmMemFlagHostd        = 1u << 3;
+constexpr uint32_t kDpmMemFlagInit         = 1u << 4;
+constexpr uint32_t kDpmMemFlagNewPtOffset  = 1u << 5;
+
+constexpr uint32_t kUseRegFirst            = 3u;
+constexpr uint32_t kUseRegNum              = 13u;
+constexpr uint32_t kUseOffsetMask          = 0x0007FFFFu;
+constexpr uint32_t kUseOffsetSize          = kUseOffsetMask + 1u;
+constexpr uint32_t kUseBaseAddrAlignShift  = 7u;
 
 } // namespace pvr::sgx

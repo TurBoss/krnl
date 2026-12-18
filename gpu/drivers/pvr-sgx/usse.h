@@ -1,0 +1,171 @@
+// PowerVR SGX535 USSE Instruction Encoder & Fragment Shader Compiler
+// Ported 1:1 from usse_isa.{h,c} and usse_cg.c of the open-source SGX535 driver.
+// Completely bus-, display-, and OS-agnostic (freestanding C++20).
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "core/shader/ir.h"
+#include "drivers/pvr-sgx/state.h"
+#include <stddef.h>
+#include <stdint.h>
+
+namespace pvr::sgx {
+
+enum UsseBank : uint8_t {
+    kUsseTemp = 0,
+    kUsseOut,
+    kUssePa,
+    kUsseSa,
+    kUsseConst,
+    kUsseImmb,
+    kUsseInternal,
+    kUsseIndex,
+    kUsseBankCount
+};
+
+constexpr uint8_t kUsseCZero = 48u; // c48..c51 = 0.0f
+constexpr uint8_t kUsseCOne  = 52u; // c52..c55 = 1.0f
+
+enum UsseOp : uint8_t {
+    kUsseMad = 0,
+    kUsseAdm,
+    kUsseMsa,
+    kUsseSubFlr,
+    kUsseRcp,
+    kUsseRsq,
+    kUsseLog,
+    kUsseExp,
+    kUsseDp,
+    kUsseMin,
+    kUsseMax,
+    kUsseDsx,
+    kUsseDsy,
+    kUsseMov,
+    kUsseMovc,
+    kUssePckU8F32,
+    kUsseUnpckF32U8,
+    kUsseSmp,
+    kUsseLimm,
+    kUsseSmlsi,
+    kUsseEmit,
+    kUsseNop,
+    kUsseBa,
+    kUsseBr,
+    kUsseTest,
+    kUsseWdf,
+    kUsseSopwm,
+    kUsseAnd,
+    kUsseOr,
+    kUsseXor,
+    kUsseShl,
+    kUsseShr,
+    kUsseAsr,
+    kUsseRol,
+    kUsseRaw,
+    kUsseOpCount
+};
+
+enum UsseMovcTest : uint8_t {
+    kUsseMovcTz = 0,
+    kUsseMovcTnz,
+    kUsseMovcTn,
+    kUsseMovcTpz
+};
+
+enum UsseSopSel : uint8_t {
+    kUsseSopZero = 0,
+    kUsseSopSrcAlphaSat,
+    kUsseSopSrc1,
+    kUsseSopSrc1Alpha,
+    kUsseSopSrc2 = 6,
+    kUsseSopSrc2Alpha
+};
+
+enum UsseSopOp : uint8_t {
+    kUsseSopAdd = 0,
+    kUsseSopSub,
+    kUsseSopMin,
+    kUsseSopMax
+};
+
+struct UsseOperand {
+    uint8_t bank = kUsseTemp;
+    uint8_t num = 0;
+    uint8_t neg = 0;
+    uint8_t abs = 0;
+    uint8_t comp = 0;
+    uint8_t inv = 0;
+};
+
+struct UsseInsn {
+    uint8_t     op = kUsseNop;
+    UsseOperand dst{};
+    UsseOperand src[3]{};
+
+    uint8_t  mask = 1u;
+    uint8_t  repeat = 0u;
+    uint8_t  skipinv = 1u;
+    uint8_t  nosched = 0u;
+    uint8_t  end = 0u;
+    uint8_t  syncstart = 0u;
+    uint8_t  pred = 0u;
+
+    uint8_t  movc_test = kUsseMovcTz;
+    uint8_t  movc_type = 0u;
+    uint8_t  bytemask = 0xFu;
+    uint8_t  scale = 0u;
+    uint8_t  emit_target = 0u;
+    uint8_t  emit_freep = 0u;
+    uint8_t  smp_dim = 2u;
+    uint8_t  smp_drc = 0u;
+    uint8_t  sop_sel1 = 0u, sop_sel2 = 0u, sop_mod1 = 0u, sop_mod2 = 0u;
+    uint8_t  sop_cop = 0u, sop_aop = 0u, sop_wmask = 0xFu;
+
+    uint32_t imm = 0u;
+    uint32_t raw_w1 = 0u;
+    int32_t  offset = 0;
+};
+
+// Encode one SGX535 USSE instruction to its 64-bit hardware word (lo32 | hi32<<32).
+bool usse_encode(const UsseInsn& in, uint64_t& out);
+
+// Check that a compiled program is non-empty and its last instruction carries .end.
+bool usse_program_has_end(const uint64_t* code, uint32_t count);
+
+// Compiled SGX535 fragment shader output.
+constexpr uint32_t kMaxFragInsns = 256u;
+constexpr uint32_t kMaxFragSaDwords = 128u;
+constexpr uint32_t kMaxFragTexUnits = 2u;
+
+struct CompiledFrag {
+    uint64_t code[kMaxFragInsns]{};
+    uint32_t ninsns = 0u;
+    uint32_t ntemps = 4u;
+
+    bool     uses_color = false;
+    uint32_t color_input = 0u; // FS input index for color
+    uint32_t ntex = 0u;
+    uint32_t tex_unit[kMaxFragTexUnits]{};
+    uint32_t tex_input[kMaxFragTexUnits]{}; // FS input index for UV
+
+    // Optional constant buffer usage (mapped into sa0..sa[sa_dwords-1]).
+    uint32_t sa_dwords = 0u;
+    uint16_t cb_buf = 0u;
+    uint32_t cb_vec4_count = 0u;
+};
+
+// Build fast-path fragment programs (1-3 instructions, bit-exact SGX535 encodings).
+bool build_frag_color(const BlendDesc& blend, uint32_t blend_const, bool dst_rgba, CompiledFrag& out);
+bool build_frag_tex_replace(const BlendDesc& blend, uint32_t blend_const, bool dst_rgba, CompiledFrag& out);
+bool build_frag_tex_modulate(const BlendDesc& blend, uint32_t blend_const, bool dst_rgba, CompiledFrag& out);
+bool build_frag_dual_tex_modulate(const BlendDesc& blend, uint32_t blend_const, bool dst_rgba, CompiledFrag& out);
+
+// Compile a krnl gpu::shader::Module fragment shader to SGX535 USSE machine code.
+// Returns false if the shader uses unsupported features (caller falls back to SwPipe).
+bool compile_fragment_ir(const gpu::shader::Module& ir,
+                         const BlendDesc& blend, uint32_t blend_const,
+                         bool dst_rgba, CompiledFrag& out);
+
+} // namespace pvr::sgx

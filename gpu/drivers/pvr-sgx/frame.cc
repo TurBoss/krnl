@@ -1,0 +1,591 @@
+// PowerVR SGX535 3D Frame Builder Implementation
+// Ported 1:1 from xpsb_heap.c, xpsb_frame.c, and sgx_context.c of the open-source SGX535 driver.
+// Completely bus-, display-, and OS-agnostic (freestanding C++20).
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/pvr-sgx/frame.h"
+
+namespace pvr::sgx {
+namespace {
+
+constexpr uint32_t kPdsMulIr0Ds1  = 0x67800070u;
+constexpr uint32_t kPdsAndIr1Ds10 = 0xCF820030u;
+constexpr uint32_t kPdsAndIr1Ds12 = 0xCF820830u;
+constexpr uint32_t kPdsTstzP0     = 0x87600000u;
+constexpr uint32_t kPdsBra5       = 0x90000005u;
+constexpr uint32_t kPdsBra14      = 0x90000014u;
+
+constexpr uint32_t pds_movsa(uint32_t s1, uint32_t s2, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t dst) {
+    return pds_enc(0u, kPdsTypeMovsa, kPdsCcAlways, s1, s2, a, b, c, d, dst);
+}
+constexpr uint32_t pds_movs_if0(uint32_t s1, uint32_t s2, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t dst) {
+    return pds_enc(0u, kPdsTypeMovs, kPdsCcIf0, s1, s2, a, b, c, d, dst);
+}
+
+constexpr uint32_t kPdsProgHalt[] = { kPdsHalt };
+constexpr uint32_t kPdsProgUse[] = {
+    pds_movs(0u, 0u, kPdsS1L, kPdsS1H, kPdsS2L, kPdsS2L, kPdsPortDoutu),
+    kPdsHalt
+};
+constexpr uint32_t kPdsProgTex[] = {
+    pds_movs(0u, 0u, kPdsS1L, kPdsS1H, kPdsS2L, kPdsS2L, kPdsPortDoutu),
+    pds_movs(1u, 0u, kPdsS2H, kPdsS1L, kPdsS1H, kPdsS1H, kPdsPortDouti),
+    pds_movs(1u, 1u, kPdsS1L, kPdsS1H, kPdsS2L, kPdsS2H, kPdsPortDoutt),
+    kPdsHalt
+};
+constexpr uint32_t kPdsProgConst[] = {
+    pds_movs(0u, 24u, kPdsS1L, kPdsS1H, kPdsS1L, kPdsS1H, kPdsPortDoutd),
+    pds_movs(1u, 1u, kPdsS1L, kPdsS1H, kPdsS2L, kPdsS2L, kPdsPortDoutu),
+    kPdsHalt
+};
+constexpr uint32_t kPdsProgVtx[] = {
+    kPdsMulIr0Ds1,
+    pds_movsa(0u, 24u, kPdsS1L, kPdsS1H, kPdsS2L, kPdsS2L, kPdsPortDoutd),
+    pds_movs_if0(2u, 0u, kPdsS1L, kPdsS1H, kPdsS2H, kPdsS2H, kPdsPortDoutu),
+    kPdsHalt
+};
+constexpr uint32_t kPdsProgClearA[] = {
+    kPdsAndIr1Ds10, kPdsTstzP0, kPdsBra5,
+    pds_movs(0u, 0u, kPdsS1L, kPdsS1H, kPdsS2H, kPdsS2H, kPdsPortDoutu),
+    kPdsHalt
+};
+constexpr uint32_t kPdsProgClearB[] = {
+    kPdsAndIr1Ds12, kPdsTstzP0, kPdsBra14,
+    pds_movs(1u, 1u, kPdsS1L, kPdsS1H, kPdsS2L, kPdsS2H, kPdsPortDoutd),
+    0x170086E0u, 0xF7800B31u, 0xCF621031u, 0xC762C070u,
+    0xF7800B32u, 0xCF641432u, 0xC764C070u, 0xF7811933u,
+    0xCF661833u, 0xC766C070u,
+    pds_movs(2u, 24u, kPdsS1L, kPdsS1H, kPdsS2L, kPdsS2L, kPdsPortDoutu),
+    kPdsHalt
+};
+
+inline void copy_u32(uint32_t* dst, const uint32_t* src, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) dst[i] = src[i];
+}
+
+inline void zero_u32(uint32_t* dst, uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) dst[i] = 0u;
+}
+
+inline uint32_t f32_bits(float v) {
+    return __builtin_bit_cast(uint32_t, v);
+}
+
+inline uint32_t fix124(float v) {
+    return static_cast<uint32_t>(static_cast<int32_t>(v * 16.0f) + 0x4000);
+}
+
+inline uint32_t pack_xy124(float x, float y) {
+    return ((fix124(x) & 0xFFFFu) << 16) | (fix124(y) & 0xFFFFu);
+}
+
+inline uint32_t encode_doutu(UseRegs& use, uint32_t usse_off, uint32_t usse_size,
+                             uint32_t dm, uint32_t bg_flags) {
+    uint32_t reg = 0u, off = 0u;
+    if (!use.grab(kUsseBaseVa + usse_off, usse_size, dm, reg, off)) {
+        return bg_flags;
+    }
+    return bg_flags
+         | (reg & 0xFu)
+         | (((off >> 15) << 4) & 0x000000F0u)
+         | (((off >> 4) << 8) & 0x0007FF00u);
+}
+
+inline uint32_t usse_state_copy_emit(uint32_t* slot, uint32_t n) {
+    if (!slot || !n || n > kUsseStateCopyMax) return 0u;
+    uint32_t at = 0u, from = 0u;
+    while (from < n) {
+        const uint32_t k = (n - from > 16u) ? 16u : (n - from);
+        slot[at++] = 0xA0000000u | (from << 21) | (from << 7);
+        slot[at++] = 0x28A10001u | ((k - 1u) << 12);
+        from += k;
+    }
+    slot[at++] = 0xA0200000u | (n << 7);
+    slot[at++] = 0xFB274000u;
+    return at * 4u;
+}
+
+inline uint32_t usse_vtx_copy_emit(uint32_t* slot, uint32_t dwords) {
+    if (!slot || !dwords || dwords > kUsseVtxCopyMax) return 0u;
+    uint32_t at = 0u, from = 0u;
+    while (from < dwords) {
+        const uint32_t k = (dwords - from > 16u) ? 16u : (dwords - from);
+        slot[at++] = 0xA0000000u | (from << 21) | (from << 7);
+        slot[at++] = 0x28A10001u | ((k - 1u) << 12);
+        from += k;
+    }
+    slot[at++] = 0xA0200000u;
+    slot[at++] = 0xFB275000u;
+    return at * 4u;
+}
+
+inline void usse_set_clear_color(uint32_t* u, uint32_t clear) {
+    uint32_t* w = u + (0x0040u / 4u);
+    w[1] = (w[1] & ~0x0003F1F0u) | (((clear >> 21) & 0x1Fu) << 4) | (((clear >> 26) & 0x3Fu) << 12);
+    w[0] = clear & 0x001FFFFFu;
+}
+
+// Synthesize the base parameter heap (0x00000..0x045FF) with all live GPU VAs patched directly.
+void synth_base_heap(uint32_t* h, const FrameConfig& cfg, UseRegs& use) {
+    // Zero the base heap area (0x00000..0x04800 = 4608 dwords)
+    zero_u32(h, 0x4800u / 4u);
+
+    const uint32_t w = cfg.width;
+    const uint32_t hgt = cfg.height;
+    const uint32_t sp = cfg.stride_px;
+    const uint32_t fmt = cfg.target_fmt;
+
+    // 1. Render target PBE / background / tile descriptors
+    h[0x000] = (pbe_packmode(fmt) << 28) | ((sp - 1u) << 15);
+    h[0x001] = (cfg.target_va >> 2) << 2;
+    h[0x003] = ((hgt - 1u) << 12) | (sp - 1u);
+
+    h[0x008] = encode_doutu(use, 0x020u, 0x08u, kUseDmPixel, 0x00000000u);
+    h[0x00A] = kHeapBaseVa;
+    h[0x00B] = 0x80000003u;
+    h[0x00C] = encode_doutu(use, 0x000u, 0x10u, kUseDmPixel, 0x00200000u);
+
+    h[0x010] = 0x00000008u;
+    h[0x012] = 0x00000002u;
+    h[0x013] = 0x10000000u;
+    h[0x014] = 0x0007F800u; // Max rasterized extent X
+    h[0x015] = 0x07F00000u; // Max rasterized extent Y
+    h[0x016] = 0x08000000u;
+
+    copy_u32(h + 0x018, kPdsProgClearA, sizeof(kPdsProgClearA) / 4u);
+    copy_u32(h + 0x01D, kPdsProgClearB, sizeof(kPdsProgClearB) / 4u);
+
+    // Clear background object PDS + USE (at heap+0x0C0 / +0x100)
+    h[0x030] = encode_doutu(use, 0x040u, 0x08u, kUseDmPixel, 0x00000000u);
+    h[0x038] = 0x00000020u;
+    copy_u32(h + 0x03C, kPdsProgUse, sizeof(kPdsProgUse) / 4u);
+    copy_u32(h + 0x040, kPdsProgHalt, sizeof(kPdsProgHalt) / 4u);
+
+    // Load-back background object PDS + USE (at heap+0x120 / +0x160)
+    h[0x048] = encode_doutu(use, 0x060u, 0x08u, kUseDmPixel, 0x00100000u);
+    SurfaceDesc rt_s{};
+    rt_s.w = w; rt_s.h = hgt; rt_s.stride = sp * 4u; rt_s.format = fmt;
+    rt_s.umode = kWrapClamp; rt_s.vmode = kWrapClamp;
+    uint32_t lb_w0 = 0x001E0092u, lb_w1 = 0u;
+    (void)tex_state_mode(lb_w0, lb_w1, rt_s, kTexCtlXpsb);
+    h[0x04A] = lb_w0;
+    h[0x04B] = surf_fmt_word(fmt) | ((w - 1u) << 12) | (hgt - 1u);
+    h[0x050] = 0x00000020u;
+    h[0x051] = 0x0000F800u;
+    h[0x052] = cfg.target_va;
+    copy_u32(h + 0x054, kPdsProgTex, sizeof(kPdsProgTex) / 4u);
+    copy_u32(h + 0x058, kPdsProgHalt, sizeof(kPdsProgHalt) / 4u);
+    h[0x059] = 0x00002000u;
+    h[0x05A] = (((w + 15u) / 16u) << 16) | ((hgt + 15u) / 16u);
+
+    // Terminate state block at heap+0x180 (referenced by VDM terminator)
+    h[0x060] = kHeapBaseVa + 0x164u;
+    h[0x061] = dma_ctl(2u, 0u);
+    h[0x062] = encode_doutu(use, 0x080u, 0x10u, kUseDmVertex, 0x00200000u);
+    copy_u32(h + 0x06C, kPdsProgConst, sizeof(kPdsProgConst) / 4u);
+}
+
+void gen_rastgeom(uint32_t* b, uint32_t w, uint32_t h) {
+    zero_u32(b, 0x120u / 4u);
+    const float fw = static_cast<float>(w);
+    const float fh = static_cast<float>(h);
+
+    struct Rec { uint32_t at, vtx, h1, off0, offc; };
+    static constexpr Rec kRecs[2] = {
+        { 0x000u, 0x00Bu, 0x00030000u, 0x00100u, 0x000C0u }, // Record 0: clear
+        { 0x014u, 0x01Fu, 0x00030001u, 0x00160u, 0x00120u }, // Record 1: loadback
+    };
+
+    for (uint32_t r = 0; r < 2u; ++r) {
+        uint32_t* p = b + kRecs[r].at;
+        p[0] = ((kHeapBaseVa + kRecs[r].off0) >> 4) & 0x00FFFFFFu;
+        p[1] = kRecs[r].h1;
+        p[2] = 0x0C000000u | (((kHeapBaseVa + kRecs[r].offc) >> 4) & 0x00FFFFFFu);
+        b[kRecs[r].vtx - 2u] = 0x00000002u; // TSP size 2 (u,v)
+        uint32_t* v = b + kRecs[r].vtx;
+        v[0] = pack_xy124(0.0f, 0.0f); v[1] = 0x3F800000u;
+        v[2] = pack_xy124(fw,   0.0f); v[3] = 0x3F800000u;
+        v[4] = pack_xy124(0.0f, fh);   v[5] = 0x3F800000u;
+        if (r == 1u) {
+            uint32_t* t = b + kRecs[r].at + 3u;
+            t[0] = f32_bits(0.0f); t[1] = f32_bits(0.0f);
+            t[2] = f32_bits(1.0f); t[3] = f32_bits(0.0f);
+            t[4] = f32_bits(0.0f); t[5] = f32_bits(1.0f);
+        }
+    }
+}
+
+// Build one per-draw 1 KiB slot in `heap_buf` at `slot_off` and emit its 7-dword VDM draw record.
+bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
+                     const FrameConfig& cfg, const FrameDrawDesc& d,
+                     UseRegs& use, uint32_t* vdm_rec) {
+    if (slot_off + kHeapDrawSlotBytes > kHeapBytes) return false;
+    uint32_t* slot = heap_buf + (slot_off / 4u);
+    zero_u32(slot, kHeapDrawSlotBytes / 4u);
+
+    // Sub-layout within the 1 KiB draw slot (all offsets 16-byte aligned):
+    //   +0x000..0x05F : MTE state block (up to 24 dwords)
+    //   +0x060..0x09F : State DMA descriptor + DOUTU + copy PDS code (4 dwords)
+    //   +0x100..0x1FF : Primary PDS program (data + code)
+    //   +0x200..0x27F : Vertex-fetch PDS program (data + code)
+    //   +0x280..0x3FF : Secondary PDS program + constant block
+    const uint32_t state_off    = slot_off + 0x000u;
+    const uint32_t state_pds_off = slot_off + 0x060u;
+    const uint32_t pri_pds_off  = slot_off + 0x100u;
+    const uint32_t vtx_pds_off  = slot_off + 0x200u;
+    const uint32_t sec_pds_off  = slot_off + 0x280u;
+    const uint32_t sec_const_off = slot_off + 0x2C0u;
+
+    // 1. Secondary PDS program (if shader uses SA constants, else bare HALT)
+    uint32_t sec_dwords = 0u;
+    if (d.sa_consts && d.sa_dwords > 0u) {
+        if (d.sa_dwords > 80u) return false;
+        copy_u32(heap_buf + (sec_const_off / 4u), d.sa_consts, d.sa_dwords);
+        if (pds_gen_sec_const(heap_buf + (sec_pds_off / 4u),
+                              kHeapBaseVa + sec_const_off, d.sa_dwords, sec_dwords) == 0u) {
+            return false;
+        }
+    } else {
+        heap_buf[sec_pds_off / 4u] = kPdsHalt;
+        sec_dwords = 0u;
+    }
+
+    // 2. Primary PDS program (iterated packed color in pa0 + 0..2 pre-iterated textures in pa1..pa2)
+    // Always include at least 1 TAG texture issue (dummy unit 0 when ntex==0) for full SGX535 fillrate!
+    const uint32_t ntex_issues = (d.ntex > 0u) ? d.ntex : 1u;
+    PdsIssue issues[kMaxFragTexUnits]{};
+    const uint32_t flat_corner = (d.raster_word >> 17) & 3u;
+
+    SurfaceDesc dummy_s{};
+    dummy_s.w = 32u; dummy_s.h = 32u; dummy_s.stride = 128u; dummy_s.format = kFmt8888;
+    uint32_t dummy_w0 = 0u, dummy_w1 = 0u;
+    (void)tex_state_mode(dummy_w0, dummy_w1, dummy_s, kTexCtlCapture);
+
+    for (uint32_t t = 0; t < ntex_issues; ++t) {
+        issues[t].texissue  = static_cast<uint8_t>(t);
+        issues[t].texdim    = (d.ntex > 0u) ? 2u : 1u; // TEXPROJ_RHW (2) for real tex, none (1) for dummy
+        issues[t].useissue  = (t == 0u) ? static_cast<uint8_t>(kDoutiColour0) : static_cast<uint8_t>(kDoutiNone);
+        issues[t].usedim    = (t == 0u) ? 4u : 1u;
+        issues[t].unpacked  = 0u;
+        issues[t].flatshade = (t == 0u) ? static_cast<uint8_t>(flat_corner) : 0u;
+        if (t < d.ntex) {
+            issues[t].ctl  = d.tex[t].ctl;
+            issues[t].fmt  = d.tex[t].fmt;
+            issues[t].addr = d.tex[t].gpu_va;
+        } else {
+            issues[t].ctl  = dummy_w0;
+            issues[t].fmt  = dummy_w1;
+            issues[t].addr = cfg.dummy_tex_va;
+        }
+    }
+
+    uint32_t frag_use[3]{};
+    frag_use[0] = encode_doutu(use, d.frag_usse_off, d.frag_usse_size, kUseDmPixel,
+                               kDoutuIterDep | kDoutuTexDep);
+    const uint32_t temps_clamped = (d.frag_ntemps > 120u) ? 120u : d.frag_ntemps;
+    frag_use[1] = (temps_clamped & 0x1Fu) << 27;
+    frag_use[2] = 0x00000020u | ((temps_clamped >> 5) & 0x7u);
+
+    uint32_t pri_data[kPdsMaxData]{};
+    uint32_t pri_code[kPdsMaxCode]{};
+    uint32_t pri_nd = 0u, pri_nc = 0u, pri_coff = 0u;
+    if (!pds_gen_primary_issues(ntex_issues, issues, frag_use, pri_data, pri_nd, pri_code, pri_nc, pri_coff, 32u)) {
+        return false;
+    }
+    if (pri_coff + pri_nc * 4u > 0x100u) return false;
+    copy_u32(heap_buf + (pri_pds_off / 4u), pri_data, pri_nd);
+    copy_u32(heap_buf + ((pri_pds_off + pri_coff) / 4u), pri_code, pri_nc);
+
+    // 3. Build MTE per-draw state block at `state_off`
+    const bool has_b = (d.isp_ff.a & kIspBpres) != 0u;
+    const bool has_c = (d.isp_ff.a & kIspCpres) != 0u;
+    const bool has_2s = (d.isp_ff.a & kIsp2Sided) != 0u;
+    const bool has_cull = (d.raster_word != 0u);
+
+    uint32_t mask = (1u << 0)  // ISP A
+                  | (1u << 6)  // PDS state ptr (3 dwords)
+                  | (1u << 8)  // Viewport (6 floats)
+                  | (1u << 9)  // Wrap (1 dword)
+                  | (1u << 10) // OutSel (1 dword)
+                  | (1u << 11) // WClamp (1 dword)
+                  | (1u << 14) // TexSize (1 dword)
+                  | (1u << 15);// TexFloat (1 dword)
+    if (has_b) mask |= (1u << 1);
+    if (has_c) mask |= (1u << 2);
+    if (has_2s) mask |= (1u << 3) | (1u << 4) | (1u << 5);
+    if (has_cull) mask |= (1u << 12);
+
+    uint32_t sb[24]{};
+    uint32_t sn = 0u;
+    sb[sn++] = mask;
+
+    // Group 0..5: ISP A/B/C (and optional back-face A/B/C)
+    uint32_t isp_a = d.isp_ff.a;
+    if (d.blend_rmw) isp_a |= kIspBlend;
+    sb[sn++] = isp_a;
+    if (has_b) sb[sn++] = d.isp_ff.b;
+    if (has_c) sb[sn++] = d.isp_ff.c;
+    if (has_2s) {
+        sb[sn++] = d.blend_rmw ? (d.isp_bf.a | kIspBlend) : d.isp_bf.a;
+        sb[sn++] = d.isp_bf.b;
+        sb[sn++] = d.isp_bf.c;
+    }
+
+    // Group 6: PDS state pointer triplet (sec, dms_ctl, pri)
+    const uint32_t pix_regs = pds_issue_regs(ntex_issues, issues);
+    sb[sn++] = pds_desc_word(kHeapBaseVa + sec_pds_off, sec_dwords);
+    sb[sn++] = pds_dms_word(0x30030002u, pix_regs, d.frag_ntemps, d.sa_dwords);
+    sb[sn++] = pds_desc_word(kHeapBaseVa + pri_pds_off, pri_nd);
+
+    // Group 8: Viewport (centre + scale, unused on pre-transformed path but kept valid)
+    const float hw2 = static_cast<float>(cfg.width) * 0.5f;
+    const float hh2 = static_cast<float>(cfg.height) * 0.5f;
+    sb[sn++] = f32_bits(hw2);
+    sb[sn++] = f32_bits(hw2);
+    sb[sn++] = f32_bits(hh2);
+    sb[sn++] = f32_bits(-hh2);
+    sb[sn++] = f32_bits(0.5f);
+    sb[sn++] = f32_bits(0.5f);
+
+    // Group 9: Wrap
+    sb[sn++] = 0u;
+
+    // Group 10: MTE Output Selects (record dwords in [30:24], WPRESENT bit 12, BASECOL bit 11)
+    const uint32_t vtx_rec_floats = record_floats(d.vtx_floats);
+    if (!vtx_rec_floats || vtx_rec_floats > kUsseVtxCopyMax) return false;
+    sb[sn++] = ((vtx_rec_floats & 0x7Fu) << 24) | 0x00001800u;
+
+    // Group 11: WClamp
+    sb[sn++] = 0x358637BDu;
+
+    // Group 12: MTE Control (cull / flatshade / pre-transformed)
+    if (has_cull) sb[sn++] = d.raster_word;
+
+    // Group 14: TexSize (3 bits per coordinate set: 1 = UV 2 floats, 3 = UVS 3 floats)
+    // We emit 3 floats per texcoord set (u, v, 1.0) matching xpsb_vtx_stride = 8 + 3*ntex.
+    uint32_t texsize = 0u;
+    if (d.ntex == 1u) texsize = 0x00000005u;        // 1 set (UVT)
+    else if (d.ntex == 2u) texsize = 0x0000002Du;   // 2 sets (UVT, UVT)
+    else texsize = 0x00000005u;                     // 1 dummy set
+    sb[sn++] = texsize;
+
+    // Group 15: TexFloat (all 32-bit float)
+    sb[sn++] = 0u;
+
+    copy_u32(heap_buf + (state_off / 4u), sb, sn);
+
+    // State DMA descriptor + copy PDS program at `state_pds_off`
+    uint32_t state_carried = sn;
+    uint32_t state_dma = 0u;
+    for (uint32_t m = sn; m <= 25u; ++m) {
+        state_dma = dma_ctl(m, 0u);
+        if (state_dma) { state_carried = m; break; }
+    }
+    if (!state_dma) return false;
+    const uint32_t state_copy_off  = kUsseStateCopyOff + (sn - 1u) * kUsseStateCopySlot;
+    const uint32_t state_copy_size = (sn > 16u) ? 24u : 16u;
+
+    uint32_t* spds = heap_buf + (state_pds_off / 4u);
+    spds[0]  = kHeapBaseVa + state_off;
+    spds[1]  = state_dma;
+    spds[2]  = encode_doutu(use, state_copy_off, state_copy_size, kUseDmVertex, 0x00200000u);
+    copy_u32(spds + 12u, kPdsProgConst, sizeof(kPdsProgConst) / 4u);
+
+    // 4. Vertex-fetch PDS program at `vtx_pds_off`
+    const uint32_t vtx_dma = dma_ctl(vtx_rec_floats, 0u);
+    if (!vtx_dma) return false;
+    const uint32_t vtx_copy_off  = kUsseVtxCopyOff + (vtx_rec_floats - 1u) * kUsseVtxCopySlot;
+    const uint32_t vtx_copy_size = ((vtx_rec_floats + 15u) / 16u + 1u) * 8u;
+
+    uint32_t* vpds = heap_buf + (vtx_pds_off / 4u);
+    vpds[0]  = kVtxBaseVa + d.vtx_byte_off;
+    vpds[1]  = vtx_dma;
+    vpds[4]  = encode_doutu(use, vtx_copy_off, vtx_copy_size, kUseDmVertex, 0x00200000u);
+    vpds[8]  = vtx_rec_floats * 4u; // Vertex stride in bytes
+    copy_u32(vpds + 12u, kPdsProgVtx, sizeof(kPdsProgVtx) / 4u);
+
+    // 5. Emit 7-dword VDM draw record
+    const uint32_t state_regs = (state_carried + 3u) / 4u;
+    const uint32_t vtx_granules = (vtx_rec_floats + 3u) / 4u;
+    const uint32_t draw_kind = 0x3u | (vtx_granules << 8) | (vtx_granules << 25);
+    const uint32_t idx_word4 = flat_corner ? (((flat_corner - 1u) & 3u) << 25) : 0u;
+
+    vdm_rec[0] = 0x40000000u | (((kHeapBaseVa + state_pds_off) >> 4) & 0x0FFFFFFFu);
+    vdm_rec[1] = 0x0C02A200u | (state_regs & 0xFFu);
+    vdm_rec[2] = 0x81400000u | ((d.prim_type & 0xFu) << 26) | (d.idx_count & 0x003FFFFFu);
+    vdm_rec[3] = kVtxBaseVa + d.idx_byte_off;
+    vdm_rec[4] = idx_word4;
+    vdm_rec[5] = ((kHeapBaseVa + vtx_pds_off) >> 4) & 0x0FFFFFFFu;
+    vdm_rec[6] = draw_kind;
+    return true;
+}
+
+} // namespace
+
+void frame_init_usse(uint32_t* usse_buf, uint32_t clear_argb) {
+    struct Slot { uint32_t off; uint64_t insn[2]; };
+    static constexpr Slot kSlots[] = {
+        { 0x0000u, { 0xFB20000484208180ULL, 0xFB24004481200080ULL } }, // end-of-tile emitpix2
+        { 0x0020u, { 0xF834800000000000ULL, 0ULL } },                  // nop.end
+        { 0x0040u, { 0xFCA7F18100000000ULL, 0ULL } },                  // clear color (patched below)
+        { 0x0060u, { 0x28851001A0000000ULL, 0ULL } },                  // loadback tex copy
+        { 0x0080u, { 0x28A11001A0000000ULL, 0xFB274000A0200100ULL } }, // 2-dword state emit (terminate)
+        { 0x00A0u, { 0x28A13001A0000000ULL, 0xFB275000A0200000ULL } }, // 4-dword vtx emit
+        { 0x00C0u, { 0xFCA7F1810000FF00ULL, 0ULL } },                  // fallback clear
+        { 0x00E0u, { 0x28A1A001A0000000ULL, 0xFB274000A0200580ULL } }, // 11-dword state emit
+        { 0x0100u, { 0x81840005A0000080ULL, 0ULL } },                  // default fragment
+        { 0x0140u, { 0x28A1A001A0000000ULL, 0xFB275000A0200000ULL } }, // 11-dword vtx emit
+        { 0x0160u, { 0x28A13001A0000000ULL, 0xFB275000A0200000ULL } }, // 4-dword vtx emit
+        { 0x0180u, { 0x28A15001A0000000ULL, 0xFB274000A0200300ULL } }, // 6-dword state emit
+        { 0x01A0u, { 0x28A1E001A0000000ULL, 0xFB274000A0200780ULL } }, // 15-dword state emit
+        { 0x2000u, { 0xFB20000484208180ULL, 0xFB24004481200080ULL } },
+        { 0x2020u, { 0xF834800000000000ULL, 0ULL } },
+        { 0x2040u, { 0x28851001A0000000ULL, 0ULL } },
+    };
+
+    zero_u32(usse_buf, kUsseFragPoolOff / 4u);
+    for (uint32_t k = 1u; k <= kUsseStateCopyMax; ++k) {
+        (void)usse_state_copy_emit(usse_buf + (kUsseStateCopyOff + (k - 1u) * kUsseStateCopySlot) / 4u, k);
+    }
+    for (uint32_t k = 1u; k <= kUsseVtxCopyMax; ++k) {
+        (void)usse_vtx_copy_emit(usse_buf + (kUsseVtxCopyOff + (k - 1u) * kUsseVtxCopySlot) / 4u, k);
+    }
+    for (const auto& s : kSlots) {
+        uint32_t* w = usse_buf + (s.off / 4u);
+        w[0] = static_cast<uint32_t>(s.insn[0]);
+        w[1] = static_cast<uint32_t>(s.insn[0] >> 32);
+        w[2] = static_cast<uint32_t>(s.insn[1]);
+        w[3] = static_cast<uint32_t>(s.insn[1] >> 32);
+    }
+    usse_set_clear_color(usse_buf, clear_argb);
+}
+
+uint32_t frame_upload_frag(uint32_t* usse_buf, uint32_t& cursor_off,
+                           const uint64_t* insns, uint32_t ninsns, uint32_t& out_size) {
+    if (!usse_buf || !insns || ninsns == 0u || !usse_program_has_end(insns, ninsns)) return 0u;
+    const uint32_t bytes = ninsns * 8u;
+    const uint32_t aligned = (cursor_off + 31u) & ~31u;
+    if (aligned + bytes > kUsseBytes) return 0u;
+    uint32_t* dst = usse_buf + (aligned / 4u);
+    for (uint32_t i = 0; i < ninsns; ++i) {
+        dst[i * 2u]      = static_cast<uint32_t>(insns[i]);
+        dst[i * 2u + 1u] = static_cast<uint32_t>(insns[i] >> 32);
+    }
+    out_size = bytes;
+    cursor_off = aligned + ((bytes + 31u) & ~31u);
+    return aligned;
+}
+
+bool frame_build(const FrameConfig& cfg,
+                 const FrameDrawDesc* draws, uint32_t ndraws,
+                 uint32_t* heap_buf, uint32_t* rastgeom_buf,
+                 uint32_t* usse_buf, uint32_t* vtx_buf,
+                 UseRegs& use_regs, FrameStreams& out_streams) {
+    if (!cfg.width || !cfg.height || cfg.width > 2048u || cfg.height > 2048u) return false;
+    if (ndraws > kMaxFrameDraws) return false;
+
+    use_regs.reset();
+    usse_set_clear_color(usse_buf, cfg.clear_color);
+
+    // 1. Base parameter heap + rastgeom clear/loadback records
+    synth_base_heap(heap_buf, cfg, use_regs);
+    gen_rastgeom(rastgeom_buf, cfg.width, cfg.height);
+
+    // 2. Per-draw heap slots + VDM draw records at vtx_buf[0..]
+    for (uint32_t i = 0; i < ndraws; ++i) {
+        const uint32_t slot_off = kHeapDrawBaseOff + i * kHeapDrawSlotBytes;
+        if (!build_draw_slot(heap_buf, slot_off, cfg, draws[i], use_regs, vtx_buf + i * 7u)) {
+            return false;
+        }
+    }
+
+    // 3. VDM terminator record (points to heap+0x180 terminate state block)
+    uint32_t* term = vtx_buf + ndraws * 7u;
+    term[0] = 0x60000000u | (((kHeapBaseVa + 0x180u) >> 4) & 0x0FFFFFFFu);
+    term[1] = 0x0C02A201u;
+    term[2] = 0xC0000000u;
+    term[3] = 0u;
+
+    // 4. TA register stream (7 pairs = 14 dwords)
+    const uint32_t ta_s[kTaStreamDwords] = {
+        0x0204u, 0x00000000u,
+        0x0218u, 0x00400000u,
+        0x023Cu, 0x00000082u,
+        0x0240u, 0x358637BDu,
+        0x0244u, 0x358637BDu,
+        0x0250u, 0x00000088u,
+        0x0238u, kVtxBaseVa,
+    };
+    copy_u32(out_streams.ta, ta_s, kTaStreamDwords);
+
+    // 5. TA-Raster register stream (26 pairs = 52 dwords)
+    uint32_t tx0 = 0u, ty0 = 0u;
+    uint32_t tx1 = (cfg.width - 1u) >> 4;
+    uint32_t ty1 = (cfg.height - 1u) >> 4;
+    if (cfg.scissor_en && cfg.sc_w > 0u && cfg.sc_h > 0u) {
+        const uint32_t sx1 = (cfg.sc_x + cfg.sc_w > cfg.width) ? cfg.width : (cfg.sc_x + cfg.sc_w);
+        const uint32_t sy1 = (cfg.sc_y + cfg.sc_h > cfg.height) ? cfg.height : (cfg.sc_y + cfg.sc_h);
+        if (cfg.sc_x < sx1 && cfg.sc_y < sy1) {
+            tx0 = cfg.sc_x >> 4;
+            ty0 = cfg.sc_y >> 4;
+            tx1 = (sx1 - 1u) >> 4;
+            ty1 = (sy1 - 1u) >> 4;
+        }
+    }
+
+    const uint32_t zls_extent = (((cfg.width + 15u) / 16u - 1u) & 0xFFu) << 8;
+    uint32_t zls_ctl = 0x00050000u | zls_extent; // Format: I24ZI8S load & store
+    if (cfg.store_depth) zls_ctl |= kZlsZstoreEn | kZlsForceZstore | kZlsSstoreEn | kZlsStoreMask;
+    if (cfg.load_depth)  zls_ctl |= kZlsZloadEn | kZlsForceZload | kZlsSloadEn;
+
+    const uint32_t bg_off = cfg.clear_color_en ? 0x00u : 0x50u;
+    const uint32_t bg_obj = 0x02000000u | (((kRastgeomBaseVa + bg_off) >> 4) & 0x00FFFFFFu);
+    const uint32_t bg_ctl = cfg.clear_color_en ? 0x00000200u : 0x00000300u;
+    const uint32_t depth_rel = cfg.depth_va & 0x0FFFFFF0u;
+    const uint32_t zls_base = cfg.depth_va & 0xF0000000u;
+    const uint32_t pds_end_tile = ((kHeapBaseVa + 0x20u) >> 4) << 4;
+
+    const uint32_t ras_s[kRasterStreamDwords] = {
+        0x0400u, 0x00FFFF80u,
+        0x0404u, 0x00000000u,
+        0x040Cu, (tx0 << 16) | ty0,
+        0x0410u, (tx1 << 16) | ty1,
+        0x0414u, 0x00000100u,
+        0x0418u, 0x00000001u,
+        0x041Cu, 0x0DA24260u,
+        0x0420u, 0x00000000u,
+        0x0424u, 0x0000FBF4u,
+        0x042Cu, 0x00000000u,
+        0x0480u, zls_ctl,
+        0x0CB0u, zls_base,
+        0x0484u, depth_rel,
+        0x0488u, depth_rel,
+        0x048Cu, depth_rel,
+        0x0490u, depth_rel,
+        0x0494u, 0x000000FFu,
+        0x04C4u, bg_obj,
+        0x04BCu, bg_ctl,
+        0x04B8u, f32_bits(cfg.clear_depth),
+        0x04C8u, 0x00000088u,
+        0x04DCu, 0x00000000u,
+        0x0800u, 0x00000000u,
+        0x0A5Cu, pds_end_tile,
+        0x0A60u, 0x00000004u,
+        0x0A64u, 0x00004FFFu,
+    };
+    copy_u32(out_streams.raster, ras_s, kRasterStreamDwords);
+
+    // 6. OOM partial-render stream (3 pairs = 6 dwords, switches bg to loadback)
+    const uint32_t oom_bg = 0x02000000u | (((kRastgeomBaseVa + 0x50u) >> 4) & 0x00FFFFFFu);
+    const uint32_t oom_s[kOomStreamDwords] = {
+        0x04C4u, oom_bg,
+        0x04BCu, 0x00000300u,
+        0x04B8u, f32_bits(cfg.clear_depth),
+    };
+    copy_u32(out_streams.oom, oom_s, kOomStreamDwords);
+
+    return true;
+}
+
+} // namespace pvr::sgx

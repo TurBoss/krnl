@@ -1,0 +1,85 @@
+// Reusable PowerVR SGX535 gpu::pipe Hardware 3D Rasterization Backend
+// Connects pvr::sgx::Device to krnl's FbDev pipe_raster / clear / flush / present / resolve hooks.
+// Completely bus- and display-agnostic (shared across Intel Poulsbo, ARM, and MIPS SGX boards).
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "drivers/fb_drv.h"
+#include "drivers/pvr-sgx/sgx.h"
+#include <stdint.h>
+
+namespace pvr::sgx {
+
+class Pipe {
+public:
+    bool init(Device* dev, bool scanout_in_sgx_surface0);
+    void attach(fb::FbDev& fb);
+
+    fb::FbDev::RasterResult clear(fb::FbDev* display, const gpu::pipe::State& st, const gpu::pipe::Clear& op);
+    fb::FbDev::RasterResult raster(fb::FbDev* display, const gpu::pipe::State& st, const gpu::pipe::Draw& draw);
+    bool flush(fb::FbDev* display, bool slice_end = false);
+    fb::FbDev::RasterResult present(fb::FbDev* display, uintptr_t start, uint32_t pitch, const gpu::pipe::Rect& r);
+    bool resolve(fb::FbDev* display, uintptr_t start, uint64_t bytes);
+    void discard(fb::FbDev* display, uintptr_t start, uint64_t bytes);
+
+    uint32_t hw_draws() const { return hw_draws_; }
+    uint32_t hw_clears() const { return hw_clears_; }
+    uint32_t hw_presents() const { return hw_presents_; }
+
+private:
+    bool execute_pass();
+    bool copy_target_to_host();
+    bool copy_host_to_target(const gpu::pipe::Surface& surf);
+    void reset_pass_buffers();
+    bool upload_texture(const gpu::pipe::TexBinding& binding, DrawTexUnit& out_unit);
+    bool append_clipped_geom(const gpu::pipe::State& st, const gpu::pipe::Draw& draw,
+                             const CompiledFrag& cf, uint32_t& out_vtx_off, uint32_t& out_idx_off,
+                             uint32_t& out_idx_count, uint32_t& out_vtx_floats);
+
+    Device*  dev_ = nullptr;
+    bool     scanout_at_surf0_ = false;
+
+    // Active batched render pass
+    bool                pass_active_ = false;
+    gpu::pipe::Surface  pass_color_{};
+    gpu::pipe::Surface  pass_zs_{};
+    uint32_t            pass_stride_px_ = 0u;
+    bool                pass_clear_color_en_ = false;
+    uint32_t            pass_clear_color_ = 0xFF000000u;
+    bool                pass_clear_depth_en_ = false;
+    float               pass_clear_depth_ = 1.0f;
+    bool                pass_needs_bg_load_ = false;
+    bool                pass_needs_z_load_ = false;
+    bool                pass_writes_depth_ = false;
+    bool                pass_scissor_en_ = false;
+    gpu::pipe::Rect     pass_scissor_{};
+
+    // Pending deferred clear (not yet flushed to host or GPU)
+    bool                deferred_clear_ = false;
+    gpu::pipe::State    deferred_clear_st_{};
+    gpu::pipe::Clear    deferred_clear_op_{};
+
+    // Resident rendered surface in Device::target_buf() (valid for fast present or host resolve)
+    bool                resident_valid_ = false;
+    gpu::pipe::Surface  resident_color_{};
+    uint32_t            resident_stride_px_ = 0u;
+
+    // Per-frame bump allocators into Device's DMA buffers
+    FrameDrawDesc       draws_[kMaxFrameDraws]{};
+    uint32_t            ndraws_ = 0u;
+    uint32_t            vtx_cursor_ = kVtxDataOff;
+    uint32_t            idx_cursor_ = kVtxIdxOff;
+    uint32_t            usse_cursor_ = kUsseFragPoolOff;
+    uint32_t            tex_cursor_ = 4096u; // 0..4095 reserved for dummy white texture
+
+    // Per-draw constant buffer copies (up to kMaxFrameDraws * 32 dwords)
+    uint32_t            sa_pool_[kMaxFrameDraws][32]{};
+
+    uint32_t            hw_draws_ = 0u;
+    uint32_t            hw_clears_ = 0u;
+    uint32_t            hw_presents_ = 0u;
+};
+
+} // namespace pvr::sgx

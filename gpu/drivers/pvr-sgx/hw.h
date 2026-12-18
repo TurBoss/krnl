@@ -296,6 +296,543 @@ inline bool scene_info(uint32_t w, uint32_t h, uint32_t cookie[kCookieDwords],
     return true;
 }
 
+inline uint32_t dpm_pt_bytes(uint32_t param_va, uint32_t mapped_pages) {
+    const uint32_t first = (param_va & 0x0FFFFFFFu) >> 12;
+    return (((first + mapped_pages) * 32u) + 0xFFFu) & ~0xFFFu;
+}
+
+inline bool ta_mem_info(uint32_t pages, uint32_t cookie[16], uint32_t& out_size) {
+    out_size = 0x620000u;
+    if (pages <= 0x61Fu) return false;
+    const uint32_t avail = pages - 0x600u;
+    cookie[2] = pages;
+    cookie[3] = avail;
+    cookie[4] = avail;
+    cookie[5] = avail;
+    cookie[6] = (avail >= 0x41u) ? (pages - 0x640u) : 0u;
+    for (uint32_t i = 7; i < 13u; ++i) cookie[i] = 0u;
+    return true;
+}
+
+// --- DPM Parameter Heap Load (sgx_heap.h::sgx_ta_mem_load) ---
+inline bool ta_mem_load(const HwEnv& e, uint32_t pt_offset, uint32_t param_offset,
+                        uint32_t flags, uint32_t cookie[16]) {
+    uint32_t kick = 0u;
+    if (flags & (kDpmMemFlagInit | kDpmMemFlagNewPtOffset)) {
+        cookie[0] = pt_offset;
+    }
+    if (flags & kDpmMemFlagInit) {
+        const uint32_t a = param_offset & 0x0FFFFFFFu;
+        cookie[1]  = a;
+        cookie[10] = a >> 12;
+        cookie[11] = cookie[2] + (a >> 12) - 1u;
+        cookie[12] = cookie[11] - 1u;
+    }
+    const uint32_t span = (cookie[11] << 16) | cookie[10];
+    const uint32_t tail = cookie[12] << 16;
+
+    if (flags & kDpmMemFlagTa) {
+        kick |= 1u;
+        e.wr(kRegDpmTaBase, cookie[0]);
+        e.wr(kRegDpmTaBase + 4u, span);
+        e.wr(kRegDpmTaTail2, tail);
+        e.wr(kRegDpmTaGlobal, (cookie[8] | cookie[7]) & 0xFFFFu);
+        e.wr(kRegDpmTaLocalA, cookie[4] & 0xFFFFu);
+        e.wr(kRegDpmTaLocalB, cookie[5] & 0xFFFFu);
+        e.wr(kRegDpmTaLocalC, cookie[3] & 0xFFFFu);
+        e.wr(kRegDpmTaTail, cookie[6] & 0xFFFFu);
+        e.wr(kRegDpmLoadTa, 1u);
+    }
+    if (flags & kDpmMemFlagRaster) {
+        kick |= 2u;
+        e.wr(kRegDpmRasterBase, cookie[0]);
+        e.wr(kRegDpmRasterBase + 4u, span);
+        e.wr(kRegDpmRasterTail, tail);
+        e.wr(kRegDpmRasterGlobal, (cookie[8] | cookie[7]) & 0xFFFFu);
+        e.wr(kRegDpmLoadRaster, 1u);
+    }
+    if (flags & kDpmMemFlagHosta) {
+        kick |= 4u;
+        e.wr(kRegDpmHostaBase, cookie[0]);
+        e.wr(kRegDpmHostaBase + 4u, span);
+        e.wr(kRegDpmHostaTail, tail);
+        e.wr(kRegDpmLoadHosta, 1u);
+    }
+    if (flags & kDpmMemFlagHostd) {
+        kick |= 4u;
+        e.wr(kRegDpmHostdBase, cookie[0]);
+        e.wr(kRegDpmHostdBase + 4u, span);
+        e.wr(kRegDpmHostdTail, tail);
+        e.wr(kRegDpmLoadHostd, 1u);
+    }
+
+    if (!kick_wait_clear(e, false, 0u, 0u, kRegEventStatus2, kick, kick,
+                         kRegEventHostClear2, kick)) {
+        return false;
+    }
+    if (!(flags & kDpmMemFlagInit)) return true;
+
+    return kick_wait_clear(e, true, kRegDpmLoadKick, 1u,
+                           kRegEventStatus, kEvTaLoad, kEvTaLoad,
+                           kRegEventHostClear, kEvTaLoad);
+}
+
+// --- USE Code Base Register Allocator (sgx_use.h) ---
+struct UseRegs {
+    uint32_t base[kUseRegNum]{};
+    uint8_t  dm[kUseRegNum]{};
+    uint8_t  used[kUseRegNum]{};
+
+    void reset() {
+        for (uint32_t i = 0; i < kUseRegNum; ++i) {
+            base[i] = 0u;
+            dm[i]   = 0u;
+            used[i] = 0u;
+        }
+    }
+
+    bool grab(uint32_t addr, uint32_t size, uint32_t data_master,
+              uint32_t& out_reg, uint32_t& out_offset) {
+        int free_slot = -1;
+        for (uint32_t i = 0; i < kUseRegNum; ++i) {
+            if (!used[i]) {
+                if (free_slot < 0) free_slot = static_cast<int>(i);
+                continue;
+            }
+            if (dm[i] == data_master && base[i] <= addr &&
+                addr - base[i] < kUseOffsetSize &&
+                size < kUseOffsetSize - (addr - base[i])) {
+                out_reg    = kUseRegFirst + i;
+                out_offset = addr - base[i];
+                return true;
+            }
+        }
+        if (free_slot < 0) return false;
+        const uint32_t idx = static_cast<uint32_t>(free_slot);
+        base[idx] = addr & ~kUseOffsetMask;
+        if (!(base[idx] <= addr && addr - base[idx] < kUseOffsetSize &&
+              size < kUseOffsetSize - (addr - base[idx]))) {
+            return false;
+        }
+        used[idx]  = 1u;
+        dm[idx]    = static_cast<uint8_t>(data_master);
+        out_reg    = kUseRegFirst + idx;
+        out_offset = addr - base[idx];
+        return true;
+    }
+
+    void arm(const HwEnv& e) const {
+        for (uint32_t i = 0; i < kUseRegNum; ++i) {
+            if (!used[i]) continue;
+            e.wr(kRegUseCodeBase0 + (kUseRegFirst + i) * 4u,
+                 (base[i] >> kUseBaseAddrAlignShift) |
+                 (static_cast<uint32_t>(dm[i]) << kUseBaseDmShift));
+        }
+    }
+};
+
+// --- Scene Binding, DPM Phases, OOM Recovery & Fire (sgx_scene.h / sgx_fire.h) ---
+struct SceneEnv {
+    HwEnv    k{};
+    uint32_t alloc_mode = 0u;
+    bool     isp_reset = true;
+    bool     zls = false;
+    uint32_t oom_page_table = 0u;
+    volatile uint32_t (*regions)[2] = nullptr;
+};
+
+inline void set_alloc_mode(SceneEnv& s, uint32_t v) {
+    if (v == s.alloc_mode) return;
+    s.alloc_mode = v;
+    s.k.wr(kRegDpmAllocMode, v);
+}
+
+inline void zls_arm(const SceneEnv& s, const uint32_t* cookie, uint32_t offset) {
+    if (!s.zls) return;
+    s.k.wr(kRegTaZlsBase, offset + cookie[9]);
+    s.k.wr(kRegDpmZlsEnable, 1u);
+}
+
+inline uint32_t emit_scene_setup(const HwEnv& e, const uint32_t* cookie, uint32_t offset) {
+    e.wr(kRegTaMtileX, cookie[2]);
+    e.wr(kRegTaMtileY, cookie[3]);
+    e.wr(kRegTaMtileStride, cookie[4]);
+    e.wr(kRegTaMtileSize, cookie[5]);
+    e.wr(kRegTaPixelExtent, cookie[6]);
+    offset += cookie[7];
+    e.wr(kRegTaRegionBase, offset);
+    return offset;
+}
+
+inline bool scene_fire_common(SceneEnv& s, uint32_t* cookie, int is_raster,
+                              uint32_t offset, uint32_t flags,
+                              const uint32_t* oom_cmds, uint32_t num_oom_cmds,
+                              uint32_t& rca) {
+    const HwEnv& e = s.k;
+    uint32_t wait_ev = 0u;
+    uint32_t dpm_state = 0u;
+    uint32_t extra = 0u;
+
+    e.wr(kRegDpmZlsEnable, 0u);
+
+    if ((flags & (kSceneFlagDirty | kSceneFlagSetupOnly)) == kSceneFlagDirty) {
+        e.wr(kRegDpmPageTable, offset + cookie[10]);
+        e.wr(kRegDpmStateTable, offset + cookie[11]);
+        e.wr(kRegDpmRequest, 4u);
+        e.wr(kRegDpmRequest2, 4u);
+        wait_ev = 0x120u;
+        if (!(flags & kSceneFlagComplete)) {
+            e.wr(kRegTaParamBase, offset + cookie[8]);
+            e.wr(kRegTaZlsBase, offset + cookie[9]);
+            e.wr(kRegTaCtrl2, 2u);
+            e.wrb(kRegTaStart, 0x80000000u);
+            wait_ev = 0x200920u;
+        }
+    }
+
+    if (!(flags & kSceneFlagSetup)) {
+        if (!wait_ev) return true;
+        return kick_wait_clear(e, false, 0u, 0u, kRegEventStatus, wait_ev, wait_ev,
+                               kRegEventHostClear, wait_ev);
+    }
+
+    if (is_raster == 0) {
+        (void)emit_scene_setup(e, cookie, offset);
+        if (!wait_ev) return true;
+        return kick_wait_clear(e, false, 0u, 0u, kRegEventStatus, wait_ev, wait_ev,
+                               kRegEventHostClear, wait_ev);
+    }
+    if (is_raster != 1) {
+        if (!wait_ev) return true;
+        return kick_wait_clear(e, false, 0u, 0u, kRegEventStatus, wait_ev, wait_ev,
+                               kRegEventHostClear, wait_ev);
+    }
+
+    rca = kActionReturn;
+    if (cookie[14] == 0u) {
+        e.wr(kRegDpmContext, 3u);
+        e.wr(kRegDpmPartial, 0u);
+        e.wr(kReg3dParamBase, offset + cookie[7]);
+        if (!wait_ev) return true;
+        return kick_wait_clear(e, false, 0u, 0u, kRegEventStatus, wait_ev, wait_ev,
+                               kRegEventHostClear, wait_ev);
+    }
+
+    if (!(cookie[13] & 0x80000000u) && num_oom_cmds != 0u) {
+        cookie[13] |= 0x80000000u;
+        e.wr(kRegDpmPartial, 0u);
+        e.wr(kRegDpmContext, 0u);
+        rca = kActionRaster;
+        e.wr(kReg3dStatus, 3u);
+        e.wr(kReg3dParamBase, offset + cookie[7]);
+        if (!wait_ev) return true;
+        return kick_wait_clear(e, false, 0u, 0u, kRegEventStatus, wait_ev, wait_ev,
+                               kRegEventHostClear, wait_ev);
+    }
+
+    cookie[13] |= 0x80000000u;
+    dpm_state = e.rd(kRegIspZlsCtl);
+    if ((dpm_state & 0x30000u) == 0x30000u) {
+        e.wr(kRegBifZlsReqBase, kRastgeomBaseVa);
+    }
+    e.wr(kRegIspCtrl, e.rd(kRegIspCtrl) & ~0x100u);
+
+    if (cookie[14] == 2u) {
+        if ((cookie[13] & 0xFFFFu) != 0u) {
+            dpm_state |= 6u;
+            e.wr(kRegIspZlsCtl, dpm_state);
+            const uint32_t n = num_oom_cmds >> 1;
+            for (uint32_t i = 0; i < n; ++i) {
+                e.wr(oom_cmds[2u * i], oom_cmds[2u * i + 1u]);
+            }
+        }
+        cookie[14] = 0u;
+        cookie[13] = 0u;
+        rca = kActionReturn;
+        e.wr(kRegDpmContext, 3u);
+        e.wr(kRegDpmPartial, 0u);
+        e.wr(kReg3dParamBase, offset + cookie[7]);
+        if (!wait_ev) return true;
+        return kick_wait_clear(e, false, 0u, 0u, kRegEventStatus, wait_ev, wait_ev,
+                               kRegEventHostClear, wait_ev);
+    }
+
+    uint32_t ctx_val = (s.alloc_mode & ~3u) | ((s.alloc_mode & 4u) ? 1u : 2u);
+    set_alloc_mode(s, ctx_val);
+    e.wr(kRegDpmZlsEnable, ((cookie[15] >> 4) ^ 1u) & 1u);
+    e.wr(kRegDpmPageTable, offset + cookie[10]);
+
+    e.wr(kRegDpmRequest, 1u);
+    if (!kick_wait_clear(e, false, 0u, 0u, kRegEventStatus, kEvDpmA, kEvDpmA,
+                         kRegEventHostClear, kEvDpmA)) {
+        e.wr(kRegDpmZlsEnable, 0u);
+        return false;
+    }
+    e.wr(kRegDpmRequest, 2u);
+    if (!kick_wait_clear(e, false, 0u, 0u, kRegEventStatus, kEvDpmC, kEvDpmC,
+                         kRegEventHostClear, kEvDpmC)) {
+        e.wr(kRegDpmZlsEnable, 0u);
+        return false;
+    }
+
+    set_alloc_mode(s, ctx_val ^ 1u);
+    e.wr(kRegDpmRequest, 4u);
+    if (!kick_wait_clear(e, false, 0u, 0u, kRegEventStatus, kEvDpmB, kEvDpmB,
+                         kRegEventHostClear, kEvDpmB)) {
+        e.wr(kRegDpmZlsEnable, 0u);
+        return false;
+    }
+    e.wr(kRegDpmZlsEnable, 0u);
+
+    rca = kActionTa;
+    cookie[14] = 2u;
+    uint32_t mask = 0u;
+    if (cookie[15] & 0x10u) {
+        dpm_state |= 6u;
+        mask = 0xFFFFu;
+        extra = 0u;
+        ctx_val = 3u;
+    } else {
+        const uint32_t slot = cookie[15] & 0xFu;
+        mask = 1u << slot;
+        extra = slot * cookie[1] * 12u;
+        ctx_val = 2u;
+    }
+    if (cookie[13] & mask) {
+        const uint32_t n = num_oom_cmds >> 1;
+        for (uint32_t i = 0; i < n; ++i) {
+            e.wr(oom_cmds[2u * i], oom_cmds[2u * i + 1u]);
+        }
+        dpm_state |= 6u;
+    } else {
+        cookie[13] |= mask;
+    }
+    dpm_state |= 0x90u;
+    e.wr(kRegIspZlsCtl, dpm_state);
+    e.wr(kRegDpmContext, ctx_val);
+    e.wr(kRegDpmPartial, 1u);
+    e.wr(kReg3dParamBase, offset + cookie[7] + extra);
+    if (!wait_ev) return true;
+    return kick_wait_clear(e, false, 0u, 0u, kRegEventStatus, wait_ev, wait_ev,
+                           kRegEventHostClear, wait_ev);
+}
+
+inline void oom_abort(SceneEnv& s, uint32_t* cookie, uint32_t& bca, uint32_t& rca, uint32_t& oflags) {
+    const HwEnv& e = s.k;
+    const uint32_t status = e.rd(kRegDpmStatus);
+    cookie[15] = status;
+    if (cookie[13] & 0x40000000u) {
+        if (!(status & 0x10u)) cookie[15] = 0x10u;
+        e.wrb(kRegDpmMode, 4u);
+    } else {
+        e.wrb(kRegDpmMode, (status & 0x10u) ? 4u : 2u);
+    }
+    bca = kActionRasterBlock;
+    rca = kActionTa;
+    oflags = kFireFlagXhwOom;
+    cookie[14] = 1u;
+}
+
+inline void oom_partial(SceneEnv& s, uint32_t* cookie) {
+    const HwEnv& e = s.k;
+    uint32_t save[16]{};
+    const bool save_all = (cookie[15] & 0x10u) != 0u;
+
+    e.wr(kRegDpmZlsEnable, ((cookie[15] >> 4) ^ 1u) & 1u);
+    set_alloc_mode(s, (s.alloc_mode & ~1u) | ((s.alloc_mode >> 1) & 1u));
+    e.wr(kRegDpmPageTable, s.oom_page_table);
+    e.wr(kRegDpmRequest, 1u);
+    if (!kick_wait_clear(e, false, 0u, 0u, kRegEventStatus, kEvDpmA, kEvDpmA,
+                         kRegEventHostClear, kEvDpmA)) {
+        e.wr(kRegDpmZlsEnable, 0u);
+        return;
+    }
+
+    const uint32_t slot = cookie[15] & 0xFu;
+    const uint32_t n = save_all ? ((cookie[0] == 0u) ? 4u : 16u) : 0u;
+    if (s.regions) {
+        if (save_all) {
+            for (uint32_t i = 0; i < n; ++i) save[i] = abi::le32_to_cpu(s.regions[i][1]) & 0xFFFF0000u;
+        } else {
+            save[slot] = abi::le32_to_cpu(s.regions[slot][1]) & 0xFFFF0000u;
+        }
+    }
+
+    set_alloc_mode(s, (s.alloc_mode & ~1u) | ((s.alloc_mode >> 2) & 1u));
+    e.wr(kRegDpmRequest, 1u);
+    if (!kick_wait_clear(e, false, 0u, 0u, kRegEventStatus, kEvDpmA, kEvDpmA,
+                         kRegEventHostClear, kEvDpmA)) {
+        e.wr(kRegDpmZlsEnable, 0u);
+        return;
+    }
+
+    if (s.regions) {
+        if (save_all) {
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t cur = abi::le32_to_cpu(s.regions[i][1]);
+                s.regions[i][1] = abi::cpu_to_le32((cur & 0xFFFFu) | save[i]);
+            }
+        } else {
+            const uint32_t cur = abi::le32_to_cpu(s.regions[slot][1]);
+            s.regions[slot][1] = abi::cpu_to_le32((cur & 0xFFFFu) | save[slot]);
+        }
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+
+    e.wr(kRegDpmRequest, 4u);
+    if (!kick_wait_clear(e, false, 0u, 0u, kRegEventStatus, kEvDpmB, kEvDpmB,
+                         kRegEventHostClear, kEvDpmB)) {
+        e.wr(kRegDpmZlsEnable, 0u);
+        return;
+    }
+    e.wr(kRegDpmRequest2, 2u);
+    if (!kick_wait_clear(e, false, 0u, 0u, kRegEventStatus, kEvDpmD, kEvDpmD,
+                         kRegEventHostClear, kEvDpmD)) {
+        e.wr(kRegDpmZlsEnable, 0u);
+        return;
+    }
+
+    e.wr(kRegDpmZlsEnable, 0u);
+    if (((e.rd(kRegDpmTaLocalB) & 0xFFFFu) - (e.rd(kRegDpmFree) >> 16)) <= 0x1Fu) {
+        cookie[13] |= 0x40000000u;
+    } else {
+        cookie[13] &= ~0x40000000u;
+    }
+    e.wrb(kRegDpmMode, 1u);
+}
+
+inline void scene_switch_fire(SceneEnv& s, uint32_t fire_flags, uint32_t hw_context,
+                              uint32_t* cookie, uint32_t offset, uint32_t engine,
+                              uint32_t flags, const uint32_t* oom_cmds,
+                              uint32_t num_oom_cmds, uint32_t& rca) {
+    const HwEnv& e = s.k;
+    const uint32_t ctx_bit = (hw_context == 1u) ? 1u : 0u;
+    const uint32_t base = (s.alloc_mode & ~1u) | ctx_bit;
+
+    if (engine == kSceneEngineRaster) {
+        set_alloc_mode(s, (base & ~2u) | (ctx_bit << 1));
+        if ((flags & (kSceneFlagDirty | kSceneFlagComplete)) !=
+            (kSceneFlagDirty | kSceneFlagComplete)) {
+            return;
+        }
+        if (!scene_fire_common(s, cookie, 1, offset, flags, oom_cmds, num_oom_cmds, rca)) {
+            return;
+        }
+        zls_arm(s, cookie, offset);
+        kick_render(e);
+        return;
+    }
+    if (engine != kSceneEngineTa) return;
+
+    set_alloc_mode(s, (base & ~4u) | (ctx_bit << 2));
+
+    if (fire_flags & kFireFlagXhwOom) {
+        oom_partial(s, cookie);
+        return;
+    }
+
+    if (flags & kSceneFlagDirty) {
+        (void)scene_fire_common(s, cookie, 0, offset, flags, nullptr, 0u, rca);
+        zls_arm(s, cookie, offset);
+        kick_ta(e);
+        return;
+    }
+
+    e.wr(kRegTaParamBase, offset + cookie[8]);
+    e.wr(kRegDpmZlsEnable, 0u);
+    zls_arm(s, cookie, offset);
+    e.wr(kRegDpmRequest, 2u);
+    e.wr(kRegDpmRequest2, 2u);
+    e.wr(kRegTaCtrl2, 1u);
+    e.wrb(kRegTaStart, 0x80000000u);
+    if (flags & kSceneFlagSetup) {
+        (void)emit_scene_setup(e, cookie, offset);
+        e.wr(kRegTaState, 0u);
+    }
+    (void)kick_wait_clear(e, false, 0u, 0u, kRegEventStatus, kEvTaSetup, kEvTaSetup,
+                          kRegEventHostClear, kEvTaSetup);
+    kick_ta(e);
+}
+
+inline void apply_stream(const HwEnv& e, const uint32_t* s, uint32_t dwords) {
+    for (uint32_t i = 0; i + 1u < dwords; i += 2u) {
+        e.wr(s[i], s[i + 1u]);
+    }
+}
+
+inline void fire_ta(SceneEnv& sc, uint32_t hw_context,
+                    const uint32_t* ta, uint32_t ta_dwords,
+                    uint32_t* cookie, uint32_t offset,
+                    const uint32_t* oom, uint32_t oom_dwords,
+                    uint32_t fire_flags, uint32_t& rca) {
+    apply_stream(sc.k, ta, ta_dwords);
+    scene_switch_fire(sc, fire_flags, hw_context, cookie, offset,
+                      kSceneEngineTa, kSceneFlagSetup, oom, oom_dwords, rca);
+}
+
+inline void fire_raster(SceneEnv& sc, uint32_t hw_context,
+                        const uint32_t* ras, uint32_t ras_dwords,
+                        uint32_t* cookie, uint32_t offset,
+                        const uint32_t* oom, uint32_t oom_dwords,
+                        uint32_t fire_flags, uint32_t& rca) {
+    if (sc.isp_reset) {
+        sc.k.wr(kRegSoftReset, kResetIsp);
+        sc.k.wr(kRegSoftReset, 0u);
+    }
+    apply_stream(sc.k, ras, ras_dwords);
+    rca = kActionReturn;
+    scene_switch_fire(sc, fire_flags, hw_context, cookie, offset,
+                      kSceneEngineRaster,
+                      kSceneFlagSetup | kSceneFlagSetupOnly | kSceneFlagDirty | kSceneFlagComplete,
+                      oom, oom_dwords, rca);
+}
+
+// Returns: 0 = event arrived, 1 = hard DPM OOM, -1 = timeout.
+inline int wait_event_oom(const HwEnv& e, uint32_t ev, uint32_t timeout_us) {
+    const uint64_t start = e.time_us();
+    uint32_t spins = 0u;
+    for (;;) {
+        const uint32_t st = e.rd(kRegEventStatus);
+        if ((st & ev) == ev) {
+            e.wr(kRegEventHostClear, ev | (st & kEvOomMask));
+            return 0;
+        }
+        if (st & kEvOomHard) {
+            e.wr(kRegEventHostClear, st & kEvOomMask);
+            return 1;
+        }
+        if (st & kEvDpmMemThresh) {
+            e.wr(kRegEventHostClear, kEvDpmMemThresh);
+        }
+        if (e.now_us) {
+            if ((spins >= kEventSpinMax || (spins & 0xFFu) == 0u) &&
+                (e.time_us() - start) >= timeout_us) {
+                return -1;
+            }
+        } else if (spins >= timeout_us * 16u) {
+            return -1;
+        }
+        ++spins;
+        if (spins >= kEventSpinMax) e.sleep_us(50u);
+    }
+}
+
+inline bool wait_event_no_oom(const HwEnv& e, uint32_t ev, uint32_t timeout_us) {
+    for (uint32_t tries = 0; tries < 16u; ++tries) {
+        const int r = wait_event_oom(e, ev, timeout_us);
+        if (r == 0) return true;
+        if (r < 0) return false;
+    }
+    return false;
+}
+
+inline bool wait_event(const HwEnv& e, uint32_t ev, uint32_t timeout_us) {
+    if (!poll_reg(e, kRegEventStatus, ev, ev, timeout_us, kEventSpinMax)) return false;
+    const uint32_t st = e.rd(kRegEventStatus);
+    e.wr(kRegEventHostClear, ev | (st & kEvOomMask));
+    return true;
+}
+
 // --- 2D Blitter Helpers (sgx_twod.h) ---
 inline uint32_t twod_format_for_bpp(uint32_t bpp_bytes) {
     switch (bpp_bytes) {

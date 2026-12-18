@@ -1670,6 +1670,9 @@ FB_DRV_OBJS := \
 	$(GEN6_OBJS) \
 	$(USER_DIR)/fb_i915.o \
 	$(USER_DIR)/fb_pvr_sgx.o \
+	$(USER_DIR)/fb_pvr_sgx_usse.o \
+	$(USER_DIR)/fb_pvr_sgx_frame.o \
+	$(USER_DIR)/fb_pvr_sgx_pipe.o \
 	$(USER_DIR)/fb_poulsbo.o \
 	$(USER_DIR)/fb_i965.o \
 	$(USER_DIR)/fb_virgl.o \
@@ -1848,11 +1851,27 @@ $(USER_DIR)/fb_i915.o: gpu/drivers/intel-i915/driver.cc gpu/drivers/intel-i915/m
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/fb_pvr_sgx.o: gpu/drivers/pvr-sgx/sgx.cc gpu/drivers/pvr-sgx/sgx.h gpu/drivers/pvr-sgx/hw.h gpu/drivers/pvr-sgx/mmu.h gpu/drivers/pvr-sgx/regs.h include/abi/endian.h
+PVR_SGX_HDRS := gpu/drivers/pvr-sgx/regs.h gpu/drivers/pvr-sgx/mmu.h gpu/drivers/pvr-sgx/hw.h \
+	gpu/drivers/pvr-sgx/state.h gpu/drivers/pvr-sgx/usse.h gpu/drivers/pvr-sgx/frame.h \
+	gpu/drivers/pvr-sgx/sgx.h gpu/drivers/pvr-sgx/pipe.h include/abi/endian.h
+
+$(USER_DIR)/fb_pvr_sgx.o: gpu/drivers/pvr-sgx/sgx.cc $(PVR_SGX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_poulsbo.o: gpu/drivers/intel-poulsbo/driver.cc gpu/drivers/intel-common/display_i915.h gpu/drivers/pvr-sgx/sgx.h gpu/drivers/pvr-sgx/hw.h gpu/drivers/pvr-sgx/mmu.h gpu/drivers/pvr-sgx/regs.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_pvr_sgx_usse.o: gpu/drivers/pvr-sgx/usse.cc $(PVR_SGX_HDRS) gpu/core/ir/ir.h gpu/core/state.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_pvr_sgx_frame.o: gpu/drivers/pvr-sgx/frame.cc $(PVR_SGX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_pvr_sgx_pipe.o: gpu/drivers/pvr-sgx/pipe.cc $(PVR_SGX_HDRS) $(FB_DRV_H) gpu/core/pipe.h gpu/core/state.h gpu/core/ir/ir.h gpu/core/util/format.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_poulsbo.o: gpu/drivers/intel-poulsbo/driver.cc gpu/drivers/intel-common/display_i915.h $(PVR_SGX_HDRS) $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 

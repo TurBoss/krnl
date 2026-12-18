@@ -5,10 +5,12 @@
 
 #include "abi/drm.h"
 #include "common/klog.h"
+#include "common/shm_map.h"
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
 #include "drivers/fb_drv.h"
 #include "drivers/intel-common/display_i915.h"
+#include "drivers/pvr-sgx/pipe.h"
 #include "drivers/pvr-sgx/sgx.h"
 
 namespace fb {
@@ -52,8 +54,9 @@ struct PoulsboDev {
     bool            cursor_ready = false;
     bool            cursor_visible = false;
 
-    // Reusable PowerVR SGX535 core
+    // Reusable PowerVR SGX535 core & 3D raster pipe
     pvr::sgx::Device sgx{};
+    pvr::sgx::Pipe  sgx_pipe{};
     bool            sgx_vram_mapped = false;
     uint32_t        sgx_mapped_bytes = 0;
 };
@@ -97,6 +100,59 @@ void psb_sgx_dma_free_page(void* ctx, uintptr_t va) {
     auto* d = reinterpret_cast<PoulsboDev*>(ctx);
     if (!d || !d->ring || va == 0) return;
     (void)usr::ring_call(*d->ring, usr::make_sqe(abi::OpCode::kUnmap, 0, va, pvr::sgx::kMmuPageBytes, 0, 142));
+}
+
+bool psb_sgx_dma_alloc_buf(void* ctx, uint32_t pages, uint32_t* out_pas, uintptr_t& out_va, uint32_t& out_handle) {
+    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
+    if (!d || !d->ring || pages == 0u || !out_pas) return false;
+    abi::IoRing& ring = *d->ring;
+    const uint64_t bytes = uint64_t{pages} * pvr::sgx::kMmuPageBytes;
+    if (bytes > 0xFFFFFFFFULL) return false;
+
+    abi::Sqe create = usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(bytes), abi::kShmDmaPages, 143);
+    create.aux[2] = uint64_t{1} << 32; // every page < 4 GiB for 32-bit SGX MMU
+    const int32_t id = usr::ring_call(ring, create);
+    if (id <= 0) return false;
+
+    const uintptr_t va = usr::shm_map(ring, static_cast<uint32_t>(id), static_cast<uint32_t>(bytes));
+    if (va == 0) {
+        usr::shm_unmap(ring, static_cast<uint32_t>(id));
+        return false;
+    }
+
+    uint64_t pas[abi::kDmaAllocMaxPages]{};
+    uint32_t done = 0u;
+    while (done < pages) {
+        uint32_t batch = pages - done;
+        if (batch > abi::kDmaAllocMaxPages) batch = abi::kDmaAllocMaxPages;
+        abi::Sqe pin = usr::make_sqe(abi::OpCode::kDmaAlloc, static_cast<uint32_t>(id), 0,
+                                     batch * pvr::sgx::kMmuPageBytes, abi::kDmaShmPages, 144);
+        pin.offset = uint64_t{done} * pvr::sgx::kMmuPageBytes;
+        pin.aux[0] = reinterpret_cast<uintptr_t>(pas);
+        pin.aux[2] = uint64_t{1} << 32;
+        if (usr::ring_call(ring, pin) != 0) {
+            usr::shm_unmap(ring, static_cast<uint32_t>(id));
+            return false;
+        }
+        for (uint32_t i = 0; i < batch; ++i) {
+            if (pas[i] == 0 || pas[i] + pvr::sgx::kMmuPageBytes > 0x100000000ULL) {
+                usr::shm_unmap(ring, static_cast<uint32_t>(id));
+                return false;
+            }
+            out_pas[done + i] = static_cast<uint32_t>(pas[i]);
+        }
+        done += batch;
+    }
+
+    out_va = va;
+    out_handle = static_cast<uint32_t>(id);
+    return true;
+}
+
+void psb_sgx_dma_free_buf(void* ctx, uint32_t handle, uintptr_t /*va*/, uint32_t /*pages*/) {
+    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
+    if (!d || !d->ring || handle == 0) return;
+    usr::shm_unmap(*d->ring, handle);
 }
 
 void psb_sgx_cache_flush(void*, const void* addr, size_t bytes) {
@@ -363,8 +419,14 @@ void psb_hw_status(FbDev* self, gpu::Vec<char>& out) {
         append_hex32(out, d->sgx.core_rev());
         append_str(out, " twod=");
         append_u32(out, d->sgx.twod_ready() ? 1u : 0u);
+        append_str(out, " threed=");
+        append_u32(out, d->sgx.threed_ready() ? 1u : 0u);
         append_str(out, " jobs=");
         append_u32(out, d->sgx.twod_jobs());
+        append_str(out, " frames=");
+        append_u32(out, d->sgx.threed_frames());
+        append_str(out, " oom=");
+        append_u32(out, d->sgx.threed_ooms());
         append_str(out, " faults=");
         append_u32(out, d->sgx.fault_count());
     }
@@ -383,6 +445,8 @@ void psb_init_sgx(PoulsboDev& d) {
     ops.delay_us         = psb_sgx_delay_us;
     ops.dma_alloc_page   = psb_sgx_dma_alloc_page;
     ops.dma_free_page    = psb_sgx_dma_free_page;
+    ops.dma_alloc_buf    = psb_sgx_dma_alloc_buf;
+    ops.dma_free_buf     = psb_sgx_dma_free_buf;
     ops.cache_clean      = psb_sgx_cache_flush;
     ops.cache_invalidate = psb_sgx_cache_flush;
 
@@ -420,12 +484,19 @@ void psb_init_sgx(PoulsboDev& d) {
         d.base.hw_info      = "poulsbo-sgx535-disp";
     }
 
+    // Bring up SGX535 3D TA/ISP/TSP/USSE pipeline and attach hardware rasterizer to FbDev.
+    if (d.sgx.init_3d() && d.sgx_pipe.init(&d.sgx, d.sgx_vram_mapped)) {
+        d.sgx_pipe.attach(d.base);
+        d.base.hw_info = "poulsbo-sgx535-3d";
+    }
+
     if (d.ring) {
         usr::KlogLine(*d.ring)
             .s("[poulsbo] ").s(d.sgx.core_name())
             .s(" id=0x").x(d.sgx.core_id(), 8)
             .s(" rev=0x").x(d.sgx.core_rev(), 8)
             .s(" twod=").u(d.sgx.twod_ready() ? 1u : 0u)
+            .s(" threed=").u(d.sgx.threed_ready() ? 1u : 0u)
             .s(" mapped_kb=").u(d.sgx_mapped_bytes >> 10);
     }
 }
