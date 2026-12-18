@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/cursor.h"
+#include "common/drm2d.h"
 #include "common/ring_client.h"
 #include "common/vec.h"
 
@@ -88,6 +89,8 @@ struct WmState {
     int32_t  focused = -1;
     uint32_t redraws = 0;
     usr::Vec<char> cursor_file;
+    usr::Drm2d* drm = nullptr;
+    bool drm_ready = false;
 
     void fb_cmd(abi::IoRing& ring, const char* cmd, size_t len) {
         if (fbctl_fd < 0 || len == 0) return;
@@ -97,6 +100,13 @@ struct WmState {
     }
 
     void draw_rect(abi::IoRing& ring, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
+        if (drm_ready && drm) {
+            if (drm->room() < 16u) (void)drm->submit();
+            drm->begin(abi::GpuCmdOp::kFillRect);
+            drm->put(abi::kDrmHandleScanout, x, y, w, h, rgb);
+            drm->end();
+            return;
+        }
         char buf[64]{};
         size_t p = usr::append_str(buf, 0, "rect ");
         p = usr::append_uint(buf, p, x); buf[p++] = ' ';
@@ -179,6 +189,7 @@ struct WmState {
             draw_window(ring, static_cast<size_t>(focused));
         }
         update_cursor(ring);
+        if (drm_ready && drm) (void)drm->submit();
         ++redraws;
     }
 
@@ -260,7 +271,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
     }
 
-    // Create default terminal window and render initial desktop
+    // Open batched DRM 2D channel if available, then create default terminal window
+    usr::Drm2d drm(ring);
+    wm.drm = &drm;
+    wm.drm_ready = drm.open();
     wm.create_window(ring, "krnl-term", 9, 0u, 0u);
 
     static constexpr char kWmPath[] = "/dev/wmctl";

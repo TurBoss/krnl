@@ -72,6 +72,9 @@ struct SDL_Renderer {
     usr::Drm2d drm{g_render_ring};
     Uint32 flags = 0;
     Uint32 back = 0; // frame under construction, shown by SDL_RenderPresent
+    Uint32 back_buf[2] = {0, 0};
+    uint32_t cur_buf = 0;
+    bool can_flip = false;
     Uint32 color = 0xff000000u;
     SDL_BlendMode blend = SDL_BLENDMODE_NONE;
     SDL_Texture* textures = nullptr;
@@ -124,7 +127,12 @@ void SDL_DestroyRenderer(SDL_Renderer* renderer) {
     if (!renderer) return;
     while (renderer->textures) SDL_DestroyTexture(renderer->textures);
     (void)renderer->drm.submit();
-    renderer->drm.destroy(renderer->back);
+    if (renderer->can_flip) {
+        renderer->drm.destroy(renderer->back_buf[0]);
+        renderer->drm.destroy(renderer->back_buf[1]);
+    } else {
+        renderer->drm.destroy(renderer->back);
+    }
     renderer->~SDL_Renderer();
     free(renderer);
 }
@@ -135,8 +143,20 @@ SDL_Renderer* SDL_CreateRenderer(SDL_Window* /*window*/, int /*index*/, Uint32 f
     void* mem = malloc(sizeof(SDL_Renderer));
     if (!mem) return nullptr;
     auto* r = new (mem, Placed{}) SDL_Renderer;
-    if (r->drm.open() && (r->drm.caps & abi::kDrmCapComposite) != 0u)
-        r->back = r->drm.create(Fmt2d::kXrgb8888, r->drm.width, r->drm.height);
+    if (r->drm.open() && (r->drm.caps & abi::kDrmCapComposite) != 0u) {
+        if ((r->drm.caps & abi::kDrmCapHwScanout) != 0u) {
+            r->back_buf[0] = r->drm.create(Fmt2d::kXrgb8888, r->drm.width, r->drm.height, 0u, abi::kGemFlagVram);
+            r->back_buf[1] = r->back_buf[0] ? r->drm.create(Fmt2d::kXrgb8888, r->drm.width, r->drm.height, 0u, abi::kGemFlagVram) : 0u;
+            if (r->back_buf[0] && r->back_buf[1]) {
+                r->can_flip = true;
+                r->back = r->back_buf[0];
+            } else {
+                r->drm.destroy(r->back_buf[0]);
+                r->back_buf[0] = r->back_buf[1] = 0u;
+            }
+        }
+        if (!r->back) r->back = r->drm.create(Fmt2d::kXrgb8888, r->drm.width, r->drm.height);
+    }
     if (!r->back) {
         SDL_DestroyRenderer(r);
         return nullptr;
@@ -317,12 +337,21 @@ void SDL_RenderPresent(SDL_Renderer* renderer) {
     if (!renderer) return;
     usr::Drm2d& drm = renderer->drm;
     if (drm.room() < 64) (void)drm.submit();
+    const uint32_t vsync = (renderer->flags & SDL_RENDERER_PRESENTVSYNC) != 0u ? abi::kPageFlipFlagVsync : 0u;
+    if (renderer->can_flip) {
+        drm.begin(GpuCmdOp::kPresent);
+        drm.put(renderer->back, 0u, 0u, drm.width, drm.height, vsync);
+        drm.end();
+        (void)drm.submit();
+        renderer->cur_buf ^= 1u;
+        renderer->back = renderer->back_buf[renderer->cur_buf];
+        return;
+    }
     drm.begin(GpuCmdOp::kBlit2d);
     drm.put(abi::kDrmHandleScanout, renderer->back, 0u, 0u, 0u, 0u, drm.width, drm.height);
     drm.end();
     drm.begin(GpuCmdOp::kPresent);
-    drm.put(abi::kDrmHandleScanout, 0u, 0u, drm.width, drm.height,
-            (renderer->flags & SDL_RENDERER_PRESENTVSYNC) != 0u ? abi::kPageFlipFlagVsync : 0u);
+    drm.put(abi::kDrmHandleScanout, 0u, 0u, drm.width, drm.height, vsync);
     drm.end();
     (void)drm.submit();
 }
