@@ -151,6 +151,7 @@ BlkDev* probe_virtio_blk_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+BlkDev* probe_floppy_isa(abi::IoRing& ring);
 
 // Disks of the USB service (USB Attached SCSI or Bulk-Only). Waits up to `wait_ms` for the service, false without it.
 bool usb_disks_attach(abi::IoRing& ring, uint32_t wait_ms);

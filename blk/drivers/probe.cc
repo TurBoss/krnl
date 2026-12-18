@@ -140,6 +140,7 @@ void probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
     if ((scan || (has_pci && !f.full())) && usb_disks_attach(ring, scan ? 0u : kServiceMs)) usb_disks_find(out, true);
     if (has_pci && !scan) f.probe_rows(pci.data(), kFireWire, false); // its host controller driver starts once only
     if (has_pci) f.probe_rows(pci.data(), kIde, false);
+    if (!scan && !f.full()) (void)f.add(probe_floppy_isa(ring), kNoPci);
 }
 
 } // namespace blk
