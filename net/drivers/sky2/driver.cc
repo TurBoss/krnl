@@ -21,7 +21,6 @@ constexpr uintptr_t kRegB2E0           = 0x011C; // RAM size in 4 KiB units (0 o
 constexpr uintptr_t kRegB2Y2ClkGate    = 0x011D; // Yukon-2 Clock Gating Control
 constexpr uintptr_t kRegB2Y2ClkCtrl    = 0x0120; // Yukon-2 Clock Frequency Control (32-bit)
 constexpr uintptr_t kRegB2TstCtrl1     = 0x0158; // Test Control 1 (config write unlock)
-constexpr uintptr_t kRegB7CfgSpc       = 0x0380; // Mirrored PCI config space
 constexpr uintptr_t kPciDevReg1        = 0x0040; // Device Register 1 (PHY power/coma)
 
 // Queue & Prefetch Unit bases
@@ -277,6 +276,14 @@ inline uintptr_t q_addr(uintptr_t q, uintptr_t reg)    { return kRegB8QRegs + q 
 inline uintptr_t pref_addr(uintptr_t q, uintptr_t reg) { return kRegY2B8PrefRegs + q + reg; }
 inline uintptr_t rb_addr(uintptr_t q, uintptr_t reg)   { return kRegB16RamRegs + q + reg; }
 
+uint32_t pci_cfg_read32(abi::IoRing& ring, uint32_t bdf, uint32_t reg) {
+    uint32_t val = 0;
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&val), sizeof(val), 4, 115);
+    q.aux[0] = bdf;
+    q.aux[1] = reg;
+    return usr::ring_call(ring, q) == 0 ? val : 0xFFFFFFFFu;
+}
+
 void pci_cfg_write_masked(abi::IoRing& ring, uint32_t bdf, uint32_t reg, uint32_t mask, uint32_t value) {
     abi::PciCfgWrite w{value, mask};
     abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), abi::kDevMapPciCfgWrite, 116);
@@ -488,7 +495,7 @@ void sky2_stop(NicDev* self, abi::IoRing& ring) {
     w16(d->mmio, kRegB0Ctst, kCsRstSet);
 }
 
-void sky2_init_phy(Sky2Dev* d) {
+void sky2_init_phy(Sky2Dev* d, abi::IoRing& ring) {
     const uintptr_t b = d->mmio;
     // Release GMAC first so GMAC SMI (MDIO) is out of reset when configuring the PHY
     w8(b, kRegGmacCtrl, kGmcRstSet);
@@ -497,11 +504,11 @@ void sky2_init_phy(Sky2Dev* d) {
     w16(b, kRegGmacLinkCtrl, kGmlcRstSet);
     w16(b, kRegGmacLinkCtrl, kGmlcRstClr);
 
-    // Release GPHY from reset (GPHY_CTRL is 8-bit on Yukon-2!)
+    // Release GPHY from reset (GPHY_CTRL is 8-bit on Yukon-2!) and give the PHY time to wake
     w8(b, kRegGphyCtrl, kGpcRstSet);
-    delay_spin(2000);
+    usr::sleep_ms(ring, 2);
     w8(b, kRegGphyCtrl, kGpcRstClr);
-    delay_spin(5000);
+    usr::sleep_ms(ring, 10);
 
     // Yukon-2 EC_U / UL_2 (0xB4 / 0xBA) and Optima rev 0 (0xBC) PHY AFE workarounds
     if (d->chip_id == kChipYukonEcU || d->chip_id == kChipYukonUl2) {
@@ -606,8 +613,6 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     pci_cfg_write_masked(ring, bdf, kPciDevReg3, 0xFFFFFFFFu, 0u);
     pci_cfg_write_masked(ring, bdf, kPciDevReg4, ~0x0000F100u, 0u);     // preserve P_ASPM_CONTROL_MSK
     pci_cfg_write_masked(ring, bdf, kPciDevReg5, ~(3u << 27), 0u);      // preserve P_CTL_TIM_VMAIN_AV_MSK
-    const uint32_t dev1 = r32(mmio, kRegB7CfgSpc + kPciDevReg1);
-    w32(mmio, kRegB7CfgSpc + kPciDevReg1, (dev1 & ~kPciY2Phy1Powd) | kPciY2Phy1Coma);
     w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOff);
     w8(mmio, kRegB0Ctst, kCsMrstClr);
     usr::sleep_ms(ring, 5);
@@ -696,7 +701,7 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w16(mmio, pref_addr(kQueueR1, kPrefPutIdx), d->rx_prod);
 
     // Bring up GPHY & GMAC
-    sky2_init_phy(d);
+    sky2_init_phy(d, ring);
     sky2_init_mac(d);
 
     // Enable Status BMU + Port 0 MAC/PHY interrupts
@@ -720,7 +725,7 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     (void)gm_phy_read(mmio, kPhyBmsr, &bmsr);
     usr::KlogLine(ring).s("sky2: Yukon-2 chip=0x").x(d->chip_id, 2).s(" rev=").u(d->chip_rev)
                        .s(" ctst=0x").x(r16(mmio, kRegB0Ctst), 4)
-                       .s(" dev1=0x").x(r32(mmio, kRegB7CfgSpc + kPciDevReg1), 8)
+                       .s(" dev1=0x").x(pci_cfg_read32(ring, bdf, static_cast<uint32_t>(kPciDevReg1)), 8)
                        .s(" smi=0x").x(gm_r16(mmio, kGmSmiCtrl), 4)
                        .s(" phy=").u(phy_ok ? 1u : 0u).s(":0x").x(phy_id, 4)
                        .s(" bmsr=0x").x(bmsr, 4)
