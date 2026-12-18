@@ -1477,13 +1477,13 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             const uint32_t lvl = arg(2), x = arg(3), y = arg(4), w = arg(5), h = arg(6);
             const uint64_t need_words = (static_cast<uint64_t>(w) * static_cast<uint64_t>(h) + 1u) / 2u;
             if (w > 0u && h > 0u && need_words <= static_cast<uint64_t>(words - 7u) &&
-                resolve_surface(dev, arg(1), &tex, cctx.file) && tex.bpp == 16u) {
+                resolve_surface(dev, arg(1), &tex, cctx.file) && tex.bpp == 16u &&
+                lvl < tex.mip_levels) {
                 const uint32_t lw = (tex.width >> lvl) ? (tex.width >> lvl) : 1u;
                 const uint32_t lh = (tex.height >> lvl) ? (tex.height >> lvl) : 1u;
                 const uint32_t lstride = (lvl == 0u) ? tex.stride : lw;
                 const uint32_t byte_off = (lvl == 0u) ? 0u : tex.mip_rel[lvl - 1u];
-                if (lvl < tex.mip_levels &&
-                    x <= lw && w <= lw - x && y <= lh && h <= lh - y) {
+                if (x <= lw && w <= lw - x && y <= lh && h <= lh - y) {
                     const auto* src16 = reinterpret_cast<const uint16_t*>(cmd + 28u);
                     if (tex.is_vram && dev->hw_upload_tex16 &&
                         dev->hw_upload_tex16(dev, tex.vram_off + byte_off, lstride, lh, x, y, w, h, src16)) {
@@ -1506,13 +1506,13 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
             const uint32_t lvl = arg(2), x = arg(3), y = arg(4), w = arg(5), h = arg(6);
             if (w > 0u && h > 0u &&
                 static_cast<uint64_t>(w) * static_cast<uint64_t>(h) <= static_cast<uint64_t>(words - 7u) &&
-                resolve_surface(dev, arg(1), &tex, cctx.file) && tex.bpp == 32u) {
+                resolve_surface(dev, arg(1), &tex, cctx.file) && tex.bpp == 32u &&
+                lvl < tex.mip_levels) {
                 const uint32_t lw = (tex.width >> lvl) ? (tex.width >> lvl) : 1u;
                 const uint32_t lh = (tex.height >> lvl) ? (tex.height >> lvl) : 1u;
                 const uint32_t lstride = (lvl == 0u) ? tex.stride : lw;
                 const uint32_t byte_off = (lvl == 0u) ? 0u : tex.mip_rel[lvl - 1u];
-                if (lvl < tex.mip_levels &&
-                    x <= lw && w <= lw - x && y <= lh && h <= lh - y) {
+                if (x <= lw && w <= lw - x && y <= lh && h <= lh - y) {
                     bool hw_ok = false;
                     if (dev->hw_upload_tex && tex.is_vram) {
                         uint32_t tmp[512];
@@ -1907,9 +1907,12 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     } else {
         // SHM-backed zero-copy CPU-mappable BO (one page)
         if (bytes > 4096u) return;
-        const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 201));
-        char* va = (sid > 0) ? map_client_shm(ring, static_cast<uint32_t>(sid)) : nullptr;
-        if (!va) return;
+        const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, cctx.client_pid, 0, 4096, 0, 201));
+        char* va = (sid > 0) ? map_client_shm(ring, static_cast<uint32_t>(sid), cctx.client_pid) : nullptr;
+        if (!va) {
+            if (sid > 0) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(sid), 0, 0, 0, 201));
+            return;
+        }
         for (size_t i = 0; i < 4096u; ++i) va[i] = 0;
         bo.flags |= abi::kGemFlagShm;
         bo.shm_id = static_cast<uint32_t>(sid);
@@ -1955,9 +1958,21 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32
             if (bo.in_vram || bo.shared) gpu_release(dev, bo.alloc, bo.alloc_sz, bo.sys, bo.shared ? bo.shm_id : 0u);
             else slab_free(ring, bo.alloc, bo.alloc_sz);
         }
+        const uint32_t single_shm = (!bo.shared && bo.shm_id != 0u) ? bo.shm_id : 0u;
+        const gpusrv::FileId owner_file = bo.owner;
         bo_account(bo, false);
         g_gem_index.erase(handle);
         bo = GemBo{};
+        if (single_shm != 0u) {
+            unmap_client_shm_id(ring, single_shm);
+            if (DrmClientCtx* c = find_drm_file(owner_file)) {
+                const size_t idx = shm_lower(c->allowed_shms, single_shm);
+                if (idx < c->allowed_shms.size() && c->allowed_shms[idx] == single_shm) {
+                    for (size_t k = idx + 1; k < c->allowed_shms.size(); ++k) c->allowed_shms[k - 1] = c->allowed_shms[k];
+                    c->allowed_shms.pop();
+                }
+            }
+        }
         gpusrv::pipe_bo_destroyed();
         return 0;
     }
@@ -2228,8 +2243,9 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             const bool as_2d = viewed && v.fmt != abi::Fmt2d::kNative && (raw || (v.flags & abi::kGemFlag2d) != 0u);
             const bool placed = viewed && dev->pipe_tex_read && gpusrv::bo_driver_layout(dev, v, cctx.pipe);
             if (placed && v.tex.levels > 1u) s.mip_levels = static_cast<uint8_t>(v.tex.levels); // only the size of a level matters
+            const bool compressed = viewed && gpu::pipe::fmt_info(v.tex.fmt).compressed;
             const bool fmt_ok = as_2d ? !req.levels && !(raw && s.bpp < 8u && (req.x & 7u))
-                                      : !raw && (s.bpp == 128u || s.bpp == 64u || s.bpp == 32u || s.bpp == 16u);
+                                      : !raw && !compressed && (s.bpp == 128u || s.bpp == 64u || s.bpp == 32u || s.bpp == 16u);
             const uint32_t words = !as_2d && s.bpp > 32u ? s.bpp / 32u : 1u; // of a texel in the client's buffer
             const bool drawn = viewed && req.handle != 0u && !(v.flags & abi::kGemFlag2d) && cctx.losses.cut; // 2D goes on with the CPU
             if ((placed || drawn) && file_lost(dev, cctx)) {
@@ -2266,6 +2282,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 if (!copied && !region) gpusrv::gpu_wait_idle(dev);
                 if (!fits) {
                     resp.status = abi::kErrNoMem;
+                } else if (!as_2d && (uint64_t{loff} + (uint64_t{req.y + rh - 1u} * lp + req.x + rw) * (s.bpp / 8u) > s.size)) {
+                    resp.status = abi::kErrInval;
                 } else {
                     // A virtual GPU may keep the rendered front/back buffer entirely on the host.
                     if (!copied && s.width == dev->width && s.height == dev->height && dev->hw_sync_front &&
