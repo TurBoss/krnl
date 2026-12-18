@@ -336,7 +336,14 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
             if (!image_view(b.tex, off, bytes, why) || !sampler_descriptor(d.isa, b, samp, why)) return why;
             if (!in_vram(d, b.tex.mem)) return "texture memory";
             const uint32_t last = b.tex.max_level < b.tex.levels - 1 ? b.tex.max_level : b.tex.levels - 1;
-            if (last > b.tex.base_level && b.samp.mip != abi::PipeMipFilter::kNone) return "mipmapped texture";
+            if (last > b.tex.base_level) {
+                if (last - b.tex.base_level > 15u) return "mipmapped texture";
+                for (uint32_t lvl = b.tex.base_level + 1u; lvl <= last; ++lvl) {
+                    P::Texture tk = b.tex;
+                    tk.base_level = static_cast<uint8_t>(lvl);
+                    if (!image_view(tk, off, bytes, why)) return why;
+                }
+            }
         }
     }
     // Vertex buffers in VRAM, formats, strides and alignment the typed V# takes.
@@ -503,6 +510,35 @@ bool images(Frame& f, const P::State& st, uint32_t stage, const S::Module& ir, u
         uint8_t* dst = t + kImageStride * s.unit;
         for (uint32_t i = 0; i < 8; ++i) abi::wr_le32(dst + 4 * i, v.words[i]);
         for (uint32_t i = 0; i < 4; ++i) abi::wr_le32(dst + 32 + 4 * i, samp[i]);
+        const uint32_t last = b.tex.max_level < b.tex.levels - 1 ? b.tex.max_level : b.tex.levels - 1;
+        if (b.tex.samples <= 1 && last > b.tex.base_level) {
+            const uint32_t count = last - b.tex.base_level + 1u;
+            uint64_t mip_mc = 0;
+            uint8_t* mt = f.alloc(32u + 32u * count, mip_mc, 64);
+            if (!mt) return false;
+            auto mdim = [](uint32_t n, uint32_t l) { return (n >> l) ? (n >> l) : 1u; };
+            const uint32_t flags = (count - 1u) | (static_cast<uint32_t>(b.samp.mip) << 4) | (1u << 6);
+            abi::wr_le32(mt + 0, gpu::fmath::bits(b.samp.min_lod));
+            abi::wr_le32(mt + 4, gpu::fmath::bits(b.samp.max_lod));
+            abi::wr_le32(mt + 8, gpu::fmath::bits(b.samp.lod_bias));
+            abi::wr_le32(mt + 12, flags);
+            abi::wr_le32(mt + 16, gpu::fmath::bits(static_cast<float>(mdim(b.tex.width, b.tex.base_level))));
+            abi::wr_le32(mt + 20, gpu::fmath::bits(static_cast<float>(mdim(b.tex.height, b.tex.base_level))));
+            const bool is3d = b.tex.target == abi::PipeTexTarget::k3D;
+            abi::wr_le32(mt + 24, gpu::fmath::bits(static_cast<float>(is3d ? mdim(b.tex.depth, b.tex.base_level) : 1u)));
+            abi::wr_le32(mt + 28, 0);
+            for (uint32_t k = 0; k < count; ++k) {
+                P::Texture tk = b.tex;
+                tk.base_level = static_cast<uint8_t>(b.tex.base_level + k);
+                ImageView vk;
+                if (!image_descriptor(f.d.isa, tk, vram_mc(f.d, b.tex.mem.vram), vk, why)) return false;
+                for (uint32_t i = 0; i < 8; ++i) abi::wr_le32(mt + 32u + 32u * k + 4 * i, vk.words[i]);
+            }
+            abi::wr_le32(dst + 48, static_cast<uint32_t>(mip_mc));
+            abi::wr_le32(dst + 52, static_cast<uint32_t>(mip_mc >> 32));
+            abi::wr_le32(dst + 56, flags);
+            abi::wr_le32(dst + 60, 0);
+        }
     }
     return true;
 }

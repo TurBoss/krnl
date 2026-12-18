@@ -96,7 +96,7 @@ struct Layout {
         }
         if (!ir.samplers.empty()) {
             if (!device) return false;
-            uint32_t units = 1;
+            uint32_t units = 1, mip_need = 0;
             for (const auto& smp : ir.samplers) {
                 if (smp.unit >= P::kMaxUnits) return false;
                 if (uint32_t{smp.unit} + 1u > units) units = uint32_t{smp.unit} + 1u;
@@ -109,13 +109,22 @@ struct Layout {
                 const uint64_t ptr = host(b.tex.mem.vram);
                 if (!device->resident(ptr, b.tex.mem.size)) return false;
                 const uint32_t last = b.tex.max_level < b.tex.levels - 1 ? b.tex.max_level : b.tex.levels - 1;
-                if (last > b.tex.base_level && b.samp.mip != abi::PipeMipFilter::kNone) return false;
+                if (b.tex.samples <= 1 && last > b.tex.base_level) {
+                    if (last - b.tex.base_level > 15u) return false;
+                    for (uint32_t lvl = b.tex.base_level + 1u; lvl <= last; ++lvl) {
+                        P::Texture tk = b.tex;
+                        tk.base_level = static_cast<uint8_t>(lvl);
+                        if (!image_view(tk, off, bytes, why)) return false;
+                    }
+                    mip_need += ((32u + 32u * (last - b.tex.base_level + 1u)) + 63u) & ~63u;
+                }
             }
-            const uint32_t need = (units * 64u + 255u) & ~255u;
-            if (need > kArena - end) return false;
+            const uint32_t need = ((units * 64u + 63u) & ~63u) + mip_need;
+            const uint32_t need_aligned = (need + 255u) & ~255u;
+            if (need_aligned > kArena - end) return false;
             img_table_off = end;
             img_units = units;
-            end += need;
+            end += need_aligned;
         }
         return true;
     }
@@ -163,6 +172,7 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
     } else if (layout.img_units && ir && st) {
         uint8_t* itab = cpu + layout.img_table_off;
         __builtin_memset(itab, 0, layout.img_units * 64u);
+        uint32_t mip_pos = (layout.img_units * 64u + 63u) & ~63u;
         for (const auto& smp : ir->samplers) {
             const auto& b = st->tex[2][smp.unit];
             if (!b.bound()) continue;
@@ -174,6 +184,36 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
             uint8_t* dst = itab + 64u * smp.unit;
             for (uint32_t i = 0; i < 8; ++i) abi::wr_le32(dst + 4 * i, v.words[i]);
             for (uint32_t i = 0; i < 4; ++i) abi::wr_le32(dst + 32 + 4 * i, samp[i]);
+            const uint32_t last = b.tex.max_level < b.tex.levels - 1 ? b.tex.max_level : b.tex.levels - 1;
+            if (b.tex.samples <= 1 && last > b.tex.base_level) {
+                const uint32_t count = last - b.tex.base_level + 1u;
+                const uint64_t mip_mc = table + layout.img_table_off + mip_pos;
+                uint8_t* mt = itab + mip_pos;
+                mip_pos += ((32u + 32u * count) + 63u) & ~63u;
+                auto mdim = [](uint32_t n, uint32_t l) { return (n >> l) ? (n >> l) : 1u; };
+                const uint32_t flags = (count - 1u) | (static_cast<uint32_t>(b.samp.mip) << 4) | (1u << 6);
+                auto fbits = [](float v) { return __builtin_bit_cast(uint32_t, v); };
+                abi::wr_le32(mt + 0, fbits(b.samp.min_lod));
+                abi::wr_le32(mt + 4, fbits(b.samp.max_lod));
+                abi::wr_le32(mt + 8, fbits(b.samp.lod_bias));
+                abi::wr_le32(mt + 12, flags);
+                abi::wr_le32(mt + 16, fbits(static_cast<float>(mdim(b.tex.width, b.tex.base_level))));
+                abi::wr_le32(mt + 20, fbits(static_cast<float>(mdim(b.tex.height, b.tex.base_level))));
+                const bool is3d = b.tex.target == abi::PipeTexTarget::k3D;
+                abi::wr_le32(mt + 24, fbits(static_cast<float>(is3d ? mdim(b.tex.depth, b.tex.base_level) : 1u)));
+                abi::wr_le32(mt + 28, 0);
+                for (uint32_t k = 0; k < count; ++k) {
+                    P::Texture tk = b.tex;
+                    tk.base_level = static_cast<uint8_t>(b.tex.base_level + k);
+                    ImageView vk;
+                    if (!image_descriptor(d.isa, tk, mc, vk, why)) return false;
+                    for (uint32_t i = 0; i < 8; ++i) abi::wr_le32(mt + 32u + 32u * k + 4 * i, vk.words[i]);
+                }
+                abi::wr_le32(dst + 48, static_cast<uint32_t>(mip_mc));
+                abi::wr_le32(dst + 52, static_cast<uint32_t>(mip_mc >> 32));
+                abi::wr_le32(dst + 56, flags);
+                abi::wr_le32(dst + 60, 0);
+            }
         }
     }
     if (!queue_dispatch(d, d.queue, a)) {

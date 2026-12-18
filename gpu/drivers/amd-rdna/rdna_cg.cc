@@ -807,7 +807,8 @@ bool image_dims(S::TexTarget t, ImageDims& out) {
 bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t dst,
                    uint32_t sbase, bool is_fs, const char*& why) {
     using S::Op;
-    constexpr uint32_t kImage = 88, kSampler = 96, kScratch = 10, kImageStride = 64;
+    constexpr uint32_t kMipPtr = 72, kMipMeta = 74, kMipHdr = 76, kExecSave = 84, kWaveMask = 85,
+                       kCurLod = 86, kOff = 87, kImage = 88, kSampler = 96, kScratch = 10, kImageStride = 64;
     ImageDims d;
     const bool offset = S::has_tex_offset(i);
     if (!image_dims(i.target, d) || (offset && (i.op == Op::kTxs || i.op == Op::kTxp))) return (why = "texture target"), false;
@@ -835,27 +836,41 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         if (!sampled || (i.op == Op::kTxp && d.ref >= 3)) return (why = "shadow texture op"), false;
         op10 += 8, op11 += 5; // IMAGE_SAMPLE_C*
     }
-    // Address order: offset, bias, z_compare, derivatives, coordinates, layer, LOD.
     const uint32_t base = ops + 12;
-    uint32_t n = 0;
-    auto at = [&] { return base + n++; };
-    if (i.op == Op::kTxs) {
-        if (d.ms) enc.imm(at(), 0);
-        else enc.copy(at(), ops);
-    } else {
+    auto emit_img = [&](uint32_t o10, uint32_t o11, bool smp, uint32_t out_r) {
+        const uint32_t samp = smp ? kSampler / 4 : 0;
+        if (enc.gfx11()) {
+            enc.word(0xf0000f00u | o11 << 18 | uint32_t{d.dim} << 2 | (smp ? 0 : 1u << 7));
+            enc.word(base | out_r << 8 | (kImage / 4) << 16 | samp << 26);
+        } else {
+            enc.word(0xf0000f00u | o10 << 18 | uint32_t{d.dim} << 3 | (smp ? 0 : 1u << 12));
+            enc.word(base | out_r << 8 | (kImage / 4) << 16 | samp << 21);
+        }
+        enc.wait_vm();
+    };
+    auto build_addr = [&](bool mip_mode, uint32_t& coord_start) -> uint32_t {
+        uint32_t n = 0;
+        auto at = [&] { return base + n++; };
+        coord_start = 0;
+        if (i.op == Op::kTxs) {
+            if (d.ms || mip_mode) enc.imm(at(), 0);
+            else enc.copy(at(), ops);
+            return n;
+        }
         if (i.op == Op::kTxp) enc.v1(isa::Rcp, kScratch, isa::v(ops + 3));
         if (offset && sampled)
             enc.imm(at(), (uint32_t(i.offset[0]) & 63) | (uint32_t(i.offset[1]) & 63) << 8 | (uint32_t(i.offset[2]) & 63) << 16);
-        if (i.op == Op::kTxb) enc.copy(at(), ops + 4);
+        if (!mip_mode && i.op == Op::kTxb) enc.copy(at(), ops + 4);
         if (d.ref >= 0) {
             const uint32_t r = at();
             if (i.op == Op::kTxp) enc.v2(isa::Mul, r, isa::v(ops + d.ref), kScratch);
             else enc.copy(r, ops + d.ref);
         }
-        if (i.op == Op::kTxd) {
+        if (!mip_mode && i.op == Op::kTxd) {
             for (uint32_t k = 0; k < d.coords; ++k) enc.copy(at(), ops + 4 + k);
             for (uint32_t k = 0; k < d.coords; ++k) enc.copy(at(), ops + 8 + k);
         }
+        coord_start = n;
         if (d.cube) {
             const uint32_t u = at(), vr = at(), id = at();
             enc.cube(3, kScratch, ops, ops + 1, ops + 2); // ma = 2 * max(|x|,|y|,|z|)
@@ -889,8 +904,9 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
                 } else enc.copy(r, ops + d.coords);
             }
         }
-        if (i.op == Op::kTxl || i.op == Op::kTxf) enc.copy(at(), ops + 4);
-    }
+        if (!mip_mode && (i.op == Op::kTxl || i.op == Op::kTxf)) enc.copy(at(), ops + 4);
+        return n;
+    };
     const uint32_t table = i.unit * kImageStride;
     enc.word(0xf40c0000u | (kImage << 6) | (sbase >> 1)); // S_LOAD_DWORDX8 s[88:95], s[sbase:sbase+1]
     enc.word((enc.gfx11() ? 0xf8000000u : 0xfa000000u) | table);
@@ -898,16 +914,156 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         enc.word(0xf4080000u | (kSampler << 6) | (sbase >> 1)); // S_LOAD_DWORDX4 s[96:99], s[sbase:sbase+1]
         enc.word((enc.gfx11() ? 0xf8000000u : 0xfa000000u) | (table + 32));
     }
-    enc.wait_lgkm();
-    const uint32_t samp = sampled ? kSampler / 4 : 0;
-    if (enc.gfx11()) {
-        enc.word(0xf0000f00u | op11 << 18 | uint32_t{d.dim} << 2 | (sampled ? 0 : 1u << 7));
-        enc.word(base | dst << 8 | (kImage / 4) << 16 | samp << 26);
-    } else {
-        enc.word(0xf0000f00u | op10 << 18 | uint32_t{d.dim} << 3 | (sampled ? 0 : 1u << 12));
-        enc.word(base | dst << 8 | (kImage / 4) << 16 | samp << 21);
+    if (d.ms) {
+        enc.wait_lgkm();
+        uint32_t cs = 0;
+        build_addr(false, cs);
+        emit_img(op10, op11, sampled, dst);
+        return enc.ok;
     }
-    enc.wait_vm();
+    // Load mip metadata (ptr[0..1], info, 0) from the unit's upper 16 bytes.
+    enc.word(0xf4080000u | (kMipPtr << 6) | (sbase >> 1)); // S_LOAD_DWORDX4 s[72:75], s[sbase:sbase+1]
+    enc.word((enc.gfx11() ? 0xf8000000u : 0xfa000000u) | (table + 48));
+    enc.wait_lgkm();
+    auto s_and_imm = [&](uint32_t sd, uint32_t sa, uint32_t imm) {
+        const uint32_t op = enc.gfx11() ? 0x8b000000u : 0x87000000u;
+        const uint32_t sel = isa::Encoder::selector(imm);
+        enc.word(op | (sd << 16) | (sel << 8) | sa);
+        if (sel == isa::kLit) enc.word(imm);
+    };
+    auto s_lshl_imm = [&](uint32_t sd, uint32_t sa, uint32_t sh) {
+        enc.word((enc.gfx11() ? 0x84000000u : 0x8e000000u) | (sd << 16) | ((isa::kZero + sh) << 8) | sa);
+    };
+    auto s_xor = [&](uint32_t sd, uint32_t sa, uint32_t sb) {
+        enc.word((enc.gfx11() ? 0x8d000000u : 0x89000000u) | (sd << 16) | (sb << 8) | sa);
+    };
+    auto br_placeholder = [&](uint32_t op10_br, uint32_t op11_br) -> size_t {
+        enc.before_branch();
+        const size_t at = enc.code.size();
+        enc.word(enc.gfx11() ? op11_br : op10_br);
+        return at;
+    };
+    auto patch_br = [&](size_t at) {
+        const size_t fwd = enc.code.size() - at - 1;
+        if (fwd > 32767u) enc.ok = false;
+        else if (at < enc.code.size()) enc.code[at] |= static_cast<uint16_t>(fwd);
+    };
+    // Sampled ops take the mip path when mip_filter != None (bits 5:4); kTxf/kTxs when has_mip (bit 6).
+    s_and_imm(kOff, kMipMeta, sampled ? 0x30u : 0x40u);
+    const size_t br_mip = br_placeholder(0xbf850000u, 0xbfa20000u); // S_CBRANCH_SCC1 mip_path
+    // Fast single-level path
+    uint32_t cs = 0;
+    build_addr(false, cs);
+    emit_img(op10, op11, sampled, dst);
+    const size_t br_done_single = br_placeholder(0xbf820000u, 0xbfa00000u); // S_BRANCH done
+    // Mipmapped path: load 32-byte header (min_lod, max_lod, lod_bias, flags, w0, h0, d0, 0).
+    patch_br(br_mip);
+    enc.word(0xf40c0000u | (kMipHdr << 6) | (kMipPtr >> 1)); // S_LOAD_DWORDX8 s[76:83], s[72:73], 0
+    enc.word(enc.gfx11() ? 0xf8000000u : 0xfa000000u);
+    enc.wait_lgkm();
+    s_and_imm(kMipHdr + 7, kMipHdr + 3, 15u); // s83 = max_idx
+    auto waterfall = [&](uint32_t v_lod, uint32_t o10, uint32_t o11, bool smp, uint32_t out_r) {
+        enc.smov(kExecSave, isa::kExec);
+        const size_t loop = enc.code.size();
+        enc.word(0x7e000000u | (kCurLod << 17) | (2u << 9) | isa::v(v_lod)); // V_READFIRSTLANE_B32 s86, v_lod
+        enc.cmp(isa::IEq, kCurLod, v_lod);
+        enc.mask(kWaveMask);
+        s_lshl_imm(kOff, kCurLod, 5u); // * 32
+        enc.word(0xf40c0000u | (kImage << 6) | (kMipPtr >> 1)); // S_LOAD_DWORDX8 s[88:95], s[72:73], s87 offset:32
+        enc.word((kOff << 25) | 32u);
+        enc.wait_lgkm();
+        emit_img(o10, o11, smp, out_r);
+        s_xor(isa::kExec, isa::kExec, kWaveMask);
+        enc.repeat(loop);
+        enc.smov(isa::kExec, kExecSave);
+    };
+    const uint32_t v_lod_f = ops + 19, v_lod0 = ops + 20, v_lod1 = ops + 21, v_frac = ops + 22,
+                   v_c1 = ops + 23, v_tmp = ops + 27;
+    if (!sampled) {
+        // kTxf / kTxs: explicit integer LOD; out-of-range LOD returns zero.
+        enc.copy(v_lod0, i.op == Op::kTxs ? ops : ops + 4);
+        for (uint32_t c = 0; c < 4; ++c) enc.imm(dst + c, 0);
+        enc.cmp(isa::UGe, kMipHdr + 7, v_lod0); // max_idx >= v_lod0
+        enc.smov(kWaveMask, isa::kExec);
+        enc.narrow();
+        const size_t br_oob = br_placeholder(0xbf880000u, 0xbfa50000u); // S_CBRANCH_EXECZ
+        uint32_t mcs = 0;
+        build_addr(true, mcs);
+        const uint32_t lo10 = i.op == Op::kTxs ? 14u : 0u, lo11 = i.op == Op::kTxs ? 23u : 0u;
+        waterfall(v_lod0, lo10, lo11, false, dst);
+        patch_br(br_oob);
+        enc.smov(isa::kExec, kWaveMask);
+        patch_br(br_done_single);
+        return enc.ok;
+    }
+    // Sampled mipmapped op: build coords at base, compute LOD, then sample level(s) via IMAGE_SAMPLE_L(_C)(_O).
+    uint32_t mcs = 0;
+    const uint32_t lod_slot = base + build_addr(true, mcs);
+    const uint32_t d_coords = d.cube ? 2u : d.coords;
+    if (i.op == Op::kTxl) {
+        enc.copy(v_lod_f, ops + 4);
+    } else if (!is_fs && i.op != Op::kTxd) {
+        enc.v1(isa::Mov, v_lod_f, kMipHdr + 2); // lod_bias
+    } else {
+        enc.imm(v_c1, 0); // dx2
+        enc.imm(v_c1 + 1, 0); // dy2
+        for (uint32_t k = 0; k < d_coords; ++k) {
+            const uint32_t sz = kMipHdr + 4 + k;
+            if (i.op == Op::kTxd) {
+                enc.v2(isa::Mul, v_tmp, sz, ops + 4 + k);
+                enc.fma(v_c1, v_tmp, v_tmp, isa::v(v_c1));
+                enc.v2(isa::Mul, v_tmp, sz, ops + 8 + k);
+                enc.fma(v_c1 + 1, v_tmp, v_tmp, isa::v(v_c1 + 1));
+            } else {
+                enc.quad_diff(v_tmp, base + mcs + k, v_c1 + 2, false);
+                enc.v2(isa::Mul, v_tmp, sz, v_tmp);
+                enc.fma(v_c1, v_tmp, v_tmp, isa::v(v_c1));
+                enc.quad_diff(v_tmp, base + mcs + k, v_c1 + 2, true);
+                enc.v2(isa::Mul, v_tmp, sz, v_tmp);
+                enc.fma(v_c1 + 1, v_tmp, v_tmp, isa::v(v_c1 + 1));
+            }
+        }
+        enc.v2(isa::Max, v_lod_f, isa::v(v_c1), v_c1 + 1);
+        enc.v1(isa::Log, v_lod_f, isa::v(v_lod_f));
+        enc.v2_imm(isa::Mul, v_lod_f, 0x3f000000u, v_lod_f); // * 0.5
+        enc.v2(isa::Add, v_lod_f, kMipHdr + 2, v_lod_f); // + sampler lod_bias
+        if (i.op == Op::kTxb) enc.v2(isa::Add, v_lod_f, isa::v(ops + 4), v_lod_f);
+    }
+    // Clamp to [min_lod, max_lod] and feed IMAGE_SAMPLE_L so mag/min filter selection matches lod <= 0.
+    enc.v2(isa::Max, v_lod_f, kMipHdr + 0, v_lod_f);
+    enc.v2(isa::Min, v_lod_f, kMipHdr + 1, v_lod_f);
+    enc.copy(lod_slot, v_lod_f);
+    // Clamp to [0, max_idx] for mip table indexing.
+    enc.v1(isa::U2F, v_tmp, kMipHdr + 7);
+    enc.v2(isa::Max, v_frac, isa::kZero, v_lod_f);
+    enc.v2(isa::Min, v_frac, isa::v(v_tmp), v_frac);
+    uint32_t lop10 = offset ? 52u : 36u, lop11 = offset ? 39u : 29u; // IMAGE_SAMPLE_L(_O)
+    if (d.ref >= 0) lop10 += 8u, lop11 += 5u; // IMAGE_SAMPLE_C_L(_O)
+    // Bit 5 of flags (s79) = trilinear (PipeMipFilter::kLinear == 2).
+    enc.word(0xbf0d0000u | ((isa::kZero + 5u) << 8) | (kMipHdr + 3)); // S_BITCMP1_B32 s79, 5
+    const size_t br_trilin = br_placeholder(0xbf850000u, 0xbfa20000u); // S_CBRANCH_SCC1 trilinear
+    // Nearest mip level: round(v_frac)
+    enc.v2_imm(isa::Add, v_frac, 0x3f000000u, v_frac);
+    enc.v1(isa::Floor, v_frac, isa::v(v_frac));
+    enc.v1(isa::F2U, v_lod0, isa::v(v_frac));
+    enc.v2(isa::UMin, v_lod0, kMipHdr + 7, v_lod0);
+    waterfall(v_lod0, lop10, lop11, true, dst);
+    const size_t br_done_near = br_placeholder(0xbf820000u, 0xbfa00000u); // S_BRANCH done
+    // Trilinear: sample floor(v_frac) and min(floor+1, max_idx), lerp by frac.
+    patch_br(br_trilin);
+    enc.v1(isa::Floor, v_tmp, isa::v(v_frac));
+    enc.v1(isa::F2U, v_lod0, isa::v(v_tmp));
+    enc.v2(isa::Sub, v_frac, isa::v(v_frac), v_tmp);
+    enc.v2(isa::IAdd, v_lod1, isa::kOne, v_lod0);
+    enc.v2(isa::UMin, v_lod1, kMipHdr + 7, v_lod1);
+    waterfall(v_lod0, lop10, lop11, true, dst);
+    waterfall(v_lod1, lop10, lop11, true, v_c1);
+    for (uint32_t c = 0; c < 4; ++c) {
+        enc.v2(isa::Sub, v_tmp, isa::v(v_c1 + c), dst + c);
+        enc.fma(dst + c, v_tmp, v_frac, isa::v(dst + c));
+    }
+    patch_br(br_done_single);
+    patch_br(br_done_near);
     return enc.ok;
 }
 
