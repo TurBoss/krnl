@@ -245,6 +245,7 @@ struct Stream {
         ctx(0x28750, 0xff); // SX_PS_DOWNCONVERT_CONTROL
 
         ctx(0x28000, 0); // DB_RENDER_CONTROL
+        ctx(0x28004, d.count_samples ? ((1u << 1) | (ln << 4) | (gfx11 ? (1u << 17) | (3u << 20) : 0u)) : 1u); // DB_COUNT_CONTROL
         ctx(0x28008, d.z_slice_start | (uint32_t{d.z_slice_max} << 13)); // DB_DEPTH_VIEW
         ctx(0x28010, 1u << 27); // centroid computation mode
         if (!gfx11) ctx(0x28038, 2); // DB_DFSM_CONTROL, no punchout

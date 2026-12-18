@@ -123,6 +123,7 @@ struct Layout {
 
 bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const Layout& layout, const P::Dispatch& dp,
             const S::Module* ir = nullptr, const P::State* st = nullptr) {
+    if (d.wait_gfx) (void)d.wait_gfx(d);
     QueueDispatch a{};
     for (unsigned i = 0; i < 3; ++i) {
         const uint32_t n = dp.indirect.size >= 12
@@ -175,6 +176,7 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
         if (!d.queue.ready) d.base.hw_info = "compute queue lost";
         return false;
     }
+    if (ir) d.cs_invocations += uint64_t{a.groups[0]} * a.groups[1] * a.groups[2] * a.local[0] * a.local[1] * a.local[2];
     d.invalidate();
     for (const Range& r : layout.ranges)
         if (!r.direct && r.writes && r.size >= 4) __builtin_memcpy(reinterpret_cast<void*>(r.ptr), cpu + r.off, r.size & ~3u);
