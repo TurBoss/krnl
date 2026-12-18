@@ -231,6 +231,7 @@ struct PipeClient {
     uint64_t tex_set[pipe::kStages] = {}; // st.tex entries it may have filled
     static_assert(pipe::kMaxUnits < 64 && pipe::kMaxCbufs <= 32, "the masks of cb_set, tex_set and resolve_stage");
     Vec<ShaderObj> shaders;
+    uint32_t shader_cache[64] = {}; // direct-mapped id -> index cache into shaders
     Vec<PassControl> pass;
     uint32_t vs_id = 0, fs_id = 0, gs_id = 0, tcs_id = 0, tes_id = 0;
     uint32_t color_h[pipe::kMaxTargets] = {}, color_level[pipe::kMaxTargets] = {}, color_layer[pipe::kMaxTargets] = {};
@@ -302,8 +303,16 @@ void shader_retire(fb::FbDev* dev, ShaderObj& s, uint64_t token) {
 }
 
 ShaderObj* find_shader(PipeClient& pc, uint32_t id) {
-    for (ShaderObj& s : pc.shaders)
-        if (s.id == id) return &s;
+    if (!id) return nullptr;
+    const uint32_t h = id & 63u;
+    const uint32_t idx = pc.shader_cache[h];
+    if (idx < pc.shaders.size() && pc.shaders[idx].id == id) return &pc.shaders[idx];
+    for (size_t i = 0; i < pc.shaders.size(); ++i) {
+        if (pc.shaders[i].id == id) {
+            pc.shader_cache[h] = static_cast<uint32_t>(i);
+            return &pc.shaders[i];
+        }
+    }
     return nullptr;
 }
 
@@ -754,122 +763,135 @@ int32_t resolve_shaders(fb::FbDev* dev, PipeClient& pc, bool force_sw) {
     return 0;
 }
 
-// Re-resolves every bound handle; objects may have been closed since binding.
-int32_t resolve_uncached(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw, bool indexed, bool force_sw) {
+// Re-resolves bound handles for the dirty groups; `full` re-resolves everything.
+int32_t resolve_uncached(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw, bool indexed, bool force_sw, uint32_t dirty, bool full) {
     pipe::State& st = pc.st;
-    for (uint32_t i = 0; i < st.ncolor; ++i) {
-        st.color[i] = {};
-        if (pc.color_h[i] != kPipeNone &&
-            !surface(dev, file, pc.color_h[i], false, pc.color_level[i], pc.color_layer[i], st.color[i],
-                     pc.color_fmt[i]))
+    if (full || (dirty & pipe::kDirtyTargets)) {
+        for (uint32_t i = 0; i < st.ncolor; ++i) {
+            st.color[i] = {};
+            if (pc.color_h[i] != kPipeNone &&
+                !surface(dev, file, pc.color_h[i], false, pc.color_level[i], pc.color_layer[i], st.color[i],
+                         pc.color_fmt[i]))
+                return abi::kErrInval;
+        }
+        st.zs = {};
+        if (pc.zs_h != kPipeNone && !surface(dev, file, pc.zs_h, true, pc.zs_level, pc.zs_layer, st.zs, PipeFmt::kNone,
+                                              !hw_mode(dev) && dev->pipe_raster && dev->pipe_raster_clear))
             return abi::kErrInval;
+        st.stencil = {};
+        if (pc.stencil_h != kPipeNone) {
+            const pipe::Surface &z = st.zs, &s = st.stencil;
+            if (!z.valid() || !surface(dev, file, pc.stencil_h, true, pc.stencil_level, pc.stencil_layer, st.stencil) || !pipe::fmt_has_stencil(s.fmt) ||
+                s.width != z.width || s.height != z.height || s.samples != z.samples || s.layers != z.layers)
+                return abi::kErrInval;
+        }
+        const uint32_t samples = pipe::target_samples(st);
+        bool bound = st.zs.valid();
+        for (uint32_t i = 0; i < st.ncolor; ++i) {
+            if (st.color[i].valid() && st.color[i].samples != samples) return abi::kErrInval;
+            bound |= st.color[i].valid();
+        }
+        if (st.zs.valid() && st.zs.samples != samples) return abi::kErrInval;
+        if (bound && pc.empty_samples && pc.empty_samples != samples) return abi::kErrInval;
     }
-    st.zs = {};
-    if (pc.zs_h != kPipeNone && !surface(dev, file, pc.zs_h, true, pc.zs_level, pc.zs_layer, st.zs, PipeFmt::kNone,
-                                          !hw_mode(dev) && dev->pipe_raster && dev->pipe_raster_clear))
-        return abi::kErrInval;
-    st.stencil = {};
-    if (pc.stencil_h != kPipeNone) {
-        const pipe::Surface &z = st.zs, &s = st.stencil;
-        if (!z.valid() || !surface(dev, file, pc.stencil_h, true, pc.stencil_level, pc.stencil_layer, st.stencil) || !pipe::fmt_has_stencil(s.fmt) ||
-            s.width != z.width || s.height != z.height || s.samples != z.samples || s.layers != z.layers)
-            return abi::kErrInval;
-    }
-    const uint32_t samples = pipe::target_samples(st);
-    bool bound = st.zs.valid();
-    for (uint32_t i = 0; i < st.ncolor; ++i) {
-        if (st.color[i].valid() && st.color[i].samples != samples) return abi::kErrInval;
-        bound |= st.color[i].valid();
-    }
-    if (st.zs.valid() && st.zs.samples != samples) return abi::kErrInval;
-    if (bound && pc.empty_samples && pc.empty_samples != samples) return abi::kErrInval;
     if (!draw) return 0;
 
-    st.ff = pc.fixed ? &pc.ff : nullptr;
-    if (pc.fixed)
-        pc.sw_draw = false, st.vs = st.fs = st.gs = st.tcs = st.tes = nullptr,
-        st.vs_ir = st.fs_ir = st.gs_ir = st.tcs_ir = st.tes_ir = nullptr;
-    else if (const int32_t r = resolve_shaders(dev, pc, force_sw)) return r;
+    if (full || (dirty & (pipe::kDirtyShaders | pipe::kDirtyFixed))) {
+        st.ff = pc.fixed ? &pc.ff : nullptr;
+        if (pc.fixed)
+            pc.sw_draw = false, st.vs = st.fs = st.gs = st.tcs = st.tes = nullptr,
+            st.vs_ir = st.fs_ir = st.gs_ir = st.tcs_ir = st.tes_ir = nullptr;
+        else if (const int32_t r = resolve_shaders(dev, pc, force_sw)) return r;
+    }
 
-    uint32_t vb_used = 0;
-    for (uint32_t i = 0; i < st.nattrib; ++i) vb_used |= 1u << st.attrib[i].slot;
-    for (uint32_t i = 0; i < pipe::kMaxVertexBuffers; ++i) {
-        const VbBind& b = pc.vb[i];
-        st.vb[i] = {};
-        if (b.handle == kPipeNone || !(vb_used >> i & 1u)) continue;
-        BoView v;
-        if (!bo_view(dev, b.handle, file, v) || b.offset > v.size ||
-            !bo_mem(dev, v, b.offset, v.size - b.offset, st.vb[i].mem, true))
-            return abi::kErrInval;
-        st.vb[i].stride = b.stride, st.vb[i].divisor = b.divisor;
-    }
-    st.ib = {};
-    if (indexed) {
-        BoView v;
-        if (!bo_view(dev, pc.ib.handle, file, v) || pc.ib.offset > v.size ||
-            !bo_mem(dev, v, pc.ib.offset, v.size - pc.ib.offset, st.ib.mem, true))
-            return abi::kErrInval;
-        st.ib.index_bytes = pc.ib.bytes, st.ib.restart = pc.ib.restart != 0, st.ib.restart_index = pc.ib.restart_index;
-    }
-    st.edge = {};
-    if (pc.edge.handle != kPipeNone) {
-        BoView v;
-        if (!bo_view(dev, pc.edge.handle, file, v) || pc.edge.offset > v.size ||
-            !bo_mem(dev, v, pc.edge.offset, v.size - pc.edge.offset, st.edge.mem, true))
-            return abi::kErrInval;
-        st.edge.stride = pc.edge.stride, st.edge.on = true;
-    }
-    st.so.append = pc.so_append;
-    for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i) st.so.vertices[i] = pc.so_append ? pc.so_vertices[i] : 0;
-    st.so.nbuf = pc.nso, st.so.ndecl = static_cast<uint32_t>(pc.so_decls.size()), st.so.decl = pc.so_decls.data();
-    for (uint32_t i = 0; i < pc.nso; ++i) {
-        BoView v;
-        if (!bo_view(dev, pc.so[i].handle, file, v) || !bo_mem(dev, v, pc.so[i].offset, pc.so[i].size, st.so.buf[i].mem))
-            return abi::kErrInval;
-        st.so.buf[i].stride = pc.so[i].stride, st.so.buf[i].stream = pc.so[i].stream;
-    }
-    pc.tex_views = false;
-    if (pc.fixed) {
-        uint64_t used = 0;
-        for (uint32_t u = 0; u < abi::kPipeFixedUnits; ++u)
-            if (pc.ff.unit[u].flags & abi::kPipeEnvEnable) used |= uint64_t{1} << u;
-        if (const int32_t r = resolve_stage(dev, pc, file, 1, nullptr, used)) return r;
-        for (uint64_t m = used; m; m &= m - 1) {
-            const auto u = static_cast<uint32_t>(__builtin_ctzll(m));
-            const TexBind& b = pc.tex[1][u];
-            if (b.handle == kPipeNone) continue;
-            if (b.fmt != PipeFmt::kNone && b.fmt != st.tex[1][u].tex.fmt) return abi::kErrNotImpl;
-            for (uint32_t k = 0; k < 4; ++k)
-                if (b.swizzle[k] != k) mode_missing(dev, "texture swizzle");
+    if (full || (dirty & pipe::kDirtyVertex) || pc.resolved_indexed != indexed || pc.nso != 0) {
+        uint32_t vb_used = 0;
+        for (uint32_t i = 0; i < st.nattrib; ++i) vb_used |= 1u << st.attrib[i].slot;
+        for (uint32_t i = 0; i < pipe::kMaxVertexBuffers; ++i) {
+            const VbBind& b = pc.vb[i];
+            st.vb[i] = {};
+            if (b.handle == kPipeNone || !(vb_used >> i & 1u)) continue;
+            BoView v;
+            if (!bo_view(dev, b.handle, file, v) || b.offset > v.size ||
+                !bo_mem(dev, v, b.offset, v.size - b.offset, st.vb[i].mem, true))
+                return abi::kErrInval;
+            st.vb[i].stride = b.stride, st.vb[i].divisor = b.divisor;
         }
-        return pc.tex_views || st.ncolor > 1 ? abi::kErrNotImpl : 0;
-    }
-    st.gfx_stores = false;
-    for (uint32_t s = 0; s < pipe::kGfxStages; ++s)
-        if (const int32_t r = resolve_stage(dev, pc, file, s, s ? st.fs_ir : st.vs_ir)) return r;
-    if (st.tes_ir) {
-        if (const int32_t r = resolve_stage(dev, pc, file, pipe::kStageTcs, st.tcs_ir)) return r;
-        if (const int32_t r = resolve_stage(dev, pc, file, pipe::kStageTes, st.tes_ir)) return r;
-        if (!pc.tcs_id) {
-            st.cb[pipe::kStageTcs][0] = {};
-            st.cb[pipe::kStageTcs][0].cpu = reinterpret_cast<const uint8_t*>(st.tess_levels);
-            st.cb[pipe::kStageTcs][0].bytes = sizeof(st.tess_levels);
+        st.ib = {};
+        if (indexed) {
+            BoView v;
+            if (!bo_view(dev, pc.ib.handle, file, v) || pc.ib.offset > v.size ||
+                !bo_mem(dev, v, pc.ib.offset, v.size - pc.ib.offset, st.ib.mem, true))
+                return abi::kErrInval;
+            st.ib.index_bytes = pc.ib.bytes, st.ib.restart = pc.ib.restart != 0, st.ib.restart_index = pc.ib.restart_index;
+        }
+        st.edge = {};
+        if (pc.edge.handle != kPipeNone) {
+            BoView v;
+            if (!bo_view(dev, pc.edge.handle, file, v) || pc.edge.offset > v.size ||
+                !bo_mem(dev, v, pc.edge.offset, v.size - pc.edge.offset, st.edge.mem, true))
+                return abi::kErrInval;
+            st.edge.stride = pc.edge.stride, st.edge.on = true;
+        }
+        st.so.append = pc.so_append;
+        for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i) st.so.vertices[i] = pc.so_append ? pc.so_vertices[i] : 0;
+        st.so.nbuf = pc.nso, st.so.ndecl = static_cast<uint32_t>(pc.so_decls.size()), st.so.decl = pc.so_decls.data();
+        for (uint32_t i = 0; i < pc.nso; ++i) {
+            BoView v;
+            if (!bo_view(dev, pc.so[i].handle, file, v) || !bo_mem(dev, v, pc.so[i].offset, pc.so[i].size, st.so.buf[i].mem))
+                return abi::kErrInval;
+            st.so.buf[i].stride = pc.so[i].stride, st.so.buf[i].stream = pc.so[i].stream;
         }
     }
-    return st.gs_ir ? resolve_stage(dev, pc, file, pipe::kStageGs, st.gs_ir) : 0;
+
+    if (full || (dirty & (pipe::kDirtyShaders | pipe::kDirtyCbufs | pipe::kDirtyTextures | pipe::kDirtyFixed))) {
+        pc.tex_views = false;
+        if (pc.fixed) {
+            uint64_t used = 0;
+            for (uint32_t u = 0; u < abi::kPipeFixedUnits; ++u)
+                if (pc.ff.unit[u].flags & abi::kPipeEnvEnable) used |= uint64_t{1} << u;
+            if (const int32_t r = resolve_stage(dev, pc, file, 1, nullptr, used)) return r;
+            for (uint64_t m = used; m; m &= m - 1) {
+                const auto u = static_cast<uint32_t>(__builtin_ctzll(m));
+                const TexBind& b = pc.tex[1][u];
+                if (b.handle == kPipeNone) continue;
+                if (b.fmt != PipeFmt::kNone && b.fmt != st.tex[1][u].tex.fmt) return abi::kErrNotImpl;
+                for (uint32_t k = 0; k < 4; ++k)
+                    if (b.swizzle[k] != k) mode_missing(dev, "texture swizzle");
+            }
+            return pc.tex_views || st.ncolor > 1 ? abi::kErrNotImpl : 0;
+        }
+        st.gfx_stores = false;
+        for (uint32_t s = 0; s < pipe::kGfxStages; ++s)
+            if (const int32_t r = resolve_stage(dev, pc, file, s, s ? st.fs_ir : st.vs_ir)) return r;
+        if (st.tes_ir) {
+            if (const int32_t r = resolve_stage(dev, pc, file, pipe::kStageTcs, st.tcs_ir)) return r;
+            if (const int32_t r = resolve_stage(dev, pc, file, pipe::kStageTes, st.tes_ir)) return r;
+            if (!pc.tcs_id) {
+                st.cb[pipe::kStageTcs][0] = {};
+                st.cb[pipe::kStageTcs][0].cpu = reinterpret_cast<const uint8_t*>(st.tess_levels);
+                st.cb[pipe::kStageTcs][0].bytes = sizeof(st.tess_levels);
+            }
+        }
+        if (st.gs_ir) return resolve_stage(dev, pc, file, pipe::kStageGs, st.gs_ir);
+    }
+    return 0;
 }
 
 int32_t resolve(fb::FbDev* dev, PipeClient& pc, FileId file, bool draw, bool indexed = false, bool force_sw = false) {
     constexpr uint32_t kResolveDirty = pipe::kDirtyTargets | pipe::kDirtyShaders | pipe::kDirtyVertex |
                                        pipe::kDirtyCbufs | pipe::kDirtyTextures | pipe::kDirtyFixed;
     const bool sq = pc.samples_q() != nullptr;
-    if (draw && pc.resolved_draw && pc.resolved_indexed == indexed && pc.resolved_force_sw == force_sw &&
-        pc.resolved_hw == hw_mode(dev) && pc.resolved_samples_q == sq && pc.resolved_bo_gen == g_bo_gen &&
-        (pc.st.dirty & kResolveDirty) == 0 && !pc.nso) {
+    const uint32_t dirty = pc.st.dirty & kResolveDirty;
+    const bool base_ok = draw && pc.resolved_draw && pc.resolved_force_sw == force_sw &&
+                         pc.resolved_hw == hw_mode(dev) && pc.resolved_samples_q == sq &&
+                         pc.resolved_bo_gen == g_bo_gen;
+    if (base_ok && pc.resolved_indexed == indexed && dirty == 0 && !pc.nso) {
         return 0;
     }
+    const bool full = !base_ok;
     pc.resolved_draw = false;
-    const int32_t r = resolve_uncached(dev, pc, file, draw, indexed, force_sw);
+    const int32_t r = resolve_uncached(dev, pc, file, draw, indexed, force_sw, dirty, full);
     if (r == 0 && draw) {
         pc.resolved_draw = true;
         pc.resolved_indexed = indexed;
@@ -986,7 +1008,8 @@ int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t
         *old = obj;
         return 0;
     }
-    if (!pc.shaders.push(obj)) return shader_free(dev, obj), abi::kErrNoMem;
+    constexpr size_t kMaxClientShaders = 4096u;
+    if (pc.shaders.size() >= kMaxClientShaders || !pc.shaders.push(obj)) return shader_free(dev, obj), abi::kErrNoMem;
     return 0;
 }
 
@@ -1769,6 +1792,8 @@ int32_t query_begin(fb::FbDev* dev, PipeClient& pc, uint32_t id, uint32_t what, 
     QueryObj* q = find_query(pc, id);
     if (q && q->active) return abi::kErrInval;
     if (!q) {
+        constexpr size_t kMaxClientQueries = 4096u;
+        if (pc.queries.size() >= kMaxClientQueries) return abi::kErrNoMem;
         if (!(q = make<QueryObj>())) return abi::kErrNoMem;
         if (!pc.queries.push(q)) return destroy(q), abi::kErrNoMem;
         q->id = id;
@@ -2086,7 +2111,8 @@ int32_t pipe_exec_lost(fb::FbDev* dev, PipeClient& pc, const uint8_t* cmd, uint3
 
 int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cmd, uint32_t words, uint32_t* slice,
                   const uint8_t* payload, uint32_t payload_shm_id, uint64_t payload_shm_off) {
-    if (no_shaders(dev, &pc)) return abi::kErrNotImpl;
+    const auto op = abi::gpu_cmd_op(abi::rd_le32(cmd));
+    if (no_shaders(dev, &pc) && op != GpuCmdOp::kTexWrite && op != GpuCmdOp::kBufWrite) return abi::kErrNotImpl;
     const FixedScope scope(pc.fixed);
     uint32_t whole = ~0u;
     uint32_t& budget = slice ? *slice : whole;
@@ -2106,7 +2132,6 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
         on = arg(i) != 0, r = {lim(i + 1), lim(i + 2), lim(i + 3), lim(i + 4)};
     };
     pipe::State& st = pc.st;
-    const auto op = abi::gpu_cmd_op(abi::rd_le32(cmd));
     if (op >= GpuCmdOp::kPipeShaderCreate && pc.fixed && needs_shaders(op)) return abi::kErrNotImpl;
     switch (op) {
     case GpuCmdOp::kPipeSetMatrix:
