@@ -767,7 +767,7 @@ bool Ctx::setup_stage(ip::Machine& m, const ip::Program* p, uint32_t stage) {
         uint64_t n = 0;
         if (cbuf_bytes(st->cb[stage][b], vram, vram_size, bytes, n)) m.set_cbuf(static_cast<uint16_t>(b), bytes, n);
     }
-    tex[stage] = static_cast<TexStage*>(usr::malloc(sizeof(TexStage)));
+    if (!tex[stage]) tex[stage] = static_cast<TexStage*>(usr::malloc(sizeof(TexStage)));
     if (!tex[stage]) return false;
     tex_stage_init(*tex[stage], vram, vram_size, st->tex[stage]);
     m.set_tex(tex_sample, tex[stage]);
