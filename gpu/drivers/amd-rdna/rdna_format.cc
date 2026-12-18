@@ -97,6 +97,8 @@ uint32_t image_type(abi::PipeTexTarget t) {
     case abi::PipeTexTarget::kCube: case abi::PipeTexTarget::kCubeArray: return 11;
     case abi::PipeTexTarget::k1DArray: return 12;
     case abi::PipeTexTarget::k2DArray: return 13;
+    case abi::PipeTexTarget::k2DMS: return 14;
+    case abi::PipeTexTarget::k2DMSArray: return 15;
     default: return 0;
     }
 }
@@ -130,6 +132,50 @@ const FormatInfo* format_info(abi::PipeFmt fmt) {
     return nullptr;
 }
 
+static uint64_t tile64k_slice(uint32_t width, uint32_t height, uint32_t bpp, uint32_t samples) {
+    const uint32_t pixels = 65536u / (bpp * samples);
+    if (!pixels) return 0;
+    const uint32_t k = static_cast<uint32_t>(__builtin_ctz(pixels));
+    const uint32_t tw = 1u << ((k + 1u) / 2u), th = 1u << (k / 2u);
+    return uint64_t{(width + tw - 1u) / tw} * ((height + th - 1u) / th) * 65536ull;
+}
+
+bool ms_layout(abi::PipeFmt fmt, uint32_t samples, uint32_t width, uint32_t height, uint32_t depth, MsLayout& out) {
+    out = {};
+    if ((samples != 2 && samples != 4 && samples != 8) || !width || !height || !depth ||
+        width > 16384 || height > 16384 || depth > 2048) return false;
+    const P::FmtInfo& fi = P::fmt_info(fmt);
+    if (fi.compressed) return false;
+    uint32_t bpp = 0;
+    if (fi.kind == P::kDepth || fmt == F::kS8Uint) {
+        out.sw_mode = 24; // SW_64KB_Z_X
+        out.depth = fmt != F::kS8Uint;
+        out.stencil = P::fmt_has_stencil(fmt);
+        if (fmt == F::kZ16Unorm) bpp = 2, out.db_fmt = 1;
+        else if (fmt == F::kZ32Float || fmt == F::kZ24UnormS8Uint || fmt == F::kZ32FloatS8X24Uint) bpp = 4, out.db_fmt = 3;
+        else if (fmt != F::kS8Uint) return false;
+    } else {
+        const FormatInfo* f = format_info(fmt);
+        if (!f || !f->cb || !fi.bytes || (fi.bytes & (fi.bytes - 1)) || fi.bytes > 16) return false;
+        out.sw_mode = 27; // SW_64KB_R_X
+        bpp = fi.bytes;
+    }
+    uint64_t total = 65536u - 256u; // slack from a 256-byte aligned BO start to 64 KiB
+    if (bpp) {
+        out.slice_bytes = tile64k_slice(width, height, bpp, samples);
+        if (!out.slice_bytes) return false;
+        out.s_off = out.slice_bytes * depth;
+        total += out.s_off;
+    }
+    if (out.stencil) {
+        out.s_slice_bytes = tile64k_slice(width, height, 1, samples);
+        if (!out.s_slice_bytes) return false;
+        total += out.s_slice_bytes * depth;
+    }
+    out.bytes = total;
+    return true;
+}
+
 bool vertex_descriptor(Isa isa, abi::PipeFmt fmt, uint32_t stride, uint64_t mc, uint64_t bytes, uint32_t out[4], const char*& why) {
     const FormatInfo* f = format_info(fmt);
     const P::FmtInfo& fi = P::fmt_info(fmt);
@@ -159,7 +205,21 @@ bool image_view(const P::Texture& t, uint64_t& offset, uint64_t& bytes, const ch
     const uint32_t type = image_type(t.target);
     why = nullptr;
     if (!type) why = "texture target";
-    else if (t.samples != 1) why = "multisampled texture";
+    else if (t.samples > 1) {
+        const bool ms_t = t.target == abi::PipeTexTarget::k2D || t.target == abi::PipeTexTarget::k2DArray ||
+                          t.target == abi::PipeTexTarget::k2DMS || t.target == abi::PipeTexTarget::k2DMSArray;
+        MsLayout ml;
+        const uint32_t layers = P::view_layers(t);
+        if (!ms_t || !t.driver_layout || t.levels != 1 || t.base_level != 0 ||
+            !layers || t.first_layer + uint64_t{layers} > t.depth ||
+            !ms_layout(t.fmt, t.samples, t.width, t.height, t.depth, ml) || ml.bytes > t.mem.size) {
+            why = "multisampled texture layout";
+            return false;
+        }
+        if (t.stencil && !ml.stencil) { why = "stencil texture"; return false; }
+        offset = 0, bytes = ml.bytes;
+        return true;
+    }
     else if (t.driver_layout || t.driver_zs || t.tiling) why = "texture layout";
     else if (t.stencil) why = "stencil texture";
     else if (!format_info(t.fmt) || !fi.bytes) why = "texture format";
@@ -195,6 +255,38 @@ bool image_view(const P::Texture& t, uint64_t& offset, uint64_t& bytes, const ch
 
 bool image_descriptor(Isa isa, const P::Texture& t, uint64_t mc, ImageView& out, const char*& why) {
     if (!image_view(t, out.offset, out.bytes, why)) return false;
+    if (t.samples > 1) {
+        MsLayout ml;
+        ms_layout(t.fmt, t.samples, t.width, t.height, t.depth, ml);
+        const bool is_arr = t.target == abi::PipeTexTarget::k2DMSArray || t.target == abi::PipeTexTarget::k2DArray;
+        const uint32_t type = is_arr ? 15u : 14u;
+        const F vfmt = t.stencil ? F::kR8Uint
+                       : (t.fmt == F::kZ24UnormS8Uint || t.fmt == F::kZ32FloatS8X24Uint) ? F::kZ32Float
+                       : t.fmt == F::kZ16Unorm ? F::kR16Unorm : t.fmt;
+        const FormatInfo* f = format_info(vfmt);
+        if (!f) { why = "texture format"; return false; }
+        uint32_t sel = 0;
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint8_t c = t.swizzle[i];
+            const uint32_t s = c <= abi::kPipeSwzA ? (f->sel >> (3 * c)) & 7 : c == abi::kPipeSwz1 ? 1 : 0;
+            sel |= s << (3 * i);
+        }
+        const uint64_t base = ml.align_mc(mc) + (t.stencil ? ml.s_off : 0ull);
+        const uint64_t slice = t.stencil ? ml.s_slice_bytes : ml.slice_bytes;
+        const uint64_t va = base + (is_arr ? 0ull : slice * t.first_layer);
+        const uint32_t layers = P::view_layers(t);
+        const uint32_t log2_s = static_cast<uint32_t>(__builtin_ctz(t.samples));
+        const bool gfx11 = isa == Isa::kGfx11;
+        uint32_t* d = out.words;
+        d[0] = static_cast<uint32_t>(va >> 8);
+        d[1] = static_cast<uint32_t>(va >> 40) | (img_format(isa, *f) << 20) | ((t.width - 1) << 30);
+        d[2] = ((t.width - 1) >> 2) | ((t.height - 1) << 14) | (gfx11 ? 0 : 1u << 31);
+        d[3] = sel | (log2_s << 16) | (ml.sw_mode << 20) | (type << 28);
+        d[4] = is_arr ? (((t.first_layer + layers - 1) & 0x1fff) | ((t.first_layer & 0x1fff) << 16)) : 0;
+        d[5] = 4u << 20;
+        d[6] = d[7] = 0;
+        return true;
+    }
     const FormatInfo& f = *format_info(t.fmt);
     const P::FmtInfo& fi = P::fmt_info(t.fmt);
     const uint32_t level = t.base_level, w = mip(t.width, level), h = mip(t.height, level);

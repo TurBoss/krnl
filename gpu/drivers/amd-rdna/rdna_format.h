@@ -18,8 +18,18 @@ struct FormatInfo {
 const FormatInfo* format_info(abi::PipeFmt fmt);
 inline uint32_t img_format(Isa isa, const FormatInfo& f) { return isa == Isa::kGfx11 ? f.img11 : f.img10; }
 
-// Single-level linear view of t at its base level, as the hardware's SW_LINEAR
-// layout of that level. Returns the byte offset of the view within t.mem.
+// GFX11 native 64 KiB tiled multisampled surface layout (SW_64KB_R_X / SW_64KB_Z_X).
+// Base address is 64 KiB aligned; bytes includes 65280 bytes of alignment slack from a 256-byte BO start.
+struct MsLayout {
+    uint64_t slice_bytes = 0, s_slice_bytes = 0, s_off = 0, bytes = 0;
+    uint32_t sw_mode = 0; // 27 = SW_64KB_R_X (color), 24 = SW_64KB_Z_X (depth/stencil)
+    uint8_t db_fmt = 0;   // 1 = Z16_UNORM, 3 = Z32_FLOAT (0 for color or S8-only)
+    bool depth = false, stencil = false;
+    uint64_t align_mc(uint64_t mc) const { return (mc + 65535ull) & ~65535ull; }
+};
+bool ms_layout(abi::PipeFmt fmt, uint32_t samples, uint32_t width, uint32_t height, uint32_t depth, MsLayout& out);
+
+// Single-level linear view of t at its base level, or a native tiled MSAA view.
 struct ImageView {
     uint32_t words[8]{};
     uint64_t offset = 0, bytes = 0;

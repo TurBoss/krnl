@@ -174,12 +174,19 @@ bool target_format(F fmt, const FormatInfo*& f) {
     return f && f->cb;
 }
 
+bool ms_surf_ok(const Device& d, const P::Surface& s, uint32_t samples, MsLayout& ml) {
+    return s.samples == samples && !s.pitch && s.tex_width == s.width && s.tex_height == s.height && s.level == 0 &&
+           s.layers == 1 && s.layer < s.depth && in_vram(d, s.mem) &&
+           ms_layout(s.fmt, samples, s.tex_width, s.tex_height, s.depth, ml) && ml.bytes <= s.mem.size;
+}
+
 // Everything pipe_draw_supported decides; pipe_draw fills the DrawState from it.
 struct Plan {
     const PsVariant* ps = nullptr;
     const VsVariant* vs = nullptr;
     uint32_t width = 0, height = 0, ntargets = 0;
-    bool depth = false, noop = false;
+    uint8_t samples = 1;
+    bool depth = false, stencil = false, noop = false;
 };
 
 const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& pl) {
@@ -210,24 +217,31 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     if ((is_pt || poly_pt) && (rs & (abi::kPipeRsPointSmooth | abi::kPipeRsProgPointSize))) return "point state";
     if ((is_line || poly_line) && (rs & (abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple))) return "line state";
     if (rs & abi::kPipeRsPolyStipple) return "polygon stipple";
-    if (P::target_samples(st) != 1) return "multisampling";
-    if (!(st.ms.mask & 1) || st.ms.alpha_to_coverage || st.ms.alpha_to_one) return "sample mask";
-    if (st.ds.stencil) return "stencil";
+    const uint32_t samples = P::target_samples(st);
+    if (samples != 1 && samples != 2 && samples != 4 && samples != 8) return "multisampling";
+    pl.samples = static_cast<uint8_t>(samples);
+    if (samples == 1 && !(st.ms.mask & 1)) return "sample mask";
+    if (st.ds.stencil && samples == 1) return "stencil";
     if (st.stencil.valid()) return "separate stencil";
     if (st.ib.restart && draw.indexed && st.ib.index_bytes == 1) return "8-bit restart";
-    // Targets: linear, 256-byte aligned rows in VRAM.
+    // Targets: linear 256-byte aligned (1x) or native 64 KiB tiled (2x/4x/8x) in VRAM.
     pl.width = pl.height = UINT32_MAX;
     for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
         const auto& c = st.color[i];
         if (!c.valid()) continue;
         const FormatInfo* f;
         if (!target_format(c.fmt, f)) return "target format";
-        if (c.tiling || c.driver_zs || !c.pitch || c.layers != 1) return "target layout";
-        if (c.pitch & 255) return "target pitch";
-        if (!in_vram(d, c.mem)) return "target memory";
-        if (vram_mc(d, c.mem.vram) & 255) return "target alignment";
-        if (c.width > 16384 || c.height > 16384 || uint64_t{c.pitch} * (c.height - 1) + uint64_t{c.width} * P::fmt_info(c.fmt).bytes > c.mem.size)
-            return "target extent";
+        if (samples > 1) {
+            MsLayout ml;
+            if (!ms_surf_ok(d, c, samples, ml) || ml.depth) return "multisampled target layout";
+        } else {
+            if (c.tiling || c.driver_zs || !c.pitch || c.layers != 1) return "target layout";
+            if (c.pitch & 255) return "target pitch";
+            if (!in_vram(d, c.mem)) return "target memory";
+            if (vram_mc(d, c.mem.vram) & 255) return "target alignment";
+            if (c.width > 16384 || c.height > 16384 || uint64_t{c.pitch} * (c.height - 1) + uint64_t{c.width} * P::fmt_info(c.fmt).bytes > c.mem.size)
+                return "target extent";
+        }
         const auto& b = st.blend[i];
         uint32_t ctl;
         const char* why = nullptr;
@@ -237,11 +251,18 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
         if (c.height < pl.height) pl.height = c.height;
         pl.ntargets = i + 1;
     }
-    pl.depth = st.zs.valid() && (st.ds.depth_test || st.ds.bounds);
+    pl.depth = st.zs.valid() && (st.ds.depth_test || st.ds.bounds || st.ds.stencil);
     if (pl.depth) {
         const auto& z = st.zs;
-        if (z.fmt != F::kZ24UnormS8Uint && z.fmt != F::kZ32Float && z.fmt != F::kZ32FloatS8X24Uint) return "depth format";
-        if (z.tiling || z.driver_zs || !z.pitch || z.layers != 1 || !in_vram(d, z.mem)) return "depth layout";
+        if (samples > 1) {
+            MsLayout ml;
+            if (!ms_surf_ok(d, z, samples, ml) || (!ml.depth && !ml.stencil)) return "multisampled depth layout";
+            if (st.ds.stencil && !ml.stencil) return "stencil format";
+            pl.stencil = ml.stencil;
+        } else {
+            if (z.fmt != F::kZ24UnormS8Uint && z.fmt != F::kZ32Float && z.fmt != F::kZ32FloatS8X24Uint) return "depth format";
+            if (z.tiling || z.driver_zs || !z.pitch || z.layers != 1 || !in_vram(d, z.mem)) return "depth layout";
+        }
         if (!pl.ntargets) pl.width = z.width, pl.height = z.height;
         if (z.width != pl.width || z.height != pl.height) return "depth size";
     }
@@ -292,6 +313,7 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     }
     PixelKey key;
     key.flat_colors = rs & abi::kPipeRsFlatShade;
+    key.alpha_to_one = st.ms.alpha_to_one;
     key.targets = static_cast<uint8_t>(pl.ntargets ? pl.ntargets : 1);
     const char* why = nullptr;
     pl.ps = pixel_variant(d, *prog(st.fs), key, why);
@@ -461,15 +483,37 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (draw.indexed) overlap_resolve(d, st.ib.mem.vram, st.ib.mem.size);
     DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
     s.width = pl.width, s.height = pl.height;
+    s.samples = pl.samples;
+    s.msaa_en = pl.samples > 1 && (st.rs.flags & abi::kPipeRsMultisample);
+    s.sample_mask = st.ms.mask;
+    const bool int0 = pl.ntargets && st.color[0].valid() && P::fmt_is_integer(st.color[0].fmt);
+    s.alpha_to_cov = st.ms.alpha_to_coverage && !int0 && (!pl.ntargets || (st.blend[0].color_mask & 15) != 0);
     if (pl.depth) {
-        DepthLayout layout;
-        const P::Surface zs = host_surface(d, st.zs);
-        if (!layout.init(d.isa, d.read(d.regs.gb_addr_config), zs.width, zs.height) || layout.bytes > d.render_bytes / 2) {
-            self->pipe_reason = "depth size";
-            return false;
+        if (pl.samples > 1) {
+            MsLayout ml;
+            ms_layout(st.zs.fmt, pl.samples, st.zs.tex_width, st.zs.tex_height, st.zs.depth, ml);
+            const uint64_t base = ml.align_mc(vram_mc(d, st.zs.mem.vram));
+            s.depth = ml.depth ? base + ml.slice_bytes * st.zs.layer : 0;
+            s.stencil = ml.stencil ? base + ml.s_off + ml.s_slice_bytes * st.zs.layer : 0;
+            s.z_format_db = ml.db_fmt;
+            s.stencil_en = st.ds.stencil;
+            if (s.stencil_en) {
+                auto sf = [](const P::Stencil& f) {
+                    return DrawState::StencilFace{f.func, f.fail, f.zfail, f.zpass, f.ref, f.mask, f.writemask};
+                };
+                s.st_front = sf(st.ds.front);
+                s.st_back = sf(st.ds.back);
+            }
+        } else {
+            DepthLayout layout;
+            const P::Surface zs = host_surface(d, st.zs);
+            if (!layout.init(d.isa, d.read(d.regs.gb_addr_config), zs.width, zs.height) || layout.bytes > d.render_bytes / 2) {
+                self->pipe_reason = "depth size";
+                return false;
+            }
+            if (!depth_acquire(d, zs, layout)) return false;
+            s.depth = d.mc + d.render;
         }
-        if (!depth_acquire(d, zs, layout)) return false;
-        s.depth = d.mc + d.render;
         s.depth_func = st.ds.depth_func;
         s.depth_write = st.ds.depth_write;
         s.depth_test = st.ds.depth_test;
@@ -532,7 +576,15 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         target_format(c.fmt, fi);
         auto& t = s.targets[i];
         const bool exported = pso.mrt_mask >> i & 1;
-        t.mc = vram_mc(d, c.mem.vram), t.pitch = c.pitch, t.bytes = P::fmt_info(c.fmt).bytes;
+        if (pl.samples > 1) {
+            MsLayout ml;
+            ms_layout(c.fmt, pl.samples, c.tex_width, c.tex_height, c.depth, ml);
+            t.mc = ml.align_mc(vram_mc(d, c.mem.vram)) + ml.slice_bytes * c.layer;
+            t.pitch = 0, t.sw_mode = static_cast<uint8_t>(ml.sw_mode);
+        } else {
+            t.mc = vram_mc(d, c.mem.vram), t.pitch = c.pitch;
+        }
+        t.bytes = P::fmt_info(c.fmt).bytes;
         t.format = fi->cb, t.number = fi->number, t.swap = fi->swap;
         t.mask = exported ? st.blend[i].color_mask & 15 : 0;
         const char* why;
@@ -600,21 +652,125 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         d.graphics_info = "draw_failed";
         return false;
     }
-    if (pl.depth && s.depth_write) d.z_dirty = true;
+    if (pl.depth && pl.samples == 1 && s.depth_write) d.z_dirty = true;
     d.invalidate();
     ++d.hw_draws;
     return true;
 }
 
 // Colour by the compute fill, depth in the resident tiles when that is all.
-bool clear(FbDev* self, P::State& st, const P::Clear& op) {
-    auto& d = *reinterpret_cast<Device*>(self);
+bool ms_clear(Device& d, FbDev* self, P::State& st, const P::Clear& op, uint32_t samples) {
     const bool all = op.mask & abi::kPipeClearNoMasks;
-    if (!d.queue.ready || !self->hw_fill_area) return false;
-    if (P::target_samples(st) != 1) {
+    if (!d.gfx.ready || d.solid.vs.empty() || d.solid.ps.empty()) {
         self->pipe_reason = "multisampled clear";
         return false;
     }
+    auto rect = [&](uint32_t w, uint32_t h, uint32_t& x0, uint32_t& y0, uint32_t& rw, uint32_t& rh) {
+        x0 = 0, y0 = 0, rw = w, rh = h;
+        if (!st.scissor_en) return;
+        const auto& r = st.scissor;
+        if (r.x >= w || r.y >= h || !r.w || !r.h) { rw = rh = 0; return; }
+        x0 = r.x, y0 = r.y;
+        rw = r.w < w - r.x ? r.w : w - r.x;
+        rh = r.h < h - r.y ? r.h : h - r.y;
+    };
+    if (!upload(d, d.solid.vs, d.solid_vs_mc, d.solid_vs_gen) ||
+        !upload(d, d.solid.ps, d.solid_ps_mc, d.solid_ps_gen) || d.solid_vs_gen != d.code_gen) {
+        if (!upload(d, d.solid.vs, d.solid_vs_mc, d.solid_vs_gen) ||
+            !upload(d, d.solid.ps, d.solid_ps_mc, d.solid_ps_gen)) return false;
+    }
+    auto submit_quad = [&](DrawState& s, uint32_t x0, uint32_t y0, uint32_t rw, uint32_t rh, float zv, const float rgba[4]) {
+        Frame f{d};
+        f.used = (depth_reserve(d) + 65535u) & ~65535u;
+        uint64_t v_mc = 0;
+        uint8_t* vp = f.alloc(6u * 32u, v_mc, 256);
+        if (!vp || !vertex_descriptor(d.isa, v_mc, 6, s.vs_user)) return false;
+        const float fx0 = static_cast<float>(x0), fy0 = static_cast<float>(y0);
+        const float fx1 = static_cast<float>(x0 + rw), fy1 = static_cast<float>(y0 + rh);
+        const float verts[6][8] = {
+            {fx0, fy0, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+            {fx1, fy0, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+            {fx1, fy1, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+            {fx0, fy0, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+            {fx1, fy1, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+            {fx0, fy1, zv, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+        };
+        __builtin_memcpy(vp, verts, sizeof verts);
+        s.isa = d.isa, s.attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0;
+        s.vs = d.solid_vs_mc, s.ps = d.solid_ps_mc;
+        s.prim = abi::PipePrim::kTriangles, s.vertices = 6;
+        s.vs_user_count = 4, s.vs_vgprs = 16;
+        s.x0 = x0, s.y0 = y0, s.x1 = x0 + rw, s.y1 = y0 + rh;
+        s.samples = static_cast<uint8_t>(samples);
+        s.msaa_en = true, s.sample_mask = ~0u;
+        uint32_t cmd[kDrawMaxDw];
+        const uint32_t n = emit_draw(cmd, kDrawMaxDw, s);
+        return n && gfx_ring_submit(d, d.gfx, cmd, n);
+    };
+    if (op.mask & abi::kPipeClearColor) {
+        for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
+            const auto& c = st.color[i];
+            if (!c.valid()) continue;
+            const uint8_t mask = all ? 15u : (st.blend[i].color_mask & 15u);
+            if (!mask) continue;
+            uint32_t x0, y0, rw, rh;
+            rect(c.width, c.height, x0, y0, rw, rh);
+            if (!rw || !rh) continue;
+            const FormatInfo* fi = nullptr;
+            MsLayout ml;
+            if (!target_format(c.fmt, fi) || !ms_surf_ok(d, c, samples, ml) || ml.depth) return false;
+            DrawState s{};
+            s.width = c.width, s.height = c.height, s.ntargets = 1, s.shader_mask = 15;
+            s.targets[0] = {ml.align_mc(vram_mc(d, c.mem.vram)) + ml.slice_bytes * c.layer, 0, 0,
+                            fi->cb, fi->number, fi->swap, P::fmt_info(c.fmt).bytes, mask, static_cast<uint8_t>(ml.sw_mode)};
+            float rgba[4];
+            if (P::fmt_is_integer(c.fmt)) {
+                for (uint32_t k = 0; k < 4; ++k) rgba[k] = __builtin_bit_cast(float, op.color_bits[k]);
+            } else {
+                for (uint32_t k = 0; k < 4; ++k) rgba[k] = op.color[k];
+            }
+            if (!submit_quad(s, x0, y0, rw, rh, 0.0f, rgba)) return false;
+        }
+    }
+    const auto& z = st.zs;
+    const bool depth = (op.mask & abi::kPipeClearDepth) && (all || st.ds.depth_write) && z.valid();
+    const uint32_t stencil = op.mask & abi::kPipeClearStencil && z.valid() ? (all ? 255u : st.ds.front.writemask) : 0;
+    if (depth || stencil) {
+        uint32_t x0, y0, rw, rh;
+        rect(z.width, z.height, x0, y0, rw, rh);
+        if (rw && rh) {
+            MsLayout ml;
+            if (!ms_surf_ok(d, z, samples, ml)) return false;
+            DrawState s{};
+            s.width = z.width, s.height = z.height, s.ntargets = 1, s.shader_mask = 0;
+            const uint64_t base = ml.align_mc(vram_mc(d, z.mem.vram));
+            s.depth = ml.depth ? base + ml.slice_bytes * z.layer : 0;
+            s.stencil = ml.stencil ? base + ml.s_off + ml.s_slice_bytes * z.layer : 0;
+            s.z_format_db = ml.db_fmt;
+            s.depth_test = depth && ml.depth, s.depth_write = depth && ml.depth;
+            s.depth_func = abi::PipeCompare::kAlways;
+            if (stencil && ml.stencil) {
+                s.stencil_en = true;
+                s.st_front = {abi::PipeCompare::kAlways, abi::PipeStencilOp::kKeep, abi::PipeStencilOp::kKeep,
+                              abi::PipeStencilOp::kReplace, static_cast<uint8_t>(op.stencil), 0xff,
+                              static_cast<uint8_t>(stencil)};
+                s.st_back = s.st_front;
+            }
+            const float rgba[4]{};
+            if (!submit_quad(s, x0, y0, rw, rh, gpu::fmath::clamp(op.depth, 0.f, 1.f), rgba)) return false;
+        }
+    }
+    d.invalidate();
+    ++d.hw_clears;
+    return true;
+}
+
+bool clear(FbDev* self, P::State& st, const P::Clear& op) {
+    auto& d = *reinterpret_cast<Device*>(self);
+    const bool all = op.mask & abi::kPipeClearNoMasks;
+    const uint32_t samples = P::target_samples(st);
+    if (samples > 1) return ms_clear(d, self, st, op, samples);
+    if (!d.queue.ready || !self->hw_fill_area) return false;
     auto rect = [&](uint32_t w, uint32_t h, uint32_t& x0, uint32_t& y0, uint32_t& rw, uint32_t& rh) {
         x0 = 0, y0 = 0, rw = w, rh = h;
         if (!st.scissor_en) return;
@@ -786,6 +942,257 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     return true;
 }
 
+// Lazily compiled pixel shaders for MSAA resolve and sample fetch:
+// 0=resolve2, 1=resolve4, 2=resolve8, 3=fetch_color, 4=fetch_depth
+struct MsResolveCache {
+    Isa isa = Isa::kGfx103;
+    bool built[5]{};
+    PixelShader ps[5]{};
+    uint64_t mc[5]{};
+    uint32_t gen[5]{};
+};
+MsResolveCache g_ms_cache{};
+
+const PixelShader* ms_resolve_ps(Device& d, uint32_t kind, uint64_t& mc_out) {
+    if (g_ms_cache.isa != d.isa) g_ms_cache = {.isa = d.isa};
+    if (!g_ms_cache.built[kind]) {
+        S::Module ir;
+        ir.stage = S::Stage::kFragment;
+        ir.cbuf(0, 1);
+        ir.sampler(0, S::TexTarget::k2DMS);
+        const auto in = ir.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective);
+        const auto coord = ir.temp();
+        ir.emit(S::Op::kFloor, S::rdst(coord, 3), S::isrc(in));
+        ir.emit(S::Op::kF2I, S::rdst(coord, 3), S::rsrc(coord));
+        if (kind == 4) {
+            const auto out = ir.output(S::Sem::kDepth, 0);
+            const auto v = ir.temp();
+            auto& tx = ir.emit(S::Op::kTxf, S::rdst(v, 1), S::rsrc(coord), S::csrc(0, 0));
+            tx.unit = 0, tx.target = S::TexTarget::k2DMS;
+            ir.emit(S::Op::kMov, S::odst(out, 1), S::rsrc(v));
+        } else if (kind == 3) {
+            const auto out = ir.output(S::Sem::kColor, 0);
+            const auto v = ir.temp();
+            auto& tx = ir.emit(S::Op::kTxf, S::rdst(v, 15), S::rsrc(coord), S::csrc(0, 0));
+            tx.unit = 0, tx.target = S::TexTarget::k2DMS;
+            ir.emit(S::Op::kMov, S::odst(out, 15), S::rsrc(v));
+        } else {
+            const uint32_t ns = 2u << kind;
+            const auto out = ir.output(S::Sem::kColor, 0);
+            const auto acc = ir.temp(), tmp = ir.temp();
+            for (uint32_t s = 0; s < ns; ++s) {
+                auto& tx = ir.emit(S::Op::kTxf, S::rdst(s == 0 ? acc : tmp, 15), S::rsrc(coord),
+                                   S::msrc(ir.imm_u(s, 0, 0, 0)));
+                tx.unit = 0, tx.target = S::TexTarget::k2DMS;
+                if (s > 0) ir.emit(S::Op::kAdd, S::rdst(acc, 15), S::rsrc(acc), S::rsrc(tmp));
+            }
+            const float inv = 1.0f / static_cast<float>(ns);
+            ir.emit(S::Op::kMul, S::odst(out, 15), S::rsrc(acc), S::msrc(ir.imm_f(inv, inv, inv, inv)));
+        }
+        if (ir.failed() || !compile_pixel(d.isa, ir, PixelKey{}, g_ms_cache.ps[kind])) return nullptr;
+        g_ms_cache.built[kind] = true;
+    }
+    if (!upload(d, g_ms_cache.ps[kind].fs.code, g_ms_cache.mc[kind], g_ms_cache.gen[kind])) return nullptr;
+    mc_out = g_ms_cache.mc[kind];
+    return &g_ms_cache.ps[kind];
+}
+
+bool pipe_blit_region(FbDev* self, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
+    auto& d = *reinterpret_cast<Device*>(self);
+    if (ds.samples == 1 && ss.samples == 1) return false; // let pipe_srv route to pipe_blit
+    if (!d.gfx.ready || d.solid.vs.empty() || d.texture.vs.empty() || d.texture.ps.empty()) return false;
+    const P::BlitSpan xs = P::blit_span(b, 0, ds.width, ss.width);
+    const P::BlitSpan ys = P::blit_span(b, 1, ds.height, ss.height);
+    if (xs.empty() || ys.empty()) return true;
+    const bool is_depth = (b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil)) != 0;
+    if (is_depth && (b.mask & abi::kPipeBlitStencil)) {
+        self->pipe_reason = "multisampled stencil blit";
+        return false;
+    }
+    const uint32_t drx = xs.p0, dry = ys.p0, drw = xs.p1 - xs.p0, drh = ys.p1 - ys.p0;
+    // 1 -> N broadcast (color only)
+    if (ss.samples == 1 && ds.samples > 1) {
+        if (is_depth) return false;
+        const FormatInfo* dfi = nullptr;
+        MsLayout dml;
+        if (!target_format(ds.fmt, dfi) || P::fmt_is_integer(ds.fmt) || P::fmt_is_integer(ss.fmt) ||
+            !ms_surf_ok(d, ds, ds.samples, dml) || dml.depth || !in_vram(d, ss.mem) || !ss.pitch) return false;
+        overlap_resolve(d, ss.mem.vram, ss.mem.size);
+        P::TexBinding tb{};
+        tb.tex.mem = ss.mem, tb.tex.fmt = ss.fmt, tb.tex.target = abi::PipeTexTarget::k2D;
+        tb.tex.width = ss.width, tb.tex.height = ss.height, tb.tex.depth = 1, tb.tex.levels = 1, tb.tex.samples = 1;
+        tb.tex.pitch = ss.pitch;
+        for (uint8_t c = 0; c < 4; ++c) tb.tex.swizzle[c] = c;
+        tb.samp.wrap[0] = tb.samp.wrap[1] = tb.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
+        tb.samp.min = tb.samp.mag = abi::PipeFilter::kNearest, tb.samp.mip = abi::PipeMipFilter::kNone;
+        ImageView iv;
+        uint32_t samp[4];
+        const char* why = nullptr;
+        if (!image_descriptor(d.isa, tb.tex, vram_mc(d, ss.mem.vram), iv, why) ||
+            !sampler_descriptor(d.isa, tb, samp, why)) return false;
+        if (!upload(d, d.texture.vs, d.blit_vs_mc, d.blit_vs_gen) ||
+            !upload(d, d.texture.ps, d.blit_ps_mc, d.blit_ps_gen) || d.blit_vs_gen != d.code_gen) {
+            if (!upload(d, d.texture.vs, d.blit_vs_mc, d.blit_vs_gen) ||
+                !upload(d, d.texture.ps, d.blit_ps_mc, d.blit_ps_gen)) return false;
+        }
+        Frame f{d};
+        f.used = (depth_reserve(d) + 65535u) & ~65535u;
+        uint64_t v_mc = 0;
+        uint8_t* vp = f.alloc(6u * 32u, v_mc, 256);
+        if (!vp) return false;
+        const float x0 = static_cast<float>(drx), y0 = static_cast<float>(dry);
+        const float x1 = static_cast<float>(drx + drw), y1 = static_cast<float>(dry + drh);
+        const float iw = 1.0f / static_cast<float>(ss.width), ih = 1.0f / static_cast<float>(ss.height);
+        const float u0 = xs.s0 * iw, u1 = xs.s1 * iw, v0 = ys.s0 * ih, v1 = ys.s1 * ih;
+        const float verts[6][8] = {
+            {x0, y0, 0, 1, u0, v0, 0, 0}, {x1, y0, 0, 1, u1, v0, 0, 0}, {x1, y1, 0, 1, u1, v1, 0, 0},
+            {x0, y0, 0, 1, u0, v0, 0, 0}, {x1, y1, 0, 1, u1, v1, 0, 0}, {x0, y1, 0, 1, u0, v1, 0, 0},
+        };
+        __builtin_memcpy(vp, verts, sizeof verts);
+        DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
+        s.width = ds.width, s.height = ds.height;
+        s.x0 = drx, s.y0 = dry, s.x1 = drx + drw, s.y1 = dry + drh;
+        s.vs = d.blit_vs_mc, s.ps = d.blit_ps_mc, s.prim = abi::PipePrim::kTriangles, s.vertices = 6;
+        if (!vertex_descriptor(d.isa, v_mc, 6, s.vs_user)) return false;
+        s.vs_user_count = 4, s.vs_vgprs = 16;
+        for (uint32_t i = 0; i < 8; ++i) s.ps_user[i] = iv.words[i];
+        for (uint32_t i = 0; i < 4; ++i) s.ps_user[8 + i] = samp[i];
+        s.ps_user_count = 12;
+        s.samples = static_cast<uint8_t>(ds.samples), s.msaa_en = true, s.sample_mask = ~0u;
+        s.ntargets = 1, s.shader_mask = 15;
+        s.targets[0] = {dml.align_mc(vram_mc(d, ds.mem.vram)) + dml.slice_bytes * ds.layer, 0, 0,
+                        dfi->cb, dfi->number, dfi->swap, P::fmt_info(ds.fmt).bytes, 15, static_cast<uint8_t>(dml.sw_mode)};
+        uint32_t cmd[kDrawMaxDw];
+        const uint32_t n = emit_draw(cmd, kDrawMaxDw, s);
+        if (!n || !gfx_ring_submit(d, d.gfx, cmd, n)) return false;
+        d.invalidate();
+        ++d.hw_blits;
+        return true;
+    }
+    // N -> 1 resolve or N -> N copy
+    MsLayout sml;
+    if (!ms_surf_ok(d, ss, ss.samples, sml)) return false;
+    const bool to_ms = ds.samples > 1;
+    if (to_ms && ds.samples != ss.samples) return false;
+    const bool integer = !is_depth && (P::fmt_is_integer(ss.fmt) || P::fmt_is_integer(ds.fmt));
+    const uint32_t kind = is_depth ? 4u : (to_ms || integer) ? 3u : (ss.samples == 2 ? 0u : ss.samples == 4 ? 1u : 2u);
+    uint64_t ps_mc = 0;
+    const PixelShader* pso = ms_resolve_ps(d, kind, ps_mc);
+    if (!pso) return false;
+    if (!upload(d, d.solid.vs, d.solid_vs_mc, d.solid_vs_gen) || d.solid_vs_gen != d.code_gen) {
+        if (!upload(d, d.solid.vs, d.solid_vs_mc, d.solid_vs_gen)) return false;
+        pso = ms_resolve_ps(d, kind, ps_mc);
+        if (!pso) return false;
+    }
+    // Source T# as k2DMS (raw for identical sRGB N->N copy)
+    const bool raw_srgb = !is_depth && to_ms && ds.fmt == ss.fmt && P::fmt_info(ss.fmt).srgb;
+    const F sfmt = !raw_srgb ? ss.fmt : ss.fmt == F::kB8G8R8A8Srgb ? F::kB8G8R8A8Unorm : F::kR8G8B8A8Unorm;
+    P::Texture stex{};
+    stex.mem = ss.mem, stex.fmt = sfmt, stex.target = abi::PipeTexTarget::k2DMS;
+    stex.width = ss.tex_width, stex.height = ss.tex_height, stex.depth = ss.depth, stex.levels = 1;
+    stex.samples = ss.samples, stex.driver_layout = true, stex.first_layer = ss.layer, stex.layers = 1;
+    for (uint8_t c = 0; c < 4; ++c) stex.swizzle[c] = c;
+    ImageView iv;
+    const char* why = nullptr;
+    if (!image_descriptor(d.isa, stex, vram_mc(d, ss.mem.vram), iv, why)) return false;
+    const FormatInfo* dfi = nullptr;
+    MsLayout dml;
+    if (is_depth) {
+        if (to_ms) {
+            if (!ms_surf_ok(d, ds, ds.samples, dml) || !dml.depth) return false;
+        } else {
+            if ((ds.fmt != F::kZ24UnormS8Uint && ds.fmt != F::kZ32Float && ds.fmt != F::kZ32FloatS8X24Uint) ||
+                ds.tiling || ds.driver_zs || !ds.pitch || ds.layers != 1 || !in_vram(d, ds.mem)) return false;
+        }
+    } else {
+        const F dfmt = raw_srgb ? sfmt : ds.fmt;
+        if (!target_format(dfmt, dfi)) return false;
+        if (to_ms) {
+            if (!ms_surf_ok(d, ds, ds.samples, dml) || dml.depth) return false;
+        } else {
+            if (ds.tiling || ds.driver_zs || !ds.pitch || (ds.pitch & 255) || ds.layers != 1 ||
+                !in_vram(d, ds.mem) || (vram_mc(d, ds.mem.vram) & 255)) return false;
+            overlap_resolve(d, ds.mem.vram, ds.mem.size);
+        }
+    }
+    const uint32_t passes = to_ms ? ds.samples : 1u;
+    for (uint32_t pass = 0; pass < passes; ++pass) {
+        DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
+        s.width = ds.width, s.height = ds.height;
+        s.x0 = drx, s.y0 = dry, s.x1 = drx + drw, s.y1 = dry + drh;
+        if (is_depth) {
+            s.ntargets = 1, s.shader_mask = 0;
+            if (to_ms) {
+                s.depth = dml.align_mc(vram_mc(d, ds.mem.vram)) + dml.slice_bytes * ds.layer;
+                s.z_format_db = dml.db_fmt;
+            } else {
+                DepthLayout dl;
+                const P::Surface zs = host_surface(d, ds);
+                if (!dl.init(d.isa, d.read(d.regs.gb_addr_config), zs.width, zs.height) ||
+                    dl.bytes > d.render_bytes / 2 || !depth_acquire(d, zs, dl)) return false;
+                s.depth = d.mc + d.render;
+            }
+            s.depth_test = true, s.depth_write = true, s.depth_func = abi::PipeCompare::kAlways;
+        } else {
+            s.ntargets = 1, s.shader_mask = 15;
+            if (to_ms) {
+                s.targets[0] = {dml.align_mc(vram_mc(d, ds.mem.vram)) + dml.slice_bytes * ds.layer, 0, 0,
+                                dfi->cb, dfi->number, dfi->swap, P::fmt_info(ds.fmt).bytes, 15, static_cast<uint8_t>(dml.sw_mode)};
+            } else {
+                s.targets[0] = {vram_mc(d, ds.mem.vram), ds.pitch, 0,
+                                dfi->cb, dfi->number, dfi->swap, P::fmt_info(ds.fmt).bytes, 15, 0};
+            }
+        }
+        Frame f{d};
+        f.used = (depth_reserve(d) + 65535u) & ~65535u;
+        uint64_t v_mc = 0, img_mc = 0, cb_mc = 0, cbt_mc = 0;
+        uint8_t* vp = f.alloc(6u * 32u, v_mc, 256);
+        uint8_t* ip = f.alloc(kImageStride, img_mc, 256);
+        uint8_t* cp = f.alloc(16, cb_mc, 16);
+        uint8_t* cbt = f.alloc(16 * P::kMaxCbufs, cbt_mc, 256);
+        if (!vp || !ip || !cp || !cbt || !vertex_descriptor(d.isa, v_mc, 6, s.vs_user)) return false;
+        const float x0 = static_cast<float>(drx), y0 = static_cast<float>(dry);
+        const float x1 = static_cast<float>(drx + drw), y1 = static_cast<float>(dry + drh);
+        const float verts[6][8] = {
+            {x0, y0, 0, 1, xs.s0, ys.s0, 0, 0}, {x1, y0, 0, 1, xs.s1, ys.s0, 0, 0}, {x1, y1, 0, 1, xs.s1, ys.s1, 0, 0},
+            {x0, y0, 0, 1, xs.s0, ys.s0, 0, 0}, {x1, y1, 0, 1, xs.s1, ys.s1, 0, 0}, {x0, y1, 0, 1, xs.s0, ys.s1, 0, 0},
+        };
+        __builtin_memcpy(vp, verts, sizeof verts);
+        __builtin_memset(ip, 0, kImageStride);
+        for (uint32_t i = 0; i < 8; ++i) abi::wr_le32(ip + 4 * i, iv.words[i]);
+        abi::wr_le32(cp, pass);
+        abi::wr_le32(cp + 4, 0), abi::wr_le32(cp + 8, 0), abi::wr_le32(cp + 12, 0);
+        __builtin_memset(cbt, 0, 16 * P::kMaxCbufs);
+        raw_descriptor(d.isa, cbt, cb_mc, 16);
+        s.vs = d.solid_vs_mc, s.ps = ps_mc, s.prim = abi::PipePrim::kTriangles, s.vertices = 6;
+        s.vs_user_count = 4, s.vs_vgprs = 16;
+        s.ps_user[0] = static_cast<uint32_t>(img_mc), s.ps_user[1] = static_cast<uint32_t>(img_mc >> 32);
+        s.ps_user[2] = static_cast<uint32_t>(cbt_mc), s.ps_user[3] = static_cast<uint32_t>(cbt_mc >> 32);
+        s.ps_user_count = kPixelUserSgprs;
+        s.ps_general = true, s.ps_vgprs = pso->fs.num_vgprs, s.ps_input_ena = pso->input_ena;
+        s.col_format = pso->col_format, s.z_format = pso->z_format, s.db_shader = pso->db_control;
+        s.vs_params = 1, s.ps_params = 1, s.ps_input_cntl[0] = 0;
+        s.samples = static_cast<uint8_t>(ds.samples);
+        s.msaa_en = to_ms;
+        s.sample_mask = to_ms ? (1u << pass) : ~0u;
+        uint32_t cmd[kDrawMaxDw];
+        const uint32_t n = emit_draw(cmd, kDrawMaxDw, s);
+        if (!n || !gfx_ring_submit(d, d.gfx, cmd, n)) return false;
+        if (is_depth && !to_ms) d.z_dirty = true;
+    }
+    d.invalidate();
+    ++d.hw_blits;
+    return true;
+}
+
+uint64_t pipe_tex_size(FbDev*, const P::Texture& t) {
+    if (t.samples <= 1) return 0;
+    const bool ms_t = t.target == abi::PipeTexTarget::k2D || t.target == abi::PipeTexTarget::k2DArray ||
+                      t.target == abi::PipeTexTarget::k2DMS || t.target == abi::PipeTexTarget::k2DMSArray;
+    MsLayout ml;
+    return ms_t && t.levels == 1 && ms_layout(t.fmt, t.samples, t.width, t.height, t.depth, ml) ? ml.bytes : 0;
+}
+
 } // namespace
 
 P::Shader* graphics_create(Device& d, const S::Module& ir) {
@@ -825,19 +1232,29 @@ void attach_pipe3d(Device& d) {
     }
     auto& b = d.base;
     b.pipe_caps = [](FbDev*, abi::PipeCaps& c) {
-        // Software runs what the driver declines while layouts are linear.
+        // Software runs what the driver declines while single-sample layouts are linear.
         gpu::sw::sw_pipe_caps(c);
+        c.sample_counts &= 1u | 2u | 4u | 8u;
+        c.features |= abi::kPipeFeatTexMs;
         if (c.max_cs_threads > 1024) c.max_cs_threads = 1024;
         if (c.max_cs_size_x > 1024) c.max_cs_size_x = 1024;
         if (c.max_cs_size_y > 1024) c.max_cs_size_y = 1024;
         if (c.max_cs_size_z > 1024) c.max_cs_size_z = 1024;
         if (c.max_cs_shared > 65536) c.max_cs_shared = 65536;
     };
-    b.pipe_fmt_caps = [](FbDev*, abi::PipeFmt f) { return gpu::sw::sw_pipe_fmt_caps(f); };
+    b.pipe_fmt_caps = [](FbDev*, abi::PipeFmt f) {
+        uint32_t caps = gpu::sw::sw_pipe_fmt_caps(f);
+        MsLayout ml;
+        if (ms_layout(f, 4, 64, 64, 1, ml)) caps |= abi::kFmtCapMultisample;
+        else caps &= ~abi::kFmtCapMultisample;
+        return caps;
+    };
     b.pipe_draw_supported = supported;
     b.pipe_draw = draw;
     b.pipe_clear = clear;
     b.pipe_blit = pipe_blit;
+    b.pipe_blit_region = pipe_blit_region;
+    b.pipe_tex_size = pipe_tex_size;
     b.pipe_tex_views = true;
     b.pipe_2d_pitch = 256;
     b.pipe_tex_linear = true;

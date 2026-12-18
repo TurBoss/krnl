@@ -39,6 +39,7 @@ constexpr uint32_t kMaxParams = 32;
 
 struct PixelKey {
     bool flat_colors = false; // kPipeRsFlatShade
+    bool alpha_to_one = false; // kPipeMsAlphaToOne
     uint8_t targets = 1; // bound colour targets for Module::color0_all
     bool operator==(const PixelKey&) const = default;
 };

@@ -68,22 +68,24 @@ constexpr uint32_t kImage = 88, kSampler = 96, kScratch = 10;
 struct ImageDims {
     uint8_t coords, layer, dim;
     int8_t ref;
-    bool cube;
+    bool cube, ms;
 };
 bool image_dims(S::TexTarget t, ImageDims& out) {
     switch (t) {
-    case S::TexTarget::k1D: out = {1, 0, 0, -1, false}; return true;
-    case S::TexTarget::k2D: case S::TexTarget::kRect: out = {2, 0, 1, -1, false}; return true;
-    case S::TexTarget::k3D: out = {3, 0, 2, -1, false}; return true;
-    case S::TexTarget::kCube: out = {3, 0, 3, -1, true}; return true;
-    case S::TexTarget::k1DArray: out = {1, 1, 4, -1, false}; return true;
-    case S::TexTarget::k2DArray: out = {2, 1, 5, -1, false}; return true;
-    case S::TexTarget::kCubeArray: out = {3, 1, 3, -1, true}; return true;
-    case S::TexTarget::kShadow1D: out = {1, 0, 0, 1, false}; return true;
-    case S::TexTarget::kShadow2D: case S::TexTarget::kShadowRect: out = {2, 0, 1, 2, false}; return true;
-    case S::TexTarget::kShadowCube: out = {3, 0, 3, 3, true}; return true;
-    case S::TexTarget::kShadow1DArray: out = {1, 1, 4, 2, false}; return true;
-    case S::TexTarget::kShadow2DArray: out = {2, 1, 5, 3, false}; return true;
+    case S::TexTarget::k1D: out = {1, 0, 0, -1, false, false}; return true;
+    case S::TexTarget::k2D: case S::TexTarget::kRect: out = {2, 0, 1, -1, false, false}; return true;
+    case S::TexTarget::k3D: out = {3, 0, 2, -1, false, false}; return true;
+    case S::TexTarget::kCube: out = {3, 0, 3, -1, true, false}; return true;
+    case S::TexTarget::k1DArray: out = {1, 1, 4, -1, false, false}; return true;
+    case S::TexTarget::k2DArray: out = {2, 1, 5, -1, false, false}; return true;
+    case S::TexTarget::kCubeArray: out = {3, 1, 3, -1, true, false}; return true;
+    case S::TexTarget::k2DMS: out = {2, 0, 6, -1, false, true}; return true;
+    case S::TexTarget::k2DMSArray: out = {2, 1, 7, -1, false, true}; return true;
+    case S::TexTarget::kShadow1D: out = {1, 0, 0, 1, false, false}; return true;
+    case S::TexTarget::kShadow2D: case S::TexTarget::kShadowRect: out = {2, 0, 1, 2, false, false}; return true;
+    case S::TexTarget::kShadowCube: out = {3, 0, 3, 3, true, false}; return true;
+    case S::TexTarget::kShadow1DArray: out = {1, 1, 4, 2, false, false}; return true;
+    case S::TexTarget::kShadow2DArray: out = {2, 1, 5, 3, false, false}; return true;
     default: return false;
     }
 }
@@ -150,10 +152,11 @@ struct PixelIo final : FragmentIo {
         case Op::kTxd: op10 = offset ? 50 : 34, op11 = offset ? 38 : 28; break;
         case Op::kTxl: op10 = offset ? 52 : 36, op11 = offset ? 39 : 29; break;
         case Op::kTxb: op10 = offset ? 53 : 37, op11 = offset ? 40 : 30; break;
-        case Op::kTxf: op10 = op11 = 1, sampled = false; break; // IMAGE_LOAD_MIP
+        case Op::kTxf: op10 = op11 = d.ms ? 0u : 1u, sampled = false; break; // IMAGE_LOAD (MS) or IMAGE_LOAD_MIP
         case Op::kTxs: op10 = 14, op11 = 23, sampled = false; break; // IMAGE_GET_RESINFO
         default: return false;
         }
+        if (d.ms && sampled) return (why = "msaa texture op"), false;
         if (d.cube && (i.op == Op::kTxf || i.op == Op::kTxd || i.op == Op::kTxp || (d.layer && i.op == Op::kTxs)))
             return (why = "cube texture op"), false;
         if (d.ref >= 0) {
@@ -164,8 +167,10 @@ struct PixelIo final : FragmentIo {
         const uint32_t base = ops + 12;
         uint32_t n = 0;
         auto at = [&] { return base + n++; };
-        if (i.op == Op::kTxs) enc.copy(at(), ops);
-        else {
+        if (i.op == Op::kTxs) {
+            if (d.ms) enc.imm(at(), 0);
+            else enc.copy(at(), ops);
+        } else {
             if (i.op == Op::kTxp) enc.v1(isa::Rcp, kScratch, isa::v(ops + 3));
             if (offset && sampled)
                 enc.imm(at(), (uint32_t(i.offset[0]) & 63) | (uint32_t(i.offset[1]) & 63) << 8 | (uint32_t(i.offset[2]) & 63) << 16);
@@ -262,6 +267,7 @@ struct PixelIo final : FragmentIo {
         }
         for (uint32_t t = 0; t < 8; ++t) {
             if (color[t] == S::kNoRel) continue;
+            if (key.alpha_to_one) enc.imm(color[t] + 3, 0x3f800000u);
             out.col_format |= 9u << (4 * t); // SPI_SHADER_32_ABGR
             out.mrt_mask |= static_cast<uint8_t>(1u << t);
             export4(enc, t, color[t], 15, t == last);

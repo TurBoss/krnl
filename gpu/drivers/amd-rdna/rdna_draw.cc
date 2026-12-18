@@ -53,6 +53,20 @@ uint32_t poly_mode_bits(abi::PipePolyMode m) {
     return m == abi::PipePolyMode::kPoint ? 0u : m == abi::PipePolyMode::kLine ? 1u : 2u;
 }
 
+uint32_t stencil_op_bits(abi::PipeStencilOp op) {
+    switch (op) {
+    case abi::PipeStencilOp::kKeep:     return 0;
+    case abi::PipeStencilOp::kZero:     return 1;
+    case abi::PipeStencilOp::kReplace:  return 3;
+    case abi::PipeStencilOp::kIncrSat:  return 4;
+    case abi::PipeStencilOp::kDecrSat:  return 5;
+    case abi::PipeStencilOp::kInvert:   return 6;
+    case abi::PipeStencilOp::kIncrWrap: return 7;
+    case abi::PipeStencilOp::kDecrWrap: return 8;
+    default:                            return 0;
+    }
+}
+
 bool valid_viewport(const DrawState& d) {
     // The unclipped rectangle must fit the signed rasterizer coordinate
     // range. Negative height and reversed depth ranges are both legal.
@@ -172,20 +186,24 @@ struct Stream {
     // the extended base, ATTRIB2 and ATTRIB3 arrays four bytes apart.
     // GFX11 drops ENDIAN, CMASK and RESOURCE_LEVEL, and CB_COLORn_DCC_CONTROL
     // becomes FDCC_CONTROL with the same uncompressed block size field.
-    void target(bool gfx11, uint32_t n, uint64_t mc, uint32_t pitch_px, uint32_t height, uint32_t info, uint32_t blend) {
+    void target(bool gfx11, uint32_t n, uint64_t mc, uint32_t pitch_px, uint32_t height, uint32_t info,
+                uint32_t blend, uint32_t sw_mode = 0, uint32_t log2_samples = 0,
+                uint32_t slice_start = 0, uint32_t slice_max = 0) {
         ctx(0x28c60 + 0x3c * n, static_cast<uint32_t>(mc >> 8)); // CB_COLORn_BASE
         ctx(0x28e40 + 4 * n, static_cast<uint32_t>(mc >> 40));
-        ctx(0x28c6c + 0x3c * n, 0); // CB_COLORn_VIEW
+        ctx(0x28c6c + 0x3c * n, slice_start | (slice_max << 13)); // CB_COLORn_VIEW
         ctx(0x28c70 + 0x3c * n, info);
-        ctx(0x28c74 + 0x3c * n, 0); // CB_COLORn_ATTRIB, one sample
+        ctx(0x28c74 + 0x3c * n, (log2_samples << 12) | (log2_samples << 15)); // CB_COLORn_ATTRIB
         ctx(0x28c78 + 0x3c * n, 2u << 2); // DCC disabled
         ctx(0x28ec0 + 4 * n, ((pitch_px - 1) << 14) | (height - 1));
-        ctx(0x28ee0 + 4 * n, gfx11 ? 1u << 24 : (1u << 24) | (1u << 26) | (1u << 27)); // 2D, CMASK aligned, level 1
+        const uint32_t a3 = (sw_mode << 14) | (gfx11 ? 1u << 24 : (1u << 24) | (1u << 26) | (1u << 27));
+        ctx(0x28ee0 + 4 * n, a3); // 2D, SW_MODE, CMASK aligned, level 1
         ctx(0x28780 + 4 * n, blend | (gfx11 && (blend & (1u << 30)) ? 1u << 31 : 0)); // CB_BLENDn_CONTROL (DISABLE_ROP3 on GFX11)
     }
 
     void targets(const DrawState& d) {
         const bool gfx11 = d.isa == Isa::kGfx11;
+        const uint32_t ln = static_cast<uint32_t>(__builtin_ctz(d.samples));
         if (d.ntargets) {
             uint32_t mask = 0;
             for (uint32_t n = 0; n < d.ntargets; ++n) {
@@ -199,7 +217,8 @@ struct Stream {
                 const uint32_t info = (t.format << (gfx11 ? 0 : 2)) | (t.number << 8) | (t.swap << 11) |
                                       (uint32_t{norm} << 15) | (uint32_t{integer} << 16) | (1u << 17) |
                                       (uint32_t{!norm} << 18);
-                target(gfx11, n, t.mc, t.pitch / t.bytes, d.height, info, t.blend);
+                const uint32_t wpx = t.sw_mode ? d.width : t.pitch / t.bytes;
+                target(gfx11, n, t.mc, wpx, d.height, info, t.blend, t.sw_mode, ln, t.slice_start, t.slice_max);
                 mask |= uint32_t{t.mask} << (4 * n);
             }
             for (uint32_t n = d.ntargets; n < 8; ++n) ctx(0x28c70 + 0x3c * n, 0);
@@ -218,30 +237,51 @@ struct Stream {
         ctx(0x28750, 0xff); // SX_PS_DOWNCONVERT_CONTROL
 
         ctx(0x28000, 0); // DB_RENDER_CONTROL
-        ctx(0x28008, 0); // DB_DEPTH_VIEW
+        ctx(0x28008, d.z_slice_start | (uint32_t{d.z_slice_max} << 13)); // DB_DEPTH_VIEW
         ctx(0x28010, 1u << 27); // centroid computation mode
         if (!gfx11) ctx(0x28038, 2); // DB_DFSM_CONTROL, no punchout
         ctx(0x2801c, xy(d.width - 1, d.height - 1)); // DB_DEPTH_SIZE_XY
         if (!gfx11) ctx(0x2803c, 1u << 28); // DB_DEPTH_INFO, resource level 1
-        // Z32_FLOAT, GFX11 sets ITERATE_256 as radeonsi does.
-        ctx(0x28040, d.depth ? (kSw64KZX << 4) | 3u | (uint32_t{gfx11} << 20) : 0);
-        ctx(0x28044, 0); // DB_STENCIL_INFO, disabled
+        // Z32_FLOAT or Z16_UNORM, GFX11 sets ITERATE_256 as radeonsi does.
+        // Always program NUM_SAMPLES on GFX11 even without a depth buffer.
+        ctx(0x28040, d.depth ? (kSw64KZX << 4) | (ln << 2) | d.z_format_db | (uint32_t{gfx11} << 20) : (ln << 2));
+        ctx(0x28044, d.stencil ? (kSw64KZX << 4) | 1u | (uint32_t{gfx11} << 20) : 0); // DB_STENCIL_INFO
         ctx(0x28048, static_cast<uint32_t>(d.depth >> 8)); // DB_Z_READ_BASE
+        ctx(0x2804c, static_cast<uint32_t>(d.stencil >> 8)); // DB_STENCIL_READ_BASE
         ctx(0x28050, static_cast<uint32_t>(d.depth >> 8)); // DB_Z_WRITE_BASE
+        ctx(0x28054, static_cast<uint32_t>(d.stencil >> 8)); // DB_STENCIL_WRITE_BASE
         ctx(0x28068, static_cast<uint32_t>(d.depth >> 40));
+        ctx(0x2806c, static_cast<uint32_t>(d.stencil >> 40));
         ctx(0x28070, static_cast<uint32_t>(d.depth >> 40));
+        ctx(0x28074, static_cast<uint32_t>(d.stencil >> 40));
         ctx(0x28abc, 0); // DB_HTILE_SURFACE
         const uint32_t zfunc = static_cast<uint32_t>(d.depth_func);
         uint32_t db_ctl = d.depth && d.depth_test ? 2u | (uint32_t{d.depth_write} << 2) | (zfunc << 4) : 0;
+        if (d.stencil && d.stencil_en) {
+            db_ctl |= 1u | (1u << 7) | (static_cast<uint32_t>(d.st_front.func) << 8) |
+                      (static_cast<uint32_t>(d.st_back.func) << 20);
+            const uint32_t ops = stencil_op_bits(d.st_front.fail) | (stencil_op_bits(d.st_front.zpass) << 4) |
+                                 (stencil_op_bits(d.st_front.zfail) << 8) | (stencil_op_bits(d.st_back.fail) << 12) |
+                                 (stencil_op_bits(d.st_back.zpass) << 16) | (stencil_op_bits(d.st_back.zfail) << 20);
+            ctx(0x2842c, ops); // DB_STENCIL_CONTROL
+            ctx(0x28430, d.st_front.ref | (uint32_t{d.st_front.mask} << 8) | (uint32_t{d.st_front.writemask} << 16) | (1u << 24));
+            ctx(0x28434, d.st_back.ref | (uint32_t{d.st_back.mask} << 8) | (uint32_t{d.st_back.writemask} << 16) | (1u << 24));
+        }
         if (d.depth && d.depth_bounds) {
             db_ctl |= 1u << 3;
             const uint32_t zb[2] = {bits(d.zmin), bits(d.zmax)};
             pm4_set_context_reg_seq(*this, 0x28020, zb, 2); // DB_DEPTH_BOUNDS_MIN/MAX
         }
         ctx(0x28800, db_ctl);
-        ctx(0x28804, (3u << 16) | (1u << 20)); // DB_EQAA, single sample
+        uint32_t eqaa = (3u << 16) | (1u << 20);
+        if (d.samples > 1) {
+            eqaa |= ln | (ln << 8) | (ln << 12);
+            if (d.msaa_en && d.sample_shading) eqaa |= ln << 4;
+        }
+        ctx(0x28804, eqaa); // DB_EQAA
+        ctx(0x28b70, d.alpha_to_cov ? (1u | (3u << 8) | (1u << 10) | (2u << 14) | (1u << 16)) : 0u); // DB_ALPHA_TO_MASK
         // EARLY_Z_THEN_LATE_Z as radv: the DB tests late itself for kill and Z export; LATE_Z is for memory writes.
-        ctx(0x2880c, d.db_shader | (1u << 4) | (1u << 11) | (1u << 15)); // no alpha mask or dual quad
+        ctx(0x2880c, d.db_shader | (1u << 4) | (d.alpha_to_cov ? 0u : 1u << 11) | (1u << 15)); // alpha mask only when enabled, no dual quad
     }
 
     void raster(const DrawState& d) {
@@ -298,13 +338,55 @@ struct Stream {
             ctx(0x28814, 0); // PA_SU_SC_MODE_CNTL, fill, no cull
             ctx(0x28818, 3u << 8); // pre-divided XY and Z, W already reciprocal
         }
+        const bool ms_on = d.samples > 1 && d.msaa_en;
+        const uint32_t ln = static_cast<uint32_t>(__builtin_ctz(d.samples));
         ctx(0x28be4, 1u | (2u << 1) | (5u << 3)); // pixel center 0.5, even rounding, 1/256
-        ctx(0x28a48, (1u << 1) | (1u << 5)); // viewport scissor, alternate RBs
+        ctx(0x28a48, (ms_on ? 1u : 0u) | (1u << 1) | (1u << 5)); // MSAA_ENABLE, viewport scissor, alternate RBs
         // Walk fence, tile and supertile order, multi-SE discard and EOV.
         ctx(0x28a4c, (1u << 2) | (1u << 3) | (3u << 4) | (3u << 7) | (1u << 17) | (3u << 25) | (7u << 28));
-        ctx(0x28be0, 0); // PA_SC_AA_CONFIG
-        ctx(0x28c38, ~0u); // PA_SC_AA_MASK
-        ctx(0x28c3c, ~0u);
+        static constexpr uint32_t kMaxDist[4] = {0u, 4u, 6u, 7u};
+        ctx(0x28bdc, ms_on ? (1u << 9) : 0u); // PA_SC_LINE_CNTL, EXPAND_LINE_WIDTH
+        ctx(0x28be0, ms_on ? (ln | (kMaxDist[ln] << 13) | (ln << 20)) : 0u); // PA_SC_AA_CONFIG
+        if (d.samples > 1) {
+            static constexpr float k2[][2] = {{0.75f, 0.75f}, {0.25f, 0.25f}};
+            static constexpr float k4[][2] = {{0.375f, 0.125f}, {0.875f, 0.375f}, {0.125f, 0.625f}, {0.625f, 0.875f}};
+            static constexpr float k8[][2] = {{0.5625f, 0.3125f}, {0.4375f, 0.6875f}, {0.8125f, 0.5625f}, {0.3125f, 0.1875f},
+                                              {0.1875f, 0.8125f}, {0.0625f, 0.4375f}, {0.6875f, 0.9375f}, {0.9375f, 0.0625f}};
+            const float (*pos)[2] = d.samples == 2 ? k2 : d.samples == 4 ? k4 : k8;
+            uint32_t locs[4]{}, dist[16]{};
+            for (uint32_t i = 0; i < d.samples; ++i) {
+                const int32_t x = static_cast<int32_t>(pos[i][0] * 16.0f) - 8;
+                const int32_t y = static_cast<int32_t>(pos[i][1] * 16.0f) - 8;
+                locs[i / 4] |= (static_cast<uint32_t>(x) & 0xfu) << ((i % 4) * 8) |
+                               (static_cast<uint32_t>(y) & 0xfu) << ((i % 4) * 8 + 4);
+                dist[i] = static_cast<uint32_t>(x * x + y * y);
+            }
+            uint32_t regs[16];
+            for (uint32_t px = 0; px < 4; ++px)
+                for (uint32_t k = 0; k < 4; ++k) regs[px * 4 + k] = locs[k];
+            uint64_t prio = 0;
+            uint32_t used = 0;
+            for (uint32_t k = 0; k < d.samples; ++k) {
+                uint32_t best = 0;
+                while (used >> best & 1u) ++best;
+                for (uint32_t i = best + 1; i < d.samples; ++i)
+                    if (!(used >> i & 1u) && dist[i] < dist[best]) best = i;
+                used |= 1u << best;
+                for (uint32_t e = k; e < 16; e += d.samples) prio |= uint64_t{best} << (e * 4);
+            }
+            const uint32_t cp[2] = {static_cast<uint32_t>(prio), static_cast<uint32_t>(prio >> 32)};
+            pm4_set_context_reg_seq(*this, 0x28bd4, cp, 2); // PA_SC_CENTROID_PRIORITY_0/1
+            pm4_set_context_reg_seq(*this, 0x28bf8, regs, 16); // PA_SC_AA_SAMPLE_LOCS_PIXEL_*
+        }
+        uint32_t aa_mask = ~0u;
+        if (ms_on) {
+            const uint32_t m = d.sample_mask & ((1u << d.samples) - 1u);
+            uint32_t q = 0;
+            for (uint32_t k = 0; k < 16; k += d.samples) q |= m << k;
+            aa_mask = q | (q << 16);
+        }
+        ctx(0x28c38, aa_mask); // PA_SC_AA_MASK_X0Y0_X1Y0
+        ctx(0x28c3c, aa_mask); // PA_SC_AA_MASK_X0Y1_X1Y1
         // Disable binning and bound the parameter-cache reservation.
         ctx(0x28c44, 2u | (2u << 4) | (2u << 7) | (1u << 18) | (63u << 19) | (3u << 27));
         if (d.isa == Isa::kGfx11) {
@@ -361,9 +443,10 @@ struct Stream {
     }
 };
 
-bool target_valid(uint64_t mc, uint32_t pitch, uint32_t bytes, uint32_t width, uint32_t height) {
-    return (bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8 || bytes == 16) && pitch >= width * bytes &&
-           pitch <= kMaxDimension * bytes && !(pitch & 255) && !(mc & 255) && mc < kLimit &&
+bool target_valid(uint64_t mc, uint32_t pitch, uint32_t bytes, uint32_t width, uint32_t height, uint32_t sw_mode = 0) {
+    if (bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8 && bytes != 16) return false;
+    if (sw_mode) return !(mc & 65535) && mc < kLimit;
+    return pitch >= width * bytes && pitch <= kMaxDimension * bytes && !(pitch & 255) && !(mc & 255) && mc < kLimit &&
            mc <= kLimit - uint64_t{pitch} * height;
 }
 
@@ -372,7 +455,7 @@ bool targets_valid(const DrawState& d) {
     if (!d.ntargets) return d.color && d.color_mask <= 15 && target_valid(d.color, d.pitch, 4, d.width, d.height);
     for (uint32_t n = 0; n < d.ntargets; ++n) {
         const auto& t = d.targets[n];
-        if (t.mc && (t.mask > 15 || !target_valid(t.mc, t.pitch, t.bytes, d.width, d.height))) return false;
+        if (t.mc && (t.mask > 15 || !target_valid(t.mc, t.pitch, t.bytes, d.width, d.height, t.sw_mode))) return false;
     }
     return true;
 }
@@ -394,10 +477,11 @@ uint32_t emit_draw(uint32_t* words, uint32_t capacity, const DrawState& d) {
         d.width > kMaxDimension || d.height > kMaxDimension || !targets_valid(d) ||
         d.x0 >= d.x1 || d.y0 >= d.y1 || d.x1 > d.width || d.y1 > d.height ||
         d.depth_func > abi::PipeCompare::kAlways || d.ps_user_count > 12 || !d.instances ||
+        (d.samples != 1 && d.samples != 2 && d.samples != 4 && d.samples != 8) ||
         !d.ps_vgprs || d.ps_vgprs > 256 || d.ps_params > 32 || d.vs_params > 32 ||
-        !d.vs || !d.ps || (d.depth & 65535) ||
-        ((d.vs | d.ps) & 255) || (d.vs | d.ps | d.depth) >= kLimit ||
-        d.depth > kLimit - depth_bytes(d.width, d.height)) return 0;
+        !d.vs || !d.ps || (d.depth & 65535) || (d.stencil & 65535) ||
+        ((d.vs | d.ps) & 255) || (d.vs | d.ps | d.depth | d.stencil) >= kLimit ||
+        (d.samples == 1 && d.depth > kLimit - depth_bytes(d.width, d.height))) return 0;
     Stream stream{words, capacity};
     stream.shaders(d);
     stream.targets(d);

@@ -52,15 +52,31 @@ struct DrawState {
     // General pipe state. With ntargets > 0 the targets replace color,
     // pitch, bgra and color_mask. Each linear target has its own format.
     struct Target {
-        uint64_t mc = 0; // 256-byte aligned
-        uint32_t pitch = 0; // bytes, multiple of 256
+        uint64_t mc = 0; // 256-byte aligned (64 KiB for tiled MSAA)
+        uint32_t pitch = 0; // bytes, multiple of 256 (0 for tiled)
         uint32_t blend = 0; // CB_BLEND_CONTROL
         uint8_t format = 10, number = 0, swap = 0; // CB_COLOR_INFO FORMAT, NUMBER_TYPE, COMP_SWAP
-        uint8_t bytes = 4, mask = 15;
+        uint8_t bytes = 4, mask = 15, sw_mode = 0; // 0 = SW_LINEAR, 27 = SW_64KB_R_X
+        uint16_t slice_start = 0, slice_max = 0;
     };
     Target targets[8]{};
     uint32_t ntargets = 0, rop3 = 0xcc;
     float blend_color[4]{};
+    uint8_t samples = 1; // 1, 2, 4, 8
+    bool msaa_en = false, alpha_to_cov = false, sample_shading = false;
+    uint32_t sample_mask = ~0u;
+    uint64_t stencil = 0; // 64 KiB aligned S8 plane
+    uint8_t z_format_db = 3; // 1 = Z16_UNORM, 3 = Z32_FLOAT
+    uint16_t z_slice_start = 0, z_slice_max = 0;
+    bool stencil_en = false;
+    struct StencilFace {
+        abi::PipeCompare func = abi::PipeCompare::kAlways;
+        abi::PipeStencilOp fail = abi::PipeStencilOp::kKeep;
+        abi::PipeStencilOp zfail = abi::PipeStencilOp::kKeep;
+        abi::PipeStencilOp zpass = abi::PipeStencilOp::kKeep;
+        uint8_t ref = 0, mask = 0xff, writemask = 0xff;
+    };
+    StencilFace st_front{}, st_back{};
     // With ps_general the compiled pixel shader supplies its interface
     // (PixelShader) and the VS exports vs_params parameters.
     bool ps_general = false;
