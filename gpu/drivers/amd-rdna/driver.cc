@@ -11,16 +11,18 @@ namespace fb {
 namespace rdna {
 namespace {
 
-// GFX11 chips take their firmware names and register bases from IP discovery.
+// GFX11 and APU chips take their firmware names and register bases from IP discovery.
 struct Chip {
     uint16_t id;
     Isa isa;
     const char* name;
     const char* firmware;
+    bool apu = false;
 };
 constexpr Chip kChips[] = {
-    {abi::kPciDevAmdNavi23, Isa::kGfx103, "amd-navi23", "dimgrey_cavefish"},
-    {abi::kPciDevAmdNavi33, Isa::kGfx11, "amd-navi33", nullptr},
+    {abi::kPciDevAmdNavi23, Isa::kGfx103, "amd-navi23", "dimgrey_cavefish", false},
+    {abi::kPciDevAmdRaphael, Isa::kGfx103, "amd-raphael", nullptr, true},
+    {abi::kPciDevAmdNavi33, Isa::kGfx11, "amd-navi33", nullptr, false},
 };
 
 // Fixed on all SOC15 parts (amdgpu_discovery.c): NBIO RCC_CONFIG_MEMSIZE in
@@ -129,7 +131,7 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     hex(" psp_status=", d.psp_status);
     hex(" psp_wptr=", psp(67));
     hex(" psp_alive=", psp(81));
-    if (d.isa == Isa::kGfx11) {
+    if (d.isa == Isa::kGfx11 || d.apu) {
         // IP versions and segment 0 bases as hw_id:version@base.
         text(" ip=");
         for (size_t i = 0; i < d.ip.ips.size(); ++i) {
@@ -143,6 +145,8 @@ void status(FbDev* self, gpu::Vec<char>& out) {
         hex(" gc_sa=", d.ip.gc.sa_per_se);
         hex(" gc_wgp=", d.ip.gc.wgp_per_sa);
         hex(" gc_rb=", d.ip.gc.rb_per_se);
+    }
+    if (d.isa == Isa::kGfx11) {
         hex(" psp_ifwi=", psp(33));
         hex(" psp_sos_ver=", psp(58));
         hex(" smu_flags=", d.smu.flags);
@@ -168,7 +172,7 @@ void status(FbDev* self, gpu::Vec<char>& out) {
         // GC registers are only valid once the RLC has booted the IMU and GFX.
         if (!d.gc_on) return;
     }
-    if (d.isa == Isa::kGfx103) {
+    if (d.isa == Isa::kGfx103 && !d.apu) {
         SmuMetrics m{};
         if (smu_metrics_navi23(d, m)) {
             hex(" gfx_mhz=", m.gfx_mhz);
@@ -272,10 +276,12 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     hex(" mec=", d.read(d.regs.mec_cntl));
     hex(" me=", d.read(d.regs.me_cntl));
     hex(" rlc_boot=", d.read(d.regs.rlc_boot));
-    if (d.isa == Isa::kGfx11 && !d.gfx.ready) {
-        // CP state of a graphics ring that failed to start (gc_11_0_0_offset.h)
+    if ((d.isa == Isa::kGfx11 || d.apu) && !d.gfx.ready) {
+        // CP state of a graphics ring that failed to start (gc_10_3_0 / gc_11_0_0_offset.h)
         static constexpr struct { const char* name; uint32_t reg; } cp[] = {
-            {" grbm_status=", 0xda4}, {" grbm_status2=", 0xda2}, {" cp_stalled1=", 0xf3d},
+            {" grbm_status=", 0xda4}, {" grbm_status2=", 0xda2}, {" grbm_se0=", 0xda6},
+            {" vm_fault=", 0x15d3}, {" vm_fault_lo=", 0x15d4}, {" vm_fault_hi=", 0x15d5},
+            {" cp_stalled1=", 0xf3d},
             {" cp_stalled2=", 0xf3e}, {" cp_stalled3=", 0xf3c}, {" cp_busy=", 0xf3f},
             {" me_hdr=", 0xf41}, {" pfp_hdr=", 0xf42}, {" pfp_ip=", 0xf45}, {" me_ip=", 0xf46},
             {" rb_rptr=", 0xf60}, {" rb_cntl=", 0x1de1}, {" rb_bell=", 0x1e8d}, {" cp_int0=", 0x1e0a},
@@ -298,10 +304,10 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     }
 }
 
-// The IP discovery table selects the GC 11 register segments. Only the IP
-// set verified on hardware is accepted.
+// The IP discovery table selects the register segments. Only the IP
+// sets verified on hardware are accepted.
 const char* discover(Device& d) {
-    if (!d.wait(kIfwiDone, 0x80000000, 0x80000000, 2000000)) return "IFWI not ready";
+    if (!d.apu && !d.wait(kIfwiDone, 0x80000000, 0x80000000, 2000000)) return "IFWI not ready";
     const uint32_t mb = d.read(kMemSize);
     if (!mb || mb == UINT32_MAX || (uint64_t{mb} << 20) < kDiscoveryOffset) return "invalid VRAM size";
     gpu::Vec<uint8_t> bin;
@@ -309,10 +315,20 @@ const char* discover(Device& d) {
     d.vram_read((uint64_t{mb} << 20) - kDiscoveryOffset, bin.data(), kDiscoveryBytes);
     if (!d.ip.parse(bin.data(), kDiscoveryBytes)) return "invalid IP discovery table";
     const uint32_t gc0 = d.ip.base(kHwGc, 0), gc1 = d.ip.base(kHwGc, 1), mp0 = d.ip.base(kHwMp0, 0);
-    const uint32_t nbio1 = d.ip.base(kHwNbif, 1), nbio2 = d.ip.base(kHwNbif, 2), nbio3 = d.ip.base(kHwNbif, 3);
-    if (d.ip.version(kHwGc) != ip_version(11, 0, 2)) return "unsupported GC version";
-    if (!gc0 || !gc1 || !mp0 || !nbio1 || !nbio2 || !nbio3) return "missing register bases";
-    d.regs = gc11_regs(gc0, gc1, nbio1, nbio2, nbio3, mp0);
+    const uint32_t nbio2 = d.ip.base(kHwNbif, 2);
+    if (d.isa == Isa::kGfx11) {
+        const uint32_t nbio1 = d.ip.base(kHwNbif, 1), nbio3 = d.ip.base(kHwNbif, 3);
+        if (d.ip.version(kHwGc) != ip_version(11, 0, 2)) return "unsupported GC version";
+        if (!gc0 || !gc1 || !mp0 || !nbio1 || !nbio2 || !nbio3) return "missing register bases";
+        d.regs = gc11_regs(gc0, gc1, nbio1, nbio2, nbio3, mp0);
+    } else {
+        const uint32_t gc_ver = d.ip.version(kHwGc);
+        if ((gc_ver >> 8) != 0x0a03u) return "unsupported GC version";
+        if (!gc0 || !gc1 || !mp0 || !nbio2) return "missing register bases";
+        const uint32_t hdp0 = d.ip.base(kHwHdp, 0);
+        d.regs = gc103_regs(gc0, gc1, nbio2, hdp0, mp0);
+        d.pc_lines = (d.ip.gc.se == 1u) ? 256u : 1024u;
+    }
     if (d.regs.memsize != kMemSize) return "unexpected NBIO base";
     return nullptr;
 }
@@ -320,7 +336,7 @@ const char* discover(Device& d) {
 const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_end) {
     if (sizeof(uintptr_t) < 8 || !d.doorbell || d.doorbell_bytes < 4096) return "no compute doorbell";
     const bool gfx11 = d.isa == Isa::kGfx11;
-    if (gfx11) {
+    if (gfx11 || d.apu) {
         if (const char* why = discover(d)) return why;
     }
 
@@ -391,7 +407,7 @@ const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_
     }
     if (const char* why = attach_compute(d)) return why;
     attach_raster(d);
-    if (!gfx11) {
+    if (!gfx11 && !d.apu) {
         // The MP1 mailbox offsets are relative to the discovered segment,
         // not to the first message register in the static register map.
         gpu::Vec<uint8_t> bin;
@@ -415,6 +431,7 @@ FbDev* probe(Device& d, abi::IoRing& ring, const abi::PciDevInfo& p, const Chip&
         return nullptr;
     d.ring = &ring;
     d.isa = chip.isa;
+    d.apu = chip.apu;
     d.vram = abi::pci_bar_va(p, 0);
     d.mmio = abi::pci_bar_va(p, 5);
     d.doorbell = abi::pci_bar_va(p, 2);
@@ -443,7 +460,7 @@ void expose_vram(Device& d) {
     const uint32_t reserve = (d.isa == Isa::kGfx11 && !d.base.pipe_draw) ? (32u << 20) : 0u;
     d.base.vram_bytes = d.bytes > fb_off + reserve ? d.bytes - fb_off - reserve : d.base.fb_bytes;
     d.base.tex_pitch_align = 256;
-    if (d.isa == Isa::kGfx103 && d.base.pipe_draw && !d.hubp) {
+    if (d.isa == Isa::kGfx103 && !d.apu && d.base.pipe_draw && !d.hubp) {
         attach_scanout(d);
         // A pending firmware update or an old in-use address can make a
         // single snapshot inconclusive. Revalidate the whole plane once.

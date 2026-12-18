@@ -29,24 +29,26 @@ struct Regs {
 
 constexpr uint32_t kGc103Seg0 = 0x1260, kGc103Seg1 = 0xa000, kNbioSeg2 = 0xd20, kHdpSeg0 = 0xf20, kMp0Seg0 = 0x16000;
 
-constexpr Regs gc103_regs() {
+constexpr Regs gc103_regs(uint32_t gc0 = kGc103Seg0, uint32_t gc1 = kGc103Seg1,
+                          uint32_t nbio2 = kNbioSeg2, uint32_t hdp0 = kHdpSeg0,
+                          uint32_t mp0 = kMp0Seg0) {
     Regs r;
-    r.gc = kGc103Seg0;
-    r.grbm_gfx_cntl = kGc103Seg0 + 0xdc2;
-    r.sh_mem_config = kGc103Seg0 + 0x10ad;
-    r.mec_cntl = kGc103Seg0 + 0xf55;
+    r.gc = gc0;
+    r.grbm_gfx_cntl = gc0 + 0xdc2;
+    r.sh_mem_config = gc0 + 0x10ad;
+    r.mec_cntl = gc0 + 0xf55;
     r.mec_halt = r.mec_halted = (1u << 30) | (1u << 28);
-    r.me_cntl = kGc103Seg0 + 0xf56;
+    r.me_cntl = gc0 + 0xf56;
     r.me_halt = (1u << 24) | (1u << 26) | (1u << 28);
-    r.csib = kGc103Seg1 + 0x4ca2;
-    r.rlc_boot = kGc103Seg1 + 0x4e8d;
-    r.fb_base = kGc103Seg0 + 0x16fc, r.fb_top = kGc103Seg0 + 0x16fd, r.fb_offset = kGc103Seg0 + 0x16e7;
-    r.sys_low = kGc103Seg0 + 0x1701, r.sys_high = kGc103Seg0 + 0x1702, r.context0 = kGc103Seg0 + 0x15fc;
-    r.gb_addr_config = kGc103Seg0 + 0x13de;
-    r.cp_stat = kGc103Seg0 + 0xf40;
-    r.memsize = kNbioSeg2 + 0xc3, r.doorbell_aper = kNbioSeg2 + 0xc0, r.hdp_flush = kNbioSeg2 + 0xf7;
-    r.hdp_invalidate = kHdpSeg0 + 0xd1;
-    r.psp = kMp0Seg0 + 0x40;
+    r.csib = gc1 + 0x4ca2;
+    r.rlc_boot = gc1 + 0x4e8d;
+    r.fb_base = gc0 + 0x16fc, r.fb_top = gc0 + 0x16fd, r.fb_offset = gc0 + 0x16e7;
+    r.sys_low = gc0 + 0x1701, r.sys_high = gc0 + 0x1702, r.context0 = gc0 + 0x15fc;
+    r.gb_addr_config = gc0 + 0x13de;
+    r.cp_stat = gc0 + 0xf40;
+    r.memsize = nbio2 + 0xc3, r.doorbell_aper = nbio2 + 0xc0, r.hdp_flush = nbio2 + 0xf7;
+    r.hdp_invalidate = hdp0 ? hdp0 + 0xd1 : 0;
+    r.psp = mp0 + 0x40;
     return r;
 }
 

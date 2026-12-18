@@ -134,7 +134,12 @@ struct Images {
         if (header.size < 32u || !data.size || file.word(6) < header.size) return false;
         const uint32_t version = header.word(2);
         switch (part) {
-            case kSos: return version == 2 || version == 0x10002 ? sos2(file, data) : sos(header, data);
+            case kSos:
+                if (version == 1u) {
+                    toc = data;
+                    return toc.size != 0;
+                }
+                return version == 2 || version == 0x10002 ? sos2(file, data) : sos(header, data);
             case kSmc:
                 if ((version != 2u && version != 0x10002u) || header.size < 44u) return false;
                 smu = data;
@@ -213,22 +218,24 @@ struct Psp {
         queue = dev.alloc(3 * kPage, kPage);
         if (!staging || !queue) return false;
 
-        error = "PSP already running";
-        if (dev.read(dev.regs.psp + kAlive)) return false; // No reset or takeover of an existing ring.
-        error = "PSP bootloader";
-        if (!response(kBoot)) return false;
-        for (const auto& image : fw.boot) {
-            error = image.name;
-            upload(image.data);
-            dev.write(dev.regs.psp + 36, static_cast<uint32_t>((dev.mc + staging) >> 20));
-            dev.write(dev.regs.psp + kBoot, image.type);
-            if (image.type == 0x20000) {
-                // Give the secure OS time to take over the mailbox.
-                dev.delay(20000);
-                for (unsigned i = 0; i < 2000 && !dev.read(dev.regs.psp + kAlive); ++i) dev.delay(1000);
-                const uint32_t alive = dev.read(dev.regs.psp + kAlive);
-                if (!alive || alive == UINT32_MAX) return false;
-            } else if (!response(kBoot)) return false;
+        if (!dev.apu) {
+            error = "PSP already running";
+            if (dev.read(dev.regs.psp + kAlive)) return false; // No reset or takeover of an existing ring.
+            error = "PSP bootloader";
+            if (!response(kBoot)) return false;
+            for (const auto& image : fw.boot) {
+                error = image.name;
+                upload(image.data);
+                dev.write(dev.regs.psp + 36, static_cast<uint32_t>((dev.mc + staging) >> 20));
+                dev.write(dev.regs.psp + kBoot, image.type);
+                if (image.type == 0x20000) {
+                    // Give the secure OS time to take over the mailbox.
+                    dev.delay(20000);
+                    for (unsigned i = 0; i < 2000 && !dev.read(dev.regs.psp + kAlive); ++i) dev.delay(1000);
+                    const uint32_t alive = dev.read(dev.regs.psp + kAlive);
+                    if (!alive || alive == UINT32_MAX) return false;
+                } else if (!response(kBoot)) return false;
+            }
         }
 
         error = "PSP KM ring";
@@ -282,9 +289,12 @@ struct Psp {
         const uint32_t needed = abi::le32_to_cpu(memory(queue + kPage)[kStatus + 4]);
         // MP0 11.0.12 uses centralized C-state management. The power
         // controller must be running before the trusted aperture is set up.
-        error = "SMU";
-        upload(fw.smu);
-        if (!submit(6, dev.mc + staging, fw.smu.size, 18)) return false;
+        // APUs run the SoC SMU from BIOS/AGESA and have no discrete SMU image.
+        if (fw.smu.size) {
+            error = "SMU";
+            upload(fw.smu);
+            if (!submit(6, dev.mc + staging, fw.smu.size, 18)) return false;
+        }
         error = "PSP trusted memory";
         if (!needed || needed > dev.bytes) return false;
         const uint32_t tmr_size = (needed + kPage - 1u) & ~(kPage - 1u);
@@ -328,6 +338,21 @@ void version_name(char* out, const char* ip, uint32_t version) {
 void copy_name(char* out, const char* in) { out[usr::append_str(out, 0, in)] = '\0'; }
 
 bool file_names(const Device& dev, const char* prefix, FileName (&names)[kParts]) {
+    if (dev.apu && dev.isa == Isa::kGfx103) {
+        const uint32_t gc = dev.ip.version(kHwGc), mp0 = dev.ip.version(kHwMp0);
+        const uint32_t sdma = dev.ip.version(kHwSdma0);
+        if (!gc || !mp0 || !sdma) return false;
+        version_name(names[kSos].chip, "psp_", mp0);
+        copy_name(names[kSos].part, "toc");
+        copy_name(names[kSdma].chip, "sdma");
+        version_name(names[kSdma].part, "", sdma);
+        static constexpr Part gc_parts[] = {kCe, kPfp, kMe, kMec, kRlc};
+        for (Part part : gc_parts) {
+            version_name(names[part].chip, "gc_", gc);
+            copy_name(names[part].part, kNames[part]);
+        }
+        return true;
+    }
     if (dev.isa != Isa::kGfx11) {
         if (!prefix || usr::cstr_len(prefix) >= sizeof(names[0].chip)) return false;
         for (unsigned i = 0; i <= kRlc; ++i) {
@@ -358,7 +383,8 @@ bool file_names(const Device& dev, const char* prefix, FileName (&names)[kParts]
 
 bool firmware_resident(Device& dev) {
     const uint32_t alive = dev.read(dev.regs.psp + kAlive);
-    if (!alive || alive == UINT32_MAX || dev.read(dev.regs.psp + kControl) != 0x80020000u || dev.read(dev.regs.psp + 71) != kPage)
+    if ((!dev.apu && (!alive || alive == UINT32_MAX)) ||
+        dev.read(dev.regs.psp + kControl) != 0x80020000u || dev.read(dev.regs.psp + 71) != kPage)
         return false;
     const uint64_t base = dev.read(dev.regs.psp + 69) | (uint64_t{dev.read(dev.regs.psp + 70)} << 32);
     const uint32_t wptr = dev.read(dev.regs.psp + kWritePtr);

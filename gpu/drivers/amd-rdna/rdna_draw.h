@@ -97,6 +97,7 @@ struct DrawState {
     bool instance_id = false; // the VS reads InstanceID (isa::instance_vgpr)
     bool restart = false;
     uint32_t restart_index = ~0u;
+    uint32_t pc_lines = 1024; // GFX10.3 parameter cache lines (256 on 1-SE APUs)
 };
 
 // Emit native-endian PM4 after CLEAR_STATE, returning dword count or 0 on error.

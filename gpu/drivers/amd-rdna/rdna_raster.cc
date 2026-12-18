@@ -27,7 +27,7 @@ static_assert(sizeof(Vertex) == 32);
 // at 256-byte boundaries, depth tiles at 64 KiB boundaries.
 struct Frame {
     Device& d;
-    DrawState state{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
+    DrawState state{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0, .pc_lines = d.pc_lines};
     uint32_t used = 0;
     bool direct_vb = false, direct_ib = false;
     uint8_t* alloc(uint64_t size, uint64_t& address, uint32_t alignment = 256) {
@@ -501,6 +501,23 @@ void attach_raster(Device& d) {
     d.graphics_info = "shaders";
     if (!compile_graphics(d.isa, false, d.solid) || !compile_graphics(d.isa, true, d.flat) ||
         !compile_sample_graphics(d.isa, d.texture)) return;
+    if (d.apu) {
+        d.graphics_info = "gfx_nop";
+        const uint32_t nop[2] = {0xc0001000u, 0u};
+        if (!gfx_ring_submit(d, d.gfx, nop, 2)) return;
+        d.graphics_info = "gfx_discard";
+        Frame f{d};
+        f.state.width = f.state.height = f.state.x1 = f.state.y1 = 64;
+        f.state.pitch = 256;
+        f.state.vp_w = 64.0f; f.state.vp_h = 64.0f; f.state.vp_near = 0.0f; f.state.vp_far = 1.0f;
+        f.state.raster_discard = true;
+        f.state.native_vs = true;
+        auto* pixels = f.alloc(64 * 256, f.state.color);
+        constexpr Vertex v[] = {{0, 0, 0.5f, 1.0f, {1, 0, 0, 1}},
+                                {64, 0, 0.5f, 1.0f, {1, 0, 0, 1}},
+                                {0, 64, 0.5f, 1.0f, {1, 0, 0, 1}}};
+        if (!pixels || !f.program(d.solid) || !f.vertices(v, 3) || !f.submit()) return;
+    }
     d.graphics_info = "triangle";
     if (!triangle_test(d)) return;
     // Attach the general graphics backend on request after the triangle probe.

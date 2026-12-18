@@ -69,6 +69,8 @@ struct Device {
     SmuState smu;
     DcnState dcn;
     bool gc_on = true; // GC 11 registers are readable once the RLC autoload completed
+    bool apu = false;  // APU PSP: SoC sOS and SMU are already running, standalone TOC
+    uint32_t pc_lines = 1024; // Parameter cache lines (1024 on Navi 21/22/23, 256 on 1-SE APUs)
     uintptr_t mmio = 0, vram = 0, doorbell = 0;
     uint64_t mc = 0, physical = 0;
     uint32_t bytes = 0, doorbell_bytes = 0, floor = 0;

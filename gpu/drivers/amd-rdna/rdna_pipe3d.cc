@@ -760,7 +760,7 @@ bool stencil_load_1x(Device& d, const P::Surface& zs, uint32_t tiled_offset) {
     raw_descriptor(d.isa, sbp, vram_mc(d, zs.mem.vram), static_cast<uint32_t>(zs.mem.size));
     // Pass 0: clear tiled S8 to 0
     {
-        DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
+        DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0, .pc_lines = d.pc_lines};
         s.width = zs.width, s.height = zs.height, s.x1 = zs.width, s.y1 = zs.height;
         s.ntargets = 1, s.shader_mask = 15;
         s.stencil = d.mc + tiled_offset, s.stencil_en = true;
@@ -786,7 +786,7 @@ bool stencil_load_1x(Device& d, const P::Surface& zs, uint32_t tiled_offset) {
         abi::wr_le32(cp + 12, byte_off);
         __builtin_memset(cbt, 0, 16u * P::kMaxCbufs);
         raw_descriptor(d.isa, cbt, cb_mc, 16);
-        DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
+        DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0, .pc_lines = d.pc_lines};
         s.width = zs.width, s.height = zs.height, s.x1 = zs.width, s.y1 = zs.height;
         s.ntargets = 1, s.shader_mask = 15;
         s.stencil = d.mc + tiled_offset, s.stencil_en = true;
@@ -919,7 +919,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
             if (!sp.count || sp.layer >= max_layers) continue;
             const auto& vw = P::view(st, sp.view);
             const auto& vport = vw.vp;
-            DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
+            DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0, .pc_lines = d.pc_lines};
             s.width = pl.width, s.height = pl.height;
             s.samples = pl.samples;
             s.msaa_en = pl.samples > 1 && (st.rs.flags & abi::kPipeRsMultisample);
@@ -1100,7 +1100,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     }
     for (uint32_t a = 0; a < st.nattrib; ++a) overlap_resolve(d, st.vb[st.attrib[a].slot].mem.vram, st.vb[st.attrib[a].slot].mem.size);
     if (draw.indexed) overlap_resolve(d, st.ib.mem.vram, st.ib.mem.size);
-    DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
+    DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0, .pc_lines = d.pc_lines};
     s.width = pl.width, s.height = pl.height;
     s.samples = pl.samples;
     s.msaa_en = pl.samples > 1 && (st.rs.flags & abi::kPipeRsMultisample);
@@ -1422,7 +1422,7 @@ bool ms_clear(Device& d, FbDev* self, P::State& st, const P::Clear& op, uint32_t
             const FormatInfo* fi = nullptr;
             MsLayout ml;
             if (!target_format(c.fmt, fi) || !ms_surf_ok(d, c, samples, ml) || ml.depth) return false;
-            DrawState s{};
+            DrawState s{.pc_lines = d.pc_lines};
             s.width = c.width, s.height = c.height, s.ntargets = 1, s.shader_mask = 15;
             s.targets[0] = {ml.align_mc(vram_mc(d, c.mem.vram)), 0, 0,
                             fi->cb, fi->number, fi->swap, P::fmt_info(c.fmt).bytes, mask, static_cast<uint8_t>(ml.sw_mode),
@@ -1445,7 +1445,7 @@ bool ms_clear(Device& d, FbDev* self, P::State& st, const P::Clear& op, uint32_t
         if (rw && rh) {
             MsLayout ml;
             if (!ms_surf_ok(d, z, samples, ml)) return false;
-            DrawState s{};
+            DrawState s{.pc_lines = d.pc_lines};
             s.width = z.width, s.height = z.height, s.ntargets = 1, s.shader_mask = 0;
             const uint64_t base = ml.align_mc(vram_mc(d, z.mem.vram));
             s.depth = ml.depth ? base : 0;
@@ -1563,7 +1563,7 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
             if (quad_color[i]) {
                 const FormatInfo* fi = nullptr;
                 target_format(c.fmt, fi);
-                DrawState s{};
+                DrawState s{.pc_lines = d.pc_lines};
                 float rgba[4];
                 if (P::fmt_is_integer(c.fmt)) {
                     for (uint32_t k = 0; k < 4; ++k) rgba[k] = __builtin_bit_cast(float, op.color_bits[k]);
@@ -1592,7 +1592,7 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
             float native = v;
             if (z.fmt == F::kZ16Unorm) native = float(static_cast<uint32_t>(v * 65535.0f + 0.5f)) / 65535.0f;
             if (z.fmt == F::kZ24UnormS8Uint) native = float(gpu::sw::unorm24(v)) / 16777215.f;
-            DrawState s{};
+            DrawState s{.pc_lines = d.pc_lines};
             s.width = z.width, s.height = z.height, s.ntargets = 1, s.shader_mask = 0;
             s.depth = d.mc + d.render, s.depth_write = true, s.depth_func = abi::PipeCompare::kAlways;
             const float rgba[4]{};
@@ -1702,7 +1702,7 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
         {x0, y0, 0, 1, u0, v0, 0, 0}, {x1, y1, 0, 1, u1, v1, 0, 0}, {x0, y1, 0, 1, u0, v1, 0, 0},
     };
     __builtin_memcpy(vp, verts, sizeof verts);
-    DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
+    DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0, .pc_lines = d.pc_lines};
     s.width = dst.width, s.height = dst.height;
     s.x0 = dr.x, s.y0 = dr.y, s.x1 = dr.x + dr.w, s.y1 = dr.y + dr.h;
     s.vs = d.blit_vs_mc, s.ps = d.blit_ps_mc;
@@ -1830,7 +1830,7 @@ bool pipe_blit_region(FbDev* self, const P::Surface& ds, const P::Surface& ss, c
             {x0, y0, 0, 1, u0, v0, 0, 0}, {x1, y1, 0, 1, u1, v1, 0, 0}, {x0, y1, 0, 1, u0, v1, 0, 0},
         };
         __builtin_memcpy(vp, verts, sizeof verts);
-        DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
+        DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0, .pc_lines = d.pc_lines};
         s.width = ds.width, s.height = ds.height;
         s.x0 = drx, s.y0 = dry, s.x1 = drx + drw, s.y1 = dry + drh;
         s.vs = d.blit_vs_mc, s.ps = d.blit_ps_mc, s.prim = abi::PipePrim::kTriangles, s.vertices = 6;
@@ -1898,7 +1898,7 @@ bool pipe_blit_region(FbDev* self, const P::Surface& ds, const P::Surface& ss, c
     }
     const uint32_t passes = to_ms ? ds.samples : 1u;
     for (uint32_t pass = 0; pass < passes; ++pass) {
-        DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
+        DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0, .pc_lines = d.pc_lines};
         s.width = ds.width, s.height = ds.height;
         s.x0 = drx, s.y0 = dry, s.x1 = drx + drw, s.y1 = dry + drh;
         if (is_depth) {

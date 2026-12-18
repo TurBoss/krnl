@@ -410,8 +410,9 @@ struct Stream {
             ctx(0x28c50, 16); // PA_SC_NGG_MODE_CNTL, MAX_DEALLOCS_IN_WAVE
             return;
         }
-        ctx(0x28c48, (kPcLines / 3 - 1) | (1023u << 16)); // three lines per allocation
-        ctx(0x28c50, kPcLines / 2); // PA_SC_NGG_MODE_CNTL
+        const uint32_t pc = d.pc_lines ? d.pc_lines : kPcLines;
+        ctx(0x28c48, (pc / 3 - 1) | (1023u << 16)); // three lines per allocation
+        ctx(0x28c50, pc / 2); // PA_SC_NGG_MODE_CNTL
         ctx(0x28c58, 14); // VGT_VERTEX_REUSE_BLOCK_CNTL, legacy
     }
 
