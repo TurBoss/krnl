@@ -250,6 +250,9 @@ HidDev* probe_ps2(abi::IoRing& ring) {
     };
     enable(g_ps2.base.kbd_irq, 0u, g_ps2.kbd_silent);
     enable(g_ps2.base.mouse_irq, 0x20u, g_ps2.mouse_silent);
+    // Keep polling keyboard until a real IRQ 1 wakeup arrives (some laptop ECs drop the 0xF4 ACK).
+    g_ps2.kbd_silent = true;
+    g_ps2.base.poll_ms = 10u;
     g_ps2.base.hw_present = true;
 #else
     (void)ring;
