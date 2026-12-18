@@ -145,6 +145,7 @@ void status(FbDev* self, gpu::Vec<char>& out) {
         hex(" gc_sa=", d.ip.gc.sa_per_se);
         hex(" gc_wgp=", d.ip.gc.wgp_per_sa);
         hex(" gc_rb=", d.ip.gc.rb_per_se);
+        if (d.apu) dcn_status(d, out);
     }
     if (d.isa == Isa::kGfx11) {
         hex(" psp_ifwi=", psp(33));
@@ -403,6 +404,8 @@ const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_
     d.bytes = firmware_floor;
     if (gfx11) {
         if (const char* why = gfx11_init(d, fresh)) return why;
+        dcn_init(d, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram));
+    } else if (d.apu) {
         dcn_init(d, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram));
     }
     if (const char* why = attach_compute(d)) return why;

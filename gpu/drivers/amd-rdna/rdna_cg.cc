@@ -122,8 +122,8 @@ struct Compiler : Encoder {
         // with its accumulated outputs. Preserve the original live lanes.
         if (gfx11()) ngg_begin(!ir.sbufs.empty(), !ir.samplers.empty());
         else {
-            if (!ir.sbufs.empty()) word(0xbe800104u | 8u << 16); // S_MOV_B64 s[8:9], s[4:5]
-            if (!ir.samplers.empty()) word(0xbe800106u | 10u << 16); // S_MOV_B64 s[10:11], s[6:7]
+            if (!ir.sbufs.empty()) word(0xbe800404u | 8u << 16); // S_MOV_B64 s[8:9], s[4:5]
+            if (!ir.samplers.empty()) word(0xbe800406u | 10u << 16); // S_MOV_B64 s[10:11], s[6:7]
             smov(4, kExec);
         }
         if (!fetch_inputs(st)) return false;

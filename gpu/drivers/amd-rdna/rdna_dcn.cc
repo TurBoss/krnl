@@ -356,7 +356,7 @@ bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
 
 void dcn_init(Device& d, uint32_t boot_fb_off) {
     d.dcn = {};
-    if (d.isa != Isa::kGfx11) return;
+    if (d.isa != Isa::kGfx11 && !d.apu) return;
     const uint32_t base = d.ip.base(kHwDmu, 2);
     if (!base) return;
     d.dcn.base = base;
@@ -369,7 +369,29 @@ void dcn_init(Device& d, uint32_t boot_fb_off) {
             break;
         }
     }
+    if (!d.dcn.active && d.apu) {
+        const uint32_t want_dim = d.base.width | (d.base.height << 16);
+        for (uint32_t pipe = 0; pipe < 4; ++pipe) {
+            const uint32_t dim = d.read(base + pipe * kHubpStride + kHubpVpDim);
+            if (dim == want_dim) {
+                d.dcn.pipe = pipe;
+                d.dcn.active = true;
+                break;
+            }
+        }
+    }
     if (!d.dcn.active) return;
+
+    // On APU (DCN 3.1.5), verify HUBP matches the boot framebuffer before attaching flips/modeset.
+    if (d.apu) {
+        const uint32_t dim = d.read(hubp_reg(d.dcn, kHubpVpDim));
+        const uint32_t pitch = d.read(hubp_reg(d.dcn, kHubpSurfPitch)) & 0x3fffu;
+        if (dim != (d.base.width | (d.base.height << 16)) ||
+            (pitch != d.base.pitch / 4u && pitch + 1u != d.base.pitch / 4u)) {
+            d.dcn.active = false;
+            return;
+        }
+    }
 
     if (probe_edid(d) && !d.dcn.edid.raw.empty()) {
         d.base.edid_data = d.dcn.edid.raw.data();
@@ -414,6 +436,9 @@ void dcn_status(const Device& d, gpu::Vec<char>& out) {
     hex(" hubp_addr=", d.read(hubp + kHubpPriAddr));
     hex(" hubp_addr_hi=", d.read(hubp + kHubpPriAddrHi));
     hex(" hubp_flip=", d.read(hubp + kHubpFlipCntl));
+    if (!d.dcn.active) {
+        for (uint32_t p = 0; p < 4; ++p) hex(" hdim=", d.read(dcn + p * kHubpStride + kHubpVpDim));
+    }
 
     hex(" dscl_mode=", d.read(dscl + kDsclSclMode));
     hex(" dscl_rc=", d.read(dscl + kDsclRecoutSize));
