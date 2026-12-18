@@ -2343,6 +2343,9 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .acpi_rsdp = g_acpi.rsdp,
         .cmdline = g_cmdline,
         .acpi_bsp_apic_id = boot_apic_id(),
+#ifndef KRNL_GUI
+        .console_flags = g_gop_fb_phys ? abi::kConsoleScreenKeyboard : 0u,
+#endif
     };
 
     kern_main(ops, boot);
