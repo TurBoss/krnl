@@ -240,9 +240,14 @@ inline uint32_t count_valid_gtt_pages(uintptr_t gtt_va, uint32_t gtt_max_entries
     if (gtt_va == 0 || gtt_max_entries == 0u) return 0u;
     const uint32_t limit = (max_pages < gtt_max_entries) ? max_pages : gtt_max_entries;
     uint32_t valid = 0u;
+    uint32_t prev_phys = 0u;
     for (uint32_t p = 0; p < limit; ++p) {
         const uint32_t pte = mmio_r32(gtt_va, static_cast<uintptr_t>(p) * 4u);
         if ((pte & kGttPteValid) == 0u) break;
+        const uint32_t phys = pte & 0xFFFFF000u;
+        // BIOS fills unused GTT slots above stolen RAM with a repeated scratch page.
+        if (p > 0u && phys == prev_phys) return valid - 1u;
+        prev_phys = phys;
         ++valid;
     }
     return valid;
