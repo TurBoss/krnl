@@ -710,18 +710,19 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     // Initialize RX & TX BMUs (matches Linux sky2_qset / sky2_rx_start)
+    // Note: Q_WM (0x40) is 16-bit; a 32-bit write clobbers Q_AL (0x42, FIFO Alignment)!
     w32(mmio, q_addr(kQueueR1, kQCtr), kBmuRstSet);
     w32(mmio, q_addr(kQueueR1, kQCtr), kBmuClrReset);
     w32(mmio, q_addr(kQueueR1, kQCtr), kBmuOperInit);
     w32(mmio, q_addr(kQueueR1, kQCtr), kBmuFifoOpOn);
     w32(mmio, q_addr(kQueueR1, kQCtr), kBmuDisRxChksum | kBmuDisRxRssHash);
-    w32(mmio, q_addr(kQueueR1, kQWm), kBmuWmPex);
+    w16(mmio, q_addr(kQueueR1, kQWm), static_cast<uint16_t>(kBmuWmPex));
 
     w32(mmio, q_addr(kQueueXa1, kQCtr), kBmuRstSet);
     w32(mmio, q_addr(kQueueXa1, kQCtr), kBmuClrReset);
     w32(mmio, q_addr(kQueueXa1, kQCtr), kBmuOperInit);
     w32(mmio, q_addr(kQueueXa1, kQCtr), kBmuFifoOpOn);
-    w32(mmio, q_addr(kQueueXa1, kQWm), kBmuWmPex);
+    w16(mmio, q_addr(kQueueXa1, kQWm), static_cast<uint16_t>(kBmuWmPex));
 
     // Initialize RX & TX Prefetch Units
     init_prefetch(mmio, kQueueR1, d->rx_ring_pa, kRxRing - 1u);
