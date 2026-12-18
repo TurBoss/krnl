@@ -117,6 +117,11 @@ inline uint64_t scale_cycles(uint64_t cycles, uint32_t mult, uint32_t shift) {
 } // namespace vdso_detail
 
 inline bool vdso_monotonic_timespec(uint64_t* out_sec, uint32_t* out_nsec) {
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+    (void)out_sec;
+    (void)out_nsec;
+    return false;
+#else
     const auto* v = reinterpret_cast<const VdsoClockData*>(kVdsoClockAddr);
     if (__atomic_load_n(&v->magic, __ATOMIC_ACQUIRE) != kVdsoClockMagic) return false;
     for (;;) {
@@ -156,6 +161,7 @@ inline bool vdso_monotonic_timespec(uint64_t* out_sec, uint32_t* out_nsec) {
         *out_nsec = static_cast<uint32_t>(nsec);
         return true;
     }
+#endif
 }
 
 inline bool vdso_monotonic_us(uint64_t* out_us) {

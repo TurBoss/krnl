@@ -1097,7 +1097,7 @@ static void test_validation(const Objects& o, uint32_t rounds) {
     for (uint32_t i = 0; i < 3; ++i) e.operand_a[i] = 2;
     auto env = [&](uint32_t unit, uint32_t flags) { c.cmd(GpuCmdOp::kPipeSetTexEnv).u(unit).u(flags).raw(e); };
     env(2, 1), refused("unit 2 of 2"), env(0, 4), refused("unknown unit flag");
-    e.op_rgb = 8, env(0, 1), refused("combiner 8"), e.op_rgb = 0, e.op_a = 6, env(0, 1), refused("dot product in alpha"), e.op_a = 0;
+    e.op_rgb = 9, env(0, 1), refused("combiner 9"), e.op_rgb = 0, e.op_a = 6, env(0, 1), refused("dot product in alpha"), e.op_a = 0;
     e.src_rgb[1] = 4, env(0, 1), refused("source 4"), e.src_rgb[1] = 16, env(0, 1), refused("source 16"), e.src_rgb[1] = 0;
     e.operand_a[2] = 0, env(0, 1), refused("colour operand in alpha"), e.operand_a[2] = 2, e.shift_rgb = 3, env(0, 1), refused("shift 3"), e.shift_rgb = 0;
     auto gen = [&](uint32_t unit, uint32_t modes) { c.cmd(GpuCmdOp::kPipeSetTexGen).u(unit).u(modes).f(f.unit[0].plane[0], 16); };
