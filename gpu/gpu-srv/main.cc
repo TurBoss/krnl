@@ -1622,11 +1622,26 @@ static void lost_watch(fb::FbDev* dev) {
     vram_reap(dev, true), gpusrv::pipe_reap(dev, true);
 }
 
+static uint64_t g_vram_heap_base = 0;
+static bool vram_mode_fits(uint32_t w, uint32_t h, uint32_t bpp) {
+    if (!g_vram_heap_end || !w || !h) return true;
+    const uint64_t need = (uint64_t{w} * h * (bpp / 8u) + 4095u) & ~uint64_t{4095};
+    if (need <= g_vram_heap_base) return true;
+    for (const GemBo& bo : g_gem_bos) {
+        if (bo.used && bo.in_vram && !bo.sys && bo.vram_off < need) return false;
+    }
+    for (const auto& r : g_retiring) {
+        if (!r.sys && r.vram_off < need) return false;
+    }
+    return true;
+}
+
 // Also the driver's own allocations: no reaping here, hw_vram_free must not run inside the driver
 static bool vram_take(fb::FbDev* dev, uint64_t bytes, uint64_t align, uint64_t& off) {
     if (!dev->pixels) return false;
     const uint64_t base = (dev->fb_bytes + 4095u) & ~uint64_t{4095}, total = vram_total(dev);
     if (!g_vram_heap_end) {
+        g_vram_heap_base = base;
         g_vram_heap_end = base;
         if (total > base && !g_vram_heap.init(base, total - base)) return false;
         g_vram_heap_end = total > base ? total : base;
@@ -1821,10 +1836,14 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     }
     fb::ColorSurf color;
     size_t slot = g_gem_bos.size();
-    for (size_t i = 0; i < g_gem_bos.size(); ++i)
-        if (!g_gem_bos[i].used) { slot = i; break; }
+    size_t owned_bos = 0;
+    for (size_t i = 0; i < g_gem_bos.size(); ++i) {
+        if (!g_gem_bos[i].used) { if (slot == g_gem_bos.size()) slot = i; }
+        else if (g_gem_bos[i].owner == cctx.file) ++owned_bos;
+    }
     resp.status = abi::kErrNoMem;
-    if ((slot == g_gem_bos.size() && !g_gem_bos.push(GemBo{})) || !g_gem_index.reserve_one()) return;
+    constexpr size_t kMaxClientBos = 4096u;
+    if (owned_bos >= kMaxClientBos || (slot == g_gem_bos.size() && !g_gem_bos.push(GemBo{})) || !g_gem_index.reserve_one()) return;
 
     GemBo bo{};
     bo.used = true, bo.owner = cctx.file, bo.flags = req.flags & ~abi::kGemFlagScanout;
@@ -2088,7 +2107,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         }
         if (req.width != 0 && req.height != 0 &&
             (req.width != dev->width || req.height != dev->height) && dev->hw_set_mode) {
-            if (!dev->hw_set_mode(dev, req.width, req.height, req.bpp ? req.bpp : 32u)) {
+            const uint32_t mbpp = req.bpp ? req.bpp : 32u;
+            if (!vram_mode_fits(req.width, req.height, mbpp) || !dev->hw_set_mode(dev, req.width, req.height, mbpp)) {
                 resp.status = abi::kErrInval;
                 cctx.last_resp = resp;
                 return;
@@ -2548,7 +2568,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const int32_t ep = static_cast<int32_t>(msg.reserved);
         int32_t reply_code = 0;
         if (DrmClientCtx* c = ep == ep_drm && msg.op != static_cast<uint32_t>(abi::OpCode::kClose) ? find_drm_file({msg.fid}) : nullptr; c && c->cs_busy) {
-            if (!c->waiting.push(msg)) reply(ring, msg.req_id, abi::kErrNoMem); // requests of one file keep their order
+            constexpr size_t kMaxWaiting = 256u;
+            if (c->waiting.size() >= kMaxWaiting || !c->waiting.push(msg)) reply(ring, msg.req_id, abi::kErrNoMem); // requests of one file keep their order
             continue;
         }
         char* shm = nullptr;
@@ -2817,7 +2838,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     size_t pos = 5;
                     const uint32_t mw = parse_dec(buf, msg.len, &pos);
                     const uint32_t mh = parse_dec(buf, msg.len, &pos);
-                    if (dev->hw_set_mode && dev->hw_set_mode(dev, mw, mh, 32u)) {
+                    if (dev->hw_set_mode && vram_mode_fits(mw, mh, 32u) && dev->hw_set_mode(dev, mw, mh, 32u)) {
                         g_active_crtc_handle = 0u;
                         reply_code = static_cast<int32_t>(msg.len);
                     } else {
