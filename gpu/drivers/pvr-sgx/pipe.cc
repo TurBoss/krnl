@@ -198,6 +198,8 @@ bool Pipe::init(Device* dev, bool scanout_in_sgx_surface0) {
     pass_active_ = false;
     deferred_clear_ = false;
     resident_valid_ = false;
+    resident_depth_valid_ = false;
+    resident_cpu_inval_ = false;
     hw_draws_ = 0u;
     hw_clears_ = 0u;
     hw_presents_ = 0u;
@@ -234,6 +236,10 @@ bool Pipe::copy_target_to_host() {
     }
     const uint32_t src_pitch = resident_stride_px_ * 4u;
     const uint8_t* src = dev_->target_buf();
+    if (!resident_cpu_inval_) {
+        dev_->inval_cache(src, src_pitch * s.height);
+        resident_cpu_inval_ = true;
+    }
     const uint32_t row_bytes = s.width * 4u;
     for (uint32_t y = 0; y < s.height; ++y) {
         uint8_t* dst = fb::raster32::at(s, 0u, y);
@@ -260,7 +266,7 @@ bool Pipe::copy_host_to_target(const P::Surface& surf) {
     return true;
 }
 
-bool Pipe::execute_pass() {
+bool Pipe::execute_pass(bool for_cpu_read) {
     if (!pass_active_ || !dev_) return true;
     if (ndraws_ == 0u && !pass_clear_color_en_) {
         pass_active_ = false;
@@ -313,17 +319,23 @@ bool Pipe::execute_pass() {
     cfg.clear_depth    = pass_clear_depth_;
     cfg.store_depth    = pass_writes_depth_;
     cfg.load_depth     = pass_needs_z_load_;
-    cfg.scissor_en     = pass_scissor_en_;
-    cfg.sc_x           = pass_scissor_.x;
-    cfg.sc_y           = pass_scissor_.y;
-    cfg.sc_w           = pass_scissor_.w;
-    cfg.sc_h           = pass_scissor_.h;
+    cfg.scissor_en       = pass_scissor_en_;
+    cfg.sc_x             = pass_scissor_.x;
+    cfg.sc_y             = pass_scissor_.y;
+    cfg.sc_w             = pass_scissor_.w;
+    cfg.sc_h             = pass_scissor_.h;
+    cfg.vtx_dirty_bytes  = (vtx_cursor_ > kVtxDataOff) ? (vtx_cursor_ - kVtxDataOff) : 0u;
+    cfg.idx_dirty_bytes  = (idx_cursor_ > kVtxIdxOff) ? (idx_cursor_ - kVtxIdxOff) : 0u;
+    cfg.usse_dirty_bytes = (usse_cursor_ > kUsseFragPoolOff) ? (usse_cursor_ - kUsseFragPoolOff) : 0u;
+    cfg.inval_target_cpu = for_cpu_read;
 
     const bool ok = dev_->submit_3d(cfg, draws_, ndraws_);
     if (ok) {
-        resident_valid_     = true;
-        resident_color_     = pass_color_;
-        resident_stride_px_ = sp;
+        resident_valid_       = true;
+        resident_depth_valid_ = pass_writes_depth_ || pass_clear_depth_en_;
+        resident_cpu_inval_   = for_cpu_read;
+        resident_color_       = pass_color_;
+        resident_stride_px_   = sp;
     }
 
     pass_active_ = false;
@@ -394,14 +406,15 @@ bool Pipe::upload_texture(const P::TexBinding& binding, DrawTexUnit& out_unit) {
 
 bool Pipe::append_clipped_geom(const P::State& st, const P::Draw& draw,
                                const CompiledFrag& cf, uint32_t& out_vtx_off, uint32_t& out_idx_off,
-                               uint32_t& out_idx_count, uint32_t& out_vtx_floats) {
+                               uint32_t& out_idx_count, uint32_t& out_vtx_floats, bool& out_cpu_flat) {
+    out_cpu_flat = false;
     const uint32_t ntex = cf.ntex;
     const uint32_t vtx_floats = record_floats(8u + 3u * (ntex ? ntex : 1u));
     const uint32_t vtx_bytes_each = vtx_floats * 4u;
-    const bool dst_rgba = (st.color[0].fmt == abi::PipeFmt::kR8G8B8A8Unorm);
 
     // Fast path: color-only draws (e.g. glgears!) use krnl's shared prepare_triangles().
     if (ntex == 0u && cf.uses_color && gpu::sw::can_prepare_triangles(st, draw)) {
+        out_cpu_flat = true;
         gpu::sw::RasterBatch batch{};
         batch.input = cf.color_input;
         batch.limit = 16384u;
@@ -426,11 +439,8 @@ bool Pipe::append_clipped_geom(const P::State& st, const P::Draw& draw,
             o[1] = v.y;
             o[2] = v.z;
             o[3] = v.inv_w;
-            if (dst_rgba) {
-                o[4] = v.value[0]; o[5] = v.value[1]; o[6] = v.value[2]; o[7] = v.value[3];
-            } else {
-                o[4] = v.value[2]; o[5] = v.value[1]; o[6] = v.value[0]; o[7] = v.value[3];
-            }
+            // SGX535 MTE/PBE expects (R, G, B, A) directly for both kFmt8888 (BGRA) and kFmtBgr8888 (RGBA).
+            o[4] = v.value[0]; o[5] = v.value[1]; o[6] = v.value[2]; o[7] = v.value[3];
             o[8] = 0.0f; o[9] = 0.0f; o[10] = 1.0f;
             for (uint32_t pad = 11u; pad < vtx_floats; ++pad) o[pad] = 0.0f;
             idst[i] = static_cast<uint16_t>(i);
@@ -519,11 +529,7 @@ bool Pipe::append_clipped_geom(const P::State& st, const P::Draw& draw,
                 o[0] = sx[j]; o[1] = sy[j]; o[2] = sz[j]; o[3] = iw[j];
                 if (col_param >= 0) {
                     const float* col = tv[j]->attr[col_param];
-                    if (dst_rgba) {
-                        o[4] = col[0]; o[5] = col[1]; o[6] = col[2]; o[7] = col[3];
-                    } else {
-                        o[4] = col[2]; o[5] = col[1]; o[6] = col[0]; o[7] = col[3];
-                    }
+                    o[4] = col[0]; o[5] = col[1]; o[6] = col[2]; o[7] = col[3];
                 } else {
                     o[4] = 1.0f; o[5] = 1.0f; o[6] = 1.0f; o[7] = 1.0f;
                 }
@@ -608,8 +614,10 @@ Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
     pass_needs_bg_load_  = false;
     pass_needs_z_load_   = false;
     pass_writes_depth_   = false;
-    pass_scissor_en_     = false;
-    resident_valid_      = false;
+    pass_scissor_en_      = false;
+    resident_valid_       = false;
+    resident_depth_valid_ = false;
+    resident_cpu_inval_   = false;
 
     deferred_clear_      = true;
     deferred_clear_st_   = st;
@@ -626,6 +634,22 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
     const auto& c = st.color[0];
     if (!fb::raster32::valid_surface(c) || c.width > 2048u || c.height > 2048u) return Result::kDeclined;
     if (c.fmt != abi::PipeFmt::kB8G8R8A8Unorm && c.fmt != abi::PipeFmt::kR8G8B8A8Unorm) return Result::kDeclined;
+
+    // SGX535 RENDBOX scissor is 16x16 tile-granular; decline non-tile-aligned sub-surface scissor to SwPipe.
+    bool want_scissor = false;
+    P::Rect want_sc_rect{};
+    if (st.scissor_en) {
+        const auto& sc = st.scissor;
+        if (sc.x != 0u || sc.y != 0u || sc.w != c.width || sc.h != c.height) {
+            if ((sc.x & 15u) != 0u || (sc.y & 15u) != 0u ||
+                ((sc.x + sc.w) < c.width && ((sc.x + sc.w) & 15u) != 0u) ||
+                ((sc.y + sc.h) < c.height && ((sc.y + sc.h) & 15u) != 0u)) {
+                return Result::kDeclined;
+            }
+            want_scissor = true;
+            want_sc_rect = sc;
+        }
+    }
 
     const bool z_en = st.ds.depth_test && st.zs.valid();
     if (z_en) {
@@ -670,27 +694,23 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
         sa_src = reinterpret_cast<const uint32_t*>(cb.cpu);
     }
 
-    // 4. Switch or flush pass if target changed or draw slots are full.
+    // 4. Switch or flush pass if target changed, scissor changed, or draw slots are full.
     if (pass_active_ && !same_surface(pass_color_, c)) {
         if (!flush(display, false)) return Result::kFailed;
     }
-    if (pass_active_ && ndraws_ >= kMaxFrameDraws) {
-        pass_writes_depth_ = z_en;
-        if (!execute_pass()) return Result::kFailed;
-        // Start continuation pass over the rendered result
-        pass_active_         = true;
-        pass_color_          = c;
-        pass_zs_             = z_en ? st.zs : P::Surface{};
-        pass_stride_px_      = (c.width + 31u) & ~31u;
-        pass_clear_color_en_ = false;
-        pass_clear_depth_en_ = false;
-        pass_needs_bg_load_  = true;
-        pass_needs_z_load_   = z_en;
-        pass_writes_depth_   = z_en;
+    const bool scissor_diff = pass_active_ && ndraws_ > 0u &&
+        (want_scissor != pass_scissor_en_ ||
+         (want_scissor && (want_sc_rect.x != pass_scissor_.x || want_sc_rect.y != pass_scissor_.y ||
+                           want_sc_rect.w != pass_scissor_.w || want_sc_rect.h != pass_scissor_.h)));
+    if (pass_active_ && (ndraws_ >= kMaxFrameDraws || scissor_diff)) {
+        if (z_en) pass_writes_depth_ = true;
+        if (!execute_pass(false)) return Result::kFailed;
     }
     if (!pass_active_) {
-        if (resident_valid_ && !same_surface(resident_color_, c)) {
+        const bool same_res = resident_valid_ && same_surface(resident_color_, c);
+        if (resident_valid_ && !same_res) {
             (void)copy_target_to_host();
+            resident_depth_valid_ = false;
         }
         pass_active_         = true;
         pass_color_          = c;
@@ -699,10 +719,14 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
         pass_clear_color_en_ = false;
         pass_clear_depth_en_ = false;
         pass_needs_bg_load_  = true;
-        pass_needs_z_load_   = false;
-        pass_writes_depth_   = false;
-        pass_scissor_en_     = false;
+        pass_needs_z_load_   = z_en && same_res && resident_depth_valid_;
+        pass_writes_depth_   = z_en && st.ds.depth_write;
+        pass_scissor_en_     = want_scissor;
+        pass_scissor_        = want_sc_rect;
         reset_pass_buffers();
+    } else if (ndraws_ == 0u) {
+        pass_scissor_en_ = want_scissor;
+        pass_scissor_    = want_sc_rect;
     }
 
     // 5. Upload textures (if any) into SGX texture pool.
@@ -717,7 +741,8 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
 
     // 6. Process vertices & clip triangles into SGX vertex/index buffers.
     uint32_t vtx_off = 0u, idx_off = 0u, idx_count = 0u, vtx_floats = 11u;
-    if (!append_clipped_geom(st, draw, cf, vtx_off, idx_off, idx_count, vtx_floats)) {
+    bool cpu_flat = false;
+    if (!append_clipped_geom(st, draw, cf, vtx_off, idx_off, idx_count, vtx_floats, cpu_flat)) {
         return Result::kDeclined;
     }
     if (idx_count == 0u) {
@@ -740,7 +765,7 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
     RasterState rs{};
     rs.cull_face  = 0u; // Already culled on CPU in prepare_triangles / append_clipped_geom
     rs.front_ccw  = (st.rs.flags & abi::kPipeRsFrontCcw) != 0u;
-    rs.flatshade  = (st.rs.flags & abi::kPipeRsFlatShade) != 0u;
+    rs.flatshade  = !cpu_flat && ((st.rs.flags & abi::kPipeRsFlatShade) != 0u);
     rs.flatshade_first = (st.rs.flags & abi::kPipeRsFlatFirst) != 0u;
 
     FrameDrawDesc& dd = draws_[ndraws_];
@@ -765,12 +790,6 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
     }
 
     if (dsa.depth_writemask) pass_writes_depth_ = true;
-    if (st.scissor_en && !pass_scissor_en_ && ndraws_ == 0u) {
-        pass_scissor_en_ = true;
-        pass_scissor_    = st.scissor;
-    } else if (st.scissor_en != pass_scissor_en_) {
-        pass_scissor_en_ = false;
-    }
 
     ++ndraws_;
     deferred_clear_ = false;
@@ -801,7 +820,7 @@ Result Pipe::present(fb::FbDev* display, uintptr_t start, uint32_t pitch, const 
     (void)pitch;
     if (!dev_ || !display || !scanout_at_surf0_ || !dev_->twod_ready()) return Result::kDeclined;
     if (pass_active_ && pass_color_.mem.vram == start) {
-        if (!execute_pass()) return Result::kFailed;
+        if (!execute_pass(false)) return Result::kFailed;
     }
     if (!resident_valid_ || resident_color_.mem.vram != start) return Result::kDeclined;
     if (resident_color_.fmt != abi::PipeFmt::kB8G8R8A8Unorm) return Result::kDeclined;
@@ -839,6 +858,8 @@ void Pipe::discard(fb::FbDev* display, uintptr_t start, uint64_t bytes) {
     }
     if (resident_valid_ && overlaps_mem(resident_color_.mem, start, bytes)) {
         resident_valid_ = false;
+        resident_depth_valid_ = false;
+        resident_cpu_inval_ = false;
     }
     if (deferred_clear_ && overlaps_mem(deferred_clear_st_.color[0].mem, start, bytes)) {
         deferred_clear_ = false;

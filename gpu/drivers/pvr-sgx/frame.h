@@ -87,6 +87,12 @@ struct FrameConfig {
     // Optional tile scissor box (in pixels, inclusive [0..width], [0..height])
     bool     scissor_en = false;
     uint32_t sc_x = 0u, sc_y = 0u, sc_w = 0u, sc_h = 0u;
+
+    // Dirty byte ranges for minimal CPU cache clean/invalidate (0 = fallback to full buffer)
+    uint32_t vtx_dirty_bytes = 0u;   // Bytes written starting at kVtxDataOff
+    uint32_t idx_dirty_bytes = 0u;   // Bytes written starting at kVtxIdxOff
+    uint32_t usse_dirty_bytes = 0u;  // Bytes written starting at kUsseFragPoolOff
+    bool     inval_target_cpu = true; // Invalidate target_buf_ for CPU readback (skip when presenting via 2D blit)
 };
 
 struct FrameStreams {

@@ -126,10 +126,11 @@ inline void usse_set_clear_color(uint32_t* u, uint32_t clear) {
     w[0] = clear & 0x001FFFFFu;
 }
 
-// Synthesize the base parameter heap (0x00000..0x045FF) with all live GPU VAs patched directly.
+// Synthesize the base parameter heap (0x00000..0x0037F and 0x043E0..0x0453F) with live GPU VAs.
 void synth_base_heap(uint32_t* h, const FrameConfig& cfg, UseRegs& use) {
-    // Zero the base heap area (0x00000..0x04800 = 4608 dwords)
-    zero_u32(h, 0x4800u / 4u);
+    // Only zero the two active base heap ranges (avoid zeroing 16 KiB of dead space every frame).
+    zero_u32(h, 0x0380u / 4u);
+    zero_u32(h + (0x43E0u / 4u), (0x4540u - 0x43E0u) / 4u);
 
     const uint32_t w = cfg.width;
     const uint32_t hgt = cfg.height;
@@ -298,7 +299,7 @@ void gen_rastgeom(uint32_t* b, uint32_t w, uint32_t h) {
 // Build one per-draw 1 KiB slot in `heap_buf` at `slot_off` and emit its 7-dword VDM draw record.
 bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
                      const FrameConfig& cfg, const FrameDrawDesc& d,
-                     bool force_mte, UseRegs& use, uint32_t* vdm_rec) {
+                     bool force_mte, bool force_isp_b, UseRegs& use, uint32_t* vdm_rec) {
     if (slot_off + kHeapDrawSlotBytes > kHeapBytes) return false;
     uint32_t* slot = heap_buf + (slot_off / 4u);
     zero_u32(slot, kHeapDrawSlotBytes / 4u);
@@ -378,7 +379,7 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
     // 3. Build MTE per-draw state block at `state_off`
     // Matches xpsb_heap.c 0x4F41 (15 dwords) when raster_word == 0, adding Group 12
     // (MTECTRL with bit 16 = pre-transformed) only when culling/flatshade is active.
-    const bool has_b = (d.isp_ff.a & kIspBpres) != 0u;
+    const bool has_b = ((d.isp_ff.a & kIspBpres) != 0u) || force_isp_b;
     const bool has_c = (d.isp_ff.a & kIspCpres) != 0u;
     const bool has_2s = (d.isp_ff.a & kIsp2Sided) != 0u;
     const bool has_mte = (d.raster_word != 0u) || force_mte;
@@ -402,9 +403,10 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
 
     // Group 0..5: ISP A/B/C (and optional back-face A/B/C)
     uint32_t isp_a = d.isp_ff.a;
+    if (has_b) isp_a |= kIspBpres;
     if (d.blend_rmw) isp_a |= kIspBlend;
     sb[sn++] = isp_a;
-    if (has_b) sb[sn++] = d.isp_ff.b;
+    if (has_b) sb[sn++] = (d.isp_ff.a & kIspBpres) ? d.isp_ff.b : kIspBDefault;
     if (has_c) sb[sn++] = d.isp_ff.c;
     if (has_2s) {
         sb[sn++] = d.blend_rmw ? (d.isp_bf.a | kIspBlend) : d.isp_bf.a;
@@ -590,10 +592,15 @@ bool frame_build(const FrameConfig& cfg,
     r1[6] = 0x02000103u;
 
     // 3. Per-draw heap slots + VDM draw records at vtx_buf[14..]
+    // HW doesn't have a default for colormask (ISP word B), so if any draw emits B, all draws must.
+    bool any_isp_b = false;
+    for (uint32_t i = 0; i < ndraws; ++i) {
+        if ((draws[i].isp_ff.a & kIspBpres) != 0u) { any_isp_b = true; break; }
+    }
     bool dirty_mte = false;
     for (uint32_t i = 0; i < ndraws; ++i) {
         const uint32_t slot_off = kHeapDrawBaseOff + i * kHeapDrawSlotBytes;
-        if (!build_draw_slot(heap_buf, slot_off, cfg, draws[i], dirty_mte, use_regs, vtx_buf + (2u + i) * 7u)) {
+        if (!build_draw_slot(heap_buf, slot_off, cfg, draws[i], dirty_mte, any_isp_b, use_regs, vtx_buf + (2u + i) * 7u)) {
             return false;
         }
         dirty_mte = (draws[i].raster_word != 0u);
@@ -640,7 +647,8 @@ bool frame_build(const FrameConfig& cfg,
 
     const uint32_t bg_off = cfg.clear_color_en ? 0x00u : 0x50u;
     const uint32_t bg_obj = 0x02000000u | (((kRastgeomBaseVa + bg_off) >> 4) & 0x00FFFFFFu);
-    const uint32_t bg_ctl = cfg.clear_color_en ? 0x00000200u : 0x00000300u;
+    uint32_t bg_ctl = cfg.clear_color_en ? 0x00000200u : 0x00000300u;
+    if (cfg.load_depth) bg_ctl &= ~0x00000100u; // Mask plane off on depth-load pass (xpsb_frame.c:3731)
     const uint32_t depth_rel = cfg.depth_va & 0x0FFFFFF0u;
     const uint32_t zls_base = cfg.depth_va & 0xF0000000u;
     const uint32_t pds_end_tile = ((kHeapBaseVa + 0x20u) >> 4) << 4;

@@ -293,16 +293,26 @@ bool Device::oom_cycle(const FrameStreams& streams, uint32_t& fire_flags) {
 }
 
 bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint32_t ndraws) {
-    if (!ready_ || !param_buf_.valid() || !scene_buf_.valid() || !target_buf_.valid()) return false;
-    if (!twod_wait_idle()) return false;
+    if (!ready_ || !param_buf_.valid() || !scene_buf_.valid() || !target_buf_.valid()) {
+        last_3d_err_ = 1u;
+        return false;
+    }
+    if (!twod_wait_idle()) {
+        last_3d_err_ = 2u;
+        return false;
+    }
 
     // 1. Update scene cookie when render target dimensions change.
     if (scene_w_ != cfg.width || scene_h_ != cfg.height) {
         if (!scene_info(cfg.width, cfg.height, scene_cookie_,
                         scene_need_, scene_clear_start_, scene_clear_pages_)) {
+            last_3d_err_ = 3u;
             return false;
         }
-        if (scene_need_ > scene_buf_.bytes()) return false;
+        if (scene_need_ > scene_buf_.bytes()) {
+            last_3d_err_ = 4u;
+            return false;
+        }
         scene_w_ = cfg.width;
         scene_h_ = cfg.height;
     }
@@ -314,6 +324,7 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
                      heap_buf_.u32(), rastgeom_buf_.u32(),
                      usse_buf_.u32(), vtx_buf_.u32(),
                      use_regs, streams)) {
+        last_3d_err_ = 5u;
         return false;
     }
 
@@ -321,17 +332,40 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
     if (scene_clear_pages_ > 0u) {
         const uint32_t at = scene_clear_start_ << kMmuPteShift;
         const uint32_t bytes = scene_clear_pages_ << kMmuPteShift;
-        if (at + bytes > scene_buf_.bytes()) return false;
+        if (at + bytes > scene_buf_.bytes()) {
+            last_3d_err_ = 6u;
+            return false;
+        }
         auto* p = reinterpret_cast<uint32_t*>(scene_buf_.ptr() + at);
         for (uint32_t i = 0; i < bytes / 4u; ++i) p[i] = 0u;
         clean_cache(p, bytes);
     }
 
-    // 4. Flush CPU caches for all GPU-read buffers (SGX BIF is non-snooping).
-    clean_cache(heap_buf_.ptr(), kHeapDrawBaseOff + (ndraws + 1u) * kHeapDrawSlotBytes);
+    // 4. Flush CPU caches for ONLY the dirty regions of GPU-read buffers (SGX BIF is non-snooping).
+    clean_cache(heap_buf_.ptr(), 0x0380u);
+    clean_cache(heap_buf_.ptr() + 0x43E0u, 0x4540u - 0x43E0u);
+    if (ndraws > 0u) {
+        clean_cache(heap_buf_.ptr() + kHeapDrawBaseOff, ndraws * kHeapDrawSlotBytes);
+    }
     clean_cache(rastgeom_buf_.ptr(), 0x120u);
-    clean_cache(usse_buf_.ptr(), kUsseBytes);
-    clean_cache(vtx_buf_.ptr(), kVtxBytes);
+    clean_cache(usse_buf_.ptr() + 0x0040u, 64u); // Patched clear color instruction
+    if (cfg.usse_dirty_bytes > 0u) {
+        clean_cache(usse_buf_.ptr() + kUsseFragPoolOff, cfg.usse_dirty_bytes);
+    } else if (ndraws > 0u) {
+        clean_cache(usse_buf_.ptr() + kUsseFragPoolOff, kUsseBytes - kUsseFragPoolOff);
+    }
+    // VDM draw records (2 setup + ndraws + terminator)
+    clean_cache(vtx_buf_.ptr(), (2u + ndraws) * 28u + 16u);
+    if (cfg.vtx_dirty_bytes > 0u) {
+        clean_cache(vtx_buf_.ptr() + kVtxDataOff, cfg.vtx_dirty_bytes);
+    } else if (ndraws > 0u) {
+        clean_cache(vtx_buf_.ptr() + kVtxDataOff, kVtxIdxOff - kVtxDataOff);
+    }
+    if (cfg.idx_dirty_bytes > 0u) {
+        clean_cache(vtx_buf_.ptr() + kVtxIdxOff, cfg.idx_dirty_bytes);
+    } else if (ndraws > 0u) {
+        clean_cache(vtx_buf_.ptr() + kVtxIdxOff, kVtxBytes - kVtxIdxOff);
+    }
 
     // 5. Arm USE code base registers.
     use_regs.arm(env_);
@@ -340,14 +374,21 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
     if (!dpm_loaded_) {
         uint32_t dp = param_buf_.pages / 4u;
         if (dp <= 0x61Fu) dp = 0x680u;
-        if (dp > param_buf_.pages) return false;
+        if (dp > param_buf_.pages) {
+            last_3d_err_ = 7u;
+            return false;
+        }
         uint32_t dummy_sz = 0u;
-        if (!ta_mem_info(dp, dpm_cookie_, dummy_sz)) return false;
+        if (!ta_mem_info(dp, dpm_cookie_, dummy_sz)) {
+            last_3d_err_ = 8u;
+            return false;
+        }
         clean_cache(dpm_pt_buf_.ptr(), dpm_pt_buf_.bytes());
         if (!ta_mem_load(env_, kDpmPtBaseVa, kParamBaseVa,
                          kDpmMemFlagTa | kDpmMemFlagRaster | kDpmMemFlagHosta |
                          kDpmMemFlagHostd | kDpmMemFlagInit, dpm_cookie_)) {
             check_and_clear_faults();
+            last_3d_err_ = 9u;
             return false;
         }
         dpm_loaded_ = true;
@@ -367,14 +408,17 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
         if (wr == 0) break;
         if (wr < 0) {
             check_and_clear_faults();
+            last_3d_err_ = 10u;
             return false;
         }
         if (++ooms > kMaxOomRecoveries) {
             check_and_clear_faults();
+            last_3d_err_ = 11u;
             return false;
         }
         if (!oom_cycle(streams, fire_flags)) {
             check_and_clear_faults();
+            last_3d_err_ = 12u;
             return false;
         }
         ++threed_ooms_;
@@ -387,15 +431,15 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
 
     if (!wait_event(env_, kEvEndRender, kFireTimeoutUs)) {
         check_and_clear_faults();
+        last_3d_err_ = 13u;
         return false;
     }
     (void)wait_event(env_, kEvDpm3dMemFree, kFireTimeoutUs);
 
-    // 9. Invalidate CPU cache on rendered surface(s) so CPU reads see GPU output.
-    const uint32_t rt_bytes = cfg.stride_px * cfg.height * 4u;
-    inval_cache(target_buf_.ptr(), rt_bytes);
-    if (cfg.store_depth && depth_buf_.valid()) {
-        inval_cache(depth_buf_.ptr(), ((cfg.width + 15u) & ~15u) * ((cfg.height + 15u) & ~15u) * 4u);
+    // 9. Invalidate CPU cache on rendered surface(s) only when CPU readback will read target_buf_.
+    if (cfg.inval_target_cpu) {
+        const uint32_t rt_bytes = cfg.stride_px * cfg.height * 4u;
+        inval_cache(target_buf_.ptr(), rt_bytes);
     }
 
     check_and_clear_faults();
@@ -423,7 +467,7 @@ bool Device::threed_self_test() {
     auto put_v = [&](uint32_t i, float x, float y) {
         float* o = v + i * 11u;
         o[0] = x;    o[1] = y;    o[2] = 0.5f; o[3] = 1.0f;
-        o[4] = 0.0f; o[5] = 0.0f; o[6] = 1.0f; o[7] = 1.0f; // B=0, G=0, R=1, A=1 (BGRA order)
+        o[4] = 1.0f; o[5] = 0.0f; o[6] = 0.0f; o[7] = 1.0f; // R=1, G=0, B=0, A=1 (SGX PBE packs RGBA -> BGRA8888)
         o[8] = 0.0f; o[9] = 0.0f; o[10] = 1.0f;
     };
     put_v(0u, 4.0f,  4.0f);
@@ -454,8 +498,12 @@ bool Device::threed_self_test() {
     cfg.dummy_tex_va   = kTexBaseVa;
     cfg.clear_color_en = true;
     cfg.clear_color    = kClear;
-    cfg.clear_depth_en = true;
-    cfg.clear_depth    = 1.0f;
+    cfg.clear_depth_en   = true;
+    cfg.clear_depth      = 1.0f;
+    cfg.vtx_dirty_bytes  = 3u * 11u * sizeof(float);
+    cfg.idx_dirty_bytes  = 3u * sizeof(uint16_t);
+    cfg.usse_dirty_bytes = 64u;
+    cfg.inval_target_cpu = true;
 
     const uint32_t faults_before = fault_count_;
     if (!submit_3d(cfg, &draw, 1u)) return false;

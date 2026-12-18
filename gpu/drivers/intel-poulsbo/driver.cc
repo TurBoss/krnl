@@ -427,6 +427,10 @@ void psb_hw_status(FbDev* self, gpu::Vec<char>& out) {
         append_u32(out, d->sgx.threed_frames());
         append_str(out, " oom=");
         append_u32(out, d->sgx.threed_ooms());
+        if (d->sgx.last_3d_err()) {
+            append_str(out, " err3d=");
+            append_u32(out, d->sgx.last_3d_err());
+        }
         append_str(out, " faults=");
         append_u32(out, d->sgx.fault_count());
     }
@@ -475,6 +479,7 @@ void psb_init_sgx(PoulsboDev& d) {
 
     if (d.sgx.twod_ready() && d.sgx_vram_mapped) {
         d.base.hw_2d_accel  = true;
+        d.base.scanout_dma  = true;
         d.base.hw_fill_rect = psb_hw_fill_rect;
         d.base.hw_blit_2d   = psb_hw_blit_2d;
         d.base.hw_fill_area = psb_hw_fill_area;

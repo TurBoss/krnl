@@ -29,14 +29,14 @@ public:
     uint32_t hw_presents() const { return hw_presents_; }
 
 private:
-    bool execute_pass();
+    bool execute_pass(bool for_cpu_read = false);
     bool copy_target_to_host();
     bool copy_host_to_target(const gpu::pipe::Surface& surf);
     void reset_pass_buffers();
     bool upload_texture(const gpu::pipe::TexBinding& binding, DrawTexUnit& out_unit);
     bool append_clipped_geom(const gpu::pipe::State& st, const gpu::pipe::Draw& draw,
                              const CompiledFrag& cf, uint32_t& out_vtx_off, uint32_t& out_idx_off,
-                             uint32_t& out_idx_count, uint32_t& out_vtx_floats);
+                             uint32_t& out_idx_count, uint32_t& out_vtx_floats, bool& out_cpu_flat);
 
     Device*  dev_ = nullptr;
     bool     scanout_at_surf0_ = false;
@@ -63,6 +63,8 @@ private:
 
     // Resident rendered surface in Device::target_buf() (valid for fast present or host resolve)
     bool                resident_valid_ = false;
+    bool                resident_depth_valid_ = false;
+    bool                resident_cpu_inval_ = false;
     gpu::pipe::Surface  resident_color_{};
     uint32_t            resident_stride_px_ = 0u;
 
