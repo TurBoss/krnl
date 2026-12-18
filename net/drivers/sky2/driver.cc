@@ -498,8 +498,11 @@ void sky2_stop(NicDev* self, abi::IoRing& ring) {
 
 void sky2_init_phy(Sky2Dev* d, abi::IoRing& ring) {
     const uintptr_t b = d->mmio;
-    // Match Linux sky2_mac_init(): release GPHY from reset FIRST so the GPHY clock
-    // feeds the GMAC, then release GMAC and GMAC Link Control from reset.
+    // Match Linux sky2_reset()/sky2_mac_init(): release GMAC Link Control FIRST
+    // (GMLC_RST_SET re-asserts GPHY/GMAC reset!), then release GPHY, then GMAC.
+    w16(b, kRegGmacLinkCtrl, kGmlcRstSet);
+    w16(b, kRegGmacLinkCtrl, kGmlcRstClr);
+
     w8(b, kRegGphyCtrl, kGpcRstSet);
     usr::sleep_ms(ring, 2);
     w8(b, kRegGphyCtrl, kGpcRstClr);
@@ -508,8 +511,6 @@ void sky2_init_phy(Sky2Dev* d, abi::IoRing& ring) {
     w8(b, kRegGmacCtrl, kGmcRstSet);
     w8(b, kRegGmacCtrl, kGmcRstClr);
     w8(b, kRegGmacCtrl, kGmcLoopbOff | kGmcPauseOn);
-    w16(b, kRegGmacLinkCtrl, kGmlcRstSet);
-    w16(b, kRegGmacLinkCtrl, kGmlcRstClr);
     (void)r8(b, kRegGmacCtrl);
 
     // Yukon-2 EC_U / UL_2 (0xB4 / 0xBA) and Optima rev 0 (0xBC) PHY AFE workarounds
