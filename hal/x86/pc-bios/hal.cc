@@ -117,6 +117,14 @@ void vga_putc(char c) {
     }
 }
 
+void vga_update_cursor() {
+    const uint16_t pos = static_cast<uint16_t>(g_vga_row * kVgaCols + g_vga_col);
+    outb(0x3D4u, 0x0Eu);
+    outb(0x3D5u, static_cast<uint8_t>(pos >> 8));
+    outb(0x3D4u, 0x0Fu);
+    outb(0x3D5u, static_cast<uint8_t>(pos & 0xFFu));
+}
+
 void serial_init() {
     outb(kCom1 + 1, 0x00);
     outb(kCom1 + 3, 0x80);
@@ -129,6 +137,7 @@ void serial_init() {
     for (uint32_t i = 0; i < kVgaCols * kVgaRows; ++i) vga[i] = 0x0720u;
     g_vga_row = 0;
     g_vga_col = 0;
+    vga_update_cursor();
 }
 
 void serial_putc_raw(char c) {
@@ -140,14 +149,21 @@ void console_putc(char c) {
     if (c == '\n') serial_putc_raw('\r');
     serial_putc_raw(c);
     vga_putc(c);
+    vga_update_cursor();
 }
 
 void console_write(const char* str, size_t len) {
-    for (size_t i = 0; i < len; ++i) console_putc(str[i]);
+    for (size_t i = 0; i < len; ++i) {
+        if (str[i] == '\n') serial_putc_raw('\r');
+        serial_putc_raw(str[i]);
+        vga_putc(str[i]);
+    }
+    vga_update_cursor();
 }
 
 void console_write_screen(const char* str, size_t len) {
     for (size_t i = 0; i < len; ++i) vga_putc(str[i]);
+    vga_update_cursor();
 }
 
 struct [[gnu::packed]] GdtEntry {
