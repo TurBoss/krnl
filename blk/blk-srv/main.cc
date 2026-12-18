@@ -56,10 +56,12 @@ inline void fast_copy(void* dst, const void* src, size_t n) {
     }
 }
 
-// Next part of `left` bytes for read_sector/write_sector: whole sectors first, then a partial one
+// Next part of `left` bytes for read_sector/write_sector: whole native sectors first, then a partial one
 uint32_t copy_chunk(const blk::BlkDev* dev, uint32_t left) {
-    if (left > dev->max_copy_bytes) return dev->max_copy_bytes;
-    return left > 512u ? left & ~511u : left;
+    const uint32_t ss = dev->sector_size ? dev->sector_size : 512u;
+    const uint32_t cap = dev->max_copy_bytes >= ss ? (dev->max_copy_bytes & ~(ss - 1u)) : ss;
+    if (left > cap) return cap;
+    return left > ss ? (left & ~(ss - 1u)) : left;
 }
 
 // The pins end with the mapping.
@@ -134,10 +136,9 @@ private:
 
 // --- Disks ---
 
-constexpr uint32_t kPageBytes = 4096, kPageSectors = 8;
+constexpr uint32_t kPageBytes = 4096;
 constexpr uint32_t kRequestBytes = 65536;             // largest read or write
 constexpr uint32_t kKeyShift = 48;                    // a cache key is the number of the disk, then that of the page
-constexpr uint64_t kMaxSector = kPageSectors * (uint64_t{1} << kKeyShift);
 
 struct Disk {
     uint32_t     number = 0;
@@ -150,6 +151,11 @@ struct Disk {
     mutable uint32_t ra_window = 1u;
     usr::Vec<blk::Partition> parts{};
     const char* name() const { return dev ? dev->name : "ramdisk"; }
+    uint32_t sector_size() const {
+        const uint32_t ss = dev ? dev->sector_size : 512u;
+        return (ss == 512u || ss == 2048u || ss == 4096u) ? ss : 512u;
+    }
+    uint32_t page_sectors() const { return kPageBytes / sector_size(); }
 };
 
 abi::IoRing g_ring;
@@ -217,19 +223,21 @@ bool ram_io(const Disk& d, bool write, uint64_t sec, uint8_t* buf, uint32_t byte
 }
 
 bool dma_io(blk::BlkDev* dev, bool write, uint64_t sec, uint8_t* buf, uint32_t bytes) {
+    const uint32_t ss = dev->sector_size ? dev->sector_size : 512u;
     auto* dma = reinterpret_cast<uint8_t*>(g_dma.va);
-    uint32_t most = g_dma.bytes;
-    if (dev->max_dma_bytes >= 512u && dev->max_dma_bytes < most) most = dev->max_dma_bytes & ~511u;
+    uint32_t most = g_dma.bytes & ~(ss - 1u);
+    if (dev->max_dma_bytes >= ss && dev->max_dma_bytes < most) most = dev->max_dma_bytes & ~(ss - 1u);
+    if (!most) return false;
     for (uint32_t off = 0, chunk; off < bytes; off += chunk) {
         chunk = bytes - off < most ? bytes - off : most;
         if (write) fast_copy(dma, buf + off, chunk);
-        const blk::DirectReq req{write, sec + off / 512u, g_dma.pa, chunk, 0};
+        const blk::DirectReq req{write, sec + off / ss, g_dma.pa, chunk, 0};
         mb();
         const bool ok = dev->io_direct_batch(dev, g_ring, &req, 1);
         mb();
         if (!ok) return false;
         if (!write) fast_copy(buf + off, dma, chunk);
-        if (chunk > 512u) ++g_dma_multi;
+        if (chunk > ss) ++g_dma_multi;
     }
     return true;
 }
@@ -238,13 +246,15 @@ bool disk_io(const Disk& d, bool write, uint64_t sec, void* data, uint32_t bytes
     auto* buf = static_cast<uint8_t*>(data);
     blk::BlkDev* dev = d.dev;
     if (!dev) return ram_io(d, write, sec, buf, bytes);
+    if (write && !dev->write_sector) return false;
+    const uint32_t ss = d.sector_size();
     d.written |= write;
-    if (dev->io_direct_batch && g_dma.bytes && (bytes & 511u) == 0) return dma_io(dev, write, sec, buf, bytes);
+    if (dev->io_direct_batch && g_dma.bytes && (bytes & (ss - 1u)) == 0) return dma_io(dev, write, sec, buf, bytes);
     mb();
     for (uint32_t off = 0, chunk; off < bytes; off += chunk) {
         chunk = copy_chunk(dev, bytes - off);
         char* at = reinterpret_cast<char*>(buf + off);
-        if (!(write ? dev->write_sector(dev, g_ring, sec + off / 512u, at, chunk) : dev->read_sector(dev, g_ring, sec + off / 512u, at, chunk))) return false;
+        if (!(write ? dev->write_sector(dev, g_ring, sec + off / ss, at, chunk) : dev->read_sector(dev, g_ring, sec + off / ss, at, chunk))) return false;
     }
     mb();
     return true;
@@ -253,7 +263,8 @@ bool disk_io(const Disk& d, bool write, uint64_t sec, void* data, uint32_t bytes
 // Between a disk and the memory of a client; false if the driver cannot do that and nothing was moved.
 bool direct_io(const Disk& d, bool write, uint64_t sec, const abi::IpcMsg& msg, uint32_t bytes, bool* ok) {
     blk::BlkDev* dev = d.dev;
-    if (!dev || !dev->io_direct_sg || ((bytes | msg.shm_offset) & 511u) || msg.shm_offset + bytes > kMaxShmPages * kPageBytes) return false;
+    const uint32_t ss = d.sector_size();
+    if (!dev || !dev->io_direct_sg || (write && !dev->write_sector) || ((bytes | msg.shm_offset) & (ss - 1u)) || msg.shm_offset + bytes > kMaxShmPages * kPageBytes) return false;
     const ShmPins* pins = resolve_client_shm_pages(g_ring, msg.shm_id, (msg.shm_offset + bytes + kPageBytes - 1u) / kPageBytes);
     if (!pins) return false;
     blk::SgSeg segs[kMaxShmPages]{};
@@ -271,7 +282,28 @@ bool direct_io(const Disk& d, bool write, uint64_t sec, const abi::IpcMsg& msg, 
     *ok = dev->io_direct_sg(dev, g_ring, write, sec, segs, n);
     mb();
     if (!*ok) g_shm.entry(msg.shm_id)->owner = msg.client_id; // the disk may still write there
-    else if (bytes > 512u) ++g_dma_multi;
+    else if (bytes > ss) ++g_dma_multi;
+    return true;
+}
+
+// Uncached native-sector bounce fallback (used for end-of-disk partial pages or unaligned I/O without cache).
+bool unaligned_io(const Disk& d, bool write, uint64_t byte_off, uint8_t* data, uint32_t len) {
+    const uint32_t ss = d.sector_size();
+    uint8_t secbuf[kPageBytes];
+    for (uint32_t done = 0, take; done < len; done += take) {
+        const uint64_t lba = (byte_off + done) / ss;
+        const auto off = static_cast<uint32_t>((byte_off + done) % ss);
+        take = ss - off < len - done ? ss - off : len - done;
+        if (!write || off != 0 || take < ss) {
+            if (!disk_io(d, false, lba, secbuf, ss)) return false;
+        }
+        if (write) {
+            fast_copy(secbuf + off, data + done, take);
+            if (!disk_io(d, true, lba, secbuf, ss)) return false;
+        } else {
+            fast_copy(data + done, secbuf + off, take);
+        }
+    }
     return true;
 }
 
@@ -281,7 +313,7 @@ uint64_t page_key(const Disk& d, uint64_t page) { return static_cast<uint64_t>(d
 
 bool write_page(uint64_t key, uint8_t* data) {
     const Disk* d = find_disk(static_cast<uint32_t>(key >> kKeyShift));
-    return d && disk_io(*d, true, (key & ((uint64_t{1} << kKeyShift) - 1u)) * kPageSectors, data, kPageBytes);
+    return d && disk_io(*d, true, (key & ((uint64_t{1} << kKeyShift) - 1u)) * d->page_sectors(), data, kPageBytes);
 }
 
 // False when the disk refuses a page, which then stays in the cache.
@@ -304,9 +336,9 @@ bool sync_disks() {
 }
 
 // Before a transfer past the cache; a write also drops the pages it overlaps.
-bool flush_range(const Disk& d, uint64_t sec, uint32_t sectors, bool drop) {
-    if (!g_cache.ready() || (!drop && g_cache.stats().dirty_slots == 0)) return true;
-    const uint64_t first = sec / kPageSectors, last = (sec + sectors - 1u) / kPageSectors;
+bool flush_range(const Disk& d, uint64_t byte_off, uint32_t len, bool drop) {
+    if (!g_cache.ready() || !len || (!drop && g_cache.stats().dirty_slots == 0)) return true;
+    const uint64_t first = byte_off / kPageBytes, last = (byte_off + len - 1u) / kPageBytes;
     for (uint64_t p = first; p <= last; ++p) {
         const uint32_t slot = g_cache.peek(page_key(d, p));
         if (slot != usr::kCacheNil && g_cache.is_dirty(slot) && !g_cache.flush_key(page_key(d, p), write_page)) return false;
@@ -345,7 +377,7 @@ bool try_readahead(const Disk& d, uint64_t page) {
     if (count < 2u) return false;
 
     uint8_t* tmp = ensure_ra_buf();
-    if (!tmp || !disk_io(d, false, page * kPageSectors, tmp, count * kPageBytes)) return false;
+    if (!tmp || !disk_io(d, false, page * d.page_sectors(), tmp, count * kPageBytes)) return false;
 
     for (uint32_t i = 0; i < count; ++i) {
         const uint64_t k = page_key(d, page + i);
@@ -357,13 +389,13 @@ bool try_readahead(const Disk& d, uint64_t page) {
     return g_cache.peek(page_key(d, page)) != usr::kCacheNil;
 }
 
-bool cached_io(const Disk& d, bool write, uint64_t sec, uint8_t* buf, uint32_t sectors) {
+bool cached_io(const Disk& d, bool write, uint64_t byte_off, uint8_t* buf, uint32_t len) {
     if (write) d.ra_window = 1u;
-    for (uint32_t done = 0, take; done < sectors; done += take) {
-        const uint64_t at = sec + done, page = at / kPageSectors, key = page_key(d, page);
-        const auto in_page = static_cast<uint32_t>(at % kPageSectors);
-        take = kPageSectors - in_page < sectors - done ? kPageSectors - in_page : sectors - done;
-        uint8_t* data = buf + done * 512u;
+    for (uint32_t done = 0, take; done < len; done += take) {
+        const uint64_t at = byte_off + done, page = at / kPageBytes, key = page_key(d, page);
+        const auto in_page = static_cast<uint32_t>(at % kPageBytes);
+        take = kPageBytes - in_page < len - done ? kPageBytes - in_page : len - done;
+        uint8_t* data = buf + done;
         uint32_t slot = g_cache.lookup(key);
         if (slot == usr::kCacheNil) {
             if (!write) {
@@ -377,18 +409,18 @@ bool cached_io(const Disk& d, bool write, uint64_t sec, uint8_t* buf, uint32_t s
             }
             if (slot == usr::kCacheNil) {
                 slot = g_cache.insert_or_acquire(key, write_page);
-                const bool fill = !write || take < kPageSectors;
-                if (slot == usr::kCacheNil || (fill && !disk_io(d, false, page * kPageSectors, g_cache.slot_data(slot), kPageBytes))) {
+                const bool fill = !write || take < kPageBytes;
+                if (slot == usr::kCacheNil || (fill && !disk_io(d, false, page * d.page_sectors(), g_cache.slot_data(slot), kPageBytes))) {
                     (void)g_cache.invalidate(key);
                     d.ra_window = 1u;
-                    if (!disk_io(d, write, at, data, take * 512u)) return false;
+                    if (!unaligned_io(d, write, at, data, take)) return false;
                     continue;
                 }
                 if (!write) d.ra_next_page = page + 1u;
             }
         }
-        uint8_t* cached = g_cache.slot_data(slot) + in_page * 512u;
-        fast_copy(write ? cached : data, write ? data : cached, take * 512u);
+        uint8_t* cached = g_cache.slot_data(slot) + in_page;
+        fast_copy(write ? cached : data, write ? data : cached, take);
         if (write) g_cache.mark_dirty(slot);
     }
     const uint32_t limit = g_cache.slot_count() * 3u / 4u;
@@ -420,7 +452,7 @@ void add_disk(blk::BlkDev* dev, uint8_t* ram, uint32_t number) {
         for (blk::Partition& p : d->parts) p.ep = serve(Path(number, "p", p.number).text, abi::kServeOpenNotify);
     }
     d->ep_parts = serve(Path(number, ".parts").text, 0); // last: tells that the partitions are there
-    usr::KlogLine(g_ring).s("blk").u(number).s(": ").s(d->name()).s(", ").u(static_cast<uint32_t>(d->parts.size())).s(" partitions (").s(d->scheme).s(")");
+    usr::KlogLine(g_ring).s("blk").u(number).s(": ").s(d->name()).s(" (").u(d->sector_size()).s("B), ").u(static_cast<uint32_t>(d->parts.size())).s(" partitions (").s(d->scheme).s(")");
 }
 
 // Blocks in the cache are lost, clients get errors from here on.
@@ -512,7 +544,7 @@ int32_t read_ctl(const abi::IpcMsg& msg) {
     Text t;
     t.s("drv=").s(first ? first->name() : "none").s(" hits=").u(c.hits).s(" misses=").u(c.misses).s(" dirty=").u(c.dirty_slots);
     t.s(" dirty_flushes=").u(c.dirty_writes).s(" evictions=").u(c.evictions).s(" dma_multi=").u(g_dma_multi).s(" ra_pages=").u(g_ra_pages);
-    t.s(" slots=").u(c.slots).s(" bytes=").u(c.capacity_bytes);
+    t.s(" slots=").u(c.slots).s(" bytes=").u(c.capacity_bytes).s(" bs=").u(first ? first->sector_size() : 512u);
     for (const Disk* d : g_disks) if (d->number) t.s(" blk").u(d->number).s("=").s(d->name());
     return t.s("\n").read(msg);
 }
@@ -551,32 +583,34 @@ int32_t read_write(const Disk& d, uint64_t first, uint64_t count, const abi::Ipc
     const bool write = msg.op == static_cast<uint32_t>(abi::OpCode::kWrite);
     if (!write && !msg.len) return (msg.file_offset == abi::kBlkSyncDrive ? sync_disk(d) : flush_disk(d)) ? 0 : static_cast<int32_t>(abi::kErrIo);
     if (!msg.len || msg.len > kRequestBytes) return abi::kErrInval;
-    const uint64_t at = msg.file_offset / 512u;
-    const auto skip = static_cast<uint32_t>(msg.file_offset & 511u);
+    if (write && d.dev && !d.dev->write_sector) return abi::kErrIo;
+    const uint32_t ss = d.sector_size();
+    const uint32_t ss_mask = ss - 1u;
+    const uint64_t at = msg.file_offset / ss;
+    const auto skip = static_cast<uint32_t>(msg.file_offset & ss_mask);
     if (at >= count) return 0; // the end of the partition or disk
-    const uint64_t left = count - at > kRequestBytes / 512u ? kRequestBytes : (count - at) * 512u - skip;
+    const uint64_t left = count - at > kRequestBytes / ss ? kRequestBytes : (count - at) * ss - skip;
     const uint32_t len = msg.len < left ? msg.len : static_cast<uint32_t>(left);
-    const uint32_t sectors = (skip + len + 511u) / 512u;
-    const uint64_t sec = first + at;
-    if (sec > kMaxSector - sectors) return abi::kErrInval;
+    const uint64_t base_byte = first * ss;
+    if (base_byte / ss != first || msg.file_offset > ~uint64_t{0} - base_byte) return abi::kErrInval;
+    const uint64_t byte_off = base_byte + msg.file_offset;
+    if (byte_off / kPageBytes >= (uint64_t{1} << kKeyShift)) return abi::kErrInval;
     char* mem = client_data(msg);
     if (!mem) return abi::kErrInval;
     auto* data = reinterpret_cast<uint8_t*>(mem);
 
-    if (!skip && (len & 511u) == 0 && len <= kPageBytes && g_cache.ready())
-        return cached_io(d, write, sec, data, sectors) ? static_cast<int32_t>(len) : static_cast<int32_t>(abi::kErrIo);
-    if (skip && write) return abi::kErrInval;
-    if (!flush_range(d, sec, sectors, write)) return abi::kErrIo;
+    if (len <= kPageBytes && g_cache.ready())
+        return cached_io(d, write, byte_off, data, len) ? static_cast<int32_t>(len) : static_cast<int32_t>(abi::kErrIo);
+    if ((byte_off | len) & ss_mask) {
+        if (g_cache.ready())
+            return cached_io(d, write, byte_off, data, len) ? static_cast<int32_t>(len) : static_cast<int32_t>(abi::kErrIo);
+        if (write) return abi::kErrInval;
+        return unaligned_io(d, false, byte_off, data, len) ? static_cast<int32_t>(len) : static_cast<int32_t>(abi::kErrIo);
+    }
+    if (!flush_range(d, byte_off, len, write)) return abi::kErrIo;
+    const uint64_t sec = byte_off / ss;
     bool ok = true;
-    if (skip) { // whole sectors through a buffer
-        uint8_t buf[512];
-        for (uint32_t done = 0, take; ok && done < len; done += take) {
-            const uint32_t off = (skip + done) % 512u;
-            take = 512u - off < len - done ? 512u - off : len - done;
-            ok = disk_io(d, false, sec + (skip + done) / 512u, buf, sizeof(buf));
-            if (ok) fast_copy(data + done, buf + off, take);
-        }
-    } else if (!direct_io(d, write, sec, msg, len, &ok)) {
+    if (!direct_io(d, write, sec, msg, len, &ok)) {
         ok = disk_io(d, write, sec, data, len);
     }
     return ok ? static_cast<int32_t>(len) : static_cast<int32_t>(abi::kErrIo);
@@ -589,7 +623,7 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
     if (ep == ep_ctl) return read ? read_ctl(msg) : write ? write_ctl(msg) : close ? abi::kErrOk : abi::kErrInval;
     for (const Disk* d : g_disks) {
         if (ep == d->ep_parts) return read ? read_parts(*d, msg) : close ? abi::kErrOk : abi::kErrInval;
-        uint64_t first = 0, count = ~uint64_t{0} / 512u;
+        uint64_t first = 0, count = ~uint64_t{0} / d->sector_size();
         bool found = ep == d->ep;
         for (size_t i = 0; i < d->parts.size() && !found; ++i) {
             if (ep != d->parts[i].ep) continue;

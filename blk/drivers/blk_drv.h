@@ -45,8 +45,9 @@ struct BlkDev {
     IrqLine irq;
     uint32_t pci_bdf = kNoPci; // pci_encode_bdf() of the controller
     uint32_t usb_id = 0;  // device of the USB service, which can be unplugged
+    uint32_t sector_size = 512u;    // native logical sector size (512, 2048, or 4096 bytes)
     uint32_t max_dma_bytes = 4096u;
-    uint32_t max_copy_bytes = 512u; // largest read_sector/write_sector, a multiple of 512
+    uint32_t max_copy_bytes = 512u; // largest read_sector/write_sector, a multiple of sector_size
     bool     dma32 = false;         // io_direct_* takes addresses below 4 GiB only
 
     bool (*read_sector)(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) = nullptr;
