@@ -682,9 +682,11 @@ int32_t present(fb::FbDev* dev, DrmClientCtx& cctx, uint32_t handle, const Surfa
     // A partial present can use retained GPU tiles even on a display
     // with page flips. A flip needs the complete image in its own BO.
     if (src.raster_present) {
-        if (dev->pipe_raster_flush && !dev->pipe_raster_flush(dev, false)) return abi::kErrInval;
-        if (may_flip && flippable(dev, src) && dev->pipe_resolve_host &&
-            !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(src.pixels), src.size)) return abi::kErrInval;
+        if (may_flip && flippable(dev, src)) {
+            if (dev->pipe_raster_flush && !dev->pipe_raster_flush(dev, false)) return abi::kErrInval;
+            if (dev->pipe_resolve_host &&
+                !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(src.pixels), src.size)) return abi::kErrInval;
+        }
     }
     if (may_flip && show(dev, src, vsync)) return ++g_flips, note_shown(cctx, handle), 0;
     if (src.pixels == dev->pixels) return 0;
@@ -1135,7 +1137,9 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
             }
         }
         auto arg = [&](uint16_t idx) -> uint32_t { return abi::rd_le32(cmd + static_cast<size_t>(idx) * 4u); };
-        if (dev->pipe_raster_flush && !gpusrv::is_pipe_op(op) && !dev->pipe_raster_flush(dev, false)) return abi::kErrInval;
+        const bool defer_present_flush = (op == abi::GpuCmdOp::kPresent && dev->pipe_raster_present != nullptr);
+        if (dev->pipe_raster_flush && !gpusrv::is_pipe_op(op) && !defer_present_flush &&
+            !dev->pipe_raster_flush(dev, false)) return abi::kErrInval;
         if (g_flip.client && !gpusrv::is_pipe_op(op) && op != abi::GpuCmdOp::kNop) {
             if (op == abi::GpuCmdOp::kPresent) check_overlap(dev, true);
             finish_flip(dev);

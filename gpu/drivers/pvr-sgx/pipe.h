@@ -24,15 +24,29 @@ public:
     fb::FbDev::RasterResult present(fb::FbDev* display, uintptr_t start, uint32_t pitch, const gpu::pipe::Rect& r);
     bool resolve(fb::FbDev* display, uintptr_t start, uint64_t bytes);
     void discard(fb::FbDev* display, uintptr_t start, uint64_t bytes);
+    bool wait_idle();
 
     uint32_t hw_draws() const { return hw_draws_; }
     uint32_t hw_clears() const { return hw_clears_; }
     uint32_t hw_presents() const { return hw_presents_; }
     uint32_t decline_mask() const { return decline_mask_; }
     uint32_t decline_detail() const { return decline_detail_; }
+    uint32_t prof_frames() const { return prof_frames_; }
+    uint32_t prof_geom_avg_us() const { return prof_frames_ ? static_cast<uint32_t>(prof_geom_us_ / prof_frames_) : 0u; }
+    uint32_t prof_vs_avg_us() const { return prof_frames_ ? static_cast<uint32_t>(prof_vs_us_ / prof_frames_) : 0u; }
+    uint32_t prof_tex_avg_us() const { return prof_frames_ ? static_cast<uint32_t>(prof_tex_us_ / prof_frames_) : 0u; }
+    uint32_t prof_submit_avg_us() const { return prof_frames_ ? static_cast<uint32_t>(prof_submit_us_ / prof_frames_) : 0u; }
+    uint32_t prof_present_avg_us() const { return prof_frames_ ? static_cast<uint32_t>(prof_present_us_ / prof_frames_) : 0u; }
+    uint32_t prof_zup_avg_us() const { return prof_frames_ ? static_cast<uint32_t>(prof_zup_us_ / prof_frames_) : 0u; }
+    uint32_t prof_wait3d_avg_us() const { return prof_frames_ ? static_cast<uint32_t>(prof_wait3d_us_ / prof_frames_) : 0u; }
+    uint32_t prof_wait3d_who() const { return prof_wait3d_who_; }
+    uint32_t prof_slow_bail() const { return prof_slow_bail_; }
+    uint32_t prof_fvs_hits() const { return prof_fvs_hits_; }
+    uint32_t prof_fvs_misses() const { return prof_fvs_misses_; }
 
 private:
-    bool execute_pass(bool for_cpu_read = false);
+    bool complete_pending_3d(bool wait_2d, uint32_t who = 0u);
+    bool execute_pass(bool for_cpu_read = false, bool discard_zs = false, bool async_3d = false);
     bool copy_target_to_host();
     bool copy_depth_to_host();
     bool copy_host_to_target(const gpu::pipe::Surface& surf);
@@ -62,6 +76,7 @@ private:
     bool                pass_needs_z_load_ = false;
     bool                pass_writes_depth_ = false;
     bool                pass_scissor_en_ = false;
+    bool                pass_clear_scissored_ = false;
     gpu::pipe::Rect     pass_scissor_{};
 
     // Pending deferred clear (not yet flushed to host or GPU)
@@ -71,12 +86,19 @@ private:
 
     // Resident rendered surface in Device::target_buf() (valid for fast present or host resolve)
     bool                resident_valid_ = false;
+    bool                resident_presented_ = false;
     bool                resident_depth_valid_ = false;
     bool                resident_cpu_inval_ = false;
     bool                resident_zs_cpu_inval_ = false;
     gpu::pipe::Surface  resident_color_{};
     gpu::pipe::Surface  resident_zs_{};
     uint32_t            resident_stride_px_ = 0u;
+
+    // Pending 1-frame async 3D present (overlaps SGX 3D raster with next frame's CPU + geom)
+    bool                pending_present_ = false;
+    fb::FbDev*          pending_present_display_ = nullptr;
+    gpu::pipe::Rect     pending_present_rect_{};
+    uint32_t            pending_present_stride_px_ = 0u;
 
     // Per-frame bump allocators into Device's DMA buffers
     FrameDrawDesc       draws_[kMaxFrameDraws]{};
@@ -110,6 +132,29 @@ private:
     uint32_t            frag_cache_count_ = 0u;
     bool                usse_dirty_ = false;
 
+    // Cached fast-path simple-MVP vertex shader descriptors (bypasses SwPipe bytecode VM!)
+    struct FastVsDesc {
+        const gpu::shader::Module* vs_ir = nullptr;
+        uint32_t ir_code_size = 0u;
+        bool     valid = false;
+        uint16_t mvp_cb = 0u;
+        uint16_t mvp_vec4 = 0u; // 4 consecutive column-major vec4s
+        uint8_t  pos_loc = 0u;
+        uint8_t  nout = 0u;
+        struct OutMap {
+            uint8_t  sem = 0u;
+            uint8_t  index = 0u;
+            uint8_t  in_loc = 0xFFu; // 0xFF = constant default (0,0,0,1)
+            bool     sat = false;
+            bool     has_mat = false;
+            uint16_t mat_cb = 0u;
+            uint16_t mat_vec4 = 0u;
+        } outs[8]{};
+    };
+    static constexpr uint32_t kFastVsCacheSize = 16u;
+    FastVsDesc          fast_vs_cache_[kFastVsCacheSize]{};
+    uint32_t            fast_vs_count_ = 0u;
+
     // Persistent cross-frame texture cache in Device::tex_buf() (invalidated via discard())
     struct TexCacheEntry {
         uintptr_t      mem_start = 0u;
@@ -138,6 +183,18 @@ private:
     uint32_t            hw_presents_ = 0u;
     uint32_t            decline_mask_ = 0u;
     uint32_t            decline_detail_ = 0u;
+    uint64_t            prof_geom_us_ = 0u;
+    uint64_t            prof_vs_us_ = 0u;
+    uint64_t            prof_tex_us_ = 0u;
+    uint64_t            prof_submit_us_ = 0u;
+    uint64_t            prof_present_us_ = 0u;
+    uint64_t            prof_zup_us_ = 0u;
+    uint64_t            prof_wait3d_us_ = 0u;
+    uint32_t            prof_wait3d_who_ = 0u;
+    uint32_t            prof_frames_ = 0u;
+    uint32_t            prof_slow_bail_ = 0u;
+    uint32_t            prof_fvs_hits_ = 0u;
+    uint32_t            prof_fvs_misses_ = 0u;
 };
 
 } // namespace pvr::sgx

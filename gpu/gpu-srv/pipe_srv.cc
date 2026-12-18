@@ -1056,7 +1056,9 @@ void copy_bytes(volatile uint8_t* d, const volatile uint8_t* s, uint64_t n) {
 bool bo_write(fb::FbDev* dev, const BoView& v, uint64_t off, const uint8_t* src, uint32_t n) {
     if (hw_mode(dev) && v.in_vram && dev->pipe_write) return dev->pipe_write(dev, v.vram + off, src, n);
     if (v.in_vram) {
-        gpu_wait_idle(dev); // the GPU only reaches VRAM BOs
+        if (hw_mode(dev) || !dev->pipe_raster_present || v.vram < dev->fb_bytes) {
+            gpu_wait_idle(dev); // the GPU only reaches VRAM BOs
+        }
         copy_bytes(v.cpu + off, src, n);
         if (dev->pipe_discard_host) {
             dev->pipe_discard_host(dev, reinterpret_cast<uintptr_t>(v.cpu + off), n);
@@ -1100,7 +1102,9 @@ int32_t surface_write(fb::FbDev* dev, const BoView& v, const uint8_t* cmd, uint3
     }
     if (hw_mode(dev) && v.in_vram && dev->pipe_write)
         return bo_write_rows(dev, v, uint64_t{y} * v.pitch + first, v.pitch, src, row, h) ? 0 : abi::kErrInval;
-    if (v.in_vram) gpu_wait_idle(dev);
+    if (v.in_vram && (hw_mode(dev) || !dev->pipe_raster_present || v.vram < dev->fb_bytes)) {
+        gpu_wait_idle(dev);
+    }
     sw2d::copy({v.cpu, v.pitch, v.height, v.pitch, abi::Fmt2d::kA8}, first, y,
                {const_cast<uint8_t*>(src), row, h, row, abi::Fmt2d::kA8}, 0, 0, row, h);
     return 0;
@@ -1629,14 +1633,6 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
         if (hw_mode(dev)) note(dev, true, kOpDraw, "software draw into driver layouts", fb::FbDev::kPipeNoReasonVal);
         return abi::kErrNotImpl;
     }
-    gpu_wait_idle(dev); // surfaces may be written by the GPU
-    if (dev->hw_sync_front && pc.st.ncolor > 0) {
-        BoView cv;
-        if (bo_view(dev, pc.color_h[0], file, cv) && cv.in_vram &&
-            cv.width == dev->width && cv.height == dev->height) {
-            dev->hw_sync_front(dev, static_cast<uint32_t>(cv.vram), 0u, 0u, dev->width, dev->height);
-        }
-    }
     uint64_t* samples = pc.samples_q() ? &pc.samples_q()->sw : nullptr;
     pipe::PrimCount prims;
     bool count = pc.so_append;
@@ -1647,6 +1643,14 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
         const auto result = dev->pipe_raster(dev, pc.st, d);
         if (result == fb::FbDev::RasterResult::kSubmitted) return ++g_pipe_hw_draws, pc.st.clear_dirty(), 0;
         if (result == fb::FbDev::RasterResult::kFailed) return hw_failed(dev, kOpDraw), abi::kErrInval;
+    }
+    gpu_wait_idle(dev); // surfaces may be written by the GPU
+    if (dev->hw_sync_front && pc.st.ncolor > 0) {
+        BoView cv;
+        if (bo_view(dev, pc.color_h[0], file, cv) && cv.in_vram &&
+            cv.width == dev->width && cv.height == dev->height) {
+            dev->hw_sync_front(dev, static_cast<uint32_t>(cv.vram), 0u, 0u, dev->width, dev->height);
+        }
     }
     if (dev->pipe_raster_flush && !dev->pipe_raster_flush(dev, false)) return abi::kErrInval;
     if (!resolve_host_targets(dev, pc.st)) return abi::kErrInval;

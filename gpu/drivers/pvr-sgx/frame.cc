@@ -354,7 +354,7 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
         issues[t].texdim    = (t < d.ntex) ? 2u : 1u;  // TEXPROJ_RHW (1) for perspective-correct UVs, none for dummy
         issues[t].useissue  = (t == 0u) ? static_cast<uint8_t>(kDoutiColour0) : static_cast<uint8_t>(kDoutiNone);
         issues[t].usedim    = (t == 0u) ? 4u : 1u;
-        issues[t].unpacked  = 0u;
+        issues[t].unpacked  = (t == 0u && d.color_unpacked_f32) ? 1u : 0u;
         issues[t].flatshade = (t == 0u) ? static_cast<uint8_t>(flat_corner) : 0u;
         if (t < d.ntex) {
             issues[t].ctl  = d.tex[t].ctl;

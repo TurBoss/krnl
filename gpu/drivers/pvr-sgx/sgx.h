@@ -63,13 +63,16 @@ public:
     bool twod_copy(uint32_t dst_off, uint32_t dst_stride,
                    uint32_t src_off, uint32_t src_stride,
                    uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
-                   uint32_t w, uint32_t h, uint32_t bpp_bytes);
+                   uint32_t w, uint32_t h, uint32_t bpp_bytes, bool wait = true);
     bool twod_wait_idle();
 
     // Hardware 3D scene submission and buffer accessors.
     bool ensure_target_buf(uint32_t min_bytes);
     bool ensure_depth_buf(uint32_t min_bytes);
     bool submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint32_t ndraws);
+    bool submit_3d_async(const FrameConfig& cfg, const FrameDrawDesc* draws, uint32_t ndraws);
+    bool threed_wait_idle();
+    bool threed_pending() const { return threed_pending_; }
 
     uint32_t* usse_buf()   const { return usse_buf_.u32(); }
     uint8_t*  vtx_buf()    const { return vtx_buf_.ptr(); }
@@ -98,6 +101,18 @@ public:
     uint32_t    fault_count() const { return fault_count_; }
     uint32_t    last_fault_addr() const { return last_fault_addr_; }
     uint32_t    last_fault_stat() const { return last_fault_stat_; }
+    uint64_t    time_us() const { return env_.time_us(); }
+    uint32_t    prof_ta_avg_us() const { return threed_frames_ ? static_cast<uint32_t>(prof_ta_us_ / threed_frames_) : 0u; }
+    uint32_t    prof_ras_avg_us() const { return threed_frames_ ? static_cast<uint32_t>(prof_ras_us_ / threed_frames_) : 0u; }
+    uint32_t    prof_max_ntemps() const { return prof_max_ntemps_; }
+    uint32_t    prof_fast_draws() const { return prof_fast_draws_; }
+    uint32_t    prof_slow_draws() const { return prof_slow_draws_; }
+    uint32_t    prof_rmw_draws() const { return prof_rmw_draws_; }
+    uint32_t    prof_load_col() const { return prof_load_col_; }
+    uint32_t    prof_load_z() const { return prof_load_z_; }
+    uint32_t    prof_store_z() const { return prof_store_z_; }
+    uint32_t    prof_rb_w() const { return prof_rb_w_; }
+    uint32_t    prof_rb_h() const { return prof_rb_h_; }
 
 private:
     bool alloc_dma_buf(DmaBuf& buf, uint32_t gpu_va, uint32_t bytes, bool cached = false, bool want_wc = false);
@@ -129,6 +144,10 @@ private:
     uint32_t    fence_pa_ = 0;
     uint32_t    twod_seq_ = 0;
     bool        twod_pending_ = false;
+    bool        threed_pending_ = false;
+    uint64_t    threed_ras_t0_ = 0;
+    bool        threed_inval_cpu_ = false;
+    uint32_t    threed_rt_bytes_ = 0;
     uint32_t    twod_jobs_ = 0;
     uint32_t    threed_frames_ = 0;
     uint32_t    threed_ooms_ = 0;
@@ -138,6 +157,17 @@ private:
     uint32_t    fault_count_ = 0;
     uint32_t    last_fault_addr_ = 0;
     uint32_t    last_fault_stat_ = 0;
+    uint64_t    prof_ta_us_ = 0;
+    uint64_t    prof_ras_us_ = 0;
+    uint32_t    prof_max_ntemps_ = 0;
+    uint32_t    prof_fast_draws_ = 0;
+    uint32_t    prof_slow_draws_ = 0;
+    uint32_t    prof_rmw_draws_ = 0;
+    uint32_t    prof_load_col_ = 0;
+    uint32_t    prof_load_z_ = 0;
+    uint32_t    prof_store_z_ = 0;
+    uint32_t    prof_rb_w_ = 0;
+    uint32_t    prof_rb_h_ = 0;
 
     // 3D DMA buffers and scene/DPM state
     DmaBuf      param_buf_{};

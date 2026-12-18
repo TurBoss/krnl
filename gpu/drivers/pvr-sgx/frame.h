@@ -56,6 +56,7 @@ struct FrameDrawDesc {
     IspSet       isp_bf{};
     uint32_t     raster_word = 0u;    // MTE control word (cull / flatshade / pre-transformed)
     bool         blend_rmw = false;   // Set ISP blend bit (read-modify-write destination)
+    bool         color_unpacked_f32 = false; // Iterate COLOUR0 as 4 unpacked F32 floats in pa[0..3]
 
     uint32_t     ntex = 0u;           // 0, 1, or 2 sampled texture units
     DrawTexUnit  tex[kMaxFragTexUnits]{};

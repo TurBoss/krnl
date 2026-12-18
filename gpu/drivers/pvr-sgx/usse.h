@@ -149,6 +149,7 @@ constexpr uint8_t kUsseTestAluAnd  = 0x30u;
 constexpr uint32_t kMaxFragInsns = 384u;
 constexpr uint32_t kMaxFragSaDwords = 128u;
 constexpr uint32_t kMaxFragTexUnits = 4u;
+constexpr uint32_t kMaxDepTexUnits = 2u;
 
 struct CompiledFrag {
     uint64_t code[kMaxFragInsns]{};
@@ -156,16 +157,24 @@ struct CompiledFrag {
     uint32_t ntemps = 4u;
 
     bool     uses_color = false;
+    bool     color_unpacked_f32 = false; // Iterate color_input as 4 raw F32 floats in pa[0..3]
     bool     has_kill = false;
     uint32_t color_input = 0u; // FS input index for color
     uint32_t ntex = 0u;
     uint32_t tex_unit[kMaxFragTexUnits]{};
     uint32_t tex_input[kMaxFragTexUnits]{}; // FS input index for UV
 
-    // Optional constant buffer usage (mapped into sa0..sa[sa_dwords-1]).
+    // Dependent texture units sampled via USSE SMP2D + WDF using 3-dword SA descriptors {ctl, fmt, addr}.
+    uint32_t ndep_tex = 0u;
+    uint32_t dep_tex_unit[kMaxDepTexUnits]{};
+    uint32_t dep_tex_sa[kMaxDepTexUnits]{};
+
+    // Optional constant buffer usage (mapped into sa0..sa[cb_vec4_count*4-1]),
+    // followed by dependent texture descriptors in sa[dep_tex_sa[dt]..+2].
     uint32_t sa_dwords = 0u;
     uint16_t cb_buf = 0u;
     uint32_t cb_vec4_count = 0u;
+    uint32_t fast_bail = 0u; // Diagnostic: why packed SOPWM fast path was skipped (0 = hit fast path)
 };
 
 // Build fast-path fragment programs (1-3 instructions, bit-exact SGX535 encodings).

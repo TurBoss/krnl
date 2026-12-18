@@ -335,6 +335,47 @@ uint32_t clip_poly_plane(const ClipVert* in, uint32_t nin, ClipVert* out,
     return nout;
 }
 
+inline bool supported_fast_attrib(abi::PipeFmt f) {
+    return f == abi::PipeFmt::kR32G32Float || f == abi::PipeFmt::kR32G32B32Float ||
+           f == abi::PipeFmt::kR32G32B32A32Float || f == abi::PipeFmt::kR8G8B8A8Unorm ||
+           f == abi::PipeFmt::kB8G8R8A8Unorm;
+}
+
+inline void read_fast_attrib(const uint8_t* ptr, abi::PipeFmt f, float out[4]) {
+    switch (f) {
+        case abi::PipeFmt::kR32G32Float: {
+            const auto* p = reinterpret_cast<const float*>(ptr);
+            out[0] = p[0]; out[1] = p[1]; out[2] = 0.0f; out[3] = 1.0f;
+            return;
+        }
+        case abi::PipeFmt::kR32G32B32Float: {
+            const auto* p = reinterpret_cast<const float*>(ptr);
+            out[0] = p[0]; out[1] = p[1]; out[2] = p[2]; out[3] = 1.0f;
+            return;
+        }
+        case abi::PipeFmt::kR32G32B32A32Float: {
+            const auto* p = reinterpret_cast<const float*>(ptr);
+            out[0] = p[0]; out[1] = p[1]; out[2] = p[2]; out[3] = p[3];
+            return;
+        }
+        case abi::PipeFmt::kR8G8B8A8Unorm:
+            out[0] = ptr[0] * (1.0f / 255.0f);
+            out[1] = ptr[1] * (1.0f / 255.0f);
+            out[2] = ptr[2] * (1.0f / 255.0f);
+            out[3] = ptr[3] * (1.0f / 255.0f);
+            return;
+        case abi::PipeFmt::kB8G8R8A8Unorm:
+            out[0] = ptr[2] * (1.0f / 255.0f);
+            out[1] = ptr[1] * (1.0f / 255.0f);
+            out[2] = ptr[0] * (1.0f / 255.0f);
+            out[3] = ptr[3] * (1.0f / 255.0f);
+            return;
+        default:
+            out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f; out[3] = 1.0f;
+            return;
+    }
+}
+
 // Static C-style trampoline hooks for FbDev.
 Result hook_raster(fb::FbDev* d, const P::State& st, const P::Draw& draw) {
     return g_active_pipe ? g_active_pipe->raster(d, st, draw) : Result::kDeclined;
@@ -397,7 +438,41 @@ void Pipe::reset_pass_buffers() {
     idx_cursor_      = kVtxIdxOff;
 }
 
+bool Pipe::complete_pending_3d(bool wait_2d, uint32_t who) {
+    if (!dev_) return true;
+    bool ok = true;
+    if (dev_->threed_pending()) {
+        prof_wait3d_who_ |= who;
+        const uint64_t t0 = dev_->time_us();
+        ok = dev_->threed_wait_idle();
+        const uint64_t dt = dev_->time_us() - t0;
+        prof_submit_us_ += dt;
+        prof_wait3d_us_ += dt;
+    }
+    if (pending_present_) {
+        pending_present_ = false;
+        if (ok && pending_present_display_ && pending_present_stride_px_ > 0u) {
+            const uint32_t src_off = kTargetBaseVa - kSurfaceBaseVa;
+            const uint32_t src_stride = pending_present_stride_px_ * 4u;
+            const auto& r = pending_present_rect_;
+            const uint64_t t_p0 = dev_->time_us();
+            (void)dev_->twod_copy(0u, pending_present_display_->pitch, src_off, src_stride,
+                                  r.x, r.y, r.x, r.y, r.w, r.h, 4u, wait_2d);
+            prof_present_us_ += dev_->time_us() - t_p0;
+            resident_presented_ = true;
+        }
+    } else if (wait_2d) {
+        (void)dev_->twod_wait_idle();
+    }
+    return ok;
+}
+
+bool Pipe::wait_idle() {
+    return complete_pending_3d(true, 1u << 1);
+}
+
 bool Pipe::copy_target_to_host() {
+    if (!complete_pending_3d(true, 1u << 5)) return false;
     if (!resident_valid_ || !dev_ || !dev_->target_buf()) return true;
     const auto& s = resident_color_;
     if (!fb::raster32::valid_surface(s)) {
@@ -421,6 +496,7 @@ bool Pipe::copy_target_to_host() {
 }
 
 bool Pipe::copy_depth_to_host() {
+    if (!complete_pending_3d(true, 1u << 6)) return false;
     if (!resident_depth_valid_ || !dev_ || !dev_->depth_buf()) return true;
     const auto& s = resident_zs_;
     if (!fb::raster32::valid_surface(s) || s.fmt != abi::PipeFmt::kZ24UnormS8Uint) {
@@ -446,17 +522,18 @@ bool Pipe::copy_depth_to_host() {
 
 bool Pipe::copy_host_to_target(const P::Surface& surf) {
     if (!dev_ || !fb::raster32::valid_surface(surf)) return false;
+    (void)dev_->twod_wait_idle();
     const uint32_t sp = (surf.width + 31u) & ~31u;
     const uint32_t bytes = sp * surf.height * 4u;
     if (!dev_->ensure_target_buf(bytes)) return false;
     uint8_t* dst = dev_->target_buf();
     const uint32_t dst_pitch = sp * 4u;
     const uint32_t row_bytes = surf.width * 4u;
-    for (uint32_t y = 0; y < surf.height; ++y) {
+    for (uint32_t y = 0u; y < surf.height; ++y) {
         const uint8_t* srow = fb::raster32::at(surf, 0u, y);
         __builtin_memcpy(dst + static_cast<size_t>(y) * dst_pitch, srow, row_bytes);
     }
-    dev_->clean_cache(dst, bytes);
+    dev_->clean_cache(dst, static_cast<size_t>(surf.height) * dst_pitch);
     return true;
 }
 
@@ -477,8 +554,9 @@ bool Pipe::copy_host_to_depth(const P::Surface& zs) {
     return true;
 }
 
-bool Pipe::execute_pass(bool for_cpu_read) {
+bool Pipe::execute_pass(bool for_cpu_read, bool discard_zs, bool async_3d) {
     if (!pass_active_ || !dev_) return true;
+    if (!complete_pending_3d(false, 1u << 0)) return false;
     if (ndraws_ == 0u && !pass_clear_color_en_ && !pass_clear_depth_en_ && !pass_clear_stencil_en_) {
         pass_active_ = false;
         return true;
@@ -503,7 +581,10 @@ bool Pipe::execute_pass(bool for_cpu_read) {
     // upload the host pixels into target_buf first so SGX's loadback background object preserves them!
     if (pass_needs_bg_load_) {
         if (!(resident_valid_ && same_surface(resident_color_, pass_color_) && resident_stride_px_ == sp)) {
-            if (!copy_host_to_target(pass_color_)) {
+            const uint64_t t0 = dev_->time_us();
+            const bool ok_bg = copy_host_to_target(pass_color_);
+            prof_zup_us_ += dev_->time_us() - t0;
+            if (!ok_bg) {
                 pass_active_ = false;
                 reset_pass_buffers();
                 return false;
@@ -516,9 +597,11 @@ bool Pipe::execute_pass(bool for_cpu_read) {
     bool load_z = pass_needs_z_load_;
     const bool need_zs_load = (!pass_clear_depth_en_) || (pass_uses_stencil_ && !pass_clear_stencil_en_);
     if (pass_zs_.valid() && need_zs_load && !load_z) {
+        const uint64_t t0 = dev_->time_us();
         if (copy_host_to_depth(pass_zs_)) {
             load_z = true;
         }
+        prof_zup_us_ += dev_->time_us() - t0;
     }
 
     // Clean ONLY newly uploaded textures in tex_buf_ (cross-frame persistent cache!).
@@ -538,7 +621,8 @@ bool Pipe::execute_pass(bool for_cpu_read) {
     cfg.dummy_tex_va   = kTexBaseVa;
     cfg.clear_color_en = pass_clear_color_en_;
     cfg.clear_color    = pass_clear_color_;
-    const bool store_z = pass_zs_.valid() && (pass_writes_depth_ || pass_clear_depth_en_ || pass_clear_stencil_en_);
+    const bool store_z = !discard_zs && pass_zs_.valid() &&
+                         (pass_writes_depth_ || pass_clear_depth_en_ || pass_clear_stencil_en_);
     cfg.clear_depth_en   = pass_clear_depth_en_;
     cfg.clear_depth      = pass_clear_depth_;
     cfg.clear_stencil_en = pass_clear_stencil_en_;
@@ -555,10 +639,15 @@ bool Pipe::execute_pass(bool for_cpu_read) {
     cfg.usse_dirty_bytes = usse_dirty_ ? (usse_cursor_ - kUsseFragPoolOff) : 0u;
     cfg.inval_target_cpu = for_cpu_read;
 
-    const bool ok = dev_->submit_3d(cfg, draws_, ndraws_);
+    const uint64_t t_sub0 = dev_->time_us();
+    const bool ok = async_3d ? dev_->submit_3d_async(cfg, draws_, ndraws_)
+                             : dev_->submit_3d(cfg, draws_, ndraws_);
+    prof_submit_us_ += dev_->time_us() - t_sub0;
+    ++prof_frames_;
     usse_dirty_ = false;
     if (ok) {
         resident_valid_        = true;
+        resident_presented_    = false;
         resident_cpu_inval_    = for_cpu_read;
         resident_color_        = pass_color_;
         resident_stride_px_    = sp;
@@ -566,6 +655,8 @@ bool Pipe::execute_pass(bool for_cpu_read) {
             resident_depth_valid_  = true;
             resident_zs_cpu_inval_ = false;
             resident_zs_           = pass_zs_;
+        } else if (discard_zs) {
+            resident_depth_valid_  = false;
         }
     }
 
@@ -573,6 +664,7 @@ bool Pipe::execute_pass(bool for_cpu_read) {
     pass_clear_color_en_ = false;
     pass_clear_depth_en_ = false;
     pass_clear_stencil_en_ = false;
+    pass_clear_scissored_ = false;
     pass_uses_stencil_ = false;
     pass_needs_bg_load_ = false;
     pass_needs_z_load_ = false;
@@ -689,10 +781,11 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
         }
         uint32_t aligned_off = (tex_cursor_ + 63u) & ~63u;
         if (aligned_off + hw_bytes > dev_->tex_bytes()) {
-            // Pool full: flush any pending draws using prior textures, then reset the 8 MiB pool cleanly.
+            // Pool full: flush any pending draws using prior textures, wait for in-flight 3D, then reset pool cleanly.
             if (pass_active_ && ndraws_ > 0u) {
                 if (!execute_pass(false)) return false;
             }
+            if (!complete_pending_3d(false, 1u << 8)) return false;
             tex_cursor_ = 4096u;
             tex_cache_count_ = 0u;
             tex_dirty_start_ = 0u;
@@ -915,13 +1008,6 @@ bool Pipe::append_clipped_geom(const P::State& st, const P::Draw& draw,
         params[nparams++] = static_cast<uint8_t>(cf.tex_input[t]);
     }
 
-    geom_batch_.nparams   = nparams;
-    geom_batch_.params    = params;
-    geom_batch_.max_verts = 32768u;
-    if (!gpu::sw::prepare_geometry(nullptr, UINT64_MAX, st, draw, geom_batch_)) return false;
-    auto& gb = geom_batch_;
-
-    const uint32_t stride_f = 4u + 4u * nparams;
     const auto& vp = st.vp;
     const bool half_z = (st.rs.flags & abi::kPipeRsClipHalfZ) != 0u;
     const bool ccw = (st.rs.flags & abi::kPipeRsFrontCcw) != 0u;
@@ -1132,11 +1218,16 @@ bool Pipe::append_clipped_geom(const P::State& st, const P::Draw& draw,
         const float len2 = dx * dx + dy * dy;
         if (len2 < 1e-8f) return true;
         const float inv_len = 1.0f / gpu::fmath::sqrt(len2);
+        const float ux = dx * inv_len, uy = dy * inv_len;
         const float half_w = 0.5f * (st.rs.line_width > 1.0f ? st.rs.line_width : 1.0f);
-        const float nx = -dy * inv_len * half_w;
-        const float ny =  dx * inv_len * half_w;
-        const float qx[4] = { ax + nx, bx + nx, bx - nx, ax - nx };
-        const float qy[4] = { ay + ny, by + ny, by - ny, ay - ny };
+        // OpenGL diamond-exit rule: shift endpoints by -0.5*dir so the start pixel center
+        // is covered and the end pixel center is excluded.
+        const float ax0 = ax - ux * 0.5f, ay0 = ay - uy * 0.5f;
+        const float bx0 = bx - ux * 0.5f, by0 = by - uy * 0.5f;
+        const float nx = -uy * half_w;
+        const float ny =  ux * half_w;
+        const float qx[4] = { ax0 + nx, bx0 + nx, bx0 - nx, ax0 - nx };
+        const float qy[4] = { ay0 + ny, by0 + ny, by0 - ny, ay0 - ny };
         const float qz[4] = { az, bz, bz, az };
         const float qw[4] = { iwa, iwb, iwb, iwa };
         const ClipVert* qv[4] = { &a, &b, &b, &a };
@@ -1180,6 +1271,415 @@ bool Pipe::append_clipped_geom(const P::State& st, const P::Draw& draw,
         }
         return emit_screen_tri(sx0, sy0, sz, iwv, tv) && emit_screen_tri(sx1, sy1, sz, iwv, tv);
     };
+
+    // Fast C++ MVP vertex transform path: bypasses SwPipe's scalar bytecode VM for simple
+    // fixed-function `gl_Position = MVP * gl_Vertex` + attribute passthrough shaders (5x-8x faster!).
+    if (draw.prim >= abi::PipePrim::kTriangles && draw.prim <= abi::PipePrim::kPolygon &&
+        draw.count >= 3u && st.vs_ir && !st.edge.on &&
+        (!(st.rs.flags & abi::kPipeRsFlatShade) || draw.prim == abi::PipePrim::kTriangles) &&
+        (!draw.indexed || (!st.ib.restart && (st.ib.index_bytes == 2u || st.ib.index_bytes == 4u)))) {
+        const uint32_t vs_sz = static_cast<uint32_t>(st.vs_ir->code.size());
+        FastVsDesc* fvd = nullptr;
+        for (uint32_t i = 0u; i < fast_vs_count_; ++i) {
+            if (fast_vs_cache_[i].vs_ir == st.vs_ir && fast_vs_cache_[i].ir_code_size == vs_sz) {
+                fvd = &fast_vs_cache_[i];
+                break;
+            }
+        }
+        if (!fvd) {
+            FastVsDesc d{};
+            d.vs_ir = st.vs_ir;
+            d.ir_code_size = vs_sz;
+            const auto& vs = *st.vs_ir;
+            if (vs.stage == S::Stage::kVertex && vs.images.empty() && vs.sbufs.empty() &&
+                vs.temps <= 16u && vs.outputs.size() <= 8u) {
+                uint8_t temp_in[16];
+                uint8_t temp_stage[16]{};
+                uint16_t temp_cb[16]{};
+                uint16_t temp_mv[16]{};
+                uint8_t temp_pin[16]{};
+                bool temp_sat[16]{};
+                for (uint32_t i = 0; i < 16u; ++i) temp_in[i] = 0xFFu;
+                bool ok = true;
+                bool got_pos = false;
+                uint8_t out_in[8];
+                bool out_sat[8]{};
+                bool out_has_mat[8]{};
+                uint16_t out_mat_cb[8]{};
+                uint16_t out_mat_vec4[8]{};
+                for (uint32_t i = 0; i < 8u; ++i) out_in[i] = 0xFFu;
+                auto is_rep_swz = [](uint8_t swz, uint8_t ch) -> bool {
+                    return S::swz_comp(swz, 0) == ch && S::swz_comp(swz, 1) == ch &&
+                           S::swz_comp(swz, 2) == ch && S::swz_comp(swz, 3) == ch;
+                };
+                auto resolve_in = [&](const S::Src& s) -> uint8_t {
+                    if (s.neg || s.abs || s.rel != S::kNoRel) return 0xFFu;
+                    if (s.file == S::File::kInput && s.index < vs.inputs.size()) {
+                        return static_cast<uint8_t>(s.index);
+                    }
+                    if (s.file == S::File::kTemp && s.index < 16u) return temp_in[s.index];
+                    return 0xFFu;
+                };
+                for (size_t i = 0; i < vs.code.size() && ok; ++i) {
+                    const auto& ins = vs.code[i];
+                    if (ins.op == S::Op::kNop || ins.op == S::Op::kRet) continue;
+                    if (ins.dst.rel != S::kNoRel || ins.dst.mask != 0xFu) { ok = false; break; }
+                    if (ins.op == S::Op::kMul && ins.dst.file == S::File::kTemp && ins.dst.index < 16u && !ins.dst.sat) {
+                        // Stage 1: MUL r, cb[b][m+0], pos.xxxx
+                        const S::Src& cs = (ins.src[0].file == S::File::kConst) ? ins.src[0] : ins.src[1];
+                        const S::Src& ps = (ins.src[0].file == S::File::kConst) ? ins.src[1] : ins.src[0];
+                        const uint8_t pin = resolve_in(ps);
+                        if (cs.file == S::File::kConst && !cs.neg && !cs.abs && cs.rel == S::kNoRel &&
+                            cs.swizzle == S::swz(0, 1, 2, 3) && pin != 0xFFu && is_rep_swz(ps.swizzle, 0u)) {
+                            const uint32_t ti = ins.dst.index;
+                            temp_stage[ti] = 1u;
+                            temp_cb[ti]    = cs.buf;
+                            temp_mv[ti]    = static_cast<uint16_t>(cs.index);
+                            temp_pin[ti]   = pin;
+                            temp_in[ti]    = 0xFFu;
+                            continue;
+                        }
+                        ok = false; break;
+                    }
+                    if (ins.op == S::Op::kMad && !ins.dst.sat) {
+                        // Stages 2..4: MAD dst, cb[b][m+k], pos.k, r
+                        const S::Src& cs = (ins.src[0].file == S::File::kConst) ? ins.src[0] : ins.src[1];
+                        const S::Src& ps = (ins.src[0].file == S::File::kConst) ? ins.src[1] : ins.src[0];
+                        const S::Src& ac = ins.src[2];
+                        const uint8_t pin = resolve_in(ps);
+                        if (cs.file == S::File::kConst && !cs.neg && !cs.abs && cs.rel == S::kNoRel &&
+                            cs.swizzle == S::swz(0, 1, 2, 3) && pin != 0xFFu &&
+                            ac.file == S::File::kTemp && ac.index < 16u && !ac.neg && !ac.abs &&
+                            ac.swizzle == S::swz(0, 1, 2, 3)) {
+                            const uint32_t ai = ac.index;
+                            const uint8_t stg = temp_stage[ai];
+                            if (stg >= 1u && stg <= 3u && cs.buf == temp_cb[ai] &&
+                                cs.index == static_cast<uint32_t>(temp_mv[ai]) + stg &&
+                                pin == temp_pin[ai] && is_rep_swz(ps.swizzle, stg)) {
+                                if (ins.dst.file == S::File::kTemp && ins.dst.index < 16u) {
+                                    const uint32_t ti = ins.dst.index;
+                                    temp_stage[ti] = static_cast<uint8_t>(stg + 1u);
+                                    temp_cb[ti]    = temp_cb[ai];
+                                    temp_mv[ti]    = temp_mv[ai];
+                                    temp_pin[ti]   = pin;
+                                    temp_in[ti]    = 0xFFu;
+                                    continue;
+                                }
+                                if (stg == 3u && ins.dst.file == S::File::kOutput &&
+                                    ins.dst.index < vs.outputs.size()) {
+                                    const uint32_t oi = ins.dst.index;
+                                    if (vs.outputs[oi].sem == S::Sem::kPosition) {
+                                        d.mvp_cb   = temp_cb[ai];
+                                        d.mvp_vec4 = temp_mv[ai];
+                                        d.pos_loc  = vs.inputs[pin].index;
+                                        got_pos    = true;
+                                        continue;
+                                    }
+                                    if (oi < 8u) {
+                                        out_in[oi]       = vs.inputs[pin].index;
+                                        out_has_mat[oi]  = true;
+                                        out_mat_cb[oi]   = temp_cb[ai];
+                                        out_mat_vec4[oi] = temp_mv[ai];
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        ok = false; break;
+                    }
+                    if (ins.op == S::Op::kMov) {
+                        const S::Src& s = ins.src[0];
+                        if (s.swizzle == S::swz(0, 1, 2, 3) && !s.neg && !s.abs && s.rel == S::kNoRel) {
+                            if (ins.dst.file == S::File::kOutput && ins.dst.index < vs.outputs.size()) {
+                                const uint32_t oi = ins.dst.index;
+                                if (s.file == S::File::kTemp && s.index < 16u && temp_stage[s.index] == 4u) {
+                                    if (vs.outputs[oi].sem == S::Sem::kPosition) {
+                                        d.mvp_cb   = temp_cb[s.index];
+                                        d.mvp_vec4 = temp_mv[s.index];
+                                        d.pos_loc  = vs.inputs[temp_pin[s.index]].index;
+                                        got_pos    = true;
+                                        continue;
+                                    }
+                                    if (oi < 8u) {
+                                        out_in[oi]       = vs.inputs[temp_pin[s.index]].index;
+                                        out_has_mat[oi]  = true;
+                                        out_mat_cb[oi]   = temp_cb[s.index];
+                                        out_mat_vec4[oi] = temp_mv[s.index];
+                                        continue;
+                                    }
+                                }
+                                const uint8_t in_i = resolve_in(s);
+                                if (in_i != 0xFFu && oi < 8u) {
+                                    out_in[oi]  = vs.inputs[in_i].index;
+                                    out_sat[oi] = ins.dst.sat || (s.file == S::File::kTemp && temp_sat[s.index]);
+                                    continue;
+                                }
+                            } else if (ins.dst.file == S::File::kTemp && ins.dst.index < 16u) {
+                                const uint8_t in_i = resolve_in(s);
+                                if (in_i != 0xFFu) {
+                                    temp_in[ins.dst.index]    = in_i;
+                                    temp_stage[ins.dst.index] = 0u;
+                                    temp_sat[ins.dst.index]   = ins.dst.sat || (s.file == S::File::kTemp && temp_sat[s.index]);
+                                    continue;
+                                }
+                            }
+                        }
+                        ok = false; break;
+                    }
+                    if (ins.op == S::Op::kMin || ins.op == S::Op::kMax) {
+                        // Allow clamp(in, 0.0, 1.0) on color passthrough
+                        const S::Src& s0 = ins.src[0];
+                        const S::Src& s1 = ins.src[1];
+                        const S::Src& vs_src = (s0.file == S::File::kImm) ? s1 : s0;
+                        const S::Src& im_src = (s0.file == S::File::kImm) ? s0 : s1;
+                        const uint8_t in_i = resolve_in(vs_src);
+                        if (in_i != 0xFFu && vs_src.swizzle == S::swz(0, 1, 2, 3) && im_src.file == S::File::kImm) {
+                            const uint8_t sw0 = S::swz_comp(im_src.swizzle, 0);
+                            const uint32_t bits = (static_cast<size_t>(im_src.index) * 4u + sw0 < vs.imm.size())
+                                                  ? vs.imm[static_cast<size_t>(im_src.index) * 4u + sw0] : 1u;
+                            if ((ins.op == S::Op::kMax && bits == 0x00000000u) ||
+                                (ins.op == S::Op::kMin && bits == 0x3F800000u)) {
+                                if (ins.dst.file == S::File::kTemp && ins.dst.index < 16u) {
+                                    temp_in[ins.dst.index] = in_i;
+                                    temp_sat[ins.dst.index] = true;
+                                    continue;
+                                }
+                                if (ins.dst.file == S::File::kOutput && ins.dst.index < 8u) {
+                                    out_in[ins.dst.index] = vs.inputs[in_i].index;
+                                    out_sat[ins.dst.index] = true;
+                                    continue;
+                                }
+                            }
+                        }
+                        ok = false; break;
+                    }
+                    ok = false;
+                }
+                if (ok && got_pos) {
+                    d.valid = true;
+                    d.nout = 0u;
+                    for (uint32_t o = 0; o < vs.outputs.size() && d.nout < 8u; ++o) {
+                        if (vs.outputs[o].sem == S::Sem::kPosition) continue;
+                        d.outs[d.nout].sem      = static_cast<uint8_t>(vs.outputs[o].sem);
+                        d.outs[d.nout].index    = static_cast<uint8_t>(vs.outputs[o].index);
+                        d.outs[d.nout].in_loc   = out_in[o];
+                        d.outs[d.nout].sat      = out_sat[o];
+                        d.outs[d.nout].has_mat  = out_has_mat[o];
+                        d.outs[d.nout].mat_cb   = out_mat_cb[o];
+                        d.outs[d.nout].mat_vec4 = out_mat_vec4[o];
+                        ++d.nout;
+                    }
+                }
+            }
+            const uint32_t slot = (fast_vs_count_ < kFastVsCacheSize) ? fast_vs_count_++ : (kFastVsCacheSize - 1u);
+            fast_vs_cache_[slot] = d;
+            fvd = &fast_vs_cache_[slot];
+        }
+
+        if (fvd->valid && fvd->mvp_cb < P::kMaxCbufs) {
+            const auto& cb = st.cb[0][fvd->mvp_cb];
+            if (cb.cpu && cb.bytes >= (static_cast<uint32_t>(fvd->mvp_vec4) + 4u) * 16u) {
+                struct AttrBind {
+                    const uint8_t* base = nullptr;
+                    uint32_t stride = 0u;
+                    uint64_t size = 0u;
+                    uint32_t elem_bytes = 0u;
+                    abi::PipeFmt fmt = abi::PipeFmt::kNone;
+                    float def[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                    bool sat = false;
+                    const float* mat = nullptr; // non-null if non-identity texture matrix
+                };
+                auto bind_loc = [&](uint8_t loc, bool sat, AttrBind& ab) -> bool {
+                    ab = {};
+                    ab.sat = sat;
+                    if (loc < P::kMaxAttribs) {
+                        for (uint32_t k = 0; k < 4u; ++k) {
+                            ab.def[k] = __builtin_bit_cast(float, st.attrib_value[loc][k]);
+                        }
+                    }
+                    if (loc == 0xFFu) return true;
+                    for (uint32_t a = 0; a < st.nattrib; ++a) {
+                        if (st.attrib[a].location != loc) continue;
+                        const uint8_t slot = st.attrib[a].slot;
+                        if (slot >= P::kMaxVertexBuffers) return false;
+                        const auto& vb = st.vb[slot];
+                        if (vb.divisor != 0u || !vb.mem.vram || !supported_fast_attrib(st.attrib[a].fmt)) return false;
+                        const uint32_t eb = P::fmt_info(st.attrib[a].fmt).bytes;
+                        if (st.attrib[a].offset + eb > vb.mem.size) return false;
+                        ab.base       = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(vb.mem.vram)) + st.attrib[a].offset;
+                        ab.stride     = vb.stride;
+                        ab.size       = vb.mem.size - st.attrib[a].offset;
+                        ab.elem_bytes = eb;
+                        ab.fmt        = st.attrib[a].fmt;
+                        return true;
+                    }
+                    return true; // Unbound attribute uses st.attrib_value[loc]
+                };
+                AttrBind pos_ab{};
+                AttrBind par_ab[5]{};
+                bool bind_ok = bind_loc(fvd->pos_loc, false, pos_ab);
+                for (uint32_t p = 0; p < nparams && bind_ok; ++p) {
+                    const uint32_t fi = params[p];
+                    if (fi >= st.fs_ir->inputs.size()) { bind_ok = false; break; }
+                    const auto& fin = st.fs_ir->inputs[fi];
+                    uint8_t in_loc = 0xFFu;
+                    bool sat = false;
+                    const float* tmat = nullptr;
+                    for (uint32_t o = 0; o < fvd->nout; ++o) {
+                        if (fvd->outs[o].sem == static_cast<uint8_t>(fin.sem) &&
+                            fvd->outs[o].index == static_cast<uint8_t>(fin.index)) {
+                            in_loc = fvd->outs[o].in_loc;
+                            sat    = fvd->outs[o].sat;
+                            if (fvd->outs[o].has_mat) {
+                                const uint16_t mcb = fvd->outs[o].mat_cb;
+                                const uint32_t mv4 = fvd->outs[o].mat_vec4;
+                                if (mcb >= P::kMaxCbufs || !st.cb[0][mcb].cpu ||
+                                    st.cb[0][mcb].bytes < (mv4 + 4u) * 16u) {
+                                    bind_ok = false;
+                                } else {
+                                    const float* tm = reinterpret_cast<const float*>(st.cb[0][mcb].cpu) +
+                                                      static_cast<size_t>(mv4) * 4u;
+                                    // Skip 16 multiplies if the texture matrix is identity!
+                                    const bool is_id = (tm[0] == 1.0f && tm[5] == 1.0f && tm[10] == 1.0f && tm[15] == 1.0f &&
+                                                        tm[1] == 0.0f && tm[2] == 0.0f && tm[3] == 0.0f && tm[4] == 0.0f &&
+                                                        tm[6] == 0.0f && tm[7] == 0.0f && tm[8] == 0.0f && tm[9] == 0.0f &&
+                                                        tm[11] == 0.0f && tm[12] == 0.0f && tm[13] == 0.0f && tm[14] == 0.0f);
+                                    if (!is_id) tmat = tm;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if (bind_ok) {
+                        bind_ok = bind_loc(in_loc, sat, par_ab[p]);
+                        par_ab[p].mat = tmat;
+                    }
+                }
+                const uint8_t* ib_ptr = nullptr;
+                if (draw.indexed) {
+                    if (!st.ib.mem.vram ||
+                        static_cast<uint64_t>(draw.first + draw.count) * st.ib.index_bytes > st.ib.mem.size) {
+                        bind_ok = false;
+                    } else {
+                        ib_ptr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(st.ib.mem.vram)) +
+                                 static_cast<size_t>(draw.first) * st.ib.index_bytes;
+                    }
+                }
+                if (bind_ok) {
+                    const float* m = reinterpret_cast<const float*>(cb.cpu) + static_cast<size_t>(fvd->mvp_vec4) * 4u;
+                    auto fetch_idx = [&](uint32_t i) -> uint32_t {
+                        if (!draw.indexed) return draw.first + i;
+                        const uint32_t raw = (st.ib.index_bytes == 2u)
+                            ? static_cast<uint32_t>(reinterpret_cast<const uint16_t*>(ib_ptr)[i])
+                            : reinterpret_cast<const uint32_t*>(ib_ptr)[i];
+                        return static_cast<uint32_t>(static_cast<int32_t>(raw) + draw.base_vertex);
+                    };
+                    auto fetch_attr = [](const AttrBind& ab, uint32_t vi, float out[4]) {
+                        if (!ab.base) {
+                            out[0] = ab.def[0]; out[1] = ab.def[1]; out[2] = ab.def[2]; out[3] = ab.def[3];
+                        } else {
+                            const uint64_t off = static_cast<uint64_t>(vi) * ab.stride;
+                            if (off + ab.elem_bytes <= ab.size) {
+                                read_fast_attrib(ab.base + off, ab.fmt, out);
+                            } else {
+                                out[0] = ab.def[0]; out[1] = ab.def[1]; out[2] = ab.def[2]; out[3] = ab.def[3];
+                            }
+                        }
+                        if (ab.mat) {
+                            const float* tm = ab.mat;
+                            const float x = out[0], y = out[1], z = out[2], w = out[3];
+                            out[0] = tm[0] * x + tm[4] * y + tm[8]  * z + tm[12] * w;
+                            out[1] = tm[1] * x + tm[5] * y + tm[9]  * z + tm[13] * w;
+                            out[2] = tm[2] * x + tm[6] * y + tm[10] * z + tm[14] * w;
+                            out[3] = tm[3] * x + tm[7] * y + tm[11] * z + tm[15] * w;
+                        }
+                        if (ab.sat) {
+                            for (uint32_t k = 0; k < 4u; ++k) {
+                                if (out[k] < 0.0f) out[k] = 0.0f;
+                                if (out[k] > 1.0f) out[k] = 1.0f;
+                            }
+                        }
+                    };
+                    auto xform_vert = [&](uint32_t vi) -> ClipVert {
+                        ClipVert cv{};
+                        float p[4];
+                        fetch_attr(pos_ab, vi, p);
+                        cv.pos[0] = m[0] * p[0] + m[4] * p[1] + m[8]  * p[2] + m[12] * p[3];
+                        cv.pos[1] = m[1] * p[0] + m[5] * p[1] + m[9]  * p[2] + m[13] * p[3];
+                        cv.pos[2] = m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14] * p[3];
+                        cv.pos[3] = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15] * p[3];
+                        for (uint32_t a = 0; a < nparams; ++a) {
+                            fetch_attr(par_ab[a], vi, cv.attr[a]);
+                        }
+                        return cv;
+                    };
+                    bool ok = true;
+                    const uint32_t cnt = draw.count;
+                    if (draw.prim == abi::PipePrim::kTriangles) {
+                        for (uint32_t i = 0; i + 2u < cnt && ok; i += 3u) {
+                            ok = emit_tri(xform_vert(fetch_idx(i)), xform_vert(fetch_idx(i + 1u)), xform_vert(fetch_idx(i + 2u)));
+                        }
+                    } else if (draw.prim == abi::PipePrim::kTriangleStrip) {
+                        ClipVert v0 = xform_vert(fetch_idx(0u));
+                        ClipVert v1 = xform_vert(fetch_idx(1u));
+                        for (uint32_t i = 2u; i < cnt && ok; ++i) {
+                            ClipVert v2 = xform_vert(fetch_idx(i));
+                            ok = (i & 1u) ? emit_tri(v1, v0, v2) : emit_tri(v0, v1, v2);
+                            v0 = v1; v1 = v2;
+                        }
+                    } else if (draw.prim == abi::PipePrim::kTriangleFan || draw.prim == abi::PipePrim::kPolygon) {
+                        ClipVert v0 = xform_vert(fetch_idx(0u));
+                        ClipVert v1 = xform_vert(fetch_idx(1u));
+                        for (uint32_t i = 2u; i < cnt && ok; ++i) {
+                            ClipVert v2 = xform_vert(fetch_idx(i));
+                            ok = emit_tri(v0, v1, v2);
+                            v1 = v2;
+                        }
+                    } else if (draw.prim == abi::PipePrim::kQuads) {
+                        for (uint32_t i = 0; i + 3u < cnt && ok; i += 4u) {
+                            ClipVert q0 = xform_vert(fetch_idx(i));
+                            ClipVert q1 = xform_vert(fetch_idx(i + 1u));
+                            ClipVert q2 = xform_vert(fetch_idx(i + 2u));
+                            ClipVert q3 = xform_vert(fetch_idx(i + 3u));
+                            ok = emit_tri(q0, q1, q2) && emit_tri(q0, q2, q3);
+                        }
+                    } else if (draw.prim == abi::PipePrim::kQuadStrip) {
+                        if (cnt >= 4u) {
+                            ClipVert p0 = xform_vert(fetch_idx(0u));
+                            ClipVert p1 = xform_vert(fetch_idx(1u));
+                            for (uint32_t i = 2u; i + 1u < cnt && ok; i += 2u) {
+                                ClipVert p2 = xform_vert(fetch_idx(i));
+                                ClipVert p3 = xform_vert(fetch_idx(i + 1u));
+                                ok = emit_tri(p0, p1, p3) && emit_tri(p0, p3, p2);
+                                p0 = p2; p1 = p3;
+                            }
+                        }
+                    }
+                    if (!ok) return false;
+                    ++prof_fvs_hits_;
+                    out_vtx_off    = vtx_off;
+                    out_idx_off    = idx_off;
+                    out_idx_count  = nv;
+                    out_vtx_floats = vtx_floats;
+                    vtx_cursor_    = vtx_off + nv * vtx_bytes_each;
+                    idx_cursor_    = idx_off + nv * sizeof(uint16_t);
+                    return true;
+                }
+            }
+        }
+    }
+
+    ++prof_fvs_misses_;
+    geom_batch_.nparams   = nparams;
+    geom_batch_.params    = params;
+    geom_batch_.max_verts = 32768u;
+    // pvr-sgx uses SwPipe's pre-compiled SwShader* (pipe_shader_create == nullptr), so reuse st.vs/st.fs!
+    const uint64_t t_vs0 = dev_->time_us();
+    const bool pg_ok = gpu::sw::prepare_geometry(nullptr, UINT64_MAX, st, draw, geom_batch_, true);
+    prof_vs_us_ += dev_->time_us() - t_vs0;
+    if (!pg_ok) return false;
+    auto& gb = geom_batch_;
+    const uint32_t stride_f = 4u + 4u * nparams;
 
     auto load_cv = [&](uint32_t idx) -> ClipVert {
         ClipVert cv{};
@@ -1252,19 +1752,41 @@ Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
     if (st.scissor_en) {
         const auto& sc = st.scissor;
         if (sc.x != 0u || sc.y != 0u || sc.w != c.width || sc.h != c.height) {
-            // Sub-rect scissored clears decline cleanly to SwPipe so subsequent unscissored
-            // draws in the same pass never widen RENDBOX over the clear quad.
-            return Result::kDeclined;
+            // Accept scissored color+depth clears when:
+            //   (a) all 4 edges are 16px tile-aligned (RENDBOX is pixel-exact), OR
+            //   (b) X/W are 16px-aligned and the scissor matches the active window viewport
+            //       (e.g. tyr-glquake 800x600 on 1600x768 -> y=168..768, where the 8px tile
+            //       overhang lies outside the GL window viewport).
+            // pass_clear_scissored_ prevents later unscissored draws from widening RENDBOX.
+            const uint32_t vpw = static_cast<uint32_t>(st.vp.w < 0.0f ? -st.vp.w : st.vp.w);
+            const uint32_t vph = static_cast<uint32_t>(st.vp.h < 0.0f ? -st.vp.h : st.vp.h);
+            const bool all_aligned = ((sc.x | sc.y | sc.w | sc.h) & 15u) == 0u;
+            const bool win_vp_clear = ((sc.x | sc.w) & 15u) == 0u && vpw == sc.w && vph == sc.h;
+            if (clear_stn || (!all_aligned && !win_vp_clear)) {
+                return Result::kDeclined;
+            }
+            clear_sc_en = true;
+            clear_sc = sc;
         }
     }
 
     // Flush any prior pass on a different surface — or on the same surface if this is a non-color clear
     // with pending draws (prior draws' color must be preserved in target_buf_ before starting the new pass).
     if (pass_active_ && (!same_surface(pass_color_, c) || (!clear_col && ndraws_ > 0u))) {
-        if (!flush(display, false)) return Result::kFailed;
+        const bool zs_overwritten = same_surface(pass_color_, c) && clear_dep && (!pass_uses_stencil_ || clear_stn);
+        if (zs_overwritten) {
+            if (!execute_pass(false, true)) return Result::kFailed;
+        } else {
+            if (!flush(display, false)) return Result::kFailed;
+        }
     }
     if (resident_valid_ && !same_surface(resident_color_, c)) {
-        (void)copy_target_to_host();
+        if (resident_presented_ || pending_present_) {
+            resident_valid_ = false;
+            resident_presented_ = false;
+        } else {
+            (void)copy_target_to_host();
+        }
     }
 
     const bool dst_rgba = (c.fmt == abi::PipeFmt::kR8G8B8A8Unorm);
@@ -1332,6 +1854,7 @@ Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
     pass_needs_z_load_     = (!clear_dep && clear_stn) && z_resident;
     pass_writes_depth_     = false;
     pass_scissor_en_       = clear_sc_en;
+    pass_clear_scissored_  = clear_sc_en;
     pass_scissor_          = clear_sc;
     if (clear_col) {
         resident_valid_     = false;
@@ -1471,6 +1994,9 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
             if (!compile_fragment_ir(*st.fs_ir, blend, blend_const, dst_rgba, cf, &fail_reason)) {
                 return dec(11u, fail_reason);
             }
+            if (cf.ntemps > 8u && cf.fast_bail != 0u) {
+                prof_slow_bail_ = cf.fast_bail;
+            }
         }
     }
     if (cf.has_kill && s_en && (st.ds.front.writemask != 0u || st.ds.back.writemask != 0u)) {
@@ -1482,18 +2008,28 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
         return dec(11u, 0x00FF0003u);
     }
 
-    // 3. Validate constant buffer if shader uses uniforms.
+    // 3. Validate constant buffer if shader uses uniforms (or dependent texture SA descriptors).
     const uint32_t* sa_src = nullptr;
-    if (cf.sa_dwords > 0u) {
-        if (cf.sa_dwords > 32u || cf.cb_buf >= P::kMaxCbufs) return Result::kDeclined;
+    if (cf.sa_dwords > 32u) return dec(11u, 0x00FF0004u);
+    if (cf.cb_vec4_count > 0u) {
+        if (cf.cb_buf >= P::kMaxCbufs) return dec(11u, 0x00FF0005u);
         const auto& cb = st.cb[1][cf.cb_buf];
-        if (!cb.cpu || cb.bytes < cf.sa_dwords * 4u) return Result::kDeclined;
+        if (!cb.cpu || cb.bytes < cf.cb_vec4_count * 16u) return dec(11u, 0x00FF0006u);
         sa_src = reinterpret_cast<const uint32_t*>(cb.cpu);
     }
 
-    // 4. Switch or flush pass if target changed or draw slots are full.
+    // 4. Switch or flush pass if target changed, draw slots are full, or a draw widens a scissored clear.
     if (pass_active_ && !same_surface(pass_color_, c)) {
         if (!flush(display, false)) return Result::kFailed;
+    }
+    if (pass_active_ && pass_clear_scissored_) {
+        const bool inside = draw_sc_en &&
+            draw_sc.x >= pass_scissor_.x && draw_sc.y >= pass_scissor_.y &&
+            draw_sc.x + draw_sc.w <= pass_scissor_.x + pass_scissor_.w &&
+            draw_sc.y + draw_sc.h <= pass_scissor_.y + pass_scissor_.h;
+        if (!inside) {
+            if (!execute_pass(false)) return Result::kFailed;
+        }
     }
     if (pass_active_ && ndraws_ >= kMaxFrameDraws) {
         if (zs_en) pass_writes_depth_ = true;
@@ -1502,7 +2038,12 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
     if (!pass_active_) {
         const bool same_res = resident_valid_ && same_surface(resident_color_, c);
         if (resident_valid_ && !same_res) {
-            (void)copy_target_to_host();
+            if (resident_presented_ || pending_present_) {
+                resident_valid_ = false;
+                resident_presented_ = false;
+            } else {
+                (void)copy_target_to_host();
+            }
             resident_depth_valid_ = false;
         }
         pass_active_           = true;
@@ -1518,9 +2059,10 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
         pass_writes_depth_     = (z_en && st.ds.depth_write) ||
                                  (s_en && (st.ds.front.writemask != 0u || st.ds.back.writemask != 0u));
         pass_scissor_en_       = draw_sc_en;
+        pass_clear_scissored_  = false;
         pass_scissor_          = draw_sc;
         reset_pass_buffers();
-    } else if (pass_scissor_en_) {
+    } else if (pass_scissor_en_ && !pass_clear_scissored_) {
         if (!draw_sc_en) {
             pass_scissor_en_ = false;
         } else {
@@ -1542,18 +2084,41 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
         return Result::kDeclined;
     };
     DrawTexUnit tex_units[kMaxFragTexUnits]{};
-    for (uint32_t t = 0; t < cf.ntex; ++t) {
-        const uint32_t unit = cf.tex_unit[t];
-        if (unit >= P::kMaxUnits) return decline_clean();
-        if (!upload_texture(display, st.tex[1][unit], tex_units[t])) {
-            return decline_clean();
+    DrawTexUnit dep_tex_units[kMaxDepTexUnits]{};
+    if (cf.ntex > 0u || cf.ndep_tex > 0u) {
+        const uint64_t t_tex0 = dev_->time_us();
+        for (uint32_t t = 0; t < cf.ntex; ++t) {
+            const uint32_t unit = cf.tex_unit[t];
+            if (unit >= P::kMaxUnits) {
+                prof_tex_us_ += dev_->time_us() - t_tex0;
+                return decline_clean();
+            }
+            if (!upload_texture(display, st.tex[1][unit], tex_units[t])) {
+                prof_tex_us_ += dev_->time_us() - t_tex0;
+                return decline_clean();
+            }
         }
+        for (uint32_t dt = 0; dt < cf.ndep_tex; ++dt) {
+            const uint32_t unit = cf.dep_tex_unit[dt];
+            if (unit >= P::kMaxUnits) {
+                prof_tex_us_ += dev_->time_us() - t_tex0;
+                return decline_clean();
+            }
+            if (!upload_texture(display, st.tex[1][unit], dep_tex_units[dt])) {
+                prof_tex_us_ += dev_->time_us() - t_tex0;
+                return decline_clean();
+            }
+        }
+        prof_tex_us_ += dev_->time_us() - t_tex0;
     }
 
     // 6. Process vertices & clip triangles into SGX vertex/index buffers.
     uint32_t vtx_off = 0u, idx_off = 0u, idx_count = 0u, vtx_floats = 11u;
     bool cpu_flat = false;
-    if (!append_clipped_geom(st, draw, cf, vtx_off, idx_off, idx_count, vtx_floats, cpu_flat)) {
+    const uint64_t t_geom0 = dev_->time_us();
+    const bool geom_ok = append_clipped_geom(st, draw, cf, vtx_off, idx_off, idx_count, vtx_floats, cpu_flat);
+    prof_geom_us_ += dev_->time_us() - t_geom0;
+    if (!geom_ok) {
         decline_mask_ |= 1u << 14;
         return decline_clean();
     }
@@ -1586,7 +2151,8 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
     if (frag_off == 0u) {
         frag_off = frame_upload_frag(dev_->usse_buf(), usse_cursor_, cf.code, cf.ninsns, frag_size);
         if (!frag_off && ndraws_ == 0u) {
-            // Pool full at pass boundary: reset persistent cache cleanly and retry.
+            // Pool full at pass boundary: wait for in-flight 3D, then reset persistent cache cleanly and retry.
+            if (!complete_pending_3d(false, 1u << 9)) return Result::kFailed;
             usse_cursor_ = kUsseFragPoolOff;
             frag_cache_count_ = 0u;
             frag_off = frame_upload_frag(dev_->usse_buf(), usse_cursor_, cf.code, cf.ninsns, frag_size);
@@ -1658,14 +2224,25 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
     dd.prim_type      = 0u; // TRIS
     build_isp_sets(dsa, rs, blend.mask, dd.isp_ff, dd.isp_bf);
     dd.raster_word    = build_raster_word(rs);
-    dd.blend_rmw      = blend_translucent(blend) || (blend.mask != 0xFu) || cf.has_kill;
-    dd.ntex           = cf.ntex;
+    dd.blend_rmw          = blend_translucent(blend) || (blend.mask != 0xFu) || cf.has_kill;
+    dd.color_unpacked_f32 = cf.color_unpacked_f32;
+    dd.ntex               = cf.ntex;
     for (uint32_t t = 0; t < cf.ntex; ++t) dd.tex[t] = tex_units[t];
     dd.frag_usse_off  = frag_off;
     dd.frag_usse_size = frag_size;
     dd.frag_ntemps    = cf.ntemps;
-    if (sa_src && cf.sa_dwords > 0u) {
-        for (uint32_t k = 0; k < cf.sa_dwords; ++k) sa_pool_[ndraws_][k] = sa_src[k];
+    if (cf.sa_dwords > 0u) {
+        for (uint32_t k = 0; k < cf.sa_dwords; ++k) sa_pool_[ndraws_][k] = 0u;
+        const uint32_t cb_dw = cf.cb_vec4_count * 4u;
+        if (sa_src && cb_dw > 0u) {
+            for (uint32_t k = 0; k < cb_dw; ++k) sa_pool_[ndraws_][k] = sa_src[k];
+        }
+        for (uint32_t dt = 0; dt < cf.ndep_tex; ++dt) {
+            const uint32_t sa_base = cf.dep_tex_sa[dt];
+            sa_pool_[ndraws_][sa_base + 0u] = dep_tex_units[dt].ctl;
+            sa_pool_[ndraws_][sa_base + 1u] = dep_tex_units[dt].fmt;
+            sa_pool_[ndraws_][sa_base + 2u] = dep_tex_units[dt].gpu_va;
+        }
         dd.sa_consts = sa_pool_[ndraws_];
         dd.sa_dwords = cf.sa_dwords;
     }
@@ -1688,12 +2265,13 @@ bool Pipe::flush(fb::FbDev* display, bool slice_end) {
             return true;
         }
     }
-    if (!pass_active_) return true;
+    if (!pass_active_) return slice_end ? true : complete_pending_3d(true, 1u << 3);
     if (ndraws_ == 0u && deferred_clear_) {
         deferred_clear_ = false;
         if (!slice_end) {
             // Host-side flush (e.g. before a SwPipe fallback draw or occlusion query):
             // clear host color + depth directly so SwPipe sees both!
+            if (!complete_pending_3d(true, 1u << 3)) return false;
             pass_active_ = false;
             if ((deferred_clear_op_.mask & abi::kPipeClearColor) != 0u) resident_valid_ = false;
             if ((deferred_clear_op_.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil)) != 0u) {
@@ -1703,24 +2281,42 @@ bool Pipe::flush(fb::FbDev* display, bool slice_end) {
         }
         return execute_pass();
     }
-    return execute_pass();
+    if (!execute_pass()) return false;
+    return slice_end ? true : complete_pending_3d(true, 1u << 3);
 }
 
 Result Pipe::present(fb::FbDev* display, uintptr_t start, uint32_t pitch, const P::Rect& r) {
     (void)pitch;
     if (!dev_ || !display || !scanout_at_surf0_ || !dev_->twod_ready()) return Result::kDeclined;
-    if (pass_active_ && pass_color_.mem.vram == start) {
-        if (!execute_pass(false)) return Result::kFailed;
+    if (pass_active_ && pass_color_.mem.vram == start &&
+        pass_color_.fmt == abi::PipeFmt::kB8G8R8A8Unorm) {
+        if (!execute_pass(false, true, true)) return Result::kFailed;
+        if (dev_->threed_pending()) {
+            pending_present_           = true;
+            pending_present_display_   = display;
+            pending_present_rect_      = r;
+            pending_present_stride_px_ = resident_stride_px_;
+            resident_presented_        = true;
+            ++hw_presents_;
+            return Result::kSubmitted;
+        }
+    } else if (pass_active_ && pass_color_.mem.vram == start) {
+        if (!execute_pass(false, true, false)) return Result::kFailed;
     }
+    if (!complete_pending_3d(false, 1u << 7)) return Result::kFailed;
     if (!resident_valid_ || resident_color_.mem.vram != start) return Result::kDeclined;
     if (resident_color_.fmt != abi::PipeFmt::kB8G8R8A8Unorm) return Result::kDeclined;
 
     const uint32_t src_off = kTargetBaseVa - kSurfaceBaseVa;
     const uint32_t src_stride = resident_stride_px_ * 4u;
+    const uint64_t t_pres0 = dev_->time_us();
     if (!dev_->twod_copy(0u, display->pitch, src_off, src_stride,
-                         r.x, r.y, r.x, r.y, r.w, r.h, 4u)) {
+                         r.x, r.y, r.x, r.y, r.w, r.h, 4u, false)) {
+        prof_present_us_ += dev_->time_us() - t_pres0;
         return Result::kDeclined;
     }
+    prof_present_us_ += dev_->time_us() - t_pres0;
+    resident_presented_ = true;
     ++hw_presents_;
     return Result::kSubmitted;
 }
@@ -1749,13 +2345,18 @@ void Pipe::discard(fb::FbDev* display, uintptr_t start, uint64_t bytes) {
                          overlaps_mem(pass_zs_.mem, start, bytes))) {
         (void)flush(display, false);
     }
-    if (resident_valid_ && overlaps_mem(resident_color_.mem, start, bytes)) {
-        resident_valid_ = false;
-        resident_cpu_inval_ = false;
-    }
-    if (resident_depth_valid_ && overlaps_mem(resident_zs_.mem, start, bytes)) {
-        resident_depth_valid_ = false;
-        resident_zs_cpu_inval_ = false;
+    const bool hit_col = resident_valid_ && overlaps_mem(resident_color_.mem, start, bytes);
+    const bool hit_zs  = resident_depth_valid_ && overlaps_mem(resident_zs_.mem, start, bytes);
+    if (hit_col || hit_zs) {
+        (void)complete_pending_3d(true, 1u << 4);
+        if (hit_col) {
+            resident_valid_ = false;
+            resident_cpu_inval_ = false;
+        }
+        if (hit_zs) {
+            resident_depth_valid_ = false;
+            resident_zs_cpu_inval_ = false;
+        }
     }
     if (deferred_clear_ && (overlaps_mem(deferred_clear_st_.color[0].mem, start, bytes) ||
                             overlaps_mem(deferred_clear_st_.zs.mem, start, bytes))) {

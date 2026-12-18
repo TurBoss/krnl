@@ -2559,7 +2559,8 @@ bool draw_pass(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const p
 }
 } // namespace
 
-bool prepare_geometry(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, GeomBatch& batch) {
+bool prepare_geometry(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, GeomBatch& batch,
+                      bool use_sw_shaders) {
     if (!draw.count || !draw.instances) return true;
     Ctx* c = sw_ctx();
     if (!c) return false;
@@ -2568,6 +2569,10 @@ bool prepare_geometry(uint8_t* vram, uint64_t vram_size, const pipe::State& st, 
     batch.verts.clear();
     batch.spans.clear();
     batch.stats = {};
+    if (use_sw_shaders) {
+        const bool ok = c->setup(vram, vram_size, st, draw) && !c->batch_failed && !batch.verts.failed() && !batch.spans.failed();
+        return ok;
+    }
     pipe::State s = st;
     s.vs = s.fs = s.gs = s.tcs = s.tes = nullptr; // compile from IR modules
     const bool ok = c->setup(vram, vram_size, s, draw) && !c->batch_failed && !batch.verts.failed() && !batch.spans.failed();

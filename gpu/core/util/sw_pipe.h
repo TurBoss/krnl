@@ -60,7 +60,8 @@ struct GeomBatch {
     Vec<Span> spans;
     pipe::PrimCount stats{};
 };
-bool prepare_geometry(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, GeomBatch& batch);
+bool prepare_geometry(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, GeomBatch& batch,
+                      bool use_sw_shaders = false);
 
 // samples: when set, the samples that pass the depth/stencil tests and are not discarded are added to it
 // A server can report progress during long raster passes, including a

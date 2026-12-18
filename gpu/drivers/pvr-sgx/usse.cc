@@ -128,6 +128,9 @@ inline uint32_t f32_bits(float v) {
 
 inline bool append_insn(CompiledFrag& f, const UsseInsn& in) {
     if (f.ninsns >= kMaxFragInsns) return false;
+    if (in.dst.bank == kUsseTemp && static_cast<uint32_t>(in.dst.num) + 1u > f.ntemps) {
+        f.ntemps = static_cast<uint32_t>(in.dst.num) + 1u;
+    }
     return usse_encode(in, f.code[f.ninsns++]);
 }
 
@@ -177,6 +180,48 @@ bool emit_packed_epilogue(CompiledFrag& out, UsseBank src_bank, uint8_t src_num,
     return true;
 }
 
+// Emit 8-bit packed GL_DECAL blend: dst.rgb = src1.rgb * (1 - src2.a) + src2.rgb * src2.a (1 instruction!).
+inline bool emit_packed_decal(CompiledFrag& out, UsseBank dbank, uint8_t dnum,
+                              UsseBank b1, uint8_t n1, UsseBank b2, uint8_t n2,
+                              uint8_t wmask, bool end) {
+    UsseInsn s{};
+    s.op = kUsseSopwm;
+    s.dst = reg(dbank, dnum);
+    s.src[1] = reg(b1, n1);
+    s.src[2] = reg(b2, n2);
+    s.sop_sel1 = kUsseSopSrc2Alpha;
+    s.sop_mod1 = 1u; // 1 - src2.a
+    s.sop_sel2 = kUsseSopSrc2Alpha;
+    s.sop_mod2 = 0u; // src2.a
+    s.sop_cop = kUsseSopAdd;
+    s.sop_aop = kUsseSopAdd;
+    s.sop_wmask = wmask;
+    s.skipinv = 1u;
+    s.end = end ? 1u : 0u;
+    return append_insn(out, s);
+}
+
+// Emit 8-bit packed channel-wise saturating add: dst = sat(s1 + s2) (via SOPWM: sel1=ONE, sel2=ONE).
+inline bool emit_packed_add_sat(CompiledFrag& out, UsseBank dbank, uint8_t dnum,
+                                UsseBank b1, uint8_t n1, UsseBank b2, uint8_t n2,
+                                uint8_t wmask, bool end) {
+    UsseInsn s{};
+    s.op = kUsseSopwm;
+    s.dst = reg(dbank, dnum);
+    s.src[1] = reg(b1, n1);
+    s.src[2] = reg(b2, n2);
+    s.sop_sel1 = kUsseSopZero;
+    s.sop_mod1 = 1u; // 1 - 0 = 1.0
+    s.sop_sel2 = kUsseSopZero;
+    s.sop_mod2 = 1u; // 1 - 0 = 1.0
+    s.sop_cop = kUsseSopAdd;
+    s.sop_aop = kUsseSopAdd;
+    s.sop_wmask = wmask;
+    s.skipinv = 1u;
+    s.end = end ? 1u : 0u;
+    return append_insn(out, s);
+}
+
 // Emit 8-bit packed channel-wise multiply: dst = s1 * s2 (via SOPWM: sel1=SRC2, sel2=ZERO).
 inline bool emit_packed_modulate(CompiledFrag& out, UsseBank dbank, uint8_t dnum,
                                  UsseBank b1, uint8_t n1, UsseBank b2, uint8_t n2, bool end) {
@@ -223,8 +268,9 @@ bool emit_pack_f32_to_u8(CompiledFrag& out, UsseBank dbank, uint8_t dnum,
     return true;
 }
 
-// Emit unpack of packed BGRA8888 primary attribute `pa[pa_num]` into 4 floats `r[fbase+0..3]` (R,G,B,A).
-bool emit_unpack_u8_to_f32(CompiledFrag& out, uint8_t fbase, uint8_t pa_num, bool src_rgba) {
+// Emit unpack of packed BGRA8888 register (`src_bank[src_num]`) into 4 floats `r[fbase+0..3]` (R,G,B,A).
+bool emit_unpack_u8_to_f32(CompiledFrag& out, uint8_t fbase, uint8_t src_num, bool src_rgba,
+                           UsseBank src_bank = kUssePa) {
     const uint8_t byte_for_ch[4] = {
         static_cast<uint8_t>(src_rgba ? 0u : 2u),
         1u,
@@ -235,7 +281,7 @@ bool emit_unpack_u8_to_f32(CompiledFrag& out, uint8_t fbase, uint8_t pa_num, boo
         UsseInsn up{};
         up.op = kUsseUnpckF32U8;
         up.dst = reg(kUsseTemp, static_cast<uint8_t>(fbase + c));
-        up.src[1] = reg(kUssePa, pa_num);
+        up.src[1] = reg(src_bank, src_num);
         up.src[1].comp = byte_for_ch[c];
         up.src[2] = up.src[1];
         up.bytemask = 0xFu;
@@ -478,6 +524,8 @@ bool build_frag_color(const BlendDesc& blend, uint32_t blend_const, bool dst_rgb
     out.uses_color = true;
     out.ntemps = (blend.enable || blend.mask != 0xFu) ? 4u : 0u;
     if (!emit_packed_epilogue(out, kUssePa, 0u, blend, blend_const, 0u)) return false;
+    out.ntemps = (out.ntemps + 3u) & ~3u;
+    if (out.ntemps < 4u) out.ntemps = 4u;
     return usse_program_has_end(out.code, out.ninsns);
 }
 
@@ -487,6 +535,8 @@ bool build_frag_tex_replace(const BlendDesc& blend, uint32_t blend_const, bool d
     out.ntex = 1u;
     out.ntemps = (blend.enable || blend.mask != 0xFu) ? 4u : 0u;
     if (!emit_packed_epilogue(out, kUssePa, 1u, blend, blend_const, 0u)) return false;
+    out.ntemps = (out.ntemps + 3u) & ~3u;
+    if (out.ntemps < 4u) out.ntemps = 4u;
     return usse_program_has_end(out.code, out.ninsns);
 }
 
@@ -499,10 +549,14 @@ bool build_frag_tex_modulate(const BlendDesc& blend, uint32_t blend_const, bool 
     out.ntemps = needs_blend ? 4u : 0u;
     if (!needs_blend) {
         if (!emit_packed_modulate(out, kUsseOut, 0u, kUssePa, 0u, kUssePa, 1u, true)) return false;
-        return usse_program_has_end(out.code, out.ninsns);
+        out.ntemps = (out.ntemps + 3u) & ~3u;
+    if (out.ntemps < 4u) out.ntemps = 4u;
+    return usse_program_has_end(out.code, out.ninsns);
     }
     if (!emit_packed_modulate(out, kUsseTemp, 0u, kUssePa, 0u, kUssePa, 1u, false)) return false;
     if (!emit_packed_epilogue(out, kUsseTemp, 0u, blend, blend_const, 1u)) return false;
+    out.ntemps = (out.ntemps + 3u) & ~3u;
+    if (out.ntemps < 4u) out.ntemps = 4u;
     return usse_program_has_end(out.code, out.ninsns);
 }
 
@@ -516,10 +570,14 @@ bool build_frag_dual_tex_modulate(const BlendDesc& blend, uint32_t blend_const, 
     if (!emit_packed_modulate(out, kUsseTemp, 0u, kUssePa, 1u, kUssePa, 2u, false)) return false;
     if (!needs_blend) {
         if (!emit_packed_modulate(out, kUsseOut, 0u, kUsseTemp, 0u, kUssePa, 0u, true)) return false;
-        return usse_program_has_end(out.code, out.ninsns);
+        out.ntemps = (out.ntemps + 3u) & ~3u;
+    if (out.ntemps < 4u) out.ntemps = 4u;
+    return usse_program_has_end(out.code, out.ninsns);
     }
     if (!emit_packed_modulate(out, kUsseTemp, 1u, kUsseTemp, 0u, kUssePa, 0u, false)) return false;
     if (!emit_packed_epilogue(out, kUsseTemp, 1u, blend, blend_const, 2u)) return false;
+    out.ntemps = (out.ntemps + 3u) & ~3u;
+    if (out.ntemps < 4u) out.ntemps = 4u;
     return usse_program_has_end(out.code, out.ninsns);
 }
 
@@ -547,6 +605,9 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
     uint32_t ntex = 0u;
     uint32_t tex_unit[kMaxFragTexUnits]{};
     uint32_t tex_in[kMaxFragTexUnits]{};
+    uint32_t ndep_tex = 0u;
+    uint32_t dep_tex_unit[kMaxDepTexUnits]{};
+    bool     tex_is_dep[kMaxFragInsns]{};
     int cb_buf = -1;
     uint32_t max_cb_idx = 0u;
     bool has_kill = false;
@@ -669,33 +730,58 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                 if (ins.target != S::TexTarget::k2D || S::has_tex_offset(ins)) {
                     return fail(7u, static_cast<uint32_t>(ins.target));
                 }
-                if (ins.src[0].abs || ins.src[0].neg || ins.src[0].rel != S::kNoRel) {
+                if (ins.src[0].rel != S::kNoRel) {
                     return fail(8u, static_cast<uint32_t>(ins.src[0].file));
                 }
-                if (S::swz_comp(ins.src[0].swizzle, 0) != 0 || S::swz_comp(ins.src[0].swizzle, 1) != 1) {
-                    return fail(9u, ins.src[0].swizzle);
-                }
                 int src_in = -1;
-                if (ins.src[0].file == S::File::kInput) {
-                    src_in = static_cast<int>(ins.src[0].index);
-                } else if (ins.src[0].file == S::File::kTemp && ins.src[0].index < 24u) {
-                    src_in = temp_from_in[ins.src[0].index];
-                }
-                if (src_in < 0) return fail(10u, static_cast<uint32_t>(ins.src[0].file));
-
-                bool found = false;
-                for (uint32_t t = 0; t < ntex; ++t) {
-                    if (tex_unit[t] == ins.unit) {
-                        if (tex_in[t] != static_cast<uint32_t>(src_in)) return fail(11u, ins.unit);
-                        found = true;
-                        break;
+                if (!ins.src[0].abs && !ins.src[0].neg &&
+                    S::swz_comp(ins.src[0].swizzle, 0) == 0 && S::swz_comp(ins.src[0].swizzle, 1) == 1) {
+                    if (ins.src[0].file == S::File::kInput) {
+                        src_in = static_cast<int>(ins.src[0].index);
+                    } else if (ins.src[0].file == S::File::kTemp && ins.src[0].index < 24u) {
+                        src_in = temp_from_in[ins.src[0].index];
                     }
                 }
-                if (!found) {
-                    if (ntex >= kMaxFragTexUnits) return fail(12u, ntex);
-                    tex_unit[ntex] = ins.unit;
-                    tex_in[ntex]   = static_cast<uint32_t>(src_in);
-                    ++ntex;
+                if (src_in >= 0) {
+                    for (uint32_t t = 0; t < ntex; ++t) {
+                        if (tex_unit[t] == ins.unit && tex_in[t] != static_cast<uint32_t>(src_in)) {
+                            src_in = -1;
+                            break;
+                        }
+                    }
+                }
+                if (src_in >= 0) {
+                    bool found = false;
+                    for (uint32_t t = 0; t < ntex; ++t) {
+                        if (tex_unit[t] == ins.unit) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        if (ntex >= kMaxFragTexUnits) return fail(12u, ntex);
+                        tex_unit[ntex] = ins.unit;
+                        tex_in[ntex]   = static_cast<uint32_t>(src_in);
+                        ++ntex;
+                    }
+                } else {
+                    // Dependent texture read (e.g. Quake 1 water warp `TEX tc1, tc0, texture[0], 2D`):
+                    // sample in USSE via SMP2D + WDF using a 3-dword SA texture descriptor {ctl, fmt, addr}.
+                    if (i >= kMaxFragInsns || !note_src(ins.src[0])) {
+                        return fail(10u, static_cast<uint32_t>(ins.src[0].file));
+                    }
+                    bool found = false;
+                    for (uint32_t dt = 0; dt < ndep_tex; ++dt) {
+                        if (dep_tex_unit[dt] == ins.unit) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        if (ndep_tex >= kMaxDepTexUnits) return fail(10u, 0x100u | ndep_tex);
+                        dep_tex_unit[ndep_tex++] = ins.unit;
+                    }
+                    tex_is_dep[i] = true;
                 }
                 break;
             }
@@ -749,6 +835,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
     }
 
     out.uses_color  = (color_in >= 0);
+    out.color_unpacked_f32 = (color_in >= 0 && ir.inputs[color_in].sem == S::Sem::kTexCoord);
     out.has_kill    = has_kill;
     out.color_input = (color_in >= 0) ? static_cast<uint32_t>(color_in) : 0u;
     out.ntex        = ntex;
@@ -756,27 +843,380 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
         out.tex_unit[t]  = tex_unit[t];
         out.tex_input[t] = tex_in[t];
     }
+    uint32_t sa_cur = 0u;
     if (cb_buf >= 0 && max_cb_idx > 0u) {
         out.cb_buf        = static_cast<uint16_t>(cb_buf);
         out.cb_vec4_count = max_cb_idx;
-        out.sa_dwords     = max_cb_idx * 4u;
+        sa_cur            = max_cb_idx * 4u;
+    }
+    out.ndep_tex = ndep_tex;
+    for (uint32_t dt = 0; dt < ndep_tex; ++dt) {
+        out.dep_tex_unit[dt] = dep_tex_unit[dt];
+        out.dep_tex_sa[dt]   = sa_cur;
+        sa_cur += 3u;
+    }
+    if (sa_cur > 16u) sa_cur = (sa_cur + 3u) & ~3u; // Ensure valid PDS DMA burst factorization
+    if (sa_cur > 32u) return fail(14u, sa_cur);
+    out.sa_dwords = sa_cur;
+
+    // 1b. Per-channel symbolic packed 8-bit SOPWM fast path for fixed-function 1/2/3-tex modulate,
+    //     lightmap 2x, and GL_DECAL (handles gl_glsl.cc's scalar `mask=0x1` alpha ops + cross-channel swizzles!).
+    //     Reduces Quake 1 world/lightmap/fullbright/model/HUD shaders from ~60 float insns & 44 temps -> 2-5 insns & 4 temps!
+    if (dst_rgba) out.fast_bail = 0x01000000u;
+    else if (has_kill) out.fast_bail = 0x02000000u;
+    else if (ndep_tex > 0u || out.color_unpacked_f32) out.fast_bail = 0x05000000u | ndep_tex;
+    else if (cb_buf >= 0) out.fast_bail = 0x03000000u | (max_cb_idx & 0xFFFFu);
+    else if (ntex == 0u || ntex > 3u) out.fast_bail = 0x04000000u | ntex;
+    else {
+        // Symbolic packed value: base expression + optional GL_DECAL layer (mix(base, tex[decal_slot], tex[decal_slot].a))
+        // plus intermediate tags for mix() lowering: (tex - base), (tex - base)*tex.a, (1 - tex.a), base*(1 - tex.a), tex*tex.a.
+        enum PackBase : uint8_t {
+            kPxNone = 0,
+            kPxColor, kPxTex0, kPxTex1, kPxTex2,
+            kPxTex0x2, kPxTex1x2, kPxColorx2,
+            kPxTex0Color, kPxTex1Color, kPxTex2Color,
+            kPxTex0Tex1, kPxTex0Tex1Color,
+            kPxTex0Colorx2, kPxTex1Colorx2, kPxTex0Tex1x2, kPxTex0Tex1Colorx2,
+            kPxConst0, kPxConst1, kPxConst2,
+            kPxDiffT1, kPxDiffT2,             // tex1 - base, tex2 - base (base in .aux)
+            kPxScaledDiffT1, kPxScaledDiffT2, // (tex - base) * tex.a (base in .aux)
+            kPxInvT1A, kPxInvT2A,             // 1.0 - tex.a
+            kPxBaseInvT1A, kPxBaseInvT2A,     // base * (1.0 - tex.a) (base in .aux)
+            kPxTex1MulA, kPxTex2MulA,         // tex * tex.a
+            kPxDecalT1, kPxDecalT2,           // mix(base, tex, tex.a) (base in .aux)
+        };
+        struct PackVal {
+            PackBase k = kPxNone;
+            PackBase aux = kPxNone; // base expression for diff/decal forms
+            bool operator==(const PackVal& o) const { return k == o.k && aux == o.aux; }
+            bool operator!=(const PackVal& o) const { return !(*this == o); }
+        };
+        auto imm_ch = [&](const S::Src& s, uint32_t c) -> PackVal {
+            if (s.file != S::File::kImm || s.neg || s.abs) return {};
+            const uint8_t sw = S::swz_comp(s.swizzle, c);
+            if (static_cast<size_t>(s.index) * 4u + sw >= ir.imm.size()) return {};
+            const uint32_t b = ir.imm[static_cast<size_t>(s.index) * 4u + sw];
+            if (b == 0x00000000u) return {kPxConst0, kPxNone};
+            if (b == 0x3F800000u) return {kPxConst1, kPxNone};
+            if (b == 0x40000000u) return {kPxConst2, kPxNone};
+            return {};
+        };
+        auto is_simple_base = [](PackBase k) -> bool {
+            return k >= kPxColor && k <= kPxTex0Tex1Colorx2;
+        };
+        auto mul_ch = [&](PackVal a, PackVal b) -> PackVal {
+            if (a.k == kPxConst1) return b;
+            if (b.k == kPxConst1) return a;
+            // (tex - base) * tex.a
+            if (a.k == kPxDiffT1 && b.k == kPxTex1) return {kPxScaledDiffT1, a.aux};
+            if (b.k == kPxDiffT1 && a.k == kPxTex1) return {kPxScaledDiffT1, b.aux};
+            if (a.k == kPxDiffT2 && b.k == kPxTex2) return {kPxScaledDiffT2, a.aux};
+            if (b.k == kPxDiffT2 && a.k == kPxTex2) return {kPxScaledDiffT2, b.aux};
+            // base * (1 - tex.a)
+            if (a.k == kPxInvT1A && is_simple_base(b.k)) return {kPxBaseInvT1A, b.k};
+            if (b.k == kPxInvT1A && is_simple_base(a.k)) return {kPxBaseInvT1A, a.k};
+            if (a.k == kPxInvT2A && is_simple_base(b.k)) return {kPxBaseInvT2A, b.k};
+            if (b.k == kPxInvT2A && is_simple_base(a.k)) return {kPxBaseInvT2A, a.k};
+            // tex * tex.a
+            if (a.k == kPxTex1 && b.k == kPxTex1) return {kPxTex1MulA, kPxNone};
+            if (a.k == kPxTex2 && b.k == kPxTex2) return {kPxTex2MulA, kPxNone};
+            if (a.aux != kPxNone || b.aux != kPxNone) return {};
+            auto is_pair = [](PackBase x, PackBase y, PackBase p, PackBase q) -> bool {
+                return (x == p && y == q) || (x == q && y == p);
+            };
+            const PackBase ak = a.k, bk = b.k;
+            if (is_pair(ak, bk, kPxColor, kPxTex0)) return {kPxTex0Color, kPxNone};
+            if (is_pair(ak, bk, kPxColor, kPxTex1)) return {kPxTex1Color, kPxNone};
+            if (is_pair(ak, bk, kPxColor, kPxTex2)) return {kPxTex2Color, kPxNone};
+            if (is_pair(ak, bk, kPxTex0, kPxTex1)) return {kPxTex0Tex1, kPxNone};
+            if (is_pair(ak, bk, kPxTex0Color, kPxTex1)) return {kPxTex0Tex1Color, kPxNone};
+            if (is_pair(ak, bk, kPxTex1Color, kPxTex0)) return {kPxTex0Tex1Color, kPxNone};
+            if (is_pair(ak, bk, kPxColor, kPxTex0Tex1)) return {kPxTex0Tex1Color, kPxNone};
+            if (is_pair(ak, bk, kPxTex0, kPxConst2)) return {kPxTex0x2, kPxNone};
+            if (is_pair(ak, bk, kPxTex1, kPxConst2)) return {kPxTex1x2, kPxNone};
+            if (is_pair(ak, bk, kPxColor, kPxConst2)) return {kPxColorx2, kPxNone};
+            if (is_pair(ak, bk, kPxTex0Color, kPxConst2)) return {kPxTex0Colorx2, kPxNone};
+            if (is_pair(ak, bk, kPxTex1Color, kPxConst2)) return {kPxTex1Colorx2, kPxNone};
+            if (is_pair(ak, bk, kPxTex0Tex1, kPxConst2)) return {kPxTex0Tex1x2, kPxNone};
+            if (is_pair(ak, bk, kPxTex0Tex1Color, kPxConst2)) return {kPxTex0Tex1Colorx2, kPxNone};
+            if (is_pair(ak, bk, kPxTex0x2, kPxColor)) return {kPxTex0Colorx2, kPxNone};
+            if (is_pair(ak, bk, kPxTex0x2, kPxTex1)) return {kPxTex0Tex1x2, kPxNone};
+            if (is_pair(ak, bk, kPxTex1x2, kPxColor)) return {kPxTex1Colorx2, kPxNone};
+            if (is_pair(ak, bk, kPxTex1x2, kPxTex0)) return {kPxTex0Tex1x2, kPxNone};
+            return {};
+        };
+        auto add_ch = [&](PackVal a, PackVal b) -> PackVal {
+            if (a.k == kPxConst0) return b;
+            if (b.k == kPxConst0) return a;
+            // base + (tex - base)*tex.a -> mix(base, tex, tex.a)
+            if (a.k == kPxScaledDiffT1 && b.k == a.aux) return {kPxDecalT1, a.aux};
+            if (b.k == kPxScaledDiffT1 && a.k == b.aux) return {kPxDecalT1, b.aux};
+            if (a.k == kPxScaledDiffT2 && b.k == a.aux) return {kPxDecalT2, a.aux};
+            if (b.k == kPxScaledDiffT2 && a.k == b.aux) return {kPxDecalT2, b.aux};
+            // base*(1 - tex.a) + tex*tex.a -> mix(base, tex, tex.a)
+            if (a.k == kPxBaseInvT1A && b.k == kPxTex1MulA) return {kPxDecalT1, a.aux};
+            if (b.k == kPxBaseInvT1A && a.k == kPxTex1MulA) return {kPxDecalT1, b.aux};
+            if (a.k == kPxBaseInvT2A && b.k == kPxTex2MulA) return {kPxDecalT2, a.aux};
+            if (b.k == kPxBaseInvT2A && a.k == kPxTex2MulA) return {kPxDecalT2, b.aux};
+            if (a == b && a.aux == kPxNone) {
+                if (a.k == kPxTex0) return {kPxTex0x2, kPxNone};
+                if (a.k == kPxColor) return {kPxColorx2, kPxNone};
+                if (a.k == kPxTex0Color) return {kPxTex0Colorx2, kPxNone};
+                if (a.k == kPxTex0Tex1) return {kPxTex0Tex1x2, kPxNone};
+                if (a.k == kPxTex0Tex1Color) return {kPxTex0Tex1Colorx2, kPxNone};
+            }
+            return {};
+        };
+        PackVal tv[24][4]{};
+        PackVal ov[4]{};
+        bool fast_ok = true;
+        auto eval_ch_raw = [&](const S::Src& s, uint32_t c) -> PackVal {
+            if (s.abs) return {};
+            if (s.file == S::File::kImm) return s.neg ? PackVal{} : imm_ch(s, c);
+            const uint8_t sw = S::swz_comp(s.swizzle, c);
+            if (s.file == S::File::kInput && static_cast<int>(s.index) == color_in) {
+                return (sw == c || c == 0u || sw == 3u) ? PackVal{kPxColor, kPxNone} : PackVal{};
+            }
+            if (s.file == S::File::kTemp && s.index < 24u) return tv[s.index][sw];
+            if (s.file == S::File::kOutput) return ov[sw];
+            return {};
+        };
+        auto eval_ch = [&](const S::Src& s, uint32_t c) -> PackVal {
+            return s.neg ? PackVal{} : eval_ch_raw(s, c);
+        };
+        auto set_ch = [&](const S::Dst& d, uint32_t c, PackVal v) -> bool {
+            if (v.k == kPxNone) return false;
+            if (d.file == S::File::kTemp && d.index < 24u) {
+                tv[d.index][c] = v;
+                return true;
+            }
+            if (d.file == S::File::kOutput) {
+                ov[c] = v;
+                return true;
+            }
+            return false;
+        };
+        for (size_t i = 0; i < ir.code.size() && fast_ok; ++i) {
+            const auto& ins = ir.code[i];
+            if (ins.op == S::Op::kNop || ins.op == S::Op::kRet) continue;
+            if (ins.op == S::Op::kMov && ins.src[0].file == S::File::kInput && is_tex_input(ins.src[0].index)) {
+                continue;
+            }
+            if (ins.op == S::Op::kTex || ins.op == S::Op::kTxp) {
+                uint32_t slot = 0u;
+                for (; slot < ntex; ++slot) {
+                    if (tex_unit[slot] == ins.unit) break;
+                }
+                const PackVal te = { (slot == 0u) ? kPxTex0 : (slot == 1u ? kPxTex1 : kPxTex2), kPxNone };
+                if (slot >= ntex) { fast_ok = false; break; }
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    if (((ins.dst.mask >> c) & 1u) && !set_ch(ins.dst, c, te)) { fast_ok = false; break; }
+                }
+                continue;
+            }
+            PackVal res[4]{};
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (!((ins.dst.mask >> c) & 1u)) continue;
+                if (ins.op == S::Op::kMov) {
+                    res[c] = eval_ch(ins.src[0], c);
+                } else if (ins.op == S::Op::kMul) {
+                    res[c] = mul_ch(eval_ch(ins.src[0], c), eval_ch(ins.src[1], c));
+                } else if (ins.op == S::Op::kAdd) {
+                    if (ins.src[0].neg != ins.src[1].neg) {
+                        const S::Src& ps = ins.src[0].neg ? ins.src[1] : ins.src[0];
+                        const S::Src& ns = ins.src[0].neg ? ins.src[0] : ins.src[1];
+                        const PackVal pv = eval_ch_raw(ps, c);
+                        const PackVal nv = eval_ch_raw(ns, c);
+                        if (pv.k == kPxConst1 && nv.k == kPxTex1) res[c] = {kPxInvT1A, kPxNone};
+                        else if (pv.k == kPxConst1 && nv.k == kPxTex2) res[c] = {kPxInvT2A, kPxNone};
+                        else if (pv.k == kPxTex1 && is_simple_base(nv.k)) res[c] = {kPxDiffT1, nv.k};
+                        else if (pv.k == kPxTex2 && is_simple_base(nv.k)) res[c] = {kPxDiffT2, nv.k};
+                    } else {
+                        res[c] = add_ch(eval_ch(ins.src[0], c), eval_ch(ins.src[1], c));
+                    }
+                } else if (ins.op == S::Op::kMad) {
+                    const PackVal m = mul_ch(eval_ch(ins.src[0], c), eval_ch(ins.src[1], c));
+                    res[c] = add_ch(m, eval_ch(ins.src[2], c));
+                } else if (ins.op == S::Op::kMin) {
+                    const PackVal a = eval_ch(ins.src[0], c), b = eval_ch(ins.src[1], c);
+                    res[c] = (b.k == kPxConst1) ? a : (a.k == kPxConst1 ? b : PackVal{});
+                } else if (ins.op == S::Op::kMax) {
+                    const PackVal a = eval_ch(ins.src[0], c), b = eval_ch(ins.src[1], c);
+                    res[c] = (b.k == kPxConst0) ? a : (a.k == kPxConst0 ? b : PackVal{});
+                } else {
+                    out.fast_bail = 0x05000000u | (static_cast<uint32_t>(ins.op) << 8) | ins.dst.mask;
+                    fast_ok = false;
+                    break;
+                }
+                if (res[c].k == kPxNone) {
+                    const PackVal sa = eval_ch(ins.src[0], c);
+                    const PackVal sb = eval_ch(ins.src[1], c);
+                    out.fast_bail = 0x06000000u | (static_cast<uint32_t>(ins.op) << 16) |
+                                    (static_cast<uint32_t>(sa.k & 0x1Fu) << 11) |
+                                    (static_cast<uint32_t>(sb.k & 0x1Fu) << 6) |
+                                    (c << 4) | ins.dst.mask;
+                    fast_ok = false;
+                    break;
+                }
+            }
+            if (!fast_ok) break;
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (((ins.dst.mask >> c) & 1u) && !set_ch(ins.dst, c, res[c])) { fast_ok = false; break; }
+            }
+        }
+
+        auto emit_mod_wm = [](CompiledFrag& f, UsseBank db, uint8_t dn, UsseBank b1, uint8_t n1,
+                              UsseBank b2, uint8_t n2, uint8_t wm) -> bool {
+            UsseInsn s{};
+            s.op = kUsseSopwm;
+            s.dst = reg(db, dn);
+            s.src[1] = reg(b1, n1);
+            s.src[2] = reg(b2, n2);
+            s.sop_sel1 = kUsseSopSrc2;
+            s.sop_sel2 = kUsseSopZero;
+            s.sop_cop = kUsseSopAdd;
+            s.sop_aop = kUsseSopAdd;
+            s.sop_wmask = wm;
+            s.skipinv = 1u;
+            return append_insn(f, s);
+        };
+        // SGX535 SOPWM write-mask nibble is bit-reversed: bit3=R(0x8), bit2=G(0x4), bit1=B(0x2), bit0=A(0x1).
+        constexpr uint8_t kSopWmRgb   = 0xEu;
+        constexpr uint8_t kSopWmAlpha = 0x1u;
+        auto emit_copy_a = [&](CompiledFrag& f, UsseBank b1, uint8_t n1) -> bool {
+            UsseInsn s{};
+            s.op = kUsseSopwm;
+            s.dst = reg(kUsseTemp, 0u);
+            s.src[1] = reg(b1, n1);
+            s.src[2] = reg(b1, n1);
+            s.sop_sel1 = kUsseSopZero;
+            s.sop_mod1 = 1u; // 1.0
+            s.sop_sel2 = kUsseSopZero;
+            s.sop_cop = kUsseSopAdd;
+            s.sop_aop = kUsseSopAdd;
+            s.sop_wmask = kSopWmAlpha;
+            s.skipinv = 1u;
+            return append_insn(f, s);
+        };
+        const PackVal out_rgb = (ov[0] == ov[1] && ov[1] == ov[2]) ? ov[0] : PackVal{};
+        const PackVal out_a   = ov[3];
+        const bool is_decal   = (out_rgb.k == kPxDecalT1 || out_rgb.k == kPxDecalT2);
+        const PackBase core_rgb = is_decal ? out_rgb.aux : out_rgb.k;
+        const bool core_supported = (core_rgb == kPxTex0 || core_rgb == kPxTex0x2 ||
+                                     (core_rgb >= kPxTex0Color && core_rgb <= kPxTex0Tex1Colorx2));
+        if (fast_ok && !core_supported) {
+            out.fast_bail = 0x07000000u | (static_cast<uint32_t>(ov[0].k) << 12) |
+                            (static_cast<uint32_t>(ov[1].k) << 8) | (static_cast<uint32_t>(ov[2].k) << 4) |
+                            static_cast<uint32_t>(ov[3].k);
+        }
+        if (fast_ok && core_supported && out_a.aux == kPxNone &&
+            (out_a.k == core_rgb || out_a.k == kPxColor || out_a.k == kPxTex0 || out_a.k == kPxTex1 ||
+             out_a.k == kPxTex2 || out_a.k == kPxTex0Color || out_a.k == kPxTex1Color ||
+             out_a.k == kPxTex2Color || out_a.k == kPxTex0Tex1 || out_a.k == kPxTex0Tex1Color)) {
+            CompiledFrag fast{};
+            fast.uses_color  = out.uses_color;
+            fast.color_input = out.color_input;
+            fast.ntex        = ntex;
+            for (uint32_t t = 0; t < ntex; ++t) {
+                fast.tex_unit[t]  = out.tex_unit[t];
+                fast.tex_input[t] = out.tex_input[t];
+            }
+            fast.ntemps = 4u;
+            bool ok = true;
+            if (core_rgb == kPxTex0) {
+                UsseInsn mv{};
+                mv.op = kUsseMov;
+                mv.dst = reg(kUsseTemp, 0u);
+                mv.src[1] = reg(kUssePa, 1u);
+                mv.mask = 1u;
+                mv.skipinv = 1u;
+                ok = append_insn(fast, mv);
+            } else if (core_rgb == kPxTex0x2) {
+                ok = emit_packed_add_sat(fast, kUsseTemp, 0u, kUssePa, 1u, kUssePa, 1u,
+                                         out_a.k == kPxTex0x2 ? 0xFu : kSopWmRgb, false);
+                if (ok && out_a.k != kPxTex0x2) ok = emit_copy_a(fast, kUssePa, 1u);
+            } else if (core_rgb == kPxTex0Color) {
+                ok = emit_mod_wm(fast, kUsseTemp, 0u, kUssePa, 1u, kUssePa, 0u, 0xFu);
+            } else if (core_rgb == kPxTex0Colorx2) {
+                ok = emit_mod_wm(fast, kUsseTemp, 0u, kUssePa, 1u, kUssePa, 0u, 0xFu) &&
+                     emit_packed_add_sat(fast, kUsseTemp, 0u, kUsseTemp, 0u, kUsseTemp, 0u,
+                                         out_a.k == kPxTex0Colorx2 ? 0xFu : kSopWmRgb, false);
+            } else if (core_rgb == kPxTex0Tex1) {
+                ok = emit_mod_wm(fast, kUsseTemp, 0u, kUssePa, 1u, kUssePa, 2u, 0xFu);
+            } else if (core_rgb == kPxTex0Tex1x2) {
+                ok = emit_mod_wm(fast, kUsseTemp, 0u, kUssePa, 1u, kUssePa, 2u, 0xFu) &&
+                     emit_packed_add_sat(fast, kUsseTemp, 0u, kUsseTemp, 0u, kUsseTemp, 0u,
+                                         out_a.k == kPxTex0Tex1x2 ? 0xFu : kSopWmRgb, false);
+            } else if (core_rgb == kPxTex0Tex1Color) {
+                ok = emit_mod_wm(fast, kUsseTemp, 0u, kUssePa, 1u, kUssePa, 2u, 0xFu) &&
+                     emit_mod_wm(fast, kUsseTemp, 0u, kUsseTemp, 0u, kUssePa, 0u, 0xFu);
+            } else if (core_rgb == kPxTex0Tex1Colorx2) {
+                ok = emit_mod_wm(fast, kUsseTemp, 0u, kUssePa, 1u, kUssePa, 2u, 0xFu) &&
+                     emit_mod_wm(fast, kUsseTemp, 0u, kUsseTemp, 0u, kUssePa, 0u, 0xFu) &&
+                     emit_packed_add_sat(fast, kUsseTemp, 0u, kUsseTemp, 0u, kUsseTemp, 0u,
+                                         out_a.k == kPxTex0Tex1Colorx2 ? 0xFu : kSopWmRgb, false);
+            }
+            if (ok && is_decal) {
+                const uint8_t dpa = (out_rgb.k == kPxDecalT1) ? 2u : 3u; // pa2 = tex1, pa3 = tex2
+                ok = emit_packed_decal(fast, kUsseTemp, 0u, kUsseTemp, 0u, kUssePa, dpa, kSopWmRgb, false);
+            }
+            if (ok) {
+                const PackBase base_rgb = (core_rgb == kPxTex0x2) ? kPxTex0 :
+                                          (core_rgb == kPxTex0Colorx2) ? kPxTex0Color :
+                                          (core_rgb == kPxTex0Tex1x2) ? kPxTex0Tex1 :
+                                          (core_rgb == kPxTex0Tex1Colorx2) ? kPxTex0Tex1Color : core_rgb;
+                if (out_a.k != core_rgb && out_a.k != base_rgb) {
+                    if (out_a.k == kPxColor) ok = emit_copy_a(fast, kUssePa, 0u);
+                    else if (out_a.k == kPxTex0) ok = emit_copy_a(fast, kUssePa, 1u);
+                    else if (out_a.k == kPxTex1) ok = emit_copy_a(fast, kUssePa, 2u);
+                    else if (out_a.k == kPxTex2) ok = emit_copy_a(fast, kUssePa, 3u);
+                    else if (out_a.k == kPxTex0Color) ok = emit_mod_wm(fast, kUsseTemp, 0u, kUssePa, 1u, kUssePa, 0u, kSopWmAlpha);
+                    else if (out_a.k == kPxTex1Color) ok = emit_mod_wm(fast, kUsseTemp, 0u, kUssePa, 2u, kUssePa, 0u, kSopWmAlpha);
+                    else if (out_a.k == kPxTex2Color) ok = emit_mod_wm(fast, kUsseTemp, 0u, kUssePa, 3u, kUssePa, 0u, kSopWmAlpha);
+                    else if (out_a.k == kPxTex0Tex1) ok = emit_mod_wm(fast, kUsseTemp, 0u, kUssePa, 1u, kUssePa, 2u, kSopWmAlpha);
+                    else ok = false;
+                }
+            }
+            if (ok && emit_packed_epilogue(fast, kUsseTemp, 0u, blend, blend_const, 1u) &&
+                usse_program_has_end(fast.code, fast.ninsns)) {
+                fast.ntemps = (fast.ntemps + 3u) & ~3u;
+                if (fast.ntemps < 4u) fast.ntemps = 4u;
+                out = fast;
+                return true;
+            }
+        }
     }
 
-    // 2. Register layout in temporary bank r[]:
-    //   r[0..3]                               : color output vec4 (o_col)
-    //   r[4..7]                               : unpacked color input (if uses_color)
-    //   r[8..8+4*ntex-1]                      : unpacked texel[0..ntex-1]
-    //   r[temp_base + 4*t .. +3]              : IR temp t (0..num_temps-1)
-    //   r[r_kill]                             : kill flag (0 = alive, !=0 = killed) if has_kill
-    //   r[r_scr + 0..13]                      : scratch registers (imm loads, intermediates, blend)
+    // 2. Compact register layout in temporary bank r[]:
+    //   Densely remap only actually referenced IR temps to keep ntemps minimal for SGX535 DMS concurrency!
+    uint8_t temp_slot[24]{};
+    bool    temp_used[24]{};
+    for (size_t i = 0; i < ir.code.size(); ++i) {
+        const auto& ins = ir.code[i];
+        if (ins.op == S::Op::kNop || ins.op == S::Op::kRet) continue;
+        if (ins.op == S::Op::kMov && ins.src[0].file == S::File::kInput && is_tex_input(ins.src[0].index)) {
+            continue;
+        }
+        if (ins.dst.file == S::File::kTemp && ins.dst.index < 24u) temp_used[ins.dst.index] = true;
+        for (uint32_t k = 0; k < 3u; ++k) {
+            if (ins.src[k].file == S::File::kTemp && ins.src[k].index < 24u) {
+                temp_used[ins.src[k].index] = true;
+            }
+        }
+    }
+    uint32_t used_temps = 0u;
+    for (uint32_t t = 0; t < ir.temps && t < 24u; ++t) {
+        if (temp_used[t]) temp_slot[t] = static_cast<uint8_t>(used_temps++);
+    }
+
     const uint8_t r_out   = 0u;
     const uint8_t r_cin   = 4u;
-    const uint8_t r_tex   = 8u;
+    const uint8_t r_tex   = static_cast<uint8_t>((out.uses_color && !out.color_unpacked_f32) ? 8u : 4u);
     const uint8_t r_temps = static_cast<uint8_t>(r_tex + ntex * 4u);
-    const uint8_t r_kill  = static_cast<uint8_t>(r_temps + ir.temps * 4u);
+    const uint8_t r_kill  = static_cast<uint8_t>(r_temps + used_temps * 4u);
     const uint8_t r_scr   = static_cast<uint8_t>(r_kill + (has_kill ? 1u : 0u));
-    if (static_cast<uint32_t>(r_scr) + 14u > 120u) return fail(16u, r_scr);
-    out.ntemps = static_cast<uint32_t>(r_scr) + 14u;
+    if (static_cast<uint32_t>(r_scr) + 12u > 120u) return fail(16u, r_scr);
+    out.ntemps = 4u; // Grown dynamically by append_insn() and emit_packed_epilogue()!
 
     auto emit_ir = [&](UsseInsn in) -> bool {
         if (in.op != kUsseLimm && in.op != kUsseSopwm && in.repeat == 0u && in.mask == 0u) {
@@ -786,13 +1226,15 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
         return append_insn(out, in);
     };
 
-    // 3. Prologue: unpack pa0 (packed vertex color) and pa[1+t] (pre-iterated texels) into f32 quads.
-    if (out.uses_color) {
+    // 3. Prologue: unpack pa0 (packed vertex color) and pa[tex_pa_base+t] (pre-iterated texels) into f32 quads.
+    //    When color_unpacked_f32 is true, pa[0..3] already hold raw F32 floats so pre-iterated texels start at pa[4].
+    if (out.uses_color && !out.color_unpacked_f32) {
         if (!emit_unpack_u8_to_f32(out, r_cin, 0u, false)) return fail(17u, 0u);
     }
+    const uint8_t tex_pa_base = out.color_unpacked_f32 ? 4u : 1u;
     for (uint32_t t = 0; t < ntex; ++t) {
         if (!emit_unpack_u8_to_f32(out, static_cast<uint8_t>(r_tex + t * 4u),
-                                   static_cast<uint8_t>(1u + t), false)) {
+                                   static_cast<uint8_t>(tex_pa_base + t), false)) {
             return fail(17u, 1u + t);
         }
     }
@@ -808,11 +1250,15 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
     auto load_src_comp = [&](const S::Src& s, uint32_t c, uint8_t scr_reg, UsseOperand& opnd) -> bool {
         const uint8_t sw = S::swz_comp(s.swizzle, c);
         if (s.file == S::File::kTemp) {
-            opnd = reg(kUsseTemp, static_cast<uint8_t>(r_temps + s.index * 4u + sw), s.neg ? 1u : 0u, s.abs ? 1u : 0u);
+            opnd = reg(kUsseTemp, static_cast<uint8_t>(r_temps + temp_slot[s.index] * 4u + sw), s.neg ? 1u : 0u, s.abs ? 1u : 0u);
             return true;
         }
         if (s.file == S::File::kInput) {
-            opnd = reg(kUsseTemp, static_cast<uint8_t>(r_cin + sw), s.neg ? 1u : 0u, s.abs ? 1u : 0u);
+            if (out.color_unpacked_f32) {
+                opnd = reg(kUssePa, sw, s.neg ? 1u : 0u, s.abs ? 1u : 0u);
+            } else {
+                opnd = reg(kUsseTemp, static_cast<uint8_t>(r_cin + sw), s.neg ? 1u : 0u, s.abs ? 1u : 0u);
+            }
             return true;
         }
         if (s.file == S::File::kOutput) {
@@ -851,7 +1297,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
 
     auto dst_reg_base = [&](const S::Dst& d, uint8_t& base) -> bool {
         if (d.file == S::File::kTemp) {
-            base = static_cast<uint8_t>(r_temps + d.index * 4u);
+            base = static_cast<uint8_t>(r_temps + temp_slot[d.index] * 4u);
             return true;
         }
         if (d.file == S::File::kOutput && d.index == 0u) {
@@ -1057,6 +1503,115 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
         if (!dst_reg_base(ins.dst, dbase)) return fail(19u, static_cast<uint32_t>(ins.dst.file));
 
         if (ins.op == S::Op::kTex || ins.op == S::Op::kTxp) {
+            if (i < kMaxFragInsns && tex_is_dep[i]) {
+                uint32_t dslot = 0u;
+                for (; dslot < ndep_tex; ++dslot) {
+                    if (dep_tex_unit[dslot] == ins.unit) break;
+                }
+                if (dslot >= ndep_tex) return fail(20u, 0x200u | ins.unit);
+
+                // Materialize (u, v) into consecutive F32 temp registers r[r_scr+4], r[r_scr+5].
+                for (uint32_t cc = 0u; cc < 2u; ++cc) {
+                    const uint8_t dst_c = static_cast<uint8_t>(r_scr + 4u + cc);
+                    UsseOperand opnd{};
+                    if (!load_src_comp(ins.src[0], cc, dst_c, opnd)) return fail(20u, 0x210u | cc);
+                    if (opnd.neg || opnd.abs) {
+                        if (opnd.bank != kUsseTemp && opnd.bank != kUssePa) {
+                            UsseInsn mv{};
+                            mv.op = kUsseMov;
+                            mv.dst = reg(kUsseTemp, dst_c);
+                            mv.src[1] = reg(static_cast<UsseBank>(opnd.bank), opnd.num);
+                            if (!emit_ir(mv)) return fail(20u, 0x220u | cc);
+                            opnd.bank = kUsseTemp;
+                            opnd.num = dst_c;
+                        }
+                        UsseInsn md{};
+                        md.op = kUsseMad;
+                        md.dst = reg(kUsseTemp, dst_c);
+                        md.src[0] = opnd;
+                        md.src[1] = reg(kUsseConst, kUsseCOne);
+                        md.src[2] = reg(kUsseConst, kUsseCZero);
+                        if (!emit_ir(md)) return fail(20u, 0x230u | cc);
+                    } else if (opnd.bank != kUsseTemp || opnd.num != dst_c) {
+                        UsseInsn mv{};
+                        mv.op = kUsseMov;
+                        mv.dst = reg(kUsseTemp, dst_c);
+                        mv.src[1] = opnd;
+                        if (!emit_ir(mv)) return fail(20u, 0x240u | cc);
+                    }
+                }
+                if (ins.op == S::Op::kTxp) {
+                    const uint8_t r_w = static_cast<uint8_t>(r_scr + 6u);
+                    UsseOperand wop{};
+                    if (!load_src_comp(ins.src[0], 3u, r_w, wop)) return fail(20u, 0x250u);
+                    if (wop.neg || wop.abs) {
+                        if (wop.bank != kUsseTemp && wop.bank != kUssePa) {
+                            UsseInsn mv{};
+                            mv.op = kUsseMov;
+                            mv.dst = reg(kUsseTemp, r_w);
+                            mv.src[1] = reg(static_cast<UsseBank>(wop.bank), wop.num);
+                            if (!emit_ir(mv)) return fail(20u, 0x251u);
+                            wop.bank = kUsseTemp;
+                            wop.num = r_w;
+                        }
+                        UsseInsn md{};
+                        md.op = kUsseMad;
+                        md.dst = reg(kUsseTemp, r_w);
+                        md.src[0] = wop;
+                        md.src[1] = reg(kUsseConst, kUsseCOne);
+                        md.src[2] = reg(kUsseConst, kUsseCZero);
+                        if (!emit_ir(md)) return fail(20u, 0x252u);
+                        wop = reg(kUsseTemp, r_w);
+                    }
+                    UsseInsn rc{};
+                    rc.op = kUsseRcp;
+                    rc.dst = reg(kUsseTemp, r_w);
+                    rc.src[1] = wop;
+                    if (!emit_ir(rc)) return fail(20u, 0x253u);
+                    for (uint32_t cc = 0u; cc < 2u; ++cc) {
+                        UsseInsn md{};
+                        md.op = kUsseMad;
+                        md.dst = reg(kUsseTemp, static_cast<uint8_t>(r_scr + 4u + cc));
+                        md.src[0] = reg(kUsseTemp, static_cast<uint8_t>(r_scr + 4u + cc));
+                        md.src[1] = reg(kUsseTemp, r_w);
+                        md.src[2] = reg(kUsseConst, kUsseCZero);
+                        if (!emit_ir(md)) return fail(20u, 0x254u | cc);
+                    }
+                }
+
+                // Issue hardware SMP2D (skipinv MUST be 0 so inactive 2x2 quad lanes don't stall WDF!).
+                const uint8_t r_raw = static_cast<uint8_t>(r_scr + 6u);
+                UsseInsn smp{};
+                smp.op      = kUsseSmp;
+                smp.smp_dim = 2u;
+                smp.smp_drc = 0u;
+                smp.mask    = 1u;
+                smp.skipinv = 0u;
+                smp.dst     = reg(kUsseTemp, r_raw);
+                smp.src[0]  = reg(kUsseTemp, static_cast<uint8_t>(r_scr + 4u));
+                smp.src[1]  = reg(kUsseSa, static_cast<uint8_t>(out.dep_tex_sa[dslot]));
+                if (!append_insn(out, smp)) return fail(20u, 0x260u);
+
+                UsseInsn wdf{};
+                wdf.op      = kUsseWdf;
+                wdf.smp_drc = 0u;
+                if (!append_insn(out, wdf)) return fail(20u, 0x261u);
+
+                if (!emit_unpack_u8_to_f32(out, r_scr, r_raw, false, kUsseTemp)) {
+                    return fail(20u, 0x262u);
+                }
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    if (!((ins.dst.mask >> c) & 1u)) continue;
+                    if (ins.dst.sat && !emit_sat_clamp(static_cast<uint8_t>(r_scr + c))) return fail(20u, 0x263u);
+                    UsseInsn mv{};
+                    mv.op = kUsseMov;
+                    mv.dst = reg(kUsseTemp, static_cast<uint8_t>(dbase + c));
+                    mv.src[1] = reg(kUsseTemp, static_cast<uint8_t>(r_scr + c));
+                    if (!emit_ir(mv)) return fail(21u, c);
+                }
+                continue;
+            }
+
             uint32_t slot = 0u;
             for (; slot < ntex; ++slot) {
                 if (tex_unit[slot] == ins.unit) break;
@@ -1565,6 +2120,8 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
         mc.end = 1u;
         if (!append_insn(out, mc)) return fail(31u, 7u);
     }
+    out.ntemps = (out.ntemps + 3u) & ~3u;
+    if (out.ntemps < 4u) out.ntemps = 4u;
     return usse_program_has_end(out.code, out.ninsns);
 }
 

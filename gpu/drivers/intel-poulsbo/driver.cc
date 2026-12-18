@@ -174,13 +174,16 @@ void psb_sgx_cache_flush(void*, const void* addr, size_t bytes) {
 // --- Display / KMS Hooks ---
 void psb_wait_idle(FbDev* self) {
     auto* d = reinterpret_cast<PoulsboDev*>(self);
+    (void)d->sgx_pipe.wait_idle();
     if (d->sgx.twod_ready()) {
         (void)d->sgx.twod_wait_idle();
     }
 }
 
 void psb_flush(FbDev* self) {
-    psb_wait_idle(self);
+    // hw_flush kicks queued hardware rings without waiting; SGX 2D/3D submit directly.
+    // Waiting here would defeat 1-frame async 3D/2D overlap on every ~HwFlushGuard()!
+    (void)self;
 }
 
 void psb_stop(FbDev* self) {
@@ -190,6 +193,7 @@ void psb_stop(FbDev* self) {
 
 bool psb_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     auto* d = reinterpret_cast<PoulsboDev*>(self);
+    (void)d->sgx_pipe.wait_idle();
     if (d->sgx.twod_ready()) {
         (void)d->sgx.twod_wait_idle();
     }
@@ -440,6 +444,54 @@ void psb_hw_status(FbDev* self, gpu::Vec<char>& out) {
             append_hex32(out, d->sgx_pipe.decline_mask());
             append_str(out, "/");
             append_hex32(out, d->sgx_pipe.decline_detail());
+        }
+        if (d->sgx_pipe.prof_frames()) {
+            append_str(out, " prof=");
+            append_u32(out, d->sgx_pipe.prof_geom_avg_us());
+            append_str(out, "(");
+            append_u32(out, d->sgx_pipe.prof_vs_avg_us());
+            append_str(out, ")/");
+            append_u32(out, d->sgx_pipe.prof_tex_avg_us());
+            append_str(out, "/");
+            append_u32(out, d->sgx_pipe.prof_submit_avg_us());
+            append_str(out, "/");
+            append_u32(out, d->sgx_pipe.prof_present_avg_us());
+            append_str(out, "/");
+            append_u32(out, d->sgx_pipe.prof_zup_avg_us());
+            append_str(out, " sgx=");
+            append_u32(out, d->sgx.prof_ta_avg_us());
+            append_str(out, "/");
+            append_u32(out, d->sgx.prof_ras_avg_us());
+            append_str(out, "/");
+            append_u32(out, d->sgx.prof_max_ntemps());
+            append_str(out, " wait3d=");
+            append_u32(out, d->sgx_pipe.prof_wait3d_avg_us());
+            append_str(out, "/");
+            append_hex32(out, d->sgx_pipe.prof_wait3d_who());
+            append_str(out, " fs=");
+            append_u32(out, d->sgx.prof_fast_draws());
+            append_str(out, "/");
+            append_u32(out, d->sgx.prof_slow_draws());
+            append_str(out, "/");
+            append_u32(out, d->sgx.prof_rmw_draws());
+            append_str(out, " zls=");
+            append_u32(out, d->sgx.prof_load_col());
+            append_str(out, "/");
+            append_u32(out, d->sgx.prof_load_z());
+            append_str(out, "/");
+            append_u32(out, d->sgx.prof_store_z());
+            append_str(out, " rb=");
+            append_u32(out, d->sgx.prof_rb_w());
+            append_str(out, "x");
+            append_u32(out, d->sgx.prof_rb_h());
+            append_str(out, " fvs=");
+            append_u32(out, d->sgx_pipe.prof_fvs_hits());
+            append_str(out, "/");
+            append_u32(out, d->sgx_pipe.prof_fvs_misses());
+            if (d->sgx_pipe.prof_slow_bail()) {
+                append_str(out, " bail=");
+                append_hex32(out, d->sgx_pipe.prof_slow_bail());
+            }
         }
     }
 }

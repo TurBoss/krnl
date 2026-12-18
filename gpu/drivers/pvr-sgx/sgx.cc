@@ -231,6 +231,7 @@ bool Device::init_3d() {
 
 void Device::stop() {
     if (ready_) {
+        (void)threed_wait_idle();
         (void)twod_wait_idle();
         env_.wrb(kRegEventHostEnable, 0u);
         env_.wrb(kRegEventHostEnable2, 0u);
@@ -242,6 +243,7 @@ void Device::stop() {
     twod_ready_ = false;
     threed_ready_ = false;
     twod_pending_ = false;
+    threed_pending_ = false;
     dpm_loaded_ = false;
 
     free_dma_buf(depth_buf_);
@@ -315,11 +317,12 @@ bool Device::oom_cycle(const FrameStreams& streams, uint32_t& fire_flags) {
     return true;
 }
 
-bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint32_t ndraws) {
+bool Device::submit_3d_async(const FrameConfig& cfg, const FrameDrawDesc* draws, uint32_t ndraws) {
     if (!ready_ || !param_buf_.valid() || !scene_buf_.valid() || !target_buf_.valid()) {
         last_3d_err_ = 1u;
         return false;
     }
+    if (!threed_wait_idle()) return false;
 
     // 1. Update scene cookie when render target dimensions change.
     if (scene_w_ != cfg.width || scene_h_ != cfg.height) {
@@ -410,7 +413,21 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
         dpm_loaded_ = true;
     }
 
+    // Track fragment temp count, RMW draws, ZLS/loadback counts, and RENDBOX size for telemetry.
+    if (!cfg.clear_color_en) ++prof_load_col_;
+    if (cfg.load_depth) ++prof_load_z_;
+    if (cfg.store_depth) ++prof_store_z_;
+    prof_rb_w_ = (cfg.scissor_en && cfg.sc_w > 0u) ? cfg.sc_w : cfg.width;
+    prof_rb_h_ = (cfg.scissor_en && cfg.sc_h > 0u) ? cfg.sc_h : cfg.height;
+    for (uint32_t i = 0; i < ndraws; ++i) {
+        if (draws[i].frag_ntemps > prof_max_ntemps_) prof_max_ntemps_ = draws[i].frag_ntemps;
+        if (draws[i].frag_ntemps <= 8u) ++prof_fast_draws_;
+        else ++prof_slow_draws_;
+        if (draws[i].blend_rmw) ++prof_rmw_draws_;
+    }
+
     // 7. Fire TA pass and handle DPM out-of-memory partial-render cycles if needed.
+    const uint64_t t_ta0 = env_.time_us();
     scene_env_.k = env_;
     uint32_t fire_flags = kFireFlagRasterDealloc;
     uint32_t rca = 0u;
@@ -442,16 +459,27 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
         }
         ++threed_ooms_;
     }
+    prof_ta_us_ += env_.time_us() - t_ta0;
 
     // 8. Wait for any in-flight 2D present blit reading target_buf_ before 3D overwrites it,
-    //    then fire 3D raster pass and wait for END_RENDER + DPM_3D_MEM_FREE.
+    //    then fire 3D raster pass asynchronously (caller completes via threed_wait_idle()).
     if (!twod_wait_idle()) {
         last_3d_err_ = 2u;
         return false;
     }
+    threed_ras_t0_    = env_.time_us();
+    threed_inval_cpu_ = cfg.inval_target_cpu;
+    threed_rt_bytes_  = cfg.stride_px * cfg.height * 4u;
     fire_raster(scene_env_, 0u, streams.raster, kRasterStreamDwords,
                 scene_cookie_, kSceneBaseVa, streams.oom, kOomStreamDwords,
                 fire_flags, rca);
+    threed_pending_ = true;
+    return true;
+}
+
+bool Device::threed_wait_idle() {
+    if (!threed_pending_) return true;
+    threed_pending_ = false;
 
     if (!wait_event(env_, kEvEndRender, kFireTimeoutUs)) {
         check_and_clear_faults();
@@ -460,16 +488,21 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
         return false;
     }
     (void)wait_event(env_, kEvDpm3dMemFree, kFireTimeoutUs);
+    prof_ras_us_ += env_.time_us() - threed_ras_t0_;
 
-    // 9. Invalidate CPU cache on rendered surface(s) only when CPU readback will read target_buf_.
-    if (cfg.inval_target_cpu) {
-        const uint32_t rt_bytes = cfg.stride_px * cfg.height * 4u;
-        inval_cache(target_buf_.ptr(), rt_bytes);
+    // Invalidate CPU cache on rendered surface(s) only when CPU readback will read target_buf_.
+    if (threed_inval_cpu_) {
+        inval_cache(target_buf_.ptr(), threed_rt_bytes_);
     }
 
     check_and_clear_faults();
     ++threed_frames_;
     return true;
+}
+
+bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint32_t ndraws) {
+    if (!submit_3d_async(cfg, draws, ndraws)) return false;
+    return threed_wait_idle();
 }
 
 void Device::recover_3d() {
@@ -482,6 +515,7 @@ void Device::recover_3d() {
     scene_w_ = 0u;
     scene_h_ = 0u;
     twod_pending_ = false;
+    threed_pending_ = false;
 }
 
 bool Device::threed_self_test() {
@@ -726,7 +760,7 @@ bool Device::twod_fill(uint32_t dst_off, uint32_t stride_bytes,
 bool Device::twod_copy(uint32_t dst_off, uint32_t dst_stride,
                        uint32_t src_off, uint32_t src_stride,
                        uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
-                       uint32_t w, uint32_t h, uint32_t bpp_bytes) {
+                       uint32_t w, uint32_t h, uint32_t bpp_bytes, bool wait) {
     if (!twod_ready_ || w == 0u || h == 0u) return false;
     const uint32_t fmt = twod_format_for_bpp(bpp_bytes);
     if (fmt == 0u) return false;
@@ -765,7 +799,7 @@ bool Device::twod_copy(uint32_t dst_off, uint32_t dst_stride,
     cmd[8] = twod_xy(w, h);
 
     if (!twod_submit_with_fence(cmd, 9u)) return false;
-    return twod_wait_idle();
+    return wait ? twod_wait_idle() : true;
 }
 
 } // namespace pvr::sgx
