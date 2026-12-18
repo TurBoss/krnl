@@ -498,18 +498,19 @@ void sky2_stop(NicDev* self, abi::IoRing& ring) {
 
 void sky2_init_phy(Sky2Dev* d, abi::IoRing& ring) {
     const uintptr_t b = d->mmio;
-    // Release GMAC first so GMAC SMI (MDIO) is out of reset when configuring the PHY
+    // Match Linux sky2_mac_init(): release GPHY from reset FIRST so the GPHY clock
+    // feeds the GMAC, then release GMAC and GMAC Link Control from reset.
+    w8(b, kRegGphyCtrl, kGpcRstSet);
+    usr::sleep_ms(ring, 2);
+    w8(b, kRegGphyCtrl, kGpcRstClr);
+    usr::sleep_ms(ring, 10);
+
     w8(b, kRegGmacCtrl, kGmcRstSet);
     w8(b, kRegGmacCtrl, kGmcRstClr);
     w8(b, kRegGmacCtrl, kGmcLoopbOff | kGmcPauseOn);
     w16(b, kRegGmacLinkCtrl, kGmlcRstSet);
     w16(b, kRegGmacLinkCtrl, kGmlcRstClr);
-
-    // Release GPHY from reset (GPHY_CTRL is 8-bit on Yukon-2!) and give the PHY time to wake
-    w8(b, kRegGphyCtrl, kGpcRstSet);
-    usr::sleep_ms(ring, 2);
-    w8(b, kRegGphyCtrl, kGpcRstClr);
-    usr::sleep_ms(ring, 10);
+    (void)r8(b, kRegGmacCtrl);
 
     // Yukon-2 EC_U / UL_2 (0xB4 / 0xBA) and Optima rev 0 (0xBC) PHY AFE workarounds
     if (d->chip_id == kChipYukonEcU || d->chip_id == kChipYukonUl2) {
@@ -616,6 +617,7 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // Power on VCC, disable core clock division, ungate clocks, wake PHY out of POWD & COMA
     w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOn);
+    (void)r8(mmio, kRegB2TstCtrl1);
     w8(mmio, kRegB0PowerCtrl, kPcVauxEna | kPcVauxOff | kPcVccEna | kPcVccOn);
     w32(mmio, kRegB2Y2ClkCtrl, kY2ClkDivDis);
     w8(mmio, kRegB2Y2ClkGate, 0);
@@ -728,14 +730,15 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const bool phy_ok = gm_phy_read(mmio, kPhyId1, &phy_id);
     (void)gm_phy_read(mmio, kPhyBmsr, &bmsr);
     (void)gm_phy_read(mmio, kPhyBmsr, &bmsr);
-    usr::KlogLine(ring).s("sky2: Yukon-2 chip=0x").x(d->chip_id, 2).s(" rev=").u(d->chip_rev)
-                       .s(" ctst=0x").x(r16(mmio, kRegB0Ctst), 4)
-                       .s(" dev1=0x").x(pci_cfg_read32(ring, bdf, static_cast<uint32_t>(kPciDevReg1)), 8)
-                       .s(" smi=0x").x(gm_r16(mmio, kGmSmiCtrl), 4)
-                       .s(" phy=").u(phy_ok ? 1u : 0u).s(":0x").x(phy_id, 4)
-                       .s(" bmsr=0x").x(bmsr, 4)
-                       .s(" gpstat=0x").x(gm_r16(mmio, kGmGpStat), 4)
-                       .s(" link=").u(sky2_link_up(&d->base) ? 1u : 0u);
+    usr::KlogLine(ring).s("sky2: chip=0x").x(d->chip_id, 2).s(" r").u(d->chip_rev)
+                       .s(" ct=").x(r16(mmio, kRegB0Ctst), 4)
+                       .s(" d1=").x(pci_cfg_read32(ring, bdf, static_cast<uint32_t>(kPciDevReg1)), 8)
+                       .s(" c0=").x(r32(mmio, 0x1C00u), 8)
+                       .s(" gp=").x(r8(mmio, kRegGphyCtrl), 2).s("/").x(r8(mmio, kRegGmacCtrl), 2)
+                       .s(" ck=").x(r8(mmio, kRegB2Y2ClkGate), 2).s("/").x(r8(mmio, kRegB0PowerCtrl), 2)
+                       .s(" phy=").u(phy_ok ? 1u : 0u).s(":").x(phy_id, 4).s("/").x(bmsr, 4)
+                       .s(" gs=").x(gm_r16(mmio, kGmGpStat), 4)
+                       .s(" lnk=").u(sky2_link_up(&d->base) ? 1u : 0u);
     return probe.done();
 }
 
