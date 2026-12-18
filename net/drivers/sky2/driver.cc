@@ -257,6 +257,7 @@ struct Sky2Dev {
     uint16_t st_idx  = 0;
 
     // Decoded RX ready queue (drained from status ring)
+    uint16_t rx_buf_of[kRxRing]{};
     uint16_t ready_slot[kRxRing]{};
     uint16_t ready_len[kRxRing]{};
     uint16_t ready_head = 0;
@@ -349,9 +350,10 @@ void init_ram_buffer(uintptr_t b, uintptr_t q, uint32_t start, uint32_t end, boo
     (void)r8(b, rb_addr(q, kRbCtrl));
 }
 
-void sky2_submit_rx(Sky2Dev* d, uint16_t slot) {
-    const uint64_t pa = d->rx_bufs_pa + static_cast<uint64_t>(slot) * kBufStride;
-    volatile Sky2Le& le = d->rx_ring[slot];
+void sky2_submit_rx(Sky2Dev* d, uint16_t ring_idx, uint16_t buf_idx) {
+    const uint64_t pa = d->rx_bufs_pa + static_cast<uint64_t>(buf_idx) * kBufStride;
+    d->rx_buf_of[ring_idx] = buf_idx;
+    volatile Sky2Le& le = d->rx_ring[ring_idx];
     le.addr   = abi::cpu_to_le32(static_cast<uint32_t>(pa));
     le.length = abi::cpu_to_le16(static_cast<uint16_t>(kRxBufLen));
     le.ctrl   = 0;
@@ -375,18 +377,19 @@ void sky2_poll_status(Sky2Dev* d) {
 
         const uint8_t kind = op & static_cast<uint8_t>(~kLeHwOwner);
         if (kind == kLeOpRxStat) {
-            const uint16_t slot = d->rx_cons;
+            const uint16_t ring_idx = d->rx_cons;
+            const uint16_t buf_idx = d->rx_buf_of[ring_idx];
             d->rx_cons = static_cast<uint16_t>((d->rx_cons + 1u) & (kRxRing - 1u));
             const bool ok = (status & kGmrFsRxOk) != 0 && length >= 14u && length <= kRxBufLen;
             const uint16_t next_tail = static_cast<uint16_t>((d->ready_tail + 1u) & (kRxRing - 1u));
             if (ok && next_tail != d->ready_head) {
-                d->ready_slot[d->ready_tail] = slot;
+                d->ready_slot[d->ready_tail] = buf_idx;
                 d->ready_len[d->ready_tail]  = length;
                 d->ready_tail = next_tail;
             } else {
                 if (!ok || next_tail == d->ready_head) ++d->base.rx_overflows;
-                // Immediately recycle bad/overflowed RX slot
-                sky2_submit_rx(d, slot);
+                // Immediately recycle bad/overflowed RX slot into rx_prod
+                sky2_submit_rx(d, d->rx_prod, buf_idx);
                 d->rx_prod = static_cast<uint16_t>((d->rx_prod + 1u) & (kRxRing - 1u));
                 nic_mb();
                 w16(d->mmio, pref_addr(kQueueR1, kPrefPutIdx), d->rx_prod);
@@ -460,8 +463,8 @@ bool sky2_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* len
 
 void sky2_rx_repost(NicDev* self, uint32_t token) {
     auto* d = reinterpret_cast<Sky2Dev*>(self);
-    const uint16_t slot = static_cast<uint16_t>(token & (kRxRing - 1u));
-    sky2_submit_rx(d, slot);
+    const uint16_t buf_idx = static_cast<uint16_t>(token & (kRxRing - 1u));
+    sky2_submit_rx(d, d->rx_prod, buf_idx);
     d->rx_prod = static_cast<uint16_t>((d->rx_prod + 1u) & (kRxRing - 1u));
     nic_mb();
     w16(d->mmio, pref_addr(kQueueR1, kPrefPutIdx), d->rx_prod);
@@ -570,11 +573,11 @@ void sky2_init_mac(Sky2Dev* d) {
     gm_w16(b, kGmMcAddrH3, 0xFFFFu);
     gm_w16(b, kGmMcAddrH4, 0xFFFFu);
 
-    // GMAC TX/RX/Serial mode: unicast + multicast filter, standard IPG & collision threshold
+    // GMAC TX/RX/Serial mode: unicast + multicast filter, standard IPG (0x1E) & collision threshold
     gm_w16(b, kGmRxCtrl, kGmRxcrUcfEna | kGmRxcrMcfEna);
     gm_w16(b, kGmTxCtrl, static_cast<uint16_t>(4u << 10)); // collision threshold = 4
     gm_w16(b, kGmTxParam, static_cast<uint16_t>((0x10u << 10) | (0x0Cu << 4) | 0x05u));
-    gm_w16(b, kGmSerialMode, static_cast<uint16_t>((0x1Eu << 10) | (1u << 12) | 0x02u));
+    gm_w16(b, kGmSerialMode, static_cast<uint16_t>((0x04u << 11) | (1u << 10) | 0x1Eu));
 
     // Configure RX & TX GMAC FIFOs
     w32(b, kRegRxGmfCtrlT, kGmfRstSet);
@@ -702,7 +705,7 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // Populate RX ring (leave 1 slot gap so PUT != GET)
     for (uint16_t i = 0; i < kRxRing - 1u; ++i) {
-        sky2_submit_rx(d, i);
+        sky2_submit_rx(d, i, i);
     }
     d->rx_prod = kRxRing - 1u;
     nic_mb();
