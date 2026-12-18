@@ -34,7 +34,7 @@ enum class OpKind { kLoad, kStore, kFill };
 // for clears. Slots 0 and 1 are the linear and tiled surfaces, 2 and 3
 // the per-axis contributions to DepthLayout::offset. They include the
 // 64 KiB tile numbers, which add, and intra-tile bits, which XOR.
-inline bool build(gpu::shader::Module& m, OpKind kind, bool packed, bool wide = false) {
+inline bool build(gpu::shader::Module& m, OpKind kind, bool packed, bool wide = false, bool z16 = false) {
     using namespace gpu::shader;
     const bool fill = kind == OpKind::kFill, store = kind == OpKind::kStore;
     m.stage = Stage::kCompute;
@@ -53,17 +53,73 @@ inline bool build(gpu::shader::Module& m, OpKind kind, bool packed, bool wide = 
     const auto imm = [&](uint32_t n) { return msrc(m.imm_u(n, 0, 0, 0)); };
     const auto reg = [](uint32_t r) { return rdst(r, 1); };
     const auto col = m.temp(), linear = m.temp(), value = m.temp(), tmp = m.temp();
+    Dst dst{};
+    dst.mask = 1;
+    if (z16 && store) {
+        // One thread packs two adjacent horizontal pixels into one aligned 32-bit store.
+        const auto x0 = m.temp(), x1 = m.temp(), row = m.temp(), tiled = m.temp(), v1 = m.temp();
+        m.emit(Op::kShl, reg(x0), x, imm(1));
+        m.emit(Op::kULt, reg(col), rsrc(x0), param(0));
+        m.emit(Op::kULt, reg(tmp), y, param(2));
+        m.emit(Op::kAnd, reg(col), rsrc(col), rsrc(tmp));
+        m.emit(Op::kIf, {}, rsrc(col));
+        m.emit(Op::kIMul, reg(linear), y, param(1));
+        m.emit(Op::kShl, reg(tmp), x, imm(2));
+        m.emit(Op::kIAdd, reg(linear), rsrc(linear), rsrc(tmp));
+        m.emit(Op::kShl, reg(row), y, imm(2));
+        m.emit(Op::kLdG, reg(row), rsrc(row)).unit = 3;
+        auto load_z16 = [&](uint32_t px, uint32_t out_reg) {
+            m.emit(Op::kShl, reg(col), rsrc(px), imm(2));
+            m.emit(Op::kLdG, reg(col), rsrc(col)).unit = 2;
+            m.emit(Op::kXor, reg(tmp), rsrc(col), rsrc(row));
+            m.emit(Op::kAnd, reg(tmp), rsrc(tmp), imm(65535));
+            m.emit(Op::kAnd, reg(col), rsrc(col), imm(~65535u));
+            m.emit(Op::kAnd, reg(tiled), rsrc(row), imm(~65535u));
+            m.emit(Op::kIAdd, reg(tiled), rsrc(col), rsrc(tiled));
+            m.emit(Op::kOr, reg(tiled), rsrc(tiled), rsrc(tmp));
+            m.emit(Op::kLdG, reg(out_reg), rsrc(tiled)).unit = 1;
+            m.emit(Op::kMax, reg(out_reg), rsrc(out_reg), imm(0));
+            m.emit(Op::kMin, reg(out_reg), rsrc(out_reg), imm(0x3f800000));
+            const auto half = imm(0x3f000000);
+            m.emit(Op::kMul, reg(tmp), rsrc(out_reg), imm(0x47800000)); // 2^16 * z (exact)
+            m.emit(Op::kF2U, reg(col), rsrc(tmp));
+            m.emit(Op::kFract, reg(tmp), rsrc(tmp));
+            m.emit(Op::kAdd, reg(tiled), rsrc(tmp), neg(half)); // f - 0.5
+            m.emit(Op::kSge, reg(tiled), rsrc(tiled), rsrc(out_reg)); // -1 if f - 0.5 >= z (+1)
+            m.emit(Op::kISub, reg(col), rsrc(col), rsrc(tiled));
+            m.emit(Op::kAdd, reg(tiled), rsrc(out_reg), neg(half)); // z - 0.5
+            m.emit(Op::kSgt, reg(tiled), rsrc(tiled), rsrc(tmp)); // -1 if z - 0.5 > f (-1)
+            m.emit(Op::kIAdd, reg(out_reg), rsrc(col), rsrc(tiled));
+        };
+        load_z16(x0, value);
+        m.emit(Op::kIAdd, reg(x1), rsrc(x0), imm(1));
+        m.emit(Op::kULt, reg(col), rsrc(x1), param(0));
+        m.emit(Op::kIf, {}, rsrc(col));
+        load_z16(x1, v1);
+        m.emit(Op::kShl, reg(v1), rsrc(v1), imm(16));
+        m.emit(Op::kElse);
+        m.emit(Op::kLdG, reg(v1), rsrc(linear));
+        m.emit(Op::kAnd, reg(v1), rsrc(v1), imm(0xffff0000));
+        m.emit(Op::kEndIf);
+        m.emit(Op::kOr, reg(value), rsrc(value), rsrc(v1));
+        m.emit(Op::kStG, dst, rsrc(linear), rsrc(value));
+        m.emit(Op::kEndIf);
+        return !m.failed();
+    }
     m.emit(Op::kULt, reg(col), x, param(0));
     if (!fill) {
         m.emit(Op::kULt, reg(tmp), y, param(2));
         m.emit(Op::kAnd, reg(col), rsrc(col), rsrc(tmp));
     }
     m.emit(Op::kIf, {}, rsrc(col));
-    m.emit(Op::kShl, reg(col), x, imm(wide ? 3u : 2u));
+    if (z16) {
+        m.emit(Op::kAnd, reg(col), x, imm(~1u));
+        m.emit(Op::kShl, reg(col), rsrc(col), imm(1));
+    } else {
+        m.emit(Op::kShl, reg(col), x, imm(wide ? 3u : 2u));
+    }
     m.emit(Op::kIMul, reg(linear), y, param(1));
     m.emit(Op::kIAdd, reg(linear), rsrc(linear), rsrc(col));
-    Dst dst{};
-    dst.mask = 1;
     if (fill) {
         // The CPU supplies (width, pitch, ~mask, value & mask).
         m.emit(Op::kLdG, reg(value), rsrc(linear));
@@ -72,7 +128,7 @@ inline bool build(gpu::shader::Module& m, OpKind kind, bool packed, bool wide = 
         m.emit(Op::kStG, dst, rsrc(linear), rsrc(value));
     } else {
         const auto tiled = m.temp(), row = m.temp();
-        if (wide) m.emit(Op::kShl, reg(col), x, imm(2));
+        if (wide || z16) m.emit(Op::kShl, reg(col), x, imm(2));
         m.emit(Op::kShl, reg(row), y, imm(2));
         m.emit(Op::kLdG, reg(col), rsrc(col)).unit = 2;
         m.emit(Op::kLdG, reg(row), rsrc(row)).unit = 3;
@@ -83,7 +139,14 @@ inline bool build(gpu::shader::Module& m, OpKind kind, bool packed, bool wide = 
         m.emit(Op::kIAdd, reg(tiled), rsrc(col), rsrc(row));
         m.emit(Op::kOr, reg(tiled), rsrc(tiled), rsrc(tmp));
         m.emit(Op::kLdG, reg(value), rsrc(store ? tiled : linear)).unit = store ? 1 : 0;
-        if (packed && !store) {
+        if (z16) {
+            m.emit(Op::kAnd, reg(tmp), x, imm(1));
+            m.emit(Op::kShl, reg(tmp), rsrc(tmp), imm(4));
+            m.emit(Op::kUShr, reg(value), rsrc(value), rsrc(tmp));
+            m.emit(Op::kAnd, reg(value), rsrc(value), imm(0xffff));
+            m.emit(Op::kU2F, reg(value), rsrc(value));
+            m.emit(Op::kMul, reg(value), rsrc(value), imm(0x37800080)); // 1 / 65535
+        } else if (packed && !store) {
             // For n > 0, n/(2^24-1) lies more than half an ulp and at
             // most one ulp above the exactly representable n*2^-24.
             // Use the next float to avoid reciprocal approximation.

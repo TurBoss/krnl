@@ -48,7 +48,7 @@ struct Device {
     uint64_t cs_invocations = 0;
     const char* graphics_info = "offline";
     ComputeShader fill, copy;
-    ComputeShader depth_load[3], depth_store[3], depth_mask;
+    ComputeShader depth_load[4], depth_store[4], depth_mask;
     gpu::pipe::Surface cached_z{};
     bool z_dirty = false;
     uint32_t z_loads = 0, z_stores = 0;

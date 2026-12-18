@@ -308,7 +308,8 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
             if (st.ds.stencil && !ml.stencil) return "stencil format";
             pl.stencil = ml.stencil;
         } else {
-            if (z.fmt != F::kZ24UnormS8Uint && z.fmt != F::kZ32Float && z.fmt != F::kZ32FloatS8X24Uint) return "depth format";
+            if (z.fmt != F::kZ16Unorm && z.fmt != F::kZ24UnormS8Uint && z.fmt != F::kZ32Float && z.fmt != F::kZ32FloatS8X24Uint)
+                return "depth format";
             if (z.tiling || z.driver_zs || !z.pitch || z.layers != 1 || !in_vram(d, z.mem)) return "depth layout";
         }
         if (!pl.ntargets) pl.width = z.width, pl.height = z.height;
@@ -742,7 +743,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (s.offset_front || s.offset_back) {
         const bool zfloat = st.zs.valid() && st.zs.fmt == F::kZ32Float;
         s.offset_float = zfloat;
-        s.offset_db_bits = zfloat ? 23u : 24u;
+        s.offset_db_bits = zfloat ? 23u : (st.zs.valid() && st.zs.fmt == F::kZ16Unorm) ? 16u : 24u;
         s.offset_factor = st.rs.offset_factor;
         s.offset_units = st.rs.offset_units * (zfloat ? 1.0f : 2.0f);
         s.offset_clamp = st.rs.offset_clamp;
@@ -901,15 +902,18 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
     const auto& z = st.zs;
     const bool depth = (op.mask & abi::kPipeClearDepth) && (all || st.ds.depth_write) && z.valid();
     const uint32_t stencil = op.mask & abi::kPipeClearStencil && z.valid() ? (all ? 255u : st.ds.front.writemask) : 0;
-    const bool zok = z.fmt == F::kZ24UnormS8Uint || z.fmt == F::kZ32Float ||
+    const bool zok = z.fmt == F::kZ16Unorm || z.fmt == F::kZ24UnormS8Uint || z.fmt == F::kZ32Float ||
                      (z.fmt == F::kZ32FloatS8X24Uint && !stencil);
     const bool zscissored = st.scissor_en && (st.scissor.x || st.scissor.y || st.scissor.w < z.width || st.scissor.h < z.height);
     if ((depth || stencil) && (zscissored || !zok ||
-                               z.tiling || z.driver_zs || !z.pitch || z.layers != 1 || !in_vram(d, z.mem))) {
+                               z.tiling || z.driver_zs || !z.pitch || z.layers != 1 || !in_vram(d, z.mem) ||
+                               (z.fmt == F::kZ16Unorm && (z.width & 1u)))) {
         self->pipe_reason = zscissored ? "scissored clear" : "depth clear";
         return false;
     }
     uint8_t pixel[16];
+    bool quad_color[P::kMaxTargets]{};
+    bool need_quad = false;
     if (op.mask & abi::kPipeClearColor) {
         for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
             const auto& c = st.color[i];
@@ -918,13 +922,30 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
             rect(c.width, c.height, x0, y0, rw, rh);
             if (!rw || !rh) continue;
             const uint32_t bytes = P::fmt_info(c.fmt).bytes;
-            if ((bytes != 1 && bytes != 2 && bytes != 4) || ((uint64_t{x0} * bytes) & 3u) || ((uint64_t{rw} * bytes) & 3u) ||
-                c.tiling || c.driver_zs || c.layers != 1 || !c.pitch || !in_vram(d, c.mem) ||
-                (!all && (st.blend[i].color_mask & 15) != 15) || !gpu::sw::sw_pack_clear(c.fmt, op, pixel)) {
-                self->pipe_reason = "colour clear";
-                return false;
+            const uint8_t mask = all ? 15u : (st.blend[i].color_mask & 15u);
+            if (!mask) continue;
+            const bool fill_ok = (bytes == 1 || bytes == 2 || bytes == 4) && !((uint64_t{x0} * bytes) & 3u) &&
+                                 !((uint64_t{rw} * bytes) & 3u) && mask == 15 &&
+                                 !c.tiling && !c.driver_zs && c.layers == 1 && c.pitch && in_vram(d, c.mem) &&
+                                 gpu::sw::sw_pack_clear(c.fmt, op, pixel);
+            if (fill_ok) continue;
+            const FormatInfo* fi = nullptr;
+            if (d.gfx.ready && !d.solid.vs.empty() && !d.solid.ps.empty() && target_format(c.fmt, fi) &&
+                !c.tiling && !c.driver_zs && c.layers == 1 && c.pitch && !(c.pitch & 255) &&
+                in_vram(d, c.mem) && !(vram_mc(d, c.mem.vram) & 255) &&
+                c.width <= 16384 && c.height <= 16384 &&
+                uint64_t{c.pitch} * (c.height - 1) + uint64_t{c.width} * bytes <= c.mem.size) {
+                quad_color[i] = need_quad = true;
+                continue;
             }
+            self->pipe_reason = "colour clear";
+            return false;
         }
+    }
+    if (need_quad && (!upload(d, d.solid.vs, d.solid_vs_mc, d.solid_vs_gen) ||
+                      !upload(d, d.solid.ps, d.solid_ps_mc, d.solid_ps_gen) || d.solid_vs_gen != d.code_gen)) {
+        if (!upload(d, d.solid.vs, d.solid_vs_mc, d.solid_vs_gen) ||
+            !upload(d, d.solid.ps, d.solid_ps_mc, d.solid_ps_gen)) return false;
     }
     if (op.mask & abi::kPipeClearColor) {
         for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
@@ -933,7 +954,46 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
             uint32_t x0, y0, rw, rh;
             rect(c.width, c.height, x0, y0, rw, rh);
             if (!rw || !rh) continue;
+            const uint8_t mask = all ? 15u : (st.blend[i].color_mask & 15u);
+            if (!mask) continue;
             overlap_resolve(d, c.mem.vram, c.mem.size);
+            if (quad_color[i]) {
+                const FormatInfo* fi = nullptr;
+                target_format(c.fmt, fi);
+                Frame f{d, (depth_reserve(d) + 65535u) & ~65535u};
+                DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
+                uint64_t v_mc = 0;
+                uint8_t* vp = f.alloc(6u * 32u, v_mc, 256);
+                if (!vp || !vertex_descriptor(d.isa, v_mc, 6, s.vs_user)) return false;
+                float rgba[4];
+                if (P::fmt_is_integer(c.fmt)) {
+                    for (uint32_t k = 0; k < 4; ++k) rgba[k] = __builtin_bit_cast(float, op.color_bits[k]);
+                } else {
+                    for (uint32_t k = 0; k < 4; ++k) rgba[k] = op.color[k];
+                }
+                const float fx0 = static_cast<float>(x0), fy0 = static_cast<float>(y0);
+                const float fx1 = static_cast<float>(x0 + rw), fy1 = static_cast<float>(y0 + rh);
+                const float verts[6][8] = {
+                    {fx0, fy0, 0, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+                    {fx1, fy0, 0, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+                    {fx1, fy1, 0, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+                    {fx0, fy0, 0, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+                    {fx1, fy1, 0, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+                    {fx0, fy1, 0, 1, rgba[0], rgba[1], rgba[2], rgba[3]},
+                };
+                __builtin_memcpy(vp, verts, sizeof verts);
+                s.width = c.width, s.height = c.height, s.ntargets = 1, s.shader_mask = 15;
+                s.targets[0] = {vram_mc(d, c.mem.vram), c.pitch, 0, fi->cb, fi->number, fi->swap,
+                                P::fmt_info(c.fmt).bytes, mask, 0};
+                s.vs = d.solid_vs_mc, s.ps = d.solid_ps_mc;
+                s.prim = abi::PipePrim::kTriangles, s.vertices = 6;
+                s.vs_user_count = 4, s.vs_vgprs = 16;
+                s.x0 = x0, s.y0 = y0, s.x1 = x0 + rw, s.y1 = y0 + rh;
+                uint32_t cmd[kDrawMaxDw];
+                const uint32_t n = emit_draw(cmd, kDrawMaxDw, s);
+                if (!n || !gfx_ring_submit_async(d, d.gfx, cmd, n)) return false;
+                continue;
+            }
             const uint32_t bytes = P::fmt_info(c.fmt).bytes;
             gpu::sw::sw_pack_clear(c.fmt, op, pixel);
             const uint32_t value = bytes == 1 ? pixel[0] : bytes == 2 ? abi::rd_le16(pixel) : abi::rd_le32(pixel);
@@ -943,12 +1003,21 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
     if (depth || stencil) {
         const P::Surface zs = host_surface(d, z);
         const float v = gpu::fmath::clamp(op.depth, 0.f, 1.f);
-        const bool packed = z.fmt == F::kZ24UnormS8Uint;
-        const uint32_t mask = packed ? (depth ? 0xffffffu : 0) | (stencil << 24) : (depth ? ~0u : 0);
-        const uint32_t bits = packed ? gpu::sw::unorm24(v) | (uint32_t{op.stencil} << 24) : gpu::fmath::bits(v);
-        const float native = packed ? float(bits & 0xffffffu) / 16777215.f : v;
-        if (mask && !(depth && !stencil && depth_clear_tiles(d, zs, gpu::fmath::bits(native)))) {
-            if (!depth_resolve(d) || !depth_fill(d, zs, bits, mask)) return false;
+        if (z.fmt == F::kZ16Unorm) {
+            const uint32_t q16 = static_cast<uint32_t>(v * 65535.0f + 0.5f);
+            const float native = float(q16) / 65535.0f;
+            if (depth && !depth_clear_tiles(d, zs, gpu::fmath::bits(native))) {
+                if (!depth_resolve(d) || !self->hw_fill_area(self, Area{z.mem.vram, z.pitch, 0, 0}, z.width, z.height, 2, q16))
+                    return false;
+            }
+        } else {
+            const bool packed = z.fmt == F::kZ24UnormS8Uint;
+            const uint32_t mask = packed ? (depth ? 0xffffffu : 0) | (stencil << 24) : (depth ? ~0u : 0);
+            const uint32_t bits = packed ? gpu::sw::unorm24(v) | (uint32_t{op.stencil} << 24) : gpu::fmath::bits(v);
+            const float native = packed ? float(bits & 0xffffffu) / 16777215.f : v;
+            if (mask && !(depth && !stencil && depth_clear_tiles(d, zs, gpu::fmath::bits(native)))) {
+                if (!depth_resolve(d) || !depth_fill(d, zs, bits, mask)) return false;
+            }
         }
     }
     ++d.hw_clears;

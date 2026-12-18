@@ -34,6 +34,7 @@ struct Compiler : Encoder {
     uint32_t live = 0;
     const char* why = nullptr;
     bool instance_id = false;
+    bool wqm_mode = false;
 
     Compiler(Isa isa, const S::Module& m, gpu::Vec<uint32_t>& out) : Encoder{isa, out}, ir(m) {}
 
@@ -157,6 +158,7 @@ struct Compiler : Encoder {
     // every reconvergence mask, returned lanes only the latter.
     bool fragment(bool wqm, uint32_t bary) {
         // GFX11 parameter loads also need whole quads.
+        wqm_mode = wqm;
         smov(live, kExec);
         if (wqm || gfx11()) word(gfx11() ? 0xbefe1c7eu : 0xbefe097eu); // S_WQM_B32 EXEC
         if (!io->inputs(*this, ir, vs_input(0), bary)) return false;
@@ -396,12 +398,14 @@ struct Compiler : Encoder {
                 word(gfx11() ? 0x8b0b6a7eu : 0x870b6a7eu); // S_AND_B32 s11, exec_lo, vcc_lo
             }
             and_not(live, live, 11);
-            for (size_t n = stack.size(); n; --n) {
-                const Block& b = stack[n - 1];
-                if (b.loop) and_not(b.saved + 1, b.saved + 1, 11);
-                and_not(b.saved, b.saved, 11);
+            if (!wqm_mode) {
+                for (size_t n = stack.size(); n; --n) {
+                    const Block& b = stack[n - 1];
+                    if (b.loop) and_not(b.saved + 1, b.saved + 1, 11);
+                    and_not(b.saved, b.saved, 11);
+                }
+                and_not(kExec, kExec, 11);
             }
-            and_not(kExec, kExec, 11);
         } else if (op == Op::kBarrier) {
             // All loads and stores have already been waited on. Only the
             // execution barrier still needs a workgroup rendezvous.

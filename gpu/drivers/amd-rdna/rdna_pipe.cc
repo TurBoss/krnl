@@ -306,23 +306,25 @@ bool smoke(Device& d) {
 bool linear_depth(Device& d, const P::Surface& zs, Range& out) {
     const uint64_t begin = reinterpret_cast<uintptr_t>(d.base.pixels);
     const bool wide = zs.fmt == abi::PipeFmt::kZ32FloatS8X24Uint;
-    const uint32_t bpp = wide ? 8u : 4u;
+    const bool z16 = zs.fmt == abi::PipeFmt::kZ16Unorm;
+    const uint32_t bpp = wide ? 8u : z16 ? 2u : 4u;
     if (!d.queue.ready || !d.vram || begin < d.vram || zs.mem.vram < begin || (zs.mem.vram & 3u) ||
         !zs.width || !zs.height || zs.width > 16384 || zs.height > 16384 || zs.samples != 1 ||
         zs.layers != 1 || zs.tiling || zs.driver_zs || zs.pitch < zs.width * bpp || (zs.pitch & 3u) ||
-        (zs.fmt != abi::PipeFmt::kZ24UnormS8Uint && zs.fmt != abi::PipeFmt::kZ32Float && !wide)) return false;
+        (zs.fmt != abi::PipeFmt::kZ24UnormS8Uint && zs.fmt != abi::PipeFmt::kZ32Float && !wide && !z16)) return false;
     const uint64_t off = zs.mem.vram - begin, absolute = zs.mem.vram - d.vram;
-    const uint64_t bytes = (zs.height - 1ull) * zs.pitch + uint64_t{bpp} * zs.width;
+    const uint64_t row_bytes = z16 ? ((uint64_t{zs.width} + 1u) & ~1ull) * 2u : uint64_t{bpp} * zs.width;
+    const uint64_t bytes = (zs.height - 1ull) * zs.pitch + row_bytes;
     if (off >= d.base.vram_bytes || bytes > d.base.vram_bytes - off || bytes > zs.mem.size ||
         absolute >= d.bytes || bytes > d.bytes - absolute) return false;
     out = {0, static_cast<uint32_t>(bytes), static_cast<uint32_t>(absolute), false, true};
     return true;
 }
 
-bool depth_program(Device& d, ComputeShader& cs, depth::OpKind kind, bool packed, bool wide = false) {
+bool depth_program(Device& d, ComputeShader& cs, depth::OpKind kind, bool packed, bool wide = false, bool z16 = false) {
     if (!cs.code.empty()) return true;
     S::Module ir;
-    return depth::build(ir, kind, packed, wide) && compile_compute(d.isa, ir, cs);
+    return depth::build(ir, kind, packed, wide, z16) && compile_compute(d.isa, ir, cs);
 }
 } // namespace
 
@@ -335,9 +337,10 @@ bool depth_convert(Device& d, const P::Surface& zs, uint32_t tiled_offset,
     l.ranges[1] = {0, layout.bytes, tiled_offset, false, true};
     const bool packed = zs.fmt == abi::PipeFmt::kZ24UnormS8Uint;
     const bool wide = zs.fmt == abi::PipeFmt::kZ32FloatS8X24Uint;
-    const uint32_t idx = packed ? 1u : wide ? 2u : 0u;
+    const bool z16 = zs.fmt == abi::PipeFmt::kZ16Unorm;
+    const uint32_t idx = packed ? 1u : wide ? 2u : z16 ? 3u : 0u;
     auto& cs = store ? d.depth_store[idx] : d.depth_load[idx];
-    if (!depth_program(d, cs, store ? depth::OpKind::kStore : depth::OpKind::kLoad, packed, wide)) return false;
+    if (!depth_program(d, cs, store ? depth::OpKind::kStore : depth::OpKind::kLoad, packed, wide, z16)) return false;
     const uint32_t params[] = {abi::cpu_to_le32(zs.width), abi::cpu_to_le32(zs.pitch), abi::cpu_to_le32(zs.height), 0};
     gpu::Vec<uint32_t> lut;
     if (!lut.resize(zs.width + zs.height)) return false;
@@ -348,8 +351,8 @@ bool depth_convert(Device& d, const P::Surface& zs, uint32_t tiled_offset,
         !l.add(P::kMaxStorageBufs, reinterpret_cast<uintptr_t>(params), sizeof(params), false)) return false;
     const uint32_t local[] = {8, 8, 1};
     P::Dispatch dp;
-    dp.groups[0] = (zs.width + 7) / 8;
-    dp.groups[1] = (zs.height + 7) / 8;
+    dp.groups[0] = ((z16 && store ? (zs.width + 1u) / 2u : zs.width) + 7u) / 8u;
+    dp.groups[1] = (zs.height + 7u) / 8u;
     return launch(d, cs, local, l, dp);
 }
 
