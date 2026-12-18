@@ -102,13 +102,16 @@ constexpr uintptr_t kGmSmiData         = 0x0084;
 
 // --- Bit Definitions ---
 constexpr uint8_t  kChipYukonXl        = 0xB3u;
+constexpr uint8_t  kChipYukonEcU       = 0xB4u;
 constexpr uint8_t  kChipYukonFe        = 0xB7u;
 constexpr uint8_t  kChipYukonFeP       = 0xB8u;
-constexpr uint8_t  kChipYukonOpt       = 0xBCu; // 88E8057 (11ab:4380)
-constexpr uint8_t  kChipYukonOpt2      = 0xBEu; // 88E8059 (11ab:4381)
+constexpr uint8_t  kChipYukonUl2       = 0xBAu; // 88E8057 Ultra 2
+constexpr uint8_t  kChipYukonOpt       = 0xBCu; // 88E8057 Optima
+constexpr uint8_t  kChipYukonOpt2      = 0xBEu; // 88E8059 Optima 2
 
-constexpr uint16_t kCsRstSet           = 0x0001u;
-constexpr uint16_t kCsRstClr           = 0x0002u;
+constexpr uint8_t  kCsRstSet           = 0x01u;
+constexpr uint8_t  kCsRstClr           = 0x02u;
+constexpr uint8_t  kCsMrstClr          = 0x08u;
 constexpr uint8_t  kTstCfgWriteOff     = 0x01u;
 constexpr uint8_t  kTstCfgWriteOn      = 0x02u;
 
@@ -498,8 +501,13 @@ void sky2_init_phy(Sky2Dev* d) {
     w8(b, kRegGphyCtrl, kGpcRstClr);
     delay_spin(5000);
 
-    // Yukon-2 Optima rev 0 PHY AFE / RDAC termination workaround (88E8057)
-    if (d->chip_id == kChipYukonOpt && d->chip_rev == 0) {
+    // Yukon-2 EC_U / UL_2 (0xB4 / 0xBA) and Optima rev 0 (0xBC) PHY AFE workarounds
+    if (d->chip_id == kChipYukonEcU || d->chip_id == kChipYukonUl2) {
+        (void)gm_phy_write(b, kPhyMarvExtAdr, 0x00FFu);
+        (void)gm_phy_write(b, 24u, 0xAA99u);
+        (void)gm_phy_write(b, 23u, 0x2011u);
+        (void)gm_phy_write(b, kPhyMarvExtAdr, 0x0000u);
+    } else if (d->chip_id == kChipYukonOpt && d->chip_rev == 0) {
         (void)gm_phy_write(b, kPhyMarvExtAdr, 0x00FFu);
         (void)gm_phy_write(b, 24u, 0x2800u);
         (void)gm_phy_write(b, 23u, 0x2001u);
@@ -585,11 +593,12 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     usr::pci_dma_on(ring, bdf);
 
-    // Master SW reset pulse first, then ungate clocks, power on VCC, and wake PHY from coma/power-down
-    w16(mmio, kRegB0Ctst, kCsRstClr);
-    w16(mmio, kRegB0Ctst, kCsRstSet);
+    // Release SW reset & Master reset, ungate clocks, power on VCC, and wake PHY from coma/power-down
+    w8(mmio, kRegB0Ctst, kCsRstClr);
+    w8(mmio, kRegB0Ctst, kCsRstSet);
     delay_spin(2000);
-    w16(mmio, kRegB0Ctst, kCsRstClr);
+    w8(mmio, kRegB0Ctst, kCsRstClr);
+    w8(mmio, kRegB0Ctst, kCsMrstClr);
     delay_spin(2000);
 
     w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOn);
@@ -597,8 +606,8 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w8(mmio, kRegB0PowerCtrl, kPcVauxEna | kPcVauxOff | kPcVccEna | kPcVccOn);
     pci_cfg_write_masked(ring, bdf, static_cast<uint32_t>(kPciDevReg1), kPciY2Phy1Powd | kPciY2Phy1Coma, 0u);
     pci_cfg_write_masked(ring, bdf, kPciDevReg3, 0xFFFFFFFFu, 0u);
-    pci_cfg_write_masked(ring, bdf, kPciDevReg4, 0xFFFFFFFFu, 0u);
-    pci_cfg_write_masked(ring, bdf, kPciDevReg5, 0xFFFFFFFFu, 0u);
+    pci_cfg_write_masked(ring, bdf, kPciDevReg4, ~0x0000F100u, 0u);     // preserve P_ASPM_CONTROL_MSK
+    pci_cfg_write_masked(ring, bdf, kPciDevReg5, ~(3u << 27), 0u);      // preserve P_CTL_TIM_VMAIN_AV_MSK
     const uint32_t dev1 = r32(mmio, kRegB7CfgSpc + kPciDevReg1);
     w32(mmio, kRegB7CfgSpc + kPciDevReg1, dev1 & ~(kPciY2Phy1Powd | kPciY2Phy1Coma));
     w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOff);
