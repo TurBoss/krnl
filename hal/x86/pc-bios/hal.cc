@@ -80,9 +80,42 @@ constexpr uint32_t  kVgaCols = 80;
 constexpr uint32_t  kVgaRows = 25;
 uint32_t g_vga_row = 0;
 uint32_t g_vga_col = 0;
+uint8_t  g_vga_esc = 0;  // 0=normal, 1=got ESC, 2=in CSI
+uint32_t g_vga_csi_n = 0;
+bool     g_vga_csi_has = false;
 
 void vga_putc(char c) {
     auto* vga = reinterpret_cast<volatile uint16_t*>(kVgaTextBase);
+    if (g_vga_esc == 1) {
+        if (c == '[') { g_vga_esc = 2; g_vga_csi_n = 0; g_vga_csi_has = false; return; }
+        g_vga_esc = 0;
+    } else if (g_vga_esc == 2) {
+        if (c >= '0' && c <= '9') {
+            g_vga_csi_n = g_vga_csi_n * 10u + static_cast<uint32_t>(c - '0');
+            g_vga_csi_has = true;
+            return;
+        }
+        if (c == ';' || c == '?') return;
+        const uint32_t n = g_vga_csi_has && g_vga_csi_n ? g_vga_csi_n : 1u;
+        g_vga_esc = 0;
+        if (c == 'K') {
+            for (uint32_t col = g_vga_col; col < kVgaCols; ++col) vga[g_vga_row * kVgaCols + col] = 0x0720u;
+        } else if (c == 'D') {
+            g_vga_col = (g_vga_col > n) ? (g_vga_col - n) : 0u;
+        } else if (c == 'C') {
+            g_vga_col = (g_vga_col + n < kVgaCols) ? (g_vga_col + n) : (kVgaCols - 1u);
+        } else if (c == 'H' || c == 'f') {
+            g_vga_row = 0; g_vga_col = 0;
+        } else if (c == 'J' && g_vga_csi_n == 2u) {
+            for (uint32_t i = 0; i < kVgaCols * kVgaRows; ++i) vga[i] = 0x0720u;
+            g_vga_row = 0; g_vga_col = 0;
+        }
+        return;
+    }
+    if (c == '\x1b') {
+        g_vga_esc = 1;
+        return;
+    }
     if (c == '\r') {
         g_vga_col = 0;
         return;
@@ -91,10 +124,7 @@ void vga_putc(char c) {
         g_vga_col = 0;
         ++g_vga_row;
     } else if (c == '\b') {
-        if (g_vga_col > 0) {
-            --g_vga_col;
-            vga[g_vga_row * kVgaCols + g_vga_col] = 0x0720u;
-        }
+        if (g_vga_col > 0) --g_vga_col;
         return;
     } else if (c >= 0x20 && c < 0x7F) {
         vga[g_vga_row * kVgaCols + g_vga_col] = static_cast<uint16_t>(0x0700u | static_cast<uint8_t>(c));
