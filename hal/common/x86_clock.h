@@ -30,6 +30,13 @@ public:
 
     const char* source() const { return __atomic_load_n(&source_, __ATOMIC_RELAXED); }
     void unusable(const char* why) { __atomic_store_n(&source_, why, __ATOMIC_RELAXED); }
+    bool active() const { return running(); }
+
+    void fall_back(const char* why) {
+        while (!try_lock()) hw_.relax();
+        if (running()) publish_reference(why);
+        unlock();
+    }
 
     // begin() and start() at boot on the only CPU, at best some ms apart: start() waits for the rest of 10 ms.
     void begin() { first_ = sample(); }
@@ -162,12 +169,6 @@ private:
         unusable(why);
     }
 
-    void fall_back(const char* why) {
-        while (!try_lock()) hw_.relax();
-        if (running()) publish_reference(why);
-        unlock();
-    }
-
     bool try_lock() { return __atomic_exchange_n(&locked_, 1u, __ATOMIC_ACQUIRE) == 0; }
     void unlock() { __atomic_store_n(&locked_, 0u, __ATOMIC_RELEASE); }
 
@@ -195,6 +196,61 @@ struct TscAndHpet {
 };
 
 using TscClock = CycleClock<TscAndHpet>;
+
+enum class TscReadMode : uint8_t { kRdtsc = 0, kLfenceRdtsc, kRdtscp };
+
+// Generalized TSC + reference counter (HPET -> ACPI PM Timer -> PIT) for 32-bit x86 systems.
+struct TscAndRef {
+    const HpetState& hpet;
+    const PmTimerState& pm;
+    TscReadMode read_mode = TscReadMode::kRdtsc;
+
+    uint64_t cycles() const {
+        uint32_t lo = 0, hi = 0;
+        if (read_mode == TscReadMode::kRdtscp) {
+            asm volatile("rdtscp" : "=a"(lo), "=d"(hi) : : "ecx", "memory");
+        } else if (read_mode == TscReadMode::kLfenceRdtsc) {
+            asm volatile("lfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+        } else {
+            asm volatile("rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
+        }
+        return (static_cast<uint64_t>(hi) << 32) | lo;
+    }
+    uint64_t reference() const {
+        if (hpet.active) return hpet_read_counter(hpet);
+        if (pm.active) return pm_timer_read_counter(pm);
+        return 0ULL;
+    }
+    static void relax() { asm volatile("pause"); }
+};
+
+using TscRefClock = CycleClock<TscAndRef>;
+
+// Selects TSC read instruction and decides whether TSC can be used on 32-bit x86 (including pre-RDTSCP UP CPUs).
+inline bool use_cycles_ref(TscRefClock& clock, TscAndRef& hw, const CpuidSource& src, const char* cmdline, uint32_t cpu_count) {
+    const CpuIdent id = identify(src);
+    const char* ref = hw.hpet.active ? "hpet" : hw.pm.active ? "pmtimer" : "pit";
+    const bool off = cmdline_has(cmdline, "notsc");
+    if (off) {
+        clock.unusable(hw.hpet.active ? "hpet, notsc" : hw.pm.active ? "pmtimer, notsc" : "pit, notsc");
+        return false;
+    }
+    const bool has_tsc = (id.leaf1_edx & (1u << 4)) != 0u;
+    if (!has_tsc) {
+        clock.unusable(ref);
+        return false;
+    }
+    const bool rdtscp = id.max_ext >= 0x80000001u && (src.cpuid(src.ctx, 0x80000001u, 0).d & (1u << 27)) != 0u;
+    const bool sse2 = (id.leaf1_edx & (1u << 26)) != 0u;
+    hw.read_mode = rdtscp ? TscReadMode::kRdtscp : sse2 ? TscReadMode::kLfenceRdtsc : TscReadMode::kRdtsc;
+    const bool steady = (amd_power_features(src, id) & (1u << 8)) != 0u || cmdline_has(cmdline, "tsc");
+    if (!steady && cpu_count > 1u) {
+        clock.unusable(hw.hpet.active ? "hpet, cycle counter not invariant" : "pmtimer, cycle counter not invariant");
+        return false;
+    }
+    clock.unusable(ref);
+    return true;
+}
 
 // Whether the counters run at one rate in all power states, and RDTSCP reads them. Boot options: notsc, and tsc for
 // hypervisors that do not pass the CPUID bit on.

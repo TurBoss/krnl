@@ -41,9 +41,11 @@ struct AcpiInfo {
     uint32_t iso_gsi[16]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     uint16_t iso_flags[16]{};
 
-    // FADT power & reset
+    // FADT power, PM timer & reset
     uint16_t pm1a_cnt = 0;
     uint16_t pm1b_cnt = 0;
+    uint16_t pm_tmr_port = 0;
+    bool     pm_tmr_32bit = false;
     uint8_t  reset_space = 0xFFu; // 0 = System Memory, 1 = System I/O
     uint8_t  reset_value = 0;
     uint64_t reset_addr = 0;
@@ -407,6 +409,24 @@ inline void parse_fadt(const uint8_t* tbl, uint32_t len, uint64_t max_phys, Acpi
         const uint32_t pm1b = rd32(tbl + 68u);
         if (pm1b != 0 && pm1b < 0x10000u) out.pm1b_cnt = static_cast<uint16_t>(pm1b);
     }
+    if (len >= 92u) {
+        const uint32_t pmt = rd32(tbl + 76u);
+        const uint8_t  pml = tbl[91u];
+        if (pmt != 0 && pmt < 0x10000u && pml == 4u) {
+            out.pm_tmr_port = static_cast<uint16_t>(pmt);
+        }
+    }
+    if (len >= 220u && out.pm_tmr_port == 0) {
+        // X_PM_TMR_BLK GenericAddressStructure at offset 208: [0]=space_id (1=System I/O), [4..11]=address
+        if (tbl[208u] == 1u) {
+            const uint64_t xpmt = rd64(tbl + 212u);
+            if (xpmt != 0 && xpmt < 0x10000ULL) out.pm_tmr_port = static_cast<uint16_t>(xpmt);
+        }
+    }
+    if (len >= 116u) {
+        const uint32_t flags = rd32(tbl + 112u);
+        out.pm_tmr_32bit = (flags & (1u << 8)) != 0u; // FADT TMR_VAL_EXT
+    }
     if (len >= 129u) {
         const uint32_t flags = rd32(tbl + 112u);
         if ((flags & (1u << 10)) != 0u) { // FADT RESET_REG_SUP
@@ -742,6 +762,68 @@ inline uint32_t hpet_delta_to_pit(uint64_t delta_hpet, const HpetState& hpet) {
     }
     if (pit < 1ULL) pit = 1ULL;
     if (pit > 65535ULL) pit = 65535ULL;
+    return static_cast<uint32_t>(pit);
+}
+
+// ACPI Power Management Timer (3.579545 MHz, 24-bit or 32-bit I/O port counter).
+struct PmTimerState {
+    static constexpr uint64_t kFreqHz = 3'579'545ULL;
+    uint16_t port = 0;
+    bool     is_32bit = false;
+    bool     active = false;
+    mutable uint32_t halves = 0; // bit 0 tracks counter MSB for lock-free 64-bit wrap extension
+};
+
+inline uint32_t pm_timer_raw(uint16_t port, bool is_32bit) {
+#if defined(__i386__) || defined(__x86_64__)
+    uint32_t v = 0;
+    asm volatile("inl %1, %0" : "=a"(v) : "Nd"(port));
+    return is_32bit ? v : (v & 0x00FFFFFFu);
+#else
+    (void)port; (void)is_32bit;
+    return 0u;
+#endif
+}
+
+inline bool pm_timer_init(uint16_t port, bool is_32bit, PmTimerState& out) {
+    out = {};
+    if (port == 0u) return false;
+    const uint32_t t0 = pm_timer_raw(port, is_32bit);
+    const uint32_t mask = is_32bit ? 0xFFFFFFFFu : 0x00FFFFFFu;
+    if (t0 == mask) {
+        // Verify the port actually ticks (all-1s usually means floating/absent I/O port).
+        bool moved = false;
+        for (int i = 0; i < 64; ++i) {
+            if (pm_timer_raw(port, is_32bit) != t0) { moved = true; break; }
+        }
+        if (!moved) return false;
+    }
+    const uint32_t t1 = pm_timer_raw(port, is_32bit);
+    out.port = port;
+    out.is_32bit = is_32bit;
+    out.halves = t1 >> (is_32bit ? 31u : 23u);
+    out.active = true;
+    return true;
+}
+
+inline uint64_t pm_timer_read_counter(const PmTimerState& pm) {
+    if (!pm.active || pm.port == 0u) return 0ULL;
+    const uint32_t shift = pm.is_32bit ? 31u : 23u;
+    uint32_t halves = __atomic_load_n(&pm.halves, __ATOMIC_ACQUIRE);
+    const uint32_t raw = pm_timer_raw(pm.port, pm.is_32bit);
+    if ((halves & 1u) != (raw >> shift)) {
+        uint32_t seen = halves++;
+        __atomic_compare_exchange_n(&pm.halves, &seen, halves, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+    return (static_cast<uint64_t>(halves >> 1) << (shift + 1u)) | raw;
+}
+
+inline uint32_t pm_timer_delta_to_pit(uint64_t delta_pm) {
+    if (delta_pm == 0ULL) return 1u;
+    // ACPI PM timer (3.579545 MHz) is exactly 3x the PIT base frequency (1.193182 MHz).
+    const uint64_t pit = acpi_detail::div64_u32(delta_pm, 3u);
+    if (pit < 1ULL) return 1u;
+    if (pit > 65535ULL) return 65535u;
     return static_cast<uint32_t>(pit);
 }
 

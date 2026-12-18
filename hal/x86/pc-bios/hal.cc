@@ -782,13 +782,23 @@ void init_idt_and_pic() {
 uint64_t g_pit_ticks = 0;
 uint16_t g_pit_last = 0; // channel 0 count when g_pit_ticks was last updated
 bool g_pit_armed = false;
+hal::PmTimerState g_pm_timer{};
 hal::x86::LapicTimer g_lapic_timer;
-constinit const hal::x86::TscAndHpet g_clock_hw{g_hpet};
-constinit hal::x86::TscClock g_clock{g_clock_hw};
+hal::x86::TscAndRef g_clock_hw{g_hpet, g_pm_timer, hal::x86::TscReadMode::kRdtsc};
+hal::x86::TscRefClock g_clock{g_clock_hw};
+
+bool ref_active() { return g_hpet.active || g_pm_timer.active; }
+uint64_t ref_freq_hz() { return g_hpet.active ? g_hpet.freq_hz : g_pm_timer.active ? hal::PmTimerState::kFreqHz : kPitBaseHz; }
 
 void init_hpet() {
     if (g_acpi.hpet_base >= 0xFEC00000ULL && g_acpi.hpet_base <= 0xFEFFF000ULL) {
         (void)hal::hpet_init(g_acpi.hpet_base, g_hpet);
+    }
+}
+
+void init_pm_timer() {
+    if (!g_hpet.active && g_acpi.pm_tmr_port != 0u) {
+        (void)hal::pm_timer_init(g_acpi.pm_tmr_port, g_acpi.pm_tmr_32bit, g_pm_timer);
     }
 }
 
@@ -803,7 +813,7 @@ void pit_update() {
 }
 
 uint64_t timer_now() {
-    if (g_hpet.active) return g_clock.now();
+    if (ref_active()) return g_clock.now();
     if (current_cpu_id() == 0) pit_update();
     return g_pit_ticks;
 }
@@ -818,6 +828,9 @@ void timer_set_next(uint64_t deadline_ticks) {
     if (g_hpet.active) {
         const uint64_t delta = (deadline_ticks > now) ? (deadline_ticks - now) : 1ULL;
         pit_delta = hal::hpet_delta_to_pit(delta, g_hpet);
+    } else if (g_pm_timer.active) {
+        const uint64_t delta = (deadline_ticks > now) ? (deadline_ticks - now) : 1ULL;
+        pit_delta = hal::pm_timer_delta_to_pit(delta);
     } else {
         uint64_t delta = (deadline_ticks > g_pit_ticks) ? (deadline_ticks - g_pit_ticks) : 1ULL;
         if (delta > 65535ULL) delta = 65535ULL;
@@ -1149,6 +1162,9 @@ void boot_report(void (*put)(const char* s, size_t len)) {
         r.s("[hal] RAM beyond the identity window, unused MiB: ").u(static_cast<uint32_t>(g_mem_beyond_window >> 20)).s("\n");
     }
     r.s("[hal] timer=").s(g_lapic_timer.active() ? "lapic hz=" : "pit hz=").u(g_lapic_timer.active() ? g_lapic_timer.hz() : kPitBaseHz).s("\n");
+    if (g_pm_timer.active) {
+        r.s("[hal] pmtimer=").x(g_pm_timer.port).s(g_pm_timer.is_32bit ? " 32bit\n" : " 24bit\n");
+    }
     if (g_mtrr.kind != hal::x86::MtrrKind::kNone) {
         r.s("[hal] mtrr=").s(g_mtrr.kind_name()).s(" slots=").u(g_mtrr.count).s(g_mtrr.wc_supported ? " wc=1\n" : " wc=0\n");
     }
@@ -1401,6 +1417,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     if (frame->vector == 0x20) {
         if (g_ioapic.active()) g_lapic.eoi();
         else outb(kPic1Cmd, 0x20);
+        if (ref_active()) g_clock.check(me.clock_checked);
         if (!(g_hpet.active && g_lapic_timer.active()) && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && me.task) *frame = *me.task;
         return;
@@ -1518,18 +1535,26 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         (void)hal::acpi_parse_tables(rsdp, acpi_limit, g_acpi);
     }
     init_hpet();
+    init_pm_timer();
     init_idt_and_pic();
+    bool tsc_armed = false;
     if (g_acpi.lapic_base >= 0xFEC00000ULL && g_acpi.lapic_base <= 0xFEFFF000ULL) {
         g_lapic.init_boot(static_cast<uint32_t>(g_acpi.lapic_base), !g_acpi.x2apic_opt_out && !hal::cmdline_has(g_cmdline, "nox2apic"));
         init_cpu_records();
-        const bool tsc = g_hpet.active && hal::x86::use_cycles(g_clock, hal::x86::native_source(), g_cmdline);
-        if (tsc) g_clock.begin();
-        g_lapic_timer.calibrate(g_lapic, g_hpet, g_hpet.active ? g_hpet.freq_hz : kPitBaseHz);
+        tsc_armed = ref_active() && hal::x86::use_cycles_ref(g_clock, g_clock_hw, hal::x86::native_source(), g_cmdline, g_cpu.count());
+        if (tsc_armed) g_clock.begin();
+        g_lapic_timer.calibrate(g_lapic, g_hpet, ref_freq_hz());
         if (g_hpet.active && g_lapic_timer.active()) pit_stop();
-        if (tsc && g_lapic_timer.active()) g_clock.start(g_hpet.freq_hz);
+        if (tsc_armed && (g_lapic_timer.active() || g_pm_timer.active)) g_clock.start(ref_freq_hz());
         if (g_acpi.ioapic_base >= 0xFEC00000ULL && g_acpi.ioapic_base <= 0xFEFFF000ULL) {
             g_ioapic_base = static_cast<uint32_t>(g_acpi.ioapic_base);
             init_ioapic();
+        }
+    } else if (ref_active()) {
+        tsc_armed = hal::x86::use_cycles_ref(g_clock, g_clock_hw, hal::x86::native_source(), g_cmdline, 1u);
+        if (tsc_armed) {
+            g_clock.begin();
+            g_clock.start(ref_freq_hz());
         }
     }
     acpi_window_unmap(acpi_limit);
@@ -1547,7 +1572,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .console_write = console_write,
         .console_write_screen = console_write_screen,
         .timer_now = timer_now,
-        .clock_source = []() -> const char* { return g_hpet.active ? g_clock.source() : "pit"; },
+        .clock_source = []() -> const char* { return ref_active() ? g_clock.source() : "pit"; },
         .timer_set_next = timer_set_next,
         .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
@@ -1614,7 +1639,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .boot_cpu_id = 0,
         .page_size = 4096,
         .platform_blob = static_cast<hal::PhysAddr>(multiboot_info),
-        .timer_freq_hz = g_hpet.active ? g_hpet.freq_hz : kPitBaseHz,
+        .timer_freq_hz = ref_freq_hz(),
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
         .mem_regions = g_mem.begin(),
@@ -1622,7 +1647,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = g_cpu.count(),
-        .idle_ticks = !g_hpet.active,
+        .idle_ticks = !ref_active(),
         .console_kind = 3, // kConsoleCom1Io
         .console_io_port = kCom1,
         .console_irq = 4,
