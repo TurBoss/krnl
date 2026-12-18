@@ -127,46 +127,62 @@ bool FirmwarePerf::load_k6(const CpuFacts& facts) {
 
     const Access& m = regs_.machine();
     constexpr uint64_t kK6Port = 0xFFF0u;
-    uint64_t en = kK6Port | 1u, dis = 0u, raw = 0;
-    if (!m.unit(m.ctx, 0, acpi::kFixedHardware, kK6Epmr, 8, true, &en)) return false;
-    const bool read_ok = m.unit(m.ctx, 0, acpi::kSystemIo, kK6Port + 8u, 4, false, &raw);
-    (void)m.unit(m.ctx, 0, acpi::kFixedHardware, kK6Epmr, 8, true, &dis);
-    if (!read_ok) return false;
-    const uint32_t cur_bf = static_cast<uint32_t>((raw >> 5) & 7u);
-    const uint32_t max_bf = cur_bf;
-    const uint32_t cur_rx2 = kRatioX2[cur_bf];
-    const uint32_t max_rx2 = kRatioX2[max_bf];
-
-    // Measure current CPU MHz against the monotonic clock over ~10 ms to infer Socket 7 FSB.
-    uint32_t fsb_mhz = 100u;
-#if defined(__i386__) || defined(__x86_64__)
-    auto rdtsc64 = []() -> uint64_t {
-        uint32_t lo = 0, hi = 0;
-        asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
-        return (static_cast<uint64_t>(hi) << 32) | lo;
+    auto k6_write_bf = [&](uint32_t bf) -> bool {
+        uint64_t en = kK6Port | 1u, dis = 0u;
+        uint64_t outval = (1u << 12) | (1u << 10) | (1u << 9) | ((bf & 7u) << 5);
+        if (!m.unit(m.ctx, 0, acpi::kFixedHardware, kK6Epmr, 8, true, &en)) return false;
+        const bool ok = m.unit(m.ctx, 0, acpi::kSystemIo, kK6Port + 8u, 4, true, &outval);
+        (void)m.unit(m.ctx, 0, acpi::kFixedHardware, kK6Epmr, 8, true, &dis);
+        return ok;
     };
-    const uint64_t t0 = m.now_us(m.ctx);
-    const uint64_t c0 = rdtsc64();
-    uint64_t t1 = t0;
-    while (t1 >= t0 && t1 - t0 < 10'000u) t1 = m.now_us(m.ctx);
-    const uint64_t c1 = rdtsc64();
-    if (t1 > t0 && c1 > c0) {
-        const uint64_t dt = t1 - t0;
-        const uint64_t dc = c1 - c0;
-        if (dt <= 0xFFFFFFFFull && dc <= 0xFFFFFFFFull) {
-            const uint32_t cur_mhz = (static_cast<uint32_t>(dc) + static_cast<uint32_t>(dt) / 2u) / static_cast<uint32_t>(dt);
-            const uint32_t est_fsb = (cur_mhz * 2u + cur_rx2 / 2u) / cur_rx2;
-            if (est_fsb >= 50u && est_fsb <= 150u) {
-                fsb_mhz = est_fsb;
-                constexpr uint32_t kStdFsb[] = {66u, 75u, 83u, 95u, 100u, 133u};
-                for (uint32_t s : kStdFsb) {
-                    const uint32_t diff = est_fsb > s ? est_fsb - s : s - est_fsb;
-                    if (diff <= 3u) { fsb_mhz = s; break; }
-                }
-            }
+    auto measure_mhz = [&](uint32_t window_us) -> uint32_t {
+#if defined(__i386__) || defined(__x86_64__)
+        auto rdtsc64 = []() -> uint64_t {
+            uint32_t lo = 0, hi = 0;
+            asm volatile("rdtsc" : "=a"(lo), "=d"(hi));
+            return (static_cast<uint64_t>(hi) << 32) | lo;
+        };
+        const uint64_t t0 = m.now_us(m.ctx);
+        const uint64_t c0 = rdtsc64();
+        uint64_t t1 = t0;
+        while (t1 >= t0 && t1 - t0 < window_us) t1 = m.now_us(m.ctx);
+        const uint64_t c1 = rdtsc64();
+        if (t1 > t0 && c1 > c0) {
+            const uint64_t dt = t1 - t0, dc = c1 - c0;
+            if (dt <= 0xFFFFFFFFull && dc <= 0xFFFFFFFFull)
+                return (static_cast<uint32_t>(dc) + static_cast<uint32_t>(dt) / 2u) / static_cast<uint32_t>(dt);
         }
-    }
+#else
+        (void)window_us;
 #endif
+        return 0u;
+    };
+
+    // On K6-2+/K6-III+, the BVC port at 0xFFF8 can read 0 before the first write even when booted at 6.0x.
+    // Measure boot MHz, step briefly to the always-safe 2.0x (bf=4) to measure true FSB = min_mhz / 2,
+    // infer the exact boot multiplier, and immediately restore it.
+    const uint32_t boot_mhz = measure_mhz(10'000u);
+    if (boot_mhz < 100u) return false;
+    if (m.clock_scale) m.clock_scale(m.ctx, 0u, 0u);
+    if (!k6_write_bf(4u)) return false; // 2.0x
+    const uint32_t min_mhz = measure_mhz(5'000u);
+    uint32_t fsb_mhz = (min_mhz >= 100u && min_mhz <= 300u) ? (min_mhz + 1u) / 2u : 100u;
+    constexpr uint32_t kStdFsb[] = {66u, 75u, 83u, 95u, 100u, 133u};
+    for (uint32_t s : kStdFsb) {
+        const uint32_t diff = fsb_mhz > s ? fsb_mhz - s : s - fsb_mhz;
+        if (diff <= 3u) { fsb_mhz = s; break; }
+    }
+    const uint32_t boot_rx2_est = (boot_mhz * 2u + fsb_mhz / 2u) / fsb_mhz;
+    uint32_t max_bf = 4u;
+    uint32_t best_diff = 100u;
+    for (uint32_t bf = 0; bf < 8u; ++bf) {
+        const uint32_t diff = kRatioX2[bf] > boot_rx2_est ? kRatioX2[bf] - boot_rx2_est : boot_rx2_est - kRatioX2[bf];
+        if (diff < best_diff) { best_diff = diff; max_bf = bf; }
+    }
+    const uint32_t max_rx2 = kRatioX2[max_bf];
+    (void)k6_write_bf(max_bf);
+    const uint32_t nom_mhz = (fsb_mhz * max_rx2 + 1u) / 2u;
+    if (m.clock_scale) m.clock_scale(m.ctx, nom_mhz, nom_mhz);
 
     method_ = Method::kPss;
     how_ = PStateMethod::kK6;
@@ -192,7 +208,7 @@ bool FirmwarePerf::load_k6(const CpuFacts& facts) {
     d.first = 0, d.count = 1, d.first_state = 0, d.states = static_cast<uint32_t>(states_.size());
     d.nominal = d.highest = states_[0].mhz;
     d.lowest = states_.back().mhz;
-    d.speed = (fsb_mhz * cur_rx2 + 1u) / 2u;
+    d.speed = nom_mhz;
     d.want = d.highest;
     if (!domains_.push(d)) return false;
 
