@@ -176,6 +176,8 @@ NicDev* probe_e100_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_pcnet32_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_rtl8139_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_ne2k_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_ne2k_isa(abi::IoRing& ring);
 NicDev* probe_3c90x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

@@ -7323,7 +7323,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         return copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &out, sizeof(out)) ? abi::kErrOk : abi::kErrPerm;
     }
     if (sqe.op_flags == 5) {
-        if ((t->caps & (kCapConsole | abi::kCapSuper)) == 0) {
+        if ((t->caps & (kCapConsole | kCapBlk | kCapNet | abi::kCapSuper)) == 0) {
             return abi::kErrPerm;
         }
         g_hal->task_grant_io(&t->ctx);

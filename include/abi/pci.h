@@ -11,6 +11,7 @@ namespace abi {
 
 // PCI Capability IDs
 constexpr uint8_t kPciCapIdPm            = 0x01u;
+constexpr uint8_t kPciCapIdAgp           = 0x02u;
 constexpr uint8_t kPciCapIdMsi           = 0x05u;
 constexpr uint8_t kPciCapIdVendor        = 0x09u;
 constexpr uint8_t kPciCapIdExp           = 0x10u; // PCI Express
@@ -181,6 +182,14 @@ constexpr uint16_t kPciVendNec      = 0x1033u; // NEC
 constexpr uint16_t kPciVendAgere    = 0x11C1u; // Agere / LSI
 constexpr uint16_t kPciVendRicoh    = 0x1180u; // Ricoh
 constexpr uint16_t kPciVendBroadcom = 0x14E4u;
+constexpr uint16_t kPciVendSis      = 0x1039u; // Silicon Integrated Systems
+constexpr uint16_t kPciVendWinbond  = 0x1050u;
+constexpr uint16_t kPciVendCompex   = 0x11F6u;
+constexpr uint16_t kPciVendKti      = 0x8E2Eu;
+constexpr uint16_t kPciVendNetvin   = 0x4A14u;
+constexpr uint16_t kPciVendSurecom  = 0x10BDu;
+constexpr uint16_t kPciVendHoltek   = 0x12C3u;
+constexpr uint16_t kPciVendProlan   = 0x8C4Au;
 constexpr uint16_t kPciDevAliM5455  = 0x5455u; // ALi / ULi M5455 AC'97 Audio Controller
 
 // IEEE 1394 OHCI FireWire Controller PCI Device IDs
@@ -244,7 +253,18 @@ constexpr uint16_t kPciDevQemuPcieHost     = 0x0008u;
 constexpr uint16_t kPciDevQemuXhci         = 0x000Du;
 constexpr uint16_t kPciDevQemuNvme         = 0x0010u;
 constexpr uint16_t kPciDevBochsVga         = 0x1111u;
+constexpr uint16_t kPciDevRealtek8029      = 0x8029u; // RTL8029 NE2000-PCI (QEMU -device ne2k_pci)
 constexpr uint16_t kPciDevRealtek8139      = 0x8139u;
+constexpr uint16_t kPciDevWinbond89C940    = 0x0940u; // Winbond W89C940 NE2000-PCI
+constexpr uint16_t kPciDevWinbond89C940F   = 0x5A5Au; // Winbond W89C940F NE2000-PCI
+constexpr uint16_t kPciDevCompexRl2000     = 0x1401u; // Compex RL2000 NE2000-PCI
+constexpr uint16_t kPciDevKtiEt32P2        = 0x3000u; // KTI ET32P2 NE2000-PCI
+constexpr uint16_t kPciDevNetvinNv5000     = 0x5000u; // NetVin NV5000SC NE2000-PCI
+constexpr uint16_t kPciDevVia86C926        = 0x0926u; // VIA 86C926 Amazon NE2000-PCI
+constexpr uint16_t kPciDevSurecomNe34      = 0x0E34u; // SureCom NE34 NE2000-PCI
+constexpr uint16_t kPciDevHoltek80232      = 0x0058u; // Holtek HT80232 NE2000-PCI
+constexpr uint16_t kPciDevHoltek80229      = 0x5598u; // Holtek HT80229 NE2000-PCI
+constexpr uint16_t kPciDevProlanNe2k       = 0x1980u; // ProLAN NE2000-PCI
 constexpr uint16_t kPciDevMatrox1064SG     = 0x051Au; // Matrox Mystique (MGA-1064SG)
 constexpr uint16_t kPciDevMatrox1064SG_2   = 0x051Eu; // Matrox Mystique 220 (MGA-1064SG)
 constexpr uint16_t kPciDevMatrox2164W      = 0x051Bu; // Matrox Millennium II PCI (MGA-2164W)
@@ -466,6 +486,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
     }
     if (vendor == kPciVendRealtek) {
         switch (device) {
+            case kPciDevRealtek8029: return "ne2k-pci";
             case kPciDevRealtek8139: return "rtl8139";
             case kPciDevRtl8111:
             case kPciDevRtl8161:

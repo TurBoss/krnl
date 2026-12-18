@@ -32,6 +32,17 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendIntel,   abi::kPciDevIntelE100_2449,  probe_e100_pci},
     {abi::kPciVendAmd,     abi::kPciDevAmdPcnet32,      probe_pcnet32_pci},
     {abi::kPciVendAmd,     abi::kPciDevAmdPcnetHome,    probe_pcnet32_pci},
+    {abi::kPciVendRealtek, abi::kPciDevRealtek8029,     probe_ne2k_pci},
+    {abi::kPciVendWinbond, abi::kPciDevWinbond89C940,   probe_ne2k_pci},
+    {abi::kPciVendWinbond, abi::kPciDevWinbond89C940F,  probe_ne2k_pci},
+    {abi::kPciVendCompex,  abi::kPciDevCompexRl2000,    probe_ne2k_pci},
+    {abi::kPciVendKti,     abi::kPciDevKtiEt32P2,       probe_ne2k_pci},
+    {abi::kPciVendNetvin,  abi::kPciDevNetvinNv5000,    probe_ne2k_pci},
+    {abi::kPciVendVia,     abi::kPciDevVia86C926,       probe_ne2k_pci},
+    {abi::kPciVendSurecom, abi::kPciDevSurecomNe34,     probe_ne2k_pci},
+    {abi::kPciVendHoltek,  abi::kPciDevHoltek80232,     probe_ne2k_pci},
+    {abi::kPciVendHoltek,  abi::kPciDevHoltek80229,     probe_ne2k_pci},
+    {abi::kPciVendProlan,  abi::kPciDevProlanNe2k,      probe_ne2k_pci},
     {abi::kPciVendRealtek, abi::kPciDevRealtek8139,     probe_rtl8139_pci},
     {abi::kPciVendRealtek, abi::kPciDevRtl8111,         probe_rtl8111_pci},
     {abi::kPciVendRealtek, abi::kPciDevRtl8161,         probe_rtl8111_pci},
@@ -227,6 +238,9 @@ void probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics) {
     scan.platform();
     for_rows([&](const char* ln, size_t ll) { scan.pci(ln, ll); });
     scan.isolated();
+    if (nics.empty()) {
+        if (NicDev* n = probe_ne2k_isa(ring)) scan.add(n, NicBus::kPlatform, 1u);
+    }
     usb_nics(scan, nics.empty() ? kServiceMs : 0u);
 }
 
