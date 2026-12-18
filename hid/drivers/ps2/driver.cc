@@ -75,9 +75,21 @@ struct Ps2Dev {
     uint8_t mouse_pkt[3]{};
     uint8_t mouse_idx = 0;
     uint8_t mouse_btns = 0;
+    uint8_t leds = 0; // bit 0: Scroll, bit 1: Num, bit 2: Caps
     // Set while a device has answered and its interrupt has not been seen: until then it is polled.
     bool kbd_silent = false, mouse_silent = false;
 };
+
+#if defined(__i386__) || defined(__x86_64__)
+void ps2_set_leds(uint8_t leds) {
+    if (!ps2_wait_in_clear()) return;
+    outb(kPs2Data, 0xEDu);
+    (void)ps2_acked(0u);
+    if (!ps2_wait_in_clear()) return;
+    outb(kPs2Data, leds & 0x07u);
+    (void)ps2_acked(0u);
+}
+#endif
 
 Ps2Dev g_ps2{};
 
@@ -126,7 +138,20 @@ void KeyboardState::feed_set1(uint8_t sc, const EventSink& sink) {
 namespace {
 
 void ps2_feed_scancode(HidDev* self, uint8_t sc, const EventSink& sink) {
-    reinterpret_cast<Ps2Dev*>(self)->keyboard.feed_set1(sc, sink);
+    auto* d = reinterpret_cast<Ps2Dev*>(self);
+#if defined(__i386__) || defined(__x86_64__)
+    if (self->hw_present && !d->keyboard.ext_e0 && d->keyboard.ext_e1_skip == 0) {
+        uint8_t bit = 0;
+        if (sc == 0x46u) bit = 0x01u;      // Scroll Lock
+        else if (sc == 0x45u) bit = 0x02u; // Num Lock
+        else if (sc == 0x3Au) bit = 0x04u; // Caps Lock
+        if (bit) {
+            d->leds ^= bit;
+            ps2_set_leds(d->leds);
+        }
+    }
+#endif
+    d->keyboard.feed_set1(sc, sink);
 }
 
 void ps2_feed_mouse_byte(HidDev* self, uint8_t b, const EventSink& sink) {
