@@ -464,6 +464,8 @@ bool Device::threed_self_test() {
     const auto* px = target_buf_.u32();
     const uint32_t outside = abi::le32_to_cpu(px[30u * kStride + 30u]);
     const uint32_t inside  = abi::le32_to_cpu(px[8u * kStride + 8u]);
+    self_test_outside_ = outside;
+    self_test_inside_  = inside;
     return (outside == kClear) && (inside != kClear);
 }
 

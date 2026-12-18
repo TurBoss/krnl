@@ -497,6 +497,8 @@ void psb_init_sgx(PoulsboDev& d) {
             .s(" rev=0x").x(d.sgx.core_rev(), 8)
             .s(" twod=").u(d.sgx.twod_ready() ? 1u : 0u)
             .s(" threed=").u(d.sgx.threed_ready() ? 1u : 0u)
+            .s(" out=0x").x(d.sgx.self_test_outside(), 8)
+            .s(" in=0x").x(d.sgx.self_test_inside(), 8)
             .s(" mapped_kb=").u(d.sgx_mapped_bytes >> 10);
     }
 }

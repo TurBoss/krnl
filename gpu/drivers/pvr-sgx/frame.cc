@@ -184,6 +184,85 @@ void synth_base_heap(uint32_t* h, const FrameConfig& cfg, UseRegs& use) {
     h[0x061] = dma_ctl(2u, 0u);
     h[0x062] = encode_doutu(use, 0x080u, 0x10u, kUseDmVertex, 0x00200000u);
     copy_u32(h + 0x06C, kPdsProgConst, sizeof(kPdsProgConst) / 4u);
+
+    // 2. Setup Record 0 & Record 1 (required by SGX535 TA before user draws:
+    //    Record 0 initializes MTE RGNCLIP=(0,0) + MTECTRL=pre-transformed and seeds Z/S;
+    //    Record 1 completes depth/stencil setup. When depth is loaded/preserved, quads are
+    //    collapsed to 0x0 so they emit MTE state without touching any depth pixels.)
+    auto write_quad = [&](uint32_t dw, float qw, float qh, float qz) {
+        static constexpr float kC[4][2] = { {0.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f} };
+        for (uint32_t v = 0; v < 4u; ++v) {
+            h[dw + v * 4u + 0u] = f32_bits(kC[v][0] * qw);
+            h[dw + v * 4u + 1u] = f32_bits(kC[v][1] * qh);
+            h[dw + v * 4u + 2u] = f32_bits(qz);
+            h[dw + v * 4u + 3u] = f32_bits(1.0f);
+        }
+    };
+    auto write_quad_idx = [&](uint32_t dw) {
+        h[dw + 0u] = 0x00010000u; // {0, 1}
+        h[dw + 1u] = 0x00030002u; // {2, 3}
+        h[dw + 2u] = 0x00010002u; // {2, 1}
+    };
+
+    const bool clear_quad = cfg.clear_depth_en && !cfg.load_depth;
+    const float qw = clear_quad ? static_cast<float>(w) : 0.0f;
+    const float qh = clear_quad ? static_cast<float>(hgt) : 0.0f;
+    const float qz = cfg.clear_depth;
+
+    // Record 0 geometry + vertex PDS + primary/secondary PDS + state block + state PDS
+    write_quad(0x006Fu, qw, qh, qz);
+    write_quad_idx(0x007Fu);
+    h[0x088] = kHeapBaseVa + 0x01BCu;
+    h[0x089] = dma_ctl(4u, 0u);
+    h[0x08C] = encode_doutu(use, 0x0A0u, 0x10u, kUseDmVertex, 0x00200000u);
+    h[0x090] = 0x00000010u;
+    copy_u32(h + 0x094, kPdsProgVtx, sizeof(kPdsProgVtx) / 4u);
+    h[0x098] = kPdsHalt;
+
+    h[0x0A0] = encode_doutu(use, 0x0C0u, 0x08u, kUseDmPixel, 0x00000000u);
+    h[0x0A8] = 0x00000020u;
+    copy_u32(h + 0x0AC, kPdsProgUse, sizeof(kPdsProgUse) / 4u);
+    h[0x0B0] = kPdsHalt;
+
+    h[0x0B1] = 0x000054C5u; // ISP A + ISP C + PDS + RGNCLIP + OutSel + MTECTRL + TexSize
+    h[0x0B2] = 0x01E00100u; // ALWAYS, depth write on, TAGWRITEDISABLE, CPRES
+    h[0x0B3] = 0x0E000000u; // ISP C
+    h[0x0B4] = pds_desc_word(kHeapBaseVa + 0x02C0u, 0u);
+    h[0x0B5] = 0x00030000u;
+    h[0x0B6] = pds_desc_word(kHeapBaseVa + 0x0280u, 12u);
+    h[0x0B7] = 0x00000000u; // RGNCLIP 0
+    h[0x0B8] = 0x00000000u; // RGNCLIP 1
+    h[0x0B9] = 0x04001000u; // OutSel: 4 floats, WPRESENT
+    h[0x0BA] = 0x00010000u; // MTECTRL: pre-transformed
+    h[0x0BB] = 0x00000000u; // TexSize
+
+    h[0x0C0] = kHeapBaseVa + 0x02C4u;
+    h[0x0C1] = dma_ctl(11u, 0u);
+    h[0x0C2] = encode_doutu(use, 0x0E0u, 0x10u, kUseDmVertex, 0x00200000u);
+    copy_u32(h + 0x0CC, kPdsProgConst, sizeof(kPdsProgConst) / 4u);
+
+    // Record 1 geometry + vertex PDS + state block + state PDS
+    write_quad(0x10F9u, qw, qh, qz);
+    write_quad(0x1109u, qw, qh, qz);
+    write_quad_idx(0x1119u);
+    h[0x1120] = kHeapBaseVa + 0x43E4u;
+    h[0x1121] = dma_ctl(4u, 0u);
+    h[0x1124] = encode_doutu(use, 0x160u, 0x10u, kUseDmVertex, 0x00200000u);
+    h[0x1128] = 0x00000010u;
+    copy_u32(h + 0x112C, kPdsProgVtx, sizeof(kPdsProgVtx) / 4u);
+    h[0x1130] = kPdsHalt;
+
+    h[0x1131] = 0x00000045u; // ISP A + ISP C + PDS
+    h[0x1132] = 0x07F00100u;
+    h[0x1133] = 0x02000000u;
+    h[0x1134] = 0x00000000u;
+    h[0x1135] = 0x00000000u;
+    h[0x1136] = 0x00000000u;
+
+    h[0x1138] = kHeapBaseVa + 0x44C4u;
+    h[0x1139] = dma_ctl(6u, 0u);
+    h[0x113A] = encode_doutu(use, 0x180u, 0x10u, kUseDmVertex, 0x00200000u);
+    copy_u32(h + 0x1144, kPdsProgConst, sizeof(kPdsProgConst) / 4u);
 }
 
 void gen_rastgeom(uint32_t* b, uint32_t w, uint32_t h) {
@@ -219,7 +298,7 @@ void gen_rastgeom(uint32_t* b, uint32_t w, uint32_t h) {
 // Build one per-draw 1 KiB slot in `heap_buf` at `slot_off` and emit its 7-dword VDM draw record.
 bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
                      const FrameConfig& cfg, const FrameDrawDesc& d,
-                     UseRegs& use, uint32_t* vdm_rec) {
+                     bool force_mte, UseRegs& use, uint32_t* vdm_rec) {
     if (slot_off + kHeapDrawSlotBytes > kHeapBytes) return false;
     uint32_t* slot = heap_buf + (slot_off / 4u);
     zero_u32(slot, kHeapDrawSlotBytes / 4u);
@@ -263,8 +342,8 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
     (void)tex_state_mode(dummy_w0, dummy_w1, dummy_s, kTexCtlCapture);
 
     for (uint32_t t = 0; t < ntex_issues; ++t) {
-        issues[t].texissue  = static_cast<uint8_t>(t);
-        issues[t].texdim    = (d.ntex > 0u) ? 2u : 1u; // TEXPROJ_RHW (2) for real tex, none (1) for dummy
+        issues[t].texissue  = static_cast<uint8_t>(t); // 0-based TC0/TC1 matching Group 14 TexSize
+        issues[t].texdim    = 3u; // TEXPROJ_T (2) matching UVT 3-float coord sets (u, v, 1.0)
         issues[t].useissue  = (t == 0u) ? static_cast<uint8_t>(kDoutiColour0) : static_cast<uint8_t>(kDoutiNone);
         issues[t].usedim    = (t == 0u) ? 4u : 1u;
         issues[t].unpacked  = 0u;
@@ -283,9 +362,8 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
     uint32_t frag_use[3]{};
     frag_use[0] = encode_doutu(use, d.frag_usse_off, d.frag_usse_size, kUseDmPixel,
                                kDoutuIterDep | kDoutuTexDep);
-    const uint32_t temps_clamped = (d.frag_ntemps > 120u) ? 120u : d.frag_ntemps;
-    frag_use[1] = (temps_clamped & 0x1Fu) << 27;
-    frag_use[2] = 0x00000020u | ((temps_clamped >> 5) & 0x7u);
+    frag_use[1] = 0u;
+    frag_use[2] = 0x00000020u;
 
     uint32_t pri_data[kPdsMaxData]{};
     uint32_t pri_code[kPdsMaxCode]{};
@@ -298,10 +376,13 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
     copy_u32(heap_buf + ((pri_pds_off + pri_coff) / 4u), pri_code, pri_nc);
 
     // 3. Build MTE per-draw state block at `state_off`
+    // Matches xpsb_heap.c 0x4F41 (15 dwords) when raster_word == 0, adding Group 12
+    // (MTECTRL with bit 16 = pre-transformed) only when culling/flatshade is active.
     const bool has_b = (d.isp_ff.a & kIspBpres) != 0u;
     const bool has_c = (d.isp_ff.a & kIspCpres) != 0u;
     const bool has_2s = (d.isp_ff.a & kIsp2Sided) != 0u;
-    const bool has_cull = (d.raster_word != 0u);
+    const bool has_mte = (d.raster_word != 0u) || force_mte;
+    const uint32_t mte_ctrl = d.raster_word | (1u << 16);
 
     uint32_t mask = (1u << 0)  // ISP A
                   | (1u << 6)  // PDS state ptr (3 dwords)
@@ -309,12 +390,11 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
                   | (1u << 9)  // Wrap (1 dword)
                   | (1u << 10) // OutSel (1 dword)
                   | (1u << 11) // WClamp (1 dword)
-                  | (1u << 14) // TexSize (1 dword)
-                  | (1u << 15);// TexFloat (1 dword)
+                  | (1u << 14);// TexSize (1 dword)
     if (has_b) mask |= (1u << 1);
     if (has_c) mask |= (1u << 2);
     if (has_2s) mask |= (1u << 3) | (1u << 4) | (1u << 5);
-    if (has_cull) mask |= (1u << 12);
+    if (has_mte) mask |= (1u << 12);
 
     uint32_t sb[24]{};
     uint32_t sn = 0u;
@@ -360,7 +440,7 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
     sb[sn++] = 0x358637BDu;
 
     // Group 12: MTE Control (cull / flatshade / pre-transformed)
-    if (has_cull) sb[sn++] = d.raster_word;
+    if (has_mte) sb[sn++] = mte_ctrl;
 
     // Group 14: TexSize (3 bits per coordinate set: 1 = UV 2 floats, 3 = UVS 3 floats)
     // We emit 3 floats per texcoord set (u, v, 1.0) matching xpsb_vtx_stride = 8 + 3*ntex.
@@ -369,9 +449,6 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
     else if (d.ntex == 2u) texsize = 0x0000002Du;   // 2 sets (UVT, UVT)
     else texsize = 0x00000005u;                     // 1 dummy set
     sb[sn++] = texsize;
-
-    // Group 15: TexFloat (all 32-bit float)
-    sb[sn++] = 0u;
 
     copy_u32(heap_buf + (state_off / 4u), sb, sn);
 
@@ -492,16 +569,38 @@ bool frame_build(const FrameConfig& cfg,
     synth_base_heap(heap_buf, cfg, use_regs);
     gen_rastgeom(rastgeom_buf, cfg.width, cfg.height);
 
-    // 2. Per-draw heap slots + VDM draw records at vtx_buf[0..]
+    // 2. Setup VDM records 0 & 1 (required by SGX535 TA before user draws)
+    //    Matches xpsb_draw_descs[0] and xpsb_draw_descs[1] word-for-word.
+    uint32_t* r0 = vtx_buf + 0u;
+    r0[0] = 0x40000000u | (((kHeapBaseVa + 0x0300u) >> 4) & 0x0FFFFFFFu);
+    r0[1] = 0x0C02A203u;
+    r0[2] = 0x81400006u;
+    r0[3] = kHeapBaseVa + 0x01FCu;
+    r0[4] = 0u;
+    r0[5] = ((kHeapBaseVa + 0x0220u) >> 4) & 0x0FFFFFFFu;
+    r0[6] = 0x02000103u;
+
+    uint32_t* r1 = vtx_buf + 7u;
+    r1[0] = 0x40000000u | (((kHeapBaseVa + 0x44E0u) >> 4) & 0x0FFFFFFFu);
+    r1[1] = 0x0C02A202u;
+    r1[2] = 0x81400006u;
+    r1[3] = kHeapBaseVa + 0x4464u;
+    r1[4] = 0u;
+    r1[5] = ((kHeapBaseVa + 0x4480u) >> 4) & 0x0FFFFFFFu;
+    r1[6] = 0x02000103u;
+
+    // 3. Per-draw heap slots + VDM draw records at vtx_buf[14..]
+    bool dirty_mte = false;
     for (uint32_t i = 0; i < ndraws; ++i) {
         const uint32_t slot_off = kHeapDrawBaseOff + i * kHeapDrawSlotBytes;
-        if (!build_draw_slot(heap_buf, slot_off, cfg, draws[i], use_regs, vtx_buf + i * 7u)) {
+        if (!build_draw_slot(heap_buf, slot_off, cfg, draws[i], dirty_mte, use_regs, vtx_buf + (2u + i) * 7u)) {
             return false;
         }
+        dirty_mte = (draws[i].raster_word != 0u);
     }
 
-    // 3. VDM terminator record (points to heap+0x180 terminate state block)
-    uint32_t* term = vtx_buf + ndraws * 7u;
+    // 4. VDM terminator record (points to heap+0x180 terminate state block)
+    uint32_t* term = vtx_buf + (2u + ndraws) * 7u;
     term[0] = 0x60000000u | (((kHeapBaseVa + 0x180u) >> 4) & 0x0FFFFFFFu);
     term[1] = 0x0C02A201u;
     term[2] = 0xC0000000u;

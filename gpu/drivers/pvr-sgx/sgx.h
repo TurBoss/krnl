@@ -90,6 +90,8 @@ public:
     uint32_t    twod_jobs() const { return twod_jobs_; }
     uint32_t    threed_frames() const { return threed_frames_; }
     uint32_t    threed_ooms() const { return threed_ooms_; }
+    uint32_t    self_test_outside() const { return self_test_outside_; }
+    uint32_t    self_test_inside() const { return self_test_inside_; }
     uint32_t    fault_count() const { return fault_count_; }
     uint32_t    last_fault_addr() const { return last_fault_addr_; }
     uint32_t    last_fault_stat() const { return last_fault_stat_; }
@@ -125,6 +127,8 @@ private:
     uint32_t    twod_jobs_ = 0;
     uint32_t    threed_frames_ = 0;
     uint32_t    threed_ooms_ = 0;
+    uint32_t    self_test_outside_ = 0;
+    uint32_t    self_test_inside_ = 0;
     uint32_t    fault_count_ = 0;
     uint32_t    last_fault_addr_ = 0;
     uint32_t    last_fault_stat_ = 0;
