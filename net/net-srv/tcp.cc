@@ -38,6 +38,8 @@ struct Conn {
     uint32_t irs = 0, rcv = 0, adv = 0; // `adv` = end of the window told to the peer
     Spans later;
     bool fin_known = false, peer_fin = false, ack_due = false;
+    uint8_t ack_segs = 0; // unacked in-order segments for RFC 5681 delayed ACK
+    uint32_t ack_at = 0;
     uint32_t fin_seq = 0;
     uint32_t die_at = 0; // of a released connection
     bool dying = false;
@@ -58,8 +60,8 @@ constexpr size_t kHdr = 20;
 constexpr uint32_t kMinRto = 200, kMaxRto = 60000, kGiveUp = 120000, kLinger = 30000, kTimeWait = 5000;
 constexpr uint32_t kSynTries = 4, kBacklog = 128;
 constexpr bool kSmall = sizeof(void*) == 4;
-constexpr uint32_t kMaxRecv = kSmall ? 65536u : 262144u;
-constexpr uint32_t kSendLimit = kSmall ? 65536u : 262144u; // a blocking write returns at this backlog
+constexpr uint32_t kMaxRecv = kSmall ? 131072u : 262144u;
+constexpr uint32_t kSendLimit = kSmall ? 131072u : 262144u; // a blocking write returns at this backlog
 constexpr uint32_t kSendMax = kSendLimit * 16u;
 constexpr uint16_t kFirstPort = 32768, kPorts = 28232;
 
@@ -271,7 +273,7 @@ void send(Conn* c, uint32_t seq, uint32_t n, uint8_t flags) {
     wr_be16(t + 14, window(c, flags & kSyn));
     if (n) ring_out(c->sbuf, c->scap, c->sat + (seq - c->una), t + hl, n);
     if (flags & kFin) c->fin_sent = true;
-    if (flags & kAck) c->ack_due = false, ++c->acks;
+    if (flags & kAck) c->ack_due = false, c->ack_segs = 0, c->ack_at = 0, ++c->acks;
     finish(hop, c->remote, t, hl + n);
 }
 
@@ -325,9 +327,9 @@ void set_mss(Conn* c, uint32_t peer) {
 
 bool receive_buffer(Conn* c, const Hop& hop) {
     uint32_t want = kMaxRecv;
-    if (hop.ifc->nic) { // what the receive ring can hold between two polls
-        want = 16384;
-        while (want < kMaxRecv && want < hop.ifc->nic->rx_ring_size * 1024u) want *= 2;
+    if (hop.ifc->nic) {
+        want = 32768;
+        while (want < kMaxRecv && want < hop.ifc->nic->rx_ring_size * 4096u) want *= 2;
     }
     for (; want >= 4096; want /= 2) {
         if (!(c->rbuf = map(want))) continue;
@@ -483,8 +485,14 @@ void data_input(Conn* c, uint32_t seq, const uint8_t* d, uint32_t n) {
     }
     if (!c->released) c->rlen += end - c->rcv;
     c->rcv = end;
-    c->ack_due = true;
-    if (filled) send_ack(c);
+    if (filled) {
+        send_ack(c);
+    } else if (++c->ack_segs >= 2u) {
+        c->ack_due = true;
+    } else if (!c->ack_at) {
+        c->ack_at = g_now + 40u;
+        wake_at(c->ack_at);
+    }
 }
 
 void serve_builtin(Conn* c) {
@@ -868,6 +876,10 @@ void tcp_timers() {
                 continue;
             }
             wake_at(c->die_at);
+        }
+        if (c->ack_segs && c->ack_at && !c->ack_due) {
+            if (due(c->ack_at)) c->ack_due = true, c->ack_at = 0, mark(c);
+            else wake_at(c->ack_at);
         }
         if (!c->timer) continue;
         if (!due(c->timer_at)) {
