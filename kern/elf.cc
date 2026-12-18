@@ -22,6 +22,8 @@ constexpr uint16_t kEmRiscv   = 243;
 
 constexpr uint32_t kPtLoad    = 1;
 constexpr uint32_t kPtDynamic = 2;
+constexpr uint32_t kPtInterp  = 3;
+constexpr uint32_t kPtPhdr    = 6;
 constexpr uint32_t kPfX = 1u << 0;
 constexpr uint32_t kPfW = 1u << 1;
 constexpr uint32_t kPfR = 1u << 2;
@@ -538,7 +540,35 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                 return res;
             }
             const auto* ph = reinterpret_cast<const Elf32Phdr*>(elf_data + static_cast<size_t>(off64));
+            if (ph->p_type == kPtInterp) {
+                if (ph->p_filesz == 0 || ph->p_filesz > sizeof(res.interp) ||
+                    !checked_range(ph->p_offset, ph->p_filesz, elf_size)) {
+                    cleanup_loaded_pages(ops, pmm, aspace, res);
+                    return res;
+                }
+                const char* src = reinterpret_cast<const char*>(elf_data + ph->p_offset);
+                size_t n = 0;
+                while (n + 1 < sizeof(res.interp) && n < ph->p_filesz && src[n] != '\0') {
+                    res.interp[n] = src[n];
+                    ++n;
+                }
+                res.interp[n] = '\0';
+                res.has_interp = (n > 0);
+                continue;
+            }
+            if (ph->p_type == kPtPhdr) {
+                res.phdr_va = static_cast<hal::VirtAddr>(bias + ph->p_vaddr);
+                continue;
+            }
+            if (ph->p_type == kPtDynamic) {
+                res.dynamic_va = static_cast<hal::VirtAddr>(bias + ph->p_vaddr);
+                continue;
+            }
             if (ph->p_type != kPtLoad) continue;
+            if (res.phdr_va == 0 && eh->e_phoff >= ph->p_offset &&
+                eh->e_phoff < ph->p_offset + ph->p_filesz) {
+                res.phdr_va = static_cast<hal::VirtAddr>(bias + ph->p_vaddr + (eh->e_phoff - ph->p_offset));
+            }
             if (!load_segment(ops, pmm, aspace, elf_data, elf_size,
                               ph->p_offset, ph->p_vaddr, ph->p_filesz, ph->p_memsz,
                               ph->p_flags, bias, static_cast<uint64_t>(user_vbase),
@@ -547,7 +577,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                 return res;
             }
         }
-        if (is_pie && !apply_pie_relocs<uint32_t, Elf32Phdr, Elf32Dyn, Elf32Rel, Elf32Rela>(
+        if (is_pie && !res.has_interp && !apply_pie_relocs<uint32_t, Elf32Phdr, Elf32Dyn, Elf32Rel, Elf32Rela>(
                 ops, elf_data, elf_size, eh->e_machine, eh->e_phoff, eh->e_phentsize, eh->e_phnum,
                 bias, static_cast<uint64_t>(user_vsize), res)) {
             cleanup_loaded_pages(ops, pmm, aspace, res);
@@ -568,6 +598,8 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
         }
         sync_code(ops, res);
         res.is_pie = is_pie;
+        res.phent = eh->e_phentsize;
+        res.phnum = eh->e_phnum;
         res.load_bias = static_cast<hal::VirtAddr>(bias);
         res.entry = static_cast<hal::VirtAddr>(entry64);
         res.ok = true;
@@ -591,7 +623,35 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                 return res;
             }
             const auto* ph = reinterpret_cast<const Elf64Phdr*>(elf_data + static_cast<size_t>(off64));
+            if (ph->p_type == kPtInterp) {
+                if (ph->p_filesz == 0 || ph->p_filesz > sizeof(res.interp) ||
+                    !checked_range(ph->p_offset, ph->p_filesz, elf_size)) {
+                    cleanup_loaded_pages(ops, pmm, aspace, res);
+                    return res;
+                }
+                const char* src = reinterpret_cast<const char*>(elf_data + ph->p_offset);
+                size_t n = 0;
+                while (n + 1 < sizeof(res.interp) && n < ph->p_filesz && src[n] != '\0') {
+                    res.interp[n] = src[n];
+                    ++n;
+                }
+                res.interp[n] = '\0';
+                res.has_interp = (n > 0);
+                continue;
+            }
+            if (ph->p_type == kPtPhdr) {
+                res.phdr_va = static_cast<hal::VirtAddr>(bias + ph->p_vaddr);
+                continue;
+            }
+            if (ph->p_type == kPtDynamic) {
+                res.dynamic_va = static_cast<hal::VirtAddr>(bias + ph->p_vaddr);
+                continue;
+            }
             if (ph->p_type != kPtLoad) continue;
+            if (res.phdr_va == 0 && eh->e_phoff >= ph->p_offset &&
+                eh->e_phoff < ph->p_offset + ph->p_filesz) {
+                res.phdr_va = static_cast<hal::VirtAddr>(bias + ph->p_vaddr + (eh->e_phoff - ph->p_offset));
+            }
             if (!load_segment(ops, pmm, aspace, elf_data, elf_size,
                               ph->p_offset, ph->p_vaddr, ph->p_filesz, ph->p_memsz,
                               ph->p_flags, bias, static_cast<uint64_t>(user_vbase),
@@ -600,7 +660,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
                 return res;
             }
         }
-        if (is_pie && !apply_pie_relocs<uint64_t, Elf64Phdr, Elf64Dyn, Elf64Rel, Elf64Rela>(
+        if (is_pie && !res.has_interp && !apply_pie_relocs<uint64_t, Elf64Phdr, Elf64Dyn, Elf64Rel, Elf64Rela>(
                 ops, elf_data, elf_size, eh->e_machine, eh->e_phoff, eh->e_phentsize, eh->e_phnum,
                 bias, static_cast<uint64_t>(user_vsize), res)) {
             cleanup_loaded_pages(ops, pmm, aspace, res);
@@ -621,6 +681,8 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
         }
         sync_code(ops, res);
         res.is_pie = is_pie;
+        res.phent = eh->e_phentsize;
+        res.phnum = eh->e_phnum;
         res.load_bias = static_cast<hal::VirtAddr>(bias);
         res.entry = static_cast<hal::VirtAddr>(entry64);
         res.ok = true;

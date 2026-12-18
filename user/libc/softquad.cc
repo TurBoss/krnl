@@ -104,12 +104,59 @@ long double double_to_quad(double d) {
     return x;
 }
 
+void quad_unpack(long double x, uint64_t* hi, uint64_t* lo) {
+    uint64_t w[2];
+    __builtin_memcpy(w, &x, sizeof(w));
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    *hi = w[0];
+    *lo = w[1];
+#else
+    *hi = w[1];
+    *lo = w[0];
+#endif
+}
+
+bool quad_isnan(uint64_t hi, uint64_t lo) {
+    const uint64_t exp = (hi >> 48) & 0x7fffu;
+    const uint64_t mant_hi = hi & ((uint64_t{1} << 48) - 1u);
+    return exp == 0x7fffu && (mant_hi != 0 || lo != 0);
+}
+
+int quad_cmp(long double a, long double b, int unord_ret) {
+    uint64_t ahi, alo, bhi, blo;
+    quad_unpack(a, &ahi, &alo);
+    quad_unpack(b, &bhi, &blo);
+    if (quad_isnan(ahi, alo) || quad_isnan(bhi, blo)) return unord_ret;
+    const uint64_t amag_hi = ahi & ~(uint64_t{1} << 63);
+    const uint64_t bmag_hi = bhi & ~(uint64_t{1} << 63);
+    if ((amag_hi | alo) == 0 && (bmag_hi | blo) == 0) return 0; // +0 == -0
+    const bool aneg = (ahi >> 63) != 0;
+    const bool bneg = (bhi >> 63) != 0;
+    if (aneg != bneg) return aneg ? -1 : 1;
+    int mag = 0;
+    if (amag_hi != bmag_hi) mag = amag_hi < bmag_hi ? -1 : 1;
+    else if (alo != blo)    mag = alo < blo ? -1 : 1;
+    return aneg ? -mag : mag;
+}
+
 } // namespace
 
 extern "C" {
 
 double __trunctfdf2(long double x) { return quad_to_double(x); }
 long double __extenddftf2(double x) { return double_to_quad(x); }
+int __unordtf2(long double a, long double b) {
+    uint64_t ahi, alo, bhi, blo;
+    quad_unpack(a, &ahi, &alo);
+    quad_unpack(b, &bhi, &blo);
+    return (quad_isnan(ahi, alo) || quad_isnan(bhi, blo)) ? 1 : 0;
+}
+int __eqtf2(long double a, long double b) { return quad_cmp(a, b, 1); }
+int __netf2(long double a, long double b) { return quad_cmp(a, b, 1); }
+int __lttf2(long double a, long double b) { return quad_cmp(a, b, 1); }
+int __letf2(long double a, long double b) { return quad_cmp(a, b, 1); }
+int __gttf2(long double a, long double b) { return quad_cmp(a, b, -1); }
+int __getf2(long double a, long double b) { return quad_cmp(a, b, -1); }
 
 #if defined(__sparc__)
 // The SPARC V9 ABI passes quad operands of its _Qp_* helpers by reference.

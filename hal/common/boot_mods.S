@@ -142,6 +142,13 @@ g_mod_pietest_start:
 g_mod_pietest_end:
 
 .balign 16
+.global g_mod_ldso_start
+.global g_mod_ldso_end
+g_mod_ldso_start:
+    .incbin "ld.so.elf"
+g_mod_ldso_end:
+
+.balign 16
 .global g_mod_libctest_start
 .global g_mod_libctest_end
 g_mod_libctest_start:

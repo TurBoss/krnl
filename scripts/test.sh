@@ -57,8 +57,9 @@ test_arch() {
     # No network device in the O2 emulation
     [[ $arch == mips64 ]] && route_pattern='127\.0\.0\.0/8 dev lo metric 0 origin kernel'
     local pie_pattern='\[sh\] pie OK \(reloc=OK dynamic_base=OK exit=0\)'
+    local dl_pattern='\[dltest\] PASS \(needed=OK ctor=OK tls=OK pthread_tls=OK dlopen=OK fork=OK\)'
     # ld.lld creates no relocatable programs for it
-    [[ $arch == sparc64 ]] && pie_pattern='\[sh\] pie SKIP'
+    [[ $arch == sparc64 ]] && pie_pattern='\[sh\] pie SKIP' && dl_pattern='\[sh\] dltest SKIP'
     rm -f build/test-disk.img
     echo "=== Testing ARCH=${arch}${2:+ -smp $cpus} ==="
     if [[ "${arch}" == "mips64" ]]; then
@@ -68,7 +69,7 @@ test_arch() {
         make --no-print-directory ARCH="${arch}" DISK_IMG=build/test-disk.img all build/test-disk.img > /dev/null
         out="$(timeout 60 make --no-print-directory ARCH="${arch}" VIRT_CPUS="$cpus" DISK_IMG=build/test-disk.img run < /dev/null 2>&1 || true)"
     fi
-    echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp)" || true
+    echo "${out}" | grep -E "^\[(kern|user|cons-srv|sh|smp|ld\.so|dltest)" || true
 
     # De-interleave kernel [kern]/[smp] UART prints that preempt cons-srv mid-line.
     sh_out=$(printf '%s\n' "${out}" | tr -d '\r' | python3 -c "import sys,re; print(re.sub(r'\[(kern|smp)\][^\n]*\n', '', sys.stdin.read()))")
@@ -147,6 +148,7 @@ test_arch() {
         '\[sh\] mmap_shared OK \(shared_fork=OK boot_elf=OK fs_mmap=OK\)' \
         '\[sh\] socketpair OK \(duplex=OK shm_pass=OK hup=OK exit=0\)' \
         "$pie_pattern" \
+        "$dl_pattern" \
         '\[sh\] demand_paging OK \(lazy=OK stack_grow=OK guard=OK exit=0\)' \
         '\[sh\] lost_memory OK \(perf=OK init=OK blk=OK killed=OK\)' \
         '\[sh\] dyn_args OK \(argc=24 exit=0\)' \

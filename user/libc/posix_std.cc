@@ -17,6 +17,7 @@
 #include "libc/sys/resource.h"
 #include "libc/getopt.h"
 #include "libc/libgen.h"
+#include "abi/dyn.h"
 #include "libc/dlfcn.h"
 
 extern "C" void* krnl_gl_get_proc_address(const char* name) __attribute__((weak));
@@ -569,8 +570,18 @@ char* mkdtemp(char* tmpl) {
     return nullptr;
 }
 
-void* dlopen(const char* filename, int /*flags*/) {
+extern "C" const abi::DlRuntimeOps* __krnl_dl_ops;
+
+void* dlopen(const char* filename, int flags) {
     g_dl_err = nullptr;
+    if (__krnl_dl_ops && __krnl_dl_ops->dlopen) {
+        void* h = __krnl_dl_ops->dlopen(filename, flags);
+        if (h) return h;
+        if (!filename || strstr(filename, "libGL") || strstr(filename, "libEGL") || strstr(filename, "libGLES")) {
+            return &g_dl_dummy_handle;
+        }
+        return nullptr;
+    }
     if (!filename || strstr(filename, "libGL") || strstr(filename, "libEGL") || strstr(filename, "libGLES")) {
         return &g_dl_dummy_handle;
     }
@@ -578,9 +589,13 @@ void* dlopen(const char* filename, int /*flags*/) {
     return nullptr;
 }
 
-void* dlsym(void* /*handle*/, const char* symbol) {
+void* dlsym(void* handle, const char* symbol) {
     g_dl_err = nullptr;
     if (!symbol) return nullptr;
+    if (__krnl_dl_ops && __krnl_dl_ops->dlsym && handle != &g_dl_dummy_handle) {
+        void* p = __krnl_dl_ops->dlsym(handle, symbol);
+        if (p) return p;
+    }
     if (krnl_gl_get_proc_address) {
         void* p = krnl_gl_get_proc_address(symbol);
         if (p) return p;
@@ -589,11 +604,18 @@ void* dlsym(void* /*handle*/, const char* symbol) {
     return nullptr;
 }
 
-int dlclose(void* /*handle*/) {
+int dlclose(void* handle) {
+    if (__krnl_dl_ops && __krnl_dl_ops->dlclose && handle != &g_dl_dummy_handle) {
+        return __krnl_dl_ops->dlclose(handle);
+    }
     return 0;
 }
 
 char* dlerror(void) {
+    if (__krnl_dl_ops && __krnl_dl_ops->dlerror) {
+        const char* e = __krnl_dl_ops->dlerror();
+        if (e) return const_cast<char*>(e);
+    }
     const char* e = g_dl_err;
     g_dl_err = nullptr;
     return const_cast<char*>(e);

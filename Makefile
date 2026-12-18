@@ -234,6 +234,26 @@ USER_PIE_CXXFLAGS := \
 	-ffunction-sections \
 	-fdata-sections
 
+USER_PIC_CXXFLAGS := \
+	--target=$(USER_TRIPLE) \
+	$(USER_PIE_AFLAGS) \
+	-ffreestanding \
+	-fPIC \
+	-ftls-model=initial-exec \
+	-Iinclude \
+	-Iuser \
+	-Wall -Wextra -Werror \
+	-std=c++20 \
+	-O2 \
+	-fno-exceptions \
+	-fno-rtti \
+	-fno-threadsafe-statics \
+	-fno-use-cxa-atexit \
+	-fno-c++-static-destructors \
+	-nostdinc++ \
+	-ffunction-sections \
+	-fdata-sections
+
 ifeq ($(INTERACTIVE),1)
 USER_CXXFLAGS += -DKRNL_INTERACTIVE=1
 endif
@@ -268,6 +288,7 @@ USER_ELFS := \
 	$(USER_DIR)/syslogd.elf \
 	$(USER_DIR)/nc.elf \
 	$(USER_DIR)/pietest.elf \
+	$(USER_DIR)/ld.so.elf \
 	$(USER_DIR)/libctest.elf \
 	$(USER_DIR)/cxxtest.elf \
 	$(USER_DIR)/smttest.elf \
@@ -481,10 +502,17 @@ endif
 endif
 
 IMAGE_DIR := build/$(ARCH)/image
-EXT2_SIZE_MIB := 12
-$(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS)
+EXT2_SIZE_MIB := 20
+ifneq ($(ARCH),sparc64)
+EXT2_SHARED_LIBS := build/$(ARCH)/libc.so build/$(ARCH)/libGL.so build/$(ARCH)/libSDL.so build/$(ARCH)/libfoo.so build/$(ARCH)/libbar.so
+EXT2_DYN_BINS := $(USER_DIR)/dltest.elf
+else
+EXT2_SHARED_LIBS :=
+EXT2_DYN_BINS :=
+endif
+$(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHARED_LIBS) $(EXT2_DYN_BINS)
 	@rm -rf $@ $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img
-	@mkdir -p $(dir $@) $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv $(IMAGE_DIR)/ext2root/var/log
+	@mkdir -p $(dir $@) $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv $(IMAGE_DIR)/ext2root/lib $(IMAGE_DIR)/ext2root/var/log
 	@truncate -s $$((1 + $(EXT2_SIZE_MIB)))M $@
 	@printf 'Welcome to krnl planB ext2!\n' > $(IMAGE_DIR)/ext2root/etc/motd
 	@printf 'hello from real Linux ext2!' > $(IMAGE_DIR)/ext2root/etc/hello.txt
@@ -500,6 +528,14 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS)
 		cp $(USER_DIR)/$$b.elf $(IMAGE_DIR)/ext2root/bin/$$b; \
 		chmod 755 $(IMAGE_DIR)/ext2root/bin/$$b; \
 	done
+	@set -e; for lib in $(EXT2_SHARED_LIBS); do \
+		$(BOOT_STRIP) -o $(IMAGE_DIR)/ext2root/lib/$$(basename $$lib) $$lib; \
+		chmod 755 $(IMAGE_DIR)/ext2root/lib/$$(basename $$lib); \
+	done
+	@if [ -n "$(EXT2_DYN_BINS)" ]; then \
+		$(BOOT_STRIP) -o $(IMAGE_DIR)/ext2root/bin/dltest $(USER_DIR)/dltest.elf; \
+		chmod 755 $(IMAGE_DIR)/ext2root/bin/dltest; \
+	fi
 	@cp $(USER_DIR)/e1000-drv.elf $(IMAGE_DIR)/ext2root/drv/e1000-drv
 	@cp $(USER_DIR)/virtio-net-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-net-drv
 	@set -e; for d in $(USB_NET_DRVS); do cp $(USER_DIR)/$$d-drv.elf $(IMAGE_DIR)/ext2root/drv/$$d-drv; done
@@ -633,7 +669,11 @@ $(USER_DIR)/libc_posix_std.o: user/libc/posix_std.cc include/libc/stdio.h includ
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(LIBC_LIB): $(USER_DIR)/libc.o $(USER_DIR)/libc_fltconv.o $(USER_DIR)/libc_stdlib_ext.o $(USER_DIR)/libc_math.o $(USER_DIR)/libc_math_c99.o $(USER_DIR)/libc_fenv.o $(USER_DIR)/libc_softquad.o $(USER_DIR)/libc_scanf.o $(USER_DIR)/libc_posix.o $(USER_DIR)/libc_calendar.o $(USER_DIR)/libc_socket.o $(USER_DIR)/libc_posix_std.o $(USER_DIR)/libc_pthread.o
+$(USER_DIR)/libc_crt1.o: user/libc/crt1.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
+
+$(LIBC_LIB): $(USER_DIR)/libc_crt1.o $(USER_DIR)/libc.o $(USER_DIR)/libc_fltconv.o $(USER_DIR)/libc_stdlib_ext.o $(USER_DIR)/libc_math.o $(USER_DIR)/libc_math_c99.o $(USER_DIR)/libc_fenv.o $(USER_DIR)/libc_softquad.o $(USER_DIR)/libc_scanf.o $(USER_DIR)/libc_posix.o $(USER_DIR)/libc_calendar.o $(USER_DIR)/libc_socket.o $(USER_DIR)/libc_posix_std.o $(USER_DIR)/libc_pthread.o
 	rm -f $@ && $(AR) rcs $@ $^
 
 LIBCXX_HEADERS := $(wildcard include/c++/*)
@@ -989,6 +1029,134 @@ else
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/pietest/main.cc -o $(USER_DIR)/pietest.o
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o
 endif
+
+$(USER_DIR)/ld.so.elf: user/ldso/main.cc include/abi/dyn.h user/common/ring_client.h $(ABI_HDRS) user/user_pie.ld $(USER_LD)
+	@mkdir -p $(dir $@)
+ifeq ($(ARCH),sparc64)
+	$(CXX) $(USER_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o
+else
+	$(CXX) $(USER_PIE_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
+	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o
+endif
+
+# Shared objects (Phase 1): PIC builds of libc.so, libGL.so, libSDL.so, and dynamic linker tests
+PIC_DIR := $(USER_DIR)/pic
+LIBC_PIC_SRCS := libc fltconv stdlib_ext math math_c99 fenv softquad scanf posix_ext calendar socket posix_std pthread
+LIBC_PIC_OBJS := $(patsubst %,$(PIC_DIR)/libc_%.o,$(LIBC_PIC_SRCS)) $(PIC_DIR)/libusr_alloc.o $(PIC_DIR)/libusr_context.o
+ifneq ($(filter x86 ppc,$(ARCH)),)
+LIBC_PIC_OBJS += $(PIC_DIR)/libusr_div64.o
+endif
+ifeq ($(ARCH),ppc)
+LIBC_PIC_OBJS += $(PIC_DIR)/libusr_ppc_float.o
+endif
+
+$(PIC_DIR)/crt1.o: user/libc/crt1.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Iinclude/libc -c $< -o $@
+
+$(PIC_DIR)/libc_%.o: user/libc/%.cc $(LIBC_HDRS) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Iinclude/libc -c $< -o $@
+
+$(PIC_DIR)/libusr_mem.o: user/libusr/mem.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
+
+$(PIC_DIR)/libusr_alloc.o: user/libusr/alloc.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
+
+$(PIC_DIR)/libusr_context.o: user/libusr/context.S
+	@mkdir -p $(dir $@)
+	$(CXX) --target=$(USER_TRIPLE) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
+
+$(PIC_DIR)/libusr_div64.o: user/libusr/div64.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
+
+$(PIC_DIR)/libusr_ppc_float.o: user/libusr/ppc_float.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
+
+build/$(ARCH)/libc.so: $(LIBC_PIC_OBJS)
+	@mkdir -p $(dir $@)
+	$(LD) -shared -z now -z max-page-size=4096 --soname=libc.so -nostdlib -o $@ $^
+
+GL_PIC_NAMES := ctx drm fbo glsl variants pixels eval select compress vao ext sampler multisample integer xfb ubo storage tess subroutine debug robust texbuf core sync blend arb ifmt sso bind dsa viewport resource image fixed glut
+GLSL_PIC_SRCS := binary builtins decimal eval join link lower opt parse pp spirv util
+GLSL_PIC_OBJS := $(patsubst %,$(PIC_DIR)/gpu_glsl_%.o,$(GLSL_PIC_SRCS))
+GL_PIC_OBJS := $(patsubst %,$(PIC_DIR)/gl_%.o,$(GL_PIC_NAMES)) \
+	$(PIC_DIR)/gpu_bc.o $(PIC_DIR)/gpu_pipe.o $(PIC_DIR)/gpu_sw_tnl.o \
+	$(PIC_DIR)/gpu_shader_spirv.o $(PIC_DIR)/gpu_shader_ir.o $(PIC_DIR)/gl_shader_interp.o $(PIC_DIR)/gpu_shader_arb.o \
+	$(GLSL_PIC_OBJS)
+
+$(patsubst %,$(PIC_DIR)/gl_%.o,$(GL_PIC_NAMES)): $(PIC_DIR)/gl_%.o: gpu/gl/gl_%.cc gpu/gl/gl.h gpu/gl/gl_int.h gpu/gl/gl_pipe.h $(GPU_CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Igpu -c $< -o $@
+
+$(PIC_DIR)/gpu_bc.o: gpu/core/util/bc.cc $(GPU_CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Igpu -c $< -o $@
+
+$(PIC_DIR)/gpu_pipe.o: gpu/core/pipe.cc $(GPU_CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Igpu -c $< -o $@
+
+$(PIC_DIR)/gpu_sw_tnl.o: gpu/drivers/common/tnl.cc $(GPU_CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Igpu -c $< -o $@
+
+$(PIC_DIR)/gpu_shader_spirv.o: gpu/core/shader/spirv.cc $(GPU_CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Igpu -c $< -o $@
+
+$(PIC_DIR)/gpu_shader_ir.o: gpu/core/shader/ir.cc $(GPU_CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Igpu -c $< -o $@
+
+$(PIC_DIR)/gl_shader_interp.o: gpu/core/shader/interp.cc $(GPU_CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Os -Igpu -c $< -o $@
+
+$(PIC_DIR)/gpu_shader_arb.o: gpu/core/shader/arb.cc $(GPU_CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Igpu -c $< -o $@
+
+$(GLSL_PIC_OBJS): $(PIC_DIR)/gpu_glsl_%.o: gpu/core/shader/glsl/%.cc gpu/core/shader/glsl/internal.h $(GPU_CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Igpu -c $< -o $@
+
+build/$(ARCH)/libGL.so: $(GL_PIC_OBJS) build/$(ARCH)/libc.so
+	@mkdir -p $(dir $@)
+	$(LD) -shared -z now -z max-page-size=4096 --soname=libGL.so -nostdlib -o $@ $(GL_PIC_OBJS) build/$(ARCH)/libc.so
+
+$(PIC_DIR)/sdl.o: user/libsdl/sdl.cc include/SDL/SDL.h $(ABI_HDRS) $(LIBC_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Iinclude/libc -c $< -o $@
+
+$(PIC_DIR)/sdl_render.o: user/libsdl/sdl_render.cc user/common/drm2d.h include/SDL/SDL.h $(ABI_HDRS) $(LIBC_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -Iinclude/libc -c $< -o $@
+
+build/$(ARCH)/libSDL.so: $(PIC_DIR)/sdl.o $(PIC_DIR)/sdl_render.o build/$(ARCH)/libGL.so build/$(ARCH)/libc.so
+	@mkdir -p $(dir $@)
+	$(LD) -shared -z now -z max-page-size=4096 --soname=libSDL.so -nostdlib -o $@ $(PIC_DIR)/sdl.o $(PIC_DIR)/sdl_render.o build/$(ARCH)/libGL.so build/$(ARCH)/libc.so
+
+build/$(ARCH)/libfoo.so: user/dltest/libfoo.cc
+	@mkdir -p $(dir $@) $(PIC_DIR)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $(PIC_DIR)/libfoo.o
+	$(LD) -shared -z now -z max-page-size=4096 --soname=libfoo.so -nostdlib -o $@ $(PIC_DIR)/libfoo.o
+
+build/$(ARCH)/libbar.so: user/dltest/libbar.cc
+	@mkdir -p $(dir $@) $(PIC_DIR)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $(PIC_DIR)/libbar.o
+	$(LD) -shared -z now -z max-page-size=4096 --soname=libbar.so -nostdlib -o $@ $(PIC_DIR)/libbar.o
+
+$(USER_DIR)/dltest.elf: user/dltest/main.cc $(PIC_DIR)/crt1.o build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIE_CXXFLAGS) -Iinclude/libc -c user/dltest/main.cc -o $(PIC_DIR)/dltest.o
+	$(LD) -pie -z now -z max-page-size=4096 --dynamic-linker=/boot/ld.so -nostdlib -o $@ $(PIC_DIR)/crt1.o $(PIC_DIR)/dltest.o build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
 
 $(USER_DIR)/libctest.elf: user/libctest/main.cc user/libctest/jump.cc user/libctest/serve.cc user/common/ring_client.h user/common/shm_map.h include/libc/math.h include/libc/setjmp.h include/libc/time.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -1683,6 +1851,8 @@ sdk: $(SDK_LIBS)
 	echo 'KRNL_CFLAGS := --target=$(USER_TRIPLE) $(USER_AFLAGS) -ffreestanding -fno-pic -fno-pie -ftls-model=local-exec -ffunction-sections -fdata-sections -nostdinc $(foreach d,include/libc include include/SDL,-isystem $(CURDIR)/$(d)) -isystem $(shell clang -print-resource-dir)/include'; \
 	echo 'KRNL_CXXFLAGS := $$(KRNL_CFLAGS) -isystem $(CURDIR)/user -std=c++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -fno-c++-static-destructors -nostdinc++'; \
 	echo 'KRNL_LDFLAGS := -T $(CURDIR)/$(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib'; \
+	echo 'KRNL_DYN_LDFLAGS := -pie -z now -z max-page-size=4096 --dynamic-linker=/boot/ld.so -nostdlib $(CURDIR)/$(PIC_DIR)/crt1.o'; \
+	echo 'KRNL_SHARED_LIBS := $(CURDIR)/build/$(ARCH)/libSDL.so $(CURDIR)/build/$(ARCH)/libGL.so $(CURDIR)/build/$(ARCH)/libc.so'; \
 	echo 'KRNL_LIBS := $(addprefix $(CURDIR)/,$(SDK_LIBS))'; \
 	echo 'KRNL_SDL_LIB := $(CURDIR)/$(USER_SDL_LIB)'; \
 	echo 'KRNL_HEADERS := $$(shell find $(CURDIR)/include $(CURDIR)/user/common -name "*.h")'; } > $(SDK_MK).new

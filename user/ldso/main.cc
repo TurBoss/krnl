@@ -1,0 +1,1407 @@
+// Freestanding ELF32/ELF64 dynamic linker (ld.so) for krnl
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "abi/dyn.h"
+#include "abi/ring.h"
+#include "../common/ring_client.h"
+
+namespace {
+
+// ---- Minimal freestanding helpers (no libc dependency) ----
+
+static int scmp(const char* a, const char* b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return static_cast<int>(static_cast<unsigned char>(*a)) -
+           static_cast<int>(static_cast<unsigned char>(*b));
+}
+
+static void scpy(char* dst, size_t cap, const char* src) {
+    size_t i = 0;
+    while (src && src[i] && i + 1 < cap) { dst[i] = src[i]; ++i; }
+    if (cap > 0) dst[i] = '\0';
+}
+
+static void mcpy(void* dst, const void* src, size_t n) {
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+}
+
+static void mzero(void* dst, size_t n) {
+    auto* d = static_cast<uint8_t*>(dst);
+    for (size_t i = 0; i < n; ++i) d[i] = 0;
+}
+
+static uintptr_t align_up(uintptr_t v, uintptr_t a) {
+    if (a <= 1) return v;
+    return (v + a - 1u) & ~(a - 1u);
+}
+
+static uintptr_t align_down(uintptr_t v, uintptr_t a) {
+    if (a <= 1) return v;
+    return v & ~(a - 1u);
+}
+
+// ---- ELF32 / ELF64 structures ----
+
+constexpr uint32_t kPtLoad     = 1;
+constexpr uint32_t kPtDynamic  = 2;
+constexpr uint32_t kPtTls      = 7;
+constexpr uint32_t kPtGnuRelro = 0x6474e552u;
+
+constexpr uint32_t kPfX = 1u << 0;
+constexpr uint32_t kPfW = 1u << 1;
+constexpr uint32_t kPfR = 1u << 2;
+
+constexpr int64_t kDtNull        = 0;
+constexpr int64_t kDtNeeded      = 1;
+constexpr int64_t kDtPltrelsz    = 2;
+constexpr int64_t kDtHash        = 4;
+constexpr int64_t kDtStrtab      = 5;
+constexpr int64_t kDtSymtab      = 6;
+constexpr int64_t kDtRela        = 7;
+constexpr int64_t kDtRelasz      = 8;
+constexpr int64_t kDtRelaent     = 9;
+constexpr int64_t kDtStrsz       = 10;
+constexpr int64_t kDtInit        = 12;
+constexpr int64_t kDtFini        = 13;
+constexpr int64_t kDtSoname      = 14;
+constexpr int64_t kDtRel         = 17;
+constexpr int64_t kDtRelsz       = 18;
+constexpr int64_t kDtRelent      = 19;
+constexpr int64_t kDtPltrel      = 20;
+constexpr int64_t kDtJmprel      = 23;
+constexpr int64_t kDtInitArray   = 25;
+constexpr int64_t kDtFiniArray   = 26;
+constexpr int64_t kDtInitArraysz = 27;
+constexpr int64_t kDtFiniArraysz = 28;
+constexpr int64_t kDtGnuHash     = 0x6ffffef5LL;
+
+constexpr uint8_t kStbLocal  = 0;
+constexpr uint8_t kStbWeak   = 2;
+constexpr uint16_t kShnUndef = 0;
+
+#if __SIZEOF_POINTER__ == 8
+struct ElfEhdr {
+    uint8_t  e_ident[16];
+    uint16_t e_type;
+    uint16_t e_machine;
+    uint32_t e_version;
+    uint64_t e_entry;
+    uint64_t e_phoff;
+    uint64_t e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize;
+    uint16_t e_phentsize;
+    uint16_t e_phnum;
+};
+struct ElfPhdr {
+    uint32_t p_type;
+    uint32_t p_flags;
+    uint64_t p_offset;
+    uint64_t p_vaddr;
+    uint64_t p_paddr;
+    uint64_t p_filesz;
+    uint64_t p_memsz;
+    uint64_t p_align;
+};
+struct ElfDyn {
+    int64_t  d_tag;
+    uint64_t d_val;
+};
+struct ElfSym {
+    uint32_t st_name;
+    uint8_t  st_info;
+    uint8_t  st_other;
+    uint16_t st_shndx;
+    uint64_t st_value;
+    uint64_t st_size;
+};
+struct ElfRel {
+    uint64_t r_offset;
+    uint64_t r_info;
+};
+struct ElfRela {
+    uint64_t r_offset;
+    uint64_t r_info;
+    int64_t  r_addend;
+};
+static inline uint32_t elf_r_sym(uint64_t info) { return static_cast<uint32_t>(info >> 32); }
+static inline uint32_t elf_r_type(uint64_t info) {
+#if defined(__mips__)
+    return static_cast<uint32_t>(info & 0xFFu);
+#else
+    return static_cast<uint32_t>(info & 0xFFFFFFFFu);
+#endif
+}
+#else
+struct ElfEhdr {
+    uint8_t  e_ident[16];
+    uint16_t e_type;
+    uint16_t e_machine;
+    uint32_t e_version;
+    uint32_t e_entry;
+    uint32_t e_phoff;
+    uint32_t e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize;
+    uint16_t e_phentsize;
+    uint16_t e_phnum;
+};
+struct ElfPhdr {
+    uint32_t p_type;
+    uint32_t p_offset;
+    uint32_t p_vaddr;
+    uint32_t p_paddr;
+    uint32_t p_filesz;
+    uint32_t p_memsz;
+    uint32_t p_flags;
+    uint32_t p_align;
+};
+struct ElfDyn {
+    int32_t  d_tag;
+    uint32_t d_val;
+};
+struct ElfSym {
+    uint32_t st_name;
+    uint32_t st_value;
+    uint32_t st_size;
+    uint8_t  st_info;
+    uint8_t  st_other;
+    uint16_t st_shndx;
+};
+struct ElfRel {
+    uint32_t r_offset;
+    uint32_t r_info;
+};
+struct ElfRela {
+    uint32_t r_offset;
+    uint32_t r_info;
+    int32_t  r_addend;
+};
+static inline uint32_t elf_r_sym(uint32_t info) { return info >> 8; }
+static inline uint32_t elf_r_type(uint32_t info) { return info & 0xFFu; }
+#endif
+
+// ---- Global dynamic linker state ----
+
+constexpr size_t kMaxMods   = 64;
+constexpr size_t kMaxNeeded = 16;
+constexpr uintptr_t kTlsAlign = 64;
+
+struct Module {
+    bool      active;
+    bool      relocated;
+    bool      inited;
+    bool      global;
+    int       refcount;
+    char      name[64];
+    char      soname[64];
+    uintptr_t base;
+    uintptr_t map_lo;
+    uintptr_t map_hi;
+    const ElfDyn*   dynamic;
+    const ElfSym*   symtab;
+    const char*     strtab;
+    size_t          strsz;
+    const uint32_t* hash;
+    const uint32_t* gnu_hash;
+    uintptr_t rela, relasz, relaent;
+    uintptr_t rel, relsz, relent;
+    uintptr_t jmprel, pltrelsz, pltrel;
+    uintptr_t init_fn, init_array, init_arraysz;
+    uintptr_t fini_fn, fini_array, fini_arraysz;
+    uintptr_t tls_image;
+    size_t    tls_filesz;
+    size_t    tls_memsz;
+    size_t    tls_align;
+    intptr_t  tls_offset;
+    uintptr_t relro_va;
+    size_t    relro_sz;
+    uint32_t  seg_shms[8];
+    size_t    seg_shm_count;
+    uint32_t  needed_offs[kMaxNeeded];
+    size_t    needed_count;
+};
+
+static Module g_mods[kMaxMods];
+static size_t g_mod_count = 0;
+static size_t g_pagesz = 4096;
+static size_t g_static_tls_total = 0;
+static char g_last_err[128];
+static bool g_has_err = false;
+
+static void set_err(const char* a, const char* b = nullptr) {
+    size_t p = 0;
+    auto app = [&](const char* s) {
+        while (s && *s && p + 1 < sizeof(g_last_err)) g_last_err[p++] = *s++;
+    };
+    app(a);
+    if (b) { app(": "); app(b); }
+    g_last_err[p] = '\0';
+    g_has_err = true;
+}
+
+static void log_err(abi::IoRing& ring, const char* a, const char* b = nullptr) {
+    char buf[192];
+    size_t p = 0;
+    auto app = [&](const char* s) {
+        while (s && *s && p + 1 < sizeof(buf)) buf[p++] = *s++;
+    };
+    app("[ld.so] ");
+    app(a);
+    if (b) { app(": "); app(b); }
+    if (p + 1 < sizeof(buf)) buf[p++] = '\n';
+    int32_t fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
+    if (fd >= 0) {
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
+                                                 reinterpret_cast<uintptr_t>(buf), static_cast<uint32_t>(p), 0, 0));
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+    }
+}
+
+// ---- Kernel ring wrappers ----
+
+static void* sys_mmap(abi::IoRing& ring, uintptr_t hint, size_t len, uint32_t flags) {
+    uint64_t out_va = 0;
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kMap, 0, hint, static_cast<uint32_t>(len), flags, 10);
+    sq.aux[0] = reinterpret_cast<uintptr_t>(&out_va);
+    if (usr::ring_call(ring, sq) != abi::kErrOk || out_va == 0) return nullptr;
+    return reinterpret_cast<void*>(static_cast<uintptr_t>(out_va));
+}
+
+static void sys_munmap(abi::IoRing& ring, uintptr_t va, size_t len) {
+    if (va == 0 || len == 0) return;
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kUnmap, 0, va, static_cast<uint32_t>(len), 0, 11);
+    (void)usr::ring_call(ring, sq);
+}
+
+static bool sys_mprotect(abi::IoRing& ring, uintptr_t va, size_t len, uint32_t prot) {
+    if (len == 0) return true;
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kProtect, 0, va, static_cast<uint32_t>(len), prot, 12);
+    return usr::ring_call(ring, sq) == abi::kErrOk;
+}
+
+static size_t cstr_len(const char* s) {
+    size_t n = 0;
+    while (s && s[n] != '\0') ++n;
+    return n;
+}
+
+static int32_t shm_cache_lookup(abi::IoRing& ring, const char* key, size_t key_len, uint64_t tag) {
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kShmCache, 0, reinterpret_cast<uintptr_t>(key),
+                                static_cast<uint32_t>(key_len), abi::kShmCacheLookup, 16);
+    sq.offset = tag;
+    return usr::ring_call(ring, sq);
+}
+
+static int32_t shm_cache_publish(abi::IoRing& ring, uint32_t sid, const char* key, size_t key_len, uint64_t tag) {
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kShmCache, sid, reinterpret_cast<uintptr_t>(key),
+                                static_cast<uint32_t>(key_len), abi::kShmCachePublish, 17);
+    sq.offset = tag;
+    return usr::ring_call(ring, sq);
+}
+
+static bool shm_map_fixed(abi::IoRing& ring, uint32_t sid, uintptr_t va, size_t len, uint32_t prot) {
+    uint64_t out_va = 0;
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kShmMap, sid, va, static_cast<uint32_t>(len), prot, 18);
+    sq.aux[0] = reinterpret_cast<uintptr_t>(&out_va);
+    return usr::ring_call(ring, sq) == abi::kErrOk && out_va == va;
+}
+
+static uint32_t g_read_shm_id = 0;
+static uint8_t* g_read_shm_buf = nullptr;
+constexpr size_t kReadShmBytes = 65536u;
+
+static bool ensure_read_shm(abi::IoRing& ring) {
+    if (g_read_shm_buf) return true;
+    const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kReadShmBytes, 0, 14));
+    if (sid <= 0) return false;
+    const uintptr_t va = usr::shm_map(ring, static_cast<uint32_t>(sid));
+    if (va == 0) {
+        (void)usr::shm_unmap(ring, static_cast<uint32_t>(sid));
+        return false;
+    }
+    g_read_shm_id = static_cast<uint32_t>(sid);
+    g_read_shm_buf = reinterpret_cast<uint8_t*>(va);
+    return true;
+}
+
+static int32_t ring_call_retry(abi::IoRing& ring, const abi::Sqe& sq) {
+    int32_t r;
+    while ((r = usr::ring_call(ring, sq)) == abi::kErrAgain) {}
+    return r;
+}
+
+static bool sys_read_exact(abi::IoRing& ring, int32_t fd, uint64_t off, void* dst, size_t len) {
+    auto* p = static_cast<uint8_t*>(dst);
+    size_t done = 0;
+    const bool have_shm = ensure_read_shm(ring);
+    while (done < len) {
+        size_t chunk = len - done;
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 0, 0, 13);
+        sq.aux[1] = off + done;
+        bool did_shm = false;
+        if (have_shm) {
+            if (chunk > kReadShmBytes) chunk = kReadShmBytes;
+            sq.len = static_cast<uint32_t>(chunk);
+            sq.flags = static_cast<uint8_t>(abi::kSqeFlagWaitReply | abi::kSqeFlagShm);
+            sq.aux[0] = g_read_shm_id;
+            did_shm = true;
+        } else {
+            if (chunk > sizeof(abi::IpcMsg::data)) chunk = sizeof(abi::IpcMsg::data);
+            sq.addr = reinterpret_cast<uintptr_t>(p + done);
+            sq.len = static_cast<uint32_t>(chunk);
+            sq.flags = abi::kSqeFlagWaitReply;
+        }
+        int32_t r = ring_call_retry(ring, sq);
+        if (r < 0 && did_shm) {
+            // Fallback to inline read (e.g. kernel-served /boot files).
+            size_t small = len - done;
+            if (small > 4096u) small = 4096u;
+            sq.addr = reinterpret_cast<uintptr_t>(p + done);
+            sq.len = static_cast<uint32_t>(small);
+            sq.flags = 0;
+            sq.aux[0] = 0;
+            did_shm = false;
+            r = ring_call_retry(ring, sq);
+        }
+        if (r <= 0) return false;
+        const size_t got = static_cast<size_t>(r) < chunk ? static_cast<size_t>(r) : chunk;
+        if (did_shm) mcpy(p + done, g_read_shm_buf, got);
+        done += got;
+    }
+    return true;
+}
+
+// ---- ELF hash functions ----
+
+static uint32_t sysv_hash(const char* name) {
+    uint32_t h = 0;
+    for (const auto* s = reinterpret_cast<const unsigned char*>(name); *s; ++s) {
+        h = (h << 4) + *s;
+        const uint32_t g = h & 0xF0000000u;
+        if (g) h ^= g >> 24;
+        h &= ~g;
+    }
+    return h;
+}
+
+static uint32_t gnu_hash_fn(const char* name) {
+    uint32_t h = 5381u;
+    for (const auto* s = reinterpret_cast<const unsigned char*>(name); *s; ++s) {
+        h = (h << 5) + h + *s;
+    }
+    return h;
+}
+
+static const ElfSym* find_sym_in_mod(const Module& m, const char* name) {
+    if (!m.symtab || !m.strtab) return nullptr;
+    if (m.gnu_hash) {
+        const uint32_t nbuckets  = m.gnu_hash[0];
+        const uint32_t symoffset = m.gnu_hash[1];
+        const uint32_t bloom_sz  = m.gnu_hash[2];
+        const uint32_t bloom_sh  = m.gnu_hash[3];
+        if (nbuckets == 0 || bloom_sz == 0) return nullptr;
+        const auto* bloom = reinterpret_cast<const uintptr_t*>(m.gnu_hash + 4);
+        const auto* buckets = reinterpret_cast<const uint32_t*>(bloom + bloom_sz);
+        const uint32_t* chains = buckets + nbuckets;
+
+        const uint32_t h = gnu_hash_fn(name);
+        constexpr unsigned kWordBits = sizeof(uintptr_t) * 8u;
+        const uintptr_t word = bloom[(h / kWordBits) % bloom_sz];
+        const uintptr_t mask = (static_cast<uintptr_t>(1) << (h % kWordBits)) |
+                               (static_cast<uintptr_t>(1) << ((h >> bloom_sh) % kWordBits));
+        if ((word & mask) != mask) return nullptr;
+
+        uint32_t idx = buckets[h % nbuckets];
+        if (idx < symoffset) return nullptr;
+        for (;;) {
+            const uint32_t ch = chains[idx - symoffset];
+            if ((ch | 1u) == (h | 1u)) {
+                const ElfSym* sym = &m.symtab[idx];
+                if (sym->st_shndx != kShnUndef && scmp(m.strtab + sym->st_name, name) == 0) {
+                    return sym;
+                }
+            }
+            if (ch & 1u) break;
+            ++idx;
+        }
+        return nullptr;
+    }
+    if (m.hash) {
+        const uint32_t nbuckets = m.hash[0];
+        const uint32_t nchain   = m.hash[1];
+        if (nbuckets == 0 || nchain == 0) return nullptr;
+        const uint32_t* buckets = m.hash + 2;
+        const uint32_t* chains  = buckets + nbuckets;
+        const uint32_t h = sysv_hash(name);
+        for (uint32_t idx = buckets[h % nbuckets]; idx != 0 && idx < nchain; idx = chains[idx]) {
+            const ElfSym* sym = &m.symtab[idx];
+            if (sym->st_shndx != kShnUndef && scmp(m.strtab + sym->st_name, name) == 0) {
+                return sym;
+            }
+        }
+    }
+    return nullptr;
+}
+
+static bool lookup_symbol(const char* name, const Module* skip_mod,
+                          const Module* extra_mod,
+                          uintptr_t* out_addr, const Module** out_mod,
+                          const ElfSym** out_sym) {
+    const Module* weak_mod = nullptr;
+    const ElfSym* weak_sym = nullptr;
+    for (size_t i = 0; i < g_mod_count; ++i) {
+        const Module& m = g_mods[i];
+        if (!m.active || &m == skip_mod) continue;
+        if (!m.global && &m != extra_mod) continue;
+        const ElfSym* sym = find_sym_in_mod(m, name);
+        if (!sym) continue;
+        const uint8_t bind = static_cast<uint8_t>(sym->st_info >> 4);
+        if (bind == kStbLocal) continue;
+        if (bind == kStbWeak) {
+            if (!weak_sym) { weak_sym = sym; weak_mod = &m; }
+            continue;
+        }
+        if (out_addr) *out_addr = m.base + static_cast<uintptr_t>(sym->st_value);
+        if (out_mod)  *out_mod  = &m;
+        if (out_sym)  *out_sym  = sym;
+        return true;
+    }
+    if (weak_sym && weak_mod) {
+        if (out_addr) *out_addr = weak_mod->base + static_cast<uintptr_t>(weak_sym->st_value);
+        if (out_mod)  *out_mod  = weak_mod;
+        if (out_sym)  *out_sym  = weak_sym;
+        return true;
+    }
+    return false;
+}
+
+// ---- Dynamic section parsing ----
+
+static uintptr_t dyn_ptr(const Module& m, uintptr_t val) {
+    // Some linkers emit unadjusted vaddrs, others pre-adjusted; on ET_DYN vaddrs < base need +base.
+    if (val == 0) return 0;
+    return (m.base != 0 && val < m.base) ? (m.base + val) : val;
+}
+
+static void parse_dynamic(Module& m) {
+    if (!m.dynamic) return;
+    uint32_t soname_off = 0;
+    for (const ElfDyn* d = m.dynamic; d->d_tag != kDtNull; ++d) {
+        const auto val = static_cast<uintptr_t>(d->d_val);
+        switch (d->d_tag) {
+            case kDtStrtab:      m.strtab = reinterpret_cast<const char*>(dyn_ptr(m, val)); break;
+            case kDtStrsz:       m.strsz = val; break;
+            case kDtSymtab:      m.symtab = reinterpret_cast<const ElfSym*>(dyn_ptr(m, val)); break;
+            case kDtHash:        m.hash = reinterpret_cast<const uint32_t*>(dyn_ptr(m, val)); break;
+            case kDtGnuHash:     m.gnu_hash = reinterpret_cast<const uint32_t*>(dyn_ptr(m, val)); break;
+            case kDtRela:        m.rela = dyn_ptr(m, val); break;
+            case kDtRelasz:      m.relasz = val; break;
+            case kDtRelaent:     m.relaent = val; break;
+            case kDtRel:         m.rel = dyn_ptr(m, val); break;
+            case kDtRelsz:       m.relsz = val; break;
+            case kDtRelent:      m.relent = val; break;
+            case kDtJmprel:      m.jmprel = dyn_ptr(m, val); break;
+            case kDtPltrelsz:    m.pltrelsz = val; break;
+            case kDtPltrel:      m.pltrel = val; break;
+            case kDtInit:        m.init_fn = dyn_ptr(m, val); break;
+            case kDtFini:        m.fini_fn = dyn_ptr(m, val); break;
+            case kDtInitArray:   m.init_array = dyn_ptr(m, val); break;
+            case kDtInitArraysz: m.init_arraysz = val; break;
+            case kDtFiniArray:   m.fini_array = dyn_ptr(m, val); break;
+            case kDtFiniArraysz: m.fini_arraysz = val; break;
+            case kDtSoname:      soname_off = static_cast<uint32_t>(val); break;
+            case kDtNeeded:
+                if (m.needed_count < kMaxNeeded) m.needed_offs[m.needed_count++] = static_cast<uint32_t>(val);
+                break;
+            default: break;
+        }
+    }
+    if (soname_off && m.strtab) {
+        scpy(m.soname, sizeof(m.soname), m.strtab + soname_off);
+    }
+}
+
+// ---- Module loading ----
+
+static const char* path_basename(const char* p) {
+    const char* b = p;
+    for (const char* s = p; s && *s; ++s) {
+        if (*s == '/') b = s + 1;
+    }
+    return b;
+}
+
+static Module* find_loaded(const char* name) {
+    const char* base = path_basename(name);
+    for (size_t i = 0; i < g_mod_count; ++i) {
+        if (!g_mods[i].active) continue;
+        if (scmp(g_mods[i].name, name) == 0 || scmp(path_basename(g_mods[i].name), base) == 0) {
+            return &g_mods[i];
+        }
+        if (g_mods[i].soname[0] && scmp(g_mods[i].soname, base) == 0) {
+            return &g_mods[i];
+        }
+    }
+    return nullptr;
+}
+
+static int32_t open_library(abi::IoRing& ring, const char* name, char* resolved, size_t rcap) {
+    bool has_slash = false;
+    for (const char* p = name; *p; ++p) {
+        if (*p == '/') { has_slash = true; break; }
+    }
+    if (has_slash) {
+        scpy(resolved, rcap, name);
+        return usr::p9_open(ring, resolved, abi::kOpenRead);
+    }
+    static const char* const kDirs[] = { "/ext2/lib/", "/lib/", "/boot/", "/nfs/lib/" };
+    for (const char* dir : kDirs) {
+        size_t pos = 0;
+        for (const char* s = dir; *s && pos + 1 < rcap; ++s) resolved[pos++] = *s;
+        for (const char* s = name; *s && pos + 1 < rcap; ++s) resolved[pos++] = *s;
+        resolved[pos] = '\0';
+        const int32_t fd = usr::p9_open(ring, resolved, abi::kOpenRead);
+        if (fd >= 0) return fd;
+    }
+    return -1;
+}
+
+static Module* load_so(abi::IoRing& ring, const char* name, bool global) {
+    if (Module* existing = find_loaded(name)) {
+        ++existing->refcount;
+        if (global) existing->global = true;
+        return existing;
+    }
+    if (g_mod_count >= kMaxMods) {
+        set_err("too many shared objects", name);
+        return nullptr;
+    }
+    char path[128];
+    const int32_t fd = open_library(ring, name, path, sizeof(path));
+    if (fd < 0) {
+        set_err("cannot open shared object", name);
+        return nullptr;
+    }
+
+    ElfEhdr eh{};
+    if (!sys_read_exact(ring, fd, 0, &eh, sizeof(eh)) ||
+        eh.e_ident[0] != 0x7Fu || eh.e_ident[1] != 'E' || eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F' ||
+        eh.e_phnum == 0 || eh.e_phnum > 32 || eh.e_phentsize < sizeof(ElfPhdr)) {
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+        set_err("invalid ELF header", name);
+        return nullptr;
+    }
+
+    ElfPhdr phdrs[32];
+    for (uint16_t i = 0; i < eh.e_phnum; ++i) {
+        const uint64_t off = static_cast<uint64_t>(eh.e_phoff) + static_cast<uint64_t>(i) * eh.e_phentsize;
+        if (!sys_read_exact(ring, fd, off, &phdrs[i], sizeof(ElfPhdr))) {
+            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+            set_err("failed to read phdrs", name);
+            return nullptr;
+        }
+    }
+
+    uintptr_t min_va = ~static_cast<uintptr_t>(0);
+    uintptr_t max_va = 0;
+    for (uint16_t i = 0; i < eh.e_phnum; ++i) {
+        if (phdrs[i].p_type != kPtLoad || phdrs[i].p_memsz == 0) continue;
+        const uintptr_t lo = align_down(static_cast<uintptr_t>(phdrs[i].p_vaddr), g_pagesz);
+        const uintptr_t hi = align_up(static_cast<uintptr_t>(phdrs[i].p_vaddr + phdrs[i].p_memsz), g_pagesz);
+        if (lo < min_va) min_va = lo;
+        if (hi > max_va) max_va = hi;
+    }
+    if (min_va >= max_va) {
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+        set_err("no PT_LOAD segments", name);
+        return nullptr;
+    }
+
+    const size_t span = max_va - min_va;
+    void* mem = sys_mmap(ring, 0, span, abi::kProtRead | abi::kProtWrite | abi::kMapLazy);
+    if (!mem) {
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+        set_err("mmap failed", name);
+        return nullptr;
+    }
+    const uintptr_t map_lo = reinterpret_cast<uintptr_t>(mem);
+    const uintptr_t base = map_lo - min_va;
+    const size_t path_len = cstr_len(path);
+
+    // Phase 2: share immutable non-writable PT_LOAD segments across processes via kShmCache.
+    bool seg_cached[32]{};
+    uint32_t seg_shms[8]{};
+    size_t seg_shm_count = 0;
+
+    auto overlaps_other_load = [&](uint16_t idx, uintptr_t lo, uintptr_t hi) -> bool {
+        for (uint16_t j = 0; j < eh.e_phnum; ++j) {
+            if (j == idx || phdrs[j].p_type != kPtLoad || phdrs[j].p_memsz == 0) continue;
+            const uintptr_t jlo = align_down(base + static_cast<uintptr_t>(phdrs[j].p_vaddr), g_pagesz);
+            const uintptr_t jhi = align_up(base + static_cast<uintptr_t>(phdrs[j].p_vaddr + phdrs[j].p_memsz), g_pagesz);
+            if (lo < jhi && jlo < hi) return true;
+        }
+        return false;
+    };
+
+    for (uint16_t i = 0; i < eh.e_phnum; ++i) {
+        const ElfPhdr& ph = phdrs[i];
+        if (ph.p_type != kPtLoad || ph.p_memsz == 0) continue;
+        if ((ph.p_flags & kPfW) != 0 || seg_shm_count >= 8) continue;
+        const uintptr_t seg_lo = align_down(base + static_cast<uintptr_t>(ph.p_vaddr), g_pagesz);
+        const uintptr_t seg_hi = align_up(base + static_cast<uintptr_t>(ph.p_vaddr + ph.p_memsz), g_pagesz);
+        const size_t seg_sz = seg_hi - seg_lo;
+        if (seg_sz == 0 || overlaps_other_load(i, seg_lo, seg_hi)) continue;
+
+        const uint64_t tag = (static_cast<uint64_t>(ph.p_offset) << 16) ^
+                             static_cast<uint64_t>(ph.p_filesz) ^
+                             (static_cast<uint64_t>(i) << 56);
+        int32_t sid = shm_cache_lookup(ring, path, path_len, tag);
+        if (sid <= 0) {
+            const int32_t fresh = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0,
+                                                                     static_cast<uint32_t>(seg_sz), 0, 19));
+            if (fresh > 0) {
+                const uintptr_t tmp_va = usr::shm_map(ring, static_cast<uint32_t>(fresh));
+                if (tmp_va != 0) {
+                    const size_t page_off = static_cast<size_t>((base + static_cast<uintptr_t>(ph.p_vaddr)) - seg_lo);
+                    mzero(reinterpret_cast<void*>(tmp_va), seg_sz);
+                    if (ph.p_filesz == 0 ||
+                        sys_read_exact(ring, fd, ph.p_offset, reinterpret_cast<void*>(tmp_va + page_off),
+                                       static_cast<size_t>(ph.p_filesz))) {
+                        sid = shm_cache_publish(ring, static_cast<uint32_t>(fresh), path, path_len, tag);
+                    } else {
+                        (void)usr::shm_unmap(ring, static_cast<uint32_t>(fresh));
+                    }
+                } else {
+                    (void)usr::shm_unmap(ring, static_cast<uint32_t>(fresh));
+                }
+            }
+        }
+        if (sid > 0) {
+            uint32_t prot = abi::kProtRead;
+            if (ph.p_flags & kPfX) prot |= abi::kProtExec;
+            sys_munmap(ring, seg_lo, seg_sz);
+            if (shm_map_fixed(ring, static_cast<uint32_t>(sid), seg_lo, seg_sz, prot)) {
+                seg_cached[i] = true;
+                seg_shms[seg_shm_count++] = static_cast<uint32_t>(sid);
+            } else {
+                // Re-reserve hole and fall back to private load.
+                (void)sys_mmap(ring, seg_lo, seg_sz, abi::kProtRead | abi::kProtWrite | abi::kMapLazy);
+            }
+        }
+    }
+
+    // Load remaining (writable or non-cached) PT_LOAD segments privately, then apply W^X protections.
+    for (uint16_t i = 0; i < eh.e_phnum; ++i) {
+        const ElfPhdr& ph = phdrs[i];
+        if (ph.p_type != kPtLoad || ph.p_memsz == 0 || seg_cached[i]) continue;
+        const uintptr_t seg_va = base + static_cast<uintptr_t>(ph.p_vaddr);
+        if (ph.p_filesz > 0) {
+            if (!sys_read_exact(ring, fd, ph.p_offset, reinterpret_cast<void*>(seg_va),
+                                static_cast<size_t>(ph.p_filesz))) {
+                for (size_t k = 0; k < seg_shm_count; ++k) (void)usr::shm_unmap(ring, seg_shms[k]);
+                sys_munmap(ring, map_lo, span);
+                (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+                set_err("read segment failed", name);
+                return nullptr;
+            }
+        }
+        if (ph.p_memsz > ph.p_filesz) {
+            mzero(reinterpret_cast<void*>(seg_va + static_cast<size_t>(ph.p_filesz)),
+                  static_cast<size_t>(ph.p_memsz - ph.p_filesz));
+        }
+    }
+    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+
+    // Apply per-segment protections (non-writable, non-cached segments become R or R|X now).
+    for (uint16_t i = 0; i < eh.e_phnum; ++i) {
+        const ElfPhdr& ph = phdrs[i];
+        if (ph.p_type != kPtLoad || ph.p_memsz == 0 || seg_cached[i]) continue;
+        if (ph.p_flags & kPfW) continue; // keep writable until after relocation
+        const uintptr_t lo = align_down(base + static_cast<uintptr_t>(ph.p_vaddr), g_pagesz);
+        const uintptr_t hi = align_up(base + static_cast<uintptr_t>(ph.p_vaddr + ph.p_memsz), g_pagesz);
+        uint32_t prot = 0;
+        if (ph.p_flags & kPfR) prot |= abi::kProtRead;
+        if (ph.p_flags & kPfX) prot |= abi::kProtExec;
+        if (!sys_mprotect(ring, lo, hi - lo, prot)) {
+            for (size_t k = 0; k < seg_shm_count; ++k) (void)usr::shm_unmap(ring, seg_shms[k]);
+            sys_munmap(ring, map_lo, span);
+            set_err("mprotect failed", name);
+            return nullptr;
+        }
+    }
+
+    Module& m = g_mods[g_mod_count++];
+    mzero(&m, sizeof(m));
+    m.active = true;
+    m.global = global;
+    m.refcount = 1;
+    scpy(m.name, sizeof(m.name), path);
+    m.base = base;
+    m.map_lo = map_lo;
+    m.map_hi = map_lo + span;
+    m.seg_shm_count = seg_shm_count;
+    for (size_t k = 0; k < seg_shm_count; ++k) m.seg_shms[k] = seg_shms[k];
+
+    for (uint16_t i = 0; i < eh.e_phnum; ++i) {
+        const ElfPhdr& ph = phdrs[i];
+        if (ph.p_type == kPtDynamic) {
+            m.dynamic = reinterpret_cast<const ElfDyn*>(base + static_cast<uintptr_t>(ph.p_vaddr));
+        } else if (ph.p_type == kPtTls) {
+            m.tls_image  = base + static_cast<uintptr_t>(ph.p_vaddr);
+            m.tls_filesz = static_cast<size_t>(ph.p_filesz);
+            m.tls_memsz  = static_cast<size_t>(ph.p_memsz);
+            m.tls_align  = ph.p_align ? static_cast<size_t>(ph.p_align) : 1u;
+        } else if (ph.p_type == kPtGnuRelro) {
+            m.relro_va = base + static_cast<uintptr_t>(ph.p_vaddr);
+            m.relro_sz = static_cast<size_t>(ph.p_memsz);
+        }
+    }
+    parse_dynamic(m);
+    return &m;
+}
+
+static bool load_dependencies(abi::IoRing& ring, size_t start_idx, bool global) {
+    for (size_t i = start_idx; i < g_mod_count; ++i) {
+        Module& m = g_mods[i];
+        if (!m.active || !m.strtab) continue;
+        for (size_t n = 0; n < m.needed_count; ++n) {
+            const char* dep = m.strtab + m.needed_offs[n];
+            if (!load_so(ring, dep, global)) return false;
+        }
+    }
+    return true;
+}
+
+// ---- Static TLS layout across all startup modules ----
+
+static void assign_static_tls() {
+#if defined(__i386__) || defined(__x86_64__) || defined(__sparc__)
+    // Variant II: TLS blocks sit below TP (negative offsets).
+    // Respect each module's exact PT_TLS alignment so module 0's local-exec offsets match the linker.
+    uintptr_t off = 0;
+    for (size_t i = 0; i < g_mod_count; ++i) {
+        Module& m = g_mods[i];
+        if (!m.active || m.tls_memsz == 0) continue;
+        const uintptr_t a = m.tls_align ? m.tls_align : 1u;
+        off = align_up(off + m.tls_memsz, a);
+        m.tls_offset = -static_cast<intptr_t>(off);
+    }
+    g_static_tls_total = align_up(off, kTlsAlign);
+#elif defined(__aarch64__)
+    // Variant I: 2-word (16-byte) TCB at TP, TLS blocks immediately above TP aligned to each module's p_align.
+    uintptr_t off = 2u * sizeof(uintptr_t);
+    for (size_t i = 0; i < g_mod_count; ++i) {
+        Module& m = g_mods[i];
+        if (!m.active || m.tls_memsz == 0) continue;
+        const uintptr_t a = m.tls_align ? m.tls_align : 1u;
+        off = align_up(off, a);
+        m.tls_offset = static_cast<intptr_t>(off);
+        off += m.tls_memsz;
+    }
+    g_static_tls_total = align_up(off, kTlsAlign);
+#elif defined(__riscv)
+    uintptr_t off = 0;
+    for (size_t i = 0; i < g_mod_count; ++i) {
+        Module& m = g_mods[i];
+        if (!m.active || m.tls_memsz == 0) continue;
+        const uintptr_t a = m.tls_align ? m.tls_align : 1u;
+        off = align_up(off, a);
+        m.tls_offset = static_cast<intptr_t>(off);
+        off += m.tls_memsz;
+    }
+    g_static_tls_total = align_up(off, kTlsAlign);
+#elif defined(__powerpc__) || defined(__mips__)
+    // Variant I with 0x7000 bias: TP = block_base + 0x7000, TLS starts at block_base (offset -0x7000).
+    uintptr_t off = 0;
+    for (size_t i = 0; i < g_mod_count; ++i) {
+        Module& m = g_mods[i];
+        if (!m.active || m.tls_memsz == 0) continue;
+        const uintptr_t a = m.tls_align ? m.tls_align : 1u;
+        off = align_up(off, a);
+        m.tls_offset = static_cast<intptr_t>(off) - 0x7000;
+        off += m.tls_memsz;
+    }
+    g_static_tls_total = align_up(off, kTlsAlign);
+#endif
+}
+
+static size_t ld_tls_size() {
+    return align_up(g_static_tls_total, kTlsAlign) + 3u * kTlsAlign;
+}
+
+static uintptr_t ld_tls_init(uintptr_t at) {
+    at = align_up(at, kTlsAlign);
+#if defined(__i386__) || defined(__x86_64__) || defined(__sparc__)
+    const uintptr_t tp = at + align_up(g_static_tls_total, kTlsAlign);
+    mzero(reinterpret_cast<void*>(at), tp - at + kTlsAlign);
+    *reinterpret_cast<uintptr_t*>(tp) = tp;
+    for (size_t i = 0; i < g_mod_count; ++i) {
+        const Module& m = g_mods[i];
+        if (!m.active || m.tls_memsz == 0) continue;
+        const uintptr_t dst = static_cast<uintptr_t>(static_cast<intptr_t>(tp) + m.tls_offset);
+        if (m.tls_filesz > 0) mcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(m.tls_image), m.tls_filesz);
+    }
+    return tp;
+#elif defined(__aarch64__) || defined(__riscv)
+    const uintptr_t tp = at;
+    mzero(reinterpret_cast<void*>(at), align_up(g_static_tls_total, kTlsAlign) + kTlsAlign);
+    for (size_t i = 0; i < g_mod_count; ++i) {
+        const Module& m = g_mods[i];
+        if (!m.active || m.tls_memsz == 0) continue;
+        const uintptr_t dst = static_cast<uintptr_t>(static_cast<intptr_t>(tp) + m.tls_offset);
+        if (m.tls_filesz > 0) mcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(m.tls_image), m.tls_filesz);
+    }
+    return tp;
+#elif defined(__powerpc__) || defined(__mips__)
+    const uintptr_t tp = at + 0x7000u;
+    mzero(reinterpret_cast<void*>(at), align_up(g_static_tls_total, kTlsAlign) + kTlsAlign);
+    for (size_t i = 0; i < g_mod_count; ++i) {
+        const Module& m = g_mods[i];
+        if (!m.active || m.tls_memsz == 0) continue;
+        const uintptr_t dst = static_cast<uintptr_t>(static_cast<intptr_t>(tp) + m.tls_offset);
+        if (m.tls_filesz > 0) mcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(m.tls_image), m.tls_filesz);
+    }
+    return tp;
+#endif
+}
+
+// ---- Relocations (eager -z now across all supported architectures) ----
+
+static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
+                            uint32_t r_type, intptr_t addend, bool is_rela) {
+    if (r_type == 0) return true; // R_*_NONE
+    auto* where = reinterpret_cast<uintptr_t*>(m.base + r_offset);
+    [[maybe_unused]] const intptr_t A = is_rela ? addend : static_cast<intptr_t>(*where);
+
+    [[maybe_unused]] auto resolve = [&](bool skip_self, uintptr_t* out_s, const Module** out_m, const ElfSym** out_sym) -> bool {
+        if (r_sym == 0) {
+            if (out_s) *out_s = m.base;
+            if (out_m) *out_m = &m;
+            if (out_sym) *out_sym = nullptr;
+            return true;
+        }
+        const ElfSym* sym = &m.symtab[r_sym];
+        const uint8_t bind = static_cast<uint8_t>(sym->st_info >> 4);
+        if (bind == kStbLocal) {
+            if (out_s) *out_s = m.base + static_cast<uintptr_t>(sym->st_value);
+            if (out_m) *out_m = &m;
+            if (out_sym) *out_sym = sym;
+            return true;
+        }
+        const char* name = m.strtab + sym->st_name;
+        if (lookup_symbol(name, skip_self ? &m : nullptr, skip_self ? nullptr : &m, out_s, out_m, out_sym)) {
+            return true;
+        }
+        if (bind == kStbWeak) {
+            if (out_s) *out_s = 0;
+            if (out_m) *out_m = nullptr;
+            if (out_sym) *out_sym = nullptr;
+            return true;
+        }
+        set_err("undefined symbol", name);
+        return false;
+    };
+
+#if defined(__x86_64__)
+    switch (r_type) {
+        case 8u: // R_X86_64_RELATIVE
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
+            return true;
+        case 1u: { // R_X86_64_64
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 6u: // R_X86_64_GLOB_DAT
+        case 7u: { // R_X86_64_JUMP_SLOT
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = s;
+            return true;
+        }
+        case 5u: { // R_X86_64_COPY
+            uintptr_t s = 0;
+            const ElfSym* sym = nullptr;
+            if (!resolve(true, &s, nullptr, &sym)) return false;
+            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
+            return true;
+        }
+        case 18u: { // R_X86_64_TPOFF64
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv + A);
+            return true;
+        }
+        default: break;
+    }
+#elif defined(__i386__)
+    switch (r_type) {
+        case 8u: // R_386_RELATIVE
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
+            return true;
+        case 1u: { // R_386_32
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 2u: { // R_386_PC32
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A - static_cast<intptr_t>(reinterpret_cast<uintptr_t>(where)));
+            return true;
+        }
+        case 6u: // R_386_GLOB_DAT
+        case 7u: { // R_386_JMP_SLOT
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = s;
+            return true;
+        }
+        case 5u: { // R_386_COPY
+            uintptr_t s = 0;
+            const ElfSym* sym = nullptr;
+            if (!resolve(true, &s, nullptr, &sym)) return false;
+            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
+            return true;
+        }
+        case 14u: { // R_386_TLS_TPOFF
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv + A);
+            return true;
+        }
+        case 37u: { // R_386_TLS_TPOFF32
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            *where = static_cast<uintptr_t>(-((sm ? sm->tls_offset : 0) + sv) + A);
+            return true;
+        }
+        default: break;
+    }
+#elif defined(__aarch64__)
+    switch (r_type) {
+        case 1027u: // R_AARCH64_RELATIVE
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
+            return true;
+        case 257u:  // R_AARCH64_ABS64
+        case 1025u: // R_AARCH64_GLOB_DAT
+        case 1026u: { // R_AARCH64_JUMP_SLOT
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 1024u: { // R_AARCH64_COPY
+            uintptr_t s = 0;
+            const ElfSym* sym = nullptr;
+            if (!resolve(true, &s, nullptr, &sym)) return false;
+            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
+            return true;
+        }
+        case 1030u: { // R_AARCH64_TLS_TPREL64
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv + A);
+            return true;
+        }
+        default: break;
+    }
+#elif defined(__riscv)
+    switch (r_type) {
+        case 3u: // R_RISCV_RELATIVE
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
+            return true;
+        case 2u: // R_RISCV_64
+        case 5u: { // R_RISCV_JUMP_SLOT
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 4u: { // R_RISCV_COPY
+            uintptr_t s = 0;
+            const ElfSym* sym = nullptr;
+            if (!resolve(true, &s, nullptr, &sym)) return false;
+            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
+            return true;
+        }
+        case 11u: { // R_RISCV_TLS_TPREL64
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv + A);
+            return true;
+        }
+        default: break;
+    }
+#elif defined(__powerpc64__)
+    switch (r_type) {
+        case 22u: // R_PPC64_RELATIVE
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
+            return true;
+        case 38u: // R_PPC64_ADDR64
+        case 20u: // R_PPC64_GLOB_DAT
+        case 21u: { // R_PPC64_JMP_SLOT
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 19u: { // R_PPC64_COPY
+            uintptr_t s = 0;
+            const ElfSym* sym = nullptr;
+            if (!resolve(true, &s, nullptr, &sym)) return false;
+            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
+            return true;
+        }
+        case 73u: { // R_PPC64_TPREL64
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv + A);
+            return true;
+        }
+        default: break;
+    }
+#elif defined(__powerpc__)
+    switch (r_type) {
+        case 22u: // R_PPC_RELATIVE
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
+            return true;
+        case 1u:  // R_PPC_ADDR32
+        case 20u: // R_PPC_GLOB_DAT
+        case 21u: { // R_PPC_JMP_SLOT
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 19u: { // R_PPC_COPY
+            uintptr_t s = 0;
+            const ElfSym* sym = nullptr;
+            if (!resolve(true, &s, nullptr, &sym)) return false;
+            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
+            return true;
+        }
+        case 73u: { // R_PPC_TPREL32
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv + A);
+            return true;
+        }
+        default: break;
+    }
+#elif defined(__mips__)
+    switch (r_type) {
+        case 3u: { // R_MIPS_REL32
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 18u: // R_MIPS_64
+        case 127u: { // R_MIPS_JUMP_SLOT
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 126u: { // R_MIPS_COPY
+            uintptr_t s = 0;
+            const ElfSym* sym = nullptr;
+            if (!resolve(true, &s, nullptr, &sym)) return false;
+            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
+            return true;
+        }
+        case 47u: { // R_MIPS_TLS_TPREL64
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv + A);
+            return true;
+        }
+        default: break;
+    }
+#endif
+    set_err("unsupported relocation type", m.name);
+    return false;
+}
+
+static bool relocate_module(abi::IoRing& ring, Module& m) {
+    if (m.relocated) return true;
+    if (m.rela && m.relasz) {
+        const size_t ent = m.relaent ? m.relaent : sizeof(ElfRela);
+        for (size_t off = 0; off + sizeof(ElfRela) <= m.relasz; off += ent) {
+            const auto* r = reinterpret_cast<const ElfRela*>(m.rela + off);
+            if (!apply_one_reloc(m, static_cast<uintptr_t>(r->r_offset),
+                                 elf_r_sym(r->r_info), elf_r_type(r->r_info),
+                                 static_cast<intptr_t>(r->r_addend), true)) return false;
+        }
+    }
+    if (m.rel && m.relsz) {
+        const size_t ent = m.relent ? m.relent : sizeof(ElfRel);
+        for (size_t off = 0; off + sizeof(ElfRel) <= m.relsz; off += ent) {
+            const auto* r = reinterpret_cast<const ElfRel*>(m.rel + off);
+            if (!apply_one_reloc(m, static_cast<uintptr_t>(r->r_offset),
+                                 elf_r_sym(r->r_info), elf_r_type(r->r_info), 0, false)) return false;
+        }
+    }
+    if (m.jmprel && m.pltrelsz) {
+        if (m.pltrel == static_cast<uintptr_t>(kDtRel)) {
+            for (size_t off = 0; off + sizeof(ElfRel) <= m.pltrelsz; off += sizeof(ElfRel)) {
+                const auto* r = reinterpret_cast<const ElfRel*>(m.jmprel + off);
+                if (!apply_one_reloc(m, static_cast<uintptr_t>(r->r_offset),
+                                     elf_r_sym(r->r_info), elf_r_type(r->r_info), 0, false)) return false;
+            }
+        } else {
+            for (size_t off = 0; off + sizeof(ElfRela) <= m.pltrelsz; off += sizeof(ElfRela)) {
+                const auto* r = reinterpret_cast<const ElfRela*>(m.jmprel + off);
+                if (!apply_one_reloc(m, static_cast<uintptr_t>(r->r_offset),
+                                     elf_r_sym(r->r_info), elf_r_type(r->r_info),
+                                     static_cast<intptr_t>(r->r_addend), true)) return false;
+            }
+        }
+    }
+    // Apply PT_GNU_RELRO read-only protection if page-aligned and non-empty.
+    if (m.relro_va && m.relro_sz) {
+        const uintptr_t lo = align_down(m.relro_va, g_pagesz);
+        const uintptr_t hi = align_down(m.relro_va + m.relro_sz, g_pagesz);
+        if (hi > lo) (void)sys_mprotect(ring, lo, hi - lo, abi::kProtRead);
+    }
+    m.relocated = true;
+    return true;
+}
+
+static void run_inits(size_t first_idx) {
+    // Run dependencies before dependents (reverse load order).
+    for (size_t i = g_mod_count; i > first_idx; --i) {
+        Module& m = g_mods[i - 1];
+        if (!m.active || m.inited) continue;
+        m.inited = true;
+        if (m.init_fn) {
+            reinterpret_cast<void (*)()>(m.init_fn)();
+        }
+        if (m.init_array && m.init_arraysz) {
+            const auto* fns = reinterpret_cast<void (*const*)()>(m.init_array);
+            const size_t n = m.init_arraysz / sizeof(uintptr_t);
+            for (size_t k = 0; k < n; ++k) {
+                if (fns[k] && reinterpret_cast<uintptr_t>(fns[k]) != ~static_cast<uintptr_t>(0)) {
+                    fns[k]();
+                }
+            }
+        }
+    }
+}
+
+// ---- Runtime dlopen / dlsym / dlclose / dlerror ----
+
+static void* ld_dlopen(const char* filename, int flags) {
+    g_has_err = false;
+    if (!filename || filename[0] == '\0') {
+        return &g_mods[0];
+    }
+    abi::IoRing ring;
+    usr::ring_init(ring);
+    const bool global = (flags & 0x100) != 0; // RTLD_GLOBAL
+    const size_t before = g_mod_count;
+    Module* m = load_so(ring, filename, global);
+    if (!m) return nullptr;
+    if (!load_dependencies(ring, before, global)) return nullptr;
+    // Relocate newly loaded modules (dependencies first).
+    for (size_t i = g_mod_count; i > before; --i) {
+        if (!relocate_module(ring, g_mods[i - 1])) return nullptr;
+    }
+    run_inits(before);
+    return m;
+}
+
+static void* ld_dlsym(void* handle, const char* symbol) {
+    g_has_err = false;
+    if (!symbol) { set_err("null symbol"); return nullptr; }
+    if (!handle || handle == &g_mods[0]) {
+        uintptr_t addr = 0;
+        if (lookup_symbol(symbol, nullptr, nullptr, &addr, nullptr, nullptr)) {
+            return reinterpret_cast<void*>(addr);
+        }
+        set_err("symbol not found", symbol);
+        return nullptr;
+    }
+    const auto* m = static_cast<const Module*>(handle);
+    if (!m->active) { set_err("invalid handle"); return nullptr; }
+    const ElfSym* sym = find_sym_in_mod(*m, symbol);
+    if (sym) return reinterpret_cast<void*>(m->base + static_cast<uintptr_t>(sym->st_value));
+    // Also search global modules if not found directly in handle.
+    uintptr_t addr = 0;
+    if (lookup_symbol(symbol, nullptr, nullptr, &addr, nullptr, nullptr)) {
+        return reinterpret_cast<void*>(addr);
+    }
+    set_err("symbol not found", symbol);
+    return nullptr;
+}
+
+static int ld_dlclose(void* handle) {
+    g_has_err = false;
+    if (!handle || handle == &g_mods[0]) return 0;
+    auto* m = static_cast<Module*>(handle);
+    if (!m->active) { set_err("invalid handle"); return -1; }
+    if (m->refcount > 1) {
+        --m->refcount;
+        return 0;
+    }
+    if (m->fini_array && m->fini_arraysz) {
+        const auto* fns = reinterpret_cast<void (*const*)()>(m->fini_array);
+        const size_t n = m->fini_arraysz / sizeof(uintptr_t);
+        for (size_t k = n; k > 0; --k) {
+            if (fns[k - 1]) fns[k - 1]();
+        }
+    }
+    if (m->fini_fn) reinterpret_cast<void (*)()>(m->fini_fn)();
+    if (m->map_hi > m->map_lo || m->seg_shm_count > 0) {
+        abi::IoRing ring;
+        usr::ring_init(ring);
+        for (size_t k = 0; k < m->seg_shm_count; ++k) {
+            (void)usr::shm_unmap(ring, m->seg_shms[k]);
+        }
+        m->seg_shm_count = 0;
+        if (m->map_hi > m->map_lo) sys_munmap(ring, m->map_lo, m->map_hi - m->map_lo);
+    }
+    m->active = false;
+    m->refcount = 0;
+    return 0;
+}
+
+static const char* ld_dlerror() {
+    if (!g_has_err) return nullptr;
+    g_has_err = false;
+    return g_last_err;
+}
+
+static abi::DlRuntimeOps g_dl_ops = {
+    &ld_dlopen,
+    &ld_dlsym,
+    &ld_dlclose,
+    &ld_dlerror,
+    &ld_tls_size,
+    &ld_tls_init,
+};
+
+} // namespace
+
+extern "C" [[gnu::section(".text.user_entry"), noreturn]] void _start(uintptr_t arg) {
+    abi::IoRing ring;
+    usr::ring_init(ring);
+
+    const auto* info = reinterpret_cast<const abi::DynStartInfo*>(arg);
+    if (!info || info->magic != abi::kDynStartMagic) {
+        log_err(ring, "invalid DynStartInfo");
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 127, 0));
+        for (;;) {}
+    }
+
+    g_pagesz = info->pagesz ? info->pagesz : 4096u;
+    const uintptr_t task_id = static_cast<uintptr_t>(info->task_id);
+    const uintptr_t main_entry = static_cast<uintptr_t>(info->entry);
+
+    // Register module 0 (the main executable) from its loaded program headers.
+    Module& main_mod = g_mods[g_mod_count++];
+    mzero(&main_mod, sizeof(main_mod));
+    main_mod.active = true;
+    main_mod.global = true;
+    main_mod.refcount = 1;
+    scpy(main_mod.name, sizeof(main_mod.name), "<main>");
+    main_mod.base = static_cast<uintptr_t>(info->main_bias);
+
+    const auto* phdrs = reinterpret_cast<const ElfPhdr*>(static_cast<uintptr_t>(info->phdr));
+    for (uint64_t i = 0; i < info->phnum; ++i) {
+        const auto* ph = reinterpret_cast<const ElfPhdr*>(
+            reinterpret_cast<uintptr_t>(phdrs) + static_cast<size_t>(i * info->phent));
+        if (ph->p_type == kPtDynamic) {
+            main_mod.dynamic = reinterpret_cast<const ElfDyn*>(main_mod.base + static_cast<uintptr_t>(ph->p_vaddr));
+        } else if (ph->p_type == kPtTls) {
+            main_mod.tls_image  = main_mod.base + static_cast<uintptr_t>(ph->p_vaddr);
+            main_mod.tls_filesz = static_cast<size_t>(ph->p_filesz);
+            main_mod.tls_memsz  = static_cast<size_t>(ph->p_memsz);
+            main_mod.tls_align  = ph->p_align ? static_cast<size_t>(ph->p_align) : 1u;
+        } else if (ph->p_type == kPtGnuRelro) {
+            main_mod.relro_va = main_mod.base + static_cast<uintptr_t>(ph->p_vaddr);
+            main_mod.relro_sz = static_cast<size_t>(ph->p_memsz);
+        }
+    }
+    parse_dynamic(main_mod);
+
+    // Load all DT_NEEDED dependencies recursively (BFS).
+    if (!load_dependencies(ring, 0, true)) {
+        log_err(ring, g_last_err);
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 127, 0));
+        for (;;) {}
+    }
+
+    // Compute static TLS layout across main + all startup shared libraries.
+    assign_static_tls();
+
+    // Relocate all modules (dependencies first, then main executable).
+    for (size_t i = g_mod_count; i > 0; --i) {
+        if (!relocate_module(ring, g_mods[i - 1])) {
+            log_err(ring, g_last_err);
+            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 127, 0));
+            for (;;) {}
+        }
+    }
+
+    // Set up initial thread TLS before running any constructors.
+    if (g_static_tls_total > 0) {
+        const size_t room = align_up(ld_tls_size(), g_pagesz);
+        void* tls_mem = sys_mmap(ring, 0, room, abi::kProtRead | abi::kProtWrite);
+        if (!tls_mem) {
+            log_err(ring, "TLS mmap failed");
+            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 127, 0));
+            for (;;) {}
+        }
+        const uintptr_t tp = ld_tls_init(reinterpret_cast<uintptr_t>(tls_mem));
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetTls, 0, tp, 0, 0, 0));
+    }
+
+    // Publish runtime dlfcn + TLS hooks into libc.so (if loaded).
+    uintptr_t dl_ops_slot = 0;
+    if (lookup_symbol("__krnl_dl_ops", nullptr, nullptr, &dl_ops_slot, nullptr, nullptr) && dl_ops_slot != 0) {
+        *reinterpret_cast<const abi::DlRuntimeOps**>(dl_ops_slot) = &g_dl_ops;
+    }
+
+    // Run constructors of shared libraries (not main: main's libc _start runs main's init_array).
+    run_inits(1);
+
+    // Transfer control to main's _start(task_id).
+    reinterpret_cast<void (*)(uintptr_t)>(main_entry)(task_id);
+    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 0, 0));
+    for (;;) {}
+}

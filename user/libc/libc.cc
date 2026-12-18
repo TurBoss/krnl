@@ -17,6 +17,7 @@
 #include "libc/errno.h"
 #include "libc/math.h"
 #include "libc/sys/mman.h"
+#include "abi/dyn.h"
 #include "abi/endian.h"
 #include "../common/env_text.h"
 #include "../common/file_position.h"
@@ -565,14 +566,23 @@ bool set_sock(int fd, Sock* s) {
 }
 
 // The linker places thread-local data below the thread pointer (variant II) or above it (variant I).
-extern "C" char __tdata_start[], __tdata_end[], __tbss_end[];
+extern "C" char __tdata_start[] __attribute__((weak));
+extern "C" char __tdata_end[] __attribute__((weak));
+extern "C" char __tbss_end[] __attribute__((weak));
+extern "C" const abi::DlRuntimeOps* __krnl_dl_ops = nullptr;
 constexpr uintptr_t kTlsAlign = 64; // as in the linker scripts
 
-size_t tls_room() { return ((static_cast<size_t>(__tbss_end - __tdata_start) + kTlsAlign - 1) & ~(kTlsAlign - 1)) + 3 * kTlsAlign; }
+size_t tls_room() {
+    if (__krnl_dl_ops && __krnl_dl_ops->tls_size) return __krnl_dl_ops->tls_size();
+    const size_t all = (__tdata_start && __tbss_end) ? static_cast<size_t>(__tbss_end - __tdata_start) : 0u;
+    return ((all + kTlsAlign - 1) & ~(kTlsAlign - 1)) + 3 * kTlsAlign;
+}
 
 uintptr_t make_tls(uintptr_t at) {
+    if (__krnl_dl_ops && __krnl_dl_ops->tls_init) return __krnl_dl_ops->tls_init(at);
     at = (at + kTlsAlign - 1) & ~(kTlsAlign - 1);
-    const size_t image = static_cast<size_t>(__tdata_end - __tdata_start), all = static_cast<size_t>(__tbss_end - __tdata_start);
+    const size_t image = (__tdata_start && __tdata_end) ? static_cast<size_t>(__tdata_end - __tdata_start) : 0u;
+    const size_t all = (__tdata_start && __tbss_end) ? static_cast<size_t>(__tbss_end - __tdata_start) : 0u;
 #if defined(__i386__) || defined(__x86_64__) || defined(__sparc__)
     const uintptr_t data = at, tp = at + ((all + kTlsAlign - 1) & ~(kTlsAlign - 1));
     *reinterpret_cast<uintptr_t*>(tp) = tp; // read through the segment on x86
@@ -585,8 +595,8 @@ uintptr_t make_tls(uintptr_t at) {
 #else
 #error "thread-local storage layout of this architecture"
 #endif
-    memcpy(reinterpret_cast<void*>(data), __tdata_start, image);
-    memset(reinterpret_cast<void*>(data + image), 0, all - image);
+    if (image > 0) memcpy(reinterpret_cast<void*>(data), __tdata_start, image);
+    if (all > image) memset(reinterpret_cast<void*>(data + image), 0, all - image);
     return tp;
 }
 
@@ -657,21 +667,27 @@ FILE* stdin  = &g_stdin_obj;
 FILE* stdout = &g_stdout_obj;
 FILE* stderr = &g_stderr_obj;
 
-[[noreturn]] static void start();
+[[noreturn]] static void start_with(int (*main_fn)(int, char**),
+                                    void (**init_start)(), void (**init_end)());
 
+// Entry point called by crt1.o (_start) for both static and dynamically linked programs.
 // Thread-local variables work in functions called from here, not in this one.
-[[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
+[[noreturn]] void __libc_start_main(uintptr_t task_id, int (*main_fn)(int, char**),
+                                    void (**init_start)(), void (**init_end)()) {
     static krnl_libc::Thread first;
     g_pid = static_cast<pid_t>(task_id & 0xFFFFFFu);
     first.tid = static_cast<uint32_t>(g_pid);
     usr::ring_init(first.ring);
-    const uintptr_t tp = krnl_libc::make_tls(reinterpret_cast<uintptr_t>(__builtin_alloca(krnl_libc::tls_room())));
-    usr::ring_call(first.ring, usr::make_sqe(abi::OpCode::kSetTls, 0, tp, 0, 0, 0));
+    if (!krnl_libc::__krnl_dl_ops) {
+        const uintptr_t tp = krnl_libc::make_tls(reinterpret_cast<uintptr_t>(__builtin_alloca(krnl_libc::tls_room())));
+        usr::ring_call(first.ring, usr::make_sqe(abi::OpCode::kSetTls, 0, tp, 0, 0, 0));
+    }
     krnl_libc::g_first = &first;
-    start();
+    start_with(main_fn, init_start, init_end);
 }
 
-[[noreturn, gnu::noinline]] static void start() {
+[[noreturn, gnu::noinline]] static void start_with(int (*main_fn)(int, char**),
+                                                   void (**init_start)(), void (**init_end)()) {
     krnl_libc::t_self = krnl_libc::g_first;
     // Ensure POSIX stdin(0)/stdout(1)/stderr(2) are bound so user open() starts at fd >= 3.
     for (int sfd = 0; sfd < 3; ++sfd) {
@@ -711,17 +727,12 @@ FILE* stderr = &g_stderr_obj;
             argv = vec;
         }
     }
-    using InitFn = void (*)();
-    extern InitFn __init_array_start[] __attribute__((weak));
-    extern InitFn __init_array_end[] __attribute__((weak));
-    extern InitFn __fini_array_start[] __attribute__((weak));
-    extern InitFn __fini_array_end[] __attribute__((weak));
-    if (__init_array_start && __init_array_end) {
-        for (InitFn* fn = __init_array_start; fn < __init_array_end; ++fn) {
+    if (init_start && init_end) {
+        for (auto* fn = init_start; fn < init_end; ++fn) {
             if (*fn) (*fn)();
         }
     }
-    const int rc = main(argc, argv);
+    const int rc = main_fn(argc, argv);
     exit(rc);
 }
 

@@ -127,6 +127,14 @@ enum class OpCode : uint8_t {
     kSleepAbs    = 63, // aux[0] = absolute deadline in timer counter ticks (rdtime on RISC-V, /dev/time freq_hz): blocks
                        // until timer_now() >= aux[0]; returns kErrAgain while waiting like kSleep, repeat the same SQE -> 0
     kTtyControl  = 64, // handle = fd, op_flags = TtyControl, SHM payload as for kRead
+    kShmCache    = 65, // immutable shared-segment cache for dynamic libraries:
+                       // op_flags = kShmCacheLookup (0): addr/len = key, offset = tag -> shm_id or kErrNoEnt
+                       // op_flags = kShmCachePublish (1): handle = shm_id, addr/len = key, offset = tag -> canonical shm_id
+};
+
+enum ShmCacheOp : uint32_t {
+    kShmCacheLookup  = 0u,
+    kShmCachePublish = 1u,
 };
 
 // kServe op_flags.

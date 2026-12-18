@@ -13,12 +13,18 @@ namespace kern {
 struct ElfLoadResult {
     bool ok;
     bool is_pie;
+    bool has_interp;
+    uint16_t phent;
+    uint16_t phnum;
     hal::VirtAddr load_bias;
     hal::VirtAddr entry;
+    hal::VirtAddr phdr_va;
+    hal::VirtAddr dynamic_va;
     hal::VirtAddr max_vaddr;
     hal::VirtAddr bss_start;
     hal::VirtAddr bss_end;
     hal::VirtAddr code_lo, code_hi; // span of executable segments, for fault backtraces
+    char interp[64];
     PageArray pages;
 };
 

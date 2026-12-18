@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/acpi.h"
+#include "abi/dyn.h"
 #include "abi/hwreg.h"
 #include "abi/isa.h"
 #include "abi/pci.h"
@@ -116,6 +117,9 @@ struct ShmObject {
     uint32_t refs;
     uint32_t owner;
     bool given_up;                 // its creator has dropped it
+    bool sealed;                   // immutable shared code/rodata segment (world R/RX, never writable)
+    uint64_t cache_tag;            // segment offset/size/index tag for kShmCache
+    char cache_key[96];            // path key for kShmCache
     SlotList allowed;              // task slots, plus kShmCore1
     hal::PhysAddr page(size_t i) const { return i == 0 ? pa0 : more[i - 1u]; }
 };
@@ -4348,7 +4352,7 @@ int32_t set_dma_keep(const Task& t, const abi::Sqe& sqe) {
 
 bool shm_can_access_locked(uint32_t task_slot, uint32_t shm_id) {
     const ShmObject* o = shm_obj_locked(shm_id);
-    return o && o->allowed.has(task_slot);
+    return o && (o->sealed || o->allowed.has(task_slot));
 }
 
 hal::PhysAddr shm_page_pa(uint32_t shm_id, size_t page) {
@@ -7660,6 +7664,7 @@ void invalidate_pinned_rings(Task& leader, hal::VirtAddr start, hal::VirtAddr en
 int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
     const uint32_t sid = sqe.handle;
     size_t total_pages = 0;
+    bool is_sealed = false;
     {
         kern::SpinLockGuard sg(g_shm_lock);
         const ShmObject* o = shm_obj_locked(sid);
@@ -7670,6 +7675,7 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
             return abi::kErrPerm;
         }
         total_pages = o->npages;
+        is_sealed = o->sealed;
     }
     const uint32_t page_sz = g_boot->page_size;
     size_t map_pages = total_pages;
@@ -7723,10 +7729,13 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
     if (!vm.shm_add(sid)) {
         return abi::kErrNoMem;
     }
+    const uint32_t map_flags = is_sealed
+        ? (hal::kMapRead | ((sqe.op_flags & abi::kProtExec) ? hal::kMapExec : 0u))
+        : (hal::kMapRead | hal::kMapWrite);
     invalidate_pinned_rings(process_of(t), va, va + static_cast<hal::VirtAddr>(map_bytes));
     for (size_t p = 0; p < map_pages; ++p) {
         const hal::PhysAddr pa = shm_page_pa(sid, p);
-        if (pa == 0 || !g_hal->aspace_map_page(t->aspace, va + p * page_sz, pa, hal::kMapRead | hal::kMapWrite)) {
+        if (pa == 0 || !g_hal->aspace_map_page(t->aspace, va + p * page_sz, pa, map_flags)) {
             for (size_t j = 0; j < p; ++j) g_hal->aspace_map_page(t->aspace, va + j * page_sz, 0, 0);
             vm.shm_drop_if_unused(sid);
             return abi::kErrInval;
@@ -7736,6 +7745,7 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
     r->va = va;
     r->pages = static_cast<uint32_t>(map_pages);
     r->guard = guard ? 1u : 0u;
+    r->flags = is_sealed ? static_cast<uint8_t>(map_flags) : 0u;
     {
         kern::SpinLockGuard sg(g_shm_lock);
         if (ShmObject* o = shm_obj_locked(sid)) ++o->refs;
@@ -7778,6 +7788,89 @@ int32_t handle_shm_unmap(Task* t, const abi::Sqe& sqe) {
     if (ref_dec > 0) shm_unref(sid, ref_dec);
     else shm_free_if_unreferenced(sid - 1u);
     return abi::kErrOk;
+}
+
+int32_t handle_shm_cache(Task* t, const abi::Sqe& sqe) {
+    if (sqe.len == 0 || sqe.len >= sizeof(ShmObject::cache_key) || sqe.addr == 0) {
+        return abi::kErrInval;
+    }
+    char key[sizeof(ShmObject::cache_key)]{};
+    if (!copy_from_user(key, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) {
+        return abi::kErrPerm;
+    }
+    key[sqe.len] = '\0';
+    const uint64_t tag = sqe.offset;
+    auto key_eq = [&](const char* a) {
+        for (size_t i = 0; i <= sqe.len; ++i) {
+            if (a[i] != key[i]) return false;
+        }
+        return true;
+    };
+    if (sqe.op_flags == abi::kShmCacheLookup) {
+        kern::SpinLockGuard sg(g_shm_lock);
+        for (size_t i = 0; i < g_shm.size(); ++i) {
+            const ShmObject& o = g_shm[i];
+            if (o.npages > 0 && o.sealed && o.cache_tag == tag && key_eq(o.cache_key)) {
+                return static_cast<int32_t>(i + 1u);
+            }
+        }
+        return abi::kErrNoEnt;
+    }
+    if (sqe.op_flags == abi::kShmCachePublish) {
+        const uint32_t sid = sqe.handle;
+        kern::ShmRef* ref = process_of(t).vm.shm(sid);
+        if (!ref || !ref->owned) {
+            return abi::kErrInval;
+        }
+        const uint32_t page_sz = g_boot->page_size;
+        uint32_t drop_refs = 1; // creator's owned ref
+        if (ref->va != 0) {
+            const hal::VirtAddr old_va = ref->va;
+            const size_t np = ref->pages;
+            invalidate_pinned_rings(process_of(t), old_va, old_va + static_cast<hal::VirtAddr>(np * page_sz));
+            for (size_t p = 0; p < np; ++p) {
+                g_hal->aspace_map_page(t->aspace, old_va + p * page_sz, 0, 0);
+            }
+            tlb_shootdown_broadcast(t->aspace);
+            ref->va = 0;
+            ref->pages = 0;
+            ref->guard = 0;
+            ref->flags = 0;
+            ++drop_refs; // also drop the temporary writable mapping ref
+        }
+        uint32_t canonical = 0;
+        {
+            kern::SpinLockGuard sg(g_shm_lock);
+            for (size_t i = 0; i < g_shm.size(); ++i) {
+                const ShmObject& o = g_shm[i];
+                if (o.npages > 0 && o.sealed && o.cache_tag == tag && key_eq(o.cache_key)) {
+                    canonical = static_cast<uint32_t>(i + 1u);
+                    break;
+                }
+            }
+            if (canonical == 0) {
+                ShmObject* o = shm_obj_locked(sid);
+                if (!o || o->sealed) return abi::kErrInval;
+                if (g_hal->icache_sync) {
+                    for (size_t p = 0; p < o->npages; ++p) {
+                        g_hal->icache_sync(o->page(p), page_sz);
+                    }
+                }
+                o->sealed = true;
+                o->given_up = true;
+                o->cache_tag = tag;
+                for (size_t i = 0; i <= sqe.len; ++i) o->cache_key[i] = key[i];
+                ++o->refs; // permanent cache pin across processes
+                canonical = sid;
+            }
+        }
+        // Release creator's ownership (+ temporary writable mapping) references.
+        ref->owned = 0;
+        process_of(t).vm.shm_drop_if_unused(sid);
+        shm_unref(sid, drop_refs);
+        return static_cast<int32_t>(canonical);
+    }
+    return abi::kErrInval;
 }
 
 // Unmaps and unreferences every SHM object of a process (leader) address space.
@@ -8076,13 +8169,16 @@ int32_t copy_spawn_args(const abi::Sqe& sqe, bool packed, const kern::ByteBuf* e
 // [user_stack_low(), *lazy_end) the demand-paged stack VMA.
 int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const StrBlock& args,
                          const char* argv0, const StrBlock& envp,
-                         hal::VirtAddr* sp_out, hal::VirtAddr* lazy_end) {
+                         hal::VirtAddr* sp_out, hal::VirtAddr* lazy_end,
+                         const abi::DynStartInfo* dyn_info = nullptr,
+                         hal::VirtAddr* dyn_info_va_out = nullptr) {
     size_t a0len = 0;
     while (argv0[a0len] != '\0') ++a0len;
     const StrBlock argv = args.len > 0 ? args : StrBlock{argv0, a0len + 1u, true};
     const size_t page = g_boot->page_size;
     const size_t reserve = user_stack_reserve();
-    const size_t frame = startup_frame_bytes(argv, envp);
+    const size_t dyn_bytes = dyn_info ? ((sizeof(abi::DynStartInfo) + 15u) & ~static_cast<size_t>(15u)) : 0u;
+    const size_t frame = startup_frame_bytes(argv, envp) + dyn_bytes;
     if (frame > reserve / 2u) return abi::kErrTooBig;
     const size_t argc = argv.count();
     const size_t words = argc + envp.count() + 3u;
@@ -8090,7 +8186,10 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     const hal::VirtAddr str_va =
         (top - argv.bytes() - envp.bytes()) & ~static_cast<hal::VirtAddr>(sizeof(hal::Word) - 1u);
     const hal::VirtAddr env_va = str_va + argv.bytes();
-    const hal::VirtAddr sp = (str_va - words * sizeof(hal::Word)) & ~static_cast<hal::VirtAddr>(15);
+    const hal::VirtAddr dyn_va = dyn_info
+        ? ((str_va - dyn_bytes) & ~static_cast<hal::VirtAddr>(15u))
+        : str_va;
+    const hal::VirtAddr sp = (dyn_va - words * sizeof(hal::Word)) & ~static_cast<hal::VirtAddr>(15);
 #ifdef __sparc__
     // SPARCv9 register-window spills at TL=1 write to the stack and cannot demand-fault.
     const size_t headroom = 4u * page;
@@ -8160,9 +8259,76 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     }
     push_word(0);
     if (wn > 0) put(wva, wbuf, wn * sizeof(hal::Word));
+    if (dyn_info != nullptr) {
+        abi::DynStartInfo copy = *dyn_info;
+        copy.user_sp = static_cast<uint64_t>(sp);
+        put(dyn_va, &copy, sizeof(copy));
+        if (dyn_info_va_out) *dyn_info_va_out = dyn_va;
+    } else if (dyn_info_va_out) {
+        *dyn_info_va_out = 0;
+    }
     *sp_out = sp;
     *lazy_end = low;
     return abi::kErrOk;
+}
+
+bool load_elf_with_interp(const hal::BootInfo& boot, hal::AspaceId aspace,
+                          const uint8_t* elf_data, size_t elf_size,
+                          hal::VirtAddr pie_bias, kern::ElfLoadResult* out,
+                          abi::DynStartInfo* dyn_out, bool* has_dyn_out) {
+    *has_dyn_out = false;
+    kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, aspace, elf_data, elf_size, pie_bias,
+                                             boot.user_vbase, boot.user_vsize);
+    if (!elf.ok) return false;
+    if (!elf.has_interp) {
+        *out = elf;
+        return true;
+    }
+    // Resolve interpreter from embedded boot modules by basename (e.g. "/boot/ld.so" -> "ld.so").
+    const char* base_name = elf.interp;
+    for (const char* p = elf.interp; *p != '\0'; ++p) {
+        if (*p == '/') base_name = p + 1;
+    }
+    const hal::BootModule* interp_mod = find_module(boot, base_name);
+    if (!interp_mod) {
+        elf.pages.free_all_and_clear(g_pmm);
+        return false;
+    }
+    hal::VirtAddr interp_bias = (elf.max_vaddr + 0xFFFFFu) & ~static_cast<hal::VirtAddr>(0xFFFFFu);
+    const hal::VirtAddr min_interp = boot.user_vbase + 0x200000u;
+    if (interp_bias < min_interp) interp_bias = min_interp;
+    kern::ElfLoadResult interp = kern::load_elf(*g_hal, g_pmm, aspace, interp_mod->data, interp_mod->size,
+                                                interp_bias, boot.user_vbase, boot.user_vsize);
+    if (!interp.ok || interp.has_interp) {
+        interp.pages.free_all_and_clear(g_pmm);
+        elf.pages.free_all_and_clear(g_pmm);
+        return false;
+    }
+    if (!elf.pages.reserve(g_pmm, elf.pages.size() + interp.pages.size())) {
+        interp.pages.free_all_and_clear(g_pmm);
+        elf.pages.free_all_and_clear(g_pmm);
+        return false;
+    }
+    for (size_t i = 0; i < interp.pages.size(); ++i) {
+        elf.pages.push(g_pmm, interp.pages[i].pa, interp.pages[i].va, interp.pages[i].flags);
+    }
+    interp.pages.clear(g_pmm);
+    if (interp.max_vaddr > elf.max_vaddr) elf.max_vaddr = interp.max_vaddr;
+    abi::DynStartInfo di{};
+    di.magic = abi::kDynStartMagic;
+    di.pagesz = boot.page_size;
+    di.phdr = static_cast<uint64_t>(elf.phdr_va);
+    di.phent = elf.phent;
+    di.phnum = elf.phnum;
+    di.entry = static_cast<uint64_t>(elf.entry);
+    di.main_bias = static_cast<uint64_t>(elf.load_bias);
+    di.interp_base = static_cast<uint64_t>(interp.load_bias);
+    di.interp_dyn = static_cast<uint64_t>(interp.dynamic_va);
+    elf.entry = interp.entry;
+    *dyn_out = di;
+    *has_dyn_out = true;
+    *out = elf;
+    return true;
 }
 
 // Demand-zero anonymous VMA over [start, end).
@@ -8247,18 +8413,22 @@ struct DynamicElfStage {
         if (release_lock) kern_lock_acquire();
         return false;
     }
-    kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, aspace, elf_data, elf_size, pie_bias,
-                                             boot.user_vbase, boot.user_vsize);
-    if (!elf.ok) {
+    kern::ElfLoadResult elf{};
+    abi::DynStartInfo dyn_info{};
+    bool has_dyn = false;
+    if (!load_elf_with_interp(boot, aspace, elf_data, elf_size, pie_bias, &elf, &dyn_info, &has_dyn)) {
         g_hal->aspace_destroy(aspace);
         if (release_lock) kern_lock_acquire();
         return false;
     }
     if (release_lock) kern_lock_acquire();
     // Build the startup stack under the kernel lock: it reads the parent's environment.
-    hal::VirtAddr init_sp = 0, stack_lazy_end = 0;
+    hal::VirtAddr init_sp = 0, stack_lazy_end = 0, dyn_info_va = 0;
+    const hal::Word raw_arg = (entry_arg != 0) ? entry_arg : static_cast<hal::Word>(task_id);
+    if (has_dyn) dyn_info.task_id = static_cast<uint64_t>(raw_arg);
     const StrBlock envp{parent ? process_of(parent).env.data() : "", parent ? process_of(parent).env.size() : 0u, true};
-    if (build_user_stack(aspace, elf.pages, args, name, envp, &init_sp, &stack_lazy_end) != abi::kErrOk) {
+    if (build_user_stack(aspace, elf.pages, args, name, envp, &init_sp, &stack_lazy_end,
+                         has_dyn ? &dyn_info : nullptr, &dyn_info_va) != abi::kErrOk) {
         g_hal->aspace_destroy(aspace);
         elf.pages.free_all_and_clear(g_pmm);
         return false;
@@ -8359,7 +8529,7 @@ struct DynamicElfStage {
     share_ns(t, parent);
 
     g_hal->aspace_switch(aspace);
-    const hal::Word arg = (entry_arg != 0) ? entry_arg : static_cast<hal::Word>(task_id);
+    const hal::Word arg = has_dyn ? static_cast<hal::Word>(dyn_info_va) : raw_arg;
     g_hal->task_init_context(&t.ctx, elf.entry, init_sp, arg);
     if (task_id >= g_next_task_id) g_next_task_id = task_id + 1;
 
@@ -10060,6 +10230,31 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
         }
     }
 
+    // Clone sealed immutable SHM mappings (shared .so text/rodata segments) into child.
+    for (const kern::ShmRef& r : parent->vm.shms) {
+        if (r.va == 0 || r.flags == 0) continue;
+        kern::ShmRef* cr = child.vm.shm_add(r.id);
+        if (!cr) {
+            reap_task(child);
+            return fork_failed("shm ref", *parent);
+        }
+        for (size_t p = 0; p < r.pages; ++p) {
+            const hal::PhysAddr pa = shm_page_pa(r.id, p);
+            if (pa == 0 || !g_hal->aspace_map_page(aspace, r.va + p * page_sz, pa, r.flags)) {
+                reap_task(child);
+                return fork_failed("shm map", *parent);
+            }
+        }
+        cr->va = r.va;
+        cr->pages = r.pages;
+        cr->guard = r.guard;
+        cr->flags = r.flags;
+        {
+            kern::SpinLockGuard sg(g_shm_lock);
+            if (ShmObject* o = shm_obj_locked(r.id)) ++o->refs;
+        }
+    }
+
     // Clone VMA table (zero-copy MAP_SHARED / RO, CoW for writable private resident pages).
     if (g_hal->aspace_query_page != nullptr) {
         if (!child.vm.vmas.reserve(parent->vm.vmas.size())) {
@@ -10186,18 +10381,22 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         kern_lock_acquire();
         return abi::kErrNoMem;
     }
-    kern::ElfLoadResult elf = kern::load_elf(*g_hal, g_pmm, new_aspace, elf_data, elf_size, pie_bias,
-                                             g_boot->user_vbase, g_boot->user_vsize);
-    if (!elf.ok) {
+    kern::ElfLoadResult elf{};
+    abi::DynStartInfo dyn_info{};
+    bool has_dyn = false;
+    if (!load_elf_with_interp(*g_boot, new_aspace, elf_data, elf_size, pie_bias, &elf, &dyn_info, &has_dyn)) {
         g_hal->aspace_destroy(new_aspace);
         kern_lock_acquire();
         return abi::kErrInval;
     }
     kern_lock_acquire();
-    hal::VirtAddr init_sp = 0, stack_lazy_end = 0;
+    hal::VirtAddr init_sp = 0, stack_lazy_end = 0, dyn_info_va = 0;
+    const hal::Word raw_entry_arg = static_cast<hal::Word>(p.id | ((sqe.op_flags & 0xFFu) << 24));
+    if (has_dyn) dyn_info.task_id = static_cast<uint64_t>(raw_entry_arg);
     const StrBlock envp{process_of(t).env.data(), process_of(t).env.size(), true};
     const int32_t stack_rc = build_user_stack(new_aspace, elf.pages, args_blk, name, envp,
-                                              &init_sp, &stack_lazy_end);
+                                              &init_sp, &stack_lazy_end,
+                                              has_dyn ? &dyn_info : nullptr, &dyn_info_va);
     if (stack_rc != abi::kErrOk) {
         g_hal->aspace_destroy(new_aspace);
         elf.pages.free_all_and_clear(g_pmm);
@@ -10244,7 +10443,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     p.args.release();
     p.args = new_args;
 
-    const hal::Word entry_arg = static_cast<hal::Word>(p.id | ((sqe.op_flags & 0xFFu) << 24));
+    const hal::Word entry_arg = has_dyn ? static_cast<hal::Word>(dyn_info_va) : raw_entry_arg;
     g_hal->task_init_context(&p.ctx, elf.entry, init_sp, entry_arg);
     *entry_arg_out = entry_arg;
     if (&p == t) {
@@ -10419,6 +10618,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_shm_map(t, sqe);
         case abi::OpCode::kShmUnmap:
             return handle_shm_unmap(t, sqe);
+        case abi::OpCode::kShmCache:
+            return handle_shm_cache(t, sqe);
         case abi::OpCode::kBind:
             return handle_bind(t, sqe);
         case abi::OpCode::kDmaAlloc:
@@ -12189,9 +12390,10 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
         if (release_lock) kern_lock_acquire();
         return false;
     }
-    kern::ElfLoadResult loaded = kern::load_elf(*g_hal, g_pmm, aspace, mod->data, mod->size, pie_bias,
-                                                boot.user_vbase, boot.user_vsize);
-    if (!loaded.ok) {
+    kern::ElfLoadResult loaded{};
+    abi::DynStartInfo dyn_info{};
+    bool has_dyn = false;
+    if (!load_elf_with_interp(boot, aspace, mod->data, mod->size, pie_bias, &loaded, &dyn_info, &has_dyn)) {
         g_hal->aspace_destroy(aspace);
         if (release_lock) kern_lock_acquire();
         return false;
@@ -12201,8 +12403,11 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     const StrBlock empty_args{"", 0, false};
     const StrBlock& args_blk = args ? *args : empty_args;
     const StrBlock envp{parent ? process_of(parent).env.data() : "", parent ? process_of(parent).env.size() : 0u, true};
-    hal::VirtAddr init_sp = 0, stack_lazy_end = 0;
-    if (build_user_stack(aspace, loaded.pages, args_blk, mod_name, envp, &init_sp, &stack_lazy_end) != abi::kErrOk) {
+    hal::VirtAddr init_sp = 0, stack_lazy_end = 0, dyn_info_va = 0;
+    const hal::Word raw_arg0 = (entry_arg != 0) ? entry_arg : static_cast<hal::Word>(id);
+    if (has_dyn) dyn_info.task_id = static_cast<uint64_t>(raw_arg0);
+    if (build_user_stack(aspace, loaded.pages, args_blk, mod_name, envp, &init_sp, &stack_lazy_end,
+                         has_dyn ? &dyn_info : nullptr, &dyn_info_va) != abi::kErrOk) {
         g_hal->aspace_destroy(aspace);
         loaded.pages.free_all_and_clear(g_pmm);
         return false;
@@ -12302,7 +12507,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
 
     // Switch to the new aspace briefly so arch init can push initial stack args if needed (e.g. i386 cdecl).
     g_hal->aspace_switch(aspace);
-    const hal::Word arg0 = (entry_arg != 0) ? entry_arg : static_cast<hal::Word>(id);
+    const hal::Word arg0 = has_dyn ? static_cast<hal::Word>(dyn_info_va) : raw_arg0;
     g_hal->task_init_context(&t.ctx, loaded.entry, init_sp, arg0);
     {
         KlogBuf log;

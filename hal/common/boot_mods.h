@@ -45,6 +45,8 @@ extern const uint8_t g_mod_nc_start[];
 extern const uint8_t g_mod_nc_end[];
 extern const uint8_t g_mod_pietest_start[];
 extern const uint8_t g_mod_pietest_end[];
+extern const uint8_t g_mod_ldso_start[];
+extern const uint8_t g_mod_ldso_end[];
 extern const uint8_t g_mod_libctest_start[];
 extern const uint8_t g_mod_libctest_end[];
 extern const uint8_t g_mod_cxxtest_start[];
@@ -153,6 +155,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("syslogd",   g_mod_syslogd_start,   g_mod_syslogd_end);
     add("nc",        g_mod_nc_start,        g_mod_nc_end);
     add("pietest",   g_mod_pietest_start,   g_mod_pietest_end);
+    add("ld.so",     g_mod_ldso_start,      g_mod_ldso_end);
     add("libctest",  g_mod_libctest_start,  g_mod_libctest_end);
     add("cxxtest",   g_mod_cxxtest_start,   g_mod_cxxtest_end);
     add("smttest",   g_mod_smttest_start,   g_mod_smttest_end);
