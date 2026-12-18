@@ -274,17 +274,17 @@ bool image_descriptor(Isa isa, const P::Texture& t, uint64_t mc, ImageView& out,
             sel |= s << (3 * i);
         }
         const uint64_t base = ml.align_mc(mc) + (t.stencil ? ml.s_off : 0ull);
-        const uint64_t slice = t.stencil ? ml.s_slice_bytes : ml.slice_bytes;
-        const uint64_t va = base + (is_arr ? 0ull : slice * t.first_layer);
+        const uint64_t va = base;
         const uint32_t layers = P::view_layers(t);
         const uint32_t log2_s = static_cast<uint32_t>(__builtin_ctz(t.samples));
         const bool gfx11 = isa == Isa::kGfx11;
         uint32_t* d = out.words;
         d[0] = static_cast<uint32_t>(va >> 8);
-        d[1] = static_cast<uint32_t>(va >> 40) | (img_format(isa, *f) << 20) | ((t.width - 1) << 30);
+        d[1] = static_cast<uint32_t>(va >> 40) | (gfx11 ? (log2_s << 16) : 0u) |
+               (img_format(isa, *f) << 20) | ((t.width - 1) << 30);
         d[2] = ((t.width - 1) >> 2) | ((t.height - 1) << 14) | (gfx11 ? 0 : 1u << 31);
         d[3] = sel | (log2_s << 16) | (ml.sw_mode << 20) | (type << 28);
-        d[4] = is_arr ? (((t.first_layer + layers - 1) & 0x1fff) | ((t.first_layer & 0x1fff) << 16)) : 0;
+        d[4] = (is_arr || t.first_layer) ? (((t.first_layer + layers - 1) & 0x1fff) | ((t.first_layer & 0x1fff) << 16)) : 0;
         d[5] = 4u << 20;
         d[6] = d[7] = 0;
         return true;

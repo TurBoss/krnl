@@ -876,8 +876,9 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
                     ms_layout(st.zs.fmt, pl.samples, st.zs.tex_width, st.zs.tex_height, st.zs.depth, ml);
                     const uint64_t base = ml.align_mc(vram_mc(d, st.zs.mem.vram));
                     const uint32_t lyr = st.zs.layer + sp.layer;
-                    s.depth = ml.depth ? base + ml.slice_bytes * lyr : 0;
-                    s.stencil = ml.stencil ? base + ml.s_off + ml.s_slice_bytes * lyr : 0;
+                    s.depth = ml.depth ? base : 0;
+                    s.stencil = ml.stencil ? base + ml.s_off : 0;
+                    s.z_slice_start = s.z_slice_max = static_cast<uint16_t>(lyr);
                     s.z_format_db = ml.db_fmt;
                 } else {
                     P::Surface zs_lyr = st.zs;
@@ -955,7 +956,8 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
                 if (pl.samples > 1) {
                     MsLayout ml;
                     ms_layout(c.fmt, pl.samples, c.tex_width, c.tex_height, c.depth, ml);
-                    t.mc = ml.align_mc(vram_mc(d, c.mem.vram)) + ml.slice_bytes * (c.layer + sp.layer);
+                    t.mc = ml.align_mc(vram_mc(d, c.mem.vram));
+                    t.slice_start = t.slice_max = static_cast<uint16_t>(c.layer + sp.layer);
                     t.pitch = 0, t.sw_mode = static_cast<uint8_t>(ml.sw_mode);
                 } else {
                     t.mc = vram_mc(d, c.mem.vram) + uint64_t{c.layer_stride} * sp.layer, t.pitch = c.pitch;
@@ -1054,8 +1056,9 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
             MsLayout ml;
             ms_layout(st.zs.fmt, pl.samples, st.zs.tex_width, st.zs.tex_height, st.zs.depth, ml);
             const uint64_t base = ml.align_mc(vram_mc(d, st.zs.mem.vram));
-            s.depth = ml.depth ? base + ml.slice_bytes * st.zs.layer : 0;
-            s.stencil = ml.stencil ? base + ml.s_off + ml.s_slice_bytes * st.zs.layer : 0;
+            s.depth = ml.depth ? base : 0;
+            s.stencil = ml.stencil ? base + ml.s_off : 0;
+            s.z_slice_start = s.z_slice_max = static_cast<uint16_t>(st.zs.layer);
             s.z_format_db = ml.db_fmt;
             s.stencil_en = st.ds.stencil;
             if (s.stencil_en) {
@@ -1168,7 +1171,8 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         if (pl.samples > 1) {
             MsLayout ml;
             ms_layout(c.fmt, pl.samples, c.tex_width, c.tex_height, c.depth, ml);
-            t.mc = ml.align_mc(vram_mc(d, c.mem.vram)) + ml.slice_bytes * c.layer;
+            t.mc = ml.align_mc(vram_mc(d, c.mem.vram));
+            t.slice_start = t.slice_max = static_cast<uint16_t>(c.layer);
             t.pitch = 0, t.sw_mode = static_cast<uint8_t>(ml.sw_mode);
         } else {
             t.mc = vram_mc(d, c.mem.vram), t.pitch = c.pitch;
@@ -1321,8 +1325,9 @@ bool ms_clear(Device& d, FbDev* self, P::State& st, const P::Clear& op, uint32_t
             if (!target_format(c.fmt, fi) || !ms_surf_ok(d, c, samples, ml) || ml.depth) return false;
             DrawState s{};
             s.width = c.width, s.height = c.height, s.ntargets = 1, s.shader_mask = 15;
-            s.targets[0] = {ml.align_mc(vram_mc(d, c.mem.vram)) + ml.slice_bytes * c.layer, 0, 0,
-                            fi->cb, fi->number, fi->swap, P::fmt_info(c.fmt).bytes, mask, static_cast<uint8_t>(ml.sw_mode)};
+            s.targets[0] = {ml.align_mc(vram_mc(d, c.mem.vram)), 0, 0,
+                            fi->cb, fi->number, fi->swap, P::fmt_info(c.fmt).bytes, mask, static_cast<uint8_t>(ml.sw_mode),
+                            static_cast<uint16_t>(c.layer), static_cast<uint16_t>(c.layer)};
             float rgba[4];
             if (P::fmt_is_integer(c.fmt)) {
                 for (uint32_t k = 0; k < 4; ++k) rgba[k] = __builtin_bit_cast(float, op.color_bits[k]);
@@ -1344,8 +1349,9 @@ bool ms_clear(Device& d, FbDev* self, P::State& st, const P::Clear& op, uint32_t
             DrawState s{};
             s.width = z.width, s.height = z.height, s.ntargets = 1, s.shader_mask = 0;
             const uint64_t base = ml.align_mc(vram_mc(d, z.mem.vram));
-            s.depth = ml.depth ? base + ml.slice_bytes * z.layer : 0;
-            s.stencil = ml.stencil ? base + ml.s_off + ml.s_slice_bytes * z.layer : 0;
+            s.depth = ml.depth ? base : 0;
+            s.stencil = ml.stencil ? base + ml.s_off : 0;
+            s.z_slice_start = s.z_slice_max = static_cast<uint16_t>(z.layer);
             s.z_format_db = ml.db_fmt;
             s.depth_test = depth && ml.depth, s.depth_write = depth && ml.depth;
             s.depth_func = abi::PipeCompare::kAlways;
@@ -1726,8 +1732,9 @@ bool pipe_blit_region(FbDev* self, const P::Surface& ds, const P::Surface& ss, c
         s.ps_user_count = 12;
         s.samples = static_cast<uint8_t>(ds.samples), s.msaa_en = true, s.sample_mask = ~0u;
         s.ntargets = 1, s.shader_mask = 15;
-        s.targets[0] = {dml.align_mc(vram_mc(d, ds.mem.vram)) + dml.slice_bytes * ds.layer, 0, 0,
-                        dfi->cb, dfi->number, dfi->swap, P::fmt_info(ds.fmt).bytes, 15, static_cast<uint8_t>(dml.sw_mode)};
+        s.targets[0] = {dml.align_mc(vram_mc(d, ds.mem.vram)), 0, 0,
+                        dfi->cb, dfi->number, dfi->swap, P::fmt_info(ds.fmt).bytes, 15, static_cast<uint8_t>(dml.sw_mode),
+                        static_cast<uint16_t>(ds.layer), static_cast<uint16_t>(ds.layer)};
         uint32_t cmd[kDrawMaxDw];
         const uint32_t n = emit_draw(cmd, kDrawMaxDw, s);
         if (!n || !gfx_ring_submit_async(d, d.gfx, cmd, n)) return false;
@@ -1788,7 +1795,8 @@ bool pipe_blit_region(FbDev* self, const P::Surface& ds, const P::Surface& ss, c
         if (is_depth) {
             s.ntargets = 1, s.shader_mask = 0;
             if (to_ms) {
-                s.depth = dml.align_mc(vram_mc(d, ds.mem.vram)) + dml.slice_bytes * ds.layer;
+                s.depth = dml.align_mc(vram_mc(d, ds.mem.vram));
+                s.z_slice_start = s.z_slice_max = static_cast<uint16_t>(ds.layer);
                 s.z_format_db = dml.db_fmt;
             } else {
                 DepthLayout dl;
@@ -1801,8 +1809,9 @@ bool pipe_blit_region(FbDev* self, const P::Surface& ds, const P::Surface& ss, c
         } else {
             s.ntargets = 1, s.shader_mask = 15;
             if (to_ms) {
-                s.targets[0] = {dml.align_mc(vram_mc(d, ds.mem.vram)) + dml.slice_bytes * ds.layer, 0, 0,
-                                dfi->cb, dfi->number, dfi->swap, P::fmt_info(ds.fmt).bytes, 15, static_cast<uint8_t>(dml.sw_mode)};
+                s.targets[0] = {dml.align_mc(vram_mc(d, ds.mem.vram)), 0, 0,
+                                dfi->cb, dfi->number, dfi->swap, P::fmt_info(ds.fmt).bytes, 15, static_cast<uint8_t>(dml.sw_mode),
+                                static_cast<uint16_t>(ds.layer), static_cast<uint16_t>(ds.layer)};
             } else {
                 s.targets[0] = {vram_mc(d, ds.mem.vram), ds.pitch, 0,
                                 dfi->cb, dfi->number, dfi->swap, P::fmt_info(ds.fmt).bytes, 15, 0};

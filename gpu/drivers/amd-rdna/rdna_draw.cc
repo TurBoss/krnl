@@ -198,11 +198,12 @@ struct Stream {
         ctx(0x28e40 + 4 * n, static_cast<uint32_t>(mc >> 40));
         ctx(0x28c6c + 0x3c * n, slice_start | (slice_max << 13)); // CB_COLORn_VIEW
         ctx(0x28c70 + 0x3c * n, info);
-        ctx(0x28c74 + 0x3c * n, (log2_samples << 12) | (log2_samples << 15)); // CB_COLORn_ATTRIB
+        ctx(0x28c74 + 0x3c * n, gfx11 ? (log2_samples | (log2_samples << 3))
+                                      : ((log2_samples << 12) | (log2_samples << 15))); // CB_COLORn_ATTRIB
         ctx(0x28c78 + 0x3c * n, 2u << 2); // DCC disabled
         ctx(0x28ec0 + 4 * n, ((pitch_px - 1) << 14) | (height - 1));
-        const uint32_t a3 = (sw_mode << 14) | (gfx11 ? 1u << 24 : (1u << 24) | (1u << 26) | (1u << 27));
-        ctx(0x28ee0 + 4 * n, a3); // 2D, SW_MODE, CMASK aligned, level 1
+        const uint32_t a3 = (slice_max & 0x7ffu) | (sw_mode << 14) | (gfx11 ? 1u << 24 : (1u << 24) | (1u << 26) | (1u << 27));
+        ctx(0x28ee0 + 4 * n, a3); // 2D, MIP0_DEPTH, SW_MODE, CMASK aligned, level 1
         ctx(0x28780 + 4 * n, blend | (gfx11 && (blend & (1u << 30)) ? 1u << 31 : 0)); // CB_BLENDn_CONTROL (DISABLE_ROP3 on GFX11)
     }
 
