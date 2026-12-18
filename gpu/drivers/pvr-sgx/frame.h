@@ -81,6 +81,8 @@ struct FrameConfig {
     uint32_t clear_color = 0xFF000000u; // ARGB8888
     bool     clear_depth_en = true;
     float    clear_depth = 1.0f;
+    bool     clear_stencil_en = false;
+    uint8_t  clear_stencil = 0u;
     bool     store_depth = false;
     bool     load_depth = false;
 

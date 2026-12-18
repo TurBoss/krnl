@@ -66,6 +66,28 @@ inline int exact_log2_u32(uint32_t v) {
     return n;
 }
 
+inline uint32_t twiddle_index(uint32_t x, uint32_t y, uint32_t log2w, uint32_t log2h) {
+    const uint32_t n = (log2w < log2h) ? log2w : log2h;
+    uint32_t idx = 0u;
+    for (uint32_t c = 0u; c < n; ++c) {
+        idx |= ((y >> c) & 1u) << (2u * c);
+        idx |= ((x >> c) & 1u) << (2u * c + 1u);
+    }
+    if (log2w > n) idx |= (x >> n) << (2u * n);
+    else if (log2h > n) idx |= (y >> n) << (2u * n);
+    return idx;
+}
+
+inline uint32_t twiddle_level_offset(uint32_t w, uint32_t h, uint32_t level) {
+    uint32_t off = 0u;
+    for (uint32_t i = 0u; i < level; ++i) {
+        off += w * h;
+        w = (w > 1u) ? (w >> 1) : 1u;
+        h = (h > 1u) ? (h >> 1) : 1u;
+    }
+    return off;
+}
+
 inline uint32_t pbe_packmode(uint32_t fmt) {
     return (fmt == kFmtA8) ? 8u : 0u;
 }

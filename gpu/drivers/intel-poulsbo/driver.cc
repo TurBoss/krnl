@@ -435,6 +435,12 @@ void psb_hw_status(FbDev* self, gpu::Vec<char>& out) {
         }
         append_str(out, " faults=");
         append_u32(out, d->sgx.fault_count());
+        if (d->sgx_pipe.decline_mask()) {
+            append_str(out, " dec=");
+            append_hex32(out, d->sgx_pipe.decline_mask());
+            append_str(out, "/");
+            append_hex32(out, d->sgx_pipe.decline_detail());
+        }
     }
 }
 

@@ -114,6 +114,11 @@ struct UsseInsn {
 
     uint8_t  movc_test = kUsseMovcTz;
     uint8_t  movc_type = 0u;
+    uint8_t  test_type = 0u;
+    uint8_t  test_chan = 0u;
+    uint8_t  test_alu = 0u;
+    uint8_t  test_pdst = 0u;
+    uint8_t  test_wr = 0u;
     uint8_t  bytemask = 0xFu;
     uint8_t  scale = 0u;
     uint8_t  emit_target = 0u;
@@ -134,10 +139,16 @@ bool usse_encode(const UsseInsn& in, uint64_t& out);
 // Check that a compiled program is non-empty and its last instruction carries .end.
 bool usse_program_has_end(const uint64_t* code, uint32_t count);
 
+constexpr uint8_t kUsseTestTaz     = 0x03u;
+constexpr uint8_t kUsseTestTanz    = 0x05u;
+constexpr uint8_t kUsseTestNat     = 0x09u;
+constexpr uint8_t kUsseTestAluFadd = 0x00u;
+constexpr uint8_t kUsseTestAluAnd  = 0x30u;
+
 // Compiled SGX535 fragment shader output.
-constexpr uint32_t kMaxFragInsns = 256u;
+constexpr uint32_t kMaxFragInsns = 384u;
 constexpr uint32_t kMaxFragSaDwords = 128u;
-constexpr uint32_t kMaxFragTexUnits = 2u;
+constexpr uint32_t kMaxFragTexUnits = 4u;
 
 struct CompiledFrag {
     uint64_t code[kMaxFragInsns]{};
@@ -145,6 +156,7 @@ struct CompiledFrag {
     uint32_t ntemps = 4u;
 
     bool     uses_color = false;
+    bool     has_kill = false;
     uint32_t color_input = 0u; // FS input index for color
     uint32_t ntex = 0u;
     uint32_t tex_unit[kMaxFragTexUnits]{};
@@ -166,6 +178,7 @@ bool build_frag_dual_tex_modulate(const BlendDesc& blend, uint32_t blend_const, 
 // Returns false if the shader uses unsupported features (caller falls back to SwPipe).
 bool compile_fragment_ir(const gpu::shader::Module& ir,
                          const BlendDesc& blend, uint32_t blend_const,
-                         bool dst_rgba, CompiledFrag& out);
+                         bool dst_rgba, CompiledFrag& out,
+                         uint32_t* fail_reason = nullptr);
 
 } // namespace pvr::sgx

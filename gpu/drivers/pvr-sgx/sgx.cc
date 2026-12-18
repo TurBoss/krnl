@@ -15,7 +15,7 @@ constexpr uint32_t kFireTimeoutUs     = 1000000u;  // 1000 ms
 constexpr uint32_t kParamDefaultBytes = 32u * 1024u * 1024u; // 32 MiB (8192 pages; DPM gets 2048 pages = 1:4 ratio)
 constexpr uint32_t kParamMinBytes     = 16u * 1024u * 1024u; // 16 MiB fallback
 constexpr uint32_t kSceneMaxBytes     = 1024u * 1024u;       // 1 MiB (covers up to 2048x2048)
-constexpr uint32_t kTexPoolBytes      = 8u * 1024u * 1024u;  // 8 MiB texture staging pool
+constexpr uint32_t kTexPoolBytes      = 16u * 1024u * 1024u; // 16 MiB texture staging pool
 constexpr uint32_t kTargetMaxBytes    = 16u * 1024u * 1024u; // 16 MiB target slot
 constexpr uint32_t kDepthMaxBytes     = 16u * 1024u * 1024u; // 16 MiB depth slot
 constexpr uint32_t kMaxOomRecoveries  = 8u;
@@ -387,9 +387,9 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
     // 5. Arm USE code base registers.
     use_regs.arm(env_);
 
-    // 6. Once-per-boot DPM parameter heap load (1:4 ratio for overrun headroom).
+    // 6. Once-per-boot DPM parameter heap load (1:2 ratio: 10 MiB active TA + 16 MiB overrun headroom).
     if (!dpm_loaded_) {
-        uint32_t dp = param_buf_.pages / 4u;
+        uint32_t dp = param_buf_.pages / 2u;
         if (dp <= 0x61Fu) dp = 0x680u;
         if (dp > param_buf_.pages) {
             last_3d_err_ = 7u;

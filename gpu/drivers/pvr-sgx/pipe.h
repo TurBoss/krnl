@@ -28,6 +28,8 @@ public:
     uint32_t hw_draws() const { return hw_draws_; }
     uint32_t hw_clears() const { return hw_clears_; }
     uint32_t hw_presents() const { return hw_presents_; }
+    uint32_t decline_mask() const { return decline_mask_; }
+    uint32_t decline_detail() const { return decline_detail_; }
 
 private:
     bool execute_pass(bool for_cpu_read = false);
@@ -53,6 +55,9 @@ private:
     uint32_t            pass_clear_color_ = 0xFF000000u;
     bool                pass_clear_depth_en_ = false;
     float               pass_clear_depth_ = 1.0f;
+    bool                pass_clear_stencil_en_ = false;
+    uint8_t             pass_clear_stencil_ = 0u;
+    bool                pass_uses_stencil_ = false;
     bool                pass_needs_bg_load_ = false;
     bool                pass_needs_z_load_ = false;
     bool                pass_writes_depth_ = false;
@@ -99,22 +104,34 @@ private:
     uint32_t            frag_cache_count_ = 0u;
     bool                usse_dirty_ = false;
 
-    // Per-pass texture upload deduplication cache
+    // Persistent cross-frame texture cache in Device::tex_buf() (invalidated via discard())
     struct TexCacheEntry {
+        uintptr_t      mem_start = 0u;
+        uint64_t       mem_size = 0u;
         const uint8_t* src_base = nullptr;
         uint32_t       width = 0u;
         uint32_t       height = 0u;
         uint32_t       src_pitch = 0u;
-        uint32_t       hw_fmt = 0u;
+        uint32_t       swz_key = 0u;
+        uint32_t       serial = 0u;
+        uint16_t       fmt = 0u;
+        uint8_t        base_level = 0u;
+        uint8_t        nlevels = 1u;
+        uint8_t        twiddled = 0u;
+        uint8_t        hw_fmt = 0u;
         uint32_t       gpu_va = 0u;
     };
-    static constexpr uint32_t kTexCacheSize = 16u;
+    static constexpr uint32_t kTexCacheSize = 256u;
     TexCacheEntry       tex_cache_[kTexCacheSize]{};
     uint32_t            tex_cache_count_ = 0u;
+    uint32_t            tex_dirty_start_ = 0u;
+    uint32_t            tex_dirty_end_ = 0u;
 
     uint32_t            hw_draws_ = 0u;
     uint32_t            hw_clears_ = 0u;
     uint32_t            hw_presents_ = 0u;
+    uint32_t            decline_mask_ = 0u;
+    uint32_t            decline_detail_ = 0u;
 };
 
 } // namespace pvr::sgx

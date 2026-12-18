@@ -163,15 +163,18 @@ void synth_base_heap(uint32_t* h, const FrameConfig& cfg, UseRegs& use) {
     copy_u32(h + 0x03C, kPdsProgUse, sizeof(kPdsProgUse) / 4u);
     copy_u32(h + 0x040, kPdsProgHalt, sizeof(kPdsProgHalt) / 4u);
 
-    // Load-back background object PDS + USE (at heap+0x120 / +0x160)
+    // Load-back background object PDS + USE (at heap+0x120 / +0x160).
+    // Load-back copies raw 32-bit pixels (MOV o0, pa0), so 32-bit RGBA targets must
+    // use kFmt8888 here to preserve raw byte order without R<->B swizzling.
     h[0x048] = encode_doutu(use, 0x060u, 0x08u, kUseDmPixel, 0x00100000u);
+    const uint32_t lb_fmt = (fmt == kFmtBgr8888) ? kFmt8888 : fmt;
     SurfaceDesc rt_s{};
-    rt_s.w = w; rt_s.h = hgt; rt_s.stride = sp * 4u; rt_s.format = fmt;
+    rt_s.w = w; rt_s.h = hgt; rt_s.stride = sp * 4u; rt_s.format = lb_fmt;
     rt_s.umode = kWrapClamp; rt_s.vmode = kWrapClamp;
     uint32_t lb_w0 = 0x001E0092u, lb_w1 = 0u;
     (void)tex_state_mode(lb_w0, lb_w1, rt_s, kTexCtlXpsb);
     h[0x04A] = lb_w0;
-    h[0x04B] = surf_fmt_word(fmt) | ((w - 1u) << 12) | (hgt - 1u);
+    h[0x04B] = surf_fmt_word(lb_fmt) | ((w - 1u) << 12) | (hgt - 1u);
     h[0x050] = 0x00000020u;
     h[0x051] = 0x0000F800u;
     h[0x052] = cfg.target_va;
@@ -205,7 +208,8 @@ void synth_base_heap(uint32_t* h, const FrameConfig& cfg, UseRegs& use) {
         h[dw + 2u] = 0x00010002u; // {2, 1}
     };
 
-    const bool clear_z = cfg.clear_depth_en && !cfg.load_depth;
+    const bool clear_z = cfg.clear_depth_en;
+    const bool clear_s = cfg.clear_stencil_en;
     const float qw = static_cast<float>(w);
     const float qh = static_cast<float>(hgt);
     const float qz = cfg.clear_depth;
@@ -227,8 +231,9 @@ void synth_base_heap(uint32_t* h, const FrameConfig& cfg, UseRegs& use) {
 
     h[0x0B1] = 0x000054C5u; // ISP A + ISP C + PDS + RGNCLIP + OutSel + MTECTRL + TexSize
     // Bit 20 = DEPTH_WRITE_DISABLE: write clear_depth when clearing Z, preserve Z when loading/keeping Z.
-    h[0x0B2] = clear_z ? 0x01E00100u : 0x01F00100u; // ALWAYS, TAGWRITEDISABLE, CPRES
-    h[0x0B3] = 0x0E000000u; // ISP C
+    // Low byte [7:0] = stencil ref; ISP C writes clear_stencil (zpass=REPLACE, wmask=0xFF) when clear_s.
+    h[0x0B2] = (clear_z ? 0x01E00100u : 0x01F00100u) | (clear_s ? static_cast<uint32_t>(cfg.clear_stencil) : 0u);
+    h[0x0B3] = clear_s ? 0x0E02FFFFu : 0x0E000000u; // ISP C
     h[0x0B4] = pds_desc_word(kHeapBaseVa + 0x02C0u, 0u);
     h[0x0B5] = 0x00030000u;
     h[0x0B6] = pds_desc_word(kHeapBaseVa + 0x0280u, 12u);
@@ -447,12 +452,12 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
     // Group 12: MTE Control (cull / flatshade / pre-transformed)
     if (has_mte) sb[sn++] = mte_ctrl;
 
-    // Group 14: TexSize (3 bits per coordinate set: 1 = UV 2 floats, 3 = UVS 3 floats)
+    // Group 14: TexSize (3 bits per coordinate set: 5 = UVT 3 floats)
     // We emit 3 floats per texcoord set (u, v, 1.0) matching xpsb_vtx_stride = 8 + 3*ntex.
-    uint32_t texsize = 0u;
-    if (d.ntex == 1u) texsize = 0x00000005u;        // 1 set (UVT)
-    else if (d.ntex == 2u) texsize = 0x0000002Du;   // 2 sets (UVT, UVT)
-    else texsize = 0x00000005u;                     // 1 dummy set
+    uint32_t texsize = 0x00000005u; // 1 set (or 1 dummy set)
+    if (d.ntex == 2u) texsize = 0x0000002Du;
+    else if (d.ntex == 3u) texsize = 0x0000016Du;
+    else if (d.ntex >= 4u) texsize = 0x00000B6Du;
     sb[sn++] = texsize;
 
     copy_u32(heap_buf + (state_off / 4u), sb, sn);
@@ -652,6 +657,7 @@ bool frame_build(const FrameConfig& cfg,
     const uint32_t bg_obj = 0x02000000u | (((kRastgeomBaseVa + bg_off) >> 4) & 0x00FFFFFFu);
     uint32_t bg_ctl = cfg.clear_color_en ? 0x00000200u : 0x00000300u;
     if (cfg.load_depth) bg_ctl &= ~0x00000100u; // Mask plane off on depth-load pass (xpsb_frame.c:3731)
+    bg_ctl |= static_cast<uint32_t>(cfg.clear_stencil); // EUR_CR_ISP_BGOBJ[7:0] = background stencil
     const uint32_t depth_rel = cfg.depth_va & 0x0FFFFFF0u;
     const uint32_t zls_base = cfg.depth_va & 0xF0000000u;
     const uint32_t pds_end_tile = ((kHeapBaseVa + 0x20u) >> 4) << 4;
