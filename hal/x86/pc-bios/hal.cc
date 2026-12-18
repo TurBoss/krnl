@@ -257,6 +257,7 @@ inline Cpu& this_cpu() { return g_cpu[current_cpu_id()]; }
 hal::AcpiInfo g_acpi{};
 hal::HpetState g_hpet{};
 hal::x86::Lapic g_lapic{};
+uint32_t g_lapic_base = 0;
 uint32_t g_ioapic_base = 0;
 hal::x86::IoApic g_ioapic{};
 uint32_t g_bsp_cr4_bits = 0x00000010u;
@@ -1222,15 +1223,33 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
 
 uint32_t g_unreachable_cpus = 0; // APIC ids that need x2APIC on a machine without it
 
-// Numbers the CPUs of the MADT, the boot CPU first, and allocates their records. The table must still be mapped.
+// CPUs a machine without MADT reports through CPUID.
+uint32_t cpuid_logical_cpus() {
+    if (hal::x86::cpuid_native(nullptr, 0, 0).a < 1u) return 1u;
+    const hal::x86::CpuidRegs r = hal::x86::cpuid_native(nullptr, 1, 0);
+    const uint32_t logical = (r.b >> 16) & 0xFFu;
+    return (r.d & (1u << 28)) != 0 && logical >= 2 ? logical : 1u;
+}
+
+// Numbers the CPUs, the boot CPU first, and allocates their records. The MADT must still be mapped.
 void init_cpu_records() {
-    g_cpu[0].hw_id = g_lapic.id();
-    if (g_acpi.cpu_count == 0) return;
-    const size_t bytes = (g_acpi.cpu_count + 1u) * sizeof(uint32_t);
-    auto* ids = static_cast<uint32_t*>(g_mem.alloc(bytes, kUserVirtBase));
+    const uint32_t boot_id = g_lapic.id();
+    g_cpu[0].hw_id = boot_id;
+    const bool madt = g_acpi.cpu_count > 0 && g_acpi.madt;
+    const uint32_t cap = madt ? g_acpi.cpu_count + 1u : cpuid_logical_cpus();
+    if (cap <= 1u) return;
+    auto* ids = static_cast<uint32_t*>(g_mem.alloc(cap * sizeof(uint32_t), kUserVirtBase));
     if (!ids) return;
-    const uint32_t n = hal::acpi_list_cpus(g_acpi, g_cpu[0].hw_id, g_lapic.x2apic() ? 0xFFFFFFFEu : hal::x86::Lapic::kMaxXapicId,
-                                           ids, g_unreachable_cpus);
+    uint32_t n = 0;
+    if (madt) {
+        n = hal::acpi_list_cpus(g_acpi, boot_id, g_lapic.x2apic() ? 0xFFFFFFFEu : hal::x86::Lapic::kMaxXapicId,
+                                ids, g_unreachable_cpus);
+    } else {
+        ids[n++] = boot_id;
+        for (uint32_t id = 0; id < cap && n < cap; ++id) {
+            if (id != boot_id) ids[n++] = id;
+        }
+    }
     (void)g_cpu.grow(n, g_mem, kUserVirtBase,
                      [&](uint32_t c, Cpu& rec) { init_cpu_record(rec, c, ids[c]); });
 }
@@ -1311,7 +1330,7 @@ bool g_rdmsr_fixup_ok = false;
 void boot_report(void (*put)(const char* s, size_t len)) {
     hal::Report r{put};
     if (g_lapic.active()) {
-        r.s("[acpi] madt cpus=").u(g_cpu.count()).s(" lapic=").x(g_acpi.lapic_base).s(" ioapic=").x(g_ioapic_base).s(" ioapics=").u(g_ioapic.count()).s(" lines=").u(g_ioapic.lines());
+        r.s(g_acpi.madt ? "[acpi] madt cpus=" : "[hal] cpuid cpus=").u(g_cpu.count()).s(" lapic=").x(g_lapic_base).s(" ioapic=").x(g_ioapic_base).s(" ioapics=").u(g_ioapic.count()).s(" lines=").u(g_ioapic.lines());
         r.s(g_lapic.x2apic() ? " x2apic=on\n" : " x2apic=off\n");
     }
     if (g_mem_beyond_window != 0) {
@@ -1758,14 +1777,27 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
     init_idt_and_pic();
     g_clock.set_publish_hook(vdso_publish_clock);
     bool tsc_armed = false;
+    uint32_t lapic_base = 0;
     if (g_acpi.lapic_base >= 0xFEC00000ULL && g_acpi.lapic_base <= 0xFEFFF000ULL) {
-        g_lapic.init_boot(static_cast<uint32_t>(g_acpi.lapic_base), !g_acpi.x2apic_opt_out && !hal::cmdline_has(g_cmdline, "nox2apic"));
+        lapic_base = static_cast<uint32_t>(g_acpi.lapic_base);
+    } else if (hal::x86::cpuid_native(nullptr, 0, 0).a >= 1u &&
+               (hal::x86::cpuid_native(nullptr, 1, 0).d & (1u << 9)) != 0) {
+        uint64_t msr = 0;
+        if (hal::x86::rdmsr_native(nullptr, 0x1Bu, &msr)) {
+            const uint64_t base = msr & 0x000FFFFFFFFFF000ULL;
+            if (base >= 0xFEC00000ULL && base <= 0xFEFFF000ULL) lapic_base = static_cast<uint32_t>(base);
+        }
+    }
+    if (lapic_base != 0) {
+        g_lapic_base = lapic_base;
+        g_lapic.init_boot(lapic_base, !g_acpi.x2apic_opt_out && !hal::cmdline_has(g_cmdline, "nox2apic"));
         init_cpu_records();
         tsc_armed = ref_active() && hal::x86::use_cycles_ref(g_clock, g_clock_hw, hal::x86::native_source(), g_cmdline, g_cpu.count());
         if (tsc_armed) g_clock.begin();
         g_lapic_timer.calibrate(g_lapic, g_hpet, ref_freq_hz());
         if (g_hpet.active && g_lapic_timer.active()) pit_stop();
         if (tsc_armed && (g_lapic_timer.active() || g_pm_timer.active)) g_clock.start(ref_freq_hz());
+        else if (!tsc_armed) init_up_vdso_tsc();
         if (g_acpi.ioapic_base >= 0xFEC00000ULL && g_acpi.ioapic_base <= 0xFEFFF000ULL) {
             g_ioapic_base = static_cast<uint32_t>(g_acpi.ioapic_base);
             init_ioapic();
