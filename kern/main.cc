@@ -7518,6 +7518,7 @@ int32_t dma_pin_shm(Task* t, const abi::Sqe& sqe) {
         {
             kern::SpinLockGuard sg(g_shm_lock);
             const ShmObject* o = shm_obj_locked(shm_id);
+            if (!o || first + at + n > o->npages) return abi::kErrInval;
             for (size_t i = 0; i < n; ++i) pa[i] = static_cast<uint64_t>(o->page(first + at + i)) + page_off;
         }
         if (!copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[0]) + at * sizeof(*pa), pa, n * sizeof(*pa))) return abi::kErrPerm;
@@ -7728,7 +7729,7 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
     if (npages64 > ~size_t{0} || !may_take(t, static_cast<size_t>(npages64))) return abi::kErrNoMem;
     SlotList allow;
     (void)allow.add(static_cast<uint32_t>(process_idx()));
-    if (dma || pages) {
+    if (dma || pages || sqe.handle != 0u) {
         const Task* client = sqe.handle ? find_task_by_id(sqe.handle) : nullptr;
         if (client) (void)allow.add(client->slot);
     } else if (t->is_server) {
