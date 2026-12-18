@@ -291,8 +291,35 @@ struct NfsClient {
     uint32_t wr_calls = 0, wr_max = 0, wr_inval = 0;
     int32_t wr_last = 0;
     uint32_t wr_sent = 0;
+    uint32_t ra_hits = 0, ra_fills = 0;
     const char* last_err = "none";
     uint32_t last_status = 0;
+
+    // 64 KiB read-ahead buffer for small sequential reads (e.g. 4 KiB ELF/file readers)
+    uint8_t* ra_buf = nullptr;
+    uint32_t ra_cap = 0;
+    uint32_t ra_fid = 0;
+    uint64_t ra_off = 0;
+    uint32_t ra_len = 0;
+    bool     ra_eof = false;
+
+    void ra_invalidate(uint32_t fid = 0) {
+        if (fid == 0 || ra_fid == fid) ra_fid = 0, ra_len = 0, ra_eof = false;
+    }
+
+    bool ensure_ra_buf(abi::IoRing& ring) {
+        if (ra_buf != nullptr) return true;
+        const uint32_t want = (max_nfs_read >= 65536u) ? 65536u : static_cast<uint32_t>((max_nfs_read + 4095u) & ~4095u);
+        if (want < 8192u) return false;
+        uint64_t va = 0;
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kMap, 0, 0, want,
+                                    abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 206);
+        sq.aux[0] = reinterpret_cast<uintptr_t>(&va);
+        if (usr::ring_call(ring, sq) != 0 || va == 0) return false;
+        ra_buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
+        ra_cap = want;
+        return true;
+    }
 
     NfsFh    root_fh{};
 
@@ -334,6 +361,7 @@ struct NfsClient {
     }
 
     void close_tcp(abi::IoRing& ring, bool keep_mounted = false) {
+        ra_invalidate();
         if (data_fd >= 0) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(data_fd), 0, 0, 0, 210));
             data_fd = -1;
@@ -1453,6 +1481,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                     p = usr::append_str(out, p, " rpcs=");
                     p = usr::append_uint(out, p, g_nfs.rpc_count);
+                    p = usr::append_str(out, p, " rahit=");
+                    p = usr::append_uint(out, p, g_nfs.ra_hits);
+                    p = usr::append_str(out, p, " rafill=");
+                    p = usr::append_uint(out, p, g_nfs.ra_fills);
                     p = usr::append_str(out, p, " txsleep=");
                     p = usr::append_uint(out, p, g_nfs.tx_sleeps);
                     p = usr::append_str(out, p, " rxsleep=");
@@ -1603,8 +1635,46 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                         reply_status = static_cast<int32_t>(n);
                     } else {
-                        const int32_t n = g_nfs.read_file(ring, f.fh, f.sid, msg.file_offset, msg.len,
-                                                          dst ? (dst + msg.shm_offset) : nullptr);
+                        int32_t n = 0;
+                        char* out = dst + msg.shm_offset;
+                        const uint32_t want = msg.len;
+                        // Serve from 64 KiB read-ahead buffer if present; fill ahead on small reads
+                        if (want > 0u && want < g_nfs.max_nfs_read && g_nfs.ensure_ra_buf(ring)) {
+                            uint32_t done = 0;
+                            while (done < want) {
+                                const uint64_t pos = msg.file_offset + done;
+                                if (g_nfs.ra_fid == fid && pos >= g_nfs.ra_off && pos < g_nfs.ra_off + g_nfs.ra_len) {
+                                    const uint32_t avail = static_cast<uint32_t>((g_nfs.ra_off + g_nfs.ra_len) - pos);
+                                    const uint32_t take = (want - done < avail) ? (want - done) : avail;
+                                    nfs_fast_copy(reinterpret_cast<uint8_t*>(out + done),
+                                                  g_nfs.ra_buf + (pos - g_nfs.ra_off), take);
+                                    done += take;
+                                    ++g_nfs.ra_hits;
+                                    if (done < want && g_nfs.ra_eof && pos + take == g_nfs.ra_off + g_nfs.ra_len) break;
+                                    continue;
+                                }
+                                if (g_nfs.ra_fid == fid && g_nfs.ra_eof && pos == g_nfs.ra_off + g_nfs.ra_len) break;
+                                const uint32_t fetch = (g_nfs.ra_cap < g_nfs.max_nfs_read)
+                                                           ? g_nfs.ra_cap
+                                                           : static_cast<uint32_t>(g_nfs.max_nfs_read);
+                                const int32_t got = g_nfs.read_file(ring, f.fh, f.sid, pos, fetch,
+                                                                    reinterpret_cast<char*>(g_nfs.ra_buf));
+                                if (got < 0) {
+                                    n = (done > 0u) ? static_cast<int32_t>(done) : got;
+                                    goto read_done;
+                                }
+                                ++g_nfs.ra_fills;
+                                g_nfs.ra_fid = fid;
+                                g_nfs.ra_off = pos;
+                                g_nfs.ra_len = static_cast<uint32_t>(got);
+                                g_nfs.ra_eof = (static_cast<uint32_t>(got) < fetch);
+                                if (got == 0) break;
+                            }
+                            n = static_cast<int32_t>(done);
+                        } else {
+                            n = g_nfs.read_file(ring, f.fh, f.sid, msg.file_offset, want, out);
+                        }
+                    read_done:
                         if (n >= 0 && dst && static_cast<uint32_t>(n) < msg.len) {
                             dst[msg.shm_offset + static_cast<uint32_t>(n)] = '\0';
                         }
@@ -1633,6 +1703,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = abi::kErrIo;
                     goto send_reply;
                 }
+                g_nfs.ra_invalidate(fid);
                 reply_status = g_nfs.write_file(ring, g_fids[fid - 1].fh, g_fids[fid - 1].sid,
                                                 at, src, static_cast<uint32_t>(wlen));
                 g_nfs.wr_last = reply_status;
@@ -1641,9 +1712,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (op == static_cast<uint32_t>(abi::OpCode::kFtruncate)) {
             if (!g_fids.open(msg.fid)) reply_status = abi::kErrBadFd;
             else if (const OpenFid& f = g_fids[msg.fid - 1u]; f.is_dir || !g_nfs.setattr_size(ring, f.fh, f.sid, msg.file_offset)) reply_status = abi::kErrInval;
+            else g_nfs.ra_invalidate(msg.fid);
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             const uint32_t fid = msg.fid;
             if (g_fids.open(fid)) {
+                g_nfs.ra_invalidate(fid);
                 if (!g_fids[fid - 1].is_dir) {
                     g_nfs.close_file(ring, g_fids[fid - 1].fh, g_fids[fid - 1].sid, g_fids[fid - 1].dirty);
                 }
@@ -1692,6 +1765,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 !g_nfs.lookup_path(ring, par, parl, &dir_fh, nullptr, nullptr) ||
                 !g_nfs.remove_at(ring, dir_fh, leaf, leafl)) {
                 reply_status = abi::kErrInval;
+            } else {
+                g_nfs.ra_invalidate();
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
             usr::IpcRenamePaths rp(ring, msg);
@@ -1712,6 +1787,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     !g_nfs.lookup_path(ring, dp, dpl, &ddir, nullptr, nullptr) ||
                     !g_nfs.rename_at(ring, sdir, sl, sll, ddir, dl, dll)) {
                     reply_status = abi::kErrInval;
+                } else {
+                    g_nfs.ra_invalidate();
                 }
             }
         } else {
