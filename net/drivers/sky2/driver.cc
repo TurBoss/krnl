@@ -15,9 +15,9 @@ constexpr uintptr_t kRegB0Imsk         = 0x000C; // Interrupt Mask (32-bit)
 constexpr uintptr_t kRegB0HweImsk      = 0x0014; // Hardware Error IRQ Mask
 constexpr uintptr_t kRegB0Y2SpIsrc2    = 0x001C; // Special IRQ Source 2 (read clears/acknowledges)
 constexpr uintptr_t kRegB2Mac1         = 0x0100; // Port 0 MAC address (6 bytes)
-constexpr uintptr_t kRegB2E0           = 0x0118; // RAM size in 4 KiB units (0 on RAM-less chips)
+constexpr uintptr_t kRegB2MacCfg       = 0x011A; // Bits 7:4 = chip revision
 constexpr uintptr_t kRegB2ChipId       = 0x011B; // Chip ID (8-bit)
-constexpr uintptr_t kRegB2MacCfg       = 0x011C; // Bits 7:4 = chip revision
+constexpr uintptr_t kRegB2E0           = 0x011C; // RAM size in 4 KiB units (0 on RAM-less chips)
 constexpr uintptr_t kRegB2Y2ClkGate    = 0x011D; // Yukon-2 Clock Gating Control
 constexpr uintptr_t kRegB2TstCtrl1     = 0x0158; // Test Control 1 (config write unlock)
 
@@ -579,6 +579,7 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d->is_fe    = (d->chip_id == kChipYukonFe || d->chip_id == kChipYukonFeP);
 
     if (d->chip_id < kChipYukonXl || d->chip_id > kChipYukonOpt2) {
+        usr::KlogLine(ring).s("sky2: unsupported chip_id=0x").x(d->chip_id, 2);
         return nullptr;
     }
 
