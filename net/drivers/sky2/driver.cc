@@ -168,14 +168,8 @@ constexpr uint8_t  kGmcLoopbOff        = 1u << 6;
 constexpr uint16_t kGmlcRstSet         = 1u << 0;
 constexpr uint16_t kGmlcRstClr         = 1u << 1;
 
-constexpr uint32_t kGpcRstSet          = 1u << 0;
-constexpr uint32_t kGpcRstClr          = 1u << 1;
-constexpr uint32_t kGpcDisFc           = 1u << 16;
-constexpr uint32_t kGpcDisSleep        = 1u << 17;
-constexpr uint32_t kGpcHwcfgGmiiCop    = 0xFu << 20;
-constexpr uint32_t kGpcEnaXc           = 1u << 24;
-constexpr uint32_t kGpcAnegAdvAll      = 0x7u << 25;
-constexpr uint32_t kGpcEnaPause        = 1u << 28;
+constexpr uint8_t  kGpcRstSet          = 1u << 0;
+constexpr uint8_t  kGpcRstClr          = 1u << 1;
 
 constexpr uint16_t kGmGpsrLinkUp       = 1u << 12;
 
@@ -470,7 +464,10 @@ void sky2_ack_irq(NicDev* self) {
 
 bool sky2_link_up(NicDev* self) {
     auto* d = reinterpret_cast<Sky2Dev*>(self);
-    return (gm_r16(d->mmio, kGmGpStat) & kGmGpsrLinkUp) != 0;
+    if ((gm_r16(d->mmio, kGmGpStat) & kGmGpsrLinkUp) != 0) return true;
+    uint16_t bmsr = 0;
+    if (gm_phy_read(d->mmio, kPhyBmsr, &bmsr) && (bmsr & 0x0004u) != 0) return true;
+    return false;
 }
 
 void sky2_stop(NicDev* self, abi::IoRing& ring) {
@@ -495,12 +492,10 @@ void sky2_init_phy(Sky2Dev* d) {
     w16(b, kRegGmacLinkCtrl, kGmlcRstSet);
     w16(b, kRegGmacLinkCtrl, kGmlcRstClr);
 
-    // Release GPHY from reset with copper autonegotiation enabled
-    w8(b, kRegGphyCtrl, static_cast<uint8_t>(kGpcRstSet));
+    // Release GPHY from reset (GPHY_CTRL is 8-bit on Yukon-2!)
+    w8(b, kRegGphyCtrl, kGpcRstSet);
     delay_spin(2000);
-    uint32_t gpc = kGpcDisFc | kGpcDisSleep | kGpcEnaXc | kGpcAnegAdvAll | kGpcEnaPause | kGpcRstClr;
-    if (!d->is_fe) gpc |= kGpcHwcfgGmiiCop;
-    w32(b, kRegGphyCtrl, gpc);
+    w8(b, kRegGphyCtrl, kGpcRstClr);
     delay_spin(5000);
 
     // Yukon-2 Optima rev 0 PHY AFE / RDAC termination workaround (88E8057)
