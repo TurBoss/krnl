@@ -136,6 +136,7 @@ struct GlSync {
 };
 constexpr uint32_t kSyncQuery = 0x80000000u; // above the query names
 constexpr uint32_t kFinishQuery = kSyncQuery - 1u, kNowQuery = kSyncQuery - 2u;
+constexpr uint32_t kStreamSlices = 4u, kStreamFenceBase = kSyncQuery - 2u - kStreamSlices;
 bool gl_timestamp(GLint64& ns); // GL_TIMESTAMP, false without GL_ARB_timer_query
 bool glsl_buffer_reserve(uint32_t id); // GPU memory for the buffer's current size, gl_glsl.cc
 void sync_finish(); // waits until the GPU completed every command, gl_sync.cc

@@ -251,6 +251,8 @@ struct GlslState {
     ProgObj* ff_cur = nullptr;
     uint32_t next_pipe_id = 1;
     uint32_t stream_h = 0, stream_bytes = 0, stream_pos = 0, stream_shm_id = 0;
+    uint32_t stream_slice = 0;
+    bool stream_fenced[kStreamSlices]{};
     uint8_t* stream_cpu = nullptr;
     uint32_t probe_h = 0, probe_bytes = 0; // outputs of raster_vertex_gpu
     uint32_t instances = 1; // of the draw being emitted
@@ -1964,15 +1966,46 @@ bool stream_reserve(uint32_t bytes) {
             shm_buf_unmap(st->stream_shm_id);
         }
         gem_close(st->stream_h);
-        st->stream_h = h, st->stream_bytes = sz, st->stream_pos = 0;
+        st->stream_h = h, st->stream_bytes = sz, st->stream_pos = 0, st->stream_slice = 0;
+        for (bool& f : st->stream_fenced) f = false;
         st->stream_shm_id = shm_id, st->stream_cpu = cpu;
     }
+    const bool sliced = st->stream_cpu != nullptr && !hw_fixed(ctx()) && st->stream_bytes >= kStreamSlices * 4096u;
+    const uint32_t slice_sz = sliced ? (st->stream_bytes / kStreamSlices) : 0u;
+    auto fence_slice = [&](uint32_t s) {
+        if (!sliced || s >= kStreamSlices || st->stream_fenced[s]) return;
+        query_cmd(abi::GpuCmdOp::kPipeQueryBegin, kStreamFenceBase + s, static_cast<uint32_t>(abi::PipeQueryType::kFence));
+        query_cmd(abi::GpuCmdOp::kPipeQueryEnd, kStreamFenceBase + s);
+        st->stream_fenced[s] = true;
+    };
+    auto wait_slice = [&](uint32_t s) {
+        if (!sliced || s >= kStreamSlices || !st->stream_fenced[s]) return;
+        uint64_t v = 0;
+        (void)query_poll(kStreamFenceBase + s, true, v);
+        st->stream_fenced[s] = false;
+    };
     if (st->stream_pos + bytes > st->stream_bytes) {
-        if (st->stream_cpu) {
+        if (sliced) {
+            fence_slice(st->stream_slice);
             flush_cs();
-            if (!hw_fixed(ctx())) sync_finish();
+            st->stream_pos = 0;
+            st->stream_slice = 0;
+        } else {
+            if (st->stream_cpu) {
+                flush_cs();
+                if (!hw_fixed(ctx())) sync_finish();
+            }
+            st->stream_pos = 0;
         }
-        st->stream_pos = 0;
+    }
+    if (sliced && bytes > 0u) {
+        const uint32_t first_s = st->stream_pos / slice_sz;
+        const uint32_t last_s = (st->stream_pos + bytes - 1u) / slice_sz;
+        if (first_s > st->stream_slice) {
+            for (uint32_t s = st->stream_slice; s < first_s && s < kStreamSlices; ++s) fence_slice(s);
+        }
+        for (uint32_t s = first_s; s <= last_s && s < kStreamSlices; ++s) wait_slice(s);
+        st->stream_slice = last_s < kStreamSlices ? last_s : (kStreamSlices - 1u);
     }
     return true;
 }
