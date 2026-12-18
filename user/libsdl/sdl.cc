@@ -26,6 +26,7 @@ struct Size {
 
 SDL_Window      g_win{};
 Size            g_win_screen{}; // when the window was created
+Size            g_orig_screen{}; // desktop mode before fullscreen modeset
 bool            g_gl_ready = false;
 int             g_swap_interval = 0;
 SDL_bool        g_rel_mouse = SDL_FALSE;
@@ -178,6 +179,17 @@ Size screen_size() {
     return {1280, 800};
 }
 
+bool set_screen_mode(int w, int h) {
+    char cmd[32]{};
+    const int len = snprintf(cmd, sizeof(cmd), "mode %d %d", w, h);
+    if (len <= 0) return false;
+    const int fd = open("/dev/fb0/ctl", O_WRONLY);
+    if (fd < 0) return false;
+    const ssize_t wr = write(fd, cmd, static_cast<size_t>(len));
+    close(fd);
+    return wr == len;
+}
+
 Uint32 sdl_get_ticks_ms() {
     struct timeval tv{};
     gettimeofday(&tv, nullptr);
@@ -228,6 +240,11 @@ void SDL_Quit(void) {
     g_kbd_head = g_kbd_count = 0;
     g_mouse_head = g_mouse_count = 0;
     if (g_gl_ready)      { glDestroyContext(); g_gl_ready = false; }
+    if (g_orig_screen.w > 0 && g_orig_screen.h > 0) {
+        const Size cur = screen_size();
+        if (cur != g_orig_screen) (void)set_screen_mode(g_orig_screen.w, g_orig_screen.h);
+        g_orig_screen = {};
+    }
 }
 
 const char* SDL_GetError(void) { return ""; }
@@ -299,7 +316,15 @@ void SDL_FreeSurface(SDL_Surface* surface) {
 }
 
 SDL_Window* SDL_CreateWindow(const char* /*title*/, int /*x*/, int /*y*/, int w, int h, Uint32 flags) {
-    const Size screen = screen_size();
+    Size screen = screen_size();
+    if ((flags & SDL_WINDOW_FULLSCREEN) && w > 0 && h > 0 && (w != screen.w || h != screen.h)) {
+        if (g_orig_screen.w == 0) g_orig_screen = screen;
+        if (g_gl_ready) {
+            glDestroyContext();
+            g_gl_ready = false;
+        }
+        if (set_screen_mode(w, h)) screen = screen_size();
+    }
     if ((flags & SDL_WINDOW_FULLSCREEN) || w <= 0 || h <= 0 || w > screen.w || h > screen.h) w = screen.w, h = screen.h;
     if (g_gl_ready && (g_win.w != w || g_win.h != h || g_win_screen != screen)) { // the context holds both sizes
         glDestroyContext();
