@@ -43,6 +43,7 @@ constexpr uintptr_t kRegIntCfg1_8125   = 0x7A;   // Interrupt Config 1 (16-bit, 
 constexpr uintptr_t kRegEphyAr         = 0x80;   // PCIe EPHY Access Register (32-bit)
 constexpr uintptr_t kRegTpPoll8125     = 0x90;   // Transmit Poll Register (16-bit, RTL8125/8126/8127)
 constexpr uintptr_t kRegOcpDr          = 0xB0;   // MAC OCP Data/Address Register (RTL8168g/h+)
+constexpr uintptr_t kRegGphyOcp        = 0xB8;   // GPHY OCP Access Register (RTL8168g/h+/8125+)
 constexpr uintptr_t kRegDllpr          = 0xD0;   // DLLPR power-saving control (RTL8168g/h+)
 constexpr uintptr_t kRegMcu            = 0xD3;   // MCU / OOB control register (RTL8168g/h+)
 constexpr uintptr_t kRegDescMode8125   = 0xD8;   // Descriptor mode control (8-bit, bit 1 clear = 16-byte C+)
@@ -198,6 +199,26 @@ void rtl_mac_ocp_write(uintptr_t mmio, uint32_t reg, uint16_t val) {
 void rtl_mac_ocp_modify(uintptr_t mmio, uint32_t reg, uint16_t clear_mask, uint16_t set_mask) {
     const uint16_t v = rtl_mac_ocp_read(mmio, reg);
     rtl_mac_ocp_write(mmio, reg, static_cast<uint16_t>((v & ~clear_mask) | set_mask));
+}
+
+bool rtl_gphy_ocp_read(uintptr_t mmio, uint32_t reg, uint16_t* out) {
+    w32(mmio, kRegGphyOcp, (reg & 0xFFFFu) << 15);
+    for (uint32_t i = 0; i < 10000u; ++i) {
+        const uint32_t v = r32(mmio, kRegGphyOcp);
+        if (v == ~0u) return false;
+        if ((v & 0x80000000u) != 0u) {
+            *out = static_cast<uint16_t>(v & 0xFFFFu);
+            return true;
+        }
+    }
+    return false;
+}
+
+void rtl_gphy_ocp_write(uintptr_t mmio, uint32_t reg, uint16_t val) {
+    w32(mmio, kRegGphyOcp, 0x80000000u | ((reg & 0xFFFFu) << 15) | val);
+    for (uint32_t i = 0; i < 10000u; ++i) {
+        if ((r32(mmio, kRegGphyOcp) & 0x80000000u) == 0u) break;
+    }
 }
 
 void rtl_wait_ll_share_fifo_ready(uintptr_t mmio) {
@@ -428,6 +449,7 @@ void rtl_hw_start_8125(uintptr_t mmio, Setup setup, uint32_t pci_func) {
     if (setup == Setup::k8126A) rtl_csi_mod(mmio, 0x0890u, 0x1u, 0x0u, pci_func);
     // rtl_set_def_aspm_entry_latency: L0s 7 us, L1 16 us.
     rtl_csi_mod(mmio, 0x070Cu, 0xFF000000u, 0x27u << 24, pci_func);
+    rtl_mac_ocp_modify(mmio, 0xEA84u, 0u, 0x0003u); // enable extended tally counter
 
     // rtl_hw_start_8125_common
     rtl_clear8(mmio, kRegConfig3, 1u << 1); // rtl_pcie_state_l2l3_disable (Rdy_to_L23)
@@ -442,7 +464,6 @@ void rtl_hw_start_8125(uintptr_t mmio, Setup setup, uint32_t pci_func) {
     rtl_mac_ocp_modify(mmio, 0xD3E2u, 0x0FFFu, 0x03A9u);
     rtl_mac_ocp_modify(mmio, 0xD3E4u, 0x00FFu, 0x0000u);
     rtl_mac_ocp_modify(mmio, 0xE860u, 0x0000u, 0x0080u);
-    w32(mmio, kRegMisc, r32(mmio, kRegMisc) & ~kMiscRxdvGate); // rtl_disable_rxdvgate
 }
 
 bool rtl_mac_valid(uint32_t lo, uint16_t hi) {
@@ -564,6 +585,9 @@ bool rtl_submit_tx(Rtl8111Dev* d, uint64_t buf_pa, size_t frame_len, bool wait_d
     d->tx_cur = (idx + 1u) & (kTxRingSize - 1u);
     ++d->tx_inflight;
     nic_mb();
+    if ((r8(d->mmio, kRegCmd) & (kCmdRe | kCmdTe)) != (kCmdRe | kCmdTe)) {
+        w8(d->mmio, kRegCmd, static_cast<uint8_t>(kCmdRe | kCmdTe));
+    }
     rtl_tx_doorbell(d);
     if (wait_done) {
         for (uint32_t spin = 0; spin < 200000u; ++spin) {
@@ -639,7 +663,7 @@ void rtl8111_rx_repost(NicDev* self, uint32_t token) {
     const uint32_t eor = (token + 1u == d->rx_ring_size) ? kDescEor : 0u;
     rxd[token].opts2 = 0u;
     nic_mb();
-    rxd[token].opts1 = abi::cpu_to_le32(kDescOwn | eor | 0x3FFFu);
+    rxd[token].opts1 = abi::cpu_to_le32(kDescOwn | eor | kRxBufStride);
     nic_mb();
     const uint32_t isr = rtl_read_isr(d);
     if ((isr & (kIrqRdu | kIrqFovw)) != 0u) {
@@ -675,7 +699,14 @@ bool rtl_msi_unreliable(uint32_t tcr) {
 }
 
 bool rtl8111_link_up(NicDev* self) {
-    return (r8(reinterpret_cast<Rtl8111Dev*>(self)->mmio, kRegPhyStatus) & 0x02u) != 0u;
+    auto* d = reinterpret_cast<Rtl8111Dev*>(self);
+    const bool up = (r8(d->mmio, kRegPhyStatus) & 0x02u) != 0u;
+    if (up && (r8(d->mmio, kRegCmd) & (kCmdRe | kCmdTe)) != (kCmdRe | kCmdTe)) {
+        // RTL8125/8126/8127 can clear RE|TE across a no-link -> link-up transition.
+        w8(d->mmio, kRegCmd, static_cast<uint8_t>(kCmdRe | kCmdTe));
+        if (d->is_8125) w32(d->mmio, kRegMisc, r32(d->mmio, kRegMisc) & ~kMiscRxdvGate);
+    }
+    return up;
 }
 
 } // namespace
@@ -764,7 +795,7 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         const uint32_t eor = (i + 1u == d.rx_ring_size) ? kDescEor : 0u;
         rxd[i].addr  = abi::cpu_to_le64(rtl_rx_buf_pa(&d, i));
         rxd[i].opts2 = 0u;
-        rxd[i].opts1 = abi::cpu_to_le32(kDescOwn | eor | 0x3FFFu);
+        rxd[i].opts1 = abi::cpu_to_le32(kDescOwn | eor | kRxBufStride);
     }
     nic_mb();
 
@@ -774,6 +805,7 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w16(d.mmio, kRegCPlusCmd, static_cast<uint16_t>((r16(d.mmio, kRegCPlusCmd) & ((1u << 13) | 0x3u)) | (1u << 5)));
     if (is_8125) {
         w16(d.mmio, kRegEeeTxIdle8125, 1500u + 14u + 0x20u); // rtl_set_eee_txidle_timer
+        w8(d.mmio, kRegMtps, 0x27u); // MaxTxPacketSize (EarlySize): must be non-zero on RTL8125/8126/8127
         rtl_hw_start_8125(d.mmio, chip.setup, pinfo.func);
     } else {
         if (chip.setup == Setup::kH) {
@@ -790,7 +822,8 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (is_8168g_up) {
         rtl_mac_ocp_modify(d.mmio, 0xC0ACu, 0u, 0x1F80u); // rtl_enable_exit_l1 (VER_40..LAST)
     }
-    w16(d.mmio, kRegRms, is_8168g_up ? 0x4000u : static_cast<uint16_t>(kRxBufStride));
+    // RxMaxSize is 14-bit (max 0x3FFF); 0x4000 truncates to 0 on RTL8125/8126/8127 and drops all RX frames.
+    w16(d.mmio, kRegRms, static_cast<uint16_t>(kRxBufStride));
 
     w32(d.mmio, kRegTnpdsHi, static_cast<uint32_t>(d.txq_pa >> 32));
     w32(d.mmio, kRegTnpdsLo, static_cast<uint32_t>(d.txq_pa & 0xFFFFFFFFULL));
@@ -811,6 +844,13 @@ NicDev* probe_rtl8111_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w32(d.mmio, kRegMar4, 0xFFFFFFFFu);
     w32(d.mmio, kRegMar0, 0xFFFFFFFFu);
     w32(d.mmio, kRegRcr, (r32(d.mmio, kRegRcr) & ~0x3Fu) | 0x0Eu);
+    if (is_8125) {
+        w32(d.mmio, kRegMisc, r32(d.mmio, kRegMisc) & ~kMiscRxdvGate); // rtl_disable_rxdvgate after rings & RX/TX are up
+        uint16_t bmcr = 0;
+        if (rtl_gphy_ocp_read(d.mmio, 0xA400u, &bmcr) && ((bmcr & 0x0800u) != 0u || (bmcr & 0x1000u) == 0u)) {
+            rtl_gphy_ocp_write(d.mmio, 0xA400u, static_cast<uint16_t>((bmcr & ~0x0800u) | 0x1200u));
+        }
+    }
 
     // 6. Enable RX/TX interrupts and claim PCI IRQ.
     constexpr uint32_t kIrqMask = kIrqRok | kIrqTok | kIrqRdu | kIrqFovw;

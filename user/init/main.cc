@@ -621,8 +621,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const char* path = p;
                 const size_t plen = usr::cstr_len(path);
                 failed = true;
-                for (size_t i = 0; plen > 0 && i < sizeof(daemons) / sizeof(daemons[0]); ++i) {
-                    if (!str_eq(daemons[i].name, target)) continue;
+                ManagedSvc* svc = nullptr;
+                for (size_t i = 0; plen > 0 && !svc && i < sizeof(daemons) / sizeof(daemons[0]); ++i) {
+                    if (str_eq(daemons[i].name, target)) svc = &daemons[i];
+                }
+                for (size_t i = 0; plen > 0 && !svc && i < kCoreSvcs; ++i) {
+                    if (str_eq(svcs[i].name, target)) svc = &svcs[i];
+                }
+                if (svc) {
                     abi::StatInfo st{};
                     abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
                                                 static_cast<uint32_t>(plen), 0, 26);
@@ -668,20 +674,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                    static_cast<uint32_t>(efd), 0, 0, 0, 29));
                                 // The running one stops only when the new one is complete in memory.
                                 ok = ok && !__builtin_memcmp(elf_buf, "\177ELF", 4);
-                                if (ok && daemons[i].pid >= 0) {
-                                    const int32_t live_pid = find_live_pid(ring, daemons[i].name, daemons[i].pid);
-                                    ok = live_pid < 0 || stop_service(ring, daemons[i].name, live_pid);
+                                if (ok && svc->pid >= 0) {
+                                    const int32_t live_pid = find_live_pid(ring, svc->name, svc->pid);
+                                    ok = live_pid < 0 || stop_service(ring, svc->name, live_pid);
                                 }
                                 if (ok) {
                                     const uint32_t sfl = abi::kSpawnElfBuf |
-                                        (((daemons[i].caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u);
-                                    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, daemons[i].caps,
+                                        (((svc->caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u);
+                                    abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, svc->caps,
                                                                 reinterpret_cast<uintptr_t>(elf_buf),
                                                                 static_cast<uint32_t>(total), sfl, 30);
-                                    if (daemons[i].args) sp.aux[0] = reinterpret_cast<uintptr_t>(daemons[i].args), sp.aux[1] = usr::cstr_len(daemons[i].args) + 1u;
-                                    daemons[i].pid = usr::ring_call(ring, sp);
-                                    daemons[i].gave_up = false;
-                                    failed = daemons[i].pid < 0;
+                                    if (svc->args) sp.aux[0] = reinterpret_cast<uintptr_t>(svc->args), sp.aux[1] = usr::cstr_len(svc->args) + 1u;
+                                    svc->pid = usr::ring_call(ring, sp);
+                                    svc->exited_clean = false;
+                                    svc->gave_up = false;
+                                    failed = svc->pid < 0;
                                 }
                             } else if (efd >= 0) {
                                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
@@ -691,7 +698,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                static_cast<uint32_t>(map_len), 0, 31));
                         }
                     }
-                    break;
                 }
             }
             if (msg.req_id != 0) {
