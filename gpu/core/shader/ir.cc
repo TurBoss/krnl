@@ -1359,10 +1359,16 @@ bool validate(const Module& m, const char** err) {
     if (m.failed()) return fail("out of memory");
     if (m.stage > Stage::kTessEval) return fail("bad stage");
     const bool cs = m.stage == Stage::kCompute;
-    const uint64_t threads = uint64_t{m.local_size[0]} * m.local_size[1] * m.local_size[2];
-    if (cs ? (!threads || threads > kMaxLocal || m.shared_bytes > kMaxShared || m.shared_bytes % 4 || !m.outputs.empty())
-           : (threads != 1 || m.shared_bytes))
+    if (cs) {
+        if (!m.local_size[0] || !m.local_size[1] || !m.local_size[2] ||
+            m.local_size[0] > kMaxLocal || m.local_size[1] > kMaxLocal || m.local_size[2] > kMaxLocal)
+            return fail("bad compute declaration");
+        const uint64_t threads = uint64_t{m.local_size[0]} * m.local_size[1] * m.local_size[2];
+        if (threads > kMaxLocal || m.shared_bytes > kMaxShared || m.shared_bytes % 4 || !m.outputs.empty())
+            return fail("bad compute declaration");
+    } else if (m.local_size[0] != 1u || m.local_size[1] != 1u || m.local_size[2] != 1u || m.shared_bytes) {
         return fail("bad compute declaration");
+    }
     if (m.sbufs.size() > kMaxSbufs || m.images.size() > kMaxImages) return fail("too many storage resources");
     for (size_t i = 0; i < m.sbufs.size(); ++i) {
         if (m.sbufs[i].binding >= kMaxSbufs) return fail("bad storage buffer");

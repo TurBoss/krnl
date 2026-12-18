@@ -966,7 +966,18 @@ int32_t shader_create(fb::FbDev* dev, PipeClient& pc, uint32_t id, const uint8_t
         return abi::kErrInval;
     }
     if (!sems_ok(dev, *obj.ir)) return shader_free(dev, obj), abi::kErrNotImpl;
-    if (obj.ir->stage != shader::Stage::kCompute && !gfx_storage_ok(dev, *obj.ir)) return shader_free(dev, obj), abi::kErrNotImpl;
+    if (obj.ir->stage == shader::Stage::kCompute) {
+        abi::PipeCaps caps{};
+        pipe_caps(dev, caps);
+        const auto& m = *obj.ir;
+        const uint64_t threads = uint64_t{m.local_size[0]} * m.local_size[1] * m.local_size[2];
+        if (!caps.max_cs_threads || threads > caps.max_cs_threads ||
+            m.local_size[0] > caps.max_cs_size_x || m.local_size[1] > caps.max_cs_size_y || m.local_size[2] > caps.max_cs_size_z ||
+            m.shared_bytes > caps.max_cs_shared || m.sbufs.size() > caps.max_cs_storage_bufs || m.images.size() > caps.max_cs_images)
+            return shader_free(dev, obj), abi::kErrNotImpl;
+    } else if (!gfx_storage_ok(dev, *obj.ir)) {
+        return shader_free(dev, obj), abi::kErrNotImpl;
+    }
     if (const int32_t r = shader_compile(dev, obj)) return r;
     if (ShaderObj* old = find_shader(pc, id)) {
         const uint64_t token = release_token(dev);
