@@ -19,22 +19,57 @@ struct NicDev;
 struct NicDma;
 
 // 802.11 station control, for NICs whose driver exchanges Ethernet frames with the stack.
+enum class WifiSec : uint8_t { kOpen = 0, kWep, kWpa, kWpa2, kWpaWpa2 };
+enum class WifiCipher : uint8_t { kNone = 0, kWep40, kWep104, kTkip, kCcmp };
+enum class WifiState : uint8_t { kIdle = 0, kScanning, kAuth, kAssoc, kHandshake, kConnected, kError };
+
 struct WifiBss {
-    uint8_t  bssid[6];
-    uint8_t  ssid_len;
-    uint8_t  ssid[32];
-    uint16_t freq_mhz;
-    int16_t  signal_dbm;
-    bool     secure; // joining takes a passphrase
+    uint8_t    bssid[6]{};
+    uint8_t    ssid_len = 0;
+    uint8_t    ssid[32]{};
+    uint16_t   freq_mhz = 0;
+    uint8_t    channel = 0;
+    int16_t    signal_dbm = 0;
+    WifiSec    sec = WifiSec::kOpen;
+    WifiCipher cipher = WifiCipher::kNone;
+    bool       secure = false; // joining takes a key/passphrase
+};
+
+struct WifiStatus {
+    WifiState  state = WifiState::kIdle;
+    const char* error = nullptr; // null or "none" when no error
+    uint8_t    ssid_len = 0;
+    uint8_t    ssid[32]{};
+    uint8_t    bssid[6]{};
+    uint16_t   freq_mhz = 0;
+    uint8_t    channel = 0;
+    int16_t    rssi_dbm = 0;
+    WifiSec    sec = WifiSec::kOpen;
+    WifiCipher cipher = WifiCipher::kNone;
+    uint16_t   tx_rate_mbps = 0;
+    bool       radio_on = true;
+    bool       auto_reconnect = true;
+    uint64_t   tx_frames = 0;
+    uint64_t   rx_frames = 0;
+    uint32_t   tx_crypto_err = 0;
+    uint32_t   rx_crypto_err = 0;
 };
 
 // Requests start the work and return; scan results and the link state tell how it went.
 struct WifiOps {
-    int32_t (*scan)(NicDev* self, abi::IoRing& ring);
-    bool (*bss)(NicDev* self, uint32_t index, WifiBss* out); // networks found so far
+    int32_t (*scan)(NicDev* self, abi::IoRing& ring) = nullptr;
+    bool (*bss)(NicDev* self, uint32_t index, WifiBss* out) = nullptr; // networks found so far (sorted by RSSI desc)
     int32_t (*join)(NicDev* self, abi::IoRing& ring, const uint8_t* ssid, size_t ssid_len,
-                    const char* passphrase, size_t passphrase_len); // length 0 = open network
-    int32_t (*leave)(NicDev* self, abi::IoRing& ring);
+                    const char* passphrase, size_t passphrase_len) = nullptr; // length 0 = open network
+    int32_t (*join_wep)(NicDev* self, abi::IoRing& ring, const uint8_t* ssid, size_t ssid_len,
+                        const uint8_t* key, size_t key_len) = nullptr; // 5 or 13 raw key bytes
+    int32_t (*leave)(NicDev* self, abi::IoRing& ring) = nullptr;
+    int32_t (*set_radio)(NicDev* self, abi::IoRing& ring, bool on) = nullptr;
+    int32_t (*set_freq)(NicDev* self, abi::IoRing& ring, uint16_t freq_mhz) = nullptr;
+    int32_t (*set_auto_reconnect)(NicDev* self, bool on) = nullptr;
+    bool (*status)(NicDev* self, WifiStatus* out) = nullptr;
+    // Returns next timer deadline in ms relative to now_ms (0 = no urgent timer needed).
+    uint32_t (*tick)(NicDev* self, abi::IoRing& ring, uint32_t now_ms) = nullptr;
 };
 
 enum class NicBus : uint8_t { kPlatform, kPci, kIsolated, kUsb };
@@ -188,6 +223,7 @@ NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_ath9k_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 
 // Appends every NIC that no process serves yet, bound to process `pid`. USB adapters come last, or first if the kernel
 // command line has "net=usb" or "net=<USB driver>"; the USB service is waited for if there is no other NIC.

@@ -429,6 +429,7 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_nv_fermi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_nv_tesla_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

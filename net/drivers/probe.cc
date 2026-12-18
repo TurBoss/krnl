@@ -93,6 +93,7 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8072,   probe_sky2_pci},
     {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8057,   probe_sky2_pci},
     {abi::kPciVendMarvell,  abi::kPciDevMarvell88E8059,   probe_sky2_pci},
+    {abi::kPciVendAtheros,  abi::kPciDevAtherosAr928x,    probe_ath9k_pci},
 };
 
 uint16_t parse_hex_n(const char* s, int digs) {

@@ -393,6 +393,11 @@ void ifaces_timers() {
     check_hotplug();
     for (Iface* i : g_ifaces) {
         if (!i->nic) continue;
+        if (i->nic->wifi && i->nic->wifi->tick) {
+            const uint32_t next = i->nic->wifi->tick(i->nic, g_ring, g_now);
+            if (next) wake_at(g_now + next);
+            if (i->nic->link_up && i->nic->link_up(i->nic) != i->link) i->link_at = g_now;
+        }
         check_link(i);
         addr_timers(i);
         if (!i->online()) continue;

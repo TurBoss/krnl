@@ -1,0 +1,225 @@
+// Hardware-agnostic IEEE 802.11 Wi-Fi subsystem and station state machine
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include "wifi/ieee80211.h"
+
+#ifndef KRNL_WIFI_HOST_TEST
+#include "drivers/nic.h"
+#else
+// Minimal standalone definitions for host unit tests
+namespace net {
+enum class WifiSec : uint8_t { kOpen = 0, kWep, kWpa, kWpa2, kWpaWpa2 };
+enum class WifiCipher : uint8_t { kNone = 0, kWep40, kWep104, kTkip, kCcmp };
+enum class WifiState : uint8_t { kIdle = 0, kScanning, kAuth, kAssoc, kHandshake, kConnected, kError };
+struct WifiBss {
+    uint8_t    bssid[6]{};
+    uint8_t    ssid_len = 0;
+    uint8_t    ssid[32]{};
+    uint16_t   freq_mhz = 0;
+    uint8_t    channel = 0;
+    int16_t    signal_dbm = 0;
+    WifiSec    sec = WifiSec::kOpen;
+    WifiCipher cipher = WifiCipher::kNone;
+    bool       secure = false;
+};
+struct WifiStatus {
+    WifiState  state = WifiState::kIdle;
+    const char* error = nullptr;
+    uint8_t    ssid_len = 0;
+    uint8_t    ssid[32]{};
+    uint8_t    bssid[6]{};
+    uint16_t   freq_mhz = 0;
+    uint8_t    channel = 0;
+    int16_t    rssi_dbm = 0;
+    WifiSec    sec = WifiSec::kOpen;
+    WifiCipher cipher = WifiCipher::kNone;
+    uint16_t   tx_rate_mbps = 0;
+    bool       radio_on = true;
+    bool       auto_reconnect = true;
+    uint64_t   tx_frames = 0;
+    uint64_t   rx_frames = 0;
+    uint32_t   tx_crypto_err = 0;
+    uint32_t   rx_crypto_err = 0;
+};
+} // namespace net
+#endif
+
+namespace net::wifi {
+
+// Radio capabilities advertised by hardware drivers (scales from 802.11b/g to 802.11ax/6GHz/fullmac)
+constexpr uint32_t kWifiCap2Ghz     = 1u << 0;
+constexpr uint32_t kWifiCap5Ghz     = 1u << 1;
+constexpr uint32_t kWifiCap6Ghz     = 1u << 2;
+constexpr uint32_t kWifiCapHwCrypto = 1u << 3; // hardware crypto offload (reserved)
+constexpr uint32_t kWifiCapFullmac  = 1u << 4; // firmware-managed MLME (reserved)
+
+// Minimal, orthogonal hardware driver interface.
+// Drivers only implement radio primitives (freq, BSSID/filter, raw 802.11 TX/RX);
+// all 802.11 MLME, scanning, security negotiation, and software crypto live in WifiSta.
+struct WifiRadio {
+    const char*     name = nullptr;
+    uint8_t         mac[6]{};
+    uint32_t        caps = kWifiCap2Ghz;
+    const uint16_t* freqs = nullptr;   // supported frequencies in MHz (null => 2.4GHz ch 1..13)
+    size_t          freq_count = 0;
+    uint32_t        irq = 0;           // PCI/platform IRQ line (0 = none)
+    void*           ctx = nullptr;
+
+    bool (*set_freq)(void* ctx, uint16_t freq_mhz) = nullptr;
+    void (*set_bssid)(void* ctx, const uint8_t bssid[6]) = nullptr;
+    void (*set_filter)(void* ctx, bool promisc_mgmt) = nullptr;
+    bool (*set_radio)(void* ctx, bool on) = nullptr; // optional
+    bool (*tx_80211)(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) = nullptr;
+    bool (*rx_has_pending)(void* ctx) = nullptr;
+    bool (*rx_80211)(void* ctx, const uint8_t** frame_out, uint32_t* len_out,
+                     int16_t* rssi_dbm_out, uint32_t* token_out) = nullptr;
+    void (*rx_repost)(void* ctx, uint32_t token) = nullptr;
+    void (*ack_irq)(void* ctx) = nullptr;
+    void (*tx_poll)(void* ctx) = nullptr;
+    void (*stop)(void* ctx) = nullptr;
+    void (*destroy)(void* ctx) = nullptr;
+};
+
+constexpr size_t kMaxBss      = 32;
+constexpr size_t kEthRxSlots  = 16;
+constexpr size_t kEthMaxFrame = 1536;
+
+// Internal BSS entry with full cipher/RSN metadata for automatic security negotiation.
+struct BssEntry {
+    WifiBss    info{};
+    WifiCipher group_cipher = WifiCipher::kNone;
+    WifiCipher rsn_pairwise = WifiCipher::kNone;
+    WifiCipher rsn_group    = WifiCipher::kNone;
+    WifiCipher wpa_pairwise = WifiCipher::kNone;
+    WifiCipher wpa_group    = WifiCipher::kNone;
+    bool       has_rsn = false;
+    bool       has_wpa = false;
+    uint32_t   last_seen_ms = 0;
+};
+
+enum class TargetAuth : uint8_t { kNone = 0, kOpen, kWep, kWpa };
+
+// Hardware-agnostic 802.11 Station (STA) engine.
+struct WifiSta {
+    WifiRadio radio{};
+    uint32_t (*rng_fn)(void*) = nullptr;
+    void* rng_ctx = nullptr;
+
+    WifiState   state = WifiState::kIdle;
+    const char* last_error = nullptr;
+    bool        radio_on = true;
+    bool        auto_reconnect = true;
+
+    // Scan state
+    BssEntry bss[kMaxBss]{};
+    size_t   bss_count = 0;
+    size_t   scan_idx = 0;
+    uint32_t scan_next_ms = 0;
+    uint16_t cur_freq_mhz = 2412;
+
+    // Pending / active target credentials
+    TargetAuth target_auth = TargetAuth::kNone;
+    uint8_t    target_ssid[32]{};
+    uint8_t    target_ssid_len = 0;
+    uint8_t    wep_key[13]{};
+    size_t     wep_key_len = 0;
+    uint8_t    pmk[32]{};
+    bool       have_pmk = false;
+    bool       pending_connect = false;
+
+    // Active association state
+    uint8_t    bssid[6]{};
+    uint16_t   assoc_id = 0;
+    int16_t    rssi_dbm = 0;
+    WifiSec    active_sec = WifiSec::kOpen;
+    WifiCipher pairwise_cipher = WifiCipher::kNone;
+    WifiCipher group_cipher = WifiCipher::kNone;
+    bool       use_wpa2 = false;
+    bool       wep_shared_key = false;
+    uint16_t   tx_seq = 0;
+    uint32_t   state_deadline_ms = 0;
+    uint8_t    retries = 0;
+
+    // Our advertised RSN / WPA IE (sent in Assoc Req and EAPOL Msg 2)
+    uint8_t    sec_ie[32]{};
+    size_t     sec_ie_len = 0;
+
+    // Crypto keys & replay counters
+    uint8_t    snonce[32]{};
+    uint8_t    anonce[32]{};
+    uint8_t    ptk[64]{}; // KCK[16], KEK[16], TK[16], RX_MIC[8], TX_MIC[8]
+    bool       ptk_valid = false;
+    uint8_t    gtk[32]{}; // TK[16], RX_MIC[8], TX_MIC[8]
+    uint8_t    gtk_id = 1;
+    bool       gtk_valid = false;
+    uint64_t   tx_pn = 1;
+    uint64_t   rx_pn_unicast = 0;
+    bool       rx_pn_unicast_init = false;
+    uint64_t   rx_pn_group = 0;
+    bool       rx_pn_group_init = false;
+    uint32_t   wep_iv = 1;
+    uint64_t   last_eapol_replay = 0;
+    bool       have_eapol_replay = false;
+
+    // Stats
+    uint64_t   tx_frames = 0;
+    uint64_t   rx_frames = 0;
+    uint32_t   tx_crypto_err = 0;
+    uint32_t   rx_crypto_err = 0;
+    uint32_t   last_now_ms = 0;
+
+    // Decrypted 802.3 Ethernet RX queue
+    uint8_t    eth_rx_buf[kEthRxSlots][kEthMaxFrame]{};
+    uint16_t   eth_rx_len[kEthRxSlots]{};
+    uint8_t    eth_rx_head = 0;
+    uint8_t    eth_rx_tail = 0;
+
+    void init(const WifiRadio& r, uint32_t (*rng)(void*) = nullptr, void* rctx = nullptr);
+    int32_t start_scan(uint32_t now_ms);
+    int32_t connect_open(const uint8_t* ssid, size_t ssid_len, uint32_t now_ms);
+    int32_t connect_wep(const uint8_t* ssid, size_t ssid_len, const uint8_t* key, size_t key_len, uint32_t now_ms);
+    int32_t connect_wpa(const uint8_t* ssid, size_t ssid_len, const char* pass, size_t pass_len, uint32_t now_ms);
+    int32_t disconnect();
+    int32_t set_radio_on(bool on);
+    int32_t set_freq_mhz(uint16_t freq_mhz);
+    void    set_auto_reconnect(bool on) { auto_reconnect = on; }
+
+    // Drives scan channel hopping and auth/assoc/handshake timers. Returns next wake delta in ms (0 = idle).
+    uint32_t tick(uint32_t now_ms);
+    // Drains pending 802.11 frames from the radio.
+    void poll_rx(uint32_t now_ms);
+    // Feeds a single received 802.11 frame directly (useful for radio poll & host tests).
+    void rx_80211_frame(const uint8_t* frame, size_t len, int16_t rssi_dbm, uint32_t now_ms);
+    // Sends an 802.3 Ethernet frame (encapsulates to 802.11 + encrypts).
+    bool tx_eth(const uint8_t* eth_frame, size_t len);
+
+    bool rx_eth_has_pending() const { return eth_rx_head != eth_rx_tail; }
+    bool rx_eth_pop(const volatile uint8_t** frame_out, uint32_t* len_out, uint32_t* token_out);
+    void rx_eth_repost(uint32_t token);
+
+    bool link_up() const { return state == WifiState::kConnected; }
+    bool get_bss(uint32_t index, WifiBss* out) const;
+    void get_status(WifiStatus* out) const;
+
+    // Helpers exposed for unit testing
+    static size_t eth_to_80211_plain(const uint8_t* eth, size_t eth_len, uint8_t* llc_out, size_t max_out);
+    static size_t llc_to_eth(const uint8_t da[6], const uint8_t sa[6], const uint8_t* llc, size_t llc_len,
+                             uint8_t* eth_out, size_t max_out, uint16_t* ethertype_out);
+};
+
+// Human-readable name helpers for status/scan text formatting
+const char* wifi_state_str(WifiState s);
+const char* wifi_sec_str(WifiSec s);
+const char* wifi_cipher_str(WifiCipher c);
+
+#ifndef KRNL_WIFI_HOST_TEST
+// Wraps a WifiRadio into a net-srv NicDev (with WifiOps populated).
+NicDev* wifi_create_nic(abi::IoRing& ring, const WifiRadio& radio);
+#endif
+
+} // namespace net::wifi

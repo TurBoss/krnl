@@ -1,0 +1,590 @@
+// Intel GMA 500 (Poulsbo US15W, PCI 8086:8108 / 8086:8109) display, GTT, HW cursor & PowerVR SGX535 driver
+// Combines shared Intel i915-family display/CRTC helpers with the reusable pvr-sgx core.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "abi/drm.h"
+#include "common/klog.h"
+#include "drivers/common/edid.h"
+#include "drivers/common/gpu_util.h"
+#include "drivers/fb_drv.h"
+#include "drivers/intel-common/display_i915.h"
+#include "drivers/pvr-sgx/sgx.h"
+
+namespace fb {
+namespace {
+
+using namespace intel_disp;
+
+// Poulsbo BAR0 layout: 0x00000..0x3FFFF display/VDC, 0x40000..0x4FFFF PowerVR SGX535
+constexpr uintptr_t kPsbSgxOffset       = 0x40000u;
+constexpr size_t    kPsbSgxMaxSize      = 0x10000u;
+constexpr uint32_t  kPsbCursorBytes     = 16384u; // 64x64 ARGB8888 (physically contiguous <4 GiB)
+constexpr size_t    kPsbMaxVramBytes    = 64u * 1024u * 1024u;
+
+struct PoulsboDev {
+    FbDev           base{};
+    uintptr_t       mmio = 0;
+    size_t          mmio_size = 0;
+    abi::IoRing*    ring = nullptr;
+    uint16_t        device_id = 0;
+
+    // GTT (BAR3) state
+    bool            gtt_enabled = false;
+    uintptr_t       gtt_va = 0;
+    uint32_t        gtt_max_entries = 0;
+    uint32_t        gtt_valid_pages = 0;
+
+    // Display & active pipe state (Pipe B for LVDS on Sony VAIO P, Pipe A for SDVO/CRT)
+    Pipe            active_pipe = Pipe::kB;
+    bool            lvds_active = false;
+    bool            sdvob_active = false;
+    uint32_t        native_w = 0;
+    uint32_t        native_h = 0;
+    uint32_t        native_pitch = 0;
+    uint32_t        scanout_vram_off = 0;
+
+    // Hardware 64x64 ARGB8888 cursor (Poulsbo requires physical address in CUR*BASE)
+    uintptr_t       cursor_va = 0;
+    uint32_t        cursor_pa = 0;
+    uint32_t        cursor_hot_x = 0;
+    uint32_t        cursor_hot_y = 0;
+    bool            cursor_ready = false;
+    bool            cursor_visible = false;
+
+    // Reusable PowerVR SGX535 core
+    pvr::sgx::Device sgx{};
+    bool            sgx_vram_mapped = false;
+    uint32_t        sgx_mapped_bytes = 0;
+};
+
+PoulsboDev g_psb{};
+
+// --- Platform Callbacks for Reusable pvr::sgx::Device ---
+uint64_t psb_sgx_now_us(void* ctx) {
+    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
+    return (d && d->ring) ? usr::clock_us(*d->ring) : 0ULL;
+}
+
+void psb_sgx_delay_us(void* ctx, uint32_t us) {
+    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
+    if (d && d->ring && us >= 1000u) {
+        usr::sleep_ms(*d->ring, us / 1000u);
+        return;
+    }
+    spin_delay(us * 64u);
+}
+
+bool psb_sgx_dma_alloc_page(void* ctx, uint32_t& out_pa, uintptr_t& out_va) {
+    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
+    if (!d || !d->ring) return false;
+    uint64_t pa = 0;
+    uint64_t va = 0;
+    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, pvr::sgx::kMmuPageBytes, 0, 141);
+    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
+    sqe.aux[1] = reinterpret_cast<uintptr_t>(&va);
+    sqe.aux[2] = uint64_t{1} << 32; // < 4 GiB physical address for 32-bit SGX MMU
+    if (usr::ring_call(*d->ring, sqe) != 0 || pa == 0 || va == 0 ||
+        pa + pvr::sgx::kMmuPageBytes > 0x100000000ULL) {
+        return false;
+    }
+    out_pa = static_cast<uint32_t>(pa);
+    out_va = static_cast<uintptr_t>(va);
+    return true;
+}
+
+void psb_sgx_dma_free_page(void* ctx, uintptr_t va) {
+    auto* d = reinterpret_cast<PoulsboDev*>(ctx);
+    if (!d || !d->ring || va == 0) return;
+    (void)usr::ring_call(*d->ring, usr::make_sqe(abi::OpCode::kUnmap, 0, va, pvr::sgx::kMmuPageBytes, 0, 142));
+}
+
+void psb_sgx_cache_flush(void*, const void* addr, size_t bytes) {
+    if (!addr || bytes == 0u) return;
+#if defined(__i386__) || defined(__x86_64__)
+    const uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~static_cast<uintptr_t>(63u);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(addr) + bytes;
+    for (uintptr_t p = start; p < end; p += 64u) {
+        asm volatile("clflush (%0)" :: "r"(p) : "memory");
+    }
+    asm volatile("mfence" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
+// --- Display / KMS Hooks ---
+void psb_wait_idle(FbDev* self) {
+    auto* d = reinterpret_cast<PoulsboDev*>(self);
+    if (d->sgx.twod_ready()) {
+        (void)d->sgx.twod_wait_idle();
+    }
+}
+
+void psb_flush(FbDev* self) {
+    psb_wait_idle(self);
+}
+
+void psb_stop(FbDev* self) {
+    auto* d = reinterpret_cast<PoulsboDev*>(self);
+    d->sgx.stop();
+}
+
+bool psb_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
+    auto* d = reinterpret_cast<PoulsboDev*>(self);
+    if (d->sgx.twod_ready()) {
+        (void)d->sgx.twod_wait_idle();
+    }
+    // On Poulsbo (IS_PSB), DSP*BASE / DSP*ADDR (0x70184 / 0x71184) is the scanout base register.
+    d->scanout_vram_off = intel_disp::set_plane_scanout(d->mmio, d->active_pipe, vram_off, vsync, false);
+    return true;
+}
+
+bool psb_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
+    if (bpp != 32u) return false;
+    auto* d = reinterpret_cast<PoulsboDev*>(self);
+
+    // Preserve active BIOS LVDS panel mode (e.g., 1600x768 on Sony VAIO P) when requested.
+    if (d->lvds_active && d->native_w != 0u && width == d->native_w && height == d->native_h) {
+        const uint32_t pitch = d->native_pitch ? d->native_pitch : (((width + 15u) & ~15u) * 4u);
+        const size_t fb_bytes = static_cast<size_t>(pitch) * height;
+        if (fb_bytes > d->base.vram_bytes) return false;
+        d->base.width    = width;
+        d->base.height   = height;
+        d->base.pitch    = pitch;
+        d->base.bpp      = 32u;
+        d->base.fb_bytes = fb_bytes;
+        (void)psb_hw_set_scanout(self, 0u, true);
+        return true;
+    }
+
+    const ModeTiming* m = intel_disp::find_mode(width, height);
+    if (!m) return false;
+
+    const uint32_t pitch_px = (width + 15u) & ~15u;
+    const uint32_t pitch_bytes = pitch_px * 4u;
+    const size_t fb_bytes = static_cast<size_t>(pitch_bytes) * height;
+    if (fb_bytes > d->base.vram_bytes) return false;
+
+    const uintptr_t mmio = d->mmio;
+    const Pipe pipe = d->active_pipe;
+    const uint32_t orig_lvds  = disp_r32(mmio, kRegLvds);
+    const uint32_t orig_sdvob = disp_r32(mmio, kRegSdvob);
+    const bool lvds_on  = d->lvds_active || ((orig_lvds & kLvdsPortEn) != 0u);
+    const bool sdvob_on = d->sdvob_active || ((orig_sdvob & (kSdvoEnable | kSdvoDetected)) != 0u);
+
+    if (lvds_on) {
+        intel_disp::ensure_lvds_panel_power(mmio, false);
+    }
+
+    // 1. Disable VGA, active plane, and active pipe cleanly.
+    disp_w32(mmio, kRegVgaCntrl, kVgaDispDisable);
+    disp_w32(mmio, dsp_cntr_reg(pipe), 0u);
+    disp_w32(mmio, dsp_addr_reg(pipe), 0u);
+    disp_w32(mmio, pipe_conf_reg(pipe), 0u);
+    for (uint32_t i = 0; i < 50000u; ++i) {
+        if ((disp_r32(mmio, pipe_conf_reg(pipe)) & kPipeConfState) == 0u) break;
+    }
+
+    if (pipe == Pipe::kB && (disp_r32(mmio, kRegPfitCtrl) & kPfitEnable) != 0u) {
+        disp_w32(mmio, kRegPfitCtrl, 0u);
+    }
+
+    // 2. Program DPLL for target VESA dot clock (96 MHz DREFCLK, P2 = /10).
+    const uint32_t fp = ((m->n & 0x3Fu) << 16) | ((m->m1 & 0x3Fu) << 8) | (m->m2 & 0x3Fu);
+    const uint32_t p1_bits = (1u << ((m->p1 - 1u) & 7u)) << 16;
+    const uint32_t dpll_mode = lvds_on ? (kDpllModeLvds | kDpllDvoHighSpeed) : kDpllModeDacSerial;
+    const uint32_t dpll = kDpllVcoEnable | kDpllVgaModeDis | dpll_mode | p1_bits;
+
+    disp_w32(mmio, fp0_reg(pipe), fp);
+    disp_w32(mmio, fp1_reg(pipe), fp);
+    disp_w32(mmio, dpll_reg(pipe), dpll & ~kDpllVcoEnable);
+    (void)disp_r32(mmio, dpll_reg(pipe));
+    spin_delay(20000u);
+
+    if (lvds_on) {
+        uint32_t lvds = (orig_lvds & ~kLvdsPipeSelMask) | kLvdsPortEn;
+        if (pipe == Pipe::kB) lvds |= kLvdsPipeBSel;
+        disp_w32(mmio, kRegLvds, lvds);
+        (void)disp_r32(mmio, kRegLvds);
+    }
+
+    disp_w32(mmio, dpll_reg(pipe), dpll);
+    (void)disp_r32(mmio, dpll_reg(pipe));
+    spin_delay(40000u);
+    disp_w32(mmio, dpll_reg(pipe), dpll);
+    (void)disp_r32(mmio, dpll_reg(pipe));
+    spin_delay(20000u);
+
+    // 3. Program Pipe timings, size, and position.
+    intel_disp::program_pipe_timings(mmio, pipe, *m, true);
+
+    // 4. Enable Pipe, linear palette, outputs, and primary plane.
+    disp_w32(mmio, pipe_conf_reg(pipe), kPipeConfEnable);
+    intel_disp::program_linear_palette(mmio, pipe);
+
+    if (lvds_on) {
+        intel_disp::ensure_lvds_panel_power(mmio, true);
+    }
+    if (sdvob_on && pipe == Pipe::kA) {
+        uint32_t sdvob = (orig_sdvob & ~(kSdvoPipeSelMask | kSdvoHsyncHigh | kSdvoVsyncHigh)) | kSdvoEnable;
+        if (m->hsync_pos) sdvob |= kSdvoHsyncHigh;
+        if (m->vsync_pos) sdvob |= kSdvoVsyncHigh;
+        disp_w32(mmio, kRegSdvob, sdvob);
+    }
+
+    disp_w32(mmio, kRegDspArb, 0x3F3Eu);
+    disp_w32(mmio, dsp_stride_reg(pipe), pitch_bytes);
+    uint32_t dspcntr = kDspPlaneEnable | kDspPlaneGammaEn | kDspPlaneBgrx888;
+    if (pipe == Pipe::kB) dspcntr |= kDspPlanePipeBSel;
+    disp_w32(mmio, dsp_cntr_reg(pipe), dspcntr);
+    disp_w32(mmio, dsp_addr_reg(pipe), 0u);
+    (void)disp_r32(mmio, dsp_addr_reg(pipe));
+
+    d->base.width       = width;
+    d->base.height      = height;
+    d->base.pitch       = pitch_bytes;
+    d->base.bpp         = 32u;
+    d->base.fb_bytes    = fb_bytes;
+    d->scanout_vram_off = 0u;
+    return true;
+}
+
+// --- Hardware 64x64 ARGB8888 Cursor Hooks ---
+bool psb_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) {
+    auto* d = reinterpret_cast<PoulsboDev*>(self);
+    if (!argb64x64 || !d->cursor_va || !d->cursor_pa) return false;
+
+    auto* dst = reinterpret_cast<volatile uint32_t*>(d->cursor_va);
+    for (uint32_t i = 0; i < 64u * 64u; ++i) {
+        dst[i] = abi::cpu_to_le32(argb64x64[i]);
+    }
+    psb_sgx_cache_flush(d, reinterpret_cast<const void*>(d->cursor_va), kPsbCursorBytes);
+
+    d->cursor_hot_x = hot_x < 64u ? hot_x : 0u;
+    d->cursor_hot_y = hot_y < 64u ? hot_y : 0u;
+    d->cursor_ready = true;
+
+    if (d->cursor_visible) {
+        disp_w32(d->mmio, cur_cntr_reg(d->active_pipe), cursor_cntr_val(d->active_pipe, true));
+        disp_w32(d->mmio, cur_base_reg(d->active_pipe), d->cursor_pa);
+    }
+    return true;
+}
+
+bool psb_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
+    auto* d = reinterpret_cast<PoulsboDev*>(self);
+    if (!d->cursor_ready || !d->cursor_pa) return false;
+    const uint32_t pos = intel_disp::encode_cursor_pos(x, y, d->cursor_hot_x, d->cursor_hot_y);
+    intel_disp::set_cursor_hw(d->mmio, d->active_pipe, visible, d->cursor_pa, pos);
+    d->cursor_visible = visible;
+    return true;
+}
+
+// --- Hardware 2D Acceleration via PowerVR SGX 2D Block ---
+bool psb_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
+                      uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
+    auto* d = reinterpret_cast<PoulsboDev*>(self);
+    if (!d->sgx_vram_mapped || !d->sgx.twod_ready() || pitch_px == 0u) return false;
+    const uint32_t pitch_bytes = pitch_px * 4u;
+    if (static_cast<uint64_t>(dst_vram_off) + static_cast<uint64_t>(y + h) * pitch_bytes > d->sgx_mapped_bytes) {
+        return false;
+    }
+    return d->sgx.twod_fill(dst_vram_off, pitch_bytes, x, y, w, h, 4u, rgb);
+}
+
+bool psb_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
+                    uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    auto* d = reinterpret_cast<PoulsboDev*>(self);
+    if (!d->sgx_vram_mapped || !d->sgx.twod_ready() || pitch_px == 0u) return false;
+    const uint32_t pitch_bytes = pitch_px * 4u;
+    if (static_cast<uint64_t>(dst_vram_off) + static_cast<uint64_t>(dy + h) * pitch_bytes > d->sgx_mapped_bytes) {
+        return false;
+    }
+    if (static_cast<uint64_t>(src_vram_off) + static_cast<uint64_t>(sy + h) * pitch_bytes > d->sgx_mapped_bytes) {
+        return false;
+    }
+    return d->sgx.twod_copy(dst_vram_off, pitch_bytes, src_vram_off, pitch_bytes, dx, dy, sx, sy, w, h, 4u);
+}
+
+bool psb_hw_fill_area(FbDev* self, const Area& dst, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) {
+    auto* d = reinterpret_cast<PoulsboDev*>(self);
+    if (!d->sgx_vram_mapped || !d->sgx.twod_ready()) return false;
+    if (dst.off + static_cast<uint64_t>(dst.y + h) * dst.pitch > d->sgx_mapped_bytes) return false;
+    return d->sgx.twod_fill(static_cast<uint32_t>(dst.off), dst.pitch, dst.x, dst.y, w, h, bytes, pixel);
+}
+
+bool psb_hw_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes) {
+    auto* d = reinterpret_cast<PoulsboDev*>(self);
+    if (!d->sgx_vram_mapped || !d->sgx.twod_ready()) return false;
+    if (dst.off + static_cast<uint64_t>(dst.y + h) * dst.pitch > d->sgx_mapped_bytes) return false;
+    if (src.off + static_cast<uint64_t>(src.y + h) * src.pitch > d->sgx_mapped_bytes) return false;
+    return d->sgx.twod_copy(static_cast<uint32_t>(dst.off), dst.pitch,
+                            static_cast<uint32_t>(src.off), src.pitch,
+                            dst.x, dst.y, src.x, src.y, w, h, bytes);
+}
+
+// --- Diagnostics Status Hook (/dev/fb0/ctl) ---
+void append_str(gpu::Vec<char>& out, const char* s) {
+    while (*s) (void)out.push(*s++);
+}
+
+void append_u32(gpu::Vec<char>& out, uint32_t v) {
+    char buf[16];
+    uint32_t n = 0;
+    if (v == 0u) {
+        buf[n++] = '0';
+    } else {
+        while (v > 0u) {
+            buf[n++] = static_cast<char>('0' + (v % 10u));
+            v /= 10u;
+        }
+    }
+    while (n > 0u) (void)out.push(buf[--n]);
+}
+
+void append_hex32(gpu::Vec<char>& out, uint32_t v) {
+    append_str(out, "0x");
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        (void)out.push("0123456789abcdef"[(v >> shift) & 0xFu]);
+    }
+}
+
+void psb_hw_status(FbDev* self, gpu::Vec<char>& out) {
+    const auto* d = reinterpret_cast<const PoulsboDev*>(self);
+    append_str(out, " pipe=");
+    append_str(out, d->active_pipe == Pipe::kB ? "B" : "A");
+    append_str(out, " gtt_pages=");
+    append_u32(out, d->gtt_valid_pages);
+    if (d->sgx.ready()) {
+        append_str(out, " sgx=");
+        append_str(out, d->sgx.core_name());
+        append_str(out, " rev=");
+        append_hex32(out, d->sgx.core_rev());
+        append_str(out, " twod=");
+        append_u32(out, d->sgx.twod_ready() ? 1u : 0u);
+        append_str(out, " jobs=");
+        append_u32(out, d->sgx.twod_jobs());
+        append_str(out, " faults=");
+        append_u32(out, d->sgx.fault_count());
+    }
+}
+
+void psb_init_sgx(PoulsboDev& d) {
+    if (d.mmio_size <= kPsbSgxOffset + 0x5000u) return;
+
+    pvr::sgx::PlatformOps ops{};
+    ops.mmio_base        = d.mmio + kPsbSgxOffset;
+    ops.mmio_size        = (d.mmio_size - kPsbSgxOffset < kPsbSgxMaxSize)
+                         ? (d.mmio_size - kPsbSgxOffset)
+                         : kPsbSgxMaxSize;
+    ops.ctx              = &d;
+    ops.now_us           = psb_sgx_now_us;
+    ops.delay_us         = psb_sgx_delay_us;
+    ops.dma_alloc_page   = psb_sgx_dma_alloc_page;
+    ops.dma_free_page    = psb_sgx_dma_free_page;
+    ops.cache_clean      = psb_sgx_cache_flush;
+    ops.cache_invalidate = psb_sgx_cache_flush;
+
+    if (!d.sgx.init(ops)) {
+        if (d.ring) usr::KlogLine(*d.ring).s("[poulsbo] PowerVR SGX init failed; falling back to display-only");
+        return;
+    }
+
+    // Mirror every valid GTT page from BAR3 into the SGX linear surface window (0x80000000+)
+    // so CPU (BAR2), display scanout (GTT), and SGX 2D/3D all share the exact same physical pages.
+    if (d.gtt_enabled && d.gtt_va != 0 && d.base.vram_bytes >= 4096u) {
+        const uint32_t pages = static_cast<uint32_t>(d.base.vram_bytes >> 12);
+        uint32_t mapped = 0u;
+        for (uint32_t p = 0; p < pages && p < d.gtt_max_entries; ++p) {
+            const uint32_t pte = mmio_r32(d.gtt_va, static_cast<uintptr_t>(p) * 4u);
+            if ((pte & kGttPteValid) == 0u) break;
+            if (!d.sgx.map_surface_page(p * 4096u, pte & 0xFFFFF000u, false)) break;
+            ++mapped;
+        }
+        if (mapped > 0u) {
+            d.sgx.commit_mmu();
+            d.sgx_vram_mapped = true;
+            d.sgx_mapped_bytes = mapped * 4096u;
+        }
+    }
+
+    if (d.sgx.twod_ready() && d.sgx_vram_mapped) {
+        d.base.hw_2d_accel  = true;
+        d.base.hw_fill_rect = psb_hw_fill_rect;
+        d.base.hw_blit_2d   = psb_hw_blit_2d;
+        d.base.hw_fill_area = psb_hw_fill_area;
+        d.base.hw_copy_area = psb_hw_copy_area;
+        d.base.hw_info      = "poulsbo-sgx535-2d";
+    } else {
+        d.base.hw_info      = "poulsbo-sgx535-disp";
+    }
+
+    if (d.ring) {
+        usr::KlogLine(*d.ring)
+            .s("[poulsbo] ").s(d.sgx.core_name())
+            .s(" id=0x").x(d.sgx.core_id(), 8)
+            .s(" rev=0x").x(d.sgx.core_rev(), 8)
+            .s(" twod=").u(d.sgx.twod_ready() ? 1u : 0u)
+            .s(" mapped_kb=").u(d.sgx_mapped_bytes >> 10);
+    }
+}
+
+} // namespace
+
+FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    // BAR0 = 512 KiB MMIO (VDC + SGX at +0x40000), BAR2 = 256 MiB GTT aperture, BAR3 = 256 KiB GTT PTE table.
+    const uintptr_t mmio_va = abi::pci_bar_va(pinfo, 0);
+    const uintptr_t aper_va = abi::pci_bar_va(pinfo, 2);
+    if (mmio_va == 0 || aper_va == 0) return nullptr;
+
+    PoulsboDev& d = g_psb;
+    d = PoulsboDev{};
+    d.mmio      = mmio_va;
+    d.mmio_size = static_cast<size_t>(pinfo.bar[0].map_size);
+    d.ring      = &ring;
+    d.device_id = pinfo.device;
+
+    // Inspect GTT PTE table via BAR3.
+    d.gtt_enabled = (disp_r32(d.mmio, kRegPgetblCtl) & kPgetblEnabled) != 0u;
+    const uintptr_t gtt_va = abi::pci_bar_va(pinfo, 3);
+    if (gtt_va != 0 && pinfo.bar[3].map_size >= 4096u) {
+        d.gtt_va          = gtt_va;
+        d.gtt_max_entries = static_cast<uint32_t>(pinfo.bar[3].map_size / 4u);
+    }
+
+    size_t vram_bytes = static_cast<size_t>(pinfo.bar[2].map_size);
+    if (vram_bytes > kPsbMaxVramBytes) vram_bytes = kPsbMaxVramBytes;
+    if (d.gtt_enabled && d.gtt_va != 0) {
+        const uint32_t max_pages = static_cast<uint32_t>(vram_bytes >> 12);
+        d.gtt_valid_pages = intel_disp::count_valid_gtt_pages(d.gtt_va, d.gtt_max_entries, max_pages);
+        if (d.gtt_valid_pages > 0u) {
+            const size_t gtt_bytes = static_cast<size_t>(d.gtt_valid_pages) * 4096u;
+            if (gtt_bytes < vram_bytes) vram_bytes = gtt_bytes;
+        }
+    }
+    if (vram_bytes < 64u * 1024u) return nullptr;
+
+    // Detect active outputs and active pipe (Sony VAIO P uses Pipe B for 1600x768 LVDS).
+    const uint32_t lvds  = disp_r32(d.mmio, kRegLvds);
+    const uint32_t sdvob = disp_r32(d.mmio, kRegSdvob);
+    d.lvds_active  = (lvds & kLvdsPortEn) != 0u;
+    d.sdvob_active = (sdvob & (kSdvoEnable | kSdvoDetected)) != 0u;
+
+    const ActivePipeInfo pipe_b = intel_disp::read_active_pipe(d.mmio, Pipe::kB);
+    const ActivePipeInfo pipe_a = intel_disp::read_active_pipe(d.mmio, Pipe::kA);
+    if (d.lvds_active && (lvds & kLvdsPipeBSel) != 0u && pipe_b.enabled) {
+        d.active_pipe = Pipe::kB;
+    } else if (pipe_b.enabled && pipe_b.plane_enabled) {
+        d.active_pipe = Pipe::kB;
+    } else if (pipe_a.enabled && pipe_a.plane_enabled) {
+        d.active_pipe = Pipe::kA;
+    } else {
+        d.active_pipe = d.lvds_active ? Pipe::kB : Pipe::kA;
+    }
+
+    d.base.name           = "intel-poulsbo";
+    d.base.hw_present     = true;
+    d.base.hw_info        = "poulsbo-disp";
+    d.base.pixels         = reinterpret_cast<volatile uint32_t*>(aper_va);
+    d.base.vram_bytes     = vram_bytes;
+    d.base.hw_set_mode    = psb_hw_set_mode;
+    d.base.hw_set_scanout = psb_hw_set_scanout;
+    d.base.hw_wait_idle   = psb_wait_idle;
+    d.base.hw_flush       = psb_flush;
+    d.base.hw_stop        = psb_stop;
+    d.base.hw_status      = psb_hw_status;
+
+    // Allocate 16 KiB physically contiguous <4 GiB DMA memory for 64x64 ARGB8888 hardware cursor.
+    {
+        uint64_t cur_pa = 0;
+        uint64_t cur_va = 0;
+        abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, kPsbCursorBytes, 0, 140);
+        sqe.aux[0] = reinterpret_cast<uintptr_t>(&cur_pa);
+        sqe.aux[1] = reinterpret_cast<uintptr_t>(&cur_va);
+        sqe.aux[2] = uint64_t{1} << 32;
+        if (usr::ring_call(ring, sqe) == 0 && cur_pa != 0 && cur_va != 0 &&
+            cur_pa + kPsbCursorBytes <= 0x100000000ULL) {
+            d.cursor_va           = static_cast<uintptr_t>(cur_va);
+            d.cursor_pa           = static_cast<uint32_t>(cur_pa);
+            d.base.hw_cursor      = true;
+            d.base.hw_cursor_set  = psb_hw_cursor_set;
+            d.base.hw_cursor_move = psb_hw_cursor_move;
+        }
+    }
+
+    // Bring up PowerVR SGX535 core (safe fallback to display-only if init fails).
+    psb_init_sgx(d);
+
+    // 1. Adopt firmware/bootloader 32bpp VBE/GOP mode if provided.
+    abi::FbBootInfo binfo{};
+    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0,
+                                           reinterpret_cast<uintptr_t>(&binfo),
+                                           sizeof(binfo), 6, 111)) == 0 &&
+        binfo.present && binfo.width > 0 && binfo.height > 0 && binfo.bpp == 32u) {
+        d.base.width    = binfo.width;
+        d.base.height   = binfo.height;
+        d.base.pitch    = binfo.pitch;
+        d.base.bpp      = binfo.bpp;
+        d.base.fb_bytes = static_cast<size_t>(binfo.pitch) * binfo.height;
+        d.native_w      = binfo.width;
+        d.native_h      = binfo.height;
+        d.native_pitch  = binfo.pitch;
+        usr::KlogLine(ring)
+            .s("[poulsbo] adopted boot FB ")
+            .u(binfo.width).s("x").u(binfo.height)
+            .s(" pitch=").u(binfo.pitch)
+            .s(" pipe=").s(d.active_pipe == Pipe::kB ? "B" : "A");
+        return &d.base;
+    }
+
+    // 2. Adopt live BIOS hardware pipe mode (e.g., 1600x768 LVDS on Pipe B on Sony VAIO P).
+    const ActivePipeInfo& active = (d.active_pipe == Pipe::kB) ? pipe_b : pipe_a;
+    if (active.enabled && active.plane_enabled &&
+        active.width > 0u && active.height > 0u && active.stride >= active.width * 4u &&
+        active.bpp == 32u) {
+        const size_t fb_bytes = static_cast<size_t>(active.stride) * active.height;
+        if (active.surf_off + fb_bytes <= d.base.vram_bytes) {
+            d.base.width        = active.width;
+            d.base.height       = active.height;
+            d.base.pitch        = active.stride;
+            d.base.bpp          = 32u;
+            d.base.fb_bytes     = fb_bytes;
+            d.native_w          = active.width;
+            d.native_h          = active.height;
+            d.native_pitch      = active.stride;
+            d.scanout_vram_off  = active.surf_off;
+            usr::KlogLine(ring)
+                .s("[poulsbo] adopted live pipe ")
+                .s(d.active_pipe == Pipe::kB ? "B" : "A")
+                .s(" mode ").u(active.width).s("x").u(active.height)
+                .s(" stride=").u(active.stride);
+            return &d.base;
+        }
+    }
+
+    // 3. Otherwise probe EDID over GPIO DDC and modeset via shared Intel display helpers.
+    static EdidModeInfo s_psb_edid{};
+    s_psb_edid = EdidModeInfo{};
+    const bool got_edid = d.lvds_active
+        ? (intel_disp::probe_edid_gpio(d.mmio, kRegGpioB, &s_psb_edid) ||
+           intel_disp::probe_edid_gpio(d.mmio, kRegGpioA, &s_psb_edid))
+        : (intel_disp::probe_edid_gpio(d.mmio, kRegGpioA, &s_psb_edid) ||
+           intel_disp::probe_edid_gpio(d.mmio, kRegGpioB, &s_psb_edid));
+    uint32_t init_w = 1024u, init_h = 768u;
+    if (got_edid) {
+        d.base.edid_data = s_psb_edid.raw;
+        d.base.edid_len  = sizeof(s_psb_edid.raw);
+        edid_pick_supported_mode(s_psb_edid, &init_w, &init_h);
+    }
+    if (!psb_hw_set_mode(&d.base, init_w, init_h, 32u)) {
+        if ((init_w != 1024u || init_h != 768u) &&
+            psb_hw_set_mode(&d.base, 1024u, 768u, 32u)) {
+            return &d.base;
+        }
+        return nullptr;
+    }
+    return &d.base;
+}
+
+} // namespace fb

@@ -5,6 +5,7 @@
 #include "common/pci_client.h"
 #include "common/ready_files.h"
 #include "net.h"
+#include "wifi/wifi.h"
 
 namespace net {
 namespace {
@@ -28,10 +29,11 @@ struct TcpDir {
 };
 
 enum class File : uint8_t {
-    kRoot, kTcpDir, kUdpDir, kConvDir, kIfDir, // directories
+    kRoot, kTcpDir, kUdpDir, kConvDir, kIfDir, kWifiDir, // directories
     kMac, kArp, kIp, kIp6, kDhcp, kRoute, kCtl, kStats, kInterfaces,
     kPing, kPing6, kDns, kNtp, kTftp, // in the order of QueryKind
     kIfAddr, kIfCtl, kIfStatus, kIfScan,
+    kWifiStatus, kWifiScan, kWifiCtl,
 };
 
 struct Entry {
@@ -44,6 +46,7 @@ constexpr Entry kRootFiles[] = {
     {"route", File::kRoute}, {"stats", File::kStats}, {"tftp", File::kTftp},
 };
 constexpr Entry kIfFiles[] = {{"addr", File::kIfAddr}, {"ctl", File::kIfCtl}, {"status", File::kIfStatus}, {"scan", File::kIfScan}};
+constexpr Entry kWifiFiles[] = {{"ctl", File::kWifiCtl}, {"scan", File::kWifiScan}, {"status", File::kWifiStatus}};
 
 struct Session { // an open text file or directory
     File file = File::kRoot;
@@ -531,23 +534,74 @@ void ip6_text(const Iface* i, Text& t) {
     t.str(" tx6=").num(i ? i->tx6 : 0).str(" rx6=").num(i ? i->rx6 : 0).str(" ndp=").num(i ? i->ndp : 0).str("\n");
 }
 
+Iface* iface_wifi() {
+    for (Iface* i : g_ifaces) if (i->kind == IfKind::kWifi && i->nic && i->nic->wifi) return i;
+    return nullptr;
+}
+
+void signed_num(Text& t, int32_t v) {
+    if (v < 0) t.str("-").num(static_cast<uint32_t>(-v));
+    else t.num(static_cast<uint32_t>(v));
+}
+
 void scan_text(Iface* i, Text& t) {
-    const WifiOps* w = i->nic ? i->nic->wifi : nullptr;
+    const WifiOps* w = (i && i->nic) ? i->nic->wifi : nullptr;
     WifiBss b;
-    for (uint32_t k = 0; w && w->bss(i->nic, k, &b); ++k) {
-        t.mac(b.bssid).str(" ").num(b.freq_mhz).str(b.signal_dbm < 0 ? " -" : " ").num(static_cast<uint32_t>(b.signal_dbm < 0 ? -b.signal_dbm : b.signal_dbm));
-        t.str(b.secure ? " secure \"" : " open \"").bytes(b.ssid, b.ssid_len).str("\"\n");
+    for (uint32_t k = 0; w && w->bss && w->bss(i->nic, k, &b); ++k) {
+        const uint8_t ch = b.channel ? b.channel : wifi::freq_to_channel(b.freq_mhz);
+        t.str("bssid=").mac(b.bssid)
+         .str(" freq=").num(b.freq_mhz)
+         .str(" ch=").num(ch)
+         .str(" rssi=");
+        signed_num(t, b.signal_dbm);
+        t.str(" sec=").str(wifi::wifi_sec_str(b.sec))
+         .str(" cipher=").str(wifi::wifi_cipher_str(b.cipher))
+         .str(" ssid=").bytes(b.ssid, b.ssid_len).str("\n");
     }
+}
+
+void wifi_status_text(Iface* i, Text& t) {
+    if (!i || !i->nic || !i->nic->wifi) {
+        t.str("state=none\n");
+        return;
+    }
+    WifiStatus st{};
+    if (i->nic->wifi->status) (void)i->nic->wifi->status(i->nic, &st);
+    const uint8_t ch = st.channel ? st.channel : wifi::freq_to_channel(st.freq_mhz);
+    t.str("iface=").str(i->name).str("\n")
+     .str("driver=").str(i->nic->name ? i->nic->name : "wifi").str("\n")
+     .str("mac=").mac(i->mac).str("\n")
+     .str("state=").str(wifi::wifi_state_str(st.state)).str("\n")
+     .str("error=").str(st.error ? st.error : "none").str("\n")
+     .str("ssid=").bytes(st.ssid, st.ssid_len).str("\n")
+     .str("bssid=").mac(st.bssid).str("\n")
+     .str("freq=").num(st.freq_mhz).str("\n")
+     .str("channel=").num(ch).str("\n")
+     .str("band=").str(wifi::band_name(wifi::freq_to_band(st.freq_mhz))).str("\n")
+     .str("rssi=");
+    signed_num(t, st.rssi_dbm);
+    t.str("\n")
+     .str("security=").str(wifi::wifi_sec_str(st.sec)).str("\n")
+     .str("cipher=").str(wifi::wifi_cipher_str(st.cipher)).str("\n")
+     .str("tx_rate=").num(st.tx_rate_mbps).str("\n")
+     .str("radio=").str(st.radio_on ? "on\n" : "off\n")
+     .str("auto_reconnect=").str(st.auto_reconnect ? "on\n" : "off\n")
+     .str("tx=").num(st.tx_frames).str("\n")
+     .str("rx=").num(st.rx_frames).str("\n")
+     .str("tx_crypto_err=").num(st.tx_crypto_err).str("\n")
+     .str("rx_crypto_err=").num(st.rx_crypto_err).str("\n");
 }
 
 void listing(const Session* s, Text& t) {
     if (s->file == File::kRoot) {
         for (const Entry& e : kRootFiles) t.str(e.name).str(" ");
         for (const Iface* i : g_ifaces) t.str(i->name).str("/ ");
-        t.str("tcp/ udp/");
+        t.str("tcp/ udp/ wifi/");
     } else if (s->file == File::kIfDir) {
         const Iface* i = iface_named(s->name, usr::cstr_len(s->name));
         t.str(i && i->kind == IfKind::kWifi ? "addr ctl scan status" : "addr ctl status");
+    } else if (s->file == File::kWifiDir) {
+        t.str("ctl scan status");
     } else if (s->file == File::kConvDir) {
         t.str(s->tcp ? "ctl data listen local remote" : "ctl data local remote");
     } else {
@@ -624,6 +678,13 @@ int32_t fill(Request& r, Session* s) {
         if (!i) return abi::kErrNoEnt;
         scan_text(i, t);
         break;
+    case File::kWifiStatus:
+    case File::kWifiCtl:
+        wifi_status_text(iface_wifi(), t);
+        break;
+    case File::kWifiScan:
+        scan_text(iface_wifi(), t);
+        break;
     default:
         listing(s, t);
         break;
@@ -685,16 +746,136 @@ int32_t net_command(Words& w) {
     return w.next_is("route") ? route_command(w) : static_cast<int32_t>(abi::kErrInval);
 }
 
+bool parse_wep_key(const char* s, size_t n, uint8_t out[13], size_t* out_len) {
+    if (n == 5 || n == 13) {
+        __builtin_memcpy(out, s, n);
+        *out_len = n;
+        return true;
+    }
+    if (n == 10 || n == 26) {
+        const size_t bytes = n / 2u;
+        for (size_t i = 0; i < bytes; ++i) {
+            auto nib = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+                if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+                return -1;
+            };
+            const int hi = nib(s[i * 2u]), lo = nib(s[i * 2u + 1u]);
+            if (hi < 0 || lo < 0) return false;
+            out[i] = static_cast<uint8_t>((hi << 4) | lo);
+        }
+        *out_len = bytes;
+        return true;
+    }
+    return false;
+}
+
 int32_t wifi_command(Iface* i, Words& w) {
+    if (!i || !i->nic || !i->nic->wifi) return abi::kErrNoEnt;
     const WifiOps* ops = i->nic->wifi;
-    if (!ops) return abi::kErrInval;
-    if (w.next_is("scan")) return ops->scan(i->nic, g_ring);
-    if (w.next_is("leave")) return ops->leave(i->nic, g_ring);
+    if (w.next_is("scan")) {
+        wake_at(g_now);
+        return ops->scan ? ops->scan(i->nic, g_ring) : static_cast<int32_t>(abi::kErrNotImpl);
+    }
+    if (w.next_is("disconnect") || w.next_is("leave")) {
+        return ops->leave ? ops->leave(i->nic, g_ring) : static_cast<int32_t>(abi::kErrNotImpl);
+    }
+    if (w.next_is("radio")) {
+        if (!ops->set_radio) return abi::kErrNotImpl;
+        if (w.next_is("on")) return ops->set_radio(i->nic, g_ring, true);
+        if (w.next_is("off")) return ops->set_radio(i->nic, g_ring, false);
+        return abi::kErrInval;
+    }
+    if (w.next_is("auto_reconnect")) {
+        if (!ops->set_auto_reconnect) return abi::kErrNotImpl;
+        if (w.next_is("on")) return ops->set_auto_reconnect(i->nic, true);
+        if (w.next_is("off")) return ops->set_auto_reconnect(i->nic, false);
+        return abi::kErrInval;
+    }
+    if (w.next_is("channel") || w.next_is("freq")) {
+        if (!ops->set_freq) return abi::kErrNotImpl;
+        const char* p;
+        size_t n;
+        uint32_t v = 0;
+        if (!w.next(&p, &n) || !parse_num(p, n, 7125, &v) || !v) return abi::kErrInval;
+        const uint16_t freq = v <= 233 ? wifi::channel_to_freq(static_cast<uint8_t>(v)) : static_cast<uint16_t>(v);
+        return freq ? ops->set_freq(i->nic, g_ring, freq) : static_cast<int32_t>(abi::kErrInval);
+    }
+    if (w.next_is("connect")) {
+        const char* tok = nullptr;
+        size_t tn = 0;
+        if (!w.next(&tok, &tn) || !tn) return abi::kErrInval;
+        // Support declarative key=value form: connect sec=<open|wep|wpa> [key=<...>] ssid=<...>
+        if (starts_with(tok, tn, "sec=") || starts_with(tok, tn, "ssid=") || starts_with(tok, tn, "key=")) {
+            const char *ssid = nullptr, *key = nullptr, *sec = "open";
+            size_t sn = 0, kn = 0, secn = 4;
+            bool ok = true;
+            do {
+                if (starts_with(tok, tn, "sec=")) sec = tok + 4, secn = tn - 4;
+                else if (starts_with(tok, tn, "key=")) key = tok + 4, kn = tn - 4;
+                else if (starts_with(tok, tn, "ssid=")) {
+                    ssid = tok + 5;
+                    sn = tn - 5;
+                    // If ssid= is unquoted and followed by trailing text on the same line, keep it clean
+                    while (w.p < w.end && (*w.p == ' ' || *w.p == '\t')) {
+                        // Only absorb remaining line if no further key=value tokens follow
+                        const char* rem = w.p;
+                        while (rem < w.end && (*rem == ' ' || *rem == '\t')) ++rem;
+                        if (rem < w.end && *rem != '\n' && *rem != '\r') {
+                            const char* eol = rem;
+                            while (eol < w.end && *eol != '\n' && *eol != '\r') ++eol;
+                            sn = static_cast<size_t>(eol - ssid);
+                            w.p = eol;
+                        }
+                        break;
+                    }
+                } else ok = false;
+            } while (ok && w.next(&tok, &tn));
+            if (!ok || !ssid || !sn || sn > 32) return abi::kErrInval;
+            wake_at(g_now);
+            if (word_is(sec, secn, "open")) {
+                return ops->join ? ops->join(i->nic, g_ring, reinterpret_cast<const uint8_t*>(ssid), sn, nullptr, 0) : static_cast<int32_t>(abi::kErrNotImpl);
+            }
+            if (word_is(sec, secn, "wep")) {
+                uint8_t kbuf[13];
+                size_t klen = 0;
+                if (!key || !parse_wep_key(key, kn, kbuf, &klen)) return abi::kErrInval;
+                return ops->join_wep ? ops->join_wep(i->nic, g_ring, reinterpret_cast<const uint8_t*>(ssid), sn, kbuf, klen) : static_cast<int32_t>(abi::kErrNotImpl);
+            }
+            if (word_is(sec, secn, "wpa") || word_is(sec, secn, "wpa2")) {
+                if (!key || kn < 8 || kn > 64) return abi::kErrInval;
+                return ops->join ? ops->join(i->nic, g_ring, reinterpret_cast<const uint8_t*>(ssid), sn, key, kn) : static_cast<int32_t>(abi::kErrNotImpl);
+            }
+            return abi::kErrInval;
+        }
+        // Simple positional form: connect <ssid> [wep <key> | wpa <passphrase>]
+        if (tn > 32) return abi::kErrInval;
+        const char* ssid = tok;
+        const size_t sn = tn;
+        wake_at(g_now);
+        if (w.next_is("wep")) {
+            const char* kstr = nullptr;
+            size_t kn = 0;
+            uint8_t kbuf[13];
+            size_t klen = 0;
+            if (!w.next(&kstr, &kn) || !parse_wep_key(kstr, kn, kbuf, &klen)) return abi::kErrInval;
+            return ops->join_wep ? ops->join_wep(i->nic, g_ring, reinterpret_cast<const uint8_t*>(ssid), sn, kbuf, klen) : static_cast<int32_t>(abi::kErrNotImpl);
+        }
+        if (w.next_is("wpa") || w.next_is("wpa2")) {
+            const char* pass = nullptr;
+            size_t pn = 0;
+            if (!w.next(&pass, &pn) || pn < 8 || pn > 64) return abi::kErrInval;
+            return ops->join ? ops->join(i->nic, g_ring, reinterpret_cast<const uint8_t*>(ssid), sn, pass, pn) : static_cast<int32_t>(abi::kErrNotImpl);
+        }
+        return ops->join ? ops->join(i->nic, g_ring, reinterpret_cast<const uint8_t*>(ssid), sn, nullptr, 0) : static_cast<int32_t>(abi::kErrNotImpl);
+    }
     const char *ssid, *pass = nullptr;
     size_t sn, pn = 0;
     if (!w.next_is("join") || !w.next(&ssid, &sn) || !sn || sn > 32) return abi::kErrInval;
     if (w.next(&pass, &pn) && (pn < 8 || pn > 64)) return abi::kErrInval;
-    return ops->join(i->nic, g_ring, reinterpret_cast<const uint8_t*>(ssid), sn, pass, pn);
+    wake_at(g_now);
+    return ops->join ? ops->join(i->nic, g_ring, reinterpret_cast<const uint8_t*>(ssid), sn, pass, pn) : static_cast<int32_t>(abi::kErrNotImpl);
 }
 
 int32_t iface_command(Iface* i, Words& w) {
@@ -758,11 +939,14 @@ int32_t session_write(Request& r, Session* s) {
         return status ? status : r.taken;
     }
     const bool global = s->file == File::kCtl;
-    if (!global && s->file != File::kIfCtl) return abi::kErrPerm;
+    const bool wifictl = s->file == File::kWifiCtl;
+    if (!global && !wifictl && s->file != File::kIfCtl) return abi::kErrPerm;
     const char* cmd = source(m, &n);
     if (!cmd) return abi::kErrInval;
     Words w(cmd, n);
-    const int32_t e = global ? net_command(w) : iface_command(iface_named(s->name, usr::cstr_len(s->name)), w);
+    const int32_t e = global ? net_command(w)
+                             : (wifictl ? wifi_command(iface_wifi(), w)
+                                        : iface_command(iface_named(s->name, usr::cstr_len(s->name)), w));
     s->filled = false;
     s->text.v.clear();
     return e < 0 ? e : static_cast<int32_t>(n);
@@ -849,6 +1033,12 @@ bool lookup(const char* p, size_t n, Name* out) {
         for (const auto& l : kLeaves) if (word_is(rest + k + 1, rn - k - 1, l.name)) out->leaf = l.leaf;
         return out->leaf && (tcp || out->leaf != kListen);
     }
+    if (word_is(p, e, "wifi")) {
+        out->file = File::kWifiDir;
+        if (!rn) return true;
+        for (const Entry& f : kWifiFiles) if (word_is(rest, rn, f.name)) return out->file = f.file, true;
+        return false;
+    }
     if (!rn)
         for (const Entry& f : kRootFiles) if (word_is(p, n, f.name)) return out->file = f.file, true;
     if (!(out->ifc = iface_named(p, e)) || !word_is(p, e, out->ifc->name)) return false;
@@ -876,7 +1066,7 @@ int32_t open_file(const abi::IpcMsg& m) {
     Name f;
     if (!path.ok() || !lookup(path.data(), path.len(), &f)) return abi::kErrNoEnt;
     if (f.text) {
-        const bool admin = f.file == File::kCtl || f.file == File::kIfCtl;
+        const bool admin = f.file == File::kCtl || f.file == File::kIfCtl || f.file == File::kWifiCtl;
         if (admin && (m.file_offset & abi::kOpenWrite) && m.client_uid) return abi::kErrPerm;
         Session* s = make<Session>();
         const int32_t id = s ? take_slot(g_sessions, s) : -1;
@@ -903,7 +1093,7 @@ int32_t stat_file(const abi::IpcMsg& m) {
     const usr::IpcPathView path(g_ring, m);
     Name f;
     if (!path.ok() || !lookup(path.data(), path.len(), &f)) return abi::kErrNoEnt;
-    return (f.text && f.file <= File::kIfDir ? 2 : 4) << 28;
+    return (f.text && f.file <= File::kWifiDir ? 2 : 4) << 28;
 }
 
 int32_t handle(Request& r) {

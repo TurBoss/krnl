@@ -182,6 +182,7 @@ constexpr uint16_t kPciVendNec      = 0x1033u; // NEC
 constexpr uint16_t kPciVendAgere    = 0x11C1u; // Agere / LSI
 constexpr uint16_t kPciVendRicoh    = 0x1180u; // Ricoh
 constexpr uint16_t kPciVendBroadcom = 0x14E4u;
+constexpr uint16_t kPciVendAtheros  = 0x168Cu; // Atheros / Qualcomm Atheros
 constexpr uint16_t kPciVendMarvell  = 0x11ABu; // Marvell Technology Group
 constexpr uint16_t kPciVendSis      = 0x1039u; // Silicon Integrated Systems
 constexpr uint16_t kPciVendWinbond  = 0x1050u;
@@ -307,6 +308,7 @@ constexpr uint16_t kPciDevMarvell88E8071   = 0x436Bu; // Marvell Yukon-2 Extreme
 constexpr uint16_t kPciDevMarvell88E8072   = 0x436Cu; // Marvell Yukon-2 Extreme
 constexpr uint16_t kPciDevMarvell88E8057   = 0x4380u; // Marvell Yukon-2 Optima (Sony VAIO P)
 constexpr uint16_t kPciDevMarvell88E8059   = 0x4381u; // Marvell Yukon-2 Optima 2
+constexpr uint16_t kPciDevAtherosAr928x    = 0x002Au; // Atheros AR928X / AR9280 Merlin PCIe Wi-Fi
 constexpr uint16_t kPciDev3Com3c905B       = 0x9055u; // 3Com 3c905B-TX Cyclone
 constexpr uint16_t kPciDev3Com3c905BCombo  = 0x9058u; // 3Com 3c905B-Combo
 constexpr uint16_t kPciDev3Com3c905BFx     = 0x905Au; // 3Com 3c905B-FX
@@ -419,6 +421,8 @@ constexpr uint16_t kPciDevIntelG45         = 0x2E22u; // Intel G45/G43 (Gen4.5 G
 constexpr uint16_t kPciDevIntelG41         = 0x2E32u; // Intel G41 (Gen4.5 GMA X4500)
 constexpr uint16_t kPciDevIntelB43         = 0x2E42u; // Intel B43 (Gen4.5 GMA 4500)
 constexpr uint16_t kPciDevIntelB43Rev      = 0x2E92u; // Intel B43 rev (Gen4.5 GMA 4500)
+constexpr uint16_t kPciDevIntelPoulsbo     = 0x8108u; // Intel SCH US15W GMA 500 (Poulsbo / SGX535)
+constexpr uint16_t kPciDevIntelPoulsbo2    = 0x8109u; // Intel SCH US15W GMA 500 (Poulsbo / SGX535)
 constexpr uint16_t kPciDevAppleUniNorth    = 0x001Fu;
 constexpr uint16_t kPciDevAppleUniNorth2   = 0x0020u;
 constexpr uint16_t kPciDevAppleSungem      = 0x0021u;
@@ -477,6 +481,8 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevIntelG41:
             case kPciDevIntelB43:
             case kPciDevIntelB43Rev:    return "intel-g45";
+            case kPciDevIntelPoulsbo:
+            case kPciDevIntelPoulsbo2:  return "intel-poulsbo";
             default: break;
         }
     }
@@ -560,6 +566,12 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevBcm57791:
             case kPciDevBcm57795:    return "tg3";
             default: break;
+        }
+    }
+    if (vendor == kPciVendAtheros) {
+        switch (device) {
+            case kPciDevAtherosAr928x: return "atheros-ar928x";
+            default:                   return "atheros-wifi";
         }
     }
     if (vendor == kPciVendMarvell) {

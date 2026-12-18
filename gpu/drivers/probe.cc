@@ -104,6 +104,8 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendIntel,  abi::kPciDevIntelQ33,    probe_intel_i915_pci},
     {abi::kPciVendIntel,  abi::kPciDevIntelPnvD,   probe_intel_i915_pci},
     {abi::kPciVendIntel,  abi::kPciDevIntelPnvM,   probe_intel_i915_pci},
+    {abi::kPciVendIntel,  abi::kPciDevIntelPoulsbo,  probe_intel_poulsbo_pci},
+    {abi::kPciVendIntel,  abi::kPciDevIntelPoulsbo2, probe_intel_poulsbo_pci},
     {abi::kPciVendIntel,  abi::kPciDevIntelI946GZ, probe_intel_i965_pci},
     {abi::kPciVendIntel,  abi::kPciDevIntelG35,    probe_intel_i965_pci},
     {abi::kPciVendIntel,  abi::kPciDevIntelQ965,   probe_intel_i965_pci},
