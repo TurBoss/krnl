@@ -15,11 +15,9 @@ struct ScsiDiskDev {
     ScsiHba* hba = nullptr;
     uint8_t  target = 0;
     uint8_t  lun = 0;
-    uint32_t block_size = 512u; // native device block size (512 for disks, 2048 for CD-ROM)
+    uint32_t block_size = 512u; // native device block size (512, 2048, or 4096 bytes)
     bool     read_only = false;
-    uint64_t sectors = 0;       // capacity in 512-byte block-layer sectors
-    uint64_t cache_lba = ~0ULL; // cached native block LBA for sub-block reads
-    uint8_t  cache[2048]{};
+    uint64_t sectors = 0;       // capacity in native block_size sectors
     usr::Vec<ScsiCmd> cmds{};   // one per command of the queue
 };
 
@@ -93,60 +91,28 @@ bool in_range(const ScsiDiskDev* d, uint64_t sector, uint32_t count) {
     return !d->sectors || (sector < d->sectors && count <= d->sectors - sector);
 }
 
-bool scsi_rw_2048(ScsiDiskDev* d, abi::IoRing& ring, uint64_t sector, char* buf, size_t len) {
-    const uint32_t max_blk = d->hba->max_cmd_bytes >= 2048u ? (d->hba->max_cmd_bytes / 2048u) : 1u;
-    uint64_t cur_sec = sector;
-    size_t done = 0;
-    while (done < len) {
-        const size_t rem = len - done;
-        // Fast path: 2048-byte aligned sector and >= 2048 bytes remaining
-        if ((cur_sec & 3u) == 0u && rem >= 2048u) {
-            uint32_t blks = static_cast<uint32_t>(rem / 2048u);
-            if (blks > max_blk) blks = max_blk;
-            if (blks > 0xFFFFu) blks = 0xFFFFu;
-            const uint64_t lba = cur_sec >> 2;
-            ScsiCmd c = make_rw(false, lba, blks, buf + done, 2048u);
-            if (!scsi_exec(d->hba, ring, d->target, d->lun, c)) return false;
-            const size_t bytes = static_cast<size_t>(blks) * 2048u;
-            done += bytes;
-            cur_sec += static_cast<uint64_t>(blks) * 4u;
-            continue;
-        }
-        // Sub-block read via single-block 2048-byte cache
-        const uint64_t lba = cur_sec >> 2;
-        if (d->cache_lba != lba) {
-            ScsiCmd c = make_rw(false, lba, 1u, d->cache, 2048u);
-            if (!scsi_exec(d->hba, ring, d->target, d->lun, c)) return false;
-            d->cache_lba = lba;
-        }
-        const uint32_t sub = static_cast<uint32_t>(cur_sec & 3u);
-        const uint32_t take_secs = static_cast<uint32_t>((rem / 512u) < (4u - sub) ? (rem / 512u) : (4u - sub));
-        const size_t bytes = static_cast<size_t>(take_secs) * 512u;
-        __builtin_memcpy(buf + done, d->cache + static_cast<size_t>(sub) * 512u, bytes);
-        done += bytes;
-        cur_sec += take_secs;
-    }
-    return true;
-}
-
 bool scsi_rw(ScsiDiskDev* d, abi::IoRing& ring, bool is_write, uint64_t sector, char* buf, size_t len) {
-    if (!d->hba || !buf || len < 512u || (len & 511u) != 0 || (len / 512u) > 0xFFFFu || !in_range(d, sector, static_cast<uint32_t>(len / 512u))) {
+    const uint32_t bs = d->block_size;
+    if (!d->hba || !buf || len < bs || (len & (bs - 1u)) != 0 || (len / bs) > 0xFFFFu || !in_range(d, sector, static_cast<uint32_t>(len / bs))) {
         return false;
     }
     if (is_write && d->read_only) return false;
-    if (d->block_size == 2048u) {
-        return !is_write && scsi_rw_2048(d, ring, sector, buf, len);
-    }
     const uint32_t total = static_cast<uint32_t>(len);
+    const uint32_t max_chunk = d->hba->max_cmd_bytes >= bs ? (d->hba->max_cmd_bytes & ~(bs - 1u)) : bs;
     if (!d->hba->exec_queue) {
-        ScsiCmd c = make_rw(is_write, sector, total / 512u, buf);
-        return scsi_exec(d->hba, ring, d->target, d->lun, c);
+        for (uint32_t off = 0; off < total;) {
+            const uint32_t chunk = total - off < max_chunk ? total - off : max_chunk;
+            ScsiCmd c = make_rw(is_write, sector + off / bs, chunk / bs, buf + off, bs);
+            if (!scsi_exec(d->hba, ring, d->target, d->lun, c)) return false;
+            off += chunk;
+        }
+        return true;
     }
     for (uint32_t off = 0; off < total;) {
         size_t n = 0;
         for (; n < d->cmds.size() && off < total; ++n) {
-            const uint32_t chunk = total - off < d->hba->max_cmd_bytes ? total - off : d->hba->max_cmd_bytes;
-            d->cmds[n] = make_rw(is_write, sector + off / 512u, chunk / 512u, buf + off);
+            const uint32_t chunk = total - off < max_chunk ? total - off : max_chunk;
+            d->cmds[n] = make_rw(is_write, sector + off / bs, chunk / bs, buf + off, bs);
             off += chunk;
         }
         d->hba->exec_queue(d->hba, ring, d->target, d->lun, d->cmds.data(), n);
@@ -192,14 +158,15 @@ bool scsi_exec_sg_retry(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t
 bool scsi_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector,
                        const SgSeg* segs, size_t seg_count) {
     auto* d = reinterpret_cast<ScsiDiskDev*>(self);
+    const uint32_t bs = d->block_size;
     if (!d->hba || !d->hba->exec_cdb_sg || !segs || seg_count == 0u || seg_count > 128u ||
-        sector > 0xFFFFFFFFULL) {
+        (is_write && d->read_only) || sector > 0xFFFFFFFFULL) {
         return false;
     }
 
     const uint32_t max_bytes =
-        (d->hba->max_dma_bytes >= 512u && d->hba->max_dma_bytes <= 0x01FFFE00u)
-            ? d->hba->max_dma_bytes : 65536u;
+        (d->hba->max_dma_bytes >= bs && d->hba->max_dma_bytes <= 0x01FFFE00u)
+            ? (d->hba->max_dma_bytes & ~(bs - 1u)) : 65536u;
     uint32_t total_bytes = 0u;
     for (size_t i = 0; i < seg_count; ++i) {
         if (segs[i].phys_addr == 0u || segs[i].byte_len == 0u || segs[i].byte_len > max_bytes - total_bytes) {
@@ -207,13 +174,13 @@ bool scsi_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t 
         }
         total_bytes += segs[i].byte_len;
     }
-    if (total_bytes < 512u || (total_bytes & 511u) != 0u) return false;
-    const uint32_t cnt32 = total_bytes >> 9;
+    if (total_bytes < bs || (total_bytes & (bs - 1u)) != 0u) return false;
+    const uint32_t cnt32 = total_bytes / bs;
     if (cnt32 == 0u || cnt32 > 0xFFFFu) return false;
     const uint16_t cnt = static_cast<uint16_t>(cnt32);
     if (!in_range(d, sector, cnt)) return false;
 
-    const ScsiCmd c = make_rw(is_write, sector, cnt, nullptr);
+    const ScsiCmd c = make_rw(is_write, sector, cnt, nullptr, bs);
     return scsi_exec_sg_retry(d->hba, ring, d->target, d->lun, c.cdb, c.cdb_len, c.dir, segs, seg_count);
 }
 
@@ -306,7 +273,7 @@ BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
         uint32_t block = 0;
         if (!wait_ready(hba, ring, t) || !read_capacity(hba, ring, t, &native_blocks, &block)) continue;
         if (block == 0u) block = is_cdrom ? 2048u : 512u;
-        if (block != 512u && block != 2048u) {
+        if (block != 512u && block != 2048u && block != 4096u) {
             usr::KlogLine(ring).s(hba->name).s(": device with sectors of ").u(block).s(" bytes is not supported");
             continue;
         }
@@ -320,18 +287,18 @@ BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
         d->target              = t;
         d->block_size          = block;
         d->read_only           = is_cdrom;
-        d->sectors             = native_blocks * (block / 512u);
+        d->sectors             = native_blocks;
         d->base.name           = hba->name;
+        d->base.sector_size    = block;
         d->base.max_dma_bytes  = hba->max_dma_bytes;
-        d->base.max_copy_bytes = block == 2048u
-                                     ? (hba->max_cmd_bytes >= 2048u ? (hba->max_cmd_bytes & ~2047u) : 2048u)
-                                     : hba->max_cmd_bytes * (hba->exec_queue ? hba->queue_depth : 1u);
+        const uint32_t cmd_max = hba->max_cmd_bytes >= block ? (hba->max_cmd_bytes & ~(block - 1u)) : block;
+        d->base.max_copy_bytes = cmd_max * (hba->exec_queue ? hba->queue_depth : 1u);
         d->base.read_sector    = scsi_read_sector;
         d->base.write_sector   = is_cdrom ? nullptr : scsi_write_sector;
         d->base.dma32          = hba->dma32;
         d->base.sync           = is_cdrom ? nullptr : scsi_sync;
         if (hba->release) d->base.release = scsi_release;
-        if (hba->exec_cdb_sg != nullptr && block == 512u && !is_cdrom) {
+        if (hba->exec_cdb_sg != nullptr) {
             d->base.io_direct_sg    = scsi_io_direct_sg;
             d->base.io_direct_batch = scsi_io_direct_batch;
         }
