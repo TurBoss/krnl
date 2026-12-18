@@ -198,6 +198,7 @@ constexpr uint16_t kPhyMarvExtAdr      = 22;
 constexpr uint32_t kPciDevReg3         = 0x80u;
 constexpr uint32_t kPciDevReg4         = 0x84u;
 constexpr uint32_t kPciDevReg5         = 0x88u;
+constexpr uint32_t kPciCfgReg1         = 0x90u;
 
 // List Element (LE) opcodes & control flags
 constexpr uint8_t  kLeCtrlEop          = 0x80u;
@@ -602,26 +603,8 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     usr::pci_dma_on(ring, bdf);
 
-    // Release SW reset & Master reset, disable core clock division, ungate clocks, power on VCC, wake PHY
+    // Release SW reset so chip ID/rev registers are readable
     w8(mmio, kRegB0Ctst, kCsRstClr);
-    w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOn);
-    w8(mmio, kRegB0PowerCtrl, kPcVauxEna | kPcVauxOff | kPcVccEna | kPcVccOn);
-    w32(mmio, kRegB2Y2ClkCtrl, kY2ClkDivDis);
-    w8(mmio, kRegB2Y2ClkGate, 0);
-    // Clear PCI_Y2_PHY1_POWD (bit 26 = 0) and SET PCI_Y2_PHY1_COMA (bit 28 = 1, active-low wake!)
-    pci_cfg_write_masked(ring, bdf, static_cast<uint32_t>(kPciDevReg1), kPciY2Phy1Powd | kPciY2Phy1Coma, kPciY2Phy1Coma);
-    pci_cfg_write_masked(ring, bdf, kPciDevReg3, 0xFFFFFFFFu, 0u);
-    pci_cfg_write_masked(ring, bdf, kPciDevReg4, ~0x0000F100u, 0u);     // preserve P_ASPM_CONTROL_MSK
-    pci_cfg_write_masked(ring, bdf, kPciDevReg5, ~(3u << 27), 0u);      // preserve P_CTL_TIM_VMAIN_AV_MSK
-    w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOff);
-    w8(mmio, kRegB0Ctst, kCsMrstClr);
-    usr::sleep_ms(ring, 5);
-
-    // Disable ASF & mask all interrupts
-    w8(mmio, kRegB28Y2AsfCtrl, 0);
-    w32(mmio, kRegB0Imsk, 0);
-    w32(mmio, kRegB0HweImsk, 0);
-
     d->chip_id  = r8(mmio, kRegB2ChipId);
     d->chip_rev = static_cast<uint8_t>((r8(mmio, kRegB2MacCfg) >> 4) & 0x0Fu);
     d->is_fe    = (d->chip_id == kChipYukonFe || d->chip_id == kChipYukonFeP);
@@ -630,6 +613,28 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         usr::KlogLine(ring).s("sky2: unsupported chip_id=0x").x(d->chip_id, 2);
         return nullptr;
     }
+
+    // Power on VCC, disable core clock division, ungate clocks, wake PHY out of POWD & COMA
+    w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOn);
+    w8(mmio, kRegB0PowerCtrl, kPcVauxEna | kPcVauxOff | kPcVccEna | kPcVccOn);
+    w32(mmio, kRegB2Y2ClkCtrl, kY2ClkDivDis);
+    w8(mmio, kRegB2Y2ClkGate, 0);
+    // Clear PCI_Y2_PHY1_POWD (bit 26 = 0) and PCI_Y2_PHY1_COMA (bit 28 = 0).
+    // Only Yukon-XL rev > A1 has inverted COMA polarity (requires bit 28 = 1 to wake).
+    const uint32_t coma_wake = (d->chip_id == kChipYukonXl && d->chip_rev > 1u) ? kPciY2Phy1Coma : 0u;
+    pci_cfg_write_masked(ring, bdf, static_cast<uint32_t>(kPciDevReg1), kPciY2Phy1Powd | kPciY2Phy1Coma, coma_wake);
+    pci_cfg_write_masked(ring, bdf, kPciDevReg3, 0xFFFFFFFFu, 0u);
+    pci_cfg_write_masked(ring, bdf, kPciDevReg4, ~0x0000F100u, 0u);     // preserve P_ASPM_CONTROL_MSK
+    pci_cfg_write_masked(ring, bdf, kPciDevReg5, ~(3u << 27), 0u);      // preserve P_CTL_TIM_VMAIN_AV_MSK
+    pci_cfg_write_masked(ring, bdf, kPciCfgReg1, 0xFFFFFFFFu, 0u);
+    w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOff);
+    w8(mmio, kRegB0Ctst, kCsMrstClr);
+    usr::sleep_ms(ring, 5);
+
+    // Disable ASF & mask all interrupts
+    w8(mmio, kRegB28Y2AsfCtrl, 0);
+    w32(mmio, kRegB0Imsk, 0);
+    w32(mmio, kRegB0HweImsk, 0);
 
     // Read factory MAC address from B2_MAC_1
     for (int i = 0; i < 6; ++i) d->base.mac[i] = r8(mmio, kRegB2Mac1 + static_cast<uintptr_t>(i));
