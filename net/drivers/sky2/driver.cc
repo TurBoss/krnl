@@ -61,13 +61,15 @@ constexpr uintptr_t kRegStatCtrl       = 0x0E80; // Status BMU Control
 constexpr uintptr_t kRegStatLastIdx    = 0x0E84; // Status BMU Last Index (16-bit)
 constexpr uintptr_t kRegStatAddrLo     = 0x0E88; // Status List Addr Low
 constexpr uintptr_t kRegStatAddrHi     = 0x0E8C; // Status List Addr High
-constexpr uintptr_t kRegStatTxIdxTh    = 0x0E98; // TX Index Threshold (16-bit)
-constexpr uintptr_t kRegStatLevTimerIni = 0x0EA0;
-constexpr uintptr_t kRegStatTxTimerIni  = 0x0EA4;
-constexpr uintptr_t kRegStatIsrTimerIni = 0x0EA8;
-constexpr uintptr_t kRegStatLevTimerCtl = 0x0EAE;
-constexpr uintptr_t kRegStatTxTimerCtl  = 0x0EAF;
-constexpr uintptr_t kRegStatIsrTimerCtl = 0x0EB0;
+constexpr uintptr_t kRegStatTxIdxTh     = 0x0E98; // TX Index Threshold (16-bit)
+constexpr uintptr_t kRegStatFifoWm      = 0x0EA0; // Status FIFO Watermark (8-bit)
+constexpr uintptr_t kRegStatFifoIsrWm   = 0x0EA4; // Status FIFO ISR Watermark (8-bit)
+constexpr uintptr_t kRegStatLevTimerIni = 0x0EB0; // Level Timer Init (32-bit)
+constexpr uintptr_t kRegStatLevTimerCtl = 0x0EB8; // Level Timer Control (8-bit)
+constexpr uintptr_t kRegStatTxTimerIni  = 0x0EC0; // TX Timer Init (32-bit)
+constexpr uintptr_t kRegStatTxTimerCtl  = 0x0EC8; // TX Timer Control (8-bit)
+constexpr uintptr_t kRegStatIsrTimerIni = 0x0ED0; // ISR Timer Init (32-bit)
+constexpr uintptr_t kRegStatIsrTimerCtl = 0x0ED8; // ISR Timer Control (8-bit)
 
 // GMAC / GPHY Control (Port 0)
 constexpr uintptr_t kRegGmacCtrl       = 0x0F00;
@@ -82,8 +84,8 @@ constexpr uintptr_t kGmGpStat          = 0x0000;
 constexpr uintptr_t kGmGpCtrl          = 0x0004;
 constexpr uintptr_t kGmTxCtrl          = 0x0008;
 constexpr uintptr_t kGmRxCtrl          = 0x000C;
-constexpr uintptr_t kGmTxParam         = 0x0010;
-constexpr uintptr_t kGmSerialMode      = 0x0014;
+constexpr uintptr_t kGmTxParam         = 0x0014;
+constexpr uintptr_t kGmSerialMode      = 0x0018;
 constexpr uintptr_t kGmSrcAddr1L       = 0x001C;
 constexpr uintptr_t kGmSrcAddr1M       = 0x0020;
 constexpr uintptr_t kGmSrcAddr1H       = 0x0024;
@@ -94,9 +96,9 @@ constexpr uintptr_t kGmMcAddrH1        = 0x0034;
 constexpr uintptr_t kGmMcAddrH2        = 0x0038;
 constexpr uintptr_t kGmMcAddrH3        = 0x003C;
 constexpr uintptr_t kGmMcAddrH4        = 0x0040;
-constexpr uintptr_t kGmTxIrqMsk        = 0x0058;
-constexpr uintptr_t kGmRxIrqMsk        = 0x005C;
-constexpr uintptr_t kGmTrIrqMsk        = 0x0060;
+constexpr uintptr_t kGmTxIrqMsk        = 0x0050;
+constexpr uintptr_t kGmRxIrqMsk        = 0x0054;
+constexpr uintptr_t kGmTrIrqMsk        = 0x0058;
 constexpr uintptr_t kGmSmiCtrl         = 0x0080;
 constexpr uintptr_t kGmSmiData         = 0x0084;
 
@@ -157,6 +159,8 @@ constexpr uint32_t kGmfRstSet          = 1u << 0;
 constexpr uint32_t kGmfRstClr          = 1u << 1;
 constexpr uint32_t kGmfOperOn          = 1u << 3;
 constexpr uint32_t kGmfRxFFlOn         = 1u << 7;
+constexpr uint32_t kRxTruncOff         = 1u << 26; // RX_GMF_CTRL_T: Truncation Off
+constexpr uint32_t kTxStfwEna          = 1u << 30; // TX_GMF_CTRL_T: Store-and-Forward On
 // GMR_FS_ANY_ERR: flush bad/CRC/runt/jabber frames only (must NOT set bit 8 RX_OK / bit 9 BC / bit 10 MC!)
 constexpr uint32_t kGmfRxFMask         = 0x000008DFu;
 
@@ -589,14 +593,11 @@ void sky2_init_mac(Sky2Dev* d) {
     w32(b, kRegRxGmfCtrlT, kGmfRstClr);
     w32(b, kRegRxGmfFlMsk, kGmfRxFMask);
     w16(b, kRegRxGmfFlThr, 0x000Au);
-    w32(b, kRegRxGmfCtrlT, kGmfOperOn | kGmfRxFFlOn);
+    w32(b, kRegRxGmfCtrlT, kGmfOperOn | kGmfRxFFlOn | kRxTruncOff);
 
     w32(b, kRegTxGmfCtrlT, kGmfRstSet);
     w32(b, kRegTxGmfCtrlT, kGmfRstClr);
-    w32(b, kRegTxGmfCtrlT, kGmfOperOn);
-
-    // Enable GMAC RX & TX with hardware auto-speed/duplex/flow-control tracking from GPHY
-    gm_w16(b, kGmGpCtrl, kGmGpcrRxEna | kGmGpcrTxEna);
+    w32(b, kRegTxGmfCtrlT, kGmfOperOn | kTxStfwEna);
 }
 
 } // namespace
@@ -647,12 +648,14 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     usr::sleep_ms(ring, 5);
 
     // Ensure PCIe Enable No Snoop (DEVCTL bit 11) is clear after SW reset so RX DMA is cache-coherent
+    uint16_t devctl_val = 0xFFFFu;
     uint8_t cp = static_cast<uint8_t>(pci_cfg_read32(ring, bdf, 0x34u) & 0xFCu);
     for (uint32_t step = 0; step < 32u && cp >= 0x40u; ++step) {
         const uint32_t cap = pci_cfg_read32(ring, bdf, cp);
         if (cap == 0xFFFFFFFFu) break;
         if ((cap & 0xFFu) == 0x10u) {
             pci_cfg_write_masked(ring, bdf, static_cast<uint32_t>(cp + 8u), 1u << 11, 0u);
+            devctl_val = static_cast<uint16_t>(pci_cfg_read32(ring, bdf, static_cast<uint32_t>(cp + 8u)) & 0xFFFFu);
             break;
         }
         const uint8_t next = static_cast<uint8_t>((cap >> 8) & 0xFCu);
@@ -682,6 +685,12 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d->rx_bufs = reinterpret_cast<uint8_t*>(rx_buf_va);
     d->tx_bufs = reinterpret_cast<uint8_t*>(tx_buf_va);
 
+    // Match Linux sky2_up() order: bring up GPHY & GMAC (and reset GMAC FIFOs) BEFORE
+    // starting Status BMU, RX/TX BMUs, and Prefetch Units so FIFO resets cannot emit
+    // spurious status entries or desync rx_cons.
+    sky2_init_phy(d, ring);
+    sky2_init_mac(d);
+
     // Initialize Status BMU
     w32(mmio, kRegStatCtrl, kScStatRstSet);
     w32(mmio, kRegStatCtrl, kScStatRstClr);
@@ -689,6 +698,8 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w32(mmio, kRegStatAddrLo, static_cast<uint32_t>(d->st_ring_pa & 0xFFFFFFFFu));
     w16(mmio, kRegStatLastIdx, kStatRing - 1u);
     w16(mmio, kRegStatTxIdxTh, 1u); // report TX completions promptly
+    w8(mmio, kRegStatFifoWm, 16u);
+    w8(mmio, kRegStatFifoIsrWm, 16u);
     w32(mmio, kRegStatLevTimerIni, 100u);
     w32(mmio, kRegStatTxTimerIni, 200u);
     w32(mmio, kRegStatIsrTimerIni, 50u);
@@ -736,9 +747,8 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     nic_mb();
     w16(mmio, pref_addr(kQueueR1, kPrefPutIdx), d->rx_prod);
 
-    // Bring up GPHY & GMAC
-    sky2_init_phy(d, ring);
-    sky2_init_mac(d);
+    // Enable GMAC RX & TX only after rings, BMUs, and prefetch units are ready
+    gm_w16(mmio, kGmGpCtrl, kGmGpcrRxEna | kGmGpcrTxEna);
 
     // Enable Status BMU + Port 0 MAC/PHY interrupts
     w32(mmio, kRegB0Imsk, kY2IsBaseMask);
@@ -762,9 +772,8 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     usr::KlogLine(ring).s("sky2: chip=0x").x(d->chip_id, 2).s(" r").u(d->chip_rev)
                        .s(" ct=").x(r16(mmio, kRegB0Ctst), 4)
                        .s(" d1=").x(pci_cfg_read32(ring, bdf, static_cast<uint32_t>(kPciDevReg1)), 8)
-                       .s(" c0=").x(r32(mmio, 0x1C00u), 8)
+                       .s(" dc=").x(devctl_val, 4)
                        .s(" gp=").x(r8(mmio, kRegGphyCtrl), 2).s("/").x(r8(mmio, kRegGmacCtrl), 2)
-                       .s(" ck=").x(r8(mmio, kRegB2Y2ClkGate), 2).s("/").x(r8(mmio, kRegB0PowerCtrl), 2)
                        .s(" phy=").u(phy_ok ? 1u : 0u).s(":").x(phy_id, 4).s("/").x(bmsr, 4)
                        .s(" gs=").x(gm_r16(mmio, kGmGpStat), 4)
                        .s(" lnk=").u(sky2_link_up(&d->base) ? 1u : 0u);
