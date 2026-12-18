@@ -360,14 +360,15 @@ void general(Isa isa) {
     assert(r(0x28238) == 0xf07 && r(0x2823c) == 0xf0f && r(0x28418) == 0x3f000000);
     assert(r(0x28808) == ((0x66u << 16) | (1u << 4) | 1u));
     assert((r(0xb028) & 63) == 5 && r(0x286cc) == 0x302 && r(0x286d0) == 0x302);
-    assert(r(0x28714) == 0x904 && r(0x28710) == 1 && r(0x2880c) == (0x41u | (1u << 4) | (1u << 11) | (1u << 15)));
+    const uint32_t db15 = isa == Isa::kGfx11 ? 0u : 1u << 15;
+    assert(r(0x28714) == 0x904 && r(0x28710) == 1 && r(0x2880c) == (0x41u | (1u << 4) | (1u << 11) | db15));
     assert(r(0x286c4) == 2 && r(0x28644) == 0 && r(0x28648) == 0x120 && r(0x286d8) == 0x8002);
     assert(r(0x2840c) == 0xffff);
     if (isa == Isa::kGfx11) assert(r(0xb244) == (0x1112u | (32u << 16) | (3u << 30)));
     // EARLY_Z_THEN_LATE_Z without kill or Z export too, as radv (LATE_Z only for memory writes).
     s.db_shader = 0;
     decode(s, reg);
-    assert(r(0x2880c) == ((1u << 4) | (1u << 11) | (1u << 15)));
+    assert(r(0x2880c) == ((1u << 4) | (1u << 11) | db15));
     s.db_shader = 0x41;
 
     uint32_t words[kDrawMaxDw]{};

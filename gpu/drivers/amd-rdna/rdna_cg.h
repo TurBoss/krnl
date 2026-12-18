@@ -38,13 +38,16 @@ namespace isa { struct Encoder; }
 // Pixel shader stage interface of the graphics backend. The shared compiler
 // lowers arithmetic, constants, flow control, discard and derivatives.
 struct FragmentIo {
-    // VGPRs per texture op: three gathered vec4 operands, then free address space.
+    // VGPRs per texture/interp op: three gathered vec4 operands, then free scratch/address space.
     static constexpr uint32_t kTexRegs = 12 + 16;
+    static constexpr uint32_t kBaryRegs = 8; // saved persp/linear center/centroid pairs for kInterp*
     // Write input i to VGPRs [first + 4i, first + 4i + 4) from the hardware inputs.
-    virtual bool inputs(isa::Encoder& enc, const gpu::shader::Module& ir, uint32_t first) = 0;
+    // When bary is non-zero, save barycentric pairs in [bary, bary + kBaryRegs).
+    virtual bool inputs(isa::Encoder& enc, const gpu::shader::Module& ir, uint32_t first, uint32_t bary) = 0;
     // Operand k of i is in [ops + 4k, ops + 4k + 4), followed by free VGPRs.
     // The result vec4 goes to [dst, dst + 4).
     virtual bool texture(isa::Encoder& enc, const gpu::shader::Inst& i, uint32_t ops, uint32_t dst) = 0;
+    virtual bool interp(isa::Encoder& enc, const gpu::shader::Inst& i, uint32_t ops, uint32_t dst) = 0;
     // EXEC is the pixel valid mask. Output o is in [first + 4o, first + 4o + 4).
     virtual bool exports(isa::Encoder& enc, const gpu::shader::Module& ir, uint32_t first) = 0;
 };

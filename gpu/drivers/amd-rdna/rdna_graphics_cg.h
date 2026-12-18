@@ -40,6 +40,8 @@ constexpr uint32_t kMaxParams = 32;
 struct PixelKey {
     bool flat_colors = false; // kPipeRsFlatShade
     bool alpha_to_one = false; // kPipeMsAlphaToOne
+    bool flip_y = false; // lower-left kSamplePos Y
+    uint8_t samples = 1; // 1, 2, 4, 8
     uint8_t targets = 1; // bound colour targets for Module::color0_all
     bool operator==(const PixelKey&) const = default;
 };
@@ -51,6 +53,7 @@ struct PixelShader {
     uint32_t z_format = 0; // SPI_SHADER_Z_FORMAT
     uint32_t db_control = 0; // DB_SHADER_CONTROL shader bits
     uint8_t mrt_mask = 0; // exported colour targets
+    bool per_sample = false; // requires PS_ITER_SAMPLE
     // Interpolated parameter p reads FS input params[p], flat when flat[p].
     gpu::Vec<uint8_t> params, flat;
 };

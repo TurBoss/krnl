@@ -93,19 +93,72 @@ bool image_dims(S::TexTarget t, ImageDims& out) {
 struct PixelIo final : FragmentIo {
     const PixelKey& key;
     PixelShader& out;
+    const S::Module* mod = nullptr;
+    int8_t in_param[64]{};
+    uint32_t bary_base = 0;
     const char* why = nullptr;
-    PixelIo(const PixelKey& k, PixelShader& o) : key(k), out(o) {}
+    PixelIo(const PixelKey& k, PixelShader& o) : key(k), out(o) {
+        for (int8_t& p : in_param) p = -1;
+    }
 
-    bool inputs(isa::Encoder& enc, const S::Module& ir, uint32_t first) override {
-        bool linear = false, pos = false, face = false;
+    static constexpr float kPos1[][2] = {{0.5f, 0.5f}};
+    static constexpr float kPos2[][2] = {{0.75f, 0.75f}, {0.25f, 0.25f}};
+    static constexpr float kPos4[][2] = {{0.375f, 0.125f}, {0.875f, 0.375f}, {0.125f, 0.625f}, {0.625f, 0.875f}};
+    static constexpr float kPos8[][2] = {{0.5625f, 0.3125f}, {0.4375f, 0.6875f}, {0.8125f, 0.5625f}, {0.3125f, 0.1875f},
+                                         {0.1875f, 0.8125f}, {0.0625f, 0.4375f}, {0.6875f, 0.9375f}, {0.9375f, 0.0625f}};
+
+    bool inputs(isa::Encoder& enc, const S::Module& ir, uint32_t first, uint32_t bary) override {
+        mod = &ir;
+        bary_base = bary;
+        bool ps = false, pc = false, ls = false, lc = false, lcen = false;
+        bool pos = false, face = false, anc = false, cov = false;
         for (const auto& in : ir.inputs) {
-            linear |= in.interp == S::Interp::kNoPerspective;
-            pos |= in.sem == S::Sem::kFragCoord;
-            face |= in.sem == S::Sem::kFrontFace;
+            const bool np = in.interp == S::Interp::kNoPerspective;
+            if (in.sem == S::Sem::kFragCoord) pos = true;
+            else if (in.sem == S::Sem::kFrontFace) face = true;
+            else if (in.sem == S::Sem::kSampleId || in.sem == S::Sem::kSamplePos) anc = true, out.per_sample = true;
+            else if (in.sem == S::Sem::kSampleMask) cov = true;
+            else if (in.interp != S::Interp::kFlat) {
+                if (in.sample) (np ? ls : ps) = true, out.per_sample = true;
+                else if (in.centroid) (np ? lcen : pc) = true;
+                else if (np) lc = true;
+            }
         }
-        // PERSP_CENTER, LINEAR_CENTER, POS_{X,Y,Z,W}_FLOAT, FRONT_FACE in VGPR order.
-        out.input_ena = 2u | (linear ? 1u << 5 : 0) | (pos ? 0xfu << 8 : 0) | (face ? 1u << 12 : 0);
-        const uint32_t lin = 2, xyzw = linear ? 4 : 2, facing = xyzw + (pos ? 4 : 0);
+        for (const auto& ins : ir.code) {
+            if (ins.op != S::Op::kInterpC && ins.op != S::Op::kInterpS && ins.op != S::Op::kInterpO) continue;
+            if (ins.src[0].file != S::File::kInput || ins.src[0].index >= ir.inputs.size()) continue;
+            const auto& in = ir.inputs[ins.src[0].index];
+            if (in.interp == S::Interp::kFlat) continue;
+            const bool np = in.interp == S::Interp::kNoPerspective;
+            if (ins.op == S::Op::kInterpC) (np ? lcen : pc) = true;
+            else if (np) lc = true;
+        }
+        // VGPR order: PERSP_SAMPLE(0), PERSP_CENTER(1), PERSP_CENTROID(2),
+        // LINEAR_SAMPLE(4), LINEAR_CENTER(5), LINEAR_CENTROID(6),
+        // POS_{X,Y,Z,W}(8..11), FRONT_FACE(12), ANCILLARY(13), SAMPLE_COVERAGE(14).
+        out.input_ena = (ps ? 1u << 0 : 0) | (1u << 1) | (pc ? 1u << 2 : 0) |
+                        (ls ? 1u << 4 : 0) | (lc ? 1u << 5 : 0) | (lcen ? 1u << 6 : 0) |
+                        (pos ? 0xfu << 8 : 0) | (face ? 1u << 12 : 0) |
+                        (anc ? 1u << 13 : 0) | (cov ? 1u << 14 : 0);
+        uint32_t vgpr = 0;
+        const uint32_t r_ps = ps ? (vgpr += 2, vgpr - 2) : 0;
+        const uint32_t r_pc = (vgpr += 2, vgpr - 2);
+        const uint32_t r_pcen = pc ? (vgpr += 2, vgpr - 2) : 0;
+        const uint32_t r_ls = ls ? (vgpr += 2, vgpr - 2) : 0;
+        const uint32_t r_lc = lc ? (vgpr += 2, vgpr - 2) : 0;
+        const uint32_t r_lcen = lcen ? (vgpr += 2, vgpr - 2) : 0;
+        const uint32_t xyzw = pos ? (vgpr += 4, vgpr - 4) : 0;
+        const uint32_t facing = face ? vgpr++ : 0;
+        const uint32_t ancillary = anc ? vgpr++ : 0;
+        const uint32_t coverage = cov ? vgpr++ : 0;
+        const uint32_t scratch = vgpr > kScratch ? vgpr : kScratch;
+        if (bary) {
+            enc.copy(bary, r_pc);
+            enc.copy(bary + 1, r_pc + 1);
+            if (pc) enc.copy(bary + 2, r_pcen), enc.copy(bary + 3, r_pcen + 1);
+            if (lc) enc.copy(bary + 4, r_lc), enc.copy(bary + 5, r_lc + 1);
+            if (lcen) enc.copy(bary + 6, r_lcen), enc.copy(bary + 7, r_lcen + 1);
+        }
         enc.smov(enc.gfx11() ? 125 : 124, kPrimMask); // M0
         for (uint32_t n = 0; n < ir.inputs.size(); ++n) {
             const auto& in = ir.inputs[n];
@@ -124,6 +177,43 @@ struct PixelIo final : FragmentIo {
                 enc.v2(isa::Select, dst, isa::kZero, dst);
                 for (uint32_t c = 1; c < 4; ++c) enc.imm(dst + c, 0);
                 continue;
+            case S::Sem::kSampleId:
+                if (key.samples <= 1) enc.imm(dst, 0);
+                else {
+                    enc.v2_imm(isa::UShr, dst, 8, ancillary);
+                    enc.v2_imm(isa::And, dst, 15, dst);
+                }
+                for (uint32_t c = 1; c < 4; ++c) enc.imm(dst + c, 0);
+                continue;
+            case S::Sem::kSamplePos: {
+                const uint32_t ns = key.samples == 2 || key.samples == 4 || key.samples == 8 ? key.samples : 1u;
+                const float (*p)[2] = ns == 2 ? kPos2 : ns == 4 ? kPos4 : ns == 8 ? kPos8 : kPos1;
+                auto fbits = [](float v) { return __builtin_bit_cast(uint32_t, v); };
+                enc.imm(dst, fbits(p[0][0]));
+                enc.imm(dst + 1, fbits(key.flip_y ? 1.0f - p[0][1] : p[0][1]));
+                if (ns > 1) {
+                    enc.v2_imm(isa::UShr, scratch, 8, ancillary);
+                    enc.v2_imm(isa::And, scratch, 15, scratch);
+                    for (uint32_t s = 1; s < ns; ++s) {
+                        enc.cmp_imm(isa::IEq, s, scratch);
+                        enc.imm(dst + 2, fbits(p[s][0]));
+                        enc.v2(isa::Select, dst, isa::v(dst), dst + 2);
+                        enc.imm(dst + 2, fbits(key.flip_y ? 1.0f - p[s][1] : p[s][1]));
+                        enc.v2(isa::Select, dst + 1, isa::v(dst + 1), dst + 2);
+                    }
+                }
+                enc.imm(dst + 2, 0);
+                enc.imm(dst + 3, 0);
+                continue;
+            }
+            case S::Sem::kSampleMask:
+                enc.copy(dst, coverage);
+                for (uint32_t c = 1; c < 4; ++c) enc.imm(dst + c, 0);
+                continue;
+            case S::Sem::kLayer:
+            case S::Sem::kViewport:
+                for (uint32_t c = 0; c < 4; ++c) enc.imm(dst + c, 0);
+                continue;
             case S::Sem::kGeneric: case S::Sem::kColor: case S::Sem::kTexCoord: case S::Sem::kFog: break;
             default: return (why = "pixel input semantic"), false;
             }
@@ -131,11 +221,69 @@ struct PixelIo final : FragmentIo {
             const bool flat = in.interp == S::Interp::kFlat || (key.flat_colors && in.sem == S::Sem::kColor);
             if (attr >= kMaxParams || !out.params.push(static_cast<uint8_t>(n)) || !out.flat.push(flat))
                 return (why = "pixel inputs"), false;
-            const bool noperspective = in.interp == S::Interp::kNoPerspective;
+            if (n < 64) in_param[n] = static_cast<int8_t>(attr);
+            const bool np = in.interp == S::Interp::kNoPerspective;
+            const uint32_t ij = in.sample ? (np ? r_ls : r_ps)
+                                : in.centroid ? (np ? r_lcen : r_pcen)
+                                : (np ? r_lc : r_pc);
             for (uint32_t c = 0; c < 4; ++c) {
-                if (in.mask >> c & 1u) enc.interpolate(dst + c, attr, c, flat, noperspective ? lin : 0, kScratch);
+                if (in.mask >> c & 1u) enc.interpolate(dst + c, attr, c, flat, ij, scratch);
                 else enc.imm(dst + c, 0);
             }
+        }
+        return enc.ok;
+    }
+
+    bool interp(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t dst) override {
+        const S::Src& s = i.src[0];
+        if (!mod || !bary_base || s.file != S::File::kInput || s.index >= mod->inputs.size() || s.index >= 64 || s.rel != S::kNoRel)
+            return false;
+        const int8_t attr = in_param[s.index];
+        const bool own = attr < 0 || out.flat[attr] || (i.op == S::Op::kInterpS && key.samples <= 1);
+        if (own) {
+            for (uint32_t c = 0; c < 4; ++c)
+                if (i.dst.mask >> c & 1u) enc.copy(dst + c, ops + c);
+            return enc.ok;
+        }
+        const bool np = mod->inputs[s.index].interp == S::Interp::kNoPerspective;
+        uint32_t ij = bary_base + (np ? 6u : 2u); // centroid
+        if (i.op != S::Op::kInterpC) {
+            const uint32_t ox = ops + 12, oy = ops + 13, bi = ops + 14, gx = ops + 16, gy = ops + 17, tmp = ops + 18;
+            if (i.op == S::Op::kInterpO) {
+                enc.copy(ox, ops + 4);
+                enc.v2(isa::Mul, oy, 4, ops + 5); // s4 = rows.scale
+            } else {
+                const uint32_t ns = key.samples == 2 || key.samples == 4 || key.samples == 8 ? key.samples : 1u;
+                const float (*p)[2] = ns == 2 ? kPos2 : ns == 4 ? kPos4 : ns == 8 ? kPos8 : kPos1;
+                auto fbits = [](float v) { return __builtin_bit_cast(uint32_t, v); };
+                enc.v2_imm(isa::And, tmp, ns - 1u, ops + 4);
+                enc.imm(ox, fbits(p[0][0] - 0.5f));
+                enc.imm(oy, fbits(p[0][1] - 0.5f));
+                for (uint32_t k = 1; k < ns; ++k) {
+                    enc.cmp_imm(isa::IEq, k, tmp);
+                    enc.imm(gx, fbits(p[k][0] - 0.5f));
+                    enc.v2(isa::Select, ox, isa::v(ox), gx);
+                    enc.imm(gx, fbits(p[k][1] - 0.5f));
+                    enc.v2(isa::Select, oy, isa::v(oy), gx);
+                }
+            }
+            for (uint32_t k = 0; k < 2; ++k) {
+                const uint32_t c = bary_base + (np ? 4u : 0u) + k;
+                enc.quad_diff(gx, c, tmp, false);
+                enc.quad_diff(gy, c, tmp, true);
+                enc.v2(isa::Mul, tmp, isa::v(gx), ox);
+                enc.v2(isa::Add, bi + k, isa::v(c), tmp);
+                enc.v2(isa::Mul, tmp, isa::v(gy), oy);
+                enc.v2(isa::Add, bi + k, isa::v(bi + k), tmp);
+            }
+            ij = bi;
+        }
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (!(i.dst.mask >> c & 1u)) continue;
+            const uint32_t ch = S::swz_comp(s.swizzle, c);
+            enc.interpolate(dst + c, static_cast<uint32_t>(attr), ch, false, ij, ops + 18);
+            if (s.abs) enc.v2_imm(isa::And, dst + c, 0x7fffffffu, dst + c);
+            if (s.neg) enc.v2_imm(isa::Xor, dst + c, 0x80000000u, dst + c);
         }
         return enc.ok;
     }
@@ -247,11 +395,12 @@ struct PixelIo final : FragmentIo {
 
     // MRTZ first, colour targets in order, DONE and the valid mask on the last.
     bool exports(isa::Encoder& enc, const S::Module& ir, uint32_t first) override {
-        uint32_t color[8], depth = S::kNoRel;
+        uint32_t color[8], depth = S::kNoRel, smask = S::kNoRel;
         for (auto& c : color) c = S::kNoRel;
         for (uint32_t o = 0; o < ir.outputs.size(); ++o) {
             const auto& io = ir.outputs[o];
             if (io.sem == S::Sem::kDepth) depth = first + 4 * o;
+            else if (io.sem == S::Sem::kSampleMask) smask = first + 4 * o;
             else if (io.sem == S::Sem::kColor && io.index < 8) color[io.index] = first + 4 * o;
             else return (why = "pixel output semantic"), false;
         }
@@ -260,10 +409,15 @@ struct PixelIo final : FragmentIo {
         uint32_t last = 9;
         for (uint32_t t = 0; t < 8; ++t)
             if (color[t] != S::kNoRel) last = t;
-        if (depth != S::kNoRel) {
-            out.z_format = 1; // SPI_SHADER_32_R
-            out.db_control |= 1; // Z_EXPORT_ENABLE
-            export4(enc, 8, depth, 1, last == 9);
+        if (depth != S::kNoRel || smask != S::kNoRel) {
+            const bool hd = depth != S::kNoRel, hm = smask != S::kNoRel;
+            out.z_format = hm ? 9u : 1u; // SPI_SHADER_32_ABGR when mask exported, else 32_R
+            if (hd) out.db_control |= 1u; // Z_EXPORT_ENABLE
+            if (hm) out.db_control |= 1u << 8; // MASK_EXPORT_ENABLE
+            const uint32_t en = (hd ? 1u : 0u) | (hm ? 4u : 0u);
+            const uint32_t flags = last == 9 ? (enc.gfx11() ? 0x800u : 0x1800u) : 0;
+            enc.word(0xf8000000u | en | (8u << 4) | flags);
+            enc.word((hd ? depth : 0u) | (hm ? smask << 16 : 0u));
         }
         for (uint32_t t = 0; t < 8; ++t) {
             if (color[t] == S::kNoRel) continue;
@@ -273,7 +427,7 @@ struct PixelIo final : FragmentIo {
             export4(enc, t, color[t], 15, t == last);
         }
         // Without outputs, end with an empty export: NULL on GFX10, MRT0 on GFX11.
-        if (last == 9 && depth == S::kNoRel) export4(enc, enc.gfx11() ? 0 : 9, 0, 0, true);
+        if (last == 9 && depth == S::kNoRel && smask == S::kNoRel) export4(enc, enc.gfx11() ? 0 : 9, 0, 0, true);
         return enc.ok;
     }
 };

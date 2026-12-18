@@ -314,6 +314,8 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     PixelKey key;
     key.flat_colors = rs & abi::kPipeRsFlatShade;
     key.alpha_to_one = st.ms.alpha_to_one;
+    key.flip_y = P::coord_rows(st.rs.flags, st.rs.coord_row, pl.height).scale < 0.0f;
+    key.samples = pl.samples;
     key.targets = static_cast<uint8_t>(pl.ntargets ? pl.ntargets : 1);
     const char* why = nullptr;
     pl.ps = pixel_variant(d, *prog(st.fs), key, why);
@@ -554,6 +556,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     s.ps_general = true;
     s.ps_vgprs = pso.fs.num_vgprs;
     s.ps_input_ena = pso.input_ena;
+    s.sample_shading = pso.per_sample || st.ms.per_sample(pl.samples);
     s.col_format = pso.col_format;
     s.z_format = pso.z_format;
     s.db_shader = pso.db_control;

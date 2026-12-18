@@ -253,6 +253,16 @@ struct Encoder {
         word(0xcd010000u | dst); word(v(scratch) | v(ij + 1) << 9 | v(dst) << 18);
     }
 
+    // DPP16 quad permutation of src0, fetching inactive lanes.
+    void dpp(uint32_t op_word, uint32_t src, uint32_t perm) {
+        word(op_word | 0xfau);
+        word(src | perm << 8 | 1u << 18 | 0xffu << 24);
+    }
+    void quad_diff(uint32_t dst, uint32_t src, uint32_t tmp, bool y) {
+        dpp(0x7e000000u | tmp << 17 | Mov << 9, src, y ? 0x44 : 0xa0); // lanes 0,1,0,1 or 0,0,2,2
+        dpp(Sub << 25 | dst << 17 | tmp << 9, src, y ? 0xee : 0xf5); // lanes 2,3,2,3 or 1,1,3,3
+    }
+
     // Every memory instruction completes before the next use of its address,
     // descriptor or data. Stores have a separate VSCNT since RDNA 1.
     void wait_lgkm() { word(gfx11() ? 0xbf89fc07u : 0xbf8cc07fu); }

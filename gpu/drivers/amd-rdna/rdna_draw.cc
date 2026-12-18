@@ -174,7 +174,7 @@ struct Stream {
         ctx(0x286d0, d.ps_input_ena); // SPI_PS_INPUT_ADDR
         ctx(0x286d4, 1); // SPI_INTERP_CONTROL_0, permit flat shading
         ctx(0x286d8, (1u << 15) | (d.ps_general ? d.ps_params : 1)); // PS_W32_EN, NUM_INTERP
-        ctx(0x286e0, 0); // SPI_BARYC_CNTL, pixel center
+        ctx(0x286e0, d.samples > 1 && d.msaa_en && d.sample_shading ? 2u << 16 : 0u); // SPI_BARYC_CNTL
         ctx(0x2870c, 4); // SPI_SHADER_POS_FORMAT, POS0 = 4COMP
         ctx(0x28710, d.z_format); // SPI_SHADER_Z_FORMAT
         ctx(0x28714, d.col_format); // SPI_SHADER_COL_FORMAT
@@ -281,7 +281,8 @@ struct Stream {
         ctx(0x28804, eqaa); // DB_EQAA
         ctx(0x28b70, d.alpha_to_cov ? (1u | (3u << 8) | (1u << 10) | (2u << 14) | (1u << 16)) : 0u); // DB_ALPHA_TO_MASK
         // EARLY_Z_THEN_LATE_Z as radv: the DB tests late itself for kill and Z export; LATE_Z is for memory writes.
-        ctx(0x2880c, d.db_shader | (1u << 4) | (d.alpha_to_cov ? 0u : 1u << 11) | (1u << 15)); // alpha mask only when enabled, no dual quad
+        // GFX10 bit 15: DUAL_QUAD_DISABLE; GFX11 bit 15: OVERRIDE_INTRINSIC_RATE_ENABLE (must be 0 for MSAA).
+        ctx(0x2880c, d.db_shader | (1u << 4) | (d.alpha_to_cov ? 0u : 1u << 11) | (gfx11 ? 0u : 1u << 15));
     }
 
     void raster(const DrawState& d) {
@@ -343,7 +344,8 @@ struct Stream {
         ctx(0x28be4, 1u | (2u << 1) | (5u << 3)); // pixel center 0.5, even rounding, 1/256
         ctx(0x28a48, (ms_on ? 1u : 0u) | (1u << 1) | (1u << 5)); // MSAA_ENABLE, viewport scissor, alternate RBs
         // Walk fence, tile and supertile order, multi-SE discard and EOV.
-        ctx(0x28a4c, (1u << 2) | (1u << 3) | (3u << 4) | (3u << 7) | (1u << 17) | (3u << 25) | (7u << 28));
+        ctx(0x28a4c, (1u << 2) | (1u << 3) | (3u << 4) | (3u << 7) |
+                     (ms_on && d.sample_shading ? 1u << 16 : 0u) | (1u << 17) | (3u << 25) | (7u << 28));
         static constexpr uint32_t kMaxDist[4] = {0u, 4u, 6u, 7u};
         ctx(0x28bdc, ms_on ? (1u << 9) : 0u); // PA_SC_LINE_CNTL, EXPAND_LINE_WIDTH
         ctx(0x28be0, ms_on ? (ln | (kMaxDist[ln] << 13) | (ln << 20)) : 0u); // PA_SC_AA_CONFIG

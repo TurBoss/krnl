@@ -15,7 +15,6 @@ using namespace isa;
 // instruction temporaries. Commit the entire write mask after all source reads:
 // r.xy = r.yx and loads indexed by their own destination must work in place.
 constexpr uint32_t D = 3, A = 7, B = 8, C = 9, T = 10, Addr = 11, FirstTemp = 16;
-constexpr uint32_t temp(uint32_t reg, uint32_t lane) { return FirstTemp + reg * 4 + lane; }
 
 // s11 is scratch, s12..15 hold the V#, s16 saves EXEC around single instructions.
 // Each control construct has a reconvergence mask, loops also have an iteration mask.
@@ -38,6 +37,8 @@ struct Compiler : Encoder {
 
     Compiler(Isa isa, const S::Module& m, gpu::Vec<uint32_t>& out) : Encoder{isa, out}, ir(m) {}
 
+    uint32_t first_temp = FirstTemp;
+    uint32_t temp(uint32_t reg, uint32_t lane) const { return first_temp + reg * 4 + lane; }
     uint32_t vs_input(uint32_t i) const { return temp(ir.temps + i, 0); }
     uint32_t vs_output(uint32_t i) const { return vs_input(static_cast<uint32_t>(ir.inputs.size()) + i); }
     uint32_t tex_ops() const { return vs_output(static_cast<uint32_t>(ir.outputs.size())); }
@@ -144,11 +145,11 @@ struct Compiler : Encoder {
 
     // Helper lanes run in whole quads. Discarded lanes leave the live mask and
     // every reconvergence mask, returned lanes only the latter.
-    bool fragment(bool wqm) {
+    bool fragment(bool wqm, uint32_t bary) {
         // GFX11 parameter loads also need whole quads.
         smov(live, kExec);
         if (wqm || gfx11()) word(gfx11() ? 0xbefe1c7eu : 0xbefe097eu); // S_WQM_B32 EXEC
-        if (!io->inputs(*this, ir, vs_input(0))) return false;
+        if (!io->inputs(*this, ir, vs_input(0), bary)) return false;
         if (ir.cbufs.size() == 1) {
             uniform_binding = ir.cbufs[0].binding;
             if (uniform_binding >= gpu::pipe::kMaxCbufs) return false;
@@ -162,15 +163,7 @@ struct Compiler : Encoder {
         return ok;
     }
 
-    // DPP16 quad permutation of src0, fetching inactive lanes.
-    void dpp(uint32_t op_word, uint32_t src, uint32_t perm) {
-        word(op_word | 0xfau);
-        word(src | perm << 8 | 1u << 18 | 0xffu << 24);
-    }
-    void derivative(bool y, uint32_t dst) {
-        dpp(0x7e000000u | T << 17 | Mov << 9, A, y ? 0x44 : 0xa0); // lanes 0,1,0,1 or 0,0,2,2
-        dpp(Sub << 25 | dst << 17 | T << 9, A, y ? 0xee : 0xf5); // lanes 2,3,2,3 or 1,1,3,3
-    }
+    void derivative(bool y, uint32_t dst) { quad_diff(dst, A, T, y); }
 
     void local_index(uint32_t dst) {
         imm(dst, ir.local_size[1]);
@@ -190,7 +183,7 @@ struct Compiler : Encoder {
             v2_imm(And, 0, 1023, 0);
         }
         // Match initially zeroed IR temps and workgroup memory in gpu::sw.
-        for (uint32_t r = FirstTemp; r < temp(ir.temps, 0); ++r) imm(r, 0);
+        for (uint32_t r = first_temp; r < temp(ir.temps, 0); ++r) imm(r, 0);
         if (!ir.shared_bytes) return;
         local_index(A);
         v2(Shl, A, kZero + 2, A);
@@ -561,12 +554,6 @@ struct Compiler : Encoder {
             if (!io) ok = false;
             else derivative(op == Op::kDdy, dst);
             break;
-        // Single-sample shading: centroid and sample positions are the pixel centre.
-        case Op::kInterpC:
-        case Op::kInterpS:
-            if (!io) ok = false;
-            else copy(dst, A);
-            break;
         default: ok = false; break;
         }
     }
@@ -606,6 +593,14 @@ struct Compiler : Encoder {
         if (!io->texture(*this, i, tex_ops(), D)) ok = false;
     }
 
+    void interp(const S::Inst& i, const S::OpInfo& info) {
+        for (uint8_t s = 0; s < info.srcs; ++s) {
+            const bool mods = s == 0 || i.op == Op::kInterpO;
+            for (uint8_t c = 0; c < 4; ++c) src(tex_ops() + 4 * s + c, i.src[s], c, mods);
+        }
+        if (!io->interp(*this, i, tex_ops(), D)) ok = false;
+    }
+
     bool fail(const char* reason) {
         if (!why) why = reason;
         return false;
@@ -623,6 +618,10 @@ struct Compiler : Encoder {
             else if (info.cls == S::OpClass::kTex) {
                 if (!io) return fail(info.name);
                 texture(i, info);
+            }
+            else if (i.op == Op::kInterpC || i.op == Op::kInterpS || i.op == Op::kInterpO) {
+                if (!io) return fail(info.name);
+                interp(i, info);
             }
             else if (info.cls == S::OpClass::kD) return fail(info.name);
             else alu(i, info);
@@ -644,7 +643,7 @@ bool compile_compute(Isa target, const S::Module& ir, ComputeShader& out) {
     // In WGP mode the workgroup spans four SIMD32s, 1024 wave32 VGPRs
     // each on GFX10. All its waves must fit simultaneously for barriers.
     const uint32_t threads = ir.local_size[0] * ir.local_size[1] * ir.local_size[2];
-    const uint32_t regs = wave32_vgpr_alloc(target, temp(ir.temps, 0));
+    const uint32_t regs = wave32_vgpr_alloc(target, FirstTemp + ir.temps * 4);
     if (regs > 256 || regs * ((threads + 127) / 128) > 1024) return false;
     Compiler cg(target, ir, out.code);
     if (!cg.run()) {
@@ -660,20 +659,28 @@ bool compile_fragment(Isa target, const S::Module& ir, FragmentIo& io, uint32_t 
     out = {};
     if (target > Isa::kGfx11 || ir.stage != S::Stage::kFragment || live_sgpr >= 11 || !S::validate(ir) ||
         !ir.sbufs.empty() || !ir.images.empty()) return false;
-    bool tex = false;
+    bool tex = false, has_interp = false, has_ms_in = false;
+    for (const auto& in : ir.inputs)
+        has_ms_in |= in.sem == S::Sem::kSampleId || in.sem == S::Sem::kSamplePos || in.sem == S::Sem::kSampleMask ||
+                     in.sample || in.centroid;
     for (const auto& i : ir.code) {
         tex |= S::op_info(i.op).cls == S::OpClass::kTex;
+        has_interp |= i.op == Op::kInterpC || i.op == Op::kInterpS || i.op == Op::kInterpO;
         out.kills |= i.op == Op::kKill;
         out.derivatives |= i.op == Op::kDdx || i.op == Op::kDdy || i.op == Op::kTex || i.op == Op::kTxb ||
-                           i.op == Op::kTxp || i.op == Op::kLodq;
+                           i.op == Op::kTxp || i.op == Op::kLodq || i.op == Op::kInterpS || i.op == Op::kInterpO;
     }
-    const uint32_t end = temp(ir.temps + ir.inputs.size() + ir.outputs.size(), 0) + (tex ? FragmentIo::kTexRegs : 0);
+    const uint32_t fbase = (has_ms_in || has_interp) ? 20u : FirstTemp;
+    const uint32_t ops_base = fbase + (ir.temps + ir.inputs.size() + ir.outputs.size()) * 4;
+    const uint32_t bary = has_interp ? ops_base + FragmentIo::kTexRegs : 0;
+    const uint32_t end = ops_base + (tex || has_interp ? FragmentIo::kTexRegs : 0) + (has_interp ? FragmentIo::kBaryRegs : 0);
     const uint32_t regs = wave32_vgpr_alloc(target, end);
     if (regs > 256) return (out.why = "pixel registers"), false;
     Compiler cg(target, ir, out.code);
+    cg.first_temp = fbase;
     cg.io = &io;
     cg.live = live_sgpr;
-    if (!cg.fragment(out.derivatives)) {
+    if (!cg.fragment(out.derivatives, bary)) {
         out = {};
         out.why = cg.why ? cg.why : "pixel interface";
         return false;
@@ -693,7 +700,7 @@ bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_in
     out.why = !ir.sbufs.empty() || !ir.images.empty() ? "vertex storage access" : !ir.samplers.empty() ? "vertex textures"
             : st.rs.clip_mask ? "clip planes" : nullptr;
     if (out.why) return false;
-    const uint32_t regs = wave32_vgpr_alloc(target, temp(ir.temps + ir.inputs.size() + ir.outputs.size(), 0));
+    const uint32_t regs = wave32_vgpr_alloc(target, FirstTemp + (ir.temps + ir.inputs.size() + ir.outputs.size()) * 4);
     if (regs > 256) return (out.why = "vertex registers"), false;
     uint32_t pos = S::kNoRel;
     uint8_t params[32];
