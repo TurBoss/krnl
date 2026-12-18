@@ -154,8 +154,8 @@ constexpr uint32_t kGmfRstSet          = 1u << 0;
 constexpr uint32_t kGmfRstClr          = 1u << 1;
 constexpr uint32_t kGmfOperOn          = 1u << 3;
 constexpr uint32_t kGmfRxFFlOn         = 1u << 7;
-constexpr uint32_t kGmfTxFStfw         = 1u << 14;
-constexpr uint32_t kGmfRxFMask         = 0x00007FEFu; // flush bad/CRC/runts
+// GMR_FS_ANY_ERR: flush bad/CRC/runt/jabber frames only (must NOT set bit 8 RX_OK / bit 9 BC / bit 10 MC!)
+constexpr uint32_t kGmfRxFMask         = 0x000008DFu;
 
 constexpr uint32_t kScStatRstSet       = 1u << 0;
 constexpr uint32_t kScStatRstClr       = 1u << 1;
@@ -585,7 +585,7 @@ void sky2_init_mac(Sky2Dev* d) {
 
     w32(b, kRegTxGmfCtrlT, kGmfRstSet);
     w32(b, kRegTxGmfCtrlT, kGmfRstClr);
-    w32(b, kRegTxGmfCtrlT, kGmfOperOn | kGmfTxFStfw);
+    w32(b, kRegTxGmfCtrlT, kGmfOperOn);
 
     // Enable GMAC RX & TX with hardware auto-speed/duplex/flow-control tracking from GPHY
     gm_w16(b, kGmGpCtrl, kGmGpcrRxEna | kGmGpcrTxEna);
