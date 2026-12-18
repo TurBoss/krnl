@@ -9,6 +9,9 @@
 .global hal_enter_user_mode_asm
 .global hal_resume_user_frame_asm
 .global hal_syscall_entry
+.global hal_sysenter_entry
+.global hal_amd_syscall_entry
+.global hal_amd_kstack
 .global hal_ipi_entry
 .global hal_lapic_timer_entry
 .global hal_spurious_entry
@@ -106,6 +109,113 @@ hal_syscall_entry:
     pushl $0              /* dummy error code */
     pushl $0x80           /* vector 0x80 = syscall */
     jmp hal_trap_common
+
+/*
+ * Intel/AMD 32-bit SYSENTER entry (vDSO at 0xFF000000):
+ *   eax = num, ebx = arg0, ecx = arg1, edx = user_eip (0xFF00000A), ebp = user_esp
+ */
+hal_sysenter_entry:
+    pushl $0x23           /* user_ss */
+    pushl %ebp            /* user_esp */
+    pushfl                /* eflags */
+    orl $0x200, (%esp)    /* user IF=1 */
+    pushl $0x1B           /* user_cs */
+    pushl %edx            /* user_eip */
+    pushl $0              /* error_code */
+    pushl $0x80           /* vector 0x80 = syscall */
+    cld
+    pusha
+    push %ds
+    push %es
+    push %fs
+    push %gs
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    push %esp
+    call hal_trap_handler
+    add $4, %esp
+    /* Fast SYSEXIT only if returning to vDSO sysenter caller with CS=0x1B, TF=0, IOPL=0 */
+    cmpl $0x1B, 60(%esp)
+    jne .Lfast_iret
+    testl $0x3100, 64(%esp)
+    jnz .Lfast_iret
+    cmpl $0xFF00000A, 56(%esp)
+    jne .Lfast_iret
+    pop %gs
+    pop %fs
+    pop %es
+    pop %ds
+    popa
+    mov 8(%esp), %edx     /* user_eip */
+    mov 20(%esp), %ecx    /* user_esp */
+    sti
+    sysexit
+
+/*
+ * AMD K6-2/K6-III/K7 32-bit SYSCALL entry (vDSO at 0xFF000000):
+ *   eax = num, ebx = arg0, edx = arg1, ecx = user_eip (0xFF000004), esp = user_esp
+ */
+hal_amd_syscall_entry:
+    xchg %esp, %ss:hal_amd_kstack
+    pushl $0x23           /* user_ss */
+    pushl %ss:hal_amd_kstack /* user_esp */
+    pushfl
+    orl $0x200, (%esp)    /* user IF=1 */
+    pushl $0x1B           /* user_cs */
+    pushl %ecx            /* user_eip */
+    pushl $0              /* error_code */
+    pushl $0x80           /* vector 0x80 = syscall */
+    mov %esp, %ecx
+    add $28, %ecx
+    mov %ecx, %ss:hal_amd_kstack
+    mov %edx, %ecx        /* restore arg1 into ecx for TrapFrame */
+    cld
+    pusha
+    push %ds
+    push %es
+    push %fs
+    push %gs
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    push %esp
+    call hal_trap_handler
+    add $4, %esp
+    /* Fast SYSRET only if returning to vDSO syscall caller with CS=0x1B, TF=0, IOPL=0 */
+    cmpl $0x1B, 60(%esp)
+    jne .Lfast_iret
+    testl $0x3100, 64(%esp)
+    jnz .Lfast_iret
+    cmpl $0xFF000004, 56(%esp)
+    jne .Lfast_iret
+    pop %gs
+    pop %fs
+    pop %es
+    pop %ds
+    popa
+    mov 8(%esp), %ecx     /* user_eip */
+    mov 20(%esp), %esp    /* user_esp (IF=0, sysret sets IF=1 atomically) */
+    sysret
+
+.Lfast_iret:
+    pop %gs
+    pop %fs
+    pop %es
+    pop %ds
+    popa
+    add $8, %esp
+    iret
+
+.section .data
+.balign 4
+hal_amd_kstack:
+    .long 0
+.section .text, "ax"
 
 hal_ipi_entry:
     pushl $0

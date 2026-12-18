@@ -64,13 +64,14 @@ inline intptr_t sys_ring_enter(IoRing* ring, uintptr_t flags) {
                  : "memory");
     return static_cast<intptr_t>(v0);
 #elif defined(__i386__)
-    uintptr_t ret;
-    asm volatile("int $0x80"
-                 : "=a"(ret)
-                 : "a"(static_cast<uintptr_t>(Syscall::kRingEnter)),
-                   "b"(reinterpret_cast<uintptr_t>(ring)),
-                   "c"(flags)
-                 : "memory");
+    constexpr uintptr_t kX86VdsoAddr = 0xFF000000u;
+    uintptr_t ret = static_cast<uintptr_t>(Syscall::kRingEnter);
+    uintptr_t arg1 = flags;
+    uintptr_t vdso = kX86VdsoAddr;
+    asm volatile("call *%2"
+                 : "+a"(ret), "+c"(arg1), "+d"(vdso)
+                 : "b"(reinterpret_cast<uintptr_t>(ring))
+                 : "cc", "memory");
     return static_cast<intptr_t>(ret);
 #else
 #error "Unsupported architecture for sys_ring_enter"

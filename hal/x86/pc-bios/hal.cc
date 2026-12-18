@@ -27,6 +27,9 @@ void hal_gdt_flush(uint32_t gdt_ptr_addr);
 [[noreturn]] void hal_enter_user_mode_asm(uint32_t entry, uint32_t user_sp);
 [[noreturn]] void hal_resume_user_frame_asm(const void* tf, uint32_t kstack_top);
 void hal_syscall_entry();
+void hal_sysenter_entry();
+void hal_amd_syscall_entry();
+extern uint32_t hal_amd_kstack;
 extern const uint8_t hal_vector_entries[];
 void hal_ipi_entry();
 void hal_lapic_timer_entry();
@@ -501,6 +504,11 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
 const hal::KernelCallbacks* g_callbacks = nullptr;
 constexpr size_t kApicPdeIdx = 0xFEC00000u >> 22; // PDE 1019: [0xFEC00000..0xFEFFFFFF] (IOAPIC + LAPIC)
 constexpr size_t kEcamPdeIdx = kEcamWinVa >> 22;
+constexpr size_t kVdsoPdeIdx = 0xFF000000u >> 22; // PDE 1020: [0xFF000000..0xFF000FFF] (1-page read/exec vDSO)
+alignas(4096) uint32_t g_vdso_pt[1024]{};
+alignas(4096) uint8_t  g_vdso_page[4096]{};
+enum class FastSyscall : uint8_t { kInt80 = 0, kSysenter, kAmdSyscall };
+FastSyscall g_fast_syscall = FastSyscall::kInt80;
 bool g_pat_wc = false;
 hal::x86::MtrrState g_mtrr{};
 
@@ -532,6 +540,11 @@ void init_paging_pse() {
         g_kern_pd[i] = (i * 0x00400000u) | kPdePresent | kPdeRw | kPdePs4M | gbit;
     }
     // Map [0xFEC00000, 0xFF000000) uncacheable (PCD) for IOAPIC (0xFEC00000) & LAPIC (0xFEE00000).
+    // Map 1-page read/exec-only vDSO at 0xFF000000 (PD[1020]) shared across all user address spaces.
+    g_vdso_page[0] = 0xCDu; g_vdso_page[1] = 0x80u; g_vdso_page[2] = 0xC3u; // default: int $0x80; ret
+    g_vdso_pt[0] = reinterpret_cast<uint32_t>(&g_vdso_page[0]) | kPdePresent | (1u << 2); // Present | User (RO/X)
+    g_kern_pd[kVdsoPdeIdx] = reinterpret_cast<uint32_t>(&g_vdso_pt[0]) | kPdePresent | (1u << 2);
+
     g_kern_pd[kApicPdeIdx] = 0xFEC00000u | kPdePresent | kPdeRw | kPdePcd | kPdePs4M | gbit;
 
     const uint32_t pd_phys = reinterpret_cast<uint32_t>(&g_kern_pd[0]);
@@ -577,6 +590,7 @@ hal::AspaceId aspace_create() {
     for (size_t i = 0; i < 64; ++i) pd[i] = g_kern_pd[i];
     for (size_t i = 64; i < 1024; ++i) pd[i] = 0;
     pd[kApicPdeIdx] = g_kern_pd[kApicPdeIdx];
+    pd[kVdsoPdeIdx] = g_kern_pd[kVdsoPdeIdx];
     g_aspaces.get(id)->pd = pd;
     return id;
 }
@@ -594,7 +608,7 @@ void aspace_destroy(hal::AspaceId aspace) {
     uint32_t* pd = r->pd;
     if (pd && g_callbacks && g_callbacks->free_pt_page) {
         for (size_t i = 64; i < 1024; ++i) {
-            if (i == kApicPdeIdx || i == kEcamPdeIdx) continue;
+            if (i == kApicPdeIdx || i == kEcamPdeIdx || i == kVdsoPdeIdx) continue;
             if ((pd[i] & 1u) != 0u) {
                 g_callbacks->free_pt_page(static_cast<hal::PhysAddr>(pd[i] & ~0xFFFu));
                 pd[i] = 0;
@@ -1168,6 +1182,8 @@ void boot_report(void (*put)(const char* s, size_t len)) {
     if (g_mtrr.kind != hal::x86::MtrrKind::kNone) {
         r.s("[hal] mtrr=").s(g_mtrr.kind_name()).s(" slots=").u(g_mtrr.count).s(g_mtrr.wc_supported ? " wc=1\n" : " wc=0\n");
     }
+    r.s("[hal] syscall=").s(g_fast_syscall == FastSyscall::kSysenter ? "sysenter"
+                           : g_fast_syscall == FastSyscall::kAmdSyscall ? "syscall" : "int80").s(" vdso=0xff000000\n");
     r.s("[hal] rdmsr #GP fixup self-test ").s(g_rdmsr_fixup_ok ? "OK\n" : "FAILED\n");
 }
 
@@ -1365,6 +1381,54 @@ uint32_t probe_virtio_pci_io(uint16_t target_device_id, uint32_t* out_irq) {
 
 } // namespace
 
+void apply_fast_syscall_cpu(const Cpu& cpu) {
+    if (g_fast_syscall == FastSyscall::kSysenter) {
+        const uint32_t esp0 = cpu.tss.cpu.esp0;
+        const uint32_t eip = reinterpret_cast<uint32_t>(&hal_sysenter_entry);
+        asm volatile("wrmsr" : : "c"(0x174u), "a"(0x08u), "d"(0u) : "memory");
+        asm volatile("wrmsr" : : "c"(0x175u), "a"(esp0), "d"(0u) : "memory");
+        asm volatile("wrmsr" : : "c"(0x176u), "a"(eip), "d"(0u) : "memory");
+    } else if (g_fast_syscall == FastSyscall::kAmdSyscall) {
+        uint64_t efer = 0;
+        if (hal::x86::native_source().rdmsr(nullptr, 0xC0000080u, &efer)) {
+            efer |= 1ULL; // EFER.SCE
+            asm volatile("wrmsr" : : "c"(0xC0000080u), "a"(static_cast<uint32_t>(efer)), "d"(static_cast<uint32_t>(efer >> 32)) : "memory");
+            const uint32_t star_lo = reinterpret_cast<uint32_t>(&hal_amd_syscall_entry);
+            const uint32_t star_hi = (0x1Bu << 16) | 0x08u; // user CS=0x1B/SS=0x23, kernel CS=0x08/SS=0x10
+            asm volatile("wrmsr" : : "c"(0xC0000081u), "a"(star_lo), "d"(star_hi) : "memory");
+        }
+    }
+}
+
+void init_fast_syscall() {
+    const hal::x86::CpuidSource src = hal::x86::native_source();
+    const hal::x86::CpuIdent id = hal::x86::identify(src);
+    const bool no_sep = hal::cmdline_has(g_cmdline, "nosysenter");
+    const bool no_sc  = hal::cmdline_has(g_cmdline, "nosyscall");
+    // Intel/AMD SYSENTER (skip Pentium II erratum: family 6, model < 3, stepping < 3)
+    const bool pii_bug = id.vendor == hal::x86::Vendor::kIntel && id.family == 6u && id.model < 3u && id.stepping < 3u;
+    const bool has_sep = !no_sep && !pii_bug && (id.leaf1_edx & (1u << 11)) != 0u;
+    // AMD K6-2/K6-III 32-bit SYSCALL (UP only; K7+ has SYSENTER too)
+    const bool has_amd_sc = !no_sc && g_cpu.count() <= 1u && id.max_ext >= 0x80000001u &&
+                            (src.cpuid(src.ctx, 0x80000001u, 0).d & (1u << 11)) != 0u;
+    if (has_sep) {
+        g_fast_syscall = FastSyscall::kSysenter;
+        // push %ebp; mov %esp, %ebp; mov $0xFF00000A, %edx; sysenter; pop %ebp; ret
+        static constexpr uint8_t kCode[12] = {0x55, 0x89, 0xE5, 0xBA, 0x0A, 0x00, 0x00, 0xFF, 0x0F, 0x34, 0x5D, 0xC3};
+        for (size_t i = 0; i < sizeof(kCode); ++i) g_vdso_page[i] = kCode[i];
+    } else if (has_amd_sc) {
+        uint64_t efer = 0;
+        if (src.rdmsr(src.ctx, 0xC0000080u, &efer)) {
+            g_fast_syscall = FastSyscall::kAmdSyscall;
+            hal_amd_kstack = g_cpu[0].tss.cpu.esp0;
+            // mov %ecx, %edx; syscall; ret
+            static constexpr uint8_t kCode[5] = {0x89, 0xCA, 0x0F, 0x05, 0xC3};
+            for (size_t i = 0; i < sizeof(kCode); ++i) g_vdso_page[i] = kCode[i];
+        }
+    }
+    apply_fast_syscall_cpu(g_cpu[0]);
+}
+
 extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* cpu) {
     load_gdt_and_tss(*cpu);
     asm volatile("lidt %0" : : "m"(g_idt_ptr));
@@ -1372,6 +1436,7 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     cpu->loaded_aspace = 0;
     init_pat();
     g_mtrr.apply_cpu();
+    apply_fast_syscall_cpu(*cpu);
     init_machine_check(cpu->id);
     g_clock.compare(false);
     entry(cpu->id);
@@ -1565,6 +1630,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
     hal::x86::sideband_init(pci_read32, pci_write32);
     g_rdmsr_fixup_ok = hal::x86::rdmsr_fault_selftest();
     g_mtrr.init(hal::x86::native_source());
+    init_fast_syscall();
     init_machine_check(0);
 
     const hal::HalOps ops{
