@@ -2741,6 +2741,27 @@ uint64_t timer_to_us(uint64_t t) {
     return ms * 1000u + abi::divmod_u64_u32(static_cast<uint64_t>(rest) * 1000u, khz);
 }
 
+void timer_to_timespec(uint64_t t, uint64_t* out_sec, uint32_t* out_nsec) {
+    uint64_t freq = g_boot->timer_freq_hz;
+    if (freq == 0u) {
+        const uint64_t ms = g_timer_ticks * 10ULL;
+        uint32_t rem_ms = 0;
+        *out_sec = abi::divmod_u64_u32(ms, 1000u, &rem_ms);
+        *out_nsec = rem_ms * 1000000u;
+        return;
+    }
+    while (freq > 0xFFFFFFFFULL) {
+        t >>= 1;
+        freq >>= 1;
+    }
+    const uint32_t f32 = static_cast<uint32_t>(freq);
+    uint32_t rem = 0;
+    *out_sec = abi::divmod_u64_u32(t, f32, &rem);
+    uint32_t rem_us = 0;
+    const uint64_t us = abi::divmod_u64_u32(static_cast<uint64_t>(rem) * 1000000ULL, f32, &rem_us);
+    *out_nsec = static_cast<uint32_t>(us * 1000ULL + abi::divmod_u64_u32(static_cast<uint64_t>(rem_us) * 1000ULL, f32));
+}
+
 // Time a CPU had no work until `now`, with the sleep it is in (kern lock held).
 uint64_t idle_time(const PerCpu& pc, uint64_t now) {
     const uint64_t since = load_deadline(pc.idle_since);
@@ -10721,6 +10742,12 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_thread_exit(t, sqe, should_resched);
         case abi::OpCode::kGetId:
             return static_cast<int32_t>(sqe.op_flags == 0 ? t->pid : t->id);
+        case abi::OpCode::kClock: {
+            if (sqe.op_flags != 0u || sqe.addr == 0u) return abi::kErrInval;
+            abi::ClockTime ct{};
+            timer_to_timespec(g_hal->timer_now(), &ct.sec, &ct.nsec);
+            return copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ct, sizeof(ct)) ? abi::kErrOk : abi::kErrInval;
+        }
         case abi::OpCode::kSetTls:
             g_hal->ctx_set_tls(&t->ctx, static_cast<hal::Word>(sqe.addr));
             return abi::kErrOk;

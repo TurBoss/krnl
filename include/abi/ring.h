@@ -130,6 +130,13 @@ enum class OpCode : uint8_t {
     kShmCache    = 65, // immutable shared-segment cache for dynamic libraries:
                        // op_flags = kShmCacheLookup (0): addr/len = key, offset = tag -> shm_id or kErrNoEnt
                        // op_flags = kShmCachePublish (1): handle = shm_id, addr/len = key, offset = tag -> canonical shm_id
+    kClock       = 66, // op_flags = 0: monotonic clock -> writes abi::ClockTime {sec, nsec} to addr -> 0
+};
+
+struct ClockTime {
+    uint64_t sec;
+    uint32_t nsec;
+    uint32_t reserved;
 };
 
 enum ShmCacheOp : uint32_t {

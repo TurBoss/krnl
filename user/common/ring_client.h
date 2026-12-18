@@ -381,9 +381,21 @@ struct Mutex {
 };
 
 // Microseconds since boot from fd, an open /dev/time ("uptime_ms=... ticks=... us=<n>"), 0 without a clock
+inline bool clock_monotonic(abi::IoRing& ring, uint64_t* out_sec, uint32_t* out_nsec) {
+    if (abi::vdso_monotonic_timespec(out_sec, out_nsec)) return true;
+    abi::ClockTime ct{};
+    if (ring_call(ring, make_sqe(abi::OpCode::kClock, 0, 0, reinterpret_cast<uintptr_t>(&ct), sizeof(ct), 0)) == abi::kErrOk) {
+        *out_sec = ct.sec;
+        *out_nsec = ct.nsec;
+        return true;
+    }
+    return false;
+}
+
 inline uint64_t clock_us_of(abi::IoRing& ring, int32_t fd) {
-    uint64_t vdso_us = 0;
-    if (abi::vdso_monotonic_us(&vdso_us)) return vdso_us;
+    uint64_t sec = 0;
+    uint32_t nsec = 0;
+    if (clock_monotonic(ring, &sec, &nsec)) return sec * 1000000ULL + (nsec / 1000u);
     char buf[96]{};
     const int32_t n = p9_read(ring, fd, buf, sizeof(buf) - 1u);
     uint64_t us = 0;
@@ -396,8 +408,9 @@ inline uint64_t clock_us_of(abi::IoRing& ring, int32_t fd) {
 }
 
 inline uint64_t clock_us(abi::IoRing& ring) {
-    uint64_t vdso_us = 0;
-    if (abi::vdso_monotonic_us(&vdso_us)) return vdso_us;
+    uint64_t sec = 0;
+    uint32_t nsec = 0;
+    if (clock_monotonic(ring, &sec, &nsec)) return sec * 1000000ULL + (nsec / 1000u);
     const int32_t fd = p9_open(ring, "/dev/time", abi::kOpenRead);
     if (fd < 0) return 0;
     const uint64_t us = clock_us_of(ring, fd);

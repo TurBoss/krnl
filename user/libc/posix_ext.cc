@@ -220,8 +220,6 @@ void* bsearch(const void* key, const void* base, size_t nmemb, size_t size,
 
 
 // Time & clock
-static int g_dev_time_fd = -1;
-
 static uint64_t parse_kv_u64(const char* buf, const char* key) {
     const char* p = buf;
     if (key && key[0]) {
@@ -245,29 +243,6 @@ static uint64_t read_kv_u64_path(const char* path, const char* key) {
     return parse_kv_u64(buf, key);
 }
 
-static uint64_t read_dev_time_us() {
-    uint64_t vdso_us = 0;
-    if (abi::vdso_monotonic_us(&vdso_us)) return vdso_us;
-    char buf[96]{};
-    for (int tries = 0; tries < 2; ++tries) {
-        int fd = __atomic_load_n(&g_dev_time_fd, __ATOMIC_ACQUIRE);
-        if (fd < 0) {
-            const int mine = open("/dev/time", O_RDONLY);
-            if (mine < 0) return 0;
-            if (__atomic_compare_exchange_n(&g_dev_time_fd, &fd, mine, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) fd = mine;
-            else close(mine);
-        }
-        const ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
-        if (n > 0) {
-            buf[n] = '\0';
-            return parse_kv_u64(buf, "us=");
-        }
-        // The program closed it; open it again.
-        __atomic_compare_exchange_n(&g_dev_time_fd, &fd, -1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-    }
-    return 0;
-}
-
 // Microseconds since 1970: the uptime plus an offset that follows the hardware clock, which counts whole
 // seconds, only when it was set. So the time runs evenly, up to a second off.
 static uint64_t real_time_us(uint64_t up) {
@@ -284,24 +259,23 @@ static uint64_t real_time_us(uint64_t up) {
 
 int clock_gettime(clockid_t clk_id, struct timespec* tp) {
     if (!tp) { errno = EINVAL; return -1; }
-    uint64_t vsec = 0;
-    uint32_t vnsec = 0;
-    if (abi::vdso_monotonic_timespec(&vsec, &vnsec)) {
-        if (clk_id != CLOCK_REALTIME) {
-            tp->tv_sec = static_cast<time_t>(vsec);
-            tp->tv_nsec = static_cast<long>(vnsec);
-            return 0;
-        }
-        const uint64_t up_us = vsec * 1000000ULL + (vnsec / 1000u);
+    uint64_t sec = 0;
+    uint32_t nsec = 0;
+    if (!usr::clock_monotonic(krnl_libc::ring(), &sec, &nsec)) {
+        const uint64_t up = read_kv_u64_path("/dev/time", "us=");
         uint32_t rem_us = 0u;
-        tp->tv_sec = static_cast<time_t>(abi::divmod_u64_u32(real_time_us(up_us), 1000000u, &rem_us));
-        tp->tv_nsec = static_cast<long>(rem_us) * 1000L + static_cast<long>(vnsec % 1000u);
+        sec = abi::divmod_u64_u32(up, 1000000u, &rem_us);
+        nsec = rem_us * 1000u;
+    }
+    if (clk_id != CLOCK_REALTIME) {
+        tp->tv_sec = static_cast<time_t>(sec);
+        tp->tv_nsec = static_cast<long>(nsec);
         return 0;
     }
-    const uint64_t up = read_dev_time_us();
+    const uint64_t up_us = sec * 1000000ULL + (nsec / 1000u);
     uint32_t rem_us = 0u;
-    tp->tv_sec = static_cast<time_t>(abi::divmod_u64_u32(clk_id == CLOCK_REALTIME ? real_time_us(up) : up, 1000000u, &rem_us));
-    tp->tv_nsec = static_cast<long>(rem_us) * 1000L;
+    tp->tv_sec = static_cast<time_t>(abi::divmod_u64_u32(real_time_us(up_us), 1000000u, &rem_us));
+    tp->tv_nsec = static_cast<long>(rem_us) * 1000L + static_cast<long>(nsec % 1000u);
     return 0;
 }
 
