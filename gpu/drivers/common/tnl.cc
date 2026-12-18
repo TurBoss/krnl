@@ -779,22 +779,30 @@ void Engine::emit_direct_tri(TV* v0, TV* v1, TV* v2, uint32_t face, TV* flat, fl
                 }
             }
         } else {
-            float shift[2][2] = {};
-            for (uint32_t s = 0; s < stages; ++s) {
-                const uint32_t uoff = sink.unit[s] * 4u;
-                const float* t0 = tc(vs[0]) + uoff;
-                const float* t1 = tc(vs[1]) + uoff;
-                const float* t2 = tc(vs[2]) + uoff;
-                for (uint32_t c = 0; c < 2u; ++c) {
-                    if (!sink.repeat[s][c]) continue;
-                    const float lo = fm::min(fm::min(t0[c], t1[c]), t2[c]);
-                    if ((lo >= 0.0f && lo < 1.0f) || !(fm::fabs(lo) < 1e6f)) continue;
-                    shift[s][c] = fm::floor(lo);
-                }
-            }
             const uint32_t u0 = sink.unit[0] * 4u, u1 = sink.unit[1] * 4u;
-            const bool sh0 = shift[0][0] != 0.0f || shift[0][1] != 0.0f;
-            const bool sh1 = two && (shift[1][0] != 0.0f || shift[1][1] != 0.0f);
+            const float* t0_0 = tc(vs[0]) + u0;
+            const float* t1_0 = tc(vs[1]) + u0;
+            const float* t2_0 = tc(vs[2]) + u0;
+            auto repeat_shift = [](float a, float b, float c) -> float {
+                float lo = a < b ? a : b;
+                if (c < lo) lo = c;
+                if (lo >= 0.0f && lo < 1.0f) return 0.0f;
+                if (!(lo > -1e6f && lo < 1e6f)) return 0.0f;
+                const int32_t fl = static_cast<int32_t>(lo);
+                return static_cast<float>(lo < static_cast<float>(fl) ? fl - 1 : fl);
+            };
+            const float sh00 = sink.repeat[0][0] ? repeat_shift(t0_0[0], t1_0[0], t2_0[0]) : 0.0f;
+            const float sh01 = sink.repeat[0][1] ? repeat_shift(t0_0[1], t1_0[1], t2_0[1]) : 0.0f;
+            float sh10 = 0.0f, sh11 = 0.0f;
+            if (two && (sink.repeat[1][0] || sink.repeat[1][1])) {
+                const float* t0_1 = tc(vs[0]) + u1;
+                const float* t1_1 = tc(vs[1]) + u1;
+                const float* t2_1 = tc(vs[2]) + u1;
+                if (sink.repeat[1][0]) sh10 = repeat_shift(t0_1[0], t1_1[0], t2_1[0]);
+                if (sink.repeat[1][1]) sh11 = repeat_shift(t0_1[1], t1_1[1], t2_1[1]);
+            }
+            const bool sh0 = sh00 != 0.0f || sh01 != 0.0f;
+            const bool sh1 = two && (sh10 != 0.0f || sh11 != 0.0f);
             for (uint32_t k = 0; k < 3u; ++k, o += words) {
                 const TV* v = vs[k];
                 __builtin_memcpy(o, v->win, 16u);
@@ -804,15 +812,15 @@ void Engine::emit_direct_tri(TV* v0, TV* v1, TV* v2, uint32_t face, TV* flat, fl
                 if (!sh0) {
                     __builtin_memcpy(o + 6, t + u0, 8u);
                 } else {
-                    o[6] = abi::cpu_to_le32(fm::bits(t[u0] - shift[0][0]));
-                    o[7] = abi::cpu_to_le32(fm::bits(t[u0 + 1u] - shift[0][1]));
+                    o[6] = abi::cpu_to_le32(fm::bits(t[u0] - sh00));
+                    o[7] = abi::cpu_to_le32(fm::bits(t[u0 + 1u] - sh01));
                 }
                 if (two) {
                     if (!sh1) {
                         __builtin_memcpy(o + 8, t + u1, 8u);
                     } else {
-                        o[8] = abi::cpu_to_le32(fm::bits(t[u1] - shift[1][0]));
-                        o[9] = abi::cpu_to_le32(fm::bits(t[u1 + 1u] - shift[1][1]));
+                        o[8] = abi::cpu_to_le32(fm::bits(t[u1] - sh10));
+                        o[9] = abi::cpu_to_le32(fm::bits(t[u1 + 1u] - sh11));
                     }
                 }
             }
