@@ -97,9 +97,11 @@ constexpr uint32_t kUpCompleteBit   = 1u << 15;
 constexpr uint32_t kUpErrorBit      = 1u << 14;
 constexpr uint32_t kUpLenMask       = 0x1FFFu;
 
-constexpr uint32_t kRxRingSize      = 8u;
+constexpr uint32_t kRxRingSize      = 32u;
+constexpr uint32_t kTxRingSize      = 8u;
 constexpr uint32_t kRxBufStride     = 1536u;
-constexpr uint32_t kTxBufOff        = 0x3000u; // After 8 * 1536 = 12288 bytes of RX buffers
+constexpr uint32_t kTxBufOff        = kRxRingSize * kRxBufStride; // After 32 * 1536 = 48 KiB of RX buffers
+constexpr uint32_t kPktPoolBytes    = 65536u;                     // 48 KiB RX + 12 KiB TX fits in 64 KiB
 
 struct alignas(16) Desc3c90x {
     uint32_t next_ptr;
@@ -119,6 +121,7 @@ struct Nic3c90x {
     volatile uint8_t* pkt_buf = nullptr;
     uint64_t pkt_pa = 0;
     uint32_t rx_cur = 0;
+    uint32_t tx_cur = 0;
     uint16_t phy_caps = 0; // advertised abilities, 0 without auto-negotiation
     bool link = false;
 };
@@ -253,26 +256,43 @@ void nic3c90x_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame
     auto* d = reinterpret_cast<Nic3c90x*>(self);
     if (!frame || len == 0 || len > 1518u) return;
 
-    tx_recover(*d);
-    // The card ignores a new list while it has one, and the frame in it still needs the buffer
-    for (uint32_t spin = 0; r32(d->mmio, kRegDnListPtr) != 0u; ++spin) {
+    if ((r8(d->mmio, kRegTxStatus) & kTxComplete) != 0u) tx_recover(*d);
+
+    const uint32_t slot = d->tx_cur & (kTxRingSize - 1u);
+    const uint32_t desc_pa = static_cast<uint32_t>(d->tx_desc_pa + slot * sizeof(Desc3c90x));
+    const uint32_t buf_off = kTxBufOff + slot * kRxBufStride;
+
+    // Wait only if the hardware is still pointing at this exact slot in the ring
+    for (uint32_t spin = 0; r32(d->mmio, kRegDnListPtr) == desc_pa; ++spin) {
         if (spin == 100000u) return;
     }
 
     const size_t tx_len = (len < 60u) ? 60u : len;
-    uint8_t* dst = const_cast<uint8_t*>(d->pkt_buf) + kTxBufOff;
+    uint8_t* dst = const_cast<uint8_t*>(d->pkt_buf) + buf_off;
     nic_fast_copy(dst, frame, len);
     for (size_t i = len; i < tx_len; ++i) dst[i] = 0;
 
-    d->tx_desc[0].next_ptr   = 0u;
-    d->tx_desc[0].status_hdr = abi::cpu_to_le32(static_cast<uint32_t>(tx_len));
-    d->tx_desc[0].frag_addr  = abi::cpu_to_le32(static_cast<uint32_t>(d->pkt_pa + kTxBufOff));
-    d->tx_desc[0].frag_len   = abi::cpu_to_le32(static_cast<uint32_t>(tx_len) | kFragLast);
+    d->tx_desc[slot].next_ptr   = 0u;
+    d->tx_desc[slot].status_hdr = abi::cpu_to_le32(static_cast<uint32_t>(tx_len));
+    d->tx_desc[slot].frag_addr  = abi::cpu_to_le32(static_cast<uint32_t>(d->pkt_pa + buf_off));
+    d->tx_desc[slot].frag_len   = abi::cpu_to_le32(static_cast<uint32_t>(tx_len) | kFragLast);
     nic_mb();
 
-    issue_cmd(d->mmio, kCmdDnStall);
-    w32(d->mmio, kRegDnListPtr, static_cast<uint32_t>(d->tx_desc_pa));
-    issue_cmd(d->mmio, kCmdDnUnstall);
+    // Fast path: download engine idle -> write DnListPtr directly without DnStall/DnUnstall
+    if (r32(d->mmio, kRegDnListPtr) == 0u) {
+        w32(d->mmio, kRegDnListPtr, desc_pa);
+    } else {
+        const uint32_t prev = (d->tx_cur - 1u) & (kTxRingSize - 1u);
+        issue_cmd(d->mmio, kCmdDnStall);
+        if (r32(d->mmio, kRegDnListPtr) == 0u) {
+            w32(d->mmio, kRegDnListPtr, desc_pa);
+        } else {
+            d->tx_desc[prev].next_ptr = abi::cpu_to_le32(desc_pa);
+            nic_mb();
+        }
+        issue_cmd(d->mmio, kCmdDnUnstall);
+    }
+    ++d->tx_cur;
 }
 
 bool nic3c90x_rx_has_pending(const NicDev* self) {
@@ -307,11 +327,10 @@ bool nic3c90x_rx_pop(NicDev* self, const volatile uint8_t** frame_out,
 
 void nic3c90x_rx_repost(NicDev* self, uint32_t token) {
     auto* d = reinterpret_cast<Nic3c90x*>(self);
-    const uint32_t idx = token % kRxRingSize;
+    const uint32_t idx = token & (kRxRingSize - 1u);
     d->rx_ring[idx].status_hdr = 0u;
     nic_mb();
     w16(d->mmio, kRegCmdStatus, kCmdUpUnstall);
-    w16(d->mmio, kRegCmdStatus, static_cast<uint16_t>(kCmdAckIntr | kIntUpComplete | kIntLatch));
     ++d->base.rx_reposted;
 }
 
@@ -328,26 +347,27 @@ NicDev* probe_3c90x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     wait_cmd(mmio);
     usr::pci_dma_on(ring, pinfo);
 
-    // 2. Allocate contiguous DMA buffers: 4 KiB descriptor page + 16 KiB packet pool.
+    // 2. Allocate contiguous DMA buffers: 4 KiB descriptor page + 64 KiB packet pool (32 RX + 8 TX).
     NicProbe<Nic3c90x> probe(ring);
     if (!probe.dev) return nullptr;
     Nic3c90x& d = *probe.dev;
     uint64_t desc_pa = 0, pkt_pa = 0;
     const uintptr_t desc_va = nic_dma_alloc(&d.base, ring, 4096u, &desc_pa, kDma32);
-    const uintptr_t pkt_va  = nic_dma_alloc(&d.base, ring, 16384u, &pkt_pa, kDma32);
+    const uintptr_t pkt_va  = nic_dma_alloc(&d.base, ring, kPktPoolBytes, &pkt_pa, kDma32);
     if (!desc_va || !pkt_va) return nullptr;
 
     d.mmio = mmio;
     d.rx_ring = reinterpret_cast<volatile Desc3c90x*>(desc_va);
     d.rx_ring_pa = desc_pa;
-    d.tx_desc = reinterpret_cast<volatile Desc3c90x*>(desc_va + 512u);
-    d.tx_desc_pa = desc_pa + 512u;
+    d.tx_desc = reinterpret_cast<volatile Desc3c90x*>(desc_va + kRxRingSize * sizeof(Desc3c90x));
+    d.tx_desc_pa = desc_pa + kRxRingSize * sizeof(Desc3c90x);
     d.pkt_buf = reinterpret_cast<volatile uint8_t*>(pkt_va);
     d.pkt_pa = pkt_pa;
     d.rx_cur = 0u;
+    d.tx_cur = 0u;
 
     for (size_t i = 0; i < 4096u; ++i) reinterpret_cast<volatile uint8_t*>(desc_va)[i] = 0;
-    for (size_t i = 0; i < 16384u; ++i) d.pkt_buf[i] = 0;
+    for (size_t i = 0; i < kPktPoolBytes; ++i) d.pkt_buf[i] = 0;
 
     // 3. The EEPROM has the MAC address, the station address register is empty after power-on
     for (uint8_t w = 0; w < 3u; ++w) {
