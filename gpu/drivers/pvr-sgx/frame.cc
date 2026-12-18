@@ -122,8 +122,9 @@ inline uint32_t usse_vtx_copy_emit(uint32_t* slot, uint32_t dwords) {
 
 inline void usse_set_clear_color(uint32_t* u, uint32_t clear) {
     uint32_t* w = u + (0x0040u / 4u);
-    w[1] = (w[1] & ~0x0003F1F0u) | (((clear >> 21) & 0x1Fu) << 4) | (((clear >> 26) & 0x3Fu) << 12);
+    // Avoid reading from WC usse_buf_: base w1 from kUsseBase[0x0040] is 0xFCA7F181 & ~0x0003F1F0 = 0xFCA40001.
     w[0] = clear & 0x001FFFFFu;
+    w[1] = 0xFCA40001u | (((clear >> 21) & 0x1Fu) << 4) | (((clear >> 26) & 0x3Fu) << 12);
 }
 
 // Synthesize the base parameter heap (0x00000..0x0037F and 0x043E0..0x0453F) with live GPU VAs.

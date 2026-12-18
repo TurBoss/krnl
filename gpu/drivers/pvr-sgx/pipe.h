@@ -93,13 +93,19 @@ private:
     gpu::sw::RasterBatch tri_batch_{};
     gpu::sw::GeomBatch   geom_batch_{};
 
-    // Persistent USSE fragment shader cache across frames (avoids redundant uploads/flushes)
+    // Persistent USSE fragment shader cache across frames (keyed by IR + blend state to skip recompilation)
     struct FragCacheEntry {
+        const gpu::shader::Module* fs_ir = nullptr;
+        uint32_t     ir_code_size = 0u;
+        uint32_t     ir_sig = 0u;
+        uint32_t     blend_key = 0u;
+        uint32_t     blend_const = 0u;
+        uint8_t      dst_rgba = 0u;
         CompiledFrag cf{};
         uint32_t     off = 0u;
         uint32_t     size = 0u;
     };
-    static constexpr uint32_t kFragCacheSize = 32u;
+    static constexpr uint32_t kFragCacheSize = 64u;
     FragCacheEntry      frag_cache_[kFragCacheSize]{};
     uint32_t            frag_cache_count_ = 0u;
     bool                usse_dirty_ = false;

@@ -662,7 +662,7 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
     const uint64_t src_off0 = P::linear_offset(t, t.base_level, t.first_layer);
     const auto* src_base0 = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(t.mem.vram + src_off0));
 
-    // Check persistent cross-frame texture cache!
+    // Check persistent cross-frame texture cache (move hit toward front for MRU locality).
     uint32_t gpu_va = 0u;
     for (uint32_t i = 0u; i < tex_cache_count_; ++i) {
         const auto& e = tex_cache_[i];
@@ -671,6 +671,11 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
             e.fmt == static_cast<uint16_t>(t.fmt) && e.base_level == t.base_level &&
             e.nlevels == nlevels && e.twiddled == (use_twiddled ? 1u : 0u)) {
             gpu_va = e.gpu_va;
+            if (i > 0u) {
+                TexCacheEntry tmp = tex_cache_[i];
+                tex_cache_[i] = tex_cache_[0];
+                tex_cache_[0] = tmp;
+            }
             break;
         }
     }
@@ -993,7 +998,71 @@ bool Pipe::append_clipped_geom(const P::State& st, const P::Draw& draw,
         return true;
     };
 
+    auto vert_outcode = [&](const ClipVert& v) -> uint32_t {
+        const float x = v.pos[0], y = v.pos[1], z = v.pos[2], w = v.pos[3];
+        uint32_t oc = 0u;
+        if (x < clip_xy[0] * w) oc |= 1u << 0;
+        if (x > clip_xy[1] * w) oc |= 1u << 1;
+        if (y < clip_xy[2] * w) oc |= 1u << 2;
+        if (y > clip_xy[3] * w) oc |= 1u << 3;
+        if (half_z ? (z < 0.0f) : (z < -w)) oc |= 1u << 4;
+        if (z > w) oc |= 1u << 5;
+        if (!(w > 0.0f)) oc |= 1u << 6;
+        return oc;
+    };
+
+    auto project_and_emit_tri = [&](const ClipVert* const tv[3]) -> bool {
+        float sx[3], sy[3], sz[3], iw[3];
+        for (uint32_t j = 0; j < 3u; ++j) {
+            const float w = tv[j]->pos[3];
+            if (!(w > 0.0f) || !gpu::fmath::isfinite(w)) return true;
+            iw[j] = 1.0f / w;
+            const float nx = tv[j]->pos[0] * iw[j];
+            const float ny = tv[j]->pos[1] * iw[j];
+            const float nz = tv[j]->pos[2] * iw[j];
+            sx[j] = vp.x + (nx + 1.0f) * vp.w * 0.5f;
+            sy[j] = vp.y + (ny + 1.0f) * vp.h * 0.5f;
+            sz[j] = half_z ? (vp.znear + nz * (vp.zfar - vp.znear))
+                           : (vp.znear + (nz + 1.0f) * 0.5f * (vp.zfar - vp.znear));
+        }
+        const float area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sy[1] - sy[0]) * (sx[2] - sx[0]);
+        if (cull != abi::PipeCull::kNone) {
+            const bool front = ccw ? (area < 0.0f) : (area > 0.0f);
+            if (cull == abi::PipeCull::kFrontAndBack) return true;
+            if (cull == abi::PipeCull::kBack && !front) return true;
+            if (cull == abi::PipeCull::kFront && front) return true;
+        }
+        if (poly_offset && area != 0.0f) {
+            const float inv_area = 1.0f / area;
+            const float dzdx = ((sz[1] - sz[0]) * (sy[2] - sy[0]) - (sz[2] - sz[0]) * (sy[1] - sy[0])) * inv_area;
+            const float dzdy = ((sx[1] - sx[0]) * (sz[2] - sz[0]) - (sx[2] - sx[0]) * (sz[1] - sz[0])) * inv_area;
+            const float adx = dzdx < 0.0f ? -dzdx : dzdx;
+            const float ady = dzdy < 0.0f ? -dzdy : dzdy;
+            const float m = adx > ady ? adx : ady;
+            float bias = m * st.rs.offset_factor + st.rs.offset_units * (1.0f / 16777215.0f);
+            if (st.rs.offset_clamp > 0.0f && bias > st.rs.offset_clamp) bias = st.rs.offset_clamp;
+            if (st.rs.offset_clamp < 0.0f && bias < st.rs.offset_clamp) bias = st.rs.offset_clamp;
+            for (uint32_t j = 0; j < 3u; ++j) {
+                sz[j] += bias;
+                if (sz[j] < 0.0f) sz[j] = 0.0f;
+                if (sz[j] > 1.0f) sz[j] = 1.0f;
+            }
+        }
+        return emit_screen_tri(sx, sy, sz, iw, tv);
+    };
+
     auto emit_tri = [&](const ClipVert& a, const ClipVert& b, const ClipVert& c) -> bool {
+        const uint32_t oc0 = vert_outcode(a);
+        const uint32_t oc1 = vert_outcode(b);
+        const uint32_t oc2 = vert_outcode(c);
+        // Trivial reject: all 3 vertices outside the same frustum/scissor plane.
+        if ((oc0 & oc1 & oc2) != 0u) return true;
+        // Trivial accept (95%+ of visible triangles): skip all 6 Sutherland-Hodgman clip passes!
+        if ((oc0 | oc1 | oc2) == 0u) {
+            const ClipVert* tv[3] = { &a, &b, &c };
+            return project_and_emit_tri(tv);
+        }
+
         ClipVert buf0[12], buf1[12];
         buf0[0] = a; buf0[1] = b; buf0[2] = c;
         uint32_t n = 3u;
@@ -1006,43 +1075,7 @@ bool Pipe::append_clipped_geom(const P::State& st, const P::Draw& draw,
         // Fan-triangulate the clipped polygon into SGX screen-space vertices.
         for (uint32_t k = 1u; k + 1u < n; ++k) {
             const ClipVert* tv[3] = { &poly[0], &poly[k], &poly[k + 1u] };
-            float sx[3], sy[3], sz[3], iw[3];
-            for (uint32_t j = 0; j < 3u; ++j) {
-                const float w = tv[j]->pos[3];
-                if (!(w > 0.0f) || !gpu::fmath::isfinite(w)) return true;
-                iw[j] = 1.0f / w;
-                const float nx = tv[j]->pos[0] * iw[j];
-                const float ny = tv[j]->pos[1] * iw[j];
-                const float nz = tv[j]->pos[2] * iw[j];
-                sx[j] = vp.x + (nx + 1.0f) * vp.w * 0.5f;
-                sy[j] = vp.y + (ny + 1.0f) * vp.h * 0.5f;
-                sz[j] = half_z ? (vp.znear + nz * (vp.zfar - vp.znear))
-                               : (vp.znear + (nz + 1.0f) * 0.5f * (vp.zfar - vp.znear));
-            }
-            const float area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sy[1] - sy[0]) * (sx[2] - sx[0]);
-            if (cull != abi::PipeCull::kNone) {
-                const bool front = ccw ? (area < 0.0f) : (area > 0.0f);
-                if (cull == abi::PipeCull::kFrontAndBack) continue;
-                if (cull == abi::PipeCull::kBack && !front) continue;
-                if (cull == abi::PipeCull::kFront && front) continue;
-            }
-            if (poly_offset && area != 0.0f) {
-                const float inv_area = 1.0f / area;
-                const float dzdx = ((sz[1] - sz[0]) * (sy[2] - sy[0]) - (sz[2] - sz[0]) * (sy[1] - sy[0])) * inv_area;
-                const float dzdy = ((sx[1] - sx[0]) * (sz[2] - sz[0]) - (sx[2] - sx[0]) * (sz[1] - sz[0])) * inv_area;
-                const float adx = dzdx < 0.0f ? -dzdx : dzdx;
-                const float ady = dzdy < 0.0f ? -dzdy : dzdy;
-                const float m = adx > ady ? adx : ady;
-                float bias = m * st.rs.offset_factor + st.rs.offset_units * (1.0f / 16777215.0f);
-                if (st.rs.offset_clamp > 0.0f && bias > st.rs.offset_clamp) bias = st.rs.offset_clamp;
-                if (st.rs.offset_clamp < 0.0f && bias < st.rs.offset_clamp) bias = st.rs.offset_clamp;
-                for (uint32_t j = 0; j < 3u; ++j) {
-                    sz[j] += bias;
-                    if (sz[j] < 0.0f) sz[j] = 0.0f;
-                    if (sz[j] > 1.0f) sz[j] = 1.0f;
-                }
-            }
-            if (!emit_screen_tri(sx, sy, sz, iw, tv)) return false;
+            if (!project_and_emit_tri(tv)) return false;
         }
         return true;
     };
@@ -1219,13 +1252,9 @@ Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
     if (st.scissor_en) {
         const auto& sc = st.scissor;
         if (sc.x != 0u || sc.y != 0u || sc.w != c.width || sc.h != c.height) {
-            // RENDBOX is 16x16 tile-granular: only accept scissored clears whose edges are
-            // 16-pixel aligned (non-aligned scissored clears decline cleanly to SwPipe).
-            if (clear_col || clear_stn || ((sc.x | sc.y | sc.w | sc.h) & 15u) != 0u) {
-                return Result::kDeclined;
-            }
-            clear_sc_en = true;
-            clear_sc = sc;
+            // Sub-rect scissored clears decline cleanly to SwPipe so subsequent unscissored
+            // draws in the same pass never widen RENDBOX over the clear quad.
+            return Result::kDeclined;
         }
     }
 
@@ -1384,33 +1413,73 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
     };
     const uint32_t blend_const = blend_const_pack(bc_rgba);
 
-    // 2. Match or compile fragment shader to SGX535 USSE machine code.
+    // 2. Look up pre-compiled USSE fragment shader in cross-frame cache (skips IR compilation + upload!).
+    const uint32_t ir_sz = static_cast<uint32_t>(st.fs_ir->code.size());
+    uint32_t ir_sig = (static_cast<uint32_t>(st.fs_ir->temps) << 16) |
+                      (static_cast<uint32_t>(st.fs_ir->inputs.size()) << 8) |
+                      static_cast<uint32_t>(st.fs_ir->imm.size() & 0xFFu);
+    if (ir_sz > 0u) {
+        ir_sig ^= (static_cast<uint32_t>(st.fs_ir->code[0].op) << 24) ^
+                  (static_cast<uint32_t>(st.fs_ir->code[ir_sz - 1u].op) << 12) ^
+                  (static_cast<uint32_t>(st.fs_ir->code[ir_sz >> 1].op) << 4);
+    }
+    const uint32_t blend_key = (blend.enable ? 1u : 0u) |
+                               (static_cast<uint32_t>(blend.mask & 0xFu) << 1) |
+                               (static_cast<uint32_t>(blend.rgb_src & 0x1Fu) << 5) |
+                               (static_cast<uint32_t>(blend.rgb_dst & 0x1Fu) << 10) |
+                               (static_cast<uint32_t>(blend.alpha_src & 0x1Fu) << 15) |
+                               (static_cast<uint32_t>(blend.alpha_dst & 0x1Fu) << 20) |
+                               (static_cast<uint32_t>(blend.rgb_func & 0x7u) << 25) |
+                               (static_cast<uint32_t>(blend.alpha_func & 0x7u) << 28);
+
     CompiledFrag cf{};
-    S::SimpleFragment sf{};
-    if (sf.match(*st.fs_ir)) {
-        if (sf.sampler == S::kNoRel) {
-            if (!build_frag_color(blend, blend_const, dst_rgba, cf)) return dec(10u);
-            cf.uses_color  = true;
-            cf.color_input = sf.input;
+    uint32_t frag_off = 0u;
+    uint32_t frag_size = 0u;
+    bool frag_cached = false;
+    for (uint32_t i = 0u; i < frag_cache_count_; ++i) {
+        const auto& e = frag_cache_[i];
+        if (e.fs_ir == st.fs_ir && e.ir_code_size == ir_sz && e.ir_sig == ir_sig &&
+            e.blend_key == blend_key && e.blend_const == blend_const &&
+            e.dst_rgba == (dst_rgba ? 1u : 0u)) {
+            cf        = e.cf;
+            frag_off  = e.off;
+            frag_size = e.size;
+            frag_cached = true;
+            if (i > 0u) {
+                FragCacheEntry tmp = frag_cache_[i];
+                frag_cache_[i] = frag_cache_[0];
+                frag_cache_[0] = tmp;
+            }
+            break;
+        }
+    }
+    if (!frag_cached) {
+        S::SimpleFragment sf{};
+        if (sf.match(*st.fs_ir)) {
+            if (sf.sampler == S::kNoRel) {
+                if (!build_frag_color(blend, blend_const, dst_rgba, cf)) return dec(10u);
+                cf.uses_color  = true;
+                cf.color_input = sf.input;
+            } else {
+                if (!build_frag_tex_replace(blend, blend_const, dst_rgba, cf)) return dec(10u);
+                cf.ntex         = 1u;
+                cf.tex_unit[0]  = sf.sampler;
+                cf.tex_input[0] = sf.input;
+            }
         } else {
-            if (!build_frag_tex_replace(blend, blend_const, dst_rgba, cf)) return dec(10u);
-            cf.ntex         = 1u;
-            cf.tex_unit[0]  = sf.sampler;
-            cf.tex_input[0] = sf.input;
+            uint32_t fail_reason = 0u;
+            if (!compile_fragment_ir(*st.fs_ir, blend, blend_const, dst_rgba, cf, &fail_reason)) {
+                return dec(11u, fail_reason);
+            }
         }
-    } else {
-        uint32_t fail_reason = 0u;
-        if (!compile_fragment_ir(*st.fs_ir, blend, blend_const, dst_rgba, cf, &fail_reason)) {
-            return dec(11u, fail_reason);
-        }
-        if (cf.has_kill && s_en && (st.ds.front.writemask != 0u || st.ds.back.writemask != 0u)) {
-            // MOVC-based discard preserves color o0 but ISP still updates stencil; decline stencil-writing kills.
-            return dec(11u, 0x00FF0002u);
-        }
-        if (cf.uses_color && cf.color_input < st.fs_ir->inputs.size() &&
-            st.fs_ir->inputs[cf.color_input].sem == S::Sem::kPointCoord && draw.prim != abi::PipePrim::kPoints) {
-            return dec(11u, 0x00FF0003u);
-        }
+    }
+    if (cf.has_kill && s_en && (st.ds.front.writemask != 0u || st.ds.back.writemask != 0u)) {
+        // MOVC-based discard preserves color o0 but ISP still updates stencil; decline stencil-writing kills.
+        return dec(11u, 0x00FF0002u);
+    }
+    if (cf.uses_color && cf.color_input < st.fs_ir->inputs.size() &&
+        st.fs_ir->inputs[cf.color_input].sem == S::Sem::kPointCoord && draw.prim != abi::PipePrim::kPoints) {
+        return dec(11u, 0x00FF0003u);
     }
 
     // 3. Validate constant buffer if shader uses uniforms.
@@ -1494,23 +1563,23 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
         return Result::kSubmitted;
     }
 
-    // 7. Look up or upload USSE fragment shader in persistent cross-frame cache.
-    uint32_t frag_size = 0u;
-    uint32_t frag_off = 0u;
-    for (uint32_t i = 0u; i < frag_cache_count_; ++i) {
-        const auto& e = frag_cache_[i];
-        if (e.cf.ninsns == cf.ninsns && e.cf.ntemps == cf.ntemps) {
-            bool match = true;
-            for (uint32_t k = 0u; k < cf.ninsns; ++k) {
-                if (e.cf.code[k] != cf.code[k]) {
-                    match = false;
+    // 7. Upload USSE fragment shader if not already cached above.
+    if (frag_off == 0u) {
+        for (uint32_t i = 0u; i < frag_cache_count_; ++i) {
+            const auto& e = frag_cache_[i];
+            if (e.cf.ninsns == cf.ninsns && e.cf.ntemps == cf.ntemps) {
+                bool match = true;
+                for (uint32_t k = 0u; k < cf.ninsns; ++k) {
+                    if (e.cf.code[k] != cf.code[k]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    frag_off  = e.off;
+                    frag_size = e.size;
                     break;
                 }
-            }
-            if (match) {
-                frag_off  = e.off;
-                frag_size = e.size;
-                break;
             }
         }
     }
@@ -1524,8 +1593,22 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
         }
         if (!frag_off) return decline_clean();
         usse_dirty_ = true;
+    }
+    if (!frag_cached && frag_off != 0u) {
+        FragCacheEntry ne{};
+        ne.fs_ir        = st.fs_ir;
+        ne.ir_code_size = ir_sz;
+        ne.ir_sig       = ir_sig;
+        ne.blend_key    = blend_key;
+        ne.blend_const  = blend_const;
+        ne.dst_rgba     = dst_rgba ? 1u : 0u;
+        ne.cf           = cf;
+        ne.off          = frag_off;
+        ne.size         = frag_size;
         if (frag_cache_count_ < kFragCacheSize) {
-            frag_cache_[frag_cache_count_++] = FragCacheEntry{cf, frag_off, frag_size};
+            frag_cache_[frag_cache_count_++] = ne;
+        } else {
+            frag_cache_[kFragCacheSize - 1u] = ne;
         }
     }
 
@@ -1563,7 +1646,8 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
     rs.front_ccw        = (st.rs.flags & abi::kPipeRsFrontCcw) != 0u;
     rs.flatshade        = !cpu_flat && ((st.rs.flags & abi::kPipeRsFlatShade) != 0u);
     rs.flatshade_first  = (st.rs.flags & abi::kPipeRsFlatFirst) != 0u;
-    rs.target_y_flipped = (st.vp.h < 0.0f);
+    // krnl's kPipeRsFrontCcw is already defined in Y-down framebuffer space, so don't invert again.
+    rs.target_y_flipped = false;
 
     FrameDrawDesc& dd = draws_[ndraws_];
     dd = {};

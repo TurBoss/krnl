@@ -355,8 +355,7 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
             last_3d_err_ = 6u;
             return false;
         }
-        auto* p = reinterpret_cast<uint32_t*>(scene_buf_.ptr() + at);
-        for (uint32_t i = 0; i < bytes / 4u; ++i) p[i] = 0u;
+        __builtin_memset(scene_buf_.ptr() + at, 0, bytes);
         clean_buf(scene_buf_, at, bytes);
     }
 
