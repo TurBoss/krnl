@@ -110,7 +110,7 @@ constexpr uint16_t kCsRstClr           = 0x0002u;
 constexpr uint8_t  kTstCfgWriteOff     = 0x01u;
 constexpr uint8_t  kTstCfgWriteOn      = 0x02u;
 
-constexpr uint32_t kY2IsStatBmu        = 1u << 31;
+constexpr uint32_t kY2IsStatBmu        = 1u << 30;
 constexpr uint32_t kY2IsIrqMac1        = 1u << 1;
 constexpr uint32_t kY2IsIrqPhy1        = 1u << 2;
 constexpr uint32_t kY2IsBaseMask       = kY2IsStatBmu | kY2IsIrqMac1 | kY2IsIrqPhy1;
@@ -171,9 +171,9 @@ constexpr uint16_t kGmGpcrTxEna        = 1u << 12;
 
 constexpr uint16_t kGmRxcrUcfEna       = 1u << 15;
 constexpr uint16_t kGmRxcrMcfEna       = 1u << 14;
-constexpr uint16_t kGmSmiBusy          = 1u << 11;
-constexpr uint16_t kGmSmiReadValid     = 1u << 10;
-constexpr uint16_t kGmSmiOpRead        = 1u << 12;
+constexpr uint16_t kGmSmiBusy          = 1u << 3;
+constexpr uint16_t kGmSmiReadValid     = 1u << 4;
+constexpr uint16_t kGmSmiOpRead        = 1u << 5;
 
 // Marvell Alaska PHY registers
 constexpr uint16_t kPhyBmcr            = 0;
@@ -188,7 +188,7 @@ constexpr uint8_t  kLeOpPacket         = 0x41u;
 constexpr uint8_t  kLeOpRxStat         = 0x60u;
 constexpr uint8_t  kLeOpTxIndex        = 0x68u;
 constexpr uint8_t  kLeHwOwner          = 0x80u;
-constexpr uint32_t kGmrFsRxOk          = 1u << 7;
+constexpr uint32_t kGmrFsRxOk          = 1u << 8;
 
 // Ring sizes (power of two; all DMA allocated below 4 GiB so single 32-bit LE per packet)
 constexpr uint32_t kRxRing             = 64;
@@ -265,8 +265,8 @@ void delay_spin(uint32_t loops) {
 
 bool gm_phy_write(uintptr_t b, uint16_t reg, uint16_t val) {
     gm_w16(b, kGmSmiData, val);
-    // PHY address 0, write op (bit 12 = 0)
-    gm_w16(b, kGmSmiCtrl, static_cast<uint16_t>((reg & 0x1Fu) << 0));
+    // PHY address 0 (bits 15:11), reg address (bits 10:6), write op (bit 5 = 0)
+    gm_w16(b, kGmSmiCtrl, static_cast<uint16_t>((reg & 0x1Fu) << 6));
     for (uint32_t i = 0; i < 10000u; ++i) {
         if ((gm_r16(b, kGmSmiCtrl) & kGmSmiBusy) == 0) return true;
         delay_spin(20);
@@ -275,7 +275,7 @@ bool gm_phy_write(uintptr_t b, uint16_t reg, uint16_t val) {
 }
 
 bool gm_phy_read(uintptr_t b, uint16_t reg, uint16_t* out) {
-    gm_w16(b, kGmSmiCtrl, static_cast<uint16_t>(kGmSmiOpRead | (reg & 0x1Fu)));
+    gm_w16(b, kGmSmiCtrl, static_cast<uint16_t>(kGmSmiOpRead | ((reg & 0x1Fu) << 6)));
     for (uint32_t i = 0; i < 10000u; ++i) {
         const uint16_t st = gm_r16(b, kGmSmiCtrl);
         if ((st & kGmSmiBusy) == 0 && (st & kGmSmiReadValid) != 0) {
@@ -560,8 +560,7 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w16(mmio, kRegB0Ctst, kCsRstClr);
     w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOn);
     w8(mmio, kRegB2Y2ClkGate, 0);
-    w8(mmio, kRegB0PowerCtrl, 0xA9u); // VAUX off, VCC on
-    // Clear PCIe ASPM/L1 clock-gating bits in PCI_OUR_REG_4 (offset 0x84 in PCI cfg mirror -> 0x404? Keep safe: 0x380+0x44 = OUR_REG_1)
+    w8(mmio, kRegB0PowerCtrl, 0xA6u); // PC_VAUX_ENA | PC_VCC_ENA | PC_VAUX_OFF | PC_VCC_ON
     w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOff);
 
     // Master SW reset pulse
