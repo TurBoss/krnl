@@ -565,21 +565,52 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
                 return &d.base;
             }
         } else if (d.lvds_active) {
-            const uint32_t htotal = disp_r32(d.mmio, htotal_reg(d.active_pipe));
-            const uint32_t vtotal = disp_r32(d.mmio, vtotal_reg(d.active_pipe));
+            const Pipe pipe = d.active_pipe;
+            const uint32_t htotal = disp_r32(d.mmio, htotal_reg(pipe));
+            const uint32_t vtotal = disp_r32(d.mmio, vtotal_reg(pipe));
+            const uint32_t dpll   = disp_r32(d.mmio, dpll_reg(pipe));
+            const uint32_t fp0    = disp_r32(d.mmio, fp0_reg(pipe));
+            const uint32_t pfit   = disp_r32(d.mmio, kRegPfitCtrl);
+            const uint32_t ppst   = disp_r32(d.mmio, kRegPpStatus);
             const uint32_t panel_w = (htotal & 0xFFFu) + 1u;
             const uint32_t panel_h = (vtotal & 0xFFFu) + 1u;
             const uint32_t pitch_bytes = ((panel_w + 15u) & ~15u) * 4u;
             const size_t fb_bytes = static_cast<size_t>(pitch_bytes) * panel_h;
+            usr::KlogLine(ring)
+                .s("[poulsbo] bios pipe=").s(pipe == Pipe::kB ? "B" : "A")
+                .s(" dpll=0x").x(dpll, 8).s(" fp0=0x").x(fp0, 8)
+                .s(" lvds=0x").x(lvds, 8).s(" pfit=0x").x(pfit, 8)
+                .s(" pp=0x").x(ppst, 8)
+                .s(" htot=0x").x(htotal, 8).s(" vtot=0x").x(vtotal, 8);
             if (panel_w >= 320u && panel_w <= 4096u && panel_h >= 200u && panel_h <= 2160u &&
                 fb_bytes <= d.base.vram_bytes) {
-                const Pipe pipe = d.active_pipe;
+                // Transition cleanly from BIOS VGA text mode to native LVDS Pipe B scanout:
+                // stop VGA + plane + pipe, clear panel fitter, set DPLL_VGA_MODE_DIS, re-enable pipe + plane.
                 disp_w32(d.mmio, kRegVgaCntrl, kVgaDispDisable);
+                disp_w32(d.mmio, dsp_cntr_reg(pipe), 0u);
+                disp_w32(d.mmio, dsp_addr_reg(pipe), 0u);
+                intel_disp::wait_vblank(d.mmio, pipe);
+                disp_w32(d.mmio, pipe_conf_reg(pipe), 0u);
+                for (uint32_t i = 0; i < 50000u; ++i) {
+                    if ((disp_r32(d.mmio, pipe_conf_reg(pipe)) & kPipeConfState) == 0u) break;
+                }
                 if (pipe == Pipe::kB) disp_w32(d.mmio, kRegPfitCtrl, 0u);
+                if ((dpll & kDpllVgaModeDis) == 0u) {
+                    const uint32_t new_dpll = dpll | kDpllVgaModeDis | kDpllVcoEnable;
+                    disp_w32(d.mmio, fp0_reg(pipe), fp0);
+                    disp_w32(d.mmio, dpll_reg(pipe), new_dpll);
+                    (void)disp_r32(d.mmio, dpll_reg(pipe));
+                    spin_delay(40000u);
+                    disp_w32(d.mmio, dpll_reg(pipe), new_dpll);
+                    (void)disp_r32(d.mmio, dpll_reg(pipe));
+                    spin_delay(20000u);
+                }
                 disp_w32(d.mmio, pipe_src_reg(pipe), ((panel_w - 1u) << 16) | (panel_h - 1u));
                 disp_w32(d.mmio, dsp_size_reg(pipe), ((panel_h - 1u) << 16) | (panel_w - 1u));
                 disp_w32(d.mmio, dsp_pos_reg(pipe), 0u);
                 disp_w32(d.mmio, dsp_stride_reg(pipe), pitch_bytes);
+                disp_w32(d.mmio, pipe_conf_reg(pipe), kPipeConfEnable);
+                (void)disp_r32(d.mmio, pipe_conf_reg(pipe));
                 intel_disp::program_linear_palette(d.mmio, pipe);
                 intel_disp::wait_vblank(d.mmio, pipe);
                 uint32_t dspcntr = kDspPlaneEnable | kDspPlaneGammaEn | kDspPlaneBgrx888;
