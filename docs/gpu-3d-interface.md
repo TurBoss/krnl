@@ -19,10 +19,7 @@ factors and equations, stencil operations, wrap modes and `kPipeFixed*` flags; f
 A client gets this level only when it asks with `kPipeCapsFixed` in `DrmOp::kPipeCaps`. For all others such a card has
 `PipeLevel::kNone`, and gpu-srv refuses their pipe commands.
 
-**Rule: a fixed-function card offers what its hardware does, and nothing else.** No GLSL, no ARB programs, no Vulkan device
-(`vkEnumeratePhysicalDevices` finds none), and no higher GL version or extension that the CPU would have to draw. A driver
-reports only modes its hardware has, and libGL gets the version and the extensions from these caps. The software pipe is for
-displays without a 3D engine.
+**Rule: every GPU driver offers only the GL/Vulkan level and features its hardware supports, and nothing higher** (except important edge cases that genuinely improve the user experience — slow software-fallback slideshows are not usable). For a fixed-function card, that means no GLSL, no ARB programs, no Vulkan device (`vkEnumeratePhysicalDevices` finds none), and no higher GL version or extension that the CPU would have to draw. For a programmable GPU (e.g. GL 2.1 / SM3 like PowerVR SGX535), report `PipeCaps` matching the hardware's actual level and limits rather than inheriting the software pipe's GL 4.5 / Vulkan caps. A driver reports only modes its hardware has, and libGL gets the version and the extensions from these caps. The software pipe is for displays without a 3D engine.
 
 What the hardware lacks is not drawn by a software rasterizer. The CPU only does the small things programs rely on:
 vertex work, texture format conversion, mipmap reduction. A mode outside the caps uses the closest one of the hardware
