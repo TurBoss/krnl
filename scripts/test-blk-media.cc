@@ -52,8 +52,8 @@ int main() {
     CHECK(first && first->parts.size() == 1 && first->parts[0].start == 8);
     CHECK(g_opens.claim(0, 0, dev.sectors, true) > 0);
     uint8_t bytes[512]{};
-    CHECK(cached_io(*first, false, 16, bytes, 1) && bytes[0] == 1);
-    CHECK(cached_io(*first, true, 24, bytes, 1) && g_cache.stats().dirty_slots == 1);
+    CHECK(cached_io(*first, false, 16u * 512u, bytes, 512u) && bytes[0] == 1);
+    CHECK(cached_io(*first, true, 24u * 512u, bytes, 512u) && g_cache.stats().dirty_slots == 1);
     poll_slots();
     CHECK(find_disk(0) == first && fake::served == 3);
     // Change directly between samples, leaving both clean and dirty cache entries.
@@ -64,8 +64,8 @@ int main() {
     poll_slots();
     Disk* second = find_disk(0);
     CHECK(second && second->parts.size() == 1 && second->parts[0].start == 16 && dev.sectors == 2048);
-    CHECK(cached_io(*second, false, 16, bytes, 1) && bytes[0] == 2);
-    CHECK(cached_io(*second, false, 24, bytes, 1) && bytes[0] == 2);
+    CHECK(cached_io(*second, false, 16u * 512u, bytes, 512u) && bytes[0] == 2);
+    CHECK(cached_io(*second, false, 24u * 512u, bytes, 512u) && bytes[0] == 2);
     CHECK(sync_disk(*second) && !writes);
     card = 0;
     poll_slots();

@@ -219,8 +219,8 @@ void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c, ByteQueue* rx_stage = n
 #endif
 }
 
-abi::IoRing* g_cons_ring = nullptr;
-int32_t g_klog_fd = -1;
+[[maybe_unused]] abi::IoRing* g_cons_ring = nullptr;
+[[maybe_unused]] int32_t g_klog_fd = -1;
 bool g_com1_absent = false;
 
 void hw_write(const abi::ConsoleDevInfo& dev, const char* s, size_t len, ByteQueue* rx_stage = nullptr) {
