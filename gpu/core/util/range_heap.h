@@ -55,6 +55,22 @@ public:
         return 0;
     }
 
+    // Remove any free space below new_base (e.g. when a mode switch grows the front buffer).
+    void reserve_below(uint64_t new_base) {
+        while (free_ && free_->base < new_base) {
+            Node* n = free_;
+            if (n->base + n->size <= new_base) {
+                free_ = n->next;
+                usr::free(n);
+            } else {
+                const uint64_t cut = new_base - n->base;
+                n->base = new_base;
+                n->size -= cut;
+                break;
+            }
+        }
+    }
+
     void release(uint64_t base, uint64_t size) {
         size = (size + 255) & ~uint64_t{255};
         Node** pp = &free_;

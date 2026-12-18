@@ -1623,10 +1623,12 @@ static void lost_watch(fb::FbDev* dev) {
 }
 
 static uint64_t g_vram_heap_base = 0;
-static bool vram_mode_fits(uint32_t w, uint32_t h, uint32_t bpp) {
+static bool vram_mode_fits(fb::FbDev* dev, uint32_t w, uint32_t h, uint32_t bpp) {
     if (!g_vram_heap_end || !w || !h) return true;
-    const uint64_t need = (uint64_t{w} * h * (bpp / 8u) + 4095u) & ~uint64_t{4095};
+    const uint64_t pitch = ((uint64_t{w} + 63u) & ~uint64_t{63}) * (bpp / 8u);
+    const uint64_t need = (pitch * h + 4095u) & ~uint64_t{4095};
     if (need <= g_vram_heap_base) return true;
+    if (g_retiring.size()) vram_reap(dev, true);
     for (const GemBo& bo : g_gem_bos) {
         if (bo.used && bo.in_vram && !bo.sys && bo.vram_off < need) return false;
     }
@@ -1634,6 +1636,15 @@ static bool vram_mode_fits(uint32_t w, uint32_t h, uint32_t bpp) {
         if (!r.sys && r.vram_off < need) return false;
     }
     return true;
+}
+
+static void vram_mode_commit(fb::FbDev* dev) {
+    if (!g_vram_heap_end) return;
+    const uint64_t need = (dev->fb_bytes + 4095u) & ~uint64_t{4095};
+    if (need > g_vram_heap_base) {
+        g_vram_heap.reserve_below(need);
+        g_vram_heap_base = need;
+    }
 }
 
 // Also the driver's own allocations: no reaping here, hw_vram_free must not run inside the driver
@@ -2108,11 +2119,12 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         if (req.width != 0 && req.height != 0 &&
             (req.width != dev->width || req.height != dev->height) && dev->hw_set_mode) {
             const uint32_t mbpp = req.bpp ? req.bpp : 32u;
-            if (!vram_mode_fits(req.width, req.height, mbpp) || !dev->hw_set_mode(dev, req.width, req.height, mbpp)) {
+            if (!vram_mode_fits(dev, req.width, req.height, mbpp) || !dev->hw_set_mode(dev, req.width, req.height, mbpp)) {
                 resp.status = abi::kErrInval;
                 cctx.last_resp = resp;
                 return;
             }
+            vram_mode_commit(dev);
             resp.width = dev->width;
             resp.height = dev->height;
             resp.pitch = dev->pitch;
@@ -2838,7 +2850,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     size_t pos = 5;
                     const uint32_t mw = parse_dec(buf, msg.len, &pos);
                     const uint32_t mh = parse_dec(buf, msg.len, &pos);
-                    if (dev->hw_set_mode && vram_mode_fits(mw, mh, 32u) && dev->hw_set_mode(dev, mw, mh, 32u)) {
+                    if (dev->hw_set_mode && vram_mode_fits(dev, mw, mh, 32u) && dev->hw_set_mode(dev, mw, mh, 32u)) {
+                        vram_mode_commit(dev);
                         g_active_crtc_handle = 0u;
                         reply_code = static_cast<int32_t>(msg.len);
                     } else {

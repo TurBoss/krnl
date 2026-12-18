@@ -3,6 +3,7 @@
 #include "drivers/amd-rdna/rdna_device.h"
 #include "drivers/amd-rdna/rdna_gfx11.h"
 #include "drivers/amd-rdna/rdna_smu.h"
+#include "drivers/amd-rdna/rdna_dcn.h"
 #include "drivers/amd-rdna/rdna_fw.h"
 #include "drivers/common/wc_read.h"
 
@@ -84,24 +85,8 @@ void status(FbDev* self, gpu::Vec<char>& out) {
         hex(" mm_sys_low=", d.read(mm + 5));
         hex(" mm_sys_high=", d.read(mm + 6));
         hex(" mm_fb_offset=", d.read(mm - 0x15));
-        // DCN 3.2 segment 2: VM FB location, then per pipe HUBP and OTG state.
-        if (const uint32_t dcn = d.ip.base(kHwDmu, 2)) {
-            hex(" dcn_fb_base=", d.read(dcn + 0x475));
-            hex(" dcn_fb_top=", d.read(dcn + 0x476));
-            hex(" dcn_fb_offset=", d.read(dcn + 0x477));
-            for (uint32_t pipe = 0; pipe < 4; ++pipe) {
-                const uint32_t hubp = dcn + pipe * 0xdc, otg = dcn + pipe * 0x80;
-                hex(" otg_cntl=", d.read(otg + 0x1b41));
-                hex(" otg_h=", d.read(otg + 0x1b2a));
-                hex(" otg_v=", d.read(otg + 0x1b2f));
-                hex(" hubp_cfg=", d.read(hubp + 0x5e5));
-                hex(" hubp_tiling=", d.read(hubp + 0x5e7));
-                hex(" hubp_size=", d.read(hubp + 0x5ea));
-                hex(" hubp_pitch=", d.read(hubp + 0x607));
-                hex(" hubp_addr=", d.read(hubp + 0x60a));
-                hex(" hubp_addr_hi=", d.read(hubp + 0x60b));
-            }
-        }
+        // DCN 3.2 segment 2: VM FB location, active pipe OTG/HUBP/DSCL/DIG state.
+        dcn_status(d, out);
         // GC registers are only valid once the RLC has booted the IMU and GFX.
         if (!d.gc_on) return;
     }
@@ -256,12 +241,13 @@ const char* start(Device& d, const Chip& chip, uint64_t visible, uint64_t front_
     d.bytes = firmware_floor;
     if (gfx11) {
         if (const char* why = gfx11_init(d, fresh)) return why;
+        dcn_init(d, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram));
     }
     if (const char* why = attach_compute(d)) return why;
     attach_raster(d);
     // Expose only the gap between the front buffer and the lowest private
     // allocation. All BO offsets used by the server are relative to pixels.
-    if (d.base.pipe_raster || d.base.pipe_draw) expose_vram(d);
+    if (d.base.pipe_raster || d.base.pipe_draw || d.dcn.active) expose_vram(d);
     return nullptr;
 }
 
@@ -298,7 +284,9 @@ FbDev* probe(Device& d, abi::IoRing& ring, const abi::PciDevInfo& p, const Chip&
 } // namespace
 
 void expose_vram(Device& d) {
-    d.base.vram_bytes = d.bytes - (reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram);
+    const uint32_t fb_off = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram);
+    const uint32_t reserve = (d.isa == Isa::kGfx11 && !d.base.pipe_draw) ? (32u << 20) : 0u;
+    d.base.vram_bytes = d.bytes > fb_off + reserve ? d.bytes - fb_off - reserve : d.base.fb_bytes;
     d.base.tex_pitch_align = 256;
 }
 } // namespace rdna
