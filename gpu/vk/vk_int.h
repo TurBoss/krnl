@@ -88,6 +88,7 @@ void* window_get(uint8_t*& data, uint32_t& id, size_t& bytes);
 void window_put(void* slot);
 struct DrmFile; // an open of the device: a gpu-srv client of its own; nullptr: the instance's
 bool window_call(void* slot, DrmFile* f, const abi::DrmReq& req, abi::DrmResp* resp);
+bool window_submit_inline(void* slot, DrmFile* f, uint32_t cs_bytes);
 DrmFile* drm_file_open(); // nullptr on failure
 void drm_file_close(DrmFile* f);
 // A window shared with gpu-srv for the calling thread while it lives; the first sizeof(DrmReq) bytes carry the
@@ -105,6 +106,7 @@ struct Window {
     uint8_t* payload() const { return data + sizeof(abi::DrmReq); }
     size_t payload_bytes() const { return bytes > sizeof(abi::DrmReq) ? bytes - sizeof(abi::DrmReq) : 0; }
     bool call(const abi::DrmReq& req, abi::DrmResp* resp) { return window_call(slot, file, req, resp); } // true: status 0
+    bool submit_inline(uint32_t cs_bytes) { return window_submit_inline(slot, file, cs_bytes); }
 };
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp, DrmFile* f = nullptr); // without payload; true: status 0
 uint8_t* buf_map(uint32_t shm_id, size_t bytes);              // pages of a buffer shared with the GPU (kDrmCapShmBuffer)

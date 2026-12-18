@@ -13,7 +13,7 @@ namespace vki {
 
 namespace {
 
-constexpr size_t kChunk = 32u * 1024u; // payload bytes per kBufWrite / kPipeShaderCreate
+constexpr size_t kChunk = 60u * 1024u; // payload bytes per kBufWrite / kPipeShaderCreate
 
 constexpr size_t cs_cap() { return kWindowBytes - sizeof(abi::DrmReq); }
 
@@ -23,21 +23,17 @@ bool cs_flush(VkDevice_T& d) {
     Vec<uint32_t>& w = d.cs.words;
     if (w.empty()) return true;
     Window win(d.file);
-    if (!win.slot || win.payload_bytes() < w.size() * 4u) return ++d.cs.errors, w.clear(), false;
+    const uint32_t bytes = static_cast<uint32_t>(w.size() * 4u);
+    if (!win.slot || win.payload_bytes() < bytes) return ++d.cs.errors, w.clear(), false;
     uint8_t* dst = win.payload();
     for (size_t i = 0; i < w.size(); ++i) abi::wr_le32(dst + i * 4u, w[i]);
-    abi::DrmReq req{};
-    req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
-    req.cs_shm_id = win.id, req.cs_shm_off = sizeof(abi::DrmReq), req.cs_bytes = static_cast<uint32_t>(w.size() * 4u);
     w.clear();
     d.cs.idle = false, ++d.cs.sent;
-    abi::DrmResp resp{};
-    if (!win.call(req, &resp)) {
+    if (!win.submit_inline(bytes)) {
         ++d.cs.errors;
-        d.cs.lost |= !resp.status; // no answer
+        d.cs.lost = true;
         return false;
     }
-    d.cs.lost |= resp.size != d.cs.losses;
     return true;
 }
 
