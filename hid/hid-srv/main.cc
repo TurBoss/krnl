@@ -124,6 +124,26 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
     abi::IpcMsg msg{};
     const bool hw_poll = (drv && drv->hw_present && drv->poll_hw);
+    uint32_t kbd_clients = 0;
+    int32_t consctl_fd = -1;
+    const auto forward_to_cons = [&]() {
+        if (kbd_clients != 0 || state.kbd.count() == 0) return;
+        if (consctl_fd < 0) consctl_fd = usr::p9_open(ring, "/dev/consctl", abi::kOpenWrite);
+        char buf[7 + 32] = {'i', 'n', 'j', 'e', 'c', 't', ' '};
+        size_t n = 0;
+        abi::InputEvent ev{};
+        while (n < 32u && state.kbd.pop_bytes(reinterpret_cast<char*>(&ev), sizeof(ev)) == sizeof(ev)) {
+            if (ev.value != 1) continue;
+            char ch = static_cast<char>(ev.ascii);
+            if ((ev.mods & abi::kModCtrl) && ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 1);
+            else if ((ev.mods & abi::kModCtrl) && ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 1);
+            if (ch != 0) buf[7u + n++] = ch;
+        }
+        if (n > 0 && consctl_fd >= 0) {
+            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(consctl_fd),
+                                                     reinterpret_cast<uintptr_t>(buf), 7u + n, 0, 106));
+        }
+    };
     for (;;) {
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
         if (hw_poll) {
@@ -133,6 +153,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 recv.offset = drv->arm(drv);
             }
             drv->poll_hw(drv, ring, sink);
+            forward_to_cons();
             if (drv->poll_ms) { // the driver sees by itself which interrupts arrive
                 recv.op_flags |= abi::kIpcRecvTimeout;
                 recv.aux[1] = drv->poll_ms;
@@ -144,7 +165,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         polled.update(ring, events_of);
         const int32_t r = usr::ipc_recv(ring, recv);
         if (r <= 0) continue;
-        if (hw_poll) drv->poll_hw(drv, ring, sink);
+        if (hw_poll) {
+            drv->poll_hw(drv, ring, sink);
+            forward_to_cons();
+        }
 
         const int32_t ep = static_cast<int32_t>(usr::msg_endpoint(msg));
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kPoll)) {
@@ -157,6 +181,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             // The kernel sends this notification on the last reference, also on exit.
             polled.closed(msg);
             readers.close(msg.fid);
+            if (ep == ep_kbd && kbd_clients > 0) --kbd_clients;
             if (queue.owner == msg.fid) {
                 queue.owner = 0;
                 queue.head = queue.tail; // Do not deliver leftover input to the terminal.
@@ -172,6 +197,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 readers[slot].used = true;
                 reply_code = slot + 1;
                 if (exclusive) queue.owner = static_cast<uint32_t>(reply_code);
+                if (ep == ep_kbd) ++kbd_clients;
             } else {
                 reply_code = abi::kErrNoMem;
             }

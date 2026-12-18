@@ -357,12 +357,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
 #ifdef KRNL_GUI
     // Graphical desktop/terminal boot: start the devices, then term (-> sh over PTY).
+    // If no display device is available (e.g. legacy VGA text mode), fall back to sh on /dev/cons.
     daemons[5].pid = spawn_with_caps(ring, daemons[5].name, daemons[5].caps, abi::kSpawnServer);
     daemons[6].pid = spawn_with_caps(ring, daemons[6].name, daemons[6].caps, abi::kSpawnServer);
-    // Without a client the kernel powers off, and a driver may take a while to set up the display.
     if (daemons[6].pid >= 0) wait_for_service(ring, "/dev/dri/card0", daemons[6].pid);
-    (void)spawn_with_caps(ring, "term", abi::kCapSpawn | abi::kCapBind, 0);
+    const int32_t dri_fd = usr::p9_open(ring, "/dev/dri/card0", abi::kOpenRead);
+    if (dri_fd >= 0) {
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(dri_fd), 0, 0, 0, 13));
+        (void)spawn_with_caps(ring, "term", abi::kCapSpawn | abi::kCapBind, 0);
+    } else {
+        (void)spawn_with_caps(ring, "sh", abi::kCapSuper | abi::kCapSpawn | abi::kCapBind, 0);
+    }
 #else
+#ifdef KRNL_INTERACTIVE
+    daemons[5].pid = spawn_with_caps(ring, daemons[5].name, daemons[5].caps, abi::kSpawnServer);
+#endif
     // 4. Spawn initial client workloads (hello=#6 + Plan 9 shell sh=#7) in a single atomic ring batch
     // so hello (#6) cannot preempt init and claim PID #7 before sh is spawned on slower targets.
     {
