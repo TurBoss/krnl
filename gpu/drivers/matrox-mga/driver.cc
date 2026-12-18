@@ -5,6 +5,7 @@
 #include "abi/cursor.h"
 #include "abi/drm.h"
 #include "common/klog.h"
+#include "drivers/common/agp.h"
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
 #include "drivers/common/x86_simd.h"
@@ -291,6 +292,7 @@ struct MgaDev {
     uint32_t  crtc2_vram_off = 0;
 
     // AGP GART / AGP 2x/4x DMA preparation state (stays on PCI DMA when chipset GART is absent)
+    agp::AgpBridge agp_bridge{};
     bool      agp_capable = false;
     bool      agp_enabled = false;
     uint8_t   agp_rate = 0;       // 0 = PCI, 1/2/4 = AGP 1x/2x/4x
@@ -2974,6 +2976,12 @@ void mga_hw_status(FbDev* self, gpu::Vec<char>& out) {
     if (m->agp_enabled) {
         append_u(m->agp_rate);
         append(m->agp_sba ? "x+sba" : "x");
+    } else if (m->agp_bridge.present) {
+        append(m->agp_capable ? "ready(" : "pci(");
+        append(m->agp_bridge.name ? m->agp_bridge.name : "gart");
+        append("/");
+        append_u(static_cast<uint32_t>(m->agp_bridge.aper_size >> 20));
+        append("M)");
     } else if (m->agp_capable) {
         append("ready(pci)");
     } else {
@@ -3002,8 +3010,9 @@ bool mga_hw_set(FbDev* self, const char* key, size_t len, uint32_t value) {
     return false;
 }
 
-// Probe AGP capability from PCI device ID / G400 AGP PLL register and prepare AGP 2x/4x configuration.
+// Probe AGP capability from PCI device ID / G400 AGP PLL register and detect chipset AGP GART bridge.
 void mga_agp_probe(MgaDev* m, const abi::PciDevInfo& pinfo) {
+    m->agp_bridge = {};
     m->agp_capable = false;
     m->agp_enabled = false;
     m->agp_rate = 0u;
@@ -3011,6 +3020,10 @@ void mga_agp_probe(MgaDev* m, const abi::PciDevInfo& pinfo) {
     m->agp_aper_pa = 0u;
     m->agp_aper_size = 0u;
     m->agp_dma_flag = 0u;
+    if (m->ring && agp::probe(*m->ring, &m->agp_bridge)) {
+        m->agp_aper_pa = static_cast<uint32_t>(m->agp_bridge.aper_pa);
+        m->agp_aper_size = static_cast<uint32_t>(m->agp_bridge.aper_size);
+    }
     if (mga_is_storm(m)) {
         m->agp_capable = (pinfo.device == abi::kPciDevMatrox2164W_AGP);
         return;
