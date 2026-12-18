@@ -102,7 +102,8 @@ void psb_sgx_dma_free_page(void* ctx, uintptr_t va) {
     (void)usr::ring_call(*d->ring, usr::make_sqe(abi::OpCode::kUnmap, 0, va, pvr::sgx::kMmuPageBytes, 0, 142));
 }
 
-bool psb_sgx_dma_alloc_buf(void* ctx, uint32_t pages, uint32_t* out_pas, uintptr_t& out_va, uint32_t& out_handle) {
+bool psb_sgx_dma_alloc_buf(void* ctx, uint32_t pages, uint32_t* out_pas,
+                           uintptr_t& out_va, uint32_t& out_handle, bool want_wc) {
     auto* d = reinterpret_cast<PoulsboDev*>(ctx);
     if (!d || !d->ring || pages == 0u || !out_pas) return false;
     abi::IoRing& ring = *d->ring;
@@ -114,7 +115,8 @@ bool psb_sgx_dma_alloc_buf(void* ctx, uint32_t pages, uint32_t* out_pas, uintptr
     const int32_t id = usr::ring_call(ring, create);
     if (id <= 0) return false;
 
-    const uintptr_t va = usr::shm_map(ring, static_cast<uint32_t>(id), static_cast<uint32_t>(bytes));
+    const uint32_t map_flags = want_wc ? abi::kMapWc : 0u;
+    const uintptr_t va = usr::shm_map(ring, static_cast<uint32_t>(id), static_cast<uint32_t>(bytes), map_flags);
     if (va == 0) {
         usr::shm_unmap(ring, static_cast<uint32_t>(id));
         return false;

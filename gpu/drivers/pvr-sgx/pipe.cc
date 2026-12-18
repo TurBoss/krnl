@@ -203,6 +203,9 @@ bool Pipe::init(Device* dev, bool scanout_in_sgx_surface0) {
     hw_draws_ = 0u;
     hw_clears_ = 0u;
     hw_presents_ = 0u;
+    usse_cursor_ = kUsseFragPoolOff;
+    frag_cache_count_ = 0u;
+    usse_dirty_ = false;
     reset_pass_buffers();
     return dev_ && dev_->threed_ready();
 }
@@ -220,13 +223,11 @@ void Pipe::attach(fb::FbDev& fb) {
 }
 
 void Pipe::reset_pass_buffers() {
-    ndraws_         = 0u;
-    vtx_cursor_     = kVtxDataOff;
-    idx_cursor_     = kVtxIdxOff;
-    usse_cursor_    = kUsseFragPoolOff;
-    tex_cursor_     = 4096u;
-    last_frag_off_  = 0u;
-    last_frag_size_ = 0u;
+    ndraws_          = 0u;
+    vtx_cursor_      = kVtxDataOff;
+    idx_cursor_      = kVtxIdxOff;
+    tex_cursor_      = 4096u;
+    tex_cache_count_ = 0u;
 }
 
 bool Pipe::copy_target_to_host() {
@@ -354,7 +355,7 @@ bool Pipe::execute_pass(bool for_cpu_read) {
 
     // Clean any uploaded textures in tex_buf_
     if (tex_cursor_ > 4096u) {
-        dev_->clean_cache(dev_->tex_buf() + 4096u, tex_cursor_ - 4096u);
+        dev_->clean_tex(4096u, tex_cursor_ - 4096u);
     }
 
     FrameConfig cfg{};
@@ -379,10 +380,11 @@ bool Pipe::execute_pass(bool for_cpu_read) {
     cfg.sc_h             = pass_scissor_.h;
     cfg.vtx_dirty_bytes  = (vtx_cursor_ > kVtxDataOff) ? (vtx_cursor_ - kVtxDataOff) : 0u;
     cfg.idx_dirty_bytes  = (idx_cursor_ > kVtxIdxOff) ? (idx_cursor_ - kVtxIdxOff) : 0u;
-    cfg.usse_dirty_bytes = (usse_cursor_ > kUsseFragPoolOff) ? (usse_cursor_ - kUsseFragPoolOff) : 0u;
+    cfg.usse_dirty_bytes = usse_dirty_ ? (usse_cursor_ - kUsseFragPoolOff) : 0u;
     cfg.inval_target_cpu = for_cpu_read;
 
     const bool ok = dev_->submit_3d(cfg, draws_, ndraws_);
+    usse_dirty_ = false;
     if (ok) {
         resident_valid_        = true;
         resident_cpu_inval_    = for_cpu_read;
@@ -436,10 +438,6 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
     if (!fmt_ok) return false;
     const uint32_t bpp = format_bpp(hw_fmt);
     const uint32_t hw_stride = linear_stride(hw_fmt, t.width);
-    const uint32_t hw_bytes = hw_stride * t.height;
-    const uint32_t aligned_off = (tex_cursor_ + 63u) & ~63u;
-    if (aligned_off + hw_bytes > dev_->tex_bytes()) return false;
-
     const uint32_t src_pitch = P::linear_pitch(t, t.base_level);
     const uint64_t src_off = P::linear_offset(t, t.base_level, t.first_layer);
     const uint32_t row_bytes = t.width * bpp;
@@ -448,11 +446,30 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
     }
 
     const auto* src_base = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(t.mem.vram + src_off));
-    uint8_t* dst_base = dev_->tex_buf() + aligned_off;
-    for (uint32_t y = 0; y < t.height; ++y) {
-        __builtin_memcpy(dst_base + static_cast<size_t>(y) * hw_stride,
-                         src_base + static_cast<size_t>(y) * src_pitch,
-                         row_bytes);
+    uint32_t gpu_va = 0u;
+    for (uint32_t i = 0u; i < tex_cache_count_; ++i) {
+        const auto& e = tex_cache_[i];
+        if (e.src_base == src_base && e.width == t.width && e.height == t.height &&
+            e.src_pitch == src_pitch && e.hw_fmt == hw_fmt) {
+            gpu_va = e.gpu_va;
+            break;
+        }
+    }
+    if (gpu_va == 0u) {
+        const uint32_t hw_bytes = hw_stride * t.height;
+        const uint32_t aligned_off = (tex_cursor_ + 63u) & ~63u;
+        if (aligned_off + hw_bytes > dev_->tex_bytes()) return false;
+        uint8_t* dst_base = dev_->tex_buf() + aligned_off;
+        for (uint32_t y = 0; y < t.height; ++y) {
+            __builtin_memcpy(dst_base + static_cast<size_t>(y) * hw_stride,
+                             src_base + static_cast<size_t>(y) * src_pitch,
+                             row_bytes);
+        }
+        gpu_va = kTexBaseVa + aligned_off;
+        tex_cursor_ = aligned_off + hw_bytes;
+        if (tex_cache_count_ < kTexCacheSize) {
+            tex_cache_[tex_cache_count_++] = TexCacheEntry{src_base, t.width, t.height, src_pitch, hw_fmt, gpu_va};
+        }
     }
 
     bool wrap_ok = true;
@@ -470,10 +487,9 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
     uint32_t w0 = 0u, w1 = 0u;
     if (!tex_state_mode(w0, w1, sd, kTexCtlCapture)) return false;
 
-    out_unit.gpu_va = kTexBaseVa + aligned_off;
+    out_unit.gpu_va = gpu_va;
     out_unit.ctl    = w0;
     out_unit.fmt    = w1;
-    tex_cursor_     = aligned_off + hw_bytes;
     return true;
 }
 
@@ -842,22 +858,39 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
         return Result::kSubmitted;
     }
 
-    // 7. Upload compiled fragment shader to USSE pool (deduplicate identical consecutive shaders).
+    // 7. Look up or upload USSE fragment shader in persistent cross-frame cache.
     uint32_t frag_size = 0u;
     uint32_t frag_off = 0u;
-    bool same_frag = (last_frag_off_ != 0u && cf.ninsns == last_frag_.ninsns && cf.ntemps == last_frag_.ntemps);
-    for (uint32_t i = 0; same_frag && i < cf.ninsns; ++i) {
-        if (cf.code[i] != last_frag_.code[i]) same_frag = false;
+    for (uint32_t i = 0u; i < frag_cache_count_; ++i) {
+        const auto& e = frag_cache_[i];
+        if (e.cf.ninsns == cf.ninsns && e.cf.ntemps == cf.ntemps) {
+            bool match = true;
+            for (uint32_t k = 0u; k < cf.ninsns; ++k) {
+                if (e.cf.code[k] != cf.code[k]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                frag_off  = e.off;
+                frag_size = e.size;
+                break;
+            }
+        }
     }
-    if (same_frag) {
-        frag_off  = last_frag_off_;
-        frag_size = last_frag_size_;
-    } else {
+    if (frag_off == 0u) {
         frag_off = frame_upload_frag(dev_->usse_buf(), usse_cursor_, cf.code, cf.ninsns, frag_size);
+        if (!frag_off && ndraws_ == 0u) {
+            // Pool full at pass boundary: reset persistent cache cleanly and retry.
+            usse_cursor_ = kUsseFragPoolOff;
+            frag_cache_count_ = 0u;
+            frag_off = frame_upload_frag(dev_->usse_buf(), usse_cursor_, cf.code, cf.ninsns, frag_size);
+        }
         if (!frag_off) return decline_clean();
-        last_frag_      = cf;
-        last_frag_off_  = frag_off;
-        last_frag_size_ = frag_size;
+        usse_dirty_ = true;
+        if (frag_cache_count_ < kFragCacheSize) {
+            frag_cache_[frag_cache_count_++] = FragCacheEntry{cf, frag_off, frag_size};
+        }
     }
 
     if (z_en && !pass_zs_.valid()) pass_zs_ = st.zs;

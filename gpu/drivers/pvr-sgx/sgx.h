@@ -25,7 +25,7 @@ struct PlatformOps {
     // Optional multi-page scatter-gather DMA buffer allocator (contiguous CPU VA, <4 GiB PAs).
     // Required for 3D rendering; if nullptr, 2D-only mode is used.
     bool     (*dma_alloc_buf)(void* ctx, uint32_t pages, uint32_t* out_pas,
-                              uintptr_t& out_va, uint32_t& out_handle) = nullptr;
+                              uintptr_t& out_va, uint32_t& out_handle, bool want_wc) = nullptr;
     void     (*dma_free_buf)(void* ctx, uint32_t handle, uintptr_t va, uint32_t pages) = nullptr;
     void     (*cache_clean)(void* ctx, const void* addr, size_t bytes) = nullptr;
     void     (*cache_invalidate)(void* ctx, const void* addr, size_t bytes) = nullptr;
@@ -36,6 +36,7 @@ struct DmaBuf {
     uint32_t  gpu_va = 0u;
     uint32_t  pages  = 0u;
     uint32_t  handle = 0u;
+    bool      wc     = false;
 
     bool     valid() const { return cpu_va != 0u && pages != 0u; }
     uint32_t bytes() const { return pages * kMmuPageBytes; }
@@ -79,6 +80,7 @@ public:
     uint8_t*  depth_buf()  const { return depth_buf_.ptr(); }
     uint32_t  depth_bytes() const { return depth_buf_.bytes(); }
     void      clean_cache(const void* addr, size_t bytes) const;
+    void      clean_tex(size_t off, size_t bytes) const;
     void      inval_cache(const void* addr, size_t bytes) const;
 
     bool        ready() const { return ready_; }
@@ -98,7 +100,8 @@ public:
     uint32_t    last_fault_stat() const { return last_fault_stat_; }
 
 private:
-    bool alloc_dma_buf(DmaBuf& buf, uint32_t gpu_va, uint32_t bytes, bool cached = false);
+    bool alloc_dma_buf(DmaBuf& buf, uint32_t gpu_va, uint32_t bytes, bool cached = false, bool want_wc = false);
+    void clean_buf(const DmaBuf& buf, size_t off, size_t bytes) const;
     void free_dma_buf(DmaBuf& buf);
     bool oom_cycle(const FrameStreams& streams, uint32_t& fire_flags);
     bool threed_self_test();

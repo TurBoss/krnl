@@ -50,7 +50,25 @@ void Device::inval_cache(const void* addr, size_t bytes) const {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 }
 
-bool Device::alloc_dma_buf(DmaBuf& buf, uint32_t gpu_va, uint32_t bytes, bool cached) {
+void Device::clean_buf(const DmaBuf& buf, size_t off, size_t bytes) const {
+    if (!buf.valid() || bytes == 0u) return;
+    if (buf.wc) {
+        // Write-combining mapping bypasses CPU cache; drain WC fill buffers with a store fence.
+#if defined(__i386__) || defined(__x86_64__)
+        asm volatile("sfence" ::: "memory");
+#else
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+        return;
+    }
+    clean_cache(buf.ptr() + off, bytes);
+}
+
+void Device::clean_tex(size_t off, size_t bytes) const {
+    clean_buf(tex_buf_, off, bytes);
+}
+
+bool Device::alloc_dma_buf(DmaBuf& buf, uint32_t gpu_va, uint32_t bytes, bool cached, bool want_wc) {
     if (!ops_.dma_alloc_buf || !mmu_.valid() || bytes == 0u) return false;
     const uint32_t pages = (bytes + kMmuPageBytes - 1u) >> kMmuPteShift;
     if (pages == 0u || pages > 16384u) return false;
@@ -59,7 +77,7 @@ bool Device::alloc_dma_buf(DmaBuf& buf, uint32_t gpu_va, uint32_t bytes, bool ca
     static uint32_t s_pas[16384];
     uintptr_t cpu_va = 0u;
     uint32_t handle = 0u;
-    if (!ops_.dma_alloc_buf(ops_.ctx, pages, s_pas, cpu_va, handle) || cpu_va == 0u) {
+    if (!ops_.dma_alloc_buf(ops_.ctx, pages, s_pas, cpu_va, handle, want_wc) || cpu_va == 0u) {
         return false;
     }
 
@@ -77,8 +95,9 @@ bool Device::alloc_dma_buf(DmaBuf& buf, uint32_t gpu_va, uint32_t bytes, bool ca
     buf.gpu_va = gpu_va;
     buf.pages  = pages;
     buf.handle = handle;
+    buf.wc     = want_wc;
     // Flush dirty WB cache lines left by kernel zero-fill so later CPU L2 evictions
-    // cannot overwrite non-coherent SGX535 DMA writes in RAM.
+    // cannot overwrite non-coherent SGX535 DMA writes in RAM or alias WC writes.
     clean_cache(buf.ptr(), static_cast<size_t>(pages) * kMmuPageBytes);
     return true;
 }
@@ -170,29 +189,30 @@ bool Device::init_3d() {
     if (threed_ready_) return true;
 
     // Allocate fixed SGX 3D DMA buffers and map into their dedicated hardware requestor windows.
-    if (!alloc_dma_buf(param_buf_, kParamBaseVa, kParamDefaultBytes, false)) {
-        if (!alloc_dma_buf(param_buf_, kParamBaseVa, kParamMinBytes, false)) return false;
+    // Write-only GPU-read buffers use PAT write-combining (WC) to eliminate per-frame clflush overhead.
+    if (!alloc_dma_buf(param_buf_, kParamBaseVa, kParamDefaultBytes, false, false)) {
+        if (!alloc_dma_buf(param_buf_, kParamBaseVa, kParamMinBytes, false, false)) return false;
     }
     const uint32_t pt_bytes = dpm_pt_bytes(kParamBaseVa, param_buf_.pages);
-    if (!alloc_dma_buf(dpm_pt_buf_, kDpmPtBaseVa, pt_bytes, false) ||
-        !alloc_dma_buf(oom_pt_buf_, kOomPtBaseVa, kMmuPageBytes, false) ||
-        !alloc_dma_buf(scene_buf_, kSceneBaseVa, kSceneMaxBytes, false) ||
-        !alloc_dma_buf(heap_buf_, kHeapBaseVa, kHeapBytes, false) ||
-        !alloc_dma_buf(usse_buf_, kUsseBaseVa, kUsseBytes, false) ||
-        !alloc_dma_buf(rastgeom_buf_, kRastgeomBaseVa, kRastgeomBytes, false) ||
-        !alloc_dma_buf(vtx_buf_, kVtxBaseVa, kVtxBytes, false) ||
-        !alloc_dma_buf(tex_buf_, kTexBaseVa, kTexPoolBytes, false)) {
+    if (!alloc_dma_buf(dpm_pt_buf_, kDpmPtBaseVa, pt_bytes, false, true) ||
+        !alloc_dma_buf(oom_pt_buf_, kOomPtBaseVa, kMmuPageBytes, false, false) ||
+        !alloc_dma_buf(scene_buf_, kSceneBaseVa, kSceneMaxBytes, false, true) ||
+        !alloc_dma_buf(heap_buf_, kHeapBaseVa, kHeapBytes, false, true) ||
+        !alloc_dma_buf(usse_buf_, kUsseBaseVa, kUsseBytes, false, true) ||
+        !alloc_dma_buf(rastgeom_buf_, kRastgeomBaseVa, kRastgeomBytes, false, true) ||
+        !alloc_dma_buf(vtx_buf_, kVtxBaseVa, kVtxBytes, false, true) ||
+        !alloc_dma_buf(tex_buf_, kTexBaseVa, kTexPoolBytes, false, true)) {
         return false;
     }
 
     // Populate dummy 32x32 white texture at kTexBaseVa + 0 (first 4 KiB).
     auto* tex0 = tex_buf_.u32();
     for (uint32_t i = 0; i < 1024u; ++i) tex0[i] = 0xFFFFFFFFu;
-    clean_cache(tex0, 4096u);
+    clean_buf(tex_buf_, 0u, 4096u);
 
     // Initialize static USSE system slots + state/vertex copy programs.
     frame_init_usse(usse_buf_.u32(), 0xFF000000u);
-    clean_cache(usse_buf_.ptr(), kUsseFragPoolOff);
+    clean_buf(usse_buf_, 0u, kUsseFragPoolOff);
 
     // Commit all new MMU mappings to the BIF.
     commit_mmu();
@@ -337,33 +357,31 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
         }
         auto* p = reinterpret_cast<uint32_t*>(scene_buf_.ptr() + at);
         for (uint32_t i = 0; i < bytes / 4u; ++i) p[i] = 0u;
-        clean_cache(p, bytes);
+        clean_buf(scene_buf_, at, bytes);
     }
 
-    // 4. Flush CPU caches for ONLY the dirty regions of GPU-read buffers (SGX BIF is non-snooping).
-    clean_cache(heap_buf_.ptr(), 0x0380u);
-    clean_cache(heap_buf_.ptr() + 0x43E0u, 0x4540u - 0x43E0u);
+    // 4. Flush CPU caches (or drain WC buffers) for dirty regions of GPU-read buffers.
+    clean_buf(heap_buf_, 0u, 0x0380u);
+    clean_buf(heap_buf_, 0x43E0u, 0x4540u - 0x43E0u);
     if (ndraws > 0u) {
-        clean_cache(heap_buf_.ptr() + kHeapDrawBaseOff, ndraws * kHeapDrawSlotBytes);
+        clean_buf(heap_buf_, kHeapDrawBaseOff, ndraws * kHeapDrawSlotBytes);
     }
-    clean_cache(rastgeom_buf_.ptr(), 0x120u);
-    clean_cache(usse_buf_.ptr() + 0x0040u, 64u); // Patched clear color instruction
+    clean_buf(rastgeom_buf_, 0u, 0x120u);
+    clean_buf(usse_buf_, 0x0040u, 64u); // Patched clear color instruction
     if (cfg.usse_dirty_bytes > 0u) {
-        clean_cache(usse_buf_.ptr() + kUsseFragPoolOff, cfg.usse_dirty_bytes);
-    } else if (ndraws > 0u) {
-        clean_cache(usse_buf_.ptr() + kUsseFragPoolOff, kUsseBytes - kUsseFragPoolOff);
+        clean_buf(usse_buf_, kUsseFragPoolOff, cfg.usse_dirty_bytes);
     }
     // VDM draw records (2 setup + ndraws + terminator)
-    clean_cache(vtx_buf_.ptr(), (2u + ndraws) * 28u + 16u);
+    clean_buf(vtx_buf_, 0u, (2u + ndraws) * 28u + 16u);
     if (cfg.vtx_dirty_bytes > 0u) {
-        clean_cache(vtx_buf_.ptr() + kVtxDataOff, cfg.vtx_dirty_bytes);
+        clean_buf(vtx_buf_, kVtxDataOff, cfg.vtx_dirty_bytes);
     } else if (ndraws > 0u) {
-        clean_cache(vtx_buf_.ptr() + kVtxDataOff, kVtxIdxOff - kVtxDataOff);
+        clean_buf(vtx_buf_, kVtxDataOff, kVtxIdxOff - kVtxDataOff);
     }
     if (cfg.idx_dirty_bytes > 0u) {
-        clean_cache(vtx_buf_.ptr() + kVtxIdxOff, cfg.idx_dirty_bytes);
+        clean_buf(vtx_buf_, kVtxIdxOff, cfg.idx_dirty_bytes);
     } else if (ndraws > 0u) {
-        clean_cache(vtx_buf_.ptr() + kVtxIdxOff, kVtxBytes - kVtxIdxOff);
+        clean_buf(vtx_buf_, kVtxIdxOff, kVtxBytes - kVtxIdxOff);
     }
 
     // 5. Arm USE code base registers.
@@ -493,8 +511,9 @@ bool Device::threed_self_test() {
     draw.frag_ntemps    = cf.ntemps;
 
     FrameConfig cfg{};
-    cfg.width          = kW;
-    cfg.height         = kH;
+    cfg.width            = kW;
+    cfg.height           = kH;
+    cfg.usse_dirty_bytes = frag_cursor - kUsseFragPoolOff;
     cfg.stride_px      = kStride;
     cfg.target_fmt     = kFmt8888;
     cfg.target_va      = kTargetBaseVa;

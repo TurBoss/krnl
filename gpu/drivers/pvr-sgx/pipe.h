@@ -88,10 +88,29 @@ private:
     gpu::sw::RasterBatch tri_batch_{};
     gpu::sw::GeomBatch   geom_batch_{};
 
-    // Last uploaded fragment shader in the active pass (avoids redundant USSE copies)
-    CompiledFrag        last_frag_{};
-    uint32_t            last_frag_off_ = 0u;
-    uint32_t            last_frag_size_ = 0u;
+    // Persistent USSE fragment shader cache across frames (avoids redundant uploads/flushes)
+    struct FragCacheEntry {
+        CompiledFrag cf{};
+        uint32_t     off = 0u;
+        uint32_t     size = 0u;
+    };
+    static constexpr uint32_t kFragCacheSize = 32u;
+    FragCacheEntry      frag_cache_[kFragCacheSize]{};
+    uint32_t            frag_cache_count_ = 0u;
+    bool                usse_dirty_ = false;
+
+    // Per-pass texture upload deduplication cache
+    struct TexCacheEntry {
+        const uint8_t* src_base = nullptr;
+        uint32_t       width = 0u;
+        uint32_t       height = 0u;
+        uint32_t       src_pitch = 0u;
+        uint32_t       hw_fmt = 0u;
+        uint32_t       gpu_va = 0u;
+    };
+    static constexpr uint32_t kTexCacheSize = 16u;
+    TexCacheEntry       tex_cache_[kTexCacheSize]{};
+    uint32_t            tex_cache_count_ = 0u;
 
     uint32_t            hw_draws_ = 0u;
     uint32_t            hw_clears_ = 0u;
