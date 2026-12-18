@@ -6,6 +6,10 @@
 
 namespace net {
 
+constexpr uint32_t kConfigMs = 8000, kPingMs = 1000, kDnsMs = 1500, kNtpMs = 1500, kTftpMs = 1000;
+constexpr uint32_t kPingTries = 3, kDnsRounds = 2, kNtpTries = 3, kTftpTries = 5;
+constexpr uint16_t kTypeA = 1, kTypeAaaa = 28;
+
 enum class Stage : uint8_t { kWaiting, kResolving, kRunning, kDone };
 
 struct Query {
@@ -17,6 +21,7 @@ struct Query {
     int32_t status = 0;
     uint32_t at = 0, until = 0, tries = 0;
     uint16_t id = 0;
+    uint64_t sent_us[kPingTries]{};
     Vec<char> name;  // host to look up
     Vec<char> file;
     Ip target;
@@ -35,10 +40,6 @@ namespace {
 Vec<Query*> g_running;
 uint16_t g_next_id = 0;
 
-constexpr uint32_t kConfigMs = 8000, kPingMs = 1000, kDnsMs = 1500, kNtpMs = 1500, kTftpMs = 1000;
-constexpr uint32_t kPingTries = 3, kDnsRounds = 2, kNtpTries = 3, kTftpTries = 5;
-constexpr uint16_t kTypeA = 1, kTypeAaaa = 28;
-
 void finish(Query* q, int32_t status) {
     q->stage = Stage::kDone;
     q->status = status;
@@ -53,14 +54,36 @@ void again(Query* q, uint32_t ms) {
 
 // --- Ping ---
 
+void append_rtt_ms(Text& out, uint64_t rtt_us) {
+    uint32_t rem = 0;
+    const uint64_t ms = abi::divmod_u64_u32(rtt_us, 1000u, &rem);
+    const uint32_t hund = rem / 10u; // 0..99
+    out.str(" time=").num(static_cast<uint32_t>(ms)).str(".");
+    if (hund < 10u) out.str("0");
+    out.num(hund).str(" ms");
+}
+
 void ping_result(Query* q, const char* what, uint32_t seq, uint8_t ttl) {
+    const uint64_t now_us = seq ? usr::clock_us(g_ring) : 0u;
+    const uint64_t start_us = (seq >= 1u && seq <= kPingTries) ? q->sent_us[seq - 1u] : 0u;
+    const uint64_t rtt_us = (start_us && now_us >= start_us) ? (now_us - start_us) : 0u;
     if (q->kind == QueryKind::kPing6) {
-        if (seq) q->result.str("pong6 ").ip(q->target).str(" seq=").num(seq).str(" hop=").num(ttl).str("\n");
-        else q->result.str("ping6").str(what).str("\n");
+        if (seq) {
+            q->result.str("pong6 ").ip(q->target).str(" seq=").num(seq).str(" hop=").num(ttl);
+            append_rtt_ms(q->result, rtt_us);
+            q->result.str("\n");
+        } else {
+            q->result.str("ping6").str(what).str("\n");
+        }
     } else {
         q->result.ip(q->target);
-        if (seq) q->result.str(" icmp_echo_reply seq=").num(seq).str(" ok");
-        else q->result.str(what);
+        if (seq) {
+            q->result.str(" icmp_echo_reply seq=").num(seq);
+            append_rtt_ms(q->result, rtt_us);
+            q->result.str(" ok");
+        } else {
+            q->result.str(what);
+        }
     }
     finish(q, 0);
 }
@@ -72,7 +95,9 @@ void ping_step(Query* q) {
         const bool deaf = hop.ifc->nic && !neigh_mac(hop.ifc, hop.next);
         return ping_result(q, q->kind == QueryKind::kPing6 ? " timeout" : deaf ? " no_arp" : " icmp_timeout", 0, 0);
     }
-    icmp_echo(hop, q->target, q->id, static_cast<uint16_t>(++q->tries));
+    const uint32_t seq = ++q->tries;
+    q->sent_us[seq - 1u] = usr::clock_us(g_ring);
+    icmp_echo(hop, q->target, q->id, static_cast<uint16_t>(seq));
     again(q, kPingMs);
 }
 

@@ -255,7 +255,7 @@ test_arch() {
             echo "${out}"
             exit 1
         fi
-        if ! grep -Eq "\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok" <<<"${out}"; then
+        if ! grep -Eq "\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 time=[0-9]+\.[0-9]+ ms ok" <<<"${out}"; then
             echo "FAIL (${arch}): missing real ICMP Echo Reply output"
             echo "--- Full output ---"
             echo "${out}"
@@ -284,7 +284,7 @@ test_arch() {
         for netpat in \
             "\[sh\] 52:54:00:12:34:56 \(tx=[0-9]+ rx=[0-9]+\)" \
             "\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02" \
-            "\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok" \
+            "\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 time=[0-9]+\.[0-9]+ ms ok" \
             "\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1 rx_repost=[0-9]+" \
             "state=ESTABLISHED wire_tcp=1 tx=14( |\))" \
             "virtio-blk\(.*virtio-net\("
@@ -358,7 +358,7 @@ for pat in \
     'dma memory of a driver that did not stop its device ok' \
     '\[sh\] 52:54:00:12:34:56 \(tx=[0-9]+ rx=[0-9]+\)' \
     '\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02' \
-    '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
+    '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 time=[0-9]+\.[0-9]+ ms ok' \
     '\[sh\] 10\.0\.2\.3 dns_rx=1 rcode=0 a=127\.0\.0\.1' \
     'state=ESTABLISHED wire_tcp=1 tx=14( |\))' \
     '\[sh\] pci_bus OK .* blk=1 net=1 spawn=OK\)' \
@@ -570,7 +570,7 @@ for pat in \
     '\[kern\] spawned task #5 \(usb-srv\)' \
     'blk-srv /dev/blk1 devfs' \
     'eth0 wired mac 52:54:00:12:34:56 driver usb-ecm usb [0-9]+ .*up link' \
-    '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
+    '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 time=[0-9]+\.[0-9]+ ms ok' \
     "\[sh\] usb [0-9.-]+ id=[0-9]+ 46f4:000[13] ${speed} cfg=1/1 if=0:blk-srv" \
     'usb-uas: disk with a queue of [0-9]+, streams' \
     '\[sh\] usb [0-9.-]+ id=[0-9]+ 0525:a4a2 full cfg=1/2 if=0:net-srv,1:net-srv' \
@@ -687,7 +687,7 @@ usb_net_check() {
     for pat in \
         '\[sh\] 52:54:00:12:34:56 ' \
         '\[sh\] dhcp=OK\(lease\) ip=10\.0\.2\.15/24' \
-        '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 ok' \
+        '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 time=[0-9]+\.[0-9]+ ms ok' \
         '\[sh\] net_clone OK \(tcp=200 udp=hello-udp-clone' \
         "eth0 wired mac 52:54:00:12:34:56 driver $2 .*up link" \
         '\[sh\] exit 0'
