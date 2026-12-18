@@ -292,6 +292,8 @@ bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
         return false;
     }
 
+    if (d.apu && (m.hdisplay > d.dcn.boot_w || m.vdisplay > d.dcn.boot_h)) return false;
+
     const uint32_t pitch_px = (width + 63u) & ~63u;
     const uint32_t pitch_bytes = pitch_px * 4u;
     const size_t fb_bytes = static_cast<size_t>(pitch_bytes) * height;
@@ -304,32 +306,44 @@ bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
     for (size_t i = 0, n = fb_bytes / 8u; i < n; ++i) px[i] = 0;
     d.flush();
 
-    const uint32_t h_blank_end   = m.htotal - m.hsync_start;
-    const uint32_t h_blank_start = h_blank_end + m.hdisplay;
-    const uint32_t v_blank_end   = m.vtotal - m.vsync_start;
-    const uint32_t v_blank_start = v_blank_end + m.vdisplay;
-    const uint32_t h_blank_reg   = (h_blank_end << 16) | (h_blank_start & 0xffffu);
-    const uint32_t v_blank_reg   = (v_blank_end << 16) | (v_blank_start & 0xffffu);
-    const uint32_t dim_reg       = (uint32_t{m.vdisplay} << 16) | m.hdisplay;
+    const uint32_t dim_reg = (uint32_t{m.vdisplay} << 16) | m.hdisplay;
 
-    // 1. Program OTG timing generator.
-    d.write(otg_reg(d.dcn, kOtgHTotal), m.htotal - 1u);
-    d.write(otg_reg(d.dcn, kOtgHBlank), h_blank_reg);
-    d.write(otg_reg(d.dcn, kOtgHSyncA), static_cast<uint32_t>(m.hsync_end - m.hsync_start) << 16);
-    d.write(otg_reg(d.dcn, kOtgHSyncACntl), (m.flags & modes::kModePHSync) ? 0u : 1u);
+    if (d.apu) {
+        // Preserve boot OTG timing and pixel clock so HDMI/DP sinks never lose sync.
+        const uint32_t ox = (d.dcn.boot_w - m.hdisplay) / 2u;
+        const uint32_t oy = (d.dcn.boot_h - m.vdisplay) / 2u;
+        const uint32_t mpc_reg = (d.dcn.boot_h << 16) | d.dcn.boot_w;
+        d.write(dscl_reg(d.dcn, kDsclSclMode), 0u);
+        d.write(dscl_reg(d.dcn, kDsclRecoutStart), (oy << 16) | ox);
+        d.write(dscl_reg(d.dcn, kDsclRecoutSize), dim_reg);
+        d.write(dscl_reg(d.dcn, kDsclMpcSize), mpc_reg);
+    } else {
+        const uint32_t h_blank_end   = m.htotal - m.hsync_start;
+        const uint32_t h_blank_start = h_blank_end + m.hdisplay;
+        const uint32_t v_blank_end   = m.vtotal - m.vsync_start;
+        const uint32_t v_blank_start = v_blank_end + m.vdisplay;
+        const uint32_t h_blank_reg   = (h_blank_end << 16) | (h_blank_start & 0xffffu);
+        const uint32_t v_blank_reg   = (v_blank_end << 16) | (v_blank_start & 0xffffu);
 
-    d.write(otg_reg(d.dcn, kOtgVTotal), m.vtotal - 1u);
-    d.write(otg_reg(d.dcn, kOtgVBlank), v_blank_reg);
-    d.write(otg_reg(d.dcn, kOtgVSyncA), static_cast<uint32_t>(m.vsync_end - m.vsync_start) << 16);
-    d.write(otg_reg(d.dcn, kOtgVSyncACntl), (m.flags & modes::kModePVSync) ? 0u : 1u);
+        // 1. Program OTG timing generator.
+        d.write(otg_reg(d.dcn, kOtgHTotal), m.htotal - 1u);
+        d.write(otg_reg(d.dcn, kOtgHBlank), h_blank_reg);
+        d.write(otg_reg(d.dcn, kOtgHSyncA), static_cast<uint32_t>(m.hsync_end - m.hsync_start) << 16);
+        d.write(otg_reg(d.dcn, kOtgHSyncACntl), (m.flags & modes::kModePHSync) ? 0u : 1u);
 
-    // 2. Program DSCL to 1:1 bypass matching the new active geometry.
-    d.write(dscl_reg(d.dcn, kDsclSclMode), 0u);
-    d.write(dscl_reg(d.dcn, kDsclOtgHBlank), h_blank_reg);
-    d.write(dscl_reg(d.dcn, kDsclOtgVBlank), v_blank_reg);
-    d.write(dscl_reg(d.dcn, kDsclRecoutStart), 0u);
-    d.write(dscl_reg(d.dcn, kDsclRecoutSize), dim_reg);
-    d.write(dscl_reg(d.dcn, kDsclMpcSize), dim_reg);
+        d.write(otg_reg(d.dcn, kOtgVTotal), m.vtotal - 1u);
+        d.write(otg_reg(d.dcn, kOtgVBlank), v_blank_reg);
+        d.write(otg_reg(d.dcn, kOtgVSyncA), static_cast<uint32_t>(m.vsync_end - m.vsync_start) << 16);
+        d.write(otg_reg(d.dcn, kOtgVSyncACntl), (m.flags & modes::kModePVSync) ? 0u : 1u);
+
+        // 2. Program DSCL to 1:1 bypass matching the new active geometry.
+        d.write(dscl_reg(d.dcn, kDsclSclMode), 0u);
+        d.write(dscl_reg(d.dcn, kDsclOtgHBlank), h_blank_reg);
+        d.write(dscl_reg(d.dcn, kDsclOtgVBlank), v_blank_reg);
+        d.write(dscl_reg(d.dcn, kDsclRecoutStart), 0u);
+        d.write(dscl_reg(d.dcn, kDsclRecoutSize), dim_reg);
+        d.write(dscl_reg(d.dcn, kDsclMpcSize), dim_reg);
+    }
 
     // 3. Program HUBP primary surface (linear ARGB8888 at boot fb_off).
     const uint64_t mc = d.mc + d.dcn.fb_off;
@@ -398,6 +412,10 @@ void dcn_init(Device& d, uint32_t boot_fb_off) {
         d.base.edid_len  = d.dcn.edid.raw.size();
     }
 
+    const uint32_t mpc = d.read(dscl_reg(d.dcn, kDsclMpcSize));
+    const uint32_t mpc_w = mpc & 0xffffu, mpc_h = mpc >> 16;
+    d.dcn.boot_w = (mpc_w >= d.base.width && mpc_w <= kMaxModeW) ? mpc_w : d.base.width;
+    d.dcn.boot_h = (mpc_h >= d.base.height && mpc_h <= kMaxModeH) ? mpc_h : d.base.height;
     d.base.scanout_align  = kScanoutAlign;
     d.base.hw_set_scanout = hw_set_scanout;
     d.base.hw_set_mode    = hw_set_mode;

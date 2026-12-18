@@ -16,6 +16,7 @@ struct DcnState {
     uint32_t flips = 0;
     uint32_t modesets = 0;
     uint32_t fb_off = 0;    // boot framebuffer offset from VRAM base
+    uint32_t boot_w = 0, boot_h = 0; // native boot OTG active geometry
     uint32_t max_clock = 340000; // kHz
     int8_t edid_src = 0;    // 0=none, 1=DP AUX, 2=DDC GPIO
     uint8_t edid_port = 0;

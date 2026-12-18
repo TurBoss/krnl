@@ -49,7 +49,7 @@ struct Device {
     // Draw-weighted totals for native shaders, in code dwords and VGPRs.
     uint32_t shader_draws = 0, vs_dw = 0, ps_dw = 0, vs_regs = 0, ps_regs = 0;
     uint32_t negative_base_draws = 0, rewritten_indices = 0;
-    uint64_t cs_invocations = 0, gs_invocations = 0, gs_prims = 0, tcs_patches = 0, tes_invocations = 0;
+    uint64_t cs_invocations = 0, gs_invocations = 0, gs_prims = 0, tcs_patches = 0, tes_invocations = 0, prims_generated = 0;
     int64_t ia_verts_adj = 0, ia_prims_adj = 0, vs_inv_adj = 0;
     const char* graphics_info = "offline";
     ComputeShader fill, copy;

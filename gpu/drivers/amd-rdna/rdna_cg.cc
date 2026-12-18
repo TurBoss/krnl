@@ -42,7 +42,9 @@ struct Compiler : Encoder {
     uint32_t temp(uint32_t reg, uint32_t lane) const { return first_temp + reg * 4 + lane; }
     uint32_t vs_input(uint32_t i) const { return temp(ir.temps + i, 0); }
     uint32_t vs_output(uint32_t i) const { return vs_input(static_cast<uint32_t>(ir.inputs.size()) + i); }
-    uint32_t tex_ops() const { return vs_output(static_cast<uint32_t>(ir.outputs.size())); }
+    uint32_t tex_ops() const {
+        return ir.stage == S::Stage::kCompute ? temp(ir.temps, 0) : vs_output(static_cast<uint32_t>(ir.outputs.size()));
+    }
 
     // Record of an instance rate attribute: the instance index / divisor in Addr.
     uint32_t instance_record(uint32_t divisor) {
@@ -842,7 +844,7 @@ bool image_dims(S::TexTarget t, ImageDims& out) {
 bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t dst,
                    uint32_t sbase, bool is_fs, const char*& why, bool direct_2d) {
     using S::Op;
-    constexpr uint32_t kMipPtr = 72, kMipMeta = 74, kMipHdr = 76, kExecSave = 84, kWaveMask = 85,
+    constexpr uint32_t kMipPtr = 72, kMipMeta = 74, kOobExec = 75, kMipHdr = 76, kExecSave = 84, kWaveMask = 85,
                        kCurLod = 86, kOff = 87, kImage = 88, kSampler = 96, kScratch = 10, kImageStride = 64;
     ImageDims d;
     const bool offset = S::has_tex_offset(i);
@@ -973,7 +975,7 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         if (sel == isa::kLit) enc.word(imm);
     };
     auto s_lshl_imm = [&](uint32_t sd, uint32_t sa, uint32_t sh) {
-        enc.word((enc.gfx11() ? 0x84000000u : 0x8e000000u) | (sd << 16) | ((isa::kZero + sh) << 8) | sa);
+        enc.word((enc.gfx11() ? 0x84000000u : 0x8f000000u) | (sd << 16) | ((isa::kZero + sh) << 8) | sa);
     };
     auto s_xor = [&](uint32_t sd, uint32_t sa, uint32_t sb) {
         enc.word((enc.gfx11() ? 0x8d000000u : 0x89000000u) | (sd << 16) | (sb << 8) | sa);
@@ -1025,7 +1027,7 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         enc.copy(v_lod0, i.op == Op::kTxs ? ops : ops + 4);
         for (uint32_t c = 0; c < 4; ++c) enc.imm(dst + c, 0);
         enc.cmp(isa::UGe, kMipHdr + 7, v_lod0); // max_idx >= v_lod0
-        enc.smov(kWaveMask, isa::kExec);
+        enc.smov(kOobExec, isa::kExec);
         enc.narrow();
         const size_t br_oob = br_placeholder(0xbf880000u, 0xbfa50000u); // S_CBRANCH_EXECZ
         uint32_t mcs = 0;
@@ -1033,7 +1035,7 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         const uint32_t lo10 = i.op == Op::kTxs ? 14u : 0u, lo11 = i.op == Op::kTxs ? 23u : 0u;
         waterfall(v_lod0, lo10, lo11, false, dst);
         patch_br(br_oob);
-        enc.smov(isa::kExec, kWaveMask);
+        enc.smov(isa::kExec, kOobExec);
         patch_br(br_done_single);
         return enc.ok;
     }

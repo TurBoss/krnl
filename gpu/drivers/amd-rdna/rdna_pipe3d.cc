@@ -292,11 +292,10 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     const bool sw_geom = st.gs_ir || st.tcs_ir || st.tes_ir;
     pl.sw_geom = sw_geom;
     if (st.so.nbuf) return "stream output";
-    if (st.count_prims) return "queries";
     if (!st.views || st.views > abi::kPipeMaxViewports) return "viewports";
     const uint32_t rs = st.rs.flags;
     if (rs & abi::kPipeRsDiscard) {
-        if (!st.gfx_stores && !st.count_stats) {
+        if (!st.gfx_stores && !st.count_stats && !st.count_prims) {
             pl.noop = true;
             return nullptr;
         }
@@ -874,6 +873,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         d.gs_prims += batch.stats.stat(abi::PipeQueryType::kGsPrims);
         d.tcs_patches += batch.stats.stat(abi::PipeQueryType::kTcsPatches);
         d.tes_invocations += batch.stats.stat(abi::PipeQueryType::kTesInvocations);
+        d.prims_generated += batch.stats.stream[0].generated;
         d.flush();
         if (st.rs.flags & abi::kPipeRsDiscard) {
             d.ia_verts_adj += static_cast<int64_t>(batch.stats.stat(abi::PipeQueryType::kIaVertices));
@@ -1065,7 +1065,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
             s.vp_x = vport.x, s.vp_y = vport.y, s.vp_w = vport.w, s.vp_h = vport.h;
             s.vp_near = vport.znear, s.vp_far = vport.zfar;
             s.x0 = 0, s.y0 = 0, s.x1 = s.width, s.y1 = s.height;
-            if (st.scissor_en) {
+            if (vw.scissor_en) {
                 const auto& r = vw.scissor;
                 if (r.x >= s.width || r.y >= s.height || !r.w || !r.h) continue;
                 s.x0 = r.x, s.y0 = r.y;
@@ -1347,6 +1347,23 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         d.ps_dw += pso.fs.code.size();
         d.vs_regs += s.vs_vgprs;
         d.ps_regs += s.ps_vgprs;
+    }
+    {
+        uint64_t np = 0;
+        switch (draw.prim) {
+        case abi::PipePrim::kPoints:        np = draw.count; break;
+        case abi::PipePrim::kLines:         np = draw.count / 2u; break;
+        case abi::PipePrim::kLineStrip:     np = draw.count > 1u ? draw.count - 1u : 0u; break;
+        case abi::PipePrim::kLineLoop:      np = draw.count > 1u ? draw.count : 0u; break;
+        case abi::PipePrim::kTriangles:     np = draw.count / 3u; break;
+        case abi::PipePrim::kTriangleStrip:
+        case abi::PipePrim::kTriangleFan:
+        case abi::PipePrim::kPolygon:       np = draw.count > 2u ? draw.count - 2u : 0u; break;
+        case abi::PipePrim::kQuads:         np = (draw.count / 4u) * 2u; break;
+        case abi::PipePrim::kQuadStrip:     np = draw.count >= 4u ? ((draw.count - 2u) / 2u) * 2u : 0u; break;
+        default: break;
+        }
+        d.prims_generated += np * draw.instances;
     }
     ++d.hw_draws;
     return true;
@@ -1638,13 +1655,15 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
     overlap_resolve(d, src.mem.vram, src.mem.size);
     overlap_resolve(d, dst.mem.vram, dst.mem.size);
     const P::FmtInfo& df = P::fmt_info(dst.fmt);
-    // Fast path: unscaled, unmirrored, same-format 1/2/4-byte copy via MEC compute.
+    // Fast path: unscaled, unmirrored, same-format 1/2/4/8/16-byte bitwise copy via MEC compute.
     if (dst.fmt == src.fmt && dr.w == sr.w && dr.h == sr.h && !mirror_x && !mirror_y && self->hw_copy_area &&
-        (df.bytes == 1 || df.bytes == 2 || df.bytes == 4) &&
+        (df.bytes == 1 || df.bytes == 2 || df.bytes == 4 || df.bytes == 8 || df.bytes == 16) &&
         !((uint64_t{dr.x} * df.bytes) & 3u) && !((uint64_t{sr.x} * df.bytes) & 3u) &&
         !((uint64_t{dr.w} * df.bytes) & 3u)) {
-        if (self->hw_copy_area(self, Area{dst.mem.vram, dst.pitch, dr.x, dr.y},
-                               Area{src.mem.vram, src.pitch, sr.x, sr.y}, dr.w, dr.h, df.bytes)) {
+        const uint32_t mul = df.bytes > 4 ? df.bytes / 4u : 1u;
+        const uint32_t bpp = df.bytes > 4 ? 4u : df.bytes;
+        if (self->hw_copy_area(self, Area{dst.mem.vram, dst.pitch, dr.x * mul, dr.y},
+                               Area{src.mem.vram, src.pitch, sr.x * mul, sr.y}, dr.w * mul, dr.h, bpp)) {
             ++d.hw_blits;
             return true;
         }
@@ -1781,12 +1800,85 @@ const PixelShader* ms_resolve_ps(Device& d, uint32_t kind, uint64_t& mc_out) {
 
 bool pipe_blit_region(FbDev* self, const P::Surface& ds, const P::Surface& ss, const P::Blit& b) {
     auto& d = *reinterpret_cast<Device*>(self);
-    if (ds.samples == 1 && ss.samples == 1) return false; // let pipe_srv route to pipe_blit
     if (!d.gfx.ready || d.solid.vs.empty() || d.texture.vs.empty() || d.texture.ps.empty()) return false;
     const P::BlitSpan xs = P::blit_span(b, 0, ds.width, ss.width);
     const P::BlitSpan ys = P::blit_span(b, 1, ds.height, ss.height);
     if (xs.empty() || ys.empty()) return true;
     const bool is_depth = (b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil)) != 0;
+    if (ds.samples == 1 && ss.samples == 1) {
+        if (is_depth) return false;
+        // Let unscaled, unmirrored, same-format copies go through pipe_blit's bitwise-exact MEC path.
+        const bool same_unscaled = ds.fmt == ss.fmt &&
+            (b.dst[2] - b.dst[0]) == (b.src[2] - b.src[0]) && (b.dst[3] - b.dst[1]) == (b.src[3] - b.src[1]) &&
+            b.dst[2] > b.dst[0] && b.dst[3] > b.dst[1];
+        if (same_unscaled) return false;
+        const P::FmtInfo& df = P::fmt_info(ds.fmt);
+        const FormatInfo* dfi = nullptr;
+        if (ds.tiling || ss.tiling || ds.driver_zs || ss.driver_zs || !ds.pitch || !ss.pitch ||
+            ds.layers != 1 || ss.layers != 1 || !in_vram(d, ds.mem) || !in_vram(d, ss.mem) ||
+            !target_format(ds.fmt, dfi) || P::fmt_is_integer(ds.fmt) || P::fmt_is_integer(ss.fmt) ||
+            df.kind == P::kDepth || P::fmt_info(ss.fmt).kind == P::kDepth ||
+            (ds.pitch & 255) || (vram_mc(d, ds.mem.vram) & 255) || ds.width > 16384 || ds.height > 16384 ||
+            uint64_t{ds.pitch} * (ds.height - 1) + uint64_t{ds.width} * df.bytes > ds.mem.size)
+            return false;
+        const uint64_t s0 = ss.mem.vram, s1 = s0 + ss.mem.size, d0 = ds.mem.vram, d1 = d0 + ds.mem.size;
+        if (s0 < d1 && d0 < s1) return false;
+        // Keep unclipped destination quad coordinates so scissored/off-window blits match whole blits bit-for-bit.
+        int32_t dx0 = b.dst[0], dx1 = b.dst[2], sx0 = b.src[0], sx1 = b.src[2];
+        int32_t dy0 = b.dst[1], dy1 = b.dst[3], sy0 = b.src[1], sy1 = b.src[3];
+        if (dx0 > dx1) { int32_t t = dx0; dx0 = dx1; dx1 = t; t = sx0; sx0 = sx1; sx1 = t; }
+        if (dy0 > dy1) { int32_t t = dy0; dy0 = dy1; dy1 = t; t = sy0; sy0 = sy1; sy1 = t; }
+        if (dx0 < -16384 || dx1 > 16384 || dy0 < -16384 || dy1 > 16384) return false;
+        overlap_resolve(d, ss.mem.vram, ss.mem.size);
+        overlap_resolve(d, ds.mem.vram, ds.mem.size);
+        P::TexBinding tb{};
+        tb.tex.mem = ss.mem, tb.tex.fmt = ss.fmt, tb.tex.target = abi::PipeTexTarget::k2D;
+        tb.tex.width = ss.width, tb.tex.height = ss.height, tb.tex.depth = 1, tb.tex.levels = 1, tb.tex.samples = 1;
+        tb.tex.pitch = ss.pitch;
+        for (uint8_t c = 0; c < 4; ++c) tb.tex.swizzle[c] = c;
+        tb.samp.wrap[0] = tb.samp.wrap[1] = tb.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
+        tb.samp.min = tb.samp.mag = b.filter, tb.samp.mip = abi::PipeMipFilter::kNone;
+        ImageView iv;
+        uint32_t samp[4];
+        const char* why = nullptr;
+        if (!image_descriptor(d.isa, tb.tex, vram_mc(d, ss.mem.vram), iv, why) ||
+            !sampler_descriptor(d.isa, tb, samp, why)) return false;
+        if (!upload(d, d.texture.vs, d.blit_vs_mc, d.blit_vs_gen) ||
+            !upload(d, d.texture.ps, d.blit_ps_mc, d.blit_ps_gen) || d.blit_vs_gen != d.code_gen) {
+            if (!upload(d, d.texture.vs, d.blit_vs_mc, d.blit_vs_gen) ||
+                !upload(d, d.texture.ps, d.blit_ps_mc, d.blit_ps_gen)) return false;
+        }
+        Frame f{d, (depth_reserve(d) + 65535u) & ~65535u};
+        uint64_t v_mc = 0;
+        uint8_t* vp = f.alloc(6u * 32u, v_mc, 256);
+        if (!vp) return false;
+        const float x0 = static_cast<float>(dx0), y0 = static_cast<float>(dy0);
+        const float x1 = static_cast<float>(dx1), y1 = static_cast<float>(dy1);
+        const float iw = 1.0f / static_cast<float>(ss.width), ih = 1.0f / static_cast<float>(ss.height);
+        const float u0 = static_cast<float>(sx0) * iw, u1 = static_cast<float>(sx1) * iw;
+        const float v0 = static_cast<float>(sy0) * ih, v1 = static_cast<float>(sy1) * ih;
+        const float verts[6][8] = {
+            {x0, y0, 0, 1, u0, v0, 0, 0}, {x1, y0, 0, 1, u1, v0, 0, 0}, {x1, y1, 0, 1, u1, v1, 0, 0},
+            {x0, y0, 0, 1, u0, v0, 0, 0}, {x1, y1, 0, 1, u1, v1, 0, 0}, {x0, y1, 0, 1, u0, v1, 0, 0},
+        };
+        __builtin_memcpy(vp, verts, sizeof verts);
+        DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0, .pc_lines = d.pc_lines};
+        s.width = ds.width, s.height = ds.height;
+        s.x0 = xs.p0, s.y0 = ys.p0, s.x1 = xs.p1, s.y1 = ys.p1;
+        s.vs = d.blit_vs_mc, s.ps = d.blit_ps_mc, s.prim = abi::PipePrim::kTriangles, s.vertices = 6;
+        if (!vertex_descriptor(d.isa, v_mc, 6, s.vs_user)) return false;
+        s.vs_user_count = 4, s.vs_vgprs = 16;
+        for (uint32_t i = 0; i < 8; ++i) s.ps_user[i] = iv.words[i];
+        for (uint32_t i = 0; i < 4; ++i) s.ps_user[8 + i] = samp[i];
+        s.ps_user_count = 12;
+        s.ntargets = 1, s.shader_mask = 15;
+        s.targets[0] = {vram_mc(d, ds.mem.vram), ds.pitch, 0, dfi->cb, dfi->number, dfi->swap, df.bytes, 15};
+        uint32_t cmd[kDrawMaxDw];
+        const uint32_t n = emit_draw(cmd, kDrawMaxDw, s);
+        if (!n || !gfx_ring_submit_async(d, d.gfx, cmd, n)) return false;
+        ++d.hw_blits;
+        return true;
+    }
     if (is_depth && (b.mask & abi::kPipeBlitStencil)) {
         self->pipe_reason = "multisampled stencil blit";
         return false;
@@ -2028,14 +2120,15 @@ P::Query* query_create(FbDev* self, abi::PipeQueryType type, uint32_t stream) {
     static constexpr int8_t kStatDw[abi::kPipeQueryStats] = {14, 12, 6, 8, 10, 4, 2, 0, 16, 18, 20};
     const uint32_t si = static_cast<uint32_t>(type) - abi::kPipeQueryStatFirst;
     const bool stat = si < abi::kPipeQueryStats;
-    if ((type != T::kSamplesPassed && type != T::kFence && !stat) || stream != 0) {
+    if ((type != T::kSamplesPassed && type != T::kFence && type != T::kPrimsGenerated && !stat) || stream != 0) {
         self->pipe_reason = "query type";
         return nullptr;
     }
     auto* q = gpu::make<RdnaQuery>();
     if (!q) return nullptr;
     q->fence = type == T::kFence;
-    if (stat) {
+    if (type == T::kPrimsGenerated) q->sw_counter = &d.prims_generated;
+    else if (stat) {
         if (si == 3u) q->sw_counter = &d.gs_invocations;
         else if (si == 4u) q->sw_counter = &d.gs_prims;
         else if (si == 8u) q->sw_counter = &d.tcs_patches;
