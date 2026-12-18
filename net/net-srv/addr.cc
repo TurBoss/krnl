@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "net.h"
+#include "common/memops.h"
 
 namespace net {
 
@@ -242,9 +243,12 @@ template <class W, size_t kStep> size_t copy_words(uint8_t* d, const uint8_t* s,
 }
 
 void copy_bytes(void* dst, const void* src, size_t n) {
+#if defined(__i386__) || defined(__x86_64__)
+    usr::memops::copy_up(dst, src, n);
+#else
     auto* d = static_cast<uint8_t*>(dst);
     auto* s = static_cast<const uint8_t*>(src);
-#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__)
+#if defined(__aarch64__)
     size_t i = 0;
     for (; i + 16 <= n; i += 16) {
         uint64_t w[2];
@@ -258,18 +262,74 @@ void copy_bytes(void* dst, const void* src, size_t n) {
                    : (off & 1u) == 0 ? copy_words<Word16, 8>(d, s, n) : 0;
 #endif
     for (size_t k = i; k < n; ++k) d[k] = s[k];
+#endif
 }
 
 uint32_t csum_add(uint32_t sum, const void* data, size_t n) {
     auto* p = static_cast<const uint8_t*>(data);
     const bool odd = reinterpret_cast<uintptr_t>(p) & 1u;
-    uint64_t acc = 0;
     auto lone = [](const uint8_t* q, bool high) { // a byte as the first or second of its 16-bit word
         uint8_t w[2] = {high ? *q : uint8_t{0}, high ? uint8_t{0} : *q};
         uint16_t v;
         __builtin_memcpy(&v, w, 2);
         return v;
     };
+#if defined(__i386__)
+    uint32_t acc = 0;
+    if (odd && n) acc += lone(p, false), ++p, --n;
+    if ((reinterpret_cast<uintptr_t>(p) & 2u) && n >= 2) acc += *reinterpret_cast<const Word16*>(p), p += 2, n -= 2;
+    if (n >= 32) {
+        size_t chunks = n >> 5;
+        asm volatile(
+            "clc\n\t"
+            "1:\n\t"
+            "adcl 0(%1), %0\n\t"
+            "adcl 4(%1), %0\n\t"
+            "adcl 8(%1), %0\n\t"
+            "adcl 12(%1), %0\n\t"
+            "adcl 16(%1), %0\n\t"
+            "adcl 20(%1), %0\n\t"
+            "adcl 24(%1), %0\n\t"
+            "adcl 28(%1), %0\n\t"
+            "leal 32(%1), %1\n\t"
+            "decl %2\n\t"
+            "jnz 1b\n\t"
+            "adcl $0, %0\n\t"
+            : "+r"(acc), "+r"(p), "+r"(chunks)
+            :
+            : "cc", "memory");
+        n &= 31u;
+    }
+    if (n >= 4) {
+        size_t words = n >> 2;
+        asm volatile(
+            "clc\n\t"
+            "1:\n\t"
+            "adcl (%1), %0\n\t"
+            "leal 4(%1), %1\n\t"
+            "decl %2\n\t"
+            "jnz 1b\n\t"
+            "adcl $0, %0\n\t"
+            : "+r"(acc), "+r"(p), "+r"(words)
+            :
+            : "cc", "memory");
+        n &= 3u;
+    }
+    if (n >= 2) {
+        const uint32_t w = *reinterpret_cast<const Word16*>(p);
+        acc += w;
+        if (acc < w) ++acc;
+        p += 2, n -= 2;
+    }
+    if (n) {
+        const uint32_t w = lone(p, true);
+        acc += w;
+        if (acc < w) ++acc;
+    }
+    uint32_t r = (acc & 0xFFFFu) + (acc >> 16);
+    r = (r & 0xFFFFu) + (r >> 16);
+#else
+    uint64_t acc = 0;
     if (odd && n) acc += lone(p, false), ++p, --n;
     if ((reinterpret_cast<uintptr_t>(p) & 2u) && n >= 2) acc += *reinterpret_cast<const Word16*>(p), p += 2, n -= 2;
     for (; n >= 16; p += 16, n -= 16) {
@@ -282,6 +342,7 @@ uint32_t csum_add(uint32_t sum, const void* data, size_t n) {
     if (r < static_cast<uint32_t>(acc)) ++r;
     r = (r & 0xFFFFu) + (r >> 16);
     r = (r & 0xFFFFu) + (r >> 16);
+#endif
     if (odd) r = abi::bswap16(static_cast<uint16_t>(r));
     sum += r;
     return sum < r ? sum + 1u : sum;

@@ -7,6 +7,7 @@
 #include "abi/endian.h"
 #include "abi/pci.h"
 #include "common/mem.h"
+#include "common/memops.h"
 #include "common/pci_client.h"
 #include "common/ring_client.h"
 #include "common/vec.h"
@@ -102,6 +103,9 @@ template <class T> struct NicProbe {
 inline void nic_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 inline void nic_fast_copy(void* dst, const void* src, size_t n) {
+#if defined(__i386__) || defined(__x86_64__)
+    usr::memops::copy_up(dst, src, n);
+#else
     auto* d = reinterpret_cast<uint8_t*>(dst);
     const auto* s = reinterpret_cast<const uint8_t*>(src);
     if (((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(s)) & 7u) == 0u) {
@@ -129,6 +133,7 @@ inline void nic_fast_copy(void* dst, const void* src, size_t n) {
         *d++ = *s++;
         --n;
     }
+#endif
 }
 
 inline void nic_wait_rx_irq(NicDev* nic, abi::IoRing& ring) {

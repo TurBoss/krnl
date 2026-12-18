@@ -14,19 +14,12 @@ namespace {
 
 constexpr uint32_t kIdleMs = 1000;
 uint32_t g_timers_at = 0;
-int32_t g_time_fd = -1, g_random_fd = -1;
+int32_t g_random_fd = -1;
 
-// Milliseconds since boot from the "us=" field of /dev/time.
-void read_clock() {
-    char t[96];
-    const int32_t n = usr::p9_read(g_ring, g_time_fd, t, sizeof(t));
-    for (int32_t i = 0; i + 3 < n; ++i) {
-        if (t[i] != 'u' || t[i + 1] != 's' || t[i + 2] != '=') continue;
-        uint64_t us = 0;
-        for (i += 3; i < n && t[i] >= '0' && t[i] <= '9'; ++i) us = us * 10u + static_cast<uint32_t>(t[i] - '0');
-        g_now = static_cast<uint32_t>(abi::divmod_u64_u32(us, 1000));
-        return;
-    }
+// Milliseconds since boot via lock-free vDSO TSC (with kClock fallback).
+inline void read_clock() {
+    const uint64_t us = usr::clock_us(g_ring);
+    if (us) g_now = static_cast<uint32_t>(abi::divmod_u64_u32(us, 1000u));
 }
 
 void run_timers() {
@@ -84,7 +77,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     usr::ring_init(g_ring);
     usr::init_heap(&g_ring);
     g_pid = static_cast<uint32_t>(task_id);
-    g_time_fd = usr::p9_open(g_ring, "/dev/time", abi::kOpenRead);
     read_clock();
     if (ifaces_init() && files_init()) {
         scan_nics();
