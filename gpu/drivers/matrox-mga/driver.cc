@@ -2666,6 +2666,13 @@ bool mga_pipe_tex_write_shm(FbDev* self, const pipe::Texture& t, uint32_t level,
     uint32_t done = 0u;
     uint64_t cur_off = shm_off;
     uint64_t pas[abi::kDmaAllocMaxPages]{};
+    auto fail = [&]() {
+        if (done > 0u) {
+            mga_dma_kick(m);
+            (void)mga_dma_wait(m);
+        }
+        return false;
+    };
     while (done < h) {
         const uint64_t page_base = cur_off & ~4095ULL;
         const uint32_t first_off = static_cast<uint32_t>(cur_off & 4095ULL);
@@ -2677,7 +2684,7 @@ bool mga_pipe_tex_write_shm(FbDev* self, const pipe::Texture& t, uint32_t level,
         sqe.offset = page_base;
         sqe.aux[0] = reinterpret_cast<uintptr_t>(pas);
         sqe.aux[2] = 0xFFFFFFFFULL;
-        if (usr::ring_call(*m->ring, sqe) != 0) return done == 0u ? false : (mga_dma_kick(m), mga_dma_wait(m), false);
+        if (usr::ring_call(*m->ring, sqe) != 0) return fail();
         for (uint32_t p = 0u; p < npages && done < h;) {
             const uint32_t p_off = (p == 0u) ? first_off : 0u;
             uint32_t run_pages = 1u;
@@ -2685,8 +2692,8 @@ bool mga_pipe_tex_write_shm(FbDev* self, const pipe::Texture& t, uint32_t level,
             const uint32_t run_bytes = run_pages * 4096u - p_off;
             uint32_t run_rows = run_bytes / row;
             if (run_rows > h - done) run_rows = h - done;
-            if (pas[p] + p_off + uint64_t{run_rows} * row > 0x100000000ULL) return false;
-            if (!mga_dma_room(m, 512u, 0u)) return false;
+            if (pas[p] + p_off + uint64_t{run_rows} * row > 0x100000000ULL) return fail();
+            if (!mga_dma_room(m, 512u, 0u)) return fail();
             mga_copy(m, at, pitch, x, y + done, static_cast<uint32_t>(pas[p] + p_off) | kMgaOrgSystem, w, 0, 0, w, run_rows, cpp);
             done += run_rows;
             cur_off += uint64_t{run_rows} * row;
