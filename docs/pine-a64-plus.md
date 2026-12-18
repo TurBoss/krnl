@@ -140,14 +140,16 @@ describes the clock controller. The
 and [Mesa Lima](https://gitlab.freedesktop.org/mesa/mesa/-/tree/main/src/gallium/drivers/lima)
 describe Utgard registers, page tables and rendering jobs.
 
-## Reading the onboard microSD card
+## Using the onboard microSD card
 
 The block service probes MMC0 once at boot. Insert the card before applying
 power and leave it in place while krnl runs. The SDIO Wi-Fi connector and
 the eMMC controller are separate devices. The driver supports native SD
 memory cards with byte or block addressing, using one data line and
-single-block PIO reads. The service rejects write opens and writes before
-they reach the cache. There is no hotplug or write support.
+single-block PIO reads and writes. Partial writes preserve the rest of the
+sector. The driver waits for the card to finish programming each block.
+Locked cards and cards reporting write protection in the CSD are exposed
+read only. There is no hotplug support.
 
 Check the driver and partition listing before choosing a volume. With
 `drv=sunxi-mmc` and a supported filesystem on the first partition, use
@@ -160,13 +162,16 @@ ls /sd
 umount /sd
 ```
 
+Mounts default to read only. For a writable filesystem, add `rw` to the
+mount command. Unmount before powering off to flush cached writes.
+
 For an unpartitioned card with a filesystem on the whole disk, use
 `/dev/blk0` instead. A RAM disk means no storage driver attached to that
 device number. See [mounting filesystems](mounting.md) for supported
 formats. Booting over TFTP with NFS works independently of the card.
 
 Run `python3 blk/drivers/sunxi-mmc/test/run.py` at the repository root to
-exercise card initialization, addressing and partial reads using QEMU's
+exercise card initialization, addressing and partial and full transfers using QEMU's
 Orange Pi PC SD controller and temporary sparse images. The test needs
 a host C++20 compiler and `qemu-system-aarch64`. It does not exercise
 the A64 clock controller, physical pins or card power.
