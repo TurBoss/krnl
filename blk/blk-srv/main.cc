@@ -545,6 +545,8 @@ int32_t read_ctl(const abi::IpcMsg& msg) {
     t.s("drv=").s(first ? first->name() : "none").s(" hits=").u(c.hits).s(" misses=").u(c.misses).s(" dirty=").u(c.dirty_slots);
     t.s(" dirty_flushes=").u(c.dirty_writes).s(" evictions=").u(c.evictions).s(" dma_multi=").u(g_dma_multi).s(" ra_pages=").u(g_ra_pages);
     t.s(" slots=").u(c.slots).s(" bytes=").u(c.capacity_bytes).s(" bs=").u(first ? first->sector_size() : 512u);
+    if (first && first->dev && first->dev->sectors) t.s(" sectors=").u(first->dev->sectors);
+    if (first && first->dev && !first->dev->write_sector) t.s(" ro=1");
     for (const Disk* d : g_disks) if (d->number) t.s(" blk").u(d->number).s("=").s(d->name());
     return t.s("\n").read(msg);
 }
@@ -581,9 +583,9 @@ int32_t read_parts(const Disk& d, const abi::IpcMsg& msg) {
 
 int32_t read_write(const Disk& d, uint64_t first, uint64_t count, const abi::IpcMsg& msg) {
     const bool write = msg.op == static_cast<uint32_t>(abi::OpCode::kWrite);
+    if (write && d.dev && !d.dev->write_sector) return abi::kErrPerm;
     if (!write && !msg.len) return (msg.file_offset == abi::kBlkSyncDrive ? sync_disk(d) : flush_disk(d)) ? 0 : static_cast<int32_t>(abi::kErrIo);
     if (!msg.len || msg.len > kRequestBytes) return abi::kErrInval;
-    if (write && d.dev && !d.dev->write_sector) return abi::kErrIo;
     const uint32_t ss = d.sector_size();
     const uint32_t ss_mask = ss - 1u;
     const uint64_t at = msg.file_offset / ss;
@@ -623,7 +625,8 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
     if (ep == ep_ctl) return read ? read_ctl(msg) : write ? write_ctl(msg) : close ? abi::kErrOk : abi::kErrInval;
     for (const Disk* d : g_disks) {
         if (ep == d->ep_parts) return read ? read_parts(*d, msg) : close ? abi::kErrOk : abi::kErrInval;
-        uint64_t first = 0, count = ~uint64_t{0} / d->sector_size();
+        const uint64_t capacity = d->dev && d->dev->sectors ? d->dev->sectors : ~uint64_t{0} / d->sector_size();
+        uint64_t first = 0, count = capacity;
         bool found = ep == d->ep;
         for (size_t i = 0; i < d->parts.size() && !found; ++i) {
             if (ep != d->parts[i].ep) continue;
@@ -632,6 +635,8 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
             count = d->parts[i].count;
         }
         if (!found) continue;
+        if (first >= capacity || count > capacity - first) return abi::kErrInval;
+        if (op == abi::OpCode::kOpen && d->dev && !d->dev->write_sector && (msg.file_offset & abi::kOpenWrite)) return abi::kErrPerm;
         if (op == abi::OpCode::kOpen) return g_opens.claim(d->number, first, first + count, (msg.file_offset & abi::kOpenExclusive) != 0);
         if (close) {
             g_opens.release(msg.fid);
