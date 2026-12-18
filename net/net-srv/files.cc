@@ -588,8 +588,11 @@ void wifi_status_text(Iface* i, Text& t) {
      .str("auto_reconnect=").str(st.auto_reconnect ? "on\n" : "off\n")
      .str("tx=").num(st.tx_frames).str("\n")
      .str("rx=").num(st.rx_frames).str("\n")
+     .str("tx_mgmt=").num(st.tx_mgmt).str("\n")
+     .str("rx_mgmt=").num(st.rx_mgmt).str("\n")
      .str("tx_crypto_err=").num(st.tx_crypto_err).str("\n")
      .str("rx_crypto_err=").num(st.rx_crypto_err).str("\n");
+    if (st.hw_diag[0]) t.str("hw_diag=").str(st.hw_diag).str("\n");
 }
 
 void listing(const Session* s, Text& t) {

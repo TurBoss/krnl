@@ -23,7 +23,7 @@ constexpr uint8_t kWpaOui[4]       = {0x00, 0x50, 0xF2, 0x01};
 constexpr uint8_t kSuppRates[8]    = {0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24}; // 1,2,5.5,11(basic),6,9,12,18
 constexpr uint8_t kExtSuppRates[4] = {0x30, 0x48, 0x60, 0x6C}; // 24,36,48,54
 
-constexpr uint32_t kScanDwellMs     = 120;
+constexpr uint32_t kScanDwellMs     = 150;
 constexpr uint32_t kAuthTimeoutMs   = 600;
 constexpr uint32_t kAssocTimeoutMs  = 600;
 constexpr uint32_t kEapolTimeoutMs  = 5000;
@@ -175,7 +175,7 @@ void send_probe_req(WifiSta* s, const uint8_t* ssid, size_t ssid_len) {
     f[pos++] = sizeof(kExtSuppRates);
     __builtin_memcpy(f + pos, kExtSuppRates, sizeof(kExtSuppRates));
     pos += sizeof(kExtSuppRates);
-    if (s->radio.tx_80211) s->radio.tx_80211(s->radio.ctx, f, pos, true);
+    if (s->radio.tx_80211 && s->radio.tx_80211(s->radio.ctx, f, pos, true)) ++s->tx_mgmt;
 }
 
 void send_auth(WifiSta* s, uint16_t alg, uint16_t seq, const uint8_t* challenge, size_t chal_len) {
@@ -200,11 +200,11 @@ void send_auth(WifiSta* s, uint16_t alg, uint16_t seq, const uint8_t* challenge,
         };
         ++s->wep_iv;
         const size_t elen = wep_encrypt(s->wep_key, s->wep_key_len, 0, iv, plain, plen, f + 24);
-        if (elen && s->radio.tx_80211) s->radio.tx_80211(s->radio.ctx, f, 24u + elen, true);
+        if (elen && s->radio.tx_80211 && s->radio.tx_80211(s->radio.ctx, f, 24u + elen, true)) ++s->tx_mgmt;
         return;
     }
     __builtin_memcpy(f + 24, plain, plen);
-    if (s->radio.tx_80211) s->radio.tx_80211(s->radio.ctx, f, 24u + plen, true);
+    if (s->radio.tx_80211 && s->radio.tx_80211(s->radio.ctx, f, 24u + plen, true)) ++s->tx_mgmt;
 }
 
 void send_assoc_req(WifiSta* s) {
@@ -231,7 +231,7 @@ void send_assoc_req(WifiSta* s) {
         __builtin_memcpy(f + pos, s->sec_ie, s->sec_ie_len);
         pos += s->sec_ie_len;
     }
-    if (s->radio.tx_80211) s->radio.tx_80211(s->radio.ctx, f, pos, true);
+    if (s->radio.tx_80211 && s->radio.tx_80211(s->radio.ctx, f, pos, true)) ++s->tx_mgmt;
 }
 
 void send_deauth(WifiSta* s, uint16_t reason) {
@@ -239,7 +239,7 @@ void send_deauth(WifiSta* s, uint16_t reason) {
     uint8_t f[32];
     build_mgmt_hdr(s, f, kFcTypeMgmt | kFcDeauth, s->bssid, s->bssid);
     wr_le16(f + 24, reason);
-    if (s->radio.tx_80211) s->radio.tx_80211(s->radio.ctx, f, 26, true);
+    if (s->radio.tx_80211 && s->radio.tx_80211(s->radio.ctx, f, 26, true)) ++s->tx_mgmt;
 }
 
 bool send_data_80211(WifiSta* s, const uint8_t da[6], const uint8_t sa[6],
@@ -656,6 +656,7 @@ void handle_beacon_or_probe(WifiSta* s, const uint8_t* f, size_t len, int16_t rs
 
 void handle_mgmt(WifiSta* s, const uint8_t* f, size_t len, int16_t rssi_dbm, uint32_t now_ms) {
     if (len < 24) return;
+    ++s->rx_mgmt;
     const uint16_t fc = rd_le16(f);
     const uint16_t subtype = fc & kFcSubtypeMask;
     if (subtype == kFcBeacon || subtype == kFcProbeResp) {
@@ -947,7 +948,7 @@ uint32_t WifiSta::tick(uint32_t now_ms) {
             scan_next_ms = now_ms + kScanDwellMs;
             return kScanDwellMs;
         }
-        // Scan complete
+        // Scan complete: park on ch 6 (2437 MHz) when idle instead of edge ch 13
         if (radio.set_filter) radio.set_filter(radio.ctx, false);
         if (pending_connect) {
             pending_connect = false;
@@ -958,6 +959,10 @@ uint32_t WifiSta::tick(uint32_t now_ms) {
             last_error = "no_ap";
             state = WifiState::kError;
             return 0;
+        }
+        if (radio.set_freq && radio.freq_count >= 6) {
+            cur_freq_mhz = radio.freqs[5];
+            radio.set_freq(radio.ctx, cur_freq_mhz);
         }
         state = WifiState::kIdle;
         return 0;
@@ -1099,8 +1104,12 @@ void WifiSta::get_status(WifiStatus* out) const {
     out->auto_reconnect = auto_reconnect;
     out->tx_frames = tx_frames;
     out->rx_frames = rx_frames;
+    out->tx_mgmt = tx_mgmt;
+    out->rx_mgmt = rx_mgmt;
     out->tx_crypto_err = tx_crypto_err;
     out->rx_crypto_err = rx_crypto_err;
+    out->hw_diag[0] = '\0';
+    if (radio.diag) radio.diag(radio.ctx, out->hw_diag, sizeof(out->hw_diag));
 }
 
 const char* wifi_state_str(WifiState s) {

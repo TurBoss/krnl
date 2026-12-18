@@ -43,8 +43,11 @@ struct WifiStatus {
     bool       auto_reconnect = true;
     uint64_t   tx_frames = 0;
     uint64_t   rx_frames = 0;
+    uint32_t   tx_mgmt = 0;
+    uint32_t   rx_mgmt = 0;
     uint32_t   tx_crypto_err = 0;
     uint32_t   rx_crypto_err = 0;
+    char       hw_diag[160]{};
 };
 } // namespace net
 #endif
@@ -81,6 +84,7 @@ struct WifiRadio {
     void (*rx_repost)(void* ctx, uint32_t token) = nullptr;
     void (*ack_irq)(void* ctx) = nullptr;
     void (*tx_poll)(void* ctx) = nullptr;
+    void (*diag)(void* ctx, char* buf, size_t max_len) = nullptr; // optional one-line hardware diag
     void (*stop)(void* ctx) = nullptr;
     void (*destroy)(void* ctx) = nullptr;
 };
@@ -169,6 +173,8 @@ struct WifiSta {
     // Stats
     uint64_t   tx_frames = 0;
     uint64_t   rx_frames = 0;
+    uint32_t   tx_mgmt = 0;
+    uint32_t   rx_mgmt = 0;
     uint32_t   tx_crypto_err = 0;
     uint32_t   rx_crypto_err = 0;
     uint32_t   last_now_ms = 0;

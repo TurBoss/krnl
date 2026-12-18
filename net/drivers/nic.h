@@ -51,8 +51,11 @@ struct WifiStatus {
     bool       auto_reconnect = true;
     uint64_t   tx_frames = 0;
     uint64_t   rx_frames = 0;
+    uint32_t   tx_mgmt = 0;
+    uint32_t   rx_mgmt = 0;
     uint32_t   tx_crypto_err = 0;
     uint32_t   rx_crypto_err = 0;
+    char       hw_diag[160]{};
 };
 
 // Requests start the work and return; scan results and the link state tell how it went.

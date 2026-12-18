@@ -28,8 +28,21 @@ struct Ath9kDev {
     uint8_t   mac[6]{};
     uint8_t   tx_chainmask = 0x03;
     uint8_t   rx_chainmask = 0x03;
+    uint16_t  rf_silent = 0;
+    uint16_t  pci_cmd = 0;
+    uint32_t  ant_ctrl_common = 0;
+    uint32_t  ant_ctrl_chain[2]{};
+    bool      has_clflush = false;
     uint16_t  cur_freq_mhz = 2412;
     bool      radio_on = true;
+
+    // Hardware RX/TX diagnostic counters
+    uint32_t  hw_rx_ok = 0;
+    uint32_t  hw_rx_crc = 0;
+    uint32_t  hw_rx_phy = 0;
+    uint32_t  hw_rx_oth = 0;
+    uint32_t  hw_tx_sub = 0;
+    uint32_t  hw_tx_done = 0;
 
     volatile Ar5416RxDesc* rx_ring = nullptr;
     uint64_t rx_ring_pa = 0;
@@ -55,7 +68,56 @@ inline void w32(uintptr_t b, uintptr_t o, uint32_t v) {
 }
 
 void delay_us(uint32_t us) {
-    for (uint32_t i = 0; i < us * 50u; ++i) asm volatile("" ::: "memory");
+    for (uint32_t i = 0; i < us * 100u; ++i) {
+#if defined(__i386__) || defined(__x86_64__)
+        asm volatile("pause" ::: "memory");
+#else
+        asm volatile("" ::: "memory");
+#endif
+    }
+}
+
+bool detect_clflush() {
+#if defined(__x86_64__)
+    return true;
+#elif defined(__i386__)
+    uint32_t eax = 1u, ebx = 0, ecx = 0, edx = 0;
+    asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    return (edx & (1u << 19)) != 0; // CLFSH
+#else
+    return false;
+#endif
+}
+
+void dma_clflush_range(const Ath9kDev* d, const volatile void* ptr, size_t len) {
+#if defined(__i386__) || defined(__x86_64__)
+    if (!d->has_clflush) return;
+    uintptr_t p = reinterpret_cast<uintptr_t>(ptr) & ~uintptr_t{63};
+    const uintptr_t end = reinterpret_cast<uintptr_t>(ptr) + len;
+    asm volatile("mfence" ::: "memory");
+    for (; p < end; p += 64u) {
+        asm volatile("clflush (%0)" :: "r"(p) : "memory");
+    }
+    asm volatile("mfence" ::: "memory");
+#else
+    (void)d; (void)ptr; (void)len;
+#endif
+}
+
+uint32_t pci_cfg_read32(abi::IoRing& ring, uint32_t bdf, uint32_t reg) {
+    uint32_t val = 0;
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&val), sizeof(val), 4, 115);
+    q.aux[0] = bdf;
+    q.aux[1] = reg;
+    return usr::ring_call(ring, q) == 0 ? val : 0xFFFFFFFFu;
+}
+
+void pci_cfg_write_masked(abi::IoRing& ring, uint32_t bdf, uint32_t reg, uint32_t mask, uint32_t value) {
+    abi::PciCfgWrite w{value, mask};
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), abi::kDevMapPciCfgWrite, 116);
+    q.aux[0] = bdf;
+    q.aux[1] = reg;
+    (void)usr::ring_call(ring, q);
 }
 
 bool wait_reg(uintptr_t b, uintptr_t reg, uint32_t mask, uint32_t val, uint32_t timeout_us) {
@@ -79,20 +141,24 @@ bool ath9k_wakeup(uintptr_t b) {
 
 bool ath9k_chip_reset(uintptr_t b) {
     w32(b, kArIer, kArIerDisable);
-    w32(b, kArWa, kAr9280WaDefault);
 
-    // Cold + warm MAC reset via RTC_RC
-    w32(b, kArRtcRc, kArRtcRcMacWarm | kArRtcRcMacCold);
-    delay_us(500);
-    w32(b, kArRtcRc, 0);
-    if (!wait_reg(b, kArRtcRc, kArRtcRcMacWarm | kArRtcRcMacCold, 0, 20000u)) return false;
-
-    if (!ath9k_wakeup(b)) return false;
+    // Exact Linux ath9k_hw_set_reset_power_on + ath9k_hw_set_reset(WARM) (hw.c:1444-1480):
+    w32(b, kArRtcForceWake, kArRtcForceWakeEn | kArRtcForceWakeInt);
+    w32(b, kArRc, kArRcAhb);
+    w32(b, kArRtcReset, 0);
+    delay_us(10);
+    w32(b, kArRc, 0);
+    w32(b, kArRtcReset, 1);
+    if (!wait_reg(b, kArRtcStatus, kArRtcStatusMask, kArRtcStatusOn, 20000u)) return false;
 
     w32(b, kArRc, kArRcAhb);
-    delay_us(50);
+    w32(b, kArRtcRc, kArRtcRcMacWarm);
+    delay_us(100);
+    w32(b, kArRtcRc, 0);
+    if (!wait_reg(b, kArRtcRc, kArRtcRcMacWarm | kArRtcRcMacCold, 0, 20000u)) return false;
     w32(b, kArRc, 0);
-    (void)wait_reg(b, kArRc, kArRcAhb, 0, 10000u);
+    w32(b, kArRtcForceWake, kArRtcForceWakeEn | kArRtcForceWakeInt);
+    w32(b, kArIntrSyncClr, 0xFFFFFFFFu);
 
     // Configure endianness swap for descriptors/buffers
     if (abi::is_big_endian()) {
@@ -150,33 +216,61 @@ void ath9k_read_eeprom(Ath9kDev* d) {
         d->mac[3] = 0x92; d->mac[4] = 0x80; d->mac[5] = 0x2A;
     }
 
-    // Read TX/RX chainmasks from v14 base header (word base+15: low byte txMask, high byte rxMask)
+    // Read TX/RX chainmasks from v14 base header (word base+9: low byte rxMask, high byte txMask)
+    // and rfSilent from word base+10. AR9280 is 2T2R (chains 0..1 => mask 0x1..0x3).
     uint16_t masks = 0;
-    if (ath9k_eeprom_read(d->mmio, base + 15u, &masks)) {
-        const uint8_t txm = static_cast<uint8_t>(masks & 0x07u);
-        const uint8_t rxm = static_cast<uint8_t>((masks >> 8) & 0x07u);
-        if (txm) d->tx_chainmask = txm;
+    if (ath9k_eeprom_read(d->mmio, base + 9u, &masks)) {
+        const uint8_t rxm = static_cast<uint8_t>(masks & 0x03u);
+        const uint8_t txm = static_cast<uint8_t>((masks >> 8) & 0x03u);
         if (rxm) d->rx_chainmask = rxm;
+        if (txm) d->tx_chainmask = txm;
+    }
+    (void)ath9k_eeprom_read(d->mmio, base + 10u, &d->rf_silent);
+
+    // Read 2.4 GHz modalHeader[1] antenna switch controls (v14 EEPROM: base=0x100,
+    // baseEepHeader=32w, custData=32w, modalHeader[0]=52w => modalHeader[1] at base+0x74)
+    if (base == 0x100u) {
+        auto rd32 = [&](uint32_t woff) -> uint32_t {
+            uint16_t lo = 0, hi = 0;
+            if (!ath9k_eeprom_read(d->mmio, woff, &lo) || !ath9k_eeprom_read(d->mmio, woff + 1u, &hi)) return 0;
+            return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+        };
+        const uint32_t m2g = base + 0x74u;
+        d->ant_ctrl_chain[0] = rd32(m2g + 0u);
+        d->ant_ctrl_chain[1] = rd32(m2g + 2u);
+        d->ant_ctrl_common   = rd32(m2g + 6u);
     }
 }
 
 void ath9k_write_table(uintptr_t b, const RegVal* tbl, size_t n) {
-    for (size_t i = 0; i < n; ++i) w32(b, tbl[i].reg, tbl[i].val);
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t val = tbl[i].val;
+        if (tbl[i].reg == kArAnTop2) val &= ~kArAnTop2PwdClkInd;
+        w32(b, tbl[i].reg, val);
+        if (tbl[i].reg >= 0x7800u && tbl[i].reg < 0x78A0u) delay_us(100);
+    }
 }
 
 void ath9k_init_qcu_dcu(uintptr_t b) {
-    // Disable all 10 TX queues first
+    // Stop any active TX queues, then CLEAR AR_Q_TXD and AR_D_TXPSE so TX can run!
     w32(b, kArQTxd, 0x3FFu);
-    delay_us(50);
-    // Configure Queue 0 (used for management and data)
-    w32(b, kArDQcuMaskBase, 1u); // DCU 0 services QCU 0
-    w32(b, kArQMiscBase, kArQMiscFspAsap | kArQMiscCbrIncrDis | kArQMiscTxeReset);
+    (void)wait_reg(b, kArQTxe, 0x3FFu, 0, 2000u);
+    w32(b, kArQTxd, 0);
+    w32(b, kArDTxpse, 0);
+
+    // Map DCU i -> QCU i (Linux ath9k_hw_init_queues)
+    for (uint32_t i = 0; i < 10u; ++i) w32(b, kArDQcuMaskBase + i * 4u, 1u << i);
+
+    // Configure Queue 0 (exact Linux ath9k_hw_resettxqueue for data/mgmt queue)
+    w32(b, kArQCbrcfgBase, 0);
+    w32(b, kArQRdytimeBase, 0);
+    w32(b, kArQMiscBase, 0x00000800u); // AR_Q_MISC_DCU_EARLY_TERM_REQ
     // CWmin=15, CWmax=1023, AIFS=2
     w32(b, kArDLclIfsBase, (2u << 20) | (1023u << 10) | 15u);
-    // Short/Long retry limits
-    w32(b, kArDRetryLimBase, (0x20u << 16) | (0x20u << 8) | (7u << 4) | 7u);
+    // Short/Long retry limits: FR_SH=7, STA_SH=32, STA_LG=32
+    w32(b, kArDRetryLimBase, (32u << 14) | (32u << 8) | 7u);
     w32(b, kArDChntmBase, 0);
-    w32(b, kArDMiscBase, 0x00000002u);
+    w32(b, kArDMiscBase, 0x00001102u); // AR_D_MISC_CW_BKOFF_EN | AR_D_MISC_FRAG_WAIT_EN | 0x2
 }
 
 void ath9k_clear_keycache(uintptr_t b) {
@@ -194,60 +288,164 @@ void ath9k_set_mac_regs(Ath9kDev* d) {
     const uint32_t hi = static_cast<uint32_t>(d->mac[4]) |
                         (static_cast<uint32_t>(d->mac[5]) << 8);
     w32(d->mmio, kArStaId0, lo);
-    w32(d->mmio, kArStaId1, hi | kArStaId1UseDefAnt);
+    w32(d->mmio, kArStaId1, hi | kArStaId1KeySrch | (1u << 23) | (1u << 29)); // KSRCHDIS | RTS_USE_DEF | PRESERVE_SEQNUM
     // Bypass hardware encryption/decryption so net/wifi software crypto handles WEP/TKIP/CCMP
-    w32(d->mmio, kArDiagSw, kArDiagEncryptDis | kArDiagDecryptDis);
+    w32(d->mmio, kArDiagSw, kArDiagDualChain | kArDiagEncryptDis | kArDiagDecryptDis);
     w32(d->mmio, kArBssMskL, 0xFFFFFFFFu);
     w32(d->mmio, kArBssMskU, 0x0000FFFFu);
     w32(d->mmio, kArMcastFil0, 0xFFFFFFFFu);
     w32(d->mmio, kArMcastFil1, 0xFFFFFFFFu);
+    w32(d->mmio, kArSelfGenMask, d->tx_chainmask);
+}
+
+void ath9k_set_delta_slope(uintptr_t b, uint16_t freq_mhz) {
+    // Exact Linux ar5008_hw_set_delta_slope (ar5008_phy.c:853)
+    auto calc = [](uint32_t coef_scaled, uint32_t* man, uint32_t* exp) {
+        uint32_t ce = 31u;
+        for (; ce > 0u; --ce) {
+            if ((coef_scaled >> ce) & 1u) break;
+        }
+        ce = 14u - (ce - 24u);
+        uint32_t cm = coef_scaled + (1u << (24u - ce - 1u));
+        *man = cm >> (24u - ce);
+        *exp = ce - 16u;
+    };
+    uint32_t man = 0, exp = 0;
+    const uint32_t coef = 0x64000000u / static_cast<uint32_t>(freq_mhz);
+    calc(coef, &man, &exp);
+    uint32_t t3 = r32(b, kArPhyTiming3);
+    t3 = (t3 & ~0xFFFFE000u) | ((man & 0x7FFFu) << 17) | ((exp & 0xFu) << 13);
+    w32(b, kArPhyTiming3, t3);
+
+    calc((9u * coef) / 10u, &man, &exp);
+    uint32_t hg = r32(b, kArPhyHalfGi);
+    hg = (hg & ~0x7FFFFu) | ((man & 0x7FFFu) << 4) | (exp & 0xFu);
+    w32(b, kArPhyHalfGi, hg);
+}
+
+void ath9k_load_nf(uintptr_t b, uint8_t rx_chainmask) {
+    // Exact Linux ath9k_hw_loadnf + ath9k_hw_start_nfcal (calib.c:222-359)
+    // AR_PHY_CCA_NOM_VAL_9280_2GHZ = -112 => ((-112 << 1) & 0x1ff) = 0x120
+    constexpr uint32_t kNfNom = (static_cast<uint32_t>(-112) << 1) & 0x1FFu;
+    constexpr uint32_t kNfMax = (static_cast<uint32_t>(-50)  << 1) & 0x1FFu;
+
+    if (rx_chainmask & 1u) w32(b, kArPhyCca,    (r32(b, kArPhyCca)    & ~0x1FFu) | kNfNom);
+    if (rx_chainmask & 2u) w32(b, kArPhyCh1Cca, (r32(b, kArPhyCh1Cca) & ~0x1FFu) | kNfNom);
+
+    // Stop any ongoing NF cal, then load nominal NF (-112 dBm) into baseband minCCApwr
+    uint32_t agc = r32(b, kArPhyAgcCtrl);
+    if (agc & kArPhyAgcNf) {
+        w32(b, kArPhyAgcCtrl, agc & ~kArPhyAgcNf);
+    }
+    agc = (r32(b, kArPhyAgcCtrl) & ~(kArPhyAgcEnableNf | kArPhyAgcNoUpdNf)) | kArPhyAgcNf;
+    w32(b, kArPhyAgcCtrl, agc);
+    (void)wait_reg(b, kArPhyAgcCtrl, kArPhyAgcNf, 0, 50000u);
+
+    // Restore maxCCAPower = -50 dBm so hardware NF cal is not capped
+    if (rx_chainmask & 1u) w32(b, kArPhyCca,    (r32(b, kArPhyCca)    & ~0x1FFu) | kNfMax);
+    if (rx_chainmask & 2u) w32(b, kArPhyCh1Cca, (r32(b, kArPhyCh1Cca) & ~0x1FFu) | kNfMax);
+
+    // Start background NF calibration (ath9k_hw_start_nfcal)
+    agc = (r32(b, kArPhyAgcCtrl) & ~kArPhyAgcNoUpdNf) | kArPhyAgcEnableNf | kArPhyAgcNf;
+    w32(b, kArPhyAgcCtrl, agc);
 }
 
 void ath9k_program_synth_2ghz(uintptr_t b, uint16_t freq_mhz) {
-    // AR9280 Merlin 2.0 2.4 GHz fractional synthesizer:
-    // bMode=1 (bit 29), fracMode=1 (bit 30), aModeRefSel=0, chansel = (freq * 65536) / 15
+    // Request RF bus if PHY is already active so synth writes are not ignored
+    const bool active = (r32(b, kArPhyActive) & kArPhyActiveEn) != 0;
+    if (active) {
+        w32(b, kArPhyRfbusReq, kArPhyRfbusReqEn);
+        (void)wait_reg(b, kArPhyRfbusGrant, kArPhyRfbusGrantEn, kArPhyRfbusGrantEn, 1000u);
+    }
+
+    // Exact Linux ar9002_hw_set_channel for 2.4 GHz (ar9002_phy.c:149):
+    // preserve bits [31:30], bMode=1 (bit 29), fracMode=1 (bit 28), aModeRefSel=0, chansel=(freq<<16)/15
     const uint32_t chansel = (static_cast<uint32_t>(freq_mhz) << 16) / 15u;
-    const uint32_t reg = kArPhySynthFrac | kArPhySynthBmode | (chansel & 0x00FFFFFFu);
-    w32(b, kArPhySynthCtrl, reg);
+    const uint32_t prev = r32(b, kArPhySynthCtrl) & 0xC0000000u;
+    w32(b, kArPhySynthCtrl, prev | kArPhySynthBmode | kArPhySynthFrac | (chansel & 0x03FFFFFFu));
     delay_us(200);
+
+    if (active) {
+        w32(b, kArPhyRfbusReq, 0);
+    }
 }
 
 void ath9k_init_hw(Ath9kDev* d, uint16_t freq_mhz) {
     const uintptr_t b = d->mmio;
-    ath9k_write_table(b, kAr9280PcieSerdes, sizeof(kAr9280PcieSerdes) / sizeof(kAr9280PcieSerdes[0]));
-    ath9k_write_table(b, kAr9280Common, sizeof(kAr9280Common) / sizeof(kAr9280Common[0]));
-    ath9k_write_table(b, kAr9280Mode2Ghz, sizeof(kAr9280Mode2Ghz) / sizeof(kAr9280Mode2Ghz[0]));
+    // Apply AR9280 PCIe workaround AFTER cold reset
+    w32(b, kArWa, kAr9280WaDefault);
 
-    // Apply EEPROM chainmasks
+    // Configure 2.4 GHz 20 MHz PLL FIRST (ar9002_hw_init_pll: BYPASS -> lock -> derived clk)
+    constexpr uint32_t kPll2Ghz = 0x0000142Cu; // 44 MHz MAC/BB clock on Merlin 2.0
+    w32(b, kArRtcPllCtrl, kPll2Ghz | kArRtcPllBypass);
+    delay_us(200);
+    w32(b, kArRtcPllCtrl, kPll2Ghz);
+    delay_us(500);
+    w32(b, kArRtcSleepClk, kArRtcForceDerClk);
+    delay_us(200);
+
+    // PCIe SerDes + JTAG disable (Linux ath9k_hw_reset)
+    ath9k_write_table(b, kAr9280PcieSerdes, sizeof(kAr9280PcieSerdes) / sizeof(kAr9280PcieSerdes[0]));
+    delay_us(1000);
+    w32(b, kArGpioInputEnVal, r32(b, kArGpioInputEnVal) | kArGpioJtagDisable);
+
+    // Exact Linux ar5008_hw_process_ini sequence for AR9280 v2.0 2.4 GHz HT20:
+    w32(b, kArPhyTest, 0x00000007u);
+    w32(b, kArPhyAdcSerCtl, 1u);
+    w32(b, kArPhyAdcSerCtl, 0u);
+    ath9k_write_table(b, kAr9280Modes2g, sizeof(kAr9280Modes2g) / sizeof(kAr9280Modes2g[0]));
+    ath9k_write_table(b, kAr9280RxGain2g, sizeof(kAr9280RxGain2g) / sizeof(kAr9280RxGain2g[0]));
+    ath9k_write_table(b, kAr9280TxGain2g, sizeof(kAr9280TxGain2g) / sizeof(kAr9280TxGain2g[0]));
+    ath9k_write_table(b, kAr9280Common, sizeof(kAr9280Common) / sizeof(kAr9280Common[0]));
+
+    // ar5008_hw_override_ini
+    uint32_t pm2 = r32(b, kArPcuMiscMode2);
+    pm2 &= ~((1u << 6) | (1u << 14)); // clear ADHOC_MCAST_KEYID_ENABLE | HWWAR1
+    pm2 |= (1u << 23);                 // set CFP_IGNORE
+    w32(b, kArPcuMiscMode2, pm2);
+
+    // ar5008_hw_set_channel_regs
+    w32(b, kArPhyTurbo, kArPhyFcHt20);
+    w32(b, kArGtxto, 25u << 11);
+    w32(b, kArCst, 0xFu << 11);
+
+    // Apply EEPROM chainmasks and 2.4 GHz RF antenna switch controls (correct 0x9960/0xA960/0x9964!)
     w32(b, kArPhyRxChainmask, d->rx_chainmask);
     w32(b, kArPhyCalChainmask, d->rx_chainmask);
+    w32(b, kArSelfGenMask, d->tx_chainmask);
+    if (d->ant_ctrl_common && d->ant_ctrl_common != 0xFFFFFFFFu) w32(b, kArPhySwitchCom, d->ant_ctrl_common);
+    if (d->ant_ctrl_chain[0] && d->ant_ctrl_chain[0] != 0xFFFFFFFFu) w32(b, kArPhySwitchCh0, d->ant_ctrl_chain[0]);
+    if (d->ant_ctrl_chain[1] && d->ant_ctrl_chain[1] != 0xFFFFFFFFu) w32(b, kArPhySwitchCh1, d->ant_ctrl_chain[1]);
 
-    // 2.4 GHz 20 MHz PLL (44 MHz MAC clock on Merlin 2.0)
-    w32(b, kArRtcPllCtrl, 0x0000142Cu);
-    delay_us(1000);
-    w32(b, kArRtcSleepClk, kArRtcForceDerClk);
+    // ar5008_hw_set_rfmode for AR9280 2.0 2.4 GHz: AR_PHY_MODE_DYNAMIC (0x04)
+    w32(b, kArPhyMode, kArPhyModeDynamic);
+    ath9k_set_delta_slope(b, freq_mhz);
 
-    // PHY mode: 2.4 GHz OFDM + CCK dynamic
-    w32(b, kArPhyMode, kArPhyModeOfdm | kArPhyModeDynamic | kArPhyModeRf2Ghz);
-    w32(b, kArPhyTurbo, kArPhyFcShortEn);
-
-    // Program initial channel frequency
+    // Program initial channel frequency (exact ar9002_hw_set_channel)
     ath9k_program_synth_2ghz(b, freq_mhz);
     d->cur_freq_mhz = freq_mhz;
-
-    // Activate PHY and run AGC + Noise Floor calibration
-    w32(b, kArPhyActive, kArPhyActiveEn);
-    delay_us(1000);
-    w32(b, kArPhyAgcCtrl, r32(b, kArPhyAgcCtrl) | kArPhyAgcCal | kArPhyAgcNf);
-    (void)wait_reg(b, kArPhyAgcCtrl, kArPhyAgcCal, 0, 20000u);
 
     ath9k_clear_keycache(b);
     ath9k_set_mac_regs(d);
     ath9k_init_qcu_dcu(b);
 
+    // ath9k_hw_set_dma
     w32(b, kArRxcfg, kArDmaSz128B);
-    w32(b, kArTxcfg, kArDmaSz128B | kArFtrig128B);
-    w32(b, kArRxFilter, kArRxFilterUcast | kArRxFilterMcast | kArRxFilterBcast | kArRxFilterBeacon);
+    w32(b, kArRxFifoCfg, 0x200u);
+    w32(b, kArPcuTxbufCtrl, 0x700u);
+    w32(b, kArObs, 8u);
+
+    // Activate PHY and run exact Linux ar9002_hw_init_cal (ADC/Filter/AGC + loadnf + start_nfcal)
+    w32(b, kArPhyActive, kArPhyActiveEn);
+    delay_us(1000);
+    w32(b, kArPhyAdcCtl, r32(b, kArPhyAdcCtl) & ~kArPhyAdcOffPwdAdc);
+    w32(b, kArPhyAgcCtrl, r32(b, kArPhyAgcCtrl) | kArPhyAgcFltrCal | kArPhyAgcCal);
+    (void)wait_reg(b, kArPhyAgcCtrl, kArPhyAgcCal, 0, 50000u);
+    w32(b, kArPhyAdcCtl, r32(b, kArPhyAdcCtl) | kArPhyAdcOffPwdAdc);
+    w32(b, kArPhyAgcCtrl, r32(b, kArPhyAgcCtrl) & ~kArPhyAgcFltrCal);
+    ath9k_load_nf(b, d->rx_chainmask);
+
+    w32(b, kArRxFilter, kArRxFilterUcast | kArRxFilterMcast | kArRxFilterBcast | kArRxFilterBeacon | kArRxFilterProm);
 }
 
 inline uint32_t rx_desc_pa(const Ath9kDev* d, uint32_t idx) {
@@ -271,6 +469,7 @@ void ath9k_setup_rx_ring(Ath9kDev* d) {
     }
     d->rx_head = 0;
     d->rx_tail = kRxRing - 1u;
+    dma_clflush_range(d, d->rx_ring, kRxRing * sizeof(Ar5416RxDesc));
     nic_mb();
     w32(d->mmio, kArRxdp, rx_desc_pa(d, 0));
     w32(d->mmio, kArCr, kArCrRxe);
@@ -290,12 +489,12 @@ bool ath9k_set_freq(void* ctx, uint16_t freq_mhz) {
     (void)wait_reg(b, kArCr, kArCrRxe, 0, 5000u);
 
     ath9k_program_synth_2ghz(b, freq_mhz);
-    w32(b, kArPhyAgcCtrl, r32(b, kArPhyAgcCtrl) | kArPhyAgcCal | kArPhyAgcNf);
-    (void)wait_reg(b, kArPhyAgcCtrl, kArPhyAgcCal, 0, 10000u);
+    ath9k_set_delta_slope(b, freq_mhz);
+    ath9k_load_nf(b, d->rx_chainmask);
     d->cur_freq_mhz = freq_mhz;
 
     // Resume RX
-    w32(b, kArDiagSw, (r32(b, kArDiagSw) & ~kArDiagRxDis) | kArDiagEncryptDis | kArDiagDecryptDis);
+    w32(b, kArDiagSw, kArDiagDualChain | kArDiagEncryptDis | kArDiagDecryptDis);
     w32(b, kArRxdp, rx_desc_pa(d, d->rx_head));
     w32(b, kArCr, kArCrRxe);
     return true;
@@ -326,12 +525,12 @@ bool ath9k_set_radio(void* ctx, bool on) {
     d->radio_on = on;
     if (on) {
         w32(d->mmio, kArPhyActive, kArPhyActiveEn);
-        w32(d->mmio, kArDiagSw, kArDiagEncryptDis | kArDiagDecryptDis);
+        w32(d->mmio, kArDiagSw, kArDiagDualChain | kArDiagEncryptDis | kArDiagDecryptDis);
         w32(d->mmio, kArRxdp, rx_desc_pa(d, d->rx_head));
         w32(d->mmio, kArCr, kArCrRxe);
     } else {
         w32(d->mmio, kArCr, kArCrRxd);
-        w32(d->mmio, kArDiagSw, kArDiagRxDis | kArDiagEncryptDis | kArDiagDecryptDis);
+        w32(d->mmio, kArDiagSw, kArDiagDualChain | kArDiagRxDis | kArDiagEncryptDis | kArDiagDecryptDis);
         w32(d->mmio, kArPhyActive, kArPhyActiveDis);
     }
     return true;
@@ -339,8 +538,10 @@ bool ath9k_set_radio(void* ctx, bool on) {
 
 void ath9k_reclaim_tx(Ath9kDev* d) {
     while (d->tx_cons != d->tx_prod) {
+        dma_clflush_range(d, &d->tx_ring[d->tx_cons], sizeof(Ar5416TxDesc));
         const uint32_t st9 = abi::le32_to_cpu(d->tx_ring[d->tx_cons].ds_txstatus[9]);
         if ((st9 & kTxSt9Done) == 0) break;
+        ++d->hw_tx_done;
         if (static_cast<int32_t>(d->tx_cons) == d->tx_last) d->tx_last = -1;
         d->tx_cons = (d->tx_cons + 1u) & (kTxRing - 1u);
     }
@@ -382,7 +583,7 @@ bool ath9k_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) {
     volatile Ar5416TxDesc& desc = d->tx_ring[slot];
     desc.ds_link = 0;
     desc.ds_data = abi::cpu_to_le32(static_cast<uint32_t>(d->tx_bufs_pa + static_cast<uint64_t>(slot) * kBufStride));
-    desc.ds_ctl[0] = abi::cpu_to_le32((frame_len & 0x0FFFu) | (0x3Fu << 16) | kTxCtl0IntrReq);
+    desc.ds_ctl[0] = abi::cpu_to_le32((frame_len & 0x0FFFu) | (0x3Fu << 16) | kTxCtl0ClrDestMask | kTxCtl0IntrReq);
     desc.ds_ctl[1] = abi::cpu_to_le32((static_cast<uint32_t>(len) & 0x0FFFu) | (is_bcast ? kTxCtl1NoAck : 0u));
     desc.ds_ctl[2] = abi::cpu_to_le32((7u << 16) | (4u << 20) | (4u << 24) | (4u << 28));
     desc.ds_ctl[3] = abi::cpu_to_le32(rates);
@@ -391,15 +592,18 @@ bool ath9k_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) {
     desc.ds_ctl[6] = 0; // software crypto: EncrType = 0 (clear)
     desc.ds_ctl[7] = abi::cpu_to_le32(chain_ctl);
     desc.ds_ctl[8] = 0;
-    desc.ds_ctl[9] = 0;
-    desc.ds_ctl[10] = 0;
-    desc.ds_ctl[11] = 0;
+    desc.ds_ctl[9] = abi::cpu_to_le32(0x3Fu << 24);  // AR_XmitPower1
+    desc.ds_ctl[10] = abi::cpu_to_le32(0x3Fu << 24); // AR_XmitPower2
+    desc.ds_ctl[11] = abi::cpu_to_le32(0x3Fu << 24); // AR_XmitPower3
     for (int s = 0; s < 10; ++s) desc.ds_txstatus[s] = 0;
 
+    dma_clflush_range(d, dst, len);
+    dma_clflush_range(d, &desc, sizeof(Ar5416TxDesc));
     nic_mb();
     const uint32_t pa = tx_desc_pa(d, slot);
     if (d->tx_last >= 0) {
         d->tx_ring[static_cast<uint32_t>(d->tx_last)].ds_link = abi::cpu_to_le32(pa);
+        dma_clflush_range(d, &d->tx_ring[static_cast<uint32_t>(d->tx_last)], sizeof(Ar5416TxDesc));
         nic_mb();
     }
     if ((r32(d->mmio, kArQTxe) & 1u) == 0) {
@@ -409,11 +613,13 @@ bool ath9k_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) {
 
     d->tx_last = static_cast<int32_t>(slot);
     d->tx_prod = next;
+    ++d->hw_tx_sub;
     return true;
 }
 
 bool ath9k_rx_has_pending(void* ctx) {
     auto* d = static_cast<Ath9kDev*>(ctx);
+    dma_clflush_range(d, &d->rx_ring[d->rx_head], sizeof(Ar5416RxDesc));
     return (abi::le32_to_cpu(d->rx_ring[d->rx_head].ds_rxstatus[8]) & kRxSt8Done) != 0;
 }
 
@@ -425,10 +631,12 @@ void ath9k_rx_repost(void* ctx, uint32_t token) {
     desc.ds_ctl[0] = 0;
     desc.ds_ctl[1] = abi::cpu_to_le32(kRxBufLen);
     for (int s = 0; s < 9; ++s) desc.ds_rxstatus[s] = 0;
+    dma_clflush_range(d, &desc, sizeof(Ar5416RxDesc));
     nic_mb();
 
     const uint32_t pa = rx_desc_pa(d, slot);
     d->rx_ring[d->rx_tail].ds_link = abi::cpu_to_le32(pa);
+    dma_clflush_range(d, &d->rx_ring[d->rx_tail], sizeof(Ar5416RxDesc));
     d->rx_tail = slot;
     nic_mb();
 
@@ -445,6 +653,7 @@ bool ath9k_rx_80211(void* ctx, const uint8_t** frame_out, uint32_t* len_out,
     for (uint32_t tries = 0; tries < kRxRing; ++tries) {
         const uint32_t slot = d->rx_head;
         volatile Ar5416RxDesc& desc = d->rx_ring[slot];
+        dma_clflush_range(d, &desc, sizeof(Ar5416RxDesc));
         const uint32_t st8 = abi::le32_to_cpu(desc.ds_rxstatus[8]);
         if ((st8 & kRxSt8Done) == 0) return false;
         nic_mb();
@@ -459,15 +668,20 @@ bool ath9k_rx_80211(void* ctx, const uint8_t** frame_out, uint32_t* len_out,
                         (st1 & kRxSt1More) == 0 &&
                         raw_len >= 20u && raw_len <= kRxBufLen;
         if (!ok) {
+            if (st8 & kRxSt8CrcErr) ++d->hw_rx_crc;
+            else if (st8 & kRxSt8PhyErr) ++d->hw_rx_phy;
+            else ++d->hw_rx_oth;
             ath9k_rx_repost(ctx, slot);
             continue;
         }
+        ++d->hw_rx_ok;
 
         // Strip 4-byte hardware 802.11 FCS
         int16_t rssi = static_cast<int16_t>(static_cast<int8_t>(st4 >> 24)) - 95;
         if (rssi < -100 || rssi > -10) rssi = -65;
 
         *frame_out = d->rx_bufs + static_cast<size_t>(slot) * kBufStride;
+        dma_clflush_range(d, *frame_out, raw_len);
         *len_out = raw_len - 4u;
         *rssi_dbm_out = rssi;
         *token_out = slot;
@@ -489,6 +703,37 @@ void ath9k_ack_irq(void* ctx) {
 
 void ath9k_tx_poll(void* ctx) {
     ath9k_reclaim_tx(static_cast<Ath9kDev*>(ctx));
+}
+
+void ath9k_diag(void* ctx, char* buf, size_t max_len) {
+    auto* d = static_cast<Ath9kDev*>(ctx);
+    if (!d || !d->mmio || max_len < 32) return;
+    size_t n = 0;
+    auto app_s = [&](const char* s) {
+        while (*s && n + 1 < max_len) buf[n++] = *s++;
+    };
+    auto app_u = [&](uint32_t v) {
+        char tmp[12];
+        size_t k = 0;
+        do { tmp[k++] = static_cast<char>('0' + (v % 10u)); v /= 10u; } while (v);
+        while (k && n + 1 < max_len) buf[n++] = tmp[--k];
+    };
+    auto app_x = [&](uint32_t v, int digs) {
+        static constexpr char kHex[] = "0123456789abcdef";
+        for (int i = digs - 1; i >= 0 && n + 1 < max_len; --i) {
+            buf[n++] = kHex[(v >> (i * 4)) & 0xFu];
+        }
+    };
+    const uintptr_t b = d->mmio;
+    app_s("obs="); app_x(r32(b, kArObsBus1), 8);
+    app_s(" sync="); app_x(r32(b, kArIntrSyncCause), 8);
+    app_s(" d4="); app_x(r32(b, kArDmaDbg4), 2);
+    app_s(" d7="); app_x(r32(b, kArDmaDbg7), 4);
+    app_s(" tf="); app_x(r32(b, kArTfcnt), 6);
+    app_s(" rf="); app_x(r32(b, kArRfcnt), 6);
+    app_s(" rx="); app_u(d->hw_rx_ok); app_s("/"); app_u(d->hw_rx_crc); app_s("/"); app_u(d->hw_rx_phy);
+    app_s(" tx="); app_u(d->hw_tx_sub); app_s("/"); app_u(d->hw_tx_done);
+    buf[n] = '\0';
 }
 
 void ath9k_stop(void* ctx) {
@@ -516,9 +761,27 @@ NicDev* probe_ath9k_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!d) return nullptr;
     new (d) Ath9kDev{};
     d->mmio = mmio;
+    d->has_clflush = detect_clflush();
 
     const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     usr::pci_dma_on(ring, bdf);
+    d->pci_cmd = static_cast<uint16_t>(pci_cfg_read32(ring, bdf, 0x04u) & 0xFFFFu);
+
+    // Clear PCIe Enable No Snoop (DEVCTL bit 11) so RX/TX DMA is cache-coherent on Atom/x86
+    uint16_t devctl_val = 0xFFFFu;
+    uint8_t cp = static_cast<uint8_t>(pci_cfg_read32(ring, bdf, 0x34u) & 0xFCu);
+    for (uint32_t step = 0; step < 32u && cp >= 0x40u; ++step) {
+        const uint32_t cap = pci_cfg_read32(ring, bdf, cp);
+        if (cap == 0xFFFFFFFFu) break;
+        if ((cap & 0xFFu) == 0x10u) {
+            pci_cfg_write_masked(ring, bdf, static_cast<uint32_t>(cp + 8u), 1u << 11, 0u);
+            devctl_val = static_cast<uint16_t>(pci_cfg_read32(ring, bdf, static_cast<uint32_t>(cp + 8u)) & 0xFFFFu);
+            break;
+        }
+        const uint8_t next = static_cast<uint8_t>((cap >> 8) & 0xFCu);
+        if (next == 0u || next == cp) break;
+        cp = next;
+    }
 
     if (!ath9k_wakeup(mmio) || !ath9k_chip_reset(mmio)) {
         usr::KlogLine(ring).s("ath9k: wakeup/reset failed");
@@ -547,6 +810,7 @@ NicDev* probe_ath9k_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     radio.rx_repost = ath9k_rx_repost;
     radio.ack_irq = ath9k_ack_irq;
     radio.tx_poll = ath9k_tx_poll;
+    radio.diag = ath9k_diag;
     radio.stop = ath9k_stop;
     radio.destroy = ath9k_destroy;
 
@@ -582,6 +846,12 @@ NicDev* probe_ath9k_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
                        .s(" mac=").x(d->mac[0], 2).s(":").x(d->mac[1], 2).s(":").x(d->mac[2], 2)
                        .s(":").x(d->mac[3], 2).s(":").x(d->mac[4], 2).s(":").x(d->mac[5], 2)
                        .s(" chains=").u(d->tx_chainmask).s("/").u(d->rx_chainmask)
+                       .s(" dc=").x(devctl_val, 4)
+                       .s(" rfs=").x(d->rf_silent, 4)
+                       .s(" gpio=").x(r32(mmio, kArGpioInOut), 6)
+                       .s(" an=").x(r32(mmio, kArAnRf2g1Ch0), 8).s("/").x(r32(mmio, kArAnSynth9), 8).s("/").x(r32(mmio, kArAnTop2), 8)
+                       .s(" sw=").x(d->ant_ctrl_common, 8).s("/").x(d->ant_ctrl_chain[0], 8).s("/").x(d->ant_ctrl_chain[1], 8)
+                       .s(" clf=").u(d->has_clflush ? 1u : 0u)
                        .s(" irq=").u(pinfo.irq);
     return nic;
 }

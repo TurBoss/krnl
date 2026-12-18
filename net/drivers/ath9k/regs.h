@@ -32,9 +32,14 @@ constexpr uint32_t  kArFtrig128B       = 0x00000020u; // 128-byte TX FIFO trigge
 
 constexpr uintptr_t kArRxcfg           = 0x0034; // RX DMA Config
 constexpr uintptr_t kArIsr             = 0x0080; // Primary Interrupt Status
+constexpr uintptr_t kArIsrS2           = 0x0088; // Secondary Interrupt Status 2 (HIUERR/MCABT/SSERR)
 constexpr uintptr_t kArIsrRac          = 0x00C0; // Primary Interrupt Status (Read-and-Clear)
 constexpr uintptr_t kArImr             = 0x00A0; // Primary Interrupt Mask
 constexpr uintptr_t kArImrS2           = 0x00A8;
+constexpr uintptr_t kArDmaDbg0         = 0x00E0; // DMA/PCU Debug 0..7
+constexpr uintptr_t kArDmaDbg4         = 0x00F0;
+constexpr uintptr_t kArDmaDbg6         = 0x00F8;
+constexpr uintptr_t kArDmaDbg7         = 0x00FC;
 constexpr uint32_t  kArImrRxOk         = 1u << 0;
 constexpr uint32_t  kArImrRxErr        = 1u << 2;
 constexpr uint32_t  kArImrRxEol        = 1u << 4;
@@ -47,7 +52,10 @@ constexpr uint32_t  kArImrDefault      = kArImrRxOk | kArImrRxErr | kArImrRxEol 
 constexpr uintptr_t kArQTxdpBase       = 0x0800; // QCU TXDP[q] = 0x0800 + 4*q
 constexpr uintptr_t kArQTxe            = 0x0840; // QCU TX Enable bitmask
 constexpr uintptr_t kArQTxd            = 0x0880; // QCU TX Disable bitmask
+constexpr uintptr_t kArQCbrcfgBase     = 0x08C0; // QCU CBR Config[q]
+constexpr uintptr_t kArQRdytimeBase    = 0x0900; // QCU ReadyTime Config[q]
 constexpr uintptr_t kArQMiscBase       = 0x09C0; // QCU Misc[q] = 0x09C0 + 4*q
+constexpr uintptr_t kArQStsBase        = 0x0A00; // QCU Status[q] = 0x0A00 + 4*q
 constexpr uint32_t  kArQMiscFspAsap    = 0x00000000u;
 constexpr uint32_t  kArQMiscCbrIncrDis = 1u << 5;
 constexpr uint32_t  kArQMiscTxeReset   = 1u << 11;
@@ -61,6 +69,7 @@ constexpr uintptr_t kArDGblIfsSifs     = 0x1030;
 constexpr uintptr_t kArDGblIfsSlot     = 0x1070;
 constexpr uintptr_t kArDGblIfsEifs     = 0x10B0;
 constexpr uintptr_t kArDGblIfsMisc     = 0x10F0;
+constexpr uintptr_t kArDTxpse          = 0x1270; // DCU TX Pause Control (0 = unpaused)
 
 // --- EEPROM (AR5416 / AR9280) ---
 constexpr uintptr_t kAr5416EepromOff   = 0x2000; // EEPROM access window (word_idx << 2)
@@ -74,11 +83,16 @@ constexpr uint32_t  kArEepromStErr     = 0x00040000u;
 constexpr uintptr_t kArRc              = 0x4000; // Reset Control
 constexpr uint32_t  kArRcAhb           = 1u << 0;
 constexpr uintptr_t kArWa              = 0x4004; // PCIe Workaround
-constexpr uint32_t  kAr9280WaDefault   = 0x0004073Fu;
+constexpr uint32_t  kAr9280WaDefault   = 0x0040073Bu; // Linux AR9280_WA_DEFAULT
 constexpr uintptr_t kArSrev            = 0x4020; // Silicon Revision
+constexpr uintptr_t kArIntrSyncCause   = 0x4028; // Synchronous Interrupt Cause (PCIe FATAL/PERR/CPL_TIMEOUT)
+constexpr uintptr_t kArIntrSyncClr     = 0x4028;
 constexpr uintptr_t kArPciePmCtrl      = 0x4014;
 constexpr uintptr_t kArPcieSerdes      = 0x4040;
 constexpr uintptr_t kArPcieSerdes2     = 0x4044;
+constexpr uintptr_t kArGpioInOut       = 0x4048; // GPIO Input/Output
+constexpr uintptr_t kArGpioInputEnVal  = 0x4054; // GPIO Input Enable/Value
+constexpr uint32_t  kArGpioJtagDisable = 1u << 17;
 constexpr uintptr_t kArObs             = 0x4080;
 
 // --- RTC Registers ---
@@ -86,6 +100,7 @@ constexpr uintptr_t kArRtcRc           = 0x7000; // RTC Reset Control
 constexpr uint32_t  kArRtcRcMacWarm    = 1u << 0;
 constexpr uint32_t  kArRtcRcMacCold    = 1u << 1;
 constexpr uintptr_t kArRtcPllCtrl      = 0x7014; // PLL Control
+constexpr uint32_t  kArRtcPllBypass    = 1u << 16; // AR_RTC_9160_PLL_BYPASS
 constexpr uintptr_t kArRtcReset        = 0x7040; // RTC Reset
 constexpr uintptr_t kArRtcStatus       = 0x7044; // RTC Status
 constexpr uint32_t  kArRtcStatusMask   = 0x0000000Fu;
@@ -118,10 +133,12 @@ constexpr uint32_t  kArRxFilterControl = 1u << 3;
 constexpr uint32_t  kArRxFilterBeacon  = 1u << 4;
 constexpr uint32_t  kArRxFilterProm    = 1u << 5;
 constexpr uint32_t  kArRxFilterProbeReq = 1u << 7;
-constexpr uint32_t  kArRxFilterMyBeacon = 1u << 8;
+constexpr uint32_t  kArRxFilterMyBeacon = 1u << 9; // bit 9 on AR5416/AR9280
+constexpr uint32_t  kArRxFilterMcastBcastAll = 1u << 11;
 constexpr uintptr_t kArMcastFil0       = 0x8040;
 constexpr uintptr_t kArMcastFil1       = 0x8044;
 constexpr uintptr_t kArDiagSw          = 0x8048; // Diagnostics / Crypto Bypass
+constexpr uintptr_t kArObsBus1         = 0x806C; // PCU Observation Bus 1 (TX/RX state, TX_HOLD, RX_CLEAR)
 constexpr uint32_t  kArDiagCacheAck    = 1u << 0;
 constexpr uint32_t  kArDiagAckDis      = 1u << 1;
 constexpr uint32_t  kArDiagCtsDis      = 1u << 2;
@@ -129,26 +146,62 @@ constexpr uint32_t  kArDiagEncryptDis  = 1u << 3;
 constexpr uint32_t  kArDiagDecryptDis  = 1u << 4;
 constexpr uint32_t  kArDiagRxDis       = 1u << 5;
 constexpr uint32_t  kArDiagRxAbort     = 1u << 25;
+constexpr uint32_t  kArDiagDualChain   = 1u << 30;
 constexpr uintptr_t kArBssMskL         = 0x80E0; // BSSID Mask Low
 constexpr uintptr_t kArBssMskU         = 0x80E4; // BSSID Mask High
+constexpr uintptr_t kArTfcnt           = 0x80EC; // TX Frame Counter
+constexpr uintptr_t kArRfcnt           = 0x80F0; // RX Frame Counter
+constexpr uintptr_t kArRccnt           = 0x80F4; // RX Clear Counter (busy cycles)
+constexpr uintptr_t kArCccnt           = 0x80F8; // Cycle Counter (MAC clock cycles)
+constexpr uintptr_t kArRxFifoCfg       = 0x8114; // RX FIFO threshold (0x200)
+constexpr uintptr_t kArPcuMisc         = 0x8120; // PCU Miscellaneous Control
+constexpr uintptr_t kArGtxto           = 0x8128; // Global TX timeout
+constexpr uintptr_t kArCst             = 0x812C; // Carrier sense timeout
+constexpr uintptr_t kArSelfGenMask     = 0x8328; // Self-generated frame TX chainmask
 constexpr uintptr_t kArPcuMiscMode2    = 0x8338;
+constexpr uintptr_t kArPcuTxbufCtrl    = 0x8340; // PCU TX Buffer Usable Size (0x700)
 constexpr uintptr_t kArKeyTable0       = 0x8800; // 128 keycache entries * 32 bytes
+
+// --- Analog RF Registers (AR9280 Merlin single-chip RF) ---
+constexpr uintptr_t kArAnRf2g1Ch0      = 0x7810;
+constexpr uintptr_t kArAnSynth9        = 0x7868;
+constexpr uintptr_t kArAnTop1          = 0x7890;
+constexpr uintptr_t kArAnTop2          = 0x7894;
+constexpr uint32_t  kArAnTop2LocalBias = 1u << 21;
+constexpr uint32_t  kArAnTop2PwdClkInd = 1u << 22;
 
 // --- PHY / Baseband / RF Synth (AR9280 Merlin) ---
 constexpr uintptr_t kArPhyTest         = 0x9800;
 constexpr uintptr_t kArPhyTurbo        = 0x9804;
-constexpr uint32_t  kArPhyFcShortEn    = 1u << 2;
+constexpr uint32_t  kArPhyFcHt20       = 0x000003C0u; // HT_EN|SHORT_GI_40|WALSH|SINGLE_HT_LTF1 (AR9280)
+constexpr uintptr_t kArPhyTiming3      = 0x9814;
 constexpr uintptr_t kArPhyActive       = 0x981C;
 constexpr uint32_t  kArPhyActiveEn     = 0x00000001u;
 constexpr uint32_t  kArPhyActiveDis    = 0x00000000u;
+constexpr uintptr_t kArPhyAdcCtl       = 0x982C;
+constexpr uint32_t  kArPhyAdcOffPwdAdc = 1u << 15;
+constexpr uintptr_t kArPhyAdcSerCtl    = 0x9830;
 constexpr uintptr_t kArPhyAgcCtrl      = 0x9860;
 constexpr uint32_t  kArPhyAgcCal       = 1u << 0;
 constexpr uint32_t  kArPhyAgcNf        = 1u << 1;
+constexpr uint32_t  kArPhyAgcFltrCal   = 1u << 2;
+constexpr uint32_t  kArPhyAgcEnableNf  = 1u << 15;
+constexpr uint32_t  kArPhyAgcNoUpdNf   = 1u << 17;
+constexpr uintptr_t kArPhyCca          = 0x9864;
+constexpr uintptr_t kArPhyCh1Cca       = 0xA864;
 constexpr uintptr_t kArPhySynthCtrl    = 0x9874; // AR9280 RF Synthesizer
-constexpr uint32_t  kArPhySynthFrac    = 1u << 30;
 constexpr uint32_t  kArPhySynthBmode   = 1u << 29;
+constexpr uint32_t  kArPhySynthFrac    = 1u << 28; // bit 28 (NOT bit 30!)
+constexpr uintptr_t kArPhyHalfGi       = 0x99D0;
+constexpr uintptr_t kArPhySwitchCh0    = 0x9960; // Chain 0 RF antenna switch control
+constexpr uintptr_t kArPhySwitchCom    = 0x9964; // Common RF antenna switch control (from EEPROM)
+constexpr uintptr_t kArPhyRfbusReq     = 0x997C;
+constexpr uint32_t  kArPhyRfbusReqEn   = 1u << 0;
 constexpr uintptr_t kArPhyRxChainmask  = 0x99A4;
+constexpr uintptr_t kArPhyRfbusGrant   = 0x9C20;
+constexpr uint32_t  kArPhyRfbusGrantEn = 1u << 0;
 constexpr uintptr_t kArPhyCalChainmask = 0xA39C;
+constexpr uintptr_t kArPhySwitchCh1    = 0xA960; // Chain 1 RF antenna switch control
 constexpr uintptr_t kArPhyMode         = 0xA200;
 constexpr uint32_t  kArPhyModeOfdm     = 0x00000000u;
 constexpr uint32_t  kArPhyModeCck      = 0x00000001u;
@@ -186,7 +239,8 @@ struct alignas(16) Ar5416RxDesc {
 static_assert(sizeof(Ar5416RxDesc) == 64, "AR5416 RX descriptor must be 64 bytes");
 
 // TX descriptor bits
-constexpr uint32_t kTxCtl0IntrReq  = 1u << 29;
+constexpr uint32_t kTxCtl0ClrDestMask = 1u << 24;
+constexpr uint32_t kTxCtl0IntrReq     = 1u << 29;
 constexpr uint32_t kTxCtl1NoAck    = 1u << 24;
 constexpr uint32_t kTxSt9Done      = 1u << 0;
 
