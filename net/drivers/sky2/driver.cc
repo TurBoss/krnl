@@ -167,7 +167,7 @@ constexpr uint8_t  kTimStart           = 1u << 1;
 constexpr uint8_t  kGmcRstSet          = 1u << 0;
 constexpr uint8_t  kGmcRstClr          = 1u << 1;
 constexpr uint8_t  kGmcPauseOn         = 1u << 3;
-constexpr uint8_t  kGmcLoopbOff        = 1u << 6;
+constexpr uint8_t  kGmcLoopbOff        = 1u << 4;
 constexpr uint16_t kGmlcRstSet         = 1u << 0;
 constexpr uint16_t kGmlcRstClr         = 1u << 1;
 
@@ -514,26 +514,26 @@ void sky2_init_phy(Sky2Dev* d) {
         (void)gm_phy_write(b, kPhyMarvExtAdr, 0x0000u);
     }
 
-    // Configure Marvell Alaska PHY: auto MDI/MDIX, advertise 10/100/1000, restart autoneg
+    // Configure Marvell Alaska PHY: disable Energy Detect (bits 9:8), auto MDI/MDIX (bits 6:5)
     uint16_t ctrl = 0;
     if (gm_phy_read(b, kPhyMarvCtrl, &ctrl)) {
-        ctrl = static_cast<uint16_t>((ctrl & ~0x0060u) | 0x0060u); // auto crossover
+        ctrl = static_cast<uint16_t>((ctrl & ~0x0360u) | 0x0060u);
         (void)gm_phy_write(b, kPhyMarvCtrl, ctrl);
     }
     (void)gm_phy_write(b, kPhyAnar, 0x0DE1u); // 10/100 HD/FD + pause
     if (!d->is_fe) (void)gm_phy_write(b, kPhyGbcr, 0x0300u); // 1000BASE-T HD/FD
     (void)gm_phy_write(b, kPhyBmcr, 0x9200u); // SW reset + autoneg enable + restart
-    delay_spin(5000);
+    for (uint32_t i = 0; i < 500u; ++i) {
+        uint16_t bmcr = 0;
+        if (gm_phy_read(b, kPhyBmcr, &bmcr) && (bmcr & 0x8000u) == 0) break;
+        delay_spin(500);
+    }
 }
 
 void sky2_init_mac(Sky2Dev* d) {
     const uintptr_t b = d->mmio;
-    // Reset GMAC & link control
-    w8(b, kRegGmacCtrl, kGmcRstSet);
-    w8(b, kRegGmacCtrl, kGmcRstClr);
+    // GMAC was already released from reset in sky2_init_phy(); do not reset it again.
     w8(b, kRegGmacCtrl, kGmcLoopbOff | kGmcPauseOn);
-    w16(b, kRegGmacLinkCtrl, kGmlcRstSet);
-    w16(b, kRegGmacLinkCtrl, kGmlcRstClr);
 
     // Mask GMAC internal interrupts (we use Status BMU + GM_GP_STAT)
     w8(b, kRegGmacIrqMsk, 0);
@@ -719,6 +719,7 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     (void)gm_phy_read(mmio, kPhyBmsr, &bmsr);
     (void)gm_phy_read(mmio, kPhyBmsr, &bmsr);
     usr::KlogLine(ring).s("sky2: Yukon-2 chip=0x").x(d->chip_id, 2).s(" rev=").u(d->chip_rev)
+                       .s(" ctst=0x").x(r16(mmio, kRegB0Ctst), 4)
                        .s(" phy=0x").x(phy_id, 4).s(" bmsr=0x").x(bmsr, 4)
                        .s(" gpstat=0x").x(gm_r16(mmio, kGmGpStat), 4)
                        .s(" irq=").u(pinfo.irq).s(" link=").u(sky2_link_up(&d->base) ? 1u : 0u);
