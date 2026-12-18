@@ -809,22 +809,42 @@ uint64_t ref_freq_hz() { return g_hpet.active ? g_hpet.freq_hz : g_pm_timer.acti
 void vdso_publish_clock(uint32_t mult, uint32_t shift, uint64_t cycles, uint64_t ticks) {
     static_assert(abi::kX86VdsoClockOffset + sizeof(abi::VdsoClockData) <= 4096u);
     auto* v = reinterpret_cast<abi::VdsoClockData*>(&g_vdso_page[abi::kX86VdsoClockOffset]);
-    const uint32_t s = __atomic_load_n(&v->seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&v->seq, s + 1u, __ATOMIC_RELEASE);
-    uint32_t mode = 0u;
-    if (mult != 0u) {
-        switch (g_clock_hw.read_mode) {
-        case hal::x86::TscReadMode::kRdtscp:      mode = static_cast<uint32_t>(abi::VdsoTscMode::kRdtscp); break;
-        case hal::x86::TscReadMode::kLfenceRdtsc: mode = static_cast<uint32_t>(abi::VdsoTscMode::kLfenceRdtsc); break;
-        default:                                  mode = static_cast<uint32_t>(abi::VdsoTscMode::kRdtsc); break;
+    const uint32_t freq_hz = static_cast<uint32_t>(ref_freq_hz());
+    uint32_t mode = 0u, ns_mult = 0u, ns_shift = 0u, base_nsec = 0u;
+    uint64_t base_sec = 0u;
+    if (mult != 0u && freq_hz != 0u) {
+        uint64_t q = abi::divmod_u64_u32(static_cast<uint64_t>(mult) * 1000000000ULL, freq_hz);
+        ns_shift = shift;
+        while (q >= (1ULL << 32) && ns_shift > 0u) {
+            q >>= 1;
+            --ns_shift;
+        }
+        while (q != 0ULL && q < (1ULL << 31) && ns_shift < 63u) {
+            q <<= 1;
+            ++ns_shift;
+        }
+        if (q != 0ULL && q < (1ULL << 32)) {
+            ns_mult = static_cast<uint32_t>(q);
+            uint32_t rem = 0;
+            base_sec = abi::divmod_u64_u32(ticks, freq_hz, &rem);
+            uint32_t rem_us = 0;
+            const uint64_t bus = abi::divmod_u64_u32(static_cast<uint64_t>(rem) * 1000000ULL, freq_hz, &rem_us);
+            base_nsec = static_cast<uint32_t>(bus * 1000ULL + abi::divmod_u64_u32(static_cast<uint64_t>(rem_us) * 1000ULL, freq_hz));
+            switch (g_clock_hw.read_mode) {
+            case hal::x86::TscReadMode::kRdtscp:      mode = static_cast<uint32_t>(abi::VdsoTscMode::kRdtscp); break;
+            case hal::x86::TscReadMode::kLfenceRdtsc: mode = static_cast<uint32_t>(abi::VdsoTscMode::kLfenceRdtsc); break;
+            default:                                  mode = static_cast<uint32_t>(abi::VdsoTscMode::kRdtsc); break;
+            }
         }
     }
+    const uint32_t s = __atomic_load_n(&v->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&v->seq, s + 1u, __ATOMIC_RELEASE);
     v->tsc_mode = mode;
-    v->mult = mult;
-    v->shift = shift;
-    v->freq_hz = static_cast<uint32_t>(ref_freq_hz());
+    v->ns_mult = ns_mult;
+    v->ns_shift = ns_shift;
+    v->base_nsec = base_nsec;
     v->base_cycles = cycles;
-    v->base_ticks = ticks;
+    v->base_sec = base_sec;
     __atomic_store_n(&v->magic, abi::kVdsoClockMagic, __ATOMIC_RELEASE);
     __atomic_store_n(&v->seq, s + 2u, __ATOMIC_RELEASE);
 }

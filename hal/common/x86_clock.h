@@ -32,6 +32,9 @@ public:
     void unusable(const char* why) { __atomic_store_n(&source_, why, __ATOMIC_RELAXED); }
     bool active() const { return running(); }
 
+    using PublishHook = void (*)(uint32_t mult, uint32_t shift, uint64_t cycles, uint64_t ticks);
+    void set_publish_hook(PublishHook fn) { on_publish_ = fn; }
+
     void fall_back(const char* why) {
         while (!try_lock()) hw_.relax();
         if (running()) publish_reference(why);
@@ -135,6 +138,7 @@ private:
         const uint32_t turn = __atomic_load_n(&turn_, __ATOMIC_RELAXED) + 1u;
         lines_[turn & 1u] = line;
         __atomic_store_n(&turn_, turn, __ATOMIC_RELEASE);
+        if (on_publish_) on_publish_(line.rate.mult, line.rate.shift, line.cycles, line.ticks);
     }
 
     // False when the reading was disturbed, by the firmware or a hypervisor: the next interrupt tries again.
@@ -173,6 +177,7 @@ private:
     void unlock() { __atomic_store_n(&locked_, 0u, __ATOMIC_RELEASE); }
 
     const Hw& hw_;
+    PublishHook on_publish_ = nullptr;
     const char* source_ = "hpet";
     Sample first_;
     uint64_t second_ = 0; // cycles

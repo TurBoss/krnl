@@ -5,6 +5,7 @@
 #include "internal.h"
 #include "common/ring_client.h"
 #include "abi/syscall.h"
+#include "abi/vdso.h"
 #include "libc/arpa/inet.h"
 #include "libc/assert.h"
 #include "libc/ctype.h"
@@ -245,6 +246,8 @@ static uint64_t read_kv_u64_path(const char* path, const char* key) {
 }
 
 static uint64_t read_dev_time_us() {
+    uint64_t vdso_us = 0;
+    if (abi::vdso_monotonic_us(&vdso_us)) return vdso_us;
     char buf[96]{};
     for (int tries = 0; tries < 2; ++tries) {
         int fd = __atomic_load_n(&g_dev_time_fd, __ATOMIC_ACQUIRE);
@@ -281,6 +284,20 @@ static uint64_t real_time_us(uint64_t up) {
 
 int clock_gettime(clockid_t clk_id, struct timespec* tp) {
     if (!tp) { errno = EINVAL; return -1; }
+    uint64_t vsec = 0;
+    uint32_t vnsec = 0;
+    if (abi::vdso_monotonic_timespec(&vsec, &vnsec)) {
+        if (clk_id != CLOCK_REALTIME) {
+            tp->tv_sec = static_cast<time_t>(vsec);
+            tp->tv_nsec = static_cast<long>(vnsec);
+            return 0;
+        }
+        const uint64_t up_us = vsec * 1000000ULL + (vnsec / 1000u);
+        uint32_t rem_us = 0u;
+        tp->tv_sec = static_cast<time_t>(abi::divmod_u64_u32(real_time_us(up_us), 1000000u, &rem_us));
+        tp->tv_nsec = static_cast<long>(rem_us) * 1000L + static_cast<long>(vnsec % 1000u);
+        return 0;
+    }
     const uint64_t up = read_dev_time_us();
     uint32_t rem_us = 0u;
     tp->tv_sec = static_cast<time_t>(abi::divmod_u64_u32(clk_id == CLOCK_REALTIME ? real_time_us(up) : up, 1000000u, &rem_us));

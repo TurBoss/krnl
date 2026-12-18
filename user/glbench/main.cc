@@ -6,6 +6,7 @@
 #include "libc/fcntl.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
+#include "libc/time.h"
 #include "libc/unistd.h"
 
 using namespace glbench;
@@ -51,6 +52,10 @@ void gpu_status(const char* when) {
 } // namespace
 
 uint32_t glbench::now_us() {
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return static_cast<uint32_t>(ts.tv_sec) * 1000000u + static_cast<uint32_t>(ts.tv_nsec) / 1000u;
+    }
     char buf[96];
     const int n = static_cast<int>(pread(g_clock, buf, sizeof(buf), 0));
     uint32_t us = 0;

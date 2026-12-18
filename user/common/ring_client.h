@@ -6,6 +6,7 @@
 
 #include "abi/ring.h"
 #include "abi/syscall.h"
+#include "abi/vdso.h"
 
 namespace usr {
 
@@ -381,6 +382,8 @@ struct Mutex {
 
 // Microseconds since boot from fd, an open /dev/time ("uptime_ms=... ticks=... us=<n>"), 0 without a clock
 inline uint64_t clock_us_of(abi::IoRing& ring, int32_t fd) {
+    uint64_t vdso_us = 0;
+    if (abi::vdso_monotonic_us(&vdso_us)) return vdso_us;
     char buf[96]{};
     const int32_t n = p9_read(ring, fd, buf, sizeof(buf) - 1u);
     uint64_t us = 0;
@@ -393,6 +396,8 @@ inline uint64_t clock_us_of(abi::IoRing& ring, int32_t fd) {
 }
 
 inline uint64_t clock_us(abi::IoRing& ring) {
+    uint64_t vdso_us = 0;
+    if (abi::vdso_monotonic_us(&vdso_us)) return vdso_us;
     const int32_t fd = p9_open(ring, "/dev/time", abi::kOpenRead);
     if (fd < 0) return 0;
     const uint64_t us = clock_us_of(ring, fd);
