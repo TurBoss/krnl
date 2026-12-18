@@ -226,6 +226,14 @@ struct IdleState {
 
 using abi::IdleStateSpec;
 
+enum class MemCacheType : uint8_t {
+    kUncached     = 0,
+    kWriteCombine = 1,
+    kWriteThrough = 4,
+    kWriteProtect = 5,
+    kWriteBack    = 6,
+};
+
 // Direct-call operations table exported by the same-privilege HAL.
 struct HalOps {
     void (*console_putc)(char c);
@@ -324,6 +332,9 @@ struct HalOps {
     bool (*pci_host_window)(uint32_t idx, PciHostWindow* out) = nullptr;
     // Address ranges in use by RAM, firmware or fixed platform devices; false past the last one.
     bool (*pci_host_reserved)(uint32_t idx, uint64_t* base, uint64_t* limit) = nullptr;
+    // Physical memory cacheability range registers (x86 MTRR / K6 UWCCR); returns slot handle >= 0 or < 0.
+    int32_t (*mtrr_add)(PhysAddr base, uint64_t size, MemCacheType type) = nullptr;
+    bool (*mtrr_del)(int32_t handle) = nullptr;
 };
 
 // Howard Hinnant's civil-from-days inverse: UTC (Y, M, D, hh, mm, ss) -> Unix epoch seconds.

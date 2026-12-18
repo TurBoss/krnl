@@ -6725,6 +6725,9 @@ void pci_map_bar(Task* t, const PciDevice& d, uint32_t n, bool wc, abi::PciBar& 
     const uint32_t attr = hal::kMapDevice | ((wc && pref) ? hal::kMapWriteCombine : 0u);
     uint64_t bytes = (sub + b.size + page_sz - 1u) & ~(page_sz - 1u);
     if (bytes > static_cast<uint64_t>(~static_cast<size_t>(0))) bytes = static_cast<uint64_t>(~static_cast<size_t>(0)) & ~(page_sz - 1u);
+    if (wc && pref && g_hal->mtrr_add) {
+        (void)g_hal->mtrr_add(pa, bytes, hal::MemCacheType::kWriteCombine);
+    }
     hal::VirtAddr va = 0;
     int32_t rc = dev_map_alloc(t, pa, bytes, attr, &va);
     while (rc != abi::kErrOk && pref && bytes > page_sz) {

@@ -10,6 +10,7 @@
 #include "../../common/cmdline.h"
 #include "../../common/report.h"
 #include "../../common/x86_clock.h"
+#include "../../common/x86_mtrr.h"
 #include "../../common/x86_idle.h"
 #include "../../common/x86_ioapic.h"
 #include "../../common/x86_stopwatch.h"
@@ -501,6 +502,7 @@ const hal::KernelCallbacks* g_callbacks = nullptr;
 constexpr size_t kApicPdeIdx = 0xFEC00000u >> 22; // PDE 1019: [0xFEC00000..0xFEFFFFFF] (IOAPIC + LAPIC)
 constexpr size_t kEcamPdeIdx = kEcamWinVa >> 22;
 bool g_pat_wc = false;
+hal::x86::MtrrState g_mtrr{};
 
 // IA32_PAT: power-on layout (WB, WT, UC-, UC) x2 with entry 1 changed to WC; same value on every CPU.
 void init_pat() {
@@ -639,8 +641,14 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     uint32_t pte = static_cast<uint32_t>(pa) | (1u << 0) | (1u << 2); // Present | User
     if (flags & hal::kMapWrite) pte |= (1u << 1);
     if (flags & hal::kMapDevice) {
-        // PAT index 1 (PWT) is WC after init_pat(); without PAT fall back to PCD (UC-).
-        pte |= ((flags & hal::kMapWriteCombine) && g_pat_wc) ? (1u << 3) : (1u << 4);
+        // PAT index 1 (PWT) is WC after init_pat(); without PAT use MTRR WC (WB in PTE) if covered, else PCD (UC-).
+        if ((flags & hal::kMapWriteCombine) && g_pat_wc) {
+            pte |= (1u << 3);
+        } else if ((flags & hal::kMapWriteCombine) && g_mtrr.covers_wc(pa)) {
+            // Leave PWT=0, PCD=0 (WB) so hardware MTRR WC applies.
+        } else {
+            pte |= (1u << 4);
+        }
     }
 
     pt[pt_idx] = pte;
@@ -661,12 +669,14 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
     const auto* pt = reinterpret_cast<const uint32_t*>(pde & ~0xFFFu);
     const uint32_t pte = pt[(va >> 12) & 0x3FFu];
     if ((pte & 1u) == 0u) return false;
-    if (out_pa) *out_pa = static_cast<hal::PhysAddr>(pte & ~0xFFFu);
+    const hal::PhysAddr pa = static_cast<hal::PhysAddr>(pte & ~0xFFFu);
+    if (out_pa) *out_pa = pa;
     if (out_flags) {
         uint32_t f = hal::kMapRead | hal::kMapExec;
         if (pte & (1u << 1)) f |= hal::kMapWrite;
         if (pte & (1u << 4)) f |= hal::kMapDevice;
-        if (pte & (1u << 3)) f |= hal::kMapDevice | hal::kMapWriteCombine;
+        else if (pte & (1u << 3)) f |= hal::kMapDevice | hal::kMapWriteCombine;
+        else if (g_mtrr.covers_wc(pa)) f |= hal::kMapDevice | hal::kMapWriteCombine;
         *out_flags = f;
     }
     return true;
@@ -1139,6 +1149,9 @@ void boot_report(void (*put)(const char* s, size_t len)) {
         r.s("[hal] RAM beyond the identity window, unused MiB: ").u(static_cast<uint32_t>(g_mem_beyond_window >> 20)).s("\n");
     }
     r.s("[hal] timer=").s(g_lapic_timer.active() ? "lapic hz=" : "pit hz=").u(g_lapic_timer.active() ? g_lapic_timer.hz() : kPitBaseHz).s("\n");
+    if (g_mtrr.kind != hal::x86::MtrrKind::kNone) {
+        r.s("[hal] mtrr=").s(g_mtrr.kind_name()).s(" slots=").u(g_mtrr.count).s(g_mtrr.wc_supported ? " wc=1\n" : " wc=0\n");
+    }
     r.s("[hal] rdmsr #GP fixup self-test ").s(g_rdmsr_fixup_ok ? "OK\n" : "FAILED\n");
 }
 
@@ -1342,6 +1355,7 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     g_lapic.init_cpu();
     cpu->loaded_aspace = 0;
     init_pat();
+    g_mtrr.apply_cpu();
     init_machine_check(cpu->id);
     g_clock.compare(false);
     entry(cpu->id);
@@ -1525,6 +1539,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
 
     hal::x86::sideband_init(pci_read32, pci_write32);
     g_rdmsr_fixup_ok = hal::x86::rdmsr_fault_selftest();
+    g_mtrr.init(hal::x86::native_source());
     init_machine_check(0);
 
     const hal::HalOps ops{
@@ -1585,6 +1600,10 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .cpu_reg_read = hal::x86::cpu_reg_read_op,
         .cpu_reg_write = hal::x86::cpu_reg_write_op,
         .sideband_read = hal::x86::sideband_read_op,
+        .mtrr_add = [](hal::PhysAddr base, uint64_t size, hal::MemCacheType type) -> int32_t {
+            return g_mtrr.add(base, size, static_cast<hal::x86::MtrrType>(type));
+        },
+        .mtrr_del = [](int32_t handle) -> bool { return g_mtrr.del(handle); },
     };
 
     (void)&probe_virtio_pci_io;
