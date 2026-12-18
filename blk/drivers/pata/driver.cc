@@ -4,6 +4,7 @@
 
 #include "common/klog.h"
 #include "drivers/blk_drv.h"
+#include "scsi/scsi.h"
 #include "usr/usr.h"
 
 // Native PATA / IDE Block Driver (PCI cls=01:01: PIIX3/PIIX4, NVIDIA nForce3 PATA/SATA-IDE).
@@ -17,6 +18,7 @@ namespace {
 
 // ATA Task File Register offsets (relative to io_base)
 constexpr uint16_t kAtaData     = 0x00;
+constexpr uint16_t kAtaFeatures = 0x01;
 constexpr uint16_t kAtaSecCnt   = 0x02;
 constexpr uint16_t kAtaLbaLo    = 0x03;
 constexpr uint16_t kAtaLbaMid   = 0x04;
@@ -77,6 +79,14 @@ inline void outb(uint16_t port, uint8_t v) {
 }
 inline void outl(uint16_t port, uint32_t v) {
     asm volatile("outl %0, %1" : : "a"(v), "Nd"(port));
+}
+inline uint16_t inw(uint16_t port) {
+    uint16_t v = 0;
+    asm volatile("inw %1, %0" : "=a"(v) : "Nd"(port));
+    return v;
+}
+inline void outw(uint16_t port, uint16_t v) {
+    asm volatile("outw %0, %1" : : "a"(v), "Nd"(port));
 }
 inline void insw(uint16_t port, void* dst, size_t count) {
     asm volatile("cld; rep insw"
@@ -344,7 +354,89 @@ void pata_release(BlkDev* self, abi::IoRing& ring) {
     usr::destroy(d);
 }
 
-bool identify_drive(abi::IoRing& ring, uint16_t io, uint16_t ctrl, uint8_t drive, uint64_t* out_sectors, bool* out_lba48) {
+// ATAPI packet transport exposed as a scsi::ScsiHba so CD-ROMs share 100% of scsi_core.
+struct AtapiHba {
+    scsi::ScsiHba base{};
+    uint16_t      io_base = 0;
+    uint16_t      ctrl_base = 0;
+    uint8_t       drive = 0;
+    uint8_t       pkt_words = 6u; // 6 = 12-byte packet, 8 = 16-byte packet
+};
+
+bool atapi_exec_cdb(scsi::ScsiHba* self, abi::IoRing& ring, uint8_t target, uint8_t lun,
+                    const uint8_t* cdb, uint8_t cdb_len, scsi::ScsiDir dir,
+                    void* buf, uint32_t buf_len, uint8_t* out_status) {
+    auto* a = reinterpret_cast<AtapiHba*>(self);
+    if (out_status) *out_status = 0xFFu;
+    if (target != 0u || lun != 0u || !cdb || cdb_len == 0u || cdb_len > 16u) return false;
+
+    const uint16_t io = a->io_base, ctrl = a->ctrl_base;
+    outb(static_cast<uint16_t>(io + kAtaDrive), static_cast<uint8_t>(0xA0u | ((a->drive & 1u) << 4)));
+    ata_delay400(ctrl);
+    if (!ata_wait_not_busy(ring, io, 2000u)) return false;
+
+    uint32_t lim = (buf_len > 0u && buf_len < 0xFFFEu) ? ((buf_len + 1u) & ~1u) : 0xFFFEu;
+    outb(static_cast<uint16_t>(io + kAtaFeatures), 0u); // PIO mode
+    outb(static_cast<uint16_t>(io + kAtaSecCnt),   0u);
+    outb(static_cast<uint16_t>(io + kAtaLbaLo),    0u);
+    outb(static_cast<uint16_t>(io + kAtaLbaMid),   static_cast<uint8_t>(lim & 0xFFu));
+    outb(static_cast<uint16_t>(io + kAtaLbaHi),    static_cast<uint8_t>(lim >> 8));
+    outb(static_cast<uint16_t>(io + kAtaCmd),      0xA0u); // ATA PACKET
+    ata_delay400(ctrl);
+
+    if (!ata_wait_drq(ring, io, 2000u)) {
+        const uint8_t st = inb(static_cast<uint16_t>(io + kAtaStatus));
+        if (out_status && (st & (kStErr | kStDf)) != 0u) *out_status = scsi::kScsiStatusCheckCondition;
+        return false;
+    }
+
+    uint8_t pkt[16]{};
+    __builtin_memcpy(pkt, cdb, cdb_len);
+    outsw(static_cast<uint16_t>(io + kAtaData), pkt, a->pkt_words);
+
+    auto* bytes = static_cast<uint8_t*>(buf);
+    uint32_t off = 0u;
+    for (;;) {
+        uint8_t st = 0u;
+        if (!ata_wait_not_busy(ring, io, 5000u, &st)) return false;
+        if ((st & (kStErr | kStDf)) != 0u) {
+            if (out_status) *out_status = scsi::kScsiStatusCheckCondition;
+            return false;
+        }
+        if ((st & kStDrq) == 0u) break;
+
+        uint32_t xfer = static_cast<uint32_t>(inb(static_cast<uint16_t>(io + kAtaLbaMid))) |
+                        (static_cast<uint32_t>(inb(static_cast<uint16_t>(io + kAtaLbaHi))) << 8);
+        if (xfer == 0u) break;
+        const uint32_t words = (xfer + 1u) >> 1;
+        for (uint32_t w = 0; w < words; ++w) {
+            if (dir == scsi::ScsiDir::kOut) {
+                uint16_t v = 0u;
+                if (bytes && off < buf_len) v = bytes[off];
+                if (bytes && off + 1u < buf_len) v |= static_cast<uint16_t>(bytes[off + 1u]) << 8;
+                outw(static_cast<uint16_t>(io + kAtaData), v);
+                off += 2u;
+            } else {
+                const uint16_t v = inw(static_cast<uint16_t>(io + kAtaData));
+                if (bytes && off < buf_len) bytes[off] = static_cast<uint8_t>(v & 0xFFu);
+                if (bytes && off + 1u < buf_len) bytes[off + 1u] = static_cast<uint8_t>(v >> 8);
+                off += 2u;
+            }
+        }
+    }
+
+    if (out_status) *out_status = scsi::kScsiStatusGood;
+    return true;
+}
+
+void atapi_release(scsi::ScsiHba* self, abi::IoRing& /*ring*/) {
+    usr::destroy(reinterpret_cast<AtapiHba*>(self));
+}
+
+bool identify_drive(abi::IoRing& ring, uint16_t io, uint16_t ctrl, uint8_t drive,
+                    uint64_t* out_sectors, bool* out_lba48, bool* out_atapi, uint8_t* out_pkt_words) {
+    *out_atapi = false;
+    *out_pkt_words = 6u;
     // Disable IRQ on control port (nIEN = bit 1)
     outb(ctrl, 0x02u);
     outb(static_cast<uint16_t>(io + kAtaDrive), static_cast<uint8_t>(0xA0u | ((drive & 1u) << 4)));
@@ -364,9 +456,22 @@ bool identify_drive(abi::IoRing& ring, uint16_t io, uint16_t ctrl, uint8_t drive
     if (st == 0x00u || st == 0xFFu) return false;
     if (!ata_wait_not_busy(ring, io, 2000u, &st)) return false;
 
-    // Skip ATAPI optical drives (0x14/0xEB or 0x69/0x96)
     const uint8_t lm = inb(static_cast<uint16_t>(io + kAtaLbaMid));
     const uint8_t lh = inb(static_cast<uint16_t>(io + kAtaLbaHi));
+    if ((lm == 0x14u && lh == 0xEBu) || (lm == 0x69u && lh == 0x96u)) {
+        // ATAPI optical / packet device: issue IDENTIFY PACKET DEVICE (0xA1)
+        outb(static_cast<uint16_t>(io + kAtaCmd), 0xA1u);
+        ata_delay400(ctrl);
+        if (!ata_wait_drq(ring, io, 2000u)) return false;
+        uint16_t id[256]{};
+        insw(static_cast<uint16_t>(io + kAtaData), id, 256u);
+        if ((id[0] & 0xC000u) != 0x8000u) return false;
+        *out_atapi = true;
+        *out_pkt_words = ((id[0] & 0x03u) == 0x01u) ? 8u : 6u;
+        *out_sectors = 0u;
+        *out_lba48 = false;
+        return true;
+    }
     if (lm != 0u || lh != 0u) return false;
 
     if (!ata_wait_drq(ring, io, 2000u)) return false;
@@ -417,11 +522,13 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint16_t sec_ctrl = sec_native ? static_cast<uint16_t>((sec_port & 0xFFFCu) + 0x206u) : 0x0376u;
     const uint16_t bm_root  = static_cast<uint16_t>(abi::pci_bar_port(pinfo, 4) & 0xFFFCu);
 
-    struct Cand { uint16_t io, ctrl, bm; uint8_t drv; uint64_t secs; bool lba48; };
+    struct Cand { uint16_t io, ctrl, bm; uint8_t drv; uint64_t secs; bool lba48; bool atapi; uint8_t pkt_words; };
     Cand first{};
     bool has_first = false;
     Cand chosen{};
     bool has_chosen = false;
+    Cand first_atapi{};
+    bool has_atapi = false;
 
     const uint16_t ch_io[2]   = {pri_io, sec_io};
     const uint16_t ch_ctrl[2] = {pri_ctrl, sec_ctrl};
@@ -429,9 +536,14 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         const uint16_t bm = bm_root ? static_cast<uint16_t>(bm_root + ch * 8u) : 0u;
         for (uint8_t drv = 0; drv < 2u; ++drv) {
             uint64_t secs = 0;
-            bool lba48 = false;
-            if (!identify_drive(ring, ch_io[ch], ch_ctrl[ch], drv, &secs, &lba48)) continue;
-            Cand c{ch_io[ch], ch_ctrl[ch], bm, drv, secs, lba48};
+            bool lba48 = false, atapi = false;
+            uint8_t pkt_words = 6u;
+            if (!identify_drive(ring, ch_io[ch], ch_ctrl[ch], drv, &secs, &lba48, &atapi, &pkt_words)) continue;
+            Cand c{ch_io[ch], ch_ctrl[ch], bm, drv, secs, lba48, atapi, pkt_words};
+            if (atapi) {
+                if (!has_atapi) { first_atapi = c; has_atapi = true; }
+                continue;
+            }
             if (!has_first) { first = c; has_first = true; }
             PataDev tmp{};
             tmp.io_base = c.io; tmp.ctrl_base = c.ctrl; tmp.drive = c.drv; tmp.lba48 = c.lba48; tmp.sectors = c.secs;
@@ -444,8 +556,26 @@ BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
     if (!has_chosen) {
-        if (!has_first) return nullptr;
-        chosen = first;
+        if (has_first) {
+            chosen = first;
+        } else if (has_atapi) {
+            auto* hba = usr::make<AtapiHba>();
+            if (!hba) return nullptr;
+            hba->io_base            = first_atapi.io;
+            hba->ctrl_base          = first_atapi.ctrl;
+            hba->drive              = first_atapi.drv;
+            hba->pkt_words          = first_atapi.pkt_words;
+            hba->base.name          = "pata-atapi";
+            hba->base.max_targets   = 1u;
+            hba->base.host_id       = 7u;
+            hba->base.max_cmd_bytes = 32768u;
+            hba->base.max_dma_bytes = 32768u;
+            hba->base.exec_cdb      = atapi_exec_cdb;
+            hba->base.release       = atapi_release;
+            return scsi::attach_scsi_adapter(&hba->base, ring);
+        } else {
+            return nullptr;
+        }
     }
 
     auto* dev = usr::make<PataDev>();
