@@ -282,9 +282,18 @@ struct MgaDev {
     uint32_t  warp_pipe_pa[6]{}; // TGZA, T2GZA, TGZAF, T2GZAF, TGZSAF, T2GZSAF
     uint32_t  warp_active_pipe = 0xFFu;
     uint32_t  last_tdual0 = 0xFFFFFFFFu, last_tdual1 = 0xFFFFFFFFu;
-    TexRegs  tex_set[2]{}; // of draw_tris in the first tex_stages units, for the WARP or not
-    uint32_t tex_stages = 0u;
-    bool     tex_warp = false;
+    TexRegs   tex_set[2]{}; // of draw_tris in the first tex_stages units, for the WARP or not
+    uint32_t  tex_stages = 0u;
+    uint8_t   tex_valid_mask = 0u;
+    bool      tex_warp = false;
+    bool      tex_trans_set = false;
+
+    // Open coalesced secondary DMA vertex stream for consecutive same-state WARP draws
+    bool      vtx_open = false;
+    uint32_t  vtx_open_off = 0u, vtx_open_bytes = 0u, vtx_open_cap = 0u;
+    uint32_t  vtx_open_words = 0u, vtx_open_planes = 0u, vtx_open_pipe = 0xFFu, vtx_open_gen = 0u;
+    const pipe::State* vtx_open_st = nullptr;
+    bool      vtx_open_fill = false;
 
     uint32_t  last_fogcol = 0xFFFFFFFFu;
     uint32_t  last_stencil = 0xFFFFFFFFu;
@@ -357,6 +366,10 @@ void mga_invalidate_cache(MgaDev* m) {
     m->last_stencilctl  = 0xFFFFFFFFu;
     m->tex_stages       = 0u;
     m->warp_active_pipe = 0xFFu;
+    m->tex_valid_mask = 0u;
+    m->tex_trans_set = false;
+    m->vtx_open = false;
+    m->vtx_open_bytes = 0u;
     m->last_maccess     = 0xFFFFFFFFu;
     m->last_pitch       = 0xFFFFFFFFu;
     m->last_dst_off     = 0xFFFFFFFFu;
@@ -561,9 +574,12 @@ void mga_flip_wait(MgaDev* m) {
     mga_vsync_arm(m, false);
 }
 
+void mga_vtx_close(MgaDev* m, bool may_kick = true);
+
 // Sends what was emitted as one submission, after the one before
 void mga_dma_kick(MgaDev* m) {
     if (!m->dma_enabled) return;
+    if (m->vtx_open) mga_vtx_close(m, false);
     if (m->pend_cnt > 0u) {
         for (; m->pend_cnt < 4u; ++m->pend_cnt) {
             m->pend_reg[m->pend_cnt] = kMgaDmaPad;
@@ -1181,6 +1197,7 @@ void mga_set_clip(MgaDev* m, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
 }
 
 inline void mga_warp_suspend(MgaDev* m) {
+    if (m->vtx_open) mga_vtx_close(m);
     if (!m->warp_enabled || m->warp_active_pipe == 0xFFu) return;
     mga_draw_sync(m);
     mga_emit(m, mga_is_g200(m) ? kMgaWiAddr : kMgaWiAddr2, 0u); // MGA_WMODE_SUSPEND
@@ -1188,7 +1205,12 @@ inline void mga_warp_suspend(MgaDev* m) {
     mga_emit(m, kMgaDmaPad, 0u);
     mga_emit(m, kMgaDmaPad, 0u);
     m->warp_active_pipe = 0xFFu;
+    m->tex_valid_mask = 0u;
+    m->tex_trans_set = false;
+    m->vtx_open = false;
+    m->vtx_open_bytes = 0u;
     m->tex_stages = 0u;
+    m->tex_valid_mask = 0u;
 }
 
 // Destination in pixels where the chip has no DSTORG and SRCORG: YDSTORG, part of the clip and source addresses
@@ -1244,6 +1266,7 @@ void mga_copy(MgaDev* m, uint32_t dst, uint32_t dpitch, uint32_t dx, uint32_t dy
     mga_emit(m, kMgaYDstLen | kMgaExec, (dy + (back ? h - 1u : 0u)) << 16 | h);
     mga_end(m, ~0u, org);
     m->tex_stages = 0;
+    m->tex_valid_mask = 0u;
     if (!m->dma_enabled) mga_mb();
 }
 
@@ -1637,6 +1660,7 @@ void mga_emit_warp_pipe(MgaDev* m, uint32_t pipe) {
     mga_emit(m, kMgaWiAddr2, ucode_pa | 3u); // MGA_WMODE_START
     m->warp_active_pipe = pipe;
     m->tex_stages    = 0u;
+    m->tex_valid_mask = 0u;
 }
 
 // Places the microcode of the pipes in use into the DMA memory, at multiples of 256 bytes. The file has Linux ihex_binrec
@@ -1746,6 +1770,10 @@ bool mga_warp_hw_init(MgaDev* m) {
     const uint32_t wmisc = r32(mmio, kMgaWMisc);
     if (wmisc != 0x00000003u) { m->base.hw_warp_info = 600000u + (wmisc & 0xFFFFu); return false; }
     m->warp_active_pipe = 0xFFu;
+    m->tex_valid_mask = 0u;
+    m->tex_trans_set = false;
+    m->vtx_open = false;
+    m->vtx_open_bytes = 0u;
     return true;
 }
 
@@ -1899,37 +1927,56 @@ void mga_draw_state(MgaDev* m, const MgaDraw& d) {
     mga_set_reg(m, m->last_alphactrl, kMgaAlphaCtrl, d.alphactrl);
 }
 
-void mga_tex_regs(MgaDev* m, uint32_t stage, const TexRegs& t, uint32_t ctl2_after, bool warp) {
-    mga_emit(m, kMgaTexCtl2, t.ctl2);
-    mga_emit(m, kMgaTexCtl, t.ctl);
-    mga_emit(m, kMgaTexFilter, t.filter);
-    mga_emit(m, kMgaTexBorder, t.border);
+void mga_tex_regs(MgaDev* m, uint32_t stage, const TexRegs& t, const TexRegs* prev, bool warp, uint32_t& cur_ctl2) {
+    if (!prev || cur_ctl2 != t.ctl2) {
+        mga_emit(m, kMgaTexCtl2, t.ctl2);
+        cur_ctl2 = t.ctl2;
+    }
+    if (!prev || prev->ctl != t.ctl) mga_emit(m, kMgaTexCtl, t.ctl);
+    if (!prev || prev->filter != t.filter) mga_emit(m, kMgaTexFilter, t.filter);
+    if (!prev || prev->border != t.border) mga_emit(m, kMgaTexBorder, t.border);
     constexpr uintptr_t kOrg[5] = {kMgaTexOrg, kMgaTexOrg1, kMgaTexOrg2, kMgaTexOrg3, kMgaTexOrg4};
-    for (uint32_t i = 0; i < 5; ++i) mga_emit(m, kOrg[i], t.org[i]);
-    mga_emit(m, kMgaTexWidth, t.width);
-    mga_emit(m, kMgaTexHeight, t.height);
-    if (warp && mga_is_g200(m)) {
+    if (!prev || prev->org[0] != t.org[0]) mga_emit(m, kOrg[0], t.org[0]);
+    const bool has_mips = (t.filter & 0x0Fu) != 0u || (prev && (prev->filter & 0x0Fu) != 0u);
+    if (has_mips) {
+        for (uint32_t i = 1; i < 5; ++i)
+            if (!prev || prev->org[i] != t.org[i]) mga_emit(m, kOrg[i], t.org[i]);
+    }
+    const bool wh_changed = !prev || prev->width != t.width || prev->height != t.height;
+    if (!prev || prev->width != t.width) mga_emit(m, kMgaTexWidth, t.width);
+    if (!prev || prev->height != t.height) mga_emit(m, kMgaTexHeight, t.height);
+    if (wh_changed && warp && mga_is_g200(m)) {
         mga_emit(m, kMgaWr24, t.width);
         mga_emit(m, kMgaWr34, t.height);
-    } else if (warp) {
-        mga_emit(m, kMgaWr49, 0u);
-        mga_emit(m, kMgaWr57, 0u);
-        mga_emit(m, kMgaWr53, 0u);
-        mga_emit(m, kMgaWr61, 0u);
-        if (!stage) mga_emit(m, kMgaWr52, 0x40u), mga_emit(m, kMgaWr60, 0x40u);
-        mga_emit(m, stage ? kMgaWr52 : kMgaWr54, t.width);
-        mga_emit(m, stage ? kMgaWr60 : kMgaWr62, t.height);
+    } else if (wh_changed && warp) {
+        if (!stage && !prev) mga_emit(m, kMgaWr52, 0x40u), mga_emit(m, kMgaWr60, 0x40u);
+        if (!prev || prev->width != t.width) mga_emit(m, stage ? kMgaWr52 : kMgaWr54, t.width);
+        if (!prev || prev->height != t.height) mga_emit(m, stage ? kMgaWr60 : kMgaWr62, t.height);
     }
-    mga_emit(m, kMgaTexTrans, 0xffffu);
-    mga_emit(m, kMgaTexTransHi, 0xffffu);
-    if (ctl2_after != t.ctl2) mga_emit(m, kMgaTexCtl2, ctl2_after);
+    if (!m->tex_trans_set) {
+        mga_emit(m, kMgaTexTrans, 0xffffu);
+        mga_emit(m, kMgaTexTransHi, 0xffffu);
+        m->tex_trans_set = true;
+    }
 }
 
 void mga_textures(MgaDev* m, const MgaDraw& d, bool warp) {
-    if (!d.c.stages || (m->tex_stages == d.c.stages && m->tex_warp == warp && m->tex_set[0] == d.tex[0] &&
-                        (d.c.stages == 1 || m->tex_set[1] == d.tex[1])))
+    if (!d.c.stages) return;
+    if (m->tex_stages != d.c.stages || m->tex_warp != warp) {
+        m->tex_valid_mask = 0u;
+    }
+    if (m->tex_valid_mask == ((1u << d.c.stages) - 1u) && m->tex_set[0] == d.tex[0] &&
+        (d.c.stages == 1 || m->tex_set[1] == d.tex[1]))
         return;
-    for (uint32_t i = 0; i < d.c.stages; ++i) mga_tex_regs(m, i, d.tex[i], d.tex[0].ctl2, warp), m->tex_set[i] = d.tex[i];
+    uint32_t cur_ctl2 = (m->tex_valid_mask & 1u) ? m->tex_set[0].ctl2 : 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < d.c.stages; ++i) {
+        const bool valid = (m->tex_valid_mask & (1u << i)) != 0u;
+        if (valid && m->tex_set[i] == d.tex[i]) continue;
+        mga_tex_regs(m, i, d.tex[i], valid ? &m->tex_set[i] : nullptr, warp, cur_ctl2);
+        m->tex_set[i] = d.tex[i];
+        m->tex_valid_mask |= static_cast<uint8_t>(1u << i);
+    }
+    if (cur_ctl2 != d.tex[0].ctl2) mga_emit(m, kMgaTexCtl2, d.tex[0].ctl2);
     m->tex_stages = d.c.stages, m->tex_warp = warp;
 }
 
@@ -2097,43 +2144,76 @@ void mga_trapezoids(MgaDev* m, const MgaDraw& d, const tnl::Batch& b, uint32_t f
     }
 }
 
-MgaDraw g_direct_draw;
-uint32_t g_direct_off = 0;
+const MgaDraw* g_direct_draw = nullptr;
 
-bool mga_draw_flush_chunk(FbDev* self, tnl::DirectSink& sink, bool more) {
-    auto* m = reinterpret_cast<MgaDev*>(self);
-    const MgaDraw& d = g_direct_draw;
-    if (sink.tri_emitted > 0u) {
-        const uint32_t bytes = sink.tri_emitted * sink.words * 12u;
-        m->vtx_tail += (bytes + kMgaVtxAlign - 1u) & ~(kMgaVtxAlign - 1u);
-        mga_set_clip(m, d.clip.x, d.clip.y, d.clip.x + d.clip.w, d.clip.y + d.clip.h, d.pitch, 0);
-        mga_textures(m, d, true);
-        mga_draw_state(m, d);
-        mga_set_reg(m, m->last_dwgctl, kMgaDwgCtl, d.dwgctl);
-        mga_begin(m, d.planes, 0);
-        const uint32_t pa = m->dma_pa + g_direct_off;
+inline uint32_t mga_select_warp_pipe(const MgaDev* m, const MgaDraw& d) {
+    if (!d.sum && !d.fog) {
+        const uint32_t p = d.c.stages == 2 ? kMgaWarpPipeT2 : kMgaWarpPipeT1;
+        if (mga_warp_pipe_pa_for(m, p)) return p;
+    }
+    return d.c.stages == 2 ? kMgaWarpPipeT2SF : kMgaWarpPipeT1SF;
+}
+
+void mga_vtx_close(MgaDev* m, bool may_kick) {
+    if (!m->vtx_open) return;
+    m->vtx_open = false;
+    if (m->vtx_open_bytes > 0u) {
+        m->vtx_tail += (m->vtx_open_bytes + kMgaVtxAlign - 1u) & ~(kMgaVtxAlign - 1u);
+        const uint32_t pa = m->dma_pa + m->vtx_open_off;
         mga_align_block(m);
         mga_emit(m, kMgaDmaPad, 0u);
         mga_emit(m, kMgaDmaPad, 0u);
         mga_emit(m, kMgaSecAddress, pa | 3u); // MGA_DMA_VERTEX
-        mga_emit(m, kMgaSecEnd, pa + bytes);
-        mga_end(m, d.planes, 0);
+        mga_emit(m, kMgaSecEnd, pa + m->vtx_open_bytes);
+        m->vtx_open_bytes = 0u;
+    }
+    mga_end(m, m->vtx_open_planes, 0);
+    if (may_kick && m->vtx_tail - m->vtx_start >= kMgaVtxChunk && mga_dma_poll(m)) mga_dma_kick(m);
+}
+
+bool mga_vtx_open_chunk(MgaDev* m, const MgaDraw& d, const pipe::State* st, bool fill, uint32_t pipe, uint32_t words, tnl::DirectSink& sink) {
+    const uint32_t tri_bytes = words * 12u;
+    const uint32_t most = kMgaVtxChunk / tri_bytes;
+    if (!mga_dma_room(m, 1024u, most * tri_bytes)) return pipe_decline(m->base, "draw: engine reset");
+    if (m->warp_active_pipe != pipe) {
+        mga_set_clip(m, 1, 1, 2, 2, d.pitch, 0);
+        mga_emit_warp_pipe(m, pipe);
+    }
+    mga_set_clip(m, d.clip.x, d.clip.y, d.clip.x + d.clip.w, d.clip.y + d.clip.h, d.pitch, 0);
+    mga_textures(m, d, true);
+    mga_draw_state(m, d);
+    mga_set_reg(m, m->last_dwgctl, kMgaDwgCtl, d.dwgctl);
+    mga_begin(m, d.planes, 0);
+    m->vtx_open = true;
+    m->vtx_open_off = m->vtx_off + m->vtx_tail;
+    m->vtx_open_bytes = 0u;
+    m->vtx_open_cap = most * tri_bytes;
+    m->vtx_open_words = words;
+    m->vtx_open_planes = d.planes;
+    m->vtx_open_pipe = pipe;
+    m->vtx_open_gen = st ? st->gen_render : 0u;
+    m->vtx_open_st = st;
+    m->vtx_open_fill = fill;
+    sink.dst = reinterpret_cast<uint32_t*>(m->dma_va + m->vtx_open_off);
+    sink.tri_left = most;
+    return true;
+}
+
+bool mga_draw_flush_chunk(FbDev* self, tnl::DirectSink& sink, bool more) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    if (sink.tri_emitted > 0u) {
+        m->vtx_open_bytes += sink.tri_emitted * sink.words * 12u;
         sink.tri_emitted = 0u;
-        if (m->vtx_tail - m->vtx_start >= kMgaVtxChunk && mga_dma_poll(m)) mga_dma_kick(m);
     }
     if (more) {
-        const uint32_t pipe = d.c.stages == 2 ? kMgaWarpPipeT2SF : kMgaWarpPipeT1SF;
-        if (m->warp_active_pipe != pipe) {
-            mga_set_clip(m, 1, 1, 2, 2, d.pitch, 0);
-            mga_emit_warp_pipe(m, pipe);
-        }
-        const uint32_t tri_bytes = sink.words * 12u;
-        const uint32_t most = kMgaVtxChunk / tri_bytes;
-        if (!mga_dma_room(m, 1024u, most * tri_bytes)) return pipe_decline(*self, "draw: engine reset");
-        g_direct_off = m->vtx_off + m->vtx_tail;
-        sink.dst = reinterpret_cast<uint32_t*>(m->dma_va + g_direct_off);
-        sink.tri_left = most;
+        const MgaDraw& d = *g_direct_draw;
+        const pipe::State* st = m->vtx_open_st;
+        const bool fill = m->vtx_open_fill;
+        const uint32_t pipe = m->vtx_open_pipe;
+        mga_vtx_close(m, true);
+        return mga_vtx_open_chunk(m, d, st, fill, pipe, sink.words, sink);
     }
+    if (m->vtx_open && m->vtx_open_bytes >= m->vtx_open_cap) mga_vtx_close(m, true);
     return true;
 }
 
@@ -2142,16 +2222,27 @@ bool mga_draw_begin(FbDev* self, const pipe::State& st, bool fill, tnl::DirectSi
     nothing = false, failed = false;
     const bool warp = m->warp_enabled && m->dma_enabled && m->warp_pipe_pa[4] && (mga_is_g200(m) || m->warp_pipe_pa[5]);
     if (!warp) return false;
-    tnl::Batch dummy{};
-    dummy.fill = fill;
-    g_direct_draw = MgaDraw{};
-    if (!mga_prepare(m, st, dummy, true, g_direct_draw, failed)) {
+    if (&st != m->prep_st || !st.gen_render || st.gen_render != m->prep_gen || fill != m->prep_fill || !m->prep_warp) {
+        tnl::Batch dummy{};
+        dummy.fill = fill;
+        g_prep_draw = MgaDraw{};
+        const bool ok = mga_prepare_uncached(m, st, dummy, true, g_prep_draw, failed);
+        m->prep_st = &st, m->prep_gen = st.gen_render, m->prep_fill = fill, m->prep_warp = true, m->prep_ok = ok, m->prep_failed = failed;
+        if (!ok) {
+            nothing = !failed;
+            return false;
+        }
+    } else if (!m->prep_ok) {
+        failed = m->prep_failed;
         nothing = !failed;
         return false;
     }
-    const MgaDraw& d = g_direct_draw;
+    g_direct_draw = &g_prep_draw;
+    const MgaDraw& d = g_prep_draw;
+    const uint32_t words = d.c.stages == 2 ? 10u : 8u;
+    const uint32_t pipe = mga_select_warp_pipe(m, d);
     sink = tnl::DirectSink{};
-    sink.words = d.c.stages == 2 ? 10u : 8u;
+    sink.words = words;
     sink.stages = d.c.stages;
     sink.unit[0] = d.c.unit[0], sink.unit[1] = d.c.unit[1];
     for (uint32_t i = 0; i < 2u; ++i)
@@ -2160,7 +2251,18 @@ bool mga_draw_begin(FbDev* self, const pipe::State& st, bool fill, tnl::DirectSi
     sink.zscale = d.zscale;
     sink.x_bias = -0.5f, sink.y_bias = -0.375f;
     sink.flush = mga_draw_flush_chunk;
-    if (!mga_draw_flush_chunk(self, sink, true)) {
+    if (m->vtx_open && m->vtx_open_st == &st && st.gen_render && m->vtx_open_gen == st.gen_render &&
+        m->vtx_open_fill == fill && m->vtx_open_pipe == pipe && m->vtx_open_words == words) {
+        const uint32_t tri_bytes = words * 12u;
+        const uint32_t rem = (m->vtx_open_cap - m->vtx_open_bytes) / tri_bytes;
+        if (rem > 0u) {
+            sink.dst = reinterpret_cast<uint32_t*>(m->dma_va + m->vtx_open_off + m->vtx_open_bytes);
+            sink.tri_left = rem;
+            return true;
+        }
+    }
+    if (m->vtx_open) mga_vtx_close(m, true);
+    if (!mga_vtx_open_chunk(m, d, &st, fill, pipe, words, sink)) {
         failed = true;
         return false;
     }
@@ -2169,6 +2271,7 @@ bool mga_draw_begin(FbDev* self, const pipe::State& st, bool fill, tnl::DirectSi
 
 bool mga_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     auto* m = reinterpret_cast<MgaDev*>(self);
+    if (m->vtx_open) mga_vtx_close(m, true);
     const bool warp = m->warp_enabled && m->dma_enabled && m->warp_pipe_pa[4] && (mga_is_g200(m) || m->warp_pipe_pa[5]);
     MgaDraw d;
     bool failed;
@@ -2251,6 +2354,7 @@ bool mga_tex_rows(MgaDev* m, const pipe::Texture& t, uint32_t level, uint32_t x,
 // the list, reads wait for it. zs: depth above stencil there, below it in data. false: not started
 bool mga_image_dma(MgaDev* m, uint32_t at, uint32_t pitch, uint32_t cpp, bool zs, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t* data,
                    bool write) {
+    if (m->vtx_open) mga_vtx_close(m, true);
     const uint32_t row = w * cpp;
     if (!m->dma_enabled || mga_is_storm(m) || (cpp != 2u && cpp != 4u) || (at & (kMgaSysAlign - 1u)) || !pitch || (pitch & 31u) || x + w >= 4096u || y + h >= 4096u)
         return false;
@@ -2350,6 +2454,7 @@ bool mga_pipe_tex_write(FbDev* self, const pipe::Texture& t, uint32_t level, uin
     if (mga_tex_dma(m, t, level, x, y, w, h, const_cast<uint8_t*>(src), true)) return true;
     mga_wait_idle(self);
     m->tex_stages = 0; // the next draw loads the texture again
+    m->tex_valid_mask = 0u;
     const uint32_t pitch = level_pitch(t, level);
     // the engine writes faster than the CPU
     if (t.fmt == PipeFmt::kB8G8R8A8Unorm && pitch >= 32u && size_t{w} * h >= 16u) {
@@ -2594,7 +2699,8 @@ void mga_stop(FbDev* self) {
 
 void mga_hw_flush(FbDev* self) {
     auto* m = reinterpret_cast<MgaDev*>(self);
-    if (m->dma_enabled && mga_dma_poll(m)) mga_dma_kick(m);
+    if (m->vtx_open) mga_vtx_close(m, false);
+    if (m->dma_enabled && m->prim_tail != m->prim_start && mga_dma_poll(m)) mga_dma_kick(m);
 }
 
 uint64_t mga_hw_fence(FbDev* self) {
