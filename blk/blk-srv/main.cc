@@ -146,6 +146,8 @@ struct Disk {
     int32_t      ep = -1, ep_parts = -1;
     const char*  scheme = "none";
     mutable bool written = false; // since the drive has last written its cache
+    mutable uint64_t ra_next_page = ~0ULL; // adaptive sequential read-ahead tracker
+    mutable uint32_t ra_window = 1u;
     usr::Vec<blk::Partition> parts{};
     const char* name() const { return dev ? dev->name : "ramdisk"; }
 };
@@ -155,6 +157,9 @@ usr::Vec<Disk*> g_disks; // sorted by number
 OpenTable g_opens;
 usr::BlockLruCache g_cache; // of all disks
 uint32_t g_dma_multi = 0;
+uint32_t g_ra_pages = 0;
+uint8_t* g_ra_buf = nullptr;
+constexpr uint32_t kMaxRaPages = 16u; // up to 64 KiB per sequential read-ahead burst
 
 blk::DmaMem g_dma; // buffer for drivers that only do DMA
 uint32_t g_pid = 0;
@@ -310,7 +315,50 @@ bool flush_range(const Disk& d, uint64_t sec, uint32_t sectors, bool drop) {
     return true;
 }
 
+uint8_t* ensure_ra_buf() {
+    if (g_ra_buf) return g_ra_buf;
+    uint64_t va = 0;
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kMap, 0, 0, kMaxRaPages * kPageBytes,
+                                abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 207);
+    sq.aux[0] = reinterpret_cast<uintptr_t>(&va);
+    if (usr::ring_call(g_ring, sq) == 0 && va != 0) {
+        g_ra_buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
+    }
+    return g_ra_buf;
+}
+
+bool try_readahead(const Disk& d, uint64_t page) {
+    if (!d.dev || !g_cache.ready() || d.ra_window <= 1u) return false;
+    uint32_t max_p = d.ra_window;
+    const uint32_t cache_lim = g_cache.slot_count() / 4u;
+    if (cache_lim < 2u) return false;
+    if (max_p > cache_lim) max_p = cache_lim;
+    if (max_p > kMaxRaPages) max_p = kMaxRaPages;
+    // Only batch when the driver can actually transfer > 1 page per command
+    const uint32_t drv_bytes = (d.dev->io_direct_batch && g_dma.bytes) ? g_dma.bytes : d.dev->max_copy_bytes;
+    const uint32_t drv_lim = drv_bytes / kPageBytes;
+    if (drv_lim < 2u) return false;
+    if (max_p > drv_lim) max_p = drv_lim;
+
+    uint32_t count = 0;
+    while (count < max_p && g_cache.peek(page_key(d, page + count)) == usr::kCacheNil) ++count;
+    if (count < 2u) return false;
+
+    uint8_t* tmp = ensure_ra_buf();
+    if (!tmp || !disk_io(d, false, page * kPageSectors, tmp, count * kPageBytes)) return false;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t k = page_key(d, page + i);
+        const uint32_t s = g_cache.insert_or_acquire(k, write_page);
+        if (s != usr::kCacheNil) fast_copy(g_cache.slot_data(s), tmp + i * kPageBytes, kPageBytes);
+    }
+    d.ra_next_page = page + count;
+    g_ra_pages += count - 1u;
+    return g_cache.peek(page_key(d, page)) != usr::kCacheNil;
+}
+
 bool cached_io(const Disk& d, bool write, uint64_t sec, uint8_t* buf, uint32_t sectors) {
+    if (write) d.ra_window = 1u;
     for (uint32_t done = 0, take; done < sectors; done += take) {
         const uint64_t at = sec + done, page = at / kPageSectors, key = page_key(d, page);
         const auto in_page = static_cast<uint32_t>(at % kPageSectors);
@@ -318,12 +366,25 @@ bool cached_io(const Disk& d, bool write, uint64_t sec, uint8_t* buf, uint32_t s
         uint8_t* data = buf + done * 512u;
         uint32_t slot = g_cache.lookup(key);
         if (slot == usr::kCacheNil) {
-            slot = g_cache.insert_or_acquire(key, write_page);
-            const bool fill = !write || take < kPageSectors;
-            if (slot == usr::kCacheNil || (fill && !disk_io(d, false, page * kPageSectors, g_cache.slot_data(slot), kPageBytes))) {
-                (void)g_cache.invalidate(key);
-                if (!disk_io(d, write, at, data, take * 512u)) return false;
-                continue;
+            if (!write) {
+                if (page == d.ra_next_page) {
+                    if (d.ra_window < kMaxRaPages) d.ra_window *= 2u;
+                    if (try_readahead(d, page)) slot = g_cache.lookup(key);
+                } else {
+                    d.ra_window = 1u;
+                    d.ra_next_page = page + 1u;
+                }
+            }
+            if (slot == usr::kCacheNil) {
+                slot = g_cache.insert_or_acquire(key, write_page);
+                const bool fill = !write || take < kPageSectors;
+                if (slot == usr::kCacheNil || (fill && !disk_io(d, false, page * kPageSectors, g_cache.slot_data(slot), kPageBytes))) {
+                    (void)g_cache.invalidate(key);
+                    d.ra_window = 1u;
+                    if (!disk_io(d, write, at, data, take * 512u)) return false;
+                    continue;
+                }
+                if (!write) d.ra_next_page = page + 1u;
             }
         }
         uint8_t* cached = g_cache.slot_data(slot) + in_page * 512u;
@@ -450,7 +511,7 @@ int32_t read_ctl(const abi::IpcMsg& msg) {
     const Disk* first = find_disk(0);
     Text t;
     t.s("drv=").s(first ? first->name() : "none").s(" hits=").u(c.hits).s(" misses=").u(c.misses).s(" dirty=").u(c.dirty_slots);
-    t.s(" dirty_flushes=").u(c.dirty_writes).s(" evictions=").u(c.evictions).s(" dma_multi=").u(g_dma_multi);
+    t.s(" dirty_flushes=").u(c.dirty_writes).s(" evictions=").u(c.evictions).s(" dma_multi=").u(g_dma_multi).s(" ra_pages=").u(g_ra_pages);
     t.s(" slots=").u(c.slots).s(" bytes=").u(c.capacity_bytes);
     for (const Disk* d : g_disks) if (d->number) t.s(" blk").u(d->number).s("=").s(d->name());
     return t.s("\n").read(msg);
