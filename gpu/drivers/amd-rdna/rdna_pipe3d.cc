@@ -314,8 +314,10 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
         if (!pl.ntargets) pl.width = z.width, pl.height = z.height;
         if (z.width != pl.width || z.height != pl.height) return "depth size";
     }
-    if (!pl.ntargets && !pl.depth) return "no targets";
-    if (!pl.ntargets && !pl.depth && (rs & abi::kPipeRsDiscard)) pl.width = pl.height = 1;
+    if (!pl.ntargets && !pl.depth) {
+        if (rs & abi::kPipeRsDiscard) pl.width = pl.height = 1;
+        else return "no targets";
+    }
     if (pl.width > 16384 || pl.height > 16384 || !pl.width || !pl.height) return "target size";
     // Viewport within the signed rasterizer range.
     const auto& vp = st.vp;
@@ -901,9 +903,10 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
     const uint32_t stencil = op.mask & abi::kPipeClearStencil && z.valid() ? (all ? 255u : st.ds.front.writemask) : 0;
     const bool zok = z.fmt == F::kZ24UnormS8Uint || z.fmt == F::kZ32Float ||
                      (z.fmt == F::kZ32FloatS8X24Uint && !stencil);
-    if ((depth || stencil) && (st.scissor_en || !zok ||
+    const bool zscissored = st.scissor_en && (st.scissor.x || st.scissor.y || st.scissor.w < z.width || st.scissor.h < z.height);
+    if ((depth || stencil) && (zscissored || !zok ||
                                z.tiling || z.driver_zs || !z.pitch || z.layers != 1 || !in_vram(d, z.mem))) {
-        self->pipe_reason = st.scissor_en ? "scissored clear" : "depth clear";
+        self->pipe_reason = zscissored ? "scissored clear" : "depth clear";
         return false;
     }
     uint8_t pixel[16];
@@ -1492,6 +1495,7 @@ void attach_pipe3d(Device& d) {
         gpu::sw::sw_pipe_caps(c);
         c.sample_counts &= 1u | 2u | 4u | 8u;
         c.features |= abi::kPipeFeatTexMs;
+        c.samples_bits = 64;
         if (c.max_cs_threads > 1024) c.max_cs_threads = 1024;
         if (c.max_cs_size_x > 1024) c.max_cs_size_x = 1024;
         if (c.max_cs_size_y > 1024) c.max_cs_size_y = 1024;
