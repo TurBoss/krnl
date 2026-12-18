@@ -7037,7 +7037,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             const PciDevice& d = g_pci_devs[i];
             if (d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
-            if ((t->caps & abi::kCapSuper) == 0 && (d.owner_pid == 0 || d.owner_pid != t->pid)) return abi::kErrPerm;
+            if ((t->caps & abi::kCapSuper) == 0 && d.owner_pid != t->pid && d.dma_pid != t->pid) return abi::kErrPerm;
             const uint32_t cur = g_hal->pci_read32(d.bus, d.slot, d.func, reg);
             g_hal->pci_write32(d.bus, d.slot, d.func, reg, (cur & ~w.mask) | (w.value & w.mask));
             return abi::kErrOk;
