@@ -19,6 +19,7 @@ constexpr uintptr_t kRegB2MacCfg       = 0x011A; // Bits 7:4 = chip revision
 constexpr uintptr_t kRegB2ChipId       = 0x011B; // Chip ID (8-bit)
 constexpr uintptr_t kRegB2E0           = 0x011C; // RAM size in 4 KiB units (0 on RAM-less chips)
 constexpr uintptr_t kRegB2Y2ClkGate    = 0x011D; // Yukon-2 Clock Gating Control
+constexpr uintptr_t kRegB2Y2ClkCtrl    = 0x0120; // Yukon-2 Clock Frequency Control (32-bit)
 constexpr uintptr_t kRegB2TstCtrl1     = 0x0158; // Test Control 1 (config write unlock)
 constexpr uintptr_t kRegB7CfgSpc       = 0x0380; // Mirrored PCI config space
 constexpr uintptr_t kPciDevReg1        = 0x0040; // Device Register 1 (PHY power/coma)
@@ -112,6 +113,7 @@ constexpr uint8_t  kChipYukonOpt2      = 0xBEu; // 88E8059 Optima 2
 constexpr uint8_t  kCsRstSet           = 0x01u;
 constexpr uint8_t  kCsRstClr           = 0x02u;
 constexpr uint8_t  kCsMrstClr          = 0x08u;
+constexpr uint32_t kY2ClkDivDis        = 1u << 0;
 constexpr uint8_t  kTstCfgWriteOff     = 0x01u;
 constexpr uint8_t  kTstCfgWriteOn      = 0x02u;
 
@@ -593,17 +595,12 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     usr::pci_dma_on(ring, bdf);
 
-    // Release SW reset & Master reset, ungate clocks, power on VCC, and wake PHY from coma/power-down
+    // Release SW reset & Master reset, disable core clock division, ungate clocks, power on VCC, wake PHY
     w8(mmio, kRegB0Ctst, kCsRstClr);
-    w8(mmio, kRegB0Ctst, kCsRstSet);
-    delay_spin(2000);
-    w8(mmio, kRegB0Ctst, kCsRstClr);
-    w8(mmio, kRegB0Ctst, kCsMrstClr);
-    delay_spin(2000);
-
     w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOn);
-    w8(mmio, kRegB2Y2ClkGate, 0);
     w8(mmio, kRegB0PowerCtrl, kPcVauxEna | kPcVauxOff | kPcVccEna | kPcVccOn);
+    w32(mmio, kRegB2Y2ClkCtrl, kY2ClkDivDis);
+    w8(mmio, kRegB2Y2ClkGate, 0);
     pci_cfg_write_masked(ring, bdf, static_cast<uint32_t>(kPciDevReg1), kPciY2Phy1Powd | kPciY2Phy1Coma, 0u);
     pci_cfg_write_masked(ring, bdf, kPciDevReg3, 0xFFFFFFFFu, 0u);
     pci_cfg_write_masked(ring, bdf, kPciDevReg4, ~0x0000F100u, 0u);     // preserve P_ASPM_CONTROL_MSK
@@ -611,6 +608,8 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t dev1 = r32(mmio, kRegB7CfgSpc + kPciDevReg1);
     w32(mmio, kRegB7CfgSpc + kPciDevReg1, dev1 & ~(kPciY2Phy1Powd | kPciY2Phy1Coma));
     w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOff);
+    w8(mmio, kRegB0Ctst, kCsMrstClr);
+    usr::sleep_ms(ring, 5);
 
     // Disable ASF & mask all interrupts
     w8(mmio, kRegB28Y2AsfCtrl, 0);
@@ -715,14 +714,17 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     (void)nic_claim_irq(&d->base, ring, pinfo.irq);
 
     uint16_t phy_id = 0, bmsr = 0;
-    (void)gm_phy_read(mmio, kPhyId1, &phy_id);
+    const bool phy_ok = gm_phy_read(mmio, kPhyId1, &phy_id);
     (void)gm_phy_read(mmio, kPhyBmsr, &bmsr);
     (void)gm_phy_read(mmio, kPhyBmsr, &bmsr);
     usr::KlogLine(ring).s("sky2: Yukon-2 chip=0x").x(d->chip_id, 2).s(" rev=").u(d->chip_rev)
                        .s(" ctst=0x").x(r16(mmio, kRegB0Ctst), 4)
-                       .s(" phy=0x").x(phy_id, 4).s(" bmsr=0x").x(bmsr, 4)
+                       .s(" dev1=0x").x(r32(mmio, kRegB7CfgSpc + kPciDevReg1), 8)
+                       .s(" smi=0x").x(gm_r16(mmio, kGmSmiCtrl), 4)
+                       .s(" phy=").u(phy_ok ? 1u : 0u).s(":0x").x(phy_id, 4)
+                       .s(" bmsr=0x").x(bmsr, 4)
                        .s(" gpstat=0x").x(gm_r16(mmio, kGmGpStat), 4)
-                       .s(" irq=").u(pinfo.irq).s(" link=").u(sky2_link_up(&d->base) ? 1u : 0u);
+                       .s(" link=").u(sky2_link_up(&d->base) ? 1u : 0u);
     return probe.done();
 }
 
