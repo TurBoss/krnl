@@ -1886,8 +1886,14 @@ bool qslot_alloc(Device& d, QuerySlot& s) {
 
 bool emit_zpass(Device& d, uint32_t off) {
     const uint64_t mc = d.mc + d.qpool + off;
-    const uint32_t ev = (d.isa == Isa::kGfx11 ? 57u : 21u) | (1u << 8); // PIXEL_PIPE_STAT_DUMP on GFX11, ZPASS_DONE on GFX10
-    const uint32_t pm4[4] = {pm4_type3(0x46, 3), ev, static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32)};
+    if (d.isa == Isa::kGfx11) {
+        const uint32_t pm4[8] = {
+            pm4_type3(0x46, 3), 56u | (1u << 8), (2u << 9) | (0xffffu << 11), 0xffffu,
+            pm4_type3(0x46, 3), 57u | (1u << 8), static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32),
+        };
+        return gfx_ring_submit_async(d, d.gfx, pm4, 8, false);
+    }
+    const uint32_t pm4[4] = {pm4_type3(0x46, 3), 21u | (1u << 8), static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32)};
     return gfx_ring_submit_async(d, d.gfx, pm4, 4, false);
 }
 
