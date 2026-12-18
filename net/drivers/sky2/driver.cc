@@ -613,8 +613,12 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     usr::pci_dma_on(ring, bdf);
 
-    // Release SW reset so chip ID/rev registers are readable
+    // Full software reset first to clear any leftover PXE/BIOS DMA/BMU/FIFO state
+    w8(mmio, kRegB0Ctst, kCsRstSet);
+    (void)r8(mmio, kRegB0Ctst);
+    usr::sleep_ms(ring, 2);
     w8(mmio, kRegB0Ctst, kCsRstClr);
+    (void)r8(mmio, kRegB0Ctst);
     d->chip_id  = r8(mmio, kRegB2ChipId);
     d->chip_rev = static_cast<uint8_t>((r8(mmio, kRegB2MacCfg) >> 4) & 0x0Fu);
     d->is_fe    = (d->chip_id == kChipYukonFe || d->chip_id == kChipYukonFeP);
@@ -641,6 +645,20 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOff);
     w8(mmio, kRegB0Ctst, kCsMrstClr);
     usr::sleep_ms(ring, 5);
+
+    // Ensure PCIe Enable No Snoop (DEVCTL bit 11) is clear after SW reset so RX DMA is cache-coherent
+    uint8_t cp = static_cast<uint8_t>(pci_cfg_read32(ring, bdf, 0x34u) & 0xFCu);
+    for (uint32_t step = 0; step < 32u && cp >= 0x40u; ++step) {
+        const uint32_t cap = pci_cfg_read32(ring, bdf, cp);
+        if (cap == 0xFFFFFFFFu) break;
+        if ((cap & 0xFFu) == 0x10u) {
+            pci_cfg_write_masked(ring, bdf, static_cast<uint32_t>(cp + 8u), 1u << 11, 0u);
+            break;
+        }
+        const uint8_t next = static_cast<uint8_t>((cap >> 8) & 0xFCu);
+        if (next == 0u || next == cp) break;
+        cp = next;
+    }
 
     // Disable ASF & mask all interrupts
     w8(mmio, kRegB28Y2AsfCtrl, 0);
