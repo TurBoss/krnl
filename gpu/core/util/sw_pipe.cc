@@ -510,7 +510,9 @@ struct View {
 
 struct Ctx {
     RasterBatch* batch = nullptr;
+    GeomBatch* geom = nullptr;
     bool batch_failed = false;
+    uint32_t geom_off[32]{};
     uint8_t* vram = nullptr;
     uint64_t vram_size = 0;
     const pipe::State* st = nullptr;
@@ -628,7 +630,7 @@ struct Ctx {
         tctx.clear();
         for (TexStage* t : tex) if (t) *t = TexStage{};
         for (StageMem& m : mem) m = StageMem{};
-        batch = nullptr; batch_failed = false;
+        batch = nullptr; geom = nullptr; batch_failed = false;
         vram = nullptr; vram_size = 0; st = nullptr; draw = pipe::Draw{};
         vsp = fsp = gsp = tcp = tep = lastp = nullptr;
         tins.clear(); pmem.clear(); tlink.clear();
@@ -705,6 +707,29 @@ struct Ctx {
     Vtx* new_vtx();
     Vtx* lerp_vtx(const Vtx* a, const Vtx* b, float t);
     void polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov);
+    void emit_geom(PipePrim prim, Vtx* const* v, uint32_t n) {
+        if (batch_failed) return;
+        const uint32_t stride = 4u + 4u * geom->nparams;
+        const uint32_t cur_v = static_cast<uint32_t>(geom->verts.size() / stride);
+        if (cur_v + n > geom->max_verts) { batch_failed = true; return; }
+        if (geom->spans.empty() || geom->spans.back().prim != prim ||
+            geom->spans.back().layer != cur_layer || geom->spans.back().view != cur_view) {
+            if (!geom->spans.push({prim, cur_layer, cur_view, cur_v, 0})) { batch_failed = true; return; }
+        }
+        for (uint32_t k = 0; k < n; ++k) {
+            for (uint32_t c = 0; c < 4; ++c)
+                if (!geom->verts.push(v[k]->clip[c])) { batch_failed = true; return; }
+            const float* a = attr(v[k]);
+            for (uint32_t p = 0; p < geom->nparams; ++p) {
+                const uint32_t off = geom_off[p];
+                for (uint32_t c = 0; c < 4; ++c) {
+                    const float val = off != kNone ? a[off + c] : (c == 3 ? 1.0f : 0.0f);
+                    if (!geom->verts.push(val)) { batch_failed = true; return; }
+                }
+            }
+        }
+        geom->spans.back().count += n;
+    }
     void line(const Vtx* a, const Vtx* b, bool front, float offset, const float* flat);
     void point(const Vtx* v, bool front, float offset, const float* flat = nullptr);
     float poly_offset(const float* x, const float* y, const float* z, float zmax) const;
@@ -1117,6 +1142,13 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
         early = count_early = ds_on;
     }
 
+    if (geom) {
+        if (geom->nparams > 32) return false;
+        for (uint32_t p = 0; p < geom->nparams; ++p) {
+            const uint32_t fi = geom->params[p];
+            geom_off[p] = fi < fins.size() && (fins[fi].kind == kFsVary || fins[fi].kind == kFsFlat) ? fins[fi].off : kNone;
+        }
+    }
     if (batch) {
         if (batch->input >= fins.size()) return false;
         const FsIn& in = fins[batch->input];
@@ -1689,6 +1721,50 @@ void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov
     Vtx* v[3] = {vtx(i0), vtx(i1), vtx(i2)};
     if (!prov) prov = flat_first ? v[0] : v[2];
     if (!select(prov, v, 3) || culled(v, 3)) return;
+    if (geom) {
+        const uint64_t co = v[0]->code | v[1]->code | v[2]->code, ca = v[0]->code & v[1]->code & v[2]->code;
+        if ((co & kCodeKilled) || (ca & ~0x7full)) return;
+        if (co & ~0x7full) {
+            Vtx** in = poly[0].data();
+            uint32_t n = 3;
+            for (uint32_t i = 0; i < 3; ++i) in[i] = v[i];
+            for (uint32_t p = kPlaneUser; p < kPlaneUser + ncd && n >= 3; ++p) {
+                if (!(co >> p & 1)) continue;
+                Vtx** out = in == poly[0].data() ? poly[1].data() : poly[0].data();
+                uint32_t m = 0;
+                for (uint32_t i = 0; i < n; ++i) {
+                    Vtx* a = in[i];
+                    Vtx* b = in[(i + 1) % n];
+                    const float da = dist(a, p), db = dist(b, p);
+                    const bool ia = da >= 0.0f, ib_ = db >= 0.0f;
+                    if (ia) out[m++] = a;
+                    if (ia != ib_) {
+                        Vtx* x = ia ? lerp_vtx(a, b, da / (da - db)) : lerp_vtx(b, a, db / (db - da));
+                        if (!x) return;
+                        out[m++] = x;
+                    }
+                }
+                in = out, n = m;
+            }
+            if (n < 3) return;
+            for (uint32_t i = 1; i + 1 < n; ++i) {
+                Vtx* tv[3] = {in[0], in[i], in[i + 1]};
+                emit_geom(PipePrim::kTriangles, tv, 3);
+            }
+            return;
+        }
+        if (prov != (flat_first ? v[0] : v[2])) {
+            Vtx* r[3] = {v[0], v[1], v[2]};
+            if (prov == v[1]) { r[0] = v[1], r[1] = v[2], r[2] = v[0]; }
+            else if (prov == v[2] && flat_first) { r[0] = v[2], r[1] = v[0], r[2] = v[1]; }
+            else if (prov == v[0] && !flat_first) { r[0] = v[1], r[1] = v[2], r[2] = v[0]; }
+            if (!flat_first && prov == v[1]) { r[0] = v[2], r[1] = v[0], r[2] = v[1]; }
+            emit_geom(PipePrim::kTriangles, r, 3);
+        } else {
+            emit_geom(PipePrim::kTriangles, v, 3);
+        }
+        return;
+    }
     const uint64_t co = v[0]->code | v[1]->code | v[2]->code, ca = v[0]->code & v[1]->code & v[2]->code;
     if ((co & kCodeKilled) || ca) return;
     // bit 0: edge to the next vertex is a boundary edge, bit 1: original vertex
@@ -1735,6 +1811,31 @@ void Ctx::line_prim(int32_t i0, int32_t i1) {
     stat(abi::PipeQueryType::kClipInvocations);
     Vtx* v[2] = {vtx(i0), vtx(i1)};
     const bool drawn = select(v[flat_first ? 0 : 1], v, 2) && !culled(v, 2);
+    if (geom) {
+        if (!drawn) return;
+        Vtx *a = v[0], *b = v[1];
+        const uint64_t co = a->code | b->code;
+        if ((co & kCodeKilled) || ((a->code & b->code) & ~0x7full)) return;
+        if (co & ~0x7full) {
+            float t0 = 0.0f, t1 = 1.0f;
+            for (uint32_t p = kPlaneUser; p < kPlaneUser + ncd; ++p) {
+                if (!(co >> p & 1)) continue;
+                const float da = dist(a, p), db = dist(b, p);
+                if (da < 0.0f && db < 0.0f) return;
+                if (da < 0.0f) t0 = fm::max(t0, da / (da - db));
+                else if (db < 0.0f) t1 = fm::min(t1, da / (da - db));
+            }
+            if (!(t0 < t1)) return;
+            Vtx* na = t0 > 0.0f ? lerp_vtx(a, b, t0) : a;
+            Vtx* nb = t1 < 1.0f ? lerp_vtx(a, b, t1) : b;
+            if (!na || !nb) return;
+            Vtx* lv[2] = {na, nb};
+            emit_geom(PipePrim::kLines, lv, 2);
+            return;
+        }
+        emit_geom(PipePrim::kLines, v, 2);
+        return;
+    }
     Vtx *a = v[0], *b = v[1];
     const uint64_t co = a->code | b->code;
     if ((co & kCodeKilled) || (a->code & b->code)) return;
@@ -1765,6 +1866,11 @@ void Ctx::point_prim(int32_t i0) {
     stat(abi::PipeQueryType::kClipInvocations);
     Vtx* v = vtx(i0);
     if (!select(v, &v, 1) || culled(&v, 1)) return;
+    if (geom) {
+        if (v->code & (kCodeKilled | ~0xffull)) return;
+        emit_geom(PipePrim::kPoints, &v, 1);
+        return;
+    }
     const float x = v->clip[0], y = v->clip[1], w = v->clip[3];
     if (v->code & (kCodeKilled | 0x70 | ~0xffull)) return; // near, far, w and user planes
     if (!(x >= -w && x <= w && y >= -w && y <= w)) return;  // points are clipped by their center
@@ -2437,6 +2543,21 @@ bool draw_pass(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const p
     return c->setup(vram, vram_size, st, draw);
 }
 } // namespace
+
+bool prepare_geometry(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, GeomBatch& batch) {
+    if (!draw.count || !draw.instances) return true;
+    Ctx* c = sw_ctx();
+    if (!c) return false;
+    c->geom = &batch;
+    c->prims = &batch.stats;
+    batch.verts.clear();
+    batch.spans.clear();
+    batch.stats = {};
+    pipe::State s = st;
+    s.vs = s.fs = s.gs = s.tcs = s.tes = nullptr; // compile from IR modules
+    const bool ok = c->setup(vram, vram_size, s, draw) && !c->batch_failed && !batch.verts.failed() && !batch.spans.failed();
+    return ok;
+}
 
 bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatch& batch) {
     // A declined batch can be run by the interpreter. Exclude side effects,

@@ -193,8 +193,14 @@ struct PixelIo final : FragmentIo {
                 for (uint32_t c = 1; c < 4; ++c) enc.imm(dst + c, 0);
                 continue;
             case S::Sem::kLayer:
+                enc.v1(isa::Mov, dst, 8);
+                enc.v2_imm(isa::And, dst, 0xffffu, dst);
+                for (uint32_t c = 1; c < 4; ++c) enc.imm(dst + c, 0);
+                continue;
             case S::Sem::kViewport:
-                for (uint32_t c = 0; c < 4; ++c) enc.imm(dst + c, 0);
+                enc.v1(isa::Mov, dst, 8);
+                enc.v2_imm(isa::UShr, dst, 16, dst);
+                for (uint32_t c = 1; c < 4; ++c) enc.imm(dst + c, 0);
                 continue;
             case S::Sem::kGeneric: case S::Sem::kColor: case S::Sem::kTexCoord: case S::Sem::kFog: break;
             default: return (why = "pixel input semantic"), false;

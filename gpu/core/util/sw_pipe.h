@@ -42,6 +42,25 @@ struct RasterBatch {
 };
 bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatch& batch);
 
+// Shared geometry/tessellation frontend for hardware drivers: runs VS -> (TCS -> tess -> TES) -> (GS)
+// and outputs clip-space primitives grouped by (prim, layer, view) for hardware rasterization & FS.
+struct GeomBatch {
+    struct Span {
+        abi::PipePrim prim;
+        uint32_t layer;
+        uint32_t view;
+        uint32_t first;
+        uint32_t count;
+    };
+    uint32_t nparams = 0;
+    const uint8_t* params = nullptr; // FS input indices to pack after clip-space position
+    uint32_t max_verts = 1u << 20;
+    Vec<float> verts;                // (4 + 4 * nparams) floats per vertex
+    Vec<Span> spans;
+    pipe::PrimCount stats{};
+};
+bool prepare_geometry(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw, GeomBatch& batch);
+
 // samples: when set, the samples that pass the depth/stencil tests and are not discarded are added to it
 bool sw_pipe_draw(uint8_t* vram, uint64_t vram_size, const pipe::State& st, const pipe::Draw& draw,
                   uint64_t* samples = nullptr, pipe::PrimCount* prims = nullptr);
