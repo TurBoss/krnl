@@ -169,8 +169,8 @@ constexpr uint32_t kScStatRstClr       = 1u << 1;
 constexpr uint32_t kScStatOpOff        = 1u << 2;
 constexpr uint32_t kScStatOpOn         = 1u << 3;
 constexpr uint32_t kScStatClrIrq       = 1u << 4;
-constexpr uint8_t  kTimStop            = 1u << 0;
-constexpr uint8_t  kTimStart           = 1u << 1;
+constexpr uint8_t  kTimStop            = 1u << 1;
+constexpr uint8_t  kTimStart           = 1u << 2;
 
 constexpr uint8_t  kGmcRstSet          = 1u << 0;
 constexpr uint8_t  kGmcRstClr          = 1u << 1;
@@ -504,6 +504,9 @@ void sky2_stop(NicDev* self, abi::IoRing& ring) {
     gm_w16(d->mmio, kGmGpCtrl, 0);
     w32(d->mmio, pref_addr(kQueueR1, kPrefCtrl), kPrefOpOff | kPrefRstSet);
     w32(d->mmio, pref_addr(kQueueXa1, kPrefCtrl), kPrefOpOff | kPrefRstSet);
+    w8(d->mmio, kRegStatLevTimerCtl, kTimStop);
+    w8(d->mmio, kRegStatTxTimerCtl, kTimStop);
+    w8(d->mmio, kRegStatIsrTimerCtl, kTimStop);
     w32(d->mmio, kRegStatCtrl, kScStatOpOff | kScStatRstSet);
     w16(d->mmio, kRegB0Ctst, kCsRstSet);
 }
@@ -705,7 +708,7 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w32(mmio, kRegStatIsrTimerIni, 50u);
     w8(mmio, kRegStatLevTimerCtl, kTimStart);
     w8(mmio, kRegStatTxTimerCtl, kTimStart);
-    w8(mmio, kRegStatIsrTimerCtl, kTimStop);
+    w8(mmio, kRegStatIsrTimerCtl, kTimStart);
     w32(mmio, kRegStatCtrl, kScStatOpOn | kScStatClrIrq);
 
     // Configure on-chip RAM buffers if present (ramless chips like EC_U/FE_P/OPT report B2_E_0 == 0)
