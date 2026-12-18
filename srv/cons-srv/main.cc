@@ -908,7 +908,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     ptys.init(ring);
 
     // From here the kernel hands its log lines to us instead of writing the UART itself.
-    const int32_t kcons_fd = usr::p9_open(ring, "/dev/kcons", abi::kOpenRead);
+    // When COM1 is absent we mirror /dev/cons to /dev/klog (VGA text), so leave /dev/kcons unopened to avoid a loop.
+    const int32_t kcons_fd = g_com1_absent ? -1 : usr::p9_open(ring, "/dev/kcons", abi::kOpenRead);
     auto drain_klog = [&]() {
         if (kcons_fd < 0) return;
         char kbuf[512];
