@@ -297,10 +297,6 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
         last_3d_err_ = 1u;
         return false;
     }
-    if (!twod_wait_idle()) {
-        last_3d_err_ = 2u;
-        return false;
-    }
 
     // 1. Update scene cookie when render target dimensions change.
     if (scene_w_ != cfg.width || scene_h_ != cfg.height) {
@@ -424,7 +420,12 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
         ++threed_ooms_;
     }
 
-    // 8. Fire 3D raster pass and wait for END_RENDER + DPM_3D_MEM_FREE.
+    // 8. Wait for any in-flight 2D present blit reading target_buf_ before 3D overwrites it,
+    //    then fire 3D raster pass and wait for END_RENDER + DPM_3D_MEM_FREE.
+    if (!twod_wait_idle()) {
+        last_3d_err_ = 2u;
+        return false;
+    }
     fire_raster(scene_env_, 0u, streams.raster, kRasterStreamDwords,
                 scene_cookie_, kSceneBaseVa, streams.oom, kOomStreamDwords,
                 fire_flags, rca);

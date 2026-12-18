@@ -363,8 +363,10 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
     uint32_t frag_use[3]{};
     frag_use[0] = encode_doutu(use, d.frag_usse_off, d.frag_usse_size, kUseDmPixel,
                                kDoutuIterDep | kDoutuTexDep);
-    frag_use[1] = 0u;
-    frag_use[2] = 0x00000020u;
+    // EURASIA_PDS_DOUTU1_TEMPS [31:27] allocates per-pixel temporary registers (sgx_context.c:7273).
+    // Without this, pixels in a SIMD task alias r0 and clobber each other during blend/colormask!
+    frag_use[1] = (d.frag_ntemps & 0x1Fu) << 27;
+    frag_use[2] = 0x00000020u | ((d.frag_ntemps >> 5) & 0x1Fu);
 
     uint32_t pri_data[kPdsMaxData]{};
     uint32_t pri_code[kPdsMaxCode]{};

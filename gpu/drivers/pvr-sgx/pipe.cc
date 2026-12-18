@@ -220,11 +220,13 @@ void Pipe::attach(fb::FbDev& fb) {
 }
 
 void Pipe::reset_pass_buffers() {
-    ndraws_      = 0u;
-    vtx_cursor_  = kVtxDataOff;
-    idx_cursor_  = kVtxIdxOff;
-    usse_cursor_ = kUsseFragPoolOff;
-    tex_cursor_  = 4096u;
+    ndraws_         = 0u;
+    vtx_cursor_     = kVtxDataOff;
+    idx_cursor_     = kVtxIdxOff;
+    usse_cursor_    = kUsseFragPoolOff;
+    tex_cursor_     = 4096u;
+    last_frag_off_  = 0u;
+    last_frag_size_ = 0u;
 }
 
 bool Pipe::copy_target_to_host() {
@@ -412,14 +414,14 @@ bool Pipe::append_clipped_geom(const P::State& st, const P::Draw& draw,
     const uint32_t vtx_floats = record_floats(8u + 3u * (ntex ? ntex : 1u));
     const uint32_t vtx_bytes_each = vtx_floats * 4u;
 
-    // Fast path: color-only draws (e.g. glgears!) use krnl's shared prepare_triangles().
+    // Fast path: color-only draws (e.g. glgears!) use krnl's shared prepare_triangles()
+    // with a persistent RasterBatch to avoid per-draw kMap/kUnmap syscalls.
     if (ntex == 0u && cf.uses_color && gpu::sw::can_prepare_triangles(st, draw)) {
         out_cpu_flat = true;
-        gpu::sw::RasterBatch batch{};
-        batch.input = cf.color_input;
-        batch.limit = 16384u;
-        if (!gpu::sw::prepare_triangles(st, draw, batch)) return false;
-        const uint32_t nverts = static_cast<uint32_t>(batch.vertices.size());
+        tri_batch_.input = cf.color_input;
+        tri_batch_.limit = 32768u;
+        if (!gpu::sw::prepare_triangles(st, draw, tri_batch_)) return false;
+        const uint32_t nverts = static_cast<uint32_t>(tri_batch_.vertices.size());
         if (nverts == 0u) {
             out_idx_count = 0u;
             return true;
@@ -433,7 +435,7 @@ bool Pipe::append_clipped_geom(const P::State& st, const P::Draw& draw,
         auto* vdst = reinterpret_cast<float*>(dev_->vtx_buf() + vtx_off);
         auto* idst = reinterpret_cast<uint16_t*>(dev_->vtx_buf() + idx_off);
         for (uint32_t i = 0; i < nverts; ++i) {
-            const auto& v = batch.vertices[i];
+            const auto& v = tri_batch_.vertices[i];
             float* o = vdst + i * vtx_floats;
             o[0] = v.x;
             o[1] = v.y;
@@ -468,11 +470,11 @@ bool Pipe::append_clipped_geom(const P::State& st, const P::Draw& draw,
         params[nparams++] = static_cast<uint8_t>(cf.tex_input[t]);
     }
 
-    gpu::sw::GeomBatch gb{};
-    gb.nparams   = nparams;
-    gb.params    = params;
-    gb.max_verts = 32768u;
-    if (!gpu::sw::prepare_geometry(nullptr, UINT64_MAX, st, draw, gb)) return false;
+    geom_batch_.nparams   = nparams;
+    geom_batch_.params    = params;
+    geom_batch_.max_verts = 32768u;
+    if (!gpu::sw::prepare_geometry(nullptr, UINT64_MAX, st, draw, geom_batch_)) return false;
+    auto& gb = geom_batch_;
 
     const uint32_t stride_f = 4u + 4u * nparams;
     const auto& vp = st.vp;
@@ -751,10 +753,23 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
         return Result::kSubmitted;
     }
 
-    // 7. Upload compiled fragment shader to USSE pool.
+    // 7. Upload compiled fragment shader to USSE pool (deduplicate identical consecutive shaders).
     uint32_t frag_size = 0u;
-    const uint32_t frag_off = frame_upload_frag(dev_->usse_buf(), usse_cursor_, cf.code, cf.ninsns, frag_size);
-    if (!frag_off) return Result::kDeclined;
+    uint32_t frag_off = 0u;
+    bool same_frag = (last_frag_off_ != 0u && cf.ninsns == last_frag_.ninsns && cf.ntemps == last_frag_.ntemps);
+    for (uint32_t i = 0; same_frag && i < cf.ninsns; ++i) {
+        if (cf.code[i] != last_frag_.code[i]) same_frag = false;
+    }
+    if (same_frag) {
+        frag_off  = last_frag_off_;
+        frag_size = last_frag_size_;
+    } else {
+        frag_off = frame_upload_frag(dev_->usse_buf(), usse_cursor_, cf.code, cf.ninsns, frag_size);
+        if (!frag_off) return Result::kDeclined;
+        last_frag_      = cf;
+        last_frag_off_  = frag_off;
+        last_frag_size_ = frag_size;
+    }
 
     // 8. Encode ISP depth/colormask state & MTE rasterizer state.
     DsaState dsa{};

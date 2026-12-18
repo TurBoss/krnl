@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "core/util/sw_pipe.h"
 #include "drivers/fb_drv.h"
 #include "drivers/pvr-sgx/sgx.h"
 #include <stdint.h>
@@ -78,6 +79,15 @@ private:
 
     // Per-draw constant buffer copies (up to kMaxFrameDraws * 32 dwords)
     uint32_t            sa_pool_[kMaxFrameDraws][32]{};
+
+    // Persistent triangle/geometry batch buffers (avoid per-draw map/unmap churn)
+    gpu::sw::RasterBatch tri_batch_{};
+    gpu::sw::GeomBatch   geom_batch_{};
+
+    // Last uploaded fragment shader in the active pass (avoids redundant USSE copies)
+    CompiledFrag        last_frag_{};
+    uint32_t            last_frag_off_ = 0u;
+    uint32_t            last_frag_size_ = 0u;
 
     uint32_t            hw_draws_ = 0u;
     uint32_t            hw_clears_ = 0u;

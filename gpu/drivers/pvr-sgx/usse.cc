@@ -459,7 +459,7 @@ bool build_frag_color(const BlendDesc& blend, uint32_t blend_const, bool dst_rgb
     (void)dst_rgba;
     out = {};
     out.uses_color = true;
-    out.ntemps = 4u;
+    out.ntemps = (blend.enable || blend.mask != 0xFu) ? 4u : 0u;
     if (!emit_packed_epilogue(out, kUssePa, 0u, blend, blend_const, 0u)) return false;
     return usse_program_has_end(out.code, out.ninsns);
 }
@@ -468,7 +468,7 @@ bool build_frag_tex_replace(const BlendDesc& blend, uint32_t blend_const, bool d
     (void)dst_rgba;
     out = {};
     out.ntex = 1u;
-    out.ntemps = 4u;
+    out.ntemps = (blend.enable || blend.mask != 0xFu) ? 4u : 0u;
     if (!emit_packed_epilogue(out, kUssePa, 1u, blend, blend_const, 0u)) return false;
     return usse_program_has_end(out.code, out.ninsns);
 }
@@ -478,8 +478,8 @@ bool build_frag_tex_modulate(const BlendDesc& blend, uint32_t blend_const, bool 
     out = {};
     out.uses_color = true;
     out.ntex = 1u;
-    out.ntemps = 4u;
     const bool needs_blend = blend.enable || (blend.mask != 0xFu);
+    out.ntemps = needs_blend ? 4u : 0u;
     if (!needs_blend) {
         if (!emit_packed_modulate(out, kUsseOut, 0u, kUssePa, 0u, kUssePa, 1u, true)) return false;
         return usse_program_has_end(out.code, out.ninsns);
