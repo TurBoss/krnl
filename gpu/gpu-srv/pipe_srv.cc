@@ -1058,6 +1058,9 @@ bool bo_write(fb::FbDev* dev, const BoView& v, uint64_t off, const uint8_t* src,
     if (v.in_vram) {
         gpu_wait_idle(dev); // the GPU only reaches VRAM BOs
         copy_bytes(v.cpu + off, src, n);
+        if (dev->pipe_discard_host) {
+            dev->pipe_discard_host(dev, reinterpret_cast<uintptr_t>(v.cpu + off), n);
+        }
     } else {
         fb::simd::memcpy_fast(const_cast<uint8_t*>(v.cpu + off), src, n);
         if (dev->pipe_discard_host) {

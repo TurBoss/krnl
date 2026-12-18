@@ -1059,6 +1059,15 @@ bool Pipe::append_clipped_geom(const P::State& st, const P::Draw& draw,
     };
 
     auto emit_line = [&](ClipVert a, ClipVert b) -> bool {
+        // Under GL_FLAT, preserve the provoking vertex's color BEFORE frustum clipping
+        // so clipped line endpoints never get linearly interpolated colors.
+        if ((st.rs.flags & abi::kPipeRsFlatShade) != 0u && col_param >= 0) {
+            const ClipVert& pv = ((st.rs.flags & abi::kPipeRsFlatFirst) != 0u) ? a : b;
+            for (uint32_t k = 0; k < 4u; ++k) {
+                a.attr[col_param][k] = pv.attr[col_param][k];
+                b.attr[col_param][k] = pv.attr[col_param][k];
+            }
+        }
         for (uint32_t pl = 0; pl < 6u; ++pl) {
             const float da = clip_dist(a, pl);
             const float db = clip_dist(b, pl);
@@ -1210,10 +1219,11 @@ Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
     if (st.scissor_en) {
         const auto& sc = st.scissor;
         if (sc.x != 0u || sc.y != 0u || sc.w != c.width || sc.h != c.height) {
-            // Color/stencil clear requires exact tile alignment (RENDBOX is 16x16 tile-granular);
-            // depth-only clear inside a window scissor (e.g. 800x600 in 1600x768) is safe
-            // to align outward to the enclosing 16x16 tiles.
-            if (clear_col || clear_stn) return Result::kDeclined;
+            // RENDBOX is 16x16 tile-granular: only accept scissored clears whose edges are
+            // 16-pixel aligned (non-aligned scissored clears decline cleanly to SwPipe).
+            if (clear_col || clear_stn || ((sc.x | sc.y | sc.w | sc.h) & 15u) != 0u) {
+                return Result::kDeclined;
+            }
             clear_sc_en = true;
             clear_sc = sc;
         }
@@ -1330,7 +1340,8 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
     if (st.ds.bounds || st.stencil.valid()) return dec(5u);
     if (st.rs.clip_mask != 0u || (st.rs.flags & (abi::kPipeRsDepthClamp | abi::kPipeRsDiscard |
                                                  abi::kPipeRsPolyStipple | abi::kPipeRsLineStipple |
-                                                 abi::kPipeRsProgPointSize)) != 0u) {
+                                                 abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth |
+                                                 abi::kPipeRsTwoSide | abi::kPipeRsProgPointSize)) != 0u) {
         return dec(6u, st.rs.flags);
     }
 
@@ -1391,6 +1402,14 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
         uint32_t fail_reason = 0u;
         if (!compile_fragment_ir(*st.fs_ir, blend, blend_const, dst_rgba, cf, &fail_reason)) {
             return dec(11u, fail_reason);
+        }
+        if (cf.has_kill && s_en && (st.ds.front.writemask != 0u || st.ds.back.writemask != 0u)) {
+            // MOVC-based discard preserves color o0 but ISP still updates stencil; decline stencil-writing kills.
+            return dec(11u, 0x00FF0002u);
+        }
+        if (cf.uses_color && cf.color_input < st.fs_ir->inputs.size() &&
+            st.fs_ir->inputs[cf.color_input].sem == S::Sem::kPointCoord && draw.prim != abi::PipePrim::kPoints) {
+            return dec(11u, 0x00FF0003u);
         }
     }
 

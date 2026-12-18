@@ -730,6 +730,24 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
         }
     }
 
+    // Reject unsupported system-value fragment inputs (kFragCoord, kFrontFace, kPrimitiveId, etc.).
+    auto supported_input_sem = [](S::Sem sem) -> bool {
+        return sem == S::Sem::kGeneric || sem == S::Sem::kColor ||
+               sem == S::Sem::kTexCoord || sem == S::Sem::kFog ||
+               sem == S::Sem::kPointCoord;
+    };
+    for (uint32_t t = 0; t < ntex; ++t) {
+        if (tex_in[t] >= ir.inputs.size() || !supported_input_sem(ir.inputs[tex_in[t]].sem)) {
+            return fail(15u, 0x100u | tex_in[t]);
+        }
+    }
+    if (color_in >= 0) {
+        const uint32_t ci = static_cast<uint32_t>(color_in);
+        if (ci >= ir.inputs.size() || !supported_input_sem(ir.inputs[ci].sem)) {
+            return fail(15u, 0x200u | ci);
+        }
+    }
+
     out.uses_color  = (color_in >= 0);
     out.has_kill    = has_kill;
     out.color_input = (color_in >= 0) ? static_cast<uint32_t>(color_in) : 0u;

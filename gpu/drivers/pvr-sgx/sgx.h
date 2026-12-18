@@ -104,6 +104,7 @@ private:
     void clean_buf(const DmaBuf& buf, size_t off, size_t bytes) const;
     void free_dma_buf(DmaBuf& buf);
     bool oom_cycle(const FrameStreams& streams, uint32_t& fire_flags);
+    void recover_3d();
     bool threed_self_test();
 
     bool twod_push(const uint32_t* words, uint32_t count);

@@ -426,16 +426,19 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
         if (wr < 0) {
             check_and_clear_faults();
             last_3d_err_ = 10u;
+            recover_3d();
             return false;
         }
         if (++ooms > kMaxOomRecoveries) {
             check_and_clear_faults();
             last_3d_err_ = 11u;
+            recover_3d();
             return false;
         }
         if (!oom_cycle(streams, fire_flags)) {
             check_and_clear_faults();
             last_3d_err_ = 12u;
+            recover_3d();
             return false;
         }
         ++threed_ooms_;
@@ -454,6 +457,7 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
     if (!wait_event(env_, kEvEndRender, kFireTimeoutUs)) {
         check_and_clear_faults();
         last_3d_err_ = 13u;
+        recover_3d();
         return false;
     }
     (void)wait_event(env_, kEvDpm3dMemFree, kFireTimeoutUs);
@@ -467,6 +471,18 @@ bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint3
     check_and_clear_faults();
     ++threed_frames_;
     return true;
+}
+
+void Device::recover_3d() {
+    if (!ready_) return;
+    cold_init(env_);
+    mmu_point(env_, mmu_.pd_phys());
+    mmu_enable_requestors(env_);
+    env_.wrb(kRegBifTwodReqBase, kTwodBaseVa);
+    dpm_loaded_ = false;
+    scene_w_ = 0u;
+    scene_h_ = 0u;
+    twod_pending_ = false;
 }
 
 bool Device::threed_self_test() {
