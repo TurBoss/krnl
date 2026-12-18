@@ -140,7 +140,9 @@ size_t probe_pci_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out) {
             if (r != abi::kErrPerm) Line().s("[i2c] ").hex(bus, 2).s(":").hex(slot, 2).s(".").hex(func, 1).s(" cannot be used").log();
             continue;
         }
-        added += i801_lookup(fn.info.vendor, fn.info.device) ? i801_probe(fn, out) : piix4_probe(fn, out);
+        added += i801_lookup(fn.info.vendor, fn.info.device) ? i801_probe(fn, out)
+               : ali15x3_lookup(fn.info.vendor, fn.info.device) ? ali15x3_probe(fn, out)
+               : piix4_probe(fn, out);
     }
     return added;
 }

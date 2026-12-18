@@ -10,6 +10,12 @@
 namespace i2c {
 
 inline constexpr uint16_t kPciVendorIntel = 0x8086;
+inline constexpr uint16_t kPciVendorAli   = 0x10B9;
+inline constexpr uint16_t kPciDeviceAliM7101 = 0x7101;
+
+inline bool ali15x3_lookup(uint16_t vendor, uint16_t device) {
+    return vendor == kPciVendorAli && device == kPciDeviceAliM7101;
+}
 
 inline const i801::Id* i801_lookup(uint16_t vendor, uint16_t device) {
     if (vendor != kPciVendorIntel) return nullptr;
@@ -27,7 +33,7 @@ inline const piix4::Id* piix4_lookup(uint16_t vendor, uint16_t device) {
 }
 
 inline bool smbus_supported(uint16_t vendor, uint16_t device) {
-    return i801_lookup(vendor, device) || piix4_lookup(vendor, device);
+    return i801_lookup(vendor, device) || piix4_lookup(vendor, device) || ali15x3_lookup(vendor, device);
 }
 
 } // namespace i2c

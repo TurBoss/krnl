@@ -1234,6 +1234,7 @@ I2C_SRV_OBJS := \
 	$(USER_DIR)/i2c_smbus_host.o \
 	$(USER_DIR)/i2c_i801.o \
 	$(USER_DIR)/i2c_piix4.o \
+	$(USER_DIR)/i2c_ali15x3.o \
 	$(USER_DIR)/i2c_probe.o \
 	$(USER_DIR)/i2c_ec_smbus.o \
 	$(USER_DIR)/i2c_acpi_ec.o \
