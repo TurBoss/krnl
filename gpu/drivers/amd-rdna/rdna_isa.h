@@ -181,7 +181,7 @@ struct Encoder {
         word(0xbf0d8500u | count); // S_BITCMP1_B32 count, 5
         word(0x980000c1u | dst << 16 | tmp << 8); // S_CSELECT_B32 dst, -1, tmp
     }
-    void ngg_begin(bool sbuf = false) {
+    void ngg_begin(bool sbuf = false, bool samp = false) {
         word(0x9306ff03u); word(0x00040018u); // S_BFE_U32 s6, s3, wave ID
         word(0x84068506u); // S_LSHL_B32 s6, s6, 5
         word(0x9307ff03u); word(0x00080008u); // S_BFE_U32 s7, s3, primitive count
@@ -200,6 +200,7 @@ struct Encoder {
             word(0xbe80010cu | (kRingDesc + i) << 16 | i); // S_MOV_B64 s[100+i:], s[12+i:]
         }
         if (sbuf) word(0xbe800110u | 8u << 16); // S_MOV_B64 s[8:9], s[16:17] (VS SSBO table)
+        if (samp) word(0xbe800112u | 10u << 16); // S_MOV_B64 s[10:11], s[18:19] (VS image table)
         v1(Mov, 0, v(5));
     }
     // The attribute ring stores complete before the position export, as

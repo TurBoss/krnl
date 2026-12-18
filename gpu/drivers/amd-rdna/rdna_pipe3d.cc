@@ -10,6 +10,7 @@
 #include "core/util/sw_pipe.h"
 #include "core/util/sw_fmt.h"
 #include "core/shader/fmath.h"
+#include "core/shader/linear_image.h"
 
 namespace fb::rdna {
 namespace {
@@ -21,6 +22,7 @@ constexpr uint32_t kMaxVariants = 32;
 
 struct PsVariant {
     PixelKey key;
+    S::LinearImages imgs;
     PixelShader ps;
     uint64_t mc = 0;
     uint32_t gen = 0;
@@ -28,6 +30,7 @@ struct PsVariant {
 
 struct VsVariant {
     gpu::Vec<uint32_t> key;
+    S::LinearImages imgs;
     VertexShader vs;
     uint64_t mc = 0;
     uint32_t gen = 0;
@@ -54,9 +57,9 @@ void evict(gpu::Vec<T*>& list) {
     list.pop();
 }
 
-const PsVariant* pixel_variant(Device& d, Program& p, const PixelKey& key, const char*& why) {
+const PsVariant* pixel_variant(Device& d, Program& p, const PixelKey& key, const S::LinearImages& imgs, const char*& why) {
     for (auto* v : p.ps)
-        if (v->key == key) return v->ps.fs.code.empty() ? (why = v->ps.fs.why, nullptr) : v;
+        if (v->key == key && v->imgs == imgs) return v->ps.fs.code.empty() ? (why = v->ps.fs.why, nullptr) : v;
     evict(p.ps);
     auto* v = gpu::make<PsVariant>();
     if (!v || !p.ps.push(v)) {
@@ -65,7 +68,19 @@ const PsVariant* pixel_variant(Device& d, Program& p, const PixelKey& key, const
         return nullptr;
     }
     v->key = key;
-    if (!compile_pixel(d.isa, *p.ir, key, v->ps) || v->ps.fs.code.empty()) {
+    v->imgs = imgs;
+    S::Module lowered;
+    const S::Module* ir = p.ir;
+    if (!p.ir->images.empty()) {
+        if (!imgs.lower(*p.ir, lowered)) {
+            why = "pixel image lowering";
+            v->ps.fs.code.clear();
+            v->ps.fs.why = why;
+            return nullptr;
+        }
+        ir = &lowered;
+    }
+    if (!compile_pixel(d.isa, *ir, key, v->ps) || v->ps.fs.code.empty()) {
         why = v->ps.fs.why ? v->ps.fs.why : "pixel shader";
         v->ps.fs.code.clear();
         v->ps.fs.why = why;
@@ -94,7 +109,8 @@ bool vertex_key(const P::State& st, const PixelShader& ps, gpu::Vec<uint32_t>& k
     return ok;
 }
 
-const VsVariant* vertex_variant(Device& d, Program& p, const P::State& st, const PixelShader& ps, const char*& why) {
+const VsVariant* vertex_variant(Device& d, Program& p, const P::State& st, const PixelShader& ps,
+                                const S::LinearImages& imgs, const char*& why) {
     gpu::Vec<uint32_t> key;
     if (!vertex_key(st, ps, key)) {
         why = "out of memory";
@@ -107,7 +123,7 @@ const VsVariant* vertex_variant(Device& d, Program& p, const P::State& st, const
         return true;
     };
     for (auto* v : p.vs)
-        if (same(v->key)) return v->vs.code.empty() ? (why = v->vs.why, nullptr) : v;
+        if (same(v->key) && v->imgs == imgs) return v->vs.code.empty() ? (why = v->vs.why, nullptr) : v;
     evict(p.vs);
     auto* v = gpu::make<VsVariant>();
     if (!v || !p.vs.push(v)) {
@@ -116,7 +132,22 @@ const VsVariant* vertex_variant(Device& d, Program& p, const P::State& st, const
         return nullptr;
     }
     v->key = static_cast<gpu::Vec<uint32_t>&&>(key);
-    if (!compile_vertex(d.isa, st, ps.params.data(), static_cast<uint32_t>(ps.params.size()), v->vs) || v->vs.code.empty()) {
+    v->imgs = imgs;
+    S::Module lowered;
+    P::State st_low;
+    const P::State* stp = &st;
+    if (!st.vs_ir->images.empty()) {
+        if (!imgs.lower(*st.vs_ir, lowered)) {
+            why = "vertex image lowering";
+            v->vs.code.clear();
+            v->vs.why = why;
+            return nullptr;
+        }
+        st_low = st;
+        st_low.vs_ir = &lowered;
+        stp = &st_low;
+    }
+    if (!compile_vertex(d.isa, *stp, ps.params.data(), static_cast<uint32_t>(ps.params.size()), v->vs) || v->vs.code.empty()) {
         why = v->vs.why ? v->vs.why : "vertex shader";
         v->vs.code.clear();
         v->vs.why = why;
@@ -198,8 +229,10 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     if (st.views != 1) return "viewports";
     const uint32_t rs = st.rs.flags;
     if (rs & abi::kPipeRsDiscard) {
-        pl.noop = true;
-        return nullptr;
+        if (!st.gfx_stores) {
+            pl.noop = true;
+            return nullptr;
+        }
     }
     const bool is_pt = draw.prim == abi::PipePrim::kPoints;
     const bool is_line = draw.prim == abi::PipePrim::kLines || draw.prim == abi::PipePrim::kLineStrip ||
@@ -267,24 +300,28 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
         if (z.width != pl.width || z.height != pl.height) return "depth size";
     }
     if (!pl.ntargets && !pl.depth) return "no targets";
+    if (!pl.ntargets && !pl.depth && (rs & abi::kPipeRsDiscard)) pl.width = pl.height = 1;
     if (pl.width > 16384 || pl.height > 16384 || !pl.width || !pl.height) return "target size";
     // Viewport within the signed rasterizer range.
     const auto& vp = st.vp;
     auto fits = [](float v) { return v >= -32768.0f && v < 32768.0f; };
     if (!(vp.w > 0) || vp.h == 0 || !fits(vp.x) || !fits(vp.y) || !fits(vp.x + vp.w) || !fits(vp.y + vp.h) ||
         !(vp.znear >= 0 && vp.znear <= 1 && vp.zfar >= 0 && vp.zfar <= 1)) return "viewport";
-    // Textures of the pixel shader.
-    for (const auto& smp : st.fs_ir->samplers) {
-        if (smp.unit >= P::kMaxUnits) return "texture unit";
-        const auto& b = st.tex[1][smp.unit];
-        if (!b.bound()) continue;
-        uint64_t off, bytes;
-        uint32_t samp[4];
-        const char* why = nullptr;
-        if (!image_view(b.tex, off, bytes, why) || !sampler_descriptor(d.isa, b, samp, why)) return why;
-        if (!in_vram(d, b.tex.mem)) return "texture memory";
-        const uint32_t last = b.tex.max_level < b.tex.levels - 1 ? b.tex.max_level : b.tex.levels - 1;
-        if (last > b.tex.base_level && b.samp.mip != abi::PipeMipFilter::kNone) return "mipmapped texture";
+    // Textures of both vertex and pixel shaders.
+    for (uint32_t stg = 0; stg < 2; ++stg) {
+        const auto& smps = stg ? st.fs_ir->samplers : st.vs_ir->samplers;
+        for (const auto& smp : smps) {
+            if (smp.unit >= P::kMaxUnits) return "texture unit";
+            const auto& b = st.tex[stg][smp.unit];
+            if (!b.bound()) continue;
+            uint64_t off, bytes;
+            uint32_t samp[4];
+            const char* why = nullptr;
+            if (!image_view(b.tex, off, bytes, why) || !sampler_descriptor(d.isa, b, samp, why)) return why;
+            if (!in_vram(d, b.tex.mem)) return "texture memory";
+            const uint32_t last = b.tex.max_level < b.tex.levels - 1 ? b.tex.max_level : b.tex.levels - 1;
+            if (last > b.tex.base_level && b.samp.mip != abi::PipeMipFilter::kNone) return "mipmapped texture";
+        }
     }
     // Vertex buffers in VRAM, formats, strides and alignment the typed V# takes.
     for (uint32_t a = 0; a < st.nattrib; ++a) {
@@ -303,18 +340,25 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
             first > st.ib.mem.size || uint64_t{draw.count} * n > st.ib.mem.size - first)
             return "index buffer memory";
     }
+    S::LinearImages stage_imgs[2]{};
     for (uint32_t s = 0; s < 2; ++s) {
-        const auto& cbufs = s ? st.fs_ir->cbufs : st.vs_ir->cbufs;
-        for (const auto& u : cbufs) {
+        const auto& ir = *(s ? st.fs_ir : st.vs_ir);
+        for (const auto& u : ir.cbufs) {
             if (u.binding >= P::kMaxCbufs) return "constant buffer";
             const auto& c = st.cb[s][u.binding];
             if (!c.cpu && c.bytes && !in_vram(d, c.mem)) return "constant buffer memory";
         }
-        const auto& sbs = s ? st.fs_ir->sbufs : st.vs_ir->sbufs;
-        for (const auto& sb : sbs) {
-            if (sb.binding >= P::kMaxStorageBufs) return "storage buffer";
-            const auto& b = st.sbuf[sb.binding];
+        for (const auto& sb : ir.sbufs) {
+            if (sb.binding >= P::kMaxGfxStorageBufs) return "storage buffer";
+            const auto& b = st.gfx_sbuf[s][sb.binding];
             if (b.size && !in_vram(d, b)) return "storage buffer memory";
+        }
+        if (!ir.images.empty()) {
+            if (!stage_imgs[s].plan(ir, st.gfx_img[s])) return "storage image";
+            for (const auto& im : ir.images) {
+                const auto& m = st.gfx_img[s][im.unit].tex.mem;
+                if (m.size && !in_vram(d, m)) return "storage image memory";
+            }
         }
     }
     PixelKey key;
@@ -324,9 +368,9 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     key.samples = pl.samples;
     key.targets = static_cast<uint8_t>(pl.ntargets ? pl.ntargets : 1);
     const char* why = nullptr;
-    pl.ps = pixel_variant(d, *prog(st.fs), key, why);
+    pl.ps = pixel_variant(d, *prog(st.fs), key, stage_imgs[1], why);
     if (!pl.ps) return why;
-    pl.vs = vertex_variant(d, *prog(st.vs), st, pl.ps->ps, why);
+    pl.vs = vertex_variant(d, *prog(st.vs), st, pl.ps->ps, stage_imgs[0], why);
     return pl.vs ? nullptr : why;
 }
 
@@ -363,16 +407,24 @@ bool constants(Frame& f, const P::State& st, uint32_t stage, const S::Module& ir
     return true;
 }
 
-bool storage_bufs(Frame& f, const P::State& st, const S::Module& ir, uint64_t& table) {
+bool storage_bufs(Frame& f, const P::State& st, uint32_t stage, const S::Module& ir,
+                  const S::LinearImages& imgs, uint64_t& table) {
     table = 0;
-    if (ir.sbufs.empty()) return true;
-    auto* t = f.alloc(16 * P::kMaxStorageBufs, table);
+    if (ir.sbufs.empty() && ir.images.empty()) return true;
+    constexpr uint32_t kSlots = 32;
+    auto* t = f.alloc(16 * kSlots, table);
     if (!t) return false;
-    __builtin_memset(t, 0, 16 * P::kMaxStorageBufs);
+    __builtin_memset(t, 0, 16 * kSlots);
     for (const auto& sb : ir.sbufs) {
-        const auto& b = st.sbuf[sb.binding];
+        const auto& b = st.gfx_sbuf[stage][sb.binding];
         if (!b.size) continue;
         raw_descriptor(f.d.isa, t + 16 * sb.binding, vram_mc(f.d, b.vram), b.size & ~3ull);
+    }
+    for (const auto& im : ir.images) {
+        const auto& v = imgs.views[im.unit];
+        const auto& m = st.gfx_img[stage][im.unit].tex.mem;
+        if (!m.size || !v.slice || !v.d) continue;
+        raw_descriptor(f.d.isa, t + 16 * imgs.slot[im.unit], vram_mc(f.d, m.vram) + v.offset, (v.slice * v.d) & ~3ull);
     }
     return true;
 }
@@ -414,16 +466,18 @@ bool inputs(Frame& f, const P::State& st, const P::Draw& draw, int64_t base, uin
     return true;
 }
 
-// T# and S# of every pixel shader sampler unit, kImageStride bytes apart.
-bool images(Frame& f, const P::State& st, uint64_t& table) {
+// T# and S# of every sampler unit for a stage, kImageStride bytes apart.
+bool images(Frame& f, const P::State& st, uint32_t stage, const S::Module& ir, uint64_t& table) {
+    table = 0;
+    if (stage == 0 && ir.samplers.empty()) return true;
     uint32_t units = 1;
-    for (const auto& s : st.fs_ir->samplers)
+    for (const auto& s : ir.samplers)
         if (s.unit + 1 > units) units = s.unit + 1;
     auto* t = f.alloc(uint64_t{kImageStride} * units, table);
     if (!t) return false;
     __builtin_memset(t, 0, kImageStride * units);
-    for (const auto& s : st.fs_ir->samplers) {
-        const auto& b = st.tex[1][s.unit];
+    for (const auto& s : ir.samplers) {
+        const auto& b = st.tex[stage][s.unit];
         if (!b.bound()) continue;
         ImageView v;
         uint32_t samp[4];
@@ -500,10 +554,12 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     // Memory the draw reads or writes other than its own depth buffer.
     for (uint32_t i = 0; i < pl.ntargets; ++i)
         if (st.color[i].valid()) overlap_resolve(d, st.color[i].mem.vram, st.color[i].mem.size);
-    for (const auto& smp : st.fs_ir->samplers) overlap_resolve(d, st.tex[1][smp.unit].tex.mem.vram, st.tex[1][smp.unit].tex.mem.size);
-    for (uint32_t stg = 0; stg < 2; ++stg)
-        for (const auto& sb : (stg ? st.fs_ir->sbufs : st.vs_ir->sbufs))
-            overlap_resolve(d, st.sbuf[sb.binding].vram, st.sbuf[sb.binding].size);
+    for (uint32_t stg = 0; stg < 2; ++stg) {
+        const auto& ir = *(stg ? st.fs_ir : st.vs_ir);
+        for (const auto& smp : ir.samplers) overlap_resolve(d, st.tex[stg][smp.unit].tex.mem.vram, st.tex[stg][smp.unit].tex.mem.size);
+        for (const auto& sb : ir.sbufs) overlap_resolve(d, st.gfx_sbuf[stg][sb.binding].vram, st.gfx_sbuf[stg][sb.binding].size);
+        for (const auto& im : ir.images) overlap_resolve(d, st.gfx_img[stg][im.unit].tex.mem.vram, st.gfx_img[stg][im.unit].tex.mem.size);
+    }
     for (uint32_t a = 0; a < st.nattrib; ++a) overlap_resolve(d, st.vb[st.attrib[a].slot].mem.vram, st.vb[st.attrib[a].slot].mem.size);
     if (draw.indexed) overlap_resolve(d, st.ib.mem.vram, st.ib.mem.size);
     DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
@@ -559,17 +615,21 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     }
     s.vs = vs->mc, s.ps = ps->mc;
     int64_t base;
-    uint64_t in_table, vs_cb, ps_cb, vs_sb, ps_sb, img;
+    uint64_t in_table, vs_cb, ps_cb, vs_sb, ps_sb, vs_img, img;
     if (!indices(f, st, draw, s, base) || !inputs(f, st, draw, base, in_table) ||
         !constants(f, st, 0, *st.vs_ir, vs_cb) || !constants(f, st, 1, *st.fs_ir, ps_cb) ||
-        !storage_bufs(f, st, *st.vs_ir, vs_sb) || !storage_bufs(f, st, *st.fs_ir, ps_sb) ||
-        !images(f, st, img)) {
+        !storage_bufs(f, st, 0, *st.vs_ir, vs->imgs, vs_sb) || !storage_bufs(f, st, 1, *st.fs_ir, ps->imgs, ps_sb) ||
+        !images(f, st, 0, *st.vs_ir, vs_img) || !images(f, st, 1, *st.fs_ir, img)) {
         self->pipe_reason = "draw memory";
         return false;
     }
     s.vs_user[0] = static_cast<uint32_t>(in_table), s.vs_user[1] = static_cast<uint32_t>(in_table >> 32);
     s.vs_user[2] = static_cast<uint32_t>(vs_cb), s.vs_user[3] = static_cast<uint32_t>(vs_cb >> 32);
-    if (vs_sb) {
+    if (vs_img) {
+        s.vs_user[4] = static_cast<uint32_t>(vs_sb), s.vs_user[5] = static_cast<uint32_t>(vs_sb >> 32);
+        s.vs_user[6] = static_cast<uint32_t>(vs_img), s.vs_user[7] = static_cast<uint32_t>(vs_img >> 32);
+        s.vs_user_count = 8;
+    } else if (vs_sb) {
         s.vs_user[4] = static_cast<uint32_t>(vs_sb), s.vs_user[5] = static_cast<uint32_t>(vs_sb >> 32);
         s.vs_user_count = 6;
     } else {
@@ -653,6 +713,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     s.half_z = st.rs.flags & abi::kPipeRsClipHalfZ;
     s.flat_first = st.rs.flags & abi::kPipeRsFlatFirst;
     s.depth_clamp = st.rs.flags & abi::kPipeRsDepthClamp;
+    s.raster_discard = (st.rs.flags & abi::kPipeRsDiscard) != 0;
     s.poly_front = st.rs.poly_front, s.poly_back = st.rs.poly_back;
     auto face_off = [&](abi::PipePolyMode m) {
         const uint32_t f = m == abi::PipePolyMode::kFill ? abi::kPipeRsOffsetFill
@@ -1242,17 +1303,13 @@ P::Shader* graphics_create(Device& d, const S::Module& ir) {
         d.base.pipe_reason = "graphics stage";
         return nullptr;
     }
-    if (!ir.images.empty()) {
-        d.base.pipe_reason = "storage access";
-        return nullptr;
-    }
     auto* p = gpu::make<Program>();
     if (!p) return nullptr;
     p->ir = &ir;
-    // Pixel shaders compile once for the common key to report refusals early.
-    if (ir.stage == S::Stage::kFragment) {
+    // Pixel shaders without storage images compile once for the common key to report refusals early.
+    if (ir.stage == S::Stage::kFragment && ir.images.empty()) {
         const char* why = nullptr;
-        if (!pixel_variant(d, *p, PixelKey{}, why)) {
+        if (!pixel_variant(d, *p, PixelKey{}, S::LinearImages{}, why)) {
             d.base.pipe_reason = why;
             gpu::destroy(p);
             return nullptr;

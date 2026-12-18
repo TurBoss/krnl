@@ -84,7 +84,7 @@ struct DrawState {
     uint32_t ps_vgprs = 16, ps_input_ena = 2, col_format = 9, z_format = 0, db_shader = 0, shader_mask = 15;
     uint32_t vs_params = 1, ps_params = 1, ps_input_cntl[32]{};
     bool depth_test = true; // with a depth buffer
-    bool depth_clamp = false, depth_bounds = false;
+    bool depth_clamp = false, depth_bounds = false, raster_discard = false;
     float zmin = 0, zmax = 1;
     abi::PipePolyMode poly_front = abi::PipePolyMode::kFill, poly_back = abi::PipePolyMode::kFill;
     bool offset_front = false, offset_back = false, offset_float = false;

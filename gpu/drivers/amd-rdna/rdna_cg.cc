@@ -119,9 +119,10 @@ struct Compiler : Encoder {
                 uint32_t pos1 = 0, uint32_t pos2 = 0) {
         // Unlike a compute return, every VS return must reach the exports
         // with its accumulated outputs. Preserve the original live lanes.
-        if (gfx11()) ngg_begin(!ir.sbufs.empty());
+        if (gfx11()) ngg_begin(!ir.sbufs.empty(), !ir.samplers.empty());
         else {
             if (!ir.sbufs.empty()) word(0xbe800104u | 8u << 16); // S_MOV_B64 s[8:9], s[4:5]
+            if (!ir.samplers.empty()) word(0xbe800106u | 10u << 16); // S_MOV_B64 s[10:11], s[6:7]
             smov(4, kExec);
         }
         if (!fetch_inputs(st)) return false;
@@ -184,6 +185,7 @@ struct Compiler : Encoder {
     }
 
     void prologue() {
+        if (ir.stage == S::Stage::kCompute && !ir.samplers.empty()) smov(7, 12); // save TGID.z before V# uses s[12:15]
         if (gfx11() && ir.stage == S::Stage::kCompute) { // 10 bits per dimension, unpack before overwriting X
             for (uint32_t c = 2; c; --c) {
                 v2(UShr, c, kZero + 10 * c, 0);
@@ -208,15 +210,19 @@ struct Compiler : Encoder {
         barrier();
     }
 
+    uint32_t tgid_sgpr(uint32_t c) const {
+        return ir.samplers.empty() ? 8u + c : (c == 2 ? 7u : 10u + c);
+    }
+
     void input(uint32_t dst, S::Sem sem, uint32_t c) {
         if (c == 3 || (sem == S::Sem::kLocalIndex && c)) return imm(dst, 0);
         switch (sem) {
         case S::Sem::kLocalId: copy(dst, c); break;
-        case S::Sem::kGroupId: v1(Mov, dst, 8 + c); break;
+        case S::Sem::kGroupId: v1(Mov, dst, tgid_sgpr(c)); break;
         case S::Sem::kNumGroups: v1(Mov, dst, 4 + c); break;
         case S::Sem::kGlobalId:
             imm(dst, ir.local_size[c]);
-            mul_lo(dst, 8 + c, dst);
+            mul_lo(dst, tgid_sgpr(c), dst);
             v2(IAdd, dst, v(dst), c);
             break;
         case S::Sem::kLocalIndex: local_index(dst); break;
@@ -602,7 +608,12 @@ struct Compiler : Encoder {
         const bool mods = i.op != Op::kTxs;
         for (uint8_t s = 0; s < info.srcs; ++s)
             for (uint8_t c = 0; c < 4; ++c) src(tex_ops() + 4 * s + c, i.src[s], c, mods);
-        if (!io->texture(*this, i, tex_ops(), D)) ok = false;
+        if (io) {
+            if (!io->texture(*this, i, tex_ops(), D)) ok = false;
+        } else {
+            const uint32_t sbase = ir.stage == S::Stage::kCompute ? 8u : 10u;
+            if (!emit_image_op(*this, i, tex_ops(), D, sbase, false, why)) ok = false;
+        }
     }
 
     void interp(const S::Inst& i, const S::OpInfo& info) {
@@ -625,7 +636,6 @@ struct Compiler : Encoder {
             if (info.cls == S::OpClass::kCtl) control(i);
             else if (info.cls == S::OpClass::kMem) memory(i);
             else if (info.cls == S::OpClass::kTex) {
-                if (!io) return fail(info.name);
                 texture(i, info);
             }
             else if (i.op == Op::kInterpC || i.op == Op::kInterpS || i.op == Op::kInterpO) {
@@ -652,7 +662,9 @@ bool compile_compute(Isa target, const S::Module& ir, ComputeShader& out) {
     // In WGP mode the workgroup spans four SIMD32s, 1024 wave32 VGPRs
     // each on GFX10. All its waves must fit simultaneously for barriers.
     const uint32_t threads = ir.local_size[0] * ir.local_size[1] * ir.local_size[2];
-    const uint32_t regs = wave32_vgpr_alloc(target, FirstTemp + ir.temps * 4);
+    bool tex = false;
+    for (const auto& i : ir.code) tex |= S::op_info(i.op).cls == S::OpClass::kTex;
+    const uint32_t regs = wave32_vgpr_alloc(target, FirstTemp + ir.temps * 4 + (tex ? FragmentIo::kTexRegs : 0u));
     if (regs > 256 || regs * ((threads + 127) / 128) > 1024) return false;
     Compiler cg(target, ir, out.code);
     if (!cg.run()) {
@@ -706,9 +718,12 @@ bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_in
     const auto& ir = *st.vs_ir;
     if (ir.stage != S::Stage::kVertex || st.fs_ir->stage != S::Stage::kFragment || !S::validate(ir) || ir.shared_bytes)
         return false;
-    out.why = !ir.images.empty() ? "vertex storage access" : !ir.samplers.empty() ? "vertex textures" : nullptr;
+    out.why = !ir.images.empty() ? "vertex storage access" : nullptr;
     if (out.why) return false;
-    const uint32_t regs = wave32_vgpr_alloc(target, FirstTemp + (ir.temps + ir.inputs.size() + ir.outputs.size()) * 4);
+    bool tex = false;
+    for (const auto& i : ir.code) tex |= S::op_info(i.op).cls == S::OpClass::kTex;
+    const uint32_t regs = wave32_vgpr_alloc(target, FirstTemp + (ir.temps + ir.inputs.size() + ir.outputs.size()) * 4 +
+                                                    (tex ? FragmentIo::kTexRegs : 0u));
     if (regs > 256) return (out.why = "vertex registers"), false;
     uint32_t pos = S::kNoRel, clip_idx[2] = {S::kNoRel, S::kNoRel}, cull_idx[2] = {S::kNoRel, S::kNoRel};
     uint8_t params[32], clip_mask = 0, cull_mask = 0;
@@ -756,6 +771,140 @@ bool compile_vertex(Isa target, const gpu::pipe::State& st, uint32_t fs_input, V
     for (const auto& o : st.vs_ir->outputs) linked |= o.sem == in.sem && o.index == in.index && o.sem != S::Sem::kPosition;
     const uint8_t input = static_cast<uint8_t>(fs_input);
     return linked && compile_vertex(target, st, &input, 1, out);
+}
+
+namespace {
+struct ImageDims {
+    uint8_t coords, layer, dim;
+    int8_t ref;
+    bool cube, ms;
+};
+bool image_dims(S::TexTarget t, ImageDims& out) {
+    switch (t) {
+    case S::TexTarget::k1D: out = {1, 0, 0, -1, false, false}; return true;
+    case S::TexTarget::k2D: case S::TexTarget::kRect: out = {2, 0, 1, -1, false, false}; return true;
+    case S::TexTarget::k3D: out = {3, 0, 2, -1, false, false}; return true;
+    case S::TexTarget::kCube: out = {3, 0, 3, -1, true, false}; return true;
+    case S::TexTarget::k1DArray: out = {1, 1, 4, -1, false, false}; return true;
+    case S::TexTarget::k2DArray: out = {2, 1, 5, -1, false, false}; return true;
+    case S::TexTarget::kCubeArray: out = {3, 1, 3, -1, true, false}; return true;
+    case S::TexTarget::k2DMS: out = {2, 0, 6, -1, false, true}; return true;
+    case S::TexTarget::k2DMSArray: out = {2, 1, 7, -1, false, true}; return true;
+    case S::TexTarget::kShadow1D: out = {1, 0, 0, 1, false, false}; return true;
+    case S::TexTarget::kShadow2D: case S::TexTarget::kShadowRect: out = {2, 0, 1, 2, false, false}; return true;
+    case S::TexTarget::kShadowCube: out = {3, 0, 3, 3, true, false}; return true;
+    case S::TexTarget::kShadow1DArray: out = {1, 1, 4, 2, false, false}; return true;
+    case S::TexTarget::kShadow2DArray: out = {2, 1, 5, 3, false, false}; return true;
+    default: return false;
+    }
+}
+} // namespace
+
+bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t dst,
+                   uint32_t sbase, bool is_fs, const char*& why) {
+    using S::Op;
+    constexpr uint32_t kImage = 88, kSampler = 96, kScratch = 10, kImageStride = 64;
+    ImageDims d;
+    const bool offset = S::has_tex_offset(i);
+    if (!image_dims(i.target, d) || (offset && (i.op == Op::kTxs || i.op == Op::kTxp))) return (why = "texture target"), false;
+    uint32_t op10, op11;
+    bool sampled = true;
+    switch (i.op) {
+    case Op::kTex: case Op::kTxp:
+        if (is_fs) op10 = offset ? 48 : 32, op11 = offset ? 37 : 27;
+        else op10 = offset ? 55 : 39, op11 = offset ? 41 : 31; // IMAGE_SAMPLE_LZ(_O)
+        break;
+    case Op::kTxd: op10 = offset ? 50 : 34, op11 = offset ? 38 : 28; break;
+    case Op::kTxl: op10 = offset ? 52 : 36, op11 = offset ? 39 : 29; break;
+    case Op::kTxb:
+        if (!is_fs) return (why = "lod bias outside fragment"), false;
+        op10 = offset ? 53 : 37, op11 = offset ? 40 : 30;
+        break;
+    case Op::kTxf: op10 = op11 = d.ms ? 0u : 1u, sampled = false; break; // IMAGE_LOAD (MS) or IMAGE_LOAD_MIP
+    case Op::kTxs: op10 = 14, op11 = 23, sampled = false; break; // IMAGE_GET_RESINFO
+    default: return false;
+    }
+    if (d.ms && sampled) return (why = "msaa texture op"), false;
+    if (d.cube && (i.op == Op::kTxf || i.op == Op::kTxd || i.op == Op::kTxp || (d.layer && i.op == Op::kTxs)))
+        return (why = "cube texture op"), false;
+    if (d.ref >= 0) {
+        if (!sampled || (i.op == Op::kTxp && d.ref >= 3)) return (why = "shadow texture op"), false;
+        op10 += 8, op11 += 5; // IMAGE_SAMPLE_C*
+    }
+    // Address order: offset, bias, z_compare, derivatives, coordinates, layer, LOD.
+    const uint32_t base = ops + 12;
+    uint32_t n = 0;
+    auto at = [&] { return base + n++; };
+    if (i.op == Op::kTxs) {
+        if (d.ms) enc.imm(at(), 0);
+        else enc.copy(at(), ops);
+    } else {
+        if (i.op == Op::kTxp) enc.v1(isa::Rcp, kScratch, isa::v(ops + 3));
+        if (offset && sampled)
+            enc.imm(at(), (uint32_t(i.offset[0]) & 63) | (uint32_t(i.offset[1]) & 63) << 8 | (uint32_t(i.offset[2]) & 63) << 16);
+        if (i.op == Op::kTxb) enc.copy(at(), ops + 4);
+        if (d.ref >= 0) {
+            const uint32_t r = at();
+            if (i.op == Op::kTxp) enc.v2(isa::Mul, r, isa::v(ops + d.ref), kScratch);
+            else enc.copy(r, ops + d.ref);
+        }
+        if (i.op == Op::kTxd) {
+            for (uint32_t k = 0; k < d.coords; ++k) enc.copy(at(), ops + 4 + k);
+            for (uint32_t k = 0; k < d.coords; ++k) enc.copy(at(), ops + 8 + k);
+        }
+        if (d.cube) {
+            const uint32_t u = at(), vr = at(), id = at();
+            enc.cube(3, kScratch, ops, ops + 1, ops + 2); // ma = 2 * max(|x|,|y|,|z|)
+            enc.v1(isa::Rcp, kScratch, isa::v(kScratch));
+            enc.cube(1, u, ops, ops + 1, ops + 2); // sc
+            enc.cube(2, vr, ops, ops + 1, ops + 2); // tc
+            enc.cube(0, id, ops, ops + 1, ops + 2); // face id
+            enc.v2(isa::Mul, u, isa::v(u), kScratch);
+            enc.v2_imm(isa::Add, u, 0x3fc00000u, u); // + 1.5
+            enc.v2(isa::Mul, vr, isa::v(vr), kScratch);
+            enc.v2_imm(isa::Add, vr, 0x3fc00000u, vr); // + 1.5
+            if (d.layer) {
+                enc.v2_imm(isa::Add, kScratch, 0x3f000000u, ops + 3);
+                enc.v1(isa::Floor, kScratch, isa::v(kScratch));
+                enc.v2_imm(isa::Mul, kScratch, 0x41000000u, kScratch); // * 8.0
+                enc.v2(isa::Add, id, isa::v(kScratch), id);
+            }
+        } else {
+            for (uint32_t k = 0; k < d.coords; ++k) {
+                const uint32_t r = at();
+                if (i.op == Op::kTxp) enc.v2(isa::Mul, r, isa::v(ops + k), kScratch);
+                else if (i.op == Op::kTxf && i.offset[k]) enc.v2_imm(isa::IAdd, r, uint32_t(int32_t(i.offset[k])), ops + k);
+                else enc.copy(r, ops + k);
+            }
+            if (d.layer) {
+                const uint32_t r = at();
+                if (sampled) {
+                    // Nearest layer as in gpu::sw. Clamping is part of the descriptor.
+                    enc.v2_imm(isa::Add, r, 0x3f000000u, ops + d.coords);
+                    enc.v1(isa::Floor, r, isa::v(r));
+                } else enc.copy(r, ops + d.coords);
+            }
+        }
+        if (i.op == Op::kTxl || i.op == Op::kTxf) enc.copy(at(), ops + 4);
+    }
+    const uint32_t table = i.unit * kImageStride;
+    enc.word(0xf40c0000u | (kImage << 6) | (sbase >> 1)); // S_LOAD_DWORDX8 s[88:95], s[sbase:sbase+1]
+    enc.word((enc.gfx11() ? 0xf8000000u : 0xfa000000u) | table);
+    if (sampled) {
+        enc.word(0xf4080000u | (kSampler << 6) | (sbase >> 1)); // S_LOAD_DWORDX4 s[96:99], s[sbase:sbase+1]
+        enc.word((enc.gfx11() ? 0xf8000000u : 0xfa000000u) | (table + 32));
+    }
+    enc.wait_lgkm();
+    const uint32_t samp = sampled ? kSampler / 4 : 0;
+    if (enc.gfx11()) {
+        enc.word(0xf0000f00u | op11 << 18 | uint32_t{d.dim} << 2 | (sampled ? 0 : 1u << 7));
+        enc.word(base | dst << 8 | (kImage / 4) << 16 | samp << 26);
+    } else {
+        enc.word(0xf0000f00u | op10 << 18 | uint32_t{d.dim} << 3 | (sampled ? 0 : 1u << 12));
+        enc.word(base | dst << 8 | (kImage / 4) << 16 | samp << 21);
+    }
+    enc.wait_vm();
+    return enc.ok;
 }
 
 } // namespace fb::rdna

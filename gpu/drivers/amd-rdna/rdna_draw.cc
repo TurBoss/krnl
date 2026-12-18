@@ -134,7 +134,7 @@ struct Stream {
         pm4_set_sh_reg_seq(*this, 0xb228, gs, 2); // SPI_SHADER_PGM_RSRC1/2_GS
         // Attribute ring V#: 32_32_32_32_FLOAT, a 16-byte slot for each
         // parameter of a vertex, 16-byte swizzle, 32-element index stride, unbounded.
-        uint32_t user[10];
+        uint32_t user[12];
         for (uint32_t i = 0; i < 4; ++i) user[i] = d.vs_user[i];
         user[4] = static_cast<uint32_t>(d.attr_ring);
         user[5] = static_cast<uint32_t>(d.attr_ring >> 32) | (16u * (d.vs_params ? d.vs_params : 1) << 16) | (3u << 30);
@@ -319,8 +319,8 @@ struct Stream {
             const float zhi = d.vp_near > d.vp_far ? d.vp_near : d.vp_far;
             const uint32_t zr[2] = {bits(d.depth_clamp ? zlo : 0.0f), bits(d.depth_clamp ? zhi : 1.0f)};
             pm4_set_context_reg_seq(*this, 0x282d0, zr, 2); // PA_SC_VPORT_ZMIN/ZMAX_0
-            ctx(0x28810, (uint32_t{d.half_z} << 19) | (1u << 24) |
-                         (d.depth_clamp ? (1u << 26) | (1u << 27) : 0u)); // [0,W] or [-W,W], linear attr clip, depth clamp
+            ctx(0x28810, (uint32_t{d.half_z} << 19) | (1u << 24) | (d.raster_discard ? 1u << 22 : 0u) |
+                         (d.depth_clamp ? (1u << 26) | (1u << 27) : 0u)); // [0,W] or [-W,W], linear attr clip, discard, depth clamp
             // Front winding is specified after the viewport transform. A
             // polygon takes its flat attributes from the first vertex in GL.
             const bool last = !d.flat_first && d.prim != abi::PipePrim::kPolygon;
@@ -480,7 +480,7 @@ uint32_t emit_draw(uint32_t* words, uint32_t capacity, const DrawState& d) {
             d.index_mc > kLimit - uint64_t{d.vertices} * d.index_bytes) return 0;
     }
     const bool gfx11 = d.isa == Isa::kGfx11;
-    if (gfx11 && ((d.vs_user_count != 4 && d.vs_user_count != 6) || d.vs_vgprs < 6 || !d.attr_ring || (d.attr_ring & 65535) ||
+    if (gfx11 && ((d.vs_user_count != 4 && d.vs_user_count != 6 && d.vs_user_count != 8) || d.vs_vgprs < 6 || !d.attr_ring || (d.attr_ring & 65535) ||
                   d.attr_ring > kLimit - kAttrRingPerSe)) return 0;
     if (!words || !prim || (d.isa != Isa::kGfx103 && !gfx11) || !d.width || !d.height ||
         !d.vs_vgprs || d.vs_vgprs > 256 || d.vs_user_count > 32 || (d.instance_id && d.vs_vgprs <= (gfx11 ? 8u : 3u)) ||
