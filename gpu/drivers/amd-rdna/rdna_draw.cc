@@ -58,11 +58,11 @@ uint32_t stencil_op_bits(abi::PipeStencilOp op) {
     case abi::PipeStencilOp::kKeep:     return 0;
     case abi::PipeStencilOp::kZero:     return 1;
     case abi::PipeStencilOp::kReplace:  return 3;
-    case abi::PipeStencilOp::kIncrSat:  return 4;
-    case abi::PipeStencilOp::kDecrSat:  return 5;
-    case abi::PipeStencilOp::kInvert:   return 6;
-    case abi::PipeStencilOp::kIncrWrap: return 7;
-    case abi::PipeStencilOp::kDecrWrap: return 8;
+    case abi::PipeStencilOp::kIncrSat:  return 5;
+    case abi::PipeStencilOp::kDecrSat:  return 6;
+    case abi::PipeStencilOp::kInvert:   return 7;
+    case abi::PipeStencilOp::kIncrWrap: return 8;
+    case abi::PipeStencilOp::kDecrWrap: return 9;
     default:                            return 0;
     }
 }
@@ -245,7 +245,7 @@ struct Stream {
         ctx(0x28750, 0xff); // SX_PS_DOWNCONVERT_CONTROL
 
         ctx(0x28000, 0); // DB_RENDER_CONTROL
-        ctx(0x28004, d.count_samples ? ((1u << 1) | (ln << 4) | (1u << 8) | (3u << 12)) : 1u); // DB_COUNT_CONTROL
+        ctx(0x28004, d.count_samples ? ((1u << 1) | (ln << 4) | (1u << 8) | (1u << 24) | (1u << 28)) : (gfx11 ? 0u : 1u)); // DB_COUNT_CONTROL
         ctx(0x28008, d.z_slice_start | (uint32_t{d.z_slice_max} << 13)); // DB_DEPTH_VIEW
         ctx(0x28010, 1u << 27); // centroid computation mode
         if (!gfx11) ctx(0x28038, 2); // DB_DFSM_CONTROL, no punchout
@@ -291,7 +291,7 @@ struct Stream {
         ctx(0x28b70, d.alpha_to_cov ? (1u | (3u << 8) | (1u << 10) | (2u << 14) | (1u << 16)) : 0u); // DB_ALPHA_TO_MASK
         // EARLY_Z_THEN_LATE_Z as radv unless the shader requested LATE_Z (writes_mem).
         // GFX10 bit 15: DUAL_QUAD_DISABLE; GFX11 bit 15: OVERRIDE_INTRINSIC_RATE_ENABLE (must be 0 for MSAA).
-        const uint32_t z_order = (d.db_shader & (3u << 4)) ? 0u : (1u << 4);
+        const uint32_t z_order = (d.db_shader & ((3u << 4) | (1u << 9))) ? 0u : (1u << 4);
         ctx(0x2880c, d.db_shader | z_order | (d.alpha_to_cov ? 0u : 1u << 11) | (gfx11 ? 0u : 1u << 15));
     }
 

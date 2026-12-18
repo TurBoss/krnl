@@ -48,9 +48,10 @@ struct Device {
     uint64_t cs_invocations = 0;
     const char* graphics_info = "offline";
     ComputeShader fill, copy;
-    ComputeShader depth_load[4], depth_store[4], depth_mask;
+    ComputeShader depth_load[4], depth_store[4], depth_mask, stencil_store_cs[2];
     gpu::pipe::Surface cached_z{};
-    bool z_dirty = false;
+    bool z_dirty = false, s_cached = false, s_dirty = false;
+    uint32_t s_offset = 0;
     uint32_t z_loads = 0, z_stores = 0;
     uint32_t arena = 0, psp_status = 0;
     abi::IoRing* ring = nullptr;

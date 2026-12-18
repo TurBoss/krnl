@@ -122,7 +122,7 @@ struct Layout {
 };
 
 bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const Layout& layout, const P::Dispatch& dp,
-            const S::Module* ir = nullptr, const P::State* st = nullptr) {
+            const S::Module* ir = nullptr, const P::State* st = nullptr, const uint32_t* raw_tsharp = nullptr) {
     if (d.wait_gfx) (void)d.wait_gfx(d);
     QueueDispatch a{};
     for (unsigned i = 0; i < 3; ++i) {
@@ -138,7 +138,7 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
     a.user[0] = static_cast<uint32_t>(table), a.user[1] = static_cast<uint32_t>(table >> 32);
     a.user[2] = static_cast<uint32_t>(constants), a.user[3] = static_cast<uint32_t>(constants >> 32);
     a.user_count = 8;
-    if (layout.img_units && ir && st) {
+    if (layout.img_units && ((ir && st) || raw_tsharp)) {
         const uint64_t img_mc = table + layout.img_table_off;
         a.user[8] = static_cast<uint32_t>(img_mc), a.user[9] = static_cast<uint32_t>(img_mc >> 32);
         a.user_count = 10;
@@ -156,7 +156,11 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
         raw_buffer(d.isa, cpu + 16u * i, (r.direct ? d.mc : table) + r.off, r.size);
         if (!r.direct) __builtin_memcpy(cpu + r.off, reinterpret_cast<const void*>(r.ptr), r.size);
     }
-    if (layout.img_units && ir && st) {
+    if (layout.img_units && raw_tsharp) {
+        uint8_t* itab = cpu + layout.img_table_off;
+        __builtin_memset(itab, 0, layout.img_units * 64u);
+        for (uint32_t i = 0; i < 8; ++i) abi::wr_le32(itab + 4 * i, raw_tsharp[i]);
+    } else if (layout.img_units && ir && st) {
         uint8_t* itab = cpu + layout.img_table_off;
         __builtin_memset(itab, 0, layout.img_units * 64u);
         for (const auto& smp : ir->samplers) {
@@ -373,9 +377,70 @@ bool depth_fill(Device& d, const P::Surface& zs, uint32_t value, uint32_t mask) 
     return launch(d, cs, local, l, dp);
 }
 
+bool stencil_store(Device& d, const P::Surface& zs, uint32_t tiled_offset) {
+    Layout l;
+    if (!linear_depth(d, zs, l.ranges[0]) || !d.render || tiled_offset < d.render || (tiled_offset & 65535)) return false;
+    const bool wide = zs.fmt == abi::PipeFmt::kZ32FloatS8X24Uint;
+    if (!wide && zs.fmt != abi::PipeFmt::kZ24UnormS8Uint) return false;
+    auto& cs = d.stencil_store_cs[wide ? 1 : 0];
+    if (cs.code.empty()) {
+        S::Module m;
+        m.stage = S::Stage::kCompute;
+        m.local_size[0] = 8, m.local_size[1] = 8;
+        m.cbuf(0, 1);
+        m.sbuf(0, true);
+        m.sampler(0, S::TexTarget::k2D);
+        const auto id = m.input(S::Sem::kGlobalId);
+        const auto x = S::isrc(id, S::swz_rep(0)), y = S::isrc(id, S::swz_rep(1));
+        const auto param = [](uint8_t c) { return S::csrc(0, 0, S::swz_rep(c)); };
+        const auto imm = [&](uint32_t n) { return S::msrc(m.imm_u(n, 0, 0, 0)); };
+        const auto reg = [](uint32_t r) { return S::rdst(r, 1); };
+        const auto cond = m.temp(), tmp = m.temp(), addr = m.temp(), val = m.temp(), old = m.temp();
+        m.emit(S::Op::kULt, reg(cond), x, param(0));
+        m.emit(S::Op::kULt, reg(tmp), y, param(2));
+        m.emit(S::Op::kAnd, reg(cond), S::rsrc(cond), S::rsrc(tmp));
+        m.emit(S::Op::kIf, {}, S::rsrc(cond));
+        auto& tx = m.emit(S::Op::kTxf, S::rdst(val, 1), S::isrc(id), imm(0));
+        tx.unit = 0, tx.target = S::TexTarget::k2D;
+        m.emit(S::Op::kIMul, reg(addr), y, param(1));
+        m.emit(S::Op::kShl, reg(tmp), x, imm(wide ? 3u : 2u));
+        m.emit(S::Op::kIAdd, reg(addr), S::rsrc(addr), S::rsrc(tmp));
+        if (wide) m.emit(S::Op::kIAdd, reg(addr), S::rsrc(addr), imm(4));
+        m.emit(S::Op::kLdG, reg(old), S::rsrc(addr));
+        if (wide) {
+            m.emit(S::Op::kAnd, reg(old), S::rsrc(old), imm(~0xffu));
+            m.emit(S::Op::kAnd, reg(val), S::rsrc(val), imm(0xffu));
+        } else {
+            m.emit(S::Op::kAnd, reg(old), S::rsrc(old), imm(0x00ffffffu));
+            m.emit(S::Op::kShl, reg(val), S::rsrc(val), imm(24));
+        }
+        m.emit(S::Op::kOr, reg(old), S::rsrc(old), S::rsrc(val));
+        S::Dst dst{}; dst.mask = 1;
+        m.emit(S::Op::kStG, dst, S::rsrc(addr), S::rsrc(old));
+        m.emit(S::Op::kEndIf);
+        if (m.failed() || !compile_compute(d.isa, m, cs)) return false;
+    }
+    const uint32_t params[] = {abi::cpu_to_le32(zs.width), abi::cpu_to_le32(zs.pitch), abi::cpu_to_le32(zs.height), 0};
+    if (!l.reserve(cs) || !l.add(P::kMaxStorageBufs, reinterpret_cast<uintptr_t>(params), sizeof(params), false)) return false;
+    l.img_table_off = (l.end + 255u) & ~255u;
+    l.img_units = 1;
+    if (l.img_table_off + 256u > kArena) return false;
+    l.end = l.img_table_off + 256u;
+    uint32_t tsharp[8];
+    tiled_stencil_descriptor(d.isa, d.mc + tiled_offset, zs.width, zs.height, tsharp);
+    const uint32_t local[] = {8, 8, 1};
+    P::Dispatch dp;
+    dp.groups[0] = (zs.width + 7u) / 8u;
+    dp.groups[1] = (zs.height + 7u) / 8u;
+    return launch(d, cs, local, l, dp, nullptr, nullptr, tsharp);
+}
+
 void depth_discard(Device& d) {
     d.cached_z = {};
     d.z_dirty = false;
+    d.s_cached = false;
+    d.s_dirty = false;
+    d.s_offset = 0;
 }
 
 // A failed writeback loses the tiles' contents rather than keeping the
@@ -388,6 +453,7 @@ bool depth_resolve(Device& d) {
              depth_convert(d, d.cached_z, d.render, layout, true);
         if (ok) ++d.z_stores;
     }
+    if (ok && d.s_dirty && d.s_cached) ok = d.queue.ready && stencil_store(d, d.cached_z, d.s_offset);
     depth_discard(d);
     return ok;
 }

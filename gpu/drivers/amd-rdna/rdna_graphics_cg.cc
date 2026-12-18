@@ -333,9 +333,10 @@ bool compile_pixel(Isa target, const S::Module& ir, const PixelKey& key, PixelSh
     bool writes_mem = false;
     for (const auto& ins : ir.code)
         writes_mem |= ins.op == S::Op::kStG || ins.op == S::Op::kAtomG;
-    if (writes_mem) {
-        if (ir.early_depth) out.db_control |= (1u << 4) | (1u << 12); // EARLY_Z_THEN_LATE_Z, DEPTH_BEFORE_SHADER
-        else out.db_control |= (2u << 4) | (1u << 10); // LATE_Z, EXEC_ON_NOOP
+    if (ir.early_depth) {
+        out.db_control |= (1u << 4) | (1u << 12) | (writes_mem ? (1u << 10) : 0u); // EARLY_Z_THEN_LATE_Z, DEPTH_BEFORE_SHADER, EXEC_ON_NOOP
+    } else if (writes_mem) {
+        out.db_control |= 1u << 9; // LATE_Z (0), EXEC_ON_HIER_FAIL
     }
     return true;
 }

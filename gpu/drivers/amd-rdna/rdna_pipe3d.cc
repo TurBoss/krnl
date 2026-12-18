@@ -268,7 +268,9 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     if (samples != 1 && samples != 2 && samples != 4 && samples != 8) return "multisampling";
     pl.samples = static_cast<uint8_t>(samples);
     if (samples == 1 && !(st.ms.mask & 1)) return "sample mask";
-    if (st.ds.stencil && samples == 1) return "stencil";
+    if (st.ds.stencil && samples == 1 &&
+        (!st.zs.valid() || (st.zs.fmt != F::kZ24UnormS8Uint && st.zs.fmt != F::kZ32FloatS8X24Uint)))
+        return "stencil";
     if (st.stencil.valid()) return "separate stencil";
     // Targets: linear 256-byte aligned (1x) or native 64 KiB tiled (2x/4x/8x) in VRAM.
     pl.width = pl.height = UINT32_MAX;
@@ -542,12 +544,137 @@ bool indices(Frame& f, const P::State& st, const P::Draw& draw, DrawState& s, in
     return true;
 }
 
+constexpr uint32_t stencil_bytes_1x(uint32_t w, uint32_t h) {
+    return ((w + 255u) >> 8) * ((h + 255u) >> 8) * 65536u;
+}
+
 // Linear depth stays in native tiles at the start of the render arena while
 // only this backend touches it; every other access resolves it first.
 uint32_t depth_reserve(const Device& d) {
     if (!d.cached_z.valid()) return 0;
     DepthLayout l;
-    return l.init(d.isa, d.read(d.regs.gb_addr_config), d.cached_z.width, d.cached_z.height) ? l.bytes : d.render_bytes;
+    if (!l.init(d.isa, d.read(d.regs.gb_addr_config), d.cached_z.width, d.cached_z.height)) return d.render_bytes;
+    return l.bytes + (d.s_cached ? stencil_bytes_1x(d.cached_z.width, d.cached_z.height) : 0u);
+}
+
+struct StencilLoadCache {
+    Isa isa = Isa::kGfx103;
+    bool built = false;
+    PixelShader ps;
+    uint64_t mc = 0;
+    uint32_t gen = 0;
+};
+StencilLoadCache g_stencil_load{};
+
+// Load 1x linear stencil (Z24_S8 byte 3 or Z32F_S8X24 byte 4) into SW_64KB_Z_X via 1 clear + 8 bit-mask passes.
+bool stencil_load_1x(Device& d, const P::Surface& zs, uint32_t tiled_offset) {
+    if (!d.gfx.ready || d.solid.vs.empty() || d.solid.ps.empty()) return false;
+    const bool wide = zs.fmt == F::kZ32FloatS8X24Uint;
+    if (!wide && zs.fmt != F::kZ24UnormS8Uint) return false;
+    if (g_stencil_load.isa != d.isa) { g_stencil_load = {}; g_stencil_load.isa = d.isa; }
+    if (!g_stencil_load.built) {
+        S::Module ir;
+        ir.stage = S::Stage::kFragment;
+        ir.cbuf(0, 1);
+        ir.sbuf(0, false);
+        const auto fc = ir.input(S::Sem::kFragCoord);
+        const auto param = [](uint8_t c) { return S::csrc(0, 0, S::swz_rep(c)); };
+        const auto imm = [&](uint32_t n) { return S::msrc(ir.imm_u(n, 0, 0, 0)); };
+        const auto reg = [](uint32_t r) { return S::rdst(r, 1); };
+        const auto x = ir.temp(), y = ir.temp(), addr = ir.temp(), tmp = ir.temp(), val = ir.temp();
+        ir.emit(S::Op::kF2U, reg(x), S::isrc(fc, S::swz_rep(0)));
+        ir.emit(S::Op::kF2U, reg(y), S::isrc(fc, S::swz_rep(1)));
+        ir.emit(S::Op::kIMul, reg(addr), S::rsrc(y), param(0));
+        ir.emit(S::Op::kShl, reg(tmp), S::rsrc(x), param(1)); // 2 for Z24_S8, 3 for Z32F_S8X24
+        ir.emit(S::Op::kIAdd, reg(addr), S::rsrc(addr), S::rsrc(tmp));
+        ir.emit(S::Op::kIAdd, reg(addr), S::rsrc(addr), param(3)); // 0 for Z24_S8, 4 for Z32F_S8X24
+        ir.emit(S::Op::kLdG, reg(val), S::rsrc(addr));
+        ir.emit(S::Op::kAnd, reg(val), S::rsrc(val), param(2)); // bit mask (1 << (24+b) or 1 << b)
+        ir.emit(S::Op::kIEq, reg(tmp), S::rsrc(val), imm(0));
+        ir.emit(S::Op::kKill, S::Dst{}, S::rsrc(tmp));
+        const auto out = ir.output(S::Sem::kColor, 0);
+        ir.emit(S::Op::kMov, S::odst(out), S::msrc(ir.imm_f(0, 0, 0, 0)));
+        if (ir.failed() || !compile_pixel(d.isa, ir, PixelKey{}, g_stencil_load.ps)) return false;
+        g_stencil_load.built = true;
+    }
+    if (!upload(d, d.solid.vs, d.solid_vs_mc, d.solid_vs_gen) ||
+        !upload(d, d.solid.ps, d.solid_ps_mc, d.solid_ps_gen) ||
+        !upload(d, g_stencil_load.ps.fs.code, g_stencil_load.mc, g_stencil_load.gen) ||
+        d.solid_vs_gen != d.code_gen || d.solid_ps_gen != d.code_gen) {
+        if (!upload(d, d.solid.vs, d.solid_vs_mc, d.solid_vs_gen) ||
+            !upload(d, d.solid.ps, d.solid_ps_mc, d.solid_ps_gen) ||
+            !upload(d, g_stencil_load.ps.fs.code, g_stencil_load.mc, g_stencil_load.gen))
+            return false;
+    }
+    const uint32_t sb = stencil_bytes_1x(zs.width, zs.height);
+    const uint32_t reserve = (tiled_offset - d.render) + sb;
+    if (d.frame_used > tiled_offset - d.render || d.gfx.wptr != d.gfx.done_wptr) {
+        if (!gfx_ring_wait_idle(d, d.gfx)) return false;
+    }
+    if (d.frame_used < reserve) d.frame_used = reserve;
+    Frame f{d, reserve};
+    uint64_t v_mc = 0, sb_mc = 0;
+    uint8_t* vp = f.alloc(6u * 32u, v_mc, 256);
+    uint8_t* sbp = f.alloc(16u * P::kMaxGfxStorageBufs, sb_mc, 256);
+    if (!vp || !sbp) return false;
+    const float fw = static_cast<float>(zs.width), fh = static_cast<float>(zs.height);
+    const float verts[6][8] = {
+        {0, 0, 0, 1, 0, 0, 0, 0}, {fw, 0, 0, 1, 0, 0, 0, 0}, {fw, fh, 0, 1, 0, 0, 0, 0},
+        {0, 0, 0, 1, 0, 0, 0, 0}, {fw, fh, 0, 1, 0, 0, 0, 0}, {0, fh, 0, 1, 0, 0, 0, 0},
+    };
+    __builtin_memcpy(vp, verts, sizeof verts);
+    __builtin_memset(sbp, 0, 16u * P::kMaxGfxStorageBufs);
+    raw_descriptor(d.isa, sbp, vram_mc(d, zs.mem.vram), static_cast<uint32_t>(zs.mem.size));
+    // Pass 0: clear tiled S8 to 0
+    {
+        DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
+        s.width = zs.width, s.height = zs.height, s.x1 = zs.width, s.y1 = zs.height;
+        s.ntargets = 1, s.shader_mask = 15;
+        s.stencil = d.mc + tiled_offset, s.stencil_en = true;
+        s.st_front = s.st_back = {abi::PipeCompare::kAlways, abi::PipeStencilOp::kReplace,
+                                  abi::PipeStencilOp::kReplace, abi::PipeStencilOp::kReplace, 0, 0xff, 0xff};
+        s.vs = d.solid_vs_mc, s.ps = d.solid_ps_mc, s.prim = abi::PipePrim::kTriangles, s.vertices = 6;
+        s.vs_user_count = 4, s.vs_vgprs = 16, s.ps_vgprs = 8;
+        if (!vertex_descriptor(d.isa, v_mc, 6, s.vs_user)) return false;
+        uint32_t cmd[kDrawMaxDw];
+        const uint32_t n = emit_draw(cmd, kDrawMaxDw, s);
+        if (!n || !gfx_ring_submit_async(d, d.gfx, cmd, n)) return false;
+    }
+    // Passes 1..8: set each bit b = 0..7
+    const uint32_t shift = wide ? 3u : 2u, byte_off = wide ? 4u : 0u;
+    for (uint32_t b = 0; b < 8u; ++b) {
+        uint64_t cb_mc = 0, cbt_mc = 0;
+        uint8_t* cp = f.alloc(16, cb_mc, 16);
+        uint8_t* cbt = f.alloc(16u * P::kMaxCbufs, cbt_mc, 256);
+        if (!cp || !cbt) return false;
+        abi::wr_le32(cp + 0, zs.pitch);
+        abi::wr_le32(cp + 4, shift);
+        abi::wr_le32(cp + 8, wide ? (1u << b) : (1u << (24u + b)));
+        abi::wr_le32(cp + 12, byte_off);
+        __builtin_memset(cbt, 0, 16u * P::kMaxCbufs);
+        raw_descriptor(d.isa, cbt, cb_mc, 16);
+        DrawState s{.isa = d.isa, .attr_ring = d.attr_ring ? d.mc + d.attr_ring : 0};
+        s.width = zs.width, s.height = zs.height, s.x1 = zs.width, s.y1 = zs.height;
+        s.ntargets = 1, s.shader_mask = 15;
+        s.stencil = d.mc + tiled_offset, s.stencil_en = true;
+        s.st_front = s.st_back = {abi::PipeCompare::kAlways, abi::PipeStencilOp::kKeep,
+                                  abi::PipeStencilOp::kReplace, abi::PipeStencilOp::kReplace, 0xff, 0xff, static_cast<uint8_t>(1u << b)};
+        s.vs = d.solid_vs_mc, s.ps = g_stencil_load.mc, s.prim = abi::PipePrim::kTriangles, s.vertices = 6;
+        s.vs_user_count = 4, s.vs_vgprs = 16;
+        if (!vertex_descriptor(d.isa, v_mc, 6, s.vs_user)) return false;
+        s.ps_user[2] = static_cast<uint32_t>(cbt_mc), s.ps_user[3] = static_cast<uint32_t>(cbt_mc >> 32);
+        s.ps_user[4] = gpu::fmath::bits(1.0f), s.ps_user[5] = 0;
+        s.ps_user[6] = static_cast<uint32_t>(sb_mc), s.ps_user[7] = static_cast<uint32_t>(sb_mc >> 32);
+        s.ps_user_count = kPixelUserSgprs;
+        s.ps_general = true, s.ps_vgprs = g_stencil_load.ps.fs.num_vgprs, s.ps_input_ena = g_stencil_load.ps.input_ena;
+        s.col_format = g_stencil_load.ps.col_format, s.z_format = g_stencil_load.ps.z_format;
+        s.db_shader = g_stencil_load.ps.db_control | (1u << 9) | (1u << 10); // LATE_Z | KILL_ENABLE | EXEC_ON_HIER_FAIL | EXEC_ON_NOOP
+        s.vs_params = 0, s.ps_params = 0;
+        uint32_t cmd[kDrawMaxDw];
+        const uint32_t n = emit_draw(cmd, kDrawMaxDw, s);
+        if (!n || !gfx_ring_submit_async(d, d.gfx, cmd, n)) return false;
+    }
+    return true;
 }
 
 void overlap_resolve(Device& d, uint64_t off, uint64_t size) {
@@ -602,12 +729,28 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         } else {
             DepthLayout layout;
             const P::Surface zs = host_surface(d, st.zs);
-            if (!layout.init(d.isa, d.read(d.regs.gb_addr_config), zs.width, zs.height) || layout.bytes > d.render_bytes / 2) {
+            const uint32_t sb = st.ds.stencil ? stencil_bytes_1x(zs.width, zs.height) : 0u;
+            if (!layout.init(d.isa, d.read(d.regs.gb_addr_config), zs.width, zs.height) ||
+                layout.bytes + sb > d.render_bytes / 2) {
                 self->pipe_reason = "depth size";
                 return false;
             }
             if (!depth_acquire(d, zs, layout)) return false;
             s.depth = d.mc + d.render;
+            if (st.ds.stencil) {
+                if (!d.s_cached) {
+                    const uint32_t soff = d.render + layout.bytes;
+                    if (!stencil_load_1x(d, st.zs, soff)) return false;
+                    d.s_offset = soff, d.s_cached = true;
+                }
+                s.stencil = d.mc + d.s_offset;
+                s.stencil_en = true;
+                auto sf = [](const P::Stencil& f) {
+                    return DrawState::StencilFace{f.func, f.fail, f.zfail, f.zpass, f.ref, f.mask, f.writemask};
+                };
+                s.st_front = sf(st.ds.front);
+                s.st_back = sf(st.ds.back);
+            }
         }
         s.depth_func = st.ds.depth_func;
         s.depth_write = st.ds.depth_write;
@@ -769,7 +912,10 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         d.graphics_info = "draw_failed";
         return false;
     }
-    if (pl.depth && pl.samples == 1 && s.depth_write) d.z_dirty = true;
+    if (pl.depth && pl.samples == 1) {
+        if (s.depth_write) d.z_dirty = true;
+        if (s.stencil_en && (st.ds.front.writemask || st.ds.back.writemask)) d.s_dirty = true;
+    }
     ++d.hw_draws;
     return true;
 }
@@ -1398,7 +1544,8 @@ bool qslot_alloc(Device& d, QuerySlot& s) {
 
 bool emit_zpass(Device& d, uint32_t off) {
     const uint64_t mc = d.mc + d.qpool + off;
-    const uint32_t pm4[4] = {pm4_type3(0x46, 3), 21u | (1u << 8), static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32)};
+    const uint32_t ev = (d.isa == Isa::kGfx11 ? 57u : 21u) | (1u << 8); // PIXEL_PIPE_STAT_DUMP on GFX11, ZPASS_DONE on GFX10
+    const uint32_t pm4[4] = {pm4_type3(0x46, 3), ev, static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32)};
     return gfx_ring_submit_async(d, d.gfx, pm4, 4, false);
 }
 
@@ -1483,6 +1630,7 @@ QueryState query_result(FbDev* self, P::Query* hq, bool wait, uint64_t& value) {
                 continue;
             }
             if (!q->fence) {
+                d.invalidate();
                 const auto* p = reinterpret_cast<const volatile uint32_t*>(d.vram + d.qpool + s.off);
                 auto u64 = [&](uint32_t w) { return abi::le32_to_cpu(p[w]) | (uint64_t{abi::le32_to_cpu(p[w + 1u])} << 32); };
                 if (q->stat >= 0) {

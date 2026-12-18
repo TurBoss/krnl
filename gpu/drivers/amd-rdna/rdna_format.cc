@@ -223,8 +223,8 @@ bool image_view(const P::Texture& t, uint64_t& offset, uint64_t& bytes, const ch
         return true;
     }
     else if (t.driver_layout || t.driver_zs || t.tiling) why = "texture layout";
-    else if (t.stencil) why = "stencil texture";
-    else if (!format_info(t.fmt) || !fi.bytes) why = "texture format";
+    else if (t.stencil && t.fmt != F::kZ24UnormS8Uint && t.fmt != F::kS8Uint) why = "stencil texture";
+    else if ((!t.stencil && !format_info(t.fmt)) || !fi.bytes) why = "texture format";
     else if (t.base_level >= t.levels) why = "texture levels";
     if (why) return false;
     const uint32_t level = t.base_level;
@@ -289,7 +289,8 @@ bool image_descriptor(Isa isa, const P::Texture& t, uint64_t mc, ImageView& out,
         d[6] = d[7] = 0;
         return true;
     }
-    const FormatInfo& f = *format_info(t.fmt);
+    const FormatInfo& f = *format_info(t.stencil ? (t.fmt == F::kZ24UnormS8Uint ? F::kR8G8B8A8Uint : F::kR8Uint) : t.fmt);
+    const uint32_t base_sel = t.stencil && t.fmt == F::kZ24UnormS8Uint ? 0x207u : f.sel; // byte 3 (A) -> R, 0, 0, 1
     const P::FmtInfo& fi = P::fmt_info(t.fmt);
     const uint32_t level = t.base_level, w = mip(t.width, level), h = mip(t.height, level);
     const bool is3d = t.target == abi::PipeTexTarget::k3D;
@@ -311,7 +312,7 @@ bool image_descriptor(Isa isa, const P::Texture& t, uint64_t mc, ImageView& out,
     uint32_t sel = 0;
     for (uint32_t i = 0; i < 4; ++i) {
         const uint8_t c = t.swizzle[i];
-        const uint32_t s = c <= abi::kPipeSwzA ? (f.sel >> (3 * c)) & 7 : c == abi::kPipeSwz1 ? 1 : 0;
+        const uint32_t s = c <= abi::kPipeSwzA ? (base_sel >> (3 * c)) & 7 : c == abi::kPipeSwz1 ? 1 : 0;
         sel |= s << (3 * i);
     }
     const uint64_t va = mc + out.offset;
@@ -328,6 +329,18 @@ bool image_descriptor(Isa isa, const P::Texture& t, uint64_t mc, ImageView& out,
     d[5] = 4u << 20; // PERF_MOD
     d[6] = d[7] = 0;
     return true;
+}
+
+void tiled_stencil_descriptor(Isa isa, uint64_t mc, uint32_t width, uint32_t height, uint32_t out[8]) {
+    const FormatInfo& f = *format_info(F::kR8Uint);
+    const bool gfx11 = isa == Isa::kGfx11;
+    out[0] = static_cast<uint32_t>(mc >> 8);
+    out[1] = static_cast<uint32_t>(mc >> 40) | (img_format(isa, f) << 20) | ((width - 1) << 30);
+    out[2] = ((width - 1) >> 2) | ((height - 1) << 14) | (gfx11 ? 0 : 1u << 31);
+    out[3] = f.sel | (24u << 20) | (9u << 28); // SW_64KB_Z_X, 2D, BASE=LAST=0
+    out[4] = 0;
+    out[5] = 4u << 20;
+    out[6] = out[7] = 0;
 }
 
 bool sampler_descriptor(Isa, const P::TexBinding& b, uint32_t out[4], const char*& why) {
