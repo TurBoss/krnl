@@ -149,7 +149,7 @@ constexpr uint8_t kUsseTestAluAnd  = 0x30u;
 constexpr uint32_t kMaxFragInsns = 384u;
 constexpr uint32_t kMaxFragSaDwords = 128u;
 constexpr uint32_t kMaxFragTexUnits = 4u;
-constexpr uint32_t kMaxDepTexUnits = 2u;
+constexpr uint32_t kMaxDepTexUnits = 4u;
 
 struct CompiledFrag {
     uint64_t code[kMaxFragInsns]{};

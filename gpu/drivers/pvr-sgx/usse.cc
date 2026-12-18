@@ -611,6 +611,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
     int cb_buf = -1;
     uint32_t max_cb_idx = 0u;
     bool has_kill = false;
+    bool has_deriv = false;
     int temp_from_in[24];
     for (uint32_t i = 0; i < 24u; ++i) temp_from_in[i] = -1;
 
@@ -696,6 +697,9 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
             case S::Op::kSign:
             case S::Op::kDdx:
             case S::Op::kDdy:
+                has_deriv = true;
+                if (!note_src(ins.src[0])) return fail(6u, static_cast<uint32_t>(ins.op));
+                break;
             case S::Op::kNot:
                 if (!note_src(ins.src[0])) return fail(6u, static_cast<uint32_t>(ins.op));
                 break;
@@ -835,7 +839,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
     }
 
     out.uses_color  = (color_in >= 0);
-    out.color_unpacked_f32 = (color_in >= 0 && ir.inputs[color_in].sem == S::Sem::kTexCoord);
+    out.color_unpacked_f32 = false; // Packed U8888 for SOPWM fast path; enabled below for general float path
     out.has_kill    = has_kill;
     out.color_input = (color_in >= 0) ? static_cast<uint32_t>(color_in) : 0u;
     out.ntex        = ntex;
@@ -864,7 +868,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
     //     Reduces Quake 1 world/lightmap/fullbright/model/HUD shaders from ~60 float insns & 44 temps -> 2-5 insns & 4 temps!
     if (dst_rgba) out.fast_bail = 0x01000000u;
     else if (has_kill) out.fast_bail = 0x02000000u;
-    else if (ndep_tex > 0u || out.color_unpacked_f32) out.fast_bail = 0x05000000u | ndep_tex;
+    else if (ndep_tex > 0u || has_deriv) out.fast_bail = 0x05000000u | ndep_tex;
     else if (cb_buf >= 0) out.fast_bail = 0x03000000u | (max_cb_idx & 0xFFFFu);
     else if (ntex == 0u || ntex > 3u) out.fast_bail = 0x04000000u | ntex;
     else {
@@ -1188,7 +1192,12 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
     }
 
     // 2. Compact register layout in temporary bank r[]:
-    //   Densely remap only actually referenced IR temps to keep ntemps minimal for SGX535 DMS concurrency!
+    //   On the general float path, iterate kTexCoord / kGeneric inputs as 4 raw unclamped F32 floats
+    //   in pa[0..3] (full IEEE-754 precision for GLSL varyings, negative KIL coords, dFdx/dFdy,
+    //   and dependent UVs), while keeping kColor / kPointCoord on the proven packed U8888 pa[0] path!
+    out.color_unpacked_f32 = (color_in >= 0) &&
+                             (ir.inputs[color_in].sem == S::Sem::kTexCoord ||
+                              ir.inputs[color_in].sem == S::Sem::kGeneric);
     uint8_t temp_slot[24]{};
     bool    temp_used[24]{};
     for (size_t i = 0; i < ir.code.size(); ++i) {
@@ -1222,7 +1231,9 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
         if (in.op != kUsseLimm && in.op != kUsseSopwm && in.repeat == 0u && in.mask == 0u) {
             in.mask = 1u;
         }
-        in.skipinv = 1u;
+        // When dFdx/dFdy is present, helper lanes in a 2x2 quad must compute values (skipinv=0)
+        // except on final output writes (matching usse_cg.c:419).
+        in.skipinv = (!has_deriv || in.dst.bank == kUsseOut || in.dst.bank == kUssePa) ? 1u : 0u;
         return append_insn(out, in);
     };
 

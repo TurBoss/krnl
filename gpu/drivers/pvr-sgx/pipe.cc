@@ -491,6 +491,15 @@ bool Pipe::copy_target_to_host() {
         const uint8_t* srow = src + static_cast<size_t>(y) * src_pitch;
         __builtin_memcpy(dst, srow, row_bytes);
     }
+    // Host memory for resident_color_ was just updated (e.g. FBO RTT): evict any stale tex_cache_ copies!
+    for (uint32_t i = 0u; i < tex_cache_count_; ) {
+        const auto& e = tex_cache_[i];
+        if (e.mem_start < s.mem.vram + s.mem.size && s.mem.vram < e.mem_start + e.mem_size) {
+            tex_cache_[i] = tex_cache_[--tex_cache_count_];
+        } else {
+            ++i;
+        }
+    }
     resident_valid_ = false;
     return true;
 }
@@ -681,7 +690,8 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
         decline_mask_ |= 1u << 16;
         return false;
     }
-    if (s.compare != abi::kPipeNone || s.unnormalized || s.cube_faces) {
+    if (s.compare != abi::kPipeNone || s.unnormalized || s.cube_faces ||
+        s.lod_bias < -3.875f || s.lod_bias > 4.0f) {
         decline_mask_ |= 1u << 18;
         return false;
     }
@@ -918,6 +928,7 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
     sd.vmode     = map_wrap(s.wrap[1], wrap_ok);
     sd.minfilter = (s.min == abi::PipeFilter::kLinear) ? kFilterLinear : kFilterNearest;
     sd.magfilter = (s.mag == abi::PipeFilter::kLinear) ? kFilterLinear : kFilterNearest;
+    sd.lod_bias  = lod_bias_code(s.lod_bias);
     sd.nlevels   = nlevels;
     sd.mipfilter = (use_twiddled && s.mip == abi::PipeMipFilter::kLinear) ? 1u : 0u;
     sd.twiddled  = use_twiddled ? 1u : 0u;
@@ -1279,9 +1290,23 @@ bool Pipe::append_clipped_geom(const P::State& st, const P::Draw& draw,
         (!(st.rs.flags & abi::kPipeRsFlatShade) || draw.prim == abi::PipePrim::kTriangles) &&
         (!draw.indexed || (!st.ib.restart && (st.ib.index_bytes == 2u || st.ib.index_bytes == 4u)))) {
         const uint32_t vs_sz = static_cast<uint32_t>(st.vs_ir->code.size());
+        uint32_t vs_sig = 2166136261u;
+        auto vs_mix = [&](uint32_t v) { vs_sig = (vs_sig ^ v) * 16777619u; };
+        vs_mix(st.vs_ir->temps);
+        vs_mix(static_cast<uint32_t>(st.vs_ir->inputs.size()));
+        vs_mix(static_cast<uint32_t>(st.vs_ir->outputs.size()));
+        for (const auto& io : st.vs_ir->inputs) vs_mix((static_cast<uint32_t>(io.sem) << 16) | io.index);
+        for (const auto& io : st.vs_ir->outputs) vs_mix((static_cast<uint32_t>(io.sem) << 16) | io.index);
+        for (uint32_t imm : st.vs_ir->imm) vs_mix(imm);
+        for (const auto& ins : st.vs_ir->code) {
+            vs_mix((static_cast<uint32_t>(ins.op) << 24) | (static_cast<uint32_t>(ins.dst.file) << 16) |
+                   (ins.dst.index << 4) | ins.dst.mask);
+            vs_mix((static_cast<uint32_t>(ins.src[0].file) << 24) | (ins.src[0].index << 8) | ins.src[0].swizzle);
+        }
         FastVsDesc* fvd = nullptr;
         for (uint32_t i = 0u; i < fast_vs_count_; ++i) {
-            if (fast_vs_cache_[i].vs_ir == st.vs_ir && fast_vs_cache_[i].ir_code_size == vs_sz) {
+            if (fast_vs_cache_[i].vs_ir == st.vs_ir && fast_vs_cache_[i].ir_code_size == vs_sz &&
+                fast_vs_cache_[i].ir_sig == vs_sig) {
                 fvd = &fast_vs_cache_[i];
                 break;
             }
@@ -1290,6 +1315,7 @@ bool Pipe::append_clipped_geom(const P::State& st, const P::Draw& draw,
             FastVsDesc d{};
             d.vs_ir = st.vs_ir;
             d.ir_code_size = vs_sz;
+            d.ir_sig = vs_sig;
             const auto& vs = *st.vs_ir;
             if (vs.stage == S::Stage::kVertex && vs.images.empty() && vs.sbufs.empty() &&
                 vs.temps <= 16u && vs.outputs.size() <= 8u) {
@@ -1760,9 +1786,11 @@ Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
             // pass_clear_scissored_ prevents later unscissored draws from widening RENDBOX.
             const uint32_t vpw = static_cast<uint32_t>(st.vp.w < 0.0f ? -st.vp.w : st.vp.w);
             const uint32_t vph = static_cast<uint32_t>(st.vp.h < 0.0f ? -st.vp.h : st.vp.h);
-            const bool all_aligned = ((sc.x | sc.y | sc.w | sc.h) & 15u) == 0u;
-            const bool win_vp_clear = ((sc.x | sc.w) & 15u) == 0u && vpw == sc.w && vph == sc.h;
-            if (clear_stn || (!all_aligned && !win_vp_clear)) {
+            // Accept sub-rect scissored clear ONLY for bottom-left window viewport clears
+            // (e.g. tyr-glquake 800x600 on 1600x768 -> x=0, y=168..768) where no draw touches outside.
+            const bool win_vp_clear = (sc.x == 0u) && (sc.y + sc.h == c.height) &&
+                                      ((sc.w & 15u) == 0u) && vpw == sc.w && vph == sc.h;
+            if (clear_stn || !win_vp_clear) {
                 return Result::kDeclined;
             }
             clear_sc_en = true;
@@ -1779,6 +1807,9 @@ Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
         } else {
             if (!flush(display, false)) return Result::kFailed;
         }
+    }
+    if (last_presented_valid_ && same_surface(last_presented_color_, c)) {
+        last_presented_valid_ = false;
     }
     if (resident_valid_ && !same_surface(resident_color_, c)) {
         if (resident_presented_ || pending_present_) {
@@ -1938,13 +1969,18 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
 
     // 2. Look up pre-compiled USSE fragment shader in cross-frame cache (skips IR compilation + upload!).
     const uint32_t ir_sz = static_cast<uint32_t>(st.fs_ir->code.size());
-    uint32_t ir_sig = (static_cast<uint32_t>(st.fs_ir->temps) << 16) |
-                      (static_cast<uint32_t>(st.fs_ir->inputs.size()) << 8) |
-                      static_cast<uint32_t>(st.fs_ir->imm.size() & 0xFFu);
-    if (ir_sz > 0u) {
-        ir_sig ^= (static_cast<uint32_t>(st.fs_ir->code[0].op) << 24) ^
-                  (static_cast<uint32_t>(st.fs_ir->code[ir_sz - 1u].op) << 12) ^
-                  (static_cast<uint32_t>(st.fs_ir->code[ir_sz >> 1].op) << 4);
+    uint32_t ir_sig = 2166136261u;
+    auto fs_mix = [&](uint32_t v) { ir_sig = (ir_sig ^ v) * 16777619u; };
+    fs_mix(st.fs_ir->temps);
+    fs_mix(static_cast<uint32_t>(st.fs_ir->inputs.size()));
+    fs_mix(static_cast<uint32_t>(st.fs_ir->imm.size()));
+    for (const auto& io : st.fs_ir->inputs) fs_mix((static_cast<uint32_t>(io.sem) << 16) | io.index);
+    for (uint32_t imm : st.fs_ir->imm) fs_mix(imm);
+    for (const auto& ins : st.fs_ir->code) {
+        fs_mix((static_cast<uint32_t>(ins.op) << 24) | (static_cast<uint32_t>(ins.dst.file) << 16) |
+               (ins.dst.index << 8) | (ins.dst.mask << 4) | (ins.unit & 0xFu));
+        fs_mix((static_cast<uint32_t>(ins.src[0].file) << 24) | (ins.src[0].index << 8) | ins.src[0].swizzle);
+        fs_mix((static_cast<uint32_t>(ins.src[1].file) << 24) | (ins.src[1].index << 8) | ins.src[1].swizzle);
     }
     const uint32_t blend_key = (blend.enable ? 1u : 0u) |
                                (static_cast<uint32_t>(blend.mask & 0xFu) << 1) |
@@ -2297,6 +2333,10 @@ Result Pipe::present(fb::FbDev* display, uintptr_t start, uint32_t pitch, const 
             pending_present_rect_      = r;
             pending_present_stride_px_ = resident_stride_px_;
             resident_presented_        = true;
+            last_presented_valid_      = true;
+            last_presented_display_    = display;
+            last_presented_color_      = resident_color_;
+            last_presented_rect_       = r;
             ++hw_presents_;
             return Result::kSubmitted;
         }
@@ -2316,7 +2356,11 @@ Result Pipe::present(fb::FbDev* display, uintptr_t start, uint32_t pitch, const 
         return Result::kDeclined;
     }
     prof_present_us_ += dev_->time_us() - t_pres0;
-    resident_presented_ = true;
+    resident_presented_     = true;
+    last_presented_valid_   = true;
+    last_presented_display_ = display;
+    last_presented_color_   = resident_color_;
+    last_presented_rect_    = r;
     ++hw_presents_;
     return Result::kSubmitted;
 }
@@ -2333,6 +2377,30 @@ bool Pipe::resolve(fb::FbDev* display, uintptr_t start, uint64_t bytes) {
     }
     if (resident_valid_ && overlaps_mem(resident_color_.mem, start, bytes)) {
         if (!copy_target_to_host()) return false;
+        if (last_presented_valid_ && overlaps_mem(last_presented_color_.mem, start, bytes)) {
+            last_presented_valid_ = false;
+        }
+    } else if (last_presented_valid_ && overlaps_mem(last_presented_color_.mem, start, bytes)) {
+        // GL_FRONT readback after SwapBuffers: sync scanout and copy the presented rect back to the front BO.
+        if (!complete_pending_3d(true, 1u << 2)) return false;
+        const auto* disp = last_presented_display_ ? last_presented_display_ : display;
+        const auto& s = last_presented_color_;
+        const auto& r = last_presented_rect_;
+        if (disp && disp->pixels && fb::raster32::valid_surface(s) &&
+            r.x < disp->width && r.y < disp->height && r.x < s.width && r.y < s.height) {
+            const uint32_t cw = (r.w < disp->width - r.x) ? r.w : (disp->width - r.x);
+            const uint32_t ch = (r.h < disp->height - r.y) ? r.h : (disp->height - r.y);
+            const uint32_t rw = (cw < s.width - r.x) ? cw : (s.width - r.x);
+            const uint32_t rh = (ch < s.height - r.y) ? ch : (s.height - r.y);
+            const auto* fb_base = reinterpret_cast<const volatile uint8_t*>(disp->pixels);
+            for (uint32_t y = 0u; y < rh; ++y) {
+                const auto* srow = reinterpret_cast<const volatile uint32_t*>(
+                    fb_base + static_cast<size_t>(r.y + y) * disp->pitch + static_cast<size_t>(r.x) * 4u);
+                auto* drow = reinterpret_cast<uint32_t*>(fb::raster32::at(s, r.x, r.y + y));
+                for (uint32_t x = 0u; x < rw; ++x) drow[x] = srow[x];
+            }
+        }
+        last_presented_valid_ = false;
     }
     if (resident_depth_valid_ && overlaps_mem(resident_zs_.mem, start, bytes)) {
         if (!copy_depth_to_host()) return false;
@@ -2341,6 +2409,9 @@ bool Pipe::resolve(fb::FbDev* display, uintptr_t start, uint64_t bytes) {
 }
 
 void Pipe::discard(fb::FbDev* display, uintptr_t start, uint64_t bytes) {
+    if (last_presented_valid_ && overlaps_mem(last_presented_color_.mem, start, bytes)) {
+        last_presented_valid_ = false;
+    }
     if (pass_active_ && (overlaps_mem(pass_color_.mem, start, bytes) ||
                          overlaps_mem(pass_zs_.mem, start, bytes))) {
         (void)flush(display, false);

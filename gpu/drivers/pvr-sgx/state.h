@@ -106,7 +106,18 @@ struct SurfaceDesc {
     uint32_t twiddled = 0u;
     uint32_t gamma = 0u;
     uint32_t chanrep = 0u;
+    uint32_t lod_bias = 31u; // EURASIA_PDS_DOUTT0_DADJUST: 3.3 signed fixed + 31 (31 = 0.0)
 };
+
+inline uint32_t lod_bias_code(float bias) {
+    if (bias <= -3.875f) return 0u;
+    if (bias >= 4.0f) return 63u;
+    const float scaled = bias * 8.0f + 31.0f;
+    const int32_t v = static_cast<int32_t>(scaled + (scaled >= 0.0f ? 0.5f : -0.5f));
+    if (v <= 0) return 0u;
+    if (v >= 63) return 63u;
+    return static_cast<uint32_t>(v);
+}
 
 inline bool tex_state_mode(uint32_t& w0, uint32_t& w1, const SurfaceDesc& s, uint32_t mode = kTexCtlCapture) {
     static constexpr uint32_t kAddrCode[4] = { 0u, 2u, 7u, 1u };
@@ -120,7 +131,8 @@ inline bool tex_state_mode(uint32_t& w0, uint32_t& w1, const SurfaceDesc& s, uin
     }
 
     const uint32_t base = (mode == kTexCtlXpsb) ? 0x001E0002u : 0x03FE0000u;
-    w0 = base
+    w0 = (base & ~0x07E00000u)
+       | ((s.lod_bias & 0x3Fu) << 21)
        | ((kAddrCode[s.umode] << 6) & 0x000001C0u)
        | ((kAddrCode[s.vmode] << 3) & 0x00000038u)
        | ((s.minfilter << 10) & 0x00000C00u)

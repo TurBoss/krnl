@@ -100,6 +100,12 @@ private:
     gpu::pipe::Rect     pending_present_rect_{};
     uint32_t            pending_present_stride_px_ = 0u;
 
+    // Last presented front-buffer surface (allows zero-cost GL_FRONT readback after SwapBuffers)
+    bool                last_presented_valid_ = false;
+    fb::FbDev*          last_presented_display_ = nullptr;
+    gpu::pipe::Surface  last_presented_color_{};
+    gpu::pipe::Rect     last_presented_rect_{};
+
     // Per-frame bump allocators into Device's DMA buffers
     FrameDrawDesc       draws_[kMaxFrameDraws]{};
     uint32_t            ndraws_ = 0u;
@@ -136,6 +142,7 @@ private:
     struct FastVsDesc {
         const gpu::shader::Module* vs_ir = nullptr;
         uint32_t ir_code_size = 0u;
+        uint32_t ir_sig = 0u;
         bool     valid = false;
         uint16_t mvp_cb = 0u;
         uint16_t mvp_vec4 = 0u; // 4 consecutive column-major vec4s
