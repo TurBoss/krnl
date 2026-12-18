@@ -49,7 +49,8 @@ struct Host {
     bool wait(Done done, uint32_t timeout_us = 250000u) {
         // Drain a ready FIFO without entering the kernel between words.
         uint64_t start = 0;
-        for (uint32_t spin = 0; spin < 4000000; ++spin) {
+        const uint32_t max_spins = timeout_us > 250000u ? 16000000u : 4000000u;
+        for (uint32_t spin = 0; spin < max_spins; ++spin) {
             if (done()) return true;
             if ((spin & 127u) != 127u) continue;
             const uint64_t now = io.now_us();

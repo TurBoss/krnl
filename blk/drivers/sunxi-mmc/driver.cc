@@ -139,7 +139,7 @@ bool media_ready(BlkDev* dev, abi::IoRing& ring, bool online) {
     sd->host.blocks = 0;
     sd->use_dma = sd->dma.bytes != 0;
     if (!sd->configure(ring, sd->host.module_hz > 25000000u) || !sd->present(ring)) {
-        sd->retry_at = now + 1000000u;
+        sd->retry_at = usr::clock_us(ring) + 1000000u;
         return false;
     }
     sd->retry_at = 0;
