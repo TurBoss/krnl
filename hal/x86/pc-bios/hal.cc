@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "hal/hal.h"
+#include "abi/vdso.h"
 #include "../../common/x86_fault.h"
 #include "../../common/acpi.h"
 #include "../../common/aspace_registry.h"
@@ -185,6 +186,7 @@ struct alignas(64) Cpu {
     TrapFrame* task;
     hal::TaskContext* ctx;
     hal::AspaceId aspace;        // address space of the current task
+    bool sysenter_tf;            // user EFLAGS.TF was set on SYSENTER/SYSCALL entry
     hal::AspaceId loaded_aspace; // address space in CR3
     bool tss_io_open;
     uint64_t clock_checked; // of CycleClock::check()
@@ -803,6 +805,29 @@ hal::x86::TscRefClock g_clock{g_clock_hw};
 
 bool ref_active() { return g_hpet.active || g_pm_timer.active; }
 uint64_t ref_freq_hz() { return g_hpet.active ? g_hpet.freq_hz : g_pm_timer.active ? hal::PmTimerState::kFreqHz : kPitBaseHz; }
+
+void vdso_publish_clock(uint32_t mult, uint32_t shift, uint64_t cycles, uint64_t ticks) {
+    static_assert(abi::kX86VdsoClockOffset + sizeof(abi::VdsoClockData) <= 4096u);
+    auto* v = reinterpret_cast<abi::VdsoClockData*>(&g_vdso_page[abi::kX86VdsoClockOffset]);
+    const uint32_t s = __atomic_load_n(&v->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&v->seq, s + 1u, __ATOMIC_RELEASE);
+    uint32_t mode = 0u;
+    if (mult != 0u) {
+        switch (g_clock_hw.read_mode) {
+        case hal::x86::TscReadMode::kRdtscp:      mode = static_cast<uint32_t>(abi::VdsoTscMode::kRdtscp); break;
+        case hal::x86::TscReadMode::kLfenceRdtsc: mode = static_cast<uint32_t>(abi::VdsoTscMode::kLfenceRdtsc); break;
+        default:                                  mode = static_cast<uint32_t>(abi::VdsoTscMode::kRdtsc); break;
+        }
+    }
+    v->tsc_mode = mode;
+    v->mult = mult;
+    v->shift = shift;
+    v->freq_hz = static_cast<uint32_t>(ref_freq_hz());
+    v->base_cycles = cycles;
+    v->base_ticks = ticks;
+    __atomic_store_n(&v->magic, abi::kVdsoClockMagic, __ATOMIC_RELEASE);
+    __atomic_store_n(&v->seq, s + 2u, __ATOMIC_RELEASE);
+}
 
 void init_hpet() {
     if (g_acpi.hpet_base >= 0xFEC00000ULL && g_acpi.hpet_base <= 0xFEFFF000ULL) {
@@ -1516,6 +1541,11 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     }
 
     if (frame->vector == 0x80) {
+        if (me.sysenter_tf) {
+            me.sysenter_tf = false;
+            frame->eflags |= 0x100u;
+            if (caller) caller->eflags |= 0x100u;
+        }
         if (g_callbacks && g_callbacks->on_syscall) {
             intptr_t res = g_callbacks->on_syscall(frame->eax, frame->ebx, frame->ecx, frame->edx);
             if (caller && me.task == caller) caller->eax = static_cast<uint32_t>(res);
@@ -1538,6 +1568,13 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     }
 
     if (!from_user) {
+        // Intel SYSENTER / AMD 32-bit SYSCALL do not clear EFLAGS.TF on Ring 0 entry,
+        // firing a Ring 0 #DB right after the first instruction of the entry stub.
+        if (frame->vector == 1 && (frame->eflags & 0x100u)) {
+            frame->eflags &= ~0x100u;
+            me.sysenter_tf = true;
+            return;
+        }
         uintptr_t ip = static_cast<uintptr_t>(frame->eip);
         if (hal::x86::rdmsr_fixup(&ip)) {
             frame->eip = ip;
@@ -1602,6 +1639,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
     init_hpet();
     init_pm_timer();
     init_idt_and_pic();
+    g_clock.set_publish_hook(vdso_publish_clock);
     bool tsc_armed = false;
     if (g_acpi.lapic_base >= 0xFEC00000ULL && g_acpi.lapic_base <= 0xFEFFF000ULL) {
         g_lapic.init_boot(static_cast<uint32_t>(g_acpi.lapic_base), !g_acpi.x2apic_opt_out && !hal::cmdline_has(g_cmdline, "nox2apic"));

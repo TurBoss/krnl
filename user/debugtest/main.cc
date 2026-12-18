@@ -669,7 +669,12 @@ void steps() {
     for (; n < 5000 && g_shared->value == 0; ++n) {
         const int32_t rc = s.step(s.pid(), ev);
         if (!check(rc == 0 && ev.kind == abi::kDebugStepped, "step", rc ? rc : static_cast<long>(ev.kind))) return;
-        if (!check((ev.pc != pc || kRepeats) && ev.pc >= info.code_lo && ev.pc < info.code_hi, "pc after a step", static_cast<long>(ev.pc - info.code_lo))) return;
+        const bool in_code = (ev.pc >= info.code_lo && ev.pc < info.code_hi)
+#if defined(__i386__)
+            || (ev.pc >= 0xFF000000u && ev.pc < 0xFF001000u) // 32-bit x86 syscall vDSO page
+#endif
+            ;
+        if (!check((ev.pc != pc || kRepeats) && in_code, "pc after a step", static_cast<long>(ev.pc - info.code_lo))) return;
         pc = ev.pc;
         calls += pc == code(answer);
     }
