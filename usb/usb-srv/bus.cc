@@ -362,6 +362,7 @@ void platform_hosts(uint32_t kind) {
         abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&info),
                                   sizeof(info), abi::kDevMapPlatform, 109);
         q.aux[0] = i;
+        q.aux[1] = kind;
         const int32_t rc = usr::ring_call(g_ring, q);
         if (rc == abi::kErrNoEnt) return;
         if (rc != 0 || info.kind != kind) continue;

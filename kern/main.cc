@@ -7053,6 +7053,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         if (!(t->caps & cap)) return abi::kErrPerm;
         if (sqe.op_flags == abi::kDevMapMediaPresent)
             return dev.media_present ? static_cast<int32_t>(dev.media_present()) : static_cast<int32_t>(abi::kErrNotImpl);
+        if (sqe.aux[1] && dev.kind != sqe.aux[1]) return abi::kErrPerm;
         if (sqe.len != sizeof(abi::PlatformDevInfo)) return abi::kErrInval;
         const uint64_t page = g_boot->page_size, offset = dev.phys & (page - 1u);
         hal::VirtAddr va = 0;

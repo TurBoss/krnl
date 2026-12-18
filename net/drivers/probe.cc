@@ -183,6 +183,7 @@ struct Scan {
             abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&dev),
                                       sizeof(dev), abi::kDevMapPlatform, 100);
             q.aux[0] = i;
+            q.aux[1] = abi::kPlatformSun8iEmac;
             const int32_t rc = usr::ring_call(ring, q);
             if (rc == abi::kErrNoEnt) break;
             if (rc == 0 && dev.kind == abi::kPlatformSun8iEmac) {

@@ -123,6 +123,7 @@ void probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
             abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&dev),
                                       sizeof(dev), abi::kDevMapPlatform, 100);
             q.aux[0] = i;
+            q.aux[1] = abi::kPlatformSunxiMmc;
             const int32_t rc = usr::ring_call(ring, q);
             if (rc == abi::kErrNoEnt) break;
             if (rc == 0 && dev.kind == abi::kPlatformSunxiMmc) (void)f.add(probe_sunxi_mmc(ring, dev, i), kNoPci);

@@ -1121,6 +1121,7 @@ void attach_mali400(abi::IoRing& ring, FbDev& display) {
         abi::Sqe map = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&info),
                                     sizeof(info), abi::kDevMapPlatform, 110);
         map.aux[0] = i;
+        map.aux[1] = abi::kPlatformMali400;
         const int32_t rc = usr::ring_call(ring, map);
         if (rc == abi::kErrNoEnt) return;
         if (rc != 0 || info.kind != abi::kPlatformMali400 ||

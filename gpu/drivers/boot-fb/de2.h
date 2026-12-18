@@ -87,6 +87,7 @@ inline void attach(abi::IoRing& ring, FbDev& fb, uint64_t spare, uint32_t span) 
         auto sqe = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&info),
                                  sizeof(info), abi::kDevMapPlatform, 112);
         sqe.aux[0] = i;
+        sqe.aux[1] = abi::kPlatformA64De2Mixer1;
         const int32_t rc = usr::ring_call(ring, sqe);
         if (rc == abi::kErrNoEnt) return;
         if (rc || info.kind != abi::kPlatformA64De2Mixer1) continue;
