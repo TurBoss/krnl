@@ -213,7 +213,18 @@ void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c, ByteQueue* rx_stage = n
 #endif
 }
 
+abi::IoRing* g_cons_ring = nullptr;
+int32_t g_klog_fd = -1;
+bool g_com1_absent = false;
+
 void hw_write(const abi::ConsoleDevInfo& dev, const char* s, size_t len, ByteQueue* rx_stage = nullptr) {
+#if defined(__i386__) || defined(__x86_64__)
+    if (g_com1_absent && g_klog_fd >= 0 && g_cons_ring && dev.kind == abi::kConsoleCom1Io && len > 0) {
+        (void)usr::ring_call(*g_cons_ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_klog_fd),
+                                                         reinterpret_cast<uintptr_t>(s), len, 0, 29));
+        return;
+    }
+#endif
     for (size_t i = 0; i < len; ++i) {
         if (s[i] == '\n') hw_putc_raw(dev, '\r', rx_stage);
         hw_putc_raw(dev, s[i], rx_stage);
@@ -834,6 +845,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     uarts[0].dev = dev;
     uarts[0].present = true;
     uarts[0].tty.echo = true;
+    g_cons_ring = &ring;
+#if defined(__i386__) || defined(__x86_64__)
+    if (dev.kind == abi::kConsoleCom1Io && dev.io_port != 0) {
+        uint8_t lsr = 0;
+        asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(dev.io_port + 5)));
+        if (lsr == 0xFFu) {
+            g_com1_absent = true;
+            g_klog_fd = usr::p9_open(ring, "/dev/klog", abi::kOpenWrite);
+        }
+    }
+#endif
 
     static constexpr uint16_t kComPorts[kMaxUarts] = {0x3F8u, 0x2F8u, 0x3E8u, 0x2E8u};
     static constexpr uint32_t kComIrqs[kMaxUarts]  = {4u, 3u, 4u, 3u};
