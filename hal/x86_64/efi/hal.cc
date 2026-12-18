@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "hal/hal.h"
+#include "abi/vdso.h"
 #include "../../common/acpi.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/x86_fault.h"
@@ -952,6 +953,45 @@ bool g_clock_from_pit = false; // no HPET and no usable cycle counter: only the 
 hal::x86::LapicTimer g_lapic_timer;
 constinit const hal::x86::TscAndHpet g_clock_hw{g_hpet};
 constinit hal::x86::TscClock g_clock{g_clock_hw};
+alignas(4096) uint8_t g_vdso_page[4096]{};
+
+void vdso_publish_clock(uint32_t mult, uint32_t shift, uint64_t cycles, uint64_t ticks) {
+    auto* v = reinterpret_cast<abi::VdsoClockData*>(&g_vdso_page[0]);
+    const uint32_t freq_hz = static_cast<uint32_t>(g_hpet.freq_hz);
+    uint32_t mode = 0u, ns_mult = 0u, ns_shift = 0u, base_nsec = 0u;
+    uint64_t base_sec = 0u;
+    if (mult != 0u && freq_hz != 0u) {
+        uint64_t q = abi::divmod_u64_u32(static_cast<uint64_t>(mult) * 1000000000ULL, freq_hz);
+        ns_shift = shift;
+        while (q >= (1ULL << 32) && ns_shift > 0u) {
+            q >>= 1;
+            --ns_shift;
+        }
+        while (q != 0ULL && q < (1ULL << 31) && ns_shift < 63u) {
+            q <<= 1;
+            ++ns_shift;
+        }
+        if (q != 0ULL && q < (1ULL << 32)) {
+            ns_mult = static_cast<uint32_t>(q);
+            uint32_t rem = 0;
+            base_sec = abi::divmod_u64_u32(ticks, freq_hz, &rem);
+            uint32_t rem_us = 0;
+            const uint64_t bus = abi::divmod_u64_u32(static_cast<uint64_t>(rem) * 1000000ULL, freq_hz, &rem_us);
+            base_nsec = static_cast<uint32_t>(bus * 1000ULL + abi::divmod_u64_u32(static_cast<uint64_t>(rem_us) * 1000ULL, freq_hz));
+            mode = static_cast<uint32_t>(abi::VdsoTscMode::kRdtscp);
+        }
+    }
+    const uint32_t s = __atomic_load_n(&v->seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&v->seq, s + 1u, __ATOMIC_RELEASE);
+    v->tsc_mode = mode;
+    v->ns_mult = ns_mult;
+    v->ns_shift = ns_shift;
+    v->base_nsec = base_nsec;
+    v->base_cycles = cycles;
+    v->base_sec = base_sec;
+    __atomic_store_n(&v->magic, abi::kVdsoClockMagic, __ATOMIC_RELEASE);
+    __atomic_store_n(&v->seq, s + 2u, __ATOMIC_RELEASE);
+}
 // g_callbacks declared above for dynamic page-table allocation.
 
 inline uint64_t rdtsc64() {
@@ -2157,6 +2197,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     init_idt_and_pic();
     const uint64_t apic_base = rdmsr(0x1Bu) & 0x000FFFFFFFFFF000ULL; // IA32_APIC_BASE
     g_lapic.init_boot(apic_base, !g_acpi.x2apic_opt_out && !hal::cmdline_has(g_cmdline, "nox2apic"));
+    g_clock.set_publish_hook(vdso_publish_clock);
     const bool tsc = g_hpet.active && hal::x86::use_cycles(g_clock, hal::x86::native_source(), g_cmdline);
     if (tsc) g_clock.begin();
     g_lapic_timer.calibrate(g_lapic, g_hpet, g_hpet.active ? g_hpet.freq_hz : kPitBaseHz);
@@ -2281,6 +2322,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .fb_width = g_gop_fb_w,
         .fb_height = g_gop_fb_h,
         .fb_pitch = g_gop_fb_pitch,
+        .vdso_pa = reinterpret_cast<hal::PhysAddr>(&g_vdso_page[0]),
         .fb_bpp = g_gop_fb_bpp,
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,

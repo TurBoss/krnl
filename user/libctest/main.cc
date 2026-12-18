@@ -9,6 +9,7 @@
 #include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/time.h"
+#include "abi/vdso.h"
 #include "libc/unistd.h"
 #include "libc/fcntl.h"
 #include "libc/dirent.h"
@@ -417,10 +418,50 @@ extern "C" int main(int argc, char** argv) {
     if (munmap(big, kBig) != 0 || !big_ok) return 5;
 #endif
 
+    // 11. vDSO high-resolution monotonic timer verification.
+    bool vdso_ok = true;
+    {
+        uint64_t s0 = 0, s1 = 0;
+        uint32_t ns0 = 0, ns1 = 0;
+        const bool active = abi::vdso_monotonic_timespec(&s0, &ns0);
+#if defined(__aarch64__) || defined(__riscv) || defined(__powerpc__) || defined(__sparc__)
+        if (!active) vdso_ok = false;
+#endif
+        if (active) {
+            uint64_t prev = s0 * 1000000000ULL + ns0;
+            for (int i = 0; i < 1000; ++i) {
+                uint64_t sc = 0;
+                uint32_t nsc = 0;
+                if (!abi::vdso_monotonic_timespec(&sc, &nsc) || nsc >= 1000000000u) {
+                    vdso_ok = false;
+                    break;
+                }
+                const uint64_t cur = sc * 1000000000ULL + nsc;
+                if (cur < prev) { vdso_ok = false; break; }
+                prev = cur;
+            }
+            usleep(15000);
+            if (!abi::vdso_monotonic_timespec(&s1, &ns1) || ns1 >= 1000000000u) {
+                vdso_ok = false;
+            } else {
+                const uint64_t t0 = s0 * 1000000000ULL + ns0;
+                const uint64_t t1 = s1 * 1000000000ULL + ns1;
+                const uint64_t dt_ns = t1 >= t0 ? (t1 - t0) : 0ULL;
+                struct timespec cg{};
+                const int cg_rc = clock_gettime(CLOCK_MONOTONIC, &cg);
+                const uint64_t t_cg = static_cast<uint64_t>(cg.tv_sec) * 1000000000ULL +
+                                      static_cast<uint64_t>(cg.tv_nsec);
+                if (dt_ns < 5000000ULL || dt_ns > 5000000000ULL || cg_rc != 0 || t_cg < t1) {
+                    vdso_ok = false;
+                }
+            }
+        }
+    }
+
     const struct {
         const char* name;
         bool ok;
-    } parts[] = {{"fp", fp_ok}, {"mem", mem_ok}, {"rng", rng_ok}, {"fs", fs_ok}, {"sock", sock_ok}, {"stdio", stdio_ok}, {"env", env_ok}, {"srv_sock", srv_sock_ok}, {"exec", exec_ok}, {"rf", rf_ok}, {"path_max", path_max_ok}};
+    } parts[] = {{"fp", fp_ok}, {"mem", mem_ok}, {"rng", rng_ok}, {"fs", fs_ok}, {"sock", sock_ok}, {"stdio", stdio_ok}, {"env", env_ok}, {"srv_sock", srv_sock_ok}, {"exec", exec_ok}, {"rf", rf_ok}, {"path_max", path_max_ok}, {"vdso", vdso_ok}};
     bool all = true;
     for (const auto& p : parts)
         if (!p.ok) printf("[libctest] %s failed\n", p.name), all = false;

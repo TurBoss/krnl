@@ -525,6 +525,13 @@ extern "C" char hal_bootargs[]; // filled by start.S
 extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
     set_primary_ctx(0);
 
+    // Clear %tick.NPT (bit 63) so user-mode `rd %tick` does not trap (0x11) for vDSO hrtimer.
+    {
+        uint64_t tick = 0;
+        asm volatile("rd %%tick, %0" : "=r"(tick));
+        asm volatile("wrpr %0, 0, %%tick" : : "r"(tick & 0x7FFFFFFFFFFFFFFFULL));
+    }
+
     // 128 MiB RAM: reserve [0x00000000, 0x02000000) (32 MiB for OpenBIOS + kernel), usable = 96 MiB.
     g_mem_regions[0] = hal::MemRegion{
         .base = 0x02000000ULL,

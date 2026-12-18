@@ -14,11 +14,27 @@ constexpr uintptr_t kX86VdsoAddr        = 0xFF000000u;
 constexpr uintptr_t kX86VdsoClockOffset = 0x40u;
 constexpr uint32_t  kVdsoClockMagic     = 0x4B564453u; // "KVDS"
 
+// Per-ISA fixed read-only vDSO clock page VA (top page of the user window on non-x86 ISAs).
+#if defined(__i386__)
+constexpr uintptr_t kVdsoClockAddr = kX86VdsoAddr + kX86VdsoClockOffset;
+#elif defined(__x86_64__)
+constexpr uintptr_t kVdsoClockAddr = 0x0000004FFFFFF000ULL; // 0x1000000000 + 256 GiB - 4 KiB
+#elif defined(__aarch64__) || defined(__riscv) || defined(__powerpc64__)
+constexpr uintptr_t kVdsoClockAddr = 0x000000103FFFF000ULL; // 0x1000000000 + 1 GiB - 4 KiB
+#elif defined(__powerpc__)
+constexpr uintptr_t kVdsoClockAddr = 0x1FEFF000u;           // 0x10000000 + 255 MiB - 4 KiB
+#elif defined(__sparc__)
+constexpr uintptr_t kVdsoClockAddr = 0x000000004FFFE000ULL; // 0x10000000 + 1 GiB - 8 KiB
+#else
+constexpr uintptr_t kVdsoClockAddr = 0u;
+#endif
+
 enum class VdsoTscMode : uint32_t {
     kNone        = 0,
     kRdtsc       = 1,
     kLfenceRdtsc = 2,
     kRdtscp      = 3,
+    kArchCounter = 4, // Fixed-frequency architectural counter (cntvct_el0, rdtime, mftb, %tick)
 };
 
 struct alignas(64) VdsoClockData {
@@ -28,14 +44,26 @@ struct alignas(64) VdsoClockData {
     uint32_t ns_mult;     // delta_ns = (delta_cycles * ns_mult) >> ns_shift
     uint32_t ns_shift;    // 0..63
     uint32_t base_nsec;   // nanoseconds [0..999999999] at calibration snapshot
-    uint64_t base_cycles; // TSC at calibration snapshot
+    uint64_t base_cycles; // hardware counter at calibration snapshot
     uint64_t base_sec;    // whole seconds at calibration snapshot
 };
 
-#if defined(__i386__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || \
+    defined(__riscv) || defined(__powerpc__) || defined(__sparc__)
 namespace vdso_detail {
 
-inline uint64_t read_tsc(uint32_t mode) {
+inline void cpu_relax() {
+#if defined(__i386__) || defined(__x86_64__)
+    asm volatile("pause" ::: "memory");
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#else
+    asm volatile("" ::: "memory");
+#endif
+}
+
+inline uint64_t read_counter(uint32_t mode) {
+#if defined(__i386__) || defined(__x86_64__)
     uint32_t lo = 0, hi = 0;
     if (mode == static_cast<uint32_t>(VdsoTscMode::kRdtscp)) {
         asm volatile(".byte 0x0f, 0x01, 0xf9" : "=a"(lo), "=d"(hi) : : "ecx", "memory");
@@ -45,6 +73,36 @@ inline uint64_t read_tsc(uint32_t mode) {
         asm volatile("rdtsc" : "=a"(lo), "=d"(hi) : : "memory");
     }
     return (static_cast<uint64_t>(hi) << 32) | lo;
+#elif defined(__aarch64__)
+    (void)mode;
+    uint64_t t = 0;
+    asm volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t) :: "memory");
+    return t;
+#elif defined(__riscv)
+    (void)mode;
+    uint64_t t = 0;
+    asm volatile("rdtime %0" : "=r"(t) :: "memory");
+    return t;
+#elif defined(__powerpc64__)
+    (void)mode;
+    uint64_t tb = 0;
+    asm volatile("mftb %0" : "=r"(tb) :: "memory");
+    return tb;
+#elif defined(__powerpc__)
+    (void)mode;
+    uint32_t hi1 = 0, lo = 0, hi2 = 0;
+    do {
+        asm volatile("mftbu %0" : "=r"(hi1) :: "memory");
+        asm volatile("mftb  %0" : "=r"(lo)  :: "memory");
+        asm volatile("mftbu %0" : "=r"(hi2) :: "memory");
+    } while (hi1 != hi2);
+    return (static_cast<uint64_t>(hi1) << 32) | lo;
+#elif defined(__sparc__)
+    (void)mode;
+    uint64_t t = 0;
+    asm volatile("rd %%tick, %0" : "=r"(t) :: "memory");
+    return t & ~(1ULL << 63);
+#endif
 }
 
 inline uint64_t scale_cycles(uint64_t cycles, uint32_t mult, uint32_t shift) {
@@ -59,12 +117,12 @@ inline uint64_t scale_cycles(uint64_t cycles, uint32_t mult, uint32_t shift) {
 } // namespace vdso_detail
 
 inline bool vdso_monotonic_timespec(uint64_t* out_sec, uint32_t* out_nsec) {
-    const auto* v = reinterpret_cast<const VdsoClockData*>(kX86VdsoAddr + kX86VdsoClockOffset);
+    const auto* v = reinterpret_cast<const VdsoClockData*>(kVdsoClockAddr);
     if (__atomic_load_n(&v->magic, __ATOMIC_ACQUIRE) != kVdsoClockMagic) return false;
     for (;;) {
         const uint32_t s0 = __atomic_load_n(&v->seq, __ATOMIC_ACQUIRE);
         if (s0 & 1u) {
-            asm volatile("pause" ::: "memory");
+            vdso_detail::cpu_relax();
             continue;
         }
         const uint32_t mode = v->tsc_mode;
@@ -78,7 +136,7 @@ inline bool vdso_monotonic_timespec(uint64_t* out_sec, uint32_t* out_nsec) {
             if (__atomic_load_n(&v->seq, __ATOMIC_RELAXED) == s0) return false;
             continue;
         }
-        const uint64_t c = vdso_detail::read_tsc(mode);
+        const uint64_t c = vdso_detail::read_counter(mode);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&v->seq, __ATOMIC_RELAXED) != s0) continue;
         const uint64_t delta_c = static_cast<int64_t>(c - base_cycles) > 0 ? (c - base_cycles) : 0ULL;

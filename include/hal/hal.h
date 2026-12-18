@@ -133,6 +133,7 @@ struct BootInfo {
     uint32_t fb_width = 0;
     uint32_t fb_height = 0;
     uint32_t fb_pitch = 0;     // Bytes per scanline
+    PhysAddr vdso_pa = 0;      // Optional HAL-owned vDSO clock page PA (0 = kernel allocates for fixed counter)
     uint32_t fb_bpp = 0;       // Bits per pixel
     VirtAddr dev_vbase = 0;    // Per-process device-mapping VA window for PCI BARs / framebuffers
     size_t   dev_vsize = 0;    // (0 = none, the kernel then carves device mappings from the user window)

@@ -956,6 +956,7 @@ extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
     asm volatile("msr cpacr_el1, %0; isb" : : "r"(cpacr) : "memory");
 
     asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
+    asm volatile("msr cntkctl_el1, %0; isb" : : "r"(2ULL)); // EL0VCTEN: allow EL0 reads of cntvct_el0
     if (!g_gic.init_cpu(cpu->gic, kLocalIrqs)) halt(); // stays offline
     cpu->entry(cpu->id);
     cpu_idle();
@@ -977,6 +978,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     g_gic.init_distributor(g_cpu[0].gic);
 
     asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
+    asm volatile("msr cntkctl_el1, %0; isb" : : "r"(2ULL)); // EL0VCTEN: allow EL0 reads of cntvct_el0
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 

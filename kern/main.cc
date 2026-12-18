@@ -9,6 +9,7 @@
 #include "abi/pci.h"
 #include "abi/ring.h"
 #include "abi/tty.h"
+#include "abi/vdso.h"
 #include "abi/syscall.h"
 #include "bytebuf.h"
 #include "idset.h"
@@ -47,6 +48,94 @@ volatile uint64_t g_timer_ticks = 0;
 // deadline, between ticks if need be.
 kern::SpinLock g_clock_lock;  // innermost
 uint64_t g_clock_start = 0;   // timer_now() at the start of the kernel: the counter may run since power-on
+hal::PhysAddr g_vdso_pa = 0;
+hal::VirtAddr g_vdso_va = 0;
+bool g_vdso_fixed_counter = false;
+uint32_t g_vdso_ns_mult = 0;
+uint32_t g_vdso_ns_shift = 0;
+uint32_t g_vdso_seq = 0;
+
+void vdso_update_fixed() {
+    if (!g_vdso_fixed_counter || g_vdso_pa == 0 || !g_hal || !g_hal->timer_now || !g_boot) return;
+    const uint64_t now = g_hal->timer_now();
+    const uint64_t elapsed = now >= g_clock_start ? (now - g_clock_start) : 0ULL;
+    const uint32_t freq_hz = static_cast<uint32_t>(g_boot->timer_freq_hz);
+    if (freq_hz == 0u) return;
+    uint32_t rem = 0;
+    const uint64_t sec = abi::divmod_u64_u32(elapsed, freq_hz, &rem);
+    uint32_t rem_us = 0;
+    const uint64_t bus = abi::divmod_u64_u32(static_cast<uint64_t>(rem) * 1000000ULL, freq_hz, &rem_us);
+    const uint32_t nsec = static_cast<uint32_t>(bus * 1000ULL + abi::divmod_u64_u32(static_cast<uint64_t>(rem_us) * 1000ULL, freq_hz));
+
+    const uint32_t s_odd = g_vdso_seq + 1u;
+    const uint32_t s_even = g_vdso_seq + 2u;
+    g_vdso_seq = s_even;
+
+    abi::VdsoClockData d{};
+    d.magic = abi::kVdsoClockMagic;
+    d.seq = s_odd;
+    d.tsc_mode = static_cast<uint32_t>(abi::VdsoTscMode::kArchCounter);
+    d.ns_mult = g_vdso_ns_mult;
+    d.ns_shift = g_vdso_ns_shift;
+    d.base_nsec = nsec;
+    d.base_cycles = now;
+    d.base_sec = sec;
+
+    // Seqlock write through phys_write: publish odd seq, body, then even seq.
+    g_hal->phys_write(g_vdso_pa + __builtin_offsetof(abi::VdsoClockData, seq), &s_odd, sizeof(s_odd));
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    g_hal->phys_write(g_vdso_pa, &d, sizeof(d));
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    g_hal->phys_write(g_vdso_pa + __builtin_offsetof(abi::VdsoClockData, seq), &s_even, sizeof(s_even));
+}
+
+void init_vdso_clock(const hal::BootInfo& boot) {
+#if !defined(__i386__)
+    if (abi::kVdsoClockAddr == 0u) return;
+    const hal::VirtAddr top_page = boot.user_vbase + boot.user_vsize - boot.page_size;
+    if (top_page != static_cast<hal::VirtAddr>(abi::kVdsoClockAddr)) return;
+    if (boot.vdso_pa != 0) {
+        g_vdso_pa = boot.vdso_pa;
+        g_vdso_va = top_page;
+        return;
+    }
+    const uint64_t freq64 = boot.timer_freq_hz;
+    if (freq64 == 0u || freq64 > 0xFFFFFFFFULL) return;
+    const uint32_t freq_hz = static_cast<uint32_t>(freq64);
+    const hal::PhysAddr pa = g_pmm.alloc_page(kern::PageUse::kKernel);
+    if (pa == 0) return;
+    g_hal->phys_zero(pa, boot.page_size);
+
+    // Compute (ns_mult, ns_shift) such that (cycles * ns_mult) >> ns_shift == cycles * 1e9 / freq_hz.
+    uint32_t shift = 20u;
+    uint64_t q = abi::divmod_u64_u32(1000000000ULL << shift, freq_hz);
+    while (q >= (1ULL << 32) && shift > 0u) {
+        q >>= 1;
+        --shift;
+    }
+    while (q != 0ULL && q < (1ULL << 31) && shift < 63u) {
+        q <<= 1;
+        ++shift;
+    }
+    if (q == 0ULL || q >= (1ULL << 32)) {
+        g_pmm.free_page(pa);
+        return;
+    }
+    g_vdso_pa = pa;
+    g_vdso_va = top_page;
+    g_vdso_ns_mult = static_cast<uint32_t>(q);
+    g_vdso_ns_shift = shift;
+    g_vdso_fixed_counter = true;
+    vdso_update_fixed();
+#else
+    (void)boot;
+#endif
+}
+
+bool map_vdso_page(hal::AspaceId aspace) {
+    if (g_vdso_va == 0 || g_vdso_pa == 0) return true;
+    return g_hal->aspace_map_page(aspace, g_vdso_va, g_vdso_pa, hal::kMapRead);
+}
 uint64_t g_clock_due = 0;     // timer_now() at the next tick
 uint64_t g_next_deadline = 0; // timer_now() at the earliest deadline, 0 without any
 uint64_t g_next_lazy = 0;     // of the waits that only a CPU with work ends
@@ -8203,7 +8292,7 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     if (frame > reserve / 2u) return abi::kErrTooBig;
     const size_t argc = argv.count();
     const size_t words = argc + envp.count() + 3u;
-    const hal::VirtAddr top = g_boot->user_vbase + g_boot->user_vsize;
+    const hal::VirtAddr top = g_boot->user_vbase + g_boot->user_vsize - (g_vdso_va != 0 ? page : 0u);
     const hal::VirtAddr str_va =
         (top - argv.bytes() - envp.bytes()) & ~static_cast<hal::VirtAddr>(sizeof(hal::Word) - 1u);
     const hal::VirtAddr env_va = str_va + argv.bytes();
@@ -8437,7 +8526,9 @@ struct DynamicElfStage {
     kern::ElfLoadResult elf{};
     abi::DynStartInfo dyn_info{};
     bool has_dyn = false;
-    if (!load_elf_with_interp(boot, aspace, elf_data, elf_size, pie_bias, &elf, &dyn_info, &has_dyn)) {
+    if (!load_elf_with_interp(boot, aspace, elf_data, elf_size, pie_bias, &elf, &dyn_info, &has_dyn) ||
+        !map_vdso_page(aspace)) {
+        elf.pages.free_all_and_clear(g_pmm);
         g_hal->aspace_destroy(aspace);
         if (release_lock) kern_lock_acquire();
         return false;
@@ -10251,6 +10342,11 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
         }
     }
 
+    if (!map_vdso_page(aspace)) {
+        reap_task(child);
+        return fork_failed("vdso", *parent);
+    }
+
     // Clone sealed immutable SHM mappings (shared .so text/rodata segments) into child.
     for (const kern::ShmRef& r : parent->vm.shms) {
         if (r.va == 0 || r.flags == 0) continue;
@@ -10405,7 +10501,9 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     kern::ElfLoadResult elf{};
     abi::DynStartInfo dyn_info{};
     bool has_dyn = false;
-    if (!load_elf_with_interp(*g_boot, new_aspace, elf_data, elf_size, pie_bias, &elf, &dyn_info, &has_dyn)) {
+    if (!load_elf_with_interp(*g_boot, new_aspace, elf_data, elf_size, pie_bias, &elf, &dyn_info, &has_dyn) ||
+        !map_vdso_page(new_aspace)) {
+        elf.pages.free_all_and_clear(g_pmm);
         g_hal->aspace_destroy(new_aspace);
         kern_lock_acquire();
         return abi::kErrInval;
@@ -11519,6 +11617,7 @@ void sample_load() {
         for (uint32_t n = 1; n < samples && g_load_avg[i] >= 2048u / (2048u - decay[i]); ++n) g_load_avg[i] = g_load_avg[i] * decay[i] / 2048;
         g_load_avg[i] = (g_load_avg[i] * decay[i] + 1024) / 2048 + active * (2048 - decay[i]);
     }
+    if (g_vdso_fixed_counter) vdso_update_fixed();
     log_clock_source(); // last: it lets go of the kernel lock
 }
 
@@ -12420,7 +12519,9 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     kern::ElfLoadResult loaded{};
     abi::DynStartInfo dyn_info{};
     bool has_dyn = false;
-    if (!load_elf_with_interp(boot, aspace, mod->data, mod->size, pie_bias, &loaded, &dyn_info, &has_dyn)) {
+    if (!load_elf_with_interp(boot, aspace, mod->data, mod->size, pie_bias, &loaded, &dyn_info, &has_dyn) ||
+        !map_vdso_page(aspace)) {
+        loaded.pages.free_all_and_clear(g_pmm);
         g_hal->aspace_destroy(aspace);
         if (release_lock) kern_lock_acquire();
         return false;
@@ -12617,6 +12718,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     }
     kwrite("\n");
 
+    init_vdso_clock(boot);
     ops.register_callbacks(&g_callbacks);
     if (ops.cpu_topology) ops.cpu_topology(&g_per_cpu[boot.boot_cpu_id].topo);
 
