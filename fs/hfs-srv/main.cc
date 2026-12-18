@@ -17,9 +17,9 @@ namespace {
 
 constexpr uint32_t kHfsRootCnid   = 2u;
 
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id) {
+char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t offset = 0, uint32_t len = 0) {
     static usr::ClientShmWindow w{};
-    return w.map(ring, shm_id);
+    return w.map(ring, shm_id, offset, len);
 }
 
 struct HfsExtent {
@@ -381,10 +381,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             if (!g_fids.open(fid)) {
                 rc = abi::kErrBadFd;
-            } else if (msg.shm_id == 0 || msg.len == 0 || msg.shm_offset > 4096u || msg.len > 4096u - msg.shm_offset) {
+            } else if (msg.shm_id == 0 || msg.len == 0) {
                 rc = abi::kErrInval;
             } else {
-                char* dst = map_client_shm(ring, msg.shm_id);
+                char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
                 if (!dst) {
                     rc = abi::kErrInval;
                 } else if (g_fids[fid - 1].is_ctl) {
