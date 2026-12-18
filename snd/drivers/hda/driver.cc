@@ -108,6 +108,12 @@ struct HdaAmpNode {
     uint8_t size;  // of a step in 0.25 dB
 };
 
+struct HdaOutPin {
+    uint8_t nid;
+    bool    hp_amp;   // headphone drive capable (Pin Control bit 7)
+    bool    has_eapd; // external amplifier power down capable (verb 0x70C)
+};
+
 struct HdaDev : SndDev {
     uintptr_t  mmio = 0;
     uintptr_t  osd = 0;
@@ -121,6 +127,11 @@ struct HdaDev : SndDev {
     uint8_t    outputs = 0;
     usr::Vec<HdaAmpNode> amps{}; // of the volume
     usr::Vec<uint8_t> dacs{};
+    usr::Vec<HdaOutPin> hp_pins{};  // jack-detectable headphone output pins
+    usr::Vec<HdaOutPin> spk_pins{}; // internal speaker / fixed output pins
+    int8_t     jack_state = -1;     // -1 = unknown, 0 = speakers, 1 = headphones
+    bool       jack_dirty = false;  // unsolicited jack event seen in RIRB
+    uint64_t   jack_us = 0;         // last jack-sense check timestamp
     uint32_t   rates = ~0u; // that all of them have
     uint16_t   rate_code = 0;
     uint32_t   write_pos = 0;
@@ -130,6 +141,7 @@ struct HdaDev : SndDev {
     uint64_t   looked_us = 0, filled_us = 0;
     enum : uint8_t { kIdle, kFilling, kRunning } state = kIdle;
 
+    bool auto_jack() const { return !hp_pins.empty() && !spk_pins.empty(); }
     uint32_t per_ms(uint32_t ms) const { return static_cast<uint32_t>(uint64_t{sample_rate} * 4u * ms / 1000u); }
     uint32_t ms(uint32_t bytes) const { return static_cast<uint32_t>(uint64_t{bytes} * 1000u / (sample_rate * 4u)) + 1u; }
 };
@@ -143,28 +155,78 @@ inline void w8(uintptr_t b, uintptr_t o, uint8_t v)   { *reinterpret_cast<volati
 inline void w16(uintptr_t b, uintptr_t o, uint16_t v) { *reinterpret_cast<volatile uint16_t*>(b + o) = abi::cpu_to_le16(v); hda_mb(); }
 inline void w32(uintptr_t b, uintptr_t o, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(b + o) = abi::cpu_to_le32(v); hda_mb(); }
 
+void hda_drain_unsol(HdaDev* d) {
+    const uint16_t rwp = r16(d->mmio, kHdaRirbWp) & d->rirb_mask;
+    while (d->rirb_rp != rwp) {
+        d->rirb_rp = static_cast<uint16_t>((d->rirb_rp + 1u) & d->rirb_mask);
+        const uint64_t entry = abi::le64_to_cpu(*reinterpret_cast<volatile uint64_t*>(&d->dma->rirb[d->rirb_rp]));
+        if (entry & (1ULL << 36)) d->jack_dirty = true; // RIRB_EX_UNSOL
+    }
+    w8(d->mmio, kHdaRirbSts, 0x05u);
+}
+
 bool hda_verb(HdaDev* d, uint8_t cad, uint8_t nid, uint32_t verb, uint32_t param, uint32_t* out_resp) {
     const uint32_t cmd = (static_cast<uint32_t>(cad & 0x0Fu) << 28) |
                          (static_cast<uint32_t>(nid & 0x7Fu) << 20) |
                          ((verb <= 0x0Fu) ? ((verb << 16) | (param & 0xFFFFu))
                                           : ((verb << 8) | (param & 0xFFu)));
+    hda_drain_unsol(d);
     d->corb_wp = static_cast<uint16_t>((d->corb_wp + 1u) & d->corb_mask);
-    d->rirb_rp = r16(d->mmio, kHdaRirbWp) & d->rirb_mask; // past a late answer to an earlier command
     d->dma->corb[d->corb_wp] = abi::cpu_to_le32(cmd);
     hda_mb();
     w16(d->mmio, kHdaCorbWp, d->corb_wp);
 
     for (uint32_t spin = 0; spin < 200000u; ++spin) {
         const uint16_t rwp = r16(d->mmio, kHdaRirbWp) & d->rirb_mask;
-        if (rwp != d->rirb_rp) {
+        while (rwp != d->rirb_rp) {
             d->rirb_rp = static_cast<uint16_t>((d->rirb_rp + 1u) & d->rirb_mask);
             const uint64_t entry = abi::le64_to_cpu(*reinterpret_cast<volatile uint64_t*>(&d->dma->rirb[d->rirb_rp]));
             w8(d->mmio, kHdaRirbSts, 0x05u); // Clear RINTFL | RIRBOIS
+            if (entry & (1ULL << 36)) {     // Skip unsolicited event; flag jack re-check
+                d->jack_dirty = true;
+                continue;
+            }
             if (out_resp) *out_resp = static_cast<uint32_t>(entry & 0xFFFFFFFFULL);
             return true;
         }
     }
     return false;
+}
+
+void hda_update_jack(HdaDev* d) {
+    if (!d->auto_jack()) return;
+    bool hp_plugged = false;
+    for (size_t i = 0; i < d->hp_pins.size(); ++i) {
+        uint32_t sense = 0;
+        if (hda_verb(d, d->cad, d->hp_pins[i].nid, 0xF09u, 0u, &sense) && (sense & 0x80000000u) != 0) {
+            hp_plugged = true;
+            break;
+        }
+    }
+    const int8_t next = hp_plugged ? 1 : 0;
+    d->jack_dirty = false;
+    if (next == d->jack_state) return;
+    d->jack_state = next;
+    for (size_t i = 0; i < d->spk_pins.size(); ++i) {
+        const HdaOutPin& p = d->spk_pins[i];
+        (void)hda_verb(d, d->cad, p.nid, 0x707u, hp_plugged ? 0x00u : 0x40u, nullptr);
+        if (p.has_eapd) (void)hda_verb(d, d->cad, p.nid, 0x70Cu, hp_plugged ? 0x00u : 0x02u, nullptr);
+    }
+    for (size_t i = 0; i < d->hp_pins.size(); ++i) {
+        const HdaOutPin& p = d->hp_pins[i];
+        (void)hda_verb(d, d->cad, p.nid, 0x707u, hp_plugged ? (p.hp_amp ? 0xC0u : 0x40u) : 0x00u, nullptr);
+        if (p.has_eapd) (void)hda_verb(d, d->cad, p.nid, 0x70Cu, hp_plugged ? 0x02u : 0x00u, nullptr);
+    }
+}
+
+void hda_check_jack(HdaDev* d, abi::IoRing& ring) {
+    if (!d->auto_jack()) return;
+    hda_drain_unsol(d);
+    const uint64_t now = usr::clock_us(ring);
+    if (d->jack_dirty || now - d->jack_us >= 500000u) {
+        d->jack_us = now;
+        hda_update_jack(d);
+    }
 }
 
 struct HdaWidget {
@@ -313,9 +375,18 @@ bool hda_setup_codec(HdaDev* d, uint8_t cad) {
                         hda_unmute_node(d, node, path[k].conn);
                         if (!volume) volume = volume_at(node);
                     }
-                    const bool headphone = (pin.pcfg >> 20 & 0xFu) == 2u && (pin.pcaps & 1u << 3);
+                    const uint32_t def_dev = (pin.pcfg >> 20) & 0xFu;
+                    const uint32_t conn = (pin.pcfg >> 30) & 0x3u;
+                    const bool headphone = def_dev == 2u && (pin.pcaps & 1u << 3);
+                    const bool has_eapd = (pin.pcaps & 1u << 16) != 0;
+                    const bool can_sense = (pin.pcaps & 1u << 2) != 0 && conn != 2u && (pin.pcfg & 1u << 8) == 0;
                     (void)hda_verb(d, cad, pin.nid, 0x707u, headphone ? 0xC0u : 0x40u, nullptr); // output, headphone amplifier
-                    if (pin.pcaps & 1u << 16) (void)hda_verb(d, cad, pin.nid, 0x70Cu, 0x02u, nullptr); // external amplifier on
+                    if (has_eapd) (void)hda_verb(d, cad, pin.nid, 0x70Cu, 0x02u, nullptr); // external amplifier on
+                    if (def_dev == 2u && can_sense) {
+                        (void)d->hp_pins.push(HdaOutPin{pin.nid, headphone, has_eapd});
+                    } else if (def_dev == 1u || conn == 2u) {
+                        (void)d->spk_pins.push(HdaOutPin{pin.nid, false, has_eapd});
+                    }
                     return true;
                 }
                 if ((src->wtype == 0x2u || src->wtype == 0x3u) && self(self, src, depth + 1u)) return true; // mixer, selector
@@ -345,6 +416,14 @@ bool hda_setup_codec(HdaDev* d, uint8_t cad) {
             (void)hda_verb(d, cad, afg, 0x717u, a.pins, nullptr); // as outputs
             (void)hda_verb(d, cad, afg, 0x715u, a.pins, nullptr); // that are high
         }
+    }
+    if (d->auto_jack()) {
+        // Enable unsolicited responses on the controller and headphone jack pins
+        w32(d->mmio, kHdaGctl, r32(d->mmio, kHdaGctl) | 0x100u);
+        for (size_t i = 0; i < d->hp_pins.size(); ++i) {
+            (void)hda_verb(d, cad, d->hp_pins[i].nid, 0x708u, 0x80u | static_cast<uint32_t>((i + 1u) & 0x3Fu), nullptr);
+        }
+        hda_update_jack(d);
     }
     return d->outputs != 0 && !d->dacs.failed();
 }
@@ -434,6 +513,7 @@ bool stream_wait(HdaDev* d, abi::IoRing& ring, uint32_t bytes) {
 
 int32_t hda_write_pcm(SndDev* self, abi::IoRing& ring, const void* pcm, size_t bytes) {
     auto* d = static_cast<HdaDev*>(self);
+    hda_check_jack(d, ring);
     const uint32_t size = static_cast<uint32_t>(bytes & ~size_t{3});
     if (!pcm || !size) return 0;
     if (d->state == HdaDev::kIdle) {
@@ -478,7 +558,9 @@ int32_t hda_write_pcm(SndDev* self, abi::IoRing& ring, const void* pcm, size_t b
 
 uint32_t hda_poll(SndDev* self, abi::IoRing& ring) {
     auto* d = static_cast<HdaDev*>(self);
-    if (d->state == HdaDev::kIdle) return 0;
+    hda_check_jack(d, ring);
+    const uint32_t jack_ms = d->auto_jack() ? 500u : 0u;
+    if (d->state == HdaDev::kIdle) return jack_ms;
     if (d->state == HdaDev::kFilling) {
         const uint64_t us = usr::clock_us(ring) - d->filled_us;
         if (us < kFillMs * 1000u) return kFillMs - static_cast<uint32_t>(us / 1000u);
@@ -486,8 +568,9 @@ uint32_t hda_poll(SndDev* self, abi::IoRing& ring) {
     }
     stream_follow(d, ring);
     const int32_t left = d->queued + static_cast<int32_t>(d->per_ms(kTailMs));
-    if (left <= 0) return (void)stream_stop(d, ring), 0u;
-    return d->ms(static_cast<uint32_t>(left));
+    if (left <= 0) return (void)stream_stop(d, ring), jack_ms;
+    const uint32_t play_ms = d->ms(static_cast<uint32_t>(left));
+    return (jack_ms && jack_ms < play_ms) ? jack_ms : play_ms;
 }
 
 uint32_t hda_set_rate(SndDev* self, abi::IoRing& ring, uint32_t rate) {
@@ -604,6 +687,7 @@ SndDev* probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     uint32_t id = 0;
     (void)hda_verb(d, d->cad, 0u, 0xF00u, 0u, &id);
     log.s("codec ").x(id >> 16, 4).s(":").x(id & 0xFFFFu, 4).s(", ").u(d->outputs).s(" outputs");
+    if (d->auto_jack()) log.s(", auto-jack (").s(d->jack_state == 1 ? "hp" : "spk").s(")");
     d->name       = "hda";
     d->hw_present = true;
     d->write_pcm  = hda_write_pcm;
