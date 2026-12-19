@@ -83,6 +83,54 @@ ends that.
 
 ### Packet capture
 
+#### Architecture
+
+```text
+ Native tcpdump                  Upstream tcpdump
+       |                                 |
+       |                         libpcap (BPF)
+       |                                 |
+       +----------------+----------------+
+                        |
+             /net/<interface>/capture
+                        |
+                     net-srv
+          RX, TX and loopback capture
+              per-open record queues
+                        |
+        +---------------+----------------+
+        |                                |
+  Built-in NIC                       ether-ipc
+        |                                |
+        |                     /dev/etherN/{data,ctl}
+        |                                |
+        |                         Isolated driver
+        |                                |
+     Hardware                         Hardware
+```
+
+Capture runs in `net-srv` at the point where all network drivers exchange frames
+with the stack. Ethernet interfaces report received and transmitted frames.
+Loopback reports each IP packet once, without an Ethernet header. The kernel
+already provides file operations, polling and last-close notifications.
+
+Each root-only open gets a 128 KiB circular queue, its own snapshot length and
+a cumulative drop counter. The server allows eight readers across all interfaces
+to bound memory and copying work. A full queue drops the incoming record for
+that reader only. With no readers, the interface skips the capture copy.
+
+Each record starts with the 24-byte versioned [CaptureHeader](../include/abi/capture.h)
+in native byte order, followed by the captured bytes. It carries a monotonic
+timestamp, original and captured lengths, drop count, link type and direction.
+Clients handle partial reads and convert records to PCAP. Upstream libpcap
+runs BPF in the client before truncating to the requested snapshot length.
+
+The data path and receive controls are separate. Built-in drivers change their
+receive filter through `NicDev::set_promisc`. For isolated drivers, `ether-ipc`
+uses `data` for frames and forwards filter changes through `ctl`. Both paths use
+the same hardware callback. See the receive mode details below for how readers
+share the filter and how the driver recovers on close.
+
 #### Native tcpdump
 
 The native `tcpdump` utility on the standard ext2 image reads live traffic as root and replays classic
