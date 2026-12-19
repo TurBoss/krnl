@@ -40,8 +40,7 @@
 
 /* x0 = physical address of Device Tree Blob (DTB). */
 _start:
-#ifdef KRNL_PINE_A64_PLUS
-    /* U-Boot validates the ARM64 Image header inside a Linux FIT payload. */
+    /* ARM64 Image header for firmware and direct handoff. */
     b    .Lboot
     nop
     .quad 0x200000                  /* Load offset from 0x40000000 */
@@ -52,8 +51,14 @@ _start:
     .quad 0
     .long 0x644d5241                /* ARM64 Image magic */
     .long 0
-.Lboot:
+    .ascii "KRNLFB01"
+    .long 0, 0                      /* File size and Adler-32, filled after objcopy */
+#ifdef KRNL_PINE_A64_PLUS
+    .ascii "PINE"
+#else
+    .ascii "VIRT"
 #endif
+.Lboot:
     enter_el1
 
     /* Build early TTBR0/TTBR1 tables (PC-relative physical addresses) mapping
@@ -250,3 +255,64 @@ hal_cpu_resume:
     ldp  x29, x30, [x0, #80]
     mov  x0,  #0
     ret
+
+/* Copied to an identity-mapped scratch page. No stack or references back
+ * into the old image once cache maintenance begins.
+ * x0 = DTB, x1 = staged image, x2 = file size, x3 = destination,
+ * x4 = end of destination including BSS, x5 = end of DTB. */
+.section .text, "ax"
+.balign 16
+.global hal_reboot_start, hal_reboot_end
+hal_reboot_start:
+    msr daifset, #0xf
+    msr cntp_ctl_el0, xzr
+    mrs x6, ctr_el0
+    ubfx x6, x6, #16, #4
+    mov x7, #4
+    lsl x7, x7, x6
+    mov x8, x1
+    add x9, x1, x2
+1:
+    dc civac, x8
+    add x8, x8, x7
+    cmp x8, x9
+    b.lo 1b
+    mov x8, x3
+2:
+    dc civac, x8
+    add x8, x8, x7
+    cmp x8, x4
+    b.lo 2b
+    sub x8, x7, #1
+    bic x8, x0, x8
+3:
+    dc civac, x8
+    add x8, x8, x7
+    cmp x8, x5
+    b.lo 3b
+    dsb sy
+    mrs x6, sctlr_el1
+    bic x6, x6, #1
+    bic x6, x6, #4
+    bic x6, x6, #(1 << 12)
+    msr sctlr_el1, x6
+    isb
+    tlbi vmalle1
+    dsb sy
+    isb
+    mov x8, x3
+4:
+    ldr x6, [x1], #8
+    str x6, [x8], #8
+    subs x2, x2, #8
+    b.hi 4b
+    dsb sy
+    ic iallu
+    dsb sy
+    isb
+    mov x6, x3
+    mov x1, xzr
+    mov x2, xzr
+    mov x3, xzr
+    br x6
+hal_reboot_end:

@@ -14,6 +14,8 @@
 #include "abi/syscall.h"
 #ifdef __x86_64__
 #include "bzimage.h"
+#elif defined(__aarch64__)
+#include "adler32.h"
 #endif
 #include "bytebuf.h"
 #include "idset.h"
@@ -988,7 +990,7 @@ void pci_stop_dma(PciDevice& d) {
     g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, d.cmd);
 }
 
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
 // The new PMM cannot honour a previous driver's retained DMA allocations.
 // Check under the kernel lock after init has stopped the device servers.
 // The HAL fences bus masters left by firmware before replacing the image.
@@ -2110,6 +2112,7 @@ inline hal::CpuId current_cpu() {
 
 // Answers requests of other CPUs; lock-free like the register read below.
 inline void service_mailbox(hal::CpuId cpu_id) {
+    if (g_hal->reboot_poll) g_hal->reboot_poll();
     PerCpu& pc = g_per_cpu[cpu_id];
     InterCoreMsg msg{};
     while (pc.to_cpu.pop(msg)) {
@@ -8598,7 +8601,7 @@ void release_pci_bindings(uint32_t pid) {
     }
 }
 
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
 struct RebootImage {
     hal::PhysAddr pa;
     size_t pages;
@@ -8634,6 +8637,29 @@ int32_t handle_fast_reboot(Task* t, const abi::Sqe& sqe) {
     if (sqe.op_flags != abi::kFastRebootStage) return abi::kErrInval;
     if (staged.pa) return abi::kErrBusy;
     if (sqe.len > (128u << 20)) return abi::kErrTooBig;
+#ifdef __aarch64__
+    // Stage the fixed-address Image above its destination. The trampoline
+    // copies forward, so even a larger replacement can overlap the source.
+    constexpr size_t page = kern::Pmm::kPageSize;
+    if (sqe.len < 84 || sqe.addr + sqe.len < sqe.addr) return abi::kErrInval;
+    const size_t pages = (sqe.len + page - 1) / page + 3;
+    const auto pa = g_pmm.alloc_contiguous_below(pages, 1ULL << 32, 0, kern::PageUse::kKernel);
+    if (!pa) return abi::kErrNoMem;
+    RebootImage candidate{pa, pages, static_cast<uint32_t>(pa)};
+    auto* image = reinterpret_cast<uint8_t*>(g_boot->phys_map_base + pa);
+    if (!copy_from_user(image, sqe.addr, sqe.len)) {
+        candidate.release();
+        return abi::kErrPerm;
+    }
+    auto* manifest = reinterpret_cast<uint32_t*>(image + 72);
+    const uint32_t checksum = manifest[1];
+    manifest[1] = 0;
+    if (manifest[0] != sqe.len || kern::adler32(image, sqe.len) != checksum) {
+        candidate.release();
+        return abi::kErrInval;
+    }
+    manifest[1] = checksum;
+#else
     if (sqe.len <= kern::bzimage::kSetup + 0x1000 || sqe.addr + sqe.len < sqe.addr) return abi::kErrInval;
 
     // The manifest is just an allocation hint until the private copy has been checked.
@@ -8656,6 +8682,7 @@ int32_t handle_fast_reboot(Task* t, const abi::Sqe& sqe) {
         return abi::kErrInval;
     }
     candidate.entry = base + (kern::bzimage::word(image + 0x214) - kern::bzimage::kBase);
+#endif
     if (!candidate.handoff(false)) {
         candidate.release();
         return abi::kErrNotImpl;
@@ -8668,7 +8695,7 @@ int32_t handle_fast_reboot(Task* t, const abi::Sqe& sqe) {
 // Device, IRQ and memory resources of an exited task: released at exit (reclaim_exited_tasks) or when
 // reaped, whichever comes first; the task record with its exit code waits for the parent.
 void release_task_resources(Task& child) {
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
     if (child.id == 0) g_reboot_image.release();
 #endif
     const uint32_t slot = child.slot;
@@ -11396,7 +11423,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kGetId:
             return static_cast<int32_t>(sqe.op_flags == 0 ? t->pid : t->id);
         case abi::OpCode::kFastReboot:
-#ifdef __x86_64__
+#if defined(__x86_64__) || defined(__aarch64__)
             return handle_fast_reboot(t, sqe);
 #else
             return abi::kErrNotImpl;
