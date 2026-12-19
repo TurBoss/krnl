@@ -71,6 +71,7 @@ struct UsbNet {
         uint32_t id = 0, align = 1, last = 0;
         bool busy = false;               // a request waits for its completion
     } rndis;
+    uint16_t ax_rx_filter = 0;           // reapplied on link-up
     uint32_t ax_rx_trailer = 0;          // original AX88179 includes four trailing bytes
 };
 

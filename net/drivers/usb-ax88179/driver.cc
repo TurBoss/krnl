@@ -19,6 +19,7 @@ constexpr uint16_t kPhyGigabit = 0x8000, kPhyFastEthernet = 0x4000;
 constexpr uint16_t kPowerUpPhy = 0x0020;
 constexpr uint16_t kMediumGigabit = 0x0001, kMediumFullDuplex = 0x0002, kMediumClock125 = 0x0008;
 constexpr uint16_t kMediumFlowControl = 0x0030, kMediumReceive = 0x0100, kMedium100Mbps = 0x0200;
+constexpr uint16_t kRxPromisc = 0x0001;
 constexpr uint16_t kRxAllMulticast = 0x0002, kRxBroadcast = 0x0008, kRxPhysical = 0x0020;
 constexpr uint16_t kRxStart = 0x0080, kRxDropCrc = 0x0100, kRxIpAlign = 0x0200;
 constexpr uint16_t kRxFilter = kRxStart | kRxDropCrc | kRxIpAlign | kRxPhysical | kRxAllMulticast | kRxBroadcast;
@@ -113,6 +114,17 @@ bool configure_queue(UsbNet* d) {
     return write_mac(d, kBulkInQueue, queue, sizeof(queue));
 }
 
+int32_t set_promisc(NicDev* n, abi::IoRing&, bool on) {
+    auto* d = reinterpret_cast<UsbNet*>(n);
+    if (d->gone) return abi::kErrReset;
+    const uint16_t filter = kRxFilter | (on ? kRxPromisc : 0u);
+    uint8_t buf[2];
+    if (!write_mac16(d, kRxControl, filter) || !read_mac(d, kRxControl, buf, sizeof(buf))) return abi::kErrIo;
+    if ((abi::rd_le16(buf) ^ filter) & kRxPromisc) return on ? abi::kErrNotImpl : abi::kErrIo;
+    d->ax_rx_filter = filter;
+    return abi::kErrOk;
+}
+
 bool update_link(UsbNet* d) {
     uint16_t status;
     if (!read_phy(d, kPhyStatus, &status)) return false;
@@ -121,7 +133,7 @@ bool update_link(UsbNet* d) {
 
     // Restart the RX MAC on link-up to clear the USB FIFO after a PHY reset.
     for (uint32_t tries = 0; ; ++tries) {
-        if (!write_mac16(d, kRxControl, 0u) || !write_mac16(d, kRxControl, kRxFilter)) return false;
+        if (!write_mac16(d, kRxControl, 0u) || !write_mac16(d, kRxControl, d->ax_rx_filter)) return false;
         uint8_t fifo[4];
         if (usb_net_request(d, 0xC0u, kUsbRegister, kFifoStatus, 0u, fifo, sizeof(fifo)) != sizeof(fifo) ||
             !(abi::rd_le32(fifo) & kFifoBusy)) break;
@@ -138,7 +150,9 @@ bool update_link(UsbNet* d) {
 }
 
 bool start(UsbNet* d) {
-    return d->notify.slots && write_mac16(d, kRxControl, kRxFilter) &&
+    d->base.set_promisc = set_promisc;
+    d->ax_rx_filter = kRxFilter;
+    return d->notify.slots && write_mac16(d, kRxControl, d->ax_rx_filter) &&
            write_mac16(d, kMedium, kMediumReceive | kMediumFlowControl | kMediumGigabit | kMediumFullDuplex) &&
            update_link(d);
 }
