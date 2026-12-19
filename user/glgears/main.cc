@@ -341,6 +341,7 @@ extern "C" int main(int argc, char** argv) {
         return help ? 0 : 2;
     }
     // For captures and readback, keep the rendered surface current across swaps.
+    glWindowTitle("glgears");
     if (!glCreateWindowContext(!opts.verify && opts.frames != 1, opts.width, opts.height)) {
         printf("[glgears] cannot create GL context, check gpu-srv\n");
         return 1;

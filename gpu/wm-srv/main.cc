@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/cursor.h"
+#include "abi/input.h"
 #include "abi/wm.h"
 #include "common/drm2d.h"
 #include "common/ring_client.h"
@@ -14,10 +15,16 @@ namespace {
 constexpr uint32_t kTitleH = 22u;
 constexpr uint32_t kBorder = 2u;
 constexpr size_t   kMaxWins = 16u;
+constexpr size_t   kMaxWinEvents = 32u;
 constexpr uint32_t kBgRgb = 0x161B26u;
 constexpr uint32_t kFocusTitleRgb = 0x2B5B84u;
 constexpr uint32_t kIdleTitleRgb  = 0x283040u;
+constexpr uint32_t kFocusBorderRgb = 0x5A8BC0u;
 constexpr uint32_t kBorderRgb     = 0x465468u;
+constexpr uint32_t kCloseBtnFocusRgb = 0xC04848u;
+constexpr uint32_t kCloseBtnIdleRgb  = 0x623A3Au;
+constexpr uint32_t kTitleTextFocusRgb = 0xFFFFFFu;
+constexpr uint32_t kTitleTextIdleRgb  = 0xA8B4C4u;
 constexpr uint32_t kClientBgRgb   = 0x10141Eu;
 
 enum WmNode : uint32_t {
@@ -75,6 +82,15 @@ struct Window {
     uint32_t active_slot = 0u;
     bool     has_buf = false;
     char     title[32]{};
+    abi::WmEvent evq[kMaxWinEvents]{};
+    uint32_t ev_head = 0u;
+    uint32_t ev_tail = 0u;
+
+    void push_event(const abi::WmEvent& ev) {
+        if (ev_tail - ev_head >= kMaxWinEvents) ++ev_head; // drop oldest on overflow
+        evq[ev_tail % kMaxWinEvents] = ev;
+        ++ev_tail;
+    }
 
     wm::Rect content_rect() const { return wm::Rect::xywh(x, y, static_cast<int32_t>(w), static_cast<int32_t>(h)); }
 
@@ -86,6 +102,18 @@ struct Window {
             x + static_cast<int32_t>(w) + static_cast<int32_t>(kBorder),
             y + static_cast<int32_t>(h) + static_cast<int32_t>(kBorder),
         };
+    }
+
+    wm::Rect title_rect() const {
+        if (flags & abi::kWmFlagBorderless) return wm::Rect{};
+        const wm::Rect fr = frame_rect();
+        return wm::Rect{fr.x0, fr.y0, fr.x1, y};
+    }
+
+    wm::Rect close_btn_rect() const {
+        if (flags & abi::kWmFlagBorderless) return wm::Rect{};
+        const wm::Rect fr = frame_rect();
+        return wm::Rect::xywh(fr.x1 - 18, fr.y0 + 4, 14, 14);
     }
 };
 
@@ -103,12 +131,74 @@ struct Compositor {
     uint32_t     frames = 0u;
     int32_t      focused_id = 0;
     bool         hw_cursor = false;
+    int32_t      fb_ctl_fd = -1;
+    int32_t      mouse_fd = -1;
+    int32_t      kbd_fd = -1;
     int32_t      cur_x = 320, cur_y = 240;
+    uint32_t     drag_win_id = 0u;
+    int32_t      drag_off_x = 0, drag_off_y = 0;
+    uint32_t     input_retry_ticks = 0u;
+    uint32_t     font_h = 0u;
+    uint8_t      font_glyphs[128u * 16u]{};
     usr::Vec<char> cursor_file;
 
     Window       wins[kMaxWins]{};
     uint32_t     z_order[kMaxWins]{}; // indices into wins[], 0 = topmost
     size_t       z_count = 0;
+
+    void load_font() {
+        if (!ring) return;
+        static constexpr const char* kPaths[2] = {"/ext2/etc/font8x16.psf", "/boot/font8x16.psf"};
+        for (size_t i = 0; i < 2; ++i) {
+            const int32_t fd = usr::p9_open(*ring, kPaths[i], abi::kOpenRead);
+            if (fd < 0) continue;
+            uint8_t fbuf[4u + 128u * 16u]{};
+            const int32_t n = usr::p9_read(*ring, fd, reinterpret_cast<char*>(fbuf), sizeof(fbuf));
+            (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 129));
+            if (n >= 4 && fbuf[0] == 0x36u && fbuf[1] == 0x04u) {
+                const uint32_t ch_h = fbuf[3];
+                if (ch_h >= 8u && ch_h <= 16u && static_cast<size_t>(n) >= 4u + 128u * ch_h) {
+                    font_h = ch_h;
+                    __builtin_memcpy(font_glyphs, fbuf + 4u, 128u * ch_h);
+                    return;
+                }
+            }
+        }
+    }
+
+    void update_hw_cursor() {
+        if (fb_ctl_fd < 0 || !ring) return;
+        char cmd[48]{};
+        size_t p = usr::append_str(cmd, 0, "cursor ");
+        p = usr::append_uint(cmd, p, static_cast<uint32_t>(cur_x < 0 ? 0 : cur_x));
+        cmd[p++] = ' ';
+        p = usr::append_uint(cmd, p, static_cast<uint32_t>(cur_y < 0 ? 0 : cur_y));
+        p = usr::append_str(cmd, p, " 1");
+        (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fb_ctl_fd),
+                                                  reinterpret_cast<uintptr_t>(cmd), static_cast<uint32_t>(p), 0, 130));
+    }
+
+    void init_input() {
+        if (!ring) return;
+        if (fb_ctl_fd < 0) {
+            fb_ctl_fd = usr::p9_open(*ring, "/dev/fb0/ctl", abi::kOpenRead | abi::kOpenWrite);
+            if (fb_ctl_fd >= 0) {
+                char ctl[512]{};
+                const int32_t n = usr::p9_read(*ring, fb_ctl_fd, ctl, sizeof(ctl) - 1u);
+                if (n > 0) {
+                    for (int32_t i = 0; i + 11 <= n; ++i) {
+                        if (starts_with(ctl + i, static_cast<size_t>(n - i), "hw_cursor=1")) {
+                            hw_cursor = true;
+                            break;
+                        }
+                    }
+                }
+                if (hw_cursor) update_hw_cursor();
+            }
+        }
+        if (mouse_fd < 0) mouse_fd = usr::p9_open(*ring, "/dev/mouse", abi::kOpenRead);
+        if (kbd_fd < 0) kbd_fd = usr::p9_open(*ring, "/dev/kbd", abi::kOpenRead);
+    }
 
     void init_gpu() {
         if (!drm || !drm->open()) return;
@@ -141,6 +231,19 @@ struct Compositor {
         return -1;
     }
 
+    void set_focus(int32_t new_focus_id) {
+        if (focused_id == new_focus_id) return;
+        const int old_idx = focused_id > 0 ? find_win_idx(static_cast<uint32_t>(focused_id)) : -1;
+        if (old_idx >= 0) {
+            wins[old_idx].push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kFocus), 0, wins[old_idx].id, 0, 0, 0, 0});
+        }
+        focused_id = new_focus_id;
+        const int new_idx = focused_id > 0 ? find_win_idx(static_cast<uint32_t>(focused_id)) : -1;
+        if (new_idx >= 0) {
+            wins[new_idx].push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kFocus), 0, wins[new_idx].id, 1, 0, 0, 0});
+        }
+    }
+
     void raise_idx(uint32_t idx) {
         size_t pos = z_count;
         for (size_t i = 0; i < z_count; ++i)
@@ -153,10 +256,11 @@ struct Compositor {
             for (size_t i = pos; i > 0; --i) z_order[i] = z_order[i - 1u];
             z_order[0] = idx;
         }
-        focused_id = static_cast<int32_t>(wins[idx].id);
+        set_focus(static_cast<int32_t>(wins[idx].id));
     }
 
     void remove_from_z(uint32_t idx) {
+        if (drag_win_id == wins[idx].id) drag_win_id = 0u;
         for (size_t i = 0; i < z_count; ++i) {
             if (z_order[i] == idx) {
                 for (size_t j = i + 1u; j < z_count; ++j) z_order[j - 1u] = z_order[j];
@@ -164,7 +268,7 @@ struct Compositor {
                 break;
             }
         }
-        focused_id = (z_count > 0) ? static_cast<int32_t>(wins[z_order[0]].id) : 0;
+        set_focus((z_count > 0) ? static_cast<int32_t>(wins[z_order[0]].id) : 0);
     }
 
     void release_win_bos(Window& w) {
@@ -277,6 +381,71 @@ struct Compositor {
         drm->end();
     }
 
+    void emit_fill_clipped(uint32_t dst_bo, const wm::Region<64>& vis, wm::Rect r, uint32_t rgb) {
+        if (r.empty()) return;
+        for (size_t i = 0; i < vis.count; ++i) {
+            const wm::Rect sub = wm::intersect(vis.rects[i], r);
+            if (!sub.empty()) emit_fill(dst_bo, sub, rgb);
+        }
+    }
+
+    void emit_text_clipped(uint32_t dst_bo, const wm::Region<64>& vis, wm::Rect clip,
+                           int32_t x, int32_t y, const char* text, uint32_t rgb) {
+        if (!font_h || !text) return;
+        for (size_t ci = 0; text[ci] != '\0'; ++ci) {
+            const uint8_t ch = static_cast<uint8_t>(text[ci]);
+            if (ch >= 128u) { x += 8; continue; }
+            const uint8_t* rows = font_glyphs + static_cast<size_t>(ch) * font_h;
+            for (uint32_t row = 0; row < font_h; ++row) {
+                const uint8_t bits = rows[row];
+                if (!bits) continue;
+                int32_t col = 0;
+                while (col < 8) {
+                    while (col < 8 && (bits & (0x80u >> col)) == 0u) ++col;
+                    const int32_t start = col;
+                    while (col < 8 && (bits & (0x80u >> col)) != 0u) ++col;
+                    if (col > start) {
+                        const wm::Rect run = wm::intersect(wm::Rect::xywh(x + start, y + static_cast<int32_t>(row), col - start, 1), clip);
+                        if (!run.empty()) emit_fill_clipped(dst_bo, vis, run, rgb);
+                    }
+                }
+            }
+            x += 8;
+        }
+    }
+
+    void emit_sw_cursor(uint32_t dst_bo) {
+        static constexpr uint16_t kOut[12] = {
+            0x8000, 0xC000, 0xE000, 0xF000, 0xF800, 0xFC00, 0xFE00, 0xFF00, 0xF800, 0xD800, 0x8C00, 0x0C00
+        };
+        static constexpr uint16_t kIn[12] = {
+            0x0000, 0x4000, 0x6000, 0x7000, 0x7800, 0x7C00, 0x7E00, 0x7000, 0x5000, 0x0800, 0x0400, 0x0000
+        };
+        const wm::Rect scr{0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)};
+        for (int32_t r = 0; r < 12; ++r) {
+            auto draw_mask = [&](uint16_t m, uint32_t rgb) {
+                int32_t c = 0;
+                while (c < 10) {
+                    while (c < 10 && (m & (0x8000u >> c)) == 0u) ++c;
+                    const int32_t s = c;
+                    while (c < 10 && (m & (0x8000u >> c)) != 0u) ++c;
+                    if (c > s) emit_fill(dst_bo, wm::intersect(wm::Rect::xywh(cur_x + s, cur_y + r, c - s, 1), scr), rgb);
+                }
+            };
+            draw_mask(kOut[r], 0x000000u);
+            draw_mask(kIn[r], 0xFFFFFFu);
+        }
+    }
+
+    int hit_test(int32_t px, int32_t py) const {
+        for (size_t zi = 0; zi < z_count; ++zi) {
+            const uint32_t idx = z_order[zi];
+            const wm::Rect fr = wins[idx].frame_rect();
+            if (px >= fr.x0 && px < fr.x1 && py >= fr.y0 && py < fr.y1) return static_cast<int>(idx);
+        }
+        return -1;
+    }
+
     void composite() {
         if (!drm_ready || !drm) return;
         const uint32_t dst_bo = double_buf ? scan_bo[back_idx] : abi::kDrmHandleScanout;
@@ -310,20 +479,28 @@ struct Compositor {
             const wm::Rect cr = w.content_rect();
             const bool focused = (static_cast<int32_t>(w.id) == focused_id);
 
-            // Decorations (titlebar + border) clipped to visible region
+            // Decorations (titlebar + title text + close button + border) clipped to visible region
             if ((w.flags & abi::kWmFlagBorderless) == 0u) {
                 const wm::Rect fr = w.frame_rect();
                 const wm::Rect title_r{fr.x0, fr.y0, fr.x1, cr.y0};
                 const wm::Rect left_r{fr.x0, cr.y0, cr.x0, fr.y1};
                 const wm::Rect right_r{cr.x1, cr.y0, fr.x1, fr.y1};
                 const wm::Rect bot_r{cr.x0, cr.y1, cr.x1, fr.y1};
+                const wm::Rect close_r = w.close_btn_rect();
                 const uint32_t trgb = focused ? kFocusTitleRgb : kIdleTitleRgb;
-                for (size_t i = 0; i < vis.count; ++i) {
-                    emit_fill(dst_bo, wm::intersect(vis.rects[i], title_r), trgb);
-                    emit_fill(dst_bo, wm::intersect(vis.rects[i], left_r), kBorderRgb);
-                    emit_fill(dst_bo, wm::intersect(vis.rects[i], right_r), kBorderRgb);
-                    emit_fill(dst_bo, wm::intersect(vis.rects[i], bot_r), kBorderRgb);
+                const uint32_t brgb = focused ? kFocusBorderRgb : kBorderRgb;
+                const uint32_t crgb = focused ? kCloseBtnFocusRgb : kCloseBtnIdleRgb;
+                const uint32_t txtrgb = focused ? kTitleTextFocusRgb : kTitleTextIdleRgb;
+                emit_fill_clipped(dst_bo, vis, title_r, trgb);
+                emit_fill_clipped(dst_bo, vis, left_r, brgb);
+                emit_fill_clipped(dst_bo, vis, right_r, brgb);
+                emit_fill_clipped(dst_bo, vis, bot_r, brgb);
+                emit_fill_clipped(dst_bo, vis, close_r, crgb);
+                if (w.title[0] != '\0') {
+                    const wm::Rect text_clip{fr.x0 + 6, fr.y0 + 2, close_r.x0 - 4, cr.y0 - 2};
+                    emit_text_clipped(dst_bo, vis, text_clip, fr.x0 + 8, fr.y0 + 3, w.title, txtrgb);
                 }
+                emit_text_clipped(dst_bo, vis, close_r, close_r.x0 + 3, close_r.y0 - 1, "x", 0xFFFFFFu);
             }
 
             // Client content: zero-copy GPU blit from imported BO (or solid placeholder if no buffer yet)
@@ -347,12 +524,154 @@ struct Compositor {
             }
         }
 
+        if (!hw_cursor) emit_sw_cursor(dst_bo);
+
         (void)drm->submit();
         if (double_buf) {
             (void)drm->page_flip(dst_bo);
             back_idx ^= 1u;
         }
         ++frames;
+    }
+
+    void poll_input() {
+        if (!ring) return;
+        if ((mouse_fd < 0 || kbd_fd < 0) && (++input_retry_ticks % 60u) == 1u) init_input();
+
+        bool need_composite = false;
+        bool cursor_moved = false;
+
+        if (mouse_fd >= 0) {
+            abi::InputEvent evs[16]{};
+            const int32_t n = usr::p9_read(*ring, mouse_fd, reinterpret_cast<char*>(evs), sizeof(evs));
+            const size_t count = (n > 0) ? static_cast<size_t>(n) / sizeof(abi::InputEvent) : 0u;
+            for (size_t i = 0; i < count; ++i) {
+                const auto& ev = evs[i];
+                const auto t = static_cast<abi::InputEvType>(ev.type);
+                if (t == abi::InputEvType::kRel) {
+                    if (ev.code == 0) { cur_x += ev.value; cursor_moved = true; }
+                    else if (ev.code == 1) { cur_y += ev.value; cursor_moved = true; }
+                } else if (t == abi::InputEvType::kAbs) {
+                    if (ev.code == 0) { cur_x = static_cast<int32_t>((static_cast<uint64_t>(ev.value) * width) / 65536u); cursor_moved = true; }
+                    else if (ev.code == 1) { cur_y = static_cast<int32_t>((static_cast<uint64_t>(ev.value) * height) / 65536u); cursor_moved = true; }
+                } else if (t == abi::InputEvType::kBtn) {
+                    if (cur_x < 0) cur_x = 0;
+                    if (cur_y < 0) cur_y = 0;
+                    if (cur_x >= static_cast<int32_t>(width)) cur_x = static_cast<int32_t>(width) - 1;
+                    if (cur_y >= static_cast<int32_t>(height)) cur_y = static_cast<int32_t>(height) - 1;
+                    if (ev.code == 0 && ev.value == 1) {
+                        const int hit = hit_test(cur_x, cur_y);
+                        if (hit >= 0) {
+                            raise_idx(static_cast<uint32_t>(hit));
+                            need_composite = true;
+                            Window& w = wins[hit];
+                            const wm::Rect cb = w.close_btn_rect();
+                            const wm::Rect tb = w.title_rect();
+                            const wm::Rect cr = w.content_rect();
+                            if (!cb.empty() && cur_x >= cb.x0 && cur_x < cb.x1 && cur_y >= cb.y0 && cur_y < cb.y1) {
+                                w.push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kClose), 0, w.id, 0, 0, 0, 0});
+                            } else if (!tb.empty() && cur_x >= tb.x0 && cur_x < tb.x1 && cur_y >= tb.y0 && cur_y < tb.y1) {
+                                drag_win_id = w.id;
+                                drag_off_x = cur_x - w.x;
+                                drag_off_y = cur_y - w.y;
+                            } else if (cur_x >= cr.x0 && cur_x < cr.x1 && cur_y >= cr.y0 && cur_y < cr.y1) {
+                                w.push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kPointerBtn), 0, w.id,
+                                                          0, 1, cur_x - cr.x0, cur_y - cr.y0});
+                            }
+                        }
+                    } else if (ev.code == 0 && ev.value == 0) {
+                        if (drag_win_id != 0u) {
+                            drag_win_id = 0u;
+                        } else if (focused_id > 0) {
+                            const int idx = find_win_idx(static_cast<uint32_t>(focused_id));
+                            if (idx >= 0) {
+                                const wm::Rect cr = wins[idx].content_rect();
+                                wins[idx].push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kPointerBtn), 0,
+                                                                  wins[idx].id, 0, 0, cur_x - cr.x0, cur_y - cr.y0});
+                            }
+                        }
+                    } else if (focused_id > 0) {
+                        const int idx = find_win_idx(static_cast<uint32_t>(focused_id));
+                        if (idx >= 0) {
+                            const wm::Rect cr = wins[idx].content_rect();
+                            wins[idx].push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kPointerBtn), 0,
+                                                              wins[idx].id, ev.code, ev.value, cur_x - cr.x0, cur_y - cr.y0});
+                        }
+                    }
+                }
+            }
+        }
+
+        if (cursor_moved) {
+            if (cur_x < 0) cur_x = 0;
+            if (cur_y < 0) cur_y = 0;
+            if (cur_x >= static_cast<int32_t>(width)) cur_x = static_cast<int32_t>(width) - 1;
+            if (cur_y >= static_cast<int32_t>(height)) cur_y = static_cast<int32_t>(height) - 1;
+            if (hw_cursor) update_hw_cursor();
+            else need_composite = true;
+
+            if (drag_win_id != 0u) {
+                const int idx = find_win_idx(drag_win_id);
+                if (idx >= 0) {
+                    int32_t nx = cur_x - drag_off_x;
+                    int32_t ny = cur_y - drag_off_y;
+                    if (ny < static_cast<int32_t>(kTitleH)) ny = static_cast<int32_t>(kTitleH);
+                    if (ny > static_cast<int32_t>(height) - 16) ny = static_cast<int32_t>(height) - 16;
+                    wins[idx].x = nx;
+                    wins[idx].y = ny;
+                    need_composite = true;
+                } else {
+                    drag_win_id = 0u;
+                }
+            } else if (focused_id > 0) {
+                const int idx = find_win_idx(static_cast<uint32_t>(focused_id));
+                if (idx >= 0) {
+                    const wm::Rect cr = wins[idx].content_rect();
+                    if (cur_x >= cr.x0 && cur_x < cr.x1 && cur_y >= cr.y0 && cur_y < cr.y1) {
+                        wins[idx].push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kPointerMove), 0,
+                                                          wins[idx].id, cur_x - cr.x0, cur_y - cr.y0, 0, 0});
+                    }
+                }
+            }
+        }
+
+        if (kbd_fd >= 0) {
+            abi::InputEvent evs[16]{};
+            const int32_t n = usr::p9_read(*ring, kbd_fd, reinterpret_cast<char*>(evs), sizeof(evs));
+            const size_t count = (n > 0) ? static_cast<size_t>(n) / sizeof(abi::InputEvent) : 0u;
+            for (size_t i = 0; i < count; ++i) {
+                const auto& ev = evs[i];
+                if (static_cast<abi::InputEvType>(ev.type) != abi::InputEvType::kKey) continue;
+                if (ev.value == 1 && (ev.mods & abi::kModAlt) != 0u && ev.ascii == '\t' && z_count > 1u) {
+                    raise_idx(z_order[z_count - 1u]);
+                    need_composite = true;
+                    continue;
+                }
+                if (focused_id > 0) {
+                    const int idx = find_win_idx(static_cast<uint32_t>(focused_id));
+                    if (idx >= 0) {
+                        wins[idx].push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kKey), 0,
+                                                          wins[idx].id, ev.code, ev.value, ev.ascii, ev.mods});
+                    }
+                }
+            }
+        }
+
+        if (need_composite) composite();
+    }
+
+    size_t pop_session_events(uint32_t session_fid, char* out, size_t max_bytes) {
+        size_t written = 0u;
+        for (size_t i = 0; i < kMaxWins && written + sizeof(abi::WmEvent) <= max_bytes; ++i) {
+            Window& w = wins[i];
+            if (!w.used || w.session_fid != session_fid) continue;
+            while (w.ev_head != w.ev_tail && written + sizeof(abi::WmEvent) <= max_bytes) {
+                __builtin_memcpy(out + written, &w.evq[w.ev_head % kMaxWinEvents], sizeof(abi::WmEvent));
+                ++w.ev_head;
+                written += sizeof(abi::WmEvent);
+            }
+        }
+        return written;
     }
 
     int32_t handle_wm_req(uint32_t session_fid, uint32_t pid, const abi::WmReq& req, int32_t pass_fd) {
@@ -467,6 +786,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     wm.ring = &ring;
     wm.drm = &drm;
     wm.init_gpu();
+    wm.load_font();
+    wm.init_input();
+    wm.composite();
 
     // Load cursor asset if available
     usr::SharedPage page(ring);
@@ -490,8 +812,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     abi::IpcMsg msg{};
 
     for (;;) {
-        const abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
-                                            reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 103);
+        wm.poll_input();
+        abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
+                                      reinterpret_cast<uintptr_t>(&msg), sizeof(msg),
+                                      abi::kIpcRecvTimeout, 103);
+        recv.aux[1] = 16u;
         if (usr::ipc_recv(ring, recv) <= 0) continue;
 
         const int32_t ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
@@ -531,6 +856,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (msg.fid == kNodeStatus) {
                     const size_t n = wm.format_status(status_buf, sizeof(status_buf));
                     reply_code = static_cast<int32_t>(usr::read_slice(status_buf, n, msg.file_offset, buf + msg.shm_offset, msg.len));
+                } else if (msg.fid >= kNodeSessionBase) {
+                    reply_code = static_cast<int32_t>(wm.pop_session_events(msg.fid, buf + msg.shm_offset, msg.len));
                 } else {
                     reply_code = 0;
                 }

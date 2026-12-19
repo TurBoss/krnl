@@ -157,6 +157,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     while (cons_fd == abi::kErrAgain) cons_fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
     uint32_t max_frames = parse_max_frames(ring);
 
+    glWindowTitle("gldemo");
     if (!glCreateContext()) {
         log_str(ring, cons_fd, "[gldemo] glCreateContext failed\n");
         close_fd(ring, cons_fd);

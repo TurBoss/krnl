@@ -1118,6 +1118,7 @@ namespace {
 bool g_win_alpha = true;
 int  g_win_color_bpp = 0; // 0 = default (32), 16 = RGB565
 int  g_win_depth_bits = 0; // 0 = default (24/Z24S8), 16 = Z16
+char g_win_title[32] = "OpenGL";
 VersionRequest g_attribs{1, 0, false, false}; // of the next context
 bool g_debug = false, g_robust = false, g_lose = false, g_no_error = false;
 } // namespace
@@ -1136,6 +1137,19 @@ void glWindowAlpha(GLboolean alpha) { g_win_alpha = alpha != GL_FALSE; }
 void glWindowBits(GLint color_bpp, GLint depth_bits) {
     g_win_color_bpp = (color_bpp == 16 || color_bpp == 32) ? static_cast<int>(color_bpp) : 0;
     g_win_depth_bits = (depth_bits == 16 || depth_bits == 24) ? static_cast<int>(depth_bits) : 0;
+}
+void glWindowTitle(const char* title) {
+    size_t i = 0;
+    if (title) {
+        while (i + 1u < sizeof(g_win_title) && title[i] != '\0') { g_win_title[i] = title[i]; ++i; }
+    }
+    g_win_title[i] = '\0';
+}
+int glPollWmEvent(void* ev_out, unsigned int max_bytes) {
+    GlContext& g = ctx();
+    if (!g.ready || !g.wm_active || g.wm_fd < 0 || !ev_out || max_bytes < sizeof(abi::WmEvent)) return 0;
+    const int32_t n = usr::p9_read(g.ring, g.wm_fd, static_cast<char*>(ev_out), max_bytes);
+    return n > 0 ? n : 0;
 }
 
 static int32_t wm_call(GlContext& g, const abi::WmReq& req, int32_t pass_fd = -1) {
@@ -1321,7 +1335,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
         wreq.width = g.win_w;
         wreq.height = g.win_h;
         wreq.flags = abi::kWmFlagOpaque;
-        __builtin_memcpy(wreq.title, "OpenGL", 7u);
+        for (size_t i = 0; i + 1u < sizeof(wreq.title) && g_win_title[i] != '\0'; ++i) wreq.title[i] = g_win_title[i];
         const int32_t wid = wm_call(g, wreq);
         if (wid > 0) {
             g.wm_win_id = static_cast<uint32_t>(wid);

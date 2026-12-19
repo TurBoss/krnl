@@ -9,6 +9,12 @@
 #include "abi/ring.h"
 #include "../common/ring_client.h"
 
+extern "C" void* memset(void* dst, int c, size_t n) {
+    auto* d = static_cast<volatile uint8_t*>(dst);
+    for (size_t i = 0; i < n; ++i) d[i] = static_cast<uint8_t>(c);
+    return dst;
+}
+
 namespace {
 
 // ---- Minimal freestanding helpers (no libc dependency) ----
