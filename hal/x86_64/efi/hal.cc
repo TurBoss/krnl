@@ -23,6 +23,7 @@
 #include "../../common/x86_vtd.h"
 #include "../../common/x86_iommu.h"
 #include "../../common/x86_svm.h"
+#include "../../common/x86_vmx.h"
 #include "../../common/amd_df.h"
 #include "uga.h"
 
@@ -1122,6 +1123,7 @@ alignas(64)   uint64_t g_iommu_comp = 0;
 alignas(4096) uint8_t  g_svm_iopm[12288];
 hal::x86::AmdIommu     g_amd_iommu;
 hal::x86::AmdSvm       g_amd_svm;
+hal::x86::IntelVmx     g_intel_vmx;
 
 bool iommu_status_op(hal::IommuStatus* out) {
     if (!out) return false;
@@ -1162,47 +1164,96 @@ bool iommu_detach_device_op(uint16_t bdf) { g_amd_iommu.detach_device(bdf); retu
 bool vm_query_op(abi::VmCaps* out) {
     if (!out) return false;
     *out = abi::VmCaps{};
-    out->svm_available = g_amd_svm.available ? 1u : 0u;
-    out->npt_available = g_amd_svm.npt_available ? 1u : 0u;
-    out->iommu_available = g_amd_iommu.ready ? 1u : 0u;
-    out->svm_rev = g_amd_svm.svm_rev;
-    out->max_asid = g_amd_svm.max_asid;
+    if (g_amd_svm.available) {
+        out->backend = abi::kVmBackendAmdSvm;
+        out->caps = abi::kVmCapRealMode | abi::kVmCapProtected32 | abi::kVmCapLong64 |
+                    abi::kVmCapCpuid | abi::kVmCapMsr;
+        if (g_amd_svm.npt_available) out->caps |= abi::kVmCapNestedPaging;
+        out->revision = g_amd_svm.svm_rev;
+        out->max_vcpus = g_amd_svm.max_asid;
+        out->max_gpa = 1ULL << 48;
+    } else if (g_intel_vmx.available) {
+        out->backend = abi::kVmBackendIntelVtx;
+        out->caps = abi::kVmCapProtected32 | abi::kVmCapLong64 |
+                    abi::kVmCapCpuid | abi::kVmCapMsr;
+        if (g_intel_vmx.unrestricted_guest) out->caps |= abi::kVmCapRealMode;
+        if (g_intel_vmx.ept_available) out->caps |= abi::kVmCapNestedPaging;
+        out->revision = g_intel_vmx.vmcs_rev;
+        out->max_vcpus = static_cast<uint32_t>(hal::x86::IntelVmx::kMaxVms);
+        out->max_gpa = 1ULL << 48;
+    }
+    if (g_amd_iommu.ready) out->caps |= abi::kVmCapIommu;
     out->iommu_units = static_cast<uint32_t>(g_amd_iommu.unit_count);
-    out->iommu_ivmds = g_amd_iommu.ivmd_count;
     out->iommu_faults = g_amd_iommu.faults;
     return true;
 }
 
-int32_t vm_create_op() { return g_amd_svm.create_vm(); }
+int32_t vm_create_op() {
+    if (g_amd_svm.available) return g_amd_svm.create_vm();
+    if (g_intel_vmx.available) return g_intel_vmx.create_vm();
+    return -1;
+}
 
 void vm_destroy_op(int32_t vm_id) {
-    if (vm_id >= 1 && static_cast<size_t>(vm_id) <= hal::x86::AmdSvm::kMaxVms) {
-        auto& vm = g_amd_svm.vms[static_cast<size_t>(vm_id - 1)];
-        if (vm.used && vm.iommu_dom >= 0) {
-            g_amd_iommu.destroy_domain(vm.iommu_dom);
-            vm.iommu_dom = -1;
+    if (g_amd_svm.available) {
+        if (vm_id >= 1 && static_cast<size_t>(vm_id) <= hal::x86::AmdSvm::kMaxVms) {
+            auto& vm = g_amd_svm.vms[static_cast<size_t>(vm_id - 1)];
+            if (vm.used && vm.iommu_dom >= 0) {
+                g_amd_iommu.destroy_domain(vm.iommu_dom);
+                vm.iommu_dom = -1;
+            }
         }
+        g_amd_svm.destroy_vm(vm_id);
+        return;
     }
-    g_amd_svm.destroy_vm(vm_id);
+    if (g_intel_vmx.available) {
+        if (vm_id >= 1 && static_cast<size_t>(vm_id) <= hal::x86::IntelVmx::kMaxVms) {
+            auto& vm = g_intel_vmx.vms[static_cast<size_t>(vm_id - 1)];
+            if (vm.used && vm.iommu_dom >= 0) {
+                g_amd_iommu.destroy_domain(vm.iommu_dom);
+                vm.iommu_dom = -1;
+            }
+        }
+        g_intel_vmx.destroy_vm(vm_id);
+    }
 }
 
 bool vm_map_page_op(int32_t vm_id, uint64_t gpa, hal::PhysAddr hpa, bool writable) {
-    if (!g_amd_svm.map_npt_page(vm_id, gpa, hpa, writable)) return false;
-    if (vm_id >= 1 && static_cast<size_t>(vm_id) <= hal::x86::AmdSvm::kMaxVms) {
-        const auto& vm = g_amd_svm.vms[static_cast<size_t>(vm_id - 1)];
-        if (vm.used && vm.iommu_dom >= 0) {
-            (void)g_amd_iommu.map_page(vm.iommu_dom, gpa, hpa, true, writable);
+    if (g_amd_svm.available) {
+        if (!g_amd_svm.map_npt_page(vm_id, gpa, hpa, writable)) return false;
+        if (vm_id >= 1 && static_cast<size_t>(vm_id) <= hal::x86::AmdSvm::kMaxVms) {
+            const auto& vm = g_amd_svm.vms[static_cast<size_t>(vm_id - 1)];
+            if (vm.used && vm.iommu_dom >= 0) (void)g_amd_iommu.map_page(vm.iommu_dom, gpa, hpa, true, writable);
         }
+        return true;
     }
-    return true;
+    if (g_intel_vmx.available) {
+        return g_intel_vmx.map_ept_page(vm_id, gpa, hpa, writable);
+    }
+    return false;
 }
 
-bool vm_get_regs_op(int32_t vm_id, abi::VmRegs* out) { return g_amd_svm.get_regs(vm_id, out); }
-bool vm_set_regs_op(int32_t vm_id, const abi::VmRegs& in) { return g_amd_svm.set_regs(vm_id, in); }
+bool vm_get_regs_op(int32_t vm_id, abi::VmRegs* out) {
+    if (g_amd_svm.available) return g_amd_svm.get_regs(vm_id, out);
+    if (g_intel_vmx.available) return g_intel_vmx.get_regs(vm_id, out);
+    return false;
+}
+
+bool vm_set_regs_op(int32_t vm_id, const abi::VmRegs& in) {
+    if (g_amd_svm.available) return g_amd_svm.set_regs(vm_id, in);
+    if (g_intel_vmx.available) return g_intel_vmx.set_regs(vm_id, in);
+    return false;
+}
 
 bool vm_run_op(int32_t vm_id, abi::VmExit* out) {
-    Cpu& me = this_cpu();
-    return g_amd_svm.run(vm_id, reinterpret_cast<uint64_t>(&me.svm_host_vmcb[0]), out);
+    if (g_amd_svm.available) {
+        Cpu& me = this_cpu();
+        return g_amd_svm.run(vm_id, reinterpret_cast<uint64_t>(&me.svm_host_vmcb[0]), out);
+    }
+    if (g_intel_vmx.available) {
+        return g_intel_vmx.run(vm_id, out);
+    }
+    return false;
 }
 
 bool vm_attach_pci_op(int32_t vm_id, uint16_t bdf) {
@@ -1228,6 +1279,10 @@ void register_callbacks(const hal::KernelCallbacks* callbacks) {
     }
     g_amd_svm.init(g_svm_iopm, reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]),
                    callbacks->alloc_pt_page, callbacks->free_pt_page);
+    if (!g_amd_svm.available) {
+        g_intel_vmx.init(reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]),
+                         callbacks->alloc_pt_page, callbacks->free_pt_page);
+    }
 }
 
 bool user_range_valid(hal::VirtAddr addr, size_t len) {
@@ -2255,6 +2310,8 @@ extern "C" [[noreturn]] void hal_secondary_main(void (*entry)(hal::CpuId), Cpu* 
     init_machine_check(cpu->id);
     if (g_amd_svm.available) {
         g_amd_svm.init_cpu(reinterpret_cast<uint64_t>(&cpu->svm_hsave[0]));
+    } else if (g_intel_vmx.available) {
+        (void)g_intel_vmx.init_cpu(reinterpret_cast<uint64_t>(&cpu->svm_hsave[0]));
     }
     g_clock.compare(false);
     entry(cpu->id);

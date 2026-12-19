@@ -29,11 +29,12 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
         printf("[vmtest] kVmQuery failed\n");
         return 1;
     }
-    printf("[vmtest] svm=%u npt=%u rev=%u asids=%u iommu_available=%u iommu_units=%u\n",
-           caps.svm_available, caps.npt_available, caps.svm_rev, caps.max_asid,
-           caps.iommu_available, caps.iommu_units);
-    if (!caps.svm_available || !caps.npt_available) {
-        printf("[vmtest] SVM/NPT not available on this CPU\n");
+    const char* backend = abi::vm_backend_name(caps.backend);
+    printf("[vmtest] backend=%s caps=0x%x rev=%u max_vcpus=%u max_gpa=0x%llx iommu_units=%u\n",
+           backend, caps.caps, caps.revision, caps.max_vcpus,
+           static_cast<unsigned long long>(caps.max_gpa), caps.iommu_units);
+    if (caps.backend == abi::kVmBackendNone || (caps.caps & abi::kVmCapRealMode) == 0u) {
+        printf("[vmtest] real-mode hardware virtualization not available\n");
         return 1;
     }
 
@@ -81,7 +82,7 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
         0xB8, 0x37, 0x13,                               // mov ax, 0x1337
         0xF4,                                           // hlt
     };
-    static constexpr char kMsg[] = "Hi from SVM!\n";
+    static constexpr char kMsg[] = "Hi from VM!\n";
     memcpy(guest_mem + 0x1000, kGuestCode, sizeof(kGuestCode));
     memcpy(guest_mem + 0x1040, kMsg, sizeof(kMsg));
 
@@ -109,21 +110,25 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
             return 1;
         }
         ++exits;
-        if (ex.exitcode == abi::kVmExitIoio) {
+        if (ex.reason == abi::kVmExitIo) {
             if (!ex.io_is_in && ex.io_port == 0x3F8u && serial_len + 1u < sizeof(serial_out)) {
                 serial_out[serial_len++] = static_cast<char>(ex.io_data & 0xFFu);
                 serial_out[serial_len] = '\0';
             }
             continue;
         }
-        if (ex.exitcode == abi::kVmExitHlt) {
+        if (ex.reason == abi::kVmExitHlt) {
             halted = true;
             break;
         }
-        printf("[vmtest] unexpected VMEXIT 0x%llx info1=0x%llx info2=0x%llx\n",
-               static_cast<unsigned long long>(ex.exitcode),
-               static_cast<unsigned long long>(ex.exitinfo1),
-               static_cast<unsigned long long>(ex.exitinfo2));
+        if (ex.reason == abi::kVmExitIntr) {
+            continue;
+        }
+        printf("[vmtest] unexpected VMEXIT reason=%u vendor=0x%llx info1=0x%llx info2=0x%llx\n",
+               ex.reason,
+               static_cast<unsigned long long>(ex.vendor_code),
+               static_cast<unsigned long long>(ex.vendor_info1),
+               static_cast<unsigned long long>(ex.vendor_info2));
         return 1;
     }
 
@@ -141,6 +146,6 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
 
     const bool ok = halted && (end_regs.rax & 0xFFFFu) == 0x1337u &&
                     magic == 0xCAFEBABEu && strcmp(serial_out, kMsg) == 0;
-    printf("[vmtest] SVM %s\n", ok ? "PASS" : "FAIL");
+    printf("[vmtest] %s %s\n", backend, ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

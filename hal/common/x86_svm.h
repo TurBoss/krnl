@@ -341,18 +341,46 @@ struct AmdSvm {
         vmcb->tlb_control = 0;
 
         *out = abi::VmExit{};
-        out->exitcode = vmcb->exitcode;
-        out->exitinfo1 = vmcb->exitinfo1;
-        out->exitinfo2 = vmcb->exitinfo2;
-        out->next_rip = vmcb->next_rip;
-        if (vmcb->exitcode == abi::kVmExitIoio) {
+        out->vendor_code = vmcb->exitcode;
+        out->vendor_info1 = vmcb->exitinfo1;
+        out->vendor_info2 = vmcb->exitinfo2;
+        switch (vmcb->exitcode) {
+        case 0x60ULL: // VMEXIT_INTR
+            out->reason = abi::kVmExitIntr;
+            break;
+        case 0x72ULL: // VMEXIT_CPUID
+            out->reason = abi::kVmExitCpuid;
+            break;
+        case 0x78ULL: // VMEXIT_HLT
+            out->reason = abi::kVmExitHlt;
+            break;
+        case 0x7BULL: { // VMEXIT_IOIO
+            out->reason = abi::kVmExitIo;
             const uint64_t info = vmcb->exitinfo1;
             out->io_is_in = static_cast<uint8_t>(info & 1u);
             out->io_size = (info & (1u << 6)) ? 4u : (info & (1u << 5)) ? 2u : 1u;
             out->io_port = static_cast<uint32_t>((info >> 16) & 0xFFFFu);
             out->io_data = static_cast<uint32_t>(vmcb->rax);
-            // Advance RIP past the I/O instruction using exitinfo2 (AMD SVM guarantees exitinfo2 = next RIP for IOIO).
             if (vmcb->exitinfo2 != 0) vmcb->rip = vmcb->exitinfo2;
+            break;
+        }
+        case 0x7CULL: // VMEXIT_MSR
+            out->reason = abi::kVmExitMsr;
+            out->mmio_gpa = vm.regs.rcx & 0xFFFFFFFFu;
+            break;
+        case 0x7FULL: // VMEXIT_SHUTDOWN
+            out->reason = abi::kVmExitShutdown;
+            break;
+        case 0x81ULL: // VMEXIT_VMMCALL
+            out->reason = abi::kVmExitVmmcall;
+            break;
+        case 0x400ULL: // VMEXIT_NPF
+            out->reason = abi::kVmExitMmio;
+            out->mmio_gpa = vmcb->exitinfo2;
+            break;
+        default:
+            out->reason = abi::kVmExitVendor;
+            break;
         }
         return true;
     }

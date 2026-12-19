@@ -22,6 +22,8 @@
 .global hal_wrmsr_safe
 .global hal_wrmsr_insn
 .global hal_svm_vmenter
+.global hal_vmx_vmenter
+.global hal_vmx_vmexit_entry
 
 /*
  * MS x64 ABI (used by UEFI): args in rcx, rdx, r8, r9.
@@ -400,6 +402,90 @@ hal_svm_vmenter:
     popq %rdi
     popq %rbp
     popq %rbx
+    ret
+
+/*
+ * bool hal_vmx_vmenter(VmxGuestRegs* regs, uint32_t launched)
+ * MS x64 ABI: rcx = regs, edx = launched (0 = vmlaunch, 1 = vmresume).
+ * Returns true on VM-exit (via hal_vmx_vmexit_entry), false if vmlaunch/vmresume fails.
+ */
+hal_vmx_vmenter:
+    pushq %rbx
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    pushq %rcx            /* 0(%rsp): VmxGuestRegs* regs */
+
+    mov $0x6C14, %rax     /* VMCS_HOST_RSP */
+    vmwrite %rsp, %rax
+
+    test %edx, %edx       /* sets ZF; subsequent MOVs preserve RFLAGS */
+    mov 0x00(%rcx), %rax
+    mov 0x08(%rcx), %rbx
+    mov 0x18(%rcx), %rdx
+    mov 0x20(%rcx), %rsi
+    mov 0x28(%rcx), %rdi
+    mov 0x30(%rcx), %rbp
+    mov 0x38(%rcx), %r8
+    mov 0x40(%rcx), %r9
+    mov 0x48(%rcx), %r10
+    mov 0x50(%rcx), %r11
+    mov 0x58(%rcx), %r12
+    mov 0x60(%rcx), %r13
+    mov 0x68(%rcx), %r14
+    mov 0x70(%rcx), %r15
+    mov 0x10(%rcx), %rcx
+
+    jz .Lvmx_do_launch
+    vmresume
+    jmp .Lvmx_fail
+.Lvmx_do_launch:
+    vmlaunch
+.Lvmx_fail:
+    popq %rcx
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %rbx
+    xor %eax, %eax
+    ret
+
+hal_vmx_vmexit_entry:
+    xchg %rcx, (%rsp)     /* rcx = regs, (%rsp) = guest rcx */
+    mov %rax, 0x00(%rcx)
+    mov %rbx, 0x08(%rcx)
+    mov %rdx, 0x18(%rcx)
+    mov %rsi, 0x20(%rcx)
+    mov %rdi, 0x28(%rcx)
+    mov %rbp, 0x30(%rcx)
+    mov %r8,  0x38(%rcx)
+    mov %r9,  0x40(%rcx)
+    mov %r10, 0x48(%rcx)
+    mov %r11, 0x50(%rcx)
+    mov %r12, 0x58(%rcx)
+    mov %r13, 0x60(%rcx)
+    mov %r14, 0x68(%rcx)
+    mov %r15, 0x70(%rcx)
+    popq %rax             /* guest rcx */
+    mov %rax, 0x10(%rcx)
+
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %rbx
+    mov $1, %eax
     ret
 
 /*

@@ -1681,10 +1681,11 @@ bool vm86_read_u16(const Vm86Vm& vm, uint32_t gpa, uint16_t* out) {
 bool vm_query_op(abi::VmCaps* out) {
     if (!out) return false;
     *out = abi::VmCaps{};
-    out->svm_available = 1u;
-    out->npt_available = 1u;
-    out->svm_rev = 0x86u; // VM86 backend on 32-bit x86
-    out->max_asid = static_cast<uint32_t>(kMaxVm86Vms);
+    out->backend = abi::kVmBackendVm86;
+    out->caps = abi::kVmCapRealMode;
+    out->revision = 0x86u;
+    out->max_vcpus = static_cast<uint32_t>(kMaxVm86Vms);
+    out->max_gpa = 0x100000ULL; // 1 MiB real-mode space
     return true;
 }
 
@@ -1851,18 +1852,18 @@ bool vm_run_op(int32_t vm_id, abi::VmExit* out) {
         }
 
         *out = abi::VmExit{};
+        out->vendor_code = f->vector;
+        out->vendor_info1 = f->error_code;
         if (f->vector == 14u) { // #PF
             uint32_t cr2 = 0;
             asm volatile("mov %%cr2, %0" : "=r"(cr2));
-            out->exitcode = abi::kVmExitNpf;
-            out->exitinfo1 = f->error_code;
-            out->exitinfo2 = cr2;
+            out->reason = abi::kVmExitMmio;
+            out->mmio_gpa = cr2;
+            out->vendor_info2 = cr2;
             return true;
         }
         if (f->vector != 13u) { // Other exception
-            out->exitcode = abi::kVmExitInvalid;
-            out->exitinfo1 = f->vector;
-            out->exitinfo2 = f->error_code;
+            out->reason = abi::kVmExitVendor;
             return true;
         }
 
@@ -1873,16 +1874,16 @@ bool vm_run_op(int32_t vm_id, abi::VmExit* out) {
         bool op32 = false;
         uint32_t len = 0;
         if (!vm86_read_u8(vm, cs_base + ip, &op)) {
-            out->exitcode = abi::kVmExitNpf;
-            out->exitinfo2 = cs_base + ip;
+            out->reason = abi::kVmExitMmio;
+            out->mmio_gpa = cs_base + ip;
             return true;
         }
         if (op == 0x66u) {
             op32 = true;
             ++len;
             if (!vm86_read_u8(vm, cs_base + ((ip + len) & 0xFFFFu), &op)) {
-                out->exitcode = abi::kVmExitNpf;
-                out->exitinfo2 = cs_base + ((ip + len) & 0xFFFFu);
+                out->reason = abi::kVmExitMmio;
+                out->mmio_gpa = cs_base + ((ip + len) & 0xFFFFu);
                 return true;
             }
         }
@@ -1895,7 +1896,7 @@ bool vm_run_op(int32_t vm_id, abi::VmExit* out) {
             const uint16_t sp = static_cast<uint16_t>((vm.regs.esp - 2u) & 0xFFFFu);
             const uint16_t fl = static_cast<uint16_t>((vm.regs.eflags & 0x0DD5u) | (vm.vif ? 0x200u : 0u) | 0x2u);
             if (!vm86_write_u16(vm, ((vm.regs.ss & 0xFFFFu) << 4) + sp, fl)) {
-                out->exitcode = abi::kVmExitNpf;
+                out->reason = abi::kVmExitMmio;
                 return true;
             }
             vm.regs.esp = sp;
@@ -1906,7 +1907,7 @@ bool vm_run_op(int32_t vm_id, abi::VmExit* out) {
             const uint16_t sp = static_cast<uint16_t>(vm.regs.esp & 0xFFFFu);
             uint16_t fl = 0;
             if (!vm86_read_u16(vm, ((vm.regs.ss & 0xFFFFu) << 4) + sp, &fl)) {
-                out->exitcode = abi::kVmExitNpf;
+                out->reason = abi::kVmExitMmio;
                 return true;
             }
             vm.regs.esp = (sp + 2u) & 0xFFFFu;
@@ -1922,7 +1923,7 @@ bool vm_run_op(int32_t vm_id, abi::VmExit* out) {
             if (!vm86_read_u16(vm, ss_base + sp, &new_ip) ||
                 !vm86_read_u16(vm, ss_base + ((sp + 2u) & 0xFFFFu), &new_cs) ||
                 !vm86_read_u16(vm, ss_base + ((sp + 4u) & 0xFFFFu), &new_fl)) {
-                out->exitcode = abi::kVmExitNpf;
+                out->reason = abi::kVmExitMmio;
                 return true;
             }
             vm.regs.esp = (sp + 6u) & 0xFFFFu;
@@ -1936,19 +1937,19 @@ bool vm_run_op(int32_t vm_id, abi::VmExit* out) {
         // HLT
         if (op == 0xF4u) {
             vm.regs.eip = (ip + len) & 0xFFFFu;
-            out->exitcode = abi::kVmExitHlt;
+            out->reason = abi::kVmExitHlt;
             return true;
         }
         // INT imm8
         if (op == 0xCDu) {
             uint8_t vec = 0;
             if (!vm86_read_u8(vm, cs_base + ((ip + len) & 0xFFFFu), &vec)) {
-                out->exitcode = abi::kVmExitNpf;
+                out->reason = abi::kVmExitMmio;
                 return true;
             }
             vm.regs.eip = (ip + len + 1u) & 0xFFFFu;
-            out->exitcode = abi::kVmExitInt;
-            out->exitinfo1 = vec;
+            out->reason = abi::kVmExitInt;
+            out->mmio_gpa = vec;
             return true;
         }
         // I/O instructions: IN/OUT
@@ -1959,7 +1960,7 @@ bool vm_run_op(int32_t vm_id, abi::VmExit* out) {
             if (is_imm) {
                 uint8_t imm = 0;
                 if (!vm86_read_u8(vm, cs_base + ((ip + len) & 0xFFFFu), &imm)) {
-                    out->exitcode = abi::kVmExitNpf;
+                    out->reason = abi::kVmExitMmio;
                     return true;
                 }
                 port = imm;
@@ -1968,7 +1969,7 @@ bool vm_run_op(int32_t vm_id, abi::VmExit* out) {
             const bool is_in = (op == 0xECu || op == 0xEDu || op == 0xE4u || op == 0xE5u);
             const bool is_byte = (op == 0xEEu || op == 0xECu || op == 0xE6u || op == 0xE4u);
             vm.regs.eip = (ip + len) & 0xFFFFu;
-            out->exitcode = abi::kVmExitIoio;
+            out->reason = abi::kVmExitIo;
             out->io_is_in = is_in ? 1u : 0u;
             out->io_size = is_byte ? 1u : (op32 ? 4u : 2u);
             out->io_port = port;
@@ -1976,14 +1977,14 @@ bool vm_run_op(int32_t vm_id, abi::VmExit* out) {
             return true;
         }
 
-        out->exitcode = abi::kVmExitInvalid;
-        out->exitinfo1 = op;
-        out->exitinfo2 = cs_base + ip;
+        out->reason = abi::kVmExitVendor;
+        out->vendor_info1 = op;
+        out->vendor_info2 = cs_base + ip;
         return true;
     }
 
     *out = abi::VmExit{};
-    out->exitcode = abi::kVmExitInvalid;
+    out->reason = abi::kVmExitIntr;
     return true;
 }
 

@@ -5618,8 +5618,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             out.fmt(" last_code=0x%x last_bdf=0x%04x last_addr=0x%llx",
                     st.last_event_code, st.last_event_bdf, static_cast<unsigned long long>(st.last_event_addr));
         }
-        out.fmt("\nsvm=%u npt=%u rev=%u asids=%u\n",
-                vc.svm_available, vc.npt_available, vc.svm_rev, vc.max_asid);
+        out.fmt("\nvm=%s caps=0x%x rev=%u max_vcpus=%u max_gpa=0x%llx\n",
+                abi::vm_backend_name(vc.backend), vc.caps, vc.revision, vc.max_vcpus,
+                static_cast<unsigned long long>(vc.max_gpa));
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcCpuinfo) {
