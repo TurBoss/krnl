@@ -1034,7 +1034,6 @@ bool compile_fragment(Isa target, const S::Module& ir, FragmentIo& io, uint32_t 
         out.derivatives |= i.op == Op::kDdx || i.op == Op::kDdy || i.op == Op::kTex || i.op == Op::kTxb ||
                            i.op == Op::kTxp || i.op == Op::kLodq || i.op == Op::kInterpS || i.op == Op::kInterpO;
     }
-    out.needs_mip_table = tex;
     // All SPI inputs together use up to 22 VGPRs with PERSP_PULL_MODEL.
     // Leave one more for interpolation scratch before the first temporary.
     const uint32_t fbase = has_interp ? 24u : has_ms_in ? 20u : FirstTemp;
@@ -1052,6 +1051,7 @@ bool compile_fragment(Isa target, const S::Module& ir, FragmentIo& io, uint32_t 
         out.why = cg.why ? cg.why : "pixel interface";
         return false;
     }
+    out.needs_mip_table = tex;
     out.num_vgprs = regs;
     return true;
 }

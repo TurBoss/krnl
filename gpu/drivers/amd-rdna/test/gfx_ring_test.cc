@@ -164,6 +164,15 @@ void test(const Gen& g) {
     d.regs = g.regs;
     d.vram = reinterpret_cast<uintptr_t>(vram);
     d.mmio = reinterpret_cast<uintptr_t>(mmio);
+    // Read live until attachment, including when the cached value is zero.
+    mmio[rg.gb_addr_config] = 1;
+    assert(d.read(rg.gb_addr_config) == 1);
+    mmio[rg.gb_addr_config] = 0;
+    d.cache_addr_config();
+    mmio[rg.gb_addr_config] = 2;
+    assert(d.read(rg.gb_addr_config) == 0);
+    d.cache_addr_config();
+    assert(d.read(rg.gb_addr_config) == 2);
     d.mc = 0x123400000000ull;
     d.floor = 4096;
     for (auto& b : bells) b = 0;
@@ -269,6 +278,8 @@ void test(const Gen& g) {
         single_step = false;
         // A wait on a flip must preserve even unpublished writes.
         count = 2;
+        commands[0] = 0xc0001000;
+        commands[1] = 0;
         assert(gfx_ring_submit_async(d, r, commands, 2, true, &batch));
         r.track(100, 4);
         gfx_ring_flush(d, r);
