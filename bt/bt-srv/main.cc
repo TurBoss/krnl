@@ -566,6 +566,8 @@ struct BtService {
         p = usr::append_uint(out, p, active_conns);
         p = usr::append_str(out, p, " a2dp=");
         p = usr::append_str(out, p, a2dp_state_name(a2dp.state()));
+        p = usr::append_str(out, p, " a2dp_codec=");
+        p = usr::append_str(out, p, bt::codec_name(a2dp.active_codec()));
         p = usr::append_str(out, p, " hid=");
         p = usr::append_str(out, p, hid_active ? "active" : "idle");
         p = usr::append_str(out, p, " hid_events=");
@@ -738,6 +740,25 @@ struct BtService {
         if (starts_with(s, len, "a2dp ")) {
             bt::BdAddr addr{};
             if (len < 5u + 17u || !bt::parse_bdaddr(s + 5, addr)) return false;
+            bt::A2dpCodec pref = bt::A2dpCodec::kAuto;
+            size_t pos = 5u + 17u;
+            while (pos < len && (s[pos] == ' ' || s[pos] == '\t')) ++pos;
+            if (pos < len) {
+                const char* arg = s + pos;
+                const size_t alen = len - pos;
+                if (eq_str(arg, alen, "auto")) {
+                    pref = bt::A2dpCodec::kAuto;
+                } else if (eq_str(arg, alen, "aptxhd")) {
+                    pref = bt::A2dpCodec::kAptxHd;
+                } else if (eq_str(arg, alen, "aptx")) {
+                    pref = bt::A2dpCodec::kAptx;
+                } else if (eq_str(arg, alen, "sbc")) {
+                    pref = bt::A2dpCodec::kSbc;
+                } else {
+                    return false;
+                }
+            }
+            a2dp.set_preferred_codec(pref);
             const bt::Hci::Connection* c = hci.find_connection_by_addr(addr);
             if (c) return start_a2dp_on_conn(*c);
             pending_profile = PendingProfile::kA2dp;

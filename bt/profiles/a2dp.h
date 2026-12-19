@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "bt/profiles/aptx.h"
 #include "bt/profiles/sbc.h"
 
 #include <stddef.h>
@@ -45,6 +46,18 @@ constexpr uint8_t kAvdtpMediaAudio = 0x00u;
 constexpr uint8_t kAvdtpTsepSource = 0x00u;
 constexpr uint8_t kAvdtpTsepSink   = 0x01u;
 constexpr uint8_t kA2dpCodecSbc    = 0x00u;
+constexpr uint8_t kA2dpCodecVendor = 0xFFu;
+
+// Vendor-Specific A2DP Codec Identifiers (little-endian on wire)
+constexpr uint32_t kA2dpVendorAptx   = 0x0000004Fu; // CSR / Qualcomm aptX
+constexpr uint16_t kA2dpCodecIdAptx  = 0x0001u;
+constexpr uint32_t kA2dpVendorAptxHd = 0x000000D7u; // Qualcomm Technologies International aptX HD
+constexpr uint16_t kA2dpCodecIdAptxHd = 0x0024u;
+
+// A2DP aptX / aptX HD freq & channel mode bitmasks
+constexpr uint8_t kA2dpAptxFreq44100  = 0x20u;
+constexpr uint8_t kA2dpAptxFreq48000  = 0x10u;
+constexpr uint8_t kA2dpAptxModeStereo = 0x02u;
 
 // A2DP SBC Codec Information Element bitmasks
 constexpr uint8_t kA2dpSbcFreq16000       = 0x80u;
@@ -63,6 +76,15 @@ constexpr uint8_t kA2dpSbcSubbands4       = 0x08u;
 constexpr uint8_t kA2dpSbcSubbands8       = 0x04u;
 constexpr uint8_t kA2dpSbcAllocSnr        = 0x02u;
 constexpr uint8_t kA2dpSbcAllocLoudness   = 0x01u;
+
+enum class A2dpCodec : uint8_t {
+    kAuto   = 0,
+    kSbc    = 1,
+    kAptx   = 2,
+    kAptxHd = 3,
+};
+
+const char* codec_name(A2dpCodec codec);
 
 enum class A2dpState : uint8_t {
     kIdle = 0,
@@ -97,13 +119,26 @@ struct SbcCapabilities {
     bool    valid         = false;
 };
 
+struct AptxCapabilities {
+    uint8_t freq_ch_mask = 0;
+    bool    valid        = false;
+};
+
+struct DiscoveredCodecSep {
+    uint8_t          seid  = 0;
+    A2dpCodec        codec = A2dpCodec::kAuto;
+    SbcCapabilities  sbc{};
+    AptxCapabilities aptx{};
+    bool             tried = false;
+};
+
 // Decoupled L2CAP transport & lifecycle callbacks for A2DP Source
 struct A2dpCallbacks {
     void* ctx = nullptr;
 
     // Send AVDTP signaling PDU over L2CAP signaling channel (PSM 0x0019)
     bool (*send_sig)(void* ctx, const uint8_t* data, size_t len) = nullptr;
-    // Send RTP+SBC media packet over L2CAP media channel (second PSM 0x0019)
+    // Send media packet over L2CAP media channel (second PSM 0x0019)
     bool (*send_media)(void* ctx, const uint8_t* data, size_t len) = nullptr;
 
     // Called when AVDTP OPEN is accepted; transport should open the media L2CAP channel
@@ -118,16 +153,18 @@ struct A2dpCallbacks {
 
 class A2dpSource {
 public:
-    static constexpr size_t kMaxRemoteSeps  = 16;
-    static constexpr size_t kMaxMediaPacket = 1024;
-    static constexpr size_t kRtpHeaderLen   = 12;
-    static constexpr size_t kSbcPayloadHdr  = 1;
+    static constexpr size_t kMaxRemoteSeps    = 16;
+    static constexpr size_t kMaxCandidateSeps = 8;
+    static constexpr size_t kMaxMediaPacket   = 1024;
+    static constexpr size_t kRtpHeaderLen     = 12;
+    static constexpr size_t kSbcPayloadHdr    = 1;
 
     A2dpSource() = default;
     explicit A2dpSource(const A2dpCallbacks& cb) : cb_(cb) {}
 
     void set_callbacks(const A2dpCallbacks& cb) { cb_ = cb; }
     void set_preferred_freq(uint32_t freq) { preferred_freq_ = freq; }
+    void set_preferred_codec(A2dpCodec codec) { preferred_codec_ = codec; }
     void set_auto_start(bool auto_start) { auto_start_ = auto_start; }
     void set_local_seid(uint8_t seid) { local_seid_ = (seid >= 1 && seid <= 62) ? seid : 1u; }
     void set_ssrc(uint32_t ssrc) { rtp_ssrc_ = ssrc; }
@@ -138,12 +175,16 @@ public:
     A2dpState state() const { return state_; }
     bool is_streaming() const { return state_ == A2dpState::kStreaming; }
     uint8_t remote_seid() const { return active_remote_seid_; }
+    A2dpCodec preferred_codec() const { return preferred_codec_; }
+    A2dpCodec active_codec() const { return active_codec_; }
+    static const char* codec_name(A2dpCodec codec) { return bt::codec_name(codec); }
     const SbcConfig& sbc_config() const { return sbc_cfg_; }
+    uint32_t active_sample_rate() const;
     uint16_t media_mtu() const { return media_mtu_; }
     uint8_t last_error_code() const { return last_error_; }
 
     // AVDTP Source signaling triggers
-    bool start_discovery(); // Sends DISCOVER (0x01) -> auto-negotiates up to OPEN
+    bool start_discovery(); // Sends DISCOVER (0x01) -> queries all Sink SEPs -> auto-negotiates up to OPEN
     bool send_start();      // Sends START (0x07)
     bool send_suspend();    // Sends SUSPEND (0x09)
     bool send_close();      // Sends CLOSE (0x08)
@@ -156,9 +197,9 @@ public:
     void on_media_connected(uint16_t media_mtu = 672);
     void on_media_disconnected();
 
-    // Audio streaming: buffers interleaved PCM frames (2 samples/frame for stereo/dual/joint,
-    // 1 sample/frame for mono), SBC-encodes, packetizes with RTP + A2DP SBC header,
-    // and transmits via send_media(). Returns number of media packets transmitted.
+    // Audio streaming: buffers interleaved PCM frames (2 samples/frame for stereo/dual/joint/aptX,
+    // 1 sample/frame for SBC mono), encodes with the negotiated codec (SBC, aptX, or aptX HD),
+    // packetizes per A2DP spec, and transmits via send_media(). Returns number of media packets transmitted.
     size_t write_pcm(const int16_t* pcm_interleaved, size_t num_frames);
     bool   flush_media();
 
@@ -176,9 +217,12 @@ private:
                                  const uint8_t* params, size_t param_len);
 
     bool probe_next_sink_sep(bool use_all_caps);
-    bool parse_capabilities(const uint8_t* params, size_t len, SbcCapabilities& out_sbc);
+    bool parse_capabilities(uint8_t seid, const uint8_t* params, size_t len, DiscoveredCodecSep& out_sep);
     bool negotiate_sbc(const SbcCapabilities& remote, SbcConfig& out_cfg) const;
-    bool send_set_configuration(uint8_t acp_seid, const SbcConfig& cfg);
+    bool negotiate_aptx_freq(const AptxCapabilities& remote, uint32_t& out_freq) const;
+    bool select_and_configure_best_sep();
+    bool send_set_configuration_sbc(uint8_t acp_seid, const SbcConfig& cfg);
+    bool send_set_configuration_aptx(uint8_t acp_seid, A2dpCodec codec, uint32_t freq);
     bool send_open(uint8_t acp_seid);
 
     void reset_media_packetizer();
@@ -187,21 +231,28 @@ private:
     A2dpCallbacks cb_{};
     A2dpState     state_ = A2dpState::kIdle;
     uint32_t      preferred_freq_ = 44100;
+    A2dpCodec     preferred_codec_ = A2dpCodec::kAuto;
+    A2dpCodec     active_codec_ = A2dpCodec::kAuto;
+    A2dpCodec     pending_codec_ = A2dpCodec::kAuto;
     bool          auto_start_ = true;
     uint8_t       local_seid_ = 1;
     uint8_t       tx_label_ = 0;
     uint8_t       last_error_ = 0;
 
-    // Remote SEP discovery state
-    RemoteSep     remote_seps_[kMaxRemoteSeps]{};
-    size_t        remote_sep_count_ = 0;
-    size_t        probe_sep_index_ = 0;
-    uint8_t       active_remote_seid_ = 0;
-    bool          tried_all_caps_ = false;
+    // Remote SEP discovery & multi-codec candidate table
+    RemoteSep          remote_seps_[kMaxRemoteSeps]{};
+    size_t             remote_sep_count_ = 0;
+    size_t             probe_sep_index_ = 0;
+    DiscoveredCodecSep candidates_[kMaxCandidateSeps]{};
+    size_t             candidate_count_ = 0;
+    uint8_t            active_remote_seid_ = 0;
+    bool               tried_all_caps_ = false;
 
-    // Negotiated SBC encoder & media channel state
+    // Negotiated codec encoders & media channel state
     SbcConfig     sbc_cfg_{};
     SbcEncoder    encoder_{};
+    uint32_t      aptx_freq_ = 44100;
+    AptxEncoder   aptx_encoder_{};
     uint16_t      media_mtu_ = 672;
     bool          media_connected_ = false;
 
@@ -209,11 +260,11 @@ private:
     int16_t       pcm_buf_[128 * 2]{};
     size_t        pcm_frames_buffered_ = 0;
 
-    // RTP + SBC packet assembly buffer
+    // Media packet assembly buffer (RTP+SBC, raw aptX, or RTP+aptX HD)
     uint8_t       media_pkt_buf_[kMaxMediaPacket]{};
     size_t        media_pkt_len_ = 0;
-    uint8_t       frames_in_pkt_ = 0;
-    uint8_t       max_frames_per_pkt_ = 1;
+    uint16_t      frames_in_pkt_ = 0;
+    uint16_t      max_frames_per_pkt_ = 1;
     uint16_t      rtp_seq_ = 0;
     uint32_t      rtp_timestamp_ = 0;
     uint32_t      rtp_ssrc_ = 0x4B524E4Cu; // "KRNL"

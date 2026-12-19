@@ -1562,7 +1562,9 @@ BT_HDRS := \
 	bt/core/gatt.h \
 	bt/profiles/hid.h \
 	bt/profiles/sbc.h \
+	bt/profiles/aptx.h \
 	bt/profiles/a2dp.h \
+	bt/drivers/btmtk.h \
 	bt/drivers/usb_hci.h \
 	net/wifi/crypto.h
 
@@ -1576,9 +1578,11 @@ BT_CORE_OBJS := \
 BT_PROFILE_OBJS := \
 	$(USER_DIR)/bt_hid.o \
 	$(USER_DIR)/bt_sbc.o \
+	$(USER_DIR)/bt_aptx.o \
 	$(USER_DIR)/bt_a2dp.o
 
 BT_DRV_OBJS := \
+	$(USER_DIR)/bt_btmtk.o \
 	$(USER_DIR)/bt_usb_hci.o \
 	$(USB_CLIENT_OBJS) \
 	$(USER_DIR)/net_wifi_crypto.o
@@ -1592,6 +1596,10 @@ $(USER_DIR)/bt_smp.o: bt/core/smp.cc $(BT_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Wno-unused-function -I. -Inet -c $< -o $@
 
 $(BT_PROFILE_OBJS): $(USER_DIR)/bt_%.o: bt/profiles/%.cc $(BT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
+
+$(USER_DIR)/bt_btmtk.o: bt/drivers/btmtk.cc $(BT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
 

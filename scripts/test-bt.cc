@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Build & run:
-//   g++ -std=c++20 -O2 -Wall -Wextra -Werror -I. -Inet scripts/test-bt.cc bt/core/*.cc bt/profiles/*.cc net/wifi/crypto.cc -o /tmp/test-bt && /tmp/test-bt
+//   g++ -std=c++20 -O2 -Wall -Wextra -Werror -I. -Inet scripts/test-bt.cc bt/core/*.cc bt/profiles/*.cc bt/drivers/btmtk.cc net/wifi/crypto.cc -o /tmp/test-bt && /tmp/test-bt
 
 #include "bt/core/bt_types.h"
 #include "bt/core/gatt.h"
@@ -11,7 +11,9 @@
 #include "bt/core/l2cap.h"
 #include "bt/core/sdp.h"
 #include "bt/core/smp.h"
+#include "bt/drivers/btmtk.h"
 #include "bt/profiles/a2dp.h"
+#include "bt/profiles/aptx.h"
 #include "bt/profiles/hid.h"
 #include "bt/profiles/sbc.h"
 
@@ -1212,6 +1214,545 @@ void test_sbc_and_a2dp() {
     CHECK(a2dp.state() == bt::A2dpState::kIdle);
 }
 
+// ============================================================================
+// Test 7: aptX & aptX HD Fixed-Point Codec Round-Trip (QMF + ADPCM + SNR)
+// ============================================================================
+void test_aptx_codec() {
+    auto run_roundtrip = [](bt::AptxVariant variant, uint32_t rate,
+                            double& out_snr_l, double& out_snr_r) {
+        bt::AptxEncoder enc;
+        bt::AptxDecoder dec;
+        CHECK(enc.init(variant, rate));
+        CHECK(dec.init(variant));
+        const size_t expected_bpb = (variant == bt::AptxVariant::kAptxHd) ? 6u : 4u;
+        CHECK(enc.bytes_per_block() == expected_bpb);
+        CHECK(enc.variant() == variant);
+        CHECK(enc.sample_rate() == rate);
+
+        constexpr size_t kNumFrames = 2048; // 512 blocks of 4 stereo frames
+        std::vector<int16_t> pcm_in(kNumFrames * 2);
+        for (size_t i = 0; i < kNumFrames; ++i) {
+            const double t = static_cast<double>(i) / static_cast<double>(rate);
+            pcm_in[i * 2 + 0] = static_cast<int16_t>(16000.0 * std::sin(2.0 * 3.14159265358979 * 1000.0 * t));
+            pcm_in[i * 2 + 1] = static_cast<int16_t>(12000.0 * std::sin(2.0 * 3.14159265358979 * 1000.0 * t + 0.5));
+        }
+
+        std::vector<uint8_t> encoded((kNumFrames / 4u) * expected_bpb, 0);
+        const size_t enc_bytes = enc.encode_samples(pcm_in.data(), kNumFrames,
+                                                    encoded.data(), encoded.size());
+        CHECK(enc_bytes == encoded.size());
+
+        bool any_nonzero = false;
+        for (uint8_t b : encoded) {
+            if (b != 0) { any_nonzero = true; break; }
+        }
+        CHECK(any_nonzero);
+
+        std::vector<int16_t> pcm_out(kNumFrames * 2, 0);
+        for (size_t b = 0; b < kNumFrames / 4u; ++b) {
+            CHECK(dec.decode_block(encoded.data() + b * expected_bpb, pcm_out.data() + b * 8u));
+        }
+
+        // 2-stage 32-tap QMF analysis + synthesis has an exact 90-sample group delay
+        constexpr size_t kDelay = 90;
+        constexpr size_t kStart = 256; // skip initial filter + predictor warm-up
+        constexpr size_t kEnd   = kNumFrames - kDelay;
+
+        auto calc_metrics = [&](int ch, double& snr_db, double& corr) {
+            double sig_pow = 0.0, err_pow = 0.0, ref_pow = 0.0, out_pow = 0.0, cross = 0.0;
+            for (size_t i = kStart; i < kEnd; ++i) {
+                const double r = static_cast<double>(pcm_in[i * 2 + ch]);
+                const double y = static_cast<double>(pcm_out[(i + kDelay) * 2 + ch]);
+                const double e = y - r;
+                sig_pow += r * r;
+                err_pow += e * e;
+                ref_pow += r * r;
+                out_pow += y * y;
+                cross   += r * y;
+            }
+            snr_db = 10.0 * std::log10((sig_pow + 1e-9) / (err_pow + 1e-9));
+            corr = cross / (std::sqrt(ref_pow * out_pow) + 1e-9);
+        };
+
+        double corr_l = 0.0, corr_r = 0.0;
+        calc_metrics(0, out_snr_l, corr_l);
+        calc_metrics(1, out_snr_r, corr_r);
+
+        CHECK(corr_l > 0.99);
+        CHECK(corr_r > 0.99);
+    };
+
+    double aptx_snr_l = 0.0, aptx_snr_r = 0.0;
+    run_roundtrip(bt::AptxVariant::kAptx, 44100, aptx_snr_l, aptx_snr_r);
+    CHECK(aptx_snr_l > 25.0);
+    CHECK(aptx_snr_r > 25.0);
+
+    double aptxhd_snr_l = 0.0, aptxhd_snr_r = 0.0;
+    run_roundtrip(bt::AptxVariant::kAptxHd, 48000, aptxhd_snr_l, aptxhd_snr_r);
+    CHECK(aptxhd_snr_l > 35.0);
+    CHECK(aptxhd_snr_r > 35.0);
+    CHECK(aptxhd_snr_l > aptx_snr_l);
+    CHECK(aptxhd_snr_r > aptx_snr_r);
+}
+
+// ============================================================================
+// Test 8: Multi-SEP AVDTP 1.3 Negotiation (aptX HD / aptX Classic / SBC)
+// ============================================================================
+void test_a2dp_multi_sep_aptx() {
+    auto run_negotiation = [](bt::A2dpCodec pref, bt::A2dpCodec expected_codec,
+                              uint8_t expected_seid, const char* expected_name) {
+        MockHciTransport tr;
+        bt::Hci hci(&tr);
+        bt::L2cap l2cap(&hci);
+        bt::A2dpSource a2dp;
+        init_hci(tr, hci);
+
+        a2dp.set_preferred_codec(pref);
+
+        const bt::BdAddr spk = {{0x88, 0x77, 0x66, 0x55, 0x44, 0x33}};
+        inject_classic_conn(tr, hci, 0x0040, spk);
+
+        uint16_t sig_lcid = 0;
+        uint16_t media_lcid = 0;
+        constexpr uint16_t kRemoteSigCid   = 0x00A0;
+        constexpr uint16_t kRemoteMediaCid = 0x00A1;
+
+        struct Ctx {
+            bt::L2cap* l2cap;
+            bt::A2dpSource* a2dp;
+            uint16_t* sig_lcid;
+            uint16_t* media_lcid;
+        } ctx{&l2cap, &a2dp, &sig_lcid, &media_lcid};
+
+        bt::A2dpCallbacks acb{};
+        acb.ctx = &ctx;
+        acb.send_sig = [](void* c, const uint8_t* data, size_t len) -> bool {
+            auto* p = static_cast<Ctx*>(c);
+            return p->l2cap->send(*p->sig_lcid, data, len);
+        };
+        acb.send_media = [](void* c, const uint8_t* data, size_t len) -> bool {
+            auto* p = static_cast<Ctx*>(c);
+            return p->l2cap->send(*p->media_lcid, data, len);
+        };
+        acb.open_media_channel = [](void* c) -> bool {
+            auto* p = static_cast<Ctx*>(c);
+            bt::L2capCallbacks mcb{};
+            mcb.ctx = p;
+            mcb.on_open = [](void* mc, uint16_t lcid, uint16_t /*h*/, uint16_t /*psm*/, uint16_t rmtu) {
+                auto* ac = static_cast<Ctx*>(mc);
+                *ac->media_lcid = lcid;
+                ac->a2dp->on_media_connected(rmtu);
+            };
+            *p->media_lcid = p->l2cap->connect(0x0040, bt::kPsmAvdtp, 672, mcb);
+            return *p->media_lcid != 0;
+        };
+        a2dp.set_callbacks(acb);
+
+        bt::L2capCallbacks scb{};
+        scb.ctx = &ctx;
+        scb.on_open = [](void* c, uint16_t lcid, uint16_t /*h*/, uint16_t /*psm*/, uint16_t /*rmtu*/) {
+            auto* p = static_cast<Ctx*>(c);
+            *p->sig_lcid = lcid;
+            p->a2dp->start_discovery();
+        };
+        scb.on_data = [](void* c, uint16_t /*lcid*/, const uint8_t* data, size_t len) {
+            static_cast<Ctx*>(c)->a2dp->on_sig_pdu(data, len);
+        };
+
+        sig_lcid = l2cap.connect(0x0040, bt::kPsmAvdtp, 672, scb);
+        mock_accept_l2cap_open(tr, hci, 0x0040, kRemoteSigCid);
+        CHECK(a2dp.state() == bt::A2dpState::kDiscovering);
+
+        // 1. DISCOVER -> advertise 3 Audio Sink SEPs: SEID=1 (SBC), SEID=2 (aptX), SEID=3 (aptX HD)
+        std::vector<uint8_t> pdu;
+        CHECK(extract_last_tx_l2cap(tr, kRemoteSigCid, pdu));
+        CHECK(pdu.size() == 2 && (pdu[1] & 0x3Fu) == bt::kAvdtpSigDiscover);
+        uint8_t tlabel = static_cast<uint8_t>(pdu[0] >> 4);
+        const uint8_t sink_flags = static_cast<uint8_t>((bt::kAvdtpMediaAudio << 4) | (bt::kAvdtpTsepSink << 3));
+        tr.push_l2cap_rx(0x0040, sig_lcid, {
+            static_cast<uint8_t>((tlabel << 4) | bt::kAvdtpMsgResponseAccept),
+            bt::kAvdtpSigDiscover,
+            static_cast<uint8_t>(1u << 2), sink_flags,
+            static_cast<uint8_t>(2u << 2), sink_flags,
+            static_cast<uint8_t>(3u << 2), sink_flags,
+        });
+        hci.poll(500);
+
+        // 2. Expect GET_ALL_CAPABILITIES for all 3 SEPs in sequence
+        for (uint8_t seid = 1; seid <= 3; ++seid) {
+            CHECK(a2dp.state() == bt::A2dpState::kGettingCapabilities);
+            CHECK(extract_last_tx_l2cap(tr, kRemoteSigCid, pdu));
+            CHECK(pdu.size() == 3 && (pdu[1] & 0x3Fu) == bt::kAvdtpSigGetAllCapabilities);
+            CHECK((pdu[2] >> 2) == seid);
+            tlabel = static_cast<uint8_t>(pdu[0] >> 4);
+
+            if (seid == 1) {
+                // SBC Sink SEP
+                tr.push_l2cap_rx(0x0040, sig_lcid, {
+                    static_cast<uint8_t>((tlabel << 4) | bt::kAvdtpMsgResponseAccept),
+                    bt::kAvdtpSigGetAllCapabilities,
+                    bt::kAvdtpSvcMediaTransport, 0x00,
+                    bt::kAvdtpSvcMediaCodec, 0x06,
+                    0x00, bt::kA2dpCodecSbc,
+                    static_cast<uint8_t>(bt::kA2dpSbcFreq44100 | bt::kA2dpSbcFreq48000 |
+                                         bt::kA2dpSbcModeJointStereo | bt::kA2dpSbcModeStereo),
+                    static_cast<uint8_t>(bt::kA2dpSbcBlocks16 | bt::kA2dpSbcSubbands8 |
+                                         bt::kA2dpSbcAllocLoudness),
+                    2, 53
+                });
+            } else if (seid == 2) {
+                // aptX Classic Sink SEP (Vendor 0x0000004F, Codec 0x0001)
+                tr.push_l2cap_rx(0x0040, sig_lcid, {
+                    static_cast<uint8_t>((tlabel << 4) | bt::kAvdtpMsgResponseAccept),
+                    bt::kAvdtpSigGetAllCapabilities,
+                    bt::kAvdtpSvcMediaTransport, 0x00,
+                    bt::kAvdtpSvcMediaCodec, 0x09,
+                    0x00, bt::kA2dpCodecVendor,
+                    0x4F, 0x00, 0x00, 0x00,
+                    0x01, 0x00,
+                    static_cast<uint8_t>(bt::kA2dpAptxFreq44100 | bt::kA2dpAptxFreq48000 | bt::kA2dpAptxModeStereo)
+                });
+            } else {
+                // aptX HD Sink SEP (Vendor 0x000000D7, Codec 0x0024)
+                tr.push_l2cap_rx(0x0040, sig_lcid, {
+                    static_cast<uint8_t>((tlabel << 4) | bt::kAvdtpMsgResponseAccept),
+                    bt::kAvdtpSigGetAllCapabilities,
+                    bt::kAvdtpSvcMediaTransport, 0x00,
+                    bt::kAvdtpSvcMediaCodec, 0x0D,
+                    0x00, bt::kA2dpCodecVendor,
+                    0xD7, 0x00, 0x00, 0x00,
+                    0x24, 0x00,
+                    static_cast<uint8_t>(bt::kA2dpAptxFreq44100 | bt::kA2dpAptxFreq48000 | bt::kA2dpAptxModeStereo),
+                    0x00, 0x00, 0x00, 0x00
+                });
+            }
+            hci.poll(500 + seid * 10);
+        }
+
+        // 3. Verify SET_CONFIGURATION targets the expected SEP & codec IE
+        CHECK(a2dp.state() == bt::A2dpState::kConfiguring);
+        CHECK(extract_last_tx_l2cap(tr, kRemoteSigCid, pdu));
+        CHECK((pdu[1] & 0x3Fu) == bt::kAvdtpSigSetConfiguration);
+        CHECK((pdu[2] >> 2) == expected_seid);
+        if (expected_codec == bt::A2dpCodec::kAptxHd) {
+            CHECK(pdu.size() == 21u); // 2 hdr + 19 params
+            CHECK(pdu[7] == 0x0Du && pdu[9] == bt::kA2dpCodecVendor);
+            CHECK(pdu[10] == 0xD7u && pdu[14] == 0x24u);
+        } else if (expected_codec == bt::A2dpCodec::kAptx) {
+            CHECK(pdu.size() == 17u); // 2 hdr + 15 params
+            CHECK(pdu[7] == 0x09u && pdu[9] == bt::kA2dpCodecVendor);
+            CHECK(pdu[10] == 0x4Fu && pdu[14] == 0x01u);
+        } else {
+            CHECK(pdu.size() == 14u); // 2 hdr + 12 params
+            CHECK(pdu[7] == 0x06u && pdu[9] == bt::kA2dpCodecSbc);
+        }
+
+        // Accept SET_CONFIGURATION -> OPEN -> Media L2CAP -> START -> Streaming
+        tlabel = static_cast<uint8_t>(pdu[0] >> 4);
+        tr.push_l2cap_rx(0x0040, sig_lcid, {
+            static_cast<uint8_t>((tlabel << 4) | bt::kAvdtpMsgResponseAccept),
+            bt::kAvdtpSigSetConfiguration
+        });
+        hci.poll(550);
+        CHECK(a2dp.active_codec() == expected_codec);
+        CHECK(std::strcmp(bt::codec_name(a2dp.active_codec()), expected_name) == 0);
+        CHECK(a2dp.state() == bt::A2dpState::kOpening);
+
+        CHECK(extract_last_tx_l2cap(tr, kRemoteSigCid, pdu));
+        tlabel = static_cast<uint8_t>(pdu[0] >> 4);
+        tr.push_l2cap_rx(0x0040, sig_lcid, {
+            static_cast<uint8_t>((tlabel << 4) | bt::kAvdtpMsgResponseAccept),
+            bt::kAvdtpSigOpen
+        });
+        hci.poll(560);
+        mock_accept_l2cap_open(tr, hci, 0x0040, kRemoteMediaCid, 672);
+
+        CHECK(extract_last_tx_l2cap(tr, kRemoteSigCid, pdu));
+        tlabel = static_cast<uint8_t>(pdu[0] >> 4);
+        tr.push_l2cap_rx(0x0040, sig_lcid, {
+            static_cast<uint8_t>((tlabel << 4) | bt::kAvdtpMsgResponseAccept),
+            bt::kAvdtpSigStart
+        });
+        hci.poll(570);
+        CHECK(a2dp.is_streaming());
+
+        // 4. Stream 1024 stereo PCM frames and verify exact packetization per codec
+        tr.tx_acls.clear();
+        std::vector<int16_t> pcm(1024 * 2);
+        for (size_t i = 0; i < 1024; ++i) {
+            const int16_t s = static_cast<int16_t>(14000.0 * std::sin(2.0 * 3.14159265 * 1000.0 * static_cast<double>(i) / 44100.0));
+            pcm[i * 2 + 0] = s;
+            pcm[i * 2 + 1] = s;
+        }
+        const size_t sent = a2dp.write_pcm(pcm.data(), 1024);
+        CHECK(sent >= 1);
+        (void)a2dp.flush_media();
+
+        // Collect all transmitted media L2CAP PDUs (may be ACL-fragmented if MTU > ACL MTU)
+        std::vector<std::vector<uint8_t>> media_pdus;
+        std::vector<uint8_t> cur_pdu;
+        uint16_t cur_expected = 0;
+        for (const auto& acl : tr.tx_acls) {
+            if (acl.size() < 4) continue;
+            const uint16_t pb = (rd_le16(acl.data()) >> 12) & 0x3u;
+            if (pb == 0u || pb == 2u) {
+                if (acl.size() < 8) continue;
+                const uint16_t l2_len = rd_le16(acl.data() + 4);
+                const uint16_t cid    = rd_le16(acl.data() + 6);
+                if (cid == kRemoteMediaCid) {
+                    cur_expected = l2_len;
+                    cur_pdu.assign(acl.begin() + 8, acl.end());
+                    if (cur_pdu.size() == cur_expected) {
+                        media_pdus.push_back(cur_pdu);
+                        cur_pdu.clear();
+                        cur_expected = 0;
+                    }
+                }
+            } else if (pb == 1u && cur_expected > 0) {
+                cur_pdu.insert(cur_pdu.end(), acl.begin() + 4, acl.end());
+                if (cur_pdu.size() == cur_expected) {
+                    media_pdus.push_back(cur_pdu);
+                    cur_pdu.clear();
+                    cur_expected = 0;
+                }
+            }
+        }
+
+        CHECK(!media_pdus.empty());
+        if (!media_pdus.empty()) {
+            const auto& first_pkt = media_pdus[0];
+            if (expected_codec == bt::A2dpCodec::kAptxHd) {
+                // 12-byte RTP header + ((672 - 12) / 6) * 6 = 12 + 660 = 672 bytes
+                CHECK(first_pkt.size() == 672u);
+                CHECK(first_pkt[0] == 0x80u && first_pkt[1] == 0x60u);
+                CHECK((first_pkt.size() - 12u) % 6u == 0u);
+                // Total payload bytes across all packets = (1024 / 4) * 6 = 1536 bytes
+                size_t total_payload = 0;
+                for (const auto& mp : media_pdus) {
+                    CHECK(mp.size() > 12u && mp[0] == 0x80u && mp[1] == 0x60u);
+                    total_payload += mp.size() - 12u;
+                }
+                CHECK(total_payload == 256u * 6u);
+            } else if (expected_codec == bt::A2dpCodec::kAptx) {
+                // NO RTP header! Raw aptX blocks: (672 / 4) * 4 = 672 bytes
+                CHECK(first_pkt.size() == 672u);
+                CHECK(first_pkt.size() % 4u == 0u);
+                // Total payload bytes across all packets = (1024 / 4) * 4 = 1024 bytes
+                size_t total_payload = 0;
+                for (const auto& mp : media_pdus) {
+                    CHECK(mp.size() % 4u == 0u);
+                    total_payload += mp.size();
+                }
+                CHECK(total_payload == 256u * 4u);
+            } else {
+                // SBC: 12-byte RTP + 1-byte SBC payload header + SBC frames
+                CHECK(first_pkt.size() > 13u);
+                CHECK(first_pkt[0] == 0x80u && first_pkt[1] == 0x60u);
+                CHECK(first_pkt[13] == bt::kSbcSyncword);
+            }
+        }
+    };
+
+    run_negotiation(bt::A2dpCodec::kAuto, bt::A2dpCodec::kAptxHd, 3u, "aptxhd");
+    run_negotiation(bt::A2dpCodec::kAptx, bt::A2dpCodec::kAptx,   2u, "aptx");
+    run_negotiation(bt::A2dpCodec::kSbc,  bt::A2dpCodec::kSbc,    1u, "sbc");
+}
+
+// =============================================================================
+// 7. MediaTek MT6639 / MT7927 USB WMT & Firmware Loader Driver
+// =============================================================================
+void test_btmtk_driver() {
+    // VID:PID matching
+    CHECK(bt::is_mt6639_usb_bt(0x0489u, 0xE13Au));
+    CHECK(bt::is_mediatek_usb_bt(0x0489u, 0xE13Au));
+    CHECK(bt::is_mediatek_usb_bt(0x0E8Du, 0x7925u));
+    CHECK(!bt::is_mt6639_usb_bt(0x8087u, 0x0033u));
+    CHECK(!bt::is_mediatek_usb_bt(0x8087u, 0x0033u));
+
+    // Firmware filename formatting
+    char fname[80]{};
+    CHECK(bt::mtk_fw_filename(fname, sizeof(fname), 0x6639u, 0x0000u, 0u));
+    CHECK(std::string_view(fname) == "mediatek/mt7927/BT_RAM_CODE_MT6639_2_1_hdr.bin");
+    CHECK(bt::mtk_fw_filename(fname, sizeof(fname), 0x7925u, 0x0000u, 0u));
+    CHECK(std::string_view(fname) == "mediatek/mt7925/BT_RAM_CODE_MT7925_1_1_hdr.bin");
+    CHECK(bt::mtk_fw_filename(fname, sizeof(fname), 0x7922u, 0x0000u, 0u));
+    CHECK(std::string_view(fname) == "mediatek/BT_RAM_CODE_MT7922_1_1_hdr.bin");
+
+    // WMT HCI command framing & event parsing
+    uint8_t cmd_buf[64]{};
+    const uint8_t param = 1u;
+    const size_t clen = bt::mtk_build_wmt_hci_cmd(bt::kMtkWmtFuncCtrl, 0u, &param, 1u, cmd_buf, sizeof(cmd_buf));
+    CHECK(clen == 9u);
+    CHECK(cmd_buf[0] == 0x6Fu && cmd_buf[1] == 0xFCu && cmd_buf[2] == 6u);
+    CHECK(cmd_buf[3] == 1u && cmd_buf[4] == bt::kMtkWmtFuncCtrl);
+    CHECK(cmd_buf[5] == 2u && cmd_buf[6] == 0u && cmd_buf[7] == 0u && cmd_buf[8] == 1u);
+
+    uint32_t st = bt::kMtkWmtInvalid;
+    // Short 7-byte FUNC_CTRL ack (flag=0 -> ON_DONE)
+    const uint8_t short_funcc[] = { 0xE4u, 5u, 2u, bt::kMtkWmtFuncCtrl, 1u, 0u, 0u };
+    CHECK(bt::mtk_parse_wmt_event(bt::kMtkWmtFuncCtrl, short_funcc, sizeof(short_funcc), &st));
+    CHECK(st == bt::kMtkWmtOnDone);
+
+    // 9-byte FUNC_CTRL query reply (0x0404 BE -> ON_DONE)
+    const uint8_t full_funcc[] = { 0xE4u, 7u, 2u, bt::kMtkWmtFuncCtrl, 3u, 0u, 4u, 0x04u, 0x04u };
+    CHECK(bt::mtk_parse_wmt_event(bt::kMtkWmtFuncCtrl, full_funcc, sizeof(full_funcc), &st));
+    CHECK(st == bt::kMtkWmtOnDone);
+
+    // PATCH_DWNLD flags: 0 -> UNDONE, 1 -> PROGRESS, 2 -> DONE
+    const uint8_t patch_undone[] = { 0xE4u, 5u, 2u, bt::kMtkWmtPatchDwnld, 1u, 0u, 0u };
+    const uint8_t patch_done[]   = { 0xE4u, 5u, 2u, bt::kMtkWmtPatchDwnld, 1u, 0u, 2u };
+    CHECK(bt::mtk_parse_wmt_event(bt::kMtkWmtPatchDwnld, patch_undone, sizeof(patch_undone), &st));
+    CHECK(st == bt::kMtkWmtPatchUndone);
+    CHECK(bt::mtk_parse_wmt_event(bt::kMtkWmtPatchDwnld, patch_done, sizeof(patch_done), &st));
+    CHECK(st == bt::kMtkWmtPatchDone);
+    CHECK(!bt::mtk_parse_wmt_event(bt::kMtkWmtFuncCtrl, patch_done, sizeof(patch_done), &st));
+
+    // Build synthetic 3-section MT6639 firmware:
+    //   sec 0: BT section (dlmodecrctype=0x101, 520 bytes -> 3 chunks: 250 + 250 + 20)
+    //   sec 1: Non-BT Wi-Fi section (dlmodecrctype=0x20100, 128 bytes -> MUST BE SKIPPED for 0x6639)
+    //   sec 2: Zero-size trailer (dlsize=0 -> skipped)
+    auto wr32 = [](std::vector<uint8_t>& v, size_t off, uint32_t x) {
+        v[off + 0] = static_cast<uint8_t>(x & 0xFFu);
+        v[off + 1] = static_cast<uint8_t>((x >> 8) & 0xFFu);
+        v[off + 2] = static_cast<uint8_t>((x >> 16) & 0xFFu);
+        v[off + 3] = static_cast<uint8_t>((x >> 24) & 0xFFu);
+    };
+    const size_t sec_base = bt::kMtkFwHeaderSize + bt::kMtkFwGdSize + 3u * bt::kMtkFwSecMapSize;
+    std::vector<uint8_t> synth_fw(sec_base + 520u + 128u, 0xAAu);
+    wr32(synth_fw, bt::kMtkFwHeaderSize + 12u, 3u); // section_num = 3
+    // sec 0 (BT)
+    const size_t s0 = bt::kMtkFwHeaderSize + bt::kMtkFwGdSize;
+    wr32(synth_fw, s0 + 4u, static_cast<uint32_t>(sec_base));
+    wr32(synth_fw, s0 + 8u, 520u);
+    wr32(synth_fw, s0 + 12u, 0x00900000u);
+    wr32(synth_fw, s0 + 16u, 520u);
+    wr32(synth_fw, s0 + 32u, 0x00000101u); // BT section
+    // sec 1 (non-BT)
+    const size_t s1 = s0 + bt::kMtkFwSecMapSize;
+    wr32(synth_fw, s1 + 4u, static_cast<uint32_t>(sec_base + 520u));
+    wr32(synth_fw, s1 + 8u, 128u);
+    wr32(synth_fw, s1 + 12u, 0x00A00000u);
+    wr32(synth_fw, s1 + 16u, 128u);
+    wr32(synth_fw, s1 + 32u, 0x00020100u); // non-BT section
+    // sec 2 (zero dlsize)
+    const size_t s2 = s1 + bt::kMtkFwSecMapSize;
+    wr32(synth_fw, s2 + 16u, 0u);
+
+    uint32_t sec_num = 0;
+    CHECK(bt::mtk_validate_fw_layout(synth_fw.data(), synth_fw.size(), &sec_num));
+    CHECK(sec_num == 3u);
+    CHECK(!bt::mtk_validate_fw_layout(synth_fw.data(), 64u, &sec_num));
+
+    bt::MtkSectionInfo si{};
+    CHECK(bt::mtk_parse_section(synth_fw.data(), synth_fw.size(), 0u, &si));
+    CHECK(bt::mtk_section_is_downloadable(0x6639u, si));
+    CHECK(bt::mtk_parse_section(synth_fw.data(), synth_fw.size(), 1u, &si));
+    CHECK(!bt::mtk_section_is_downloadable(0x6639u, si));
+    CHECK(bt::mtk_section_is_downloadable(0x7925u, si)); // non-6639 downloads all dl_size>0
+    CHECK(bt::mtk_parse_section(synth_fw.data(), synth_fw.size(), 2u, &si));
+    CHECK(!bt::mtk_section_is_downloadable(0x6639u, si));
+
+    // Mock USB ops for end-to-end mtk_usb_setup() test (with CHIPID=0x0000 fallback -> 0x6639)
+    struct MockMtk {
+        const std::vector<uint8_t>* fw = nullptr;
+        bool already_loaded = false;
+        uint32_t ep_rst_written = 0;
+        bool func_ctrl_seen = false;
+        uint32_t patch_hdr_cmds = 0;
+        std::vector<uint8_t> chunk_flags{};
+        std::vector<uint8_t> pending_evt{};
+        int poll_zeros_left = 1; // exercise 0-length control IN retry
+    } mock{};
+    mock.fw = &synth_fw;
+
+    bt::MtkUsbOps ops{};
+    ops.ctx = &mock;
+    ops.reg_read = [](void*, uint32_t /*reg*/, uint32_t* val) -> bool {
+        *val = 0u; // simulate MT6639 motherboard returning CHIPID=0x0000
+        return true;
+    };
+    ops.uhw_reg_read = [](void*, uint32_t, uint32_t* val) -> bool {
+        *val = 0u;
+        return true;
+    };
+    ops.uhw_reg_write = [](void* c, uint32_t reg, uint32_t val) -> bool {
+        auto* m = static_cast<MockMtk*>(c);
+        if (reg == bt::kMtkRegEpRstOpt) m->ep_rst_written = val;
+        return true;
+    };
+    ops.send_hci_cmd = [](void* c, const uint8_t* data, size_t len) -> bool {
+        auto* m = static_cast<MockMtk*>(c);
+        if (len < 8u || data[0] != 0x6Fu || data[1] != 0xFCu) return false;
+        const uint8_t op = data[4];
+        const uint8_t flag = data[7];
+        if (op == bt::kMtkWmtPatchDwnld) {
+            if (flag == bt::kMtkWmtPktHeader) {
+                ++m->patch_hdr_cmds;
+                const uint8_t rflag = m->already_loaded ? 2u : 0u;
+                m->pending_evt = { 0xE4u, 5u, 2u, op, 1u, 0u, rflag };
+            } else {
+                m->chunk_flags.push_back(flag);
+                m->pending_evt = { 0xE4u, 5u, 2u, op, 1u, 0u, 0u };
+            }
+            m->poll_zeros_left = 1;
+            return true;
+        }
+        if (op == bt::kMtkWmtFuncCtrl) {
+            m->func_ctrl_seen = (len == 9u && data[8] == 1u);
+            m->pending_evt = { 0xE4u, 5u, 2u, op, 1u, 0u, 0u };
+            m->poll_zeros_left = 0;
+            return true;
+        }
+        return false;
+    };
+    ops.recv_wmt_evt = [](void* c, uint8_t* buf, size_t cap) -> int32_t {
+        auto* m = static_cast<MockMtk*>(c);
+        if (m->poll_zeros_left > 0) {
+            --m->poll_zeros_left;
+            return 0;
+        }
+        if (m->pending_evt.empty()) return 0;
+        const size_t n = m->pending_evt.size() < cap ? m->pending_evt.size() : cap;
+        std::memcpy(buf, m->pending_evt.data(), n);
+        m->pending_evt.clear();
+        return static_cast<int32_t>(n);
+    };
+    ops.sleep_ms = [](void*, uint32_t) {};
+    ops.load_fw = [](void* c, const char* rel, const uint8_t** out_d, size_t* out_l) -> bool {
+        auto* m = static_cast<MockMtk*>(c);
+        if (std::string_view(rel) != "mediatek/mt7927/BT_RAM_CODE_MT6639_2_1_hdr.bin") return false;
+        *out_d = m->fw->data();
+        *out_l = m->fw->size();
+        return true;
+    };
+
+    bt::MtkSetupResult res{};
+    CHECK(bt::mtk_usb_setup(ops, 0x0489u, 0xE13Au, &res));
+    CHECK(res.dev_id == 0x6639u);
+    CHECK(res.sections_total == 3u);
+    CHECK(res.sections_sent == 1u);
+    CHECK(res.sections_skipped == 2u);
+    CHECK(res.bytes_sent == 520u);
+    CHECK(mock.patch_hdr_cmds == 1u);
+    CHECK(mock.chunk_flags.size() == 3u);
+    CHECK(mock.chunk_flags[0] == bt::kMtkWmtPktStart);
+    CHECK(mock.chunk_flags[1] == bt::kMtkWmtPktContinue);
+    CHECK(mock.chunk_flags[2] == bt::kMtkWmtPktEnd);
+    CHECK(mock.ep_rst_written == bt::kMtkEpRstInOutOpt);
+    CHECK(mock.func_ctrl_seen);
+
+    // Second run with already_loaded=true should skip chunk upload cleanly
+    mock.already_loaded = true;
+    mock.chunk_flags.clear();
+    mock.patch_hdr_cmds = 0;
+    res = bt::MtkSetupResult{};
+    CHECK(bt::mtk_usb_setup(ops, 0x0489u, 0xE13Au, &res));
+    CHECK(res.sections_cached == 1u);
+    CHECK(res.sections_sent == 0u);
+    CHECK(res.bytes_sent == 0u);
+    CHECK(mock.chunk_flags.empty());
+}
+
 } // namespace
 
 int main() {
@@ -1221,6 +1762,9 @@ int main() {
     test_sdp_and_gatt();
     test_hid_classic_and_hogp();
     test_sbc_and_a2dp();
+    test_aptx_codec();
+    test_a2dp_multi_sep_aptx();
+    test_btmtk_driver();
 
     std::printf("test-bt: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
