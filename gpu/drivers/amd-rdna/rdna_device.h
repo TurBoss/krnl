@@ -60,6 +60,7 @@ struct Device {
     bool native_msaa = true; // GFX10.3 allocation policy for new textures
     ComputeShader fill, copy;
     ComputeShader depth_load[4], depth_store[4], depth_mask, stencil_store_cs[2];
+    uint32_t addr_config = 0;
     gpu::pipe::Surface cached_z{}, cached_s{};
     bool z_dirty = false, s_dirty = false;
     uint32_t s_offset = 0;
