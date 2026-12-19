@@ -15,6 +15,12 @@ namespace {
 constexpr uint16_t kDefault2GhzFreqs[13] = {
     2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472
 };
+constexpr uint16_t kDefaultDualFreqs[37] = {
+    2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
+    5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
+    5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700,
+    5745, 5765, 5785, 5805, 5825
+};
 
 constexpr uint8_t kBroadcastMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 constexpr uint8_t kZeroMac[6]      = {0, 0, 0, 0, 0, 0};
@@ -22,6 +28,7 @@ constexpr uint8_t kRsnOui[3]       = {0x00, 0x0F, 0xAC};
 constexpr uint8_t kWpaOui[4]       = {0x00, 0x50, 0xF2, 0x01};
 constexpr uint8_t kSuppRates[8]    = {0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24}; // 1,2,5.5,11(basic),6,9,12,18
 constexpr uint8_t kExtSuppRates[4] = {0x30, 0x48, 0x60, 0x6C}; // 24,36,48,54
+constexpr uint8_t kSuppRates5g[8]  = {0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C}; // 6(b),9,12(b),18,24(b),36,48,54
 
 constexpr uint32_t kScanDwellMs     = 150;
 constexpr uint32_t kAuthTimeoutMs   = 600;
@@ -167,14 +174,22 @@ void send_probe_req(WifiSta* s, const uint8_t* ssid, size_t ssid_len) {
         __builtin_memcpy(f + pos, ssid, ssid_len);
         pos += ssid_len;
     }
-    f[pos++] = kIeSuppRates;
-    f[pos++] = sizeof(kSuppRates);
-    __builtin_memcpy(f + pos, kSuppRates, sizeof(kSuppRates));
-    pos += sizeof(kSuppRates);
-    f[pos++] = kIeExtSuppRates;
-    f[pos++] = sizeof(kExtSuppRates);
-    __builtin_memcpy(f + pos, kExtSuppRates, sizeof(kExtSuppRates));
-    pos += sizeof(kExtSuppRates);
+    const bool is_5g = (s->cur_freq_mhz >= 4800u);
+    if (is_5g) {
+        f[pos++] = kIeSuppRates;
+        f[pos++] = sizeof(kSuppRates5g);
+        __builtin_memcpy(f + pos, kSuppRates5g, sizeof(kSuppRates5g));
+        pos += sizeof(kSuppRates5g);
+    } else {
+        f[pos++] = kIeSuppRates;
+        f[pos++] = sizeof(kSuppRates);
+        __builtin_memcpy(f + pos, kSuppRates, sizeof(kSuppRates));
+        pos += sizeof(kSuppRates);
+        f[pos++] = kIeExtSuppRates;
+        f[pos++] = sizeof(kExtSuppRates);
+        __builtin_memcpy(f + pos, kExtSuppRates, sizeof(kExtSuppRates));
+        pos += sizeof(kExtSuppRates);
+    }
     if (s->radio.tx_80211 && s->radio.tx_80211(s->radio.ctx, f, pos, true)) ++s->tx_mgmt;
 }
 
@@ -211,7 +226,8 @@ void send_assoc_req(WifiSta* s) {
     uint8_t f[256];
     build_mgmt_hdr(s, f, kFcTypeMgmt | kFcAssocReq, s->bssid, s->bssid);
     size_t pos = 24;
-    uint16_t cap = kCapEss | kCapShortPre | kCapShortSlot;
+    const bool is_5g = (s->cur_freq_mhz >= 4800u);
+    uint16_t cap = is_5g ? kCapEss : static_cast<uint16_t>(kCapEss | kCapShortPre | kCapShortSlot);
     if (s->active_sec != WifiSec::kOpen) cap |= kCapPrivacy;
     wr_le16(f + pos, cap); pos += 2;
     wr_le16(f + pos, 10);  pos += 2; // listen interval
@@ -219,14 +235,21 @@ void send_assoc_req(WifiSta* s) {
     f[pos++] = s->target_ssid_len;
     __builtin_memcpy(f + pos, s->target_ssid, s->target_ssid_len);
     pos += s->target_ssid_len;
-    f[pos++] = kIeSuppRates;
-    f[pos++] = sizeof(kSuppRates);
-    __builtin_memcpy(f + pos, kSuppRates, sizeof(kSuppRates));
-    pos += sizeof(kSuppRates);
-    f[pos++] = kIeExtSuppRates;
-    f[pos++] = sizeof(kExtSuppRates);
-    __builtin_memcpy(f + pos, kExtSuppRates, sizeof(kExtSuppRates));
-    pos += sizeof(kExtSuppRates);
+    if (is_5g) {
+        f[pos++] = kIeSuppRates;
+        f[pos++] = sizeof(kSuppRates5g);
+        __builtin_memcpy(f + pos, kSuppRates5g, sizeof(kSuppRates5g));
+        pos += sizeof(kSuppRates5g);
+    } else {
+        f[pos++] = kIeSuppRates;
+        f[pos++] = sizeof(kSuppRates);
+        __builtin_memcpy(f + pos, kSuppRates, sizeof(kSuppRates));
+        pos += sizeof(kSuppRates);
+        f[pos++] = kIeExtSuppRates;
+        f[pos++] = sizeof(kExtSuppRates);
+        __builtin_memcpy(f + pos, kExtSuppRates, sizeof(kExtSuppRates));
+        pos += sizeof(kExtSuppRates);
+    }
     if (s->sec_ie_len > 0) {
         __builtin_memcpy(f + pos, s->sec_ie, s->sec_ie_len);
         pos += s->sec_ie_len;
@@ -362,7 +385,7 @@ void rc4_wpa1_key_decrypt(const uint8_t kek[16], const uint8_t iv[16], const uin
     __builtin_memcpy(out, tmp_out + 256, len);
 }
 
-void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, uint32_t now_ms) {
+void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypted, uint32_t now_ms) {
     if (len < 4u + 95u) return;
     if (eapol[1] != kEapolTypeKey) return;
     const size_t body_len = rd_be16(eapol + 2);
@@ -397,16 +420,19 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, uint32_t now_ms)
     // --- 4-Way Handshake Message 1: Pairwise + Ack, no MIC ---
     if (is_pairwise && !has_mic && !has_install) {
         if (!s->have_pmk) return;
+        if (s->state == WifiState::kConnected && !was_encrypted) return;
         __builtin_memcpy(s->anonce, nonce, 32);
         fill_random(s, s->snonce, 32);
         const size_t ptk_len = (s->pairwise_cipher == WifiCipher::kTkip) ? 64u : 48u;
         wpa_derive_ptk(s->pmk, s->bssid, s->radio.mac, s->anonce, s->snonce, s->ptk, ptk_len);
-        s->ptk_valid = false; // install on Msg 3
+        if (s->state != WifiState::kConnected) s->ptk_valid = false; // install on Msg 3
         s->last_eapol_replay = rc;
         s->have_eapol_replay = true;
 
         const uint16_t m2_info = static_cast<uint16_t>(key_ver | kKeyInfoPairwise | kKeyInfoMic);
-        send_eapol_key(s, desc_type, m2_info, key_len, replay, s->snonce, s->sec_ie, s->sec_ie_len, false);
+        const uint16_t m2_klen = (desc_type == kKeyDescRsn) ? 0u : key_len;
+        send_eapol_key(s, desc_type, m2_info, m2_klen, replay, s->snonce, s->sec_ie, s->sec_ie_len,
+                       was_encrypted && s->ptk_valid);
         s->state_deadline_ms = now_ms + kEapolTimeoutMs;
         return;
     }
@@ -433,18 +459,30 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, uint32_t now_ms)
 
     // --- 4-Way Handshake Message 3: Pairwise + Ack + MIC (+ Install) ---
     if (is_pairwise) {
-        if (enc_kd && kd_len >= 24 && (kd_len & 7u) == 0 && kd_len <= 256) {
-            uint8_t unwrapped[256];
+        if (!crypto_eq(nonce, s->anonce, 32)) {
+            ++s->rx_crypto_err;
+            return;
+        }
+        if (enc_kd) {
             if (key_ver == kKeyInfoVerHmacSha1) {
-                if (aes_key_unwrap(s->ptk + 16, (kd_len / 8u) - 1u, kd, unwrapped)) {
-                    size_t gtk_len = 0;
-                    uint8_t kid = 1;
-                    if (extract_gtk_from_kde(unwrapped, kd_len - 8u, s->gtk, &gtk_len, &kid)) {
-                        s->gtk_id = kid;
-                        s->gtk_valid = true;
-                        s->rx_pn_group = 0;
-                        s->rx_pn_group_init = false;
-                    }
+                if (kd_len < 24 || (kd_len & 7u) != 0 || kd_len > 256) {
+                    ++s->rx_crypto_err;
+                    s->last_error = "gtk_unwrap";
+                    return;
+                }
+                uint8_t unwrapped[256];
+                if (!aes_key_unwrap(s->ptk + 16, (kd_len / 8u) - 1u, kd, unwrapped)) {
+                    ++s->rx_crypto_err;
+                    s->last_error = "gtk_unwrap";
+                    return;
+                }
+                size_t gtk_len = 0;
+                uint8_t kid = 1;
+                if (extract_gtk_from_kde(unwrapped, kd_len - 8u, s->gtk, &gtk_len, &kid)) {
+                    s->gtk_id = kid;
+                    s->gtk_valid = true;
+                    s->rx_pn_group = 0;
+                    s->rx_pn_group_init = false;
                 }
             }
         }
@@ -452,12 +490,13 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, uint32_t now_ms)
         // Send Message 4 BEFORE installing PTK so Msg 4 is sent unencrypted per IEEE 802.11i
         const uint16_t m4_info = static_cast<uint16_t>(key_ver | kKeyInfoPairwise | kKeyInfoMic |
                                                        (has_secure ? kKeyInfoSecure : 0u));
-        send_eapol_key(s, desc_type, m4_info, 0, replay, nullptr, nullptr, 0, false);
+        send_eapol_key(s, desc_type, m4_info, 0, replay, nullptr, nullptr, 0,
+                       was_encrypted && s->ptk_valid);
 
         s->ptk_valid = true;
         s->tx_pn = 1;
-        s->rx_pn_unicast = 0;
-        s->rx_pn_unicast_init = false;
+        __builtin_memset(s->rx_pn_unicast, 0, sizeof(s->rx_pn_unicast));
+        s->rx_pn_unicast_init_mask = 0;
         s->state = WifiState::kConnected;
         s->last_error = nullptr;
         return;
@@ -771,15 +810,20 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms) {
                 plain_len = 0;
             }
             if (plain_len > 0) {
-                // Replay protection
+                // Replay protection (per-TID for unicast QoS/non-QoS per IEEE 802.11i)
                 if (is_group) {
                     if (s->rx_pn_group_init && pn <= s->rx_pn_group) { ++s->rx_crypto_err; return; }
                     s->rx_pn_group = pn;
                     s->rx_pn_group_init = true;
                 } else {
-                    if (s->rx_pn_unicast_init && pn <= s->rx_pn_unicast) { ++s->rx_crypto_err; return; }
-                    s->rx_pn_unicast = pn;
-                    s->rx_pn_unicast_init = true;
+                    const uint8_t tid = static_cast<uint8_t>(prio & 0x0Fu);
+                    const uint16_t bit = static_cast<uint16_t>(1u << tid);
+                    if ((s->rx_pn_unicast_init_mask & bit) != 0 && pn <= s->rx_pn_unicast[tid]) {
+                        ++s->rx_crypto_err;
+                        return;
+                    }
+                    s->rx_pn_unicast[tid] = pn;
+                    s->rx_pn_unicast_init_mask |= bit;
                 }
             }
         }
@@ -794,7 +838,7 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms) {
     if (plain_len < 8u || __builtin_memcmp(plain, kLlcSnapHdr, 6) != 0) return;
     const uint16_t ethertype = rd_be16(plain + 6);
     if (ethertype == kEtherTypeEapol) {
-        handle_eapol(s, plain + 8, plain_len - 8u, now_ms);
+        handle_eapol(s, plain + 8, plain_len - 8u, (fc & kFcProtected) != 0, now_ms);
         return;
     }
 
@@ -819,8 +863,13 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms) {
 void WifiSta::init(const WifiRadio& r, uint32_t (*rng)(void*), void* rctx) {
     radio = r;
     if (!radio.freqs || !radio.freq_count) {
-        radio.freqs = kDefault2GhzFreqs;
-        radio.freq_count = sizeof(kDefault2GhzFreqs) / sizeof(kDefault2GhzFreqs[0]);
+        if (radio.caps & kWifiCap5Ghz) {
+            radio.freqs = kDefaultDualFreqs;
+            radio.freq_count = sizeof(kDefaultDualFreqs) / sizeof(kDefaultDualFreqs[0]);
+        } else {
+            radio.freqs = kDefault2GhzFreqs;
+            radio.freq_count = sizeof(kDefault2GhzFreqs) / sizeof(kDefault2GhzFreqs[0]);
+        }
     }
     rng_fn = rng;
     rng_ctx = rctx;
@@ -841,13 +890,29 @@ int32_t WifiSta::start_scan(uint32_t now_ms) {
     if (radio.set_bssid) radio.set_bssid(radio.ctx, kZeroMac);
     if (radio.set_filter) radio.set_filter(radio.ctx, true);
     if (radio.set_freq) radio.set_freq(radio.ctx, cur_freq_mhz);
-    send_probe_req(this, nullptr, 0);
+    send_probe_req(this, pending_connect ? target_ssid : nullptr, pending_connect ? target_ssid_len : 0);
     scan_next_ms = now_ms + kScanDwellMs;
     return 0;
 }
 
+static void prepare_connect(WifiSta* s) {
+    if (s->state == WifiState::kConnected || s->state == WifiState::kHandshake ||
+        s->state == WifiState::kAssoc || s->state == WifiState::kAuth) {
+        send_deauth(s, 3);
+    }
+    s->state = WifiState::kIdle;
+    s->last_error = nullptr;
+    s->ptk_valid = false;
+    s->gtk_valid = false;
+    __builtin_memset(s->rx_pn_unicast, 0, sizeof(s->rx_pn_unicast));
+    s->rx_pn_unicast_init_mask = 0;
+    s->rx_pn_group = 0;
+    s->rx_pn_group_init = false;
+}
+
 int32_t WifiSta::connect_open(const uint8_t* ssid, size_t ssid_len, uint32_t now_ms) {
     if (!radio_on || !ssid || !ssid_len || ssid_len > 32) return -1;
+    prepare_connect(this);
     target_auth = TargetAuth::kOpen;
     target_ssid_len = static_cast<uint8_t>(ssid_len);
     __builtin_memcpy(target_ssid, ssid, ssid_len);
@@ -866,6 +931,7 @@ int32_t WifiSta::connect_open(const uint8_t* ssid, size_t ssid_len, uint32_t now
 int32_t WifiSta::connect_wep(const uint8_t* ssid, size_t ssid_len, const uint8_t* key, size_t key_len, uint32_t now_ms) {
     if (!radio_on || !ssid || !ssid_len || ssid_len > 32) return -1;
     if (!key || (key_len != 5 && key_len != 13)) return -1;
+    prepare_connect(this);
     target_auth = TargetAuth::kWep;
     target_ssid_len = static_cast<uint8_t>(ssid_len);
     __builtin_memcpy(target_ssid, ssid, ssid_len);
@@ -890,6 +956,7 @@ int32_t WifiSta::connect_wpa(const uint8_t* ssid, size_t ssid_len, const char* p
     } else {
         pbkdf2_sha1(pass, pass_len, ssid, ssid_len, 4096, pmk, 32);
     }
+    prepare_connect(this);
     target_auth = TargetAuth::kWpa;
     target_ssid_len = static_cast<uint8_t>(ssid_len);
     __builtin_memcpy(target_ssid, ssid, ssid_len);
@@ -940,10 +1007,10 @@ uint32_t WifiSta::tick(uint32_t now_ms) {
 
     if (state == WifiState::kScanning) {
         if (!time_due(now_ms, scan_next_ms)) return scan_next_ms - now_ms;
-        ++scan_idx;
-        if (scan_idx < radio.freq_count) {
-            cur_freq_mhz = radio.freqs[scan_idx];
-            if (radio.set_freq) radio.set_freq(radio.ctx, cur_freq_mhz);
+        while (++scan_idx < radio.freq_count) {
+            const uint16_t next_freq = radio.freqs[scan_idx];
+            if (radio.set_freq && !radio.set_freq(radio.ctx, next_freq)) continue;
+            cur_freq_mhz = next_freq;
             send_probe_req(this, pending_connect ? target_ssid : nullptr, pending_connect ? target_ssid_len : 0);
             scan_next_ms = now_ms + kScanDwellMs;
             return kScanDwellMs;

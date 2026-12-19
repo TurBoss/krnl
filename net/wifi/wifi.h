@@ -162,8 +162,8 @@ struct WifiSta {
     uint8_t    gtk_id = 1;
     bool       gtk_valid = false;
     uint64_t   tx_pn = 1;
-    uint64_t   rx_pn_unicast = 0;
-    bool       rx_pn_unicast_init = false;
+    uint64_t   rx_pn_unicast[16]{};
+    uint16_t   rx_pn_unicast_init_mask = 0;
     uint64_t   rx_pn_group = 0;
     bool       rx_pn_group_init = false;
     uint32_t   wep_iv = 1;

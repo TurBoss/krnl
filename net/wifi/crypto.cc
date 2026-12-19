@@ -283,7 +283,7 @@ size_t build_ccmp_aad_nonce(const uint8_t* hdr, size_t hdr_len, uint64_t pn,
     // AAD
     size_t pos = 0;
     aad[pos++] = ((fc0 & 0x0Cu) == 0x08u) ? static_cast<uint8_t>(fc0 & 0x8Fu) : fc0;
-    aad[pos++] = static_cast<uint8_t>((fc1 & 0xC7u) | 0x40u);
+    aad[pos++] = static_cast<uint8_t>((fc1 & (is_qos ? 0x47u : 0xC7u)) | 0x40u);
     __builtin_memcpy(aad + pos, hdr + 4, 18); // A1, A2, A3
     pos += 18;
     aad[pos++] = static_cast<uint8_t>(hdr[22] & 0x0Fu); // SC frag only

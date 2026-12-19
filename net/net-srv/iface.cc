@@ -221,8 +221,16 @@ bool poll_nic(Iface* ifc) {
     uint32_t len = 0, token = 0, n = 0;
     nic_mb();
     for (; n < budget && nic->rx_pop(nic, &f, &len, &token); ++n) {
+        if (nic->wifi && nic->link_up && !ifc->link && nic->link_up(nic)) {
+            ifc->link_at = g_now;
+            check_link(ifc);
+        }
         if (f) frame_input(ifc, const_cast<const uint8_t*>(f), len);
         nic->rx_repost(nic, token);
+    }
+    if (nic->wifi && nic->link_up && nic->link_up(nic) != ifc->link) {
+        ifc->link_at = g_now;
+        check_link(ifc);
     }
     if (n) ifc->active = g_now;
     return n == budget;

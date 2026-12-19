@@ -22,18 +22,40 @@ constexpr uint16_t kAr9280Freqs2Ghz[13] = {
     2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472
 };
 
+constexpr uint16_t kAr9280FreqsDual[37] = {
+    // 2.4 GHz (ch 1..13)
+    2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
+    // 5 GHz (UNII-1, UNII-2A, UNII-2C, UNII-3)
+    5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
+    5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700,
+    5745, 5765, 5785, 5805, 5825
+};
+
+bool is_valid_5ghz_freq(uint16_t freq_mhz) {
+    for (size_t i = 13; i < sizeof(kAr9280FreqsDual) / sizeof(kAr9280FreqsDual[0]); ++i) {
+        if (kAr9280FreqsDual[i] == freq_mhz) return true;
+    }
+    return false;
+}
+
 struct Ath9kDev {
     uintptr_t mmio = 0;
     uint32_t  srev = 0;
     uint8_t   mac[6]{};
     uint8_t   tx_chainmask = 0x03;
     uint8_t   rx_chainmask = 0x03;
+    bool      has_5ghz = false;
+    bool      frac_n_5g = false;
     uint16_t  rf_silent = 0;
     uint16_t  pci_cmd = 0;
     uint32_t  ant_ctrl_common = 0;
     uint32_t  ant_ctrl_chain[2]{};
+    uint32_t  ant_ctrl_common_5g = 0;
+    uint32_t  ant_ctrl_chain_5g[2]{};
     bool      has_clflush = false;
     uint16_t  cur_freq_mhz = 2412;
+    uint8_t   cur_bssid[6]{};
+    bool      promisc_mgmt = true;
     bool      radio_on = true;
 
     // Hardware RX/TX diagnostic counters
@@ -216,6 +238,12 @@ void ath9k_read_eeprom(Ath9kDev* d) {
         d->mac[3] = 0x92; d->mac[4] = 0x80; d->mac[5] = 0x2A;
     }
 
+    // Read opCapFlags (base+3 low byte: bit 0 = AR5416_OPFLAGS_11A for 5 GHz)
+    uint16_t op_misc = 0;
+    if (ath9k_eeprom_read(d->mmio, base + 3u, &op_misc)) {
+        d->has_5ghz = (op_misc & 0x0001u) != 0;
+    }
+
     // Read TX/RX chainmasks from v14 base header (word base+9: low byte rxMask, high byte txMask)
     // and rfSilent from word base+10. AR9280 is 2T2R (chains 0..1 => mask 0x1..0x3).
     uint16_t masks = 0;
@@ -227,14 +255,21 @@ void ath9k_read_eeprom(Ath9kDev* d) {
     }
     (void)ath9k_eeprom_read(d->mmio, base + 10u, &d->rf_silent);
 
-    // Read 2.4 GHz modalHeader[1] antenna switch controls (v14 EEPROM: base=0x100,
-    // baseEepHeader=32w, custData=32w, modalHeader[0]=52w => modalHeader[1] at base+0x74)
+    // Read 5 GHz modalHeader[0] (base+0x40) and 2.4 GHz modalHeader[1] (base+0x74) antenna controls
     if (base == 0x100u) {
+        uint16_t frac_w = 0;
+        if (ath9k_eeprom_read(d->mmio, base + 21u, &frac_w)) {
+            d->frac_n_5g = (frac_w & 0x00FFu) != 0;
+        }
         auto rd32 = [&](uint32_t woff) -> uint32_t {
             uint16_t lo = 0, hi = 0;
             if (!ath9k_eeprom_read(d->mmio, woff, &lo) || !ath9k_eeprom_read(d->mmio, woff + 1u, &hi)) return 0;
             return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
         };
+        const uint32_t m5g = base + 0x40u;
+        d->ant_ctrl_chain_5g[0] = rd32(m5g + 0u);
+        d->ant_ctrl_chain_5g[1] = rd32(m5g + 2u);
+        d->ant_ctrl_common_5g   = rd32(m5g + 6u);
         const uint32_t m2g = base + 0x74u;
         d->ant_ctrl_chain[0] = rd32(m2g + 0u);
         d->ant_ctrl_chain[1] = rd32(m2g + 2u);
@@ -350,7 +385,8 @@ void ath9k_load_nf(uintptr_t b, uint8_t rx_chainmask) {
     w32(b, kArPhyAgcCtrl, agc);
 }
 
-void ath9k_program_synth_2ghz(uintptr_t b, uint16_t freq_mhz) {
+void ath9k_program_synth(Ath9kDev* d, uint16_t freq_mhz) {
+    const uintptr_t b = d->mmio;
     // Request RF bus if PHY is already active so synth writes are not ignored
     const bool active = (r32(b, kArPhyActive) & kArPhyActiveEn) != 0;
     if (active) {
@@ -358,11 +394,34 @@ void ath9k_program_synth_2ghz(uintptr_t b, uint16_t freq_mhz) {
         (void)wait_reg(b, kArPhyRfbusGrant, kArPhyRfbusGrantEn, kArPhyRfbusGrantEn, 1000u);
     }
 
-    // Exact Linux ar9002_hw_set_channel for 2.4 GHz (ar9002_phy.c:149):
-    // preserve bits [31:30], bMode=1 (bit 29), fracMode=1 (bit 28), aModeRefSel=0, chansel=(freq<<16)/15
-    const uint32_t chansel = (static_cast<uint32_t>(freq_mhz) << 16) / 15u;
+    // Exact Linux ar9002_hw_set_channel (ar9002_phy.c:66-153) for 2.4 GHz & 5 GHz
     const uint32_t prev = r32(b, kArPhySynthCtrl) & 0xC0000000u;
-    w32(b, kArPhySynthCtrl, prev | kArPhySynthBmode | kArPhySynthFrac | (chansel & 0x03FFFFFFu));
+    uint32_t b_mode = 0, frac_mode = 0, amode_ref_sel = 0, chansel = 0;
+    if (freq_mhz < 4800u) {
+        b_mode = 1u;
+        frac_mode = 1u;
+        chansel = (static_cast<uint32_t>(freq_mhz) << 16) / 15u;
+    } else {
+        uint32_t ref_div_a = 24u;
+        if (!d->frac_n_5g) {
+            if ((freq_mhz % 20u) == 0u) amode_ref_sel = 3u;
+            else if ((freq_mhz % 10u) == 0u) amode_ref_sel = 2u;
+        }
+        if (amode_ref_sel != 0u) {
+            const uint32_t ndiv = (static_cast<uint32_t>(freq_mhz) * (ref_div_a >> amode_ref_sel)) / 60u;
+            chansel = ((ndiv & 0x1FFu) << 17) | ((ndiv & 0xFFFFFE00u) * 2u);
+        } else {
+            frac_mode = 1u;
+            ref_div_a = 1u;
+            chansel = (static_cast<uint32_t>(freq_mhz) << 15) / 15u;
+        }
+        const uint32_t s9 = (r32(b, kArAnSynth9) & ~kArAnSynth9RefdivaMask) |
+                            ((ref_div_a << kArAnSynth9RefdivaShift) & kArAnSynth9RefdivaMask);
+        w32(b, kArAnSynth9, s9);
+        delay_us(100);
+    }
+    w32(b, kArPhySynthCtrl,
+        prev | (b_mode << 29) | (frac_mode << 28) | (amode_ref_sel << 26) | (chansel & 0x03FFFFFFu));
     delay_us(200);
 
     if (active) {
@@ -372,14 +431,16 @@ void ath9k_program_synth_2ghz(uintptr_t b, uint16_t freq_mhz) {
 
 void ath9k_init_hw(Ath9kDev* d, uint16_t freq_mhz) {
     const uintptr_t b = d->mmio;
+    const bool is_5g = (freq_mhz >= 4800u);
     // Apply AR9280 PCIe workaround AFTER cold reset
     w32(b, kArWa, kAr9280WaDefault);
 
-    // Configure 2.4 GHz 20 MHz PLL FIRST (ar9002_hw_init_pll: BYPASS -> lock -> derived clk)
-    constexpr uint32_t kPll2Ghz = 0x0000142Cu; // 44 MHz MAC/BB clock on Merlin 2.0
-    w32(b, kArRtcPllCtrl, kPll2Ghz | kArRtcPllBypass);
+    // Configure PLL FIRST (ar9002_hw_compute_pll_control for AR9280 rev 2.0):
+    // 2.4 GHz: ref_div=5, div=0x2C (44 MHz); 5 GHz: ref_div=10, div=0x50 (40 MHz)
+    const uint32_t pll = is_5g ? 0x00002850u : 0x0000142Cu;
+    w32(b, kArRtcPllCtrl, pll | kArRtcPllBypass);
     delay_us(200);
-    w32(b, kArRtcPllCtrl, kPll2Ghz);
+    w32(b, kArRtcPllCtrl, pll);
     delay_us(500);
     w32(b, kArRtcSleepClk, kArRtcForceDerClk);
     delay_us(200);
@@ -389,13 +450,19 @@ void ath9k_init_hw(Ath9kDev* d, uint16_t freq_mhz) {
     delay_us(1000);
     w32(b, kArGpioInputEnVal, r32(b, kArGpioInputEnVal) | kArGpioJtagDisable);
 
-    // Exact Linux ar5008_hw_process_ini sequence for AR9280 v2.0 2.4 GHz HT20:
+    // Exact Linux ar5008_hw_process_ini sequence for AR9280 v2.0 2.4/5 GHz HT20:
     w32(b, kArPhyTest, 0x00000007u);
     w32(b, kArPhyAdcSerCtl, 1u);
     w32(b, kArPhyAdcSerCtl, 0u);
-    ath9k_write_table(b, kAr9280Modes2g, sizeof(kAr9280Modes2g) / sizeof(kAr9280Modes2g[0]));
-    ath9k_write_table(b, kAr9280RxGain2g, sizeof(kAr9280RxGain2g) / sizeof(kAr9280RxGain2g[0]));
-    ath9k_write_table(b, kAr9280TxGain2g, sizeof(kAr9280TxGain2g) / sizeof(kAr9280TxGain2g[0]));
+    if (is_5g) {
+        ath9k_write_table(b, kAr9280Modes5g, sizeof(kAr9280Modes5g) / sizeof(kAr9280Modes5g[0]));
+        ath9k_write_table(b, kAr9280RxGain5g, sizeof(kAr9280RxGain5g) / sizeof(kAr9280RxGain5g[0]));
+        ath9k_write_table(b, kAr9280TxGain5g, sizeof(kAr9280TxGain5g) / sizeof(kAr9280TxGain5g[0]));
+    } else {
+        ath9k_write_table(b, kAr9280Modes2g, sizeof(kAr9280Modes2g) / sizeof(kAr9280Modes2g[0]));
+        ath9k_write_table(b, kAr9280RxGain2g, sizeof(kAr9280RxGain2g) / sizeof(kAr9280RxGain2g[0]));
+        ath9k_write_table(b, kAr9280TxGain2g, sizeof(kAr9280TxGain2g) / sizeof(kAr9280TxGain2g[0]));
+    }
     ath9k_write_table(b, kAr9280Common, sizeof(kAr9280Common) / sizeof(kAr9280Common[0]));
 
     // ar5008_hw_override_ini
@@ -409,20 +476,23 @@ void ath9k_init_hw(Ath9kDev* d, uint16_t freq_mhz) {
     w32(b, kArGtxto, 25u << 11);
     w32(b, kArCst, 0xFu << 11);
 
-    // Apply EEPROM chainmasks and 2.4 GHz RF antenna switch controls (correct 0x9960/0xA960/0x9964!)
+    // Apply EEPROM chainmasks and band-specific RF antenna switch controls
     w32(b, kArPhyRxChainmask, d->rx_chainmask);
     w32(b, kArPhyCalChainmask, d->rx_chainmask);
     w32(b, kArSelfGenMask, d->tx_chainmask);
-    if (d->ant_ctrl_common && d->ant_ctrl_common != 0xFFFFFFFFu) w32(b, kArPhySwitchCom, d->ant_ctrl_common);
-    if (d->ant_ctrl_chain[0] && d->ant_ctrl_chain[0] != 0xFFFFFFFFu) w32(b, kArPhySwitchCh0, d->ant_ctrl_chain[0]);
-    if (d->ant_ctrl_chain[1] && d->ant_ctrl_chain[1] != 0xFFFFFFFFu) w32(b, kArPhySwitchCh1, d->ant_ctrl_chain[1]);
+    const uint32_t sw_com = is_5g ? d->ant_ctrl_common_5g : d->ant_ctrl_common;
+    const uint32_t sw_ch0 = is_5g ? d->ant_ctrl_chain_5g[0] : d->ant_ctrl_chain[0];
+    const uint32_t sw_ch1 = is_5g ? d->ant_ctrl_chain_5g[1] : d->ant_ctrl_chain[1];
+    if (sw_com && sw_com != 0xFFFFFFFFu) w32(b, kArPhySwitchCom, sw_com);
+    if (sw_ch0 && sw_ch0 != 0xFFFFFFFFu) w32(b, kArPhySwitchCh0, sw_ch0);
+    if (sw_ch1 && sw_ch1 != 0xFFFFFFFFu) w32(b, kArPhySwitchCh1, sw_ch1);
 
-    // ar5008_hw_set_rfmode for AR9280 2.0 2.4 GHz: AR_PHY_MODE_DYNAMIC (0x04)
-    w32(b, kArPhyMode, kArPhyModeDynamic);
+    // ar5008_hw_set_rfmode for AR9280 2.0: 2.4 GHz => DYNAMIC (0x04), 5 GHz => OFDM (0x00)
+    w32(b, kArPhyMode, is_5g ? kArPhyModeOfdm : kArPhyModeDynamic);
     ath9k_set_delta_slope(b, freq_mhz);
 
     // Program initial channel frequency (exact ar9002_hw_set_channel)
-    ath9k_program_synth_2ghz(b, freq_mhz);
+    ath9k_program_synth(d, freq_mhz);
     d->cur_freq_mhz = freq_mhz;
 
     ath9k_clear_keycache(b);
@@ -477,18 +547,41 @@ void ath9k_setup_rx_ring(Ath9kDev* d) {
 
 // --- WifiRadio callbacks ---
 
+void ath9k_set_bssid(void* ctx, const uint8_t bssid[6]);
+void ath9k_set_filter(void* ctx, bool promisc_mgmt);
+
 bool ath9k_set_freq(void* ctx, uint16_t freq_mhz) {
     auto* d = static_cast<Ath9kDev*>(ctx);
-    if (freq_mhz < 2412u || freq_mhz > 2472u) return false;
+    const bool is_2g = (freq_mhz >= 2412u && freq_mhz <= 2472u);
+    const bool is_5g = d->has_5ghz && is_valid_5ghz_freq(freq_mhz);
+    if (!is_2g && !is_5g) return false;
     if (d->cur_freq_mhz == freq_mhz) return true;
 
     const uintptr_t b = d->mmio;
-    // Pause RX while retuning synth
+    const bool band_change = (d->cur_freq_mhz >= 4800u) != is_5g;
+
+    if (band_change) {
+        // Cross-band switch requires full reset with the target band's PLL, initvals, RF mode, and modalHeader
+        if (!ath9k_chip_reset(b)) return false;
+        d->tx_prod = 0;
+        d->tx_cons = 0;
+        d->tx_last = -1;
+        ath9k_init_hw(d, freq_mhz);
+        ath9k_set_bssid(ctx, d->cur_bssid);
+        ath9k_set_filter(ctx, d->promisc_mgmt);
+        ath9k_setup_rx_ring(d);
+        (void)r32(b, kArIsrRac);
+        w32(b, kArImr, kArImrDefault);
+        w32(b, kArIer, kArIerEnable);
+        return true;
+    }
+
+    // Intra-band channel switch: pause RX while retuning synth + delta_slope + NF
     w32(b, kArDiagSw, r32(b, kArDiagSw) | kArDiagRxDis);
     w32(b, kArCr, kArCrRxd);
     (void)wait_reg(b, kArCr, kArCrRxe, 0, 5000u);
 
-    ath9k_program_synth_2ghz(b, freq_mhz);
+    ath9k_program_synth(d, freq_mhz);
     ath9k_set_delta_slope(b, freq_mhz);
     ath9k_load_nf(b, d->rx_chainmask);
     d->cur_freq_mhz = freq_mhz;
@@ -502,6 +595,7 @@ bool ath9k_set_freq(void* ctx, uint16_t freq_mhz) {
 
 void ath9k_set_bssid(void* ctx, const uint8_t bssid[6]) {
     auto* d = static_cast<Ath9kDev*>(ctx);
+    __builtin_memcpy(d->cur_bssid, bssid, 6);
     const uint32_t lo = static_cast<uint32_t>(bssid[0]) |
                         (static_cast<uint32_t>(bssid[1]) << 8) |
                         (static_cast<uint32_t>(bssid[2]) << 16) |
@@ -514,8 +608,9 @@ void ath9k_set_bssid(void* ctx, const uint8_t bssid[6]) {
 
 void ath9k_set_filter(void* ctx, bool promisc_mgmt) {
     auto* d = static_cast<Ath9kDev*>(ctx);
-    uint32_t f = kArRxFilterUcast | kArRxFilterMcast | kArRxFilterBcast | kArRxFilterBeacon;
-    if (promisc_mgmt) f |= kArRxFilterProm;
+    d->promisc_mgmt = promisc_mgmt;
+    uint32_t f = kArRxFilterUcast | kArRxFilterMcast | kArRxFilterBcast;
+    if (promisc_mgmt) f |= kArRxFilterBeacon | kArRxFilterProm;
     else f |= kArRxFilterMyBeacon;
     w32(d->mmio, kArRxFilter, f);
 }
@@ -545,6 +640,11 @@ void ath9k_reclaim_tx(Ath9kDev* d) {
         if (static_cast<int32_t>(d->tx_cons) == d->tx_last) d->tx_last = -1;
         d->tx_cons = (d->tx_cons + 1u) & (kTxRing - 1u);
     }
+    // Recover from ds_link vs AR_Q_TXE race if descriptors are queued while QCU 0 is idle
+    if (d->tx_cons != d->tx_prod && d->radio_on && (r32(d->mmio, kArQTxe) & 1u) == 0) {
+        w32(d->mmio, kArQTxdpBase, tx_desc_pa(d, d->tx_cons));
+        w32(d->mmio, kArQTxe, 1u);
+    }
 }
 
 bool ath9k_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) {
@@ -567,16 +667,18 @@ bool ath9k_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) {
     nic_fast_copy(dst, frame, len);
 
     const bool is_bcast = (frame[4] & 1u) != 0; // Addr1 multicast/broadcast bit
+    const bool is_5g = (d->cur_freq_mhz >= 4800u);
+    const uint8_t base_rate = is_5g ? kRate6M : kRate1M;
     const uint32_t frame_len = static_cast<uint32_t>(len + 4u); // +4 for HW FCS
     const uint32_t rates = (is_mgmt || is_bcast)
-                               ? (static_cast<uint32_t>(kRate1M) |
-                                  (static_cast<uint32_t>(kRate1M) << 8) |
-                                  (static_cast<uint32_t>(kRate1M) << 16) |
-                                  (static_cast<uint32_t>(kRate1M) << 24))
+                               ? (static_cast<uint32_t>(base_rate) |
+                                  (static_cast<uint32_t>(base_rate) << 8) |
+                                  (static_cast<uint32_t>(base_rate) << 16) |
+                                  (static_cast<uint32_t>(base_rate) << 24))
                                : (static_cast<uint32_t>(kRate24M) |
                                   (static_cast<uint32_t>(kRate12M) << 8) |
                                   (static_cast<uint32_t>(kRate6M)  << 16) |
-                                  (static_cast<uint32_t>(kRate1M)  << 24));
+                                  (static_cast<uint32_t>(base_rate) << 24));
     const uint32_t cm = d->tx_chainmask & 0x07u;
     const uint32_t chain_ctl = (cm << 2) | (cm << 9) | (cm << 16) | (cm << 23);
 
@@ -733,6 +835,7 @@ void ath9k_diag(void* ctx, char* buf, size_t max_len) {
     app_s(" rf="); app_x(r32(b, kArRfcnt), 6);
     app_s(" rx="); app_u(d->hw_rx_ok); app_s("/"); app_u(d->hw_rx_crc); app_s("/"); app_u(d->hw_rx_phy);
     app_s(" tx="); app_u(d->hw_tx_sub); app_s("/"); app_u(d->hw_tx_done);
+    app_s(" 5g="); app_u(d->has_5ghz ? 1u : 0u);
     buf[n] = '\0';
 }
 
@@ -795,9 +898,14 @@ NicDev* probe_ath9k_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     wifi::WifiRadio radio{};
     radio.name = "ath9k";
     __builtin_memcpy(radio.mac, d->mac, 6);
-    radio.caps = wifi::kWifiCap2Ghz;
-    radio.freqs = kAr9280Freqs2Ghz;
-    radio.freq_count = sizeof(kAr9280Freqs2Ghz) / sizeof(kAr9280Freqs2Ghz[0]);
+    radio.caps = wifi::kWifiCap2Ghz | (d->has_5ghz ? wifi::kWifiCap5Ghz : 0u);
+    if (d->has_5ghz) {
+        radio.freqs = kAr9280FreqsDual;
+        radio.freq_count = sizeof(kAr9280FreqsDual) / sizeof(kAr9280FreqsDual[0]);
+    } else {
+        radio.freqs = kAr9280Freqs2Ghz;
+        radio.freq_count = sizeof(kAr9280Freqs2Ghz) / sizeof(kAr9280Freqs2Ghz[0]);
+    }
     radio.irq = pinfo.irq;
     radio.ctx = d;
     radio.set_freq = ath9k_set_freq;
@@ -846,6 +954,7 @@ NicDev* probe_ath9k_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
                        .s(" mac=").x(d->mac[0], 2).s(":").x(d->mac[1], 2).s(":").x(d->mac[2], 2)
                        .s(":").x(d->mac[3], 2).s(":").x(d->mac[4], 2).s(":").x(d->mac[5], 2)
                        .s(" chains=").u(d->tx_chainmask).s("/").u(d->rx_chainmask)
+                       .s(" 5g=").u(d->has_5ghz ? 1u : 0u)
                        .s(" dc=").x(devctl_val, 4)
                        .s(" rfs=").x(d->rf_silent, 4)
                        .s(" gpio=").x(r32(mmio, kArGpioInOut), 6)

@@ -165,6 +165,8 @@ constexpr uintptr_t kArKeyTable0       = 0x8800; // 128 keycache entries * 32 by
 // --- Analog RF Registers (AR9280 Merlin single-chip RF) ---
 constexpr uintptr_t kArAnRf2g1Ch0      = 0x7810;
 constexpr uintptr_t kArAnSynth9        = 0x7868;
+constexpr uint32_t  kArAnSynth9RefdivaMask  = 0xF8000000u;
+constexpr uint32_t  kArAnSynth9RefdivaShift = 27u;
 constexpr uintptr_t kArAnTop1          = 0x7890;
 constexpr uintptr_t kArAnTop2          = 0x7894;
 constexpr uint32_t  kArAnTop2LocalBias = 1u << 21;

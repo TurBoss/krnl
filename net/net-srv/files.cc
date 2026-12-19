@@ -767,6 +767,8 @@ int32_t wifi_command(Iface* i, Words& w) {
         return ops->scan ? ops->scan(i->nic, g_ring) : static_cast<int32_t>(abi::kErrNotImpl);
     }
     if (w.next_is("disconnect") || w.next_is("leave")) {
+        dhcp_stop(i);
+        wake_at(g_now);
         return ops->leave ? ops->leave(i->nic, g_ring) : static_cast<int32_t>(abi::kErrNotImpl);
     }
     if (w.next_is("radio")) {
@@ -837,7 +839,7 @@ int32_t wifi_command(Iface* i, Words& w) {
             }
             return abi::kErrInval;
         }
-        // Simple positional form: connect <ssid> [wep <key> | wpa <passphrase>]
+        // Simple positional form: connect <ssid> [wep <key> | wpa <passphrase> | <passphrase>]
         if (tn > 32) return abi::kErrInval;
         const char* ssid = tok;
         const size_t sn = tn;
@@ -854,6 +856,12 @@ int32_t wifi_command(Iface* i, Words& w) {
             const char* pass = nullptr;
             size_t pn = 0;
             if (!w.next(&pass, &pn) || pn < 8 || pn > 64) return abi::kErrInval;
+            return ops->join ? ops->join(i->nic, g_ring, reinterpret_cast<const uint8_t*>(ssid), sn, pass, pn) : static_cast<int32_t>(abi::kErrNotImpl);
+        }
+        const char* pass = nullptr;
+        size_t pn = 0;
+        if (w.next(&pass, &pn)) {
+            if (pn < 8 || pn > 64) return abi::kErrInval;
             return ops->join ? ops->join(i->nic, g_ring, reinterpret_cast<const uint8_t*>(ssid), sn, pass, pn) : static_cast<int32_t>(abi::kErrNotImpl);
         }
         return ops->join ? ops->join(i->nic, g_ring, reinterpret_cast<const uint8_t*>(ssid), sn, nullptr, 0) : static_cast<int32_t>(abi::kErrNotImpl);

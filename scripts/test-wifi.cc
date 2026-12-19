@@ -1,0 +1,700 @@
+// Host unit test for IEEE 802.11 Wi-Fi crypto, Auth/Assoc IEs, WPA2-PSK 4-way handshake, CCMP/WEP & LLC/SNAP data path
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Build & run:
+//   g++ -std=c++20 -O2 -Wall -Wextra -Werror -DKRNL_WIFI_HOST_TEST -Inet scripts/test-wifi.cc net/wifi/crypto.cc net/wifi/wifi.cc -o /tmp/test-wifi && /tmp/test-wifi
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "wifi/crypto.h"
+#include "wifi/ieee80211.h"
+#include "wifi/wifi.h"
+
+namespace {
+
+using namespace net;
+using namespace net::wifi;
+
+int g_failed = 0;
+int g_passed = 0;
+
+#define CHECK(cond)                                                              \
+    do {                                                                         \
+        if (cond) {                                                              \
+            ++g_passed;                                                          \
+        } else {                                                                 \
+            ++g_failed;                                                          \
+            std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);          \
+        }                                                                        \
+    } while (0)
+
+uint16_t rd_le16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
+void wr_le16(uint8_t* p, uint16_t v) { p[0] = static_cast<uint8_t>(v); p[1] = static_cast<uint8_t>(v >> 8); }
+uint16_t rd_be16(const uint8_t* p) { return static_cast<uint16_t>((p[0] << 8) | p[1]); }
+void wr_be16(uint8_t* p, uint16_t v) { p[0] = static_cast<uint8_t>(v >> 8); p[1] = static_cast<uint8_t>(v); }
+void wr_be64(uint8_t* p, uint64_t v) {
+    for (int i = 7; i >= 0; --i) { p[i] = static_cast<uint8_t>(v); v >>= 8; }
+}
+
+bool hex_eq(const uint8_t* got, const char* hex, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        auto nib = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+            if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+            return -1;
+        };
+        const uint8_t exp = static_cast<uint8_t>((nib(hex[i * 2]) << 4) | nib(hex[i * 2 + 1]));
+        if (got[i] != exp) return false;
+    }
+    return true;
+}
+
+uint32_t det_rng(void* ctx) {
+    auto* state = static_cast<uint32_t*>(ctx);
+    uint32_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+// --- 1. Cryptographic Known-Answer Tests ---
+
+void test_crypto_kats() {
+    // SHA-1("abc")
+    uint8_t h[20]{};
+    sha1(reinterpret_cast<const uint8_t*>("abc"), 3, h);
+    CHECK(hex_eq(h, "a9993e364706816aba3e25717850c26c9cd0d89d", 20));
+
+    // HMAC-SHA1 RFC 2202 Test Case 2
+    hmac_sha1(reinterpret_cast<const uint8_t*>("Jefe"), 4,
+              reinterpret_cast<const uint8_t*>("what do ya want for nothing?"), 28, h);
+    CHECK(hex_eq(h, "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79", 20));
+
+    // PBKDF2-HMAC-SHA1 IEEE 802.11i Test Vector: passphrase="password", ssid="IEEE", 4096 iters
+    uint8_t pmk[32]{};
+    pbkdf2_sha1("password", 8, reinterpret_cast<const uint8_t*>("IEEE"), 4, 4096, pmk, 32);
+    CHECK(hex_eq(pmk, "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e", 32));
+
+    // AES-128 FIPS 197 Appendix B
+    const uint8_t aes_key[16] = {
+        0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+        0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c
+    };
+    const uint8_t aes_pt[16] = {
+        0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d,
+        0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07, 0x34
+    };
+    Aes128Ctx aes{};
+    aes128_init(&aes, aes_key);
+    uint8_t aes_ct[16]{}, aes_dec[16]{};
+    aes128_encrypt_block(&aes, aes_pt, aes_ct);
+    CHECK(hex_eq(aes_ct, "3925841d02dc09fbdc118597196a0b32", 16));
+    aes128_decrypt_block(&aes, aes_ct, aes_dec);
+    CHECK(std::memcmp(aes_dec, aes_pt, 16) == 0);
+
+    // AES Key Wrap / Unwrap (RFC 3394 Section 4.1)
+    const uint8_t kek[16] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f
+    };
+    const uint8_t kd_plain[16] = {
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff
+    };
+    uint8_t wrapped[24]{}, unwrapped[16]{};
+    CHECK(aes_key_wrap(kek, 2, kd_plain, wrapped));
+    CHECK(hex_eq(wrapped, "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5", 24));
+    CHECK(aes_key_unwrap(kek, 2, wrapped, unwrapped));
+    CHECK(std::memcmp(unwrapped, kd_plain, 16) == 0);
+    wrapped[0] ^= 0x01; // tamper -> must fail
+    CHECK(!aes_key_unwrap(kek, 2, wrapped, unwrapped));
+
+    // CCMP encrypt/decrypt (non-QoS 24B and QoS 26B) + tamper detection
+    const uint8_t tk[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    uint8_t hdr24[24]{};
+    wr_le16(hdr24, kFcTypeData | kFcData | kFcToDs | kFcProtected);
+    const uint8_t a1[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01};
+    const uint8_t a2[6] = {0x00, 0x24, 0x2b, 0xf2, 0xf2, 0x95};
+    const uint8_t a3[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    std::memcpy(hdr24 + 4, a1, 6);
+    std::memcpy(hdr24 + 10, a2, 6);
+    std::memcpy(hdr24 + 16, a3, 6);
+    wr_le16(hdr24 + 22, 0x0120);
+    const uint8_t msg[32] = "Hello IEEE 802.11i CCMP world!!";
+    uint8_t enc[64]{}, dec[64]{};
+    size_t elen = ccmp_encrypt_frame(tk, 0, 0x123456789ABCu, hdr24, 24, msg, sizeof(msg), enc);
+    CHECK(elen == 8 + sizeof(msg) + 8);
+    uint64_t pn_out = 0;
+    uint8_t kid_out = 99;
+    size_t dlen = ccmp_decrypt_frame(tk, hdr24, 24, enc, elen, dec, &pn_out, &kid_out);
+    CHECK(dlen == sizeof(msg));
+    CHECK(pn_out == 0x123456789ABCu);
+    CHECK(kid_out == 0);
+    CHECK(std::memcmp(dec, msg, sizeof(msg)) == 0);
+    enc[12] ^= 0x80; // flip ciphertext bit -> MIC must fail
+    CHECK(ccmp_decrypt_frame(tk, hdr24, 24, enc, elen, dec, &pn_out, &kid_out) == 0);
+
+    // QoS 26B CCMP
+    uint8_t hdr26[26]{};
+    std::memcpy(hdr26, hdr24, 24);
+    wr_le16(hdr26, kFcTypeData | kFcQosData | kFcFromDs | kFcProtected);
+    hdr26[24] = 6; // TID = 6
+    hdr26[25] = 0;
+    elen = ccmp_encrypt_frame(tk, 1, 42, hdr26, 26, msg, sizeof(msg), enc);
+    CHECK(elen == 8 + sizeof(msg) + 8);
+    dlen = ccmp_decrypt_frame(tk, hdr26, 26, enc, elen, dec, &pn_out, &kid_out);
+    CHECK(dlen == sizeof(msg) && pn_out == 42 && kid_out == 1 && std::memcmp(dec, msg, sizeof(msg)) == 0);
+
+    // WEP-40 & WEP-104 round-trip + tamper
+    const uint8_t wep40[5] = {'1','2','3','4','5'};
+    const uint8_t wep104[13] = {'0','1','2','3','4','5','6','7','8','9','a','b','c'};
+    const uint8_t iv[3] = {0x11, 0x22, 0x33};
+    elen = wep_encrypt(wep40, 5, 0, iv, msg, sizeof(msg), enc);
+    CHECK(elen == 4 + sizeof(msg) + 4);
+    dlen = wep_decrypt(wep40, 5, enc, elen, dec);
+    CHECK(dlen == sizeof(msg) && std::memcmp(dec, msg, sizeof(msg)) == 0);
+    enc[6] ^= 0x01;
+    CHECK(wep_decrypt(wep40, 5, enc, elen, dec) == 0);
+
+    elen = wep_encrypt(wep104, 13, 0, iv, msg, sizeof(msg), enc);
+    dlen = wep_decrypt(wep104, 13, enc, elen, dec);
+    CHECK(dlen == sizeof(msg) && std::memcmp(dec, msg, sizeof(msg)) == 0);
+
+    // LLC/SNAP <-> Ethernet round-trip
+    uint8_t eth[60]{};
+    std::memcpy(eth, a1, 6);
+    std::memcpy(eth + 6, a2, 6);
+    wr_be16(eth + 12, 0x0806); // ARP
+    for (size_t i = 14; i < 60; ++i) eth[i] = static_cast<uint8_t>(i);
+    uint8_t llc[128]{}, eth2[128]{};
+    size_t llc_len = WifiSta::eth_to_80211_plain(eth, 60, llc, sizeof(llc));
+    CHECK(llc_len == 54);
+    CHECK(std::memcmp(llc, kLlcSnapHdr, 6) == 0);
+    CHECK(rd_be16(llc + 6) == 0x0806);
+    uint16_t etype = 0;
+    size_t eth2_len = WifiSta::llc_to_eth(a1, a2, llc, llc_len, eth2, sizeof(eth2), &etype);
+    CHECK(eth2_len == 60 && etype == 0x0806 && std::memcmp(eth, eth2, 60) == 0);
+}
+
+// --- 2. Simulated Radio + Virtual AP Harness ---
+
+struct Frame {
+    std::vector<uint8_t> data;
+    bool is_mgmt = false;
+};
+
+struct MockRadio {
+    uint16_t cur_freq = 2412;
+    uint8_t  bssid[6]{};
+    bool     promisc_mgmt = false;
+    std::vector<Frame> tx_log;
+
+    static bool set_freq(void* ctx, uint16_t f) { static_cast<MockRadio*>(ctx)->cur_freq = f; return true; }
+    static void set_bssid(void* ctx, const uint8_t b[6]) { std::memcpy(static_cast<MockRadio*>(ctx)->bssid, b, 6); }
+    static void set_filter(void* ctx, bool p) { static_cast<MockRadio*>(ctx)->promisc_mgmt = p; }
+    static bool tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) {
+        auto* r = static_cast<MockRadio*>(ctx);
+        r->tx_log.push_back(Frame{std::vector<uint8_t>(frame, frame + len), is_mgmt});
+        return true;
+    }
+};
+
+std::vector<uint8_t> make_beacon(const uint8_t bssid[6], const char* ssid, uint8_t ch, bool privacy, bool rsn_ccmp) {
+    std::vector<uint8_t> f(36, 0);
+    wr_le16(&f[0], kFcTypeMgmt | kFcBeacon);
+    std::memset(&f[4], 0xFF, 6);
+    std::memcpy(&f[10], bssid, 6);
+    std::memcpy(&f[16], bssid, 6);
+    uint16_t cap = kCapEss | (privacy ? kCapPrivacy : 0u);
+    wr_le16(&f[34], cap);
+    // SSID IE
+    size_t slen = std::strlen(ssid);
+    f.push_back(kIeSsid);
+    f.push_back(static_cast<uint8_t>(slen));
+    f.insert(f.end(), ssid, ssid + slen);
+    // DS Param Set
+    f.push_back(kIeDsParamSet);
+    f.push_back(1);
+    f.push_back(ch);
+    if (rsn_ccmp) {
+        const uint8_t rsn[22] = {
+            kIeRsn, 20, 1, 0,
+            0x00, 0x0F, 0xAC, kCipherCcmp, // group
+            1, 0,
+            0x00, 0x0F, 0xAC, kCipherCcmp, // pairwise
+            1, 0,
+            0x00, 0x0F, 0xAC, kAkmPsk,     // AKM PSK
+            0, 0
+        };
+        f.insert(f.end(), rsn, rsn + sizeof(rsn));
+    }
+    return f;
+}
+
+std::vector<uint8_t> make_auth_resp(const uint8_t bssid[6], const uint8_t sta_mac[6],
+                                    uint16_t alg, uint16_t seq, uint16_t status,
+                                    const uint8_t* chal = nullptr, size_t chal_len = 0) {
+    std::vector<uint8_t> f(30, 0);
+    wr_le16(&f[0], kFcTypeMgmt | kFcAuth);
+    std::memcpy(&f[4], sta_mac, 6);
+    std::memcpy(&f[10], bssid, 6);
+    std::memcpy(&f[16], bssid, 6);
+    wr_le16(&f[24], alg);
+    wr_le16(&f[26], seq);
+    wr_le16(&f[28], status);
+    if (chal && chal_len) {
+        f.push_back(kIeChallenge);
+        f.push_back(static_cast<uint8_t>(chal_len));
+        f.insert(f.end(), chal, chal + chal_len);
+    }
+    return f;
+}
+
+std::vector<uint8_t> make_assoc_resp(const uint8_t bssid[6], const uint8_t sta_mac[6], uint16_t status, uint16_t aid) {
+    std::vector<uint8_t> f(30, 0);
+    wr_le16(&f[0], kFcTypeMgmt | kFcAssocResp);
+    std::memcpy(&f[4], sta_mac, 6);
+    std::memcpy(&f[10], bssid, 6);
+    std::memcpy(&f[16], bssid, 6);
+    wr_le16(&f[24], kCapEss);
+    wr_le16(&f[26], status);
+    wr_le16(&f[28], static_cast<uint16_t>(0xC000u | (aid & 0x3FFFu)));
+    return f;
+}
+
+std::vector<uint8_t> make_ap_data_plain(const uint8_t bssid[6], const uint8_t da[6], const uint8_t sa[6],
+                                        const uint8_t* llc, size_t llc_len, bool qos = false, uint8_t tid = 0) {
+    const size_t hlen = qos ? 26u : 24u;
+    std::vector<uint8_t> f(hlen + llc_len, 0);
+    wr_le16(&f[0], static_cast<uint16_t>(kFcTypeData | (qos ? kFcQosData : kFcData) | kFcFromDs));
+    std::memcpy(&f[4], da, 6);
+    std::memcpy(&f[10], bssid, 6);
+    std::memcpy(&f[16], sa, 6);
+    if (qos) f[24] = tid & 0x0Fu;
+    std::memcpy(&f[hlen], llc, llc_len);
+    return f;
+}
+
+std::vector<uint8_t> make_ap_data_ccmp(const uint8_t bssid[6], const uint8_t da[6], const uint8_t sa[6],
+                                       const uint8_t tk[16], uint8_t key_id, uint64_t pn,
+                                       const uint8_t* llc, size_t llc_len, bool qos = false, uint8_t tid = 0) {
+    const size_t hlen = qos ? 26u : 24u;
+    std::vector<uint8_t> f(hlen + 8u + llc_len + 8u, 0);
+    wr_le16(&f[0], static_cast<uint16_t>(kFcTypeData | (qos ? kFcQosData : kFcData) | kFcFromDs | kFcProtected));
+    std::memcpy(&f[4], da, 6);
+    std::memcpy(&f[10], bssid, 6);
+    std::memcpy(&f[16], sa, 6);
+    if (qos) f[24] = tid & 0x0Fu;
+    ccmp_encrypt_frame(tk, key_id, pn, &f[0], hlen, llc, llc_len, &f[hlen]);
+    return f;
+}
+
+std::vector<uint8_t> make_eapol_key_llc(uint16_t key_info, uint16_t key_len, uint64_t replay,
+                                        const uint8_t nonce[32], const uint8_t* kd, size_t kd_len,
+                                        const uint8_t* kck_for_mic) {
+    const size_t body_len = 95u + kd_len;
+    std::vector<uint8_t> llc(8u + 4u + body_len, 0);
+    std::memcpy(&llc[0], kLlcSnapHdr, 6);
+    wr_be16(&llc[6], kEtherTypeEapol);
+    uint8_t* e = &llc[8];
+    e[0] = 2; // EAPOL v2 from AP
+    e[1] = kEapolTypeKey;
+    wr_be16(e + 2, static_cast<uint16_t>(body_len));
+    uint8_t* k = e + 4;
+    k[0] = kKeyDescRsn;
+    wr_be16(k + 1, key_info);
+    wr_be16(k + 3, key_len);
+    wr_be64(k + 5, replay);
+    if (nonce) std::memcpy(k + 13, nonce, 32);
+    wr_be16(k + 93, static_cast<uint16_t>(kd_len));
+    if (kd && kd_len) std::memcpy(k + 95, kd, kd_len);
+    if (kck_for_mic && (key_info & kKeyInfoMic)) {
+        uint8_t full[20];
+        hmac_sha1(kck_for_mic, 16, e, 4u + body_len, full);
+        std::memcpy(k + 77, full, 16);
+    }
+    return llc;
+}
+
+void init_sta(WifiSta& sta, MockRadio& mr, uint32_t& rng_state, const uint8_t sta_mac[6]) {
+    WifiRadio r{};
+    r.name = "mock";
+    std::memcpy(r.mac, sta_mac, 6);
+    r.ctx = &mr;
+    r.set_freq = MockRadio::set_freq;
+    r.set_bssid = MockRadio::set_bssid;
+    r.set_filter = MockRadio::set_filter;
+    r.tx_80211 = MockRadio::tx_80211;
+    sta.init(r, det_rng, &rng_state);
+}
+
+// --- 3. Open AP Association + Data Path ---
+
+void test_open_ap() {
+    const uint8_t sta_mac[6] = {0x00, 0x24, 0x2b, 0xf2, 0xf2, 0x95};
+    const uint8_t bssid[6]   = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60};
+    MockRadio mr;
+    uint32_t rng = 0x12345678u;
+    WifiSta sta;
+    init_sta(sta, mr, rng, sta_mac);
+
+    auto bcn = make_beacon(bssid, "OpenCafe", 6, false, false);
+    sta.rx_80211_frame(bcn.data(), bcn.size(), -48, 100);
+    CHECK(sta.bss_count == 1);
+
+    CHECK(sta.connect_open(reinterpret_cast<const uint8_t*>("OpenCafe"), 8, 200) == 0);
+    CHECK(sta.state == WifiState::kAuth);
+    CHECK(mr.cur_freq == 2437); // ch 6
+    CHECK(std::memcmp(mr.bssid, bssid, 6) == 0);
+    CHECK(!mr.promisc_mgmt);
+    CHECK(mr.tx_log.size() == 1);
+    CHECK((rd_le16(mr.tx_log[0].data.data()) & (kFcTypeMask | kFcSubtypeMask)) == (kFcTypeMgmt | kFcAuth));
+    CHECK(rd_le16(mr.tx_log[0].data.data() + 24) == kAuthOpen);
+
+    // AP sends Auth Resp
+    auto ar = make_auth_resp(bssid, sta_mac, kAuthOpen, 2, 0);
+    sta.rx_80211_frame(ar.data(), ar.size(), -48, 210);
+    CHECK(sta.state == WifiState::kAssoc);
+    CHECK(mr.tx_log.size() == 2);
+    const auto& assoc = mr.tx_log[1].data;
+    CHECK((rd_le16(assoc.data()) & (kFcTypeMask | kFcSubtypeMask)) == (kFcTypeMgmt | kFcAssocReq));
+    CHECK((rd_le16(assoc.data() + 24) & kCapPrivacy) == 0);
+
+    // AP sends Assoc Resp
+    auto asr = make_assoc_resp(bssid, sta_mac, 0, 7);
+    sta.rx_80211_frame(asr.data(), asr.size(), -48, 220);
+    CHECK(sta.state == WifiState::kConnected);
+    CHECK(sta.link_up());
+
+    // TX Ethernet frame -> verify 802.11 unencrypted LLC/SNAP
+    uint8_t eth_tx[60]{};
+    std::memset(eth_tx, 0xFF, 6);
+    std::memcpy(eth_tx + 6, sta_mac, 6);
+    wr_be16(eth_tx + 12, 0x0806);
+    eth_tx[14] = 0xDE; eth_tx[15] = 0xAD;
+    CHECK(sta.tx_eth(eth_tx, 60));
+    CHECK(mr.tx_log.size() == 3);
+    const auto& tx802 = mr.tx_log[2].data;
+    CHECK((rd_le16(tx802.data()) & kFcProtected) == 0);
+    CHECK(std::memcmp(tx802.data() + 24, kLlcSnapHdr, 6) == 0);
+    CHECK(rd_be16(tx802.data() + 30) == 0x0806);
+
+    // RX 802.11 Data frame -> verify Ethernet pop
+    uint8_t llc_rx[54]{};
+    std::memcpy(llc_rx, kLlcSnapHdr, 6);
+    wr_be16(llc_rx + 6, 0x0800);
+    llc_rx[8] = 0x45;
+    auto rx802 = make_ap_data_plain(bssid, sta_mac, bssid, llc_rx, sizeof(llc_rx), false, 0);
+    sta.rx_80211_frame(rx802.data(), rx802.size(), -48, 230);
+    CHECK(sta.rx_eth_has_pending());
+    const volatile uint8_t* eth_rx = nullptr;
+    uint32_t eth_len = 0, tok = 0;
+    CHECK(sta.rx_eth_pop(&eth_rx, &eth_len, &tok));
+    CHECK(eth_len == 60 && eth_rx[12] == 0x08 && eth_rx[13] == 0x00 && eth_rx[14] == 0x45);
+}
+
+// --- 4. WEP Shared Key Association + Data Path ---
+
+void test_wep_shared_key() {
+    const uint8_t sta_mac[6] = {0x00, 0x24, 0x2b, 0xf2, 0xf2, 0x95};
+    const uint8_t bssid[6]   = {0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+    const uint8_t wep_key[5] = {0x10, 0x20, 0x30, 0x40, 0x50};
+    MockRadio mr;
+    uint32_t rng = 0xCAFEBABEu;
+    WifiSta sta;
+    init_sta(sta, mr, rng, sta_mac);
+
+    auto bcn = make_beacon(bssid, "LegacyWEP", 11, true, false);
+    sta.rx_80211_frame(bcn.data(), bcn.size(), -55, 100);
+    CHECK(sta.connect_wep(reinterpret_cast<const uint8_t*>("LegacyWEP"), 9, wep_key, 5, 200) == 0);
+    CHECK(sta.state == WifiState::kAuth);
+    CHECK(mr.cur_freq == 2462); // ch 11
+
+    // AP rejects Open System auth (status=13), forcing Shared Key fallback
+    auto ar_rej = make_auth_resp(bssid, sta_mac, kAuthOpen, 2, 13);
+    sta.rx_80211_frame(ar_rej.data(), ar_rej.size(), -55, 210);
+    CHECK(sta.state == WifiState::kAuth);
+    CHECK(mr.tx_log.size() == 2);
+    CHECK(rd_le16(mr.tx_log[1].data.data() + 24) == kAuthSharedKey);
+    CHECK(rd_le16(mr.tx_log[1].data.data() + 26) == 1);
+
+    // AP sends Shared Key seq=2 with 16-byte challenge
+    const uint8_t chal[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    auto ar_chal = make_auth_resp(bssid, sta_mac, kAuthSharedKey, 2, 0, chal, sizeof(chal));
+    sta.rx_80211_frame(ar_chal.data(), ar_chal.size(), -55, 220);
+    CHECK(mr.tx_log.size() == 3);
+    const auto& seq3 = mr.tx_log[2].data;
+    CHECK((rd_le16(seq3.data()) & kFcProtected) != 0);
+    // AP decrypts STA's seq=3 challenge response and verifies it!
+    uint8_t dec[128]{};
+    size_t dlen = wep_decrypt(wep_key, 5, seq3.data() + 24, seq3.size() - 24, dec);
+    CHECK(dlen == 6 + 2 + sizeof(chal));
+    CHECK(rd_le16(dec) == kAuthSharedKey && rd_le16(dec + 2) == 3);
+    CHECK(dec[6] == kIeChallenge && dec[7] == sizeof(chal) && std::memcmp(dec + 8, chal, sizeof(chal)) == 0);
+
+    // AP sends Shared Key seq=4 success -> STA sends Assoc Req with Privacy bit
+    auto ar_ok = make_auth_resp(bssid, sta_mac, kAuthSharedKey, 4, 0);
+    sta.rx_80211_frame(ar_ok.data(), ar_ok.size(), -55, 230);
+    CHECK(sta.state == WifiState::kAssoc);
+    CHECK((rd_le16(mr.tx_log[3].data.data() + 24) & kCapPrivacy) != 0);
+
+    auto asr = make_assoc_resp(bssid, sta_mac, 0, 3);
+    sta.rx_80211_frame(asr.data(), asr.size(), -55, 240);
+    CHECK(sta.state == WifiState::kConnected);
+
+    // WEP TX -> AP decrypts
+    uint8_t eth_tx[60]{};
+    std::memcpy(eth_tx, bssid, 6);
+    std::memcpy(eth_tx + 6, sta_mac, 6);
+    wr_be16(eth_tx + 12, 0x0800);
+    eth_tx[14] = 0x45;
+    CHECK(sta.tx_eth(eth_tx, 60));
+    const auto& wtx = mr.tx_log.back().data;
+    CHECK((rd_le16(wtx.data()) & kFcProtected) != 0);
+    dlen = wep_decrypt(wep_key, 5, wtx.data() + 24, wtx.size() - 24, dec);
+    CHECK(dlen == 54 && std::memcmp(dec, kLlcSnapHdr, 6) == 0 && dec[8] == 0x45);
+}
+
+// --- 5. WPA2-PSK CCMP 4-Way Handshake + Data Path + Replay + Bad PSK ---
+
+void test_wpa2_psk_ccmp() {
+    const uint8_t sta_mac[6] = {0x00, 0x24, 0x2b, 0xf2, 0xf2, 0x95};
+    const uint8_t bssid[6]   = {0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33};
+    const char* ssid = "HomeWPA2";
+    const char* pass = "SuperSecretPassphrase";
+    MockRadio mr;
+    uint32_t rng = 0x99887766u;
+    WifiSta sta;
+    init_sta(sta, mr, rng, sta_mac);
+
+    auto bcn = make_beacon(bssid, ssid, 1, true, true);
+    sta.rx_80211_frame(bcn.data(), bcn.size(), -42, 100);
+    CHECK(sta.bss_count == 1 && sta.bss[0].info.sec == WifiSec::kWpa2 && sta.bss[0].info.cipher == WifiCipher::kCcmp);
+
+    CHECK(sta.connect_wpa(reinterpret_cast<const uint8_t*>(ssid), std::strlen(ssid), pass, std::strlen(pass), 200) == 0);
+    CHECK(sta.state == WifiState::kAuth);
+
+    // Auth -> Assoc -> Handshake
+    auto ar = make_auth_resp(bssid, sta_mac, kAuthOpen, 2, 0);
+    sta.rx_80211_frame(ar.data(), ar.size(), -42, 210);
+    CHECK(sta.state == WifiState::kAssoc);
+    // Verify RSN IE is present in Assoc Req
+    const auto& assoc = mr.tx_log[1].data;
+    bool found_rsn = false;
+    for (size_t pos = 28; pos + 2 <= assoc.size(); ) {
+        uint8_t id = assoc[pos], ilen = assoc[pos + 1];
+        if (id == kIeRsn && ilen == 20) found_rsn = true;
+        pos += 2u + ilen;
+    }
+    CHECK(found_rsn);
+
+    auto asr = make_assoc_resp(bssid, sta_mac, 0, 12);
+    sta.rx_80211_frame(asr.data(), asr.size(), -42, 220);
+    CHECK(sta.state == WifiState::kHandshake);
+    CHECK(!sta.link_up());
+
+    // AP computes PMK
+    uint8_t ap_pmk[32]{};
+    pbkdf2_sha1(pass, std::strlen(pass), reinterpret_cast<const uint8_t*>(ssid), std::strlen(ssid), 4096, ap_pmk, 32);
+
+    // AP sends EAPOL-Key M1
+    uint8_t anonce[32]{};
+    for (int i = 0; i < 32; ++i) anonce[i] = static_cast<uint8_t>(0xA0 + i);
+    auto m1_llc = make_eapol_key_llc(kKeyInfoVerHmacSha1 | kKeyInfoPairwise | kKeyInfoAck, 16, 1, anonce, nullptr, 0, nullptr);
+    auto m1_frame = make_ap_data_plain(bssid, sta_mac, bssid, m1_llc.data(), m1_llc.size(), true, 0);
+    sta.rx_80211_frame(m1_frame.data(), m1_frame.size(), -42, 230);
+    CHECK(sta.state == WifiState::kHandshake);
+    CHECK(mr.tx_log.size() == 3);
+
+    // AP inspects M2: extract SNonce, derive PTK, verify M2 MIC
+    const auto& m2 = mr.tx_log[2].data;
+    CHECK((rd_le16(m2.data()) & kFcProtected) == 0);
+    CHECK(std::memcmp(m2.data() + 24, kLlcSnapHdr, 6) == 0);
+    CHECK(rd_be16(m2.data() + 30) == kEtherTypeEapol);
+    const uint8_t* m2_eapol = m2.data() + 32;
+    const size_t m2_eapol_len = 4u + rd_be16(m2_eapol + 2);
+    const uint8_t* snonce = m2_eapol + 4 + 13;
+    CHECK(rd_be16(m2_eapol + 4 + 3) == 0); // RSN M2 key_len == 0
+
+    uint8_t ap_ptk[48]{};
+    wpa_derive_ptk(ap_pmk, bssid, sta_mac, anonce, snonce, ap_ptk, 48);
+    std::vector<uint8_t> m2_copy(m2_eapol, m2_eapol + m2_eapol_len);
+    std::memset(m2_copy.data() + 4 + 77, 0, 16);
+    uint8_t expected_mic[20]{};
+    hmac_sha1(ap_ptk, 16, m2_copy.data(), m2_copy.size(), expected_mic);
+    CHECK(std::memcmp(expected_mic, m2_eapol + 4 + 77, 16) == 0);
+
+    // AP builds M3 with AES-Key-Wrapped GTK KDE (key_id=1, 16-byte CCMP GTK)
+    uint8_t gtk[16]{};
+    for (int i = 0; i < 16; ++i) gtk[i] = static_cast<uint8_t>(0x50 + i);
+    uint8_t kde_plain[24]{};
+    kde_plain[0] = 0xDD; kde_plain[1] = 22;
+    kde_plain[2] = 0x00; kde_plain[3] = 0x0F; kde_plain[4] = 0xAC; kde_plain[5] = 0x01; // GTK KDE
+    kde_plain[6] = 1;    kde_plain[7] = 0; // KeyID=1
+    std::memcpy(kde_plain + 8, gtk, 16);
+    uint8_t kde_wrapped[32]{};
+    CHECK(aes_key_wrap(ap_ptk + 16, 3, kde_plain, kde_wrapped));
+
+    const uint16_t m3_info = kKeyInfoVerHmacSha1 | kKeyInfoPairwise | kKeyInfoInstall |
+                             kKeyInfoAck | kKeyInfoMic | kKeyInfoSecure | kKeyInfoEncKeyData;
+    auto m3_llc = make_eapol_key_llc(m3_info, 16, 2, anonce, kde_wrapped, sizeof(kde_wrapped), ap_ptk);
+    auto m3_frame = make_ap_data_plain(bssid, sta_mac, bssid, m3_llc.data(), m3_llc.size(), true, 0);
+    sta.rx_80211_frame(m3_frame.data(), m3_frame.size(), -42, 240);
+
+    // STA must have sent unencrypted M4 with valid MIC and transitioned to kConnected!
+    CHECK(sta.state == WifiState::kConnected);
+    CHECK(sta.link_up());
+    CHECK(sta.ptk_valid && sta.gtk_valid && sta.gtk_id == 1);
+    CHECK(mr.tx_log.size() == 4);
+    const auto& m4 = mr.tx_log[3].data;
+    CHECK((rd_le16(m4.data()) & kFcProtected) == 0);
+    const uint8_t* m4_eapol = m4.data() + 32;
+    const size_t m4_eapol_len = 4u + rd_be16(m4_eapol + 2);
+    std::vector<uint8_t> m4_copy(m4_eapol, m4_eapol + m4_eapol_len);
+    std::memset(m4_copy.data() + 4 + 77, 0, 16);
+    hmac_sha1(ap_ptk, 16, m4_copy.data(), m4_copy.size(), expected_mic);
+    CHECK(std::memcmp(expected_mic, m4_eapol + 4 + 77, 16) == 0);
+
+    // Unicast CCMP Data TX (STA -> AP)
+    uint8_t eth_tx[60]{};
+    std::memcpy(eth_tx, bssid, 6);
+    std::memcpy(eth_tx + 6, sta_mac, 6);
+    wr_be16(eth_tx + 12, 0x0800);
+    eth_tx[14] = 0x45; eth_tx[20] = 0x77;
+    CHECK(sta.tx_eth(eth_tx, 60));
+    const auto& ccmp_tx = mr.tx_log.back().data;
+    CHECK((rd_le16(ccmp_tx.data()) & kFcProtected) != 0);
+    uint8_t ap_dec[128]{};
+    uint64_t tx_pn = 0;
+    size_t dlen = ccmp_decrypt_frame(ap_ptk + 32, ccmp_tx.data(), 24, ccmp_tx.data() + 24, ccmp_tx.size() - 24, ap_dec, &tx_pn, nullptr);
+    CHECK(dlen == 54 && tx_pn == 1 && std::memcmp(ap_dec, kLlcSnapHdr, 6) == 0 && ap_dec[8] == 0x45 && ap_dec[14] == 0x77);
+
+    // Unicast CCMP QoS Data RX across TID 6 (PN=100) then TID 0 (PN=50) -> both must succeed!
+    uint8_t llc_rx[54]{};
+    std::memcpy(llc_rx, kLlcSnapHdr, 6);
+    wr_be16(llc_rx + 6, 0x0800);
+    llc_rx[8] = 0x45; llc_rx[9] = 0xA1;
+    auto rx_tid6 = make_ap_data_ccmp(bssid, sta_mac, bssid, ap_ptk + 32, 0, 100, llc_rx, sizeof(llc_rx), true, 6);
+    sta.rx_80211_frame(rx_tid6.data(), rx_tid6.size(), -42, 250);
+    CHECK(sta.rx_eth_has_pending());
+    const volatile uint8_t* eth_rx = nullptr;
+    uint32_t eth_len = 0, tok = 0;
+    CHECK(sta.rx_eth_pop(&eth_rx, &eth_len, &tok) && eth_len == 60 && eth_rx[15] == 0xA1);
+
+    llc_rx[9] = 0xB2;
+    auto rx_tid0 = make_ap_data_ccmp(bssid, sta_mac, bssid, ap_ptk + 32, 0, 50, llc_rx, sizeof(llc_rx), true, 0);
+    sta.rx_80211_frame(rx_tid0.data(), rx_tid0.size(), -42, 251);
+    CHECK(sta.rx_eth_pop(&eth_rx, &eth_len, &tok) && eth_len == 60 && eth_rx[15] == 0xB2);
+
+    // Replay of TID 0 with PN=50 must be rejected!
+    uint32_t err_before = sta.rx_crypto_err;
+    sta.rx_80211_frame(rx_tid0.data(), rx_tid0.size(), -42, 252);
+    CHECK(!sta.rx_eth_has_pending() && sta.rx_crypto_err == err_before + 1);
+
+    // Broadcast CCMP Data RX encrypted with GTK (e.g. ARP request / DHCP broadcast)
+    const uint8_t bcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    llc_rx[6] = 0x08; llc_rx[7] = 0x06; llc_rx[8] = 0xCC;
+    auto rx_gtk = make_ap_data_ccmp(bssid, bcast, bssid, gtk, 1, 10, llc_rx, sizeof(llc_rx), false, 0);
+    sta.rx_80211_frame(rx_gtk.data(), rx_gtk.size(), -42, 253);
+    CHECK(sta.rx_eth_pop(&eth_rx, &eth_len, &tok) && eth_len == 60 && eth_rx[0] == 0xFF && eth_rx[14] == 0xCC);
+
+    // Reconnect while connected to an uncached AP2 -> must deauth & scan!
+    CHECK(sta.connect_open(reinterpret_cast<const uint8_t*>("OtherAP"), 7, 300) == 0);
+    CHECK(sta.state == WifiState::kScanning);
+    CHECK(sta.pending_connect);
+
+    // Bad PSK detection
+    MockRadio mr2;
+    WifiSta sta2;
+    init_sta(sta2, mr2, rng, sta_mac);
+    sta2.rx_80211_frame(bcn.data(), bcn.size(), -42, 100);
+    CHECK(sta2.connect_wpa(reinterpret_cast<const uint8_t*>(ssid), std::strlen(ssid), "WrongPassword123", 16, 200) == 0);
+    sta2.rx_80211_frame(ar.data(), ar.size(), -42, 210);
+    sta2.rx_80211_frame(asr.data(), asr.size(), -42, 220);
+    sta2.rx_80211_frame(m1_frame.data(), m1_frame.size(), -42, 230);
+    // AP sends M3 computed with AP's real PTK -> STA's MIC check must fail with bad_psk!
+    sta2.rx_80211_frame(m3_frame.data(), m3_frame.size(), -42, 240);
+    CHECK(sta2.state == WifiState::kError);
+    CHECK(sta2.last_error && std::strcmp(sta2.last_error, "bad_psk") == 0);
+}
+
+// --- 6. 5 GHz (802.11a/n HT20) Scan + OFDM Rates + Assoc ---
+
+void test_5ghz_ap() {
+    const uint8_t sta_mac[6] = {0x00, 0x24, 0x2b, 0xf2, 0xf2, 0x95};
+    const uint8_t bssid[6]   = {0xDE, 0xAD, 0xBE, 0xEF, 0x51, 0x80};
+    MockRadio mr;
+    uint32_t rng = 0x51805180u;
+    WifiSta sta;
+    WifiRadio r{};
+    r.name = "mock5g";
+    std::memcpy(r.mac, sta_mac, 6);
+    r.caps = kWifiCap2Ghz | kWifiCap5Ghz;
+    r.ctx = &mr;
+    r.set_freq = MockRadio::set_freq;
+    r.set_bssid = MockRadio::set_bssid;
+    r.set_filter = MockRadio::set_filter;
+    r.tx_80211 = MockRadio::tx_80211;
+    sta.init(r, det_rng, &rng);
+    CHECK(sta.radio.freq_count == 37);
+
+    // Tune to 5180 MHz (ch 36) and receive a 5 GHz beacon (no DS Param Set IE, like real 5GHz APs)
+    CHECK(sta.set_freq_mhz(5180) == 0);
+    std::vector<uint8_t> bcn(36, 0);
+    wr_le16(&bcn[0], kFcTypeMgmt | kFcBeacon);
+    std::memset(&bcn[4], 0xFF, 6);
+    std::memcpy(&bcn[10], bssid, 6);
+    std::memcpy(&bcn[16], bssid, 6);
+    wr_le16(&bcn[34], kCapEss | kCapPrivacy);
+    const char* ssid = "Fast5G";
+    bcn.push_back(kIeSsid); bcn.push_back(6);
+    bcn.insert(bcn.end(), ssid, ssid + 6);
+    const uint8_t rsn[22] = {
+        kIeRsn, 20, 1, 0,
+        0x00, 0x0F, 0xAC, kCipherCcmp,
+        1, 0, 0x00, 0x0F, 0xAC, kCipherCcmp,
+        1, 0, 0x00, 0x0F, 0xAC, kAkmPsk, 0, 0
+    };
+    bcn.insert(bcn.end(), rsn, rsn + sizeof(rsn));
+    sta.rx_80211_frame(bcn.data(), bcn.size(), -45, 100);
+    CHECK(sta.bss_count == 1 && sta.bss[0].info.freq_mhz == 5180 && sta.bss[0].info.channel == 36);
+
+    CHECK(sta.connect_wpa(reinterpret_cast<const uint8_t*>(ssid), 6, "TestPass5Ghz", 12, 200) == 0);
+    CHECK(mr.cur_freq == 5180);
+    auto ar = make_auth_resp(bssid, sta_mac, kAuthOpen, 2, 0);
+    sta.rx_80211_frame(ar.data(), ar.size(), -45, 210);
+    CHECK(sta.state == WifiState::kAssoc);
+    const auto& assoc = mr.tx_log.back().data;
+    CHECK((rd_le16(assoc.data() + 24) & kCapShortPre) == 0); // no CCK short preamble on 5 GHz
+    // Verify OFDM-only Supported Rates IE and no Extended Supported Rates IE
+    const uint8_t expected_5g_rates[8] = {0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C};
+    bool found_5g_rates = false, found_ext_rates = false;
+    for (size_t pos = 28; pos + 2 <= assoc.size(); ) {
+        uint8_t id = assoc[pos], ilen = assoc[pos + 1];
+        if (id == kIeSuppRates && ilen == 8 && std::memcmp(assoc.data() + pos + 2, expected_5g_rates, 8) == 0) {
+            found_5g_rates = true;
+        }
+        if (id == kIeExtSuppRates) found_ext_rates = true;
+        pos += 2u + ilen;
+    }
+    CHECK(found_5g_rates && !found_ext_rates);
+}
+
+} // namespace
+
+int main() {
+    test_crypto_kats();
+    test_open_ap();
+    test_wep_shared_key();
+    test_wpa2_psk_ccmp();
+    test_5ghz_ap();
+    std::printf("test-wifi: %d passed, %d failed\n", g_passed, g_failed);
+    return g_failed ? 1 : 0;
+}
