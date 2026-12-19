@@ -204,8 +204,10 @@ void serve_nic(abi::IoRing& ring, NicDev* nic) {
             const uint64_t now = usr::clock_us(ring);
             if (now >= control.retry_us && control.change(nic, ring, false) < 0)
                 control.retry_us = now + 500000;
-            recv.op_flags = abi::kIpcRecvTimeout;
-            recv.aux[1] = 500;
+            if (control.restore) {
+                recv.op_flags = abi::kIpcRecvTimeout;
+                recv.aux[1] = 500;
+            }
         }
         const int32_t r = usr::ipc_reply_and_recv(ring, recv, has_reply, reply_req_id, reply_status,
                                                   reply_addr, reply_len);
@@ -245,8 +247,10 @@ void serve_nic(abi::IoRing& ring, NicDev* nic) {
             continue;
         }
 
-        // Raw reads must not bypass the root-only /net capture policy.
-        if (msg.client_uid && msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+        // Raw reads/writes must not bypass the root-only /net capture policy.
+        if (msg.client_uid &&
+            (msg.op == static_cast<uint32_t>(abi::OpCode::kRead) ||
+             msg.op == static_cast<uint32_t>(abi::OpCode::kWrite))) {
             reply_status = abi::kErrPerm;
             has_reply = true;
             reply_req_id = msg.req_id;

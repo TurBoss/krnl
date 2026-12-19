@@ -753,6 +753,10 @@ void retire_flip(fb::FbDev* dev) {
     DrmClientCtx& c = *g_flip.client;
     g_flip.client = nullptr;
     if (file_lost(dev, c)) {
+        if (!g_flip.fence && dev->hw_set_scanout && dev->hw_set_scanout(dev, 0u, false)) {
+            g_scanout = 0;
+            g_scanout_pitch = 0;
+        }
         c.flip_error = abi::kErrReset;
         return;
     }
@@ -1205,7 +1209,8 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
             !dev->pipe_raster_flush(dev, false)) return abi::kErrInval;
         const bool mailbox = op == abi::GpuCmdOp::kPresent && words >= 7 && mailbox_supported(dev) &&
             (arg(6) & abi::kPageFlipFlagMailbox) && (arg(6) & abi::kPageFlipFlagBuffered) &&
-            !(arg(6) & abi::kPageFlipFlagVsync) && !arg(2) && !arg(3) && !arg(4) && !arg(5) &&
+            !(arg(6) & abi::kPageFlipFlagVsync) && !arg(2) && !arg(3) &&
+            (!arg(4) || arg(4) >= dev->width) && (!arg(5) || arg(5) >= dev->height) &&
             off + words * 4u == cs_bytes && g_flip.client == &cctx;
         if (g_flip.client && !gpusrv::is_pipe_op(op) && op != abi::GpuCmdOp::kNop) {
             if (op == abi::GpuCmdOp::kPresent) check_overlap(dev, true);
@@ -2890,9 +2895,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         else if (held || awake) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = held ? kHeldMs : kRestMs;
         usr::stop_ends_wait(recv);
         const int32_t r = take_waiting(msg) ? 1 : usr::ipc_recv(ring, recv);
-        if (g_flip.client && (usr::stop_requested() || r <= 0 || static_cast<int32_t>(msg.reserved & 0xFFFFu) != ep_drm ||
+        // Display-latched flips (fence == 0) advance non-blockingly at the top
+        // of the loop as vblanks arrive; don't stall IPC after the 1 ms poll.
+        if (g_flip.client && (usr::stop_requested() || (r <= 0 && (g_flip.fence != 0 || r != abi::kErrAgain)) ||
+            (r > 0 && (static_cast<int32_t>(msg.reserved & 0xFFFFu) != ep_drm ||
             msg.fid != g_flip.client->file.fid || msg.client_id != g_flip.client->client_pid ||
-            (msg.op != static_cast<uint32_t>(abi::OpCode::kRead) && msg.op != static_cast<uint32_t>(abi::OpCode::kWrite))))
+            (msg.op != static_cast<uint32_t>(abi::OpCode::kRead) && msg.op != static_cast<uint32_t>(abi::OpCode::kWrite))))))
             finish_flip(dev);
         if (usr::stop_requested()) {
             // A fullscreen client can still own the displayed buffer. The next

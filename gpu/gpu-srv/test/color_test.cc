@@ -923,7 +923,8 @@ void display_fence() {
     Client c(47);
     const uint32_t first = c.make(kW, kH, abi::kGemFlagVram);
     const uint32_t second = c.make(kW, kH, abi::kGemFlagVram);
-    paint(first, 1), paint(second, 2);
+    const uint32_t third = c.make(kW, kH, abi::kGemFlagVram);
+    paint(first, 1), paint(second, 2), paint(third, 3);
     static uint32_t queued = 0;
     g_card.hw_queue_scanout = [](fb::FbDev*, uint32_t off) {
         queued = off;
@@ -936,6 +937,12 @@ void display_fence() {
     check(queued == bo(first).vram_off && g_buffered == before + 1 && screen_is(1), "display latch retired");
     check(c.submit(GpuCmdOp::kPresent, {second, 0, 0, kW, kH, abi::kPageFlipFlagVsync}) >= 0 &&
           g_buffered == before + 1 && screen_is(2), "vsync bypasses queue");
+    constexpr uint32_t kMailbox = abi::kPageFlipFlagBuffered | abi::kPageFlipFlagMailbox;
+    check(c.submit(GpuCmdOp::kPresent, {first, 0, 0, kW, kH, kMailbox}) >= 0, "mailbox arm first");
+    check(c.submit(GpuCmdOp::kPresent, {second, 0, 0, kW, kH, kMailbox}) >= 0, "mailbox queue second");
+    check(c.submit(GpuCmdOp::kPresent, {third, 0, 0, kW, kH, kMailbox}) >= 0, "mailbox replace second");
+    c.status(); // drain armed first + latest mailbox third
+    check(queued == bo(third).vram_off && screen_is(3), "mailbox retired latest frame");
     c.leave();
     g_card.hw_queue_scanout = nullptr;
     g_card.hw_scanout_pending = nullptr;

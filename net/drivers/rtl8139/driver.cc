@@ -165,11 +165,13 @@ void rtl8139_rx_repost(NicDev* self, uint32_t token) {
 int32_t rtl8139_set_promisc(NicDev* self, abi::IoRing&, bool on) {
     auto* d = reinterpret_cast<Rtl8139Nic*>(self);
     const uint32_t rcr = r32(d->mmio, kRegRcr);
+    if (rcr == ~0u) return abi::kErrIo;
     w32(d->mmio, kRegRcr, on ? rcr | kRcrAllPhys : rcr & ~kRcrAllPhys);
     // QEMU resets the RX ring on every RCR write. Follow the device's
     // consumer pointer also on hardware which retains the old position.
     d->rx_off = static_cast<uint16_t>((r16(d->mmio, kRegCapr) + 16u) % kRxRingBytes);
-    return ((r32(d->mmio, kRegRcr) & kRcrAllPhys) != 0) == on ? abi::kErrOk : abi::kErrIo;
+    const uint32_t after = r32(d->mmio, kRegRcr);
+    return after != ~0u && ((after & kRcrAllPhys) != 0) == on ? abi::kErrOk : abi::kErrIo;
 }
 
 bool rtl8139_link_up(NicDev* self) {

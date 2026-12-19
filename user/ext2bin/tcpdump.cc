@@ -355,7 +355,9 @@ struct Input {
             const int rc = exact(&h, sizeof(h));
             if (rc != 1) return rc;
             if (h.version != 1 || h.link != link || h.captured > 65535 || h.captured > h.original) return -1;
-            r.sec = static_cast<uint32_t>(abi::divmod_u64_u32(epoch + h.timestamp_us, 1000000, &r.usec));
+            const uint64_t ts = epoch + h.timestamp_us;
+            r.sec = static_cast<uint32_t>(ts / 1000000u);
+            r.usec = static_cast<uint32_t>(ts % 1000000u);
             r.original = h.original;
             r.captured = h.captured;
             dropped = h.dropped;

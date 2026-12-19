@@ -295,8 +295,10 @@ void e1000_ack_irq(NicDev* self) {
 int32_t e1000_set_promisc(NicDev* self, abi::IoRing&, bool on) {
     const auto mmio = reinterpret_cast<E1000Dev*>(self)->mmio;
     const uint32_t ctrl = e_r32(mmio, kRxCtrl);
+    if (ctrl == ~0u) return abi::kErrIo;
     e_w32(mmio, kRxCtrl, on ? ctrl | kRxAllUnicast : ctrl & ~kRxAllUnicast);
-    return ((e_r32(mmio, kRxCtrl) & kRxAllUnicast) != 0) == on ? abi::kErrOk : abi::kErrIo;
+    const uint32_t after = e_r32(mmio, kRxCtrl);
+    return after != ~0u && ((after & kRxAllUnicast) != 0) == on ? abi::kErrOk : abi::kErrIo;
 }
 
 bool e1000_link_up(NicDev* self) {
