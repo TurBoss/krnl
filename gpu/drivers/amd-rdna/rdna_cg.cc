@@ -521,7 +521,7 @@ struct Compiler : Encoder {
         if (i.target == S::TexTarget::k1DArray) axis(1, im.d, im.slice);
         else if (!S::is_1d(i.target)) {
             axis(1, im.h, im.row);
-            if (i.target != S::TexTarget::k2D) axis(2, im.d, im.slice);
+            if (i.target != S::TexTarget::k2D && i.target != S::TexTarget::kRect) axis(2, im.d, im.slice);
         }
         descriptor(false, im.slot);
         // BUFFER_{STORE,LOAD}_FORMAT_XYZW IDXEN, V# s[12:15].

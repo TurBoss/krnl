@@ -368,7 +368,7 @@ int32_t fast_reboot(abi::IoRing& ring, const char* path, ManagedSvc* svcs, Manag
 
     // init is single-threaded. No restart or service command runs between these stops and the jump.
     // Stop USB after its clients and start it first if the kernel refuses the handoff.
-    ManagedSvc* const devices[] = {&daemons[6], &daemons[7], &daemons[5], &svcs[1], &svcs[2], &daemons[11]};
+    ManagedSvc* const devices[] = {&daemons[6], &daemons[7], &daemons[5], &daemons[13], &svcs[1], &svcs[2], &daemons[11]};
     ManagedSvc* stopped[sizeof(devices) / sizeof(*devices)]{};
     size_t count = 0;
     for (ManagedSvc* s : devices) {

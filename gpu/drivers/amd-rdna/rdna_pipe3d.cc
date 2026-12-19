@@ -1989,10 +1989,11 @@ bool clear(FbDev* self, P::State& st, const P::Clear& op) {
     uint8_t pixel[16];
     bool quad_color[P::kMaxTargets]{};
     DepthLayout layout;
-    if (partial_z && (!d.gfx.ready || d.solid.vs.empty() || d.solid.ps.empty() ||
-                      !layout.init(d.isa, d.read(d.regs.gb_addr_config), z.width, z.height) ||
-                      layout.bytes > d.render_bytes / 2)) {
-        self->pipe_reason = "scissored depth layout";
+    if ((partial_z || separate) &&
+        (!d.gfx.ready || d.solid.vs.empty() || d.solid.ps.empty() ||
+         !layout.init(d.isa, d.read(d.regs.gb_addr_config), z.width, z.height) ||
+         layout.bytes + (separate ? stencil_bytes_1x(z.width, z.height) : 0u) > d.render_bytes / 2)) {
+        self->pipe_reason = partial_z ? "scissored depth layout" : "stencil depth layout";
         return false;
     }
     // A second frame can clear the same resident depth tiles behind the

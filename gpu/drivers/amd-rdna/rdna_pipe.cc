@@ -569,8 +569,8 @@ bool linearize_ms(FbDev* self, const P::Texture& t) {
         }
         ComputeShader cs;
         if (!ms_fetch(d.isa, words, cs)) return false;
-        const uint32_t row = t.width * 4 * words, rows = (kArena / 2) / row;
-        if (!band.resize(row * (rows < t.height ? rows : t.height))) return false;
+        const uint32_t row = t.width * 4 * words, rows = row ? (kArena / 2) / row : 0u;
+        if (!rows || !band.resize(row * (rows < t.height ? rows : t.height))) return false;
         const char* why = nullptr;
         ImageView iv;
         if (!image_descriptor(d.isa, view, d.mc + ptr - d.vram, iv, why)) return false;
