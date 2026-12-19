@@ -7627,10 +7627,12 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                         g_hal->pci_write32(d.bus, d.slot, d.func, 0xC0u, (leg & 0xFFFF0000u) | (leg & 0x8F00u) | 0x2000u);
                     }
                 }
-                // SMBus hosts (PIIX4 PM function, AMD FCH) decode their ports from config space, not a BAR.
+                // SMBus hosts (PIIX4 PM function, AMD FCH) and CardBus bridges decode I/O ports outside standard BARs.
                 const bool owned_smbus = d.owner_pid != 0 && d.owner_pid == t->pid &&
                     ((d.cls == abi::kPciClassSerial && d.sub == 0x05u) || (d.cls == abi::kPciClassBridge && d.sub == 0x80u));
-                if ((pci_decode_bits(d) & abi::kPciCmdIoSpace) != 0u || is_pata || d.cls == abi::kPciClassDisplay || owned_smbus) {
+                const bool owned_cardbus = d.owner_pid != 0 && d.owner_pid == t->pid &&
+                    d.cls == abi::kPciClassBridge && d.sub == abi::kPciSubCardBus;
+                if ((pci_decode_bits(d) & abi::kPciCmdIoSpace) != 0u || is_pata || d.cls == abi::kPciClassDisplay || owned_smbus || owned_cardbus) {
                     g_hal->task_grant_io(&t->ctx);
                 }
                 // Register BARs first so large prefetchable apertures cannot starve them of device VA.
