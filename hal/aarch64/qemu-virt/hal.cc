@@ -984,6 +984,73 @@ void idle_enter(uint32_t idx, const volatile uint32_t*) {
     halt();
 }
 
+extern "C" uint8_t hal_reboot_start[], hal_reboot_end[];
+uintptr_t g_reboot_dtb;
+uint32_t g_reboot_dtb_size;
+uint32_t g_reboot_target;
+
+void reboot_poll() {
+    const uint32_t target = __atomic_load_n(&g_reboot_target, __ATOMIC_ACQUIRE);
+    if (!target || target != this_cpu().id) return;
+    asm volatile("msr daifset, #0xf; msr cntp_ctl_el0, xzr; dsb sy; isb" ::: "memory");
+    (void)g_psci.call(hal::psci::kCpuOff);
+    halt(); // CPU_OFF failed. The boot CPU will reset the machine.
+}
+
+bool fast_reboot(uint32_t source, hal::PhysAddr scratch, bool execute) {
+    constexpr uintptr_t dest = kRamBase + kBlock2M;
+    const auto* image = reinterpret_cast<const uint8_t*>(source);
+    const auto* header = reinterpret_cast<const uint64_t*>(image);
+    const uint64_t size = header[2];
+    const auto bytes = *reinterpret_cast<const uint32_t*>(image + 72);
+    const auto length = static_cast<size_t>(hal_reboot_end - hal_reboot_start);
+    auto matches = [image](size_t offset, const char* tag, size_t count) {
+        for (size_t i = 0; i < count; ++i)
+            if (image[offset + i] != static_cast<uint8_t>(tag[i])) return false;
+        return true;
+    };
+    if (!g_reboot_dtb_size || !g_psci.available() || length > 4096 ||
+        header[1] != kBlock2M || header[3] != 2 || size < bytes || size > 0x48000000 - dest || (size & 4095) ||
+        dest + size > g_ram_end || source < dest || source + uint64_t{bytes} > scratch ||
+        !matches(56, "ARM\x64", 4) || !matches(64, "KRNLFB01", 8) ||
+        !matches(80, kPine ? "PINE" : "VIRT", 4)) return false;
+    const uintptr_t dtb_end = g_reboot_dtb + g_reboot_dtb_size;
+    if (dtb_end > kRamBase + 128 * 1024 * 1024 || (g_reboot_dtb < dest + size && dtb_end > dest)) return false;
+    if (!execute) return true;
+    if (this_cpu().id) return false;
+
+    __builtin_memcpy(reinterpret_cast<void*>(scratch), hal_reboot_start, length);
+    // The next instruction fetch after disabling the MMU can bypass all caches.
+    uint64_t ctr;
+    asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const size_t line = 4u << ((ctr >> 16) & 15u);
+    for (size_t off = 0; off < length; off += line)
+        asm volatile("dc cvac, %0" : : "r"(scratch + off) : "memory");
+    asm volatile("dsb sy; ic iallu; dsb sy; isb" ::: "memory");
+    // After this point a failure requires a full reset. Wait for firmware to
+    // confirm CPU_OFF before overwriting the old stacks and page tables.
+    // The A64 firmware uses one auxiliary processor for all power transitions.
+    for (uint32_t i = g_cpu.count() - 1; i > 0; --i) {
+        __atomic_store_n(&g_reboot_target, i, __ATOMIC_RELEASE);
+        ipi_send(i);
+        const uint64_t start = timer_now();
+        while (g_psci.call(hal::psci::kAffinityInfo, g_cpu[i].hw_id) != 1) {
+            if (timer_now() - start > timer_freq()) reboot();
+        }
+    }
+    if (!kPine) {
+        for (uint32_t id = 1; id <= 2; ++id) {
+            const auto base = probe_virtio_mmio(id);
+            if (!base) continue;
+            mmio_write32(base + 0x70, 0);
+            if (mmio_read32(base + 0x70)) reboot();
+        }
+    }
+    using Jump = void (*)(uintptr_t, uintptr_t, size_t, uintptr_t, uintptr_t, uintptr_t);
+    reinterpret_cast<Jump>(scratch)(g_reboot_dtb, source, bytes, dest, dest + size, dtb_end);
+    __builtin_unreachable();
+}
+
 } // namespace
 
 static void handle_trap(TrapFrame* frame, uint64_t kind) {
@@ -1097,7 +1164,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     discover_dtb_memory(dtb_addr);
     hal::fdt::FdtView fdt;
     const bool have_dtb = hal::fdt::FdtView::parse(dtb_addr, fdt);
-    if (have_dtb) g_mem.reserve(dtb_addr, fdt.header().totalsize);
+    if (have_dtb) {
+        g_reboot_dtb = dtb_addr;
+        g_reboot_dtb_size = fdt.header().totalsize;
+        g_mem.reserve(dtb_addr, g_reboot_dtb_size);
+    }
 #ifdef KRNL_PINE_A64_PLUS
     fdt.for_each_reserved([](uint64_t base, uint64_t size) { g_mem.reserve(base, size); });
     g_screen.discover(fdt);
@@ -1201,6 +1272,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .halt = halt,
         .shutdown = shutdown,
         .reboot = kPine || g_psci.available() ? reboot : nullptr,
+        .fast_reboot = fast_reboot,
+        .reboot_poll = reboot_poll,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = kPine ? nullptr : +[]() -> uint64_t {
             return mmio_read32(0x09010000);

@@ -451,6 +451,13 @@ all: $(TARGET) $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 $(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(KERN_LIB)
 
+ifeq ($(ARCH),aarch64)
+$(BUILD_DIR)/krnl.bin: $(TARGET) scripts/mk-arm64-image.py
+	llvm-objcopy -O binary $< $@.tmp
+	python3 scripts/mk-arm64-image.py $@.tmp $@
+	rm -f $@.tmp
+endif
+
 ifeq ($(ARCH):$(PLATFORM),aarch64:pine-a64-plus)
 PINE_UBOOT ?= build/pine-firmware/u-boot
 PINE_DTB ?= $(PINE_UBOOT)/arch/arm/dts/sun50i-a64-pine64-plus.dtb
@@ -459,9 +466,6 @@ PINE_IMAGE := $(BUILD_DIR)/krnl-pine-a64-plus.img
 
 .PHONY: pine-sd
 pine-sd: $(PINE_IMAGE)
-
-$(BUILD_DIR)/krnl.bin: $(TARGET)
-	llvm-objcopy -O binary $< $@
 
 $(BUILD_DIR)/pine-a64-plus.itb: $(BUILD_DIR)/krnl.bin $(PINE_DTB) hal/aarch64/pine-a64-plus/krnl.its
 	cp $(PINE_DTB) $(BUILD_DIR)/sun50i-a64-pine64-plus.dtb
