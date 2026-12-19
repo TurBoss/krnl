@@ -3,8 +3,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "bt/drivers/usb_hci.h"
+#include "bt/drivers/btmtk.h"
 
 #include "abi/endian.h"
+#include "common/klog.h"
+#include "common/ring_client.h"
 #include "common/vec.h"
 
 namespace bt {
@@ -24,6 +27,200 @@ uint32_t round_up_pow2(uint32_t v, uint32_t min_v, uint32_t max_v) {
     while (r < v && r < max_v) r <<= 1u;
     if (r > max_v) r = max_v;
     return r;
+}
+
+bool read_firmware_file(abi::IoRing& ring, const char* path, const uint8_t** out_data, size_t* out_len) {
+    *out_data = nullptr;
+    *out_len = 0;
+
+    abi::StatInfo st{};
+    int32_t sr = abi::kErrAgain;
+    for (uint32_t retry = 0; retry < 500u && sr == abi::kErrAgain; ++retry) {
+        abi::Sqe ssq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
+                                     static_cast<uint32_t>(usr::cstr_len(path)), 0, 155);
+        ssq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+        sr = usr::ring_call(ring, ssq);
+        if (sr == abi::kErrAgain) usr::sleep_ms(ring, 1u);
+    }
+    if (sr != 0 || st.kind != 1u || st.size < 64u || st.size > 4u * 1024u * 1024u) return false;
+
+    const size_t target = static_cast<size_t>(st.size);
+    auto* out = static_cast<uint8_t*>(usr::malloc(target));
+    if (!out) return false;
+
+    int32_t fd = abi::kErrAgain;
+    for (uint32_t retry = 0; retry < 500u && fd == abi::kErrAgain; ++retry) {
+        fd = usr::p9_open(ring, path, abi::kOpenRead);
+        if (fd == abi::kErrAgain) usr::sleep_ms(ring, 1u);
+    }
+    if (fd < 0) {
+        usr::free(out);
+        return false;
+    }
+
+    uint32_t shm_id = 0;
+    const uint8_t* shm_buf = nullptr;
+    const int32_t sid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 32768u, 0, 156));
+    if (sid > 0) {
+        shm_buf = reinterpret_cast<const uint8_t*>(usr::shm_map(ring, static_cast<uint32_t>(sid), 32768u));
+        if (shm_buf) shm_id = static_cast<uint32_t>(sid);
+        else usr::shm_unmap(ring, static_cast<uint32_t>(sid));
+    }
+
+    size_t pos = 0;
+    bool ok = true;
+    while (pos < target) {
+        const size_t rem = target - pos;
+        const size_t chunk = (shm_id != 0u && shm_buf != nullptr)
+                                 ? ((rem > 32768u) ? 32768u : rem)
+                                 : ((rem > 64u) ? 64u : rem);
+        abi::Sqe sq{};
+        if (shm_id != 0u && shm_buf != nullptr) {
+            sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0,
+                               static_cast<uint32_t>(chunk), 0, 157);
+            sq.flags  = abi::kSqeFlagShm;
+            sq.aux[0] = shm_id;
+            sq.offset = 0;
+            sq.aux[1] = static_cast<uint64_t>(pos);
+        } else {
+            sq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
+                               reinterpret_cast<uintptr_t>(out + pos),
+                               static_cast<uint32_t>(chunk), 0, 157);
+            sq.aux[1] = static_cast<uint64_t>(pos);
+        }
+        int32_t r = abi::kErrAgain;
+        for (uint32_t retry = 0; retry < 2000u && r == abi::kErrAgain; ++retry) {
+            r = usr::ring_call(ring, sq);
+            if (r == abi::kErrAgain) usr::sleep_ms(ring, 1u);
+        }
+        if (r <= 0) { ok = false; break; }
+        const size_t got = (static_cast<size_t>(r) < chunk) ? static_cast<size_t>(r) : chunk;
+        if (shm_id != 0u && shm_buf != nullptr) {
+            for (size_t i = 0; i < got; ++i) out[pos + i] = shm_buf[i];
+        }
+        pos += got;
+    }
+
+    if (shm_id) usr::shm_unmap(ring, shm_id);
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 158));
+
+    if (!ok || pos != target) {
+        usr::free(out);
+        return false;
+    }
+    *out_data = out;
+    *out_len = pos;
+    return true;
+}
+
+struct MtkUsbCtx {
+    usb::UsbHcd* hcd;
+    abi::IoRing* ring;
+    uint8_t      iface_num;
+};
+
+bool mtk_usb_setup_device(usb::UsbHcd* hcd, uint8_t iface_num, uint16_t vid, uint16_t pid) {
+    abi::IoRing& ring = usb::client_ring();
+    MtkUsbCtx ctx{hcd, &ring, iface_num};
+
+    MtkUsbOps ops{};
+    ops.ctx = &ctx;
+    ops.reg_read = [](void* c, uint32_t reg, uint32_t* val) -> bool {
+        auto* m = static_cast<MtkUsbCtx*>(c);
+        const usb::UsbDevice& dev = usb::client_device(m->hcd);
+        uint8_t buf[4]{};
+        const usb::SetupPacket s = usb::make_setup(0xC0u, kMtkUsbReqRegRead,
+                                                   static_cast<uint16_t>(reg >> 16),
+                                                   static_cast<uint16_t>(reg & 0xFFFFu), 4u);
+        const int32_t rc = m->hcd->control_xfer(m->hcd, dev.addr, dev.speed, dev.ep0_max_pkt, s, buf, 4u);
+        if (rc < 4) return false;
+        *val = abi::rd_le32(buf);
+        return true;
+    };
+    ops.uhw_reg_read = [](void* c, uint32_t reg, uint32_t* val) -> bool {
+        auto* m = static_cast<MtkUsbCtx*>(c);
+        const usb::UsbDevice& dev = usb::client_device(m->hcd);
+        uint8_t buf[4]{};
+        const usb::SetupPacket s = usb::make_setup(0xDEu, kMtkUsbReqUhwRead,
+                                                   static_cast<uint16_t>(reg >> 16),
+                                                   static_cast<uint16_t>(reg & 0xFFFFu), 4u);
+        const int32_t rc = m->hcd->control_xfer(m->hcd, dev.addr, dev.speed, dev.ep0_max_pkt, s, buf, 4u);
+        if (rc < 4) return false;
+        *val = abi::rd_le32(buf);
+        return true;
+    };
+    ops.uhw_reg_write = [](void* c, uint32_t reg, uint32_t val) -> bool {
+        auto* m = static_cast<MtkUsbCtx*>(c);
+        const usb::UsbDevice& dev = usb::client_device(m->hcd);
+        uint8_t buf[4]{};
+        abi::wr_le32(buf, val);
+        const usb::SetupPacket s = usb::make_setup(0x5Eu, kMtkUsbReqUhwWrite,
+                                                   static_cast<uint16_t>(reg >> 16),
+                                                   static_cast<uint16_t>(reg & 0xFFFFu), 4u);
+        const int32_t rc = m->hcd->control_xfer(m->hcd, dev.addr, dev.speed, dev.ep0_max_pkt, s, buf, 4u);
+        return rc >= 0;
+    };
+    ops.send_hci_cmd = [](void* c, const uint8_t* data, size_t len) -> bool {
+        auto* m = static_cast<MtkUsbCtx*>(c);
+        const usb::UsbDevice& dev = usb::client_device(m->hcd);
+        const usb::SetupPacket s = usb::make_setup(0x20u, 0x00u, 0x0000u, m->iface_num,
+                                                   static_cast<uint16_t>(len));
+        const int32_t rc = m->hcd->control_xfer(m->hcd, dev.addr, dev.speed, dev.ep0_max_pkt,
+                                                s, const_cast<uint8_t*>(data),
+                                                static_cast<uint16_t>(len));
+        return rc >= 0;
+    };
+    ops.recv_wmt_evt = [](void* c, uint8_t* buf, size_t cap) -> int32_t {
+        auto* m = static_cast<MtkUsbCtx*>(c);
+        const usb::UsbDevice& dev = usb::client_device(m->hcd);
+        const uint16_t len = (cap > kMtkWmtMaxEventSize) ? static_cast<uint16_t>(kMtkWmtMaxEventSize)
+                                                         : static_cast<uint16_t>(cap);
+        const usb::SetupPacket s = usb::make_setup(0xC0u, kMtkUsbReqWmtRecv,
+                                                   kMtkUsbWmtRecvValue, 0x0000u, len);
+        return m->hcd->control_xfer(m->hcd, dev.addr, dev.speed, dev.ep0_max_pkt, s, buf, len);
+    };
+    ops.sleep_ms = [](void* c, uint32_t ms) {
+        auto* m = static_cast<MtkUsbCtx*>(c);
+        usr::sleep_ms(*m->ring, ms);
+    };
+    ops.load_fw = [](void* c, const char* rel_path, const uint8_t** out_data, size_t* out_len) -> bool {
+        auto* m = static_cast<MtkUsbCtx*>(c);
+        static constexpr const char* kPrefixes[] = {
+            "/nfs/firmware/",
+            "/lib/firmware/",
+        };
+        char path[160]{};
+        for (const char* pre : kPrefixes) {
+            if (usr::cstr_len(pre) + usr::cstr_len(rel_path) + 1u > sizeof(path)) continue;
+            size_t p = usr::append_str(path, 0, pre);
+            p = usr::append_str(path, p, rel_path);
+            path[p] = '\0';
+            if (read_firmware_file(*m->ring, path, out_data, out_len)) {
+                usr::KlogLine(*m->ring).s("btmtk: loaded ").s(path).s(" (").u(static_cast<uint32_t>(*out_len)).s(" B)");
+                return true;
+            }
+        }
+        usr::KlogLine(*m->ring).s("btmtk: firmware not found: ").s(rel_path);
+        return false;
+    };
+    ops.free_fw = [](void*, const uint8_t* data) {
+        if (data) usr::free(const_cast<uint8_t*>(data));
+    };
+    ops.log = [](void* c, const char* msg) {
+        auto* m = static_cast<MtkUsbCtx*>(c);
+        usr::KlogLine(*m->ring).s(msg);
+    };
+
+    MtkSetupResult res{};
+    const bool ok = mtk_usb_setup(ops, vid, pid, &res);
+    usr::KlogLine(ring).s("btmtk: setup ").s(ok ? "ok" : "FAILED")
+        .s(" chip=0x").x(res.dev_id, 4)
+        .s(" fw_ver=0x").x(res.fw_version, 4)
+        .s(" sec=").u(res.sections_sent).s("/").u(res.sections_total)
+        .s(" cached=").u(res.sections_cached)
+        .s(" skipped=").u(res.sections_skipped)
+        .s(" bytes=").u(res.bytes_sent);
+    return ok;
 }
 
 } // namespace
@@ -131,6 +328,15 @@ bool UsbHciTransport::open_device(const abi::UsbDevInfo& info, const BtEndpoints
         return false;
     }
 
+    bool is_mtk = false;
+    if (is_mediatek_usb_bt(info.vendor, info.product)) {
+        if (!mtk_usb_setup_device(hcd, eps.iface_num, info.vendor, info.product)) {
+            usb::client_close(hcd);
+            return false;
+        }
+        is_mtk = true;
+    }
+
     const usb::UsbDevice& dev = usb::client_device(hcd);
     const uint32_t max_buf = hcd->max_buf ? hcd->max_buf : 4096u;
 
@@ -185,6 +391,7 @@ bool UsbHciTransport::open_device(const abi::UsbDevInfo& info, const BtEndpoints
     tx_buf_idx_ = 0;
     evt_len_    = 0;
     acl_len_    = 0;
+    is_mtk_     = is_mtk;
     up_         = true;
     return true;
 }
@@ -223,6 +430,7 @@ void UsbHciTransport::detach() {
         hcd_ = nullptr;
     }
     up_        = false;
+    is_mtk_    = false;
     dev_id_    = 0;
     vendor_    = 0;
     product_   = 0;
@@ -323,6 +531,13 @@ size_t UsbHciTransport::poll_event(uint8_t* buf, size_t cap) {
                 const size_t rem = evt_len_ - expected;
                 for (size_t i = 0; i < rem; ++i) evt_buf_[i] = evt_buf_[expected + i];
                 evt_len_ = rem;
+                if (out_len >= 6u && buf[0] == 0x0Eu && buf[5] != 0u) {
+                    usr::KlogLine(usb::client_ring()).s("usb-hci: cmd_complete op=0x")
+                        .x(abi::rd_le16(buf + 3), 4).s(" status=0x").x(buf[5], 2);
+                } else if (out_len >= 6u && buf[0] == 0x0Fu && buf[2] != 0u) {
+                    usr::KlogLine(usb::client_ring()).s("usb-hci: cmd_status op=0x")
+                        .x(abi::rd_le16(buf + 4), 4).s(" status=0x").x(buf[2], 2);
+                }
                 return out_len;
             }
         }

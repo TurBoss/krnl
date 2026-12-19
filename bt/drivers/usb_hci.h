@@ -45,7 +45,7 @@ public:
     bool     usb_service_attached() const { return usb_attached_; }
 
     // HciTransport implementation
-    const char* driver_name() const override { return "usb-hci"; }
+    const char* driver_name() const override { return is_mtk_ ? "btmtk-usb" : "usb-hci"; }
     bool   is_up() const override { return up_ && hcd_ != nullptr; }
     bool   send_cmd(const uint8_t* data, size_t len) override;
     bool   send_acl(const uint8_t* data, size_t len) override;
@@ -75,6 +75,7 @@ private:
     bool          usb_attached_ = false;
     uint32_t      last_gen_ = 0;
     bool          up_ = false;
+    bool          is_mtk_ = false;
     usb::UsbHcd*  hcd_ = nullptr;
     uint32_t      dev_id_ = 0;
     uint16_t      vendor_ = 0;

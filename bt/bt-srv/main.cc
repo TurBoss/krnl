@@ -14,8 +14,9 @@
 #include "common/klog.h"
 #include "common/ring_client.h"
 
-// Satisfy freestanding vtable deleting-destructor reference (all transports are statically allocated)
+// Satisfy freestanding vtable deleting-destructor reference and placement-new
 void operator delete(void*, size_t) noexcept {}
+inline void* operator new(size_t, void* p) noexcept { return p; }
 
 namespace {
 
@@ -814,7 +815,7 @@ struct BtService {
     }
 };
 
-BtService g_bt{};
+alignas(BtService) uint8_t g_bt_storage[sizeof(BtService)]{};
 
 uint32_t now_ms(abi::IoRing& ring) {
     uint64_t sec = 0;
@@ -830,6 +831,10 @@ uint32_t now_ms(abi::IoRing& ring) {
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
     usr::ring_init(ring);
+
+    // Freestanding userspace does not run .init_array; construct BtService explicitly so
+    // UsbHciTransport's vtable pointer and Hci/L2cap/profile defaults are initialized.
+    BtService& g_bt = *new (g_bt_storage) BtService();
 
     g_bt.init_stack(&ring);
     (void)g_bt.transport.attach_usb_service(ring, 0);
