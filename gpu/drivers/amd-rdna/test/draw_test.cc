@@ -146,6 +146,16 @@ void packets() {
     ms.sample_shading = false;
     decode(ms, reg);
     assert(!reg[0x28848 / 4]);
+    // Adjacent register writes should keep this basic draw within 1 KiB.
+    const uint32_t n = emit_draw(words, kDrawMaxDw, s);
+    assert(n && n <= 256);
+    // Cut through every packet, including multi-register SETs.
+    for (uint32_t cap = 0; cap < n; ++cap) {
+        for (uint32_t i = cap; i < n; ++i) words[i] = 0xfeedface;
+        assert(!emit_draw(words, cap, s));
+        for (uint32_t i = cap; i < n; ++i) assert(words[i] == 0xfeedface);
+    }
+    assert(emit_draw(words, n, s) == n);
     auto bad = s;
     ++bad.pitch;
     assert(!emit_draw(words, kDrawMaxDw, bad));
