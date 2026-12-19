@@ -51,6 +51,24 @@ bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out) {
     return true;
 }
 
+int32_t drm_export_bo(uint32_t handle) {
+    GlContext& g = ctx();
+    if (!handle || !drain_cs(g)) return abi::kErrInval;
+    abi::DrmReq req{};
+    req.op = static_cast<uint32_t>(abi::DrmOp::kGemExport);
+    req.handle = handle;
+    __builtin_memcpy(g.shm_buf, &req, sizeof(req));
+    abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g.drm_fd), 0, sizeof(req), 0, 15);
+    wr.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+    wr.aux[0] = static_cast<uint32_t>(g.shm_id);
+    int32_t wres = abi::kErrAgain;
+    uint32_t cflags = 0u;
+    while (wres == abi::kErrAgain) wres = usr::ring_call_cqe(g.ring, wr, &cflags);
+    if (wres < 0) return wres;
+    if (cflags == 0u) return abi::kErrInval;
+    return static_cast<int32_t>(cflags - 1u);
+}
+
 static bool resize_window(GlContext& g, size_t n, int32_t& window_id, char*& buf, size_t& capacity) {
     const auto len = static_cast<uint32_t>(n);
     const int32_t id = usr::ring_call(g.ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, len, 0, 1));

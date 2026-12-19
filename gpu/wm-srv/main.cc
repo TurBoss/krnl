@@ -1,17 +1,38 @@
-// Windowed framebuffer compositor server (/dev/wmctl)
+// Tiered GPU/2D desktop compositor (/wm/{status,session} + legacy /dev/wmctl)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/cursor.h"
+#include "abi/wm.h"
 #include "common/drm2d.h"
 #include "common/ring_client.h"
 #include "common/vec.h"
+#include "region.h"
 
 namespace {
 
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off, uint32_t len) {
-    static usr::ClientShmWindow w{};
-    return w.map(ring, shm_id, off, len);
+constexpr uint32_t kTitleH = 22u;
+constexpr uint32_t kBorder = 2u;
+constexpr size_t   kMaxWins = 16u;
+constexpr uint32_t kBgRgb = 0x161B26u;
+constexpr uint32_t kFocusTitleRgb = 0x2B5B84u;
+constexpr uint32_t kIdleTitleRgb  = 0x283040u;
+constexpr uint32_t kBorderRgb     = 0x465468u;
+constexpr uint32_t kClientBgRgb   = 0x10141Eu;
+
+enum WmNode : uint32_t {
+    kNodeRootDir = 1u,
+    kNodeStatus  = 2u,
+    kNodeSessionBase = 16u, // fid >= 16: per-client /wm/session open
+};
+
+bool eq_str(const char* s, size_t n, const char* lit) {
+    size_t i = 0;
+    while (lit[i] != '\0') {
+        if (i >= n || s[i] != lit[i]) return false;
+        ++i;
+    }
+    return i == n;
 }
 
 bool starts_with(const char* s, size_t len, const char* pfx) {
@@ -32,29 +53,6 @@ uint32_t parse_dec(const char* s, size_t len, size_t* pos) {
     return v;
 }
 
-bool contains_str(const char* s, size_t len, const char* needle) {
-    size_t nlen = 0;
-    while (needle[nlen] != '\0') ++nlen;
-    if (nlen == 0 || nlen > len) return false;
-    for (size_t i = 0; i + nlen <= len; ++i) {
-        bool ok = true;
-        for (size_t j = 0; j < nlen; ++j) {
-            if (s[i + j] != needle[j]) { ok = false; break; }
-        }
-        if (ok) return true;
-    }
-    return false;
-}
-
-size_t append_hex6(char* out, size_t pos, uint32_t rgb) {
-    static constexpr char kH[] = "0123456789abcdef";
-    for (int shift = 20; shift >= 0; shift -= 4) {
-        out[pos++] = kH[(rgb >> shift) & 0xFu];
-    }
-    return pos;
-}
-
-// The whole text or image of a file, also of a service.
 bool read_file(usr::SharedPage& page, int32_t fd, usr::Vec<char>& out) {
     out.clear();
     int32_t n;
@@ -65,163 +63,396 @@ bool read_file(usr::SharedPage& page, int32_t fd, usr::Vec<char>& out) {
 
 struct Window {
     bool     used = false;
+    uint32_t id = 0;
+    uint32_t session_fid = 0; // 0 for legacy /dev/wmctl windows
     uint32_t owner_pid = 0;
-    uint16_t owner_uid = 0;
-    uint32_t x = 40, y = 40, w = 320, h = 200;
-    uint32_t title_rgb = 0x2B4C7Eu;
-    uint32_t bg_rgb = 0x10141Eu;
+    uint32_t flags = abi::kWmFlagOpaque;
+    int32_t  x = 24, y = 36;  // client content top-left
+    uint32_t w = 320, h = 240;
+    uint32_t bo[2]{0u, 0u};   // imported GEM handles (double-buffered)
+    uint32_t bo_w[2]{0u, 0u};
+    uint32_t bo_h[2]{0u, 0u};
+    uint32_t active_slot = 0u;
+    bool     has_buf = false;
     char     title[32]{};
-    char     text[256]{};
-    size_t   text_len = 0;
+
+    wm::Rect content_rect() const { return wm::Rect::xywh(x, y, static_cast<int32_t>(w), static_cast<int32_t>(h)); }
+
+    wm::Rect frame_rect() const {
+        if (flags & abi::kWmFlagBorderless) return content_rect();
+        return wm::Rect{
+            x - static_cast<int32_t>(kBorder),
+            y - static_cast<int32_t>(kTitleH),
+            x + static_cast<int32_t>(w) + static_cast<int32_t>(kBorder),
+            y + static_cast<int32_t>(h) + static_cast<int32_t>(kBorder),
+        };
+    }
 };
 
-constexpr size_t kMaxWins = 4;
-
-struct WmState {
-    int32_t  fbctl_fd = -1;
-    uint32_t width = 640;
-    uint32_t height = 480;
-    bool     hw_cursor = false;
-    int32_t  cur_x = 320;
-    int32_t  cur_y = 240;
-    Window   wins[kMaxWins]{};
-    uint32_t win_count = 0;
-    int32_t  focused = -1;
-    uint32_t redraws = 0;
+struct Compositor {
+    abi::IoRing* ring = nullptr;
+    usr::Drm2d*  drm = nullptr;
+    bool         drm_ready = false;
+    uint32_t     width = 640, height = 480;
+    uint32_t     tier = 1u;
+    uint32_t     scan_bo[2]{0u, 0u};
+    uint32_t     back_idx = 0u;
+    bool         double_buf = false;
+    uint32_t     next_win_id = 1u;
+    uint32_t     next_session_fid = kNodeSessionBase;
+    uint32_t     frames = 0u;
+    int32_t      focused_id = 0;
+    bool         hw_cursor = false;
+    int32_t      cur_x = 320, cur_y = 240;
     usr::Vec<char> cursor_file;
-    usr::Drm2d* drm = nullptr;
-    bool drm_ready = false;
 
-    void fb_cmd(abi::IoRing& ring, const char* cmd, size_t len) {
-        if (fbctl_fd < 0 || len == 0) return;
-        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fbctl_fd),
-                                                 reinterpret_cast<uintptr_t>(cmd),
-                                                 static_cast<uint32_t>(len), 0, 105));
+    Window       wins[kMaxWins]{};
+    uint32_t     z_order[kMaxWins]{}; // indices into wins[], 0 = topmost
+    size_t       z_count = 0;
+
+    void init_gpu() {
+        if (!drm || !drm->open()) return;
+        drm_ready = true;
+        if (drm->width > 0 && drm->height > 0) {
+            width = drm->width;
+            height = drm->height;
+        }
+        cur_x = static_cast<int32_t>(width / 2u);
+        cur_y = static_cast<int32_t>(height / 2u);
+        tier = (drm->caps & (abi::kDrmCapCompositeHw | abi::kDrmCapPipeHw)) ? 2u : 1u;
+        // Double-buffered VRAM scanout BOs for tear-free Tier 2 compositing.
+        if (drm->caps & abi::kDrmCapHwScanout) {
+            const uint32_t flags = abi::kGemFlagVram | abi::kGemFlagScanout;
+            scan_bo[0] = drm->create(abi::Fmt2d::kXrgb8888, width, height, 0, flags);
+            scan_bo[1] = drm->create(abi::Fmt2d::kXrgb8888, width, height, 0, flags);
+            if (scan_bo[0] && scan_bo[1]) {
+                double_buf = true;
+            } else {
+                if (scan_bo[0]) drm->destroy(scan_bo[0]);
+                if (scan_bo[1]) drm->destroy(scan_bo[1]);
+                scan_bo[0] = scan_bo[1] = 0u;
+            }
+        }
     }
 
-    void draw_rect(abi::IoRing& ring, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
-        if (drm_ready && drm) {
-            if (drm->room() < 16u) (void)drm->submit();
-            drm->begin(abi::GpuCmdOp::kFillRect);
-            drm->put(abi::kDrmHandleScanout, x, y, w, h, rgb);
-            drm->end();
+    int find_win_idx(uint32_t win_id) const {
+        for (size_t i = 0; i < kMaxWins; ++i)
+            if (wins[i].used && wins[i].id == win_id) return static_cast<int>(i);
+        return -1;
+    }
+
+    void raise_idx(uint32_t idx) {
+        size_t pos = z_count;
+        for (size_t i = 0; i < z_count; ++i)
+            if (z_order[i] == idx) { pos = i; break; }
+        if (pos == z_count) {
+            for (size_t i = z_count; i > 0; --i) z_order[i] = z_order[i - 1u];
+            z_order[0] = idx;
+            ++z_count;
+        } else {
+            for (size_t i = pos; i > 0; --i) z_order[i] = z_order[i - 1u];
+            z_order[0] = idx;
+        }
+        focused_id = static_cast<int32_t>(wins[idx].id);
+    }
+
+    void remove_from_z(uint32_t idx) {
+        for (size_t i = 0; i < z_count; ++i) {
+            if (z_order[i] == idx) {
+                for (size_t j = i + 1u; j < z_count; ++j) z_order[j - 1u] = z_order[j];
+                --z_count;
+                break;
+            }
+        }
+        focused_id = (z_count > 0) ? static_cast<int32_t>(wins[z_order[0]].id) : 0;
+    }
+
+    void release_win_bos(Window& w) {
+        if (!drm_ready || !drm) return;
+        for (uint32_t s = 0; s < 2u; ++s) {
+            if (w.bo[s]) {
+                drm->destroy(w.bo[s]);
+                w.bo[s] = 0u;
+                w.bo_w[s] = w.bo_h[s] = 0u;
+            }
+        }
+        w.has_buf = false;
+    }
+
+    // Place windows side-by-side automatically so 2+ 3D clients are immediately visible next to each other.
+    void choose_placement(uint32_t w, uint32_t h, int32_t* out_x, int32_t* out_y) const {
+        if (z_count == 0) {
+            *out_x = 24;
+            *out_y = 40;
             return;
         }
-        char buf[64]{};
-        size_t p = usr::append_str(buf, 0, "rect ");
-        p = usr::append_uint(buf, p, x); buf[p++] = ' ';
-        p = usr::append_uint(buf, p, y); buf[p++] = ' ';
-        p = usr::append_uint(buf, p, w); buf[p++] = ' ';
-        p = usr::append_uint(buf, p, h); buf[p++] = ' ';
-        p = append_hex6(buf, p, rgb);
-        fb_cmd(ring, buf, p);
-    }
-
-    void update_cursor(abi::IoRing& ring) {
-        if (cur_x < 0) cur_x = 0;
-        if (cur_y < 0) cur_y = 0;
-        if (static_cast<uint32_t>(cur_x) >= width) cur_x = static_cast<int32_t>(width - 1);
-        if (static_cast<uint32_t>(cur_y) >= height) cur_y = static_cast<int32_t>(height - 1);
-        if (hw_cursor) {
-            char buf[48]{};
-            size_t p = usr::append_str(buf, 0, "cursor ");
-            p = usr::append_uint(buf, p, static_cast<uint32_t>(cur_x)); buf[p++] = ' ';
-            p = usr::append_uint(buf, p, static_cast<uint32_t>(cur_y));
-            p = usr::append_str(buf, p, " 1");
-            fb_cmd(ring, buf, p);
-        } else if (!cursor_file.empty()) {
-            // Software fallback cursor rendered from /boot/cursor.cur asset
-            const auto* asset = reinterpret_cast<const uint8_t*>(cursor_file.data());
-            uint8_t cnt = 0, dim = 0;
-            if (abi::cursor::valid_asset(asset, cursor_file.size(), &cnt, &dim)) {
-                for (uint32_t gy = 0; gy < dim; ++gy) {
-                    for (uint32_t gx = 0; gx < dim; ++gx) {
-                        const uint8_t s = abi::cursor::sample_asset(asset, cursor_file.size(), abi::cursor::Shape::kArrow, gx, gy);
-                        if (s != 0u) {
-                            draw_rect(ring, static_cast<uint32_t>(cur_x) + gx,
-                                      static_cast<uint32_t>(cur_y) + gy, 1u, 1u,
-                                      (s == 2u) ? 0xFFFFFFu : 0x000000u);
-                        }
-                    }
-                }
+        // Try placing immediately to the right of the rightmost window on the top row.
+        int32_t right_edge = 24;
+        for (size_t i = 0; i < z_count; ++i) {
+            const Window& other = wins[z_order[i]];
+            if (other.y < 120) {
+                const int32_t re = other.x + static_cast<int32_t>(other.w) + 24;
+                if (re > right_edge) right_edge = re;
             }
         }
-    }
-
-    void draw_window(abi::IoRing& ring, size_t idx) {
-        if (idx >= kMaxWins || !wins[idx].used) return;
-        const Window& w = wins[idx];
-        const bool is_foc = (static_cast<int32_t>(idx) == focused);
-        const uint32_t border = is_foc ? 0x56B6C2u : 0x3E4451u;
-        const uint32_t tbar   = is_foc ? w.title_rgb : 0x282C34u;
-        // Frame + titlebar + close button + client area
-        draw_rect(ring, w.x, w.y, w.w, w.h, border);
-        draw_rect(ring, w.x + 2, w.y + 2, w.w - 4, 20, tbar);
-        draw_rect(ring, w.x + w.w - 18, w.y + 5, 12, 12, 0xE06C75u);
-        draw_rect(ring, w.x + 2, w.y + 22, w.w - 4, w.h - 24, w.bg_rgb);
-        // Terminal text activity bars (1 row per line in text buffer)
-        uint32_t row = 0;
-        uint32_t col = 0;
-        for (size_t i = 0; i < w.text_len && (28u + row * 12u + 8u) < w.h; ++i) {
-            if (w.text[i] == '\n') {
-                ++row;
-                col = 0;
-            } else {
-                if (w.text[i] != ' ' && (8u + col * 7u + 6u) < w.w) {
-                    draw_rect(ring, w.x + 8u + col * 7u, w.y + 28u + row * 12u, 5u, 8u, 0xABB2BFu);
-                }
-                ++col;
-            }
+        if (right_edge + static_cast<int32_t>(w) + 16 <= static_cast<int32_t>(width)) {
+            *out_x = right_edge;
+            *out_y = 40;
+            return;
         }
+        const int32_t step = static_cast<int32_t>((z_count % 6u) * 32u);
+        *out_x = 32 + step;
+        *out_y = 48 + step;
+        if (*out_x + static_cast<int32_t>(w) > static_cast<int32_t>(width)) *out_x = 16;
+        if (*out_y + static_cast<int32_t>(h) > static_cast<int32_t>(height)) *out_y = 32;
     }
 
-    void composite(abi::IoRing& ring) {
-        if (fbctl_fd < 0) return;
-        // Desktop background + top taskbar
-        draw_rect(ring, 0, 0, width, height, 0x1A2230u);
-        draw_rect(ring, 0, 0, width, 24, 0x0F131Au);
-        draw_rect(ring, 8, 6, 12, 12, 0x61AFEFu);
-        // Draw unfocused windows first, then focused window on top
+    int32_t create_window(uint32_t session_fid, uint32_t pid, uint32_t w, uint32_t h,
+                          uint32_t flags, const char* title) {
+        size_t slot = kMaxWins;
+        for (size_t i = 0; i < kMaxWins; ++i)
+            if (!wins[i].used) { slot = i; break; }
+        if (slot == kMaxWins) return abi::kErrNoMem;
+
+        Window& win = wins[slot];
+        win = Window{};
+        win.used = true;
+        win.id = next_win_id++;
+        win.session_fid = session_fid;
+        win.owner_pid = pid;
+        win.flags = flags;
+        win.w = (w >= 32u && w <= width) ? w : 320u;
+        win.h = (h >= 32u && h <= height) ? h : 240u;
+        choose_placement(win.w, win.h, &win.x, &win.y);
+        if (title) {
+            for (size_t i = 0; i < sizeof(win.title) - 1u && title[i]; ++i) win.title[i] = title[i];
+        }
+        raise_idx(static_cast<uint32_t>(slot));
+        composite();
+        return static_cast<int32_t>(win.id);
+    }
+
+    int32_t destroy_window(uint32_t win_id, uint32_t session_fid) {
+        const int idx = find_win_idx(win_id);
+        if (idx < 0) return abi::kErrNoEnt;
+        if (session_fid != 0u && wins[idx].session_fid != session_fid) return abi::kErrPerm;
+        release_win_bos(wins[idx]);
+        wins[idx] = Window{};
+        remove_from_z(static_cast<uint32_t>(idx));
+        composite();
+        return 0;
+    }
+
+    void close_session(uint32_t session_fid) {
+        bool changed = false;
         for (size_t i = 0; i < kMaxWins; ++i) {
-            if (wins[i].used && static_cast<int32_t>(i) != focused) draw_window(ring, i);
-        }
-        if (focused >= 0 && focused < static_cast<int32_t>(kMaxWins) && wins[focused].used) {
-            draw_window(ring, static_cast<size_t>(focused));
-        }
-        update_cursor(ring);
-        if (drm_ready && drm) (void)drm->submit();
-        ++redraws;
-    }
-
-    bool can_control(uint32_t id, uint32_t client_pid, uint16_t client_uid) const {
-        if (id >= kMaxWins || !wins[id].used) return false;
-        if (client_uid == 0u) return true;
-        return wins[id].owner_pid != 0u && wins[id].owner_pid == client_pid &&
-               wins[id].owner_uid == client_uid;
-    }
-
-    int32_t create_window(abi::IoRing& ring, const char* title, size_t tlen,
-                          uint32_t owner_pid, uint16_t owner_uid) {
-        for (size_t i = 0; i < kMaxWins; ++i) {
-            if (!wins[i].used) {
+            if (wins[i].used && wins[i].session_fid == session_fid) {
+                release_win_bos(wins[i]);
                 wins[i] = Window{};
-                wins[i].used = true;
-                wins[i].owner_pid = owner_pid;
-                wins[i].owner_uid = owner_uid;
-                wins[i].x = 24u + static_cast<uint32_t>(i) * 44u;
-                wins[i].y = 36u + static_cast<uint32_t>(i) * 32u;
-                wins[i].w = (width > 360u) ? 320u : (width - 48u);
-                wins[i].h = (height > 260u) ? 200u : (height - 64u);
-                size_t cp = (tlen < sizeof(wins[i].title) - 1) ? tlen : (sizeof(wins[i].title) - 1);
-                for (size_t k = 0; k < cp; ++k) wins[i].title[k] = title[k];
-                wins[i].title[cp] = '\0';
-                ++win_count;
-                focused = static_cast<int32_t>(i);
-                composite(ring);
-                return static_cast<int32_t>(i);
+                remove_from_z(static_cast<uint32_t>(i));
+                changed = true;
             }
         }
-        return -1;
+        if (changed) composite();
+    }
+
+    void emit_fill(uint32_t dst_bo, wm::Rect r, uint32_t rgb) {
+        if (r.empty() || !drm_ready || !drm) return;
+        if (drm->room() < 16u) (void)drm->submit();
+        drm->begin(abi::GpuCmdOp::kFillRect);
+        drm->put(dst_bo, static_cast<uint32_t>(r.x0), static_cast<uint32_t>(r.y0),
+                 static_cast<uint32_t>(r.width()), static_cast<uint32_t>(r.height()), rgb);
+        drm->end();
+    }
+
+    void emit_blit(uint32_t dst_bo, uint32_t src_bo, int32_t dx, int32_t dy,
+                   int32_t sx, int32_t sy, int32_t w, int32_t h) {
+        if (w <= 0 || h <= 0 || !drm_ready || !drm) return;
+        if (drm->room() < 16u) (void)drm->submit();
+        drm->begin(abi::GpuCmdOp::kBlit2d);
+        drm->put(dst_bo, src_bo,
+                 static_cast<uint32_t>(dx), static_cast<uint32_t>(dy),
+                 static_cast<uint32_t>(sx), static_cast<uint32_t>(sy),
+                 static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+        drm->end();
+    }
+
+    void composite() {
+        if (!drm_ready || !drm) return;
+        const uint32_t dst_bo = double_buf ? scan_bo[back_idx] : abi::kDrmHandleScanout;
+        const wm::Rect screen{0, 0, static_cast<int32_t>(width), static_cast<int32_t>(height)};
+
+        // 1. Compute exact visible regions front-to-back (occlusion culling for opaque windows).
+        wm::Region<64> bg_vis{};
+        bg_vis.set(screen);
+        wm::Region<64> win_vis[kMaxWins]{};
+        for (size_t zi = 0; zi < z_count; ++zi) {
+            const Window& w = wins[z_order[zi]];
+            const wm::Rect fr = wm::intersect(w.frame_rect(), screen);
+            win_vis[zi].set(fr);
+            for (size_t above = 0; above < zi; ++above) {
+                const Window& aw = wins[z_order[above]];
+                if (aw.flags & abi::kWmFlagOpaque) win_vis[zi].subtract(aw.frame_rect());
+            }
+            if (w.flags & abi::kWmFlagOpaque) bg_vis.subtract(fr);
+        }
+
+        // 2. Fill visible desktop background rects (zero overdraw under opaque windows).
+        for (size_t i = 0; i < bg_vis.count; ++i) emit_fill(dst_bo, bg_vis.rects[i], kBgRgb);
+
+        // 3. Draw windows back-to-front clipped to their visible regions.
+        for (size_t rev = z_count; rev > 0; --rev) {
+            const size_t zi = rev - 1u;
+            const Window& w = wins[z_order[zi]];
+            const wm::Region<64>& vis = win_vis[zi];
+            if (vis.empty()) continue;
+
+            const wm::Rect cr = w.content_rect();
+            const bool focused = (static_cast<int32_t>(w.id) == focused_id);
+
+            // Decorations (titlebar + border) clipped to visible region
+            if ((w.flags & abi::kWmFlagBorderless) == 0u) {
+                const wm::Rect fr = w.frame_rect();
+                const wm::Rect title_r{fr.x0, fr.y0, fr.x1, cr.y0};
+                const wm::Rect left_r{fr.x0, cr.y0, cr.x0, fr.y1};
+                const wm::Rect right_r{cr.x1, cr.y0, fr.x1, fr.y1};
+                const wm::Rect bot_r{cr.x0, cr.y1, cr.x1, fr.y1};
+                const uint32_t trgb = focused ? kFocusTitleRgb : kIdleTitleRgb;
+                for (size_t i = 0; i < vis.count; ++i) {
+                    emit_fill(dst_bo, wm::intersect(vis.rects[i], title_r), trgb);
+                    emit_fill(dst_bo, wm::intersect(vis.rects[i], left_r), kBorderRgb);
+                    emit_fill(dst_bo, wm::intersect(vis.rects[i], right_r), kBorderRgb);
+                    emit_fill(dst_bo, wm::intersect(vis.rects[i], bot_r), kBorderRgb);
+                }
+            }
+
+            // Client content: zero-copy GPU blit from imported BO (or solid placeholder if no buffer yet)
+            const uint32_t src_bo = w.has_buf ? w.bo[w.active_slot] : 0u;
+            const uint32_t bw = w.has_buf ? w.bo_w[w.active_slot] : 0u;
+            const uint32_t bh = w.has_buf ? w.bo_h[w.active_slot] : 0u;
+            for (size_t i = 0; i < vis.count; ++i) {
+                const wm::Rect sub = wm::intersect(vis.rects[i], cr);
+                if (sub.empty()) continue;
+                if (src_bo != 0u && bw > 0u && bh > 0u) {
+                    const int32_t sx = sub.x0 - cr.x0;
+                    const int32_t sy = sub.y0 - cr.y0;
+                    const int32_t max_w = static_cast<int32_t>(bw) - sx;
+                    const int32_t max_h = static_cast<int32_t>(bh) - sy;
+                    const int32_t cw = sub.width() < max_w ? sub.width() : max_w;
+                    const int32_t ch = sub.height() < max_h ? sub.height() : max_h;
+                    if (cw > 0 && ch > 0) emit_blit(dst_bo, src_bo, sub.x0, sub.y0, sx, sy, cw, ch);
+                } else {
+                    emit_fill(dst_bo, sub, kClientBgRgb);
+                }
+            }
+        }
+
+        (void)drm->submit();
+        if (double_buf) {
+            (void)drm->page_flip(dst_bo);
+            back_idx ^= 1u;
+        }
+        ++frames;
+    }
+
+    int32_t handle_wm_req(uint32_t session_fid, uint32_t pid, const abi::WmReq& req, int32_t pass_fd) {
+        const auto op = static_cast<abi::WmOp>(req.op);
+        if (op == abi::WmOp::kCreateWindow) {
+            return create_window(session_fid, pid, req.width, req.height, req.flags, req.title);
+        }
+        if (op == abi::WmOp::kDestroyWindow) {
+            return destroy_window(req.win_id, session_fid);
+        }
+        if (op == abi::WmOp::kAttachBuffer) {
+            if (pass_fd < 0 || req.slot > 1u || !drm_ready || !drm) {
+                if (pass_fd >= 0) (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pass_fd), 0, 0, 0, 109));
+                return abi::kErrInval;
+            }
+            const int idx = find_win_idx(req.win_id);
+            if (idx < 0 || wins[idx].session_fid != session_fid) {
+                (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pass_fd), 0, 0, 0, 109));
+                return idx < 0 ? abi::kErrNoEnt : abi::kErrPerm;
+            }
+            abi::DrmResp dr{};
+            dr.status = -91;
+            const uint32_t h = drm->import_bo(pass_fd, &dr);
+            (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pass_fd), 0, 0, 0, 109));
+            if (h == 0u) return dr.status ? dr.status : -92;
+            Window& w = wins[idx];
+            if (w.bo[req.slot] && w.bo[req.slot] != h) drm->destroy(w.bo[req.slot]);
+            w.bo[req.slot] = h;
+            w.bo_w[req.slot] = dr.width ? dr.width : req.width;
+            w.bo_h[req.slot] = dr.height ? dr.height : req.height;
+            return 0;
+        }
+        if (op == abi::WmOp::kCommit) {
+            if (req.slot > 1u) return abi::kErrInval;
+            const int idx = find_win_idx(req.win_id);
+            if (idx < 0 || wins[idx].session_fid != session_fid) return idx < 0 ? abi::kErrNoEnt : abi::kErrPerm;
+            Window& w = wins[idx];
+            if (w.bo[req.slot] == 0u) return abi::kErrInval;
+            w.active_slot = req.slot;
+            w.has_buf = true;
+            composite();
+            return 0;
+        }
+        if (op == abi::WmOp::kMoveWindow) {
+            const int idx = find_win_idx(req.win_id);
+            if (idx < 0 || wins[idx].session_fid != session_fid) return idx < 0 ? abi::kErrNoEnt : abi::kErrPerm;
+            wins[idx].x = req.x;
+            wins[idx].y = req.y;
+            composite();
+            return 0;
+        }
+        if (op == abi::WmOp::kRaiseWindow) {
+            const int idx = find_win_idx(req.win_id);
+            if (idx < 0) return abi::kErrNoEnt;
+            raise_idx(static_cast<uint32_t>(idx));
+            composite();
+            return 0;
+        }
+        return abi::kErrInval;
+    }
+
+    size_t format_status(char* out, size_t cap) const {
+        (void)cap;
+        size_t p = 0;
+        p = usr::append_str(out, p, "wm-srv tier=");
+        p = usr::append_uint(out, p, tier);
+        p = usr::append_str(out, p, " screen=");
+        p = usr::append_uint(out, p, width);
+        out[p++] = 'x';
+        p = usr::append_uint(out, p, height);
+        p = usr::append_str(out, p, " dbuf=");
+        p = usr::append_uint(out, p, double_buf ? 1u : 0u);
+        p = usr::append_str(out, p, " wins=");
+        p = usr::append_uint(out, p, static_cast<uint32_t>(z_count));
+        p = usr::append_str(out, p, " frames=");
+        p = usr::append_uint(out, p, frames);
+        out[p++] = '\n';
+        for (size_t zi = 0; zi < z_count; ++zi) {
+            const Window& w = wins[z_order[zi]];
+            p = usr::append_str(out, p, "  win=");
+            p = usr::append_uint(out, p, w.id);
+            p = usr::append_str(out, p, " pid=");
+            p = usr::append_uint(out, p, w.owner_pid);
+            p = usr::append_str(out, p, " rect=");
+            p = usr::append_uint(out, p, static_cast<uint32_t>(w.x > 0 ? w.x : 0));
+            out[p++] = ',';
+            p = usr::append_uint(out, p, static_cast<uint32_t>(w.y > 0 ? w.y : 0));
+            out[p++] = ' ';
+            p = usr::append_uint(out, p, w.w);
+            out[p++] = 'x';
+            p = usr::append_uint(out, p, w.h);
+            p = usr::append_str(out, p, " bo=");
+            p = usr::append_uint(out, p, w.has_buf ? w.bo[w.active_slot] : 0u);
+            if (w.title[0]) {
+                p = usr::append_str(out, p, " title=");
+                p = usr::append_str(out, p, w.title);
+            }
+            out[p++] = '\n';
+        }
+        return p;
     }
 };
 
@@ -230,173 +461,128 @@ struct WmState {
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
     usr::ring_init(ring);
-    usr::init_heap(&ring);
 
-    WmState wm;
-    usr::SharedPage page(ring);
-    wm.fbctl_fd = usr::p9_open(ring, "/dev/fb0/ctl", abi::kOpenRead | abi::kOpenWrite);
-    if (wm.fbctl_fd >= 0) {
-        usr::Vec<char> text;
-        if (read_file(page, wm.fbctl_fd, text)) {
-            size_t pos = 0;
-            const uint32_t w = parse_dec(text.data(), text.size(), &pos);
-            if (pos < text.size() && text.data()[pos] == 'x') {
-                ++pos;
-                const uint32_t h = parse_dec(text.data(), text.size(), &pos);
-                if (w >= 320u && h >= 200u) { // room for a window
-                    wm.width = w;
-                    wm.height = h;
-                    wm.cur_x = static_cast<int32_t>(w / 2u);
-                    wm.cur_y = static_cast<int32_t>(h / 2u);
-                }
-            }
-            wm.hw_cursor = contains_str(text.data(), text.size(), " hw_cursor=1");
-        }
-    }
-
-    // Load cursor asset from /boot/cursor.cur (or /ext2/etc/cursor.cur)
-    {
-        static constexpr const char* kCurPaths[2] = {
-            "/ext2/etc/cursor.cur", "/boot/cursor.cur",
-        };
-        for (size_t i = 0; i < 2; ++i) {
-            const int32_t cfd = usr::p9_open(ring, kCurPaths[i], abi::kOpenRead);
-            if (cfd >= 0) {
-                const bool ok = read_file(page, cfd, wm.cursor_file) &&
-                                abi::cursor::valid_asset(reinterpret_cast<const uint8_t*>(wm.cursor_file.data()), wm.cursor_file.size());
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(cfd), 0, 0, 0, 108));
-                if (ok) break;
-                wm.cursor_file.clear();
-            }
-        }
-    }
-
-    // Open batched DRM 2D channel if available, then create default terminal window
     usr::Drm2d drm(ring);
+    Compositor wm{};
+    wm.ring = &ring;
     wm.drm = &drm;
-    wm.drm_ready = drm.open();
-    wm.create_window(ring, "krnl-term", 9, 0u, 0u);
+    wm.init_gpu();
 
-    static constexpr char kWmPath[] = "/dev/wmctl";
-    const int32_t ep_wm = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                             reinterpret_cast<uintptr_t>(kWmPath),
-                                                             sizeof(kWmPath) - 1, 0, 101));
+    // Load cursor asset if available
+    usr::SharedPage page(ring);
+    const int32_t cfd = usr::p9_open(ring, "/boot/cursor.cur", abi::kOpenRead);
+    if (cfd >= 0) {
+        (void)read_file(page, cfd, wm.cursor_file);
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(cfd), 0, 0, 0, 102));
+    }
 
+    static constexpr char kWmPrefix[] = "/wm";
+    static constexpr char kLegacyPath[] = "/dev/wmctl";
+    const int32_t ep_wm = usr::ring_call(ring, usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kWmPrefix), sizeof(kWmPrefix) - 1,
+        abi::kServePrefix, 100));
+    const int32_t ep_legacy = usr::ring_call(ring, usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kLegacyPath), sizeof(kLegacyPath) - 1,
+        0, 101));
+
+    usr::ClientShmWindow shm_win{};
+    char status_buf[2048]{};
     abi::IpcMsg msg{};
-    bool has_reply = false;
-    uint32_t reply_req_id = 0;
-    uint32_t reply_status = 0;
 
     for (;;) {
-        const int32_t r = usr::ipc_reply_and_recv(ring, ep_wm, &msg, has_reply, reply_req_id, reply_status);
-        has_reply = false;
-        if (r <= 0) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 102));
-            continue;
-        }
-        int32_t code = abi::kErrOk;
-        char* shm = nullptr;
-        if (msg.shm_id != 0) {
-            shm = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
-            if (!shm) {
-                has_reply = true;
-                reply_req_id = msg.req_id;
-                reply_status = static_cast<uint32_t>(abi::kErrInval);
-                continue;
-            }
-        } else if (msg.len > sizeof(msg.data)) {
-            msg.len = sizeof(msg.data);
-        }
-        char* buf = shm ? (shm + msg.shm_offset) : msg.data;
+        const abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
+                                            reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 103);
+        if (usr::ipc_recv(ring, recv) <= 0) continue;
 
-        if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-            if (!shm) {
-                code = abi::kErrInval;
-            } else {
-                char out[160]{};
-                size_t p = usr::append_str(out, 0, "wm=ready res=");
-                p = usr::append_uint(out, p, wm.width); out[p++] = 'x';
-                p = usr::append_uint(out, p, wm.height);
-                p = usr::append_str(out, p, " wins=");
-                p = usr::append_uint(out, p, wm.win_count);
-                p = usr::append_str(out, p, " focused=");
-                p = usr::append_uint(out, p, wm.focused >= 0 ? static_cast<uint32_t>(wm.focused) : 0u);
-                p = usr::append_str(out, p, " cursor=");
-                p = usr::append_str(out, p, wm.hw_cursor ? "hw" : "sw");
-                p = usr::append_str(out, p, " pos=");
-                p = usr::append_uint(out, p, static_cast<uint32_t>(wm.cur_x)); out[p++] = ',';
-                p = usr::append_uint(out, p, static_cast<uint32_t>(wm.cur_y));
-                p = usr::append_str(out, p, " redraws=");
-                p = usr::append_uint(out, p, wm.redraws);
-                out[p++] = '\n';
-                code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
+        const int32_t ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
+        const auto op = static_cast<abi::OpCode>(msg.op);
+        const int32_t pass_fd = ((msg.reserved & abi::kIpcFlagPassFd) != 0 && msg.file_offset != 0xFFFFFFFFull)
+                                    ? static_cast<int32_t>(msg.file_offset)
+                                    : -1;
+        int32_t reply_code = abi::kErrNotImpl;
+
+        if (ep == ep_wm) {
+            if (op == abi::OpCode::kOpen || op == abi::OpCode::kStat) {
+                const usr::IpcPathView path(ring, msg);
+                const char* p = path.data();
+                size_t n = path.len();
+                while (n > 0u && *p == '/') { ++p; --n; }
+                while (n > 0u && p[n - 1u] == '/') --n;
+                if (n == 0u || eq_str(p, n, ".")) {
+                    reply_code = (op == abi::OpCode::kStat) ? static_cast<int32_t>(2u << 28) : static_cast<int32_t>(kNodeRootDir);
+                } else if (eq_str(p, n, "status")) {
+                    reply_code = (op == abi::OpCode::kStat) ? static_cast<int32_t>(4u << 28) : static_cast<int32_t>(kNodeStatus);
+                } else if (eq_str(p, n, "session")) {
+                    reply_code = (op == abi::OpCode::kStat) ? static_cast<int32_t>(4u << 28)
+                                                            : static_cast<int32_t>(wm.next_session_fid++);
+                } else {
+                    reply_code = abi::kErrNoEnt;
+                }
+            } else if (op == abi::OpCode::kClose) {
+                if (msg.fid >= kNodeSessionBase) wm.close_session(msg.fid);
+                reply_code = 0;
+            } else if (op == abi::OpCode::kRead) {
+                char* buf = msg.shm_id ? shm_win.map(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
+                if (!buf) {
+                    reply_code = abi::kErrInval;
+                } else if (msg.fid == kNodeRootDir) {
+                    static constexpr char kList[] = "session\nstatus\n";
+                    reply_code = static_cast<int32_t>(usr::read_slice(kList, sizeof(kList) - 1, msg.file_offset, buf + msg.shm_offset, msg.len));
+                } else if (msg.fid == kNodeStatus) {
+                    const size_t n = wm.format_status(status_buf, sizeof(status_buf));
+                    reply_code = static_cast<int32_t>(usr::read_slice(status_buf, n, msg.file_offset, buf + msg.shm_offset, msg.len));
+                } else {
+                    reply_code = 0;
+                }
+            } else if (op == abi::OpCode::kWrite && msg.fid >= kNodeSessionBase) {
+                const char* src = nullptr;
+                if (msg.shm_id != 0) {
+                    char* base = shm_win.map(ring, msg.shm_id, msg.shm_offset, msg.len);
+                    if (base) src = base + msg.shm_offset;
+                } else if (msg.len <= sizeof(msg.data)) {
+                    src = msg.data;
+                }
+                if (!src || msg.len < sizeof(abi::WmReq)) {
+                    if (pass_fd >= 0) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pass_fd), 0, 0, 0, 109));
+                    reply_code = abi::kErrInval;
+                } else {
+                    abi::WmReq req{};
+                    __builtin_memcpy(&req, src, sizeof(req));
+                    reply_code = wm.handle_wm_req(msg.fid, msg.client_id, req, pass_fd);
+                }
+            } else if (pass_fd >= 0) {
+                (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pass_fd), 0, 0, 0, 109));
             }
-        } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite) && buf && msg.len > 0) {
-            size_t len = msg.len;
-            while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) --len;
-            if (starts_with(buf, len, "new ")) {
-                wm.create_window(ring, buf + 4, len - 4, msg.client_id, msg.client_uid);
-                code = static_cast<int32_t>(msg.len);
-            } else if (starts_with(buf, len, "move ")) {
-                size_t pos = 5;
-                const uint32_t id = parse_dec(buf, len, &pos);
-                const uint32_t x  = parse_dec(buf, len, &pos);
-                const uint32_t y  = parse_dec(buf, len, &pos);
-                if (id >= kMaxWins || !wm.wins[id].used) {
-                    code = abi::kErrInval;
-                } else if (!wm.can_control(id, msg.client_id, msg.client_uid)) {
-                    code = abi::kErrPerm;
+        } else if (ep == ep_legacy) {
+            if (op == abi::OpCode::kRead) {
+                char* buf = msg.shm_id ? shm_win.map(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
+                if (!buf) {
+                    reply_code = abi::kErrInval;
                 } else {
-                    wm.wins[id].x = x;
-                    wm.wins[id].y = y;
-                    wm.composite(ring);
-                    code = static_cast<int32_t>(msg.len);
+                    const size_t n = wm.format_status(status_buf, sizeof(status_buf));
+                    reply_code = static_cast<int32_t>(usr::read_slice(status_buf, n, msg.file_offset, buf + msg.shm_offset, msg.len));
                 }
-            } else if (starts_with(buf, len, "focus ")) {
-                size_t pos = 6;
-                const uint32_t id = parse_dec(buf, len, &pos);
-                if (id >= kMaxWins || !wm.wins[id].used) {
-                    code = abi::kErrInval;
-                } else if (!wm.can_control(id, msg.client_id, msg.client_uid)) {
-                    code = abi::kErrPerm;
+            } else if (op == abi::OpCode::kWrite) {
+                const char* src = msg.shm_id ? shm_win.map(ring, msg.shm_id, msg.shm_offset, msg.len) : msg.data;
+                if (src && msg.shm_id) src += msg.shm_offset;
+                const size_t n = msg.shm_id ? msg.len : (msg.len <= sizeof(msg.data) ? msg.len : sizeof(msg.data));
+                if (src && starts_with(src, n, "open ")) {
+                    size_t pos = 5u;
+                    const uint32_t w = parse_dec(src, n, &pos);
+                    const uint32_t h = parse_dec(src, n, &pos);
+                    reply_code = wm.create_window(0u, msg.client_id, w ? w : 320u, h ? h : 240u, abi::kWmFlagOpaque, "win") > 0
+                                     ? static_cast<int32_t>(n) : abi::kErrNoMem;
+                } else if (src && starts_with(src, n, "close ")) {
+                    size_t pos = 6u;
+                    const uint32_t id = parse_dec(src, n, &pos);
+                    reply_code = wm.destroy_window(id, 0u) == 0 ? static_cast<int32_t>(n) : abi::kErrNoEnt;
                 } else {
-                    wm.focused = static_cast<int32_t>(id);
-                    wm.composite(ring);
-                    code = static_cast<int32_t>(msg.len);
+                    reply_code = static_cast<int32_t>(n);
                 }
-            } else if (starts_with(buf, len, "print ")) {
-                size_t pos = 6;
-                const uint32_t id = parse_dec(buf, len, &pos);
-                if (pos < len && buf[pos] == ' ') ++pos;
-                if (id >= kMaxWins || !wm.wins[id].used) {
-                    code = abi::kErrInval;
-                } else if (!wm.can_control(id, msg.client_id, msg.client_uid)) {
-                    code = abi::kErrPerm;
-                } else {
-                    Window& w = wm.wins[id];
-                    for (size_t i = pos; i < len && w.text_len + 2 < sizeof(w.text); ++i) {
-                        w.text[w.text_len++] = buf[i];
-                    }
-                    if (w.text_len + 1 < sizeof(w.text)) w.text[w.text_len++] = '\n';
-                    w.text[w.text_len] = '\0';
-                    wm.composite(ring);
-                    code = static_cast<int32_t>(msg.len);
-                }
-            } else if (starts_with(buf, len, "cursor ")) {
-                size_t pos = 7;
-                wm.cur_x = static_cast<int32_t>(parse_dec(buf, len, &pos));
-                wm.cur_y = static_cast<int32_t>(parse_dec(buf, len, &pos));
-                wm.update_cursor(ring);
-                code = static_cast<int32_t>(msg.len);
-            } else if (starts_with(buf, len, "redraw")) {
-                wm.composite(ring);
-                code = static_cast<int32_t>(msg.len);
-            } else {
-                code = abi::kErrInval;
             }
         }
-        has_reply = true;
-        reply_req_id = msg.req_id;
-        reply_status = static_cast<uint32_t>(code);
+
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
+                                                 static_cast<uint32_t>(reply_code), 104));
     }
 }
