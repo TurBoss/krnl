@@ -104,9 +104,10 @@ public:
         if (out_resp) *out_resp = resp;
         return resp.status == 0 ? resp.handle : 0;
     }
-    int32_t page_flip(uint32_t handle) {
+    int32_t page_flip(uint32_t handle, bool vsync = true) {
         abi::DrmReq q{};
         q.op = static_cast<uint32_t>(abi::DrmOp::kPageFlip), q.handle = handle;
+        q.flags = vsync ? abi::kPageFlipFlagVsync : 0u;
         abi::DrmResp r{};
         return call(q, r);
     }

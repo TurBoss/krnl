@@ -348,8 +348,9 @@ bool hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     const uint32_t flip_reg = hubp_reg(d.dcn, kHubpFlipCntl);
 
     uint32_t flip = d.read(flip_reg);
-    if (vsync) flip &= ~1u;
-    else       flip |= 1u;
+    flip &= ~1u; // clear SURFACE_UPDATE_LOCK (bit 0)
+    if (vsync) flip &= ~2u; // bit 1 = SURFACE_FLIP_TYPE (0 = vsync, 1 = immediate)
+    else       flip |= 2u;
     d.write(flip_reg, flip);
 
     d.write(hubp_reg(d.dcn, kHubpPriAddrHi), static_cast<uint32_t>(mc >> 32));
@@ -357,7 +358,7 @@ bool hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
 
     ++d.dcn.flips;
     if (vsync) {
-        if (!d.wait(flip_reg, 1u << 16, 0u, 50000)) (void)wait_vblank(d);
+        if (!d.wait(flip_reg, 1u << 8, 0u, 50000)) (void)wait_vblank(d);
     }
     return true;
 }
