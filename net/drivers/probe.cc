@@ -109,7 +109,7 @@ uint16_t parse_hex_n(const char* s, int digs) {
     return v;
 }
 
-constexpr const UsbNetFraming* kUsbNetDrivers[] = {&kUsbNcm, &kUsbEcm, &kUsbRndis};
+constexpr const UsbNetFraming* kUsbNetDrivers[] = {&kUsbNcm, &kUsbEcm, &kUsbRndis, &kUsbAx88179};
 constexpr size_t kUsbNetDriverCount = sizeof(kUsbNetDrivers) / sizeof(kUsbNetDrivers[0]);
 
 struct UsbChoice {
