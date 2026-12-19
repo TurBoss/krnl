@@ -1214,11 +1214,25 @@ static void wm_resize_buffers(GlContext& g, uint32_t new_w, uint32_t new_h) {
 
 static void wm_pump_events(GlContext& g) {
     if (!g.ready || !g.wm_active || g.wm_fd < 0) return;
-    abi::WmEvent tmp[8]{};
-    const int32_t n = usr::p9_read(g.ring, g.wm_fd, reinterpret_cast<char*>(tmp), sizeof(tmp));
+    if (!g.wm_shm_buf) {
+        if (g.wm_shm_id <= 0) {
+            g.wm_shm_id = usr::ring_call(g.ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, 0, 18));
+        }
+        if (g.wm_shm_id <= 0) return;
+        g.wm_shm_buf = reinterpret_cast<uint8_t*>(usr::shm_map(g.ring, static_cast<uint32_t>(g.wm_shm_id), 4096u));
+        if (!g.wm_shm_buf) return;
+    }
+    abi::Sqe rq = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(g.wm_fd), 0,
+                                sizeof(abi::WmEvent) * 8u, 0, 19);
+    rq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+    rq.aux[0] = static_cast<uint32_t>(g.wm_shm_id);
+    rq.aux[1] = 0u;
+    const int32_t n = usr::call_service(g.ring, rq);
     const size_t cnt = (n > 0) ? static_cast<size_t>(n) / sizeof(abi::WmEvent) : 0u;
+    abi::WmEvent tmp[8]{};
+    if (cnt > 0u) __builtin_memcpy(tmp, g.wm_shm_buf, (cnt < 8u ? cnt : 8u) * sizeof(abi::WmEvent));
     uint32_t pending_rw = 0u, pending_rh = 0u;
-    for (size_t i = 0; i < cnt; ++i) {
+    for (size_t i = 0; i < cnt && i < 8u; ++i) {
         if (static_cast<abi::WmEvType>(tmp[i].type) == abi::WmEvType::kResize && tmp[i].a > 0 && tmp[i].b > 0) {
             pending_rw = static_cast<uint32_t>(tmp[i].a);
             pending_rh = static_cast<uint32_t>(tmp[i].b);
@@ -1283,7 +1297,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     }
 
     GlContext& g = ctx();
-    g.drm_fd = -1; g.shm_id = -1; g.wm_fd = -1; g.wm_win_id = 0u; g.wm_active = false;
+    g.drm_fd = -1; g.shm_id = -1; g.wm_fd = -1; g.wm_shm_id = -1; g.wm_shm_buf = nullptr; g.wm_win_id = 0u; g.wm_active = false;
     g.up_id = 0, g.up_buf = nullptr, g.up_bytes = 0;
     g.bo[0] = g.bo[1] = abi::kDrmHandleScanout;
     g.clear_z16 = 0xFFFFu;
@@ -1631,6 +1645,15 @@ void glDestroyContext() {
     close_bo(g.bo[0]);
     drm_release_cs();
 
+    if (g.wm_shm_id > 0) {
+        (void)usr::shm_unmap(g.ring, static_cast<uint32_t>(g.wm_shm_id));
+        g.wm_shm_id = -1;
+        g.wm_shm_buf = nullptr;
+    }
+    if (g.wm_fd >= 0) {
+        usr::ring_call(g.ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(g.wm_fd), 0, 0, 0, 21));
+        g.wm_fd = -1;
+    }
     usr::ring_call(g.ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(g.drm_fd), 0, 0, 0, 20));
     g.ready = false;
 }

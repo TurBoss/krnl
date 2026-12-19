@@ -787,6 +787,8 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     bool      front_present;        // the front buffer is a private BO: glFlush presents it
     bool      front_drawn;          // the front buffer may have changed since it was presented
     int32_t   wm_fd;                // /wm/session fd when composited by wm-srv (-1 = direct scanout)
+    int32_t   wm_shm_id;            // 4KB SHM page for reading /wm/session events
+    uint8_t*  wm_shm_buf;           // mapped VA of wm_shm_id
     uint32_t  wm_win_id;            // compositor window ID
     bool      wm_active;            // true when presenting through wm-srv
     abi::WmEvent wm_ev_buf[16];     // buffered WM events so glSwapBuffers can handle kResize without dropping SDL events
