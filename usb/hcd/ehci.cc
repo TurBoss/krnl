@@ -1,4 +1,4 @@
-// USB 2.0 EHCI host controller driver (control, queued bulk/interrupt pipes, split transactions)
+// USB 2.0 EHCI host controller driver (control, queued bulk/interrupt/isochronous pipes, split transactions)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -14,6 +14,7 @@ namespace {
 constexpr uintptr_t kOpCmd       = 0x00;
 constexpr uintptr_t kOpSts       = 0x04;
 constexpr uintptr_t kOpIntr      = 0x08;
+constexpr uintptr_t kOpFrIndex   = 0x0C;
 constexpr uintptr_t kOpCtrlDsSeg = 0x10;
 constexpr uintptr_t kOpPeriodic  = 0x14;
 constexpr uintptr_t kOpAsyncAddr = 0x18;
@@ -42,6 +43,18 @@ struct alignas(64) EhciQh {
     uint32_t horiz, chars, caps, cur, next, alt_next, token, buf[5], buf_hi[5], pad[15];
 };
 static_assert(sizeof(EhciQh) == 128);
+
+// High-Speed Isochronous Transfer Descriptor (EHCI 1.0 §3.3 + 64-bit extension).
+struct alignas(64) EhciItd {
+    uint32_t next;
+    uint32_t trans[8];
+    uint32_t buf[7];
+    uint32_t buf_hi[7];
+    uint32_t pad[9];
+};
+static_assert(sizeof(EhciItd) == 128);
+
+constexpr uint32_t kItdActive = 1u << 31, kItdErr = 0x70000000u;
 
 constexpr uint32_t kPage = 4096;
 constexpr uint32_t kPipeMem = 2 * kPage;
@@ -141,7 +154,45 @@ inline PipeMem* mem(const UsbPipe* p) { return reinterpret_cast<PipeMem*>(p->hc_
 inline uint32_t td_pa(const UsbPipe* p, uint32_t i) {
     return static_cast<uint32_t>(p->hc_pa + sizeof(EhciQh) + i * sizeof(EhciQtd));
 }
+inline EhciItd* itd_of(const UsbPipe* p, uint32_t i) { return reinterpret_cast<EhciItd*>(p->hc_va) + i; }
+inline uint32_t itd_pa(const UsbPipe* p, uint32_t i) { return static_cast<uint32_t>(p->hc_pa + i * sizeof(EhciItd)); }
+inline uint16_t& itd_uf(const UsbPipe* p, uint32_t i) { return reinterpret_cast<uint16_t*>(itd_of(p, p->slots))[i]; }
 inline uint32_t peek(const uint32_t& v) { return abi::le32_to_cpu(*const_cast<const volatile uint32_t*>(&v)); }
+
+EhciItd* find_itd(EhciHcd* d, uint32_t pa) {
+    for (UsbPipe* p = d->base.pipes; p; p = p->next) {
+        if (!p->is_isoc || !p->hc_va) continue;
+        const uint64_t off = pa - p->hc_pa;
+        if (off < static_cast<uint64_t>(p->slots) * sizeof(EhciItd)) return itd_of(p, static_cast<uint32_t>(off / sizeof(EhciItd)));
+    }
+    return nullptr;
+}
+
+void unlink_itd(EhciHcd* d, UsbPipe* p, uint32_t slot_idx) {
+    const uint32_t fr = (itd_uf(p, slot_idx) >> 3) & 0x3FFu;
+    const uint32_t target = itd_pa(p, slot_idx);
+    volatile uint32_t* at = &d->frames()[fr];
+    for (uint32_t guard = 0; guard < 512u; ++guard) {
+        const uint32_t cur = abi::le32_to_cpu(*at);
+        if ((cur & kTerminate) || (cur & 6u) != 0u) return; // reached end or QH
+        const uint32_t cur_pa = cur & ~0x1Fu;
+        if (cur_pa == target) {
+            *at = itd_of(p, slot_idx)->next;
+            usb_mb();
+            return;
+        }
+        EhciItd* it = find_itd(d, cur_pa);
+        if (!it) return;
+        at = &it->next;
+    }
+}
+
+bool any_periodic(const EhciHcd* d, const UsbPipe* skip) {
+    for (const UsbPipe* o = d->base.pipes; o; o = o->next) {
+        if (o != skip && o->hc_va && (o->is_intr || o->is_isoc)) return true;
+    }
+    return false;
+}
 
 bool ehci_port_connected(UsbHcd* hcd, uint8_t port) {
     return port < hcd->num_ports && (self(hcd)->reg(kOpPortSc + port * 4u) & (kPortConnect | kPortOwner)) == kPortConnect;
@@ -244,6 +295,12 @@ int32_t ehci_control_xfer(UsbHcd* hcd, uint8_t addr, UsbSpeed speed, uint16_t ma
 
 // The queue ends in an inactive descriptor, which the next transfer fills and follows with a new one.
 void start_pipe(EhciHcd* d, UsbPipe* p) {
+    if (p->is_isoc) {
+        __builtin_memset(reinterpret_cast<void*>(p->hc_va), 0, p->slots * sizeof(EhciItd) + p->slots * sizeof(uint16_t));
+        p->hc_enq = (d->reg(kOpFrIndex) + 16u) & 0x1FFFu;
+        d->schedule(kCmdPse, kStsPss, true);
+        return;
+    }
     __builtin_memset(reinterpret_cast<void*>(p->hc_va), 0, kPipeMem);
     PipeMem* m = mem(p);
     p->hc_enq = 0;
@@ -256,37 +313,112 @@ void start_pipe(EhciHcd* d, UsbPipe* p) {
         return;
     }
     // Interrupt queue heads form one list that the controller visits every eight frames.
-    m->qh.horiz = d->frames()[0];
+    // Link after any active iTDs at the head of each frame slot.
+    auto find_qh_head = [&](uint32_t fr) -> volatile uint32_t* {
+        volatile uint32_t* at = &d->frames()[fr];
+        for (uint32_t g = 0; g < 512u; ++g) {
+            const uint32_t cur = abi::le32_to_cpu(*at);
+            if ((cur & kTerminate) || (cur & 6u) != 0u) break;
+            EhciItd* it = find_itd(d, cur & ~0x1Fu);
+            if (!it) break;
+            at = &it->next;
+        }
+        return at;
+    };
+    m->qh.horiz = *find_qh_head(0u);
     usb_mb();
-    for (uint32_t i = 0; i < 1024u; i += 8u) d->frames()[i] = abi::cpu_to_le32(pa | kTypeQh);
+    for (uint32_t i = 0; i < 1024u; i += 8u) *find_qh_head(i) = abi::cpu_to_le32(pa | kTypeQh);
     d->schedule(kCmdPse, kStsPss, true);
 }
 
 void unlink_pipe(EhciHcd* d, UsbPipe* p) {
+    if (p->is_isoc) {
+        while (p->done != p->tail) unlink_itd(d, p, p->done++ & (p->slots - 1u));
+        usb_mb();
+        if (!any_periodic(d, p)) d->schedule(kCmdPse, kStsPss, false);
+        else usb_sleep_ms(*d->base.ring, 2u);
+        return;
+    }
     PipeMem* m = mem(p);
     const uint32_t link = abi::cpu_to_le32(static_cast<uint32_t>(p->hc_pa) | kTypeQh);
     auto relink = [&](volatile uint32_t* at) { if (*at == link) *at = m->qh.horiz; };
     if (p->is_intr) {
-        for (uint32_t i = 0; i < 1024u; i += 8u) relink(&d->frames()[i]);
+        for (uint32_t i = 0; i < 1024u; i += 8u) {
+            volatile uint32_t* at = &d->frames()[i];
+            for (uint32_t g = 0; g < 512u; ++g) {
+                const uint32_t cur = abi::le32_to_cpu(*at);
+                if (cur == static_cast<uint32_t>(p->hc_pa | kTypeQh)) { *at = m->qh.horiz; break; }
+                if ((cur & kTerminate) || (cur & 6u) != 0u) break;
+                EhciItd* it = find_itd(d, cur & ~0x1Fu);
+                if (!it) break;
+                at = &it->next;
+            }
+        }
     } else {
         relink(&d->sh->head.horiz);
     }
-    for (UsbPipe* o = d->base.pipes; o; o = o->next) if (o != p && o->hc_va) relink(&mem(o)->qh.horiz);
+    for (UsbPipe* o = d->base.pipes; o; o = o->next) if (o != p && o->hc_va && !o->is_isoc) relink(&mem(o)->qh.horiz);
     usb_mb();
     if (!p->is_intr) return d->async_advance();
-    if (d->frames()[0] == abi::cpu_to_le32(kTerminate)) d->schedule(kCmdPse, kStsPss, false);
+    if (!any_periodic(d, p)) d->schedule(kCmdPse, kStsPss, false);
     else usb_sleep_ms(*d->base.ring, 10u);
 }
 
 bool ehci_pipe_open(UsbHcd* hcd, UsbPipe* p) {
-    if (p->is_isoc || !p->ep_num || p->ep_num > 15u || p->dev_addr > 127u || p->slots + 1u > kMaxPipeTds) return false;
-    p->hc_va = usb_dma_alloc(*hcd->ring, kPipeMem, &p->hc_pa, hcd->dma_limit);
+    if (!p->ep_num || p->ep_num > 15u || p->dev_addr > 127u) return false;
+    if (p->is_isoc) {
+        const uint32_t mps = p->max_pkt & 0x7FFu;
+        const uint32_t mult = 1u + ((p->max_pkt >> 11) & 3u);
+        if (p->speed != UsbSpeed::kHigh || !mps || mps > 1024u || mult > 3u || !p->slots || p->slots > 256u) return false;
+        p->hc_va = usb_dma_alloc(*hcd->ring, p->slots * sizeof(EhciItd) + p->slots * sizeof(uint16_t), &p->hc_pa, hcd->dma_limit);
+    } else {
+        if (p->slots + 1u > kMaxPipeTds) return false;
+        p->hc_va = usb_dma_alloc(*hcd->ring, kPipeMem, &p->hc_pa, hcd->dma_limit);
+    }
     if (!p->hc_va) return false;
     start_pipe(self(hcd), p);
     return true;
 }
 
-void ehci_pipe_queue(UsbHcd* /*hcd*/, UsbPipe* p, uint32_t n) {
+void ehci_pipe_queue(UsbHcd* hcd, UsbPipe* p, uint32_t n) {
+    if (p->is_isoc) {
+        EhciHcd* d = self(hcd);
+        UsbXfer& t = p->slot(n);
+        const uint32_t slot_idx = n & (p->slots - 1u);
+        const uint32_t ustep = (p->interval >= 1u && p->interval <= 4u) ? (1u << (p->interval - 1u)) : 1u;
+        const uint32_t cur_uf = d->reg(kOpFrIndex) & 0x1FFFu;
+        const uint32_t ahead = (p->hc_enq - cur_uf) & 0x1FFFu;
+        if (n == p->done || ahead < 8u || ahead > 4096u) {
+            p->hc_enq = (cur_uf + 16u) & 0x1FFFu;
+        }
+        const uint32_t uf = p->hc_enq;
+        p->hc_enq = (p->hc_enq + ustep) & 0x1FFFu;
+        const uint32_t fr = (uf >> 3) & 0x3FFu;
+        const uint32_t u = uf & 7u;
+
+        EhciItd* it = itd_of(p, slot_idx);
+        __builtin_memset(it, 0, sizeof(*it));
+        const uint32_t pa_buf = t.buf == kNoBuf ? 0u : static_cast<uint32_t>(p->data_pa(t.buf));
+        const uint32_t page0 = pa_buf & ~(kPage - 1u);
+        const uint32_t off = pa_buf & (kPage - 1u);
+        const uint32_t mps = p->max_pkt & 0x7FFu;
+        const uint32_t mult = 1u + ((p->max_pkt >> 11) & 3u);
+        const uint32_t max_len = mps * (mult <= 3u ? mult : 3u);
+        const uint32_t len = t.len <= max_len ? t.len : max_len;
+
+        it->buf[0] = abi::cpu_to_le32(page0 | (static_cast<uint32_t>(p->ep_num) << 8) | (p->dev_addr & 0x7Fu));
+        it->buf[1] = abi::cpu_to_le32((page0 + kPage) | (p->is_in ? (1u << 11) : 0u) | mps);
+        it->buf[2] = abi::cpu_to_le32(mult <= 3u ? mult : 3u);
+        it->trans[u] = abi::cpu_to_le32(kItdActive | (len << 16) | ((u & 3u) == 3u ? kIoc : 0u) | off);
+        itd_uf(p, slot_idx) = static_cast<uint16_t>(uf);
+        t.hw = slot_idx;
+
+        it->next = d->frames()[fr];
+        usb_mb();
+        d->frames()[fr] = abi::cpu_to_le32(itd_pa(p, slot_idx));
+        usb_mb();
+        return;
+    }
     PipeMem* m = mem(p);
     UsbXfer& t = p->slot(n);
     const uint32_t at = p->hc_enq, next = at + 1u == p->slots + 1u ? 0u : at + 1u;
@@ -301,7 +433,29 @@ void ehci_pipe_queue(UsbHcd* /*hcd*/, UsbPipe* p, uint32_t n) {
     usb_mb();
 }
 
-void ehci_pipe_poll(UsbHcd* /*hcd*/, UsbPipe* p) {
+void ehci_pipe_poll(UsbHcd* hcd, UsbPipe* p) {
+    if (p->is_isoc) {
+        EhciHcd* d = self(hcd);
+        const uint32_t cur_fr = (d->reg(kOpFrIndex) >> 3) & 0x3FFu;
+        while (p->done != p->tail) {
+            UsbXfer& x = p->slot(p->done);
+            const uint32_t slot_idx = x.hw;
+            const uint32_t uf = itd_uf(p, slot_idx);
+            const uint32_t fr = (uf >> 3) & 0x3FFu;
+            const uint32_t u = uf & 7u;
+            const uint32_t tr = peek(itd_of(p, slot_idx)->trans[u]);
+            const uint32_t passed = (cur_fr - fr) & 0x3FFu;
+            if ((tr & kItdActive) && (passed < 2u || passed >= 512u)) return;
+            usb_mb();
+            unlink_itd(d, p, slot_idx);
+            const uint32_t act = (tr >> 16) & 0xFFFu;
+            const bool ok = !(tr & kItdActive) && !(tr & kItdErr);
+            x.len = ok && act <= x.len ? act : 0u;
+            x.state = XferState::kDone;
+            ++p->done;
+        }
+        return;
+    }
     while (p->done != p->tail) {
         UsbXfer& x = p->slot(p->done);
         const uint32_t tok = peek(mem(p)->td[x.hw].token);
