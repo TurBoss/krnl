@@ -329,6 +329,9 @@ bool Hci::set_le_scan_enable(bool enable, bool filter_duplicates) {
 }
 
 bool Hci::start_le_scan(bool active, uint16_t interval, uint16_t window) {
+    // Ensure LE Meta subevents (ConnComplete, AdvReport, EnhConnComplete) are unmasked
+    const uint8_t le_mask[8] = {0x1Fu, 0x02u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+    (void)send_cmd(kHciOpLeSetEventMask, le_mask, sizeof(le_mask));
     le_scan_pending_enable_ = true;
     if (!set_le_scan_parameters(active, interval, window)) {
         le_scan_pending_enable_ = false;

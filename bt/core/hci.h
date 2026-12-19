@@ -36,6 +36,7 @@ constexpr uint16_t kHciOpReadLocalVersionInfo    = 0x1001u;
 constexpr uint16_t kHciOpReadBufferSize          = 0x1005u;
 constexpr uint16_t kHciOpReadBdAddr              = 0x1009u;
 
+constexpr uint16_t kHciOpLeSetEventMask          = 0x2001u;
 constexpr uint16_t kHciOpLeReadBufferSize        = 0x2002u;
 constexpr uint16_t kHciOpLeSetScanParameters     = 0x200Bu;
 constexpr uint16_t kHciOpLeSetScanEnable         = 0x200Cu;
