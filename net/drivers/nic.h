@@ -109,6 +109,8 @@ struct NicDev {
     void (*tx_poll)(NicDev* self) = nullptr;
     // Optional: carrier, or association of a wireless NIC; a NIC that cannot tell counts as connected.
     bool (*link_up)(NicDev* self) = nullptr;
+    // Optional: change unicast reception while retaining broadcast and multicast.
+    int32_t (*set_promisc)(NicDev* self, abi::IoRing& ring, bool on) = nullptr;
     // Optional: stops the hardware and gives up what the driver holds besides its DMA memory.
     void (*stop)(NicDev* self, abi::IoRing& ring) = nullptr;
 };

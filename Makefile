@@ -333,7 +333,7 @@ USER_ELFS := \
 	$(USER_DIR)/vkdemo.elf
 
 # USB network functions: one shared engine (net/drivers/usb-net.cc), one framing each
-USB_NET_DRVS := usb-ncm usb-ecm usb-rndis
+USB_NET_DRVS := usb-ncm usb-ecm usb-rndis usb-ax88179
 
 EXT2_DRV_ELFS := \
 	$(USER_DIR)/e1000-drv.elf \
