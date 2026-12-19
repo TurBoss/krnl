@@ -6,6 +6,7 @@
 
 #include "gl/gl.h"
 #include "abi/drm.h"
+#include "abi/wm.h"
 #include "abi/endian.h"
 #include "usr/usr.h"
 #include "common/math.h"
@@ -785,6 +786,13 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     bool      covers;               // the window is at least as large as the screen: presents may flip
     bool      front_present;        // the front buffer is a private BO: glFlush presents it
     bool      front_drawn;          // the front buffer may have changed since it was presented
+    int32_t   wm_fd;                // /wm/session fd when composited by wm-srv (-1 = direct scanout)
+    int32_t   wm_shm_id;            // 4KB SHM page for reading /wm/session events
+    uint8_t*  wm_shm_buf;           // mapped VA of wm_shm_id
+    uint32_t  wm_win_id;            // compositor window ID
+    bool      wm_active;            // true when presenting through wm-srv
+    abi::WmEvent wm_ev_buf[16];     // buffered WM events so glSwapBuffers can handle kResize without dropping SDL events
+    uint8_t   wm_ev_head, wm_ev_tail;
 
     // Error & queries
     GLenum    last_error;
@@ -1548,6 +1556,7 @@ template <class F> bool gl_compile_image(const void* pixels, GLsizei w, GLsizei 
     });
 }
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp_out);
+int32_t drm_export_bo(uint32_t handle);
 bool drm_submit_cs(const uint8_t* cs, size_t cs_bytes);
 // Grows the shared window to at least bytes; needs a flushed command stream.
 bool shm_reserve(size_t bytes);

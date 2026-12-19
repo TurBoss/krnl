@@ -184,7 +184,9 @@ inline void mmio_w8(uintptr_t addr, uint8_t val) {
 }
 
 inline void escc_putc_raw(char c) {
-    while ((mmio_r8(kEsccCtrl) & 0x04u) == 0u) {}
+    for (uint32_t i = 0; i < 4096u; ++i) {
+        if ((mmio_r8(kEsccCtrl) & 0x04u) != 0u) break;
+    }
     mmio_w8(kEsccData, static_cast<uint8_t>(c));
 }
 
@@ -198,16 +200,35 @@ inline void console_write(const char* str, size_t len) {
 }
 
 // Selects a config register and returns its data port: UniNorth takes bit 2 of the offset from there.
+// On 32-bit Apple UniNorth (PowerBook/PowerMac G4):
+//   bus 0 -> 0xF2800000 (Main PCI: KeyLargo, USB, CardBus, AirPort; also QEMU mac99)
+//   bus 1 -> 0xF0800000 (AGP: ATI Radeon / GeForce)
+//   bus 2 -> 0xF4800000 (UniNorth GMAC/FireWire: SunGEM Ethernet, OHCI FireWire)
 inline volatile uint32_t* uninorth_cfg(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
-    if (bus != 0 || slot >= 32 || func >= 8 || offset >= 0x100u) return nullptr;
+    if (slot >= 32 || func >= 8 || offset >= 0x100u) return nullptr;
+    uintptr_t cfg_addr = kUniNorthCfgAddr;
+    uintptr_t cfg_data = kUniNorthCfgData;
+#if !defined(__powerpc64__)
+    if (bus == 1) {
+        cfg_addr = 0xF0800000u;
+        cfg_data = 0xF0C00000u;
+    } else if (bus == 2) {
+        cfg_addr = 0xF4800000u;
+        cfg_data = 0xF4C00000u;
+    } else if (bus != 0) {
+        return nullptr;
+    }
+#else
+    if (bus != 0) return nullptr;
+#endif
     const uint32_t cfg = abi::cpu_to_le32((slot < 11 ? 1u << 31 | static_cast<uint32_t>(slot) << 11 : 1u << slot) |
                                           static_cast<uint32_t>(func) << 8 | (offset & 0xFCu));
-    auto* const addr = reinterpret_cast<volatile uint32_t*>(kUniNorthCfgAddr);
+    auto* const addr = reinterpret_cast<volatile uint32_t*>(cfg_addr);
     *addr = cfg;
     asm volatile("eieio; sync" ::: "memory");
     (void)*addr; // the bridge needs it read back
     asm volatile("eieio; sync" ::: "memory");
-    return reinterpret_cast<volatile uint32_t*>(kUniNorthCfgData + (offset & 4u));
+    return reinterpret_cast<volatile uint32_t*>(cfg_data + (offset & 4u));
 }
 
 inline uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {

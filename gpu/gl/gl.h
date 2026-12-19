@@ -592,6 +592,8 @@ GLboolean   glCreateWindowContext(GLboolean double_buffer, GLsizei width, GLsize
 // Before glCreateWindowContext: GL_FALSE asks for window colour buffers without alpha bits (default GL_TRUE)
 void        glWindowAlpha(GLboolean alpha);
 void        glWindowBits(GLint color_bpp, GLint depth_bits);
+void        glWindowTitle(const char* title);
+int         glPollWmEvent(void* ev_out, unsigned int max_bytes);
 // Version, profile (from 3.2 on) and forward compatibility of the next context; its creation fails when the device
 // has less. Contexts without a request are of the highest compatibility version.
 void        glContextAttribs(GLint major, GLint minor, GLboolean core, GLboolean forward);

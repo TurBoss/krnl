@@ -132,6 +132,13 @@ enum class OpCode : uint8_t {
                        // op_flags = kShmCachePublish (1): handle = shm_id, addr/len = key, offset = tag -> canonical shm_id
     kClock       = 66, // op_flags = 0: monotonic clock -> writes abi::ClockTime {sec, nsec} to addr -> 0
     kFastReboot = 67,  // init with kCapSuper, op_flags = FastRebootOp. Staging copies the entire image from addr/len.
+    kCap        = 68,  // Kernel-enforced capability descriptors (op_flags = CapOp: kCapMint, kCapInspect)
+    kVm         = 69,  // Hardware virtualization (AMD SVM + NPT + IOMMU, op_flags = VmOp)
+};
+
+enum CapOp : uint32_t {
+    kCapMint    = 0, // Mint capability fd: aux[0] = 64-bit tag, aux[1] = 32-bit rights -> local fd
+    kCapInspect = 1, // Inspect own minted cap fd: handle = fd, addr = uint64_t* out_tag -> rights (or kErrPerm/kErrBadFd)
 };
 
 enum FastRebootOp : uint32_t {
@@ -199,6 +206,7 @@ enum SqeFlags : uint8_t {
     kSqeFlagLastFd    = 1u << 2, // Substitute handle with fd produced by preceding kOpen in chain
     kSqeFlagWaitReply = 1u << 3, // Synchronous kWrite: block until server sends kIpcReply
     kSqeFlagNonBlock  = 1u << 4, // kRead, kWrite: kErrWouldBlock instead of waiting, as on a kStatusNonBlock file
+    kSqeFlagPassFd    = 1u << 5, // kWrite to service: transfer local cap fd in aux[2] into server's fd table (msg.file_offset)
 };
 
 enum OpenFlags : uint32_t {
@@ -332,6 +340,9 @@ inline constexpr uint64_t kReplyQuery = 1u;
 // Clients get kErrTimedOut after 5 s. While a server says at least every 5 s that it works, all that wait for it, also behind
 // other servers or with a request it has not taken yet, go on waiting, for 30 s in all.
 inline constexpr uint64_t kReplyWorking = 2u;
+// kIpcReply aux[0] = kReplyPassFd: transfer server's local cap fd in aux[1] into client's fd table;
+// the new client fd + 1 is returned in Cqe::flags (0 if none).
+inline constexpr uint64_t kReplyPassFd = 3u;
 inline constexpr uint32_t kWaitChildren = 4u; // handle 0: children only, kErrNoEnt without any
 
 struct StatInfo {
@@ -471,6 +482,7 @@ enum IpcMsgFlags : uint32_t {
     kIpcFlagPathShm = 1u << 18, // path payload is in SHM (msg.shm_id, msg.shm_offset)
     kIpcFlagNonBlock = 1u << 19, // kServePoll servers: reply kErrWouldBlock instead of waiting
     kIpcFlagAppend  = 1u << 20, // kServeFiles servers: write at the end of the file, file_offset does not count
+    kIpcFlagPassFd  = 1u << 21, // kWrite carried a kernel cap fd; msg.file_offset holds the server's new local fd
 };
 
 struct IpcMsg {

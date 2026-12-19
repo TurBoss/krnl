@@ -33,6 +33,8 @@ enum class DrmOp : uint32_t {
                         // entry count, then one u32 of kFmtCap* per PipeFmt; resp.size = bytes written. kErrNotImpl:
                         // the pipe does not report them, its formats keep their implied capabilities.
     kResetStatus  = 15, // Write DrmResetStatus of the calling client to client SHM (cs_shm_id, cs_shm_off)
+    kGemExport    = 16, // Owner exports GEM handle -> returns kernel capability fd via kReplyPassFd (Cqe::flags = fd + 1)
+    kGemImport    = 17, // Importer passes capability fd via kSqeFlagPassFd -> grants access, returns handle + BO geometry
 };
 
 // kFormatCaps flags of one PipeFmt

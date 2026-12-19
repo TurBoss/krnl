@@ -150,6 +150,9 @@ struct GemBo {
     uint32_t  handle   = 0;
     uint64_t  geometry_version = 0;
     gpusrv::FileId owner; // the open that made it
+    bool      owner_alive = true;
+    uint8_t   importer_count = 0;
+    gpusrv::FileId importers[4]{}; // other opens granted access via kGemImport
     uint32_t  flags    = 0;
     uint32_t  width    = 0;
     uint32_t  height   = 0;
@@ -232,6 +235,7 @@ struct DrmClientCtx {
     gpusrv::Pace::Client pace;
     uint32_t     shown = 0u;      // surface it showed last
     uint64_t     shown_turn = 0u; // g_shown_turn then, 0: never
+    int32_t      reply_pass_fd = -1; // kernel cap fd to transfer on the next kIpcReply
 };
 
 constinit gpu::Vec<GemBo> g_gem_bos; // grows with the live BO count; freed slots are reused
@@ -309,7 +313,11 @@ void note_shown(DrmClientCtx& c, uint32_t handle) {
 }
 
 bool bo_accessible(const GemBo& bo, gpusrv::FileId file) {
-    return bo.owner.fid != 0u && bo.owner == file;
+    if (file.fid == 0u) return false;
+    if (bo.owner_alive && bo.owner == file) return true;
+    for (uint8_t i = 0; i < bo.importer_count; ++i)
+        if (bo.importers[i] == file) return true;
+    return false;
 }
 
 size_t shm_lower(const gpu::Vec<uint32_t>& v, uint32_t id) {
@@ -2113,6 +2121,19 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32
     if (GemBo* b = gem_find(handle)) {
         GemBo& bo = *b;
         if (!bo_accessible(bo, file)) return abi::kErrPerm;
+        if (bo.owner_alive && bo.owner == file) {
+            bo.owner_alive = false;
+        } else {
+            for (uint8_t i = 0; i < bo.importer_count; ++i) {
+                if (bo.importers[i] == file) {
+                    bo.importers[i] = bo.importers[--bo.importer_count];
+                    bo.importers[bo.importer_count] = {};
+                    break;
+                }
+            }
+        }
+        // Keep VRAM/SHM alive while any importer or owner still holds a reference.
+        if (bo.owner_alive || bo.importer_count != 0u) return 0;
         if (g_active_crtc_handle == handle) {
             g_active_crtc_handle = abi::kDrmHandleScanout;
             if (DrmClientCtx* c = find_drm_file(file)) c->shown = abi::kDrmHandleScanout;
@@ -2192,7 +2213,7 @@ void close_drm_file(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file) {
     if (at == g_drm_clients.size()) return;
     DrmClientCtx* c = g_drm_clients[at];
     for (size_t i = 0; i < g_gem_bos.size(); ++i)
-        if (g_gem_bos[i].used && g_gem_bos[i].owner == file) gem_close(ring, dev, file, g_gem_bos[i].handle);
+        if (g_gem_bos[i].used && bo_accessible(g_gem_bos[i], file)) gem_close(ring, dev, file, g_gem_bos[i].handle);
     if (c->pipe) gpusrv::pipe_client_destroy(dev, c->pipe);
     if (g_last_3d_file == file) {
         if (dev && dev->hw_bind_shader) dev->hw_bind_shader(dev, 0u, 0u), dev->hw_bind_shader(dev, 1u, 0u);
@@ -2217,9 +2238,10 @@ void close_drm_file(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file) {
     usr::destroy(c);
 }
 
-void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const char* buf, size_t len) {
+void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const char* buf, size_t len, int32_t pass_fd = -1) {
     abi::DrmResp resp{};
     resp.status = abi::kErrInval;
+    cctx.reply_pass_fd = -1;
     if (!dev || !buf || len < sizeof(abi::DrmReq)) {
         cctx.last_resp = resp;
         return;
@@ -2270,6 +2292,51 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         gem_create(ring, dev, cctx, req, resp);
     } else if (op == abi::DrmOp::kGemClose) {
         resp.status = gem_close(ring, dev, cctx.file, req.handle);
+    } else if (op == abi::DrmOp::kGemExport) {
+        GemBo* bo = gem_find(req.handle);
+        if (!bo || !bo->owner_alive || !(bo->owner == cctx.file)) {
+            resp.status = bo ? abi::kErrPerm : abi::kErrNoEnt;
+        } else {
+            const int32_t cfd = usr::cap_mint(ring, static_cast<uint64_t>(bo->handle), 1u);
+            if (cfd < 0) {
+                resp.status = cfd;
+            } else {
+                cctx.reply_pass_fd = cfd;
+                resp.status = 0;
+                resp.handle = bo->handle;
+            }
+        }
+    } else if (op == abi::DrmOp::kGemImport) {
+        if (pass_fd < 0) {
+            resp.status = abi::kErrBadFd;
+        } else {
+            uint64_t tag = 0;
+            const int32_t rc = usr::cap_inspect(ring, static_cast<uint32_t>(pass_fd), &tag);
+            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pass_fd), 0, 0, 0, 109));
+            if (rc < 0) {
+                resp.status = rc;
+            } else if (GemBo* bo = gem_find(static_cast<uint32_t>(tag))) {
+                bool have = (bo->owner_alive && bo->owner == cctx.file);
+                for (uint8_t i = 0; i < bo->importer_count; ++i)
+                    if (bo->importers[i] == cctx.file) { have = true; break; }
+                if (!have && bo->importer_count >= 4u) {
+                    resp.status = abi::kErrNoMem;
+                } else {
+                    if (!have) bo->importers[bo->importer_count++] = cctx.file;
+                    resp.status = 0;
+                    resp.handle = bo->handle;
+                    resp.width = bo->width;
+                    resp.height = bo->height;
+                    resp.pitch = bo->pitch;
+                    resp.bpp = bo->bpp;
+                    resp.size = bo->size;
+                    resp.shm_id = bo->shm_id;
+                    resp.vram_off = static_cast<uint32_t>(bo->vram_off);
+                }
+            } else {
+                resp.status = abi::kErrNoEnt;
+            }
+        }
     } else if (op == abi::DrmOp::kModeSetCrtc) {
         if (!can_access_scanout(cctx.client_pid, cctx.client_uid)) {
             resp.status = abi::kErrPerm;
@@ -2740,7 +2807,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         else if (held || awake) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = held ? kHeldMs : kRestMs;
         usr::stop_ends_wait(recv);
         const int32_t r = take_waiting(msg) ? 1 : usr::ipc_recv(ring, recv);
-        if (g_flip.client && (usr::stop_requested() || r <= 0 || static_cast<int32_t>(msg.reserved) != ep_drm ||
+        if (g_flip.client && (usr::stop_requested() || r <= 0 || static_cast<int32_t>(msg.reserved & 0xFFFFu) != ep_drm ||
             msg.fid != g_flip.client->file.fid || msg.client_id != g_flip.client->client_pid ||
             (msg.op != static_cast<uint32_t>(abi::OpCode::kRead) && msg.op != static_cast<uint32_t>(abi::OpCode::kWrite))))
             finish_flip(dev);
@@ -2762,7 +2829,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (r <= 0) continue;
         awake = true;
 
-        const int32_t ep = static_cast<int32_t>(msg.reserved);
+        const int32_t ep = static_cast<int32_t>(msg.reserved & 0xFFFFu);
         int32_t reply_code = 0;
         if (DrmClientCtx* c = ep == ep_drm && msg.op != static_cast<uint32_t>(abi::OpCode::kClose) ? find_drm_file({msg.fid}) : nullptr; c && c->cs_busy) {
             constexpr size_t kMaxWaiting = 256u;
@@ -3103,15 +3170,31 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_code = abi::kErrInval;
                 }
             } else if (ep == ep_drm && buf) {
+                const int32_t pass_fd = ((msg.reserved & abi::kIpcFlagPassFd) != 0 && msg.file_offset != 0xFFFFFFFFull)
+                                            ? static_cast<int32_t>(msg.file_offset)
+                                            : -1;
                 DrmClientCtx* cctx = drm_file_of(msg, reply_code);
                 if (cctx) {
                     allow_client_shm(*cctx, msg.shm_id);
-                    handle_drm_req(ring, dev, *cctx, buf, msg.len);
+                    handle_drm_req(ring, dev, *cctx, buf, msg.len, pass_fd);
                     if (cctx->cs_busy) {
                         cctx->cs_req = msg.req_id, cctx->cs_len = msg.len;
                         continue;
                     }
                     reply_code = (cctx->last_resp.status == 0) ? static_cast<int32_t>(msg.len) : cctx->last_resp.status;
+                    if (cctx->reply_pass_fd >= 0) {
+                        const int32_t cfd = cctx->reply_pass_fd;
+                        cctx->reply_pass_fd = -1;
+                        abi::Sqe rs = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0,
+                                                    static_cast<uint32_t>(reply_code), 105);
+                        rs.aux[0] = abi::kReplyPassFd;
+                        rs.aux[1] = static_cast<uint64_t>(cfd);
+                        (void)usr::ring_call(ring, rs);
+                        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(cfd), 0, 0, 0, 109));
+                        continue;
+                    }
+                } else if (pass_fd >= 0) {
+                    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(pass_fd), 0, 0, 0, 109));
                 }
             } else if (ep == ep_data && buf && dev && dev->pixels) {
                 if (!can_access_scanout(msg.client_id, msg.client_uid)) {

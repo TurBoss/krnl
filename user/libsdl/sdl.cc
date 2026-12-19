@@ -5,6 +5,7 @@
 #include "SDL/SDL.h"
 #include "GL/gl.h"
 #include "abi/input.h"
+#include "abi/wm.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -318,7 +319,8 @@ void SDL_FreeSurface(SDL_Surface* surface) {
     free(surface);
 }
 
-SDL_Window* SDL_CreateWindow(const char* /*title*/, int /*x*/, int /*y*/, int w, int h, Uint32 flags) {
+SDL_Window* SDL_CreateWindow(const char* title, int /*x*/, int /*y*/, int w, int h, Uint32 flags) {
+    if (title && title[0]) glWindowTitle(title);
     Size screen = screen_size();
     if ((flags & SDL_WINDOW_FULLSCREEN) && w > 0 && h > 0 && (w != screen.w || h != screen.h)) {
         if (g_orig_screen.w == 0) g_orig_screen = screen;
@@ -464,6 +466,77 @@ int SDL_PollEvent(SDL_Event* event) {
         event->window.type = SDL_WINDOWEVENT;
         event->window.event = SDL_WINDOWEVENT_FOCUS_GAINED;
         return 1;
+    }
+    static abi::WmEvent wm_batch[8]{};
+    static size_t wm_head = 0, wm_count = 0;
+    if (wm_head >= wm_count) {
+        const int n = glPollWmEvent(wm_batch, sizeof(wm_batch));
+        wm_head = 0;
+        wm_count = (n >= static_cast<int>(sizeof(abi::WmEvent))) ? static_cast<size_t>(n) / sizeof(abi::WmEvent) : 0u;
+    }
+    while (wm_head < wm_count) {
+        const abi::WmEvent we = wm_batch[wm_head++];
+        const auto wt = static_cast<abi::WmEvType>(we.type);
+        if (wt == abi::WmEvType::kClose) {
+            event->type = SDL_QUIT;
+            return 1;
+        }
+        if (wt == abi::WmEvType::kFocus) {
+            event->type = SDL_WINDOWEVENT;
+            event->window.type = SDL_WINDOWEVENT;
+            event->window.event = we.a ? SDL_WINDOWEVENT_FOCUS_GAINED : SDL_WINDOWEVENT_FOCUS_LOST;
+            return 1;
+        }
+        if (wt == abi::WmEvType::kResize && we.a > 0 && we.b > 0) {
+            g_win.w = we.a;
+            g_win.h = we.b;
+            event->type = SDL_WINDOWEVENT;
+            event->window.type = SDL_WINDOWEVENT;
+            event->window.event = SDL_WINDOWEVENT_RESIZED;
+            event->window.data1 = we.a;
+            event->window.data2 = we.b;
+            return 1;
+        }
+        if (wt == abi::WmEvType::kKey) {
+            abi::InputEvent ie{};
+            ie.type = static_cast<uint16_t>(abi::InputEvType::kKey);
+            ie.code = static_cast<uint16_t>(we.a);
+            ie.value = we.b;
+            ie.ascii = static_cast<uint8_t>(we.c);
+            ie.mods = static_cast<uint8_t>(we.d);
+            event->type = ie.value ? SDL_KEYDOWN : SDL_KEYUP;
+            event->key.type = event->type;
+            event->key.state = ie.value ? 1 : 0;
+            event->key.keysym.sym = translate_krnl_key(ie);
+            event->key.keysym.scancode = translate_krnl_scancode(ie);
+            Uint16 mod = 0;
+            if (ie.mods & abi::kModShift) mod |= 0x0001u;
+            if (ie.mods & abi::kModCtrl)  mod |= 0x0040u;
+            if (ie.mods & abi::kModAlt)   mod |= 0x0100u;
+            event->key.keysym.mod = mod;
+            return 1;
+        }
+        if (wt == abi::WmEvType::kPointerBtn) {
+            event->type = we.b ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+            event->button.type = event->type;
+            event->button.button = static_cast<Uint8>(we.a == 1 ? SDL_BUTTON_RIGHT : we.a == 2 ? SDL_BUTTON_MIDDLE
+                                                                 : we.a == 0 ? SDL_BUTTON_LEFT : we.a + 1);
+            event->button.x = we.c;
+            event->button.y = we.d;
+            event->button.state = we.b ? 1 : 0;
+            g_mouse_pos[0] = we.c;
+            g_mouse_pos[1] = we.d;
+            return 1;
+        }
+        if (wt == abi::WmEvType::kPointerMove) {
+            event->type = SDL_MOUSEMOTION;
+            event->motion.type = SDL_MOUSEMOTION;
+            event->motion.xrel = we.a - g_mouse_pos[0];
+            event->motion.yrel = we.b - g_mouse_pos[1];
+            event->motion.x = g_mouse_pos[0] = we.a;
+            event->motion.y = g_mouse_pos[1] = we.b;
+            return 1;
+        }
     }
     static uint32_t hid_retry = 0;
     if ((g_kbd_fd < 0 || g_mouse_fd < 0) && (++hid_retry & 63u) == 1u) {

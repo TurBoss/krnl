@@ -78,16 +78,33 @@ inline abi::Sqe make_sqe(abi::OpCode op,
     return sqe;
 }
 
-inline int32_t ring_call(abi::IoRing& ring, const abi::Sqe& sqe) {
+inline int32_t ring_call_cqe(abi::IoRing& ring, const abi::Sqe& sqe, uint32_t* out_flags) {
     ring_push(ring, sqe);
-    // A synchronous service request, or a write held back by a full terminal queue, stays at the
-    // SQ head while the server runs. Re-enter to complete it without submitting a second request.
     do {
         abi::sys_ring_enter(&ring, 0);
         abi::Cqe cqe;
-        if (ring_pop_cqe(ring, cqe)) return cqe.result;
+        if (ring_pop_cqe(ring, cqe)) {
+            if (out_flags) *out_flags = cqe.flags;
+            return cqe.result;
+        }
     } while (ring.sq_head != ring.sq_tail);
     return abi::kErrInval;
+}
+
+inline int32_t ring_call(abi::IoRing& ring, const abi::Sqe& sqe) {
+    return ring_call_cqe(ring, sqe, nullptr);
+}
+
+inline int32_t cap_mint(abi::IoRing& ring, uint64_t tag, uint32_t rights = 0) {
+    abi::Sqe s = make_sqe(abi::OpCode::kCap, 0, 0, 0, abi::kCapMint, 210);
+    s.aux[0] = tag;
+    s.aux[1] = rights;
+    return ring_call(ring, s);
+}
+
+inline int32_t cap_inspect(abi::IoRing& ring, uint32_t fd, uint64_t* out_tag) {
+    abi::Sqe s = make_sqe(abi::OpCode::kCap, fd, reinterpret_cast<uintptr_t>(out_tag), 0, abi::kCapInspect, 211);
+    return ring_call(ring, s);
 }
 
 // A kIpcRecv that blocked returns kErrAgain whatever ended the wait; the second call tells. The result is the size of

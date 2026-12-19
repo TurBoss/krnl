@@ -227,6 +227,9 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_ath9k_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_orinoco_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_airport_macio(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_orinoco_pcmcia(abi::IoRing& ring, const abi::PciDevInfo& bridge);
 
 // Appends every NIC that no process serves yet, bound to process `pid`. USB adapters come last, or first if the kernel
 // command line has "net=usb" or "net=<USB driver>"; the USB service is waited for if there is no other NIC.

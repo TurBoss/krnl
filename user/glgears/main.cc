@@ -5,6 +5,7 @@
 #include "reference.h"
 #include "abi/drm.h"
 #include "abi/input.h"
+#include "abi/wm.h"
 #include "common/math.h"
 #include "GL/gl.h"
 #include "libc/fcntl.h"
@@ -233,12 +234,18 @@ int verify_frames(GLuint gears) {
     return 0;
 }
 
-int run(const Options& opts) {
-    const float aspect = opts.verify ? 1.0f : static_cast<float>(opts.width) / opts.height;
+void set_projection(uint32_t w, uint32_t h, bool verify) {
+    if (!w || !h) return;
+    const float aspect = verify ? 1.0f : static_cast<float>(w) / h;
     const float half = 2.65f / (aspect < 1 ? aspect : 1);
     glMatrixMode(GL_PROJECTION);
+    glLoadIdentity();
     glFrustum(-half * aspect, half * aspect, -half, half, 10, 50);
     glMatrixMode(GL_MODELVIEW);
+}
+
+int run(const Options& opts) {
+    set_projection(opts.width, opts.height, opts.verify);
     glClearColor(0.015f, 0.02f, 0.035f, 1);
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_CULL_FACE);
@@ -319,6 +326,24 @@ int run(const Options& opts) {
             last_count = glGetSubmissionCount();
             last_report = now;
         }
+        bool wm_quit = false;
+        abi::WmEvent wme{};
+        while (glPollWmEvent(&wme, sizeof(wme)) > 0) {
+            if (wme.type == static_cast<uint16_t>(abi::WmEvType::kClose)) {
+                wm_quit = true;
+            } else if (wme.type == static_cast<uint16_t>(abi::WmEvType::kResize)) {
+                if (wme.a > 0 && wme.b > 0) set_projection(static_cast<uint32_t>(wme.a), static_cast<uint32_t>(wme.b), false);
+            } else if (wme.type == static_cast<uint16_t>(abi::WmEvType::kKey) && wme.b == 1) {
+                if (wme.c == 'q' || wme.c == 'Q' || wme.c == 27 || wme.a == 1) wm_quit = true;
+                switch (wme.a) {
+                case 103: case 0x48: view.tilt += 5; break;
+                case 108: case 0x50: view.tilt -= 5; break;
+                case 105: case 0x4b: view.turn += 5; break;
+                case 106: case 0x4d: view.turn -= 5; break;
+                }
+            }
+        }
+        if (wm_quit) break;
         if (input >= 0 && now - last_input >= 30000u) {
             last_input = now;
             if (quit_requested(input, keyboard, view)) break;
@@ -341,6 +366,7 @@ extern "C" int main(int argc, char** argv) {
         return help ? 0 : 2;
     }
     // For captures and readback, keep the rendered surface current across swaps.
+    glWindowTitle("glgears");
     if (!glCreateWindowContext(!opts.verify && opts.frames != 1, opts.width, opts.height)) {
         printf("[glgears] cannot create GL context, check gpu-srv\n");
         return 1;

@@ -23,7 +23,7 @@ class Drm2d {
 public:
     static constexpr uint32_t kMaxWords = (abi::kDrmShmMaxBytes - sizeof(abi::DrmReq)) / 4;
 
-    uint32_t width = 0, height = 0, caps = 0;
+    uint32_t width = 0, height = 0, pitch = 0, caps = 0;
     char driver[17]{};
 
     explicit Drm2d(abi::IoRing& ring) : ring_(ring) {}
@@ -42,7 +42,7 @@ public:
         q.op = static_cast<uint32_t>(abi::DrmOp::kGetResources);
         abi::DrmResp r{};
         if (fd_ < 0 || call(q, r) != 0) return false;
-        width = r.width, height = r.height, caps = r.caps;
+        width = r.width, height = r.height, pitch = r.pitch, caps = r.caps;
         for (uint32_t i = 0; i < 16; ++i) driver[i] = r.driver[i];
         return true;
     }
@@ -66,6 +66,50 @@ public:
         q.op = static_cast<uint32_t>(abi::DrmOp::kGemClose), q.handle = handle;
         abi::DrmResp r{};
         (void)call(q, r);
+    }
+    int32_t export_bo(uint32_t handle) {
+        if (!handle || fd_ < 0 || !buf_) return abi::kErrInval;
+        abi::DrmReq q{};
+        q.op = static_cast<uint32_t>(abi::DrmOp::kGemExport), q.handle = handle;
+        __builtin_memcpy(buf_, &q, sizeof(q));
+        abi::Sqe w = make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd_), 0, sizeof(q), 0, 3);
+        w.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+        w.aux[0] = static_cast<uint64_t>(shm_);
+        uint32_t cflags = 0;
+        int32_t wr = abi::kErrAgain;
+        while (wr == abi::kErrAgain) wr = ring_call_cqe(ring_, w, &cflags);
+        if (wr < 0) return wr;
+        return cflags > 0 ? static_cast<int32_t>(cflags - 1u) : abi::kErrNoMem;
+    }
+    uint32_t import_bo(int32_t cap_fd, abi::DrmResp* out_resp = nullptr) {
+        if (cap_fd < 0 || fd_ < 0 || !buf_) return 0;
+        abi::DrmReq q{};
+        q.op = static_cast<uint32_t>(abi::DrmOp::kGemImport);
+        __builtin_memcpy(buf_, &q, sizeof(q));
+        abi::Sqe w = make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd_), 0, sizeof(q), 0, 3);
+        w.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply | abi::kSqeFlagPassFd;
+        w.aux[0] = static_cast<uint64_t>(shm_);
+        w.aux[2] = static_cast<uint64_t>(cap_fd);
+        int32_t wr = abi::kErrAgain;
+        while (wr == abi::kErrAgain) wr = ring_call(ring_, w);
+        if (wr < 0) return 0;
+        abi::Sqe r = make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd_), 0, sizeof(abi::DrmResp), 0, 4);
+        r.flags = abi::kSqeFlagShm;
+        r.aux[0] = static_cast<uint64_t>(shm_);
+        int32_t rr = abi::kErrAgain;
+        while (rr == abi::kErrAgain) rr = ring_call(ring_, r);
+        if (rr < static_cast<int32_t>(sizeof(abi::DrmResp))) return 0;
+        abi::DrmResp resp{};
+        __builtin_memcpy(&resp, buf_, sizeof(resp));
+        if (out_resp) *out_resp = resp;
+        return resp.status == 0 ? resp.handle : 0;
+    }
+    int32_t page_flip(uint32_t handle, bool vsync = true) {
+        abi::DrmReq q{};
+        q.op = static_cast<uint32_t>(abi::DrmOp::kPageFlip), q.handle = handle;
+        q.flags = vsync ? abi::kPageFlipFlagVsync : 0u;
+        abi::DrmResp r{};
+        return call(q, r);
     }
 
     void begin(abi::GpuCmdOp op) { op_ = op, start_ = pos_, put(0); }
