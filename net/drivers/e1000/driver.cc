@@ -25,6 +25,7 @@ constexpr uintptr_t kIntrMask = 0x00D0, kIntrClear = 0x00D8, kExtCnfCtrl = 0x0F0
 constexpr uintptr_t kRxCtrl = 0x0100, kTxCtrl = 0x0400, kRxFilterCtrl = 0x5008;
 constexpr uintptr_t kFextNvm4 = 0x0024;
 constexpr uintptr_t kRal = 0x5400, kRah = 0x5404;
+constexpr uint32_t kRxAllUnicast = 1u << 3, kRxAllMulticast = 1u << 4;
 constexpr uint32_t kMasterDisable = 1u << 2, kLinkReset = 1u << 3, kSetLinkUp = 1u << 6;
 constexpr uint32_t kForceSpeedDuplex = (1u << 11) | (1u << 12), kMacReset = 1u << 26;
 constexpr uint32_t kLinkUp = 1u << 1, kMasterPending = 1u << 19;
@@ -291,6 +292,13 @@ void e1000_ack_irq(NicDev* self) {
     (void)e_r32(d->mmio, 0x00C0); // ICR read-to-clear
 }
 
+int32_t e1000_set_promisc(NicDev* self, abi::IoRing&, bool on) {
+    const auto mmio = reinterpret_cast<E1000Dev*>(self)->mmio;
+    const uint32_t ctrl = e_r32(mmio, kRxCtrl);
+    e_w32(mmio, kRxCtrl, on ? ctrl | kRxAllUnicast : ctrl & ~kRxAllUnicast);
+    return ((e_r32(mmio, kRxCtrl) & kRxAllUnicast) != 0) == on ? abi::kErrOk : abi::kErrIo;
+}
+
 bool e1000_link_up(NicDev* self) {
     auto* d = reinterpret_cast<E1000Dev*>(self);
     const bool up = (e_r32(d->mmio, kStatus) & kLinkUp) != 0u;
@@ -379,7 +387,12 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     e_w32(d.mmio, 0x2804, static_cast<uint32_t>(d.rxq_pa >> 32));
     e_w32(d.mmio, 0x2808, d.rx_ring_size * sizeof(E1000RxDesc));
     e_w32(d.mmio, 0x2810, 0);
-    e_w32(d.mmio, 0x0100, (1u << 1) | (1u << 3) | (1u << 4) | (1u << 15) | (1u << 26));
+    // Program the exact address even when the MAC came from the EEPROM fallback.
+    if (!pch) {
+        e_w32(d.mmio, kRal, abi::rd_le32(d.base.mac));
+        e_w32(d.mmio, kRah, abi::rd_le16(d.base.mac + 4) | kAddressValid);
+    }
+    e_w32(d.mmio, kRxCtrl, (1u << 1) | kRxAllMulticast | (1u << 15) | (1u << 26));
     e_w32(d.mmio, 0x2818, d.rx_ring_size - 1u);
 
     auto* txd = reinterpret_cast<volatile E1000TxDesc*>(d.txq_va);
@@ -415,6 +428,7 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_repost = e1000_rx_repost;
     d.base.ack_irq = e1000_ack_irq;
     d.base.link_up = e1000_link_up;
+    d.base.set_promisc = e1000_set_promisc;
     if (pch) d.base.stop = e1000_pch_stop;
     const bool irq_claimed = nic_claim_irq(&d.base, ring, pinfo.irq);
     if (irq_claimed || !pch) e_w32(d.mmio, kIntrMask, (1u << 7) | (1u << 6) | (1u << 2));

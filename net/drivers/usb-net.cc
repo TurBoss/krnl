@@ -8,6 +8,7 @@ namespace net {
 namespace {
 
 constexpr uint8_t  kReqSetPacketFilter = 0x43u;
+constexpr uint16_t kFilterPromisc = 1u << 0;
 constexpr uint16_t kFilterAllMulticast = 1u << 1, kFilterDirected = 1u << 2, kFilterBroadcast = 1u << 3;
 constexpr uint8_t  kNotifyConnection = 0x00u;
 
@@ -16,6 +17,20 @@ constexpr uint32_t kTxWaitMs = 100; // for room in the queue
 constexpr uint32_t kTxDirect = 2; // with fewer transfers under way a frame is sent at once instead of collected
 
 inline UsbNet* self(NicDev* n) { return reinterpret_cast<UsbNet*>(n); }
+
+bool cdc_filter(UsbNet* d, bool on) {
+    const uint16_t filter = kFilterDirected | kFilterBroadcast | kFilterAllMulticast | (on ? kFilterPromisc : 0u);
+    return usb_net_request(d, 0x21u, kReqSetPacketFilter, filter, d->fn.ctrl_iface) >= 0;
+}
+
+int32_t cdc_promisc(NicDev* n, abi::IoRing&, bool on) {
+    UsbNet* d = self(n);
+    if (d->gone) return abi::kErrReset;
+    if (cdc_filter(d, on)) return abi::kErrOk;
+    // Some functions accept the normal filter but stall unsupported modes.
+    if (on && cdc_filter(d, false)) return abi::kErrNotImpl;
+    return abi::kErrIo;
+}
 
 void rx_fill(UsbNet* d) {
     for (uint32_t i = 0; i < d->rx.bufs; ++i) {
@@ -263,8 +278,8 @@ bool usb_net_cdc_mac(UsbNet* d) {
     return (mac[0] & 1u) == 0u;
 }
 
-bool usb_net_cdc_filter(UsbNet* d) {
-    return usb_net_request(d, 0x21u, kReqSetPacketFilter, kFilterDirected | kFilterBroadcast | kFilterAllMulticast, d->fn.ctrl_iface) >= 0;
+void usb_net_cdc_start_filter(UsbNet* d) {
+    if (cdc_filter(d, false)) d->base.set_promisc = cdc_promisc;
 }
 
 bool usb_net_cdc_notify(UsbNet* d, const uint8_t* msg, uint32_t len) {

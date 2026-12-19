@@ -77,7 +77,7 @@ struct UsbNet {
 int32_t usb_net_request(UsbNet* d, uint8_t type, uint8_t req, uint16_t value, uint8_t iface, void* data = nullptr, uint16_t len = 0);
 // Parts shared by the CDC models: MAC address string, packet filter, connection notification.
 bool usb_net_cdc_mac(UsbNet* d);
-bool usb_net_cdc_filter(UsbNet* d);
+void usb_net_cdc_start_filter(UsbNet* d);
 bool usb_net_cdc_notify(UsbNet* d, const uint8_t* msg, uint32_t len);
 void usb_net_poll_notify(UsbNet* d);
 // Copies a frame and fills it up to the Ethernet minimum; returns its length.
