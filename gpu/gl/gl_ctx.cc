@@ -1541,12 +1541,9 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     // scanout buffers can still flip, and glFlush still presents GL_FRONT.
     // The low-memory retry above drops the scanout hint.
     if (g.double_buf && framebuffer && (gc.x & abi::kTexUseScanout) && (g.caps & abi::kDrmCapBufferedFlip)) {
+        g.deferred_mailbox = (g.caps & abi::kDrmCapMailbox) != 0;
         abi::DrmResp spare{};
-        if (drm_call(gc, &spare)) g.spare_bo = spare.handle;
-        if (g.spare_bo && (g.caps & abi::kDrmCapMailbox)) {
-            abi::DrmResp extra{};
-            if (drm_call(gc, &extra)) g.mailbox_bo = extra.handle;
-        }
+        if (!g.deferred_mailbox && drm_call(gc, &spare)) g.spare_bo = spare.handle;
     }
     g.cur_buf = g.double_buf ? 1u : 0u;
     g.ready = true;
@@ -1665,6 +1662,18 @@ void glSwapBuffers(bool vsync) {
         if (g.double_buf) g.cur_buf ^= 1u;
         wm_pump_events(g);
         return;
+    }
+    if (!vsync && g.deferred_mailbox) {
+        // Require real scanout storage. A private fallback cannot be flipped.
+        g.deferred_mailbox = false;
+        abi::DrmReq gc{};
+        gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+        gc.width = g.width; gc.height = g.height; gc.bpp = 32;
+        gc.flags = abi::kGemFlagVram | abi::kGemFlagScanout;
+        gc.x = abi::kTexUseTarget | abi::kTexUseScanout;
+        abi::DrmResp spare{}, extra{};
+        if (drm_call(gc, &spare) && (g.spare_bo = spare.handle) && drm_call(gc, &extra))
+            g.mailbox_bo = extra.handle;
     }
     cs_reserve(28u);
     cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kPresent, 7u));

@@ -1115,13 +1115,13 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
             if (r.size && (!last || r.base + r.size > last->base + last->size)) last = &r;
         // The Mali PP writes complete 16-row tiles, even at the bottom.
         const uint64_t padded = uint64_t{g_screen.stride} * 4 * ((g_screen.height + 15) & ~15u);
-        const uint64_t bytes = 4 * ((padded + 4095u) & ~4095ULL);
+        const uint64_t bytes = 2 * ((padded + 4095u) & ~4095ULL);
         if (last && last->size >= bytes) {
             const uint64_t start = (last->base + last->size - bytes) & ~(kBlock2M - 1);
             if (start >= last->base && start >= 0x48000000 && start >= g_dma_end && g_platform.hdmi_mixer(fdt)) {
                 g_mem.clip(start);
                 spares = start;
-                span = bytes / 4;
+                span = bytes / 2;
             }
         }
     }

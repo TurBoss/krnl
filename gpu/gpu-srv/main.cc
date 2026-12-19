@@ -473,7 +473,7 @@ struct BufferedFlip {
 uint64_t g_dropped = 0;
 
 bool mailbox_supported(const fb::FbDev* dev) {
-    return dev->hw_queue_scanout && dev->scanout_count >= 4;
+    return dev->hw_queue_scanout && (dev->scanout_count >= 4 || dev->hw_scanout_frame);
 }
 
 bool flip_pending(fb::FbDev* dev) {
@@ -1797,6 +1797,11 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
 
 static void gpu_release(fb::FbDev* dev, uint64_t off, uint64_t bytes, bool sys, uint32_t shared) {
     if (shared) return g_shared.release(*g_ring, dev, shared);
+    if (!sys && dev->hw_scanout_frame && off >= dev->fb_bytes + dev->scanout_count * dev->scanout_span) {
+        const auto slot = (off - dev->fb_bytes) / dev->scanout_span - dev->scanout_count;
+        if (slot < 2) dev->hw_scanout_frame(dev, slot, false);
+        return;
+    }
     if (!sys) return g_vram_heap.release(off, bytes);
     if (dev->hw_sys_give) dev->hw_sys_give(dev, off);
 }
@@ -1857,7 +1862,9 @@ static void vram_mode_commit(fb::FbDev* dev) {
 // Also the driver's own allocations: no reaping here, hw_vram_free must not run inside the driver
 static bool vram_take(fb::FbDev* dev, uint64_t bytes, uint64_t align, uint64_t& off) {
     if (!dev->pixels) return false;
-    const uint64_t base = (dev->fb_bytes + 4095u) & ~uint64_t{4095}, total = vram_total(dev);
+    const uint64_t base = (dev->fb_bytes + 4095u) & ~uint64_t{4095};
+    // The heap must never hand an unmapped optional slot to a general BO.
+    const uint64_t total = dev->hw_scanout_frame ? base + dev->scanout_count * dev->scanout_span : vram_total(dev);
     if (!g_vram_heap_end) {
         g_vram_heap_base = base;
         g_vram_heap_end = base;
@@ -2115,6 +2122,16 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
                            (bo.use & abi::kTexUseScanout) && pitch == dev->pitch && w == dev->width && h == dev->height &&
                            aligned <= dev->scanout_span && can_access_scanout(cctx.client_pid, cctx.client_uid);
         const uint64_t allocation = spare ? dev->scanout_span : aligned;
+        auto take_extra = [&] {
+            if (!spare || !dev->hw_scanout_frame) return false;
+            for (unsigned i = 0; i < 2; ++i) {
+                if (dev->scanout_extra[i]) continue;
+                if (!dev->hw_scanout_frame(dev, i, true)) return false;
+                off = dev->fb_bytes + (dev->scanout_count + i) * dev->scanout_span;
+                return true;
+            }
+            return false;
+        };
         for (const GemBo& o : g_gem_bos) front_taken |= o.used && o.in_vram && !o.alloc_sz;
         if (!dev->scanout_dma && (req.flags & abi::kGemFlagScanout) && !front_taken && bytes <= dev->fb_bytes && dev->pixels &&
             can_access_scanout(cctx.client_pid, cctx.client_uid)) {
@@ -2126,7 +2143,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             place_color();
             gpusrv::vram_zero(dev, off, bo.alloc_sz);
         } else if (want_vram && (!dev->scanout_dma || spare) &&
-                   gpusrv::vram_alloc(dev, allocation, off, flippable ? dev->scanout_align : 4096u)) {
+                   (gpusrv::vram_alloc(dev, allocation, off, flippable ? dev->scanout_align : 4096u) || take_extra())) {
             bo.in_vram = true, bo.alloc = off, bo.alloc_sz = allocation, bo.vram_off = off;
             if (is_2d) bo.flags |= abi::kGemFlagVram;
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
@@ -2969,6 +2986,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (dev->hw_flip_fenced || dev->hw_queue_scanout) {
                         app_s(" buffered="), app_u(g_buffered), app_s(" flip_waits="), app_u(g_flip_waits);
                         if (mailbox_supported(dev)) app_s(" dropped="), app_u(g_dropped);
+                        if (dev->hw_scanout_frame)
+                            app_s(" scanout_extra="), app_u(bool(dev->scanout_extra[0]) + bool(dev->scanout_extra[1]));
                         app_s(" cs_reads="), app_u(g_cs_reads);
                         app_s(" overlap="), app_u(g_overlap), app_s(" two_frames="), app_u(g_two_frames);
                     }

@@ -125,6 +125,14 @@ struct FbDev {
     uint64_t fb_dma = 0;   // platform GPU address of the boot scanout, if available
     uint64_t scanout_dma = 0; // nonzero reserves offscreen VRAM for full frames, beginning at offset fb_bytes
     uint32_t scanout_count = 0;
+    uint64_t scanout_extra[2]{}; // independently backed slots after the fixed frames
+    bool (*hw_scanout_frame)(FbDev*, unsigned slot, bool acquire) = nullptr;
+    uint64_t scanout_address(uint64_t offset) const {
+        if (!scanout_span || offset % scanout_span) return 0;
+        const uint64_t slot = offset / scanout_span;
+        if (slot < scanout_count) return scanout_dma + offset;
+        return slot - scanout_count < 2 ? scanout_extra[slot - scanout_count] : 0;
+    }
     size_t scanout_span = 0; // bytes between those frames, including padding for tiled renderers
     size_t vram_bytes = 0; // total mapped VRAM aperture (for multi-BO / double-buffering / 3D)
 

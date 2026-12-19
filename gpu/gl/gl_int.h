@@ -781,6 +781,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  win_w, win_h;         // window (default framebuffer), at the bottom left of the BOs
     uint32_t  bo[2];
     uint32_t  z_bo, cur_buf;
+    bool      deferred_mailbox;      // request extra frames on the first unsynchronized swap
     uint32_t  mailbox_bo;           // second spare for a display latch plus one waiting frame
     uint32_t  spare_bo;             // previous front, reserved while a buffered swap completes
     bool      double_buf;

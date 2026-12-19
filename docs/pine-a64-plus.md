@@ -106,7 +106,7 @@ starts the GPU clock at the device tree's 432 MHz operating point and releases
 the GPU bus reset. The Mali-400 driver uses the boot framebuffer for HDMI.
 
 For fullscreen page flips, also set `pine_de2` to `1` or add `pine.de2=1`.
-The kernel reserves four frames outside the allocator. At 1920×1080 each
+The kernel reserves two frames outside the allocator. At 1920×1080 each
 has 1088 rows so the last tile write stays inside the allocation. The
 driver checks the inherited mixer, address, format, pitch and register
 latch before enabling flips. Look for `scanout_dma=1` and the DE2 message
@@ -146,7 +146,17 @@ store has the screen’s pitch and height. Mali copies the retained tiles
 into the window rectangle. The fullscreen run adds 600 `direct_frames`
 and no copies.
 
-Fullscreen swaps without vsync use mailbox presentation. DE2 can be
+On the first fullscreen swap without vsync, libGL requests two more
+frames from the shared DMA pool. At 1080p the two frames use 16,320 KiB.
+They stay with the context across swap interval changes and return to
+the pool when their last references close and the display is done with
+them. A vsync-only context never requests them. Check `scanout_extra`
+in `/dev/fb0/ctl` for the current number of extra frames. If contiguous
+DMA memory is tight, one extra frame allows fenced flips and none leaves
+synchronous double buffering.
+
+With both extra frames, fullscreen swaps without vsync use mailbox
+presentation. DE2 can be
 displaying one frame and latching a second while a completed third frame
 waits in software and Mali draws a fourth. A newer completed frame can
 replace only the one waiting in software. The mixer must acknowledge its

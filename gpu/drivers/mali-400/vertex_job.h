@@ -212,11 +212,12 @@ struct DirectFrame {
             area.x || area.y || area.w != fb.width || area.h != fb.height ||
             uint64_t{c.pitch} * ((area.h + 15) & ~15u) > span) return false;
         const auto offset = c.mem.vram - reinterpret_cast<uintptr_t>(fb.pixels) - fb.fb_bytes;
-        if (offset >= span * fb.scanout_count || offset % span) return false;
+        const uint64_t dma = fb.scanout_address(offset);
+        if (!dma || dma % kPageBytes || dma > (uint64_t{1} << 32) - span) return false;
 
         // The previous synchronous PP job has drained and detached its
         // directory. Rebind the aperture before the next MMU invalidation.
-        const auto base = uint32_t(fb.scanout_dma + offset);
+        const auto base = uint32_t(dma);
         if (vertex.scanout_dma != base || vertex.scanout_span != span) {
             auto& table = vertex.mem->scanout;
             for (unsigned off = 0; off < sizeof(table) / 4 * kPageBytes; off += kPageBytes)

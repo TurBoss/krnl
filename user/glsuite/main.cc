@@ -186,10 +186,17 @@ bool check_present() {
         printf("[glsuite] %s: expected %u, got %u %u %u\n", step, value, pixel[0], pixel[1], pixel[2]);
         return false;
     };
+    // Begin with only the two synchronous buffers. The first mailbox
+    // swap may acquire new storage while this frame is still on screen.
+    glClearColor(0, 0, 0, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glSwapBuffers(true);
+    bool ok = visible("initial vsync", 0);
     glClearColor(1, 1, 1, 1);
     glClear(GL_COLOR_BUFFER_BIT);
+    ok = visible("before first async swap", 0) && ok;
     glSwapBuffers(false);
-    bool ok = visible("first swap", 255);
+    ok = visible("first async swap", 255) && ok;
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     ok = visible("back clear", 255) && ok;
