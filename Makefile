@@ -372,10 +372,12 @@ RIVR_TOOLS := \
 	umount uname unexpand uniq unzip uptime vi watch wc xargs xxd yes zip
 KRNL_RIVR_TOOLS := cryptotest httpget nslookup ping tftp vmmtest httpsget aplay
 RIVR_TEST_DISK := build/$(ARCH)/test-rivr.img
+EXT2_CXX_TOOLS := df top dmesg env fetch httpd ifconfig tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2
+
 ifeq ($(DISK_IMG),$(RIVR_TEST_DISK))
 KRNL_RIVR_TOOLS += udptest
+EXT2_CXX_TOOLS += capturetest
 endif
-EXT2_CXX_TOOLS := df top dmesg env fetch httpd ifconfig lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2
 
 ifneq ($(filter x86 x86_64,$(ARCH)),)
 EXT2_CXX_TOOLS += acpi cpupower powerstat
@@ -549,6 +551,19 @@ endif
 
 endif
 
+# Keep upstream tcpdump optional. Only this disk adds the external ports.
+TCPDUMP_DISK := build/$(ARCH)/tcpdump.img
+TCPDUMP_PORT := ports/build/$(ARCH)/tcpdump/tcpdump
+.PHONY: tcpdump-image
+tcpdump-image:
+	$(MAKE) -C ports ARCH=$(ARCH) tcpdump
+	$(MAKE) --no-print-directory ARCH=$(ARCH) DISK_IMG=$(TCPDUMP_DISK) $(TARGET) $(TCPDUMP_DISK) \
+		$(if $(filter x86_64,$(ARCH)),$(BUILD_DIR)/krnl.bzImage)
+
+ifeq ($(DISK_IMG),$(TCPDUMP_DISK))
+$(DISK_IMG): $(TCPDUMP_PORT)
+endif
+
 IMAGE_DIR := build/$(ARCH)/image
 EXT2_SIZE_MIB := 20
 ifneq ($(ARCH),sparc64)
@@ -571,6 +586,10 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHA
 		cp $(USER_DIR)/ext2_$$tool.elf $(IMAGE_DIR)/ext2root/bin/$$tool; \
 		chmod 755 $(IMAGE_DIR)/ext2root/bin/$$tool; \
 	done
+ifeq ($(DISK_IMG),$(TCPDUMP_DISK))
+	@mv $(IMAGE_DIR)/ext2root/bin/tcpdump $(IMAGE_DIR)/ext2root/bin/tcpdump-lite
+	@cp $(TCPDUMP_PORT) $(IMAGE_DIR)/ext2root/bin/tcpdump
+endif
 	@cp $(USER_DIR)/hello_rivr.elf $(IMAGE_DIR)/ext2root/bin/hello_rivr
 	@set -e; for b in $(BENCH_NAMES); do \
 		cp $(USER_DIR)/$$b.elf $(IMAGE_DIR)/ext2root/bin/$$b; \
@@ -1418,6 +1437,8 @@ $(USER_DIR)/ext2_cpupower.elf: user/ext2bin/cpupower.cc $(ACPI_HDRS) $(USER_DIR)
 
 $(USER_DIR)/ext2_mkfs.ext2.elf: user/ext2bin/mkfs_ext2.h include/fs/ext2.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 
+$(USER_DIR)/ext2_tcpdump.elf: user/common/ring_client.h $(ABI_HDRS)
+$(USER_DIR)/ext2_capturetest.elf: user/common/ring_client.h $(ABI_HDRS)
 $(USER_DIR)/ext2_df.elf: user/common/fs_space.h $(ABI_HDRS)
 
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
