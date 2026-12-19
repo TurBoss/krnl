@@ -826,6 +826,30 @@ uint32_t now_ms(abi::IoRing& ring) {
     return 0u;
 }
 
+enum BtVfsNode : uint32_t {
+    kNodeNone    = 0,
+    kNodeRootDir = 1, // /bt
+    kNodeHciDir  = 2, // /bt/hci0
+    kNodeCtl     = 3, // /bt/hci0/ctl
+    kNodeScan    = 4, // /bt/hci0/scan
+    kNodeStatus  = 5, // /bt/hci0/status
+    kNodeDevices = 6, // /bt/hci0/devices
+    kNodeAudio   = 7, // /bt/hci0/audio
+};
+
+BtVfsNode lookup_bt_node(const char* p, size_t n) {
+    while (n > 0u && *p == '/') { ++p; --n; }
+    while (n > 0u && p[n - 1u] == '/') { --n; }
+    if (n == 0u || eq_str(p, n, ".")) return kNodeRootDir;
+    if (eq_str(p, n, "hci0")) return kNodeHciDir;
+    if (eq_str(p, n, "hci0/ctl")) return kNodeCtl;
+    if (eq_str(p, n, "hci0/scan")) return kNodeScan;
+    if (eq_str(p, n, "hci0/status")) return kNodeStatus;
+    if (eq_str(p, n, "hci0/devices")) return kNodeDevices;
+    if (eq_str(p, n, "hci0/audio")) return kNodeAudio;
+    return kNodeNone;
+}
+
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
@@ -839,23 +863,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     g_bt.init_stack(&ring);
     (void)g_bt.transport.attach_usb_service(ring, 0);
 
-    // Strictly per-adapter VFS: /bt/hci0/{ctl,scan,status,devices,audio}
-    static constexpr char kCtlPath[]     = "/bt/hci0/ctl";
-    static constexpr char kScanPath[]    = "/bt/hci0/scan";
-    static constexpr char kStatusPath[]  = "/bt/hci0/status";
-    static constexpr char kDevicesPath[] = "/bt/hci0/devices";
-    static constexpr char kAudioPath[]   = "/bt/hci0/audio";
-
-    const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 200));
-    const int32_t ep_scan = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kScanPath), sizeof(kScanPath) - 1, 0, 201));
-    const int32_t ep_status = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kStatusPath), sizeof(kStatusPath) - 1, 0, 202));
-    const int32_t ep_devices = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDevicesPath), sizeof(kDevicesPath) - 1, 0, 203));
-    const int32_t ep_audio = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kAudioPath), sizeof(kAudioPath) - 1, 0, 204));
+    // Prefix VFS tree: /bt -> hci0/{ctl,scan,status,devices,audio}
+    static constexpr char kRootPath[] = "/bt";
+    (void)usr::ring_call(ring, usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kRootPath), sizeof(kRootPath) - 1,
+        abi::kServePrefix, 200));
 
     bool was_up = false;
     uint32_t last_probe_gen = 0;
@@ -914,8 +926,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const int32_t r = usr::ipc_recv(ring, recv);
         if (r <= 0) continue;
 
-        const int32_t ep = static_cast<int32_t>(msg.reserved);
-        int32_t reply_code = 0;
+        const auto op = static_cast<abi::OpCode>(msg.op);
+        int32_t reply_code = abi::kErrNotImpl;
+
+        if (op == abi::OpCode::kOpen || op == abi::OpCode::kStat) {
+            const usr::IpcPathView path(ring, msg);
+            const BtVfsNode node = path.ok() ? lookup_bt_node(path.data(), path.len()) : kNodeNone;
+            if (node == kNodeNone) {
+                reply_code = abi::kErrNoEnt;
+            } else if (op == abi::OpCode::kStat) {
+                const bool is_dir = (node == kNodeRootDir || node == kNodeHciDir);
+                reply_code = static_cast<int32_t>((is_dir ? 2u : 4u) << 28);
+            } else {
+                reply_code = static_cast<int32_t>(node);
+            }
+            usr::ring_call(ring, usr::make_sqe(
+                abi::OpCode::kIpcReply, msg.req_id, 0, 0,
+                static_cast<uint32_t>(reply_code), 211));
+            continue;
+        }
+        if (op == abi::OpCode::kClose) {
+            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, 0, 211));
+            continue;
+        }
 
         char* shm = nullptr;
         char* buf = nullptr;
@@ -933,39 +966,48 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             buf = msg.data;
         }
 
-        if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+        const auto node = static_cast<BtVfsNode>(msg.fid);
+        if (op == abi::OpCode::kRead) {
             if (msg.shm_id == 0 || !shm || !buf) {
                 reply_code = abi::kErrInval;
-            } else if (ep == ep_status) {
+            } else if (node == kNodeRootDir) {
+                static constexpr char kRootList[] = "hci0/\n";
+                reply_code = static_cast<int32_t>(
+                    usr::read_slice(kRootList, sizeof(kRootList) - 1, msg.file_offset, buf, msg.len));
+            } else if (node == kNodeHciDir) {
+                static constexpr char kHciList[] = "audio\nctl\ndevices\nscan\nstatus\n";
+                reply_code = static_cast<int32_t>(
+                    usr::read_slice(kHciList, sizeof(kHciList) - 1, msg.file_offset, buf, msg.len));
+            } else if (node == kNodeStatus) {
                 const size_t n = g_bt.format_status(g_bt.text_buf, sizeof(g_bt.text_buf));
                 reply_code = static_cast<int32_t>(usr::read_slice(g_bt.text_buf, n, msg.file_offset, buf, msg.len));
-            } else if (ep == ep_scan) {
+            } else if (node == kNodeScan) {
                 const size_t n = g_bt.format_scan(g_bt.text_buf, sizeof(g_bt.text_buf));
                 reply_code = static_cast<int32_t>(usr::read_slice(g_bt.text_buf, n, msg.file_offset, buf, msg.len));
-            } else if (ep == ep_devices) {
+            } else if (node == kNodeDevices) {
                 const size_t n = g_bt.format_devices(g_bt.text_buf, sizeof(g_bt.text_buf));
                 reply_code = static_cast<int32_t>(usr::read_slice(g_bt.text_buf, n, msg.file_offset, buf, msg.len));
-            } else if (ep == ep_ctl) {
+            } else if (node == kNodeCtl) {
                 static constexpr char kUsage[] =
                     "cmds: scan [classic|ble|stop], connect [le] <addr>, disconnect <addr>, "
                     "pair <addr>, pin <pin>, unpair <addr>, hid <addr>, "
-                    "a2dp <addr>|start|suspend|stop\n";
+                    "a2dp <addr> [auto|aptxhd|aptx|sbc]|start|suspend|stop\n";
                 reply_code = static_cast<int32_t>(
                     usr::read_slice(kUsage, sizeof(kUsage) - 1, msg.file_offset, buf, msg.len));
             } else {
                 reply_code = abi::kErrInval;
             }
-        } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+        } else if (op == abi::OpCode::kWrite) {
             if (!buf) {
                 reply_code = abi::kErrInval;
-            } else if (ep == ep_ctl) {
+            } else if (node == kNodeCtl) {
                 reply_code = g_bt.handle_ctl_cmd(buf, msg.len)
                                  ? static_cast<int32_t>(msg.len)
                                  : abi::kErrInval;
-            } else if (ep == ep_audio) {
+            } else if (node == kNodeAudio) {
                 reply_code = g_bt.handle_audio_write(reinterpret_cast<const uint8_t*>(buf), msg.len);
             } else {
-                reply_code = abi::kErrInval;
+                reply_code = abi::kErrPerm;
             }
         }
 
