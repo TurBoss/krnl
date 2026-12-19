@@ -313,6 +313,7 @@ USER_ELFS := \
 	$(USER_DIR)/devmgr.elf \
 	$(USER_DIR)/hid-srv.elf \
 	$(USER_DIR)/snd-srv.elf \
+	$(USER_DIR)/bt-srv.elf \
 	$(USER_DIR)/i2c-srv.elf \
 	$(USER_DIR)/gpu-srv.elf \
 	$(USER_DIR)/term.elf \
@@ -1551,6 +1552,57 @@ $(USER_DIR)/snd-srv.elf: snd/snd-srv/main.cc snd/snd-srv/convert.h user/common/v
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c snd/snd-srv/main.cc -o $(USER_DIR)/snd-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/snd-srv.o $(SND_DRV_OBJS) $(USER_LIB)
+
+BT_HDRS := \
+	bt/core/bt_types.h \
+	bt/core/hci.h \
+	bt/core/l2cap.h \
+	bt/core/smp.h \
+	bt/core/sdp.h \
+	bt/core/gatt.h \
+	bt/profiles/hid.h \
+	bt/profiles/sbc.h \
+	bt/profiles/a2dp.h \
+	bt/drivers/usb_hci.h \
+	net/wifi/crypto.h
+
+BT_CORE_OBJS := \
+	$(USER_DIR)/bt_hci.o \
+	$(USER_DIR)/bt_l2cap.o \
+	$(USER_DIR)/bt_smp.o \
+	$(USER_DIR)/bt_sdp.o \
+	$(USER_DIR)/bt_gatt.o
+
+BT_PROFILE_OBJS := \
+	$(USER_DIR)/bt_hid.o \
+	$(USER_DIR)/bt_sbc.o \
+	$(USER_DIR)/bt_a2dp.o
+
+BT_DRV_OBJS := \
+	$(USER_DIR)/bt_usb_hci.o \
+	$(USB_CLIENT_OBJS) \
+	$(USER_DIR)/net_wifi_crypto.o
+
+$(filter-out $(USER_DIR)/bt_smp.o,$(BT_CORE_OBJS)): $(USER_DIR)/bt_%.o: bt/core/%.cc $(BT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -I. -Inet -c $< -o $@
+
+$(USER_DIR)/bt_smp.o: bt/core/smp.cc $(BT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Wno-unused-function -I. -Inet -c $< -o $@
+
+$(BT_PROFILE_OBJS): $(USER_DIR)/bt_%.o: bt/profiles/%.cc $(BT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
+
+$(USER_DIR)/bt_usb_hci.o: bt/drivers/usb_hci.cc $(BT_HDRS) $(USB_HDRS) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -I. -Iusb -c $< -o $@
+
+$(USER_DIR)/bt-srv.elf: bt/bt-srv/main.cc $(BT_HDRS) $(BT_CORE_OBJS) $(BT_PROFILE_OBJS) $(BT_DRV_OBJS) $(USB_HDRS) $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -I. -Iusb -c bt/bt-srv/main.cc -o $(USER_DIR)/bt-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bt-srv.o $(BT_CORE_OBJS) $(BT_PROFILE_OBJS) $(BT_DRV_OBJS) $(USER_LIB)
 
 GPU_CORE_HDRS := $(wildcard gpu/core/*.h gpu/core/shader/*.h gpu/core/util/*.h) $(ABI_HDRS) user/common/vec.h user/common/mem.h \
 	user/common/session.h user/common/lock.h user/common/tlsf.h user/common/ring_client.h user/common/shm_map.h include/libc/setjmp.h include/usr/usr.h

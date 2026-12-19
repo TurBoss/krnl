@@ -1,0 +1,950 @@
+// Freestanding Bluetooth userspace service (/bt/hci0/{ctl,scan,status,devices,audio})
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "bt/core/bt_types.h"
+#include "bt/core/gatt.h"
+#include "bt/core/hci.h"
+#include "bt/core/l2cap.h"
+#include "bt/core/sdp.h"
+#include "bt/core/smp.h"
+#include "bt/drivers/usb_hci.h"
+#include "bt/profiles/a2dp.h"
+#include "bt/profiles/hid.h"
+#include "common/klog.h"
+#include "common/ring_client.h"
+
+// Satisfy freestanding vtable deleting-destructor reference (all transports are statically allocated)
+void operator delete(void*, size_t) noexcept {}
+
+namespace {
+
+usr::ShmVaMap g_shm;
+
+char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off, uint32_t len) {
+    if (off > 4096u || len > 4096u - off) return nullptr;
+    return g_shm.map(ring, shm_id);
+}
+
+bool starts_with(const char* s, size_t len, const char* pre) {
+    size_t i = 0;
+    while (pre[i] != '\0') {
+        if (i >= len || s[i] != pre[i]) return false;
+        ++i;
+    }
+    return true;
+}
+
+bool eq_str(const char* s, size_t len, const char* lit) {
+    size_t i = 0;
+    while (lit[i] != '\0') {
+        if (i >= len || s[i] != lit[i]) return false;
+        ++i;
+    }
+    return i == len;
+}
+
+size_t append_signed(char* out, size_t pos, int32_t v) {
+    if (v < 0) {
+        out[pos++] = '-';
+        return usr::append_uint(out, pos, static_cast<uint32_t>(-v));
+    }
+    return usr::append_uint(out, pos, static_cast<uint32_t>(v));
+}
+
+void append_hex2(char* out, size_t& pos, uint8_t v) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    out[pos++] = kHex[v >> 4];
+    out[pos++] = kHex[v & 0xFu];
+}
+
+// Minimal USB HID Usage Page 0x07 -> PS/2 Set-1 scancode mapping for /dev/hidctl injection
+uint8_t hid_to_ps2_set1(uint8_t usage, bool* extended) {
+    *extended = false;
+    switch (usage) {
+        case 0x04: return 0x1E; // A
+        case 0x05: return 0x30; // B
+        case 0x06: return 0x2E; // C
+        case 0x07: return 0x20; // D
+        case 0x08: return 0x12; // E
+        case 0x09: return 0x21; // F
+        case 0x0A: return 0x22; // G
+        case 0x0B: return 0x23; // H
+        case 0x0C: return 0x17; // I
+        case 0x0D: return 0x24; // J
+        case 0x0E: return 0x25; // K
+        case 0x0F: return 0x26; // L
+        case 0x10: return 0x32; // M
+        case 0x11: return 0x31; // N
+        case 0x12: return 0x18; // O
+        case 0x13: return 0x19; // P
+        case 0x14: return 0x10; // Q
+        case 0x15: return 0x13; // R
+        case 0x16: return 0x1F; // S
+        case 0x17: return 0x14; // T
+        case 0x18: return 0x16; // U
+        case 0x19: return 0x2F; // V
+        case 0x1A: return 0x11; // W
+        case 0x1B: return 0x2D; // X
+        case 0x1C: return 0x15; // Y
+        case 0x1D: return 0x2C; // Z
+        case 0x1E: return 0x02; // 1
+        case 0x1F: return 0x03; // 2
+        case 0x20: return 0x04; // 3
+        case 0x21: return 0x05; // 4
+        case 0x22: return 0x06; // 5
+        case 0x23: return 0x07; // 6
+        case 0x24: return 0x08; // 7
+        case 0x25: return 0x09; // 8
+        case 0x26: return 0x0A; // 9
+        case 0x27: return 0x0B; // 0
+        case 0x28: return 0x1C; // Enter
+        case 0x29: return 0x01; // Esc
+        case 0x2A: return 0x0E; // Backspace
+        case 0x2B: return 0x0F; // Tab
+        case 0x2C: return 0x39; // Space
+        case 0x2D: return 0x0C; // -
+        case 0x2E: return 0x0D; // =
+        case 0x2F: return 0x1A; // [
+        case 0x30: return 0x1B; // ]
+        case 0x31: return 0x2B; // Backslash
+        case 0x33: return 0x27; // ;
+        case 0x34: return 0x28; // '
+        case 0x35: return 0x29; // `
+        case 0x36: return 0x33; // ,
+        case 0x37: return 0x34; // .
+        case 0x38: return 0x35; // /
+        case 0x4A: *extended = true; return 0x47; // Home
+        case 0x4C: *extended = true; return 0x53; // Delete
+        case 0x4D: *extended = true; return 0x4F; // End
+        case 0x4F: *extended = true; return 0x4D; // Right
+        case 0x50: *extended = true; return 0x4B; // Left
+        case 0x51: *extended = true; return 0x50; // Down
+        case 0x52: *extended = true; return 0x48; // Up
+        case 0xE0: return 0x1D; // LCtrl
+        case 0xE1: return 0x2A; // LShift
+        case 0xE2: return 0x38; // LAlt
+        case 0xE4: *extended = true; return 0x1D; // RCtrl
+        case 0xE5: return 0x36; // RShift
+        case 0xE6: *extended = true; return 0x38; // RAlt
+        default: return 0;
+    }
+}
+
+const char* a2dp_state_name(bt::A2dpState st) {
+    switch (st) {
+        case bt::A2dpState::kIdle:                return "idle";
+        case bt::A2dpState::kDiscovering:         return "discovering";
+        case bt::A2dpState::kGettingCapabilities: return "capabilities";
+        case bt::A2dpState::kConfiguring:         return "configuring";
+        case bt::A2dpState::kConfigured:          return "configured";
+        case bt::A2dpState::kOpening:             return "opening";
+        case bt::A2dpState::kOpen:                return "open";
+        case bt::A2dpState::kStarting:            return "starting";
+        case bt::A2dpState::kStreaming:           return "streaming";
+        case bt::A2dpState::kSuspending:          return "suspending";
+        case bt::A2dpState::kClosing:             return "closing";
+        case bt::A2dpState::kAborting:            return "aborting";
+    }
+    return "unknown";
+}
+
+enum class PendingProfile : uint8_t {
+    kNone = 0,
+    kHid,
+    kA2dp,
+};
+
+struct BtService {
+    abi::IoRing*        ring = nullptr;
+    bt::UsbHciTransport transport{};
+    bt::Hci             hci{};
+    bt::L2cap           l2cap{};
+    bt::SmpManager      smp{};
+    bt::SdpClient       sdp{};
+    bt::GattClient      gatt{};
+    bt::HidHost         hid{};
+    bt::A2dpSource      a2dp{};
+
+    // Active profile L2CAP / HCI handles
+    uint16_t hid_conn_handle = 0;
+    uint16_t hid_ctrl_cid = 0;
+    uint16_t hid_intr_cid = 0;
+    bool     hid_is_le = false;
+    bool     hid_active = false;
+    uint32_t hid_events = 0;
+
+    // BLE HOGP discovery state
+    uint16_t hogp_svc_start = 0;
+    uint16_t hogp_svc_end = 0;
+    uint16_t hogp_cccd_handles[8]{};
+    size_t   hogp_cccd_count = 0;
+    size_t   hogp_cccd_idx = 0;
+
+    // A2DP L2CAP handles
+    uint16_t a2dp_conn_handle = 0;
+    uint16_t a2dp_sig_cid = 0;
+    uint16_t a2dp_media_cid = 0;
+
+    // Pending profile connect after HCI link comes up
+    PendingProfile pending_profile = PendingProfile::kNone;
+    bt::BdAddr     pending_addr{};
+
+    // Optional /dev/hidctl injection fd
+    int32_t  hidctl_fd = -1;
+
+    // Residual PCM bytes across unaligned /bt/hci0/audio writes (4 bytes per 16-bit stereo frame)
+    uint8_t  pcm_rem[4]{};
+    size_t   pcm_rem_len = 0;
+
+    // Scratch buffer for VFS read responses
+    char     text_buf[4096]{};
+
+    void init_stack(abi::IoRing* r) {
+        ring = r;
+        hci.set_transport(&transport);
+        l2cap.attach(&hci);
+        smp.attach(&hci, &l2cap);
+        sdp.attach(&l2cap);
+        gatt.attach(&l2cap);
+
+        bt::Hci::Callbacks hci_cb{};
+        hci_cb.ctx = this;
+        hci_cb.on_ready = [](void* ctx) {
+            auto* s = static_cast<BtService*>(ctx);
+            char addr_str[18]{};
+            bt::format_bdaddr(s->hci.local_addr(), addr_str);
+            usr::KlogLine(*s->ring).s("bt-srv: hci0 ready addr=").s(addr_str)
+                .s(" acl_mtu=").u(s->hci.acl_mtu())
+                .s(" le=").u(s->hci.le_supported() ? 1u : 0u);
+        };
+        hci_cb.on_connected = [](void* ctx, const bt::Hci::Connection& conn) {
+            static_cast<BtService*>(ctx)->on_hci_connected(conn);
+        };
+        hci_cb.on_disconnected = [](void* ctx, uint16_t handle, uint8_t /*reason*/) {
+            static_cast<BtService*>(ctx)->on_hci_disconnected(handle);
+        };
+        hci.set_callbacks(hci_cb);
+
+        bt::HidCallbacks hid_cb{};
+        hid_cb.ctx = this;
+        hid_cb.send_ctrl = [](void* ctx, const uint8_t* data, size_t len) -> bool {
+            auto* s = static_cast<BtService*>(ctx);
+            return s->hid_ctrl_cid != 0 && s->l2cap.send(s->hid_ctrl_cid, data, len);
+        };
+        hid_cb.send_intr = [](void* ctx, const uint8_t* data, size_t len) -> bool {
+            auto* s = static_cast<BtService*>(ctx);
+            return s->hid_intr_cid != 0 && s->l2cap.send(s->hid_intr_cid, data, len);
+        };
+        hid_cb.on_event = [](void* ctx, const bt::HidInputEvent& ev) {
+            static_cast<BtService*>(ctx)->on_hid_event(ev);
+        };
+        hid.set_callbacks(hid_cb);
+
+        gatt.set_notification_callback([](void* ctx, uint16_t conn_handle, uint16_t attr_handle,
+                                          const uint8_t* data, size_t len) {
+            auto* s = static_cast<BtService*>(ctx);
+            if (s->hid_active && s->hid_is_le && conn_handle == s->hid_conn_handle) {
+                s->hid.on_gatt_notification(attr_handle, data, len);
+            }
+        }, this);
+
+        bt::A2dpCallbacks a2dp_cb{};
+        a2dp_cb.ctx = this;
+        a2dp_cb.send_sig = [](void* ctx, const uint8_t* data, size_t len) -> bool {
+            auto* s = static_cast<BtService*>(ctx);
+            return s->a2dp_sig_cid != 0 && s->l2cap.send(s->a2dp_sig_cid, data, len);
+        };
+        a2dp_cb.send_media = [](void* ctx, const uint8_t* data, size_t len) -> bool {
+            auto* s = static_cast<BtService*>(ctx);
+            return s->a2dp_media_cid != 0 && s->l2cap.send(s->a2dp_media_cid, data, len);
+        };
+        a2dp_cb.open_media_channel = [](void* ctx) -> bool {
+            return static_cast<BtService*>(ctx)->open_a2dp_media();
+        };
+        a2dp_cb.close_media_channel = [](void* ctx) {
+            auto* s = static_cast<BtService*>(ctx);
+            if (s->a2dp_media_cid != 0) {
+                s->l2cap.disconnect(s->a2dp_media_cid);
+                s->a2dp_media_cid = 0;
+            }
+        };
+        a2dp.set_callbacks(a2dp_cb);
+    }
+
+    void reset_profiles() {
+        hid_conn_handle = 0;
+        hid_ctrl_cid = 0;
+        hid_intr_cid = 0;
+        hid_is_le = false;
+        hid_active = false;
+        hogp_svc_start = 0;
+        hogp_svc_end = 0;
+        hogp_cccd_count = 0;
+        hogp_cccd_idx = 0;
+        hid.reset();
+        hid.clear_gatt_handles();
+
+        a2dp_conn_handle = 0;
+        a2dp_sig_cid = 0;
+        a2dp_media_cid = 0;
+        pcm_rem_len = 0;
+        a2dp.reset();
+
+        pending_profile = PendingProfile::kNone;
+    }
+
+    void on_hci_connected(const bt::Hci::Connection& conn) {
+        if (pending_profile != PendingProfile::kNone && conn.peer == pending_addr) {
+            const PendingProfile prof = pending_profile;
+            pending_profile = PendingProfile::kNone;
+            if (prof == PendingProfile::kHid) {
+                start_hid_on_conn(conn);
+            } else if (prof == PendingProfile::kA2dp) {
+                start_a2dp_on_conn(conn);
+            }
+        }
+    }
+
+    void on_hci_disconnected(uint16_t handle) {
+        gatt.on_disconnect(handle);
+        if (hid_conn_handle == handle) {
+            hid_conn_handle = 0;
+            hid_ctrl_cid = 0;
+            hid_intr_cid = 0;
+            hid_active = false;
+            hid_is_le = false;
+            hid.reset();
+            hid.clear_gatt_handles();
+        }
+        if (a2dp_conn_handle == handle) {
+            a2dp_conn_handle = 0;
+            a2dp_sig_cid = 0;
+            a2dp_media_cid = 0;
+            pcm_rem_len = 0;
+            a2dp.reset();
+        }
+    }
+
+    void inject_hidctl(const char* cmd, size_t len) {
+        if (!ring) return;
+        if (hidctl_fd < 0) {
+            hidctl_fd = usr::p9_open(*ring, "/dev/hidctl", abi::kOpenWrite);
+        }
+        if (hidctl_fd < 0) return;
+        const int32_t rc = usr::ring_call(*ring, usr::make_sqe(
+            abi::OpCode::kWrite, static_cast<uint32_t>(hidctl_fd),
+            reinterpret_cast<uintptr_t>(cmd), static_cast<uint32_t>(len), 0, 310));
+        if (rc < 0) {
+            usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(hidctl_fd), 0, 0, 0, 311));
+            hidctl_fd = -1;
+        }
+    }
+
+    void on_hid_event(const bt::HidInputEvent& ev) {
+        ++hid_events;
+        if (ev.kind == bt::HidEventKind::kKey) {
+            bool ext = false;
+            const uint8_t sc = hid_to_ps2_set1(ev.keycode, &ext);
+            if (sc == 0) return;
+            char cmd[32]{};
+            size_t p = usr::append_str(cmd, 0, "sc ");
+            if (ext) {
+                append_hex2(cmd, p, 0xE0u);
+                cmd[p++] = ' ';
+            }
+            append_hex2(cmd, p, ev.pressed ? sc : static_cast<uint8_t>(sc | 0x80u));
+            cmd[p++] = '\n';
+            inject_hidctl(cmd, p);
+        } else if (ev.kind == bt::HidEventKind::kMouse) {
+            // Convert relative dx, dy (HID: +Y is down; PS/2: +Y is up) into 3-byte PS/2 mouse packet
+            const int16_t dx = ev.dx;
+            const int16_t dy = static_cast<int16_t>(-ev.dy);
+            uint8_t b0 = 0x08u | (ev.buttons & 0x07u);
+            if (dx < 0) b0 |= 0x10u;
+            if (dy < 0) b0 |= 0x20u;
+            const uint8_t b1 = static_cast<uint8_t>(dx & 0xFF);
+            const uint8_t b2 = static_cast<uint8_t>(dy & 0xFF);
+            char cmd[32]{};
+            size_t p = usr::append_str(cmd, 0, "ms ");
+            append_hex2(cmd, p, b0);
+            cmd[p++] = ' ';
+            append_hex2(cmd, p, b1);
+            cmd[p++] = ' ';
+            append_hex2(cmd, p, b2);
+            cmd[p++] = '\n';
+            inject_hidctl(cmd, p);
+        }
+    }
+
+    // --- HID Profile Attachment (Classic L2CAP & BLE HOGP) ---
+
+    bool start_hid_on_conn(const bt::Hci::Connection& conn) {
+        hid.reset();
+        hid.clear_gatt_handles();
+        hid_conn_handle = conn.handle;
+        hid_is_le = (conn.link_type == bt::LinkType::kLe);
+        hid_active = false;
+
+        if (!hid_is_le) {
+            bt::L2capCallbacks ctrl_cb{};
+            ctrl_cb.ctx = this;
+            ctrl_cb.on_open = [](void* ctx, uint16_t cid, uint16_t /*h*/, uint16_t /*psm*/, uint16_t /*mtu*/) {
+                auto* s = static_cast<BtService*>(ctx);
+                s->hid_ctrl_cid = cid;
+                s->hid.set_protocol(bt::HidProtocol::kBoot);
+                if (s->hid_intr_cid != 0) s->hid_active = true;
+            };
+            ctrl_cb.on_data = [](void* ctx, uint16_t /*cid*/, const uint8_t* data, size_t len) {
+                static_cast<BtService*>(ctx)->hid.on_l2cap_ctrl(data, len);
+            };
+            ctrl_cb.on_close = [](void* ctx, uint16_t /*cid*/) {
+                auto* s = static_cast<BtService*>(ctx);
+                s->hid_ctrl_cid = 0;
+                s->hid_active = false;
+            };
+
+            bt::L2capCallbacks intr_cb{};
+            intr_cb.ctx = this;
+            intr_cb.on_open = [](void* ctx, uint16_t cid, uint16_t /*h*/, uint16_t /*psm*/, uint16_t /*mtu*/) {
+                auto* s = static_cast<BtService*>(ctx);
+                s->hid_intr_cid = cid;
+                s->hid_active = true;
+            };
+            intr_cb.on_data = [](void* ctx, uint16_t /*cid*/, const uint8_t* data, size_t len) {
+                static_cast<BtService*>(ctx)->hid.on_l2cap_intr(data, len);
+            };
+            intr_cb.on_close = [](void* ctx, uint16_t /*cid*/) {
+                auto* s = static_cast<BtService*>(ctx);
+                s->hid_intr_cid = 0;
+                s->hid_active = false;
+            };
+
+            hid_ctrl_cid = l2cap.connect(conn.handle, bt::kPsmHidCtrl, bt::L2cap::kDefaultMtu, ctrl_cb);
+            hid_intr_cid = l2cap.connect(conn.handle, bt::kPsmHidIntr, bt::L2cap::kDefaultMtu, intr_cb);
+            return hid_ctrl_cid != 0 && hid_intr_cid != 0;
+        }
+
+        // BLE HOGP: discover primary services -> HID Service 0x1812 -> characteristics -> CCCDs
+        hogp_svc_start = 0;
+        hogp_svc_end = 0;
+        hogp_cccd_count = 0;
+        hogp_cccd_idx = 0;
+        return gatt.discover_primary_services(conn.handle,
+            [](void* ctx, uint16_t h, const bt::GattService* svcs, size_t count, bool ok) {
+                auto* s = static_cast<BtService*>(ctx);
+                if (!ok) return;
+                for (size_t i = 0; i < count; ++i) {
+                    if (!svcs[i].is_uuid128 && svcs[i].uuid16 == bt::kUuidGattHidSvc) {
+                        s->hogp_svc_start = svcs[i].start_handle;
+                        s->hogp_svc_end = svcs[i].end_handle;
+                        s->gatt.discover_characteristics(h, s->hogp_svc_start, s->hogp_svc_end,
+                            [](void* c2, uint16_t h2, const bt::GattCharacteristic* chars, size_t n, bool ok2) {
+                                static_cast<BtService*>(c2)->on_hogp_chars(h2, chars, n, ok2);
+                            }, s);
+                        return;
+                    }
+                }
+            }, this);
+    }
+
+    void on_hogp_chars(uint16_t conn_handle, const bt::GattCharacteristic* chars, size_t count, bool ok) {
+        if (!ok || count == 0) return;
+        for (size_t i = 0; i < count; ++i) {
+            if (chars[i].is_uuid128) continue;
+            if (chars[i].uuid16 == bt::kUuidGattBootKbd) {
+                hid.set_gatt_boot_kbd_handle(chars[i].value_handle);
+            } else if (chars[i].uuid16 == bt::kUuidGattBootMouse) {
+                hid.set_gatt_boot_mouse_handle(chars[i].value_handle);
+            } else if (chars[i].uuid16 == bt::kUuidGattReport) {
+                hid.add_gatt_report_handle(chars[i].value_handle, bt::HidDeviceKind::kAuto);
+            }
+        }
+        hid_active = true;
+        gatt.discover_descriptors(conn_handle, hogp_svc_start, hogp_svc_end,
+            [](void* ctx, uint16_t h, const bt::GattDescriptor* descs, size_t n, bool ok2) {
+                auto* s = static_cast<BtService*>(ctx);
+                if (!ok2) return;
+                s->hogp_cccd_count = 0;
+                s->hogp_cccd_idx = 0;
+                for (size_t i = 0; i < n && s->hogp_cccd_count < 8u; ++i) {
+                    if (!descs[i].is_uuid128 && descs[i].uuid16 == bt::kUuidGattCccd) {
+                        s->hogp_cccd_handles[s->hogp_cccd_count++] = descs[i].handle;
+                    }
+                }
+                s->enable_next_hogp_cccd(h);
+            }, this);
+    }
+
+    void enable_next_hogp_cccd(uint16_t conn_handle) {
+        if (hogp_cccd_idx >= hogp_cccd_count) return;
+        const uint16_t cccd = hogp_cccd_handles[hogp_cccd_idx++];
+        const uint8_t val[2] = {0x01u, 0x00u}; // Enable notifications
+        gatt.write_handle(conn_handle, cccd, val, sizeof(val),
+            [](void* ctx, uint16_t h, uint16_t /*attr*/, bool /*ok*/) {
+                static_cast<BtService*>(ctx)->enable_next_hogp_cccd(h);
+            }, this);
+    }
+
+    // --- A2DP Source Attachment (AVDTP PSM 0x0019) ---
+
+    bool start_a2dp_on_conn(const bt::Hci::Connection& conn) {
+        a2dp.reset();
+        a2dp_conn_handle = conn.handle;
+        a2dp_sig_cid = 0;
+        a2dp_media_cid = 0;
+        pcm_rem_len = 0;
+
+        bt::L2capCallbacks sig_cb{};
+        sig_cb.ctx = this;
+        sig_cb.on_open = [](void* ctx, uint16_t cid, uint16_t /*h*/, uint16_t /*psm*/, uint16_t /*mtu*/) {
+            auto* s = static_cast<BtService*>(ctx);
+            s->a2dp_sig_cid = cid;
+            s->a2dp.start_discovery();
+        };
+        sig_cb.on_data = [](void* ctx, uint16_t /*cid*/, const uint8_t* data, size_t len) {
+            static_cast<BtService*>(ctx)->a2dp.on_sig_pdu(data, len);
+        };
+        sig_cb.on_close = [](void* ctx, uint16_t /*cid*/) {
+            auto* s = static_cast<BtService*>(ctx);
+            s->a2dp_sig_cid = 0;
+            s->a2dp.reset();
+        };
+
+        a2dp_sig_cid = l2cap.connect(conn.handle, bt::kPsmAvdtp, bt::L2cap::kDefaultMtu, sig_cb);
+        return a2dp_sig_cid != 0;
+    }
+
+    bool open_a2dp_media() {
+        if (a2dp_conn_handle == 0) return false;
+        bt::L2capCallbacks media_cb{};
+        media_cb.ctx = this;
+        media_cb.on_open = [](void* ctx, uint16_t cid, uint16_t /*h*/, uint16_t /*psm*/, uint16_t remote_mtu) {
+            auto* s = static_cast<BtService*>(ctx);
+            s->a2dp_media_cid = cid;
+            s->a2dp.on_media_connected(remote_mtu);
+        };
+        media_cb.on_close = [](void* ctx, uint16_t /*cid*/) {
+            auto* s = static_cast<BtService*>(ctx);
+            s->a2dp_media_cid = 0;
+            s->a2dp.on_media_disconnected();
+        };
+        a2dp_media_cid = l2cap.connect(a2dp_conn_handle, bt::kPsmAvdtp, bt::L2cap::kDefaultMtu, media_cb);
+        return a2dp_media_cid != 0;
+    }
+
+    // --- VFS Handlers ---
+
+    size_t format_status(char* out, size_t cap) const {
+        (void)cap;
+        size_t p = 0;
+        p = usr::append_str(out, p, "adapter=hci0 driver=");
+        p = usr::append_str(out, p, transport.driver_name());
+        p = usr::append_str(out, p, " state=");
+        if (!transport.is_up()) {
+            p = usr::append_str(out, p, "no_device");
+        } else if (hci.is_ready()) {
+            p = usr::append_str(out, p, "ready");
+        } else {
+            p = usr::append_str(out, p, "init");
+        }
+        char addr_str[18]{};
+        bt::format_bdaddr(hci.local_addr(), addr_str);
+        p = usr::append_str(out, p, " addr=");
+        p = usr::append_str(out, p, addr_str);
+        p = usr::append_str(out, p, " acl_mtu=");
+        p = usr::append_uint(out, p, hci.acl_mtu());
+        p = usr::append_str(out, p, " le=");
+        p = usr::append_uint(out, p, hci.le_supported() ? 1u : 0u);
+        p = usr::append_str(out, p, " bonds=");
+        p = usr::append_uint(out, p, static_cast<uint32_t>(smp.bond_count()));
+        uint32_t active_conns = 0;
+        for (size_t i = 0; i < bt::Hci::kMaxConns; ++i) {
+            if (hci.connections()[i].active) ++active_conns;
+        }
+        p = usr::append_str(out, p, " conns=");
+        p = usr::append_uint(out, p, active_conns);
+        p = usr::append_str(out, p, " a2dp=");
+        p = usr::append_str(out, p, a2dp_state_name(a2dp.state()));
+        p = usr::append_str(out, p, " hid=");
+        p = usr::append_str(out, p, hid_active ? "active" : "idle");
+        p = usr::append_str(out, p, " hid_events=");
+        p = usr::append_uint(out, p, hid_events);
+        out[p++] = '\n';
+        return p;
+    }
+
+    size_t format_scan(char* out, size_t cap) const {
+        size_t p = 0;
+        const bt::DeviceInfo* devs = hci.devices();
+        const size_t n = hci.device_count();
+        for (size_t i = 0; i < n; ++i) {
+            if (p + 160u > cap) break;
+            char addr_str[18]{};
+            bt::format_bdaddr(devs[i].addr, addr_str);
+            p = usr::append_str(out, p, "addr=");
+            p = usr::append_str(out, p, addr_str);
+            p = usr::append_str(out, p, " type=");
+            p = usr::append_str(out, p, devs[i].link_type == bt::LinkType::kLe ? "le" : "classic");
+            p = usr::append_str(out, p, " rssi=");
+            p = append_signed(out, p, devs[i].rssi);
+            p = usr::append_str(out, p, " hid=");
+            p = usr::append_uint(out, p, devs[i].has_hid ? 1u : 0u);
+            p = usr::append_str(out, p, " a2dp=");
+            p = usr::append_uint(out, p, devs[i].has_a2dp_sink ? 1u : 0u);
+            p = usr::append_str(out, p, " name=");
+            p = usr::append_str(out, p, devs[i].name[0] ? devs[i].name : "-");
+            out[p++] = '\n';
+        }
+        return p;
+    }
+
+    size_t format_devices(char* out, size_t cap) const {
+        size_t p = 0;
+        const bt::Hci::Connection* conns = hci.connections();
+        for (size_t i = 0; i < bt::Hci::kMaxConns; ++i) {
+            if (!conns[i].active) continue;
+            if (p + 128u > cap) break;
+            char addr_str[18]{};
+            bt::format_bdaddr(conns[i].peer, addr_str);
+            p = usr::append_str(out, p, "conn handle=");
+            p = usr::append_uint(out, p, conns[i].handle);
+            p = usr::append_str(out, p, " addr=");
+            p = usr::append_str(out, p, addr_str);
+            p = usr::append_str(out, p, " type=");
+            p = usr::append_str(out, p, conns[i].link_type == bt::LinkType::kLe ? "le" : "classic");
+            p = usr::append_str(out, p, " enc=");
+            p = usr::append_uint(out, p, conns[i].encrypted ? 1u : 0u);
+            out[p++] = '\n';
+        }
+        const bt::SmpManager::Bond* bonds = smp.bonds();
+        for (size_t i = 0; i < bt::SmpManager::kMaxBonds; ++i) {
+            if (!bonds[i].valid) continue;
+            if (p + 96u > cap) break;
+            char addr_str[18]{};
+            bt::format_bdaddr(bonds[i].addr, addr_str);
+            p = usr::append_str(out, p, "bond addr=");
+            p = usr::append_str(out, p, addr_str);
+            p = usr::append_str(out, p, " type=");
+            p = usr::append_str(out, p, bonds[i].is_le ? "le" : "classic");
+            out[p++] = '\n';
+        }
+        return p;
+    }
+
+    bool handle_ctl_cmd(const char* raw, size_t raw_len) {
+        // Trim trailing whitespace/newlines
+        size_t len = raw_len;
+        while (len > 0 && (raw[len - 1] == '\n' || raw[len - 1] == '\r' || raw[len - 1] == ' ' || raw[len - 1] == '\t')) {
+            --len;
+        }
+        size_t start = 0;
+        while (start < len && (raw[start] == ' ' || raw[start] == '\t')) ++start;
+        const char* s = raw + start;
+        len -= start;
+        if (len == 0) return true;
+
+        // Commands that work even before an adapter is ready
+        if (starts_with(s, len, "pin ")) {
+            char pin[17]{};
+            const size_t plen = (len - 4u < 16u) ? (len - 4u) : 16u;
+            for (size_t i = 0; i < plen; ++i) pin[i] = s[4u + i];
+            pin[plen] = '\0';
+            smp.set_default_pin(pin);
+            return true;
+        }
+        if (starts_with(s, len, "unpair ")) {
+            bt::BdAddr addr{};
+            if (len < 7u + 17u || !bt::parse_bdaddr(s + 7, addr)) return false;
+            return smp.remove_bond(addr);
+        }
+
+        if (!transport.is_up() || !hci.is_ready()) return false;
+
+        if (eq_str(s, len, "scan")) {
+            bool ok = hci.start_inquiry();
+            if (hci.le_supported()) ok = hci.start_le_scan() || ok;
+            return ok;
+        }
+        if (eq_str(s, len, "scan classic")) {
+            return hci.start_inquiry();
+        }
+        if (eq_str(s, len, "scan ble")) {
+            return hci.le_supported() && hci.start_le_scan();
+        }
+        if (eq_str(s, len, "scan stop")) {
+            (void)hci.cancel_inquiry();
+            if (hci.le_supported()) (void)hci.stop_le_scan();
+            return true;
+        }
+        if (starts_with(s, len, "connect le ")) {
+            bt::BdAddr addr{};
+            if (len < 11u + 17u || !bt::parse_bdaddr(s + 11, addr)) return false;
+            const bt::DeviceInfo* d = hci.find_device(addr);
+            const bt::AddrType atype = d ? d->addr_type : bt::AddrType::kPublic;
+            return hci.le_create_connection(addr, atype);
+        }
+        if (starts_with(s, len, "connect ")) {
+            bt::BdAddr addr{};
+            if (len < 8u + 17u || !bt::parse_bdaddr(s + 8, addr)) return false;
+            const bt::DeviceInfo* d = hci.find_device(addr);
+            if (d && d->link_type == bt::LinkType::kLe) {
+                return hci.le_create_connection(addr, d->addr_type);
+            }
+            return hci.create_connection(addr);
+        }
+        if (starts_with(s, len, "disconnect ")) {
+            bt::BdAddr addr{};
+            if (len < 11u + 17u || !bt::parse_bdaddr(s + 11, addr)) return false;
+            const bt::Hci::Connection* c = hci.find_connection_by_addr(addr);
+            if (!c) return false;
+            return hci.disconnect(c->handle);
+        }
+        if (starts_with(s, len, "pair ")) {
+            bt::BdAddr addr{};
+            if (len < 5u + 17u || !bt::parse_bdaddr(s + 5, addr)) return false;
+            const bt::Hci::Connection* c = hci.find_connection_by_addr(addr);
+            if (!c) return false;
+            if (c->link_type == bt::LinkType::kLe) {
+                if (smp.find_bond(addr, true)) {
+                    return smp.encrypt_le_bonded(c->handle, addr);
+                }
+                return smp.pair_le(c->handle, hci.local_addr(), addr, c->peer_addr_type);
+            }
+            return hci.send_set_conn_encryption(c->handle, true);
+        }
+        if (starts_with(s, len, "hid ")) {
+            bt::BdAddr addr{};
+            if (len < 4u + 17u || !bt::parse_bdaddr(s + 4, addr)) return false;
+            const bt::Hci::Connection* c = hci.find_connection_by_addr(addr);
+            if (c) return start_hid_on_conn(*c);
+            pending_profile = PendingProfile::kHid;
+            pending_addr = addr;
+            const bt::DeviceInfo* d = hci.find_device(addr);
+            if (d && d->link_type == bt::LinkType::kLe) {
+                return hci.le_create_connection(addr, d->addr_type);
+            }
+            return hci.create_connection(addr);
+        }
+        if (eq_str(s, len, "a2dp start")) {
+            return a2dp.send_start();
+        }
+        if (eq_str(s, len, "a2dp suspend")) {
+            return a2dp.send_suspend();
+        }
+        if (eq_str(s, len, "a2dp stop")) {
+            return a2dp.send_close();
+        }
+        if (starts_with(s, len, "a2dp ")) {
+            bt::BdAddr addr{};
+            if (len < 5u + 17u || !bt::parse_bdaddr(s + 5, addr)) return false;
+            const bt::Hci::Connection* c = hci.find_connection_by_addr(addr);
+            if (c) return start_a2dp_on_conn(*c);
+            pending_profile = PendingProfile::kA2dp;
+            pending_addr = addr;
+            return hci.create_connection(addr);
+        }
+        return false;
+    }
+
+    int32_t handle_audio_write(const uint8_t* data, size_t len) {
+        if (!a2dp.is_streaming()) return abi::kErrInval;
+        if (len == 0) return 0;
+
+        size_t off = 0;
+        if (pcm_rem_len > 0) {
+            while (pcm_rem_len < 4u && off < len) {
+                pcm_rem[pcm_rem_len++] = data[off++];
+            }
+            if (pcm_rem_len == 4u) {
+                int16_t frame[2]{};
+                frame[0] = static_cast<int16_t>(static_cast<uint16_t>(pcm_rem[0]) |
+                                                (static_cast<uint16_t>(pcm_rem[1]) << 8));
+                frame[1] = static_cast<int16_t>(static_cast<uint16_t>(pcm_rem[2]) |
+                                                (static_cast<uint16_t>(pcm_rem[3]) << 8));
+                (void)a2dp.write_pcm(frame, 1u);
+                pcm_rem_len = 0;
+            }
+        }
+
+        const size_t avail = len - off;
+        const size_t full_frames = avail / 4u;
+        if (full_frames > 0) {
+            // Convert little-endian bytes safely into aligned int16_t staging buffer
+            int16_t chunk[256]{}; // 128 stereo frames
+            size_t done = 0;
+            while (done < full_frames) {
+                const size_t batch = (full_frames - done < 128u) ? (full_frames - done) : 128u;
+                for (size_t i = 0; i < batch * 2u; ++i) {
+                    const size_t boff = off + (done * 2u + i) * 2u;
+                    chunk[i] = static_cast<int16_t>(static_cast<uint16_t>(data[boff]) |
+                                                    (static_cast<uint16_t>(data[boff + 1u]) << 8));
+                }
+                (void)a2dp.write_pcm(chunk, batch);
+                done += batch;
+            }
+            off += full_frames * 4u;
+        }
+
+        while (off < len && pcm_rem_len < 4u) {
+            pcm_rem[pcm_rem_len++] = data[off++];
+        }
+        return static_cast<int32_t>(len);
+    }
+};
+
+BtService g_bt{};
+
+uint32_t now_ms(abi::IoRing& ring) {
+    uint64_t sec = 0;
+    uint32_t nsec = 0;
+    if (usr::clock_monotonic(ring, &sec, &nsec)) {
+        return static_cast<uint32_t>(sec * 1000ULL + (nsec / 1000000u));
+    }
+    return 0u;
+}
+
+} // namespace
+
+extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
+    abi::IoRing ring;
+    usr::ring_init(ring);
+
+    g_bt.init_stack(&ring);
+    (void)g_bt.transport.attach_usb_service(ring, 0);
+
+    // Strictly per-adapter VFS: /bt/hci0/{ctl,scan,status,devices,audio}
+    static constexpr char kCtlPath[]     = "/bt/hci0/ctl";
+    static constexpr char kScanPath[]    = "/bt/hci0/scan";
+    static constexpr char kStatusPath[]  = "/bt/hci0/status";
+    static constexpr char kDevicesPath[] = "/bt/hci0/devices";
+    static constexpr char kAudioPath[]   = "/bt/hci0/audio";
+
+    const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 200));
+    const int32_t ep_scan = usr::ring_call(ring, usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kScanPath), sizeof(kScanPath) - 1, 0, 201));
+    const int32_t ep_status = usr::ring_call(ring, usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kStatusPath), sizeof(kStatusPath) - 1, 0, 202));
+    const int32_t ep_devices = usr::ring_call(ring, usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDevicesPath), sizeof(kDevicesPath) - 1, 0, 203));
+    const int32_t ep_audio = usr::ring_call(ring, usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kAudioPath), sizeof(kAudioPath) - 1, 0, 204));
+
+    bool was_up = false;
+    uint32_t last_probe_gen = 0;
+
+    abi::IpcMsg msg{};
+    for (;;) {
+        const uint32_t ms = now_ms(ring);
+
+        if (!g_bt.transport.usb_service_attached()) {
+            (void)g_bt.transport.attach_usb_service(ring, 0);
+        }
+
+        if (g_bt.transport.usb_service_attached()) {
+            const uint32_t gen = usb::client_generation();
+            if (!g_bt.transport.is_up()) {
+                if (g_bt.transport.probe()) {
+                    was_up = true;
+                    last_probe_gen = gen;
+                    usr::KlogLine(ring).s("bt-srv: usb-hci attached vid=0x")
+                        .x(g_bt.transport.vendor_id(), 4).s(" pid=0x")
+                        .x(g_bt.transport.product_id(), 4);
+                    (void)g_bt.hci.init(ms);
+                }
+            } else {
+                if (gen != last_probe_gen) {
+                    last_probe_gen = gen;
+                    (void)g_bt.transport.check_present();
+                }
+            }
+        }
+
+        if (g_bt.transport.is_up()) {
+            g_bt.hci.poll(ms);
+        } else if (was_up) {
+            was_up = false;
+            g_bt.reset_profiles();
+            usr::KlogLine(ring).s("bt-srv: usb-hci detached");
+        }
+
+        abi::Sqe recv = usr::make_sqe(
+            abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
+            reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 210);
+        recv.op_flags |= abi::kIpcRecvTimeout;
+        recv.aux[1] = g_bt.transport.is_up() ? 20u : 500u;
+
+        if (g_bt.transport.usb_service_attached()) {
+            if (const uint32_t* ev = usb::client_event()) {
+                recv.op_flags |= abi::kIpcRecvWakeFutex;
+                recv.aux[2] = reinterpret_cast<uintptr_t>(ev);
+                recv.offset = usb::client_arm();
+                // Poll once after arming so no event is missed before sleeping
+                if (g_bt.transport.is_up()) g_bt.hci.poll(now_ms(ring));
+            }
+        }
+
+        const int32_t r = usr::ipc_recv(ring, recv);
+        if (r <= 0) continue;
+
+        const int32_t ep = static_cast<int32_t>(msg.reserved);
+        int32_t reply_code = 0;
+
+        char* shm = nullptr;
+        char* buf = nullptr;
+        if (msg.shm_id != 0) {
+            shm = map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
+            if (!shm) {
+                usr::ring_call(ring, usr::make_sqe(
+                    abi::OpCode::kIpcReply, msg.req_id, 0, 0,
+                    static_cast<uint32_t>(abi::kErrInval), 211));
+                continue;
+            }
+            buf = shm + msg.shm_offset;
+        } else {
+            if (msg.len > sizeof(msg.data)) msg.len = sizeof(msg.data);
+            buf = msg.data;
+        }
+
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+            if (msg.shm_id == 0 || !shm || !buf) {
+                reply_code = abi::kErrInval;
+            } else if (ep == ep_status) {
+                const size_t n = g_bt.format_status(g_bt.text_buf, sizeof(g_bt.text_buf));
+                reply_code = static_cast<int32_t>(usr::read_slice(g_bt.text_buf, n, msg.file_offset, buf, msg.len));
+            } else if (ep == ep_scan) {
+                const size_t n = g_bt.format_scan(g_bt.text_buf, sizeof(g_bt.text_buf));
+                reply_code = static_cast<int32_t>(usr::read_slice(g_bt.text_buf, n, msg.file_offset, buf, msg.len));
+            } else if (ep == ep_devices) {
+                const size_t n = g_bt.format_devices(g_bt.text_buf, sizeof(g_bt.text_buf));
+                reply_code = static_cast<int32_t>(usr::read_slice(g_bt.text_buf, n, msg.file_offset, buf, msg.len));
+            } else if (ep == ep_ctl) {
+                static constexpr char kUsage[] =
+                    "cmds: scan [classic|ble|stop], connect [le] <addr>, disconnect <addr>, "
+                    "pair <addr>, pin <pin>, unpair <addr>, hid <addr>, "
+                    "a2dp <addr>|start|suspend|stop\n";
+                reply_code = static_cast<int32_t>(
+                    usr::read_slice(kUsage, sizeof(kUsage) - 1, msg.file_offset, buf, msg.len));
+            } else {
+                reply_code = abi::kErrInval;
+            }
+        } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
+            if (!buf) {
+                reply_code = abi::kErrInval;
+            } else if (ep == ep_ctl) {
+                reply_code = g_bt.handle_ctl_cmd(buf, msg.len)
+                                 ? static_cast<int32_t>(msg.len)
+                                 : abi::kErrInval;
+            } else if (ep == ep_audio) {
+                reply_code = g_bt.handle_audio_write(reinterpret_cast<const uint8_t*>(buf), msg.len);
+            } else {
+                reply_code = abi::kErrInval;
+            }
+        }
+
+        usr::ring_call(ring, usr::make_sqe(
+            abi::OpCode::kIpcReply, msg.req_id, 0, 0,
+            static_cast<uint32_t>(reply_code), 211));
+    }
+}
