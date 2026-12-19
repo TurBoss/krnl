@@ -123,7 +123,8 @@ struct FbDev {
     volatile uint32_t* pixels = nullptr;
     size_t fb_bytes = 0;   // active scanout size
     uint64_t fb_dma = 0;   // platform GPU address of the boot scanout, if available
-    uint64_t scanout_dma = 0; // nonzero reserves offscreen VRAM for two full frames, beginning at offset fb_bytes
+    uint64_t scanout_dma = 0; // nonzero reserves offscreen VRAM for full frames, beginning at offset fb_bytes
+    uint32_t scanout_count = 0;
     size_t scanout_span = 0; // bytes between those frames, including padding for tiled renderers
     size_t vram_bytes = 0; // total mapped VRAM aperture (for multi-BO / double-buffering / 3D)
 
@@ -147,6 +148,10 @@ struct FbDev {
     // Optional driver-specific mode list (appends to `out`; nullptr = gpu-srv synthesizes from EDID/VESA).
     void (*hw_get_modes)(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) = nullptr;
     bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off, bool vsync) = nullptr;
+    // A display-side fence. Queue a completed frame, poll the latch, then
+    // retire it with hw_set_scanout on the same offset before reusing either BO.
+    bool (*hw_queue_scanout)(FbDev* self, uint32_t vram_off) = nullptr;
+    bool (*hw_scanout_pending)(FbDev* self) = nullptr;
     // Immediately latch a buffer after its nonzero hw_fence token passes.
     // Subsequent rendering may be in flight, but must leave this buffer alone.
     bool (*hw_flip_fenced)(FbDev* self, uint32_t vram_off, uint64_t token) = nullptr;

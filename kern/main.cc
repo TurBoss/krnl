@@ -7691,10 +7691,11 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             if (info.fb_dma && !sub && g_boot->fb_spares && sqe.len >= sizeof(info) && mapped == bytes &&
                 span >= bytes && !(span & (page_sz - 1u))) {
                 hal::VirtAddr spare_va = 0;
-                if (dev_map_alloc(t, g_boot->fb_spares, span * 2, hal::kMapDevice | hal::kMapWriteCombine,
+                if (dev_map_alloc(t, g_boot->fb_spares, span * 4, hal::kMapDevice | hal::kMapWriteCombine,
                                   &spare_va, fb_va + bytes) == abi::kErrOk) {
                     info.scanout_dma = g_boot->fb_spares;
                     info.scanout_span = span;
+                    info.scanout_count = 4;
                 }
             }
         }
