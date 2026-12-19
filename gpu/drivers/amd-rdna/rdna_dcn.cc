@@ -563,7 +563,7 @@ void dcn_init(Device& d, uint32_t boot_fb_off) {
         }
     }
 
-    if (probe_edid(d) && !d.dcn.edid.raw.empty()) {
+    if (!d.apu && probe_edid(d) && !d.dcn.edid.raw.empty()) {
         d.base.edid_data = d.dcn.edid.raw.data();
         d.base.edid_len  = d.dcn.edid.raw.size();
     }
