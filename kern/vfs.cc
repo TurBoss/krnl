@@ -710,7 +710,7 @@ int32_t put_stat(const abi::Sqe& sqe, const abi::StatInfo& info) {
 
 int32_t stat_boot_module(const abi::Sqe& sqe, uint32_t i) {
     const auto size = static_cast<uint32_t>(g_boot->modules[i].size);
-    return put_stat(sqe, {.inode = i + 1u, .kind = 1, .size = size, .blocks = (size + 511u) / 512u});
+    return put_stat(sqe, {.inode = i + 1u, .kind = 1, .size = size, .blocks = size / 512u + (size % 512u != 0)});
 }
 
 // Asks a server about a path below it, or about its open file fid; the call waits for the reply.
@@ -761,8 +761,8 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
         t->pending_ipc_op = 0;
         const int32_t st = t->pending_ipc_status;
         if (op == abi::OpCode::kStat && st >= 0) {
-            const uint32_t u = static_cast<uint32_t>(st), size = u & 0x0FFFFFFFu;
-            return put_stat(sqe, {.inode = 0, .kind = (u >> 28) & 0xFu, .size = size, .blocks = (size + 511u) / 512u});
+            const uint32_t u = static_cast<uint32_t>(st), size = (u & 0x0FFFFFFFu) | t->pending_stat_high;
+            return put_stat(sqe, {.inode = 0, .kind = (u >> 28) & 0xFu, .size = size, .blocks = size / 512u + (size % 512u != 0)});
         }
         return st;
     }

@@ -224,7 +224,7 @@ uint32_t new_req_id() {
     return id;
 }
 
-bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t caller_owner, uint32_t pass_cap) {
+bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t caller_owner, uint32_t pass_cap, uint32_t stat_high) {
     if (i >= g_task_count) return false;
     Task& t = g_tasks[i];
     if (t.state != TaskState::kBlocked || (caller_owner != kReqOwnerAny && t.blocked_req_owner != caller_owner)) return false;
@@ -252,6 +252,7 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
         t.blocked_needs_reply = false;
         t.pending_ipc_done = true;
         t.pending_ipc_status = reply_status;
+        t.pending_stat_high = stat_high;
         t.pending_ipc_flags = 0;
         if (pass_cap != 0) {
             const int32_t nfd = alloc_fd(&t, FdKind::kCap, pass_cap, abi::kOpenCloseOnExec, 0, 0);
@@ -306,14 +307,14 @@ void close_lost_open(uint32_t req_id, int32_t reply_status, uint32_t caller_owne
     }
 }
 
-void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_owner, uint32_t pass_cap) {
+void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_owner, uint32_t pass_cap, uint32_t stat_high) {
     if (req_id == 0) return;
     const ReqSender& sender = g_req_senders[req_id & g_req_sender_mask];
     if (sender.req_id == req_id) {
-        if (finish_request(sender.slot, req_id, reply_status, caller_owner, pass_cap)) return;
+        if (finish_request(sender.slot, req_id, reply_status, caller_owner, pass_cap, stat_high)) return;
     } else {
         for (uint32_t i : tasks_in(TaskState::kBlocked)) {
-            if (finish_request(i, req_id, reply_status, caller_owner, pass_cap)) return;
+            if (finish_request(i, req_id, reply_status, caller_owner, pass_cap, stat_high)) return;
         }
     }
     close_lost_open(req_id, reply_status, caller_owner);
@@ -959,7 +960,8 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe) {
         pass_cap = cfe.service_idx;
     }
     ++g_ipc_replies;
-    wake_req_waiters(sqe.handle, static_cast<int32_t>(sqe.op_flags), static_cast<uint32_t>(process_idx()), pass_cap);
+    wake_req_waiters(sqe.handle, static_cast<int32_t>(sqe.op_flags), static_cast<uint32_t>(process_idx()), pass_cap,
+                     sqe.aux[0] == abi::kReplyStat ? static_cast<uint32_t>(sqe.aux[1]) << 28 : 0);
     return abi::kErrOk;
 }
 
