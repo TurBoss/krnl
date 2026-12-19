@@ -1174,9 +1174,9 @@ bool vm_query_op(abi::VmCaps* out) {
         out->max_gpa = 1ULL << 48;
     } else if (g_intel_vmx.available) {
         out->backend = abi::kVmBackendIntelVtx;
-        out->caps = abi::kVmCapProtected32 | abi::kVmCapLong64 |
+        // Real mode is native with Unrestricted Guest, or transparently via guest-VM86 on pre-Westmere VT-x.
+        out->caps = abi::kVmCapRealMode | abi::kVmCapProtected32 | abi::kVmCapLong64 |
                     abi::kVmCapCpuid | abi::kVmCapMsr;
-        if (g_intel_vmx.unrestricted_guest) out->caps |= abi::kVmCapRealMode;
         if (g_intel_vmx.ept_available) out->caps |= abi::kVmCapNestedPaging;
         out->revision = g_intel_vmx.vmcs_rev;
         out->max_vcpus = static_cast<uint32_t>(hal::x86::IntelVmx::kMaxVms);
