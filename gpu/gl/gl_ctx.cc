@@ -1491,11 +1491,14 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     const bool accelerated = (g.caps & (abi::kDrmCap3dAccel | abi::kDrmCapPipeHw)) != 0u;
     // A window smaller than the screen is copied, as a flip would replace what is around it
     g.covers = !g.wm_active && g.win_w >= res.width && g.win_h >= res.height;
-    const bool direct = !g.wm_active && accelerated && !wide && color_bpp == 32u && (!double_buffer || (g.covers && (g.caps & abi::kDrmCapHwScanout)));
+    // A partial window can have screen-sized backing buffers. Keep those
+    // out of reserved scanout memory so the tile renderer can copy them.
+    const bool scanout = !g.wm_active && color_bpp == 32u && (g.covers || !(g.caps & abi::kDrmCapPrivateWindow));
+    const bool direct = scanout && accelerated && !wide && (!double_buffer || (g.covers && (g.caps & abi::kDrmCapHwScanout)));
     // The framebuffer itself is linear: windows that flip leave it alone when others are faster
     const bool framebuffer = direct && !(double_buffer && (g.caps & abi::kDrmCapTileScanout));
     gc.flags = abi::kGemFlagVram | (framebuffer ? abi::kGemFlagScanout : 0u);
-    gc.x = abi::kTexUseTarget | (!g.wm_active && (direct || (color_bpp == 32u && (g.caps & abi::kDrmCapHwScanout))) ? abi::kTexUseScanout : 0u);
+    gc.x = abi::kTexUseTarget | (scanout && (direct || (g.caps & abi::kDrmCapHwScanout)) ? abi::kTexUseScanout : 0u);
     abi::DrmResp r0{};
     bool allocated = drm_call(gc, &r0);
     // Another client may own the fixed scanout and the device may have no
@@ -1552,8 +1555,9 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     // scanout buffers can still flip, and glFlush still presents GL_FRONT.
     // The low-memory retry above drops the scanout hint.
     if (g.double_buf && framebuffer && (gc.x & abi::kTexUseScanout) && (g.caps & abi::kDrmCapBufferedFlip)) {
+        g.deferred_mailbox = (g.caps & abi::kDrmCapMailbox) != 0;
         abi::DrmResp spare{};
-        if (drm_call(gc, &spare)) g.spare_bo = spare.handle;
+        if (!g.deferred_mailbox && drm_call(gc, &spare)) g.spare_bo = spare.handle;
     }
     g.cur_buf = g.double_buf ? 1u : 0u;
     g.ready = true;
@@ -1640,6 +1644,7 @@ void glDestroyContext() {
     g.names.release(), g.fb_verts.release();
     debug_release();
     close_bo(g.z_bo);
+    close_bo(g.mailbox_bo);
     close_bo(g.spare_bo);
     if (g.double_buf) close_bo(g.bo[1]);
     close_bo(g.bo[0]);
@@ -1681,21 +1686,46 @@ void glSwapBuffers(bool vsync) {
         wm_pump_events(g);
         return;
     }
+    if (!vsync && g.deferred_mailbox) {
+        // Require real scanout storage. A private fallback cannot be flipped.
+        g.deferred_mailbox = false;
+        abi::DrmReq gc{};
+        gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+        gc.width = g.width; gc.height = g.height; gc.bpp = 32;
+        gc.flags = abi::kGemFlagVram | abi::kGemFlagScanout;
+        gc.x = abi::kTexUseTarget | abi::kTexUseScanout;
+        abi::DrmResp spare{}, extra{};
+        if (drm_call(gc, &spare) && (g.spare_bo = spare.handle) && drm_call(gc, &extra))
+            g.mailbox_bo = extra.handle;
+    }
     cs_reserve(28u);
     cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kPresent, 7u));
     cs_push(g.bo[g.cur_buf]);
     push_window(g);
     const bool buffered = !vsync && g.spare_bo;
-    cs_push(vsync ? abi::kPageFlipFlagVsync : buffered ? abi::kPageFlipFlagBuffered : 0u);
-    flush_cs(true);
+    uint32_t flags = vsync ? abi::kPageFlipFlagVsync : 0u;
+    if (buffered) flags |= abi::kPageFlipFlagBuffered;
+    const bool mailbox = buffered && g.mailbox_bo;
+    if (mailbox) flags |= abi::kPageFlipFlagMailbox;
+    cs_push(flags);
+    uint32_t dropped = 0;
+    flush_cs(true, mailbox ? &dropped : nullptr);
     ++g.swaps;
     if (g.double_buf) g.cur_buf ^= 1u;
     if (buffered) {
         // GL_FRONT now names the submitted frame. Keep its predecessor out
         // of GL_BACK until the server has retired the previous flip.
         const uint32_t old_front = g.bo[g.cur_buf];
+        // A superseded frame never reached the mixer. Reuse it immediately
+        // without advancing the queue of protected display buffers.
+        if (dropped == old_front) return;
         g.bo[g.cur_buf] = g.spare_bo;
-        g.spare_bo = old_front;
+        if (mailbox) {
+            g.spare_bo = g.mailbox_bo;
+            g.mailbox_bo = old_front;
+        } else {
+            g.spare_bo = old_front;
+        }
     }
 }
 

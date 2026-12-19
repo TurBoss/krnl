@@ -7080,6 +7080,7 @@ struct DevMapping {
     hal::PhysAddr pa;
     uint64_t      bytes;
     hal::VirtAddr va;
+    uint64_t reserved = 0; // unmapped VA following the fixed boot frames
 };
 kern::Vec<DevMapping> g_dev_maps;
 kern::SpinLock g_dev_map_lock; // Taken without g_kern_lock from the lock-free aspace_create paths
@@ -7094,8 +7095,8 @@ void dev_maps_forget(hal::AspaceId aspace) {
 bool dev_va_overlaps(hal::AspaceId aspace, hal::VirtAddr va, uint64_t bytes, hal::VirtAddr* next) {
     kern::SpinLockGuard guard(g_dev_map_lock);
     for (const DevMapping& m : g_dev_maps) {
-        if (m.aspace == aspace && va < m.va + m.bytes && m.va < va + bytes) {
-            *next = m.va + static_cast<hal::VirtAddr>(m.bytes);
+        if (m.aspace == aspace && va < m.va + m.bytes + m.reserved && m.va < va + bytes) {
+            *next = m.va + static_cast<hal::VirtAddr>(m.bytes + m.reserved);
             return true;
         }
     }
@@ -7129,7 +7130,8 @@ int32_t dev_map_alloc(Task* t, hal::PhysAddr pa, uint64_t bytes, uint32_t attr, 
     const hal::VirtAddr base = hal_window ? g_boot->dev_vbase : default_mmap_base();
     const hal::VirtAddr end = hal_window ? g_boot->dev_vbase + g_boot->dev_vsize
                                          : user_mmap_limit();
-    if (bytes > static_cast<uint64_t>(end - base)) return abi::kErrNoMem;
+    const uint64_t tail = hal_window && pa && pa == g_boot->fb_spares && g_boot->dma_limit ? bytes : 0;
+    if (bytes + tail > static_cast<uint64_t>(end - base)) return abi::kErrNoMem;
     // 2 MiB alignment for large apertures keeps page-table usage dense.
     const hal::VirtAddr align = !required_va && bytes >= 0x200000u ? 0x200000u : page_sz;
     const size_t pages = static_cast<size_t>(bytes / page_sz);
@@ -7137,9 +7139,9 @@ int32_t dev_map_alloc(Task* t, hal::PhysAddr pa, uint64_t bytes, uint32_t attr, 
     for (;;) {
         va = (va + align - 1u) & ~(align - 1u);
         if (required_va && va != required_va) return abi::kErrNoMem;
-        if (va < base || va > end || static_cast<uint64_t>(end - va) < bytes) return abi::kErrNoMem;
+        if (va < base || va > end || static_cast<uint64_t>(end - va) < bytes + tail) return abi::kErrNoMem;
         hal::VirtAddr next = 0;
-        if (dev_va_overlaps(t->aspace, va, bytes, &next)) {
+        if (dev_va_overlaps(t->aspace, va, bytes + tail, &next)) {
             va = next;
             continue;
         }
@@ -7155,7 +7157,7 @@ int32_t dev_map_alloc(Task* t, hal::PhysAddr pa, uint64_t bytes, uint32_t attr, 
     }
     {
         kern::SpinLockGuard guard(g_dev_map_lock);
-        if (!g_dev_maps.push_back(DevMapping{t->aspace, attr, pa, bytes, va})) return abi::kErrNoMem;
+        if (!g_dev_maps.push_back(DevMapping{t->aspace, attr, pa, bytes, va, tail})) return abi::kErrNoMem;
     }
     for (size_t p = 0; p < pages; ++p) {
         const hal::VirtAddr pva = va + static_cast<hal::VirtAddr>(p) * page_sz;
@@ -7382,7 +7384,58 @@ uint32_t platform_cap(uint32_t kind) {
     return kCapConsole;
 }
 
+// These pages can outlive gpu-srv if it dies during scanout. Keep them
+// pinned until a replacement restores the firmware plane and releases them.
+int32_t scanout_frame(Task* t, const abi::Sqe& sqe) {
+    static hal::PhysAddr frames[2]{};
+    using Op = abi::ScanoutOp;
+    if (!(t->caps & kCapConsole)) return abi::kErrPerm;
+    if (!g_boot->fb_spares || !g_boot->dma_limit || sqe.aux[0] >= 2 ||
+        sqe.aux[1] > static_cast<uint32_t>(Op::Release) || sqe.len != sizeof(uint64_t)) return abi::kErrInval;
+    const auto op = static_cast<Op>(sqe.aux[1]);
+    const size_t span = g_boot->fb_spare_bytes, page = g_boot->page_size;
+    hal::VirtAddr va = 0;
+    {
+        kern::SpinLockGuard guard(g_dev_map_lock);
+        for (const auto& m : g_dev_maps) {
+            if (m.pa != g_boot->fb_spares || m.reserved != 2 * span) continue;
+            if (m.aspace != t->aspace) return abi::kErrPerm;
+            va = m.va + m.bytes + sqe.aux[0] * span;
+        }
+    }
+    if (!va || !span || span % page) return abi::kErrInval;
+    auto& pa = frames[sqe.aux[0]];
+    const size_t pages = span / page;
+    if (op == Op::Acquire) {
+        if (pa) return abi::kErrExists;
+        pa = g_pmm.alloc_contiguous_below(pages, g_boot->dma_limit, 0, kern::PageUse::kKernel);
+        if (!pa) return abi::kErrNoMem;
+        size_t i = 0;
+        for (; i < span; i += page) {
+            g_hal->phys_zero(pa + i, page);
+            if (!g_hal->aspace_map_page(t->aspace, va + i, pa + i,
+                    hal::kMapRead | hal::kMapWrite | hal::kMapDevice | hal::kMapWriteCombine)) break;
+        }
+        if (i != span) {
+            while (i) g_hal->aspace_map_page(t->aspace, va + (i -= page), 0, 0);
+            g_pmm.free_contiguous(pa, pages);
+            pa = 0;
+            return abi::kErrNoMem;
+        }
+    }
+    const uint64_t result = pa;
+    const bool ok = copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &result, sizeof(result));
+    if (pa && (op == Op::Release || (!ok && op == Op::Acquire))) {
+        for (size_t i = 0; i < span; i += page)
+            if (!g_hal->aspace_map_page(t->aspace, va + i, 0, 0)) return abi::kErrInval;
+        g_pmm.free_contiguous(pa, pages);
+        pa = 0;
+    }
+    return ok ? abi::kErrOk : abi::kErrPerm;
+}
+
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
+    if (sqe.op_flags == abi::kDevMapScanout) return scanout_frame(t, sqe);
     if (sqe.op_flags == abi::kDevMapPlatform || sqe.op_flags == abi::kDevMapMediaPresent) {
         const uint64_t index = sqe.aux[0];
         if (index >= g_boot->platform_device_count) return abi::kErrNoEnt;
@@ -7823,6 +7876,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                                   &spare_va, fb_va + bytes) == abi::kErrOk) {
                     info.scanout_dma = g_boot->fb_spares;
                     info.scanout_span = span;
+                    info.scanout_count = 2;
                 }
             }
         }

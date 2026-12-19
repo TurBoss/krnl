@@ -700,6 +700,30 @@ struct ColorClear {
 
 #include "drivers/mali-400/present.h"
 
+// The two optional DE2 frames share the uncached DMA pool with retained
+// tiles. Release idle windows before trying to find contiguous frames.
+// Jobs are synchronous here. Never evict a tile with pending contents.
+bool reclaim_tiles(FbDev*) {
+    if (!device.ready || device.halted) return false;
+    bool freed = false;
+    auto release = [&](auto& slot) {
+        if (slot.cpu && !usr::ring_call(*device.io, usr::make_sqe(abi::OpCode::kUnmap, 0,
+                reinterpret_cast<uintptr_t>(slot.cpu), kDmaSize, 0, 113))) {
+            slot = {};
+            freed = true;
+        }
+    };
+    for (auto& t : colors)
+        for (unsigned i = t.count; i < t.slots.size(); ++i) release(t.slots[i]);
+    for (unsigned i = depth_cache.count; i < DepthCache::kSlots; ++i) release(depth_cache.slots[i]);
+    if (freed) {
+        // Both apertures are rebound by the next job that needs them.
+        for (unsigned off = DepthCache::kAperture; off < kScreenAperture; off += kPageBytes)
+            device.job->table[(off - kGpuVa) / kPageBytes] = 0;
+    }
+    return freed;
+}
+
 uint64_t vertex_draws, host_draws, direct_frames;
 
 void status(FbDev* display, gpu::Vec<char>& out) {
@@ -1149,6 +1173,7 @@ void attach_mali400(abi::IoRing& ring, FbDev& display) {
             display.pipe_raster = raster;
             display.pipe_raster_present = present_tiles;
             display.hw_status = status;
+            if (display.hw_scanout_frame) display.hw_vram_reclaim = reclaim_tiles;
             display.pipe_raster_flush = flush;
             display.pipe_resolve_host = resolve;
             display.pipe_raster_clear = clear;
