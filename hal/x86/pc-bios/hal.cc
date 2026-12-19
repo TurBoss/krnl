@@ -243,6 +243,9 @@ struct alignas(64) Cpu {
     Tss32 df_tss;
     alignas(16) uint8_t df_stack[8192];
     alignas(16) uint8_t stack[16384]; // secondary boot stack, then trap stack
+    uint32_t vm86_host_esp;
+    uint32_t vm86_host_cr3;
+    alignas(16) uint8_t vm86_stack[4096];
 };
 hal::PerCpu<Cpu> g_cpu;
 
@@ -585,8 +588,9 @@ void init_paging_pse() {
     const uint32_t gbit = has_pge ? kPdeGlobal : 0u;
 
     // Identity-map [0, 256 MiB) as Ring-0-only 4 MiB PSE+Global pages (covers kernel + all PMM RAM).
+    // Omit Global on PD[0] (0..4 MiB) so CR3 switches into/out of VM86 always flush 0..1 MiB.
     for (uint32_t i = 0; i < 64; ++i) {
-        g_kern_pd[i] = (i * 0x00400000u) | kPdePresent | kPdeRw | kPdePs4M | gbit;
+        g_kern_pd[i] = (i * 0x00400000u) | kPdePresent | kPdeRw | kPdePs4M | (i == 0 ? 0u : gbit);
     }
     // Map [0xFEC00000, 0xFF000000) uncacheable (PCD) for IOAPIC (0xFEC00000) & LAPIC (0xFEE00000).
     // Map 1-page read/exec-only vDSO at 0xFF000000 (PD[1020]) shared across all user address spaces.
@@ -1618,8 +1622,380 @@ void report_kernel_fault(const TrapFrame& f, uint32_t cpu) {
     hal::x86::fault_report(console_putc, f.vector, cpu, regs, sizeof(regs) / sizeof(regs[0]), esp, user ? 0u : kUserVirtBase);
 }
 
+struct Vm86EntryRegs {
+    uint32_t eax, ebx, ecx, edx, esi, edi, ebp;
+    uint32_t eip, cs, eflags, esp, ss, es, ds, fs, gs;
+};
+
+struct Vm86TrapFrame {
+    uint32_t gs, fs, es, ds;
+    uint32_t edi, esi, ebp, esp_dummy, ebx, edx, ecx, eax;
+    uint32_t vector, error_code;
+    uint32_t eip, cs, eflags, user_esp, user_ss;
+    uint32_t vm86_es, vm86_ds, vm86_fs, vm86_gs;
+};
+
+extern "C" Vm86TrapFrame* hal_vm86_enter(const Vm86EntryRegs* regs, uint32_t vm_cr3, uint32_t* host_esp_slot);
+extern "C" [[noreturn]] void hal_vm86_return(uint32_t host_esp, Vm86TrapFrame* frame);
+
+constexpr size_t kMaxVm86Vms = 4u;
+struct Vm86Vm {
+    bool      used = false;
+    uint32_t* pd = nullptr;
+    uint32_t* pt0 = nullptr; // 0..4 MiB: [0..255] = user guest RAM (<1 MiB), [256..1023] = supervisor kernel
+    bool      vif = false;
+    Vm86EntryRegs regs{};
+};
+Vm86Vm g_vm86_vms[kMaxVm86Vms]{};
+
+bool vm86_read_u8(const Vm86Vm& vm, uint32_t gpa, uint8_t* out) {
+    if (!vm.pt0 || gpa >= 0x100000u) return false;
+    const uint32_t pte = vm.pt0[gpa >> 12];
+    if ((pte & 1u) == 0u) return false;
+    const uint32_t pa = (pte & ~0xFFFu) | (gpa & 0xFFFu);
+    if (pa >= kUserVirtBase) return false;
+    *out = *reinterpret_cast<const uint8_t*>(pa);
+    return true;
+}
+
+bool vm86_write_u16(const Vm86Vm& vm, uint32_t gpa, uint16_t val) {
+    if (!vm.pt0 || gpa + 1u >= 0x100000u) return false;
+    const uint32_t pte0 = vm.pt0[gpa >> 12];
+    const uint32_t pte1 = vm.pt0[(gpa + 1u) >> 12];
+    if ((pte0 & 3u) != 3u || (pte1 & 3u) != 3u) return false;
+    const uint32_t pa0 = (pte0 & ~0xFFFu) | (gpa & 0xFFFu);
+    const uint32_t pa1 = (pte1 & ~0xFFFu) | ((gpa + 1u) & 0xFFFu);
+    if (pa0 >= kUserVirtBase || pa1 >= kUserVirtBase) return false;
+    *reinterpret_cast<uint8_t*>(pa0) = static_cast<uint8_t>(val & 0xFFu);
+    *reinterpret_cast<uint8_t*>(pa1) = static_cast<uint8_t>(val >> 8);
+    return true;
+}
+
+bool vm86_read_u16(const Vm86Vm& vm, uint32_t gpa, uint16_t* out) {
+    uint8_t lo = 0, hi = 0;
+    if (!vm86_read_u8(vm, gpa, &lo) || !vm86_read_u8(vm, gpa + 1u, &hi)) return false;
+    *out = static_cast<uint16_t>(lo) | (static_cast<uint16_t>(hi) << 8);
+    return true;
+}
+
+bool vm_query_op(abi::VmCaps* out) {
+    if (!out) return false;
+    *out = abi::VmCaps{};
+    out->svm_available = 1u;
+    out->npt_available = 1u;
+    out->svm_rev = 0x86u; // VM86 backend on 32-bit x86
+    out->max_asid = static_cast<uint32_t>(kMaxVm86Vms);
+    return true;
+}
+
+int32_t vm_create_op() {
+    if (!g_callbacks || !g_callbacks->alloc_pt_page || !g_callbacks->free_pt_page) return -1;
+    for (size_t i = 0; i < kMaxVm86Vms; ++i) {
+        if (g_vm86_vms[i].used) continue;
+        const hal::PhysAddr pd_pa = g_callbacks->alloc_pt_page();
+        const hal::PhysAddr pt_pa = g_callbacks->alloc_pt_page();
+        if (!pd_pa || !pt_pa || !phys_ptr(pd_pa) || !phys_ptr(pt_pa)) {
+            if (pd_pa) g_callbacks->free_pt_page(pd_pa);
+            if (pt_pa) g_callbacks->free_pt_page(pt_pa);
+            return -1;
+        }
+        auto* pd = reinterpret_cast<uint32_t*>(phys_ptr(pd_pa));
+        auto* pt = reinterpret_cast<uint32_t*>(phys_ptr(pt_pa));
+        for (size_t j = 0; j < 1024; ++j) pd[j] = 0;
+        for (size_t j = 1; j < 64; ++j) pd[j] = g_kern_pd[j];
+        pd[kApicPdeIdx] = g_kern_pd[kApicPdeIdx];
+        pd[kVdsoPdeIdx] = g_kern_pd[kVdsoPdeIdx];
+
+        for (size_t j = 0; j < 256; ++j) pt[j] = 0; // 0..1 MiB: guest RAM (unmapped initially)
+        for (size_t j = 256; j < 1024; ++j) {
+            pt[j] = static_cast<uint32_t>(j << 12) | 0x3u; // 1..4 MiB: supervisor kernel identity map
+        }
+        pd[0] = static_cast<uint32_t>(pt_pa) | 0x7u; // Present | RW | User (PTEs enforce U/S)
+
+        Vm86Vm& vm = g_vm86_vms[i];
+        vm = Vm86Vm{};
+        vm.used = true;
+        vm.pd = pd;
+        vm.pt0 = pt;
+        vm.vif = false;
+        vm.regs.eflags = 0x00020202u; // VM=1, IF=1, IOPL=0, bit1=1
+        vm.regs.eip = 0x0000u;
+        vm.regs.esp = 0x7000u;
+        return static_cast<int32_t>(i + 1u);
+    }
+    return -1;
+}
+
+void vm_destroy_op(int32_t vm_id) {
+    if (vm_id < 1 || static_cast<size_t>(vm_id) > kMaxVm86Vms) return;
+    Vm86Vm& vm = g_vm86_vms[static_cast<size_t>(vm_id - 1)];
+    if (!vm.used) return;
+    if (g_callbacks && g_callbacks->free_pt_page) {
+        if (vm.pt0) g_callbacks->free_pt_page(static_cast<hal::PhysAddr>(reinterpret_cast<uintptr_t>(vm.pt0)));
+        if (vm.pd)  g_callbacks->free_pt_page(static_cast<hal::PhysAddr>(reinterpret_cast<uintptr_t>(vm.pd)));
+    }
+    vm = Vm86Vm{};
+}
+
+bool vm_map_page_op(int32_t vm_id, uint64_t gpa, hal::PhysAddr hpa, bool writable) {
+    if (vm_id < 1 || static_cast<size_t>(vm_id) > kMaxVm86Vms) return false;
+    Vm86Vm& vm = g_vm86_vms[static_cast<size_t>(vm_id - 1)];
+    if (!vm.used || !vm.pt0) return false;
+    if ((gpa & 0xFFFu) != 0 || (hpa & 0xFFFu) != 0 || gpa >= 0x100000ULL || hpa >= 0x100000000ULL) return false;
+    vm.pt0[static_cast<size_t>(gpa >> 12)] = static_cast<uint32_t>(hpa) | 0x5u | (writable ? 0x2u : 0u);
+    return true;
+}
+
+bool vm_get_regs_op(int32_t vm_id, abi::VmRegs* out) {
+    if (!out || vm_id < 1 || static_cast<size_t>(vm_id) > kMaxVm86Vms) return false;
+    const Vm86Vm& vm = g_vm86_vms[static_cast<size_t>(vm_id - 1)];
+    if (!vm.used) return false;
+    *out = abi::VmRegs{};
+    out->rax = vm.regs.eax; out->rbx = vm.regs.ebx; out->rcx = vm.regs.ecx; out->rdx = vm.regs.edx;
+    out->rsi = vm.regs.esi; out->rdi = vm.regs.edi; out->rbp = vm.regs.ebp; out->rsp = vm.regs.esp;
+    out->rip = vm.regs.eip;
+    out->rflags = (vm.regs.eflags & ~0x200u) | (vm.vif ? 0x200u : 0u);
+    out->cs = {static_cast<uint16_t>(vm.regs.cs), 0x009Bu, 0xFFFFu, static_cast<uint64_t>(vm.regs.cs & 0xFFFFu) << 4};
+    out->ds = {static_cast<uint16_t>(vm.regs.ds), 0x0093u, 0xFFFFu, static_cast<uint64_t>(vm.regs.ds & 0xFFFFu) << 4};
+    out->es = {static_cast<uint16_t>(vm.regs.es), 0x0093u, 0xFFFFu, static_cast<uint64_t>(vm.regs.es & 0xFFFFu) << 4};
+    out->ss = {static_cast<uint16_t>(vm.regs.ss), 0x0093u, 0xFFFFu, static_cast<uint64_t>(vm.regs.ss & 0xFFFFu) << 4};
+    return true;
+}
+
+bool vm_set_regs_op(int32_t vm_id, const abi::VmRegs& in) {
+    if (vm_id < 1 || static_cast<size_t>(vm_id) > kMaxVm86Vms) return false;
+    Vm86Vm& vm = g_vm86_vms[static_cast<size_t>(vm_id - 1)];
+    if (!vm.used) return false;
+    vm.regs.eax = static_cast<uint32_t>(in.rax);
+    vm.regs.ebx = static_cast<uint32_t>(in.rbx);
+    vm.regs.ecx = static_cast<uint32_t>(in.rcx);
+    vm.regs.edx = static_cast<uint32_t>(in.rdx);
+    vm.regs.esi = static_cast<uint32_t>(in.rsi);
+    vm.regs.edi = static_cast<uint32_t>(in.rdi);
+    vm.regs.ebp = static_cast<uint32_t>(in.rbp);
+    vm.regs.esp = static_cast<uint32_t>(in.rsp) & 0xFFFFu;
+    vm.regs.eip = static_cast<uint32_t>(in.rip) & 0xFFFFu;
+    vm.regs.cs  = in.cs.selector;
+    vm.regs.ds  = in.ds.selector;
+    vm.regs.es  = in.es.selector;
+    vm.regs.ss  = in.ss.selector;
+    vm.vif = (in.rflags & 0x200ULL) != 0ULL;
+    // Hardware VM86 always runs with VM=1, IF=1 (so host IRQs work), IOPL=0 (so I/O & flags trap).
+    vm.regs.eflags = (static_cast<uint32_t>(in.rflags) & 0x00000CD5u) | 0x00020202u;
+    return true;
+}
+
+bool vm_run_op(int32_t vm_id, abi::VmExit* out) {
+    if (!out || vm_id < 1 || static_cast<size_t>(vm_id) > kMaxVm86Vms) return false;
+    Vm86Vm& vm = g_vm86_vms[static_cast<size_t>(vm_id - 1)];
+    if (!vm.used || !vm.pd) return false;
+
+    Cpu& me = this_cpu();
+    uint32_t host_cr3 = 0;
+    asm volatile("mov %%cr3, %0" : "=r"(host_cr3));
+
+    for (uint32_t host_loops = 0; host_loops < 64u; ++host_loops) {
+        const uint32_t saved_esp0 = me.tss.cpu.esp0;
+        const uint16_t saved_iomap = me.tss.cpu.iomap_base;
+        me.tss.cpu.esp0 = reinterpret_cast<uint32_t>(&me.vm86_stack[sizeof(me.vm86_stack)]);
+        me.tss.cpu.iomap_base = static_cast<uint16_t>(sizeof(IoTss32)); // block direct I/O in VM86
+        me.vm86_host_cr3 = host_cr3;
+
+        vm.regs.eflags = (vm.regs.eflags & 0x00000CD5u) | 0x00020202u;
+        Vm86TrapFrame* f = hal_vm86_enter(&vm.regs, reinterpret_cast<uint32_t>(vm.pd), &me.vm86_host_esp);
+
+        me.tss.cpu.esp0 = saved_esp0;
+        me.tss.cpu.iomap_base = saved_iomap;
+
+        // Copy updated VM86 guest state back
+        vm.regs.eax = f->eax; vm.regs.ebx = f->ebx; vm.regs.ecx = f->ecx; vm.regs.edx = f->edx;
+        vm.regs.esi = f->esi; vm.regs.edi = f->edi; vm.regs.ebp = f->ebp;
+        vm.regs.esp = f->user_esp & 0xFFFFu;
+        vm.regs.eip = f->eip & 0xFFFFu;
+        vm.regs.cs  = f->cs & 0xFFFFu;
+        vm.regs.ss  = f->user_ss & 0xFFFFu;
+        vm.regs.es  = f->vm86_es & 0xFFFFu;
+        vm.regs.ds  = f->vm86_ds & 0xFFFFu;
+        vm.regs.fs  = f->vm86_fs & 0xFFFFu;
+        vm.regs.gs  = f->vm86_gs & 0xFFFFu;
+        vm.regs.eflags = (f->eflags & 0x00000CD5u) | 0x00020202u;
+
+        // Hardware IRQ / timer while inside VM86: service EOI cleanly on host and resume guest
+        if (f->vector == 0xF0) {
+            g_lapic.eoi();
+            if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(me.id);
+            continue;
+        }
+        if (f->vector == 0xF1) {
+            g_lapic.eoi();
+            g_clock.check(me.clock_checked);
+            if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+            continue;
+        }
+        if (f->vector == 0x20) {
+            if (g_ioapic.active()) g_lapic.eoi();
+            else outb(kPic1Cmd, 0x20);
+            if (ref_active()) g_clock.check(me.clock_checked);
+            if (!(g_hpet.active && g_lapic_timer.active()) && g_callbacks && g_callbacks->on_timer_tick) {
+                g_callbacks->on_timer_tick();
+            }
+            continue;
+        }
+        if (f->vector >= 0x20u) {
+            if (g_ioapic.active()) g_lapic.eoi();
+            else {
+                if (f->vector >= 0x28u && f->vector < 0x30u) outb(kPic2Cmd, 0x20);
+                outb(kPic1Cmd, 0x20);
+            }
+            continue;
+        }
+
+        *out = abi::VmExit{};
+        if (f->vector == 14u) { // #PF
+            uint32_t cr2 = 0;
+            asm volatile("mov %%cr2, %0" : "=r"(cr2));
+            out->exitcode = abi::kVmExitNpf;
+            out->exitinfo1 = f->error_code;
+            out->exitinfo2 = cr2;
+            return true;
+        }
+        if (f->vector != 13u) { // Other exception
+            out->exitcode = abi::kVmExitInvalid;
+            out->exitinfo1 = f->vector;
+            out->exitinfo2 = f->error_code;
+            return true;
+        }
+
+        // #GP(0) in VM86: decode sensitive instruction at CS:IP
+        uint32_t ip = vm.regs.eip & 0xFFFFu;
+        const uint32_t cs_base = (vm.regs.cs & 0xFFFFu) << 4;
+        uint8_t op = 0;
+        bool op32 = false;
+        uint32_t len = 0;
+        if (!vm86_read_u8(vm, cs_base + ip, &op)) {
+            out->exitcode = abi::kVmExitNpf;
+            out->exitinfo2 = cs_base + ip;
+            return true;
+        }
+        if (op == 0x66u) {
+            op32 = true;
+            ++len;
+            if (!vm86_read_u8(vm, cs_base + ((ip + len) & 0xFFFFu), &op)) {
+                out->exitcode = abi::kVmExitNpf;
+                out->exitinfo2 = cs_base + ((ip + len) & 0xFFFFu);
+                return true;
+            }
+        }
+        ++len;
+
+        // In-kernel emulation of virtual IF & flag instructions
+        if (op == 0xFAu) { vm.vif = false; vm.regs.eip = (ip + len) & 0xFFFFu; continue; } // CLI
+        if (op == 0xFBu) { vm.vif = true;  vm.regs.eip = (ip + len) & 0xFFFFu; continue; } // STI
+        if (op == 0x9Cu) { // PUSHF
+            const uint16_t sp = static_cast<uint16_t>((vm.regs.esp - 2u) & 0xFFFFu);
+            const uint16_t fl = static_cast<uint16_t>((vm.regs.eflags & 0x0DD5u) | (vm.vif ? 0x200u : 0u) | 0x2u);
+            if (!vm86_write_u16(vm, ((vm.regs.ss & 0xFFFFu) << 4) + sp, fl)) {
+                out->exitcode = abi::kVmExitNpf;
+                return true;
+            }
+            vm.regs.esp = sp;
+            vm.regs.eip = (ip + len) & 0xFFFFu;
+            continue;
+        }
+        if (op == 0x9Du) { // POPF
+            const uint16_t sp = static_cast<uint16_t>(vm.regs.esp & 0xFFFFu);
+            uint16_t fl = 0;
+            if (!vm86_read_u16(vm, ((vm.regs.ss & 0xFFFFu) << 4) + sp, &fl)) {
+                out->exitcode = abi::kVmExitNpf;
+                return true;
+            }
+            vm.regs.esp = (sp + 2u) & 0xFFFFu;
+            vm.vif = (fl & 0x200u) != 0u;
+            vm.regs.eflags = (static_cast<uint32_t>(fl) & 0x00000CD5u) | 0x00020202u;
+            vm.regs.eip = (ip + len) & 0xFFFFu;
+            continue;
+        }
+        if (op == 0xCFu) { // IRET
+            const uint32_t ss_base = (vm.regs.ss & 0xFFFFu) << 4;
+            const uint16_t sp = static_cast<uint16_t>(vm.regs.esp & 0xFFFFu);
+            uint16_t new_ip = 0, new_cs = 0, new_fl = 0;
+            if (!vm86_read_u16(vm, ss_base + sp, &new_ip) ||
+                !vm86_read_u16(vm, ss_base + ((sp + 2u) & 0xFFFFu), &new_cs) ||
+                !vm86_read_u16(vm, ss_base + ((sp + 4u) & 0xFFFFu), &new_fl)) {
+                out->exitcode = abi::kVmExitNpf;
+                return true;
+            }
+            vm.regs.esp = (sp + 6u) & 0xFFFFu;
+            vm.regs.eip = new_ip;
+            vm.regs.cs  = new_cs;
+            vm.vif = (new_fl & 0x200u) != 0u;
+            vm.regs.eflags = (static_cast<uint32_t>(new_fl) & 0x00000CD5u) | 0x00020202u;
+            continue;
+        }
+
+        // HLT
+        if (op == 0xF4u) {
+            vm.regs.eip = (ip + len) & 0xFFFFu;
+            out->exitcode = abi::kVmExitHlt;
+            return true;
+        }
+        // INT imm8
+        if (op == 0xCDu) {
+            uint8_t vec = 0;
+            if (!vm86_read_u8(vm, cs_base + ((ip + len) & 0xFFFFu), &vec)) {
+                out->exitcode = abi::kVmExitNpf;
+                return true;
+            }
+            vm.regs.eip = (ip + len + 1u) & 0xFFFFu;
+            out->exitcode = abi::kVmExitInt;
+            out->exitinfo1 = vec;
+            return true;
+        }
+        // I/O instructions: IN/OUT
+        if (op == 0xEEu || op == 0xEFu || op == 0xECu || op == 0xEDu ||
+            op == 0xE6u || op == 0xE7u || op == 0xE4u || op == 0xE5u) {
+            uint16_t port = static_cast<uint16_t>(vm.regs.edx & 0xFFFFu);
+            const bool is_imm = (op == 0xE6u || op == 0xE7u || op == 0xE4u || op == 0xE5u);
+            if (is_imm) {
+                uint8_t imm = 0;
+                if (!vm86_read_u8(vm, cs_base + ((ip + len) & 0xFFFFu), &imm)) {
+                    out->exitcode = abi::kVmExitNpf;
+                    return true;
+                }
+                port = imm;
+                ++len;
+            }
+            const bool is_in = (op == 0xECu || op == 0xEDu || op == 0xE4u || op == 0xE5u);
+            const bool is_byte = (op == 0xEEu || op == 0xECu || op == 0xE6u || op == 0xE4u);
+            vm.regs.eip = (ip + len) & 0xFFFFu;
+            out->exitcode = abi::kVmExitIoio;
+            out->io_is_in = is_in ? 1u : 0u;
+            out->io_size = is_byte ? 1u : (op32 ? 4u : 2u);
+            out->io_port = port;
+            out->io_data = is_byte ? (vm.regs.eax & 0xFFu) : (op32 ? vm.regs.eax : (vm.regs.eax & 0xFFFFu));
+            return true;
+        }
+
+        out->exitcode = abi::kVmExitInvalid;
+        out->exitinfo1 = op;
+        out->exitinfo2 = cs_base + ip;
+        return true;
+    }
+
+    *out = abi::VmExit{};
+    out->exitcode = abi::kVmExitInvalid;
+    return true;
+}
+
 extern "C" void hal_trap_handler(TrapFrame* frame) {
     Cpu& me = this_cpu();
+    if ((frame->eflags & (1u << 17)) != 0u && me.vm86_host_esp != 0u) {
+        const uint32_t host_esp = me.vm86_host_esp;
+        const uint32_t host_cr3 = me.vm86_host_cr3;
+        me.vm86_host_esp = 0u;
+        asm volatile("mov %0, %%cr3" : : "r"(host_cr3) : "memory");
+        hal_vm86_return(host_esp, reinterpret_cast<Vm86TrapFrame*>(frame));
+    }
     const bool from_user = (frame->cs & 3u) == 3u;
     if (frame->vector != 0xF1 && frame->vector != 0x20) crumb(me.id, kCrumbTrap, frame->vector | (from_user ? 0x100u : 0u), frame->eip);
     if (from_user && me.task) *me.task = *frame;
@@ -1885,6 +2261,13 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
             return g_mtrr.add(base, size, static_cast<hal::x86::MtrrType>(type));
         },
         .mtrr_del = [](int32_t handle) -> bool { return g_mtrr.del(handle); },
+        .vm_query = vm_query_op,
+        .vm_create = vm_create_op,
+        .vm_destroy = vm_destroy_op,
+        .vm_map_page = vm_map_page_op,
+        .vm_get_regs = vm_get_regs_op,
+        .vm_set_regs = vm_set_regs_op,
+        .vm_run = vm_run_op,
     };
 
     (void)&probe_virtio_pci_io;

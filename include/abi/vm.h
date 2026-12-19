@@ -26,6 +26,7 @@ constexpr uint64_t kVmExitMsr      = 0x7CULL;
 constexpr uint64_t kVmExitShutdown = 0x7FULL;
 constexpr uint64_t kVmExitVmmcall  = 0x81ULL;
 constexpr uint64_t kVmExitNpf      = 0x400ULL;
+constexpr uint64_t kVmExitInt      = 0x1001ULL; // Software INT n (VM86: exitinfo1 = vector)
 constexpr uint64_t kVmExitInvalid  = 0xFFFFFFFFFFFFFFFFULL;
 
 struct VmCaps {
