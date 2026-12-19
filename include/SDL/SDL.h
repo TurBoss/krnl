@@ -208,8 +208,13 @@ enum {
     SDL_WINDOWEVENT_NONE = 0,
     SDL_WINDOWEVENT_SHOWN = 1,
     SDL_WINDOWEVENT_EXPOSED = 3,
+    SDL_WINDOWEVENT_RESIZED = 5,
+    SDL_WINDOWEVENT_SIZE_CHANGED = 6,
+    SDL_WINDOWEVENT_MAXIMIZED = 8,
+    SDL_WINDOWEVENT_RESTORED = 9,
     SDL_WINDOWEVENT_FOCUS_GAINED = 12,
     SDL_WINDOWEVENT_FOCUS_LOST = 13,
+    SDL_WINDOWEVENT_CLOSE = 14,
 };
 
 typedef struct SDL_Keysym {
@@ -224,6 +229,8 @@ typedef struct SDL_WindowEvent {
     Uint32 timestamp;
     Uint32 windowID;
     Uint8  event;
+    Sint32 data1;
+    Sint32 data2;
 } SDL_WindowEvent;
 
 typedef struct SDL_KeyboardEvent {

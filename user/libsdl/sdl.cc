@@ -487,6 +487,16 @@ int SDL_PollEvent(SDL_Event* event) {
             event->window.event = we.a ? SDL_WINDOWEVENT_FOCUS_GAINED : SDL_WINDOWEVENT_FOCUS_LOST;
             return 1;
         }
+        if (wt == abi::WmEvType::kResize && we.a > 0 && we.b > 0) {
+            g_win.w = we.a;
+            g_win.h = we.b;
+            event->type = SDL_WINDOWEVENT;
+            event->window.type = SDL_WINDOWEVENT;
+            event->window.event = SDL_WINDOWEVENT_RESIZED;
+            event->window.data1 = we.a;
+            event->window.data2 = we.b;
+            return 1;
+        }
         if (wt == abi::WmEvType::kKey) {
             abi::InputEvent ie{};
             ie.type = static_cast<uint16_t>(abi::InputEvType::kKey);

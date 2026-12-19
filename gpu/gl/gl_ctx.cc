@@ -1145,11 +1145,103 @@ void glWindowTitle(const char* title) {
     }
     g_win_title[i] = '\0';
 }
+static bool wm_attach_slot(GlContext& g, uint32_t slot, uint32_t bo_handle);
+
+static void wm_resize_buffers(GlContext& g, uint32_t new_w, uint32_t new_h) {
+    if (!g.wm_active || new_w < 32u || new_h < 32u) return;
+    if (new_w == g.win_w && new_h == g.win_h) return;
+    const uint32_t bw = (new_w + 63u) & ~63u;
+    const uint32_t bh = new_h;
+    abi::DrmReq gc{};
+    gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+    gc.flags = abi::kGemFlagVram;
+    gc.width = bw; gc.height = bh; gc.bpp = 32u; gc.x = abi::kTexUseTarget;
+    abi::DrmResp r0{}, r1{};
+    if (!drm_call(gc, &r0) || r0.handle == 0u) return;
+    uint32_t new_bo0 = r0.handle, new_bo1 = r0.handle;
+    if (g.double_buf) {
+        if (drm_call(gc, &r1) && r1.handle != 0u) new_bo1 = r1.handle;
+        else {
+            abi::DrmReq cl{}; cl.op = static_cast<uint32_t>(abi::DrmOp::kGemClose); cl.handle = new_bo0;
+            abi::DrmResp clr{}; (void)drm_call(cl, &clr);
+            return;
+        }
+    }
+    uint32_t new_z = 0u;
+    if (g.z_bo != 0u) {
+        abi::DrmReq zgc{};
+        zgc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+        zgc.flags = abi::kGemFlagVram | (g.z_is_24s8 ? abi::kGemFlagDepth24S8 : abi::kGemFlagDepth);
+        zgc.width = bw; zgc.height = bh; zgc.bpp = g.z_is_24s8 ? 32u : 16u; zgc.x = abi::kTexUseDepth;
+        abi::DrmResp zr{};
+        if (drm_call(zgc, &zr) && zr.handle != 0u) new_z = zr.handle;
+    }
+    if (!wm_attach_slot(g, 0u, new_bo0) || (g.double_buf && !wm_attach_slot(g, 1u, new_bo1))) {
+        auto close_h = [](uint32_t h) {
+            if (!h) return;
+            abi::DrmReq cl{}; cl.op = static_cast<uint32_t>(abi::DrmOp::kGemClose); cl.handle = h;
+            abi::DrmResp clr{}; (void)drm_call(cl, &clr);
+        };
+        close_h(new_bo0);
+        if (new_bo1 != new_bo0) close_h(new_bo1);
+        close_h(new_z);
+        return;
+    }
+    auto close_old = [](uint32_t h) {
+        if (!h || h == abi::kDrmHandleScanout) return;
+        abi::DrmReq cl{}; cl.op = static_cast<uint32_t>(abi::DrmOp::kGemClose); cl.handle = h;
+        abi::DrmResp clr{}; (void)drm_call(cl, &clr);
+    };
+    const uint32_t old0 = g.bo[0], old1 = g.double_buf ? g.bo[1] : 0u, oldz = g.z_bo;
+    g.bo[0] = new_bo0;
+    g.bo[1] = new_bo1;
+    if (new_z != 0u) g.z_bo = new_z;
+    g.win_w = new_w;
+    g.win_h = new_h;
+    g.width = bw;
+    g.height = bh;
+    g.vp = ViewportState{0.0f, 0.0f, static_cast<float>(g.win_w), static_cast<float>(g.win_h), 0.0f, 1.0f};
+    g.sc_gl[0] = 0; g.sc_gl[1] = 0;
+    g.sc_gl[2] = static_cast<int32_t>(g.win_w);
+    g.sc_gl[3] = static_cast<int32_t>(g.win_h);
+    views_init(g);
+    fb_apply_coords();
+    g.state_dirty = true;
+    close_old(old0);
+    if (old1 && old1 != old0) close_old(old1);
+    if (new_z != 0u && oldz) close_old(oldz);
+}
+
+static void wm_pump_events(GlContext& g) {
+    if (!g.ready || !g.wm_active || g.wm_fd < 0) return;
+    abi::WmEvent tmp[8]{};
+    const int32_t n = usr::p9_read(g.ring, g.wm_fd, reinterpret_cast<char*>(tmp), sizeof(tmp));
+    const size_t cnt = (n > 0) ? static_cast<size_t>(n) / sizeof(abi::WmEvent) : 0u;
+    uint32_t pending_rw = 0u, pending_rh = 0u;
+    for (size_t i = 0; i < cnt; ++i) {
+        if (static_cast<abi::WmEvType>(tmp[i].type) == abi::WmEvType::kResize && tmp[i].a > 0 && tmp[i].b > 0) {
+            pending_rw = static_cast<uint32_t>(tmp[i].a);
+            pending_rh = static_cast<uint32_t>(tmp[i].b);
+        }
+        if (static_cast<uint8_t>(g.wm_ev_tail - g.wm_ev_head) >= 16u) ++g.wm_ev_head;
+        g.wm_ev_buf[g.wm_ev_tail & 15u] = tmp[i];
+        ++g.wm_ev_tail;
+    }
+    if (pending_rw && pending_rh) wm_resize_buffers(g, pending_rw, pending_rh);
+}
+
 int glPollWmEvent(void* ev_out, unsigned int max_bytes) {
     GlContext& g = ctx();
     if (!g.ready || !g.wm_active || g.wm_fd < 0 || !ev_out || max_bytes < sizeof(abi::WmEvent)) return 0;
-    const int32_t n = usr::p9_read(g.ring, g.wm_fd, static_cast<char*>(ev_out), max_bytes);
-    return n > 0 ? n : 0;
+    wm_pump_events(g);
+    size_t written = 0u;
+    auto* dst = static_cast<char*>(ev_out);
+    while (g.wm_ev_head != g.wm_ev_tail && written + sizeof(abi::WmEvent) <= max_bytes) {
+        __builtin_memcpy(dst + written, &g.wm_ev_buf[g.wm_ev_head & 15u], sizeof(abi::WmEvent));
+        ++g.wm_ev_head;
+        written += sizeof(abi::WmEvent);
+    }
+    return static_cast<int>(written);
 }
 
 static int32_t wm_call(GlContext& g, const abi::WmReq& req, int32_t pass_fd = -1) {
@@ -1563,6 +1655,7 @@ void glSwapBuffers(bool vsync) {
         (void)wm_call(g, creq);
         ++g.swaps;
         if (g.double_buf) g.cur_buf ^= 1u;
+        wm_pump_events(g);
         return;
     }
     cs_reserve(28u);

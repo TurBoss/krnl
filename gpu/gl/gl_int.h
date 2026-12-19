@@ -789,6 +789,8 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     int32_t   wm_fd;                // /wm/session fd when composited by wm-srv (-1 = direct scanout)
     uint32_t  wm_win_id;            // compositor window ID
     bool      wm_active;            // true when presenting through wm-srv
+    abi::WmEvent wm_ev_buf[16];     // buffered WM events so glSwapBuffers can handle kResize without dropping SDL events
+    uint8_t   wm_ev_head, wm_ev_tail;
 
     // Error & queries
     GLenum    last_error;

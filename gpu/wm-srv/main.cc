@@ -23,6 +23,11 @@ constexpr uint32_t kFocusBorderRgb = 0x5A8BC0u;
 constexpr uint32_t kBorderRgb     = 0x465468u;
 constexpr uint32_t kCloseBtnFocusRgb = 0xC04848u;
 constexpr uint32_t kCloseBtnIdleRgb  = 0x623A3Au;
+constexpr uint32_t kMaxBtnFocusRgb   = 0x3A7CA5u;
+constexpr uint32_t kMaxBtnIdleRgb    = 0x3A4556u;
+constexpr uint32_t kGripRgb          = 0x7A90ACu;
+constexpr uint32_t kMinWinW          = 160u;
+constexpr uint32_t kMinWinH          = 120u;
 constexpr uint32_t kTitleTextFocusRgb = 0xFFFFFFu;
 constexpr uint32_t kTitleTextIdleRgb  = 0xA8B4C4u;
 constexpr uint32_t kClientBgRgb   = 0x10141Eu;
@@ -76,6 +81,8 @@ struct Window {
     uint32_t flags = abi::kWmFlagOpaque;
     int32_t  x = 24, y = 36;  // client content top-left
     uint32_t w = 320, h = 240;
+    int32_t  saved_x = 24, saved_y = 36;
+    uint32_t saved_w = 320, saved_h = 240;
     uint32_t bo[2]{0u, 0u};   // imported GEM handles (double-buffered)
     uint32_t bo_w[2]{0u, 0u};
     uint32_t bo_h[2]{0u, 0u};
@@ -87,6 +94,16 @@ struct Window {
     uint32_t ev_tail = 0u;
 
     void push_event(const abi::WmEvent& ev) {
+        // Coalesce consecutive resize or pointer-move events so live dragging never overflows the queue.
+        if (ev_tail > ev_head &&
+            (ev.type == static_cast<uint16_t>(abi::WmEvType::kResize) ||
+             ev.type == static_cast<uint16_t>(abi::WmEvType::kPointerMove))) {
+            abi::WmEvent& prev = evq[(ev_tail - 1u) % kMaxWinEvents];
+            if (prev.type == ev.type && prev.win_id == ev.win_id) {
+                prev = ev;
+                return;
+            }
+        }
         if (ev_tail - ev_head >= kMaxWinEvents) ++ev_head; // drop oldest on overflow
         evq[ev_tail % kMaxWinEvents] = ev;
         ++ev_tail;
@@ -115,6 +132,18 @@ struct Window {
         const wm::Rect fr = frame_rect();
         return wm::Rect::xywh(fr.x1 - 18, fr.y0 + 4, 14, 14);
     }
+
+    wm::Rect max_btn_rect() const {
+        if (flags & abi::kWmFlagBorderless) return wm::Rect{};
+        const wm::Rect fr = frame_rect();
+        return wm::Rect::xywh(fr.x1 - 36, fr.y0 + 4, 14, 14);
+    }
+
+    wm::Rect resize_grip_rect() const {
+        if (flags & abi::kWmFlagBorderless) return wm::Rect{};
+        const wm::Rect fr = frame_rect();
+        return wm::Rect{fr.x1 - 14, fr.y1 - 14, fr.x1, fr.y1};
+    }
 };
 
 struct Compositor {
@@ -137,6 +166,9 @@ struct Compositor {
     int32_t      cur_x = 320, cur_y = 240;
     uint32_t     drag_win_id = 0u;
     int32_t      drag_off_x = 0, drag_off_y = 0;
+    uint32_t     resize_win_id = 0u;
+    int32_t      resize_start_x = 0, resize_start_y = 0;
+    uint32_t     resize_orig_w = 0u, resize_orig_h = 0u;
     uint32_t     input_retry_ticks = 0u;
     uint32_t     font_h = 0u;
     uint8_t      font_glyphs[128u * 16u]{};
@@ -261,6 +293,7 @@ struct Compositor {
 
     void remove_from_z(uint32_t idx) {
         if (drag_win_id == wins[idx].id) drag_win_id = 0u;
+        if (resize_win_id == wins[idx].id) resize_win_id = 0u;
         for (size_t i = 0; i < z_count; ++i) {
             if (z_order[i] == idx) {
                 for (size_t j = i + 1u; j < z_count; ++j) z_order[j - 1u] = z_order[j];
@@ -446,6 +479,47 @@ struct Compositor {
         return -1;
     }
 
+    void clamp_size(uint32_t& rw, uint32_t& rh) const {
+        const uint32_t max_w = (width > 2u * kBorder) ? (width - 2u * kBorder) : width;
+        const uint32_t max_h = (height > kTitleH + kBorder) ? (height - kTitleH - kBorder) : height;
+        if (rw < kMinWinW) rw = kMinWinW;
+        if (rh < kMinWinH) rh = kMinWinH;
+        if (rw > max_w) rw = max_w;
+        if (rh > max_h) rh = max_h;
+    }
+
+    void resize_window_idx(uint32_t idx, uint32_t new_w, uint32_t new_h) {
+        Window& w = wins[idx];
+        clamp_size(new_w, new_h);
+        if (w.w == new_w && w.h == new_h) return;
+        w.w = new_w;
+        w.h = new_h;
+        w.push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kResize), 0, w.id,
+                                  static_cast<int32_t>(w.w), static_cast<int32_t>(w.h), 0, 0});
+    }
+
+    void toggle_maximize(uint32_t idx) {
+        Window& w = wins[idx];
+        if (w.flags & abi::kWmFlagMaximized) {
+            w.flags &= ~abi::kWmFlagMaximized;
+            w.x = w.saved_x;
+            w.y = w.saved_y;
+            resize_window_idx(idx, w.saved_w, w.saved_h);
+        } else {
+            w.saved_x = w.x;
+            w.saved_y = w.y;
+            w.saved_w = w.w;
+            w.saved_h = w.h;
+            w.flags |= abi::kWmFlagMaximized;
+            const bool bl = (w.flags & abi::kWmFlagBorderless) != 0u;
+            w.x = bl ? 0 : static_cast<int32_t>(kBorder);
+            w.y = bl ? 0 : static_cast<int32_t>(kTitleH);
+            const uint32_t mw = bl ? width : (width > 2u * kBorder ? width - 2u * kBorder : width);
+            const uint32_t mh = bl ? height : (height > kTitleH + kBorder ? height - kTitleH - kBorder : height);
+            resize_window_idx(idx, mw, mh);
+        }
+    }
+
     void composite() {
         if (!drm_ready || !drm) return;
         const uint32_t dst_bo = double_buf ? scan_bo[back_idx] : abi::kDrmHandleScanout;
@@ -487,20 +561,29 @@ struct Compositor {
                 const wm::Rect right_r{cr.x1, cr.y0, fr.x1, fr.y1};
                 const wm::Rect bot_r{cr.x0, cr.y1, cr.x1, fr.y1};
                 const wm::Rect close_r = w.close_btn_rect();
+                const wm::Rect max_r = w.max_btn_rect();
                 const uint32_t trgb = focused ? kFocusTitleRgb : kIdleTitleRgb;
                 const uint32_t brgb = focused ? kFocusBorderRgb : kBorderRgb;
                 const uint32_t crgb = focused ? kCloseBtnFocusRgb : kCloseBtnIdleRgb;
+                const uint32_t mrgb = focused ? kMaxBtnFocusRgb : kMaxBtnIdleRgb;
                 const uint32_t txtrgb = focused ? kTitleTextFocusRgb : kTitleTextIdleRgb;
                 emit_fill_clipped(dst_bo, vis, title_r, trgb);
                 emit_fill_clipped(dst_bo, vis, left_r, brgb);
                 emit_fill_clipped(dst_bo, vis, right_r, brgb);
                 emit_fill_clipped(dst_bo, vis, bot_r, brgb);
+                emit_fill_clipped(dst_bo, vis, max_r, mrgb);
                 emit_fill_clipped(dst_bo, vis, close_r, crgb);
                 if (w.title[0] != '\0') {
-                    const wm::Rect text_clip{fr.x0 + 6, fr.y0 + 2, close_r.x0 - 4, cr.y0 - 2};
+                    const wm::Rect text_clip{fr.x0 + 6, fr.y0 + 2, max_r.x0 - 4, cr.y0 - 2};
                     emit_text_clipped(dst_bo, vis, text_clip, fr.x0 + 8, fr.y0 + 3, w.title, txtrgb);
                 }
+                const char* max_glyph = (w.flags & abi::kWmFlagMaximized) ? "-" : "+";
+                emit_text_clipped(dst_bo, vis, max_r, max_r.x0 + 3, max_r.y0 - 1, max_glyph, 0xFFFFFFu);
                 emit_text_clipped(dst_bo, vis, close_r, close_r.x0 + 3, close_r.y0 - 1, "x", 0xFFFFFFu);
+                if ((w.flags & abi::kWmFlagMaximized) == 0u) {
+                    emit_fill_clipped(dst_bo, vis, wm::Rect{fr.x1 - 10, fr.y1 - 3, fr.x1, fr.y1}, kGripRgb);
+                    emit_fill_clipped(dst_bo, vis, wm::Rect{fr.x1 - 3, fr.y1 - 10, fr.x1, fr.y1}, kGripRgb);
+                }
             }
 
             // Client content: zero-copy GPU blit from imported BO (or solid placeholder if no buffer yet)
@@ -518,6 +601,14 @@ struct Compositor {
                     const int32_t cw = sub.width() < max_w ? sub.width() : max_w;
                     const int32_t ch = sub.height() < max_h ? sub.height() : max_h;
                     if (cw > 0 && ch > 0) emit_blit(dst_bo, src_bo, sub.x0, sub.y0, sx, sy, cw, ch);
+                    if (cw < sub.width()) {
+                        const int32_t rx0 = sub.x0 + (cw > 0 ? cw : 0);
+                        emit_fill(dst_bo, wm::Rect{rx0, sub.y0, sub.x1, sub.y1}, kClientBgRgb);
+                    }
+                    if (ch < sub.height() && cw > 0) {
+                        const int32_t by0 = sub.y0 + (ch > 0 ? ch : 0);
+                        emit_fill(dst_bo, wm::Rect{sub.x0, by0, sub.x0 + cw, sub.y1}, kClientBgRgb);
+                    }
                 } else {
                     emit_fill(dst_bo, sub, kClientBgRgb);
                 }
@@ -566,11 +657,27 @@ struct Compositor {
                             need_composite = true;
                             Window& w = wins[hit];
                             const wm::Rect cb = w.close_btn_rect();
+                            const wm::Rect mb = w.max_btn_rect();
+                            const wm::Rect rg = w.resize_grip_rect();
                             const wm::Rect tb = w.title_rect();
                             const wm::Rect cr = w.content_rect();
                             if (!cb.empty() && cur_x >= cb.x0 && cur_x < cb.x1 && cur_y >= cb.y0 && cur_y < cb.y1) {
                                 w.push_event(abi::WmEvent{static_cast<uint16_t>(abi::WmEvType::kClose), 0, w.id, 0, 0, 0, 0});
+                            } else if (!mb.empty() && cur_x >= mb.x0 && cur_x < mb.x1 && cur_y >= mb.y0 && cur_y < mb.y1) {
+                                toggle_maximize(static_cast<uint32_t>(hit));
+                            } else if (!rg.empty() && (w.flags & abi::kWmFlagMaximized) == 0u &&
+                                       cur_x >= rg.x0 && cur_x < rg.x1 && cur_y >= rg.y0 && cur_y < rg.y1) {
+                                resize_win_id = w.id;
+                                resize_start_x = cur_x;
+                                resize_start_y = cur_y;
+                                resize_orig_w = w.w;
+                                resize_orig_h = w.h;
                             } else if (!tb.empty() && cur_x >= tb.x0 && cur_x < tb.x1 && cur_y >= tb.y0 && cur_y < tb.y1) {
+                                if (w.flags & abi::kWmFlagMaximized) {
+                                    toggle_maximize(static_cast<uint32_t>(hit));
+                                    w.x = cur_x - static_cast<int32_t>(w.w / 2u);
+                                    w.y = static_cast<int32_t>(kTitleH);
+                                }
                                 drag_win_id = w.id;
                                 drag_off_x = cur_x - w.x;
                                 drag_off_y = cur_y - w.y;
@@ -580,7 +687,9 @@ struct Compositor {
                             }
                         }
                     } else if (ev.code == 0 && ev.value == 0) {
-                        if (drag_win_id != 0u) {
+                        if (resize_win_id != 0u) {
+                            resize_win_id = 0u;
+                        } else if (drag_win_id != 0u) {
                             drag_win_id = 0u;
                         } else if (focused_id > 0) {
                             const int idx = find_win_idx(static_cast<uint32_t>(focused_id));
@@ -610,7 +719,21 @@ struct Compositor {
             if (hw_cursor) update_hw_cursor();
             else need_composite = true;
 
-            if (drag_win_id != 0u) {
+            if (resize_win_id != 0u) {
+                const int idx = find_win_idx(resize_win_id);
+                if (idx >= 0) {
+                    const int32_t dw = cur_x - resize_start_x;
+                    const int32_t dh = cur_y - resize_start_y;
+                    const int32_t nw = static_cast<int32_t>(resize_orig_w) + dw;
+                    const int32_t nh = static_cast<int32_t>(resize_orig_h) + dh;
+                    resize_window_idx(static_cast<uint32_t>(idx),
+                                      nw > 0 ? static_cast<uint32_t>(nw) : kMinWinW,
+                                      nh > 0 ? static_cast<uint32_t>(nh) : kMinWinH);
+                    need_composite = true;
+                } else {
+                    resize_win_id = 0u;
+                }
+            } else if (drag_win_id != 0u) {
                 const int idx = find_win_idx(drag_win_id);
                 if (idx >= 0) {
                     int32_t nx = cur_x - drag_off_x;
@@ -645,6 +768,14 @@ struct Compositor {
                 if (ev.value == 1 && (ev.mods & abi::kModAlt) != 0u && ev.ascii == '\t' && z_count > 1u) {
                     raise_idx(z_order[z_count - 1u]);
                     need_composite = true;
+                    continue;
+                }
+                if (ev.value == 1 && (ev.mods & abi::kModAlt) != 0u && (ev.ascii == '\r' || ev.ascii == '\n') && focused_id > 0) {
+                    const int idx = find_win_idx(static_cast<uint32_t>(focused_id));
+                    if (idx >= 0) {
+                        toggle_maximize(static_cast<uint32_t>(idx));
+                        need_composite = true;
+                    }
                     continue;
                 }
                 if (focused_id > 0) {
@@ -727,6 +858,14 @@ struct Compositor {
             const int idx = find_win_idx(req.win_id);
             if (idx < 0) return abi::kErrNoEnt;
             raise_idx(static_cast<uint32_t>(idx));
+            composite();
+            return 0;
+        }
+        if (op == abi::WmOp::kResizeWindow) {
+            const int idx = find_win_idx(req.win_id);
+            if (idx < 0 || wins[idx].session_fid != session_fid) return idx < 0 ? abi::kErrNoEnt : abi::kErrPerm;
+            wins[idx].flags &= ~abi::kWmFlagMaximized;
+            resize_window_idx(static_cast<uint32_t>(idx), req.width, req.height);
             composite();
             return 0;
         }
@@ -903,6 +1042,32 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     size_t pos = 6u;
                     const uint32_t id = parse_dec(src, n, &pos);
                     reply_code = wm.destroy_window(id, 0u) == 0 ? static_cast<int32_t>(n) : abi::kErrNoEnt;
+                } else if (src && starts_with(src, n, "max ")) {
+                    size_t pos = 4u;
+                    const uint32_t id = parse_dec(src, n, &pos);
+                    const int idx = wm.find_win_idx(id);
+                    if (idx >= 0) {
+                        wm.raise_idx(static_cast<uint32_t>(idx));
+                        wm.toggle_maximize(static_cast<uint32_t>(idx));
+                        wm.composite();
+                        reply_code = static_cast<int32_t>(n);
+                    } else {
+                        reply_code = abi::kErrNoEnt;
+                    }
+                } else if (src && starts_with(src, n, "resize ")) {
+                    size_t pos = 7u;
+                    const uint32_t id = parse_dec(src, n, &pos);
+                    const uint32_t rw = parse_dec(src, n, &pos);
+                    const uint32_t rh = parse_dec(src, n, &pos);
+                    const int idx = wm.find_win_idx(id);
+                    if (idx >= 0) {
+                        wm.wins[idx].flags &= ~abi::kWmFlagMaximized;
+                        wm.resize_window_idx(static_cast<uint32_t>(idx), rw, rh);
+                        wm.composite();
+                        reply_code = static_cast<int32_t>(n);
+                    } else {
+                        reply_code = abi::kErrNoEnt;
+                    }
                 } else {
                     reply_code = static_cast<int32_t>(n);
                 }
