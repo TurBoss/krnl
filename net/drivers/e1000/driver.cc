@@ -397,7 +397,9 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     e_w32(d.mmio, 0x3808, kTxDescCount * sizeof(E1000TxDesc));
     e_w32(d.mmio, 0x3810, 0);
     e_w32(d.mmio, 0x3818, 0);
-    e_w32(d.mmio, 0x0400, (1u << 1) | (1u << 3) | (0x10u << 4) | (0x40u << 12));
+    // Let the 82579V fetch more than one transmit request at a time (TCTL.MULR).
+    constexpr uint32_t kMultipleRequests = 1u << 28;
+    e_w32(d.mmio, kTxCtrl, (1u << 1) | (1u << 3) | (0x10u << 4) | (0x40u << 12) | (pch ? kMultipleRequests : 0u));
     e_w32(d.mmio, 0x0410, 10u | (8u << 10) | (6u << 20));
 
     e_w32(d.mmio, 0x00C4, 0);
