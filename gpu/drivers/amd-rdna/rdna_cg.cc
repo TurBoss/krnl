@@ -36,12 +36,49 @@ struct Compiler : Encoder {
     bool instance_id = false;
     bool wqm_mode = false;
 
+    const TessLayout* tess_tl = nullptr;
+    uint32_t tess_base = FirstTemp; // saved tess VGPRs: LS-HS [patch_id, rel_patch, inv_id, lane_id], TES [u, v, rel_patch, patch_id]
+    gpu::shader::Domain tess_dom = gpu::shader::Domain::kTriangles;
+    bool tess_ls = false;
+
+    const GsLayout* gs_gl = nullptr;
+    uint32_t gs_base = FirstTemp; // saved GS VGPRs: [vtx01, vtx23, prim_id, vtx45, lane_id, emit_cnt, lane_base]
+
+    static constexpr uint32_t kTessOcOff = 64, kTessWave = 65, kTessTfOff = 66, kTessHsCb = 68, kTessRingTab = 70;
+    static constexpr uint32_t kGsWave = 65, kGs2VsOff = 66, kGsWaveId = 67, kGsCb = 68, kGsRingTab = 70;
+
+    void buf_load_off(uint32_t dst, uint32_t vaddr, uint32_t soff_sgpr) {
+        word(0xe030d000u); // BUFFER_LOAD_DWORD OFFEN, GLC, DLC (GFX10.3)
+        word((soff_sgpr << 24) | 0x00030000u | (dst << 8) | vaddr);
+        wait_vm();
+    }
+    void buf_store_off(uint32_t val, uint32_t vaddr, uint32_t soff_sgpr) {
+        word(0xe0705000u); // BUFFER_STORE_DWORD OFFEN, GLC (GFX10.3)
+        word((soff_sgpr << 24) | 0x00030000u | (val << 8) | vaddr);
+        word(0xbbfd0000u); // S_WAITCNT_VSCNT null, 0
+    }
+    void lane_mask10(uint32_t dst, uint32_t count, uint32_t tmp) {
+        word(0x92008000u | (tmp << 16) | count); // S_BFM_B32 tmp, count, 0
+        word(0xbf0d8500u | count);               // S_BITCMP1_B32 count, 5
+        word(0x850000c1u | (dst << 16) | (tmp << 8)); // S_CSELECT_B32 dst, -1, tmp
+    }
+    void lds_read(uint32_t dst, uint32_t addr) { ds(Op::kLdS, {}, addr, dst, 0, 0); }
+    void lds_write(uint32_t addr, uint32_t val) { ds(Op::kStS, {}, addr, 0, val, 0); }
+    void tess_vtx_idx(uint32_t dst, const S::Src& s, uint32_t max_cp) {
+        imm(dst, s.buf);
+        if (s.rel != S::kNoRel) v2(IAdd, dst, v(dst), temp(s.rel, s.rel_comp));
+        // Clamp out-of-range vertex index to 0 to stay within patch bounds.
+        cmp_imm(UGt, max_cp, dst);
+        v2(Select, dst, kZero, dst);
+    }
+
     Compiler(Isa isa, const S::Module& m, gpu::Vec<uint32_t>& out) : Encoder{isa, out}, ir(m) {}
 
     uint32_t first_temp = FirstTemp;
     uint32_t temp(uint32_t reg, uint32_t lane) const { return first_temp + reg * 4 + lane; }
     uint32_t vs_input(uint32_t i) const { return temp(ir.temps + i, 0); }
     uint32_t vs_output(uint32_t i) const { return vs_input(static_cast<uint32_t>(ir.inputs.size()) + i); }
+    uint32_t gs_output(uint32_t i) const { return temp(ir.temps + i, 0); }
     uint32_t tex_ops() const {
         return ir.stage == S::Stage::kCompute ? temp(ir.temps, 0) : vs_output(static_cast<uint32_t>(ir.outputs.size()));
     }
@@ -113,7 +150,8 @@ struct Compiler : Encoder {
     }
 
     uint32_t sbuf_sgpr() const {
-        return ir.stage == S::Stage::kCompute ? 0u : ir.stage == S::Stage::kVertex ? 8u : 6u;
+        return ir.stage == S::Stage::kCompute ? 0u : ir.stage == S::Stage::kTessEval ? 4u
+               : ir.stage == S::Stage::kVertex ? 8u : 6u;
     }
 
     // Exports the outputs listed in params as PARAM0.., kUnlinked as filler.
@@ -274,8 +312,33 @@ struct Compiler : Encoder {
 
     void commit(const S::Dst& d) {
         if (d.file == S::File::kOutput) {
+            if (tess_tl && ir.stage == S::Stage::kTessCtrl) {
+                const auto& o = ir.outputs[d.index];
+                const int8_t slot = tess_tl->hs_out[d.index];
+                if (slot >= 0) {
+                    const bool patch = S::patch_io(o.sem);
+                    if (patch) {
+                        imm(Addr, (tess_tl->hs_p_slots + 2u) * 16u);
+                        mul_lo(Addr, v(Addr), tess_base + 1); // rel_patch
+                        v2_imm(IAdd, Addr, tess_tl->lds_hs_p + static_cast<uint32_t>(slot) * 16u, Addr);
+                    } else {
+                        imm(Addr, tess_tl->out_cp);
+                        mul_lo(Addr, v(Addr), tess_base + 1); // rel_patch * out_cp
+                        v2(IAdd, Addr, v(Addr), tess_base + 2); // + inv_id
+                        imm(T, tess_tl->hs_v_slots * 16u);
+                        mul_lo(Addr, v(T), Addr);
+                        v2_imm(IAdd, Addr, tess_tl->lds_hs_v + static_cast<uint32_t>(slot) * 16u, Addr);
+                    }
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        if (d.mask >> c & 1u) lds_write(Addr, D + c);
+                        if (c < 3) v2_imm(IAdd, Addr, 4, Addr);
+                    }
+                }
+                return;
+            }
+            const uint32_t base_reg = gs_gl ? gs_output(d.index) : vs_output(d.index);
             for (uint32_t c = 0; c < 4; ++c)
-                if (d.mask >> c & 1u) copy(vs_output(d.index) + c, D + c);
+                if (d.mask >> c & 1u) copy(base_reg + c, D + c);
             return;
         }
         if (d.rel == S::kNoRel) {
@@ -294,10 +357,123 @@ struct Compiler : Encoder {
         const uint32_t c = S::swz_comp(s.swizzle, lane);
         switch (s.file) {
         case S::File::kInput:
-            if (ir.stage == S::Stage::kVertex || ir.stage == S::Stage::kFragment) copy(dst, vs_input(s.index) + c);
+            if (tess_tl && ir.stage == S::Stage::kTessCtrl) {
+                const auto& in = ir.inputs[s.index];
+                if (in.sem == S::Sem::kInvocationId) { if (c == 0) copy(dst, tess_base + 2); else imm(dst, 0); }
+                else if (in.sem == S::Sem::kPrimitiveId) { if (c == 0) copy(dst, tess_base + 0); else imm(dst, 0); }
+                else if (in.sem == S::Sem::kPatchVertices) { if (c == 0) imm(dst, tess_tl->in_cp); else imm(dst, 0); }
+                else {
+                    const int8_t slot = tess_tl->hs_in[s.index];
+                    if (slot < 0) imm(dst, 0);
+                    else {
+                        tess_vtx_idx(Addr, s, tess_tl->in_cp);
+                        imm(T, tess_tl->in_cp);
+                        mul_lo(T, v(T), tess_base + 1); // rel_patch * in_cp
+                        v2(IAdd, Addr, v(T), Addr);
+                        imm(T, tess_tl->ls_slots * 16u);
+                        mul_lo(Addr, v(T), Addr);
+                        v2_imm(IAdd, Addr, static_cast<uint32_t>(slot) * 16u + 4u * c, Addr);
+                        lds_read(dst, Addr);
+                    }
+                }
+            } else if (tess_tl && ir.stage == S::Stage::kTessEval) {
+                const auto& in = ir.inputs[s.index];
+                if (in.sem == S::Sem::kTessCoord) {
+                    if (c == 0) copy(dst, tess_base + 0);
+                    else if (c == 1) copy(dst, tess_base + 1);
+                    else if (c == 2 && tess_dom == S::Domain::kTriangles) {
+                        v2(Add, T, v(tess_base + 0), tess_base + 1);
+                        imm(dst, 0x3f800000u);
+                        v2(Sub, dst, v(dst), T);
+                    } else imm(dst, 0);
+                } else if (in.sem == S::Sem::kPrimitiveId) { if (c == 0) copy(dst, tess_base + 3); else imm(dst, 0); }
+                else if (in.sem == S::Sem::kPatchVertices) { if (c == 0) imm(dst, tess_tl->out_cp); else imm(dst, 0); }
+                else {
+                    const int8_t slot = tess_tl->tes_in[s.index];
+                    if (slot < 0) imm(dst, 0);
+                    else {
+                        descriptor_from(0u, 0u); // offchip_buf V# at s[0:1] + 0
+                        if (S::patch_io(in.sem)) {
+                            imm(Addr, tess_tl->hs_p_slots * 16u);
+                            mul_lo(Addr, v(Addr), tess_base + 2); // rel_patch
+                            v2_imm(IAdd, Addr, tess_tl->oc_p_base + static_cast<uint32_t>(slot) * 16u + 4u * c, Addr);
+                        } else {
+                            tess_vtx_idx(Addr, s, tess_tl->out_cp);
+                            imm(T, tess_tl->out_cp);
+                            mul_lo(T, v(T), tess_base + 2); // rel_patch * out_cp
+                            v2(IAdd, Addr, v(T), Addr);
+                            imm(T, tess_tl->hs_v_slots * 16u);
+                            mul_lo(Addr, v(T), Addr);
+                            v2_imm(IAdd, Addr, static_cast<uint32_t>(slot) * 16u + 4u * c, Addr);
+                        }
+                        buf_load_off(dst, Addr, kTessOcOff);
+                    }
+                }
+            } else if (gs_gl && ir.stage == S::Stage::kGeometry) {
+                const auto& in = ir.inputs[s.index];
+                if (in.sem == S::Sem::kPrimitiveId) {
+                    if (c == 0) {
+                        if (gs_gl->es_patch_id_slot >= 0) {
+                            v2_imm(And, T, 0xffffu, gs_base + 0); // vtx0 ES vertex index
+                            imm(Addr, gs_gl->esgs_itemsize * 4u);
+                            mul_lo(Addr, v(Addr), T);
+                            v2_imm(IAdd, Addr, static_cast<uint32_t>(gs_gl->es_patch_id_slot) * 16u, Addr);
+                            lds_read(dst, Addr);
+                        } else copy(dst, gs_base + 2);
+                    } else imm(dst, 0);
+                }
+                else if (in.sem == S::Sem::kInvocationId) { imm(dst, 0); }
+                else {
+                    const int8_t slot = gs_gl->gs_in[s.index];
+                    if (slot < 0) imm(dst, 0);
+                    else {
+                        if (s.rel == S::kNoRel) {
+                            const uint32_t k = s.buf < gs_gl->in_verts ? s.buf : 0u;
+                            const uint32_t src_reg = gs_base + (k < 2u ? 0u : k < 4u ? 1u : 3u);
+                            if (k & 1u) v2_imm(UShr, T, 16u, src_reg);
+                            else v2_imm(And, T, 0xffffu, src_reg);
+                        } else {
+                            tess_vtx_idx(Addr, s, gs_gl->in_verts);
+                            v2_imm(And, T, 0xffffu, gs_base + 0);
+                            for (uint32_t k = 1u; k < gs_gl->in_verts; ++k) {
+                                const uint32_t src_reg = gs_base + (k < 2u ? 0u : k < 4u ? 1u : 3u);
+                                if (k & 1u) v2_imm(UShr, dst, 16u, src_reg);
+                                else v2_imm(And, dst, 0xffffu, src_reg);
+                                cmp_imm(IEq, k, Addr);
+                                v2(Select, T, v(T), dst);
+                            }
+                        }
+                        imm(Addr, gs_gl->esgs_itemsize * 4u);
+                        mul_lo(Addr, v(Addr), T); // es_vert_idx * esgs_itemsize * 4
+                        v2_imm(IAdd, Addr, static_cast<uint32_t>(slot) * 16u + 4u * c, Addr);
+                        lds_read(dst, Addr);
+                    }
+                }
+            } else if (ir.stage == S::Stage::kVertex || ir.stage == S::Stage::kFragment) copy(dst, vs_input(s.index) + c);
             else input(dst, ir.inputs[s.index].sem, c);
             break;
-        case S::File::kOutput: copy(dst, vs_output(s.index) + c); break;
+        case S::File::kOutput:
+            if (tess_tl && ir.stage == S::Stage::kTessCtrl) {
+                const auto& o = ir.outputs[s.index];
+                const int8_t slot = tess_tl->hs_out[s.index];
+                if (slot < 0) imm(dst, 0);
+                else if (S::patch_io(o.sem)) {
+                    imm(Addr, (tess_tl->hs_p_slots + 2u) * 16u);
+                    mul_lo(Addr, v(Addr), tess_base + 1); // rel_patch
+                    v2_imm(IAdd, Addr, tess_tl->lds_hs_p + static_cast<uint32_t>(slot) * 16u + 4u * c, Addr);
+                    lds_read(dst, Addr);
+                } else {
+                    tess_vtx_idx(Addr, s, tess_tl->out_cp);
+                    imm(T, tess_tl->out_cp);
+                    mul_lo(T, v(T), tess_base + 1); // rel_patch * out_cp
+                    v2(IAdd, Addr, v(T), Addr);
+                    imm(T, tess_tl->hs_v_slots * 16u);
+                    mul_lo(Addr, v(T), Addr);
+                    v2_imm(IAdd, Addr, tess_tl->lds_hs_v + static_cast<uint32_t>(slot) * 16u + 4u * c, Addr);
+                    lds_read(dst, Addr);
+                }
+            } else copy(dst, (gs_gl ? gs_output(s.index) : vs_output(s.index)) + c);
+            break;
         case S::File::kImm: imm(dst, ir.imm[4 * s.index + c]); break;
         case S::File::kTemp:
             if (s.rel == S::kNoRel) copy(dst, temp(s.index, c));
@@ -356,8 +532,9 @@ struct Compiler : Encoder {
         const Op op = i.op;
         if (op == Op::kIf || op == Op::kLoop) {
             const uint32_t saved = stack.empty() ? Save + 1 : stack.back().saved + (stack.back().loop ? 2 : 1);
-            // The GFX11 VS keeps its attribute ring descriptor above StackTop.
-            if (saved + (op == Op::kLoop ? 1u : 0u) >= StackTop) {
+            // The GFX11 VS keeps its attribute ring descriptor above StackTop; tess/GS keep state at s64..s71.
+            const uint32_t limit = (tess_tl || gs_gl) ? kTessOcOff : StackTop;
+            if (saved + (op == Op::kLoop ? 1u : 0u) >= limit) {
                 ok = false;
                 return;
             }
@@ -583,8 +760,10 @@ struct Compiler : Encoder {
         if (target == Isa::kGfx103 && ir.stage != S::Stage::kCompute && !s.neg && !s.abs && s.rel == S::kNoRel) {
             const uint32_t c = S::swz_comp(s.swizzle, lane);
             if (s.file == S::File::kTemp) return temp(s.index, c);
-            if (s.file == S::File::kInput) return vs_input(s.index) + c;
-            if (s.file == S::File::kOutput) return vs_output(s.index) + c;
+            if (s.file == S::File::kInput && (ir.stage == S::Stage::kVertex || ir.stage == S::Stage::kFragment))
+                return vs_input(s.index) + c;
+            if (s.file == S::File::kOutput && ir.stage != S::Stage::kTessCtrl)
+                return (gs_gl ? gs_output(s.index) : vs_output(s.index)) + c;
         }
         src(scratch, s, lane, true);
         return scratch;
@@ -642,7 +821,7 @@ struct Compiler : Encoder {
         if (io) {
             if (!io->texture(*this, i, tex_ops(), D)) ok = false;
         } else {
-            const uint32_t sbase = ir.stage == S::Stage::kCompute ? 8u : 10u;
+            const uint32_t sbase = ir.stage == S::Stage::kCompute ? 8u : ir.stage == S::Stage::kTessEval ? 6u : 10u;
             if (!emit_image_op(*this, i, tex_ops(), D, sbase, false, why)) ok = false;
         }
     }
@@ -660,11 +839,48 @@ struct Compiler : Encoder {
         return false;
     }
 
+    void gs_emit(const S::Inst& i) {
+        if (!gs_gl || ir.stage != S::Stage::kGeometry || i.unit != 0) {
+            ok = false;
+            return;
+        }
+        if (i.op == Op::kEndPrim) {
+            const size_t br = code.size();
+            word(0xbf880000u);    // S_CBRANCH_EXECZ skip_cut
+            smov(124, kGsWaveId); // M0 = gs_wave_id
+            word(0xbf900012u);    // S_SENDMSG(MSG_GS, GS_OP_CUT, 0)
+            code[br] |= static_cast<uint16_t>(code.size() - br - 1u);
+            return;
+        }
+        smov(Save, kExec);
+        cmp_imm(UGt, gs_gl->max_verts, gs_base + 5); // max_verts > emit_cnt
+        narrow();
+        const size_t br = code.size();
+        word(0xbf880000u); // S_CBRANCH_EXECZ skip_emit
+        descriptor_from(kGsRingTab, 0u); // GSVS ring V# -> s[12:15]
+        v2_imm(Shl, B, 6u, gs_base + 5); // emit_cnt * 64 (16-lane swizzle)
+        v2(IAdd, B, v(B), gs_base + 6);  // + lane_id * 4
+        for (uint32_t sl = 0; sl < gs_gl->gs_out_slots; ++sl) {
+            const uint32_t out_idx = static_cast<uint32_t>(gs_gl->slot_to_out[sl]);
+            for (uint32_t c = 0; c < 4u; ++c) {
+                const uint32_t k = sl * 4u + c;
+                v2_imm(IAdd, Addr, k * gs_gl->max_verts * 64u, B);
+                buf_store_off(gs_output(out_idx) + c, Addr, kGs2VsOff);
+            }
+        }
+        smov(124, kGsWaveId); // M0 = gs_wave_id
+        word(0xbf900022u);    // S_SENDMSG(MSG_GS, GS_OP_EMIT, 0)
+        v2_imm(IAdd, gs_base + 5, 1u, gs_base + 5); // ++emit_cnt
+        code[br] |= static_cast<uint16_t>(code.size() - br - 1u);
+        smov(kExec, Save);
+    }
+
     bool run() {
         prologue();
         for (const S::Inst& i : ir.code) {
             const auto& info = S::op_info(i.op);
-            if (info.cls == S::OpClass::kCtl) control(i);
+            if (i.op == Op::kEmit || i.op == Op::kEndPrim) gs_emit(i);
+            else if (info.cls == S::OpClass::kCtl) control(i);
             else if (info.cls == S::OpClass::kMem) memory(i);
             else if (info.cls == S::OpClass::kTex) {
                 texture(i, info);
@@ -779,7 +995,7 @@ bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_in
     if (target == Isa::kGfx103 && (st.rs.flags & abi::kPipeRsProgPointSize)) {
         for (uint32_t i = 0; i < ir.outputs.size(); ++i) {
             if (ir.outputs[i].sem != S::Sem::kPointSize) continue;
-            if (clip_mask || cull_mask) return (out.why = "point size with clip/cull"), false;
+            if ((clip_mask | cull_mask) & 0xf0u) return (out.why = "point size with clip/cull 1"), false;
             cc_out[ncc++] = FirstTemp + (ir.temps + ir.inputs.size() + i) * 4;
             out.point_size = true;
             break;
@@ -812,6 +1028,650 @@ bool compile_vertex(Isa target, const gpu::pipe::State& st, uint32_t fs_input, V
     for (const auto& o : st.vs_ir->outputs) linked |= o.sem == in.sem && o.index == in.index && o.sem != S::Sem::kPosition;
     const uint8_t input = static_cast<uint8_t>(fs_input);
     return linked && compile_vertex(target, st, &input, 1, out);
+}
+
+bool plan_tess(const S::Module& vs_ir, const S::Module& tcs_ir, const S::Module& tes_ir,
+               uint32_t patch_vertices, TessLayout& out) {
+    out = {};
+    if (!patch_vertices || patch_vertices > 32 || !tcs_ir.patch_vertices || tcs_ir.patch_vertices > 32 ||
+        vs_ir.outputs.size() > 48 || tcs_ir.inputs.size() > 48 ||
+        tcs_ir.outputs.size() > 80 || tes_ir.inputs.size() > 80)
+        return false;
+    out.in_cp = static_cast<uint8_t>(patch_vertices);
+    out.out_cp = tcs_ir.patch_vertices;
+    for (auto& s : out.ls_out) s = -1;
+    for (auto& s : out.hs_in) s = -1;
+    for (auto& s : out.hs_out) s = -1;
+    for (auto& s : out.tes_in) s = -1;
+
+    // Link VS outputs -> TCS per-vertex inputs.
+    for (uint32_t i = 0; i < tcs_ir.inputs.size(); ++i) {
+        const auto& in = tcs_ir.inputs[i];
+        if (S::prim_input(in.sem)) continue;
+        for (uint32_t j = 0; j < vs_ir.outputs.size(); ++j) {
+            const auto& o = vs_ir.outputs[j];
+            if (o.sem == in.sem && o.index == in.index) {
+                if (out.ls_out[j] < 0) out.ls_out[j] = static_cast<int8_t>(out.ls_slots++);
+                out.hs_in[i] = out.ls_out[j];
+                break;
+            }
+        }
+    }
+    if (!out.ls_slots) out.ls_slots = 1;
+
+    // Assign TCS per-vertex outputs, per-patch outputs, and tessellation levels.
+    for (uint32_t i = 0; i < tcs_ir.outputs.size(); ++i) {
+        const auto& o = tcs_ir.outputs[i];
+        if (o.sem == S::Sem::kTessOuter) {
+            out.outer_out = static_cast<int8_t>(i);
+        } else if (o.sem == S::Sem::kTessInner) {
+            out.inner_out = static_cast<int8_t>(i);
+        } else if (S::patch_io(o.sem)) {
+            out.hs_out[i] = static_cast<int8_t>(out.hs_p_slots++);
+        } else {
+            out.hs_out[i] = static_cast<int8_t>(out.hs_v_slots++);
+        }
+    }
+    // Place kTessOuter at hs_p_slots + 0 and kTessInner at hs_p_slots + 1 in LDS.
+    if (out.outer_out >= 0) out.hs_out[out.outer_out] = static_cast<int8_t>(out.hs_p_slots);
+    if (out.inner_out >= 0) out.hs_out[out.inner_out] = static_cast<int8_t>(out.hs_p_slots + 1u);
+
+    // Link TCS outputs -> TES inputs.
+    for (uint32_t i = 0; i < tes_ir.inputs.size(); ++i) {
+        const auto& in = tes_ir.inputs[i];
+        if (in.sem == S::Sem::kTessCoord || in.sem == S::Sem::kPrimitiveId || in.sem == S::Sem::kPatchVertices) continue;
+        for (uint32_t j = 0; j < tcs_ir.outputs.size(); ++j) {
+            const auto& o = tcs_ir.outputs[j];
+            if (o.sem == in.sem && o.index == in.index) {
+                out.tes_in[i] = out.hs_out[j];
+                break;
+            }
+        }
+    }
+
+    const uint32_t max_cp = out.in_cp > out.out_cp ? out.in_cp : out.out_cp;
+    uint32_t np = 32u / max_cp;
+    if (!np) return false;
+    while (np > 0) {
+        const uint32_t lds_ls = np * out.in_cp * out.ls_slots * 16u;
+        const uint32_t lds_v = np * out.out_cp * out.hs_v_slots * 16u;
+        const uint32_t lds_p = np * (out.hs_p_slots + 2u) * 16u;
+        const uint32_t lds = lds_ls + lds_v + lds_p;
+        const uint32_t oc_v = np * out.out_cp * out.hs_v_slots * 16u;
+        const uint32_t oc_p = np * out.hs_p_slots * 16u;
+        if (lds <= 32768u && oc_v + oc_p <= 32768u) {
+            out.num_patches = static_cast<uint8_t>(np);
+            out.lds_hs_v = lds_ls;
+            out.lds_hs_p = lds_ls + lds_v;
+            out.lds_bytes = lds ? lds : 256u;
+            out.oc_p_base = oc_v;
+            out.oc_wg_bytes = oc_v + oc_p;
+            return true;
+        }
+        --np;
+    }
+    return false;
+}
+
+bool compile_lshs(Isa target, const gpu::pipe::State& st, const S::Module& vs_ir,
+                  const S::Module& tcs_ir, const S::Module& tes_ir, const TessLayout& tl, TessShader& out) {
+    out = {};
+    if (target != Isa::kGfx103 || vs_ir.stage != S::Stage::kVertex || tcs_ir.stage != S::Stage::kTessCtrl ||
+        !S::validate(vs_ir) || !S::validate(tcs_ir) || vs_ir.shared_bytes || tcs_ir.shared_bytes ||
+        !vs_ir.sbufs.empty() || !vs_ir.images.empty() || !vs_ir.samplers.empty() ||
+        !tcs_ir.sbufs.empty() || !tcs_ir.images.empty() || !tcs_ir.samplers.empty() ||
+        st.nattrib > gpu::pipe::kMaxAttribs) {
+        out.why = "tessellation stage resources";
+        return false;
+    }
+    const uint32_t ls_need = FirstTemp + 4u + (vs_ir.temps + vs_ir.inputs.size() + vs_ir.outputs.size()) * 4u;
+    const uint32_t hs_need = FirstTemp + 4u + tcs_ir.temps * 4u;
+    const uint32_t regs = wave32_vgpr_alloc(target, ls_need > hs_need ? ls_need : hs_need);
+    if (regs > 256) return (out.why = "tessellation registers"), false;
+
+    // Emit merged LS-HS into out.code using Compiler for both halves.
+    // Hardware entry: s2=offchip_off, s3=merged_wave_info, s4=tf_off,
+    // s[8:9]=ls_vtab, s[10:11]=ls_cb, s[12:13]=hs_cb, s[14:15]=ring_tab.
+    // v0=patch_id, v1=rel_ids (rel_patch | inv_id<<8), v2=ls_vtx_id, v3=ls_rel_auto, v4=ls_inst_id.
+    Compiler ls(target, vs_ir, out.code);
+    ls.first_temp = FirstTemp + 4u;
+    ls.tess_tl = &tl;
+    ls.tess_base = FirstTemp;
+    ls.tess_ls = true;
+
+    // Save system SGPRs and user data pointers before LS runs.
+    ls.smov(Compiler::kTessOcOff, 2);
+    ls.smov(Compiler::kTessWave, 3);
+    ls.smov(Compiler::kTessTfOff, 4);
+    ls.word(0xbe80040cu | (Compiler::kTessHsCb << 16));    // S_MOV_B64 s[68:69], s[12:13]
+    ls.word(0xbe80040eu | (Compiler::kTessRingTab << 16)); // S_MOV_B64 s[70:71], s[14:15]
+    ls.word(0xbe800408u | (0u << 16));                     // S_MOV_B64 s[0:1], s[8:9] (ls_vtab)
+    ls.word(0xbe80040au | (2u << 16));                     // S_MOV_B64 s[2:3], s[10:11] (ls_cb)
+
+    // Save HS VGPRs into FirstTemp..FirstTemp+3 before LS overwrites v0..v3.
+    ls.smov(kExec, 193); // EXEC = -1 (merged shaders do not guarantee full EXEC at entry)
+    ls.copy(FirstTemp + 0, 0); // patch_id
+    ls.v2_imm(And, FirstTemp + 1, 0xffu, 1); // rel_patch
+    ls.v2_imm(UShr, FirstTemp + 2, 8u, 1);
+    ls.v2_imm(And, FirstTemp + 2, 0xffu, FirstTemp + 2); // inv_id
+    ls.word(0xd7650000u | (FirstTemp + 3)); ls.word(0x020100c1u); // V_MBCNT_LO_U32_B32 lane_id, -1, 0
+    ls.copy(3, 4); // ls_instance_id -> v3
+    ls.copy(0, 2); // ls_vertex_id -> v0
+
+    // --- LS phase ---
+    ls.word(0x8707ff41u); ls.word(0xffu); // S_AND_B32 s7, s65, 0xff (ls_vert_count)
+    ls.lane_mask10(kExec, 7, 6);
+    const size_t br_skip_ls = out.code.size();
+    ls.word(0xbf880000u); // S_CBRANCH_EXECZ skip_ls
+    if (!ls.fetch_inputs(st)) return (out = {}, out.why = ls.why ? ls.why : "ls inputs", false);
+    for (uint32_t r = ls.vs_output(0); r < ls.vs_output(static_cast<uint32_t>(vs_ir.outputs.size())); ++r) ls.imm(r, 0);
+    if (!ls.run()) return (out = {}, out.why = ls.why ? ls.why : "ls body", false);
+    // Restore active LS lanes (in case LS had early returns) and write LS outputs to LDS.
+    ls.word(0x8707ff41u); ls.word(0xffu);
+    ls.lane_mask10(kExec, 7, 6);
+    for (uint32_t i = 0; i < vs_ir.outputs.size(); ++i) {
+        if (tl.ls_out[i] < 0) continue;
+        ls.imm(Addr, tl.ls_slots * 16u);
+        ls.mul_lo(Addr, v(Addr), FirstTemp + 3); // lane_id * ls_slots * 16
+        ls.v2_imm(IAdd, Addr, static_cast<uint32_t>(tl.ls_out[i]) * 16u, Addr);
+        for (uint32_t c = 0; c < 4; ++c) {
+            ls.lds_write(Addr, ls.vs_output(i) + c);
+            if (c < 3) ls.v2_imm(IAdd, Addr, 4, Addr);
+        }
+    }
+    ls.wait_lgkm();
+    {
+        const size_t fwd = out.code.size() - br_skip_ls - 1u;
+        if (fwd > 32767u) return (out = {}, out.why = "ls branch", false);
+        out.code[br_skip_ls] |= static_cast<uint16_t>(fwd);
+    }
+    ls.smov(kExec, 193); // EXEC = -1
+    ls.word(0xbf8a0000u); // S_BARRIER
+
+    // --- HS phase ---
+    Compiler hs(target, tcs_ir, out.code);
+    hs.first_temp = FirstTemp + 4u;
+    hs.tess_tl = &tl;
+    hs.tess_base = FirstTemp;
+
+    hs.word(0x9387ff41u); hs.word(0x00080008u); // S_BFE_U32 s7, s65, 0x00080008 (hs_thread_count)
+    hs.lane_mask10(kExec, 7, 6);
+    const size_t br_skip_hs = out.code.size();
+    hs.word(0xbf880000u); // S_CBRANCH_EXECZ skip_hs
+    hs.word(0xbe800400u | (2u << 16) | Compiler::kTessHsCb); // S_MOV_B64 s[2:3], s[68:69] (hs_cb)
+
+    // Zero/default tessellation levels in LDS (1.0f) for inv_id == 0 before TCS runs.
+    hs.smov(Save, kExec);
+    hs.cmp(IEq, kZero, FirstTemp + 2); // inv_id == 0
+    hs.narrow();
+    hs.imm(Addr, (tl.hs_p_slots + 2u) * 16u);
+    hs.mul_lo(Addr, v(Addr), FirstTemp + 1); // rel_patch
+    hs.v2_imm(IAdd, Addr, tl.lds_hs_p + tl.hs_p_slots * 16u, Addr);
+    hs.imm(T, 0x3f800000u); // 1.0f
+    for (uint32_t j = 0; j < 8; ++j) {
+        hs.lds_write(Addr, T);
+        if (j < 7) hs.v2_imm(IAdd, Addr, 4, Addr);
+    }
+    hs.wait_lgkm();
+    hs.smov(kExec, Save);
+
+    if (!hs.run()) return (out = {}, out.why = hs.why ? hs.why : "hs body", false);
+
+    // Restore active HS lanes and synchronize patch outputs in LDS.
+    hs.word(0x9387ff41u); hs.word(0x00080008u);
+    hs.lane_mask10(kExec, 7, 6);
+    hs.wait_lgkm();
+    hs.word(0xbf8a0000u); // S_BARRIER
+
+    // Store HS per-vertex outputs from LDS to offchip buffer.
+    if (tl.hs_v_slots) {
+        hs.descriptor_from(Compiler::kTessRingTab, 0u); // offchip_buf V# -> s[12:15]
+        for (uint32_t sl = 0; sl < tl.hs_v_slots; ++sl) {
+            hs.imm(Addr, tl.out_cp);
+            hs.mul_lo(Addr, v(Addr), FirstTemp + 1); // rel_patch * out_cp
+            hs.v2(IAdd, Addr, v(Addr), FirstTemp + 2); // + inv_id
+            hs.imm(T, tl.hs_v_slots * 16u);
+            hs.mul_lo(Addr, v(T), Addr);
+            hs.v2_imm(IAdd, Addr, sl * 16u, Addr);
+            for (uint32_t c = 0; c < 4; ++c) {
+                hs.v2_imm(IAdd, T, tl.lds_hs_v, Addr);
+                hs.lds_read(A, T);
+                hs.buf_store_off(A, Addr, Compiler::kTessOcOff);
+                if (c < 3) hs.v2_imm(IAdd, Addr, 4, Addr);
+            }
+        }
+    }
+
+    // Invocation 0 of each patch stores per-patch outputs to offchip buffer and TF levels to TF ring.
+    hs.cmp(IEq, kZero, FirstTemp + 2); // inv_id == 0
+    hs.narrow();
+    const size_t br_not_inv0 = out.code.size();
+    hs.word(0xbf880000u); // S_CBRANCH_EXECZ skip_inv0
+
+    if (tl.hs_p_slots) {
+        hs.descriptor_from(Compiler::kTessRingTab, 0u); // offchip_buf V# -> s[12:15]
+        for (uint32_t sl = 0; sl < tl.hs_p_slots; ++sl) {
+            hs.imm(B, (tl.hs_p_slots + 2u) * 16u);
+            hs.mul_lo(B, v(B), FirstTemp + 1); // LDS base
+            hs.v2_imm(IAdd, B, tl.lds_hs_p + sl * 16u, B);
+            hs.imm(Addr, tl.hs_p_slots * 16u);
+            hs.mul_lo(Addr, v(Addr), FirstTemp + 1); // offchip base
+            hs.v2_imm(IAdd, Addr, tl.oc_p_base + sl * 16u, Addr);
+            for (uint32_t c = 0; c < 4; ++c) {
+                hs.lds_read(A, B);
+                hs.buf_store_off(A, Addr, Compiler::kTessOcOff);
+                if (c < 3) { hs.v2_imm(IAdd, B, 4, B); hs.v2_imm(IAdd, Addr, 4, Addr); }
+            }
+        }
+    }
+
+    // Write Tessellation Factors to TF ring (outer then inner; no header on GFX10.3).
+    hs.descriptor_from(Compiler::kTessRingTab, 1u); // tf_ring V# -> s[12:15]
+    const uint32_t no = S::outer_levels(tes_ir.domain);
+    const uint32_t ni = tes_ir.domain == S::Domain::kTriangles ? 1u : tes_ir.domain == S::Domain::kQuads ? 2u : 0u;
+    const uint32_t ntf = no + ni;
+    hs.imm(B, (tl.hs_p_slots + 2u) * 16u);
+    hs.mul_lo(B, v(B), FirstTemp + 1);
+    hs.v2_imm(IAdd, B, tl.lds_hs_p + tl.hs_p_slots * 16u, B); // LDS addr of outer[0]
+    hs.imm(Addr, ntf * 4u);
+    hs.mul_lo(Addr, v(Addr), FirstTemp + 1); // TF ring offset = rel_patch * ntf * 4
+    for (uint32_t j = 0; j < ntf; ++j) {
+        // Isolines swap outer[0] and outer[1] in hardware TF ring.
+        const uint32_t src_off = (tes_ir.domain == S::Domain::kIsolines) ? ((j ^ 1u) * 4u)
+                                 : (j < no ? j * 4u : 16u + (j - no) * 4u);
+        hs.v2_imm(IAdd, T, src_off, B);
+        hs.lds_read(A, T);
+        hs.buf_store_off(A, Addr, Compiler::kTessTfOff);
+        if (j + 1 < ntf) hs.v2_imm(IAdd, Addr, 4u, Addr);
+    }
+
+    {
+        const size_t fwd = out.code.size() - br_not_inv0 - 1u;
+        if (fwd > 32767u) return (out = {}, out.why = "hs inv0 branch", false);
+        out.code[br_not_inv0] |= static_cast<uint16_t>(fwd);
+    }
+    {
+        const size_t fwd = out.code.size() - br_skip_hs - 1u;
+        if (fwd > 32767u) return (out = {}, out.why = "hs branch", false);
+        out.code[br_skip_hs] |= static_cast<uint16_t>(fwd);
+    }
+    hs.end();
+    if (!ls.ok || !hs.ok) return (out = {}, out.why = "lshs encode", false);
+    out.num_vgprs = regs;
+    out.lds_bytes = tl.lds_bytes;
+    return true;
+}
+
+bool compile_tes(Isa target, const gpu::pipe::State& st, const S::Module& tes_ir,
+                 const TessLayout& tl, const uint8_t* fs_inputs, uint32_t count, VertexShader& out) {
+    out = {};
+    if (target != Isa::kGfx103 || tes_ir.stage != S::Stage::kTessEval || !st.fs_ir || count > 32 ||
+        !S::validate(tes_ir) || tes_ir.shared_bytes || !tes_ir.images.empty()) {
+        out.why = "tes stage";
+        return false;
+    }
+    bool tex = false;
+    for (const auto& i : tes_ir.code) tex |= S::op_info(i.op).cls == S::OpClass::kTex;
+    const uint32_t regs = wave32_vgpr_alloc(target, FirstTemp + 4u + (tes_ir.temps + tes_ir.inputs.size() + tes_ir.outputs.size()) * 4u +
+                                                    (tex ? FragmentIo::kTexRegs : 0u));
+    if (regs > 256) return (out.why = "tes registers"), false;
+
+    uint32_t pos = S::kNoRel, clip_idx[2] = {S::kNoRel, S::kNoRel}, cull_idx[2] = {S::kNoRel, S::kNoRel};
+    uint8_t params[32], clip_mask = 0, cull_mask = 0;
+    for (uint32_t n = 0; n < count; ++n) params[n] = Compiler::kUnlinked;
+    for (uint32_t i = 0; i < tes_ir.outputs.size(); ++i) {
+        const auto& o = tes_ir.outputs[i];
+        if (o.sem == S::Sem::kViewport || o.sem == S::Sem::kLayer)
+            return (out.why = "tes viewport or layer"), false;
+        if (o.sem == S::Sem::kBackColor && (st.rs.flags & abi::kPipeRsTwoSide)) return (out.why = "two-sided colour"), false;
+        if (o.sem == S::Sem::kPosition && !o.index) pos = i;
+        if (o.sem == S::Sem::kClipDist && o.index < 2) clip_idx[o.index] = i, clip_mask |= static_cast<uint8_t>((o.mask & 0xfu) << (4 * o.index));
+        if (o.sem == S::Sem::kCullDist && o.index < 2) cull_idx[o.index] = i, cull_mask |= static_cast<uint8_t>((o.mask & 0xfu) << (4 * o.index));
+        for (uint32_t n = 0; n < count; ++n) {
+            if (fs_inputs[n] >= st.fs_ir->inputs.size()) return false;
+            const auto& in = st.fs_ir->inputs[fs_inputs[n]];
+            if (o.sem == in.sem && o.index == in.index && o.sem != S::Sem::kPosition) params[n] = static_cast<uint8_t>(i);
+        }
+    }
+    if (pos == S::kNoRel || tes_ir.outputs.size() >= Compiler::kUnlinked) return (out.why = "no tes position"), false;
+    uint32_t cc_out[2]{}, ncc = 0;
+    if (st.rs.flags & abi::kPipeRsProgPointSize) {
+        for (uint32_t i = 0; i < tes_ir.outputs.size(); ++i) {
+            if (tes_ir.outputs[i].sem != S::Sem::kPointSize) continue;
+            if ((clip_mask | cull_mask) & 0xf0u) return (out.why = "point size with clip/cull 1"), false;
+            cc_out[ncc++] = FirstTemp + 4u + (tes_ir.temps + tes_ir.inputs.size() + i) * 4u;
+            out.point_size = true;
+            break;
+        }
+    }
+    for (uint32_t k = 0; k < 2; ++k) {
+        if (clip_idx[k] != S::kNoRel && cull_idx[k] != S::kNoRel) return (out.why = "mixed clip/cull"), false;
+        const uint32_t idx = clip_idx[k] != S::kNoRel ? clip_idx[k] : cull_idx[k];
+        if (idx != S::kNoRel) cc_out[ncc++] = FirstTemp + 4u + (tes_ir.temps + tes_ir.inputs.size() + idx) * 4u;
+    }
+
+    // Hardware entry for TES (VS_EN=1, VGPR_COMP_CNT=3, OC_LDS_EN=1, vs_user_count=8):
+    // v0=u, v1=v, v2=rel_patch_id, v3=patch_id; s[0:1]=ring_tab, s[2:3]=cb, s[4:5]=sbuf, s[6:7]=img, s8=offchip_off.
+    Compiler cg(target, tes_ir, out.code);
+    cg.first_temp = FirstTemp + 4u;
+    cg.tess_tl = &tl;
+    cg.tess_base = FirstTemp;
+    cg.tess_dom = tes_ir.domain;
+    cg.smov(Compiler::kTessOcOff, 9);
+    cg.smov(65, kExec);               // save live lanes
+    for (uint32_t k = 0; k < 4; ++k) cg.copy(FirstTemp + k, k);
+    for (uint32_t r = cg.vs_output(0); r < cg.vs_output(static_cast<uint32_t>(tes_ir.outputs.size())); ++r) cg.imm(r, 0);
+    if (!cg.run()) return (out = {}, out.why = cg.why ? cg.why : "tes body", false);
+    cg.smov(kExec, 65);
+    const uint32_t filler = cg.vs_output(pos);
+    cg.export4(12, filler, !cc_out[0] && !cc_out[1]);
+    if (cc_out[0]) cg.export4(13, cc_out[0], !cc_out[1]);
+    if (cc_out[1]) cg.export4(14, cc_out[1], true);
+    for (uint32_t n = 0; n < count; ++n)
+        cg.export4(32 + n, params[n] == Compiler::kUnlinked ? filler : cg.vs_output(params[n]), false);
+    cg.end();
+    if (!cg.ok) return (out = {}, out.why = "tes export", false);
+    out.num_vgprs = regs;
+    out.clip_mask = clip_mask;
+    out.cull_mask = cull_mask;
+    return true;
+}
+
+bool plan_gs(const gpu::pipe::State& st, const S::Module& es_ir, const S::Module& gs_ir,
+             const uint8_t* fs_inputs, uint32_t count, GsLayout& out) {
+    out = {};
+    if (!st.fs_ir || count > 32 || es_ir.outputs.size() > 48 || gs_ir.inputs.size() > 48 ||
+        gs_ir.outputs.size() > 48)
+        return false;
+    const uint32_t in_verts = S::gs_prim_vertices(gs_ir.gs_in);
+    const uint32_t inv = gs_ir.gs_invocations ? gs_ir.gs_invocations : 1u;
+    const uint32_t mv = uint32_t{gs_ir.gs_max_vertices} * inv;
+    if (!in_verts || in_verts > 6 || !mv || mv > 1024u) return false;
+    out.in_verts = static_cast<uint8_t>(in_verts);
+    out.max_verts = static_cast<uint16_t>(mv);
+    out.num_params = static_cast<uint8_t>(count);
+    for (auto& s : out.es_out) s = -1;
+    for (auto& s : out.gs_in) s = -1;
+    for (auto& s : out.slot_to_out) s = -1;
+    for (auto& s : out.gs_param_slot) s = -1;
+
+    // Link ES outputs -> GS per-vertex inputs.
+    for (uint32_t i = 0; i < gs_ir.inputs.size(); ++i) {
+        const auto& in = gs_ir.inputs[i];
+        if (in.sem == S::Sem::kPrimitiveId) {
+            if (es_ir.stage == S::Stage::kTessEval && out.es_patch_id_slot < 0)
+                out.es_patch_id_slot = static_cast<int8_t>(out.es_slots++);
+            continue;
+        }
+        if (in.sem == S::Sem::kInvocationId) continue;
+        for (uint32_t j = 0; j < es_ir.outputs.size(); ++j) {
+            const auto& o = es_ir.outputs[j];
+            if (o.sem == in.sem && o.index == in.index) {
+                if (out.es_out[j] < 0) out.es_out[j] = static_cast<int8_t>(out.es_slots++);
+                out.gs_in[i] = out.es_out[j];
+                break;
+            }
+        }
+    }
+    if (!out.es_slots) out.es_slots = 1;
+    out.esgs_itemsize = static_cast<uint32_t>(out.es_slots) * 4u;
+
+    // 1 Wave32 per subgroup: <= 32 ES vertices, <= 32 GS primitives, LDS <= 32 KiB.
+    const uint32_t max_es = 32768u / (out.esgs_itemsize * 4u);
+    const uint32_t es_v = max_es < 32u ? max_es : 32u;
+    if (es_v < in_verts) return false;
+    out.es_verts_per_subgrp = static_cast<uint16_t>(es_v);
+    out.gs_prims_per_subgrp = static_cast<uint16_t>(es_v < 16u ? es_v : 16u);
+    const uint32_t lds = es_v * out.esgs_itemsize * 4u;
+    out.lds_bytes = lds ? lds : 256u;
+
+    // Link GS outputs -> GSVS ring slots (POS0, optional POS1/POS2, then FS params).
+    int8_t out_to_slot[48];
+    for (auto& s : out_to_slot) s = -1;
+    auto add_slot = [&](uint32_t oi) -> int8_t {
+        if (out_to_slot[oi] >= 0) return out_to_slot[oi];
+        if (out.gs_out_slots >= 40) return -1;
+        const int8_t sl = static_cast<int8_t>(out.gs_out_slots++);
+        out_to_slot[oi] = sl;
+        out.slot_to_out[sl] = static_cast<int8_t>(oi);
+        return sl;
+    };
+
+    uint32_t pos = S::kNoRel, ps_idx = S::kNoRel;
+    uint32_t clip_idx[2] = {S::kNoRel, S::kNoRel}, cull_idx[2] = {S::kNoRel, S::kNoRel};
+    for (uint32_t i = 0; i < gs_ir.outputs.size(); ++i) {
+        const auto& o = gs_ir.outputs[i];
+        if (o.sem == S::Sem::kViewport || o.sem == S::Sem::kLayer) return false;
+        if (o.sem == S::Sem::kBackColor && (st.rs.flags & abi::kPipeRsTwoSide)) return false;
+        if (o.sem == S::Sem::kPosition && !o.index) pos = i;
+        if (o.sem == S::Sem::kPointSize && (st.rs.flags & abi::kPipeRsProgPointSize)) ps_idx = i;
+        if (o.sem == S::Sem::kClipDist && o.index < 2) {
+            clip_idx[o.index] = i;
+            out.clip_mask |= static_cast<uint8_t>((o.mask & 0xfu) << (4 * o.index));
+        }
+        if (o.sem == S::Sem::kCullDist && o.index < 2) {
+            cull_idx[o.index] = i;
+            out.cull_mask |= static_cast<uint8_t>((o.mask & 0xfu) << (4 * o.index));
+        }
+    }
+    if (pos == S::kNoRel) return false;
+    if (ps_idx != S::kNoRel && ((out.clip_mask | out.cull_mask) & 0xf0u)) return false;
+    if ((clip_idx[0] != S::kNoRel && cull_idx[0] != S::kNoRel) ||
+        (clip_idx[1] != S::kNoRel && cull_idx[1] != S::kNoRel))
+        return false;
+
+    if (add_slot(pos) < 0) return false; // slot 0 is always POS0
+    if (ps_idx != S::kNoRel) {
+        out.pos1_slot = add_slot(ps_idx);
+        out.point_size = true;
+    }
+    for (uint32_t k = 0; k < 2; ++k) {
+        const uint32_t idx = clip_idx[k] != S::kNoRel ? clip_idx[k] : cull_idx[k];
+        if (idx == S::kNoRel) continue;
+        const int8_t sl = add_slot(idx);
+        if (sl < 0) return false;
+        if (out.pos1_slot < 0) out.pos1_slot = sl;
+        else out.pos2_slot = sl;
+    }
+    for (uint32_t n = 0; n < count; ++n) {
+        if (fs_inputs[n] >= st.fs_ir->inputs.size()) return false;
+        const auto& in = st.fs_ir->inputs[fs_inputs[n]];
+        for (uint32_t i = 0; i < gs_ir.outputs.size(); ++i) {
+            const auto& o = gs_ir.outputs[i];
+            if (o.sem == in.sem && o.index == in.index && o.sem != S::Sem::kPosition) {
+                const int8_t sl = add_slot(i);
+                if (sl < 0) return false;
+                out.gs_param_slot[n] = sl;
+                break;
+            }
+        }
+    }
+
+    out.gsvs_vert_dw = static_cast<uint32_t>(out.gs_out_slots) * 4u;
+    out.gsvs_itemsize = out.gsvs_vert_dw * mv;
+    // Must fit comfortably inside the 4 MiB GSVS ring with VGT_GS_PER_VS = 2.
+    if (uint64_t{out.gsvs_itemsize} * 4u * 64u > (4u << 20) / 2u) return false;
+    return true;
+}
+
+bool compile_esgs(Isa target, const gpu::pipe::State& st, const S::Module& es_ir,
+                  const S::Module& gs_ir_in, const GsLayout& gl, const TessLayout* tl, GsShader& out) {
+    out = {};
+    if (target != Isa::kGfx103 || gs_ir_in.stage != S::Stage::kGeometry ||
+        (tl ? es_ir.stage != S::Stage::kTessEval : es_ir.stage != S::Stage::kVertex)) {
+        out.why = "gs stage";
+        return false;
+    }
+    S::Module gs_lowered;
+    const S::Module* gs_ptr = &gs_ir_in;
+    if (gs_ir_in.gs_invocations > 1) {
+        if (const char* bad = S::lower_gs_invocations(gs_ir_in, gs_lowered)) {
+            out.why = bad;
+            return false;
+        }
+        gs_ptr = &gs_lowered;
+    }
+    const S::Module& gs_ir = *gs_ptr;
+    if (!S::validate(es_ir) || !S::validate(gs_ir) || es_ir.shared_bytes || gs_ir.shared_bytes ||
+        !es_ir.sbufs.empty() || !es_ir.images.empty() || !es_ir.samplers.empty() ||
+        !gs_ir.sbufs.empty() || !gs_ir.images.empty() || !gs_ir.samplers.empty() ||
+        st.nattrib > gpu::pipe::kMaxAttribs) {
+        out.why = "gs stage resources";
+        return false;
+    }
+    const uint32_t es_first = tl ? FirstTemp + 12u : FirstTemp + 8u;
+    const uint32_t es_need = es_first + (es_ir.temps + es_ir.inputs.size() + es_ir.outputs.size()) * 4u;
+    const uint32_t gs_need = FirstTemp + 8u + (gs_ir.temps + gs_ir.outputs.size()) * 4u;
+    const uint32_t regs = wave32_vgpr_alloc(target, es_need > gs_need ? es_need : gs_need);
+    if (regs > 256) return (out.why = "gs registers"), false;
+
+    // Hardware entry (merged ES-GS, Wave32, USER_SGPR=8):
+    // s2=gs2vs_off, s3=merged_wave_info (es_verts[7:0], gs_prims[15:8], gs_wave_id[23:16]),
+    // s4=tcs_offchip_off (if TES+GS),
+    // s[8:9]=es_vtab (or tess_ring_tab), s[10:11]=es_cb, s[12:13]=gs_cb, s[14:15]=gsvs_tab.
+    // v0=vtx01, v1=vtx23, v2=gs_prim_id, v3=gs_inv_id, v4=vtx45,
+    // v5..v8 = ES inputs (VS: v5=vtx_id, v8=inst_id; TES: v5=u, v6=v, v7=rel_patch, v8=patch_id).
+    Compiler es(target, es_ir, out.code);
+    es.first_temp = es_first;
+    if (tl) {
+        es.tess_tl = tl;
+        es.tess_base = FirstTemp + 8u;
+        es.tess_dom = es_ir.domain;
+    }
+
+    // Save system SGPRs and user data pointers before ES runs.
+    es.smov(Compiler::kGs2VsOff, 2);
+    es.smov(Compiler::kGsWave, 3);
+    es.word(0x9380ff03u | (Compiler::kGsWaveId << 16)); es.word(0x00080010u); // S_BFE_U32 s67, s3, 0x00080010 (gs_wave_id)
+    es.smov(Compiler::kTessOcOff, 4);
+    es.word(0xbe80040cu | (Compiler::kGsCb << 16));      // S_MOV_B64 s[68:69], s[12:13]
+    es.word(0xbe80040eu | (Compiler::kGsRingTab << 16)); // S_MOV_B64 s[70:71], s[14:15]
+    es.word(0xbe800408u | (0u << 16));                   // S_MOV_B64 s[0:1], s[8:9]
+    es.word(0xbe80040au | (2u << 16));                   // S_MOV_B64 s[2:3], s[10:11]
+
+    // Save GS VGPRs into FirstTemp..FirstTemp+4 before ES runs.
+    es.smov(kExec, 193); // EXEC = -1 (merged shaders do not guarantee full EXEC at entry)
+    es.copy(FirstTemp + 0, 0); // vtx0 | (vtx1 << 16)
+    es.copy(FirstTemp + 1, 1); // vtx2 | (vtx3 << 16)
+    es.copy(FirstTemp + 2, 2); // gs_prim_id
+    es.copy(FirstTemp + 3, 4); // vtx4 | (vtx5 << 16)
+    es.word(0xd7650000u | (FirstTemp + 4)); es.word(0x020100c1u); // V_MBCNT_LO_U32_B32 lane_id, -1, 0
+    if (tl) {
+        for (uint32_t k = 0; k < 4u; ++k) es.copy(FirstTemp + 8u + k, 5u + k); // u, v, rel_patch, patch_id
+    } else {
+        es.copy(3, 8); // instance_id -> v3
+        es.copy(0, 5); // vertex_id -> v0
+    }
+
+    // --- ES phase ---
+    es.word(0x8707ff41u); es.word(0xffu); // S_AND_B32 s7, s65, 0xff (es_vert_count)
+    es.lane_mask10(kExec, 7, 6);
+    const size_t br_skip_es = out.code.size();
+    es.word(0xbf880000u); // S_CBRANCH_EXECZ skip_es
+    if (!tl && !es.fetch_inputs(st)) return (out = {}, out.why = es.why ? es.why : "es inputs", false);
+    for (uint32_t r = es.vs_output(0); r < es.vs_output(static_cast<uint32_t>(es_ir.outputs.size())); ++r) es.imm(r, 0);
+    if (!es.run()) return (out = {}, out.why = es.why ? es.why : "es body", false);
+    // Restore active ES lanes and store linked ES outputs to LDS.
+    es.word(0x8707ff41u); es.word(0xffu);
+    es.lane_mask10(kExec, 7, 6);
+    for (uint32_t i = 0; i < es_ir.outputs.size(); ++i) {
+        if (gl.es_out[i] < 0) continue;
+        es.imm(Addr, gl.esgs_itemsize * 4u);
+        es.mul_lo(Addr, v(Addr), FirstTemp + 4); // lane_id * esgs_itemsize * 4
+        es.v2_imm(IAdd, Addr, static_cast<uint32_t>(gl.es_out[i]) * 16u, Addr);
+        for (uint32_t c = 0; c < 4u; ++c) {
+            es.lds_write(Addr, es.vs_output(i) + c);
+            if (c < 3u) es.v2_imm(IAdd, Addr, 4u, Addr);
+        }
+    }
+    if (tl && gl.es_patch_id_slot >= 0) {
+        es.imm(Addr, gl.esgs_itemsize * 4u);
+        es.mul_lo(Addr, v(Addr), FirstTemp + 4);
+        es.v2_imm(IAdd, Addr, static_cast<uint32_t>(gl.es_patch_id_slot) * 16u, Addr);
+        es.lds_write(Addr, FirstTemp + 11); // TES patch_id -> LDS for GS gl_PrimitiveIDIn
+    }
+    es.wait_lgkm();
+    {
+        const size_t fwd = out.code.size() - br_skip_es - 1u;
+        if (fwd > 32767u) return (out = {}, out.why = "es branch", false);
+        out.code[br_skip_es] |= static_cast<uint16_t>(fwd);
+    }
+    es.smov(kExec, 193); // EXEC = -1
+    es.word(0xbf8a0000u); // S_BARRIER
+
+    // --- GS phase ---
+    Compiler gs(target, gs_ir, out.code);
+    gs.first_temp = FirstTemp + 8u;
+    gs.gs_gl = &gl;
+    gs.gs_base = FirstTemp;
+
+    gs.word(0x9387ff41u); gs.word(0x00080008u); // S_BFE_U32 s7, s65, 0x00080008 (gs_prim_count)
+    gs.lane_mask10(kExec, 7, 6);
+    const size_t br_skip_gs = out.code.size();
+    gs.word(0xbf880000u); // S_CBRANCH_EXECZ skip_gs
+    gs.word(0xbe800400u | (2u << 16) | Compiler::kGsCb); // S_MOV_B64 s[2:3], s[68:69] (gs_cb)
+
+    // Initialize emit counter = 0 and GSVS lane_base = lane_id * 4 (Wave32 32-lane swizzle).
+    gs.imm(FirstTemp + 5, 0u);
+    gs.v2_imm(Shl, FirstTemp + 6, 2u, FirstTemp + 4);
+
+    for (uint32_t r = gs.gs_output(0); r < gs.gs_output(static_cast<uint32_t>(gs_ir.outputs.size())); ++r) gs.imm(r, 0);
+    if (!gs.run()) return (out = {}, out.why = gs.why ? gs.why : "gs body", false);
+
+    {
+        const size_t fwd = out.code.size() - br_skip_gs - 1u;
+        if (fwd > 32767u) return (out = {}, out.why = "gs branch", false);
+        out.code[br_skip_gs] |= static_cast<uint16_t>(fwd);
+    }
+    gs.smov(kExec, 193); // EXEC = -1
+    gs.smov(124, Compiler::kGsWaveId); // M0 = gs_wave_id
+    gs.word(0xbf900003u); // S_SENDMSG(MSG_GS_DONE, GS_OP_NOP)
+    gs.end();
+    if (!es.ok || !gs.ok) return (out = {}, out.why = "esgs encode", false);
+    out.num_vgprs = regs;
+    out.lds_bytes = gl.lds_bytes;
+    return true;
+}
+
+bool compile_gs_copy(Isa target, const GsLayout& gl, VertexShader& out) {
+    out = {};
+    if (target != Isa::kGfx103 || !gl.gs_out_slots || gl.gs_out_slots > 40 || gl.num_params > 32 || !gl.max_verts) {
+        out.why = "gs copy layout";
+        return false;
+    }
+    const uint32_t regs = wave32_vgpr_alloc(target, FirstTemp + static_cast<uint32_t>(gl.gs_out_slots) * 4u);
+    if (regs > 256) return (out.why = "gs copy registers"), false;
+
+    Encoder enc{target, out.code};
+    enc.descriptor_from(0u, 0u); // GSVS ring V# -> s[12:15]
+    enc.v2_imm(Shl, B, 2u, 0u);  // byte offset = v0 << 2
+    for (uint32_t sl = 0; sl < gl.gs_out_slots; ++sl) {
+        for (uint32_t c = 0; c < 4u; ++c) {
+            const uint32_t k = sl * 4u + c;
+            enc.v2_imm(IAdd, Addr, k * gl.max_verts * 64u, B);
+            const uint32_t dst = FirstTemp + sl * 4u + c;
+            enc.word(0xe030d000u); // BUFFER_LOAD_DWORD OFFEN, GLC, DLC (GFX10.3)
+            enc.word(0x80030000u | (dst << 8) | Addr); // SOFFSET = 0 (kZero), V# = s[12:15]
+            enc.wait_vm();
+        }
+    }
+    const uint32_t pos_reg = FirstTemp;
+    const uint32_t pos1_reg = gl.pos1_slot >= 0 ? FirstTemp + static_cast<uint32_t>(gl.pos1_slot) * 4u : 0u;
+    const uint32_t pos2_reg = gl.pos2_slot >= 0 ? FirstTemp + static_cast<uint32_t>(gl.pos2_slot) * 4u : 0u;
+    enc.export4(12, pos_reg, !pos1_reg && !pos2_reg);
+    if (pos1_reg) enc.export4(13, pos1_reg, !pos2_reg);
+    if (pos2_reg) enc.export4(14, pos2_reg, true);
+    for (uint32_t n = 0; n < gl.num_params; ++n) {
+        const int8_t sl = gl.gs_param_slot[n];
+        enc.export4(32 + n, sl >= 0 ? FirstTemp + static_cast<uint32_t>(sl) * 4u : pos_reg, false);
+    }
+    enc.end();
+    if (!enc.ok) return (out = {}, out.why = "gs copy encode", false);
+    out.num_vgprs = regs;
+    out.point_size = gl.point_size;
+    out.clip_mask = gl.clip_mask;
+    out.cull_mask = gl.cull_mask;
+    return true;
 }
 
 namespace {

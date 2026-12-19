@@ -276,21 +276,213 @@ bool ms_surf_ok(const Device& d, const P::Surface& s, uint32_t samples, MsLayout
 }
 
 // Everything pipe_draw_supported decides; pipe_draw fills the DrawState from it.
+// Small cache of compiled GFX10.3 native HW tessellation pairs (merged LS-HS + TES).
+struct TessEntry {
+    const S::Module *vs_ir = nullptr, *tcs_ir = nullptr, *tes_ir = nullptr;
+    gpu::Vec<uint32_t> vs_key;
+    uint32_t patch_vertices = 0;
+    TessLayout tl{};
+    TessShader lshs{};
+    VertexShader tes{};
+    uint64_t hs_mc = 0, tes_mc = 0;
+    uint32_t hs_gen = 0, tes_gen = 0;
+};
+struct TessCache {
+    Isa isa = Isa::kGfx103;
+    TessEntry entries[8]{};
+    uint32_t next = 0;
+};
+TessCache g_tess_cache{};
+
+TessEntry* tess_variant(Device& d, const P::State& st, const PixelShader& ps, const char*& why) {
+    if (d.isa != Isa::kGfx103 || !st.vs_ir || !st.tcs_ir || !st.tes_ir) return nullptr;
+    if (g_tess_cache.isa != d.isa) {
+        g_tess_cache.isa = d.isa;
+        g_tess_cache.next = 0;
+        for (auto& e : g_tess_cache.entries) e = {};
+    }
+    gpu::Vec<uint32_t> vk;
+    if (!vertex_key(st, ps, vk)) return nullptr;
+    auto key_eq = [](const gpu::Vec<uint32_t>& a, const gpu::Vec<uint32_t>& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (a[i] != b[i]) return false;
+        return true;
+    };
+    for (auto& e : g_tess_cache.entries) {
+        if (e.vs_ir == st.vs_ir && e.tcs_ir == st.tcs_ir && e.tes_ir == st.tes_ir &&
+            e.patch_vertices == st.patch_vertices && key_eq(e.vs_key, vk) &&
+            !e.lshs.code.empty() && !e.tes.code.empty())
+            return &e;
+    }
+    TessLayout tl{};
+    if (!plan_tess(*st.vs_ir, *st.tcs_ir, *st.tes_ir, st.patch_vertices, tl)) {
+        why = "tessellation layout";
+        return nullptr;
+    }
+    TessShader lshs{};
+    VertexShader tes{};
+    if (!compile_lshs(d.isa, st, *st.vs_ir, *st.tcs_ir, *st.tes_ir, tl, lshs)) {
+        why = lshs.why ? lshs.why : "lshs compile";
+        return nullptr;
+    }
+    if (!compile_tes(d.isa, st, *st.tes_ir, tl, ps.params.data(), static_cast<uint32_t>(ps.params.size()), tes)) {
+        why = tes.why ? tes.why : "tes compile";
+        return nullptr;
+    }
+    if (!d.tess_off) {
+        constexpr uint32_t kOcBytes = 512u << 10, kTfBytes = 128u << 10;
+        const uint32_t off = d.alloc(kOcBytes + kTfBytes, 4096u);
+        if (!off) {
+            why = "tessellation ring memory";
+            return nullptr;
+        }
+        d.tess_off = off, d.tess_bytes = kOcBytes, d.tf_bytes = kTfBytes, d.tess_rings_dirty = true;
+    }
+    auto& dst = g_tess_cache.entries[g_tess_cache.next++ & 7u];
+    dst = {};
+    dst.vs_ir = st.vs_ir, dst.tcs_ir = st.tcs_ir, dst.tes_ir = st.tes_ir;
+    dst.vs_key = static_cast<gpu::Vec<uint32_t>&&>(vk);
+    dst.patch_vertices = st.patch_vertices, dst.tl = tl;
+    dst.lshs = static_cast<TessShader&&>(lshs);
+    dst.tes = static_cast<VertexShader&&>(tes);
+    return &dst;
+}
+
+// Small cache of compiled GFX10.3 native HW geometry shader pipelines (merged ES-GS + Copy VS, optionally with LS-HS).
+struct GsEntry {
+    const S::Module *vs_ir = nullptr, *tcs_ir = nullptr, *tes_ir = nullptr, *gs_ir = nullptr;
+    gpu::Vec<uint32_t> vs_key;
+    uint32_t patch_vertices = 0;
+    bool has_tess = false;
+    TessLayout tl{};
+    TessShader lshs{};
+    GsLayout gl{};
+    GsShader esgs{};
+    VertexShader copy_vs{};
+    uint64_t hs_mc = 0, esgs_mc = 0, copy_mc = 0;
+    uint32_t hs_gen = 0, esgs_gen = 0, copy_gen = 0;
+};
+struct GsCache {
+    Isa isa = Isa::kGfx103;
+    GsEntry entries[8]{};
+    uint32_t next = 0;
+};
+GsCache g_gs_cache{};
+
+GsEntry* gs_variant(Device& d, const P::State& st, const PixelShader& ps, const char*& why) {
+    if (d.isa != Isa::kGfx103 || !st.vs_ir || !st.gs_ir) return nullptr;
+    const bool has_tess = st.tcs_ir != nullptr && st.tes_ir != nullptr;
+    if (bool(st.tcs_ir) != bool(st.tes_ir)) return nullptr;
+    if (g_gs_cache.isa != d.isa) {
+        g_gs_cache.isa = d.isa;
+        g_gs_cache.next = 0;
+        for (auto& e : g_gs_cache.entries) e = {};
+    }
+    gpu::Vec<uint32_t> vk;
+    if (!vertex_key(st, ps, vk)) return nullptr;
+    auto key_eq = [](const gpu::Vec<uint32_t>& a, const gpu::Vec<uint32_t>& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (a[i] != b[i]) return false;
+        return true;
+    };
+    for (auto& e : g_gs_cache.entries) {
+        if (e.vs_ir == st.vs_ir && e.tcs_ir == st.tcs_ir && e.tes_ir == st.tes_ir && e.gs_ir == st.gs_ir &&
+            e.patch_vertices == (has_tess ? st.patch_vertices : 0u) && key_eq(e.vs_key, vk) &&
+            !e.esgs.code.empty() && !e.copy_vs.code.empty())
+            return &e;
+    }
+    TessLayout tl{};
+    TessShader lshs{};
+    if (has_tess) {
+        if (!plan_tess(*st.vs_ir, *st.tcs_ir, *st.tes_ir, st.patch_vertices, tl)) {
+            why = "tessellation layout";
+            return nullptr;
+        }
+        if (!compile_lshs(d.isa, st, *st.vs_ir, *st.tcs_ir, *st.tes_ir, tl, lshs)) {
+            why = lshs.why ? lshs.why : "lshs compile";
+            return nullptr;
+        }
+    }
+    const S::Module& es_ir = has_tess ? *st.tes_ir : *st.vs_ir;
+    GsLayout gl{};
+    if (!plan_gs(st, es_ir, *st.gs_ir, ps.params.data(), static_cast<uint32_t>(ps.params.size()), gl)) {
+        why = "gs layout";
+        return nullptr;
+    }
+    GsShader esgs{};
+    VertexShader copy_vs{};
+    if (!compile_esgs(d.isa, st, es_ir, *st.gs_ir, gl, has_tess ? &tl : nullptr, esgs)) {
+        why = esgs.why ? esgs.why : "esgs compile";
+        return nullptr;
+    }
+    if (!compile_gs_copy(d.isa, gl, copy_vs)) {
+        why = copy_vs.why ? copy_vs.why : "gs copy compile";
+        return nullptr;
+    }
+    if (has_tess && !d.tess_off) {
+        constexpr uint32_t kOcBytes = 512u << 10, kTfBytes = 128u << 10;
+        const uint32_t off = d.alloc(kOcBytes + kTfBytes, 4096u);
+        if (!off) {
+            why = "tessellation ring memory";
+            return nullptr;
+        }
+        d.tess_off = off, d.tess_bytes = kOcBytes, d.tf_bytes = kTfBytes, d.tess_rings_dirty = true;
+    }
+    if (!d.gsvs_off) {
+        constexpr uint32_t kGsvsBytes = 4u << 20;
+        const uint32_t off = d.alloc(kGsvsBytes, 256u);
+        if (!off) {
+            why = "gsvs ring memory";
+            return nullptr;
+        }
+        d.gsvs_off = off, d.gsvs_bytes = kGsvsBytes, d.gs_rings_dirty = true;
+    }
+    auto& dst = g_gs_cache.entries[g_gs_cache.next++ & 7u];
+    dst = {};
+    dst.vs_ir = st.vs_ir, dst.tcs_ir = st.tcs_ir, dst.tes_ir = st.tes_ir, dst.gs_ir = st.gs_ir;
+    dst.vs_key = static_cast<gpu::Vec<uint32_t>&&>(vk);
+    dst.patch_vertices = has_tess ? st.patch_vertices : 0u;
+    dst.has_tess = has_tess, dst.tl = tl, dst.lshs = static_cast<TessShader&&>(lshs);
+    dst.gl = gl, dst.esgs = static_cast<GsShader&&>(esgs), dst.copy_vs = static_cast<VertexShader&&>(copy_vs);
+    return &dst;
+}
+
 struct Plan {
     const PsVariant* ps = nullptr;
     const VsVariant* vs = nullptr;
     PassthroughVs* pt_vs = nullptr;
+    TessEntry* tess = nullptr;
+    GsEntry* gs = nullptr;
     uint32_t width = 0, height = 0, ntargets = 0;
     uint8_t samples = 1;
-    bool depth = false, stencil = false, noop = false, sw_geom = false;
+    bool depth = false, stencil = false, noop = false, sw_geom = false, hw_tess = false, hw_gs = false;
     uint8_t fp16_targets = 0;
 };
 
 const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& pl) {
     if (!d.gfx.ready) return "graphics ring lost";
     if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir) return "fixed function";
-    const bool sw_geom = st.gs_ir || st.tcs_ir || st.tes_ir;
+    const bool want_tess = d.isa == Isa::kGfx103 && st.tes_ir && st.tcs_ir && !st.gs_ir &&
+                           draw.prim == abi::PipePrim::kPatches && st.patch_vertices >= 1 && st.patch_vertices <= 32 &&
+                           !st.count_prims && !st.count_stats && !st.so.nbuf && st.views == 1 &&
+                           !(st.rs.flags & abi::kPipeRsDiscard) &&
+                           st.vs_ir->sbufs.empty() && st.vs_ir->images.empty() && st.vs_ir->samplers.empty() &&
+                           st.tcs_ir->sbufs.empty() && st.tcs_ir->images.empty() && st.tcs_ir->samplers.empty() &&
+                           st.tes_ir->images.empty();
+    const bool want_gs = d.isa == Isa::kGfx103 && st.gs_ir && (bool(st.tcs_ir) == bool(st.tes_ir)) &&
+                         (!st.tes_ir || (draw.prim == abi::PipePrim::kPatches && st.patch_vertices >= 1 && st.patch_vertices <= 32)) &&
+                         !st.count_prims && !st.count_stats && !st.so.nbuf && st.views == 1 &&
+                         !(st.rs.flags & abi::kPipeRsDiscard) &&
+                         st.vs_ir->sbufs.empty() && st.vs_ir->images.empty() && st.vs_ir->samplers.empty() &&
+                         (!st.tcs_ir || (st.tcs_ir->sbufs.empty() && st.tcs_ir->images.empty() && st.tcs_ir->samplers.empty())) &&
+                         (!st.tes_ir || (st.tes_ir->sbufs.empty() && st.tes_ir->images.empty() && st.tes_ir->samplers.empty())) &&
+                         st.gs_ir->sbufs.empty() && st.gs_ir->images.empty() && st.gs_ir->samplers.empty();
+    bool sw_geom = (st.gs_ir || st.tcs_ir || st.tes_ir) && !want_tess && !want_gs;
     pl.sw_geom = sw_geom;
+    pl.hw_tess = want_tess || (want_gs && st.tes_ir != nullptr);
+    pl.hw_gs = want_gs;
     if (st.so.nbuf) return "stream output";
     if (!st.views || st.views > abi::kPipeMaxViewports) return "viewports";
     const uint32_t rs = st.rs.flags;
@@ -303,11 +495,20 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     const bool is_pt = draw.prim == abi::PipePrim::kPoints;
     const bool is_line = draw.prim == abi::PipePrim::kLines || draw.prim == abi::PipePrim::kLineStrip ||
                          draw.prim == abi::PipePrim::kLineLoop;
-    if (!sw_geom) {
-        if (draw.prim > abi::PipePrim::kPolygon) return "primitive type";
+    const bool is_adj = draw.prim == abi::PipePrim::kLinesAdj || draw.prim == abi::PipePrim::kLineStripAdj ||
+                        draw.prim == abi::PipePrim::kTrianglesAdj || draw.prim == abi::PipePrim::kTriangleStripAdj;
+    if (!sw_geom && !pl.hw_tess) {
+        if (draw.prim > abi::PipePrim::kPolygon && (!want_gs || !is_adj)) return "primitive type";
         const uint32_t min_verts = is_pt ? 1u : is_line ? 2u
-                                   : (draw.prim == abi::PipePrim::kQuads || draw.prim == abi::PipePrim::kQuadStrip) ? 4u : 3u;
+                                   : (draw.prim == abi::PipePrim::kTrianglesAdj || draw.prim == abi::PipePrim::kTriangleStripAdj) ? 6u
+                                   : (draw.prim == abi::PipePrim::kQuads || draw.prim == abi::PipePrim::kQuadStrip ||
+                                      draw.prim == abi::PipePrim::kLinesAdj || draw.prim == abi::PipePrim::kLineStripAdj) ? 4u : 3u;
         if (draw.count < min_verts) {
+            pl.noop = true;
+            return nullptr;
+        }
+    } else if (pl.hw_tess) {
+        if (draw.count < st.patch_vertices) {
             pl.noop = true;
             return nullptr;
         }
@@ -461,6 +662,39 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
             }
         }
     }
+    if (pl.hw_tess) {
+        const uint32_t stgs[2] = {P::kStageTcs, P::kStageTes};
+        for (uint32_t stg : stgs) {
+            const auto& ir = *(stg == P::kStageTcs ? st.tcs_ir : st.tes_ir);
+            for (const auto& u : ir.cbufs) {
+                if (u.binding >= P::kMaxCbufs) return "constant buffer";
+                const auto& c = st.cb[stg][u.binding];
+                if (!c.cpu && c.bytes && !in_vram(d, c.mem)) return "constant buffer memory";
+            }
+            for (const auto& sb : ir.sbufs) {
+                if (sb.binding >= P::kMaxGfxStorageBufs) return "storage buffer";
+                const auto& b = st.gfx_sbuf[stg][sb.binding];
+                if (b.size && !in_vram(d, b)) return "storage buffer memory";
+            }
+            for (const auto& smp : ir.samplers) {
+                if (smp.unit >= P::kMaxUnits) return "texture unit";
+                const auto& b = st.tex[stg][smp.unit];
+                if (!b.bound()) continue;
+                uint64_t off, bytes;
+                uint32_t samp[4];
+                const char* why_t = nullptr;
+                if (!image_view(b.tex, off, bytes, why_t) || !sampler_descriptor(d.isa, b, samp, why_t)) return why_t;
+                if (!in_vram(d, b.tex.mem)) return "texture memory";
+            }
+        }
+    }
+    if (want_gs) {
+        for (const auto& u : st.gs_ir->cbufs) {
+            if (u.binding >= P::kMaxCbufs) return "constant buffer";
+            const auto& c = st.cb[P::kStageGs][u.binding];
+            if (!c.cpu && c.bytes && !in_vram(d, c.mem)) return "constant buffer memory";
+        }
+    }
     PixelKey key;
     key.single_level = single_level;
     key.flat_colors = rs & abi::kPipeRsFlatShade;
@@ -472,6 +706,22 @@ const char* plan_draw(Device& d, const P::State& st, const P::Draw& draw, Plan& 
     const char* why = nullptr;
     pl.ps = pixel_variant(d, *prog(st.fs), key, stage_imgs[1], why);
     if (!pl.ps) return why;
+    if (want_gs) {
+        pl.gs = gs_variant(d, st, pl.ps->ps, why);
+        if (pl.gs) return nullptr;
+        // Fall back to sw_geom if native HW GS declined this shader/layout.
+        pl.hw_gs = false;
+        pl.hw_tess = false;
+        pl.sw_geom = true;
+        sw_geom = true;
+    } else if (want_tess) {
+        pl.tess = tess_variant(d, st, pl.ps->ps, why);
+        if (pl.tess) return nullptr;
+        // Fall back to sw_geom if native HW tessellation declined this shader/layout.
+        pl.hw_tess = false;
+        pl.sw_geom = true;
+        sw_geom = true;
+    }
     if (sw_geom) {
         pl.pt_vs = passthrough_vs(d, static_cast<uint32_t>(pl.ps->ps.params.size()), why);
         return pl.pt_vs ? nullptr : why;
@@ -1159,38 +1409,172 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     Frame f{d, (depth_reserve(d) + 65535u) & ~65535u};
     auto* ps = const_cast<PsVariant*>(pl.ps);
     auto* vs = const_cast<VsVariant*>(pl.vs);
-    if (!upload(d, ps->ps.fs.code, ps->mc, ps->gen) || !upload(d, vs->vs.code, vs->mc, vs->gen) ||
-        ps->gen != d.code_gen) {
-        // A reset during the second upload invalidated the first: retry once.
-        if (!upload(d, ps->ps.fs.code, ps->mc, ps->gen) || !upload(d, vs->vs.code, vs->mc, vs->gen)) {
+    TessEntry* te = pl.tess;
+    GsEntry* ge = pl.gs;
+    int64_t base;
+    uint64_t in_table, vs_cb, ps_cb, vs_sb = 0, ps_sb = 0, vs_img = 0, img = 0;
+    if (pl.hw_gs) {
+        auto upload_gs_all = [&]() {
+            if (!upload(d, ps->ps.fs.code, ps->mc, ps->gen) ||
+                !upload(d, ge->esgs.code, ge->esgs_mc, ge->esgs_gen) ||
+                !upload(d, ge->copy_vs.code, ge->copy_mc, ge->copy_gen) ||
+                (ge->has_tess && !upload(d, ge->lshs.code, ge->hs_mc, ge->hs_gen)))
+                return false;
+            return ps->gen == d.code_gen && ge->esgs_gen == d.code_gen && ge->copy_gen == d.code_gen &&
+                   (!ge->has_tess || ge->hs_gen == d.code_gen);
+        };
+        if (!upload_gs_all() && !upload_gs_all()) {
             self->pipe_reason = "shader too large";
             return false;
         }
-    }
-    s.vs = vs->mc, s.ps = ps->mc;
-    int64_t base;
-    uint64_t in_table, vs_cb, ps_cb, vs_sb, ps_sb, vs_img, img;
-    if (!indices(f, st, draw, s, base) || !inputs(f, st, draw, base, in_table) ||
-        !constants(f, st, 0, *st.vs_ir, vs_cb) || !constants(f, st, 1, *st.fs_ir, ps_cb) ||
-        !storage_bufs(f, st, 0, *st.vs_ir, vs->imgs, vs_sb) || !storage_bufs(f, st, 1, *st.fs_ir, ps->imgs, ps_sb) ||
-        !images(f, st, 0, *st.vs_ir, vs_img) || !images(f, st, 1, *st.fs_ir, img)) {
-        self->pipe_reason = "draw memory";
-        return false;
-    }
-    s.vs_user[0] = static_cast<uint32_t>(in_table), s.vs_user[1] = static_cast<uint32_t>(in_table >> 32);
-    s.vs_user[2] = static_cast<uint32_t>(vs_cb), s.vs_user[3] = static_cast<uint32_t>(vs_cb >> 32);
-    if (vs_img) {
-        s.vs_user[4] = static_cast<uint32_t>(vs_sb), s.vs_user[5] = static_cast<uint32_t>(vs_sb >> 32);
-        s.vs_user[6] = static_cast<uint32_t>(vs_img), s.vs_user[7] = static_cast<uint32_t>(vs_img >> 32);
+        uint64_t hs_cb = 0, tes_cb = 0, gs_cb = 0, ring_tab = 0, gsvs_tab = 0;
+        uint8_t* gt = f.alloc(16u, gsvs_tab, 16u);
+        uint8_t* rt = ge->has_tess ? f.alloc(32u, ring_tab, 16u) : nullptr;
+        if (!gt || (ge->has_tess && !rt) || !indices(f, st, draw, s, base) || !inputs(f, st, draw, base, in_table) ||
+            !constants(f, st, 0, *st.vs_ir, vs_cb) ||
+            (ge->has_tess && (!constants(f, st, P::kStageTcs, *st.tcs_ir, hs_cb) ||
+                              !constants(f, st, P::kStageTes, *st.tes_ir, tes_cb))) ||
+            !constants(f, st, P::kStageGs, *st.gs_ir, gs_cb) || !constants(f, st, 1, *st.fs_ir, ps_cb) ||
+            !storage_bufs(f, st, 1, *st.fs_ir, ps->imgs, ps_sb) || !images(f, st, 1, *st.fs_ir, img)) {
+            self->pipe_reason = "draw memory";
+            return false;
+        }
+        raw_descriptor(d.isa, gt, d.mc + d.gsvs_off, d.gsvs_bytes);
+        if (ge->has_tess) {
+            raw_descriptor(d.isa, rt + 0, d.mc + d.tess_off, d.tess_bytes);
+            raw_descriptor(d.isa, rt + 16, d.mc + d.tess_off + d.tess_bytes, d.tf_bytes);
+            s.tess = true;
+            s.hs = ge->hs_mc;
+            s.hs_vgprs = ge->lshs.num_vgprs, s.hs_lds_bytes = ge->lshs.lds_bytes;
+            s.hs_user[0] = static_cast<uint32_t>(in_table), s.hs_user[1] = static_cast<uint32_t>(in_table >> 32);
+            s.hs_user[2] = static_cast<uint32_t>(vs_cb), s.hs_user[3] = static_cast<uint32_t>(vs_cb >> 32);
+            s.hs_user[4] = static_cast<uint32_t>(hs_cb), s.hs_user[5] = static_cast<uint32_t>(hs_cb >> 32);
+            s.hs_user[6] = static_cast<uint32_t>(ring_tab), s.hs_user[7] = static_cast<uint32_t>(ring_tab >> 32);
+            s.hs_user_count = 8;
+            s.ls_hs_config = ge->tl.num_patches | (uint32_t{ge->tl.in_cp} << 8) | (uint32_t{ge->tl.out_cp} << 14);
+            const auto dom = st.tes_ir->domain;
+            const uint32_t t_type = dom == S::Domain::kIsolines ? 0u : dom == S::Domain::kTriangles ? 1u : 2u;
+            const uint32_t t_part = st.tes_ir->spacing == S::Spacing::kFractionalOdd ? 2u
+                                    : st.tes_ir->spacing == S::Spacing::kFractionalEven ? 3u : 0u;
+            const uint32_t t_topo = st.tes_ir->point_mode ? 0u : dom == S::Domain::kIsolines ? 1u : st.tes_ir->ccw ? 2u : 3u;
+            s.tf_param = t_type | (t_part << 2) | (t_topo << 5);
+            if (d.tess_rings_dirty) {
+                s.tess_rings_init = true;
+                s.tf_ring_mc = d.mc + d.tess_off + d.tess_bytes;
+                s.tf_ring_dw = d.tf_bytes / 4u;
+                s.hs_offchip_param = 0u;
+            }
+            s.gs_user[0] = static_cast<uint32_t>(ring_tab), s.gs_user[1] = static_cast<uint32_t>(ring_tab >> 32);
+            s.gs_user[2] = static_cast<uint32_t>(tes_cb), s.gs_user[3] = static_cast<uint32_t>(tes_cb >> 32);
+        } else {
+            s.gs_user[0] = static_cast<uint32_t>(in_table), s.gs_user[1] = static_cast<uint32_t>(in_table >> 32);
+            s.gs_user[2] = static_cast<uint32_t>(vs_cb), s.gs_user[3] = static_cast<uint32_t>(vs_cb >> 32);
+        }
+        s.gs_user[4] = static_cast<uint32_t>(gs_cb), s.gs_user[5] = static_cast<uint32_t>(gs_cb >> 32);
+        s.gs_user[6] = static_cast<uint32_t>(gsvs_tab), s.gs_user[7] = static_cast<uint32_t>(gsvs_tab >> 32);
+        s.gs_user_count = 8;
+        s.gs = true;
+        s.esgs = ge->esgs_mc, s.vs = ge->copy_mc, s.ps = ps->mc;
+        s.gs_vgprs = ge->esgs.num_vgprs, s.gs_lds_bytes = ge->esgs.lds_bytes;
+        s.gs_onchip_cntl = uint32_t{ge->gl.es_verts_per_subgrp} |
+                           (uint32_t{ge->gl.gs_prims_per_subgrp} << 11) |
+                           (uint32_t{ge->gl.gs_prims_per_subgrp} << 22);
+        s.gs_out_prim = st.gs_ir->gs_out == S::GsPrim::kPoints ? 0u : st.gs_ir->gs_out == S::GsPrim::kLines ? 1u : 2u;
+        s.esgs_itemsize = ge->gl.esgs_itemsize;
+        s.gsvs_itemsize = ge->gl.gsvs_itemsize;
+        s.gs_vert_itemsize = ge->gl.gsvs_vert_dw;
+        s.gs_max_vert_out = ge->gl.max_verts;
+        if (d.gs_rings_dirty) {
+            s.gs_rings_init = true;
+            s.gsvs_ring_size = d.gsvs_bytes / 256u;
+        }
+        s.vs_user[0] = static_cast<uint32_t>(gsvs_tab), s.vs_user[1] = static_cast<uint32_t>(gsvs_tab >> 32);
+        s.vs_user_count = 2;
+        s.vs_vgprs = ge->copy_vs.num_vgprs;
+    } else if (pl.hw_tess) {
+        if (!upload(d, ps->ps.fs.code, ps->mc, ps->gen) ||
+            !upload(d, te->lshs.code, te->hs_mc, te->hs_gen) ||
+            !upload(d, te->tes.code, te->tes_mc, te->tes_gen) ||
+            ps->gen != d.code_gen || te->hs_gen != d.code_gen) {
+            if (!upload(d, ps->ps.fs.code, ps->mc, ps->gen) ||
+                !upload(d, te->lshs.code, te->hs_mc, te->hs_gen) ||
+                !upload(d, te->tes.code, te->tes_mc, te->tes_gen)) {
+                self->pipe_reason = "shader too large";
+                return false;
+            }
+        }
+        uint64_t hs_cb = 0, tes_cb = 0, tes_sb = 0, tes_img = 0, ring_tab = 0;
+        uint8_t* rt = f.alloc(32u, ring_tab, 16u);
+        if (!rt || !indices(f, st, draw, s, base) || !inputs(f, st, draw, base, in_table) ||
+            !constants(f, st, 0, *st.vs_ir, vs_cb) || !constants(f, st, P::kStageTcs, *st.tcs_ir, hs_cb) ||
+            !constants(f, st, P::kStageTes, *st.tes_ir, tes_cb) || !constants(f, st, 1, *st.fs_ir, ps_cb) ||
+            !storage_bufs(f, st, P::kStageTes, *st.tes_ir, S::LinearImages{}, tes_sb) ||
+            !storage_bufs(f, st, 1, *st.fs_ir, ps->imgs, ps_sb) ||
+            !images(f, st, P::kStageTes, *st.tes_ir, tes_img) || !images(f, st, 1, *st.fs_ir, img)) {
+            self->pipe_reason = "draw memory";
+            return false;
+        }
+        raw_descriptor(d.isa, rt + 0, d.mc + d.tess_off, d.tess_bytes);
+        raw_descriptor(d.isa, rt + 16, d.mc + d.tess_off + d.tess_bytes, d.tf_bytes);
+        s.tess = true;
+        s.hs = te->hs_mc, s.vs = te->tes_mc, s.ps = ps->mc;
+        s.hs_vgprs = te->lshs.num_vgprs, s.hs_lds_bytes = te->lshs.lds_bytes;
+        s.hs_user[0] = static_cast<uint32_t>(in_table), s.hs_user[1] = static_cast<uint32_t>(in_table >> 32);
+        s.hs_user[2] = static_cast<uint32_t>(vs_cb), s.hs_user[3] = static_cast<uint32_t>(vs_cb >> 32);
+        s.hs_user[4] = static_cast<uint32_t>(hs_cb), s.hs_user[5] = static_cast<uint32_t>(hs_cb >> 32);
+        s.hs_user[6] = static_cast<uint32_t>(ring_tab), s.hs_user[7] = static_cast<uint32_t>(ring_tab >> 32);
+        s.hs_user_count = 8;
+        s.vs_user[0] = static_cast<uint32_t>(ring_tab), s.vs_user[1] = static_cast<uint32_t>(ring_tab >> 32);
+        s.vs_user[2] = static_cast<uint32_t>(tes_cb), s.vs_user[3] = static_cast<uint32_t>(tes_cb >> 32);
+        s.vs_user[4] = static_cast<uint32_t>(tes_sb), s.vs_user[5] = static_cast<uint32_t>(tes_sb >> 32);
+        s.vs_user[6] = static_cast<uint32_t>(tes_img), s.vs_user[7] = static_cast<uint32_t>(tes_img >> 32);
         s.vs_user_count = 8;
-    } else if (vs_sb) {
-        s.vs_user[4] = static_cast<uint32_t>(vs_sb), s.vs_user[5] = static_cast<uint32_t>(vs_sb >> 32);
-        s.vs_user_count = 6;
+        s.vs_vgprs = te->tes.num_vgprs < 8u ? 8u : te->tes.num_vgprs;
+        s.ls_hs_config = te->tl.num_patches | (uint32_t{te->tl.in_cp} << 8) | (uint32_t{te->tl.out_cp} << 14);
+        const auto dom = st.tes_ir->domain;
+        const uint32_t t_type = dom == S::Domain::kIsolines ? 0u : dom == S::Domain::kTriangles ? 1u : 2u;
+        const uint32_t t_part = st.tes_ir->spacing == S::Spacing::kFractionalOdd ? 2u
+                                : st.tes_ir->spacing == S::Spacing::kFractionalEven ? 3u : 0u;
+        const uint32_t t_topo = st.tes_ir->point_mode ? 0u : dom == S::Domain::kIsolines ? 1u : st.tes_ir->ccw ? 2u : 3u;
+        s.tf_param = t_type | (t_part << 2) | (t_topo << 5);
+        if (d.tess_rings_dirty) {
+            s.tess_rings_init = true;
+            s.tf_ring_mc = d.mc + d.tess_off + d.tess_bytes;
+            s.tf_ring_dw = d.tf_bytes / 4u;
+            s.hs_offchip_param = 0u; // 1 buffer * 32 KiB, 8K dw granularity (tcs_offchip_off == 0)
+        }
     } else {
-        s.vs_user_count = 4;
+        if (!upload(d, ps->ps.fs.code, ps->mc, ps->gen) || !upload(d, vs->vs.code, vs->mc, vs->gen) ||
+            ps->gen != d.code_gen) {
+            // A reset during the second upload invalidated the first: retry once.
+            if (!upload(d, ps->ps.fs.code, ps->mc, ps->gen) || !upload(d, vs->vs.code, vs->mc, vs->gen)) {
+                self->pipe_reason = "shader too large";
+                return false;
+            }
+        }
+        s.vs = vs->mc, s.ps = ps->mc;
+        if (!indices(f, st, draw, s, base) || !inputs(f, st, draw, base, in_table) ||
+            !constants(f, st, 0, *st.vs_ir, vs_cb) || !constants(f, st, 1, *st.fs_ir, ps_cb) ||
+            !storage_bufs(f, st, 0, *st.vs_ir, vs->imgs, vs_sb) || !storage_bufs(f, st, 1, *st.fs_ir, ps->imgs, ps_sb) ||
+            !images(f, st, 0, *st.vs_ir, vs_img) || !images(f, st, 1, *st.fs_ir, img)) {
+            self->pipe_reason = "draw memory";
+            return false;
+        }
+        s.vs_user[0] = static_cast<uint32_t>(in_table), s.vs_user[1] = static_cast<uint32_t>(in_table >> 32);
+        s.vs_user[2] = static_cast<uint32_t>(vs_cb), s.vs_user[3] = static_cast<uint32_t>(vs_cb >> 32);
+        if (vs_img) {
+            s.vs_user[4] = static_cast<uint32_t>(vs_sb), s.vs_user[5] = static_cast<uint32_t>(vs_sb >> 32);
+            s.vs_user[6] = static_cast<uint32_t>(vs_img), s.vs_user[7] = static_cast<uint32_t>(vs_img >> 32);
+            s.vs_user_count = 8;
+        } else if (vs_sb) {
+            s.vs_user[4] = static_cast<uint32_t>(vs_sb), s.vs_user[5] = static_cast<uint32_t>(vs_sb >> 32);
+            s.vs_user_count = 6;
+        } else {
+            s.vs_user_count = 4;
+        }
+        const uint32_t min_vgprs = d.isa == Isa::kGfx11 && vs->vs.instance_id ? 9u : 8u;
+        s.vs_vgprs = vs->vs.num_vgprs < min_vgprs ? min_vgprs : vs->vs.num_vgprs;
     }
-    const uint32_t min_vgprs = d.isa == Isa::kGfx11 && vs->vs.instance_id ? 9u : 8u;
-    s.vs_vgprs = vs->vs.num_vgprs < min_vgprs ? min_vgprs : vs->vs.num_vgprs;
     const auto rows = P::coord_rows(st.rs.flags, st.rs.coord_row, s.height);
     s.ps_user[0] = static_cast<uint32_t>(img), s.ps_user[1] = static_cast<uint32_t>(img >> 32);
     s.ps_user[2] = static_cast<uint32_t>(ps_cb), s.ps_user[3] = static_cast<uint32_t>(ps_cb >> 32);
@@ -1215,7 +1599,8 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
             continue;
         }
         bool linked = false;
-        for (const auto& o : st.vs_ir->outputs) linked |= o.sem == in.sem && o.index == in.index;
+        const auto& vout = pl.hw_gs ? st.gs_ir->outputs : pl.hw_tess ? st.tes_ir->outputs : st.vs_ir->outputs;
+        for (const auto& o : vout) linked |= o.sem == in.sem && o.index == in.index;
         // Unwritten inputs read (0, 0, 0, 1) as in the software pipe.
         s.ps_input_cntl[p] = (linked ? p : 0x20u | (1u << 8)) | (uint32_t{pso.flat[p]} << 10);
     }
@@ -1255,8 +1640,9 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     }
     if (logic) s.rop3 = rop3(st.blend[0].logic_op);
     for (uint32_t c = 0; c < 4; ++c) s.blend_color[c] = st.blend_color[c];
-    s.clip_mask = static_cast<uint8_t>(vs->vs.clip_mask & st.rs.clip_mask);
-    s.cull_mask = vs->vs.cull_mask;
+    const auto& vsh = pl.hw_gs ? ge->copy_vs : pl.hw_tess ? te->tes : vs->vs;
+    s.clip_mask = static_cast<uint8_t>(vsh.clip_mask & st.rs.clip_mask);
+    s.cull_mask = vsh.cull_mask;
     // Raster state
     s.native_vs = true;
     s.prim = draw.prim;
@@ -1266,9 +1652,10 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         else if (draw.prim == abi::PipePrim::kTriangles) s.vertices -= s.vertices % 3u;
         else if (draw.prim == abi::PipePrim::kQuads) s.vertices -= s.vertices % 4u;
         else if (draw.prim == abi::PipePrim::kQuadStrip) s.vertices -= s.vertices % 2u;
+        else if (draw.prim == abi::PipePrim::kPatches && st.patch_vertices) s.vertices -= s.vertices % st.patch_vertices;
     }
     s.instances = draw.instances;
-    s.instance_id = vs->vs.instance_id;
+    s.instance_id = vsh.instance_id;
     s.cull = st.rs.cull;
     s.front_ccw = st.rs.flags & abi::kPipeRsFrontCcw;
     s.half_z = st.rs.flags & abi::kPipeRsClipHalfZ;
@@ -1293,7 +1680,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         s.offset_clamp = st.rs.offset_clamp;
     }
     s.point_size = st.rs.point_size;
-    s.vertex_point_size = vs->vs.point_size;
+    s.vertex_point_size = vsh.point_size;
     s.line_width = st.rs.line_width;
     s.vp_x = st.vp.x, s.vp_y = st.vp.y, s.vp_w = st.vp.w, s.vp_h = st.vp.h;
     s.vp_near = st.vp.znear, s.vp_far = st.vp.zfar;
@@ -1317,7 +1704,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     // Keep storage writes, queries and feedback reads behind their own fence.
     const auto& color = st.color[0];
     const DrawBatch batch{s.targets[0].mc, s.depth, color.pitch, s.width, s.height, static_cast<uint32_t>(color.fmt)};
-    bool compatible = d.isa == Isa::kGfx103 && pl.ntargets == 1 && color.valid() && !st.count_samples;
+    bool compatible = d.isa == Isa::kGfx103 && !pl.hw_tess && !pl.hw_gs && pl.ntargets == 1 && color.valid() && !st.count_samples;
     auto aliases = [&](const P::Mem& mem) {
         return mem.size && mem.vram < color.mem.vram + color.mem.size && color.mem.vram < mem.vram + mem.size;
     };
@@ -1336,6 +1723,14 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         d.graphics_info = "draw_failed";
         return false;
     }
+    if (pl.hw_tess) {
+        d.tess_rings_dirty = false;
+        ++d.hw_tess_draws;
+    }
+    if (pl.hw_gs) {
+        d.gs_rings_dirty = false;
+        ++d.hw_gs_draws;
+    }
     if (pl.depth && pl.samples == 1) {
         if (s.depth_write) d.z_dirty = true;
         if (s.stencil_en && (st.ds.front.writemask || st.ds.back.writemask)) d.s_dirty = true;
@@ -1343,7 +1738,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (compatible) track_draw(d.gfx, st, draw);
     if (d.isa == Isa::kGfx103) {
         ++d.shader_draws;
-        d.vs_dw += vs->vs.code.size();
+        d.vs_dw += vsh.code.size();
         d.ps_dw += pso.fs.code.size();
         d.vs_regs += s.vs_vgprs;
         d.ps_regs += s.ps_vgprs;

@@ -39,6 +39,11 @@ uint32_t primitive(abi::PipePrim prim, uint32_t n, bool restart) {
     case abi::PipePrim::kQuads:         return n < 4 || (!restart && (n % 4)) ? 0 : 19;
     case abi::PipePrim::kQuadStrip:     return n < 4 || (!restart && (n % 2)) ? 0 : 20;
     case abi::PipePrim::kPolygon:       return n < 3 ? 0 : 21;
+    case abi::PipePrim::kLinesAdj:      return n < 4 || (!restart && (n % 4)) ? 0 : 10;
+    case abi::PipePrim::kLineStripAdj:  return n < 4 ? 0 : 11;
+    case abi::PipePrim::kTrianglesAdj:  return n < 6 || (!restart && (n % 6)) ? 0 : 12;
+    case abi::PipePrim::kTriangleStripAdj: return n < 6 ? 0 : 13;
+    case abi::PipePrim::kPatches:       return n < 1 ? 0 : 9;
     default:                            return 0;
     }
 }
@@ -108,16 +113,95 @@ struct Stream {
     static constexpr uint32_t user_sgprs(uint32_t n) { return ((n & 31u) << 1) | ((n >> 5) << 27); }
 
     void vertex10(const DrawState& d) {
+        if ((d.tess && d.tess_rings_init) || (d.gs && d.gs_rings_init)) {
+            (*this)(pm4_type3(0x46, 1));
+            (*this)(0x0fu | (4u << 8)); // EVENT_WRITE VS_PARTIAL_FLUSH
+            (*this)(pm4_type3(0x46, 1));
+            (*this)(0x24u);             // EVENT_WRITE VGT_FLUSH
+            if (d.tess && d.tess_rings_init) {
+                ucfg(0x30938, d.tf_ring_dw); // VGT_TF_RING_SIZE
+                ucfg(0x3093c, d.hs_offchip_param); // VGT_HS_OFFCHIP_PARAM
+                ucfg(0x30940, static_cast<uint32_t>(d.tf_ring_mc >> 8)); // VGT_TF_MEMORY_BASE
+                ucfg(0x30984, static_cast<uint32_t>(d.tf_ring_mc >> 40)); // VGT_TF_MEMORY_BASE_HI
+            }
+            if (d.gs && d.gs_rings_init) {
+                ucfg(0x30904, d.gsvs_ring_size); // VGT_GSVS_RING_SIZE (256-byte units)
+            }
+        }
+        if (d.tess) {
+            sh(0xb404, kAllCus); // SPI_SHADER_PGM_RSRC4_HS
+            sh(0xb41c, kAllCus | kWaveLimit); // SPI_SHADER_PGM_RSRC3_HS
+            const uint32_t ls_pc[] = {static_cast<uint32_t>(d.hs >> 8), static_cast<uint32_t>(d.hs >> 40)};
+            pm4_set_sh_reg_seq(*this, 0xb520, ls_pc, 2); // SPI_SHADER_PGM_LO/HI_LS (merged LS-HS)
+            const uint32_t lds_gran = ((d.hs_lds_bytes + 1023u) & ~1023u) / 512u;
+            // LS_VGPR_COMP_CNT=2 (25:24), WGP_MODE (26), MEM_ORDERED (27), FWD_PROGRESS (28)
+            const uint32_t hs_rsrc[] = {
+                kMode | (2u << 24) | (7u << 26) | ((d.hs_vgprs - 1) / 8),
+                user_sgprs(d.hs_user_count) | (1u << 7) | (lds_gran << 18), // OC_LDS_EN, LDS_SIZE (bits 26:18)
+            };
+            pm4_set_sh_reg_seq(*this, 0xb428, hs_rsrc, 2); // SPI_SHADER_PGM_RSRC1/2_HS
+            if (d.hs_user_count) pm4_set_sh_reg_seq(*this, 0xb430, d.hs_user, d.hs_user_count);
+            // VGT_LS_HS_CONFIG uses SET_CONTEXT_REG index 2 on GFX7-10.
+            (*this)(pm4_type3(kPm4SetContextReg, 2));
+            (*this)(((0x28b58u - 0x28000u) >> 2) | (2u << 28));
+            (*this)(d.ls_hs_config);
+            ctx(0x28b6c, d.tf_param); // VGT_TF_PARAM
+            const uint32_t hos_lvl[] = {0x42800000u, 0u}; // 64.0, 0.0
+            pm4_set_context_reg_seq(*this, 0x28a18, hos_lvl, 2); // VGT_HOS_MAX/MIN_TESS_LEVEL
+        }
+        if (d.gs) {
+            sh(0xb204, kAllCus); // SPI_SHADER_PGM_RSRC4_GS
+            sh(0xb21c, kAllCus | kWaveLimit); // SPI_SHADER_PGM_RSRC3_GS
+            const uint32_t es_pc[] = {static_cast<uint32_t>(d.esgs >> 8), static_cast<uint32_t>(d.esgs >> 40)};
+            pm4_set_sh_reg_seq(*this, 0xb320, es_pc, 2); // SPI_SHADER_PGM_LO/HI_ES (merged ES-GS)
+            const uint32_t gs_lds_gran = ((d.gs_lds_bytes + 1023u) & ~1023u) / 512u;
+            // MEM_ORDERED (25), FWD_PROGRESS (26), WGP_MODE (27), GS_VGPR_COMP_CNT=3 (29:28)
+            // RSRC2_GS: USER_SGPR, OC_LDS_EN (7) if TES+GS, ES_VGPR_COMP_CNT=3 (17:16), LDS_SIZE (26:18)
+            const uint32_t gs_rsrc[] = {
+                kMode | (7u << 25) | (3u << 28) | ((d.gs_vgprs - 1) / 8),
+                user_sgprs(d.gs_user_count) | (d.tess ? (1u << 7) : 0u) | (3u << 16) | (gs_lds_gran << 18),
+            };
+            pm4_set_sh_reg_seq(*this, 0xb228, gs_rsrc, 2); // SPI_SHADER_PGM_RSRC1/2_GS
+            if (d.gs_user_count) pm4_set_sh_reg_seq(*this, 0xb230, d.gs_user, d.gs_user_count);
+            const uint32_t mv = d.gs_max_vert_out;
+            const uint32_t cut = mv <= 128u ? 3u : mv <= 256u ? 2u : mv <= 512u ? 1u : 0u;
+            ctx(0x28a40, 3u | (cut << 4) | (3u << 11) | (1u << 19) | (1u << 20)); // VGT_GS_MODE: SCENARIO_G, CUT_MODE, ONCHIP, ES/GS_WRITE_OPT
+            ctx(0x28a44, d.gs_onchip_cntl); // VGT_GS_ONCHIP_CNTL
+            ctx(0x28a6c, d.gs_out_prim); // VGT_GS_OUT_PRIM_TYPE (GFX10): 0=pointlist, 1=linestrip, 2=tristrip
+            ctx(0x28aac, d.esgs_itemsize); // VGT_ESGS_RING_ITEMSIZE
+            ctx(0x28ab0, d.gsvs_itemsize); // VGT_GSVS_RING_ITEMSIZE
+            const uint32_t gsvs_offs[3] = {d.gsvs_itemsize, d.gsvs_itemsize, d.gsvs_itemsize};
+            pm4_set_context_reg_seq(*this, 0x28a5c, gsvs_offs, 3); // VGT_GSVS_RING_OFFSET_1/2/3
+            const uint32_t vitem[4] = {d.gs_vert_itemsize, 0u, 0u, 0u};
+            pm4_set_context_reg_seq(*this, 0x28b5c, vitem, 4); // VGT_GS_VERT_ITEMSIZE..3
+            ctx(0x28b38, mv); // VGT_GS_MAX_VERT_OUT
+            ctx(0x28b50, 2u); // VGT_GS_PER_VS
+            ctx(0x28b90, 0u); // VGT_GS_INSTANCE_CNT (invocations lowered in shader)
+            ctx(0x28a84, 1u); // VGT_PRIMITIVEID_EN
+        }
         sh(0xb104, kAllCus); // SPI_SHADER_PGM_RSRC4_VS
         sh(0xb118, kAllCus | kWaveLimit); // RSRC3_VS
         sh(0xb11c, 0); // SPI_SHADER_LATE_ALLOC_VS
         sh(0xb1c0, 0); // SPI_SHADER_REQ_CTRL_VS
+        const bool tes_vs = d.tess && !d.gs;
         const uint32_t vs[] = {static_cast<uint32_t>(d.vs >> 8), static_cast<uint32_t>(d.vs >> 40),
-                               kMode | (3u << 27) | (d.instance_id ? 3u << 24 : 0) | ((d.vs_vgprs - 1) / 8),
-                               user_sgprs(d.vs_user_count)}; // VGPR_COMP_CNT 3: InstanceID in v3
+                               kMode | (3u << 27) | ((tes_vs || (!d.gs && d.instance_id)) ? 3u << 24 : 0) | ((d.vs_vgprs - 1) / 8),
+                               user_sgprs(d.vs_user_count) | (tes_vs ? (1u << 7) : 0u)}; // VGPR_COMP_CNT 3, OC_LDS_EN
         pm4_set_sh_reg_seq(*this, 0xb120, vs, 4);
         if (d.vs_user_count) pm4_set_sh_reg_seq(*this, 0xb130, d.vs_user, d.vs_user_count);
-        ctx(0x28b54, (1u << 23) | (2u << 15)); // VS_W32_EN, MAX_PRIMGRP_IN_WAVE
+        if (d.tess && d.gs) {
+            // LS_EN=1, HS_EN=1, ES_EN=1 (DS/TES), GS_EN=1, VS_EN=2 (COPY), DYNAMIC_HS=1, MAX_PRIMGRP=2, HS/GS/VS_W32_EN
+            ctx(0x28b54, 1u | (1u << 2) | (1u << 3) | (1u << 5) | (2u << 6) | (1u << 8) | (2u << 15) |
+                         (1u << 21) | (1u << 22) | (1u << 23));
+        } else if (d.gs) {
+            // ES_EN=2 (REAL), GS_EN=1, VS_EN=2 (COPY), MAX_PRIMGRP=2, GS_W32_EN, VS_W32_EN
+            ctx(0x28b54, (2u << 3) | (1u << 5) | (2u << 6) | (2u << 15) | (1u << 22) | (1u << 23));
+        } else if (d.tess) {
+            // LS_EN=1, HS_EN=1, VS_EN=1 (DS/TES), DYNAMIC_HS=1, MAX_PRIMGRP_IN_WAVE=2, HS_W32_EN, VS_W32_EN
+            ctx(0x28b54, 1u | (1u << 2) | (1u << 6) | (1u << 8) | (2u << 15) | (1u << 21) | (1u << 23));
+        } else {
+            ctx(0x28b54, (1u << 23) | (2u << 15)); // VS_W32_EN, MAX_PRIMGRP_IN_WAVE
+        }
     }
 
     // NGG passthrough without GS_ALLOC_REQ (PRIMGEN_PASSTHRU_NO_MSG): the
@@ -184,7 +268,7 @@ struct Stream {
         ctx(0x2870c, 4u | (npos > 1 ? 4u << 4 : 0u) | (npos > 2 ? 4u << 8 : 0u)); // SPI_SHADER_POS_FORMAT
         ctx(0x28710, d.z_format); // SPI_SHADER_Z_FORMAT
         ctx(0x28714, d.col_format); // SPI_SHADER_COL_FORMAT
-        ctx(0x2881c, uint32_t{d.clip_mask} | (uint32_t{d.cull_mask} << 8) |
+        ctx(0x2881c, uint32_t{d.clip_mask} | (cc << 8) |
                      (d.vertex_point_size ? (1u << 16) | (1u << 21) | (1u << 24) : 0u) |
                      (cc0 ? 1u << 22 : 0u) | (cc1 ? 1u << 23 : 0u)); // PA_CL_VS_OUT_CNTL
     }
@@ -488,6 +572,12 @@ uint32_t emit_draw(uint32_t* words, uint32_t capacity, const DrawState& d) {
     const bool gfx11 = d.isa == Isa::kGfx11;
     if (gfx11 && ((d.vs_user_count != 4 && d.vs_user_count != 6 && d.vs_user_count != 8) || d.vs_vgprs < 6 || !d.attr_ring || (d.attr_ring & 65535) ||
                   d.attr_ring > kLimit - kAttrRingPerSe)) return 0;
+    if (d.tess && (gfx11 || !d.hs || (d.hs & 255) || d.hs >= kLimit || !d.hs_vgprs || d.hs_vgprs > 256 ||
+                   d.hs_user_count > 16 || d.hs_lds_bytes > 65536 || !d.ls_hs_config)) return 0;
+    if (d.gs && (gfx11 || !d.esgs || (d.esgs & 255) || d.esgs >= kLimit || !d.gs_vgprs || d.gs_vgprs > 256 ||
+                 d.gs_user_count > 16 || d.gs_lds_bytes > 65536 || !d.gs_onchip_cntl || !d.esgs_itemsize ||
+                 !d.gsvs_itemsize || !d.gs_vert_itemsize || !d.gs_max_vert_out || d.gs_max_vert_out > 1024 ||
+                 d.gs_out_prim > 2 || (d.gs_rings_init && !d.gsvs_ring_size))) return 0;
     if (!words || !prim || (d.isa != Isa::kGfx103 && !gfx11) || !d.width || !d.height ||
         !d.vs_vgprs || d.vs_vgprs > 256 || d.vs_user_count > 32 || (d.instance_id && d.vs_vgprs <= (gfx11 ? 8u : 3u)) ||
         d.cull > abi::PipeCull::kFrontAndBack || (d.native_vs && !valid_viewport(d)) ||

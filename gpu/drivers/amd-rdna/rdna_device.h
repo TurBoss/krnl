@@ -45,7 +45,11 @@ struct Device {
     bool (*wait_gfx)(Device&) = nullptr;
     uint64_t blit_vs_mc = 0, blit_ps_mc = 0, solid_vs_mc = 0, solid_ps_mc = 0;
     uint32_t blit_vs_gen = 0, blit_ps_gen = 0, solid_vs_gen = 0, solid_ps_gen = 0;
-    uint32_t hw_draws = 0, hw_clears = 0, hw_blits = 0, hw_noop = 0;
+    uint32_t hw_draws = 0, hw_clears = 0, hw_blits = 0, hw_noop = 0, hw_tess_draws = 0, hw_gs_draws = 0;
+    uint32_t tess_off = 0, tess_bytes = 0, tf_bytes = 0;
+    bool tess_rings_dirty = true;
+    uint32_t gsvs_off = 0, gsvs_bytes = 0;
+    bool gs_rings_dirty = true;
     // Draw-weighted totals for native shaders, in code dwords and VGPRs.
     uint32_t shader_draws = 0, vs_dw = 0, ps_dw = 0, vs_regs = 0, ps_regs = 0;
     uint32_t negative_base_draws = 0, rewritten_indices = 0;

@@ -50,11 +50,12 @@ void tiling() {
 
 constexpr uint32_t kRegEnd = 0x31200;
 
-void decode(const DrawState& s, uint32_t* reg) {
+void decode(const DrawState& s, uint32_t* reg, uint32_t* out_events = nullptr, uint32_t* out_gsvs_ring = nullptr) {
     uint32_t words[kDrawMaxDw]{};
     const uint32_t n = emit_draw(words, kDrawMaxDw, s);
     assert(n && n <= kDrawMaxDw);
     bool saw_draw = false, saw_index_type = false;
+    uint32_t events = 0;
     for (unsigned i = 0; i < n;) {
         const uint32_t header = words[i++];
         assert((header >> 30) == 3 && !(header & 255));
@@ -72,6 +73,9 @@ void decode(const DrawState& s, uint32_t* reg) {
             saw_draw = true;
         } else if (op == 0x2f) {
             assert(size == 1 && words[i] == s.instances);
+        } else if (op == 0x46) {
+            assert(size == 1);
+            ++events;
         } else {
             assert(op == 0x69 || op == 0x76 || op == 0x79 || op == 0x7a);
             const uint32_t base = op == 0x69 ? 0x28000 : op == 0x76 ? 0xb000 : 0x30000;
@@ -81,14 +85,18 @@ void decode(const DrawState& s, uint32_t* reg) {
                 saw_index_type = true;
             } else if (op == 0x7a) {
                 assert(size == 2 && words[i] == 0x10000242);
+            } else if (op == 0x69 && first == ((0x28b58u - 0x28000u) >> 2)) {
+                assert(size == 2 && (words[i] >> 28) == 2u);
             } else {
                 assert(!(words[i] >> 28));
             }
+            if (op == 0x79 && first == 0x241 && out_gsvs_ring) *out_gsvs_ring = words[i + 1];
             assert(base + (first + size - 1) * 4 < kRegEnd);
             for (unsigned j = 1; j < size; ++j) reg[base / 4 + first + j - 1] = words[i + j];
         }
         i += size;
     }
+    if (out_events) *out_events = events;
     assert(saw_draw && reg[0x30928 / 4] == static_cast<uint32_t>(s.base_vertex) && reg[0x3092c / 4] == s.restart);
     words[n - 1] = 0xfeedface;
     assert(!emit_draw(words, n - 1, s) && words[n - 1] == 0xfeedface);
@@ -391,6 +399,132 @@ void general(Isa isa) {
     bad.ps_params = 33;
     assert(!emit_draw(words, kDrawMaxDw, bad));
 }
+
+void tess_and_gs() {
+    DrawState base;
+    base.width = base.x1 = 256;
+    base.height = base.y1 = 256;
+    base.pitch = 1024;
+    base.color = 0x111234001000;
+    base.vs = 0x111234000000;
+    base.ps = 0x111234000200;
+    base.vs_vgprs = 32;
+    base.ps_vgprs = 16;
+
+    // 1. GFX10.3 native HW tessellation only (merged LS-HS + TES as VS).
+    DrawState ts = base;
+    ts.prim = abi::PipePrim::kPatches;
+    ts.vertices = 3;
+    ts.tess = true;
+    ts.hs = 0x111234000400;
+    ts.hs_vgprs = 32;
+    ts.hs_lds_bytes = 1536; // rounds to 2048 -> lds_gran = 4
+    ts.hs_user_count = 8;
+    ts.hs_user[6] = 0xdeadbeef;
+    ts.vs_user_count = 8;
+    ts.ls_hs_config = 10u | (3u << 8) | (3u << 14);
+    ts.tf_param = 1u | (2u << 2) | (2u << 5);
+    ts.tess_rings_init = true;
+    ts.tf_ring_mc = 0x111235080000;
+    ts.tf_ring_dw = 32768;
+    ts.hs_offchip_param = 15;
+    uint32_t reg[kRegEnd / 4]{};
+    uint32_t events = 0, gsvs_ring = 0;
+    decode(ts, reg, &events, &gsvs_ring);
+    auto r = [&](uint32_t a) { return reg[a / 4]; };
+    assert(events == 2); // VS_PARTIAL_FLUSH + VGT_FLUSH
+    assert(r(0x30938) == 32768 && r(0x3093c) == 15);
+    assert(r(0x30940) == 0x12350800 && r(0x30984) == 0x11);
+    assert(r(0xb520) == 0x12340004 && r(0xb524) == 0x11);
+    assert((r(0xb428) & 63u) == 3 && ((r(0xb428) >> 24) & 3u) == 2 && ((r(0xb428) >> 26) & 7u) == 7);
+    assert(r(0xb42c) == ((8u << 1) | (1u << 7) | (4u << 18)));
+    assert(r(0xb448) == 0xdeadbeef);
+    assert(r(0x28b58) == ts.ls_hs_config && r(0x28b6c) == ts.tf_param);
+    assert(r(0x28a18) == 0x42800000u && r(0x28a1c) == 0u);
+    assert(((r(0xb128) >> 24) & 3u) == 3 && (r(0xb12c) & (1u << 7))); // TES in VS: VGPR_COMP_CNT=3, OC_LDS_EN
+    assert(r(0x28b54) == (1u | (1u << 2) | (1u << 6) | (1u << 8) | (2u << 15) | (1u << 21) | (1u << 23)));
+    assert(r(0x30908) == 9); // DI_PT_PATCH
+
+    // 2. GFX10.3 native HW geometry shader only (merged ES-GS + Copy VS) with adjacency prims.
+    DrawState gs = base;
+    gs.prim = abi::PipePrim::kTrianglesAdj;
+    gs.vertices = 6;
+    gs.gs = true;
+    gs.esgs = 0x111234000800;
+    gs.gs_vgprs = 48;
+    gs.gs_lds_bytes = 2048;
+    gs.gs_user_count = 8;
+    gs.gs_user[7] = 0xcafebabe;
+    gs.gs_onchip_cntl = 30u | (30u << 11) | (30u << 22);
+    gs.gs_out_prim = 2; // tristrip
+    gs.esgs_itemsize = 8;
+    gs.gsvs_itemsize = 24;
+    gs.gs_vert_itemsize = 8;
+    gs.gs_max_vert_out = 3;
+    gs.gs_rings_init = true;
+    gs.gsvs_ring_size = 8192; // 2 MiB / 256
+    gs.vs_user_count = 2;
+    decode(gs, reg, &events, &gsvs_ring);
+    assert(events == 2 && gsvs_ring == 8192);
+    assert(r(0xb320) == 0x12340008 && r(0xb324) == 0x11);
+    assert((r(0xb228) & 63u) == 5 && ((r(0xb228) >> 25) & 7u) == 7 && ((r(0xb228) >> 28) & 3u) == 3);
+    assert(r(0xb22c) == ((8u << 1) | (3u << 16) | (4u << 18))); // no OC_LDS_EN without tess
+    assert(r(0xb24c) == 0xcafebabe);
+    assert(r(0x28a40) == (3u | (3u << 4) | (3u << 11) | (1u << 19) | (1u << 20)));
+    assert(r(0x28a44) == gs.gs_onchip_cntl && r(0x28a6c) == 2u && r(0x28a84) == 1u);
+    assert(r(0x28aac) == 8 && r(0x28ab0) == 24);
+    assert(r(0x28a5c) == 24 && r(0x28a60) == 24 && r(0x28a64) == 24);
+    assert(r(0x28b5c) == 8 && r(0x28b60) == 0 && r(0x28b64) == 0 && r(0x28b68) == 0);
+    assert(r(0x28b38) == 3 && r(0x28b50) == 2 && r(0x28b90) == 0);
+    assert(r(0x30904) == 8192); // VGT_GSVS_RING_SIZE
+    assert(!(r(0xb12c) & (1u << 7))); // Copy VS: no OC_LDS_EN
+    assert(r(0x28b54) == ((2u << 3) | (1u << 5) | (2u << 6) | (2u << 15) | (1u << 22) | (1u << 23)));
+    assert(r(0x30908) == 12); // DI_PT_TRILIST_ADJ
+    gs.prim = abi::PipePrim::kLinesAdj;
+    gs.vertices = 4;
+    gs.gs_rings_init = false;
+    decode(gs, reg, &events);
+    assert(events == 0 && r(0x30908) == 10); // DI_PT_LINELIST_ADJ
+
+    // 3. Combined GFX10.3 Tessellation + Geometry Shader (LS-HS + ES(TES)-GS + Copy VS).
+    DrawState tg = ts;
+    tg.gs = true;
+    tg.esgs = gs.esgs;
+    tg.gs_vgprs = gs.gs_vgprs;
+    tg.gs_lds_bytes = gs.gs_lds_bytes;
+    tg.gs_user_count = 8;
+    tg.gs_onchip_cntl = gs.gs_onchip_cntl;
+    tg.gs_out_prim = 2;
+    tg.esgs_itemsize = 8;
+    tg.gsvs_itemsize = 24;
+    tg.gs_vert_itemsize = 8;
+    tg.gs_max_vert_out = 3;
+    tg.gs_rings_init = true;
+    tg.gsvs_ring_size = 8192;
+    tg.vs_user_count = 2;
+    decode(tg, reg, &events, &gsvs_ring);
+    assert(events == 2 && gsvs_ring == 8192);
+    assert(r(0xb22c) == ((8u << 1) | (1u << 7) | (3u << 16) | (4u << 18))); // OC_LDS_EN on ES-GS when TES+GS
+    assert(!(r(0xb12c) & (1u << 7))); // Copy VS does NOT set OC_LDS_EN
+    assert(r(0x28b54) == (1u | (1u << 2) | (1u << 3) | (1u << 5) | (2u << 6) | (1u << 8) |
+                          (2u << 15) | (1u << 21) | (1u << 22) | (1u << 23)));
+
+    // 4. Reject invalid GS states.
+    uint32_t words[kDrawMaxDw]{};
+    auto bad = gs;
+    bad.esgs = 0;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad = gs;
+    bad.gs_max_vert_out = 1025;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad = gs;
+    bad.gs_out_prim = 3;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+    bad = gs;
+    bad.gs_rings_init = true;
+    bad.gsvs_ring_size = 0;
+    assert(!emit_draw(words, kDrawMaxDw, bad));
+}
 } // namespace
 
 int main() {
@@ -399,5 +533,6 @@ int main() {
     packets11();
     general(Isa::kGfx103);
     general(Isa::kGfx11);
+    tess_and_gs();
     std::puts("RDNA draw tests passed");
 }

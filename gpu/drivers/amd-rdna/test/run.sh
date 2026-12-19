@@ -26,5 +26,6 @@ build_test pipe "$drv"/rdna_cg.cc "$drv"/rdna_format.cc gpu/core/shader/ir.cc gp
 "$drv"/test/cg_test.sh
 "$drv"/test/graphics_test.sh
 "$drv"/test/vertex_test.sh
+"$drv"/test/tess_gs_test.sh
 "$drv"/test/fragment_test.sh
 "$drv"/test/depth_test.sh

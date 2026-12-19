@@ -242,6 +242,8 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     hex(" negative_base=", d.negative_base_draws);
     hex(" rewritten_indices=", d.rewritten_indices);
     hex(" draws=", d.hw_draws);
+    hex(" tess_draws=", d.hw_tess_draws);
+    hex(" gs_draws=", d.hw_gs_draws);
     if (d.isa == Isa::kGfx103) {
         hex(" shader_draws=", d.shader_draws);
         hex(" vs_dw=", d.vs_dw);

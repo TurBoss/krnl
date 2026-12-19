@@ -396,12 +396,15 @@ void dcn_init(Device& d, uint32_t boot_fb_off) {
     }
     if (!d.dcn.active) return;
 
-    // On APU (DCN 3.1.5), verify HUBP matches the boot framebuffer before attaching flips/modeset.
+    // On APU (DCN 3.1.5), verify HUBP matches the boot framebuffer (or native MPC) before attaching flips/modeset.
     if (d.apu) {
         const uint32_t dim = d.read(hubp_reg(d.dcn, kHubpVpDim));
+        const uint32_t mpc = d.read(dscl_reg(d.dcn, kDsclMpcSize));
         const uint32_t pitch = d.read(hubp_reg(d.dcn, kHubpSurfPitch)) & 0x3fffu;
-        if (dim != (d.base.width | (d.base.height << 16)) ||
-            (pitch != d.base.pitch / 4u && pitch + 1u != d.base.pitch / 4u)) {
+        const bool match_boot = dim == (d.base.width | (d.base.height << 16)) &&
+                                (pitch == d.base.pitch / 4u || pitch + 1u == d.base.pitch / 4u);
+        const bool match_mpc = mpc && dim == mpc;
+        if (!match_boot && !match_mpc) {
             d.dcn.active = false;
             return;
         }

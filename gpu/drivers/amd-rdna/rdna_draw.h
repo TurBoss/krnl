@@ -98,11 +98,27 @@ struct DrawState {
     bool restart = false;
     uint32_t restart_index = ~0u;
     uint32_t pc_lines = 1024; // GFX10.3 parameter cache lines (256 on 1-SE APUs)
+    // GFX10.3 native HW tessellation (merged LS-HS + TES as VS)
+    bool tess = false;
+    uint64_t hs = 0;
+    uint32_t hs_user[16]{}, hs_user_count = 0, hs_vgprs = 0, hs_lds_bytes = 0;
+    uint32_t ls_hs_config = 0, tf_param = 0;
+    bool tess_rings_init = false;
+    uint64_t tf_ring_mc = 0;
+    uint32_t tf_ring_dw = 0, hs_offchip_param = 0;
+    // GFX10.3 native HW geometry shader (merged ES-GS + Copy VS, optionally with TES as ES)
+    bool gs = false;
+    uint64_t esgs = 0;
+    uint32_t gs_user[16]{}, gs_user_count = 0, gs_vgprs = 0, gs_lds_bytes = 0;
+    uint32_t gs_onchip_cntl = 0, gs_out_prim = 0, esgs_itemsize = 0, gsvs_itemsize = 0;
+    uint32_t gs_vert_itemsize = 0, gs_max_vert_out = 0;
+    bool gs_rings_init = false;
+    uint32_t gsvs_ring_size = 0; // in 256-byte units for VGT_GSVS_RING_SIZE (0x30904)
 };
 
 // Emit native-endian PM4 after CLEAR_STATE, returning dword count or 0 on error.
 // GFX10.3 uses the legacy VS, GFX11 an NGG passthrough primitive shader.
-constexpr uint32_t kDrawMaxDw = 512;
+constexpr uint32_t kDrawMaxDw = 640;
 uint32_t emit_draw(uint32_t* words, uint32_t capacity, const DrawState& d);
 
 } // namespace fb::rdna
