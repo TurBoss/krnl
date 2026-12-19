@@ -118,14 +118,20 @@ inline uint32_t map_wrap(abi::PipeWrap w, bool& ok) {
 
 inline uint32_t map_tex_fmt(abi::PipeFmt f, bool& ok) {
     switch (f) {
-        case abi::PipeFmt::kB8G8R8A8Unorm: return kFmt8888;
-        case abi::PipeFmt::kR8G8B8A8Unorm: return kFmtBgr8888;
+        case abi::PipeFmt::kB8G8R8A8Unorm:
+        case abi::PipeFmt::kB8G8R8A8Srgb:  return kFmt8888;
+        case abi::PipeFmt::kR8G8B8A8Unorm:
+        case abi::PipeFmt::kR8G8B8A8Srgb:  return kFmtBgr8888;
         case abi::PipeFmt::kB5G6R5Unorm:   return kFmt565;
         case abi::PipeFmt::kB4G4R4A4Unorm: return kFmt4444;
         case abi::PipeFmt::kB5G5R5A1Unorm: return kFmt1555;
         case abi::PipeFmt::kR8Unorm:       return kFmtA8;
         default: ok = false; return kFmt8888;
     }
+}
+
+inline bool is_srgb_fmt(abi::PipeFmt f) {
+    return f == abi::PipeFmt::kB8G8R8A8Srgb || f == abi::PipeFmt::kR8G8B8A8Srgb;
 }
 
 inline bool is_bc_fmt(abi::PipeFmt f) {
@@ -135,7 +141,9 @@ inline bool is_bc_fmt(abi::PipeFmt f) {
 inline bool can_unpack_rgba8(abi::PipeFmt f) {
     switch (f) {
         case abi::PipeFmt::kB8G8R8A8Unorm:
+        case abi::PipeFmt::kB8G8R8A8Srgb:
         case abi::PipeFmt::kR8G8B8A8Unorm:
+        case abi::PipeFmt::kR8G8B8A8Srgb:
         case abi::PipeFmt::kB5G6R5Unorm:
         case abi::PipeFmt::kB4G4R4A4Unorm:
         case abi::PipeFmt::kB5G5R5A1Unorm:
@@ -165,8 +173,10 @@ inline uint8_t apply_swz_byte(const uint8_t rgba[4], uint8_t sw) {
 inline void unpack_pixel_rgba8(abi::PipeFmt f, const uint8_t* p, uint8_t out[4]) {
     switch (f) {
         case abi::PipeFmt::kB8G8R8A8Unorm:
+        case abi::PipeFmt::kB8G8R8A8Srgb:
             out[0] = p[2]; out[1] = p[1]; out[2] = p[0]; out[3] = p[3]; return;
         case abi::PipeFmt::kR8G8B8A8Unorm:
+        case abi::PipeFmt::kR8G8B8A8Srgb:
             out[0] = p[0]; out[1] = p[1]; out[2] = p[2]; out[3] = p[3]; return;
         case abi::PipeFmt::kB5G6R5Unorm: {
             const uint16_t v = static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
@@ -415,7 +425,55 @@ void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
     c.max_temps      = 32u;
     c.max_point_size = 0x42800000u; // 64.0f
     c.max_line_width = 0x41800000u; // 16.0f
-    c.sample_counts  = 1u;
+    c.samples_bits   = 32u; // Hardware ISP VISTEST_VISIBLE0..7 (32-bit counters)
+    c.sample_counts  = 1u | 4u; // 1x1 and 2x2 (4x MSAA)
+    c.max_aniso      = 16u; // Hardware TAG anisotropic filtering up to 16x
+    // SGX535 2x2 rotated-grid sample positions (in 1/16 pixel, x | y << 4):
+    // sample_pos[1] is the 4-sample entry (index 0=2x, 1=4x, 2=8x, 3=16x).
+    c.sample_pos[1][0] = static_cast<uint8_t>(6u  | (2u  << 4));
+    c.sample_pos[1][1] = static_cast<uint8_t>(14u | (6u  << 4));
+    c.sample_pos[1][2] = static_cast<uint8_t>(2u  | (10u << 4));
+    c.sample_pos[1][3] = static_cast<uint8_t>(10u | (14u << 4));
+}
+
+uint32_t hook_fmt_caps(fb::FbDev*, abi::PipeFmt f) {
+    uint32_t c = P::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
+    switch (f) {
+        case abi::PipeFmt::kB8G8R8A8Unorm:
+        case abi::PipeFmt::kR8G8B8A8Unorm:
+            return c | abi::kFmtCapRender | abi::kFmtCapBlend | abi::kFmtCapFilter | abi::kFmtCapMultisample;
+        case abi::PipeFmt::kZ24UnormS8Uint:
+            return c | abi::kFmtCapRender | abi::kFmtCapMultisample;
+        case abi::PipeFmt::kB5G6R5Unorm:
+        case abi::PipeFmt::kB4G4R4A4Unorm:
+        case abi::PipeFmt::kB5G5R5A1Unorm:
+        case abi::PipeFmt::kR8Unorm:
+        case abi::PipeFmt::kR8G8Unorm:
+        case abi::PipeFmt::kB8G8R8A8Srgb:
+        case abi::PipeFmt::kR8G8B8A8Srgb:
+        case abi::PipeFmt::kBc1Unorm:
+        case abi::PipeFmt::kBc2Unorm:
+        case abi::PipeFmt::kBc3Unorm:
+            return c | abi::kFmtCapFilter;
+        default:
+            return c;
+    }
+}
+
+P::Query* hook_query_create(fb::FbDev*, abi::PipeQueryType type, uint32_t stream) {
+    return g_active_pipe ? g_active_pipe->query_create(type, stream) : nullptr;
+}
+void hook_query_destroy(fb::FbDev*, P::Query* q) {
+    if (g_active_pipe) g_active_pipe->query_destroy(q);
+}
+bool hook_query_begin(fb::FbDev*, P::Query* q) {
+    return g_active_pipe ? g_active_pipe->query_begin(q) : false;
+}
+bool hook_query_end(fb::FbDev*, P::Query* q) {
+    return g_active_pipe ? g_active_pipe->query_end(q) : false;
+}
+fb::QueryState hook_query_result(fb::FbDev* d, P::Query* q, bool wait, uint64_t& value) {
+    return g_active_pipe ? g_active_pipe->query_result(d, q, wait, value) : fb::QueryState::kLost;
 }
 
 } // namespace
@@ -438,6 +496,14 @@ bool Pipe::init(Device* dev, bool scanout_in_sgx_surface0) {
     tex_cache_count_ = 0u;
     tex_dirty_start_ = 0u;
     tex_dirty_end_ = 0u;
+    pass_samples_ = 1u;
+    active_vis_query_ = nullptr;
+    pass_vis_used_mask_ = 0u;
+    pending_vis_mask_ = 0u;
+    next_vis_reg_ = 0u;
+    pass_seq_ = 1u;
+    completed_pass_seq_ = 0u;
+    for (uint32_t i = 0u; i < kMaxQueries; ++i) queries_[i] = {};
     reset_pass_buffers();
     return dev_ && dev_->threed_ready();
 }
@@ -453,6 +519,12 @@ void Pipe::attach(fb::FbDev& fb) {
     fb.pipe_resolve_host   = hook_resolve;
     fb.pipe_discard_host   = hook_discard;
     fb.pipe_caps           = hook_caps;
+    fb.pipe_fmt_caps       = hook_fmt_caps;
+    fb.pipe_query_create   = hook_query_create;
+    fb.pipe_query_destroy  = hook_query_destroy;
+    fb.pipe_query_begin    = hook_query_begin;
+    fb.pipe_query_end      = hook_query_end;
+    fb.pipe_query_result   = hook_query_result;
     fb.pipe_buf_sys        = true;
     fb.hw_3d_accel         = true;
     fb.hw_depth24          = true;
@@ -460,7 +532,7 @@ void Pipe::attach(fb::FbDev& fb) {
 
 bool Pipe::try_direct_vram_off(const P::Surface& s, uint32_t& out_vram_off) const {
     if (!dev_ || !scanout_at_surf0_ || fb_cpu_base_ == 0u) return false;
-    if (s.fmt != abi::PipeFmt::kB8G8R8A8Unorm) return false;
+    if (s.fmt != abi::PipeFmt::kB8G8R8A8Unorm || s.samples > 1u) return false;
     // SGX535 PBE emits 16x16 tiles and requires 32-pixel (128-byte for 32bpp) row stride alignment.
     // Restrict direct-VRAM rendering to whole, tile-aligned surfaces so tile overhang never clobbers
     // pixels outside a single-buffered sub-window on surf0.
@@ -484,6 +556,32 @@ void Pipe::reset_pass_buffers() {
     vtx_dedup_count_ = 0u;
 }
 
+void Pipe::latch_completed_queries(bool ok, uint8_t failed_mask) {
+    if (!dev_) return;
+    const uint8_t pmask = pending_vis_mask_ | failed_mask;
+    pending_vis_mask_ = 0u;
+    completed_pass_seq_ = pass_seq_;
+    for (uint32_t i = 0u; i < kMaxQueries; ++i) {
+        SgxQuery& q = queries_[i];
+        if (!q.in_use || q.resolved) continue;
+        if (!ok && q.reg >= 0 && (pmask & (1u << static_cast<uint32_t>(q.reg))) != 0u) {
+            q.lost = true;
+            if (!q.active) {
+                q.resolved = true;
+                q.reg = -1;
+            }
+            continue;
+        }
+        if (q.active) continue;
+        if (q.end_pass_seq <= completed_pass_seq_ && q.reg >= 0) {
+            const uint64_t now = dev_->vistest_accum(static_cast<uint32_t>(q.reg));
+            if (now >= q.start_count) q.accum += (now - q.start_count);
+            q.resolved = true;
+            q.reg = -1;
+        }
+    }
+}
+
 bool Pipe::complete_pending_3d(bool wait_2d, uint32_t who) {
     if (!dev_) return true;
     bool ok = true;
@@ -494,6 +592,7 @@ bool Pipe::complete_pending_3d(bool wait_2d, uint32_t who) {
         const uint64_t dt = dev_->time_us() - t0;
         prof_submit_us_ += dt;
         prof_wait3d_us_ += dt;
+        latch_completed_queries(ok);
     }
     if (pending_present_) {
         pending_present_ = false;
@@ -511,6 +610,31 @@ bool Pipe::complete_pending_3d(bool wait_2d, uint32_t who) {
         (void)dev_->twod_wait_idle();
     }
     return ok;
+}
+
+bool Pipe::poll_pending_3d(bool& out_ok) {
+    out_ok = true;
+    if (!dev_ || !dev_->threed_pending()) return true;
+    const uint64_t t0 = dev_->time_us();
+    if (!dev_->threed_poll_idle(out_ok)) return false;
+    const uint64_t dt = dev_->time_us() - t0;
+    prof_submit_us_ += dt;
+    prof_wait3d_us_ += dt;
+    latch_completed_queries(out_ok);
+    if (pending_present_) {
+        pending_present_ = false;
+        if (out_ok && pending_present_display_ && pending_present_stride_px_ > 0u) {
+            const uint32_t src_off = pending_present_src_off_;
+            const uint32_t src_stride = pending_present_stride_px_ * 4u;
+            const auto& r = pending_present_rect_;
+            const uint64_t t_p0 = dev_->time_us();
+            (void)dev_->twod_copy(0u, pending_present_display_->pitch, src_off, src_stride,
+                                  r.x, r.y, r.x, r.y, r.w, r.h, 4u, false);
+            prof_present_us_ += dev_->time_us() - t_p0;
+            resident_presented_ = true;
+        }
+    }
+    return true;
 }
 
 bool Pipe::wait_idle() {
@@ -542,10 +666,16 @@ bool Pipe::copy_target_to_host() {
         resident_cpu_inval_ = true;
     }
     const uint32_t row_bytes = s.width * 4u;
-    for (uint32_t y = 0; y < s.height; ++y) {
-        uint8_t* dst = fb::raster32::at(s, 0u, y);
-        const uint8_t* srow = src + static_cast<size_t>(y) * src_pitch;
-        __builtin_memcpy(dst, srow, row_bytes);
+    const uint32_t planes = (s.samples > 1u && s.sample_stride > 0u) ? s.samples : 1u;
+    for (uint32_t sp = 0u; sp < planes; ++sp) {
+        const uint64_t plane_off = static_cast<uint64_t>(sp) * s.sample_stride;
+        if (plane_off + static_cast<uint64_t>(s.height - 1u) * s.pitch + row_bytes > s.mem.size) break;
+        for (uint32_t y = 0; y < s.height; ++y) {
+            uint8_t* dst = reinterpret_cast<uint8_t*>(
+                static_cast<uintptr_t>(s.mem.vram + plane_off + static_cast<uint64_t>(y) * s.pitch));
+            const uint8_t* srow = src + static_cast<size_t>(y) * src_pitch;
+            __builtin_memcpy(dst, srow, row_bytes);
+        }
     }
     // Host memory for resident_color_ was just updated (e.g. FBO RTT): evict any stale tex_cache_ copies!
     for (uint32_t i = 0u; i < tex_cache_count_; ) {
@@ -564,7 +694,7 @@ bool Pipe::copy_depth_to_host() {
     if (!complete_pending_3d(true, 1u << 6)) return false;
     if (!resident_depth_valid_ || !dev_ || !dev_->depth_buf()) return true;
     const auto& s = resident_zs_;
-    if (!fb::raster32::valid_surface(s) || s.fmt != abi::PipeFmt::kZ24UnormS8Uint) {
+    if (!fb::raster32::valid_surface(s) || s.fmt != abi::PipeFmt::kZ24UnormS8Uint || s.samples > 1u) {
         resident_depth_valid_ = false;
         return true;
     }
@@ -576,10 +706,16 @@ bool Pipe::copy_depth_to_host() {
         resident_zs_cpu_inval_ = true;
     }
     const uint32_t row_bytes = s.width * 4u;
-    for (uint32_t y = 0; y < s.height; ++y) {
-        uint8_t* dst = fb::raster32::at(s, 0u, y);
-        const uint8_t* srow = src + static_cast<size_t>(y) * src_pitch;
-        __builtin_memcpy(dst, srow, row_bytes);
+    const uint32_t planes = (s.samples > 1u && s.sample_stride > 0u) ? s.samples : 1u;
+    for (uint32_t sp = 0u; sp < planes; ++sp) {
+        const uint64_t plane_off = static_cast<uint64_t>(sp) * s.sample_stride;
+        if (plane_off + static_cast<uint64_t>(s.height - 1u) * s.pitch + row_bytes > s.mem.size) break;
+        for (uint32_t y = 0; y < s.height; ++y) {
+            uint8_t* dst = reinterpret_cast<uint8_t*>(
+                static_cast<uintptr_t>(s.mem.vram + plane_off + static_cast<uint64_t>(y) * s.pitch));
+            const uint8_t* srow = src + static_cast<size_t>(y) * src_pitch;
+            __builtin_memcpy(dst, srow, row_bytes);
+        }
     }
     resident_depth_valid_ = false;
     return true;
@@ -637,9 +773,12 @@ bool Pipe::execute_pass(bool for_cpu_read, bool discard_zs, bool async_3d) {
         reset_pass_buffers();
         return false;
     }
-    const uint32_t z_bytes = ((w + 15u) & ~15u) * ((h + 15u) & ~15u) * 4u;
-    if (!dev_->ensure_depth_buf(z_bytes)) {
+    const uint32_t z_mul = (pass_samples_ == kMsaa4x) ? 4u : 1u;
+    const uint32_t z_bytes = ((w + 15u) & ~15u) * ((h + 15u) & ~15u) * 4u * z_mul;
+    const bool need_z_buf = (pass_samples_ == kMsaa1x) || pass_zs_.valid();
+    if (need_z_buf && !dev_->ensure_depth_buf(z_bytes)) {
         pass_active_ = false;
+        pass_vis_used_mask_ = 0u;
         reset_pass_buffers();
         return false;
     }
@@ -664,7 +803,7 @@ bool Pipe::execute_pass(bool for_cpu_read, bool discard_zs, bool async_3d) {
     // upload host Z/S to depth_buf and enable ZLS load so untouched aspects/tiles keep their host values!
     bool load_z = pass_needs_z_load_;
     const bool need_zs_load = (!pass_clear_depth_en_) || (pass_uses_stencil_ && !pass_clear_stencil_en_);
-    if (pass_zs_.valid() && need_zs_load && !load_z) {
+    if (pass_samples_ == kMsaa1x && pass_zs_.valid() && need_zs_load && !load_z) {
         const uint64_t t0 = dev_->time_us();
         if (copy_host_to_depth(pass_zs_)) {
             load_z = true;
@@ -697,6 +836,8 @@ bool Pipe::execute_pass(bool for_cpu_read, bool discard_zs, bool async_3d) {
     cfg.clear_stencil    = pass_clear_stencil_;
     cfg.store_depth      = store_z;
     cfg.load_depth       = load_z;
+    cfg.samples          = pass_samples_;
+    cfg.vistest          = (pass_vis_used_mask_ != 0u);
     cfg.scissor_en       = pass_scissor_en_;
     cfg.sc_x             = pass_scissor_.x;
     cfg.sc_y             = pass_scissor_.y;
@@ -708,6 +849,7 @@ bool Pipe::execute_pass(bool for_cpu_read, bool discard_zs, bool async_3d) {
     cfg.vtx_usse_dirty_bytes = (vtx_usse_cursor_ > kUsseVtxPoolOff) ? (vtx_usse_cursor_ - kUsseVtxPoolOff) : 0u;
     cfg.inval_target_cpu     = !direct_vram && for_cpu_read;
 
+    const uint8_t vis_mask = pass_vis_used_mask_;
     const uint64_t t_sub0 = dev_->time_us();
     const bool ok = async_3d ? dev_->submit_3d_async(cfg, draws_, ndraws_)
                              : dev_->submit_3d(cfg, draws_, ndraws_);
@@ -715,6 +857,12 @@ bool Pipe::execute_pass(bool for_cpu_read, bool discard_zs, bool async_3d) {
     ++prof_frames_;
     usse_dirty_ = false;
     if (ok) {
+        if (async_3d) {
+            pending_vis_mask_ = vis_mask;
+        } else {
+            latch_completed_queries(true);
+        }
+        ++pass_seq_;
         if (direct_vram) {
             direct_vram_valid_     = true;
             direct_vram_color_     = pass_color_;
@@ -743,9 +891,13 @@ bool Pipe::execute_pass(bool for_cpu_read, bool discard_zs, bool async_3d) {
         } else if (discard_zs) {
             resident_depth_valid_  = false;
         }
+    } else if (vis_mask != 0u) {
+        latch_completed_queries(false, vis_mask);
     }
 
     pass_active_ = false;
+    pass_samples_ = 1u;
+    pass_vis_used_mask_ = 0u;
     pass_clear_color_en_ = false;
     pass_clear_depth_en_ = false;
     pass_clear_stencil_en_ = false;
@@ -762,7 +914,12 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
     if (!binding.bound() || !dev_) return false;
     const auto& t = binding.tex;
     const auto& s = binding.samp;
-    if (t.target != abi::PipeTexTarget::k2D || t.driver_layout || t.driver_zs || t.samples > 1u || t.stencil) {
+    const bool is_cube = (t.target == abi::PipeTexTarget::kCube);
+    if ((t.target != abi::PipeTexTarget::k2D && !is_cube) || t.driver_layout || t.driver_zs || t.samples > 1u || t.stencil) {
+        decline_mask_ |= 1u << 16;
+        return false;
+    }
+    if (is_cube && P::view_layers(t) < 6u) {
         decline_mask_ |= 1u << 16;
         return false;
     }
@@ -822,18 +979,23 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
     const uint32_t hw_fmt = needs_convert ? kFmtBgr8888 : direct_fmt;
     const uint32_t bpp = format_bpp(hw_fmt);
 
-    // Mipmaps: SGX535 TAG supports mipmapping on power-of-two twiddled surfaces.
+    // Mipmaps & Cube Maps: SGX535 TAG supports mipmapping and cube maps (CEM) on power-of-two twiddled surfaces.
     const bool want_mip = (s.mip != abi::PipeMipFilter::kNone) && (t.levels > t.base_level + 1u) &&
                           (t.max_level > t.base_level);
     const int lw0 = exact_log2_u32(base_w);
     const int lh0 = exact_log2_u32(base_h);
-    const bool use_twiddled = want_mip && (lw0 >= 0 && lh0 >= 0);
+    if (is_cube && (lw0 < 0 || lh0 < 0 || base_w != base_h)) {
+        decline_mask_ |= 1u << 20;
+        return false;
+    }
+    const bool use_twiddled = is_cube || (want_mip && (lw0 >= 0 && lh0 >= 0));
     uint32_t nlevels = 1u;
-    if (use_twiddled) {
+    if (use_twiddled && (want_mip || (is_cube && t.levels > t.base_level + 1u && t.max_level > t.base_level))) {
         const uint32_t last_lvl = (t.max_level < t.levels - 1u) ? t.max_level : (t.levels - 1u);
         nlevels = (last_lvl - t.base_level) + 1u;
         if (nlevels > 12u) nlevels = 12u;
     }
+    const uint32_t nfaces = is_cube ? 6u : 1u;
 
     const uint32_t hw_stride = use_twiddled ? 0u : linear_stride(hw_fmt, base_w);
     const uint32_t src_pitch0 = P::linear_pitch(t, t.base_level);
@@ -846,8 +1008,8 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
         const auto& e = tex_cache_[i];
         if (e.src_base == src_base0 && e.width == base_w && e.height == base_h &&
             e.src_pitch == src_pitch0 && e.swz_key == swz_key && e.serial == t.serial &&
-            e.fmt == static_cast<uint16_t>(t.fmt) && e.base_level == t.base_level &&
-            e.nlevels == nlevels && e.twiddled == (use_twiddled ? 1u : 0u)) {
+            e.fmt == static_cast<uint16_t>(t.fmt) && e.target == static_cast<uint8_t>(t.target) &&
+            e.base_level == t.base_level && e.nlevels == nlevels && e.twiddled == (use_twiddled ? 1u : 0u)) {
             gpu_va = e.gpu_va;
             if (i > 0u) {
                 TexCacheEntry tmp = tex_cache_[i];
@@ -859,9 +1021,19 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
     }
 
     if (gpu_va == 0u) {
+        uint32_t face_bytes = 0u;
         uint32_t hw_bytes = 0u;
         if (use_twiddled) {
-            hw_bytes = twiddle_level_offset(base_w, base_h, nlevels) * bpp;
+            face_bytes = twiddle_level_offset(base_w, base_h, nlevels) * bpp;
+            if (is_cube) {
+                // EURASIA_TAG_CUBEMAP_FACE_ALIGN: 2048-byte face stride for mipmapped cubes above threshold
+                // (16 texels at 1 bpp, 8 texels at 2/4 bpp); unmipmapped cubes are packed (sgx_resource.c:215).
+                const uint32_t thresh = (bpp == 1u) ? 16u : 8u;
+                if (nlevels > 1u && base_w > thresh) {
+                    face_bytes = (face_bytes + 2047u) & ~2047u;
+                }
+            }
+            hw_bytes = face_bytes * nfaces;
         } else {
             hw_bytes = hw_stride * base_h;
         }
@@ -883,88 +1055,91 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
             }
         }
 
-        uint8_t* dst_root = dev_->tex_buf() + aligned_off;
+        uint8_t* dst_base_all = dev_->tex_buf() + aligned_off;
         const uint32_t src_bpp = P::fmt_info(t.fmt).bytes;
         const bool bc = is_bc_fmt(t.fmt);
         const uint32_t bc_blk_bytes = (t.fmt == abi::PipeFmt::kBc1Unorm) ? 8u : 16u;
 
-        for (uint32_t li = 0u; li < nlevels; ++li) {
-            const uint32_t lvl = t.base_level + li;
-            const uint32_t lw = (t.width >> lvl) ? (t.width >> lvl) : 1u;
-            const uint32_t lh = (t.height >> lvl) ? (t.height >> lvl) : 1u;
-            const uint32_t spitch = P::linear_pitch(t, lvl);
-            const uint64_t soff = P::linear_offset(t, lvl, t.first_layer);
-            const uint32_t srows = bc ? ((lh + 3u) >> 2) : lh;
-            const uint32_t srow_bytes = bc ? (((lw + 3u) >> 2) * bc_blk_bytes) : (lw * src_bpp);
-            if (srows > 0u && soff + static_cast<uint64_t>(srows - 1u) * spitch + srow_bytes > t.mem.size) {
-                decline_mask_ |= 1u << 23;
-                return false;
-            }
-            const auto* sbase = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(t.mem.vram + soff));
-            uint8_t* dst_lvl = use_twiddled ? (dst_root + twiddle_level_offset(base_w, base_h, li) * bpp) : dst_root;
-            const uint32_t log2w = use_twiddled ? static_cast<uint32_t>(exact_log2_u32(lw)) : 0u;
-            const uint32_t log2h = use_twiddled ? static_cast<uint32_t>(exact_log2_u32(lh)) : 0u;
+        for (uint32_t face = 0u; face < nfaces; ++face) {
+            uint8_t* dst_root = dst_base_all + static_cast<size_t>(face) * face_bytes;
+            for (uint32_t li = 0u; li < nlevels; ++li) {
+                const uint32_t lvl = t.base_level + li;
+                const uint32_t lw = (t.width >> lvl) ? (t.width >> lvl) : 1u;
+                const uint32_t lh = (t.height >> lvl) ? (t.height >> lvl) : 1u;
+                const uint32_t spitch = P::linear_pitch(t, lvl);
+                const uint64_t soff = P::linear_offset(t, lvl, t.first_layer + face);
+                const uint32_t srows = bc ? ((lh + 3u) >> 2) : lh;
+                const uint32_t srow_bytes = bc ? (((lw + 3u) >> 2) * bc_blk_bytes) : (lw * src_bpp);
+                if (srows > 0u && soff + static_cast<uint64_t>(srows - 1u) * spitch + srow_bytes > t.mem.size) {
+                    decline_mask_ |= 1u << 23;
+                    return false;
+                }
+                const auto* sbase = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(t.mem.vram + soff));
+                uint8_t* dst_lvl = use_twiddled ? (dst_root + twiddle_level_offset(base_w, base_h, li) * bpp) : dst_root;
+                const uint32_t log2w = use_twiddled ? static_cast<uint32_t>(exact_log2_u32(lw)) : 0u;
+                const uint32_t log2h = use_twiddled ? static_cast<uint32_t>(exact_log2_u32(lh)) : 0u;
 
-            if (!needs_convert && !use_twiddled) {
-                const uint32_t row_bytes = lw * bpp;
-                for (uint32_t y = 0; y < lh; ++y) {
-                    __builtin_memcpy(dst_lvl + static_cast<size_t>(y) * hw_stride,
-                                     sbase + static_cast<size_t>(y) * spitch, row_bytes);
-                }
-            } else if (!needs_convert && use_twiddled) {
-                for (uint32_t y = 0; y < lh; ++y) {
-                    const uint8_t* srow = sbase + static_cast<size_t>(y) * spitch;
-                    for (uint32_t x = 0; x < lw; ++x) {
-                        const uint32_t ti = twiddle_index(x, y, log2w, log2h);
-                        __builtin_memcpy(dst_lvl + static_cast<size_t>(ti) * bpp,
-                                         srow + static_cast<size_t>(x) * bpp, bpp);
+                if (!needs_convert && !use_twiddled) {
+                    const uint32_t row_bytes = lw * bpp;
+                    for (uint32_t y = 0; y < lh; ++y) {
+                        __builtin_memcpy(dst_lvl + static_cast<size_t>(y) * hw_stride,
+                                         sbase + static_cast<size_t>(y) * spitch, row_bytes);
                     }
-                }
-            } else if (bc) {
-                const uint32_t bx_cnt = (lw + 3u) >> 2;
-                const uint32_t by_cnt = (lh + 3u) >> 2;
-                for (uint32_t by = 0; by < by_cnt; ++by) {
-                    const uint8_t* brow = sbase + static_cast<size_t>(by) * spitch;
-                    for (uint32_t bx = 0; bx < bx_cnt; ++bx) {
-                        uint8_t px[16][4];
-                        decode_bc_block_rgba8(t.fmt, brow + static_cast<size_t>(bx) * bc_blk_bytes, px);
-                        for (uint32_t py = 0; py < 4u; ++py) {
-                            const uint32_t y = by * 4u + py;
-                            if (y >= lh) break;
-                            for (uint32_t px_i = 0; px_i < 4u; ++px_i) {
-                                const uint32_t x = bx * 4u + px_i;
-                                if (x >= lw) break;
-                                const uint8_t* c = px[py * 4u + px_i];
-                                uint8_t out_c[4] = {
-                                    identity_swz ? c[0] : apply_swz_byte(c, t.swizzle[0]),
-                                    identity_swz ? c[1] : apply_swz_byte(c, t.swizzle[1]),
-                                    identity_swz ? c[2] : apply_swz_byte(c, t.swizzle[2]),
-                                    identity_swz ? c[3] : apply_swz_byte(c, t.swizzle[3]),
-                                };
-                                uint8_t* dp = use_twiddled
-                                    ? (dst_lvl + static_cast<size_t>(twiddle_index(x, y, log2w, log2h)) * 4u)
-                                    : (dst_lvl + static_cast<size_t>(y) * hw_stride + static_cast<size_t>(x) * 4u);
-                                dp[0] = out_c[0]; dp[1] = out_c[1]; dp[2] = out_c[2]; dp[3] = out_c[3];
+                } else if (!needs_convert && use_twiddled) {
+                    for (uint32_t y = 0; y < lh; ++y) {
+                        const uint8_t* srow = sbase + static_cast<size_t>(y) * spitch;
+                        for (uint32_t x = 0; x < lw; ++x) {
+                            const uint32_t ti = twiddle_index(x, y, log2w, log2h);
+                            __builtin_memcpy(dst_lvl + static_cast<size_t>(ti) * bpp,
+                                             srow + static_cast<size_t>(x) * bpp, bpp);
+                        }
+                    }
+                } else if (bc) {
+                    const uint32_t bx_cnt = (lw + 3u) >> 2;
+                    const uint32_t by_cnt = (lh + 3u) >> 2;
+                    for (uint32_t by = 0; by < by_cnt; ++by) {
+                        const uint8_t* brow = sbase + static_cast<size_t>(by) * spitch;
+                        for (uint32_t bx = 0; bx < bx_cnt; ++bx) {
+                            uint8_t px[16][4];
+                            decode_bc_block_rgba8(t.fmt, brow + static_cast<size_t>(bx) * bc_blk_bytes, px);
+                            for (uint32_t py = 0; py < 4u; ++py) {
+                                const uint32_t y = by * 4u + py;
+                                if (y >= lh) break;
+                                for (uint32_t px_i = 0; px_i < 4u; ++px_i) {
+                                    const uint32_t x = bx * 4u + px_i;
+                                    if (x >= lw) break;
+                                    const uint8_t* c = px[py * 4u + px_i];
+                                    uint8_t out_c[4] = {
+                                        identity_swz ? c[0] : apply_swz_byte(c, t.swizzle[0]),
+                                        identity_swz ? c[1] : apply_swz_byte(c, t.swizzle[1]),
+                                        identity_swz ? c[2] : apply_swz_byte(c, t.swizzle[2]),
+                                        identity_swz ? c[3] : apply_swz_byte(c, t.swizzle[3]),
+                                    };
+                                    uint8_t* dp = use_twiddled
+                                        ? (dst_lvl + static_cast<size_t>(twiddle_index(x, y, log2w, log2h)) * 4u)
+                                        : (dst_lvl + static_cast<size_t>(y) * hw_stride + static_cast<size_t>(x) * 4u);
+                                    dp[0] = out_c[0]; dp[1] = out_c[1]; dp[2] = out_c[2]; dp[3] = out_c[3];
+                                }
                             }
                         }
                     }
-                }
-            } else {
-                for (uint32_t y = 0; y < lh; ++y) {
-                    const uint8_t* srow = sbase + static_cast<size_t>(y) * spitch;
-                    for (uint32_t x = 0; x < lw; ++x) {
-                        uint8_t c[4];
-                        unpack_pixel_rgba8(t.fmt, srow + static_cast<size_t>(x) * src_bpp, c);
-                        uint8_t out_c[4] = {
-                            identity_swz ? c[0] : apply_swz_byte(c, t.swizzle[0]),
-                            identity_swz ? c[1] : apply_swz_byte(c, t.swizzle[1]),
-                            identity_swz ? c[2] : apply_swz_byte(c, t.swizzle[2]),
-                            identity_swz ? c[3] : apply_swz_byte(c, t.swizzle[3]),
-                        };
-                        uint8_t* dp = use_twiddled
-                            ? (dst_lvl + static_cast<size_t>(twiddle_index(x, y, log2w, log2h)) * 4u)
-                            : (dst_lvl + static_cast<size_t>(y) * hw_stride + static_cast<size_t>(x) * 4u);
-                        dp[0] = out_c[0]; dp[1] = out_c[1]; dp[2] = out_c[2]; dp[3] = out_c[3];
+                } else {
+                    for (uint32_t y = 0; y < lh; ++y) {
+                        const uint8_t* srow = sbase + static_cast<size_t>(y) * spitch;
+                        for (uint32_t x = 0; x < lw; ++x) {
+                            uint8_t c[4];
+                            unpack_pixel_rgba8(t.fmt, srow + static_cast<size_t>(x) * src_bpp, c);
+                            uint8_t out_c[4] = {
+                                identity_swz ? c[0] : apply_swz_byte(c, t.swizzle[0]),
+                                identity_swz ? c[1] : apply_swz_byte(c, t.swizzle[1]),
+                                identity_swz ? c[2] : apply_swz_byte(c, t.swizzle[2]),
+                                identity_swz ? c[3] : apply_swz_byte(c, t.swizzle[3]),
+                            };
+                            uint8_t* dp = use_twiddled
+                                ? (dst_lvl + static_cast<size_t>(twiddle_index(x, y, log2w, log2h)) * 4u)
+                                : (dst_lvl + static_cast<size_t>(y) * hw_stride + static_cast<size_t>(x) * 4u);
+                            dp[0] = out_c[0]; dp[1] = out_c[1]; dp[2] = out_c[2]; dp[3] = out_c[3];
+                        }
                     }
                 }
             }
@@ -985,6 +1160,7 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
             e.swz_key    = swz_key;
             e.serial     = t.serial;
             e.fmt        = static_cast<uint16_t>(t.fmt);
+            e.target     = static_cast<uint8_t>(t.target);
             e.base_level = static_cast<uint8_t>(t.base_level);
             e.nlevels    = static_cast<uint8_t>(nlevels);
             e.twiddled   = use_twiddled ? 1u : 0u;
@@ -1000,14 +1176,28 @@ bool Pipe::upload_texture(fb::FbDev* display, const P::TexBinding& binding, Draw
     sd.h         = base_h;
     sd.stride    = hw_stride;
     sd.format    = hw_fmt;
-    sd.umode     = map_wrap(s.wrap[0], wrap_ok);
-    sd.vmode     = map_wrap(s.wrap[1], wrap_ok);
+    sd.umode     = is_cube ? kWrapClamp : map_wrap(s.wrap[0], wrap_ok);
+    sd.vmode     = is_cube ? kWrapClamp : map_wrap(s.wrap[1], wrap_ok);
     sd.minfilter = (s.min == abi::PipeFilter::kLinear) ? kFilterLinear : kFilterNearest;
     sd.magfilter = (s.mag == abi::PipeFilter::kLinear) ? kFilterLinear : kFilterNearest;
     sd.lod_bias  = lod_bias_code(s.lod_bias);
-    sd.nlevels   = nlevels;
-    sd.mipfilter = (use_twiddled && s.mip == abi::PipeMipFilter::kLinear) ? 1u : 0u;
+    sd.aniso     = aniso_code(s.max_aniso);
+    sd.gamma     = is_srgb_fmt(t.fmt) ? 1u : 0u;
     sd.twiddled  = use_twiddled ? 1u : 0u;
+    sd.textype   = is_cube ? kTexTypeCem : kTexType2d;
+    if (want_mip && nlevels > 1u) {
+        sd.nlevels   = nlevels;
+        sd.mipfilter = (s.mip == abi::PipeMipFilter::kLinear) ? 1u : 0u;
+    } else if (is_cube && nlevels > 1u) {
+        // Mipmapped cube sampled without mip filter: clamp to level 0 (sgx_sampler.c:214-231).
+        sd.nlevels       = 2u;
+        sd.max_level     = 0u;
+        sd.max_level_set = true;
+        sd.mipfilter     = 0u;
+    } else {
+        sd.nlevels   = 1u;
+        sd.mipfilter = 0u;
+    }
     if (!wrap_ok) {
         decline_mask_ |= 1u << 24;
         decline_detail_ = (static_cast<uint32_t>(s.wrap[0]) << 8) | static_cast<uint32_t>(s.wrap[1]);
@@ -2408,7 +2598,8 @@ bool Pipe::append_clipped_geom(const P::State& st, const P::Draw& draw,
 
 Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
     if (!dev_ || !dev_->threed_ready()) return Result::kDeclined;
-    if (st.ncolor != 1u || P::target_samples(st) != 1u || st.stencil.valid()) return Result::kDeclined;
+    const uint32_t samples = P::target_samples(st);
+    if (st.ncolor != 1u || (samples != kMsaa1x && samples != kMsaa4x) || st.stencil.valid()) return Result::kDeclined;
 
     const auto& c = st.color[0];
     if (!fb::raster32::valid_surface(c) || c.width > 2048u || c.height > 2048u) return Result::kDeclined;
@@ -2422,6 +2613,10 @@ Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
     if (clear_dep || clear_stn) {
         if (!st.zs.valid() || !fb::raster32::valid_surface(st.zs) || st.zs.fmt != abi::PipeFmt::kZ24UnormS8Uint ||
             st.zs.width != c.width || st.zs.height != c.height) {
+            return Result::kDeclined;
+        }
+        if (samples == kMsaa4x &&
+            static_cast<uint64_t>((c.width + 15u) & ~15u) * ((c.height + 15u) & ~15u) * 16u > 16u * 1024u * 1024u) {
             return Result::kDeclined;
         }
         if (clear_dep && !(op.mask & abi::kPipeClearNoMasks) && !st.ds.depth_write) return Result::kDeclined;
@@ -2454,11 +2649,11 @@ Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
     }
 
     // Flush any prior pass on a different surface — or on the same surface if this is a non-color clear
-    // with pending draws (prior draws' color must be preserved in target_buf_ before starting the new pass).
-    if (pass_active_ && (!same_surface(pass_color_, c) || (!clear_col && ndraws_ > 0u))) {
+    // with pending draws, OR if the prior pass has occlusion-queried draws whose visibility counts must be harvested!
+    if (pass_active_ && (!same_surface(pass_color_, c) || (!clear_col && ndraws_ > 0u) || pass_vis_used_mask_ != 0u)) {
         const bool zs_overwritten = same_surface(pass_color_, c) && clear_dep && (!pass_uses_stencil_ || clear_stn);
-        if (zs_overwritten) {
-            if (!execute_pass(false, true)) return Result::kFailed;
+        if (zs_overwritten || (same_surface(pass_color_, c) && clear_col)) {
+            if (!execute_pass(false, zs_overwritten || clear_dep)) return Result::kFailed;
         } else {
             if (!flush(display, false)) return Result::kFailed;
         }
@@ -2528,6 +2723,7 @@ Result Pipe::clear(fb::FbDev* display, const P::State& st, const P::Clear& op) {
     pass_active_           = true;
     pass_color_            = c;
     pass_stride_px_        = (c.width + 31u) & ~31u;
+    pass_samples_          = samples;
     pass_clear_color_en_   = clear_col;
     pass_clear_color_      = clear_col ? pack_clear_color(op.color, dst_rgba) : pass_clear_color_;
     pass_clear_depth_en_   = clear_dep;
@@ -2567,14 +2763,19 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
     if (!st.fs_ir || !st.vs_ir || st.gs || st.gs_ir || st.tcs || st.tcs_ir || st.tes || st.tes_ir) {
         return dec(0u);
     }
-    if (st.so.nbuf || st.views != 1u || st.ncolor != 1u || P::target_samples(st) != 1u) return dec(1u);
+    const uint32_t samples = P::target_samples(st);
+    if (st.so.nbuf || st.views != 1u || st.ncolor != 1u || (samples != kMsaa1x && samples != kMsaa4x)) return dec(1u);
     if (draw.instances != 1u || draw.prim > abi::PipePrim::kPolygon) {
         return dec(2u, static_cast<uint32_t>(draw.prim));
     }
     if (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill) {
         return dec(3u);
     }
-    if (!(st.ms.mask & 1u) || st.ms.alpha_to_coverage || st.ms.alpha_to_one) return dec(4u);
+    const uint32_t full_smask = (samples == kMsaa4x) ? 0xFu : 1u;
+    if ((st.ms.mask & full_smask) != full_smask || st.ms.alpha_to_coverage || st.ms.alpha_to_one ||
+        st.ms.per_sample(samples)) {
+        return dec(4u);
+    }
     if (st.ds.bounds || st.stencil.valid()) return dec(5u);
     if (st.rs.clip_mask != 0u || (st.rs.flags & (abi::kPipeRsDepthClamp | abi::kPipeRsDiscard |
                                                  abi::kPipeRsPolyStipple | abi::kPipeRsLineStipple |
@@ -2602,6 +2803,10 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
         if (!fb::raster32::valid_surface(st.zs) || st.zs.fmt != abi::PipeFmt::kZ24UnormS8Uint ||
             st.zs.width != c.width || st.zs.height != c.height) {
             return dec(13u, static_cast<uint32_t>(st.zs.fmt));
+        }
+        if (samples == kMsaa4x &&
+            static_cast<uint64_t>((c.width + 15u) & ~15u) * ((c.height + 15u) & ~15u) * 16u > 16u * 1024u * 1024u) {
+            return dec(13u, 0x400u);
         }
     }
 
@@ -2741,6 +2946,7 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
         pass_color_            = c;
         pass_zs_               = zs_en ? st.zs : P::Surface{};
         pass_stride_px_        = (c.width + 31u) & ~31u;
+        pass_samples_          = samples;
         pass_clear_color_en_   = false;
         pass_clear_depth_en_   = false;
         pass_clear_stencil_en_ = false;
@@ -2935,6 +3141,13 @@ Result Pipe::raster(fb::FbDev* display, const P::State& st, const P::Draw& draw)
     dd.raster_word    = build_raster_word(rs);
     dd.blend_rmw          = blend_translucent(blend) || (blend.mask != 0xFu) || cf.has_kill;
     dd.color_unpacked_f32 = cf.color_unpacked_f32;
+    if (active_vis_query_ && active_vis_query_->active && active_vis_query_->reg >= 0) {
+        dd.vis_reg = active_vis_query_->reg;
+        pass_vis_used_mask_ |= static_cast<uint8_t>(1u << static_cast<uint32_t>(active_vis_query_->reg));
+        active_vis_query_->has_draws = true;
+    } else {
+        dd.vis_reg = -1;
+    }
     dd.ntex               = cf.ntex;
     for (uint32_t t = 0; t < cf.ntex; ++t) dd.tex[t] = tex_units[t];
     dd.frag_usse_off  = frag_off;
@@ -3145,6 +3358,171 @@ void Pipe::discard(fb::FbDev* display, uintptr_t start, uint64_t bytes) {
             }
         }
     }
+}
+
+P::Query* Pipe::query_create(abi::PipeQueryType type, uint32_t stream) {
+    if (!dev_ || !dev_->threed_ready() || stream != 0u) return nullptr;
+    if (type != abi::PipeQueryType::kSamplesPassed) return nullptr;
+    for (uint32_t i = 0u; i < kMaxQueries; ++i) {
+        if (!queries_[i].in_use) {
+            queries_[i] = {};
+            queries_[i].in_use = true;
+            return reinterpret_cast<P::Query*>(&queries_[i]);
+        }
+    }
+    return nullptr;
+}
+
+void Pipe::query_destroy(P::Query* pq) {
+    if (!pq) return;
+    auto* q = reinterpret_cast<SgxQuery*>(pq);
+    if (active_vis_query_ == q) active_vis_query_ = nullptr;
+    q->in_use = false;
+    q->active = false;
+    q->reg = -1;
+}
+
+bool Pipe::query_begin(P::Query* pq) {
+    if (!pq || !dev_) return false;
+    auto* q = reinterpret_cast<SgxQuery*>(pq);
+    if (!q->in_use || q->active) return false;
+
+    // If this query is being resumed while its previous interval is still unsubmitted/in-flight,
+    // flush and latch that interval into q->accum before allocating a register for the new interval.
+    if (!q->resolved && q->reg >= 0) {
+        if (pass_active_ && (pass_vis_used_mask_ & (1u << static_cast<uint32_t>(q->reg))) != 0u) {
+            if (!execute_pass(false, false, false)) return false;
+        }
+        if (!q->resolved && dev_->threed_pending()) {
+            if (!complete_pending_3d(false, 1u << 9)) return false;
+        }
+        if (!q->resolved && q->reg >= 0) {
+            const uint64_t now = dev_->vistest_accum(static_cast<uint32_t>(q->reg));
+            if (now >= q->start_count) q->accum += (now - q->start_count);
+            q->resolved = true;
+            q->reg = -1;
+        }
+    }
+
+    // Pick a free hardware visibility counter (0..7) not used by any draw in the current unsubmitted pass
+    // and not held by an unresolved ended query. Flush if all 8 registers are busy.
+    auto reg_busy = [&](uint32_t r) -> bool {
+        if ((pass_vis_used_mask_ & (1u << r)) != 0u) return true;
+        for (uint32_t i = 0u; i < kMaxQueries; ++i) {
+            if (queries_[i].in_use && !queries_[i].resolved && queries_[i].reg == static_cast<int8_t>(r)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    int8_t chosen = -1;
+    for (uint32_t k = 0u; k < kIspVistestRegs; ++k) {
+        const uint32_t r = (next_vis_reg_ + k) % kIspVistestRegs;
+        if (!reg_busy(r)) {
+            chosen = static_cast<int8_t>(r);
+            next_vis_reg_ = static_cast<uint8_t>((r + 1u) % kIspVistestRegs);
+            break;
+        }
+    }
+    if (chosen < 0) {
+        // All 8 visibility registers are in use in this pass or pending: flush synchronously to harvest them.
+        if (pass_active_) {
+            if (!execute_pass(false, false, false)) return false;
+        }
+        if (!complete_pending_3d(false, 1u << 9)) return false;
+        chosen = 0;
+        next_vis_reg_ = 1u;
+    } else if (dev_->threed_pending() && (pending_vis_mask_ & (1u << static_cast<uint32_t>(chosen))) != 0u) {
+        if (!complete_pending_3d(false, 1u << 9)) return false;
+    }
+
+    q->reg = chosen;
+    q->active = true;
+    q->has_draws = false;
+    q->resolved = false;
+    q->lost = false;
+    q->start_count = dev_->vistest_accum(static_cast<uint32_t>(chosen));
+    q->end_pass_seq = 0u;
+    active_vis_query_ = q;
+    return true;
+}
+
+bool Pipe::query_end(P::Query* pq) {
+    if (!pq || !dev_) return false;
+    auto* q = reinterpret_cast<SgxQuery*>(pq);
+    if (!q->in_use || !q->active) return false;
+    q->active = false;
+    if (active_vis_query_ == q) active_vis_query_ = nullptr;
+
+    if (q->lost) {
+        q->resolved = true;
+        q->reg = -1;
+        return true;
+    }
+    if (!q->has_draws) {
+        q->resolved = true;
+        q->reg = -1;
+        return true;
+    }
+    // If the pass containing q's draws has not been submitted yet, record pass_seq_ so it latches on completion.
+    // If it was already submitted and completed synchronously, latch immediately.
+    if (pass_active_ && (pass_vis_used_mask_ & (1u << static_cast<uint32_t>(q->reg))) != 0u) {
+        q->end_pass_seq = pass_seq_;
+    } else if (dev_->threed_pending() && (pending_vis_mask_ & (1u << static_cast<uint32_t>(q->reg))) != 0u) {
+        q->end_pass_seq = pass_seq_;
+    } else {
+        const uint64_t now = dev_->vistest_accum(static_cast<uint32_t>(q->reg));
+        if (now >= q->start_count) q->accum += (now - q->start_count);
+        q->resolved = true;
+        q->reg = -1;
+    }
+    return true;
+}
+
+fb::QueryState Pipe::query_result(fb::FbDev*, P::Query* pq, bool wait, uint64_t& value) {
+    value = 0u;
+    if (!pq || !dev_) return fb::QueryState::kLost;
+    auto* q = reinterpret_cast<SgxQuery*>(pq);
+    if (!q->in_use || q->lost) return fb::QueryState::kLost;
+
+    if (!q->resolved) {
+        if (pass_active_ && q->reg >= 0 && (pass_vis_used_mask_ & (1u << static_cast<uint32_t>(q->reg))) != 0u) {
+            if (!execute_pass(false, false, !wait)) {
+                q->lost = true;
+                q->resolved = true;
+                q->reg = -1;
+                return fb::QueryState::kLost;
+            }
+        }
+        if (!q->resolved && dev_->threed_pending()) {
+            if (!wait) {
+                bool ok = true;
+                if (!poll_pending_3d(ok)) return fb::QueryState::kPending;
+                if (!ok || q->lost) {
+                    q->lost = true;
+                    q->resolved = true;
+                    q->reg = -1;
+                    return fb::QueryState::kLost;
+                }
+            } else if (!complete_pending_3d(false, 1u << 9) || q->lost) {
+                q->lost = true;
+                q->resolved = true;
+                q->reg = -1;
+                return fb::QueryState::kLost;
+            }
+        }
+        if (q->lost) return fb::QueryState::kLost;
+        if (!q->resolved && q->reg >= 0) {
+            const uint64_t now = dev_->vistest_accum(static_cast<uint32_t>(q->reg));
+            if (now >= q->start_count) q->accum += (now - q->start_count);
+            q->resolved = true;
+            q->reg = -1;
+        }
+    }
+    if (q->lost) return fb::QueryState::kLost;
+    value = q->accum;
+    return fb::QueryState::kReady;
 }
 
 } // namespace pvr::sgx

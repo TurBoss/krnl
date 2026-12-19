@@ -360,6 +360,11 @@ uint8_t* sw_base(const fb::FbDev* dev) {
 }
 uint64_t sw_extent(const fb::FbDev* dev) { return hw_mode(dev) ? dev->vram_bytes : ~uint64_t{0}; }
 
+bool raster_queries(const fb::FbDev* dev) {
+    return !hw_mode(dev) && dev->pipe_raster && dev->pipe_query_create && dev->pipe_query_destroy &&
+           dev->pipe_query_begin && dev->pipe_query_end && dev->pipe_query_result;
+}
+
 bool hw_queries(const fb::FbDev* dev) {
     return hw_mode(dev) && dev->pipe_query_create && dev->pipe_query_destroy && dev->pipe_query_begin &&
            dev->pipe_query_end && dev->pipe_query_result;
@@ -368,7 +373,7 @@ bool hw_queries(const fb::FbDev* dev) {
 bool query_open(const QueryObj* q) { return q && g_open[active_slot(q->type, q->stream)] == q; }
 
 void query_close(fb::FbDev* dev, QueryObj*& q) {
-    if (q && hw_queries(dev) && !dev->hw_lost) dev->pipe_query_end(dev, q->hw);
+    if (q && (hw_queries(dev) || raster_queries(dev)) && !dev->hw_lost) dev->pipe_query_end(dev, q->hw);
     q = nullptr;
 }
 
@@ -395,7 +400,7 @@ void query_for(fb::FbDev* dev, PipeClient& pc, bool (*kind)(QT), bool sw) {
         QueryObj* q = pc.active_q[i];
         QueryObj*& open = g_open[i];
         if (open && open != q) query_close(dev, open);
-        if (!q || !kind(q->type) || sw || open == q || !hw_queries(dev)) continue;
+        if (!q || !kind(q->type) || sw || open == q || !(hw_queries(dev) || raster_queries(dev))) continue;
         reason_clear(dev);
         if (query_hw(dev, *q) && dev->pipe_query_begin(dev, q->hw)) open = q;
         else sw_used_driver(dev, kOpQuery); // this work is not counted
@@ -1639,9 +1644,18 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
     for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i)
         count |= pc.active(abi::PipeQueryType::kPrimsGenerated, i) || pc.active(abi::PipeQueryType::kPrimsWritten, i);
     for (uint32_t i = 0; i < abi::kPipeQueryStats; ++i) count |= pc.active_q[abi::kPipeQueryStatFirst + i] != nullptr;
-    if (!hw_mode(dev) && dev->pipe_raster && !samples && !count) {
+    const bool use_raster_q = raster_queries(dev);
+    if (!hw_mode(dev) && dev->pipe_raster && (!samples || use_raster_q) && !count) {
+        if (samples && use_raster_q) {
+            query_for(dev, pc, draw_query, false);
+            pc.st.count_samples = query_open(pc.samples_q());
+        }
         const auto result = dev->pipe_raster(dev, pc.st, d);
         if (result == fb::FbDev::RasterResult::kSubmitted) return ++g_pipe_hw_draws, pc.st.clear_dirty(), 0;
+        if (samples && use_raster_q && query_open(pc.samples_q())) {
+            query_close(dev, g_open[active_slot(pc.samples_q()->type, pc.samples_q()->stream)]);
+            pc.st.count_samples = false;
+        }
         if (result == fb::FbDev::RasterResult::kFailed) return hw_failed(dev, kOpDraw), abi::kErrInval;
     }
     gpu_wait_idle(dev); // surfaces may be written by the GPU
@@ -1971,6 +1985,7 @@ bool pipe_fmt_caps(fb::FbDev* dev, PipeFmt fmt, uint32_t& caps, const PipeClient
     if (no_shaders(dev, pc)) return false;
     const FixedScope scope(pipe_is_fixed(pc));
     if (hw_mode(dev)) return dev->pipe_fmt_caps && (caps = dev->pipe_fmt_caps(dev, fmt), true);
+    if (dev->pipe_raster && dev->pipe_fmt_caps) return caps = dev->pipe_fmt_caps(dev, fmt), true;
     if (g_sw_backend.fmt_caps) caps = g_sw_backend.fmt_caps(fmt);
     return g_sw_backend.fmt_caps != nullptr;
 }

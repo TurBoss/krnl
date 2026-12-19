@@ -14,7 +14,7 @@ constexpr uint32_t kTwodTimeoutUs     = 200000u;   // 200 ms
 constexpr uint32_t kFireTimeoutUs     = 1000000u;  // 1000 ms
 constexpr uint32_t kParamDefaultBytes = 32u * 1024u * 1024u; // 32 MiB (8192 pages; DPM gets 2048 pages = 1:4 ratio)
 constexpr uint32_t kParamMinBytes     = 16u * 1024u * 1024u; // 16 MiB fallback
-constexpr uint32_t kSceneMaxBytes     = 1024u * 1024u;       // 1 MiB (covers up to 2048x2048)
+constexpr uint32_t kSceneMaxBytes     = 2u * 1024u * 1024u;  // 2 MiB (covers up to 2048x2048 @ 4x MSAA)
 constexpr uint32_t kTexPoolBytes      = 16u * 1024u * 1024u; // 16 MiB texture staging pool
 constexpr uint32_t kTargetMaxBytes    = 16u * 1024u * 1024u; // 16 MiB target slot
 constexpr uint32_t kDepthMaxBytes     = 16u * 1024u * 1024u; // 16 MiB depth slot
@@ -302,6 +302,7 @@ bool Device::oom_cycle(const FrameStreams& streams, uint32_t& fire_flags) {
                     scene_cookie_, kSceneBaseVa, streams.oom, kOomStreamDwords,
                     fire_flags, rca);
         if (!wait_event_no_oom(env_, kEvEndRender, kFireTimeoutUs)) return false;
+        if (threed_vistest_) harvest_vistest();
         if (rca != kActionRaster && !wait_event_no_oom(env_, kEvDpm3dMemFree, kFireTimeoutUs)) {
             return false;
         }
@@ -324,10 +325,12 @@ bool Device::submit_3d_async(const FrameConfig& cfg, const FrameDrawDesc* draws,
     }
     if (!threed_wait_idle()) return false;
 
-    // 1. Update scene cookie when render target dimensions change.
-    if (scene_w_ != cfg.width || scene_h_ != cfg.height) {
-        if (!scene_info(cfg.width, cfg.height, scene_cookie_,
-                        scene_need_, scene_clear_start_, scene_clear_pages_)) {
+    // 1. Update scene cookie when render target dimensions or MSAA sample count change.
+    const uint32_t samples = (cfg.samples == kMsaa4x) ? kMsaa4x : kMsaa1x;
+    const uint32_t msaa_axis = (samples == kMsaa4x) ? 2u : 1u;
+    if (scene_w_ != cfg.width || scene_h_ != cfg.height || scene_samples_ != samples) {
+        if (!scene_info_ms(cfg.width, cfg.height, msaa_axis, msaa_axis, scene_cookie_,
+                           scene_need_, scene_clear_start_, scene_clear_pages_)) {
             last_3d_err_ = 3u;
             return false;
         }
@@ -337,6 +340,7 @@ bool Device::submit_3d_async(const FrameConfig& cfg, const FrameDrawDesc* draws,
         }
         scene_w_ = cfg.width;
         scene_h_ = cfg.height;
+        scene_samples_ = samples;
     }
 
     // 2. Build frame (heap, rastgeom, VDM records, register streams, USE base registers).
@@ -435,6 +439,7 @@ bool Device::submit_3d_async(const FrameConfig& cfg, const FrameDrawDesc* draws,
     }
 
     // 7. Fire TA pass and handle DPM out-of-memory partial-render cycles if needed.
+    threed_vistest_ = cfg.vistest;
     const uint64_t t_ta0 = env_.time_us();
     scene_env_.k = env_;
     uint32_t fire_flags = kFireFlagRasterDealloc;
@@ -488,13 +493,17 @@ bool Device::submit_3d_async(const FrameConfig& cfg, const FrameDrawDesc* draws,
 bool Device::threed_wait_idle() {
     if (!threed_pending_) return true;
     threed_pending_ = false;
+    const bool vistest = threed_vistest_;
+    threed_vistest_ = false;
 
     if (!wait_event(env_, kEvEndRender, kFireTimeoutUs)) {
+        if (vistest) harvest_vistest();
         check_and_clear_faults();
         last_3d_err_ = 13u;
         recover_3d();
         return false;
     }
+    if (vistest) harvest_vistest();
     (void)wait_event(env_, kEvDpm3dMemFree, kFireTimeoutUs);
     prof_ras_us_ += env_.time_us() - threed_ras_t0_;
 
@@ -506,6 +515,26 @@ bool Device::threed_wait_idle() {
     check_and_clear_faults();
     ++threed_frames_;
     return true;
+}
+
+bool Device::threed_poll_idle(bool& out_ok) {
+    if (!threed_pending_) {
+        out_ok = true;
+        return true;
+    }
+    const bool done = (env_.rd(kRegEventStatus) & kEvEndRender) != 0u;
+    const bool timed_out = (env_.time_us() - threed_ras_t0_) >= kFireTimeoutUs;
+    if (!done && !timed_out) return false;
+    out_ok = threed_wait_idle();
+    return true;
+}
+
+void Device::harvest_vistest() {
+    if (!ready_) return;
+    for (uint32_t i = 0; i < kIspVistestRegs; ++i) {
+        vistest_accum_[i] += env_.rd(kRegIspVistestVisible0 + 4u * i);
+    }
+    env_.wrb(kRegIspVistestCtrl, kIspVistestClearAll);
 }
 
 bool Device::submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint32_t ndraws) {
@@ -522,8 +551,10 @@ void Device::recover_3d() {
     dpm_loaded_ = false;
     scene_w_ = 0u;
     scene_h_ = 0u;
+    scene_samples_ = 1u;
     twod_pending_ = false;
     threed_pending_ = false;
+    threed_vistest_ = false;
 }
 
 bool Device::threed_self_test() {

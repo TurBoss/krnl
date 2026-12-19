@@ -244,22 +244,24 @@ inline uint32_t roundup_pow2(uint32_t v) {
     return p;
 }
 
-inline bool scene_info(uint32_t w, uint32_t h, uint32_t cookie[kCookieDwords],
-                       uint32_t& out_size, uint32_t& out_clear_start, uint32_t& out_clear_pages) {
-    if (w == 0u || h == 0u || w > 4096u || h > 4096u) return false;
+inline bool scene_info_ms(uint32_t w, uint32_t h, uint32_t sx, uint32_t sy,
+                          uint32_t cookie[kCookieDwords],
+                          uint32_t& out_size, uint32_t& out_clear_start, uint32_t& out_clear_pages) {
+    if (w == 0u || h == 0u || w > 2048u || h > 2048u) return false;
+    if ((sx != 1u && sx != 2u) || (sy != 1u && sy != 2u)) return false;
     const uint32_t tx = (w + 15u) >> 4;
     const uint32_t ty = (h + 15u) >> 4;
-    auto align4 = [](uint32_t v) { return (v + 3u) & ~3u; };
+    auto align_mt = [](uint32_t v, uint32_t s) { return (s == 1u) ? ((v + 3u) & ~3u) : ((v + 1u) & ~1u); };
 
-    uint32_t mx = align4((tx + 1u) >> 1);
-    uint32_t my = align4((ty + 1u) >> 1);
+    uint32_t mx = align_mt((tx + 1u) >> 1, sx);
+    uint32_t my = align_mt((ty + 1u) >> 1, sy);
     uint32_t upt = 2u;
 
     if (w > 0x7FFu || h > 0x7FFu) {
         cookie[0] = 0x80000000u;
         upt = 4u;
-        mx = align4((tx + 3u) >> 2);
-        my = align4((ty + 3u) >> 2);
+        mx = align_mt((tx + 3u) >> 2, sx);
+        my = align_mt((ty + 3u) >> 2, sy);
         cookie[2] = 0x80000000u | (mx << 22) | (mx << 13) | (mx * 3u);
         cookie[3] = (my << 22) | (my << 13) | (my * 3u);
     } else {
@@ -274,8 +276,9 @@ inline bool scene_info(uint32_t w, uint32_t h, uint32_t cookie[kCookieDwords],
     cookie[6] = ((h - 1u) << 12) | (w - 1u);
     cookie[8] = 0u;
 
-    const uint32_t px = upt * mx;
-    const uint32_t py = upt * my;
+    // Tail-pointer and region-header arrays hold one entry per sample tile (sx * sy).
+    const uint32_t px = upt * mx * sx;
+    const uint32_t py = upt * my * sy;
     uint32_t p2 = roundup_pow2(px);
     const uint32_t p2y = roundup_pow2(py);
     if (p2y > p2) p2 = p2y;
@@ -294,6 +297,11 @@ inline bool scene_info(uint32_t w, uint32_t h, uint32_t cookie[kCookieDwords],
     out_clear_start = cookie[8] >> 12;
     out_clear_pages = ((cookie[7] + 0xFFFu) >> 12) - out_clear_start;
     return true;
+}
+
+inline bool scene_info(uint32_t w, uint32_t h, uint32_t cookie[kCookieDwords],
+                       uint32_t& out_size, uint32_t& out_clear_start, uint32_t& out_clear_pages) {
+    return scene_info_ms(w, h, 1u, 1u, cookie, out_size, out_clear_start, out_clear_pages);
 }
 
 inline uint32_t dpm_pt_bytes(uint32_t param_va, uint32_t mapped_pages) {

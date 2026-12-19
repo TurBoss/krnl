@@ -17,8 +17,16 @@ constexpr uint32_t kFmt4444       = 0x02u;
 constexpr uint32_t kFmt1555       = 0x04u;
 constexpr uint32_t kFmt565        = 0x05u;
 constexpr uint32_t kFmtAl88       = 0x07u;
+constexpr uint32_t kFmtU16        = 0x09u;
+constexpr uint32_t kFmtS16        = 0x0Au;
+constexpr uint32_t kFmtF16        = 0x0Bu;
 constexpr uint32_t kFmt8888       = 0x0Cu; // BGRA8888 in memory (A8R8G8B8 LE)
 constexpr uint32_t kFmtBgr8888    = 0x0Du; // RGBA8888 in memory (A8B8G8R8 LE)
+constexpr uint32_t kFmtU1616      = 0x0Fu;
+constexpr uint32_t kFmtS1616      = 0x10u;
+constexpr uint32_t kFmtF1616      = 0x11u;
+constexpr uint32_t kFmtF32        = 0x12u;
+constexpr uint32_t kFmtEtc1       = 0x1Bu;
 
 constexpr uint32_t kTexType2d     = 0u;
 constexpr uint32_t kTexType3d     = 1u;
@@ -46,9 +54,16 @@ inline uint32_t format_bpp(uint32_t fmt) {
         case kFmt4444:
         case kFmt1555:
         case kFmt565:
-        case kFmtAl88:    return 2u;
+        case kFmtAl88:
+        case kFmtU16:
+        case kFmtS16:
+        case kFmtF16:     return 2u;
         case kFmt8888:
-        case kFmtBgr8888: return 4u;
+        case kFmtBgr8888:
+        case kFmtU1616:
+        case kFmtS1616:
+        case kFmtF1616:
+        case kFmtF32:     return 4u;
         default:          return 0u;
     }
 }
@@ -104,10 +119,22 @@ struct SurfaceDesc {
     uint32_t nlevels = 1u;
     uint32_t mipfilter = 0u;
     uint32_t twiddled = 0u;
-    uint32_t gamma = 0u;
+    uint32_t textype = kTexType2d; // kTexType2d or kTexTypeCem (when twiddled)
+    uint32_t max_level = 0u;
+    bool     max_level_set = false;
+    uint32_t aniso = 0u; // 0=1x, 1=2x, 2=4x, 3=8x, 4=16x
+    uint32_t gamma = 0u; // DOUTT0 bit 27: hardware sRGB-to-linear on texture reads
     uint32_t chanrep = 0u;
     uint32_t lod_bias = 31u; // EURASIA_PDS_DOUTT0_DADJUST: 3.3 signed fixed + 31 (31 = 0.0)
 };
+
+inline uint32_t aniso_code(uint32_t max_aniso) {
+    if (max_aniso < 2u) return 0u;
+    if (max_aniso >= 16u) return 4u;
+    if (max_aniso >= 8u) return 3u;
+    if (max_aniso >= 4u) return 2u;
+    return 1u;
+}
 
 inline uint32_t lod_bias_code(float bias) {
     if (bias <= -3.875f) return 0u;
@@ -143,8 +170,17 @@ inline bool tex_state_mode(uint32_t& w0, uint32_t& w1, const SurfaceDesc& s, uin
         w0 = (w0 & ~0x001E0000u) | (((s.nlevels - 1u) & 0xFu) << 17);
         if (s.mipfilter) w0 |= 0x00000200u;
     }
+    if (s.nlevels > 1u && s.max_level_set && s.max_level < s.nlevels - 1u) {
+        w0 = (w0 & ~0x001E0000u) | ((s.max_level & 0xFu) << 17);
+    }
+    if (s.aniso) {
+        w0 = (w0 & ~0x0001C000u) | ((s.aniso & 7u) << 14);
+        if (s.minfilter == kFilterLinear) w0 = (w0 & ~0x00000C00u) | (2u << 10);
+        if (s.magfilter == kFilterLinear) w0 = (w0 & ~0x00003000u) | (2u << 12);
+    }
     if (s.twiddled) {
-        w1 = (kTexType2d << 29)
+        const uint32_t type = (s.textype != 0u) ? (s.textype & 7u) : kTexType2d;
+        w1 = (type << 29)
            | ((s.format & 0x1Fu) << 24)
            | (static_cast<uint32_t>(exact_log2_u32(s.w)) << 16)
            | static_cast<uint32_t>(exact_log2_u32(s.h));
@@ -161,6 +197,8 @@ constexpr uint32_t kIspBlend         = 1u << 25;
 constexpr uint32_t kIsp2Sided        = 1u << 11;
 constexpr uint32_t kIspBpres         = 1u << 9;
 constexpr uint32_t kIspCpres         = 1u << 8;
+constexpr uint32_t kIspBVistest      = 1u << 3;
+constexpr uint32_t kIspBVisRegMask   = 7u;
 constexpr uint32_t kIspBDefault      = 0xFu << 4;
 constexpr uint32_t kIspCDefault      = 7u << 25;
 constexpr uint32_t kIspObjTypeShift  = 15u;
@@ -168,6 +206,12 @@ constexpr uint32_t kIspObjTypeMask   = 0xFu << kIspObjTypeShift;
 constexpr uint32_t kIspObjTri        = 0u;
 constexpr uint32_t kIspObjLine       = 1u;
 constexpr uint32_t kIspObjSpriteUv   = 3u;
+
+// --- Hardware 4x MSAA (2x2 rotated grid, sgxrender_targets.c:1015-1030) ---
+constexpr uint32_t kMsaa1x           = 1u;
+constexpr uint32_t kMsaa4x           = 4u;
+constexpr uint32_t kMsaaPos1x        = 0x00000088u; // (8,8)
+constexpr uint32_t kMsaaPos4x        = 0xEAA26E26u; // (6,2), (14,6), (2,10), (10,14)
 
 struct StencilFace {
     bool     enabled = false;

@@ -92,7 +92,9 @@ constexpr uint32_t kRegIspCtrl             = 0x0414u;
 constexpr uint32_t kReg3dKick              = 0x0428u;
 constexpr uint32_t kReg3dCtrl              = 0x043Cu;
 constexpr uint32_t kRegIspZlsCtl           = 0x0480u;
-constexpr uint32_t kRegIspVistestCtrl      = 0x04A4u;
+constexpr uint32_t kRegIspVistestCtrl      = 0x0494u; // EUR_CR_ISP_VISTEST_CTRL (CLEAR0..CLEAR7)
+constexpr uint32_t kRegIspVistestVisible0  = 0x0498u; // EUR_CR_ISP_VISTEST_VISIBLE0..7 (4 bytes apart)
+constexpr uint32_t kIspVistestRegs         = 8u;
 constexpr uint32_t kIspVistestClearAll     = 0x000000FFu;
 
 // --- DPM (Dynamic Parameter Manager) Registers ---

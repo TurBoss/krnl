@@ -73,7 +73,11 @@ public:
     bool submit_3d(const FrameConfig& cfg, const FrameDrawDesc* draws, uint32_t ndraws);
     bool submit_3d_async(const FrameConfig& cfg, const FrameDrawDesc* draws, uint32_t ndraws);
     bool threed_wait_idle();
+    bool threed_poll_idle(bool& out_ok);
     bool threed_pending() const { return threed_pending_; }
+    uint64_t vistest_accum(uint32_t reg) const {
+        return (reg < kIspVistestRegs) ? vistest_accum_[reg] : 0u;
+    }
 
     uint32_t* usse_buf()   const { return usse_buf_.u32(); }
     uint8_t*  vtx_buf()    const { return vtx_buf_.ptr(); }
@@ -131,6 +135,7 @@ private:
     bool twod_submit_with_fence(const uint32_t* words, uint32_t count);
     bool twod_self_test();
     void check_and_clear_faults();
+    void harvest_vistest();
 
     PlatformOps ops_{};
     HwEnv       env_{};
@@ -148,9 +153,11 @@ private:
     uint32_t    twod_seq_ = 0;
     bool        twod_pending_ = false;
     bool        threed_pending_ = false;
+    bool        threed_vistest_ = false;
     uint64_t    threed_ras_t0_ = 0;
     bool        threed_inval_cpu_ = false;
     uint32_t    threed_rt_bytes_ = 0;
+    uint64_t    vistest_accum_[kIspVistestRegs]{};
     uint32_t    twod_jobs_ = 0;
     uint32_t    threed_frames_ = 0;
     uint32_t    threed_ooms_ = 0;
@@ -193,6 +200,7 @@ private:
     uint32_t    dpm_cookie_[16]{};
     uint32_t    scene_w_ = 0u;
     uint32_t    scene_h_ = 0u;
+    uint32_t    scene_samples_ = 1u;
     uint32_t    scene_cookie_[kCookieDwords]{};
     uint32_t    scene_need_ = 0u;
     uint32_t    scene_clear_start_ = 0u;

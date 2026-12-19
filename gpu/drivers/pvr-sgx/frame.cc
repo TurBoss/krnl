@@ -388,7 +388,8 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
     // 3. Build MTE per-draw state block at `state_off`
     // Matches xpsb_heap.c 0x4F41 (15 dwords) when raster_word == 0, adding Group 12
     // (MTECTRL with bit 16 = pre-transformed) only when culling/flatshade is active.
-    const bool has_b = ((d.isp_ff.a & kIspBpres) != 0u) || force_isp_b;
+    const bool has_vis = (d.vis_reg >= 0 && d.vis_reg < static_cast<int8_t>(kIspVistestRegs));
+    const bool has_b = ((d.isp_ff.a & kIspBpres) != 0u) || has_vis || force_isp_b;
     const bool has_c = (d.isp_ff.a & kIspCpres) != 0u;
     const bool has_2s = (d.isp_ff.a & kIsp2Sided) != 0u;
     const bool has_mte = d.hw_tcl || (d.raster_word != 0u) || force_mte;
@@ -415,11 +416,21 @@ bool build_draw_slot(uint32_t* heap_buf, uint32_t slot_off,
     if (has_b) isp_a |= kIspBpres;
     if (d.blend_rmw) isp_a |= kIspBlend;
     sb[sn++] = isp_a;
-    if (has_b) sb[sn++] = (d.isp_ff.a & kIspBpres) ? d.isp_ff.b : kIspBDefault;
+    if (has_b) {
+        uint32_t isp_b = (d.isp_ff.a & kIspBpres) ? d.isp_ff.b : kIspBDefault;
+        if (has_vis) isp_b = (isp_b & ~kIspBVisRegMask) | kIspBVistest | static_cast<uint32_t>(d.vis_reg);
+        sb[sn++] = isp_b;
+    }
     if (has_c) sb[sn++] = d.isp_ff.c;
     if (has_2s) {
-        sb[sn++] = d.blend_rmw ? (d.isp_bf.a | kIspBlend) : d.isp_bf.a;
-        sb[sn++] = d.isp_bf.b;
+        uint32_t bf_a = d.blend_rmw ? (d.isp_bf.a | kIspBlend) : d.isp_bf.a;
+        uint32_t bf_b = d.isp_bf.b;
+        if (has_vis) {
+            bf_a |= kIspBpres;
+            bf_b = (bf_b & ~kIspBVisRegMask) | kIspBVistest | static_cast<uint32_t>(d.vis_reg);
+        }
+        sb[sn++] = bf_a;
+        sb[sn++] = bf_b;
         sb[sn++] = d.isp_bf.c;
     }
 
@@ -634,10 +645,10 @@ bool frame_build(const FrameConfig& cfg,
     r1[6] = 0x02000103u;
 
     // 3. Per-draw heap slots + VDM draw records at vtx_buf[14..]
-    // HW doesn't have a default for colormask (ISP word B), so if any draw emits B, all draws must.
+    // HW doesn't have a default for colormask / vistest (ISP word B), so if any draw emits B, all draws must.
     bool any_isp_b = false;
     for (uint32_t i = 0; i < ndraws; ++i) {
-        if ((draws[i].isp_ff.a & kIspBpres) != 0u) { any_isp_b = true; break; }
+        if ((draws[i].isp_ff.a & kIspBpres) != 0u || draws[i].vis_reg >= 0) { any_isp_b = true; break; }
     }
     bool dirty_mte = false;
     for (uint32_t i = 0; i < ndraws; ++i) {
@@ -655,34 +666,40 @@ bool frame_build(const FrameConfig& cfg,
     term[2] = 0xC0000000u;
     term[3] = 0u;
 
+    const uint32_t msaa_axis = (cfg.samples == kMsaa4x) ? 2u : 1u;
+    if (cfg.samples != kMsaa1x && cfg.samples != kMsaa4x) return false;
+    const uint32_t msaa_pos = (msaa_axis > 1u) ? kMsaaPos4x : kMsaaPos1x;
+
     // 4. TA register stream (7 pairs = 14 dwords)
     const uint32_t ta_s[kTaStreamDwords] = {
-        0x0204u, 0x00000000u,
+        0x0204u, (msaa_axis > 1u) ? 0xC0000000u : 0x00000000u, // EUR_CR_TE_AA (2x in X, 2x in Y)
         0x0218u, 0x00400000u,
         0x023Cu, 0x00000082u,
         0x0240u, 0x358637BDu,
         0x0244u, 0x358637BDu,
-        0x0250u, 0x00000088u,
+        0x0250u, msaa_pos,                                     // EUR_CR_MTE_MULTISAMPLECTL
         0x0238u, kVtxBaseVa,
     };
     copy_u32(out_streams.ta, ta_s, kTaStreamDwords);
 
     // 5. TA-Raster register stream (26 pairs = 52 dwords)
     uint32_t tx0 = 0u, ty0 = 0u;
-    uint32_t tx1 = (cfg.width - 1u) >> 4;
-    uint32_t ty1 = (cfg.height - 1u) >> 4;
+    uint32_t tx1 = ((cfg.width + 15u) >> 4) * msaa_axis - 1u;
+    uint32_t ty1 = ((cfg.height + 15u) >> 4) * msaa_axis - 1u;
     if (cfg.scissor_en && cfg.sc_w > 0u && cfg.sc_h > 0u) {
         const uint32_t sx1 = (cfg.sc_x + cfg.sc_w > cfg.width) ? cfg.width : (cfg.sc_x + cfg.sc_w);
         const uint32_t sy1 = (cfg.sc_y + cfg.sc_h > cfg.height) ? cfg.height : (cfg.sc_y + cfg.sc_h);
         if (cfg.sc_x < sx1 && cfg.sc_y < sy1) {
-            tx0 = cfg.sc_x >> 4;
-            ty0 = cfg.sc_y >> 4;
-            tx1 = (sx1 - 1u) >> 4;
-            ty1 = (sy1 - 1u) >> 4;
+            tx0 = (cfg.sc_x >> 4) * msaa_axis;
+            ty0 = (cfg.sc_y >> 4) * msaa_axis;
+            tx1 = (((sx1 - 1u) >> 4) + 1u) * msaa_axis - 1u;
+            ty1 = (((sy1 - 1u) >> 4) + 1u) * msaa_axis - 1u;
         }
     }
+    const uint32_t zls_tiles = ((cfg.width + 15u) >> 4) * msaa_axis - 1u;
+    if (tx1 > 0xFFu || ty1 > 0xFFu || zls_tiles > 0xFFu) return false;
 
-    const uint32_t zls_extent = (((cfg.width + 15u) / 16u - 1u) & 0xFFu) << 8;
+    const uint32_t zls_extent = (zls_tiles & 0xFFu) << 8;
     uint32_t zls_ctl = 0x00450000u | zls_extent; // Format: I24ZI8S load & store + STOREMASK (xpsb_frame.c:3451)
     if (cfg.store_depth) zls_ctl |= kZlsZstoreEn | kZlsForceZstore | kZlsSstoreEn;
     if (cfg.load_depth)  zls_ctl |= kZlsZloadEn | kZlsForceZload | kZlsSloadEn;
@@ -706,7 +723,7 @@ bool frame_build(const FrameConfig& cfg,
         0x041Cu, 0x0DA24260u,
         0x0420u, 0x00000000u,
         0x0424u, 0x0000FBF4u,
-        0x042Cu, 0x00000000u,
+        0x042Cu, (msaa_axis > 1u) ? 0x00000001u : 0x00000000u, // EUR_CR_3D_AA_MODE
         0x0480u, zls_ctl,
         0x0CB0u, zls_base,
         0x0484u, depth_rel,
@@ -717,7 +734,7 @@ bool frame_build(const FrameConfig& cfg,
         0x04C4u, bg_obj,
         0x04BCu, bg_ctl,
         0x04B8u, f32_bits(cfg.clear_depth),
-        0x04C8u, 0x00000088u,
+        0x04C8u, msaa_pos,                                     // EUR_CR_ISP_MULTISAMPLECTL
         0x04DCu, 0x00000000u,
         0x0800u, 0x00000000u,
         0x0A5Cu, pds_end_tile,

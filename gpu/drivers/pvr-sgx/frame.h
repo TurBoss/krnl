@@ -59,6 +59,7 @@ struct FrameDrawDesc {
     uint32_t     raster_word = 0u;    // MTE control word (cull / flatshade / pre-transformed)
     bool         blend_rmw = false;   // Set ISP blend bit (read-modify-write destination)
     bool         color_unpacked_f32 = false; // Iterate COLOUR0 as 4 unpacked F32 floats in pa[0..3]
+    int8_t       vis_reg = -1;        // ISP visibility test counter 0..7 (-1 = disabled)
 
     uint32_t     ntex = 0u;           // 0, 1, or 2 sampled texture units
     DrawTexUnit  tex[kMaxFragTexUnits]{};
@@ -97,6 +98,8 @@ struct FrameConfig {
     uint8_t  clear_stencil = 0u;
     bool     store_depth = false;
     bool     load_depth = false;
+    uint32_t samples = 1u;         // 1 (1x1) or 4 (2x2 hardware MSAA)
+    bool     vistest = false;      // Harvest ISP visibility counters when render completes
 
     // Optional tile scissor box (in pixels, inclusive [0..width], [0..height])
     bool     scissor_en = false;

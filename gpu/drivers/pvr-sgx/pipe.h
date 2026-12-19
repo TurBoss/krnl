@@ -27,6 +27,13 @@ public:
     bool wait_idle();
     bool flush_for_flip(uint32_t vram_off);
 
+    // Hardware occlusion query hooks (SGX535 ISP VISTEST_VISIBLE0..7)
+    gpu::pipe::Query* query_create(abi::PipeQueryType type, uint32_t stream);
+    void query_destroy(gpu::pipe::Query* q);
+    bool query_begin(gpu::pipe::Query* q);
+    bool query_end(gpu::pipe::Query* q);
+    fb::QueryState query_result(fb::FbDev* display, gpu::pipe::Query* q, bool wait, uint64_t& value);
+
     uint32_t hw_draws() const { return hw_draws_; }
     uint32_t hw_clears() const { return hw_clears_; }
     uint32_t hw_presents() const { return hw_presents_; }
@@ -52,6 +59,8 @@ public:
 
 private:
     bool complete_pending_3d(bool wait_2d, uint32_t who = 0u);
+    bool poll_pending_3d(bool& out_ok);
+    void latch_completed_queries(bool ok = true, uint8_t failed_mask = 0u);
     bool try_direct_vram_off(const gpu::pipe::Surface& surf, uint32_t& out_vram_off) const;
     bool execute_pass(bool for_cpu_read = false, bool discard_zs = false, bool async_3d = false);
     bool copy_target_to_host();
@@ -76,6 +85,7 @@ private:
     gpu::pipe::Surface  pass_color_{};
     gpu::pipe::Surface  pass_zs_{};
     uint32_t            pass_stride_px_ = 0u;
+    uint32_t            pass_samples_ = 1u;
     bool                pass_clear_color_en_ = false;
     uint32_t            pass_clear_color_ = 0xFF000000u;
     bool                pass_clear_depth_en_ = false;
@@ -205,6 +215,27 @@ private:
     VtxDedupEntry       vtx_dedup_[kVtxDedupSize]{};
     uint32_t            vtx_dedup_count_ = 0u;
 
+    // Hardware occlusion queries (ISP VISTEST_VISIBLE0..7)
+    struct SgxQuery {
+        bool     in_use = false;
+        bool     active = false;
+        bool     has_draws = false;
+        bool     resolved = true;
+        bool     lost = false;
+        int8_t   reg = -1;
+        uint64_t start_count = 0u;
+        uint64_t accum = 0u;
+        uint64_t end_pass_seq = 0u;
+    };
+    static constexpr uint32_t kMaxQueries = 64u;
+    SgxQuery            queries_[kMaxQueries]{};
+    SgxQuery*           active_vis_query_ = nullptr;
+    uint8_t             pass_vis_used_mask_ = 0u;
+    uint8_t             pending_vis_mask_ = 0u;
+    uint8_t             next_vis_reg_ = 0u;
+    uint64_t            pass_seq_ = 1u;
+    uint64_t            completed_pass_seq_ = 0u;
+
     // Persistent cross-frame texture cache in Device::tex_buf() (invalidated via discard())
     struct TexCacheEntry {
         uintptr_t      mem_start = 0u;
@@ -216,6 +247,7 @@ private:
         uint32_t       swz_key = 0u;
         uint32_t       serial = 0u;
         uint16_t       fmt = 0u;
+        uint8_t        target = 0u;
         uint8_t        base_level = 0u;
         uint8_t        nlevels = 1u;
         uint8_t        twiddled = 0u;

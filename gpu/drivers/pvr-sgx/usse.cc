@@ -731,14 +731,15 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                 break;
             case S::Op::kTex:
             case S::Op::kTxp: {
-                if (ins.target != S::TexTarget::k2D || S::has_tex_offset(ins)) {
+                const bool is_cube = (ins.target == S::TexTarget::kCube);
+                if ((ins.target != S::TexTarget::k2D && !is_cube) || S::has_tex_offset(ins)) {
                     return fail(7u, static_cast<uint32_t>(ins.target));
                 }
                 if (ins.src[0].rel != S::kNoRel) {
                     return fail(8u, static_cast<uint32_t>(ins.src[0].file));
                 }
                 int src_in = -1;
-                if (!ins.src[0].abs && !ins.src[0].neg &&
+                if (!is_cube && !ins.src[0].abs && !ins.src[0].neg &&
                     S::swz_comp(ins.src[0].swizzle, 0) == 0 && S::swz_comp(ins.src[0].swizzle, 1) == 1) {
                     if (ins.src[0].file == S::File::kInput) {
                         src_in = static_cast<int>(ins.src[0].index);
@@ -805,7 +806,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
     };
     for (size_t i = 0; i < ir.code.size(); ++i) {
         const auto& ins = ir.code[i];
-        if (ins.op == S::Op::kTex || ins.op == S::Op::kTxp) continue;
+        if ((ins.op == S::Op::kTex || ins.op == S::Op::kTxp) && !(i < kMaxFragInsns && tex_is_dep[i])) continue;
         // Skip pure copy-prop moves of a texcoord input into a temp.
         if (ins.op == S::Op::kMov && ins.src[0].file == S::File::kInput && is_tex_input(ins.src[0].index)) {
             continue;
@@ -1523,8 +1524,9 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                 }
                 if (dslot >= ndep_tex) return fail(20u, 0x200u | ins.unit);
 
-                // Materialize (u, v) into consecutive F32 temp registers r[r_scr+4], r[r_scr+5].
-                for (uint32_t cc = 0u; cc < 2u; ++cc) {
+                // Materialize (u, v) or (rx, ry, rz) into consecutive F32 temp registers r[r_scr+4..].
+                const uint32_t coord_dim = (ins.target == S::TexTarget::kCube) ? 3u : 2u;
+                for (uint32_t cc = 0u; cc < coord_dim; ++cc) {
                     const uint8_t dst_c = static_cast<uint8_t>(r_scr + 4u + cc);
                     UsseOperand opnd{};
                     if (!load_src_comp(ins.src[0], cc, dst_c, opnd)) return fail(20u, 0x210u | cc);
@@ -1554,7 +1556,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                     }
                 }
                 if (ins.op == S::Op::kTxp) {
-                    const uint8_t r_w = static_cast<uint8_t>(r_scr + 6u);
+                    const uint8_t r_w = static_cast<uint8_t>(r_scr + 7u);
                     UsseOperand wop{};
                     if (!load_src_comp(ins.src[0], 3u, r_w, wop)) return fail(20u, 0x250u);
                     if (wop.neg || wop.abs) {
@@ -1581,7 +1583,7 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                     rc.dst = reg(kUsseTemp, r_w);
                     rc.src[1] = wop;
                     if (!emit_ir(rc)) return fail(20u, 0x253u);
-                    for (uint32_t cc = 0u; cc < 2u; ++cc) {
+                    for (uint32_t cc = 0u; cc < coord_dim; ++cc) {
                         UsseInsn md{};
                         md.op = kUsseMad;
                         md.dst = reg(kUsseTemp, static_cast<uint8_t>(r_scr + 4u + cc));
@@ -1592,11 +1594,11 @@ bool compile_fragment_ir(const gpu::shader::Module& ir,
                     }
                 }
 
-                // Issue hardware SMP2D (skipinv MUST be 0 so inactive 2x2 quad lanes don't stall WDF!).
-                const uint8_t r_raw = static_cast<uint8_t>(r_scr + 6u);
+                // Issue hardware SMP2D/SMP3D (skipinv MUST be 0 so inactive 2x2 quad lanes don't stall WDF!).
+                const uint8_t r_raw = static_cast<uint8_t>(r_scr + 7u);
                 UsseInsn smp{};
                 smp.op      = kUsseSmp;
-                smp.smp_dim = 2u;
+                smp.smp_dim = static_cast<uint8_t>(coord_dim);
                 smp.smp_drc = 0u;
                 smp.mask    = 1u;
                 smp.skipinv = 0u;
