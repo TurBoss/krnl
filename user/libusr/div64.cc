@@ -26,12 +26,21 @@ int64_t with_sign(uint64_t v, bool neg) { return static_cast<int64_t>(neg ? 0 - 
 
 } // namespace
 
+extern "C" uint64_t __udivmoddi4(uint64_t a, uint64_t b, uint64_t* rem) { return udivmod64(a, b, rem); }
+
 extern "C" uint64_t __udivdi3(uint64_t a, uint64_t b) { return udivmod64(a, b, nullptr); }
 
 extern "C" uint64_t __umoddi3(uint64_t a, uint64_t b) {
     uint64_t r;
     udivmod64(a, b, &r);
     return r;
+}
+
+extern "C" int64_t __divmoddi4(int64_t a, int64_t b, int64_t* rem) {
+    uint64_t r;
+    const uint64_t q = udivmod64(magnitude(a), magnitude(b), &r);
+    if (rem) *rem = with_sign(r, a < 0);
+    return with_sign(q, (a < 0) != (b < 0));
 }
 
 extern "C" int64_t __divdi3(int64_t a, int64_t b) {

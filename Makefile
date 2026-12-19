@@ -273,6 +273,10 @@ KERN_OBJS := \
 	$(KERN_DIR)/pci.o \
 	$(KERN_DIR)/main.o
 
+ifneq ($(filter x86 ppc,$(ARCH)),)
+KERN_OBJS += $(KERN_DIR)/div64.o
+endif
+
 USER_ELFS := \
 	$(USER_DIR)/init.elf \
 	$(USER_DIR)/cons-srv.elf \
@@ -2203,6 +2207,10 @@ $(KERN_DIR)/pci.o: kern/pci.cc $(KERN_HDRS)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(KERN_DIR)/main.o: kern/main.cc $(KERN_HDRS) $(KRNL_REV_STAMP)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(KERN_DIR)/div64.o: user/libusr/div64.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
