@@ -946,6 +946,8 @@ constexpr int kNoArrayState = -1;
 static int array_state(const GlContext& g, GLenum pname) {
     const GlTexUnit& tu = g.tex_units[g.client_tex_unit];
     switch (pname) {
+    case GL_ARRAY_ELEMENT_LOCK_FIRST_EXT: return g.core ? kNoArrayState : g.lock_first;
+    case GL_ARRAY_ELEMENT_LOCK_COUNT_EXT: return g.core ? kNoArrayState : g.lock_count;
     case GL_VERTEX_ARRAY_SIZE: return g.va_pos_sz;
     case GL_VERTEX_ARRAY_TYPE: return static_cast<int>(g.va_pos_type);
     case GL_VERTEX_ARRAY_STRIDE: return g.va_pos_stride;

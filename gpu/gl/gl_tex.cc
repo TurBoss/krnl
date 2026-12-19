@@ -1372,6 +1372,7 @@ void glPushClientAttrib(GLbitfield mask) {
     s.pack_skip_rows = g.pack_skip_rows, s.pack_lsb = g.pack_lsb, s.pack_swap = g.pack_swap;
     s.pack_img_height = g.pack_img_height, s.pack_skip_imgs = g.pack_skip_imgs;
     __builtin_memcpy(s.pack_block, g.pack_block, sizeof(s.pack_block));
+    s.lock_first = g.lock_first, s.lock_count = g.lock_count;
     s.arrays = g;
     for (size_t i = 0; i < kMaxTexUnits; ++i) s.tex[i] = g.tex_units[i];
     for (size_t i = 0; i < gpu::pipe::kMaxAttribs; ++i) s.attribs[i] = g.attribs[i];
@@ -1395,7 +1396,9 @@ void glPopClientAttrib() {
         __builtin_memcpy(g.pack_block, s.pack_block, sizeof(g.pack_block));
         g.bound_pack_buf = s.bound_pack_buf, g.bound_unpack_buf = s.bound_unpack_buf;
     }
-    if ((s.mask & GL_CLIENT_VERTEX_ARRAY_BIT) && vao_restore(s.bound_vao, s.vao_apple)) {
+    if (s.mask & GL_CLIENT_VERTEX_ARRAY_BIT) {
+        g.lock_first = s.lock_first, g.lock_count = s.lock_count;
+        if (!vao_restore(s.bound_vao, s.vao_apple)) return;
         static_cast<GlClientArrays&>(g) = s.arrays;
         set_gl_cap(GL_PRIMITIVE_RESTART, s.restart), g.restart_index = s.restart_index;
         if (es3_ok()) set_gl_cap(GL_PRIMITIVE_RESTART_FIXED_INDEX, s.restart_fixed);
@@ -1561,6 +1564,23 @@ template <class F> void ext_pointer(GLsizei count, GLsizei& slot, const F& core)
     if (err.ok()) slot = count;
 }
 } // namespace
+
+// Client state takes effect immediately, including during display-list compilation.
+// The existing draw paths can read the locked range directly without caching a copy.
+void glLockArraysEXT(GLint first, GLsizei count) {
+    if (core_rejects() || begin_reject()) return;
+    GlContext& g = ctx();
+    if (g.lock_count) return set_err(GL_INVALID_OPERATION);
+    if (first < 0 || count <= 0) return set_err(GL_INVALID_VALUE);
+    g.lock_first = first, g.lock_count = count;
+}
+
+void glUnlockArraysEXT() {
+    if (core_rejects() || begin_reject()) return;
+    GlContext& g = ctx();
+    if (!g.lock_count) return set_err(GL_INVALID_OPERATION);
+    g.lock_first = g.lock_count = 0;
+}
 
 void glArrayElementEXT(GLint i) { glArrayElement(i); }
 void glDrawArraysEXT(GLenum mode, GLint first, GLsizei count) { glDrawArrays(mode, first, count); }

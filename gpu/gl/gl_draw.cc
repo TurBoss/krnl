@@ -1855,6 +1855,8 @@ void* krnl_gl_get_proc_address(const char* name) {
         GL_PROC(glCopyPixels),
         GL_PROC(glAccum),
         GL_PROC(glArrayElementEXT),
+        GL_PROC(glLockArraysEXT),
+        GL_PROC(glUnlockArraysEXT),
         GL_PROC(glDrawArraysEXT),
         GL_PROC(glGetPointervEXT),
         GL_PROC(glVertexPointerEXT),
