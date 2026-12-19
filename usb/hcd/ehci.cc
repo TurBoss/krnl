@@ -364,10 +364,12 @@ UsbHcd* probe_ehci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 UsbHcd* probe_ehci_mmio(abi::IoRing& ring, uintptr_t mmio, uint64_t size, const abi::PciDevInfo* pci) {
     if (!mmio || size < 0x0c) return nullptr;
     auto cap32 = [&](uintptr_t off) { return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(mmio + off)); };
-    const uint8_t caplen = static_cast<uint8_t>(cap32(0));
+    const uint32_t cap0 = cap32(0);
+    const uint8_t caplen = static_cast<uint8_t>(cap0);
     const uint32_t hcsparams = cap32(0x04u), hccparams = cap32(0x08u);
     const uint8_t ports = hcsparams & 0x0Fu;
-    if (caplen < 0x0Cu || ports == 0u || caplen + kOpPortSc + ports * 4u > size) return nullptr;
+    if (cap0 == 0xFFFFFFFFu || hcsparams == 0xFFFFFFFFu || caplen < 0x0Cu || ports == 0u ||
+        caplen + kOpPortSc + ports * 4u > size) return nullptr;
 
     auto* d = static_cast<EhciHcd*>(usr::malloc(sizeof(EhciHcd)));
     if (!d) return nullptr;
