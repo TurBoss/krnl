@@ -408,6 +408,7 @@ void load_gdt_and_tss(Cpu& c) {
 alignas(4096) uint64_t g_kern_pml4[512];
 alignas(4096) uint64_t g_kern_pdpt[512];
 alignas(4096) uint64_t g_kern_pd[4][512];
+alignas(4096) uint64_t g_kern_pt0[512]; // 4 KiB leaves for [0..2 MiB) so page 0 stays unmapped (NULL guard)
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
 
@@ -501,6 +502,12 @@ void init_paging() {
             g_kern_pd[g][i] = ((g << 30) | (i << 21)) | kPresent | kRw | kPs2M | kGlobal;
         }
     }
+    // Split [0..2 MiB) into 4 KiB pages with page 0 unmapped to catch kernel NULL dereferences.
+    g_kern_pt0[0] = 0;
+    for (uint64_t i = 1; i < 512; ++i) {
+        g_kern_pt0[i] = (i << 12) | kPresent | kRw | kGlobal;
+    }
+    g_kern_pd[0][0] = reinterpret_cast<uint64_t>(&g_kern_pt0[0]) | kPresent | kRw;
     // Identity-map [4 GiB, 64 GiB) via 1 GiB global pages for >4 GiB RAM, ACPI, and PCIe64/GOP BARs.
     if (has_1g) {
         for (uint64_t g = 4; g < 64; ++g) {
