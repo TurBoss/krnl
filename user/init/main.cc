@@ -446,6 +446,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"usb-srv",  abi::kCapConsole | abi::kCapServer, -1},
         {"acpi-srv", abi::kCapServer | abi::kCapSuper, -1},
         {"bt-srv",   abi::kCapConsole | abi::kCapServer, -1},
+        {"uvc-srv",  abi::kCapConsole | abi::kCapServer, -1},
     };
 
     // 1. Bring up core user-space servers with least-privilege capability delegation.

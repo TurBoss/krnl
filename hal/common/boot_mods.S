@@ -287,6 +287,13 @@ g_mod_bt_srv_start:
 g_mod_bt_srv_end:
 
 .balign 16
+.global g_mod_uvc_srv_start
+.global g_mod_uvc_srv_end
+g_mod_uvc_srv_start:
+    .incbin "uvc-srv.elf"
+g_mod_uvc_srv_end:
+
+.balign 16
 .global g_mod_i2c_srv_start
 .global g_mod_i2c_srv_end
 g_mod_i2c_srv_start:
