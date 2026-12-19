@@ -7495,9 +7495,10 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     if (d.dma_pid == 0) g_pci_devs[i].dma_pid = t->pid;
                     if (is_uhci) {
                         // Disable UHCI legacy keyboard/mouse SMI emulation and enable PCI PIRQ (16-bit PCI reg 0xC0 = LEGSUP),
-                        // preserving the upper 16 bits at 0xC2.
+                        // preserving the upper 16 bits at 0xC2. Only write back R/WC status bits (0x8F00) that are currently set
+                        // so chipsets like Intel SCH US15W (where bits 9:8 are writable control bits, not R/WC) are not corrupted.
                         const uint32_t leg = g_hal->pci_read32(d.bus, d.slot, d.func, 0xC0u);
-                        g_hal->pci_write32(d.bus, d.slot, d.func, 0xC0u, (leg & 0xFFFF0000u) | 0xAF00u);
+                        g_hal->pci_write32(d.bus, d.slot, d.func, 0xC0u, (leg & 0xFFFF0000u) | (leg & 0x8F00u) | 0x2000u);
                     }
                 }
                 // SMBus hosts (PIIX4 PM function, AMD FCH) decode their ports from config space, not a BAR.

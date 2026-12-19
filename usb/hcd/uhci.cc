@@ -48,10 +48,10 @@ constexpr size_t kUhciMaxTds = kUhciMaxCtrl / 8 + 2; // one per packet, setup an
 
 struct UhciDmaMem {
     uint32_t frame_list[1024];     // 4 KiB aligned
-    UhciQh   qh;                   // control transfers: after the interrupt queues, before the bulk ones
-    uint8_t  setup_buf[8];
-    UhciTd   tds[kUhciMaxTds];
-    uint8_t  data_buf[kUhciMaxCtrl];
+    alignas(64) UhciQh   qh;       // control transfers: own cache line
+    alignas(64) uint8_t  setup_buf[64];
+    alignas(64) UhciTd   tds[kUhciMaxTds];
+    alignas(64) uint8_t  data_buf[kUhciMaxCtrl];
 };
 
 constexpr uint32_t kPage = 4096;
@@ -89,15 +89,6 @@ inline void outl(uint16_t port, uint32_t v) {
 inline uint32_t dma_off(const UhciDev* d, const void* ptr) {
     return d->dma_pa + static_cast<uint32_t>(
         reinterpret_cast<uintptr_t>(ptr) - reinterpret_cast<uintptr_t>(d->dma));
-}
-
-inline void uhci_wait_frames(uint16_t io, uint32_t count) {
-    uint16_t prev = inw(static_cast<uint16_t>(io + kUhciFrNum)) & 0x03FFu;
-    uint32_t seen = 0;
-    for (uint32_t spin = 0; spin < 500000u && seen < count; ++spin) {
-        const uint16_t cur = inw(static_cast<uint16_t>(io + kUhciFrNum)) & 0x03FFu;
-        if (cur != prev) { prev = cur; ++seen; }
-    }
 }
 
 bool uhci_port_connected(UsbHcd* hcd, uint8_t port) {
@@ -157,23 +148,25 @@ bool uhci_port_reset(UsbHcd* hcd, uint8_t port, UsbSpeed* out_speed) {
     if ((inw(psc) & 1u) == 0u) return false; // No device connected
     if (d->resting) uhci_run(d);
 
-    // Assert Port Reset (bit 9) for ~10 ms
+    // Assert Port Reset (bit 9) for 50 ms (USB 2.0 §7.1.7.5 TDRSTR for root ports)
     outw(psc, 0x0200u);
-    uhci_wait_frames(d->io_base, 12u);
-    // Clear Port Reset
+    usb_sleep_ms(*hcd->ring, 50u);
+    // Clear Port Reset, then enable within ~50 us so the device sees SOFs before the 3 ms suspend window
     outw(psc, inw(psc) & static_cast<uint16_t>(~0x0200u));
-    uhci_wait_frames(d->io_base, 2u);
+    usb_delay(*hcd->ring, 50u);
 
     // Enable port (bit 2) and clear status-change bits (CSC=bit1, PEC=bit3)
     for (uint32_t tries = 0; tries < 20u; ++tries) {
         outw(psc, 0x000Eu);
-        uhci_wait_frames(d->io_base, 1u);
+        usb_delay(*hcd->ring, 50u);
         const uint16_t st = inw(psc);
         if ((st & 1u) == 0u) return false;
         if ((st & 4u) != 0u) {
+            usb_sleep_ms(*hcd->ring, 10u); // USB 2.0 §7.1.7.5 TRSTRCY reset recovery
             if (out_speed) *out_speed = ((st & 0x0100u) != 0u) ? UsbSpeed::kLow : UsbSpeed::kFull;
             return true;
         }
+        usb_sleep_ms(*hcd->ring, 1u);
     }
     return false;
 }
@@ -509,9 +502,9 @@ UsbHcd* probe_uhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.dma    = reinterpret_cast<UhciDmaMem*>(va);
     d.dma_pa = static_cast<uint32_t>(pa);
 
-    // Global Reset, then Host Controller Reset
+    // Global Reset (>= 10 ms per UHCI 1.1 §2.1.1), then Host Controller Reset
     outw(static_cast<uint16_t>(d.io_base + kUhciCmd), 0x0004u); // GRESET
-    usb_delay(ring, 4u);
+    usb_sleep_ms(ring, 20u);
     outw(static_cast<uint16_t>(d.io_base + kUhciCmd), 0x0000u);
     outw(static_cast<uint16_t>(d.io_base + kUhciCmd), 0x0002u); // HCRESET
     for (uint32_t spin = 0; spin < 200000u; ++spin) {
