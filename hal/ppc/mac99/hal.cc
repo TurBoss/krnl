@@ -40,7 +40,7 @@ using hal::ieee1275::reboot;
 constexpr uint64_t kPpcTimebaseHz = 25'000'000ULL;
 
 constexpr uintptr_t kUserVirtBase = 0x10000000; // Segment 1 (SR1)
-constexpr size_t    kFbApertureSize = 1024 * 1024;
+constexpr size_t    kFbApertureSize = 32 * 1024 * 1024; // 32 MiB for SunGEM (2 MiB BAR0) + GPU/USB MMIO
 constexpr size_t    kUserVirtSize = 256 * 1024 * 1024 - kFbApertureSize; // together the whole segment
 constexpr uintptr_t kApertureEnd = kUserVirtBase + kUserVirtSize + kFbApertureSize;
 
