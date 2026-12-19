@@ -868,7 +868,7 @@ void vdso_publish_clock(uint32_t mult, uint32_t shift, uint64_t cycles, uint64_t
     uint32_t mode = 0u, ns_mult = 0u, ns_shift = 0u, base_nsec = 0u;
     uint64_t base_sec = 0u;
     if (mult != 0u && freq_hz != 0u) {
-        uint64_t q = abi::divmod_u64_u32(static_cast<uint64_t>(mult) * 1000000000ULL, freq_hz);
+        uint64_t q = (static_cast<uint64_t>(mult) * 1000000000ULL) / freq_hz;
         ns_shift = shift;
         while (q >= (1ULL << 32) && ns_shift > 0u) {
             q >>= 1;
@@ -880,11 +880,11 @@ void vdso_publish_clock(uint32_t mult, uint32_t shift, uint64_t cycles, uint64_t
         }
         if (q != 0ULL && q < (1ULL << 32)) {
             ns_mult = static_cast<uint32_t>(q);
-            uint32_t rem = 0;
-            base_sec = abi::divmod_u64_u32(ticks, freq_hz, &rem);
-            uint32_t rem_us = 0;
-            const uint64_t bus = abi::divmod_u64_u32(static_cast<uint64_t>(rem) * 1000000ULL, freq_hz, &rem_us);
-            base_nsec = static_cast<uint32_t>(bus * 1000ULL + abi::divmod_u64_u32(static_cast<uint64_t>(rem_us) * 1000ULL, freq_hz));
+            base_sec = ticks / freq_hz;
+            const uint64_t rem = ticks % freq_hz;
+            const uint64_t bus = (rem * 1000000ULL) / freq_hz;
+            const uint64_t rem_us = (rem * 1000000ULL) % freq_hz;
+            base_nsec = static_cast<uint32_t>(bus * 1000ULL + (rem_us * 1000ULL) / freq_hz);
             switch (g_clock_hw.read_mode) {
             case hal::x86::TscReadMode::kRdtscp:      mode = static_cast<uint32_t>(abi::VdsoTscMode::kRdtscp); break;
             case hal::x86::TscReadMode::kLfenceRdtsc: mode = static_cast<uint32_t>(abi::VdsoTscMode::kLfenceRdtsc); break;
@@ -924,7 +924,7 @@ void init_up_vdso_tsc() {
     if (dt == 0u || dc == 0u || dc > 0xFFFFFFFFULL) return;
     uint32_t shift = 32u;
     while (shift > 0u && (dt >> (63u - shift)) != 0u) --shift;
-    uint64_t q = abi::divmod_u64_u32(dt << shift, static_cast<uint32_t>(dc));
+    uint64_t q = (dt << shift) / dc;
     while (q >= (1ULL << 32) && shift > 0u) { q >>= 1; --shift; }
     while (q != 0ULL && q < (1ULL << 31) && shift < 63u) { q <<= 1; ++shift; }
     if (q == 0ULL || q >= (1ULL << 32)) return;
@@ -939,7 +939,7 @@ void clock_rescale(uint32_t new_mhz, uint32_t nominal_mhz) {
         vdso_publish_clock(0u, 0u, 0u, 0u);
         return;
     }
-    uint64_t q = abi::divmod_u64_u32(static_cast<uint64_t>(g_vdso_boot_mult) * nominal_mhz, new_mhz);
+    uint64_t q = (static_cast<uint64_t>(g_vdso_boot_mult) * nominal_mhz) / new_mhz;
     uint32_t shift = g_vdso_boot_shift;
     while (q >= (1ULL << 32) && shift > 0u) { q >>= 1; --shift; }
     while (q != 0ULL && q < (1ULL << 31) && shift < 63u) { q <<= 1; ++shift; }

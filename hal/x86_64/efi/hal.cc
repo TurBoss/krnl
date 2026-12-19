@@ -983,7 +983,7 @@ void vdso_publish_clock(uint32_t mult, uint32_t shift, uint64_t cycles, uint64_t
     uint32_t mode = 0u, ns_mult = 0u, ns_shift = 0u, base_nsec = 0u;
     uint64_t base_sec = 0u;
     if (mult != 0u && freq_hz != 0u) {
-        uint64_t q = abi::divmod_u64_u32(static_cast<uint64_t>(mult) * 1000000000ULL, freq_hz);
+        uint64_t q = (static_cast<uint64_t>(mult) * 1000000000ULL) / freq_hz;
         ns_shift = shift;
         while (q >= (1ULL << 32) && ns_shift > 0u) {
             q >>= 1;
@@ -995,11 +995,11 @@ void vdso_publish_clock(uint32_t mult, uint32_t shift, uint64_t cycles, uint64_t
         }
         if (q != 0ULL && q < (1ULL << 32)) {
             ns_mult = static_cast<uint32_t>(q);
-            uint32_t rem = 0;
-            base_sec = abi::divmod_u64_u32(ticks, freq_hz, &rem);
-            uint32_t rem_us = 0;
-            const uint64_t bus = abi::divmod_u64_u32(static_cast<uint64_t>(rem) * 1000000ULL, freq_hz, &rem_us);
-            base_nsec = static_cast<uint32_t>(bus * 1000ULL + abi::divmod_u64_u32(static_cast<uint64_t>(rem_us) * 1000ULL, freq_hz));
+            base_sec = ticks / freq_hz;
+            const uint64_t rem = ticks % freq_hz;
+            const uint64_t bus = (rem * 1000000ULL) / freq_hz;
+            const uint64_t rem_us = (rem * 1000000ULL) % freq_hz;
+            base_nsec = static_cast<uint32_t>(bus * 1000ULL + (rem_us * 1000ULL) / freq_hz);
             mode = static_cast<uint32_t>(abi::VdsoTscMode::kRdtscp);
         }
     }

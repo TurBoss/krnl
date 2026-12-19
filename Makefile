@@ -277,6 +277,10 @@ ifneq ($(filter x86 ppc,$(ARCH)),)
 KERN_OBJS += $(KERN_DIR)/div64.o
 endif
 
+ifeq ($(ARCH),sparc64)
+KERN_OBJS += $(KERN_DIR)/sparc64_bits.o
+endif
+
 USER_ELFS := \
 	$(USER_DIR)/init.elf \
 	$(USER_DIR)/cons-srv.elf \
@@ -1119,6 +1123,9 @@ endif
 ifeq ($(ARCH),ppc)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_ppc_float.o
 endif
+ifeq ($(ARCH),sparc64)
+LIBC_PIC_OBJS += $(PIC_DIR)/libusr_sparc64_bits.o
+endif
 
 $(PIC_DIR)/crt1.o: user/libc/crt1.cc
 	@mkdir -p $(dir $@)
@@ -1145,6 +1152,10 @@ $(PIC_DIR)/libusr_div64.o: user/libusr/div64.cc
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 
 $(PIC_DIR)/libusr_ppc_float.o: user/libusr/ppc_float.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
+
+$(PIC_DIR)/libusr_sparc64_bits.o: user/libusr/sparc64_bits.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 
@@ -2211,6 +2222,10 @@ $(KERN_DIR)/main.o: kern/main.cc $(KERN_HDRS) $(KRNL_REV_STAMP)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(KERN_DIR)/div64.o: user/libusr/div64.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(KERN_DIR)/sparc64_bits.o: user/libusr/sparc64_bits.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 

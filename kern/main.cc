@@ -65,11 +65,11 @@ void vdso_update_fixed() {
     const uint64_t elapsed = now >= g_clock_start ? (now - g_clock_start) : 0ULL;
     const uint32_t freq_hz = static_cast<uint32_t>(g_boot->timer_freq_hz);
     if (freq_hz == 0u) return;
-    uint32_t rem = 0;
-    const uint64_t sec = abi::divmod_u64_u32(elapsed, freq_hz, &rem);
-    uint32_t rem_us = 0;
-    const uint64_t bus = abi::divmod_u64_u32(static_cast<uint64_t>(rem) * 1000000ULL, freq_hz, &rem_us);
-    const uint32_t nsec = static_cast<uint32_t>(bus * 1000ULL + abi::divmod_u64_u32(static_cast<uint64_t>(rem_us) * 1000ULL, freq_hz));
+    const uint64_t sec = elapsed / freq_hz;
+    const uint64_t rem = elapsed % freq_hz;
+    const uint64_t bus = (rem * 1000000ULL) / freq_hz;
+    const uint64_t rem_us = (rem * 1000000ULL) % freq_hz;
+    const uint32_t nsec = static_cast<uint32_t>(bus * 1000ULL + (rem_us * 1000ULL) / freq_hz);
 
     const uint32_t s_odd = g_vdso_seq + 1u;
     const uint32_t s_even = g_vdso_seq + 2u;
@@ -113,7 +113,7 @@ void init_vdso_clock(const hal::BootInfo& boot) {
 
     // Compute (ns_mult, ns_shift) such that (cycles * ns_mult) >> ns_shift == cycles * 1e9 / freq_hz.
     uint32_t shift = 20u;
-    uint64_t q = abi::divmod_u64_u32(1000000000ULL << shift, freq_hz);
+    uint64_t q = (1000000000ULL << shift) / freq_hz;
     while (q >= (1ULL << 32) && shift > 0u) {
         q >>= 1;
         --shift;
@@ -434,9 +434,8 @@ void kwrite_uint(uint64_t value) {
         char rev[21];
         size_t r = 0;
         while (value > 0) {
-            uint32_t rem = 0;
-            value = abi::divmod_u64_u32(value, 10, &rem);
-            rev[r++] = static_cast<char>('0' + rem);
+            rev[r++] = static_cast<char>('0' + (value % 10u));
+            value /= 10u;
         }
         while (r > 0) buf[i++] = rev[--r];
     }
@@ -475,9 +474,8 @@ struct KlogBuf {
         char rev[21];
         size_t r = 0;
         while (value > 0) {
-            uint32_t rem = 0;
-            value = abi::divmod_u64_u32(value, 10, &rem);
-            rev[r++] = static_cast<char>('0' + rem);
+            rev[r++] = static_cast<char>('0' + (value % 10u));
+            value /= 10u;
         }
         while (r > 0) putc(rev[--r]);
     }
@@ -2902,7 +2900,7 @@ void advance_clock() {
     }
     kern::SpinLockGuard guard(g_clock_lock);
     if (now < g_clock_due) return;
-    const uint64_t passed = abi::divmod_u64_u32(now - g_clock_due, static_cast<uint32_t>(g_tick_interval)) + 1u;
+    const uint64_t passed = (now - g_clock_due) / g_tick_interval + 1u;
     g_timer_ticks = g_timer_ticks + passed;
     const uint64_t due = g_clock_due + passed * g_tick_interval;
     if constexpr (sizeof(uintptr_t) == 8) __atomic_store_n(&g_clock_due, due, __ATOMIC_RELEASE);
@@ -2910,7 +2908,7 @@ void advance_clock() {
 }
 
 uint64_t time_after_ms(uint64_t ms) {
-    return g_hal->timer_now() + abi::divmod_u64_u32(ms * g_tick_interval + 9u, 10u) + 1u;
+    return g_hal->timer_now() + (ms * g_tick_interval + 9u) / 10u + 1u;
 }
 
 uint64_t time_of_tick(uint64_t tick) {
@@ -2919,32 +2917,30 @@ uint64_t time_of_tick(uint64_t tick) {
 }
 
 uint64_t timer_to_us(uint64_t t) {
-    const uint32_t khz = static_cast<uint32_t>(abi::divmod_u64_u32(g_boot->timer_freq_hz, 1000u));
+    const uint64_t khz = g_boot->timer_freq_hz / 1000u;
     if (khz == 0) return g_timer_ticks * 10000u;
-    uint32_t rest = 0;
-    const uint64_t ms = abi::divmod_u64_u32(t, khz, &rest);
-    return ms * 1000u + abi::divmod_u64_u32(static_cast<uint64_t>(rest) * 1000u, khz);
+    const uint64_t ms = t / khz;
+    const uint64_t rest = t % khz;
+    return ms * 1000u + (rest * 1000u) / khz;
 }
 
 void timer_to_timespec(uint64_t t, uint64_t* out_sec, uint32_t* out_nsec) {
     uint64_t freq = g_boot->timer_freq_hz;
     if (freq == 0u) {
         const uint64_t ms = g_timer_ticks * 10ULL;
-        uint32_t rem_ms = 0;
-        *out_sec = abi::divmod_u64_u32(ms, 1000u, &rem_ms);
-        *out_nsec = rem_ms * 1000000u;
+        *out_sec = ms / 1000u;
+        *out_nsec = static_cast<uint32_t>(ms % 1000u) * 1000000u;
         return;
     }
     while (freq > 0xFFFFFFFFULL) {
         t >>= 1;
         freq >>= 1;
     }
-    const uint32_t f32 = static_cast<uint32_t>(freq);
-    uint32_t rem = 0;
-    *out_sec = abi::divmod_u64_u32(t, f32, &rem);
-    uint32_t rem_us = 0;
-    const uint64_t us = abi::divmod_u64_u32(static_cast<uint64_t>(rem) * 1000000ULL, f32, &rem_us);
-    *out_nsec = static_cast<uint32_t>(us * 1000ULL + abi::divmod_u64_u32(static_cast<uint64_t>(rem_us) * 1000ULL, f32));
+    *out_sec = t / freq;
+    const uint64_t rem = t % freq;
+    const uint64_t us = (rem * 1000000ULL) / freq;
+    const uint64_t rem_us = (rem * 1000000ULL) % freq;
+    *out_nsec = static_cast<uint32_t>(us * 1000ULL + (rem_us * 1000ULL) / freq);
 }
 
 // Time a CPU had no work until `now`, with the sleep it is in (kern lock held).
@@ -3023,7 +3019,7 @@ uint32_t arm_next_tick(uint32_t cpu) {
     uint32_t passed = 1;
     pc.tick_deadline += g_tick_interval;
     if (now >= pc.tick_deadline) {
-        const uint64_t missed = abi::divmod_u64_u32(now - pc.tick_deadline, static_cast<uint32_t>(g_tick_interval)) + 1u;
+        const uint64_t missed = (now - pc.tick_deadline) / g_tick_interval + 1u;
         pc.tick_deadline += missed * g_tick_interval;
         passed += static_cast<uint32_t>(missed);
     }
@@ -3071,7 +3067,7 @@ IdleChoice* g_idle_choices = nullptr;
 IdleUse* g_idle_use = nullptr;  // g_idle_limit per CPU
 uint32_t g_idle_count = 0, g_idle_limit = 0;
 
-uint64_t us_to_timer(uint32_t us) { return abi::divmod_u64_u32(g_boot->timer_freq_hz * us, 1000000u); }
+uint64_t us_to_timer(uint32_t us) { return (g_boot->timer_freq_hz * us) / 1000000u; }
 
 // Takes the states the HAL knows about that are not in the list yet.
 void update_idle_states() {
@@ -4796,7 +4792,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             any = true;
         }
         if (!any) return abi::kErrInval;
-        const uint64_t elapsed = abi::divmod_u64_u32(g_timer_ticks, 100u, nullptr);
+        const uint64_t elapsed = g_timer_ticks / 100u;
         g_rtc_base_secs = (val > elapsed) ? (val - elapsed) : 0ULL;
         return static_cast<int32_t>(sqe.len);
     }
@@ -5246,7 +5242,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 static_cast<unsigned long long>(__atomic_load_n(&g_kern_lock_spins, __ATOMIC_RELAXED)));
         for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
             const bool idle = __atomic_load_n(&g_per_cpu[c].idle, __ATOMIC_RELAXED) != 0u;
-            const uint32_t idle_ticks = static_cast<uint32_t>(abi::divmod_u64_u32(idle_time(g_per_cpu[c], g_hal->timer_now()), static_cast<uint32_t>(g_tick_interval)));
+            const uint32_t idle_ticks = static_cast<uint32_t>(idle_time(g_per_cpu[c], g_hal->timer_now()) / g_tick_interval);
             out.fmt("cpu%u t=%u sw=%u sys=%u ipi=%u idle=%u it=%u wake=%u\n",
                     c, g_per_cpu[c].ticks, g_per_cpu[c].switches, g_per_cpu[c].syscalls,
                     g_per_cpu[c].ipi_count, idle ? 1u : 0u, idle_ticks, g_per_cpu[c].wakeups);
@@ -5549,7 +5545,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             const hal::IdleState& st = g_idle_choices[i].info;
             out.fmt("state%u %s latency_us=%u residency_us=%u%s\n", i, st.name, st.latency_us, st.residency_us, st.watches ? " watches" : "");
         }
-        const uint32_t khz = static_cast<uint32_t>(abi::divmod_u64_u32(g_boot->timer_freq_hz, 1000u));
+        const uint64_t khz = g_boot->timer_freq_hz / 1000u;
         for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
             const uint64_t now = g_hal->timer_now(), idle = idle_time(g_per_cpu[c], now);
             out.fmt("cpu%u busy_us=%llu idle_us=%llu brief_us=%llu wake=%u empty=%u", c, static_cast<unsigned long long>(timer_to_us(now - g_clock_start - idle)),
@@ -5558,7 +5554,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             for (uint32_t i = 0; i < g_idle_count; ++i) {
                 const IdleUse& u = g_idle_use[static_cast<size_t>(c) * g_idle_limit + i];
                 out.fmt(" %s=%u/%llums", g_idle_choices[i].info.name, u.entries,
-                        static_cast<unsigned long long>(abi::divmod_u64_u32(u.time, khz ? khz : 1u)));
+                        static_cast<unsigned long long>(u.time / (khz ? khz : 1u)));
             }
             out += '\n';
         }
@@ -5576,7 +5572,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kProcUptime) {
         const uint64_t ms = g_timer_ticks * 10ULL;
-        const uint64_t sec = abi::divmod_u64_u32(ms, 1000u, nullptr);
+        const uint64_t sec = ms / 1000u;
         kern::String out;
         out.fmt("uptime_s=%llu uptime_ms=%llu ticks=%llu\n",
                 static_cast<unsigned long long>(sec),
@@ -5601,7 +5597,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return static_cast<int32_t>(sqe.len);
     }
     if (fd.kind == FdKind::kProcRtc) {
-        const uint64_t now = g_rtc_base_secs + abi::divmod_u64_u32(g_timer_ticks, 100u, nullptr);
+        const uint64_t now = g_rtc_base_secs + g_timer_ticks / 100u;
         kern::String out;
         out.fmt("%llu\n", static_cast<unsigned long long>(now));
         return emit_read_result(sqe, out.c_str(), out.size());
@@ -5955,15 +5951,15 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kDevRtc) {
         const uint64_t epoch = g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 1767225600ULL;
-        uint32_t sec_of_day = 0;
-        uint64_t days = abi::divmod_u64_u32(epoch, 86400u, &sec_of_day);
+        uint64_t days = epoch / 86400u;
+        const uint32_t sec_of_day = static_cast<uint32_t>(epoch % 86400u);
         // Clamp to 1 billion years (2,500,000 Gregorian 400-year cycles) to prevent u32 year overflow.
         constexpr uint64_t kMaxRtcDays = 365242500000ULL;
         if (days > kMaxRtcDays) days = kMaxRtcDays;
         const uint32_t hour = sec_of_day / 3600u, min  = (sec_of_day % 3600u) / 60u;
         const uint32_t sec  = sec_of_day % 60u;
-        uint32_t rem_days = 0;
-        const uint64_t cycles400 = abi::divmod_u64_u32(days, 146097u, &rem_days);
+        const uint64_t cycles400 = days / 146097u;
+        uint32_t rem_days = static_cast<uint32_t>(days % 146097u);
         uint32_t year = 1970u + static_cast<uint32_t>(cycles400) * 400u;
         auto is_leap = [](uint32_t y) { return ((y % 4u) == 0u && (y % 100u) != 0u) || ((y % 400u) == 0u); };
         for (uint32_t iter = 0; iter < 400u; ++iter) {
@@ -13246,9 +13242,9 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
                                           const hal::BootInfo& boot) {
     g_hal = &ops;
     g_boot = &boot;
-    g_tick_interval = abi::divmod_u64_u32(boot.timer_freq_hz, 100);
-    g_brief_idle = abi::divmod_u64_u32(boot.timer_freq_hz, 5000);
-    g_hold_time = abi::divmod_u64_u32(boot.timer_freq_hz, 4000);
+    g_tick_interval = boot.timer_freq_hz / 100u;
+    g_brief_idle = boot.timer_freq_hz / 5000u;
+    g_hold_time = boot.timer_freq_hz / 4000u;
     g_clock_start = ops.timer_now();
     g_clock_due = g_clock_start + g_tick_interval;
     if (g_hal->rtc_unix_secs) g_rtc_base_secs = g_hal->rtc_unix_secs();
