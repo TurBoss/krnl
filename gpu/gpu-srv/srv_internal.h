@@ -50,7 +50,8 @@ struct GemBo {
     uint8_t   mip_levels = 1;
     uint32_t  mip_rel[abi::kMaxTexLevels - 1]{}; // byte offsets of levels 1.. from the BO start
     bool      is_kmap  = false;
-    bool      in_vram  = false; // the GPU reaches it at vram_off; allocated from g_vram_heap (else g_slab_heap or SHM)
+    bool      high = false; // GPU-only, no pixels mapping
+    bool      in_vram  = false; // the GPU reaches it at vram_off
     bool      sys      = false; // ... or by hw_sys_take, hw_sys_map
     bool      shared   = false; // pages of g_shared
     uint64_t  alloc    = 0;     // heap range start (VRAM offset or slab VA)
@@ -162,6 +163,10 @@ static_assert(bo_home(0, false, false) == BoHome::kShm && bo_home(abi::kGemFlag2
 extern usr::ShmVaMap g_shm;
 extern gpusrv::SharedBufs g_shared;
 extern constinit gpu::RangeHeap g_vram_heap;
+constexpr uint64_t kFourGiB = uint64_t{1} << 32;
+extern constinit gpu::RangeHeap g_high[2];
+extern bool g_high_ready;
+extern uint64_t g_high_bytes, g_above4g_bytes;
 extern gpu::Vec<Retiring> g_retiring;
 extern uint32_t g_epoch;
 extern bool g_lost;
@@ -242,7 +247,7 @@ bool clamp_scissor_to_bounds(bool scissor_en, uint32_t sc_x, uint32_t sc_y, uint
                              uint32_t max_w, uint32_t max_h,
                              uint32_t& out_x, uint32_t& out_y, uint32_t& out_w, uint32_t& out_h);
 bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::FileId file, bool* out_perm_denied = nullptr,
-                     bool any_layout = false, bool for_present = false);
+                     bool any_layout = false, bool for_present = false, bool readback = false);
 bool show(fb::FbDev* dev, const SurfaceView& s, bool vsync);
 int32_t present(fb::FbDev* dev, DrmClientCtx& cctx, uint32_t handle, const SurfaceView& src, bool may_flip, bool vsync, uint32_t x,
                 uint32_t y, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);

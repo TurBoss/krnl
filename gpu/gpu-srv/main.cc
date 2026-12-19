@@ -135,6 +135,10 @@ void revoke_geometry(GemBo& bo) {
     gpusrv::pipe_bo_invalidated();
 }
 constinit gpu::RangeHeap g_vram_heap; // [fb_bytes, vram_total): offscreen VRAM
+// Prefer the upper range to leave low addresses for resources with narrower addressing.
+constinit gpu::RangeHeap g_high[2];
+bool g_high_ready = false;
+uint64_t g_high_bytes = 0, g_above4g_bytes = 0;
 gpu::Vec<Retiring> g_retiring;
 // Rings the driver gave up (FbDev::hw_lost) since the start, and whether it has none now as far as the server noticed
 uint32_t g_epoch = 0u;
@@ -199,6 +203,11 @@ gpusrv::FileId g_last_3d_file; // whose k3d state the registers hold
 uint64_t g_bo_bytes[2], g_bo_peak[2];
 
 void bo_account(const GemBo& bo, bool add) {
+    if (bo.high) {
+        const uint64_t delta = add ? bo.alloc_sz : -bo.alloc_sz;
+        g_high_bytes += delta;
+        if (bo.vram_off >= kFourGiB) g_above4g_bytes += delta;
+    }
     const size_t k = bo.in_vram && !bo.sys ? 0u : 1u;
     if (!add) return void(g_bo_bytes[k] -= bo.alloc_sz);
     if ((g_bo_bytes[k] += bo.alloc_sz) > g_bo_peak[k]) g_bo_peak[k] = g_bo_bytes[k];
@@ -459,7 +468,7 @@ bool clamp_scissor_to_bounds(bool scissor_en, uint32_t sc_x, uint32_t sc_y, uint
 
 // Only callers that ask for them get surfaces in the driver's layout, which have no pixels for the CPU.
 bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::FileId file, bool* out_perm_denied,
-                     bool any_layout, bool for_present) {
+                     bool any_layout, bool for_present, bool readback) {
     if (out_perm_denied) *out_perm_denied = false;
     if (!dev || !dev->pixels) return false;
     if (handle == abi::kDrmHandleScanout) {
@@ -481,7 +490,7 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::
         return true;
     }
     GemBo* bo = gem_find(handle);
-    if (!bo || (!bo->pixels && !(any_layout && bo->color.tiling))) return false;
+    if (!bo || (!bo->pixels && !(readback && bo->high) && !(any_layout && bo->color.tiling))) return false;
     if (!bo_accessible(*bo, file)) {
         if (out_perm_denied) *out_perm_denied = true;
         return false;
@@ -498,7 +507,7 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::
                           !g_scanout &&
                           bo->pixels && !bo->color.tiling && bo->bpp == 32 &&
                           (bo->fmt == abi::Fmt2d::kArgb8888 || bo->fmt == abi::Fmt2d::kXrgb8888);
-    if (!out->raster_present && !flip_defer && dev->pipe_resolve_host &&
+    if (!bo->high && !out->raster_present && !flip_defer && dev->pipe_resolve_host &&
         !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(bo->pixels), bo->size))
         return false;
     const uint32_t bps = (bo->bpp >= 8u) ? (bo->bpp / 8u) : 4u;
@@ -539,12 +548,13 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, 
         return true;
     }
     GemBo* b = gem_find(handle);
-    if (!b || (!b->pixels && !b->color.tiling) || !bo_accessible(*b, file)) return false;
+    if (!b || (!b->pixels && !b->color.tiling && !b->high) || !bo_accessible(*b, file)) return false;
     GemBo& bo = *b;
     if (g_flip.client && bo.in_vram && (bo.vram_off == g_scanout || bo.vram_off == g_flip.src.vram_off ||
         (g_mailbox.client && bo.vram_off == g_mailbox.src.vram_off)))
         finish_flip(dev);
-    if (!raster_attachment && dev->pipe_resolve_host &&
+    out.high = bo.high;
+    if (!bo.high && !raster_attachment && dev->pipe_resolve_host &&
         !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(bo.pixels), bo.size)) return false;
     if (use == BoUse::kLinear && bo.tex.driver_layout && bo.tex.samples > 1 && dev->pipe_ms_linearize) {
         auto t = bo.tex;
@@ -753,6 +763,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                     app_s(" shown="), app_u(g_scanout), app_s(":"), app_u(g_scanout_pitch ? g_scanout_pitch : dev->pitch);
                     app_s(" draw_hw="), app_u(gpusrv::g_2d_hw), app_s(" draw_sw="), app_u(gpusrv::g_2d_sw);
+                    if (dev->high_end > dev->high_start) {
+                        app_s(" high_total_kib="), app_u((dev->high_end - dev->high_start) >> 10);
+                        app_s(" bo_high_kib="), app_u(g_high_bytes >> 10);
+                        app_s(" bo_above4g_kib="), app_u(g_above4g_bytes >> 10);
+                    }
                 } else {
                     app_s("NO-FB");
                 }
