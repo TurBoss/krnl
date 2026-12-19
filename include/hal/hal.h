@@ -51,9 +51,21 @@ struct BootModule {
 };
 
 // Opaque, arch-independent storage for a user task's saved integer + FPU/SIMD register state.
+#if defined(__x86_64__) || defined(__i386__)
+struct alignas(64) TaskContext {
+    uint8_t storage[320];
+#ifdef __x86_64__
+    // 64-byte aligned for XSAVE/XRSTOR (x87 + SSE + AVX + AVX-512 = 2688 bytes).
+    alignas(64) uint8_t fpu[2688];
+#else
+    // 64-byte aligned for XSAVE/XRSTOR (x87 + SSE + AVX = 832 bytes), FXSAVE (512), or FNSAVE (108).
+    alignas(64) uint8_t fpu[896];
+#endif
+#else
 struct alignas(16) TaskContext {
     uint8_t storage[320];
     alignas(16) uint8_t fpu[544];
+#endif
 #if defined(__riscv) && __riscv_xlen == 64
     // Inline so fork and signal snapshots own independent register files.
     struct VectorState {
@@ -62,6 +74,14 @@ struct alignas(16) TaskContext {
         Word vl, vtype, vstart, vcsr;
         bool valid;
     } vector;
+#elif defined(__powerpc__) || defined(__powerpc64__)
+    // Inline AltiVec/VMX state (v0..v31, vscr, vrsave) so fork and signal snapshots are independent.
+    struct AltiVecState {
+        alignas(16) uint8_t regs[32 * 16];
+        alignas(16) uint8_t vscr[16];
+        uint32_t vrsave;
+        uint8_t valid;
+    } altivec;
 #endif
     uint8_t fpu_valid;
     bool step; // set with ctx_set_step
