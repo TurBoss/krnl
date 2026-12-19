@@ -271,6 +271,14 @@ KERN_OBJS := \
 	$(KERN_DIR)/pmm.o \
 	$(KERN_DIR)/elf.o \
 	$(KERN_DIR)/pci.o \
+	$(KERN_DIR)/bus.o \
+	$(KERN_DIR)/irq.o \
+	$(KERN_DIR)/debug.o \
+	$(KERN_DIR)/reboot.o \
+	$(KERN_DIR)/mm.o \
+	$(KERN_DIR)/ipc.o \
+	$(KERN_DIR)/vfs.o \
+	$(KERN_DIR)/sched.o \
 	$(KERN_DIR)/main.o
 
 ifneq ($(filter x86 ppc,$(ARCH)),)
@@ -2243,6 +2251,14 @@ $(KERN_DIR)/pci.o: kern/pci.cc $(KERN_HDRS)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(KERN_DIR)/main.o: kern/main.cc $(KERN_HDRS) $(KRNL_REV_STAMP)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(KERN_DIR)/vfs.o: kern/vfs.cc $(KERN_HDRS) $(KRNL_REV_STAMP)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(KERN_DIR)/%.o: kern/%.cc $(KERN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
