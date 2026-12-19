@@ -576,6 +576,8 @@ enum class FdKind : uint8_t {
     kProcVersion = 41,// Virtual /proc/version (kernel version, source revision, build time, architecture)
     kProcTaskStats = 43, // Process and CPU accounting for top
     kCap           = 44, // Kernel-enforced opaque capability descriptor (CapObj)
+    kProcIommu     = 45, // Virtual /proc/iommu (IOMMU and hardware virtualization status)
+    kVm            = 46, // Hardware VM descriptor (AMD SVM)
 };
 
 #ifndef KRNL_VERSION
@@ -1158,6 +1160,11 @@ void pci_log_devices() {
 void enumerate_pci_bus() {
     g_pci_devs.clear();
     enumerate_pci_bus_num(0, -1);
+#if defined(__powerpc__) && !defined(__powerpc64__)
+    // Apple UniNorth has separate PCI host bridges for AGP (bus 1) and GMAC/FireWire (bus 2).
+    enumerate_pci_bus_num(1, -1);
+    enumerate_pci_bus_num(2, -1);
+#endif
     pci_log_host();
     pci_assign_bars();
     pci_resize_bars();
@@ -2775,18 +2782,32 @@ void close_pipe_end(uint32_t idx, bool writer) {
     if (p->read_open == 0 && p->write_open == 0) pipe_free(idx);
 }
 
-// Counts a copied pipe, socket pair, or capability descriptor.
+uint32_t g_vm_refs[16]{};
+
+// Counts a copied pipe, socket pair, capability, or VM descriptor.
 void retain_pipe_fd(const FdEntry& fd) {
     if (fd.kind == FdKind::kCap) { cap_retain(fd.service_idx); return; }
+    if (fd.kind == FdKind::kVm) {
+        if (fd.service_idx > 0 && fd.service_idx < 16u) ++g_vm_refs[fd.service_idx];
+        return;
+    }
     Pipe* p = active_pipe(fd.service_idx);
     if (fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kSocket) { if (p) ++p->read_open; }
     if (fd.kind == FdKind::kPipeWrite) { if (p) ++p->write_open; }
     if (fd.kind == FdKind::kSocket) { if (Pipe* out = active_pipe(fd.server_fid)) ++out->write_open; }
 }
 
-// Closes the pipe ends or capability behind a descriptor.
+// Closes the pipe ends, capability, or VM behind a descriptor.
 void close_pipe_fd(const FdEntry& fd) {
     if (fd.kind == FdKind::kCap) { cap_release(fd.service_idx); return; }
+    if (fd.kind == FdKind::kVm) {
+        if (fd.service_idx > 0 && fd.service_idx < 16u && g_vm_refs[fd.service_idx] > 0) {
+            if (--g_vm_refs[fd.service_idx] == 0 && g_hal && g_hal->vm_destroy) {
+                g_hal->vm_destroy(static_cast<int32_t>(fd.service_idx));
+            }
+        }
+        return;
+    }
     if (fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kSocket) close_pipe_end(fd.service_idx, false);
     if (fd.kind == FdKind::kPipeWrite) close_pipe_end(fd.service_idx, true);
     if (fd.kind == FdKind::kSocket) close_pipe_end(fd.server_fid, true);
@@ -4183,6 +4204,9 @@ int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t 
     }
     if (str_eq(resolved, resolved_len, "/proc/cpuinfo")) {
         return found(FdKind::kProcCpuinfo);
+    }
+    if (str_eq(resolved, resolved_len, "/proc/iommu")) {
+        return found(FdKind::kProcIommu);
     }
     if (str_eq(resolved, resolved_len, abi::kCpuTopoPath)) {
         return found(FdKind::kProcCpuTopo);
@@ -5582,6 +5606,22 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         out.fmt("%llu\n", static_cast<unsigned long long>(now));
         return emit_read_result(sqe, out.c_str(), out.size());
     }
+    if (fd.kind == FdKind::kProcIommu) {
+        hal::IommuStatus st{};
+        if (g_hal->iommu_status) (void)g_hal->iommu_status(&st);
+        abi::VmCaps vc{};
+        if (g_hal->vm_query) (void)g_hal->vm_query(&vc);
+        kern::String out;
+        out.fmt("iommu=%s units=%u active=%u domains=%u events=%u",
+                st.kind ? st.kind : "none", st.units, st.active ? 1u : 0u, st.domains, st.events);
+        if (st.events > 0) {
+            out.fmt(" last_code=0x%x last_bdf=0x%04x last_addr=0x%llx",
+                    st.last_event_code, st.last_event_bdf, static_cast<unsigned long long>(st.last_event_addr));
+        }
+        out.fmt("\nsvm=%u npt=%u rev=%u asids=%u\n",
+                vc.svm_available, vc.npt_available, vc.svm_rev, vc.max_asid);
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
     if (fd.kind == FdKind::kProcCpuinfo) {
         kern::String out;
         out.fmt("arch=%s platform=%s cpus=%u online=%u page_size=%u acpi=%u tlb_shootdowns=%u\n",
@@ -5986,7 +6026,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            out += "ps mounts args argv env cwd meminfo shm top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits taskstats";
+            out += "ps mounts args argv env cwd meminfo shm top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits taskstats iommu";
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
@@ -6320,6 +6360,7 @@ void close_entry(Task& t, size_t fd_idx) {
     } else {
         (void)release_open(fd);
         if (fd.kind == FdKind::kDevKcons) kcons_release(static_cast<int32_t>(t.pid));
+        if (fd.kind == FdKind::kCap || fd.kind == FdKind::kVm) close_pipe_fd(fd);
     }
 }
 
@@ -6904,6 +6945,91 @@ int32_t handle_cap(Task* t, const abi::Sqe& sqe) {
             return abi::kErrPerm;
         }
         return static_cast<int32_t>(cap.rights);
+    }
+    return abi::kErrInval;
+}
+
+int32_t handle_vm(Task* t, const abi::Sqe& sqe) {
+    if (sqe.op_flags == abi::kVmQuery) {
+        abi::VmCaps caps{};
+        if (g_hal->vm_query) (void)g_hal->vm_query(&caps);
+        if (sqe.addr == 0 || !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &caps, sizeof(caps))) {
+            return abi::kErrPerm;
+        }
+        return abi::kErrOk;
+    }
+    if ((t->caps & kCapSuper) == 0 && t->uid != 0) return abi::kErrPerm;
+    if (sqe.op_flags == abi::kVmCreate) {
+        if (!g_hal->vm_create) return abi::kErrNotImpl;
+        const int32_t vm_id = g_hal->vm_create();
+        if (vm_id <= 0 || vm_id >= 16) return abi::kErrNoMem;
+        const int32_t fd = alloc_fd(t, FdKind::kVm, static_cast<uint32_t>(vm_id), abi::kOpenCloseOnExec);
+        if (fd < 0) {
+            if (g_hal->vm_destroy) g_hal->vm_destroy(vm_id);
+            return fd;
+        }
+        g_vm_refs[vm_id] = 1u;
+        return fd;
+    }
+    if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
+    const FdEntry& fe = process_of(t).fds[sqe.handle];
+    if (fe.kind != FdKind::kVm || fe.service_idx == 0 || fe.service_idx >= 16u) return abi::kErrInval;
+    const int32_t vm_id = static_cast<int32_t>(fe.service_idx);
+
+    if (sqe.op_flags == abi::kVmMapMem) {
+        if (!g_hal->vm_map_page) return abi::kErrNotImpl;
+        abi::VmMapReq req{};
+        if (sqe.addr == 0 || !copy_from_user(&req, static_cast<hal::VirtAddr>(sqe.addr), sizeof(req))) {
+            return abi::kErrPerm;
+        }
+        if ((req.gpa & 0xFFFu) != 0) return abi::kErrInval;
+        const bool writable = (req.flags & 1u) != 0;
+        kern::SpinLockGuard sg(g_shm_lock);
+        ShmObject* o = shm_obj_locked(req.shm_id);
+        if (!o) return abi::kErrNoEnt;
+        if (o->owner != process_of(t).pid && !o->allowed.has(t->slot) && (t->caps & kCapSuper) == 0) {
+            return abi::kErrPerm;
+        }
+        const uint32_t npages = (req.size > 0)
+            ? static_cast<uint32_t>((req.size + 4095u) / 4096u)
+            : o->npages;
+        if (npages == 0 || npages > o->npages) return abi::kErrInval;
+        for (uint32_t p = 0; p < npages; ++p) {
+            if (!g_hal->vm_map_page(vm_id, req.gpa + static_cast<uint64_t>(p) * 4096u, o->page(p), writable)) {
+                return abi::kErrNoMem;
+            }
+        }
+        return abi::kErrOk;
+    }
+    if (sqe.op_flags == abi::kVmGetRegs) {
+        if (!g_hal->vm_get_regs) return abi::kErrNotImpl;
+        abi::VmRegs regs{};
+        if (!g_hal->vm_get_regs(vm_id, &regs)) return abi::kErrInval;
+        if (sqe.addr == 0 || !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &regs, sizeof(regs))) {
+            return abi::kErrPerm;
+        }
+        return abi::kErrOk;
+    }
+    if (sqe.op_flags == abi::kVmSetRegs) {
+        if (!g_hal->vm_set_regs) return abi::kErrNotImpl;
+        abi::VmRegs regs{};
+        if (sqe.addr == 0 || !copy_from_user(&regs, static_cast<hal::VirtAddr>(sqe.addr), sizeof(regs))) {
+            return abi::kErrPerm;
+        }
+        return g_hal->vm_set_regs(vm_id, regs) ? abi::kErrOk : abi::kErrInval;
+    }
+    if (sqe.op_flags == abi::kVmRun) {
+        if (!g_hal->vm_run) return abi::kErrNotImpl;
+        abi::VmExit ex{};
+        if (!g_hal->vm_run(vm_id, &ex)) return abi::kErrInval;
+        if (sqe.addr != 0 && !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ex, sizeof(ex))) {
+            return abi::kErrPerm;
+        }
+        return abi::kErrOk;
+    }
+    if (sqe.op_flags == abi::kVmAttachPci) {
+        if (!g_hal->vm_attach_pci) return abi::kErrNotImpl;
+        return g_hal->vm_attach_pci(vm_id, static_cast<uint16_t>(sqe.aux[0])) ? abi::kErrOk : abi::kErrNoEnt;
     }
     return abi::kErrInval;
 }
@@ -11283,6 +11409,8 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 #endif
         case abi::OpCode::kCap:
             return handle_cap(t, sqe);
+        case abi::OpCode::kVm:
+            return handle_vm(t, sqe);
         case abi::OpCode::kClock: {
             if (sqe.op_flags == abi::kClockScaleBegin) {
                 if ((t->caps & abi::kCapSuper) == 0) return abi::kErrPerm;

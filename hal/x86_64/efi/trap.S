@@ -21,6 +21,7 @@
 .global hal_rdmsr_fault
 .global hal_wrmsr_safe
 .global hal_wrmsr_insn
+.global hal_svm_vmenter
 
 /*
  * MS x64 ABI (used by UEFI): args in rcx, rdx, r8, r9.
@@ -324,6 +325,81 @@ hal_wrmsr_safe:
 hal_wrmsr_insn:
     wrmsr
     xor %eax, %eax
+    ret
+
+/*
+ * void hal_svm_vmenter(uint64_t vmcb_pa, SvmGuestRegs* regs, uint64_t host_vmcb_pa)
+ * MS x64 ABI: rcx = vmcb_pa, rdx = regs, r8 = host_vmcb_pa.
+ * Executes one guest slice via VMLOAD/VMRUN/VMSAVE, preserving host system state.
+ */
+hal_svm_vmenter:
+    pushq %rbx
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    pushq %rcx            /* 16(%rsp): guest vmcb_pa */
+    pushq %rdx            /*  8(%rsp): SvmGuestRegs* regs */
+    pushq %r8             /*  0(%rsp): host_vmcb_pa */
+
+    clgi
+    mov %r8, %rax
+    vmsave %rax           /* save host FS/GS/TR/LDTR/LSTAR/KERNEL_GS_BASE */
+    mov %rcx, %rax
+    vmload %rax           /* load guest FS/GS/TR/LDTR/LSTAR/KERNEL_GS_BASE */
+
+    mov 0x00(%rdx), %rbx
+    mov 0x08(%rdx), %rcx
+    mov 0x18(%rdx), %rsi
+    mov 0x20(%rdx), %rdi
+    mov 0x28(%rdx), %rbp
+    mov 0x30(%rdx), %r8
+    mov 0x38(%rdx), %r9
+    mov 0x40(%rdx), %r10
+    mov 0x48(%rdx), %r11
+    mov 0x50(%rdx), %r12
+    mov 0x58(%rdx), %r13
+    mov 0x60(%rdx), %r14
+    mov 0x68(%rdx), %r15
+    mov 0x10(%rdx), %rdx
+
+    vmrun %rax
+
+    xchg %rdx, 8(%rsp)    /* rdx = regs, 8(%rsp) = guest rdx */
+    mov %rbx, 0x00(%rdx)
+    mov %rcx, 0x08(%rdx)
+    mov %rsi, 0x18(%rdx)
+    mov %rdi, 0x20(%rdx)
+    mov %rbp, 0x28(%rdx)
+    mov %r8,  0x30(%rdx)
+    mov %r9,  0x38(%rdx)
+    mov %r10, 0x40(%rdx)
+    mov %r11, 0x48(%rdx)
+    mov %r12, 0x50(%rdx)
+    mov %r13, 0x58(%rdx)
+    mov %r14, 0x60(%rdx)
+    mov %r15, 0x68(%rdx)
+    popq %r8              /* host_vmcb_pa */
+    popq %rcx             /* guest rdx */
+    mov %rcx, 0x10(%rdx)
+    popq %rax             /* guest vmcb_pa */
+
+    vmsave %rax           /* save guest FS/GS/TR/LDTR/LSTAR/KERNEL_GS_BASE */
+    mov %r8, %rax
+    vmload %rax           /* restore host FS/GS/TR/LDTR/LSTAR/KERNEL_GS_BASE */
+    stgi
+
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %rbx
     ret
 
 /*

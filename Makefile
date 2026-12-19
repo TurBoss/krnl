@@ -302,6 +302,7 @@ USER_ELFS := \
 	$(USER_DIR)/threadtest.elf \
 	$(USER_DIR)/debugtest.elf \
 	$(USER_DIR)/polltest.elf \
+	$(USER_DIR)/vmtest.elf \
 	$(USER_DIR)/dbg.elf \
 	$(USER_DIR)/ext2-srv.elf \
 	$(USER_DIR)/fat-srv.elf \
@@ -996,6 +997,11 @@ $(USER_DIR)/wc.elf: user/wc/main.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c user/wc/main.cc -o $(USER_DIR)/wc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/wc.o $(LIBC_LIB)
+
+$(USER_DIR)/vmtest.elf: user/vmtest/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/vm.h $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c user/vmtest/main.cc -o $(USER_DIR)/vmtest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vmtest.o $(LIBC_LIB)
 
 $(USER_DIR)/init.elf: user/init/main.cc user/common/klog.h user/common/volume.h user/common/read_all.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)

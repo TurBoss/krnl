@@ -36,6 +36,8 @@ struct AcpiInfo {
     uint32_t madt_len = 0;
     const uint8_t* dmar = nullptr;    // VT-d units
     uint32_t dmar_len = 0;
+    const uint8_t* ivrs = nullptr;    // AMD-Vi IOMMU (IVRS)
+    uint32_t ivrs_len = 0;
     uint32_t cpu_count = 0;           // enabled CPU entries; a CPU listed in two formats counts twice
     bool     x2apic_opt_out = false;  // DMAR: the firmware asks to keep xAPIC mode
     uint32_t iso_gsi[16]{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
@@ -630,6 +632,9 @@ inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out
             out.x2apic_opt_out = tlen >= 48u && (tbl[37u] & 2u) != 0u;
             out.dmar = tbl;
             out.dmar_len = tlen;
+        } else if (acpi_detail::sig_eq(tbl, "IVRS")) {
+            out.ivrs = tbl;
+            out.ivrs_len = tlen;
         } else if (acpi_detail::sig_eq(tbl, "HPET")) {
             acpi_detail::parse_hpet(tbl, tlen, out);
         }

@@ -133,6 +133,7 @@ enum class OpCode : uint8_t {
     kClock       = 66, // op_flags = 0: monotonic clock -> writes abi::ClockTime {sec, nsec} to addr -> 0
     kFastReboot = 67,  // init with kCapSuper, op_flags = FastRebootOp. Staging copies the entire image from addr/len.
     kCap        = 68,  // Kernel-enforced capability descriptors (op_flags = CapOp: kCapMint, kCapInspect)
+    kVm         = 69,  // Hardware virtualization (AMD SVM + NPT + IOMMU, op_flags = VmOp)
 };
 
 enum CapOp : uint32_t {
