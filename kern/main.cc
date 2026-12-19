@@ -9030,12 +9030,7 @@ struct DynamicElfStage {
         if (pages == 0 || pages > g_pmm.free_pages()) { pages = 0; return false; }
         pa = g_pmm.alloc_contiguous(pages);
         if (pa == 0) { pages = 0; return false; }
-#ifdef __mips__
-        constexpr uintptr_t kDirectBase = 0xFFFFFFFF80000000ULL;
-#else
-        constexpr uintptr_t kDirectBase = 0;
-#endif
-        data = reinterpret_cast<uint8_t*>(kDirectBase + static_cast<uintptr_t>(pa));
+        data = reinterpret_cast<uint8_t*>(kern::PageHeap::direct_base + static_cast<uintptr_t>(pa));
         if (!g_hal->copy_from_user(data, user_va, len)) {
             bool faulted = false;
             {
