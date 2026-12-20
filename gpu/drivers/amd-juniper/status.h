@@ -50,18 +50,37 @@ inline void status(FbDev* fb, gpu::Vec<char>& out) {
         (void)out.append(buf, n);
     };
 
+    // Match the eight-digit hexadecimal metrics in the Navi 23 ctl line.
+    auto hex = [&](const char* name, uint32_t value) {
+        (void)out.append(name, usr::cstr_len(name));
+        for (int shift = 28; shift >= 0; shift -= 4)
+            (void)out.push("0123456789abcdef"[(value >> shift) & 15u]);
+    };
+    // Only this board has a verified 27 MHz reference and known MPLL pairs.
+    const bool known = d.mmio_bytes >= 0x4030 && read(0x4000) == 0x68ba1002 && read(0x402c) == 0x23121787;
+    if (known) {
+        const auto ad = read(0x624), dq = read(0x62c);
+        unsigned mhz = 0;
+        if (ad == 0x89d00030 && dq == 0x89d00030) mhz = 1200;
+        if (ad == 0x85b20018 && dq == 0x05b20018) mhz = 300;
+        if (mhz) {
+            hex(" mem_mhz=", mhz);
+            field(" mclk_mhz=", mhz);
+        }
+        // The thermal controller owns PWM. This is duty, not tachometer RPM.
+        const auto thermal = read(0x730), scale = read(0x770) & 255;
+        const unsigned duty = (thermal >> 9) & 255;
+        if (scale == 135 && duty <= scale) {
+            const unsigned pct = (100*duty + scale/2)/scale;
+            hex(" fan_pwm_pct=", pct);
+            field(" fan_pwm_est_pct=", pct);
+        }
+    }
+
     if (d.power) {
         (void)out.append(" smc=", 5);
         (void)out.append(d.power, usr::cstr_len(d.power));
         if (d.voltage) {
-            // Board-specific readback only. The thermal controller owns PWM.
-            // Report an estimate only with the known 135-count duty scale.
-            const unsigned duty = (read(0x730) >> 9) & 255;
-            const unsigned scale = read(0x770) & 255;
-            if (scale == 135 && duty <= scale) field(" fan_pwm_est_pct=", (100*duty + scale/2)/scale);
-            const auto ad = read(0x624), dq = read(0x62c);
-            if (ad == 0x89d00030 && dq == 0x89d00030) field(" mclk_mhz=", 1200);
-            if (ad == 0x85b20018 && dq == 0x05b20018) field(" mclk_mhz=", 300);
             field(" mc_bank=", (read(0x29f4) >> 16) & 1);
             const unsigned slot = (read(0x63c) >> 6) & 3;
             const auto pins = read(0x678+slot*4);
@@ -85,7 +104,7 @@ inline void status(FbDev* fb, gpu::Vec<char>& out) {
         field(" gfx_seq=", d.cp_seq);
         field(" gfx_rptr=", read(0x8700) & 0xffff);
         field(" gfx_wptr=", read(0xc114) & 0xffff);
-        field(" gfx_busy=", read(0x8010) >> 16);
+        field(" grbm_status_hi=", read(0x8010) >> 16); // flags, not the Navi 23 busy percentage
         field(" fixed=", d.draw_fixed != nullptr);
         if (d.pipe_draw && d.cache) {
             field(" shaders=", d.shaders);
@@ -125,7 +144,9 @@ inline void status(FbDev* fb, gpu::Vec<char>& out) {
     const uint32_t thermal = read(0x72c), ts0 = read(0x760);
     if (thermal != UINT32_MAX && ts0 != UINT32_MAX) {
         const int offset = int(((thermal >> 5) & 0x1ffu) ^ 0x100u) - 256;
-        field(" gpu_temp=", int(ts0 & 0x3ffu) / 2 + offset);
+        const int temp = int(ts0 & 0x3ffu) / 2 + offset;
+        if (temp >= 0) hex(" edge_c=", unsigned(temp));
+        field(" gpu_temp=", temp);
     }
 
     const uint32_t pm = read(0x63c), sclk = read(0x644), mclk = read(0x648);
@@ -135,13 +156,15 @@ inline void status(FbDev* fb, gpu::Vec<char>& out) {
     field(" mclk_pm=", (pm & 1u) && !(mclk & (1u << 5)));
     field(" gfx_gate_en=", (sclk >> 7) & 1u);
 
-    // Invert rv740_populate_sclk_value. The board reference frequency is in
-    // ATOMBIOS, so show the multiplier in thousandths instead of guessing MHz.
+    // Invert rv740_populate_sclk_value. Skip samples spanning a clock switch.
     const uint32_t pll = read(0x600), mux = read(0x604), feedback = read(0x608);
     const uint32_t post = (pll >> 20) & 0x7fu, ref = 1u + ((pll >> 4) & 63u);
     if (!(pll & 0xbu) && (mux & 0x1ffu) == 2 && post && feedback != UINT32_MAX) {
-        const uint64_t numerator = uint64_t{feedback & 0x3ffffffu} * 1000u;
-        field(" sclk_mul_x1000=", int(numerator / (16384u * ref * post)));
+        const auto divider = 16384u * ref * post;
+        const uint64_t fbdiv = feedback & 0x3ffffffu;
+        field(" sclk_mul_x1000=", int(fbdiv * 1000 / divider));
+        if (known && fbdiv && pll == read(0x600) && mux == read(0x604) && feedback == read(0x608))
+            hex(" gfx_mhz=", uint32_t((fbdiv * 27 + divider/2) / divider));
     }
 }
 

@@ -4,6 +4,7 @@
 #include "drivers/fb_drv.h"
 #include "drivers/amd-rdna/test/host_alloc.h"
 #include <assert.h>
+#include <initializer_list>
 #include <string.h>
 
 int main() {
@@ -66,6 +67,45 @@ int main() {
     assert(status.push(0));
     assert(strstr(status.data(), " gpu_temp=40 dpm=1 sclk_pm=1 mclk_pm=0 gfx_gate_en=1 sclk_mul_x1000=30000"));
     assert(strstr(status.data(), " hpd_en=32 hpd_sense=32"));
+
+    assert(strstr(status.data(), " edge_c=00000028 "));
+    assert(!strstr(status.data(), " gfx_mhz="));
+
+    // Navi 23 readers expect hexadecimal MHz and degrees. Only the
+    // tested subsystem has known PLL and fan duty scales.
+    auto snapshot = [&] {
+        gpu::Vec<char> line;
+        d->hw_status(d, line);
+        assert(line.push(0));
+        return line;
+    };
+    auto set = [&](unsigned off, uint32_t value) { regs[off/4] = abi::cpu_to_le32(value); };
+    set(0x4000, 0x68ba1002);
+    set(0x402c, 0x23121787);
+    set(0x600, 8u << 20);
+    set(0x608, 0x100ba12f);
+    set(0x624, 0x85b20018);
+    set(0x62c, 0x05b20018);
+    set(0x730, 70u << 9);
+    set(0x770, 135);
+    auto idle = snapshot();
+    assert(strstr(idle.data(), " gfx_mhz=0000009d"));
+    assert(strstr(idle.data(), " mem_mhz=0000012c mclk_mhz=300 "));
+    assert(strstr(idle.data(), " fan_pwm_pct=00000034 fan_pwm_est_pct=52 "));
+    set(0x600, 2u << 20);
+    set(0x608, 0x100fbd80);
+    set(0x624, 0x89d00030);
+    set(0x62c, 0x89d00030);
+    auto load = snapshot();
+    assert(strstr(load.data(), " gfx_mhz=00000352"));
+    assert(strstr(load.data(), " mem_mhz=000004b0 mclk_mhz=1200 "));
+    set(0x62c, 0x05b20018);
+    set(0x770, 0);
+    set(0x604, 0);
+    set(0x760, UINT32_MAX);
+    auto invalid = snapshot();
+    for (const char* key : {" mem_mhz=", " gfx_mhz=", " edge_c=", " fan_pwm_pct=", " hotspot_c="})
+        assert(!strstr(invalid.data(), key));
 
     // The active CRTC can be beyond the gap between DCE heads 1 and 2.
     constexpr unsigned head = 0x9800;

@@ -36,6 +36,27 @@ in thousandths. The multiplier needs the board reference clock to convert it to 
 `hpd_en` and `hpd_sense` are decimal bit masks with bit zero for HPD1. On the tested 1787:2312 board
 HPD5 is HDMI. A sense bit alone cannot confirm a live picture.
 
+### Reading GPU metrics
+
+Run `cat /dev/fb0/ctl`. The same GPU server status callback used by the
+RX 6600 XT publishes these live values as eight hexadecimal digits with
+no prefix. Parse each key separately. Other Juniper counters are decimal.
+
+| Hex field | Reading | Existing decimal field |
+| --- | --- | --- |
+| `gfx_mhz` | Engine clock in MHz | `sclk_mul_x1000` is the PLL multiplier times 1000 |
+| `mem_mhz` | Memory clock in MHz | `mclk_mhz` |
+| `edge_c` | GPU temperature in °C from TS0 and its offset | `gpu_temp` |
+| `fan_pwm_pct` | Estimated fan duty in percent, specific to Juniper | `fan_pwm_est_pct` |
+
+For example, `gfx_mhz=00000352 mem_mhz=000004b0` means 850 MHz and
+1200 MHz. Clock and fan conversions require the tested subsystem IDs.
+An unrecognized PLL pair or PWM scale omits the corresponding reading.
+The driver has no verified hotspot, socket power, utilization percentage
+or fan RPM. The old Juniper `gfx_busy` bit mask is now `grbm_status_hi`
+to avoid a collision with Navi 23's percentage. Voltage requests remain
+decimal millivolts. This interface does not change fan control.
+
 ## Direct VBE boot with engine clock scaling
 
 The i5-2500K can boot the krnl bzImage directly from PXE. The tested board
