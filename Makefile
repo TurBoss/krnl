@@ -1640,6 +1640,7 @@ HID_DRV_OBJS := \
 	$(USER_DIR)/hid_ipc.o \
 	$(USER_DIR)/hid_ps2.o \
 	$(USER_DIR)/hid_rk_gamepad.o \
+	$(USER_DIR)/hid_gameport.o \
 	$(USER_DIR)/hid_virtio.o \
 	$(USB_HID_OBJS)
 
@@ -1671,6 +1672,10 @@ $(USER_DIR)/hid_ipc.o: hid/drivers/hid-ipc/driver.cc $(HID_DRV_H) $(ABI_HDRS) us
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
 $(USER_DIR)/hid_rk_gamepad.o: hid/drivers/rk-gamepad/driver.cc $(HID_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
+
+$(USER_DIR)/hid_gameport.o: hid/drivers/gameport/driver.cc $(HID_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
@@ -1715,6 +1720,8 @@ SND_DRV_OBJS := \
 	$(USER_DIR)/snd_ac97.o \
 	$(USER_DIR)/snd_usb_audio.o \
 	$(USER_DIR)/snd_sb16.o \
+	$(USER_DIR)/snd_opl3.o \
+	$(USER_DIR)/snd_mpu401.o \
 	$(USB_CLIENT_OBJS)
 
 $(USER_DIR)/snd_probe.o: snd/drivers/probe.cc $(SND_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
@@ -1746,6 +1753,14 @@ $(USER_DIR)/snd_usb_audio.o: snd/drivers/usb-audio/driver.cc $(SND_DRV_H) $(USB_
 	$(CXX) $(USER_CXXFLAGS) -Isnd -Iusb -c $< -o $@
 
 $(USER_DIR)/snd_sb16.o: snd/drivers/sb16/driver.cc $(SND_DRV_H) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(USER_DIR)/snd_opl3.o: snd/drivers/opl3/driver.cc $(SND_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(USER_DIR)/snd_mpu401.o: snd/drivers/mpu401/driver.cc $(SND_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 

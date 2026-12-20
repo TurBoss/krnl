@@ -85,6 +85,15 @@ bool parse_hex_byte(const char* s, size_t len, size_t* pos, uint8_t* out) {
     return true;
 }
 
+size_t append_hex(char* out, size_t p, uint32_t v) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    char tmp[8];
+    unsigned n = 0;
+    do { tmp[n++] = kHex[v & 0xFu]; v >>= 4; } while (v);
+    while (n) out[p++] = tmp[--n];
+    return p;
+}
+
 bool starts_with(const char* s, size_t len, const char* pre) {
     size_t i = 0;
     while (pre[i] != '\0') {
@@ -102,6 +111,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::init_heap(&ring);
 
     hid::HidDev* drv = hid::probe_hid(ring);
+    hid::GameportDev* gp = hid::probe_gameport_isa(ring);
     HidState state{};
     const hid::EventSink sink{sink_push_kbd, sink_push_mouse, &state};
 
@@ -115,6 +125,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kKbdPath), sizeof(kKbdPath) - 1, abi::kServePoll | abi::kServeOpenNotify, 101));
     const int32_t ep_mouse = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMousePath), sizeof(kMousePath) - 1, abi::kServePoll | abi::kServeOpenNotify, 102));
+    int32_t ep_js = -1;
+    if (gp) {
+        static constexpr char kJsPath[] = "/dev/js0";
+        ep_js = usr::ring_call(ring, usr::make_sqe(
+            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kJsPath), sizeof(kJsPath) - 1, 0, 103));
+    }
 
     usr::ReadyFiles polled;
     struct Reader { bool used = false; };
@@ -178,6 +194,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else {
                 recv.op_flags |= abi::kIpcRecvWakeIrq;
                 recv.aux[0] = abi::kIrqAny;
+            }
+        }
+        if (gp && gp->poll) {
+            gp->poll(gp, sink);
+            if (!(recv.op_flags & abi::kIpcRecvTimeout) || recv.aux[1] > 20u) {
+                recv.op_flags |= abi::kIpcRecvTimeout;
+                recv.aux[1] = 20u;
             }
         }
         polled.update(ring, events_of);
@@ -253,6 +276,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     for (size_t i = 0; i < msg.len; ++i) buf[i] = 0;
                 }
                 reply_code = static_cast<int32_t>(n);
+            } else if (ep == ep_js && gp && buf) {
+                if (gp->poll) gp->poll(gp, sink);
+                char out[128]{};
+                size_t p = usr::append_str(out, 0, "drv=");
+                p = usr::append_str(out, p, gp->name ? gp->name : "gameport");
+                p = usr::append_str(out, p, " io=0x");
+                p = append_hex(out, p, gp->io_port);
+                p = usr::append_str(out, p, " btn=0x");
+                p = append_hex(out, p, gp->buttons);
+                p = usr::append_str(out, p, " x1=");
+                p = usr::append_uint(out, p, gp->axes[0]);
+                p = usr::append_str(out, p, " y1=");
+                p = usr::append_uint(out, p, gp->axes[1]);
+                p = usr::append_str(out, p, " x2=");
+                p = usr::append_uint(out, p, gp->axes[2]);
+                p = usr::append_str(out, p, " y2=");
+                p = usr::append_uint(out, p, gp->axes[3]);
+                p = usr::append_str(out, p, "\n");
+                reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
             } else if (ep == ep_ctl && buf) {
                 char out[128]{};
                 size_t p = usr::append_str(out, 0, "drv=");
@@ -295,6 +337,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
 
+        if (gp && gp->poll) {
+            gp->poll(gp, sink);
+            if (!(recv.op_flags & abi::kIpcRecvTimeout) || recv.aux[1] > 20u) {
+                recv.op_flags |= abi::kIpcRecvTimeout;
+                recv.aux[1] = 20u;
+            }
+        }
         polled.update(ring, events_of);
         usr::ring_call(ring, usr::make_sqe(
             abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_code), 105));

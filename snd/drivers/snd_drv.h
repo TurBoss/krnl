@@ -36,15 +36,38 @@ struct SndDev {
     uint32_t (*poll)(SndDev* self, abi::IoRing& ring) = nullptr;
 };
 
+struct Opl3Dev {
+    const char* name = "none";
+    bool        hw_present = false;
+    bool        is_opl3 = false;
+    uint16_t    io_base = 0;
+    uint8_t     channels = 9;
+    void (*write_reg)(Opl3Dev* self, uint8_t bank, uint8_t reg, uint8_t val) = nullptr;
+    void (*note)(Opl3Dev* self, uint8_t ch, uint32_t freq_hz, bool key_on) = nullptr;
+    void (*reset)(Opl3Dev* self) = nullptr;
+};
+
+struct MidiDev {
+    const char* name = "none";
+    bool        hw_present = false;
+    uint16_t    io_base = 0;
+    uint64_t    tx_bytes = 0;
+    uint64_t    rx_bytes = 0;
+    int32_t (*write)(MidiDev* self, const uint8_t* data, size_t len) = nullptr;
+    int32_t (*read)(MidiDev* self, uint8_t* out, size_t max_len) = nullptr;
+};
+
 constexpr size_t kMaxSndCards = 4;
 
-size_t  probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards);
-SndDev* probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
-SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
-SndDev* probe_a64_audio(abi::IoRing& ring);
-SndDev* probe_bcm_pwm_audio(abi::IoRing& ring);
-SndDev* probe_rk817_audio(abi::IoRing& ring);
-size_t  probe_usb_audio(abi::IoRing& ring, SndDev** out, size_t max); // cards of the USB service
-SndDev* probe_sb16_isa(abi::IoRing& ring);
+size_t   probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards);
+SndDev*  probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+SndDev*  probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+SndDev*  probe_a64_audio(abi::IoRing& ring);
+SndDev*  probe_bcm_pwm_audio(abi::IoRing& ring);
+SndDev*  probe_rk817_audio(abi::IoRing& ring);
+size_t   probe_usb_audio(abi::IoRing& ring, SndDev** out, size_t max); // cards of the USB service
+SndDev*  probe_sb16_isa(abi::IoRing& ring);
+Opl3Dev* probe_opl3_isa(abi::IoRing& ring);
+MidiDev* probe_mpu401_isa(abi::IoRing& ring);
 
 } // namespace snd

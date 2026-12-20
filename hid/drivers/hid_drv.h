@@ -49,8 +49,18 @@ struct HidDev {
     void (*feed_mouse_byte)(HidDev* self, uint8_t b, const EventSink& sink) = nullptr;
 };
 
+struct GameportDev {
+    const char* name = nullptr;
+    bool hw_present = false;
+    uint16_t io_port = 0;
+    uint16_t axes[4]{};
+    uint8_t buttons = 0;
+    void (*poll)(GameportDev* self, const EventSink& sink) = nullptr;
+};
+
 HidDev* probe_ps2(abi::IoRing& ring);
 HidDev* probe_rk_gamepad(abi::IoRing& ring);
+GameportDev* probe_gameport_isa(abi::IoRing& ring);
 HidDev* probe_hid_ipc(abi::IoRing& ring);
 HidDev* probe_virtio_input_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 HidDev* probe_hid(abi::IoRing& ring);

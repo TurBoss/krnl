@@ -16,6 +16,15 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint3
     return g_shm.map(ring, shm_id);
 }
 
+size_t append_hex(char* out, size_t p, uint32_t v) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    char tmp[8];
+    unsigned n = 0;
+    do { tmp[n++] = kHex[v & 0xFu]; v >>= 4; } while (v);
+    while (n) out[p++] = tmp[--n];
+    return p;
+}
+
 bool starts_with(const char* s, size_t len, const char* pre) {
     size_t i = 0;
     while (pre[i] != '\0') {
@@ -104,7 +113,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     snd::SndDev* probed[snd::kMaxSndCards]{};
     const size_t card_count = snd::probe_all_snd(ring, probed, snd::kMaxSndCards);
-    if (card_count == 0) {
+    snd::Opl3Dev* opl3 = snd::probe_opl3_isa(ring);
+    snd::MidiDev* midi = snd::probe_mpu401_isa(ring);
+    if (card_count == 0 && !opl3 && !midi) {
         usr::queue_exit(ring, 0);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
@@ -132,6 +143,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kSeqPath[] = "/dev/snd/seq";
     const int32_t ep_seq = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kSeqPath), sizeof(kSeqPath) - 1, 0, 255));
+    int32_t ep_opl3 = -1;
+    if (opl3) {
+        static constexpr char kOpl3Path[] = "/dev/snd/opl3";
+        ep_opl3 = usr::ring_call(ring, usr::make_sqe(
+            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kOpl3Path), sizeof(kOpl3Path) - 1, 0, 258));
+    }
+    int32_t ep_midi = -1;
+    if (midi) {
+        static constexpr char kMidiPath[] = "/dev/snd/midi";
+        ep_midi = usr::ring_call(ring, usr::make_sqe(
+            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMidiPath), sizeof(kMidiPath) - 1, 0, 259));
+    }
 
     size_t seq_card = 0;
     uint32_t seq_events = 0;
@@ -189,6 +212,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 p = usr::append_uint(out, p, static_cast<uint32_t>(c.frames_played));
                 p = usr::append_str(out, p, "\n");
                 reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
+            } else if (ep == ep_opl3 && opl3 && buf) {
+                char out[128]{};
+                size_t p = 0;
+                p = usr::append_str(out, p, "chip=");
+                p = usr::append_str(out, p, opl3->name);
+                p = usr::append_str(out, p, " io=0x");
+                p = append_hex(out, p, opl3->io_base);
+                p = usr::append_str(out, p, " ch=");
+                p = usr::append_uint(out, p, opl3->channels);
+                p = usr::append_str(out, p, "\n");
+                reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
+            } else if (ep == ep_midi && midi && midi->read && buf) {
+                reply_code = midi->read(midi, reinterpret_cast<uint8_t*>(buf), msg.len);
             } else if (ep == ep_seq && buf) {
                 char out[128]{};
                 size_t p = 0;
@@ -251,6 +287,31 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     reply_code = abi::kErrInval;
                 }
+            } else if (ep == ep_opl3 && opl3 && buf && msg.len > 0) {
+                if (starts_with(buf, msg.len, "reset")) {
+                    if (opl3->reset) opl3->reset(opl3);
+                    reply_code = static_cast<int32_t>(msg.len);
+                } else if (starts_with(buf, msg.len, "reg ") && opl3->write_reg) {
+                    size_t pos = 4;
+                    const uint32_t bank = parse_dec(buf, msg.len, pos);
+                    const uint32_t reg  = parse_dec(buf, msg.len, pos);
+                    const uint32_t val  = parse_dec(buf, msg.len, pos);
+                    opl3->write_reg(opl3, static_cast<uint8_t>(bank & 1u),
+                                    static_cast<uint8_t>(reg & 0xFFu),
+                                    static_cast<uint8_t>(val & 0xFFu));
+                    reply_code = static_cast<int32_t>(msg.len);
+                } else if (starts_with(buf, msg.len, "note ") && opl3->note) {
+                    size_t pos = 5;
+                    const uint32_t ch   = parse_dec(buf, msg.len, pos);
+                    const uint32_t freq = parse_dec(buf, msg.len, pos);
+                    const uint32_t on   = parse_dec(buf, msg.len, pos);
+                    opl3->note(opl3, static_cast<uint8_t>(ch), freq, on != 0u);
+                    reply_code = static_cast<int32_t>(msg.len);
+                } else {
+                    reply_code = abi::kErrInval;
+                }
+            } else if (ep == ep_midi && midi && midi->write && buf && msg.len > 0) {
+                reply_code = midi->write(midi, reinterpret_cast<const uint8_t*>(buf), msg.len);
             } else if (ep == ep_seq && buf && msg.len > 0) {
                 if (starts_with(buf, msg.len, "card ")) {
                     size_t pos = 5;
