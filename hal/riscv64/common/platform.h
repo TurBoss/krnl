@@ -30,12 +30,21 @@ struct Uart { // 16550 compatible
 // The device tree replaces what it describes.
 // Require the ratified V extension. A legacy ISA string alone can also
 // describe pre-1.0 vector implementations with incompatible encodings.
-inline bool has_vector(const uint8_t* list, uint32_t len) {
+inline bool has_ext(const uint8_t* list, uint32_t len, const char* name) {
     if (!list || !len || list[len - 1]) return false;
-    for (uint32_t i = 0; i + 1 < len; ++i)
-        if ((!i || !list[i - 1]) && list[i] == 'v' && !list[i + 1]) return true;
+    for (uint32_t i = 0; i < len;) {
+        const uint32_t start = i;
+        while (i < len && list[i]) ++i;
+        const char* p = name;
+        uint32_t j = start;
+        while (j < i && *p && list[j] == static_cast<uint8_t>(*p)) ++j, ++p;
+        if (j == i && *p == '\0') return true;
+        ++i;
+    }
     return false;
 }
+
+inline bool has_vector(const uint8_t* list, uint32_t len) { return has_ext(list, len, "v"); }
 
 struct Platform {
     uint64_t ram_base;
@@ -49,6 +58,7 @@ struct Platform {
     uint32_t ecam_buses; // 0 without PCI
     uint32_t cpu_features = 0;
     bool vector = false;
+    bool thead_mae = false; // T-Head XTheadMae PTE memory attributes (bits 63:59)
 };
 
 struct Board {
@@ -125,6 +135,7 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
             uint32_t len = 0;
             auto* isa = n.prop("riscv,isa-extensions", &len);
             all_vector &= has_vector(isa, len);
+            if (has_ext(isa, len, "xtheadmae") || n.has_compatible("thead,c906")) hw.thead_mae = true;
             if (!isa) isa = n.prop("riscv,isa", &len);
             common &= crypto_features(isa, len);
             if (n.get_reg(0, addr, size) && addr == boot_hart) found_boot = true;
@@ -144,7 +155,8 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
                            .shift = n.prop_u32("reg-shift", 0), .width = n.prop_u32("reg-io-width", 1)};
             uint32_t irq = 0;
             if (n.first_irq(irq) && irq != 0) hw.uart.irq = irq;
-        } else if (n.has_compatible("riscv,plic0") || n.has_compatible("sifive,plic-1.0.0")) {
+        } else if (n.has_compatible("riscv,plic0") || n.has_compatible("sifive,plic-1.0.0") ||
+                   n.has_compatible("allwinner,sun20i-d1-plic") || n.has_compatible("thead,c900-plic")) {
             if (n.get_reg(0, addr, size) && addr != 0) hw.plic_base = static_cast<uintptr_t>(addr);
             if (n.irq_count != 0) hw.plic_irqs = n.irq_count < 1023u ? n.irq_count : 1023u;
             plic_pairs = n.prop("interrupts-extended", &plic_len);

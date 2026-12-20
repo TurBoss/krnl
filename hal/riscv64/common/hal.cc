@@ -203,27 +203,39 @@ uint64_t make_pte(uintptr_t phys, uint64_t flags) {
 }
 
 constexpr uint64_t kPteG = 1ULL << 5; // Global mapping (preserved across ASID switches)
+constexpr uint64_t kPtePpnMask = (1ULL << 44) - 1u; // Sv39/Sv48 PPN bits [53:10]
+// T-Head XTheadMae leaf PTE attributes (bits 63:59): SO=63, C=62, B=61, SH=60.
+constexpr uint64_t kTheadSo = 1ULL << 63; // Strongly Ordered (MMIO)
+constexpr uint64_t kTheadNc = (1ULL << 61) | (1ULL << 60); // Non-cacheable, Bufferable, Shareable (DMA / WC)
+constexpr uint64_t kTheadCache = (1ULL << 62) | (1ULL << 61) | (1ULL << 60); // Cacheable, Bufferable, Shareable
+constexpr uint64_t kTheadMask = 0x1FULL << 59;
+
 constexpr uint64_t kMega = 0x200000ULL, kGiga = 1ULL << 30;
-constexpr uint64_t kRamPte = kPteV | kPteR | kPteW | kPteX | kPteG | kPteA | kPteD; // supervisor only
+constexpr uint64_t kRamPteBase = kPteV | kPteR | kPteW | kPteX | kPteG | kPteA | kPteD; // supervisor only
+
+uint64_t pte_phys(uint64_t pte) { return ((pte >> 10) & kPtePpnMask) << 12; }
+uint64_t ram_pte_flags() { return kRamPteBase | (g_hw.thead_mae ? kTheadCache : 0ULL); }
+uint64_t mmio_pte_flags() { return kPteV | kPteR | kPteW | kPteG | kPteA | kPteD | (g_hw.thead_mae ? kTheadSo : 0ULL); }
 uint64_t g_ram_end = 0; // end of the identity-mapped RAM
 
 // Populates g_direct_l2 for RAM up to 64 GiB (mapped in the upper half at g_direct_base + pa).
 void map_ram() {
     const uint64_t end = g_hw.ram_end < kIdentityMax ? g_hw.ram_end : kIdentityMax;
     const uint64_t first = g_hw.ram_base & ~(kGiga - 1u), usable = g_hw.ram_base + riscv::kBoard.firmware_size;
+    const uint64_t ram_flags = ram_pte_flags();
     g_ram_end = end;
     g_direct_l2[first >> 30] = make_pte(kern_phys(g_kern_l1), kPteV);
     for (size_t i = 0; i < 512 && first + i * kMega < end; ++i) {
-        if (first + i * kMega >= usable) g_kern_l1[i] = make_pte(first + i * kMega, kRamPte);
+        if (first + i * kMega >= usable) g_kern_l1[i] = make_pte(first + i * kMega, ram_flags);
     }
     for (uint64_t pa = first + kGiga; pa < end; pa += kGiga) {
         if (end - pa >= kGiga) {
-            g_direct_l2[pa >> 30] = make_pte(pa, kRamPte);
+            g_direct_l2[pa >> 30] = make_pte(pa, ram_flags);
             continue;
         }
         auto* l1 = static_cast<uint64_t*>(g_mem.alloc(4096, end));
         if (!l1) break;
-        for (size_t i = 0; i < 512 && pa + i * kMega < end; ++i) l1[i] = make_pte(pa + i * kMega, kRamPte);
+        for (size_t i = 0; i < 512 && pa + i * kMega < end; ++i) l1[i] = make_pte(pa + i * kMega, ram_flags);
         g_direct_l2[pa >> 30] = make_pte(ptr_phys(l1), kPteV);
     }
 }
@@ -257,17 +269,17 @@ bool cpu_topology(hal::CpuTopology* out) {
 struct PageFmt {
     static constexpr bool kGiant = true;
     uint64_t table(uint64_t pa) const { return make_pte(pa, kPteV); }
-    uint64_t block(uint64_t pa) const { return make_pte(pa, kRamPte); }
+    uint64_t block(uint64_t pa) const { return make_pte(pa, ram_pte_flags()); }
     bool valid(uint64_t e) const { return (e & kPteV) != 0; }
     uint64_t* next(uint64_t e) const {
-        return (e & (kPteV | kPteR | kPteX)) == kPteV ? reinterpret_cast<uint64_t*>(phys_ptr((e >> 10) << 12)) : nullptr;
+        return (e & (kPteV | kPteR | kPteX)) == kPteV ? reinterpret_cast<uint64_t*>(phys_ptr(pte_phys(e))) : nullptr;
     }
 };
 
 // Maps all RAM above g_direct_base and the kernel image at 0xFFFFFFFF80000000 (Sv48 if supported, else Sv39).
 void map_all_ram() {
     const uint64_t kern_giga = g_hw.ram_base & ~(kGiga - 1u);
-    const uint64_t kern_pte = make_pte(kern_giga, kRamPte);
+    const uint64_t kern_pte = make_pte(kern_giga, ram_pte_flags());
     g_kern_l2_hi[510] = kern_pte; // 0xFFFFFFFF80000000..0xFFFFFFFFBFFFFFFF
     g_kern_l3[511] = make_pte(kern_phys(g_kern_l2_hi), kPteV);
     const uint64_t first = make_pte(kern_phys(g_direct_l2), kPteV);
@@ -296,7 +308,7 @@ void map_all_ram() {
 
 void init_mmu() {
     // Direct map L2[0]: 1 GiB MMIO [0x00000000, 0x40000000), supervisor-only (U=0, G=1).
-    g_direct_l2[0] = make_pte(0x00000000, kPteV | kPteR | kPteW | kPteG | kPteA | kPteD);
+    g_direct_l2[0] = make_pte(0x00000000, mmio_pte_flags());
     map_ram();
 
     g_kernel_satp = kSatpModeSv39 | (kern_phys(g_kern_l2) >> 12);
@@ -313,7 +325,7 @@ void init_mmu() {
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
 
-uint64_t* table_of(uint64_t e) { return reinterpret_cast<uint64_t*>(phys_ptr((e >> 10) << 12)); }
+uint64_t* table_of(uint64_t e) { return reinterpret_cast<uint64_t*>(phys_ptr(pte_phys(e))); }
 
 uint64_t asid_of(hal::AspaceId aspace) { return g_asid_bits ? aspace : 0u; }
 
@@ -370,7 +382,7 @@ uint64_t* next_table(uint64_t& e, bool allocate) {
         for (size_t i = 0; i < 512; ++i) p[i] = 0;
         e = make_pte(static_cast<uintptr_t>(pt_pa), kPteV);
     }
-    return reinterpret_cast<uint64_t*>(phys_ptr((e >> 10) << 12));
+    return reinterpret_cast<uint64_t*>(phys_ptr(pte_phys(e)));
 }
 
 uint64_t* walk_or_alloc_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocate) {
@@ -394,7 +406,7 @@ void aspace_destroy(hal::AspaceId aspace) {
         if ((r->l2[e] & kPteV) == 0 || (r->l2[e] & (kPteR | kPteW | kPteX)) != 0) continue;
         uint64_t* l1 = table_of(r->l2[e]);
         for (size_t d = 0; d < 512; ++d) {
-            if ((l1[d] & kPteV) != 0) free_table(static_cast<hal::PhysAddr>((l1[d] >> 10) << 12));
+            if ((l1[d] & kPteV) != 0) free_table(static_cast<hal::PhysAddr>(pte_phys(l1[d])));
         }
         free_table(ptr_phys(l1));
     }
@@ -414,12 +426,17 @@ bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* ou
     const uint64_t* pte_ptr = walk_or_alloc_pte(aspace, va, false);
     if (!pte_ptr || (*pte_ptr & (kPteV | kPteU)) != (kPteV | kPteU)) return false;
     const uint64_t pte = *pte_ptr;
-    if (out_pa) *out_pa = static_cast<hal::PhysAddr>((pte >> 10) << 12);
+    if (out_pa) *out_pa = static_cast<hal::PhysAddr>(pte_phys(pte));
     if (out_flags) {
         uint32_t f = 0;
         if (pte & kPteR) f |= hal::kMapRead;
         if (pte & kPteW) f |= hal::kMapWrite;
         if (pte & kPteX) f |= hal::kMapExec;
+        if (g_hw.thead_mae) {
+            const uint64_t attr = pte & kTheadMask;
+            if (attr == kTheadSo) f |= hal::kMapDevice;
+            else if (attr == kTheadNc) f |= hal::kMapDevice | hal::kMapWriteCombine;
+        }
         *out_flags = f;
     }
     return true;
@@ -451,6 +468,11 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     if (flags & hal::kMapRead)  pte_flags |= kPteR;
     if (flags & hal::kMapWrite) pte_flags |= kPteW;
     if (flags & hal::kMapExec)  pte_flags |= kPteX;
+    if (g_hw.thead_mae) {
+        pte_flags |= (flags & hal::kMapDevice)
+            ? ((flags & hal::kMapWriteCombine) ? kTheadNc : kTheadSo)
+            : kTheadCache;
+    }
 
     *pte_ptr = make_pte(static_cast<uintptr_t>(pa), pte_flags);
     tlb_page_changed(r, aspace, va);
@@ -507,7 +529,7 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     constexpr uint64_t kReq = (1ULL << 0) | (1ULL << 4); // V | U
     if ((pte & kReq) != kReq) return false;
     if (write && (pte & (1ULL << 2)) == 0) return false; // W
-    *out_pa = ((pte >> 10) << 12) | (va & 0xFFFULL);
+    *out_pa = pte_phys(pte) | (va & 0xFFFULL);
     return true;
 }
 
@@ -866,10 +888,13 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
         auto* claim = reinterpret_cast<volatile uint32_t*>(plic_context_regs() + 4);
         const uint32_t irq = *claim;
         if (irq != 0) {
+            // Complete before masking: T-Head C900 PLIC ignores completion of a disabled IRQ.
+            *claim = irq;
             // Mask level-triggered IRQ until user driver clears device & calls kIrqWait.
             *reinterpret_cast<volatile uint32_t*>(plic_enable_word(irq)) &= ~(1u << (irq % 32));
+        } else {
+            *claim = irq;
         }
-        *claim = irq; // before the callback, which may switch to another task
         if (irq != 0 && g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
         if (from_user && me.task) *frame = *me.task;
         return;
