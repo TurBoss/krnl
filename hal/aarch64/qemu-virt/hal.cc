@@ -23,6 +23,7 @@
 #endif
 #ifdef KRNL_RASPI4B
 #include "../raspi4b/platform.h"
+#include "../raspi4b/pcie.h"
 #endif
 
 extern "C" {
@@ -75,6 +76,7 @@ constexpr bool kPine = false;
 constexpr bool kRaspi4 = true;
 raspi4b::Mailbox g_raspi_mbox;
 raspi4b::MboxFb g_raspi_fb;
+raspi4b::PcieRc g_raspi_pcie;
 #else
 constexpr bool kRaspi4 = false;
 #endif
@@ -923,6 +925,9 @@ void update_step(Cpu& me) {
 }
 
 uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
+#ifdef KRNL_RASPI4B
+    if (g_raspi_pcie.link_up) return g_raspi_pcie.cfg_read32(bus, slot, func, offset);
+#endif
     if (bus >= g_ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return 0xFFFFFFFFu;
     const uintptr_t addr = g_ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
@@ -932,6 +937,12 @@ uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
 }
 
 void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val) {
+#ifdef KRNL_RASPI4B
+    if (g_raspi_pcie.link_up) {
+        g_raspi_pcie.cfg_write32(bus, slot, func, offset, val);
+        return;
+    }
+#endif
     if (bus >= g_ecam_buses || slot >= 32 || func >= 8 || offset >= 0x1000u) return;
     const uintptr_t addr = g_ecam_base | (static_cast<uintptr_t>(bus) << 20) |
                            (static_cast<uintptr_t>(slot) << 15) |
@@ -1236,6 +1247,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     if (g_raspi_fb.phys && g_raspi_fb.size) {
         g_mem.reserve(g_raspi_fb.phys, (g_raspi_fb.size + 4095u) & ~4095ULL);
     }
+    (void)g_raspi_pcie.init(kDirectBase, g_raspi_mbox, timer_now, timer_freq());
 #endif
 #ifdef KRNL_PINE_A64_PLUS
     fdt.for_each_reserved([](uint64_t base, uint64_t size) { g_mem.reserve(base, size); });
@@ -1420,6 +1432,9 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
 #endif
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,
+#ifdef KRNL_RASPI4B
+        .pci_mem_phys = g_raspi_pcie.link_up ? (raspi4b::kPcieCpuWindow - raspi4b::kPcieBusWindow) : 0,
+#endif
         .phys_map_base = kDirectBase,
         .cmdline = have_dtb ? hal::fdt::bootargs(phys_ptr(dtb_addr)) : "",
 #ifdef KRNL_PINE_A64_PLUS
