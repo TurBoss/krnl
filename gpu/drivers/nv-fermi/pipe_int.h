@@ -9,17 +9,13 @@
 
 #include "core/pipe.h"
 #include "core/vec.h"
+#include "drivers/nv-common/pipe_query.h"
 
 namespace fb::nvf {
 
 namespace P = gpu::pipe;
-
-struct QSlot {
-    uint64_t vram;
-    uint32_t seq;
-    bool fence = false; // seq is the fence sequence of a report without a sequence word
-};
-struct HwQuery;
+using nv::HwQuery;
+using nv::QSlot;
 // Query types the 3D counters report, per draw
 inline constexpr abi::PipeQueryType kCounterType[] = {
     abi::PipeQueryType::kPrimsGenerated, abi::PipeQueryType::kIaVertices, abi::PipeQueryType::kIaPrims,
@@ -41,11 +37,7 @@ struct PipeCtx {
         uint64_t va = 0;
         uint32_t size = 0;
     };
-    struct TexCache {
-        uint32_t words[16]{};
-        uint32_t idx = 0;
-        bool valid = false;
-    };
+    using TexCache = nv::TexCache;
     Mem aux, ucb, cp_aux, seam_cb; // seam_cb: kSeamCbBytes per stage, compute last
     Ring staging;
     uint32_t aux_shadow[P::kGfxStages][kAuxBytes / 4]{};

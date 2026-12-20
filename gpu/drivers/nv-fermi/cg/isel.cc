@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "drivers/nv-common/cg_isel.h"
 #include "drivers/nv-fermi/cg/lir.h"
 
 namespace fb::nvf::cg {
@@ -22,36 +23,22 @@ using gpu::shader::swz_comp;
 using gpu::shader::TempArray;
 using gpu::shader::TexTarget;
 
-enum VKind : uint8_t { kVReg, kZero, kImm, kCb };
+using nv_cg::cbv;
+using nv_cg::f2u;
+using nv_cg::imm;
+using nv_cg::kCb;
+using nv_cg::kImm;
+using nv_cg::kVReg;
+using nv_cg::kZ;
+using nv_cg::kZero;
+using nv_cg::logical_read;
+using nv_cg::phys_read;
+using nv_cg::popcount4;
+using nv_cg::swap_comm;
+using nv_cg::Val;
+using nv_cg::vr;
 
-// Instruction operand: virtual register (tuple component), zero, 32-bit immediate or c[bank][offset]
-struct Val {
-    uint8_t k = kZero;
-    uint8_t sub = 0;
-    uint8_t bank = 0;
-    bool neg = false, abs = false; // pending float modifiers
-    uint32_t v = 0;
-};
-
-Val vr(uint32_t v, uint8_t sub = 0) {
-    Val x;
-    x.k = kVReg, x.v = v, x.sub = sub;
-    return x;
-}
-Val imm(uint32_t bits) {
-    Val x;
-    x.k = bits ? kImm : kZero, x.v = bits;
-    return x;
-}
-Val cbv(uint8_t bank, uint32_t off) {
-    Val x;
-    x.k = kCb, x.bank = bank, x.v = off;
-    return x;
-}
-constexpr Val kZ{};
 constexpr Reg kPh{0}; // placeholder for a register slot
-
-constexpr uint32_t f2u(float f) { return __builtin_bit_cast(uint32_t, f); }
 constexpr Mod kF = Mod::kFtz; // Mesa sets ftz on F32 arithmetic, compares and conversions of graphics shaders
 
 struct TexInfo {
@@ -61,72 +48,14 @@ struct TexInfo {
 };
 
 TexInfo tex_info(TexTarget t) {
-    switch (t) {
-    case TexTarget::k1D: case TexTarget::kBuffer: return {1, false, false, false, TexHwDim::k1d};
-    case TexTarget::k2D:
-    case TexTarget::kRect: return {2, false, false, false, TexHwDim::k2d};
-    case TexTarget::k3D: return {3, false, false, false, TexHwDim::k3d};
-    case TexTarget::kCube: return {3, false, true, false, TexHwDim::kCube};
-    case TexTarget::k1DArray: return {1, true, false, false, TexHwDim::k1dArray};
-    case TexTarget::k2DMS: return {2, false, false, false, TexHwDim::k2d};
-    case TexTarget::k2DArray: case TexTarget::k2DMSArray: return {2, true, false, false, TexHwDim::k2dArray};
-    case TexTarget::kCubeArray: return {3, true, true, false, TexHwDim::kCubeArray};
-    case TexTarget::kShadow1D: return {1, false, false, true, TexHwDim::k1d};
-    case TexTarget::kShadow2D: return {2, false, false, true, TexHwDim::k2d};
-    case TexTarget::kShadowCube: return {3, false, true, true, TexHwDim::kCube};
-    case TexTarget::kShadow2DArray: return {2, true, false, true, TexHwDim::k2dArray};
-    case TexTarget::kShadow1DArray: return {1, true, false, true, TexHwDim::k1dArray};
-    case TexTarget::kShadowRect: return {2, false, false, true, TexHwDim::k2d};
-    case TexTarget::kShadowCubeArray: return {3, true, true, true, TexHwDim::kCubeArray};
-    }
-    return {2, false, false, false, TexHwDim::k2d};
+    const nv_cg::TexInfoBase b = nv_cg::tex_info_common(t);
+    TexHwDim dim = TexHwDim::k2d;
+    if (b.cube) dim = b.array ? TexHwDim::kCubeArray : TexHwDim::kCube;
+    else if (b.nc == 1) dim = b.array ? TexHwDim::k1dArray : TexHwDim::k1d;
+    else if (b.nc == 3) dim = TexHwDim::k3d;
+    else dim = b.array ? TexHwDim::k2dArray : TexHwDim::k2d;
+    return {b.nc, b.array, b.cube, b.shadow, dim};
 }
-
-// Components of source s read by an instruction, before swizzling
-uint8_t logical_read(const Inst& in, int s) {
-    const uint8_t n = op_info(in.op).srcs;
-    if (s >= n || in.src[s].file == File::kNone) return 0;
-    switch (in.op) {
-    case Op::kIf:
-    case Op::kKill: return 1;
-    case Op::kDp2: return 0x3;
-    case Op::kDp3: return 0x7;
-    case Op::kDp4: return 0xf;
-    case Op::kLdG: case Op::kLdS: case Op::kAtomG: case Op::kAtomS: return 1;
-    case Op::kStG: case Op::kStS: return s == 0 ? 1 : in.dst.mask;
-    case Op::kLdImg: case Op::kStImg: case Op::kAtomImg: {
-        if (s == 0) {
-            const TexInfo t = tex_info(in.target);
-            return static_cast<uint8_t>((1u << (t.nc + t.array)) - 1);
-        }
-        return in.op == Op::kStImg ? 0xf : 1;
-    }
-    default: break;
-    }
-    if (op_info(in.op).cls != OpClass::kTex) return in.dst.mask;
-    const TexInfo t = tex_info(in.target);
-    const unsigned crd = t.nc + t.array;
-    switch (in.op) {
-    case Op::kTxs: return 1;
-    case Op::kTxf: return s == 0 ? static_cast<uint8_t>((1u << crd) - 1) : 1;
-    case Op::kTxd: return static_cast<uint8_t>((1u << (s == 0 ? crd + t.shadow : t.nc)) - 1);
-    case Op::kTxb:
-    case Op::kTxl:
-        if (s == 1) return 1;
-        [[fallthrough]];
-    default: return static_cast<uint8_t>(((1u << (crd + t.shadow)) - 1) | (in.op == Op::kTxp ? 8 : 0));
-    }
-}
-
-uint8_t phys_read(const Inst& in, int s) {
-    const uint8_t l = logical_read(in, s);
-    uint8_t m = 0;
-    for (uint8_t c = 0; c < 4; ++c)
-        if (l & (1u << c)) m |= static_cast<uint8_t>(1u << swz_comp(in.src[s].swizzle, c));
-    return m;
-}
-
-uint8_t popcount4(uint8_t m) { return static_cast<uint8_t>((m & 1) + ((m >> 1) & 1) + ((m >> 2) & 1) + ((m >> 3) & 1)); }
 
 Cmp swap_cmp(Cmp c) {
     switch (c) {
@@ -162,9 +91,7 @@ private:
     uint8_t hw_unit(uint8_t u) const { return o_.unit_map && u < 32 ? o_.unit_map[u] : u; }
 
     Vec<uint32_t> tv_;       // IR temp component -> vreg
-    Vec<int32_t> tarr_;      // IR temp -> local array index or -1
-    Vec<uint32_t> abase_;    // local array byte base (per Module::arrays entry, ~0 if in registers)
-    Vec<uint8_t> acomp_, ashift_; // per array: components used, log2 of the element stride in l[]
+    nv_cg::LocalArrays loc_; // IR temp arrays promoted to local memory l[]
     Vec<uint32_t> inv_, outv_;
     Vec<uint8_t> in_read_, out_wr_;
     Vec<uint8_t> ssy_, pcnt_; // per instruction: IF uses SSY, LOOP needs PCNT
@@ -230,24 +157,19 @@ private:
     }
     // Value without float modifiers; folds immediates
     Val fmods(Val x) {
-        if (!x.neg && !x.abs) return x;
-        if (x.k == kZero || x.k == kImm) {
-            uint32_t b = x.v;
-            if (x.abs) b &= 0x7fffffffu;
-            if (x.neg) b ^= 0x80000000u;
-            return imm(b);
-        }
-        const bool n = x.neg, a = x.abs;
-        x.neg = x.abs = false;
-        if (x.k == kCb) {
-            const uint32_t t = L_.vreg();
-            mov_to(vr(t), x);
-            x = vr(t);
-        }
-        const uint32_t t = L_.vreg();
-        const LogicOp op = a && n ? LogicOp::kOr : a ? LogicOp::kAnd : LogicOp::kXor;
-        emit(lop(kPh, op, kPh, IImm{a && !n ? 0x7fffffffu : 0x80000000u}), vr(t), x);
-        return vr(t);
+        return nv_cg::apply_fmods(
+            x,
+            [&](const Val& cb) {
+                const uint32_t t = L_.vreg();
+                mov_to(vr(t), cb);
+                return vr(t);
+            },
+            [&](const Val& v, bool a, bool n, uint32_t mask) {
+                const uint32_t t = L_.vreg();
+                const LogicOp op = a && n ? LogicOp::kOr : a ? LogicOp::kAnd : LogicOp::kXor;
+                emit(lop(kPh, op, kPh, IImm{mask}), vr(t), v);
+                return vr(t);
+            });
     }
     // Register or RZ operand; float modifiers applied when flt
     Val reg(Val x, bool flt) {
@@ -262,7 +184,7 @@ private:
     static Mod mods_a(const Val& x) { return (x.neg ? Mod::kNegA : Mod::kNone) | (x.abs ? Mod::kAbsA : Mod::kNone); }
     static Mod mods_b(const Val& x) { return (x.neg ? Mod::kNegB : Mod::kNone) | (x.abs ? Mod::kAbsB : Mod::kNone); }
 
-    bool in_local(uint32_t t) const { return tarr_[t] >= 0; }
+    bool in_local(uint32_t t) const { return loc_.in_local(t); }
     Val read_temp(uint32_t t, uint8_t c) {
         if (in_local(t)) {
             const uint32_t d = L_.vreg();
@@ -273,7 +195,7 @@ private:
     }
     // Byte address register and bound predicate for a relatively indexed local array access
     Val rel_addr(uint32_t index, uint32_t rel, uint8_t rel_comp, Pred& p) {
-        const TempArray& a = m_.arrays[static_cast<uint32_t>(tarr_[index])];
+        const TempArray& a = m_.arrays[static_cast<uint32_t>(loc_.tarr[index])];
         const Val rv = read_temp(rel, rel_comp);
         Val idx = rv;
         if (index != a.first) {
@@ -283,14 +205,10 @@ private:
         p = pnew();
         emit(isetp(p, Cmp::kLt, kPh, IImm{a.len}, false), kZ, idx);
         const Val ad = vr(L_.vreg());
-        emit(shl(kPh, kPh, IImm{ashift_[static_cast<uint32_t>(tarr_[index])]}), ad, idx);
+        emit(shl(kPh, kPh, IImm{loc_.ashift[static_cast<uint32_t>(loc_.tarr[index])]}), ad, idx);
         return ad;
     }
-    uint32_t local_off(uint32_t index, uint8_t c, bool rel) const {
-        const int32_t ai = tarr_[index];
-        const TempArray& a = m_.arrays[static_cast<uint32_t>(ai)];
-        return abase_[static_cast<uint32_t>(ai)] + (rel ? 0 : (index - a.first) << ashift_[static_cast<uint32_t>(ai)]) + c * 4u;
-    }
+    uint32_t local_off(uint32_t index, uint8_t c, bool rel) const { return loc_.local_off(m_, index, c, rel); }
 
     Val src(const Inst& in, int s, uint8_t lc) {
         const auto& x = in.src[s];
@@ -341,22 +259,7 @@ private:
     }
 
     // --- destinations ---
-    bool aliases(const Inst& in) const {
-        const auto& d = in.dst;
-        if (d.file != File::kTemp && d.file != File::kOutput) return false;
-        for (const auto& s : in.src) {
-            if (d.file == File::kTemp && s.rel != kNoRel &&
-                (s.rel == d.index || (in_local(s.rel) && in_local(d.index) && tarr_[s.rel] == tarr_[d.index])))
-                return true;
-            if (s.file != d.file) continue;
-            if (d.file == File::kOutput) {
-                if (s.index == d.index) return true;
-            } else if (s.index == d.index || (in_local(s.index) && in_local(d.index) && tarr_[s.index] == tarr_[d.index])) {
-                return true;
-            }
-        }
-        return false;
-    }
+    bool aliases(const Inst& in) const { return loc_.aliases(in); }
     uint32_t res_vreg(const Inst& in, uint8_t c, bool alias) {
         const auto& d = in.dst;
         if (!alias && d.rel == kNoRel) {
@@ -530,46 +433,15 @@ private:
 };
 
 bool Isel::prepass() {
-    if (!tv_.resize(m_.temps * 4ull) || !tarr_.resize(m_.temps) || !abase_.resize(m_.arrays.size()) || !acomp_.resize(m_.arrays.size()) || !ashift_.resize(m_.arrays.size()) ||
-        !inv_.resize(m_.inputs.size() * 4) || !outv_.resize(m_.outputs.size() * 4) ||
+    if (!tv_.resize(m_.temps * 4ull) || !inv_.resize(m_.inputs.size() * 4) || !outv_.resize(m_.outputs.size() * 4) ||
         !in_read_.resize(m_.inputs.size()) || !out_wr_.resize(m_.outputs.size()) || !ssy_.resize(m_.code.size()) ||
         !pcnt_.resize(m_.code.size()) || !fp_rank_.resize(m_.outputs.size()))
         return fail("out of memory");
     for (uint32_t& v : tv_) v = kNoV;
-    for (int32_t& a : tarr_) a = -1;
     for (uint32_t& v : inv_) v = kNoV;
     for (uint32_t& v : outv_) v = L_.vreg();
-    for (uint32_t& b : abase_) b = kNoV;
-    for (uint8_t& c : acomp_) c = 0;
 
-    // Arrays accessed with a relative index live in l[]
-    // Elements take the components the program uses: 4, 8 or 16 bytes, as Mesa packs arrays
-    auto touch = [&](uint32_t index, uint8_t comps) {
-        for (uint32_t a = 0; a < m_.arrays.size(); ++a)
-            if (index >= m_.arrays[a].first && index - m_.arrays[a].first < m_.arrays[a].len) acomp_[a] |= comps;
-    };
-    for (const Inst& in : m_.code) {
-        if (in.dst.file == File::kTemp) touch(in.dst.index, in.dst.mask);
-        for (int s = 0; s < 3; ++s)
-            if (in.src[s].file == File::kTemp) touch(in.src[s].index, phys_read(in, s));
-    }
-    auto mark = [&](uint32_t index) {
-        for (uint32_t a = 0; a < m_.arrays.size(); ++a)
-            if (index >= m_.arrays[a].first && index - m_.arrays[a].first < m_.arrays[a].len && abase_[a] == kNoV) {
-                ashift_[a] = static_cast<uint8_t>(acomp_[a] < 2 ? 2 : acomp_[a] < 4 ? 3 : 4);
-                abase_[a] = L_.local_bytes;
-                L_.local_bytes += m_.arrays[a].len << ashift_[a];
-            }
-    };
-    for (const Inst& in : m_.code) {
-        if (in.dst.file == File::kTemp && in.dst.rel != kNoRel) mark(in.dst.index);
-        for (const auto& s : in.src)
-            if (s.file == File::kTemp && s.rel != kNoRel) mark(s.index);
-    }
-    for (uint32_t a = 0; a < m_.arrays.size(); ++a)
-        if (abase_[a] != kNoV)
-            for (uint32_t t = m_.arrays[a].first; t < m_.arrays[a].first + m_.arrays[a].len; ++t)
-                tarr_[t] = static_cast<int32_t>(a);
+    if (const char* e = loc_.analyze(m_, L_.local_bytes)) return fail(e);
 
     // Usage masks and constant ranges
     for (const Inst& in : m_.code) {
@@ -598,45 +470,7 @@ bool Isel::prepass() {
     if (__builtin_popcount(p_.img_units) > static_cast<int>(kSm20MaxImages)) return fail("more than kSm20MaxImages images");
     if (gs_ && !gs_prepass()) return false;
 
-    // Control flow: SSY only where both arms reach the merge point (nv50_ir_from_nir visit(nir_if)), depth <= 6
-    struct Open {
-        size_t at, els;
-        uint32_t depth;
-    };
-    Vec<Open> st;
-    auto terminated = [&](size_t from, size_t to) { // (from, to) exclusive
-        for (size_t i = to; i-- > from + 1;) {
-            if (m_.code[i].op == Op::kNop) continue;
-            const Op o = m_.code[i].op;
-            return o == Op::kBreak || o == Op::kCont || o == Op::kRet;
-        }
-        return false;
-    };
-    uint32_t if_depth = 0;
-    for (size_t i = 0; i < m_.code.size(); ++i) {
-        switch (m_.code[i].op) {
-        case Op::kIf: st.push({i, 0, ++if_depth}); break;
-        case Op::kLoop: st.push({i, 0, 0}); break;
-        case Op::kElse: st.back().els = i; break;
-        case Op::kEndIf: {
-            const Open o = st.back();
-            st.pop(), --if_depth;
-            const size_t then_end = o.els ? o.els : i;
-            ssy_[o.at] = !terminated(o.at, then_end) && !(o.els && terminated(o.els, i)) && o.depth <= 6;
-            break;
-        }
-        case Op::kEndLoop: st.pop(); break;
-        case Op::kCont:
-            for (size_t k = st.size(); k-- > 0;)
-                if (m_.code[st[k].at].op == Op::kLoop) {
-                    pcnt_[st[k].at] = 1;
-                    break;
-                }
-            break;
-        default: break;
-        }
-    }
-    if (st.failed()) return fail("out of memory");
+    if (const char* e = nv_cg::analyze_cf_reconverge(m_, ssy_, &pcnt_)) return fail(e);
 
     // FP outputs: colours packed by render target order, depth after the last colour (nvc0_fp_assign_output_slots)
     if (fp_) {

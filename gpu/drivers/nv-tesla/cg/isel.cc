@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "drivers/nv-common/cg_isel.h"
 #include "drivers/nv-tesla/cg/lir.h"
 
 namespace fb::nvt::cg {
@@ -29,110 +30,25 @@ using nv::kImgSnorm;
 using nv::kImgUint;
 using nv::kImgUnorm;
 
-enum VKind : uint8_t { kVReg, kZero, kImm, kCb };
+using nv_cg::cbv;
+using nv_cg::f2u;
+using nv_cg::imm;
+using nv_cg::kCb;
+using nv_cg::kImm;
+using nv_cg::kVReg;
+using nv_cg::kZ;
+using nv_cg::kZero;
+using nv_cg::logical_read;
+using nv_cg::phys_read;
+using nv_cg::popcount4;
+using nv_cg::swap_comm;
+using nv_cg::Val;
+using nv_cg::vr;
+using TexInfo = nv_cg::TexInfoBase;
 
-// Operand: virtual register (tuple component), zero, 32-bit immediate or c[bank][byte offset]
-struct Val {
-    uint8_t k = kZero;
-    uint8_t sub = 0;
-    uint8_t bank = 0;
-    bool neg = false, abs = false; // pending float modifiers
-    uint32_t v = 0;
-};
-
-Val vr(uint32_t v, uint8_t sub = 0) {
-    Val x;
-    x.k = kVReg, x.v = v, x.sub = sub;
-    return x;
-}
-Val imm(uint32_t bits) {
-    Val x;
-    x.k = bits ? kImm : kZero, x.v = bits;
-    return x;
-}
-Val cbv(uint8_t bank, uint32_t off) {
-    Val x;
-    x.k = kCb, x.bank = bank, x.v = off;
-    return x;
-}
-constexpr Val kZ{};
-
-constexpr uint32_t f2u(float f) { return __builtin_bit_cast(uint32_t, f); }
 constexpr uint32_t kMaxCbWord = 0x1fc; // c[] byte offsets usable directly as an ALU operand (7-bit word field)
 
-struct TexInfo {
-    uint8_t nc;
-    bool array, cube, shadow;
-};
-
-TexInfo tex_info(TexTarget t) {
-    switch (t) {
-    case TexTarget::k1D: case TexTarget::kBuffer: return {1, false, false, false};
-    case TexTarget::k2D: case TexTarget::k2DMS:
-    case TexTarget::kRect: return {2, false, false, false};
-    case TexTarget::k3D: return {3, false, false, false};
-    case TexTarget::kCube: return {3, false, true, false};
-    case TexTarget::k1DArray: return {1, true, false, false};
-    case TexTarget::k2DArray: case TexTarget::k2DMSArray: return {2, true, false, false};
-    case TexTarget::kCubeArray: return {3, true, true, false};
-    case TexTarget::kShadow1D: return {1, false, false, true};
-    case TexTarget::kShadow2D: return {2, false, false, true};
-    case TexTarget::kShadowCube: return {3, false, true, true};
-    case TexTarget::kShadow2DArray: return {2, true, false, true};
-    case TexTarget::kShadow1DArray: return {1, true, false, true};
-    case TexTarget::kShadowRect: return {2, false, false, true};
-    case TexTarget::kShadowCubeArray: return {3, true, true, true};
-    }
-    return {2, false, false, false};
-}
-
-// Components of source s read by an instruction, before swizzling
-uint8_t logical_read(const Inst& in, int s) {
-    const uint8_t n = op_info(in.op).srcs;
-    if (s >= n || in.src[s].file == File::kNone) return 0;
-    switch (in.op) {
-    case Op::kIf:
-    case Op::kKill: return 1;
-    case Op::kDp2: return 0x3;
-    case Op::kDp3: return 0x7;
-    case Op::kDp4: return 0xf;
-    default: break;
-    }
-    if (op_info(in.op).cls == OpClass::kMem) { // as mem() / image(): address or coordinates, store data, atomic operands
-        const bool img = in.op == Op::kLdImg || in.op == Op::kStImg || in.op == Op::kAtomImg;
-        const bool st = in.op == Op::kStImg || in.op == Op::kStG || in.op == Op::kStS;
-        if (s == 0 && img)
-            switch (in.target) {
-            case TexTarget::k1D: case TexTarget::kBuffer: return 1;
-            case TexTarget::k1DArray: case TexTarget::k2D: case TexTarget::kRect: return 3;
-            default: return 7;
-            }
-        return s == 1 && st ? (in.op == Op::kStImg ? 0xf : in.dst.mask) : 1;
-    }
-    if (op_info(in.op).cls != OpClass::kTex) return in.dst.mask;
-    const TexInfo t = tex_info(in.target);
-    const unsigned crd = t.nc + t.array;
-    switch (in.op) {
-    case Op::kTxs: return 1;
-    case Op::kTxf: return s == 0 ? static_cast<uint8_t>((1u << crd) - 1) : 1;
-    case Op::kTxd: return static_cast<uint8_t>((1u << (s == 0 ? crd + t.shadow : t.nc)) - 1);
-    case Op::kTxb:
-    case Op::kTxl:
-        if (s == 1) return 1;
-        [[fallthrough]];
-    default: return static_cast<uint8_t>(((1u << (crd + t.shadow)) - 1) | (in.op == Op::kTxp ? 8 : 0));
-    }
-}
-
-uint8_t phys_read(const Inst& in, int s) {
-    const uint8_t l = logical_read(in, s);
-    uint8_t m = 0;
-    for (uint8_t c = 0; c < 4; ++c)
-        if (l & (1u << c)) m |= static_cast<uint8_t>(1u << swz_comp(in.src[s].swizzle, c));
-    return m;
-}
-
-uint8_t popcount4(uint8_t m) { return static_cast<uint8_t>((m & 1) + ((m >> 1) & 1) + ((m >> 2) & 1) + ((m >> 3) & 1)); }
+TexInfo tex_info(TexTarget t) { return nv_cg::tex_info_common(t); }
 
 Cc swap_cc(Cc c) {
     switch (c) {
@@ -177,9 +93,7 @@ private:
     Vec<MadFuse> mad_;       // per IR instruction lane: add fused with a multiply into one MAD
     Vec<uint8_t> mad_skip_;  // per IR instruction: multiply lanes computed by the MAD of a later add
     size_t cur_ = 0;         // IR instruction being selected
-    Vec<int32_t> tarr_;      // IR temp -> local array index or -1
-    Vec<uint32_t> abase_;    // local array byte base (per Module::arrays entry, ~0 if in registers)
-    Vec<uint8_t> acomp_, ashift_; // per array: components used, log2 of the element stride in l[]
+    nv_cg::LocalArrays loc_; // IR temp arrays promoted to local memory l[]
     Vec<uint32_t> inv_, outv_;
     // VP attributes and FP varyings load where used, once per block (Mesa nv50 interpolates at the use as well)
     struct InLoad {
@@ -415,20 +329,15 @@ private:
     }
     // Value without float modifiers; folds immediates, sign bit logic on registers (bit exact)
     Val fmods(Val x) {
-        if (!x.neg && !x.abs) return x;
-        if (x.k == kZero || x.k == kImm) {
-            uint32_t b = x.v;
-            if (x.abs) b &= 0x7fffffffu;
-            if (x.neg) b ^= 0x80000000u;
-            return imm(b);
-        }
-        const bool n = x.neg, a = x.abs;
-        x.neg = x.abs = false;
-        if (x.k == kCb) x = reg(x, false);
-        const uint32_t t = vnew();
-        const Logic op = a && n ? kOr : a ? kAnd : kXor;
-        emit(logic_imm(0, op, 0, a && !n ? 0x7fffffffu : 0x80000000u), vr(t), x);
-        return vr(t);
+        return nv_cg::apply_fmods(
+            x,
+            [&](const Val& cb) { return reg(cb, false); },
+            [&](const Val& v, bool a, bool n, uint32_t mask) {
+                const uint32_t t = vnew();
+                const Logic op = a && n ? kOr : a ? kAnd : kXor;
+                emit(logic_imm(0, op, 0, mask), vr(t), v);
+                return vr(t);
+            });
     }
     // Memory store / atomic data: $r63 there is not zero (G86 stored junk), so zero takes a register
     Val data_reg(Val x) {
@@ -443,7 +352,7 @@ private:
         return reg(x, false);
     }
 
-    bool in_local(uint32_t t) const { return tarr_[t] >= 0; }
+    bool in_local(uint32_t t) const { return loc_.in_local(t); }
     // Loads an address register (rel_a_) with (rel + index - first) << shift and sets $c to the bounds check against
     // len. Accesses reuse a register holding the same index while nothing in between writes it, the index or a
     // label or branch; the check is repeated when its $c changed. True: the index is known in bounds, no check
@@ -550,14 +459,10 @@ private:
         }
         return true;
     }
-    uint32_t local_off(uint32_t index, uint8_t c, bool rel) const {
-        const int32_t ai = tarr_[index];
-        const TempArray& a = m_.arrays[static_cast<uint32_t>(ai)];
-        return abase_[static_cast<uint32_t>(ai)] + (rel ? 0 : (index - a.first) << ashift_[static_cast<uint32_t>(ai)]) + c * 4u;
-    }
+    uint32_t local_off(uint32_t index, uint8_t c, bool rel) const { return loc_.local_off(m_, index, c, rel); }
     bool rel_local(uint32_t index, uint32_t rel, uint8_t rel_comp, uint8_t& c) {
-        const TempArray& a = m_.arrays[static_cast<uint32_t>(tarr_[index])];
-        return rel_index(read_temp(rel, rel_comp), index - a.first, a.len, ashift_[static_cast<uint32_t>(tarr_[index])], c);
+        const TempArray& a = m_.arrays[static_cast<uint32_t>(loc_.tarr[index])];
+        return rel_index(read_temp(rel, rel_comp), index - a.first, a.len, loc_.ashift[static_cast<uint32_t>(loc_.tarr[index])], c);
     }
     uint32_t cbuf_vec4s(uint16_t binding) const {
         for (const auto& cb : m_.cbufs)
@@ -621,22 +526,7 @@ private:
     }
 
     // --- destinations ---
-    bool aliases(const Inst& in) const {
-        const auto& d = in.dst;
-        if (d.file != File::kTemp && d.file != File::kOutput) return false;
-        for (const auto& s : in.src) {
-            if (d.file == File::kTemp && s.rel != kNoRel &&
-                (s.rel == d.index || (in_local(s.rel) && in_local(d.index) && tarr_[s.rel] == tarr_[d.index])))
-                return true;
-            if (s.file != d.file) continue;
-            if (d.file == File::kOutput) {
-                if (s.index == d.index) return true;
-            } else if (s.index == d.index || (in_local(s.index) && in_local(d.index) && tarr_[s.index] == tarr_[d.index])) {
-                return true;
-            }
-        }
-        return false;
-    }
+    bool aliases(const Inst& in) const { return loc_.aliases(in); }
     uint32_t res_vreg(const Inst& in, uint8_t c, bool alias) {
         const auto& d = in.dst;
         if (!alias && d.rel == kNoRel) {
@@ -895,8 +785,7 @@ private:
 };
 
 bool Isel::prepass() {
-    if (!tv_.resize(m_.temps * 4ull) || !tcanon_.resize(m_.temps * 4ull) || !tarr_.resize(m_.temps) ||
-        !abase_.resize(m_.arrays.size()) || !acomp_.resize(m_.arrays.size()) || !ashift_.resize(m_.arrays.size()) ||
+    if (!tv_.resize(m_.temps * 4ull) || !tcanon_.resize(m_.temps * 4ull) ||
         !inv_.resize(m_.inputs.size() * 4) || !inld_.resize(m_.inputs.size() * 4) || !in_nested_.resize(m_.inputs.size()) || !outv_.resize(m_.outputs.size() * 4) ||
         !in_read_.resize(m_.inputs.size()) || !out_wr_.resize(m_.outputs.size()) || !out_init_.resize(m_.outputs.size()) ||
         !join_.resize(m_.code.size()) || !out_slot_.resize(m_.outputs.size()) || !out_mask_.resize(m_.outputs.size()) ||
@@ -915,41 +804,10 @@ bool Isel::prepass() {
             if (in.op == Op::kIf || in.op == Op::kLoop) ++depth;
         }
     }
-    for (int32_t& a : tarr_) a = -1;
     for (uint32_t& v : inv_) v = kNoV;
     for (uint32_t& v : outv_) v = vnew();
-    for (uint32_t& b : abase_) b = kNoV;
-    for (uint8_t& c : acomp_) c = 0;
 
-    // Arrays accessed with a relative index live in l[]
-    // Elements take the components the program uses: 4, 8 or 16 bytes, as Mesa packs arrays
-    auto touch = [&](uint32_t index, uint8_t comps) {
-        for (uint32_t a = 0; a < m_.arrays.size(); ++a)
-            if (index >= m_.arrays[a].first && index - m_.arrays[a].first < m_.arrays[a].len) acomp_[a] |= comps;
-    };
-    for (const Inst& in : m_.code) {
-        if (in.dst.file == File::kTemp) touch(in.dst.index, in.dst.mask);
-        for (int s = 0; s < 3; ++s)
-            if (in.src[s].file == File::kTemp) touch(in.src[s].index, phys_read(in, s));
-    }
-    auto mark = [&](uint32_t index) {
-        for (uint32_t a = 0; a < m_.arrays.size(); ++a)
-            if (index >= m_.arrays[a].first && index - m_.arrays[a].first < m_.arrays[a].len && abase_[a] == kNoV) {
-                ashift_[a] = static_cast<uint8_t>(acomp_[a] < 2 ? 2 : acomp_[a] < 4 ? 3 : 4);
-                abase_[a] = L_.local_bytes;
-                L_.local_bytes += m_.arrays[a].len << ashift_[a];
-            }
-    };
-    for (const Inst& in : m_.code) {
-        if (in.dst.file == File::kTemp && in.dst.rel != kNoRel) mark(in.dst.index);
-        for (const auto& s : in.src)
-            if (s.file == File::kTemp && s.rel != kNoRel) mark(s.index);
-    }
-    if (L_.local_bytes > 0x10000) return fail("temp arrays exceed the 64 KiB l[] window");
-    for (uint32_t a = 0; a < m_.arrays.size(); ++a)
-        if (abase_[a] != kNoV)
-            for (uint32_t t = m_.arrays[a].first; t < m_.arrays[a].first + m_.arrays[a].len; ++t)
-                tarr_[t] = static_cast<int32_t>(a);
+    if (const char* e = loc_.analyze(m_, L_.local_bytes, 0x10000)) return fail(e);
 
     // Usage masks, operand ranges and refused features
     for (const Inst& in : m_.code) {
@@ -1035,39 +893,7 @@ bool Isel::prepass() {
         if (in.dst.file == File::kOutput && in.dst.rel != kNoRel) out_direct_[in.dst.index] = 0;
     }
 
-    // Control flow: joinat / join only where both arms reach the merge point (nv50_ir_from_nir visit(nir_if)),
-    // if depth <= 6
-    struct Open {
-        size_t at, els;
-        uint32_t depth;
-    };
-    Vec<Open> st;
-    auto terminated = [&](size_t from, size_t to) { // (from, to) exclusive
-        for (size_t i = to; i-- > from + 1;) {
-            if (m_.code[i].op == Op::kNop) continue;
-            const Op o = m_.code[i].op;
-            return o == Op::kBreak || o == Op::kCont || o == Op::kRet;
-        }
-        return false;
-    };
-    uint32_t if_depth = 0;
-    for (size_t i = 0; i < m_.code.size(); ++i) {
-        switch (m_.code[i].op) {
-        case Op::kIf: st.push({i, 0, ++if_depth}); break;
-        case Op::kLoop: st.push({i, 0, 0}); break;
-        case Op::kElse: st.back().els = i; break;
-        case Op::kEndIf: {
-            const Open o = st.back();
-            st.pop(), --if_depth;
-            const size_t then_end = o.els ? o.els : i;
-            join_[o.at] = !terminated(o.at, then_end) && !(o.els && terminated(o.els, i)) && o.depth <= 6;
-            break;
-        }
-        case Op::kEndLoop: st.pop(); break;
-        default: break;
-        }
-    }
-    if (st.failed()) return fail("out of memory");
+    if (const char* e = nv_cg::analyze_cf_reconverge(m_, join_)) return fail(e);
 
     // Last reads of the temps; a read inside a loop counts up to the end of the outermost loop (back edges)
     if (!tlast_.resize(m_.temps)) return fail("out of memory");

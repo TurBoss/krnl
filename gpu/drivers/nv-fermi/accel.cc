@@ -6,6 +6,7 @@
 #include "sm20.h"
 #include "cg/sm20_cg.h"
 #include "core/mem.h"
+#include "drivers/nv-common/accel3d_common.h"
 
 #include "usr/usr.h"
 
@@ -281,39 +282,19 @@ bool hw_clear_z24s8(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t w, ui
 // ---- 3D state hooks ----
 
 void hw_set_3d_state(FbDev* self, uint32_t flags, uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) {
-    Accel& a = *dev(self).accel;
-    a.flags = flags;
-    a.sc_x = sx;
-    a.sc_y = sy;
-    a.sc_w = sw;
-    a.sc_h = sh;
+    nv::set_3d_state(*dev(self).accel, flags, sx, sy, sw, sh);
 }
 
-void hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref) {
-    Accel& a = *dev(self).accel;
-    a.alpha_func = func;
-    a.alpha_ref = ref;
-}
+void hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref) { nv::set_alpha_func(*dev(self).accel, func, ref); }
 
-void hw_set_fog(FbDev* self, bool enabled, uint32_t rgb) {
-    Accel& a = *dev(self).accel;
-    a.fog = enabled;
-    a.fog_rgb = rgb;
-}
+void hw_set_fog(FbDev* self, bool enabled, uint32_t rgb) { nv::set_fog(*dev(self).accel, enabled, rgb); }
 
 void hw_set_stencil(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t wmask, uint32_t sfail,
                     uint32_t zfail, uint32_t zpass) {
-    Accel& a = *dev(self).accel;
-    a.st_func = func;
-    a.st_ref = ref;
-    a.st_mask = mask;
-    a.st_wmask = wmask;
-    a.st_sfail = sfail;
-    a.st_zfail = zfail;
-    a.st_zpass = zpass;
+    nv::set_stencil(*dev(self).accel, func, ref, mask, wmask, sfail, zfail, zpass);
 }
 
-void hw_set_z_format(FbDev* self, bool z24s8) { dev(self).accel->z24s8 = z24s8; }
+void hw_set_z_format(FbDev* self, bool z24s8) { nv::set_z_format(*dev(self).accel, z24s8); }
 
 // Pitch TICs carry a single level, so mip chains are sampled from level 0 only.
 void hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt, uint8_t, const uint32_t*) {
@@ -370,12 +351,8 @@ void emit_blend_zsa(Device& d, Pb& pb, bool has_z, bool z_write) {
     pb.imm(k3d, 0x19c4, 0);
     pb.imm(k3d, 0x12e4, 0);
     const bool blend = st & abi::k3dStateBlend;
-    uint32_t src = 0x4302, dst = 0x4303;
-    if (st & abi::k3dStateBlendAdd) src = dst = 0x4001;
-    else if (st & abi::k3dStateBlendMul2x) src = 0x4306, dst = 0x4300;
-    else if (st & abi::k3dStateBlendMul) src = 0x4306, dst = 0x4000;
-    else if (st & abi::k3dStateBlendSrcCol) src = 0x4307, dst = 0x4301;
-    else if (st & abi::k3dStateBlendDstA) src = 0x4304, dst = 0x4305;
+    uint32_t src, dst;
+    nv::decode_blend_factors(st, src, dst);
     if (blend) {
         pb.sq(k3d, 0x1340, 0x8006, src, dst, 0x8006, src);
         pb.sq(k3d, 0x1358, dst);
@@ -386,13 +363,7 @@ void emit_blend_zsa(Device& d, Pb& pb, bool has_z, bool z_write) {
 
     const bool z_en = has_z && (st & abi::k3dStateDepthTest);
     const bool z_wr = has_z && (z_write || (st & abi::k3dStateDepthWrite));
-    uint32_t zf = 0x201;
-    if (st & abi::k3dStateDepthAlways) zf = 0x207;
-    else if (st & abi::k3dStateDepthLeq) zf = 0x203;
-    else if (st & abi::k3dStateDepthGeq) zf = 0x206;
-    else if (st & abi::k3dStateDepthGt) zf = 0x204;
-    else if (st & abi::k3dStateDepthEq) zf = 0x202;
-    else if (st & abi::k3dStateDepthNeq) zf = 0x205;
+    const uint32_t zf = nv::decode_depth_func(st);
     // GL writes depth only while the test is enabled; ALWAYS keeps z_write-only draws working.
     pb.imm(k3d, 0x12cc, (z_en || z_wr) ? 1 : 0);
     pb.imm(k3d, 0x12e8, z_wr ? 1 : 0);
@@ -536,15 +507,6 @@ bool draw(Device& d, const Draw& dr) {
     return true;
 }
 
-TexBind tex_state(TexBind t, bool lin, bool cu, bool cv, bool mu, bool mv) {
-    t.linear = lin;
-    t.clamp_u = cu;
-    t.clamp_v = cv;
-    t.mirror_u = mu;
-    t.mirror_v = mv;
-    return t;
-}
-
 bool hw_draw_tex_tris_f(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t z_off, bool z_write, uint32_t tex,
                         uint32_t tw, uint32_t th, const abi::GpuWarpVtx1F* v, uint32_t tris) {
     Device& d = dev(self);
@@ -552,9 +514,7 @@ bool hw_draw_tex_tris_f(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t z
     Draw dr{dst, pitch_px, z_off, z_write, {}, 1, 0, v, sizeof(abi::GpuWarpVtx1F), tris};
     TexBind t;
     if (!tex_bind(d, tex, tw, th, a.tex_fmt[0], t)) return false;
-    const uint32_t st = a.flags;
-    dr.tex[0] = tex_state(t, st & abi::k3dStateTexFilterLin, st & abi::k3dStateTexClampU, st & abi::k3dStateTexClampV,
-                          st & abi::k3dStateTexMirrorU, st & abi::k3dStateTexMirrorV);
+    dr.tex[0] = nv::apply_tex0_flags(t, a.flags);
     return draw(d, dr);
 }
 
@@ -566,11 +526,8 @@ bool hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst, uint32_t pitch_px, uint3
     Draw dr{dst, pitch_px, z_off, z_write, {}, 2, t1f, v, sizeof(abi::GpuWarpVtx2F), tris};
     TexBind t0, t1;
     if (!tex_bind(d, tex0, t0w, t0h, a.tex_fmt[0], t0) || !tex_bind(d, tex1, t1w, t1h, a.tex_fmt[1], t1)) return false;
-    const uint32_t st = a.flags;
-    dr.tex[0] = tex_state(t0, st & abi::k3dStateTexFilterLin, st & abi::k3dStateTexClampU, st & abi::k3dStateTexClampV,
-                          st & abi::k3dStateTexMirrorU, st & abi::k3dStateTexMirrorV);
-    dr.tex[1] = tex_state(t1, t1f & abi::kDualTex1FilterLin, t1f & abi::kDualTex1ClampU, t1f & abi::kDualTex1ClampV,
-                          false, false);
+    dr.tex[0] = nv::apply_tex0_flags(t0, a.flags);
+    dr.tex[1] = nv::apply_tex1_flags(t1, t1f);
     return draw(d, dr);
 }
 

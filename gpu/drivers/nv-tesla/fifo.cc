@@ -6,6 +6,7 @@
 // nv10_fence.c (SET_REFERENCE fences, used by nouveau on all NV50 family channels).
 
 #include "nvt.h"
+#include "drivers/nv-common/fifo_fence.h"
 
 namespace fb::nvt {
 namespace {
@@ -179,21 +180,11 @@ bool chan_start(Device& d) {
 
 // Reserve contiguous ring space; on wrap the whole ring is drained first.
 volatile uint32_t* push_reserve(Device& d, uint32_t words) {
-    Chan& c = d.chan;
-    if (c.lost || words + 2 * kFenceWords > c.push_words) return nullptr;
-    if (c.push_put + words + 2 * kFenceWords > c.push_words) {
-        if (!fence_wait(d, fence_emit(d))) return nullptr;
-        c.push_put = c.push_start = 0;
-    }
-    return d.cpu32(c.push.vram + c.push_put * 4ull);
+    return nv::push_ring_reserve(
+        d, words, kFenceWords, fence_emit, [](Device& dd, uint32_t seq) { return fence_wait(dd, seq); });
 }
 
-void push_commit(Device& d, volatile uint32_t* end) {
-    Chan& c = d.chan;
-    c.push_put = static_cast<uint32_t>((reinterpret_cast<volatile uint8_t*>(end) - d.bar1 - c.push.vram) / 4);
-    c.work = true;
-    ++c.work_count;
-}
+void push_commit(Device& d, volatile uint32_t* end) { nv::push_ring_commit(d, end); }
 
 namespace {
 
@@ -252,19 +243,10 @@ namespace {
 
 // A fence landing in the reserved tail drains the ring and restarts it at the beginning.
 uint32_t fence_write(Device& d) {
-    Chan& c = d.chan;
-    if (c.lost) return c.seq;
-    if (c.push_put + 2 * kFenceWords > c.push_words) {
-        if (c.push_put + kFenceWords <= c.push_words) write_fence(d);
-        if (!fence_poll(d, c.seq, 2000 * kMsec)) {
-            d.fail("fifo: fence timeout at ring wrap");
-            accel_lost(d);
-            return c.seq;
-        }
-        c.push_put = c.push_start = 0;
-    }
-    write_fence(d);
-    return c.seq;
+    return nv::fence_ring_emit(
+        d, kFenceWords, write_fence,
+        [](Device& dd, uint32_t seq) { return fence_poll(dd, seq, 2000 * kMsec); },
+        [](Device& dd) { accel_lost(dd); });
 }
 
 } // namespace
@@ -323,9 +305,7 @@ uint32_t fence_reached(Device& d) { return d.chan.seq_done = d.mmio.rd(userd(d, 
 // One engine: requests are the fences; work after the newest one completes with the next
 bool hw_work(FbDev* self, uint32_t n, GpuWork& w) {
     const Chan& c = dev(self).chan;
-    if (n) return false;
-    w = GpuWork{c.work_count, c.seq + 1, c.seq + (c.work ? 1u : 0u), c.seq_done};
-    return true;
+    return nv::hw_work_query(c, n, c.seq_done, w);
 }
 
 namespace {
@@ -417,27 +397,27 @@ void log_stuck_entry(Device& d) {
 } // namespace
 
 bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {
-    if (d.chan.lost) return false;
-    if (static_cast<int32_t>(seq - d.chan.seq) > 0) (void)fence_write(d); // a sequence number handed out ahead
-    if (static_cast<int32_t>(seq - d.chan.seq_kicked) > 0) push_kick(d);
-    if (fence_poll(d, seq, timeout_ns)) return true;
-    const char* before = d.status;
-    fifo_poll_errors(d);
-    gr_poll_errors(d);
-    if (d.status == before) d.fail("fifo: fence timeout");
-    const Mmio& m = d.mmio;
-    d.log("fifo: timeout on seq ", seq, " reached ", m.rd(userd(d, kUserdRef)));
-    d.log("fifo: gp get/put ", uint64_t{m.rd(userd(d, kUserdGpGet))} << 32 | m.rd(userd(d, kUserdGpPut)));
-    d.log("fifo: pgraph status ", m.rd(0x400700), " last subc/method ", m.rd(0x400704));
-    // nv50_gr_intr: INTR, TRAP units, DATA_ERROR code, class; INTR 0 means a stall, not a trap
-    d.log("fifo: pgraph intr ", m.rd(0x400100), " trap ", m.rd(0x400108));
-    d.log("fifo: pgraph data error ", m.rd(0x400110), " class ", m.rd(0x400814) & 0xffff);
-    // Unit status, 3 bits per unit, 1 = busy (g84_gr_tlb_flush): VFETCH.., TPC_RAST.., RATTR..ROP
-    d.log("fifo: pgraph vstatus ", m.rd(0x400380), " ", m.rd(0x400384));
-    d.log("fifo: pgraph vstatus2 ", m.rd(0x400388));
-    log_stuck_entry(d);
-    accel_lost(d);
-    return false;
+    return nv::fence_ring_wait(
+        d, seq, fence_write, push_kick,
+        [&](Device& dd, uint32_t s) { return fence_poll(dd, s, timeout_ns); },
+        [](Device& dd) {
+            fifo_poll_errors(dd);
+            gr_poll_errors(dd);
+        },
+        [](Device& dd, uint32_t s) {
+            const Mmio& m = dd.mmio;
+            dd.log("fifo: timeout on seq ", s, " reached ", m.rd(userd(dd, kUserdRef)));
+            dd.log("fifo: gp get/put ", uint64_t{m.rd(userd(dd, kUserdGpGet))} << 32 | m.rd(userd(dd, kUserdGpPut)));
+            dd.log("fifo: pgraph status ", m.rd(0x400700), " last subc/method ", m.rd(0x400704));
+            // nv50_gr_intr: INTR, TRAP units, DATA_ERROR code, class; INTR 0 means a stall, not a trap
+            dd.log("fifo: pgraph intr ", m.rd(0x400100), " trap ", m.rd(0x400108));
+            dd.log("fifo: pgraph data error ", m.rd(0x400110), " class ", m.rd(0x400814) & 0xffff);
+            // Unit status, 3 bits per unit, 1 = busy (g84_gr_tlb_flush): VFETCH.., TPC_RAST.., RATTR..ROP
+            dd.log("fifo: pgraph vstatus ", m.rd(0x400380), " ", m.rd(0x400384));
+            dd.log("fifo: pgraph vstatus2 ", m.rd(0x400388));
+            log_stuck_entry(dd);
+        },
+        [](Device& dd) { accel_lost(dd); });
 }
 
 // Reports PFIFO errors (nv04_fifo_intr bits); recovery is not attempted, the channel is considered lost.

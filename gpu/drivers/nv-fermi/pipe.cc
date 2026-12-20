@@ -133,22 +133,9 @@ bool tex_entry(Device& d, uint32_t stage, uint32_t unit, const P::TexBinding& tb
     make_tsc(tb.samp, tb.tex, w + 8);
     PipeCtx::TexCache& tc = c.tex[stage][unit];
     const uint16_t owner = static_cast<uint16_t>(stage * P::kMaxUnits + unit + 1);
-    if (!(tc.valid && c.tex_owner[tc.idx] == owner && __builtin_memcmp(tc.words, w, sizeof(w)) == 0)) {
-        const uint32_t i = c.tex_next;
-        c.tex_next = (c.tex_next + 1) % kTexPipe;
-        wait_seq(d, c.tex_seq[i]);
-        const uint64_t at = uint64_t{kTexAccel + i} * 32;
-        for (uint32_t k = 0; k < 8; ++k) {
-            d.vwr32(a.txc.vram + at + k * 4, w[k]);
-            d.vwr32(a.txc.vram + 0x10000 + at + k * 4, w[8 + k]);
-        }
-        __builtin_memcpy(tc.words, w, sizeof(w));
-        tc.idx = i, tc.valid = true;
-        c.tex_owner[i] = owner;
-        written = true;
-    }
+    idx = nv::tex_cache_update(d, a.txc.vram, kTexAccel, kTexPipe, tc, c.tex_seq, c.tex_owner, c.tex_next, owner, w,
+                               written, [&](uint32_t seq) { wait_seq(d, seq); });
     c.tex_seq[tc.idx] = next_seq(d);
-    idx = kTexAccel + tc.idx;
     return true;
 }
 
@@ -1386,21 +1373,6 @@ bool pipe_blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src,
 // at end, complete once the slot's first word holds the sequence. gpu-srv keeps one interval open at a time.
 // Counter intervals: every draw while one is open gets a pair of long reports {u64 count, u64 time} around it; they
 // No geometry or tessellation stages here: their counters stay 0; compute invocations are counted by the CPU.
-} // namespace
-
-struct HwQuery {
-    gpu::Vec<QSlot> pend; // ended intervals whose reports are outstanding; counters: begin and end pairs
-    QSlot open{};         // occlusion: the end report's slot
-    bool active = false;
-    bool fence = false, cpu = false;
-    bool cs = false;   // kCsInvocations, counted by pipe_dispatch
-    int8_t prims = -1; // counter: index into kQueryGetCounter
-    uint32_t seq = 0;  // fence: its sequence once ended
-    uint64_t total = 0;
-};
-
-namespace {
-
 // QUERY_GET of the counters by kCounterType (nvc0_hw_query_begin, PIPE_QUERY_PIPELINE_STATISTICS)
 constexpr uint32_t kQueryGetCounter[kCounters] = {
     0x09005002u,              // PRIMITIVES_GENERATED, stream 0
@@ -1412,14 +1384,6 @@ constexpr uint32_t kQueryGetCounter[kCounters] = {
 };
 constexpr uint32_t kQueryGetSamples = 0x0100f002u;
 
-int counter_index(abi::PipeQueryType t) {
-    for (uint32_t k = 0; k < kCounters; ++k)
-        if (kCounterType[k] == t) return static_cast<int>(k);
-    return -1;
-}
-
-HwQuery* hwq(P::Query* q) { return reinterpret_cast<HwQuery*>(q); }
-
 bool query_get(Device& d, const QSlot& s, uint32_t get) {
     Pb pb(d, 5);
     if (!pb.ok()) return false;
@@ -1428,174 +1392,60 @@ bool query_get(Device& d, const QSlot& s, uint32_t get) {
     return true;
 }
 
-bool report_done(Device& d, const QSlot& s, uint32_t& count) {
-    if (s.fence) return count = 0, fence_done(d, s.seq);
-    volatile uint32_t* p = d.cpu32(s.vram);
-    if (abi::le32_to_cpu(p[0]) != s.seq) return false;
-    count = abi::le32_to_cpu(p[1]);
-    return true;
-}
-
-uint64_t report_count(Device& d, const QSlot& s) {
-    volatile uint32_t* p = d.cpu32(s.vram);
-    return abi::le32_to_cpu(p[0]) | uint64_t{abi::le32_to_cpu(p[1])} << 32;
-}
-
-bool slot_alloc(Device& d, PipeCtx& c, QSlot& s) {
-    uint32_t n;
-    for (size_t i = 0; i < c.qorphans.size();) {
-        if (!report_done(d, c.qorphans[i], n)) {
-            ++i;
-            continue;
-        }
-        if (!c.qfree.push(c.qorphans[i].vram)) return false;
-        c.qorphans[i] = c.qorphans.back();
-        c.qorphans.pop();
-    }
-    if (c.qfree.empty()) {
-        constexpr uint64_t kPage = 0x1000;
-        const Mem m = d.alloc(d.cpu_heap, kPage, kPage);
-        if (!m) return false;
-        if (!c.qpages.push(m)) return d.cpu_heap.release(m.vram, m.size), false;
-        for (uint64_t off = kPage; off; off -= 16)
-            if (!c.qfree.push(m.vram + off - 16)) return false;
-    }
-    s.vram = c.qfree.back();
-    c.qfree.pop();
-    if (!++c.qseq) ++c.qseq;
-    s.seq = c.qseq, s.fence = false;
-    *d.cpu32(s.vram) = abi::cpu_to_le32(~s.seq); // not complete until the report lands
-    return true;
-}
+bool report_done(Device& d, const QSlot& s, uint32_t& count) { return nv::q_report_done(d, s, count, fence_done); }
+bool slot_alloc(Device& d, PipeCtx& c, QSlot& s) { return nv::q_slot_alloc(d, c, s, fence_done); }
 
 // Report e (0 before, 1 after the draw) of each open counter interval; the pair joins it with the draw's fence
 bool prims_report(Device& d, PipeCtx& c, const P::State& st, QSlot (&pq)[kCounters][2], uint32_t e) {
-    for (uint32_t k = 0; k < kCounters; ++k) {
-        HwQuery* h = c.prims[k];
-        if (k < 1 ? !st.count_prims : !st.count_stats) continue;
-        if (!h || (e && !pq[k][0].vram)) continue;
-        if ((!e && !h->pend.reserve(h->pend.size() + 2)) || !slot_alloc(d, c, pq[k][e])) return no(d, "query report slot");
-        if (!query_get(d, pq[k][e], kQueryGetCounter[k])) return no(d, "push buffer");
-        if (!e) continue;
-        pq[k][0].seq = pq[k][1].seq = next_seq(d), pq[k][0].fence = pq[k][1].fence = true;
-        (void)h->pend.push(pq[k][0]), (void)h->pend.push(pq[k][1]); // reserved before the draw
-    }
-    return true;
+    return nv::q_prims_report(
+        d, c, st, kQueryGetCounter, 1, pq, e, query_get, next_seq,
+        [](Device& dd, const char* msg) { return no(dd, msg); }, fence_done);
 }
 
 P::Query* query_create(FbDev*, abi::PipeQueryType type, uint32_t stream) {
-    using T = abi::PipeQueryType;
-    if (stream) return nullptr;
-    const int counter = counter_index(type);
-    const bool cpu = type == T::kCsInvocations || type == T::kTcsPatches || type == T::kTesInvocations;
-    if (type != T::kSamplesPassed && type != T::kFence && counter < 0 && !cpu) return nullptr;
-    HwQuery* h = gpu::make<HwQuery>();
-    if (h) h->fence = type == T::kFence, h->cpu = cpu, h->cs = type == T::kCsInvocations, h->prims = static_cast<int8_t>(counter);
-    return reinterpret_cast<P::Query*>(h);
+    return nv::q_create(type, stream, kCounterType, false, false, false);
 }
 
 void query_destroy(FbDev* self, P::Query* q) {
     Device& d = dev(self);
-    HwQuery* h = hwq(q);
-    if (!h) return;
-    if (!d.chan.lost && d.accel && d.accel->pipe) {
-        PipeCtx& c = ctx(d);
-        for (const QSlot& s : h->pend) (void)c.qorphans.push(s);
-        if (c.cs_inv == h) c.cs_inv = nullptr;
-        if (h->prims >= 0 && c.prims[h->prims] == h) c.prims[h->prims] = nullptr;
-        else if (h->active && !h->fence && !h->cpu) (void)c.qfree.push(h->open.vram); // no report was requested
-    }
-    gpu::destroy(h);
+    PipeCtx* c = d.accel ? d.accel->pipe : nullptr;
+    nv::q_destroy(d, c, q, c ? &c->cs_inv : nullptr);
 }
 
 bool query_begin(FbDev* self, P::Query* q) {
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
-    HwQuery* h = hwq(q);
-    if (h->active) return no(d, "query open");
-    if (h->cs) c.cs_inv = h;
-    if (h->fence || h->cpu) return h->active = true;
-    if (h->prims >= 0) {
-        if (c.prims[h->prims]) return no(d, "counter query open");
-        c.prims[h->prims] = h, h->active = true;
-        return true;
-    }
-    if (!h->pend.reserve(h->pend.size() + 1) || !slot_alloc(d, c, h->open)) return no(d, "query report slot");
-    Pb pb(d, 2);
-    if (!pb.ok()) return (void)c.qfree.push(h->open.vram), no(d, "push buffer");
-    pb.imm(k3d, 0x1530, 1); // COUNTER_RESET_SAMPLECNT
-    h->active = true;
-    return true;
+    return nv::q_begin(
+        d, c, q, c.cs_inv, fence_done, [](Device&) {}, [](Device&, const QSlot&) { return false; },
+        [](Device& dd) {
+            Pb pb(dd, 2);
+            if (!pb.ok()) return false;
+            pb.imm(k3d, 0x1530, 1); // COUNTER_RESET_SAMPLECNT
+            return true;
+        },
+        [](Device& dd, const char* msg) { return no(dd, msg); });
 }
 
 bool query_end(FbDev* self, P::Query* q) {
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
-    HwQuery* h = hwq(q);
-    if (!h->active) return false;
-    if (h->fence) return h->seq = fence_emit(d), h->active = false, true;
-    if (h->cs && c.cs_inv == h) c.cs_inv = nullptr;
-    if (h->cpu) return h->active = false, true;
-    if (h->prims >= 0) return c.prims[h->prims] = nullptr, h->active = false, true;
-    Pb pb(d, 7);
-    if (!pb.ok()) return false;
-    const uint64_t va = kVmBase + h->open.vram;
-    pb.sq(k3d, 0x1b00, hi(va), lo(va), h->open.seq, kQueryGetSamples);
-    samplecnt(pb, c, false);
-    h->active = false;
-    (void)h->pend.push(h->open); // reserved at begin
-    return true;
+    return nv::q_end(
+        d, c, q, c.cs_inv, fence_done, fence_emit, [](Device&) {}, [](Device&, const QSlot&) { return false; },
+        [](Device& dd, PipeCtx& cc, const QSlot& open) {
+            Pb pb(dd, 7);
+            if (!pb.ok()) return false;
+            const uint64_t va = kVmBase + open.vram;
+            pb.sq(k3d, 0x1b00, hi(va), lo(va), open.seq, kQueryGetSamples);
+            samplecnt(pb, cc, false);
+            return true;
+        });
 }
 
 QueryState query_result(FbDev* self, P::Query* q, bool wait, uint64_t& value) {
     Device& d = dev(self);
-    PipeCtx& c = ctx(d);
-    HwQuery* h = hwq(q);
-    if (h->cpu) return value = h->total, QueryState::kReady;
-    if (h->fence) {
-        if (h->seq && !fence_done(d, h->seq)) {
-            if (!wait) return push_kick(d), QueryState::kPending;
-            if (!fence_wait(d, h->seq)) return QueryState::kLost;
-        }
-        return value = 0, QueryState::kReady;
-    }
-    auto collect = [&] {
-        uint32_t n, m;
-        const bool pairs = h->prims >= 0;
-        for (size_t i = 0; pairs && i + 1 < h->pend.size();) {
-            if (!report_done(d, h->pend[i], n) || !report_done(d, h->pend[i + 1], m)) {
-                i += 2;
-                continue;
-            }
-            h->total += report_count(d, h->pend[i + 1]) - report_count(d, h->pend[i]);
-            (void)c.qfree.push(h->pend[i].vram), (void)c.qfree.push(h->pend[i + 1].vram);
-            // the last pair moves into the gap, keeping begin and end adjacent
-            const size_t last = h->pend.size() - 2;
-            h->pend[i] = h->pend[last], h->pend[i + 1] = h->pend[last + 1];
-            h->pend.pop(), h->pend.pop();
-        }
-        for (size_t i = 0; !pairs && i < h->pend.size();) {
-            if (!report_done(d, h->pend[i], n)) {
-                ++i;
-                continue;
-            }
-            h->total += n;
-            (void)c.qfree.push(h->pend[i].vram);
-            h->pend[i] = h->pend.back();
-            h->pend.pop();
-        }
-        return h->pend.empty();
-    };
-    if (!collect()) {
-        if (d.chan.lost) return QueryState::kLost; // the reports will not come
-        if (!wait && h->prims >= 0 && !fence_done(d, h->pend.back().seq) && d.chan.seq < h->pend.back().seq)
-            (void)fence_emit(d); // the reports' fence
-        if (!wait) return push_kick(d), QueryState::kPending;
-        if (!fence_wait(d, fence_emit(d))) return QueryState::kLost;
-        if (!wait_working(d.mmio, d.sys, 2000 * kMsec, collect)) return d.fail("pipe: query report timeout"), QueryState::kLost;
-    }
-    value = h->total;
-    return QueryState::kReady;
+    return nv::q_result(
+        d, ctx(d), q, wait, value, fence_done, fence_emit,
+        [](Device& dd, uint32_t seq) { return fence_wait(dd, seq); }, push_kick);
 }
 
 } // namespace

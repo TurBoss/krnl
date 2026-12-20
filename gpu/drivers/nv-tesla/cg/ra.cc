@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "drivers/nv-common/cg_ra.h"
 #include "drivers/nv-tesla/cg/lir.h"
 
 namespace fb::nvt::cg {
@@ -26,7 +27,6 @@ namespace {
 
 constexpr uint32_t kNone = kNoV;
 constexpr uint8_t kNoReg = 0xff;
-const char* const kTupleFail = "register allocation failed: too many unspillable values (texture tuples) live at once for max_gprs";
 
 class Ra {
 public:
@@ -43,8 +43,7 @@ private:
     uint32_t reserved_ = 0; // top registers kept for quadon region values once other values took all the rest
 
     const char* intervals();
-    const char* scan(Vec<uint32_t>& spill, uint32_t& top);
-    const char* rewrite(const Vec<uint32_t>& spill);
+    const char* scan(uint32_t lim, Vec<uint32_t>& spill, uint32_t& top);
     uint32_t quad_demand() const;
 };
 
@@ -78,169 +77,63 @@ const char* Ra::intervals() {
     return nv_cg::compute_intervals(L_, lv, iv_);
 }
 
-const char* Ra::scan(Vec<uint32_t>& spill, uint32_t& top) {
-    const size_t nv = L_.vregs.size();
-    Vec<uint32_t> order;
-    for (uint32_t v = 0; v < nv; ++v)
-        if (iv_[v].start != kNone && L_.vregs[v].fixed < 0) order.push(v);
-    if (order.failed()) return "out of memory";
-    sort_idx(order.data(), order.size(), [&](uint32_t v) { return uint64_t(iv_[v].start) << 32 | v; });
-
-    // Precolored values: per register list of hulls
-    struct Fixed {
-        uint8_t reg;
-        uint32_t v;
-    };
-    Vec<Fixed> fixed;
-    for (uint32_t v = 0; v < nv; ++v)
-        if (iv_[v].start != kNone && L_.vregs[v].fixed >= 0) {
-            fixed.push({static_cast<uint8_t>(L_.vregs[v].fixed), v});
-            phys_[v] = static_cast<uint8_t>(L_.vregs[v].fixed);
-            if (uint32_t(L_.vregs[v].fixed) + 1 > top) top = L_.vregs[v].fixed + 1u;
-        }
-    if (fixed.failed()) return "out of memory";
-    auto fixed_hit = [&](uint32_t r, const Interval& x) {
-        for (const Fixed& f : fixed)
-            if (f.reg == r && iv_[f.v].start <= x.end && x.start <= iv_[f.v].end) return true;
-        return false;
-    };
-
-    // owner[r] = vreg occupying r (its hull ends last among those assigned to r)
-    Vec<uint32_t> owner;
+struct ScanPolicy {
+    const Lir& L;
+    const Vec<Interval>& iv;
+    const Vec<uint8_t>& phys;
+    const Vec<uint8_t>& quad;
+    const Vec<uint32_t>& partner;
+    uint32_t reserved;
     Vec<uint8_t> cls; // per register: 0 unused, 1 other values, 2 quadon region values
-    if (!owner.resize(max_) || !cls.resize(max_)) return "out of memory";
-    for (uint32_t& o : owner) o = kNone;
-    for (uint8_t& c : cls) c = 0;
-    for (const Fixed& f : fixed)
-        if (f.reg < max_) cls[f.reg] = 1;
-    for (uint32_t r = max_ - reserved_; r < max_; ++r)
-        if (!cls[r]) cls[r] = 2;
-    auto busy = [&](uint32_t r, uint32_t at) { return owner[r] != kNone && iv_[owner[r]].end >= at; };
 
-    for (uint32_t v : order) {
-        const Interval x = iv_[v];
-        const uint32_t sz = L_.vregs[v].size, al = sz > 2 ? 4 : sz;
-        const uint8_t want = quad_[v] ? 2 : 1;
-        auto other = [&](uint32_t r) { return cls[r] && cls[r] != want; };
+    const char* init(const Vec<nv_cg::FixedReg>& fixed, uint32_t max_gprs) {
+        if (!cls.resize(max_gprs)) return "out of memory";
+        for (uint8_t& c : cls) c = 0;
+        for (const nv_cg::FixedReg& f : fixed)
+            if (f.reg < max_gprs) cls[f.reg] = 1;
+        for (uint32_t r = max_gprs - reserved; r < max_gprs; ++r)
+            if (!cls[r]) cls[r] = 2;
+        return nullptr;
+    }
+    bool allow_reg(uint32_t v, uint32_t r) const {
+        const uint8_t want = quad[v] ? 2 : 1;
+        return !cls[r] || cls[r] == want;
+    }
+    bool can_spill_self(uint32_t v, uint32_t sz) const { return !(sz > 1 && quad[v]); }
+    void on_assign(uint32_t v, uint32_t found, uint32_t sz) {
+        const uint8_t want = quad[v] ? 2 : 1;
+        for (uint32_t k = 0; k < sz; ++k) cls[found + k] = want;
+    }
+    template <class Busy, class FixedHit>
+    uint32_t find_free(uint32_t v, const Interval& x, uint32_t sz, uint32_t al, uint32_t max_gprs, uint32_t top,
+                       Busy&& busy, FixedHit&& fixed_hit) const {
         auto fits = [&](uint32_t b) {
-            bool ok = true;
-            for (uint32_t k = 0; k < sz && ok; ++k) ok = !busy(b + k, x.start) && !fixed_hit(b + k, x) && !other(b + k);
-            return ok;
+            for (uint32_t k = 0; k < sz; ++k)
+                if (busy(b + k, x.start) || fixed_hit(b + k, x) || !allow_reg(v, b + k)) return false;
+            return true;
         };
-        uint32_t found = kNone;
         // a move partner's register makes the move an identity (dropped at encoding)
-        const uint32_t pv = partner_[v];
-        if (pv != kNone && (L_.vregs[pv].fixed >= 0 || (iv_[pv].start < x.start && phys_[pv] != kNoReg))) {
-            const uint32_t pr = L_.vregs[pv].fixed >= 0 ? uint32_t(L_.vregs[pv].fixed) : phys_[pv];
-            if (pr < max_ && fits(pr)) found = pr;
+        const uint32_t pv = partner[v];
+        if (pv != kNone && (L.vregs[pv].fixed >= 0 || (iv[pv].start < x.start && phys[pv] != kNoReg))) {
+            const uint32_t pr = L.vregs[pv].fixed >= 0 ? uint32_t(L.vregs[pv].fixed) : phys[pv];
+            if (pr < max_gprs && fits(pr)) return pr;
         }
         // scalars and pairs fill partly used aligned quads below the top first: whole quads stay free for tuples
-        const bool by_partner = found != kNone;
-        for (uint32_t b = 0, best = 0; !by_partner && b + sz <= max_ && (found == kNone || sz < 3); b += al) {
+        uint32_t found = kNone;
+        for (uint32_t b = 0, best = 0; b + sz <= max_gprs && (found == kNone || sz < 3); b += al) {
             if (!fits(b)) continue;
             uint32_t score = 1 + (b + sz <= top ? 8 : 0);
-            for (uint32_t r = b & ~3u; r < (b & ~3u) + 4 && r < max_ && sz < 3; ++r) score += (r < b || r >= b + sz) && busy(r, x.start);
+            for (uint32_t r = b & ~3u; r < (b & ~3u) + 4 && r < max_gprs && sz < 3; ++r)
+                score += (r < b || r >= b + sz) && busy(r, x.start);
             if (found == kNone || score > best) best = score, found = b;
         }
-        if (found == kNone) {
-            // Window whose spillable scalar occupants end last (spill everywhere frees them for good)
-            uint32_t best_end = 0;
-            for (uint32_t b = 0; b + sz <= max_; b += al) {
-                uint32_t lo = kNone;
-                bool ok = true;
-                for (uint32_t k = 0; k < sz && ok; ++k) {
-                    const uint32_t r = b + k, o = owner[r];
-                    if (fixed_hit(r, x) || other(r)) ok = false;
-                    else if (busy(r, x.start)) {
-                        ok = !L_.vregs[o].nospill && L_.vregs[o].size == 1;
-                        if (iv_[o].end < lo) lo = iv_[o].end;
-                    }
-                }
-                if (ok && lo != kNone && (found == kNone || lo > best_end)) found = b, best_end = lo;
-            }
-            if (!L_.vregs[v].nospill && !(sz > 1 && quad_[v]) && (found == kNone || x.end > best_end)) {
-                if (!spill.push(v)) return "out of memory";
-                continue;
-            }
-            if (found == kNone) return kTupleFail;
-            for (uint32_t k = 0; k < sz; ++k)
-                if (busy(found + k, x.start) && !spill.push(owner[found + k])) return "out of memory";
-        }
-        for (uint32_t k = 0; k < sz; ++k) owner[found + k] = v, cls[found + k] = want;
-        phys_[v] = static_cast<uint8_t>(found);
-        if (found + sz > top) top = found + sz;
+        return found;
     }
-    return nullptr;
-}
+};
 
-// Spill everywhere: reload before each use, store after each def, through fresh short-lived vregs
-const char* Ra::rewrite(const Vec<uint32_t>& spill) {
-    Vec<uint32_t> slot;
-    if (!slot.resize(L_.vregs.size())) return "out of memory";
-    for (uint32_t& s : slot) s = kNone;
-    for (uint32_t v : spill) {
-        slot[v] = L_.local_bytes;
-        L_.local_bytes += 4u * L_.vregs[v].size;
-    }
-    if (L_.local_bytes > 0x10000) return "local memory exceeds the 64 KiB l[] window";
-    Vec<LInst> out;
-    if (!out.reserve(L_.code.size() + spill.size() * 4)) return "out of memory";
-    for (size_t i = 0; i < L_.code.size(); ++i) {
-        LInst in = L_.code[i];
-        if (in.kind == Kind::kLabel) { // keep alive uses: a spilled value stays in l[] of every lane
-            uint32_t n = 0;
-            for (uint32_t k = 0; k < in.imp_n; ++k)
-                if (slot[L_.imp[in.imp_off + k]] == kNone) L_.imp[in.imp_off + n++] = L_.imp[in.imp_off + k];
-            in.imp_n = n;
-        }
-        uint32_t tmp[kSlots] = {kNone, kNone, kNone, kNone};
-        uint32_t store[kSlots], store_v[kSlots]; // temporaries stored after the instruction, their spilled vreg
-        unsigned nstore = 0;
-        for (unsigned s = 0; s < kSlots; ++s) {
-            const uint32_t v = in.slot[s].v;
-            if (v == kNoV || slot[v] == kNone) continue;
-            uint32_t t = kNone;
-            for (unsigned k = 0; k < s; ++k)
-                if (in.slot[k].v == v) t = tmp[k];
-            const bool def = (in.defs >> s) & 1;
-            if (t == kNone) {
-                const uint8_t sz = L_.vregs[v].size;
-                t = L_.vreg(sz);
-                L_.vregs[t].nospill = true;
-                bool used = sz > 1; // an instruction may write only some tuple components: keep the others
-                for (unsigned k = s; k < kSlots; ++k)
-                    if (in.slot[k].v == v && (!((in.defs >> k) & 1) || in.partial || in.predicated())) used = true;
-                for (uint32_t k = 0; k < in.imp_n; ++k) used |= L_.imp[in.imp_off + k] == v;
-                for (uint8_t k = 0; used && k < sz; ++k) {
-                    LInst ld;
-                    ld.bits = g80::ld_l(0, slot[v] + 4u * k);
-                    ld.slot[0] = Ref{t, k};
-                    ld.defs = 1;
-                    out.push(ld);
-                }
-            }
-            tmp[s] = t;
-            if (def) {
-                bool dup = false;
-                for (unsigned k = 0; k < nstore; ++k) dup |= store[k] == t;
-                if (!dup) store[nstore] = t, store_v[nstore++] = v;
-            }
-            in.slot[s].v = t;
-        }
-        out.push(in);
-        for (unsigned j = 0; j < nstore; ++j) {
-            const uint32_t sv = store_v[j];
-            for (uint8_t k = 0; k < L_.vregs[sv].size; ++k) {
-                LInst st;
-                st.bits = g80::st_l(slot[sv] + 4u * k, 0);
-                st.slot[0] = Ref{store[j], k};
-                out.push(st);
-            }
-        }
-    }
-    if (out.failed() || L_.vregs.failed()) return "out of memory";
-    L_.code = static_cast<Vec<LInst>&&>(out);
-    return nullptr;
+const char* Ra::scan(uint32_t lim, Vec<uint32_t>& spill, uint32_t& top) {
+    ScanPolicy policy{L_, iv_, phys_, quad_, partner_, reserved_, {}};
+    return nv_cg::linear_scan(L_, iv_, lim, phys_, spill, top, policy);
 }
 
 // Copy coalescing: scalar moves whose source and destination live ranges (exact, with holes) do not overlap
@@ -379,37 +272,28 @@ uint32_t Ra::quad_demand() const {
 }
 
 const char* Ra::run(uint32_t& gprs, uint32_t& spills) {
-    if (max_ > g80::kMaxGpr) max_ = g80::kMaxGpr;
-    for (const VReg& r : L_.vregs) // the FP output registers are needed whatever the limit
-        if (r.fixed >= 0 && uint32_t(r.fixed) + 1 > max_) max_ = uint32_t(r.fixed) + 1;
     for (const LInst& in : L_.code) // exit uses are precolored, labels keep values alive
         for (uint32_t k = 0; k < in.imp_n && in.kind != Kind::kLabel; ++k)
             if (L_.vregs[L_.imp[in.imp_off + k]].fixed < 0) return "internal: implicit use of an unfixed register";
-    spills = 0;
-    // Every round spills at least one spillable vreg for good (its temporaries are not spillable)
-    const size_t max_rounds = L_.vregs.size() + 1;
-    for (uint32_t iter = 0;; ++iter) {
-        if (const char* e = intervals()) return e;
-        if (!phys_.resize(L_.vregs.size())) return "out of memory";
-        for (uint8_t& p : phys_) p = kNoReg;
-        Vec<uint32_t> spill;
-        uint32_t top = 0;
-        if (const char* e = scan(spill, top)) {
+    return nv_cg::run_ra(
+        L_, max_, g80::kMaxGpr, kNoReg, phys_, gprs, spills,
+        [&]() { return intervals(); },
+        [&](uint32_t lim, Vec<uint32_t>& spill, uint32_t& top) { return scan(lim, spill, top); },
+        [&](const Vec<uint32_t>& spill) {
+            return nv_cg::rewrite_spills(
+                L_, spill,
+                [](uint32_t off) { return g80::ld_l(0, off); },
+                [](uint32_t off) { return g80::st_l(off, 0); },
+                0x10000);
+        },
+        [&](const char* e, uint32_t lim) {
             // other values took the registers the region tuples need (the class stays with a register for the
             // whole program): keep the top ones for the region values, the others spill instead
-            const uint32_t want = (quad_demand() + max_ % 4 + 3) & ~3u;
-            if (e != kTupleFail || reserved_ >= want || want + 8 > max_) return e;
+            const uint32_t want = (quad_demand() + lim % 4 + 3) & ~3u;
+            if (e != nv_cg::kTupleFail || reserved_ >= want || want + 8 > lim) return false;
             reserved_ = want;
-            continue;
-        }
-        if (spill.empty()) {
-            gprs = top < 4 ? 4 : top;
-            return nullptr;
-        }
-        if (iter >= max_rounds) return "internal: register allocation does not converge";
-        spills += static_cast<uint32_t>(spill.size());
-        if (const char* e = rewrite(spill)) return e;
-    }
+            return true;
+        });
 }
 
 } // namespace

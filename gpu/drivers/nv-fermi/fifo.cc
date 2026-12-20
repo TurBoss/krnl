@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "nvf.h"
+#include "drivers/nv-common/fifo_fence.h"
 
 namespace fb::nvf {
 namespace {
@@ -129,21 +130,11 @@ bool chan_start(Device& d) {
 
 // Reserve contiguous ring space; on wrap the whole ring is drained first.
 volatile uint32_t* push_reserve(Device& d, uint32_t words) {
-    Chan& c = d.chan;
-    if (c.lost || words + 2 * kFenceWords > c.push_words) return nullptr;
-    if (c.push_put + words + 2 * kFenceWords > c.push_words) {
-        if (!fence_wait(d, fence_emit(d))) return nullptr;
-        c.push_put = c.push_start = 0;
-    }
-    return d.cpu32(c.push.vram + c.push_put * 4ull);
+    return nv::push_ring_reserve(
+        d, words, kFenceWords, fence_emit, [](Device& dd, uint32_t seq) { return fence_wait(dd, seq); });
 }
 
-void push_commit(Device& d, volatile uint32_t* end) {
-    Chan& c = d.chan;
-    c.push_put = static_cast<uint32_t>((reinterpret_cast<volatile uint8_t*>(end) - d.bar1 - c.push.vram) / 4);
-    c.work = true;
-    ++c.work_count;
-}
+void push_commit(Device& d, volatile uint32_t* end) { nv::push_ring_commit(d, end); }
 
 void push_kick(Device& d) {
     Chan& c = d.chan;
@@ -181,23 +172,12 @@ void write_fence(Device& d) {
 
 // A fence landing in the reserved tail drains the ring and restarts it at the beginning.
 uint32_t fence_emit(Device& d) {
-    Chan& c = d.chan;
-    if (c.lost) return c.seq;
-    if (c.push_put + 2 * kFenceWords > c.push_words) {
-        if (c.push_put + kFenceWords <= c.push_words) write_fence(d);
-        if (!wait_working(d.mmio, d.sys, 2000 * kMsec, [&] { return fence_done(d, c.seq); })) {
-            d.fail("fifo: fence timeout at ring wrap");
-            accel_lost(d);
-            return c.seq;
-        }
-        c.push_put = c.push_start = 0;
-    }
-    if (c.push_put + kFenceWords > c.push_words) {
-        d.fail("fifo: push buffer overflow");
-        return c.seq;
-    }
-    write_fence(d);
-    return c.seq;
+    return nv::fence_ring_emit(
+        d, kFenceWords, write_fence,
+        [](Device& dd, uint32_t seq) {
+            return wait_working(dd.mmio, dd.sys, 2000 * kMsec, [&] { return fence_done(dd, seq); });
+        },
+        accel_lost);
 }
 
 bool fence_done(Device& d, uint32_t seq) {
@@ -207,24 +187,20 @@ bool fence_done(Device& d, uint32_t seq) {
 // One engine: requests are the fences; work after the newest one completes with the next
 bool hw_work(FbDev* self, uint32_t n, GpuWork& w) {
     Device& d = dev(self);
-    const Chan& c = d.chan;
-    if (n) return false;
-    w = GpuWork{c.work_count, c.seq + 1, c.seq + (c.work ? 1u : 0u), c.lost ? c.seq : fence_value(d)};
-    return true;
+    return nv::hw_work_query(d.chan, n, d.chan.lost ? d.chan.seq : fence_value(d), w);
 }
 
 bool fence_wait(Device& d, uint32_t seq, uint64_t timeout_ns) {
-    if (d.chan.lost) return false;
-    if (static_cast<int32_t>(seq - d.chan.seq) > 0) (void)fence_emit(d);
-    if (static_cast<int32_t>(seq - d.chan.seq_kicked) > 0) push_kick(d);
-    if (wait_working(d.mmio, d.sys, timeout_ns, [&] { return fence_done(d, seq); })) return true;
-    const char* before = d.status;
-    fifo_poll_errors(d);
-    gr_poll_errors(d);
-    if (d.status == before) d.fail("fifo: fence timeout");
-    d.log("fifo: timeout on seq ", seq, " reached ", fence_value(d));
-    accel_lost(d);
-    return false;
+    return nv::fence_ring_wait(
+        d, seq, fence_emit, push_kick,
+        [&](Device& dd, uint32_t s) {
+            return wait_working(dd.mmio, dd.sys, timeout_ns, [&] { return fence_done(dd, s); });
+        },
+        [](Device& dd) {
+            fifo_poll_errors(dd);
+            gr_poll_errors(dd);
+        },
+        [](Device& dd, uint32_t s) { dd.log("fifo: timeout on seq ", s, " reached ", fence_value(dd)); }, accel_lost);
 }
 
 void fifo_poll_errors(Device& d) {
