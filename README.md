@@ -26,7 +26,8 @@ A minimal, portable, **multi-server, multi-kernel** operating system written in 
 | `aarch64` | QEMU `virt`, PINE A64+ (PSCI, GICv2/v3) | Higher-half `TTBR1`, pure user `TTBR0` | `make ARCH=aarch64 run` |
 | `riscv64` | QEMU `virt`, StarFive VisionFive 2 (OpenSBI) | Higher-half Sv48/Sv39 (`0xFFFFFFFF80000000`) | `make ARCH=riscv64 run` |
 | `ppc` | Apple PowerBook / Mac99 G4 (OF3, GRUB2) | Higher-half (`0xC0000000` BAT + Hashed PT) | `make ARCH=ppc run` |
-| `ppc64` | PowerMac G5 / Mac99 970 | 64-bit Book-S Hashed PT / SLB | `make ARCH=ppc64 run` |
+| `ppc64` | PowerMac G5 / Mac99 970, POWER8 `pseries` (PAPR) | 64-bit Book-S Hashed PT / SLB (PAPR HPT on `pseries`) | `make ARCH=ppc64 [PLATFORM=pseries] run` |
+| `ppc64le` | POWER8 `pseries` (PAPR, ELFv2 little-endian) | 64-bit Book-S PAPR HPT / SLB (LE exceptions) | `make ARCH=ppc64le run` |
 | `mips64` | SGI O2 IP32 (RM5200 / R10000, ARCS, GXemul) | `KSEG0` kernel, ASID-tagged `XUSEG` | `make ARCH=mips64 run` |
 | `sparc64` | UltraSPARC `sun4u` (OpenBIOS) | Software-managed TLB, sun4u MMU | `make ARCH=sparc64 run` |
 

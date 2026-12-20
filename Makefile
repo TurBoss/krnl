@@ -75,13 +75,38 @@ else ifeq ($(ARCH),ppc64)
   PLATFORM    ?= mac99
   TRIPLE      := powerpc64-unknown-none-elf
   USER_TRIPLE := powerpc64-unknown-none-elf
-  ARCHFLAGS       := -mcpu=970 -mabi=elfv2 -msoft-float -mbig-endian
-  USER_AFLAGS     := -mcpu=970 -mabi=elfv2 -mno-altivec -mbig-endian
-  USER_PIE_AFLAGS := -mcpu=970 -mabi=elfv2 -mno-altivec -mbig-endian
+  ifeq ($(PLATFORM),pseries)
+    PPC64_CPU := power8
+    QEMUFLAGS := -machine pseries -cpu power8 -nographic -m 256M \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
+                 -device virtio-blk-pci,drive=hd0,disable-modern=on \
+                 -netdev $(QEMU_USER_NET) \
+                 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
+  else
+    PPC64_CPU := 970
+    QEMUFLAGS := -machine mac99 -cpu 970 -nographic -m 128M \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
+                 -device virtio-blk-pci,drive=hd0,disable-modern=on \
+                 -netdev $(QEMU_USER_NET) \
+                 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
+  endif
+  ARCHFLAGS       := -mcpu=$(PPC64_CPU) -mabi=elfv2 -msoft-float -mbig-endian
+  USER_AFLAGS     := -mcpu=$(PPC64_CPU) -mabi=elfv2 -mno-altivec -mbig-endian
+  USER_PIE_AFLAGS := -mcpu=$(PPC64_CPU) -mabi=elfv2 -mno-altivec -mbig-endian
   USER_LD     := user/user64.ld
   RIVR_TARGET := ppc64-krnl
   QEMU        := qemu-system-ppc64
-  QEMUFLAGS   := -machine mac99 -cpu 970 -nographic -m 128M \
+else ifeq ($(ARCH),ppc64le)
+  PLATFORM    ?= pseries
+  TRIPLE      := powerpc64le-unknown-none-elf
+  USER_TRIPLE := powerpc64le-unknown-none-elf
+  ARCHFLAGS       := -mcpu=power8 -mabi=elfv2 -msoft-float -mlittle-endian
+  USER_AFLAGS     := -mcpu=power8 -mabi=elfv2 -mno-altivec -mlittle-endian
+  USER_PIE_AFLAGS := -mcpu=power8 -mabi=elfv2 -mno-altivec -mlittle-endian
+  USER_LD     := user/user64.ld
+  RIVR_TARGET :=
+  QEMU        := qemu-system-ppc64
+  QEMUFLAGS   := -machine pseries -cpu power8 -nographic -m 256M \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
                  -netdev $(QEMU_USER_NET) \
@@ -145,7 +170,7 @@ else ifeq ($(ARCH),x86_64)
                  -netdev $(QEMU_USER_NET) \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 else
-  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, x86, x86_64, ppc, ppc64, mips64, sparc64)
+  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc64)
 endif
 
 KERN_DIR := build/$(ARCH)/kern
@@ -156,6 +181,9 @@ LIBC_LIB := build/$(ARCH)/libc.a
 LIBCXX_LIB := build/$(ARCH)/libcxx.a
 BUILD_DIR := build/$(ARCH)-$(PLATFORM)
 HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
+ifeq ($(ARCH),ppc64le)
+HAL_DIR     := hal/ppc64/$(PLATFORM)
+endif
 ifeq ($(ARCH):$(PLATFORM),aarch64:pine-a64-plus)
 # The Pine A64+ uses the ARM64 HAL with an Allwinner board configuration.
 HAL_DIR := hal/aarch64/qemu-virt
@@ -1469,7 +1497,7 @@ rivr/build/rivr:
 
 $(USER_DIR)/hello_rivr.elf: user/rivr/hello.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
-	rivr/build/rivr --target $(RIVR_TARGET) -O2 $< -o $@
+	$(if $(RIVR_TARGET),rivr/build/rivr --target $(RIVR_TARGET) -O2 $< -o $@,rm -f $@ && touch $@)
 
 $(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h include/fs/ext2.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -2277,7 +2305,7 @@ BOOT_STRIP ?= llvm-strip
 BOOT_ELFS := $(patsubst $(USER_DIR)/%,$(USER_DIR)/boot/%,$(USER_ELFS))
 $(USER_DIR)/boot/%.elf: $(USER_DIR)/%.elf
 	@mkdir -p $(dir $@)
-	$(BOOT_STRIP) -o $@ $<
+	@if [ -s $< ]; then $(BOOT_STRIP) -o $@ $<; else cp $< $@; fi
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(BOOT_ELFS) assets/font8x16.psf assets/font8x8.psf
 	@mkdir -p $(dir $@)

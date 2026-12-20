@@ -224,13 +224,11 @@ void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c, ByteQueue* rx_stage = n
 bool g_com1_absent = false;
 
 void hw_write(const abi::ConsoleDevInfo& dev, const char* s, size_t len, ByteQueue* rx_stage = nullptr) {
-#if defined(__i386__) || defined(__x86_64__)
-    if (g_com1_absent && g_klog_fd >= 0 && g_cons_ring && dev.kind == abi::kConsoleCom1Io && len > 0) {
+    if ((dev.kind == 0 || g_com1_absent) && g_klog_fd >= 0 && g_cons_ring && len > 0) {
         (void)usr::ring_call(*g_cons_ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_klog_fd),
                                                          reinterpret_cast<uintptr_t>(s), len, 0, 29));
         return;
     }
-#endif
     for (size_t i = 0; i < len; ++i) {
         if (s[i] == '\n') hw_putc_raw(dev, '\r', rx_stage);
         hw_putc_raw(dev, s[i], rx_stage);
@@ -852,6 +850,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     uarts[0].present = true;
     uarts[0].tty.echo = true;
     g_cons_ring = &ring;
+    if (dev.kind == 0) {
+        g_klog_fd = usr::p9_open(ring, "/dev/klog", abi::kOpenWrite);
+    }
 #if defined(__i386__) || defined(__x86_64__)
     if (dev.kind == abi::kConsoleCom1Io && dev.io_port != 0) {
         uint8_t lsr = 0;
@@ -914,9 +915,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     ptys.init(ring);
 
     // From here the kernel hands its log lines to us instead of writing the UART itself.
-    // When COM1 is absent we mirror /dev/cons to /dev/klog (VGA text), so leave /dev/kcons unopened to avoid a loop.
+    // When output mirrors to /dev/klog (absent COM1 or HAL console), leave /dev/kcons unopened to avoid a loop.
     const bool screen_keyboard = dev.flags & abi::kConsoleScreenKeyboard;
-    const int32_t kcons_fd = g_com1_absent ? -1 : usr::p9_open(ring, "/dev/kcons",
+    const int32_t kcons_fd = (g_klog_fd >= 0) ? -1 : usr::p9_open(ring, "/dev/kcons",
         abi::kOpenRead | (screen_keyboard ? abi::kOpenWrite : 0u));
     auto write_screen = [&](const char* text, size_t n) {
         if (!screen_keyboard || kcons_fd < 0) return;

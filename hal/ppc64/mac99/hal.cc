@@ -650,10 +650,10 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
 
     init_ppc64_mmu();
 
-    // 128 MiB RAM: reserve [0x00000000, 0x02000000) (32 MiB for vectors + kernel), usable = 96 MiB.
+    // 128 MiB RAM: reserve [0x00000000, 0x02800000) (40 MiB for vectors + kernel), usable = 88 MiB.
     g_mem_regions[0] = hal::MemRegion{
-        .base = 0x02000000ULL,
-        .size = 96ULL * 1024 * 1024,
+        .base = 0x02800000ULL,
+        .size = 88ULL * 1024 * 1024,
         .kind = hal::kMemUsable,
         .reserved = 0,
     };
