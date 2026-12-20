@@ -1159,12 +1159,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         q.op = static_cast<uint32_t>(abi::DrmOp::kGetResources);
                         abi::DrmResp r{};
                         if (drm_call(ring, static_cast<uint32_t>(shm_id), shm_buf, q, &r) &&
-                            r.handle == abi::kDrmHandleScanout && r.width && r.height &&
-                            (width != r.width || height != r.height || pitch != r.pitch)) {
-                            close_fd(ring, gpu_status);
-                            gpu_status = -1;
-                            gpu_gone = true;
-                            continue;
+                            r.handle == abi::kDrmHandleScanout && r.width && r.height) {
+                            const uint32_t eff_pitch = (r.pitch >= r.width * 4u) ? r.pitch : (r.width * 4u);
+                            if (width != r.width || height != r.height || pitch != eff_pitch) {
+                                close_fd(ring, gpu_status);
+                                gpu_status = -1;
+                                gpu_gone = true;
+                                continue;
+                            }
                         }
                     }
                     wake_at(mode_at);

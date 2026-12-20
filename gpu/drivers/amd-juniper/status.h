@@ -50,11 +50,18 @@ inline void status(FbDev* fb, gpu::Vec<char>& out) {
     auto read = [base](uintptr_t offset) {
         return abi::le32_to_cpu(*reinterpret_cast<const volatile uint32_t*>(base + offset));
     };
-    auto field = [&](const char* name, int value) {
+    auto field = [&](const char* name, uint32_t value) {
+        char buf[16];
+        const size_t n = usr::append_uint(buf, 0, value);
+        (void)out.append(name, usr::cstr_len(name));
+        (void)out.append(buf, n);
+    };
+    auto signed_field = [&](const char* name, int value) {
         char buf[16];
         size_t n = 0;
+        const uint32_t mag = value < 0 ? (0u - static_cast<uint32_t>(value)) : static_cast<uint32_t>(value);
         if (value < 0) buf[n++] = '-';
-        n = usr::append_uint(buf, n, value < 0 ? -value : value);
+        n = usr::append_uint(buf, n, mag);
         (void)out.append(name, usr::cstr_len(name));
         (void)out.append(buf, n);
     };
@@ -166,7 +173,7 @@ inline void status(FbDev* fb, gpu::Vec<char>& out) {
         const int offset = int(((thermal >> 5) & 0x1ffu) ^ 0x100u) - 256;
         const int temp = int(ts0 & 0x3ffu) / 2 + offset;
         if (temp >= 0) hex(" edge_c=", unsigned(temp));
-        field(" gpu_temp=", temp);
+        signed_field(" gpu_temp=", temp);
     }
 
     const uint32_t pm = read(0x63c), sclk = read(0x644), mclk = read(0x648);
@@ -182,7 +189,7 @@ inline void status(FbDev* fb, gpu::Vec<char>& out) {
     if (!(pll & 0xbu) && (mux & 0x1ffu) == 2 && post && feedback != UINT32_MAX) {
         const auto divider = 16384u * ref * post;
         const uint64_t fbdiv = feedback & 0x3ffffffu;
-        field(" sclk_mul_x1000=", int(fbdiv * 1000 / divider));
+        field(" sclk_mul_x1000=", static_cast<uint32_t>(fbdiv * 1000 / divider));
         if (known && fbdiv && pll == read(0x600) && mux == read(0x604) && feedback == read(0x608))
             hex(" gfx_mhz=", uint32_t((fbdiv * 27 + divider/2) / divider));
     }

@@ -126,6 +126,7 @@ inline bool lower(const P::State& st, S::Module& m, uint32_t& emits, bool serial
             }
     emits = 0;
     auto capture = [&](const Module& stage, uint32_t base, uint32_t stream = 0) {
+        if (stream >= kMaxVertexStreams) return false;
         const auto cursor = rsrc(counts, swz_rep(stream));
         if (serial) {
             m.emit(Op::kULt, scalar(tmp), rsrc(limit), imm(gs->gs_max_vertices));

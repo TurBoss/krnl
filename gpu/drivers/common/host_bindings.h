@@ -18,6 +18,9 @@ inline bool active_graphics_stage(const gpu::pipe::State& st, uint32_t stage) {
 // when the software renderer cannot use a single linear aperture.
 struct HostBindings {
     gpu::pipe::State* copy = nullptr;
+    HostBindings() = default;
+    HostBindings(const HostBindings&) = delete;
+    HostBindings& operator=(const HostBindings&) = delete;
     ~HostBindings() { gpu::destroy(copy); }
 
     bool resolve(const FbDev& dev, const gpu::pipe::State& st, gpu::pipe::Dispatch* dispatch = nullptr) {

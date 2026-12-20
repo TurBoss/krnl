@@ -1201,7 +1201,8 @@ int32_t buf_copy(fb::FbDev* dev, FileId file, uint32_t dh, uint32_t doff, uint32
         reason_clear(dev);
         return dev->pipe_copy(dev, d.vram + doff, s.vram + soff, n) ? 0 : refused(dev, kOpCopy, true);
     }
-    if (hw_mode(dev) && d.in_vram && s.in_vram && dev->pipe_copy_rows &&
+    if (hw_mode(dev) && d.in_vram && s.in_vram && dev->pipe_copy_rows && n > 0 &&
+        (d.vram + doff + n <= s.vram + soff || s.vram + soff + n <= d.vram + doff) &&
         dev->pipe_copy_rows(dev, d.vram + doff, n, s.vram + soff, n, n, 1)) return 0;
     if (dev->hw_lost) return abi::kErrReset;
     if (!d.cpu || !s.cpu) return abi::kErrNotImpl;
@@ -1753,7 +1754,7 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
     HostStencil stencil(dev, pc.st);
     ++g_pipe_sw_draws;
     fb::HostBindings host;
-    if (!host.resolve(*dev, pc.st) ||
+    if ((sm.base && !host.resolve(*dev, pc.st)) ||
         !g_sw_backend.draw(host.copy ? nullptr : sm.base, host.copy ? UINT64_MAX : sm.extent,
                            host.copy ? *host.copy : pc.st, d, samples, count ? &prims : nullptr)) return abi::kErrInval;
     for (uint32_t i = 0; i < shader::kMaxVertexStreams; ++i) {
@@ -1880,7 +1881,7 @@ int32_t run_dispatch(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Di
     fb::HostBindings host;
     auto dp = d;
     SwMem cpu = sm;
-    if (!host.resolve(*dev, pc.st, &dp)) return abi::kErrInval;
+    if (sm.base && !host.resolve(*dev, pc.st, &dp)) return abi::kErrInval;
     if (host.copy) cpu.base = nullptr, cpu.extent = UINT64_MAX;
     QueryObj* q = pc.active(abi::PipeQueryType::kCsInvocations);
     const uint64_t invocations = q ? cs_invocations(pc.st, d, args) : 0;

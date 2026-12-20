@@ -43,7 +43,7 @@ struct StageCode {
         const uint64_t off = u.offset;
         unsigned val;
         if (off+4 > b.bytes) { error = "GL3 cb range"; return 0; }
-        if (b.cpu) __builtin_memcpy(&val, b.cpu+off, 4);
+        if (b.cpu) val = abi::rd_le32(b.cpu + off);
         else if (pixels && heap_start && b.mem.vram >= heap_start && !(b.mem.vram & 3) &&
                  off+4 <= b.mem.size && b.mem.vram <= vram && b.mem.size <= vram-b.mem.vram)
             val = abi::le32_to_cpu(pixels[(b.mem.vram+off)/4]);

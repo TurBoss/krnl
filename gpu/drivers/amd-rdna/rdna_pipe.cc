@@ -124,6 +124,16 @@ struct Layout {
             Range& dst = ranges[sb.binding];
             for (const auto& r : ranges)
                 if (r.direct && r.ptr == ptr && r.size == m.size) {
+                    if (sb.writes && !r.writes) {
+                        bool conflict = false;
+                        for (const auto& o : ranges)
+                            if (o.size && !(o.direct && o.ptr == ptr && o.size == m.size) &&
+                                ptr < o.ptr + o.size && o.ptr < ptr + m.size) {
+                                conflict = true;
+                                break;
+                            }
+                        if (conflict) return false;
+                    }
                     dst = r;
                     dst.writes = sb.writes;
                     break;

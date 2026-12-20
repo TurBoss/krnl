@@ -1102,8 +1102,12 @@ bool compile_vertex(Isa target, const gpu::pipe::State& st, const uint8_t* fs_in
             const auto& o = ir.outputs[n];
             uint32_t width = o.sem == S::Sem::kPosition ? 4 : 1;
             for (const auto& i : ir.code)
-                if (i.dst.file == S::File::kOutput && i.dst.index == n && i.dst.mask)
-                    while (i.dst.mask >> width) ++width;
+                if (i.dst.file == S::File::kOutput && i.dst.index == n && i.dst.mask) {
+                    const uint32_t m = S::double_result(i.op)
+                        ? (((i.dst.mask & 1u) ? 3u : 0u) | ((i.dst.mask & 2u) ? 12u : 0u))
+                        : i.dst.mask;
+                    while (m >> width) ++width;
+                }
             for (uint32_t i = 0; i < st.so.ndecl; ++i) {
                 const auto& c = st.so.decl[i];
                 if (o.sem == c.sem && o.index == c.index && width < c.first + c.count) width = c.first + c.count;

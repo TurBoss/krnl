@@ -79,8 +79,11 @@ static void juniper_display(juniper::Device& d) {
     d.hw_set_mode = [](FbDev* self, uint32_t w, uint32_t h, uint32_t bpp) {
         auto& dev = *static_cast<juniper::Device*>(self);
         const auto* t = juniper::timing(w, h);
-        if (bpp != 32 || !t || (!dev.force_modes && !dev.sink.supports(w, h))) return false;
+        if (bpp != 32 || !t) return false;
         if (w == dev.width && h == dev.height) return true;
+        if (!dev.force_modes && !dev.sink.supports(w, h)) return false;
+        // Memory DPM switches MCLK against the fixed 1024x768 CRTC0 vblank timing.
+        if ((mmio_r32(dev.mmio, 0x63c) & 1u) && !(mmio_r32(dev.mmio, 0x648) & (1u << 5))) return false;
         if (dev.batch.draws || (dev.queue && !(mmio_r32(dev.mmio, 0xd034) & 1))) return false;
         return juniper_mode(dev, *t);
     };
