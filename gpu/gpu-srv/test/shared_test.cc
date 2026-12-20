@@ -186,6 +186,13 @@ void loss_during_write() {
     auto upload = [&] { return c.submit({a.handle, 0, 4, 42}, GpuCmdOp::kBufWrite); };
     g_card.pipe_write = [](fb::FbDev*, uint64_t, const void*, uint32_t) { return false; };
     check(upload() == abi::kErrInval, "ordinary write failure preserves the error");
+    const auto flush = g_card.pipe_raster_flush;
+    g_card.pipe_raster_flush = [](fb::FbDev*, bool) { return false; };
+    check(upload() == abi::kErrInval, "ordinary flush failure preserves the error");
+    g_card.pipe_raster_flush = [](fb::FbDev* d, bool) { d->hw_lost = true; return false; };
+    check(upload() == abi::kErrReset && !mock::g_kernel.shm[a.shm_id][0], "failed final flush preserves device loss");
+    g_card.pipe_raster_flush = flush;
+    g_card.hw_lost = false;
     g_card.pipe_write = nullptr;
     g_card.hw_wait_idle = [](fb::FbDev* d) { d->hw_lost = true; };
     check(upload() == abi::kErrReset && !mock::g_kernel.shm[a.shm_id][0], "lost wait stops shared write");

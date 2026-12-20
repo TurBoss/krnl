@@ -538,8 +538,7 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
             if (const int32_t r = gpusrv::pipe_exec(dev, *cctx.pipe, cctx.file, cmd, words, &slice, payload,
                                                     (shared && payload) ? cs_shm_id : 0u, payload_shm_off)) {
                 off += size_t{words} * 4u;
-                // A failed flush or wait during a pipe command can lose the device.
-                return dev->hw_lost && r == abi::kErrInval ? abi::kErrReset : r;
+                return r;
             }
         } else if (gpusrv::is_2d_op(op)) {
             if (const int32_t r = gpusrv::exec_2d(dev, cctx.file, cmd, words)) return r;
@@ -1102,9 +1101,12 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
 // command stream. Only fully captured private attachments can survive.
 int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes, size_t& off, bool resume, bool shared,
                     uint32_t cs_shm_id, uint64_t cs_shm_base_off) {
+    const bool lost = dev && dev->hw_lost;
     const int32_t result = run_drm_cs(dev, cctx, cs, cs_bytes, off, resume, shared, cs_shm_id, cs_shm_base_off);
-    if (dev && dev->pipe_raster_flush && !dev->pipe_raster_flush(dev, result == 0)) return abi::kErrInval;
-    return result;
+    const bool flushed = !dev || !dev->pipe_raster_flush || dev->pipe_raster_flush(dev, result == 0);
+    // A wait or the final flush can lose the device. Preserve reset errors across cleanup.
+    if (result == abi::kErrReset || (!lost && dev && dev->hw_lost)) return abi::kErrReset;
+    return flushed ? result : abi::kErrInval;
 }
 
 
