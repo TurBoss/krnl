@@ -155,6 +155,9 @@ struct Ext2Fs {
     uint32_t gd_blocks;
     size_t   gd_map_bytes;
     bool     sb_gd_dirty;
+    bool     trim_disabled;
+    uint32_t trim_start;
+    uint32_t trim_count;
 
     struct InodeRaw {
         uint8_t raw[128];
@@ -380,6 +383,7 @@ struct Ext2Fs {
     }
 
     uint32_t alloc_block() {
+        if (trim_count) flush_trim();
         static uint8_t bm[4096];
         for (uint32_t g = 0; g < num_groups; ++g) {
             if (gd_free_blocks(g) == 0) continue;
@@ -408,6 +412,21 @@ struct Ext2Fs {
         return 0;
     }
 
+    void flush_trim() {
+        if (!trim_count) return;
+        const uint32_t s = trim_start, n = trim_count;
+        trim_start = 0;
+        trim_count = 0;
+        if (trim_disabled || g_use_mem_disk || blk_fd < 0) return;
+        const abi::BlkDiscardRange r{static_cast<uint64_t>(s) * block_size,
+                                     static_cast<uint64_t>(n) * block_size};
+        abi::Sqe q = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(blk_fd),
+                                   reinterpret_cast<uintptr_t>(&r), sizeof(r), 0, 303);
+        q.flags = abi::kSqeFlagWaitReply;
+        q.aux[1] = abi::kBlkDiscard;
+        if (usr::call_service(*ring, q) == abi::kErrNotImpl) trim_disabled = true;
+    }
+
     void free_block(uint32_t blk) {
         if (blk < first_data_block || blk >= blocks_count || blocks_per_group == 0) return;
         const uint32_t rel = blk - first_data_block;
@@ -424,6 +443,15 @@ struct Ext2Fs {
             set_gd_free_blocks(g, static_cast<uint16_t>(gd_free_blocks(g) + 1u));
             sb_gd_dirty = true;
             blk_cache.invalidate(blk);
+            if (!trim_disabled && !g_use_mem_disk) {
+                if (trim_count > 0u && blk == trim_start + trim_count) {
+                    ++trim_count;
+                } else {
+                    flush_trim();
+                    trim_start = blk;
+                    trim_count = 1u;
+                }
+            }
         }
     }
 
@@ -1229,6 +1257,7 @@ struct Ext2Fs {
     }
 
     bool fsync_all() {
+        flush_trim();
         bool ok = !sb_gd_dirty || flush_super_and_gd();
         if (!blk_cache.flush_all([&](uint64_t blk, uint8_t* data) {
                 return blk_io_direct(true, static_cast<uint32_t>(blk), data);
@@ -2299,6 +2328,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
 
     send_reply:
+        if (fs.trim_count) fs.flush_trim();
         if (ch && ch->err == 0 && is_linked) {
             if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
                 if (reply_status >= 0) ch->fid = static_cast<uint32_t>(reply_status);

@@ -199,6 +199,13 @@ enum AdviseOp : uint32_t {
 
 // A read of length 0 on a disk writes out what blk-srv has cached of it; at this position (aux[1]) the drive does it with its own cache, too.
 constexpr uint64_t kBlkSyncDrive = 1ull << 62;
+// A write at this position (aux[1]) discards (TRIMs) byte ranges described by BlkDiscardRange[] in the payload.
+constexpr uint64_t kBlkDiscard = 1ull << 61;
+
+struct BlkDiscardRange {
+    uint64_t offset; // byte offset relative to disk or partition
+    uint64_t length; // byte length to discard
+};
 
 enum SqeFlags : uint8_t {
     kSqeFlagShm       = 1u << 0, // Zero-copy read/write: aux[0] = shm_id, offset = byte offset

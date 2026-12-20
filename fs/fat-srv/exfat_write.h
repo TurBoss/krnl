@@ -175,12 +175,24 @@ struct WritableVolume : Volume {
         if (keep >= n) return true;
         uint32_t c = at(disk, f, keep);
         if (keep && !f.contiguous && !link(disk, at(disk, f, keep - 1), kEnd)) return false;
+        uint32_t run_start = 0, run_len = 0;
         for (uint32_t i = keep; i < n; ++i) {
             const uint32_t following = next(disk, c, f.contiguous);
-            if (bit(disk, c, 0) != 1 || (!f.contiguous && !link(disk, c, 0))) return false;
+            if (bit(disk, c, 0) != 1 || (!f.contiguous && !link(disk, c, 0))) {
+                if (run_len > 0u) disk.discard_sectors(sector(run_start), run_len * sectors);
+                return false;
+            }
             if (c < hint) hint = c;
+            if (run_len > 0u && c == run_start + run_len) {
+                ++run_len;
+            } else {
+                if (run_len > 0u) disk.discard_sectors(sector(run_start), run_len * sectors);
+                run_start = c;
+                run_len = 1u;
+            }
             c = following;
         }
+        if (run_len > 0u) disk.discard_sectors(sector(run_start), run_len * sectors);
         if (!keep) {
             f.first_clus = 0;
             f.contiguous = false;

@@ -143,6 +143,7 @@ struct Fat32Fs {
     uint32_t max_clus;
     uint32_t alloc_hint;
     bool     mounted;
+    bool     trim_disabled;
     bool space_known;
     uint32_t free_clusters;
 
@@ -407,15 +408,46 @@ struct Fat32Fs {
         return added != 0u && fat_set(current, added) ? added : 0u;
     }
 
+    void discard_sectors(uint32_t s0, uint32_t scount) {
+        if (trim_disabled || scount == 0u || blk_fd < 0) return;
+        const uint32_t s1 = s0 + scount;
+        for (size_t i = 0; i < kCacheSlots; ++i) {
+            if (cache_valid[i] && cache_sec[i] >= s0 && cache_sec[i] < s1) {
+                cache_valid[i] = false;
+                cache_dirty[i] = false;
+            }
+        }
+        const abi::BlkDiscardRange r{static_cast<uint64_t>(s0) * 512u,
+                                     static_cast<uint64_t>(scount) * 512u};
+        abi::Sqe q = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(blk_fd),
+                                   reinterpret_cast<uintptr_t>(&r), sizeof(r), 0, 303);
+        q.flags = abi::kSqeFlagWaitReply;
+        q.aux[1] = abi::kBlkDiscard;
+        if (usr::call_service(*ring, q) == abi::kErrNotImpl) trim_disabled = true;
+    }
+
+    void discard_clusters(uint32_t start_clus, uint32_t count) {
+        discard_sectors(clus_to_sec(start_clus), count * sec_per_clus);
+    }
+
     void free_chain(uint32_t start_clus) {
         uint32_t c = start_clus;
         uint32_t guard = 0;
+        uint32_t run_start = 0, run_len = 0;
         while (c >= 2u && c < max_clus && guard++ < max_clus) {
             const uint32_t next = fat_get(c);
             fat_set(c, 0u);
+            if (run_len > 0u && c == run_start + run_len) {
+                ++run_len;
+            } else {
+                if (run_len > 0u) discard_clusters(run_start, run_len);
+                run_start = c;
+                run_len = 1u;
+            }
             if (next >= kFatEoc || next < 2u) break;
             c = next;
         }
+        if (run_len > 0u) discard_clusters(run_start, run_len);
     }
 
     // Lookup a single directory component inside dir_clus (handles both VFAT LFN and 8.3).

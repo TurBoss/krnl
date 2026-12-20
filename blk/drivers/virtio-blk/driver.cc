@@ -12,16 +12,26 @@ using usr::VirtqDesc;
 using usr::kVringDescFNext;
 using usr::kVringDescFWrite;
 
+constexpr uint32_t kVirtioBlkFDiscard = 1u << 13;
+constexpr uint32_t kVirtioBlkTDiscard = 11u;
+
 struct VirtioBlkReqHdr {
     uint32_t type;
     uint32_t reserved;
     uint64_t sector;
 };
 
+struct VirtioBlkDiscard {
+    uint64_t sector;
+    uint32_t num_sectors;
+    uint32_t flags;
+};
+
 struct VirtioBlkDev {
     BlkDev base;
     usr::VirtioTransport io;
     bool ready = false;
+    bool has_discard = false;
     uintptr_t modern_notify = 0;
     DmaMem mem;
     uintptr_t dma_va = 0;
@@ -66,7 +76,8 @@ struct VirtioBlkDev {
     // Resets the device and programs queue 0 over the already allocated DMA area.
     bool program() {
         io.reset();
-        if (!io.negotiate(0, io.bus == usr::VirtioBus::kPciModern)) return false;
+        has_discard = (io.dev_features(0) & kVirtioBlkFDiscard) != 0u;
+        if (!io.negotiate(has_discard ? kVirtioBlkFDiscard : 0u, io.bus == usr::VirtioBus::kPciModern)) return false;
         if (io.is_modern_or_mmio()) {
             const uint16_t qmax = io.queue_max(0);
             if (qmax >= 32u) qsz = 32;
@@ -286,6 +297,56 @@ bool vblk_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
     return *stat == 0;
 }
 
+bool vblk_discard(BlkDev* self, abi::IoRing& ring, uint64_t sector, uint64_t count) {
+    auto* d = reinterpret_cast<VirtioBlkDev*>(self);
+    if (!d->ready || !d->has_discard) return false;
+    auto* desc = reinterpret_cast<volatile VirtqDesc*>(d->dma_va + 0x000);
+    auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->dma_va + d->avail_off + 2);
+    auto* avail_ring = reinterpret_cast<volatile uint16_t*>(d->dma_va + d->avail_off + 4);
+    auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->dma_va + d->used_off + 2);
+    auto* hdr  = reinterpret_cast<volatile VirtioBlkReqHdr*>(d->dma_va + d->buf_off);
+    auto* seg  = reinterpret_cast<volatile VirtioBlkDiscard*>(d->dma_va + d->buf_off + 0x100);
+    auto* stat = reinterpret_cast<volatile uint8_t*>(d->dma_va + d->buf_off + 0x300);
+
+    while (count > 0u) {
+        const uint32_t chunk = (count > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(count);
+        hdr->type = kVirtioBlkTDiscard;
+        hdr->reserved = 0;
+        hdr->sector = 0;
+        seg->sector = abi::cpu_to_le64(sector);
+        seg->num_sectors = abi::cpu_to_le32(chunk);
+        seg->flags = 0;
+        *stat = 0xFF;
+
+        desc[0].addr  = d->dma_pa + d->buf_off;
+        desc[0].len   = sizeof(VirtioBlkReqHdr);
+        desc[0].flags = kVringDescFNext;
+        desc[0].next  = 1;
+
+        desc[1].addr  = d->dma_pa + d->buf_off + 0x100;
+        desc[1].len   = sizeof(VirtioBlkDiscard);
+        desc[1].flags = kVringDescFNext;
+        desc[1].next  = 2;
+
+        desc[2].addr  = d->dma_pa + d->buf_off + 0x300;
+        desc[2].len   = 1;
+        desc[2].flags = kVringDescFWrite;
+        desc[2].next  = 0;
+
+        avail_ring[d->avail_idx % d->qsz] = 0;
+        blk_mb();
+        *avail_idx_ptr = ++d->avail_idx;
+        blk_mb();
+        d->notify_queue0();
+        if (!d->wait_completion(ring, used_idx_ptr)) return false;
+        blk_mb();
+        if (*stat != 0) return false;
+        sector += chunk;
+        count -= chunk;
+    }
+    return true;
+}
+
 void vblk_release(BlkDev* self, abi::IoRing& ring) {
     auto* d = reinterpret_cast<VirtioBlkDev*>(self);
     if (d->mem.bytes && d->stop(ring)) d->mem.free(ring);
@@ -299,6 +360,7 @@ void bind_ops(VirtioBlkDev& d, abi::IoRing& ring, uint32_t irq) {
     d.base.write_sector = vblk_write_sector;
     d.base.io_direct_batch = vblk_io_direct_batch;
     d.base.io_direct_sg = vblk_io_direct_sg;
+    if (d.has_discard) d.base.discard = vblk_discard;
     d.base.release = vblk_release;
     d.base.irq.claim(ring, irq);
 }

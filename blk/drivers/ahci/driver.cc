@@ -125,7 +125,7 @@ bool ahci_recover(AhciDev* d, abi::IoRing& ring) {
 
 // Runs one command in slot 0, without data if there are no segments.
 bool ahci_command(AhciDev* d, abi::IoRing& ring, uint8_t command, bool is_write, uint64_t sector, uint32_t nsecs, const SgSeg* segs,
-                  size_t seg_count) {
+                  size_t seg_count, uint8_t feature = 0) {
     if (!ahci_port_link_active(d->port)) return false;
 
     // A port that did not come back after an error gets another chance.
@@ -148,6 +148,7 @@ bool ahci_command(AhciDev* d, abi::IoRing& ring, uint8_t command, bool is_write,
     tbl->cfis[0]  = 0x27u; // FIS_TYPE_REG_H2D
     tbl->cfis[1]  = 0x80u; // Command bit = 1
     tbl->cfis[2]  = command;
+    tbl->cfis[3]  = feature;
     tbl->cfis[4]  = static_cast<uint8_t>(sector & 0xFFu);
     tbl->cfis[5]  = static_cast<uint8_t>((sector >> 8) & 0xFFu);
     tbl->cfis[6]  = static_cast<uint8_t>((sector >> 16) & 0xFFu);
@@ -203,6 +204,26 @@ bool ahci_exec_sg(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector,
 
 bool ahci_sync(BlkDev* self, abi::IoRing& ring) {
     return ahci_command(reinterpret_cast<AhciDev*>(self), ring, 0xEAu, false, 0, 0, nullptr, 0); // FLUSH CACHE EXT
+}
+
+bool ahci_discard(BlkDev* self, abi::IoRing& ring, uint64_t sector, uint64_t count) {
+    auto* d = reinterpret_cast<AhciDev*>(self);
+    auto* entries = reinterpret_cast<volatile uint64_t*>(d->dma_va + kBounceOff);
+    const SgSeg seg{d->dma_pa + kBounceOff, 512u};
+    while (count > 0u) {
+        size_t n = 0;
+        while (count > 0u && n < 64u) {
+            const uint32_t chunk = (count > 0xFFFFu) ? 0xFFFFu : static_cast<uint32_t>(count);
+            entries[n++] = abi::cpu_to_le64((static_cast<uint64_t>(chunk) << 48) | (sector & 0x0000FFFFFFFFFFFFULL));
+            sector += chunk;
+            count -= chunk;
+        }
+        while (n < 64u) entries[n++] = 0u;
+        blk_mb();
+        // ATA DATA SET MANAGEMENT (0x06), Feature 0x01 (TRIM), 1 x 512-byte range block.
+        if (!ahci_command(d, ring, 0x06u, true, 0, 1u, &seg, 1u, 0x01u)) return false;
+    }
+    return true;
 }
 
 bool ahci_exec_dma(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector, uint64_t phys_buf, uint32_t byte_len) {
@@ -319,6 +340,16 @@ AhciDev* ahci_attach(abi::IoRing& ring, const abi::PciDevInfo& pinfo, AhciDev& d
         d.base.release = ahci_release;
         return &d;
     }
+    // IDENTIFY DEVICE (0xEC): check word 169 bit 0 for ATA DATA SET MANAGEMENT TRIM support.
+    bool has_trim = false;
+    {
+        const SgSeg id_seg{d.dma_pa + kBounceOff, 512u};
+        if (ahci_command(&d, ring, 0xECu, false, 0, 0, &id_seg, 1u)) {
+            const auto* idw = reinterpret_cast<const volatile uint16_t*>(d.dma_va + kBounceOff);
+            has_trim = (abi::le16_to_cpu(idw[169]) & 0x0001u) != 0u;
+        }
+    }
+
     d.base.name = "ahci-sata";
     d.base.irq.claim(ring, pinfo.irq);
     d.base.max_dma_bytes = 65536u;
@@ -327,6 +358,7 @@ AhciDev* ahci_attach(abi::IoRing& ring, const abi::PciDevInfo& pinfo, AhciDev& d
     d.base.io_direct_batch = ahci_io_direct_batch;
     d.base.io_direct_sg = ahci_io_direct_sg;
     d.base.sync = ahci_sync;
+    if (has_trim) d.base.discard = ahci_discard;
     d.base.release = ahci_release;
     return &d;
 }

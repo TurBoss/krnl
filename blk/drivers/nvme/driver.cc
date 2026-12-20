@@ -288,6 +288,31 @@ bool nvme_sync(BlkDev* self, abi::IoRing& ring) {
     return nvme_execute_io(d, ring);
 }
 
+bool nvme_discard(BlkDev* self, abi::IoRing& ring, uint64_t sector, uint64_t count) {
+    auto* d = reinterpret_cast<NvmeDev*>(self);
+    if (!d->running) return false;
+    while (count > 0u) {
+        const uint32_t chunk = (count > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(count);
+        auto* range = reinterpret_cast<volatile uint32_t*>(d->data_va);
+        range[0] = 0u; // Context Attributes
+        range[1] = abi::cpu_to_le32(chunk);
+        range[2] = abi::cpu_to_le32(static_cast<uint32_t>(sector & 0xFFFFFFFFu));
+        range[3] = abi::cpu_to_le32(static_cast<uint32_t>(sector >> 32));
+        blk_mb();
+        NvmeSqe dsm{};
+        dsm.cdw0  = 0x09u; // NVM Dataset Management
+        dsm.nsid  = 1u;
+        dsm.prp1  = d->data_pa;
+        dsm.cdw10 = 0u;    // NR = 1 range (0-based)
+        dsm.cdw11 = 0x04u; // AD = Attribute Deallocate
+        (void)nvme_post(d->io, dsm);
+        if (!nvme_execute_io(d, ring)) return false;
+        sector += chunk;
+        count -= chunk;
+    }
+    return true;
+}
+
 constexpr size_t kMaxPages = kPrpEntriesPerSlot + 1u;
 
 // Adds the pages of a segment; 0 when it does not fit a page list.
@@ -440,6 +465,21 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
 
+    // Query Identify Controller (CNS=1) for ONCS bit 2 (Dataset Management / Deallocate).
+    bool has_dsm = false;
+    {
+        NvmeSqe idc{};
+        idc.cdw0  = 0x06u; // Admin Identify
+        idc.nsid  = 0u;
+        idc.prp1  = d.data_pa;
+        idc.cdw10 = 0x01u; // CNS = Identify Controller
+        (void)nvme_post(d.admin, idc);
+        if (nvme_execute(&d, ring, d.admin, kIoTimeoutMs)) {
+            const uint16_t oncs = abi::le16_to_cpu(*reinterpret_cast<const volatile uint16_t*>(d.data_va + 520u));
+            has_dsm = (oncs & 0x0004u) != 0u;
+        }
+    }
+
     d.base.name = "nvme-pci";
     d.base.max_dma_bytes = kMaxDmaBytes;
     d.base.max_copy_bytes = 4096u;
@@ -449,6 +489,7 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.io_direct_batch = nvme_io_direct_batch;
     d.base.io_direct_sg = nvme_io_direct_sg;
     d.base.sync = nvme_sync;
+    if (has_dsm) d.base.discard = nvme_discard;
     d.base.release = nvme_release;
     return &d.base;
 }

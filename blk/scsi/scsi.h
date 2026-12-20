@@ -31,6 +31,7 @@ constexpr uint8_t kScsiOpReadCapacity10 = 0x25u;
 constexpr uint8_t kScsiOpRead10         = 0x28u;
 constexpr uint8_t kScsiOpWrite10        = 0x2Au;
 constexpr uint8_t kScsiOpSyncCache10    = 0x35u;
+constexpr uint8_t kScsiOpUnmap          = 0x42u;
 constexpr uint8_t kScsiOpReadToc        = 0x43u;
 constexpr uint8_t kScsiOpGetConfig      = 0x46u;
 constexpr uint8_t kScsiOpReadDiscInfo   = 0x51u;

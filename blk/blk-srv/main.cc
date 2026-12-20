@@ -566,6 +566,45 @@ private:
 };
 
 char g_optical_reply[512]{};
+uint64_t g_trims = 0;
+uint64_t g_trim_sectors = 0;
+
+int32_t discard_ranges(const Disk& d, uint64_t first, uint64_t count, const abi::BlkDiscardRange* ranges, size_t n) {
+    if (!d.dev || !d.dev->discard) return abi::kErrNotImpl;
+    const uint32_t ss = d.sector_size();
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t off = ranges[i].offset;
+        const uint64_t len = ranges[i].length;
+        if (len < ss || off > ~uint64_t{0} - len) continue;
+        const uint64_t start_sec = (off + ss - 1u) / ss;
+        const uint64_t end_sec   = (off + len) / ss;
+        if (end_sec <= start_sec || start_sec >= count) continue;
+        const uint64_t clamped_end = end_sec < count ? end_sec : count;
+        const uint64_t lba = first + start_sec;
+        const uint64_t nsecs = clamped_end - start_sec;
+        // Flush any dirty boundary pages and drop cached pages overlapping the discarded range.
+        if (g_cache.ready()) {
+            const uint64_t b0 = lba * ss;
+            const uint64_t b1 = (lba + nsecs) * ss - 1u;
+            const uint64_t p0 = b0 / kPageBytes;
+            const uint64_t p1 = b1 / kPageBytes;
+            for (uint64_t p = p0; p <= p1; ++p) {
+                const uint64_t k = page_key(d, p);
+                const uint32_t slot = g_cache.peek(k);
+                if (slot != usr::kCacheNil) {
+                    const bool partial = (p == p0 && (b0 % kPageBytes) != 0) ||
+                                         (p == p1 && ((b1 + 1u) % kPageBytes) != 0);
+                    if (partial && g_cache.is_dirty(slot) && !g_cache.flush_key(k, write_page)) return abi::kErrIo;
+                    (void)g_cache.invalidate(k);
+                }
+            }
+        }
+        if (!d.dev->discard(d.dev, g_ring, lba, nsecs)) return abi::kErrIo;
+        ++g_trims;
+        g_trim_sectors += nsecs;
+    }
+    return abi::kErrOk;
+}
 
 int32_t read_ctl(const abi::IpcMsg& msg) {
     const usr::CacheStats& c = g_cache.stats();
@@ -576,6 +615,8 @@ int32_t read_ctl(const abi::IpcMsg& msg) {
     t.s(" slots=").u(c.slots).s(" bytes=").u(c.capacity_bytes).s(" bs=").u(first ? first->sector_size() : 512u);
     if (first && first->dev && first->dev->sectors) t.s(" sectors=").u(first->dev->sectors);
     if (first && first->dev && !first->dev->write_sector) t.s(" ro=1");
+    if (first && first->dev && first->dev->discard) t.s(" trim=1");
+    if (g_trims) t.s(" trims=").u(g_trims).s(" trim_sectors=").u(g_trim_sectors);
     for (const Disk* d : g_disks) if (d->number) t.s(" blk").u(d->number).s("=").s(d->name());
     if (g_optical_reply[0]) t.s(" optical=[").s(g_optical_reply).s("]");
     return t.s("\n").read(msg);
@@ -612,6 +653,26 @@ int32_t write_ctl(const abi::IpcMsg& msg) {
         const bool ok = d->dev->optical_cmd(d->dev, g_ring, text + i, clen, g_optical_reply, sizeof(g_optical_reply), &rlen);
         return ok ? len : static_cast<int32_t>(abi::kErrIo);
     }
+    if (text && msg.len > 5u && __builtin_memcmp(text, "trim ", 5u) == 0) {
+        size_t i = 5u;
+        auto parse_u64 = [&](uint64_t& out) -> bool {
+            while (i < msg.len && text[i] == ' ') ++i;
+            const size_t s = i;
+            uint64_t v = 0;
+            for (; i < msg.len && text[i] >= '0' && text[i] <= '9'; ++i) v = v * 10u + static_cast<uint64_t>(text[i] - '0');
+            if (i == s) return false;
+            out = v;
+            return true;
+        };
+        uint64_t num = 0, lba = 0, secs = 0;
+        if (!parse_u64(num) || !parse_u64(lba) || !parse_u64(secs) || !secs) return abi::kErrInval;
+        const Disk* d = find_disk(static_cast<uint32_t>(num));
+        if (!d || !d->dev) return abi::kErrNoEnt;
+        const uint64_t cap = d->dev->sectors ? d->dev->sectors : ~uint64_t{0} / d->sector_size();
+        const abi::BlkDiscardRange r{lba * d->sector_size(), secs * d->sector_size()};
+        const int32_t rc = discard_ranges(*d, 0, cap, &r, 1u);
+        return rc == abi::kErrOk ? len : rc;
+    }
     if (text && msg.len >= sizeof(kScan) - 1u && __builtin_memcmp(text, kScan, sizeof(kScan) - 1u) == 0)
         return update_disks(true) ? len : static_cast<int32_t>(abi::kErrNoMem);
     return sync_disks() ? len : static_cast<int32_t>(abi::kErrIo);
@@ -631,6 +692,12 @@ int32_t read_parts(const Disk& d, const abi::IpcMsg& msg) {
 int32_t read_write(const Disk& d, uint64_t first, uint64_t count, const abi::IpcMsg& msg) {
     const bool write = msg.op == static_cast<uint32_t>(abi::OpCode::kWrite);
     if (write && d.dev && !d.dev->write_sector) return abi::kErrPerm;
+    if (write && msg.file_offset == abi::kBlkDiscard) {
+        const char* payload = msg.shm_id ? client_data(msg) : (msg.len <= sizeof(msg.data) ? msg.data : nullptr);
+        if (!payload || !msg.len || (msg.len % sizeof(abi::BlkDiscardRange)) != 0u) return abi::kErrInval;
+        return discard_ranges(d, first, count, reinterpret_cast<const abi::BlkDiscardRange*>(payload),
+                              msg.len / sizeof(abi::BlkDiscardRange));
+    }
     if (!write && !msg.len) return (msg.file_offset == abi::kBlkSyncDrive ? sync_disk(d) : flush_disk(d)) ? 0 : static_cast<int32_t>(abi::kErrIo);
     if (!msg.len || msg.len > kRequestBytes) return abi::kErrInval;
     const uint32_t ss = d.sector_size();

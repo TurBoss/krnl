@@ -223,21 +223,45 @@ bool wait_ready(ScsiHba* hba, abi::IoRing& ring, uint8_t target) {
     }
 }
 
-bool read_capacity(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint64_t* sectors, uint32_t* block) {
+bool read_capacity(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint64_t* sectors, uint32_t* block, bool* lbpme = nullptr) {
+    if (lbpme) *lbpme = false;
     uint8_t cap[32]{};
+    if (hba->cdb16) {
+        uint8_t cdb16[16] = {kScsiOpServiceIn16, kScsiSaReadCapacity16};
+        cdb16[13] = sizeof(cap);
+        ScsiCmd c16 = make_cmd(cdb16, 16u, ScsiDir::kIn, cap, sizeof(cap));
+        if (scsi_exec(hba, ring, target, 0u, c16) && c16.moved >= 12u) {
+            *sectors = abi::rd_be64(cap) + 1u;
+            *block = abi::rd_be32(cap + 8);
+            if (lbpme && c16.moved >= 15u) *lbpme = (cap[14] & 0x80u) != 0u; // LBPME (UNMAP supported)
+            return true;
+        }
+    }
     const uint8_t cdb10[10] = {kScsiOpReadCapacity10};
     ScsiCmd c = make_cmd(cdb10, 10u, ScsiDir::kIn, cap, 8u);
     if (!scsi_exec(hba, ring, target, 0u, c) || c.moved < 8u) return false;
     const uint32_t last = abi::rd_be32(cap);
     *block = abi::rd_be32(cap + 4);
     *sectors = static_cast<uint64_t>(last) + 1u;
-    if (last != 0xFFFFFFFFu || !hba->cdb16) return true;
-    uint8_t cdb16[16] = {kScsiOpServiceIn16, kScsiSaReadCapacity16};
-    cdb16[13] = sizeof(cap);
-    c = make_cmd(cdb16, 16u, ScsiDir::kIn, cap, sizeof(cap));
-    if (!scsi_exec(hba, ring, target, 0u, c) || c.moved < 12u) return false;
-    *sectors = abi::rd_be64(cap) + 1u;
-    *block = abi::rd_be32(cap + 8);
+    return true;
+}
+
+bool scsi_discard(BlkDev* self, abi::IoRing& ring, uint64_t sector, uint64_t count) {
+    auto* d = reinterpret_cast<ScsiDiskDev*>(self);
+    if (d->read_only) return false;
+    while (count > 0u) {
+        const uint32_t chunk = (count > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(count);
+        uint8_t param[24]{};
+        abi::wr_be16(param + 0u, 22u); // UNMAP Data Length
+        abi::wr_be16(param + 2u, 16u); // UNMAP Block Descriptor Data Length
+        abi::wr_be64(param + 8u, sector);
+        abi::wr_be32(param + 16u, chunk);
+        const uint8_t cdb[10] = {kScsiOpUnmap, 0u, 0u, 0u, 0u, 0u, 0u, 0u, sizeof(param), 0u};
+        ScsiCmd c = make_cmd(cdb, 10u, ScsiDir::kOut, param, sizeof(param));
+        if (!scsi_exec(d->hba, ring, d->target, d->lun, c)) return false;
+        sector += chunk;
+        count -= chunk;
+    }
     return true;
 }
 
@@ -443,7 +467,8 @@ BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
         uint32_t block = 0;
         mmc::DiscInfo disc{};
         if (!wait_ready(hba, ring, t)) continue;
-        const bool got_cap = read_capacity(hba, ring, t, &native_blocks, &block);
+        bool lbpme = false;
+        const bool got_cap = read_capacity(hba, ring, t, &native_blocks, &block, &lbpme);
         if (is_cdrom) {
             auto exec_raw = [&](const uint8_t* cdb, uint8_t cdb_len, ScsiDir dir, void* buf, uint32_t blen) -> bool {
                 ScsiCmd mc = make_cmd(cdb, cdb_len, dir, buf, blen);
@@ -486,6 +511,7 @@ BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
         d->base.write_sector   = ro ? nullptr : scsi_write_sector;
         d->base.dma32          = hba->dma32;
         d->base.sync           = ro ? nullptr : scsi_sync;
+        if (!is_cdrom && !ro && lbpme) d->base.discard = scsi_discard;
         if (is_cdrom) {
             d->base.optical_cmd = scsi_optical_cmd;
             d->base.read_cdda = scsi_read_cdda;
