@@ -61,6 +61,39 @@ struct AcpiInfo {
     static constexpr size_t kMaxPrt = 32;
     uint32_t prt_count = 0;
     AcpiPrtEntry prt[kMaxPrt]{};
+
+    // ARM64 (SBSA/SBBR) ACPI fields: FADT ARM_BOOT_ARCH, MADT GIC, GTDT, SPCR
+    uint16_t arm_boot_arch = 0;       // bit 0 = PSCI_COMPLIANT, bit 1 = PSCI_USE_HVC
+    uint8_t  gic_version = 0;         // 2, 3, or 4 from MADT GICD
+    uint64_t gicd_base = 0;
+    uint64_t gicc_base = 0;
+    static constexpr size_t kMaxGicr = 4;
+    uint32_t gicr_count = 0;
+    uint64_t gicr_base[kMaxGicr]{};
+    uint32_t gicr_size[kMaxGicr]{};
+    uint64_t gic_its_base = 0;
+    uint32_t gtdt_el1_irq = 0;        // Non-secure EL1 physical timer GSIV (typically 30)
+    uint32_t gtdt_virt_irq = 0;       // Virtual timer GSIV (typically 27)
+    static constexpr size_t kMaxArchCpus = 64;
+    uint32_t arch_cpu_count = 0;
+    uint64_t arch_cpu_ids[kMaxArchCpus]{}; // ARM64 MPIDRs or RISC-V Hart IDs
+
+    // RISC-V 64 ACPI 6.6 fields: MADT RINTC/PLIC/APLIC, RHCT
+    uint64_t plic_base = 0;
+    uint32_t plic_size = 0;
+    uint32_t plic_sources = 0;
+    uint64_t aplic_base = 0;
+    uint32_t aplic_size = 0;
+    uint32_t aplic_sources = 0;
+    uint64_t rhct_timebase_hz = 0;
+
+    // SPCR (Serial Port Console Redirection — shared across x86, ARM64, RISC-V)
+    bool     spcr_valid = false;
+    uint8_t  spcr_iface = 0;          // 0=16550, 3=PL011, 5=SBSA, 0x12=16550-GAS
+    uint8_t  spcr_space = 0;          // GAS address space (0=MMIO, 1=IO)
+    uint8_t  spcr_access_size = 0;    // GAS access size (1=8b, 2=16b, 3=32b)
+    uint64_t spcr_base = 0;
+    uint32_t spcr_irq = 0;
 };
 
 namespace acpi_detail {
@@ -348,9 +381,9 @@ inline void walk_aml(const uint8_t* buf, size_t pos, size_t end, int depth, Acpi
     }
 }
 
-inline void parse_dsdt(uint64_t dsdt_pa, uint64_t max_phys, AcpiInfo& out) {
+inline void parse_dsdt(uint64_t dsdt_pa, uint64_t max_phys, AcpiInfo& out, uintptr_t direct_base = 0) {
     if (dsdt_pa == 0 || dsdt_pa + 36ULL > max_phys) return;
-    const auto* hdr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(dsdt_pa));
+    const auto* hdr = reinterpret_cast<const uint8_t*>(direct_base + static_cast<uintptr_t>(dsdt_pa));
     if (!sig_eq(hdr, "DSDT")) return;
     const uint32_t len = rd32(hdr + 4);
     if (len < 36u || len > 512u * 1024u || dsdt_pa + len > max_phys) return;
@@ -397,12 +430,70 @@ inline void parse_madt(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
             }
         } else if (type == 5u && rlen >= 12u) {
             out.lapic_base = rd64(tbl + off + 4u);
+        } else if (type == 0x0Bu && rlen >= 76u) {
+            // ARM64 GICC (GIC CPU Interface)
+            const uint32_t flags = rd32(tbl + off + 12u);
+            if ((flags & 1u) != 0u) {
+                ++out.cpu_count;
+                const uint64_t mpidr = rd64(tbl + off + 68u);
+                if (out.arch_cpu_count < AcpiInfo::kMaxArchCpus) {
+                    out.arch_cpu_ids[out.arch_cpu_count++] = mpidr;
+                }
+                const uint64_t gicc = rd64(tbl + off + 32u);
+                if (gicc != 0 && out.gicc_base == 0) out.gicc_base = gicc;
+                const uint64_t gicr = rd64(tbl + off + 60u);
+                if (gicr != 0 && out.gicr_count == 0) {
+                    out.gicr_base[0] = gicr;
+                    out.gicr_size[0] = 0x20000u;
+                    out.gicr_count = 1u;
+                }
+            }
+        } else if (type == 0x0Cu && rlen >= 24u) {
+            // ARM64 GICD (GIC Distributor)
+            out.gicd_base = rd64(tbl + off + 8u);
+            out.gic_version = tbl[off + 20u];
+        } else if (type == 0x0Eu && rlen >= 16u) {
+            // ARM64 GICR (GIC Redistributor Discovery Range)
+            const uint64_t rbase = rd64(tbl + off + 4u);
+            const uint32_t rlen_bytes = rd32(tbl + off + 12u);
+            if (rbase != 0 && rlen_bytes != 0 && out.gicr_count < AcpiInfo::kMaxGicr) {
+                out.gicr_base[out.gicr_count] = rbase;
+                out.gicr_size[out.gicr_count] = rlen_bytes;
+                ++out.gicr_count;
+            }
+        } else if (type == 0x0Fu && rlen >= 20u) {
+            // ARM64 GIC ITS
+            if (out.gic_its_base == 0) out.gic_its_base = rd64(tbl + off + 8u);
+        } else if (type == 0x18u && rlen >= 36u) {
+            // RISC-V RINTC (ACPI 6.6)
+            const uint32_t flags = rd32(tbl + off + 4u);
+            if ((flags & 1u) != 0u) {
+                ++out.cpu_count;
+                const uint64_t hart = rd64(tbl + off + 8u);
+                if (out.arch_cpu_count < AcpiInfo::kMaxArchCpus) {
+                    out.arch_cpu_ids[out.arch_cpu_count++] = hart;
+                }
+            }
+        } else if (type == 0x1Au && rlen >= 36u) {
+            // RISC-V APLIC (ACPI 6.6)
+            if (out.aplic_base == 0) {
+                out.aplic_sources = rd16(tbl + off + 12u);
+                out.aplic_base = rd64(tbl + off + 24u);
+                out.aplic_size = rd32(tbl + off + 32u);
+            }
+        } else if (type == 0x1Bu && rlen >= 36u) {
+            // RISC-V PLIC (ACPI 6.6)
+            if (out.plic_base == 0) {
+                out.plic_sources = rd16(tbl + off + 12u);
+                out.plic_base = rd64(tbl + off + 16u);
+                out.plic_size = rd32(tbl + off + 24u);
+            }
         }
         off += rlen;
     }
 }
 
-inline void parse_fadt(const uint8_t* tbl, uint32_t len, uint64_t max_phys, AcpiInfo& out) {
+inline void parse_fadt(const uint8_t* tbl, uint32_t len, uint64_t max_phys, AcpiInfo& out, uintptr_t direct_base = 0) {
     if (len >= 68u) {
         const uint32_t pm1a = rd32(tbl + 64u);
         if (pm1a != 0 && pm1a < 0x10000u) out.pm1a_cnt = static_cast<uint16_t>(pm1a);
@@ -438,6 +529,9 @@ inline void parse_fadt(const uint8_t* tbl, uint32_t len, uint64_t max_phys, Acpi
             if (out.reset_addr != 0) out.reset_supported = true;
         }
     }
+    if (len >= 131u) {
+        out.arm_boot_arch = rd16(tbl + 129u);
+    }
     uint64_t dsdt_pa = 0;
     if (len >= 148u) {
         const uint64_t x_dsdt = rd64(tbl + 140u);
@@ -446,7 +540,28 @@ inline void parse_fadt(const uint8_t* tbl, uint32_t len, uint64_t max_phys, Acpi
     if (dsdt_pa == 0 && len >= 44u) {
         dsdt_pa = rd32(tbl + 40u);
     }
-    if (dsdt_pa != 0) parse_dsdt(dsdt_pa, max_phys, out);
+    if (dsdt_pa != 0) parse_dsdt(dsdt_pa, max_phys, out, direct_base);
+}
+
+inline void parse_spcr(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
+    if (len < 64u) return;
+    out.spcr_iface = tbl[36u];
+    out.spcr_space = tbl[40u];
+    out.spcr_access_size = tbl[43u];
+    out.spcr_base = rd64(tbl + 44u);
+    out.spcr_irq = rd32(tbl + 54u);
+    out.spcr_valid = (out.spcr_base != 0);
+}
+
+inline void parse_gtdt(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
+    if (len < 72u) return;
+    out.gtdt_el1_irq = rd32(tbl + 56u);
+    out.gtdt_virt_irq = rd32(tbl + 64u);
+}
+
+inline void parse_rhct(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
+    if (len < 48u) return;
+    out.rhct_timebase_hz = rd64(tbl + 40u);
 }
 
 inline void parse_mcfg(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
@@ -584,11 +699,39 @@ inline const char* acpi_dma_id(const uint8_t* aml, uint32_t len) {
     return nullptr;
 }
 
-// Parses ACPI RSDP -> XSDT/RSDT -> MADT/FADT/MCFG/HPET + DSDT AML into `out`.
-inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out) {
+// Finds the ACPI 2.0 RSDP physical address from a UEFI EFI_SYSTEM_TABLE (64-bit).
+inline uint64_t acpi_find_rsdp_efi(uint64_t systab_pa, uintptr_t direct_base = 0) {
+    if (!systab_pa) return 0;
+    const auto* st = reinterpret_cast<const uint8_t*>(direct_base + static_cast<uintptr_t>(systab_pa));
+    // EFI_SYSTEM_TABLE_SIGNATURE = "IBI SYST" (0x5453595320494249)
+    if (acpi_detail::rd64(st) != 0x5453595320494249ULL) return 0;
+    const uint64_t num_entries = acpi_detail::rd64(st + 104u);
+    const uint64_t cfg_pa = acpi_detail::rd64(st + 112u);
+    if (!cfg_pa || num_entries == 0 || num_entries > 256u) return 0;
+    const auto* entries = reinterpret_cast<const uint8_t*>(direct_base + static_cast<uintptr_t>(cfg_pa));
+    // EFI_ACPI_20_TABLE_GUID = {8868e871-e4f1-11d3-bc22-0080c73c8881}
+    constexpr uint64_t kGuid20Lo = 0x11d3e4f18868e871ULL;
+    constexpr uint64_t kGuid20Hi = 0x81883cc7800022bcULL;
+    // ACPI_TABLE_GUID (1.0) = {eb9d2d30-2d88-11d3-9a16-0090273fc14d}
+    constexpr uint64_t kGuid10Lo = 0x11d32d88eb9d2d30ULL;
+    constexpr uint64_t kGuid10Hi = 0x4dc13f279000169aULL;
+    uint64_t rsdp10 = 0;
+    for (uint64_t i = 0; i < num_entries; ++i) {
+        const uint8_t* e = entries + i * 24u;
+        const uint64_t lo = acpi_detail::rd64(e);
+        const uint64_t hi = acpi_detail::rd64(e + 8u);
+        const uint64_t tbl = acpi_detail::rd64(e + 16u);
+        if (lo == kGuid20Lo && hi == kGuid20Hi && tbl) return tbl;
+        if (lo == kGuid10Lo && hi == kGuid10Hi && tbl) rsdp10 = tbl;
+    }
+    return rsdp10;
+}
+
+// Parses ACPI RSDP -> XSDT/RSDT -> MADT/FADT/MCFG/HPET/SPCR/GTDT/RHCT + DSDT AML into `out`.
+inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out, uintptr_t direct_base = 0) {
     out = AcpiInfo{};
     if (rsdp_pa == 0 || rsdp_pa + 20ULL > max_phys) return false;
-    const auto* rsdp = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(rsdp_pa));
+    const auto* rsdp = reinterpret_cast<const uint8_t*>(direct_base + static_cast<uintptr_t>(rsdp_pa));
     if (!(rsdp[0] == 'R' && rsdp[1] == 'S' && rsdp[2] == 'D' && rsdp[3] == ' ' &&
           rsdp[4] == 'P' && rsdp[5] == 'T' && rsdp[6] == 'R' && rsdp[7] == ' ')) {
         return false;
@@ -607,7 +750,7 @@ inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out
         }
     }
     if (sdt_pa == 0 || sdt_pa + 36ULL > max_phys) return false;
-    const auto* sdt = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(sdt_pa));
+    const auto* sdt = reinterpret_cast<const uint8_t*>(direct_base + static_cast<uintptr_t>(sdt_pa));
     const uint32_t sdt_len = acpi_detail::rd32(sdt + 4u);
     if (sdt_len < 36u || sdt_len > 65536u || sdt_pa + sdt_len > max_phys) return false;
     if (!acpi_detail::checksum_ok(sdt, sdt_len)) return false;
@@ -618,16 +761,22 @@ inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out
         const uint64_t tpa = use_xsdt ? acpi_detail::rd64(sdt + 36u + i * 8u)
                                       : static_cast<uint64_t>(acpi_detail::rd32(sdt + 36u + i * 4u));
         if (tpa == 0 || tpa + 36ULL > max_phys) continue;
-        const auto* tbl = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(tpa));
+        const auto* tbl = reinterpret_cast<const uint8_t*>(direct_base + static_cast<uintptr_t>(tpa));
         const uint32_t tlen = acpi_detail::rd32(tbl + 4u);
         if (tlen < 36u || tlen > 65536u || tpa + tlen > max_phys) continue;
         if (!acpi_detail::checksum_ok(tbl, tlen)) continue;
         if (acpi_detail::sig_eq(tbl, "APIC")) {
             acpi_detail::parse_madt(tbl, tlen, out);
         } else if (acpi_detail::sig_eq(tbl, "FACP")) {
-            acpi_detail::parse_fadt(tbl, tlen, max_phys, out);
+            acpi_detail::parse_fadt(tbl, tlen, max_phys, out, direct_base);
         } else if (acpi_detail::sig_eq(tbl, "MCFG")) {
             acpi_detail::parse_mcfg(tbl, tlen, out);
+        } else if (acpi_detail::sig_eq(tbl, "SPCR")) {
+            acpi_detail::parse_spcr(tbl, tlen, out);
+        } else if (acpi_detail::sig_eq(tbl, "GTDT")) {
+            acpi_detail::parse_gtdt(tbl, tlen, out);
+        } else if (acpi_detail::sig_eq(tbl, "RHCT")) {
+            acpi_detail::parse_rhct(tbl, tlen, out);
         } else if (acpi_detail::sig_eq(tbl, "DMAR")) {
             out.x2apic_opt_out = tlen >= 48u && (tbl[37u] & 2u) != 0u;
             out.dmar = tbl;
@@ -639,7 +788,9 @@ inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out
             acpi_detail::parse_hpet(tbl, tlen, out);
         }
     }
-    out.valid = (out.lapic_base != 0 || out.ecam_base != 0 || out.pm1a_cnt != 0 || out.hpet_base != 0);
+    out.valid = (out.lapic_base != 0 || out.ecam_base != 0 || out.pm1a_cnt != 0 || out.hpet_base != 0 ||
+                 out.gicd_base != 0 || out.plic_base != 0 || out.aplic_base != 0 || out.spcr_valid ||
+                 out.rhct_timebase_hz != 0);
     return out.valid;
 }
 

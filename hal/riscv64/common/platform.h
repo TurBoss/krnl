@@ -6,6 +6,7 @@
 
 #include "abi/endian.h"
 #include "abi/vdso.h"
+#include "../../common/acpi.h"
 #include "../../common/fdt_cpus.h"
 #include "../../common/fdt_platform.h"
 #include "abi/ring.h"
@@ -186,6 +187,33 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
     }
     // Without a description: a machine and a supervisor context for every hart.
     hw.plic_context = plic_context(plic_pairs, plic_len, hart_intc, static_cast<uint32_t>(2u * boot_hart + 1u));
+}
+
+// Populates RISC-V platform hardware (PLIC, RHCT timer, SPCR UART, MCFG ECAM) from ACPI 6.6 tables.
+inline bool read_platform_acpi(uint64_t rsdp_pa, uintptr_t direct_base, uint64_t boot_hart,
+                               Platform& hw, hal::AcpiInfo& out) {
+    if (!rsdp_pa || !hal::acpi_parse_tables(rsdp_pa, 0x10000000000ULL, out, direct_base)) return false;
+    if (out.plic_base != 0) {
+        hw.plic_base = static_cast<uintptr_t>(out.plic_base);
+        if (out.plic_sources != 0) hw.plic_irqs = out.plic_sources < 1023u ? out.plic_sources : 1023u;
+        hw.plic_context = static_cast<uint32_t>(2u * boot_hart + 1u);
+    }
+    if (out.rhct_timebase_hz != 0) {
+        hw.timer_hz = out.rhct_timebase_hz;
+    }
+    if (out.spcr_valid && out.spcr_space == 0u && out.spcr_base != 0) {
+        const uint32_t width = (out.spcr_access_size >= 3u) ? 4u : 1u;
+        const uint32_t shift = (out.spcr_access_size >= 3u) ? 2u : 0u;
+        hw.uart = Uart{.base = static_cast<uintptr_t>(out.spcr_base),
+                       .irq = out.spcr_irq ? out.spcr_irq : hw.uart.irq,
+                       .shift = shift,
+                       .width = width};
+    }
+    if (out.ecam_base != 0) {
+        hw.ecam_base = static_cast<uintptr_t>(out.ecam_base);
+        hw.ecam_buses = (out.ecam_end_bus + 1u) < 256u ? (out.ecam_end_bus + 1u) : 256u;
+    }
+    return true;
 }
 
 } // namespace riscv

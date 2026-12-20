@@ -53,6 +53,12 @@ public:
         if (available_) find_states(fdt, map, limit);
     }
 
+    void init_acpi(uint16_t arm_boot_arch) {
+        if ((arm_boot_arch & 1u) == 0u) return; // bit 0 = PSCI_COMPLIANT
+        smc = (arm_boot_arch & 2u) == 0u;       // bit 1 = PSCI_USE_HVC
+        available_ = true;
+    }
+
 private:
     // States that every CPU lists, as tasks may idle anywhere. Those that stop the timer need an always-on one.
     void find_states(const fdt::FdtView& fdt, MemMap& map, uint64_t limit) {

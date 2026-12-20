@@ -129,6 +129,158 @@ int main(int argc, char** argv) {
         expect("d1 emac mac0", d1_plat.devices[5].mac[0], 0x02);
         expect("d1 emac mac5", d1_plat.devices[5].mac[5], 0x55);
     }
+    // ARM64 & RISC-V 64 ACPI + UEFI System Table tests (using non-zero direct_base).
+    {
+        auto wr16 = [](uint8_t* p, uint16_t v) { p[0] = v & 0xFF; p[1] = v >> 8; };
+        auto wr32 = [](uint8_t* p, uint32_t v) {
+            p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF; p[2] = (v >> 16) & 0xFF; p[3] = v >> 24;
+        };
+        auto wr64 = [&](uint8_t* p, uint64_t v) { wr32(p, uint32_t(v)); wr32(p + 4, uint32_t(v >> 32)); };
+        auto finish_tbl = [&](uint8_t* p, const char sig[4], uint32_t len) {
+            std::memcpy(p, sig, 4);
+            wr32(p + 4, len);
+            p[8] = 2; // rev
+            p[9] = 0;
+            uint8_t sum = 0;
+            for (uint32_t i = 0; i < len; ++i) sum = uint8_t(sum + p[i]);
+            p[9] = uint8_t(-sum);
+        };
+        auto finish_rsdp = [&](uint8_t* p, uint64_t xsdt_pa) {
+            std::memcpy(p, "RSD PTR ", 8);
+            p[15] = 2; // ACPI 2.0+
+            wr32(p + 20, 36);
+            wr64(p + 24, xsdt_pa);
+            p[8] = 0;
+            uint8_t s1 = 0;
+            for (int i = 0; i < 20; ++i) s1 = uint8_t(s1 + p[i]);
+            p[8] = uint8_t(-s1);
+            p[32] = 0;
+            uint8_t s2 = 0;
+            for (int i = 0; i < 36; ++i) s2 = uint8_t(s2 + p[i]);
+            p[32] = uint8_t(-s2);
+        };
+
+        // Allocate a fake physical memory arena and test with direct_base = arena - 0x1000.
+        std::vector<uint8_t> arena(16384, 0);
+        const uintptr_t direct_base = reinterpret_cast<uintptr_t>(arena.data()) - 0x1000u;
+        auto at = [&](uint64_t pa) -> uint8_t* { return reinterpret_cast<uint8_t*>(direct_base + pa); };
+
+        // 1. UEFI EFI_SYSTEM_TABLE -> EFI_ACPI_20_TABLE_GUID -> RSDP at PA 0x1000.
+        constexpr uint64_t kEfiStPa = 0x1800, kEfiCfgPa = 0x1900, kArmRsdpPa = 0x1000;
+        wr64(at(kEfiStPa), 0x5453595320494249ULL);
+        wr64(at(kEfiStPa + 104), 1);
+        wr64(at(kEfiStPa + 112), kEfiCfgPa);
+        wr64(at(kEfiCfgPa), 0x11d3e4f18868e871ULL);
+        wr64(at(kEfiCfgPa + 8), 0x81883cc7800022bcULL);
+        wr64(at(kEfiCfgPa + 16), kArmRsdpPa);
+        expect("efi acpi20 rsdp", hal::acpi_find_rsdp_efi(kEfiStPa, direct_base), kArmRsdpPa);
+
+        // 2. ARM64 ACPI tables: XSDT(0x1100) -> MADT(0x1200), FADT(0x1400), SPCR(0x1500), GTDT(0x1600), MCFG(0x1700)
+        constexpr uint64_t kXsdt = 0x1100, kMadt = 0x1200, kFadt = 0x1400, kSpcr = 0x1500, kGtdt = 0x1600, kMcfg = 0x1700;
+        uint8_t* madt = at(kMadt);
+        uint32_t off = 44;
+        // GICD (type 0x0C, len 24): base 0x08000000, version 3
+        madt[off] = 0x0C; madt[off + 1] = 24; wr64(madt + off + 8, 0x08000000ULL); madt[off + 20] = 3; off += 24;
+        // GICC #0 (type 0x0B, len 80): enabled, MPIDR=0, GICC=0x08010000
+        madt[off] = 0x0B; madt[off + 1] = 80; wr32(madt + off + 12, 1); wr64(madt + off + 32, 0x08010000ULL); wr64(madt + off + 68, 0); off += 80;
+        // GICC #1 (type 0x0B, len 80): enabled, MPIDR=1
+        madt[off] = 0x0B; madt[off + 1] = 80; wr32(madt + off + 12, 1); wr64(madt + off + 68, 1); off += 80;
+        // GICR (type 0x0E, len 16): base 0x080A0000, size 0xF60000
+        madt[off] = 0x0E; madt[off + 1] = 16; wr64(madt + off + 4, 0x080A0000ULL); wr32(madt + off + 12, 0xF60000u); off += 16;
+        finish_tbl(madt, "APIC", off);
+
+        uint8_t* fadt = at(kFadt);
+        wr16(fadt + 129, 0x0003u); // PSCI_COMPLIANT | PSCI_USE_HVC
+        finish_tbl(fadt, "FACP", 148);
+
+        uint8_t* spcr = at(kSpcr);
+        spcr[36] = 0x03; // PL011
+        spcr[40] = 0x00; // MMIO
+        spcr[43] = 0x03; // 32-bit
+        wr64(spcr + 44, 0x09000000ULL);
+        wr32(spcr + 54, 33u);
+        finish_tbl(spcr, "SPCR", 80);
+
+        uint8_t* gtdt = at(kGtdt);
+        wr32(gtdt + 56, 30u);
+        wr32(gtdt + 64, 27u);
+        finish_tbl(gtdt, "GTDT", 96);
+
+        uint8_t* mcfg = at(kMcfg);
+        wr64(mcfg + 44, 0x4010000000ULL);
+        mcfg[54] = 0; mcfg[55] = 255;
+        finish_tbl(mcfg, "MCFG", 60);
+
+        uint8_t* xsdt = at(kXsdt);
+        wr64(xsdt + 36, kMadt); wr64(xsdt + 44, kFadt); wr64(xsdt + 52, kSpcr);
+        wr64(xsdt + 60, kGtdt); wr64(xsdt + 68, kMcfg);
+        finish_tbl(xsdt, "XSDT", 36 + 5 * 8);
+        finish_rsdp(at(kArmRsdpPa), kXsdt);
+
+        hal::AcpiInfo arm_acpi{};
+        expect("arm64 acpi parse", hal::acpi_parse_tables(kArmRsdpPa, 0x10000ULL, arm_acpi, direct_base), 1);
+        expect("arm64 gic version", arm_acpi.gic_version, 3);
+        expect("arm64 gicd base", arm_acpi.gicd_base, 0x08000000ULL);
+        expect("arm64 gicc base", arm_acpi.gicc_base, 0x08010000ULL);
+        expect("arm64 gicr count", arm_acpi.gicr_count, 1);
+        expect("arm64 gicr base", arm_acpi.gicr_base[0], 0x080A0000ULL);
+        expect("arm64 cpu count", arm_acpi.arch_cpu_count, 2);
+        expect("arm64 cpu1 mpidr", arm_acpi.arch_cpu_ids[1], 1);
+        expect("arm64 psci flags", arm_acpi.arm_boot_arch, 3);
+        expect("arm64 spcr base", arm_acpi.spcr_base, 0x09000000ULL);
+        expect("arm64 spcr irq", arm_acpi.spcr_irq, 33);
+        expect("arm64 spcr iface", arm_acpi.spcr_iface, 3);
+        expect("arm64 gtdt el1 irq", arm_acpi.gtdt_el1_irq, 30);
+        expect("arm64 gtdt virt irq", arm_acpi.gtdt_virt_irq, 27);
+        expect("arm64 ecam base", arm_acpi.ecam_base, 0x4010000000ULL);
+
+        // 3. RISC-V 64 ACPI 6.6 tables: RSDP(0x2000) -> XSDT(0x2100) -> MADT(0x2200), RHCT(0x2400), SPCR(0x2500), MCFG(0x2600)
+        constexpr uint64_t kRvRsdp = 0x2000, kRvXsdt = 0x2100, kRvMadt = 0x2200, kRvRhct = 0x2400, kRvSpcr = 0x2500, kRvMcfg = 0x2600;
+        uint8_t* rmadt = at(kRvMadt);
+        uint32_t roff = 44;
+        // RINTC #0 (type 0x18, len 36): enabled, hart 0
+        rmadt[roff] = 0x18; rmadt[roff + 1] = 36; wr32(rmadt + roff + 4, 1); wr64(rmadt + roff + 8, 0); roff += 36;
+        // RINTC #1 (type 0x18, len 36): enabled, hart 1
+        rmadt[roff] = 0x18; rmadt[roff + 1] = 36; wr32(rmadt + roff + 4, 1); wr64(rmadt + roff + 8, 1); roff += 36;
+        // PLIC (type 0x1B, len 36): 96 sources, base 0x0C000000, size 0x400000
+        rmadt[roff] = 0x1B; rmadt[roff + 1] = 36; wr16(rmadt + roff + 12, 96); wr64(rmadt + roff + 16, 0x0C000000ULL); wr32(rmadt + roff + 24, 0x400000u); roff += 36;
+        finish_tbl(rmadt, "APIC", roff);
+
+        uint8_t* rhct = at(kRvRhct);
+        wr64(rhct + 40, 10000000ULL);
+        finish_tbl(rhct, "RHCT", 56);
+
+        uint8_t* rspcr = at(kRvSpcr);
+        rspcr[36] = 0x00; // 16550
+        rspcr[40] = 0x00; // MMIO
+        rspcr[43] = 0x01; // 8-bit
+        wr64(rspcr + 44, 0x10000000ULL);
+        wr32(rspcr + 54, 10u);
+        finish_tbl(rspcr, "SPCR", 80);
+
+        uint8_t* rmcfg = at(kRvMcfg);
+        wr64(rmcfg + 44, 0x30000000ULL);
+        rmcfg[54] = 0; rmcfg[55] = 255;
+        finish_tbl(rmcfg, "MCFG", 60);
+
+        uint8_t* rxsdt = at(kRvXsdt);
+        wr64(rxsdt + 36, kRvMadt); wr64(rxsdt + 44, kRvRhct); wr64(rxsdt + 52, kRvSpcr); wr64(rxsdt + 60, kRvMcfg);
+        finish_tbl(rxsdt, "XSDT", 36 + 4 * 8);
+        finish_rsdp(at(kRvRsdp), kRvXsdt);
+
+        riscv::Platform rv_hw{};
+        hal::AcpiInfo rv_acpi{};
+        expect("riscv64 acpi parse", riscv::read_platform_acpi(kRvRsdp, direct_base, 0, rv_hw, rv_acpi), 1);
+        expect("riscv64 acpi harts", rv_acpi.arch_cpu_count, 2);
+        expect("riscv64 acpi hart1", rv_acpi.arch_cpu_ids[1], 1);
+        expect("riscv64 acpi plic", rv_hw.plic_base, 0x0C000000ULL);
+        expect("riscv64 acpi plic irqs", rv_hw.plic_irqs, 96);
+        expect("riscv64 acpi timer", rv_hw.timer_hz, 10000000ULL);
+        expect("riscv64 acpi uart", rv_hw.uart.base, 0x10000000ULL);
+        expect("riscv64 acpi uart irq", rv_hw.uart.irq, 10);
+        expect("riscv64 acpi ecam", rv_hw.ecam_base, 0x30000000ULL);
+        expect("riscv64 acpi buses", rv_hw.ecam_buses, 256);
+    }
     std::printf("[platform] %d checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

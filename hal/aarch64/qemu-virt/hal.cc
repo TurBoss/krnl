@@ -681,7 +681,7 @@ bool discover_acpi(uintptr_t blob_pa, const hal::fdt::FdtView* fdt) {
         if (g_acpi.gic_version >= 3u && g_acpi.gicr_count > 0) {
             g_gic.set_v3(kDirectBase + static_cast<uintptr_t>(g_acpi.gicd_base));
             for (uint32_t i = 0; i < g_acpi.gicr_count; ++i) {
-                g_gic.add_redist(kDirectBase + static_cast<uintptr_t>(g_acpi.gicr_base[i]), g_acpi.gicr_size[i]);
+                (void)g_gic.add_redist_region(kDirectBase + static_cast<uintptr_t>(g_acpi.gicr_base[i]), g_acpi.gicr_size[i]);
             }
         } else if (g_acpi.gicc_base != 0) {
             g_gic.set_v2(kDirectBase + static_cast<uintptr_t>(g_acpi.gicd_base),
@@ -1537,7 +1537,6 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .pci_mem_phys = g_raspi_pcie.link_up ? (raspi4b::kPcieCpuWindow - raspi4b::kPcieBusWindow) : 0,
 #endif
         .phys_map_base = kDirectBase,
-        .cmdline = have_dtb ? hal::fdt::bootargs(phys_ptr(dtb_addr)) : "",
         .acpi_ecam_base = g_have_acpi ? static_cast<hal::PhysAddr>(g_acpi.ecam_base) : 0,
         .acpi_ecam_end_bus = g_have_acpi ? g_acpi.ecam_end_bus : 0,
         .acpi_ecam_start_bus = g_have_acpi ? g_acpi.ecam_start_bus : 0,
@@ -1545,6 +1544,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .acpi_aml_nodes = g_have_acpi ? g_acpi.aml_nodes : 0,
         .acpi_prt_count = g_have_acpi ? g_acpi.prt_count : 0,
         .acpi_rsdp = g_have_acpi ? g_acpi.rsdp : 0,
+        .cmdline = have_dtb ? hal::fdt::bootargs(phys_ptr(dtb_addr)) : "",
 #ifdef KRNL_PINE_A64_PLUS
         .platform_devices = g_platform.devices,
         .platform_device_count = g_platform.count,

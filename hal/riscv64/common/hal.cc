@@ -55,6 +55,8 @@ uint64_t g_kernel_satp = 0;
 hal::PlatformDevice g_fdt_devs[24]{};
 size_t g_fdt_dev_count = 0;
 hal::fdt::DiscoveredSimpleFb g_fdt_fb{};
+hal::AcpiInfo g_acpi{};
+bool g_have_acpi = false;
 
 struct TrapFrame;
 
@@ -150,6 +152,27 @@ void discover(uint64_t hart_id, uintptr_t dtb_addr) {
     if (described) {
         riscv::read_platform(fdt, hart_id, g_hw, riscv::kBoard.node,
                              [](uint64_t base, uint64_t size) { g_mem.add(base, size); });
+    }
+    // Check for direct ACPI RSDP in dtb_addr ("RSD PTR ") or UEFI /chosen properties.
+    uint64_t rsdp_pa = 0;
+    if (!described && dtb_addr != 0) {
+        const auto* p = reinterpret_cast<const uint8_t*>(phys_ptr(dtb_addr));
+        if (p[0] == 'R' && p[1] == 'S' && p[2] == 'D' && p[3] == ' ' &&
+            p[4] == 'P' && p[5] == 'T' && p[6] == 'R' && p[7] == ' ') {
+            rsdp_pa = dtb_addr;
+        }
+    } else if (described) {
+        uint64_t systab_pa = 0;
+        fdt.walk([&](const hal::fdt::Node& n) {
+            if (n.depth == 1 && hal::fdt::detail::str_eq(n.name, "chosen")) {
+                if (!rsdp_pa) rsdp_pa = n.prop_u64("acpi-rsdp", 0u);
+                if (!systab_pa) systab_pa = n.prop_u64("linux,uefi-system-table", 0u);
+            }
+        });
+        if (!rsdp_pa && systab_pa) rsdp_pa = hal::acpi_find_rsdp_efi(systab_pa, static_cast<uintptr_t>(g_direct_base));
+    }
+    if (rsdp_pa) {
+        g_have_acpi = riscv::read_platform_acpi(rsdp_pa, static_cast<uintptr_t>(g_direct_base), hart_id, g_hw, g_acpi);
     }
     if (g_mem.count() == 0) {
         g_hw.ram_end = image_end + 64 * 1024 * 1024;
@@ -247,17 +270,32 @@ void map_ram() {
 // Numbers the harts, the boot hart first, and allocates their records.
 void init_cpu_records(uintptr_t dtb_addr) {
     hal::fdt::FdtView fdt;
-    if (!hal::fdt::FdtView::parse(dtb_addr, fdt)) return;
-    const uint32_t cap = hal::fdt::count_cpus(fdt) + 1u;
-    auto* nodes = static_cast<hal::fdt::CpuNode*>(
-        g_mem.alloc(cap * sizeof(hal::fdt::CpuNode), g_ram_end));
-    if (!nodes) return;
-    const uint32_t n = hal::fdt::list_cpus(fdt, g_cpu[0].hw_id, nodes, cap);
-    g_cpu[0].topo = nodes[0].topo;
-    (void)g_cpu.grow(n, g_mem, g_ram_end, [&](uint32_t c, Cpu& rec) {
-        init_cpu_record(rec, c, nodes[c].hw_id);
-        rec.topo = nodes[c].topo;
-    });
+    if (hal::fdt::FdtView::parse(dtb_addr, fdt)) {
+        const uint32_t cap = hal::fdt::count_cpus(fdt) + 1u;
+        auto* nodes = static_cast<hal::fdt::CpuNode*>(
+            g_mem.alloc(cap * sizeof(hal::fdt::CpuNode), g_ram_end));
+        if (nodes) {
+            const uint32_t n = hal::fdt::list_cpus(fdt, g_cpu[0].hw_id, nodes, cap);
+            g_cpu[0].topo = nodes[0].topo;
+            (void)g_cpu.grow(n, g_mem, g_ram_end, [&](uint32_t c, Cpu& rec) {
+                init_cpu_record(rec, c, nodes[c].hw_id);
+                rec.topo = nodes[c].topo;
+            });
+        }
+    }
+    if (g_have_acpi && g_cpu.count() <= 1u && g_acpi.arch_cpu_count > 1u) {
+        const uint64_t boot_hart = g_cpu[0].hw_id;
+        uint64_t ordered[hal::AcpiInfo::kMaxArchCpus]{};
+        ordered[0] = boot_hart;
+        uint32_t next_idx = 1u;
+        for (uint32_t i = 0; i < g_acpi.arch_cpu_count && next_idx < hal::AcpiInfo::kMaxArchCpus; ++i) {
+            if (g_acpi.arch_cpu_ids[i] != boot_hart) ordered[next_idx++] = g_acpi.arch_cpu_ids[i];
+        }
+        (void)g_cpu.grow(next_idx, g_mem, g_ram_end, [&](uint32_t c, Cpu& rec) {
+            init_cpu_record(rec, c, ordered[c]);
+            rec.topo = hal::CpuTopology{.hw_id = static_cast<uint32_t>(ordered[c]), .package = 0, .die = 0, .core = c, .thread = 0, .node = 0, .valid = 1};
+        });
+    }
 }
 
 bool cpu_topology(hal::CpuTopology* out) {
@@ -1090,6 +1128,13 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,
         .phys_map_base = g_direct_base,
+        .acpi_ecam_base = g_have_acpi ? static_cast<hal::PhysAddr>(g_acpi.ecam_base) : 0,
+        .acpi_ecam_end_bus = g_have_acpi ? g_acpi.ecam_end_bus : 0,
+        .acpi_ecam_start_bus = g_have_acpi ? g_acpi.ecam_start_bus : 0,
+        .acpi_cpu_count = g_have_acpi ? g_acpi.cpu_count : 0,
+        .acpi_aml_nodes = g_have_acpi ? g_acpi.aml_nodes : 0,
+        .acpi_prt_count = g_have_acpi ? g_acpi.prt_count : 0,
+        .acpi_rsdp = g_have_acpi ? g_acpi.rsdp : 0,
         .cmdline = hal::fdt::bootargs(phys_ptr(dtb_addr)),
         .platform_devices = g_fdt_dev_count ? g_fdt_devs : nullptr,
         .platform_device_count = static_cast<uint32_t>(g_fdt_dev_count),
