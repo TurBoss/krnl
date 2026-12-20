@@ -555,6 +555,11 @@ constexpr uint32_t kPipeFeat2Doubles = 1u << 19;         // shader ops of class 
 constexpr uint32_t kPipeFeat2DoubleFma = 1u << 20;       // shader::Op::kDFma, rounded once; only with kPipeFeat2Doubles
 constexpr uint32_t kPipeFeat2StencilTarget = 1u << 21;   // kPipeSetTargets with stencil from an image of its own
 
+// Experimental vertex/fragment compiler input, independent of GL version and geometry support.
+constexpr uint32_t kPipeFeat2Glsl150 = 1u << 22;
+// Active GLSL program changes may share a command stream without a submit.
+constexpr uint32_t kPipeFeat2ProgramBatch = 1u << 23;
+
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {
     uint32_t size;      // sizeof(PipeCaps) as written by the server

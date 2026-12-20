@@ -135,6 +135,7 @@ struct FbDev {
     }
     size_t scanout_span = 0; // bytes between those frames, including padding for tiled renderers
     size_t vram_bytes = 0; // total mapped VRAM aperture (for multi-BO / double-buffering / 3D)
+    size_t vram_heap_start = 0; // first usable BO offset beyond any driver reservation
 
     // Optional hardware 2D acceleration & KMS hooks (nullptr = software fallback in gpu-srv).
     bool (*hw_fill_rect)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
@@ -356,6 +357,7 @@ struct FbDev {
     // from linear_pitch/linear_level_bytes; amd-gcn (gcn_pipe.cc) and nv-tesla (compute.cc, pipe.cc) still use the
     // tight level_bytes, right only at 0.
     uint32_t pipe_tex_row_align = 0;
+    bool pipe_native_only = false; // reject unsupported operations instead of running them in software
     bool pipe_cpu_upload = false; // CPU writes to VRAM without queued users reach the next draw, no pipe_write needed
     bool pipe_buf_sys = false;    // driver reads kGemFlagBuffer on the CPU; keep buffers in cached system memory
     bool pipe_2d_host = false;    // the GPU renders only front and back buffer, other surfaces are current for the CPU only
@@ -412,6 +414,8 @@ struct FbDev {
     // (drivers/common/tnl.h) with State::ff and the state after the vertex stage. What the hardware lacks is drawn in its
     // closest mode and reported to mode_missing. Textures are always in the driver's layout (pipe_tex_size 0: it cannot
     // sample such a texture), vertex, index and constant buffers are not in VRAM.
+    // Fixed-function devices with hardware vertex processing consume the original draw.
+    bool (*draw_fixed)(FbDev*, const gpu::pipe::State&, const gpu::pipe::Draw&) = nullptr;
     bool (*draw_tris)(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch) = nullptr;
     // Optional direct vertex DMA streaming for filled triangles (bypasses intermediate Batch buffer).
     // Returns true if direct mode is active; sets `nothing` if draw is culled/empty, `failed` if HW cannot draw it.
@@ -445,6 +449,7 @@ FbDev* probe_boot_fb(abi::IoRing& ring);
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_amd_juniper_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_rdna_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
