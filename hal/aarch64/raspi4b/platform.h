@@ -12,6 +12,7 @@ namespace raspi4b {
 // BCM2711 Low Peripheral Mode (default on Pi 4B firmware and QEMU raspi4b).
 constexpr uint64_t kRamBase    = 0x00000000ULL;
 constexpr uint64_t kMmioStart  = 0xFC000000ULL; // Top 64 MiB of [3..4 GiB) is peripheral MMIO
+constexpr uint64_t kGenetPhys  = 0xFD580000ULL; // Broadcom GENET v5 Gigabit Ethernet
 constexpr uint64_t kMboxPhys   = 0xFE00B880ULL; // VideoCore Property Mailbox
 constexpr uint64_t kPmPhys     = 0xFE100000ULL; // Power Manager / Watchdog
 constexpr uint64_t kUartPhys   = 0xFE201000ULL; // PL011 UART0
@@ -24,6 +25,7 @@ constexpr uint64_t kGiccPhys   = 0xFF842000ULL; // GIC-400 CPU Interface
 constexpr uint32_t kDwc2Irq    = 32u + 73u;  // GIC SPI 73 = INTID 105
 constexpr uint32_t kUartIrq    = 32u + 121u; // GIC SPI 121 = INTID 153
 constexpr uint32_t kEmmc2Irq   = 32u + 126u; // GIC SPI 126 = INTID 158
+constexpr uint32_t kGenetIrq   = 32u + 157u; // GIC SPI 157 = INTID 189
 
 inline uint32_t r32(uintptr_t addr) { return *reinterpret_cast<const volatile uint32_t*>(addr); }
 inline void w32(uintptr_t addr, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(addr) = v; }
@@ -104,6 +106,26 @@ struct Mailbox {
         return size;
     }
 
+    bool query_mac_address(uintptr_t direct_base, uint8_t mac[6]) {
+        buf[0] = 8u * 4u;
+        buf[1] = 0u;
+        buf[2] = 0x00010003u; // Get board MAC address
+        buf[3] = 6u;
+        buf[4] = 0u;
+        buf[5] = 0u;
+        buf[6] = 0u;
+        buf[7] = 0u;
+        if (!call(direct_base, 8u)) return false;
+        const uint32_t w0 = buf[5], w1 = buf[6];
+        mac[0] = static_cast<uint8_t>(w0);
+        mac[1] = static_cast<uint8_t>(w0 >> 8);
+        mac[2] = static_cast<uint8_t>(w0 >> 16);
+        mac[3] = static_cast<uint8_t>(w0 >> 24);
+        mac[4] = static_cast<uint8_t>(w1);
+        mac[5] = static_cast<uint8_t>(w1 >> 8);
+        return (w0 | (w1 & 0xFFFFu)) != 0u;
+    }
+
     MboxFb init_fb(uintptr_t direct_base, uint32_t width = 1024u, uint32_t height = 768u) {
         MboxFb fb{};
         buf[0]  = 35u * 4u;
@@ -155,10 +177,11 @@ struct Mailbox {
     }
 };
 
-inline constexpr hal::PlatformDevice kDevices[] = {
+inline hal::PlatformDevice g_devices[] = {
     {.phys = kEmmc2Phys, .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci},
     {.phys = kSdhciPhys, .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci},
     {.phys = kDwc2Phys,  .size = 0x11000u, .irq = kDwc2Irq,  .kind = abi::kPlatformDwc2},
+    {.phys = kGenetPhys, .size = 0x10000u, .irq = kGenetIrq, .kind = abi::kPlatformBcmGenet},
 };
 
 } // namespace raspi4b

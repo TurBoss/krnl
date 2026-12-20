@@ -24,6 +24,10 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformSunxiMmc = 12,
     kPlatformSdhci = 13,
     kPlatformDwc2 = 14,
+    kPlatformBcmGenet = 15,
+    kPlatformBcmPwmAudio = 16,
+    kPlatformBcmSdioWifi = 17,
+    kPlatformBcmBtUart = 18,
 };
 
 struct PlatformDevInfo {

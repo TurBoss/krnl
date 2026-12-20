@@ -1248,6 +1248,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         g_mem.reserve(g_raspi_fb.phys, (g_raspi_fb.size + 4095u) & ~4095ULL);
     }
     (void)g_raspi_pcie.init(kDirectBase, g_raspi_mbox, timer_now, timer_freq());
+    (void)g_raspi_mbox.query_mac_address(kDirectBase, raspi4b::g_devices[3].mac);
 #endif
 #ifdef KRNL_PINE_A64_PLUS
     fdt.for_each_reserved([](uint64_t base, uint64_t size) { g_mem.reserve(base, size); });
@@ -1443,8 +1444,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .console_flags = g_screen.phys && !graphical ? abi::kConsoleScreenKeyboard : 0u,
         .dma_limit = g_dma_end,
 #elif defined(KRNL_RASPI4B)
-        .platform_devices = raspi4b::kDevices,
-        .platform_device_count = static_cast<uint32_t>(sizeof(raspi4b::kDevices) / sizeof(raspi4b::kDevices[0])),
+        .platform_devices = raspi4b::g_devices,
+        .platform_device_count = static_cast<uint32_t>(sizeof(raspi4b::g_devices) / sizeof(raspi4b::g_devices[0])),
         .dma_limit = g_dma_end,
 #endif
     };
