@@ -31,9 +31,17 @@ constexpr uint8_t kScsiOpReadCapacity10 = 0x25u;
 constexpr uint8_t kScsiOpRead10         = 0x28u;
 constexpr uint8_t kScsiOpWrite10        = 0x2Au;
 constexpr uint8_t kScsiOpSyncCache10    = 0x35u;
+constexpr uint8_t kScsiOpGetConfig      = 0x46u;
+constexpr uint8_t kScsiOpReadDiscInfo   = 0x51u;
+constexpr uint8_t kScsiOpReadTrackInfo  = 0x52u;
+constexpr uint8_t kScsiOpSendOpcInfo    = 0x54u;
+constexpr uint8_t kScsiOpModeSelect10   = 0x55u;
+constexpr uint8_t kScsiOpModeSense10    = 0x5Au;
+constexpr uint8_t kScsiOpCloseTrackSess = 0x5Bu;
 constexpr uint8_t kScsiOpRead16         = 0x88u;
 constexpr uint8_t kScsiOpWrite16        = 0x8Au;
 constexpr uint8_t kScsiOpServiceIn16    = 0x9Eu;
+constexpr uint8_t kScsiOpBlank          = 0xA1u;
 constexpr uint8_t kScsiSaReadCapacity16 = 0x10u;
 
 struct ScsiCmd {

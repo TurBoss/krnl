@@ -563,6 +563,8 @@ private:
     usr::Vec<char> v_;
 };
 
+char g_optical_reply[160]{};
+
 int32_t read_ctl(const abi::IpcMsg& msg) {
     const usr::CacheStats& c = g_cache.stats();
     const Disk* first = find_disk(0);
@@ -573,12 +575,13 @@ int32_t read_ctl(const abi::IpcMsg& msg) {
     if (first && first->dev && first->dev->sectors) t.s(" sectors=").u(first->dev->sectors);
     if (first && first->dev && !first->dev->write_sector) t.s(" ro=1");
     for (const Disk* d : g_disks) if (d->number) t.s(" blk").u(d->number).s("=").s(d->name());
+    if (g_optical_reply[0]) t.s(" optical=[").s(g_optical_reply).s("]");
     return t.s("\n").read(msg);
 }
 
-// "detach blk<n>" or "scan"; anything else writes all disks back.
+// "detach blk<n>", "scan", "optical <n> <cmd>", or sync all disks.
 int32_t write_ctl(const abi::IpcMsg& msg) {
-    static constexpr char kDetach[] = "detach blk", kScan[] = "scan";
+    static constexpr char kDetach[] = "detach blk", kScan[] = "scan", kOptical[] = "optical ";
     constexpr size_t kPrefix = sizeof(kDetach) - 1u;
     const auto len = static_cast<int32_t>(msg.len);
     const char* text = msg.shm_id ? client_data(msg) : msg.len <= sizeof(msg.data) ? msg.data : nullptr;
@@ -589,6 +592,23 @@ int32_t write_ctl(const abi::IpcMsg& msg) {
         if (i == kPrefix || (i < msg.len && text[i] != '\n' && text[i] != '\0')) return abi::kErrInval;
         const int32_t r = detach_disk(number);
         return r == abi::kErrOk ? len : r;
+    }
+    if (text && msg.len > sizeof(kOptical) - 1u && __builtin_memcmp(text, kOptical, sizeof(kOptical) - 1u) == 0) {
+        size_t i = sizeof(kOptical) - 1u;
+        uint32_t number = 0;
+        const size_t start = i;
+        for (; i < msg.len && text[i] >= '0' && text[i] <= '9' && number < 100000u; ++i) number = number * 10u + static_cast<uint32_t>(text[i] - '0');
+        if (i == start || i >= msg.len || text[i] != ' ') return abi::kErrInval;
+        ++i;
+        size_t clen = msg.len - i;
+        while (clen > 0 && (text[i + clen - 1u] == '\n' || text[i + clen - 1u] == '\r' || text[i + clen - 1u] == '\0')) --clen;
+        const Disk* d = find_disk(number);
+        if (!d || !d->dev || !d->dev->optical_cmd) return abi::kErrNoEnt;
+        (void)flush_disk(*d);
+        g_optical_reply[0] = '\0';
+        size_t rlen = 0;
+        const bool ok = d->dev->optical_cmd(d->dev, g_ring, text + i, clen, g_optical_reply, sizeof(g_optical_reply), &rlen);
+        return ok ? len : static_cast<int32_t>(abi::kErrIo);
     }
     if (text && msg.len >= sizeof(kScan) - 1u && __builtin_memcmp(text, kScan, sizeof(kScan) - 1u) == 0)
         return update_disks(true) ? len : static_cast<int32_t>(abi::kErrNoMem);

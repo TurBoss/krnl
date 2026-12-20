@@ -4,6 +4,7 @@
 
 #include "common/klog.h"
 #include "drivers/blk_drv.h"
+#include "scsi/scsi.h"
 #include "usr/usr.h"
 
 namespace blk {
@@ -265,24 +266,24 @@ AhciDev* ahci_attach(abi::IoRing& ring, const abi::PciDevInfo& pinfo, AhciDev& d
     // Enable AHCI mode (GHC.AE = bit 31).
     a_w32(d.abar + 0x04, ghc | (1u << 31));
 
-    // Find first implemented port with an active SATA disk (SSTS.DET==3 && SSTS.IPM==1, SIG==0x00000101).
-    // Explicitly reject ATAPI (0xEB140101), SEMB (0xC33C0101), and PM (0x96690101) ports.
+    // Find first implemented port with an active SATA disk (0x00000101), or fallback to SATA ATAPI (0xEB140101).
     const uint32_t pi = a_r32(d.abar + 0x0C);
     if (pi == 0 || pi == 0xFFFFFFFFu) return nullptr;
     uintptr_t found_port = 0;
+    uintptr_t atapi_port = 0;
     for (uint32_t i = 0; i < 32; ++i) {
         if ((pi & (1u << i)) == 0) continue;
         const uintptr_t p = d.abar + 0x100u + static_cast<uintptr_t>(i) * 0x80u;
         if (!ahci_port_link_active(p)) continue;
         const uint32_t sig = a_r32(p + 0x24);
-        if (sig == kSataSigAtapi || sig == kSataSigSemb || sig == kSataSigPm) continue;
-        if (sig != kSataSigAta) continue;
+        if (sig == kSataSigSemb || sig == kSataSigPm) continue;
         if (a_r32(p + 0x20) == 0xFFFFFFFFu) continue;
-        found_port = p;
-        break;
+        if (sig == kSataSigAta && !found_port) { found_port = p; break; }
+        if (sig == kSataSigAtapi && !atapi_port) atapi_port = p;
     }
-    if (found_port == 0) return nullptr;
-    d.port = found_port;
+    if (found_port == 0 && atapi_port == 0) return nullptr;
+    d.port = found_port ? found_port : atapi_port;
+    const bool is_atapi = (found_port == 0);
 
     // Every port stops before DMA is on: the firmware may have left others running.
     for (uint32_t i = 0; i < 32; ++i) {
@@ -310,6 +311,14 @@ AhciDev* ahci_attach(abi::IoRing& ring, const abi::PciDevInfo& pinfo, AhciDev& d
     // Start FIS receive (FRE) and Command List processing (ST).
     if (!ahci_start_port(d.port, ring)) return nullptr;
 
+    if (is_atapi) {
+        // Set PxCMD.ATAPI (bit 24) and mark for ATAPI HBA wrapper in probe_ahci_pci.
+        a_w32(d.port + 0x18, a_r32(d.port + 0x18) | (1u << 24));
+        d.base.name = "ahci-atapi";
+        d.base.irq.claim(ring, pinfo.irq);
+        d.base.release = ahci_release;
+        return &d;
+    }
     d.base.name = "ahci-sata";
     d.base.irq.claim(ring, pinfo.irq);
     d.base.max_dma_bytes = 65536u;
@@ -322,6 +331,89 @@ AhciDev* ahci_attach(abi::IoRing& ring, const abi::PciDevInfo& pinfo, AhciDev& d
     return &d;
 }
 
+struct AhciAtapiHba {
+    scsi::ScsiHba base{};
+    AhciDev*      dev = nullptr;
+    DmaMem        bounce{};
+};
+
+bool ahci_atapi_exec_cdb(scsi::ScsiHba* self, abi::IoRing& ring, uint8_t target, uint8_t lun,
+                         const uint8_t* cdb, uint8_t cdb_len, scsi::ScsiDir dir,
+                         void* buf, uint32_t buf_len, uint8_t* out_status) {
+    auto* h = reinterpret_cast<AhciAtapiHba*>(self);
+    AhciDev* d = h->dev;
+    if (out_status) *out_status = 0xFFu;
+    if (target != 0u || lun != 0u || !d || !cdb || cdb_len == 0u || cdb_len > 16u) return false;
+    if (buf_len > h->bounce.bytes) return false;
+
+    const bool is_write = (dir == scsi::ScsiDir::kOut);
+    if (buf_len > 0 && is_write && buf) {
+        __builtin_memcpy(reinterpret_cast<void*>(h->bounce.va), buf, buf_len);
+    }
+
+    if (!wait_done(ring, nullptr, 2000u, [&] { return (a_r32(d->port + 0x20) & 0x88u) == 0; })) return false;
+    a_w32(d->port + 0x10, 0xFFFFFFFFu);
+
+    auto* hdr = reinterpret_cast<volatile AhciCmdHeader*>(d->dma_va + kClbOff);
+    const uint16_t flags = static_cast<uint16_t>(5u | (1u << 5) | (is_write ? (1u << 6) : 0u)); // CFL=5 | ATAPI | W
+    hdr[0].flags = abi::cpu_to_le16(flags);
+    hdr[0].prdtl = abi::cpu_to_le16(buf_len > 0 ? 1u : 0u);
+    hdr[0].prdbc = 0;
+    hdr[0].ctba  = abi::cpu_to_le32(static_cast<uint32_t>((d->dma_pa + kCtbaOff) & 0xFFFFFFFFu));
+    hdr[0].ctbau = abi::cpu_to_le32(static_cast<uint32_t>((d->dma_pa + kCtbaOff) >> 32));
+
+    auto* tbl = reinterpret_cast<volatile AhciCmdTable*>(d->dma_va + kCtbaOff);
+    for (size_t i = 0; i < 64; ++i) tbl->cfis[i] = 0;
+    for (size_t i = 0; i < 16; ++i) tbl->acmd[i] = (i < cdb_len) ? cdb[i] : 0u;
+    tbl->cfis[0] = 0x27u; // FIS_TYPE_REG_H2D
+    tbl->cfis[1] = 0x80u; // Command
+    tbl->cfis[2] = 0xA0u; // ATA PACKET
+    tbl->cfis[3] = buf_len > 0 ? static_cast<uint8_t>(1u | (is_write ? 0u : 4u)) : 0u; // DMA (+ DMADIR=1 for read)
+    const uint32_t bc = buf_len > 0 ? buf_len : 0u;
+    tbl->cfis[5] = static_cast<uint8_t>(bc & 0xFFu);
+    tbl->cfis[6] = static_cast<uint8_t>((bc >> 8) & 0xFFu);
+
+    if (buf_len > 0) {
+        tbl->prdt[0].dba  = abi::cpu_to_le32(static_cast<uint32_t>(h->bounce.pa & 0xFFFFFFFFu));
+        tbl->prdt[0].dbau = abi::cpu_to_le32(static_cast<uint32_t>(h->bounce.pa >> 32));
+        tbl->prdt[0].rsv  = 0;
+        tbl->prdt[0].dbc  = abi::cpu_to_le32((buf_len - 1u) | (1u << 31));
+    }
+
+    blk_mb();
+    a_w32(d->port + 0x38, 1u);
+
+    uint32_t seen = 0;
+    auto ack = [&] {
+        const uint32_t is = a_r32(d->port + 0x10);
+        if (is == 0) return;
+        a_w32(d->port + 0x10, is);
+        a_w32(d->abar + 0x08, a_r32(d->abar + 0x08));
+        seen |= is;
+    };
+    const bool ended = wait_done(ring, &d->base.irq, kIoTimeoutMs,
+                                 [&] { return (seen & kPxIsErrMask) != 0 || (a_r32(d->port + 0x38) & 1u) == 0; }, ack);
+    blk_mb();
+    const uint32_t tfd = a_r32(d->port + 0x20);
+    if (!ended || (seen & kPxIsErrMask) != 0 || (tfd & 0x89u) != 0) {
+        if (out_status) *out_status = scsi::kScsiStatusCheckCondition;
+        if (!ended || (seen & kPxIsErrMask) != 0) (void)ahci_recover(d, ring);
+        return false;
+    }
+    if (buf_len > 0 && !is_write && buf) {
+        __builtin_memcpy(buf, reinterpret_cast<const void*>(h->bounce.va), buf_len);
+    }
+    if (out_status) *out_status = scsi::kScsiStatusGood;
+    return true;
+}
+
+void ahci_atapi_release(scsi::ScsiHba* self, abi::IoRing& ring) {
+    auto* h = reinterpret_cast<AhciAtapiHba*>(self);
+    h->bounce.free(ring);
+    if (h->dev) ahci_release(&h->dev->base, ring);
+    usr::destroy(h);
+}
+
 } // namespace
 
 BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
@@ -332,6 +424,24 @@ BlkDev* probe_ahci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!ahci_attach(ring, pinfo, *d)) {
         ahci_release(&d->base, ring);
         return nullptr;
+    }
+    if (d->base.name && d->base.name[5] == 'a') { // "ahci-atapi"
+        auto* hba = usr::make<AhciAtapiHba>();
+        if (!hba || !hba->bounce.alloc(ring, 32768u, d->base.dma32 ? kDma32 : 0u)) {
+            if (hba) usr::destroy(hba);
+            ahci_release(&d->base, ring);
+            return nullptr;
+        }
+        hba->dev = d;
+        hba->base.name = "ahci-atapi";
+        hba->base.max_targets = 1u;
+        hba->base.host_id = 7u;
+        hba->base.max_dma_bytes = 32768u;
+        hba->base.max_cmd_bytes = 32768u;
+        hba->base.dma32 = d->base.dma32;
+        hba->base.exec_cdb = ahci_atapi_exec_cdb;
+        hba->base.release = ahci_atapi_release;
+        return scsi::attach_scsi_adapter(&hba->base, ring);
     }
     return &d->base;
 }

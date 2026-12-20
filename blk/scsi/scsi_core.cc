@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "scsi/scsi.h"
+#include "scsi/mmc.h"
 #include "common/klog.h"
 #include "common/mem.h"
 #include "common/vec.h"
@@ -17,6 +18,8 @@ struct ScsiDiskDev {
     uint8_t  lun = 0;
     uint32_t block_size = 512u; // native device block size (512, 2048, or 4096 bytes)
     bool     read_only = false;
+    bool     is_optical = false;
+    mmc::DiscInfo disc{};
     uint64_t sectors = 0;       // capacity in native block_size sectors
     usr::Vec<ScsiCmd> cmds{};   // one per command of the queue
 };
@@ -251,6 +254,120 @@ void scsi_release(BlkDev* self, abi::IoRing& ring) {
     usr::destroy(d);
 }
 
+bool cmd_starts_with(const char* s, size_t len, const char* pre) {
+    size_t i = 0;
+    while (pre[i] != '\0') {
+        if (i >= len || s[i] != pre[i]) return false;
+        ++i;
+    }
+    return true;
+}
+
+bool scsi_optical_cmd(BlkDev* self, abi::IoRing& ring, const char* cmd, size_t len,
+                      char* out, size_t out_cap, size_t* out_len) {
+    auto* d = reinterpret_cast<ScsiDiskDev*>(self);
+    if (!d->is_optical || !cmd || len == 0) return false;
+    if (out_len) *out_len = 0;
+
+    auto exec_raw = [&](const uint8_t* cdb, uint8_t cdb_len, ScsiDir dir, void* buf, uint32_t blen) -> bool {
+        ScsiCmd c = make_cmd(cdb, cdb_len, dir, buf, blen);
+        return scsi_exec(d->hba, ring, d->target, d->lun, c);
+    };
+
+    auto set_reply = [&](const char* msg) {
+        if (!out || out_cap == 0) return;
+        size_t n = 0;
+        while (msg[n] != '\0' && n + 1u < out_cap) { out[n] = msg[n]; ++n; }
+        out[n] = '\0';
+        if (out_len) *out_len = n;
+    };
+
+    if (cmd_starts_with(cmd, len, "info")) {
+        mmc::probe_disc(exec_raw, d->disc);
+        if (d->disc.writable) {
+            d->read_only = false;
+            d->base.write_sector = scsi_write_sector;
+            d->base.sync = scsi_sync;
+            if (d->disc.free_blocks > d->sectors) {
+                d->sectors = d->disc.free_blocks;
+                d->base.sectors = d->sectors;
+            }
+        }
+        if (out && out_cap > 32u) {
+            size_t p = 0;
+            auto app_s = [&](const char* s) {
+                while (*s && p + 1u < out_cap) out[p++] = *s++;
+            };
+            auto app_u = [&](uint64_t v) {
+                char tmp[24];
+                const size_t n = usr::append_uint(tmp, 0, v);
+                for (size_t i = 0; i < n && p + 1u < out_cap; ++i) out[p++] = tmp[i];
+            };
+            app_s("profile="); app_s(mmc::profile_name(d->disc.profile));
+            app_s(" status="); app_s(mmc::status_name(d->disc.disc_status));
+            app_s(" writable="); app_u(d->disc.writable ? 1u : 0u);
+            app_s(" erasable="); app_u(d->disc.erasable ? 1u : 0u);
+            app_s(" nwa="); app_u(d->disc.nwa);
+            app_s(" free_blocks="); app_u(d->disc.free_blocks);
+            app_s(" bs="); app_u(d->block_size);
+            out[p] = '\0';
+            if (out_len) *out_len = p;
+        }
+        return true;
+    }
+    if (cmd_starts_with(cmd, len, "prepare")) {
+        mmc::probe_disc(exec_raw, d->disc);
+        const bool sao = (len >= 11u && cmd_starts_with(cmd + 8u, len - 8u, "sao"));
+        if (!mmc::prepare_write(exec_raw, d->disc, sao)) {
+            set_reply("prepare_failed");
+            return false;
+        }
+        d->read_only = false;
+        d->base.write_sector = scsi_write_sector;
+        d->base.sync = scsi_sync;
+        if (d->disc.free_blocks > d->sectors) {
+            d->sectors = d->disc.free_blocks;
+            d->base.sectors = d->sectors;
+        }
+        set_reply(sao ? "prepared=sao" : "prepared=tao");
+        return true;
+    }
+    if (cmd_starts_with(cmd, len, "finalize")) {
+        if (!mmc::finalize_disc(exec_raw, d->disc)) {
+            set_reply("finalize_failed");
+            return false;
+        }
+        mmc::probe_disc(exec_raw, d->disc);
+        set_reply("finalized=ok");
+        return true;
+    }
+    if (cmd_starts_with(cmd, len, "blank")) {
+        const bool full = (len >= 10u && cmd_starts_with(cmd + 6u, len - 6u, "full"));
+        if (!mmc::blank_disc(exec_raw, full)) {
+            set_reply("blank_failed");
+            return false;
+        }
+        mmc::probe_disc(exec_raw, d->disc);
+        if (d->disc.free_blocks > 0u) {
+            d->sectors = d->disc.free_blocks;
+            d->base.sectors = d->sectors;
+        }
+        set_reply(full ? "blanked=full" : "blanked=fast");
+        return true;
+    }
+    if (cmd_starts_with(cmd, len, "eject")) {
+        const bool ok = mmc::set_tray(exec_raw, true);
+        set_reply(ok ? "tray=ejected" : "eject_failed");
+        return ok;
+    }
+    if (cmd_starts_with(cmd, len, "load")) {
+        const bool ok = mmc::set_tray(exec_raw, false);
+        set_reply(ok ? "tray=loaded" : "load_failed");
+        return ok;
+    }
+    return false;
+}
+
 } // namespace
 
 BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
@@ -271,7 +388,22 @@ BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
 
         uint64_t native_blocks = 0;
         uint32_t block = 0;
-        if (!wait_ready(hba, ring, t) || !read_capacity(hba, ring, t, &native_blocks, &block)) continue;
+        mmc::DiscInfo disc{};
+        if (!wait_ready(hba, ring, t)) continue;
+        const bool got_cap = read_capacity(hba, ring, t, &native_blocks, &block);
+        if (is_cdrom) {
+            auto exec_raw = [&](const uint8_t* cdb, uint8_t cdb_len, ScsiDir dir, void* buf, uint32_t blen) -> bool {
+                ScsiCmd mc = make_cmd(cdb, cdb_len, dir, buf, blen);
+                return scsi_exec(hba, ring, t, 0u, mc);
+            };
+            mmc::probe_disc(exec_raw, disc);
+            if (!got_cap || native_blocks == 0u) {
+                native_blocks = disc.free_blocks;
+                block = 2048u;
+            }
+        } else if (!got_cap) {
+            continue;
+        }
         if (block == 0u) block = is_cdrom ? 2048u : 512u;
         if (block != 512u && block != 2048u && block != 4096u) {
             usr::KlogLine(ring).s(hba->name).s(": device with sectors of ").u(block).s(" bytes is not supported");
@@ -283,20 +415,25 @@ BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
             usr::destroy(d);
             return nullptr;
         }
+        const bool ro = is_cdrom && !disc.writable;
         d->hba                 = hba;
         d->target              = t;
         d->block_size          = block;
-        d->read_only           = is_cdrom;
+        d->read_only           = ro;
+        d->is_optical          = is_cdrom;
+        d->disc                = disc;
         d->sectors             = native_blocks;
         d->base.name           = hba->name;
         d->base.sector_size    = block;
+        d->base.sectors        = native_blocks;
         d->base.max_dma_bytes  = hba->max_dma_bytes;
         const uint32_t cmd_max = hba->max_cmd_bytes >= block ? (hba->max_cmd_bytes & ~(block - 1u)) : block;
         d->base.max_copy_bytes = cmd_max * (hba->exec_queue ? hba->queue_depth : 1u);
         d->base.read_sector    = scsi_read_sector;
-        d->base.write_sector   = is_cdrom ? nullptr : scsi_write_sector;
+        d->base.write_sector   = ro ? nullptr : scsi_write_sector;
         d->base.dma32          = hba->dma32;
-        d->base.sync           = is_cdrom ? nullptr : scsi_sync;
+        d->base.sync           = ro ? nullptr : scsi_sync;
+        if (is_cdrom) d->base.optical_cmd = scsi_optical_cmd;
         if (hba->release) d->base.release = scsi_release;
         if (hba->exec_cdb_sg != nullptr) {
             d->base.io_direct_sg    = scsi_io_direct_sg;

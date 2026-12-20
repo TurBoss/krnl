@@ -59,6 +59,9 @@ struct BlkDev {
     bool (*io_direct_sg)(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector, const SgSeg* segs, size_t seg_count) = nullptr;
     // Optional: the drive writes its own cache to the medium.
     bool (*sync)(BlkDev* self, abi::IoRing& ring) = nullptr;
+    // Optional: MMC-3 optical disc control ("info", "prepare [tao|sao]", "finalize", "blank [fast|full]", "eject", "load").
+    bool (*optical_cmd)(BlkDev* self, abi::IoRing& ring, const char* cmd, size_t len,
+                        char* out, size_t out_cap, size_t* out_len) = nullptr;
     // A removable slot outlives its disk. When offline, initialize fresh
     // media before returning true. When online, false retires this disk.
     bool (*media_ready)(BlkDev* self, abi::IoRing& ring, bool online) = nullptr;
