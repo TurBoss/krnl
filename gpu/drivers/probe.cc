@@ -9,6 +9,7 @@
 
 namespace fb {
 void attach_mali400(abi::IoRing& ring, FbDev& display);
+void attach_mali_bifrost(abi::IoRing& ring, FbDev& display);
 
 namespace {
 
@@ -220,12 +221,16 @@ FbDev* probe_fb(abi::IoRing& ring) {
             else if (dev.kind == abi::kPlatformRkVop) plat = probe_rk_vop(ring, dev);
             return plat == nullptr;
         });
-        if (plat) return plat;
+        if (plat) {
+            attach_mali_bifrost(ring, *plat);
+            return plat;
+        }
     }
 
     // 1. Firmware/bootloader-initialized framebuffer (e.g., UEFI GOP, Multiboot VBE).
     if (FbDev* d = probe_boot_fb(ring)) {
         attach_mali400(ring, *d);
+        attach_mali_bifrost(ring, *d);
         return d;
     }
 
