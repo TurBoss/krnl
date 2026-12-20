@@ -363,7 +363,7 @@ struct HalOps {
     void (*shutdown)();
     void (*reboot)() = nullptr;
     // Prepare a direct kernel handoff in three scratch pages. On execute, success never returns.
-    bool (*fast_reboot)(uint32_t entry, PhysAddr scratch, bool execute) = nullptr;
+    bool (*kexec)(uint32_t entry, PhysAddr scratch, bool execute) = nullptr;
     // Secondary CPUs can be spinning on the kernel lock with IRQs masked.
     void (*reboot_poll)() = nullptr;
     bool (*aspace_query_page)(AspaceId aspace, VirtAddr va, PhysAddr* out_pa, uint32_t* out_flags) = nullptr;

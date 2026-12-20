@@ -87,17 +87,17 @@ against a `main` build before attributing a failure to a change.
 The host-side unit tests (GPU compiler, NVIDIA and Intel display simulators, I2C, CPU temperature)
 live untracked in the primary checkout's `tmp/`; `tmp/run_tests.sh` runs the GPU set.
 
-### Fast reboot on x86_64
+### kexec on x86_64
 
-Build both kernels with fast reboot support and use an interactive shell as root.
+Build both kernels with kexec support and use an interactive shell as root.
 For example, after publishing the new build on an already mounted NFS export:
 
 ```sh
-reboot --fast /nfs/x86_64/krnl.bzImage
+kexec /nfs/x86_64/krnl.bzImage
 ```
 
 Use an absolute path visible to init. It reads the entire image before stopping
-networking. The target must be a krnl x86_64 bzImage with the fast reboot
+networking. The target must be a krnl x86_64 bzImage with the kexec
 header and checksum. The checksum detects damaged transfers. Use a trusted
 source for the kernel. The new kernel inherits the current command line and
 starts its own drivers and services. A remote session will disconnect.
@@ -109,29 +109,29 @@ so it can start in that RAM even when firmware reserves low addresses.
 The handoff checks that device drivers have released DMA. Use plain `reboot` for a firmware reset.
 
 After building with `ARCH=x86_64 INTERACTIVE=1`, run
-`scripts/test-fast-reboot.py` or add `--ovmf /path/to/OVMF_CODE.fd` for an
+`scripts/test-kexec.py` or add `--ovmf /path/to/OVMF_CODE.fd` for an
 initial UEFI boot. Add `--q35` for four CPUs, AHCI and xHCI. The test
 uses a temporary ext2 disk and QEMU with
 `-no-reboot` so that a machine reset fails the test.
 
-### Fast reboot on ARM64
+### kexec on ARM64
 
 Build the interactive kernel and run the QEMU virt test with two or four CPUs.
 
 ```sh
 make ARCH=aarch64 INTERACTIVE=1 build/aarch64-qemu-virt/krnl.bin
-python3 scripts/test-fast-reboot.py --arm64 2
-python3 scripts/test-fast-reboot.py --arm64 4
+python3 scripts/test-kexec.py --arm64 2
+python3 scripts/test-kexec.py --arm64 4
 ```
 
 The test starts the ELF through QEMU and loads the raw Image twice from ext2.
 It checks image rejection, SMP, the command line, persistent writes and networking.
 QEMU exits on a firmware reset.
 
-For a PINE A64+ already running a fast-reboot capable krnl, build with
+For a PINE A64+ already running a kexec-capable krnl, build with
 `ARCH=aarch64 PLATFORM=pine-a64-plus INTERACTIVE=1` and target
 `build/aarch64-pine-a64-plus/krnl.bin`. Publish that file on the NFS export
-and run `reboot --fast /nfs/aarch64/krnl.bin` as root. Use a trusted image
+and run `kexec /nfs/aarch64/krnl.bin` as root. Use a trusted image
 built for the current board. The manifest checks the board and detects
 transfer errors. The initial U-Boot boot still uses the FIT.
 

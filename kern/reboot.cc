@@ -1,4 +1,4 @@
-// Microkernel: Fast reboot image staging
+// Microkernel: kexec image staging
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -8,7 +8,7 @@ namespace kern_int {
 
 
 #if defined(__x86_64__) || defined(__aarch64__)
-struct RebootImage {
+struct KexecImage {
     hal::PhysAddr pa;
     size_t pages;
     uint32_t entry;
@@ -20,27 +20,27 @@ struct RebootImage {
 
     bool handoff(bool execute) const {
         const auto scratch = pa + (pages - 3u) * kern::Pmm::kPageSize;
-        return g_hal->fast_reboot(entry, scratch, execute);
+        return g_hal->kexec(entry, scratch, execute);
     }
 };
 
-RebootImage g_reboot_image{};
+KexecImage g_kexec_image{};
 
-int32_t handle_fast_reboot(Task* t, const abi::Sqe& sqe) {
+int32_t handle_kexec(Task* t, const abi::Sqe& sqe) {
     if (!t || t->id != 0 || !(t->caps & abi::kCapSuper)) return abi::kErrPerm;
-    if (!g_hal->fast_reboot) return abi::kErrNotImpl;
-    auto& staged = g_reboot_image;
-    if (sqe.op_flags == abi::kFastRebootAbort) {
+    if (!g_hal->kexec) return abi::kErrNotImpl;
+    auto& staged = g_kexec_image;
+    if (sqe.op_flags == abi::kKexecAbort) {
         staged.release();
         return 0;
     }
-    if (sqe.op_flags == abi::kFastRebootExecute) {
+    if (sqe.op_flags == abi::kKexecExecute) {
         if (!staged.pa) return abi::kErrNoEnt;
-        if (current_cpu() != g_boot->boot_cpu_id || !fast_reboot_dma_ready()) return abi::kErrBusy;
+        if (current_cpu() != g_boot->boot_cpu_id || !kexec_dma_ready()) return abi::kErrBusy;
         staged.handoff(true);
         return abi::kErrIo;
     }
-    if (sqe.op_flags != abi::kFastRebootStage) return abi::kErrInval;
+    if (sqe.op_flags != abi::kKexecStage) return abi::kErrInval;
     if (staged.pa) return abi::kErrBusy;
     if (sqe.len > (128u << 20)) return abi::kErrTooBig;
 #ifdef __aarch64__
@@ -51,7 +51,7 @@ int32_t handle_fast_reboot(Task* t, const abi::Sqe& sqe) {
     const size_t pages = (sqe.len + page - 1) / page + 3;
     const auto pa = g_pmm.alloc_contiguous_below(pages, 1ULL << 32, 0, kern::PageUse::kKernel);
     if (!pa) return abi::kErrNoMem;
-    RebootImage candidate{pa, pages, static_cast<uint32_t>(pa)};
+    KexecImage candidate{pa, pages, static_cast<uint32_t>(pa)};
     auto* image = reinterpret_cast<uint8_t*>(g_boot->phys_map_base + pa);
     if (!copy_from_user(image, sqe.addr, sqe.len)) {
         candidate.release();
@@ -81,7 +81,7 @@ int32_t handle_fast_reboot(Task* t, const abi::Sqe& sqe) {
     if (!pa) return abi::kErrNoMem;
     const auto base = static_cast<uint32_t>(pa + page);
     auto* image = reinterpret_cast<uint8_t*>(g_boot->phys_map_base + base - kern::bzimage::kSetup);
-    RebootImage candidate{pa, pages, 0};
+    KexecImage candidate{pa, pages, 0};
     if (!copy_from_user(image, sqe.addr, sqe.len) || !kern::bzimage::valid(image, sqe.len, end) ||
         !kern::bzimage::relocate(image, sqe.len, base)) {
         candidate.release();
@@ -102,7 +102,7 @@ int32_t handle_fast_reboot(Task* t, const abi::Sqe& sqe) {
 // reaped, whichever comes first; the task record with its exit code waits for the parent.
 void release_task_resources(Task& child) {
 #if defined(__x86_64__) || defined(__aarch64__)
-    if (child.id == 0) g_reboot_image.release();
+    if (child.id == 0) g_kexec_image.release();
 #endif
     const uint32_t slot = child.slot;
     for (const uint32_t irq : child.irqs) {

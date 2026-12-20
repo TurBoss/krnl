@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Exercise two consecutive fast reboots of an INTERACTIVE=1 x86_64 or ARM64 build."""
+"""Exercise two consecutive kexec handoffs of an INTERACTIVE=1 x86_64 or ARM64 build."""
 import argparse
 import os
 from pathlib import Path
@@ -73,25 +73,25 @@ def test(build, ovmf, directory, q35, arm):
     if ovmf:
         args += ["-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}"]
         image = build / "esp/EFI/BOOT/BOOTX64.EFI"
-    args += ["-kernel", image, "-append", "root=/dev/blk0 fastboot_test=1"]
+    args += ["-kernel", image, "-append", "root=/dev/blk0 kexec_test=1"]
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as vm:
         try:
             prompt(vm)
             for name, error in failures:
-                rejected = prompt(vm, f"reboot --fast /ext2/{name}")
-                if f"fast reboot failed ({error})".encode() not in rejected:
+                rejected = prompt(vm, f"kexec /ext2/{name}")
+                if f"kexec failed ({error})".encode() not in rejected:
                     raise RuntimeError(f"Unexpected result loading {name}")
             for cycle in range(2):
                 marker = f"saved-{cycle}"
                 prompt(vm, f"echo {marker} > /ext2/marker")
                 start = time.monotonic()
-                boot = prompt(vm, "reboot --fast /ext2/next")
+                boot = prompt(vm, "kexec /ext2/next")
                 print(f"Command to shell prompt: {time.monotonic() - start:.2f} s")
                 smp = f"online_cpus={cpus} mask={(1 << cpus) - 1:#x} ipi_all=OK".encode()
                 if smp not in boot or (not arm and b"paging ready (bzimage" not in boot):
                     raise RuntimeError("Missing fresh kernel or second CPU")
-                if b"fastboot_test=1" not in prompt(vm, "cat /proc/cmdline"):
+                if b"kexec_test=1" not in prompt(vm, "cat /proc/cmdline"):
                     raise RuntimeError("Lost command line")
                 if marker.encode() not in prompt(vm, "cat /ext2/marker"):
                     raise RuntimeError("Lost write across reboot")
@@ -114,4 +114,4 @@ if __name__ == "__main__":
         options.build = Path("build/aarch64-qemu-virt" if options.arm64 else "build/x86_64-efi")
     with tempfile.TemporaryDirectory() as work:
         test(options.build, options.ovmf, Path(work), options.q35, options.arm64)
-    print("PASS fast reboot")
+    print("PASS kexec")

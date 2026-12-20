@@ -998,7 +998,7 @@ void reboot_poll() {
     halt(); // CPU_OFF failed. The boot CPU will reset the machine.
 }
 
-bool fast_reboot(uint32_t source, hal::PhysAddr scratch, bool execute) {
+bool kexec(uint32_t source, hal::PhysAddr scratch, bool execute) {
     constexpr uintptr_t dest = kRamBase + kBlock2M;
     const auto* image = reinterpret_cast<const uint8_t*>(phys_ptr(source));
     const auto* header = reinterpret_cast<const uint64_t*>(image);
@@ -1276,7 +1276,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .halt = halt,
         .shutdown = shutdown,
         .reboot = kPine || g_psci.available() ? reboot : nullptr,
-        .fast_reboot = fast_reboot,
+        .kexec = kexec,
         .reboot_poll = reboot_poll,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = kPine ? nullptr : +[]() -> uint64_t {

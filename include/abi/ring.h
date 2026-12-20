@@ -131,7 +131,7 @@ enum class OpCode : uint8_t {
                        // op_flags = kShmCacheLookup (0): addr/len = key, offset = tag -> shm_id or kErrNoEnt
                        // op_flags = kShmCachePublish (1): handle = shm_id, addr/len = key, offset = tag -> canonical shm_id
     kClock       = 66, // op_flags = 0: monotonic clock -> writes abi::ClockTime {sec, nsec} to addr -> 0
-    kFastReboot = 67,  // init with kCapSuper, op_flags = FastRebootOp. Staging copies the entire image from addr/len.
+    kKexec = 67,       // init with kCapSuper, op_flags = KexecOp. Staging copies the entire image from addr/len.
     kCap        = 68,  // Kernel-enforced capability descriptors (op_flags = CapOp: kCapMint, kCapInspect)
     kVm         = 69,  // Hardware virtualization (AMD SVM + NPT + IOMMU, op_flags = VmOp)
 };
@@ -141,10 +141,10 @@ enum CapOp : uint32_t {
     kCapInspect = 1, // Inspect own minted cap fd: handle = fd, addr = uint64_t* out_tag -> rights (or kErrPerm/kErrBadFd)
 };
 
-enum FastRebootOp : uint32_t {
-    kFastRebootStage = 0,
-    kFastRebootExecute = 1, // on the boot CPU, by the task that staged the image
-    kFastRebootAbort = 2,
+enum KexecOp : uint32_t {
+    kKexecStage = 0,
+    kKexecExecute = 1, // on the boot CPU, by the task that staged the image
+    kKexecAbort = 2,
 };
 
 struct ClockTime {

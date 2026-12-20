@@ -440,21 +440,21 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
 
     if (cmd_eq(cmd, "help")) {
         sh_print(ring, cons_fd, shm_id, shm_buf,
-                 "[sh] commands: help ls [ls /] cat <p> cp <s> <d> exec <p> stat <p> mkdir <p> rm <p> echo <t> [> <p>] <cmd>|<cmd> [><p>] <cmd>& wait [pid] ps ping 10.0.2.2 ticks reboot [--fast /path/to/image] poweroff exit\n");
-    } else if (starts_with(cmd, "reboot ") || starts_with(cmd, "reboot\t")) {
+                 "[sh] commands: help ls [ls /] cat <p> cp <s> <d> exec <p> stat <p> mkdir <p> rm <p> echo <t> [> <p>] <cmd>|<cmd> [><p>] <cmd>& wait [pid] ps ping 10.0.2.2 ticks kexec </path/to/image> reboot poweroff exit\n");
+    } else if (cmd_eq(cmd, "kexec") || starts_with(cmd, "kexec ") || starts_with(cmd, "kexec\t")) {
         ShWordsLocal args;
-        constexpr char request[] = "fast-reboot ";
+        constexpr char request[] = "kexec ";
         g_last_status = 1;
-        if (!args.parse(raw) || args.count != 3 || !cmd_eq(args.words[1], "--fast") || args.words[2][0] != '/' ||
-            usr::cstr_len(args.words[2]) > sizeof(line) - sizeof(request)) {
-            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] usage: reboot --fast /path/to/image\n");
+        if (!args.parse(raw) || args.count != 2 || args.words[1][0] != '/' ||
+            usr::cstr_len(args.words[1]) > sizeof(line) - sizeof(request)) {
+            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] usage: kexec /path/to/image\n");
             return;
         }
-        sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] fast reboot requested\n");
+        sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] kexec requested\n");
         pos = usr::append_str(line, 0, request);
-        line[usr::append_str(line, pos, args.words[2])] = 0;
+        line[usr::append_str(line, pos, args.words[1])] = 0;
         const int32_t rc = write_service_command(ring, shm_id, shm_buf, "/proc/svc", line);
-        pos = usr::append_str(line, 0, "[sh] fast reboot failed (");
+        pos = usr::append_str(line, 0, "[sh] kexec failed (");
         if (rc < 0) line[pos++] = '-';
         pos = usr::append_uint(line, pos, static_cast<uint32_t>(rc < 0 ? -rc : rc));
         line[usr::append_str(line, pos, ")\n")] = 0;

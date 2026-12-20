@@ -1043,7 +1043,7 @@ uint32_t pci_decode_bits(const PciDevice& d);
 bool pci_is_bridge(const PciDevice& d);
 void pci_stop_dma(PciDevice& d);
 #if defined(__x86_64__) || defined(__aarch64__)
-bool fast_reboot_dma_ready();
+bool kexec_dma_ready();
 #endif
 uint32_t pci_command_for_driver(const PciDevice& d, uint32_t cmd);
 int32_t pci_start_dma(PciDevice& d);
@@ -1342,7 +1342,7 @@ void free_task_vmas(Task& t, hal::AspaceId aspace);
 hal::VirtAddr default_mmap_base();
 void release_pci_bindings(uint32_t pid);
 #if defined(__x86_64__) || defined(__aarch64__)
-int32_t handle_fast_reboot(Task* t, const abi::Sqe& sqe);
+int32_t handle_kexec(Task* t, const abi::Sqe& sqe);
 #endif
 void release_task_resources(Task& child);
 void reap_task(Task& child);

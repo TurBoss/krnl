@@ -314,7 +314,7 @@ int32_t stage_kernel(abi::IoRing& ring, const char* path) {
         }
         usr::close(ring, fd);
         if (off == bytes)
-            rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFastReboot, 0, va, bytes, abi::kFastRebootStage, 40));
+            rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKexec, 0, va, bytes, abi::kKexecStage, 40));
     }
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, va, mapped, 0, 41));
     return rc;
@@ -333,15 +333,15 @@ int32_t sync_control(abi::IoRing& ring, const char* path, bool unmount = false) 
     return rc == static_cast<int32_t>(wr.len) ? abi::kErrOk : abi::kErrIo;
 }
 
-int32_t fast_reboot(abi::IoRing& ring, const char* path, ManagedSvc* svcs, ManagedSvc* daemons,
-                    usr::Vec<MountedVolume>& volumes) {
+int32_t kexec(abi::IoRing& ring, const char* path, ManagedSvc* svcs, ManagedSvc* daemons,
+              usr::Vec<MountedVolume>& volumes) {
     if (!volumes.empty()) {
-        usr::KlogLine(ring).s("[init] fast reboot: unmount ").s(volumes[volumes.size() - 1].at).s(" first");
+        usr::KlogLine(ring).s("[init] kexec: unmount ").s(volumes[volumes.size() - 1].at).s(" first");
         return abi::kErrBusy;
     }
     int32_t rc = stage_kernel(ring, path);
     if (rc != 0) return rc;
-    usr::KlogLine(ring).s("[init] fast reboot: image staged");
+    usr::KlogLine(ring).s("[init] kexec: image staged");
     uint32_t first = 0;
     abi::Sqe affinity = usr::make_sqe(abi::OpCode::kSetAffinity, 0, reinterpret_cast<uintptr_t>(&first),
                                       sizeof(first), abi::kAffinityGet, 43);
@@ -393,13 +393,13 @@ int32_t fast_reboot(abi::IoRing& ring, const char* path, ManagedSvc* svcs, Manag
                      ? abi::kErrOk : abi::kErrIo;
             break;
         }
-        if (rc) usr::KlogLine(ring).s("[init] fast reboot: failed to stop ").s(s->name);
+        if (rc) usr::KlogLine(ring).s("[init] kexec: failed to stop ").s(s->name);
     }
     if (!rc) {
-        usr::KlogLine(ring).s("[init] fast reboot: devices stopped");
-        rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFastReboot, 0, 0, 0, abi::kFastRebootExecute, 47));
+        usr::KlogLine(ring).s("[init] kexec: devices stopped");
+        rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKexec, 0, 0, 0, abi::kKexecExecute, 47));
     }
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFastReboot, 0, 0, 0, abi::kFastRebootAbort, 48));
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKexec, 0, 0, 0, abi::kKexecAbort, 48));
     if (pinned) {
         affinity.op_flags = abi::kAffinitySet;
         usr::ring_call(ring, affinity);
@@ -695,10 +695,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             cmd[clen] = '\0';
 
             bool failed = false;
-            if (starts_with(cmd, "fast-reboot ")) {
+            if (starts_with(cmd, "kexec ")) {
 #if defined(__x86_64__) || defined(__aarch64__)
                 if (msg.len == clen && msg.req_id && usr::cstr_len(cmd) == clen)
-                    error = fast_reboot(ring, cmd + 12, svcs, daemons, volumes);
+                    error = kexec(ring, cmd + 6, svcs, daemons, volumes);
 #else
                 error = abi::kErrNotImpl;
 #endif

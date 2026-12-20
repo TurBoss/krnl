@@ -373,7 +373,7 @@ void pci_stop_dma(PciDevice& d) {
 // The new PMM cannot honour a previous driver's retained DMA allocations.
 // Check under the kernel lock after init has stopped the device servers.
 // The HAL fences bus masters left by firmware before replacing the image.
-bool fast_reboot_dma_ready() {
+bool kexec_dma_ready() {
     for (const PciDevice& d : g_pci_devs) {
         if (pci_is_bridge(d)) continue;
         // Mapping registers also records dma_pid for PIO-only users such as SMBus.
@@ -382,7 +382,7 @@ bool fast_reboot_dma_ready() {
             (g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & abi::kPciCmdBusMaster);
         if (!d.dma_keep && !d.dma_on && !display && !mastering) continue;
         kern::String out;
-        out.fmt("[kern] fast reboot: PCI %02x:%02x.%u still owns DMA or display resources\n",
+        out.fmt("[kern] kexec: PCI %02x:%02x.%u still owns DMA or display resources\n",
                 d.bus, d.slot, d.func);
         kwrite(out.c_str());
         return false;

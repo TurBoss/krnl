@@ -2043,7 +2043,7 @@ void remember_efi_ram() {
     remember_ram(image, image + size);
 }
 
-bool fast_reboot(uint32_t entry, hal::PhysAddr scratch, bool execute) {
+bool kexec(uint32_t entry, hal::PhysAddr scratch, bool execute) {
     if (g_boot_ram_full || !g_boot_ram_count || g_acpi.pci_segments || g_acpi.rsdp >= (1ULL << 32)) return false;
     if (g_unreachable_cpus || g_vtd_unreachable || (g_cpu.count() > 1 && !g_lapic.active())) return false;
     bool fits = true;
@@ -2608,7 +2608,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .halt = halt,
         .shutdown = shutdown,
         .reboot = reboot,
-        .fast_reboot = fast_reboot,
+        .kexec = kexec,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = []() -> uint64_t {
             return hal::mc146818_unix_secs([](uint8_t reg) -> uint8_t { outb(0x70, reg); return inb(0x71); });
@@ -2808,7 +2808,7 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
         base = (base + 4095ULL) & ~4095ULL;
         end  = end & ~4095ULL;
         if (end <= base) return;
-        // Fast reboot can place the image anywhere in low RAM. Recover both sides.
+        // kexec can place the image anywhere in low RAM. Recover both sides.
         if (base < kern_start) g_mem.add(base, (end < kern_start ? end : kern_start) - base);
         if (base < kern_end) base = kern_end;
         if (end > base) g_mem.add(base, end - base);
