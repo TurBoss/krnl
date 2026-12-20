@@ -96,9 +96,9 @@ The presence of a framebuffer alone does not establish GPU execution.
 * One synchronous PM4 queue on MEC1 executes the dispatches. The 16 MiB
   arena holds raw descriptors, code and staged bindings. Validated, aligned
   VRAM ranges use direct descriptors. Staged stores are copied back after
-  RELEASE_MEM. Writable overlaps, oversized staging layouts,
-  unsupported instructions, excessive register pressure and double arithmetic
-  use the software path. GFX10.3 also handles non-shadow 2D compute gathers
+  RELEASE_MEM. Identical direct SSBO views may alias. Other writable
+  overlaps, oversized staging layouts, unsupported instructions and excessive
+  register pressure use the software path. GFX10.3 also handles non-shadow 2D compute gathers
   with IMAGE_GATHER4_LZ, including constant texel offsets.
 * `pipe::linear_image` computes level and layer bounds for both the interpreter
   and native lowering. `shader::LinearImages` converts image coordinates to
@@ -109,7 +109,8 @@ The presence of a framebuffer alone does not establish GPU execution.
   use typed buffer loads and stores. Each descriptor covers whole texels of
   the bound view. The shader checks each coordinate before calculating the
   record index, so invalid accesses cannot wrap into the next row or layer.
-  Unsupported formats, unbound views and insufficient free slots fall back.
+  In the raw compute path, unbound images read as zero and discard writes.
+  Unsupported formats, unbound typed views and insufficient free slots fall back.
 * [2D](gpu-2d.md) fills and disjoint copies use small programs built from the
   same IR. The first pixel, pitch and row length must be dword aligned. Other
   areas use the CPU. Streaming framebuffer reads require a write-combined PCI
@@ -131,7 +132,12 @@ vertex stream.
 * The server allocates linear buffers and single-sample render, depth and
   storage targets from the visible VRAM heap when available. Shader code,
   queues, descriptors, private depth tiles and firmware stay outside it.
+  Sampled textures also prefer CPU-visible VRAM so software draws and
+  blits can access them. When that heap fills, allocations can spill into
+  GPU-only VRAM where software fallback may fail.
   Host pointers are translated to GPU addresses only for validated ranges.
+* A change of fragment program starts a new draw batch even if the target
+  format is unchanged. This avoids losing intermittent alpha-tested draws.
 * The GFX10.x wave32 vertex compiler shares IR validation, arithmetic,
   constant buffers, flow control and register allocation with compute.
   It supports float attributes and current values, exports homogeneous
@@ -308,22 +314,88 @@ Check for `gfx=pipe_draw`. The server grows its VRAM heap on attachment.
 Clients read capabilities and layouts at open. Setting `pipe3d` to zero
 does not detach the backend.
 
+### OpenGL 4.6 on Navi 23
+
+With pipe_draw enabled, the RX 6600 XT reports OpenGL 4.6 and GLSL 4.60.
+The GFX10.3 sampler exposes up to 16× anisotropic filtering. The shader
+selects a mip level from the shorter texture gradient, limited by the
+requested ratio. It preserves gradients when sampling each level so
+the hardware can filter along the longer axis. An explicit LOD still
+selects a level directly. Software fallback uses isotropic filtering.
+
+Run `glsuite` and check `anisotropic_filter` for the stripe readback and
+`compute_group_vote` for a GLSL 4.60 core shader. The latter also runs
+on older contexts using the extension names alone. Vulkan shares the
+sampler descriptors and has its own stripe test in `vksuite`.
+
+### Transform feedback on GFX10.3
+
+The driver selects a path according to primitive order and shader inputs.
+
+- With rasterizer discard, compute shaders can capture point output from
+  one instance and up to 65,536 input vertices or indices. The CPU assembles
+  indices, including restart boundaries. Each GPU invocation handles one
+  primitive and writes its fixed record range directly into the buffer.
+- For non-indexed point, line and triangle lists, the graphics vertex
+  shader can write one interleaved buffer while rasterizing. The vertex
+  index within the draw selects the record. The whole draw must fit.
+  Unlinked scalar outputs can share a smaller register allocation.
+- Short point lists (up to 64 inputs, no attributes or constants) can use
+  one compute lane for conditional geometry emissions and multiple
+  invocations. Each stream has its own cursor and at most one buffer.
+  The GPU returns generated counts even for streams without a buffer.
+- For triangular patches with the default control shader and fixed point
+  emission, the CPU tessellator supplies domain coordinates. Compute runs
+  the vertex, evaluation and geometry shaders and writes feedback directly.
+  The rasterization copy goes through host staging into the graphics queue.
+
+These paths synchronize before publishing capture counts. Other layouts
+and shaders can still fall back. Check the draw reasons in `/dev/fb0/ctl`
+after `glsuite`. The multisample, FP64, SPIR-V, GPU shader 5 and tessellation
+tests exercise capture alongside the transform feedback object tests.
+
+### Multisampling
+
 GFX10.3 uses native 2×, 4× and 8× MSAA by default for supported
 multisample images. The driver allocates 64 KiB tiles for these images.
-Storage images stay linear. If a draw, clear or blit requires software
+Storage images stay linear. On GFX10.3, sampled Z24S8 images can use
+native tiles even above 4 MiB. A stencil-only blit fetches the matching
+sample (sample zero for resolves) and exports it as the stencil reference
+with depth testing disabled. Sampled Z32F_S8X24 images above 4 MiB stay
+linear to avoid converting two large images during a software blit.
+If a draw, clear or blit requires software
 access, the driver copies every layer and sample into linear planes,
 including both aspects of packed depth/stencil images. The image stays
 linear for its remaining lifetime. This transition can be expensive.
+
+On GFX10.3 the fragment shader can fetch a linear Z24S8 sample from
+a single 2D multisample layer using a bounded buffer descriptor. The
+descriptor carries the padded pitch and sample count. This handles
+depth replicated to RGB and stencil in red. Other views retain the
+software path. GFX10.3 uses compute for linear Z24S8 clears and nearest
+blits between linear Z24S8 and Z32F_S8X24 surfaces. The blits support
+clipping, scaling, mirroring, individual aspects and sample-zero resolves.
+A 2:1 depth mipmap reduction averages each 2×2 block and preserves stencil.
+Integer blits can expand R32 to RGBA32 of matching signedness and unsigned
+R16 or RG16 to RGBA16. Overlapping blits stay on the fallback path. Scissored packed stencil clears on
+single-sample surfaces use the same tile cache as stencil draws.
 
 Use `echo set msaa 0 > /dev/fb0/ctl` before starting a client to request
 linear allocation, or `echo set msaa 1 > /dev/fb0/ctl` to restore native
 allocation. The switch affects new allocations only. GFX11 keeps its
 existing layout policy.
 
-GFX10.3 vertex and fragment shaders use native FP64 arithmetic and the
-shared double-precision lowering pass for division and roots. Fragment
-shaders can fetch uniform texel buffers through typed buffer descriptors.
-Dual-source RGBA8 blending uses two packed FP16 exports. Clip and cull
+GFX10.3 vertex, fragment and image-free compute shaders use native FP64
+arithmetic and the
+shared double-precision lowering pass for division and roots. Vertex and
+fragment shaders fetch uniform texel buffers through typed descriptors.
+Cube-array sampling projects explicit direction gradients onto the
+selected face. Integer samplers can use a per-draw border color table
+that preserves all 32 bits of each component. Fragment helper invocations
+are identified from the live mask saved before whole-quad execution.
+
+RGBA8 blending uses packed FP16 exports per target, including two exports
+for dual-source blending. RGBA32F blending keeps full precision. Clip and cull
 distances share the eight hardware distance slots.
 
 For shaders selecting a layer or viewport per primitive, the CPU prepares

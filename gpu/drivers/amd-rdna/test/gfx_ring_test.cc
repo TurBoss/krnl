@@ -263,6 +263,9 @@ void test(const Gen& g) {
         assert(!r.pending_end && !r.overlaps(100, 64) && r.draw_batches == 2);
         // Point lists can batch together. Changing primitive class on the
         // same targets releases them before the following triangles.
+        DrawBatch shader = batch;
+        shader.pixel_shader = 0x10000;
+        assert(!(shader == batch));
         DrawBatch points = batch;
         points.points = true;
         const uint64_t start = consumed;
@@ -367,6 +370,7 @@ void test(const Gen& g) {
     d.write(g.rptr, 0);
     consumed = 0;
     assert(gfx_ring_init(d, r));
+    assert(!d.base.hw_lost);
     stalled = true;
     if (g.isa == Isa::kGfx103) {
         // Never reclaim on RPTR progress alone. A stuck release must
@@ -380,6 +384,7 @@ void test(const Gen& g) {
     } else {
         assert(!gfx_ring_submit(d, r, commands, count) && !r.ready && r.rptr == 1024);
     }
+    assert(d.base.hw_lost);
     assert(!gfx_ring_submit(d, r, commands, count) && !gfx_ring_init(d, r));
     assert(d.read(me) == 0x15000000 && d.read(grbm) == 4 && d.read(mec) == 0x1234);
     // The CP may consume all command words and stall at EOP. An empty

@@ -347,17 +347,18 @@ void cube_arrays() {
                                   " if (mode < 2) o = textureLod(t, at, float(mode));\n"
                                   " else if (mode == 2) o = textureGrad(t, at, no, no);\n"
                                   " else if (mode == 3) o = vec4(texture(s, at, z - 0.01), texture(s, at, z + 0.01), 0.5, 1);\n"
+                                  " else if (mode == 5) o = textureGrad(t, at, vec3(0, 0, 1), no);\n"
                                   " else o = vec4(textureSize(t, 1), 1) / 8; }");
     glUseProgram(p), glUniform1i(glGetUniformLocation(p, "s"), 1);
     const GLint mode = glGetUniformLocation(p, "mode");
     const auto face = [](int f) { return f % 6 * 5 + 2; };
-    for (int m = 0; m < 5; ++m) {
+    for (int m = 0; m < 6; ++m) {
         glUniform1i(mode, m), clear(), draw(), read();
         for (int f = 0; f < kFaces; ++f) {
             const int y = f / 6 * 8 + 3;
             if (m == 3) expect(face(f), y, 1, 0, 0.5f);
             else if (m == 4) expect(face(f), y, 0.5f, 0.5f, 0.5f);
-            else expect(face(f), y, static_cast<float>(f % 6) / 8, static_cast<float>(f / 6) / 8, m == 1 ? 0.5f : 0.25f);
+            else expect(face(f), y, static_cast<float>(f % 6) / 8, static_cast<float>(f / 6) / 8, (m == 1 || (m == 5 && f % 6 < 4)) ? 0.5f : 0.25f);
         }
     }
     if (has("GL_ARB_texture_view")) { // cubes 1 and 2, the index is clamped to them
@@ -517,6 +518,42 @@ void cull_distances() {
     glDisable(GL_CLIP_DISTANCE0);
 }
 
+// Scissoring must suppress fragments without suppressing vertex capture.
+void scissored_feedback() {
+    const GLuint p = glCreateProgram();
+    attach(p, GL_VERTEX_SHADER, "#version 150\nout vec2 at; void main() { at = vec2(gl_VertexID, 3); gl_Position = vec4(0.03125, 0.03125, 0, 1); }");
+    attach(p, GL_FRAGMENT_SHADER, "#version 150\nout vec4 o; void main() { o = vec4(1); }");
+    const char* names[] = {"at"};
+    glTransformFeedbackVaryings(p, 1, names, GL_INTERLEAVED_ATTRIBS), link(p), glUseProgram(p);
+    GLuint buf, fb, query;
+    glGenBuffers(1, &buf), glGenTransformFeedbacks(1, &fb), glGenQueries(1, &query);
+    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, fb);
+    glBindBuffer(GL_ARRAY_BUFFER, buf);
+    const GLint boxes[][4] = {{0, 0, kN, kN}, {0, 0, 0, kN}, {0, 0, kN, 0}, {kN, 0, 1, 1}, {0, 0, kN, kN}};
+    for (const auto& r : boxes) {
+        GLfloat data[] = {7, 7, 7, 7};
+        glBufferData(GL_ARRAY_BUFFER, sizeof(data), data, GL_DYNAMIC_COPY);
+        glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buf);
+        clear();
+        glEnable(GL_SCISSOR_TEST), glScissor(r[0], r[1], r[2], r[3]);
+        glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, query);
+        glBeginTransformFeedback(GL_POINTS), glDrawArrays(GL_POINTS, 0, 2), glEndTransformFeedback();
+        glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN), glDisable(GL_SCISSOR_TEST);
+        GLuint written = 0;
+        glGetQueryObjectuiv(query, GL_QUERY_RESULT, &written);
+        glGetBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(data), data);
+        if (written != 2 || data[0] != 0 || data[1] != 3 || data[2] != 1 || data[3] != 3) {
+            printf("  scissor %d,%d %dx%d: %u records, got %g %g %g %g\n", r[0], r[1], r[2], r[3], written, data[0], data[1], data[2], data[3]);
+            g_ok = false;
+        }
+        read();
+        const float c = r[0] == 0 && r[2] && r[3] ? 1.0f : 0.0f;
+        expect(kN / 2, kN / 2, c, c, c);
+    }
+    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, 0);
+    glDeleteQueries(1, &query), glDeleteTransformFeedbacks(1, &fb), glDeleteBuffers(1, &buf), glDeleteProgram(p);
+}
+
 void feedback() {
     // Feedback objects: paused, resumed and drawn without a count
     const GLuint p = glCreateProgram();
@@ -537,6 +574,26 @@ void feedback() {
     glBindBuffer(GL_ARRAY_BUFFER, b), glVertexAttribPointer(loc, 2, GL_FLOAT, GL_FALSE, 0, nullptr), glEnableVertexAttribArray(loc);
     glUseProgram(q), clear(), glDrawTransformFeedback(GL_TRIANGLES, fb), read();
     expect(3, 3, 0.5f, 1, 0.25f), expect(12, 12, 0.5f, 1, 0.25f), expect(20, 5, 0, 0, 0), expect(5, 20, 0, 0, 0);
+    // Two draws append into a range with room for two complete records
+    // and half a third. The unused part and both guards must survive.
+    glDisableVertexAttribArray(loc);
+    GLfloat data[] = {7, 7, 7, 7, 7, 7, 7};
+    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, fb);
+    glBufferData(GL_ARRAY_BUFFER, sizeof(data), data, GL_DYNAMIC_COPY);
+    glBindBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 0, b, 4, 20);
+    GLuint query, written = 0;
+    glGenQueries(1, &query);
+    glEnable(GL_RASTERIZER_DISCARD), glUseProgram(p);
+    glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, query);
+    glBeginTransformFeedback(GL_POINTS);
+    glDrawArrays(GL_POINTS, 0, 1), glDrawArrays(GL_POINTS, 1, 3);
+    glEndTransformFeedback(), glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+    glGetQueryObjectuiv(query, GL_QUERY_RESULT, &written);
+    glGetBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(data), data);
+    g_ok = g_ok && written == 2 && data[0] == 7 && data[1] == -1 && data[2] == -1 &&
+           data[3] == 0 && data[4] == -1 && data[5] == 7 && data[6] == 7;
+    glDisable(GL_RASTERIZER_DISCARD), glDeleteQueries(1, &query);
+    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, 0);
     glDeleteTransformFeedbacks(1, &fb), glDeleteBuffers(1, &b), glDeleteProgram(p), glDeleteProgram(q);
 }
 
@@ -942,6 +999,7 @@ void gl4_tests(void (*check)(const char* name, bool ok), bool (*skip)(const char
     run("GL_ARB_shader_draw_parameters", draw_parameters);
     run("GL_ARB_vertex_attrib_binding", vertex_buffers);
     run("GL_ARB_transform_feedback2", feedback);
+    run("scissored_feedback", scissored_feedback, "GL_ARB_transform_feedback2");
     run("GL_ARB_texture_cube_map_array", cube_arrays);
     run("GL_ARB_cull_distance", cull_distances);
     run("GL_ARB_texture_mirror_clamp_to_edge", mirror_clamp);
