@@ -34,6 +34,11 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformBcmVc4Disp = 23,
     kPlatformSunxiDe2 = 30,
     kPlatformSunxiTwi = 31,
+    kPlatformDwMmc = 40,
+    kPlatformRkGamepad = 41,
+    kPlatformRk817Audio = 42,
+    kPlatformRkVop = 43,
+    kPlatformMaliBifrost = 44,
 };
 
 struct PlatformDevInfo {

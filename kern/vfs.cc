@@ -1818,6 +1818,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                              : d.kind == abi::kPlatformBcmVc4Disp  ? "bcm-vc4-disp"
                              : d.kind == abi::kPlatformSunxiDe2    ? "sunxi-de2"
                              : d.kind == abi::kPlatformSunxiTwi    ? "sunxi-twi"
+                             : d.kind == abi::kPlatformDwMmc       ? "dw-mmc"
+                             : d.kind == abi::kPlatformRkGamepad   ? "rk-gamepad"
+                             : d.kind == abi::kPlatformRk817Audio  ? "rk817-audio"
+                             : d.kind == abi::kPlatformRkVop       ? "rk-vop"
+                             : d.kind == abi::kPlatformMaliBifrost ? "mali-bifrost"
                                                                    : "plat";
             out.fmt(" %s(mmio=0x%llx,irq=%u)", name, static_cast<unsigned long long>(d.phys), d.irq);
         }

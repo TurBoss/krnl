@@ -220,8 +220,13 @@ ifeq ($(ARCH):$(PLATFORM),aarch64:raspi4b)
 HAL_DIR := hal/aarch64/qemu-virt
 HAL_PLATFORM_FLAGS := -DKRNL_RASPI4B
 endif
+ifeq ($(ARCH):$(PLATFORM),aarch64:rk3326-r36s)
+# Rockchip RK3326 / R36S handheld uses the ARM64 HAL with RK3326/GIC-400 configuration.
+HAL_DIR := hal/aarch64/qemu-virt
+HAL_PLATFORM_FLAGS := -DKRNL_RK3326_R36S
+endif
 ifeq ($(ARCH),aarch64)
-KRNL_BASE := $(if $(filter raspi4b,$(PLATFORM)),0x00080000,0x40200000)
+KRNL_BASE := $(if $(filter raspi4b rk3326-r36s,$(PLATFORM)),0x00080000,0x40200000)
 endif
 ifeq ($(ARCH),riscv64)
 # The boards share the HAL and add a board.cc

@@ -43,7 +43,7 @@ _start:
     /* ARM64 Image header for firmware and direct handoff. */
     b    .Lboot
     nop
-#ifdef KRNL_RASPI4B
+#if defined(KRNL_RASPI4B) || defined(KRNL_RK3326_R36S)
     .quad 0x80000                   /* Load offset from 0x00000000 */
 #else
     .quad 0x200000                  /* Load offset from 0x40000000 */
@@ -61,6 +61,8 @@ _start:
     .ascii "PINE"
 #elif defined(KRNL_RASPI4B)
     .ascii "RPI4"
+#elif defined(KRNL_RK3326_R36S)
+    .ascii "R36S"
 #else
     .ascii "VIRT"
 #endif
@@ -76,8 +78,8 @@ _start:
     orr  x3, x2, #3                 /* Valid | Table */
     str  x3, [x1]
 
-#ifdef KRNL_RASPI4B
-    /* Raspberry Pi 4B: RAM starts at 0x00000000, Low Peripherals at [0xFC000000..0x100000000) in L1[3]. */
+#if defined(KRNL_RASPI4B) || defined(KRNL_RK3326_R36S)
+    /* RAM starts at 0x00000000, SoC peripherals at top of [3..4 GiB) in L1[3]. */
     mov  x3, #0x0701                /* Normal WB (AttrIdx=0), ISH (3<<8), AF=1, Valid|Block */
     str  x3, [x2]                   /* [0..1 GiB) RAM */
     mov  x3, #0x0405                /* Device nGnRE (AttrIdx=1), AF=1, Valid|Block */
