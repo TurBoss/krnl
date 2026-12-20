@@ -34,6 +34,7 @@ inline bool wc_read_rect(FbDev* dev, uint64_t off, uint32_t level, uint32_t pitc
     uintptr_t src = reinterpret_cast<uintptr_t>(dev->pixels) + off + level + start;
     if ((src | pitch | row) & 15u) return false;
     if (dev->hw_wait_idle) dev->hw_wait_idle(dev);
+    if (dev->hw_lost) return false;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     for (uint32_t j = 0; j < h; ++j, src += pitch) {
         wc_copy_aligned(out, reinterpret_cast<const uint8_t*>(src), row);

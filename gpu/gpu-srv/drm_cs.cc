@@ -293,8 +293,9 @@ bool tex_level(const SurfaceView& t, uint32_t lvl, uint32_t& off, uint32_t& lw, 
 }
 
 // Bytes of a linear buffer; the GPU copies larger parts of video memory, whose CPU reads cross the bus one by one
-void buf_read(fb::FbDev* dev, const gpusrv::BoView& v, uint32_t off, uint32_t n, uint8_t* out) {
+bool buf_read(fb::FbDev* dev, const gpusrv::BoView& v, uint32_t off, uint32_t n, uint8_t* out) {
     constexpr uint32_t kRow = 16384, kMaxRows = 1024; // as a surface of 32-bit texels
+    if (v.in_vram && dev->hw_lost) return false;
     const uint64_t start = v.vram + off;
     const bool gpu = v.in_vram && dev->hw_read_rect && !dev->hw_lost && !((start | reinterpret_cast<uintptr_t>(out)) & 3u);
     for (uint32_t done = 0, part; done < n; done += part) {
@@ -309,7 +310,10 @@ void buf_read(fb::FbDev* dev, const gpusrv::BoView& v, uint32_t off, uint32_t n,
             continue;
         }
         // drivers leave small parts to the CPU, like the rest of a row that the buffer starts in
-        if (v.in_vram) gpusrv::gpu_wait_idle(dev);
+        if (v.in_vram) {
+            gpusrv::gpu_wait_idle(dev);
+            if (dev->hw_lost) return false;
+        }
         part = gpu && w ? w * h : left;
         const volatile uint8_t* src = v.cpu + off + done;
         uint32_t i = 0;
@@ -317,6 +321,7 @@ void buf_read(fb::FbDev* dev, const gpusrv::BoView& v, uint32_t off, uint32_t n,
         for (; part - i >= 4u; i += 4u) *reinterpret_cast<uint32_t*>(out + done + i) = *reinterpret_cast<const volatile uint32_t*>(src + i);
         for (; i < part; ++i) out[done + i] = src[i];
     }
+    return true;
 }
 
 uint32_t texel_from_argb(uint32_t px, uint8_t fmt) {
