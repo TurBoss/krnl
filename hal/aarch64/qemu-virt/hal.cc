@@ -1249,6 +1249,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     }
     (void)g_raspi_pcie.init(kDirectBase, g_raspi_mbox, timer_now, timer_freq());
     (void)g_raspi_mbox.query_mac_address(kDirectBase, raspi4b::g_devices[3].mac);
+    raspi4b::enable_pwm_audio(kDirectBase);
 #endif
 #ifdef KRNL_PINE_A64_PLUS
     fdt.for_each_reserved([](uint64_t base, uint64_t size) { g_mem.reserve(base, size); });

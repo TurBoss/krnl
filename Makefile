@@ -1685,6 +1685,7 @@ $(USER_DIR)/hid-srv.elf: hid/hid-srv/main.cc user/common/open_files.h user/commo
 SND_DRV_OBJS := \
 	$(USER_DIR)/snd_probe.o \
 	$(USER_DIR)/snd_a64_audio.o \
+	$(USER_DIR)/snd_bcm_pwm.o \
 	$(USER_DIR)/snd_hda.o \
 	$(USER_DIR)/snd_ac97.o \
 	$(USER_DIR)/snd_usb_audio.o \
@@ -1696,6 +1697,10 @@ $(USER_DIR)/snd_probe.o: snd/drivers/probe.cc $(SND_DRV_H) $(ABI_HDRS) user/comm
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
 $(USER_DIR)/snd_a64_audio.o: snd/drivers/sun50i-a64/driver.cc $(SND_DRV_H) $(ABI_HDRS) user/common/klog.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(USER_DIR)/snd_bcm_pwm.o: snd/drivers/bcm-pwm/driver.cc $(SND_DRV_H) $(ABI_HDRS) user/common/klog.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 

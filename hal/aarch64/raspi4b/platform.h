@@ -15,7 +15,10 @@ constexpr uint64_t kMmioStart  = 0xFC000000ULL; // Top 64 MiB of [3..4 GiB) is p
 constexpr uint64_t kGenetPhys  = 0xFD580000ULL; // Broadcom GENET v5 Gigabit Ethernet
 constexpr uint64_t kMboxPhys   = 0xFE00B880ULL; // VideoCore Property Mailbox
 constexpr uint64_t kPmPhys     = 0xFE100000ULL; // Power Manager / Watchdog
+constexpr uint64_t kCprmanPhys = 0xFE101000ULL; // Clock Manager (CPRMAN)
+constexpr uint64_t kGpioPhys   = 0xFE200000ULL; // BCM2711 GPIO
 constexpr uint64_t kUartPhys   = 0xFE201000ULL; // PL011 UART0
+constexpr uint64_t kPwm1Phys   = 0xFE20C800ULL; // PWM1 (3.5mm analog stereo audio jack)
 constexpr uint64_t kSdhciPhys  = 0xFE300000ULL; // Arasan SDHCI (QEMU raspi4b -drive if=sd / real Pi 4B SDIO)
 constexpr uint64_t kEmmc2Phys  = 0xFE340000ULL; // EMMC2 SDHCI v3 (real Pi 4B microSD slot)
 constexpr uint64_t kDwc2Phys   = 0xFE980000ULL; // Synopsys DWC2 USB 2.0 OTG
@@ -177,11 +180,26 @@ struct Mailbox {
     }
 };
 
+inline void enable_pwm_audio(uintptr_t direct_base) {
+    // Route GPIO40 (Right, PWM1_0) and GPIO41 (Left, PWM1_1) to ALT0 (0b100).
+    const uintptr_t gpfsel4 = direct_base + kGpioPhys + 0x10u;
+    uint32_t v = r32(gpfsel4);
+    v = (v & ~0x3Fu) | (4u << 0) | (4u << 3);
+    w32(gpfsel4, v);
+    // Start CPRMAN PWM clock from 54 MHz crystal oscillator (div = 1.0).
+    const uintptr_t cm = direct_base + kCprmanPhys;
+    constexpr uint32_t kCmPass = 0x5A000000u;
+    w32(cm + 0xA0u, kCmPass | 0x01u); // Stop PWM clock (SRC=OSC)
+    w32(cm + 0xA4u, kCmPass | (1u << 12)); // DIVI = 1
+    w32(cm + 0xA0u, kCmPass | 0x11u); // ENAB | SRC=OSC (54 MHz)
+}
+
 inline hal::PlatformDevice g_devices[] = {
     {.phys = kEmmc2Phys, .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci},
     {.phys = kSdhciPhys, .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci},
     {.phys = kDwc2Phys,  .size = 0x11000u, .irq = kDwc2Irq,  .kind = abi::kPlatformDwc2},
     {.phys = kGenetPhys, .size = 0x10000u, .irq = kGenetIrq, .kind = abi::kPlatformBcmGenet},
+    {.phys = kPwm1Phys,  .size = 0x1000u,  .irq = 0u,        .kind = abi::kPlatformBcmPwmAudio, .clock_khz = 54000u},
 };
 
 } // namespace raspi4b

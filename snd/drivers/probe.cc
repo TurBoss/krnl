@@ -43,6 +43,9 @@ size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
     const auto pid = static_cast<uint32_t>(usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 230)));
     size_t found = 0;
     if (SndDev* audio = probe_a64_audio(ring)) out[found++] = audio;
+    if (found < max_cards) {
+        if (SndDev* pwm = probe_bcm_pwm_audio(ring)) out[found++] = pwm;
+    }
     for (int pass = 0; has_pci && pass < 2 && found < max_cards; ++pass) {
         const char* want_cls = pass == 0 ? "cls=04:03" : "cls=04:01";
         const char* p = pbuf.data();
