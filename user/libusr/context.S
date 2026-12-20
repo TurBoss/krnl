@@ -308,7 +308,7 @@ longjmp:
     moveq r0, #1
     bx lr
 
-#elif defined(__sparc__)
+#elif defined(__sparc__) && defined(__arch64__)
 
 // The windows hold the registers of the callers. A jump writes them all to the stack and lets restore read back the
 // one of the function that called setjmp. Floating-point registers belong to the callee.
@@ -325,6 +325,27 @@ longjmp:
     ldx [%i0 + 8], %i7
     sra %i1, 0, %i1
     movrz %i1, 1, %i1
+    ret
+    restore %i1, 0, %o0
+
+#elif defined(__sparc__)
+
+setjmp:
+    st  %sp, [%o0]
+    st  %o7, [%o0 + 4]
+    retl
+    mov 0, %o0
+
+longjmp:
+    save %sp, -96, %sp
+    ta  3 // ST_FLUSH_WINDOWS
+    ld  [%i0], %fp
+    ld  [%i0 + 4], %i7
+    cmp %i1, 0
+    bne 1f
+    nop
+    mov 1, %i1
+1:
     ret
     restore %i1, 0, %o0
 

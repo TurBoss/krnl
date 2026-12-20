@@ -15,7 +15,7 @@ namespace hal::ieee1275 {
 // ---------------------------------------------------------------------------
 // IEEE 1275 Open Firmware Client Interface (ppc, ppc64, sparc64)
 // ---------------------------------------------------------------------------
-#if defined(__sparc__)
+#if defined(__sparc__) && defined(__arch64__)
 using OfCell = uint64_t;
 #else
 using OfCell = uint32_t;

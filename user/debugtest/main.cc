@@ -309,7 +309,7 @@ void registers() {
     constexpr uint64_t kOpen = 0xCD5;
 #elif defined(__aarch64__) || defined(__arm__)
     constexpr uint64_t kOpen = 0xF0000000;
-#elif defined(__sparc__)
+#elif defined(__sparc__) && defined(__arch64__)
     constexpr uint64_t kOpen = 0xFF00000000;
 #else
     constexpr uint64_t kOpen = 0;
@@ -770,7 +770,7 @@ void traps_alone() {
     });
     int st = exit_code(pid);
     check(st > 99, "trap instruction", st);
-#if defined(__sparc__)
+#if defined(__sparc__) && defined(__arch64__)
     for (int kind = 0; kind < 3; ++kind) {
         pid = start([kind] {
             if (kind == 0) asm volatile("ta 127");

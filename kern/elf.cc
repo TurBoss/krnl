@@ -497,8 +497,10 @@ constexpr uint16_t host_elf_machine() {
     return 40u;  // EM_ARM
 #elif defined(__riscv)
     return 243u; // EM_RISCV
-#elif defined(__sparc__)
+#elif defined(__sparc__) && defined(__arch64__)
     return 43u;  // EM_SPARCV9
+#elif defined(__sparc__)
+    return 2u;   // EM_SPARC
 #elif defined(__powerpc64__)
     return 21u;  // EM_PPC64
 #elif defined(__powerpc__)

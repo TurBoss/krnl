@@ -183,6 +183,16 @@ void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c, ByteQueue* rx_stage = n
             pull();
         }
         if (rr0 != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base + 0x30) = static_cast<uint8_t>(c);
+    } else if (dev.kind == abi::kConsoleZ8530Sun4m) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return;
+        uint8_t rr0 = 0;
+        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
+            rr0 = *reinterpret_cast<volatile uint8_t*>(base + 4);
+            if ((rr0 & 0x04u) != 0 || rr0 == 0xFFu) break;
+            pull();
+        }
+        if (rr0 != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base + 6) = static_cast<uint8_t>(c);
     } else if (dev.kind == abi::kConsole16550Stride256) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         if (base == 0) return;
@@ -258,6 +268,14 @@ bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out) {
         const uint8_t rr0 = *reinterpret_cast<volatile uint8_t*>(base + 0x20);
         if (rr0 != 0xFFu && (rr0 & 0x01u) != 0) {
             *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 0x30));
+            return true;
+        }
+    } else if (dev.kind == abi::kConsoleZ8530Sun4m) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return false;
+        const uint8_t rr0 = *reinterpret_cast<volatile uint8_t*>(base + 4);
+        if (rr0 != 0xFFu && (rr0 & 0x01u) != 0) {
+            *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 6));
             return true;
         }
     } else if (dev.kind == abi::kConsole16550Stride256) {

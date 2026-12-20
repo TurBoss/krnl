@@ -22,8 +22,8 @@ constexpr uintptr_t kVdsoClockAddr = 0x0000004FFFFFF000ULL; // 0x1000000000 + 25
 #elif defined(__aarch64__) || defined(__riscv) || defined(__powerpc64__)
 constexpr uintptr_t kVdsoClockAddr = 0x000000103FFFF000ULL; // 0x1000000000 + 1 GiB - 4 KiB
 #elif defined(__powerpc__)
-constexpr uintptr_t kVdsoClockAddr = 0x1FEFF000u;           // 0x10000000 + 255 MiB - 4 KiB
-#elif defined(__sparc__)
+constexpr uintptr_t kVdsoClockAddr = 0x1DFFF000u;           // 0x10000000 + 224 MiB - 4 KiB
+#elif defined(__sparc__) && defined(__arch64__)
 constexpr uintptr_t kVdsoClockAddr = 0x000000004FFFE000ULL; // 0x10000000 + 1 GiB - 8 KiB
 #else
 constexpr uintptr_t kVdsoClockAddr = 0u;
@@ -84,7 +84,7 @@ inline uint64_t read_stable_counter(uint32_t mask, Read read) {
 }
 
 #if defined(__i386__) || defined(__x86_64__) || defined(__aarch64__) || \
-    defined(__riscv) || defined(__powerpc__) || defined(__sparc__)
+    defined(__riscv) || defined(__powerpc__) || (defined(__sparc__) && defined(__arch64__))
 namespace vdso_detail {
 
 inline void cpu_relax() {
@@ -132,7 +132,7 @@ inline uint64_t read_counter(uint32_t mode) {
         asm volatile("mftbu %0" : "=r"(hi2) :: "memory");
     } while (hi1 != hi2);
     return (static_cast<uint64_t>(hi1) << 32) | lo;
-#elif defined(__sparc__)
+#elif defined(__sparc__) && defined(__arch64__)
     (void)mode;
     uint64_t t = 0;
     asm volatile("rd %%tick, %0" : "=r"(t) :: "memory");

@@ -302,6 +302,7 @@ enum ConsoleDevKind : uint32_t {
     kConsoleEsccMmio       = 4,
     kConsole16550Stride256 = 5, // SGI O2 MACE ISA 16550A (0x100 register stride)
     kConsoleDwApbMmio      = 6, // Synopsys DW-APB UART: 32-bit registers, reg-shift=2 (JH7110 / VisionFive 2)
+    kConsoleZ8530Sun4m     = 7, // Sun4m Slavio Zilog Z8530 SCC: Channel A ctrl=+4, data=+6
 };
 
 inline constexpr uint32_t kConsoleScreenKeyboard = 1u << 0;

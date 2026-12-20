@@ -40,19 +40,36 @@ struct VD4 {
 inline VD splat(double d) { return VD{d, d}; }
 inline VD vsel(VL m, VD a, VD b) { return reinterpret_cast<VD>((m & reinterpret_cast<VL>(a)) | (~m & reinterpret_cast<VL>(b))); }
 inline void vjoin(VU lo, VU hi, VD4& d) {
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#if defined(__sparc__) && !defined(__arch64__)
+    for (int i = 0; i < 4; ++i) {
+        const uint64_t u = (static_cast<uint64_t>(hi[i]) << 32) | lo[i];
+        double v = 0.0;
+        __builtin_memcpy(&v, &u, sizeof(v));
+        d.v[i >> 1][i & 1] = v;
+    }
+#elif __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     d.v[0] = reinterpret_cast<VD>(__builtin_shufflevector(lo, hi, 0, 4, 1, 5)), d.v[1] = reinterpret_cast<VD>(__builtin_shufflevector(lo, hi, 2, 6, 3, 7));
 #else
     d.v[0] = reinterpret_cast<VD>(__builtin_shufflevector(hi, lo, 0, 4, 1, 5)), d.v[1] = reinterpret_cast<VD>(__builtin_shufflevector(hi, lo, 2, 6, 3, 7));
 #endif
 }
 inline void vsplit(const VD4& d, VU& lo, VU& hi) {
+#if defined(__sparc__) && !defined(__arch64__)
+    for (int i = 0; i < 4; ++i) {
+        const double v = d.v[i >> 1][i & 1];
+        uint64_t u = 0;
+        __builtin_memcpy(&u, &v, sizeof(u));
+        lo[i] = static_cast<uint32_t>(u);
+        hi[i] = static_cast<uint32_t>(u >> 32);
+    }
+#else
     const VU a = reinterpret_cast<VU>(d.v[0]), b = reinterpret_cast<VU>(d.v[1]);
     const VU even = __builtin_shufflevector(a, b, 0, 2, 4, 6), odd = __builtin_shufflevector(a, b, 1, 3, 5, 7);
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     lo = even, hi = odd;
 #else
     lo = odd, hi = even;
+#endif
 #endif
 }
 

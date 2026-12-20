@@ -18,7 +18,7 @@ enum class PageUse : uint8_t { kKernel, kUser, kShm, kPageTable };
 // devices that cannot reach more.
 class Pmm {
 public:
-#ifdef __sparc__
+#if defined(__sparc__) && defined(__arch64__)
     static constexpr size_t kPageSize  = 8192;
     static constexpr size_t kPageShift = 13;
 #else
