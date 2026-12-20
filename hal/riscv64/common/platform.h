@@ -7,6 +7,7 @@
 #include "abi/endian.h"
 #include "abi/vdso.h"
 #include "../../common/fdt_cpus.h"
+#include "../../common/fdt_platform.h"
 #include "abi/ring.h"
 #include "hal/fdt.h"
 #include "hal/hal.h"
@@ -152,18 +153,18 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
                 on_memory(addr, size);
             }
         } else if (n.has_compatible("ns16550a") || n.has_compatible("ns16550") || n.has_compatible("snps,dw-apb-uart")) {
-            if (!n.get_reg(0, addr, size) || addr == 0) return;
+            if (!n.get_reg_phys(0, addr, size) || addr == 0) return;
             hw.uart = Uart{.base = static_cast<uintptr_t>(addr), .irq = hw.uart.irq,
                            .shift = n.prop_u32("reg-shift", 0), .width = n.prop_u32("reg-io-width", 1)};
             uint32_t irq = 0;
             if (n.first_irq(irq) && irq != 0) hw.uart.irq = irq;
         } else if (n.has_compatible("riscv,plic0") || n.has_compatible("sifive,plic-1.0.0") ||
                    n.has_compatible("allwinner,sun20i-d1-plic") || n.has_compatible("thead,c900-plic")) {
-            if (n.get_reg(0, addr, size) && addr != 0) hw.plic_base = static_cast<uintptr_t>(addr);
+            if (n.get_reg_phys(0, addr, size) && addr != 0) hw.plic_base = static_cast<uintptr_t>(addr);
             if (n.irq_count != 0) hw.plic_irqs = n.irq_count < 1023u ? n.irq_count : 1023u;
             plic_pairs = n.prop("interrupts-extended", &plic_len);
         } else if (n.has_compatible("pci-host-ecam-generic")) {
-            if (!n.get_reg(0, addr, size) || addr == 0) return;
+            if (!n.get_reg_phys(0, addr, size) || addr == 0) return;
             hw.ecam_base = static_cast<uintptr_t>(addr);
             hw.ecam_buses = (size >> 20) < 256u ? static_cast<uint32_t>(size >> 20) : 256u;
         } else if (board_node) {
@@ -174,6 +175,14 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
     hw.vector = found_boot && all_vector;
     if (found_boot) hw.vector_07 = !hw.vector && all_vector_07;
     if (ram_end != 0) hw.ram_base = ram_base, hw.ram_end = ram_end;
+    // Prefer /chosen/stdout-path UART when explicitly specified by the DTB.
+    hal::fdt::DiscoveredUart stdout_uart{};
+    if (hal::fdt::discover_stdout_uart(fdt, stdout_uart) && stdout_uart.base != 0) {
+        hw.uart = Uart{.base = static_cast<uintptr_t>(stdout_uart.base),
+                       .irq = stdout_uart.irq ? stdout_uart.irq : hw.uart.irq,
+                       .shift = stdout_uart.reg_shift,
+                       .width = stdout_uart.reg_io_width};
+    }
     // Without a description: a machine and a supervisor context for every hart.
     hw.plic_context = plic_context(plic_pairs, plic_len, hart_intc, static_cast<uint32_t>(2u * boot_hart + 1u));
 }

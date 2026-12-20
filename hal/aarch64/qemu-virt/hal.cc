@@ -12,6 +12,7 @@
 #include "../../common/boot_mods.h"
 #include "../../common/cmdline.h"
 #include "../../common/fdt_cpus.h"
+#include "../../common/fdt_platform.h"
 #include "../../common/direct_map.h"
 #include "../../common/percpu.h"
 #include "../../common/pl011.h"
@@ -103,9 +104,13 @@ constexpr uint32_t kUartIrq = kPine ? 32 : kRaspi4 ? 153 : kRk3326 ? 49 : 33;
 hal::arm::Gic g_gic;
 uintptr_t g_uart_base = kUartBase;
 uint32_t g_uart_irq = kUartIrq;
+uint32_t g_console_kind = kRk3326 ? abi::kConsoleDwApbMmio : abi::kConsolePl011Mmio;
 uint32_t g_ecam_buses = (kPine || kRaspi4 || kRk3326) ? 0 : 256;
 uintptr_t g_ecam_base = (kPine || kRaspi4 || kRk3326) ? 0 : 0x4010000000ULL;
 uintptr_t g_virtio_mmio_base = (kPine || kRaspi4 || kRk3326) ? 0 : 0x0a000000ULL;
+hal::PlatformDevice g_fdt_devs[32]{};
+size_t g_fdt_dev_count = 0;
+hal::fdt::DiscoveredSimpleFb g_fdt_fb{};
 
 struct TrapFrame;
 
@@ -266,8 +271,9 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
                 }
             } else if (n.has_compatible("arm,pl011")) {
                 uint64_t addr = 0, sz = 0;
-                if (!n.get_reg(0, addr, sz) || !addr) return;
+                if (!n.get_reg_phys(0, addr, sz) || !addr) return;
                 g_uart_base = kDirectBase + static_cast<uintptr_t>(addr);
+                g_console_kind = abi::kConsolePl011Mmio;
 #ifdef KRNL_PINE_A64_PLUS
                 g_dw_apb_uart = false;
 #endif
@@ -275,14 +281,14 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
                 if (n.first_irq(irq) && irq != 0) g_uart_irq = irq;
             } else if (n.has_compatible("arm,cortex-a15-gic") || n.has_compatible("arm,gic-400")) {
                 uint64_t a0 = 0, s0 = 0, a1 = 0, s1 = 0;
-                if (n.get_reg(0, a0, s0) && n.get_reg(1, a1, s1) && a0 != 0 && a1 != 0) {
+                if (n.get_reg_phys(0, a0, s0) && n.get_reg_phys(1, a1, s1) && a0 != 0 && a1 != 0) {
                     g_gic.set_v2(kDirectBase + static_cast<uintptr_t>(a0), kDirectBase + static_cast<uintptr_t>(a1));
                 }
             } else if (n.has_compatible("arm,gic-v3")) {
                 uint64_t addr = 0, size = 0;
-                if (!n.get_reg(0, addr, size) || addr == 0) return;
+                if (!n.get_reg_phys(0, addr, size) || addr == 0) return;
                 g_gic.set_v3(kDirectBase + static_cast<uintptr_t>(addr));
-                for (uint32_t i = 1; i <= n.redist_regions && n.get_reg(i, addr, size); ++i) {
+                for (uint32_t i = 1; i <= n.redist_regions && n.get_reg_phys(i, addr, size); ++i) {
                     (void)g_gic.add_redist_region(kDirectBase + static_cast<uintptr_t>(addr), size);
                 }
             } else if (!kPine && !kRaspi4 && !kRk3326 && n.has_compatible("pci-host-ecam-generic")) {
@@ -1218,6 +1224,21 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         g_reboot_dtb = dtb_addr;
         g_reboot_dtb_size = fdt.header().totalsize;
         g_mem.reserve(dtb_addr, g_reboot_dtb_size);
+        fdt.for_each_reserved([](uint64_t base, uint64_t size) { g_mem.reserve(base, size); });
+        hal::fdt::DiscoveredUart uart{};
+        if (!kPine && !kRaspi4 && hal::fdt::discover_stdout_uart(fdt, uart)) {
+            g_uart_base = kDirectBase + static_cast<uintptr_t>(uart.base);
+            if (uart.irq) g_uart_irq = uart.irq;
+            if (uart.kind == hal::fdt::UartKind::kDwApb) g_console_kind = abi::kConsoleDwApbMmio;
+            else if (uart.kind == hal::fdt::UartKind::kNs16550) g_console_kind = abi::kConsole16550Mmio;
+            else g_console_kind = abi::kConsolePl011Mmio;
+        }
+        if (!kPine && !kRaspi4 && !kRk3326) {
+            if (hal::fdt::discover_simple_fb(fdt, g_fdt_fb) && g_fdt_fb.base && g_fdt_fb.size) {
+                g_mem.reserve(g_fdt_fb.base, (g_fdt_fb.size + 4095u) & ~4095ULL);
+            }
+            (void)hal::fdt::discover_platform_devices(fdt, g_fdt_devs, 32u, g_fdt_dev_count);
+        }
     }
 #ifdef KRNL_RASPI4B
     if (!have_dtb) {
@@ -1405,10 +1426,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .cpu_count = g_cpu.count(),
 #ifdef KRNL_PINE_A64_PLUS
         .console_kind = g_dw_apb_uart ? abi::kConsoleDwApbMmio : abi::kConsolePl011Mmio,
-#elif defined(KRNL_RK3326_R36S)
-        .console_kind = abi::kConsoleDwApbMmio,
 #else
-        .console_kind = abi::kConsolePl011Mmio,
+        .console_kind = g_console_kind,
 #endif
         .console_io_port = 0,
         .console_irq = g_uart_irq,
@@ -1445,6 +1464,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .fb_height = g_rk_fb.height,
         .fb_pitch = g_rk_fb.pitch,
         .fb_bpp = g_rk_fb.bpp,
+#else
+        .fb_phys = g_fdt_fb.found ? g_fdt_fb.base : 0,
+        .fb_width = g_fdt_fb.width,
+        .fb_height = g_fdt_fb.height,
+        .fb_pitch = g_fdt_fb.stride,
+        .fb_bpp = g_fdt_fb.bpp,
 #endif
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,
@@ -1466,6 +1491,9 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .platform_devices = rk3326::g_devices,
         .platform_device_count = rk3326::g_device_count,
         .dma_limit = g_dma_end,
+#else
+        .platform_devices = g_fdt_dev_count ? g_fdt_devs : nullptr,
+        .platform_device_count = static_cast<uint32_t>(g_fdt_dev_count),
 #endif
     };
 

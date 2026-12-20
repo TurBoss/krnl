@@ -8,6 +8,7 @@
 #include "../common/arm_hal.h"
 #include "../../common/arm_gic.h"
 #include "../../common/boot_mods.h"
+#include "../../common/fdt_platform.h"
 #include "../../common/pl011.h"
 
 extern "C" {
@@ -98,6 +99,9 @@ void on_irq() {
 
 hal::MemRegion  g_mem_regions[1];
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
+hal::PlatformDevice g_fdt_devs[16]{};
+size_t          g_fdt_dev_count = 0;
+hal::fdt::DiscoveredSimpleFb g_fdt_fb{};
 char            g_cmdline[256]{};
 
 void reboot() { hal::arm::halt(); }
@@ -122,6 +126,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
             if (hal::fdt::find_memory(fdt, kRamPhysBase, 64ULL << 20, sz)) {
                 ram_size = static_cast<uint32_t>(sz > (768ULL << 20) ? (768ULL << 20) : sz);
             }
+            (void)hal::fdt::discover_simple_fb(fdt, g_fdt_fb);
+            (void)hal::fdt::discover_platform_devices(fdt, g_fdt_devs, 16u, g_fdt_dev_count);
         }
     }
 
@@ -210,10 +216,17 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .net_irq = 0,
         .arch_name = "arm",
         .platform_name = "virt",
+        .fb_phys = g_fdt_fb.found ? static_cast<hal::PhysAddr>(g_fdt_fb.base) : 0,
+        .fb_width = g_fdt_fb.width,
+        .fb_height = g_fdt_fb.height,
+        .fb_pitch = g_fdt_fb.stride,
+        .fb_bpp = g_fdt_fb.bpp,
         .pci_io_phys = 0,
         .call_frame = 0,
         .phys_map_base = hal::arm::kKernVirtBase - kRamPhysBase,
         .cmdline = g_cmdline,
+        .platform_devices = g_fdt_dev_count ? g_fdt_devs : nullptr,
+        .platform_device_count = static_cast<uint32_t>(g_fdt_dev_count),
     };
 
     kern_main(ops, boot);

@@ -69,6 +69,7 @@ struct Node {
     const char*    path              = "/";
     const char*    name              = "";
     uint32_t       depth             = 0;
+    const Node*    parent            = nullptr;
 
     // #address-cells and #size-cells inherited from parent (used to decode this node's reg).
     uint32_t       parent_addr_cells = 2;
@@ -129,6 +130,12 @@ struct Node {
         uint32_t len = 0;
         const uint8_t* p = prop(want, &len);
         return p && len >= 4u ? abi::rd_be32(p) : fallback;
+    }
+
+    const char* prop_str(const char* want) const {
+        uint32_t len = 0;
+        const uint8_t* p = prop(want, &len);
+        return (p && len > 0u && p[len - 1u] == 0) ? reinterpret_cast<const char*>(p) : nullptr;
     }
 
     // Copies 6-byte Ethernet MAC from "local-mac-address" or fallback "mac-address".
@@ -212,6 +219,30 @@ struct Node {
             out_addr = detail::read_cells(p, ac > 2 ? 2u : ac);
         }
         out_size = (sc > 0) ? detail::read_cells(p + ac * 4u, sc) : 0u;
+        return true;
+    }
+
+    // Translate a child bus address upward through ancestor `ranges` properties to a CPU physical address.
+    uint64_t translate_addr(uint64_t addr) const {
+        for (const Node* p = parent; p != nullptr; p = p->parent) {
+            if (!p->has_ranges || p->ranges_len == 0u) continue;
+            const size_t n = p->ranges_count();
+            for (size_t i = 0; i < n; ++i) {
+                uint64_t child = 0, par = 0, sz = 0;
+                if (p->get_range(i, child, par, sz) && sz > 0u &&
+                    addr >= child && (addr - child) < sz) {
+                    addr = par + (addr - child);
+                    break;
+                }
+            }
+        }
+        return addr;
+    }
+
+    bool get_reg_phys(size_t idx, uint64_t& out_addr, uint64_t& out_size) const {
+        uint64_t raw = 0;
+        if (!get_reg(idx, raw, out_size)) return false;
+        out_addr = translate_addr(raw);
         return true;
     }
 
@@ -384,6 +415,7 @@ public:
                 f.node.path              = path_buf;
                 f.node.name              = name;
                 f.node.depth             = static_cast<uint32_t>(sp);
+                f.node.parent            = (sp > 0) ? &stack[sp - 1].node : nullptr;
                 f.node.parent_addr_cells = parent_ac;
                 f.node.parent_size_cells = parent_sc;
                 // Per Devicetree spec, default #address-cells = 2, #size-cells = 1.
@@ -490,6 +522,45 @@ public:
                 if (n.get_reg(i, base, size) && size != 0) fn(base, size);
             }
         });
+    }
+
+    // Resolve /chosen/stdout-path (stripping ":baud" options and expanding /aliases/<name>) into `out`.
+    bool resolve_stdout_path(char* out, size_t cap) const {
+        if (!base_ || !out || cap < 2u) return false;
+        const char* raw = nullptr;
+        walk([&](const Node& n) {
+            if (n.depth == 1 && detail::str_eq(n.name, "chosen")) {
+                raw = n.prop_str("stdout-path");
+                if (!raw) raw = n.prop_str("linux,stdout-path");
+            }
+        });
+        if (!raw || raw[0] == '\0') return false;
+
+        // Copy up to ':' or NUL.
+        size_t len = 0;
+        while (raw[len] != '\0' && raw[len] != ':' && len + 1u < cap) {
+            out[len] = raw[len];
+            ++len;
+        }
+        out[len] = '\0';
+        if (len == 0) return false;
+        if (out[0] == '/') return true;
+
+        // Expand alias in /aliases.
+        const char* resolved = nullptr;
+        walk([&](const Node& n) {
+            if (n.depth == 1 && detail::str_eq(n.name, "aliases")) {
+                resolved = n.prop_str(out);
+            }
+        });
+        if (!resolved || resolved[0] != '/') return false;
+        size_t rlen = 0;
+        while (resolved[rlen] != '\0' && rlen + 1u < cap) {
+            out[rlen] = resolved[rlen];
+            ++rlen;
+        }
+        out[rlen] = '\0';
+        return rlen > 0;
     }
 
 private:

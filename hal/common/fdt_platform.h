@@ -1,0 +1,299 @@
+// Shared architecture-neutral Devicetree platform discovery (ARM, AArch64, RISC-V, MIPS, PPC)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "abi/platform.h"
+#include "hal/fdt.h"
+#include "hal/hal.h"
+
+namespace hal::fdt {
+
+enum class UartKind : uint8_t {
+    kNone = 0,
+    kPl011,
+    kNs16550,
+    kDwApb,
+    kBcmAux,
+};
+
+struct DiscoveredUart {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    uint32_t irq = 0;
+    uint32_t reg_shift = 0;
+    uint32_t reg_io_width = 1;
+    uint32_t clock_hz = 0;
+    UartKind kind = UartKind::kNone;
+};
+
+struct DiscoveredSimpleFb {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t stride = 0;
+    uint32_t bpp = 0;
+    bool found = false;
+};
+
+enum class IntcKind : uint8_t {
+    kNone = 0,
+    kGicV2,
+    kGicV3,
+    kPlic,
+    kC900Plic,
+    kMpic,
+};
+
+struct DiscoveredIntc {
+    IntcKind kind = IntcKind::kNone;
+    uint64_t base0 = 0;
+    uint64_t size0 = 0;
+    uint64_t base1 = 0;
+    uint64_t size1 = 0;
+    uint32_t irq_count = 0;
+    uint32_t redist_regions = 1;
+    bool found = false;
+};
+
+struct DiscoveredEcam {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    bool found = false;
+};
+
+inline UartKind classify_uart(const Node& n) {
+    if (n.has_compatible("arm,pl011") || n.has_compatible("arm,primecell")) {
+        if (n.has_compatible("arm,pl011")) return UartKind::kPl011;
+    }
+    if (n.has_compatible("brcm,bcm2835-aux-uart")) return UartKind::kBcmAux;
+    if (n.has_compatible("snps,dw-apb-uart") || n.has_compatible("allwinner,sun20i-d1-uart")) {
+        return UartKind::kDwApb;
+    }
+    if (n.has_compatible("ns16550a") || n.has_compatible("ns16550") || n.has_compatible("ns16550d")) {
+        return UartKind::kNs16550;
+    }
+    return UartKind::kNone;
+}
+
+inline bool discover_stdout_uart(const FdtView& fdt, DiscoveredUart& out) {
+    out = DiscoveredUart{};
+    char path[kMaxPathLen]{};
+    const bool have_path = fdt.resolve_stdout_path(path, sizeof(path));
+
+    bool matched_stdout = false;
+    fdt.walk([&](const Node& n) {
+        if (matched_stdout || !n.is_okay()) return;
+        const UartKind k = classify_uart(n);
+        if (k == UartKind::kNone) return;
+
+        const bool is_stdout = have_path && detail::str_eq(n.path, path);
+        if (!is_stdout && out.kind != UartKind::kNone) return;
+
+        uint64_t base = 0, size = 0;
+        if (!n.get_reg_phys(0, base, size) || !base) return;
+        uint32_t irq = 0;
+        (void)n.first_irq(irq);
+
+        out.base = base;
+        out.size = size ? size : 0x1000u;
+        out.irq = irq;
+        out.reg_shift = n.prop_u32("reg-shift", (k == UartKind::kDwApb) ? 2u : 0u);
+        out.reg_io_width = n.prop_u32("reg-io-width", (k == UartKind::kDwApb) ? 4u : 1u);
+        out.clock_hz = n.prop_u32("clock-frequency", 0u);
+        out.kind = k;
+        if (is_stdout) matched_stdout = true;
+    });
+    return out.kind != UartKind::kNone;
+}
+
+inline bool discover_simple_fb(const FdtView& fdt, DiscoveredSimpleFb& out) {
+    out = DiscoveredSimpleFb{};
+    fdt.walk([&](const Node& n) {
+        if (out.found || !n.is_okay() || !n.has_compatible("simple-framebuffer")) return;
+        uint64_t base = 0, size = 0;
+        if (!n.get_reg_phys(0, base, size) || !base) return;
+        const uint32_t w = n.prop_u32("width", 0u);
+        const uint32_t h = n.prop_u32("height", 0u);
+        const uint32_t stride = n.prop_u32("stride", 0u);
+        const char* fmt = n.prop_str("format");
+        if (!w || !h) return;
+
+        uint32_t bpp = 32u;
+        if (fmt && (detail::str_eq(fmt, "r5g6b5") || detail::str_eq(fmt, "a1r5g5b5"))) {
+            bpp = 16u;
+        }
+        const uint32_t eff_stride = stride ? stride : (w * (bpp / 8u));
+        const uint64_t min_bytes = static_cast<uint64_t>(eff_stride) * h;
+
+        out.base = base;
+        out.size = size >= min_bytes ? size : min_bytes;
+        out.width = w;
+        out.height = h;
+        out.stride = eff_stride;
+        out.bpp = bpp;
+        out.found = true;
+    });
+    return out.found;
+}
+
+inline bool discover_intc(const FdtView& fdt, DiscoveredIntc& out) {
+    out = DiscoveredIntc{};
+    fdt.walk([&](const Node& n) {
+        if (out.found || !n.is_okay()) return;
+        IntcKind kind = IntcKind::kNone;
+        if (n.has_compatible("arm,gic-v3")) {
+            kind = IntcKind::kGicV3;
+        } else if (n.has_compatible("arm,gic-400") || n.has_compatible("arm,cortex-a15-gic") ||
+                   n.has_compatible("arm,cortex-a9-gic")) {
+            kind = IntcKind::kGicV2;
+        } else if (n.has_compatible("thead,c900-plic")) {
+            kind = IntcKind::kC900Plic;
+        } else if (n.has_compatible("sifive,plic-1.0.0") || n.has_compatible("riscv,plic0")) {
+            kind = IntcKind::kPlic;
+        } else if (n.has_compatible("fsl,mpic") || n.has_compatible("chrp,open-pic")) {
+            kind = IntcKind::kMpic;
+        } else {
+            return;
+        }
+
+        uint64_t b0 = 0, s0 = 0, b1 = 0, s1 = 0;
+        if (!n.get_reg_phys(0, b0, s0) || !b0) return;
+        (void)n.get_reg_phys(1, b1, s1);
+
+        out.kind = kind;
+        out.base0 = b0;
+        out.size0 = s0;
+        out.base1 = b1;
+        out.size1 = s1;
+        out.irq_count = n.irq_count;
+        out.redist_regions = n.redist_regions;
+        out.found = true;
+    });
+    return out.found;
+}
+
+inline bool discover_ecam(const FdtView& fdt, DiscoveredEcam& out) {
+    out = DiscoveredEcam{};
+    fdt.walk([&](const Node& n) {
+        if (out.found || !n.is_okay() || !n.has_compatible("pci-host-ecam-generic")) return;
+        uint64_t base = 0, size = 0;
+        if (!n.get_reg_phys(0, base, size) || !base || !size) return;
+        out.base = base;
+        out.size = size;
+        out.found = true;
+    });
+    return out.found;
+}
+
+struct CompatMap {
+    const char* compatible;
+    uint32_t kind;
+};
+
+inline constexpr CompatMap kPlatformCompatTable[] = {
+    // USB Host Controllers
+    {"generic-ohci",                  abi::kPlatformOhci},
+    {"allwinner,sun4i-a10-ohci",      abi::kPlatformOhci},
+    {"generic-ehci",                  abi::kPlatformEhci},
+    {"allwinner,sun4i-a10-ehci",      abi::kPlatformEhci},
+    {"snps,dwc2",                     abi::kPlatformDwc2},
+    {"brcm,bcm2835-usb",              abi::kPlatformDwc2},
+    {"rockchip,rk3066-usb",           abi::kPlatformDwc2},
+
+    // MMC / SDHCI / DW-MMC
+    {"allwinner,sun50i-a64-mmc",      abi::kPlatformSunxiMmc},
+    {"allwinner,sun20i-d1-mmc",       abi::kPlatformSunxiMmc},
+    {"allwinner,sun5i-a13-mmc",       abi::kPlatformSunxiMmc},
+    {"brcm,bcm2711-emmc2",            abi::kPlatformSdhci},
+    {"brcm,bcm2835-sdhci",            abi::kPlatformSdhci},
+    {"arasan,sdhci-8.9a",             abi::kPlatformSdhci},
+    {"fsl,esdhc",                     abi::kPlatformSdhci},
+    {"snps,dw-mshc",                  abi::kPlatformDwMmc},
+    {"rockchip,rk3288-dw-mshc",       abi::kPlatformDwMmc},
+    {"rockchip,px30-dw-mshc",         abi::kPlatformDwMmc},
+
+    // Network (Ethernet / SDIO Wi-Fi)
+    {"allwinner,sun50i-a64-emac",     abi::kPlatformSun8iEmac},
+    {"allwinner,sun8i-h3-emac",       abi::kPlatformSun8iEmac},
+    {"allwinner,sun20i-d1-emac",      abi::kPlatformSun8iEmac},
+    {"brcm,bcm2711-genet-v5",         abi::kPlatformBcmGenet},
+    {"brcm,bcm2835-sdhost",           abi::kPlatformBcmSdioWifi},
+    {"brcm,bcm2835-mmc",              abi::kPlatformBcmSdioWifi},
+
+    // Display & 3D GPU
+    {"brcm,bcm2835-mbox",             abi::kPlatformBcmVc4Disp},
+    {"allwinner,sun20i-d1-de2",       abi::kPlatformSunxiDe2},
+    {"allwinner,sun8i-h3-de2",        abi::kPlatformSunxiDe2},
+    {"allwinner,sun50i-a64-de2",      abi::kPlatformSunxiDe2},
+    {"rockchip,px30-vop-big",         abi::kPlatformRkVop},
+    {"rockchip,rk3326-vop-big",       abi::kPlatformRkVop},
+    {"rockchip,rk3328-pwm",           abi::kPlatformRkVop},
+    {"arm,mali-400",                  abi::kPlatformMali400},
+    {"allwinner,sun50i-a64-mali",     abi::kPlatformMali400},
+    {"arm,mali-bifrost",              abi::kPlatformMaliBifrost},
+    {"rockchip,px30-mali",            abi::kPlatformMaliBifrost},
+
+    // Audio, Input, I2C, SPI, Thermal
+    {"brcm,bcm2835-pwm",              abi::kPlatformBcmPwmAudio},
+    {"brcm,bcm2711-pwm",              abi::kPlatformBcmPwmAudio},
+    {"brcm,bcm2835-i2c",              abi::kPlatformBcmI2c},
+    {"brcm,bcm2711-i2c",              abi::kPlatformBcmI2c},
+    {"brcm,bcm2835-spi",              abi::kPlatformBcmSpi},
+    {"brcm,bcm2711-thermal",          abi::kPlatformBcmThermal},
+    {"allwinner,sun6i-a31-i2c",       abi::kPlatformSunxiTwi},
+    {"allwinner,sun20i-d1-i2c",       abi::kPlatformSunxiTwi},
+    {"rockchip,px30-i2s-tdm",         abi::kPlatformRk817Audio},
+    {"rockchip,rk3066-i2s",           abi::kPlatformRk817Audio},
+    {"rockchip,rk3399-i2c",           abi::kPlatformRk817Audio},
+    {"rockchip,rk3288-i2c",           abi::kPlatformRk817Audio},
+    {"rockchip,rk3399-saradc",        abi::kPlatformRkGamepad},
+    {"rockchip,rk3066-saradc",        abi::kPlatformRkGamepad},
+};
+
+inline uint32_t match_platform_kind(const Node& n) {
+    for (const auto& entry : kPlatformCompatTable) {
+        if (n.has_compatible(entry.compatible)) return entry.kind;
+    }
+    return 0u;
+}
+
+// Discover all supported platform devices from DTB, translating bus addresses via `ranges`
+// and deduplicating against any devices already present in `out[0..count)`.
+inline size_t discover_platform_devices(const FdtView& fdt, hal::PlatformDevice* out, size_t max_devs, size_t& count) {
+    if (!out || max_devs == 0) return 0;
+    size_t added = 0;
+    fdt.walk([&](const Node& n) {
+        if (count >= max_devs || !n.is_okay()) return;
+        const uint32_t kind = match_platform_kind(n);
+        if (kind == 0u) return;
+
+        uint64_t base = 0, size = 0;
+        if (!n.get_reg_phys(0, base, size) || !base) return;
+        if (size == 0) size = 0x1000u;
+
+        // Deduplicate by (kind, phys).
+        for (size_t i = 0; i < count; ++i) {
+            if (out[i].kind == kind && out[i].phys == base) return;
+        }
+
+        uint32_t irq = 0;
+        (void)n.first_irq(irq);
+
+        hal::PlatformDevice dev{};
+        dev.phys = static_cast<hal::PhysAddr>(base);
+        dev.size = static_cast<uint32_t>(size > 0xFFFFFFFFu ? 0xFFFFFFFFu : size);
+        dev.irq = irq;
+        dev.kind = kind;
+        (void)n.copy_mac_address(dev.mac);
+        const uint32_t hz = n.prop_u32("clock-frequency", 0u);
+        dev.clock_khz = static_cast<uint16_t>((hz / 1000u) > 0xFFFFu ? 0xFFFFu : (hz / 1000u));
+        out[count++] = dev;
+        ++added;
+    });
+    return added;
+}
+
+} // namespace hal::fdt

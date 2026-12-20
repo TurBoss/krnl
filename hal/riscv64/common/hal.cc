@@ -52,6 +52,9 @@ constexpr size_t    kDevVirtSize  = kDevL2Count * (1ULL << 30);
 
 riscv::Platform g_hw;
 uint64_t g_kernel_satp = 0;
+hal::PlatformDevice g_fdt_devs[24]{};
+size_t g_fdt_dev_count = 0;
+hal::fdt::DiscoveredSimpleFb g_fdt_fb{};
 
 struct TrapFrame;
 
@@ -989,6 +992,13 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
     discover(hart_id, dtb_addr);
     init_mmu();
     init_cpu_records(phys_ptr(dtb_addr)); // may be beyond the identity map
+    {
+        hal::fdt::FdtView fdt;
+        if (dtb_addr && hal::fdt::FdtView::parse(phys_ptr(dtb_addr), fdt)) {
+            (void)hal::fdt::discover_simple_fb(fdt, g_fdt_fb);
+            (void)hal::fdt::discover_platform_devices(fdt, g_fdt_devs, 24u, g_fdt_dev_count);
+        }
+    }
 
     asm volatile("csrw sscratch, zero");
     asm volatile("csrw stvec, %0" : : "r"(reinterpret_cast<uintptr_t>(hal_trap_entry)));
@@ -1072,10 +1082,17 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .net_irq = 0,
         .arch_name = "riscv64",
         .platform_name = riscv::kBoard.name,
+        .fb_phys = g_fdt_fb.found ? g_fdt_fb.base : 0,
+        .fb_width = g_fdt_fb.width,
+        .fb_height = g_fdt_fb.height,
+        .fb_pitch = g_fdt_fb.stride,
+        .fb_bpp = g_fdt_fb.bpp,
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,
         .phys_map_base = g_direct_base,
         .cmdline = hal::fdt::bootargs(phys_ptr(dtb_addr)),
+        .platform_devices = g_fdt_dev_count ? g_fdt_devs : nullptr,
+        .platform_device_count = static_cast<uint32_t>(g_fdt_dev_count),
     };
 
     if (riscv::kBoard.devices) riscv::kBoard.devices(boot);

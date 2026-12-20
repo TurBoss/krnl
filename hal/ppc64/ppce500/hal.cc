@@ -9,6 +9,7 @@
 #include "abi/ring.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
+#include "../../common/fdt_platform.h"
 
 extern "C" {
 extern char _kernel_end[];
@@ -222,7 +223,7 @@ TrapFrame* g_current_task = nullptr;
 hal::TaskContext* g_current_ctx = nullptr;
 hal::MemRegion g_mem_regions[1];
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
-hal::PlatformDevice g_platform_devs[1];
+hal::PlatformDevice g_platform_devs[8];
 char g_cmdline[256]{};
 
 uint64_t* zeroed_table() {
@@ -685,11 +686,22 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa, uint64_t /*ima_size*/) {
     install_booke_vectors();
 
     // Parse FDT while still inside the firmware's IMA mapping.
+    size_t fdt_dev_count = 0;
     if (dtb_pa) {
         hal::fdt::FdtView fdt;
         if (hal::fdt::FdtView::parse(dtb_pa, fdt)) {
             hal::fdt::copy_bootargs(fdt, g_cmdline, sizeof(g_cmdline));
             (void)hal::fdt::find_memory(fdt, 0, 64ULL << 20, g_ram_end);
+            hal::fdt::DiscoveredUart uart{};
+            if (hal::fdt::discover_stdout_uart(fdt, uart) && uart.base) {
+                g_uart_base = uart.base;
+                if (uart.irq) g_uart_irq = uart.irq;
+            }
+            hal::fdt::DiscoveredIntc intc{};
+            if (hal::fdt::discover_intc(fdt, intc) && intc.kind == hal::fdt::IntcKind::kMpic && intc.base0) {
+                g_mpic_base = intc.base0;
+            }
+            (void)hal::fdt::discover_platform_devices(fdt, g_platform_devs, 8u, fdt_dev_count);
             fdt.walk([&](const hal::fdt::Node& n) {
                 uint64_t addr = 0, size = 0;
                 if (n.has_compatible("fsl,mpc8544-immr") || (n.device_type && hal::fdt::detail::str_eq(n.device_type, "soc"))) {
@@ -697,22 +709,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa, uint64_t /*ima_size*/) {
                     if (n.get_range(0, c, p, s) && p != 0) g_ccsr_base = p;
                 } else if (n.device_type && hal::fdt::detail::str_eq(n.device_type, "cpu")) {
                     g_timebase_hz = n.prop_u32("timebase-frequency", static_cast<uint32_t>(g_timebase_hz));
-                } else if (n.has_compatible("ns16550") && n.get_reg(0, addr, size)) {
-                    g_uart_base = (addr < 0x100000ULL) ? (g_ccsr_base + addr) : addr;
-                    uint32_t irq = 0;
-                    if (n.first_irq(irq) && irq) g_uart_irq = irq;
-                } else if (n.has_compatible("fsl,mpic") && n.get_reg(0, addr, size)) {
-                    g_mpic_base = (addr < 0x100000ULL) ? (g_ccsr_base + addr) : addr;
-                } else if (n.has_compatible("fsl,mpc8540-pci") && n.get_reg(0, addr, size)) {
+                } else if (n.has_compatible("fsl,mpc8540-pci") && n.get_reg_phys(0, addr, size)) {
                     g_pci_cfg_base = addr;
-                } else if (n.has_compatible("fsl,esdhc") && n.get_reg(0, addr, size)) {
-                    g_esdhc_base = (addr < 0x100000ULL) ? (g_ccsr_base + addr) : addr;
-                    uint32_t irq = 0;
-                    if (n.first_irq(irq) && irq) g_esdhc_irq = irq;
-                } else if (n.has_compatible("fsl,mpc8544-guts") && n.get_reg(0, addr, size)) {
-                    g_guts_base = (addr < 0x100000ULL) ? (g_ccsr_base + addr) : addr;
-                } else if (n.has_compatible("fsl,qoriq-gpio") && n.get_reg(0, addr, size)) {
-                    g_gpio_base = (addr < 0x100000ULL) ? (g_ccsr_base + addr) : addr;
+                } else if (n.has_compatible("fsl,mpc8544-guts") && n.get_reg_phys(0, addr, size)) {
+                    g_guts_base = addr;
+                } else if (n.has_compatible("fsl,qoriq-gpio") && n.get_reg_phys(0, addr, size)) {
+                    g_gpio_base = addr;
                 }
             });
         }
@@ -746,7 +748,10 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa, uint64_t /*ima_size*/) {
         .reserved = 0,
     };
 
-    g_platform_devs[0] = {.phys = g_esdhc_base, .size = 0x1000u, .irq = g_esdhc_irq, .kind = abi::kPlatformSdhci};
+    if (fdt_dev_count == 0) {
+        g_platform_devs[0] = {.phys = g_esdhc_base, .size = 0x1000u, .irq = g_esdhc_irq, .kind = abi::kPlatformSdhci};
+        fdt_dev_count = 1u;
+    }
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
@@ -829,7 +834,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa, uint64_t /*ima_size*/) {
         .call_frame = 32,
         .cmdline = g_cmdline,
         .platform_devices = g_platform_devs,
-        .platform_device_count = 1,
+        .platform_device_count = static_cast<uint32_t>(fdt_dev_count),
     };
 
     kern_main(ops, boot);
