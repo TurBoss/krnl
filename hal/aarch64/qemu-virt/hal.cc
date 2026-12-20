@@ -1247,8 +1247,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     if (g_raspi_fb.phys && g_raspi_fb.size) {
         g_mem.reserve(g_raspi_fb.phys, (g_raspi_fb.size + 4095u) & ~4095ULL);
     }
-    (void)g_raspi_pcie.init(kDirectBase, g_raspi_mbox, timer_now, timer_freq());
-    (void)g_raspi_mbox.query_mac_address(kDirectBase, raspi4b::g_devices[3].mac);
+    if (have_dtb) (void)g_raspi_pcie.init(kDirectBase, g_raspi_mbox, timer_now, timer_freq());
+    raspi4b::register_devices(have_dtb, g_raspi_mbox, kDirectBase);
     raspi4b::enable_pwm_audio(kDirectBase);
 #endif
 #ifdef KRNL_PINE_A64_PLUS
@@ -1446,7 +1446,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .dma_limit = g_dma_end,
 #elif defined(KRNL_RASPI4B)
         .platform_devices = raspi4b::g_devices,
-        .platform_device_count = static_cast<uint32_t>(sizeof(raspi4b::g_devices) / sizeof(raspi4b::g_devices[0])),
+        .platform_device_count = raspi4b::g_device_count,
         .dma_limit = g_dma_end,
 #endif
     };

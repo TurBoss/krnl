@@ -17,7 +17,8 @@ constexpr uint64_t kMboxPhys   = 0xFE00B880ULL; // VideoCore Property Mailbox
 constexpr uint64_t kPmPhys     = 0xFE100000ULL; // Power Manager / Watchdog
 constexpr uint64_t kCprmanPhys = 0xFE101000ULL; // Clock Manager (CPRMAN)
 constexpr uint64_t kGpioPhys   = 0xFE200000ULL; // BCM2711 GPIO
-constexpr uint64_t kUartPhys   = 0xFE201000ULL; // PL011 UART0
+constexpr uint64_t kUartPhys   = 0xFE201000ULL; // PL011 UART0 (console)
+constexpr uint64_t kBtUartPhys = 0xFE201600ULL; // PL011 UART3 / BCM43455 BT HCI UART
 constexpr uint64_t kPwm1Phys   = 0xFE20C800ULL; // PWM1 (3.5mm analog stereo audio jack)
 constexpr uint64_t kSdhciPhys  = 0xFE300000ULL; // Arasan SDHCI (QEMU raspi4b -drive if=sd / real Pi 4B SDIO)
 constexpr uint64_t kEmmc2Phys  = 0xFE340000ULL; // EMMC2 SDHCI v3 (real Pi 4B microSD slot)
@@ -113,7 +114,7 @@ struct Mailbox {
         buf[0] = 8u * 4u;
         buf[1] = 0u;
         buf[2] = 0x00010003u; // Get board MAC address
-        buf[3] = 6u;
+        buf[3] = 8u;
         buf[4] = 0u;
         buf[5] = 0u;
         buf[6] = 0u;
@@ -194,12 +195,22 @@ inline void enable_pwm_audio(uintptr_t direct_base) {
     w32(cm + 0xA0u, kCmPass | 0x11u); // ENAB | SRC=OSC (54 MHz)
 }
 
-inline hal::PlatformDevice g_devices[] = {
-    {.phys = kEmmc2Phys, .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci},
-    {.phys = kSdhciPhys, .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci},
-    {.phys = kDwc2Phys,  .size = 0x11000u, .irq = kDwc2Irq,  .kind = abi::kPlatformDwc2},
-    {.phys = kGenetPhys, .size = 0x10000u, .irq = kGenetIrq, .kind = abi::kPlatformBcmGenet},
-    {.phys = kPwm1Phys,  .size = 0x1000u,  .irq = 0u,        .kind = abi::kPlatformBcmPwmAudio, .clock_khz = 54000u},
-};
+inline hal::PlatformDevice g_devices[8]{};
+inline uint32_t g_device_count = 0;
+
+inline void register_devices(bool have_dtb, Mailbox& mbox, uintptr_t direct_base) {
+    g_device_count = 0;
+    g_devices[g_device_count++] = {.phys = kEmmc2Phys,  .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci};
+    g_devices[g_device_count++] = {.phys = kSdhciPhys,  .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci};
+    g_devices[g_device_count++] = {.phys = kDwc2Phys,   .size = 0x11000u, .irq = kDwc2Irq,  .kind = abi::kPlatformDwc2};
+    g_devices[g_device_count++] = {.phys = kPwm1Phys,   .size = 0x1000u,  .irq = 0u,        .kind = abi::kPlatformBcmPwmAudio, .clock_khz = 54000u};
+    g_devices[g_device_count++] = {.phys = kSdhciPhys,  .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformBcmSdioWifi};
+    g_devices[g_device_count++] = {.phys = kBtUartPhys, .size = 0x1000u,  .irq = kUartIrq,  .kind = abi::kPlatformBcmBtUart};
+    if (have_dtb) {
+        auto& genet = g_devices[g_device_count++];
+        genet = {.phys = kGenetPhys, .size = 0x10000u, .irq = kGenetIrq, .kind = abi::kPlatformBcmGenet};
+        (void)mbox.query_mac_address(direct_base, genet.mac);
+    }
+}
 
 } // namespace raspi4b
