@@ -1639,6 +1639,7 @@ HID_DRV_OBJS := \
 	$(USER_DIR)/hid_probe.o \
 	$(USER_DIR)/hid_ipc.o \
 	$(USER_DIR)/hid_ps2.o \
+	$(USER_DIR)/hid_rk_gamepad.o \
 	$(USER_DIR)/hid_virtio.o \
 	$(USB_HID_OBJS)
 
@@ -1666,6 +1667,10 @@ $(USER_DIR)/usb-srv.elf: $(USB_SRV_OBJS) $(USER_LIB) $(USER_LD)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USB_SRV_OBJS) $(USER_LIB)
 
 $(USER_DIR)/hid_ipc.o: hid/drivers/hid-ipc/driver.cc $(HID_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
+
+$(USER_DIR)/hid_rk_gamepad.o: hid/drivers/rk-gamepad/driver.cc $(HID_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 

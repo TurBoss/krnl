@@ -32,7 +32,8 @@ HidDev* probe_hid(abi::IoRing& ring) {
         }
         if (found) return found;
     }
-    // 2. USB, next to the i8042 PS/2 keyboard and mouse.
+    // 2. Platform handheld gamepad (RK3326 / R36S) or USB / PS/2.
+    if (HidDev* pad = probe_rk_gamepad(ring)) return pad;
     if (HidDev* d = usb::probe_usb_hid(ring)) return d;
     return probe_ps2(ring);
 }
