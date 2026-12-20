@@ -43,6 +43,7 @@ SndDev* probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 SndDev* probe_a64_audio(abi::IoRing& ring);
 SndDev* probe_bcm_pwm_audio(abi::IoRing& ring);
+SndDev* probe_rk817_audio(abi::IoRing& ring);
 size_t  probe_usb_audio(abi::IoRing& ring, SndDev** out, size_t max); // cards of the USB service
 SndDev* probe_sb16_isa(abi::IoRing& ring);
 
