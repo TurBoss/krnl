@@ -1356,7 +1356,7 @@ build/$(ARCH)/libc.so: $(LIBC_PIC_OBJS)
 	$(LD) -shared -z now -z max-page-size=4096 --soname=libc.so -nostdlib -o $@ $^
 
 GL_PIC_NAMES := ctx state tex draw drm fbo glsl glsl_pipe glsl_draw glsl_api variants pixels eval select compress vao ext sampler multisample integer xfb ubo storage tess subroutine debug robust texbuf core sync blend arb ifmt sso bind dsa viewport resource image fixed glut
-GLSL_PIC_SRCS := binary builtins decimal eval join link lower opt parse pp spirv util
+GLSL_PIC_SRCS := binary builtins decimal eval join link lower lower_ops lower_expr opt parse parse_expr parse_type pp spirv util
 GLSL_PIC_OBJS := $(patsubst %,$(PIC_DIR)/gpu_glsl_%.o,$(GLSL_PIC_SRCS))
 GL_PIC_OBJS := $(patsubst %,$(PIC_DIR)/gl_%.o,$(GL_PIC_NAMES)) \
 	$(PIC_DIR)/gpu_bc.o $(PIC_DIR)/gpu_pipe.o $(PIC_DIR)/gpu_sw_tnl.o \
@@ -1395,7 +1395,7 @@ $(PIC_DIR)/gpu_shader_arb.o: gpu/core/shader/arb.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -Igpu -c $< -o $@
 
-$(GLSL_PIC_OBJS): $(PIC_DIR)/gpu_glsl_%.o: gpu/core/shader/glsl/%.cc gpu/core/shader/glsl/internal.h $(GPU_CORE_HDRS)
+$(GLSL_PIC_OBJS): $(PIC_DIR)/gpu_glsl_%.o: gpu/core/shader/glsl/%.cc gpu/core/shader/glsl/internal.h gpu/core/shader/glsl/parse_internal.h gpu/core/shader/glsl/lower_internal.h $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -1885,7 +1885,8 @@ GPU_CORE_HDRS := $(wildcard gpu/core/*.h gpu/core/shader/*.h gpu/core/util/*.h) 
 FB_DRV_H := gpu/drivers/fb_drv.h $(GPU_CORE_HDRS)
 GPU_SHADER_OBJS := $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_shader_fragtest.o $(USER_DIR)/gpu_shader_doubles.o \
 	$(USER_DIR)/gpu_shader_interp.o $(USER_DIR)/gpu_pipe.o \
-	$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_tess.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o $(USER_DIR)/gpu_sw_compute.o
+	$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_pipe_geom.o $(USER_DIR)/gpu_sw_pipe_rast.o $(USER_DIR)/gpu_sw_pipe_blit.o \
+	$(USER_DIR)/gpu_sw_tess.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o $(USER_DIR)/gpu_sw_compute.o
 GPU_SRV_OBJS := $(USER_DIR)/gpu_srv_pipe.o $(USER_DIR)/gpu_srv_sw.o $(USER_DIR)/gpu_srv_draw2d.o $(USER_DIR)/gpu_srv_draw2d_fs.o $(USER_DIR)/gpu_srv_drm_cs.o $(USER_DIR)/gpu_srv_drm_ctl.o
 
 $(USER_DIR)/gpu_shader_spirv.o $(USER_DIR)/gpu_glsl_spirv.o: $(wildcard gpu/core/shader/spirv/*)
@@ -1893,14 +1894,14 @@ $(USER_DIR)/gpu_shader_%.o: gpu/core/shader/%.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-GLSL_SRCS := binary builtins decimal eval join link lower opt parse pp spirv util
+GLSL_SRCS := binary builtins decimal eval join link lower lower_ops lower_expr opt parse parse_expr parse_type pp spirv util
 GLSL_OBJS := $(patsubst %,$(USER_DIR)/gpu_glsl_%.o,$(GLSL_SRCS))
 
-$(USER_DIR)/gpu_glsl_%.o: gpu/core/shader/glsl/%.cc gpu/core/shader/glsl/internal.h $(GPU_CORE_HDRS)
+$(USER_DIR)/gpu_glsl_%.o: gpu/core/shader/glsl/%.cc gpu/core/shader/glsl/internal.h gpu/core/shader/glsl/parse_internal.h gpu/core/shader/glsl/lower_internal.h $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_tess.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o $(USER_DIR)/gpu_sw_compute.o: $(USER_DIR)/gpu_sw_%.o: gpu/core/util/sw_%.cc $(GPU_CORE_HDRS)
+$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_pipe_geom.o $(USER_DIR)/gpu_sw_pipe_rast.o $(USER_DIR)/gpu_sw_pipe_blit.o $(USER_DIR)/gpu_sw_tess.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o $(USER_DIR)/gpu_sw_compute.o: $(USER_DIR)/gpu_sw_%.o: gpu/core/util/sw_%.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -1946,10 +1947,10 @@ NVF_OBJS := $(patsubst %,$(USER_DIR)/fb_nvf_%.o,$(NVF_SRCS)) $(patsubst %,$(USER
 NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/pipe_int.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h gpu/drivers/nv-fermi/layout.h \
 	$(NVC_HDRS) user/common/ring_client.h user/common/shm_map.h
 
-NVT_SRCS := driver vm fifo gr grctx accel accel3d pipe compute
+NVT_SRCS := driver vm fifo gr grctx grctx_gene accel accel3d pipe pipe_state pipe_blit compute
 NVT_CG_SRCS := $(basename $(notdir $(wildcard gpu/drivers/nv-tesla/cg/*.cc)))
 NVT_OBJS := $(patsubst %,$(USER_DIR)/fb_nvt_%.o,$(NVT_SRCS)) $(patsubst %,$(USER_DIR)/fb_nvt_cg_%.o,$(NVT_CG_SRCS))
-NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/drivers/nv-tesla/accel.h $(wildcard gpu/drivers/nv-tesla/cg/*.h) \
+NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/drivers/nv-tesla/accel.h gpu/drivers/nv-tesla/grctx_int.h gpu/drivers/nv-tesla/pipe_int.h $(wildcard gpu/drivers/nv-tesla/cg/*.h) \
 	gpu/core/mem.h user/common/mem.h gpu/core/shader/ir.h gpu/core/pipe.h $(NVC_HDRS) user/common/ring_client.h user/common/shm_map.h
 
 # Render code shared by the Intel drivers, built for each of them
@@ -1970,7 +1971,7 @@ XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drive
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h gpu/core/pipe.h $(FB_DRV_H) \
 	$(ABI_HDRS) user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
-RDNA_SRCS := driver rdna_device rdna_gart rdna_cg rdna_queue rdna_fw rdna_pipe rdna_pipe3d rdna_gfx_ring rdna_graphics_cg rdna_format rdna_draw rdna_raster rdna_discovery rdna_gfx11 rdna_smu rdna_dcn
+RDNA_SRCS := driver rdna_device rdna_gart rdna_cg rdna_queue rdna_fw rdna_pipe rdna_pipe3d rdna_pipe3d_draw rdna_gfx_ring rdna_graphics_cg rdna_format rdna_draw rdna_raster rdna_discovery rdna_gfx11 rdna_smu rdna_dcn
 RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
 
 FB_DRV_OBJS := \
@@ -2007,7 +2008,12 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_gcn_2d.o \
 	$(USER_DIR)/fb_gcn_3d.o \
 	$(USER_DIR)/fb_gcn_cg.o \
+	$(USER_DIR)/fb_gcn_cg_isel.o \
+	$(USER_DIR)/fb_gcn_cg_ra_enc.o \
 	$(USER_DIR)/fb_gcn_pipe.o \
+	$(USER_DIR)/fb_gcn_pipe_state.o \
+	$(USER_DIR)/fb_gcn_pipe_draw.o \
+	$(USER_DIR)/fb_gcn_pipe_blit.o \
 	$(USER_DIR)/fb_gcn_gart.o \
 	$(USER_DIR)/fb_gcn_tiling.o \
 	$(USER_DIR)/fb_gcn_ring.o \
@@ -2025,8 +2031,11 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_i915_i915_3d.o \
 	$(USER_DIR)/fb_pvr_sgx.o \
 	$(USER_DIR)/fb_pvr_sgx_usse.o \
+	$(USER_DIR)/fb_pvr_sgx_usse_frag.o \
 	$(USER_DIR)/fb_pvr_sgx_frame.o \
 	$(USER_DIR)/fb_pvr_sgx_pipe.o \
+	$(USER_DIR)/fb_pvr_sgx_pipe_geom.o \
+	$(USER_DIR)/fb_pvr_sgx_pipe_ops.o \
 	$(USER_DIR)/fb_poulsbo.o \
 	$(USER_DIR)/fb_poulsbo_poulsbo_display.o \
 	$(USER_DIR)/fb_poulsbo_poulsbo_2d.o \
@@ -2250,14 +2259,15 @@ $(USER_DIR)/fb_i915_%.o: gpu/drivers/intel-i915/%.cc $(I915_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 PVR_SGX_HDRS := gpu/drivers/pvr-sgx/regs.h gpu/drivers/pvr-sgx/mmu.h gpu/drivers/pvr-sgx/hw.h \
-	gpu/drivers/pvr-sgx/state.h gpu/drivers/pvr-sgx/usse.h gpu/drivers/pvr-sgx/frame.h \
-	gpu/drivers/pvr-sgx/sgx.h gpu/drivers/pvr-sgx/pipe.h include/abi/endian.h
+	gpu/drivers/pvr-sgx/state.h gpu/drivers/pvr-sgx/usse.h gpu/drivers/pvr-sgx/usse_internal.h \
+	gpu/drivers/pvr-sgx/frame.h gpu/drivers/pvr-sgx/sgx.h gpu/drivers/pvr-sgx/pipe.h \
+	gpu/drivers/pvr-sgx/pipe_internal.h include/abi/endian.h
 
 $(USER_DIR)/fb_pvr_sgx.o: gpu/drivers/pvr-sgx/sgx.cc $(PVR_SGX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_pvr_sgx_usse.o: gpu/drivers/pvr-sgx/usse.cc $(PVR_SGX_HDRS) gpu/core/ir/ir.h gpu/core/state.h
+$(USER_DIR)/fb_pvr_sgx_usse.o $(USER_DIR)/fb_pvr_sgx_usse_frag.o: $(USER_DIR)/fb_pvr_sgx_%.o: gpu/drivers/pvr-sgx/%.cc $(PVR_SGX_HDRS) gpu/core/ir/ir.h gpu/core/state.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -2265,7 +2275,7 @@ $(USER_DIR)/fb_pvr_sgx_frame.o: gpu/drivers/pvr-sgx/frame.cc $(PVR_SGX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_pvr_sgx_pipe.o: gpu/drivers/pvr-sgx/pipe.cc $(PVR_SGX_HDRS) $(FB_DRV_H) gpu/core/pipe.h gpu/core/state.h gpu/core/ir/ir.h gpu/core/util/format.h
+$(USER_DIR)/fb_pvr_sgx_pipe.o $(USER_DIR)/fb_pvr_sgx_pipe_geom.o $(USER_DIR)/fb_pvr_sgx_pipe_ops.o: $(USER_DIR)/fb_pvr_sgx_%.o: gpu/drivers/pvr-sgx/%.cc $(PVR_SGX_HDRS) $(FB_DRV_H) gpu/core/pipe.h gpu/core/state.h gpu/core/ir/ir.h gpu/core/util/format.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -2451,10 +2461,15 @@ $(USER_DIR)/vkdemo.elf: user/vkdemo/main.cc $(VK_HDRS) $(USER_VK_LIB) user/commo
 # Vulkan conformance suite: built with the system, deployed over NFS (not in the initrd)
 all: $(USER_DIR)/vksuite.elf
 
-$(USER_DIR)/vksuite.elf: user/vksuite/main.cc user/vksuite/shaders.h gpu/core/util/bptc.h $(VK_HDRS) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+VKSUITE_SRCS := main test_core test_pipeline test_stages test_compute
+VKSUITE_OBJS := $(patsubst %,$(USER_DIR)/vksuite_%.o,$(VKSUITE_SRCS))
+$(VKSUITE_OBJS): $(USER_DIR)/vksuite_%.o: user/vksuite/%.cc user/vksuite/vksuite_priv.h user/vksuite/shaders.h gpu/core/util/bptc.h $(VK_HDRS)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Igpu -Iuser/vksuite -c user/vksuite/main.cc -o $(USER_DIR)/vksuite.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vksuite.o $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB)
+	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Igpu -Iuser/vksuite -c $< -o $@
+
+$(USER_DIR)/vksuite.elf: $(VKSUITE_OBJS) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(VKSUITE_OBJS) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB)
 
 # Lock-ups of the GPU seen from Vulkan: hangs the GPU on purpose, only for runs by hand
 all: $(USER_DIR)/vklost.elf
