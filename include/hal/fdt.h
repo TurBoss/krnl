@@ -499,4 +499,32 @@ inline const char* bootargs(uintptr_t dtb_addr) {
     return args;
 }
 
+inline void copy_bootargs(const FdtView& fdt, char* dst, size_t cap) {
+    if (!dst || !cap) return;
+    fdt.walk([&](const Node& n) {
+        if (n.depth == 1 && detail::str_eq(n.name, "chosen")) {
+            uint32_t len = 0;
+            if (const auto* s = n.prop("bootargs", &len); s && len) {
+                const size_t copy = len < cap ? len : cap - 1u;
+                for (size_t i = 0; i < copy; ++i) dst[i] = static_cast<char>(s[i]);
+                dst[copy] = '\0';
+            }
+        }
+    });
+}
+
+inline bool find_memory(const FdtView& fdt, uint64_t expected_base, uint64_t min_size, uint64_t& out_size) {
+    bool found = false;
+    fdt.walk([&](const Node& n) {
+        if (n.device_type && detail::str_eq(n.device_type, "memory")) {
+            uint64_t base = 0, size = 0;
+            if (n.get_reg(0, base, size) && base == expected_base && size >= min_size) {
+                out_size = size;
+                found = true;
+            }
+        }
+    });
+    return found;
+}
+
 } // namespace hal::fdt

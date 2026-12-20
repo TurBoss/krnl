@@ -5,6 +5,8 @@
 #include "hal/hal.h"
 #include "abi/endian.h"
 #include "../../common/aspace_registry.h"
+#include "../../common/ppc_fpu.h"
+#include "../../common/usercopy.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
 #include "../../common/rtc.h"
@@ -254,9 +256,7 @@ void aspace_switch(hal::AspaceId aspace) {
 }
 
 void phys_write(hal::PhysAddr dst, const void* src, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(dst);
-    const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    hal::phys_write_bytes(dst, src, len, phys_ptr);
 }
 
 void icache_sync(hal::PhysAddr pa, size_t len) {
@@ -268,54 +268,27 @@ void icache_sync(hal::PhysAddr pa, size_t len) {
 }
 
 void phys_zero(hal::PhysAddr dst, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(dst);
-    for (size_t i = 0; i < len; ++i) d[i] = 0;
+    hal::phys_zero_bytes(dst, len, phys_ptr);
+}
+
+bool translate_user(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
+    uint32_t flags = 0;
+    return aspace_query_page(g_current_aspace, va & ~0xFFFULL, out_pa, &flags) && *out_pa != 0 &&
+           (!write || (flags & hal::kMapWrite));
 }
 
 bool copy_from_user(void* dst, hal::VirtAddr src_va, size_t len) {
     if (len == 0) return true;
     if (src_va < kUserVirtBase || src_va >= kUserVirtBase + kUserVirtSize ||
-        len > (kUserVirtBase + kUserVirtSize) - src_va) {
-        return false;
-    }
-    auto* out = static_cast<uint8_t*>(dst);
-    size_t done = 0;
-    while (done < len) {
-        const uint64_t va = src_va + done;
-        const size_t off = static_cast<size_t>(va & 0xFFFULL);
-        hal::PhysAddr pa = 0;
-        if (!aspace_query_page(g_current_aspace, va & ~0xFFFULL, &pa, nullptr) || pa == 0) return false;
-        size_t chunk = 4096u - off;
-        if (chunk > len - done) chunk = len - done;
-        const auto* src = reinterpret_cast<const uint8_t*>(pa + off);
-        for (size_t i = 0; i < chunk; ++i) out[done + i] = src[i];
-        done += chunk;
-    }
-    return true;
+        len > (kUserVirtBase + kUserVirtSize) - src_va) return false;
+    return hal::copy_from_user_pages<4096u>(dst, src_va, len, translate_user, phys_ptr);
 }
 
 bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
     if (len == 0) return true;
     if (dst_va < kUserVirtBase || dst_va >= kUserVirtBase + kUserVirtSize ||
-        len > (kUserVirtBase + kUserVirtSize) - dst_va) {
-        return false;
-    }
-    const auto* in = static_cast<const uint8_t*>(src);
-    size_t done = 0;
-    while (done < len) {
-        const uint64_t va = dst_va + done;
-        const size_t off = static_cast<size_t>(va & 0xFFFULL);
-        hal::PhysAddr pa = 0;
-        uint32_t flags = 0;
-        if (!aspace_query_page(g_current_aspace, va & ~0xFFFULL, &pa, &flags) || pa == 0) return false;
-        if ((flags & hal::kMapWrite) == 0) return false;
-        size_t chunk = 4096u - off;
-        if (chunk > len - done) chunk = len - done;
-        auto* dst = reinterpret_cast<uint8_t*>(pa + off);
-        for (size_t i = 0; i < chunk; ++i) dst[i] = in[done + i];
-        done += chunk;
-    }
-    return true;
+        len > (kUserVirtBase + kUserVirtSize) - dst_va) return false;
+    return hal::copy_to_user_pages<4096u>(dst_va, src, len, translate_user, phys_ptr);
 }
 
 constexpr uint64_t kMsrVec = 1ULL << 25;
@@ -418,115 +391,10 @@ hal::TaskContext* g_current_ctx = nullptr;
 alignas(16) const uint8_t g_zero_fpu[544]{};
 alignas(16) const hal::TaskContext::AltiVecState g_zero_altivec{};
 
-void fpu_save(uint8_t* p) {
-    uint64_t msr = 0, msr_fp = 0;
-    asm volatile(
-        "mfmsr %[msr]\n"
-        "ori %[msr_fp], %[msr], 0x2000\n"
-        "mtmsrd %[msr_fp]\nisync\n"
-        "stfd 0,   0(%[p])\n"  "stfd 1,   8(%[p])\n"  "stfd 2,  16(%[p])\n"  "stfd 3,  24(%[p])\n"
-        "stfd 4,  32(%[p])\n"  "stfd 5,  40(%[p])\n"  "stfd 6,  48(%[p])\n"  "stfd 7,  56(%[p])\n"
-        "stfd 8,  64(%[p])\n"  "stfd 9,  72(%[p])\n"  "stfd 10, 80(%[p])\n"  "stfd 11, 88(%[p])\n"
-        "stfd 12, 96(%[p])\n"  "stfd 13,104(%[p])\n"  "stfd 14,112(%[p])\n"  "stfd 15,120(%[p])\n"
-        "stfd 16,128(%[p])\n"  "stfd 17,136(%[p])\n"  "stfd 18,144(%[p])\n"  "stfd 19,152(%[p])\n"
-        "stfd 20,160(%[p])\n"  "stfd 21,168(%[p])\n"  "stfd 22,176(%[p])\n"  "stfd 23,184(%[p])\n"
-        "stfd 24,192(%[p])\n"  "stfd 25,200(%[p])\n"  "stfd 26,208(%[p])\n"  "stfd 27,216(%[p])\n"
-        "stfd 28,224(%[p])\n"  "stfd 29,232(%[p])\n"  "stfd 30,240(%[p])\n"  "stfd 31,248(%[p])\n"
-        "mffs 0\nstfd 0, 256(%[p])\nlfd 0, 0(%[p])\n"
-        "mtmsrd %[msr]\nisync\n"
-        : [msr] "=&r"(msr), [msr_fp] "=&r"(msr_fp)
-        : [p] "b"(p)
-        : "memory");
-}
-
-void fpu_restore(const uint8_t* p) {
-    uint64_t msr = 0, msr_fp = 0;
-    asm volatile(
-        "mfmsr %[msr]\n"
-        "ori %[msr_fp], %[msr], 0x2000\n"
-        "mtmsrd %[msr_fp]\nisync\n"
-        "lfd 0, 256(%[p])\nmtfsf 0xFF, 0\n"
-        "lfd 0,   0(%[p])\n"  "lfd 1,   8(%[p])\n"  "lfd 2,  16(%[p])\n"  "lfd 3,  24(%[p])\n"
-        "lfd 4,  32(%[p])\n"  "lfd 5,  40(%[p])\n"  "lfd 6,  48(%[p])\n"  "lfd 7,  56(%[p])\n"
-        "lfd 8,  64(%[p])\n"  "lfd 9,  72(%[p])\n"  "lfd 10, 80(%[p])\n"  "lfd 11, 88(%[p])\n"
-        "lfd 12, 96(%[p])\n"  "lfd 13,104(%[p])\n"  "lfd 14,112(%[p])\n"  "lfd 15,120(%[p])\n"
-        "lfd 16,128(%[p])\n"  "lfd 17,136(%[p])\n"  "lfd 18,144(%[p])\n"  "lfd 19,152(%[p])\n"
-        "lfd 20,160(%[p])\n"  "lfd 21,168(%[p])\n"  "lfd 22,176(%[p])\n"  "lfd 23,184(%[p])\n"
-        "lfd 24,192(%[p])\n"  "lfd 25,200(%[p])\n"  "lfd 26,208(%[p])\n"  "lfd 27,216(%[p])\n"
-        "lfd 28,224(%[p])\n"  "lfd 29,232(%[p])\n"  "lfd 30,240(%[p])\n"  "lfd 31,248(%[p])\n"
-        "mtmsrd %[msr]\nisync\n"
-        : [msr] "=&r"(msr), [msr_fp] "=&r"(msr_fp)
-        : [p] "b"(p)
-        : "memory");
-}
-
-void altivec_save(hal::TaskContext::AltiVecState& v) {
-    uint64_t msr = 0, msr_v = 0;
-    uint32_t vrsave = 0;
-    uint8_t* p = v.regs;
-    asm volatile(
-        ".machine push\n.machine altivec\n"
-        "mfmsr %[msr]\n"
-        "oris %[msr_v], %[msr], 0x0200\n"
-        "mtmsrd %[msr_v]\nisync\n"
-        "stvx 0, 0, %[p]\naddi %[p], %[p], 16\n"  "stvx 1, 0, %[p]\naddi %[p], %[p], 16\n"
-        "stvx 2, 0, %[p]\naddi %[p], %[p], 16\n"  "stvx 3, 0, %[p]\naddi %[p], %[p], 16\n"
-        "stvx 4, 0, %[p]\naddi %[p], %[p], 16\n"  "stvx 5, 0, %[p]\naddi %[p], %[p], 16\n"
-        "stvx 6, 0, %[p]\naddi %[p], %[p], 16\n"  "stvx 7, 0, %[p]\naddi %[p], %[p], 16\n"
-        "stvx 8, 0, %[p]\naddi %[p], %[p], 16\n"  "stvx 9, 0, %[p]\naddi %[p], %[p], 16\n"
-        "stvx 10, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 11, 0, %[p]\naddi %[p], %[p], 16\n"
-        "stvx 12, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 13, 0, %[p]\naddi %[p], %[p], 16\n"
-        "stvx 14, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 15, 0, %[p]\naddi %[p], %[p], 16\n"
-        "stvx 16, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 17, 0, %[p]\naddi %[p], %[p], 16\n"
-        "stvx 18, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 19, 0, %[p]\naddi %[p], %[p], 16\n"
-        "stvx 20, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 21, 0, %[p]\naddi %[p], %[p], 16\n"
-        "stvx 22, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 23, 0, %[p]\naddi %[p], %[p], 16\n"
-        "stvx 24, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 25, 0, %[p]\naddi %[p], %[p], 16\n"
-        "stvx 26, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 27, 0, %[p]\naddi %[p], %[p], 16\n"
-        "stvx 28, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 29, 0, %[p]\naddi %[p], %[p], 16\n"
-        "stvx 30, 0, %[p]\naddi %[p], %[p], 16\n" "stvx 31, 0, %[p]\n"
-        "mfvscr 0\nstvx 0, 0, %[vscr]\n"
-        "lvx 0, 0, %[v0]\n"
-        "mfspr %[vrsave], 256\n"
-        "mtmsrd %[msr]\nisync\n.machine pop\n"
-        : [p] "+&b"(p), [msr] "=&r"(msr), [msr_v] "=&r"(msr_v), [vrsave] "=&r"(vrsave)
-        : [vscr] "b"(v.vscr), [v0] "b"(v.regs)
-        : "memory");
-    v.vrsave = vrsave;
-    v.valid = 1;
-}
-
-void altivec_restore(const hal::TaskContext::AltiVecState& v) {
-    uint64_t msr = 0, msr_v = 0;
-    const uint8_t* p = v.regs;
-    asm volatile(
-        ".machine push\n.machine altivec\n"
-        "mfmsr %[msr]\n"
-        "oris %[msr_v], %[msr], 0x0200\n"
-        "mtmsrd %[msr_v]\nisync\n"
-        "mtspr 256, %[vrsave]\n"
-        "lvx 0, 0, %[vscr]\nmtvscr 0\n"
-        "lvx 0, 0, %[p]\naddi %[p], %[p], 16\n"  "lvx 1, 0, %[p]\naddi %[p], %[p], 16\n"
-        "lvx 2, 0, %[p]\naddi %[p], %[p], 16\n"  "lvx 3, 0, %[p]\naddi %[p], %[p], 16\n"
-        "lvx 4, 0, %[p]\naddi %[p], %[p], 16\n"  "lvx 5, 0, %[p]\naddi %[p], %[p], 16\n"
-        "lvx 6, 0, %[p]\naddi %[p], %[p], 16\n"  "lvx 7, 0, %[p]\naddi %[p], %[p], 16\n"
-        "lvx 8, 0, %[p]\naddi %[p], %[p], 16\n"  "lvx 9, 0, %[p]\naddi %[p], %[p], 16\n"
-        "lvx 10, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 11, 0, %[p]\naddi %[p], %[p], 16\n"
-        "lvx 12, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 13, 0, %[p]\naddi %[p], %[p], 16\n"
-        "lvx 14, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 15, 0, %[p]\naddi %[p], %[p], 16\n"
-        "lvx 16, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 17, 0, %[p]\naddi %[p], %[p], 16\n"
-        "lvx 18, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 19, 0, %[p]\naddi %[p], %[p], 16\n"
-        "lvx 20, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 21, 0, %[p]\naddi %[p], %[p], 16\n"
-        "lvx 22, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 23, 0, %[p]\naddi %[p], %[p], 16\n"
-        "lvx 24, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 25, 0, %[p]\naddi %[p], %[p], 16\n"
-        "lvx 26, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 27, 0, %[p]\naddi %[p], %[p], 16\n"
-        "lvx 28, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 29, 0, %[p]\naddi %[p], %[p], 16\n"
-        "lvx 30, 0, %[p]\naddi %[p], %[p], 16\n" "lvx 31, 0, %[p]\n"
-        "mtmsrd %[msr]\nisync\n.machine pop\n"
-        : [p] "+&b"(p), [msr] "=&r"(msr), [msr_v] "=&r"(msr_v)
-        : [vscr] "b"(v.vscr), [vrsave] "r"(v.vrsave)
-        : "memory");
-}
+using hal::ppc::fpu_save;
+using hal::ppc::fpu_restore;
+using hal::ppc::altivec_save;
+using hal::ppc::altivec_restore;
 
 void ctx_store(hal::TaskContext* ctx) {
     if (!ctx || g_current_ctx != ctx) return;

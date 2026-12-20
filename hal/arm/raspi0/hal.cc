@@ -252,23 +252,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
     if (dtb_pa && dtb_pa < (512u << 20)) {
         hal::fdt::FdtView fdt;
         if (hal::fdt::FdtView::parse(hal::arm::phys_to_virt(dtb_pa), fdt)) {
-            fdt.walk([&](const hal::fdt::Node& n) {
-                if (n.depth == 1 && hal::fdt::detail::str_eq(n.name, "chosen")) {
-                    uint32_t len = 0;
-                    if (const auto* s = n.prop("bootargs", &len); s && len) {
-                        const size_t copy = len < sizeof(g_cmdline) ? len : sizeof(g_cmdline) - 1;
-                        for (size_t i = 0; i < copy; ++i) g_cmdline[i] = static_cast<char>(s[i]);
-                        g_cmdline[copy] = '\0';
-                    }
-                }
-                if (n.device_type && hal::fdt::detail::str_eq(n.device_type, "memory")) {
-                    uint64_t base = 0, size = 0;
-                    if (n.get_reg(0, base, size) && base == 0 && size >= (64ULL << 20)) {
-                        const uint64_t capped = size > (448ULL << 20) ? (448ULL << 20) : size;
-                        ram_size = static_cast<uint32_t>(capped);
-                    }
-                }
-            });
+            hal::fdt::copy_bootargs(fdt, g_cmdline, sizeof(g_cmdline));
+            uint64_t sz = 0;
+            if (hal::fdt::find_memory(fdt, 0, 64ULL << 20, sz)) {
+                ram_size = static_cast<uint32_t>(sz > (448ULL << 20) ? (448ULL << 20) : sz);
+            }
         }
     }
 

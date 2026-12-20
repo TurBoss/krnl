@@ -6,6 +6,8 @@
 #include "abi/vdso.h"
 #include "../../common/x86_fault.h"
 #include "../../common/acpi.h"
+#include "../../common/x86_pci.h"
+#include "../../common/x86_rtc.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/cmdline.h"
@@ -1059,26 +1061,8 @@ void pit_stop() {
     outb(kPitCh0, 0);
 }
 
-uint8_t cmos_read(uint8_t reg) {
-    outb(0x70, reg);
-    return inb(0x71);
-}
-
 uint64_t rtc_read_epoch() {
-    // MC146818 PC CMOS RTC via I/O ports 0x70/0x71.
-    while ((cmos_read(0x0A) & 0x80u) != 0) {}
-    uint8_t sec   = cmos_read(0x00), min   = cmos_read(0x02), hour  = cmos_read(0x04);
-    uint8_t day   = cmos_read(0x07), month = cmos_read(0x08), year  = cmos_read(0x09);
-    const uint8_t reg_b = cmos_read(0x0B);
-    if ((reg_b & 0x04u) == 0) {
-        sec   = hal::bcd_to_bin(sec);
-        min   = hal::bcd_to_bin(min);
-        hour  = hal::bcd_to_bin(hour & 0x7Fu);
-        day   = hal::bcd_to_bin(day);
-        month = hal::bcd_to_bin(month);
-        year  = hal::bcd_to_bin(year);
-    }
-    return hal::ymd_to_epoch(2000u + year, month, day, hour, min, sec);
+    return hal::x86::cmos_rtc_read_epoch(inb, outb);
 }
 
 void register_callbacks(const hal::KernelCallbacks* callbacks) {
@@ -1564,44 +1548,7 @@ void irq_set_mode(hal::IrqId irq, bool level, bool active_low) {
 }
 
 uint32_t pci_route_irq(uint8_t bus, uint8_t slot, uint8_t /*func*/, uint8_t pin, uint8_t legacy_irq) {
-    uint8_t cur_bus = bus;
-    uint8_t cur_slot = slot;
-    uint8_t cur_pin = pin;
-    // Swizzle INTx across PCI-to-PCI / PCIe bridges up to bus 0 before consulting ACPI _PRT.
-    for (int hops = 0; cur_bus > 0u && cur_pin >= 1u && cur_pin <= 4u && hops < 4; ++hops) {
-        bool found = false;
-        for (uint8_t pb = 0; pb < cur_bus && !found; ++pb) {
-            for (uint8_t ps = 0; ps < 32u && !found; ++ps) {
-                const uint32_t id0 = pci_read32(pb, ps, 0, 0x00);
-                if ((id0 & 0xFFFFu) == 0xFFFFu || (id0 & 0xFFFFu) == 0x0000u) continue;
-                const uint8_t hdr0 = static_cast<uint8_t>((pci_read32(pb, ps, 0, 0x0C) >> 16) & 0xFFu);
-                const uint8_t mf = ((hdr0 & 0x80u) != 0) ? 8u : 1u;
-                for (uint8_t pf = 0; pf < mf; ++pf) {
-                    const uint32_t id = (pf == 0) ? id0 : pci_read32(pb, ps, pf, 0x00);
-                    if ((id & 0xFFFFu) == 0xFFFFu || (id & 0xFFFFu) == 0x0000u) continue;
-                    const uint8_t ht = static_cast<uint8_t>((pci_read32(pb, ps, pf, 0x0C) >> 16) & 0x7Fu);
-                    if (ht != 1u) continue;
-                    const uint32_t bus_reg = pci_read32(pb, ps, pf, 0x18);
-                    const uint8_t sec_bus = static_cast<uint8_t>((bus_reg >> 8) & 0xFFu);
-                    if (sec_bus == cur_bus) {
-                        cur_pin = static_cast<uint8_t>(((cur_pin - 1u + cur_slot) & 3u) + 1u);
-                        cur_bus = pb;
-                        cur_slot = ps;
-                        found = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if (!found) break;
-    }
-    if (cur_bus == 0u) {
-        uint32_t gsi = 0;
-        if (hal::acpi_lookup_pci_gsi(g_acpi, cur_slot, cur_pin, &gsi)) {
-            if (const hal::IrqId irq = irq_of_line(gsi)) return irq;
-        }
-    }
-    return legacy_irq;
+    return hal::x86::pci_route_irq_acpi(g_acpi, pci_read32, irq_of_line, bus, slot, pin, legacy_irq);
 }
 
 uint32_t probe_virtio_pci_io(uint16_t target_device_id, uint32_t* out_irq) {

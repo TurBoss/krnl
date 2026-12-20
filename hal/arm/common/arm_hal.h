@@ -6,6 +6,7 @@
 
 #include "hal/hal.h"
 #include "../../common/aspace_registry.h"
+#include "../../common/usercopy.h"
 
 extern "C" {
 extern char hal_vectors[];
@@ -287,14 +288,11 @@ inline void aspace_switch(hal::AspaceId id) {
 }
 
 inline void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(phys_to_virt(pa));
-    const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    hal::phys_write_bytes(pa, src, len, phys_to_virt);
 }
 
 inline void phys_zero(hal::PhysAddr pa, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(phys_to_virt(pa));
-    for (size_t i = 0; i < len; ++i) d[i] = 0;
+    hal::phys_zero_bytes(pa, len, phys_to_virt);
 }
 
 inline void icache_sync(hal::PhysAddr pa, size_t len) {
@@ -307,41 +305,17 @@ inline void icache_sync(hal::PhysAddr pa, size_t len) {
     isb();
 }
 
+inline bool translate_user(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
+    uint32_t flags = 0;
+    return aspace_query_page(g_state.current_aspace, va, out_pa, &flags) && (!write || (flags & hal::kMapWrite));
+}
+
 inline bool copy_from_user(void* dst, hal::VirtAddr src_va, size_t len) {
-    const hal::AspaceId id = g_state.current_aspace;
-    auto* out = static_cast<uint8_t*>(dst);
-    size_t done = 0;
-    while (done < len) {
-        const hal::VirtAddr va = src_va + done;
-        hal::PhysAddr pa = 0;
-        if (!aspace_query_page(id, va, &pa, nullptr)) return false;
-        const size_t page_off = va & 0xFFFu;
-        size_t chunk = 4096u - page_off;
-        if (chunk > len - done) chunk = len - done;
-        const auto* src = reinterpret_cast<const uint8_t*>(phys_to_virt(pa + page_off));
-        for (size_t i = 0; i < chunk; ++i) out[done + i] = src[i];
-        done += chunk;
-    }
-    return true;
+    return hal::copy_from_user_pages<4096u>(dst, src_va, len, translate_user, phys_to_virt);
 }
 
 inline bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
-    const hal::AspaceId id = g_state.current_aspace;
-    const auto* in = static_cast<const uint8_t*>(src);
-    size_t done = 0;
-    while (done < len) {
-        const hal::VirtAddr va = dst_va + done;
-        hal::PhysAddr pa = 0;
-        uint32_t flags = 0;
-        if (!aspace_query_page(id, va, &pa, &flags) || !(flags & hal::kMapWrite)) return false;
-        const size_t page_off = va & 0xFFFu;
-        size_t chunk = 4096u - page_off;
-        if (chunk > len - done) chunk = len - done;
-        auto* dst = reinterpret_cast<uint8_t*>(phys_to_virt(pa + page_off));
-        for (size_t i = 0; i < chunk; ++i) dst[i] = in[done + i];
-        done += chunk;
-    }
-    return true;
+    return hal::copy_to_user_pages<4096u>(dst_va, src, len, translate_user, phys_to_virt);
 }
 
 inline void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
