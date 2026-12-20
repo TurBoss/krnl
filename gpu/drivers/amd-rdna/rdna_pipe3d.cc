@@ -962,7 +962,7 @@ bool images(Frame& f, const P::State& st, uint32_t stage, const S::Module& ir, u
             abi::wr_le32(dst + 48, static_cast<uint32_t>(mip_mc));
             abi::wr_le32(dst + 52, static_cast<uint32_t>(mip_mc >> 32));
             abi::wr_le32(dst + 56, flags);
-            abi::wr_le32(dst + 60, 0);
+            abi::wr_le32(dst + 60, inverse_aniso_squared(samp[0]));
         }
     }
     return true;
@@ -2830,7 +2830,10 @@ void attach_pipe3d(Device& d) {
     b.pipe_caps = [](FbDev* self, abi::PipeCaps& c) {
         // Software runs what the driver declines when surfaces are linear.
         gpu::sw::sw_pipe_caps(c);
-        if (reinterpret_cast<Device*>(self)->isa == Isa::kGfx103) c.features2 |= abi::kPipeFeat2StencilTarget;
+        if (reinterpret_cast<Device*>(self)->isa == Isa::kGfx103) {
+            c.features2 |= abi::kPipeFeat2StencilTarget;
+            c.max_aniso = 16;
+        }
         c.sample_counts &= 1u | 2u | 4u | 8u;
         c.samples_bits = 64;
         if (c.max_cs_threads > 1024) c.max_cs_threads = 1024;

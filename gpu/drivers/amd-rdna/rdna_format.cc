@@ -345,7 +345,7 @@ void tiled_stencil_descriptor(Isa isa, uint64_t mc, uint32_t width, uint32_t hei
     out[6] = out[7] = 0;
 }
 
-bool sampler_descriptor(Isa, const P::TexBinding& b, uint32_t out[4], const char*& why) {
+bool sampler_descriptor(Isa isa, const P::TexBinding& b, uint32_t out[4], const char*& why) {
     const P::Sampler& s = b.samp;
     const P::Texture& t = b.tex;
     const bool lin = s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear;
@@ -388,6 +388,11 @@ bool sampler_descriptor(Isa, const P::TexBinding& b, uint32_t out[4], const char
              uint32_t{point} << 27 | uint32_t{s.cube_faces} << 28; // TRUNC_COORD, DISABLE_CUBE_WRAP
     const float lo = s.min_lod < 0 ? 0 : s.min_lod, hi = s.max_lod;
     out[1] = ufixed(lo, 0, 15, 8) | ufixed(hi < lo ? lo : hi, 0, 15, 8) << 12;
+    if (isa == Isa::kGfx103 && aniso) {
+        // Program ANISO_THRESHOLD, ANISO_BIAS and PERF_MIP along with MAX_ANISO_RATIO.
+        out[0] |= (aniso >> 1) << 16 | aniso << 21;
+        out[1] |= (aniso + 6u) << 24;
+    }
     const uint32_t bias = static_cast<uint32_t>(static_cast<int32_t>(
                               (s.lod_bias < -16 ? -16 : s.lod_bias > 15.99f ? 15.99f : s.lod_bias) * 256.0f)) & 0x3fff;
     const uint32_t xy = aniso ? 2u : 0u;

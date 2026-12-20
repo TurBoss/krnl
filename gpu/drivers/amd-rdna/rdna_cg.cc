@@ -1960,7 +1960,7 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         emit_img(op10, op11, sampled, dst);
         return enc.ok;
     }
-    // Load mip metadata (ptr[0..1], info, 0) from the unit's upper 16 bytes.
+    // Load mip metadata (ptr[0..1], info, inverse squared anisotropy) from the unit's upper 16 bytes.
     enc.word(0xf4080000u | (kMipPtr << 6) | (sbase >> 1)); // S_LOAD_DWORDX4 s[72:75], s[sbase:sbase+1]
     enc.word((enc.gfx11() ? 0xf8000000u : 0xfa000000u) | (table + 48));
     enc.wait_lgkm();
@@ -2001,6 +2001,8 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
     enc.word(enc.gfx11() ? 0xf8000000u : 0xfa000000u);
     enc.wait_lgkm();
     s_and_imm(kMipHdr + 7, kMipHdr + 3, 15u); // s83 = max_idx
+    const bool gradients = enc.target == Isa::kGfx103 && sampled &&
+                           (i.op == Op::kTxd || (is_fs && i.op != Op::kTxl));
     auto waterfall = [&](uint32_t v_lod, uint32_t o10, uint32_t o11, bool smp, uint32_t out_r) {
         enc.smov(kExecSave, isa::kExec);
         const size_t loop = enc.code.size();
@@ -2011,14 +2013,25 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         enc.word(0xf40c0000u | (kImage << 6) | (kMipPtr >> 1)); // S_LOAD_DWORDX8 s[88:95], s[72:73], s87 offset:32
         enc.word((kOff << 25) | 32u);
         enc.wait_lgkm();
-        emit_img(o10, o11, smp, out_r);
+        if (gradients) {
+            // Explicit LOD discards the footprint. Preserve derivatives for
+            // anisotropic taps inside each selected single-level descriptor.
+            s_and_imm(kOff, kSampler, 7u << 9);
+            const size_t isotropic = br_placeholder(0xbf840000u, 0); // S_CBRANCH_SCC0
+            emit_img(op10, op11, true, out_r);
+            const size_t done = br_placeholder(0xbf820000u, 0);
+            patch_br(isotropic);
+            emit_img(o10, o11, smp, out_r);
+            patch_br(done);
+        } else emit_img(o10, o11, smp, out_r);
         s_xor(isa::kExec, isa::kExec, kWaveMask);
         enc.repeat(loop);
         enc.smov(isa::kExec, kExecSave);
     };
-    const uint32_t v_lod_f = ops + 19, v_lod0 = ops + 20, v_lod1 = ops + 21, v_frac = ops + 22,
+    const uint32_t v_lod_f = ops + 19,
                    v_c1 = ops + 23, v_tmp = ops + 27;
     if (!sampled) {
+        const uint32_t v_lod0 = ops + 20;
         // kTxf / kTxs: explicit integer LOD; out-of-range LOD returns zero.
         enc.copy(v_lod0, i.op == Op::kTxs ? ops : ops + 4);
         for (uint32_t c = 0; c < 4; ++c) enc.imm(dst + c, 0);
@@ -2035,7 +2048,7 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
         patch_br(br_done_single);
         return enc.ok;
     }
-    // Sampled mipmapped op: build coords at base, compute LOD, then sample level(s) via IMAGE_SAMPLE_L(_C)(_O).
+    // Build base coordinates and compute LOD before selecting level descriptors.
     uint32_t mcs = 0;
     const uint32_t lod_slot = base + build_addr(true, mcs);
     const uint32_t d_coords = d.cube ? 2u : d.coords;
@@ -2063,6 +2076,12 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
             }
         }
         enc.v2(isa::Max, v_lod_f, isa::v(v_c1), v_c1 + 1);
+        if (gradients) {
+            // Use the shorter axis, bounded by the requested anisotropy.
+            enc.v2(isa::Min, v_tmp, isa::v(v_c1), v_c1 + 1);
+            enc.v2(isa::Mul, v_lod_f, kMipPtr + 3, v_lod_f);
+            enc.v2(isa::Max, v_lod_f, isa::v(v_tmp), v_lod_f);
+        }
         enc.v1(isa::Log, v_lod_f, isa::v(v_lod_f));
         enc.v2_imm(isa::Mul, v_lod_f, 0x3f000000u, v_lod_f); // * 0.5
         enc.v2(isa::Add, v_lod_f, kMipHdr + 2, v_lod_f); // + sampler lod_bias
@@ -2074,8 +2093,19 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
     enc.copy(lod_slot, v_lod_f);
     // Clamp to [0, max_idx] for mip table indexing.
     enc.v1(isa::U2F, v_tmp, kMipHdr + 7);
-    enc.v2(isa::Max, v_frac, isa::kZero, v_lod_f);
-    enc.v2(isa::Min, v_frac, isa::v(v_tmp), v_frac);
+    // Gradient addresses can extend past ops+19. Reuse the source registers
+    // only after packing the address, keeping the clamped LOD above it.
+    const bool repack = gradients && (i.op == Op::kTxd || i.op == Op::kTxb);
+    const uint32_t v_lod0 = repack ? ops : ops + 20, v_lod1 = v_lod0 + 1;
+    const uint32_t v_frac = repack ? ops + 27 : ops + 22;
+    enc.v2(isa::Max, v_lod_f, isa::kZero, v_lod_f);
+    enc.v2(isa::Min, v_frac, isa::v(v_tmp), v_lod_f);
+    if (repack) {
+        s_and_imm(kOff, kSampler, 7u << 9);
+        const size_t isotropic = br_placeholder(0xbf840000u, 0);
+        build_addr(false, mcs);
+        patch_br(isotropic);
+    }
     uint32_t lop10 = offset ? 52u : 36u, lop11 = offset ? 39u : 29u; // IMAGE_SAMPLE_L(_O)
     if (d.ref >= 0) lop10 += 8u, lop11 += 5u; // IMAGE_SAMPLE_C_L(_O)
     // Bit 5 of flags (s79) = trilinear (PipeMipFilter::kLinear == 2).
@@ -2088,18 +2118,19 @@ bool emit_image_op(isa::Encoder& enc, const S::Inst& i, uint32_t ops, uint32_t d
     enc.v2(isa::UMin, v_lod0, kMipHdr + 7, v_lod0);
     waterfall(v_lod0, lop10, lop11, true, dst);
     const size_t br_done_near = br_placeholder(0xbf820000u, 0xbfa00000u); // S_BRANCH done
-    // Trilinear: sample floor(v_frac) and min(floor+1, max_idx), lerp by frac.
+    // Trilinear: sample floor(v_frac) and min(floor+1, max_idx), lerp by v_frac.
     patch_br(br_trilin);
-    enc.v1(isa::Floor, v_tmp, isa::v(v_frac));
-    enc.v1(isa::F2U, v_lod0, isa::v(v_tmp));
-    enc.v2(isa::Sub, v_frac, isa::v(v_frac), v_tmp);
+    const uint32_t scratch = repack ? ops + 2 : v_tmp;
+    enc.v1(isa::Floor, scratch, isa::v(v_frac));
+    enc.v1(isa::F2U, v_lod0, isa::v(scratch));
+    enc.v2(isa::Sub, v_frac, isa::v(v_frac), scratch);
     enc.v2(isa::IAdd, v_lod1, isa::kOne, v_lod0);
     enc.v2(isa::UMin, v_lod1, kMipHdr + 7, v_lod1);
     waterfall(v_lod0, lop10, lop11, true, dst);
     waterfall(v_lod1, lop10, lop11, true, v_c1);
     for (uint32_t c = 0; c < 4; ++c) {
-        enc.v2(isa::Sub, v_tmp, isa::v(v_c1 + c), dst + c);
-        enc.fma(dst + c, v_tmp, v_frac, isa::v(dst + c));
+        enc.v2(isa::Sub, scratch, isa::v(v_c1 + c), dst + c);
+        enc.fma(dst + c, scratch, v_frac, isa::v(dst + c));
     }
     patch_br(br_done_single);
     patch_br(br_done_near);

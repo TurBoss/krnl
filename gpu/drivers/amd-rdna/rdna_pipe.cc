@@ -255,7 +255,7 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
                 abi::wr_le32(dst + 48, static_cast<uint32_t>(mip_mc));
                 abi::wr_le32(dst + 52, static_cast<uint32_t>(mip_mc >> 32));
                 abi::wr_le32(dst + 56, flags);
-                abi::wr_le32(dst + 60, 0);
+                abi::wr_le32(dst + 60, inverse_aniso_squared(samp[0]));
             }
         }
     }

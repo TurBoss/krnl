@@ -313,6 +313,22 @@ Check for `gfx=pipe_draw`. The server grows its VRAM heap on attachment.
 Clients read capabilities and layouts at open. Setting `pipe3d` to zero
 does not detach the backend.
 
+### OpenGL 4.6 on Navi 23
+
+With pipe_draw enabled, the RX 6600 XT reports OpenGL 4.6 and GLSL 4.60.
+The GFX10.3 sampler exposes up to 16× anisotropic filtering. The shader
+selects a mip level from the shorter texture gradient, limited by the
+requested ratio. It preserves gradients when sampling each level so
+the hardware can filter along the longer axis. An explicit LOD still
+selects a level directly. Software fallback uses isotropic filtering.
+
+Run `glsuite` and check `anisotropic_filter` for the stripe readback and
+`compute_group_vote` for a GLSL 4.60 core shader. The latter also runs
+on older contexts using the extension names alone. Vulkan shares the
+sampler descriptors and has its own stripe test in `vksuite`.
+
+### Multisample images
+
 GFX10.3 uses native 2×, 4× and 8× MSAA by default for supported
 multisample images. The driver allocates 64 KiB tiles for these images.
 Storage images stay linear. Sampled packed depth/stencil images above

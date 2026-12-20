@@ -148,6 +148,12 @@ void samplers() {
     s.wrap[0] = abi::PipeWrap::kClamp, s.max_aniso = 8, s.lod_bias = 0.5f;
     assert(sampler_descriptor(Isa::kGfx11, b, w, why));
     assert(w[0] == (4u | 2u << 3 | 1u << 6 | 3u << 9) && w[2] == (128u | 3u << 20 | 3u << 22 | 2u << 26));
+    s.max_aniso = 16;
+    assert(sampler_descriptor(Isa::kGfx103, b, w, why));
+    assert(w[0] == (4u | 2u << 3 | 1u << 6 | 4u << 9 | 2u << 16 | 4u << 21));
+    assert(inverse_aniso_squared(w[0]) == __builtin_bit_cast(uint32_t, 1.0f / 256.0f));
+    assert(w[1] == (640u << 12 | 10u << 24));
+    assert(w[2] == (128u | 3u << 20 | 3u << 22 | 2u << 26));
     // RGB selects constant alpha one. DST_SEL supplies it even for a zero border.
     b.tex.swizzle[3] = abi::kPipeSwz1;
     assert(sampler_descriptor(Isa::kGfx103, b, w, why) && (w[0] & 7) == 4 && w[3] == 0);
