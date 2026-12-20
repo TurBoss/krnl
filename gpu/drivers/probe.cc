@@ -211,12 +211,13 @@ FbDev* probe_fb(abi::IoRing& ring) {
         return d;
     }
 
-    // 0b. Platform-discovered native display engines (BCM2711 VC4 Mailbox/HDMI, Allwinner D1 DE2).
+    // 0b. Platform-discovered native display engines (BCM2711 VC4 Mailbox/HDMI, Allwinner D1 DE2, Rockchip VOPB).
     {
         FbDev* plat = nullptr;
         usr::for_each_platform_dev(ring, [&](uint32_t, const abi::PlatformDevInfo& dev) {
             if (dev.kind == abi::kPlatformBcmVc4Disp) plat = probe_bcm_vc4(ring, dev);
             else if (dev.kind == abi::kPlatformSunxiDe2) plat = probe_sunxi_de2(ring, dev);
+            else if (dev.kind == abi::kPlatformRkVop) plat = probe_rk_vop(ring, dev);
             return plat == nullptr;
         });
         if (plat) return plat;

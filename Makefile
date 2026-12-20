@@ -1922,6 +1922,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_boot.o \
 	$(USER_DIR)/fb_bcm_vc4.o \
 	$(USER_DIR)/fb_sunxi_de2.o \
+	$(USER_DIR)/fb_rk_vop.o \
 	$(USER_DIR)/fb_mali400.o \
 	$(USER_DIR)/fb_mali400_mali_render.o \
 	$(USER_DIR)/fb_matrox.o \
@@ -2040,6 +2041,10 @@ $(USER_DIR)/fb_bcm_vc4.o: gpu/drivers/bcm-vc4/driver.cc $(FB_DRV_H) gpu/drivers/
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_sunxi_de2.o: gpu/drivers/sunxi-de2/driver.cc $(FB_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_rk_vop.o: gpu/drivers/rockchip-vop/driver.cc $(FB_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
