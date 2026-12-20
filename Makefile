@@ -101,6 +101,13 @@ else ifeq ($(ARCH),ppc64)
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
                  -netdev $(QEMU_USER_NET) \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
+  else ifeq ($(PLATFORM),ppce500)
+    PPC64_CPU ?= e5500
+    QEMUFLAGS := -machine ppce500 -cpu $(PPC64_CPU) -nographic -m 256M \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
+                 -device virtio-blk-pci,drive=hd0,disable-modern=on \
+                 -netdev $(QEMU_USER_NET) \
+                 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
   else
     PPC64_CPU := 970
     QEMUFLAGS := -machine mac99 -cpu 970 -nographic -m 128M \
@@ -2219,10 +2226,10 @@ $(USER_DIR)/gpu_srv_drm_%.o: gpu/gpu-srv/drm_%.cc $(GPU_SRV_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/gpu-srv.elf: gpu/gpu-srv/main.cc $(GPU_SRV_HDRS) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(GPU_SRV_OBJS) $(I2C_CORE_OBJS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/gpu-srv.elf: gpu/gpu-srv/main.cc $(GPU_SRV_HDRS) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(GPU_SRV_OBJS) $(I2C_CORE_OBJS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c gpu/gpu-srv/main.cc -o $(USER_DIR)/gpu-srv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gpu-srv.o $(GPU_SRV_OBJS) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(I2C_CORE_OBJS) $(USER_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gpu-srv.o $(GPU_SRV_OBJS) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(I2C_CORE_OBJS) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/term.elf: user/term/main.cc $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/terminal_input.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -2294,10 +2301,10 @@ test-sdl: sdl-test-images
 test-sdl-smoke: sdl-test-images
 	python3 scripts/test-sdl.py smoke
 
-$(USER_DIR)/gldemo.elf: user/gldemo/main.cc include/usr/usr.h gpu/gl/gl.h $(USER_GL_LIB) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/gldemo.elf: user/gldemo/main.cc include/usr/usr.h gpu/gl/gl.h $(USER_GL_LIB) $(LIBC_LIB) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c user/gldemo/main.cc -o $(USER_DIR)/gldemo.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gldemo.o $(USER_GL_LIB) $(USER_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gldemo.o $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/glgears.elf: user/glgears/main.cc user/glgears/reference.h include/GL/gl.h gpu/gl/gl.h user/common/math.h $(ABI_HDRS) $(USER_GL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
