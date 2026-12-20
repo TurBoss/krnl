@@ -9,6 +9,7 @@
 #include "bt/core/sdp.h"
 #include "bt/core/smp.h"
 #include "bt/drivers/usb_hci.h"
+#include "bt/drivers/uart_hci.h"
 #include "bt/profiles/a2dp.h"
 #include "bt/profiles/hid.h"
 #include "common/klog.h"
@@ -157,9 +158,11 @@ enum class PendingProfile : uint8_t {
 };
 
 struct BtService {
-    abi::IoRing*        ring = nullptr;
-    bt::UsbHciTransport transport{};
-    bt::Hci             hci{};
+    abi::IoRing*         ring = nullptr;
+    bt::UsbHciTransport  transport{};
+    bt::UartHciTransport uart_transport{};
+    bool                 using_uart = false;
+    bt::Hci              hci{};
     bt::L2cap           l2cap{};
     bt::SmpManager      smp{};
     bt::SdpClient       sdp{};
@@ -861,7 +864,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     BtService& g_bt = *new (g_bt_storage) BtService();
 
     g_bt.init_stack(&ring);
-    (void)g_bt.transport.attach_usb_service(ring, 0);
+    if (g_bt.uart_transport.probe(ring)) {
+        g_bt.using_uart = true;
+        g_bt.hci.set_transport(&g_bt.uart_transport);
+        usr::KlogLine(ring).s("bt-srv: onboard BCM43455 UART HCI attached");
+        (void)g_bt.hci.init(now_ms(ring));
+    } else {
+        (void)g_bt.transport.attach_usb_service(ring, 0);
+    }
 
     // Prefix VFS tree: /bt -> hci0/{ctl,scan,status,devices,audio}
     static constexpr char kRootPath[] = "/bt";
@@ -876,42 +886,46 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     for (;;) {
         const uint32_t ms = now_ms(ring);
 
-        if (!g_bt.transport.usb_service_attached()) {
-            (void)g_bt.transport.attach_usb_service(ring, 0);
-        }
+        if (g_bt.using_uart) {
+            if (g_bt.uart_transport.is_up()) g_bt.hci.poll(ms);
+        } else {
+            if (!g_bt.transport.usb_service_attached()) {
+                (void)g_bt.transport.attach_usb_service(ring, 0);
+            }
 
-        if (g_bt.transport.usb_service_attached()) {
-            const uint32_t gen = usb::client_generation();
-            if (!g_bt.transport.is_up()) {
-                if (g_bt.transport.probe()) {
-                    was_up = true;
-                    last_probe_gen = gen;
-                    usr::KlogLine(ring).s("bt-srv: usb-hci attached vid=0x")
-                        .x(g_bt.transport.vendor_id(), 4).s(" pid=0x")
-                        .x(g_bt.transport.product_id(), 4);
-                    (void)g_bt.hci.init(ms);
-                }
-            } else {
-                if (gen != last_probe_gen) {
-                    last_probe_gen = gen;
-                    (void)g_bt.transport.check_present();
+            if (g_bt.transport.usb_service_attached()) {
+                const uint32_t gen = usb::client_generation();
+                if (!g_bt.transport.is_up()) {
+                    if (g_bt.transport.probe()) {
+                        was_up = true;
+                        last_probe_gen = gen;
+                        usr::KlogLine(ring).s("bt-srv: usb-hci attached vid=0x")
+                            .x(g_bt.transport.vendor_id(), 4).s(" pid=0x")
+                            .x(g_bt.transport.product_id(), 4);
+                        (void)g_bt.hci.init(ms);
+                    }
+                } else {
+                    if (gen != last_probe_gen) {
+                        last_probe_gen = gen;
+                        (void)g_bt.transport.check_present();
+                    }
                 }
             }
-        }
 
-        if (g_bt.transport.is_up()) {
-            g_bt.hci.poll(ms);
-        } else if (was_up) {
-            was_up = false;
-            g_bt.reset_profiles();
-            usr::KlogLine(ring).s("bt-srv: usb-hci detached");
+            if (g_bt.transport.is_up()) {
+                g_bt.hci.poll(ms);
+            } else if (was_up) {
+                was_up = false;
+                g_bt.reset_profiles();
+                usr::KlogLine(ring).s("bt-srv: usb-hci detached");
+            }
         }
 
         abi::Sqe recv = usr::make_sqe(
             abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
             reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 210);
         recv.op_flags |= abi::kIpcRecvTimeout;
-        recv.aux[1] = g_bt.transport.is_up() ? 20u : 500u;
+        recv.aux[1] = (g_bt.using_uart ? g_bt.uart_transport.is_up() : g_bt.transport.is_up()) ? 20u : 500u;
 
         if (g_bt.transport.usb_service_attached()) {
             if (const uint32_t* ev = usb::client_event()) {

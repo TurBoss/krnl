@@ -995,7 +995,7 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h blk/blk-srv/part
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(BLK_DRV_OBJS) $(USER_LIB)
 
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem tg3 sky2 ath9k orinoco sun8i-emac bcmgenet $(USB_NET_DRVS)
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem tg3 sky2 ath9k orinoco sun8i-emac bcmgenet brcmfmac $(USB_NET_DRVS)
 NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_WIFI_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
@@ -1738,6 +1738,7 @@ BT_HDRS := \
 	bt/profiles/a2dp.h \
 	bt/drivers/btmtk.h \
 	bt/drivers/usb_hci.h \
+	bt/drivers/uart_hci.h \
 	net/wifi/crypto.h
 
 BT_CORE_OBJS := \
@@ -1756,6 +1757,7 @@ BT_PROFILE_OBJS := \
 BT_DRV_OBJS := \
 	$(USER_DIR)/bt_btmtk.o \
 	$(USER_DIR)/bt_usb_hci.o \
+	$(USER_DIR)/bt_uart_hci.o \
 	$(USB_CLIENT_OBJS) \
 	$(USER_DIR)/net_wifi_crypto.o
 
@@ -1778,6 +1780,10 @@ $(USER_DIR)/bt_btmtk.o: bt/drivers/btmtk.cc $(BT_HDRS)
 $(USER_DIR)/bt_usb_hci.o: bt/drivers/usb_hci.cc $(BT_HDRS) $(USB_HDRS) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -Iusb -c $< -o $@
+
+$(USER_DIR)/bt_uart_hci.o: bt/drivers/uart_hci.cc $(BT_HDRS) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
 
 $(USER_DIR)/bt-srv.elf: bt/bt-srv/main.cc $(BT_HDRS) $(BT_CORE_OBJS) $(BT_PROFILE_OBJS) $(BT_DRV_OBJS) $(USB_HDRS) $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
