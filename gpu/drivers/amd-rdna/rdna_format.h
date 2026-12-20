@@ -38,7 +38,7 @@ bool image_descriptor(Isa isa, const gpu::pipe::Texture& t, uint64_t mc, ImageVi
 void tiled_stencil_descriptor(Isa isa, uint64_t mc, uint32_t width, uint32_t height, uint32_t out[8]);
 // Byte offset of t's base level and whether a single-level linear view can represent it.
 bool image_view(const gpu::pipe::Texture& t, uint64_t& offset, uint64_t& bytes, const char*& why);
-bool sampler_descriptor(Isa isa, const gpu::pipe::TexBinding& b, uint32_t out[4], const char*& why);
+bool sampler_descriptor(Isa isa, const gpu::pipe::TexBinding& b, uint32_t out[4], const char*& why, bool palette = false);
 
 // Mip selection compares squared gradient lengths. MAX_ANISO_RATIO
 // encodes log2(ratio), so subtract twice that exponent from float 1.

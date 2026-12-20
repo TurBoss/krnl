@@ -345,7 +345,7 @@ void tiled_stencil_descriptor(Isa isa, uint64_t mc, uint32_t width, uint32_t hei
     out[6] = out[7] = 0;
 }
 
-bool sampler_descriptor(Isa isa, const P::TexBinding& b, uint32_t out[4], const char*& why) {
+bool sampler_descriptor(Isa isa, const P::TexBinding& b, uint32_t out[4], const char*& why, bool palette) {
     const P::Sampler& s = b.samp;
     const P::Texture& t = b.tex;
     const bool lin = s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear;
@@ -373,6 +373,7 @@ bool sampler_descriptor(Isa isa, const P::TexBinding& b, uint32_t out[4], const 
         __builtin_memcpy(v, s.border, sizeof v);
         if (!v[0] && !v[1] && !v[2] && (!v[3] || v[3] == one)) border = v[3] ? 1 : 0;
         else if (v[0] == one && v[1] == one && v[2] == one && v[3] == one) border = 2;
+        else if (palette && isa == Isa::kGfx103 && integer) border = 3;
         else {
             why = "border colour";
             return false;

@@ -166,7 +166,7 @@ void samplers() {
     assert(!sampler_descriptor(Isa::kGfx103, b, w, why) && why);
     s.border[0] = 0.0f;
     b.tex.swizzle[1] = abi::kPipeSwzG, b.tex.swizzle[2] = abi::kPipeSwzB, b.tex.swizzle[3] = abi::kPipeSwzA;
-    // Border colours: fixed ones only.
+    // Presets work without a palette.
     s.max_aniso = 1, s.wrap[0] = abi::PipeWrap::kClampToBorder;
     s.border[3] = 1.0f;
     assert(sampler_descriptor(Isa::kGfx103, b, w, why) && w[3] == 1u << 30);
@@ -174,6 +174,11 @@ void samplers() {
     assert(sampler_descriptor(Isa::kGfx103, b, w, why) && w[3] == 2u << 30);
     s.border[1] = 0.5f;
     assert(!sampler_descriptor(Isa::kGfx103, b, w, why) && why);
+    const auto saved_fmt = b.tex.fmt;
+    b.tex.fmt = abi::PipeFmt::kR32Uint;
+    assert(sampler_descriptor(Isa::kGfx103, b, w, why, true) && w[3] == 3u << 30);
+    assert(!sampler_descriptor(Isa::kGfx11, b, w, why, true));
+    b.tex.fmt = saved_fmt;
     s.wrap[0] = abi::PipeWrap::kRepeat;
     assert(sampler_descriptor(Isa::kGfx103, b, w, why));
     s.compare = static_cast<uint32_t>(abi::PipeCompare::kLess);

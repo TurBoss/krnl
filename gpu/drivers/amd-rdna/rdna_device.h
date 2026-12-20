@@ -15,6 +15,8 @@
 #include "drivers/common/wc_read.h"
 #include "drivers/fb_drv.h"
 
+namespace gpu::sw { struct GeomBatch; }
+
 namespace fb::rdna {
 
 inline void raw_buffer(Isa isa, uint8_t* dst, uint64_t address, uint32_t bytes) {
@@ -54,12 +56,15 @@ struct Device {
     // Draw-weighted totals for native shaders, in code dwords and VGPRs.
     uint32_t shader_draws = 0, vs_dw = 0, ps_dw = 0, vs_regs = 0, ps_regs = 0;
     uint32_t negative_base_draws = 0, rewritten_indices = 0;
-    uint64_t cs_invocations = 0, gs_invocations = 0, gs_prims = 0, tcs_patches = 0, tes_invocations = 0, prims_generated = 0;
+    uint64_t cs_invocations = 0, gs_invocations = 0, gs_prims = 0, tcs_patches = 0, tes_invocations = 0;
+    uint64_t prims_generated[gpu::shader::kMaxVertexStreams]{}, prims_written[gpu::shader::kMaxVertexStreams]{};
     int64_t ia_verts_adj = 0, ia_prims_adj = 0, vs_inv_adj = 0;
     const char* graphics_info = "offline";
     bool native_msaa = true; // GFX10.3 allocation policy for new textures
-    ComputeShader fill, copy;
-    ComputeShader depth_load[4], depth_store[4], depth_mask, stencil_store_cs[2];
+    ComputeShader fill, copy, stream_cs;
+    gpu::Vec<uint8_t> stream_key;
+    ComputeShader depth_load[4], depth_store[4], depth_mask, depth_blit, stencil_store_cs[2];
+    uint32_t depth_blit_key = 0;
     gpu::pipe::Surface cached_z{}, cached_s{};
     bool z_dirty = false, s_dirty = false;
     uint32_t s_offset = 0;
@@ -149,6 +154,9 @@ struct Device {
     }
 };
 
+bool patch_stream(Device& d, const gpu::pipe::State& st, const gpu::pipe::Draw& draw, const uint8_t* params,
+                  uint32_t nparams, gpu::sw::GeomBatch* batch);
+bool stream_draw(Device& d, const gpu::pipe::State& st, const gpu::pipe::Draw& draw, uint32_t* written);
 const char* attach_compute(Device& d);
 void attach_raster(Device& d);
 // Read completed GPU writes through the WC aperture when available.

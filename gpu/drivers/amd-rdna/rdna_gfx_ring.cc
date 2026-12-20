@@ -139,6 +139,8 @@ void set_pair(Device& d, uint32_t reg, uint64_t addr) {
 }
 
 void halt(Device& d, GfxRing& r, bool completed) {
+    // A halted ring cannot prove completion of prior VRAM writes either.
+    if (!completed) d.base.hw_lost = true;
     r.ready = false;
     const uint32_t saved = d.read(d.regs.grbm_gfx_cntl);
     d.write(d.regs.grbm_gfx_cntl, 0);
