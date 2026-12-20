@@ -102,6 +102,7 @@ void probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
             if (f.full()) return false;
             if (dev.kind == abi::kPlatformSunxiMmc) (void)f.add(probe_sunxi_mmc(ring, dev, i), kNoPci);
             else if (dev.kind == abi::kPlatformSdhci) (void)f.add(probe_sdhci_platform(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformDwMmc) (void)f.add(probe_dw_mmc(ring, dev), kNoPci);
             return true;
         });
         // 0. Prefer a standalone isolated raw-block driver server (/dev/rawblk0) if present.
