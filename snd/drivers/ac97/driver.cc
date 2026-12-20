@@ -20,9 +20,12 @@ constexpr uint16_t kNamMasterVol      = 0x02u;
 constexpr uint16_t kNamAuxOutVol      = 0x04u;
 constexpr uint16_t kNamMonoVol        = 0x06u;
 constexpr uint16_t kNamPcmOutVol      = 0x18u;
+constexpr uint16_t kNamRecSel         = 0x1Au;
+constexpr uint16_t kNamRecGain        = 0x1Cu;
 constexpr uint16_t kNamExtAudioId     = 0x28u;
 constexpr uint16_t kNamExtAudioCtrl   = 0x2Au;
 constexpr uint16_t kNamPcmFrontDacRate = 0x2Cu;
+constexpr uint16_t kNamPcmLrAdcRate   = 0x32u;
 
 // Bus Master PCM Out channel relative register offsets (shared by Intel ICH @ NABM+0x10 and ALi M5455 @ BAR0+0x50)
 constexpr uint16_t kPoBdbar = 0x00u; // 32-bit PCM Out BDL physical base address
@@ -79,6 +82,7 @@ struct Ac97Dev {
     uint16_t nam = 0;
     uint16_t nabm = 0;
     uint16_t po_base = 0;
+    uint16_t pi_base = 0;
     uint16_t po_sr_off = kPoSr;
     uint32_t irq = 0;
     bool     irq_claimed = false;
@@ -89,6 +93,12 @@ struct Ac97Dev {
     uint32_t bdl_pa = 0;
     uint32_t pcm_pa = 0;
     uint8_t  next_idx = 0;
+    Ac97Bdl* pi_bdl = nullptr;
+    uint8_t* pi_buf = nullptr;
+    uint32_t pi_bdl_pa = 0;
+    uint32_t pi_buf_pa = 0;
+    uint8_t  pi_idx = 0;
+    bool     pi_running = false;
 };
 
 Ac97Dev g_ac97{};
@@ -408,6 +418,62 @@ SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     g_ac97.base.frames_played = 0u;
     g_ac97.base.write_pcm     = ac97_write_pcm;
     g_ac97.base.set_volume    = ac97_set_volume;
+
+    // Optional PCM In (PI) capture ring (32 KiB: BDL + 16 x 1920 B buffers).
+    {
+        uint64_t pi_pa64 = 0, pi_va64 = 0;
+        abi::Sqe psq = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, 32768u, 0u, 246);
+        psq.aux[0] = reinterpret_cast<uintptr_t>(&pi_pa64);
+        psq.aux[1] = reinterpret_cast<uintptr_t>(&pi_va64);
+        psq.aux[2] = uint64_t{1} << 32;
+        if (usr::ring_call(ring, psq) == 0 && pi_pa64 != 0 && pi_va64 != 0 && pi_pa64 + 32768u <= 0x100000000ULL) {
+            const uintptr_t pi_va = static_cast<uintptr_t>(pi_va64);
+            auto* praw = reinterpret_cast<uint8_t*>(pi_va);
+            for (size_t i = 0; i < 32768u; ++i) praw[i] = 0u;
+            g_ac97.pi_base   = is_ali ? static_cast<uint16_t>(nabm + 0x40u) : nabm;
+            g_ac97.pi_bdl    = reinterpret_cast<Ac97Bdl*>(pi_va);
+            g_ac97.pi_buf    = praw + 0x1000u;
+            g_ac97.pi_bdl_pa = static_cast<uint32_t>(pi_pa64);
+            g_ac97.pi_buf_pa = static_cast<uint32_t>(pi_pa64 + 0x1000u);
+            for (uint32_t i = 0; i < 16u; ++i) {
+                g_ac97.pi_bdl[i].addr    = abi::cpu_to_le32(g_ac97.pi_buf_pa + i * kAc97BufBytes);
+                g_ac97.pi_bdl[i].samples = abi::cpu_to_le16(init_len);
+                g_ac97.pi_bdl[i].flags   = abi::cpu_to_le16(0u);
+            }
+            ac97_mb();
+            ac97_codec_write(&g_ac97, kNamRecSel, 0x0000u);  // Mic / Line-In
+            ac97_codec_write(&g_ac97, kNamRecGain, 0x0808u); // Unmuted stereo capture gain
+            if (ext_id != 0xFFFFu && (ext_id & 0x0001u) != 0u) {
+                ac97_codec_write(&g_ac97, kNamPcmLrAdcRate, 48000u);
+            }
+            outw(static_cast<uint16_t>(g_ac97.pi_base + po_sr_off), kPoSrClearMask);
+            outl(static_cast<uint16_t>(g_ac97.pi_base + kPoBdbar), g_ac97.pi_bdl_pa);
+            g_ac97.base.read_pcm = +[](SndDev* self, abi::IoRing&, void* pcm, size_t bytes) -> int32_t {
+                auto* d = reinterpret_cast<Ac97Dev*>(self);
+                if (!pcm || bytes < 4u || !d->pi_buf || !d->pi_base) return 0;
+                if (!d->pi_running) {
+                    d->pi_idx = 0;
+                    outb(static_cast<uint16_t>(d->pi_base + kPoLvi), 15u);
+                    outb(static_cast<uint16_t>(d->pi_base + kPoCr), kPoCrRun);
+                    d->pi_running = true;
+                    return 0;
+                }
+                const uint8_t civ = inb(static_cast<uint16_t>(d->pi_base + kPoCiv)) & 15u;
+                if (d->pi_idx == civ) return 0;
+                ac97_mb();
+                const uint8_t* src = d->pi_buf + static_cast<size_t>(d->pi_idx) * kAc97BufBytes;
+                const size_t n = (bytes < kAc97BufBytes ? bytes : kAc97BufBytes) & ~size_t(3u);
+                auto* dst = static_cast<uint8_t*>(pcm);
+                for (size_t i = 0; i < n; ++i) dst[i] = src[i];
+                const uint8_t prev = d->pi_idx;
+                d->pi_idx = static_cast<uint8_t>((d->pi_idx + 1u) & 15u);
+                outb(static_cast<uint16_t>(d->pi_base + kPoLvi), prev);
+                outw(static_cast<uint16_t>(d->pi_base + d->po_sr_off), kPoSrClearMask);
+                d->base.frames_recorded += n / 4u;
+                return static_cast<int32_t>(n);
+            };
+        }
+    }
 
     ac97_set_volume(&g_ac97.base, 100u);
     return &g_ac97.base;

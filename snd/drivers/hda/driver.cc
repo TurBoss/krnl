@@ -114,11 +114,25 @@ struct HdaOutPin {
     bool    has_eapd; // external amplifier power down capable (verb 0x70C)
 };
 
+constexpr uint32_t kInRingBytes = 32u * 1024u;
+
+struct HdaInDmaMem {
+    HdaBdlEntry bdl[2];
+    uint8_t     pad[4096u - sizeof(HdaBdlEntry) * 2u];
+    uint8_t     pcm[kInRingBytes];
+};
+static_assert(sizeof(HdaInDmaMem) == 4096u + kInRingBytes);
+
 struct HdaDev : SndDev {
     uintptr_t  mmio = 0;
     uintptr_t  osd = 0;
+    uintptr_t  isd = 0;
     HdaDmaMem* dma = nullptr;
     uint64_t   dma_pa = 0;
+    HdaInDmaMem* in_dma = nullptr;
+    uint64_t   in_dma_pa = 0;
+    uint32_t   in_rd = 0;
+    bool       in_running = false;
     uint16_t   corb_mask = 0xFFu;
     uint16_t   rirb_mask = 0xFFu;
     uint16_t   corb_wp = 0;
@@ -636,6 +650,7 @@ const char* hda_start(HdaDev* d, abi::IoRing& ring, const abi::PciDevInfo& pinfo
     if (gcap == 0xFFFFu) return "registers do not answer";
     if (!(gcap >> 12)) return "no output streams";
     d->osd = d->mmio + 0x80u + (gcap >> 8 & 0x0Fu) * 0x20u;
+    d->isd = (gcap >> 8 & 0x0Fu) ? (d->mmio + 0x80u) : 0u;
 
     // The link is reset for 100 us at least, codecs report within 521 us after it
     if (r32(d->mmio, kHdaGctl) & 1u) w16(d->mmio, kHdaStatests, 0x7FFFu);
@@ -658,9 +673,99 @@ const char* hda_start(HdaDev* d, abi::IoRing& ring, const abi::PciDevInfo& pinfo
 
     start_command_rings(d);
     for (uint8_t cad = 0; cad < 15u; ++cad) {
-        if ((codecs >> cad & 1u) && hda_setup_codec(d, cad)) return stream_prepare(d, ring) ? nullptr : "stream does not reset";
+        if ((codecs >> cad & 1u) && hda_setup_codec(d, cad)) {
+            if (!stream_prepare(d, ring)) return "stream does not reset";
+            // Optional PCM capture on ISD0 (stream tag 2) if controller has input streams.
+            if (d->isd != 0) {
+                uint64_t in_va = 0;
+                abi::Sqe isqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, sizeof(HdaInDmaMem), 0, 224);
+                isqe.aux[0] = reinterpret_cast<uintptr_t>(&d->in_dma_pa);
+                isqe.aux[1] = reinterpret_cast<uintptr_t>(&in_va);
+                isqe.aux[2] = gcap & 1u ? 0 : uint64_t{1} << 32;
+                if (usr::ring_call(ring, isqe) == 0 && in_va != 0) {
+                    d->in_dma = reinterpret_cast<HdaInDmaMem*>(static_cast<uintptr_t>(in_va));
+                    for (uint32_t i = 0; i < 2u; ++i) {
+                        d->in_dma->bdl[i].addr   = abi::cpu_to_le64(d->in_dma_pa + 4096u + i * (kInRingBytes / 2u));
+                        d->in_dma->bdl[i].length = abi::cpu_to_le32(kInRingBytes / 2u);
+                        d->in_dma->bdl[i].ioc    = 0u;
+                    }
+                    // Discover first ADC widget (type 1) and enable input pins (type 4).
+                    uint32_t root_sub = 0;
+                    if (hda_verb(d, d->cad, 0u, 0xF00u, 0x04u, &root_sub)) {
+                        const uint8_t afg_start = static_cast<uint8_t>((root_sub >> 16) & 0xFFu);
+                        const uint8_t afg_cnt   = static_cast<uint8_t>(root_sub & 0xFFu);
+                        for (uint8_t a = 0; a < afg_cnt; ++a) {
+                            const uint8_t afg = static_cast<uint8_t>(afg_start + a);
+                            uint32_t fn = 0;
+                            if (!hda_verb(d, d->cad, afg, 0xF00u, 0x05u, &fn) || (fn & 0xFFu) != 1u) continue;
+                            uint32_t wsub = 0;
+                            if (!hda_verb(d, d->cad, afg, 0xF00u, 0x04u, &wsub)) continue;
+                            const uint8_t ws = static_cast<uint8_t>((wsub >> 16) & 0xFFu);
+                            const uint8_t wc = static_cast<uint8_t>(wsub & 0xFFu);
+                            bool adc_bound = false;
+                            for (uint8_t i = 0; i < wc; ++i) {
+                                const uint8_t nid = static_cast<uint8_t>(ws + i);
+                                uint32_t wcap = 0;
+                                if (!hda_verb(d, d->cad, nid, 0xF00u, 0x09u, &wcap)) continue;
+                                const uint8_t wtype = static_cast<uint8_t>((wcap >> 20) & 0xFu);
+                                if (wtype == 1u && !adc_bound) { // Audio Input (ADC)
+                                    (void)hda_verb(d, d->cad, nid, 0x705u, 0x00u, nullptr); // D0
+                                    (void)hda_verb(d, d->cad, nid, 0x706u, 0x20u, nullptr); // stream 2, ch 0
+                                    (void)hda_verb(d, d->cad, nid, 0x200u, static_cast<uint16_t>(kHdaFmt16Stereo | d->rate_code), nullptr);
+                                    (void)hda_verb(d, d->cad, nid, 0x370u, 0x00u, nullptr); // unmute input amp
+                                    adc_bound = true;
+                                } else if (wtype == 4u) { // Pin Complex: enable IN_EN on input-capable pins
+                                    uint32_t pcap = 0;
+                                    if (hda_verb(d, d->cad, nid, 0xF00u, 0x0Cu, &pcap) && (pcap & (1u << 5)) && !(pcap & (1u << 4))) {
+                                        (void)hda_verb(d, d->cad, nid, 0x707u, 0x20u, nullptr); // IN_EN
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            return nullptr;
+        }
     }
     return "no analog output";
+}
+
+int32_t hda_read_pcm(SndDev* self, abi::IoRing& ring, void* pcm, size_t bytes) {
+    auto* d = static_cast<HdaDev*>(self);
+    if (!pcm || bytes < 4u || !d->isd || !d->in_dma) return 0;
+    if (!d->in_running) {
+        w8(d->isd, kSdCtl, 0u);
+        (void)wait_bits(ring, d->isd, kSdCtl, kSdRun, 0u);
+        w8(d->isd, kSdCtl, kSdReset);
+        (void)wait_bits(ring, d->isd, kSdCtl, kSdReset, kSdReset);
+        w8(d->isd, kSdCtl, 0u);
+        (void)wait_bits(ring, d->isd, kSdCtl, kSdReset, 0u);
+        w8(d->isd, kSdCtl + 3u, 0x1Cu);
+        w32(d->isd, kSdCbl, kInRingBytes);
+        w16(d->isd, kSdLvi, 1u);
+        w16(d->isd, kSdFmt, static_cast<uint16_t>(kHdaFmt16Stereo | d->rate_code));
+        w32(d->isd, kSdBdpl, static_cast<uint32_t>(d->in_dma_pa));
+        w32(d->isd, kSdBdpu, static_cast<uint32_t>(d->in_dma_pa >> 32));
+        hda_mb();
+        w32(d->isd, kSdCtl, (2u << 20) | kSdRun);
+        d->in_rd = 0u;
+        d->in_running = true;
+        return 0;
+    }
+    const uint32_t lpib = r32(d->isd, kSdLpib) % kInRingBytes;
+    const uint32_t avail = (lpib + kInRingBytes - d->in_rd) % kInRingBytes;
+    size_t n = (avail < bytes ? avail : bytes) & ~size_t(3u);
+    if (n == 0) return 0;
+    hda_mb();
+    auto* dst = static_cast<uint8_t*>(pcm);
+    for (size_t i = 0; i < n; ++i) {
+        dst[i] = d->in_dma->pcm[d->in_rd];
+        if (++d->in_rd == kInRingBytes) d->in_rd = 0u;
+    }
+    d->frames_recorded += n / 4u;
+    return static_cast<int32_t>(n);
 }
 
 } // namespace
@@ -691,6 +796,7 @@ SndDev* probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d->name       = "hda";
     d->hw_present = true;
     d->write_pcm  = hda_write_pcm;
+    if (d->in_dma) d->read_pcm = hda_read_pcm;
     d->set_volume = hda_set_volume;
     d->poll       = hda_poll;
     d->set_rate   = hda_set_rate;

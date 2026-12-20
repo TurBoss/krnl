@@ -24,10 +24,13 @@ struct SndDev {
     uint16_t    bits = 16u;
     uint8_t     volume = 100u; // 0..100
     uint64_t    frames_played = 0u;
+    uint64_t    frames_recorded = 0u;
     uint32_t    underruns = 0u; // times that playback had to wait for data
 
     // Write interleaved little-endian PCM bytes to hardware; returns bytes accepted, less when there is no room, or <0 on error.
     int32_t (*write_pcm)(SndDev* self, abi::IoRing& ring, const void* pcm, size_t bytes) = nullptr;
+    // Optional: read captured interleaved little-endian PCM bytes from hardware; returns bytes read (>=0) or <0 on error.
+    int32_t (*read_pcm)(SndDev* self, abi::IoRing& ring, void* pcm, size_t bytes) = nullptr;
     // Set output volume (0..100).
     bool    (*set_volume)(SndDev* self, uint8_t vol) = nullptr;
     // Optional: plays at the rate, or the nearest one the hardware has, from the next write on. Sets and returns sample_rate.

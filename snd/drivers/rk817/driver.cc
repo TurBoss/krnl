@@ -13,11 +13,14 @@ namespace {
 
 // Rockchip I2S1 registers (0xFF070000)
 constexpr uint32_t kI2sTxcr    = 0x00u;
+constexpr uint32_t kI2sRxcr    = 0x04u;
 constexpr uint32_t kI2sCkr     = 0x08u;
 constexpr uint32_t kI2sTxfifolr = 0x0Cu;
 constexpr uint32_t kI2sXfer    = 0x18u;
 constexpr uint32_t kI2sClr     = 0x1Cu;
 constexpr uint32_t kI2sTxdr    = 0x24u;
+constexpr uint32_t kI2sRxfifolr = 0x28u;
+constexpr uint32_t kI2sRxdr    = 0x2Cu;
 
 // Rockchip rk3x-i2c registers (0xFF180000, I2C0 -> RK817 at 7-bit addr 0x20)
 constexpr uint32_t kI2cCon     = 0x00u;
@@ -115,6 +118,24 @@ int32_t rk817_write_pcm(SndDev* self, abi::IoRing&, const void* pcm, size_t byte
     return static_cast<int32_t>(written * 4u);
 }
 
+int32_t rk817_read_pcm(SndDev* self, abi::IoRing&, void* pcm, size_t bytes) {
+    auto* d = static_cast<Rk817Dev*>(self);
+    if (!pcm || bytes < 4u) return 0;
+    auto* dst = static_cast<uint8_t*>(pcm);
+    const size_t frames = bytes / 4u;
+    size_t got = 0;
+    for (size_t i = 0; i < frames; ++i) {
+        if ((Rk817Dev::r32(d->i2s, kI2sRxfifolr) & 0x3Fu) < 2u) break;
+        const uint16_t l = static_cast<uint16_t>(Rk817Dev::r32(d->i2s, kI2sRxdr) >> 16);
+        const uint16_t r = static_cast<uint16_t>(Rk817Dev::r32(d->i2s, kI2sRxdr) >> 16);
+        abi::wr_le16(dst + i * 4u, l);
+        abi::wr_le16(dst + i * 4u + 2u, r);
+        ++got;
+    }
+    d->frames_recorded += got;
+    return static_cast<int32_t>(got * 4u);
+}
+
 bool rk817_set_volume(SndDev* self, uint8_t vol) {
     auto* d = static_cast<Rk817Dev*>(self);
     d->volume = vol > 100u ? 100u : vol;
@@ -137,12 +158,13 @@ SndDev* probe_rk817_audio(abi::IoRing& ring) {
     dev.i2s = reinterpret_cast<volatile uint32_t*>(i2s_va);
     dev.i2c = reinterpret_cast<volatile uint32_t*>(i2c_va);
 
-    // Configure Rockchip I2S1: reset TX FIFO, 16-bit stereo I2S master (MCLK/SCLK/LRCK), enable TX.
+    // Configure Rockchip I2S1: reset TX/RX FIFOs, 16-bit stereo I2S master, enable TX+RX.
     Rk817Dev::w32(dev.i2s, kI2sXfer, 0u);
-    Rk817Dev::w32(dev.i2s, kI2sClr, 1u); // TXC
+    Rk817Dev::w32(dev.i2s, kI2sClr, 3u); // TXC | RXC
     Rk817Dev::w32(dev.i2s, kI2sTxcr, 15u); // VDW = 16-bit (15), I2S normal stereo
+    Rk817Dev::w32(dev.i2s, kI2sRxcr, 15u); // VDW = 16-bit (15), I2S normal stereo
     Rk817Dev::w32(dev.i2s, kI2sCkr, (3u << 16) | (63u << 0)); // MDIV=4, TSD=64 -> 48 kHz from 12.288 MHz
-    Rk817Dev::w32(dev.i2s, kI2sXfer, 1u); // TXS enable
+    Rk817Dev::w32(dev.i2s, kI2sXfer, 3u); // TXS | RXS enable
 
     dev.name = "rk817-i2s1";
     dev.hw_present = true;
@@ -151,6 +173,7 @@ SndDev* probe_rk817_audio(abi::IoRing& ring) {
     dev.bits = 16u;
     dev.volume = 80u;
     dev.write_pcm = rk817_write_pcm;
+    dev.read_pcm = rk817_read_pcm;
     dev.set_volume = rk817_set_volume;
     dev.init_codec();
 

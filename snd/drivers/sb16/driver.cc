@@ -52,9 +52,11 @@ struct SbDev {
     uint8_t  dma16 = 5;
     bool     is_16bit = false;
     bool     dma_running = false;
+    bool     dma_capture = false;
     uint8_t* dma_buf = nullptr;
     uint32_t dma_pa = 0;
     size_t   wr_pos = 0;
+    size_t   rd_pos = 0;
 };
 
 SbDev g_sb{};
@@ -124,7 +126,9 @@ uint16_t dma16_page_port(uint8_t ch) {
     return 0x8Au; // ch 7
 }
 
-void sb_program_isa_dma(const SbDev* s) {
+void sb_program_isa_dma(const SbDev* s, bool capture) {
+    // 0x58 = Single | Auto-init | Read-from-RAM (playback); 0x54 = Single | Auto-init | Write-to-RAM (capture)
+    const uint8_t mode = capture ? 0x54u : 0x58u;
     if (s->is_16bit) {
         const uint8_t ch = s->dma16;
         const uint8_t sub = static_cast<uint8_t>(ch - 4u);
@@ -135,7 +139,7 @@ void sb_program_isa_dma(const SbDev* s) {
 
         outb(0xD4u, static_cast<uint8_t>(0x04u | sub)); // Mask channel
         outb(0xD8u, 0u);                                // Clear byte flip-flop
-        outb(0xD6u, static_cast<uint8_t>(0x58u | sub)); // Single | Auto-init | Read-from-RAM
+        outb(0xD6u, static_cast<uint8_t>(mode | sub));
         outb(dma16_page_port(ch), static_cast<uint8_t>((s->dma_pa >> 16) & 0xFFu));
         outb(addr_port, static_cast<uint8_t>(word_addr & 0xFFu));
         outb(addr_port, static_cast<uint8_t>((word_addr >> 8) & 0xFFu));
@@ -150,7 +154,7 @@ void sb_program_isa_dma(const SbDev* s) {
 
         outb(0x0Au, static_cast<uint8_t>(0x04u | ch));  // Mask channel
         outb(0x0Cu, 0u);                                // Clear byte flip-flop
-        outb(0x0Bu, static_cast<uint8_t>(0x58u | ch));  // Single | Auto-init | Read-from-RAM
+        outb(0x0Bu, static_cast<uint8_t>(mode | ch));
         outb(dma8_page_port(ch), static_cast<uint8_t>((s->dma_pa >> 16) & 0xFFu));
         outb(addr_port, static_cast<uint8_t>(s->dma_pa & 0xFFu));
         outb(addr_port, static_cast<uint8_t>((s->dma_pa >> 8) & 0xFFu));
@@ -161,7 +165,7 @@ void sb_program_isa_dma(const SbDev* s) {
 }
 
 void sb_start_dsp_dma(SbDev* s) {
-    sb_program_isa_dma(s);
+    sb_program_isa_dma(s, false);
     if (s->is_16bit) {
         const uint16_t rate = (s->base.sample_rate <= 44100u && s->base.sample_rate >= 5000u)
             ? static_cast<uint16_t>(s->base.sample_rate) : 44100u;
@@ -188,6 +192,36 @@ void sb_start_dsp_dma(SbDev* s) {
         dsp_write(s->io_base, 0x1Cu); // 8-bit auto-init DMA playback
     }
     s->dma_running = true;
+    s->dma_capture = false;
+}
+
+void sb_start_capture_dma(SbDev* s) {
+    sb_program_isa_dma(s, true);
+    if (s->is_16bit) {
+        const uint16_t rate = (s->base.sample_rate <= 44100u && s->base.sample_rate >= 5000u)
+            ? static_cast<uint16_t>(s->base.sample_rate) : 44100u;
+        dsp_write(s->io_base, 0x42u); // Set input sample rate
+        dsp_write(s->io_base, static_cast<uint8_t>(rate >> 8));
+        dsp_write(s->io_base, static_cast<uint8_t>(rate & 0xFFu));
+        const uint16_t half_samples = static_cast<uint16_t>((kSbDmaBufBytes / 4u) - 1u);
+        dsp_write(s->io_base, 0xBEu); // 16-bit A/D, auto-init, FIFO enabled
+        dsp_write(s->io_base, 0x30u); // Signed stereo
+        dsp_write(s->io_base, static_cast<uint8_t>(half_samples & 0xFFu));
+        dsp_write(s->io_base, static_cast<uint8_t>(half_samples >> 8));
+    } else {
+        const uint32_t rate = (s->base.sample_rate <= 22050u && s->base.sample_rate >= 4000u)
+            ? s->base.sample_rate : 22050u;
+        const uint8_t tc = static_cast<uint8_t>(256u - (1000000u / rate));
+        dsp_write(s->io_base, 0x40u);
+        dsp_write(s->io_base, tc);
+        const uint16_t half_bytes = static_cast<uint16_t>((kSbDmaBufBytes / 2u) - 1u);
+        dsp_write(s->io_base, 0x48u);
+        dsp_write(s->io_base, static_cast<uint8_t>(half_bytes & 0xFFu));
+        dsp_write(s->io_base, static_cast<uint8_t>(half_bytes >> 8));
+        dsp_write(s->io_base, 0x2Cu); // 8-bit auto-init DMA capture
+    }
+    s->dma_running = true;
+    s->dma_capture = true;
 }
 
 size_t sb_dma_hw_pos(const SbDev* s) {
@@ -252,7 +286,8 @@ int32_t sb_write_pcm(SndDev* self, abi::IoRing& ring, const void* pcm, size_t by
     }
     sb_ack_irq(s);
     const uint8_t sil = s->is_16bit ? 0u : 0x80u;
-    if (!s->dma_running) {
+    if (!s->dma_running || s->dma_capture) {
+        if (s->dma_running) dsp_write(s->io_base, s->is_16bit ? 0xD5u : 0xD0u); // halt capture DMA
         for (size_t i = 0; i < kSbDmaBufBytes; ++i) {
             s->dma_buf[i] = sil;
         }
@@ -306,6 +341,38 @@ int32_t sb_write_pcm(SndDev* self, abi::IoRing& ring, const void* pcm, size_t by
         s->dma_buf[(s->wr_pos + i) % kSbDmaBufBytes] = sil;
     }
     return ret;
+}
+
+int32_t sb_read_pcm(SndDev* self, abi::IoRing& ring, void* pcm, size_t bytes) {
+    auto* s = reinterpret_cast<SbDev*>(self);
+    if (!pcm || bytes == 0 || !s->dma_buf) return 0;
+
+    if (s->irq != 0) {
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, s->irq, 0, 0, 0, 239));
+    }
+    sb_ack_irq(s);
+    if (!s->dma_running || !s->dma_capture) {
+        if (s->dma_running) dsp_write(s->io_base, s->is_16bit ? 0xD5u : 0xD0u); // halt playback DMA
+        for (size_t i = 0; i < kSbDmaBufBytes; ++i) s->dma_buf[i] = s->is_16bit ? 0u : 0x80u;
+        s->rd_pos = 0u;
+        sb_start_capture_dma(s);
+        return 0;
+    }
+
+    const size_t hw = sb_dma_hw_pos(s);
+    const size_t avail = (hw + kSbDmaBufBytes - s->rd_pos) % kSbDmaBufBytes;
+    const size_t frame = s->is_16bit ? 4u : 1u;
+    size_t n = avail < bytes ? avail : bytes;
+    n &= ~(frame - 1u);
+    if (n == 0) return 0;
+
+    auto* dst = static_cast<uint8_t*>(pcm);
+    for (size_t i = 0; i < n; ++i) {
+        dst[i] = s->dma_buf[s->rd_pos];
+        if (++s->rd_pos == kSbDmaBufBytes) s->rd_pos = 0u;
+    }
+    s->base.frames_recorded += n / frame;
+    return static_cast<int32_t>(n);
 }
 
 #endif // __i386__ || __x86_64__
@@ -379,6 +446,7 @@ SndDev* probe_sb16_isa(abi::IoRing& ring) {
     g_sb.base.bits        = (major >= 4u) ? 16u : 8u;
     g_sb.base.volume      = 100u;
     g_sb.base.write_pcm   = sb_write_pcm;
+    g_sb.base.read_pcm    = sb_read_pcm;
     g_sb.base.set_rate    = sb_set_rate;
     g_sb.base.set_volume  = sb_set_volume;
 

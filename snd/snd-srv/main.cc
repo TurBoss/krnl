@@ -47,6 +47,7 @@ uint32_t parse_dec(const char* s, size_t len, size_t& pos) {
 struct CardState {
     snd::SndDev* drv = nullptr;
     int32_t      ep_pcm = -1;
+    int32_t      ep_cap = -1;
     int32_t      ep_ctl = -1;
     uint8_t      volume = 80;
     uint8_t      mute = 0;
@@ -54,6 +55,7 @@ struct CardState {
     snd::PcmConvert convert{};
     usr::Vec<uint8_t> converted{};
     uint64_t     frames_played = 0;
+    uint64_t     frames_recorded = 0;
 
     snd::PcmFormat hw_format() const { return {drv->sample_rate, drv->channels, drv->bits}; }
     void apply_format(abi::IoRing& ring) {
@@ -132,6 +134,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         cards[i].ep_pcm = usr::ring_call(ring, usr::make_sqe(
             abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(pcm_path), 17, 0,
             static_cast<uint64_t>(240 + i)));
+        if (probed[i]->read_pcm) {
+            char cap_path[32] = "/dev/snd/pcmC0D0c";
+            cap_path[13] = static_cast<char>('0' + i);
+            cards[i].ep_cap = usr::ring_call(ring, usr::make_sqe(
+                abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(cap_path), 17, 0,
+                static_cast<uint64_t>(260 + i)));
+        }
     }
     for (size_t i = 0; i < card_count; ++i) {
         char ctl_path[32] = "/dev/snd/controlC0";
@@ -177,14 +186,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         char* buf = shm ? (shm + msg.shm_offset) : nullptr;
 
         int32_t pcm_idx = -1;
+        int32_t cap_idx = -1;
         int32_t ctl_idx = -1;
         for (size_t i = 0; i < card_count; ++i) {
             if (ep == cards[i].ep_pcm) { pcm_idx = static_cast<int32_t>(i); break; }
+            if (ep == cards[i].ep_cap) { cap_idx = static_cast<int32_t>(i); break; }
             if (ep == cards[i].ep_ctl) { ctl_idx = static_cast<int32_t>(i); break; }
         }
 
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-            if (ctl_idx >= 0 && buf) {
+            if (cap_idx >= 0 && buf && msg.len > 0) {
+                CardState& c = cards[cap_idx];
+                int32_t got = 0;
+                for (uint32_t tries = 0; tries < 25u; ++tries) {
+                    got = c.drv->read_pcm(c.drv, ring, buf, msg.len);
+                    if (got != 0) break;
+                    usr::sleep_ms(ring, 2);
+                }
+                if (got > 0) {
+                    const uint32_t frame = c.hw_format().frame();
+                    if (frame) c.frames_recorded += static_cast<uint32_t>(got) / frame;
+                }
+                reply_code = got;
+            } else if (ctl_idx >= 0 && buf) {
                 const CardState& c = cards[ctl_idx];
                 char out[192]{};
                 size_t p = 0;
@@ -210,6 +234,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 p = usr::append_uint(out, p, c.drv->underruns);
                 p = usr::append_str(out, p, " frames=");
                 p = usr::append_uint(out, p, static_cast<uint32_t>(c.frames_played));
+                p = usr::append_str(out, p, " cap=");
+                p = usr::append_uint(out, p, (c.drv && c.drv->read_pcm) ? 1u : 0u);
+                if (c.drv && c.drv->read_pcm) {
+                    p = usr::append_str(out, p, " rec_frames=");
+                    p = usr::append_uint(out, p, static_cast<uint32_t>(c.frames_recorded));
+                }
                 p = usr::append_str(out, p, "\n");
                 reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
             } else if (ep == ep_opl3 && opl3 && buf) {
