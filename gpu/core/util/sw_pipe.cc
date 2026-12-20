@@ -1134,7 +1134,7 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     gm.set_emit([](void* c, uint32_t, bool end, uint32_t stream) { static_cast<Ctx*>(c)->emit(end, stream); }, this);
     // Hardware raster batches use the linked varyings, but never execute
     // the fragment program or need its texture and register storage here.
-    if (fsp && !batch) {
+    if (fsp && !batch && !geom) {
         const ip::Info& fi = ip::info(fsp);
         if (!setup_stage(fsm, fsp, 1)) return false;
         fs_all = fi.derivs || fi.straight;

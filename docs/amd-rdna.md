@@ -354,6 +354,52 @@ and shaders can still fall back. Check the draw reasons in `/dev/fb0/ctl`
 after `glsuite`. The multisample, FP64, SPIR-V, GPU shader 5 and tessellation
 tests exercise capture alongside the transform feedback object tests.
 
+### Experimental shared buffers on Navi 23 (x86-64)
+
+After enabling `pipe3d`, before opening clients, run
+
+```sh
+echo set shm 1 > /dev/fb0/ctl
+cat /dev/fb0/ctl
+shmbuf
+```
+
+Check for `gfx=pipe_draw shm=1` and `shared buffers 1`. A zero from
+`shmbuf` alone is inconclusive because it skips unavailable hardware.
+Enabling the feature runs two compute copies across shared pages, with
+a CPU rewrite between them, then submits a graphics ring NOP. Only
+passing devices advertise the capability.
+A timeout can leave the device offline with DMA pages held until reset.
+Use a fresh boot for the baseline and omit the `shm` command. There is
+no live disable while clients may own mappings.
+
+The [GFXHUB driver](../gpu/drivers/amd-rdna/rdna_gart.cc) reserves 520 KiB
+of VRAM. A flat VMID 0 table maps 256 MiB of client space starting at
+GPU address 2 MiB. Server offsets still follow the framebuffer. The
+command processor accesses address zero even on a NOP, so the first
+entry maps a private zeroed VRAM page. The rest of the gap is unmapped.
+Use NC for both local VRAM and snooped client pages. On the RX 6600 XT,
+UC on the aperture slows down VRAM-only draws, and UC on the client
+pages breaks shader atomics. Run `vksuite` to check atomics in addition
+to the startup copy test.
+After probe, x86-64 Navi 23 takes shader code, query memory, geometry and
+tessellation rings from the same server VRAM heap as the table and client
+buffers. A failed allocation cannot fall back to the probe allocator.
+The server pins the client pages, checks buffer ranges and owns the queues.
+If the device is lost during a transfer, the server stops the copy and
+rejects new shared allocations. Pages whose DMA status is uncertain still
+count against the allocation limits until recovery.
+The existing GL stream and Vulkan host-visible paths can use these pages
+directly. GPU reads still cross PCIe. Textures retain their normal placement.
+Unaligned copies and unsupported draws can use the CPU fallback.
+
+After the correctness checks pass, run `shmbuf speed`, `xferbench -t 500`
+and `xferbench vk -t 500`. Compare the latter two and the same game timedemo
+against the baseline with matching clocks, resolution and affinity. Check
+that `shm_maps` increases on the shared run. It counts successful client
+mappings in hexadecimal, excluding the startup test. Check `shared_kib`
+after clients close and fences retire.
+
 ### Multisampling
 
 GFX10.3 uses native 2×, 4× and 8× MSAA by default for supported

@@ -276,7 +276,7 @@ bool apply_3d_scissor_for_dst(fb::FbDev* dev, const DrmClientCtx& cctx, const Su
                               gpu::core::util::SwRasterState& rs_out);
 void set_tex_meta(fb::FbDev* dev, uint32_t unit, const SurfaceView& t);
 bool tex_level(const SurfaceView& t, uint32_t lvl, uint32_t& off, uint32_t& lw, uint32_t& lh, uint32_t& pitch);
-void buf_read(fb::FbDev* dev, const gpusrv::BoView& v, uint32_t off, uint32_t n, uint8_t* out);
+bool buf_read(fb::FbDev* dev, const gpusrv::BoView& v, uint32_t off, uint32_t n, uint8_t* out);
 uint32_t texel_from_argb(uint32_t px, uint8_t fmt);
 uint32_t texel_to_argb(uint32_t t, uint8_t fmt);
 uint32_t tex_read(const SurfaceView& t, uint32_t off, uint32_t idx);

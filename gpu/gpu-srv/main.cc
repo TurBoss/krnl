@@ -919,9 +919,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             }
                         }
                         gpusrv::BoView rows;
-                        rows.cpu = const_cast<uint8_t*>(base), rows.vram = active_vram, rows.size = surf_bytes, rows.in_vram = in_vram;
-                        if (!tiled) buf_read(dev, rows, static_cast<uint32_t>(off), static_cast<uint32_t>(n), reinterpret_cast<uint8_t*>(buf));
-                        const bool ok = !tiled || !n || color_rows(dev, *tiled, off, n, buf);
+                        rows.cpu = const_cast<uint8_t*>(base), rows.vram = active_vram, rows.size = surf_bytes, rows.in_vram = in_vram && !dev->hw_lost;
+                        const bool ok = !n || (tiled ? color_rows(dev, *tiled, off, n, buf)
+                            : buf_read(dev, rows, static_cast<uint32_t>(off), static_cast<uint32_t>(n), reinterpret_cast<uint8_t*>(buf)));
                         reply_code = ok ? static_cast<int32_t>(n) : abi::kErrIo;
                     }
                 }
