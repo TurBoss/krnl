@@ -30,6 +30,10 @@ extern "C" {
 extern char _kernel_end[];
 void hal_vectors();
 extern "C" const uint64_t hal_secondary_start_pa;
+#ifdef KRNL_RASPI4B
+extern "C" const uint64_t hal_raspi4_spin_entry_pa;
+extern "C" const uint64_t hal_raspi4_cpu_pa_addr;
+#endif
 int64_t hal_psci_suspend(uint64_t function, uint64_t state, void* context, bool smc);
 [[noreturn]] void hal_enter_user_mode_asm(const void* frame);
 }
@@ -942,6 +946,18 @@ const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     c.entry = entry;
     // The new CPU reads the record's first line before its caches are on.
     asm volatile("dc cvac, %0; dsb sy" : : "r"(&c) : "memory");
+#ifdef KRNL_RASPI4B
+    if (!g_psci.available()) {
+        const uint64_t core = c.hw_id & 3u;
+        if (core == 0) return "invalid spin-table core";
+        auto* slot = reinterpret_cast<volatile uint64_t*>(kDirectBase + hal_raspi4_cpu_pa_addr + core * 8u);
+        *slot = ptr_phys(&c);
+        auto* spin = reinterpret_cast<volatile uint64_t*>(kDirectBase + 0xD8u + core * 8u);
+        *spin = hal_raspi4_spin_entry_pa;
+        asm volatile("dc cvac, %0; dc cvac, %1; dsb sy; sev" : : "r"(slot), "r"(spin) : "memory");
+        return nullptr;
+    }
+#endif
     const int64_t rc = g_psci.call(hal::psci::kCpuOn, c.hw_id, hal_secondary_start_pa, ptr_phys(&c));
     return rc == 0 ? nullptr : "refused by PSCI CPU_ON";
 }
@@ -1272,6 +1288,15 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         g_psci.init(fdt, g_mem, g_ram_end);
         if (g_psci.available()) init_cpu_records(fdt);
     }
+#ifdef KRNL_RASPI4B
+    if (!g_psci.available() && g_cpu.count() == 1) {
+        // BCM2711 has 4 Cortex-A72 cores booted via the standard ARM64 spin-table (0xE0/0xE8/0xF0).
+        (void)g_cpu.grow(4, g_mem, g_ram_end, [&](uint32_t c, Cpu& rec) {
+            init_cpu_record(rec, c, c);
+            rec.topo = hal::CpuTopology{.hw_id = c, .package = 0, .die = 0, .core = c, .thread = 0, .node = 0, .valid = 1};
+        });
+    }
+#endif
     (void)g_gic.init_cpu(g_cpu[0].gic, kLocalIrqs);
     g_gic.init_distributor(g_cpu[0].gic);
 

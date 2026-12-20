@@ -113,12 +113,29 @@ _start:
     ldr  x1, =_start_hi
     br   x1
 
+#ifdef KRNL_RASPI4B
+.global hal_raspi4_spin_entry
+hal_raspi4_spin_entry:
+    mrs  x1, mpidr_el1
+    and  x1, x1, #3                  /* BCM2711 core id 1..3 */
+    adrp x2, hal_raspi4_cpu_pa
+    add  x2, x2, :lo12:hal_raspi4_cpu_pa
+    ldr  x0, [x2, x1, lsl #3]        /* physical Cpu* for this core */
+    b    hal_secondary_start
+#endif
+
 .section .data.boot, "aw"
 .align 12
 boot_l0:
     .space 4096
 boot_l1:
     .space 4096
+#ifdef KRNL_RASPI4B
+.align 3
+.global hal_raspi4_cpu_pa
+hal_raspi4_cpu_pa:
+    .quad 0, 0, 0, 0
+#endif
 
 .section .text, "ax"
 _start_hi:
@@ -176,6 +193,14 @@ hal_secondary_start:
 .global hal_secondary_start_pa
 hal_secondary_start_pa:
     .quad hal_secondary_start
+#ifdef KRNL_RASPI4B
+.global hal_raspi4_spin_entry_pa
+hal_raspi4_spin_entry_pa:
+    .quad hal_raspi4_spin_entry
+.global hal_raspi4_cpu_pa_addr
+hal_raspi4_cpu_pa_addr:
+    .quad hal_raspi4_cpu_pa
+#endif
 
 .section .text, "ax"
 _secondary_hi:
