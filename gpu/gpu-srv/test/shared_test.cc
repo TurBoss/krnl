@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "mock_kernel.h"
+#include "core/shader/ir.h"
 #include <atomic>
 
 using abi::GpuCmdOp;
@@ -177,6 +178,138 @@ void reset() {
     check(gone_soon(b.shm_id), "the other one");
 }
 
+void loss_during_write() {
+    Client c(22);
+    const auto a = c.make(4096);
+    const auto wait = g_card.hw_wait_idle;
+    const auto write = g_card.pipe_write;
+    auto upload = [&] { return c.submit({a.handle, 0, 4, 42}, GpuCmdOp::kBufWrite); };
+    g_card.pipe_write = [](fb::FbDev*, uint64_t, const void*, uint32_t) { return false; };
+    check(upload() == abi::kErrInval, "ordinary write failure preserves the error");
+    const auto flush = g_card.pipe_raster_flush;
+    g_card.pipe_raster_flush = [](fb::FbDev*, bool) { return false; };
+    check(upload() == abi::kErrInval, "ordinary flush failure preserves the error");
+    g_card.pipe_raster_flush = [](fb::FbDev* d, bool) { d->hw_lost = true; return false; };
+    check(upload() == abi::kErrReset && !mock::g_kernel.shm[a.shm_id][0], "failed final flush preserves device loss");
+    g_card.pipe_raster_flush = flush;
+    g_card.hw_lost = false;
+    g_card.pipe_write = nullptr;
+    g_card.hw_wait_idle = [](fb::FbDev* d) { d->hw_lost = true; };
+    check(upload() == abi::kErrReset && !mock::g_kernel.shm[a.shm_id][0], "lost wait stops shared write");
+    g_card.hw_wait_idle = wait;
+    g_card.pipe_write = write;
+    g_card.hw_lost = false;
+    c.leave(), finish_all();
+    check(gone_soon(a.shm_id), "write buffer released after recovery");
+}
+
+void loss_during_read() {
+    Client c(19);
+    const auto a = c.make(4096);
+    mock::g_kernel.shm[a.shm_id][0] = 99;
+    const auto wait = g_card.hw_wait_idle;
+    g_card.hw_wait_idle = [](fb::FbDev* d) { d->hw_lost = true; };
+    abi::DrmReq r{};
+    r.op = static_cast<uint32_t>(abi::DrmOp::kBufRead), r.handle = a.handle, r.width = 4;
+    r.cs_shm_id = c.shm, r.cs_shm_off = 4096;
+    const auto result = c.ask(r);
+    check(result.status == abi::kErrReset && !result.size && !c.mem()[4096], "lost wait stops shared readback");
+    g_card.hw_wait_idle = wait;
+    g_card.hw_lost = false;
+    c.leave(), finish_all();
+    check(gone_soon(a.shm_id), "read buffer released after recovery");
+}
+
+void indirect_query(bool software) {
+    Client c(software ? 21 : 20);
+    if (software) {
+        g_card.pipe_dispatch_supported = [](fb::FbDev*, const gpu::pipe::State&, const gpu::pipe::Dispatch&) { return false; };
+        g_card.hw_sys_cpu = [](const fb::FbDev*, uint64_t off, uint64_t size) -> uint8_t* {
+            auto it = g_table.upper_bound(off);
+            if (it == g_table.begin()) return nullptr;
+            --it;
+            const uint64_t bytes = it->second.size() * 4096, start = off - it->first;
+            return start < bytes && size <= bytes - start ? at(off) : nullptr;
+        };
+    }
+    const auto a = c.make(4096);
+    auto* args = mock::g_kernel.shm[a.shm_id].data() + 16;
+    abi::wr_le32(args, 2), abi::wr_le32(args + 4, 3), abi::wr_le32(args + 8, 5);
+    gpu::shader::Module m;
+    m.stage = gpu::shader::Stage::kCompute, m.local_size[0] = 4;
+    m.emit(gpu::shader::Op::kNop);
+    gpu::Vec<uint8_t> wire;
+    check(gpu::shader::serialize(m, wire), "compute shader wire");
+    std::vector<uint32_t> cmd(2 + (wire.size() + 3) / 4);
+    cmd[0] = 1, cmd[1] = static_cast<uint32_t>(wire.size());
+    memcpy(&cmd[2], wire.data(), wire.size());
+    check(c.submit(cmd, GpuCmdOp::kPipeShaderCreate) >= 0 && c.submit({1}, GpuCmdOp::kPipeBindCompute) >= 0, "bind compute");
+    check(c.submit({7, static_cast<uint32_t>(abi::PipeQueryType::kCsInvocations), 0}, GpuCmdOp::kPipeQueryBegin) >= 0, "begin counter");
+    const int waits = g_waits;
+    check(c.submit({a.handle, 16}, GpuCmdOp::kPipeDispatchIndirect) >= 0 && g_waits > waits, "wait for indirect arguments");
+    // Skipped indirect work must not change the preceding valid count.
+    abi::wr_le32(args, 2);
+    abi::wr_le32(args + 4, gpu::pipe::kMaxGroups + 1);
+    check(c.submit({a.handle, 16}, GpuCmdOp::kPipeDispatchIndirect) >= 0, "oversized indirect dispatch skipped");
+    check(c.submit({7}, GpuCmdOp::kPipeQueryEnd) >= 0, "end counter");
+    abi::DrmReq r{};
+    r.op = static_cast<uint32_t>(abi::DrmOp::kPipeQuery), r.handle = 7, r.flags = abi::kPipeQueryWait;
+    r.cs_shm_id = c.shm, r.cs_shm_off = 8192;
+    check(c.call(r) >= 0 && abi::rd_le32(c.mem() + 8196) == abi::kPipeQueryReady && abi::rd_le64(c.mem() + 8200) == 120,
+          software ? "software shared indirect invocation count" : "shared indirect invocation count before dispatch");
+    if (software) {
+        const auto wait = g_card.hw_wait_idle;
+        g_card.hw_wait_idle = [](fb::FbDev* d) { d->hw_lost = true; };
+        check(c.submit({a.handle, 16}, GpuCmdOp::kPipeDispatchIndirect) == abi::kErrReset, "lost wait stops software dispatch");
+        g_card.hw_wait_idle = wait;
+        g_card.hw_lost = false;
+        g_card.pipe_dispatch_supported = nullptr;
+        g_card.hw_sys_cpu = nullptr;
+    }
+    c.leave(), finish_all();
+    check(gone_soon(a.shm_id), "argument buffer released");
+}
+
+void loss_during_copy() {
+    Client c(17);
+    const auto a = c.make(4096), b = c.make(4096);
+    const auto copy = g_card.pipe_copy;
+    g_card.pipe_copy = nullptr;
+    g_card.pipe_copy_rows = [](fb::FbDev* d, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t) {
+        d->hw_lost = true;
+        return false;
+    };
+    mock::g_kernel.shm[a.shm_id][0] = 99;
+    check(c.submit({b.handle, 0, a.handle, 0, 4096}, GpuCmdOp::kPipeCopyBuffer) == abi::kErrReset &&
+          !mock::g_kernel.shm[b.shm_id][0], "a failed GPU copy cannot fall through to the CPU after loss");
+    g_card.pipe_copy_rows = nullptr;
+    g_card.pipe_copy = copy;
+    g_card.hw_lost = false;
+    c.leave(), finish_all();
+    check(gone_soon(a.shm_id) && gone_soon(b.shm_id), "copy buffers released after recovery");
+}
+
+void loss_during_map() {
+    Client c(18);
+    const auto map = g_card.hw_sys_map;
+    g_card.hw_sys_map = [](fb::FbDev* d, const uint64_t*, uint32_t, uint32_t, uint8_t*, uint64_t&) {
+        d->hw_lost = true;
+        return false;
+    };
+    const auto id = mock::g_kernel.next_shm;
+    check(c.make(kMiB).status == abi::kErrReset && exists(id) && g_card.sys_used == kMiB,
+          "failed mapping stays pinned and counted until recovery");
+    check(!(c.caps() & abi::kDrmCapShmBuffer), "no shared capability during loss");
+    for (int i = 0; i < 3; ++i)
+        check(c.make(kMiB).status == abi::kErrReset && mock::g_kernel.next_shm == id + 1 && g_card.sys_used == kMiB,
+              "no new allocations while lost");
+    g_card.hw_sys_map = map;
+    g_card.hw_lost = false;
+    (void)c.caps();
+    check(gone_soon(id) && !g_card.sys_used, "recovery releases failed mapping");
+    c.leave();
+}
+
 void without_hooks() {
     const auto map = g_card.hw_sys_map;
     g_card.hw_sys_map = nullptr;
@@ -198,6 +331,19 @@ fb::FbDev* fb::probe_fb(abi::IoRing&) {
     d.hw_fence = [](fb::FbDev*) -> uint64_t { return ++g_token; };
     d.hw_fence_passed = [](fb::FbDev*, uint64_t token) { return g_quick || token <= g_done; };
     d.pipe_draw = [](fb::FbDev*, gpu::pipe::State&, const gpu::pipe::Draw&) { return false; };
+    d.pipe_caps = [](fb::FbDev*, abi::PipeCaps& caps) {
+        caps.features |= abi::kPipeFeatCompute;
+        caps.features2 |= abi::kPipeFeat2PipelineStats;
+        caps.max_cs_threads = caps.max_cs_size_x = caps.max_cs_size_y = caps.max_cs_size_z = 64;
+    };
+    d.pipe_shader_create = [](fb::FbDev* dev, const gpu::shader::Module&) { return reinterpret_cast<gpu::pipe::Shader*>(dev); };
+    d.pipe_shader_destroy = [](fb::FbDev*, gpu::pipe::Shader*) {};
+    d.pipe_dispatch = [](fb::FbDev*, gpu::pipe::State&, const gpu::pipe::Dispatch& dp) {
+        if (dp.indirect.size != 12 || dp.indirect.vram < kVram) return false;
+        if (abi::rd_le32(at(dp.indirect.vram + 4)) > gpu::pipe::kMaxGroups) return true;
+        abi::wr_le32(at(dp.indirect.vram), 0);
+        return true;
+    };
     d.pipe_copy = [](fb::FbDev*, uint64_t to, uint64_t from, uint64_t n) {
         for (uint64_t i = 0; i < n; ++i) *at(to + i) = *at(from + i);
         return true;
@@ -222,7 +368,13 @@ int main() {
     contents(true);
     life();
     limits();
+    indirect_query(false);
+    indirect_query(true);
     reset();
+    loss_during_write();
+    loss_during_read();
+    loss_during_copy();
+    loss_during_map();
     without_hooks();
     g_card.pipe_draw = nullptr, g_card.hw_sys_map = nullptr; // the pipe in software
     contents(false);

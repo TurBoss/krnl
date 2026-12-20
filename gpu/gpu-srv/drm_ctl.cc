@@ -204,6 +204,8 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     const bool host_2d = is_2d && dev->pipe_2d_host;
     if (is_2d) req.flags &= abi::kGemFlag2d | abi::kGemFlagShm | (host_2d ? 0u : abi::kGemFlagVram);
     const bool pipe_bo = (req.flags & (abi::kGemFlagBuffer | abi::kGemFlagTexture)) != 0u;
+    if (dev->hw_lost && (req.flags & abi::kGemFlagBuffer) && (req.flags & abi::kGemFlagShm))
+        return void(resp.status = abi::kErrReset);
     const bool shared = (req.flags & abi::kGemFlagBuffer) && (req.flags & abi::kGemFlagShm) && !(req.flags & abi::kGemFlagTexture) &&
                         gpusrv::SharedBufs::offered(dev);
     if (pipe_bo && !shared) req.flags &= ~abi::kGemFlagShm;
@@ -795,8 +797,10 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         } else if (out) {
             if (v.high) {
                 gpusrv::gpu_wait_idle(dev);
-                if (!dev->high_read(dev, v.vram + req.x, out, req.width)) resp.status = abi::kErrIo;
-            } else buf_read(dev, v, req.x, req.width, out);
+                if (dev->hw_lost) resp.status = abi::kErrReset;
+                else if (!dev->high_read(dev, v.vram + req.x, out, req.width))
+                    resp.status = dev->hw_lost ? abi::kErrReset : abi::kErrIo;
+            } else if (!buf_read(dev, v, req.x, req.width, out)) resp.status = abi::kErrReset;
             if (!resp.status) resp.size = req.width;
         }
     } else if (op == abi::DrmOp::kReadPixels) {
