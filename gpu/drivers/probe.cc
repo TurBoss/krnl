@@ -75,6 +75,7 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendAti,    abi::kPciDevAmdNavi23,   probe_amd_rdna_pci},
     {abi::kPciVendAti,    abi::kPciDevAmdRaphael,  probe_amd_rdna_pci},
     {abi::kPciVendAti,    abi::kPciDevAmdNavi33,   probe_amd_rdna_pci},
+    {abi::kPciVendAti,    abi::kPciDevAmdJuniperXt,  probe_amd_juniper_pci},
     {abi::kPciVendAti,    abi::kPciDevAmdR600,     probe_amd_r600_pci},
     {abi::kPciVendAti,    abi::kPciDevAmdRv610,    probe_amd_r600_pci},
     {abi::kPciVendAti,    abi::kPciDevAmdRv610Pro, probe_amd_r600_pci},
@@ -162,6 +163,7 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
     // Prefetchable BARs are VRAM apertures: map them write-combining (VirtIO keeps its config BAR uncached).
     q.aux[1] = (parse_hex_n(ln + 8, 4) == abi::kPciVendVirtio) ? 0u : (1u << abi::kPciNumBars) - 1u;
+    if (probe == probe_amd_juniper_pci) q.aux[1] = 1u; // BAR0 VRAM only. BAR2 holds device registers.
     const auto pid = static_cast<uint32_t>(usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 108)));
     // Fails when another process drives the function. Its owner keeps bus mastering when an earlier driver ends late.
     if (usr::pci_bind(ring, ln, "gpu-srv", pid) < 0) return nullptr;

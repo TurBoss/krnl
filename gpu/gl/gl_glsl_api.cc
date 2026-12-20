@@ -228,7 +228,9 @@ void glUseProgram(GLuint prog) {
     // Finish collected vertices while their program is still alive. A switch
     // between two pipe programs stays ordered in the same command stream.
     // Preserve the submit boundary when entering or leaving legacy 3D.
-    if (prog && st->cur_name && (ctx().caps & abi::kDrmCapBufferedFlip) && has_glsl(ctx()) && !old_3d(ctx())) glsl_imm_flush();
+    const bool batch = (ctx().caps & abi::kDrmCapBufferedFlip) ||
+                       (ctx().pipe_caps.features2 & abi::kPipeFeat2ProgramBatch);
+    if (prog && st->cur_name && batch && has_glsl(ctx()) && !old_3d(ctx())) glsl_imm_flush();
     else flush_cs();
     state_changed(kSgAll);
     const GLuint old_name = st->cur_name;

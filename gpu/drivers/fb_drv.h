@@ -107,6 +107,7 @@ struct FbDev {
     bool hw_tex_any = false; // textured draws take any size and mirrored repeat (kDrmCapTexAny)
     uint32_t scanout_align = 4096u; // VRAM offset alignment hw_set_scanout needs (power of two, at least 4096)
     uint32_t tex_pitch_align = 0u; // required VRAM texture level-0 row pitch alignment in bytes (0 = tight)
+    uint32_t target_row_align = 1; // allocation height in rows for linear colour targets, power of two
     bool hw_cursor = false;
     uint32_t hw_warp_info = 0;
     const char* hw_info = nullptr; // Driver bring-up status reported via /dev/fb0/ctl
@@ -135,6 +136,7 @@ struct FbDev {
     }
     size_t scanout_span = 0; // bytes between those frames, including padding for tiled renderers
     size_t vram_bytes = 0; // total mapped VRAM aperture (for multi-BO / double-buffering / 3D)
+    size_t vram_heap_start = 0; // first usable BO offset beyond any driver reservation
 
     // Optional hardware 2D acceleration & KMS hooks (nullptr = software fallback in gpu-srv).
     bool (*hw_fill_rect)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
@@ -150,7 +152,10 @@ struct FbDev {
     bool (*hw_fill_area)(FbDev* self, const Area& dst, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) = nullptr;
     bool (*hw_copy_area)(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes) = nullptr;
     bool (*hw_set_mode)(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) = nullptr;
-    // Optional raw EDID bytes (128 * N) captured by the driver at probe time (driver-owned).
+    // Optional hotplug poll between requests. Refresh connector metadata only;
+    // mode changes still go through the normal scanout allocation checks.
+    void (*hw_poll_display)(FbDev* self, uint64_t now_us) = nullptr;
+    // Optional driver-owned EDID bytes (128 * N), valid until the next poll.
     const uint8_t* edid_data = nullptr;
     size_t         edid_len  = 0;
     // Optional driver-specific mode list (appends to `out`; nullptr = gpu-srv synthesizes from EDID/VESA).
@@ -356,6 +361,7 @@ struct FbDev {
     // from linear_pitch/linear_level_bytes; amd-gcn (gcn_pipe.cc) and nv-tesla (compute.cc, pipe.cc) still use the
     // tight level_bytes, right only at 0.
     uint32_t pipe_tex_row_align = 0;
+    bool pipe_native_only = false; // reject unsupported operations instead of running them in software
     bool pipe_cpu_upload = false; // CPU writes to VRAM without queued users reach the next draw, no pipe_write needed
     bool pipe_buf_sys = false;    // driver reads kGemFlagBuffer on the CPU; keep buffers in cached system memory
     bool pipe_2d_host = false;    // the GPU renders only front and back buffer, other surfaces are current for the CPU only
@@ -412,6 +418,8 @@ struct FbDev {
     // (drivers/common/tnl.h) with State::ff and the state after the vertex stage. What the hardware lacks is drawn in its
     // closest mode and reported to mode_missing. Textures are always in the driver's layout (pipe_tex_size 0: it cannot
     // sample such a texture), vertex, index and constant buffers are not in VRAM.
+    // Fixed-function devices with hardware vertex processing consume the original draw.
+    bool (*draw_fixed)(FbDev*, const gpu::pipe::State&, const gpu::pipe::Draw&) = nullptr;
     bool (*draw_tris)(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch) = nullptr;
     // Optional direct vertex DMA streaming for filled triangles (bypasses intermediate Batch buffer).
     // Returns true if direct mode is active; sets `nothing` if draw is culled/empty, `failed` if HW cannot draw it.
@@ -445,6 +453,7 @@ FbDev* probe_boot_fb(abi::IoRing& ring);
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_amd_juniper_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_rdna_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

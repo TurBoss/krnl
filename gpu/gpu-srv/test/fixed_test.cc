@@ -1216,6 +1216,23 @@ int main(int argc, char** argv) {
     check(g_other.caps(0).level == static_cast<uint32_t>(abi::PipeLevel::kNone), "a level without the request");
     g_other.cmd(GpuCmdOp::kPipeBindShaders).u(0).u(0), check(g_other.submit() == abi::kErrNotImpl, "shaders on a fixed-function card");
     check(fc.level == static_cast<uint32_t>(abi::PipeLevel::kFixed) && fc.size == sizeof(fc) && fc.max_fs_units == 2, "level %u on request", fc.level);
+    // A linear render target may require complete tile rows. A plain
+    // allocation of the same dimensions keeps its original size.
+    g_card.target_row_align = 8;
+    for (unsigned target : {0u, uint32_t(abi::kTexUseTarget)}) {
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
+        r.flags = abi::kGemFlagVram;
+        r.width = 320;
+        r.height = 197;
+        r.x = target;
+        check(g_fix.call(r) >= 0, "create linear colour buffer");
+        const auto bo = g_fix.read_resp();
+        check(bo.handle && bo.height == 197 && bo.size == bo.pitch * (target ? 200u : 197u),
+              "render target row padding, use=%u size=%u", target, bo.size);
+        if (bo.handle) g_fix.close(bo.handle);
+    }
+    g_card.target_row_align = 1;
     std::vector<uint32_t> img[2];
     for (int u = 0; u < 2; ++u)
         for (int i = 0; i < 64 * 64; ++i) { // smooth, so that a small error of a coordinate is a small error of colour

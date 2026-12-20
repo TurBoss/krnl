@@ -61,7 +61,8 @@ void vram_mode_commit(fb::FbDev* dev) {
 // Also the driver's own allocations: no reaping here, hw_vram_free must not run inside the driver
 bool vram_take(fb::FbDev* dev, uint64_t bytes, uint64_t align, uint64_t& off) {
     if (!dev->pixels) return false;
-    const uint64_t base = (dev->fb_bytes + 4095u) & ~uint64_t{4095};
+    const uint64_t start = dev->vram_heap_start > dev->fb_bytes ? dev->vram_heap_start : dev->fb_bytes;
+    const uint64_t base = (start + 4095u) & ~uint64_t{4095};
     // The heap must never hand an unmapped optional slot to a general BO.
     const uint64_t total = dev->hw_scanout_frame ? base + dev->scanout_count * dev->scanout_span : vram_total(dev);
     if (!g_vram_heap_end) {
@@ -159,9 +160,9 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::Pi
         const uint64_t linear = gpu::pipe::linear_offset(t, t.levels, 0);
         if (bytes < linear) bytes = linear;
     }
-    if (!bytes && (fixed || (t.samples > 1 && dev->pipe_draw && !dev->pipe_ms_linear))) return false;
+    if (!bytes && ((fixed && !dev->draw_fixed) || (t.samples > 1 && dev->pipe_draw && !dev->pipe_ms_linear))) return false;
     if (!t.driver_layout) {
-        t.row_align = dev->pipe_draw && !fixed ? dev->pipe_tex_row_align : 0;
+        t.row_align = ((dev->pipe_draw && !fixed) || (fixed && dev->draw_fixed)) ? dev->pipe_tex_row_align : 0;
         bytes = gpu::pipe::linear_offset(t, t.levels, 0);
     }
     // Single-level single-sample 2D depth in the driver's depth/stencil layout
@@ -252,6 +253,13 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             pitch64 = (pitch64 + align - 1u) & ~(align - 1u);
         }
         bytes = pitch64 * h;
+        // Give render targets the complete last tile row without changing
+        // their logical dimensions or the layout of ordinary textures.
+        if (dev->target_row_align > 1 && hinted && !is_depth_bo && (req.x & abi::kTexUseTarget) &&
+            !(req.flags & abi::kGemFlagMipmap)) {
+            const uint64_t mask = dev->target_row_align - 1u;
+            bytes = pitch64 * ((h + mask) & ~mask);
+        }
         // Full chain to 1x1 (GL floor rule); levels start 32-byte aligned
         if ((req.flags & abi::kGemFlagMipmap) != 0u) {
             uint32_t mw = w, mh = h;
@@ -265,8 +273,10 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         }
         pitch = static_cast<uint32_t>(pitch64);
         if (is_depth_bo && !(req.flags & abi::kGemFlagMipmap)) {
-            const uint64_t zb = gpusrv::zs_layout_bytes(dev, is_z24s8 ? gpu::pipe::PipeFmt::kZ24UnormS8Uint
-                                                                       : gpu::pipe::PipeFmt::kZ16Unorm, w, h, pitch, cctx.pipe);
+            const auto depth_fmt = is_z24s8 ? gpu::pipe::PipeFmt::kZ24UnormS8Uint : gpu::pipe::PipeFmt::kZ16Unorm;
+            // GL allocates the window depth buffer before negotiating fixed-function capabilities.
+            const uint64_t zb = dev->draw_fixed && dev->pipe_zs_size ? dev->pipe_zs_size(dev, depth_fmt, w, h, pitch)
+                : gpusrv::zs_layout_bytes(dev, depth_fmt, w, h, pitch, cctx.pipe);
             if (zb > bytes) bytes = zb;
         }
         if (bytes > kMaxBoBytes) return;
@@ -974,7 +984,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         if (!found_cur && dev->width != 0u && dev->height != 0u) {
             abi::DrmModeInfo cur{};
             cur.width = dev->width; cur.height = dev->height; cur.refresh_hz = 60u;
-            cur.flags = abi::kDrmModeFlagCurrent | (modes.empty() ? abi::kDrmModeFlagPreferred : 0u);
+            cur.flags = abi::kDrmModeFlagCurrent | (modes.empty() && !dev->hw_poll_display ? abi::kDrmModeFlagPreferred : 0u);
             (void)modes.push(cur);
         }
         const uint32_t total_count = static_cast<uint32_t>(modes.size());

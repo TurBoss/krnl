@@ -1742,6 +1742,9 @@ bool glsl_init() {
     state_changed(kSgAll);
     if (!hw_fixed(g)) arb_init(caps);
     g.version = device_version();
+    // Experimental backends may accept GLSL 1.50 vertex and fragment programs
+    // before implementing all of GL 3.2. Keep the context version unchanged.
+    if ((caps.features2 & abi::kPipeFeat2Glsl150) && o.max_version < 150) o.max_version = 150;
     if (g.version >= 40u) o.max_version = g.version * 10u;
     return true;
 }
@@ -2074,7 +2077,7 @@ bool glsl_active() {
 }
 
 bool vertex_layer_ok() { return gs_ok() && (ctx().pipe_caps.features2 & abi::kPipeFeat2VertexLayer); }
-bool gs_ok() { return S() && S()->opt.max_version >= 150u; }
+bool gs_ok() { return S() && S()->opt.max_version >= 150u && (ctx().pipe_caps.features & abi::kPipeFeatGeometry); }
 bool gs5_ok() { return S() && S()->opt.gpu_shader5; }
 bool units_invalid() {
     if (glsl_active()) return units_clash(*S()->cur);

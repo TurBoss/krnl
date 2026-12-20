@@ -1825,6 +1825,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_r300_r300_2d.o \
 	$(USER_DIR)/fb_r300_r300_shader.o \
 	$(USER_DIR)/fb_r300_r300_3d.o \
+	$(USER_DIR)/fb_juniper.o \
 	$(USER_DIR)/fb_r600.o \
 	$(USER_DIR)/fb_r600_r600_display.o \
 	$(USER_DIR)/fb_r600_r600_2d.o \
@@ -1959,6 +1960,10 @@ $(USER_DIR)/fb_r300_%.o: gpu/drivers/amd-r300/%.cc $(R300_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 R600_HDRS := $(wildcard gpu/drivers/amd-r600/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_juniper.o: gpu/drivers/amd-juniper/driver.cc $(wildcard gpu/drivers/amd-juniper/*.h) gpu/drivers/common/amd_fw.h gpu/drivers/common/pm4.h gpu/drivers/common/gpu_util.h user/common/ring_client.h $(FB_DRV_H) $(ABI_HDRS) gpu/drivers/common/edid.h gpu/drivers/common/mode.h $(I2C_CORE_HDRS)
+	@mkdir -p $(USER_DIR)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
 $(USER_DIR)/fb_r600.o: gpu/drivers/amd-r600/driver.cc $(R600_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
