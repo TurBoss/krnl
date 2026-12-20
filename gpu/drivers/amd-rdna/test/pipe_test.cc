@@ -26,15 +26,19 @@ static void graphics_timeout() {
     for (auto& n : dp.groups) n = 1;
     ComputeShader cs;
     Layout layout;
-    d.wait_gfx = [](Device&) { return false; };
-    arena[0] = 42;
-    assert(!launch(d, cs, local, layout, dp));
-    assert(!submissions && arena[0] == 42);
-    // A halted ring may have no further waits to perform.
-    d.wait_gfx = nullptr;
-    d.base.hw_lost = true;
-    assert(!launch(d, cs, local, layout, dp));
-    assert(!submissions && arena[0] == 42);
+    for (unsigned shared = 0; shared < 2; ++shared) {
+        d.gart.active = shared;
+        d.wait_gfx = [](Device&) { return false; };
+        arena[0] = 42;
+        assert(!launch(d, cs, local, layout, dp));
+        assert(!submissions && arena[0] == 42);
+        // A halted ring may have no further waits to perform.
+        d.wait_gfx = nullptr;
+        d.base.hw_lost = true;
+        assert(!launch(d, cs, local, layout, dp));
+        assert(!submissions && arena[0] == 42);
+        d.base.hw_lost = false;
+    }
 }
 
 static void feedback() {
@@ -167,6 +171,17 @@ static void staging() {
     assert(!placed.add(3, high + 5, 4, true, true));
     assert(!placed.add(3, placed.address(d.base.high_end - 4), 8, true, true));
     assert(!placed.add(3, placed.address(d.base.vram_bytes), 4, true, true));
+
+    alignas(4096) uint8_t shared[4096]{};
+    d.gart.first = d.base.high_end;
+    d.gart.active = true;
+    assert(d.gart.maps.push({d.gart.first, sizeof(shared), shared}));
+    const auto ptr = placed.address(d.gart.first + 16);
+    assert(host_address(d, d.gart.first + 16) == reinterpret_cast<uintptr_t>(shared + 16));
+    assert(placed.add(3, ptr, 4080, true, true));
+    assert(placed.ranges[3].direct && placed.ranges[3].off == d.gart.first + 4112);
+    assert(!placed.add(4, ptr + 4080, 4, false, true));
+    assert(!placed.add(4, ptr, 4, false, true));
 
     S::Module m;
     assert(linear_blit::build(m, true));

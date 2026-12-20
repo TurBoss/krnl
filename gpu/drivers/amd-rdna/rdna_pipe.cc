@@ -107,7 +107,8 @@ struct Layout {
         return true;
     }
 
-    // High VRAM offsets are synthetic addresses and must always be direct.
+    // Keep GPU offsets in one address space for alias checks. High VRAM and
+    // shared pages have synthetic addresses here and must always be direct.
     uint64_t address(uint64_t mem) const {
         return device && device->base.pipe_draw ? reinterpret_cast<uintptr_t>(device->base.pixels) + mem : mem;
     }
@@ -210,7 +211,7 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
     for (uint32_t i = 0; i < cs.code.size(); ++i) abi::wr_le32(cpu + kCode + i * 4, cs.code[i]);
     for (uint32_t i = 0; i < kBuffers; ++i) {
         const auto& r = layout.ranges[i];
-        const uint64_t addr = (r.direct ? d.mc : table) + r.off;
+        const uint64_t addr = r.direct ? d.gpu_address(r.off) : table + r.off;
         auto* desc = cpu + 16u * i;
         if (r.fmt != abi::PipeFmt::kNone) {
             const auto& f = *format_info(r.fmt);
@@ -239,7 +240,7 @@ bool launch(Device& d, const ComputeShader& cs, const uint32_t local[3], const L
             ImageView v;
             uint32_t samp[4];
             const char* why = nullptr;
-            const uint64_t mc = d.mc + (host_address(d, b.tex.mem.vram) - d.vram);
+            const uint64_t mc = d.base.pipe_draw ? d.buffer_address(b.tex.mem.vram) : d.mc + b.tex.mem.vram - d.vram;
             if (!image_descriptor(d.isa, b.tex, mc, v, why) || !sampler_descriptor(d.isa, b, samp, why)) return false;
             uint8_t* dst = itab + 64u * smp.unit;
             for (uint32_t i = 0; i < 8; ++i) abi::wr_le32(dst + 4 * i, v.words[i]);
@@ -567,7 +568,7 @@ bool stream_draw(Device& d, const P::State& st, const P::Draw& draw, uint32_t* w
     const uint32_t step = ib.index_bytes;
     if (draw.indexed && ((step != 1 && step != 2 && step != 4) ||
         (uint64_t{draw.first} + draw.count) * step > ib.mem.size ||
-        !d.resident(host_address(d, ib.mem.vram), ib.mem.size))) return false;
+        (!d.gart.host(ib.mem.vram, ib.mem.size) && !d.resident(host_address(d, ib.mem.vram), ib.mem.size)))) return false;
     S::Module ir;
     uint32_t emits;
     // Reuse the executable across the support probe and subsequent draws.
@@ -1142,6 +1143,7 @@ const char* attach_compute(Device& d) {
         if (self->hw_cursor_move) self->hw_cursor_move(self, 0, 0, false);
         gfx_ring_stop(dev, dev.gfx);
         queue_stop(dev, dev.queue);
+        gart_stop(dev);
     };
     b.pipe_caps = [](FbDev* self, abi::PipeCaps& c) {
         if (!reinterpret_cast<Device*>(self)->queue.ready) return;

@@ -8,6 +8,7 @@
 #include "drivers/amd-rdna/rdna_format.h"
 #include "drivers/amd-rdna/rdna_vertex.h"
 #include "drivers/common/pm4.h"
+#include "drivers/common/host_bindings.h"
 #include "core/mem.h"
 #include "core/util/sw_pipe.h"
 #include "core/util/sw_fmt.h"
@@ -232,7 +233,7 @@ struct Frame {
 
 // GPU address of a hardware-mode VRAM offset
 uint64_t vram_mc(const Device& d, uint64_t off) {
-    return d.mc + (reinterpret_cast<uintptr_t>(d.base.pixels) - d.vram) + off;
+    return d.buffer_address(off);
 }
 
 bool in_vram(const Device& d, const P::Mem& m) {
@@ -1357,14 +1358,16 @@ bool draw(FbDev* self, P::State& st, const P::Draw& draw) {
         gpu::sw::GeomBatch batch;
         batch.nparams = nparams;
         batch.params = pso.params.data();
+        HostBindings host;
         if (st.so.nbuf) {
             if (d.z_dirty || d.s_dirty) return false;
             if (!patch_stream(d, st, draw, batch.params, nparams, &batch)) return false;
             const auto& stream = batch.stats.stream[0];
             d.prims_written[0] += stream.written;
             st.so.vertices[0] = (st.so.append ? st.so.vertices[0] : 0) + stream.vertices;
-        } else if (!gpu::sw::prepare_geometry(reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(d.base.pixels)),
-                                              d.base.vram_bytes, st, draw, batch)) {
+        } else if (!host.resolve_geometry(d.base, st) ||
+            !gpu::sw::prepare_geometry(host.copy ? nullptr : reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(d.base.pixels)),
+                                       host.copy ? UINT64_MAX : d.base.vram_bytes, host.copy ? *host.copy : st, draw, batch)) {
             self->pipe_reason = "geometry stage";
             return false;
         }

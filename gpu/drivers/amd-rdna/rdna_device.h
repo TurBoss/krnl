@@ -3,6 +3,7 @@
 #pragma once
 
 #include "drivers/amd-rdna/rdna_cg.h"
+#include "drivers/amd-rdna/rdna_gart.h"
 #include "drivers/amd-rdna/rdna_queue.h"
 #include "drivers/amd-rdna/rdna_gfx_ring.h"
 #include "drivers/amd-rdna/rdna_graphics_cg.h"
@@ -33,6 +34,7 @@ struct ShaderBase {
 
 struct Device {
     FbDev base;
+    Gart gart;
     Queue queue;
     GfxRing gfx;
     GraphicsShaders solid, flat, texture;
@@ -94,8 +96,19 @@ struct Device {
     bool high_range(uint64_t off, uint64_t size) const {
         return off >= base.high_start && off < base.high_end && size <= base.high_end - off;
     }
+    // Server offsets follow VRAM. The GPU sees client pages below the framebuffer.
+    uint64_t gpu_address(uint64_t absolute) const {
+        if (gart.active) {
+            const uint64_t relative = absolute - (reinterpret_cast<uintptr_t>(base.pixels) - vram) - gart.first;
+            if (relative < Gart::bytes) return Gart::client_va + relative;
+        }
+        return mc + absolute;
+    }
+    uint64_t buffer_address(uint64_t off) const {
+        return gpu_address(reinterpret_cast<uintptr_t>(base.pixels) - vram + off);
+    }
     bool gpu_range(uint64_t off, uint64_t size) const {
-        return (off < base.vram_bytes && size <= base.vram_bytes - off) || high_range(off, size);
+        return (off < base.vram_bytes && size <= base.vram_bytes - off) || high_range(off, size) || gart.host(off, size);
     }
 
     // Only the exported CPU aperture can contain client host pointers.
@@ -147,6 +160,16 @@ struct Device {
     // Private allocations survive a failed firmware boot or a lost queue.
     uint32_t alloc(uint32_t size, uint32_t align) {
         if (!size || size > bytes || !align || (align & (align - 1))) return 0;
+        // gpu-srv installs vram_take after probe. Once VRAM is exported,
+        // late shader heaps and rings must share its allocator with the GART
+        // and client BOs. Never fall back to the old high-water mark.
+        if (gart.supported && base.vram_take) {
+            const uint64_t origin = reinterpret_cast<uintptr_t>(base.pixels) - vram;
+            const uint64_t pad = (0 - origin) & (align - 1u);
+            uint64_t at = 0;
+            if (!base.vram_take(&base, size + pad, align, at)) return 0;
+            return static_cast<uint32_t>(origin + at + pad);
+        }
         const uint32_t off = (bytes - size) & ~(align - 1);
         if (!off || off < floor) return 0;
         bytes = off;
@@ -188,7 +211,9 @@ gpu::pipe::Shader* graphics_create(Device& d, const gpu::shader::Module& ir);
 void graphics_destroy(gpu::pipe::Shader* sh);
 // Hardware mode passes VRAM offsets relative to pixels; host addresses otherwise.
 inline uint64_t host_address(const Device& d, uint64_t mem) {
-    return d.base.pipe_draw ? reinterpret_cast<uintptr_t>(d.base.pixels) + mem : mem;
+    if (!d.base.pipe_draw) return mem;
+    if (auto* p = d.gart.host(mem, 1)) return reinterpret_cast<uintptr_t>(p);
+    return reinterpret_cast<uintptr_t>(d.base.pixels) + mem;
 }
 
 } // namespace fb::rdna
