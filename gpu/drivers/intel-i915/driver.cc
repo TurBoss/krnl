@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "i915_internal.h"
+#include "drivers/common/legacy_3d.h"
 
 namespace fb::i915 {
 
@@ -325,10 +326,7 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_draw_dual_tex_tris_f = i915_hw_draw_dual_tex_tris_f;
     d.base.hw_upload_tex           = i915_hw_upload_tex;
     d.base.hw_set_3d_state         = i915_hw_set_3d_state;
-    d.base.hw_set_alpha_func       = i915_hw_set_alpha_func;
-    d.base.hw_set_fog              = i915_hw_set_fog;
-    d.base.hw_set_stencil          = i915_hw_set_stencil;
-    d.base.hw_set_z_format         = i915_hw_set_z_format;
+    legacy_3d_bind_hooks<I915Dev>(d.base);
     d.base.hw_set_tex_meta         = i915_hw_set_tex_meta;
     d.base.hw_create_shader        = i915_hw_create_shader;
     d.base.hw_bind_shader          = i915_hw_bind_shader;

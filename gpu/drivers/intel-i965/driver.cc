@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "i965_internal.h"
+#include "drivers/common/legacy_3d.h"
 
 namespace fb::i965 {
 
@@ -19,7 +20,6 @@ uintptr_t i965_dma_va_base() {
 
 I965Dev g_i965{};
 
-const i2c::BitBangOps kI965GpioI2cOps = {i965_gpio_set_lines, i965_gpio_get_sda, i965_gpio_get_scl};
 
 uint32_t i965_gtt_count_valid_pages(const I965Dev* d, uint32_t max_pages) {
     if (!d || !d->gtt_enabled || d->gtt_va == 0 || d->gtt_max_entries == 0u) return 0u;
@@ -246,10 +246,7 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_draw_dual_tex_tris_f = i965_hw_draw_dual_tex_tris_f;
     d.base.hw_upload_tex           = i965_hw_upload_tex;
     d.base.hw_set_3d_state         = i965_hw_set_3d_state;
-    d.base.hw_set_alpha_func       = i965_hw_set_alpha_func;
-    d.base.hw_set_fog              = i965_hw_set_fog;
-    d.base.hw_set_stencil          = i965_hw_set_stencil;
-    d.base.hw_set_z_format         = i965_hw_set_z_format;
+    legacy_3d_bind_hooks<I965Dev>(d.base);
     d.base.hw_set_tex_meta         = i965_hw_set_tex_meta;
     d.base.hw_create_shader        = i965_hw_create_shader;
     d.base.hw_bind_shader          = i965_hw_bind_shader;

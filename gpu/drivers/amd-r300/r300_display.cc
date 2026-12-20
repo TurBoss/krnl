@@ -3,29 +3,27 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "r300_internal.h"
+#include "drivers/amd-common/ddc_gpio.h"
 
 namespace fb::r300 {
 
 
 bool r300_ddc_get_sda(void* ctx) {
     auto* d = static_cast<R300Dev*>(ctx);
-    if (d->is_r500) {
-        return (r32(d, kRegDcGpioDdc1Y) & (1u << 8)) != 0u;
-    }
     return (r32(d, kRegGpioVgaDdc) & (1u << 8)) != 0u;
 }
 
 bool r300_ddc_get_scl(void* ctx) {
     auto* d = static_cast<R300Dev*>(ctx);
-    if (d->is_r500) {
-        return (r32(d, kRegDcGpioDdc1Y) & (1u << 0)) != 0u;
-    }
     return (r32(d, kRegGpioVgaDdc) & (1u << 9)) != 0u;
 }
 
 bool r300_probe_edid(R300Dev* d) {
+    if (d->is_r500) {
+        return amd_common::probe_edid_ddc_gpio(d->mmio, kRegDcGpioDdc1Mask, &d->edid, "avivo DDC1");
+    }
     i2c::BitBang ddc;
-    edid_ddc_init(ddc, &kR300DdcOps, d, d->is_r500 ? "avivo DDC1" : "r300 DDC");
+    edid_ddc_init(ddc, &kR300DdcOps, d, "r300 DDC");
     return edid_read(ddc.ad, &d->edid);
 }
 

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "r600_internal.h"
+#include "drivers/common/legacy_3d.h"
 
 namespace fb::r600 {
 
@@ -239,10 +240,7 @@ FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_draw_dual_tex_tris_f = r600_hw_draw_dual_tex_tris_f;
     d.base.hw_upload_tex           = r600_hw_upload_tex;
     d.base.hw_set_3d_state         = r600_hw_set_3d_state;
-    d.base.hw_set_alpha_func       = r600_hw_set_alpha_func;
-    d.base.hw_set_fog              = r600_hw_set_fog;
-    d.base.hw_set_stencil          = r600_hw_set_stencil;
-    d.base.hw_set_z_format         = r600_hw_set_z_format;
+    legacy_3d_bind_hooks<R600Dev>(d.base);
     d.base.hw_set_tex_meta         = r600_hw_set_tex_meta;
     d.base.hw_create_shader        = r600_hw_create_shader;
     d.base.hw_bind_shader          = r600_hw_bind_shader;

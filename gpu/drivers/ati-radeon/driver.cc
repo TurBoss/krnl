@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "radeon_internal.h"
+#include "drivers/common/legacy_3d.h"
 
 namespace fb::radeon {
 
@@ -329,10 +330,7 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     r.base.hw_draw_dual_tex_tris = radeon_hw_draw_dual_tex_tris;
     r.base.hw_draw_dual_tex_tris_f = radeon_hw_draw_dual_tex_tris_f;
     r.base.hw_set_3d_state       = radeon_hw_set_3d_state;
-    r.base.hw_set_alpha_func     = radeon_hw_set_alpha_func;
-    r.base.hw_set_fog            = radeon_hw_set_fog;
-    r.base.hw_set_stencil        = radeon_hw_set_stencil;
-    r.base.hw_set_z_format       = radeon_hw_set_z_format;
+    legacy_3d_bind_hooks<RadeonDev>(r.base);
     r.base.hw_set_tex_meta       = radeon_hw_set_tex_meta;
     r.base.hw_cursor_set         = radeon_hw_cursor_set;
     r.base.hw_cursor_move        = radeon_hw_cursor_move;

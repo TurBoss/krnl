@@ -116,12 +116,31 @@ bool block_ok(const uint8_t* p) {
 }
 
 void parse_cea(EdidInfo& e, const uint8_t* p) {
+    struct CtaVic { uint8_t vic; uint16_t w, h; };
+    static constexpr CtaVic kCtaVics[] = {
+        {1, 640, 480}, {4, 1280, 720}, {16, 1920, 1080},
+    };
     const uint32_t d = p[2];
     if (d >= 4 && d <= 127) {
         for (uint32_t i = 4; i < d;) {
             const uint32_t tag = p[i] >> 5, len = p[i] & 0x1fu;
             if (i + 1 + len > d) break;
-            if (tag == 3 && len >= 3 && p[i + 1] == 0x03 && p[i + 2] == 0x0c && p[i + 3] == 0x00) e.hdmi = true;
+            if (tag == 3 && len >= 3 && p[i + 1] == 0x03 && p[i + 2] == 0x0c && p[i + 3] == 0x00) {
+                e.hdmi = true;
+            } else if (tag == 2 && p[1] >= 3) {
+                for (uint32_t j = 0; j < len; ++j) {
+                    const uint8_t svd = p[i + 1 + j];
+                    const uint8_t vic = svd & 0x7fu;
+                    if (!vic || vic > 64u) continue;
+                    for (const auto& v : kCtaVics) {
+                        ModeTiming m;
+                        if (vic == v.vic && mode_dmt(v.w, v.h, 60, false, m)) {
+                            m.preferred = (svd & 0x80u) != 0;
+                            add_mode(e, m);
+                        }
+                    }
+                }
+            }
             i += 1 + len;
         }
     }

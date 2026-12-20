@@ -7,35 +7,6 @@
 namespace fb::i915 {
 
 
-void i915_hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref8) {
-    auto* d = reinterpret_cast<I915Dev*>(self);
-    d->alpha_func = func & 7u;
-    d->alpha_ref = ref8;
-}
-
-void i915_hw_set_fog(FbDev* self, bool enabled, uint32_t rgb) {
-    auto* d = reinterpret_cast<I915Dev*>(self);
-    d->fog_enabled = enabled;
-    d->fog_rgb = rgb & 0x00FFFFFFu;
-}
-
-void i915_hw_set_stencil(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t writemask,
-                         uint32_t sfail, uint32_t zfail, uint32_t zpass) {
-    auto* d = reinterpret_cast<I915Dev*>(self);
-    d->stencil_func = func & 7u;
-    d->stencil_ref = ref;
-    d->stencil_mask = mask;
-    d->stencil_writemask = writemask;
-    d->stencil_sfail = sfail;
-    d->stencil_zfail = zfail;
-    d->stencil_zpass = zpass;
-}
-
-void i915_hw_set_z_format(FbDev* self, bool z24s8) {
-    auto* d = reinterpret_cast<I915Dev*>(self);
-    d->z_is_24s8 = z24s8;
-}
-
 void i915_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
                           uint8_t mip_levels, const uint32_t* mip_off) {
     auto* d = reinterpret_cast<I915Dev*>(self);

@@ -437,39 +437,6 @@ bool r600_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     return true;
 }
 
-void r600_hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref8) {
-    auto* d = reinterpret_cast<R600Dev*>(self);
-    d->alpha_func = func;
-    d->alpha_ref = ref8;
-    d->state_dirty = true;
-}
-
-void r600_hw_set_fog(FbDev* self, bool enabled, uint32_t rgb) {
-    auto* d = reinterpret_cast<R600Dev*>(self);
-    d->fog_enabled = enabled;
-    d->fog_rgb = rgb;
-    d->state_dirty = true;
-}
-
-void r600_hw_set_stencil(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t writemask,
-                         uint32_t sfail, uint32_t zfail, uint32_t zpass) {
-    auto* d = reinterpret_cast<R600Dev*>(self);
-    d->stencil_func = func;
-    d->stencil_ref = ref;
-    d->stencil_mask = mask;
-    d->stencil_writemask = writemask;
-    d->stencil_sfail = sfail;
-    d->stencil_zfail = zfail;
-    d->stencil_zpass = zpass;
-    d->state_dirty = true;
-}
-
-void r600_hw_set_z_format(FbDev* self, bool z24s8) {
-    auto* d = reinterpret_cast<R600Dev*>(self);
-    d->z24s8 = z24s8;
-    d->state_dirty = true;
-}
-
 void r600_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
                           uint8_t mip_levels, const uint32_t* mip_off) {
     auto* d = reinterpret_cast<R600Dev*>(self);

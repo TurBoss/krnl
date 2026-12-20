@@ -604,45 +604,6 @@ bool gcn_emit_dma_copy(GcnDev* d, uint64_t dst_mc, uint64_t src_mc, uint32_t byt
     return true;
 }
 
-void gcn_hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref8) {
-    auto* d = reinterpret_cast<GcnDev*>(self);
-    if (d->alpha_func == func && d->alpha_ref == ref8) return;
-    d->alpha_func = func;
-    d->alpha_ref = ref8;
-    d->state_dirty = true;
-}
-
-void gcn_hw_set_fog(FbDev* self, bool enabled, uint32_t rgb) {
-    auto* d = reinterpret_cast<GcnDev*>(self);
-    if (d->fog_enabled == enabled && d->fog_rgb == rgb) return;
-    d->fog_enabled = enabled;
-    d->fog_rgb = rgb;
-    d->state_dirty = true;
-}
-
-void gcn_hw_set_stencil(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t writemask,
-                        uint32_t sfail, uint32_t zfail, uint32_t zpass) {
-    auto* d = reinterpret_cast<GcnDev*>(self);
-    if (d->stencil_func == func && d->stencil_ref == ref && d->stencil_mask == mask &&
-        d->stencil_writemask == writemask && d->stencil_sfail == sfail &&
-        d->stencil_zfail == zfail && d->stencil_zpass == zpass) return;
-    d->stencil_func = func;
-    d->stencil_ref = ref;
-    d->stencil_mask = mask;
-    d->stencil_writemask = writemask;
-    d->stencil_sfail = sfail;
-    d->stencil_zfail = zfail;
-    d->stencil_zpass = zpass;
-    d->state_dirty = true;
-}
-
-void gcn_hw_set_z_format(FbDev* self, bool z24s8) {
-    auto* d = reinterpret_cast<GcnDev*>(self);
-    if (d->z24s8 == z24s8) return;
-    d->z24s8 = z24s8;
-    d->state_dirty = true;
-}
-
 void gcn_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
                          uint8_t mip_levels, const uint32_t* mip_off) {
     auto* d = reinterpret_cast<GcnDev*>(self);

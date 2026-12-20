@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gcn_drv_internal.h"
+#include "drivers/common/legacy_3d.h"
 
 namespace fb::gcn {
 
@@ -1381,7 +1382,6 @@ void gcn_wait_idle(FbDev* self) {
     gcn_ring_disable(d, 'i');
 }
 
-const i2c::BitBangOps kGcnDdcOps = {gcn_ddc_set_lines, gcn_ddc_get_sda, gcn_ddc_get_scl};
 
 } // namespace fb::gcn
 
@@ -1474,10 +1474,7 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_upload_tex16         = gcn_hw_upload_tex16;
     d.base.tex_pitch_align         = 256u;
     d.base.hw_set_3d_state         = gcn_hw_set_3d_state;
-    d.base.hw_set_alpha_func       = gcn_hw_set_alpha_func;
-    d.base.hw_set_fog              = gcn_hw_set_fog;
-    d.base.hw_set_stencil          = gcn_hw_set_stencil;
-    d.base.hw_set_z_format         = gcn_hw_set_z_format;
+    legacy_3d_bind_hooks<GcnDev>(d.base);
     d.base.hw_set_tex_meta         = gcn_hw_set_tex_meta;
     d.base.hw_create_shader        = gcn_hw_create_shader;
     d.base.hw_bind_shader          = gcn_hw_bind_shader;

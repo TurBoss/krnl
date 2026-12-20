@@ -60,27 +60,6 @@ inline Edid parse_edid(const uint8_t* buf, unsigned bytes) {
         const auto& m = info.modes[i];
         if (modes::mode_refresh(m) == 60) add(m.hdisplay, m.vdisplay, m.preferred);
     }
-
-    // The shared parser handles CTA detailed timings but skips video blocks.
-    if (length < 256) return out;
-    const auto* cta = buf + 128;
-    const unsigned end = cta[2];
-    if (cta[0] != 2 || cta[1] < 3 || end < 4 || end > 127) return out;
-    for (unsigned i = 4; i < end;) {
-        const auto header = cta[i++];
-        const unsigned next = i + (header & 31);
-        if (next > end) break;
-        if ((header >> 5) == 2) {
-            for (; i < next; ++i) {
-                // Only VICs 1..64 can carry the native flag in bit 7.
-                const unsigned vic = cta[i] & 127;
-                if (!vic || vic > 64) continue;
-                for (const auto& p : Edid::profiles)
-                    if (vic == p.vic) add(p.width, p.height, cta[i] & 128);
-            }
-        }
-        i = next;
-    }
     return out;
 }
 

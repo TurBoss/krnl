@@ -3,35 +3,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "i965_internal.h"
+#include "drivers/intel-common/display_i915.h"
 
 namespace fb::i965 {
 
-
-void i965_gpio_set_lines(void* ctx, bool sda_hi, bool scl_hi) {
-    const auto* c = reinterpret_cast<const I965GpioI2cCtx*>(ctx);
-    // Open-drain bit-bang: release high = input (DIR_OUT=0), drive low = output 0 (DIR_OUT=1, VAL_OUT=0).
-    uint32_t v = kGpioClkDirMask | kGpioClkValMask | kGpioDataDirMask | kGpioDataValMask;
-    if (!scl_hi) v |= kGpioClkDirOut;
-    if (!sda_hi) v |= kGpioDataDirOut;
-    w32(c->dev, c->reg, v);
-    (void)r32(c->dev, c->reg);
-}
-
-bool i965_gpio_get_sda(void* ctx) {
-    const auto* c = reinterpret_cast<const I965GpioI2cCtx*>(ctx);
-    return (r32(c->dev, c->reg) & kGpioDataValIn) != 0u;
-}
-
-bool i965_gpio_get_scl(void* ctx) {
-    const auto* c = reinterpret_cast<const I965GpioI2cCtx*>(ctx);
-    return (r32(c->dev, c->reg) & kGpioClkValIn) != 0u;
-}
-
 bool i965_probe_edid_gpio(const I965Dev* d, uintptr_t gpio_reg, EdidModeInfo* out) {
-    I965GpioI2cCtx ctx{d, gpio_reg};
-    i2c::BitBang ddc;
-    edid_ddc_init(ddc, &kI965GpioI2cOps, &ctx, "i965 GPIO DDC");
-    return edid_read(ddc.ad, out);
+    return intel_disp::probe_edid_gpio(d->mmio, gpio_reg, out);
 }
 
 // --- Dynamic GTT PTE Inspection & Mapping Helpers ---
@@ -72,10 +49,7 @@ bool i965_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp
     if (fb_bytes > d->base.vram_bytes) return false;
 
     // Keep LVDS panel power sequencing enabled across modeset so laptop panels are not blanked.
-    if (lvds_on) {
-        const uint32_t pp = r32(d, kRegPpControl);
-        w32(d, kRegPpControl, (pp & 0x0000FFFFu) | kPpControlUnlock | kPpControlPowerOn);
-    }
+    if (lvds_on) intel_disp::ensure_lvds_panel_power(d->mmio, false);
 
     w32(d, kRegVgaCntrl, kVgaDispDisable);
     w32(d, kRegDspACntr, 0u);
@@ -99,9 +73,7 @@ bool i965_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp
     w32(d, kRegVSyncA,   ((m->v_sync_end - 1u) << 16) | (m->v_sync_start - 1u));
     w32(d, kRegPipeASrc, ((m->w - 1u) << 16) | (m->h - 1u));
 
-    for (uint32_t i = 0; i < 256u; ++i) {
-        w32(d, kRegPaletteA + i * 4u, (i << 16) | (i << 8) | i);
-    }
+    intel_disp::program_linear_palette(d->mmio, intel_disp::Pipe::kA);
 
     w32(d, kRegPipeAConf, kPipeConfEnable);
     mmio_flush(d);
@@ -115,11 +87,7 @@ bool i965_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp
     if (lvds_on) {
         // Route Pipe A to LVDS while preserving BIOS panel channel/dither settings.
         w32(d, kRegLvds, (orig_lvds & ~kLvdsPipeSelMask) | kLvdsPortEn);
-        const uint32_t pp = r32(d, kRegPpControl);
-        w32(d, kRegPpControl, (pp & 0x0000FFFFu) | kPpControlUnlock | kPpControlPowerOn);
-        for (uint32_t i = 0; i < 40000u; ++i) {
-            if ((r32(d, kRegPpStatus) & kPpStatusOn) != 0u) break;
-        }
+        intel_disp::ensure_lvds_panel_power(d->mmio, true);
     }
     if (sdvob_on) {
         uint32_t sdvob = (orig_sdvob & ~(kSdvoPipeSelMask | kSdvoHsyncHigh | kSdvoVsyncHigh)) | kSdvoEnable;
@@ -153,12 +121,7 @@ bool i965_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp
 bool i965_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     auto* d = reinterpret_cast<I965Dev*>(self);
     if (vram_off >= d->base.vram_bytes) return false;
-    if (vsync) {
-        w32(d, kRegPipeAStat, kPipeStatVblank);
-        for (uint32_t i = 0; i < 200000u; ++i) {
-            if ((r32(d, kRegPipeAStat) & kPipeStatVblank) != 0u) break;
-        }
-    }
+    if (vsync) intel_disp::wait_vblank(d->mmio, intel_disp::Pipe::kA);
     w32(d, kRegDspALinOff, 0u);
     w32(d, kRegDspASurf, vram_off & ~0xFFFu);
     mmio_flush(d);
@@ -199,15 +162,9 @@ bool i965_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
         mmio_flush(d);
         return true;
     }
-    const int32_t px = x - static_cast<int32_t>(d->cur_hot_x);
-    const int32_t py = y - static_cast<int32_t>(d->cur_hot_y);
-    const uint32_t x_enc = (px < 0) ? ((1u << 15) | (static_cast<uint32_t>(-px) & 0x7FFFu))
-                                    : (static_cast<uint32_t>(px) & 0x7FFFu);
-    const uint32_t y_enc = (py < 0) ? ((1u << 15) | (static_cast<uint32_t>(-py) & 0x7FFFu))
-                                    : (static_cast<uint32_t>(py) & 0x7FFFu);
-    w32(d, kRegCurAPos, (y_enc << 16) | x_enc);
-    w32(d, kRegCurACntr, kCurModeArgb64x64);
-    w32(d, kRegCurABase, (d->gen == I965Gen::kGen45) ? d->cursor_gtt_off : (d->dma_pa + kCursorDmaOff));
+    const uint32_t pos = intel_disp::encode_cursor_pos(x, y, d->cur_hot_x, d->cur_hot_y);
+    const uint32_t base = (d->gen == I965Gen::kGen45) ? d->cursor_gtt_off : (d->dma_pa + kCursorDmaOff);
+    intel_disp::set_cursor_hw(d->mmio, intel_disp::Pipe::kA, true, base, pos);
     mmio_flush(d);
     return true;
 }

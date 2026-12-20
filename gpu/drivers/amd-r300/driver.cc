@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "r300_internal.h"
+#include "drivers/common/legacy_3d.h"
 
 namespace fb::r300 {
 
@@ -412,10 +413,7 @@ FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_draw_dual_tex_tris_f = r300_hw_draw_dual_tex_tris_f;
     d.base.hw_upload_tex           = r300_hw_upload_tex;
     d.base.hw_set_3d_state         = r300_hw_set_3d_state;
-    d.base.hw_set_alpha_func       = r300_hw_set_alpha_func;
-    d.base.hw_set_fog              = r300_hw_set_fog;
-    d.base.hw_set_stencil          = r300_hw_set_stencil;
-    d.base.hw_set_z_format         = r300_hw_set_z_format;
+    legacy_3d_bind_hooks<R300Dev>(d.base);
     d.base.hw_set_tex_meta         = r300_hw_set_tex_meta;
     d.base.hw_create_shader        = r300_hw_create_shader;
     d.base.hw_bind_shader          = r300_hw_bind_shader;

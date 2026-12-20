@@ -14,35 +14,6 @@ void radeon_hw_set_3d_state(FbDev* self, uint32_t state_flags,
     r->sc_x = sx; r->sc_y = sy; r->sc_w = sw; r->sc_h = sh;
 }
 
-void radeon_hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref8) {
-    auto* r = reinterpret_cast<RadeonDev*>(self);
-    r->alpha_func = func & 7u;
-    r->alpha_ref  = ref8;
-}
-
-void radeon_hw_set_fog(FbDev* self, bool enabled, uint32_t rgb) {
-    auto* r = reinterpret_cast<RadeonDev*>(self);
-    r->fog_enabled = enabled;
-    r->fog_rgb     = rgb & 0x00FFFFFFu;
-}
-
-void radeon_hw_set_stencil(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t writemask,
-                           uint32_t sfail, uint32_t zfail, uint32_t zpass) {
-    auto* r = reinterpret_cast<RadeonDev*>(self);
-    r->stencil_func      = func & 7u;
-    r->stencil_ref       = ref;
-    r->stencil_mask      = mask;
-    r->stencil_writemask = writemask;
-    r->stencil_sfail     = (sfail <= 5u) ? sfail : 0u;
-    r->stencil_zfail     = (zfail <= 5u) ? zfail : 0u;
-    r->stencil_zpass     = (zpass <= 5u) ? zpass : 0u;
-}
-
-void radeon_hw_set_z_format(FbDev* self, bool z24s8) {
-    auto* r = reinterpret_cast<RadeonDev*>(self);
-    r->z_is_24s8 = z24s8;
-}
-
 void radeon_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
                             uint8_t mip_levels, const uint32_t* mip_off) {
     auto* r = reinterpret_cast<RadeonDev*>(self);

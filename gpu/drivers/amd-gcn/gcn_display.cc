@@ -3,28 +3,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gcn_drv_internal.h"
+#include "drivers/amd-common/ddc_gpio.h"
 
 namespace fb::gcn {
-
-
-void gcn_ddc_set_lines(void* ctx, bool sda_hi, bool scl_hi) {
-    const auto* c = static_cast<const GcnDdcCtx*>(ctx);
-    uint32_t en = 0u;
-    if (!scl_hi) en |= kDdcClkBit;
-    if (!sda_hi) en |= kDdcDataBit;
-    w32(c->dev, c->base_reg + kDdcRegOffEn, en);
-    (void)r32(c->dev, c->base_reg + kDdcRegOffEn);
-}
-
-bool gcn_ddc_get_sda(void* ctx) {
-    const auto* c = static_cast<const GcnDdcCtx*>(ctx);
-    return (r32(c->dev, c->base_reg + kDdcRegOffY) & kDdcDataBit) != 0u;
-}
-
-bool gcn_ddc_get_scl(void* ctx) {
-    const auto* c = static_cast<const GcnDdcCtx*>(ctx);
-    return (r32(c->dev, c->base_reg + kDdcRegOffY) & kDdcClkBit) != 0u;
-}
 
 bool gcn_probe_edid(const GcnDev* d, EdidModeInfo* out) {
     if (!out) return false;
@@ -37,14 +18,7 @@ bool gcn_probe_edid(const GcnDev* d, EdidModeInfo* out) {
         const uint32_t saved_en   = r32(d, base + kDdcRegOffEn);
         if (saved_mask == 0xFFFFFFFFu) continue;
 
-        w32(d, base + kDdcRegOffA, 0u);
-        w32(d, base + kDdcRegOffEn, 0u);
-        w32(d, base, kDdcClkBit | kDdcDataBit);
-
-        GcnDdcCtx ctx{d, base};
-        i2c::BitBang ddc;
-        edid_ddc_init(ddc, &kGcnDdcOps, &ctx, "dce DDC");
-        const bool ok = edid_read(ddc.ad, out);
+        const bool ok = amd_common::probe_edid_ddc_gpio(d->mmio, base, out, "dce DDC");
 
         // Restore DDC GPIO state so hardware DDC/AUX is untouched
         w32(d, base + kDdcRegOffEn, saved_en);
