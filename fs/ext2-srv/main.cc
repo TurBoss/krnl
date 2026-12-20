@@ -139,7 +139,11 @@ struct Ext2Fs {
     uint16_t desc_size;
     uint32_t num_groups;
     uint32_t feature_incompat;
+    uint32_t feature_ro_compat;
+    uint32_t csum_seed;
+    uint16_t want_extra_isize;
     bool     is_ext4;
+    bool     has_metadata_csum;
     const char* read_only; // why nothing may be written, or nullptr
     bool     orphans_released;
 
@@ -316,10 +320,71 @@ struct Ext2Fs {
         return true;
     }
 
+    static uint32_t crc32c_raw(uint32_t crc, const void* data, size_t len) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < len; ++i) {
+            crc ^= p[i];
+            for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0x82F63B78u & (0u - (crc & 1u)));
+        }
+        return crc;
+    }
+
+    uint32_t inode_csum_seed(uint32_t ino, const uint8_t raw[128]) const {
+        const uint32_t ino_le = abi::cpu_to_le32(ino);
+        uint32_t c = crc32c_raw(csum_seed, &ino_le, 4);
+        return crc32c_raw(c, raw + ext2::kInoGeneration, 4);
+    }
+
+    void stamp_gd_csum(uint32_t g) {
+        if (!has_metadata_csum || g >= num_groups) return;
+        uint8_t* gd = gd_raw + static_cast<size_t>(g) * desc_size;
+        const uint32_t g_le = abi::cpu_to_le32(g);
+        uint32_t c = crc32c_raw(csum_seed, &g_le, 4);
+        c = crc32c_raw(c, gd, ext2::kGdChecksum);
+        const uint16_t z = 0;
+        c = crc32c_raw(c, &z, 2);
+        if (desc_size > ext2::kGdChecksum + 2u) {
+            c = crc32c_raw(c, gd + ext2::kGdChecksum + 2u, desc_size - ext2::kGdChecksum - 2u);
+        }
+        wr_le16(gd + ext2::kGdChecksum, static_cast<uint16_t>(c & 0xFFFFu));
+    }
+
+    void update_bitmap_csum(uint32_t g, bool is_inode, const uint8_t* bm) {
+        if (!has_metadata_csum || g >= num_groups) return;
+        const uint32_t sz = (is_inode ? inodes_per_group : blocks_per_group) / 8u;
+        const uint32_t c = crc32c_raw(csum_seed, bm, sz);
+        uint8_t* gd = gd_raw + static_cast<size_t>(g) * desc_size;
+        wr_le16(gd + (is_inode ? ext2::kGdInodeBitmapCsumLo : ext2::kGdBlockBitmapCsumLo), static_cast<uint16_t>(c & 0xFFFFu));
+        if (desc_size >= ext2::kDescSize64) {
+            wr_le16(gd + (is_inode ? ext2::kGdInodeBitmapCsumHi : ext2::kGdBlockBitmapCsumHi), static_cast<uint16_t>((c >> 16) & 0xFFFFu));
+        }
+    }
+
+    void stamp_dir_block(uint32_t dir_ino, const uint8_t dir_raw[128], uint8_t* dbuf) const {
+        if (!has_metadata_csum || block_size < 12u) return;
+        const uint32_t toff = block_size - 12u;
+        wr_le32(dbuf + toff + 0u, 0u);
+        wr_le16(dbuf + toff + 4u, 12u);
+        dbuf[toff + 6u] = 0u;
+        dbuf[toff + 7u] = ext2::kFtDirCsum;
+        const uint32_t c = crc32c_raw(inode_csum_seed(dir_ino, dir_raw), dbuf, toff);
+        wr_le32(dbuf + toff + 8u, c);
+    }
+
+    void stamp_extent_block(uint32_t ino, const uint8_t ino_raw[128], uint8_t* ebuf) const {
+        if (!has_metadata_csum || block_size < 4u) return;
+        const uint32_t c = crc32c_raw(inode_csum_seed(ino, ino_raw), ebuf, block_size - 4u);
+        wr_le32(ebuf + block_size - 4u, c);
+    }
+
     bool flush_super_and_gd() {
         if (read_only) return false;
         wr_le32(sb_raw + ext2::kSbFreeBlocksCount, free_blocks_count);
         wr_le32(sb_raw + ext2::kSbFreeInodesCount, free_inodes_count);
+        if (has_metadata_csum) {
+            wr_le32(sb_raw + ext2::kSbChecksum, crc32c_raw(~0u, sb_raw, ext2::kSbChecksum));
+            for (uint32_t g = 0; g < num_groups; ++g) stamp_gd_csum(g);
+        }
         if (block_size == 1024u) {
             if (!write_block(1u, sb_raw)) return false;
         } else {
@@ -373,6 +438,27 @@ struct Ext2Fs {
         uint8_t* p = cache_get(blk, &slot);
         if (!p) return false;
         for (size_t i = 0; i < 128; ++i) p[off + i] = in[i];
+        if (has_metadata_csum) {
+            uint8_t* full = p + off;
+            const uint16_t extra = (inode_size > ext2::kGoodOldInodeSize) ? rd_le16(full + ext2::kInoExtraIsize) : 0u;
+            const bool has_hi = (inode_size > ext2::kGoodOldInodeSize && (ext2::kGoodOldInodeSize + extra) >= (ext2::kInoChecksumHi + 2u));
+            const uint16_t z = 0;
+            uint32_t c = inode_csum_seed(ino, full);
+            c = crc32c_raw(c, full, ext2::kInoChecksumLo);
+            c = crc32c_raw(c, &z, 2);
+            c = crc32c_raw(c, full + ext2::kInoChecksumLo + 2u, ext2::kGoodOldInodeSize - ext2::kInoChecksumLo - 2u);
+            if (inode_size > ext2::kGoodOldInodeSize) {
+                if (has_hi) {
+                    c = crc32c_raw(c, full + ext2::kGoodOldInodeSize, ext2::kInoChecksumHi - ext2::kGoodOldInodeSize);
+                    c = crc32c_raw(c, &z, 2);
+                    c = crc32c_raw(c, full + ext2::kInoChecksumHi + 2u, inode_size - ext2::kInoChecksumHi - 2u);
+                } else {
+                    c = crc32c_raw(c, full + ext2::kGoodOldInodeSize, inode_size - ext2::kGoodOldInodeSize);
+                }
+            }
+            wr_le16(full + ext2::kInoChecksumLo, static_cast<uint16_t>(c & 0xFFFFu));
+            if (has_hi) wr_le16(full + ext2::kInoChecksumHi, static_cast<uint16_t>((c >> 16) & 0xFFFFu));
+        }
         blk_cache.mark_dirty(slot);
         if (inode_cache.ready()) {
             if (InodeRaw* ic = inode_cache.insert_or_acquire(ino)) {
@@ -396,9 +482,12 @@ struct Ext2Fs {
                 if ((bm[i / 8] & (1u << (i & 7u))) == 0) {
                     bm[i / 8] |= static_cast<uint8_t>(1u << (i & 7u));
                     if (!write_block(bmb, bm)) return 0;
+                    update_bitmap_csum(g, false, bm);
                     if (free_blocks_count > 0) --free_blocks_count;
                     const uint16_t gf = gd_free_blocks(g);
                     if (gf > 0) set_gd_free_blocks(g, static_cast<uint16_t>(gf - 1u));
+                    uint8_t* gd = gd_raw + static_cast<size_t>(g) * desc_size;
+                    wr_le16(gd + ext2::kGdFlags, static_cast<uint16_t>(rd_le16(gd + ext2::kGdFlags) & ~ext2::kBgBlockUninit));
                     sb_gd_dirty = true;
                     const uint32_t blk = grp_start + i;
                     uint8_t* dst = cache_acquire_for_write(blk, false);
@@ -439,6 +528,7 @@ struct Ext2Fs {
         if ((bm[i / 8] & (1u << (i & 7u))) != 0) {
             bm[i / 8] &= static_cast<uint8_t>(~(1u << (i & 7u)));
             write_block(bmb, bm);
+            update_bitmap_csum(g, false, bm);
             ++free_blocks_count;
             set_gd_free_blocks(g, static_cast<uint16_t>(gd_free_blocks(g) + 1u));
             sb_gd_dirty = true;
@@ -463,6 +553,11 @@ struct Ext2Fs {
         uint8_t* p = cache_get(gd_inode_table((ino - 1u) / inodes_per_group) + byte_off / block_size, &slot);
         if (!p) return;
         for (uint32_t k = ext2::kGoodOldInodeSize; k < inode_size; ++k) p[byte_off % block_size + k] = 0;
+        if (has_metadata_csum || want_extra_isize != 0u) {
+            uint16_t extra = want_extra_isize ? want_extra_isize : 32u;
+            if (extra > inode_size - ext2::kGoodOldInodeSize) extra = static_cast<uint16_t>(inode_size - ext2::kGoodOldInodeSize);
+            wr_le16(p + (byte_off % block_size) + ext2::kInoExtraIsize, extra);
+        }
         blk_cache.mark_dirty(slot);
     }
 
@@ -477,10 +572,22 @@ struct Ext2Fs {
                 if ((bm[i / 8] & (1u << (i & 7u))) == 0) {
                     bm[i / 8] |= static_cast<uint8_t>(1u << (i & 7u));
                     if (!write_block(imb, bm)) return 0;
+                    update_bitmap_csum(g, true, bm);
                     if (free_inodes_count > 0) --free_inodes_count;
                     const uint16_t gf = gd_free_inodes(g);
                     if (gf > 0) set_gd_free_inodes(g, static_cast<uint16_t>(gf - 1u));
                     if (is_dir) set_gd_used_dirs(g, static_cast<uint16_t>(gd_used_dirs(g) + 1u));
+                    uint8_t* gd = gd_raw + static_cast<size_t>(g) * desc_size;
+                    wr_le16(gd + ext2::kGdFlags, static_cast<uint16_t>(rd_le16(gd + ext2::kGdFlags) & ~ext2::kBgInodeUninit));
+                    const uint32_t cur_unused = rd_le16(gd + ext2::kGdItableUnusedLo) |
+                        ((desc_size >= ext2::kDescSize64) ? (static_cast<uint32_t>(rd_le16(gd + ext2::kGdItableUnusedHi)) << 16) : 0u);
+                    const uint32_t max_unused = (i + 1u < inodes_per_group) ? (inodes_per_group - (i + 1u)) : 0u;
+                    if (cur_unused > max_unused) {
+                        wr_le16(gd + ext2::kGdItableUnusedLo, static_cast<uint16_t>(max_unused & 0xFFFFu));
+                        if (desc_size >= ext2::kDescSize64) {
+                            wr_le16(gd + ext2::kGdItableUnusedHi, static_cast<uint16_t>((max_unused >> 16) & 0xFFFFu));
+                        }
+                    }
                     sb_gd_dirty = true;
                     const uint32_t ino = g * inodes_per_group + i + 1u;
                     clear_inode_extra(ino);
@@ -502,6 +609,7 @@ struct Ext2Fs {
         if ((bm[i / 8] & (1u << (i & 7u))) != 0) {
             bm[i / 8] &= static_cast<uint8_t>(~(1u << (i & 7u)));
             write_block(imb, bm);
+            update_bitmap_csum(g, true, bm);
             ++free_inodes_count;
             set_gd_free_inodes(g, static_cast<uint16_t>(gd_free_inodes(g) + 1u));
             if (is_dir && gd_used_dirs(g) > 0) set_gd_used_dirs(g, static_cast<uint16_t>(gd_used_dirs(g) - 1u));
@@ -556,7 +664,7 @@ struct Ext2Fs {
         return child && ext4_get_block_node(child, lbn, guard + 1, phys);
     }
 
-    bool ext4_set_block(uint8_t ino_raw[128], uint32_t lbn, uint32_t phys) {
+    bool ext4_set_block(uint32_t ino, uint8_t ino_raw[128], uint32_t lbn, uint32_t phys) {
         uint8_t* hdr = ino_raw + ext2::kInoBlock;
         if (rd_le16(hdr + ext2::kExtHdrMagic) != ext2::kExtMagic) return false;
         uint16_t entries = rd_le16(hdr + ext2::kExtHdrEntries);
@@ -597,7 +705,7 @@ struct Ext2Fs {
             if (leaf_blk == 0) return false;
             static uint8_t lbuf[4096];
             for (uint32_t k = 0; k < block_size; ++k) lbuf[k] = 0;
-            const uint16_t leaf_max = static_cast<uint16_t>((block_size - 12u) / 12u);
+            const uint16_t leaf_max = static_cast<uint16_t>((block_size - 12u - (has_metadata_csum ? 4u : 0u)) / 12u);
             wr_le16(lbuf + ext2::kExtHdrMagic, ext2::kExtMagic);
             wr_le16(lbuf + ext2::kExtHdrEntries, entries);
             wr_le16(lbuf + ext2::kExtHdrMax, leaf_max);
@@ -605,6 +713,7 @@ struct Ext2Fs {
             for (uint16_t i = 0; i < entries; ++i) {
                 for (int k = 0; k < 12; ++k) lbuf[12 + i * 12 + k] = hdr[12 + i * 12 + k];
             }
+            stamp_extent_block(ino, ino_raw, lbuf);
             if (!write_block(leaf_blk, lbuf)) return false;
             wr_le32(ino_raw + ext2::kInoBlocks, rd_le32(ino_raw + ext2::kInoBlocks) + sec_per_blk);
             wr_le16(hdr + ext2::kExtHdrEntries, 1u); // 1 index entry
@@ -630,6 +739,7 @@ struct Ext2Fs {
                 const uint32_t sp = rd_le32(ex + ext2::kExtStartLo);
                 if (eb + el == lbn && sp + el == phys && el < 32767u) {
                     wr_le16(ex + ext2::kExtLen, static_cast<uint16_t>(el + 1u));
+                    stamp_extent_block(ino, ino_raw, lbuf);
                     return write_block(leaf_blk, lbuf);
                 }
             }
@@ -647,6 +757,7 @@ struct Ext2Fs {
             wr_le16(ex + ext2::kExtStartHi, 0u);
             wr_le32(ex + ext2::kExtStartLo, phys);
             wr_le16(lbuf + ext2::kExtHdrEntries, static_cast<uint16_t>(le + 1u));
+            stamp_extent_block(ino, ino_raw, lbuf);
             return write_block(leaf_blk, lbuf);
         }
         return false;
@@ -742,10 +853,10 @@ struct Ext2Fs {
         return static_cast<int32_t>(copied);
     }
 
-    bool set_inode_block(uint8_t ino_raw[128], uint32_t lbn, uint32_t blk) {
+    bool set_inode_block(uint32_t ino, uint8_t ino_raw[128], uint32_t lbn, uint32_t blk) {
         if ((rd_le32(ino_raw + ext2::kInoFlags) & ext2::kExtentsFl) != 0 &&
             rd_le16(ino_raw + ext2::kInoBlock) == ext2::kExtMagic) {
-            return ext4_set_block(ino_raw, lbn, blk);
+            return ext4_set_block(ino, ino_raw, lbn, blk);
         }
         if (lbn < 12) {
             wr_le32(ino_raw + ext2::kInoBlock + lbn * 4, blk);
@@ -982,7 +1093,7 @@ struct Ext2Fs {
         const bool rev1 = rd_le32(sb + ext2::kSbRevLevel) >= ext2::kDynamicRev;
         const uint32_t ro = rev1 ? rd_le32(sb + ext2::kSbFeatureRoCompat) : 0u, state = rd_le16(sb + ext2::kSbState);
         constexpr uint32_t kKept = ext2::kRoCompatSparseSuper | ext2::kRoCompatLargeFile | ext2::kRoCompatHugeFile | ext2::kRoCompatDirNlink |
-                                   ext2::kRoCompatExtraIsize;
+                                   ext2::kRoCompatExtraIsize | ext2::kRoCompatMetadataCsum;
         if (rev1 && (rd_le32(sb + ext2::kSbFeatureIncompat) & ext2::kIncompatRecover)) return "its journal has to be replayed";
         if (ro & ~kKept) return "it has features that writes would break, such as checksums";
         if (!(state & ext2::kStateValid) || (state & ext2::kStateError)) return "it was not unmounted cleanly";
@@ -1056,17 +1167,24 @@ struct Ext2Fs {
             if (!phys) continue;
             if (!read_block(phys, dbuf)) return false;
             uint32_t off = 0;
-            while (off + ext2::kDeName <= block_size) {
+            const uint32_t dir_lim = has_metadata_csum ? (block_size - 12u) : block_size;
+            while (off + ext2::kDeName <= dir_lim) {
                 const uint32_t e_ino = rd_le32(dbuf + off);
                 const uint16_t rec_len = rd_le16(dbuf + off + ext2::kDeRecLen);
                 const uint8_t e_nlen = dbuf[off + ext2::kDeNameLen];
                 if (rec_len < 8 || off + rec_len > block_size) break;
+                if (e_ino == 0 && rec_len == 12u && e_nlen == 0 && dbuf[off + ext2::kDeFileType] == ext2::kFtDirCsum) break;
                 const uint32_t actual = (e_ino == 0) ? 0u : static_cast<uint32_t>((8 + e_nlen + 3) & ~3u);
                 if (e_ino == 0 && rec_len >= need) {
                     wr_le32(dbuf + off, child_ino);
                     dbuf[off + ext2::kDeNameLen] = static_cast<uint8_t>(nlen);
                     dbuf[off + ext2::kDeFileType] = ftype;
                     for (size_t i = 0; i < nlen; ++i) dbuf[off + ext2::kDeName + i] = static_cast<uint8_t>(name[i]);
+                    if ((rd_le32(ino_raw + ext2::kInoFlags) & ext2::kIndexFl) != 0u) {
+                        wr_le32(ino_raw + ext2::kInoFlags, rd_le32(ino_raw + ext2::kInoFlags) & ~ext2::kIndexFl);
+                        (void)write_inode(dir_ino, ino_raw);
+                    }
+                    stamp_dir_block(dir_ino, ino_raw, dbuf);
                     return write_block(phys, dbuf);
                 }
                 if (e_ino != 0 && rec_len >= actual + need) {
@@ -1078,6 +1196,11 @@ struct Ext2Fs {
                     dbuf[noff + ext2::kDeNameLen] = static_cast<uint8_t>(nlen);
                     dbuf[noff + ext2::kDeFileType] = ftype;
                     for (size_t i = 0; i < nlen; ++i) dbuf[noff + ext2::kDeName + i] = static_cast<uint8_t>(name[i]);
+                    if ((rd_le32(ino_raw + ext2::kInoFlags) & ext2::kIndexFl) != 0u) {
+                        wr_le32(ino_raw + ext2::kInoFlags, rd_le32(ino_raw + ext2::kInoFlags) & ~ext2::kIndexFl);
+                        (void)write_inode(dir_ino, ino_raw);
+                    }
+                    stamp_dir_block(dir_ino, ino_raw, dbuf);
                     return write_block(phys, dbuf);
                 }
                 off += rec_len;
@@ -1086,13 +1209,17 @@ struct Ext2Fs {
         // Allocate a new directory block if existing blocks are full.
         const uint32_t nb = alloc_block();
         if (nb == 0) return false;
-        if (!set_inode_block(ino_raw, nblks, nb)) { free_block(nb); return false; }
+        if (!set_inode_block(dir_ino, ino_raw, nblks, nb)) { free_block(nb); return false; }
         for (uint32_t k = 0; k < block_size; ++k) dbuf[k] = 0;
         wr_le32(dbuf + ext2::kDeInode, child_ino);
-        wr_le16(dbuf + ext2::kDeRecLen, static_cast<uint16_t>(block_size));
+        wr_le16(dbuf + ext2::kDeRecLen, static_cast<uint16_t>(has_metadata_csum ? block_size - 12u : block_size));
         dbuf[ext2::kDeNameLen] = static_cast<uint8_t>(nlen);
         dbuf[ext2::kDeFileType] = ftype;
         for (size_t i = 0; i < nlen; ++i) dbuf[ext2::kDeName + i] = static_cast<uint8_t>(name[i]);
+        if ((rd_le32(ino_raw + ext2::kInoFlags) & ext2::kIndexFl) != 0u) {
+            wr_le32(ino_raw + ext2::kInoFlags, rd_le32(ino_raw + ext2::kInoFlags) & ~ext2::kIndexFl);
+        }
+        stamp_dir_block(dir_ino, ino_raw, dbuf);
         if (!write_block(nb, dbuf)) return false;
         wr_le32(ino_raw + ext2::kInoSize, dsize + block_size);
         wr_le32(ino_raw + ext2::kInoBlocks, rd_le32(ino_raw + ext2::kInoBlocks) + sec_per_blk);
@@ -1150,6 +1277,7 @@ struct Ext2Fs {
             if (rlen < 8 || off + rlen > block_size) break;
             if (nlen == 2 && dbuf[off + ext2::kDeName] == '.' && dbuf[off + ext2::kDeName + 1] == '.') {
                 wr_le32(dbuf + off, new_parent);
+                stamp_dir_block(dir_ino, ino_raw, dbuf);
                 write_block(phys, dbuf);
                 return;
             }
@@ -1188,6 +1316,11 @@ struct Ext2Fs {
                         } else {
                             wr_le32(dbuf + off, 0);
                         }
+                        if ((rd_le32(ino_raw + ext2::kInoFlags) & ext2::kIndexFl) != 0u) {
+                            wr_le32(ino_raw + ext2::kInoFlags, rd_le32(ino_raw + ext2::kInoFlags) & ~ext2::kIndexFl);
+                            (void)write_inode(dir_ino, ino_raw);
+                        }
+                        stamp_dir_block(dir_ino, ino_raw, dbuf);
                         return write_block(phys, dbuf);
                     }
                 }
@@ -1490,7 +1623,13 @@ struct Ext2Fs {
         inode_size        = (rev >= ext2::kDynamicRev) ? rd_le16(sb_raw + ext2::kSbInodeSize) : ext2::kGoodOldInodeSize;
         if (inode_size < ext2::kGoodOldInodeSize) inode_size = ext2::kGoodOldInodeSize;
         feature_incompat  = (rev >= ext2::kDynamicRev) ? rd_le32(sb_raw + ext2::kSbFeatureIncompat) : 0u;
+        feature_ro_compat = (rev >= ext2::kDynamicRev) ? rd_le32(sb_raw + ext2::kSbFeatureRoCompat) : 0u;
+        want_extra_isize  = (rev >= ext2::kDynamicRev) ? rd_le16(sb_raw + ext2::kSbWantExtraIsize) : 0u;
         is_ext4           = (feature_incompat & ext2::kIncompatExtents) != 0;
+        has_metadata_csum = (feature_ro_compat & ext2::kRoCompatMetadataCsum) != 0u;
+        csum_seed         = !has_metadata_csum ? 0u
+                            : (feature_incompat & ext2::kIncompatCsumSeed) ? rd_le32(sb_raw + ext2::kSbChecksumSeed)
+                            : crc32c_raw(~0u, sb_raw + ext2::kSbUuid, ext2::kUuidLen);
         desc_size         = ((feature_incompat & ext2::kIncompat64Bit) != 0) ? rd_le16(sb_raw + ext2::kSbDescSize) : ext2::kDescSize;
         if (desc_size < ext2::kDescSize) desc_size = ext2::kDescSize;
         if (desc_size > ext2::kDescSize64) desc_size = ext2::kDescSize64;
@@ -2081,7 +2220,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         bool is_new = false;
                         if (phys == 0) {
                             phys = fs.alloc_block();
-                            if (phys == 0 || !fs.set_inode_block(ino_raw, lbn, phys)) {
+                            if (phys == 0 || !fs.set_inode_block(ino, ino_raw, lbn, phys)) {
                                 reply_status = abi::kErrNoMem;
                                 break;
                             }
@@ -2139,9 +2278,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     for (uint32_t k = 0; k < fs.block_size; ++k) dbuf[k] = 0;
                     wr_le32(dbuf + 0, nino); wr_le16(dbuf + 4, 12); dbuf[6] = 1; dbuf[7] = 2; dbuf[8] = '.';
                     wr_le32(dbuf + 12, parent_ino);
-                    wr_le16(dbuf + 16, static_cast<uint16_t>(fs.block_size - 12));
+                    const uint32_t dir_lim = fs.has_metadata_csum ? (fs.block_size - 12u) : fs.block_size;
+                    wr_le16(dbuf + 16, static_cast<uint16_t>(dir_lim - 12u));
                     dbuf[18] = 2; dbuf[19] = 2; dbuf[20] = '.'; dbuf[21] = '.';
-                    fs.write_block(blk, dbuf);
 
                     uint8_t raw[128]{};
                     const uint32_t now = read_rtc_epoch(ring);
@@ -2156,10 +2295,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     wr_le32(raw + ext2::kInoBlocks, fs.sec_per_blk);
                     if (fs.is_ext4) {
                         Ext2Fs::ext4_init_inode_extents(raw);
-                        fs.set_inode_block(raw, 0, blk);
+                        fs.set_inode_block(nino, raw, 0, blk);
                     } else {
                         wr_le32(raw + ext2::kInoBlock, blk);
                     }
+                    fs.stamp_dir_block(nino, raw, dbuf);
+                    fs.write_block(blk, dbuf);
                     if (!fs.write_inode(nino, raw) || !fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, ext2::kFtDir)) {
                         fs.free_block(blk);
                         fs.free_inode(nino, true);

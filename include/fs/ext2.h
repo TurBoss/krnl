@@ -85,6 +85,8 @@ constexpr uint32_t kSbMkfsTime         = 264;
 constexpr uint32_t kSbMinExtraIsize    = 348; // 16 bit
 constexpr uint32_t kSbWantExtraIsize   = 350; // 16 bit
 constexpr uint32_t kSbFlags            = 352;
+constexpr uint32_t kSbChecksumSeed     = 624; // 32 bit, with kIncompatCsumSeed
+constexpr uint32_t kSbChecksum         = 1020; // 32 bit, with kRoCompatMetadataCsum
 
 constexpr uint32_t kUuidLen        = 16;
 constexpr uint32_t kVolumeNameLen  = 16;
@@ -114,6 +116,7 @@ constexpr uint32_t kRoCompatHugeFile    = 0x0008u;
 constexpr uint32_t kRoCompatGdtCsum     = 0x0010u;
 constexpr uint32_t kRoCompatDirNlink    = 0x0020u;
 constexpr uint32_t kRoCompatExtraIsize  = 0x0040u;
+constexpr uint32_t kRoCompatMetadataCsum = 0x0400u;
 
 // Group descriptor
 constexpr uint32_t kDescSize          = 32u;
@@ -125,6 +128,17 @@ constexpr uint32_t kGdFreeBlocksCount   = 12; // 16 bit
 constexpr uint32_t kGdFreeInodesCount   = 14; // 16 bit
 constexpr uint32_t kGdUsedDirsCount     = 16; // 16 bit
 constexpr uint32_t kGdFlags             = 18; // 16 bit
+constexpr uint32_t kGdBlockBitmapCsumLo = 24; // 16 bit
+constexpr uint32_t kGdInodeBitmapCsumLo = 26; // 16 bit
+constexpr uint32_t kGdItableUnusedLo    = 28; // 16 bit
+constexpr uint32_t kGdChecksum          = 30; // 16 bit
+constexpr uint32_t kGdBlockBitmapCsumHi = 56; // 16 bit (64-bit desc)
+constexpr uint32_t kGdInodeBitmapCsumHi = 58; // 16 bit (64-bit desc)
+constexpr uint32_t kGdItableUnusedHi    = 60; // 16 bit (64-bit desc)
+
+constexpr uint16_t kBgInodeUninit       = 0x0001u;
+constexpr uint16_t kBgBlockUninit       = 0x0002u;
+constexpr uint16_t kBgInodeZeroed       = 0x0004u;
 
 // Inode
 constexpr uint32_t kInoMode        = 0;   // 16 bit
@@ -142,7 +156,9 @@ constexpr uint32_t kInoBlock       = 40;  // kNBlocks x 32 bit block pointers, o
 constexpr uint32_t kInoGeneration  = 100;
 constexpr uint32_t kInoFileAcl     = 104;
 constexpr uint32_t kInoSizeHigh    = 108;
+constexpr uint32_t kInoChecksumLo  = 124; // 16 bit
 constexpr uint32_t kInoExtraIsize  = 128; // 16 bit, inodes larger than 128 bytes
+constexpr uint32_t kInoChecksumHi  = 130; // 16 bit, with kRoCompatMetadataCsum
 constexpr uint32_t kInoCrtime      = 144;
 
 constexpr uint32_t kNDirBlocks   = 12u;
@@ -152,6 +168,7 @@ constexpr uint32_t kTIndBlock    = 14u;
 constexpr uint32_t kNBlocks      = 15u;
 constexpr uint32_t kFastSymlinkMax = kNBlocks * 4u; // inline target bytes in i_block
 
+constexpr uint32_t kIndexFl      = 0x00001000u;
 constexpr uint32_t kExtentsFl    = 0x00080000u;
 
 // i_mode file types
@@ -180,6 +197,7 @@ constexpr uint8_t kFtBlkDev   = 4;
 constexpr uint8_t kFtFifo     = 5;
 constexpr uint8_t kFtSock     = 6;
 constexpr uint8_t kFtSymlink  = 7;
+constexpr uint8_t kFtDirCsum  = 0xDEu;
 
 constexpr uint32_t dirent_rec_len(uint32_t name_len) { return (kDeName + name_len + 3u) & ~3u; }
 
