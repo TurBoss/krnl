@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gcn_drv_internal.h"
+#include "drivers/amd-common/avivo_display.h"
 #include "drivers/amd-common/ddc_gpio.h"
 
 namespace fb::gcn {
@@ -101,42 +102,11 @@ bool gcn_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
     w32(d, kRegCrtcMasterUpdateLock + off, 1u);
     w32(d, kRegCrtcUpdateLock + off, 1u);
 
-    // Program DCE CRTC timings
-    const uint32_t h_blank_start = m->h_total - m->h_sync_start + m->w;
-    const uint32_t h_blank_end   = m->h_total - m->h_sync_start;
-    const uint32_t v_blank_start = m->v_total - m->v_sync_start + m->h;
-    const uint32_t v_blank_end   = m->v_total - m->v_sync_start;
-
-    w32(d, kRegCrtcHTotal + off, m->h_total - 1u);
-    w32(d, kRegCrtcHBlankStartEnd + off, (h_blank_end << 16) | (h_blank_start & 0xFFFFu));
-    w32(d, kRegCrtcHSyncA + off, (m->h_sync_end - m->h_sync_start) << 16);
-    w32(d, kRegCrtcHSyncACntl + off, m->hsync_pos ? 0u : 1u);
-
-    w32(d, kRegCrtcVTotal + off, m->v_total - 1u);
-    w32(d, kRegCrtcVBlankStartEnd + off, (v_blank_end << 16) | (v_blank_start & 0xFFFFu));
-    w32(d, kRegCrtcVSyncA + off, (m->v_sync_end - m->v_sync_start) << 16);
-    w32(d, kRegCrtcVSyncACntl + off, m->vsync_pos ? 0u : 1u);
-    w32(d, kRegCrtcInterlaceCntl + off, 0u);
-    w32(d, kRegCrtcBlankControl + off, 0u);
-
-    // Program DCE GRPH primary surface (32bpp ARGB8888 linear)
-    const uint32_t fb_mc_lo = static_cast<uint32_t>(d->vram_mc_base & 0xFFFFFF00u);
-    const uint32_t fb_mc_hi = static_cast<uint32_t>((d->vram_mc_base >> 32) & 0xFFu);
+    // Program DCE CRTC timings & GRPH primary surface (32bpp ARGB8888 linear)
+    amd_common::avivo_program_crtc_timing(d->mmio, amd_common::kDceRegs, *m, off);
     w32(d, kRegGrphFlipControl + off, 0u);
-    w32(d, kRegGrphEnable + off, 1u);
-    w32(d, kRegGrphControl + off, (2u << 0) | (0u << 8)); // 32bpp ARGB8888, LINEAR_GENERAL
-    w32(d, kRegGrphSwapCntl + off, 0u);
-    w32(d, kRegGrphPrimaryAddrHi + off, fb_mc_hi);
-    w32(d, kRegGrphPrimaryAddr + off, fb_mc_lo);
-    w32(d, kRegGrphSecondaryAddrHi + off, fb_mc_hi);
-    w32(d, kRegGrphSecondaryAddr + off, fb_mc_lo);
-    w32(d, kRegGrphPitch + off, pitch_px);
-    w32(d, kRegGrphSurfOffX + off, 0u);
-    w32(d, kRegGrphSurfOffY + off, 0u);
-    w32(d, kRegGrphXStart + off, 0u);
-    w32(d, kRegGrphYStart + off, 0u);
-    w32(d, kRegGrphXEnd + off, width);
-    w32(d, kRegGrphYEnd + off, height);
+    amd_common::avivo_program_grph_surface(d->mmio, amd_common::kDceRegs,
+                                           d->vram_mc_base, pitch_px, width, height, off);
 
     w32(d, kRegLbDataFormat + off, 0u);
     w32(d, (d->gen == GcnGen::kSi ? kRegDesktopHeightSi : kRegLbDesktopHeight) + off, height);
@@ -152,10 +122,7 @@ bool gcn_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
     w32(d, kRegCrtcMasterUpdateLock + off, 0u);
 
     // Bounded wait for GRPH update latch
-    for (uint32_t i = 0; i < 50000u; ++i) {
-        if ((r32(d, kRegGrphUpdate + off) & kGrphSurfaceUpdatePending) == 0u) break;
-        asm volatile("" ::: "memory");
-    }
+    amd_common::avivo_wait_grph_update(d->mmio, amd_common::kDceRegs, 50000u, off);
 
     d->base.width    = width;
     d->base.height   = height;
@@ -201,55 +168,24 @@ bool gcn_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
 
     if (d->ring_ready) gcn_wait_idle(self);
     gcn_hdp_flush(d);
-    const uintptr_t off = d->crtc_off;
-    const uint64_t surf_mc = d->vram_mc_base + vram_off;
-    const uint32_t surf_lo = static_cast<uint32_t>(surf_mc & 0xFFFFFF00u);
-    const uint32_t surf_hi = static_cast<uint32_t>((surf_mc >> 32) & 0xFFu);
-
-    w32(d, kRegGrphFlipControl + off, vsync ? 0u : 1u);
-    w32(d, kRegGrphUpdate + off, 1u << 16); // LOCK
-    w32(d, kRegGrphPrimaryAddrHi + off, surf_hi);
-    w32(d, kRegGrphPrimaryAddr + off, surf_lo);
-    w32(d, kRegGrphSecondaryAddrHi + off, surf_hi);
-    w32(d, kRegGrphSecondaryAddr + off, surf_lo);
-    w32(d, kRegGrphUpdate + off, 0u); // UNLOCK
-
-    if (vsync) {
-        // GRPH_SURFACE_UPDATE_PENDING clears once the address is taken at vblank
-        for (uint32_t i = 0; i < 200000u; ++i) {
-            if ((r32(d, kRegGrphUpdate + off) & kGrphSurfaceUpdatePending) == 0u) break;
-            asm volatile("" ::: "memory");
-        }
-    }
+    amd_common::avivo_flip_scanout(d->mmio, amd_common::kDceRegs,
+                                   d->vram_mc_base + vram_off, vsync, d->crtc_off);
     return true;
 }
 
 bool gcn_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) {
     auto* d = reinterpret_cast<GcnDev*>(self);
     if (d->cursor_va == 0) return false;
-    auto* dst = reinterpret_cast<volatile uint32_t*>(d->cursor_va);
-    if (argb64x64) {
-        for (uint32_t i = 0; i < 64u * 64u; ++i) dst[i] = abi::cpu_to_le32(argb64x64[i]);
-    } else {
-        for (uint32_t i = 0; i < 64u * 64u; ++i) dst[i] = 0u;
-    }
+    amd_common::avivo_upload_cursor_64x64(d->cursor_va, argb64x64);
     gcn_hdp_flush(d);
 
     d->cur_hot_x = hot_x & 63u;
     d->cur_hot_y = hot_y & 63u;
 
-    const uintptr_t off = d->crtc_off;
-    const uint64_t cur_mc = d->vram_mc_base + d->cursor_vram_off;
-    w32(d, kRegCurUpdate + off, 1u << 16);
-    if (d->gen != GcnGen::kSi) {
-        w32(d, kRegAlphaControl + off, r32(d, kRegAlphaControl + off) | 1u); // CURSOR_ALPHA_BLND_ENA
-    }
-    w32(d, kRegCurSurfaceAddrHi + off, static_cast<uint32_t>((cur_mc >> 32) & 0xFFu));
-    w32(d, kRegCurSurfaceAddr + off, static_cast<uint32_t>(cur_mc & 0xFFFFFF00u));
-    w32(d, kRegCurSize + off, (63u << 16) | 63u);
-    w32(d, kRegCurHotSpot + off, (d->cur_hot_x << 16) | d->cur_hot_y);
-    w32(d, kRegCurControl + off, (d->cur_visible ? 1u : 0u) | (2u << 8)); // 24bpp + premult alpha
-    w32(d, kRegCurUpdate + off, 0u);
+    amd_common::avivo_cursor_set(d->mmio, amd_common::kDceRegs,
+                                 d->vram_mc_base + d->cursor_vram_off,
+                                 d->cur_hot_x, d->cur_hot_y, d->cur_visible,
+                                 d->crtc_off, (d->gen != GcnGen::kSi) ? kRegAlphaControl : 0u);
     return true;
 }
 
@@ -259,25 +195,8 @@ bool gcn_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
     d->cur_y = y;
     d->cur_visible = visible;
 
-    const uintptr_t off = d->crtc_off;
-    int32_t px = x - static_cast<int32_t>(d->cur_hot_x);
-    int32_t py = y - static_cast<int32_t>(d->cur_hot_y);
-    uint32_t xorig = 0u, yorig = 0u;
-    if (px < 0) {
-        xorig = (-px > 63) ? 63u : static_cast<uint32_t>(-px);
-        px = 0;
-    }
-    if (py < 0) {
-        yorig = (-py > 63) ? 63u : static_cast<uint32_t>(-py);
-        py = 0;
-    }
-    w32(d, kRegCurUpdate + off, 1u << 16);
-    w32(d, kRegCurPosition + off, ((static_cast<uint32_t>(px) & 0xFFFFu) << 16) |
-                                   (static_cast<uint32_t>(py) & 0xFFFFu));
-    w32(d, kRegCurHotSpot + off, (xorig << 16) | yorig);
-    w32(d, kRegCurSize + off, (63u << 16) | 63u);
-    w32(d, kRegCurControl + off, (visible ? 1u : 0u) | (2u << 8));
-    w32(d, kRegCurUpdate + off, 0u);
+    amd_common::avivo_cursor_move_clipped(d->mmio, amd_common::kDceRegs,
+                                          x, y, d->cur_hot_x, d->cur_hot_y, visible, d->crtc_off);
     return true;
 }
 

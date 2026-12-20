@@ -438,8 +438,6 @@ bool radeon_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
 bool radeon_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp);
 bool radeon_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y);
 bool radeon_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible);
-void radeon_hw_set_3d_state(FbDev* self, uint32_t state_flags,
-                            uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh);
 void radeon_hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref8);
 void radeon_hw_set_fog(FbDev* self, bool enabled, uint32_t rgb);
 void radeon_hw_set_stencil(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t writemask,

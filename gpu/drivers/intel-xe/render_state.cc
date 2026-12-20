@@ -17,10 +17,6 @@ using namespace gx;
 // DG1 (Mesa intel_device_info.c): 768 KB URB in 8 L3 banks, 32 KB push constants
 constexpr uint32_t kVsThreads = 546, kPsThreadsPerPsd = 63, kGsThreads = 336, kHsThreads = 336, kDsThreads = 546, kUrbKb = 768, kL3Banks = 8, kPushKb = 32;
 constexpr UrbLimits kUrb = {kUrbKb - 4 * kL3Banks, kPushKb, 64, 3576, 16, 1548, 1, 1548, 34, 3576};
-constexpr uint32_t kEdgeVb = 30;       // vertex buffer slot of the polygon edge flags
-constexpr uint32_t kConstVb = 31;       // vertex buffer slot of constant attributes and the SGVS element
-static_assert(P::kMaxVertexBuffers <= kEdgeVb);
-constexpr uint32_t kSlotBytes = 16;     // constant attribute bytes per location
 
 } // namespace
 
@@ -216,22 +212,6 @@ T3DSTATE_SAMPLE_PATTERN sample_pattern() {
 #undef XE_SAMPLE
     return p;
 }
-
-uint32_t scratch_code(uint32_t bytes) { return static_cast<uint32_t>(__builtin_ctz(bytes)) - 10; } // 1 KiB << code
-
-namespace {
-
-uint32_t cull_mode(abi::PipeCull c) {
-    switch (c) {
-    case abi::PipeCull::kNone: return T3DSTATE_RASTER::CULLMODE_NONE;
-    case abi::PipeCull::kFront: return T3DSTATE_RASTER::CULLMODE_FRONT;
-    case abi::PipeCull::kBack: return T3DSTATE_RASTER::CULLMODE_BACK;
-    case abi::PipeCull::kFrontAndBack: return T3DSTATE_RASTER::CULLMODE_BOTH;
-    }
-    return T3DSTATE_RASTER::CULLMODE_NONE;
-}
-
-} // namespace
 
 // UNVERIFIED: visibility to the push constant fetch after the CS-stall / constant-invalidate PIPE_CONTROL
 void copy_dword(Batch& b, uint32_t to, uint64_t from) {
@@ -587,13 +567,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     T3DSTATE_VIEWPORT_STATE_POINTERS_SF_CLIP vpp;
     vpp.SFClipViewportPointer = b.states_of(s.views, 64, sf_clip);
     T3DSTATE_VIEWPORT_STATE_POINTERS_CC ccp;
-    ccp.CCViewportPointer = b.states_of(s.views, 32, [&](uint32_t i) {
-        const P::Viewport& v = s.view[i].vp;
-        CC_VIEWPORT ccv;
-        ccv.MinimumDepth = clamp ? minf(v.znear, v.zfar) : 0.0f;
-        ccv.MaximumDepth = clamp ? maxf(v.znear, v.zfar) : 1.0f;
-        return ccv;
-    });
+    ccp.CCViewportPointer = b.states_of(s.views, 32, [&](uint32_t i) { return cc_viewport<CC_VIEWPORT>(s, i); });
     put_cmd(b, ccp);
     put_cmd(b, vpp);
 
@@ -814,7 +788,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     {
         T3DSTATE_RASTER rr;
         rr.FrontWinding = s.rs.flags & abi::kPipeRsFrontCcw ? T3DSTATE_RASTER::CounterClockwise : T3DSTATE_RASTER::Clockwise;
-        rr.CullMode = cull_mode(s.rs.cull);
+        rr.CullMode = cull_mode<T3DSTATE_RASTER>(s.rs.cull);
         rr.FrontFaceFillMode = fill_mode(s.rs.poly_front), rr.BackFaceFillMode = fill_mode(s.rs.poly_back);
         rr.GlobalDepthOffsetEnableSolid = s.rs.flags & abi::kPipeRsOffsetFill;
         rr.GlobalDepthOffsetEnableWireframe = s.rs.flags & abi::kPipeRsOffsetLine;
@@ -853,17 +827,9 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         wm.LineStippleEnable = s.rs.flags & abi::kPipeRsLineStipple;
         wm.PolygonStippleEnable = s.rs.flags & abi::kPipeRsPolyStipple;
         put_cmd(b, wm);
-        if (wm.PolygonStippleEnable) {
-            T3DSTATE_POLY_STIPPLE_PATTERN pp;
-            const bool ll = s.rs.flags & abi::kPipeRsFragCoordLowerLeft;
-            for (uint32_t k = 0; k < 32; ++k) pp.PatternRow[k] = s.rs.poly_stipple[(ll ? s.fb_height - 1 - k : k) & 31];
-            put_cmd(b, pp);
-        }
+        if (wm.PolygonStippleEnable) emit_poly_stipple<T3DSTATE_POLY_STIPPLE_PATTERN>(b, s);
         if (wm.LineStippleEnable) {
-            T3DSTATE_LINE_STIPPLE ls;
-            ls.LineStipplePattern = s.rs.line_pattern, ls.LineStippleRepeatCount = s.rs.line_factor;
-            ls.LineStippleInverseRepeatCount = 1.0f / static_cast<float>(s.rs.line_factor);
-            put_cmd(b, ls);
+            emit_line_stipple<T3DSTATE_LINE_STIPPLE>(b, s);
             PIPE_CONTROL pc; // required after 3DSTATE_LINE_STIPPLE (gen11+)
             pc.CommandStreamerStallEnable = true, pc.StallAtPixelScoreboard = true;
             put_cmd(b, pc);

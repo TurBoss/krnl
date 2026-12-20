@@ -16,6 +16,24 @@ namespace S = gpu::shader;
 inline constexpr float kHwMaxLod = 14.0f;
 // Barycentric interpolation bits of eu::Program::bary_mask (WM BarycentricInterpolationMode order)
 inline constexpr uint32_t kBaryNonPersp = 0x38;
+inline constexpr uint32_t kEdgeVb = 30;    // vertex buffer slot of the polygon edge flags
+inline constexpr uint32_t kConstVb = 31;   // vertex buffer slot of constant attributes and SGVS / IDs
+static_assert(P::kMaxVertexBuffers <= kEdgeVb);
+inline constexpr uint32_t kSlotBytes = 16; // constant attribute bytes per location
+
+// 1 KiB << code. The area starts at 0 for the hardware, so that threads get their offset in the surface
+inline uint32_t scratch_code(uint32_t bytes) { return static_cast<uint32_t>(__builtin_ctz(bytes)) - 10; }
+
+template <class Cmd>
+inline uint32_t cull_mode(abi::PipeCull c) {
+    switch (c) {
+    case abi::PipeCull::kNone: return Cmd::CULLMODE_NONE;
+    case abi::PipeCull::kFront: return Cmd::CULLMODE_FRONT;
+    case abi::PipeCull::kBack: return Cmd::CULLMODE_BACK;
+    case abi::PipeCull::kFrontAndBack: return Cmd::CULLMODE_BOTH;
+    }
+    return Cmd::CULLMODE_NONE;
+}
 
 inline uint32_t fbits(float f) {
     uint32_t u;
@@ -550,6 +568,215 @@ template <class SCISSOR_RECT> SCISSOR_RECT scissor_rect(const P::View& s, bool v
         sc.ScissorRectangleYMin = static_cast<uint32_t>(y0), sc.ScissorRectangleYMax = static_cast<uint32_t>(y1 - 1);
     }
     return sc;
+}
+
+template <class CC_VIEWPORT>
+inline CC_VIEWPORT cc_viewport(const DrawSetup& s, uint32_t i) {
+    const bool clamp = s.rs.flags & abi::kPipeRsDepthClamp;
+    const P::Viewport& v = s.view[i].vp;
+    CC_VIEWPORT cc;
+    cc.MinimumDepth = clamp ? minf(v.znear, v.zfar) : 0.0f;
+    cc.MaximumDepth = clamp ? maxf(v.znear, v.zfar) : 1.0f;
+    return cc;
+}
+
+// Writes after the pipeline go to addr, relative to the batch when local (Gen6 / Gen7.5).
+template <class PIPE_CONTROL>
+inline void emit_pipe_control(Batch& b, PIPE_CONTROL pc, uint64_t addr = 0, bool local = false) {
+    if (pc.PostSyncOperation) pc.DestinationAddressType = PIPE_CONTROL::DAT_GGTT, pc.Address = addr;
+    if (uint32_t* p = put_cmd(b, pc); p && local) b.reloc_cmd(p + 2);
+}
+
+template <class STATE_BASE_ADDRESS>
+inline void emit_state_base_address(Batch& b, uint32_t mocs = 0) {
+    constexpr uint32_t kTop = 0xfffff000;
+    STATE_BASE_ADDRESS a;
+    a.GeneralStateBaseAddressModifyEnable = a.SurfaceStateBaseAddressModifyEnable = a.DynamicStateBaseAddressModifyEnable = true;
+    a.IndirectObjectBaseAddressModifyEnable = a.InstructionBaseAddressModifyEnable = true;
+    a.GeneralStateAccessUpperBoundModifyEnable = a.DynamicStateAccessUpperBoundModifyEnable = true;
+    a.IndirectObjectAccessUpperBoundModifyEnable = a.InstructionAccessUpperBoundModifyEnable = true;
+    a.DynamicStateAccessUpperBound = kTop; // without a bound border colours are rejected
+    if constexpr (requires { a.GeneralStateMOCS; }) {
+        a.GeneralStateMOCS = a.StatelessDataPortAccessMOCS = a.SurfaceStateMOCS = a.DynamicStateMOCS = mocs;
+        a.IndirectObjectMOCS = a.InstructionMOCS = mocs;
+    } else {
+        (void)mocs;
+    }
+    if (uint32_t* p = put_cmd(b, a)) b.reloc_cmd(p + 2), b.reloc_cmd(p + 3);
+}
+
+template <class BLEND_STATE_ENTRY>
+inline void fill_blend_entries(uint32_t* q, const DrawSetup& s, uint32_t n) {
+    constexpr uint32_t kEntry = BLEND_STATE_ENTRY::kLength;
+    const bool a2c = s.ms.alpha_to_coverage, to_one = s.ms.alpha_to_one;
+    for (uint32_t i = 0; i < n; ++i) {
+        BLEND_STATE_ENTRY e;
+        if (i < s.nrt) {
+            blend_entry(e, s.blend[i], s.rt[i].integer, s.rt_alpha_one[i], to_one);
+            e.IndependentAlphaBlendEnable = indep_alpha(s.blend[i]);
+        } else {
+            e.WriteDisableRed = e.WriteDisableGreen = e.WriteDisableBlue = e.WriteDisableAlpha = true;
+        }
+        e.AlphaToCoverageEnable = a2c, e.AlphaToOneEnable = to_one;
+        e.pack(q + kEntry * i);
+    }
+}
+
+template <class COLOR_CALC_STATE>
+inline COLOR_CALC_STATE fill_color_calc(const DrawSetup& s) {
+    COLOR_CALC_STATE cc;
+    cc.BlendConstantColorRed = s.blend_color[0], cc.BlendConstantColorGreen = s.blend_color[1];
+    cc.BlendConstantColorBlue = s.blend_color[2], cc.BlendConstantColorAlpha = s.blend_color[3];
+    cc.StencilReferenceValue = s.ds.front.ref, cc.BackfaceStencilReferenceValue = s.ds.back.ref;
+    return cc;
+}
+
+template <class DEPTH_STENCIL_STATE>
+inline DEPTH_STENCIL_STATE fill_depth_stencil(const DrawSetup& s, bool stencil_on) {
+    DEPTH_STENCIL_STATE ds;
+    ds.DepthTestEnable = s.has_depth && s.ds.depth_test;
+    ds.DepthBufferWriteEnable = ds.DepthTestEnable && s.ds.depth_write;
+    ds.DepthTestFunction = cmp_func(s.ds.depth_func, kCmp);
+    if (stencil_on) {
+        const P::Stencil &f = s.ds.front, &k = s.ds.back;
+        ds.StencilTestEnable = ds.DoubleSidedStencilEnable = true;
+        ds.StencilBufferWriteEnable = f.writemask || k.writemask;
+        ds.StencilTestFunction = cmp_func(f.func, kCmp), ds.BackfaceStencilTestFunction = cmp_func(k.func, kCmp);
+        ds.StencilFailOp = stencil_op(f.fail), ds.BackfaceStencilFailOp = stencil_op(k.fail);
+        ds.StencilPassDepthFailOp = stencil_op(f.zfail), ds.BackfaceStencilPassDepthFailOp = stencil_op(k.zfail);
+        ds.StencilPassDepthPassOp = stencil_op(f.zpass), ds.BackfaceStencilPassDepthPassOp = stencil_op(k.zpass);
+        ds.StencilTestMask = f.mask, ds.BackfaceStencilTestMask = k.mask;
+        ds.StencilWriteMask = f.writemask, ds.BackfaceStencilWriteMask = k.writemask;
+    }
+    return ds;
+}
+
+template <class T3DSTATE_CLIP>
+inline T3DSTATE_CLIP fill_clip_state(const DrawSetup& s, const eu::Program& last) {
+    const bool last_pv = !(s.rs.flags & abi::kPipeRsFlatFirst);
+    T3DSTATE_CLIP c;
+    c.ClipEnable = c.GuardbandClipTestEnable = true, c.StatisticsEnable = s.statistics;
+    c.APIMode = s.rs.flags & abi::kPipeRsClipHalfZ ? T3DSTATE_CLIP::APIMODE_D3D : T3DSTATE_CLIP::APIMODE_OGL;
+    c.ViewportXYClipTestEnable = !points_or_lines(s), c.ViewportZClipTestEnable = !(s.rs.flags & abi::kPipeRsDepthClamp);
+    c.MinimumPointWidth = kMinPointSize, c.MaximumPointWidth = kMaxPointSize;
+    c.UserClipDistanceClipTestEnableBitmask = s.rs.clip_mask & last.clip_mask;
+    c.UserClipDistanceCullTestEnableBitmask = last.cull_mask;
+    c.NonPerspectiveBarycentricEnable = (s.fs->prog.bary_mask & kBaryNonPersp) != 0;
+    c.ForceZeroRTAIndexEnable = s.layers == 1 || !last.layer;
+    c.MaximumVPIndex = last.viewport ? s.views - 1 : 0; // indices above it read as 0
+    if (s.rs.flags & abi::kPipeRsDiscard) c.ClipMode = T3DSTATE_CLIP::CLIPMODE_REJECT_ALL;
+    c.TriangleStripListProvokingVertexSelect = last_pv ? 2 : 0, c.TriangleFanProvokingVertexSelect = last_pv ? 2 : 1;
+    c.LineStripListProvokingVertexSelect = last_pv ? 1 : 0;
+    return c;
+}
+
+template <class T3DSTATE_SF>
+inline void fill_sf_raster(T3DSTATE_SF& f, const DrawSetup& s, const eu::Program& last,
+                           uint32_t tri_pv, uint32_t fan_pv, uint32_t line_pv, uint32_t ms_rast_on) {
+    const bool multisample = s.samples > 1 && (s.rs.flags & abi::kPipeRsMultisample);
+    f.ViewportTransformEnable = true, f.StatisticsEnable = s.statistics;
+    f.FrontWinding = s.rs.flags & abi::kPipeRsFrontCcw ? 1 : 0;
+    f.CullMode = cull_mode<T3DSTATE_SF>(s.rs.cull), f.ScissorRectangleEnable = true;
+    f.FrontFaceFillMode = fill_mode(s.rs.poly_front), f.BackFaceFillMode = fill_mode(s.rs.poly_back);
+    f.GlobalDepthOffsetEnableSolid = s.rs.flags & abi::kPipeRsOffsetFill;
+    f.GlobalDepthOffsetEnableWireframe = s.rs.flags & abi::kPipeRsOffsetLine;
+    f.GlobalDepthOffsetEnablePoint = s.rs.flags & abi::kPipeRsOffsetPoint;
+    f.GlobalDepthOffsetConstant = s.rs.offset_units * 2.0f, f.GlobalDepthOffsetScale = s.rs.offset_factor;
+    f.GlobalDepthOffsetClamp = s.rs.offset_clamp;
+    if (multisample) f.MultisampleRasterizationMode = ms_rast_on;
+    const bool smooth = (s.rs.flags & abi::kPipeRsLineSmooth) && !multisample;
+    f.AntialiasingEnable = smooth, f.AALineDistanceMode = T3DSTATE_SF::AALINEDISTANCE_TRUE;
+    f.LineEndCapAntialiasingRegionWidth = smooth ? T3DSTATE_SF::_10pixels : T3DSTATE_SF::_05pixels;
+    const float width = smooth || multisample ? s.rs.line_width : roundf_(s.rs.line_width);
+    f.LineWidth = width < 1.5f && !multisample ? 0.0f : minf(width, kMaxLineWidth); // 0: one pixel wide
+    const bool prog = (s.rs.flags & abi::kPipeRsProgPointSize) && last.point_size;
+    f.PointWidthSource = prog ? T3DSTATE_SF::Vertex : T3DSTATE_SF::State;
+    f.PointWidth = clampf(s.rs.point_size, kMinPointSize, kMaxPointSize);
+    f.TriangleStripListProvokingVertexSelect = tri_pv;
+    f.TriangleFanProvokingVertexSelect = fan_pv;
+    f.LineStripListProvokingVertexSelect = line_pv;
+}
+
+template <class T3DSTATE_POLY_STIPPLE_PATTERN>
+inline void emit_poly_stipple(Batch& b, const DrawSetup& s) {
+    T3DSTATE_POLY_STIPPLE_PATTERN pp;
+    const bool ll = s.rs.flags & abi::kPipeRsFragCoordLowerLeft;
+    for (uint32_t k = 0; k < 32; ++k) pp.PatternRow[k] = s.rs.poly_stipple[(ll ? s.fb_height - 1 - k : k) & 31];
+    put_cmd(b, pp);
+}
+
+template <class T3DSTATE_LINE_STIPPLE>
+inline void emit_line_stipple(Batch& b, const DrawSetup& s) {
+    T3DSTATE_LINE_STIPPLE ls;
+    ls.LineStipplePattern = s.rs.line_pattern, ls.LineStippleRepeatCount = s.rs.line_factor;
+    ls.LineStippleInverseRepeatCount = 1.0f / static_cast<float>(s.rs.line_factor);
+    put_cmd(b, ls);
+}
+
+template <class VERTEX_BUFFER_STATE>
+inline void put_vb_gen67(Batch& b, uint32_t slot, const HwVb& v, uint32_t mocs = 0) {
+    VERTEX_BUFFER_STATE x;
+    x.VertexBufferIndex = slot, x.BufferPitch = v.stride, x.NullVertexBuffer = !v.size;
+    if constexpr (requires { x.AddressModifyEnable; }) x.AddressModifyEnable = true;
+    if constexpr (requires { x.MOCS; }) x.MOCS = mocs;
+    else (void)mocs;
+    if (!x.NullVertexBuffer) x.BufferStartingAddress = v.addr, x.EndAddress = v.addr + v.size - 1;
+    if (v.divisor) x.BufferAccessType = VERTEX_BUFFER_STATE::INSTANCEDATA, x.InstanceDataStepRate = v.divisor;
+    if (uint32_t* p = put_cmd(b, x); p && v.local) b.reloc_cmd(p + 1), b.reloc_cmd(p + 2);
+}
+
+template <class VERTEX_ELEMENT_STATE>
+inline void put_vertex_element(Batch& b, uint32_t vb, uint32_t format, uint32_t offset, const uint32_t c[4], bool edge = false) {
+    VERTEX_ELEMENT_STATE e;
+    e.Valid = true, e.VertexBufferIndex = vb, e.SourceElementFormat = format, e.SourceElementOffset = offset, e.EdgeFlagEnable = edge;
+    e.Component0Control = c[0], e.Component1Control = c[1], e.Component2Control = c[2], e.Component3Control = c[3];
+    put_cmd(b, e);
+}
+
+template <class T3DSTATE_VERTEX_BUFFERS, class VERTEX_BUFFER_STATE,
+          class T3DSTATE_VERTEX_ELEMENTS, class VERTEX_ELEMENT_STATE>
+inline void emit_vertex_fetch_gen67(Batch& b, const DrawSetup& s, const eu::Program& vs, uint32_t mocs = 0) {
+    constexpr uint32_t kSrc = 1, k0 = 2, k1f = 3, k1i = 4, kVid = 5, kIid = 6; // VFCOMP_STORE_*
+    constexpr uint32_t kRgba32Uint = 2, kRg32Uint = 135, kR8Uint = 323;
+    HwVb cvb;
+    cvb.local = true, cvb.size = P::kMaxAttribs * kSlotBytes;
+    cvb.addr = b.put(s.elem_const, cvb.size, 64);
+
+    const auto nattr = static_cast<uint32_t>(vs.vs_attrs.size());
+    const bool ids = vs.vertex_id || vs.instance_id || !nattr; // at least one element
+    uint32_t used = 0;
+    for (const eu::VsAttr& a : vs.vs_attrs)
+        if (a.index < P::kMaxAttribs && s.elem_valid[a.index]) used |= 1u << s.elem[a.index].vb;
+    const uint32_t nvb = static_cast<uint32_t>(__builtin_popcount(used)) + 1 + s.edge_flags;
+    T3DSTATE_VERTEX_BUFFERS vbs;
+    vbs.DWordLength = VERTEX_BUFFER_STATE::kLength * nvb + 1 - T3DSTATE_VERTEX_BUFFERS::kBias;
+    put_cmd(b, vbs);
+    for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i)
+        if (used >> i & 1) put_vb_gen67<VERTEX_BUFFER_STATE>(b, i, s.vb[i], mocs);
+    if (s.edge_flags) put_vb_gen67<VERTEX_BUFFER_STATE>(b, kEdgeVb, s.edge, mocs);
+    put_vb_gen67<VERTEX_BUFFER_STATE>(b, kConstVb, cvb, mocs);
+
+    T3DSTATE_VERTEX_ELEMENTS ves;
+    ves.DWordLength = VERTEX_ELEMENT_STATE::kLength * (nattr + ids + s.edge_flags) + 1 - T3DSTATE_VERTEX_ELEMENTS::kBias;
+    put_cmd(b, ves);
+    for (const eu::VsAttr& a : vs.vs_attrs) {
+        uint32_t c[4] = {kSrc, kSrc, kSrc, kSrc};
+        if (a.index < P::kMaxAttribs && s.elem_valid[a.index]) {
+            const HwElem& h = s.elem[a.index];
+            for (uint32_t k = h.comps; k < 4; ++k) c[k] = k < 3 ? k0 : h.integer ? k1i : k1f;
+            put_vertex_element<VERTEX_ELEMENT_STATE>(b, h.vb, h.format, h.offset, c);
+        } else {
+            put_vertex_element<VERTEX_ELEMENT_STATE>(b, kConstVb, kRgba32Uint, (a.index < P::kMaxAttribs ? a.index : 0) * kSlotBytes, c);
+        }
+    }
+    if (ids) {
+        const uint32_t c[4] = {k0, k0, vs.vertex_id ? kVid : k0, vs.instance_id ? kIid : k0};
+        put_vertex_element<VERTEX_ELEMENT_STATE>(b, kConstVb, kRg32Uint, 0, c);
+    }
+    if (s.edge_flags) { // has to be the last element
+        const uint32_t c[4] = {kSrc, k0, k0, k0};
+        put_vertex_element<VERTEX_ELEMENT_STATE>(b, kEdgeVb, kR8Uint, 0, c, true);
+    }
 }
 
 } // namespace fb::INTEL_NS

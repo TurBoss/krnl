@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gcn_drv_internal.h"
+#include "drivers/amd-common/cp_ring.h"
+#include "drivers/amd-common/legacy_3d_draw.h"
 #include "drivers/common/legacy_3d.h"
 
 namespace fb::gcn {
@@ -22,11 +24,8 @@ GcnDev g_gcn{};
 
 // --- Bounded HDP Coherency Flush ---
 void gcn_hdp_flush(const GcnDev* d) {
-    __atomic_thread_fence(__ATOMIC_SEQ_CST); // write-combined BAR stores reach HDP first
-    w32(d, kRegHdpMemCoherencyFlush, 1u); // as amdgpu cik_flush_hdp
-    (void)r32(d, kRegHdpMemCoherencyFlush);
-    (void)r32(d, kRegHdpRegCoherencyFlush);
-    (void)r32(d, kRegHdpNonsurfaceBase);
+    amd_common::cp_hdp_flush(d->mmio, kRegHdpMemCoherencyFlush,
+                             kRegHdpRegCoherencyFlush, kRegHdpNonsurfaceBase);
 }
 
 // Shared memory pinned page by page: zeroed, scattered, bus[i] the device address of page i
@@ -277,9 +276,7 @@ uint32_t gcn_compile_dyn_ps(GcnDev* d, uint32_t tex_count, uint32_t tex1_flags, 
 
 // --- CP PM4 Ring Buffer Management (Safe Probe & Bounded Waits) ---
 void gcn_ring_emit(GcnDev* d, uint32_t dw) {
-    auto* ring_mem = reinterpret_cast<volatile uint32_t*>(d->ring_va);
-    ring_mem[d->ring_wptr & kRingMaskDw] = abi::cpu_to_le32(dw);
-    d->ring_wptr = (d->ring_wptr + 1u) & kRingMaskDw;
+    amd_common::cp_ring_emit(d->ring_va, d->ring_wptr, kRingMaskDw, dw);
     ++d->ring_work;
 }
 uint32_t trace_count() {
@@ -338,12 +335,10 @@ void gcn_ring_commit(GcnDev* d) {
     if (d->ring_wptr == d->ring_committed_wptr) return;
     // CP_RB0_CNTL.RB_BLKSZ = 8 dwords: pad WPTR to an 8-dword boundary so CP always fetches
     // the trailing packets (including EVENT_WRITE_EOP fences) immediately.
-    const uint32_t work = d->ring_work; // padding is no work (ring_work, busy tracking)
-    while ((d->ring_wptr & 7u) != 0u) gcn_ring_emit(d, pm4_type2());
-    d->ring_work = work;
+    amd_common::cp_ring_pad_align(d->ring_va, d->ring_wptr, kRingMaskDw, 7u);
     if (d->dbg_trace) gcn_trace_ring(d);
     gcn_hdp_flush(d);
-    w32(d, kRegCpRb0Wptr, d->ring_wptr);
+    amd_common::cp_ring_commit_wptr(d->mmio, kRegCpRb0Wptr, d->ring_wptr);
     d->ring_committed_wptr = d->ring_wptr;
 }
 
@@ -1031,7 +1026,6 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
         loaded_ucode = true;
     }
 
-    auto* ring_mem = reinterpret_cast<volatile uint32_t*>(d->ring_va);
     auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
 
     if (adopt_live_ring) {
@@ -1044,8 +1038,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
         d->fence_seq = 1u;
         d->draw_fence = 0u;
     } else {
-        for (uint32_t i = 0; i < kRingDwords; ++i) ring_mem[i] = abi::cpu_to_le32(pm4_type2());
-        for (uint32_t i = 0; i < 64u; ++i) wb[i] = 0u;
+        amd_common::cp_ring_clear(d->ring_va, kRingDwords, d->wb_va, 64u);
         gcn_hdp_flush(d);
 
         // Halt CP while programming CP_RB0_* registers so ring starts cleanly at rptr=wptr=0.
@@ -1134,7 +1127,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
     bool fence_ok = false;
     for (uint32_t spin = 0; spin < 50000u; ++spin) {
         if ((spin & 255u) == 0u) gcn_hdp_flush(d);
-        if (abi::le32_to_cpu(wb[kWbFenceIdx]) >= d->fence_seq) {
+        if (amd_common::cp_ring_fence_done(d->wb_va, kWbFenceIdx, d->fence_seq)) {
             fence_ok = true;
             break;
         }
@@ -1276,16 +1269,13 @@ bool gcn_hw_work(FbDev* self, uint32_t n, GpuWork& w) {
 bool gcn_ring_wait_space(GcnDev* d, uint32_t dwords) {
     if (!d->ring_ready) return false;
     const uint32_t need = dwords + 16u;
-    auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
-    const uint32_t rptr0 = abi::le32_to_cpu(wb[kWbRptrIdx]) & kRingMaskDw;
-    if (((rptr0 - d->ring_wptr - 1u) & kRingMaskDw) >= need) return true;
+    if (amd_common::cp_ring_has_space(d->wb_va, kWbRptrIdx, d->ring_wptr, kRingMaskDw, need)) return true;
     // Commit any deferred packets so the CP can drain the ring and free space.
     if (d->ring_wptr != d->ring_committed_wptr) gcn_ring_commit(d);
     if (gcn_poll(d, 5000000u, 63u, [&](uint32_t spin) {
-            const uint32_t rptr = abi::le32_to_cpu(wb[kWbRptrIdx]) & kRingMaskDw;
-            if (((rptr - d->ring_wptr - 1u) & kRingMaskDw) >= need) return true;
-            const uint32_t mmio_rptr = (spin & 4095u) == 4095u ? r32(d, kRegCpRb0Rptr) & kRingMaskDw : rptr;
-            return ((mmio_rptr - d->ring_wptr - 1u) & kRingMaskDw) >= need;
+            if (amd_common::cp_ring_has_space(d->wb_va, kWbRptrIdx, d->ring_wptr, kRingMaskDw, need)) return true;
+            return (spin & 4095u) == 4095u &&
+                   amd_common::cp_ring_has_space_mmio(d->mmio, kRegCpRb0Rptr, d->ring_wptr, kRingMaskDw, need);
         }))
         return true;
     gcn_ring_disable(d, 's');
@@ -1368,9 +1358,10 @@ void gcn_wait_idle(FbDev* self) {
     gcn_ring_commit(d);
     d->ring_work = work, d->fence_wptr = d->ring_wptr, d->fence_work = work; // the fence itself is no work
 
-    auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
     // Low-latency poll on VRAM writeback fence (avoids 200ms+ kIrqWait stalls on lines without EOP IRQ)
-    if (gcn_poll(d, 5000000u, 31u, [&](uint32_t) { return abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq; })) {
+    if (gcn_poll(d, 5000000u, 31u, [&](uint32_t) {
+            return amd_common::cp_ring_fence_done(d->wb_va, kWbFenceIdx, seq);
+        })) {
         if (d->ih_enabled) gcn_ih_drain(d);
         if (!d->vb_hold) d->vb_write_off = 0u;
         d->last_desc_valid = false;
@@ -1464,16 +1455,11 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_status               = gcn_hw_status;
     d.base.hw_clear_z16            = gcn_hw_clear_z16;
     d.base.hw_clear_z24s8          = gcn_hw_clear_z24s8;
-    d.base.hw_draw_gouraud_tri     = gcn_hw_draw_gouraud_tri;
-    d.base.hw_draw_tex_tri         = gcn_hw_draw_tex_tri;
-    d.base.hw_draw_tex_tris        = gcn_hw_draw_tex_tris;
-    d.base.hw_draw_dual_tex_tris   = gcn_hw_draw_dual_tex_tris;
-    d.base.hw_draw_tex_tris_f      = gcn_hw_draw_tex_tris_f;
-    d.base.hw_draw_dual_tex_tris_f = gcn_hw_draw_dual_tex_tris_f;
+    gcn_bind_3d_draw_hooks(d.base);
     d.base.hw_upload_tex           = gcn_hw_upload_tex;
     d.base.hw_upload_tex16         = gcn_hw_upload_tex16;
     d.base.tex_pitch_align         = 256u;
-    d.base.hw_set_3d_state         = gcn_hw_set_3d_state;
+    d.base.hw_set_3d_state         = amd_common::amd_set_3d_state<GcnDev>;
     legacy_3d_bind_hooks<GcnDev>(d.base);
     d.base.hw_set_tex_meta         = gcn_hw_set_tex_meta;
     d.base.hw_create_shader        = gcn_hw_create_shader;

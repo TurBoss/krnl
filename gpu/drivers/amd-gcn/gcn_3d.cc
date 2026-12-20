@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gcn_drv_internal.h"
+#include "drivers/amd-common/legacy_3d_draw.h"
 
 namespace fb::gcn {
 
@@ -614,220 +615,40 @@ void gcn_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
     for (uint32_t i = 0; i < 4u; ++i) d->tex_mip_off[u][i] = i + 1u < d->tex_mips[u] ? mip_off[i] : 0u;
 }
 
-bool gcn_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                             uint32_t z_vram_off, bool z_write,
-                             int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0,
-                             int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1,
-                             int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2) {
-    auto* d = reinterpret_cast<GcnDev*>(self);
-    if (!d->ring_ready || pitch_px == 0u || dst_vram_off >= d->base.vram_bytes) return false;
-    if (z_vram_off != 0xFFFFFFFFu && z_vram_off >= d->base.vram_bytes) return false;
+struct GcnDrawTraits {
+    using Dev = GcnDev;
+    static constexpr uint32_t kRingWaitDwords = 256u;
 
-    gcn_reserve_vb(d, 3u * 24u + 1024u);
-    volatile uint32_t* vb = nullptr;
-    const uint64_t vb_mc = gcn_alloc_vb(d, 3u * 24u, &vb);
-    const int32_t xs[3] = {x0, x1, x2};
-    const int32_t ys[3] = {y0, y1, y2};
-    const int32_t zs[3] = {z0, z1, z2};
-    const uint32_t cs[3] = {rgb0, rgb1, rgb2};
-    for (uint32_t i = 0; i < 3u; ++i) {
-        vb[i * 6u + 0u] = abi::cpu_to_le32(f2u(static_cast<float>(xs[i])));
-        vb[i * 6u + 1u] = abi::cpu_to_le32(f2u(static_cast<float>(ys[i])));
-        vb[i * 6u + 2u] = abi::cpu_to_le32(f2u(static_cast<float>(zs[i]) / 65535.0f));
-        vb[i * 6u + 3u] = abi::cpu_to_le32(f2u(1.0f));
-        vb[i * 6u + 4u] = abi::cpu_to_le32(cs[i]);
-        vb[i * 6u + 5u] = 0u;
+    static void reserve_vb(Dev* d, uint32_t bytes, uint32_t tex_count) {
+        const uint32_t extra = (tex_count == 0u) ? 1024u : (tex_count == 1u ? 132096u : 264192u);
+        gcn_reserve_vb(d, bytes + extra);
     }
-
-    if (!gcn_ring_wait_space(d, 256u)) return false;
-    gcn_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
-                      0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, vb_mc, 3u * 24u, 24u);
-    gcn_emit_draw(d, kVgtPrimTriList, 3u);
-    return true;
-}
-
-bool gcn_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                         uint32_t z_vram_off, bool z_write,
-                         uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                         int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
-                         int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
-                         int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2) {
-    auto* d = reinterpret_cast<GcnDev*>(self);
-    if (!d->ring_ready || pitch_px == 0u || tex_w == 0u || tex_h == 0u) return false;
-    if (dst_vram_off >= d->base.vram_bytes || tex_vram_off >= d->base.vram_bytes) return false;
-    if (z_vram_off != 0xFFFFFFFFu && z_vram_off >= d->base.vram_bytes) return false;
-
-    const float inv_uv = 1.0f / 65536.0f;
-    gcn_reserve_vb(d, 3u * 32u + 132096u);
-    volatile uint32_t* vb = nullptr;
-    const uint64_t vb_mc = gcn_alloc_vb(d, 3u * 32u, &vb);
-    const int32_t xs[3] = {x0, x1, x2}, ys[3] = {y0, y1, y2}, zs[3] = {z0, z1, z2};
-    const int32_t us[3] = {u0, u1, u2}, vs[3] = {v0, v1, v2}, qs[3] = {q0, q1, q2};
-    const uint32_t cs[3] = {rgb0, rgb1, rgb2};
-    for (uint32_t i = 0; i < 3u; ++i) {
-        vb[i * 8u + 0u] = abi::cpu_to_le32(f2u(static_cast<float>(xs[i])));
-        vb[i * 8u + 1u] = abi::cpu_to_le32(f2u(static_cast<float>(ys[i])));
-        vb[i * 8u + 2u] = abi::cpu_to_le32(f2u(static_cast<float>(zs[i]) / 65535.0f));
-        vb[i * 8u + 3u] = abi::cpu_to_le32(f2u((qs[i] != 0) ? (static_cast<float>(qs[i]) * inv_uv) : 1.0f));
-        vb[i * 8u + 4u] = abi::cpu_to_le32(cs[i]);
-        vb[i * 8u + 5u] = 0u;
-        vb[i * 8u + 6u] = abi::cpu_to_le32(f2u(static_cast<float>(us[i]) * inv_uv));
-        vb[i * 8u + 7u] = abi::cpu_to_le32(f2u(static_cast<float>(vs[i]) * inv_uv));
+    static uint64_t alloc_vb(Dev* d, uint32_t bytes, volatile uint32_t** out_cpu) {
+        return gcn_alloc_vb(d, bytes, out_cpu);
     }
-
-    if (!gcn_ring_wait_space(d, 256u)) return false;
-    gcn_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
-                      1u, tex_vram_off, tex_w, tex_h, 0u, 0u, 0u, 0u, vb_mc, 3u * 32u, 32u);
-    gcn_emit_draw(d, kVgtPrimTriList, 3u);
-    return true;
-}
-
-bool gcn_hw_draw_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                          uint32_t z_vram_off, bool z_write,
-                          uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                          const abi::GpuTexVertex3dZ* verts, uint32_t tri_count) {
-    auto* d = reinterpret_cast<GcnDev*>(self);
-    if (!d->ring_ready || !verts || tri_count == 0u || pitch_px == 0u || tex_w == 0u || tex_h == 0u) return false;
-    if (dst_vram_off >= d->base.vram_bytes || tex_vram_off >= d->base.vram_bytes) return false;
-    if (z_vram_off != 0xFFFFFFFFu && z_vram_off >= d->base.vram_bytes) return false;
-
-    const float inv_uv = 1.0f / 65536.0f;
-    const uint32_t max_batch = 512u;
-    uint32_t done = 0u;
-    while (done < tri_count) {
-        const uint32_t batch = (tri_count - done > max_batch) ? max_batch : (tri_count - done);
-        const uint32_t vcount = batch * 3u;
-        gcn_reserve_vb(d, vcount * 32u + 132096u);
-        volatile uint32_t* vb = nullptr;
-        const uint64_t vb_mc = gcn_alloc_vb(d, vcount * 32u, &vb);
-        for (uint32_t i = 0; i < vcount; ++i) {
-            const auto& v = verts[done * 3u + i];
-            vb[i * 8u + 0u] = abi::cpu_to_le32(f2u(static_cast<float>(v.x)));
-            vb[i * 8u + 1u] = abi::cpu_to_le32(f2u(static_cast<float>(v.y)));
-            vb[i * 8u + 2u] = abi::cpu_to_le32(f2u(static_cast<float>(v.z) / 65535.0f));
-            vb[i * 8u + 3u] = abi::cpu_to_le32(f2u((v.q != 0) ? (static_cast<float>(v.q) * inv_uv) : 1.0f));
-            vb[i * 8u + 4u] = abi::cpu_to_le32(v.rgb);
-            vb[i * 8u + 5u] = 0u;
-            vb[i * 8u + 6u] = abi::cpu_to_le32(f2u(static_cast<float>(v.u) * inv_uv));
-            vb[i * 8u + 7u] = abi::cpu_to_le32(f2u(static_cast<float>(v.v) * inv_uv));
-        }
-        if (!gcn_ring_wait_space(d, 256u)) return false;
+    static void copy_vb_dwords(volatile uint32_t* dst, const uint32_t* src, uint32_t dwords) {
+        gcn_copy_vb_dwords(dst, src, dwords);
+    }
+    static bool ring_wait_space(Dev* d, uint32_t dwords) {
+        return gcn_ring_wait_space(d, dwords);
+    }
+    static void emit_3d_state(Dev* d, uint32_t dst_vram_off, uint32_t pitch_px,
+                              uint32_t z_vram_off, bool z_write,
+                              uint32_t tex_count, uint32_t tex0_off, uint32_t tex0_w, uint32_t tex0_h,
+                              uint32_t tex1_off, uint32_t tex1_w, uint32_t tex1_h, uint32_t tex1_flags,
+                              uint64_t vb_mc, uint32_t vb_bytes, uint32_t stride_bytes) {
         gcn_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
-                          1u, tex_vram_off, tex_w, tex_h, 0u, 0u, 0u, 0u, vb_mc, vcount * 32u, 32u);
-        gcn_emit_draw(d, kVgtPrimTriList, vcount);
-        done += batch;
+                          tex_count, tex0_off, tex0_w, tex0_h,
+                          tex1_off, tex1_w, tex1_h, tex1_flags, vb_mc, vb_bytes, stride_bytes);
     }
-    return true;
-}
-
-bool gcn_hw_draw_dual_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                               uint32_t z_vram_off, bool z_write,
-                               uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
-                               uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
-                               uint32_t tex1_flags,
-                               const abi::GpuDualTexVertex3dZ* verts, uint32_t tri_count) {
-    auto* d = reinterpret_cast<GcnDev*>(self);
-    if (!d->ring_ready || !verts || tri_count == 0u || pitch_px == 0u) return false;
-    if (tex0_w == 0u || tex0_h == 0u || tex1_w == 0u || tex1_h == 0u) return false;
-    if (dst_vram_off >= d->base.vram_bytes || tex0_vram_off >= d->base.vram_bytes ||
-        tex1_vram_off >= d->base.vram_bytes) return false;
-    if (z_vram_off != 0xFFFFFFFFu && z_vram_off >= d->base.vram_bytes) return false;
-
-    const float inv_uv = 1.0f / 65536.0f;
-    const uint32_t max_batch = 384u;
-    uint32_t done = 0u;
-    while (done < tri_count) {
-        const uint32_t batch = (tri_count - done > max_batch) ? max_batch : (tri_count - done);
-        const uint32_t vcount = batch * 3u;
-        gcn_reserve_vb(d, vcount * 40u + 264192u);
-        volatile uint32_t* vb = nullptr;
-        const uint64_t vb_mc = gcn_alloc_vb(d, vcount * 40u, &vb);
-        for (uint32_t i = 0; i < vcount; ++i) {
-            const auto& v = verts[done * 3u + i];
-            vb[i * 10u + 0u] = abi::cpu_to_le32(f2u(static_cast<float>(v.x)));
-            vb[i * 10u + 1u] = abi::cpu_to_le32(f2u(static_cast<float>(v.y)));
-            vb[i * 10u + 2u] = abi::cpu_to_le32(f2u(static_cast<float>(v.z) / 65535.0f));
-            vb[i * 10u + 3u] = abi::cpu_to_le32(f2u((v.q != 0) ? (static_cast<float>(v.q) * inv_uv) : 1.0f));
-            vb[i * 10u + 4u] = abi::cpu_to_le32(v.rgb);
-            vb[i * 10u + 5u] = 0u;
-            vb[i * 10u + 6u] = abi::cpu_to_le32(f2u(static_cast<float>(v.u0) * inv_uv));
-            vb[i * 10u + 7u] = abi::cpu_to_le32(f2u(static_cast<float>(v.v0) * inv_uv));
-            vb[i * 10u + 8u] = abi::cpu_to_le32(f2u(static_cast<float>(v.u1) * inv_uv));
-            vb[i * 10u + 9u] = abi::cpu_to_le32(f2u(static_cast<float>(v.v1) * inv_uv));
-        }
-        if (!gcn_ring_wait_space(d, 256u)) return false;
-        gcn_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
-                          2u, tex0_vram_off, tex0_w, tex0_h,
-                          tex1_vram_off, tex1_w, tex1_h, tex1_flags, vb_mc, vcount * 40u, 40u);
+    static void emit_draw_tris(Dev* d, uint32_t vcount) {
         gcn_emit_draw(d, kVgtPrimTriList, vcount);
-        done += batch;
     }
-    return true;
-}
+    static void post_draw(Dev*) {}
+};
 
-bool gcn_hw_draw_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                            uint32_t z_vram_off, bool z_write,
-                            uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                            const abi::GpuWarpVtx1F* verts, uint32_t tri_count) {
-    auto* d = reinterpret_cast<GcnDev*>(self);
-    if (!d->ring_ready || !verts || tri_count == 0u || pitch_px == 0u || tex_w == 0u || tex_h == 0u) return false;
-    if (dst_vram_off >= d->base.vram_bytes || tex_vram_off >= d->base.vram_bytes) return false;
-    if (z_vram_off != 0xFFFFFFFFu && z_vram_off >= d->base.vram_bytes) return false;
-
-    const uint32_t max_batch = 512u;
-    uint32_t done = 0u;
-    while (done < tri_count) {
-        const uint32_t batch = (tri_count - done > max_batch) ? max_batch : (tri_count - done);
-        const uint32_t vcount = batch * 3u;
-        const uint32_t total_dw = vcount * 8u;
-        gcn_reserve_vb(d, total_dw * 4u + 132096u);
-        volatile uint32_t* vb = nullptr;
-        const uint64_t vb_mc = gcn_alloc_vb(d, total_dw * 4u, &vb);
-        const auto* src = reinterpret_cast<const uint32_t*>(verts + done * 3u);
-        gcn_copy_vb_dwords(vb, src, total_dw);
-
-        if (!gcn_ring_wait_space(d, 256u)) return false;
-        gcn_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
-                          1u, tex_vram_off, tex_w, tex_h, 0u, 0u, 0u, 0u, vb_mc, total_dw * 4u, 32u);
-        gcn_emit_draw(d, kVgtPrimTriList, vcount);
-        done += batch;
-    }
-    return true;
-}
-
-bool gcn_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                 uint32_t z_vram_off, bool z_write,
-                                 uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
-                                 uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
-                                 uint32_t tex1_flags,
-                                 const abi::GpuWarpVtx2F* verts, uint32_t tri_count) {
-    auto* d = reinterpret_cast<GcnDev*>(self);
-    if (!d->ring_ready || !verts || tri_count == 0u || pitch_px == 0u) return false;
-    if (tex0_w == 0u || tex0_h == 0u || tex1_w == 0u || tex1_h == 0u) return false;
-    if (dst_vram_off >= d->base.vram_bytes || tex0_vram_off >= d->base.vram_bytes ||
-        tex1_vram_off >= d->base.vram_bytes) return false;
-    if (z_vram_off != 0xFFFFFFFFu && z_vram_off >= d->base.vram_bytes) return false;
-
-    const uint32_t max_batch = 384u;
-    uint32_t done = 0u;
-    while (done < tri_count) {
-        const uint32_t batch = (tri_count - done > max_batch) ? max_batch : (tri_count - done);
-        const uint32_t vcount = batch * 3u;
-        const uint32_t total_dw = vcount * 10u;
-        gcn_reserve_vb(d, total_dw * 4u + 264192u);
-        volatile uint32_t* vb = nullptr;
-        const uint64_t vb_mc = gcn_alloc_vb(d, total_dw * 4u, &vb);
-        const auto* src = reinterpret_cast<const uint32_t*>(verts + done * 3u);
-        gcn_copy_vb_dwords(vb, src, total_dw);
-
-        if (!gcn_ring_wait_space(d, 256u)) return false;
-        gcn_emit_3d_state(d, dst_vram_off, pitch_px, z_vram_off, z_write,
-                          2u, tex0_vram_off, tex0_w, tex0_h,
-                          tex1_vram_off, tex1_w, tex1_h, tex1_flags, vb_mc, total_dw * 4u, 40u);
-        gcn_emit_draw(d, kVgtPrimTriList, vcount);
-        done += batch;
-    }
-    return true;
+void gcn_bind_3d_draw_hooks(FbDev& base) {
+    amd_common::amd_pm4_bind_draw_hooks<GcnDrawTraits>(base);
 }
 
 bool gcn_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,

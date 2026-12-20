@@ -6,10 +6,13 @@
 #include "abi/endian.h"
 #include "abi/platform.h"
 #include "common/klog.h"
+#include "drivers/common/sunxi_de2.h"
 #include "drivers/fb_drv.h"
 
 namespace fb {
 namespace {
+
+using namespace fb::sunxi_de2;
 
 // Sub-block offsets within the D1 6 MiB display MMIO window (0x05000000..0x055FFFFF).
 constexpr uint32_t kDeTopOff    = 0x000000u; // DE2 top clock/reset/mux
@@ -26,37 +29,6 @@ constexpr uint32_t kDeHclkGate  = 0x04u;
 constexpr uint32_t kDeAhbReset  = 0x08u;
 constexpr uint32_t kDeSclkDiv   = 0x0Cu;
 constexpr uint32_t kDeTconMux   = 0x10u;
-
-// DE2 Mixer0 Global registers (+0x0000 relative to Mixer0)
-constexpr uint32_t kGlbCtl      = 0x0000u;
-constexpr uint32_t kGlbDbuffer  = 0x0008u;
-constexpr uint32_t kGlbSize     = 0x000Cu;
-
-// DE2 Mixer0 Blender registers (+0x1000 relative to Mixer0)
-constexpr uint32_t kBldFillCtl  = 0x1000u;
-constexpr uint32_t kBldChIsize0 = 0x1008u;
-constexpr uint32_t kBldChOff0   = 0x100Cu;
-constexpr uint32_t kBldRoute    = 0x1080u;
-constexpr uint32_t kBldPremul   = 0x1084u;
-constexpr uint32_t kBldBkColor  = 0x1088u;
-constexpr uint32_t kBldOutSize  = 0x108Cu;
-constexpr uint32_t kBldMode0    = 0x1090u;
-constexpr uint32_t kBldOutCtl   = 0x10FCu;
-
-// DE2 Mixer0 UI Channel 1 registers (+0x3000 relative to Mixer0)
-constexpr uint32_t kUiBase      = 0x3000u;
-constexpr uint32_t kUiAttrCtl   = kUiBase + 0x00u;
-constexpr uint32_t kUiMbSize    = kUiBase + 0x04u;
-constexpr uint32_t kUiCoor      = kUiBase + 0x08u;
-constexpr uint32_t kUiPitch     = kUiBase + 0x0Cu;
-constexpr uint32_t kUiTopLaddr  = kUiBase + 0x10u;
-constexpr uint32_t kUiBotLaddr  = kUiBase + 0x14u;
-constexpr uint32_t kUiFillColor = kUiBase + 0x18u;
-constexpr uint32_t kUiTopHaddr  = kUiBase + 0x80u;
-constexpr uint32_t kUiBotHaddr  = kUiBase + 0x84u;
-constexpr uint32_t kUiOvlSize   = kUiBase + 0x88u;
-
-constexpr uint32_t kDe2FmtXrgb8888 = 4u << 8;
 
 // TCON-TOP registers (+0x460000)
 constexpr uint32_t kTconTopPortSel = 0x1Cu;
@@ -136,33 +108,12 @@ struct SunxiDe2 {
     volatile uint32_t* hdmi_phy = nullptr;
     uint64_t fb_pa = 0;
 
-    static uint32_t rd32(volatile uint32_t* base, uint32_t off) {
-        return abi::le32_to_cpu(base[off / 4u]);
-    }
-    static void wr32(volatile uint32_t* base, uint32_t off, uint32_t val) {
-        base[off / 4u] = abi::cpu_to_le32(val);
-    }
     static void wr8(volatile uint8_t* base, uint32_t off, uint8_t val) {
         base[off] = val;
     }
 
-    static void dma_fence() {
-#if defined(__riscv)
-        asm volatile("fence rw, ow" ::: "memory");
-#elif defined(__aarch64__)
-        asm volatile("dsb oshst" ::: "memory");
-#else
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-#endif
-    }
-
     bool wait_dbuffer_idle() const {
-        if (!mixer0) return false;
-        for (uint32_t ms = 0; ms < 50u; ++ms) {
-            if (!(rd32(mixer0, kGlbDbuffer) & 1u)) return true;
-            if (ring) usr::sleep_ms(*ring, 1);
-        }
-        return !(rd32(mixer0, kGlbDbuffer) & 1u);
+        return sunxi_de2::wait_dbuffer_idle(mixer0, ring, 50u);
     }
 
     void init_de_top() {
@@ -183,7 +134,7 @@ struct SunxiDe2 {
         wr32(mixer0, kGlbSize, size);
 
         // UI Channel 1 (layer 0 = XRGB8888 full-screen scanout, layers 1..3 disabled).
-        wr32(mixer0, kUiAttrCtl, 1u | kDe2FmtXrgb8888 | (0xFFu << 24));
+        wr32(mixer0, kUiAttrCtl, 1u | kXrgb8888 | (0xFFu << 24));
         wr32(mixer0, kUiMbSize, size);
         wr32(mixer0, kUiCoor, 0u);
         wr32(mixer0, kUiPitch, pitch);
@@ -306,10 +257,7 @@ bool de2_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     if (static_cast<uint64_t>(vram_off) + self->fb_bytes > self->vram_bytes) return false;
 
     const uint64_t pa = g_de2.fb_pa + vram_off;
-    SunxiDe2::dma_fence();
-    SunxiDe2::wr32(g_de2.mixer0, kUiTopLaddr, static_cast<uint32_t>(pa));
-    SunxiDe2::wr32(g_de2.mixer0, kUiTopHaddr, static_cast<uint32_t>((pa >> 32) & 0xFFu));
-    SunxiDe2::wr32(g_de2.mixer0, kGlbDbuffer, 1u);
+    commit_scanout(g_de2.mixer0, pa, true);
     if (vsync) (void)g_de2.wait_dbuffer_idle();
     return true;
 }

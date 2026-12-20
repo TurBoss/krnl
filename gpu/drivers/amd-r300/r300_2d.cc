@@ -190,11 +190,4 @@ bool r300_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
 }
 
 // --- 3D State Setters ---
-void r300_hw_set_3d_state(FbDev* self, uint32_t state_flags,
-                          uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) {
-    auto* d = reinterpret_cast<R300Dev*>(self);
-    d->state_flags = state_flags;
-    d->sc_x = sx; d->sc_y = sy; d->sc_w = sw; d->sc_h = sh;
-}
-
 } // namespace fb::r300

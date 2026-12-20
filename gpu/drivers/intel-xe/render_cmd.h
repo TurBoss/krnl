@@ -23,7 +23,6 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt);
 void fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes);
 void fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32_t border_off);
 uint32_t border_color(Batch& b, const P::Sampler& s, const HwSurf& t);
-uint32_t scratch_code(uint32_t bytes);
 gx::T3DSTATE_SAMPLE_PATTERN sample_pattern();
 
 // render_depth.cc

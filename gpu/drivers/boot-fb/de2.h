@@ -6,6 +6,7 @@
 
 #include "abi/platform.h"
 #include "common/klog.h"
+#include "drivers/common/sunxi_de2.h"
 #include "drivers/fb_drv.h"
 
 namespace fb::de2 {
@@ -13,25 +14,29 @@ namespace fb::de2 {
 // DE2.0 specification §5.10.6 and §5.10.8. U-Boot routes mixer 1's
 // first UI channel to blender input 0. Leave timing and routing intact.
 struct Mixer {
-    static constexpr uint32_t kControl = 0, kDoubleBuffer = 8, kSize = 12;
-    static constexpr uint32_t kBlend = 0x1000, kRoute = 0x1080, kOutput = 0x108c, kOutControl = 0x10fc;
-    static constexpr uint32_t kUi = 0x3000, kAddress = kUi + 0x10, kHigh = kUi + 0x80, kOverlay = kUi + 0x88;
-    static constexpr uint32_t kXrgb8888 = 4u << 8;
+    static constexpr uint32_t kControl = sunxi_de2::kGlbCtl;
+    static constexpr uint32_t kDoubleBuffer = sunxi_de2::kGlbDbuffer;
+    static constexpr uint32_t kSize = sunxi_de2::kGlbSize;
+    static constexpr uint32_t kBlend = sunxi_de2::kBldFillCtl;
+    static constexpr uint32_t kRoute = sunxi_de2::kBldRoute;
+    static constexpr uint32_t kOutput = sunxi_de2::kBldOutSize;
+    static constexpr uint32_t kOutControl = sunxi_de2::kBldOutCtl;
+    static constexpr uint32_t kUi = sunxi_de2::kUiBase;
+    static constexpr uint32_t kAddress = sunxi_de2::kUiTopLaddr;
+    static constexpr uint32_t kHigh = sunxi_de2::kUiTopHaddr;
+    static constexpr uint32_t kOverlay = sunxi_de2::kUiOvlSize;
+    static constexpr uint32_t kXrgb8888 = sunxi_de2::kXrgb8888;
 
     volatile uint32_t* regs;
     abi::IoRing* ring;
     bool failed;
     uint32_t queued = 0;
 
-    uint32_t read(uint32_t offset) const { return abi::le32_to_cpu(regs[offset / 4]); }
-    void write(uint32_t offset, uint32_t value) { regs[offset / 4] = abi::cpu_to_le32(value); }
+    uint32_t read(uint32_t offset) const { return sunxi_de2::rd32(regs, offset); }
+    void write(uint32_t offset, uint32_t value) { sunxi_de2::wr32(regs, offset, value); }
 
     bool idle() const {
-        for (unsigned ms = 0; ms < 100; ++ms) {
-            if (!(read(kDoubleBuffer) & 1u)) return true;
-            usr::sleep_ms(*ring, 1);
-        }
-        return !(read(kDoubleBuffer) & 1u);
+        return sunxi_de2::wait_dbuffer_idle(regs, ring, 100u);
     }
 
     bool frame(unsigned slot, abi::ScanoutOp op, uint64_t& address) {
@@ -72,11 +77,7 @@ struct Mixer {
     // The mixer latches shadow registers at a frame boundary. Even a
     // non-vsync request cannot release the old frame before that latch.
     void submit(uint32_t addr) {
-#if defined(__aarch64__)
-        asm volatile("dsb oshst" ::: "memory");
-#endif
-        write(kAddress, addr);
-        write(kDoubleBuffer, 1);
+        sunxi_de2::commit_scanout(regs, addr, false);
     }
 
     bool latch(uint32_t addr) {

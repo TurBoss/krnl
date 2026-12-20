@@ -17,10 +17,6 @@ namespace {
 
 using namespace gx60;
 
-constexpr uint32_t kEdgeVb = 30;      // vertex buffer slot of the polygon edge flags
-constexpr uint32_t kConstVb = 31;     // of constant attributes and the element with the vertex and instance id
-static_assert(P::kMaxVertexBuffers <= kEdgeVb);
-constexpr uint32_t kSlotBytes = 16;   // constant attribute bytes per location
 constexpr uint32_t kRectList = 15;    // 3DPRIM_RECTLIST
 constexpr uint32_t kClInvocations = 0x2338, kSoPrimsWritten = 0x2288;
 
@@ -34,8 +30,7 @@ const Limits& limits(const Device& d) { return kLimits[d.chip->gt - 1]; }
 
 // Writes after the pipeline go to addr, relative to the batch when local.
 void flush(Batch& b, PIPE_CONTROL pc, uint64_t addr = 0, bool local = false) {
-    if (pc.PostSyncOperation) pc.DestinationAddressType = PIPE_CONTROL::DAT_GGTT, pc.Address = addr;
-    if (uint32_t* p = put_cmd(b, pc); p && local) b.reloc_cmd(p + 2);
+    emit_pipe_control(b, pc, addr, local);
 }
 
 // Has to come before flushes of the render cache and depth stalls, also those of state commands (V2P1 1.7.4, workarounds).
@@ -214,15 +209,8 @@ void snb::fill_sampler(uint32_t* p, const P::Sampler& s, const HwSurf& t, uint32
 
 // Flush, then the state base addresses of the batch, then nothing cached from before is valid
 void snb::emit_base(Batch& b) {
-    constexpr uint32_t kTop = 0xfffff000;
     end_of_pipe(b);
-    STATE_BASE_ADDRESS a;
-    a.GeneralStateBaseAddressModifyEnable = a.SurfaceStateBaseAddressModifyEnable = a.DynamicStateBaseAddressModifyEnable = true;
-    a.IndirectObjectBaseAddressModifyEnable = a.InstructionBaseAddressModifyEnable = true;
-    a.GeneralStateAccessUpperBoundModifyEnable = a.DynamicStateAccessUpperBoundModifyEnable = true;
-    a.IndirectObjectAccessUpperBoundModifyEnable = a.InstructionAccessUpperBoundModifyEnable = true;
-    a.DynamicStateAccessUpperBound = kTop; // without a bound border colours are rejected
-    if (uint32_t* p = put_cmd(b, a)) b.reloc_cmd(p + 2), b.reloc_cmd(p + 3);
+    emit_state_base_address<STATE_BASE_ADDRESS>(b);
     PIPE_CONTROL inv;
     inv.InstructionCacheInvalidateEnable = inv.TextureCacheInvalidationEnable = true;
     inv.ConstantCacheInvalidationEnable = inv.StateCacheInvalidationEnable = inv.VFCacheInvalidationEnable = true;
@@ -230,18 +218,6 @@ void snb::emit_base(Batch& b) {
 }
 
 namespace {
-
-uint32_t scratch_code(uint32_t bytes) { return static_cast<uint32_t>(__builtin_ctz(bytes)) - 10; } // 1 KiB << code
-
-uint32_t cull_mode(abi::PipeCull c) {
-    switch (c) {
-    case abi::PipeCull::kNone: return T3DSTATE_SF::CULLMODE_NONE;
-    case abi::PipeCull::kFront: return T3DSTATE_SF::CULLMODE_FRONT;
-    case abi::PipeCull::kBack: return T3DSTATE_SF::CULLMODE_BACK;
-    case abi::PipeCull::kFrontAndBack: return T3DSTATE_SF::CULLMODE_BOTH;
-    }
-    return T3DSTATE_SF::CULLMODE_NONE;
-}
 
 // What all draws of a batch share besides the targets
 void emit_shared(Batch& b, const DrawSetup& s, uint32_t pixel) {
@@ -257,21 +233,6 @@ void emit_shared(Batch& b, const DrawSetup& s, uint32_t pixel) {
     ms.Sample2XOffset = at[2][0], ms.Sample2YOffset = at[2][1], ms.Sample3XOffset = at[3][0], ms.Sample3YOffset = at[3][1];
     put_cmd(b, ms);
 
-}
-
-void put_vb(Batch& b, uint32_t slot, const HwVb& v) {
-    VERTEX_BUFFER_STATE x;
-    x.VertexBufferIndex = slot, x.BufferPitch = v.stride, x.NullVertexBuffer = !v.size;
-    if (!x.NullVertexBuffer) x.BufferStartingAddress = v.addr, x.EndAddress = v.addr + v.size - 1;
-    if (v.divisor) x.BufferAccessType = VERTEX_BUFFER_STATE::INSTANCEDATA, x.InstanceDataStepRate = v.divisor;
-    if (uint32_t* p = put_cmd(b, x); p && v.local) b.reloc_cmd(p + 1), b.reloc_cmd(p + 2);
-}
-
-void put_element(Batch& b, uint32_t vb, uint32_t format, uint32_t offset, const uint32_t c[4], bool edge = false) {
-    VERTEX_ELEMENT_STATE e;
-    e.Valid = true, e.VertexBufferIndex = vb, e.SourceElementFormat = format, e.SourceElementOffset = offset, e.EdgeFlagEnable = edge;
-    e.Component0Control = c[0], e.Component1Control = c[1], e.Component2Control = c[2], e.Component3Control = c[3];
-    put_cmd(b, e);
 }
 
 // The vertex shader must not take URB space of the geometry shader without a draw in between that has the URB for itself
@@ -290,11 +251,12 @@ void emit_gs_fence(Batch& b) {
     T3DSTATE_VERTEX_BUFFERS vbs;
     vbs.DWordLength = VERTEX_BUFFER_STATE::kLength + 1 - T3DSTATE_VERTEX_BUFFERS::kBias;
     put_cmd(b, vbs);
-    put_vb(b, kConstVb, {});
+    put_vb_gen67<VERTEX_BUFFER_STATE>(b, kConstVb, {});
     T3DSTATE_VERTEX_ELEMENTS ves;
     ves.DWordLength = VERTEX_ELEMENT_STATE::kLength * 2 + 1 - T3DSTATE_VERTEX_ELEMENTS::kBias;
     put_cmd(b, ves);
-    put_element(b, kConstVb, kRgba32Float, 0, header), put_element(b, kConstVb, kRgba32Float, 0, position);
+    put_vertex_element<VERTEX_ELEMENT_STATE>(b, kConstVb, kRgba32Float, 0, header);
+    put_vertex_element<VERTEX_ELEMENT_STATE>(b, kConstVb, kRgba32Float, 0, position);
     T3DPRIMITIVE p;
     p.PrimitiveTopologyType = kPointList, p.VertexAccessType = T3DPRIMITIVE::SEQUENTIAL;
     p.VertexCountPerInstance = p.InstanceCount = 1;
@@ -354,17 +316,11 @@ void emit_depth(Batch& b, const DrawSetup& s) {
 void emit_viewports(Batch& b, const DrawSetup& s) {
     constexpr float kGuardband = 8192.0f;
     struct SfClip : SF_VIEWPORT, CLIP_VIEWPORT {};
-    const bool clamp = s.rs.flags & abi::kPipeRsDepthClamp;
     T3DSTATE_VIEWPORT_STATE_POINTERS p;
     p.CLIPViewportStateChange = p.SFViewportStateChange = p.CCViewportStateChange = 1;
     p.PointertoCLIP_VIEWPORT = b.states_of(s.views, 32, [&](uint32_t i) -> CLIP_VIEWPORT { return sf_viewport<SfClip>(s, s.view[i].vp, kGuardband); });
     p.PointertoSF_VIEWPORT = b.states_of(s.views, 32, [&](uint32_t i) -> SF_VIEWPORT { return sf_viewport<SfClip>(s, s.view[i].vp, kGuardband); });
-    p.PointertoCC_VIEWPORT = b.states_of(s.views, 32, [&](uint32_t i) {
-        const P::Viewport& v = s.view[i].vp;
-        CC_VIEWPORT cc;
-        cc.MinimumDepth = clamp ? minf(v.znear, v.zfar) : 0.0f, cc.MaximumDepth = clamp ? maxf(v.znear, v.zfar) : 1.0f;
-        return cc;
-    });
+    p.PointertoCC_VIEWPORT = b.states_of(s.views, 32, [&](uint32_t i) { return cc_viewport<CC_VIEWPORT>(s, i); });
     put_cmd(b, p);
     T3DSTATE_SCISSOR_STATE_POINTERS scp;
     scp.ScissorRectPointer = b.states_of(s.views, 64, [&](uint32_t i) { return scissor_rect<SCISSOR_RECT>(s.view[i], true); });
@@ -391,46 +347,16 @@ DEPTH_STENCIL_STATE op_depth(const DrawSetup& s, HizOp op) {
 
 bool emit_blend(Batch& b, const DrawSetup& s, const HizOp* op) {
     constexpr uint32_t kEntry = BLEND_STATE_ENTRY::kLength;
-    const bool a2c = s.ms.alpha_to_coverage, to_one = s.ms.alpha_to_one;
     const uint32_t n = s.nrt ? s.nrt : 1;
     uint32_t* q = nullptr;
     T3DSTATE_CC_STATE_POINTERS p;
     p.BLEND_STATEChange = p.DEPTH_STENCIL_STATEChange = p.ColorCalcStatePointerValid = true;
     p.PointertoBLEND_STATE = b.alloc(4 * kEntry * n, 64, &q);
     if (!q) return false;
-    for (uint32_t i = 0; i < n; ++i) {
-        BLEND_STATE_ENTRY e;
-        if (i < s.nrt) {
-            blend_entry(e, s.blend[i], s.rt[i].integer, s.rt_alpha_one[i], to_one);
-            e.IndependentAlphaBlendEnable = indep_alpha(s.blend[i]);
-        } else {
-            e.WriteDisableRed = e.WriteDisableGreen = e.WriteDisableBlue = e.WriteDisableAlpha = true;
-        }
-        e.AlphaToCoverageEnable = a2c, e.AlphaToOneEnable = to_one;
-        e.pack(q + kEntry * i);
-    }
-    COLOR_CALC_STATE cc;
-    cc.BlendConstantColorRed = s.blend_color[0], cc.BlendConstantColorGreen = s.blend_color[1];
-    cc.BlendConstantColorBlue = s.blend_color[2], cc.BlendConstantColorAlpha = s.blend_color[3];
-    cc.StencilReferenceValue = s.ds.front.ref, cc.BackfaceStencilReferenceValue = s.ds.back.ref;
-    p.ColorCalcStatePointer = b.state_of(cc, 64);
-
-    DEPTH_STENCIL_STATE ds;
-    ds.DepthTestEnable = s.has_depth && s.ds.depth_test;
-    ds.DepthBufferWriteEnable = ds.DepthTestEnable && s.ds.depth_write;
-    ds.DepthTestFunction = cmp_func(s.ds.depth_func, kCmp);
-    if (s.ds.stencil && (s.has_stencil || (s.has_depth && one_buffer(s.depth)))) {
-        const P::Stencil &f = s.ds.front, &k = s.ds.back;
-        ds.StencilTestEnable = ds.DoubleSidedStencilEnable = true;
-        ds.StencilBufferWriteEnable = f.writemask || k.writemask;
-        ds.StencilTestFunction = cmp_func(f.func, kCmp), ds.BackfaceStencilTestFunction = cmp_func(k.func, kCmp);
-        ds.StencilFailOp = stencil_op(f.fail), ds.BackfaceStencilFailOp = stencil_op(k.fail);
-        ds.StencilPassDepthFailOp = stencil_op(f.zfail), ds.BackfaceStencilPassDepthFailOp = stencil_op(k.zfail);
-        ds.StencilPassDepthPassOp = stencil_op(f.zpass), ds.BackfaceStencilPassDepthPassOp = stencil_op(k.zpass);
-        ds.StencilTestMask = f.mask, ds.BackfaceStencilTestMask = k.mask;
-        ds.StencilWriteMask = f.writemask, ds.BackfaceStencilWriteMask = k.writemask;
-    }
-    p.PointertoDEPTH_STENCIL_STATE = b.state_of(op ? op_depth(s, *op) : ds, 64);
+    fill_blend_entries<BLEND_STATE_ENTRY>(q, s, n);
+    p.ColorCalcStatePointer = b.state_of(fill_color_calc<COLOR_CALC_STATE>(s), 64);
+    const bool stencil_on = s.ds.stencil && (s.has_stencil || (s.has_depth && one_buffer(s.depth)));
+    p.PointertoDEPTH_STENCIL_STATE = b.state_of(op ? op_depth(s, *op) : fill_depth_stencil<DEPTH_STENCIL_STATE>(s, stencil_on), 64);
     put_cmd(b, p);
     return !b.oom;
 }
@@ -538,20 +464,7 @@ void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageSt
 // op: a rectangle in pixels, for which clipping and the viewport are off (V2P1, RECTLIST)
 bool emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last, bool op) {
     const eu::Program& fs = s.fs->prog;
-    const bool last_pv = !(s.rs.flags & abi::kPipeRsFlatFirst), multisample = s.samples > 1 && (s.rs.flags & abi::kPipeRsMultisample);
-    T3DSTATE_CLIP c;
-    c.ClipEnable = c.GuardbandClipTestEnable = true, c.StatisticsEnable = s.statistics;
-    c.APIMode = s.rs.flags & abi::kPipeRsClipHalfZ ? T3DSTATE_CLIP::APIMODE_D3D : T3DSTATE_CLIP::APIMODE_OGL;
-    c.ViewportXYClipTestEnable = !points_or_lines(s), c.ViewportZClipTestEnable = !(s.rs.flags & abi::kPipeRsDepthClamp);
-    c.MinimumPointWidth = kMinPointSize, c.MaximumPointWidth = kMaxPointSize;
-    c.UserClipDistanceClipTestEnableBitmask = s.rs.clip_mask & last.clip_mask;
-    c.UserClipDistanceCullTestEnableBitmask = last.cull_mask;
-    c.NonPerspectiveBarycentricEnable = (fs.bary_mask & kBaryNonPersp) != 0;
-    c.ForceZeroRTAIndexEnable = s.layers == 1 || !last.layer;
-    c.MaximumVPIndex = last.viewport ? s.views - 1 : 0; // indices above it read as 0
-    if (s.rs.flags & abi::kPipeRsDiscard) c.ClipMode = T3DSTATE_CLIP::CLIPMODE_REJECT_ALL;
-    c.TriangleStripListProvokingVertexSelect = last_pv ? 2 : 0, c.TriangleFanProvokingVertexSelect = last_pv ? 2 : 1;
-    c.LineStripListProvokingVertexSelect = last_pv ? 1 : 0;
+    T3DSTATE_CLIP c = fill_clip_state<T3DSTATE_CLIP>(s, last);
     if (op) c = {}, c.ForceZeroRTAIndexEnable = true;
     put_cmd(b, c);
 
@@ -567,40 +480,12 @@ bool emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last, bool op)
         put_cmd(b, f);
         return true;
     }
-    f.ViewportTransformEnable = true, f.StatisticsEnable = s.statistics;
-    f.FrontWinding = s.rs.flags & abi::kPipeRsFrontCcw ? T3DSTATE_SF::FRONTWINDING_CCW : T3DSTATE_SF::FRONTWINDING_CW;
-    f.CullMode = cull_mode(s.rs.cull), f.ScissorRectangleEnable = true;
-    f.FrontFaceFillMode = fill_mode(s.rs.poly_front), f.BackFaceFillMode = fill_mode(s.rs.poly_back);
-    f.GlobalDepthOffsetEnableSolid = s.rs.flags & abi::kPipeRsOffsetFill;
-    f.GlobalDepthOffsetEnableWireframe = s.rs.flags & abi::kPipeRsOffsetLine;
-    f.GlobalDepthOffsetEnablePoint = s.rs.flags & abi::kPipeRsOffsetPoint;
-    f.GlobalDepthOffsetConstant = s.rs.offset_units * 2.0f, f.GlobalDepthOffsetScale = s.rs.offset_factor;
-    f.GlobalDepthOffsetClamp = s.rs.offset_clamp;
-    if (multisample) f.MultisampleRasterizationMode = T3DSTATE_SF::MSRASTMODE_ON_PATTERN;
-    const bool smooth = (s.rs.flags & abi::kPipeRsLineSmooth) && !multisample;
-    f.AntialiasingEnable = smooth, f.AALineDistanceMode = T3DSTATE_SF::AALINEDISTANCE_TRUE;
-    f.LineEndCapAntialiasingRegionWidth = smooth ? T3DSTATE_SF::_10pixels : T3DSTATE_SF::_05pixels;
-    const float width = smooth || multisample ? s.rs.line_width : roundf_(s.rs.line_width);
-    f.LineWidth = width < 1.5f && !multisample ? 0.0f : minf(width, kMaxLineWidth); // 0: one pixel wide
-    const bool prog = (s.rs.flags & abi::kPipeRsProgPointSize) && last.point_size;
-    f.PointWidthSource = prog ? T3DSTATE_SF::Vertex : T3DSTATE_SF::State;
-    f.PointWidth = clampf(s.rs.point_size, kMinPointSize, kMaxPointSize);
-    f.TriangleStripListProvokingVertexSelect = c.TriangleStripListProvokingVertexSelect;
-    f.TriangleFanProvokingVertexSelect = c.TriangleFanProvokingVertexSelect;
-    f.LineStripListProvokingVertexSelect = c.LineStripListProvokingVertexSelect;
+    fill_sf_raster(f, s, last, c.TriangleStripListProvokingVertexSelect,
+                   c.TriangleFanProvokingVertexSelect, c.LineStripListProvokingVertexSelect,
+                   T3DSTATE_SF::MSRASTMODE_ON_PATTERN);
     put_cmd(b, f);
-    if (s.rs.flags & abi::kPipeRsPolyStipple) {
-        T3DSTATE_POLY_STIPPLE_PATTERN pp;
-        const bool ll = s.rs.flags & abi::kPipeRsFragCoordLowerLeft;
-        for (uint32_t k = 0; k < 32; ++k) pp.PatternRow[k] = s.rs.poly_stipple[(ll ? s.fb_height - 1 - k : k) & 31];
-        put_cmd(b, pp);
-    }
-    if (s.rs.flags & abi::kPipeRsLineStipple) {
-        T3DSTATE_LINE_STIPPLE ls;
-        ls.LineStipplePattern = s.rs.line_pattern, ls.LineStippleRepeatCount = s.rs.line_factor;
-        ls.LineStippleInverseRepeatCount = 1.0f / static_cast<float>(s.rs.line_factor);
-        put_cmd(b, ls);
-    }
+    if (s.rs.flags & abi::kPipeRsPolyStipple) emit_poly_stipple<T3DSTATE_POLY_STIPPLE_PATTERN>(b, s);
+    if (s.rs.flags & abi::kPipeRsLineStipple) emit_line_stipple<T3DSTATE_LINE_STIPPLE>(b, s);
     return true;
 }
 
@@ -654,47 +539,8 @@ void emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
 }
 
 void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
-    constexpr uint32_t kSrc = 1, k0 = 2, k1f = 3, k1i = 4, kVid = 5, kIid = 6; // VFCOMP_STORE_*
-    constexpr uint32_t kRgba32Uint = 2, kRg32Uint = 135, kR8Uint = 323;
-    HwVb cvb;
-    cvb.local = true, cvb.size = P::kMaxAttribs * kSlotBytes;
-    cvb.addr = b.put(s.elem_const, cvb.size, 64);
-
-    const auto nattr = static_cast<uint32_t>(vs.vs_attrs.size());
-    const bool ids = vs.vertex_id || vs.instance_id || !nattr; // at least one element
-    uint32_t used = 0;
-    for (const eu::VsAttr& a : vs.vs_attrs)
-        if (a.index < P::kMaxAttribs && s.elem_valid[a.index]) used |= 1u << s.elem[a.index].vb;
-    const uint32_t nvb = static_cast<uint32_t>(__builtin_popcount(used)) + 1 + s.edge_flags;
-    T3DSTATE_VERTEX_BUFFERS vbs;
-    vbs.DWordLength = VERTEX_BUFFER_STATE::kLength * nvb + 1 - T3DSTATE_VERTEX_BUFFERS::kBias;
-    put_cmd(b, vbs);
-    for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i)
-        if (used >> i & 1) put_vb(b, i, s.vb[i]);
-    if (s.edge_flags) put_vb(b, kEdgeVb, s.edge);
-    put_vb(b, kConstVb, cvb);
-
-    T3DSTATE_VERTEX_ELEMENTS ves;
-    ves.DWordLength = VERTEX_ELEMENT_STATE::kLength * (nattr + ids + s.edge_flags) + 1 - T3DSTATE_VERTEX_ELEMENTS::kBias;
-    put_cmd(b, ves);
-    for (const eu::VsAttr& a : vs.vs_attrs) {
-        uint32_t c[4] = {kSrc, kSrc, kSrc, kSrc};
-        if (a.index < P::kMaxAttribs && s.elem_valid[a.index]) {
-            const HwElem& h = s.elem[a.index];
-            for (uint32_t k = h.comps; k < 4; ++k) c[k] = k < 3 ? k0 : h.integer ? k1i : k1f;
-            put_element(b, h.vb, h.format, h.offset, c);
-        } else {
-            put_element(b, kConstVb, kRgba32Uint, (a.index < P::kMaxAttribs ? a.index : 0) * kSlotBytes, c);
-        }
-    }
-    if (ids) {
-        const uint32_t c[4] = {k0, k0, vs.vertex_id ? kVid : k0, vs.instance_id ? kIid : k0};
-        put_element(b, kConstVb, kRg32Uint, 0, c);
-    }
-    if (s.edge_flags) { // has to be the last element
-        const uint32_t c[4] = {kSrc, k0, k0, k0};
-        put_element(b, kEdgeVb, kR8Uint, 0, c, true);
-    }
+    emit_vertex_fetch_gen67<T3DSTATE_VERTEX_BUFFERS, VERTEX_BUFFER_STATE,
+                            T3DSTATE_VERTEX_ELEMENTS, VERTEX_ELEMENT_STATE>(b, s, vs);
 }
 
 // DevSNBCO+: set where hierarchical depth is on without depth statistics and operation, only with an idle pipeline (V2P1,

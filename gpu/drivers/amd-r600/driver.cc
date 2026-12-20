@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "r600_internal.h"
+#include "drivers/amd-common/legacy_3d_draw.h"
 #include "drivers/common/legacy_3d.h"
 
 namespace fb::r600 {
@@ -47,11 +48,7 @@ bool r600_ring_init(R600Dev* d) {
     (void)r32(d, kRegGrbmSoftReset);
     spin_delay(5000u);
 
-    auto* ring_mem = reinterpret_cast<volatile uint32_t*>(d->ring_va);
-    for (uint32_t i = 0; i < kRingDwords; ++i) ring_mem[i] = abi::cpu_to_le32(pm4_type2());
-
-    auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
-    for (uint32_t i = 0; i < 64u; ++i) wb[i] = 0u;
+    amd_common::cp_ring_clear(d->ring_va, kRingDwords, d->wb_va, 64u);
 
     const uint64_t ring_mc = d->vram_mc_base + d->ring_vram_off;
     const uint64_t rptr_mc = d->wb_mc + (kWbRptrIdx * 4u);
@@ -89,15 +86,11 @@ void r600_ring_reset(R600Dev* d) {
 bool r600_ring_wait_space(R600Dev* d, uint32_t dwords) {
     if (!d->ring_ready) return false;
     const uint32_t need = dwords + 16u;
-    auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
     for (uint32_t spin = 0; spin < 2000000u; ++spin) {
-        const uint32_t rptr = abi::le32_to_cpu(wb[kWbRptrIdx]) & kRingMaskDw;
-        const uint32_t free_dw = (rptr - d->ring_wptr - 1u) & kRingMaskDw;
-        if (free_dw >= need) return true;
+        if (amd_common::cp_ring_has_space(d->wb_va, kWbRptrIdx, d->ring_wptr, kRingMaskDw, need)) return true;
         if (spin == 4096u) {
             // Also check MMIO RPTR in case WB is disabled on some boards
-            const uint32_t mmio_rptr = r32(d, kRegCpRbRptr) & kRingMaskDw;
-            if (((mmio_rptr - d->ring_wptr - 1u) & kRingMaskDw) >= need) return true;
+            if (amd_common::cp_ring_has_space_mmio(d->mmio, kRegCpRbRptr, d->ring_wptr, kRingMaskDw, need)) return true;
         }
         asm volatile("" ::: "memory");
     }
@@ -119,9 +112,8 @@ void r600_wait_idle(FbDev* self) {
                         fence_mc, 1u, 2u, seq, 0u);
     r600_ring_commit(d);
 
-    auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
     for (uint32_t spin = 0; spin < 2000000u; ++spin) {
-        if (abi::le32_to_cpu(wb[kWbFenceIdx]) >= seq) {
+        if (amd_common::cp_ring_fence_done(d->wb_va, kWbFenceIdx, seq)) {
             w32(d, kRegCpIntStatus, kCpIntTimeStamp);
             return;
         }
@@ -232,14 +224,9 @@ FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_wait_idle            = r600_wait_idle;
     d.base.hw_clear_z16            = r600_hw_clear_z16;
     d.base.hw_clear_z24s8          = r600_hw_clear_z24s8;
-    d.base.hw_draw_gouraud_tri     = r600_hw_draw_gouraud_tri;
-    d.base.hw_draw_tex_tri         = r600_hw_draw_tex_tri;
-    d.base.hw_draw_tex_tris        = r600_hw_draw_tex_tris;
-    d.base.hw_draw_dual_tex_tris   = r600_hw_draw_dual_tex_tris;
-    d.base.hw_draw_tex_tris_f      = r600_hw_draw_tex_tris_f;
-    d.base.hw_draw_dual_tex_tris_f = r600_hw_draw_dual_tex_tris_f;
+    r600_bind_3d_draw_hooks(d.base);
     d.base.hw_upload_tex           = r600_hw_upload_tex;
-    d.base.hw_set_3d_state         = r600_hw_set_3d_state;
+    d.base.hw_set_3d_state         = amd_common::amd_set_3d_state<R600Dev>;
     legacy_3d_bind_hooks<R600Dev>(d.base);
     d.base.hw_set_tex_meta         = r600_hw_set_tex_meta;
     d.base.hw_create_shader        = r600_hw_create_shader;

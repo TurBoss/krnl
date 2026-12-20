@@ -7,13 +7,6 @@
 namespace fb::radeon {
 
 
-void radeon_hw_set_3d_state(FbDev* self, uint32_t state_flags,
-                            uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) {
-    auto* r = reinterpret_cast<RadeonDev*>(self);
-    r->state_flags = state_flags;
-    r->sc_x = sx; r->sc_y = sy; r->sc_w = sw; r->sc_h = sh;
-}
-
 void radeon_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
                             uint8_t mip_levels, const uint32_t* mip_off) {
     auto* r = reinterpret_cast<RadeonDev*>(self);

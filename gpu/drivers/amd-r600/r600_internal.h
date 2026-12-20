@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/drm.h"
+#include "drivers/amd-common/cp_ring.h"
 #include "drivers/common/gpu_util.h"
 #include "drivers/common/pm4.h"
 #include "drivers/fb_drv.h"
@@ -552,46 +553,9 @@ bool r600_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
                        uint32_t w, uint32_t h, uint16_t z16);
 bool r600_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
                          uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask);
-void r600_hw_set_3d_state(FbDev* self, uint32_t state_flags,
-                          uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh);
-void r600_hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref8);
-void r600_hw_set_fog(FbDev* self, bool enabled, uint32_t rgb);
-void r600_hw_set_stencil(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t writemask,
-                         uint32_t sfail, uint32_t zfail, uint32_t zpass);
-void r600_hw_set_z_format(FbDev* self, bool z24s8);
 void r600_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
                           uint8_t mip_levels, const uint32_t* mip_off);
-bool r600_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                              uint32_t z_vram_off, bool z_write,
-                              int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0,
-                              int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1,
-                              int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2);
-bool r600_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                          uint32_t z_vram_off, bool z_write,
-                          uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                          int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
-                          int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
-                          int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2);
-bool r600_hw_draw_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                           uint32_t z_vram_off, bool z_write,
-                           uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                           const abi::GpuTexVertex3dZ* verts, uint32_t tri_count);
-bool r600_hw_draw_dual_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                uint32_t z_vram_off, bool z_write,
-                                uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
-                                uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
-                                uint32_t tex1_flags,
-                                const abi::GpuDualTexVertex3dZ* verts, uint32_t tri_count);
-bool r600_hw_draw_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                             uint32_t z_vram_off, bool z_write,
-                             uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                             const abi::GpuWarpVtx1F* verts, uint32_t tri_count);
-bool r600_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                  uint32_t z_vram_off, bool z_write,
-                                  uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
-                                  uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
-                                  uint32_t tex1_flags,
-                                  const abi::GpuWarpVtx2F* verts, uint32_t tri_count);
+void r600_bind_3d_draw_hooks(FbDev& base);
 bool r600_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
                         uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                         const uint32_t* pixels);
@@ -682,15 +646,11 @@ inline R600Qword alu_op3(uint32_t op, uint32_t dst_gpr, uint32_t dst_chan,
 
 // --- CP PM4 Ring Buffer Management ---
 inline void r600_ring_emit(R600Dev* d, uint32_t dw) {
-    auto* ring_mem = reinterpret_cast<volatile uint32_t*>(d->ring_va);
-    ring_mem[d->ring_wptr & kRingMaskDw] = abi::cpu_to_le32(dw);
-    d->ring_wptr = (d->ring_wptr + 1u) & kRingMaskDw;
+    amd_common::cp_ring_emit(d->ring_va, d->ring_wptr, kRingMaskDw, dw);
 }
 
 inline void r600_ring_commit(R600Dev* d) {
-    asm volatile("" ::: "memory");
-    w32(d, kRegCpRbWptr, d->ring_wptr);
-    (void)r32(d, kRegCpRbWptr);
+    amd_common::cp_ring_commit_wptr(d->mmio, kRegCpRbWptr, d->ring_wptr, true);
 }
 
 } // namespace fb::r600

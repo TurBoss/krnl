@@ -502,8 +502,6 @@ bool r300_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
                        uint32_t w, uint32_t h, uint16_t z16);
 bool r300_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
                          uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask);
-void r300_hw_set_3d_state(FbDev* self, uint32_t state_flags,
-                          uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh);
 void r300_hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref8);
 void r300_hw_set_fog(FbDev* self, bool enabled, uint32_t rgb);
 void r300_hw_set_stencil(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t writemask,
