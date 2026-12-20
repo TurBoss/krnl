@@ -1450,6 +1450,8 @@ I2C_SRV_OBJS := \
 	$(USER_DIR)/i2c_piix4.o \
 	$(USER_DIR)/i2c_ali15x3.o \
 	$(USER_DIR)/i2c_probe.o \
+	$(USER_DIR)/i2c_bcm_bsc.o \
+	$(USER_DIR)/i2c_sunxi_twi.o \
 	$(USER_DIR)/i2c_ec_smbus.o \
 	$(USER_DIR)/i2c_acpi_ec.o \
 	$(USER_DIR)/acpi_client_client.o \
@@ -1891,6 +1893,8 @@ RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \
+	$(USER_DIR)/fb_bcm_vc4.o \
+	$(USER_DIR)/fb_sunxi_de2.o \
 	$(USER_DIR)/fb_mali400.o \
 	$(USER_DIR)/fb_mali400_mali_render.o \
 	$(USER_DIR)/fb_matrox.o \
@@ -2003,6 +2007,23 @@ $(USER_DIR)/gpu_prim_aa.o: gpu/core/util/prim_aa.cc gpu/core/util/prim_aa.h $(GP
 $(USER_DIR)/fb_boot.o: gpu/drivers/boot-fb/driver.cc gpu/drivers/boot-fb/de2.h user/common/klog.h $(FB_DRV_H) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_bcm_vc4.o: gpu/drivers/bcm-vc4/driver.cc $(FB_DRV_H) gpu/drivers/common/mode.h user/common/hwio.h user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_sunxi_de2.o: gpu/drivers/sunxi-de2/driver.cc $(FB_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/bcm_spi.o: spi/bcm_spi.cc spi/bcm_spi.h user/common/hwio.h user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ispi -c $< -o $@
+
+$(USER_DIR)/bcm-ctl.elf: user/bcm-ctl/main.cc user/common/hwio.h user/common/klog.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/bcm-ctl.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bcm-ctl.o $(USER_LIB)
 
 $(USER_DIR)/fb_probe.o: gpu/drivers/probe.cc $(FB_DRV_H) $(ABI_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)

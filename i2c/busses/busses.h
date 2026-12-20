@@ -5,6 +5,7 @@
 #pragma once
 
 #include "abi/pci.h"
+#include "abi/platform.h"
 #include "busses/match.h"
 #include "busses/smbus_host.h"
 #include "../../gpu/core/vec.h"
@@ -49,5 +50,8 @@ size_t ali15x3_probe(PciFn& fn, Vec<SmbusHost*>& out);
 // Add the controllers that are not in out yet: those of /dev/pci that devmgr has bound to this task, and those of ACPI.
 size_t probe_pci_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out);
 size_t probe_acpi_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out);
+size_t probe_platform_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out);
+size_t probe_bcm_bsc(abi::IoRing& ring, const abi::PlatformDevInfo& dev, Vec<SmbusHost*>& out);
+size_t probe_sunxi_twi(abi::IoRing& ring, const abi::PlatformDevInfo& dev, Vec<SmbusHost*>& out);
 
 } // namespace i2c

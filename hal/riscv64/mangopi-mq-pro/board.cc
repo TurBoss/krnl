@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "platform.h"
+#include "../../common/sunxi_rtc.h"
 
 namespace {
 
@@ -17,6 +18,12 @@ void on_devices(hal::BootInfo& boot) {
     boot.platform_device_count = g_d1.count;
 }
 
+uint64_t d1_rtc_secs() {
+    const uint64_t base = g_d1.rtc_base ? g_d1.rtc_base : d1::kRtcBase;
+    const uint64_t sec = hal::sunxi_rtc_unix_secs(riscv::phys_ptr(base), true);
+    return sec >= 1577836800ULL ? sec : (1767225600ULL + sec);
+}
+
 } // namespace
 
 constinit const riscv::Board riscv::kBoard{
@@ -28,5 +35,5 @@ constinit const riscv::Board riscv::kBoard{
                  .ecam_base = 0, .ecam_buses = 0, .vector_07 = true, .thead_mae = true},
     .node = on_node,
     .devices = on_devices,
-    .rtc_secs = nullptr,
+    .rtc_secs = d1_rtc_secs,
 };

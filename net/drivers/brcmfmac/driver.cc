@@ -41,6 +41,13 @@ constexpr uint32_t kSbsdioWindowMask   = 0x00007FFFu;
 constexpr uint32_t kSbsdioDataAddr     = 0x00008000u; // Function 2 SDPCM frame FIFO
 constexpr uint32_t kCr4RamBase         = 0x00198000u; // BCM43455 ARM CR4 RAM base
 constexpr uint32_t kCr4RamSize         = 0x000C8000u; // 800 KiB on-chip SRAM
+constexpr uint32_t kCr4WrapBase        = 0x18102000u; // BCM43455 ARM CR4 AXI wrapper
+constexpr uint32_t kAiIoCtrl           = 0x0408u;
+constexpr uint32_t kAiResetCtrl        = 0x0800u;
+constexpr uint32_t kSicfClockEn        = 0x0001u;
+constexpr uint32_t kSicfFgc            = 0x0002u;
+constexpr uint32_t kSicfCpuHalt        = 0x0020u;
+constexpr uint32_t kAircReset          = 0x0001u;
 constexpr uint32_t kBrcmSdioVid        = 0x02D0u;
 
 struct BrcmWifi {
@@ -168,6 +175,90 @@ struct BrcmWifi {
         return true;
     }
 
+    bool bp_write32(uint32_t addr, uint32_t val) {
+        if (!set_backplane_win(addr)) return false;
+        uint8_t buf[4]{};
+        abi::wr_le32(buf, val);
+        return cmd53_bytes(true, 1u, (addr & kSbsdioWindowMask) | 0x8000u, true, buf, 4u);
+    }
+
+    void cr4_set_passive() {
+        (void)bp_write32(kCr4WrapBase + kAiIoCtrl, kSicfCpuHalt | kSicfFgc | kSicfClockEn);
+        (void)bp_write32(kCr4WrapBase + kAiResetCtrl, kAircReset);
+        (void)bp_write32(kCr4WrapBase + kAiResetCtrl, 0u);
+        (void)bp_write32(kCr4WrapBase + kAiIoCtrl, kSicfCpuHalt | kSicfClockEn);
+    }
+
+    void cr4_set_active(uint32_t rstvec) {
+        (void)bp_write32(0x00000000u, rstvec);
+        (void)bp_write32(kCr4WrapBase + kAiIoCtrl, kSicfClockEn);
+        (void)bp_write32(kCr4WrapBase + kAiResetCtrl, 0u);
+    }
+
+    static bool read_fw_file(abi::IoRing& ring, const char* name, usr::Vec<char>& out) {
+        char path[96]{};
+        auto try_prefix = [&](const char* prefix) {
+            size_t n = 0;
+            while (*prefix && n + 1 < sizeof(path)) path[n++] = *prefix++;
+            const char* s = name;
+            while (*s && n + 1 < sizeof(path)) path[n++] = *s++;
+            path[n] = '\0';
+            out.clear();
+            return usr::read_all(ring, path, out) && !out.empty();
+        };
+        return try_prefix("/lib/firmware/brcm/") || try_prefix("/ext2/lib/firmware/brcm/");
+    }
+
+    // Sanitize Broadcom NVRAM text: strip comments/blank lines, NUL-separate key=val,
+    // 4-byte NUL pad, and append 4-byte LE inverted-length token.
+    static bool sanitize_nvram(const usr::Vec<char>& raw, usr::Vec<uint8_t>& out) {
+        out.clear();
+        const size_t n = raw.size();
+        size_t i = 0;
+        while (i < n) {
+            size_t line_start = i;
+            while (i < n && raw[i] != '\n' && raw[i] != '\r') ++i;
+            size_t line_end = i;
+            while (i < n && (raw[i] == '\n' || raw[i] == '\r')) ++i;
+
+            while (line_start < line_end && (raw[line_start] == ' ' || raw[line_start] == '\t')) ++line_start;
+            if (line_start >= line_end || raw[line_start] == '#') continue;
+
+            for (size_t j = line_start; j < line_end; ++j) {
+                if (raw[j] == '#') {
+                    line_end = j;
+                    break;
+                }
+            }
+            while (line_end > line_start && (raw[line_end - 1] == ' ' || raw[line_end - 1] == '\t')) --line_end;
+            if (line_end <= line_start) continue;
+
+            bool has_eq = false;
+            for (size_t j = line_start; j < line_end; ++j) {
+                if (raw[j] == '=') { has_eq = true; break; }
+            }
+            if (!has_eq) continue;
+
+            for (size_t j = line_start; j < line_end; ++j) {
+                if (!out.push(static_cast<uint8_t>(raw[j]))) return false;
+            }
+            if (!out.push(0u)) return false;
+        }
+        if (out.empty()) return false;
+        if (!out.push(0u)) return false;
+        while ((out.size() & 3u) != 0u) {
+            if (!out.push(0u)) return false;
+        }
+        const uint32_t nv_words = static_cast<uint32_t>(out.size() / 4u);
+        const uint32_t token = ((~nv_words & 0xFFFFu) << 16) | (nv_words & 0xFFFFu);
+        uint8_t tok[4]{};
+        abi::wr_le32(tok, token);
+        for (uint32_t b = 0; b < 4u; ++b) {
+            if (!out.push(tok[b])) return false;
+        }
+        return true;
+    }
+
     bool read_cis_ids(uint16_t* vid, uint16_t* pid) {
         // CCCR 0x09..0x0B = Common CIS Pointer (24-bit LE)
         uint8_t c0 = 0, c1 = 0, c2 = 0;
@@ -193,23 +284,36 @@ struct BrcmWifi {
     }
 
     void load_firmware(abi::IoRing& ring) {
-        usr::Vec<char> fw, nvram;
-        if (!usr::read_all(ring, "/ext2/lib/firmware/brcm/brcmfmac43455-sdio.bin", fw) || fw.size() < 1024u) {
-            usr::KlogLine(ring).s("brcmfmac: BCM43455 detected (add /ext2/lib/firmware/brcm/brcmfmac43455-sdio.bin)");
+        usr::Vec<char> fw, nvram_raw;
+        if (!read_fw_file(ring, "brcmfmac43455-sdio.bin", fw) || fw.size() < 1024u || fw.size() > kCr4RamSize - 4096u) {
+            usr::KlogLine(ring).s("brcmfmac: BCM43455 detected (add /lib/firmware/brcm/brcmfmac43455-sdio.bin)");
             return;
         }
-        // Request HT clock on backplane, upload firmware to CR4 RAM, append NVRAM at top of RAM.
+        // Request HT clock on backplane and wait briefly for HT clock availability.
         (void)cmd52(true, 1u, kSbsdioFunc1ChipClk, 0x10u);
-        if (!bp_write(kCr4RamBase, reinterpret_cast<const uint8_t*>(fw.data()), fw.size())) return;
-        if (usr::read_all(ring, "/ext2/lib/firmware/brcm/brcmfmac43455-sdio.txt", nvram) && nvram.size() < 16384u) {
-            const uint32_t nv_words = static_cast<uint32_t>((nvram.size() + 3u) / 4u);
-            const uint32_t nv_addr = kCr4RamBase + kCr4RamSize - nv_words * 4u - 4u;
-            (void)bp_write(nv_addr, reinterpret_cast<const uint8_t*>(nvram.data()), nvram.size());
-            const uint32_t token = ((~nv_words & 0xFFFFu) << 16) | (nv_words & 0xFFFFu);
-            uint8_t tok[4]{};
-            abi::wr_le32(tok, token);
-            (void)bp_write(kCr4RamBase + kCr4RamSize - 4u, tok, 4u);
+        for (uint32_t t = 0; t < 50u; ++t) {
+            uint8_t clk = 0;
+            if (cmd52(false, 1u, kSbsdioFunc1ChipClk, 0u, &clk) && (clk & 0x80u)) break;
+            usr::sleep_ms(ring, 1u);
         }
+
+        // Hold ARMCR4 core in reset while uploading firmware and sanitized NVRAM.
+        cr4_set_passive();
+        if (!bp_write(kCr4RamBase, reinterpret_cast<const uint8_t*>(fw.data()), fw.size())) return;
+
+        bool nvram_ok = false;
+        if (read_fw_file(ring, "brcmfmac43455-sdio.txt", nvram_raw) && nvram_raw.size() < 32768u) {
+            usr::Vec<uint8_t> nv_blob;
+            if (sanitize_nvram(nvram_raw, nv_blob) && nv_blob.size() < 32768u) {
+                const uint32_t nv_addr = kCr4RamBase + kCr4RamSize - static_cast<uint32_t>(nv_blob.size());
+                nvram_ok = bp_write(nv_addr, nv_blob.data(), nv_blob.size());
+            }
+        }
+
+        // Release ARMCR4 reset with firmware reset vector.
+        const uint32_t rstvec = abi::rd_le32(reinterpret_cast<const uint8_t*>(fw.data()));
+        cr4_set_active(rstvec);
+
         // Enable Function 2 (WLAN) and wait for IOR2 ready.
         (void)cmd52(true, 0u, 0x02u, 0x06u); // IOEx = F1 | F2
         for (uint32_t t = 0; t < 200u; ++t) {
@@ -221,7 +325,9 @@ struct BrcmWifi {
             usr::sleep_ms(ring, 5u);
         }
         if (fw_loaded) {
-            usr::KlogLine(ring).s("brcmfmac: BCM43455 firmware loaded (").u(static_cast<uint32_t>(fw.size())).s(" bytes)");
+            usr::KlogLine(ring).s("brcmfmac: BCM43455 firmware loaded (")
+                .u(static_cast<uint32_t>(fw.size())).s(" bytes")
+                .s(nvram_ok ? ", nvram ok)" : ", no nvram)");
         }
     }
 };

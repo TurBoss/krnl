@@ -87,4 +87,14 @@ size_t probe_pci_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out) {
     return added;
 }
 
+size_t probe_platform_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out) {
+    size_t added = 0;
+    usr::for_each_platform_dev(ring, [&](uint32_t, const abi::PlatformDevInfo& dev) {
+        if (dev.kind == abi::kPlatformBcmI2c) added += probe_bcm_bsc(ring, dev, out);
+        else if (dev.kind == abi::kPlatformSunxiTwi) added += probe_sunxi_twi(ring, dev, out);
+        return true;
+    });
+    return added;
+}
+
 } // namespace i2c

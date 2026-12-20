@@ -20,13 +20,18 @@ constexpr uint64_t kGpioPhys   = 0xFE200000ULL; // BCM2711 GPIO
 constexpr uint64_t kUartPhys   = 0xFE201000ULL; // PL011 UART0 (console)
 constexpr uint64_t kBtUartPhys = 0xFE201600ULL; // PL011 UART3 / BCM43455 BT HCI UART
 constexpr uint64_t kPwm1Phys   = 0xFE20C800ULL; // PWM1 (3.5mm analog stereo audio jack)
+constexpr uint64_t kSpi0Phys   = 0xFE204000ULL; // BCM2711 SPI0 master
 constexpr uint64_t kSdhciPhys  = 0xFE300000ULL; // Arasan SDHCI (QEMU raspi4b -drive if=sd / real Pi 4B SDIO)
 constexpr uint64_t kEmmc2Phys  = 0xFE340000ULL; // EMMC2 SDHCI v3 (real Pi 4B microSD slot)
+constexpr uint64_t kBsc1Phys   = 0xFE804000ULL; // BCM2711 BSC1 I2C master (GPIO2/3)
 constexpr uint64_t kDwc2Phys   = 0xFE980000ULL; // Synopsys DWC2 USB 2.0 OTG
+constexpr uint64_t kHdmiDdcPhys= 0xFEF04500ULL; // BCM2711 HDMI0 DDC BSC I2C master
 constexpr uint64_t kGicdPhys   = 0xFF841000ULL; // GIC-400 Distributor
 constexpr uint64_t kGiccPhys   = 0xFF842000ULL; // GIC-400 CPU Interface
 
 constexpr uint32_t kDwc2Irq    = 32u + 73u;  // GIC SPI 73 = INTID 105
+constexpr uint32_t kI2cIrq     = 32u + 117u; // GIC SPI 117 = INTID 149 (BSC I2C)
+constexpr uint32_t kSpiIrq     = 32u + 118u; // GIC SPI 118 = INTID 150 (SPI0)
 constexpr uint32_t kUartIrq    = 32u + 121u; // GIC SPI 121 = INTID 153
 constexpr uint32_t kEmmc2Irq   = 32u + 126u; // GIC SPI 126 = INTID 158
 constexpr uint32_t kGenetIrq   = 32u + 157u; // GIC SPI 157 = INTID 189
@@ -179,7 +184,74 @@ struct Mailbox {
         fb.bpp    = buf[20];
         return fb;
     }
+
+    uint32_t query_tag_u32(uintptr_t direct_base, uint32_t tag, uint32_t id) {
+        buf[0] = 8u * 4u;
+        buf[1] = 0u;
+        buf[2] = tag;
+        buf[3] = 8u;
+        buf[4] = 4u;
+        buf[5] = id;
+        buf[6] = 0u;
+        buf[7] = 0u;
+        if (!call(direct_base, 8u)) return 0u;
+        return buf[6];
+    }
+
+    uint32_t query_temperature_mc(uintptr_t direct_base) {
+        return query_tag_u32(direct_base, 0x00030006u, 0u);
+    }
+
+    uint32_t query_max_temperature_mc(uintptr_t direct_base) {
+        return query_tag_u32(direct_base, 0x0003000Au, 0u);
+    }
+
+    uint32_t query_arm_clock_hz(uintptr_t direct_base) {
+        return query_tag_u32(direct_base, 0x00030002u, 3u);
+    }
+
+    uint32_t query_arm_max_clock_hz(uintptr_t direct_base) {
+        return query_tag_u32(direct_base, 0x00030004u, 3u);
+    }
+
+    uint32_t query_arm_min_clock_hz(uintptr_t direct_base) {
+        return query_tag_u32(direct_base, 0x00030007u, 3u);
+    }
+
+    uint32_t set_arm_clock_hz(uintptr_t direct_base, uint32_t hz) {
+        buf[0] = 9u * 4u;
+        buf[1] = 0u;
+        buf[2] = 0x00038002u; // Set clock rate
+        buf[3] = 12u;
+        buf[4] = 12u;
+        buf[5] = 3u; // ARM clock ID
+        buf[6] = hz;
+        buf[7] = 0u; // skip_turbo = 0
+        buf[8] = 0u; // end tag
+        if (!call(direct_base, 8u)) return 0u;
+        return buf[6];
+    }
 };
+
+inline void enable_bsc1_gpio(uintptr_t direct_base) {
+    // Route GPIO2 (SDA1) and GPIO3 (SCL1) to ALT0 (0b100).
+    const uintptr_t gpfsel0 = direct_base + kGpioPhys + 0x00u;
+    uint32_t v = r32(gpfsel0);
+    v = (v & ~((7u << 6) | (7u << 9))) | (4u << 6) | (4u << 9);
+    w32(gpfsel0, v);
+}
+
+inline void enable_spi0_gpio(uintptr_t direct_base) {
+    // Route GPIO7 (CE1_N), GPIO8 (CE0_N), GPIO9 (MISO), GPIO10 (MOSI), GPIO11 (SCLK) to ALT0 (0b100).
+    const uintptr_t gpfsel0 = direct_base + kGpioPhys + 0x00u;
+    uint32_t v0 = r32(gpfsel0);
+    v0 = (v0 & ~((7u << 21) | (7u << 24) | (7u << 27))) | (4u << 21) | (4u << 24) | (4u << 27);
+    w32(gpfsel0, v0);
+    const uintptr_t gpfsel1 = direct_base + kGpioPhys + 0x04u;
+    uint32_t v1 = r32(gpfsel1);
+    v1 = (v1 & ~((7u << 0) | (7u << 3))) | (4u << 0) | (4u << 3);
+    w32(gpfsel1, v1);
+}
 
 inline void enable_pwm_audio(uintptr_t direct_base) {
     // Route GPIO40 (Right, PWM1_0) and GPIO41 (Left, PWM1_1) to ALT0 (0b100).
@@ -195,17 +267,22 @@ inline void enable_pwm_audio(uintptr_t direct_base) {
     w32(cm + 0xA0u, kCmPass | 0x11u); // ENAB | SRC=OSC (54 MHz)
 }
 
-inline hal::PlatformDevice g_devices[8]{};
+inline hal::PlatformDevice g_devices[16]{};
 inline uint32_t g_device_count = 0;
 
 inline void register_devices(bool have_dtb, Mailbox& mbox, uintptr_t direct_base) {
     g_device_count = 0;
-    g_devices[g_device_count++] = {.phys = kEmmc2Phys,  .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci};
-    g_devices[g_device_count++] = {.phys = kSdhciPhys,  .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci};
-    g_devices[g_device_count++] = {.phys = kDwc2Phys,   .size = 0x11000u, .irq = kDwc2Irq,  .kind = abi::kPlatformDwc2};
-    g_devices[g_device_count++] = {.phys = kPwm1Phys,   .size = 0x1000u,  .irq = 0u,        .kind = abi::kPlatformBcmPwmAudio, .clock_khz = 54000u};
-    g_devices[g_device_count++] = {.phys = kSdhciPhys,  .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformBcmSdioWifi};
-    g_devices[g_device_count++] = {.phys = kBtUartPhys, .size = 0x1000u,  .irq = kUartIrq,  .kind = abi::kPlatformBcmBtUart};
+    g_devices[g_device_count++] = {.phys = kEmmc2Phys,   .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci};
+    g_devices[g_device_count++] = {.phys = kSdhciPhys,   .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci};
+    g_devices[g_device_count++] = {.phys = kDwc2Phys,    .size = 0x11000u, .irq = kDwc2Irq,  .kind = abi::kPlatformDwc2};
+    g_devices[g_device_count++] = {.phys = kPwm1Phys,    .size = 0x1000u,  .irq = 0u,        .kind = abi::kPlatformBcmPwmAudio, .clock_khz = 54000u};
+    g_devices[g_device_count++] = {.phys = kSdhciPhys,   .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformBcmSdioWifi};
+    g_devices[g_device_count++] = {.phys = kBtUartPhys,  .size = 0x1000u,  .irq = kUartIrq,  .kind = abi::kPlatformBcmBtUart};
+    g_devices[g_device_count++] = {.phys = kBsc1Phys,    .size = 0x1000u,  .irq = kI2cIrq,   .kind = abi::kPlatformBcmI2c};
+    g_devices[g_device_count++] = {.phys = kHdmiDdcPhys, .size = 0x1000u,  .irq = kI2cIrq,   .kind = abi::kPlatformBcmI2c};
+    g_devices[g_device_count++] = {.phys = kSpi0Phys,    .size = 0x1000u,  .irq = kSpiIrq,   .kind = abi::kPlatformBcmSpi};
+    g_devices[g_device_count++] = {.phys = kMboxPhys,    .size = 0x1000u,  .irq = 0u,        .kind = abi::kPlatformBcmThermal};
+    g_devices[g_device_count++] = {.phys = kMboxPhys,    .size = 0x1000u,  .irq = 0u,        .kind = abi::kPlatformBcmVc4Disp};
     if (have_dtb) {
         auto& genet = g_devices[g_device_count++];
         genet = {.phys = kGenetPhys, .size = 0x10000u, .irq = kGenetIrq, .kind = abi::kPlatformBcmGenet};

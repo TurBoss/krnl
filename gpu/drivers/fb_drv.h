@@ -7,6 +7,7 @@
 #include "abi/drm.h"
 #include "abi/endian.h"
 #include "abi/pci.h"
+#include "abi/platform.h"
 #include "common/ring_client.h"
 #include "core/pipe.h"
 #include "core/vec.h"
@@ -452,6 +453,8 @@ inline void pipe_cpu_done(const FbDev& b, const char* why, uint32_t val = FbDev:
 }
 
 FbDev* probe_boot_fb(abi::IoRing& ring);
+FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_sunxi_de2(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

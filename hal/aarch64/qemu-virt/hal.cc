@@ -1250,6 +1250,8 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     if (have_dtb) (void)g_raspi_pcie.init(kDirectBase, g_raspi_mbox, timer_now, timer_freq());
     raspi4b::register_devices(have_dtb, g_raspi_mbox, kDirectBase);
     raspi4b::enable_pwm_audio(kDirectBase);
+    raspi4b::enable_bsc1_gpio(kDirectBase);
+    raspi4b::enable_spi0_gpio(kDirectBase);
 #endif
 #ifdef KRNL_PINE_A64_PLUS
     fdt.for_each_reserved([](uint64_t base, uint64_t size) { g_mem.reserve(base, size); });

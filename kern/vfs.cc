@@ -1812,6 +1812,12 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                              : d.kind == abi::kPlatformBcmPwmAudio ? "bcm-pwm-audio"
                              : d.kind == abi::kPlatformBcmSdioWifi ? "bcm-sdio-wifi"
                              : d.kind == abi::kPlatformBcmBtUart   ? "bcm-bt-uart"
+                             : d.kind == abi::kPlatformBcmI2c      ? "bcm-i2c"
+                             : d.kind == abi::kPlatformBcmSpi      ? "bcm-spi"
+                             : d.kind == abi::kPlatformBcmThermal  ? "bcm-thermal"
+                             : d.kind == abi::kPlatformBcmVc4Disp  ? "bcm-vc4-disp"
+                             : d.kind == abi::kPlatformSunxiDe2    ? "sunxi-de2"
+                             : d.kind == abi::kPlatformSunxiTwi    ? "sunxi-twi"
                                                                    : "plat";
             out.fmt(" %s(mmio=0x%llx,irq=%u)", name, static_cast<unsigned long long>(d.phys), d.irq);
         }

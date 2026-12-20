@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/pci_client.h"
 #include "drivers/fb_drv.h"
 #include "common/pci_client.h"
 #include "common/read_all.h"
@@ -208,6 +209,17 @@ FbDev* probe_fb(abi::IoRing& ring) {
     if (FbDev* d = probe_pci_table(ring, kNativeGpuDrivers,
                                    sizeof(kNativeGpuDrivers) / sizeof(kNativeGpuDrivers[0]))) {
         return d;
+    }
+
+    // 0b. Platform-discovered native display engines (BCM2711 VC4 Mailbox/HDMI, Allwinner D1 DE2).
+    {
+        FbDev* plat = nullptr;
+        usr::for_each_platform_dev(ring, [&](uint32_t, const abi::PlatformDevInfo& dev) {
+            if (dev.kind == abi::kPlatformBcmVc4Disp) plat = probe_bcm_vc4(ring, dev);
+            else if (dev.kind == abi::kPlatformSunxiDe2) plat = probe_sunxi_de2(ring, dev);
+            return plat == nullptr;
+        });
+        if (plat) return plat;
     }
 
     // 1. Firmware/bootloader-initialized framebuffer (e.g., UEFI GOP, Multiboot VBE).

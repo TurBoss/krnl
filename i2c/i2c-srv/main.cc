@@ -184,6 +184,7 @@ void detect_all() {
 void scan(abi::IoRing& ring) {
     i2c::probe_pci_hosts(ring, g->hosts);
     i2c::probe_acpi_hosts(ring, g->hosts);
+    i2c::probe_platform_hosts(ring, g->hosts);
     if (g->hosts.size() == g->buses.size()) return;
     while (g->buses.size() < g->hosts.size()) {
         Bus b;
