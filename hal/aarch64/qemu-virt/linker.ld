@@ -1,4 +1,4 @@
-/* AArch64 QEMU virt higher-half kernel linker script (TTBR1 0xFFFF000040200000) */
+/* AArch64 higher-half kernel linker script (TTBR1 0xFFFF000000000000 + KRNL_BASE) */
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
@@ -9,8 +9,8 @@ KERNEL_VMA = 0xFFFF000000000000;
 
 SECTIONS
 {
-    /* Low physical bootstrap at 0x40200000 (MMU off): _start, hal_secondary_start, boot_l0/boot_l1 */
-    . = 0x40200000;
+    /* Low physical bootstrap at KRNL_BASE (MMU off): _start, hal_secondary_start, boot_l0/boot_l1 */
+    . = KRNL_BASE;
     _kernel_phys_start = .;
 
     .boot : ALIGN(4096) {
@@ -55,7 +55,7 @@ SECTIONS
     . = ALIGN(4096);
     _kernel_end = .;
     _kernel_size = (_kernel_end - KERNEL_VMA) - _kernel_phys_start;
-    ASSERT((_kernel_end - KERNEL_VMA) <= 0x48000000, "Kernel image exceeds the 128 MiB boot mapping")
+    ASSERT((_kernel_end - KERNEL_VMA) <= (KRNL_BASE & 0xFFFFFFFFC0000000) + 0x08000000, "Kernel image exceeds the 128 MiB boot mapping")
 
     /DISCARD/ : {
         *(.eh_frame)

@@ -43,7 +43,11 @@ _start:
     /* ARM64 Image header for firmware and direct handoff. */
     b    .Lboot
     nop
+#ifdef KRNL_RASPI4B
+    .quad 0x80000                   /* Load offset from 0x00000000 */
+#else
     .quad 0x200000                  /* Load offset from 0x40000000 */
+#endif
     .quad _kernel_size              /* Full image, including BSS and stacks */
     .quad 2                         /* Little-endian, 4 KiB pages, RAM base placement */
     .quad 0
@@ -55,6 +59,8 @@ _start:
     .long 0, 0                      /* File size and Adler-32, filled after objcopy */
 #ifdef KRNL_PINE_A64_PLUS
     .ascii "PINE"
+#elif defined(KRNL_RASPI4B)
+    .ascii "RPI4"
 #else
     .ascii "VIRT"
 #endif
@@ -70,12 +76,22 @@ _start:
     orr  x3, x2, #3                 /* Valid | Table */
     str  x3, [x1]
 
+#ifdef KRNL_RASPI4B
+    /* Raspberry Pi 4B: RAM starts at 0x00000000, Low Peripherals at [0xFC000000..0x100000000) in L1[3]. */
+    mov  x3, #0x0701                /* Normal WB (AttrIdx=0), ISH (3<<8), AF=1, Valid|Block */
+    str  x3, [x2]                   /* [0..1 GiB) RAM */
+    mov  x3, #0x0405                /* Device nGnRE (AttrIdx=1), AF=1, Valid|Block */
+    movk x3, #0x0060, lsl #48       /* PXN | UXN */
+    orr  x3, x3, #0xc0000000        /* PA = 0xC0000000 ([3..4 GiB) MMIO) */
+    str  x3, [x2, #24]              /* L1[3] */
+#else
     mov  x3, #0x0405                /* Device nGnRE (AttrIdx=1), AF=1, Valid|Block */
     movk x3, #0x0060, lsl #48       /* PXN | UXN */
     str  x3, [x2]                   /* [0..1 GiB) MMIO */
     mov  x3, #0x0701                /* Normal WB (AttrIdx=0), ISH (3<<8), AF=1, Valid|Block */
     orr  x3, x3, #0x40000000        /* PA = 0x40000000 */
     str  x3, [x2, #8]               /* [1..2 GiB) RAM */
+#endif
 
     mov  x3, #0x04ff                /* MAIR: idx0=0xFF (WB), idx1=0x04 (nGnRE) */
     msr  mair_el1, x3

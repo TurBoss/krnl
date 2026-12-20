@@ -132,12 +132,18 @@ bool has_controller(abi::IoRing& ring) {
     constexpr char kD1Ehci[] = "compat=allwinner,sun20i-d1-ehci";
     constexpr char kGenEhci[] = "compat=generic-ehci";
     constexpr char kGenOhci[] = "compat=generic-ohci";
+    constexpr char kBcmUsb[] = "compat=brcm,bcm2835-usb";
+    constexpr char kDwc2[] = "compat=snps,dwc2";
+    constexpr char kRaspi[] = "raspi";
     return contains("/dev/pci", kPciUsb, sizeof(kPciUsb) - 1u) ||
            contains("/dev/dt", kA64Ohci, sizeof(kA64Ohci) - 1u) ||
            contains("/dev/dt", kD1Ohci, sizeof(kD1Ohci) - 1u) ||
            contains("/dev/dt", kD1Ehci, sizeof(kD1Ehci) - 1u) ||
            contains("/dev/dt", kGenEhci, sizeof(kGenEhci) - 1u) ||
-           contains("/dev/dt", kGenOhci, sizeof(kGenOhci) - 1u);
+           contains("/dev/dt", kGenOhci, sizeof(kGenOhci) - 1u) ||
+           contains("/dev/dt", kBcmUsb, sizeof(kBcmUsb) - 1u) ||
+           contains("/dev/dt", kDwc2, sizeof(kDwc2) - 1u) ||
+           contains("/dev/sysinfo", kRaspi, sizeof(kRaspi) - 1u);
 }
 
 } // namespace

@@ -50,12 +50,16 @@ else ifeq ($(ARCH),aarch64)
   USER_LD     := user/user64.ld
   RIVR_TARGET := arm64-krnl
   QEMU        := qemu-system-aarch64
-  QEMUFLAGS   := -machine virt -cpu cortex-a57 -smp $(VIRT_CPUS) -nographic -m 128M \
+  ifeq ($(PLATFORM),raspi4b)
+    QEMUFLAGS := -machine raspi4b -nographic -drive file=$(DISK_IMG),format=raw,if=sd
+  else
+    QEMUFLAGS := -machine virt -cpu cortex-a57 -smp $(VIRT_CPUS) -nographic -m 128M \
                  -global virtio-mmio.force-legacy=false \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-device,drive=hd0 \
                  -netdev $(QEMU_USER_NET) \
                  -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56
+  endif
 else ifeq ($(ARCH),x86)
   PLATFORM    ?= pc-bios
   TRIPLE      := i686-unknown-none-elf
@@ -203,6 +207,14 @@ ifeq ($(ARCH):$(PLATFORM),aarch64:pine-a64-plus)
 # The Pine A64+ uses the ARM64 HAL with an Allwinner board configuration.
 HAL_DIR := hal/aarch64/qemu-virt
 HAL_PLATFORM_FLAGS := -DKRNL_PINE_A64_PLUS
+endif
+ifeq ($(ARCH):$(PLATFORM),aarch64:raspi4b)
+# Raspberry Pi 4B (BCM2711) uses the ARM64 HAL with BCM2711/GIC-400 configuration.
+HAL_DIR := hal/aarch64/qemu-virt
+HAL_PLATFORM_FLAGS := -DKRNL_RASPI4B
+endif
+ifeq ($(ARCH),aarch64)
+KRNL_BASE := $(if $(filter raspi4b,$(PLATFORM)),0x00080000,0x40200000)
 endif
 ifeq ($(ARCH),riscv64)
 # The boards share the HAL and add a board.cc
@@ -519,6 +531,7 @@ $(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(KERN_LIB)
 
 ifeq ($(ARCH),aarch64)
+LDFLAGS += --defsym=KRNL_BASE=$(KRNL_BASE)
 $(BUILD_DIR)/krnl.bin: $(TARGET) scripts/mk-arm64-image.py
 	llvm-objcopy -O binary $< $@.tmp
 	python3 scripts/mk-arm64-image.py $@.tmp $@

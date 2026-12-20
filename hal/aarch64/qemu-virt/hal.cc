@@ -21,6 +21,9 @@
 #include "../pine-a64-plus/gpu.h"
 #include "../pine-a64-plus/platform.h"
 #endif
+#ifdef KRNL_RASPI4B
+#include "../raspi4b/platform.h"
+#endif
 
 extern "C" {
 
@@ -64,20 +67,27 @@ void boot_report(void (*put)(const char*, size_t)) {
 #else
 constexpr bool kPine = false;
 #endif
+#ifdef KRNL_RASPI4B
+constexpr bool kRaspi4 = true;
+raspi4b::Mailbox g_raspi_mbox;
+raspi4b::MboxFb g_raspi_fb;
+#else
+constexpr bool kRaspi4 = false;
+#endif
 constexpr uint64_t kDirectBase  = 0xFFFF000000000000ULL;
-constexpr uintptr_t kUartBase = kDirectBase + (kPine ? 0x01c28000 : 0x09000000);
+constexpr uintptr_t kUartBase = kDirectBase + (kPine ? 0x01c28000 : kRaspi4 ? 0xfe201000 : 0x09000000);
 
 constexpr uint32_t kIpiSgi   = 0;
 constexpr uint32_t kTimerIrq = 30;
 constexpr uint32_t kLocalIrqs = (1u << kIpiSgi) | (1u << kTimerIrq);
-constexpr uint32_t kUartIrq = kPine ? 32 : 33;
+constexpr uint32_t kUartIrq = kPine ? 32 : kRaspi4 ? 153 : 33;
 
 hal::arm::Gic g_gic;
 uintptr_t g_uart_base = kUartBase;
 uint32_t g_uart_irq = kUartIrq;
-uint32_t g_ecam_buses = kPine ? 0 : 256;
-uintptr_t g_ecam_base = kPine ? 0 : 0x4010000000ULL;
-uintptr_t g_virtio_mmio_base = kPine ? 0 : 0x0a000000ULL;
+uint32_t g_ecam_buses = (kPine || kRaspi4) ? 0 : 256;
+uintptr_t g_ecam_base = (kPine || kRaspi4) ? 0 : 0x4010000000ULL;
+uintptr_t g_virtio_mmio_base = (kPine || kRaspi4) ? 0 : 0x0a000000ULL;
 
 struct TrapFrame;
 
@@ -192,7 +202,7 @@ void timer_set_next(uint64_t deadline_ticks) {
     asm volatile("isb");
 }
 
-hal::MemMap g_mem{0x48000000ULL, kDirectBase};
+hal::MemMap g_mem{kRaspi4 ? 0x08000000ULL : 0x48000000ULL, kDirectBase};
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 bool irq_enable(hal::IrqId irq) {
@@ -254,13 +264,13 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
                 for (uint32_t i = 1; i <= n.redist_regions && n.get_reg(i, addr, size); ++i) {
                     (void)g_gic.add_redist_region(kDirectBase + static_cast<uintptr_t>(addr), size);
                 }
-            } else if (!kPine && n.has_compatible("pci-host-ecam-generic")) {
+            } else if (!kPine && !kRaspi4 && n.has_compatible("pci-host-ecam-generic")) {
                 uint64_t addr = 0, sz = 0;
                 if (n.get_reg(0, addr, sz) && addr != 0) {
                     g_ecam_base = static_cast<uintptr_t>(addr);
                     if ((sz >> 20) != 0 && (sz >> 20) < 256) g_ecam_buses = static_cast<uint32_t>(sz >> 20);
                 }
-            } else if (!kPine && n.has_compatible("virtio,mmio")) {
+            } else if (!kPine && !kRaspi4 && n.has_compatible("virtio,mmio")) {
                 uint64_t addr = 0, sz = 0;
                 if (n.get_reg(0, addr, sz) && addr != 0) {
                     if (!found_virtio || static_cast<uintptr_t>(addr) < g_virtio_mmio_base) {
@@ -315,7 +325,7 @@ constexpr uint64_t kNg        = 1ULL << 11; // Non-Global (tagged by TTBR0_EL1.A
 constexpr uint64_t kPxn       = 1ULL << 53;
 constexpr uint64_t kUxn       = 1ULL << 54;
 constexpr uint64_t kRamAttr   = kDescValid | kAttrNorm | kApEl1Rw | kShInner | kAf | kUxn; // EL1-only block
-constexpr uint64_t kRamBase   = 0x40000000ULL;
+constexpr uint64_t kRamBase   = kRaspi4 ? 0x00000000ULL : 0x40000000ULL;
 constexpr uint64_t kBlock2M   = 0x200000ULL;
 uint64_t g_ram_end = kRamBase; // end of the identity-mapped RAM
 uint64_t g_dma_base = 0, g_dma_end = 0;
@@ -358,9 +368,15 @@ uint64_t kernel_tcr() {
 }
 
 void init_aarch64_mmu() {
-    // TTBR1 maps [0..1 GiB) Device MMIO and [1..1.125 GiB) RAM initially; TTBR0 is empty (pure user space).
-    g_direct_l1[0] = 0x00000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
-    g_direct_l1[1] = ptr_phys(&g_kern_l2[0]) | kDescValid | kDescTable;
+    if (kRaspi4) {
+        // Raspberry Pi 4B: [0..128 MiB) RAM at L1[0], [3..4 GiB) Device MMIO at L1[3] (0xFC000000..0x100000000).
+        g_direct_l1[0] = ptr_phys(&g_kern_l2[0]) | kDescValid | kDescTable;
+        g_direct_l1[3] = 0xC0000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
+    } else {
+        // TTBR1 maps [0..1 GiB) Device MMIO and [1..1.125 GiB) RAM initially; TTBR0 is empty (pure user space).
+        g_direct_l1[0] = 0x00000000ULL | kDescValid | kAttrDev | kApEl1Rw | kAf | kPxn | kUxn;
+        g_direct_l1[1] = ptr_phys(&g_kern_l2[0]) | kDescValid | kDescTable;
+    }
     for (size_t i = 0; i < 64; ++i) {
         const uint64_t pa = kRamBase + i * kBlock2M;
         g_kern_l2[i] = pa | ram_attrs(pa);
@@ -408,6 +424,15 @@ void map_ram() {
         g_kern_l2[i] = pa | ram_attrs(pa);
     }
     for (uint64_t pa = kRamBase + kGiB; pa < end; pa += kGiB) {
+        if (kRaspi4 && pa == 3ULL * kGiB) {
+            // Keep [0xFC000000..0x100000000) Device MMIO in L1[3].
+            for (size_t i = 0; i < 512; ++i) {
+                const uint64_t blk = pa + i * kBlock2M;
+                g_tail_l2[i] = blk | (blk >= 0xFC000000ULL ? kDevice : kRamAttr);
+            }
+            g_direct_l1[3] = ptr_phys(&g_tail_l2[0]) | kDescValid | kDescTable;
+            continue;
+        }
         if (end - pa >= kGiB) {
             g_direct_l1[pa >> 30] = pa | kRamAttr;
             continue;
@@ -982,6 +1007,9 @@ void idle_enter(uint32_t idx, const volatile uint32_t*) {
     mmio_write32(kWatchdog + 0x10, (0x0a57u << 1) | 1u);
     asm volatile("dsb sy" ::: "memory");
 #endif
+#ifdef KRNL_RASPI4B
+    raspi4b::reboot(kDirectBase);
+#endif
     halt();
 }
 
@@ -1147,18 +1175,22 @@ extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
 }
 
 extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
-    if (kPine) {
+    if (kPine || kRaspi4) {
         // Match MemMap's reservation of the kernel through the next 2 MiB boundary.
         g_dma_base = (ptr_phys(_kernel_end) + kBlock2M - 1u) & ~(kBlock2M - 1u);
         g_dma_end = g_dma_base + 32 * 1024 * 1024;
     }
     init_aarch64_mmu(); // first: without it unaligned accesses fault
+#ifdef KRNL_RASPI4B
+    raspi4b::uart_init(kDirectBase);
+#endif
     uint64_t mpidr;
     asm volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
     init_cpu_record(g_cpu[0], 0, mpidr & 0xFF00FFFFFFULL);
     set_this_cpu(g_cpu[0]);
-    g_gic.set_v2(kDirectBase + (kPine ? 0x01c81000 : 0x08000000), kDirectBase + (kPine ? 0x01c82000 : 0x08010000));
-    if (!dtb_addr) dtb_addr = kRamBase;
+    g_gic.set_v2(kDirectBase + (kPine ? 0x01c81000 : kRaspi4 ? 0xff841000 : 0x08000000),
+                 kDirectBase + (kPine ? 0x01c82000 : kRaspi4 ? 0xff842000 : 0x08010000));
+    if (!dtb_addr && !kRaspi4) dtb_addr = kRamBase;
     if (kPine && (dtb_addr < kRamBase || dtb_addr >= 0x48000000 ||
                   !hal::fdt::FdtView::is_valid(phys_ptr(dtb_addr), 0x48000000 - dtb_addr))) {
         constexpr char kMissingTree[] = "[hal] PINE A64+ requires a DTB in the first 128 MiB of RAM\n";
@@ -1167,12 +1199,28 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     }
     discover_dtb_memory(dtb_addr);
     hal::fdt::FdtView fdt;
-    const bool have_dtb = hal::fdt::FdtView::parse(phys_ptr(dtb_addr), fdt);
+    const bool have_dtb = dtb_addr != 0 && hal::fdt::FdtView::parse(phys_ptr(dtb_addr), fdt);
     if (have_dtb) {
         g_reboot_dtb = dtb_addr;
         g_reboot_dtb_size = fdt.header().totalsize;
         g_mem.reserve(dtb_addr, g_reboot_dtb_size);
     }
+#ifdef KRNL_RASPI4B
+    if (!have_dtb) {
+        const uint64_t arm_mem = g_raspi_mbox.query_arm_memory(kDirectBase);
+        const uintptr_t reserved_end = ((reinterpret_cast<uintptr_t>(_kernel_end) - kDirectBase) + 0x1FFFFFu) & ~uintptr_t{0x1FFFFF};
+        const uint64_t total = arm_mem > reserved_end ? (arm_mem < raspi4b::kMmioStart ? arm_mem : raspi4b::kMmioStart) : 0;
+        if (total > reserved_end) {
+            g_mem.clear();
+            g_mem.add(reserved_end, total - reserved_end);
+        }
+    }
+    g_mem.clip(raspi4b::kMmioStart);
+    g_raspi_fb = g_raspi_mbox.init_fb(kDirectBase);
+    if (g_raspi_fb.phys && g_raspi_fb.size) {
+        g_mem.reserve(g_raspi_fb.phys, (g_raspi_fb.size + 4095u) & ~4095ULL);
+    }
+#endif
 #ifdef KRNL_PINE_A64_PLUS
     fdt.for_each_reserved([](uint64_t base, uint64_t size) { g_mem.reserve(base, size); });
     g_screen.discover(fdt);
@@ -1275,11 +1323,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .cpu_idle = cpu_idle,
         .halt = halt,
         .shutdown = shutdown,
-        .reboot = kPine || g_psci.available() ? reboot : nullptr,
+        .reboot = (kPine || kRaspi4 || g_psci.available()) ? reboot : nullptr,
         .kexec = kexec,
         .reboot_poll = reboot_poll,
         .aspace_query_page = aspace_query_page,
-        .rtc_unix_secs = kPine ? nullptr : +[]() -> uint64_t {
+        .rtc_unix_secs = (kPine || kRaspi4) ? nullptr : +[]() -> uint64_t {
             return mmio_read32(kDirectBase + 0x09010000);
         },
         .wait_for_interrupt = wait_for_interrupt,
@@ -1326,7 +1374,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .blk_irq = blk_irq,
         .net_irq = net_irq,
         .arch_name = "aarch64",
-        .platform_name = kPine ? "pine-a64-plus" : "qemu-virt",
+        .platform_name = kPine ? "pine-a64-plus" : kRaspi4 ? "raspi4b" : "qemu-virt",
 #ifdef KRNL_PINE_A64_PLUS
         .fb_phys = graphical ? g_screen.phys : 0,
         // This DRAM range was removed from the allocator before map_ram.
@@ -1338,15 +1386,25 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .fb_height = g_screen.height,
         .fb_pitch = g_screen.stride * 4u,
         .fb_bpp = 32,
+#elif defined(KRNL_RASPI4B)
+        .fb_phys = g_raspi_fb.phys,
+        .fb_width = g_raspi_fb.width,
+        .fb_height = g_raspi_fb.height,
+        .fb_pitch = g_raspi_fb.pitch,
+        .fb_bpp = g_raspi_fb.bpp,
 #endif
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,
         .phys_map_base = kDirectBase,
-        .cmdline = hal::fdt::bootargs(phys_ptr(dtb_addr)),
+        .cmdline = have_dtb ? hal::fdt::bootargs(phys_ptr(dtb_addr)) : "",
 #ifdef KRNL_PINE_A64_PLUS
         .platform_devices = g_platform.devices,
         .platform_device_count = g_platform.count,
         .console_flags = g_screen.phys && !graphical ? abi::kConsoleScreenKeyboard : 0u,
+        .dma_limit = g_dma_end,
+#elif defined(KRNL_RASPI4B)
+        .platform_devices = raspi4b::kDevices,
+        .platform_device_count = static_cast<uint32_t>(sizeof(raspi4b::kDevices) / sizeof(raspi4b::kDevices[0])),
         .dma_limit = g_dma_end,
 #endif
     };
