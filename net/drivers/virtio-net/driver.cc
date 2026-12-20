@@ -2,37 +2,20 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/virtio.h"
 #include "drivers/nic.h"
 
 namespace net {
 namespace {
 
-constexpr uintptr_t kVirtioMagic         = 0x000;
-constexpr uintptr_t kVirtioVersion       = 0x004;
-constexpr uintptr_t kVirtioDeviceId      = 0x008;
-constexpr uintptr_t kVirtioDevFeat       = 0x010;
-constexpr uintptr_t kVirtioDevFeatSel    = 0x014;
-constexpr uintptr_t kVirtioDrvFeat       = 0x020;
-constexpr uintptr_t kVirtioDrvFeatSel    = 0x024;
-constexpr uintptr_t kVirtioQueueSel      = 0x030;
-constexpr uintptr_t kVirtioQueueNumMax   = 0x034;
-constexpr uintptr_t kVirtioQueueNum      = 0x038;
-constexpr uintptr_t kVirtioQueueReady    = 0x044;
-constexpr uintptr_t kVirtioQueueNotify   = 0x050;
-constexpr uintptr_t kVirtioStatus        = 0x070;
-constexpr uintptr_t kVirtioQueueDescLow  = 0x080;
-constexpr uintptr_t kVirtioQueueDescHigh = 0x084;
-constexpr uintptr_t kVirtioQueueDrvLow   = 0x090;
-constexpr uintptr_t kVirtioQueueDrvHigh  = 0x094;
-constexpr uintptr_t kVirtioQueueDevLow   = 0x0A0;
-constexpr uintptr_t kVirtioQueueDevHigh  = 0x0A4;
-constexpr uintptr_t kVirtioConfig        = 0x100;
+using usr::VirtqDesc;
+using usr::VirtqUsedElem;
+using usr::kVringDescFNext;
+using usr::kVringDescFWrite;
 
 constexpr uint32_t kMac = 1u << 5;
 constexpr uint32_t kRxControl = (1u << 17) | (1u << 18); // CTRL_VQ and CTRL_RX
 constexpr uint8_t kPromisc = 0, kAllMulti = 1; // VIRTIO_NET_CTRL_RX commands
-constexpr uint16_t kVringDescFNext = 1;
-constexpr uint16_t kVringDescFWrite = 2;
 constexpr uint32_t kBufStride       = 1536u;
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
 constexpr uint16_t kMaxRxSlots      = 64u;
@@ -40,18 +23,6 @@ constexpr uint16_t kMaxRxSlots      = 64u;
 constexpr uint16_t kMaxRxSlots      = 32u;
 #endif
 constexpr uint16_t kMaxTxSlots      = 8u;
-
-struct VirtqDesc {
-    uint64_t addr;
-    uint32_t len;
-    uint16_t flags;
-    uint16_t next;
-};
-
-struct VirtqUsedElem {
-    uint32_t id;
-    uint32_t len;
-};
 
 struct NetQueue {
     uintptr_t va = 0;
@@ -63,30 +34,9 @@ struct NetQueue {
     uint16_t last_used_idx = 0;
 };
 
-inline uint32_t mmio_r32(uintptr_t addr) { return *reinterpret_cast<volatile uint32_t*>(addr); }
-inline void mmio_w32(uintptr_t addr, uint32_t val) { *reinterpret_cast<volatile uint32_t*>(addr) = val; }
-inline uint8_t mmio_r8(uintptr_t addr) { return *reinterpret_cast<volatile uint8_t*>(addr); }
-inline void pci_mmio_w8(uintptr_t addr, uint8_t val) { *reinterpret_cast<volatile uint8_t*>(addr) = val; }
-inline uint16_t pci_mmio_r16(uintptr_t addr) { return abi::le16_to_cpu(*reinterpret_cast<volatile uint16_t*>(addr)); }
-inline void pci_mmio_w16(uintptr_t addr, uint16_t val) { *reinterpret_cast<volatile uint16_t*>(addr) = abi::cpu_to_le16(val); }
-inline uint32_t pci_mmio_r32(uintptr_t addr) { return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(addr)); }
-inline void pci_mmio_w32(uintptr_t addr, uint32_t val) { *reinterpret_cast<volatile uint32_t*>(addr) = abi::cpu_to_le32(val); }
-
-#if defined(__i386__) || defined(__x86_64__)
-inline void io_w8(uint16_t port, uint8_t val) { asm volatile("outb %0, %1" : : "a"(val), "Nd"(port)); }
-inline void io_w16(uint16_t port, uint16_t val) { asm volatile("outw %0, %1" : : "a"(val), "Nd"(port)); }
-inline void io_w32(uint16_t port, uint32_t val) { asm volatile("outl %0, %1" : : "a"(val), "Nd"(port)); }
-inline uint8_t io_r8(uint16_t port) { uint8_t v = 0; asm volatile("inb %1, %0" : "=a"(v) : "Nd"(port)); return v; }
-inline uint16_t io_r16(uint16_t port) { uint16_t v = 0; asm volatile("inw %1, %0" : "=a"(v) : "Nd"(port)); return v; }
-inline uint32_t io_r32(uint16_t port) { uint32_t v = 0; asm volatile("inl %1, %0" : "=a"(v) : "Nd"(port)); return v; }
-#endif
-
 struct VirtioNetDev {
     NicDev base;
-    bool is_pci = false;
-    bool is_pci_mmio = false;
-    uintptr_t mmio = 0;
-    uint16_t io_port = 0;
+    usr::VirtioTransport io;
     size_t hdr_len = 12;
     NetQueue rxq;
     NetQueue txq;
@@ -105,17 +55,7 @@ struct VirtioNetDev {
     uint16_t tx_free_mask = 0;
     uint16_t tx_in_flight = 0;
 
-    void notify_queue(uint16_t qidx) {
-        if (is_pci_mmio) {
-            pci_mmio_w16(mmio + 0x10, qidx);
-        } else if (is_pci) {
-#if defined(__i386__) || defined(__x86_64__)
-            io_w16(static_cast<uint16_t>(io_port + 0x10), qidx);
-#endif
-        } else {
-            mmio_w32(mmio + kVirtioQueueNotify, qidx);
-        }
-    }
+    void notify_queue(uint16_t qidx) { io.notify(qidx); }
 
     void post_rx_buffers() {
         auto* desc = reinterpret_cast<volatile VirtqDesc*>(rxq.va);
@@ -137,17 +77,7 @@ struct VirtioNetDev {
 };
 
 void vnet_ack_irq(NicDev* self) {
-    auto* d = reinterpret_cast<VirtioNetDev*>(self);
-    if (d->is_pci_mmio) {
-        (void)mmio_r8(d->mmio + 0x13);
-    } else if (d->is_pci) {
-#if defined(__i386__) || defined(__x86_64__)
-        (void)io_r8(static_cast<uint16_t>(d->io_port + 0x13));
-#endif
-    } else if (d->mmio != 0) {
-        const uint32_t isr = mmio_r32(d->mmio + 0x060);
-        if (isr != 0) mmio_w32(d->mmio + 0x064, isr);
-    }
+    reinterpret_cast<VirtioNetDev*>(self)->io.ack_isr();
 }
 
 void vnet_reap_tx(VirtioNetDev* d) {
@@ -393,138 +323,38 @@ void bind_ops(VirtioNetDev& d, abi::IoRing& ring, uint32_t irq) {
     nic_claim_irq(&d.base, ring, irq);
 }
 
-bool init_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, uintptr_t mmio_va) {
-    d.is_pci = false;
-    d.is_pci_mmio = false;
-    d.mmio = mmio_va;
-    d.hdr_len = 12;
+bool init_dev(VirtioNetDev& d, abi::IoRing& ring, const abi::PciDevInfo* pinfo) {
+    const bool modern = d.io.is_modern_or_mmio();
+    d.hdr_len = modern ? 12u : 10u;
 
-    if (mmio_r32(d.mmio + kVirtioMagic) != 0x74726976u ||
-        mmio_r32(d.mmio + kVirtioVersion) != 2u ||
-        mmio_r32(d.mmio + kVirtioDeviceId) != 1u) {
-        return false;
-    }
+    d.io.reset();
+    if (pinfo) usr::pci_dma_on(ring, *pinfo);
+    if (!d.io.negotiate(d.features(d.io.dev_features(0)), modern)) return false;
 
-    mmio_w32(d.mmio + kVirtioStatus, 0);
-    nic_mb();
-    mmio_w32(d.mmio + kVirtioStatus, 1u | 2u);
-    mmio_w32(d.mmio + kVirtioDevFeatSel, 0);
-    mmio_w32(d.mmio + kVirtioDrvFeatSel, 0);
-    mmio_w32(d.mmio + kVirtioDrvFeat, d.features(mmio_r32(d.mmio + kVirtioDevFeat)));
-    mmio_w32(d.mmio + kVirtioDrvFeatSel, 1);
-    mmio_w32(d.mmio + kVirtioDrvFeat, 1u);        // VIRTIO_F_VERSION_1
-    mmio_w32(d.mmio + kVirtioStatus, 1u | 2u | 8u);
-    if ((mmio_r32(d.mmio + kVirtioStatus) & 8u) == 0) return false;
-
-    for (size_t i = 0; i < 6; ++i) d.base.mac[i] = mmio_r8(d.mmio + kVirtioConfig + i);
+    for (size_t i = 0; i < 6; ++i) d.base.mac[i] = d.io.cfg_r8(static_cast<uint32_t>(i));
 
     for (uint16_t q = 0; q < (d.rx_control ? 3 : 2); ++q) {
         NetQueue& nq = q == 0 ? d.rxq : q == 1 ? d.txq : d.ctrlq;
-        mmio_w32(d.mmio + kVirtioQueueSel, q);
-        const uint32_t qmax = mmio_r32(d.mmio + kVirtioQueueNumMax);
+        const uint16_t qmax = d.io.queue_max(q);
         if (qmax < 4u) return false;
-        nq.qsz = (qmax >= 16u) ? 16u : ((qmax >= 8u) ? 8u : 4u);
-        nq.avail_off = 0x100u;
-        nq.used_off = 0x200u;
-        nq.va = nic_dma_alloc(&d.base, ring, 4096u, &nq.pa);
+        if (modern) {
+            nq.qsz = (qmax >= 16u) ? 16u : ((qmax >= 8u) ? 8u : 4u);
+            nq.avail_off = 0x100u;
+            nq.used_off = 0x200u;
+            nq.va = nic_dma_alloc(&d.base, ring, 4096u, &nq.pa);
+        } else {
+            nq.qsz = qmax;
+            nq.avail_off = 16u * nq.qsz;
+            nq.used_off = (nq.avail_off + 6u + 2u * nq.qsz + 4095u) & ~4095u;
+            const uint32_t q_bytes = (nq.used_off + 6u + 8u * nq.qsz + (q == 2 ? 4u : 0u) + 4095u) & ~4095u;
+            nq.va = nic_dma_alloc(&d.base, ring, q_bytes, &nq.pa, 1ULL << 44);
+        }
         if (!nq.va) return false;
-
-        mmio_w32(d.mmio + kVirtioQueueNum, nq.qsz);
-
-        const uint64_t desc_pa  = nq.pa;
-        const uint64_t avail_pa = nq.pa + nq.avail_off;
-        const uint64_t used_pa  = nq.pa + nq.used_off;
-        mmio_w32(d.mmio + kVirtioQueueDescLow,  static_cast<uint32_t>(desc_pa));
-        mmio_w32(d.mmio + kVirtioQueueDescHigh, static_cast<uint32_t>(desc_pa >> 32));
-        mmio_w32(d.mmio + kVirtioQueueDrvLow,   static_cast<uint32_t>(avail_pa));
-        mmio_w32(d.mmio + kVirtioQueueDrvHigh,  static_cast<uint32_t>(avail_pa >> 32));
-        mmio_w32(d.mmio + kVirtioQueueDevLow,   static_cast<uint32_t>(used_pa));
-        mmio_w32(d.mmio + kVirtioQueueDevHigh,  static_cast<uint32_t>(used_pa >> 32));
-        mmio_w32(d.mmio + kVirtioQueueReady, 1);
+        d.io.setup_queue(q, nq.qsz, nq.pa, nq.pa + nq.avail_off, nq.pa + nq.used_off);
     }
 
     if (!alloc_pkt_pool(d, ring)) return false;
-
-    mmio_w32(d.mmio + kVirtioStatus, 1u | 2u | 8u | 4u); // DRIVER_OK
-    d.post_rx_buffers();
-    return true;
-}
-
-bool init_pci_io_dev(VirtioNetDev& d, abi::IoRing& ring, const abi::PciDevInfo& pinfo, uint16_t port) {
-#if defined(__i386__) || defined(__x86_64__)
-    d.is_pci = true;
-    d.is_pci_mmio = false;
-    d.io_port = port;
-    d.hdr_len = 10;
-
-    io_w8(static_cast<uint16_t>(d.io_port + 0x12), 0);
-    nic_mb();
-    usr::pci_dma_on(ring, pinfo);
-    io_w8(static_cast<uint16_t>(d.io_port + 0x12), 1u | 2u);
-    const uint32_t dev_feats = io_r32(static_cast<uint16_t>(d.io_port + 0x00));
-    io_w32(static_cast<uint16_t>(d.io_port + 0x04), d.features(dev_feats));
-
-    for (size_t i = 0; i < 6; ++i) d.base.mac[i] = io_r8(static_cast<uint16_t>(d.io_port + 0x14 + i));
-
-    for (uint16_t q = 0; q < (d.rx_control ? 3 : 2); ++q) {
-        NetQueue& nq = q == 0 ? d.rxq : q == 1 ? d.txq : d.ctrlq;
-        io_w16(static_cast<uint16_t>(d.io_port + 0x0E), q);
-        nq.qsz = io_r16(static_cast<uint16_t>(d.io_port + 0x0C));
-        if (nq.qsz < 4) return false;
-
-        nq.avail_off = 16u * nq.qsz;
-        nq.used_off = (nq.avail_off + 6u + 2u * nq.qsz + 4095u) & ~4095u;
-        const uint32_t q_bytes = (nq.used_off + 6u + 8u * nq.qsz + (q == 2 ? 4u : 0u) + 4095u) & ~4095u;
-
-        nq.va = nic_dma_alloc(&d.base, ring, q_bytes, &nq.pa, 1ULL << 44);
-        if (!nq.va) return false;
-        io_w32(static_cast<uint16_t>(d.io_port + 0x08), static_cast<uint32_t>(nq.pa >> 12));
-    }
-
-    if (!alloc_pkt_pool(d, ring)) return false;
-
-    io_w8(static_cast<uint16_t>(d.io_port + 0x12), 1u | 2u | 4u); // DRIVER_OK
-    d.post_rx_buffers();
-    return true;
-#else
-    (void)d; (void)ring; (void)pinfo; (void)port;
-    return false;
-#endif
-}
-
-bool init_pci_mmio_dev(VirtioNetDev& d, abi::IoRing& ring, const abi::PciDevInfo& pinfo, uintptr_t mmio_va) {
-    d.is_pci = false;
-    d.is_pci_mmio = true;
-    d.mmio = mmio_va;
-    d.hdr_len = 10;
-
-    pci_mmio_w8(d.mmio + 0x12, 0);
-    nic_mb();
-    usr::pci_dma_on(ring, pinfo);
-    pci_mmio_w8(d.mmio + 0x12, 1u | 2u);
-    const uint32_t dev_feats = pci_mmio_r32(d.mmio + 0x00);
-    pci_mmio_w32(d.mmio + 0x04, d.features(dev_feats));
-
-    for (size_t i = 0; i < 6; ++i) d.base.mac[i] = mmio_r8(d.mmio + 0x14 + i);
-
-    for (uint16_t q = 0; q < (d.rx_control ? 3 : 2); ++q) {
-        NetQueue& nq = q == 0 ? d.rxq : q == 1 ? d.txq : d.ctrlq;
-        pci_mmio_w16(d.mmio + 0x0E, q);
-        nq.qsz = pci_mmio_r16(d.mmio + 0x0C);
-        if (nq.qsz < 4) return false;
-
-        nq.avail_off = 16u * nq.qsz;
-        nq.used_off = (nq.avail_off + 6u + 2u * nq.qsz + 4095u) & ~4095u;
-        const uint32_t q_bytes = (nq.used_off + 6u + 8u * nq.qsz + (q == 2 ? 4u : 0u) + 4095u) & ~4095u;
-
-        nq.va = nic_dma_alloc(&d.base, ring, q_bytes, &nq.pa, 1ULL << 44);
-        if (!nq.va) return false;
-        pci_mmio_w32(d.mmio + 0x08, static_cast<uint32_t>(nq.pa >> 12));
-    }
-
-    if (!alloc_pkt_pool(d, ring)) return false;
-
-    pci_mmio_w8(d.mmio + 0x12, 1u | 2u | 4u); // DRIVER_OK
+    d.io.driver_ok();
     d.post_rx_buffers();
     return true;
 }
@@ -535,9 +365,13 @@ NicDev* probe_virtio_net_mmio(abi::IoRing& ring, uintptr_t mmio_va, const abi::P
     if (mmio_va == 0) return nullptr;
     NicProbe<VirtioNetDev> probe(ring);
     if (!probe.dev) return nullptr;
-    const bool ok = (mmio_r32(mmio_va + kVirtioMagic) == 0x74726976u)
-                        ? init_mmio_dev(*probe.dev, ring, mmio_va)
-                        : init_pci_mmio_dev(*probe.dev, ring, pinfo, mmio_va);
+    bool ok = false;
+    if (usr::mmio_r32(mmio_va + usr::kVirtioMmioMagic) == usr::kVirtioMagicVal) {
+        ok = probe.dev->io.init_mmio_v2(mmio_va, 1u) && init_dev(*probe.dev, ring, nullptr);
+    } else {
+        probe.dev->io.init_pci_legacy_mmio(mmio_va);
+        ok = init_dev(*probe.dev, ring, &pinfo);
+    }
     if (!ok) return nullptr;
     bind_ops(*probe.dev, ring, pinfo.irq);
     return probe.done();
@@ -549,8 +383,16 @@ NicDev* probe_virtio_net_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // Both know the legacy registers in I/O BAR 0 only, reached by port instructions or a memory window.
     if (!abi::pci_bar_is_io(pinfo, 0)) return nullptr;
     const uintptr_t mmio = abi::pci_bar_va(pinfo, 0);
-    if (!(mmio ? init_pci_mmio_dev(*probe.dev, ring, pinfo, mmio)
-               : init_pci_io_dev(*probe.dev, ring, pinfo, abi::pci_bar_port(pinfo, 0)))) return nullptr;
+    if (mmio) {
+        probe.dev->io.init_pci_legacy_mmio(mmio);
+    } else {
+#if defined(__i386__) || defined(__x86_64__)
+        probe.dev->io.init_pci_legacy_io(abi::pci_bar_port(pinfo, 0));
+#else
+        return nullptr;
+#endif
+    }
+    if (!init_dev(*probe.dev, ring, &pinfo)) return nullptr;
     bind_ops(*probe.dev, ring, pinfo.irq);
     return probe.done();
 }

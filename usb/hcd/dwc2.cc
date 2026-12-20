@@ -367,7 +367,7 @@ void dwc2_stop(UsbHcd* base) {
     for (uint32_t i = 0; i < kMaxChans; ++i) d->halt_chan(i);
     d->w32(kGIntMsk, 0u);
     d->w32(kGAhbCfg, 0u);
-    if (d->ctrl_va) usr::ring_call(*d->ring, usr::make_sqe(abi::OpCode::kUnmap, 0, d->ctrl_va, 4096u, 0, 211));
+    if (d->ctrl_va) usb_dma_free(d->ctrl_va);
     usr::destroy(d);
 }
 
@@ -402,17 +402,13 @@ UsbHcd* probe_dwc2_mmio(abi::IoRing& ring, uintptr_t mmio) {
     d->stop = dwc2_stop;
 
     // Allocate 4 KiB DMA bounce page for control transfers.
-    uint64_t pa = 0, va = 0;
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, 4096u, 0, 212);
-    q.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    q.aux[1] = reinterpret_cast<uintptr_t>(&va);
-    q.aux[2] = 0x100000000ULL;
-    if (usr::ring_call(ring, q) != 0 || !pa || !va) {
+    uint64_t pa = 0;
+    d->ctrl_va = usb_dma_alloc(ring, 4096u, &pa, 0x100000000ULL);
+    if (!d->ctrl_va || !pa) {
         usr::destroy(d);
         return nullptr;
     }
     d->ctrl_pa = pa;
-    d->ctrl_va = static_cast<uintptr_t>(va);
 
     // Core soft reset
     for (uint32_t i = 0; i < 100000u && !(d->r32(kGRstCtl) & kGRstAhbIdle); ++i) {}

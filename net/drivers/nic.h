@@ -142,6 +142,28 @@ template <class T> struct NicProbe {
 
 inline void nic_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
+// Copies an Ethernet frame into a TX buffer and zero-pads short frames to 60 bytes (before hardware FCS).
+inline uint32_t nic_copy_pad_tx(void* dst, const uint8_t* frame, size_t len) {
+    auto* d = static_cast<uint8_t*>(dst);
+    __builtin_memcpy(d, frame, len);
+    if (len < 60u) {
+        __builtin_memset(d + len, 0, 60u - len);
+        return 60u;
+    }
+    return static_cast<uint32_t>(len);
+}
+
+inline bool nic_mac_valid(const uint8_t mac[6]) {
+    const uint8_t all_or = static_cast<uint8_t>(mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]);
+    const uint8_t all_and = static_cast<uint8_t>(mac[0] & mac[1] & mac[2] & mac[3] & mac[4] & mac[5]);
+    return all_or != 0u && all_and != 0xFFu && (mac[0] & 1u) == 0u;
+}
+
+inline void nic_set_fallback_mac(uint8_t mac[6], uint8_t last_byte = 0x01u) {
+    mac[0] = 0x52u; mac[1] = 0x54u; mac[2] = 0x00u;
+    mac[3] = 0x12u; mac[4] = 0x34u; mac[5] = last_byte;
+}
+
 inline void nic_fast_copy(void* dst, const void* src, size_t n) {
 #if defined(__i386__) || defined(__x86_64__)
     usr::memops::copy_up(dst, src, n);

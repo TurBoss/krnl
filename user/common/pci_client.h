@@ -4,6 +4,7 @@
 #pragma once
 
 #include "abi/pci.h"
+#include "abi/platform.h"
 #include "klog.h"
 #include "ring_client.h"
 
@@ -87,6 +88,106 @@ inline int32_t pci_bind(abi::IoRing& ring, const char* row, const char* driver, 
         len = append_uint(cmd, len, pid);
     }
     return pci_command(ring, cmd, len);
+}
+
+// Parses `digits` hex characters; returns ~0u on invalid hex.
+inline uint32_t pci_parse_hex(const char* s, int digits) {
+    uint32_t v = 0;
+    for (int i = 0; i < digits; ++i) {
+        const char c = s[i];
+        uint32_t d = 0xFFu;
+        if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(10 + c - 'a');
+        else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(10 + c - 'A');
+        if (d > 15u) return ~0u;
+        v = (v << 4) | d;
+    }
+    return v;
+}
+
+struct PciRow {
+    const char* line;
+    size_t len;
+    uint32_t bdf;
+    uint16_t vendor;
+    uint16_t device;
+};
+
+// Calls fn(const PciRow&) for each valid line in a /dev/pci listing; stops early if fn returns false.
+template <class Fn>
+inline void for_each_pci_row(const char* text, Fn&& fn) {
+    if (!text) return;
+    const char* p = text;
+    while (*p != '\0') {
+        const char* ln = p;
+        while (*p != '\0' && *p != '\n') ++p;
+        const size_t len = static_cast<size_t>(p - ln);
+        if (*p == '\n') ++p;
+        if (len < 17 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
+        const uint32_t bus  = pci_parse_hex(ln, 2);
+        const uint32_t slot = pci_parse_hex(ln + 3, 2);
+        const uint32_t func = pci_parse_hex(ln + 6, 1);
+        const uint32_t vend = pci_parse_hex(ln + 8, 4);
+        const uint32_t dev  = pci_parse_hex(ln + 13, 4);
+        if ((bus | slot | func | vend | dev) == ~0u) continue;
+        const PciRow row{ln, len, abi::pci_encode_bdf(static_cast<uint8_t>(bus), static_cast<uint8_t>(slot), static_cast<uint8_t>(func)),
+                         static_cast<uint16_t>(vend), static_cast<uint16_t>(dev)};
+        if (!fn(row)) break;
+    }
+}
+
+// Maps a PCI device's BARs into this process (kDevMap op 3). Returns 0 on success.
+inline int32_t pci_map(abi::IoRing& ring, uint32_t bdf, abi::PciDevInfo* out, uint64_t tag = 109) {
+    abi::Sqe q = make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(out), sizeof(*out), 3, tag);
+    q.aux[0] = bdf;
+    const int32_t rc = ring_call(ring, q);
+    return (rc == 0 && !out->present) ? static_cast<int32_t>(abi::kErrNoEnt) : rc;
+}
+
+inline bool pci_cfg_read32(abi::IoRing& ring, uint32_t bdf, uint16_t off, uint32_t* out) {
+    uint32_t v = 0;
+    abi::Sqe q = make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&v), sizeof(v), 4, 0);
+    q.aux[0] = bdf;
+    q.aux[1] = off & 0xFFCu;
+    if (ring_call(ring, q) != 0) return false;
+    *out = v;
+    return true;
+}
+
+inline bool pci_cfg_read16(abi::IoRing& ring, uint32_t bdf, uint16_t off, uint16_t* out) {
+    uint32_t v = 0;
+    if (!pci_cfg_read32(ring, bdf, off, &v)) return false;
+    *out = static_cast<uint16_t>(v >> (8u * (off & 2u)));
+    return true;
+}
+
+inline bool pci_cfg_read8(abi::IoRing& ring, uint32_t bdf, uint16_t off, uint8_t* out) {
+    uint32_t v = 0;
+    if (!pci_cfg_read32(ring, bdf, off, &v)) return false;
+    *out = static_cast<uint8_t>(v >> (8u * (off & 3u)));
+    return true;
+}
+
+inline bool pci_cfg_write_masked(abi::IoRing& ring, uint32_t bdf, uint16_t off, uint32_t val, uint32_t mask) {
+    abi::PciCfgWrite w{val, mask};
+    abi::Sqe q = make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), abi::kDevMapPciCfgWrite, 0);
+    q.aux[0] = bdf;
+    q.aux[1] = off & 0xFFCu;
+    return ring_call(ring, q) == 0;
+}
+
+// Enumerates kernel platform devices (kDevMapPlatform) and calls fn(uint32_t idx, const abi::PlatformDevInfo&).
+template <class Fn>
+inline void for_each_platform_dev(abi::IoRing& ring, Fn&& fn, uint32_t kind = 0, uint32_t max_devs = 32u) {
+    for (uint32_t i = 0; i < max_devs; ++i) {
+        abi::PlatformDevInfo dev{};
+        abi::Sqe q = make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&dev), sizeof(dev), abi::kDevMapPlatform, 100);
+        q.aux[0] = i;
+        q.aux[1] = kind;
+        const int32_t rc = ring_call(ring, q);
+        if (rc == abi::kErrNoEnt) break;
+        if (rc == 0 && (kind == 0 || dev.kind == kind) && !fn(i, dev)) break;
+    }
 }
 
 } // namespace usr

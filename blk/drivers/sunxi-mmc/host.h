@@ -5,6 +5,7 @@
 #pragma once
 
 #include "abi/endian.h"
+#include "drivers/sd_common.h"
 
 namespace blk::sunxi {
 
@@ -23,16 +24,7 @@ constexpr uint32_t kHighCapacity = 1u << 30, kReady = 1u << 31;
 
 // The controller returns CSD bits 127:96 in RESP3, down to 31:0 in RESP0.
 inline uint64_t sectors(uint32_t high, uint32_t mid, uint32_t low, bool block_addressed) {
-    if (block_addressed) {
-        if (high >> 30 != 1) return 0;
-        const uint32_t size = ((mid & 63u) << 16) | (low >> 16);
-        return (uint64_t{size} + 1) << 10;
-    }
-    const uint32_t len = (mid >> 16) & 15u, mult = (low >> 15) & 7u;
-    if (high >> 30 || len < 9 || len > 11) return 0;
-    const uint32_t size = ((mid & 1023u) << 2) | (low >> 30);
-    const uint64_t count = uint64_t{size + 1} << (len - 9 + mult + 2);
-    return count <= (uint64_t{1} << 23) ? count : 0; // 32-bit byte address
+    return blk::sd_csd_sectors(high, mid, low, block_addressed);
 }
 
 template<class Bus>

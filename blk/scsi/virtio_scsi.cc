@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/klog.h"
+#include "common/virtio.h"
 #include "scsi/scsi.h"
 #include "usr/usr.h"
 
@@ -12,27 +13,17 @@
 namespace blk::scsi {
 namespace {
 
-constexpr uint16_t kVringDescFNext  = 1u;
-constexpr uint16_t kVringDescFWrite = 2u;
+using usr::kVringDescFNext;
+using usr::kVringDescFWrite;
+using VringDesc = usr::VirtqDesc;
+using VringUsedElem = usr::VirtqUsedElem;
 constexpr uint16_t kVscsiQsz        = 32u;
 constexpr size_t   kVscsiMaxSg      = 16u;
-
-struct [[gnu::packed]] VringDesc {
-    uint64_t addr;
-    uint32_t len;
-    uint16_t flags;
-    uint16_t next;
-};
 
 struct [[gnu::packed]] VringAvail {
     uint16_t flags;
     uint16_t idx;
     uint16_t ring[kVscsiQsz];
-};
-
-struct [[gnu::packed]] VringUsedElem {
-    uint32_t id;
-    uint32_t len;
 };
 
 struct [[gnu::packed]] VringUsed {
@@ -81,32 +72,24 @@ static_assert(offsetof(VirtioScsiDma, resp) == 0x2040u);
 static_assert(offsetof(VirtioScsiDma, data) == 0x3000u);
 
 struct VirtioScsiHba {
-    ScsiHba        base;
-    uintptr_t      cfg = 0;
-    uint32_t       bdf = 0;
-    uintptr_t      notify = 0, notify_base = 0;
-    uint32_t       notify_mult = 0;
-    uintptr_t      isr = 0;
-    DmaMem         mem;
-    VirtioScsiDma* dma = nullptr;
-    uint64_t       dma_pa = 0;
-    uint16_t       qsz = kVscsiQsz;
-    bool           running = false;
-    uint64_t       tag = 1;
-    IrqLine        irq;
+    ScsiHba              base;
+    usr::VirtioTransport io;
+    uint32_t             bdf = 0;
+    uintptr_t            notify = 0;
+    DmaMem               mem;
+    VirtioScsiDma*       dma = nullptr;
+    uint64_t             dma_pa = 0;
+    uint16_t             qsz = kVscsiQsz;
+    bool                 running = false;
+    uint64_t             tag = 1;
+    IrqLine              irq;
 };
-
-inline uint8_t  r8(uintptr_t a)  { return *reinterpret_cast<volatile uint8_t*>(a); }
-inline uint16_t r16(uintptr_t a) { return abi::le16_to_cpu(*reinterpret_cast<volatile uint16_t*>(a)); }
-inline void w8(uintptr_t a, uint8_t v)   { *reinterpret_cast<volatile uint8_t*>(a) = v; blk_mb(); }
-inline void w16(uintptr_t a, uint16_t v) { *reinterpret_cast<volatile uint16_t*>(a) = abi::cpu_to_le16(v); blk_mb(); }
-inline void w32(uintptr_t a, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(a) = abi::cpu_to_le32(v); blk_mb(); }
 
 // Resets the device, which ends all requests and their DMA.
 bool vscsi_stop(VirtioScsiHba* d, abi::IoRing& ring) {
     d->running = false;
-    w8(d->cfg + 0x14, 0u);
-    return wait_done(ring, nullptr, 1000u, [&] { return r8(d->cfg + 0x14) == 0; });
+    d->io.reset();
+    return wait_done(ring, nullptr, 1000u, [&] { return d->io.status() == 0; });
 }
 
 void vscsi_release(ScsiHba* hba, abi::IoRing& ring) {
@@ -122,28 +105,14 @@ bool vscsi_start(VirtioScsiHba* d, abi::IoRing& ring) {
     auto* raw = reinterpret_cast<volatile uint8_t*>(d->dma);
     for (size_t i = 0; i < offsetof(VirtioScsiDma, req); ++i) raw[i] = 0u;
 
-    w8(d->cfg + 0x14, 1u | 2u); // ACK | DRIVER
-    w32(d->cfg + 0x08, 0u); w32(d->cfg + 0x0C, 0u);
-    w32(d->cfg + 0x08, 1u); w32(d->cfg + 0x0C, 1u); // VIRTIO_F_VERSION_1
-    w8(d->cfg + 0x14, 1u | 2u | 8u); // FEATURES_OK
-    if ((r8(d->cfg + 0x14) & 8u) == 0u) return false;
-
-    w16(d->cfg + 0x16, 2u);
-    const uint16_t max_q = r16(d->cfg + 0x18);
+    if (!d->io.negotiate(0u, true)) return false;
+    const uint16_t max_q = d->io.queue_max(2u);
     if (max_q < 4u) return false;
     d->qsz = (max_q < kVscsiQsz) ? max_q : kVscsiQsz;
-    w16(d->cfg + 0x18, d->qsz);
-    d->notify = d->notify_base + static_cast<uintptr_t>(r16(d->cfg + 0x1E)) * d->notify_mult;
-
-    auto set_pa = [&](uintptr_t reg, size_t off) {
-        w32(d->cfg + reg, static_cast<uint32_t>(d->dma_pa + off));
-        w32(d->cfg + reg + 4u, static_cast<uint32_t>((d->dma_pa + off) >> 32));
-    };
-    set_pa(0x20, offsetof(VirtioScsiDma, desc));
-    set_pa(0x28, offsetof(VirtioScsiDma, avail));
-    set_pa(0x30, offsetof(VirtioScsiDma, used));
-    w16(d->cfg + 0x1C, 1u); // queue_enable
-    w8(d->cfg + 0x14, 1u | 2u | 8u | 4u); // DRIVER_OK
+    d->notify = d->io.setup_queue(2u, d->qsz, d->dma_pa + offsetof(VirtioScsiDma, desc),
+                                  d->dma_pa + offsetof(VirtioScsiDma, avail),
+                                  d->dma_pa + offsetof(VirtioScsiDma, used));
+    d->io.driver_ok();
     d->running = true;
     return true;
 }
@@ -153,7 +122,7 @@ bool vscsi_wait_completion(VirtioScsiHba* d, abi::IoRing& ring) {
     const uint16_t want = abi::le16_to_cpu(d->dma->avail.idx);
     auto* used_idx = reinterpret_cast<volatile uint16_t*>(&d->dma->used.idx);
     if (wait_done(ring, &d->irq, kIoTimeoutMs, [&] { blk_mb(); return abi::le16_to_cpu(*used_idx) == want; },
-                  [&] { if (d->irq.id != 0u) (void)r8(d->isr); })) return true;
+                  [&] { if (d->irq.id != 0u) d->io.ack_isr(); })) return true;
     usr::KlogLine(ring).s("virtio-scsi: no answer from the disk, resetting the adapter");
     if (!vscsi_start(d, ring)) usr::KlogLine(ring).s("virtio-scsi: the adapter does not come back");
     return false;
@@ -223,7 +192,7 @@ bool vscsi_exec_cdb_sg(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t 
     blk_mb();
     d->dma->avail.idx = abi::cpu_to_le16(static_cast<uint16_t>(aidx + 1u));
     blk_mb();
-    w16(d->notify, 2u); // Notify requestq (queue 2)
+    d->io.notify(2u, d->notify); // Notify requestq (queue 2)
 
     if (!vscsi_wait_completion(d, ring)) return false;
     blk_mb();
@@ -275,11 +244,10 @@ BlkDev* probe_virtio_scsi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     auto* hba = usr::make<VirtioScsiHba>();
     if (!hba) return nullptr;
     VirtioScsiHba& d = *hba;
-    const uintptr_t bar_va = abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx);
-    d.cfg = bar_va + pinfo.virtio.common_off;
-    d.isr = bar_va + pinfo.virtio.isr_off;
-    d.notify_base = bar_va + pinfo.virtio.notify_off;
-    d.notify_mult = pinfo.virtio.notify_mult;
+    if (!d.io.init_pci_modern(pinfo, abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx))) {
+        usr::destroy(hba);
+        return nullptr;
+    }
 
     const bool mem = d.mem.alloc(ring, sizeof(VirtioScsiDma));
     d.dma    = reinterpret_cast<VirtioScsiDma*>(d.mem.va);

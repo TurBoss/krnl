@@ -2,24 +2,15 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/virtio.h"
 #include "drivers/hid_drv.h"
 
 namespace hid {
 namespace {
 
-constexpr uint16_t kVringDescFWrite = 2;
-
-struct VirtqDesc {
-    uint64_t addr;
-    uint32_t len;
-    uint16_t flags;
-    uint16_t next;
-};
-
-struct VirtqUsedElem {
-    uint32_t id;
-    uint32_t len;
-};
+using usr::VirtqDesc;
+using usr::VirtqUsedElem;
+using usr::kVringDescFWrite;
 
 struct VirtioInputEvent {
     uint16_t type;  // EV_SYN=0, EV_KEY=1, EV_REL=2
@@ -41,13 +32,6 @@ constexpr char kEvdevShift[64] = {
     'B','N','M','<','>','?', 0, '*', 0, ' ', 0,  0,  0,  0,  0,  0,
 };
 
-inline uint8_t r8(uintptr_t a) { return *reinterpret_cast<volatile uint8_t*>(a); }
-inline void w8(uintptr_t a, uint8_t v) { *reinterpret_cast<volatile uint8_t*>(a) = v; }
-inline uint16_t r16(uintptr_t a) { return abi::le16_to_cpu(*reinterpret_cast<volatile uint16_t*>(a)); }
-inline void w16(uintptr_t a, uint16_t v) { *reinterpret_cast<volatile uint16_t*>(a) = abi::cpu_to_le16(v); }
-inline void w32(uintptr_t a, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(a) = abi::cpu_to_le32(v); }
-inline void mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
-
 uintptr_t hid_dma_va_base() {
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
     return 0x0000001000110000ULL;
@@ -58,9 +42,8 @@ uintptr_t hid_dma_va_base() {
 
 struct VirtioInputDev {
     HidDev base;
-    uintptr_t cfg = 0;
+    usr::VirtioTransport io;
     uintptr_t notify = 0;
-    uintptr_t isr = 0;
     uintptr_t dma_va = 0;
     uint64_t  dma_pa = 0;
     uint16_t  qsz = 8;
@@ -114,7 +97,7 @@ void vinp_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
     auto* d = reinterpret_cast<VirtioInputDev*>(self);
     if (d->base.kbd_irq != 0) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, d->base.kbd_irq, 0, 0, 0, 125));
-        (void)r8(d->isr);
+        d->io.ack_isr();
     }
     auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->dma_va + d->used_off + 2);
     auto* used_ring = reinterpret_cast<volatile VirtqUsedElem*>(d->dma_va + d->used_off + 4);
@@ -122,7 +105,7 @@ void vinp_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
     auto* avail_ring = reinterpret_cast<volatile uint16_t*>(d->dma_va + d->avail_off + 4);
 
     bool reposted = false;
-    mb();
+    usr::io_mb();
     while (*used_idx_ptr != d->last_used_idx) {
         const uint32_t slot = d->last_used_idx % d->qsz;
         const uint32_t id = used_ring[slot].id;
@@ -140,10 +123,10 @@ void vinp_poll_hw(HidDev* self, abi::IoRing& ring, const EventSink& sink) {
         }
     }
     if (reposted) {
-        mb();
+        usr::io_mb();
         *avail_idx_ptr = d->avail_idx;
-        mb();
-        w16(d->notify, 0);
+        usr::io_mb();
+        d->io.notify(0, d->notify);
     }
 }
 
@@ -183,8 +166,7 @@ HidDev* probe_virtio_input_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
     d = VirtioInputDev{};
 
     const uintptr_t bar_va = abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx);
-    d.cfg = bar_va + pinfo.virtio.common_off;
-    d.isr = bar_va + pinfo.virtio.isr_off;
+    if (!d.io.init_pci_modern(pinfo, bar_va)) return nullptr;
     d.dma_va = hid_dma_va_base();
 
     uint64_t pa = 0;
@@ -193,32 +175,12 @@ HidDev* probe_virtio_input_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
     if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0) return nullptr;
     d.dma_pa = pa;
 
-    w8(d.cfg + 0x14, 0); // Reset
-    mb();
+    d.io.reset();
     usr::pci_dma_on(ring, pinfo);
-    w8(d.cfg + 0x14, 1u | 2u); // ACK | DRIVER
-    w32(d.cfg + 0x08, 0); w32(d.cfg + 0x0C, 0);
-    w32(d.cfg + 0x08, 1); w32(d.cfg + 0x0C, 1u); // VIRTIO_F_VERSION_1
-    w8(d.cfg + 0x14, 1u | 2u | 8u); // FEATURES_OK
-    if ((r8(d.cfg + 0x14) & 8u) == 0) return nullptr;
-
-    w16(d.cfg + 0x16, 0); // queue_select = 0 (eventq)
-    if (r16(d.cfg + 0x18) < 8) return nullptr;
-    w16(d.cfg + 0x18, 8);
-    const uint16_t noff = r16(d.cfg + 0x1E);
-    d.notify = bar_va + pinfo.virtio.notify_off + static_cast<uintptr_t>(noff) * pinfo.virtio.notify_mult;
-
-    const uint64_t desc_pa  = d.dma_pa + 0x000;
-    const uint64_t avail_pa = d.dma_pa + d.avail_off;
-    const uint64_t used_pa  = d.dma_pa + d.used_off;
-    w32(d.cfg + 0x20, static_cast<uint32_t>(desc_pa));
-    w32(d.cfg + 0x24, static_cast<uint32_t>(desc_pa >> 32));
-    w32(d.cfg + 0x28, static_cast<uint32_t>(avail_pa));
-    w32(d.cfg + 0x2C, static_cast<uint32_t>(avail_pa >> 32));
-    w32(d.cfg + 0x30, static_cast<uint32_t>(used_pa));
-    w32(d.cfg + 0x34, static_cast<uint32_t>(used_pa >> 32));
-    w16(d.cfg + 0x1C, 1); // queue_enable = 1
-    w8(d.cfg + 0x14, 1u | 2u | 8u | 4u); // DRIVER_OK
+    if (!d.io.negotiate(0, true)) return nullptr;
+    if (d.io.queue_max(0) < 8) return nullptr;
+    d.notify = d.io.setup_queue(0, 8, d.dma_pa, d.dma_pa + d.avail_off, d.dma_pa + d.used_off);
+    d.io.driver_ok();
 
     auto* desc = reinterpret_cast<volatile VirtqDesc*>(d.dma_va);
     auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(d.dma_va + d.avail_off + 2);
@@ -231,10 +193,10 @@ HidDev* probe_virtio_input_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
         avail_ring[d.avail_idx % d.qsz] = i;
         ++d.avail_idx;
     }
-    mb();
+    usr::io_mb();
     *avail_idx_ptr = d.avail_idx;
-    mb();
-    w16(d.notify, 0);
+    usr::io_mb();
+    d.io.notify(0, d.notify);
 
     d.base.name = "virtio-input";
     d.base.hw_present = true;

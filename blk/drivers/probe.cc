@@ -44,19 +44,6 @@ constexpr ClassDriver kControllers[] = {
 constexpr ClassDriver kFireWire[] = {{"cls=0c:00", sbp2::probe_sbp2_pci}};
 constexpr ClassDriver kIde[] = {{"cls=01:01", probe_pata_pci}};
 
-uint16_t parse_hex_n(const char* s, int digs) {
-    uint16_t v = 0;
-    for (int i = 0; i < digs; ++i) {
-        const char c = s[i];
-        uint16_t d = 0;
-        if (c >= '0' && c <= '9') d = static_cast<uint16_t>(c - '0');
-        else if (c >= 'a' && c <= 'f') d = static_cast<uint16_t>(10 + c - 'a');
-        else if (c >= 'A' && c <= 'F') d = static_cast<uint16_t>(10 + c - 'A');
-        v = static_cast<uint16_t>((v << 4) | d);
-    }
-    return v;
-}
-
 struct Finder {
     abi::IoRing& ring;
     usr::Vec<BlkDev*>* out;
@@ -85,32 +72,24 @@ struct Finder {
     }
     bool probe(uint32_t bdf, PciProbe driver) {
         abi::PciDevInfo info{};
-        abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&info), sizeof(info), 3, 109);
-        q.aux[0] = bdf;
-        if (usr::ring_call(ring, q) != 0 || !info.present || (info.owner_pid && info.owner_pid != pid)) return false;
+        if (usr::pci_map(ring, bdf, &info) != 0 || (info.owner_pid && info.owner_pid != pid)) return false;
         return add(driver(ring, info), bdf);
     }
     // Tries the drivers on every controller in the text of /dev/pci that is free.
     template <size_t N>
     void probe_rows(const char* p, const ClassDriver (&drivers)[N], bool by_id) {
-        while (*p && !full()) {
-            const char* ln = p;
-            while (*p && *p != '\n') ++p;
-            const auto len = static_cast<size_t>(p - ln);
-            if (*p == '\n') ++p;
-            if (len < 27 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
-            const uint32_t bdf = abi::pci_encode_bdf(static_cast<uint8_t>(parse_hex_n(ln, 2)), static_cast<uint8_t>(parse_hex_n(ln + 3, 2)),
-                                                     static_cast<uint8_t>(ln[6] - '0'));
-            if (in_use(bdf)) continue;
-            const uint16_t vendor = parse_hex_n(ln + 8, 4), device = parse_hex_n(ln + 13, 4);
+        usr::for_each_pci_row(p, [&](const usr::PciRow& r) {
+            if (full()) return false;
+            if (r.len < 27 || in_use(r.bdf)) return true;
             const PciBlkDriverEntry* exact = nullptr;
-            for (const PciBlkDriverEntry& e : kPciBlkDrivers) if (e.vendor == vendor && e.device == device) exact = &e;
+            for (const PciBlkDriverEntry& e : kPciBlkDrivers) if (e.vendor == r.vendor && e.device == r.device) exact = &e;
             if (exact) {
-                if (by_id) (void)probe(bdf, exact->probe);
-                continue;
+                if (by_id) (void)probe(r.bdf, exact->probe);
+                return true;
             }
-            for (const ClassDriver& d : drivers) if (__builtin_memcmp(ln + 18, d.cls, 9) == 0 && probe(bdf, d.probe)) break;
-        }
+            for (const ClassDriver& d : drivers) if (__builtin_memcmp(r.line + 18, d.cls, 9) == 0 && probe(r.bdf, d.probe)) break;
+            return true;
+        });
     }
 };
 
@@ -119,17 +98,12 @@ struct Finder {
 void probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32_t pid, bool scan) {
     Finder f{ring, out, max, pid};
     if (!scan) {
-        for (uint32_t i = 0; i < 32 && !f.full(); ++i) {
-            abi::PlatformDevInfo dev{};
-            abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&dev),
-                                      sizeof(dev), abi::kDevMapPlatform, 100);
-            q.aux[0] = i;
-            q.aux[1] = 0;
-            const int32_t rc = usr::ring_call(ring, q);
-            if (rc == abi::kErrNoEnt) break;
-            if (rc == 0 && dev.kind == abi::kPlatformSunxiMmc) (void)f.add(probe_sunxi_mmc(ring, dev, i), kNoPci);
-            else if (rc == 0 && dev.kind == abi::kPlatformSdhci) (void)f.add(probe_sdhci_platform(ring, dev), kNoPci);
-        }
+        usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& dev) {
+            if (f.full()) return false;
+            if (dev.kind == abi::kPlatformSunxiMmc) (void)f.add(probe_sunxi_mmc(ring, dev, i), kNoPci);
+            else if (dev.kind == abi::kPlatformSdhci) (void)f.add(probe_sdhci_platform(ring, dev), kNoPci);
+            return true;
+        });
         // 0. Prefer a standalone isolated raw-block driver server (/dev/rawblk0) if present.
         (void)f.add(probe_blk_ipc(ring), kNoPci);
 

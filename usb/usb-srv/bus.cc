@@ -311,12 +311,6 @@ void root_port(Host* h, uint8_t port) {
     h->connected[port] = hcd->port_connected(hcd, port) ? 1u : 0u;
 }
 
-uint32_t parse_hex(const char* s, uint32_t digits) {
-    uint32_t v = 0;
-    for (uint32_t i = 0; i < digits; ++i) v = v * 16u + static_cast<uint32_t>(s[i] <= '9' ? s[i] - '0' : (s[i] | 32) - 'a' + 10);
-    return v;
-}
-
 bool is_usb_class(const char* line, size_t len) {
     constexpr char kTag[] = "cls=0c:03";
     for (size_t k = 17; k + sizeof(kTag) - 1u <= len; ++k) if (__builtin_memcmp(line + k, kTag, sizeof(kTag) - 1u) == 0) return true;
@@ -343,9 +337,7 @@ bool add_controller(UsbHcd* hcd, uint32_t irq, const char* location) {
 
 void add_host(uint32_t bdf, uint32_t pid) {
     abi::PciDevInfo info{};
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&info), sizeof(info), 3, 109);
-    q.aux[0] = bdf;
-    if (usr::ring_call(g_ring, q) != 0 || !info.present || (info.owner_pid && info.owner_pid != pid)) return;
+    if (usr::pci_map(g_ring, bdf, &info) != 0 || (info.owner_pid && info.owner_pid != pid)) return;
     char row[8];
     usr::pci_format_bdf(row, bdf);
     if (usr::pci_bind(g_ring, row, "usb-srv", pid) < 0) return;
@@ -357,20 +349,13 @@ void add_host(uint32_t bdf, uint32_t pid) {
 }
 
 void platform_hosts(uint32_t kind) {
-    for (uint32_t i = 0; i < 32u; ++i) {
-        abi::PlatformDevInfo info{};
-        abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&info),
-                                  sizeof(info), abi::kDevMapPlatform, 109);
-        q.aux[0] = i;
-        q.aux[1] = kind;
-        const int32_t rc = usr::ring_call(g_ring, q);
-        if (rc == abi::kErrNoEnt) return;
-        if (rc != 0 || info.kind != kind) continue;
+    usr::for_each_platform_dev(g_ring, [&](uint32_t, const abi::PlatformDevInfo& info) {
         UsbHcd* hcd = kind == abi::kPlatformEhci ? probe_ehci_mmio(g_ring, info.mmio_va, info.mmio_size)
                     : kind == abi::kPlatformDwc2 ? probe_dwc2_mmio(g_ring, info.mmio_va)
                                                  : probe_ohci_mmio(g_ring, info.mmio_va);
         (void)add_controller(hcd, info.irq, "platform MMIO");
-    }
+        return true;
+    }, kind);
 }
 
 } // namespace
@@ -380,22 +365,15 @@ void hosts_init(uint32_t pid) {
     platform_hosts(abi::kPlatformOhci);
     platform_hosts(abi::kPlatformDwc2);
     usr::Vec<char> list;
-    (void)usr::read_all(g_ring, "/dev/pci", list);
-    // EHCI first: it takes the shared ports and leaves slower devices to its companions.
-    for (uint32_t pass = 0; pass < 2u; ++pass) {
-        for (size_t i = 0; i < list.size();) {
-            size_t e = i;
-            while (e < list.size() && list[e] != '\n') ++e;
-            const char* ln = &list[i];
-            if (e - i >= 17u && ln[2] == ':' && ln[5] == '.' && is_usb_class(ln, e - i)) {
-                const uint32_t bdf = abi::pci_encode_bdf(static_cast<uint8_t>(parse_hex(ln, 2)), static_cast<uint8_t>(parse_hex(ln + 3, 2)),
-                                                         static_cast<uint8_t>(ln[6] - '0'));
+    if (usr::read_all(g_ring, "/dev/pci", list)) {
+        // EHCI first: it takes the shared ports and leaves slower devices to its companions.
+        for (uint32_t pass = 0; pass < 2u; ++pass) {
+            usr::for_each_pci_row(list.data(), [&](const usr::PciRow& row) {
+                if (!is_usb_class(row.line, row.len)) return true;
                 abi::PciDevInfo info{};
-                abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&info), sizeof(info), 3, 109);
-                q.aux[0] = bdf;
-                if (usr::ring_call(g_ring, q) == 0 && (info.prog_if == kProgIfEhci) == (pass == 0u)) add_host(bdf, pid);
-            }
-            i = e + 1u;
+                if (usr::pci_map(g_ring, row.bdf, &info) == 0 && (info.prog_if == kProgIfEhci) == (pass == 0u)) add_host(row.bdf, pid);
+                return true;
+            });
         }
     }
     if (g_hosts) usb_sleep_ms(g_ring, 100u); // devices show up after the ports have been powered

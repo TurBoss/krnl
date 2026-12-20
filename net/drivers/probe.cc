@@ -101,19 +101,6 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendApple,    abi::kPciDevAppleIntrepid,     probe_airport_macio},
 };
 
-uint16_t parse_hex_n(const char* s, int digs) {
-    uint16_t v = 0;
-    for (int i = 0; i < digs; ++i) {
-        const char c = s[i];
-        uint16_t d = 0;
-        if (c >= '0' && c <= '9') d = static_cast<uint16_t>(c - '0');
-        else if (c >= 'a' && c <= 'f') d = static_cast<uint16_t>(10 + c - 'a');
-        else if (c >= 'A' && c <= 'F') d = static_cast<uint16_t>(10 + c - 'A');
-        v = static_cast<uint16_t>((v << 4) | d);
-    }
-    return v;
-}
-
 constexpr const UsbNetFraming* kUsbNetDrivers[] = {&kUsbNcm, &kUsbEcm, &kUsbRndis, &kUsbAx88179};
 constexpr size_t kUsbNetDriverCount = sizeof(kUsbNetDrivers) / sizeof(kUsbNetDrivers[0]);
 
@@ -144,13 +131,6 @@ UsbChoice usb_choice(abi::IoRing& ring) {
         }
     }
     return choice;
-}
-
-bool map_row(abi::IoRing& ring, const char* ln, abi::PciDevInfo* pinfo) {
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(pinfo), sizeof(*pinfo), 3, 109);
-    q.aux[0] = abi::pci_encode_bdf(static_cast<uint8_t>(parse_hex_n(ln, 2)), static_cast<uint8_t>(parse_hex_n(ln + 3, 2)),
-                                   static_cast<uint8_t>(ln[6] - '0'));
-    return usr::ring_call(ring, q) == 0 && pinfo->present;
 }
 
 struct Scan {
@@ -186,19 +166,12 @@ struct Scan {
     }
 
     void onchip() {
-        for (uint32_t i = 0; i < 32u; ++i) {
-            if (known(NicBus::kPlatform, i + 1u)) continue;
-            abi::PlatformDevInfo dev{};
-            abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&dev),
-                                      sizeof(dev), abi::kDevMapPlatform, 100);
-            q.aux[0] = i;
-            q.aux[1] = abi::kPlatformSun8iEmac;
-            const int32_t rc = usr::ring_call(ring, q);
-            if (rc == abi::kErrNoEnt) break;
-            if (rc == 0 && dev.kind == abi::kPlatformSun8iEmac) {
+        usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& dev) {
+            if (!known(NicBus::kPlatform, i + 1u)) {
                 if (NicDev* nic = probe_sun8i_emac(ring, dev)) add(nic, NicBus::kPlatform, i + 1u);
             }
-        }
+            return true;
+        }, abi::kPlatformSun8iEmac);
     }
 
     // Drivers that run in a process of their own: /dev/ether0, /dev/ether1, ...
@@ -211,28 +184,26 @@ struct Scan {
         }
     }
 
-    void pci(const char* ln, size_t ll) {
-        const uint16_t vend = parse_hex_n(ln + 8, 4), did = parse_hex_n(ln + 13, 4);
+    void pci(const usr::PciRow& row) {
         NicDev* (*probe_fn)(abi::IoRing&, const abi::PciDevInfo&) = nullptr;
-        for (const auto& e : kPciNicDrivers) if (e.vendor == vend && e.device == did) probe_fn = e.probe;
+        for (const auto& e : kPciNicDrivers) if (e.vendor == row.vendor && e.device == row.device) probe_fn = e.probe;
         if (!probe_fn) {
             // Check for generic Yenta PCI-to-CardBus bridge (cls=06:07) hosting a 16-bit PCMCIA Orinoco/Prism2 card.
             constexpr char kCbTag[] = "cls=06:07";
-            for (size_t k = 17; k + sizeof(kCbTag) - 1u <= ll; ++k) {
-                if (__builtin_memcmp(ln + k, kCbTag, sizeof(kCbTag) - 1u) == 0) {
+            for (size_t k = 17; k + sizeof(kCbTag) - 1u <= row.len; ++k) {
+                if (__builtin_memcmp(row.line + k, kCbTag, sizeof(kCbTag) - 1u) == 0) {
                     probe_fn = probe_orinoco_pcmcia;
                     break;
                 }
             }
         }
         abi::PciDevInfo pinfo{};
-        if (!probe_fn || !usr::pci_driver_is(ln, ll, "none") || !map_row(ring, ln, &pinfo) || pinfo.owner_pid) return;
-        const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
-        if (platform_bdf == bdf + 1u) return;
-        if (usr::pci_bind(ring, ln, "net-srv", pid) < 0) return;
+        if (!probe_fn || !usr::pci_driver_is(row.line, row.len, "none") || usr::pci_map(ring, row.bdf, &pinfo) != 0 || pinfo.owner_pid) return;
+        if (platform_bdf == row.bdf + 1u) return;
+        if (usr::pci_bind(ring, row.line, "net-srv", pid) < 0) return;
         pinfo.owner_pid = pid;
-        if (NicDev* n = probe_fn(ring, pinfo)) add(n, NicBus::kPci, bdf);
-        else usr::pci_unbind(ring, ln);
+        if (NicDev* n = probe_fn(ring, pinfo)) add(n, NicBus::kPci, row.bdf);
+        else usr::pci_unbind(ring, row.line);
     }
 };
 
@@ -277,20 +248,10 @@ void probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics) {
     g_usb_seen = g_usb_generation = 0; // also those given up meanwhile
     usr::Vec<char> list;
     const bool have_list = usr::read_all(ring, "/dev/pci", list);
-    auto for_rows = [&](auto&& fn) {
-        if (!have_list) return;
-        for (const char* p = list.data(); *p != '\0';) {
-            const char* ln = p;
-            while (*p != '\0' && *p != '\n') ++p;
-            const size_t ll = static_cast<size_t>(p - ln);
-            if (*p == '\n') ++p;
-            if (ll >= 17 && ln[2] == ':' && ln[5] == '.' && ln[12] == ':') fn(ln, ll);
-        }
-    };
     if (g_usb.first) usb_nics(scan, kServiceMs);
     scan.platform();
     scan.onchip();
-    for_rows([&](const char* ln, size_t ll) { scan.pci(ln, ll); });
+    if (have_list) usr::for_each_pci_row(list.data(), [&](const usr::PciRow& r) { scan.pci(r); return true; });
     scan.isolated();
     if (nics.empty()) {
         if (NicDev* n = probe_ne2k_isa(ring)) scan.add(n, NicBus::kPlatform, 1u);

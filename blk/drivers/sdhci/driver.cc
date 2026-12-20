@@ -7,6 +7,7 @@
 #include "common/klog.h"
 #include "common/mem.h"
 #include "drivers/blk_drv.h"
+#include "drivers/sd_common.h"
 
 namespace blk {
 namespace {
@@ -146,19 +147,10 @@ struct SdhciDev : BlkDev {
         // CMD9: SEND_CSD (128-bit response shifted right by 8 bits in SDHCI RESP0..3)
         uint32_t csd[4]{};
         if (!cmd(9u, rca, kCmdResp136 | kCmdCrcCheck, &csd[0], &csd[1], &csd[2], &csd[3])) return false;
-        const uint32_t csd_struct = (csd[3] >> 22) & 0x3u;
-        if (csd_struct == 1u) {
-            // CSD Version 2.0 (SDHC/SDXC): C_SIZE in bits [69:48] -> shifted by 8 -> [61:40]
-            const uint64_t c_size = (static_cast<uint64_t>(csd[2] & 0x3Fu) << 16) | ((csd[1] >> 16) & 0xFFFFu);
-            sectors = (c_size + 1ULL) * 1024ULL;
-        } else {
-            // CSD Version 1.0 (SDSC)
-            const uint32_t read_bl_len = (csd[2] >> 8) & 0xFu;
-            const uint32_t c_size = ((csd[2] & 0x3u) << 10) | ((csd[1] >> 22) & 0x3FFu);
-            const uint32_t c_size_mult = (csd[1] >> 7) & 0x7u;
-            const uint64_t block_nr = static_cast<uint64_t>(c_size + 1u) << (c_size_mult + 2u);
-            sectors = (block_nr << read_bl_len) / 512ULL;
-        }
+        const uint32_t high = (csd[3] << 8) | (csd[2] >> 24);
+        const uint32_t mid  = (csd[2] << 8) | (csd[1] >> 24);
+        const uint32_t low  = (csd[1] << 8) | (csd[0] >> 24);
+        sectors = sd_csd_sectors(high, mid, low, sdhc);
         if (sectors == 0) return false;
 
         // CMD7: SELECT_CARD
