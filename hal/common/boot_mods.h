@@ -73,6 +73,8 @@ extern const uint8_t g_mod_fat_srv_start[];
 extern const uint8_t g_mod_fat_srv_end[];
 extern const uint8_t g_mod_iso9660_srv_start[];
 extern const uint8_t g_mod_iso9660_srv_end[];
+extern const uint8_t g_mod_cdda_srv_start[];
+extern const uint8_t g_mod_cdda_srv_end[];
 extern const uint8_t g_mod_p9_srv_start[];
 extern const uint8_t g_mod_p9_srv_end[];
 extern const uint8_t g_mod_nfs_srv_start[];
@@ -175,6 +177,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("ext2-srv",  g_mod_ext2_srv_start,  g_mod_ext2_srv_end);
     add("fat-srv",   g_mod_fat_srv_start,   g_mod_fat_srv_end);
     add("iso9660-srv", g_mod_iso9660_srv_start, g_mod_iso9660_srv_end);
+    add("cdda-srv",  g_mod_cdda_srv_start,  g_mod_cdda_srv_end);
     add("p9-srv",    g_mod_p9_srv_start,    g_mod_p9_srv_end);
     add("nfs-srv",   g_mod_nfs_srv_start,   g_mod_nfs_srv_end);
     add("hfs-srv",   g_mod_hfs_srv_start,   g_mod_hfs_srv_end);

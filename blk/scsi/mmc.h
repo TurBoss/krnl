@@ -223,4 +223,90 @@ inline bool set_tray(ExecFn&& exec, bool eject) {
     return exec(cdb, 6u, ScsiDir::kNone, nullptr, 0u);
 }
 
+// Raw CD-DA audio frame size (44.1 kHz, 16-bit stereo, 588 frames = 2352 bytes/sector).
+constexpr uint32_t kCddaFrameBytes = 2352u;
+constexpr size_t   kMaxTocTracks   = 99u;
+
+struct TocTrack {
+    uint8_t  number = 0;
+    bool     is_audio = false;
+    uint32_t start_lba = 0;
+    uint32_t length = 0; // sectors
+};
+
+struct Toc {
+    uint32_t count = 0;
+    uint32_t leadout_lba = 0;
+    TocTrack tracks[kMaxTocTracks]{};
+};
+
+// Read CD Table of Contents (READ TOC 0x43, Format 0 = LBA addressing).
+template <class ExecFn>
+inline bool read_toc(ExecFn&& exec, Toc& out) {
+    out = Toc{};
+    uint8_t buf[4u + (kMaxTocTracks + 1u) * 8u]{};
+    uint8_t cdb[10]{};
+    cdb[0] = kScsiOpReadToc;
+    cdb[1] = 0x00u; // LBA format (MSF=0)
+    cdb[2] = 0x00u; // Format 0: TOC
+    cdb[6] = 0x01u; // Starting track 1
+    abi::wr_be16(cdb + 7u, static_cast<uint16_t>(sizeof(buf)));
+    if (!exec(cdb, 10u, ScsiDir::kIn, buf, static_cast<uint32_t>(sizeof(buf)))) return false;
+
+    const uint16_t data_len = abi::rd_be16(buf);
+    if (data_len < 2u) return false;
+    const size_t total = static_cast<size_t>(data_len) + 2u;
+    const size_t limit = total < sizeof(buf) ? total : sizeof(buf);
+    for (size_t off = 4u; off + 8u <= limit; off += 8u) {
+        const uint8_t adr_ctrl = buf[off + 1u];
+        const uint8_t trk_no   = buf[off + 2u];
+        const uint32_t lba     = abi::rd_be32(buf + off + 4u);
+        if (trk_no == 0xAAu) {
+            out.leadout_lba = lba;
+            break;
+        }
+        if (out.count < kMaxTocTracks) {
+            TocTrack& t = out.tracks[out.count++];
+            t.number    = trk_no;
+            t.is_audio  = (adr_ctrl & 0x04u) == 0u; // Control bit 2: 0 = audio, 1 = data
+            t.start_lba = lba;
+        }
+    }
+    for (uint32_t i = 0; i < out.count; ++i) {
+        const uint32_t next_lba = (i + 1u < out.count) ? out.tracks[i + 1u].start_lba : out.leadout_lba;
+        out.tracks[i].length = (next_lba > out.tracks[i].start_lba) ? (next_lba - out.tracks[i].start_lba) : 0u;
+    }
+    return out.count > 0u;
+}
+
+// Query MMC Mode Page 0x2A (CD/DVD Capabilities & Mechanical Status) for Accurate Stream (byte 5, bit 1).
+template <class ExecFn>
+inline bool read_accurate_stream(ExecFn&& exec) {
+    uint8_t buf[32]{};
+    uint8_t cdb[10]{};
+    cdb[0] = kScsiOpModeSense10;
+    cdb[1] = 0x08u; // DBD (disable block descriptors)
+    cdb[2] = 0x2Au; // Page 0x2A: CD/DVD Capabilities & Mechanical Status
+    abi::wr_be16(cdb + 7u, static_cast<uint16_t>(sizeof(buf)));
+    if (!exec(cdb, 10u, ScsiDir::kIn, buf, static_cast<uint32_t>(sizeof(buf)))) return false;
+    const size_t off = 8u + static_cast<size_t>(abi::rd_be16(buf + 6u));
+    if (off + 6u >= sizeof(buf) || (buf[off] & 0x3Fu) != 0x2Au) return false;
+    return (buf[off + 5u] & 0x02u) != 0u;
+}
+
+// Read `count` raw 2352-byte CD-DA audio sectors starting at `lba` via READ CD (0xBE).
+template <class ExecFn>
+inline bool read_cdda(ExecFn&& exec, uint32_t lba, uint32_t count, void* out_buf) {
+    if (!out_buf || count == 0u || count > 26u) return false;
+    uint8_t cdb[12]{};
+    cdb[0] = kScsiOpReadCd;
+    cdb[1] = 0x04u; // Expected Sector Type = CD-DA (1 << 2)
+    abi::wr_be32(cdb + 2u, lba);
+    cdb[6] = static_cast<uint8_t>((count >> 16) & 0xFFu);
+    cdb[7] = static_cast<uint8_t>((count >> 8) & 0xFFu);
+    cdb[8] = static_cast<uint8_t>(count & 0xFFu);
+    cdb[9] = 0x10u; // Main Channel Selection: User Data (2352 bytes for CD-DA)
+    return exec(cdb, 12u, ScsiDir::kIn, out_buf, count * kCddaFrameBytes);
+}
+
 } // namespace blk::scsi::mmc

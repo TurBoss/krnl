@@ -834,7 +834,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         char srv[64]{};
         char mnt[32]{};
         size_t sl = 0, ml = 0;
-        bool volume = starts_with(p, "/dev/");
+        bool volume = starts_with(p, "/dev/") || starts_with(p, "-t ");
         for (const char* q = p; *q && *q != ' '; ++q) volume |= *q == '=';
         if (volume) { // a file system on a disk: init starts its service
             const int32_t fd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);

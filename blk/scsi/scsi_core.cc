@@ -263,6 +263,27 @@ bool cmd_starts_with(const char* s, size_t len, const char* pre) {
     return true;
 }
 
+bool scsi_read_cdda(BlkDev* self, abi::IoRing& ring, uint32_t lba, void* out_buf, uint32_t sectors) {
+    auto* d = reinterpret_cast<ScsiDiskDev*>(self);
+    if (!d->is_optical || !out_buf || sectors == 0u) return false;
+    auto exec_raw = [&](const uint8_t* cdb, uint8_t cdb_len, ScsiDir dir, void* buf, uint32_t blen) -> bool {
+        ScsiCmd c = make_cmd(cdb, cdb_len, dir, buf, blen);
+        return scsi_exec(d->hba, ring, d->target, d->lun, c);
+    };
+    const uint32_t max_per_cmd = d->hba->max_cmd_bytes / mmc::kCddaFrameBytes;
+    const uint32_t step_limit = (max_per_cmd > 0u && max_per_cmd < 16u) ? max_per_cmd : 16u;
+    auto* dst = static_cast<uint8_t*>(out_buf);
+    uint32_t done = 0;
+    while (done < sectors) {
+        const uint32_t chunk = (sectors - done < step_limit) ? (sectors - done) : step_limit;
+        if (!mmc::read_cdda(exec_raw, lba + done, chunk, dst + static_cast<size_t>(done) * mmc::kCddaFrameBytes)) {
+            return false;
+        }
+        done += chunk;
+    }
+    return true;
+}
+
 bool scsi_optical_cmd(BlkDev* self, abi::IoRing& ring, const char* cmd, size_t len,
                       char* out, size_t out_cap, size_t* out_len) {
     auto* d = reinterpret_cast<ScsiDiskDev*>(self);
@@ -310,6 +331,38 @@ bool scsi_optical_cmd(BlkDev* self, abi::IoRing& ring, const char* cmd, size_t l
             app_s(" nwa="); app_u(d->disc.nwa);
             app_s(" free_blocks="); app_u(d->disc.free_blocks);
             app_s(" bs="); app_u(d->block_size);
+            out[p] = '\0';
+            if (out_len) *out_len = p;
+        }
+        return true;
+    }
+    if (cmd_starts_with(cmd, len, "toc")) {
+        mmc::Toc toc{};
+        if (!mmc::read_toc(exec_raw, toc)) {
+            set_reply("toc_failed");
+            return false;
+        }
+        if (out && out_cap > 32u) {
+            size_t p = 0;
+            auto app_s = [&](const char* s) {
+                while (*s && p + 1u < out_cap) out[p++] = *s++;
+            };
+            auto app_u = [&](uint64_t v) {
+                char tmp[24];
+                const size_t n = usr::append_uint(tmp, 0, v);
+                for (size_t i = 0; i < n && p + 1u < out_cap; ++i) out[p++] = tmp[i];
+            };
+            const bool accurate = mmc::read_accurate_stream(exec_raw);
+            app_s("tracks="); app_u(toc.count);
+            app_s(accurate ? " accurate=1" : " accurate=0");
+            for (uint32_t i = 0; i < toc.count; ++i) {
+                const auto& t = toc.tracks[i];
+                if (p + 24u >= out_cap) break;
+                app_s(" t"); app_u(t.number);
+                app_s("="); app_u(t.start_lba);
+                app_s(":"); app_u(t.length);
+                app_s(t.is_audio ? ":audio" : ":data");
+            }
             out[p] = '\0';
             if (out_len) *out_len = p;
         }
@@ -433,7 +486,10 @@ BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
         d->base.write_sector   = ro ? nullptr : scsi_write_sector;
         d->base.dma32          = hba->dma32;
         d->base.sync           = ro ? nullptr : scsi_sync;
-        if (is_cdrom) d->base.optical_cmd = scsi_optical_cmd;
+        if (is_cdrom) {
+            d->base.optical_cmd = scsi_optical_cmd;
+            d->base.read_cdda = scsi_read_cdda;
+        }
         if (hba->release) d->base.release = scsi_release;
         if (hba->exec_cdb_sg != nullptr) {
             d->base.io_direct_sg    = scsi_io_direct_sg;

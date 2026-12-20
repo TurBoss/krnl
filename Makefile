@@ -394,6 +394,7 @@ USER_ELFS := \
 	$(USER_DIR)/ext2-srv.elf \
 	$(USER_DIR)/fat-srv.elf \
 	$(USER_DIR)/iso9660-srv.elf \
+	$(USER_DIR)/cdda-srv.elf \
 	$(USER_DIR)/p9-srv.elf \
 	$(USER_DIR)/nfs-srv.elf \
 	$(USER_DIR)/wm-srv.elf \
@@ -1607,6 +1608,11 @@ $(USER_DIR)/iso9660-srv.elf: fs/iso9660-srv/main.cc user/common/fs_space.h user/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/iso9660-srv/main.cc -o $(USER_DIR)/iso9660-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/iso9660-srv.o $(USER_LIB)
+
+$(USER_DIR)/cdda-srv.elf: fs/cdda-srv/main.cc user/common/fs_space.h user/common/mount_args.h user/common/open_files.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c fs/cdda-srv/main.cc -o $(USER_DIR)/cdda-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cdda-srv.o $(USER_LIB)
 
 $(USER_DIR)/p9-srv.elf: fs/p9-srv/main.cc user/common/open_files.h user/common/pci_client.h user/common/klog.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

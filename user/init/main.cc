@@ -211,30 +211,54 @@ struct MountedVolume {
     char at[64];
 };
 
-// "mount <volume> <directory> [rw]": the first service that knows the format keeps running. Cuts cmd into words.
+// "mount [-t <type>] <volume> <directory> [-t <type>] [rw]": the first service that knows the format keeps running.
 int32_t mount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, char* cmd) {
-    char* words[3]{};
-    for (size_t n = 0; *cmd && n < 3;) {
-        while (*cmd == ' ') *cmd++ = 0;
-        if (*cmd) words[n++] = cmd;
-        while (*cmd && *cmd != ' ') ++cmd;
+    char* tokens[6]{};
+    size_t ntok = 0;
+    while (*cmd && ntok < 6u) {
+        while (*cmd == ' ' || *cmd == '\n' || *cmd == '\r') *cmd++ = 0;
+        if (*cmd) tokens[ntok++] = cmd;
+        while (*cmd && *cmd != ' ' && *cmd != '\n' && *cmd != '\r') ++cmd;
     }
-    if (!words[1] || words[1][0] != '/' || usr::cstr_len(words[1]) >= sizeof(MountedVolume::at) || (words[2] && !str_eq(words[2], "rw"))) return abi::kErrInval;
+    const char* fs_type = nullptr;
+    const char* dev_arg = nullptr;
+    const char* mnt_arg = nullptr;
+    bool rw = false;
+    for (size_t i = 0; i < ntok; ++i) {
+        if (str_eq(tokens[i], "-t") && i + 1u < ntok) {
+            fs_type = tokens[++i];
+        } else if (str_eq(tokens[i], "rw")) {
+            rw = true;
+        } else if (!dev_arg) {
+            dev_arg = tokens[i];
+        } else if (!mnt_arg) {
+            mnt_arg = tokens[i];
+        } else {
+            return abi::kErrInval;
+        }
+    }
+    if (!dev_arg || !mnt_arg || mnt_arg[0] != '/' || usr::cstr_len(mnt_arg) >= sizeof(MountedVolume::at)) return abi::kErrInval;
     char dev[usr::kDevicePath];
-    if (!usr::find_volume(ring, words[0], dev)) return abi::kErrNoEnt;
+    if (!usr::find_volume(ring, dev_arg, dev)) return abi::kErrNoEnt;
     usr::Vec<char> mounts;
     if (!usr::read_all(ring, "/proc/mounts", mounts)) return abi::kErrIo;
-    if (usr::volume::served(mounts.data(), words[1])) return abi::kErrBusy;
+    if (usr::volume::served(mounts.data(), mnt_arg)) return abi::kErrBusy;
     for (size_t i = volumes.size(); i-- > 0;) { // its service has crashed
-        if (!str_eq(volumes[i].at, words[1])) continue;
+        if (!str_eq(volumes[i].at, mnt_arg)) continue;
         volumes[i] = volumes[volumes.size() - 1u];
         volumes.pop();
     }
     VolumeArgs args;
-    args.set(dev, usr::cstr_len(dev), words[1], words[2] ? " rw" : "");
-    static constexpr const char* kServices[] = {"ext2-srv", "fat-srv", "iso9660-srv", "hfs-srv"};
+    const bool explicit_cdda = fs_type && str_eq(fs_type, "cdda");
+    args.set(dev, usr::cstr_len(dev), mnt_arg, (rw || explicit_cdda) ? " rw" : "");
+    static constexpr const char* kServices[] = {"ext2-srv", "fat-srv", "iso9660-srv", "hfs-srv", "cdda-srv"};
     uint32_t ms = 0; // of all services together: init does nothing else meanwhile
     for (const char* name : kServices) {
+        if (fs_type) {
+            // Match "-t <type>" against "<type>-srv".
+            const size_t tlen = usr::cstr_len(fs_type);
+            if (usr::cstr_len(name) != tlen + 4u || __builtin_memcmp(name, fs_type, tlen) != 0) continue;
+        }
         const int32_t pid = spawn_with_caps(ring, name, abi::kCapServer, abi::kSpawnServer, args.text.data());
         if (pid < 0) continue;
         for (;; ms += 10) {
@@ -243,9 +267,9 @@ int32_t mount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, char* 
                 (void)stop_service(ring, name, pid);
                 return abi::kErrIo;
             }
-            if (usr::read_all(ring, "/proc/mounts", mounts) && usr::volume::served(mounts.data(), words[1])) {
+            if (usr::read_all(ring, "/proc/mounts", mounts) && usr::volume::served(mounts.data(), mnt_arg)) {
                 MountedVolume v{name, pid, {}};
-                __builtin_memcpy(v.at, words[1], usr::cstr_len(words[1]));
+                __builtin_memcpy(v.at, mnt_arg, usr::cstr_len(mnt_arg));
                 return volumes.push(v) ? static_cast<int32_t>(abi::kErrOk) : static_cast<int32_t>(abi::kErrNoMem);
             }
             sleep_ms(ring, 10);

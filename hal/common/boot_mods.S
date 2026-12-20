@@ -238,6 +238,13 @@ g_mod_iso9660_srv_start:
 g_mod_iso9660_srv_end:
 
 .balign 16
+.global g_mod_cdda_srv_start
+.global g_mod_cdda_srv_end
+g_mod_cdda_srv_start:
+    .incbin "cdda-srv.elf"
+g_mod_cdda_srv_end:
+
+.balign 16
 .global g_mod_p9_srv_start
 .global g_mod_p9_srv_end
 g_mod_p9_srv_start:

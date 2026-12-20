@@ -145,7 +145,7 @@ struct Disk {
     uint32_t     number = 0;
     blk::BlkDev* dev = nullptr; // null: RAM disk
     uint8_t*     ram = nullptr;
-    int32_t      ep = -1, ep_parts = -1;
+    int32_t      ep = -1, ep_parts = -1, ep_cdda = -1;
     const char*  scheme = "none";
     mutable bool written = false; // since the drive has last written its cache
     mutable uint64_t ra_next_page = ~0ULL; // adaptive sequential read-ahead tracker
@@ -458,11 +458,13 @@ void add_disk(blk::BlkDev* dev, uint8_t* ram, uint32_t number) {
         for (blk::Partition& p : d->parts) p.ep = serve(Path(number, "p", p.number).text, abi::kServeOpenNotify);
     }
     d->ep_parts = serve(Path(number, ".parts").text, 0); // last: tells that the partitions are there
+    if (dev && dev->read_cdda) d->ep_cdda = serve(Path(number, ".cdda").text, 0);
     usr::KlogLine(g_ring).s("blk").u(number).s(": ").s(d->name()).s(" (").u(d->sector_size()).s("B), ").u(static_cast<uint32_t>(d->parts.size())).s(" partitions (").s(d->scheme).s(")");
 }
 
 // Blocks in the cache are lost, clients get errors from here on.
 void remove_disk(Disk* d) {
+    if (d->ep_cdda >= 0) unserve(d->ep_cdda);
     unserve(d->ep_parts);
     for (const blk::Partition& p : d->parts) unserve(p.ep);
     unserve(d->ep);
@@ -563,7 +565,7 @@ private:
     usr::Vec<char> v_;
 };
 
-char g_optical_reply[160]{};
+char g_optical_reply[512]{};
 
 int32_t read_ctl(const abi::IpcMsg& msg) {
     const usr::CacheStats& c = g_cache.stats();
@@ -670,6 +672,18 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
     if (ep == ep_ctl) return read ? read_ctl(msg) : write ? write_ctl(msg) : close ? abi::kErrOk : abi::kErrInval;
     for (const Disk* d : g_disks) {
         if (ep == d->ep_parts) return read ? read_parts(*d, msg) : close ? abi::kErrOk : abi::kErrInval;
+        if (ep == d->ep_cdda && d->dev && d->dev->read_cdda) {
+            if (close) return abi::kErrOk;
+            if (!read || !msg.len || msg.len > kRequestBytes) return abi::kErrInval;
+            constexpr uint32_t kCddaBytes = 2352u;
+            if ((msg.file_offset % kCddaBytes) != 0u || (msg.len % kCddaBytes) != 0u) return abi::kErrInval;
+            char* dst = client_data(msg);
+            if (!dst) return abi::kErrInval;
+            const uint32_t lba = static_cast<uint32_t>(msg.file_offset / kCddaBytes);
+            const uint32_t secs = static_cast<uint32_t>(msg.len / kCddaBytes);
+            return d->dev->read_cdda(d->dev, g_ring, lba, dst, secs) ? static_cast<int32_t>(msg.len)
+                                                                     : static_cast<int32_t>(abi::kErrIo);
+        }
         const uint64_t capacity = d->dev && d->dev->sectors ? d->dev->sectors : ~uint64_t{0} / d->sector_size();
         uint64_t first = 0, count = capacity;
         bool found = ep == d->ep;
