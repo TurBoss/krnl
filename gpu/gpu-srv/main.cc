@@ -632,12 +632,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         cons_log(ring, "cannot register every device path", nullptr, nullptr, 0, "");
     cons_log(ring, "serving /dev/fb0 /dev/dri/card0 drv=", nullptr, nullptr, 0, dev && dev->name ? dev->name : "none");
 
+    constexpr uint32_t kDisplayPollUs = 50000;
+    uint64_t next_display_poll = 0;
     constexpr uint32_t kRestMs = 50; // longer than a frame
     constexpr uint32_t kHeldMs = 1;  // until it looks again whether the GPU finished work of a held client
     if (dev && dev->hw_stop && !usr::take_stop_requests(ring)) cons_log(ring, "no orderly stop", nullptr, nullptr, 0, "");
     abi::IpcMsg msg{};
     for (bool awake = true;;) {
         if (g_flip.client && (dev->hw_lost || !flip_pending(dev))) advance_flip(dev, false);
+        // Check even under continuous IPC. Only opted-in drivers read the
+        // monotonic clock (vDSO fast path) or need a wakeup while idle.
+        uint32_t display_wait_ms = 0;
+        if (dev && dev->hw_poll_display && !dev->hw_lost) {
+            const uint64_t now = usr::clock_us(ring);
+            if (now >= next_display_poll) {
+                dev->hw_poll_display(dev, now);
+                next_display_poll = now + kDisplayPollUs;
+            }
+            display_wait_ms = (static_cast<uint32_t>(next_display_poll - now) + 999u) / 1000u;
+        }
         // unfinished command streams and new requests take turns
         bool held = false;
         const bool busy = continue_any_cs(ring, dev, held);
@@ -648,6 +661,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
         if (busy) recv.op_flags = abi::kIpcRecvNoWait;
         else if (held || awake) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = held ? kHeldMs : kRestMs;
+        else if (display_wait_ms) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = display_wait_ms;
         usr::stop_ends_wait(recv);
         const int32_t r = take_waiting(msg) ? 1 : usr::ipc_recv(ring, recv);
         // Display-latched flips (fence == 0) advance non-blockingly at the top
@@ -831,7 +845,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (!found_cur && dev->width != 0u && dev->height != 0u) {
                         abi::DrmModeInfo cur{};
                         cur.width = dev->width; cur.height = dev->height; cur.refresh_hz = 60u;
-                        cur.flags = abi::kDrmModeFlagCurrent | (modes.empty() ? abi::kDrmModeFlagPreferred : 0u);
+                        cur.flags = abi::kDrmModeFlagCurrent | (modes.empty() && !dev->hw_poll_display ? abi::kDrmModeFlagPreferred : 0u);
                         (void)modes.push(cur);
                     }
                     for (const abi::DrmModeInfo& m : modes) {

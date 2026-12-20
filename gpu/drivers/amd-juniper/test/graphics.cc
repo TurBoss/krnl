@@ -162,4 +162,66 @@ int main() {
         assert(mem[256 + 2 * 87] == 0xdeadbeef);
         if (units == 2) assert(abi::le32_to_cpu(mem[256 + 2 * 88]) == 0x70010);
     }
+
+    // Directional light with colour material. Verify the supported subset,
+    // normal staging, inverse transpose and the boundary of the VS clause.
+    ff.light_flags = abi::kPipeLtEnable | abi::kPipeLtNormalize;
+    ff.lights = 1;
+    ff.light[0].spot_cos = -1;
+    ff.light[0].position[2] = 1;
+    ff.light[0].diffuse[0] = 1;
+    ff.track = abi::kPipeMatAmbient | abi::kPipeMatDiffuse;
+    ff.track |= ff.track << 4;
+    assert(fixed_light_supported(ff, 0));
+    assert(!fixed_light_supported(ff, abi::kPipeRsTwoSide));
+    ff.light[0].position[3] = 1;
+    assert(!fixed_light_supported(ff, 0));
+    ff.light[0].position[3] = 0;
+    ff.lights = 3;
+    assert(!fixed_light_supported(ff, 0));
+    ff.lights = 1;
+    ff.light[0].spot_cos = 0;
+    assert(!fixed_light_supported(ff, 0));
+    ff.light[0].spot_cos = -1;
+    ff.light_flags |= abi::kPipeLtRescaleNormal;
+    assert(!fixed_light_supported(ff, 0));
+    ff.light_flags &= ~abi::kPipeLtRescaleNormal;
+    ff.track |= abi::kPipeMatVertex;
+    assert(!fixed_light_supported(ff, 0));
+    ff.track &= ~abi::kPipeMatVertex;
+    ff.track ^= abi::kPipeMatAmbient;
+    assert(!fixed_light_supported(ff, 0));
+    ff.track ^= abi::kPipeMatAmbient;
+    ff.mat[0].emission[1] = 1;
+    assert(!fixed_light_supported(ff, 0));
+    ff.mat[0].emission[1] = 0;
+    ff.mat[0].specular[2] = ff.light[0].specular[2] = 1;
+    assert(!fixed_light_supported(ff, 0));
+    ff.mat[0].specular[2] = 0;
+    assert(fixed_light_supported(ff, 0));
+    ff.modelview.m[0] = 2;
+    ff.modelview.m[4] = 1;
+    ff.modelview.m[10] = -1;
+    st.attrib_value[abi::kFixedNormal][2] = 0x3f800000;
+    draw.base_vertex = 0;
+    uint32_t lit[48]{};
+    assert(!fixed_vertices(st, draw, lit, sizeof(lit)-1, prim));
+    assert(fixed_vertices(st, draw, lit, sizeof(lit), prim));
+    for (unsigned i = 0; i < 3; ++i) assert(abi::le32_to_cpu(lit[i*16+14]) == 0x3f800000);
+    Commands lighting{d};
+    fixed_shaders(lighting, mem, 0x100000, 0x200000, 3, mvp, 0, ff);
+    assert(!lighting.invalid);
+    auto constant = [&](unsigned n) { return abi::le32_to_cpu(mem[512+n]); };
+    assert(constant(16) == 0x3f000000 && constant(26) == 0xbf800000);
+    assert(constant(20) == 0xbf000000 && (constant(17) & 0x7fffffff) == 0);
+    assert(constant(34) == 0x3f800000 && constant(36) == 0x3f800000);
+    assert(constant(39) == 0 && constant(43) == 0x3f800000);
+    const unsigned alu_end = 6 + ((abi::le32_to_cpu(mem[3]) >> 18) & 127) + 1;
+    const unsigned fetch = abi::le32_to_cpu(mem[0]);
+    assert(alu_end <= fetch && fetch + 8 <= 128);
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned offset = fetch * 2 + 4 * i;
+        assert(abi::le32_to_cpu(mem[offset]) == (15u << 26));
+        assert(abi::le32_to_cpu(mem[offset + 2]) == ((1u << 19) | (16 * i)));
+    }
 }

@@ -107,6 +107,7 @@ struct FbDev {
     bool hw_tex_any = false; // textured draws take any size and mirrored repeat (kDrmCapTexAny)
     uint32_t scanout_align = 4096u; // VRAM offset alignment hw_set_scanout needs (power of two, at least 4096)
     uint32_t tex_pitch_align = 0u; // required VRAM texture level-0 row pitch alignment in bytes (0 = tight)
+    uint32_t target_row_align = 1; // allocation height in rows for linear colour targets, power of two
     bool hw_cursor = false;
     uint32_t hw_warp_info = 0;
     const char* hw_info = nullptr; // Driver bring-up status reported via /dev/fb0/ctl
@@ -151,7 +152,10 @@ struct FbDev {
     bool (*hw_fill_area)(FbDev* self, const Area& dst, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) = nullptr;
     bool (*hw_copy_area)(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes) = nullptr;
     bool (*hw_set_mode)(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) = nullptr;
-    // Optional raw EDID bytes (128 * N) captured by the driver at probe time (driver-owned).
+    // Optional hotplug poll between requests. Refresh connector metadata only;
+    // mode changes still go through the normal scanout allocation checks.
+    void (*hw_poll_display)(FbDev* self, uint64_t now_us) = nullptr;
+    // Optional driver-owned EDID bytes (128 * N), valid until the next poll.
     const uint8_t* edid_data = nullptr;
     size_t         edid_len  = 0;
     // Optional driver-specific mode list (appends to `out`; nullptr = gpu-srv synthesizes from EDID/VESA).

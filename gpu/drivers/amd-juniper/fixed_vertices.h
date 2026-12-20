@@ -7,12 +7,13 @@
 namespace fb::juniper {
 
 // Expand indices into a private, disjoint buffer of object-space vertices.
-// The VS consumes three float4s at offsets 0, 16 and 32 (both UV pairs packed). No CPU transform.
+// Position, colour, packed UV pairs and optionally the object-space normal.
 // Do not submit the buffer on failure: later indices may have failed validation.
 inline bool fixed_vertices(const gpu::pipe::State& st, const gpu::pipe::Draw& draw,
                            volatile uint32_t* dst, uint32_t capacity_bytes, uint32_t& primitive) {
     using Prim = abi::PipePrim;
-    if (!st.ff || !dst || !draw.count || draw.instances != 1 || draw.count > capacity_bytes / 48 ||
+    const bool lit = st.ff && (st.ff->light_flags & abi::kPipeLtEnable);
+    if (!st.ff || !dst || !draw.count || draw.instances != 1 || draw.count > capacity_bytes / (lit ? 64 : 48) ||
         draw.first > UINT32_MAX - (draw.count - 1) || st.nattrib > gpu::pipe::kMaxAttribs ||
         st.rs.clip_mask || st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill ||
         (st.rs.flags & (abi::kPipeRsDiscard | abi::kPipeRsPolyStipple | abi::kPipeRsOffsetFill))) return false;
@@ -35,12 +36,14 @@ inline bool fixed_vertices(const gpu::pipe::State& st, const gpu::pipe::Draw& dr
     if (draw.indexed && ((step != 1 && step != 2 && step != 4) || !mapped(ib.mem) ||
                          (uint64_t{draw.first} + draw.count) * step > ib.mem.size)) return false;
 
-    constexpr uint32_t locations[] = {abi::kFixedPosition, abi::kFixedColor, abi::kFixedTexCoord, abi::kFixedTexCoord + 1};
-    const gpu::pipe::Attrib* inputs[4]{};
+    constexpr uint32_t locations[] = {abi::kFixedPosition, abi::kFixedColor, abi::kFixedTexCoord, abi::kFixedTexCoord + 1,
+                                      abi::kFixedNormal};
+    const gpu::pipe::Attrib* inputs[5]{};
+    const unsigned attrs = lit ? 5 : 4;
     for (uint32_t i = 0; i < st.nattrib; ++i) {
         const auto& a = st.attrib[i];
         if (a.slot >= gpu::pipe::kMaxVertexBuffers || a.location >= gpu::pipe::kMaxAttribs) return false;
-        for (unsigned k = 0; k < 4; ++k) {
+        for (unsigned k = 0; k < attrs; ++k) {
             if (a.location != locations[k]) continue;
             const auto& m = st.vb[a.slot].mem;
             if (!mapped(m) || !gpu::pipe::fmt_is_vertex(a.fmt) || a.offset >= m.size) return false;
@@ -58,8 +61,8 @@ inline bool fixed_vertices(const gpu::pipe::State& st, const gpu::pipe::Draw& dr
             if (index < 0 || index > UINT32_MAX) return false;
             id = uint32_t(index);
         }
-        for (unsigned k = 0; k < 4; ++k) {
-            const unsigned components = k < 2 ? 4 : 2;
+        for (unsigned k = 0; k < attrs; ++k) {
+            const unsigned components = k == 2 || k == 3 ? 2 : 4;
             const auto* a = inputs[k];
             if (!a) {
                 for (unsigned j = 0; j < components; ++j) *dst++ = abi::cpu_to_le32(st.attrib_value[locations[k]][j]);

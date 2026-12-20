@@ -503,9 +503,17 @@ bool surface(const fb::FbDev* dev, FileId file, uint32_t handle, bool depth, uin
         if (v.tiled()) {
             if (!dev->pipe_draw || g_fixed) return false;
             s = color_surface(v.color);
-        } else if (s.fmt == PipeFmt::kNone || !s.pitch || uint64_t{s.pitch} * s.height > v.size ||
-            !bo_mem(dev, v, 0, s.driver_zs ? v.size : uint64_t{s.pitch} * s.height, s.mem))
-            return false;
+        } else {
+            uint64_t bytes = uint64_t{s.pitch} * s.height;
+            if (s.fmt == PipeFmt::kNone || !s.pitch || bytes > v.size) return false;
+            if (s.driver_zs) bytes = v.size;
+            else if (!depth && dev->target_row_align > 1 && !(v.flags & abi::kGemFlagMipmap)) {
+                // Keep the complete last tile row when gem_create reserved it.
+                const uint64_t mask = dev->target_row_align - 1u;
+                if (v.size == s.pitch * ((s.height + mask) & ~mask)) bytes = v.size;
+            }
+            if (!bo_mem(dev, v, 0, bytes, s.mem)) return false;
+        }
     }
     if (view != PipeFmt::kNone) {
         if (!pipe::fmt_view_ok(s.fmt, view)) return false;

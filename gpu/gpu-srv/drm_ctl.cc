@@ -253,6 +253,13 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             pitch64 = (pitch64 + align - 1u) & ~(align - 1u);
         }
         bytes = pitch64 * h;
+        // Give render targets the complete last tile row without changing
+        // their logical dimensions or the layout of ordinary textures.
+        if (dev->target_row_align > 1 && hinted && !is_depth_bo && (req.x & abi::kTexUseTarget) &&
+            !(req.flags & abi::kGemFlagMipmap)) {
+            const uint64_t mask = dev->target_row_align - 1u;
+            bytes = pitch64 * ((h + mask) & ~mask);
+        }
         // Full chain to 1x1 (GL floor rule); levels start 32-byte aligned
         if ((req.flags & abi::kGemFlagMipmap) != 0u) {
             uint32_t mw = w, mh = h;
@@ -977,7 +984,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         if (!found_cur && dev->width != 0u && dev->height != 0u) {
             abi::DrmModeInfo cur{};
             cur.width = dev->width; cur.height = dev->height; cur.refresh_hz = 60u;
-            cur.flags = abi::kDrmModeFlagCurrent | (modes.empty() ? abi::kDrmModeFlagPreferred : 0u);
+            cur.flags = abi::kDrmModeFlagCurrent | (modes.empty() && !dev->hw_poll_display ? abi::kDrmModeFlagPreferred : 0u);
             (void)modes.push(cur);
         }
         const uint32_t total_count = static_cast<uint32_t>(modes.size());

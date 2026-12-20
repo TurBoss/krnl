@@ -24,7 +24,10 @@ Run the probe test from the repository root without a GPU:
 
 ```sh
 mkdir -p build
-clang++ -std=c++20 -Iinclude -Iuser -Igpu gpu/drivers/amd-juniper/driver.cc gpu/core/pipe.cc gpu/drivers/amd-juniper/test/probe.cc -o build/test-juniper
+clang++ -std=c++20 -Iinclude -Iuser -Igpu -Ii2c -ffunction-sections -Wl,--gc-sections \
+    gpu/drivers/amd-juniper/driver.cc gpu/core/pipe.cc gpu/drivers/common/mode.cc \
+    i2c/core/core.cc i2c/core/algo_bit.cc i2c/core/clock.cc \
+    gpu/drivers/amd-juniper/test/probe.cc -o build/test-juniper
 build/test-juniper
 ```
 
@@ -62,7 +65,7 @@ decimal millivolts. This interface does not change fan control.
 The i5-2500K can boot the krnl bzImage directly from PXE. The tested board
 is 1002:68ba, subsystem 1787:2312, with 1 GiB GDDR5, a 27 MHz reference
 and BIOS clocks of 850/1200 MHz. Its VBE path supplied 1024×768 even
-when 1920×1080 was requested. This path keeps the firmware display mode.
+when 1920×1080 was requested. By default the driver keeps the firmware display mode.
 
 Use a short PXE image name and check the entire command line in
 `/proc/cmdline`. The lab loader truncated the line at 127 characters,
@@ -84,6 +87,80 @@ during probe when DMA and graphics are enabled. Look for
 `gfx=triangle covered=1128 errors=0` in `/dev/fb0/ctl`. Then select
 `fixed` or `gl3` as described below. No client should be running when
 selecting the interface.
+
+### HDMI EDID and runtime display modes
+
+On the tested 1787:2312 board, add `juniper.edid=1` to the direct boot
+options to select the receiver's preferred supported mode. Connect HDMI
+before boot. The driver reads DDC1 when HPD5 is asserted and validates
+the base block and up to one extension. It publishes the validated bytes
+through `/dev/fb0/edid` and reports `edid_bytes` in `/dev/fb0/ctl`.
+The GPU server samples HPD5 every 50 ms. Two consecutive samples confirm
+a connection change. A sampled low pulse also triggers a fresh read when
+the line rises. If the receiver is slow to respond the driver retries after
+two seconds. Check `hdmi_connected`, `hpd_changes` and `edid_reads` in
+`/dev/fb0/ctl`. Unplugging clears the cached EDID. Reconnecting refreshes
+the mode list while preserving the active scanout and application buffers.
+Choose a compatible mode manually after swapping displays. The current
+mode remains listed even when the new receiver does not advertise it.
+
+The driver supports these progressive timings at approximately 60 Hz.
+
+| Resolution | Status | Pitch in bytes |
+| --- | --- | --- |
+| 640×480 | vga | 2560 |
+| 800×600 | svga | 3328 |
+| 1024×768 | xga | 4096 |
+| 1280×720 | 720p | 5120 |
+| 1280×768 | 1280x768 | 5120 |
+| 1280×800 | 1280x800 | 5120 |
+| 1280×960 | 1280x960 | 5120 |
+| 1280×1024 | sxga | 5120 |
+| 1360×768 | 1360x768 | 5632 |
+| 1366×768 | 1366x768 | 5632 |
+| 1400×1050 | 1400x1050 | 5632 |
+| 1440×900 | 1440x900 | 5888 |
+| 1600×900 | 1600x900 | 6400 |
+| 1680×1050 | 1680x1050 | 6912 |
+| 1920×1080 | 1080p | 7680 |
+
+The driver rounds row storage up to 256 bytes for GL render targets.
+For example, 800×600 uses 832 pixels per row, with 800 visible.
+
+Automatic selection limits runtime requests to advertised resolutions.
+If the preferred timing is unavailable, the driver picks the first
+advertised entry in its largest-first table. Without a usable match it
+leaves firmware scanout in place. With neither option, the original
+firmware path remains the default.
+
+Use `juniper.1080=1` to force 1080p and expose all profiles even when
+the EDID omits them. This takes precedence over automatic selection.
+Only use this override on a receiver known to accept the requested mode.
+The preferred marker still describes the EDID.
+
+The driver relies on firmware to establish a linear 32-bit plane at the
+start of BAR0 and route the digital output to CRTC0. For a timing change,
+it blanks the head, stops CRTC0 and programs PPLL1, transmitter F and the
+CRTC timings. It clears the new frame before changing pitch, bypasses
+scaling and clears overscan. Register readback and an advancing frame
+counter are checked before publishing the new geometry.
+
+With rendering clients idle, list available modes and choose a listed
+resolution. For example, on a receiver advertising 720p, run
+
+```sh
+cat /dev/fb0/modes
+echo mode 1280 720 >/dev/fb0/ctl
+cat /dev/fb0/ctl
+```
+
+Allow the receiver time to regain sync and verify the actual input timing
+separately.
+
+A skipped request reports `layout`, `timing`, `plane` or `route`.
+A stop or clock failure reports `stop` or `pll`. A failed update can
+leave the framebuffer cleared even if `rollback` confirms register
+restoration. Reboot without the option if `restore-failed` appears.
 
 ### Power profiles
 
@@ -195,7 +272,14 @@ cat /dev/fb0/ctl
 ```
 
 Check for `fixed=1`. Run the krnl program built from `gpu/drivers/amd-juniper/test/gl.cc`
-and check every pixel test. For a Quake test, use a local game installation with demo1.
+and check every pixel test. Run `glgears --verify` and check that `pipe_hw`
+increases while `pipe_sw` and `rejects` stay at zero. The vertex shader
+supports one directional light with ambient and diffuse colour tracking
+and optional normal normalization. The CPU prepares per-draw uniforms.
+Positional lights, multiple lights, two-sided lighting, specular contributions,
+emission and fog remain unsupported on this path.
+
+For a Quake test, use a local game installation with demo1.
 
 ```
 tyr-glquake -basedir /nfs/q1-30d6 -nosound -mem 64 -window -width 640 -height 480 +vid_vsync 0 +vid_width 640 +vid_height 480 +vid_restart +timedemo demo1

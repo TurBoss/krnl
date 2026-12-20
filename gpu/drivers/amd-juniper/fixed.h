@@ -11,8 +11,9 @@ inline bool fixed_draw(FbDev* self, const gpu::pipe::State& st, const gpu::pipe:
     auto reject = [&](const char* why) { ++d.rejects; return pipe_decline(d, why); };
     if (!d.tested || !st.ff || !d.hw_2d_accel) return reject("Juniper offline");
     const auto& f = *st.ff;
-    if ((f.light_flags & abi::kPipeLtEnable) || f.fog != abi::PipeFog::kOff || gpu::pipe::color_sum(f))
-        return reject("lighting or fog");
+    if (f.fog != abi::PipeFog::kOff || gpu::pipe::color_sum(f)) return reject("fog or secondary");
+    if ((f.light_flags & abi::kPipeLtEnable) && !fixed_light_supported(f, st.rs.flags))
+        return reject("lighting");
     const auto& color = st.color[0];
     const bool depth = st.ds.depth_test && st.zs.valid();
     if (!plane(d, color, color.pitch, true) || (color.pitch & 255)) return reject("color surface");
@@ -115,6 +116,7 @@ inline void enable_fixed(Device& d) {
         return transfer(fb, {dst.mem.vram, dst.pitch, dr.x, dr.y}, &s, dr.w, dr.h, 0, my);
     };
     d.pipe_tex_row_align = 256;
+    d.target_row_align = 8; // CB writes complete tile rows even with a shorter viewport.
     d.pipe_cpu_upload = true;
     d.pipe_zs_size = [](FbDev*, Fmt fmt, uint32_t w, uint32_t h, uint32_t) -> uint64_t {
         if (fmt != Fmt::kZ24UnormS8Uint && fmt != Fmt::kZ16Unorm && fmt != Fmt::kZ32Float) return 0;

@@ -6,6 +6,8 @@
 
 #include "drivers/fb_drv.h"
 #include "display.h"
+#include "edid.h"
+#include "hotplug.h"
 #include "shader_cache.h"
 #include "texture_cache.h"
 
@@ -15,12 +17,19 @@ struct Device : FbDev {
     abi::IoRing* io = nullptr;
     uintptr_t mmio = 0;
     uint64_t mmio_bytes = 0;
+    uint8_t edid_raw[256]{};
+    Edid sink{};
+    Hotplug hdmi{};
+    bool force_modes = false;
+    uint64_t scanout_capacity = 0;
     uint64_t boot_offset = 0;
     volatile uint32_t* queue = nullptr;
     uint64_t mc = 0;
     uint32_t tail = 0, seq = 0, fills = 0, copies = 0;
     bool voltage = false;
     bool native_boot = false;
+    const char* mode = nullptr;
+    uint32_t mode_reg = 0, mode_value = 0;
     const char* power = nullptr;
     const char* graphics = nullptr;
     uint32_t cp_tail = 0, cp_seq = 0, covered = 0, errors = 0, sample = 0;
@@ -124,6 +133,17 @@ inline void status(FbDev* fb, gpu::Vec<char>& out) {
         field(" covered=", d.covered);
         field(" errors=", d.errors);
         field(" sample=", d.sample & 0xffffff);
+    }
+    if (d.hw_poll_display) {
+        field(" hdmi_connected=", d.hdmi.connected);
+        field(" hpd_changes=", d.hdmi.changes);
+        field(" edid_reads=", d.hdmi.reads);
+        field(" edid_bytes=", d.edid_len);
+    }
+    if (d.mode) {
+        (void)out.append(" mode=", 6);
+        (void)out.append(d.mode, usr::cstr_len(d.mode));
+        if (d.mode_reg) { field(" mode_reg=", d.mode_reg); field(" mode_value=", d.mode_value); }
     }
     display_status(read, d.mmio_bytes, d.boot_offset, out);
     // Bit zero is HPD1. Connector routing is board specific.

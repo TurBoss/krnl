@@ -3,10 +3,11 @@
 #pragma once
 
 #include "raster_shaders.h"
+#include "fixed_light.h"
 
 namespace fb::juniper {
 
-// The caller bounds units to 0..2, supplies a nonempty 48-byte-stride VB and
+// The caller bounds units to 0..2, supplies a nonempty 48- or 64-byte-stride VB and
 // reserves 4 KiB on a 256-byte boundary. Bind each sampler and texture at its
 // own unit. The viewport and clipper consume homogeneous clip coordinates.
 template<class Cmd>
@@ -24,8 +25,17 @@ inline void fixed_shaders(Cmd& c, volatile uint32_t* cpu, uint64_t gpu, uint64_t
     // VS qwords 0..5: VC, ALU, position export and up to two parameters.
     // R0.x indexes the vertex. R1 holds position, R2 colour, R3 packed UVs.
     const unsigned uv = units ? 1 : 0;
-    put(cpu, 24, barrier | (2u << 22) | ((1 + uv) << 10));
-    put(cpu + 2, (1u << 30) | 6, alu | (15u << 18)); // lock KC0
+    const bool lit = ff.light_flags & abi::kPipeLtEnable;
+    const unsigned stride = lit ? 64 : 48;
+    const unsigned fetch = lit ? 4 : 2 + uv;
+    const unsigned vc = lit ? 80 : 24;
+    unsigned ops = 16;
+    if (lit) {
+        fixed_light_constants(cpu + 512, ff);
+        ops += fixed_light_shader(cpu + 44, ff.light_flags & abi::kPipeLtNormalize);
+    }
+    put(cpu, vc, barrier | (2u << 22) | ((fetch - 1) << 10));
+    put(cpu + 2, (1u << 30) | 6, alu | ((ops - 1) << 18)); // lock KC0
     put(cpu + 4, 60 | (1u << 13) | (5u << 15), barrier | done | xyzw);
     for (unsigned i = 0; i <= uv; ++i) {
         const uint32_t exp = i == uv ? done | end : 0x53u << 22;
@@ -43,11 +53,12 @@ inline void fixed_shaders(Cmd& c, volatile uint32_t* cpu, uint64_t gpu, uint64_t
             put(cpu + 12 + row * 8 + i * 2, src | (i == 3 ? barrier : 0), dst);
         }
     }
-    // VC qwords 24..31: fetch only the attributes needed by this variant.
-    for (unsigned i = 0; i < 2 + uv; ++i) {
-        const unsigned bytes = i == 0 ? (2 + uv) * 16 : 16;
-        put(cpu + 48 + 4 * i, (bytes - 1) << 26, float4 | (1 + i));
-        put(cpu + 50 + 4 * i, i == 0 ? 1u << 19 : i * 16, 0);
+    // Use independent 16-byte VC reads for lit vertices. A single 64-byte
+    // mega-fetch returned inconsistent normals at offset 48 on Juniper XT.
+    for (unsigned i = 0; i < fetch; ++i) {
+        const unsigned bytes = !lit && i == 0 ? fetch * 16 : 16;
+        put(cpu + 2 * vc + 4 * i, (bytes - 1) << 26, float4 | (1 + i));
+        put(cpu + 2 * vc + 2 + 4 * i, ((lit || i == 0) ? 1u << 19 : 0u) | (i * 16), 0);
     }
 
     // PS qwords 0..3 contain control flow. Preserve the barycentrics in
@@ -138,7 +149,7 @@ inline void fixed_shaders(Cmd& c, volatile uint32_t* cpu, uint64_t gpu, uint64_t
     put(ps + cf, (1u << 30) | (units ? 3u << 15 : 0), barrier | done | end | xyzw);
 
     c.set(0x2885c, uint32_t(gpu >> 8));
-    c.set(0x28860, 6);
+    c.set(0x28860, lit ? 8 : 6);
     c.set(0x28864, 0);
     c.set(0x28180, 1);
     c.set(0x28980, uint32_t((gpu + 2048) >> 8));
@@ -157,7 +168,7 @@ inline void fixed_shaders(Cmd& c, volatile uint32_t* cpu, uint64_t gpu, uint64_t
     c.set(0x286e0, 1);
     c.set(0x286e4, 0);
     const uint32_t resource[] = {
-        uint32_t(vb_mc), vertex_count * 48 - 1, uint32_t(vb_mc >> 32) | (48u << 8),
+        uint32_t(vb_mc), vertex_count * stride - 1, uint32_t(vb_mc >> 32) | (stride << 8),
         xyzw << 3, 0, 0, 0, 3u << 30,
     };
     c.resource(176, resource);
