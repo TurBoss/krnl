@@ -2727,8 +2727,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
         const uint32_t off = arg(2), n = arg(3);
         if (!need(4) || n > (words - 4u) * 4u || !bo_view(dev, arg(1), file, v) || off > v.size || n > v.size - off || v.tiled())
             return abi::kErrInval;
-        if (bo_write(dev, v, off, payload ? payload : cmd + 16, n)) return 0;
-        return dev->hw_lost ? abi::kErrReset : abi::kErrInval;
+        return bo_write(dev, v, off, payload ? payload : cmd + 16, n) ? 0 : abi::kErrInval;
     }
     case GpuCmdOp::kTexWrite:
         return need(8) ? tex_write(dev, file, cmd, words, payload ? payload : cmd + 32,

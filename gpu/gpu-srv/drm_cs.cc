@@ -538,7 +538,8 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
             if (const int32_t r = gpusrv::pipe_exec(dev, *cctx.pipe, cctx.file, cmd, words, &slice, payload,
                                                     (shared && payload) ? cs_shm_id : 0u, payload_shm_off)) {
                 off += size_t{words} * 4u;
-                return r;
+                // A failed flush or wait during a pipe command can lose the device.
+                return dev->hw_lost && r == abi::kErrInval ? abi::kErrReset : r;
             }
         } else if (gpusrv::is_2d_op(op)) {
             if (const int32_t r = gpusrv::exec_2d(dev, cctx.file, cmd, words)) return r;
