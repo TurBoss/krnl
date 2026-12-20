@@ -367,7 +367,8 @@ void platform_hosts(uint32_t kind) {
         if (rc == abi::kErrNoEnt) return;
         if (rc != 0 || info.kind != kind) continue;
         UsbHcd* hcd = kind == abi::kPlatformEhci ? probe_ehci_mmio(g_ring, info.mmio_va, info.mmio_size)
-                                                : probe_ohci_mmio(g_ring, info.mmio_va);
+                    : kind == abi::kPlatformDwc2 ? probe_dwc2_mmio(g_ring, info.mmio_va)
+                                                 : probe_ohci_mmio(g_ring, info.mmio_va);
         (void)add_controller(hcd, info.irq, "platform MMIO");
     }
 }
@@ -377,6 +378,7 @@ void platform_hosts(uint32_t kind) {
 void hosts_init(uint32_t pid) {
     platform_hosts(abi::kPlatformEhci);
     platform_hosts(abi::kPlatformOhci);
+    platform_hosts(abi::kPlatformDwc2);
     usr::Vec<char> list;
     (void)usr::read_all(g_ring, "/dev/pci", list);
     // EHCI first: it takes the shared ports and leaves slower devices to its companions.

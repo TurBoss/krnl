@@ -101,13 +101,18 @@ void on_irq() {
     if (irq >= 1020u) return;
     if (irq == kTimerIrq) {
         timer_mask();
+    } else if (irq >= 32u) {
+        // Mask level-triggered SPI in GICD until user driver clears device & calls kIrqWait.
+        mmio_w32(kGicdBase + 0x180u + (irq / 32u) * 4u, 1u << (irq % 32u));
+    }
+    mmio_w32(kGiccBase + 0x010u, iar); // GICC_EOIR
+    if (irq == kTimerIrq) {
         if (hal::arm::g_state.callbacks && hal::arm::g_state.callbacks->on_timer_tick) {
             hal::arm::g_state.callbacks->on_timer_tick();
         }
     } else if (hal::arm::g_state.callbacks && hal::arm::g_state.callbacks->on_irq) {
         hal::arm::g_state.callbacks->on_irq(irq);
     }
-    mmio_w32(kGiccBase + 0x010u, iar); // GICC_EOIR
 }
 
 hal::MemRegion  g_mem_regions[1];

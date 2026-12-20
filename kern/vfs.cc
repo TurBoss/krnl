@@ -1802,6 +1802,15 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 }
             }
         }
+        for (uint32_t i = 0; i < g_boot->platform_device_count; ++i) {
+            const hal::PlatformDevice& d = g_boot->platform_devices[i];
+            const char* name = d.kind == abi::kPlatformSdhci ? "sdhci"
+                             : d.kind == abi::kPlatformDwc2  ? "usb-dwc2"
+                             : d.kind == abi::kPlatformEhci  ? "usb-ehci"
+                             : d.kind == abi::kPlatformOhci  ? "usb-ohci"
+                                                             : "plat";
+            out.fmt(" %s(mmio=0x%llx,irq=%u)", name, static_cast<unsigned long long>(d.phys), d.irq);
+        }
         for (size_t i = 0; i < g_dt_bus_devs.size(); ++i) {
             const DtBusDev& d = g_dt_bus_devs[i];
             out.fmt(" dt:%s(mmio=0x%llx,size=0x%llx",

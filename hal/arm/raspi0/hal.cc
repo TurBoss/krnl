@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/platform.h"
 #include "abi/ring.h"
 #include "hal/hal.h"
 #include "hal/fdt.h"
@@ -19,10 +20,16 @@ constexpr uint32_t kRamPhysBase   = 0x00000000u;
 constexpr uint32_t kPeriVirtBase  = 0xF0000000u; // PA 0x20000000
 constexpr uint32_t kSysTimerBase  = kPeriVirtBase + 0x00003000u; // BCM2835 System Timer (1 MHz)
 constexpr uint32_t kIrqCtrlBase   = kPeriVirtBase + 0x0000B200u; // BCM2835 IRQ Controller
+constexpr uint32_t kMboxBase      = kPeriVirtBase + 0x0000B880u; // VideoCore Property Mailbox
+constexpr uint32_t kPmBase        = kPeriVirtBase + 0x00100000u; // BCM2835 Power Manager / Watchdog
 constexpr uint32_t kUartBase      = kPeriVirtBase + 0x00201000u; // PL011 UART0
 constexpr uint32_t kUartPhys      = 0x20201000u;
+constexpr uint32_t kSdhciPhys     = 0x20300000u;
+constexpr uint32_t kDwc2Phys      = 0x20980000u;
 constexpr uint32_t kTimerIrq      = 1u;  // System Timer Compare 1 (GPU IRQ 1)
+constexpr uint32_t kDwc2Irq       = 9u;  // Synopsys DWC2 USB OTG (GPU IRQ 9)
 constexpr uint32_t kUartIrq       = 57u; // PL011 UART0 (GPU IRQ 57 -> pending2 bit 25)
+constexpr uint32_t kSdhciIrq      = 62u; // Arasan SDHCI (GPU IRQ 62 -> pending2 bit 30)
 constexpr uint64_t kTimerFreqHz   = 1'000'000ULL;
 
 inline uint32_t mmio_r32(uintptr_t addr) {
@@ -95,20 +102,120 @@ bool irq_enable(hal::IrqId irq) {
 }
 
 void on_irq() {
-    const uint32_t p1 = mmio_r32(kIrqCtrlBase + 0x04u); // IRQ_PENDING_1
-    const uint32_t p2 = mmio_r32(kIrqCtrlBase + 0x08u); // IRQ_PENDING_2
+    uint32_t p1 = mmio_r32(kIrqCtrlBase + 0x04u); // IRQ_PENDING_1 (IRQs 0..31)
+    uint32_t p2 = mmio_r32(kIrqCtrlBase + 0x08u); // IRQ_PENDING_2 (IRQs 32..63)
     if (p1 & (1u << kTimerIrq)) {
         mmio_w32(kSysTimerBase + 0x00u, 1u << 1); // Ack System Timer C1
         if (hal::arm::g_state.callbacks && hal::arm::g_state.callbacks->on_timer_tick) {
             hal::arm::g_state.callbacks->on_timer_tick();
         }
+        p1 &= ~(1u << kTimerIrq);
     }
-    if (p2 & (1u << (kUartIrq - 32u))) {
-        if (hal::arm::g_state.callbacks && hal::arm::g_state.callbacks->on_irq) {
-            hal::arm::g_state.callbacks->on_irq(kUartIrq);
+    if (hal::arm::g_state.callbacks && hal::arm::g_state.callbacks->on_irq) {
+        while (p1) {
+            const uint32_t irq = static_cast<uint32_t>(__builtin_ctz(p1));
+            p1 &= p1 - 1u;
+            mmio_w32(kIrqCtrlBase + 0x1Cu, 1u << irq); // Mask level-triggered IRQ until kIrqWait
+            hal::arm::g_state.callbacks->on_irq(irq);
+        }
+        while (p2) {
+            const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(p2));
+            p2 &= p2 - 1u;
+            mmio_w32(kIrqCtrlBase + 0x20u, 1u << bit); // Mask level-triggered IRQ until kIrqWait
+            hal::arm::g_state.callbacks->on_irq(32u + bit);
         }
     }
 }
+
+alignas(16) volatile uint32_t g_mbox_buf[36]{};
+
+struct MboxFb {
+    uint32_t phys = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t pitch = 0;
+    uint32_t bpp = 0;
+};
+
+bool mbox_call(uint8_t ch) {
+    const uintptr_t va = reinterpret_cast<uintptr_t>(g_mbox_buf);
+    for (size_t off = 0; off < sizeof(g_mbox_buf); off += 32) hal::arm::dccmvac(va + off);
+    hal::arm::dsb();
+
+    const uint32_t pa = hal::arm::virt_to_phys(va);
+    const uint32_t msg = ((pa | 0x40000000u) & ~0xFu) | (ch & 0xFu);
+    for (uint32_t i = 0; i < 100000u; ++i) {
+        if ((mmio_r32(kMboxBase + 0x18u) & 0x80000000u) == 0u) break; // STATUS.FULL
+    }
+    mmio_w32(kMboxBase + 0x20u, msg); // WRITE
+
+    for (uint32_t tries = 0; tries < 200000u; ++tries) {
+        if (mmio_r32(kMboxBase + 0x18u) & 0x40000000u) continue; // STATUS.EMPTY
+        const uint32_t r = mmio_r32(kMboxBase + 0x00u); // READ
+        if (r == msg) {
+            for (size_t off = 0; off < sizeof(g_mbox_buf); off += 32) {
+                asm volatile("mcr p15, 0, %0, c7, c6, 1" : : "r"(va + off) : "memory"); // DCIMVAC
+            }
+            hal::arm::dsb();
+            return g_mbox_buf[1] == 0x80000000u;
+        }
+    }
+    return false;
+}
+
+MboxFb init_mbox_fb() {
+    MboxFb fb{};
+    g_mbox_buf[0]  = 35u * 4u;
+    g_mbox_buf[1]  = 0u;          // Request
+    g_mbox_buf[2]  = 0x00048003u; // Set physical width/height
+    g_mbox_buf[3]  = 8u;
+    g_mbox_buf[4]  = 8u;
+    g_mbox_buf[5]  = 640u;
+    g_mbox_buf[6]  = 480u;
+    g_mbox_buf[7]  = 0x00048004u; // Set virtual width/height
+    g_mbox_buf[8]  = 8u;
+    g_mbox_buf[9]  = 8u;
+    g_mbox_buf[10] = 640u;
+    g_mbox_buf[11] = 480u;
+    g_mbox_buf[12] = 0x00048009u; // Set virtual offset
+    g_mbox_buf[13] = 8u;
+    g_mbox_buf[14] = 8u;
+    g_mbox_buf[15] = 0u;
+    g_mbox_buf[16] = 0u;
+    g_mbox_buf[17] = 0x00048005u; // Set depth
+    g_mbox_buf[18] = 4u;
+    g_mbox_buf[19] = 4u;
+    g_mbox_buf[20] = 32u;
+    g_mbox_buf[21] = 0x00048006u; // Set pixel order (0 = BGR -> XRGB8888 in LE)
+    g_mbox_buf[22] = 4u;
+    g_mbox_buf[23] = 4u;
+    g_mbox_buf[24] = 0u;
+    g_mbox_buf[25] = 0x00040001u; // Allocate framebuffer
+    g_mbox_buf[26] = 8u;
+    g_mbox_buf[27] = 4u;
+    g_mbox_buf[28] = 4096u;       // Alignment -> returns bus addr
+    g_mbox_buf[29] = 0u;          // -> returns size
+    g_mbox_buf[30] = 0x00040008u; // Get pitch
+    g_mbox_buf[31] = 4u;
+    g_mbox_buf[32] = 0u;
+    g_mbox_buf[33] = 0u;
+    g_mbox_buf[34] = 0u;          // End tag
+
+    if (!mbox_call(8u)) return fb;
+    const uint32_t addr = g_mbox_buf[28] & 0x3FFFFFFFu;
+    if (!addr || !g_mbox_buf[33]) return fb;
+    fb.phys   = addr;
+    fb.width  = g_mbox_buf[5];
+    fb.height = g_mbox_buf[6];
+    fb.pitch  = g_mbox_buf[33];
+    fb.bpp    = g_mbox_buf[20];
+    return fb;
+}
+
+const hal::PlatformDevice g_platform_devs[] = {
+    {.phys = kSdhciPhys, .size = 0x1000u,  .irq = kSdhciIrq, .kind = abi::kPlatformSdhci},
+    {.phys = kDwc2Phys,  .size = 0x10000u, .irq = kDwc2Irq,  .kind = abi::kPlatformDwc2},
+};
 
 uint64_t rtc_read_epoch() { return 0; }
 
@@ -121,7 +228,14 @@ const char* cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return "single CPU pla
 void ipi_send(hal::CpuId) {}
 [[noreturn]] void cpu_idle() { hal::arm::halt(); }
 void shutdown() { hal::arm::halt(); }
-void reboot() { hal::arm::halt(); }
+void reboot() {
+    // BCM2835 PM Watchdog full reset (password 0x5A000000)
+    constexpr uint32_t kPmPassword = 0x5A000000u;
+    const uint32_t rstc = mmio_r32(kPmBase + 0x1Cu);
+    mmio_w32(kPmBase + 0x24u, kPmPassword | 16u); // PM_WDOG
+    mmio_w32(kPmBase + 0x1Cu, kPmPassword | (rstc & ~0x30u) | 0x20u); // PM_RSTC full reset
+    hal::arm::halt();
+}
 uint32_t pci_read32(uint8_t, uint8_t, uint8_t, uint16_t) { return 0xFFFFFFFFu; }
 void pci_write32(uint8_t, uint8_t, uint8_t, uint16_t, uint32_t) {}
 
@@ -167,6 +281,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .reserved = 0,
     };
 
+    const MboxFb fb = init_mbox_fb();
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
     const hal::HalOps ops{
@@ -242,10 +357,17 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .net_irq = 0,
         .arch_name = "arm",
         .platform_name = "raspi0",
+        .fb_phys = fb.phys,
+        .fb_width = fb.width,
+        .fb_height = fb.height,
+        .fb_pitch = fb.pitch,
+        .fb_bpp = fb.bpp,
         .pci_io_phys = 0,
         .call_frame = 0,
         .phys_map_base = hal::arm::kKernVirtBase - kRamPhysBase,
         .cmdline = g_cmdline,
+        .platform_devices = g_platform_devs,
+        .platform_device_count = static_cast<uint32_t>(sizeof(g_platform_devs) / sizeof(g_platform_devs[0])),
     };
 
     kern_main(ops, boot);

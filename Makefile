@@ -850,7 +850,7 @@ $(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc include/abi/tty.h user/common/mem
 # Class drivers reach their devices through the USB service
 USB_CLIENT_OBJS := $(USER_DIR)/usb_client.o $(USER_DIR)/usb_desc.o $(USER_DIR)/usb_pipe.o
 USB_SRV_OBJS := $(USER_DIR)/usb_srv.o $(USER_DIR)/usb_bus.o $(USER_DIR)/usb_pipe.o \
-	$(USER_DIR)/usb_ohci.o $(USER_DIR)/usb_uhci.o $(USER_DIR)/usb_ehci.o $(USER_DIR)/usb_xhci.o
+	$(USER_DIR)/usb_ohci.o $(USER_DIR)/usb_uhci.o $(USER_DIR)/usb_ehci.o $(USER_DIR)/usb_xhci.o $(USER_DIR)/usb_dwc2.o
 USB_HDRS := user/common/klog.h usb/core/usb.h usb/core/usb_client.h usb/usb-srv/bus.h $(ABI_HDRS) \
 	user/common/vec.h user/common/mem.h user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h
 PCI_CLIENT_H := user/common/pci_client.h user/common/klog.h user/common/ring_client.h
@@ -866,6 +866,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/blk_ahci.o \
 	$(USER_DIR)/blk_nvme.o \
 	$(USER_DIR)/blk_sunxi_mmc.o \
+	$(USER_DIR)/blk_sdhci.o \
 	$(USER_DIR)/blk_pata.o \
 	$(USER_DIR)/blk_floppy.o \
 	$(USER_DIR)/scsi_core.o \
@@ -905,6 +906,10 @@ $(USER_DIR)/blk_nvme.o: blk/drivers/nvme/driver.cc $(BLK_DRV_H) user/common/ring
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
 $(USER_DIR)/blk_sunxi_mmc.o: blk/drivers/sunxi-mmc/driver.cc blk/drivers/sunxi-mmc/host.h blk/drivers/sunxi-mmc/dma.h blk/drivers/sunxi-mmc/speed.h $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_sdhci.o: blk/drivers/sdhci/driver.cc $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -1613,7 +1618,7 @@ $(USER_DIR)/usb_hid.o: usb/core/usb_hid.cc usb/core/usb_hid.h $(USB_HDRS) $(HID_
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -Ihid -c $< -o $@
 
-$(USER_DIR)/usb_ohci.o $(USER_DIR)/usb_uhci.o $(USER_DIR)/usb_ehci.o $(USER_DIR)/usb_xhci.o: $(USER_DIR)/usb_%.o: usb/hcd/%.cc $(USB_HDRS)
+$(USER_DIR)/usb_ohci.o $(USER_DIR)/usb_uhci.o $(USER_DIR)/usb_ehci.o $(USER_DIR)/usb_xhci.o $(USER_DIR)/usb_dwc2.o: $(USER_DIR)/usb_%.o: usb/hcd/%.cc $(USB_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iusb -c $< -o $@
 

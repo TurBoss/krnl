@@ -39,6 +39,7 @@ constexpr ClassDriver kControllers[] = {
     {"cls=01:00", scsi::probe_esp_pci},
     {"cls=01:00", scsi::probe_lsi53c8xx_pci},
     {"cls=01:00", scsi::probe_aic7xxx_pci},
+    {"cls=08:05", probe_sdhci_pci},
 };
 constexpr ClassDriver kFireWire[] = {{"cls=0c:00", sbp2::probe_sbp2_pci}};
 constexpr ClassDriver kIde[] = {{"cls=01:01", probe_pata_pci}};
@@ -123,10 +124,11 @@ void probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
             abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&dev),
                                       sizeof(dev), abi::kDevMapPlatform, 100);
             q.aux[0] = i;
-            q.aux[1] = abi::kPlatformSunxiMmc;
+            q.aux[1] = 0;
             const int32_t rc = usr::ring_call(ring, q);
             if (rc == abi::kErrNoEnt) break;
             if (rc == 0 && dev.kind == abi::kPlatformSunxiMmc) (void)f.add(probe_sunxi_mmc(ring, dev, i), kNoPci);
+            else if (rc == 0 && dev.kind == abi::kPlatformSdhci) (void)f.add(probe_sdhci_platform(ring, dev), kNoPci);
         }
         // 0. Prefer a standalone isolated raw-block driver server (/dev/rawblk0) if present.
         (void)f.add(probe_blk_ipc(ring), kNoPci);

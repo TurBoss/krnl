@@ -22,6 +22,8 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformA64AudioDai, kPlatformA64AudioDigital, kPlatformA64AudioAnalog, kPlatformA64AudioDma,
     kPlatformMali400, kPlatformA64De2Mixer1,
     kPlatformSunxiMmc = 12,
+    kPlatformSdhci = 13,
+    kPlatformDwc2 = 14,
 };
 
 struct PlatformDevInfo {

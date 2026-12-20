@@ -153,6 +153,8 @@ bool wait_done(abi::IoRing& ring, IrqLine* irq, uint32_t ms, Done done) {
 
 // Per-driver probe entry points (implemented in blk/drivers/<name>/driver.cc).
 BlkDev* probe_sunxi_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info, uint32_t index);
+BlkDev* probe_sdhci_platform(abi::IoRing& ring, const abi::PlatformDevInfo& info);
+BlkDev* probe_sdhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_blk_ipc(abi::IoRing& ring);
 BlkDev* probe_virtio_blk_mmio(abi::IoRing& ring, uintptr_t mmio_va, const abi::PciDevInfo& pinfo);
 BlkDev* probe_virtio_blk_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
