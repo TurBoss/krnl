@@ -609,7 +609,7 @@ uintptr_t make_tls(uintptr_t at) {
 #if defined(__i386__) || defined(__x86_64__) || defined(__sparc__)
     const uintptr_t data = at, tp = at + ((all + kTlsAlign - 1) & ~(kTlsAlign - 1));
     *reinterpret_cast<uintptr_t*>(tp) = tp; // read through the segment on x86
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(__arm__)
     const uintptr_t data = at + kTlsAlign, tp = at; // after two words, aligned
 #elif defined(__riscv)
     const uintptr_t data = at, tp = at;

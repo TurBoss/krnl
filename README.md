@@ -24,6 +24,7 @@ A minimal, portable, **multi-server, multi-kernel** operating system written in 
 | `x86_64` | UEFI (`BOOTX64.EFI`), Linux `bzImage`, ACPI | 4-level paging, higher-half direct map, NULL guard | `make ARCH=x86_64 run` |
 | `x86` | PC BIOS (Multiboot), 8259A/APIC, PCI | Higher-half (`0xC0000000`), `PD[0]` free for VM86 | `make ARCH=x86 run` |
 | `aarch64` | QEMU `virt`, PINE A64+ (PSCI, GICv2/v3) | Higher-half `TTBR1`, pure user `TTBR0` | `make ARCH=aarch64 run` |
+| `arm` | QEMU `virt` (Cortex-A15, GICv2), Raspberry Pi Zero (`raspi0`, BCM2835 ARM1176JZF-S) | Higher-half `TTBR1` (`0xC0000000`), `TTBR0` (`TTBCR.N=2`, ASID-tagged) | `make ARCH=arm [PLATFORM=raspi0] run` |
 | `riscv64` | QEMU `virt`, StarFive VisionFive 2 (OpenSBI) | Higher-half Sv48/Sv39 (`0xFFFFFFFF80000000`) | `make ARCH=riscv64 run` |
 | `ppc` | Apple PowerBook / Mac99 G4 (OF3, GRUB2) | Higher-half (`0xC0000000` BAT + Hashed PT) | `make ARCH=ppc run` |
 | `ppc64` | PowerMac G5 / Mac99 970, POWER8 `pseries` (PAPR) | 64-bit Book-S Hashed PT / SLB (PAPR HPT on `pseries`) | `make ARCH=ppc64 [PLATFORM=pseries] run` |

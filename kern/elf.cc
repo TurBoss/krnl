@@ -15,6 +15,7 @@ constexpr uint16_t kEm386     = 3;
 constexpr uint16_t kEmMips    = 8;
 constexpr uint16_t kEmPpc     = 20;
 constexpr uint16_t kEmPpc64   = 21;
+constexpr uint16_t kEmArm     = 40;
 constexpr uint16_t kEmSparcV9 = 43;
 constexpr uint16_t kEmX86_64  = 62;
 constexpr uint16_t kEmAarch64 = 183;
@@ -126,6 +127,7 @@ bool is_relative_reloc(uint16_t machine, uint64_t r_info, bool is64) {
     switch (machine) {
         case kEmRiscv:   return r_type == 3u;
         case kEmAarch64: return r_type == 1027u;
+        case kEmArm:     return r_type == 23u; // R_ARM_RELATIVE
         case kEmX86_64:  return r_type == 8u;
         case kEm386:     return r_type == 8u;
         case kEmPpc:
@@ -491,6 +493,8 @@ constexpr uint16_t host_elf_machine() {
     return 3u;   // EM_386
 #elif defined(__aarch64__)
     return 183u; // EM_AARCH64
+#elif defined(__arm__)
+    return 40u;  // EM_ARM
 #elif defined(__riscv)
     return 243u; // EM_RISCV
 #elif defined(__sparc__)

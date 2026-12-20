@@ -18,7 +18,7 @@ extern "C" {
 #define FE_DOWNWARD   0x400
 #define FE_UPWARD     0x800
 #define FE_TOWARDZERO 0xC00
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || (defined(__arm__) && defined(__VFP_FP__))
 #define FE_INVALID    0x01
 #define FE_DIVBYZERO  0x02
 #define FE_OVERFLOW   0x04

@@ -137,6 +137,8 @@ using ShEnv = usr::Vec<char>; // as in common/env_text.h
 #define SH_ARCH "riscv64"
 #elif defined(__aarch64__)
 #define SH_ARCH "aarch64"
+#elif defined(__arm__)
+#define SH_ARCH "arm"
 #elif defined(__powerpc64__)
 #if defined(__LITTLE_ENDIAN__)
 #define SH_ARCH "ppc64le"

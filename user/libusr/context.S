@@ -4,11 +4,11 @@
 
 // The thread pointer is not kept: a jump stays in its thread. The size of jmp_buf is in libc/setjmp.h.
 
-.section .text.setjmp, "ax", @progbits
+.section .text.setjmp, "ax", %progbits
 .globl setjmp
 .globl longjmp
-.type setjmp, @function
-.type longjmp, @function
+.type setjmp, %function
+.type longjmp, %function
 .balign 16
 
 #if defined(__x86_64__)
@@ -287,6 +287,26 @@ longjmp:
     jr $31
     addu $2, $2, $5
 .set reorder
+
+#elif defined(__arm__)
+.syntax unified
+.arm
+setjmp:
+    stmia r0!, {r4-r11, sp, lr}
+#if defined(__VFP_FP__)
+    vstmia r0!, {d8-d15}
+#endif
+    mov r0, #0
+    bx lr
+
+longjmp:
+    ldmia r0!, {r4-r11, sp, lr}
+#if defined(__VFP_FP__)
+    vldmia r0!, {d8-d15}
+#endif
+    movs r0, r1
+    moveq r0, #1
+    bx lr
 
 #elif defined(__sparc__)
 

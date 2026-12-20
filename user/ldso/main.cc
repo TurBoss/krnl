@@ -800,7 +800,7 @@ static void assign_static_tls() {
         m.tls_offset = -static_cast<intptr_t>(off);
     }
     g_static_tls_total = align_up(off, kTlsAlign);
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(__arm__)
     // Variant I: 2-word (16-byte) TCB at TP, TLS blocks immediately above TP aligned to each module's p_align.
     uintptr_t off = 2u * sizeof(uintptr_t);
     for (size_t i = 0; i < g_mod_count; ++i) {
@@ -855,7 +855,7 @@ static uintptr_t ld_tls_init(uintptr_t at) {
         if (m.tls_filesz > 0) mcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(m.tls_image), m.tls_filesz);
     }
     return tp;
-#elif defined(__aarch64__) || defined(__riscv)
+#elif defined(__aarch64__) || defined(__arm__) || defined(__riscv)
     const uintptr_t tp = at;
     mzero(reinterpret_cast<void*>(at), align_up(g_static_tls_total, kTlsAlign) + kTlsAlign);
     for (size_t i = 0; i < g_mod_count; ++i) {
@@ -1023,6 +1023,37 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             return true;
         }
         case 1030u: { // R_AARCH64_TLS_TPREL64
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv + A);
+            return true;
+        }
+        default: break;
+    }
+#elif defined(__arm__)
+    switch (r_type) {
+        case 23u: // R_ARM_RELATIVE
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
+            return true;
+        case 2u:  // R_ARM_ABS32
+        case 21u: // R_ARM_GLOB_DAT
+        case 22u: { // R_ARM_JUMP_SLOT
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 20u: { // R_ARM_COPY
+            uintptr_t s = 0;
+            const ElfSym* sym = nullptr;
+            if (!resolve(true, &s, nullptr, &sym)) return false;
+            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
+            return true;
+        }
+        case 19u: { // R_ARM_TLS_TPOFF32
             uintptr_t s = 0;
             const Module* sm = nullptr;
             const ElfSym* sym = nullptr;

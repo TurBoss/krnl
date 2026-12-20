@@ -77,6 +77,19 @@ bool set_round(int r) {
     set_fpcr((fpcr() & ~static_cast<uint64_t>(0xC00000u)) | static_cast<uint64_t>(r));
     return true;
 }
+#elif defined(__arm__) && defined(__VFP_FP__)
+inline uint32_t fpscr() { uint32_t v; __asm__ volatile("vmrs %0, fpscr" : "=r"(v)); return v; }
+inline void set_fpscr(uint32_t v) { __asm__ volatile("vmsr fpscr, %0" : : "r"(v)); }
+unsigned get_flags() { return fpscr() & FE_ALL_EXCEPT; }
+void set_flags(unsigned clear, unsigned set) {
+    set_fpscr((fpscr() & ~(clear & FE_ALL_EXCEPT)) | (set & FE_ALL_EXCEPT));
+}
+int get_round() { return static_cast<int>(fpscr() & 0xC00000u); }
+bool set_round(int r) {
+    if (r & ~0xC00000) return false;
+    set_fpscr((fpscr() & ~0xC00000u) | static_cast<uint32_t>(r));
+    return true;
+}
 #elif defined(__riscv) && defined(__riscv_flen)
 unsigned get_flags() { unsigned long v; __asm__ volatile("frflags %0" : "=r"(v)); return static_cast<unsigned>(v) & FE_ALL_EXCEPT; }
 void set_flags(unsigned clear, unsigned set) {

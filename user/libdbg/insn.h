@@ -13,8 +13,32 @@ namespace dbg {
 inline constexpr uint8_t kBreak[] = {0xCC};             // int3
 #elif defined(__aarch64__)
 inline constexpr uint8_t kBreak[] = {0, 0, 0x20, 0xD4}; // brk #0
+#elif defined(__arm__)
+inline constexpr uint8_t kBreak[] = {0x70, 0x00, 0x20, 0xE1}; // bkpt #0
 #elif defined(__riscv)
 inline constexpr uint8_t kBreak[] = {0x02, 0x90};       // c.ebreak, also fits below a 2-byte instruction
+#elif defined(__arm__)
+
+inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
+    uint32_t w = 0;
+    __builtin_memcpy(&w, code, sizeof(w));
+    Flow f{pc + 4u};
+    const uint32_t cond = w >> 28;
+    if ((w & 0x0E000000u) == 0x0A000000u) { // b, bl
+        const int64_t off = sign_extend(w & 0xFFFFFFu, 24) * 4;
+        if (cond == 0xEu) f.next = 0;
+        f.target = static_cast<uint64_t>(static_cast<int64_t>(pc) + 8 + off);
+    } else if ((w & 0x0FFFFFF0u) == 0x012FFF10u || (w & 0x0FFFFFF0u) == 0x012FFF30u) { // bx, blx reg
+        if (cond == 0xEu) f.next = 0;
+        f.target = regs[w & 15u] & ~uint64_t{1};
+    } else if ((w & 0x0F900FF0u) == 0x01900F90u) { // ldrex*
+        f.locks = true;
+    } else if ((w & 0x0F900FF0u) == 0x01800F90u) { // strex*
+        f.stores = true;
+    }
+    return f;
+}
+
 #elif defined(__powerpc__)
 inline constexpr uint8_t kBreak[] = {0x7F, 0xE0, 0, 8}; // trap
 #elif defined(__mips__)
@@ -32,7 +56,7 @@ inline constexpr uint32_t kInsnAlign = 4;
 #endif
 
 // Without a trap flag in the CPU, stepping needs breakpoints at all places the instruction can lead to.
-#if defined(__riscv) || defined(__mips__) || defined(__sparc__)
+#if defined(__riscv) || defined(__mips__) || defined(__sparc__) || defined(__arm__)
 inline constexpr bool kStepsInHardware = false;
 #else
 inline constexpr bool kStepsInHardware = true;
@@ -60,6 +84,30 @@ inline uint32_t break_length([[maybe_unused]] const uint8_t* code) {
     __builtin_memcpy(&w, code, sizeof(w));
 #if defined(__aarch64__)
     return (w & 0xFFE0001Fu) == 0xD4200000u ? 4u : 0u;
+#elif defined(__arm__)
+    return (w & 0xFFF000F0u) == 0xE1200070u ? 4u : 0u;
+#elif defined(__arm__)
+
+inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
+    uint32_t w = 0;
+    __builtin_memcpy(&w, code, sizeof(w));
+    Flow f{pc + 4u};
+    const uint32_t cond = w >> 28;
+    if ((w & 0x0E000000u) == 0x0A000000u) { // b, bl
+        const int64_t off = sign_extend(w & 0xFFFFFFu, 24) * 4;
+        if (cond == 0xEu) f.next = 0;
+        f.target = static_cast<uint64_t>(static_cast<int64_t>(pc) + 8 + off);
+    } else if ((w & 0x0FFFFFF0u) == 0x012FFF10u || (w & 0x0FFFFFF0u) == 0x012FFF30u) { // bx, blx reg
+        if (cond == 0xEu) f.next = 0;
+        f.target = regs[w & 15u] & ~uint64_t{1};
+    } else if ((w & 0x0F900FF0u) == 0x01900F90u) { // ldrex*
+        f.locks = true;
+    } else if ((w & 0x0F900FF0u) == 0x01800F90u) { // strex*
+        f.stores = true;
+    }
+    return f;
+}
+
 #elif defined(__powerpc__)
     return w == 0x7FE00008u ? 4u : 0u;
 #elif defined(__mips__)
@@ -161,6 +209,28 @@ inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t*) {
         f.target = pc + static_cast<uint64_t>(sign_extend(w >> 5 & 0x3FFFu, 14)) * 4u;
     else if ((w & 0xFC000000u) == 0x14000000u) // b
         f.next = 0, f.target = pc + static_cast<uint64_t>(sign_extend(w & 0x3FFFFFFu, 26)) * 4u;
+    return f;
+}
+
+#elif defined(__arm__)
+
+inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
+    uint32_t w = 0;
+    __builtin_memcpy(&w, code, sizeof(w));
+    Flow f{pc + 4u};
+    const uint32_t cond = w >> 28;
+    if ((w & 0x0E000000u) == 0x0A000000u) { // b, bl
+        const int64_t off = sign_extend(w & 0xFFFFFFu, 24) * 4;
+        if (cond == 0xEu) f.next = 0;
+        f.target = static_cast<uint64_t>(static_cast<int64_t>(pc) + 8 + off);
+    } else if ((w & 0x0FFFFFF0u) == 0x012FFF10u || (w & 0x0FFFFFF0u) == 0x012FFF30u) { // bx, blx reg
+        if (cond == 0xEu) f.next = 0;
+        f.target = regs[w & 15u] & ~uint64_t{1};
+    } else if ((w & 0x0F900FF0u) == 0x01900F90u) { // ldrex*
+        f.locks = true;
+    } else if ((w & 0x0F900FF0u) == 0x01800F90u) { // strex*
+        f.stores = true;
+    }
     return f;
 }
 

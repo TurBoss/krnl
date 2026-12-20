@@ -71,6 +71,21 @@ else ifeq ($(ARCH),x86)
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
                  -netdev $(QEMU_USER_NET) \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
+else ifeq ($(ARCH),arm)
+  PLATFORM    ?= virt
+  TRIPLE      := arm-unknown-none-eabi
+  USER_TRIPLE := arm-unknown-none-eabi
+  ARCHFLAGS       := -march=armv6k -marm -msoft-float -mno-unaligned-access
+  USER_AFLAGS     := -march=armv6k -marm -mfpu=vfp -mfloat-abi=softfp -mtp=cp15
+  USER_PIE_AFLAGS := -march=armv6k -marm -mfpu=vfp -mfloat-abi=softfp -mtp=cp15
+  USER_LD     := user/user32.ld
+  RIVR_TARGET :=
+  QEMU        := qemu-system-arm
+  ifeq ($(PLATFORM),raspi0)
+    QEMUFLAGS := -machine raspi0 -nographic
+  else
+    QEMUFLAGS := -machine virt -cpu cortex-a15 -nographic -m 256M
+  endif
 else ifeq ($(ARCH),ppc64)
   PLATFORM    ?= mac99
   TRIPLE      := powerpc64-unknown-none-elf
@@ -170,7 +185,7 @@ else ifeq ($(ARCH),x86_64)
                  -netdev $(QEMU_USER_NET) \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
 else
-  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc64)
+  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc64)
 endif
 
 KERN_DIR := build/$(ARCH)/kern
@@ -309,8 +324,12 @@ KERN_OBJS := \
 	$(KERN_DIR)/sched.o \
 	$(KERN_DIR)/main.o
 
-ifneq ($(filter x86 ppc,$(ARCH)),)
+ifneq ($(filter x86 ppc arm,$(ARCH)),)
 KERN_OBJS += $(KERN_DIR)/div64.o
+endif
+
+ifeq ($(ARCH),arm)
+KERN_OBJS += $(KERN_DIR)/arm_aeabi.o
 endif
 
 ifeq ($(ARCH),sparc64)
@@ -666,7 +685,7 @@ $(USER_DIR)/libusr_context.o: user/libusr/context.S
 	@mkdir -p $(dir $@)
 	$(CXX) --target=$(USER_TRIPLE) $(USER_AFLAGS) -c $< -o $@
 
-ifneq ($(filter x86 ppc,$(ARCH)),)
+ifneq ($(filter x86 ppc arm,$(ARCH)),)
 LIBUSR_OBJS += $(USER_DIR)/libusr_div64.o
 $(LIBC_LIB): $(USER_DIR)/libusr_div64.o
 
@@ -675,7 +694,16 @@ $(USER_DIR)/libusr_div64.o: user/libusr/div64.cc
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 endif
 
-ifeq ($(ARCH),ppc)
+ifeq ($(ARCH),arm)
+LIBUSR_OBJS += $(USER_DIR)/libusr_arm_aeabi.o
+$(LIBC_LIB): $(USER_DIR)/libusr_arm_aeabi.o
+
+$(USER_DIR)/libusr_arm_aeabi.o: user/libusr/arm_aeabi.S
+	@mkdir -p $(dir $@)
+	$(CXX) --target=$(USER_TRIPLE) $(USER_AFLAGS) -c $< -o $@
+endif
+
+ifneq ($(filter ppc arm,$(ARCH)),)
 LIBUSR_OBJS += $(USER_DIR)/libusr_ppc_float.o
 $(LIBC_LIB): $(USER_DIR)/libusr_ppc_float.o
 
@@ -1172,24 +1200,32 @@ else
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o
 endif
 
-$(USER_DIR)/ld.so.elf: user/ldso/main.cc include/abi/dyn.h user/common/ring_client.h $(ABI_HDRS) user/user_pie.ld $(USER_LD)
+LDSO_EXTRA :=
+ifeq ($(ARCH),arm)
+LDSO_EXTRA := $(USER_DIR)/pic/libusr_arm_aeabi.o $(USER_DIR)/pic/libusr_div64.o
+endif
+
+$(USER_DIR)/ld.so.elf: user/ldso/main.cc include/abi/dyn.h user/common/ring_client.h $(ABI_HDRS) user/user_pie.ld $(USER_LD) $(LDSO_EXTRA)
 	@mkdir -p $(dir $@)
 ifeq ($(ARCH),sparc64)
 	$(CXX) $(USER_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o
 else
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
-	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o
+	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(LDSO_EXTRA)
 endif
 
 # Shared objects (Phase 1): PIC builds of libc.so, libGL.so, libSDL.so, and dynamic linker tests
 PIC_DIR := $(USER_DIR)/pic
 LIBC_PIC_SRCS := libc fltconv stdlib_ext math math_c99 fenv softquad scanf posix_ext calendar socket posix_std pthread
 LIBC_PIC_OBJS := $(patsubst %,$(PIC_DIR)/libc_%.o,$(LIBC_PIC_SRCS)) $(PIC_DIR)/libusr_alloc.o $(PIC_DIR)/libusr_context.o
-ifneq ($(filter x86 ppc,$(ARCH)),)
+ifneq ($(filter x86 ppc arm,$(ARCH)),)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_div64.o
 endif
-ifeq ($(ARCH),ppc)
+ifeq ($(ARCH),arm)
+LIBC_PIC_OBJS += $(PIC_DIR)/libusr_arm_aeabi.o
+endif
+ifneq ($(filter ppc arm,$(ARCH)),)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_ppc_float.o
 endif
 ifeq ($(ARCH),sparc64)
@@ -1219,6 +1255,10 @@ $(PIC_DIR)/libusr_context.o: user/libusr/context.S
 $(PIC_DIR)/libusr_div64.o: user/libusr/div64.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
+
+$(PIC_DIR)/libusr_arm_aeabi.o: user/libusr/arm_aeabi.S
+	@mkdir -p $(dir $@)
+	$(CXX) --target=$(USER_TRIPLE) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
 
 $(PIC_DIR)/libusr_ppc_float.o: user/libusr/ppc_float.cc
 	@mkdir -p $(dir $@)
@@ -2363,6 +2403,10 @@ $(KERN_DIR)/%.o: kern/%.cc $(KERN_HDRS)
 $(KERN_DIR)/div64.o: user/libusr/div64.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(KERN_DIR)/arm_aeabi.o: user/libusr/arm_aeabi.S
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) -c $< -o $@
 
 $(KERN_DIR)/sparc64_bits.o: user/libusr/sparc64_bits.cc
 	@mkdir -p $(dir $@)

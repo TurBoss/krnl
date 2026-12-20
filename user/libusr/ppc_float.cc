@@ -56,3 +56,14 @@ extern "C" uint64_t __fixunsdfdi(double value) {
 extern "C" uint64_t __fixunssfdi(float value) {
     return __fixunsdfdi(value);
 }
+
+#if defined(__arm__)
+extern "C" double __aeabi_l2d(int64_t v) __attribute__((alias("__floatdidf")));
+extern "C" double __aeabi_ul2d(uint64_t v) __attribute__((alias("__floatundidf")));
+extern "C" float __aeabi_l2f(int64_t v) __attribute__((alias("__floatdisf")));
+extern "C" float __aeabi_ul2f(uint64_t v) __attribute__((alias("__floatundisf")));
+extern "C" int64_t __aeabi_d2lz(double v) __attribute__((alias("__fixdfdi")));
+extern "C" int64_t __aeabi_f2lz(float v) __attribute__((alias("__fixsfdi")));
+extern "C" uint64_t __aeabi_d2ulz(double v) __attribute__((alias("__fixunsdfdi")));
+extern "C" uint64_t __aeabi_f2ulz(float v) __attribute__((alias("__fixunssfdi")));
+#endif

@@ -307,7 +307,7 @@ void registers() {
     if (!attach(p, ev)) return;
 #if defined(__x86_64__) || defined(__i386__)
     constexpr uint64_t kOpen = 0xCD5;
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(__arm__)
     constexpr uint64_t kOpen = 0xF0000000;
 #elif defined(__sparc__)
     constexpr uint64_t kOpen = 0xFF00000000;
@@ -730,6 +730,8 @@ void breaks_and_fork() {
             "int3"
 #elif defined(__aarch64__)
             "brk #7"
+#elif defined(__arm__)
+            "bkpt #7"
 #elif defined(__riscv)
             "ebreak"
 #elif defined(__powerpc__)
