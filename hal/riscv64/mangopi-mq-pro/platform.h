@@ -54,22 +54,12 @@ struct Platform {
             return;
         }
 
-        uint32_t kind = 0;
-        if (node.has_compatible("allwinner,sun20i-d1-mmc")) kind = abi::kPlatformSunxiMmc;
-        else if (node.has_compatible("allwinner,sun20i-d1-ehci") || node.has_compatible("generic-ehci"))
-            kind = abi::kPlatformEhci;
-        else if (node.has_compatible("allwinner,sun20i-d1-ohci") || node.has_compatible("generic-ohci"))
-            kind = abi::kPlatformOhci;
-        else if (node.has_compatible("allwinner,sun20i-d1-emac")) kind = abi::kPlatformSun8iEmac;
-        else if (node.has_compatible("allwinner,sun20i-d1-i2c") ||
-                 node.has_compatible("allwinner,sun6i-a31-i2c") ||
-                 node.has_compatible("marvell,mv64xxx-i2c"))
-            kind = abi::kPlatformSunxiTwi;
-        else return;
+        const uint32_t kind = hal::fdt::match_platform_kind(node);
+        if (kind == 0u) return;
 
         uint64_t base = 0, size = 0;
         uint32_t irq = 0;
-        if (!node.get_reg(0, base, size) || !base || !size || size > 0x10000) return;
+        if (!node.get_reg_phys(0, base, size) || !base || !size || size > 0x10000) return;
         // Only MMC0 is the microSD socket. MMC1 (0x04021000) is wired to the SDIO Wi-Fi module.
         if (kind == abi::kPlatformSunxiMmc && (base != kMmc0Base || size != 0x1000)) return;
         if (kind == abi::kPlatformEhci && base != kUsb0Ehci && base != kUsb1Ehci) return;

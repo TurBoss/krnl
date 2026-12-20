@@ -89,7 +89,6 @@ constexpr bool kRaspi4 = false;
 #endif
 #ifdef KRNL_RK3326_R36S
 constexpr bool kRk3326 = true;
-rk3326::BootFb g_rk_fb;
 #else
 constexpr bool kRk3326 = false;
 #endif
@@ -117,6 +116,7 @@ struct TrapFrame;
 struct alignas(64) Cpu {
     uint64_t stack_top; // read by hal_secondary_start with the MMU off
     uint64_t hw_id;     // MPIDR affinity
+    uint64_t release_addr; // DTB spin-table cpu-release-addr (0 if PSCI)
     uint32_t id;
     hal::AspaceId aspace;        // address space of the current task
     hal::AspaceId loaded_aspace; // address space in TTBR0
@@ -255,21 +255,18 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
     const uintptr_t reserved_end = ((reinterpret_cast<uintptr_t>(_kernel_end) - kDirectBase) + 0x1FFFFFu) & ~uintptr_t{0x1FFFFF};
     hal::fdt::FdtView fdt;
     if (hal::fdt::FdtView::parse(kDirectBase + dtb_addr, fdt)) {
+        (void)hal::fdt::discover_memory(fdt, reserved_end, [](uint64_t base, uint64_t size) {
+            g_mem.add(base, size);
+        });
+        hal::fdt::DiscoveredEcam ecam{};
+        if (!kPine && !kRaspi4 && !kRk3326 && hal::fdt::discover_ecam(fdt, ecam)) {
+            g_ecam_base = static_cast<uintptr_t>(ecam.base);
+            g_ecam_buses = ecam.buses;
+        }
         bool found_virtio = false;
         fdt.walk([&](const hal::fdt::Node& n) {
             if (!n.is_okay()) return;
-            if ((n.device_type && hal::fdt::detail::str_eq(n.device_type, "memory")) ||
-                (n.depth == 1 && hal::fdt::detail::str_starts_with(n.name, "memory"))) {
-                for (size_t i = 0; i < n.reg_count(); ++i) {
-                    uint64_t base = 0, size = 0;
-                    if (!n.get_reg(i, base, size) || size == 0) continue;
-                    const uint64_t end = base + size;
-                    if (end > reserved_end) {
-                        const uint64_t usable_base = base < reserved_end ? reserved_end : base;
-                        g_mem.add(usable_base, end - usable_base);
-                    }
-                }
-            } else if (n.has_compatible("arm,pl011")) {
+            if (n.has_compatible("arm,pl011")) {
                 uint64_t addr = 0, sz = 0;
                 if (!n.get_reg_phys(0, addr, sz) || !addr) return;
                 g_uart_base = kDirectBase + static_cast<uintptr_t>(addr);
@@ -653,8 +650,10 @@ void init_cpu_records(const hal::fdt::FdtView& fdt) {
         console_write(kMsg, sizeof(kMsg) - 1);
     }
     g_cpu[0].topo = nodes[0].topo;
+    g_cpu[0].release_addr = nodes[0].release_addr;
     (void)g_cpu.grow(n, g_mem, g_ram_end, [&](uint32_t c, Cpu& rec) {
         init_cpu_record(rec, c, nodes[c].hw_id);
+        rec.release_addr = nodes[c].release_addr;
         rec.topo = nodes[c].topo;
     });
 }
@@ -956,7 +955,7 @@ const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
         if (core == 0) return "invalid spin-table core";
         auto* slot = reinterpret_cast<volatile uint64_t*>(kDirectBase + hal_raspi4_cpu_pa_addr + core * 8u);
         *slot = ptr_phys(&c);
-        auto* spin = reinterpret_cast<volatile uint64_t*>(kDirectBase + 0xD8u + core * 8u);
+        auto* spin = reinterpret_cast<volatile uint64_t*>(kDirectBase + (c.release_addr ? c.release_addr : (0xD8u + core * 8u)));
         *spin = hal_raspi4_spin_entry_pa;
         asm volatile("dc cvac, %0; dc cvac, %1; dsb sy; sev" : : "r"(slot), "r"(spin) : "memory");
         return nullptr;
@@ -1233,11 +1232,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
             else if (uart.kind == hal::fdt::UartKind::kNs16550) g_console_kind = abi::kConsole16550Mmio;
             else g_console_kind = abi::kConsolePl011Mmio;
         }
-        if (!kPine && !kRaspi4 && !kRk3326) {
+        if (!kPine && !kRaspi4) {
             if (hal::fdt::discover_simple_fb(fdt, g_fdt_fb) && g_fdt_fb.base && g_fdt_fb.size) {
                 g_mem.reserve(g_fdt_fb.base, (g_fdt_fb.size + 4095u) & ~4095ULL);
             }
-            (void)hal::fdt::discover_platform_devices(fdt, g_fdt_devs, 32u, g_fdt_dev_count);
+            if (!kRk3326) (void)hal::fdt::discover_platform_devices(fdt, g_fdt_devs, 32u, g_fdt_dev_count);
         }
     }
 #ifdef KRNL_RASPI4B
@@ -1256,7 +1255,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         g_mem.reserve(g_raspi_fb.phys, (g_raspi_fb.size + 4095u) & ~4095ULL);
     }
     if (have_dtb) (void)g_raspi_pcie.init(kDirectBase, g_raspi_mbox, timer_now, timer_freq());
-    raspi4b::register_devices(have_dtb, g_raspi_mbox, kDirectBase);
+    raspi4b::register_devices(have_dtb ? &fdt : nullptr, g_raspi_mbox, kDirectBase);
     raspi4b::enable_pwm_audio(kDirectBase);
     raspi4b::enable_bsc1_gpio(kDirectBase);
     raspi4b::enable_spi0_gpio(kDirectBase);
@@ -1290,13 +1289,6 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     }
 #endif
 #ifdef KRNL_RK3326_R36S
-    if (have_dtb) {
-        fdt.for_each_reserved([](uint64_t base, uint64_t size) { g_mem.reserve(base, size); });
-        g_rk_fb.discover(fdt);
-        if (g_rk_fb.phys && g_rk_fb.size) {
-            g_mem.reserve(g_rk_fb.phys, (g_rk_fb.size + 4095u) & ~4095ULL);
-        }
-    }
     g_mem.clip(rk3326::kMmioStart);
 #endif
     map_ram();
@@ -1323,7 +1315,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
     asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
     if (have_dtb) {
         g_psci.init(fdt, g_mem, g_ram_end);
-        if (g_psci.available()) init_cpu_records(fdt);
+        if (g_psci.available() || kRaspi4) init_cpu_records(fdt);
     }
 #ifdef KRNL_RASPI4B
     if (!g_psci.available() && g_cpu.count() == 1) {
@@ -1458,12 +1450,6 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .fb_height = g_raspi_fb.height,
         .fb_pitch = g_raspi_fb.pitch,
         .fb_bpp = g_raspi_fb.bpp,
-#elif defined(KRNL_RK3326_R36S)
-        .fb_phys = g_rk_fb.phys,
-        .fb_width = g_rk_fb.width,
-        .fb_height = g_rk_fb.height,
-        .fb_pitch = g_rk_fb.pitch,
-        .fb_bpp = g_rk_fb.bpp,
 #else
         .fb_phys = g_fdt_fb.found ? g_fdt_fb.base : 0,
         .fb_width = g_fdt_fb.width,
@@ -1485,11 +1471,11 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .dma_limit = g_dma_end,
 #elif defined(KRNL_RASPI4B)
         .platform_devices = raspi4b::g_devices,
-        .platform_device_count = raspi4b::g_device_count,
+        .platform_device_count = static_cast<uint32_t>(raspi4b::g_device_count),
         .dma_limit = g_dma_end,
 #elif defined(KRNL_RK3326_R36S)
         .platform_devices = rk3326::g_devices,
-        .platform_device_count = rk3326::g_device_count,
+        .platform_device_count = static_cast<uint32_t>(rk3326::g_device_count),
         .dma_limit = g_dma_end,
 #else
         .platform_devices = g_fdt_dev_count ? g_fdt_devs : nullptr,

@@ -6,8 +6,10 @@
 
 #include "abi/platform.h"
 #include "hal/bcm_mbox.h"
+#include "hal/fdt.h"
 #include "hal/hal.h"
 #include "../../common/bcm_pm.h"
+#include "../../common/fdt_platform.h"
 #include "../../common/pl011.h"
 
 namespace raspi4b {
@@ -152,25 +154,36 @@ inline void enable_pwm_audio(uintptr_t direct_base) {
 }
 
 inline hal::PlatformDevice g_devices[16]{};
-inline uint32_t g_device_count = 0;
+inline size_t g_device_count = 0;
 
-inline void register_devices(bool have_dtb, Mailbox& mbox, uintptr_t direct_base) {
+inline void add_if_missing(const hal::PlatformDevice& dev) {
+    for (size_t i = 0; i < g_device_count; ++i) {
+        if (g_devices[i].kind == dev.kind && g_devices[i].phys == dev.phys) return;
+    }
+    if (g_device_count < 16u) g_devices[g_device_count++] = dev;
+}
+
+inline void register_devices(const hal::fdt::FdtView* fdt, Mailbox& mbox, uintptr_t direct_base) {
     g_device_count = 0;
-    g_devices[g_device_count++] = {.phys = kEmmc2Phys,   .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci};
-    g_devices[g_device_count++] = {.phys = kSdhciPhys,   .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci};
-    g_devices[g_device_count++] = {.phys = kDwc2Phys,    .size = 0x11000u, .irq = kDwc2Irq,  .kind = abi::kPlatformDwc2};
-    g_devices[g_device_count++] = {.phys = kPwm1Phys,    .size = 0x1000u,  .irq = 0u,        .kind = abi::kPlatformBcmPwmAudio, .clock_khz = 54000u};
-    g_devices[g_device_count++] = {.phys = kSdhciPhys,   .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformBcmSdioWifi};
-    g_devices[g_device_count++] = {.phys = kBtUartPhys,  .size = 0x1000u,  .irq = kUartIrq,  .kind = abi::kPlatformBcmBtUart};
-    g_devices[g_device_count++] = {.phys = kBsc1Phys,    .size = 0x1000u,  .irq = kI2cIrq,   .kind = abi::kPlatformBcmI2c};
-    g_devices[g_device_count++] = {.phys = kHdmiDdcPhys, .size = 0x1000u,  .irq = kI2cIrq,   .kind = abi::kPlatformBcmI2c};
-    g_devices[g_device_count++] = {.phys = kSpi0Phys,    .size = 0x1000u,  .irq = kSpiIrq,   .kind = abi::kPlatformBcmSpi};
-    g_devices[g_device_count++] = {.phys = kMboxPhys,    .size = 0x1000u,  .irq = 0u,        .kind = abi::kPlatformBcmThermal};
-    g_devices[g_device_count++] = {.phys = kMboxPhys,    .size = 0x1000u,  .irq = 0u,        .kind = abi::kPlatformBcmVc4Disp};
-    if (have_dtb) {
-        auto& genet = g_devices[g_device_count++];
-        genet = {.phys = kGenetPhys, .size = 0x10000u, .irq = kGenetIrq, .kind = abi::kPlatformBcmGenet};
+    if (fdt) {
+        (void)hal::fdt::discover_platform_devices(*fdt, g_devices, 16u, g_device_count);
+    }
+    // Append BCM2711 mailbox-backed devices and no-DTB (QEMU) fallbacks if absent.
+    add_if_missing({.phys = kEmmc2Phys,   .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci});
+    add_if_missing({.phys = kSdhciPhys,   .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci});
+    add_if_missing({.phys = kDwc2Phys,    .size = 0x11000u, .irq = kDwc2Irq,  .kind = abi::kPlatformDwc2});
+    add_if_missing({.phys = kPwm1Phys,    .size = 0x1000u,  .irq = 0u,        .kind = abi::kPlatformBcmPwmAudio, .clock_khz = 54000u});
+    add_if_missing({.phys = kSdhciPhys,   .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformBcmSdioWifi});
+    add_if_missing({.phys = kBtUartPhys,  .size = 0x1000u,  .irq = kUartIrq,  .kind = abi::kPlatformBcmBtUart});
+    add_if_missing({.phys = kBsc1Phys,    .size = 0x1000u,  .irq = kI2cIrq,   .kind = abi::kPlatformBcmI2c});
+    add_if_missing({.phys = kHdmiDdcPhys, .size = 0x1000u,  .irq = kI2cIrq,   .kind = abi::kPlatformBcmI2c});
+    add_if_missing({.phys = kSpi0Phys,    .size = 0x1000u,  .irq = kSpiIrq,   .kind = abi::kPlatformBcmSpi});
+    add_if_missing({.phys = kMboxPhys,    .size = 0x1000u,  .irq = 0u,        .kind = abi::kPlatformBcmThermal});
+    add_if_missing({.phys = kMboxPhys,    .size = 0x1000u,  .irq = 0u,        .kind = abi::kPlatformBcmVc4Disp});
+    if (fdt) {
+        hal::PlatformDevice genet{.phys = kGenetPhys, .size = 0x10000u, .irq = kGenetIrq, .kind = abi::kPlatformBcmGenet};
         (void)mbox.query_mac_address(direct_base, genet.mac);
+        add_if_missing(genet);
     }
 }
 

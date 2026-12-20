@@ -61,8 +61,39 @@ struct DiscoveredIntc {
 struct DiscoveredEcam {
     uint64_t base = 0;
     uint64_t size = 0;
+    uint32_t buses = 0;
+    uint64_t io_cpu = 0;
+    uint64_t io_bus = 0;
+    uint64_t io_size = 0;
+    uint64_t mem_cpu = 0;
+    uint64_t mem_bus = 0;
+    uint64_t mem_size = 0;
     bool found = false;
 };
+
+// Walk all /memory nodes and emit usable RAM ranges above `reserved_end`.
+template <typename OnRegion>
+inline bool discover_memory(const FdtView& fdt, uint64_t reserved_end, OnRegion&& on_region) {
+    bool found = false;
+    fdt.walk([&](const Node& n) {
+        if (!n.is_okay()) return;
+        if (!((n.device_type && detail::str_eq(n.device_type, "memory")) ||
+              (n.depth == 1 && detail::str_starts_with(n.name, "memory")))) {
+            return;
+        }
+        for (size_t i = 0; i < n.reg_count(); ++i) {
+            uint64_t base = 0, size = 0;
+            if (!n.get_reg_phys(i, base, size) || size == 0) continue;
+            const uint64_t end = base + size;
+            if (end > reserved_end) {
+                const uint64_t usable_base = base < reserved_end ? reserved_end : base;
+                on_region(usable_base, end - usable_base);
+                found = true;
+            }
+        }
+    });
+    return found;
+}
 
 inline UartKind classify_uart(const Node& n) {
     if (n.has_compatible("arm,pl011") || n.has_compatible("arm,primecell")) {
@@ -183,6 +214,29 @@ inline bool discover_ecam(const FdtView& fdt, DiscoveredEcam& out) {
         if (!n.get_reg_phys(0, base, size) || !base || !size) return;
         out.base = base;
         out.size = size;
+        out.buses = (size >> 20) < 256u ? static_cast<uint32_t>(size >> 20) : 256u;
+
+        // Decode 3-cell PCI `ranges` (phys.hi space code in bits [25:24]: 1=I/O, 2=MEM32, 3=MEM64).
+        if (n.has_ranges && n.ranges_data && n.addr_cells == 3u) {
+            const uint32_t stride = (n.addr_cells + n.parent_addr_cells + n.size_cells) * 4u;
+            const size_t count = stride ? static_cast<size_t>(n.ranges_len / stride) : 0u;
+            for (size_t i = 0; i < count; ++i) {
+                const uint8_t* p = n.ranges_data + i * stride;
+                const uint32_t space = (abi::rd_be32(p) >> 24) & 0x3u;
+                uint64_t child = 0, par = 0, sz = 0;
+                if (!n.get_range(i, child, par, sz) || !sz) continue;
+                const uint64_t cpu_addr = n.translate_addr(par);
+                if (space == 1u && !out.io_size) {
+                    out.io_bus = child;
+                    out.io_cpu = cpu_addr;
+                    out.io_size = sz;
+                } else if ((space == 2u || space == 3u) && sz > out.mem_size) {
+                    out.mem_bus = child;
+                    out.mem_cpu = cpu_addr;
+                    out.mem_size = sz;
+                }
+            }
+        }
         out.found = true;
     });
     return out.found;
@@ -197,11 +251,14 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     // USB Host Controllers
     {"generic-ohci",                  abi::kPlatformOhci},
     {"allwinner,sun4i-a10-ohci",      abi::kPlatformOhci},
+    {"allwinner,sun20i-d1-ohci",      abi::kPlatformOhci},
     {"generic-ehci",                  abi::kPlatformEhci},
     {"allwinner,sun4i-a10-ehci",      abi::kPlatformEhci},
+    {"allwinner,sun20i-d1-ehci",      abi::kPlatformEhci},
     {"snps,dwc2",                     abi::kPlatformDwc2},
     {"brcm,bcm2835-usb",              abi::kPlatformDwc2},
     {"rockchip,rk3066-usb",           abi::kPlatformDwc2},
+    {"rockchip,rk3326-usb",           abi::kPlatformDwc2},
 
     // MMC / SDHCI / DW-MMC
     {"allwinner,sun50i-a64-mmc",      abi::kPlatformSunxiMmc},
@@ -245,6 +302,7 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"brcm,bcm2711-thermal",          abi::kPlatformBcmThermal},
     {"allwinner,sun6i-a31-i2c",       abi::kPlatformSunxiTwi},
     {"allwinner,sun20i-d1-i2c",       abi::kPlatformSunxiTwi},
+    {"marvell,mv64xxx-i2c",           abi::kPlatformSunxiTwi},
     {"rockchip,px30-i2s-tdm",         abi::kPlatformRk817Audio},
     {"rockchip,rk3066-i2s",           abi::kPlatformRk817Audio},
     {"rockchip,rk3399-i2c",           abi::kPlatformRk817Audio},

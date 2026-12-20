@@ -90,6 +90,10 @@ struct Node {
     uint32_t       ranges_len        = 0;
     bool           has_ranges        = false;
 
+    const uint8_t* dma_ranges_data   = nullptr;
+    uint32_t       dma_ranges_len    = 0;
+    bool           has_dma_ranges    = false;
+
     const uint8_t* interrupts_data   = nullptr;
     uint32_t       interrupts_len    = 0;
 
@@ -130,6 +134,15 @@ struct Node {
         uint32_t len = 0;
         const uint8_t* p = prop(want, &len);
         return p && len >= 4u ? abi::rd_be32(p) : fallback;
+    }
+
+    uint64_t prop_u64(const char* want, uint64_t fallback = 0) const {
+        uint32_t len = 0;
+        const uint8_t* p = prop(want, &len);
+        if (!p) return fallback;
+        if (len >= 8u) return abi::rd_be64(p);
+        if (len >= 4u) return abi::rd_be32(p);
+        return fallback;
     }
 
     const char* prop_str(const char* want) const {
@@ -244,6 +257,46 @@ struct Node {
         if (!get_reg(idx, raw, out_size)) return false;
         out_addr = translate_addr(raw);
         return true;
+    }
+
+    // dma-ranges tuple helpers: (dma-bus-address, cpu-parent-address, length).
+    size_t dma_ranges_count() const {
+        if (!has_dma_ranges || !dma_ranges_data || dma_ranges_len == 0) return 0;
+        if (addr_cells == 0 || addr_cells > 4 || parent_addr_cells == 0 ||
+            parent_addr_cells > 4 || size_cells == 0 || size_cells > 2) {
+            return 0;
+        }
+        const uint32_t stride = (addr_cells + parent_addr_cells + size_cells) * 4u;
+        return stride ? static_cast<size_t>(dma_ranges_len / stride) : 0u;
+    }
+
+    bool get_dma_range(size_t idx, uint64_t& out_dma, uint64_t& out_cpu, uint64_t& out_size) const {
+        if (idx >= dma_ranges_count()) return false;
+        const uint32_t stride = (addr_cells + parent_addr_cells + size_cells) * 4u;
+        const uint8_t* p = dma_ranges_data + idx * stride;
+        out_dma = (addr_cells == 3) ? detail::read_cells(p + 4u, 2u) : detail::read_cells(p, addr_cells > 2 ? 2u : addr_cells);
+        p += addr_cells * 4u;
+        out_cpu = (parent_addr_cells == 3) ? detail::read_cells(p + 4u, 2u) : detail::read_cells(p, parent_addr_cells > 2 ? 2u : parent_addr_cells);
+        p += parent_addr_cells * 4u;
+        out_size = detail::read_cells(p, size_cells);
+        return true;
+    }
+
+    // Translate a CPU physical address into this device's DMA bus address via ancestor `dma-ranges`.
+    uint64_t translate_dma_addr(uint64_t cpu_addr) const {
+        for (const Node* p = parent; p != nullptr; p = p->parent) {
+            if (!p->has_dma_ranges || p->dma_ranges_len == 0u) continue;
+            const size_t n = p->dma_ranges_count();
+            for (size_t i = 0; i < n; ++i) {
+                uint64_t dma = 0, cpu = 0, sz = 0;
+                if (p->get_dma_range(i, dma, cpu, sz) && sz > 0u &&
+                    cpu_addr >= cpu && (cpu_addr - cpu) < sz) {
+                    cpu_addr = dma + (cpu_addr - cpu);
+                    break;
+                }
+            }
+        }
+        return cpu_addr;
     }
 
     // ranges tuple helper: (child-bus-address, parent-bus-address, length).
@@ -473,6 +526,10 @@ public:
                     n.ranges_data = pdata;
                     n.ranges_len  = plen;
                     n.has_ranges  = true;
+                } else if (detail::str_eq(pname, "dma-ranges")) {
+                    n.dma_ranges_data = pdata;
+                    n.dma_ranges_len  = plen;
+                    n.has_dma_ranges  = true;
                 } else if (detail::str_eq(pname, "interrupts")) {
                     n.interrupts_data = pdata;
                     n.interrupts_len  = plen;

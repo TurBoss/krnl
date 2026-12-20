@@ -20,24 +20,40 @@ inline uint32_t count_cpus(const FdtView& fdt) {
     return n;
 }
 
+enum class CpuEnableMethod : uint8_t {
+    kUnknown = 0,
+    kPsci,
+    kSpinTable,
+    kSbi,
+};
+
 struct CpuNode {
     uint64_t hw_id; // MPIDR affinity or hart id
+    uint64_t release_addr; // spin-table cpu-release-addr (0 if unused)
     uint32_t phandle;
+    CpuEnableMethod enable_method;
     CpuTopology topo;
 };
 
 // Fills cpus with the usable CPUs, boot_hw_id first. cap is count_cpus() + 1; returns the number written.
 inline uint32_t list_cpus(const FdtView& fdt, uint64_t boot_hw_id, CpuNode* cpus, uint32_t cap) {
     uint32_t n = 0;
-    cpus[n++] = CpuNode{.hw_id = boot_hw_id, .phandle = 0, .topo = {}};
+    cpus[n++] = CpuNode{.hw_id = boot_hw_id, .release_addr = 0, .phandle = 0, .enable_method = CpuEnableMethod::kUnknown, .topo = {}};
     fdt.walk([&](const Node& node) {
         uint64_t id = 0, size = 0;
         if (!is_cpu_node(node) || !node.is_okay() || !node.get_reg(0, id, size)) return;
         uint32_t i = 0;
         while (i < n && cpus[i].hw_id != id) ++i;
         if (i == cap) return;
-        if (i == n) cpus[n++] = CpuNode{.hw_id = id, .phandle = 0, .topo = {}};
+        if (i == n) cpus[n++] = CpuNode{.hw_id = id, .release_addr = 0, .phandle = 0, .enable_method = CpuEnableMethod::kUnknown, .topo = {}};
         cpus[i].phandle = node.phandle;
+        cpus[i].release_addr = node.prop_u64("cpu-release-addr", 0u);
+        if (const char* m = node.prop_str("enable-method")) {
+            if (detail::str_eq(m, "psci")) cpus[i].enable_method = CpuEnableMethod::kPsci;
+            else if (detail::str_eq(m, "spin-table") || detail::str_eq(m, "fsl,e500-spin-table"))
+                cpus[i].enable_method = CpuEnableMethod::kSpinTable;
+            else if (detail::str_eq(m, "sbi")) cpus[i].enable_method = CpuEnableMethod::kSbi;
+        }
     });
 
     // cpu-map: optional sockets, nested clusters, cores and optional threads; nodes are visited in pre-order.

@@ -163,14 +163,15 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
             if (n.get_reg_phys(0, addr, size) && addr != 0) hw.plic_base = static_cast<uintptr_t>(addr);
             if (n.irq_count != 0) hw.plic_irqs = n.irq_count < 1023u ? n.irq_count : 1023u;
             plic_pairs = n.prop("interrupts-extended", &plic_len);
-        } else if (n.has_compatible("pci-host-ecam-generic")) {
-            if (!n.get_reg_phys(0, addr, size) || addr == 0) return;
-            hw.ecam_base = static_cast<uintptr_t>(addr);
-            hw.ecam_buses = (size >> 20) < 256u ? static_cast<uint32_t>(size >> 20) : 256u;
         } else if (board_node) {
             board_node(n);
         }
     });
+    hal::fdt::DiscoveredEcam ecam{};
+    if (hal::fdt::discover_ecam(fdt, ecam)) {
+        hw.ecam_base = static_cast<uintptr_t>(ecam.base);
+        hw.ecam_buses = ecam.buses;
+    }
     hw.cpu_features = found_boot ? common : 0;
     hw.vector = found_boot && all_vector;
     if (found_boot) hw.vector_07 = !hw.vector && all_vector_07;
