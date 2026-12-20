@@ -556,8 +556,7 @@ bool xhci_irq_ack(UsbHcd* hcd) {
 
 bool xhci_irq_enable(UsbHcd* hcd, uint32_t irq) {
     auto* x = self(hcd);
-    if (!irq || usr::ring_call(*hcd->ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 214)) != 0) return false;
-    hcd->irq_id = irq;
+    if (!usb_claim_irq(hcd, irq)) return false;
     w32(x->rt + 0x20u, 3u);                // IMAN.IE, clear IP
     w32(x->op, mm32(x->op) | (1u << 2));   // USBCMD.INTE
     return true;

@@ -1,0 +1,107 @@
+// Shared SD Host Controller (SDHCI v2/v3) register offsets, bitmasks, and command helpers
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+#pragma once
+
+#include <stdint.h>
+
+#include "abi/endian.h"
+
+namespace usr {
+
+// Standard SDHCI register offsets (32-bit aligned accesses for widest hardware compatibility,
+// including BCM2835/2711 Arasan SDHCI which requires 32-bit MMIO reads/writes).
+namespace sdhci {
+
+constexpr uint32_t kRegSdmaAddr    = 0x00u;
+constexpr uint32_t kRegBlkSizeCnt  = 0x04u; // [15:0]=BLKSIZE (with [14:12]=SDMA boundary), [31:16]=BLKCNT
+constexpr uint32_t kRegArg1        = 0x08u;
+constexpr uint32_t kRegXferCmd     = 0x0Cu; // [15:0]=XFER_MODE, [31:16]=CMD
+constexpr uint32_t kRegResp0       = 0x10u;
+constexpr uint32_t kRegResp1       = 0x14u;
+constexpr uint32_t kRegResp2       = 0x18u;
+constexpr uint32_t kRegResp3       = 0x1Cu;
+constexpr uint32_t kRegDataPort    = 0x20u;
+constexpr uint32_t kRegPresent     = 0x24u;
+constexpr uint32_t kRegHostPwr     = 0x28u; // [7:0]=HOST_CTRL1, [15:8]=PWR_CTRL
+constexpr uint32_t kRegClkToutRst  = 0x2Cu; // [15:0]=CLK_CTRL, [23:16]=TIMEOUT, [31:24]=SW_RESET
+constexpr uint32_t kRegIntStatus   = 0x30u;
+constexpr uint32_t kRegIntStatEn   = 0x34u;
+constexpr uint32_t kRegIntSigEn    = 0x38u;
+constexpr uint32_t kRegCaps0       = 0x40u; // bit 22 = SDMA support
+
+// PRESENT_STATE bits
+constexpr uint32_t kPresCmdInhibit = 1u << 0;
+constexpr uint32_t kPresDatInhibit = 1u << 1;
+
+// INT_STATUS bits
+constexpr uint32_t kIntCmdDone     = 1u << 0;
+constexpr uint32_t kIntXferDone    = 1u << 1;
+constexpr uint32_t kIntDma         = 1u << 3;
+constexpr uint32_t kIntBufWrReady  = 1u << 4;
+constexpr uint32_t kIntBufRdReady  = 1u << 5;
+constexpr uint32_t kIntErrMask     = 0xFFFF8000u;
+
+// XFER_MODE bits (low 16 bits of kRegXferCmd)
+constexpr uint32_t kXferDmaEn      = 1u << 0;
+constexpr uint32_t kXferBlkCntEn   = 1u << 1;
+constexpr uint32_t kXferAutoCmd12  = 1u << 2;
+constexpr uint32_t kXferRead       = 1u << 4;
+constexpr uint32_t kXferMultiBlk   = 1u << 5;
+
+// CMD bits (high 16 bits of kRegXferCmd)
+constexpr uint32_t kCmdRespNone    = 0u << 16;
+constexpr uint32_t kCmdResp136     = 1u << 16;
+constexpr uint32_t kCmdResp48      = 2u << 16;
+constexpr uint32_t kCmdResp48Busy  = 3u << 16;
+constexpr uint32_t kCmdCrcCheck    = 1u << 19;
+constexpr uint32_t kCmdIdxCheck    = 1u << 20;
+constexpr uint32_t kCmdDataPresent = 1u << 21;
+
+} // namespace sdhci
+
+struct SdhciRegs {
+    volatile uint32_t* regs = nullptr;
+
+    uint32_t r32(uint32_t off) const { return abi::le32_to_cpu(regs[off / 4u]); }
+    void w32(uint32_t off, uint32_t v) { regs[off / 4u] = abi::cpu_to_le32(v); }
+
+    bool wait_clear(uint32_t off, uint32_t mask, uint32_t loops = 200000u) const {
+        for (uint32_t i = 0; i < loops; ++i) {
+            if ((r32(off) & mask) == 0u) return true;
+        }
+        return false;
+    }
+
+    bool wait_set(uint32_t off, uint32_t mask, uint32_t loops = 200000u) const {
+        for (uint32_t i = 0; i < loops; ++i) {
+            const uint32_t v = r32(off);
+            if (v & sdhci::kIntErrMask) return false;
+            if ((v & mask) == mask) return true;
+        }
+        return false;
+    }
+
+    bool cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint32_t* r0 = nullptr, uint32_t* r1 = nullptr,
+             uint32_t* r2 = nullptr, uint32_t* r3 = nullptr) {
+        const uint32_t inhibit = sdhci::kPresCmdInhibit | ((flags & sdhci::kCmdDataPresent) ? sdhci::kPresDatInhibit : 0u);
+        if (!wait_clear(sdhci::kRegPresent, inhibit)) return false;
+
+        w32(sdhci::kRegIntStatus, 0xFFFFFFFFu);
+        w32(sdhci::kRegArg1, arg);
+        w32(sdhci::kRegXferCmd, ((idx & 0x3Fu) << 24) | flags);
+
+        if (!wait_set(sdhci::kRegIntStatus, sdhci::kIntCmdDone)) {
+            w32(sdhci::kRegIntStatus, 0xFFFFFFFFu);
+            return false;
+        }
+        w32(sdhci::kRegIntStatus, sdhci::kIntCmdDone);
+        if (r0) *r0 = r32(sdhci::kRegResp0);
+        if (r1) *r1 = r32(sdhci::kRegResp1);
+        if (r2) *r2 = r32(sdhci::kRegResp2);
+        if (r3) *r3 = r32(sdhci::kRegResp3);
+        return true;
+    }
+};
+
+} // namespace usr

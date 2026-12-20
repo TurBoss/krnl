@@ -126,22 +126,6 @@ void dma_clflush_range(const Ath9kDev* d, const volatile void* ptr, size_t len) 
 #endif
 }
 
-uint32_t pci_cfg_read32(abi::IoRing& ring, uint32_t bdf, uint32_t reg) {
-    uint32_t val = 0;
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&val), sizeof(val), 4, 115);
-    q.aux[0] = bdf;
-    q.aux[1] = reg;
-    return usr::ring_call(ring, q) == 0 ? val : 0xFFFFFFFFu;
-}
-
-void pci_cfg_write_masked(abi::IoRing& ring, uint32_t bdf, uint32_t reg, uint32_t mask, uint32_t value) {
-    abi::PciCfgWrite w{value, mask};
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), abi::kDevMapPciCfgWrite, 116);
-    q.aux[0] = bdf;
-    q.aux[1] = reg;
-    (void)usr::ring_call(ring, q);
-}
-
 bool wait_reg(uintptr_t b, uintptr_t reg, uint32_t mask, uint32_t val, uint32_t timeout_us) {
     for (uint32_t i = 0; i < timeout_us; i += 10u) {
         if ((r32(b, reg) & mask) == val) return true;
@@ -227,16 +211,7 @@ void ath9k_read_eeprom(Ath9kDev* d) {
     }
 
     // Validate MAC (not all-zero, not all-FF, not multicast)
-    bool all0 = true, allf = true;
-    for (int i = 0; i < 6; ++i) {
-        all0 &= (d->mac[i] == 0x00u);
-        allf &= (d->mac[i] == 0xFFu);
-    }
-    if (all0 || allf || (d->mac[0] & 1u)) {
-        // Fallback locally-administered MAC
-        d->mac[0] = 0x02; d->mac[1] = 0x03; d->mac[2] = 0x7F;
-        d->mac[3] = 0x92; d->mac[4] = 0x80; d->mac[5] = 0x2A;
-    }
+    if (!nic_mac_valid(d->mac)) nic_set_fallback_mac(d->mac, 0x2Au);
 
     // Read opCapFlags (base+3 low byte: bit 0 = AR5416_OPFLAGS_11A for 5 GHz)
     uint16_t op_misc = 0;
@@ -868,23 +843,12 @@ NicDev* probe_ath9k_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     usr::pci_dma_on(ring, bdf);
-    d->pci_cmd = static_cast<uint16_t>(pci_cfg_read32(ring, bdf, 0x04u) & 0xFFFFu);
+    uint32_t pci_cmd32 = 0xFFFFFFFFu;
+    (void)usr::pci_cfg_read32(ring, bdf, 0x04u, &pci_cmd32);
+    d->pci_cmd = static_cast<uint16_t>(pci_cmd32 & 0xFFFFu);
 
     // Clear PCIe Enable No Snoop (DEVCTL bit 11) so RX/TX DMA is cache-coherent on Atom/x86
-    uint16_t devctl_val = 0xFFFFu;
-    uint8_t cp = static_cast<uint8_t>(pci_cfg_read32(ring, bdf, 0x34u) & 0xFCu);
-    for (uint32_t step = 0; step < 32u && cp >= 0x40u; ++step) {
-        const uint32_t cap = pci_cfg_read32(ring, bdf, cp);
-        if (cap == 0xFFFFFFFFu) break;
-        if ((cap & 0xFFu) == 0x10u) {
-            pci_cfg_write_masked(ring, bdf, static_cast<uint32_t>(cp + 8u), 1u << 11, 0u);
-            devctl_val = static_cast<uint16_t>(pci_cfg_read32(ring, bdf, static_cast<uint32_t>(cp + 8u)) & 0xFFFFu);
-            break;
-        }
-        const uint8_t next = static_cast<uint8_t>((cap >> 8) & 0xFCu);
-        if (next == 0u || next == cp) break;
-        cp = next;
-    }
+    const uint16_t devctl_val = usr::pci_clear_no_snoop(ring, bdf);
 
     if (!ath9k_wakeup(mmio) || !ath9k_chip_reset(mmio)) {
         usr::KlogLine(ring).s("ath9k: wakeup/reset failed");

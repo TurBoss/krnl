@@ -102,7 +102,6 @@ void rhine_kick_tx(NicRhine* d) {
 void rhine_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, size_t len) {
     auto* d = reinterpret_cast<NicRhine*>(self);
     if (!frame || len == 0 || len > 1514u) return;
-    const size_t send_len = (len < 60u) ? 60u : len;
 
     const uint32_t idx = d->tx_idx;
     volatile RhineDesc& td = d->tx_ring[idx];
@@ -111,12 +110,10 @@ void rhine_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, s
     }
     if ((abi::le32_to_cpu(td.status) & kDescOwn) != 0) return;
 
-    uint8_t* tx_slot = d->tx_bufs + static_cast<size_t>(idx) * kTxBufStride;
-    nic_fast_copy(tx_slot, frame, len);
-    for (size_t i = len; i < send_len; ++i) tx_slot[i] = 0;
+    const uint32_t send_len = nic_copy_pad_tx(d->tx_bufs + static_cast<size_t>(idx) * kTxBufStride, frame, len);
 
     td.addr   = abi::cpu_to_le32(static_cast<uint32_t>(d->tx_dma_pa + static_cast<uint64_t>(idx) * kTxBufStride));
-    td.ctrl   = abi::cpu_to_le32(static_cast<uint32_t>(send_len) | kDescChain | kTxCtrlStp | kTxCtrlEdp | kTxCtrlIc);
+    td.ctrl   = abi::cpu_to_le32(send_len | kDescChain | kTxCtrlStp | kTxCtrlEdp | kTxCtrlIc);
     nic_mb();
     td.status = abi::cpu_to_le32(kDescOwn);
     nic_mb();
@@ -217,18 +214,11 @@ NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.w8(kRegEecsr, 0x20u);
     for (int t = 0; t < 200000 && (d.r8(kRegEecsr) & 0x20u) != 0; ++t) nic_mb();
 
-    bool mac_nonzero = false;
-    for (size_t i = 0; i < 6; ++i) {
-        d.base.mac[i] = d.r8(kRegPar0 + i);
-        if (d.base.mac[i] != 0 && d.base.mac[i] != 0xFFu) mac_nonzero = true;
-    }
-    if (!mac_nonzero) {
+    for (size_t i = 0; i < 6; ++i) d.base.mac[i] = d.r8(kRegPar0 + i);
+    if (!nic_mac_valid(d.base.mac)) {
         // Fallback locally administered MAC if EEPROM is blank
-        static constexpr uint8_t kFallbackMac[6] = {0x52, 0x54, 0x00, 0x11, 0x06, 0x65};
-        for (size_t i = 0; i < 6; ++i) {
-            d.base.mac[i] = kFallbackMac[i];
-            d.w8(kRegPar0 + i, kFallbackMac[i]);
-        }
+        nic_set_fallback_mac(d.base.mac, 0x65u);
+        for (size_t i = 0; i < 6; ++i) d.w8(kRegPar0 + i, d.base.mac[i]);
     }
 
     // 4. Allocate 16 KiB contiguous <4 GiB DMA memory for RX buffers + descriptor rings,

@@ -339,9 +339,7 @@ bool dwc2_port_reset(UsbHcd* base, uint8_t port, UsbSpeed* out_speed) {
 
 bool dwc2_irq_enable(UsbHcd* base, uint32_t irq) {
     auto* d = static_cast<Dwc2Hcd*>(base);
-    if (!irq) return false;
-    if (usr::ring_call(*d->ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 210)) != 0) return false;
-    d->irq_id = irq;
+    if (!usb_claim_irq(base, irq)) return false;
     d->w32(kGIntMsk, kGIntPrtInt | kGIntHChInt);
     d->w32(kGAhbCfg, d->r32(kGAhbCfg) | kGAhbGlblIntr);
     return true;

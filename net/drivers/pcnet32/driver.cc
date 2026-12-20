@@ -211,7 +211,6 @@ int32_t pcnet32_set_promisc(NicDev* self, abi::IoRing&, bool on) {
 void pcnet32_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, size_t len) {
     auto* d = reinterpret_cast<NicPcnet32*>(self);
     if (!frame || len == 0 || len > 1514u) return;
-    const size_t send_len = (len < 60u) ? 60u : len;
 
     const uint32_t idx = d->tx_idx;
     volatile PcnetTxDesc32& td = d->tx_ring[idx];
@@ -220,9 +219,7 @@ void pcnet32_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame,
     }
     if ((abi::le16_to_cpu(td.status) & kDescOwn) != 0u) return;
 
-    uint8_t* tx_slot = d->tx_bufs + static_cast<size_t>(idx) * kTxBufStride;
-    nic_fast_copy(tx_slot, frame, len);
-    for (size_t i = len; i < send_len; ++i) tx_slot[i] = 0;
+    const uint32_t send_len = nic_copy_pad_tx(d->tx_bufs + static_cast<size_t>(idx) * kTxBufStride, frame, len);
 
     td.bcnt = abi::cpu_to_le16(pcnet_encode_bcnt(send_len));
     td.misc = 0;
@@ -337,14 +334,7 @@ NicDev* probe_pcnet32_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.mac[4] = static_cast<uint8_t>(aprom4 & 0xFFu);
     d.base.mac[5] = static_cast<uint8_t>((aprom4 >> 8) & 0xFFu);
 
-    bool mac_valid = false;
-    for (size_t i = 0; i < 6; ++i) {
-        if (d.base.mac[i] != 0u && d.base.mac[i] != 0xFFu) mac_valid = true;
-    }
-    if (!mac_valid) {
-        static constexpr uint8_t kFallbackMac[6] = {0x52, 0x54, 0x00, 0x10, 0x22, 0x20};
-        for (size_t i = 0; i < 6; ++i) d.base.mac[i] = kFallbackMac[i];
-    }
+    if (!nic_mac_valid(d.base.mac)) nic_set_fallback_mac(d.base.mac, 0x20u);
 
     // 3. Configure SWSTYLE=2 (32-bit PCnet-PCI descriptors) and ASEL (auto-select media).
     d.write_bcr(kBcr20, kBcr20SwStyle2);

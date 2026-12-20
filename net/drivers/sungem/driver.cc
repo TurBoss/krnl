@@ -114,11 +114,8 @@ void sungem_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, 
     }
     if (in_flight >= kTxBufSlots) return;
 
-    const size_t tx_len = (len < 60u) ? 60u : len;
     const uint32_t buf_idx = slot & (kTxBufSlots - 1u);
-    uint8_t* dst = d->tx_buf + static_cast<size_t>(buf_idx) * kTxBufStride;
-    nic_fast_copy(dst, frame, len);
-    for (size_t i = len; i < tx_len; ++i) dst[i] = 0;
+    const uint32_t tx_len = nic_copy_pad_tx(d->tx_buf + static_cast<size_t>(buf_idx) * kTxBufStride, frame, len);
 
     const uint32_t next = (slot + 1u) & (kRingEntries - 1u);
     d->tx_ring[slot].buffer      = abi::cpu_to_le64(d->tx_pa + static_cast<uint64_t>(buf_idx) * kTxBufStride);
@@ -215,17 +212,13 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.tx_buf = reinterpret_cast<uint8_t*>(tx_va);
     d.tx_pa = tx_pa;
 
-    if ((a0 | a1 | a2) != 0u) {
-        d.base.mac[0] = static_cast<uint8_t>((a2 >> 8) & 0xFFu);
-        d.base.mac[1] = static_cast<uint8_t>(a2 & 0xFFu);
-        d.base.mac[2] = static_cast<uint8_t>((a1 >> 8) & 0xFFu);
-        d.base.mac[3] = static_cast<uint8_t>(a1 & 0xFFu);
-        d.base.mac[4] = static_cast<uint8_t>((a0 >> 8) & 0xFFu);
-        d.base.mac[5] = static_cast<uint8_t>(a0 & 0xFFu);
-    } else {
-        d.base.mac[0] = 0x52; d.base.mac[1] = 0x54; d.base.mac[2] = 0x00;
-        d.base.mac[3] = 0x12; d.base.mac[4] = 0x34; d.base.mac[5] = 0x56;
-    }
+    d.base.mac[0] = static_cast<uint8_t>((a2 >> 8) & 0xFFu);
+    d.base.mac[1] = static_cast<uint8_t>(a2 & 0xFFu);
+    d.base.mac[2] = static_cast<uint8_t>((a1 >> 8) & 0xFFu);
+    d.base.mac[3] = static_cast<uint8_t>(a1 & 0xFFu);
+    d.base.mac[4] = static_cast<uint8_t>((a0 >> 8) & 0xFFu);
+    d.base.mac[5] = static_cast<uint8_t>(a0 & 0xFFu);
+    if (!nic_mac_valid(d.base.mac)) nic_set_fallback_mac(d.base.mac, 0x56u);
 
     // 4. Populate RX descriptors.
     for (uint32_t i = 0; i < kRingEntries; ++i) {

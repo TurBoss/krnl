@@ -296,7 +296,6 @@ void e100_repost_rfd(NicE100* d, uint32_t tok) {
 void e100_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, size_t len) {
     auto* d = reinterpret_cast<NicE100*>(self);
     if (!frame || len == 0u || len > 1514u) return;
-    const size_t send_len = (len < 60u) ? 60u : len;
 
     const uint32_t idx = d->tx_idx;
     volatile E100TxCb& tcb = d->txcbs[idx];
@@ -309,9 +308,7 @@ void e100_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, si
         }
     }
 
-    auto* dst = const_cast<uint8_t*>(tcb.data);
-    nic_fast_copy(dst, frame, len);
-    for (size_t i = len; i < send_len; ++i) dst[i] = 0u;
+    const uint32_t send_len = nic_copy_pad_tx(const_cast<uint8_t*>(tcb.data), frame, len);
 
     tcb.status         = 0u;
     tcb.tbd_array      = abi::cpu_to_le32(kSimplifiedMode);
@@ -411,16 +408,7 @@ NicDev* probe_e100_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.base.mac[w * 2u + 1u] = static_cast<uint8_t>((val >> 8) & 0xFFu);
     }
 
-    bool all_zero = true;
-    bool all_ff   = true;
-    for (size_t i = 0; i < 6u; ++i) {
-        if (d.base.mac[i] != 0x00u) all_zero = false;
-        if (d.base.mac[i] != 0xFFu) all_ff   = false;
-    }
-    if (all_zero || all_ff) {
-        static constexpr uint8_t kFallbackMac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x56};
-        for (size_t i = 0; i < 6u; ++i) d.base.mac[i] = kFallbackMac[i];
-    }
+    if (!nic_mac_valid(d.base.mac)) nic_set_fallback_mac(d.base.mac, 0x56u);
 
     // 3. Allocate 64 KiB contiguous <4 GiB DMA memory for RFDs, TxCBs, and CmdCB.
     uint64_t dma_pa = 0;

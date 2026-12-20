@@ -143,17 +143,14 @@ void tx_frame(NicDev* nic, abi::IoRing&, const uint8_t* frame, size_t len) {
     if (((g.tx_prod - cons) & 0xFFFFu) >= kTxCount) return;
 
     const uint32_t idx = g.tx_prod % kTxCount;
-    const size_t padded = len < 60u ? 60u : len;
-    uint8_t* buf = g.dma->tx[idx];
-    nic_fast_copy(buf, frame, len);
-    for (size_t i = len; i < padded; ++i) buf[i] = 0;
+    const uint32_t padded = nic_copy_pad_tx(g.dma->tx[idx], frame, len);
     nic_mb();
 
     const uint64_t pa = g.dma_pa + __builtin_offsetof(GenetDma, tx) + static_cast<uint64_t>(idx) * kBufBytes;
     const uint32_t desc = kTdmaDescBase + idx * 12u;
     g.w32(desc + 4u, static_cast<uint32_t>(pa));
     g.w32(desc + 8u, static_cast<uint32_t>(pa >> 32));
-    g.w32(desc + 0u, (static_cast<uint32_t>(padded) << kDmaDescLenShift) | kDmaSop | kDmaEop |
+    g.w32(desc + 0u, (padded << kDmaDescLenShift) | kDmaSop | kDmaEop |
                          kDmaTxAppendCrc | kDmaTxQtagMask);
     nic_mb();
     g.tx_prod = (g.tx_prod + 1u) & 0xFFFFu;

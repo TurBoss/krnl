@@ -449,8 +449,7 @@ bool uhci_pipe_reset(UsbHcd* hcd, UsbPipe* p) {
 void uhci_pipe_close(UsbHcd* hcd, UsbPipe* p) { unlink_pipe(self(hcd), p); }
 
 bool uhci_irq_enable(UsbHcd* hcd, uint32_t irq) {
-    if (!irq || usr::ring_call(*hcd->ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 217)) != 0) return false;
-    hcd->irq_id = irq;
+    if (!usb_claim_irq(hcd, irq)) return false;
     const uint16_t io = self(hcd)->io_base;
     outw(static_cast<uint16_t>(io + kUhciSts), 0x003Fu);
     outw(static_cast<uint16_t>(io + kUhciIntr), kIntrTransfers);

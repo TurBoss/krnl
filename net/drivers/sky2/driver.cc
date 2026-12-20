@@ -285,22 +285,6 @@ inline uintptr_t q_addr(uintptr_t q, uintptr_t reg)    { return kRegB8QRegs + q 
 inline uintptr_t pref_addr(uintptr_t q, uintptr_t reg) { return kRegY2B8PrefRegs + q + reg; }
 inline uintptr_t rb_addr(uintptr_t q, uintptr_t reg)   { return kRegB16RamRegs + q + reg; }
 
-uint32_t pci_cfg_read32(abi::IoRing& ring, uint32_t bdf, uint32_t reg) {
-    uint32_t val = 0;
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&val), sizeof(val), 4, 115);
-    q.aux[0] = bdf;
-    q.aux[1] = reg;
-    return usr::ring_call(ring, q) == 0 ? val : 0xFFFFFFFFu;
-}
-
-void pci_cfg_write_masked(abi::IoRing& ring, uint32_t bdf, uint32_t reg, uint32_t mask, uint32_t value) {
-    abi::PciCfgWrite w{value, mask};
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), abi::kDevMapPciCfgWrite, 116);
-    q.aux[0] = bdf;
-    q.aux[1] = reg;
-    (void)usr::ring_call(ring, q);
-}
-
 void delay_spin(uint32_t loops) {
     for (uint32_t i = 0; i < loops; ++i) asm volatile("" ::: "memory");
 }
@@ -428,10 +412,7 @@ void sky2_tx_frame(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t
     if (next == d->tx_cons) return; // TX ring full
 
     const uint16_t slot = d->tx_prod;
-    uint8_t* dst = d->tx_bufs + static_cast<size_t>(slot) * kBufStride;
-    nic_fast_copy(dst, frame, len);
-    const size_t tx_len = len < 60u ? 60u : len;
-    if (len < 60u) __builtin_memset(dst + len, 0, 60u - len);
+    const uint32_t tx_len = nic_copy_pad_tx(d->tx_bufs + static_cast<size_t>(slot) * kBufStride, frame, len);
 
     const uint64_t pa = d->tx_bufs_pa + static_cast<uint64_t>(slot) * kBufStride;
     volatile Sky2Le& le = d->tx_ring[slot];
@@ -650,30 +631,17 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // Clear PCI_Y2_PHY1_POWD (bit 26 = 0) and PCI_Y2_PHY1_COMA (bit 28 = 0).
     // Only Yukon-XL rev > A1 has inverted COMA polarity (requires bit 28 = 1 to wake).
     const uint32_t coma_wake = (d->chip_id == kChipYukonXl && d->chip_rev > 1u) ? kPciY2Phy1Coma : 0u;
-    pci_cfg_write_masked(ring, bdf, static_cast<uint32_t>(kPciDevReg1), kPciY2Phy1Powd | kPciY2Phy1Coma, coma_wake);
-    pci_cfg_write_masked(ring, bdf, kPciDevReg3, 0xFFFFFFFFu, 0u);
-    pci_cfg_write_masked(ring, bdf, kPciDevReg4, ~0x0000F100u, 0u);     // preserve P_ASPM_CONTROL_MSK
-    pci_cfg_write_masked(ring, bdf, kPciDevReg5, ~(3u << 27), 0u);      // preserve P_CTL_TIM_VMAIN_AV_MSK
-    pci_cfg_write_masked(ring, bdf, kPciCfgReg1, 0xFFFFFFFFu, 0u);
+    usr::pci_cfg_write_masked(ring, bdf, static_cast<uint16_t>(kPciDevReg1), coma_wake, kPciY2Phy1Powd | kPciY2Phy1Coma);
+    usr::pci_cfg_write_masked(ring, bdf, static_cast<uint16_t>(kPciDevReg3), 0u, 0xFFFFFFFFu);
+    usr::pci_cfg_write_masked(ring, bdf, static_cast<uint16_t>(kPciDevReg4), 0u, ~0x0000F100u);     // preserve P_ASPM_CONTROL_MSK
+    usr::pci_cfg_write_masked(ring, bdf, static_cast<uint16_t>(kPciDevReg5), 0u, ~(3u << 27));      // preserve P_CTL_TIM_VMAIN_AV_MSK
+    usr::pci_cfg_write_masked(ring, bdf, static_cast<uint16_t>(kPciCfgReg1), 0u, 0xFFFFFFFFu);
     w8(mmio, kRegB2TstCtrl1, kTstCfgWriteOff);
     w8(mmio, kRegB0Ctst, kCsMrstClr);
     usr::sleep_ms(ring, 5);
 
     // Ensure PCIe Enable No Snoop (DEVCTL bit 11) is clear after SW reset so RX DMA is cache-coherent
-    uint16_t devctl_val = 0xFFFFu;
-    uint8_t cp = static_cast<uint8_t>(pci_cfg_read32(ring, bdf, 0x34u) & 0xFCu);
-    for (uint32_t step = 0; step < 32u && cp >= 0x40u; ++step) {
-        const uint32_t cap = pci_cfg_read32(ring, bdf, cp);
-        if (cap == 0xFFFFFFFFu) break;
-        if ((cap & 0xFFu) == 0x10u) {
-            pci_cfg_write_masked(ring, bdf, static_cast<uint32_t>(cp + 8u), 1u << 11, 0u);
-            devctl_val = static_cast<uint16_t>(pci_cfg_read32(ring, bdf, static_cast<uint32_t>(cp + 8u)) & 0xFFFFu);
-            break;
-        }
-        const uint8_t next = static_cast<uint8_t>((cap >> 8) & 0xFCu);
-        if (next == 0u || next == cp) break;
-        cp = next;
-    }
+    const uint16_t devctl_val = usr::pci_clear_no_snoop(ring, bdf);
 
     // Disable ASF & mask all interrupts
     w8(mmio, kRegB28Y2AsfCtrl, 0);
@@ -782,9 +750,11 @@ NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const bool phy_ok = gm_phy_read(mmio, kPhyId1, &phy_id);
     (void)gm_phy_read(mmio, kPhyBmsr, &bmsr);
     (void)gm_phy_read(mmio, kPhyBmsr, &bmsr);
+    uint32_t d1_val = 0xFFFFFFFFu;
+    (void)usr::pci_cfg_read32(ring, bdf, static_cast<uint16_t>(kPciDevReg1), &d1_val);
     usr::KlogLine(ring).s("sky2: chip=0x").x(d->chip_id, 2).s(" r").u(d->chip_rev)
                        .s(" ct=").x(r16(mmio, kRegB0Ctst), 4)
-                       .s(" d1=").x(pci_cfg_read32(ring, bdf, static_cast<uint32_t>(kPciDevReg1)), 8)
+                       .s(" d1=").x(d1_val, 8)
                        .s(" dc=").x(devctl_val, 4)
                        .s(" gp=").x(r8(mmio, kRegGphyCtrl), 2).s("/").x(r8(mmio, kRegGmacCtrl), 2)
                        .s(" phy=").u(phy_ok ? 1u : 0u).s(":").x(phy_id, 4).s("/").x(bmsr, 4)

@@ -102,10 +102,7 @@ void rtl8139_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame,
         if (!ready) return;
     }
 
-    const size_t tx_len = (len < 60u) ? 60u : len;
-    uint8_t* dst = d->tx_buf + slot * kTxStride;
-    nic_fast_copy(dst, frame, len);
-    for (size_t i = len; i < tx_len; ++i) dst[i] = 0;
+    const uint32_t tx_len = nic_copy_pad_tx(d->tx_buf + slot * kTxStride, frame, len);
     nic_mb();
 
     const uint32_t pa = static_cast<uint32_t>(d->tx_pa + slot * kTxStride);

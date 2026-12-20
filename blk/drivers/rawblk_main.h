@@ -4,46 +4,10 @@
 
 #pragma once
 
+#include "common/pci_client.h"
 #include "drivers/blk_drv.h"
 
 namespace blk {
-namespace detail {
-
-inline uint8_t parse_hex2(const char* s) {
-    uint8_t v = 0;
-    for (int i = 0; i < 2; ++i) {
-        const char c = s[i];
-        uint8_t d = 0;
-        if (c >= '0' && c <= '9') d = static_cast<uint8_t>(c - '0');
-        else if (c >= 'a' && c <= 'f') d = static_cast<uint8_t>(10 + c - 'a');
-        else if (c >= 'A' && c <= 'F') d = static_cast<uint8_t>(10 + c - 'A');
-        v = static_cast<uint8_t>((v << 4) | d);
-    }
-    return v;
-}
-
-inline bool parse_pci_arg(abi::IoRing& ring, uint32_t* bdf_out) {
-    const int32_t afd = usr::p9_open(ring, "/proc/args", abi::kOpenRead);
-    if (afd < 0) return false;
-    char abuf[64]{};
-    const int32_t an = usr::p9_read(ring, afd, abuf, sizeof(abuf) - 1);
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(afd), 0, 0, 0, 10));
-    if (an < 11) return false;
-    abuf[an] = '\0';
-    for (int32_t i = 0; i + 11 <= an; ++i) {
-        if (abuf[i] == 'p' && abuf[i + 1] == 'c' && abuf[i + 2] == 'i' && abuf[i + 3] == '=' &&
-            abuf[i + 6] == ':' && abuf[i + 9] == '.') {
-            const uint8_t bus  = parse_hex2(abuf + i + 4);
-            const uint8_t slot = parse_hex2(abuf + i + 7);
-            const uint8_t func = static_cast<uint8_t>(abuf[i + 10] - '0');
-            *bdf_out = abi::pci_encode_bdf(bus, slot, func);
-            return true;
-        }
-    }
-    return false;
-}
-
-} // namespace detail
 
 // Shared standalone isolated block driver server harness.
 // Spawned dynamically by devmgr with ONLY kCapServer (no global kCapBlk);
@@ -55,24 +19,14 @@ using PciBlkProbeFn = BlkDev* (*)(abi::IoRing&, const abi::PciDevInfo&);
     usr::ring_init(ring);
 
     uint32_t bdf = 0;
-    if (!detail::parse_pci_arg(ring, &bdf)) {
+    if (!usr::pci_parse_arg(ring, bdf)) {
         usr::queue_exit(ring, 1);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
     }
 
     abi::PciDevInfo pinfo{};
-    int32_t mrc = abi::kErrPerm;
-    for (int tries = 0; tries < 80; ++tries) {
-        abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0,
-                                   reinterpret_cast<uintptr_t>(&pinfo),
-                                   sizeof(pinfo), 3, 11);
-        q.aux[0] = bdf;
-        mrc = usr::ring_call(ring, q);
-        if (mrc == 0 && pinfo.present) break;
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 12));
-    }
-    if (mrc != 0 || !pinfo.present) {
+    if (!usr::pci_map_retry(ring, bdf, pinfo)) {
         usr::queue_exit(ring, 2);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}

@@ -276,15 +276,12 @@ void nic3c90x_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame
         if (spin == 100000u) return;
     }
 
-    const size_t tx_len = (len < 60u) ? 60u : len;
-    uint8_t* dst = const_cast<uint8_t*>(d->pkt_buf) + buf_off;
-    nic_fast_copy(dst, frame, len);
-    for (size_t i = len; i < tx_len; ++i) dst[i] = 0;
+    const uint32_t tx_len = nic_copy_pad_tx(const_cast<uint8_t*>(d->pkt_buf) + buf_off, frame, len);
 
     d->tx_desc[slot].next_ptr   = 0u;
-    d->tx_desc[slot].status_hdr = abi::cpu_to_le32(static_cast<uint32_t>(tx_len));
+    d->tx_desc[slot].status_hdr = abi::cpu_to_le32(tx_len);
     d->tx_desc[slot].frag_addr  = abi::cpu_to_le32(static_cast<uint32_t>(d->pkt_pa + buf_off));
-    d->tx_desc[slot].frag_len   = abi::cpu_to_le32(static_cast<uint32_t>(tx_len) | kFragLast);
+    d->tx_desc[slot].frag_len   = abi::cpu_to_le32(tx_len | kFragLast);
     nic_mb();
 
     // Fast path: download engine idle -> write DnListPtr directly without DnStall/DnUnstall
@@ -385,9 +382,7 @@ NicDev* probe_3c90x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.base.mac[w * 2u + 1u] = static_cast<uint8_t>(word & 0xFFu);
     }
     const bool force_fd = (read_eeprom(mmio, kEeSoftwareInfo) & 0x8000u) != 0u;
-    uint32_t any = 0;
-    for (const uint8_t b : d.base.mac) any |= b;
-    if (any == 0u || (d.base.mac[0] & 1u) != 0u) {
+    if (!nic_mac_valid(d.base.mac)) {
         usr::KlogLine line(ring);
         line.s("[3c90x] no valid address in the EEPROM:");
         for (const uint8_t b : d.base.mac) line.s(" ").x(b, 2);

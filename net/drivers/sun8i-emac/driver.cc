@@ -94,11 +94,8 @@ void tx_frame(NicDev* nic, abi::IoRing&, const uint8_t* frame, size_t len) {
     auto& d = mac(nic);
     Descriptor& desc = d.dma->tx[d.tx_tail];
     if (!len || len > 1518u || (status(desc) & kOwned)) return;
-    const size_t padded = len < 60u ? 60u : len;
-    uint8_t* buf = d.dma->frames_tx[d.tx_tail];
-    nic_fast_copy(buf, frame, len);
-    for (size_t i = len; i < padded; ++i) buf[i] = 0;
-    desc.control = abi::cpu_to_le32(static_cast<uint32_t>(padded) | (1u << 24) | (3u << 29));
+    const uint32_t padded = nic_copy_pad_tx(d.dma->frames_tx[d.tx_tail], frame, len);
+    desc.control = abi::cpu_to_le32(padded | (1u << 24) | (3u << 29));
     give_to_dma(desc);
     d.tx_tail = (d.tx_tail + 1u) % kTxCount;
     d.write(kTxDma, d.read(kTxDma) | kDmaStart);
@@ -176,9 +173,7 @@ NicDev* probe_sun8i_emac(abi::IoRing& ring, const abi::PlatformDevInfo& info) {
         return nullptr;
     }
 
-    uint8_t bits = 0;
-    for (uint8_t b : info.mac) bits |= b;
-    if (!bits || (info.mac[0] & 1u)) {
+    if (!nic_mac_valid(info.mac)) {
         usr::KlogLine(ring).s("sun8i-emac: missing Ethernet address in the device tree");
         return nullptr;
     }

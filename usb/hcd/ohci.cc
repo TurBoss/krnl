@@ -375,8 +375,7 @@ void ohci_pipe_close(UsbHcd* hcd, UsbPipe* p) { unlink_pipe(reinterpret_cast<Ohc
 
 bool ohci_irq_enable(UsbHcd* hcd, uint32_t irq) {
     auto* d = reinterpret_cast<OhciDev*>(hcd);
-    if (!irq || usr::ring_call(*hcd->ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 216)) != 0) return false;
-    hcd->irq_id = irq;
+    if (!usb_claim_irq(hcd, irq)) return false;
     w32(d->mmio, kOhciIntrStatus, kOhciIntrWdh);
     w32(d->mmio, kOhciIntrEnable, kOhciIntrWdh | kOhciIntrMie);
     return true;

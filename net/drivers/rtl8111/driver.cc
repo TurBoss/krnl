@@ -466,10 +466,6 @@ void rtl_hw_start_8125(uintptr_t mmio, Setup setup, uint32_t pci_func) {
     rtl_mac_ocp_modify(mmio, 0xE860u, 0x0000u, 0x0080u);
 }
 
-bool rtl_mac_valid(uint32_t lo, uint16_t hi) {
-    return (lo & 1u) == 0u && (lo != 0u || hi != 0u);
-}
-
 // The factory address is in a backup register from RTL8168G on (ERI 0xE0/0xE4) and RTL8125 on (MMIO 0x19E0);
 // the chip may have lost the working copy.
 bool rtl_read_mac(uintptr_t mmio, bool has_eri_backup, bool is_8125, uint8_t* mac) {
@@ -479,7 +475,12 @@ bool rtl_read_mac(uintptr_t mmio, bool has_eri_backup, bool is_8125, uint8_t* ma
         const uint32_t blo = is_8125 ? r32(mmio, kRegMac0Bkp8125) : rtl_eri_read(mmio, 0xE0u);
         const uint16_t bhi = is_8125 ? r16(mmio, kRegMac0Bkp8125 + 4u)
                                      : static_cast<uint16_t>(rtl_eri_read(mmio, 0xE4u));
-        if (rtl_mac_valid(blo, bhi) && (blo != lo || bhi != hi)) {
+        const uint8_t bmac[6] = {
+            static_cast<uint8_t>(blo), static_cast<uint8_t>(blo >> 8),
+            static_cast<uint8_t>(blo >> 16), static_cast<uint8_t>(blo >> 24),
+            static_cast<uint8_t>(bhi), static_cast<uint8_t>(bhi >> 8),
+        };
+        if (nic_mac_valid(bmac) && (blo != lo || bhi != hi)) {
             lo = blo, hi = bhi;
             w8(mmio, kRegCr9346, kCr9346Unlock);
             w32(mmio, kRegMac4, hi);
@@ -491,7 +492,7 @@ bool rtl_read_mac(uintptr_t mmio, bool has_eri_backup, bool is_8125, uint8_t* ma
     }
     for (uint32_t i = 0; i < 4u; ++i) mac[i] = static_cast<uint8_t>(lo >> (i * 8u));
     for (uint32_t i = 0; i < 2u; ++i) mac[4u + i] = static_cast<uint8_t>(hi >> (i * 8u));
-    return rtl_mac_valid(lo, hi);
+    return nic_mac_valid(mac);
 }
 
 // Linux r8169_main.c:rtl_hw_init_8125 — exits OOB mode and initializes the link-list shared FIFO on 8125/8126/8127.
@@ -605,11 +606,7 @@ void rtl8111_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame,
     const uint32_t idx = d->tx_cur;
     if (!rtl_wait_tx_slot(d, txd, idx)) return;
     const uintptr_t off = static_cast<uintptr_t>(idx) * kTxBufStride;
-    auto* buf = reinterpret_cast<uint8_t*>(d->tx_pkt_va + off);
-    nic_fast_copy(buf, frame, frame_len);
-    // Pad runt frames to minimum 60-byte Ethernet payload (NIC appends 4-byte FCS).
-    size_t tx_len = frame_len;
-    while (tx_len < 60u) buf[tx_len++] = 0u;
+    const size_t tx_len = nic_copy_pad_tx(reinterpret_cast<uint8_t*>(d->tx_pkt_va + off), frame, frame_len);
     (void)rtl_submit_tx(d, d->tx_pkt_pa + static_cast<uint64_t>(off), tx_len, false);
 }
 

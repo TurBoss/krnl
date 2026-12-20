@@ -136,12 +136,45 @@ inline void for_each_pci_row(const char* text, Fn&& fn) {
     }
 }
 
+// Parses /proc/args for a PCI address (BB:SS.F or pci=BB:SS.F) into `bdf`.
+inline bool pci_parse_arg(abi::IoRing& ring, uint32_t& bdf) {
+    const int32_t afd = p9_open(ring, "/proc/args", abi::kOpenRead);
+    if (afd < 0) return false;
+    char buf[128]{};
+    const int32_t n = p9_read(ring, afd, buf, sizeof(buf) - 1);
+    ring_call(ring, make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(afd), 0, 0, 0, 10));
+    if (n < 7) return false;
+    buf[n] = '\0';
+    for (int32_t i = 0; i + 7 <= n; ++i) {
+        if (buf[i + 2] != ':' || buf[i + 5] != '.') continue;
+        const uint32_t bus  = pci_parse_hex(buf + i, 2);
+        const uint32_t slot = pci_parse_hex(buf + i + 3, 2);
+        const uint32_t func = pci_parse_hex(buf + i + 6, 1);
+        if ((bus | slot | func) == ~0u || slot > 31u || func > 7u) continue;
+        bdf = abi::pci_encode_bdf(static_cast<uint8_t>(bus), static_cast<uint8_t>(slot), static_cast<uint8_t>(func));
+        return true;
+    }
+    return false;
+}
+
 // Maps a PCI device's BARs into this process (kDevMap op 3). Returns 0 on success.
 inline int32_t pci_map(abi::IoRing& ring, uint32_t bdf, abi::PciDevInfo* out, uint64_t tag = 109) {
     abi::Sqe q = make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(out), sizeof(*out), 3, tag);
     q.aux[0] = bdf;
     const int32_t rc = ring_call(ring, q);
     return (rc == 0 && !out->present) ? static_cast<int32_t>(abi::kErrNoEnt) : rc;
+}
+
+// Retries pci_map (with optional write-combining BAR mask) while devmgr finishes binding owner_pid.
+inline bool pci_map_retry(abi::IoRing& ring, uint32_t bdf, abi::PciDevInfo& out, uint32_t wc_mask = 0, int max_tries = 80) {
+    for (int tries = 0; tries < max_tries; ++tries) {
+        abi::Sqe q = make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&out), sizeof(out), 3, 11);
+        q.aux[0] = bdf;
+        q.aux[1] = wc_mask;
+        if (ring_call(ring, q) == 0 && out.present) return true;
+        ring_call(ring, make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 12));
+    }
+    return false;
 }
 
 inline bool pci_cfg_read32(abi::IoRing& ring, uint32_t bdf, uint16_t off, uint32_t* out) {
@@ -176,6 +209,31 @@ inline bool pci_cfg_write_masked(abi::IoRing& ring, uint32_t bdf, uint16_t off, 
     return ring_call(ring, q) == 0;
 }
 
+// Walks the PCI capability list and returns the config offset of `cap_id`, or 0 if not found.
+inline uint8_t pci_find_cap(abi::IoRing& ring, uint32_t bdf, uint8_t cap_id) {
+    uint32_t v = 0;
+    if (!pci_cfg_read32(ring, bdf, abi::kPciRegCapPtr, &v)) return 0;
+    uint8_t cp = static_cast<uint8_t>(v & 0xFCu);
+    for (uint32_t step = 0; step < 48u && cp >= abi::kPciCfgDevSpecific; ++step) {
+        if (!pci_cfg_read32(ring, bdf, cp, &v) || v == 0xFFFFFFFFu) break;
+        if ((v & 0xFFu) == cap_id) return cp;
+        const uint8_t next = static_cast<uint8_t>((v >> 8) & 0xFCu);
+        if (next == 0u || next == cp) break;
+        cp = next;
+    }
+    return 0;
+}
+
+// Clears PCIe Enable No Snoop (DEVCTL bit 11) so DMA is cache-coherent; returns read-back DEVCTL or 0xFFFFu.
+inline uint16_t pci_clear_no_snoop(abi::IoRing& ring, uint32_t bdf) {
+    const uint8_t cp = pci_find_cap(ring, bdf, abi::kPciCapIdExp);
+    if (!cp) return 0xFFFFu;
+    pci_cfg_write_masked(ring, bdf, static_cast<uint16_t>(cp + 8u), 0u, 1u << 11);
+    uint32_t v = 0xFFFFu;
+    (void)pci_cfg_read32(ring, bdf, static_cast<uint16_t>(cp + 8u), &v);
+    return static_cast<uint16_t>(v & 0xFFFFu);
+}
+
 // Enumerates kernel platform devices (kDevMapPlatform) and calls fn(uint32_t idx, const abi::PlatformDevInfo&).
 template <class Fn>
 inline void for_each_platform_dev(abi::IoRing& ring, Fn&& fn, uint32_t kind = 0, uint32_t max_devs = 32u) {
@@ -188,6 +246,17 @@ inline void for_each_platform_dev(abi::IoRing& ring, Fn&& fn, uint32_t kind = 0,
         if (rc == abi::kErrNoEnt) break;
         if (rc == 0 && (kind == 0 || dev.kind == kind) && !fn(i, dev)) break;
     }
+}
+
+// Finds the first kernel platform device of `kind`; returns true and populates `out` if found.
+inline bool find_platform_dev(abi::IoRing& ring, uint32_t kind, abi::PlatformDevInfo& out) {
+    bool ok = false;
+    for_each_platform_dev(ring, [&](uint32_t, const abi::PlatformDevInfo& info) {
+        out = info;
+        ok = true;
+        return false;
+    }, kind);
+    return ok;
 }
 
 } // namespace usr

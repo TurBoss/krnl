@@ -6,31 +6,13 @@
 #include "abi/platform.h"
 #include "common/klog.h"
 #include "common/read_all.h"
+#include "common/sdhci.h"
 #include "drivers/nic.h"
 
 namespace net {
 namespace {
 
-// SDHCI register offsets (32-bit aligned for BCM2835/2711 Arasan SDHCI)
-constexpr uint32_t kRegBlkSizeCnt  = 0x04u;
-constexpr uint32_t kRegArg1        = 0x08u;
-constexpr uint32_t kRegXferCmd     = 0x0Cu;
-constexpr uint32_t kRegResp0       = 0x10u;
-constexpr uint32_t kRegDataPort    = 0x20u;
-constexpr uint32_t kRegPresent     = 0x24u;
-constexpr uint32_t kRegIntStatus   = 0x30u;
-
-constexpr uint32_t kIntCmdDone     = 1u << 0;
-constexpr uint32_t kIntXferDone    = 1u << 1;
-constexpr uint32_t kIntBufWrReady  = 1u << 4;
-constexpr uint32_t kIntBufRdReady  = 1u << 5;
-constexpr uint32_t kIntErrMask     = 0xFFFF8000u;
-
-constexpr uint32_t kCmdResp48      = 2u << 16;
-constexpr uint32_t kCmdCrcCheck    = 1u << 19;
-constexpr uint32_t kCmdIdxCheck    = 1u << 20;
-constexpr uint32_t kCmdDataPresent = 1u << 21;
-constexpr uint32_t kXferRead       = 1u << 4;
+using namespace usr::sdhci;
 
 // Broadcom SDIO Backplane (Function 1) & SDPCM constants
 constexpr uint32_t kSbsdioFunc1WinLow  = 0x1000Au;
@@ -52,7 +34,7 @@ constexpr uint32_t kBrcmSdioVid        = 0x02D0u;
 
 struct BrcmWifi {
     NicDev base;
-    volatile uint32_t* regs;
+    usr::SdhciRegs sd;
     uint32_t rca;
     uint32_t cur_win;
     uint16_t chip_id;
@@ -62,38 +44,6 @@ struct BrcmWifi {
     uint32_t rx_len;
     bool     rx_ready;
 
-    uint32_t r32(uint32_t off) const { return abi::le32_to_cpu(regs[off / 4u]); }
-    void w32(uint32_t off, uint32_t v) { regs[off / 4u] = abi::cpu_to_le32(v); }
-
-    bool wait_clear(uint32_t off, uint32_t mask, uint32_t loops = 100000u) const {
-        for (uint32_t i = 0; i < loops; ++i) if ((r32(off) & mask) == 0u) return true;
-        return false;
-    }
-
-    bool wait_set(uint32_t off, uint32_t mask, uint32_t loops = 100000u) const {
-        for (uint32_t i = 0; i < loops; ++i) {
-            const uint32_t v = r32(off);
-            if (v & kIntErrMask) return false;
-            if ((v & mask) == mask) return true;
-        }
-        return false;
-    }
-
-    bool cmd(uint32_t idx, uint32_t arg, uint32_t flags, uint32_t* r0 = nullptr) {
-        const uint32_t inhibit = 1u | ((flags & kCmdDataPresent) ? 2u : 0u);
-        if (!wait_clear(kRegPresent, inhibit)) return false;
-        w32(kRegIntStatus, 0xFFFFFFFFu);
-        w32(kRegArg1, arg);
-        w32(kRegXferCmd, ((idx & 0x3Fu) << 24) | flags);
-        if (!wait_set(kRegIntStatus, kIntCmdDone)) {
-            w32(kRegIntStatus, 0xFFFFFFFFu);
-            return false;
-        }
-        w32(kRegIntStatus, kIntCmdDone);
-        if (r0) *r0 = r32(kRegResp0);
-        return true;
-    }
-
     // SDIO CMD52 (IO_RW_DIRECT): read/write 1 byte in function 0/1/2.
     bool cmd52(bool write, uint8_t fn, uint32_t addr, uint8_t val_in, uint8_t* val_out = nullptr) {
         const uint32_t arg = (write ? (1u << 31) : 0u) |
@@ -101,7 +51,7 @@ struct BrcmWifi {
                              ((addr & 0x1FFFFu) << 9) |
                              (write ? val_in : 0u);
         uint32_t r0 = 0;
-        if (!cmd(52u, arg, kCmdResp48 | kCmdCrcCheck | kCmdIdxCheck, &r0)) return false;
+        if (!sd.cmd(52u, arg, kCmdResp48 | kCmdCrcCheck | kCmdIdxCheck, &r0)) return false;
         if (val_out) *val_out = static_cast<uint8_t>(r0 & 0xFFu);
         return true;
     }
@@ -115,29 +65,29 @@ struct BrcmWifi {
                              (incr ? (1u << 26) : 0u) |
                              ((addr & 0x1FFFFu) << 9) |
                              (count & 0x1FFu);
-        w32(kRegBlkSizeCnt, (1u << 16) | len);
+        sd.w32(kRegBlkSizeCnt, (1u << 16) | len);
         const uint32_t flags = kCmdResp48 | kCmdCrcCheck | kCmdIdxCheck | kCmdDataPresent | (write ? 0u : kXferRead);
-        if (!cmd(53u, arg, flags)) return false;
-        if (!wait_set(kRegIntStatus, write ? kIntBufWrReady : kIntBufRdReady)) {
-            w32(kRegIntStatus, 0xFFFFFFFFu);
+        if (!sd.cmd(53u, arg, flags)) return false;
+        if (!sd.wait_set(kRegIntStatus, write ? kIntBufWrReady : kIntBufRdReady)) {
+            sd.w32(kRegIntStatus, 0xFFFFFFFFu);
             return false;
         }
-        w32(kRegIntStatus, write ? kIntBufWrReady : kIntBufRdReady);
+        sd.w32(kRegIntStatus, write ? kIntBufWrReady : kIntBufRdReady);
         const uint32_t words = (len + 3u) / 4u;
         for (uint32_t i = 0; i < words; ++i) {
             if (write) {
                 uint32_t w = 0;
                 for (uint32_t b = 0; b < 4u && i * 4u + b < len; ++b)
                     w |= static_cast<uint32_t>(buf[i * 4u + b]) << (b * 8u);
-                w32(kRegDataPort, w);
+                sd.w32(kRegDataPort, w);
             } else {
-                const uint32_t w = r32(kRegDataPort);
+                const uint32_t w = sd.r32(kRegDataPort);
                 for (uint32_t b = 0; b < 4u && i * 4u + b < len; ++b)
                     buf[i * 4u + b] = static_cast<uint8_t>(w >> (b * 8u));
             }
         }
-        const bool ok = wait_set(kRegIntStatus, kIntXferDone);
-        w32(kRegIntStatus, 0xFFFFFFFFu);
+        const bool ok = sd.wait_set(kRegIntStatus, kIntXferDone);
+        sd.w32(kRegIntStatus, 0xFFFFFFFFu);
         return ok;
     }
 
@@ -402,23 +352,23 @@ NicDev* probe_brcmfmac_sdio(abi::IoRing& ring, const abi::PlatformDevInfo& info)
     NicProbe<BrcmWifi> probe(ring);
     if (!probe.dev) return nullptr;
     BrcmWifi& d = *probe.dev;
-    d.regs = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(info.mmio_va));
+    d.sd.regs = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(info.mmio_va));
     d.cur_win = 0xFFFFFFFFu;
 
     // Probe SDIO device with CMD5 (IO_SEND_OP_COND) — fails cleanly on SD memory cards or empty slots.
     uint32_t ocr = 0;
-    if (!d.cmd(5u, 0u, kCmdResp48, &ocr) || ((ocr >> 28) & 7u) == 0u) return nullptr;
+    if (!d.sd.cmd(5u, 0u, kCmdResp48, &ocr) || ((ocr >> 28) & 7u) == 0u) return nullptr;
     for (uint32_t i = 0; i < 100u; ++i) {
-        if (!d.cmd(5u, 0x00300000u, kCmdResp48, &ocr)) return nullptr;
+        if (!d.sd.cmd(5u, 0x00300000u, kCmdResp48, &ocr)) return nullptr;
         if (ocr & (1u << 31)) break;
         usr::sleep_ms(ring, 5u);
     }
     if (!(ocr & (1u << 31))) return nullptr;
 
     uint32_t r0 = 0;
-    if (!d.cmd(3u, 0u, kCmdResp48 | kCmdCrcCheck | kCmdIdxCheck, &r0)) return nullptr;
+    if (!d.sd.cmd(3u, 0u, kCmdResp48 | kCmdCrcCheck | kCmdIdxCheck, &r0)) return nullptr;
     d.rca = r0 & 0xFFFF0000u;
-    if (!d.cmd(7u, d.rca, kCmdResp48 | kCmdCrcCheck | kCmdIdxCheck)) return nullptr;
+    if (!d.sd.cmd(7u, d.rca, kCmdResp48 | kCmdCrcCheck | kCmdIdxCheck)) return nullptr;
 
     uint16_t vid = 0, pid = 0;
     if (!d.read_cis_ids(&vid, &pid) || vid != kBrcmSdioVid) return nullptr;
@@ -446,12 +396,7 @@ NicDev* probe_brcmfmac_sdio(abi::IoRing& ring, const abi::PlatformDevInfo& info)
     d.base.link_up = [](NicDev* n) { return self(n).fw_loaded; };
     d.base.set_promisc = [](NicDev*, abi::IoRing&, bool) -> int32_t { return abi::kErrOk; };
     for (size_t i = 0; i < 6u; ++i) d.base.mac[i] = info.mac[i];
-    if (d.base.mac[0] == 0 && d.base.mac[1] == 0) {
-        d.base.mac[0] = 0x02u;
-        d.base.mac[1] = 0x43u;
-        d.base.mac[2] = 0x45u;
-        d.base.mac[5] = 0x01u;
-    }
+    if (!nic_mac_valid(d.base.mac)) nic_set_fallback_mac(d.base.mac, 0x45u);
     usr::KlogLine(ring).s("brcmfmac: Broadcom SDIO Wi-Fi chip=0x").x(d.chip_id, 4);
     return probe.done();
 }

@@ -204,31 +204,6 @@ void sleep_ms(abi::IoRing& ring, uint32_t ms) {
     while (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, ms, 114)) == abi::kErrAgain) {}
 }
 
-uint32_t cfg_rd(abi::IoRing& ring, uint32_t bdf, uint32_t reg) {
-    uint32_t v = ~0u;
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&v), sizeof(v), 4, 115);
-    q.aux[0] = bdf, q.aux[1] = reg;
-    (void)usr::ring_call(ring, q);
-    return v;
-}
-
-void cfg_wr(abi::IoRing& ring, uint32_t bdf, uint32_t reg, uint32_t value, uint32_t mask = ~0u) {
-    abi::PciCfgWrite w{value, mask};
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), abi::kDevMapPciCfgWrite, 116);
-    q.aux[0] = bdf, q.aux[1] = reg;
-    (void)usr::ring_call(ring, q);
-}
-
-uint32_t find_cap(abi::IoRing& ring, uint32_t bdf, uint32_t id) {
-    uint32_t at = cfg_rd(ring, bdf, abi::kPciRegCapPtr) & 0xFCu;
-    for (uint32_t hops = 0; at >= abi::kPciCfgDevSpecific && hops < 48u; ++hops) {
-        const uint32_t v = cfg_rd(ring, bdf, at);
-        if ((v & 0xFFu) == id) return at;
-        at = v >> 8 & 0xFCu;
-    }
-    return 0;
-}
-
 // The chip must not address one buffer across a 4 GiB boundary.
 bool dma_alloc(Tg3& d, abi::IoRing& ring, uint32_t len, DmaBuf* b, uint64_t limit = 0) {
     b->va = nic_dma_alloc(&d.base, ring, len, &b->pa, limit);
@@ -262,29 +237,35 @@ bool chip_reset(Tg3& d, abi::IoRing& ring) {
     (void)d.wait(kNvramArb, kNvramGrant, kNvramGrant);
     d.sram_wr(kSramFwMbox, kSramMagic);
 
-    const uint32_t msi = find_cap(ring, d.bdf, abi::kPciCapIdMsi), pcie = find_cap(ring, d.bdf, abi::kPciCapIdExp);
-    uint32_t msi_regs[4]{};
-    const uint32_t msi_len = !msi ? 0 : cfg_rd(ring, d.bdf, msi) & 1u << 23 ? 4 : 3; // 64-bit address or not
-    for (uint32_t i = 0; i < msi_len; ++i) msi_regs[i] = cfg_rd(ring, d.bdf, msi + i * 4u);
+    const uint16_t msi = usr::pci_find_cap(ring, d.bdf, abi::kPciCapIdMsi);
+    const uint16_t pcie = usr::pci_find_cap(ring, d.bdf, abi::kPciCapIdExp);
+    uint32_t msi_regs[4]{}, msi_hdr = ~0u;
+    if (msi) (void)usr::pci_cfg_read32(ring, d.bdf, msi, &msi_hdr);
+    const uint32_t msi_len = !msi ? 0 : (msi_hdr & (1u << 23)) ? 4 : 3; // 64-bit address or not
+    for (uint32_t i = 0; i < msi_len; ++i) {
+        msi_regs[i] = ~0u;
+        (void)usr::pci_cfg_read32(ring, d.bdf, static_cast<uint16_t>(msi + i * 4u), &msi_regs[i]);
+    }
 
     d.wr(kGrcFastBootPc, 0);
     d.wr(kGrcMiscCfg, kGrcPcieReset);
     d.wr(kGrcMiscCfg, kGrcPcieReset | kGrcCoreReset);
     sleep_ms(ring, 11); // at least one full timer tick; the chip may not answer at once
-    (void)cfg_rd(ring, d.bdf, abi::kPciRegCommand);
+    uint32_t cmd_tmp = ~0u;
+    (void)usr::pci_cfg_read32(ring, d.bdf, abi::kPciRegCommand, &cmd_tmp);
     sleep_ms(ring, 1);
 
     // No relaxed ordering and no snoop; acknowledge the errors of the reset.
-    if (pcie) cfg_wr(ring, d.bdf, pcie + 8u, 0x000F0000u, 0x000F0810u);
-    cfg_wr(ring, d.bdf, kMiscHostCtrl, kMiscHost | kMiscHostMaskInt);
-    cfg_wr(ring, d.bdf, kPciState, kPciStateRom | kPciStateRomRetry);
+    if (pcie) usr::pci_cfg_write_masked(ring, d.bdf, static_cast<uint16_t>(pcie + 8u), 0x000F0000u, 0x000F0810u);
+    usr::pci_cfg_write_masked(ring, d.bdf, kMiscHostCtrl, kMiscHost | kMiscHostMaskInt, ~0u);
+    usr::pci_cfg_write_masked(ring, d.bdf, kPciState, kPciStateRom | kPciStateRomRetry, ~0u);
     char row[8];
     usr::pci_format_bdf(row, d.bdf);
     if (usr::pci_bind(ring, row, "net-srv", d.pid) < 0) { // turns decoding on again
         usr::KlogLine(ring).s("tg3: cannot enable the PCI function after the reset");
         return false;
     }
-    for (uint32_t i = msi_len; i-- > 0;) cfg_wr(ring, d.bdf, msi + i * 4u, msi_regs[i]);
+    for (uint32_t i = msi_len; i-- > 0;) usr::pci_cfg_write_masked(ring, d.bdf, static_cast<uint16_t>(msi + i * 4u), msi_regs[i], ~0u);
 
     d.wr(kMemArb, kEnable);
     for (uint32_t ms = 0; d.sram_rd(kSramFwMbox) != ~kSramMagic; ms += 10) {
@@ -295,7 +276,9 @@ bool chip_reset(Tg3& d, abi::IoRing& ring) {
         sleep_ms(ring, 10);
     }
     if (d.rd(kMiscHostCtrl) == ~0u) {
-        usr::KlogLine(ring).s("tg3: registers do not answer after the reset, PCI command ").x(cfg_rd(ring, d.bdf, abi::kPciRegCommand));
+        uint32_t pci_cmd = ~0u;
+        (void)usr::pci_cfg_read32(ring, d.bdf, abi::kPciRegCommand, &pci_cmd);
+        usr::KlogLine(ring).s("tg3: registers do not answer after the reset, PCI command ").x(pci_cmd);
         return false;
     }
     d.config = d.sram_rd(kSramSig) == kSramMagic ? d.sram_rd(kSramConfig) : 1u << 2;
@@ -548,14 +531,12 @@ void tg3_tx_frame(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t 
     if (!d.link || !len || len > d.base.mtu + 14u) return;
     if (!tx_slot(d)) return restart(d, ring);
     const uint32_t off = d.tx_prod % kTxBufs * kTxBufSize;
-    auto* buf = reinterpret_cast<uint8_t*>(d.tx_bufs.va + off);
-    nic_fast_copy(buf, frame, len);
-    while (len < 60u) buf[len++] = 0;
+    const uint32_t tx_len = nic_copy_pad_tx(reinterpret_cast<uint8_t*>(d.tx_bufs.va + off), frame, len);
     const uint64_t pa = d.tx_bufs.pa + off;
     volatile TxDesc& t = d.ring<TxDesc>(kTxOff)[d.tx_prod];
     t.addr_hi = abi::cpu_to_le32(hi32(pa));
     t.addr_lo = abi::cpu_to_le32(lo32(pa));
-    t.len_flags = abi::cpu_to_le32(static_cast<uint32_t>(len) << 16 | kTxdEnd);
+    t.len_flags = abi::cpu_to_le32(tx_len << 16 | kTxdEnd);
     t.vlan = 0;
     d.tx_prod = (d.tx_prod + 1u) % kTxRing;
     d.wr(kMboxTxProd, d.tx_prod);
@@ -640,17 +621,19 @@ NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.pid = pinfo.owner_pid;
     d.gigabit = pinfo.device != abi::kPciDevBcm57791 && pinfo.device != abi::kPciDevBcm57795;
 
-    const uint32_t pm = find_cap(ring, d.bdf, abi::kPciCapIdPm);
-    if (pm && (cfg_rd(ring, d.bdf, pm + 4u) & 3u)) { // asleep
-        cfg_wr(ring, d.bdf, pm + 4u, 0, 3u);
+    const uint16_t pm = usr::pci_find_cap(ring, d.bdf, abi::kPciCapIdPm);
+    uint32_t pm_ctl = ~0u;
+    if (pm && usr::pci_cfg_read32(ring, d.bdf, static_cast<uint16_t>(pm + 4u), &pm_ctl) && (pm_ctl & 3u)) { // asleep
+        usr::pci_cfg_write_masked(ring, d.bdf, static_cast<uint16_t>(pm + 4u), 0, 3u);
         sleep_ms(ring, 20);
     }
-    const uint32_t rev = cfg_rd(ring, d.bdf, kProductId);
+    uint32_t rev = ~0u;
+    (void)usr::pci_cfg_read32(ring, d.bdf, kProductId, &rev);
     d.asic = rev >> 12;
     if ((d.asic != kAsic57765 && d.asic != kAsic57766) || rev == kRev57765A0) return fail("unknown chip", rev);
 
     // Word order of the registers first: the firmware may have left another one.
-    cfg_wr(ring, d.bdf, kMiscHostCtrl, kMiscHost | kMiscHostMaskInt);
+    usr::pci_cfg_write_masked(ring, d.bdf, kMiscHostCtrl, kMiscHost | kMiscHostMaskInt, ~0u);
     d.wr(kRegBase, 0);
     const uint32_t mac_hi = d.rd(kMacAddrHi), mac_lo = d.rd(kMacAddrLo);
     if (!chip_reset(d, ring)) return nullptr;

@@ -4,6 +4,7 @@
 
 #include "abi/platform.h"
 #include "common/klog.h"
+#include "common/pci_client.h"
 #include "drivers/snd_drv.h"
 
 namespace snd {
@@ -143,29 +144,16 @@ int32_t write_pcm(SndDev* base, abi::IoRing& ring, const void* pcm, size_t bytes
 
 SndDev* probe_a64_audio(abi::IoRing& ring) {
     auto& d = g_audio;
-    static constexpr uint32_t kKinds[] = {
-        abi::kPlatformA64AudioDai, abi::kPlatformA64AudioDigital,
-        abi::kPlatformA64AudioAnalog, abi::kPlatformA64AudioDma,
-    };
-    for (uint32_t want : kKinds) {
-        for (uint32_t i = 0; i < 32u; ++i) {
-            abi::PlatformDevInfo dev{};
-            abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&dev),
-                                      sizeof(dev), abi::kDevMapPlatform, 260);
-            q.aux[0] = i;
-            q.aux[1] = want;
-            const int32_t rc = usr::ring_call(ring, q);
-            if (rc == abi::kErrNoEnt) break;
-            if (rc != 0) continue;
-            auto* mmio = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(dev.mmio_va));
-            switch (dev.kind) {
-            case abi::kPlatformA64AudioDai: d.dai = mmio; break;
-            case abi::kPlatformA64AudioDigital: d.codec = mmio; break;
-            case abi::kPlatformA64AudioAnalog: d.analog = mmio; break;
-            case abi::kPlatformA64AudioDma: d.dma = mmio; d.dma_irq = dev.irq; break;
-            }
-            break;
-        }
+    abi::PlatformDevInfo dev{};
+    if (usr::find_platform_dev(ring, abi::kPlatformA64AudioDai, dev))
+        d.dai = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(dev.mmio_va));
+    if (usr::find_platform_dev(ring, abi::kPlatformA64AudioDigital, dev))
+        d.codec = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(dev.mmio_va));
+    if (usr::find_platform_dev(ring, abi::kPlatformA64AudioAnalog, dev))
+        d.analog = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(dev.mmio_va));
+    if (usr::find_platform_dev(ring, abi::kPlatformA64AudioDma, dev)) {
+        d.dma = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(dev.mmio_va));
+        d.dma_irq = dev.irq;
     }
     if (!d.dai || !d.codec || !d.analog || !d.dma) return nullptr;
 

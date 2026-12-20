@@ -89,13 +89,8 @@ uint32_t pwm_set_rate(SndDev* self, abi::IoRing&, uint32_t rate) {
 SndDev* probe_bcm_pwm_audio(abi::IoRing& ring) {
     static BcmPwmDev dev{};
     abi::PlatformDevInfo found{};
-    bool ok = false;
-    usr::for_each_platform_dev(ring, [&](uint32_t, const abi::PlatformDevInfo& info) {
-        found = info;
-        ok = true;
-        return false;
-    }, abi::kPlatformBcmPwmAudio);
-    if (!ok || !found.mmio_va || found.mmio_size < 0x28u) return nullptr;
+    if (!usr::find_platform_dev(ring, abi::kPlatformBcmPwmAudio, found) ||
+        !found.mmio_va || found.mmio_size < 0x28u) return nullptr;
 
     dev.regs = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(found.mmio_va));
     const uint32_t clk_hz = found.clock_hz ? found.clock_hz : 54'000'000u;

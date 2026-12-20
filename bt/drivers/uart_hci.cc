@@ -160,13 +160,8 @@ void UartHciTransport::load_bcm_hcd(abi::IoRing& ring) {
 
 bool UartHciTransport::probe(abi::IoRing& ring) {
     abi::PlatformDevInfo found{};
-    bool ok = false;
-    usr::for_each_platform_dev(ring, [&](uint32_t, const abi::PlatformDevInfo& info) {
-        found = info;
-        ok = true;
-        return false;
-    }, abi::kPlatformBcmBtUart);
-    if (!ok || !found.mmio_va || found.mmio_size < 0x48u) return false;
+    if (!usr::find_platform_dev(ring, abi::kPlatformBcmBtUart, found) ||
+        !found.mmio_va || found.mmio_size < 0x48u) return false;
 
     regs_ = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(found.mmio_va));
     // Configure PL011 for 115200 8N1 with hardware RTS/CTS flow control (48 MHz UART clock).

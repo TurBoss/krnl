@@ -247,6 +247,12 @@ struct UsbHcd {
 
 inline void usb_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
+inline bool usb_claim_irq(UsbHcd* hcd, uint32_t irq) {
+    if (!irq || usr::ring_call(*hcd->ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 214)) != 0) return false;
+    hcd->irq_id = irq;
+    return true;
+}
+
 // Called while a transfer or a delay is waited for; `ms` = 0 stands for one yield.
 extern void (*usb_wait_hook)(abi::IoRing& ring, uint32_t ms);
 
