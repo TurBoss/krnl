@@ -20,9 +20,11 @@ constexpr uint32_t kDmaErrors = 0x234, kDmaClear = 0x337, kDataBusy = 1u << 10;
 constexpr uint32_t kAutoStop = 1u << 12, kAutoDone = 1u << 14, kAbort = 1u << 14;
 
 inline void dma_barrier() {
-    // The Pine HAL maps DmaMem as Normal Non-cacheable. Order it with MMIO.
+    // Non-cacheable DMA buffers (ARM64 Normal-NC / T-Head XTheadMae NC) must be ordered with MMIO.
 #if defined(__aarch64__)
     asm volatile("dsb osh" ::: "memory");
+#elif defined(__riscv)
+    asm volatile("fence iorw, iorw" ::: "memory");
 #else
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif

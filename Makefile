@@ -208,7 +208,7 @@ ifeq ($(ARCH),riscv64)
 # The boards share the HAL and add a board.cc
 BOARD_DIR := $(HAL_DIR)
 HAL_DIR   := hal/riscv64/common
-KRNL_BASE := $(if $(filter visionfive2,$(PLATFORM)),0x48000000,0x80400000)
+KRNL_BASE := $(if $(filter visionfive2 mangopi-mq-pro,$(PLATFORM)),0x48000000,0x80400000)
 endif
 
 COMMON_FLAGS := \
@@ -547,6 +547,14 @@ $(PINE_IMAGE): $(BUILD_DIR)/pine-a64-plus.itb $(BUILD_DIR)/boot.scr $(PINE_UBOOT
 	python3 scripts/mk-pine-sd.py $(PINE_UBOOT)/u-boot-sunxi-with-spl.bin $(BUILD_DIR)/pine-a64-plus.itb $(BUILD_DIR)/boot.scr $@
 endif
 
+ifeq ($(PLATFORM),mangopi-mq-pro)
+all: $(BUILD_DIR)/krnl.bin
+
+$(BUILD_DIR)/krnl.bin: $(TARGET)
+	@mkdir -p $(dir $@)
+	llvm-objcopy -O binary $< $@
+endif
+
 ifeq ($(PLATFORM),visionfive2)
 FIT_FDT_LOAD_ADDR ?= 0x46000000
 VF2_DTS_DIR := hal/riscv64/visionfive2/dts
@@ -593,6 +601,10 @@ $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 run: $(TARGET) $(DISK_IMG)
 ifeq ($(ARCH),mips64)
 	$(GXEMUL) $(GXEMULFLAGS) $(TARGET)
+else ifeq ($(PLATFORM),mangopi-mq-pro)
+	@echo "Allwinner D1 / MangoPi MQ-Pro image: $(BUILD_DIR)/krnl.bin (load at $(KRNL_BASE))"
+	@echo "Boot from U-Boot via OpenSBI with the board's sun20i-d1-mangopi-mq-pro.dtb."
+	@exit 1
 else ifeq ($(PLATFORM),visionfive2)
 	@echo "VisionFive 2 FIT image: $(BUILD_DIR)/vf2.itb"
 	@echo "Copy vf2.itb to the board boot medium and boot it from U-Boot (e.g. bootm)."

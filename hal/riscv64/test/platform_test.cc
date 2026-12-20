@@ -10,6 +10,9 @@
 #include <vector>
 
 #include "../common/platform.h"
+#include "../mangopi-mq-pro/platform.h"
+
+uintptr_t riscv::phys_ptr(uint64_t pa) { return static_cast<uintptr_t>(pa); }
 
 using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;
 
@@ -22,9 +25,9 @@ void expect(const char* what, uint64_t got, uint64_t want) {
     std::printf("FAIL %s: 0x%llx, expected 0x%llx\n", what, static_cast<unsigned long long>(got), static_cast<unsigned long long>(want));
 }
 
-// visionfive2.dtb, virt.dtb (4 harts, 3 GiB) and virt.dtb with 40 reserved ranges
+// visionfive2.dtb, virt.dtb (4 harts, 3 GiB), virt.dtb with 40 reserved ranges, and d1.dtb
 int main(int argc, char** argv) {
-    if (argc != 4) return 2;
+    if (argc != 5) return 2;
     const uint8_t extensions[] = {'i', 0, 'v', 0, 'z', 'v', 'b', 'b', 0};
     expect("V among extensions", riscv::has_vector(extensions, sizeof(extensions)), 1);
     expect("Zvbb alone", riscv::has_vector(extensions + 4, 5), 0);
@@ -44,9 +47,9 @@ int main(int argc, char** argv) {
     expect("V only", riscv::user_features(0, 16), abi::kCpuRvv);
     expect("common vector extensions", riscv::user_features(all & abi::kCpuZvkg, 32), abi::kCpuRvv | abi::kCpuZvkg);
     expect("truncated ISA", riscv::crypto_features(list, sizeof(list) - 1), 0);
-    std::vector<char> blobs[3];
-    hal::fdt::FdtView trees[3];
-    for (int i = 0; i < 3; ++i) {
+    std::vector<char> blobs[4];
+    hal::fdt::FdtView trees[4];
+    for (int i = 0; i < 4; ++i) {
         std::ifstream f(argv[i + 1], std::ios::binary);
         blobs[i].assign(std::istreambuf_iterator<char>(f), {});
         if (!hal::fdt::FdtView::parse(reinterpret_cast<uintptr_t>(blobs[i].data()), trees[i])) {
@@ -93,6 +96,37 @@ int main(int argc, char** argv) {
     for (size_t i = 0; i < reserved.size(); ++i) {
         expect("reserved base", reserved[i].first, i == 0 ? 0x90000000 : 0xa0000000 + (i - 1) * 0x200000);
         expect("reserved size", reserved[i].second, 0x10000);
+    }
+    {
+        riscv::Platform hw{};
+        static d1::Platform* d1_ptr;
+        d1::Platform d1_plat{};
+        d1_ptr = &d1_plat;
+        riscv::read_platform(trees[3], 0, hw, [](const hal::fdt::Node& n) { d1_ptr->on_node(n); },
+                             [](uint64_t, uint64_t) {});
+        expect("d1 thead_mae", hw.thead_mae, 1);
+        expect("d1 no ratified V", hw.vector, 0);
+        expect("d1 timer", hw.timer_hz, 24000000);
+        expect("d1 uart", hw.uart.base, 0x02500000);
+        expect("d1 uart irq", hw.uart.irq, 18);
+        expect("d1 console", hw.uart.console_kind(), abi::kConsoleDwApbMmio);
+        expect("d1 plic", hw.plic_base, 0x10000000);
+        expect("d1 plic irqs", hw.plic_irqs, 176);
+        expect("d1 plic context", hw.plic_context, 1);
+        expect("d1 ram", hw.ram_base, 0x40000000);
+        expect("d1 ram end", hw.ram_end, 0x80000000);
+        // Expect MMC0 (not MMC1), USB0/1 EHCI+OHCI, and EMAC = 6 platform devices.
+        expect("d1 device count", d1_plat.count, 6);
+        expect("d1 mmc0 kind", d1_plat.devices[0].kind, abi::kPlatformSunxiMmc);
+        expect("d1 mmc0 phys", d1_plat.devices[0].phys, 0x04020000);
+        expect("d1 mmc0 irq", d1_plat.devices[0].irq, 56);
+        expect("d1 usb0 ehci", d1_plat.devices[1].kind, abi::kPlatformEhci);
+        expect("d1 usb0 ohci", d1_plat.devices[2].kind, abi::kPlatformOhci);
+        expect("d1 usb1 ehci", d1_plat.devices[3].kind, abi::kPlatformEhci);
+        expect("d1 usb1 ohci", d1_plat.devices[4].kind, abi::kPlatformOhci);
+        expect("d1 emac kind", d1_plat.devices[5].kind, abi::kPlatformSun8iEmac);
+        expect("d1 emac mac0", d1_plat.devices[5].mac[0], 0x02);
+        expect("d1 emac mac5", d1_plat.devices[5].mac[5], 0x55);
     }
     std::printf("[platform] %d checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
