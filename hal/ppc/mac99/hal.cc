@@ -10,6 +10,7 @@
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
 #include "../../common/rtc.h"
+#include "../../common/usercopy.h"
 
 extern "C" {
 extern uint8_t _kernel_end[];
@@ -278,10 +279,12 @@ void aspace_switch(hal::AspaceId aspace) {
     asm volatile("mtsr 1, %0; isync" : : "r"(sr1) : "memory");
 }
 
+inline uintptr_t ppc_phys_ptr(hal::PhysAddr pa) {
+    return kPhysMapBase + static_cast<uintptr_t>(pa);
+}
+
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(kPhysMapBase + static_cast<uintptr_t>(pa));
-    const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    hal::phys_write_bytes(pa, src, len, ppc_phys_ptr);
 }
 
 void icache_sync(hal::PhysAddr pa, size_t len) {
@@ -294,13 +297,7 @@ void icache_sync(hal::PhysAddr pa, size_t len) {
 }
 
 void phys_zero(hal::PhysAddr pa, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(kPhysMapBase + static_cast<uintptr_t>(pa));
-    for (size_t i = 0; i < len; ++i) d[i] = 0;
-}
-
-bool user_range_valid(hal::VirtAddr addr, size_t len) {
-    const uintptr_t end = kUserVirtBase + kUserVirtSize;
-    return addr >= kUserVirtBase && addr <= end && len <= end - addr;
+    hal::phys_zero_bytes(pa, len, ppc_phys_ptr);
 }
 
 bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
@@ -311,42 +308,18 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     const uint32_t pte1 = pte[1];
     const uint32_t pp = pte1 & 3u;
     if (write && pp != 2u) return false;
-    *out_pa = (pte1 & ~0xFFFu) | (static_cast<uint32_t>(va) & 0xFFFu);
+    *out_pa = pte1 & ~0xFFFu;
     return true;
 }
 
 bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
-    if (!user_range_valid(src_user, len)) return false;
-    auto* d = static_cast<uint8_t*>(dst);
-    size_t done = 0;
-    while (done < len) {
-        const hal::VirtAddr va = src_user + done;
-        hal::PhysAddr pa = 0;
-        if (!translate_user_page(va, false, &pa)) return false;
-        size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFu);
-        if (chunk > len - done) chunk = len - done;
-        const auto* s = reinterpret_cast<const uint8_t*>(kPhysMapBase + static_cast<uintptr_t>(pa));
-        for (size_t i = 0; i < chunk; ++i) d[done + i] = s[i];
-        done += chunk;
-    }
-    return true;
+    return hal::user_range_valid(src_user, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_from_user_pages<4096u>(dst, src_user, len, translate_user_page, ppc_phys_ptr);
 }
 
 bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
-    if (!user_range_valid(dst_user, len)) return false;
-    const auto* s = static_cast<const uint8_t*>(src);
-    size_t done = 0;
-    while (done < len) {
-        const hal::VirtAddr va = dst_user + done;
-        hal::PhysAddr pa = 0;
-        if (!translate_user_page(va, true, &pa)) return false;
-        size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFu);
-        if (chunk > len - done) chunk = len - done;
-        auto* d = reinterpret_cast<uint8_t*>(kPhysMapBase + static_cast<uintptr_t>(pa));
-        for (size_t i = 0; i < chunk; ++i) d[i] = s[done + i];
-        done += chunk;
-    }
-    return true;
+    return hal::user_range_valid(dst_user, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_to_user_pages<4096u>(dst_user, src, len, translate_user_page, ppc_phys_ptr);
 }
 
 struct TrapFrame {

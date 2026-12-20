@@ -131,6 +131,17 @@ struct Node {
         return p && len >= 4u ? abi::rd_be32(p) : fallback;
     }
 
+    // Copies 6-byte Ethernet MAC from "local-mac-address" or fallback "mac-address".
+    bool copy_mac_address(uint8_t out[6]) const {
+        if (!out) return false;
+        uint32_t len = 0;
+        const uint8_t* mac = prop("local-mac-address", &len);
+        if (!mac || len != 6u) mac = prop("mac-address", &len);
+        if (!mac || len != 6u) return false;
+        for (size_t i = 0; i < 6u; ++i) out[i] = mac[i];
+        return true;
+    }
+
     // Status helper: per spec, absent status means "okay".
     bool is_okay() const {
         if (!status || status[0] == '\0') return true;

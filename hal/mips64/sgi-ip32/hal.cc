@@ -8,6 +8,7 @@
 #include "../../common/boot_mods.h"
 #include "../../common/percpu.h"
 #include "../../common/rtc.h"
+#include "../../common/usercopy.h"
 
 extern "C" {
 extern char _kernel_end[];
@@ -398,9 +399,7 @@ void aspace_switch(hal::AspaceId aspace) {
 }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(kKseg0Base + pa));
-    const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    hal::phys_write_bytes(pa, src, len, kseg0_ptr);
     asm volatile("sync" ::: "memory");
 }
 
@@ -418,40 +417,28 @@ void icache_sync(hal::PhysAddr pa, size_t len) {
 }
 
 void phys_zero(hal::PhysAddr pa, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(kKseg0Base + pa));
-    for (size_t i = 0; i < len; ++i) d[i] = 0;
+    hal::phys_zero_bytes(pa, len, kseg0_ptr);
 }
 
-bool translate_user_byte(hal::VirtAddr va, bool write, hal::PhysAddr* pa_out) {
+bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* pa_out) {
     AspaceRec* r = g_aspaces.get(g_current_aspace);
     if (!r) return false;
     if (va < kUserVirtBase || va >= kUserVirtBase + kUserVirtSize) return false;
     const uint64_t entry_lo = pte(r, static_cast<size_t>((va - kUserVirtBase) >> 12));
     if ((entry_lo & 2ULL) == 0) return false; // V bit not set
     if (write && (entry_lo & 4ULL) == 0) return false; // D bit not set (RO/CoW page)
-    const uint64_t page_pa = (entry_lo >> 6) << 12;
-    *pa_out = page_pa | (static_cast<uint64_t>(va) & 0xFFFULL);
+    *pa_out = (entry_lo >> 6) << 12;
     return true;
 }
 
 bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
-    auto* d = static_cast<uint8_t*>(dst);
-    for (size_t i = 0; i < len; ++i) {
-        hal::PhysAddr pa = 0;
-        if (!translate_user_byte(src_user + i, false, &pa)) return false;
-        d[i] = *reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(kKseg0Base + pa));
-    }
-    return true;
+    return hal::user_range_valid(src_user, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_from_user_pages<4096u>(dst, src_user, len, translate_user_page, kseg0_ptr);
 }
 
 bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
-    const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < len; ++i) {
-        hal::PhysAddr pa = 0;
-        if (!translate_user_byte(dst_user + i, true, &pa)) return false;
-        *reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(kKseg0Base + pa)) = s[i];
-    }
-    return true;
+    return hal::user_range_valid(dst_user, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_to_user_pages<4096u>(dst_user, src, len, translate_user_page, kseg0_ptr);
 }
 
 // MACE ISA Dallas DS17287 (MC146818-compatible); register n sits at offset n * 0x100.

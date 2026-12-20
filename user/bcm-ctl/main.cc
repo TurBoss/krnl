@@ -4,6 +4,7 @@
 
 #include "abi/platform.h"
 #include "abi/ring.h"
+#include "hal/bcm_mbox.h"
 #include "common/hwio.h"
 #include "common/klog.h"
 #include "common/pci_client.h"
@@ -12,21 +13,7 @@
 
 namespace {
 
-constexpr uint32_t kMboxRead   = 0x00u;
-constexpr uint32_t kMboxStatus = 0x18u;
-constexpr uint32_t kMboxWrite  = 0x20u;
-constexpr uint32_t kMboxFull   = 0x80000000u;
-constexpr uint32_t kMboxEmpty  = 0x40000000u;
-constexpr uint8_t  kMboxPropCh = 8u;
-constexpr uint32_t kVcBusAlias = 0xC0000000u;
-
-constexpr uint32_t kTagGetClockRate    = 0x00030002u;
-constexpr uint32_t kTagGetMaxClockRate = 0x00030004u;
-constexpr uint32_t kTagGetTemperature  = 0x00030006u;
-constexpr uint32_t kTagGetMinClockRate = 0x00030007u;
-constexpr uint32_t kTagGetMaxTemp      = 0x0003000Au;
-constexpr uint32_t kTagSetClockRate    = 0x00038002u;
-constexpr uint32_t kClockArm           = 3u;
+using namespace hal::bcm;
 
 struct BcmMbox {
     uintptr_t mmio_va = 0;
@@ -34,24 +21,9 @@ struct BcmMbox {
     uint64_t pa = 0;
 
     bool call() const {
-        if (!mmio_va || !buf || pa >= 0x40000000ULL) return false;
-        usr::io_mb();
-        const uint32_t msg = ((static_cast<uint32_t>(pa) | kVcBusAlias) & ~0xFu) | (kMboxPropCh & 0xFu);
-        for (uint32_t i = 0; i < 200000u; ++i) {
-            if ((usr::mmio_le_r32(mmio_va + kMboxStatus) & kMboxFull) == 0u) break;
-        }
-        if (usr::mmio_le_r32(mmio_va + kMboxStatus) & kMboxFull) return false;
-        usr::mmio_le_w32(mmio_va + kMboxWrite, msg);
-        usr::io_mb();
-
-        for (uint32_t tries = 0; tries < 400000u; ++tries) {
-            if (usr::mmio_le_r32(mmio_va + kMboxStatus) & kMboxEmpty) continue;
-            if (usr::mmio_le_r32(mmio_va + kMboxRead) == msg) {
-                usr::io_mb();
-                return buf[1] == 0x80000000u;
-            }
-        }
-        return false;
+        return hal::bcm::mbox_call(
+            mmio_va, buf, pa, kVcBusAliasUncached, kMboxPropCh,
+            usr::mmio_le_r32, usr::mmio_le_w32, usr::io_mb, usr::io_mb);
     }
 
     uint32_t query_u32(uint32_t tag, uint32_t id) const {

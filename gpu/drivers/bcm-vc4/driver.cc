@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/platform.h"
+#include "hal/bcm_mbox.h"
 #include "common/hwio.h"
 #include "common/klog.h"
 #include "drivers/common/mode.h"
@@ -11,25 +12,7 @@
 namespace fb {
 namespace {
 
-constexpr uint32_t kMboxRead   = 0x00u;
-constexpr uint32_t kMboxStatus = 0x18u;
-constexpr uint32_t kMboxWrite  = 0x20u;
-constexpr uint32_t kMboxFull   = 0x80000000u;
-constexpr uint32_t kMboxEmpty  = 0x40000000u;
-constexpr uint8_t  kMboxPropCh = 8u;
-constexpr uint32_t kVcBusAlias = 0xC0000000u;
-
-// VideoCore Property Mailbox tags
-constexpr uint32_t kTagGetEdidBlock   = 0x00030020u;
-constexpr uint32_t kTagAllocFb        = 0x00040001u;
-constexpr uint32_t kTagGetPitch       = 0x00040008u;
-constexpr uint32_t kTagSetPhysWh      = 0x00048003u;
-constexpr uint32_t kTagSetVirtWh      = 0x00048004u;
-constexpr uint32_t kTagSetDepth       = 0x00048005u;
-constexpr uint32_t kTagSetPixelOrder  = 0x00048006u;
-constexpr uint32_t kTagSetVirtOffset  = 0x00048009u;
-constexpr uint32_t kTagSetCursorInfo  = 0x00008010u;
-constexpr uint32_t kTagSetCursorState = 0x00008011u;
+using namespace hal::bcm;
 
 constexpr uint32_t kDmaTotalBytes  = 5u * 4096u; // 4 KiB mailbox + 16 KiB 64x64 ARGB cursor
 constexpr uint32_t kCursorOffBytes = 4096u;
@@ -56,24 +39,9 @@ inline BcmVc4Dev& dev_of(FbDev* self) {
 }
 
 bool mbox_call(BcmVc4Dev& d) {
-    if (!d.mbox_va || !d.mbox_buf || d.mbox_pa >= 0x40000000ULL) return false;
-    usr::io_mb();
-    const uint32_t msg = ((static_cast<uint32_t>(d.mbox_pa) | kVcBusAlias) & ~0xFu) | (kMboxPropCh & 0xFu);
-    for (uint32_t i = 0; i < 200000u; ++i) {
-        if ((usr::mmio_le_r32(d.mbox_va + kMboxStatus) & kMboxFull) == 0u) break;
-    }
-    if (usr::mmio_le_r32(d.mbox_va + kMboxStatus) & kMboxFull) return false;
-    usr::mmio_le_w32(d.mbox_va + kMboxWrite, msg);
-    usr::io_mb();
-
-    for (uint32_t tries = 0; tries < 400000u; ++tries) {
-        if (usr::mmio_le_r32(d.mbox_va + kMboxStatus) & kMboxEmpty) continue;
-        if (usr::mmio_le_r32(d.mbox_va + kMboxRead) == msg) {
-            usr::io_mb();
-            return d.mbox_buf[1] == 0x80000000u;
-        }
-    }
-    return false;
+    return hal::bcm::mbox_call(
+        d.mbox_va, d.mbox_buf, d.mbox_pa, kVcBusAliasUncached, kMboxPropCh,
+        usr::mmio_le_r32, usr::mmio_le_w32, usr::io_mb, usr::io_mb);
 }
 
 bool read_edid_block(BcmVc4Dev& d, uint32_t block_num, uint8_t out[128]) {
@@ -126,60 +94,19 @@ bool vc4_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
     if (frame_bytes > self->vram_bytes) return false;
     const uint32_t req_virt_h = (frame_bytes * 2u <= self->vram_bytes) ? (height * 2u) : height;
 
-    volatile uint32_t* b = d.mbox_buf;
-    b[0]  = 35u * 4u;
-    b[1]  = 0u;
-    b[2]  = kTagSetPhysWh;
-    b[3]  = 8u;
-    b[4]  = 8u;
-    b[5]  = width;
-    b[6]  = height;
-    b[7]  = kTagSetVirtWh;
-    b[8]  = 8u;
-    b[9]  = 8u;
-    b[10] = width;
-    b[11] = req_virt_h;
-    b[12] = kTagSetVirtOffset;
-    b[13] = 8u;
-    b[14] = 8u;
-    b[15] = 0u;
-    b[16] = 0u;
-    b[17] = kTagSetDepth;
-    b[18] = 4u;
-    b[19] = 4u;
-    b[20] = bpp;
-    b[21] = kTagSetPixelOrder;
-    b[22] = 4u;
-    b[23] = 4u;
-    b[24] = 0u; // BGR -> XRGB8888 in little-endian
-    b[25] = kTagAllocFb;
-    b[26] = 8u;
-    b[27] = 4u;
-    b[28] = 4096u;
-    b[29] = 0u;
-    b[30] = kTagGetPitch;
-    b[31] = 4u;
-    b[32] = 0u;
-    b[33] = 0u;
-    b[34] = 0u;
+    hal::bcm::MboxFb got{};
+    if (!hal::bcm::mbox_init_fb(d.mbox_buf, width, height, req_virt_h, bpp, [&] { return mbox_call(d); }, got)) {
+        return false;
+    }
+    if (d.fb_phys && got.phys != d.fb_phys) return false;
+    if (static_cast<uint64_t>(got.pitch) * got.height > self->vram_bytes) return false;
 
-    if (!mbox_call(d)) return false;
-    const uint32_t addr  = b[28] & 0x3FFFFFFFu;
-    const uint32_t pitch = b[33];
-    const uint32_t got_w = b[5];
-    const uint32_t got_h = b[6];
-    const uint32_t got_vh = b[11];
-    const uint32_t got_bpp = b[20];
-    if (!addr || !pitch || !got_w || !got_h) return false;
-    if (d.fb_phys && addr != d.fb_phys) return false;
-    if (static_cast<uint64_t>(pitch) * got_h > self->vram_bytes) return false;
-
-    self->width    = got_w;
-    self->height   = got_h;
-    self->pitch    = pitch;
-    self->bpp      = got_bpp;
-    self->fb_bytes = static_cast<size_t>(pitch) * got_h;
-    d.virt_height  = got_vh >= got_h ? got_vh : got_h;
+    self->width    = got.width;
+    self->height   = got.height;
+    self->pitch    = got.pitch;
+    self->bpp      = got.bpp;
+    self->fb_bytes = static_cast<size_t>(got.pitch) * got.height;
+    d.virt_height  = got.virt_height;
     return true;
 }
 
@@ -284,7 +211,7 @@ bool vc4_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint
     b[5]  = 64u;
     b[6]  = 64u;
     b[7]  = 0u;
-    b[8]  = static_cast<uint32_t>(d.cursor_pa) | kVcBusAlias;
+    b[8]  = static_cast<uint32_t>(d.cursor_pa) | kVcBusAliasUncached;
     b[9]  = hot_x & 63u;
     b[10] = hot_y & 63u;
     b[11] = 0u;

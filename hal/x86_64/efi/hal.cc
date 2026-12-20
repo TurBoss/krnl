@@ -20,6 +20,7 @@
 #include "../../common/direct_map.h"
 #include "../../common/percpu.h"
 #include "../../common/rtc.h"
+#include "../../common/usercopy.h"
 #include "../../common/x86_lapic.h"
 #include "../../common/x86_msi.h"
 #include "../../common/x86_vtd.h"
@@ -1317,11 +1318,6 @@ void register_callbacks(const hal::KernelCallbacks* callbacks) {
     }
 }
 
-bool user_range_valid(hal::VirtAddr addr, size_t len) {
-    const uint64_t end = kUserVirtBase + kUserVirtSize;
-    return addr >= kUserVirtBase && addr <= end && len <= end - addr;
-}
-
 bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     Cpu& me = this_cpu();
     const hal::AspaceId aspace = me.loaded_aspace;
@@ -1332,42 +1328,20 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     if ((pte & ((1ULL << 0) | (1ULL << 2))) != ((1ULL << 0) | (1ULL << 2))) return false;
     if ((pte & ((1ULL << 4) | (1ULL << 3))) != 0) return false; // Reject PCD/PWT (device MMIO) pages
     if (write && (pte & (1ULL << 1)) == 0) return false;
-    const hal::PhysAddr pa = (pte & 0x000FFFFFFFFFF000ULL) | (va & 0xFFFULL);
-    if (!direct_mapped(pa)) return false;
-    *out_pa = pa;
+    const hal::PhysAddr page_pa = pte & 0x000FFFFFFFFFF000ULL;
+    if (!direct_mapped(page_pa)) return false;
+    *out_pa = page_pa;
     return true;
 }
 
 bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
-    if (!user_range_valid(src_user, len)) return false;
-    auto* d = static_cast<uint8_t*>(dst);
-    size_t done = 0;
-    while (done < len) {
-        const hal::VirtAddr va = src_user + done;
-        hal::PhysAddr pa = 0;
-        if (!translate_user_page(va, false, &pa)) return false;
-        size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFULL);
-        if (chunk > len - done) chunk = len - done;
-        fast_copy(d + done, reinterpret_cast<const void*>(phys_ptr(pa)), chunk);
-        done += chunk;
-    }
-    return true;
+    return hal::user_range_valid(src_user, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_from_user_pages<4096u>(dst, src_user, len, translate_user_page, phys_ptr, fast_copy);
 }
 
 bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
-    if (!user_range_valid(dst_user, len)) return false;
-    const auto* s = static_cast<const uint8_t*>(src);
-    size_t done = 0;
-    while (done < len) {
-        const hal::VirtAddr va = dst_user + done;
-        hal::PhysAddr pa = 0;
-        if (!translate_user_page(va, true, &pa)) return false;
-        size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFULL);
-        if (chunk > len - done) chunk = len - done;
-        fast_copy(reinterpret_cast<void*>(phys_ptr(pa)), s + done, chunk);
-        done += chunk;
-    }
-    return true;
+    return hal::user_range_valid(dst_user, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_to_user_pages<4096u>(dst_user, src, len, translate_user_page, phys_ptr, fast_copy);
 }
 
 struct TrapFrame64 {

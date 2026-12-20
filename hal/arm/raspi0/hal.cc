@@ -4,10 +4,13 @@
 
 #include "abi/platform.h"
 #include "abi/ring.h"
+#include "hal/bcm_mbox.h"
 #include "hal/hal.h"
 #include "hal/fdt.h"
 #include "../common/arm_hal.h"
+#include "../../common/bcm_pm.h"
 #include "../../common/boot_mods.h"
+#include "../../common/pl011.h"
 
 extern "C" {
 extern char _kernel_end[];
@@ -39,26 +42,9 @@ inline void mmio_w32(uintptr_t addr, uint32_t val) {
     *reinterpret_cast<volatile uint32_t*>(addr) = val;
 }
 
-void uart_init() {
-    mmio_w32(kUartBase + 0x30u, 0u);     // CR = 0 (disable)
-    mmio_w32(kUartBase + 0x44u, 0x7FFu); // ICR clear all interrupts
-    mmio_w32(kUartBase + 0x24u, 1u);     // IBRD (3 MHz / 115200)
-    mmio_w32(kUartBase + 0x28u, 40u);    // FBRD
-    mmio_w32(kUartBase + 0x2Cu, 0x70u);  // LCRH: 8N1 + FIFO enable
-    mmio_w32(kUartBase + 0x30u, 0x301u); // CR: UARTEN | TXE | RXE
-}
-
-void console_putc(char c) {
-    while (mmio_r32(kUartBase + 0x18u) & (1u << 5)) {} // UARTFR.TXFF
-    mmio_w32(kUartBase + 0x00u, static_cast<uint32_t>(static_cast<uint8_t>(c)));
-}
-
-void console_write(const char* s, size_t n) {
-    for (size_t i = 0; i < n; ++i) {
-        if (s[i] == '\n') console_putc('\r');
-        console_putc(s[i]);
-    }
-}
+void uart_init() { hal::pl011::init(kUartBase, 1u, 40u); }
+void console_putc(char c) { hal::pl011::putc_raw(kUartBase, c); }
+void console_write(const char* s, size_t n) { hal::pl011::write(kUartBase, s, n); }
 
 uint64_t timer_now() {
     uint32_t hi1 = 0, lo = 0, hi2 = 0;
@@ -129,86 +115,27 @@ void on_irq() {
 
 alignas(16) volatile uint32_t g_mbox_buf[36]{};
 
-struct MboxFb {
-    uint32_t phys = 0;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    uint32_t pitch = 0;
-    uint32_t bpp = 0;
-};
-
 bool mbox_call(uint8_t ch) {
     const uintptr_t va = reinterpret_cast<uintptr_t>(g_mbox_buf);
-    for (size_t off = 0; off < sizeof(g_mbox_buf); off += 32) hal::arm::dccmvac(va + off);
-    hal::arm::dsb();
-
     const uint32_t pa = hal::arm::virt_to_phys(va);
-    const uint32_t msg = ((pa | 0x40000000u) & ~0xFu) | (ch & 0xFu);
-    for (uint32_t i = 0; i < 100000u; ++i) {
-        if ((mmio_r32(kMboxBase + 0x18u) & 0x80000000u) == 0u) break; // STATUS.FULL
-    }
-    mmio_w32(kMboxBase + 0x20u, msg); // WRITE
-
-    for (uint32_t tries = 0; tries < 200000u; ++tries) {
-        if (mmio_r32(kMboxBase + 0x18u) & 0x40000000u) continue; // STATUS.EMPTY
-        const uint32_t r = mmio_r32(kMboxBase + 0x00u); // READ
-        if (r == msg) {
+    return hal::bcm::mbox_call(
+        kMboxBase, g_mbox_buf, pa, hal::bcm::kVcBusAliasL2, ch, mmio_r32, mmio_w32,
+        [va] {
+            for (size_t off = 0; off < sizeof(g_mbox_buf); off += 32) hal::arm::dccmvac(va + off);
+            hal::arm::dsb();
+        },
+        [va] {
             for (size_t off = 0; off < sizeof(g_mbox_buf); off += 32) {
                 asm volatile("mcr p15, 0, %0, c7, c6, 1" : : "r"(va + off) : "memory"); // DCIMVAC
             }
             hal::arm::dsb();
-            return g_mbox_buf[1] == 0x80000000u;
-        }
-    }
-    return false;
+        },
+        100000u, 200000u);
 }
 
-MboxFb init_mbox_fb() {
-    MboxFb fb{};
-    g_mbox_buf[0]  = 35u * 4u;
-    g_mbox_buf[1]  = 0u;          // Request
-    g_mbox_buf[2]  = 0x00048003u; // Set physical width/height
-    g_mbox_buf[3]  = 8u;
-    g_mbox_buf[4]  = 8u;
-    g_mbox_buf[5]  = 640u;
-    g_mbox_buf[6]  = 480u;
-    g_mbox_buf[7]  = 0x00048004u; // Set virtual width/height
-    g_mbox_buf[8]  = 8u;
-    g_mbox_buf[9]  = 8u;
-    g_mbox_buf[10] = 640u;
-    g_mbox_buf[11] = 480u;
-    g_mbox_buf[12] = 0x00048009u; // Set virtual offset
-    g_mbox_buf[13] = 8u;
-    g_mbox_buf[14] = 8u;
-    g_mbox_buf[15] = 0u;
-    g_mbox_buf[16] = 0u;
-    g_mbox_buf[17] = 0x00048005u; // Set depth
-    g_mbox_buf[18] = 4u;
-    g_mbox_buf[19] = 4u;
-    g_mbox_buf[20] = 32u;
-    g_mbox_buf[21] = 0x00048006u; // Set pixel order (0 = BGR -> XRGB8888 in LE)
-    g_mbox_buf[22] = 4u;
-    g_mbox_buf[23] = 4u;
-    g_mbox_buf[24] = 0u;
-    g_mbox_buf[25] = 0x00040001u; // Allocate framebuffer
-    g_mbox_buf[26] = 8u;
-    g_mbox_buf[27] = 4u;
-    g_mbox_buf[28] = 4096u;       // Alignment -> returns bus addr
-    g_mbox_buf[29] = 0u;          // -> returns size
-    g_mbox_buf[30] = 0x00040008u; // Get pitch
-    g_mbox_buf[31] = 4u;
-    g_mbox_buf[32] = 0u;
-    g_mbox_buf[33] = 0u;
-    g_mbox_buf[34] = 0u;          // End tag
-
-    if (!mbox_call(8u)) return fb;
-    const uint32_t addr = g_mbox_buf[28] & 0x3FFFFFFFu;
-    if (!addr || !g_mbox_buf[33]) return fb;
-    fb.phys   = addr;
-    fb.width  = g_mbox_buf[5];
-    fb.height = g_mbox_buf[6];
-    fb.pitch  = g_mbox_buf[33];
-    fb.bpp    = g_mbox_buf[20];
+hal::bcm::MboxFb init_mbox_fb() {
+    hal::bcm::MboxFb fb{};
+    (void)hal::bcm::mbox_init_fb(g_mbox_buf, 640u, 480u, 480u, 32u, [] { return mbox_call(hal::bcm::kMboxPropCh); }, fb);
     return fb;
 }
 
@@ -223,21 +150,10 @@ hal::MemRegion  g_mem_regions[1];
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 char            g_cmdline[256]{};
 
-hal::CpuId current_cpu_id() { return 0; }
-const char* cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return "single CPU platform"; }
-void ipi_send(hal::CpuId) {}
-[[noreturn]] void cpu_idle() { hal::arm::halt(); }
-void shutdown() { hal::arm::halt(); }
 void reboot() {
-    // BCM2835 PM Watchdog full reset (password 0x5A000000)
-    constexpr uint32_t kPmPassword = 0x5A000000u;
-    const uint32_t rstc = mmio_r32(kPmBase + 0x1Cu);
-    mmio_w32(kPmBase + 0x24u, kPmPassword | 16u); // PM_WDOG
-    mmio_w32(kPmBase + 0x1Cu, kPmPassword | (rstc & ~0x30u) | 0x20u); // PM_RSTC full reset
+    hal::bcm::pm_watchdog_reset(kPmBase, 16u);
     hal::arm::halt();
 }
-uint32_t pci_read32(uint8_t, uint8_t, uint8_t, uint16_t) { return 0xFFFFFFFFu; }
-void pci_write32(uint8_t, uint8_t, uint8_t, uint16_t, uint32_t) {}
 
 } // namespace
 
@@ -269,7 +185,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .reserved = 0,
     };
 
-    const MboxFb fb = init_mbox_fb();
+    const hal::bcm::MboxFb fb = init_mbox_fb();
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
     const hal::HalOps ops{
@@ -303,14 +219,14 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .task_grant_io = hal::arm::task_grant_io,
         .task_set_current = hal::arm::task_set_current,
         .task_run_current = hal::arm::task_run_current,
-        .pci_read32 = pci_read32,
-        .pci_write32 = pci_write32,
-        .cpu_id = current_cpu_id,
-        .cpu_start = cpu_start,
-        .ipi_send = ipi_send,
-        .cpu_idle = cpu_idle,
+        .pci_read32 = hal::arm::pci_read32,
+        .pci_write32 = hal::arm::pci_write32,
+        .cpu_id = hal::arm::cpu_id,
+        .cpu_start = hal::arm::cpu_start,
+        .ipi_send = hal::arm::ipi_send,
+        .cpu_idle = hal::arm::cpu_idle,
         .halt = hal::arm::halt,
-        .shutdown = shutdown,
+        .shutdown = hal::arm::shutdown,
         .reboot = reboot,
         .aspace_query_page = hal::arm::aspace_query_page,
         .rtc_unix_secs = rtc_read_epoch,

@@ -9,6 +9,7 @@
 #include "../../common/ieee1275.h"
 #include "../../common/rtc.h"
 #include "../../common/soft_page_table.h"
+#include "../../common/usercopy.h"
 
 extern "C" {
 extern char _trap_stack_top[];
@@ -274,10 +275,10 @@ bool aspace_map_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, u
     return true;
 }
 
+inline uintptr_t id_phys_ptr(hal::PhysAddr pa) { return static_cast<uintptr_t>(pa); }
+
 void phys_write(hal::PhysAddr dst, const void* src, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(dst);
-    const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    hal::phys_write_bytes(dst, src, len, id_phys_ptr);
 }
 
 void icache_sync(hal::PhysAddr pa, size_t len) {
@@ -286,54 +287,26 @@ void icache_sync(hal::PhysAddr pa, size_t len) {
 }
 
 void phys_zero(hal::PhysAddr dst, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(dst);
-    for (size_t i = 0; i < len; ++i) d[i] = 0;
+    hal::phys_zero_bytes(dst, len, id_phys_ptr);
+}
+
+bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
+    const uint64_t tte = tte_at(g_current_aspace, va);
+    if (!tte || (write && (tte & kTteWrite) == 0)) return false;
+    *out_pa = tte & kTtePa;
+    return true;
 }
 
 bool copy_from_user(void* dst, hal::VirtAddr src_va, size_t len) {
     if (len == 0) return true;
-    if (src_va < kUserVirtBase || src_va >= kUserVirtBase + kUserVirtSize ||
-        len > (kUserVirtBase + kUserVirtSize) - src_va) {
-        return false;
-    }
-    auto* out = static_cast<uint8_t*>(dst);
-    size_t done = 0;
-    while (done < len) {
-        const uint64_t va = src_va + done;
-        const size_t off = static_cast<size_t>(va & 0x1FFFULL);
-        const uint64_t tte = tte_at(g_current_aspace, va);
-        if (!tte) return false;
-        const uint64_t pa = tte & kTtePa;
-        size_t chunk = kPageSize - off;
-        if (chunk > len - done) chunk = len - done;
-        const auto* src = reinterpret_cast<const uint8_t*>(pa + off);
-        for (size_t i = 0; i < chunk; ++i) out[done + i] = src[i];
-        done += chunk;
-    }
-    return true;
+    return hal::user_range_valid(src_va, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_from_user_pages<kPageSize>(dst, src_va, len, translate_user_page, id_phys_ptr);
 }
 
 bool copy_to_user(hal::VirtAddr dst_va, const void* src, size_t len) {
     if (len == 0) return true;
-    if (dst_va < kUserVirtBase || dst_va >= kUserVirtBase + kUserVirtSize ||
-        len > (kUserVirtBase + kUserVirtSize) - dst_va) {
-        return false;
-    }
-    const auto* in = static_cast<const uint8_t*>(src);
-    size_t done = 0;
-    while (done < len) {
-        const uint64_t va = dst_va + done;
-        const size_t off = static_cast<size_t>(va & 0x1FFFULL);
-        const uint64_t tte = tte_at(g_current_aspace, va);
-        if ((tte & kTteWrite) == 0) return false;
-        const uint64_t pa = tte & kTtePa;
-        size_t chunk = kPageSize - off;
-        if (chunk > len - done) chunk = len - done;
-        auto* dst = reinterpret_cast<uint8_t*>(pa + off);
-        for (size_t i = 0; i < chunk; ++i) dst[i] = in[done + i];
-        done += chunk;
-    }
-    return true;
+    return hal::user_range_valid(dst_va, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_to_user_pages<kPageSize>(dst_va, src, len, translate_user_page, id_phys_ptr);
 }
 
 bool user_writable(hal::VirtAddr va) { return (tte_at(g_current_aspace, va) & kTteWrite) != 0; }

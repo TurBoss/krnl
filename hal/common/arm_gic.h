@@ -47,6 +47,7 @@ public:
             w32(dist_ + kDCtlr, 1);
             return;
         }
+#ifdef __aarch64__
         w32(dist_ + kDCtlr, 0);
         wait_rwp();
         for (uint32_t i = 1; i < words; ++i) {
@@ -57,13 +58,22 @@ public:
         w32(dist_ + kDCtlr, 0x13u); // affinity routing, group 1
         wait_rwp();
         for (uint32_t irq = 32; irq < words * 32u && irq < kSpurious; ++irq) w64(dist_ + kDIrouter + irq * 8u, boot.affinity);
+#else
+        (void)boot;
+#endif
     }
 
     // Enables the CPU interface of the calling CPU and its private interrupts in ppi_sgi_mask.
     bool init_cpu(GicCpu& c, uint32_t ppi_sgi_mask) {
+#ifdef __aarch64__
         uint64_t mpidr;
         asm volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
         c.affinity = mpidr & 0xFF00FFFFFFULL;
+#else
+        uint32_t mpidr = 0;
+        asm volatile("mrc p15, 0, %0, c0, c0, 5" : "=r"(mpidr));
+        c.affinity = mpidr & 0x00FFFFFFu;
+#endif
         if (!v3_) {
             c.v2_mask = static_cast<uint8_t>(r32(dist_ + kDItargetsr) & 0xFFu);
             if (c.v2_mask == 0) c.v2_mask = 1; // uniprocessor GIC: target registers read as zero
@@ -72,6 +82,7 @@ public:
             w32(cpu_if_ + kCCtlr, 1);
             return true;
         }
+#ifdef __aarch64__
         c.redist = find_redist(c.affinity);
         if (c.redist == 0) return false;
         w32(c.redist + kRWaker, r32(c.redist + kRWaker) & ~2u);
@@ -88,6 +99,9 @@ public:
         asm volatile("msr s3_0_c12_c12_4, xzr");                       // ICC_CTLR_EL1: EOI also deactivates
         asm volatile("msr s3_0_c12_c12_7, %0; isb" : : "r"(uint64_t{1})); // ICC_IGRPEN1_EL1
         return true;
+#else
+        return false;
+#endif
     }
 
     // Routes a shared interrupt to the boot CPU and enables it.
@@ -103,27 +117,41 @@ public:
     }
 
     uint32_t ack() const {
-        if (!v3_) return r32(cpu_if_ + kCIar);
-        uint64_t iar;
-        asm volatile("mrs %0, s3_0_c12_c12_0; dsb sy" : "=r"(iar)); // ICC_IAR1_EL1
-        return static_cast<uint32_t>(iar);
+#ifdef __aarch64__
+        if (v3_) {
+            uint64_t iar;
+            asm volatile("mrs %0, s3_0_c12_c12_0; dsb sy" : "=r"(iar)); // ICC_IAR1_EL1
+            return static_cast<uint32_t>(iar);
+        }
+#endif
+        return r32(cpu_if_ + kCIar);
     }
     uint32_t irq_id(uint32_t iar) const { return v3_ ? iar & 0xFFFFFFu : iar & 0x3FFu; }
     void eoi(uint32_t iar) const {
-        if (!v3_) w32(cpu_if_ + kCEoir, iar);
-        else asm volatile("msr s3_0_c12_c12_1, %0; isb" : : "r"(static_cast<uint64_t>(iar))); // ICC_EOIR1_EL1
+#ifdef __aarch64__
+        if (v3_) {
+            asm volatile("msr s3_0_c12_c12_1, %0; isb" : : "r"(static_cast<uint64_t>(iar))); // ICC_EOIR1_EL1
+            return;
+        }
+#endif
+        w32(cpu_if_ + kCEoir, iar);
     }
 
     void send_sgi(const GicCpu& target, uint32_t sgi) const {
+#ifdef __aarch64__
         asm volatile("dsb ishst" ::: "memory");
-        if (!v3_) {
-            w32(dist_ + kDSgir, (static_cast<uint32_t>(target.v2_mask) << 16) | sgi);
+        if (v3_) {
+            const uint64_t a = target.affinity, aff0 = a & 0xFFu;
+            const uint64_t v = (((a >> 32) & 0xFFu) << 48) | ((aff0 >> 4) << 44) | (((a >> 16) & 0xFFu) << 32) |
+                               (static_cast<uint64_t>(sgi) << 24) | (((a >> 8) & 0xFFu) << 16) | (1ULL << (aff0 & 0xFu));
+            asm volatile("msr s3_0_c12_c11_5, %0; isb" : : "r"(v)); // ICC_SGI1R_EL1
             return;
         }
-        const uint64_t a = target.affinity, aff0 = a & 0xFFu;
-        const uint64_t v = (((a >> 32) & 0xFFu) << 48) | ((aff0 >> 4) << 44) | (((a >> 16) & 0xFFu) << 32) |
-                           (static_cast<uint64_t>(sgi) << 24) | (((a >> 8) & 0xFFu) << 16) | (1ULL << (aff0 & 0xFu));
-        asm volatile("msr s3_0_c12_c11_5, %0; isb" : : "r"(v)); // ICC_SGI1R_EL1
+#else
+        uint32_t zero = 0;
+        asm volatile("mcr p15, 0, %0, c7, c10, 4" : : "r"(zero) : "memory");
+#endif
+        w32(dist_ + kDSgir, (static_cast<uint32_t>(target.v2_mask) << 16) | sgi);
     }
 
 private:
@@ -141,13 +169,16 @@ private:
 
     static uint32_t r32(uintptr_t a) { return *reinterpret_cast<volatile uint32_t*>(a); }
     static void w32(uintptr_t a, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(a) = v; }
-    static void w64(uintptr_t a, uint64_t v) { *reinterpret_cast<volatile uint64_t*>(a) = v; }
     static void w8(uintptr_t a, uint8_t v) { *reinterpret_cast<volatile uint8_t*>(a) = v; }
+#ifdef __aarch64__
+    static void w64(uintptr_t a, uint64_t v) { *reinterpret_cast<volatile uint64_t*>(a) = v; }
     void wait_rwp() const { while ((r32(dist_ + kDCtlr) & (1u << 31)) != 0) asm volatile("yield"); }
+#endif
 
     // Private interrupts are banked: in the distributor on GICv2, in the redistributor on GICv3.
     uintptr_t bank(uint32_t irq, const GicCpu& c) const { return v3_ && irq < 32 ? c.redist + kSgiFrame : dist_; }
 
+#ifdef __aarch64__
     uintptr_t find_redist(uint64_t affinity) const {
         const uint32_t want = static_cast<uint32_t>(affinity & 0xFFFFFFu) | static_cast<uint32_t>((affinity >> 32) << 24);
         for (size_t i = 0; i < redist_count_; ++i) {
@@ -161,6 +192,7 @@ private:
         }
         return 0;
     }
+#endif
 
     bool v3_ = false;
     uintptr_t dist_ = 0, cpu_if_ = 0;

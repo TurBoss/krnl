@@ -6,7 +6,9 @@
 #include "hal/hal.h"
 #include "hal/fdt.h"
 #include "../common/arm_hal.h"
+#include "../../common/arm_gic.h"
 #include "../../common/boot_mods.h"
+#include "../../common/pl011.h"
 
 extern "C" {
 extern char _kernel_end[];
@@ -27,21 +29,9 @@ constexpr uint32_t kUartIrq       = 33u; // PL011 SPI 1 (32 + 1)
 inline uint32_t mmio_r32(uintptr_t addr) {
     return *reinterpret_cast<const volatile uint32_t*>(addr);
 }
-inline void mmio_w32(uintptr_t addr, uint32_t val) {
-    *reinterpret_cast<volatile uint32_t*>(addr) = val;
-}
 
-void console_putc(char c) {
-    while (mmio_r32(kUartBase + 0x18u) & (1u << 5)) {} // UARTFR.TXFF
-    mmio_w32(kUartBase + 0x00u, static_cast<uint32_t>(static_cast<uint8_t>(c)));
-}
-
-void console_write(const char* s, size_t n) {
-    for (size_t i = 0; i < n; ++i) {
-        if (s[i] == '\n') console_putc('\r');
-        console_putc(s[i]);
-    }
-}
+void console_putc(char c) { hal::pl011::putc_raw(kUartBase, c); }
+void console_write(const char* s, size_t n) { hal::pl011::write(kUartBase, s, n); }
 
 uint64_t g_timer_freq = 62'500'000ULL;
 
@@ -70,42 +60,33 @@ uint64_t rtc_read_epoch() {
     return mmio_r32(kRtcBase + 0x00u);
 }
 
-void gic_enable_irq(uint32_t irq) {
-    mmio_w32(kGicdBase + 0x100u + (irq / 32u) * 4u, 1u << (irq % 32u)); // GICD_ISENABLER
-    if (irq >= 32u) {
-        const uintptr_t reg = kGicdBase + 0x800u + (irq & ~3u);
-        const uint32_t shift = (irq & 3u) * 8u;
-        mmio_w32(reg, (mmio_r32(reg) & ~(0xFFu << shift)) | (1u << shift)); // Target CPU 0
-    }
-}
+hal::arm::Gic g_gic;
+hal::arm::GicCpu g_gic_cpu{};
 
 void gic_init() {
-    mmio_w32(kGicdBase + 0x000u, 0u); // GICD_CTLR disable
-    mmio_w32(kGiccBase + 0x000u, 0u); // GICC_CTLR disable
-    mmio_w32(kGiccBase + 0x004u, 0xFFu); // GICC_PMR allow all priorities
-    gic_enable_irq(kTimerIrq);
-    mmio_w32(kGicdBase + 0x000u, 1u); // GICD_CTLR enable
-    mmio_w32(kGiccBase + 0x000u, 1u); // GICC_CTLR enable
+    g_gic.set_v2(kGicdBase, kGiccBase);
+    (void)g_gic.init_cpu(g_gic_cpu, 1u << kTimerIrq);
+    g_gic.init_distributor(g_gic_cpu);
     hal::arm::dsb();
 }
 
 bool irq_enable(hal::IrqId irq) {
-    if (irq >= 256u) return false;
-    gic_enable_irq(irq);
+    if (irq >= g_gic.lines()) return false;
+    g_gic.enable(irq, g_gic_cpu);
     return true;
 }
 
 void on_irq() {
-    const uint32_t iar = mmio_r32(kGiccBase + 0x00Cu);
-    const uint32_t irq = iar & 0x3FFu;
-    if (irq >= 1020u) return;
+    const uint32_t iar = g_gic.ack();
+    const uint32_t irq = g_gic.irq_id(iar);
+    if (irq >= hal::arm::Gic::kSpurious) return;
     if (irq == kTimerIrq) {
         timer_mask();
     } else if (irq >= 32u) {
         // Mask level-triggered SPI in GICD until user driver clears device & calls kIrqWait.
-        mmio_w32(kGicdBase + 0x180u + (irq / 32u) * 4u, 1u << (irq % 32u));
+        g_gic.mask(irq, g_gic_cpu);
     }
-    mmio_w32(kGiccBase + 0x010u, iar); // GICC_EOIR
+    g_gic.eoi(iar);
     if (irq == kTimerIrq) {
         if (hal::arm::g_state.callbacks && hal::arm::g_state.callbacks->on_timer_tick) {
             hal::arm::g_state.callbacks->on_timer_tick();
@@ -119,14 +100,7 @@ hal::MemRegion  g_mem_regions[1];
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 char            g_cmdline[256]{};
 
-hal::CpuId current_cpu_id() { return 0; }
-const char* cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return "single CPU platform"; }
-void ipi_send(hal::CpuId) {}
-[[noreturn]] void cpu_idle() { hal::arm::halt(); }
-void shutdown() { hal::arm::halt(); }
 void reboot() { hal::arm::halt(); }
-uint32_t pci_read32(uint8_t, uint8_t, uint8_t, uint16_t) { return 0xFFFFFFFFu; }
-void pci_write32(uint8_t, uint8_t, uint8_t, uint16_t, uint32_t) {}
 
 } // namespace
 
@@ -194,14 +168,14 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .task_grant_io = hal::arm::task_grant_io,
         .task_set_current = hal::arm::task_set_current,
         .task_run_current = hal::arm::task_run_current,
-        .pci_read32 = pci_read32,
-        .pci_write32 = pci_write32,
-        .cpu_id = current_cpu_id,
-        .cpu_start = cpu_start,
-        .ipi_send = ipi_send,
-        .cpu_idle = cpu_idle,
+        .pci_read32 = hal::arm::pci_read32,
+        .pci_write32 = hal::arm::pci_write32,
+        .cpu_id = hal::arm::cpu_id,
+        .cpu_start = hal::arm::cpu_start,
+        .ipi_send = hal::arm::ipi_send,
+        .cpu_idle = hal::arm::cpu_idle,
         .halt = hal::arm::halt,
-        .shutdown = shutdown,
+        .shutdown = hal::arm::shutdown,
         .reboot = reboot,
         .aspace_query_page = hal::arm::aspace_query_page,
         .rtc_unix_secs = rtc_read_epoch,

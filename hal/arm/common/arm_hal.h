@@ -414,6 +414,14 @@ inline void wait_for_interrupt() {
     for (;;) asm volatile("mcr p15, 0, %0, c7, c0, 4" : : "r"(zero) : "memory");
 }
 
+inline hal::CpuId cpu_id() { return 0; }
+inline const char* cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return "single CPU platform"; }
+inline void ipi_send(hal::CpuId) {}
+[[noreturn]] inline void cpu_idle() { halt(); }
+inline void shutdown() { halt(); }
+inline uint32_t pci_read32(uint8_t, uint8_t, uint8_t, uint16_t) { return 0xFFFFFFFFu; }
+inline void pci_write32(uint8_t, uint8_t, uint8_t, uint16_t, uint32_t) {}
+
 inline void trap_dispatch(TrapFrame32* frame) {
     const bool from_user = (frame->cpsr & 0x1Fu) == 0x10u;
     if (from_user && g_state.current_task) *g_state.current_task = *frame;

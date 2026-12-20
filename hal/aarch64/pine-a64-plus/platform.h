@@ -59,13 +59,7 @@ struct Platform {
             if (fel && (base == 0x01c1a000 || base == 0x01c1a400)) return;
             auto& dev = devices[count++];
             dev = {base, static_cast<uint32_t>(size), irq, kind};
-            if (kind == abi::kPlatformSun8iEmac) {
-                uint32_t len = 0;
-                const auto* mac = node.prop("local-mac-address", &len);
-                if (!mac || len != sizeof(dev.mac)) mac = node.prop("mac-address", &len);
-                if (mac && len == sizeof(dev.mac))
-                    for (size_t i = 0; i < len; ++i) dev.mac[i] = mac[i];
-            }
+            if (kind == abi::kPlatformSun8iEmac) (void)node.copy_mac_address(dev.mac);
         });
     }
 

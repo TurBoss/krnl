@@ -14,7 +14,10 @@
 #include "../../common/fdt_cpus.h"
 #include "../../common/direct_map.h"
 #include "../../common/percpu.h"
+#include "../../common/pl011.h"
 #include "../../common/psci.h"
+#include "../../common/sunxi_rtc.h"
+#include "../../common/usercopy.h"
 #ifdef KRNL_PINE_A64_PLUS
 #include "../pine-a64-plus/audio.h"
 #include "../pine-a64-plus/boot_screen.h"
@@ -162,8 +165,7 @@ void uart_putc_raw(char c) {
         return;
     }
 #endif
-    while ((mmio_read32(g_uart_base + 0x18) & (1u << 5)) != 0) {}
-    mmio_write32(g_uart_base, static_cast<uint8_t>(c));
+    hal::pl011::putc_raw(g_uart_base, c);
 }
 
 void console_putc(char c) {
@@ -604,9 +606,7 @@ void aspace_switch(hal::AspaceId aspace) {
 }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(phys_ptr(pa));
-    const auto* s = static_cast<const uint8_t*>(src);
-    for (size_t i = 0; i < len; ++i) d[i] = s[i];
+    hal::phys_write_bytes(pa, src, len, phys_ptr);
 }
 
 void icache_sync(hal::PhysAddr pa, size_t len) {
@@ -618,8 +618,7 @@ void icache_sync(hal::PhysAddr pa, size_t len) {
 }
 
 void phys_zero(hal::PhysAddr pa, size_t len) {
-    auto* d = reinterpret_cast<uint8_t*>(phys_ptr(pa));
-    for (size_t i = 0; i < len; ++i) d[i] = 0;
+    hal::phys_zero_bytes(pa, len, phys_ptr);
 }
 
 // Numbers the CPUs, the boot CPU first, and allocates their records.
@@ -727,7 +726,11 @@ void fpu_restore(const uint8_t* p) {
 }
 
 uint64_t rtc_read_epoch() {
-    if (kPine) return 1767225600ULL;
+    if (kPine) {
+        const uint64_t sec = hal::sunxi_rtc_unix_secs(kDirectBase + 0x01F00000ULL, false);
+        return (sec >= 1577836800ULL) ? sec : 1767225600ULL;
+    }
+    if (kRaspi4) return 1767225600ULL;
     // ARM PL031 RTC at 0x09010000 on QEMU virt: RTCDR (+0x00) gives Unix epoch seconds.
     const uint32_t sec = *reinterpret_cast<const volatile uint32_t*>(kDirectBase + 0x09010000UL);
     return (sec >= 1577836800u) ? static_cast<uint64_t>(sec) : 1767225600ULL;
@@ -737,11 +740,6 @@ void register_callbacks(const hal::KernelCallbacks* callbacks) {
     g_callbacks = callbacks;
     // ASID 0 belongs to the kernel.
     g_aspaces.init(callbacks, phys_ptr, (1u << g_asid_bits) - 1u);
-}
-
-bool user_range_valid(hal::VirtAddr addr, size_t len) {
-    const uintptr_t end = kUserVirtBase + kUserVirtSize;
-    return addr >= kUserVirtBase && addr <= end && len <= end - addr;
 }
 
 bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
@@ -754,42 +752,18 @@ bool translate_user_page(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     if ((pte & (kDescValid | kDescPage)) != (kDescValid | kDescPage)) return false;
     if ((pte & (1ULL << 6)) == 0) return false; // AP[1]=0 means EL1-only
     if (write && (pte & (1ULL << 7)) != 0) return false; // AP[2]=1 means read-only
-    *out_pa = (pte & 0x0000FFFFFFFFF000ULL) | (va & 0xFFFULL);
+    *out_pa = pte & 0x0000FFFFFFFFF000ULL;
     return true;
 }
 
 bool copy_from_user(void* dst, hal::VirtAddr src_user, size_t len) {
-    if (!user_range_valid(src_user, len)) return false;
-    auto* d = static_cast<uint8_t*>(dst);
-    size_t done = 0;
-    while (done < len) {
-        const hal::VirtAddr va = src_user + done;
-        hal::PhysAddr pa = 0;
-        if (!translate_user_page(va, false, &pa)) return false;
-        size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFULL);
-        if (chunk > len - done) chunk = len - done;
-        const auto* s = reinterpret_cast<const uint8_t*>(phys_ptr(pa));
-        for (size_t i = 0; i < chunk; ++i) d[done + i] = s[i];
-        done += chunk;
-    }
-    return true;
+    return hal::user_range_valid(src_user, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_from_user_pages<4096u>(dst, src_user, len, translate_user_page, phys_ptr);
 }
 
 bool copy_to_user(hal::VirtAddr dst_user, const void* src, size_t len) {
-    if (!user_range_valid(dst_user, len)) return false;
-    const auto* s = static_cast<const uint8_t*>(src);
-    size_t done = 0;
-    while (done < len) {
-        const hal::VirtAddr va = dst_user + done;
-        hal::PhysAddr pa = 0;
-        if (!translate_user_page(va, true, &pa)) return false;
-        size_t chunk = 4096u - static_cast<size_t>(va & 0xFFFULL);
-        if (chunk > len - done) chunk = len - done;
-        auto* d = reinterpret_cast<uint8_t*>(phys_ptr(pa));
-        for (size_t i = 0; i < chunk; ++i) d[i] = s[done + i];
-        done += chunk;
-    }
-    return true;
+    return hal::user_range_valid(dst_user, len, kUserVirtBase, kUserVirtSize) &&
+           hal::copy_to_user_pages<4096u>(dst_user, src, len, translate_user_page, phys_ptr);
 }
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
@@ -1368,9 +1342,13 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .kexec = kexec,
         .reboot_poll = reboot_poll,
         .aspace_query_page = aspace_query_page,
-        .rtc_unix_secs = (kPine || kRaspi4) ? nullptr : +[]() -> uint64_t {
-            return mmio_read32(kDirectBase + 0x09010000);
-        },
+        .rtc_unix_secs = kRaspi4 ? nullptr
+                       : kPine   ? +[]() -> uint64_t {
+                             return hal::sunxi_rtc_unix_secs(kDirectBase + 0x01F00000ULL, false);
+                         }
+                       : +[]() -> uint64_t {
+                             return mmio_read32(kDirectBase + 0x09010000);
+                         },
         .wait_for_interrupt = wait_for_interrupt,
         .idle_state = idle_state,
         .idle_enter = idle_enter,

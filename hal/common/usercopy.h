@@ -21,8 +21,20 @@ inline void phys_zero_bytes(PhysAddr pa, size_t len, PhysPtrFn phys_ptr) {
     for (size_t i = 0; i < len; ++i) d[i] = 0;
 }
 
-template <size_t PageSize = 4096u, typename TranslateFn, typename PhysPtrFn>
-inline bool copy_from_user_pages(void* dst, VirtAddr src_va, size_t len, TranslateFn translate, PhysPtrFn phys_ptr) {
+inline bool user_range_valid(VirtAddr addr, size_t len, VirtAddr base, size_t size) {
+    const VirtAddr end = base + size;
+    return addr >= base && addr <= end && len <= end - addr;
+}
+
+struct DefaultCopy {
+    void operator()(void* dst, const void* src, size_t len) const {
+        __builtin_memcpy(dst, src, len);
+    }
+};
+
+template <size_t PageSize = 4096u, typename TranslateFn, typename PhysPtrFn, typename CopyFn = DefaultCopy>
+inline bool copy_from_user_pages(void* dst, VirtAddr src_va, size_t len, TranslateFn translate, PhysPtrFn phys_ptr,
+                                 CopyFn copy = {}) {
     auto* out = static_cast<uint8_t*>(dst);
     size_t done = 0;
     while (done < len) {
@@ -32,15 +44,15 @@ inline bool copy_from_user_pages(void* dst, VirtAddr src_va, size_t len, Transla
         const size_t off = static_cast<size_t>(va & (PageSize - 1u));
         size_t chunk = PageSize - off;
         if (chunk > len - done) chunk = len - done;
-        const auto* src = reinterpret_cast<const uint8_t*>(phys_ptr(pa + off));
-        for (size_t i = 0; i < chunk; ++i) out[done + i] = src[i];
+        copy(out + done, reinterpret_cast<const void*>(phys_ptr(pa + off)), chunk);
         done += chunk;
     }
     return true;
 }
 
-template <size_t PageSize = 4096u, typename TranslateFn, typename PhysPtrFn>
-inline bool copy_to_user_pages(VirtAddr dst_va, const void* src, size_t len, TranslateFn translate, PhysPtrFn phys_ptr) {
+template <size_t PageSize = 4096u, typename TranslateFn, typename PhysPtrFn, typename CopyFn = DefaultCopy>
+inline bool copy_to_user_pages(VirtAddr dst_va, const void* src, size_t len, TranslateFn translate, PhysPtrFn phys_ptr,
+                               CopyFn copy = {}) {
     const auto* in = static_cast<const uint8_t*>(src);
     size_t done = 0;
     while (done < len) {
@@ -50,8 +62,7 @@ inline bool copy_to_user_pages(VirtAddr dst_va, const void* src, size_t len, Tra
         const size_t off = static_cast<size_t>(va & (PageSize - 1u));
         size_t chunk = PageSize - off;
         if (chunk > len - done) chunk = len - done;
-        auto* dst = reinterpret_cast<uint8_t*>(phys_ptr(pa + off));
-        for (size_t i = 0; i < chunk; ++i) dst[i] = in[done + i];
+        copy(reinterpret_cast<void*>(phys_ptr(pa + off)), in + done, chunk);
         done += chunk;
     }
     return true;

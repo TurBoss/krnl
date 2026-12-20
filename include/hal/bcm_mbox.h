@@ -1,0 +1,139 @@
+// Shared Broadcom VideoCore Property Mailbox protocol definitions and helpers
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace hal::bcm {
+
+// Mailbox 0 (read) / Mailbox 1 (write) register offsets
+inline constexpr uint32_t kMboxRead   = 0x00u;
+inline constexpr uint32_t kMboxStatus = 0x18u;
+inline constexpr uint32_t kMboxWrite  = 0x20u;
+
+inline constexpr uint32_t kMboxFull   = 0x80000000u;
+inline constexpr uint32_t kMboxEmpty  = 0x40000000u;
+inline constexpr uint32_t kMboxRespOk = 0x80000000u;
+inline constexpr uint8_t  kMboxPropCh = 8u;
+
+// VideoCore bus address aliases
+inline constexpr uint32_t kVcBusAliasL2       = 0x40000000u; // BCM2835 (L2 coherent)
+inline constexpr uint32_t kVcBusAliasUncached = 0xC0000000u; // BCM2711 (uncached direct)
+
+// Property Mailbox tags
+inline constexpr uint32_t kTagGetBoardMac     = 0x00010003u;
+inline constexpr uint32_t kTagGetArmMemory    = 0x00010005u;
+inline constexpr uint32_t kTagGetClockRate    = 0x00030002u;
+inline constexpr uint32_t kTagGetMaxClockRate = 0x00030004u;
+inline constexpr uint32_t kTagGetTemperature  = 0x00030006u;
+inline constexpr uint32_t kTagGetMinClockRate = 0x00030007u;
+inline constexpr uint32_t kTagGetMaxTemp      = 0x0003000Au;
+inline constexpr uint32_t kTagGetEdidBlock    = 0x00030020u;
+inline constexpr uint32_t kTagNotifyXhciReset = 0x00030058u;
+inline constexpr uint32_t kTagSetClockRate    = 0x00038002u;
+inline constexpr uint32_t kTagAllocFb         = 0x00040001u;
+inline constexpr uint32_t kTagGetPitch        = 0x00040008u;
+inline constexpr uint32_t kTagSetPhysWh       = 0x00048003u;
+inline constexpr uint32_t kTagSetVirtWh       = 0x00048004u;
+inline constexpr uint32_t kTagSetDepth        = 0x00048005u;
+inline constexpr uint32_t kTagSetPixelOrder   = 0x00048006u;
+inline constexpr uint32_t kTagSetVirtOffset   = 0x00048009u;
+inline constexpr uint32_t kTagSetCursorInfo   = 0x00008010u;
+inline constexpr uint32_t kTagSetCursorState  = 0x00008011u;
+
+inline constexpr uint32_t kClockArm           = 3u;
+
+struct MboxFb {
+    uint32_t phys = 0;
+    uint32_t size = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t virt_height = 0;
+    uint32_t pitch = 0;
+    uint32_t bpp = 0;
+};
+
+template <typename Read32, typename Write32, typename PreWrite, typename PostRead>
+inline bool mbox_call(uintptr_t mbox_va, volatile uint32_t* buf, uint64_t buf_pa,
+                      uint32_t bus_alias, uint8_t ch,
+                      Read32 rd32, Write32 wr32, PreWrite pre_write, PostRead post_read,
+                      uint32_t max_wait = 200000u, uint32_t max_tries = 400000u) {
+    if (!mbox_va || !buf || buf_pa >= 0x40000000ULL) return false;
+    pre_write();
+    const uint32_t msg = ((static_cast<uint32_t>(buf_pa) | bus_alias) & ~0xFu) | (ch & 0xFu);
+    for (uint32_t i = 0; i < max_wait; ++i) {
+        if ((rd32(mbox_va + kMboxStatus) & kMboxFull) == 0u) break;
+    }
+    if (rd32(mbox_va + kMboxStatus) & kMboxFull) return false;
+    wr32(mbox_va + kMboxWrite, msg);
+
+    for (uint32_t tries = 0; tries < max_tries; ++tries) {
+        if (rd32(mbox_va + kMboxStatus) & kMboxEmpty) continue;
+        if (rd32(mbox_va + kMboxRead) == msg) {
+            post_read();
+            return buf[1] == kMboxRespOk;
+        }
+    }
+    return false;
+}
+
+template <typename CallFn>
+inline bool mbox_init_fb(volatile uint32_t* buf, uint32_t width, uint32_t height,
+                         uint32_t virt_height, uint32_t bpp, CallFn call_fn, MboxFb& out) {
+    out = MboxFb{};
+    buf[0]  = 35u * 4u;
+    buf[1]  = 0u;
+    buf[2]  = kTagSetPhysWh;
+    buf[3]  = 8u;
+    buf[4]  = 8u;
+    buf[5]  = width;
+    buf[6]  = height;
+    buf[7]  = kTagSetVirtWh;
+    buf[8]  = 8u;
+    buf[9]  = 8u;
+    buf[10] = width;
+    buf[11] = virt_height;
+    buf[12] = kTagSetVirtOffset;
+    buf[13] = 8u;
+    buf[14] = 8u;
+    buf[15] = 0u;
+    buf[16] = 0u;
+    buf[17] = kTagSetDepth;
+    buf[18] = 4u;
+    buf[19] = 4u;
+    buf[20] = bpp;
+    buf[21] = kTagSetPixelOrder;
+    buf[22] = 4u;
+    buf[23] = 4u;
+    buf[24] = 0u; // BGR -> XRGB8888 in little-endian
+    buf[25] = kTagAllocFb;
+    buf[26] = 8u;
+    buf[27] = 4u;
+    buf[28] = 4096u;
+    buf[29] = 0u;
+    buf[30] = kTagGetPitch;
+    buf[31] = 4u;
+    buf[32] = 0u;
+    buf[33] = 0u;
+    buf[34] = 0u;
+
+    if (!call_fn()) return false;
+    const uint32_t addr  = buf[28] & 0x3FFFFFFFu;
+    const uint32_t pitch = buf[33];
+    const uint32_t got_w = buf[5];
+    const uint32_t got_h = buf[6];
+    if (!addr || !pitch || !got_w || !got_h) return false;
+    out.phys        = addr;
+    out.size        = buf[29] ? buf[29] : pitch * got_h;
+    out.width       = got_w;
+    out.height      = got_h;
+    out.virt_height = buf[11] >= got_h ? buf[11] : got_h;
+    out.pitch       = pitch;
+    out.bpp         = buf[20];
+    return true;
+}
+
+} // namespace hal::bcm
