@@ -625,13 +625,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // Query display resources & bind primary scanout GEM BO via /dev/dri/card0.
     uint32_t width = 320, height = 200, pitch = 1280;
     bool drm_ok = false;
+    bool watch_modes = false;
+    uint64_t mode_at = 0;
     auto show_surface = [&] {
         g_scanout_handle = abi::kDrmHandleScanout;
+        watch_modes = false;
         abi::DrmReq q{};
         q.op = static_cast<uint32_t>(abi::DrmOp::kGetResources);
         abi::DrmResp r{};
         if (drm_call(ring, static_cast<uint32_t>(shm_id), shm_buf, q, &r) &&
             r.width > 0 && r.height > 0 && (r.caps & abi::kDrmCap2dAccel) != 0u) {
+            watch_modes = (r.caps & abi::kDrmCapModeset) != 0u;
             width = r.width;
             height = r.height;
             pitch = (r.pitch >= width * 4u) ? r.pitch : (width * 4u);
@@ -671,17 +675,25 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     constexpr uint32_t kFg = kDefaultFg;
     constexpr uint32_t kBg = kDefaultBg;
     TermState ts{};
-    if (!once_mode) {
-        g_cur_enabled = true;
-        g_cur_visible = true;
-        char bar[80]{};
-        size_t bp = usr::append_str(bar, 0, "\x1b[30;46m krnl term | ");
+    char bar[80]{};
+    auto update_bar = [&] {
+        size_t old = usr::cstr_len(bar);
+        if (old > g_grid_cols) old = g_grid_cols;
+        size_t bp = usr::append_str(bar, 0, " krnl term | ");
         bp = usr::append_uint(bar, bp, width);
         bar[bp++] = 'x';
         bp = usr::append_uint(bar, bp, height);
-        bp = usr::append_str(bar, bp, "x32 | ANSI/VT100 \x1b[0m\n");
+        bp = usr::append_str(bar, bp, "x32 | ANSI/VT100 ");
         bar[bp] = '\0';
-        term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, ts, bar);
+        for (size_t i = 0; i < bp && i < g_grid_cols; ++i) cell(0, i) = TermCell{bar[i], 0u, 6u};
+        for (size_t i = bp; i < old; ++i) cell(0, i) = TermCell{' ', 8u, 8u};
+        g_row_dirty[0] = 1;
+    };
+    if (!once_mode) {
+        g_cur_enabled = true;
+        g_cur_visible = true;
+        update_bar();
+        term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, ts, "\n");
     } else {
         g_cur_enabled = false;
         g_cur_visible = false;
@@ -1089,9 +1101,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         gpu_gone = false;
         gpu_status = watch_display_server(ring, static_cast<uint32_t>(shm_id), shm_buf);
         show_surface();
-        if (!grid_resize(width / kFontW, height / g_font_h)) running = false;
+        // Refresh the banner only if the first row still contains it and survives the resize.
+        const uint32_t rows = height / g_font_h;
+        bool have_bar = g_cur_row < rows;
+        for (size_t i = 0; have_bar && i < g_grid_cols && bar[i]; ++i) {
+            const auto& c = cell(0, i);
+            have_bar = c.ch == bar[i] && c.fg_idx == 0u && c.bg_idx == 6u;
+        }
+        if (!grid_resize(width / kFontW, rows)) {
+            running = false;
+            return;
+        }
+        if (have_bar) update_bar();
+        cursor_drawn = false;
         ts.cy = g_cur_row * g_font_h;
         if (ts.cx + kFontW > width) ts.cx = 0;
+        g_cur_col = ts.cx / kFontW;
         (void)font_upload(ring, static_cast<uint32_t>(shm_id), shm_buf);
         fb_fill_screen(ring, static_cast<uint32_t>(shm_id), shm_buf);
         for (uint32_t r = 0; r < g_grid_rows; ++r) g_row_drawn[r] = 0, g_row_dirty[r] = 1;
@@ -1118,13 +1143,32 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
         uint32_t wait_ms = gpu_gone || kfd < 0 || mfd < 0 || (sh_pid > 0 && sh_status < 0) ? 500 : abi::kPollForever;
         const bool blink = g_cur_enabled && g_cur_blinks < kBlinks;
-        if (blink || repeat_key.type) {
+        const bool check_mode = watch_modes && !gpu_gone;
+        if (blink || repeat_key.type || check_mode) {
             uint64_t now = 0;
             if (usr::p9_read(ring, ticks_fd, &now, sizeof(now)) == sizeof(now)) {
                 auto wake_at = [&](uint64_t deadline) {
                     const uint32_t ms = static_cast<uint32_t>(deadline - now) * kTickMs;
                     if (ms < wait_ms) wait_ms = ms;
                 };
+                if (check_mode) {
+                    if (now >= mode_at) {
+                        mode_at = now + 500 / kTickMs;
+                        // A ctl modeset returns to the primary scanout.
+                        abi::DrmReq q{};
+                        q.op = static_cast<uint32_t>(abi::DrmOp::kGetResources);
+                        abi::DrmResp r{};
+                        if (drm_call(ring, static_cast<uint32_t>(shm_id), shm_buf, q, &r) &&
+                            r.handle == abi::kDrmHandleScanout && r.width && r.height &&
+                            (width != r.width || height != r.height || pitch != r.pitch)) {
+                            close_fd(ring, gpu_status);
+                            gpu_status = -1;
+                            gpu_gone = true;
+                            continue;
+                        }
+                    }
+                    wake_at(mode_at);
+                }
                 if (repeat_key.type) {
                     if (!repeat_at) {
                         repeat_at = now + kRepeatDelayTicks;

@@ -598,6 +598,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     }
     if (op == abi::DrmOp::kGetResources) {
         resp.status = 0;
+        if (dev->hw_set_mode) resp.caps |= abi::kDrmCapModeset;
         resp.handle = g_active_crtc_handle;
         resp.size = static_cast<uint32_t>(vram_total(dev));
         resp.vram_off = static_cast<uint32_t>(gpusrv::SharedBufs::client_limit(dev) >> 20);
