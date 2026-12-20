@@ -70,6 +70,7 @@ constexpr uint32_t kDrmCapBoScanout  = 1u << 18; // Answer to kGemCreate with kG
 constexpr uint32_t kDrmCapBufferedFlip = 1u << 19; // Accept a final kPresent before the display switches buffers
 constexpr uint32_t kDrmCapPrivateWindow = 1u << 20; // Partial presents can copy GPU tiles from private targets
 constexpr uint32_t kDrmCapMailbox = 1u << 21; // Four scanout buffers with replaceable pending presentation
+constexpr uint32_t kDrmCapModeset = 1u << 22; // The driver can change the display mode at runtime
 
 // Most the server maps of one client SHM object; offsets and sizes are checked against the object's own size.
 constexpr uint32_t kDrmShmWindowMax = 64u << 20;
