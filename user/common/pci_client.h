@@ -259,4 +259,46 @@ inline bool find_platform_dev(abi::IoRing& ring, uint32_t kind, abi::PlatformDev
     return ok;
 }
 
+// Declarative Devicetree `compatible` string matching for userspace platform drivers (Linux `of_device_id` style).
+inline bool dt_compat_is(const abi::PlatformDevInfo& dev, const char* compat) {
+    if (!compat || dev.compat[0] == '\0') return false;
+    size_t i = 0;
+    while (i < sizeof(dev.compat) && dev.compat[i] != '\0' && compat[i] != '\0') {
+        if (dev.compat[i] != compat[i]) return false;
+        ++i;
+    }
+    return (i < sizeof(dev.compat) && dev.compat[i] == '\0' && compat[i] == '\0');
+}
+
+template <size_t N>
+inline bool dt_compat_matches(const abi::PlatformDevInfo& dev, const char* const (&compats)[N]) {
+    for (size_t i = 0; i < N; ++i) {
+        if (dt_compat_is(dev, compats[i])) return true;
+    }
+    return false;
+}
+
+template <size_t N, class Fn>
+inline void for_each_dt_match(abi::IoRing& ring, const char* const (&compats)[N], Fn&& fn,
+                              uint32_t fallback_kind = 0) {
+    for_each_platform_dev(ring, [&](uint32_t idx, const abi::PlatformDevInfo& info) {
+        const bool matched = info.compat[0] != '\0' ? dt_compat_matches(info, compats)
+                                                    : (fallback_kind != 0 && info.kind == fallback_kind);
+        if (matched && !fn(idx, info)) return false;
+        return true;
+    }, fallback_kind);
+}
+
+template <size_t N>
+inline bool find_dt_match(abi::IoRing& ring, const char* const (&compats)[N], abi::PlatformDevInfo& out,
+                          uint32_t fallback_kind = 0) {
+    bool ok = false;
+    for_each_dt_match(ring, compats, [&](uint32_t, const abi::PlatformDevInfo& info) {
+        out = info;
+        ok = true;
+        return false;
+    }, fallback_kind);
+    return ok;
+}
+
 } // namespace usr

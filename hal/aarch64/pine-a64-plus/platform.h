@@ -5,6 +5,7 @@
 #pragma once
 
 #include "abi/platform.h"
+#include "../../common/fdt_platform.h"
 #include "hal/fdt.h"
 #include "hal/hal.h"
 
@@ -35,32 +36,25 @@ struct Platform {
     }
 
     void discover(const hal::fdt::FdtView& fdt, bool fel, bool audio, bool mali) {
-        fdt.walk([&](const hal::fdt::Node& node) {
-            if (!node.is_okay() || count == sizeof(devices) / sizeof(devices[0])) return;
-            uint32_t kind = 0;
-            if (node.has_compatible("allwinner,sun50i-a64-ehci")) kind = abi::kPlatformEhci;
-            else if (node.has_compatible("allwinner,sun50i-a64-ohci")) kind = abi::kPlatformOhci;
-            else if (node.has_compatible("allwinner,sun50i-a64-emac")) kind = abi::kPlatformSun8iEmac;
-            else if (node.has_compatible("allwinner,sun50i-a64-mmc")) kind = abi::kPlatformSunxiMmc;
-            else if (audio && node.has_compatible("allwinner,sun50i-a64-codec-i2s")) kind = abi::kPlatformA64AudioDai;
-            else if (audio && node.has_compatible("allwinner,sun50i-a64-codec")) kind = abi::kPlatformA64AudioDigital;
-            else if (audio && node.has_compatible("allwinner,sun50i-a64-codec-analog")) kind = abi::kPlatformA64AudioAnalog;
-            else if (audio && node.has_compatible("allwinner,sun50i-a64-dma")) kind = abi::kPlatformA64AudioDma;
-            else if (mali && node.has_compatible("allwinner,sun50i-a64-mali") &&
-                     node.has_compatible("arm,mali-400")) kind = abi::kPlatformMali400;
-            else return;
-            uint64_t base = 0, size = 0;
-            uint32_t irq = 0;
-            if (!node.get_reg(0, base, size) || !base || !size || size > 0x10000) return;
-            // Only MMC0 is the microSD socket. MMC1 is wired to the SDIO Wi-Fi header.
-            if (kind == abi::kPlatformSunxiMmc && (base != 0x01c0f000 || size != 0x1000)) return;
-            if (!node.first_irq(irq) && kind != abi::kPlatformA64AudioAnalog) return;
-            // The upper port may still be attached to the USB host that booted us.
-            if (fel && (base == 0x01c1a000 || base == 0x01c1a400)) return;
-            auto& dev = devices[count++];
-            dev = {base, static_cast<uint32_t>(size), irq, kind};
-            if (kind == abi::kPlatformSun8iEmac) (void)node.copy_mac_address(dev.mac);
-        });
+        size_t cnt = count;
+        (void)hal::fdt::discover_platform_devices(
+            fdt, devices, sizeof(devices) / sizeof(devices[0]), cnt,
+            [&](const hal::fdt::Node& node, hal::PlatformDevice& dev) {
+                if (dev.size == 0 || dev.size > 0x10000u) return false;
+                if (dev.kind == abi::kPlatformSunxiDe2) return false; // Handled via hdmi_mixer()
+                if (!audio && (dev.kind == abi::kPlatformA64AudioDai || dev.kind == abi::kPlatformA64AudioDigital ||
+                               dev.kind == abi::kPlatformA64AudioAnalog || dev.kind == abi::kPlatformA64AudioDma))
+                    return false;
+                if (dev.kind == abi::kPlatformMali400 && (!mali || !node.has_compatible("allwinner,sun50i-a64-mali")))
+                    return false;
+                // Only MMC0 is the microSD socket. MMC1 is wired to the SDIO Wi-Fi header.
+                if (dev.kind == abi::kPlatformSunxiMmc && (dev.phys != 0x01c0f000u || dev.size != 0x1000u)) return false;
+                if (!dev.irq && dev.kind != abi::kPlatformA64AudioAnalog) return false;
+                // The upper port may still be attached to the USB host that booted us.
+                if (fel && (dev.phys == 0x01c1a000u || dev.phys == 0x01c1a400u)) return false;
+                return true;
+            });
+        count = static_cast<uint32_t>(cnt);
     }
 
     static void update(uintptr_t addr, uint32_t clear, uint32_t set) {

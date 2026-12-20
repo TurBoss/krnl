@@ -11,6 +11,7 @@
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/cmdline.h"
+#include "../../common/acpi.h"
 #include "../../common/fdt_cpus.h"
 #include "../../common/fdt_platform.h"
 #include "../../common/direct_map.h"
@@ -103,13 +104,15 @@ constexpr uint32_t kUartIrq = kPine ? 32 : kRaspi4 ? 153 : kRk3326 ? 49 : 33;
 hal::arm::Gic g_gic;
 uintptr_t g_uart_base = kUartBase;
 uint32_t g_uart_irq = kUartIrq;
-uint32_t g_console_kind = kRk3326 ? abi::kConsoleDwApbMmio : abi::kConsolePl011Mmio;
+[[maybe_unused]] uint32_t g_console_kind = kRk3326 ? abi::kConsoleDwApbMmio : abi::kConsolePl011Mmio;
 uint32_t g_ecam_buses = (kPine || kRaspi4 || kRk3326) ? 0 : 256;
 uintptr_t g_ecam_base = (kPine || kRaspi4 || kRk3326) ? 0 : 0x4010000000ULL;
 uintptr_t g_virtio_mmio_base = (kPine || kRaspi4 || kRk3326) ? 0 : 0x0a000000ULL;
 hal::PlatformDevice g_fdt_devs[32]{};
 size_t g_fdt_dev_count = 0;
 hal::fdt::DiscoveredSimpleFb g_fdt_fb{};
+hal::AcpiInfo g_acpi{};
+bool g_have_acpi = false;
 
 struct TrapFrame;
 
@@ -263,40 +266,34 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
             g_ecam_base = static_cast<uintptr_t>(ecam.base);
             g_ecam_buses = ecam.buses;
         }
+        hal::fdt::DiscoveredUart uart{};
+        if (hal::fdt::discover_stdout_uart(fdt, uart) && uart.kind == hal::fdt::UartKind::kPl011) {
+            g_uart_base = kDirectBase + static_cast<uintptr_t>(uart.base);
+            g_console_kind = abi::kConsolePl011Mmio;
+#ifdef KRNL_PINE_A64_PLUS
+            g_dw_apb_uart = false;
+#endif
+            if (uart.irq != 0) g_uart_irq = uart.irq;
+        }
+        hal::fdt::DiscoveredIntc intc{};
+        if (hal::fdt::discover_intc(fdt, intc) && intc.kind == hal::fdt::IntcKind::kGicV2 &&
+            intc.base0 != 0 && intc.base1 != 0) {
+            g_gic.set_v2(kDirectBase + static_cast<uintptr_t>(intc.base0),
+                         kDirectBase + static_cast<uintptr_t>(intc.base1));
+        }
         bool found_virtio = false;
         fdt.walk([&](const hal::fdt::Node& n) {
             if (!n.is_okay()) return;
-            if (n.has_compatible("arm,pl011")) {
-                uint64_t addr = 0, sz = 0;
-                if (!n.get_reg_phys(0, addr, sz) || !addr) return;
-                g_uart_base = kDirectBase + static_cast<uintptr_t>(addr);
-                g_console_kind = abi::kConsolePl011Mmio;
-#ifdef KRNL_PINE_A64_PLUS
-                g_dw_apb_uart = false;
-#endif
-                uint32_t irq = 0;
-                if (n.first_irq(irq) && irq != 0) g_uart_irq = irq;
-            } else if (n.has_compatible("arm,cortex-a15-gic") || n.has_compatible("arm,gic-400")) {
-                uint64_t a0 = 0, s0 = 0, a1 = 0, s1 = 0;
-                if (n.get_reg_phys(0, a0, s0) && n.get_reg_phys(1, a1, s1) && a0 != 0 && a1 != 0) {
-                    g_gic.set_v2(kDirectBase + static_cast<uintptr_t>(a0), kDirectBase + static_cast<uintptr_t>(a1));
-                }
-            } else if (n.has_compatible("arm,gic-v3")) {
+            if (n.has_compatible("arm,gic-v3")) {
                 uint64_t addr = 0, size = 0;
                 if (!n.get_reg_phys(0, addr, size) || addr == 0) return;
                 g_gic.set_v3(kDirectBase + static_cast<uintptr_t>(addr));
                 for (uint32_t i = 1; i <= n.redist_regions && n.get_reg_phys(i, addr, size); ++i) {
                     (void)g_gic.add_redist_region(kDirectBase + static_cast<uintptr_t>(addr), size);
                 }
-            } else if (!kPine && !kRaspi4 && !kRk3326 && n.has_compatible("pci-host-ecam-generic")) {
-                uint64_t addr = 0, sz = 0;
-                if (n.get_reg(0, addr, sz) && addr != 0) {
-                    g_ecam_base = static_cast<uintptr_t>(addr);
-                    if ((sz >> 20) != 0 && (sz >> 20) < 256) g_ecam_buses = static_cast<uint32_t>(sz >> 20);
-                }
             } else if (!kPine && !kRaspi4 && !kRk3326 && n.has_compatible("virtio,mmio")) {
                 uint64_t addr = 0, sz = 0;
-                if (n.get_reg(0, addr, sz) && addr != 0) {
+                if (n.get_reg_phys(0, addr, sz) && addr != 0) {
                     if (!found_virtio || static_cast<uintptr_t>(addr) < g_virtio_mmio_base) {
                         g_virtio_mmio_base = static_cast<uintptr_t>(addr);
                         found_virtio = true;
@@ -635,6 +632,79 @@ void icache_sync(hal::PhysAddr pa, size_t len) {
 
 void phys_zero(hal::PhysAddr pa, size_t len) {
     hal::phys_zero_bytes(pa, len, phys_ptr);
+}
+
+void init_cpu_records_acpi(const hal::AcpiInfo& acpi) {
+    if (acpi.arch_cpu_count == 0) return;
+    uint32_t n = acpi.arch_cpu_count;
+    if (!g_gic.v3() && n > hal::arm::Gic::kMaxV2Cpus) n = hal::arm::Gic::kMaxV2Cpus;
+    const uint64_t boot_mpidr = g_cpu[0].hw_id;
+    uint32_t next_idx = 1u;
+    uint64_t ordered[hal::AcpiInfo::kMaxArchCpus]{};
+    ordered[0] = boot_mpidr;
+    for (uint32_t i = 0; i < acpi.arch_cpu_count && next_idx < n; ++i) {
+        const uint64_t id = acpi.arch_cpu_ids[i] & 0xFF00FFFFFFULL;
+        if (id != boot_mpidr) ordered[next_idx++] = id;
+    }
+    (void)g_cpu.grow(next_idx, g_mem, g_ram_end, [&](uint32_t c, Cpu& rec) {
+        init_cpu_record(rec, c, ordered[c]);
+        rec.topo = hal::CpuTopology{.hw_id = static_cast<uint32_t>(ordered[c]), .package = 0, .die = 0, .core = c, .thread = 0, .node = 0, .valid = 1};
+    });
+}
+
+// Discover ACPI RSDP either directly in blob_pa ("RSD PTR ") or via UEFI /chosen properties.
+bool discover_acpi(uintptr_t blob_pa, const hal::fdt::FdtView* fdt) {
+    uint64_t rsdp_pa = 0;
+    if (blob_pa != 0) {
+        const auto* p = reinterpret_cast<const uint8_t*>(kDirectBase + blob_pa);
+        if (p[0] == 'R' && p[1] == 'S' && p[2] == 'D' && p[3] == ' ' &&
+            p[4] == 'P' && p[5] == 'T' && p[6] == 'R' && p[7] == ' ') {
+            rsdp_pa = blob_pa;
+        }
+    }
+    if (!rsdp_pa && fdt) {
+        uint64_t systab_pa = 0;
+        fdt->walk([&](const hal::fdt::Node& n) {
+            if (n.depth == 1 && hal::fdt::detail::str_eq(n.name, "chosen")) {
+                if (!rsdp_pa) rsdp_pa = n.prop_u64("acpi-rsdp", 0u);
+                if (!systab_pa) systab_pa = n.prop_u64("linux,uefi-system-table", 0u);
+            }
+        });
+        if (!rsdp_pa && systab_pa) {
+            rsdp_pa = hal::acpi_find_rsdp_efi(systab_pa, kDirectBase);
+        }
+    }
+    if (!rsdp_pa || !hal::acpi_parse_tables(rsdp_pa, 0x10000000000ULL, g_acpi, kDirectBase)) {
+        return false;
+    }
+    if (g_acpi.gicd_base != 0) {
+        if (g_acpi.gic_version >= 3u && g_acpi.gicr_count > 0) {
+            g_gic.set_v3(kDirectBase + static_cast<uintptr_t>(g_acpi.gicd_base));
+            for (uint32_t i = 0; i < g_acpi.gicr_count; ++i) {
+                g_gic.add_redist(kDirectBase + static_cast<uintptr_t>(g_acpi.gicr_base[i]), g_acpi.gicr_size[i]);
+            }
+        } else if (g_acpi.gicc_base != 0) {
+            g_gic.set_v2(kDirectBase + static_cast<uintptr_t>(g_acpi.gicd_base),
+                         kDirectBase + static_cast<uintptr_t>(g_acpi.gicc_base));
+        }
+    }
+    if (g_acpi.spcr_valid && g_acpi.spcr_space == 0u && g_acpi.spcr_base != 0) {
+        g_uart_base = kDirectBase + static_cast<uintptr_t>(g_acpi.spcr_base);
+        if (g_acpi.spcr_irq != 0) g_uart_irq = g_acpi.spcr_irq;
+        if (g_acpi.spcr_iface == 0x03u || g_acpi.spcr_iface == 0x05u) {
+            g_console_kind = abi::kConsolePl011Mmio;
+        } else if (g_acpi.spcr_access_size >= 3u) {
+            g_console_kind = abi::kConsoleDwApbMmio;
+        } else {
+            g_console_kind = abi::kConsole16550Mmio;
+        }
+    }
+    if (g_acpi.ecam_base != 0) {
+        g_ecam_base = static_cast<uintptr_t>(g_acpi.ecam_base);
+        g_ecam_buses = g_acpi.ecam_end_bus + 1u;
+    }
+    g_have_acpi = true;
+    return true;
 }
 
 // Numbers the CPUs, the boot CPU first, and allocates their records.
@@ -1317,6 +1387,10 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         g_psci.init(fdt, g_mem, g_ram_end);
         if (g_psci.available() || kRaspi4) init_cpu_records(fdt);
     }
+    if (discover_acpi(dtb_addr, have_dtb ? &fdt : nullptr)) {
+        if (!g_psci.available()) g_psci.init_acpi(g_acpi.arm_boot_arch);
+        if (g_cpu.count() <= 1u && g_acpi.arch_cpu_count > 1u) init_cpu_records_acpi(g_acpi);
+    }
 #ifdef KRNL_RASPI4B
     if (!g_psci.available() && g_cpu.count() == 1) {
         // BCM2711 has 4 Cortex-A72 cores booted via the standard ARM64 spin-table (0xE0/0xE8/0xF0).
@@ -1464,6 +1538,13 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
 #endif
         .phys_map_base = kDirectBase,
         .cmdline = have_dtb ? hal::fdt::bootargs(phys_ptr(dtb_addr)) : "",
+        .acpi_ecam_base = g_have_acpi ? static_cast<hal::PhysAddr>(g_acpi.ecam_base) : 0,
+        .acpi_ecam_end_bus = g_have_acpi ? g_acpi.ecam_end_bus : 0,
+        .acpi_ecam_start_bus = g_have_acpi ? g_acpi.ecam_start_bus : 0,
+        .acpi_cpu_count = g_have_acpi ? g_acpi.cpu_count : 0,
+        .acpi_aml_nodes = g_have_acpi ? g_acpi.aml_nodes : 0,
+        .acpi_prt_count = g_have_acpi ? g_acpi.prt_count : 0,
+        .acpi_rsdp = g_have_acpi ? g_acpi.rsdp : 0,
 #ifdef KRNL_PINE_A64_PLUS
         .platform_devices = g_platform.devices,
         .platform_device_count = g_platform.count,

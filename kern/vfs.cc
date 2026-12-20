@@ -1804,7 +1804,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         for (uint32_t i = 0; i < g_boot->platform_device_count; ++i) {
             const hal::PlatformDevice& d = g_boot->platform_devices[i];
-            const char* name = d.kind == abi::kPlatformSdhci       ? "sdhci"
+            const char* name = d.compat[0] != '\0' ? d.compat
+                             : d.kind == abi::kPlatformSdhci       ? "sdhci"
                              : d.kind == abi::kPlatformDwc2        ? "usb-dwc2"
                              : d.kind == abi::kPlatformEhci        ? "usb-ehci"
                              : d.kind == abi::kPlatformOhci        ? "usb-ohci"
@@ -1828,6 +1829,14 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         for (size_t i = 0; i < g_dt_bus_devs.size(); ++i) {
             const DtBusDev& d = g_dt_bus_devs[i];
+            bool dup = false;
+            for (uint32_t j = 0; j < g_boot->platform_device_count; ++j) {
+                if (g_boot->platform_devices[j].phys == d.reg_addr) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
             out.fmt(" dt:%s(mmio=0x%llx,size=0x%llx",
                     d.compat,
                     static_cast<unsigned long long>(d.reg_addr),

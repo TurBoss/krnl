@@ -44,18 +44,19 @@ struct Platform {
         }
         if (count == sizeof(devices) / sizeof(devices[0])) return;
 
-        if (node.has_compatible("allwinner,sun20i-d1-display-engine") ||
-            node.has_compatible("allwinner,sun20i-d1-de2") ||
-            node.has_compatible("allwinner,sun20i-d1-de2-mixer-0")) {
+        const char* matched = nullptr;
+        const uint32_t kind = hal::fdt::match_platform_kind(node, &matched);
+        if (kind == 0u) return;
+
+        if (kind == abi::kPlatformSunxiDe2) {
             if (!has_de2) {
                 has_de2 = true;
-                devices[count++] = {kDe2Base, kDe2Span, 0, abi::kPlatformSunxiDe2};
+                auto& dev = devices[count++];
+                dev = {kDe2Base, kDe2Span, 0, abi::kPlatformSunxiDe2};
+                hal::fdt::copy_compat_str(dev.compat, matched);
             }
             return;
         }
-
-        const uint32_t kind = hal::fdt::match_platform_kind(node);
-        if (kind == 0u) return;
 
         uint64_t base = 0, size = 0;
         uint32_t irq = 0;
@@ -73,6 +74,7 @@ struct Platform {
 
         auto& dev = devices[count++];
         dev = {base, static_cast<uint32_t>(size), irq, kind};
+        hal::fdt::copy_compat_str(dev.compat, matched);
         if (kind == abi::kPlatformSun8iEmac) (void)node.copy_mac_address(dev.mac);
     }
 

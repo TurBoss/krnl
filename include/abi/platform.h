@@ -49,7 +49,8 @@ struct PlatformDevInfo {
     uint8_t mac[6];
     uint8_t reserved[2];
     uint32_t clock_hz; // Module input clock, or zero if unspecified.
+    char compat[32];   // Matched Devicetree compatible string (NUL-terminated, empty if static).
 };
-static_assert(sizeof(PlatformDevInfo) == 32);
+static_assert(sizeof(PlatformDevInfo) == 64);
 
 } // namespace abi

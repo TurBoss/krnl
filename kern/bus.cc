@@ -569,7 +569,7 @@ void enumerate_device_tree() {
         ++g_dt_node_count;
         const char* compat = n.first_compatible();
         uint64_t reg_addr = 0, reg_size = 0;
-        const bool has_reg = n.get_reg(0, reg_addr, reg_size);
+        const bool has_reg = n.get_reg_phys(0, reg_addr, reg_size);
         uint32_t irq = 0;
         const bool has_irq = n.first_irq(irq);
 

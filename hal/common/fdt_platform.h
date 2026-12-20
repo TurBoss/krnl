@@ -249,16 +249,18 @@ struct CompatMap {
 
 inline constexpr CompatMap kPlatformCompatTable[] = {
     // USB Host Controllers
-    {"generic-ohci",                  abi::kPlatformOhci},
-    {"allwinner,sun4i-a10-ohci",      abi::kPlatformOhci},
+    {"allwinner,sun50i-a64-ohci",     abi::kPlatformOhci},
     {"allwinner,sun20i-d1-ohci",      abi::kPlatformOhci},
-    {"generic-ehci",                  abi::kPlatformEhci},
-    {"allwinner,sun4i-a10-ehci",      abi::kPlatformEhci},
+    {"allwinner,sun4i-a10-ohci",      abi::kPlatformOhci},
+    {"generic-ohci",                  abi::kPlatformOhci},
+    {"allwinner,sun50i-a64-ehci",     abi::kPlatformEhci},
     {"allwinner,sun20i-d1-ehci",      abi::kPlatformEhci},
-    {"snps,dwc2",                     abi::kPlatformDwc2},
-    {"brcm,bcm2835-usb",              abi::kPlatformDwc2},
-    {"rockchip,rk3066-usb",           abi::kPlatformDwc2},
+    {"allwinner,sun4i-a10-ehci",      abi::kPlatformEhci},
+    {"generic-ehci",                  abi::kPlatformEhci},
     {"rockchip,rk3326-usb",           abi::kPlatformDwc2},
+    {"rockchip,rk3066-usb",           abi::kPlatformDwc2},
+    {"brcm,bcm2835-usb",              abi::kPlatformDwc2},
+    {"snps,dwc2",                     abi::kPlatformDwc2},
 
     // MMC / SDHCI / DW-MMC
     {"allwinner,sun50i-a64-mmc",      abi::kPlatformSunxiMmc},
@@ -268,74 +270,95 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"brcm,bcm2835-sdhci",            abi::kPlatformSdhci},
     {"arasan,sdhci-8.9a",             abi::kPlatformSdhci},
     {"fsl,esdhc",                     abi::kPlatformSdhci},
-    {"snps,dw-mshc",                  abi::kPlatformDwMmc},
-    {"rockchip,rk3288-dw-mshc",       abi::kPlatformDwMmc},
     {"rockchip,px30-dw-mshc",         abi::kPlatformDwMmc},
+    {"rockchip,rk3288-dw-mshc",       abi::kPlatformDwMmc},
+    {"snps,dw-mshc",                  abi::kPlatformDwMmc},
 
     // Network (Ethernet / SDIO Wi-Fi)
     {"allwinner,sun50i-a64-emac",     abi::kPlatformSun8iEmac},
-    {"allwinner,sun8i-h3-emac",       abi::kPlatformSun8iEmac},
     {"allwinner,sun20i-d1-emac",      abi::kPlatformSun8iEmac},
+    {"allwinner,sun8i-h3-emac",       abi::kPlatformSun8iEmac},
     {"brcm,bcm2711-genet-v5",         abi::kPlatformBcmGenet},
-    {"brcm,bcm2835-sdhost",           abi::kPlatformBcmSdioWifi},
-    {"brcm,bcm2835-mmc",              abi::kPlatformBcmSdioWifi},
 
     // Display & 3D GPU
     {"brcm,bcm2835-mbox",             abi::kPlatformBcmVc4Disp},
+    {"allwinner,sun20i-d1-display-engine", abi::kPlatformSunxiDe2},
     {"allwinner,sun20i-d1-de2",       abi::kPlatformSunxiDe2},
+    {"allwinner,sun20i-d1-de2-mixer-0", abi::kPlatformSunxiDe2},
     {"allwinner,sun8i-h3-de2",        abi::kPlatformSunxiDe2},
     {"allwinner,sun50i-a64-de2",      abi::kPlatformSunxiDe2},
-    {"rockchip,px30-vop-big",         abi::kPlatformRkVop},
     {"rockchip,rk3326-vop-big",       abi::kPlatformRkVop},
-    {"rockchip,rk3328-pwm",           abi::kPlatformRkVop},
-    {"arm,mali-400",                  abi::kPlatformMali400},
+    {"rockchip,px30-vop-big",         abi::kPlatformRkVop},
     {"allwinner,sun50i-a64-mali",     abi::kPlatformMali400},
-    {"arm,mali-bifrost",              abi::kPlatformMaliBifrost},
+    {"arm,mali-400",                  abi::kPlatformMali400},
     {"rockchip,px30-mali",            abi::kPlatformMaliBifrost},
+    {"arm,mali-bifrost",              abi::kPlatformMaliBifrost},
 
     // Audio, Input, I2C, SPI, Thermal
-    {"brcm,bcm2835-pwm",              abi::kPlatformBcmPwmAudio},
+    {"allwinner,sun50i-a64-codec-i2s",    abi::kPlatformA64AudioDai},
+    {"allwinner,sun50i-a64-codec-analog", abi::kPlatformA64AudioAnalog},
+    {"allwinner,sun50i-a64-codec",        abi::kPlatformA64AudioDigital},
+    {"allwinner,sun50i-a64-dma",          abi::kPlatformA64AudioDma},
     {"brcm,bcm2711-pwm",              abi::kPlatformBcmPwmAudio},
-    {"brcm,bcm2835-i2c",              abi::kPlatformBcmI2c},
+    {"brcm,bcm2835-pwm",              abi::kPlatformBcmPwmAudio},
     {"brcm,bcm2711-i2c",              abi::kPlatformBcmI2c},
+    {"brcm,bcm2835-i2c",              abi::kPlatformBcmI2c},
     {"brcm,bcm2835-spi",              abi::kPlatformBcmSpi},
     {"brcm,bcm2711-thermal",          abi::kPlatformBcmThermal},
-    {"allwinner,sun6i-a31-i2c",       abi::kPlatformSunxiTwi},
     {"allwinner,sun20i-d1-i2c",       abi::kPlatformSunxiTwi},
+    {"allwinner,sun6i-a31-i2c",       abi::kPlatformSunxiTwi},
     {"marvell,mv64xxx-i2c",           abi::kPlatformSunxiTwi},
     {"rockchip,px30-i2s-tdm",         abi::kPlatformRk817Audio},
     {"rockchip,rk3066-i2s",           abi::kPlatformRk817Audio},
-    {"rockchip,rk3399-i2c",           abi::kPlatformRk817Audio},
-    {"rockchip,rk3288-i2c",           abi::kPlatformRk817Audio},
     {"rockchip,rk3399-saradc",        abi::kPlatformRkGamepad},
     {"rockchip,rk3066-saradc",        abi::kPlatformRkGamepad},
 };
 
-inline uint32_t match_platform_kind(const Node& n) {
-    for (const auto& entry : kPlatformCompatTable) {
-        if (n.has_compatible(entry.compatible)) return entry.kind;
-    }
-    return 0u;
+// Match in Devicetree `compatible` list order (most-specific first), optionally returning the matched string.
+inline uint32_t match_platform_kind(const Node& n, const char** matched_compat = nullptr) {
+    uint32_t kind = 0u;
+    const char* hit = nullptr;
+    n.for_each_compatible([&](const char* c) {
+        if (kind != 0u) return;
+        for (const auto& entry : kPlatformCompatTable) {
+            if (detail::str_eq(c, entry.compatible)) {
+                kind = entry.kind;
+                hit = c;
+                return;
+            }
+        }
+    });
+    if (matched_compat) *matched_compat = hit;
+    return kind;
 }
 
-// Discover all supported platform devices from DTB, translating bus addresses via `ranges`
-// and deduplicating against any devices already present in `out[0..count)`.
-inline size_t discover_platform_devices(const FdtView& fdt, hal::PlatformDevice* out, size_t max_devs, size_t& count) {
+inline void copy_compat_str(char dst[32], const char* src) {
+    size_t i = 0;
+    if (src) {
+        while (i + 1u < 32u && src[i] != '\0') {
+            dst[i] = src[i];
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
+// Discover all supported platform devices from DTB, translating bus addresses via `ranges`,
+// applying optional `accept_fn(const Node&, hal::PlatformDevice&) -> bool`, and deduplicating by (kind, phys).
+template <typename AcceptFn>
+inline size_t discover_platform_devices(const FdtView& fdt, hal::PlatformDevice* out, size_t max_devs,
+                                        size_t& count, AcceptFn&& accept_fn) {
     if (!out || max_devs == 0) return 0;
     size_t added = 0;
     fdt.walk([&](const Node& n) {
         if (count >= max_devs || !n.is_okay()) return;
-        const uint32_t kind = match_platform_kind(n);
+        const char* matched = nullptr;
+        const uint32_t kind = match_platform_kind(n, &matched);
         if (kind == 0u) return;
 
         uint64_t base = 0, size = 0;
         if (!n.get_reg_phys(0, base, size) || !base) return;
         if (size == 0) size = 0x1000u;
-
-        // Deduplicate by (kind, phys).
-        for (size_t i = 0; i < count; ++i) {
-            if (out[i].kind == kind && out[i].phys == base) return;
-        }
 
         uint32_t irq = 0;
         (void)n.first_irq(irq);
@@ -348,10 +371,24 @@ inline size_t discover_platform_devices(const FdtView& fdt, hal::PlatformDevice*
         (void)n.copy_mac_address(dev.mac);
         const uint32_t hz = n.prop_u32("clock-frequency", 0u);
         dev.clock_khz = static_cast<uint16_t>((hz / 1000u) > 0xFFFFu ? 0xFFFFu : (hz / 1000u));
+        copy_compat_str(dev.compat, matched);
+
+        if (!accept_fn(n, dev)) return;
+
+        // Deduplicate by (kind, phys) after accept_fn (which may normalize base/size).
+        for (size_t i = 0; i < count; ++i) {
+            if (out[i].kind == dev.kind && out[i].phys == dev.phys) return;
+        }
+
         out[count++] = dev;
         ++added;
     });
     return added;
+}
+
+inline size_t discover_platform_devices(const FdtView& fdt, hal::PlatformDevice* out, size_t max_devs, size_t& count) {
+    return discover_platform_devices(fdt, out, max_devs, count,
+                                     [](const Node&, hal::PlatformDevice&) { return true; });
 }
 
 } // namespace hal::fdt

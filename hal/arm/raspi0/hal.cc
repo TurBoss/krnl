@@ -10,6 +10,7 @@
 #include "../common/arm_hal.h"
 #include "../../common/bcm_pm.h"
 #include "../../common/boot_mods.h"
+#include "../../common/fdt_platform.h"
 #include "../../common/pl011.h"
 
 extern "C" {
@@ -139,10 +140,8 @@ hal::bcm::MboxFb init_mbox_fb() {
     return fb;
 }
 
-const hal::PlatformDevice g_platform_devs[] = {
-    {.phys = kSdhciPhys, .size = 0x1000u,  .irq = kSdhciIrq, .kind = abi::kPlatformSdhci},
-    {.phys = kDwc2Phys,  .size = 0x10000u, .irq = kDwc2Irq,  .kind = abi::kPlatformDwc2},
-};
+hal::PlatformDevice g_platform_devs[8]{};
+size_t g_platform_dev_count = 0;
 
 uint64_t rtc_read_epoch() { return 0; }
 
@@ -165,6 +164,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
 
     // Pi Zero has 512 MiB RAM; reserve the top 64 MiB for VideoCore GPU split by default.
     uint32_t ram_size = 448u << 20;
+    g_platform_dev_count = 0;
     if (dtb_pa && dtb_pa < (512u << 20)) {
         hal::fdt::FdtView fdt;
         if (hal::fdt::FdtView::parse(hal::arm::phys_to_virt(dtb_pa), fdt)) {
@@ -173,7 +173,12 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
             if (hal::fdt::find_memory(fdt, 0, 64ULL << 20, sz)) {
                 ram_size = static_cast<uint32_t>(sz > (448ULL << 20) ? (448ULL << 20) : sz);
             }
+            (void)hal::fdt::discover_platform_devices(fdt, g_platform_devs, 8, g_platform_dev_count);
         }
+    }
+    if (g_platform_dev_count == 0) {
+        g_platform_devs[g_platform_dev_count++] = {.phys = kSdhciPhys, .size = 0x1000u,  .irq = kSdhciIrq, .kind = abi::kPlatformSdhci};
+        g_platform_devs[g_platform_dev_count++] = {.phys = kDwc2Phys,  .size = 0x10000u, .irq = kDwc2Irq,  .kind = abi::kPlatformDwc2};
     }
 
     const uint32_t kern_end_pa = (hal::arm::virt_to_phys(reinterpret_cast<uintptr_t>(_kernel_end)) + 0xFFFFFu) & ~0xFFFFFu;
@@ -271,7 +276,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_pa) {
         .phys_map_base = hal::arm::kKernVirtBase - kRamPhysBase,
         .cmdline = g_cmdline,
         .platform_devices = g_platform_devs,
-        .platform_device_count = static_cast<uint32_t>(sizeof(g_platform_devs) / sizeof(g_platform_devs[0])),
+        .platform_device_count = static_cast<uint32_t>(g_platform_dev_count),
     };
 
     kern_main(ops, boot);
