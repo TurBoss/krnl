@@ -624,12 +624,28 @@ void fpu_restore(const uint8_t* p) {
 }
 
 using VectorState = hal::TaskContext::VectorState;
-constexpr uintptr_t kVsInitial = 1UL << 9;
+constexpr uintptr_t kVsInitial = 1UL << 9;    // RVV 1.0 sstatus.VS[10:9]
 constexpr uintptr_t kVsMask = 3UL << 9;
+constexpr uintptr_t kVsInitial07 = 1UL << 23; // RVV 0.7.1 (XTheadVector) sstatus.VS[24:23]
+constexpr uintptr_t kVsMask07 = 3UL << 23;
 size_t g_vlenb;
+
+uintptr_t vs_initial() { return g_hw.vector_07 ? kVsInitial07 : kVsInitial; }
+uintptr_t vs_mask() { return g_hw.vector_07 ? kVsMask07 : kVsMask; }
 
 size_t vector_width() {
     size_t bytes;
+    if (g_hw.vector_07) {
+        // RVV 0.7.1 has no vlenb CSR; vsetvli rd, x0, e8, m1 returns VLMAX = VLEN / 8.
+        asm volatile(
+            ".option push\n.option arch, +v\n"
+            "csrs sstatus, %[vs]\n"
+            "vsetvli %0, zero, e8, m1, tu, mu\n"
+            "csrc sstatus, %[vs]\n"
+            ".option pop"
+            : "=&r"(bytes) : [vs] "r"(kVsMask07) : "memory");
+        return bytes;
+    }
     asm volatile("csrs sstatus, %1\n"
                  "csrr %0, 0xc22\n" // vlenb
                  "csrc sstatus, %1"
@@ -641,6 +657,29 @@ size_t vector_width() {
 // vstart. Save it first, clear it for the transfers and restore it last.
 void vector_save(VectorState& v) {
     auto* p = v.regs;
+    if (g_hw.vector_07) {
+        // RVV 0.7.1 (XTheadVector): no vcsr or vs8r.v; use vxsat/vxrm and LMUL=8 vse8.v.
+        uintptr_t vxsat = 0, vxrm = 0;
+        asm volatile(
+            ".option push\n.option arch, +v\n"
+            "csrs sstatus, %[vs]\n"
+            "csrrw %[start], 0x008, zero\n" // vstart
+            "csrr %[vl], 0xc20\ncsrr %[type], 0xc21\n" // vl, vtype
+            "csrr %[xsat], 0x009\ncsrr %[xrm], 0x00a\n" // vxsat, vxrm
+            "vsetvli t0, zero, e8, m8, tu, mu\n"
+            "vse8.v v0, (%[p])\nadd %[p], %[p], %[step]\n"
+            "vse8.v v8, (%[p])\nadd %[p], %[p], %[step]\n"
+            "vse8.v v16, (%[p])\nadd %[p], %[p], %[step]\n"
+            "vse8.v v24, (%[p])\n"
+            "vsetvl zero, %[vl], %[type]\n"
+            "csrw 0x008, %[start]\n.option pop"
+            : [p] "+&r"(p), [start] "=&r"(v.vstart), [vl] "=&r"(v.vl),
+              [type] "=&r"(v.vtype), [xsat] "=&r"(vxsat), [xrm] "=&r"(vxrm)
+            : [vs] "r"(kVsMask07), [step] "r"(8 * g_vlenb) : "t0", "memory");
+        v.vcsr = ((vxrm & 3u) << 1) | (vxsat & 1u);
+        v.valid = true;
+        return;
+    }
     asm volatile(
         ".option push\n.option arch, +v\n"
         "csrs sstatus, %[vs]\n"
@@ -661,6 +700,24 @@ void vector_restore(const VectorState& v) {
     static const VectorState zero{};
     const auto& state = v.valid ? v : zero;
     const auto* p = state.regs;
+    if (g_hw.vector_07) {
+        asm volatile(
+            ".option push\n.option arch, +v\n"
+            "csrs sstatus, %[vs]\ncsrw 0x008, zero\n"
+            "vsetvli t0, zero, e8, m8, tu, mu\n"
+            "vle8.v v0, (%[p])\nadd %[p], %[p], %[step]\n"
+            "vle8.v v8, (%[p])\nadd %[p], %[p], %[step]\n"
+            "vle8.v v16, (%[p])\nadd %[p], %[p], %[step]\n"
+            "vle8.v v24, (%[p])\n"
+            "vsetvl zero, %[vl], %[type]\n"
+            "csrw 0x009, %[xsat]\ncsrw 0x00a, %[xrm]\n"
+            "csrw 0x008, %[start]\n.option pop"
+            : [p] "+&r"(p)
+            : [vs] "r"(kVsMask07), [step] "r"(8 * g_vlenb), [start] "r"(state.vstart),
+              [vl] "r"(state.vl), [type] "r"(state.vtype),
+              [xsat] "r"(state.vcsr & 1u), [xrm] "r"((state.vcsr >> 1) & 3u) : "t0", "memory");
+        return;
+    }
     asm volatile(
         ".option push\n.option arch, +v\n"
         "csrs sstatus, %[vs]\ncsrw vstart, zero\n"
@@ -692,7 +749,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     f->a0 = arg0;
     f->sstatus = (1ULL << 5) | (1ULL << 13); // SPIE=1, SPP=0, FS=Initial (FPU enabled)
     if (g_vlenb) {
-        f->sstatus |= kVsInitial;
+        f->sstatus |= vs_initial();
         // A signal handler can start in place without a scheduler switch.
         if (this_cpu().ctx == ctx) vector_restore(ctx->vector);
     }
@@ -756,9 +813,10 @@ void ctx_store(hal::TaskContext* ctx) {
     fpu_save(ctx->fpu);
     ctx->fpu_valid = 1;
     auto* frame = reinterpret_cast<TrapFrame*>(ctx->storage);
-    if (g_vlenb && (frame->sstatus & kVsMask) == kVsMask) {
+    const uintptr_t mask = vs_mask();
+    if (g_vlenb && (frame->sstatus & mask) == mask) {
         vector_save(ctx->vector);
-        frame->sstatus &= ~kVsInitial; // Dirty -> Clean
+        frame->sstatus &= ~vs_initial(); // Dirty -> Clean
     }
 }
 
@@ -966,7 +1024,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
     asm volatile("csrw sscratch, zero");
     asm volatile("csrw stvec, %0" : : "r"(reinterpret_cast<uintptr_t>(hal_trap_entry)));
 
-    if (g_hw.vector) {
+    if (g_hw.vector || g_hw.vector_07) {
         const size_t width = vector_width();
         if (width >= 16 && width <= VectorState::kMaxBytes) g_vlenb = width;
     }
@@ -1031,7 +1089,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = g_cpu.count(),
-        .cpu_features = riscv::user_features(g_hw.cpu_features, g_vlenb),
+        .cpu_features = riscv::user_features(g_hw.cpu_features, g_hw.vector ? g_vlenb : 0),
         .console_kind = g_hw.uart.console_kind(),
         .console_io_port = 0,
         .console_irq = g_hw.uart.irq,

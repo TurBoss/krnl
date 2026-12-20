@@ -106,6 +106,7 @@ int main(int argc, char** argv) {
                              [](uint64_t, uint64_t) {});
         expect("d1 thead_mae", hw.thead_mae, 1);
         expect("d1 no ratified V", hw.vector, 0);
+        expect("d1 rvv 0.7.1", hw.vector_07, 1);
         expect("d1 timer", hw.timer_hz, 24000000);
         expect("d1 uart", hw.uart.base, 0x02500000);
         expect("d1 uart irq", hw.uart.irq, 18);

@@ -25,7 +25,7 @@ constinit const riscv::Board riscv::kBoard{
     .defaults = {.ram_base = 0x40000000, .ram_end = 0, .timer_hz = 24'000'000,
                  .uart = {.base = 0x02500000, .irq = 18, .shift = 2, .width = 4},
                  .plic_base = 0x10000000, .plic_irqs = 176, .plic_context = 1,
-                 .ecam_base = 0, .ecam_buses = 0, .thead_mae = true},
+                 .ecam_base = 0, .ecam_buses = 0, .vector_07 = true, .thead_mae = true},
     .node = on_node,
     .devices = on_devices,
     .rtc_secs = nullptr,

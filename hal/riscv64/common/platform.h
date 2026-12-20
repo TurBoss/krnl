@@ -58,6 +58,7 @@ struct Platform {
     uint32_t ecam_buses; // 0 without PCI
     uint32_t cpu_features = 0;
     bool vector = false;
+    bool vector_07 = false; // RVV 0.7.1 draft (XTheadVector, e.g. T-Head C906)
     bool thead_mae = false; // T-Head XTheadMae PTE memory attributes (bits 63:59)
 };
 
@@ -119,7 +120,7 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
                    OnMemory&& on_memory) {
     using hal::fdt::detail::str_eq;
     using hal::fdt::detail::str_starts_with;
-    bool all_vector = true;
+    bool all_vector = true, all_vector_07 = true;
     uint64_t cpu = ~0ULL, ram_base = ~0ULL, ram_end = 0;
     const uint8_t* plic_pairs = nullptr;
     uint32_t plic_len = 0, hart_intc = 0;
@@ -135,6 +136,7 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
             uint32_t len = 0;
             auto* isa = n.prop("riscv,isa-extensions", &len);
             all_vector &= has_vector(isa, len);
+            all_vector_07 &= has_ext(isa, len, "xtheadvector") || n.has_compatible("thead,c906");
             if (has_ext(isa, len, "xtheadmae") || n.has_compatible("thead,c906")) hw.thead_mae = true;
             if (!isa) isa = n.prop("riscv,isa", &len);
             common &= crypto_features(isa, len);
@@ -170,6 +172,7 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
     });
     hw.cpu_features = found_boot ? common : 0;
     hw.vector = found_boot && all_vector;
+    if (found_boot) hw.vector_07 = !hw.vector && all_vector_07;
     if (ram_end != 0) hw.ram_base = ram_base, hw.ram_end = ram_end;
     // Without a description: a machine and a supervisor context for every hart.
     hw.plic_context = plic_context(plic_pairs, plic_len, hart_intc, static_cast<uint32_t>(2u * boot_hart + 1u));
