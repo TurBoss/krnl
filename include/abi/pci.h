@@ -351,6 +351,7 @@ constexpr uint16_t kPciDevAmdRv730Xt       = 0x9490u; // AMD Radeon HD 4670 (RV7
 constexpr uint16_t kPciDevAmdRv730Pro      = 0x9498u; // AMD Radeon HD 4650 (RV730)
 constexpr uint16_t kPciDevAmdRv710         = 0x954Fu; // AMD Radeon HD 4350/4550 (RV710)
 constexpr uint16_t kPciDevAmdRv740         = 0x94B3u; // AMD Radeon HD 4770 (RV740)
+constexpr uint16_t kPciDevAmdJuniperXt       = 0x68bau; // Radeon HD 6770
 // AMD GCN (GFX6 SI / GFX7 CIK / GFX8 VI) representative PCI Device IDs
 constexpr uint16_t kPciDevAmdTahiti        = 0x6798u; // AMD Radeon HD 7970 (SI Tahiti)
 constexpr uint16_t kPciDevAmdPitcairn      = 0x6818u; // AMD Radeon HD 7870 (SI Pitcairn)
@@ -648,6 +649,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevAmdRv730Pro:     return "amd-rv730";
             case kPciDevAmdRv710:        return "amd-rv710";
             case kPciDevAmdRv740:        return "amd-rv740";
+            case kPciDevAmdJuniperXt:      return "amd-juniper-xt";
             default:
                 if (device >= 0x9830u && device <= 0x983Fu) return "amd-kabini";
                 if (device >= 0x1304u && device <= 0x131Du) return "amd-kaveri";
