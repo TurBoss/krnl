@@ -7,27 +7,9 @@
 namespace fb::nvf::cg {
 namespace {
 
-constexpr uint32_t kNone = 0xffffffffu;
+constexpr uint32_t kNone = kNoV;
 
 bool ends_block(Kind k) { return k == Kind::kBra || k == Kind::kSync || k == Kind::kBrk || k == Kind::kCont || k == Kind::kExit; }
-
-// Per instruction uses and defs (whole vregs; tuples are one unit)
-template <class F> void for_uses(const Lir& L, const LInst& in, F f) {
-    for (unsigned s = 0; s < kSlots; ++s) {
-        if (in.slot[s].v == kNoV) continue;
-        const bool def = (in.defs >> s) & 1;
-        if (!def || in.partial || in.predicated()) f(in.slot[s].v);
-    }
-    for (uint32_t k = 0; k < in.imp_n; ++k) f(L.imp[in.imp_off + k]);
-}
-template <class F> void for_defs(const LInst& in, F f) {
-    for (unsigned s = 0; s < kSlots; ++s)
-        if (in.slot[s].v != kNoV && ((in.defs >> s) & 1)) f(in.slot[s].v);
-}
-
-struct Interval {
-    uint32_t start = kNone, end = 0;
-};
 
 class Ra {
 public:
@@ -46,103 +28,26 @@ private:
 };
 
 const char* Ra::intervals() {
-    const size_t n = L_.code.size(), nv = L_.vregs.size();
-    // Blocks start at labels and after control transfers
-    Vec<uint32_t> bstart, lblock;
-    if (!lblock.resize(L_.labels)) return "out of memory";
-    for (uint32_t& b : lblock) b = kNone;
-    for (size_t i = 0; i < n; ++i) {
-        const LInst& in = L_.code[i];
-        const bool lead = i == 0 || in.kind == Kind::kLabel || ends_block(L_.code[i - 1].kind);
-        if (lead && (bstart.empty() || bstart.back() != i)) bstart.push(static_cast<uint32_t>(i));
-        if (in.kind == Kind::kLabel) lblock[in.target] = static_cast<uint32_t>(bstart.size() - 1);
-    }
-    const size_t nb = bstart.size();
-    if (!bstart.push(static_cast<uint32_t>(n))) return "out of memory";
-
-    // Successors: at most two per block
-    Vec<uint32_t> succ;
-    if (!succ.resize(nb * 2)) return "out of memory";
-    for (size_t b = 0; b < nb; ++b) {
-        const LInst& last = L_.code[bstart[b + 1] - 1];
-        uint32_t s0 = kNone, s1 = kNone;
-        const uint32_t fall = b + 1 < nb ? static_cast<uint32_t>(b + 1) : kNone;
-        switch (last.kind) {
-        case Kind::kBra:
-        case Kind::kBrk:
-        case Kind::kCont:
-        case Kind::kSync:
-            s0 = lblock[last.target];
-            if (last.predicated()) s1 = fall;
-            break;
-        case Kind::kExit:
-            if (last.predicated()) s0 = fall;
-            break;
-        default: s0 = fall; break;
-        }
-        succ[b * 2] = s0, succ[b * 2 + 1] = s1;
-    }
-
-    // use / def / live-in / live-out per block
-    const size_t words = nv / 32 + 1; // never empty: the per block rows are addressed directly
-    Vec<uint32_t> use, def, lin, lout;
-    if (!use.resize(nb * words) || !def.resize(nb * words) || !lin.resize(nb * words) || !lout.resize(nb * words))
-        return "out of memory";
-    for (size_t i = 0; i < nb * words; ++i) use[i] = def[i] = lin[i] = lout[i] = 0;
-    for (size_t b = 0; b < nb; ++b) {
-        uint32_t* u = &use[b * words];
-        uint32_t* d = &def[b * words];
-        for (uint32_t i = bstart[b]; i < bstart[b + 1]; ++i) {
-            const LInst& in = L_.code[i];
-            for_uses(L_, in, [&](uint32_t v) {
-                if (!((d[v / 32] >> (v % 32)) & 1)) u[v / 32] |= 1u << (v % 32);
-            });
-            for_defs(in, [&](uint32_t v) {
-                if (!in.partial && !in.predicated()) d[v / 32] |= 1u << (v % 32);
-            });
-        }
-    }
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (size_t b = nb; b-- > 0;) {
-            uint32_t* o = &lout[b * words];
-            for (unsigned k = 0; k < 2; ++k) {
-                const uint32_t s = succ[b * 2 + k];
-                if (s == kNone) continue;
-                const uint32_t* si = &lin[s * words];
-                for (size_t w = 0; w < words; ++w) o[w] |= si[w];
-            }
-            uint32_t* li = &lin[b * words];
-            const uint32_t* u = &use[b * words];
-            const uint32_t* d = &def[b * words];
-            for (size_t w = 0; w < words; ++w) {
-                const uint32_t x = u[w] | (o[w] & ~d[w]);
-                if (x != li[w]) li[w] = x, changed = true;
-            }
-        }
-    }
-
-    // Live hulls: use at 2i, def at 2i + 1 (2i for early clobber), block borders for live-in / live-out
-    if (!iv_.resize(nv)) return "out of memory";
-    for (Interval& x : iv_) x = {};
-    auto touch = [&](uint32_t v, uint32_t p) {
-        if (p < iv_[v].start) iv_[v].start = p;
-        if (p > iv_[v].end) iv_[v].end = p;
-    };
-    for (size_t i = 0; i < n; ++i) {
-        const LInst& in = L_.code[i];
-        const uint32_t p = static_cast<uint32_t>(2 * i);
-        for_uses(L_, in, [&](uint32_t v) { touch(v, p); });
-        for_defs(in, [&](uint32_t v) { touch(v, in.early_clobber ? p : p + 1), touch(v, p + 1); });
-    }
-    for (size_t b = 0; b < nb; ++b)
-        for (size_t w = 0; w < words; ++w) {
-            for (uint32_t m = lin[b * words + w]; m; m &= m - 1)
-                touch(static_cast<uint32_t>(w * 32 + __builtin_ctz(m)), 2 * bstart[b]);
-            for (uint32_t m = lout[b * words + w]; m; m &= m - 1)
-                touch(static_cast<uint32_t>(w * 32 + __builtin_ctz(m)), 2 * bstart[b + 1] - 1);
-        }
-    return nullptr;
+    Live lv;
+    if (const char* e = nv_cg::compute_liveness(
+            L_, lv, ends_block,
+            [](const LInst& last, const Vec<uint32_t>& lblock, uint32_t fall, uint32_t& s0, uint32_t& s1) {
+                switch (last.kind) {
+                case Kind::kBra:
+                case Kind::kBrk:
+                case Kind::kCont:
+                case Kind::kSync:
+                    s0 = lblock[last.target];
+                    if (last.predicated()) s1 = fall;
+                    break;
+                case Kind::kExit:
+                    if (last.predicated()) s0 = fall;
+                    break;
+                default: s0 = fall; break;
+                }
+            }))
+        return e;
+    return nv_cg::compute_intervals(L_, lv, iv_);
 }
 
 const char* Ra::scan(Vec<uint32_t>& spill, uint32_t& top) {

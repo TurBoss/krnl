@@ -7,92 +7,26 @@
 namespace fb::nvt::cg {
 
 const char* liveness(const Lir& L, Live& lv) {
-    const size_t n = L.code.size(), nv = L.vregs.size();
-    // Blocks start at labels and after control transfers
-    Vec<uint32_t>& bstart = lv.bstart;
-    Vec<uint32_t> lblock;
-    bstart.clear();
-    if (!lblock.resize(L.labels)) return "out of memory";
-    for (uint32_t& b : lblock) b = kNoV;
-    for (size_t i = 0; i < n; ++i) {
-        const LInst& in = L.code[i];
-        const bool lead = i == 0 || in.kind == Kind::kLabel || ends_block(L.code[i - 1].kind);
-        if (lead && (bstart.empty() || bstart.back() != i)) bstart.push(static_cast<uint32_t>(i));
-        if (in.kind == Kind::kLabel) lblock[in.target] = static_cast<uint32_t>(bstart.size() - 1);
-    }
-    const size_t nb = lv.nb = bstart.size();
-    if (!bstart.push(static_cast<uint32_t>(n))) return "out of memory";
-
-    // Successors per lane path: at most two per block
-    Vec<uint32_t> succ;
-    if (!succ.resize(nb * 2)) return "out of memory";
-    for (size_t b = 0; b < nb; ++b) {
-        const LInst& last = L.code[bstart[b + 1] - 1];
-        uint32_t s0 = kNoV, s1 = kNoV;
-        const uint32_t fall = b + 1 < nb ? static_cast<uint32_t>(b + 1) : kNoV;
-        switch (last.kind) {
-        case Kind::kBra:
-        case Kind::kBrk:
-            s0 = lblock[last.target];
-            if (last.predicated()) s1 = fall;
-            break;
-        case Kind::kExit: break;
-        default: s0 = fall; break;
-        }
-        succ[b * 2] = s0, succ[b * 2 + 1] = s1;
-    }
-
-    // use / def / live-in / live-out per block
-    const size_t words = lv.words = nv / 32 + 1; // never empty: the per block rows are addressed directly
-    Vec<uint32_t> use, def;
-    Vec<uint32_t>&lin = lv.lin, &lout = lv.lout;
-    if (!use.resize(nb * words) || !def.resize(nb * words) || !lin.resize(nb * words) || !lout.resize(nb * words))
-        return "out of memory";
-    for (size_t i = 0; i < nb * words; ++i) use[i] = def[i] = lin[i] = lout[i] = 0;
-    for (size_t b = 0; b < nb; ++b) {
-        uint32_t* u = &use[b * words];
-        uint32_t* d = &def[b * words];
-        for (uint32_t i = bstart[b]; i < bstart[b + 1]; ++i) {
-            const LInst& in = L.code[i];
-            for_uses(L, in, [&](uint32_t v) {
-                if (!((d[v / 32] >> (v % 32)) & 1)) u[v / 32] |= 1u << (v % 32);
-            });
-            for_defs(in, [&](uint32_t v) {
-                if (!in.partial && !in.predicated()) d[v / 32] |= 1u << (v % 32);
-            });
-        }
-    }
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (size_t b = nb; b-- > 0;) {
-            uint32_t* o = &lout[b * words];
-            for (unsigned k = 0; k < 2; ++k) {
-                const uint32_t s = succ[b * 2 + k];
-                if (s == kNoV) continue;
-                const uint32_t* si = &lin[s * words];
-                for (size_t w = 0; w < words; ++w) o[w] |= si[w];
+    return nv_cg::compute_liveness(
+        L, lv, ends_block,
+        [](const LInst& last, const Vec<uint32_t>& lblock, uint32_t fall, uint32_t& s0, uint32_t& s1) {
+            switch (last.kind) {
+            case Kind::kBra:
+            case Kind::kBrk:
+                s0 = lblock[last.target];
+                if (last.predicated()) s1 = fall;
+                break;
+            case Kind::kExit: break;
+            default: s0 = fall; break;
             }
-            uint32_t* li = &lin[b * words];
-            const uint32_t* u = &use[b * words];
-            const uint32_t* d = &def[b * words];
-            for (size_t w = 0; w < words; ++w) {
-                const uint32_t x = u[w] | (o[w] & ~d[w]);
-                if (x != li[w]) li[w] = x, changed = true;
-            }
-        }
-    }
-    return nullptr;
+        });
 }
 
 namespace {
 
-constexpr uint32_t kNone = 0xffffffffu;
+constexpr uint32_t kNone = kNoV;
 constexpr uint8_t kNoReg = 0xff;
 const char* const kTupleFail = "register allocation failed: too many unspillable values (texture tuples) live at once for max_gprs";
-
-struct Interval {
-    uint32_t start = kNone, end = 0;
-};
 
 class Ra {
 public:
@@ -118,8 +52,6 @@ const char* Ra::intervals() {
     const size_t n = L_.code.size(), nv = L_.vregs.size();
     Live lv;
     if (const char* e = liveness(L_, lv)) return e;
-    const Vec<uint32_t>&bstart = lv.bstart, &lin = lv.lin, &lout = lv.lout;
-    const size_t nb = lv.nb, words = lv.words;
 
     // quadon also runs lanes waiting on other paths: what it writes gets registers no other value uses
     if (!quad_.resize(nv)) return "out of memory";
@@ -143,27 +75,7 @@ const char* Ra::intervals() {
         if (partner_[s.v] == kNone || L_.vregs[d.v].fixed >= 0) partner_[s.v] = d.v;
     }
 
-    // Live hulls: use at 2i, def at 2i + 1, block borders for live-in / live-out
-    if (!iv_.resize(nv)) return "out of memory";
-    for (Interval& x : iv_) x = {};
-    auto touch = [&](uint32_t v, uint32_t p) {
-        if (p < iv_[v].start) iv_[v].start = p;
-        if (p > iv_[v].end) iv_[v].end = p;
-    };
-    for (size_t i = 0; i < n; ++i) {
-        const LInst& in = L_.code[i];
-        const uint32_t p = static_cast<uint32_t>(2 * i);
-        for_uses(L_, in, [&](uint32_t v) { touch(v, p); });
-        for_defs(in, [&](uint32_t v) { touch(v, p + 1); });
-    }
-    for (size_t b = 0; b < nb; ++b)
-        for (size_t w = 0; w < words; ++w) {
-            for (uint32_t m = lin[b * words + w]; m; m &= m - 1)
-                touch(static_cast<uint32_t>(w * 32 + __builtin_ctz(m)), 2 * bstart[b]);
-            for (uint32_t m = lout[b * words + w]; m; m &= m - 1)
-                touch(static_cast<uint32_t>(w * 32 + __builtin_ctz(m)), 2 * bstart[b + 1] - 1);
-        }
-    return nullptr;
+    return nv_cg::compute_intervals(L_, lv, iv_);
 }
 
 const char* Ra::scan(Vec<uint32_t>& spill, uint32_t& top) {
