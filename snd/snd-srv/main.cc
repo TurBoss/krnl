@@ -3,9 +3,21 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/audio.h"
+#include "abi/modinfo.h"
 #include "common/ring_client.h"
 #include "drivers/snd_drv.h"
 #include "snd-srv/convert.h"
+
+KRNL_MOD_NAME("snd-srv");
+KRNL_MOD_ROLE("snd");
+KRNL_MATCH_PCI_CLASS("04:01");
+KRNL_MATCH_PCI_CLASS("04:03");
+KRNL_MATCH_ISA("CTL0043");
+KRNL_MATCH_ISA("PNPb002");
+KRNL_MATCH_ISA("PNPb003");
+KRNL_MATCH_ISA("PNPb02f");
+KRNL_MATCH_DT("bcm-pwm-audio");
+KRNL_MATCH_DT("rk817-audio");
 
 namespace {
 

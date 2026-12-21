@@ -1770,9 +1770,9 @@ $(USER_DIR)/hfs-srv.elf: fs/hfs-srv/main.cc user/common/fs_space.h user/common/m
 	$(CXX) $(USER_CXXFLAGS) -c fs/hfs-srv/main.cc -o $(USER_DIR)/hfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/hfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/devmgr.elf: srv/devmgr/main.cc user/common/pci_client.h hwmon/cpu/amd_temp_tables.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) i2c/busses/match.h i2c/busses/i801_ids.h i2c/busses/piix4_ids.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/devmgr.elf: srv/devmgr/main.cc user/common/pci_client.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Ii2c -c srv/devmgr/main.cc -o $(USER_DIR)/devmgr.o
+	$(CXX) $(USER_CXXFLAGS) -c srv/devmgr/main.cc -o $(USER_DIR)/devmgr.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/devmgr.o $(USER_LIB)
 
 HID_CORE_HDRS := hid/core/hid_report.h hid/core/hid_input.h $(HID_DRV_H) user/common/vec.h include/usr/usr.h $(ABI_HDRS)

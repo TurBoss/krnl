@@ -512,6 +512,21 @@ int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t 
     if (str_eq(resolved, resolved_len, "/dev/bus")) {
         return found(FdKind::kDevBus);
     }
+    if (str_eq(resolved, resolved_len, "/dev/bus/pci")) {
+        return found(FdKind::kDevPci);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/bus/isa")) {
+        return found(FdKind::kDevIsa);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/bus/acpi")) {
+        return found(FdKind::kDevAcpi);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/bus/platform")) {
+        return found(FdKind::kDevBusPlatform);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/bus/cpu")) {
+        return found(FdKind::kDevBusCpu);
+    }
     if (str_eq(resolved, resolved_len, "/dev/time")) {
         return found(FdKind::kDevTime);
     }
@@ -1840,6 +1855,71 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (d.irq != 0) out.fmt(",irq=%u", d.irq);
             out += ')';
         }
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
+    if (fd.kind == FdKind::kDevBusPlatform) {
+        kern::String out;
+        for (uint32_t i = 0; i < g_boot->platform_device_count; ++i) {
+            const hal::PlatformDevice& d = g_boot->platform_devices[i];
+            const char* compat = d.compat[0] != '\0' ? d.compat
+                               : d.kind == abi::kPlatformSdhci       ? "sdhci"
+                               : d.kind == abi::kPlatformDwc2        ? "usb-dwc2"
+                               : d.kind == abi::kPlatformEhci        ? "usb-ehci"
+                               : d.kind == abi::kPlatformOhci        ? "usb-ohci"
+                               : d.kind == abi::kPlatformBcmGenet    ? "bcm-genet"
+                               : d.kind == abi::kPlatformBcmPwmAudio ? "bcm-pwm-audio"
+                               : d.kind == abi::kPlatformBcmSdioWifi ? "bcm-sdio-wifi"
+                               : d.kind == abi::kPlatformBcmBtUart   ? "bcm-bt-uart"
+                               : d.kind == abi::kPlatformBcmI2c      ? "bcm-i2c"
+                               : d.kind == abi::kPlatformBcmSpi      ? "bcm-spi"
+                               : d.kind == abi::kPlatformBcmThermal  ? "bcm-thermal"
+                               : d.kind == abi::kPlatformBcmVc4Disp  ? "bcm-vc4-disp"
+                               : d.kind == abi::kPlatformSunxiDe2    ? "sunxi-de2"
+                               : d.kind == abi::kPlatformSunxiTwi    ? "sunxi-twi"
+                               : d.kind == abi::kPlatformDwMmc       ? "dw-mmc"
+                               : d.kind == abi::kPlatformRkGamepad   ? "rk-gamepad"
+                               : d.kind == abi::kPlatformRk817Audio  ? "rk817-audio"
+                               : d.kind == abi::kPlatformRkVop       ? "rk-vop"
+                               : d.kind == abi::kPlatformMaliBifrost ? "mali-bifrost"
+                                                                     : "plat";
+            out.fmt("plat%u compat=%s mmio=0x%llx irq=%u\n",
+                    i, compat, static_cast<unsigned long long>(d.phys), d.irq);
+        }
+        for (size_t i = 0; i < g_dt_bus_devs.size(); ++i) {
+            const DtBusDev& d = g_dt_bus_devs[i];
+            bool dup = false;
+            for (uint32_t j = 0; j < g_boot->platform_device_count; ++j) {
+                if (g_boot->platform_devices[j].phys == d.reg_addr) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            out.fmt("dt%zu compat=%s mmio=0x%llx size=0x%llx irq=%u\n",
+                    i, d.compat,
+                    static_cast<unsigned long long>(d.reg_addr),
+                    static_cast<unsigned long long>(d.reg_size), d.irq);
+        }
+        if (out.empty()) out += "none\n";
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
+    if (fd.kind == FdKind::kDevBusCpu) {
+        kern::String out;
+#if defined(__i386__) || defined(__x86_64__)
+        uint32_t a = 0, vb = 0, vc = 0, vd = 0;
+        asm volatile("cpuid" : "=a"(a), "=b"(vb), "=c"(vc), "=d"(vd) : "a"(0u), "c"(0u));
+        char vendor[13]{};
+        for (int i = 0; i < 4; ++i) {
+            vendor[i]     = static_cast<char>((vb >> (i * 8)) & 0xFFu);
+            vendor[4 + i] = static_cast<char>((vd >> (i * 8)) & 0xFFu);
+            vendor[8 + i] = static_cast<char>((vc >> (i * 8)) & 0xFFu);
+        }
+        out.fmt("cpu0 arch=%s platform=%s vendor=%s cpus=%u\n",
+                g_boot->arch_name, g_boot->platform_name, vendor, g_boot->cpu_count);
+#else
+        out.fmt("cpu0 arch=%s platform=%s vendor=%s cpus=%u\n",
+                g_boot->arch_name, g_boot->platform_name, g_boot->arch_name, g_boot->cpu_count);
+#endif
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevKcons) {

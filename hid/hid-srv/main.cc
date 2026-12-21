@@ -3,10 +3,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/input.h"
+#include "abi/modinfo.h"
 #include "common/open_files.h"
 #include "common/ready_files.h"
 #include "common/ring_client.h"
 #include "drivers/hid_drv.h"
+
+KRNL_MOD_NAME("hid-srv");
+KRNL_MOD_ROLE("hid");
+KRNL_MATCH_ISA("PNP0303");
+KRNL_MATCH_ISA("PNP0F13");
+KRNL_MATCH_DT("adc-keys");
+KRNL_MATCH_DT("rk-gamepad");
 
 namespace {
 

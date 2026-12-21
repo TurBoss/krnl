@@ -2,11 +2,20 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/modinfo.h"
 #include "acpi/client/client.h"
 #include "acpi/drivers/battery/battery.h"
 #include "i2c/client/client.h"
 #include "user/common/klog.h"
 #include "user/common/mem.h"
+
+KRNL_MOD_NAME("acpi-battery-drv");
+KRNL_MOD_ROLE("battery");
+KRNL_MOD_CAPS("server");
+KRNL_MOD_AUTO(1);
+KRNL_MATCH_ACPI("ACPI0003");
+KRNL_MATCH_ACPI("PNP0C0A");
+KRNL_MATCH_ACPI("ACPI0002");
 
 namespace {
 

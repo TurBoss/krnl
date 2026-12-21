@@ -3,11 +3,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/endian.h"
+#include "abi/modinfo.h"
 #include "abi/pci.h"
 #include "abi/ring.h"
 #include "common/pci_client.h"
 #include "common/ring_client.h"
 #include "drivers/hid_drv.h"
+
+KRNL_MOD_NAME("virtio-input-drv");
+KRNL_MOD_ROLE("hid");
+KRNL_MATCH_PCI("1af4:1052");
 
 namespace {
 

@@ -3,11 +3,18 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/hwreg.h"
+#include "abi/modinfo.h"
 #include "acpi/acpi-srv/hardware.h"
 #include "power/cpu/firmware.h"
 #include "power/cpu/idle.h"
 #include "user/common/klog.h"
 #include "user/common/read_all.h"
+
+KRNL_MOD_NAME("cpu-power-drv");
+KRNL_MOD_ROLE("cpu-power");
+KRNL_MOD_CAPS("server,super");
+KRNL_MOD_AUTO(1);
+KRNL_MATCH_ACPI("*");
 
 namespace {
 

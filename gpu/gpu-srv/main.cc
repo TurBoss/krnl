@@ -2,9 +2,21 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/modinfo.h"
 #include "pnv_profile.h"
 #include "srv_internal.h"
 #include "drivers/common/tnl.h"
+
+KRNL_MOD_NAME("gpu-srv");
+KRNL_MOD_ROLE("gpu");
+KRNL_MATCH_PCI_CLASS("03:*");
+KRNL_MATCH_DT("img,img-bxm-4-64");
+KRNL_MATCH_DT("rockchip,rk3326-vop");
+KRNL_MATCH_DT("allwinner,sun50i-a64-de2");
+KRNL_MATCH_DT("brcm,bcm2711-vc5");
+KRNL_MATCH_DT("sunxi-de2");
+KRNL_MATCH_DT("rk-vop");
+KRNL_MATCH_DT("bcm-vc4-disp");
 namespace fb::i915 {
 bool pineview_options(FbDev*, bool, bool, bool);
 extern bool pnv_upload;

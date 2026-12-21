@@ -2,10 +2,17 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/modinfo.h"
 #include "cpu/intel_power.h"
 #include "cpu/provider.h"
 #include "cpu/topology.h"
 #include "usr/usr.h"
+
+KRNL_MOD_NAME("intel-power-drv");
+KRNL_MOD_ROLE("hwmon");
+KRNL_MOD_CAPS("server,hwmon");
+KRNL_MOD_AUTO(1);
+KRNL_MATCH_CPU("GenuineIntel");
 
 namespace {
 

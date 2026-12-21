@@ -2,7 +2,14 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/modinfo.h"
 #include "acpi/client/client.h"
+
+KRNL_MOD_NAME("acpi-button-drv");
+KRNL_MOD_ROLE("button");
+KRNL_MOD_CAPS("server,super");
+KRNL_MOD_AUTO(1);
+KRNL_MATCH_ACPI("*");
 
 namespace {
 

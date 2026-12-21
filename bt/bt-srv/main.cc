@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/modinfo.h"
 #include "bt/core/bt_types.h"
 #include "bt/core/gatt.h"
 #include "bt/core/hci.h"
@@ -10,6 +11,12 @@
 #include "bt/core/smp.h"
 #include "bt/drivers/usb_hci.h"
 #include "bt/drivers/uart_hci.h"
+
+KRNL_MOD_NAME("bt-srv");
+KRNL_MOD_ROLE("bt");
+KRNL_MATCH_USB_CLASS("e0:01:01");
+KRNL_MATCH_DT("brcm,bcm43438-bt");
+KRNL_MATCH_DT("bcm-bt-uart");
 #include "bt/profiles/a2dp.h"
 #include "bt/profiles/hid.h"
 #include "common/klog.h"

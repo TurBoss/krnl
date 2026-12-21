@@ -317,6 +317,8 @@ enum class FdKind : uint8_t {
     kCap           = 44, // Kernel-enforced opaque capability descriptor (CapObj)
     kProcIommu     = 45, // Virtual /proc/iommu (IOMMU and hardware virtualization status)
     kVm            = 46, // Hardware VM descriptor (AMD SVM)
+    kDevBusPlatform = 47,// Virtual /dev/bus/platform (normalized platform & FDT devices)
+    kDevBusCpu      = 48,// Virtual /dev/bus/cpu (CPU arch & vendor info for bus matching)
 };
 
 struct PciDevice {

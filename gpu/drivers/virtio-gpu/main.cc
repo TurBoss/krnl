@@ -2,8 +2,13 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/modinfo.h"
 #include "common/virtio.h"
 #include "../common/pci_drv_server.h"
+
+KRNL_MOD_NAME("virtio-gpu-drv");
+KRNL_MOD_ROLE("gpu");
+KRNL_MATCH_PCI("1af4:1050");
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     alignas(4096) static abi::IoRing ring;

@@ -2,11 +2,22 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/modinfo.h"
 #include "common/stop.h"
 #include "abi/usb.h"
 #include "common/mem.h"
 #include "common/shm_map.h"
 #include "usb-srv/bus.h"
+
+KRNL_MOD_NAME("usb-srv");
+KRNL_MOD_ROLE("usb");
+KRNL_MATCH_PCI_CLASS("0c:03");
+KRNL_MATCH_DT("brcm,bcm2835-usb");
+KRNL_MATCH_DT("generic-ehci");
+KRNL_MATCH_DT("generic-ohci");
+KRNL_MATCH_DT("usb-dwc2");
+KRNL_MATCH_DT("usb-ehci");
+KRNL_MATCH_DT("usb-ohci");
 
 namespace usb {
 
@@ -630,7 +641,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         hosts_init(static_cast<uint32_t>(task_id));
         hosts_check(); // clients find the devices that were there at boot
         if (usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kPath), sizeof(kPath) - 1,
-                                                 abi::kServePrefix, 0)) >= 0) serve();
+                                                 abi::kServePrefix, 0)) >= 0) {
+            (void)usr::bind(g_ring, "/dev/bus/usb", "/dev/usb");
+            serve();
+        }
     }
     usr::exit(g_ring, 1);
 }

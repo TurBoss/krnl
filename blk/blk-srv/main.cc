@@ -2,8 +2,22 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/modinfo.h"
 #include "common/stop.h"
 #include "common/pci_client.h"
+
+KRNL_MOD_NAME("blk-srv");
+KRNL_MOD_ROLE("blk");
+KRNL_MOD_AUTO(1);
+KRNL_MATCH_PCI_CLASS("01:*");
+KRNL_MATCH_PCI_CLASS("0c:00");
+KRNL_MATCH_DT("virtio,mmio");
+KRNL_MATCH_DT("snps,dw-mshc");
+KRNL_MATCH_DT("starfive,jh7110-mmc");
+KRNL_MATCH_DT("allwinner,sun50i-a64-mmc");
+KRNL_MATCH_DT("brcm,bcm2711-emmc2");
+KRNL_MATCH_DT("sdhci");
+KRNL_MATCH_DT("dw-mmc");
 #include "abi/endian.h"
 #include "blk-srv/partitions.h"
 #include "common/klog.h"

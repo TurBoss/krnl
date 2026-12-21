@@ -60,6 +60,10 @@ SECTIONS
     }
     PROVIDE(__user_image_end = .);
 
+    .krnl.modinfo : ALIGN(1) {
+        KEEP(*(.krnl.modinfo))
+    }
+
     /DISCARD/ : {
         *(.IA_64.unwind*)
         *(.eh_frame)

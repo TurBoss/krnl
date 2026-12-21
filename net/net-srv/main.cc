@@ -2,8 +2,18 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/modinfo.h"
 #include "common/stop.h"
 #include "net.h"
+
+KRNL_MOD_NAME("net-srv");
+KRNL_MOD_ROLE("net");
+KRNL_MOD_AUTO(1);
+KRNL_MATCH_PCI_CLASS("02:*");
+KRNL_MATCH_DT("starfive,jh7110-dwmac");
+KRNL_MATCH_DT("brcm,bcm2711-genet-v5");
+KRNL_MATCH_DT("bcm-genet");
+KRNL_MATCH_DT("allwinner,sun8i-h3-emac");
 
 namespace net {
 

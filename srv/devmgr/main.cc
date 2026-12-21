@@ -1,60 +1,68 @@
-// PCI device manager and isolated driver autospawn server (/dev/drivers)
+// Dynamic bus-driven device manager and driver autospawn server (/dev/drivers)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
+//
+// Discovers driver/server ELFs from /boot and /ext2/drv, parses their embedded
+// ".krnl.modinfo" ELF metadata sections, and dynamically matches them against
+// live hardware enumerated under /dev/bus/{pci,isa,platform,cpu,acpi,usb}.
 
+#include "abi/modinfo.h"
+#include "abi/pci.h"
 #include "common/pci_client.h"
 #include "common/read_all.h"
-#include "abi/pci.h"
-#include "busses/match.h"
 #include "common/ring_client.h"
-
-#if defined(__x86_64__) || defined(__i386__)
-#include <cpuid.h>
-#include "../../hwmon/cpu/amd_temp_tables.h"
-#define KRNL_X86_HWMON 1
-#endif
 
 namespace {
 
-struct DriverRule {
-    uint16_t    vendor;   // 0 = wildcard (class match)
-    uint16_t    device;   // 0 = wildcard
-    uint8_t     cls;      // used when vendor == 0
-    uint8_t     sub;      // 0xFF = wildcard subclass
-    uint8_t     bind_now; // 1 = bind & enable bus master, 0 = available/unloaded
-    const char* driver;
-    const char* role;
-    const char* drv_elf;  // Standalone isolated driver ELF in /ext2/drv/ (or nullptr)
+enum class BusKind : uint8_t {
+    kPci,
+    kPciClass,
+    kUsb,
+    kUsbClass,
+    kAcpi,
+    kIsa,
+    kDt,
+    kCpu,
 };
 
-constexpr DriverRule kDriverTable[] = {
-    // Exact QEMU / VirtIO / PC / PowerMac PCI IDs
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioBlkLegacy, 0, 0xFFu, 1, "blk-srv",  "blk",    "virtio-blk-drv"},
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioBlkModern, 0, 0xFFu, 1, "blk-srv",  "blk",    "virtio-blk-drv"},
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioNetLegacy, 0, 0xFFu, 1, "net-srv",  "net",    "virtio-net-drv"},
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioNetModern, 0, 0xFFu, 1, "net-srv",  "net",    "virtio-net-drv"},
-    {abi::kPciVendIntel,   abi::kPciDevIntelE1000,      0, 0xFFu, 0, "net-srv",  "net",    "e1000-drv"},
-    {abi::kPciVendIntel,   abi::kPciDevIntelE1000e,     0, 0xFFu, 0, "net-srv",  "net",    "e1000-drv"},
-    {abi::kPciVendRealtek, abi::kPciDevRealtek8139,     0, 0xFFu, 1, "net-srv",  "net",    nullptr},
-    {abi::kPciVendRealtek, abi::kPciDevRealtek8168,     0, 0xFFu, 1, "net-srv",  "net",    nullptr},
-    {abi::kPciVendApple,   abi::kPciDevAppleSungem,     0, 0xFFu, 1, "net-srv",  "net",    nullptr},
-    {abi::kPciVendIntel,   abi::kPciDevIntelPiix3Ide,   0, 0xFFu, 1, "blk-srv",  "blk",    nullptr},
-    {abi::kPciVendIntel,   abi::kPciDevIntelIch9Ahci,   0, 0xFFu, 0, "blk-srv",  "blk",    "ahci-drv"},
-    {abi::kPciVendQemu,    abi::kPciDevQemuNvme,        0, 0xFFu, 1, "blk-srv",  "blk",    "nvme-drv"},
-    {abi::kPciVendApple,   abi::kPciDevAppleKeyLargo,   0, 0xFFu, 1, "macio",    "bus",    nullptr},
-    {abi::kPciVendBochs,   abi::kPciDevBochsVga,        0, 0xFFu, 0, "gpu-srv",  "gpu",    "bochs-vbe-drv"},
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioGpuModern, 0, 0xFFu, 0, "gpu-srv",  "gpu",    "virtio-gpu-drv"},
-    {abi::kPciVendVirtio,  abi::kPciDevVirtioInpModern, 0, 0xFFu, 0, "hid-srv",  "hid",    "virtio-input-drv"},
-    // Class-based fallbacks: what a running service left unbound has no driver, so it gets no bus mastering
-    {0, 0, abi::kPciClassStorage, 0xFFu, 0, "blk-srv",  "blk",    nullptr},
-    {0, 0, abi::kPciClassNetwork, 0xFFu, 0, "net-srv",  "net",    nullptr},
-    {0, 0, abi::kPciClassDisplay, 0xFFu, 0, "gpu-srv",  "gpu",    nullptr},
-    {0, 0, abi::kPciClassMultimedia, 0x01u, 0, "snd-srv", "snd",  nullptr},
-    {0, 0, abi::kPciClassMultimedia, 0x03u, 0, "snd-srv", "snd",  nullptr},
-    {0, 0, abi::kPciClassSerial,  0x00u, 0, "blk-srv",  "firewire", nullptr},
-    {0, 0, abi::kPciClassSerial,  0x03u, 0, "usb-srv",  "usb",    nullptr},
-    {0, 0, abi::kPciClassBridge,  0xFFu, 1, "pci-host", "bridge", nullptr},
+constexpr uint16_t kWild = 0xFFFFu;
+
+struct MatchRule {
+    BusKind  kind = BusKind::kPci;
+    uint16_t v0   = kWild;
+    uint16_t v1   = kWild;
+    uint16_t v2   = kWild;
+    char     str[40]{};
 };
+
+struct ModInfo {
+    char name[32]{};
+    char role[16]{};
+    uint32_t caps = abi::kCapServer;
+    bool auto_bind = false;
+    bool from_ext2 = false;
+    bool is_drv = false; // standalone *-drv executable
+    int32_t spawned_pid = -1;
+    uint32_t rule_begin = 0;
+    uint32_t rule_count = 0;
+};
+
+struct Report : usr::Vec<char> {
+    Report& operator<<(const char* t) { append(t, usr::cstr_len(t)); return *this; }
+    Report& operator<<(char c) { push(c); return *this; }
+    Report& operator<<(uint32_t v) {
+        char d[12];
+        append(d, usr::append_uint(d, 0, v));
+        return *this;
+    }
+};
+
+void copy_str(char* dst, size_t cap, const char* src, size_t len) {
+    if (cap == 0) return;
+    if (len >= cap) len = cap - 1;
+    for (size_t i = 0; i < len; ++i) dst[i] = src[i];
+    dst[len] = '\0';
+}
 
 bool parse_hex_u16(const char* s, int digits, uint16_t& out) {
     uint16_t v = 0;
@@ -71,40 +79,328 @@ bool parse_hex_u16(const char* s, int digits, uint16_t& out) {
     return true;
 }
 
-// All supported SMBus host controllers (Linux i2c-i801/i2c-piix4 ID lists) share one i2c-srv.
-constexpr DriverRule kSmbusRule = {0, 0, 0, 0xFFu, 1, "i2c-srv", "i2c", nullptr};
-
-const DriverRule* match_driver(uint16_t vendor, uint16_t device, uint8_t cls, uint8_t sub) {
-    if (i2c::smbus_supported(vendor, device)) return &kSmbusRule;
-    for (size_t i = 0; i < sizeof(kDriverTable) / sizeof(kDriverTable[0]); ++i) {
-        const DriverRule& r = kDriverTable[i];
-        if (r.vendor != 0 && r.vendor == vendor && r.device == device) return &r;
-    }
-    for (size_t i = 0; i < sizeof(kDriverTable) / sizeof(kDriverTable[0]); ++i) {
-        const DriverRule& r = kDriverTable[i];
-        if (r.vendor == 0 && r.cls == cls && (r.sub == 0xFFu || r.sub == sub)) return &r;
-    }
-    return nullptr;
+bool parse_hex_tok(const char* s, size_t len, uint16_t& out) {
+    if (len == 1 && s[0] == '*') { out = kWild; return true; }
+    if (len == 0 || len > 4) return false;
+    return parse_hex_u16(s, static_cast<int>(len), out);
 }
 
-// Text of /dev/drivers.
-struct Report : usr::Vec<char> {
-    Report& operator<<(const char* t) { append(t, usr::cstr_len(t)); return *this; }
-    Report& operator<<(char c) { push(c); return *this; }
-    Report& operator<<(uint32_t v) {
-        char d[12];
-        append(d, usr::append_uint(d, 0, v));
-        return *this;
+bool nothing(const usr::Vec<char>& t) {
+    return t.empty() || usr::starts_with(t.data(), t.size(), "none");
+}
+
+bool contains_tok(const char* hay, size_t hlen, const char* needle) {
+    const size_t n = usr::cstr_len(needle);
+    if (n == 0 || n > hlen) return false;
+    for (size_t i = 0; i + n <= hlen; ++i) {
+        size_t j = 0;
+        while (j < n && hay[i + j] == needle[j]) ++j;
+        if (j == n) return true;
     }
-};
-
-bool nothing(const usr::Vec<char>& t) { return usr::starts_with(t.data(), t.size(), "none"); }
-
-bool contains(const usr::Vec<char>& t, const char* s) {
-    const size_t n = usr::cstr_len(s);
-    for (size_t i = 0; i + n <= t.size(); ++i) if (!__builtin_memcmp(t.data() + i, s, n)) return true;
     return false;
 }
+
+bool span_eq(const char* a, size_t alen, const char* b) {
+    const size_t blen = usr::cstr_len(b);
+    if (alen != blen) return false;
+    for (size_t i = 0; i < alen; ++i) if (a[i] != b[i]) return false;
+    return true;
+}
+
+int32_t g_io_shm_id = -1;
+uintptr_t g_io_shm_va = 0;
+
+bool ensure_io_shm(abi::IoRing& ring) {
+    if (g_io_shm_id > 0 && g_io_shm_va != 0) return true;
+    g_io_shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 111));
+    if (g_io_shm_id <= 0) return false;
+    g_io_shm_va = usr::shm_map(ring, static_cast<uint32_t>(g_io_shm_id), 4096);
+    if (g_io_shm_va == 0) {
+        usr::shm_unmap(ring, static_cast<uint32_t>(g_io_shm_id));
+        g_io_shm_id = -1;
+        return false;
+    }
+    return true;
+}
+
+bool read_at(abi::IoRing& ring, int32_t fd, uint64_t off, uint8_t* dst, size_t len) {
+    if (!ensure_io_shm(ring)) return false;
+    const auto* sbuf = reinterpret_cast<const uint8_t*>(g_io_shm_va);
+    size_t done = 0;
+    while (done < len) {
+        const size_t want = (len - done > 2048) ? 2048 : (len - done);
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
+                                    0, static_cast<uint32_t>(want), 0, 114);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = static_cast<uint32_t>(g_io_shm_id);
+        rd.offset = 0;
+        rd.aux[1] = off + done;
+        int32_t n = abi::kErrAgain;
+        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        if (n <= 0) return false;
+        const size_t got = (static_cast<size_t>(n) <= want) ? static_cast<size_t>(n) : want;
+        for (size_t i = 0; i < got; ++i) dst[done + i] = sbuf[i];
+        done += got;
+    }
+    return true;
+}
+
+// Read only the ELF header, section headers, .shstrtab, and .krnl.modinfo from an ELF file.
+bool read_modinfo_from_file(abi::IoRing& ring, const char* path, usr::Vec<char>& out) {
+    out.clear();
+    int32_t fd = abi::kErrAgain;
+    while (fd == abi::kErrAgain) fd = usr::p9_open(ring, path, abi::kOpenRead);
+    if (fd < 0) return false;
+
+    uint8_t ehdr[64]{};
+    bool ok = read_at(ring, fd, 0, ehdr, sizeof(ehdr));
+    if (ok && usr::starts_with(ehdr, "\x7F" "ELF")) {
+        const uint8_t cls = ehdr[4];
+        const bool be = (ehdr[5] == 2);
+        auto rd16 = [be](const uint8_t* p) -> uint16_t {
+            return be ? static_cast<uint16_t>((uint16_t(p[0]) << 8) | p[1])
+                      : static_cast<uint16_t>(p[0] | (uint16_t(p[1]) << 8));
+        };
+        auto rd32 = [be](const uint8_t* p) -> uint32_t {
+            return be ? ((uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3])
+                      : (uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24));
+        };
+        auto rd64 = [&](const uint8_t* p) -> uint64_t {
+            const uint64_t a = rd32(p), b = rd32(p + 4);
+            return be ? ((a << 32) | b) : (a | (b << 32));
+        };
+        const uint64_t shoff     = (cls == 2) ? rd64(ehdr + 40) : rd32(ehdr + 32);
+        const uint16_t shentsize = (cls == 2) ? rd16(ehdr + 58) : rd16(ehdr + 46);
+        const uint16_t shnum     = (cls == 2) ? rd16(ehdr + 60) : rd16(ehdr + 48);
+        const uint16_t shstrndx  = (cls == 2) ? rd16(ehdr + 62) : rd16(ehdr + 50);
+
+        if ((cls == 1 || cls == 2) && (ehdr[5] == 1 || ehdr[5] == 2) &&
+            shoff != 0 && shnum > 0 && shnum <= 256 && shstrndx < shnum &&
+            shentsize >= (cls == 2 ? 64u : 40u) && shentsize <= 128u) {
+            const size_t sht_bytes = size_t(shnum) * shentsize;
+            usr::Vec<uint8_t> sht;
+            if (sht.resize(sht_bytes) && read_at(ring, fd, shoff, sht.data(), sht_bytes)) {
+                const uint8_t* str_sh = sht.data() + size_t(shstrndx) * shentsize;
+                const uint64_t str_off = (cls == 2) ? rd64(str_sh + 24) : rd32(str_sh + 16);
+                const uint64_t str_sz  = (cls == 2) ? rd64(str_sh + 32) : rd32(str_sh + 20);
+                usr::Vec<uint8_t> shstr;
+                if (str_sz > 0 && str_sz <= 65536u && shstr.resize(static_cast<size_t>(str_sz)) &&
+                    read_at(ring, fd, str_off, shstr.data(), static_cast<size_t>(str_sz))) {
+                    for (uint16_t i = 0; i < shnum; ++i) {
+                        const uint8_t* sh = sht.data() + size_t(i) * shentsize;
+                        const uint32_t noff = rd32(sh);
+                        if (noff + 14 > str_sz) continue;
+                        const char* nm = reinterpret_cast<const char*>(shstr.data() + noff);
+                        if (!usr::str_eq(nm, ".krnl.modinfo")) continue;
+                        const uint64_t moff = (cls == 2) ? rd64(sh + 24) : rd32(sh + 16);
+                        const uint64_t msz  = (cls == 2) ? rd64(sh + 32) : rd32(sh + 20);
+                        if (msz > 0 && msz <= 16384u && out.resize(static_cast<size_t>(msz))) {
+                            if (!read_at(ring, fd, moff, reinterpret_cast<uint8_t*>(out.data()),
+                                         static_cast<size_t>(msz))) {
+                                out.clear();
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    usr::close(ring, fd);
+    return !out.empty();
+}
+
+void parse_modinfo(const char* data, size_t len, const char* fallback_name, bool from_ext2,
+                   ModInfo& m, usr::Vec<MatchRule>& rules) {
+    copy_str(m.name, sizeof(m.name), fallback_name, usr::cstr_len(fallback_name));
+    m.from_ext2 = from_ext2;
+    m.caps = abi::kCapServer;
+    m.auto_bind = false;
+    m.rule_begin = static_cast<uint32_t>(rules.size());
+    m.rule_count = 0;
+
+    size_t pos = 0;
+    while (pos < len) {
+        while (pos < len && data[pos] == '\0') ++pos;
+        if (pos >= len) break;
+        const char* entry = data + pos;
+        size_t elen = 0;
+        while (pos + elen < len && entry[elen] != '\0') ++elen;
+        pos += elen;
+
+        size_t eq = 0;
+        while (eq < elen && entry[eq] != '=') ++eq;
+        if (eq == 0 || eq + 1 >= elen) continue;
+        const char* key = entry;
+        const char* val = entry + eq + 1;
+        const size_t vlen = elen - eq - 1;
+
+        if (usr::str_eq(key, eq, "name")) {
+            copy_str(m.name, sizeof(m.name), val, vlen);
+        } else if (usr::str_eq(key, eq, "role")) {
+            copy_str(m.role, sizeof(m.role), val, vlen);
+        } else if (usr::str_eq(key, eq, "auto")) {
+            m.auto_bind = (vlen >= 1 && val[0] == '1');
+        } else if (usr::str_eq(key, eq, "caps")) {
+            m.caps = 0;
+            size_t p = 0;
+            while (p < vlen) {
+                size_t q = p;
+                while (q < vlen && val[q] != ',') ++q;
+                if (usr::str_eq(val + p, q - p, "server")) m.caps |= abi::kCapServer;
+                else if (usr::str_eq(val + p, q - p, "hwmon")) m.caps |= abi::kCapHwmon;
+                else if (usr::str_eq(val + p, q - p, "super")) m.caps |= abi::kCapSuper;
+                p = (q < vlen) ? (q + 1) : vlen;
+            }
+            if (m.caps == 0) m.caps = abi::kCapServer;
+        } else if (usr::str_eq(key, eq, "pci") || usr::str_eq(key, eq, "pci_class") ||
+                   usr::str_eq(key, eq, "usb")) {
+            size_t col = 0;
+            while (col < vlen && val[col] != ':') ++col;
+            uint16_t a = kWild, b = kWild;
+            if (col < vlen && parse_hex_tok(val, col, a) &&
+                parse_hex_tok(val + col + 1, vlen - col - 1, b)) {
+                MatchRule r{};
+                r.kind = usr::str_eq(key, eq, "pci") ? BusKind::kPci
+                       : usr::str_eq(key, eq, "pci_class") ? BusKind::kPciClass
+                       : BusKind::kUsb;
+                r.v0 = a;
+                r.v1 = b;
+                rules.push(r);
+            }
+        } else if (usr::str_eq(key, eq, "usb_class")) {
+            size_t c1 = 0;
+            while (c1 < vlen && val[c1] != ':') ++c1;
+            size_t c2 = (c1 < vlen) ? (c1 + 1) : vlen;
+            while (c2 < vlen && val[c2] != ':') ++c2;
+            uint16_t a = kWild, b = kWild, c = kWild;
+            if (c1 < vlen && c2 < vlen &&
+                parse_hex_tok(val, c1, a) &&
+                parse_hex_tok(val + c1 + 1, c2 - c1 - 1, b) &&
+                parse_hex_tok(val + c2 + 1, vlen - c2 - 1, c)) {
+                MatchRule r{};
+                r.kind = BusKind::kUsbClass;
+                r.v0 = a; r.v1 = b; r.v2 = c;
+                rules.push(r);
+            }
+        } else if (usr::str_eq(key, eq, "acpi") || usr::str_eq(key, eq, "isa") ||
+                   usr::str_eq(key, eq, "dt") || usr::str_eq(key, eq, "cpu")) {
+            MatchRule r{};
+            r.kind = usr::str_eq(key, eq, "acpi") ? BusKind::kAcpi
+                   : usr::str_eq(key, eq, "isa")  ? BusKind::kIsa
+                   : usr::str_eq(key, eq, "dt")   ? BusKind::kDt
+                                                  : BusKind::kCpu;
+            copy_str(r.str, sizeof(r.str), val, vlen);
+            rules.push(r);
+        }
+    }
+
+    m.rule_count = static_cast<uint32_t>(rules.size()) - m.rule_begin;
+    const size_t nlen = usr::cstr_len(m.name);
+    m.is_drv = (nlen >= 4 && usr::str_eq(m.name + nlen - 4, 4, "-drv"));
+}
+
+struct Registry {
+    usr::Vec<ModInfo> mods;
+    usr::Vec<MatchRule> rules;
+    bool scanned_boot = false;
+    bool scanned_ext2 = false;
+
+    ModInfo* find_by_name(const char* name) {
+        for (size_t i = 0; i < mods.size(); ++i) {
+            if (usr::str_eq(mods[i].name, name)) return &mods[i];
+        }
+        return nullptr;
+    }
+
+    void scan_dir(abi::IoRing& ring, const char* dir, bool from_ext2) {
+        usr::Vec<char> listing;
+        if (!usr::read_all(ring, dir, listing) || listing.empty()) return;
+        const char* p = listing.data();
+        while (*p != '\0') {
+            while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') ++p;
+            if (*p == '\0') break;
+            const char* tok = p;
+            while (*p != '\0' && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') ++p;
+            const size_t tlen = static_cast<size_t>(p - tok);
+            if (tlen == 0 || tlen >= 32 || tok[tlen - 1] == '/') continue;
+
+            char fname[32]{};
+            copy_str(fname, sizeof(fname), tok, tlen);
+            if (find_by_name(fname)) continue;
+
+            char path[64]{};
+            size_t pl = usr::append_str(path, 0, dir);
+            path[pl++] = '/';
+            pl = usr::append_str(path, pl, fname);
+            path[pl] = '\0';
+
+            usr::Vec<char> raw;
+            if (!read_modinfo_from_file(ring, path, raw)) continue;
+
+            ModInfo m{};
+            parse_modinfo(raw.data(), raw.size(), fname, from_ext2, m, rules);
+            if (m.rule_count == 0 || find_by_name(m.name)) continue;
+            mods.push(m);
+        }
+        if (from_ext2) scanned_ext2 = true;
+        else scanned_boot = true;
+    }
+
+    void ensure_loaded(abi::IoRing& ring) {
+        if (!scanned_boot) scan_dir(ring, "/boot", false);
+        if (!scanned_ext2) scan_dir(ring, "/ext2/drv", true);
+    }
+
+    // Score a module against a PCI device: 4 = exact vend:dev, 3 = vend:*, 2 = cls:sub, 1 = cls:*, 0 = none.
+    int pci_score(const ModInfo& m, uint16_t vend, uint16_t dev, uint8_t cls, uint8_t sub) const {
+        int best = 0;
+        for (uint32_t i = 0; i < m.rule_count; ++i) {
+            const MatchRule& r = rules[m.rule_begin + i];
+            if (r.kind == BusKind::kPci && r.v0 == vend) {
+                if (r.v1 == dev && best < 4) best = 4;
+                else if (r.v1 == kWild && best < 3) best = 3;
+            } else if (r.kind == BusKind::kPciClass && r.v0 == cls) {
+                if (r.v1 == sub && best < 2) best = 2;
+                else if (r.v1 == kWild && best < 1) best = 1;
+            }
+        }
+        return best;
+    }
+
+    ModInfo* match_pci(uint16_t vend, uint16_t dev, uint8_t cls, uint8_t sub,
+                       bool only_standalone = false, const char* want_role = nullptr) {
+        ModInfo* best_mod = nullptr;
+        int best_sc = 0;
+        for (size_t i = 0; i < mods.size(); ++i) {
+            ModInfo& m = mods[i];
+            if (only_standalone && !m.is_drv) continue;
+            if (want_role && !usr::str_eq(m.role, want_role)) continue;
+            const int sc = pci_score(m, vend, dev, cls, sub);
+            if (sc > best_sc || (sc == best_sc && sc > 0 && best_mod && !only_standalone && !m.is_drv && best_mod->is_drv)) {
+                best_sc = sc;
+                best_mod = &m;
+            }
+        }
+        return best_mod;
+    }
+
+    ModInfo* match_str(BusKind kind, const char* id, size_t id_len) {
+        ModInfo* wild = nullptr;
+        for (size_t i = 0; i < mods.size(); ++i) {
+            for (uint32_t j = 0; j < mods[i].rule_count; ++j) {
+                const MatchRule& r = rules[mods[i].rule_begin + j];
+                if (r.kind != kind) continue;
+                if (r.str[0] == '*' && r.str[1] == '\0') {
+                    if (!wild) wild = &mods[i];
+                } else if (span_eq(id, id_len, r.str)) {
+                    return &mods[i];
+                }
+            }
+        }
+        return wild;
+    }
+};
 
 int32_t find_driver_pid(abi::IoRing& ring, const char* name) {
     usr::Vec<char> buf;
@@ -115,9 +411,7 @@ int32_t find_driver_pid(abi::IoRing& ring, const char* name) {
         if (buf[i] != '#') continue;
         ++i;
         int32_t id = 0;
-        while (i < n && buf[i] >= '0' && buf[i] <= '9') {
-            id = id * 10 + (buf[i++] - '0');
-        }
+        while (i < n && buf[i] >= '0' && buf[i] <= '9') id = id * 10 + (buf[i++] - '0');
         while (i < n && buf[i] == ' ') ++i;
         size_t j = 0;
         while (name[j] != '\0' && i + static_cast<int32_t>(j) < n &&
@@ -126,102 +420,12 @@ int32_t find_driver_pid(abi::IoRing& ring, const char* name) {
         }
         if (name[j] == '\0' && i + static_cast<int32_t>(j) < n &&
             buf[i + static_cast<int32_t>(j)] == ' ') {
-            const char st = (i + static_cast<int32_t>(j) + 1 < n)
-                ? buf[i + static_cast<int32_t>(j) + 1] : 'Z';
+            const char st = (i + static_cast<int32_t>(j) + 1 < n) ? buf[i + static_cast<int32_t>(j) + 1] : 'Z';
             if (st != 'Z') found = id;
         }
     }
     return found;
 }
-
-void append_isa_report(abi::IoRing& ring, Report& report) {
-    usr::Vec<char> text;
-    if (!usr::read_all(ring, "/dev/isa", text) || nothing(text)) return;
-
-    const char* p = text.data();
-    while (*p != '\0') {
-        const char* line = p;
-        while (*p != '\0' && *p != '\n') ++p;
-        const size_t llen = static_cast<size_t>(p - line);
-        if (*p == '\n') ++p;
-        if (llen < 10) continue;
-
-        // Extract leading token (e.g. "isa0"), "id=XXXXXXX", and "name=...".
-        size_t tlen = 0;
-        while (tlen < llen && line[tlen] != ' ') ++tlen;
-        const char* id_ptr = nullptr;
-        size_t id_len = 0;
-        const char* name_ptr = nullptr;
-        size_t name_len = 0;
-        for (size_t i = tlen; i + 3 < llen; ++i) {
-            if (line[i] == 'i' && line[i + 1] == 'd' && line[i + 2] == '=' && !id_ptr) {
-                id_ptr = line + i + 3;
-                while (i + 3 + id_len < llen && id_ptr[id_len] != ' ') ++id_len;
-            } else if (i + 5 < llen && line[i] == 'n' && line[i + 1] == 'a' &&
-                       line[i + 2] == 'm' && line[i + 3] == 'e' && line[i + 4] == '=' && !name_ptr) {
-                name_ptr = line + i + 5;
-                while (i + 5 + name_len < llen && name_ptr[name_len] != ' ') ++name_len;
-            }
-        }
-        report.append(line, tlen);
-        report << ' ';
-        if (name_len > 0) report.append(name_ptr, name_len);
-        else report << "isa-dev";
-        if (id_len > 0) {
-            report << " id=";
-            report.append(id_ptr, id_len);
-        }
-        report << " role=isa state=avail\n";
-    }
-}
-
-void append_dt_report(abi::IoRing& ring, Report& report) {
-    usr::Vec<char> text;
-    if (!usr::read_all(ring, "/dev/dt", text) || nothing(text)) return;
-
-    const char* p = text.data();
-    while (*p != '\0') {
-        const char* line = p;
-        while (*p != '\0' && *p != '\n') ++p;
-        const size_t llen = static_cast<size_t>(p - line);
-        if (*p == '\n') ++p;
-        if (llen < 12) continue;
-
-        size_t path_len = 0;
-        while (path_len < llen && line[path_len] != ' ') ++path_len;
-        const char* compat_ptr = nullptr;
-        size_t compat_len = 0;
-        bool has_reg = false;
-        for (size_t i = path_len; i + 4 < llen; ++i) {
-            if (i + 7 < llen && line[i] == 'c' && line[i + 1] == 'o' && line[i + 2] == 'm' &&
-                line[i + 3] == 'p' && line[i + 4] == 'a' && line[i + 5] == 't' && line[i + 6] == '=' && !compat_ptr) {
-                compat_ptr = line + i + 7;
-                while (i + 7 + compat_len < llen && compat_ptr[compat_len] != ' ') ++compat_len;
-            } else if (line[i] == 'r' && line[i + 1] == 'e' && line[i + 2] == 'g' && line[i + 3] == '=') {
-                has_reg = true;
-            }
-        }
-        if (!compat_ptr || compat_len == 0 || (compat_len == 1 && compat_ptr[0] == '-') || !has_reg) continue;
-        report << "dt:";
-        report.append(line, path_len);
-        report << ' ';
-        report.append(compat_ptr, compat_len);
-        report << " role=platform state=avail\n";
-    }
-}
-
-int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mod, bool as_srv, uint32_t smode,
-                          uint32_t caps = abi::kCapServer);
-void spawn_hwmon(abi::IoRing& ring, const char* k10_bdf, Report& report);
-
-#ifdef KRNL_X86_HWMON
-bool amd_temp_node(uint16_t vendor, uint16_t device) {
-    for (const hwmon::amd_temp::PciId& id : hwmon::amd_temp::kPciIds) {
-        if (id.vendor == vendor && id.device == device) return true;
-    }
-    return false;
-}
-#endif
 
 void kill_and_reap(abi::IoRing& ring, int32_t pid) {
     if (pid <= 0) return;
@@ -230,12 +434,10 @@ void kill_and_reap(abi::IoRing& ring, int32_t pid) {
     while (usr::ring_call(ring, wait) == abi::kErrAgain) {}
 }
 
-// Drivers are spawned stopped: they look up their device at once, so it must be theirs by then.
 int32_t resume_driver(abi::IoRing& ring, int32_t pid) {
     return usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(pid), 0, 0, abi::kSigCont, 114));
 }
 
-// For a controller that came after i2c-srv started. Before it serves the file it has not looked for them yet.
 void scan_smbus(abi::IoRing& ring) {
     const int32_t fd = usr::p9_open(ring, "/dev/i2c/ctl", abi::kOpenWrite);
     if (fd < 0) return;
@@ -243,7 +445,6 @@ void scan_smbus(abi::IoRing& ring) {
     usr::close(ring, fd);
 }
 
-// A driver that lost the bind must not run against the device.
 int32_t bind_or_reap(abi::IoRing& ring, const char* bdf, const char* drv, int32_t pid) {
     const int32_t rc = usr::pci_bind(ring, bdf, drv, static_cast<uint32_t>(pid));
     if (rc >= 0 && resume_driver(ring, pid) == abi::kErrOk) return pid;
@@ -251,95 +452,11 @@ int32_t bind_or_reap(abi::IoRing& ring, const char* bdf, const char* drv, int32_
     return rc < 0 ? rc : abi::kErrPerm;
 }
 
-void scan_and_bind(abi::IoRing& ring, Report& report, const Report& acpi) {
-    report.clear();
-    char k10_bdf[8]{};
-
-    usr::Vec<char> pci;
-    if (usr::read_all(ring, "/dev/pci", pci) && !nothing(pci)) {
-        const char* p = pci.data();
-        while (*p != '\0') {
-            const char* line = p;
-            while (*p != '\0' && *p != '\n') ++p;
-            const size_t llen = static_cast<size_t>(p - line);
-            if (*p == '\n') ++p;
-
-            // Expected prefix: "BB:SS.F VVVV:DDDD cls=CC:SS ..."
-            if (llen < 27) continue;
-            uint16_t vend = 0, dev = 0, cls16 = 0, sub16 = 0;
-            if (!parse_hex_u16(line + 8, 4, vend) || line[12] != ':' ||
-                !parse_hex_u16(line + 13, 4, dev)) {
-                continue;
-            }
-            if (line[18] == 'c' && line[19] == 'l' && line[20] == 's' && line[21] == '=') {
-                parse_hex_u16(line + 22, 2, cls16);
-                parse_hex_u16(line + 25, 2, sub16);
-            }
-            const uint8_t cls = static_cast<uint8_t>(cls16);
-            const uint8_t sub = static_cast<uint8_t>(sub16);
-            const bool off = usr::pci_field_is(line, llen, " enabled=", "0");
-            const DriverRule* rule = off ? nullptr : match_driver(vend, dev, cls, sub);
-#ifdef KRNL_X86_HWMON
-            if (!k10_bdf[0] && amd_temp_node(vend, dev)) {
-                for (size_t k = 0; k < 7; ++k) k10_bdf[k] = line[k];
-            }
-#endif
-
-            // Boot services claim just the controller they initialized.
-            bool bound = rule && usr::pci_driver_is(line, llen, rule->driver);
-            int32_t drv_pid = -1;
-            if (rule && (bound || rule->bind_now)) {
-                drv_pid = find_driver_pid(ring, rule->driver);
-                bool spawned = false;
-                if (drv_pid <= 0 && rule == &kSmbusRule) {
-                    spawned = true;
-                    char bdf_str[8];
-                    for (size_t k = 0; k < 7; ++k) bdf_str[k] = line[k];
-                    bdf_str[7] = '\0';
-                    drv_pid = spawn_driver_proc(ring, bdf_str, rule->driver, true, 0);
-                }
-                if (!bound && usr::pci_driver_is(line, llen, "none")) {
-                    bound = usr::pci_bind(ring, line, rule->driver, drv_pid > 0 ? drv_pid : 0) > 0;
-                    if (bound && !spawned && rule == &kSmbusRule) scan_smbus(ring);
-                    if (!bound && spawned) {
-                        kill_and_reap(ring, drv_pid);
-                        drv_pid = -1;
-                    }
-                }
-                if (spawned && drv_pid > 0) (void)resume_driver(ring, drv_pid);
-            }
-
-            report.append(line, 7);
-            report << ' ' << abi::pci_device_name(vend, dev, cls, sub);
-            if (off) {
-                report << " enabled=0\n";
-                continue;
-            }
-            report << " drv=" << (rule ? rule->driver : "none");
-            if (drv_pid > 0) report << " pid=" << static_cast<uint32_t>(drv_pid);
-            report << " role=" << (rule ? rule->role : "other")
-                   << " state=" << (bound ? "bound" : rule ? "avail" : "unmatched") << '\n';
-        }
-    }
-
-    spawn_hwmon(ring, k10_bdf, report);
-    report.append(acpi.data(), acpi.size());
-    append_isa_report(ring, report);
-    append_dt_report(ring, report);
-    if (report.empty()) report << "none\n";
-}
-
-int32_t g_io_shm_id = -1;
-uintptr_t g_io_shm_va = 0;
-
-// Try loading a standalone driver ELF dynamically from /ext2/drv/<mod> into a kMap'd buffer.
-// Caller must kUnmap(*out_va, *out_map_len) when done.
 size_t load_drv_elf_from_ext2(abi::IoRing& ring, const char* mod, uint64_t* out_va, size_t* out_map_len) {
     *out_va = 0;
     *out_map_len = 0;
     char path[64];
-    size_t p = 0;
-    p = usr::append_str(path, p, "/ext2/drv/");
+    size_t p = usr::append_str(path, 0, "/ext2/drv/");
     p = usr::append_str(path, p, mod);
     path[p] = '\0';
 
@@ -360,61 +477,26 @@ size_t load_drv_elf_from_ext2(abi::IoRing& ring, const char* mod, uint64_t* out_
     if (usr::ring_call(ring, msq) != 0 || mapped_va == 0) return 0;
 
     int32_t fd = abi::kErrAgain;
-    while (fd == abi::kErrAgain) {
-        fd = usr::p9_open(ring, path, abi::kOpenRead);
-    }
+    while (fd == abi::kErrAgain) fd = usr::p9_open(ring, path, abi::kOpenRead);
     if (fd < 0) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 116));
         return 0;
     }
 
-    if (g_io_shm_id <= 0) {
-        g_io_shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 111));
-        if (g_io_shm_id > 0) {
-            g_io_shm_va = usr::shm_map(ring, static_cast<uint32_t>(g_io_shm_id), 4096);
-            if (g_io_shm_va == 0) {
-                usr::shm_unmap(ring, static_cast<uint32_t>(g_io_shm_id));
-                g_io_shm_id = -1;
-            }
-        }
-    }
-    if (g_io_shm_id <= 0) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 113));
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 116));
-        return 0;
-    }
-
     auto* elf_buf = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mapped_va));
-    size_t total = 0;
-    const auto* sbuf = reinterpret_cast<const uint8_t*>(g_io_shm_va);
-    while (total < file_size) {
-        const size_t want = (file_size - total > 2048) ? 2048 : (file_size - total);
-        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
-                                    0, static_cast<uint32_t>(want), 0, 114);
-        rd.flags = abi::kSqeFlagShm;
-        rd.aux[0] = static_cast<uint32_t>(g_io_shm_id);
-        rd.offset = 0;
-        rd.aux[1] = total;
-        int32_t n = abi::kErrAgain;
-        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
-        if (n <= 0) break;
-        const size_t got = (static_cast<size_t>(n) <= want) ? static_cast<size_t>(n) : want;
-        for (size_t i = 0; i < got; ++i) elf_buf[total + i] = sbuf[i];
-        total += got;
-    }
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 115));
-    if (total != file_size || elf_buf[0] != 0x7Fu || elf_buf[1] != 'E' ||
-        elf_buf[2] != 'L' || elf_buf[3] != 'F') {
+    const bool ok = read_at(ring, fd, 0, elf_buf, file_size) && usr::starts_with(elf_buf, "\x7F" "ELF");
+    usr::close(ring, fd);
+    if (!ok) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, mapped_va, static_cast<uint32_t>(map_len), 0, 116));
         return 0;
     }
     *out_va = mapped_va;
     *out_map_len = map_len;
-    return total;
+    return file_size;
 }
 
 int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mod, bool as_srv, uint32_t smode,
-                          uint32_t caps) {
+                          uint32_t caps = abi::kCapServer) {
     char args[16]{};
     if (bdf_str) {
         args[0] = 'p'; args[1] = 'c'; args[2] = 'i'; args[3] = '=';
@@ -455,88 +537,261 @@ int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mo
     return rc;
 }
 
-// CPU temperature and power counter providers, spawned once with read-only register access (kCapHwmon).
-void spawn_hwmon(abi::IoRing& ring, const char* k10_bdf, Report& report) {
-    struct Provider {
-        const char* mod;
-        const char* bdf;
-        const char* kind;
-        bool        want;
-    };
-    static int32_t pids[3] = {-1, -1, -1};
-    bool intel = false;
-#ifdef KRNL_X86_HWMON
-    uint32_t a = 0, b = 0, c = 0, d = 0;
-    __cpuid(0, a, b, c, d);
-    intel = b == 0x756E6547u && d == 0x49656E69u && c == 0x6C65746Eu; // GenuineIntel
-#endif
-    const Provider provs[] = {
-        {"intel-temp-drv", "00:00.0", "cpu cpu-temperature", intel},
-        {"amd-temp-drv", k10_bdf, nullptr, k10_bdf && k10_bdf[0]},
-        {"intel-power-drv", "00:00.0", "cpu cpu-power-counters", intel},
-    };
-    static_assert(sizeof(pids) / sizeof(pids[0]) == sizeof(provs) / sizeof(provs[0]));
-    for (size_t i = 0; i < sizeof(provs) / sizeof(provs[0]); ++i) {
-        if (!provs[i].want) continue;
-        if (pids[i] <= 0) {
-            pids[i] = spawn_driver_proc(ring, provs[i].bdf, provs[i].mod, true, 0, abi::kCapServer | abi::kCapHwmon);
-            if (pids[i] > 0) (void)resume_driver(ring, pids[i]);
+void append_cpu_report(abi::IoRing& ring, Registry& reg, Report& report) {
+    usr::Vec<char> text;
+    if (!usr::read_all(ring, "/dev/bus/cpu", text) || nothing(text)) return;
+
+    const char* p = text.data();
+    const char* vend = nullptr;
+    size_t vlen = 0;
+    for (size_t i = 0; i + 7 < text.size(); ++i) {
+        if (usr::starts_with(p + i, text.size() - i, "vendor=")) {
+            vend = p + i + 7;
+            while (i + 7 + vlen < text.size() && vend[vlen] != ' ' && vend[vlen] != '\n' && vend[vlen] != '\0') ++vlen;
+            break;
         }
-        if (provs[i].kind) report << provs[i].kind;
-        else report << provs[i].bdf << " cpu-temperature";
-        report << " drv=" << provs[i].mod;
-        if (pids[i] > 0) report << " pid=" << static_cast<uint32_t>(pids[i]);
-        report << (pids[i] > 0 ? " role=hwmon state=bound\n" : " role=hwmon state=avail\n");
+    }
+    if (!vend || vlen == 0) return;
+
+    for (size_t i = 0; i < reg.mods.size(); ++i) {
+        ModInfo& m = reg.mods[i];
+        bool matched = false;
+        for (uint32_t j = 0; j < m.rule_count; ++j) {
+            const MatchRule& r = reg.rules[m.rule_begin + j];
+            if (r.kind == BusKind::kCpu && span_eq(vend, vlen, r.str)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) continue;
+        if (m.auto_bind && m.spawned_pid <= 0) {
+            m.spawned_pid = find_driver_pid(ring, m.name);
+            if (m.spawned_pid <= 0) {
+                m.spawned_pid = spawn_driver_proc(ring, "00:00.0", m.name, true, 0, m.caps);
+                if (m.spawned_pid > 0) (void)resume_driver(ring, m.spawned_pid);
+            }
+        }
+        report << "cpu ";
+        report.append(vend, vlen);
+        report << " drv=" << m.name;
+        if (m.spawned_pid > 0) report << " pid=" << static_cast<uint32_t>(m.spawned_pid);
+        report << " role=" << (m.role[0] ? m.role : "cpu")
+               << (m.spawned_pid > 0 ? " state=bound\n" : " state=avail\n");
     }
 }
 
-// Drivers of ACPI devices, by _HID or _CID. An empty id stands for any machine with ACPI.
-struct AcpiRule {
-    const char* id;
-    const char* drv;
-    const char* role;
-    uint32_t caps;
-};
-constexpr uint32_t kAcpiCaps = abi::kCapServer | abi::kCapSuper;
-constexpr AcpiRule kAcpiTable[] = {
-    {"", "cpu-power-drv", "cpu-power", kAcpiCaps},
-    {"", "acpi-button-drv", "button", kAcpiCaps}, // the fixed power button has no device
-    {"ACPI0001", "i2c-srv", "smbus", abi::kCapServer}, // SMBus of the embedded controller
-    {"ACPI0005", "i2c-srv", "smbus", abi::kCapServer},
-    {"ACPI0003", "acpi-battery-drv", "battery", abi::kCapServer}, // AC adapter
-    {"PNP0C0A", "acpi-battery-drv", "battery", abi::kCapServer},
-    {"ACPI0002", "acpi-battery-drv", "battery", abi::kCapServer}, // Smart Battery
-};
+void append_isa_report(abi::IoRing& ring, Registry& reg, Report& report) {
+    usr::Vec<char> text;
+    if (!usr::read_all(ring, "/dev/bus/isa", text) || nothing(text)) return;
 
-int32_t spawn_acpi(abi::IoRing& ring, const char* drv, uint32_t caps) {
-    const int32_t pid = spawn_driver_proc(ring, nullptr, drv, true, 0, caps);
-    if (pid > 0) (void)resume_driver(ring, pid);
-    return pid;
+    const char* p = text.data();
+    while (*p != '\0') {
+        const char* line = p;
+        while (*p != '\0' && *p != '\n') ++p;
+        const size_t llen = static_cast<size_t>(p - line);
+        if (*p == '\n') ++p;
+        if (llen < 10) continue;
+
+        size_t tlen = 0;
+        while (tlen < llen && line[tlen] != ' ') ++tlen;
+        const char* id_ptr = nullptr;
+        size_t id_len = 0;
+        const char* name_ptr = nullptr;
+        size_t name_len = 0;
+        for (size_t i = tlen; i + 3 < llen; ++i) {
+            if (!id_ptr && usr::starts_with(line + i, llen - i, "id=")) {
+                id_ptr = line + i + 3;
+                while (i + 3 + id_len < llen && id_ptr[id_len] != ' ') ++id_len;
+            } else if (!name_ptr && usr::starts_with(line + i, llen - i, "name=")) {
+                name_ptr = line + i + 5;
+                while (i + 5 + name_len < llen && name_ptr[name_len] != ' ') ++name_len;
+            }
+        }
+        ModInfo* m = (id_ptr && id_len > 0) ? reg.match_str(BusKind::kIsa, id_ptr, id_len) : nullptr;
+        const int32_t pid = m ? find_driver_pid(ring, m->name) : -1;
+
+        report.append(line, tlen);
+        report << ' ';
+        if (name_len > 0) report.append(name_ptr, name_len);
+        else report << "isa-dev";
+        if (id_len > 0) {
+            report << " id=";
+            report.append(id_ptr, id_len);
+        }
+        report << " drv=" << (m ? m->name : "none");
+        if (pid > 0) report << " pid=" << static_cast<uint32_t>(pid);
+        report << " role=" << (m && m->role[0] ? m->role : "isa")
+               << " state=" << (pid > 0 ? "bound" : m ? "avail" : "unmatched") << '\n';
+    }
 }
 
-// acpi-srv asks for them with "acpi" once it answers.
-void spawn_acpi_drivers(abi::IoRing& ring, Report& acpi) {
+void append_platform_report(abi::IoRing& ring, Registry& reg, Report& report) {
+    usr::Vec<char> text;
+    if (!usr::read_all(ring, "/dev/bus/platform", text) || nothing(text)) return;
+
+    const char* p = text.data();
+    while (*p != '\0') {
+        const char* line = p;
+        while (*p != '\0' && *p != '\n') ++p;
+        const size_t llen = static_cast<size_t>(p - line);
+        if (*p == '\n') ++p;
+        if (llen < 8) continue;
+
+        size_t node_len = 0;
+        while (node_len < llen && line[node_len] != ' ') ++node_len;
+        const char* compat_ptr = nullptr;
+        size_t compat_len = 0;
+        for (size_t i = node_len; i + 7 < llen; ++i) {
+            if (usr::starts_with(line + i, llen - i, "compat=")) {
+                compat_ptr = line + i + 7;
+                while (i + 7 + compat_len < llen && compat_ptr[compat_len] != ' ') ++compat_len;
+                break;
+            }
+        }
+        if (!compat_ptr || compat_len == 0 || (compat_len == 1 && compat_ptr[0] == '-')) continue;
+
+        ModInfo* m = reg.match_str(BusKind::kDt, compat_ptr, compat_len);
+        const int32_t pid = m ? find_driver_pid(ring, m->name) : -1;
+
+        report.append(line, node_len);
+        report << ' ';
+        report.append(compat_ptr, compat_len);
+        report << " drv=" << (m ? m->name : "none");
+        if (pid > 0) report << " pid=" << static_cast<uint32_t>(pid);
+        report << " role=" << (m && m->role[0] ? m->role : "platform")
+               << " state=" << (pid > 0 ? "bound" : m ? "avail" : "unmatched") << '\n';
+    }
+}
+
+void spawn_acpi_drivers(abi::IoRing& ring, Registry& reg, Report& acpi) {
+    if (!acpi.empty()) return;
     usr::Vec<char> devices;
-    if (!acpi.empty() || !usr::read_all(ring, "/acpi/devices", devices)) return;
-    for (const AcpiRule& r : kAcpiTable) {
-        if ((r.id[0] && !contains(devices, r.id)) || contains(acpi, r.drv)) continue;
-        int32_t pid = find_driver_pid(ring, r.drv);
-        if (pid > 0) scan_smbus(ring); // only i2c-srv also has PCI devices
-        else pid = spawn_acpi(ring, r.drv, r.caps);
-        acpi << "acpi " << (r.id[0] ? r.id : "platform") << " drv=" << r.drv;
+    if (!usr::read_all(ring, "/dev/bus/acpi", devices) || nothing(devices)) {
+        if (!usr::read_all(ring, "/acpi/devices", devices) || nothing(devices)) return;
+    }
+    reg.ensure_loaded(ring);
+
+    for (size_t i = 0; i < reg.mods.size(); ++i) {
+        ModInfo& m = reg.mods[i];
+        const char* matched_id = nullptr;
+        for (uint32_t j = 0; j < m.rule_count; ++j) {
+            const MatchRule& r = reg.rules[m.rule_begin + j];
+            if (r.kind != BusKind::kAcpi) continue;
+            if (r.str[0] == '*' && r.str[1] == '\0') {
+                matched_id = "platform";
+                break;
+            }
+            if (contains_tok(devices.data(), devices.size(), r.str)) {
+                matched_id = r.str;
+                break;
+            }
+        }
+        if (!matched_id) continue;
+
+        int32_t pid = find_driver_pid(ring, m.name);
+        if (pid > 0) {
+            if (usr::str_eq(m.role, "i2c")) scan_smbus(ring);
+        } else if (m.auto_bind) {
+            pid = spawn_driver_proc(ring, nullptr, m.name, true, 0, m.caps);
+            if (pid > 0) (void)resume_driver(ring, pid);
+        }
+        if (pid > 0) m.spawned_pid = pid;
+
+        acpi << "acpi " << matched_id << " drv=" << m.name;
         if (pid > 0) acpi << " pid=" << static_cast<uint32_t>(pid);
-        acpi << " role=" << r.role << (pid > 0 ? " state=bound\n" : " state=avail\n");
+        acpi << " role=" << (m.role[0] ? m.role : "acpi")
+             << (pid > 0 ? " state=bound\n" : " state=avail\n");
     }
 }
 
-int32_t autospawn_by_role(abi::IoRing& ring, const char* want_role) {
-    usr::Vec<char> pci;
-    if (!usr::read_all(ring, "/dev/pci", pci)) return -1;
+void scan_and_bind(abi::IoRing& ring, Registry& reg, Report& report, const Report& acpi) {
+    reg.ensure_loaded(ring);
+    report.clear();
 
-    auto role_eq = [](const char* a, const char* b) -> bool {
-        while (*a && *b) { if (*a++ != *b++) return false; }
-        return *a == '\0' && (*b == '\0' || *b == '\n' || *b == ' ');
-    };
+    usr::Vec<char> pci;
+    if (usr::read_all(ring, "/dev/bus/pci", pci) && !nothing(pci)) {
+        const char* p = pci.data();
+        while (*p != '\0') {
+            const char* line = p;
+            while (*p != '\0' && *p != '\n') ++p;
+            const size_t llen = static_cast<size_t>(p - line);
+            if (*p == '\n') ++p;
+
+            if (llen < 27) continue;
+            uint16_t vend = 0, dev = 0, cls16 = 0, sub16 = 0;
+            if (!parse_hex_u16(line + 8, 4, vend) || line[12] != ':' ||
+                !parse_hex_u16(line + 13, 4, dev)) {
+                continue;
+            }
+            if (usr::starts_with(line + 18, llen - 18, "cls=")) {
+                parse_hex_u16(line + 22, 2, cls16);
+                parse_hex_u16(line + 25, 2, sub16);
+            }
+            const uint8_t cls = static_cast<uint8_t>(cls16);
+            const uint8_t sub = static_cast<uint8_t>(sub16);
+            const bool off = usr::pci_field_is(line, llen, " enabled=", "0");
+            ModInfo* m = off ? nullptr : reg.match_pci(vend, dev, cls, sub, false);
+
+            // Check if a running service already owns this PCI function, or bind/spawn if auto_bind.
+            const char* drv_name = m ? m->name : "none";
+            bool bound = m && usr::pci_driver_is(line, llen, m->name);
+            int32_t drv_pid = -1;
+            if (m && (bound || m->auto_bind)) {
+                drv_pid = find_driver_pid(ring, m->name);
+                bool spawned = false;
+                if (drv_pid <= 0 && m->auto_bind && (m->is_drv || usr::str_eq(m->role, "i2c"))) {
+                    spawned = true;
+                    char bdf_str[8];
+                    copy_str(bdf_str, sizeof(bdf_str), line, 7);
+                    drv_pid = spawn_driver_proc(ring, bdf_str, m->name, true, 0, m->caps);
+                }
+                if (!bound && usr::pci_driver_is(line, llen, "none")) {
+                    if (usr::str_eq(m->role, "hwmon")) {
+                        bound = (drv_pid > 0);
+                    } else {
+                        bound = usr::pci_bind(ring, line, m->name, drv_pid > 0 ? static_cast<uint32_t>(drv_pid) : 0u) > 0;
+                        if (bound && !spawned && usr::str_eq(m->role, "i2c")) scan_smbus(ring);
+                        if (!bound && spawned) {
+                            kill_and_reap(ring, drv_pid);
+                            drv_pid = -1;
+                        }
+                    }
+                }
+                if (spawned && drv_pid > 0) (void)resume_driver(ring, drv_pid);
+            }
+
+            report.append(line, 7);
+            report << ' ' << abi::pci_device_name(vend, dev, cls, sub);
+            if (off) {
+                report << " enabled=0\n";
+                continue;
+            }
+            report << " drv=" << drv_name;
+            if (drv_pid > 0) report << " pid=" << static_cast<uint32_t>(drv_pid);
+            report << " role=" << (m && m->role[0] ? m->role : "other")
+                   << " state=" << (bound ? "bound" : m ? "avail" : "unmatched") << '\n';
+        }
+    }
+
+    append_cpu_report(ring, reg, report);
+    report.append(acpi.data(), acpi.size());
+    append_isa_report(ring, reg, report);
+    append_platform_report(ring, reg, report);
+    if (report.empty()) report << "none\n";
+}
+
+int32_t autospawn_by_role(abi::IoRing& ring, Registry& reg, const char* want_role) {
+    reg.ensure_loaded(ring);
+    char role[16]{};
+    size_t rlen = 0;
+    while (want_role[rlen] && want_role[rlen] != ' ' && want_role[rlen] != '\n' && rlen + 1 < sizeof(role)) {
+        role[rlen] = want_role[rlen];
+        ++rlen;
+    }
+    role[rlen] = '\0';
+
+    usr::Vec<char> pci;
+    if (!usr::read_all(ring, "/dev/bus/pci", pci) || nothing(pci)) return -1;
 
     const char* p = pci.data();
     while (*p != '\0') {
@@ -545,18 +800,18 @@ int32_t autospawn_by_role(abi::IoRing& ring, const char* want_role) {
         const size_t llen = static_cast<size_t>(p - line);
         if (*p == '\n') ++p;
         if (llen < 27) continue;
+
         uint16_t vend = 0, dev = 0, cls16 = 0, sub16 = 0;
         if (!parse_hex_u16(line + 8, 4, vend) || line[12] != ':' || !parse_hex_u16(line + 13, 4, dev)) continue;
-        if (line[18] == 'c' && line[19] == 'l' && line[20] == 's' && line[21] == '=') {
+        if (usr::starts_with(line + 18, llen - 18, "cls=")) {
             parse_hex_u16(line + 22, 2, cls16);
             parse_hex_u16(line + 25, 2, sub16);
         }
-        const DriverRule* rule = match_driver(vend, dev, static_cast<uint8_t>(cls16), static_cast<uint8_t>(sub16));
-        if (!rule || !rule->drv_elf || !role_eq(rule->role, want_role)) continue;
+        ModInfo* m = reg.match_pci(vend, dev, static_cast<uint8_t>(cls16), static_cast<uint8_t>(sub16), true, role);
+        if (!m || !usr::pci_driver_is(line, llen, "none")) continue;
 
-        if (!usr::pci_driver_is(line, llen, "none")) continue;
-        const int32_t pid = spawn_driver_proc(ring, line, rule->drv_elf, true, 0);
-        if (pid > 0) return bind_or_reap(ring, line, rule->drv_elf, pid);
+        const int32_t pid = spawn_driver_proc(ring, line, m->name, true, 0, m->caps);
+        if (pid > 0) return bind_or_reap(ring, line, m->name, pid);
     }
     return -1;
 }
@@ -566,9 +821,11 @@ int32_t autospawn_by_role(abi::IoRing& ring, const char* want_role) {
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
     usr::ring_init(ring);
+    usr::init_heap(&ring);
 
+    Registry reg{};
     Report report, acpi;
-    bool scanned = false; // devices are bound when somebody first asks
+    bool scanned = false;
 
     static constexpr char kPath[] = "/dev/drivers";
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
@@ -596,7 +853,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         reply_len = 0;
         if (r <= 0) continue;
 
-        if (!scanned && msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) scan_and_bind(ring, report, acpi), scanned = true;
+        if (!scanned && msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+            scan_and_bind(ring, reg, report, acpi);
+            scanned = true;
+        }
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             if (msg.shm_id != 0) {
                 char* base = shm_cache.map(ring, msg.shm_id);
@@ -636,9 +896,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             bool spawn_request = true;
             if (usr::str_eq(cmd, clen, "acpi")) {
                 spawn_request = false;
-                spawn_acpi_drivers(ring, acpi);
+                spawn_acpi_drivers(ring, reg, acpi);
             } else if (usr::starts_with(cmd, clen, "spawn usb ")) {
-                // Driver that finds its device in the USB service: "spawn usb <mod>"
                 char mod[24]{};
                 for (size_t k = 0; k + 1 < sizeof(mod) && cmd[10 + k] > ' '; ++k) mod[k] = cmd[10 + k];
                 reply_rc = spawn_driver_proc(ring, nullptr, mod, true, 0);
@@ -647,11 +906,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_rc = abi::kErrPerm;
                 }
             } else if (usr::starts_with(cmd, clen, "spawn ") && clen >= 15 &&
-                cmd[8] == ':' && cmd[11] == '.' && cmd[13] == ' ') {
-                // Dynamic driver spawn: "spawn BB:SS.F <mod> [mode]"
+                       cmd[8] == ':' && cmd[11] == '.' && cmd[13] == ' ') {
                 char bdf_str[8];
-                for (size_t k = 0; k < 7; ++k) bdf_str[k] = cmd[6 + k];
-                bdf_str[7] = '\0';
+                copy_str(bdf_str, sizeof(bdf_str), cmd + 6, 7);
                 const char* mp = cmd + 14;
                 char mod[24]{};
                 size_t ml = 0;
@@ -674,18 +931,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_rc = spawn_driver_proc(ring, bdf_str, mod, as_srv, smode);
                 if (reply_rc > 0) reply_rc = bind_or_reap(ring, bdf_str, mod, reply_rc);
             } else if (usr::starts_with(cmd, clen, "autospawn ")) {
-                reply_rc = autospawn_by_role(ring, cmd + 10);
+                reply_rc = autospawn_by_role(ring, reg, cmd + 10);
             } else {
                 spawn_request = false;
                 scanned = true;
-                scan_and_bind(ring, report, acpi);
+                reg.scanned_ext2 = false; // pick up any newly mounted /ext2/drv modules
+                scan_and_bind(ring, reg, report, acpi);
             }
-            // Never return a previous driver's PID after a failed spawn or bind.
             if (spawn_request) {
                 report.clear();
                 report << "spawn_pid=" << static_cast<uint32_t>(reply_rc > 0 ? reply_rc : 0) << '\n';
             }
-            // The PID is in the report; a write returns the bytes taken.
             if (reply_rc > 0) reply_rc = static_cast<int32_t>(msg.len);
             has_reply = true;
             reply_req_id = msg.req_id;
