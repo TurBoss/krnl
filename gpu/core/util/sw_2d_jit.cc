@@ -539,9 +539,7 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     } else if (simdBilin4) {
         Block* bBLoop = f->newBlock();
         Block* bBBody = f->newBlock();
-        ::Inst* vl = f->newInst(::Op::VLen, IT_W, bEntry, IRFunc::zeroLoc, B.c(4));
-        vl->imm = 4;
-        B.add(vl);
+        ::Inst* vl = jit_vlen4(B, T.vec.partial);
         auto vsplat = [&](::Inst* sc) { return B.add(f->newInst(::Op::VSplat, IT_V32, bEntry, IRFunc::zeroLoc, sc)); };
         ::Inst* vFF = vsplat(B.c(0xff));
         ::Inst* v256 = vsplat(B.c(256));
@@ -560,9 +558,9 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
         B.condBr(B.op2(::Op::LeU, B.op2(::Op::Add, vi, B.c(4)), nWord), bBBody, bLoop);
 
         B.bb = bBBody;
-        ::Inst* uBase = B.op2(::Op::Add, sU0, B.op2(::Op::Mul, vi, sDu));
+        ::Inst* uk = B.op2(::Op::Add, sU0, B.op2(::Op::Mul, vi, sDu));
         for (int k = 0; k < 4; ++k) {
-            ::Inst* uk = k ? B.op2(::Op::Add, uBase, B.op2(::Op::Mul, B.c(k), sDu)) : uBase;
+            if (k) uk = B.op2(::Op::Add, uk, sDu);
             ::Inst* qk = B.op2(::Op::ShrA, B.op2(::Op::Add, uk, B.c(0x80)), B.c(8));
             ::Inst* ik = B.op2(::Op::ShrA, qk, B.c(8));
             ::Inst* off = B.op2(::Op::Shl, ik, B.c(2));
@@ -720,8 +718,8 @@ struct CacheEntry {
     JitImage img;
     Obj obj;
     SpanFn fn = nullptr;
-    bool used = false;
     bool failed = false;
+    std::atomic<bool> ready{false};
 };
 
 static std::atomic_flag gCacheLock = ATOMIC_FLAG_INIT;
@@ -745,6 +743,12 @@ SpanFn lookup_or_compile(CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt
     const Fmt2d normMsk = (flags & kFlagHasMask) ? mask_fmt : Fmt2d::kNative;
     const uint64_t key = make_key(op, dst_fmt, normSrc, normMsk, flags);
 
+    // Lock-free fast path on cache hit.
+    for (uint32_t i = 0; i < kCacheCap; ++i) {
+        if (gCache[i].ready.load(std::memory_order_acquire) && gCache[i].key == key)
+            return gCache[i].failed ? nullptr : gCache[i].fn;
+    }
+
     while (gCacheLock.test_and_set(std::memory_order_acquire))
         ;
     struct Unlock {
@@ -753,18 +757,21 @@ SpanFn lookup_or_compile(CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt
 
     CacheEntry* freeSlot = nullptr;
     for (uint32_t i = 0; i < kCacheCap; ++i) {
-        if (gCache[i].used && gCache[i].key == key) return gCache[i].failed ? nullptr : gCache[i].fn;
-        if (!gCache[i].used && !freeSlot) freeSlot = &gCache[i];
+        if (gCache[i].ready.load(std::memory_order_relaxed)) {
+            if (gCache[i].key == key) return gCache[i].failed ? nullptr : gCache[i].fn;
+        } else if (!freeSlot) {
+            freeSlot = &gCache[i];
+        }
     }
     if (!freeSlot) return nullptr;
 
+    freeSlot->key = key;
     const char* targetName = hostTarget();
     Target* T = targetName ? targetByName(targetName) : nullptr;
     if (T) enableHostExts(*T, false);
     if (!T) {
-        freeSlot->used = true;
-        freeSlot->key = key;
         freeSlot->failed = true;
+        freeSlot->ready.store(true, std::memory_order_release);
         return nullptr;
     }
 
@@ -773,9 +780,8 @@ SpanFn lookup_or_compile(CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt
     M.cc = T->cc;
 
     if (!emit_span_ir(M, *T, op, dst_fmt, normSrc, normMsk, flags)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
         freeSlot->failed = true;
+        freeSlot->ready.store(true, std::memory_order_release);
         return nullptr;
     }
 
@@ -783,16 +789,14 @@ SpanFn lookup_or_compile(CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt
     opt.optLevel = 2;
     StrBuf err;
     if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
         freeSlot->failed = true;
+        freeSlot->ready.store(true, std::memory_order_release);
         return nullptr;
     }
 
     freeSlot->fn = reinterpret_cast<SpanFn>(freeSlot->img.lookup(freeSlot->obj, "sw2d_span"));
-    freeSlot->key = key;
-    freeSlot->used = true;
     freeSlot->failed = (freeSlot->fn == nullptr);
+    freeSlot->ready.store(true, std::memory_order_release);
     return freeSlot->fn;
 }
 
@@ -801,8 +805,8 @@ struct RawCacheEntry {
     JitImage img;
     Obj obj;
     void* fn = nullptr;
-    bool used = false;
     bool failed = false;
+    std::atomic<bool> ready{false};
 };
 static RawCacheEntry gFillCache[5];
 static RawCacheEntry gCopyCache;
@@ -885,20 +889,22 @@ static void emit_row(Builder& B, const Target& T, uint8_t bytes, ::Inst* dstArg,
 
 FillRowFn lookup_fill(uint8_t bytes) {
     if (bytes != 1 && bytes != 2 && bytes != 4) return nullptr;
+    RawCacheEntry& e = gFillCache[bytes];
+    if (e.ready.load(std::memory_order_acquire)) return e.failed ? nullptr : reinterpret_cast<FillRowFn>(e.fn);
     while (gCacheLock.test_and_set(std::memory_order_acquire))
         ;
     struct Unlock {
         ~Unlock() { gCacheLock.clear(std::memory_order_release); }
     } guard;
 
-    RawCacheEntry& e = gFillCache[bytes];
-    if (e.used) return e.failed ? nullptr : reinterpret_cast<FillRowFn>(e.fn);
-    e.used = true;
+    if (e.ready.load(std::memory_order_relaxed)) return e.failed ? nullptr : reinterpret_cast<FillRowFn>(e.fn);
 
     const char* targetName = hostTarget();
     Target* T = targetName ? targetByName(targetName) : nullptr;
+    if (T) enableHostExts(*T, false);
     if (!T || T->bigEndian) {
         e.failed = true;
+        e.ready.store(true, std::memory_order_release);
         return nullptr;
     }
 
@@ -931,28 +937,33 @@ FillRowFn lookup_fill(uint8_t bytes) {
     StrBuf err;
     if (!jitCompileIR(M, *T, opt, e.img, e.obj, &err)) {
         e.failed = true;
+        e.ready.store(true, std::memory_order_release);
         return nullptr;
     }
     e.fn = e.img.lookup(e.obj, "sw2d_fill_row");
     e.failed = (e.fn == nullptr);
+    e.ready.store(true, std::memory_order_release);
     return reinterpret_cast<FillRowFn>(e.fn);
 }
 
 CopyRowFn lookup_copy() {
+    if (gCopyCache.ready.load(std::memory_order_acquire))
+        return gCopyCache.failed ? nullptr : reinterpret_cast<CopyRowFn>(gCopyCache.fn);
     while (gCacheLock.test_and_set(std::memory_order_acquire))
         ;
     struct Unlock {
         ~Unlock() { gCacheLock.clear(std::memory_order_release); }
     } guard;
 
-    if (gCopyCache.used) return gCopyCache.failed ? nullptr : reinterpret_cast<CopyRowFn>(gCopyCache.fn);
-    gCopyCache.used = true;
+    if (gCopyCache.ready.load(std::memory_order_relaxed))
+        return gCopyCache.failed ? nullptr : reinterpret_cast<CopyRowFn>(gCopyCache.fn);
 
     const char* targetName = hostTarget();
     Target* T = targetName ? targetByName(targetName) : nullptr;
     if (T) enableHostExts(*T, false);
     if (!T) {
         gCopyCache.failed = true;
+        gCopyCache.ready.store(true, std::memory_order_release);
         return nullptr;
     }
 
@@ -984,10 +995,12 @@ CopyRowFn lookup_copy() {
     StrBuf err;
     if (!jitCompileIR(M, *T, opt, gCopyCache.img, gCopyCache.obj, &err)) {
         gCopyCache.failed = true;
+        gCopyCache.ready.store(true, std::memory_order_release);
         return nullptr;
     }
     gCopyCache.fn = gCopyCache.img.lookup(gCopyCache.obj, "sw2d_copy_row");
     gCopyCache.failed = (gCopyCache.fn == nullptr);
+    gCopyCache.ready.store(true, std::memory_order_release);
     return reinterpret_cast<CopyRowFn>(gCopyCache.fn);
 }
 

@@ -13,8 +13,10 @@ namespace fb::tnl::mvp_jit {
 // Process four consecutive xyz vertices per call. Only stride is specialized;
 // projection and modelview matrices can change without recompilation.
 using Kernel = void (*)(const float*, const void*, float*);
-// Fused 4-vertex MVP + viewport projection: vp8 = {sx, sy, sz, 0, cx, cy, cz, 0}.
-using ProjKernel = void (*)(const float* mvp, const void* verts, const float* vp8, float* clip_out, float* win_out);
+// Fused 4-vertex MVP + frustum inside-test + NDC clamp + viewport projection.
+// vp16 = {lo[4], hi[4], scale[4], bias[4]}.
+// Returns 4-bit mask: bit i is 1 iff vertex i is inside the frustum (win_out[i] valid).
+using ProjKernel = uint32_t (*)(const float* mvp, const void* verts, const float* vp16, float* clip_out, float* win_out);
 struct Program {
     JitImage image;
     Obj object;
@@ -36,8 +38,8 @@ inline ProjKernel compile_proj(Program& p) {
     IRFunc* f = m.A.make<IRFunc>();
     f->name = strtab.intern("tnl_mvp_proj4");
     f->index = m.funcs.n;
-    f->retTy = IT_VOID;
-    f->retVal = false;
+    f->retTy = IT_W;
+    f->retVal = true;
     f->exported = true;
     for (unsigned i = 0; i < 5; ++i) f->paramTy.push(IT_W);
     f->nparams = 5;
@@ -47,15 +49,16 @@ inline ProjKernel compile_proj(Program& p) {
     auto op = [&](::Op code, u8 ty, ::Inst* a, ::Inst* b = nullptr, ::Inst* c = nullptr) {
         return add(f->newInst(code, ty, bb, IRFunc::zeroLoc, a, b, c));
     };
+    auto cW = [&](i64 v) { return add(f->newConst(v, IT_W, bb)); };
     auto at = [&](::Inst* addr, unsigned off) {
-        return off ? op(::Op::Add, IT_W, addr, add(f->newConst(off, IT_W, bb))) : addr;
+        return off ? op(::Op::Add, IT_W, addr, cW(off)) : addr;
     };
     ::Inst* args[5];
     for (unsigned i = 0; i < 5; ++i) {
         args[i] = add(f->newInst(::Op::Arg, IT_W, bb));
         args[i]->imm = i;
     }
-    auto* lanes = add(f->newConst(4, IT_W, bb));
+    auto* lanes = cW(4);
     ::Inst* cols[4];
     for (unsigned i = 0; i < 4; ++i) {
         cols[i] = op(::Op::VLoad, IT_VF32, at(args[0], 16 * i), lanes);
@@ -66,13 +69,21 @@ inline ProjKernel compile_proj(Program& p) {
         l->size = 4;
         return l;
     };
-    auto* vpScale = op(::Op::VLoad, IT_VF32, args[2], lanes);
-    vpScale->size = 4;
-    auto* vpBias = op(::Op::VLoad, IT_VF32, at(args[2], 16), lanes);
-    vpBias->size = 4;
-    uint32_t oneBits = 0x3f800000u;
-    auto* oneF = add(f->newConst(oneBits, IT_F32, bb));
+    auto ldV = [&](::Inst* ptr, unsigned off) {
+        auto* l = op(::Op::VLoad, IT_VF32, at(ptr, off), lanes);
+        l->size = 4;
+        return l;
+    };
+    auto* vpLo = ldV(args[2], 0);
+    auto* vpHi = ldV(args[2], 16);
+    auto* vpScale = ldV(args[2], 32);
+    auto* vpBias = ldV(args[2], 48);
+    auto* zeroF = add(f->newConst(0, IT_F32, bb));
+    auto* oneF = add(f->newConst(0x3f800000u, IT_F32, bb));
+    auto* epsF = add(f->newConst(0x1e3ce508u, IT_F32, bb)); // 1e-20f
+    auto* vZero = op(::Op::VSplat, IT_VF32, zeroF);
     const bool hasFma = (target->features & FT_FMA) != 0;
+    ::Inst* insideMask = cW(0);
     for (unsigned i = 0; i < 4; ++i) {
         ::Inst* acc = cols[3];
         for (unsigned j = 0; j < 3; ++j) {
@@ -83,16 +94,23 @@ inline ProjKernel compile_proj(Program& p) {
         auto* clipAddr = at(args[3], 16 * i);
         op(::Op::VStore, IT_VOID, clipAddr, acc, lanes)->size = 4;
         auto* wVal = ldF(clipAddr, 12);
-        auto* invW = op(::Op::FDiv, IT_F32, oneF, wVal);
+        auto* vW = op(::Op::VSplat, IT_VF32, wVal);
+        auto* okLo = op(::Op::FLe, IT_V32, vZero, op(::Op::FSub, IT_VF32, acc, op(::Op::FMul, IT_VF32, vpLo, vW)));
+        auto* okHi = op(::Op::FLe, IT_V32, vZero, op(::Op::FSub, IT_VF32, op(::Op::FMul, IT_VF32, vpHi, vW), acc));
+        auto* m3 = op(::Op::And, IT_W, op(::Op::VMask, IT_W, op(::Op::And, IT_V32, okLo, okHi)), cW(7));
+        auto* isIn = op(::Op::Eq, IT_W, m3, cW(7));
+        insideMask = op(::Op::Or, IT_W, insideMask, i ? op(::Op::Shl, IT_W, isIn, cW(i)) : isIn);
+        auto* safeW = op(::Op::FMax, IT_F32, wVal, epsF);
+        auto* invW = op(::Op::FDiv, IT_F32, oneF, safeW);
         auto* vInvW = op(::Op::VSplat, IT_VF32, invW);
-        auto* ndc = op(::Op::FMul, IT_VF32, acc, vInvW);
+        auto* ndc = op(::Op::FMin, IT_VF32, op(::Op::FMax, IT_VF32, op(::Op::FMul, IT_VF32, acc, vInvW), vpLo), vpHi);
         auto* win = hasFma ? op(::Op::FMA, IT_VF32, ndc, vpScale, vpBias)
                            : op(::Op::FAdd, IT_VF32, op(::Op::FMul, IT_VF32, ndc, vpScale), vpBias);
         auto* winAddr = at(args[4], 16 * i);
         op(::Op::VStore, IT_VOID, winAddr, win, lanes)->size = 4;
-        op(::Op::Store, IT_VOID, at(winAddr, 12), invW)->size = 4;
+        op(::Op::Store, IT_VOID, at(winAddr, 12), op(::Op::FMax, IT_F32, invW, epsF))->size = 4;
     }
-    add(f->newInst(::Op::Ret, IT_VOID, bb));
+    add(f->newInst(::Op::Ret, IT_VOID, bb, IRFunc::zeroLoc, insideMask));
     CompileOptions opt;
     opt.optLevel = 2;
     StrBuf err;

@@ -652,8 +652,8 @@ struct RopEntry {
     JitImage img;
     Obj obj;
     void* fn = nullptr;
-    bool used = false;
     bool failed = false;
+    std::atomic<bool> ready{false};
 };
 static std::atomic_flag gRopLock = ATOMIC_FLAG_INIT;
 static RopEntry gRtCache[kRopCacheCap];
@@ -1025,9 +1025,7 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
     ::Inst* pitch = B.loadRaw(IT_W, 4, B.ptrAdd(rtPtr, offsetof(Rt, pitch)));
     ::Inst* bc[4] = {};
     ::Inst* vbc[4] = {};
-    ::Inst* vl = f->newInst(::Op::VLen, IT_W, bEntry, IRFunc::zeroLoc, B.c64(4));
-    vl->imm = 4;
-    B.add(vl);
+    ::Inst* vl = jit_vlen4(B, T.vec.partial);
     auto vsplatF = [&](::Inst* sc) { return B.op1(::Op::VSplat, IT_VF32, sc); };
     auto vsplatI = [&](int64_t val) { return B.op1(::Op::VSplat, IT_V32, B.c64(val)); };
     ::Inst* vf0 = vsplatF(B.cf32(0.0f));
@@ -1219,44 +1217,69 @@ static uint64_t rt_key(PipeFmt fmt, const pipe::Blend& b, bool full) {
     return key;
 }
 
-RtGroupFn lookup_rt_group(PipeFmt fmt, const pipe::Blend& b, bool full) {
-    int rShift = 0, bShift = 0;
-    bool hasAlpha = true;
-    if (!supported_rt_fmt(fmt, rShift, bShift, hasAlpha) || !full) return nullptr;
-    const uint64_t key = rt_key(fmt, b, full);
+template <typename Fn, typename Emit>
+static Fn cached_jit(RopEntry (&cache)[kRopCacheCap], uint64_t key, const char* sym, Emit&& emit) {
+    // Lock-free fast path on cache hit (critical for SMP 3D workers).
+    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
+        if (cache[i].ready.load(std::memory_order_acquire) && cache[i].key == key)
+            return cache[i].failed ? nullptr : reinterpret_cast<Fn>(cache[i].fn);
+    }
     while (gRopLock.test_and_set(std::memory_order_acquire))
         ;
     struct Unlock {
         ~Unlock() { gRopLock.clear(std::memory_order_release); }
     } guard;
+
     RopEntry* freeSlot = nullptr;
     for (uint32_t i = 0; i < kRopCacheCap; ++i) {
-        if (gRtGroupCache[i].used && gRtGroupCache[i].key == key)
-            return gRtGroupCache[i].failed ? nullptr : reinterpret_cast<RtGroupFn>(gRtGroupCache[i].fn);
-        if (!gRtGroupCache[i].used && !freeSlot) freeSlot = &gRtGroupCache[i];
+        if (cache[i].ready.load(std::memory_order_relaxed)) {
+            if (cache[i].key == key) return cache[i].failed ? nullptr : reinterpret_cast<Fn>(cache[i].fn);
+        } else if (!freeSlot) {
+            freeSlot = &cache[i];
+        }
     }
     if (!freeSlot) return nullptr;
+
+    freeSlot->key = key;
     const char* targetName = hostTarget();
     Target* T = targetName ? targetByName(targetName) : nullptr;
     if (T) enableHostExts(*T, false);
-    if (!T) { freeSlot->used = true; freeSlot->key = key; freeSlot->failed = true; return nullptr; }
+    if (!T) {
+        freeSlot->failed = true;
+        freeSlot->ready.store(true, std::memory_order_release);
+        return nullptr;
+    }
+
     IRModule M;
     M.wordBits = T->wordBits();
     M.cc = T->cc;
-    if (!emit_rt_group_ir(M, *T, fmt, b, full)) {
-        freeSlot->used = true; freeSlot->key = key; freeSlot->failed = true; return nullptr;
+    if (!emit(M, *T)) {
+        freeSlot->failed = true;
+        freeSlot->ready.store(true, std::memory_order_release);
+        return nullptr;
     }
+
     CompileOptions opt;
     opt.optLevel = 2;
     StrBuf err;
     if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
-        freeSlot->used = true; freeSlot->key = key; freeSlot->failed = true; return nullptr;
+        freeSlot->failed = true;
+        freeSlot->ready.store(true, std::memory_order_release);
+        return nullptr;
     }
-    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, "sw_rt_group");
-    freeSlot->key = key;
-    freeSlot->used = true;
+
+    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, sym);
     freeSlot->failed = (freeSlot->fn == nullptr);
-    return reinterpret_cast<RtGroupFn>(freeSlot->fn);
+    freeSlot->ready.store(true, std::memory_order_release);
+    return reinterpret_cast<Fn>(freeSlot->fn);
+}
+
+RtGroupFn lookup_rt_group(PipeFmt fmt, const pipe::Blend& b, bool full) {
+    int rShift = 0, bShift = 0;
+    bool hasAlpha = true;
+    if (!supported_rt_fmt(fmt, rShift, bShift, hasAlpha) || !full) return nullptr;
+    return cached_jit<RtGroupFn>(gRtGroupCache, rt_key(fmt, b, full), "sw_rt_group",
+                                 [&](IRModule& M, const Target& T) { return emit_rt_group_ir(M, T, fmt, b, full); });
 }
 
 RtFn lookup_rt(PipeFmt fmt, const pipe::Blend& b, bool full) {
@@ -1264,167 +1287,23 @@ RtFn lookup_rt(PipeFmt fmt, const pipe::Blend& b, bool full) {
     bool hasAlpha = true;
     const bool extraFmt = (fmt == PipeFmt::kB5G6R5Unorm || fmt == PipeFmt::kR32G32B32A32Float) && !b.enable && full;
     if (!extraFmt && !supported_rt_fmt(fmt, rShift, bShift, hasAlpha)) return nullptr;
-
-    const uint64_t key = rt_key(fmt, b, full);
-
-    while (gRopLock.test_and_set(std::memory_order_acquire))
-        ;
-    struct Unlock {
-        ~Unlock() { gRopLock.clear(std::memory_order_release); }
-    } guard;
-
-    RopEntry* freeSlot = nullptr;
-    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
-        if (gRtCache[i].used && gRtCache[i].key == key) return gRtCache[i].failed ? nullptr : reinterpret_cast<RtFn>(gRtCache[i].fn);
-        if (!gRtCache[i].used && !freeSlot) freeSlot = &gRtCache[i];
-    }
-    if (!freeSlot) return nullptr;
-
-    const char* targetName = hostTarget();
-    Target* T = targetName ? targetByName(targetName) : nullptr;
-    if (T) enableHostExts(*T, false);
-    if (!T) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    IRModule M;
-    M.wordBits = T->wordBits();
-    M.cc = T->cc;
-    if (!emit_rt_ir(M, *T, fmt, b, full)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    CompileOptions opt;
-    opt.optLevel = 2;
-    StrBuf err;
-    if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, "sw_rt_quad");
-    freeSlot->key = key;
-    freeSlot->used = true;
-    freeSlot->failed = (freeSlot->fn == nullptr);
-    return reinterpret_cast<RtFn>(freeSlot->fn);
+    return cached_jit<RtFn>(gRtCache, rt_key(fmt, b, full), "sw_rt_quad",
+                            [&](IRModule& M, const Target& T) { return emit_rt_ir(M, T, fmt, b, full); });
 }
 
 DsFn lookup_ds(PipeFmt fmt, PipeCompare zfunc, bool write) {
     if (fmt != PipeFmt::kZ32Float && fmt != PipeFmt::kZ24UnormS8Uint && fmt != PipeFmt::kZ16Unorm) return nullptr;
     const uint64_t key = (static_cast<uint64_t>(fmt) << 0) | (static_cast<uint64_t>(zfunc) << 8) |
                          (uint64_t{write ? 1u : 0u} << 16) | (1ull << 63);
-
-    while (gRopLock.test_and_set(std::memory_order_acquire))
-        ;
-    struct Unlock {
-        ~Unlock() { gRopLock.clear(std::memory_order_release); }
-    } guard;
-
-    RopEntry* freeSlot = nullptr;
-    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
-        if (gDsCache[i].used && gDsCache[i].key == key) return gDsCache[i].failed ? nullptr : reinterpret_cast<DsFn>(gDsCache[i].fn);
-        if (!gDsCache[i].used && !freeSlot) freeSlot = &gDsCache[i];
-    }
-    if (!freeSlot) return nullptr;
-
-    const char* targetName = hostTarget();
-    Target* T = targetName ? targetByName(targetName) : nullptr;
-    if (T) enableHostExts(*T, false);
-    if (!T) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    IRModule M;
-    M.wordBits = T->wordBits();
-    M.cc = T->cc;
-    if (!emit_ds_ir(M, *T, fmt, zfunc, write)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    CompileOptions opt;
-    opt.optLevel = 2;
-    StrBuf err;
-    if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, "sw_ds_quad");
-    freeSlot->key = key;
-    freeSlot->used = true;
-    freeSlot->failed = (freeSlot->fn == nullptr);
-    return reinterpret_cast<DsFn>(freeSlot->fn);
+    return cached_jit<DsFn>(gDsCache, key, "sw_ds_quad",
+                            [&](IRModule& M, const Target& T) { return emit_ds_ir(M, T, fmt, zfunc, write); });
 }
 
 InterpFn lookup_interp(uint32_t n_varyings, uint32_t np_mask) {
     if (!n_varyings || n_varyings > 32) return nullptr;
     const uint64_t key = (uint64_t{n_varyings} << 32) | uint64_t{np_mask} | (1ull << 63);
-
-    while (gRopLock.test_and_set(std::memory_order_acquire))
-        ;
-    struct Unlock {
-        ~Unlock() { gRopLock.clear(std::memory_order_release); }
-    } guard;
-
-    RopEntry* freeSlot = nullptr;
-    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
-        if (gInterpCache[i].used && gInterpCache[i].key == key)
-            return gInterpCache[i].failed ? nullptr : reinterpret_cast<InterpFn>(gInterpCache[i].fn);
-        if (!gInterpCache[i].used && !freeSlot) freeSlot = &gInterpCache[i];
-    }
-    if (!freeSlot) return nullptr;
-
-    const char* targetName = hostTarget();
-    Target* T = targetName ? targetByName(targetName) : nullptr;
-    if (T) enableHostExts(*T, false);
-    if (!T) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    IRModule M;
-    M.wordBits = T->wordBits();
-    M.cc = T->cc;
-    if (!emit_interp_ir(M, *T, n_varyings, np_mask)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    CompileOptions opt;
-    opt.optLevel = 2;
-    StrBuf err;
-    if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, "sw_interp_batch");
-    freeSlot->key = key;
-    freeSlot->used = true;
-    freeSlot->failed = (freeSlot->fn == nullptr);
-    return reinterpret_cast<InterpFn>(freeSlot->fn);
+    return cached_jit<InterpFn>(gInterpCache, key, "sw_interp_batch",
+                                [&](IRModule& M, const Target& T) { return emit_interp_ir(M, T, n_varyings, np_mask); });
 }
 
 Tex2dFn lookup_tex2d(PipeFmt fmt, bool linear, abi::PipeWrap ws, abi::PipeWrap wt, bool rect) {
@@ -1434,60 +1313,11 @@ Tex2dFn lookup_tex2d(PipeFmt fmt, bool linear, abi::PipeWrap ws, abi::PipeWrap w
     if ((ws != abi::PipeWrap::kRepeat && ws != abi::PipeWrap::kClampToEdge) ||
         (wt != abi::PipeWrap::kRepeat && wt != abi::PipeWrap::kClampToEdge))
         return nullptr;
-
     const uint64_t key = (static_cast<uint64_t>(fmt) << 0) | (uint64_t{linear ? 1u : 0u} << 8) |
                          (static_cast<uint64_t>(ws) << 16) | (static_cast<uint64_t>(wt) << 24) |
                          (uint64_t{rect ? 1u : 0u} << 32) | (1ull << 63);
-
-    while (gRopLock.test_and_set(std::memory_order_acquire))
-        ;
-    struct Unlock {
-        ~Unlock() { gRopLock.clear(std::memory_order_release); }
-    } guard;
-
-    RopEntry* freeSlot = nullptr;
-    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
-        if (gTex2dCache[i].used && gTex2dCache[i].key == key)
-            return gTex2dCache[i].failed ? nullptr : reinterpret_cast<Tex2dFn>(gTex2dCache[i].fn);
-        if (!gTex2dCache[i].used && !freeSlot) freeSlot = &gTex2dCache[i];
-    }
-    if (!freeSlot) return nullptr;
-
-    const char* targetName = hostTarget();
-    Target* T = targetName ? targetByName(targetName) : nullptr;
-    if (T) enableHostExts(*T, false);
-    if (!T) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    IRModule M;
-    M.wordBits = T->wordBits();
-    M.cc = T->cc;
-    if (!emit_tex2d_ir(M, *T, fmt, linear, ws, wt, rect)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    CompileOptions opt;
-    opt.optLevel = 2;
-    StrBuf err;
-    if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, "sw_tex2d_quad");
-    freeSlot->key = key;
-    freeSlot->used = true;
-    freeSlot->failed = (freeSlot->fn == nullptr);
-    return reinterpret_cast<Tex2dFn>(freeSlot->fn);
+    return cached_jit<Tex2dFn>(gTex2dCache, key, "sw_tex2d_quad",
+                               [&](IRModule& M, const Target& T) { return emit_tex2d_ir(M, T, fmt, linear, ws, wt, rect); });
 }
 
 VFetchFn lookup_vfetch(PipeFmt fmt) {
@@ -1501,56 +1331,8 @@ VFetchFn lookup_vfetch(PipeFmt fmt) {
     default: return nullptr;
     }
     const uint64_t key = static_cast<uint64_t>(fmt) | (1ull << 63);
-
-    while (gRopLock.test_and_set(std::memory_order_acquire))
-        ;
-    struct Unlock {
-        ~Unlock() { gRopLock.clear(std::memory_order_release); }
-    } guard;
-
-    RopEntry* freeSlot = nullptr;
-    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
-        if (gVFetchCache[i].used && gVFetchCache[i].key == key)
-            return gVFetchCache[i].failed ? nullptr : reinterpret_cast<VFetchFn>(gVFetchCache[i].fn);
-        if (!gVFetchCache[i].used && !freeSlot) freeSlot = &gVFetchCache[i];
-    }
-    if (!freeSlot) return nullptr;
-
-    const char* targetName = hostTarget();
-    Target* T = targetName ? targetByName(targetName) : nullptr;
-    if (T) enableHostExts(*T, false);
-    if (!T) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    IRModule M;
-    M.wordBits = T->wordBits();
-    M.cc = T->cc;
-    if (!emit_vfetch_ir(M, *T, fmt)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    CompileOptions opt;
-    opt.optLevel = 2;
-    StrBuf err;
-    if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
-        freeSlot->used = true;
-        freeSlot->key = key;
-        freeSlot->failed = true;
-        return nullptr;
-    }
-
-    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, "sw_vfetch_batch");
-    freeSlot->key = key;
-    freeSlot->used = true;
-    freeSlot->failed = (freeSlot->fn == nullptr);
-    return reinterpret_cast<VFetchFn>(freeSlot->fn);
+    return cached_jit<VFetchFn>(gVFetchCache, key, "sw_vfetch_batch",
+                                [&](IRModule& M, const Target& T) { return emit_vfetch_ir(M, T, fmt); });
 }
 
 } // namespace gpu::sw::detail::jit_rop

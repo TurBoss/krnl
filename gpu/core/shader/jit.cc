@@ -1884,7 +1884,7 @@ static uint64_t hash_module(const Module& m, const uint32_t* cb_bases, const uin
 
 constexpr uint32_t kShaderCacheCap = 128;
 static std::atomic_flag gShaderCacheLock = ATOMIC_FLAG_INIT;
-static Compiled* gShaderCache[kShaderCacheCap] = {};
+static std::atomic<Compiled*> gShaderCache[kShaderCacheCap] = {};
 
 } // namespace
 
@@ -1893,16 +1893,10 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     if (m.code.empty()) return nullptr;
 
     const uint64_t h = hash_module(m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices);
-    while (gShaderCacheLock.test_and_set(std::memory_order_acquire))
-        ;
     for (uint32_t i = 0; i < kShaderCacheCap; ++i) {
-        if (gShaderCache[i] && gShaderCache[i]->hash == h) {
-            Compiled* hit = gShaderCache[i];
-            gShaderCacheLock.clear(std::memory_order_release);
-            return hit;
-        }
+        Compiled* hit = gShaderCache[i].load(std::memory_order_acquire);
+        if (hit && hit->hash == h) return hit;
     }
-    gShaderCacheLock.clear(std::memory_order_release);
 
     const char* targetName = hostTarget();
     if (!targetName) return nullptr;
@@ -2007,9 +2001,9 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     while (gShaderCacheLock.test_and_set(std::memory_order_acquire))
         ;
     for (uint32_t i = 0; i < kShaderCacheCap; ++i) {
-        if (!gShaderCache[i]) {
-            gShaderCache[i] = c;
+        if (!gShaderCache[i].load(std::memory_order_relaxed)) {
             c->cached = true;
+            gShaderCache[i].store(c, std::memory_order_release);
             break;
         }
     }

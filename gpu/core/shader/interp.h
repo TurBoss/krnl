@@ -127,11 +127,8 @@ public:
     bool resume();
 
 private:
-    struct Frame {
-        uint32_t saved, alt, cont, loop;
-    };
     struct State {
-        uint32_t lanes = 0, exec = 0, done = 0, killed = 0, sp = 0, loop = 0, n = 0, pc = 0, ng = 1;
+        uint32_t lanes = 0, exec = 0, killed = 0, pc = 0, ng = 1;
         bool quad = false, barriers = false;
     };
 
@@ -140,7 +137,6 @@ public:
     struct Context {
         State s;
         Vec<Reg> file;
-        Vec<Frame> stack;
     };
     bool fork(Context& c) const; // a copy of the current registers
     void swap(Context& c);
@@ -160,7 +156,6 @@ private:
     const Program* p_ = nullptr;
     Vec<Reg> file_;     // temps | inputs | outputs, kGroups each
     Vec<uint32_t> uni_; // immediates | constant buffers, 4 words per vec4
-    Vec<Frame> stack_;
     uint32_t in_base_ = 0, out_base_ = 0, executed_ = 0, group_ = 0, inputs_ = 0;
     uint32_t* patch_ = nullptr;
     uint32_t patch_vtx_[kRunLanes] = {};

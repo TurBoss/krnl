@@ -671,74 +671,66 @@ void Ctx::flush(const Tri& t, const Setup& s) {
     frags.n = frags.mask = 0;
     alignas(16) float wi[ip::kGroups][4];
     bool jit_interped = false;
-    if (varying) {
-        uint32_t nv = 0, np_mask = 0;
+    if (varying && interp_fn) {
         ip::Reg* dst_regs[32];
+        for (uint32_t k = 0; k < interp_nv; ++k) dst_regs[k] = fsm.in(interp_reg[k]);
+        InterpArgs ia{&frags.b1[0][0], &frags.b2[0][0], &wi[0][0], planes.data(), dst_regs, s.q0, s.q1, s.q2, n};
+        interp_fn(&ia);
+        jit_interped = true;
+    }
+    if (!jit_interped || has_special_fins) {
+        VF b1[ip::kGroups], b2[ip::kGroups], p1[ip::kGroups], p2[ip::kGroups];
+        for (uint32_t g = 0; g < n && varying && !jit_interped; ++g) {
+            __builtin_memcpy(&b1[g], frags.b1[g], 16), __builtin_memcpy(&b2[g], frags.b2[g], 16);
+            const VF l1 = b1[g] * s.q1, l2 = b2[g] * s.q2, sum = (1.0f - b1[g] - b2[g]) * s.q0 + l1 + l2, is = 1.0f / sum;
+            p1[g] = l1 * is, p2[g] = l2 * is;
+            __builtin_memcpy(wi[g], &sum, 16);
+        }
+        const float* pl = planes.data();
         for (const FsIn& in : fins) {
-            if (in.kind == kFsVary && nv < 32) {
-                if (in.np) np_mask |= 1u << nv;
-                dst_regs[nv++] = fsm.in(in.reg);
-            }
-        }
-        if (nv > 0 && nv <= 32) {
-            if (jit_rop::InterpFn ifn = jit_rop::lookup_interp(nv, np_mask)) {
-                jit_rop::InterpArgs ia{&frags.b1[0][0], &frags.b2[0][0], &wi[0][0], planes.data(), dst_regs, s.q0, s.q1, s.q2, n};
-                ifn(&ia);
-                jit_interped = true;
-            }
-        }
-    }
-    VF b1[ip::kGroups], b2[ip::kGroups], p1[ip::kGroups], p2[ip::kGroups];
-    for (uint32_t g = 0; g < n && varying && !jit_interped; ++g) {
-        __builtin_memcpy(&b1[g], frags.b1[g], 16), __builtin_memcpy(&b2[g], frags.b2[g], 16);
-        const VF l1 = b1[g] * s.q1, l2 = b2[g] * s.q2, sum = (1.0f - b1[g] - b2[g]) * s.q0 + l1 + l2, is = 1.0f / sum;
-        p1[g] = l1 * is, p2[g] = l2 * is;
-        __builtin_memcpy(wi[g], &sum, 16);
-    }
-    const float* pl = planes.data();
-    for (const FsIn& in : fins) {
-        ip::Reg* const r = fsm.in(in.reg);
-        switch (in.kind) {
-        case kFsVary: {
-            if (jit_interped) {
-                pl += 12;
+            ip::Reg* const r = fsm.in(in.reg);
+            switch (in.kind) {
+            case kFsVary: {
+                if (jit_interped) {
+                    pl += 12;
+                    break;
+                }
+                const VF* w1 = in.np ? b1 : p1;
+                const VF* w2 = in.np ? b2 : p2;
+                for (uint32_t c = 0; c < 4; ++c, pl += 3)
+                    for (uint32_t g = 0; g < n && (pl[1] != 0.0f || pl[2] != 0.0f); ++g) { // else set with the primitive
+                        const VF v = pl[0] + w1[g] * pl[1] + w2[g] * pl[2];
+                        __builtin_memcpy(r[g].v[c], &v, 16);
+                    }
                 break;
             }
-            const VF* w1 = in.np ? b1 : p1;
-            const VF* w2 = in.np ? b2 : p2;
-            for (uint32_t c = 0; c < 4; ++c, pl += 3)
-                for (uint32_t g = 0; g < n && (pl[1] != 0.0f || pl[2] != 0.0f); ++g) { // else set with the primitive
-                    const VF v = pl[0] + w1[g] * pl[1] + w2[g] * pl[2];
-                    __builtin_memcpy(r[g].v[c], &v, 16);
+            case kFsFragCoord:
+                for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
+                    const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
+                    const float y = static_cast<float>(frags.y[g] + int32_t(l >> 1)) + 0.5f + (per_sample ? msy : 0.0f);
+                    r[g].v[0][l] = u(static_cast<float>(frags.x[g] + int32_t(l & 1)) + 0.5f + (per_sample ? msx : 0.0f));
+                    r[g].v[1][l] = u(fc.scale * y + fc.offset);
+                    r[g].v[2][l] = u(frags.z[g][l]), r[g].v[3][l] = u(wi[g][l]);
                 }
-            break;
-        }
-        case kFsFragCoord:
-            for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
-                const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
-                const float y = static_cast<float>(frags.y[g] + int32_t(l >> 1)) + 0.5f + (per_sample ? msy : 0.0f);
-                r[g].v[0][l] = u(static_cast<float>(frags.x[g] + int32_t(l & 1)) + 0.5f + (per_sample ? msx : 0.0f));
-                r[g].v[1][l] = u(fc.scale * y + fc.offset);
-                r[g].v[2][l] = u(frags.z[g][l]), r[g].v[3][l] = u(wi[g][l]);
-            }
-            break;
-        case kFsHelper:
-            for (uint32_t k = 0; k < n * ip::kLanes; ++k)
-                for (auto& c : r[k / ip::kLanes].v) c[k % ip::kLanes] = live >> k & 1 ? 0u : ~0u;
-            break;
-        case kFsPointCoord:
-            for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
-                const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
-                float ps = 0.0f, pt = 0.0f;
-                if (t.kind == kPrimPoint) {
-                    ps = 0.5f + (static_cast<float>(frags.x[g] + int32_t(l & 1)) + 0.5f - t.px) / t.psize;
-                    pt = 0.5f + (static_cast<float>(frags.y[g] + int32_t(l >> 1)) + 0.5f - t.py) / t.psize;
-                    if (pc_lower) pt = 1.0f - pt;
+                break;
+            case kFsHelper:
+                for (uint32_t k = 0; k < n * ip::kLanes; ++k)
+                    for (auto& c : r[k / ip::kLanes].v) c[k % ip::kLanes] = live >> k & 1 ? 0u : ~0u;
+                break;
+            case kFsPointCoord:
+                for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
+                    const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
+                    float ps = 0.0f, pt = 0.0f;
+                    if (t.kind == kPrimPoint) {
+                        ps = 0.5f + (static_cast<float>(frags.x[g] + int32_t(l & 1)) + 0.5f - t.px) / t.psize;
+                        pt = 0.5f + (static_cast<float>(frags.y[g] + int32_t(l >> 1)) + 0.5f - t.py) / t.psize;
+                        if (pc_lower) pt = 1.0f - pt;
+                    }
+                    r[g].v[0][l] = u(ps), r[g].v[1][l] = u(pt), r[g].v[2][l] = 0, r[g].v[3][l] = u(1.0f);
                 }
-                r[g].v[0][l] = u(ps), r[g].v[1][l] = u(pt), r[g].v[2][l] = 0, r[g].v[3][l] = u(1.0f);
+                break;
+            default: break;
             }
-            break;
-        default: break;
         }
     }
     qs = &s;
@@ -837,68 +829,60 @@ void Ctx::flush_w(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrags) 
     wfrags.n = wfrags.mask = 0;
     alignas(16) float wi[ip::kGroups][4];
     bool jit_interped = false;
-    if (varying) {
-        uint32_t nv = 0, np_mask = 0;
+    if (varying && interp_fn) {
         ip::Reg* dst_regs[32];
+        for (uint32_t k = 0; k < interp_nv; ++k) dst_regs[k] = wf.in(interp_reg[k]);
+        InterpArgs ia{&wfrags.b1[0][0], &wfrags.b2[0][0], &wi[0][0], planes.data(), dst_regs, s.q0, s.q1, s.q2, n};
+        interp_fn(&ia);
+        jit_interped = true;
+    }
+    if (!jit_interped || has_special_fins) {
+        VF b1[ip::kGroups], b2[ip::kGroups], p1[ip::kGroups], p2[ip::kGroups];
+        for (uint32_t g = 0; g < n && varying && !jit_interped; ++g) {
+            __builtin_memcpy(&b1[g], wfrags.b1[g], 16), __builtin_memcpy(&b2[g], wfrags.b2[g], 16);
+            const VF l1 = b1[g] * s.q1, l2 = b2[g] * s.q2, sum = (1.0f - b1[g] - b2[g]) * s.q0 + l1 + l2, is = 1.0f / sum;
+            p1[g] = l1 * is, p2[g] = l2 * is;
+            __builtin_memcpy(wi[g], &sum, 16);
+        }
+        const float* pl = planes.data();
         for (const FsIn& in : fins) {
-            if (in.kind == kFsVary && nv < 32) {
-                if (in.np) np_mask |= 1u << nv;
-                dst_regs[nv++] = wf.in(in.reg);
-            }
-        }
-        if (nv > 0 && nv <= 32) {
-            if (jit_rop::InterpFn ifn = jit_rop::lookup_interp(nv, np_mask)) {
-                jit_rop::InterpArgs ia{&wfrags.b1[0][0], &wfrags.b2[0][0], &wi[0][0], planes.data(), dst_regs, s.q0, s.q1, s.q2, n};
-                ifn(&ia);
-                jit_interped = true;
-            }
-        }
-    }
-    VF b1[ip::kGroups], b2[ip::kGroups], p1[ip::kGroups], p2[ip::kGroups];
-    for (uint32_t g = 0; g < n && varying && !jit_interped; ++g) {
-        __builtin_memcpy(&b1[g], wfrags.b1[g], 16), __builtin_memcpy(&b2[g], wfrags.b2[g], 16);
-        const VF l1 = b1[g] * s.q1, l2 = b2[g] * s.q2, sum = (1.0f - b1[g] - b2[g]) * s.q0 + l1 + l2, is = 1.0f / sum;
-        p1[g] = l1 * is, p2[g] = l2 * is;
-        __builtin_memcpy(wi[g], &sum, 16);
-    }
-    const float* pl = planes.data();
-    for (const FsIn& in : fins) {
-        ip::Reg* const r = wf.in(in.reg);
-        switch (in.kind) {
-        case kFsVary: {
-            if (jit_interped) {
-                pl += 12;
+            ip::Reg* const r = wf.in(in.reg);
+            switch (in.kind) {
+            case kFsVary: {
+                if (jit_interped) {
+                    pl += 12;
+                    break;
+                }
+                const VF* w1 = in.np ? b1 : p1;
+                const VF* w2 = in.np ? b2 : p2;
+                for (uint32_t c = 0; c < 4; ++c, pl += 3)
+                    for (uint32_t g = 0; g < n && (pl[1] != 0.0f || pl[2] != 0.0f); ++g) {
+                        const VF v = pl[0] + w1[g] * pl[1] + w2[g] * pl[2];
+                        __builtin_memcpy(r[g].v[c], &v, 16);
+                    }
                 break;
             }
-            const VF* w1 = in.np ? b1 : p1;
-            const VF* w2 = in.np ? b2 : p2;
-            for (uint32_t c = 0; c < 4; ++c, pl += 3)
-                for (uint32_t g = 0; g < n && (pl[1] != 0.0f || pl[2] != 0.0f); ++g) {
-                    const VF v = pl[0] + w1[g] * pl[1] + w2[g] * pl[2];
-                    __builtin_memcpy(r[g].v[c], &v, 16);
+            case kFsFragCoord:
+                for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
+                    const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
+                    const float y = static_cast<float>(wfrags.y[g] + int32_t(l >> 1)) + 0.5f + (per_sample ? msy : 0.0f);
+                    r[g].v[0][l] = u(static_cast<float>(wfrags.x[g] + int32_t(l & 1)) + 0.5f + (per_sample ? msx : 0.0f));
+                    r[g].v[1][l] = u(fc.scale * y + fc.offset);
+                    r[g].v[2][l] = u(wfrags.z[g][l]), r[g].v[3][l] = u(wi[g][l]);
                 }
-            break;
-        }
-        case kFsFragCoord:
-            for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
-                const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
-                const float y = static_cast<float>(wfrags.y[g] + int32_t(l >> 1)) + 0.5f + (per_sample ? msy : 0.0f);
-                r[g].v[0][l] = u(static_cast<float>(wfrags.x[g] + int32_t(l & 1)) + 0.5f + (per_sample ? msx : 0.0f));
-                r[g].v[1][l] = u(fc.scale * y + fc.offset);
-                r[g].v[2][l] = u(wfrags.z[g][l]), r[g].v[3][l] = u(wi[g][l]);
+                break;
+            case kFsHelper:
+                for (uint32_t k = 0; k < n * ip::kLanes; ++k)
+                    for (auto& c : r[k / ip::kLanes].v) c[k % ip::kLanes] = live >> k & 1 ? 0u : ~0u;
+                break;
+            case kFsPointCoord:
+                for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
+                    const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
+                    r[g].v[0][l] = 0, r[g].v[1][l] = 0, r[g].v[2][l] = 0, r[g].v[3][l] = u(1.0f);
+                }
+                break;
+            default: break;
             }
-            break;
-        case kFsHelper:
-            for (uint32_t k = 0; k < n * ip::kLanes; ++k)
-                for (auto& c : r[k / ip::kLanes].v) c[k % ip::kLanes] = live >> k & 1 ? 0u : ~0u;
-            break;
-        case kFsPointCoord:
-            for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
-                const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
-                r[g].v[0][l] = 0, r[g].v[1][l] = 0, r[g].v[2][l] = 0, r[g].v[3][l] = u(1.0f);
-            }
-            break;
-        default: break;
         }
     }
     if (!fs_pass) live &= wf.run(fs_all ? (1u << n * ip::kLanes) - 1 : live, true);

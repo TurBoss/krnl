@@ -116,6 +116,17 @@ struct Rt;
 using RtFn = void (*)(const Rt& rt, uint8_t* px, uint32_t pitch, const ip::Reg& col, const ip::Reg& src1, uint32_t mask);
 // Batched writer for n quads (1..4) of a Frags group, hoisting blend/format constants once.
 using RtGroupFn = void (*)(const Rt& rt, const int32_t* xs, const int32_t* ys, const ip::Reg* cols, const ip::Reg* src1s, uint32_t live, uint32_t n);
+// Native JIT 4-lane perspective varying interpolation across n quad groups (1..4).
+struct InterpArgs {
+    const float* b1;       // [n][4]
+    const float* b2;       // [n][4]
+    float* wi;             // [n][4] output 1/w
+    const float* planes;   // [n_varyings * 4 * 3]
+    ip::Reg** dst_regs;    // [n_varyings] pointers to fsm.in(reg)
+    float q0, q1, q2;
+    uint32_t n;
+};
+using InterpFn = void (*)(const InterpArgs* args);
 struct Rt {
     uint8_t *base, *base0; // of the layer drawn to, of the first
     uint64_t layer_stride;
@@ -230,6 +241,10 @@ struct Ctx {
     bool need_w = false, varying = false; // the fragment program reads 1/w; or the primitive has inputs that vary
     bool fs_all = false; // the lanes of a quad run together
     bool fs_pass = false; // the outputs are inputs as they are
+    InterpFn interp_fn = nullptr;
+    uint32_t interp_nv = 0;
+    uint32_t interp_reg[32] = {};
+    bool has_special_fins = false; // kFsFragCoord / kFsHelper / kFsPointCoord present in fins
     // Fragment program output of a shaded quad
     ip::Reg& fs_out(uint32_t o, uint32_t g) { return fs_pass ? *fsm.in(ip::pass_input(fsp, o), 0, g) : *fsm.out(o, g); }
     ip::Reg& fs_out_w(ip::Machine& wf, uint32_t o, uint32_t g) const {

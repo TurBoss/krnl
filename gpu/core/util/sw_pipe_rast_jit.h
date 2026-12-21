@@ -18,16 +18,6 @@ RtGroupFn lookup_rt_group(PipeFmt fmt, const pipe::Blend& b, bool full);
 DsFn lookup_ds(PipeFmt fmt, PipeCompare zfunc, bool write);
 
 // Native JIT 4-lane perspective varying interpolation across n quad groups (1..4).
-struct InterpArgs {
-    const float* b1;       // [n][4]
-    const float* b2;       // [n][4]
-    float* wi;             // [n][4] output 1/w
-    const float* planes;   // [n_varyings * 4 * 3]
-    ip::Reg** dst_regs;    // [n_varyings] pointers to fsm.in(reg)
-    float q0, q1, q2;
-    uint32_t n;
-};
-using InterpFn = void (*)(const InterpArgs* args);
 InterpFn lookup_interp(uint32_t n_varyings, uint32_t np_mask);
 
 // Native JIT 4-lane 2D RGBA8/BGRA8 nearest/bilinear texture sampler.

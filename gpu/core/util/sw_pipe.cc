@@ -43,6 +43,9 @@ void Ctx::reset_for_draw() {
     nattr = n_lin = n_np = n_flat = cd_off = ncd = vstride = nplanes_fs = 0;
     cull_mask = ncull = 0; depth_out = kNone;
     need_w = varying = fs_all = fs_pass = false;
+    interp_fn = nullptr;
+    interp_nv = 0;
+    has_special_fins = false;
     caps.clear(); cap_off = 0;
     for (uint32_t& v : so_verts) v = 0;
     for (bool& f : so_full) f = false;
@@ -227,6 +230,19 @@ bool Ctx::setup_link() {
             if (pass == 1 && !fins.push(in)) return false;
         }
     }
+    interp_fn = nullptr;
+    interp_nv = 0;
+    has_special_fins = false;
+    uint32_t np_mask = 0;
+    for (const FsIn& in : fins) {
+        if (in.kind == kFsVary && interp_nv < 32) {
+            if (in.np) np_mask |= 1u << interp_nv;
+            interp_reg[interp_nv++] = in.reg;
+        } else if (in.kind == kFsFragCoord || in.kind == kFsHelper || in.kind == kFsPointCoord) {
+            has_special_fins = true;
+        }
+    }
+    if (interp_nv > 0 && interp_nv <= 32) interp_fn = jit_rop::lookup_interp(interp_nv, np_mask);
     cull_mask = 0;
     for (uint32_t o = 0; o < vi.outputs; ++o)
         if (ip::output(lastp, o).sem == Sem::kCullDist && ip::output(lastp, o).index < 2)

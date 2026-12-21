@@ -23,7 +23,7 @@ struct Program {
     };
     Vec<Cb> cbs;
     Vec<uint32_t> pass; // Info::pass: input of each output
-    uint32_t uni_vec4s = 0, depth = 0, code_len = 0;
+    uint32_t uni_vec4s = 0, code_len = 0;
     jit::Compiled* jit = nullptr;
 };
 
@@ -140,8 +140,7 @@ bool Machine::bind(const Program* p) {
     p_ = p;
     const Info& inf = p->info;
     inputs_ = inf.inputs, in_base_ = inf.temps, out_base_ = inf.temps + inf.inputs * inf.vertices;
-    if (!file_.resize(size_t{out_base_ + inf.outputs} * kGroups) || !uni_.resize(size_t{p->uni_vec4s} * 4) ||
-        !stack_.resize(p->depth ? p->depth : 1))
+    if (!file_.resize(size_t{out_base_ + inf.outputs} * kGroups) || !uni_.resize(size_t{p->uni_vec4s} * 4))
         return false;
     for (Reg& r : file_) r = Reg{};
     for (size_t i = 0; i < uni_.size(); ++i) uni_[i] = i < p->imm.size() ? p->imm[i] : 0;
@@ -168,7 +167,6 @@ void Machine::start(uint32_t lanes, bool quad, bool barriers) {
     s_.lanes = s_.exec = lanes & ((1u << kRunLanes) - 1), s_.quad = quad, s_.barriers = barriers;
     s_.ng = 1;
     while (s_.ng < kGroups && s_.exec >> (kLanes * s_.ng)) ++s_.ng;
-    s_.done = ~s_.exec;
     for (uint32_t o = 0; o < p_->info.outputs; ++o)
         for (uint32_t g = 0; g < s_.ng; ++g) *out(o, g) = Reg{};
     if (!s_.exec) s_.pc = p_->code_len;
@@ -177,7 +175,7 @@ void Machine::start(uint32_t lanes, bool quad, bool barriers) {
 
 bool Machine::fork(Context& c) const {
     c.s = s_;
-    return c.file.copy_from(file_) && c.stack.copy_from(stack_);
+    return c.file.copy_from(file_);
 }
 
 bool Machine::clone_from(const Machine& src) {
@@ -189,7 +187,7 @@ bool Machine::clone_from(const Machine& src) {
     in_base_ = src.in_base_, out_base_ = src.out_base_, executed_ = 0, group_ = 0, inputs_ = src.inputs_;
     patch_ = src.patch_;
     tex_ = src.tex_, tex_user_ = src.tex_user_;
-    return file_.copy_from(src.file_) && uni_.copy_from(src.uni_) && stack_.copy_from(src.stack_);
+    return file_.copy_from(src.file_) && uni_.copy_from(src.uni_);
 }
 
 void Machine::swap(Context& c) {
@@ -198,9 +196,6 @@ void Machine::swap(Context& c) {
     Vec<Reg> f(static_cast<Vec<Reg>&&>(file_));
     file_ = static_cast<Vec<Reg>&&>(c.file);
     c.file = static_cast<Vec<Reg>&&>(f);
-    Vec<Frame> k(static_cast<Vec<Frame>&&>(stack_));
-    stack_ = static_cast<Vec<Frame>&&>(c.stack);
-    c.stack = static_cast<Vec<Frame>&&>(k);
 }
 
 bool Machine::resume() {
