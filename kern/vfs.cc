@@ -759,25 +759,41 @@ int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len,
             else return abi::kErrNoEnt;
             return found(FdKind::kDevBusAttr, aid, key);
         }
-        if (str_eq(bus_name, bus_len, "cpu")) {
-            if (!dev_name || dev_len == 0) return found(FdKind::kDevBusDir, 0, (4u << 24) | 0xFFFFFFu);
-            uint32_t idx = 0;
-            if (dev_len <= 3 || !str_starts_with(dev_name, dev_len, "cpu") ||
-                !parse_u32_span(dev_name + 3, dev_len - 3, idx) || idx >= g_boot->cpu_count) {
-                return abi::kErrNoEnt;
-            }
-            const uint32_t key = (4u << 24) | idx;
-            if (!attr_name || attr_len == 0) return found(FdKind::kDevBusDir, 0, key);
-            uint32_t aid = 0;
-            if (str_eq(attr_name, attr_len, "arch")) aid = 1;
-            else if (str_eq(attr_name, attr_len, "platform")) aid = 2;
-            else if (str_eq(attr_name, attr_len, "vendor")) aid = 3;
-            else if (str_eq(attr_name, attr_len, "online")) aid = 4;
-            else return abi::kErrNoEnt;
-            return found(FdKind::kDevBusAttr, aid, key);
-        }
         // Unknown bus name under /dev/bus: fall through so dynamically
         // registered /dev/bus/<bus>/<item> services expose intermediate dirs.
+    }
+    if (str_eq(resolved, resolved_len, "/dev/cpu") || str_eq(resolved, resolved_len, "/dev/cpu/")) {
+        return found(FdKind::kDevBusDir, 0, (4u << 24) | 0xFFFFFFu);
+    }
+    if (resolved_len > 9 && prefix_matches(resolved, resolved_len, "/dev/cpu", 8)) {
+        const char* p = resolved + 9;
+        size_t rem = resolved_len - 9;
+        if (rem > 0 && p[rem - 1] == '/') --rem;
+        if (str_eq(p, rem, "info")) return found(FdKind::kDevCpuinfo);
+        if (str_eq(p, rem, "topology")) return found(FdKind::kDevCpuTopo);
+        size_t sep = 0;
+        while (sep < rem && p[sep] != '/') ++sep;
+        const char* dev_name = p;
+        const size_t dev_len = sep;
+        const char* attr_name = (sep < rem) ? (p + sep + 1) : nullptr;
+        const size_t attr_len = (sep < rem) ? (rem - sep - 1) : 0;
+        uint32_t idx = 0;
+        if (dev_len <= 3 || !str_starts_with(dev_name, dev_len, "cpu") ||
+            !parse_u32_span(dev_name + 3, dev_len - 3, idx) || idx >= g_boot->cpu_count) {
+            return abi::kErrNoEnt;
+        }
+        const uint32_t key = (4u << 24) | idx;
+        if (!attr_name || attr_len == 0) return found(FdKind::kDevBusDir, 0, key);
+        uint32_t aid = 0;
+        if (str_eq(attr_name, attr_len, "arch")) aid = 1;
+        else if (str_eq(attr_name, attr_len, "platform")) aid = 2;
+        else if (str_eq(attr_name, attr_len, "vendor")) aid = 3;
+        else if (str_eq(attr_name, attr_len, "online")) aid = 4;
+        else return abi::kErrNoEnt;
+        return found(FdKind::kDevBusAttr, aid, key);
+    }
+    if (str_eq(resolved, resolved_len, "/dev/iommu")) {
+        return found(FdKind::kDevIommu);
     }
     if (str_eq(resolved, resolved_len, "/dev/time")) {
         return found(FdKind::kDevTime);
@@ -837,15 +853,6 @@ int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len,
     }
     if (str_eq(resolved, resolved_len, "/proc/uptime")) {
         return found(FdKind::kProcUptime);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/cpuinfo")) {
-        return found(FdKind::kProcCpuinfo);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/iommu")) {
-        return found(FdKind::kProcIommu);
-    }
-    if (str_eq(resolved, resolved_len, abi::kCpuTopoPath)) {
-        return found(FdKind::kProcCpuTopo);
     }
     if (str_eq(resolved, resolved_len, "/proc/rtc")) {
         return found(FdKind::kProcRtc);
@@ -2132,7 +2139,6 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 while (sub[sl] != '\0' && sub[sl] != '/') ++sl;
                 if (sl > 0) add_entry(sub, sl, g_services[i].is_prefix || sub[sl] == '/');
             }
-            add_entry("cpu", 3, true);
             if (!g_pci_devs.empty()) add_entry("pci", 3, true);
             if (g_isa_dev_count > 0) add_entry("isa", 3, true);
             if (g_boot->platform_device_count > 0 || !g_dt_bus_devs.empty()) add_entry("platform", 8, true);
@@ -2174,10 +2180,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             } else {
                 add_words("compatible mmio size irq");
             }
-        } else if (bus == 4) { // /dev/bus/cpu or /dev/bus/cpu/cpu<N>
+        } else if (bus == 4) { // /dev/cpu or /dev/cpu/cpu<N>
             if (idx == 0xFFFFFFu) {
+                add_words("info topology");
                 for (uint32_t i = 0; i < g_boot->cpu_count; ++i) {
-                    if (i > 0) out += '\0';
+                    if (!out.empty()) out += '\0';
                     out.fmt("cpu%u/", i);
                 }
             } else if (idx < g_boot->cpu_count) {
@@ -2353,7 +2360,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         out.fmt("%llu\n", static_cast<unsigned long long>(now));
         return emit_read_result(sqe, out.c_str(), out.size());
     }
-    if (fd.kind == FdKind::kProcIommu) {
+    if (fd.kind == FdKind::kDevIommu) {
         hal::IommuStatus st{};
         if (g_hal->iommu_status) (void)g_hal->iommu_status(&st);
         abi::VmCaps vc{};
@@ -2370,7 +2377,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 static_cast<unsigned long long>(vc.max_gpa));
         return emit_read_result(sqe, out.c_str(), out.size());
     }
-    if (fd.kind == FdKind::kProcCpuinfo) {
+    if (fd.kind == FdKind::kDevCpuinfo) {
         kern::String out;
         out.fmt("arch=%s platform=%s cpus=%u online=%u page_size=%u acpi=%u tlb_shootdowns=%u\n",
                 g_boot->arch_name ? g_boot->arch_name : "unknown",
@@ -2519,7 +2526,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
-    if (fd.kind == FdKind::kProcCpuTopo) {
+    if (fd.kind == FdKind::kDevCpuTopo) {
         kern::String out;
         for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
             const hal::CpuTopology& tp = g_per_cpu[c].topo;
@@ -2801,7 +2808,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            add_words("ps mounts args argv env cwd meminfo shm top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits taskstats iommu");
+            add_words("ps mounts args argv env cwd meminfo shm top uptime cmdline version rtc perf loadavg limits taskstats");
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
@@ -2814,6 +2821,8 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         } else if (fd.server_fid == 2) { // /dev
             list_svc_prefix("/dev", 4);
             add_unique("bus", 3, true);
+            add_unique("cpu", 3, true);
+            add_unique("iommu", 5, false);
             add_unique("ticks", 5, false);
             add_unique("time", 4, false);
             add_unique("klog", 4, false);

@@ -127,7 +127,7 @@ inline bool read_meminfo(MemSnap& out) {
 
 inline uint32_t cpu_count() {
     char buf[256]{};
-    const ssize_t n = readfile(AT_FDCWD, "/proc/cpuinfo", buf, sizeof(buf) - 1, 0);
+    const ssize_t n = readfile(AT_FDCWD, "/dev/cpu/info", buf, sizeof(buf) - 1, 0);
     if (n <= 0) return 1;
     buf[n] = '\0';
     uint64_t cpus = 0;

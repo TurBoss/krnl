@@ -139,7 +139,7 @@ int worker_vfs_churn(uint32_t round) {
     for (uint32_t i = 0; i < 20; ++i) {
         if (readfile(AT_FDCWD, "/proc/uptime", buf, sizeof(buf) - 1, 0) <= 0) return 50;
         if (readfile(AT_FDCWD, "/proc/meminfo", buf, sizeof(buf) - 1, 0) <= 0) return 51;
-        if (readfile(AT_FDCWD, "/proc/cpuinfo", buf, sizeof(buf) - 1, 0) <= 0) return 52;
+        if (readfile(AT_FDCWD, "/dev/cpu/info", buf, sizeof(buf) - 1, 0) <= 0) return 52;
     }
 
     // Exercise user-space tmpfs-srv via /tmp/note.
