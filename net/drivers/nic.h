@@ -118,7 +118,7 @@ struct NicDev {
 constexpr uint64_t kDma32 = 1ULL << 32;
 
 // Zeroed contiguous memory of `nic` ending at or below `limit` (0 = anywhere); returns its VA or 0.
-uintptr_t nic_dma_alloc(NicDev* nic, abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit = 0);
+uintptr_t nic_dma_alloc(NicDev* nic, abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit = 0, bool wc = false);
 void nic_free(NicDev* nic);
 bool nic_claim_irq(NicDev* nic, abi::IoRing& ring, uint32_t irq);
 
@@ -237,6 +237,7 @@ inline void nic_wait_rx_irq(NicDev* nic, abi::IoRing& ring) {
 // Per-driver probe entry points (implemented in net/drivers/<name>/driver.cc).
 NicDev* probe_ether_ipc(abi::IoRing& ring, uint32_t unit); // /dev/ether<unit>
 NicDev* probe_virtio_net_mmio(abi::IoRing& ring, uintptr_t mmio_va, const abi::PciDevInfo& pinfo);
+NicDev* probe_starfive_gmac(abi::IoRing& ring, const abi::PlatformDevInfo& dev, uint32_t unit);
 NicDev* probe_virtio_net_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_e100_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

@@ -19,22 +19,24 @@ NicDma* g_free_dma = nullptr; // memory of released devices: the kernel takes DM
 
 }
 
-uintptr_t nic_dma_alloc(NicDev* nic, abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit) {
-    for (NicDma** p = &g_free_dma; *p; p = &(*p)->next) {
-        NicDma* b = *p;
-        if (b->len < len || b->len > 2u * len + 4096u || (limit && b->pa + b->len > limit)) continue;
-        *p = b->next;
-        b->next = nic->dma;
-        nic->dma = b;
-        __builtin_memset(reinterpret_cast<void*>(b->va), 0, b->len);
-        *pa = b->pa;
-        return b->va;
+uintptr_t nic_dma_alloc(NicDev* nic, abi::IoRing& ring, uint32_t len, uint64_t* pa, uint64_t limit, bool wc) {
+    if (!wc) {
+        for (NicDma** p = &g_free_dma; *p; p = &(*p)->next) {
+            NicDma* b = *p;
+            if (b->len < len || b->len > 2u * len + 4096u || (limit && b->pa + b->len > limit)) continue;
+            *p = b->next;
+            b->next = nic->dma;
+            nic->dma = b;
+            __builtin_memset(reinterpret_cast<void*>(b->va), 0, b->len);
+            *pa = b->pa;
+            return b->va;
+        }
     }
     auto* b = static_cast<NicDma*>(usr::malloc(sizeof(NicDma)));
     if (!b) return 0;
     len = (len + 4095u) & ~4095u;
     uint64_t va = 0, got = 0;
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, len, 0, 101);
+    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, len, wc ? abi::kDmaWc : 0u, 101);
     sqe.aux[0] = reinterpret_cast<uintptr_t>(&got);
     sqe.aux[1] = reinterpret_cast<uintptr_t>(&va);
     sqe.aux[2] = limit;

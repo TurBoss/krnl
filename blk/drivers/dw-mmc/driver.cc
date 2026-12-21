@@ -32,6 +32,7 @@ constexpr uint32_t kRintsts  = 0x44u;
 constexpr uint32_t kStatus   = 0x48u;
 constexpr uint32_t kFifoth   = 0x4Cu;
 constexpr uint32_t kCdetect  = 0x50u;
+constexpr uint32_t kVerid    = 0x6Cu;
 constexpr uint32_t kBmod     = 0x80u;
 constexpr uint32_t kPldmnd   = 0x84u;
 constexpr uint32_t kDbaddr   = 0x88u;
@@ -98,8 +99,10 @@ struct DwMmcDev : BlkDev {
     DmaMem dma{};
     uint32_t rca = 0;
     uint32_t bus_hz = 50'000'000u;
+    uint32_t fifo_off = kFifo;
     bool sdhc = false;
     bool use_dma = false;
+    bool pio_only = false;
 
     uint32_t r32(uint32_t off) const { return abi::le32_to_cpu(regs[off / 4u]); }
     void w32(uint32_t off, uint32_t v) { regs[off / 4u] = abi::cpu_to_le32(v); }
@@ -121,7 +124,7 @@ struct DwMmcDev : BlkDev {
         }
         w32(kClkdiv, div);
         w32(kClksrc, 0u);
-        w32(kClkena, 1u); // enable clock for slot 0
+        w32(kClkena, 1u | (1u << 16)); // enable clock + low-power mode for slot 0
         w32(kCmd, kCmdStart | kCmdUpdClk | kCmdPrvDatWt);
         return wait_clear(kCmd, kCmdStart);
     }
@@ -217,8 +220,8 @@ struct DwMmcDev : BlkDev {
         }
         (void)set_clock(25'000'000u);
 
-        // Allocate 64 KiB 32-bit IDMAC descriptor + data pool.
-        if (dma.alloc(ring, kDmaTotal, kDma32)) {
+        // Allocate 64 KiB 32-bit IDMAC descriptor + data pool (skipped on non-coherent PIO-only hosts).
+        if (!pio_only && dma.alloc(ring, kDmaTotal, kDma32)) {
             w32(kBmod, 1u); // SWR
             (void)wait_clear(kBmod, 1u);
             w32(kIdinten, 0u);
@@ -304,10 +307,10 @@ struct DwMmcDev : BlkDev {
         for (uint32_t i = 0; i < 128u; ++i) {
             if (write) {
                 for (uint32_t s = 0; s < 100000u && (r32(kStatus) & kStFifoFull); ++s) {}
-                w32(kFifo, abi::rd_le32(buf + i * 4u));
+                w32(fifo_off, abi::rd_le32(buf + i * 4u));
             } else {
                 for (uint32_t s = 0; s < 100000u && (r32(kStatus) & kStFifoEmpty); ++s) {}
-                abi::wr_le32(buf + i * 4u, r32(kFifo));
+                abi::wr_le32(buf + i * 4u, r32(fifo_off));
             }
         }
         for (uint32_t i = 0; i < 200000u; ++i) {
@@ -377,12 +380,23 @@ BlkDev* probe_dw_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info) {
     auto* d = usr::make<DwMmcDev>();
     if (!d) return nullptr;
     d->regs = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(info.mmio_va));
+    d->fifo_off = ((d->r32(kVerid) & 0xFFFFu) < 0x240Au) ? 0x100u : kFifo;
+    d->pio_only = (info.flags & 1u) != 0u;
     if (info.clock_hz) d->bus_hz = info.clock_hz;
     d->name = "dw-mmc";
     d->sector_size = 512u;
-    d->max_copy_bytes = kMaxDmaBytes;
+    d->max_copy_bytes = d->pio_only ? 4096u : kMaxDmaBytes;
     d->read_sector = dw_read;
     d->write_sector = dw_write;
+    d->sync_drive = [](BlkDev* dev, abi::IoRing&) -> bool {
+        auto* card = static_cast<DwMmcDev*>(dev);
+        for (uint32_t i = 0; i < 1000u; ++i) {
+            uint32_t st = 0;
+            if (!card->cmd(13u, card->rca << 16, kCmdRespExp | kCmdCheckCrc, &st)) return false;
+            if (((st >> 9) & 0xFu) == 4u && (st & (1u << 8))) return true; // TRAN + READY_FOR_DATA
+        }
+        return false;
+    };
     d->release = [](BlkDev* dev, abi::IoRing& r) {
         auto* card = static_cast<DwMmcDev*>(dev);
         if (card->use_dma) card->dma.free(r);

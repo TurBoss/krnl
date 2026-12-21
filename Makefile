@@ -660,10 +660,10 @@ VF2_DTS := $(VF2_DTS_DIR)/visionfive2.dts
 VF2_DTB := $(BUILD_DIR)/visionfive2.dtb
 VF2_DTS_DEPS := $(shell find $(VF2_DTS_DIR) -type f)
 
-all: $(BUILD_DIR)/vf2.itb
+all: $(BUILD_DIR)/vf2.itb $(BUILD_DIR)/vf2go.bin
 
 .PHONY: fit
-fit: $(BUILD_DIR)/vf2.itb
+fit: $(BUILD_DIR)/vf2.itb $(BUILD_DIR)/vf2go.bin
 
 $(BUILD_DIR)/krnl.bin: $(TARGET)
 	@mkdir -p $(dir $@)
@@ -677,6 +677,17 @@ $(VF2_DTB): $(VF2_DTS) $(VF2_DTS_DEPS)
 $(BUILD_DIR)/vf2.itb: $(BUILD_DIR)/krnl.bin $(VF2_DTB) scripts/mkfit.py scripts/vf2.its.in
 	@mkdir -p $(dir $@)
 	FIT_FDT_LOAD_ADDR=$(FIT_FDT_LOAD_ADDR) python3 scripts/mkfit.py $(BUILD_DIR)/krnl.bin $(KRNL_BASE) $(VF2_DTB) $@ $(BUILD_DIR)/vf2.its
+
+# U-Boot `go` trampoline: keeps the DC8200/HDMI scanout alive, sets a0/a1 and
+# jumps to the kernel (avoids bootm's device teardown).
+GO_ADDR ?= 0x47000000
+$(BUILD_DIR)/vf2go.elf: hal/riscv64/visionfive2/go.S
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) -c $< -o $(BUILD_DIR)/vf2go.o
+	$(LD) -Ttext=$(GO_ADDR) -e _start -nostdlib -o $@ $(BUILD_DIR)/vf2go.o
+
+$(BUILD_DIR)/vf2go.bin: $(BUILD_DIR)/vf2go.elf
+	llvm-objcopy -O binary $< $@
 else ifeq ($(PLATFORM),milkv-duos)
 FIT_LOAD_ADDR ?= 0x80200000
 FIT_FDT_LOAD_ADDR ?= 0x81f00000
@@ -1133,7 +1144,7 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h blk/blk-srv/part
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(BLK_DRV_OBJS) $(USER_LIB)
 
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem tg3 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac $(USB_NET_DRVS)
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem tg3 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac dwmac-starfive $(USB_NET_DRVS)
 NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_WIFI_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)

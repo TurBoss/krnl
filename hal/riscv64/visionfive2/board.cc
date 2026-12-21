@@ -2,7 +2,279 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/platform.h"
 #include "../common/platform.h"
+#include "../../common/cmdline.h"
+#include "../../common/percpu.h"
+
+namespace {
+
+constexpr uint64_t kJh7110TimerHz = 4'000'000;
+constexpr uintptr_t kSysconPcie0 = 0x10240000ULL;
+
+hal::PlatformDevice g_vf2_platform_devices[16]{};
+uint32_t g_vf2_platform_device_count = 0;
+
+uint64_t vf2_timer_now() {
+    uint64_t t;
+    asm volatile("rdtime %0" : "=r"(t));
+    return t;
+}
+
+void vf2_delay_ms(uint32_t ms) {
+    const uint64_t deadline = vf2_timer_now() + kJh7110TimerHz * ms / 1000u;
+    while (static_cast<int64_t>(deadline - vf2_timer_now()) > 0) {}
+}
+
+// Write back the SiFive JH7110 L2 cache lines covering [start, start+bytes) so the
+// DC8200 scanout engine sees what the CPU wrote to the framebuffer.
+void vf2_flush_l2(uintptr_t start, size_t bytes) {
+    volatile uint64_t* flush64 = reinterpret_cast<volatile uint64_t*>(riscv::phys_ptr(0x2010000ULL + 0x200u));
+    const uintptr_t end = start + bytes;
+    if (bytes == 0) return;
+    asm volatile("fence iorw, iorw" ::: "memory");
+    for (uintptr_t line = start & ~uintptr_t{63}; line < end; line += 64) {
+        *flush64 = line;
+        // Each FLUSH64 command must complete before the next is written.
+        asm volatile("fence iorw, iorw" ::: "memory");
+    }
+}
+
+void vf2_cache_clean(hal::PhysAddr pa, size_t bytes) {
+    // U74's L1 D-cache is write-back and the ccache FLUSH64 command only
+    // writes back the shared L2. Sweep a scratch buffer larger than L1 so
+    // dirty framebuffer lines are evicted into L2 first, then clean L2.
+    static volatile uint8_t l1_evict[64u * 1024u];
+    for (size_t i = 0; i < sizeof(l1_evict); i += 64) {
+        l1_evict[i] = static_cast<uint8_t>(l1_evict[i] + 1u);
+    }
+    vf2_flush_l2(static_cast<uintptr_t>(pa), bytes);
+}
+
+void vf2_node(const hal::fdt::Node& n, riscv::Platform& hw) {
+    if (!n.has_compatible("starfive,jh7110-pcie")) return;
+    uint64_t addr = 0, size = 0;
+    // pcie0 (VL805 USB 3.0 xHCI) has its ECAM at 0x9_40000000; pcie1 is not used.
+    // U-Boot `pci enum` initializes the host, PHY, clocks and ATRs before `go`.
+    // Only touch the ECAM when the data link is already up: a read through an
+    // uninitialized PLDA ATR can stall the AXI bus forever.
+    const uint32_t link = *reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(kSysconPcie0 + 0x1b8u));
+    if (n.get_reg(0, addr, size) && addr == 0x940000000ULL && size >= (2ULL << 20) && (link & (1u << 5)) != 0) {
+        hw.ecam_base = static_cast<uintptr_t>(addr);
+        const uint64_t buses = size >> 20;
+        hw.ecam_buses = buses < 256u ? static_cast<uint32_t>(buses) : 256u;
+    }
+}
+
+bool vf2_gpu_probe() {
+    constexpr uintptr_t kSyscrg = 0x13020000ULL;
+    constexpr uintptr_t kPmu = 0x17030000ULL;
+    volatile uint32_t* syscrg = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(kSyscrg));
+    volatile uint32_t* pmu = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(kPmu));
+    // Clock gates in enable order: NOC_BUS_GPU_AXI, GPU_APB, GPU_RTC_TOGGLE,
+    // GPU_CORE_CLK, GPU_SYS_CLK. Only bit 31 is touched; muxes and dividers stay.
+    constexpr uint32_t kClockOffsets[5] = {0xC8u, 0xC0u, 0xC4u, 0xB8u, 0xBCu};
+    constexpr uint32_t kResetAssert = 0x2F8u;
+    constexpr uint32_t kResetStatus = 0x308u;
+    constexpr uint32_t kResetBits = (1u << 21) | (1u << 22);
+    constexpr uint32_t kGpuAPower = 1u << 2;
+
+    // Snapshot everything before any write so a failed probe can roll back.
+    uint32_t clocks[5];
+    for (uint32_t i = 0; i < 5; ++i) clocks[i] = syscrg[kClockOffsets[i] / 4u];
+    const uint32_t reset_prior = syscrg[kResetAssert / 4u];
+    const bool pmu_was_on = (pmu[0x80u / 4u] & kGpuAPower) != 0;
+
+    bool ok = true;
+    if (!pmu_was_on) {
+        pmu[0x0Cu / 4u] = kGpuAPower;
+        pmu[0x44u / 4u] = 0xFFu;
+        pmu[0x44u / 4u] = 0x05u;
+        pmu[0x44u / 4u] = 0x50u;
+        asm volatile("fence iorw, iorw" ::: "memory");
+        const uint64_t deadline = vf2_timer_now() + kJh7110TimerHz / 10u;
+        while ((pmu[0x80u / 4u] & kGpuAPower) == 0 &&
+               static_cast<int64_t>(deadline - vf2_timer_now()) > 0) {}
+        if ((pmu[0x80u / 4u] & kGpuAPower) == 0) ok = false;
+    }
+
+    if (ok) {
+        for (uint32_t i = 0; i < 5; ++i) {
+            const uint32_t index = kClockOffsets[i] / 4u;
+            syscrg[index] = syscrg[index] | 0x80000000u;
+        }
+        asm volatile("fence iorw, iorw" ::: "memory");
+
+        // Deassert APB/DOMA together in one read-modify-write.  As in the
+        // JH7110 reset driver, the status bits are set once the resets are
+        // released (opposite polarity to the assert register).
+        syscrg[kResetAssert / 4u] = syscrg[kResetAssert / 4u] & ~kResetBits;
+        const uint64_t deadline = vf2_timer_now() + kJh7110TimerHz / 10u;
+        while ((syscrg[kResetStatus / 4u] & kResetBits) != kResetBits &&
+               static_cast<int64_t>(deadline - vf2_timer_now()) > 0) {}
+        if ((syscrg[kResetStatus / 4u] & kResetBits) != kResetBits) ok = false;
+    }
+
+    if (!ok) {
+        syscrg[kResetAssert / 4u] = reset_prior;
+        for (uint32_t i = 0; i < 5; ++i) syscrg[kClockOffsets[i] / 4u] = clocks[i];
+        if (!pmu_was_on) {
+            pmu[0x10u / 4u] = kGpuAPower;
+            pmu[0x44u / 4u] = 0xFFu;
+            pmu[0x44u / 4u] = 0x0Au;
+            pmu[0x44u / 4u] = 0xA0u;
+            asm volatile("fence iorw, iorw" ::: "memory");
+            const uint64_t deadline = vf2_timer_now() + kJh7110TimerHz / 10u;
+            while ((pmu[0x80u / 4u] & kGpuAPower) != 0 &&
+                   static_cast<int64_t>(deadline - vf2_timer_now()) > 0) {}
+        }
+    }
+    asm volatile("fence iorw, iorw" ::: "memory");
+    return ok;
+}
+
+void vf2_devices(hal::BootInfo& boot) {
+    g_vf2_platform_device_count = 0;
+    const uint32_t existing = boot.platform_device_count < 12u ? boot.platform_device_count : 12u;
+    for (uint32_t i = 0; i < existing; ++i) {
+        g_vf2_platform_devices[g_vf2_platform_device_count++] = boot.platform_devices[i];
+    }
+    auto add_dev = [&](uint64_t phys, uint32_t size, uint32_t irq, uint32_t kind, uint32_t clock_khz, uint32_t flags) {
+        if (g_vf2_platform_device_count >= 16u) return;
+        hal::PlatformDevice& d = g_vf2_platform_devices[g_vf2_platform_device_count++];
+        d = {};
+        d.phys = phys;
+        d.size = size;
+        d.irq = irq;
+        d.kind = kind;
+        d.clock_khz = clock_khz;
+        d.flags = flags;
+    };
+    // SDIO1 (microSD) via generic DW-MMC in PIO-only mode (non-coherent JH7110)
+    add_dev(0x16020000ULL, 0x10000u, 75u, abi::kPlatformDwMmc, 50000u, 1u);
+    // GMAC0 via StarFive DWMAC
+    add_dev(0x16030000ULL, 0x10000u, 7u, abi::kPlatformStarFiveGmac, 0u, 0u);
+
+    const char* const cmdline = boot.cmdline;
+    if (cmdline && (hal::cmdline_has(cmdline, "vf2.gpu=1") || hal::cmdline_has(cmdline, "vf2.gpu"))) {
+        if (vf2_gpu_probe()) {
+            add_dev(0x18000000ULL, 0x100000u, 82u, abi::kPlatformPvrRogue, 0u, 0u);
+        }
+    }
+    boot.platform_devices = g_vf2_platform_devices;
+    boot.platform_device_count = g_vf2_platform_device_count;
+}
+
+// The JH7110 BootROM does not power-cycle the microSD card on a warm reset and
+// fails to re-read the SPL (dwmci_s: Response Timeout) if the kernel leaves the
+// card in 4-bit transfer mode.  Put the card back into its idle 1-bit state at
+// the 400 kHz identification clock and reset the SDIO1 controller before
+// triggering the watchdog.
+void vf2_sdio_idle() {
+    volatile uint32_t* const sdio =
+        reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x16020000ULL));
+    constexpr uint32_t kCtrl = 0x000u, kPwren = 0x004u, kClkdiv = 0x008u,
+                       kClksrc = 0x00cu, kClkena = 0x010u, kCtype = 0x018u,
+                       kCmdarg = 0x028u, kCmd = 0x02cu, kRintsts = 0x044u,
+                       kStatus = 0x048u, kUhsReg = 0x074u;
+    constexpr uint32_t kCtrlResetAll = 1u | 2u | 4u; // controller, FIFO, DMA
+    constexpr uint32_t kCmdStart = 1u << 31u, kCmdUseHold = 1u << 29u,
+                       kCmdUpdClk = 1u << 21u, kCmdSendInit = 1u << 15u,
+                       kCmdPrvDatWait = 1u << 13u;
+    constexpr uint32_t kRintCdone = 1u << 2u;
+    constexpr uint32_t kCmdErr = (1u << 8u) | (1u << 6u) | (1u << 1u); // RTO, RCRC, RE
+    constexpr uint32_t kStatusBusy = 1u << 9u;
+    constexpr uint32_t kClkenEnable = 1u, kClkenLowPwr = 1u << 16u;
+
+    auto wait_clear = [&](uint32_t off, uint32_t mask, uint32_t ms) {
+        const uint64_t end = vf2_timer_now() + kJh7110TimerHz * ms / 1000u;
+        while ((sdio[off / 4u] & mask) != 0u &&
+               static_cast<int64_t>(end - vf2_timer_now()) > 0) {}
+    };
+    auto update_clock = [&] {
+        sdio[kCmd / 4u] = kCmdPrvDatWait | kCmdUpdClk | kCmdStart;
+        wait_clear(kCmd, kCmdStart, 5u);
+    };
+
+    wait_clear(kStatus, kStatusBusy, 5u); // let a previous transfer finish
+    sdio[kClkena / 4u] = 0u;
+    sdio[kCtrl / 4u] = kCtrlResetAll;
+    wait_clear(kCtrl, kCtrlResetAll, 10u);
+
+    sdio[kPwren / 4u] = 1u;
+    sdio[kClksrc / 4u] = 0u;
+    sdio[kClkdiv / 4u] = 63u; // 50 MHz / (2 * 64) = 390 kHz identification clock
+    update_clock();
+    sdio[kClkena / 4u] = kClkenEnable | kClkenLowPwr;
+    update_clock();
+
+    sdio[kCtype / 4u] = 0u; // 1-bit bus
+    sdio[kUhsReg / 4u] = 0u;
+    vf2_delay_ms(2u); // like the block driver, let the card see a stable clock
+    sdio[kCmdarg / 4u] = 0u;
+    sdio[kRintsts / 4u] = 0xffffffffu;
+    // CMD0 (GO_IDLE_STATE) with SEND_INIT supplies the 80 initialization clocks
+    // and resets the card from 4-bit transfer to its idle 1-bit state.
+    sdio[kCmd / 4u] = kCmdStart | kCmdUseHold | kCmdPrvDatWait | kCmdSendInit;
+    const uint64_t end = vf2_timer_now() + kJh7110TimerHz / 20u; // 50 ms
+    while ((sdio[kRintsts / 4u] & (kRintCdone | kCmdErr)) == 0u &&
+           static_cast<int64_t>(end - vf2_timer_now()) > 0) {}
+    sdio[kRintsts / 4u] = 0xffffffffu;
+
+    sdio[kClkena / 4u] = 0u;
+    sdio[kCtrl / 4u] = kCtrlResetAll;
+    wait_clear(kCtrl, kCtrlResetAll, 10u);
+    asm volatile("fence iorw, iorw" ::: "memory");
+}
+
+void vf2_reboot() {
+    // OpenSBI's JH7110 cold reboot writes both the AXP15060 power-off and reset
+    // bits, which powers the board off instead. Use the JH7110 watchdog reset.
+    vf2_sdio_idle();
+    volatile uint32_t* syscrg = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x13020000ULL));
+    volatile uint32_t* wdt = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x13070000ULL));
+    syscrg[122] = syscrg[122] | 0x80000000u; // WDT APB clock gate
+    syscrg[123] = syscrg[123] | 0x80000000u; // WDT core clock gate
+    constexpr uint32_t kRstMask = (1u << 13) | (1u << 14); // WDT APB/CORE resets (group 3)
+    syscrg[0x304 / 4] &= ~kRstMask;
+    for (uint32_t i = 0; i < 100000u && (syscrg[0x314 / 4] & kRstMask) != kRstMask; ++i) {}
+    wdt[0xc00 / 4] = 0x1acce551u; // unlock
+    wdt[0x008 / 4] = 0x2u;        // reset enable
+    wdt[0x000 / 4] = 0x10000u;    // load count
+    wdt[0x00c / 4] = 1u;          // clear interrupt / reload
+    wdt[0x008 / 4] = 0x3u;        // enable counter + reset
+    for (;;) asm volatile("" ::: "memory");
+}
+
+bool vf2_pci_addr_valid(uint8_t bus, uint8_t slot) {
+    // pcie0's ECAM maps the root complex bus (0, root port at dev 0) and the link
+    // partner's bus (1, dev 0 only). PLDA config reads to absent slots never complete.
+    return (bus == 0 || bus == 1) ? slot == 0 : true;
+}
+
+bool vf2_framebuffer(hal::MemMap& mem, riscv::BootFb& fb) {
+    volatile uint32_t* dc = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(0x29400000ULL));
+    const uint32_t base = dc[0x1400 / 4];
+    const uint32_t stride = dc[0x1408 / 4];
+    const uint32_t hactive = dc[0x1430 / 4] & 0xFFFFu;
+    const uint32_t vactive = dc[0x1440 / 4] & 0xFFFFu;
+    if (base >= 0x40000000u && (base & 0xFFFu) == 0 && stride >= 640u * 4u &&
+        hactive >= 640u && hactive <= 3840u && vactive >= 480u && vactive <= 2160u &&
+        stride >= hactive * 4u) {
+        fb.phys = base;
+        // JH7110 maps RAM uncached at physical + 0x4_00000000; use it for
+        // CPU framebuffer mappings so scanout sees writes without flush races.
+        fb.uncached_phys = fb.phys + 0x400000000ULL;
+        fb.width = hactive;
+        fb.height = vactive;
+        fb.pitch = stride;
+        fb.bpp = 32;
+        mem.reserve(fb.phys, static_cast<uint64_t>(stride) * vactive);
+    }
+    return fb.phys != 0;
+}
+
+} // namespace
 
 // U-Boot may leave the device tree anywhere in RAM, so all of it is mapped.
 constinit const riscv::Board riscv::kBoard{
@@ -11,7 +283,13 @@ constinit const riscv::Board riscv::kBoard{
     .defaults = {.ram_base = 0x40000000, .ram_end = 0, .timer_hz = 4'000'000,
                  .uart = {.base = 0x10000000, .irq = 32, .shift = 2, .width = 4},
                  .plic_base = 0x0c000000, .plic_irqs = 136, .plic_context = 2, .ecam_base = 0, .ecam_buses = 0},
-    .node = nullptr,
-    .devices = nullptr,
+    .node = vf2_node,
+    .devices = vf2_devices,
     .rtc_secs = nullptr,
+    .framebuffer = vf2_framebuffer,
+    .cache_clean = vf2_cache_clean,
+    .pci_addr_valid = vf2_pci_addr_valid,
+    .reboot = vf2_reboot,
+    .hide_pci_rc_bars = true,
+    .uncached_dram_offset = 0x400000000ULL,
 };

@@ -184,6 +184,12 @@ struct Scan {
         }, abi::kPlatformBcmGenet);
         usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& dev) {
             if (!known(NicBus::kPlatform, i + 1u)) {
+                if (NicDev* nic = probe_starfive_gmac(ring, dev, i)) add(nic, NicBus::kPlatform, i + 1u);
+            }
+            return true;
+        }, abi::kPlatformStarFiveGmac);
+        usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& dev) {
+            if (!known(NicBus::kPlatform, i + 1u)) {
                 if (NicDev* nic = probe_brcmfmac_sdio(ring, dev)) add(nic, NicBus::kPlatform, i + 1u);
             }
             return true;
