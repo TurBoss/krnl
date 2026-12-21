@@ -2017,6 +2017,211 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
     }
 }
 
+bool glob_match(const char* pat, size_t plen, const char* str, size_t slen) {
+    size_t pi = 0, si = 0, star_p = ~size_t{0}, star_s = 0;
+    while (si < slen) {
+        if (pi < plen && pat[pi] == '*') {
+            star_p = pi++;
+            star_s = si;
+        } else if (pi < plen && pat[pi] == '?') {
+            ++pi;
+            ++si;
+        } else if (pi < plen && pat[pi] == '[') {
+            size_t j = pi + 1;
+            const bool neg = (j < plen && (pat[j] == '!' || pat[j] == '^'));
+            if (neg) ++j;
+            bool matched = false;
+            const unsigned char c = static_cast<unsigned char>(str[si]);
+            bool first = true;
+            while (j < plen && (first || pat[j] != ']')) {
+                first = false;
+                if (j + 2 < plen && pat[j + 1] == '-' && pat[j + 2] != ']') {
+                    if (c >= static_cast<unsigned char>(pat[j]) && c <= static_cast<unsigned char>(pat[j + 2])) matched = true;
+                    j += 3;
+                } else {
+                    if (c == static_cast<unsigned char>(pat[j])) matched = true;
+                    ++j;
+                }
+            }
+            if (j < plen && pat[j] == ']' && (matched != neg)) {
+                pi = j + 1;
+                ++si;
+            } else if (star_p != ~size_t{0}) {
+                pi = star_p + 1;
+                si = ++star_s;
+            } else {
+                return false;
+            }
+        } else if (pi < plen && pat[pi] == str[si]) {
+            ++pi;
+            ++si;
+        } else if (star_p != ~size_t{0}) {
+            pi = star_p + 1;
+            si = ++star_s;
+        } else {
+            return false;
+        }
+    }
+    while (pi < plen && pat[pi] == '*') ++pi;
+    return pi == plen;
+}
+
+bool append_quoted_word(ShBuf& out, size_t& olen, const char* s, size_t n) {
+    bool need_q = (n == 0);
+    for (size_t i = 0; i < n && !need_q; ++i) {
+        const char c = s[i];
+        if (c == ' ' || c == '\t' || c == '\'' || c == '"' || c == '\\' ||
+            c == '|' || c == '<' || c == '>' || c == '&' || c == ';' ||
+            c == '*' || c == '?' || c == '[' || c == '$') {
+            need_q = true;
+        }
+    }
+    if (!need_q) {
+        if (!out.reserve(olen + n + 2)) return false;
+        __builtin_memcpy(out.p + olen, s, n);
+        olen += n;
+        return true;
+    }
+    if (!out.reserve(olen + 2)) return false;
+    out.p[olen++] = '\'';
+    for (size_t i = 0; i < n; ++i) {
+        if (s[i] == '\'') {
+            if (!out.reserve(olen + 5)) return false;
+            __builtin_memcpy(out.p + olen, "'\\''", 4);
+            olen += 4;
+        } else {
+            if (!out.reserve(olen + 2)) return false;
+            out.p[olen++] = s[i];
+        }
+    }
+    if (!out.reserve(olen + 2)) return false;
+    out.p[olen++] = '\'';
+    return true;
+}
+
+bool expand_globs(abi::IoRing& ring, const char* src, ShBuf& out) {
+    size_t olen = 0;
+    if (!out.reserve(usr::cstr_len(src) + 1)) return false;
+    size_t i = 0;
+    while (src[i] != '\0') {
+        while (src[i] == ' ' || src[i] == '\t') {
+            if (!out.reserve(olen + 2)) return false;
+            out.p[olen++] = src[i++];
+        }
+        if (src[i] == '\0') break;
+        if (src[i] == '|' || src[i] == '<' || src[i] == '>' || src[i] == '&') {
+            if (!out.reserve(olen + 2)) return false;
+            out.p[olen++] = src[i++];
+            continue;
+        }
+        const size_t wstart = i;
+        bool sq = false, dq = false, has_glob = false;
+        ShText unq;
+        size_t ulen = 0;
+        while (src[i] != '\0') {
+            const char c = src[i];
+            if (!sq && !dq && (c == ' ' || c == '\t' || c == '|' || c == '<' || c == '>' || c == '&')) break;
+            if (c == '\\' && !sq && src[i + 1] != '\0') {
+                if (!unq.reserve(ulen + 2)) return false;
+                unq.p[ulen++] = src[i + 1];
+                i += 2;
+                continue;
+            }
+            if (c == '\'' && !dq) { sq = !sq; ++i; continue; }
+            if (c == '"' && !sq) { dq = !dq; ++i; continue; }
+            if (!sq && !dq && (c == '*' || c == '?' || c == '[')) has_glob = true;
+            if (!unq.reserve(ulen + 2)) return false;
+            unq.p[ulen++] = c;
+            ++i;
+        }
+        const size_t wlen = i - wstart;
+        if (!has_glob || ulen == 0) {
+            if (!out.reserve(olen + wlen + 2)) return false;
+            __builtin_memcpy(out.p + olen, src + wstart, wlen);
+            olen += wlen;
+            continue;
+        }
+        unq.p[ulen] = '\0';
+        size_t slash = ~size_t{0};
+        for (size_t k = 0; k < ulen; ++k) if (unq.p[k] == '/') slash = k;
+        ShText dir;
+        const char* pat = unq.p;
+        size_t plen = ulen;
+        const char* pfx = "";
+        size_t pfx_len = 0;
+        if (slash != ~size_t{0}) {
+            if (slash == 0) {
+                if (!dir.assign("/", 1)) return false;
+            } else {
+                if (!dir.assign(unq.p, slash)) return false;
+            }
+            pfx = unq.p;
+            pfx_len = slash + 1;
+            pat = unq.p + slash + 1;
+            plen = ulen - slash - 1;
+        } else {
+            if (!dir.assign(".", 1)) return false;
+        }
+        usr::Vec<char> listing;
+        usr::Vec<size_t> moff, mlen;
+        if (plen > 0 && usr::read_all(ring, dir.p, listing) && !listing.empty()) {
+            const char* lp = listing.data();
+            const size_t lsz = listing.size();
+            for (size_t p = 0; p < lsz;) {
+                while (p < lsz && lp[p] == '\0') ++p;
+                if (p >= lsz) break;
+                const size_t st = p;
+                while (p < lsz && lp[p] != '\0') ++p;
+                size_t el = p - st;
+                if (el > 0 && lp[st + el - 1] == '/') --el;
+                if (el == 0) continue;
+                if (lp[st] == '.' && pat[0] != '.') continue;
+                if (glob_match(pat, plen, lp + st, el)) {
+                    (void)moff.push(st);
+                    (void)mlen.push(el);
+                }
+            }
+            // Insertion sort matches in byte order (POSIX).
+            for (size_t a = 1; a < moff.size(); ++a) {
+                const size_t ao = moff[a], al = mlen[a];
+                size_t b = a;
+                while (b > 0) {
+                    const size_t bo = moff[b - 1], bl = mlen[b - 1];
+                    const size_t mn = al < bl ? al : bl;
+                    const int cmp = __builtin_memcmp(lp + bo, lp + ao, mn);
+                    if (cmp < 0 || (cmp == 0 && bl <= al)) break;
+                    moff[b] = bo;
+                    mlen[b] = bl;
+                    --b;
+                }
+                moff[b] = ao;
+                mlen[b] = al;
+            }
+        }
+        if (moff.empty()) {
+            if (!out.reserve(olen + wlen + 2)) return false;
+            __builtin_memcpy(out.p + olen, src + wstart, wlen);
+            olen += wlen;
+        } else {
+            ShText full;
+            for (size_t m = 0; m < moff.size(); ++m) {
+                if (m > 0) {
+                    if (!out.reserve(olen + 2)) return false;
+                    out.p[olen++] = ' ';
+                }
+                if (!full.reserve(pfx_len + mlen[m] + 1)) return false;
+                if (pfx_len) __builtin_memcpy(full.p, pfx, pfx_len);
+                __builtin_memcpy(full.p + pfx_len, listing.data() + moff[m], mlen[m]);
+                full.p[pfx_len + mlen[m]] = '\0';
+                if (!append_quoted_word(out, olen, full.p, pfx_len + mlen[m])) return false;
+            }
+        }
+    }
+    if (!out.reserve(olen + 1)) return false;
+    out.p[olen] = '\0';
+    return true;
+}
+
 void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                    uint32_t shm_id, char* shm_buf, const char* cmdline) {
     auto find_kw = [](const char* s, const char* kw) -> const char* {
@@ -2235,7 +2440,7 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
 
     size_t i = 0;
     int prev_op = 0; // 0 = start, 1 = ';', 2 = '&&', 3 = '||'
-    ShText seg, expanded, plain;
+    ShText seg, expanded, globbed, plain;
     while (cmdline[i] != '\0') {
         while (cmdline[i] == ' ' || cmdline[i] == '\t') ++i;
         if (cmdline[i] == '\0' || cmdline[i] == '#') break;
@@ -2279,12 +2484,13 @@ void run_cmd_chain(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                  (prev_op == 3 && g_last_status != 0));
         if (should_run && sl > 0) {
             if (!expand_vars(ring, shm_id, shm_buf, seg.p, expanded, true) ||
-                !plain.reserve(usr::cstr_len(expanded.p) + 1)) { g_last_status = 1; return; }
-            const char* src = expanded.p;
+                !expand_globs(ring, expanded.p, globbed) ||
+                !plain.reserve(usr::cstr_len(globbed.p) + 1)) { g_last_status = 1; return; }
+            const char* src = globbed.p;
             char* dst = plain.p;
             if (!sh_word(src, dst, false)) { g_last_status = 2; return; }
             *dst = '\0';
-            run_cmd_single(ring, cons_fd, ticks_fd, shm_id, shm_buf, plain.p, expanded.p);
+            run_cmd_single(ring, cons_fd, ticks_fd, shm_id, shm_buf, plain.p, globbed.p);
         }
         prev_op = next_op;
     }
