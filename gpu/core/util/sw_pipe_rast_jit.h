@@ -38,4 +38,17 @@ struct Tex2dArgs {
 using Tex2dFn = void (*)(const Tex2dArgs* args);
 Tex2dFn lookup_tex2d(PipeFmt fmt, bool linear, abi::PipeWrap ws, abi::PipeWrap wt, bool rect);
 
+// Native JIT AoS->SoA vertex attribute fetcher (up to 16 vertices per batch).
+struct VFetchArgs {
+    const uint8_t* base;
+    uint64_t size;
+    const uint32_t* vids;
+    uint32_t offset;
+    uint32_t stride;
+    uint32_t n;
+    ip::Reg* dst;
+};
+using VFetchFn = void (*)(const VFetchArgs* args);
+VFetchFn lookup_vfetch(PipeFmt fmt);
+
 } // namespace gpu::sw::detail::jit_rop

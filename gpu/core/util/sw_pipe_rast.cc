@@ -5,6 +5,9 @@
 #include "core/util/sw_pipe_priv.h"
 #include "core/util/sw_pipe_rast_jit.h"
 
+#include <pthread.h>
+#include <unistd.h>
+
 namespace gpu::sw::detail {
 
 // ---------------------------------------------------------------------------------------------
@@ -502,46 +505,148 @@ void Ctx::raster(Tri& t) {
     // come from divisions with a margin: quads outside of that part take the exact test.
     constexpr double kMargin = 1.0 / 64;
     const double xmax = px1 - ox;
-    for (int32_t qy = oy; qy <= py1; qy += 2) {
-        const uint32_t ym = (qy >= py0 ? 0x3u : 0u) | (qy + 1 <= py1 ? 0xcu : 0u);
-        double lo = 0.0, hi = xmax, ilo = 0.0, ihi = xmax;
-        VD row[3];
-        for (int k = 0; k < 3; ++k) {
-            const double c = e0[k] + (qy - oy) * sys[k], d = thr[k] - c, up = sys[k] > 0 ? sys[k] : 0.0, dn = sys[k] < 0 ? sys[k] : 0.0;
-            row[k] = c + step[k];
-            if (isx[k] > 0) {
-                const double any = (d - up) * isx[k] - 1.0 - kMargin, all = (d - dn) * isx[k] + kMargin;
-                lo = any > lo ? any : lo, ilo = all > ilo ? all : ilo;
-            } else if (isx[k] < 0) {
-                const double any = (d - up) * isx[k] + kMargin, all = (d - dn) * isx[k] - 1.0 - kMargin;
-                hi = any < hi ? any : hi, ihi = all < ihi ? all : ihi;
-            } else if (c + up < thr[k]) {
-                hi = -1.0;
-            } else if (c + dn < thr[k]) {
-                ihi = -1.0;
+
+    auto run_band = [&](int32_t y_start, int32_t y_end, ip::Machine& wf, Frags& wfrags, bool is_main) {
+        for (int32_t qy = y_start; qy <= y_end; qy += 2) {
+            const uint32_t ym = (qy >= py0 ? 0x3u : 0u) | (qy + 1 <= py1 ? 0xcu : 0u);
+            double lo = 0.0, hi = xmax, ilo = 0.0, ihi = xmax;
+            VD row[3];
+            for (int k = 0; k < 3; ++k) {
+                const double c = e0[k] + (qy - oy) * sys[k], d = thr[k] - c, up = sys[k] > 0 ? sys[k] : 0.0, dn = sys[k] < 0 ? sys[k] : 0.0;
+                row[k] = c + step[k];
+                if (isx[k] > 0) {
+                    const double any = (d - up) * isx[k] - 1.0 - kMargin, all = (d - dn) * isx[k] + kMargin;
+                    lo = any > lo ? any : lo, ilo = all > ilo ? all : ilo;
+                } else if (isx[k] < 0) {
+                    const double any = (d - up) * isx[k] + kMargin, all = (d - dn) * isx[k] - 1.0 - kMargin;
+                    hi = any < hi ? any : hi, ihi = all < ihi ? all : ihi;
+                } else if (c + up < thr[k]) {
+                    hi = -1.0;
+                } else if (c + dn < thr[k]) {
+                    ihi = -1.0;
+                }
+            }
+            if (lo > hi) continue;
+            const int32_t x0 = int32_t(lo) & ~1, x1 = int32_t(hi), i1 = ihi < 0 ? -1 : int32_t(ihi), i0 = ilo > xmax ? x1 + 1 : int32_t(fm::trunc_d(ilo)) + 1;
+            // Count spans outside the inner fragment loop. Small draws never
+            // need to call the server or read a clock.
+            if (is_main && progress && (raster_pixels += 2u * (x1 - x0 + 1)) >= (1u << 19)) {
+                progress();
+                raster_pixels = 0;
+            }
+            for (int32_t x = x0; x <= x1; x += 2) {
+                const int32_t qx = ox + x;
+                uint32_t cov = ((qx >= px0 ? 0x5u : 0u) | (qx + 1 <= px1 ? 0xau : 0u)) & ym;
+                const VD e0x = row[0] + x * sxs[0], e2x = row[2] + x * sxs[2];
+                if (x < i0 || x > i1) {
+                    const VL in = (e0x >= thr[0]) & (row[1] + x * sxs[1] >= thr[1]) & (e2x >= thr[2]);
+                    cov &= vbits(__builtin_convertvector(in, VI));
+                    if (!cov) continue;
+                }
+                const VF b1 = __builtin_convertvector(e2x, VF) * inv, b2 = __builtin_convertvector(e0x, VF) * inv;
+                if (is_main) quad(t, s, qx, qy, cov, b1, b2);
+                else quad_w(t, s, qx, qy, cov, b1, b2, wf, wfrags);
             }
         }
-        if (lo > hi) continue;
-        const int32_t x0 = int32_t(lo) & ~1, x1 = int32_t(hi), i1 = ihi < 0 ? -1 : int32_t(ihi), i0 = ilo > xmax ? x1 + 1 : int32_t(fm::trunc_d(ilo)) + 1;
-        // Count spans outside the inner fragment loop. Small draws never
-        // need to call the server or read a clock.
-        if (progress && (raster_pixels += 2u * (x1 - x0 + 1)) >= (1u << 19)) {
-            progress();
-            raster_pixels = 0;
+        if (wfrags.n) {
+            if (is_main) flush(t, s);
+            else flush_w(t, s, wf, wfrags);
         }
-        for (int32_t x = x0; x <= x1; x += 2) {
-            const int32_t qx = ox + x;
-            uint32_t cov = ((qx >= px0 ? 0x5u : 0u) | (qx + 1 <= px1 ? 0xau : 0u)) & ym;
-            const VD e0x = row[0] + x * sxs[0], e2x = row[2] + x * sxs[2];
-            if (x < i0 || x > i1) {
-                const VL in = (e0x >= thr[0]) & (row[1] + x * sxs[1] >= thr[1]) & (e2x >= thr[2]);
-                cov &= vbits(__builtin_convertvector(in, VI));
-                if (!cov) continue;
+    };
+
+    // SMP band-parallel rasterization for large triangles: disjoint 2-pixel-aligned Y bands
+    // eliminate all framebuffer/depth-buffer races without locks.
+    static int32_t cached_ncpus = 0;
+    if (!cached_ncpus) {
+        const long n = sysconf(_SC_NPROCESSORS_ONLN);
+        cached_ncpus = n > 4 ? 4 : (n > 1 ? static_cast<int32_t>(n) : 1);
+    }
+    const int32_t n_qrows = ((py1 - oy) >> 1) + 1;
+    const bool can_smp = cached_ncpus > 1 && n_qrows >= 32 && (px1 - px0 + 1) >= 64 && !progress && !samples && !fs_count && (!fsp || !ip::info(fsp).stores);
+    if (!can_smp) {
+        run_band(oy, py1, fsm, frags, true);
+        return;
+    }
+
+    struct WorkerInterpCtx {
+        const Ctx* ctx;
+        const Setup* qs;
+        const Frags* frags;
+        const ip::Machine* fsm;
+    };
+    auto worker_interp_fn = [](void* user, shader::Op op, uint32_t input, const ip::Reg* at, ip::Reg* dst) {
+        const auto& w = *static_cast<const WorkerInterpCtx*>(user);
+        const Ctx& c = *w.ctx;
+        const FsIn* in = nullptr;
+        for (const FsIn& i : c.fins)
+            if (i.reg == input) in = &i;
+        if (!in || in->kind != kFsVary || !at) return;
+        const float* pl = c.planes.data() + in->plane;
+        const uint32_t g = w.fsm->group();
+        for (uint32_t l = 0; l < 4; ++l) {
+            float dx = -c.msx, dy = -c.msy;
+            if (op == shader::Op::kInterpO) {
+                dx += f(at->v[0][l]), dy += c.fc.scale < 0.0f ? -f(at->v[1][l]) : f(at->v[1][l]);
+            } else if (c.ms) {
+                const float* p = pipe::sample_positions(c.nsamples)[at->v[0][l] & (c.nsamples - 1)];
+                dx += p[0] - 0.5f, dy += p[1] - 0.5f;
             }
-            quad(t, s, qx, qy, cov, __builtin_convertvector(e2x, VF) * inv, __builtin_convertvector(e0x, VF) * inv);
+            float w1 = w.frags->b1[g][l] + dx * w.qs->b1x + dy * w.qs->b1y;
+            float w2 = w.frags->b2[g][l] + dx * w.qs->b2x + dy * w.qs->b2y;
+            if (!in->np) {
+                const float l1 = w1 * w.qs->q1, l2 = w2 * w.qs->q2, is = 1.0f / ((1.0f - w1 - w2) * w.qs->q0 + l1 + l2);
+                w1 = l1 * is, w2 = l2 * is;
+            }
+            for (uint32_t comp = 0; comp < 4; ++comp) dst->v[comp][l] = u(pl[3 * comp] + w1 * pl[3 * comp + 1] + w2 * pl[3 * comp + 2]);
+        }
+    };
+
+    struct BandJob {
+        decltype(run_band)* fn;
+        const Ctx* ctx;
+        const Setup* s;
+        int32_t y0, y1;
+        ip::Machine wf;
+        Frags wfrags{};
+        WorkerInterpCtx ictx{};
+        pthread_t tid{};
+        bool spawned = false;
+    };
+    const int32_t nt = cached_ncpus;
+    BandJob jobs[4];
+    for (int32_t i = 1; i < nt; ++i) {
+        const int32_t r0 = (i * n_qrows) / nt;
+        const int32_t r1 = ((i + 1) * n_qrows) / nt - 1;
+        if (r0 > r1) continue;
+        jobs[i].fn = &run_band;
+        jobs[i].ctx = this;
+        jobs[i].s = &s;
+        jobs[i].y0 = oy + 2 * r0;
+        jobs[i].y1 = oy + 2 * r1;
+        if (!fsp || jobs[i].wf.clone_from(fsm)) {
+            if (fsp) {
+                jobs[i].ictx = {this, &s, &jobs[i].wfrags, &jobs[i].wf};
+                jobs[i].wf.set_interp(worker_interp_fn, &jobs[i].ictx);
+            }
+            auto entry = [](void* arg) -> void* {
+                auto* j = static_cast<BandJob*>(arg);
+                (*j->fn)(j->y0, j->y1, j->wf, j->wfrags, false);
+                return nullptr;
+            };
+            if (pthread_create(&jobs[i].tid, nullptr, entry, &jobs[i]) == 0) jobs[i].spawned = true;
         }
     }
-    if (frags.n) flush(t, s);
+
+    // Main thread executes band 0 (and any band that failed to spawn).
+    const int32_t r0_end = n_qrows / nt - 1;
+    if (r0_end >= 0) run_band(oy, oy + 2 * r0_end, fsm, frags, true);
+    for (int32_t i = 1; i < nt; ++i) {
+        if (jobs[i].spawned) {
+            pthread_join(jobs[i].tid, nullptr);
+        } else if (jobs[i].fn) {
+            run_band(jobs[i].y0, jobs[i].y1, fsm, frags, true);
+        }
+    }
 }
 
 // Depth is clamped for the test and the buffer only, gl_FragCoord.z is not (GL 4.6 section 17.3.6)
@@ -710,6 +815,143 @@ void Ctx::output(const Tri& t, uint32_t g, uint32_t mask) {
     for (uint32_t i = 0; i < nrt; ++i) {
         const Rt& r = rt[i];
         r.quad(r, r.base + uint64_t(qy) * r.pitch + uint64_t(qx) * r.bpp, r.pitch, fs_out(r.out, g), src1 != kNone ? fs_out(src1, g) : fs_out(r.out, g), mask);
+    }
+}
+
+void Ctx::quad_w(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2, ip::Machine& wf, Frags& wfrags) const {
+    const pipe::Raster& rs = st->rs;
+    float* const aa_cov = wfrags.aa[wfrags.n];
+    if (t.aa) {
+        for (uint32_t l = 0; l < 4; ++l)
+            if (aa_cov[l] = 1.0f; cov >> l & 1 && !(aa_cov[l] = t.kind == kPrimPoint ? point_coverage(t, qx + int32_t(l & 1), qy + int32_t(l >> 1))
+                                                                   : line_coverage(t, rs, qx + int32_t(l & 1), qy + int32_t(l >> 1))))
+                cov &= ~(1u << l);
+    } else if (t.kind == kPrimTri && (rs.flags & abi::kPipeRsPolyStipple)) {
+        for (uint32_t l = 0; l < 4; ++l) {
+            const int32_t x = qx + int32_t(l & 1), y = qy + int32_t(l >> 1), gy = fc_lower ? fbh - 1 - y : y;
+            if (!(rs.poly_stipple[gy & 31] >> (31 - (x & 31)) & 1)) cov &= ~(1u << l);
+        }
+    }
+    if (!cov) return;
+    const uint32_t g = wfrags.n;
+    float* const z = wfrags.z[g];
+    const VF zv = s.z0 + b1 * s.dz1 + b2 * s.dz2;
+    __builtin_memcpy(z, &zv, 16);
+    uint32_t mask = cov;
+    if (early && !(mask = depth_stencil(z, qx, qy, mask, t.front))) return;
+    if (!fsp) return;
+    __builtin_memcpy(wfrags.b1[g], &b1, 16), __builtin_memcpy(wfrags.b2[g], &b2, 16);
+    wfrags.x[g] = qx, wfrags.y[g] = qy, wfrags.mask |= mask << (ip::kLanes * g);
+    if (++wfrags.n == ip::kGroups) flush_w(t, s, wf, wfrags);
+}
+
+void Ctx::flush_w(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrags) const {
+    const uint32_t n = wfrags.n;
+    uint32_t live = wfrags.mask;
+    wfrags.n = wfrags.mask = 0;
+    alignas(16) float wi[ip::kGroups][4];
+    bool jit_interped = false;
+    if (varying) {
+        uint32_t nv = 0, np_mask = 0;
+        ip::Reg* dst_regs[32];
+        for (const FsIn& in : fins) {
+            if (in.kind == kFsVary && nv < 32) {
+                if (in.np) np_mask |= 1u << nv;
+                dst_regs[nv++] = wf.in(in.reg);
+            }
+        }
+        if (nv > 0 && nv <= 32) {
+            if (jit_rop::InterpFn ifn = jit_rop::lookup_interp(nv, np_mask)) {
+                jit_rop::InterpArgs ia{&wfrags.b1[0][0], &wfrags.b2[0][0], &wi[0][0], planes.data(), dst_regs, s.q0, s.q1, s.q2, n};
+                ifn(&ia);
+                jit_interped = true;
+            }
+        }
+    }
+    VF b1[ip::kGroups], b2[ip::kGroups], p1[ip::kGroups], p2[ip::kGroups];
+    for (uint32_t g = 0; g < n && varying && !jit_interped; ++g) {
+        __builtin_memcpy(&b1[g], wfrags.b1[g], 16), __builtin_memcpy(&b2[g], wfrags.b2[g], 16);
+        const VF l1 = b1[g] * s.q1, l2 = b2[g] * s.q2, sum = (1.0f - b1[g] - b2[g]) * s.q0 + l1 + l2, is = 1.0f / sum;
+        p1[g] = l1 * is, p2[g] = l2 * is;
+        __builtin_memcpy(wi[g], &sum, 16);
+    }
+    const float* pl = planes.data();
+    for (const FsIn& in : fins) {
+        ip::Reg* const r = wf.in(in.reg);
+        switch (in.kind) {
+        case kFsVary: {
+            if (jit_interped) {
+                pl += 12;
+                break;
+            }
+            const VF* w1 = in.np ? b1 : p1;
+            const VF* w2 = in.np ? b2 : p2;
+            for (uint32_t c = 0; c < 4; ++c, pl += 3)
+                for (uint32_t g = 0; g < n && (pl[1] != 0.0f || pl[2] != 0.0f); ++g) {
+                    const VF v = pl[0] + w1[g] * pl[1] + w2[g] * pl[2];
+                    __builtin_memcpy(r[g].v[c], &v, 16);
+                }
+            break;
+        }
+        case kFsFragCoord:
+            for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
+                const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
+                const float y = static_cast<float>(wfrags.y[g] + int32_t(l >> 1)) + 0.5f + (per_sample ? msy : 0.0f);
+                r[g].v[0][l] = u(static_cast<float>(wfrags.x[g] + int32_t(l & 1)) + 0.5f + (per_sample ? msx : 0.0f));
+                r[g].v[1][l] = u(fc.scale * y + fc.offset);
+                r[g].v[2][l] = u(wfrags.z[g][l]), r[g].v[3][l] = u(wi[g][l]);
+            }
+            break;
+        case kFsHelper:
+            for (uint32_t k = 0; k < n * ip::kLanes; ++k)
+                for (auto& c : r[k / ip::kLanes].v) c[k % ip::kLanes] = live >> k & 1 ? 0u : ~0u;
+            break;
+        case kFsPointCoord:
+            for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
+                const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
+                r[g].v[0][l] = 0, r[g].v[1][l] = 0, r[g].v[2][l] = 0, r[g].v[3][l] = u(1.0f);
+            }
+            break;
+        default: break;
+        }
+    }
+    if (!fs_pass) live &= wf.run(fs_all ? (1u << n * ip::kLanes) - 1 : live, true);
+    for (uint32_t g = 0; g < n; ++g)
+        if (const uint32_t mask = live >> (ip::kLanes * g) & ip::kAllLanes) output_w(t, g, mask, wf, wfrags);
+}
+
+void Ctx::output_w(const Tri& t, uint32_t g, uint32_t mask, ip::Machine& wf, Frags& wfrags) const {
+    const int32_t qx = wfrags.x[g], qy = wfrags.y[g];
+    float* const z = wfrags.z[g];
+    if (smask != kNone)
+        for (uint32_t l = 0; l < 4; ++l)
+            if (!(fs_out_w(wf, smask, g).v[0][l] >> sample & 1)) mask &= ~(1u << l);
+    if (ms_alpha >= 0.0f && color0 != kNone)
+        for (uint32_t l = 0; l < 4; ++l)
+            if (!(f(fs_out_w(wf, color0, g).v[3][l]) >= ms_alpha)) mask &= ~(1u << l);
+    if (!mask) return;
+    if (depth_out != kNone) {
+        const ip::Reg& d = fs_out_w(wf, depth_out, g);
+        for (uint32_t l = 0; l < 4; ++l) z[l] = f(d.v[0][l]);
+    }
+    if (ds_on && !early && !(mask = depth_stencil(z, qx, qy, mask, t.front))) return;
+    if (t.aa)
+        for (uint32_t i = 0; i < nrt; ++i) {
+            bool seen = false;
+            for (uint32_t j = 0; j < i; ++j) seen = seen || rt[j].out == rt[i].out;
+            if (seen) continue;
+            ip::Reg& c = fs_out_w(wf, rt[i].out, g);
+            for (uint32_t l = 0; l < 4; ++l) c.v[3][l] = u(f(c.v[3][l]) * wfrags.aa[g][l]);
+        }
+    if (st->ms.alpha_to_one)
+        for (uint32_t i = 0; i < nrt; ++i)
+            for (uint32_t l = 0; l < 4; ++l) fs_out_w(wf, rt[i].out, g).v[3][l] = u(1.0f);
+    if (st->ms.alpha_to_one && src1 != kNone)
+        for (uint32_t& a : fs_out_w(wf, src1, g).v[3]) a = u(1.0f);
+    for (uint32_t i = 0; i < nrt; ++i) {
+        const Rt& r = rt[i];
+        r.quad(r, r.base + uint64_t(qy) * r.pitch + uint64_t(qx) * r.bpp, r.pitch, fs_out_w(wf, r.out, g),
+               src1 != kNone ? fs_out_w(wf, src1, g) : fs_out_w(wf, r.out, g), mask);
     }
 }
 

@@ -589,10 +589,12 @@ Program* create(const Module& m) {
 }
 
 void destroy(Program* p) {
+#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
     if (p && p->jit) {
         jit::destroy(p->jit);
         p->jit = nullptr;
     }
+#endif
     gpu::destroy(p);
 }
 
@@ -650,6 +652,18 @@ void Machine::start(uint32_t lanes, bool quad, bool barriers) {
 bool Machine::fork(Context& c) const {
     c.s = s_;
     return c.file.copy_from(file_) && c.stack.copy_from(stack_);
+}
+
+bool Machine::clone_from(const Machine& src) {
+    s_ = src.s_;
+    mem_ = src.mem_, mem_user_ = src.mem_user_;
+    interp_ = src.interp_, interp_user_ = src.interp_user_;
+    emit_ = src.emit_, emit_user_ = src.emit_user_;
+    p_ = src.p_;
+    in_base_ = src.in_base_, out_base_ = src.out_base_, executed_ = 0, group_ = 0, inputs_ = src.inputs_;
+    patch_ = src.patch_;
+    tex_ = src.tex_, tex_user_ = src.tex_user_;
+    return file_.copy_from(src.file_) && uni_.copy_from(src.uni_) && stack_.copy_from(src.stack_);
 }
 
 void Machine::swap(Context& c) {

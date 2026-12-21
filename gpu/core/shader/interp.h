@@ -144,6 +144,7 @@ public:
     };
     bool fork(Context& c) const; // a copy of the current registers
     void swap(Context& c);
+    bool clone_from(const Machine& src); // independent worker copy for SMP rasterization
 
     // Executed instruction count of the last run (for tests and statistics).
     uint32_t executed() const { return executed_; }

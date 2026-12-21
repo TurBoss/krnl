@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/util/sw_pipe_priv.h"
+#include "core/util/sw_pipe_rast_jit.h"
 
 namespace gpu::sw::detail {
 
@@ -54,6 +55,13 @@ void Ctx::shade(const int32_t* slots, const uint32_t* vids, uint32_t n) {
     }
     for (const VsIn& in : vins) {
         ip::Reg* const r = vm.in(in.reg);
+        if (in.kind == kInFetch && !in.divisor && in.base) {
+            if (jit_rop::VFetchFn vfn = jit_rop::lookup_vfetch(in.fmt)) {
+                jit_rop::VFetchArgs va{in.base, in.size, vids, in.offset, in.stride, n, r};
+                vfn(&va);
+                continue;
+            }
+        }
         for (uint32_t l = 0; l < n; ++l) {
             uint32_t v[4];
             switch (in.kind) {

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/fmt2d.h"
+#include <stddef.h>
 #include <stdint.h>
 
 namespace gpu::sw2d::jit {
@@ -20,6 +21,8 @@ enum Flags : uint16_t {
     kFlagMskSampled = 1 << 6,
     kFlagMskLinear = 1 << 7,
     kFlagTextBg = 1 << 8,
+    kFlagSrcInBounds = 1 << 9,
+    kFlagMskInBounds = 1 << 10,
 };
 
 struct SpanArgs {
@@ -47,5 +50,11 @@ using SpanFn = void (*)(const SpanArgs* args);
 // Returns a cached (or freshly JIT-compiled) native span kernel for the given
 // (op, dst_fmt, src_fmt, mask_fmt, flags) specialization.
 SpanFn lookup_or_compile(abi::CompOp op, abi::Fmt2d dst_fmt, abi::Fmt2d src_fmt, abi::Fmt2d mask_fmt, uint16_t flags);
+
+// Native JIT SIMD row fill (16-byte VStore when FT_VEC) and MemCopy row copy.
+using FillRowFn = void (*)(volatile uint8_t* dst, uint32_t pixel, uint32_t count);
+using CopyRowFn = void (*)(volatile uint8_t* dst, const volatile uint8_t* src, size_t nbytes);
+FillRowFn lookup_fill(uint8_t bytes);
+CopyRowFn lookup_copy();
 
 } // namespace gpu::sw2d::jit

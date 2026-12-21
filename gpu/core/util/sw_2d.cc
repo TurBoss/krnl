@@ -205,6 +205,14 @@ bool inside(const Quad& q, uint32_t& sx, uint32_t& sy) { return inside_axis(q.s,
 
 void fill(const Surf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t pixel) {
     const uint32_t bytes = fmt2d(d.fmt).bytes();
+#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
+    if (w >= 16 && (bytes == 1 || bytes == 2 || bytes == 4)) {
+        if (const jit::FillRowFn fn = jit::lookup_fill(static_cast<uint8_t>(bytes))) {
+            for (uint32_t r = 0; r < h; ++r) fn(at(d, x, y + r), pixel, w);
+            return;
+        }
+    }
+#endif
     for (uint32_t r = 0; r < h; ++r) {
         volatile uint8_t* p = at(d, x, y + r);
         uint32_t i = 0;
@@ -225,7 +233,22 @@ void fill(const Surf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_
 void copy(const Surf& d, uint32_t dx, uint32_t dy, const Surf& s, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
     const uint32_t bytes = fmt2d(d.fmt).bytes();
     const size_t n = size_t{w} * bytes;
-    const bool back = reinterpret_cast<uintptr_t>(at(d, dx, dy)) > reinterpret_cast<uintptr_t>(at(s, sx, sy));
+    const uintptr_t da0 = reinterpret_cast<uintptr_t>(at(d, dx, dy));
+    const uintptr_t sa0 = reinterpret_cast<uintptr_t>(at(s, sx, sy));
+    const bool back = da0 > sa0;
+#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
+    // Non-overlapping fast path using rivr JIT MemCopy (rep movsb / SIMD block copy).
+    const uintptr_t dist0 = back ? da0 - sa0 : sa0 - da0;
+    if (n >= 64 && dist0 >= n) {
+        if (const jit::CopyRowFn fn = jit::lookup_copy()) {
+            for (uint32_t i = 0; i < h; ++i) {
+                const uint32_t r = back ? h - 1 - i : i;
+                fn(at(d, dx, dy + r), at(s, sx, sy + r), n);
+            }
+            return;
+        }
+    }
+#endif
     for (uint32_t i = 0; i < h; ++i) {
         const uint32_t r = back ? h - 1 - i : i;
         volatile uint8_t* dp = at(d, dx, dy + r);
@@ -286,11 +309,25 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
         const bool mlin = linear && fmt2d(mask.fmt).bpp != 1;
         const bool src1to1 = p.has_src && !linear && inside_axis(q->s, q->w, q->h, ux, uy);
         const bool msk1to1 = p.has_mask && !mlin && inside_axis(q->m, q->w, q->h, mx0, my0);
+        const int64_t s_u0 = ifloor((q->s[0].u0 + (linear ? -0.5 : kNearestBias)) * 65536.0);
+        const int64_t s_du = ifloor(q->s[0].du * 65536.0 + 0.5);
+        const int64_t m_u0 = ifloor((q->m[0].u0 + (mlin ? -0.5 : kNearestBias)) * 65536.0);
+        const int64_t m_du = ifloor(q->m[0].du * 65536.0 + 0.5);
+        auto axis_in_bounds = [&](int64_t u0, int64_t du, int32_t lo, int32_t hi, bool lin) -> bool {
+            if (hi - lo <= (lin ? 1 : 0)) return false;
+            const int64_t u1 = u0 + int64_t{q->w - 1} * du;
+            const int64_t minU = u0 < u1 ? u0 : u1;
+            const int64_t maxU = u0 > u1 ? u0 : u1;
+            const int64_t loFp = int64_t{lo} << 16;
+            const int64_t hiFp = (int64_t{hi - (lin ? 1 : 0)} << 16) - (lin ? 0x100 : 1);
+            return minU >= loFp && maxU <= hiFp;
+        };
         uint16_t jflags = 0;
         if (p.has_src) {
             jflags |= jit::kFlagHasSrc;
             if (linear) jflags |= jit::kFlagSrcLinear;
             else if (!src1to1) jflags |= jit::kFlagSrcSampled;
+            if (!src1to1 && axis_in_bounds(s_u0, s_du, q->s[0].lo, q->s[0].hi, linear)) jflags |= jit::kFlagSrcInBounds;
             if (p.color != 0xffffffffu) jflags |= jit::kFlagModColor;
             if (straight) jflags |= jit::kFlagStraightSrc;
         }
@@ -298,16 +335,13 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
             jflags |= jit::kFlagHasMask;
             if (mlin) jflags |= jit::kFlagMskLinear;
             else if (!msk1to1) jflags |= jit::kFlagMskSampled;
+            if (!msk1to1 && axis_in_bounds(m_u0, m_du, q->m[0].lo, q->m[0].hi, mlin)) jflags |= jit::kFlagMskInBounds;
         }
         const jit::SpanFn span = jit::lookup_or_compile(p.op, d.fmt, src.fmt, mask.fmt, jflags);
         if (!span) return false;
 
         const uint32_t col8 = px_to_argb8888(c);
         const Fmt2dInfo& mf = fmt2d(mask.fmt);
-        const int64_t s_u0 = ifloor((q->s[0].u0 + (linear ? -0.5 : kNearestBias)) * 65536.0);
-        const int64_t s_du = ifloor(q->s[0].du * 65536.0 + 0.5);
-        const int64_t m_u0 = ifloor((q->m[0].u0 + (mlin ? -0.5 : kNearestBias)) * 65536.0);
-        const int64_t m_du = ifloor(q->m[0].du * 65536.0 + 0.5);
         for (uint32_t y = 0; y < q->h; ++y) {
             jit::SpanArgs args{};
             args.dst = at(d, q->x, q->y + y);

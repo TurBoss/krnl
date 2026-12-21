@@ -229,6 +229,9 @@ struct Ctx {
     bool fs_pass = false; // the outputs are inputs as they are
     // Fragment program output of a shaded quad
     ip::Reg& fs_out(uint32_t o, uint32_t g) { return fs_pass ? *fsm.in(ip::pass_input(fsp, o), 0, g) : *fsm.out(o, g); }
+    ip::Reg& fs_out_w(ip::Machine& wf, uint32_t o, uint32_t g) const {
+        return fs_pass ? *wf.in(ip::pass_input(fsp, o), 0, g) : *wf.out(o, g);
+    }
 
     // Stream output: captured words of a vertex follow its attributes, in the order of the declarations
     struct Capture {
@@ -331,9 +334,12 @@ struct Ctx {
     void prim_setup(const Tri& t);
     void interp(shader::Op op, uint32_t input, const ip::Reg* at, ip::Reg* dst) const;
     void quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2);
+    void quad_w(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2, ip::Machine& wf, Frags& wfrags) const;
     uint32_t depth_stencil(const float* z, int32_t qx, int32_t qy, uint32_t mask, bool front) const;
     void flush(const Tri& t, const Setup& s);
+    void flush_w(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrags) const;
     void output(const Tri& t, uint32_t g, uint32_t mask);
+    void output_w(const Tri& t, uint32_t g, uint32_t mask, ip::Machine& wf, Frags& wfrags) const;
 };
 
 } // namespace detail

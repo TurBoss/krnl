@@ -190,18 +190,20 @@ struct Builder {
         return ch.shift ? op2(::Op::Shl, out, c(ch.shift)) : out;
     }
 
-    // Clamp signed coordinate u_fp (16.16) to [lo_fp, hi_fp] and return (i0, i1, xf).
-    void fixedTap(::Inst* uFp, ::Inst* loFp, ::Inst* hiFp, ::Inst* hiMax, bool linear, ::Inst*& i0, ::Inst*& i1,
-                  ::Inst*& xf) {
-        ::Inst* u = select(op2(::Op::LtS, uFp, loFp), loFp, uFp);
-        u = select(op2(::Op::LtS, hiFp, u), hiFp, u);
+    // Clamp signed coordinate u_fp (16.16) to [lo_fp, hi_fp] (unless in_bounds) and return (i0, i1, xf).
+    void fixedTap(::Inst* uFp, ::Inst* loFp, ::Inst* hiFp, ::Inst* hiMax, bool linear, bool inBounds, ::Inst*& i0,
+                  ::Inst*& i1, ::Inst*& xf) {
+        ::Inst* u = uFp;
+        if (!inBounds) {
+            u = select(op2(::Op::LtS, u, loFp), loFp, u);
+            u = select(op2(::Op::LtS, hiFp, u), hiFp, u);
+        }
         if (linear) {
-            // Round to 8-bit subpixel: q = (u + 0x80) >> 8
             ::Inst* q = op2(::Op::ShrA, op2(::Op::Add, u, c(0x80)), c(8));
             i0 = op2(::Op::ShrA, q, c(8));
             xf = op2(::Op::And, q, c(0xff));
             ::Inst* next = op2(::Op::Add, i0, c(1));
-            i1 = select(op2(::Op::LtS, next, hiMax), next, i0);
+            i1 = inBounds ? next : select(op2(::Op::LtS, next, hiMax), next, i0);
         } else {
             i0 = op2(::Op::ShrA, u, c(16));
             i1 = i0;
@@ -309,6 +311,8 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     const bool mskSampled = (flags & kFlagMskSampled) != 0;
     const bool mskLinear = (flags & kFlagMskLinear) != 0;
     const bool textBg = (flags & kFlagTextBg) != 0;
+    const bool srcInBounds = (flags & kFlagSrcInBounds) != 0;
+    const bool mskInBounds = (flags & kFlagMskInBounds) != 0;
 
     IRFunc* f = M.A.make<IRFunc>();
     f->name = strtab.intern("sw2d_span");
@@ -392,7 +396,7 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
             if (useSrcFp) {
                 ::Inst* uFp = B.op2(::Op::Add, sU0, B.op2(::Op::Mul, idx, sDu));
                 ::Inst *i0 = nullptr, *i1 = nullptr, *xf = nullptr;
-                B.fixedTap(uFp, sLoFp, sHiFp, sHiMax, srcLinear, i0, i1, xf);
+                B.fixedTap(uFp, sLoFp, sHiFp, sHiMax, srcLinear, srcInBounds, i0, i1, xf);
                 if (srcLinear) s = read_bilinear_fp(B, src0Row, src1Row, i0, i1, xf, syF, sf);
                 else s = unpack_px(B, B.loadPixel(src0Row, i0, sf), sf);
             } else {
@@ -417,7 +421,7 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
             if (useMskFp) {
                 ::Inst* uFp = B.op2(::Op::Add, mU0, B.op2(::Op::Mul, idx, mDu));
                 ::Inst *i0 = nullptr, *i1 = nullptr, *xf = nullptr;
-                B.fixedTap(uFp, mLoFp, mHiFp, mHiMax, mskLinear, i0, i1, xf);
+                B.fixedTap(uFp, mLoFp, mHiFp, mHiMax, mskLinear, mskInBounds, i0, i1, xf);
                 if (mskLinear) ma = read_bilinear_fp(B, msk0Row, msk1Row, i0, i1, xf, myF, mf).a;
                 else ma = unpack_px(B, B.loadPixel(msk0Row, i0, mf), mf).a;
             } else {
@@ -555,6 +559,240 @@ SpanFn lookup_or_compile(CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt
     return freeSlot->fn;
 }
 
+namespace {
+struct RawCacheEntry {
+    JitImage img;
+    Obj obj;
+    void* fn = nullptr;
+    bool used = false;
+    bool failed = false;
+};
+static RawCacheEntry gFillCache[5];
+static RawCacheEntry gCopyCache;
+} // namespace
+
+FillRowFn lookup_fill(uint8_t bytes) {
+    if (bytes != 1 && bytes != 2 && bytes != 4) return nullptr;
+    while (gCacheLock.test_and_set(std::memory_order_acquire))
+        ;
+    struct Unlock {
+        ~Unlock() { gCacheLock.clear(std::memory_order_release); }
+    } guard;
+
+    RawCacheEntry& e = gFillCache[bytes];
+    if (e.used) return e.failed ? nullptr : reinterpret_cast<FillRowFn>(e.fn);
+    e.used = true;
+
+    const char* targetName = hostTarget();
+    Target* T = targetName ? targetByName(targetName) : nullptr;
+    if (!T || T->bigEndian) {
+        e.failed = true;
+        return nullptr;
+    }
+
+    IRModule M;
+    M.wordBits = T->wordBits();
+    M.cc = T->cc;
+    IRFunc* f = M.A.make<IRFunc>();
+    f->name = strtab.intern("sw2d_fill_row");
+    f->index = M.funcs.n;
+    f->retTy = IT_VOID;
+    f->retVal = false;
+    f->exported = true;
+    for (int i = 0; i < 3; ++i) f->paramTy.push(IT_W);
+    f->nparams = 3;
+    M.funcs.push(f);
+
+    Block* bEntry = f->newBlock();
+    Builder B{f, bEntry, false};
+    ::Inst* dstArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
+    dstArg->imm = 0;
+    ::Inst* pxArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
+    pxArg->imm = 1;
+    ::Inst* cntArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
+    cntArg->imm = 2;
+
+    if (bytes == 1) {
+        ::Inst* ms = f->newInst(::Op::MemSet, IT_VOID, bEntry, IRFunc::zeroLoc, dstArg, pxArg, cntArg);
+        B.add(ms);
+        B.add(f->newInst(::Op::Ret, IT_VOID, bEntry));
+    } else {
+        ::Inst* px32 = bytes == 2
+                           ? B.op2(::Op::Or, B.op2(::Op::And, pxArg, B.c(0xffff)),
+                                   B.op2(::Op::Shl, B.op2(::Op::And, pxArg, B.c(0xffff)), B.c(16)))
+                           : pxArg;
+        ::Inst* n = B.op2(::Op::And, cntArg, B.c(0xffffffffll));
+        ::Inst* iSlot = B.slot(sizeof(size_t), sizeof(size_t));
+        B.storeRaw(sizeof(size_t), iSlot, B.c(0));
+
+        Block* bVecLoop = nullptr;
+        Block* bScalarLoop = f->newBlock();
+        Block* bScalarBody = f->newBlock();
+        Block* bExit = f->newBlock();
+
+        const bool useVec = (T->features & FT_VEC) && T->vec.width(IT_V32) == 16;
+        if (useVec) {
+            const uint32_t perVec = 16 / bytes;
+            bVecLoop = f->newBlock();
+            Block* bVecBody = f->newBlock();
+            B.br(bVecLoop);
+
+            B.bb = bVecLoop;
+            ::Inst* idx = B.loadRaw(sizeof(size_t), iSlot);
+            ::Inst* rem = B.op2(::Op::Sub, n, idx);
+            B.condBr(B.op2(::Op::LeU, B.c(perVec), rem), bVecBody, bScalarLoop);
+
+            B.bb = bVecBody;
+            ::Inst* vl = f->newInst(::Op::VLen, IT_W, bVecBody, IRFunc::zeroLoc, B.c(4));
+            vl->imm = 4;
+            B.add(vl);
+            ::Inst* vpx = B.add(f->newInst(::Op::VSplat, IT_V32, bVecBody, IRFunc::zeroLoc, px32));
+            ::Inst* off = bytes == 4 ? B.op2(::Op::Shl, idx, B.c(2)) : B.op2(::Op::Shl, idx, B.c(1));
+            ::Inst* vst = f->newInst(::Op::VStore, IT_VOID, bVecBody, IRFunc::zeroLoc, B.op2(::Op::Add, dstArg, off), vpx, vl);
+            vst->size = 4;
+            B.add(vst);
+            B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, idx, B.c(perVec)));
+            B.br(bVecLoop);
+        } else {
+            B.br(bScalarLoop);
+        }
+
+        B.bb = bScalarLoop;
+        ::Inst* idxS = B.loadRaw(sizeof(size_t), iSlot);
+        B.condBr(B.op2(::Op::LtU, idxS, n), bScalarBody, bExit);
+
+        B.bb = bScalarBody;
+        ::Inst* offS = bytes == 4 ? B.op2(::Op::Shl, idxS, B.c(2)) : B.op2(::Op::Shl, idxS, B.c(1));
+        B.storeRaw(bytes, B.op2(::Op::Add, dstArg, offS), pxArg);
+        B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, idxS, B.c(1)));
+        B.br(bScalarLoop);
+
+        B.bb = bExit;
+        B.add(f->newInst(::Op::Ret, IT_VOID, bExit));
+    }
+
+    CompileOptions opt;
+    opt.optLevel = 2;
+    StrBuf err;
+    if (!jitCompileIR(M, *T, opt, e.img, e.obj, &err)) {
+        e.failed = true;
+        return nullptr;
+    }
+    e.fn = e.img.lookup(e.obj, "sw2d_fill_row");
+    e.failed = (e.fn == nullptr);
+    return reinterpret_cast<FillRowFn>(e.fn);
+}
+
+CopyRowFn lookup_copy() {
+    while (gCacheLock.test_and_set(std::memory_order_acquire))
+        ;
+    struct Unlock {
+        ~Unlock() { gCacheLock.clear(std::memory_order_release); }
+    } guard;
+
+    if (gCopyCache.used) return gCopyCache.failed ? nullptr : reinterpret_cast<CopyRowFn>(gCopyCache.fn);
+    gCopyCache.used = true;
+
+    const char* targetName = hostTarget();
+    Target* T = targetName ? targetByName(targetName) : nullptr;
+    if (!T) {
+        gCopyCache.failed = true;
+        return nullptr;
+    }
+
+    IRModule M;
+    M.wordBits = T->wordBits();
+    M.cc = T->cc;
+    IRFunc* f = M.A.make<IRFunc>();
+    f->name = strtab.intern("sw2d_copy_row");
+    f->index = M.funcs.n;
+    f->retTy = IT_VOID;
+    f->retVal = false;
+    f->exported = true;
+    for (int i = 0; i < 3; ++i) f->paramTy.push(IT_W);
+    f->nparams = 3;
+    M.funcs.push(f);
+
+    Block* bEntry = f->newBlock();
+    Builder B{f, bEntry, false};
+    ::Inst* dstArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
+    dstArg->imm = 0;
+    ::Inst* srcArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
+    srcArg->imm = 1;
+    ::Inst* lenArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
+    lenArg->imm = 2;
+
+    const bool useVec = (T->features & FT_VEC) && T->vec.width(IT_V32) == 16 && !T->bigEndian;
+    if (useVec) {
+        // 16-byte SIMD copy loop using IT_V32 VLoad/VStore, followed by 8-byte/1-byte tail.
+        ::Inst* pDstSlot = B.slot(sizeof(void*), sizeof(void*));
+        ::Inst* pSrcSlot = B.slot(sizeof(void*), sizeof(void*));
+        ::Inst* remSlot = B.slot(sizeof(void*), sizeof(void*));
+        B.storeRaw(sizeof(void*), pDstSlot, dstArg);
+        B.storeRaw(sizeof(void*), pSrcSlot, srcArg);
+        B.storeRaw(sizeof(void*), remSlot, lenArg);
+
+        ::Inst* vl = f->newInst(::Op::VLen, IT_W, bEntry, IRFunc::zeroLoc, B.c(4));
+        vl->imm = 4;
+        B.add(vl);
+
+        Block* bVecCond = f->newBlock();
+        Block* bVecBody = f->newBlock();
+        Block* bTailCond = f->newBlock();
+        Block* bTailBody = f->newBlock();
+        Block* bDone = f->newBlock();
+        B.br(bVecCond);
+
+        B.bb = bVecCond;
+        ::Inst* remV = B.loadRaw(sizeof(void*), remSlot);
+        B.condBr(B.op2(::Op::LeU, B.c(16), remV), bVecBody, bTailCond);
+
+        B.bb = bVecBody;
+        ::Inst* dP = B.loadRaw(sizeof(void*), pDstSlot);
+        ::Inst* sP = B.loadRaw(sizeof(void*), pSrcSlot);
+        ::Inst* vld = f->newInst(::Op::VLoad, IT_V32, bVecBody, IRFunc::zeroLoc, sP, vl);
+        vld->size = 4;
+        B.add(vld);
+        ::Inst* vst = f->newInst(::Op::VStore, IT_VOID, bVecBody, IRFunc::zeroLoc, dP, vld, vl);
+        vst->size = 4;
+        B.add(vst);
+        B.storeRaw(sizeof(void*), pDstSlot, B.ptrAdd(dP, 16));
+        B.storeRaw(sizeof(void*), pSrcSlot, B.ptrAdd(sP, 16));
+        B.storeRaw(sizeof(void*), remSlot, B.op2(::Op::Sub, remV, B.c(16)));
+        B.br(bVecCond);
+
+        B.bb = bTailCond;
+        ::Inst* remT = B.loadRaw(sizeof(void*), remSlot);
+        B.condBr(B.op2(::Op::Ne, remT, B.c(0)), bTailBody, bDone);
+
+        B.bb = bTailBody;
+        ::Inst* dT = B.loadRaw(sizeof(void*), pDstSlot);
+        ::Inst* sT = B.loadRaw(sizeof(void*), pSrcSlot);
+        B.storeRaw(1, dT, B.loadRaw(1, sT));
+        B.storeRaw(sizeof(void*), pDstSlot, B.ptrAdd(dT, 1));
+        B.storeRaw(sizeof(void*), pSrcSlot, B.ptrAdd(sT, 1));
+        B.storeRaw(sizeof(void*), remSlot, B.op2(::Op::Sub, remT, B.c(1)));
+        B.br(bTailCond);
+
+        B.bb = bDone;
+        B.add(f->newInst(::Op::Ret, IT_VOID, bDone));
+    } else {
+        B.add(f->newInst(::Op::MemCopy, IT_VOID, bEntry, IRFunc::zeroLoc, dstArg, srcArg, lenArg));
+        B.add(f->newInst(::Op::Ret, IT_VOID, bEntry));
+    }
+
+    CompileOptions opt;
+    opt.optLevel = 2;
+    StrBuf err;
+    if (!jitCompileIR(M, *T, opt, gCopyCache.img, gCopyCache.obj, &err)) {
+        gCopyCache.failed = true;
+        return nullptr;
+    }
+    gCopyCache.fn = gCopyCache.img.lookup(gCopyCache.obj, "sw2d_copy_row");
+    gCopyCache.failed = (gCopyCache.fn == nullptr);
+    return reinterpret_cast<CopyRowFn>(gCopyCache.fn);
+}
+
 } // namespace gpu::sw2d::jit
 
 #else
@@ -562,6 +800,8 @@ SpanFn lookup_or_compile(CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt
 namespace gpu::sw2d::jit {
 
 SpanFn lookup_or_compile(abi::CompOp, abi::Fmt2d, abi::Fmt2d, abi::Fmt2d, uint16_t) { return nullptr; }
+FillRowFn lookup_fill(uint8_t) { return nullptr; }
+CopyRowFn lookup_copy() { return nullptr; }
 
 } // namespace gpu::sw2d::jit
 
