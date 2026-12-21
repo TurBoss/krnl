@@ -513,8 +513,22 @@ int32_t Service::open(const abi::IpcMsg& msg) {
     f.kind = kind, f.table = index, f.waits = false;
     f.in.reset(), f.out.reset();
     Text t;
-    if (kind == Kind::kDir) add_text(t, hw.ec.present() ? "devices ec event eval namespace tables/\n" : "devices event eval namespace tables/\n");
-    if (kind == Kind::kTables) for (const Table& x : tables) add_text(t, x.name), t.push('\n');
+    if (kind == Kind::kDir) {
+        static constexpr const char* kAll[] = {"devices", "ec", "event", "eval", "namespace", "tables/"};
+        bool first = true;
+        for (const char* name : kAll) {
+            if (name[0] == 'e' && name[1] == 'c' && !hw.ec.present()) continue;
+            if (!first) t.push('\0');
+            first = false;
+            add_text(t, name);
+        }
+    }
+    if (kind == Kind::kTables) {
+        for (size_t i = 0; i < tables.size(); ++i) {
+            if (i) t.push('\0');
+            add_text(t, tables[i].name);
+        }
+    }
     if (t.size()) f.out.append(reinterpret_cast<const uint8_t*>(t.data()), t.size());
     if (kind == Kind::kDevices) devices(f.out);
     if (kind == Kind::kNamespace) objects(f.out);

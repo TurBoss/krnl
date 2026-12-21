@@ -247,7 +247,7 @@ struct Iso9660Fs {
                         disp = iso_name;
                         dlen = iso_len;
                     }
-                    if (pos > 0 && pos + 1 < cap) out[pos++] = ' ';
+                    if (pos > 0 && pos + 1 < cap) out[pos++] = '\0';
                     for (size_t k = 0; k < dlen && pos + 2 < cap; ++k) out[pos++] = disp[k];
                     if ((flags & 2u) != 0 && pos + 1 < cap) out[pos++] = '/';
                 }

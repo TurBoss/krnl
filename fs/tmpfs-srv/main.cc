@@ -173,7 +173,7 @@ int32_t read_dir_listing(uint32_t ino, uint64_t offset, char* dst, uint32_t len)
     for (uint32_t i = 1u; i < kMaxNodes; ++i) {
         const Node& c = g_nodes[i];
         if (!c.used || c.parent != ino) continue;
-        if (!first) (void)buf.push(' ');
+        if (!first) (void)buf.push('\0');
         first = false;
         for (uint32_t k = 0; k < c.name_len; ++k) (void)buf.push(c.name[k]);
         if (c.is_dir) (void)buf.push('/');

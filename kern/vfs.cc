@@ -2102,15 +2102,26 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             size_t pos = 0;
             while (pos < ol) {
                 size_t end = pos;
-                while (end < ol && p[end] != ' ') ++end;
+                while (end < ol && p[end] != '\0') ++end;
                 size_t el = end - pos;
                 if (el > 0 && p[pos + el - 1] == '/') --el;
                 if (el == nlen && memcmp(p + pos, name, nlen) == 0) return;
                 pos = (end < ol) ? (end + 1) : ol;
             }
-            if (!out.empty()) out += ' ';
+            if (!out.empty()) out += '\0';
             out.append(name, nlen);
             if (is_dir) out += '/';
+        };
+        auto add_words = [&](const char* s) {
+            while (*s) {
+                const char* start = s;
+                while (*s && *s != ' ') ++s;
+                if (s > start) {
+                    if (!out.empty()) out += '\0';
+                    out.append(start, static_cast<size_t>(s - start));
+                }
+                while (*s == ' ') ++s;
+            }
         };
         if (bus == 0) { // /dev/bus
             for (size_t i = 0; i < g_services.size(); ++i) {
@@ -2129,25 +2140,25 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (idx == 0xFFFFFFu) {
                 for (size_t i = 0; i < g_pci_devs.size(); ++i) {
                     const PciDevice& d = g_pci_devs[i];
-                    if (i > 0) out += ' ';
+                    if (i > 0) out += '\0';
                     out.fmt("%02x:%02x.%u/", d.bus, d.slot, d.func);
                 }
             } else if (idx < g_pci_devs.size()) {
-                out += "vendor device class subclass irq enabled bus_master driver name bars";
+                add_words("vendor device class subclass irq enabled bus_master driver name bars");
             }
         } else if (bus == 2) { // /dev/bus/isa or /dev/bus/isa/isa<N>
             if (idx == 0xFFFFFFu) {
                 for (size_t i = 0; i < g_isa_dev_count; ++i) {
-                    if (i > 0) out += ' ';
+                    if (i > 0) out += '\0';
                     out.fmt("isa%zu/", i);
                 }
             } else if (idx < g_isa_dev_count) {
-                out += "id name csn io mem irq dma";
+                add_words("id name csn io mem irq dma");
             }
         } else if (bus == 3) { // /dev/bus/platform or /dev/bus/platform/<dev>
             if (idx == 0xFFFFFFu) {
                 for (uint32_t i = 0; i < g_boot->platform_device_count; ++i) {
-                    if (!out.empty()) out += ' ';
+                    if (!out.empty()) out += '\0';
                     out.fmt("plat%u/", i);
                 }
                 for (size_t i = 0; i < g_dt_bus_devs.size(); ++i) {
@@ -2157,20 +2168,20 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                         if (g_boot->platform_devices[j].phys == d.reg_addr) { dup = true; break; }
                     }
                     if (dup) continue;
-                    if (!out.empty()) out += ' ';
+                    if (!out.empty()) out += '\0';
                     out.fmt("dt%zu/", i);
                 }
             } else {
-                out += "compatible mmio size irq";
+                add_words("compatible mmio size irq");
             }
         } else if (bus == 4) { // /dev/bus/cpu or /dev/bus/cpu/cpu<N>
             if (idx == 0xFFFFFFu) {
                 for (uint32_t i = 0; i < g_boot->cpu_count; ++i) {
-                    if (i > 0) out += ' ';
+                    if (i > 0) out += '\0';
                     out.fmt("cpu%u/", i);
                 }
             } else if (idx < g_boot->cpu_count) {
-                out += "arch platform vendor online";
+                add_words("arch platform vendor online");
             }
         } else if (bus == 5 && idx < g_services.size() && g_services[idx].active) {
             // Dynamic intermediate directory under /dev (e.g. /dev/hwmon, /dev/snd).
@@ -2758,15 +2769,26 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             size_t pos = 0;
             while (pos < ol) {
                 size_t end = pos;
-                while (end < ol && p[end] != ' ') ++end;
+                while (end < ol && p[end] != '\0') ++end;
                 size_t el = end - pos;
                 if (el > 0 && p[pos + el - 1] == '/') --el;
                 if (el == nlen && memcmp(p + pos, name, nlen) == 0) return;
                 pos = (end < ol) ? (end + 1) : ol;
             }
-            if (!out.empty()) out += ' ';
+            if (!out.empty()) out += '\0';
             out.append(name, nlen);
             if (is_dir) out += '/';
+        };
+        auto add_words = [&](const char* s) {
+            while (*s) {
+                const char* start = s;
+                while (*s && *s != ' ') ++s;
+                if (s > start) {
+                    if (!out.empty()) out += '\0';
+                    out.append(start, static_cast<size_t>(s - start));
+                }
+                while (*s == ' ') ++s;
+            }
         };
         auto list_svc_prefix = [&](const char* pfx, size_t pfx_len) {
             for (size_t i = 0; i < g_services.size(); ++i) {
@@ -2779,15 +2801,16 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            out += "ps mounts args argv env cwd meminfo shm top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits taskstats iommu";
+            add_words("ps mounts args argv env cwd meminfo shm top uptime cpuinfo cputopo cmdline version rtc perf loadavg limits taskstats iommu");
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {
-                    out.fmt(" %u/", g_tasks[i].id);
+                    if (!out.empty()) out += '\0';
+                    out.fmt("%u/", g_tasks[i].id);
                 }
             }
         } else if (fd.server_fid == 1) { // /proc/<pid>
-            out += "status fds";
+            add_words("status fds");
         } else if (fd.server_fid == 2) { // /dev
             list_svc_prefix("/dev", 4);
             add_unique("bus", 3, true);
@@ -2812,7 +2835,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             list_svc_prefix("/etc", 4);
         } else if (fd.server_fid == 6) { // /boot
             for (uint32_t i = 0; i < g_boot->module_count; ++i) {
-                if (i > 0) out += ' ';
+                if (i > 0) out += '\0';
                 out += g_boot->modules[i].name;
             }
         } else if (fd.server_fid == 7) { // /
@@ -2863,7 +2886,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 add_dir(name, len);
             }
             for (size_t i = 0; i < ndirs; ++i) {
-                if (i > 0) out += ' ';
+                if (i > 0) out += '\0';
                 out.append(dirs[i].data, dirs[i].len);
                 out += '/';
             }
@@ -2876,7 +2899,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 const char* tgt = nullptr;
                 size_t tlen = 0;
                 if (resolve_srv_target(full.c_str(), full.size(), &tgt, &tlen)) {
-                    if (!first) out += ' ';
+                    if (!first) out += '\0';
                     out += sn;
                     first = false;
                 }

@@ -744,7 +744,7 @@ struct Fat32Fs {
             else if (used < cap) out[used++] = c;
         };
         const bool ok = ex.scan(*this, loc, [&](const exfat::Volume::Entry& e) {
-            if (!first) emit(' ');
+            if (!first) emit('\0');
             first = false;
             for (uint32_t i = 0; i < e.used; ++i) emit(e.name[i]);
             if (e.file.attr & kAttrDir) emit('/');
@@ -803,7 +803,7 @@ struct Fat32Fs {
                     }
                     lfn_active = false;
                     if (is_dot_or_dotdot(disp, dlen)) continue;
-                    if (pos > 0 && pos + 1 < cap) out[pos++] = ' ';
+                    if (pos > 0 && pos + 1 < cap) out[pos++] = '\0';
                     for (size_t k = 0; k < dlen && pos + 2 < cap; ++k) out[pos++] = disp[k];
                     if ((e[11] & kAttrDir) && pos + 1 < cap) out[pos++] = '/';
                 }

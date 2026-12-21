@@ -1296,13 +1296,12 @@ DIR* opendir(const char* path) {
 
 struct dirent* readdir(DIR* d) {
     if (!d) return nullptr;
-    while (d->pos < d->len && (d->buf[d->pos] == ' ' || d->buf[d->pos] == '\n' || d->buf[d->pos] == '\r')) {
+    while (d->pos < d->len && d->buf[d->pos] == '\0') {
         ++d->pos;
     }
-    if (d->pos >= d->len || d->buf[d->pos] == '\0') return nullptr;
+    if (d->pos >= d->len) return nullptr;
     size_t k = 0;
-    while (d->pos < d->len && d->buf[d->pos] != ' ' && d->buf[d->pos] != '\n' &&
-           d->buf[d->pos] != '\r' && d->buf[d->pos] != '\0') {
+    while (d->pos < d->len && d->buf[d->pos] != '\0') {
         if (k + 1 < sizeof(d->ent.d_name)) d->ent.d_name[k++] = d->buf[d->pos];
         ++d->pos;
     }

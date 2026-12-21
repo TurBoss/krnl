@@ -687,6 +687,9 @@ int32_t list_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm
         pos = usr::append_str(line, pos, n == abi::kErrNoEnt ? ": ENOENT" : ": cannot read directory");
     } else {
         const size_t end = pos + static_cast<size_t>(n);
+        for (size_t i = pos; i < end; ++i) {
+            if (line[i] == '\0') line[i] = ' ';
+        }
         if (g_interactive) {
             // Leave the last column free on an 80-column serial terminal.
             constexpr size_t width = 79;
@@ -987,19 +990,34 @@ static void add_completion(usr::Vec<char>& matches, const char* name, size_t siz
                     if (size) add_completion(matches, name, size, command);
                 }
             };
+            auto append_nul_matches = [&](const char* listing, size_t llen) {
+                for (size_t p = 0; p < llen;) {
+                    while (p < llen && listing[p] == '\0') ++p;
+                    if (p >= llen) break;
+                    const size_t start = p;
+                    while (p < llen && listing[p] != '\0') ++p;
+                    size_t size = p - start;
+                    const char* name = listing + start;
+                    if (!size || size < prefix_len || __builtin_memcmp(name, out + replace_from, prefix_len) != 0) continue;
+                    const bool directory = name[size - 1] == '/';
+                    if ((command && directory) || (followed_by_slash && !directory)) continue;
+                    if (followed_by_slash) --size;
+
+                    if (size) add_completion(matches, name, size, command);
+                }
+            };
             auto append_dir = [&](const char* dir) {
                 abi::StatInfo info{};
                 if (sh_stat_path(ring, dir, info) == 0) {
                     if (info.kind != 2) return;
                     usr::Vec<char> listing;
-                    if (usr::read_all(ring, dir, listing)) append_matches(listing.data());
+                    if (usr::read_all(ring, dir, listing)) append_nul_matches(listing.data(), listing.size());
                 } else {
                     // Kernel directories such as /boot and / still supply listings without stat.
                     char listing[kListingBytes + 1];
                     const int32_t n = read_listing(ring, shm_id, shm_buf, dir, listing, kListingBytes);
                     if (n <= 0) return;
-                    listing[n] = '\0';
-                    append_matches(listing);
+                    append_nul_matches(listing, static_cast<size_t>(n));
                 }
             };
 

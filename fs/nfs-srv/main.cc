@@ -1299,7 +1299,7 @@ struct NfsClient {
                 if (!dec.ok) break;
                 got_entry = true;
                 const uint32_t copy_len = (nlen < sizeof(name) - 1) ? nlen : static_cast<uint32_t>(sizeof(name) - 1);
-                if (pos > 0 && pos + 1 < cap) out[pos++] = ' ';
+                if (pos > 0 && pos + 1 < cap) out[pos++] = '\0';
                 for (uint32_t i = 0; i < copy_len && pos + 1 < cap; ++i) out[pos++] = name[i];
             }
             if (!dec.ok) break;

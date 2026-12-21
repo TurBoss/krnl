@@ -519,17 +519,25 @@ int32_t handle(const abi::IpcMsg& m) {
     if (e && m.shm_offset <= e->size && m.len <= e->size - m.shm_offset) {
         usr::Vec<char> text;
         if (s->file == File::kDir) {
-            add(text, "ctl\ndevices\n");
+            add(text, "ctl");
+            (void)text.push('\0');
+            add(text, "devices");
         } else if (s->file == File::kList) {
             list_devices(text);
         } else if (s->file == File::kBusDir) {
             for (const Device* d = g_devices; d; d = d->next) {
-                if (text.size()) (void)text.push(' ');
+                if (text.size()) (void)text.push('\0');
                 add_path(text, d);
                 (void)text.push('/');
             }
         } else if (s->file == File::kBusDevDir) {
-            add(text, "vendor product class subclass protocol speed address port interfaces");
+            static constexpr const char* kAttrs[] = {
+                "vendor", "product", "class", "subclass", "protocol", "speed", "address", "port", "interfaces"
+            };
+            for (size_t i = 0; i < sizeof(kAttrs) / sizeof(kAttrs[0]); ++i) {
+                if (i) (void)text.push('\0');
+                add(text, kAttrs[i]);
+            }
         } else if (s->file == File::kBusAttr) {
             if (const Device* d = device_find(s->dev_id)) {
                 auto add_hex2 = [&](uint8_t v) {

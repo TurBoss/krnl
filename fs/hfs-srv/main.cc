@@ -283,7 +283,7 @@ size_t list_dir(abi::IoRing& ring, uint32_t dir_cnid, char* dst, size_t cap) {
                 dst[pos++] = (ch < 0x80u) ? static_cast<char>(ch) : '?';
             }
             if (rtype == 0x0001u) dst[pos++] = '/';
-            dst[pos++] = '\n';
+            dst[pos++] = '\0';
         }
         node = next;
     }

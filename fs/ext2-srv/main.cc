@@ -2199,8 +2199,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const uint16_t mode = rd_le16(ino_raw + ext2::kInoMode);
                     char* dst = client_page;
                     if ((mode & ext2::kSIfmt) == ext2::kSIfdir) {
-                        // Directory listing.
-                        static char lbuf[2048];
+                        // Directory listing (NUL-delimited entries; trailing '/' marks directories).
+                        static char lbuf[8192];
                         size_t lpos = 0;
                         const uint32_t dsize = rd_le32(ino_raw + ext2::kInoSize);
                         const uint32_t nblks = (dsize + fs.block_size - 1) / fs.block_size;
@@ -2222,7 +2222,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 if (e_ino != 0 && e_nlen > 0 &&
                                     !(e_nlen == 1 && dbuf[off + ext2::kDeName] == '.') &&
                                     !(e_nlen == 2 && dbuf[off + ext2::kDeName] == '.' && dbuf[off + ext2::kDeName + 1] == '.')) {
-                                    if (lpos > 0 && lpos + 1 < sizeof(lbuf)) lbuf[lpos++] = ' ';
+                                    if (lpos > 0 && lpos + 1 < sizeof(lbuf)) lbuf[lpos++] = '\0';
                                     for (uint8_t k = 0; k < e_nlen && lpos + 2 < sizeof(lbuf); ++k) {
                                         lbuf[lpos++] = static_cast<char>(dbuf[off + ext2::kDeName + k]);
                                     }

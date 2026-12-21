@@ -355,7 +355,7 @@ struct VirtioP9Dev {
                 const char* nm = reinterpret_cast<const char*>(dma->resp + off + 24u);
                 const bool is_dot = (nlen == 1 && nm[0] == '.') || (nlen == 2 && nm[0] == '.' && nm[1] == '.');
                 if (!is_dot) {
-                    if (pos > 0 && pos + 1 < cap) out[pos++] = ' ';
+                    if (pos > 0 && pos + 1 < cap) out[pos++] = '\0';
                     for (uint16_t k = 0; k < nlen && pos + 2 < cap; ++k) out[pos++] = nm[k];
                     if (dtype == 4u && pos + 1 < cap) out[pos++] = '/';
                 }
