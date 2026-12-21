@@ -1944,9 +1944,12 @@ else ifeq ($(ARCH),arm)
 else ifeq ($(ARCH),riscv64)
   RIVR_JIT_BACKEND := riscv
   RIVR_JIT_DEFINE  := RIVR_BACKEND_RISCV
-else ifneq ($(filter ppc64 ppc64le,$(ARCH)),)
+else ifneq ($(filter ppc ppc64 ppc64le,$(ARCH)),)
   RIVR_JIT_BACKEND := ppc
   RIVR_JIT_DEFINE  := RIVR_BACKEND_PPC
+else ifeq ($(ARCH),mips64)
+  RIVR_JIT_BACKEND := mips
+  RIVR_JIT_DEFINE  := RIVR_BACKEND_MIPS
 else ifneq ($(filter sparc sparc64,$(ARCH)),)
   RIVR_JIT_BACKEND := sparc
   RIVR_JIT_DEFINE  := RIVR_BACKEND_SPARC

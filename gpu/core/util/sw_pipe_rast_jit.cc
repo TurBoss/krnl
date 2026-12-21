@@ -388,6 +388,242 @@ struct RopEntry {
 static std::atomic_flag gRopLock = ATOMIC_FLAG_INIT;
 static RopEntry gRtCache[kRopCacheCap];
 static RopEntry gDsCache[kRopCacheCap];
+static RopEntry gInterpCache[kRopCacheCap];
+static RopEntry gTex2dCache[kRopCacheCap];
+
+static bool emit_interp_ir(IRModule& M, const Target& T, uint32_t n_varyings, uint32_t np_mask) {
+    const bool use_vec = (T.features & FT_VEC) && T.vec.width(IT_VF32) == 16;
+
+    IRFunc* f = M.A.make<IRFunc>();
+    f->name = strtab.intern("sw_interp_batch");
+    f->index = M.funcs.n;
+    f->retTy = IT_VOID;
+    f->retVal = false;
+    f->exported = true;
+    f->paramTy.push(IT_W);
+    f->nparams = 1;
+    M.funcs.push(f);
+
+    Block* bEntry = f->newBlock();
+    Block* bLoop = f->newBlock();
+    Block* bBody = f->newBlock();
+    Block* bExit = f->newBlock();
+
+    Builder B{f, bEntry, T.bigEndian};
+    ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
+    argsPtr->imm = 0;
+
+    ::Inst* b1Base = B.loadRaw(IT_W, sizeof(void*), B.ptrAdd(argsPtr, offsetof(InterpArgs, b1)));
+    ::Inst* b2Base = B.loadRaw(IT_W, sizeof(void*), B.ptrAdd(argsPtr, offsetof(InterpArgs, b2)));
+    ::Inst* wiBase = B.loadRaw(IT_W, sizeof(void*), B.ptrAdd(argsPtr, offsetof(InterpArgs, wi)));
+    ::Inst* plBase = B.loadRaw(IT_W, sizeof(void*), B.ptrAdd(argsPtr, offsetof(InterpArgs, planes)));
+    ::Inst* dstArr = B.loadRaw(IT_W, sizeof(void*), B.ptrAdd(argsPtr, offsetof(InterpArgs, dst_regs)));
+    ::Inst* q0S = B.loadRaw(IT_F32, 4, B.ptrAdd(argsPtr, offsetof(InterpArgs, q0)));
+    ::Inst* q1S = B.loadRaw(IT_F32, 4, B.ptrAdd(argsPtr, offsetof(InterpArgs, q1)));
+    ::Inst* q2S = B.loadRaw(IT_F32, 4, B.ptrAdd(argsPtr, offsetof(InterpArgs, q2)));
+    ::Inst* nWord = B.loadRaw(IT_W, 4, B.ptrAdd(argsPtr, offsetof(InterpArgs, n)));
+
+    ::Inst* gSlot = B.slot(4, 4);
+    B.storeRaw(4, gSlot, B.c64(0));
+    B.br(bLoop);
+
+    B.bb = bLoop;
+    ::Inst* gVal = B.loadRaw(IT_W, 4, gSlot);
+    B.condBr(B.op2(::Op::LtU, IT_W, gVal, nWord), bBody, bExit);
+
+    B.bb = bBody;
+    ::Inst* gOff16 = B.op2(::Op::Shl, IT_W, gVal, B.c64(4));
+    ::Inst* gOff64 = B.op2(::Op::Shl, IT_W, gVal, B.c64(6));
+
+    if (use_vec) {
+        ::Inst* vl = f->newInst(::Op::VLen, IT_W, B.bb, IRFunc::zeroLoc, B.c64(4));
+        vl->imm = 4;
+        B.add(vl);
+        auto vload = [&](::Inst* addr) {
+            ::Inst* i = f->newInst(::Op::VLoad, IT_VF32, B.bb, IRFunc::zeroLoc, addr, vl);
+            i->size = 4;
+            return B.add(i);
+        };
+        auto vstore = [&](::Inst* addr, ::Inst* val) {
+            ::Inst* i = f->newInst(::Op::VStore, IT_VOID, B.bb, IRFunc::zeroLoc, addr, val, vl);
+            i->size = 4;
+            B.add(i);
+        };
+        auto vsplat = [&](::Inst* sc) { return B.op1(::Op::VSplat, IT_VF32, sc); };
+
+        ::Inst* b1 = vload(B.op2(::Op::Add, IT_W, b1Base, gOff16));
+        ::Inst* b2 = vload(B.op2(::Op::Add, IT_W, b2Base, gOff16));
+        ::Inst* vOne = vsplat(B.cf32(1.0f));
+        ::Inst* l1 = B.op2(::Op::FMul, IT_VF32, b1, vsplat(q1S));
+        ::Inst* l2 = B.op2(::Op::FMul, IT_VF32, b2, vsplat(q2S));
+        ::Inst* b0 = B.op2(::Op::FSub, IT_VF32, B.op2(::Op::FSub, IT_VF32, vOne, b1), b2);
+        ::Inst* sum = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, b0, vsplat(q0S)), l1), l2);
+        vstore(B.op2(::Op::Add, IT_W, wiBase, gOff16), sum);
+        ::Inst* is = B.op2(::Op::FDiv, IT_VF32, vOne, sum);
+        ::Inst* p1 = B.op2(::Op::FMul, IT_VF32, l1, is);
+        ::Inst* p2 = B.op2(::Op::FMul, IT_VF32, l2, is);
+
+        for (uint32_t v = 0; v < n_varyings; ++v) {
+            const bool np = (np_mask >> v & 1u) != 0;
+            ::Inst* w1 = np ? b1 : p1;
+            ::Inst* w2 = np ? b2 : p2;
+            ::Inst* regBase = B.op2(::Op::Add, IT_W, B.loadRaw(IT_W, sizeof(void*), B.ptrAdd(dstArr, v * sizeof(void*))), gOff64);
+            for (uint32_t c = 0; c < 4; ++c) {
+                const i64 po = static_cast<i64>((v * 4 + c) * 3) * 4;
+                ::Inst* c0 = vsplat(B.loadRaw(IT_F32, 4, B.ptrAdd(plBase, po)));
+                ::Inst* c1 = vsplat(B.loadRaw(IT_F32, 4, B.ptrAdd(plBase, po + 4)));
+                ::Inst* c2 = vsplat(B.loadRaw(IT_F32, 4, B.ptrAdd(plBase, po + 8)));
+                ::Inst* val = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FAdd, IT_VF32, c0, B.op2(::Op::FMul, IT_VF32, w1, c1)),
+                                    B.op2(::Op::FMul, IT_VF32, w2, c2));
+                vstore(B.ptrAdd(regBase, c * 16), val);
+            }
+        }
+    } else {
+        ::Inst* fOne = B.cf32(1.0f);
+        for (int l = 0; l < 4; ++l) {
+            ::Inst* b1 = B.loadRaw(IT_F32, 4, B.ptrAdd(B.op2(::Op::Add, IT_W, b1Base, gOff16), l * 4));
+            ::Inst* b2 = B.loadRaw(IT_F32, 4, B.ptrAdd(B.op2(::Op::Add, IT_W, b2Base, gOff16), l * 4));
+            ::Inst* l1 = B.op2(::Op::FMul, IT_F32, b1, q1S);
+            ::Inst* l2 = B.op2(::Op::FMul, IT_F32, b2, q2S);
+            ::Inst* b0 = B.op2(::Op::FSub, IT_F32, B.op2(::Op::FSub, IT_F32, fOne, b1), b2);
+            ::Inst* sum = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, b0, q0S), l1), l2);
+            B.storeRaw(4, B.ptrAdd(B.op2(::Op::Add, IT_W, wiBase, gOff16), l * 4), sum);
+            ::Inst* is = B.op2(::Op::FDiv, IT_F32, fOne, sum);
+            ::Inst* p1 = B.op2(::Op::FMul, IT_F32, l1, is);
+            ::Inst* p2 = B.op2(::Op::FMul, IT_F32, l2, is);
+            for (uint32_t v = 0; v < n_varyings; ++v) {
+                const bool np = (np_mask >> v & 1u) != 0;
+                ::Inst* w1 = np ? b1 : p1;
+                ::Inst* w2 = np ? b2 : p2;
+                ::Inst* regBase = B.op2(::Op::Add, IT_W, B.loadRaw(IT_W, sizeof(void*), B.ptrAdd(dstArr, v * sizeof(void*))), gOff64);
+                for (uint32_t c = 0; c < 4; ++c) {
+                    const i64 po = static_cast<i64>((v * 4 + c) * 3) * 4;
+                    ::Inst* c0 = B.loadRaw(IT_F32, 4, B.ptrAdd(plBase, po));
+                    ::Inst* c1 = B.loadRaw(IT_F32, 4, B.ptrAdd(plBase, po + 4));
+                    ::Inst* c2 = B.loadRaw(IT_F32, 4, B.ptrAdd(plBase, po + 8));
+                    ::Inst* val = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FAdd, IT_F32, c0, B.op2(::Op::FMul, IT_F32, w1, c1)),
+                                        B.op2(::Op::FMul, IT_F32, w2, c2));
+                    B.storeRaw(4, B.ptrAdd(regBase, c * 16 + l * 4), val);
+                }
+            }
+        }
+    }
+
+    B.storeRaw(4, gSlot, B.op2(::Op::Add, IT_W, gVal, B.c64(1)));
+    B.br(bLoop);
+
+    B.bb = bExit;
+    B.add(f->newInst(::Op::Ret, IT_VOID, bExit));
+    return true;
+}
+
+static bool emit_tex2d_ir(IRModule& M, const Target& T, PipeFmt fmt, bool linear, abi::PipeWrap ws, abi::PipeWrap wt,
+                          bool rect) {
+    int rShift = 0, bShift = 0;
+    bool hasAlpha = true;
+    if (!supported_rt_fmt(fmt, rShift, bShift, hasAlpha)) return false;
+    if ((ws != abi::PipeWrap::kRepeat && ws != abi::PipeWrap::kClampToEdge) ||
+        (wt != abi::PipeWrap::kRepeat && wt != abi::PipeWrap::kClampToEdge))
+        return false;
+
+    IRFunc* f = M.A.make<IRFunc>();
+    f->name = strtab.intern("sw_tex2d_quad");
+    f->index = M.funcs.n;
+    f->retTy = IT_VOID;
+    f->retVal = false;
+    f->exported = true;
+    f->paramTy.push(IT_W);
+    f->nparams = 1;
+    M.funcs.push(f);
+
+    Block* bEntry = f->newBlock();
+    Builder B{f, bEntry, T.bigEndian};
+    ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
+    argsPtr->imm = 0;
+
+    ::Inst* base = B.loadRaw(IT_W, sizeof(void*), B.ptrAdd(argsPtr, offsetof(Tex2dArgs, base)));
+    ::Inst* wI = B.loadRaw(IT_W, 4, B.ptrAdd(argsPtr, offsetof(Tex2dArgs, w)));
+    ::Inst* hI = B.loadRaw(IT_W, 4, B.ptrAdd(argsPtr, offsetof(Tex2dArgs, h)));
+    ::Inst* pitch = B.loadRaw(IT_W, 4, B.ptrAdd(argsPtr, offsetof(Tex2dArgs, pitch)));
+    ::Inst* u4Ptr = B.loadRaw(IT_W, sizeof(void*), B.ptrAdd(argsPtr, offsetof(Tex2dArgs, u4)));
+    ::Inst* v4Ptr = B.loadRaw(IT_W, sizeof(void*), B.ptrAdd(argsPtr, offsetof(Tex2dArgs, v4)));
+    ::Inst* outPtr = B.loadRaw(IT_W, sizeof(void*), B.ptrAdd(argsPtr, offsetof(Tex2dArgs, out4)));
+
+    ::Inst* wF = B.i2f(wI);
+    ::Inst* hF = B.i2f(hI);
+    ::Inst* wM1 = B.op2(::Op::Sub, IT_W, wI, B.c64(1));
+    ::Inst* hM1 = B.op2(::Op::Sub, IT_W, hI, B.c64(1));
+
+    auto wrapCoord = [&](::Inst* i, ::Inst* n, ::Inst* nM1, abi::PipeWrap mode) -> ::Inst* {
+        if (mode == abi::PipeWrap::kClampToEdge) {
+            ::Inst* c0 = B.select(B.op2(::Op::LtS, IT_W, i, B.c64(0)), B.c64(0), i);
+            return B.select(B.op2(::Op::LtS, IT_W, nM1, c0), nM1, c0);
+        }
+        // kRepeat: r = i % n; if (r < 0) r += n;
+        ::Inst* r = B.op2(::Op::RemS, IT_W, i, n);
+        return B.select(B.op2(::Op::LtS, IT_W, r, B.c64(0)), B.op2(::Op::Add, IT_W, r, n), r);
+    };
+
+    auto floorInt = [&](::Inst* x) -> ::Inst* {
+        ::Inst* i = B.f2i(x);
+        ::Inst* fi = B.i2f(i);
+        return B.select(B.op2(::Op::FLt, IT_W, x, fi), B.op2(::Op::Sub, IT_W, i, B.c64(1)), i);
+    };
+
+    auto loadTexel = [&](::Inst* tx, ::Inst* ty, ::Inst* rgba[4]) {
+        ::Inst* addr = B.op2(::Op::Add, IT_W, base, B.op2(::Op::Add, IT_W, B.op2(::Op::Mul, IT_W, ty, pitch), B.op2(::Op::Shl, IT_W, tx, B.c64(2))));
+        ::Inst* w = B.loadLE32(addr);
+        rgba[0] = B.unpackUnorm8(w, rShift);
+        rgba[1] = B.unpackUnorm8(w, 8);
+        rgba[2] = B.unpackUnorm8(w, bShift);
+        rgba[3] = B.unpackUnorm8(w, 24);
+    };
+
+    for (int l = 0; l < 4; ++l) {
+        ::Inst* u = B.loadRaw(IT_F32, 4, B.ptrAdd(u4Ptr, l * 4));
+        ::Inst* v = B.loadRaw(IT_F32, 4, B.ptrAdd(v4Ptr, l * 4));
+        if (!rect) {
+            u = B.op2(::Op::FMul, IT_F32, u, wF);
+            v = B.op2(::Op::FMul, IT_F32, v, hF);
+        }
+        ::Inst* out[4];
+        if (!linear) {
+            ::Inst* tx = wrapCoord(floorInt(u), wI, wM1, ws);
+            ::Inst* ty = wrapCoord(floorInt(v), hI, hM1, wt);
+            loadTexel(tx, ty, out);
+        } else {
+            ::Inst* us = B.op2(::Op::FSub, IT_F32, u, B.cf32(0.5f));
+            ::Inst* vs = B.op2(::Op::FSub, IT_F32, v, B.cf32(0.5f));
+            ::Inst* i0 = floorInt(us);
+            ::Inst* j0 = floorInt(vs);
+            ::Inst* a = B.op2(::Op::FSub, IT_F32, us, B.i2f(i0));
+            ::Inst* b = B.op2(::Op::FSub, IT_F32, vs, B.i2f(j0));
+            ::Inst* ia = B.op2(::Op::FSub, IT_F32, B.cf32(1.0f), a);
+            ::Inst* ib = B.op2(::Op::FSub, IT_F32, B.cf32(1.0f), b);
+            ::Inst* x0 = wrapCoord(i0, wI, wM1, ws);
+            ::Inst* x1 = wrapCoord(B.op2(::Op::Add, IT_W, i0, B.c64(1)), wI, wM1, ws);
+            ::Inst* y0 = wrapCoord(j0, hI, hM1, wt);
+            ::Inst* y1 = wrapCoord(B.op2(::Op::Add, IT_W, j0, B.c64(1)), hI, hM1, wt);
+            ::Inst *p00[4], *p10[4], *p01[4], *p11[4];
+            loadTexel(x0, y0, p00);
+            loadTexel(x1, y0, p10);
+            loadTexel(x0, y1, p01);
+            loadTexel(x1, y1, p11);
+            ::Inst* w00 = B.op2(::Op::FMul, IT_F32, ia, ib);
+            ::Inst* w10 = B.op2(::Op::FMul, IT_F32, a, ib);
+            ::Inst* w01 = B.op2(::Op::FMul, IT_F32, ia, b);
+            ::Inst* w11 = B.op2(::Op::FMul, IT_F32, a, b);
+            for (int c = 0; c < 4; ++c) {
+                ::Inst* s0 = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, p00[c], w00), B.op2(::Op::FMul, IT_F32, p10[c], w10));
+                ::Inst* s1 = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, p01[c], w01), B.op2(::Op::FMul, IT_F32, p11[c], w11));
+                out[c] = B.op2(::Op::FAdd, IT_F32, s0, s1);
+            }
+        }
+        for (int c = 0; c < 4; ++c) B.storeRaw(4, B.ptrAdd(outPtr, c * 16 + l * 4), out[c]);
+    }
+    B.add(f->newInst(::Op::Ret, IT_VOID, B.bb));
+    return true;
+}
 
 } // namespace
 
@@ -507,6 +743,122 @@ DsFn lookup_ds(PipeFmt fmt, PipeCompare zfunc, bool write) {
     return reinterpret_cast<DsFn>(freeSlot->fn);
 }
 
+InterpFn lookup_interp(uint32_t n_varyings, uint32_t np_mask) {
+    if (!n_varyings || n_varyings > 32) return nullptr;
+    const uint64_t key = (uint64_t{n_varyings} << 32) | uint64_t{np_mask} | (1ull << 63);
+
+    while (gRopLock.test_and_set(std::memory_order_acquire))
+        ;
+    struct Unlock {
+        ~Unlock() { gRopLock.clear(std::memory_order_release); }
+    } guard;
+
+    RopEntry* freeSlot = nullptr;
+    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
+        if (gInterpCache[i].used && gInterpCache[i].key == key)
+            return gInterpCache[i].failed ? nullptr : reinterpret_cast<InterpFn>(gInterpCache[i].fn);
+        if (!gInterpCache[i].used && !freeSlot) freeSlot = &gInterpCache[i];
+    }
+    if (!freeSlot) return nullptr;
+
+    const char* targetName = hostTarget();
+    Target* T = targetName ? targetByName(targetName) : nullptr;
+    if (!T) {
+        freeSlot->used = true;
+        freeSlot->key = key;
+        freeSlot->failed = true;
+        return nullptr;
+    }
+
+    IRModule M;
+    M.wordBits = T->wordBits();
+    M.cc = T->cc;
+    if (!emit_interp_ir(M, *T, n_varyings, np_mask)) {
+        freeSlot->used = true;
+        freeSlot->key = key;
+        freeSlot->failed = true;
+        return nullptr;
+    }
+
+    CompileOptions opt;
+    opt.optLevel = 2;
+    StrBuf err;
+    if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
+        freeSlot->used = true;
+        freeSlot->key = key;
+        freeSlot->failed = true;
+        return nullptr;
+    }
+
+    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, "sw_interp_batch");
+    freeSlot->key = key;
+    freeSlot->used = true;
+    freeSlot->failed = (freeSlot->fn == nullptr);
+    return reinterpret_cast<InterpFn>(freeSlot->fn);
+}
+
+Tex2dFn lookup_tex2d(PipeFmt fmt, bool linear, abi::PipeWrap ws, abi::PipeWrap wt, bool rect) {
+    int rShift = 0, bShift = 0;
+    bool hasAlpha = true;
+    if (!supported_rt_fmt(fmt, rShift, bShift, hasAlpha)) return nullptr;
+    if ((ws != abi::PipeWrap::kRepeat && ws != abi::PipeWrap::kClampToEdge) ||
+        (wt != abi::PipeWrap::kRepeat && wt != abi::PipeWrap::kClampToEdge))
+        return nullptr;
+
+    const uint64_t key = (static_cast<uint64_t>(fmt) << 0) | (uint64_t{linear ? 1u : 0u} << 8) |
+                         (static_cast<uint64_t>(ws) << 16) | (static_cast<uint64_t>(wt) << 24) |
+                         (uint64_t{rect ? 1u : 0u} << 32) | (1ull << 63);
+
+    while (gRopLock.test_and_set(std::memory_order_acquire))
+        ;
+    struct Unlock {
+        ~Unlock() { gRopLock.clear(std::memory_order_release); }
+    } guard;
+
+    RopEntry* freeSlot = nullptr;
+    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
+        if (gTex2dCache[i].used && gTex2dCache[i].key == key)
+            return gTex2dCache[i].failed ? nullptr : reinterpret_cast<Tex2dFn>(gTex2dCache[i].fn);
+        if (!gTex2dCache[i].used && !freeSlot) freeSlot = &gTex2dCache[i];
+    }
+    if (!freeSlot) return nullptr;
+
+    const char* targetName = hostTarget();
+    Target* T = targetName ? targetByName(targetName) : nullptr;
+    if (!T) {
+        freeSlot->used = true;
+        freeSlot->key = key;
+        freeSlot->failed = true;
+        return nullptr;
+    }
+
+    IRModule M;
+    M.wordBits = T->wordBits();
+    M.cc = T->cc;
+    if (!emit_tex2d_ir(M, *T, fmt, linear, ws, wt, rect)) {
+        freeSlot->used = true;
+        freeSlot->key = key;
+        freeSlot->failed = true;
+        return nullptr;
+    }
+
+    CompileOptions opt;
+    opt.optLevel = 2;
+    StrBuf err;
+    if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
+        freeSlot->used = true;
+        freeSlot->key = key;
+        freeSlot->failed = true;
+        return nullptr;
+    }
+
+    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, "sw_tex2d_quad");
+    freeSlot->key = key;
+    freeSlot->used = true;
+    freeSlot->failed = (freeSlot->fn == nullptr);
+    return reinterpret_cast<Tex2dFn>(freeSlot->fn);
+}
+
 } // namespace gpu::sw::detail::jit_rop
 
 #else
@@ -515,6 +867,8 @@ namespace gpu::sw::detail::jit_rop {
 
 RtFn lookup_rt(PipeFmt, const pipe::Blend&, bool) { return nullptr; }
 DsFn lookup_ds(PipeFmt, PipeCompare, bool) { return nullptr; }
+InterpFn lookup_interp(uint32_t, uint32_t) { return nullptr; }
+Tex2dFn lookup_tex2d(PipeFmt, bool, abi::PipeWrap, abi::PipeWrap, bool) { return nullptr; }
 
 } // namespace gpu::sw::detail::jit_rop
 

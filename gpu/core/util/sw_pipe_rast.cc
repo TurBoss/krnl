@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/util/sw_pipe_priv.h"
+#include "core/util/sw_pipe_rast_jit.h"
 
 namespace gpu::sw::detail {
 
@@ -596,8 +597,26 @@ void Ctx::flush(const Tri& t, const Setup& s) {
     uint32_t live = frags.mask;
     frags.n = frags.mask = 0;
     alignas(16) float wi[ip::kGroups][4];
+    bool jit_interped = false;
+    if (varying) {
+        uint32_t nv = 0, np_mask = 0;
+        ip::Reg* dst_regs[32];
+        for (const FsIn& in : fins) {
+            if (in.kind == kFsVary && nv < 32) {
+                if (in.np) np_mask |= 1u << nv;
+                dst_regs[nv++] = fsm.in(in.reg);
+            }
+        }
+        if (nv > 0 && nv <= 32) {
+            if (jit_rop::InterpFn ifn = jit_rop::lookup_interp(nv, np_mask)) {
+                jit_rop::InterpArgs ia{&frags.b1[0][0], &frags.b2[0][0], &wi[0][0], planes.data(), dst_regs, s.q0, s.q1, s.q2, n};
+                ifn(&ia);
+                jit_interped = true;
+            }
+        }
+    }
     VF b1[ip::kGroups], b2[ip::kGroups], p1[ip::kGroups], p2[ip::kGroups];
-    for (uint32_t g = 0; g < n && varying; ++g) {
+    for (uint32_t g = 0; g < n && varying && !jit_interped; ++g) {
         __builtin_memcpy(&b1[g], frags.b1[g], 16), __builtin_memcpy(&b2[g], frags.b2[g], 16);
         const VF l1 = b1[g] * s.q1, l2 = b2[g] * s.q2, sum = (1.0f - b1[g] - b2[g]) * s.q0 + l1 + l2, is = 1.0f / sum;
         p1[g] = l1 * is, p2[g] = l2 * is;
@@ -608,6 +627,10 @@ void Ctx::flush(const Tri& t, const Setup& s) {
         ip::Reg* const r = fsm.in(in.reg);
         switch (in.kind) {
         case kFsVary: {
+            if (jit_interped) {
+                pl += 12;
+                break;
+            }
             const VF* w1 = in.np ? b1 : p1;
             const VF* w2 = in.np ? b2 : p2;
             for (uint32_t c = 0; c < 4; ++c, pl += 3)

@@ -4,6 +4,7 @@
 
 #include "core/util/sw_tex.h"
 #include "core/util/sw_fmt.h"
+#include "core/util/sw_pipe_rast_jit.h"
 #include "core/util/bc.h"
 #include "core/util/bptc.h"
 #include "core/util/etc2.h"
@@ -701,8 +702,25 @@ void tex_sample(void* stage, const TexReq& q) {
     if (q.op == Op::kTxf) return tex_fetch(u, ti, q, off);
 
     if (u.quad && q.quad && (q.op == Op::kTex || q.op == Op::kTxp) && !(off[0] | off[1]) && q.ret == TexRet::kFloat &&
-        (q.target == TexTarget::k2D || q.target == TexTarget::kRect))
-        return tex_quad(u, ti.rect || u.samp.unnormalized, q);
+        (q.target == TexTarget::k2D || q.target == TexTarget::kRect)) {
+        const bool rect = ti.rect || u.samp.unnormalized;
+        const bool id_swz = u.tex.swizzle[0] == 0 && u.tex.swizzle[1] == 1 && u.tex.swizzle[2] == 2 && u.tex.swizzle[3] == 3;
+        if (q.op == Op::kTex && !u.compare && id_swz && u.samp.mip == PipeMipFilter::kNone &&
+            u.samp.min == u.samp.mag && u.lv[u.base_level].ok) {
+            const bool lin = u.samp.min == PipeFilter::kLinear;
+            if (detail::jit_rop::Tex2dFn tfn = detail::jit_rop::lookup_tex2d(u.tex.fmt, lin, u.wrap[0], u.wrap[1], rect)) {
+                const TexLevel& lv = u.lv[u.base_level];
+                alignas(16) float u4[4], v4[4], out4[16];
+                __builtin_memcpy(u4, q.src[0]->v[0], 16);
+                __builtin_memcpy(v4, q.src[0]->v[1], 16);
+                detail::jit_rop::Tex2dArgs ta{u.base + lv.off, lv.w, lv.h, lv.pitch, u4, v4, out4};
+                tfn(&ta);
+                __builtin_memcpy(o.v, out4, 64);
+                return;
+            }
+        }
+        return tex_quad(u, rect, q);
+    }
 
     // Coordinates per lane: c = s, t, r; cube directions become face coordinates.
     const Reg& s0 = *q.src[0];

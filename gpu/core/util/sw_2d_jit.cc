@@ -345,30 +345,26 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     ::Inst* srcX0 = (hasSrc && sf.bpp == 1 && !srcSampled && !srcLinear) ? B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, src_x0))) : nullptr;
     ::Inst* mskX0 = (hasMask && mf.bpp == 1 && !mskSampled && !mskLinear) ? B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, msk_x0))) : nullptr;
 
-    // 16.16 fixed-point horizontal stepping state (no Tap array!).
+    // 16.16 fixed-point horizontal stepping (direct induction from idx, no loop-carried slot!).
     const bool useSrcFp = hasSrc && (srcSampled || srcLinear);
     const bool useMskFp = hasMask && (mskSampled || mskLinear);
-    ::Inst* sDu = nullptr, *sLoFp = nullptr, *sHiFp = nullptr, *sHiMax = nullptr, *sUSlot = nullptr;
+    ::Inst *sU0 = nullptr, *sDu = nullptr, *sLoFp = nullptr, *sHiFp = nullptr, *sHiMax = nullptr;
     if (useSrcFp) {
-        ::Inst* sU0 = B.loadRaw(sizeof(int64_t), B.ptrAdd(argsPtr, offsetof(SpanArgs, s_u0)), true);
+        sU0 = B.loadRaw(sizeof(int64_t), B.ptrAdd(argsPtr, offsetof(SpanArgs, s_u0)), true);
         sDu = B.loadRaw(sizeof(int64_t), B.ptrAdd(argsPtr, offsetof(SpanArgs, s_du)), true);
         ::Inst* sLo = B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, s_lo)), true);
         sHiMax = B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, s_hi)), true);
         sLoFp = B.op2(::Op::Shl, sLo, B.c(16));
         sHiFp = B.op2(::Op::Shl, B.op2(::Op::Sub, sHiMax, B.c(1)), B.c(16));
-        sUSlot = B.slot(sizeof(int64_t), sizeof(int64_t));
-        B.storeRaw(sizeof(int64_t), sUSlot, sU0);
     }
-    ::Inst* mDu = nullptr, *mLoFp = nullptr, *mHiFp = nullptr, *mHiMax = nullptr, *mUSlot = nullptr;
+    ::Inst *mU0 = nullptr, *mDu = nullptr, *mLoFp = nullptr, *mHiFp = nullptr, *mHiMax = nullptr;
     if (useMskFp) {
-        ::Inst* mU0 = B.loadRaw(sizeof(int64_t), B.ptrAdd(argsPtr, offsetof(SpanArgs, m_u0)), true);
+        mU0 = B.loadRaw(sizeof(int64_t), B.ptrAdd(argsPtr, offsetof(SpanArgs, m_u0)), true);
         mDu = B.loadRaw(sizeof(int64_t), B.ptrAdd(argsPtr, offsetof(SpanArgs, m_du)), true);
         ::Inst* mLo = B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, m_lo)), true);
         mHiMax = B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, m_hi)), true);
         mLoFp = B.op2(::Op::Shl, mLo, B.c(16));
         mHiFp = B.op2(::Op::Shl, B.op2(::Op::Sub, mHiMax, B.c(1)), B.c(16));
-        mUSlot = B.slot(sizeof(int64_t), sizeof(int64_t));
-        B.storeRaw(sizeof(int64_t), mUSlot, mU0);
     }
 
     const RGBA col = unpack_argb8888(B, colWord);
@@ -394,10 +390,9 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
         RGBA s = col;
         if (hasSrc) {
             if (useSrcFp) {
-                ::Inst* uFp = B.loadRaw(sizeof(int64_t), sUSlot, true);
+                ::Inst* uFp = B.op2(::Op::Add, sU0, B.op2(::Op::Mul, idx, sDu));
                 ::Inst *i0 = nullptr, *i1 = nullptr, *xf = nullptr;
                 B.fixedTap(uFp, sLoFp, sHiFp, sHiMax, srcLinear, i0, i1, xf);
-                B.storeRaw(sizeof(int64_t), sUSlot, B.op2(::Op::Add, uFp, sDu));
                 if (srcLinear) s = read_bilinear_fp(B, src0Row, src1Row, i0, i1, xf, syF, sf);
                 else s = unpack_px(B, B.loadPixel(src0Row, i0, sf), sf);
             } else {
@@ -416,18 +411,25 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
                 s.a = B.mul255(s.a, col.a);
             }
         }
+        Block* bNext = nullptr;
         if (hasMask) {
             ::Inst* ma = nullptr;
             if (useMskFp) {
-                ::Inst* uFp = B.loadRaw(sizeof(int64_t), mUSlot, true);
+                ::Inst* uFp = B.op2(::Op::Add, mU0, B.op2(::Op::Mul, idx, mDu));
                 ::Inst *i0 = nullptr, *i1 = nullptr, *xf = nullptr;
                 B.fixedTap(uFp, mLoFp, mHiFp, mHiMax, mskLinear, i0, i1, xf);
-                B.storeRaw(sizeof(int64_t), mUSlot, B.op2(::Op::Add, uFp, mDu));
                 if (mskLinear) ma = read_bilinear_fp(B, msk0Row, msk1Row, i0, i1, xf, myF, mf).a;
                 else ma = unpack_px(B, B.loadPixel(msk0Row, i0, mf), mf).a;
             } else {
                 ::Inst* xi = mskX0 ? B.op2(::Op::Add, mskX0, idx) : idx;
                 ma = unpack_px(B, B.loadPixel(msk0Row, xi, mf), mf).a;
+            }
+            // Sparse glyph/mask VRAM fast-path: skip dst read+write when ma == 0 on Over without bg!
+            if (!hasSrc && !textBg && op == CompOp::kOver) {
+                Block* bDoBlend = f->newBlock();
+                bNext = f->newBlock();
+                B.condBr(B.op2(::Op::Eq, ma, B.c(0)), bNext, bDoBlend);
+                B.bb = bDoBlend;
             }
             s.r = B.mul255(s.r, ma);
             s.g = B.mul255(s.g, ma);
@@ -457,6 +459,10 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
         }
 
         B.storePixel(dstRow, idx, pack_px(B, out, df), df);
+        if (bNext) {
+            B.br(bNext);
+            B.bb = bNext;
+        }
     }
 
     B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, idx, B.c(1)));

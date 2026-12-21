@@ -599,9 +599,9 @@ struct Builder {
     }
 };
 
-static bool emit_shader(IRModule& M, bool use_vec, bool has_fround, const Module& m, const uint32_t* cb_bases,
-                        const uint16_t* cb_bindings, const uint32_t* cb_vec4s, uint32_t cb_count, uint32_t vertices,
-                        const HelperIds& H) {
+static bool emit_shader(IRModule& M, bool use_vec, bool has_fround, bool is64, const Module& m,
+                        const uint32_t* cb_bases, const uint16_t* cb_bindings, const uint32_t* cb_vec4s,
+                        uint32_t cb_count, uint32_t vertices, const HelperIds& H) {
     if (m.code.size() > kMaxCode) return false;
 
     IRFunc* f = M.A.make<IRFunc>();
@@ -1035,6 +1035,15 @@ static bool emit_shader(IRModule& M, bool use_vec, bool has_fround, const Module
             const uint8_t m0 = static_cast<uint8_t>((in.src[0].abs ? 1 : 0) | (in.src[0].neg ? 2 : 0));
             const uint8_t m1 = static_cast<uint8_t>((in.src[1].abs ? 1 : 0) | (in.src[1].neg ? 2 : 0));
             const uint8_t m2 = static_cast<uint8_t>((in.src[2].abs ? 1 : 0) | (in.src[2].neg ? 2 : 0));
+            const bool inlineD =
+                is64 && (in.op == gpu::shader::Op::kDAdd || in.op == gpu::shader::Op::kDMul ||
+                         in.op == gpu::shader::Op::kDMad || in.op == gpu::shader::Op::kDDiv ||
+                         in.op == gpu::shader::Op::kDRcp || in.op == gpu::shader::Op::kDSqrt ||
+                         in.op == gpu::shader::Op::kDRsq || in.op == gpu::shader::Op::kDMin ||
+                         in.op == gpu::shader::Op::kDMax || in.op == gpu::shader::Op::kDLt ||
+                         in.op == gpu::shader::Op::kDGe || in.op == gpu::shader::Op::kDEq ||
+                         in.op == gpu::shader::Op::kDNe || in.op == gpu::shader::Op::kF2D ||
+                         in.op == gpu::shader::Op::kI2D || in.op == gpu::shader::Op::kD2F);
             for (uint32_t sIdx = 0; sIdx < oi.srcs; ++sIdx) {
                 const uint8_t sw = double_sources(in.op) ? double_swizzle(in.src[sIdx].swizzle) : in.src[sIdx].swizzle;
                 ::Inst* dstScratch = sIdx == 0 ? scratchA : sIdx == 1 ? scratchB : scratchC;
@@ -1043,9 +1052,79 @@ static bool emit_shader(IRModule& M, bool use_vec, bool has_fround, const Module
                     B.storeI(B.ptrAdd(dstScratch, c * 16), fetchRawI(in.src[sIdx], sc));
                 }
             }
-            const uint64_t packed = static_cast<uint64_t>(in.op) | (uint64_t{dbl} << 8) | (uint64_t{m0} << 16) |
-                                    (uint64_t{m1} << 18) | (uint64_t{m2} << 20);
-            B.callN(H.double4, {B.c64(static_cast<i64>(packed)), scratchA, scratchB, scratchC, scratchR});
+            if (inlineD) {
+                auto cf64 = [&](double v) -> ::Inst* {
+                    uint64_t u = 0;
+                    memcpy(&u, &v, 8);
+                    return B.add(f->newConst(static_cast<i64>(u), IT_F64, B.bb));
+                };
+                auto loadD = [&](::Inst* base, uint32_t k, uint32_t l, uint8_t dmod) -> ::Inst* {
+                    ::Inst* lo = B.load(IT_W, 4, false, B.ptrAdd(base, (2 * k) * 16 + l * 4));
+                    ::Inst* hi = B.load(IT_W, 4, false, B.ptrAdd(base, (2 * k + 1) * 16 + l * 4));
+                    if (dmod & 1) hi = B.op2(::Op::And, IT_W, hi, B.c64(0x7fffffff));
+                    if (dmod & 2) hi = B.op2(::Op::Xor, IT_W, hi, B.c64(static_cast<i64>(0x80000000u)));
+                    ::Inst* u64 = B.op2(::Op::Or, IT_W, lo, B.op2(::Op::Shl, IT_W, hi, B.c64(32)));
+                    return B.op1(::Op::Bitcast, IT_F64, u64);
+                };
+                auto storeD = [&](uint32_t k, uint32_t l, ::Inst* dv) {
+                    if (dbl & 4u) dv = B.op2(::Op::FMax, IT_F64, cf64(0.0), B.op2(::Op::FMin, IT_F64, cf64(1.0), dv));
+                    ::Inst* u64 = B.op1(::Op::Bitcast, IT_W, dv);
+                    B.store(4, B.ptrAdd(scratchR, (2 * k) * 16 + l * 4), u64);
+                    B.store(4, B.ptrAdd(scratchR, (2 * k + 1) * 16 + l * 4), B.op2(::Op::ShrL, IT_W, u64, B.c64(32)));
+                };
+                for (uint32_t k = 0; k < 2; ++k) {
+                    if (!(dbl >> k & 1)) continue;
+                    for (uint32_t l = 0; l < 4; ++l) {
+                        ::Inst* x = double_sources(in.op) ? loadD(scratchA, k, l, m0) : nullptr;
+                        ::Inst* y = (double_sources(in.op) && oi.srcs >= 2) ? loadD(scratchB, k, l, m1) : nullptr;
+                        ::Inst* z = (double_sources(in.op) && oi.srcs >= 3) ? loadD(scratchC, k, l, m2) : nullptr;
+                        switch (in.op) {
+                        case gpu::shader::Op::kDAdd: storeD(k, l, B.op2(::Op::FAdd, IT_F64, x, y)); break;
+                        case gpu::shader::Op::kDMul: storeD(k, l, B.op2(::Op::FMul, IT_F64, x, y)); break;
+                        case gpu::shader::Op::kDMad: storeD(k, l, B.op2(::Op::FAdd, IT_F64, B.op2(::Op::FMul, IT_F64, x, y), z)); break;
+                        case gpu::shader::Op::kDDiv: storeD(k, l, B.op2(::Op::FDiv, IT_F64, x, y)); break;
+                        case gpu::shader::Op::kDRcp: storeD(k, l, B.op2(::Op::FDiv, IT_F64, cf64(1.0), x)); break;
+                        case gpu::shader::Op::kDSqrt: storeD(k, l, B.op1(::Op::FSqrt, IT_F64, x)); break;
+                        case gpu::shader::Op::kDRsq: storeD(k, l, B.op2(::Op::FDiv, IT_F64, cf64(1.0), B.op1(::Op::FSqrt, IT_F64, x))); break;
+                        case gpu::shader::Op::kDMin: storeD(k, l, B.op2(::Op::FMin, IT_F64, x, y)); break;
+                        case gpu::shader::Op::kDMax: storeD(k, l, B.op2(::Op::FMax, IT_F64, x, y)); break;
+                        case gpu::shader::Op::kF2D: {
+                            ::Inst* fv = B.load(IT_F32, 4, false, B.ptrAdd(scratchA, k * 16 + l * 4));
+                            storeD(k, l, B.op1(::Op::FConv, IT_F64, fv));
+                            break;
+                        }
+                        case gpu::shader::Op::kI2D: {
+                            ::Inst* iv = B.load(IT_W, 4, true, B.ptrAdd(scratchA, k * 16 + l * 4));
+                            ::Inst* cv = f->newInst(::Op::IToF, IT_F64, B.bb, IRFunc::zeroLoc, iv);
+                            cv->sign = true;
+                            storeD(k, l, B.add(cv));
+                            break;
+                        }
+                        case gpu::shader::Op::kDLt:
+                        case gpu::shader::Op::kDGe:
+                        case gpu::shader::Op::kDEq:
+                        case gpu::shader::Op::kDNe: {
+                            ::Inst* b = in.op == gpu::shader::Op::kDLt ? B.op2(::Op::FLt, IT_W, x, y)
+                                      : in.op == gpu::shader::Op::kDGe ? B.op2(::Op::FLe, IT_W, y, x)
+                                      : in.op == gpu::shader::Op::kDEq ? B.op2(::Op::FEq, IT_W, x, y)
+                                                                       : B.op2(::Op::FNe, IT_W, x, y);
+                            B.store(4, B.ptrAdd(scratchR, k * 16 + l * 4), B.op2(::Op::Sub, IT_W, B.c64(0), b));
+                            break;
+                        }
+                        case gpu::shader::Op::kD2F: {
+                            ::Inst* fv = B.op1(::Op::FConv, IT_F32, x);
+                            B.store(4, B.ptrAdd(scratchR, k * 16 + l * 4), fv);
+                            break;
+                        }
+                        default: break;
+                        }
+                    }
+                }
+            } else {
+                const uint64_t packed = static_cast<uint64_t>(in.op) | (uint64_t{dbl} << 8) | (uint64_t{m0} << 16) |
+                                        (uint64_t{m1} << 18) | (uint64_t{m2} << 20);
+                B.callN(H.double4, {B.c64(static_cast<i64>(packed)), scratchA, scratchB, scratchC, scratchR});
+            }
             writeI = true;
             for (uint32_t c = 0; c < 4; ++c)
                 if (dm >> c & 1) resI[c] = B.loadI(B.ptrAdd(scratchR, c * 16));
@@ -1143,7 +1222,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool has_fround, const Module
             case gpu::shader::Op::kRsq:
                 writeF = true;
                 for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) resF[c] = callUnaryF(H.rsq4, fetchF(in.src[0], c, mods));
+                    if (dm >> c & 1) resF[c] = B.fOp2(::Op::FDiv, getVfOne(), B.fOp1(::Op::FSqrt, fetchF(in.src[0], c, mods)));
                 break;
             case gpu::shader::Op::kExp2:
                 writeF = true;
@@ -1847,7 +1926,8 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     H.fetch_rel = declExt(M, "gpu_jit_fetch_rel", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W})->index;
     H.store_rel = declExt(M, "gpu_jit_store_rel", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
 
-    if (!emit_shader(M, use_vec, has_fround, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
+    const bool is64 = T->wordBits() == 64;
+    if (!emit_shader(M, use_vec, has_fround, is64, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
 
     ::Vec<JitSym> hostSyms;
     auto regSym = [&](const char* name, void* addr) { hostSyms.push(JitSym{name, addr}); };
