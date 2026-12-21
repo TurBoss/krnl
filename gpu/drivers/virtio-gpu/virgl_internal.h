@@ -104,12 +104,13 @@ inline uint32_t f32_bits(float v) {
 bool submit_cb(FbDev* dev);
 void cb_reserve(FbDev* dev, uint32_t need);
 void cb_push(FbDev* dev, uint32_t v);
+void cb_push_bytes(FbDev* dev, const uint8_t* src, uint32_t bytes);
 bool create_res_3d(FbDev* dev, uint32_t res_id, uint32_t target, uint32_t fmt,
                    uint32_t bind, uint32_t w, uint32_t h, uint32_t depth,
                    uint32_t array_size, uint32_t last_level, uint32_t flags);
 void destroy_res_3d(FbDev* dev, uint32_t res_id);
 void emit_create_shader_text(FbDev* dev, uint32_t handle, uint32_t type, const char* tgsi);
-void flush_legacy_for_pipe(FbDev* dev);
+bool flush_legacy_for_pipe(FbDev* dev);
 void mark_front_back_dirty(FbDev* dev, uint32_t vram_off);
 void drop_legacy_texture(FbDev* dev, uint32_t vram_off);
 uint32_t alloc_res_id(FbDev* dev);

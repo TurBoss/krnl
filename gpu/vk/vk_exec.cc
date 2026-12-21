@@ -26,7 +26,11 @@ bool cs_flush(VkDevice_T& d) {
     const uint32_t bytes = static_cast<uint32_t>(w.size() * 4u);
     if (!win.slot || win.payload_bytes() < bytes) return ++d.cs.errors, w.clear(), false;
     uint8_t* dst = win.payload();
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    __builtin_memcpy(dst, w.data(), bytes);
+#else
     for (size_t i = 0; i < w.size(); ++i) abi::wr_le32(dst + i * 4u, w[i]);
+#endif
     w.clear();
     d.cs.idle = false, ++d.cs.sent;
     if (!win.submit_inline(bytes)) {
@@ -261,13 +265,20 @@ bool mem_gem(VkDevice_T& d, Memory& m) {
         r.width = static_cast<uint32_t>(m.size);
         m.gem = gem_create(d, r); // zeroed, as known is
         if (!m.gem) return false;
-        if (m.known) m.host_dirty = true;
+        if (m.known && m.dirty_hi == 0 && !m.mapped) m.mark_dirty(0, m.size);
     }
     if (!m.known || (!m.host_dirty && !m.mapped) || m.upload_epoch == d.epoch) return true;
-    m.host_dirty = false, m.upload_epoch = d.epoch;
-    const Changes c{m.host, m.known, static_cast<size_t>(m.size)};
+    uint64_t lo = m.dirty_lo, hi = m.dirty_hi;
+    if (m.mapped) {
+        if (m.map_lo < lo) lo = m.map_lo;
+        if (m.map_hi > hi) hi = m.map_hi;
+    }
+    if (hi > m.size) hi = m.size;
+    m.host_dirty = false, m.dirty_lo = ~uint64_t{0}, m.dirty_hi = 0, m.upload_epoch = d.epoch;
+    if (lo >= hi) return true;
+    const Changes c{m.host, m.known, static_cast<size_t>(hi)};
     size_t parts = 0;
-    for (size_t at = 0, end; c.next(at, end, kChunk, m.gpu_hi != 0); at = end) {
+    for (size_t at = static_cast<size_t>(lo), end; c.next(at, end, kChunk, m.gpu_hi != 0); at = end) {
         if (m.gpu_hi && ++parts > kSplit && !read_back(d)) return false;
         __builtin_memcpy(m.known + at, m.host + at, end - at);
         const uint32_t a[3] = {m.gem, static_cast<uint32_t>(at), static_cast<uint32_t>(end - at)};

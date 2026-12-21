@@ -142,7 +142,17 @@ struct Memory {
     uint8_t* known = nullptr;  // only with a copy: what gem holds without the GPU writes not read back yet, tells who changed a byte
     bool mapped = false, host_dirty = false;
     uint64_t upload_epoch = 0;
-    uint64_t gpu_lo = ~uint64_t{0}, gpu_hi = 0; // range written by the GPU and not read back yet
+    uint64_t map_lo = 0, map_hi = 0;                // currently mapped range [map_lo, map_hi)
+    uint64_t dirty_lo = ~uint64_t{0}, dirty_hi = 0; // host-modified range to scan in mem_gem()
+    uint64_t gpu_lo = ~uint64_t{0}, gpu_hi = 0;     // range written by the GPU and not read back yet
+
+    void mark_dirty(uint64_t off, uint64_t bytes) {
+        const uint64_t lo = off < size ? off : size;
+        const uint64_t hi = (bytes == VK_WHOLE_SIZE || bytes > size - lo) ? size : lo + bytes;
+        if (lo < dirty_lo) dirty_lo = lo;
+        if (hi > dirty_hi) dirty_hi = hi;
+        host_dirty = true;
+    }
 };
 
 struct Buffer {

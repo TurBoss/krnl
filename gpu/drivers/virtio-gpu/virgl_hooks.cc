@@ -820,6 +820,7 @@ void vgpu_hw_wait_idle(FbDev* self) {
     }
     vgpu_flush_verts(d);
     vgpu_submit_cb(d);
+    vgpu_drain_ctrlq(d);
 }
 
 // kReadPixels / sw_pipe runs after hw_wait_idle. Transfer tightly packed strips from

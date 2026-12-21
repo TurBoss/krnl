@@ -100,11 +100,15 @@ bool vgpu_submit_cb(VirtioGpuDev* d) {
     hdr->size       = abi::cpu_to_le32(payload_bytes);
 
     auto* dst = reinterpret_cast<uint32_t*>(d->dma_va + kOffCmd + sizeof(VgpuCmdSubmit3d));
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    __builtin_memcpy(dst, d->cb, payload_bytes);
+#else
     for (uint32_t i = 0; i < d->cb_len; ++i) dst[i] = abi::cpu_to_le32(d->cb[i]);
+#endif
     d->cb_len = 0;
 
     auto* resp_dst = reinterpret_cast<uint8_t*>(d->dma_va + kOffResp);
-    for (uint32_t i = 0; i < sizeof(VgpuCtrlHdr); ++i) resp_dst[i] = 0;
+    __builtin_memset(resp_dst, 0, sizeof(VgpuCtrlHdr));
 
     auto* desc = reinterpret_cast<volatile VirtqDesc*>(d->dma_va + kOffDesc);
     desc[0].addr  = abi::cpu_to_le64(d->dma_pa + kOffCmd);
@@ -127,8 +131,9 @@ bool vgpu_submit_cb(VirtioGpuDev* d) {
     mb();
     w16(d->notify, 0);
 
-    if (!vgpu_drain_ctrlq(d)) return false;
-    return abi::le32_to_cpu(reinterpret_cast<const VgpuCtrlHdr*>(resp_dst)->type) == kVgpuRespOkNoData;
+    // Pipelined submit: do not block here; the next submit_cb / send_cmd / wait_idle
+    // drains the ctrlq before reusing kOffCmd.
+    return !d->silent;
 }
 
 void emit_set_fb(VirtioGpuDev* d, uint32_t csurf, bool with_z) {
@@ -783,6 +788,32 @@ void cb_push(FbDev* dev, uint32_t v) {
     ::fb::cb_push(reinterpret_cast<VirtioGpuDev*>(dev), v);
 }
 
+void cb_push_bytes(FbDev* dev, const uint8_t* src, uint32_t bytes) {
+    auto* d = reinterpret_cast<VirtioGpuDev*>(dev);
+    const uint32_t dwords = (bytes + 3u) / 4u;
+    const uint32_t cap = static_cast<uint32_t>(sizeof(d->cb) / sizeof(d->cb[0]));
+    if (d->cb_len + dwords > cap) return;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    const uint32_t full = bytes & ~3u;
+    if (full) __builtin_memcpy(&d->cb[d->cb_len], src, full);
+    d->cb_len += full / 4u;
+    if (bytes & 3u) {
+        uint32_t tail = 0u;
+        __builtin_memcpy(&tail, src + full, bytes & 3u);
+        d->cb[d->cb_len++] = tail;
+    }
+#else
+    for (uint32_t i = 0u; i < dwords; ++i) {
+        uint32_t w = 0u;
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            const uint32_t idx = i * 4u + b;
+            if (idx < bytes) w |= static_cast<uint32_t>(src[idx]) << (b * 8u);
+        }
+        d->cb[d->cb_len++] = w;
+    }
+#endif
+}
+
 bool create_res_3d(FbDev* dev, uint32_t res_id, uint32_t target, uint32_t fmt,
                    uint32_t bind, uint32_t w, uint32_t h, uint32_t depth,
                    uint32_t array_size, uint32_t last_level, uint32_t flags) {
@@ -831,10 +862,12 @@ void emit_create_shader_text(FbDev* dev, uint32_t handle, uint32_t type, const c
     emit_create_shader(reinterpret_cast<VirtioGpuDev*>(dev), handle, type, tgsi);
 }
 
-void flush_legacy_for_pipe(FbDev* dev) {
+bool flush_legacy_for_pipe(FbDev* dev) {
     auto* d = reinterpret_cast<VirtioGpuDev*>(dev);
-    vgpu_flush_verts(d);
+    const bool was_legacy = !d->pipe_state_active || d->vtx_cnt > 0u;
+    if (d->vtx_cnt) vgpu_flush_verts(d);
     d->pipe_state_active = true;
+    return was_legacy;
 }
 
 void mark_front_back_dirty(FbDev* dev, uint32_t slot) {

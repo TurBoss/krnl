@@ -40,22 +40,96 @@ struct PipeRtEntry {
     uint32_t res_id = 0u, surf_id = 0u;
 };
 
+struct PipeBufEntry {
+    uint64_t vram = 0u;
+    uint32_t size = 0u;
+    uint32_t bind = 0u;
+    uint32_t res_id = 0u;
+    bool     dirty = true;
+    uint32_t idx_bytes = 0u, idx_first = 0u, idx_count = 0u;
+    uint32_t min_idx = 0u, max_idx = 0u;
+    bool     idx_bounds_valid = false;
+};
+
+constexpr size_t kMaxBufCache = 64;
+
 struct VirglPipeState {
-    uint32_t vb_res = 0u, vb_cap = 0u;
+    uint32_t vb_res = 0u, vb_cap = 0u, vb_pos = 0u;
     uint32_t ib_res = 0u, ib_cap = 0u;
 
-    bool blend_valid = false;
-    bool rs_valid    = false;
-    bool dsa_valid   = false;
-    bool ve_valid    = false;
-    bool samp_valid[kMaxUnits]{};
+    // Reusable scratch texture for overlapping self-blits
+    uint32_t blit_tmp_res = 0u, blit_tmp_w = 0u, blit_tmp_h = 0u, blit_tmp_fmt = 0u;
+
+    // Dirty-tracked VirGL object & dynamic state caches
+    bool     fb_valid = false;
+    uint32_t fb_ncb = 0u, fb_zsurf = 0u, fb_csurfs[kMaxTargets]{};
+
+    bool     blend_valid = false, blend_bound = false;
+    uint32_t blend_s0 = 0u, blend_rt[8]{};
+    bool     blend_col_valid = false;
+    uint32_t blend_col[4]{};
+
+    bool     rs_valid = false, rs_bound = false;
+    uint32_t rs_words[8]{};
+
+    bool     vp_valid = false;
+    uint32_t vp_words[6]{};
+
+    bool     scissor_valid = false;
+    uint32_t scissor_words[2]{};
+
+    bool     dsa_valid = false, dsa_bound = false;
+    uint32_t dsa_s0 = 0u, dsa_s1 = 0u, dsa_s2 = 0u;
+    bool     st_ref_valid = false;
+    uint32_t st_ref = 0u;
+
+    bool     vs_valid = false, fs_valid = false;
+    uint32_t bound_vs = 0u, bound_fs = 0u;
+
+    bool     ve_valid = false, ve_bound = false;
+    uint32_t ve_n = 0u;
+    uint32_t ve_words[kMaxAttribs * 4u]{};
+
+    bool     samp_valid[kMaxUnits]{};
+    uint32_t samp_words[kMaxUnits][8]{};
 
     gpu::Vec<PipeTexEntry> tex_cache;
     gpu::Vec<PipeRtEntry>  rt_cache;
+    gpu::Vec<PipeBufEntry> buf_cache;
 };
 
 VirglPipeState* g_vp_ptr = nullptr;
 inline VirglPipeState& vp() { return *g_vp_ptr; }
+
+void reset_bound_state() {
+    auto& s = vp();
+    s.fb_valid = false;
+    s.blend_bound = false;
+    s.blend_col_valid = false;
+    s.rs_bound = false;
+    s.vp_valid = false;
+    s.scissor_valid = false;
+    s.dsa_bound = false;
+    s.st_ref_valid = false;
+    s.vs_valid = s.fs_valid = false;
+    s.ve_bound = false;
+}
+
+void enter_pipe(FbDev* dev) {
+    if (flush_legacy_for_pipe(dev)) reset_bound_state();
+}
+
+void destroy_pipe_obj(FbDev* dev, uint32_t obj_type, uint32_t handle, bool unbind = true) {
+    if (unbind) {
+        cb_reserve(dev, 4u);
+        cb_push(dev, cmd0(kCcmdBindObject, obj_type, 1u));
+        cb_push(dev, 0u);
+    } else {
+        cb_reserve(dev, 2u);
+    }
+    cb_push(dev, cmd0(kCcmdDestroyObject, obj_type, 1u));
+    cb_push(dev, handle);
+}
 
 uint32_t map_virgl_fmt(PipeFmt f) {
     switch (f) {
@@ -176,7 +250,7 @@ uint32_t map_tex_target(abi::PipeTexTarget t) {
 }
 
 void inline_write_buf(FbDev* dev, uint32_t res_id, uint32_t dst_off, const uint8_t* src, uint32_t bytes) {
-    constexpr uint32_t kChunk = 8192u;
+    constexpr uint32_t kChunk = 32768u;
     uint32_t pos = 0u;
     while (pos < bytes) {
         const uint32_t n = (bytes - pos < kChunk) ? (bytes - pos) : kChunk;
@@ -194,14 +268,7 @@ void inline_write_buf(FbDev* dev, uint32_t res_id, uint32_t dst_off, const uint8
         cb_push(dev, n);  // w
         cb_push(dev, 1u); // h
         cb_push(dev, 1u); // d
-        for (uint32_t i = 0u; i < dwords; ++i) {
-            uint32_t w = 0u;
-            for (uint32_t b = 0u; b < 4u; ++b) {
-                const uint32_t idx = pos + i * 4u + b;
-                if (idx < pos + n) w |= static_cast<uint32_t>(src[idx]) << (b * 8u);
-            }
-            cb_push(dev, w);
-        }
+        cb_push_bytes(dev, src + pos, n);
         pos += n;
     }
 }
@@ -209,7 +276,7 @@ void inline_write_buf(FbDev* dev, uint32_t res_id, uint32_t dst_off, const uint8
 bool ensure_dyn_buf(FbDev* dev, uint32_t& res_id, uint32_t bind, uint32_t& cap, uint32_t need) {
     if (need == 0u) need = 256u;
     if (cap >= need && res_id != 0u) return true;
-    uint32_t ncap = (cap > 0u) ? cap : 16384u;
+    uint32_t ncap = (cap > 0u) ? cap : 65536u;
     while (ncap < need) ncap *= 2u;
     submit_cb(dev);
     const uint32_t old_res = res_id;
@@ -221,6 +288,38 @@ bool ensure_dyn_buf(FbDev* dev, uint32_t& res_id, uint32_t bind, uint32_t& cap, 
     res_id = new_res;
     cap = ncap;
     return true;
+}
+
+// Resolve a static VRAM buffer (VBO or IBO) to a cached VirGL PIPE_BUFFER resource.
+PipeBufEntry* resolve_cached_buf(FbDev* dev, uint64_t vram, uint32_t size, uint32_t bind, const uint8_t* vram_base) {
+    if (!size) return nullptr;
+    for (PipeBufEntry& e : vp().buf_cache) {
+        if (e.vram == vram && e.size >= size && e.bind == bind) {
+            if (e.dirty) {
+                inline_write_buf(dev, e.res_id, 0u, vram_base + vram, e.size);
+                e.dirty = false;
+                e.idx_bounds_valid = false;
+            }
+            return &e;
+        }
+    }
+    if (vp().buf_cache.size() >= kMaxBufCache) {
+        submit_cb(dev);
+        destroy_res_3d(dev, vp().buf_cache[0].res_id);
+        for (size_t i = 1; i < vp().buf_cache.size(); ++i) vp().buf_cache[i - 1] = vp().buf_cache[i];
+        vp().buf_cache.pop();
+    }
+    submit_cb(dev);
+    const uint32_t res_id = alloc_res_id(dev);
+    if (!create_res_3d(dev, res_id, kPipeBuffer, 64u /*R8_UNORM*/, bind, size, 1u, 1u, 1u, 0u, 0u)) {
+        return nullptr;
+    }
+    inline_write_buf(dev, res_id, 0u, vram_base + vram, size);
+    if (!vp().buf_cache.push(PipeBufEntry{vram, size, bind, res_id, false, 0u, 0u, 0u, 0u, 0u, false})) {
+        destroy_res_3d(dev, res_id);
+        return nullptr;
+    }
+    return &vp().buf_cache.back();
 }
 
 uint32_t resolve_surface(FbDev* dev, const Surface& s, bool is_depth) {
@@ -334,14 +433,7 @@ uint32_t resolve_texture_sview(FbDev* dev, const Texture& tex) {
                     cb_push(dev, rh);
                     cb_push(dev, 1u);
                     const uint8_t* p = src + static_cast<size_t>(y) * row_bytes;
-                    for (uint32_t i = 0u; i < dwords; ++i) {
-                        uint32_t w = 0u;
-                        for (uint32_t b = 0u; b < 4u; ++b) {
-                            const uint32_t idx = i * 4u + b;
-                            if (idx < nbytes) w |= static_cast<uint32_t>(p[idx]) << (b * 8u);
-                        }
-                        cb_push(dev, w);
-                    }
+                    cb_push_bytes(dev, p, nbytes);
                 }
             }
         }
@@ -350,11 +442,16 @@ uint32_t resolve_texture_sview(FbDev* dev, const Texture& tex) {
     return entry->sview_id;
 }
 
-void invalidate_tex_range(uint64_t dst, uint64_t bytes) {
+bool invalidate_vram_range(uint64_t dst, uint64_t bytes) {
     const uint64_t end = dst + bytes;
+    bool hit = false;
     for (PipeTexEntry& e : vp().tex_cache) {
-        if (dst < e.vram + e.size && end > e.vram) e.dirty = true;
+        if (dst < e.vram + e.size && end > e.vram) { e.dirty = true; hit = true; }
     }
+    for (PipeBufEntry& e : vp().buf_cache) {
+        if (dst < e.vram + e.size && end > e.vram) { e.dirty = true; e.idx_bounds_valid = false; hit = true; }
+    }
+    return hit;
 }
 
 void emit_pipe_fb(FbDev* dev, const State& st, uint32_t& out_w, uint32_t& out_h) {
@@ -377,11 +474,19 @@ void emit_pipe_fb(FbDev* dev, const State& st, uint32_t& out_w, uint32_t& out_h)
     const uint32_t zsurf = st.zs.valid() ? resolve_surface(dev, st.zs, true) : 0u;
     if (zsurf != 0u) clip(st.zs);
     if (!out_w || !out_h) out_w = dev->width, out_h = dev->height;
+    auto& s = vp();
+    bool same = s.fb_valid && s.fb_ncb == ncb && s.fb_zsurf == zsurf;
+    for (uint32_t i = 0u; same && i < ncb; ++i) same = s.fb_csurfs[i] == csurfs[i];
+    if (same) return;
     cb_reserve(dev, 3u + ncb);
     cb_push(dev, cmd0(kCcmdSetFramebufferState, 0u, 2u + ncb));
     cb_push(dev, ncb);
     cb_push(dev, zsurf);
     for (uint32_t i = 0u; i < ncb; ++i) cb_push(dev, csurfs[i]);
+    s.fb_valid = true;
+    s.fb_ncb = ncb;
+    s.fb_zsurf = zsurf;
+    for (uint32_t i = 0u; i < ncb; ++i) s.fb_csurfs[i] = csurfs[i];
 }
 
 // --- FbDev::pipe_* hooks ---
@@ -417,30 +522,95 @@ Shader* vgpu_pipe_shader_create(FbDev* self, const gpu::shader::Module& ir) {
     auto* sh = static_cast<VirglShader*>(usr::malloc(sizeof(VirglShader)));
     if (!sh) return nullptr;
     *sh = VirglShader{};
-    flush_legacy_for_pipe(self);
+    enter_pipe(self);
     sh->handle = alloc_obj_id(self);
     sh->stage  = (ir.stage == gpu::shader::Stage::kVertex) ? kPipeShaderVertex : kPipeShaderFrag;
     emit_create_shader_text(self, sh->handle, sh->stage, tgsi.data());
-    if (!submit_cb(self)) {
-        usr::free(sh);
-        return nullptr;
-    }
     return reinterpret_cast<Shader*>(sh);
 }
 
 void vgpu_pipe_shader_destroy(FbDev* self, Shader* s) {
     auto* sh = reinterpret_cast<VirglShader*>(s);
     if (!sh) return;
-    flush_legacy_for_pipe(self);
+    enter_pipe(self);
+    if (vp().vs_valid && vp().bound_vs == sh->handle) vp().vs_valid = false;
+    if (vp().fs_valid && vp().bound_fs == sh->handle) vp().fs_valid = false;
     cb_reserve(self, 2u);
     cb_push(self, cmd0(kCcmdDestroyObject, kObjTypeShader, 1u));
     cb_push(self, sh->handle);
-    submit_cb(self);
     usr::free(sh);
 }
 
+void emit_pipe_rs(FbDev* self, const uint32_t words[8]) {
+    auto& s = vp();
+    if (s.rs_valid && __builtin_memcmp(s.rs_words, words, 32) == 0) {
+        if (!s.rs_bound) {
+            cb_reserve(self, 2u);
+            cb_push(self, cmd0(kCcmdBindObject, kObjTypeRasterizer, 1u));
+            cb_push(self, kPipeObjRs);
+            s.rs_bound = true;
+        }
+        return;
+    }
+    if (s.rs_valid) destroy_pipe_obj(self, kObjTypeRasterizer, kPipeObjRs);
+    cb_reserve(self, 12u);
+    cb_push(self, cmd0(kCcmdCreateObject, kObjTypeRasterizer, 9u));
+    cb_push(self, kPipeObjRs);
+    for (int i = 0; i < 8; ++i) cb_push(self, words[i]);
+    cb_push(self, cmd0(kCcmdBindObject, kObjTypeRasterizer, 1u));
+    cb_push(self, kPipeObjRs);
+    __builtin_memcpy(s.rs_words, words, 32);
+    s.rs_valid = s.rs_bound = true;
+}
+
+void emit_pipe_blend(FbDev* self, uint32_t s0, const uint32_t rt_words[8]) {
+    auto& s = vp();
+    if (s.blend_valid && s.blend_s0 == s0 && __builtin_memcmp(s.blend_rt, rt_words, 32) == 0) {
+        if (!s.blend_bound) {
+            cb_reserve(self, 2u);
+            cb_push(self, cmd0(kCcmdBindObject, kObjTypeBlend, 1u));
+            cb_push(self, kPipeObjBlend);
+            s.blend_bound = true;
+        }
+        return;
+    }
+    if (s.blend_valid) destroy_pipe_obj(self, kObjTypeBlend, kPipeObjBlend);
+    cb_reserve(self, 14u);
+    cb_push(self, cmd0(kCcmdCreateObject, kObjTypeBlend, 11u));
+    cb_push(self, kPipeObjBlend);
+    cb_push(self, s0);
+    cb_push(self, 0u);
+    for (int i = 0; i < 8; ++i) cb_push(self, rt_words[i]);
+    cb_push(self, cmd0(kCcmdBindObject, kObjTypeBlend, 1u));
+    cb_push(self, kPipeObjBlend);
+    s.blend_s0 = s0;
+    __builtin_memcpy(s.blend_rt, rt_words, 32);
+    s.blend_valid = s.blend_bound = true;
+}
+
+void emit_pipe_scissor(FbDev* self, const State& st, uint32_t fb_w, uint32_t fb_h) {
+    const uint32_t x0 = (st.scissor.x < fb_w) ? st.scissor.x : fb_w;
+    const uint32_t y0 = (st.scissor.y < fb_h) ? st.scissor.y : fb_h;
+    const uint32_t x1 = (st.scissor.x + st.scissor.w <= fb_w) ? (st.scissor.x + st.scissor.w) : fb_w;
+    const uint32_t y1 = (st.scissor.y + st.scissor.h <= fb_h) ? (st.scissor.y + st.scissor.h) : fb_h;
+    const uint32_t fy0 = fb_h - y1;
+    const uint32_t fy1 = fb_h - y0;
+    const uint32_t w0 = (x0 & 0xFFFFu) | ((fy0 & 0xFFFFu) << 16);
+    const uint32_t w1 = (x1 & 0xFFFFu) | ((fy1 & 0xFFFFu) << 16);
+    auto& s = vp();
+    if (s.scissor_valid && s.scissor_words[0] == w0 && s.scissor_words[1] == w1) return;
+    cb_reserve(self, 4u);
+    cb_push(self, cmd0(kCcmdSetScissorState, 0u, 3u));
+    cb_push(self, 0u);
+    cb_push(self, w0);
+    cb_push(self, w1);
+    s.scissor_words[0] = w0;
+    s.scissor_words[1] = w1;
+    s.scissor_valid = true;
+}
+
 bool vgpu_pipe_clear(FbDev* self, State& st, const Clear& clear) {
-    flush_legacy_for_pipe(self);
+    enter_pipe(self);
     uint32_t fb_w = self->width, fb_h = self->height;
     emit_pipe_fb(self, st, fb_w, fb_h);
 
@@ -450,60 +620,16 @@ bool vgpu_pipe_clear(FbDev* self, State& st, const Clear& clear) {
     if ((clear.mask & abi::kPipeClearStencil) != 0u && st.zs.valid()) bufs |= kPipeClearStencil;
     if (bufs == 0u) return true;
 
-    // Bind scissor state if enabled (Vulkan/GL clears respect scissor)
-    if (vp().rs_valid) {
-        cb_reserve(self, 4u);
-        cb_push(self, cmd0(kCcmdBindObject, kObjTypeRasterizer, 1u));
-        cb_push(self, 0u);
-        cb_push(self, cmd0(kCcmdDestroyObject, kObjTypeRasterizer, 1u));
-        cb_push(self, kPipeObjRs);
-    }
-    cb_reserve(self, 12u);
-    cb_push(self, cmd0(kCcmdCreateObject, kObjTypeRasterizer, 9u));
-    cb_push(self, kPipeObjRs);
-    cb_push(self, (1u << 1) | (st.scissor_en ? (1u << 14) : 0u) | (1u << 29) | (1u << 30));
-    cb_push(self, f32_bits(1.0f));
-    cb_push(self, 0u);
-    cb_push(self, 0u);
-    cb_push(self, f32_bits(1.0f));
-    cb_push(self, 0u);
-    cb_push(self, 0u);
-    cb_push(self, 0u);
-    cb_push(self, cmd0(kCcmdBindObject, kObjTypeRasterizer, 1u));
-    cb_push(self, kPipeObjRs);
-    vp().rs_valid = true;
-    if (st.scissor_en) {
-        const uint32_t x0 = (st.scissor.x < fb_w) ? st.scissor.x : fb_w;
-        const uint32_t y0 = (st.scissor.y < fb_h) ? st.scissor.y : fb_h;
-        const uint32_t x1 = (st.scissor.x + st.scissor.w <= fb_w) ? (st.scissor.x + st.scissor.w) : fb_w;
-        const uint32_t y1 = (st.scissor.y + st.scissor.h <= fb_h) ? (st.scissor.y + st.scissor.h) : fb_h;
-        const uint32_t fy0 = fb_h - y1;
-        const uint32_t fy1 = fb_h - y0;
-        cb_reserve(self, 4u);
-        cb_push(self, cmd0(kCcmdSetScissorState, 0u, 3u));
-        cb_push(self, 0u);
-        cb_push(self, (x0 & 0xFFFFu) | ((fy0 & 0xFFFFu) << 16));
-        cb_push(self, (x1 & 0xFFFFu) | ((fy1 & 0xFFFFu) << 16));
-    }
+    const uint32_t rs_w[8] = {
+        (1u << 1) | (st.scissor_en ? (1u << 14) : 0u) | (1u << 29) | (1u << 30),
+        f32_bits(1.0f), 0u, 0u, f32_bits(1.0f), 0u, 0u, 0u,
+    };
+    emit_pipe_rs(self, rs_w);
+    if (st.scissor_en) emit_pipe_scissor(self, st, fb_w, fb_h);
 
     if ((clear.mask & abi::kPipeClearNoMasks) != 0u) {
-        if (vp().blend_valid) {
-            cb_reserve(self, 4u);
-            cb_push(self, cmd0(kCcmdBindObject, kObjTypeBlend, 1u));
-            cb_push(self, 0u);
-            cb_push(self, cmd0(kCcmdDestroyObject, kObjTypeBlend, 1u));
-            cb_push(self, kPipeObjBlend);
-        }
-        cb_reserve(self, 14u);
-        cb_push(self, cmd0(kCcmdCreateObject, kObjTypeBlend, 11u));
-        cb_push(self, kPipeObjBlend);
-        cb_push(self, 0u);
-        cb_push(self, 0u);
-        cb_push(self, 0xFu << 27);
-        for (uint32_t i = 1u; i < 8u; ++i) cb_push(self, 0u);
-        cb_push(self, cmd0(kCcmdBindObject, kObjTypeBlend, 1u));
-        cb_push(self, kPipeObjBlend);
-        vp().blend_valid = true;
+        const uint32_t rt_w[8] = {0xFu << 27, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        emit_pipe_blend(self, 0u, rt_w);
     }
 
     union { double dv; uint32_t u[2]; } dp;
@@ -518,7 +644,7 @@ bool vgpu_pipe_clear(FbDev* self, State& st, const Clear& clear) {
     cb_push(self, dp.u[0]);
     cb_push(self, dp.u[1]);
     cb_push(self, static_cast<uint32_t>(clear.stencil));
-    return submit_cb(self);
+    return true;
 }
 
 bool vgpu_pipe_draw(FbDev* self, State& st, const Draw& d) {
@@ -526,53 +652,39 @@ bool vgpu_pipe_draw(FbDev* self, State& st, const Draw& d) {
     auto* fs = reinterpret_cast<VirglShader*>(st.fs);
     if (!vs || !st.vs_ir || !self->pixels) return false;
 
-    flush_legacy_for_pipe(self);
+    enter_pipe(self);
 
-    // 1. Framebuffer
+    // 1. Framebuffer (dirty-checked)
     uint32_t fb_w = self->width, fb_h = self->height;
     emit_pipe_fb(self, st, fb_w, fb_h);
 
-    // 2. Blend state + blend color
-    if (vp().blend_valid) {
-        cb_reserve(self, 4u);
-        cb_push(self, cmd0(kCcmdBindObject, kObjTypeBlend, 1u));
-        cb_push(self, 0u);
-        cb_push(self, cmd0(kCcmdDestroyObject, kObjTypeBlend, 1u));
-        cb_push(self, kPipeObjBlend);
-    }
-    cb_reserve(self, 14u);
-    cb_push(self, cmd0(kCcmdCreateObject, kObjTypeBlend, 11u));
-    cb_push(self, kPipeObjBlend);
-    cb_push(self, (st.ncolor > 1u) ? (1u << 0) : 0u); // S0: independent_blend_enable
-    cb_push(self, 0u);                                // S1
+    // 2. Blend state + blend color (dirty-checked)
+    const uint32_t blend_s0 = (st.ncolor > 1u) ? (1u << 0) : 0u;
+    uint32_t blend_rt[8];
     for (uint32_t i = 0u; i < 8u; ++i) {
         const Blend& b = st.blend[(i < st.ncolor) ? i : 0u];
-        const uint32_t w = (b.enable ? 1u : 0u) |
-                           ((static_cast<uint32_t>(b.eq_rgb) & 7u) << 1) |
-                           ((map_blend_factor(b.src_rgb) & 0x1Fu) << 4) |
-                           ((map_blend_factor(b.dst_rgb) & 0x1Fu) << 9) |
-                           ((static_cast<uint32_t>(b.eq_a) & 7u) << 14) |
-                           ((map_blend_factor(b.src_a) & 0x1Fu) << 17) |
-                           ((map_blend_factor(b.dst_a) & 0x1Fu) << 22) |
-                           ((static_cast<uint32_t>(b.color_mask) & 0xFu) << 27);
-        cb_push(self, w);
+        blend_rt[i] = (b.enable ? 1u : 0u) |
+                      ((static_cast<uint32_t>(b.eq_rgb) & 7u) << 1) |
+                      ((map_blend_factor(b.src_rgb) & 0x1Fu) << 4) |
+                      ((map_blend_factor(b.dst_rgb) & 0x1Fu) << 9) |
+                      ((static_cast<uint32_t>(b.eq_a) & 7u) << 14) |
+                      ((map_blend_factor(b.src_a) & 0x1Fu) << 17) |
+                      ((map_blend_factor(b.dst_a) & 0x1Fu) << 22) |
+                      ((static_cast<uint32_t>(b.color_mask) & 0xFu) << 27);
     }
-    cb_push(self, cmd0(kCcmdBindObject, kObjTypeBlend, 1u));
-    cb_push(self, kPipeObjBlend);
-    vp().blend_valid = true;
+    emit_pipe_blend(self, blend_s0, blend_rt);
 
-    cb_reserve(self, 5u);
-    cb_push(self, cmd0(kCcmdSetBlendColor, 0u, 4u));
-    for (int i = 0; i < 4; ++i) cb_push(self, f32_bits(st.blend_color[i]));
-
-    // 3. Depth-stencil state + stencil ref
-    if (vp().dsa_valid) {
-        cb_reserve(self, 4u);
-        cb_push(self, cmd0(kCcmdBindObject, kObjTypeDsa, 1u));
-        cb_push(self, 0u);
-        cb_push(self, cmd0(kCcmdDestroyObject, kObjTypeDsa, 1u));
-        cb_push(self, kPipeObjDsa);
+    uint32_t bcol[4];
+    for (int i = 0; i < 4; ++i) bcol[i] = f32_bits(st.blend_color[i]);
+    if (!vp().blend_col_valid || __builtin_memcmp(vp().blend_col, bcol, 16) != 0) {
+        cb_reserve(self, 5u);
+        cb_push(self, cmd0(kCcmdSetBlendColor, 0u, 4u));
+        for (int i = 0; i < 4; ++i) cb_push(self, bcol[i]);
+        __builtin_memcpy(vp().blend_col, bcol, 16);
+        vp().blend_col_valid = true;
     }
+
+    // 3. Depth-stencil state + stencil ref (dirty-checked)
     const bool has_zs = st.zs.valid();
     uint32_t dsa_s0 = 0u, dsa_s1 = 0u, dsa_s2 = 0u;
     if (has_zs && st.ds.depth_test) {
@@ -592,62 +704,61 @@ bool vgpu_pipe_draw(FbDev* self, State& st, const Draw& d) {
         dsa_s1 = pack_st(st.ds.front);
         dsa_s2 = pack_st(st.ds.back);
     }
-    cb_reserve(self, 10u);
-    cb_push(self, cmd0(kCcmdCreateObject, kObjTypeDsa, 5u));
-    cb_push(self, kPipeObjDsa);
-    cb_push(self, dsa_s0);
-    cb_push(self, dsa_s1);
-    cb_push(self, dsa_s2);
-    cb_push(self, 0u);
-    cb_push(self, cmd0(kCcmdBindObject, kObjTypeDsa, 1u));
-    cb_push(self, kPipeObjDsa);
-    vp().dsa_valid = true;
+    if (!vp().dsa_valid || vp().dsa_s0 != dsa_s0 || vp().dsa_s1 != dsa_s1 || vp().dsa_s2 != dsa_s2) {
+        if (vp().dsa_valid) destroy_pipe_obj(self, kObjTypeDsa, kPipeObjDsa);
+        cb_reserve(self, 10u);
+        cb_push(self, cmd0(kCcmdCreateObject, kObjTypeDsa, 5u));
+        cb_push(self, kPipeObjDsa);
+        cb_push(self, dsa_s0);
+        cb_push(self, dsa_s1);
+        cb_push(self, dsa_s2);
+        cb_push(self, 0u);
+        cb_push(self, cmd0(kCcmdBindObject, kObjTypeDsa, 1u));
+        cb_push(self, kPipeObjDsa);
+        vp().dsa_s0 = dsa_s0; vp().dsa_s1 = dsa_s1; vp().dsa_s2 = dsa_s2;
+        vp().dsa_valid = vp().dsa_bound = true;
+    } else if (!vp().dsa_bound) {
+        cb_reserve(self, 2u);
+        cb_push(self, cmd0(kCcmdBindObject, kObjTypeDsa, 1u));
+        cb_push(self, kPipeObjDsa);
+        vp().dsa_bound = true;
+    }
 
     if (has_zs && st.ds.stencil) {
-        cb_reserve(self, 2u);
-        cb_push(self, cmd0(kCcmdSetStencilRef, 0u, 1u));
-        cb_push(self, static_cast<uint32_t>(st.ds.front.ref) |
-                      (static_cast<uint32_t>(st.ds.back.ref) << 8));
+        const uint32_t sref = static_cast<uint32_t>(st.ds.front.ref) |
+                              (static_cast<uint32_t>(st.ds.back.ref) << 8);
+        if (!vp().st_ref_valid || vp().st_ref != sref) {
+            cb_reserve(self, 2u);
+            cb_push(self, cmd0(kCcmdSetStencilRef, 0u, 1u));
+            cb_push(self, sref);
+            vp().st_ref = sref;
+            vp().st_ref_valid = true;
+        }
     }
 
-    // 4. Rasterizer + Viewport + Scissor
-    if (vp().rs_valid) {
-        cb_reserve(self, 4u);
-        cb_push(self, cmd0(kCcmdBindObject, kObjTypeRasterizer, 1u));
-        cb_push(self, 0u);
-        cb_push(self, cmd0(kCcmdDestroyObject, kObjTypeRasterizer, 1u));
-        cb_push(self, kPipeObjRs);
-    }
+    // 4. Rasterizer + Viewport + Scissor (dirty-checked)
     const uint32_t rf = st.rs.flags;
     const bool halfz = (rf & abi::kPipeRsClipHalfZ) != 0u;
-    uint32_t rs_s0 = ((rf & abi::kPipeRsDepthClamp) ? 0u : (1u << 1)) |
-                     (halfz ? (1u << 2) : 0u) |
-                     ((rf & abi::kPipeRsFlatFirst) ? (1u << 4) : 0u) |
-                     ((rf & abi::kPipeRsPointSprite) ? (1u << 7) : 0u) |
-                     ((static_cast<uint32_t>(st.rs.cull) & 3u) << 8) |
-                     ((static_cast<uint32_t>(st.rs.poly_front) & 3u) << 10) |
-                     ((static_cast<uint32_t>(st.rs.poly_back) & 3u) << 12) |
-                     (st.scissor_en ? (1u << 14) : 0u) |
-                     ((rf & abi::kPipeRsFrontCcw) ? (1u << 15) : 0u) |
-                     ((rf & abi::kPipeRsOffsetLine) ? (1u << 18) : 0u) |
-                     ((rf & abi::kPipeRsOffsetPoint) ? (1u << 19) : 0u) |
-                     ((rf & abi::kPipeRsOffsetFill) ? (1u << 20) : 0u) |
-                     ((rf & abi::kPipeRsProgPointSize) ? (1u << 24) : 0u) |
-                     (1u << 29) | (1u << 30);
-    cb_reserve(self, 12u);
-    cb_push(self, cmd0(kCcmdCreateObject, kObjTypeRasterizer, 9u));
-    cb_push(self, kPipeObjRs);
-    cb_push(self, rs_s0);
-    cb_push(self, f32_bits(st.rs.point_size));
-    cb_push(self, 0u); // sprite_coord_enable
-    cb_push(self, st.rs.clip_mask & 0xFFu); // S3: clip_plane_enable
-    cb_push(self, f32_bits(st.rs.line_width));
-    cb_push(self, f32_bits(st.rs.offset_units));
-    cb_push(self, f32_bits(st.rs.offset_factor));
-    cb_push(self, f32_bits(st.rs.offset_clamp));
-    cb_push(self, cmd0(kCcmdBindObject, kObjTypeRasterizer, 1u));
-    cb_push(self, kPipeObjRs);
-    vp().rs_valid = true;
+    const uint32_t rs_s0 = ((rf & abi::kPipeRsDepthClamp) ? 0u : (1u << 1)) |
+                           (halfz ? (1u << 2) : 0u) |
+                           ((rf & abi::kPipeRsFlatFirst) ? (1u << 4) : 0u) |
+                           ((rf & abi::kPipeRsPointSprite) ? (1u << 7) : 0u) |
+                           ((static_cast<uint32_t>(st.rs.cull) & 3u) << 8) |
+                           ((static_cast<uint32_t>(st.rs.poly_front) & 3u) << 10) |
+                           ((static_cast<uint32_t>(st.rs.poly_back) & 3u) << 12) |
+                           (st.scissor_en ? (1u << 14) : 0u) |
+                           ((rf & abi::kPipeRsFrontCcw) ? (1u << 15) : 0u) |
+                           ((rf & abi::kPipeRsOffsetLine) ? (1u << 18) : 0u) |
+                           ((rf & abi::kPipeRsOffsetPoint) ? (1u << 19) : 0u) |
+                           ((rf & abi::kPipeRsOffsetFill) ? (1u << 20) : 0u) |
+                           ((rf & abi::kPipeRsProgPointSize) ? (1u << 24) : 0u) |
+                           (1u << 29) | (1u << 30);
+    const uint32_t rs_w[8] = {
+        rs_s0, f32_bits(st.rs.point_size), 0u, st.rs.clip_mask & 0xFFu,
+        f32_bits(st.rs.line_width), f32_bits(st.rs.offset_units),
+        f32_bits(st.rs.offset_factor), f32_bits(st.rs.offset_clamp),
+    };
+    emit_pipe_rs(self, rs_w);
 
     const float sx = st.vp.w * 0.5f;
     const float tx = st.vp.x + sx;
@@ -655,40 +766,38 @@ bool vgpu_pipe_draw(FbDev* self, State& st, const Draw& d) {
     const float ty = static_cast<float>(fb_h) - (st.vp.y + st.vp.h * 0.5f);
     const float sz = halfz ? (st.vp.zfar - st.vp.znear) : ((st.vp.zfar - st.vp.znear) * 0.5f);
     const float tz = halfz ? st.vp.znear : ((st.vp.zfar + st.vp.znear) * 0.5f);
-    cb_reserve(self, 8u);
-    cb_push(self, cmd0(kCcmdSetViewportState, 0u, 7u));
-    cb_push(self, 0u);
-    cb_push(self, f32_bits(sx));
-    cb_push(self, f32_bits(sy));
-    cb_push(self, f32_bits(sz));
-    cb_push(self, f32_bits(tx));
-    cb_push(self, f32_bits(ty));
-    cb_push(self, f32_bits(tz));
-
-    if (st.scissor_en) {
-        const uint32_t x0 = (st.scissor.x < fb_w) ? st.scissor.x : fb_w;
-        const uint32_t y0 = (st.scissor.y < fb_h) ? st.scissor.y : fb_h;
-        const uint32_t x1 = (st.scissor.x + st.scissor.w <= fb_w) ? (st.scissor.x + st.scissor.w) : fb_w;
-        const uint32_t y1 = (st.scissor.y + st.scissor.h <= fb_h) ? (st.scissor.y + st.scissor.h) : fb_h;
-        const uint32_t fy0 = fb_h - y1;
-        const uint32_t fy1 = fb_h - y0;
-        cb_reserve(self, 4u);
-        cb_push(self, cmd0(kCcmdSetScissorState, 0u, 3u));
+    const uint32_t vp_w[6] = {f32_bits(sx), f32_bits(sy), f32_bits(sz), f32_bits(tx), f32_bits(ty), f32_bits(tz)};
+    if (!vp().vp_valid || __builtin_memcmp(vp().vp_words, vp_w, 24) != 0) {
+        cb_reserve(self, 8u);
+        cb_push(self, cmd0(kCcmdSetViewportState, 0u, 7u));
         cb_push(self, 0u);
-        cb_push(self, (x0 & 0xFFFFu) | ((fy0 & 0xFFFFu) << 16));
-        cb_push(self, (x1 & 0xFFFFu) | ((fy1 & 0xFFFFu) << 16));
+        for (int i = 0; i < 6; ++i) cb_push(self, vp_w[i]);
+        __builtin_memcpy(vp().vp_words, vp_w, 24);
+        vp().vp_valid = true;
     }
 
-    // 5. Bind VS + FS shaders
-    cb_reserve(self, 6u);
-    cb_push(self, cmd0(kCcmdBindShader, 0u, 2u));
-    cb_push(self, vs->handle);
-    cb_push(self, kPipeShaderVertex);
-    cb_push(self, cmd0(kCcmdBindShader, 0u, 2u));
-    cb_push(self, fs ? fs->handle : 0u);
-    cb_push(self, kPipeShaderFrag);
+    if (st.scissor_en) emit_pipe_scissor(self, st, fb_w, fb_h);
 
-    // 6. Constant buffers (inline VIRGL_CCMD_SET_CONSTANT_BUFFER)
+    // 5. Bind VS + FS shaders (dirty-checked)
+    const uint32_t fs_h = fs ? fs->handle : 0u;
+    if (!vp().vs_valid || vp().bound_vs != vs->handle) {
+        cb_reserve(self, 3u);
+        cb_push(self, cmd0(kCcmdBindShader, 0u, 2u));
+        cb_push(self, vs->handle);
+        cb_push(self, kPipeShaderVertex);
+        vp().bound_vs = vs->handle;
+        vp().vs_valid = true;
+    }
+    if (!vp().fs_valid || vp().bound_fs != fs_h) {
+        cb_reserve(self, 3u);
+        cb_push(self, cmd0(kCcmdBindShader, 0u, 2u));
+        cb_push(self, fs_h);
+        cb_push(self, kPipeShaderFrag);
+        vp().bound_fs = fs_h;
+        vp().fs_valid = true;
+    }
+
+    // 6. Constant buffers (inline VIRGL_CCMD_SET_CONSTANT_BUFFER with memcpy)
     const uint8_t* vram_base = reinterpret_cast<const uint8_t*>(const_cast<const uint32_t*>(self->pixels));
     for (uint32_t s = 0u; s < kGfxStages; ++s) {
         const gpu::shader::Module* mod = (s == 0u) ? st.vs_ir : st.fs_ir;
@@ -705,18 +814,11 @@ bool vgpu_pipe_draw(FbDev* self, State& st, const Draw& d) {
             cb_push(self, cmd0(kCcmdSetConstantBuffer, 0u, 2u + dwords));
             cb_push(self, (s == 0u) ? kPipeShaderVertex : kPipeShaderFrag);
             cb_push(self, cdecl.binding);
-            for (uint32_t i = 0u; i < dwords; ++i) {
-                uint32_t w = 0u;
-                for (uint32_t b = 0u; b < 4u; ++b) {
-                    const uint32_t idx = i * 4u + b;
-                    if (idx < cb.bytes) w |= static_cast<uint32_t>(src[idx]) << (b * 8u);
-                }
-                cb_push(self, w);
-            }
+            cb_push_bytes(self, src, cb.bytes);
         }
     }
 
-    // 7. Textures & Samplers
+    // 7. Textures & Samplers (dirty-checked SamplerState creation)
     for (uint32_t s = 0u; s < kGfxStages; ++s) {
         const gpu::shader::Module* mod = (s == 0u) ? st.vs_ir : st.fs_ir;
         if (!mod || mod->samplers.empty()) continue;
@@ -732,11 +834,6 @@ bool vgpu_pipe_draw(FbDev* self, State& st, const Draw& d) {
             if (!tb.bound()) continue;
             sviews[u] = resolve_texture_sview(self, tb.tex);
             const uint32_t sh = kPipeObjSampBase + u;
-            if (vp().samp_valid[u]) {
-                cb_reserve(self, 2u);
-                cb_push(self, cmd0(kCcmdDestroyObject, kObjTypeSamplerState, 1u));
-                cb_push(self, sh);
-            }
             const Sampler& sp = tb.samp;
             const uint32_t ss0 = (map_wrap(sp.wrap[0]) << 0) |
                                  (map_wrap(sp.wrap[1]) << 3) |
@@ -746,15 +843,19 @@ bool vgpu_pipe_draw(FbDev* self, State& st, const Draw& d) {
                                  ((sp.mag == abi::PipeFilter::kLinear ? 1u : 0u) << 13) |
                                  ((sp.compare != abi::kPipeNone ? 1u : 0u) << 15) |
                                  (((sp.compare != abi::kPipeNone ? sp.compare : 0u) & 7u) << 16);
-            cb_reserve(self, 10u);
-            cb_push(self, cmd0(kCcmdCreateObject, kObjTypeSamplerState, 9u));
-            cb_push(self, sh);
-            cb_push(self, ss0);
-            cb_push(self, f32_bits(sp.lod_bias));
-            cb_push(self, f32_bits(sp.min_lod));
-            cb_push(self, f32_bits(sp.max_lod));
-            for (int c = 0; c < 4; ++c) cb_push(self, f32_bits(sp.border[c]));
-            vp().samp_valid[u] = true;
+            const uint32_t sw[8] = {
+                ss0, f32_bits(sp.lod_bias), f32_bits(sp.min_lod), f32_bits(sp.max_lod),
+                f32_bits(sp.border[0]), f32_bits(sp.border[1]), f32_bits(sp.border[2]), f32_bits(sp.border[3]),
+            };
+            if (!vp().samp_valid[u] || __builtin_memcmp(vp().samp_words[u], sw, 32) != 0) {
+                if (vp().samp_valid[u]) destroy_pipe_obj(self, kObjTypeSamplerState, sh, false);
+                cb_reserve(self, 10u);
+                cb_push(self, cmd0(kCcmdCreateObject, kObjTypeSamplerState, 9u));
+                cb_push(self, sh);
+                for (int i = 0; i < 8; ++i) cb_push(self, sw[i]);
+                __builtin_memcpy(vp().samp_words[u], sw, 32);
+                vp().samp_valid[u] = true;
+            }
             samps[u] = sh;
         }
         const uint32_t pstage = (s == 0u) ? kPipeShaderVertex : kPipeShaderFrag;
@@ -771,55 +872,88 @@ bool vgpu_pipe_draw(FbDev* self, State& st, const Draw& d) {
         for (uint32_t u = 0u; u < max_u; ++u) cb_push(self, samps[u]);
     }
 
-    // 8. Index buffer (if indexed) + determine max vertex index
+    // 8. Index buffer (cached static IBO resource + cached min/max bounds)
     uint32_t min_idx = 0u, max_idx = (d.first + d.count > 0u) ? (d.first + d.count - 1u) : 0u;
     if (d.indexed) {
         const uint32_t ib_bytes = st.ib.index_bytes;
         const uint32_t need_ib = (d.first + d.count) * ib_bytes;
         if (ib_bytes == 0u || st.ib.mem.vram + need_ib > self->vram_bytes) return false;
-        if (!ensure_dyn_buf(self, vp().ib_res, kBindIndexBuffer, vp().ib_cap, need_ib)) return false;
-        const uint8_t* ib_src = vram_base + st.ib.mem.vram;
-        min_idx = 0xFFFFFFFFu;
-        max_idx = 0u;
-        for (uint32_t i = 0u; i < d.count; ++i) {
-            const uint32_t off = (d.first + i) * ib_bytes;
-            uint32_t idx = 0u;
-            if (ib_bytes == 1u) idx = ib_src[off];
-            else if (ib_bytes == 2u) idx = abi::rd_le16(ib_src + off);
-            else idx = abi::rd_le32(ib_src + off);
-            if (st.ib.restart && idx == st.ib.restart_index) continue;
-            if (idx < min_idx) min_idx = idx;
-            if (idx > max_idx) max_idx = idx;
+        const uint32_t ib_total = static_cast<uint32_t>(st.ib.mem.size >= need_ib ? st.ib.mem.size : need_ib);
+        PipeBufEntry* ib_ent = resolve_cached_buf(self, st.ib.mem.vram, ib_total, kBindIndexBuffer, vram_base);
+        uint32_t ib_res = 0u;
+        if (ib_ent) {
+            ib_res = ib_ent->res_id;
+            if (ib_ent->idx_bounds_valid && ib_ent->idx_bytes == ib_bytes &&
+                ib_ent->idx_first == d.first && ib_ent->idx_count == d.count) {
+                min_idx = ib_ent->min_idx;
+                max_idx = ib_ent->max_idx;
+            } else {
+                const uint8_t* ib_src = vram_base + st.ib.mem.vram;
+                min_idx = 0xFFFFFFFFu;
+                max_idx = 0u;
+                for (uint32_t i = 0u; i < d.count; ++i) {
+                    const uint32_t off = (d.first + i) * ib_bytes;
+                    uint32_t idx = 0u;
+                    if (ib_bytes == 1u) idx = ib_src[off];
+                    else if (ib_bytes == 2u) idx = abi::rd_le16(ib_src + off);
+                    else idx = abi::rd_le32(ib_src + off);
+                    if (st.ib.restart && idx == st.ib.restart_index) continue;
+                    if (idx < min_idx) min_idx = idx;
+                    if (idx > max_idx) max_idx = idx;
+                }
+                if (min_idx == 0xFFFFFFFFu) { min_idx = 0u; max_idx = 0u; }
+                ib_ent->idx_bytes = ib_bytes;
+                ib_ent->idx_first = d.first;
+                ib_ent->idx_count = d.count;
+                ib_ent->min_idx = min_idx;
+                ib_ent->max_idx = max_idx;
+                ib_ent->idx_bounds_valid = true;
+            }
+        } else {
+            if (!ensure_dyn_buf(self, vp().ib_res, kBindIndexBuffer, vp().ib_cap, need_ib)) return false;
+            const uint8_t* ib_src = vram_base + st.ib.mem.vram;
+            min_idx = 0xFFFFFFFFu;
+            max_idx = 0u;
+            for (uint32_t i = 0u; i < d.count; ++i) {
+                const uint32_t off = (d.first + i) * ib_bytes;
+                uint32_t idx = 0u;
+                if (ib_bytes == 1u) idx = ib_src[off];
+                else if (ib_bytes == 2u) idx = abi::rd_le16(ib_src + off);
+                else idx = abi::rd_le32(ib_src + off);
+                if (st.ib.restart && idx == st.ib.restart_index) continue;
+                if (idx < min_idx) min_idx = idx;
+                if (idx > max_idx) max_idx = idx;
+            }
+            if (min_idx == 0xFFFFFFFFu) { min_idx = 0u; max_idx = 0u; }
+            inline_write_buf(self, vp().ib_res, 0u, ib_src, need_ib);
+            ib_res = vp().ib_res;
         }
-        if (min_idx == 0xFFFFFFFFu) { min_idx = 0u; max_idx = 0u; }
-        inline_write_buf(self, vp().ib_res, 0u, ib_src, need_ib);
         cb_reserve(self, 4u);
         cb_push(self, cmd0(kCcmdSetIndexBuffer, 0u, 3u));
-        cb_push(self, vp().ib_res);
+        cb_push(self, ib_res);
         cb_push(self, ib_bytes);
         cb_push(self, 0u);
     }
 
-    // 9. Vertex elements & vertex buffers (deduplicate VBO slots + pack constant attributes into vb_res)
+    // 9. Vertex elements & vertex buffers (cached static VBOs + bump-allocated dynamic const-attrib buffer)
     struct VeDesc {
         uint32_t src_off;
         uint32_t divisor;
         uint32_t vb_idx;
         uint32_t fmt;
     };
-    struct VbSlice {
+    struct VbBind {
         uint32_t stride;
         uint32_t buf_off;
-        const uint8_t* src;
-        uint32_t bytes;
+        uint32_t res_id;
         bool     is_const;
         uint32_t const_val[4];
     };
     VeDesc ves[kMaxAttribs]{};
-    VbSlice vbs[kMaxAttribs]{};
+    VbBind vbs[kMaxAttribs]{};
     uint32_t slot_to_vb[kMaxVertexBuffers];
     for (uint32_t i = 0u; i < kMaxVertexBuffers; ++i) slot_to_vb[i] = 0xFFFFFFFFu;
-    uint32_t nve = 0u, nvb = 0u, total_vb = 0u;
+    uint32_t nve = 0u, nvb = 0u, const_bytes = 0u;
 
     for (const gpu::shader::Io& io : st.vs_ir->inputs) {
         if (io.sem == gpu::shader::Sem::kVertexId || io.sem == gpu::shader::Sem::kInstanceId) continue;
@@ -835,67 +969,70 @@ bool vgpu_pipe_draw(FbDev* self, State& st, const Draw& d) {
             if (vfmt == 0u) return false;
             uint32_t slot_idx = slot_to_vb[found->slot];
             if (slot_idx == 0xFFFFFFFFu) {
-                const uint32_t vcount = (vb.divisor > 0u)
-                    ? (d.base_instance + (d.instances + vb.divisor - 1u) / vb.divisor)
-                    : (static_cast<uint32_t>(static_cast<int64_t>(max_idx) + d.base_vertex) + 1u);
-                uint32_t slice_bytes = static_cast<uint32_t>(vb.mem.size);
-                if (vb.stride > 0u && vcount > 0u) {
-                    const uint64_t est = static_cast<uint64_t>(vcount) * vb.stride + vb.stride;
-                    if (est < slice_bytes) slice_bytes = static_cast<uint32_t>(est);
-                }
+                const uint32_t slice_bytes = static_cast<uint32_t>(vb.mem.size);
                 if (vb.mem.vram + slice_bytes > self->vram_bytes) return false;
-                const uint32_t off = (total_vb + 15u) & ~15u;
+                PipeBufEntry* ent = resolve_cached_buf(self, vb.mem.vram, slice_bytes, kBindVertexBuffer, vram_base);
+                if (!ent) return false;
                 slot_idx = nvb++;
                 slot_to_vb[found->slot] = slot_idx;
-                vbs[slot_idx] = VbSlice{vb.stride, off, vram_base + vb.mem.vram, slice_bytes, false, {}};
-                total_vb = off + slice_bytes;
+                vbs[slot_idx] = VbBind{vb.stride, 0u, ent->res_id, false, {}};
             }
             ves[nve++] = VeDesc{found->offset, vb.divisor, slot_idx, vfmt};
         } else {
-            // Constant vertex attribute (e.g. glColor4f) -> stride=0 16-byte slice
-            const uint32_t off = (total_vb + 15u) & ~15u;
+            // Constant vertex attribute (e.g. glColor4f) -> stride=0 16-byte slice in bump-allocated vb_res
             const uint32_t slot_idx = nvb++;
-            VbSlice sl{0u, off, nullptr, 16u, true, {0u, 0u, 0u, f32_bits(1.0f)}};
+            VbBind sl{0u, const_bytes, 0u, true, {0u, 0u, 0u, f32_bits(1.0f)}};
             if (loc < kMaxAttribs) {
                 for (int c = 0; c < 4; ++c) sl.const_val[c] = st.attrib_value[loc][c];
             }
             vbs[slot_idx] = sl;
-            total_vb = off + 16u;
+            const_bytes += 16u;
             ves[nve++] = VeDesc{0u, 0u, slot_idx, 31u /*R32G32B32A32_FLOAT*/};
         }
     }
 
-    if (total_vb > 0u) {
-        if (!ensure_dyn_buf(self, vp().vb_res, kBindVertexBuffer, vp().vb_cap, total_vb)) return false;
+    if (const_bytes > 0u) {
+        if (!ensure_dyn_buf(self, vp().vb_res, kBindVertexBuffer, vp().vb_cap, const_bytes)) return false;
+        if (vp().vb_pos + const_bytes > vp().vb_cap) {
+            submit_cb(self);
+            vp().vb_pos = 0u;
+        }
+        const uint32_t base_off = vp().vb_pos;
+        vp().vb_pos += const_bytes;
         for (uint32_t i = 0u; i < nvb; ++i) {
             if (vbs[i].is_const) {
+                vbs[i].buf_off += base_off;
+                vbs[i].res_id = vp().vb_res;
                 inline_write_buf(self, vp().vb_res, vbs[i].buf_off,
                                  reinterpret_cast<const uint8_t*>(vbs[i].const_val), 16u);
-            } else {
-                inline_write_buf(self, vp().vb_res, vbs[i].buf_off, vbs[i].src, vbs[i].bytes);
             }
         }
     }
 
-    if (vp().ve_valid) {
-        cb_reserve(self, 4u);
-        cb_push(self, cmd0(kCcmdBindObject, kObjTypeVertexElements, 1u));
-        cb_push(self, 0u);
-        cb_push(self, cmd0(kCcmdDestroyObject, kObjTypeVertexElements, 1u));
-        cb_push(self, kPipeObjVe);
-    }
-    cb_reserve(self, 4u + nve * 4u);
-    cb_push(self, cmd0(kCcmdCreateObject, kObjTypeVertexElements, 1u + nve * 4u));
-    cb_push(self, kPipeObjVe);
+    uint32_t ve_w[kMaxAttribs * 4u];
     for (uint32_t i = 0u; i < nve; ++i) {
-        cb_push(self, ves[i].src_off);
-        cb_push(self, ves[i].divisor);
-        cb_push(self, ves[i].vb_idx);
-        cb_push(self, ves[i].fmt);
+        ve_w[i * 4u + 0u] = ves[i].src_off;
+        ve_w[i * 4u + 1u] = ves[i].divisor;
+        ve_w[i * 4u + 2u] = ves[i].vb_idx;
+        ve_w[i * 4u + 3u] = ves[i].fmt;
     }
-    cb_push(self, cmd0(kCcmdBindObject, kObjTypeVertexElements, 1u));
-    cb_push(self, kPipeObjVe);
-    vp().ve_valid = true;
+    if (!vp().ve_valid || vp().ve_n != nve || (nve > 0u && __builtin_memcmp(vp().ve_words, ve_w, nve * 16u) != 0)) {
+        if (vp().ve_valid) destroy_pipe_obj(self, kObjTypeVertexElements, kPipeObjVe);
+        cb_reserve(self, 4u + nve * 4u);
+        cb_push(self, cmd0(kCcmdCreateObject, kObjTypeVertexElements, 1u + nve * 4u));
+        cb_push(self, kPipeObjVe);
+        for (uint32_t i = 0u; i < nve * 4u; ++i) cb_push(self, ve_w[i]);
+        cb_push(self, cmd0(kCcmdBindObject, kObjTypeVertexElements, 1u));
+        cb_push(self, kPipeObjVe);
+        vp().ve_n = nve;
+        if (nve > 0u) __builtin_memcpy(vp().ve_words, ve_w, nve * 16u);
+        vp().ve_valid = vp().ve_bound = true;
+    } else if (!vp().ve_bound) {
+        cb_reserve(self, 2u);
+        cb_push(self, cmd0(kCcmdBindObject, kObjTypeVertexElements, 1u));
+        cb_push(self, kPipeObjVe);
+        vp().ve_bound = true;
+    }
 
     if (nvb > 0u) {
         cb_reserve(self, 1u + nvb * 3u);
@@ -903,11 +1040,11 @@ bool vgpu_pipe_draw(FbDev* self, State& st, const Draw& d) {
         for (uint32_t i = 0u; i < nvb; ++i) {
             cb_push(self, vbs[i].stride);
             cb_push(self, vbs[i].buf_off);
-            cb_push(self, vp().vb_res);
+            cb_push(self, vbs[i].res_id);
         }
     }
 
-    // 10. Draw!
+    // 10. Draw! (batched in d->cb[] — no synchronous per-draw submit)
     cb_reserve(self, 13u);
     cb_push(self, cmd0(kCcmdDrawVbo, 0u, 12u));
     cb_push(self, d.first);
@@ -922,36 +1059,27 @@ bool vgpu_pipe_draw(FbDev* self, State& st, const Draw& d) {
     cb_push(self, min_idx);
     cb_push(self, max_idx);
     cb_push(self, 0u); // count_from_so
-
-    return submit_cb(self);
+    return true;
 }
 
 bool vgpu_pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     if (!self->pixels || !data || dst + bytes > self->vram_bytes) return false;
-    if (self->hw_wait_idle) self->hw_wait_idle(self);
-    auto* d = reinterpret_cast<volatile uint8_t*>(self->pixels) + dst;
-    const auto* s = static_cast<const uint8_t*>(data);
-    for (uint32_t i = 0u; i < bytes; ++i) d[i] = s[i];
-    invalidate_tex_range(dst, bytes);
+    if (invalidate_vram_range(dst, bytes) && self->hw_wait_idle) self->hw_wait_idle(self);
+    auto* d = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(self->pixels)) + dst;
+    __builtin_memcpy(d, data, bytes);
     return true;
 }
 
 void vgpu_pipe_cpu_wrote(FbDev* self, uint64_t off, uint64_t bytes) {
     drop_legacy_texture(self, static_cast<uint32_t>(off));
-    invalidate_tex_range(off, bytes);
+    invalidate_vram_range(off, bytes);
 }
 
 bool vgpu_pipe_copy(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
     if (!self->pixels || dst + bytes > self->vram_bytes || src + bytes > self->vram_bytes) return false;
-    if (self->hw_wait_idle) self->hw_wait_idle(self);
-    auto* dp = reinterpret_cast<volatile uint8_t*>(self->pixels) + dst;
-    const auto* sp = reinterpret_cast<const volatile uint8_t*>(self->pixels) + src;
-    if (dp < sp) {
-        for (uint64_t i = 0u; i < bytes; ++i) dp[i] = sp[i];
-    } else {
-        for (uint64_t i = bytes; i-- > 0u;) dp[i] = sp[i];
-    }
-    invalidate_tex_range(dst, bytes);
+    if (invalidate_vram_range(dst, bytes) && self->hw_wait_idle) self->hw_wait_idle(self);
+    auto* base = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(self->pixels));
+    __builtin_memmove(base + dst, base + src, static_cast<size_t>(bytes));
     return true;
 }
 
@@ -1007,7 +1135,7 @@ bool vgpu_pipe_blit(FbDev* self, const Surface& dst, const Rect& dr,
                     const Surface& src, const Rect& sr, abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
     if (mirror_x || mirror_y) return false;
     if (dr.w == 0u || dr.h == 0u || sr.w == 0u || sr.h == 0u) return true;
-    flush_legacy_for_pipe(self);
+    enter_pipe(self);
     uint32_t dst_res = 0u, dst_fmt = 0u, src_res = 0u, src_fmt = 0u;
     if (!resolve_blit_res(self, dst, true, dst_res, dst_fmt) ||
         !resolve_blit_res(self, src, false, src_res, src_fmt)) {
@@ -1018,23 +1146,32 @@ bool vgpu_pipe_blit(FbDev* self, const Surface& dst, const Rect& dr,
                          (dr.x < sr.x + sr.w) && (sr.x < dr.x + dr.w) &&
                          (dr.y < sr.y + sr.h) && (sr.y < dr.y + dr.h);
     if (overlap) {
-        submit_cb(self);
-        const uint32_t tmp_res = alloc_res_id(self);
-        if (!create_res_3d(self, tmp_res, kPipeTexture2d, dst_fmt,
-                           kBindRenderTarget | kBindSamplerView, dr.w, dr.h, 1u, 1u, 0u, kVgpuResFlagY0Top)) {
-            return false;
+        auto& s = vp();
+        if (!s.blit_tmp_res || s.blit_tmp_w < dr.w || s.blit_tmp_h < dr.h || s.blit_tmp_fmt != dst_fmt) {
+            submit_cb(self);
+            if (s.blit_tmp_res) destroy_res_3d(self, s.blit_tmp_res);
+            const uint32_t nw = dr.w > s.blit_tmp_w ? dr.w : s.blit_tmp_w;
+            const uint32_t nh = dr.h > s.blit_tmp_h ? dr.h : s.blit_tmp_h;
+            const uint32_t tmp_res = alloc_res_id(self);
+            if (!create_res_3d(self, tmp_res, kPipeTexture2d, dst_fmt,
+                               kBindRenderTarget | kBindSamplerView, nw, nh, 1u, 1u, 0u, kVgpuResFlagY0Top)) {
+                s.blit_tmp_res = 0u;
+                return false;
+            }
+            s.blit_tmp_res = tmp_res;
+            s.blit_tmp_w = nw;
+            s.blit_tmp_h = nh;
+            s.blit_tmp_fmt = dst_fmt;
         }
-        emit_blit(self, tmp_res, 0u, dst_fmt, 0u, 0u, 0u, dr.w, dr.h,
+        emit_blit(self, s.blit_tmp_res, 0u, dst_fmt, 0u, 0u, 0u, dr.w, dr.h,
                   src_res, 0u, src_fmt, sr.x, sr.y, 0u, sr.w, sr.h, 0xFu, vflt);
         emit_blit(self, dst_res, 0u, dst_fmt, dr.x, dr.y, 0u, dr.w, dr.h,
-                  tmp_res, 0u, dst_fmt, 0u, 0u, 0u, dr.w, dr.h, 0xFu, 0u);
-        const bool ok = submit_cb(self);
-        destroy_res_3d(self, tmp_res);
-        return ok;
+                  s.blit_tmp_res, 0u, dst_fmt, 0u, 0u, 0u, dr.w, dr.h, 0xFu, 0u);
+        return true;
     }
     emit_blit(self, dst_res, 0u, dst_fmt, dr.x, dr.y, 0u, dr.w, dr.h,
               src_res, 0u, src_fmt, sr.x, sr.y, 0u, sr.w, sr.h, 0xFu, vflt);
-    return submit_cb(self);
+    return true;
 }
 
 } // namespace

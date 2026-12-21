@@ -605,12 +605,17 @@ VKAPI_ATTR void VKAPI_CALL vkFreeMemory(VkDevice device, VkDeviceMemory memory, 
     destroy(pick(device, pAllocator), m);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize,
+VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size,
                                            VkMemoryMapFlags, void** ppData) {
     Guard g(device->lock);
     Memory* m = VKO(Memory, memory);
     if (!m->host) return VK_ERROR_MEMORY_MAP_FAILED;
-    m->mapped = m->host_dirty = true;
+    const uint64_t lo = offset < m->size ? offset : m->size;
+    const uint64_t hi = (size == VK_WHOLE_SIZE || size > m->size - lo) ? m->size : lo + size;
+    m->mapped = true;
+    m->map_lo = lo;
+    m->map_hi = hi;
+    m->mark_dirty(lo, hi - lo);
     *ppData = m->host + offset;
     return VK_SUCCESS;
 }
@@ -618,13 +623,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(VkDevice device, VkDeviceMemory memor
 VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice device, VkDeviceMemory memory) {
     Guard g(device->lock);
     Memory* m = VKO(Memory, memory);
+    if (m->map_hi > m->map_lo) m->mark_dirty(m->map_lo, m->map_hi - m->map_lo);
     m->mapped = false;
-    m->host_dirty = true;
+    m->map_lo = m->map_hi = 0;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkFlushMappedMemoryRanges(VkDevice device, uint32_t n, const VkMappedMemoryRange* r) {
     Guard g(device->lock);
-    for (uint32_t i = 0; i < n; ++i) VKO(Memory, r[i].memory)->host_dirty = true;
+    for (uint32_t i = 0; i < n; ++i) VKO(Memory, r[i].memory)->mark_dirty(r[i].offset, r[i].size);
     return VK_SUCCESS;
 }
 

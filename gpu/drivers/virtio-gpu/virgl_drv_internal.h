@@ -331,8 +331,8 @@ struct VirtioGpuDev {
     bool      bound_zbuf = false;
     bool      pipe_state_active = false;
 
-    // Batched VirGL command buffer & vertex buffer
-    uint32_t    cb[3072];
+    // Batched VirGL command buffer & vertex buffer (60 KiB batch window)
+    uint32_t    cb[15360];
     uint32_t    cb_len = 0;
     VirglVertex verts[kVboMaxVerts];
     uint32_t    vtx_cnt = 0;
@@ -347,7 +347,7 @@ constexpr uint32_t kOffUsed  = 0x0300u;
 constexpr uint32_t kOffResp  = 0x0400u;
 constexpr uint32_t kMaxRespBytes = 0x0800u; // 2 KiB (fits 1056-byte VgpuRespEdid)
 constexpr uint32_t kOffCmd   = 0x0C00u;
-constexpr uint32_t kMaxCmdBytes = 0x3800u; // 14 KiB
+constexpr uint32_t kMaxCmdBytes = 0xF400u; // 61 KiB (kOffReadback = 0x10000)
 
 constexpr uint32_t kOffReadback = kOffCmd + kMaxCmdBytes;
 constexpr uint32_t kReadbackBytes = 16384u;
