@@ -24,4 +24,7 @@ void* memset(void* dst, int c, size_t n) {
 
 int memcmp(const void* a, const void* b, size_t n) { return usr::memops::compare(a, b, n); }
 
+// GCC lacks Clang's -fno-c++-static-destructors; freestanding servers never run atexit hooks.
+[[gnu::weak]] int atexit(void (*)()) { return 0; }
+
 } // extern "C"

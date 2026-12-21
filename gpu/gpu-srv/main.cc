@@ -789,9 +789,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         for (const GemBo& bo : g_gem_bos) tiled += bo.used && bo.color.tiling;
                         app_s(" tiled="), app_u(tiled);
                     }
-                    uint64_t available, largest;
-                    uint32_t spans;
-                    g_vram_heap.free_stats(available, largest, spans);
+                    uint64_t available = 0, largest = 0;
+                    uint32_t spans = 0;
+                    if (g_vram_heap_end != 0) {
+                        g_vram_heap.free_stats(available, largest, spans);
+                    } else if (dev->vram_bytes > dev->fb_bytes) {
+                        available = largest = dev->vram_bytes - dev->fb_bytes;
+                        spans = 1u;
+                    }
                     app_s(" free_kib="), app_u(available >> 10);
                     app_s(" max_kib="), app_u(largest >> 10);
                     app_s(" spans="), app_u(spans);

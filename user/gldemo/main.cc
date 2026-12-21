@@ -149,7 +149,7 @@ static uint32_t g_tex_pixels[64u * 64u];
 
 } // namespace
 
-int main(int, char**) {
+extern "C" int main(int, char**) {
     abi::IoRing ring;
     usr::ring_init(ring);
     int32_t cons_fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);

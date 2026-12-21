@@ -24,7 +24,9 @@ struct Program {
 inline Kernel compile(Program& p) {
     const char* name = hostTarget();
     auto* target = name ? targetByName(name) : nullptr;
-    if (!target || !(target->features & FT_VEC) || target->vec.partial || target->vec.width(IT_VF32) != 16)
+    if (!target) return nullptr;
+    enableHostExts(*target, false);
+    if (!(target->features & FT_VEC) || target->vec.partial || target->vec.width(IT_VF32) != 16)
         return nullptr;
     IRModule m;
     m.wordBits = target->wordBits();

@@ -1754,8 +1754,8 @@ void glSwapBuffers(bool vsync) {
 
 const char* glGetDriverName()   { return ctx().driver; }
 uint32_t    glGetSubmissionCount() { return ctx().submissions; }
-uint32_t    glGetWidth()        { return ctx().wm_active ? ctx().win_w : ctx().width; }
-uint32_t    glGetHeight()       { return ctx().wm_active ? ctx().win_h : ctx().height; }
+uint32_t    glGetWidth()        { return ctx().win_w ? ctx().win_w : ctx().width; }
+uint32_t    glGetHeight()       { return ctx().win_h ? ctx().win_h : ctx().height; }
 bool        glHasHw3d()         { return (ctx().caps & abi::kDrmCap3dAccel) != 0u; }
 bool        glHasDoubleBuffer() { return ctx().double_buf; }
 bool        glHasDepthBuffer()  { return ctx().z_bo != 0u; }

@@ -2540,7 +2540,10 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     init_cpu_record(g_cpu[0], 0, 0);
     load_gdt_and_tss(g_cpu[0]);
     init_paging();
-    if (g_vga_console) g_vga.clear();
+    if (g_vga_console) {
+        g_vga.clear();
+        g_vga.update_cursor(outb);
+    }
     {
         const char* s = "[hal] krnl " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ") paging ready (";
         while (*s) console_putc(*s++);

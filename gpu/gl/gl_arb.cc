@@ -390,9 +390,10 @@ extern "C" int krnlFPBind(const char* source, unsigned bytes, const float (*env)
         }
     }
     flush_tris();
-    if (g.last_error != GL_NO_ERROR) return 0;
     const uint32_t n = wire.size(), words = 3 + slots * 4 + (n + 3) / 4;
     if (words * 4 > kGlCsBytes) return 0;
+    const GLenum saved_err = g.last_error;
+    g.last_error = GL_NO_ERROR;
     cs_reserve(words * 4);
     cs_push(abi::gpu_cmd_hdr(abi::GpuCmdOp::kPipeFixedFragment, words));
     cs_push(n);
@@ -409,5 +410,7 @@ extern "C" int krnlFPBind(const char* source, unsigned bytes, const float (*env)
         cs_push(abi::rd_le32(b));
     }
     flush_cs(true);
-    return g.last_error == GL_NO_ERROR;
+    const bool ok = (g.last_error == GL_NO_ERROR);
+    g.last_error = saved_err;
+    return ok ? 1 : 0;
 }
