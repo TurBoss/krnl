@@ -382,7 +382,7 @@ int32_t kexec(abi::IoRing& ring, const char* path, ManagedSvc* svcs, ManagedSvc*
     if (!rc) rc = sync_control(ring, "/fat/.ctl");
     ManagedSvc& root = daemons[3];
     // A disk-backed root must have no clients left. Its server flushes and exits atomically.
-    if (!rc) rc = sync_control(ring, "/ext2/.ctl", root.args != nullptr);
+    if (!rc) rc = sync_control(ring, root.args ? "/.ctl" : "/ext2/.ctl", root.args != nullptr);
     const bool restore_root = !rc && root.args;
     if (restore_root) {
         rc = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(root.pid), 0, 0, 0, 49));
@@ -435,7 +435,7 @@ int32_t kexec(abi::IoRing& ring, const char* path, ManagedSvc* svcs, ManagedSvc*
     }
     if (restore_root) {
         root.pid = spawn_with_caps(ring, root.name, root.caps, abi::kSpawnServer, root.args);
-        if (root.pid >= 0) wait_for_service(ring, "/ext2", root.pid);
+        if (root.pid >= 0) wait_for_service(ring, "/", root.pid);
     }
     return rc;
 }
@@ -473,12 +473,41 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"uvc-srv",  abi::kCapConsole | abi::kCapServer, -1},
     };
 
+    // Parse kernel command line early so tmpfs-srv knows whether to mount at "/" or "/tmp".
+    VolumeArgs root_args, nfs_args;
+    usr::Vec<char> cmdline;
+    const char* root_spec = nullptr;
+    size_t root_len = 0;
+    const char* nfs_spec = nullptr;
+    size_t nfs_len = 0;
+    bool vga_console = false;
+    bool pine_graphical_opt = false;
+    bool pine_audio_opt = false;
+    if (usr::read_all(ring, "/proc/cmdline", cmdline)) {
+        for (const char* p = cmdline.data(); *p; ++p) {
+            if (p != cmdline.data() && p[-1] != ' ') continue;
+            if (starts_with(p, "root=")) root_spec = p + 5;
+            if (starts_with(p, "nfs=")) nfs_spec = p + 4;
+            if (starts_with(p, "console=vga") && (!p[11] || p[11] == ' ' || p[11] == '\n'))
+                vga_console = true;
+            if (starts_with(p, "pine.gui=1") && (!p[10] || p[10] == ' ' || p[10] == '\n'))
+                pine_graphical_opt = true;
+            if (starts_with(p, "pine.audio=1") && (!p[12] || p[12] == ' ' || p[12] == '\n'))
+                pine_audio_opt = true;
+        }
+        while (root_spec && root_spec[root_len] && root_spec[root_len] != ' ' && root_spec[root_len] != '\n') ++root_len;
+        while (nfs_spec && nfs_spec[nfs_len] && nfs_spec[nfs_len] != ' ' && nfs_spec[nfs_len] != '\n') ++nfs_len;
+    }
+    // When root= is given, ext2-srv mounts at "/" and tmpfs-srv mounts at "/tmp".
+    // Without root=, tmpfs-srv mounts at "/" (with /boot zero-copy bootfs, /dev, /proc, /tmp).
+    svcs[3].args = root_len ? "/tmp" : "/";
+
     // 1. Bring up core user-space servers with least-privilege capability delegation.
     svcs[0].pid = spawn_with_caps(ring, svcs[0].name, svcs[0].caps, abi::kSpawnServer);
     // Further spawn messages share the UART with the console startup banner.
     if (svcs[0].pid >= 0) wait_for_service(ring, "/dev/cons");
     for (size_t i = 1; i < kCoreSvcs; ++i) {
-        svcs[i].pid = spawn_with_caps(ring, svcs[i].name, svcs[i].caps, abi::kSpawnServer);
+        svcs[i].pid = spawn_with_caps(ring, svcs[i].name, svcs[i].caps, abi::kSpawnServer, svcs[i].args);
     }
 
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
@@ -504,41 +533,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         hid.pid = spawn_with_caps(ring, hid.name, hid.caps, abi::kSpawnServer);
     }
 
-    // Only root= names a disk to mount; otherwise /ext2 is in memory.
-    VolumeArgs root_args, nfs_args;
-    bool vga_console = false;
-    bool pine_graphical = false;
-    bool pine_audio = false;
-    {
-        usr::Vec<char> line;
-        const char* root = nullptr;
-        const char* nfs = nullptr;
-        size_t len = 0;
-        if (usr::read_all(ring, "/proc/cmdline", line))
-            for (const char* p = line.data(); *p; ++p) {
-                if (p != line.data() && p[-1] != ' ') continue;
-                if (starts_with(p, "root=")) root = p + 5;
-                if (starts_with(p, "nfs=")) nfs = p + 4;
-                if (starts_with(p, "console=vga") && (!p[11] || p[11] == ' ' || p[11] == '\n'))
-                    vga_console = true;
-                if (board_usb && starts_with(p, "pine.gui=1") && (!p[10] || p[10] == ' ' || p[10] == '\n'))
-                    pine_graphical = true;
-                if (board_usb && starts_with(p, "pine.audio=1") && (!p[12] || p[12] == ' ' || p[12] == '\n'))
-                    pine_audio = true;
-            }
-        while (root && root[len] && root[len] != ' ' && root[len] != '\n') ++len;
-        if (len) root_args.set(root, len, "/ext2", " rw root"), daemons[3].args = root_args.text.data();
-        daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer, daemons[3].args);
-        size_t nfs_len = 0;
-        while (nfs && nfs[nfs_len] && nfs[nfs_len] != ' ' && nfs[nfs_len] != '\n') ++nfs_len;
-        if (nfs_len) {
-            ManagedSvc& service = daemons[9];
-            nfs_args.set(nfs, nfs_len, "/nfs", "");
-            service.args = nfs_args.text.data();
-            service.pid = spawn_with_caps(ring, service.name, service.caps, abi::kSpawnServer, service.args);
-        }
+    const bool pine_graphical = board_usb && pine_graphical_opt;
+    const bool pine_audio = board_usb && pine_audio_opt;
+    if (root_len) {
+        root_args.set(root_spec, root_len, "/", " rw root");
+        daemons[3].args = root_args.text.data();
     }
-    if (daemons[3].pid >= 0) wait_for_service(ring, "/ext2", daemons[3].pid);
+    daemons[3].pid = spawn_with_caps(ring, daemons[3].name, daemons[3].caps, abi::kSpawnServer, daemons[3].args);
+    if (nfs_len) {
+        ManagedSvc& service = daemons[9];
+        nfs_args.set(nfs_spec, nfs_len, "/nfs", "");
+        service.args = nfs_args.text.data();
+        service.pid = spawn_with_caps(ring, service.name, service.caps, abi::kSpawnServer, service.args);
+    }
+    if (daemons[3].pid >= 0) wait_for_service(ring, root_len ? "/" : "/ext2", daemons[3].pid);
 
     // 3. Serve /proc/svc for live service inspection and supervised restarts. Early requests wait for the loop below.
     static constexpr char kSvcPath[] = "/proc/svc";

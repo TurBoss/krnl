@@ -388,7 +388,7 @@ struct StatInfo {
     uint32_t blocks; // 512-byte sectors allocated
 };
 
-enum class FsType : uint32_t { kUnknown, kExt2, kFat32, kExFat, kIso9660, kHfsPlus };
+enum class FsType : uint32_t { kUnknown, kExt2, kFat32, kExFat, kIso9660, kHfsPlus, kTmpfs };
 
 struct FsSpace {
     uint64_t blocks = 0, free_blocks = 0, available_blocks = 0;

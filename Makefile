@@ -780,7 +780,7 @@ EXT2_DYN_BINS :=
 endif
 $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHARED_LIBS) $(EXT2_DYN_BINS)
 	@rm -rf $@ $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img
-	@mkdir -p $(dir $@) $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv $(IMAGE_DIR)/ext2root/lib $(IMAGE_DIR)/ext2root/var/log
+	@mkdir -p $(dir $@) $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv $(IMAGE_DIR)/ext2root/lib $(IMAGE_DIR)/ext2root/var/log $(IMAGE_DIR)/ext2root/dev $(IMAGE_DIR)/ext2root/proc $(IMAGE_DIR)/ext2root/boot $(IMAGE_DIR)/ext2root/srv $(IMAGE_DIR)/ext2root/mnt
 	@truncate -s $$((1 + $(EXT2_SIZE_MIB)))M $@
 	@printf 'Welcome to krnl planB ext2!\n' > $(IMAGE_DIR)/ext2root/etc/motd
 	@printf 'hello from real Linux ext2!' > $(IMAGE_DIR)/ext2root/etc/hello.txt
@@ -1220,7 +1220,7 @@ pxe-stage: all $(EXT2_BIN_ELFS)
 	@mkdir -p build/pxe
 	@cp -f build/x86_64-efi/esp/EFI/BOOT/BOOTX64.EFI build/pxe/BOOTX64.EFI 2>/dev/null || true
 	@printf 'pxe-tftp-ok\n' > build/pxe/pxe.txt
-	@rm -rf build/pxe-ext2 && mkdir -p build/pxe-ext2/etc build/pxe-ext2/bin build/pxe-ext2/drv build/pxe-ext2/tmp build/pxe-ext2/var/log
+	@rm -rf build/pxe-ext2 && mkdir -p build/pxe-ext2/etc build/pxe-ext2/bin build/pxe-ext2/drv build/pxe-ext2/tmp build/pxe-ext2/var/log build/pxe-ext2/dev build/pxe-ext2/proc build/pxe-ext2/boot build/pxe-ext2/srv build/pxe-ext2/mnt
 	@printf 'hello from real Linux ext2!' > build/pxe-ext2/etc/hello.txt
 	@printf 'tftp-diskless-ok\n' > build/pxe-ext2/etc/pxe.txt
 	@printf 'Welcome to krnl planB ext2!\n' > build/pxe-ext2/etc/motd
@@ -1276,7 +1276,7 @@ else
 	$(QEMU) $(filter-out -nographic,$(QEMUFLAGS)) -serial stdio -device bochs-display -kernel $(TARGET) -append '$(CMDLINE)'
 endif
 
-$(USER_DIR)/tmpfs-srv.elf: fs/tmpfs-srv/main.cc user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/tmpfs-srv.elf: fs/tmpfs-srv/main.cc user/common/fs_space.h user/common/open_files.h user/common/read_all.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/tmpfs-srv/main.cc -o $(USER_DIR)/tmpfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tmpfs-srv.o $(USER_LIB)

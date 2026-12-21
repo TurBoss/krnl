@@ -202,21 +202,25 @@ bool resolve_srv_target(const char* srv_path, size_t srv_len, const char** targe
         {"/srv/cons",  "/dev/cons", false},
         {"/srv/blk",   "/dev/blk0", false},
         {"/srv/ext2",  "/ext2",     true},
+        {"/srv/ext2",  "/",         true},
         {"/srv/net",   "/dev/net",  true},
         {"/srv/tmpfs", "/tmp/note", false},
+        {"/srv/tmpfs", "/tmp",      true},
+        {"/srv/tmpfs", "/",         true},
         {"/srv/svc",   "/proc/svc", false},
     };
     for (const auto& d : kBuiltins) {
-        if (str_eq(srv_path, srv_len, d.name)) {
-            for (size_t i = 0; i < g_services.size(); ++i) {
-                if (g_services[i].active && g_services[i].is_prefix == d.is_prefix &&
-                    str_eq(g_services[i].path.data(), g_services[i].path.size(), d.svc_path)) {
-                    *target_out = g_services[i].path.data();
-                    *target_len_out = g_services[i].path.size();
-                    return true;
-                }
+        if (!str_eq(srv_path, srv_len, d.name)) continue;
+        for (size_t i = 0; i < g_services.size(); ++i) {
+            if (!g_services[i].active || g_services[i].is_prefix != d.is_prefix) continue;
+            if (!str_eq(g_services[i].path.data(), g_services[i].path.size(), d.svc_path)) continue;
+            if (str_eq(d.svc_path, 1, "/")) {
+                if (str_eq(d.name, 9, "/srv/ext2") && g_services[i].fs_type != abi::FsType::kExt2) continue;
+                if (str_eq(d.name, 10, "/srv/tmpfs") && g_services[i].fs_type != abi::FsType::kTmpfs) continue;
             }
-            return false;
+            *target_out = g_services[i].path.data();
+            *target_len_out = g_services[i].path.size();
+            return true;
         }
     }
     return false;
@@ -271,10 +275,35 @@ int32_t handle_unshare(Task* t) {
 
 bool prefix_matches(const char* path, size_t path_len, const char* prefix, size_t prefix_len) {
     if (path_len <= prefix_len) return false;
+    if (prefix_len == 1 && prefix[0] == '/') return path[0] == '/';
     for (size_t i = 0; i < prefix_len; ++i) {
         if (path[i] != prefix[i]) return false;
     }
     return path[prefix_len] == '/';
+}
+
+// Kernel-owned virtual mounts (/proc, /dev, /boot, /srv) sit above any "/" root filesystem mount.
+bool is_kernel_mount_path(const char* p, size_t len) {
+    size_t n = len;
+    if (n > 1 && p[n - 1] == '/') --n;
+    auto eq_or_under = [&](const char* m, size_t ml) {
+        return str_eq(p, n, m) || prefix_matches(p, len, m, ml);
+    };
+    return eq_or_under("/proc", 5) || eq_or_under("/dev", 4) ||
+           eq_or_under("/boot", 5) || eq_or_under("/srv", 4);
+}
+
+void prefix_subpath(const char* path, size_t plen, size_t best_len, const char*& sub, size_t& sub_len) {
+    if (plen == best_len) {
+        sub = ".";
+        sub_len = 1u;
+    } else if (best_len == 1u) {
+        sub = path + 1u;
+        sub_len = plen - 1u;
+    } else {
+        sub = path + best_len + 1u;
+        sub_len = plen - best_len - 1u;
+    }
 }
 
 int32_t copy_user_path(hal::VirtAddr uaddr, uint32_t ulen, kern::String& out) {
@@ -950,13 +979,16 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
     }
 
-    // 2. Longest-prefix match for mounted Plan 9 filesystem servers (e.g., /ext2 -> /ext2/etc/hostname).
+    // 2. Longest-prefix match for mounted Plan 9 filesystem servers (e.g., /ext2 -> /ext2/etc/hostname, / -> /etc/motd).
     const int32_t best_svc = prefix_service(resolved, resolved_len);
     if (best_svc >= 0) {
         const size_t best_len = g_services[best_svc].path.size();
-        const bool is_root = (resolved_len == best_len);
-        const char* sub = is_root ? "." : (resolved + best_len + 1);
-        const size_t sub_len = is_root ? 1u : (resolved_len - best_len - 1);
+        if (best_len == 1u && is_kernel_mount_path(resolved, resolved_len)) {
+            return builtin_path(t, sqe, resolved, resolved_len, false);
+        }
+        const char* sub = nullptr;
+        size_t sub_len = 0u;
+        prefix_subpath(resolved, resolved_len, best_len, sub, sub_len);
         return forward_open(t, static_cast<uint32_t>(best_svc), sub, sub_len, sqe, should_resched);
     }
 
@@ -1074,7 +1106,10 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
                 return (sqe.op_flags & abi::kStatMount) ? abi::kErrNotImpl : put_stat(sqe, {.inode = 0, .kind = 4, .size = 0, .blocks = 0});
         }
     }
-    const int32_t best_svc = prefix_service(path, plen);
+    int32_t best_svc = prefix_service(path, plen);
+    if (best_svc >= 0 && g_services[best_svc].path.size() == 1u && is_kernel_mount_path(path, plen)) {
+        best_svc = -1;
+    }
     if (op == abi::OpCode::kStat && (sqe.op_flags & abi::kStatMount) != 0) {
         if (best_svc < 0 || !g_services[best_svc].fs_space) return abi::kErrNotImpl;
         const auto& mount = g_services[best_svc].path;
@@ -1089,8 +1124,11 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     const size_t best_len = svc.path.size();
     const bool is_root = (plen == best_len);
     if (op == abi::OpCode::kStat && is_root && !svc.files) return put_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
-    return send_meta_op(t, static_cast<uint32_t>(best_svc), op, sqe.op_flags, is_root ? "." : path + best_len + 1,
-                        is_root ? 1u : plen - best_len - 1, 0, should_resched, static_cast<uint32_t>(sqe.aux[0]));
+    const char* sub = nullptr;
+    size_t sub_len = 0u;
+    prefix_subpath(path, plen, best_len, sub, sub_len);
+    return send_meta_op(t, static_cast<uint32_t>(best_svc), op, sqe.op_flags, sub, sub_len,
+                        0, should_resched, static_cast<uint32_t>(sqe.aux[0]));
 }
 
 int32_t handle_unlink(Task* t, const abi::Sqe& sqe, bool* should_resched) {
@@ -1134,12 +1172,14 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
     }
     if (best_svc < 0) return abi::kErrNoEnt;
+    if (best_len == 1u && (is_kernel_mount_path(src, slen) || is_kernel_mount_path(dst, dlen))) return abi::kErrPerm;
     ServiceEndpoint& svc = g_services[best_svc];
     if (!svc.room()) return wait_service_space(t, static_cast<uint32_t>(best_svc), abi::OpCode::kRename, should_resched);
-    const char* ssub = src + best_len + 1;
-    const size_t sslen = slen - best_len - 1;
-    const char* dsub = dst + best_len + 1;
-    const size_t dslen = dlen - best_len - 1;
+    const char* ssub = nullptr;
+    const char* dsub = nullptr;
+    size_t sslen = 0u, dslen = 0u;
+    prefix_subpath(src, slen, best_len, ssub, sslen);
+    prefix_subpath(dst, dlen, best_len, dsub, dslen);
 
     abi::IpcMsg& msg = svc.at(svc.tail);
     msg = abi::IpcMsg{};
@@ -2859,6 +2899,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 case abi::FsType::kExFat: fstype = "exfat"; break;
                 case abi::FsType::kIso9660: fstype = "iso9660"; break;
                 case abi::FsType::kHfsPlus: fstype = "hfsplus"; break;
+                case abi::FsType::kTmpfs: fstype = "tmpfs"; break;
                 default:
                     if (str_eq(svc.path.data(), svc.path.size(), "/nfs")) fstype = "nfs4";
                     else if (str_eq(svc.path.data(), svc.path.size(), "/tmp")) fstype = "tmpfs";
@@ -2869,6 +2910,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         out += "proc /proc procfs ro 0 0\n";
         out += "dev /dev devfs rw 0 0\n";
+        out += "boot /boot bootfs ro 0 0\n";
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcPs) {

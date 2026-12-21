@@ -154,7 +154,7 @@ using ShEnv = usr::Vec<char>; // as in common/env_text.h
 #elif defined(__ia64__)
 #define SH_ARCH "ia64"
 #endif
-constexpr char kDefaultPath[] = "/ext2/bin:/boot:/nfs/" SH_ARCH "/bin:/nfs/bin";
+constexpr char kDefaultPath[] = "/bin:/ext2/bin:/boot:/nfs/" SH_ARCH "/bin:/nfs/bin";
 #undef SH_ARCH
 
 // Shared window program images are read through, kept for the shell's lifetime.
