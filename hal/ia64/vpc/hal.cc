@@ -51,6 +51,8 @@ static_assert(offsetof(TrapFrame64, fpu_pa) == 0x1E8);
 extern "C" [[noreturn]] void hal_enter_user_mode_asm(TrapFrame64* frame);
 extern "C" void ia64_fpu_save(uint8_t* dst);
 extern "C" void ia64_fpu_load(const uint8_t* src);
+extern "C" int64_t ia64_pal_call_static(uint64_t idx, uint64_t a1, uint64_t a2, uint64_t a3,
+                                        uint64_t* out9, uint64_t* out10, uint64_t* out11);
 
 // Exposed to trap.S (per-CPU arrays indexed by cr.lid[25:24])
 extern "C" {
@@ -574,6 +576,21 @@ void pci_write32(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t reg, uint32_t va
 
 hal::CpuId current_cpu_id() { return hw_cpu_id(); }
 
+bool cpu_topology(hal::CpuTopology* out) {
+    if (!out) return false;
+    uint64_t r9 = 0, r10 = 0, r11 = 0;
+    // PAL_LOGICAL_TO_PHYSICAL (42), arg1 = -1 queries the calling logical CPU (Montecito SMT).
+    if (ia64_pal_call_static(42u, ~0ULL, 0u, 0u, &r9, &r10, &r11) != 0) return false;
+    out->hw_id = static_cast<uint32_t>(r11);
+    out->package = static_cast<uint32_t>((r9 >> 48) & 0xFFFFu);
+    out->die = 0u;
+    out->core = static_cast<uint32_t>((r10 >> 32) & 0xFFFFFFFFu);
+    out->thread = static_cast<uint32_t>(r10 & 0xFFFFFFFFu);
+    out->node = 0u;
+    out->valid = 1u;
+    return true;
+}
+
 void ipi_send(hal::CpuId target) {
     if (target >= g_cpu_count) return;
     // Local SAPIC IPI: target ID in bits[19:12], delivery=0 (INT), vector=kIpiVec.
@@ -801,6 +818,7 @@ extern "C" [[noreturn]] void hal_main() {
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = rtc_read_epoch,
         .wait_for_interrupt = wait_for_interrupt,
+        .cpu_topology = cpu_topology,
     };
 
     const hal::BootInfo boot{

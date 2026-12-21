@@ -16,8 +16,55 @@ _start:
     cmp.ne p6, p7 = r14, r0
     ;;
 (p6) br.cond.sptk.few _ap_entry
+(p7) br.cond.sptk.few _bsp_entry
     ;;
 
+    /* Architected PAL_PROC entry at IA64_FW_BASE + 0x60 (0x100060). */
+    .org 0x60
+    .global ia64_pal_proc_entry
+    .type ia64_pal_proc_entry, @function
+ia64_pal_proc_entry:
+    break.m 0x100000
+    ;;
+    br.many b0
+    ;;
+
+    /*
+     * int64_t ia64_pal_call_static(uint64_t idx, uint64_t a1, uint64_t a2, uint64_t a3,
+     *                              uint64_t* out9, uint64_t* out10, uint64_t* out11)
+     */
+    .align 16
+    .global ia64_pal_call_static
+    .type ia64_pal_call_static, @function
+ia64_pal_call_static:
+    alloc r2 = ar.pfs, 7, 1, 0, 0
+    ;;
+    mov r39 = b0
+    mov r28 = r32
+    mov r29 = r33
+    mov r30 = r34
+    mov r31 = r35
+    ;;
+    movl r14 = ia64_pal_proc_entry
+    movl r15 = 1f
+    ;;
+    mov b6 = r14
+    mov b0 = r15
+    ;;
+    br.sptk.many b6
+    ;;
+1:
+    st8 [r36] = r9
+    st8 [r37] = r10
+    ;;
+    st8 [r38] = r11
+    mov b0 = r39
+    mov ar.pfs = r2
+    ;;
+    br.ret.sptk.many b0
+    ;;
+
+_bsp_entry:
     /* BSP: clear .bss before touching any C++ globals. */
     movl r14 = _bss_start
     ;;
