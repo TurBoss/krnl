@@ -44,6 +44,7 @@ struct AhciDev {
     ControllerId controller{};
     uintptr_t abar = 0;
     uintptr_t port = 0;
+    bool marvell9172 = false;
     DmaMem    mem;
     uintptr_t dma_va = 0;
     uint64_t  dma_pa = 0;
@@ -94,7 +95,8 @@ bool ahci_stop_port(uintptr_t port, abi::IoRing& ring) {
     return clears(1u << 4, 1u << 14) && list;
 }
 
-bool ahci_start_port(uintptr_t port, abi::IoRing& ring) {
+bool ahci_start_port(const AhciDev& d, abi::IoRing& ring) {
+    const uintptr_t port = d.port;
     // BSY and DRQ must be clear before ST; after a reset the drive may still spin up.
     if (!wait_done(ring, nullptr, 500u, [&] { return !(a_r32(port + 0x18) & (1u << 15)); })) return false;
 
@@ -120,9 +122,13 @@ bool ahci_start_port(uintptr_t port, abi::IoRing& ring) {
         }
     }
     a_w32(port + 0x18, a_r32(port + 0x18) | (1u << 4)); // FRE
-    (void)wait_done(ring, nullptr, 500u, [&] { return (a_r32(port + 0x18) & (1u << 14)) != 0; });
+    // The 88SE9172 can leave FR and CR clear even while it services commands.
+    // Check the enable bits on that controller, including after error recovery.
+    const uint32_t receive = d.marvell9172 ? 1u << 4 : 1u << 14;
+    (void)wait_done(ring, nullptr, 500u, [&] { return (a_r32(port + 0x18) & receive) != 0; });
     a_w32(port + 0x18, a_r32(port + 0x18) | (1u << 0)); // ST
-    return wait_done(ring, nullptr, 500u, [&] { return (a_r32(port + 0x18) & (1u << 15)) != 0; });
+    const uint32_t running = d.marvell9172 ? (1u << 4) | (1u << 0) : 1u << 15;
+    return wait_done(ring, nullptr, 500u, [&] { return (a_r32(port + 0x18) & running) == running; });
 }
 
 // Ends the command in slot 0, so that the port does not touch its buffers any more, and starts the port again.
@@ -143,7 +149,7 @@ bool ahci_recover(AhciDev* d, abi::IoRing& ring) {
     a_w32(d->port + 0x10, 0xFFFFFFFFu);
     const uint32_t gis = a_r32(d->abar + 0x08) & (1u << d->index);
     if (gis != 0) a_w32(d->abar + 0x08, gis);
-    return ahci_start_port(d->port, ring);
+    return ahci_start_port(*d, ring);
 }
 
 // Runs one command in slot 0, without data if there are no segments.
@@ -318,9 +324,10 @@ bool ahci_configure(AhciDev& d, abi::IoRing& ring) {
 }
 
 AhciDev* ahci_activate(AhciDev& d, abi::IoRing& ring) {
-    [[maybe_unused]] const auto& pinfo = d.controller;
+    const auto& pinfo = d.controller;
     // Start FIS receive (FRE) and Command List processing (ST).
-    if (!ahci_start_port(d.port, ring)) return nullptr;
+    d.marvell9172 = pinfo.vendor == 0x1b4b && pinfo.device == 0x9172;
+    if (!ahci_start_port(d, ring)) return nullptr;
 
     return &d;
 }
