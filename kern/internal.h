@@ -297,13 +297,11 @@ enum class FdKind : uint8_t {
     kDevNull     = 25,// Virtual /dev/null (discards writes, EOF on read)
     kDevZero     = 26,// Virtual /dev/zero (zero-filled reads, discards writes)
     kProcUptime  = 27,// Virtual /proc/uptime (uptime in seconds, ms, and ticks)
-    kDevCpuinfo  = 28,// Virtual /dev/cpu/info (arch, platform, CPUs, page_size, acpi)
     kDevPower    = 29,// Virtual /dev/power (write "poweroff" or "reboot")
     kProcCmdline = 31,// Virtual /proc/cmdline (bootloader kernel command line)
     kProcPerf    = 32,// Virtual /proc/perf (kernel & per-task syscall/IPC/IRQ/PC profiler)
     kDevDt       = 33,// Virtual /dev/dt (Flattened Device Tree node listing)
     kDevIsa      = 34,// Virtual /dev/isa (ISA & ISAPnP 1.0a bus enumeration)
-    kDevCpuTopo  = 35,// Virtual /dev/cpu/topology (per-CPU package/die/core/thread ids)
     kProcLoadAvg = 36,// Virtual /proc/loadavg (one-, five- and fifteen-minute averages)
     kProcArgv    = 37,// Virtual /proc/argv (exact NUL-separated argv block)
     kDevKcons    = 38,// Virtual /dev/kcons (console server's feed of unprinted kernel log text)
@@ -538,6 +536,8 @@ struct Task {
     hal::TaskContext ctx;
     uint32_t slot;           // index in g_tasks
     kern::CpuSet cpus;       // CPUs it may use, never empty for a live task
+    kern::CpuSet cpu_probe_saved_cpus; // Saved affinity while temporarily migrated for /dev/cpu/cpuN/*
+    bool cpu_probe_restore = false;
     hal::AspaceId aspace;
     FdTable fds;
     uint32_t ns; // entry of g_namespaces, 0 = only the global binds

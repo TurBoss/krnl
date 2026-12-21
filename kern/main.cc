@@ -496,7 +496,8 @@ int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, 
     const bool wait_io = (sqe.flags & abi::kSqeFlagWaitReply) &&
                          (op == abi::OpCode::kRead || op == abi::OpCode::kWrite ||
                           op == abi::OpCode::kTtyControl || op == abi::OpCode::kIsatty);
-    if (res == abi::kErrAgain && *should_resched && (linked || use_last_fd || wait_io || op == abi::OpCode::kPoll || t->blocked_space_svc1)) {
+    if (res == abi::kErrAgain && *should_resched &&
+        (linked || use_last_fd || wait_io || op == abi::OpCode::kPoll || t->blocked_space_svc1 || t->cpu_probe_restore)) {
         *retry_in_place = true;
         return res;
     }
@@ -1169,7 +1170,7 @@ bool TaskTable::init(size_t limit, uint32_t cpus) {
 bool TaskTable::grow() {
     if (count_ >= limit_) return false;
     // Zeroed memory is a valid unused Task.
-    auto* mem = boot_array<uint8_t>(kChunk * (sizeof(Task) + cpu_words_ * sizeof(kern::CpuSet::Word)));
+    auto* mem = boot_array<uint8_t>(kChunk * (sizeof(Task) + 2u * cpu_words_ * sizeof(kern::CpuSet::Word)));
     if (!mem) return false;
     auto* chunk = reinterpret_cast<Task*>(mem);
     auto* words = reinterpret_cast<kern::CpuSet::Word*>(mem + kChunk * sizeof(Task));
@@ -1177,7 +1178,8 @@ bool TaskTable::grow() {
     for (size_t i = 0; i < kChunk && count_ < limit_; ++i, ++count_) {
         chunk[i].slot = static_cast<uint32_t>(count_);
         chunk[i].rt_prio = 0;
-        chunk[i].cpus.attach(words + i * cpu_words_, cpu_words_);
+        chunk[i].cpus.attach(words + (2u * i) * cpu_words_, cpu_words_);
+        chunk[i].cpu_probe_saved_cpus.attach(words + (2u * i + 1u) * cpu_words_, cpu_words_);
         g_in_state[static_cast<size_t>(TaskState::kUnused)].set(chunk[i].slot);
     }
     return true;

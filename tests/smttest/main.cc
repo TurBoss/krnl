@@ -56,8 +56,27 @@ bool task_cpu(const char* top, pid_t pid, unsigned& cpu) {
 
 // Exit code: 0 spread, 1 shared a core, 2 error, 3 no SMT or too few cores to tell.
 extern "C" int main() {
-    char* topo = slurp("/proc/cputopo");
+    size_t cap = 4096, len = 0;
+    char* topo = static_cast<char*>(malloc(cap));
     if (!topo) return 2;
+    for (unsigned idx = 0;; ++idx) {
+        char path[48];
+        snprintf(path, sizeof(path), "/dev/cpu/cpu%u/topology", idx);
+        char* one = slurp(path);
+        if (!one) break;
+        const size_t n = strlen(one);
+        if (len + n + 1 > cap) {
+            cap = (len + n + 1) * 2;
+            char* grown = static_cast<char*>(realloc(topo, cap));
+            if (!grown) { free(one); free(topo); return 2; }
+            topo = grown;
+        }
+        memcpy(topo + len, one, n);
+        len += n;
+        topo[len] = '\0';
+        free(one);
+    }
+    if (len == 0) { free(topo); return 2; }
     size_t lines = 0;
     for (const char* p = topo; *p; ++p) lines += *p == '\n';
     Cpu* cpus = static_cast<Cpu*>(calloc(lines ? lines : 1, sizeof(Cpu)));

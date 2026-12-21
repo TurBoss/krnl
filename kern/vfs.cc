@@ -491,6 +491,250 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
     return abi::kErrAgain;
 }
 
+void format_dev_cpu_topo(uint32_t cpu, kern::String& out) {
+    const hal::CpuTopology& tp = g_per_cpu[cpu].topo;
+    if (tp.valid) {
+        out.fmt("cpu=%u hwid=0x%x package=%u die=%u core=%u thread=%u node=%u\n",
+                cpu, tp.hw_id, tp.package, tp.die, tp.core, tp.thread, tp.node);
+    } else {
+        out.fmt("cpu=%u hwid=0x%x package=0 die=0 core=%u thread=0 node=0\n", cpu, cpu, cpu);
+    }
+}
+
+void format_dev_cpu_info(uint32_t cpu, kern::String& out) {
+    const bool online = g_online_cpus.test(cpu);
+    out.fmt("cpu             : %u\n", cpu);
+    out.fmt("online          : %u\n", online ? 1u : 0u);
+    out.fmt("arch            : %s\n", g_boot->arch_name ? g_boot->arch_name : "unknown");
+    out.fmt("platform        : %s\n", g_boot->platform_name ? g_boot->platform_name : "unknown");
+    out.fmt("cpus            : %u (online=%u)  page_size: %u  acpi: %u  tlb_shootdowns: %u\n",
+            g_boot->cpu_count, g_online_cpu_count, g_boot->page_size,
+            (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0) ? 1u : 0u,
+            g_tlb_shootdowns);
+    if (online) {
+#if defined(__i386__) || defined(__x86_64__)
+        auto cpuid = [](uint32_t leaf, uint32_t sub, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
+            asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(sub));
+        };
+        uint32_t max_basic = 0, vb = 0, vc = 0, vd = 0;
+        cpuid(0, 0, max_basic, vb, vc, vd);
+        char vendor[13]{};
+        for (int i = 0; i < 4; ++i) {
+            vendor[i]     = static_cast<char>((vb >> (i * 8)) & 0xFFu);
+            vendor[4 + i] = static_cast<char>((vd >> (i * 8)) & 0xFFu);
+            vendor[8 + i] = static_cast<char>((vc >> (i * 8)) & 0xFFu);
+        }
+        out.fmt("vendor_id       : %s\n", vendor);
+
+        uint32_t max_ext = 0, e0b = 0, e0c = 0, e0d = 0;
+        cpuid(0x80000000u, 0, max_ext, e0b, e0c, e0d);
+        if (max_ext >= 0x80000004u) {
+            char brand[49]{};
+            for (uint32_t l = 0; l < 3; ++l) {
+                uint32_t r[4]{};
+                cpuid(0x80000002u + l, 0, r[0], r[1], r[2], r[3]);
+                for (int w = 0; w < 4; ++w) {
+                    for (int k = 0; k < 4; ++k) {
+                        brand[l * 16 + w * 4 + k] = static_cast<char>((r[w] >> (k * 8)) & 0xFFu);
+                    }
+                }
+            }
+            const char* bp = brand;
+            while (*bp == ' ') ++bp;
+            out.fmt("model name      : %s\n", bp);
+        }
+        uint32_t f1a = 0, f1b = 0, f1c = 0, f1d = 0;
+        if (max_basic >= 1u) {
+            cpuid(1, 0, f1a, f1b, f1c, f1d);
+            const uint32_t stepping = f1a & 0xFu;
+            const uint32_t base_mod = (f1a >> 4) & 0xFu;
+            const uint32_t base_fam = (f1a >> 8) & 0xFu;
+            const uint32_t ext_mod  = (f1a >> 16) & 0xFu;
+            const uint32_t ext_fam  = (f1a >> 20) & 0xFFu;
+            const uint32_t fam = (base_fam == 15u) ? (base_fam + ext_fam) : base_fam;
+            const uint32_t mod = (base_fam == 6u || base_fam == 15u) ? ((ext_mod << 4) | base_mod) : base_mod;
+            out.fmt("cpu family      : %u  model: %u  stepping: %u", fam, mod, stepping);
+            if ((f1d & (1u << 19)) != 0u) out.fmt("  clflush: %uB", ((f1b >> 8) & 0xFFu) * 8u);
+            out.fmt("  apic_id: %u\n", (f1b >> 24) & 0xFFu);
+        }
+        if (max_basic >= 0x1Au) {
+            uint32_t f7a = 0, f7b = 0, f7c = 0, f7d = 0;
+            cpuid(7, 0, f7a, f7b, f7c, f7d);
+            if (f7d & (1u << 15)) { // Hybrid part (Intel P-core / E-core)
+                uint32_t ha = 0, hb = 0, hc = 0, hd = 0;
+                cpuid(0x1Au, 0, ha, hb, hc, hd);
+                const uint32_t ctype = (ha >> 24) & 0xFFu;
+                const char* cname = (ctype == 0x40u) ? "Core (P-core)"
+                                  : (ctype == 0x20u) ? "Atom (E-core)" : "hybrid";
+                out.fmt("core_type       : %s (0x%02x)\n", cname, ctype);
+            }
+        }
+        if (max_ext >= 0x80000005u) {
+            uint32_t a5 = 0, b5 = 0, c5 = 0, d5 = 0;
+            cpuid(0x80000005u, 0, a5, b5, c5, d5);
+            const uint32_t l1d_kb = (c5 >> 24) & 0xFFu;
+            const uint32_t l1i_kb = (d5 >> 24) & 0xFFu;
+            if (l1d_kb != 0 || l1i_kb != 0) {
+                out.fmt("cache L1        : %u KB data, %u KB inst\n", l1d_kb, l1i_kb);
+            }
+        }
+        if (max_ext >= 0x80000006u) {
+            uint32_t a6 = 0, b6 = 0, c6 = 0, d6 = 0;
+            cpuid(0x80000006u, 0, a6, b6, c6, d6);
+            const uint32_t l2_kb = (c6 >> 16) & 0xFFFFu;
+            const uint32_t l2_line = c6 & 0xFFu;
+            if (l2_kb != 0) {
+                out.fmt("cache L2        : %u KB", l2_kb);
+                if (l2_line != 0) out.fmt(" (line %uB)", l2_line);
+                out += '\n';
+            }
+        }
+        uint32_t e1a = 0, e1b = 0, e1c = 0, e1d = 0;
+        if (max_ext >= 0x80000001u) cpuid(0x80000001u, 0, e1a, e1b, e1c, e1d);
+        if (max_basic >= 1u) {
+            out += "flags           :";
+            auto flag = [&](bool on, const char* name) { if (on) { out += ' '; out += name; } };
+            flag(f1d & (1u << 0),  "fpu");
+            flag(f1d & (1u << 1),  "vme");
+            flag(f1d & (1u << 2),  "de");
+            flag(f1d & (1u << 3),  "pse");
+            flag(f1d & (1u << 4),  "tsc");
+            flag(f1d & (1u << 5),  "msr");
+            flag(f1d & (1u << 6),  "pae");
+            flag(f1d & (1u << 7),  "mce");
+            flag(f1d & (1u << 8),  "cx8");
+            flag(f1d & (1u << 9),  "apic");
+            flag(f1d & (1u << 11), "sep");
+            flag(f1d & (1u << 12), "mtrr");
+            flag(f1d & (1u << 13), "pge");
+            flag(f1d & (1u << 14), "mca");
+            flag(f1d & (1u << 15), "cmov");
+            flag(f1d & (1u << 16), "pat");
+            flag(f1d & (1u << 17), "pse36");
+            flag(f1d & (1u << 19), "clflush");
+            flag(f1d & (1u << 22), "acpi");
+            flag(f1d & (1u << 23), "mmx");
+            flag(f1d & (1u << 24), "fxsr");
+            flag(f1d & (1u << 25), "sse");
+            flag(f1d & (1u << 26), "sse2");
+            flag(f1d & (1u << 28), "htt");
+            flag(f1c & (1u << 0),  "sse3");
+            flag(f1c & (1u << 1),  "pclmulqdq");
+            flag(f1c & (1u << 9),  "ssse3");
+            flag(f1c & (1u << 12), "fma");
+            flag(f1c & (1u << 13), "cx16");
+            flag(f1c & (1u << 19), "sse4_1");
+            flag(f1c & (1u << 20), "sse4_2");
+            flag(f1c & (1u << 21), "x2apic");
+            flag(f1c & (1u << 22), "movbe");
+            flag(f1c & (1u << 23), "popcnt");
+            flag(f1c & (1u << 25), "aes");
+            flag(f1c & (1u << 26), "xsave");
+            flag(f1c & (1u << 28), "avx");
+            flag(f1c & (1u << 29), "f16c");
+            flag(f1c & (1u << 30), "rdrand");
+            flag(f1c & (1u << 31), "hypervisor");
+            flag(e1d & (1u << 11), "syscall");
+            flag(e1d & (1u << 20), "nx");
+            flag(e1d & (1u << 22), "mmxext");
+            flag(e1d & (1u << 26), "pdpe1gb");
+            flag(e1d & (1u << 27), "rdtscp");
+            flag(e1d & (1u << 29), "lm");
+            flag(e1d & (1u << 30), "3dnowext");
+            flag(e1d & (1u << 31), "3dnow");
+            flag(e1c & (1u << 0),  "lahf_lm");
+            flag(e1c & (1u << 2),  "svm");
+            flag(e1c & (1u << 5),  "lzcnt");
+            flag(e1c & (1u << 6),  "sse4a");
+            out += '\n';
+        }
+#elif defined(__aarch64__)
+        uint64_t midr = 0, mpidr = 0, isar0 = 0, pfr0 = 0;
+        asm volatile("mrs %0, midr_el1" : "=r"(midr));
+        asm volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+        asm volatile("mrs %0, id_aa64isar0_el1" : "=r"(isar0));
+        asm volatile("mrs %0, id_aa64pfr0_el1" : "=r"(pfr0));
+        const uint32_t impl = static_cast<uint32_t>((midr >> 24) & 0xFFu);
+        const uint32_t var  = static_cast<uint32_t>((midr >> 20) & 0xFu);
+        const uint32_t part = static_cast<uint32_t>((midr >> 4) & 0xFFFu);
+        const uint32_t rev  = static_cast<uint32_t>(midr & 0xFu);
+        const char* vendor = (impl == 0x41u) ? "ARM" : (impl == 0x42u) ? "Broadcom"
+                           : (impl == 0x43u) ? "Cavium" : (impl == 0x4Eu) ? "NVIDIA"
+                           : (impl == 0x50u) ? "Ampere" : (impl == 0x51u) ? "Qualcomm"
+                           : (impl == 0x61u) ? "Apple" : "unknown";
+        const char* model = "unknown";
+        const char* ctype = nullptr;
+        if (impl == 0x41u) {
+            switch (part) {
+            case 0xD03u: model = "Cortex-A53";  ctype = "LITTLE"; break;
+            case 0xD04u: model = "Cortex-A35";  ctype = "LITTLE"; break;
+            case 0xD05u: model = "Cortex-A55";  ctype = "LITTLE"; break;
+            case 0xD07u: model = "Cortex-A57";  ctype = "big";    break;
+            case 0xD08u: model = "Cortex-A72";  ctype = "big";    break;
+            case 0xD09u: model = "Cortex-A73";  ctype = "big";    break;
+            case 0xD0Au: model = "Cortex-A75";  ctype = "big";    break;
+            case 0xD0Bu: model = "Cortex-A76";  ctype = "big";    break;
+            case 0xD0Cu: model = "Neoverse-N1"; ctype = "big";    break;
+            case 0xD0Du: model = "Cortex-A77";  ctype = "big";    break;
+            case 0xD40u: model = "Neoverse-V1"; ctype = "big";    break;
+            case 0xD41u: model = "Cortex-A78";  ctype = "big";    break;
+            case 0xD44u: model = "Cortex-X1";   ctype = "big";    break;
+            case 0xD46u: model = "Cortex-A510"; ctype = "LITTLE"; break;
+            case 0xD47u: model = "Cortex-A710"; ctype = "big";    break;
+            case 0xD48u: model = "Cortex-X2";   ctype = "big";    break;
+            default: break;
+            }
+        }
+        out.fmt("vendor_id       : %s (0x%02x)\n", vendor, impl);
+        out.fmt("model name      : %s (part=0x%03x r%up%u)\n", model, part, var, rev);
+        if (ctype) out.fmt("core_type       : %s\n", ctype);
+        out.fmt("midr            : 0x%08x  mpidr: 0x%llx\n",
+                static_cast<uint32_t>(midr), static_cast<unsigned long long>(mpidr));
+        out += "flags           :";
+        auto flag = [&](bool on, const char* name) { if (on) { out += ' '; out += name; } };
+        flag(((pfr0 >> 16) & 0xFu) != 0xFu, "fp");
+        flag(((pfr0 >> 20) & 0xFu) != 0xFu, "asimd");
+        flag(((pfr0 >> 32) & 0xFu) >= 1u,   "sve");
+        flag(((isar0 >> 4) & 0xFu) >= 1u,   "aes");
+        flag(((isar0 >> 4) & 0xFu) >= 2u,   "pmull");
+        flag(((isar0 >> 8) & 0xFu) >= 1u,   "sha1");
+        flag(((isar0 >> 12) & 0xFu) >= 1u,  "sha2");
+        flag(((isar0 >> 16) & 0xFu) >= 1u,  "crc32");
+        flag(((isar0 >> 20) & 0xFu) >= 2u,  "atomics");
+        out += '\n';
+#elif defined(__arm__)
+        uint32_t midr = 0, mpidr = 0;
+        asm volatile("mrc p15, 0, %0, c0, c0, 0" : "=r"(midr));
+        asm volatile("mrc p15, 0, %0, c0, c0, 5" : "=r"(mpidr));
+        const uint32_t impl = (midr >> 24) & 0xFFu;
+        const uint32_t var  = (midr >> 20) & 0xFu;
+        const uint32_t part = (midr >> 4) & 0xFFFu;
+        const uint32_t rev  = midr & 0xFu;
+        const char* model = (part == 0xB76u) ? "ARM1176" : (part == 0xC07u) ? "Cortex-A7"
+                          : (part == 0xC09u) ? "Cortex-A9" : (part == 0xC0Fu) ? "Cortex-A15"
+                          : (part == 0xD03u) ? "Cortex-A53" : "unknown";
+        const char* ctype = (part == 0xC07u || part == 0xD03u) ? "LITTLE"
+                          : (part == 0xC0Fu) ? "big" : nullptr;
+        out.fmt("vendor_id       : %s (0x%02x)\n", impl == 0x41u ? "ARM" : "unknown", impl);
+        out.fmt("model name      : %s (part=0x%03x r%up%u)\n", model, part, var, rev);
+        if (ctype) out.fmt("core_type       : %s\n", ctype);
+        out.fmt("midr            : 0x%08x  mpidr: 0x%08x\n", midr, mpidr);
+#endif
+    }
+    if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ioapic_base != 0 ||
+        g_boot->acpi_ecam_base != 0 || g_boot->acpi_hpet_hz != 0) {
+        out += "hardware        :";
+        if (g_boot->acpi_lapic_base != 0)  out.fmt(" lapic=0x%llx", static_cast<unsigned long long>(g_boot->acpi_lapic_base));
+        if (g_boot->acpi_ioapic_base != 0) out.fmt(" ioapic=0x%llx", static_cast<unsigned long long>(g_boot->acpi_ioapic_base));
+        if (g_boot->acpi_ecam_base != 0)   out.fmt(" ecam=0x%llx", static_cast<unsigned long long>(g_boot->acpi_ecam_base));
+        if (g_boot->acpi_hpet_hz != 0)     out.fmt(" hpet_hz=%llu", static_cast<unsigned long long>(g_boot->acpi_hpet_hz));
+        out += '\n';
+    }
+    out.fmt("stats           : ticks=%u switches=%u syscalls=%u ipi=%u tlb=%u\n",
+            g_per_cpu[cpu].ticks, g_per_cpu[cpu].switches, g_per_cpu[cpu].syscalls,
+            g_per_cpu[cpu].ipi_count, g_per_cpu[cpu].tlb_flushes);
+}
+
 void format_dev_bus_attr(uint32_t bus, uint32_t idx, uint32_t aid, kern::String& out) {
     if (bus == 1 && idx < g_pci_devs.size()) {
         const PciDevice& d = g_pci_devs[idx];
@@ -572,11 +816,20 @@ void format_dev_bus_attr(uint32_t bus, uint32_t idx, uint32_t aid, kern::String&
                 vendor[8 + i] = static_cast<char>((vc >> (i * 8)) & 0xFFu);
             }
             out.fmt("%s\n", vendor);
+#elif defined(__aarch64__)
+            uint64_t midr = 0;
+            asm volatile("mrs %0, midr_el1" : "=r"(midr));
+            const uint32_t impl = static_cast<uint32_t>((midr >> 24) & 0xFFu);
+            out.fmt("%s\n", impl == 0x41u ? "ARM" : impl == 0x61u ? "Apple" : g_boot->arch_name);
 #else
             out.fmt("%s\n", g_boot->arch_name);
 #endif
         } else if (aid == 4) {
             out.fmt("%u\n", g_online_cpus.test(idx) ? 1u : 0u);
+        } else if (aid == 5) {
+            format_dev_cpu_info(idx, out);
+        } else if (aid == 6) {
+            format_dev_cpu_topo(idx, out);
         }
     }
 }
@@ -769,8 +1022,6 @@ int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len,
         const char* p = resolved + 9;
         size_t rem = resolved_len - 9;
         if (rem > 0 && p[rem - 1] == '/') --rem;
-        if (str_eq(p, rem, "info")) return found(FdKind::kDevCpuinfo);
-        if (str_eq(p, rem, "topology")) return found(FdKind::kDevCpuTopo);
         size_t sep = 0;
         while (sep < rem && p[sep] != '/') ++sep;
         const char* dev_name = p;
@@ -789,6 +1040,8 @@ int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len,
         else if (str_eq(attr_name, attr_len, "platform")) aid = 2;
         else if (str_eq(attr_name, attr_len, "vendor")) aid = 3;
         else if (str_eq(attr_name, attr_len, "online")) aid = 4;
+        else if (str_eq(attr_name, attr_len, "info")) aid = 5;
+        else if (str_eq(attr_name, attr_len, "topology")) aid = 6;
         else return abi::kErrNoEnt;
         return found(FdKind::kDevBusAttr, aid, key);
     }
@@ -927,8 +1180,12 @@ int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t 
     if (!stat) return alloc_fd(t, entry.kind, entry.service, sqe.op_flags, entry.fid);
     if (entry.kind == FdKind::kBootElf) return stat_boot_module(sqe, entry.fid);
     if (entry.kind == FdKind::kDevBusAttr) {
+        const uint32_t bus = entry.service >> 24;
+        if (bus == 4 && (entry.fid == 3 || entry.fid == 5 || entry.fid == 6)) {
+            return put_stat(sqe, {.inode = 0, .kind = 1u, .size = 0, .blocks = 0});
+        }
         kern::String out;
-        format_dev_bus_attr(entry.service >> 24, entry.service & 0xFFFFFFu, entry.fid, out);
+        format_dev_bus_attr(bus, entry.service & 0xFFFFFFu, entry.fid, out);
         const uint32_t sz = static_cast<uint32_t>(out.size());
         return put_stat(sqe, {.inode = 0, .kind = 1u, .size = sz, .blocks = sz / 512u + (sz % 512u != 0)});
     }
@@ -1058,8 +1315,12 @@ int32_t stat_open_file(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const FdEntry& fd = process_of(t).fds[sqe.handle];
     if (fd.kind == FdKind::kVfsDir || fd.kind == FdKind::kDevBusDir) return put_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
     if (fd.kind == FdKind::kDevBusAttr) {
+        const uint32_t bus = fd.service_idx >> 24;
+        if (bus == 4 && (fd.server_fid == 3 || fd.server_fid == 5 || fd.server_fid == 6)) {
+            return put_stat(sqe, {.inode = 0, .kind = 1, .size = 0, .blocks = 0});
+        }
         kern::String out;
-        format_dev_bus_attr(fd.service_idx >> 24, fd.service_idx & 0xFFFFFFu, fd.server_fid, out);
+        format_dev_bus_attr(bus, fd.service_idx & 0xFFFFFFu, fd.server_fid, out);
         const uint32_t sz = static_cast<uint32_t>(out.size());
         return put_stat(sqe, {.inode = 0, .kind = 1, .size = sz, .blocks = sz / 512u + (sz % 512u != 0)});
     }
@@ -2181,13 +2442,12 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         } else if (bus == 4) { // /dev/cpu or /dev/cpu/cpu<N>
             if (idx == 0xFFFFFFu) {
-                add_words("info topology");
                 for (uint32_t i = 0; i < g_boot->cpu_count; ++i) {
                     if (!out.empty()) out += '\0';
                     out.fmt("cpu%u/", i);
                 }
             } else if (idx < g_boot->cpu_count) {
-                add_words("arch platform vendor online");
+                add_words("info topology arch platform vendor online");
             }
         } else if (bus == 5 && idx < g_services.size() && g_services[idx].active) {
             // Dynamic intermediate directory under /dev (e.g. /dev/hwmon, /dev/snd).
@@ -2205,8 +2465,28 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevBusAttr) {
+        const uint32_t bus = fd.service_idx >> 24;
+        const uint32_t idx = fd.service_idx & 0xFFFFFFu;
+        const uint32_t aid = fd.server_fid;
+        if (bus == 4 && idx < g_boot->cpu_count && (aid == 3 || aid == 5 || aid == 6)) {
+            if (g_online_cpus.test(idx) && current_cpu() != idx) {
+                if (!t->cpu_probe_restore) {
+                    t->cpu_probe_saved_cpus.assign(affinity(*t));
+                    t->cpu_probe_restore = true;
+                }
+                affinity(*t).reset();
+                affinity(*t).set(idx);
+                kick_idle_cpu_for(t->slot);
+                *should_resched = true;
+                return abi::kErrAgain;
+            }
+            if (t->cpu_probe_restore) {
+                affinity(*t).assign(t->cpu_probe_saved_cpus);
+                t->cpu_probe_restore = false;
+            }
+        }
         kern::String out;
-        format_dev_bus_attr(fd.service_idx >> 24, fd.service_idx & 0xFFFFFFu, fd.server_fid, out);
+        format_dev_bus_attr(bus, idx, aid, out);
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevKcons) {
@@ -2368,168 +2648,6 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         out.fmt("\nvm=%s caps=0x%x rev=%u max_vcpus=%u max_gpa=0x%llx\n",
                 abi::vm_backend_name(vc.backend), vc.caps, vc.revision, vc.max_vcpus,
                 static_cast<unsigned long long>(vc.max_gpa));
-        return emit_read_result(sqe, out.c_str(), out.size());
-    }
-    if (fd.kind == FdKind::kDevCpuinfo) {
-        kern::String out;
-        out.fmt("arch=%s platform=%s cpus=%u online=%u page_size=%u acpi=%u tlb_shootdowns=%u\n",
-                g_boot->arch_name ? g_boot->arch_name : "unknown",
-                g_boot->platform_name ? g_boot->platform_name : "unknown",
-                g_boot->cpu_count, g_online_cpu_count, g_boot->page_size,
-                (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0) ? 1u : 0u,
-                g_tlb_shootdowns);
-#if defined(__i386__) || defined(__x86_64__)
-        auto cpuid = [](uint32_t leaf, uint32_t sub, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
-            asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(sub));
-        };
-        uint32_t max_basic = 0, vb = 0, vc = 0, vd = 0;
-        cpuid(0, 0, max_basic, vb, vc, vd);
-        char vendor[13]{};
-        for (int i = 0; i < 4; ++i) {
-            vendor[i]     = static_cast<char>((vb >> (i * 8)) & 0xFFu);
-            vendor[4 + i] = static_cast<char>((vd >> (i * 8)) & 0xFFu);
-            vendor[8 + i] = static_cast<char>((vc >> (i * 8)) & 0xFFu);
-        }
-        out.fmt("vendor_id       : %s\n", vendor);
-
-        uint32_t max_ext = 0, e0b = 0, e0c = 0, e0d = 0;
-        cpuid(0x80000000u, 0, max_ext, e0b, e0c, e0d);
-        if (max_ext >= 0x80000004u) {
-            char brand[49]{};
-            for (uint32_t l = 0; l < 3; ++l) {
-                uint32_t r[4]{};
-                cpuid(0x80000002u + l, 0, r[0], r[1], r[2], r[3]);
-                for (int w = 0; w < 4; ++w) {
-                    for (int k = 0; k < 4; ++k) {
-                        brand[l * 16 + w * 4 + k] = static_cast<char>((r[w] >> (k * 8)) & 0xFFu);
-                    }
-                }
-            }
-            const char* bp = brand;
-            while (*bp == ' ') ++bp;
-            out.fmt("model name      : %s\n", bp);
-        }
-        uint32_t f1a = 0, f1b = 0, f1c = 0, f1d = 0;
-        if (max_basic >= 1u) {
-            cpuid(1, 0, f1a, f1b, f1c, f1d);
-            const uint32_t stepping = f1a & 0xFu;
-            const uint32_t base_mod = (f1a >> 4) & 0xFu;
-            const uint32_t base_fam = (f1a >> 8) & 0xFu;
-            const uint32_t ext_mod  = (f1a >> 16) & 0xFu;
-            const uint32_t ext_fam  = (f1a >> 20) & 0xFFu;
-            const uint32_t fam = (base_fam == 15u) ? (base_fam + ext_fam) : base_fam;
-            const uint32_t mod = (base_fam == 6u || base_fam == 15u) ? ((ext_mod << 4) | base_mod) : base_mod;
-            out.fmt("cpu family      : %u  model: %u  stepping: %u", fam, mod, stepping);
-            if ((f1d & (1u << 19)) != 0u) out.fmt("  clflush: %uB", ((f1b >> 8) & 0xFFu) * 8u);
-            out.fmt("  apic_id: %u\n", (f1b >> 24) & 0xFFu);
-        }
-        if (max_ext >= 0x80000005u) {
-            uint32_t a5 = 0, b5 = 0, c5 = 0, d5 = 0;
-            cpuid(0x80000005u, 0, a5, b5, c5, d5);
-            const uint32_t l1d_kb = (c5 >> 24) & 0xFFu;
-            const uint32_t l1i_kb = (d5 >> 24) & 0xFFu;
-            if (l1d_kb != 0 || l1i_kb != 0) {
-                out.fmt("cache L1        : %u KB data, %u KB inst\n", l1d_kb, l1i_kb);
-            }
-        }
-        if (max_ext >= 0x80000006u) {
-            uint32_t a6 = 0, b6 = 0, c6 = 0, d6 = 0;
-            cpuid(0x80000006u, 0, a6, b6, c6, d6);
-            const uint32_t l2_kb = (c6 >> 16) & 0xFFFFu;
-            const uint32_t l2_line = c6 & 0xFFu;
-            if (l2_kb != 0) {
-                out.fmt("cache L2        : %u KB", l2_kb);
-                if (l2_line != 0) out.fmt(" (line %uB)", l2_line);
-                out += '\n';
-            }
-        }
-        uint32_t e1a = 0, e1b = 0, e1c = 0, e1d = 0;
-        if (max_ext >= 0x80000001u) cpuid(0x80000001u, 0, e1a, e1b, e1c, e1d);
-        if (max_basic >= 1u) {
-            out += "flags           :";
-            auto flag = [&](bool on, const char* name) { if (on) { out += ' '; out += name; } };
-            flag(f1d & (1u << 0),  "fpu");
-            flag(f1d & (1u << 1),  "vme");
-            flag(f1d & (1u << 2),  "de");
-            flag(f1d & (1u << 3),  "pse");
-            flag(f1d & (1u << 4),  "tsc");
-            flag(f1d & (1u << 5),  "msr");
-            flag(f1d & (1u << 6),  "pae");
-            flag(f1d & (1u << 7),  "mce");
-            flag(f1d & (1u << 8),  "cx8");
-            flag(f1d & (1u << 9),  "apic");
-            flag(f1d & (1u << 11), "sep");
-            flag(f1d & (1u << 12), "mtrr");
-            flag(f1d & (1u << 13), "pge");
-            flag(f1d & (1u << 14), "mca");
-            flag(f1d & (1u << 15), "cmov");
-            flag(f1d & (1u << 16), "pat");
-            flag(f1d & (1u << 17), "pse36");
-            flag(f1d & (1u << 19), "clflush");
-            flag(f1d & (1u << 22), "acpi");
-            flag(f1d & (1u << 23), "mmx");
-            flag(f1d & (1u << 24), "fxsr");
-            flag(f1d & (1u << 25), "sse");
-            flag(f1d & (1u << 26), "sse2");
-            flag(f1d & (1u << 28), "htt");
-            flag(f1c & (1u << 0),  "sse3");
-            flag(f1c & (1u << 1),  "pclmulqdq");
-            flag(f1c & (1u << 9),  "ssse3");
-            flag(f1c & (1u << 12), "fma");
-            flag(f1c & (1u << 13), "cx16");
-            flag(f1c & (1u << 19), "sse4_1");
-            flag(f1c & (1u << 20), "sse4_2");
-            flag(f1c & (1u << 21), "x2apic");
-            flag(f1c & (1u << 22), "movbe");
-            flag(f1c & (1u << 23), "popcnt");
-            flag(f1c & (1u << 25), "aes");
-            flag(f1c & (1u << 26), "xsave");
-            flag(f1c & (1u << 28), "avx");
-            flag(f1c & (1u << 29), "f16c");
-            flag(f1c & (1u << 30), "rdrand");
-            flag(f1c & (1u << 31), "hypervisor");
-            flag(e1d & (1u << 11), "syscall");
-            flag(e1d & (1u << 20), "nx");
-            flag(e1d & (1u << 22), "mmxext");
-            flag(e1d & (1u << 26), "pdpe1gb");
-            flag(e1d & (1u << 27), "rdtscp");
-            flag(e1d & (1u << 29), "lm");
-            flag(e1d & (1u << 30), "3dnowext");
-            flag(e1d & (1u << 31), "3dnow");
-            flag(e1c & (1u << 0),  "lahf_lm");
-            flag(e1c & (1u << 2),  "svm");
-            flag(e1c & (1u << 5),  "lzcnt");
-            flag(e1c & (1u << 6),  "sse4a");
-            out += '\n';
-        }
-#endif
-        if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ioapic_base != 0 ||
-            g_boot->acpi_ecam_base != 0 || g_boot->acpi_hpet_hz != 0) {
-            out += "hardware        :";
-            if (g_boot->acpi_lapic_base != 0)  out.fmt(" lapic=0x%llx", static_cast<unsigned long long>(g_boot->acpi_lapic_base));
-            if (g_boot->acpi_ioapic_base != 0) out.fmt(" ioapic=0x%llx", static_cast<unsigned long long>(g_boot->acpi_ioapic_base));
-            if (g_boot->acpi_ecam_base != 0)   out.fmt(" ecam=0x%llx", static_cast<unsigned long long>(g_boot->acpi_ecam_base));
-            if (g_boot->acpi_hpet_hz != 0)     out.fmt(" hpet_hz=%llu", static_cast<unsigned long long>(g_boot->acpi_hpet_hz));
-            out += '\n';
-        }
-        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
-            out.fmt("cpu%u: ticks=%u switches=%u syscalls=%u ipi=%u tlb=%u\n",
-                    c, g_per_cpu[c].ticks, g_per_cpu[c].switches, g_per_cpu[c].syscalls,
-                    g_per_cpu[c].ipi_count, g_per_cpu[c].tlb_flushes);
-        }
-        return emit_read_result(sqe, out.c_str(), out.size());
-    }
-    if (fd.kind == FdKind::kDevCpuTopo) {
-        kern::String out;
-        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
-            const hal::CpuTopology& tp = g_per_cpu[c].topo;
-            if (tp.valid) {
-                out.fmt("cpu=%u hwid=0x%x package=%u die=%u core=%u thread=%u node=%u\n",
-                        c, tp.hw_id, tp.package, tp.die, tp.core, tp.thread, tp.node);
-            } else {
-                out.fmt("cpu=%u hwid=0x%x package=0 die=0 core=%u thread=0 node=0\n", c, c, c);
-            }
-        }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcVersion) {

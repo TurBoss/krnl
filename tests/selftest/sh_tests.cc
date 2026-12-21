@@ -1758,7 +1758,7 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                         const int32_t nfd = usr::p9_open(ring, "/dev/null", abi::kOpenRead | abi::kOpenWrite);
                         const int32_t zfd = usr::p9_open(ring, "/dev/zero", abi::kOpenRead);
                         const int32_t ufd = usr::p9_open(ring, "/proc/uptime", abi::kOpenRead);
-                        const int32_t cfd2 = usr::p9_open(ring, "/proc/cpuinfo", abi::kOpenRead);
+                        const int32_t cfd2 = usr::p9_open(ring, "/dev/cpu/cpu0/info", abi::kOpenRead);
                         bool n_ok = false, z_ok = false, u_ok = false, c_ok = false;
                         if (nfd >= 0) {
                             static constexpr char kD[] = "discard";

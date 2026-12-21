@@ -69,7 +69,17 @@ bool Processors::load(abi::IoRing& ring, acpi::Client& acpi) {
     usr::Vec<char> devices, madt, topo;
     if (!acpi.list(devices)) return false;
     (void)usr::read_all(ring, "/dev/acpi/tables/APIC", madt);
-    (void)usr::read_all(ring, "/proc/cputopo", topo);
+    for (uint32_t idx = 0;; ++idx) {
+        char path[48];
+        size_t pos = usr::append_str(path, 0, "/dev/cpu/cpu");
+        pos = usr::append_uint(path, pos, idx);
+        pos = usr::append_str(path, pos, "/topology");
+        path[pos] = '\0';
+        usr::Vec<char> one;
+        if (!usr::read_all(ring, path, one) || one.empty()) break;
+        if (!topo.append(one.data(), one.size())) break;
+    }
+    if (!topo.empty()) (void)topo.push('\0');
     const auto each_line = [](const usr::Vec<char>& text, const auto& fn) {
         for (const char* line = text.data(); line && *line;) {
             const char* end = line;
