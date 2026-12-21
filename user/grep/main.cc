@@ -43,10 +43,10 @@ extern "C" int main(int argc, char** argv) {
     for (; argi < argc; ++argi) {
         const char* a = argv[argi];
         if (strcmp(a, "--") == 0) { ++argi; break; }
-        if (strcmp(a, "--color") == 0 || strcmp(a, "--colour") == 0) {
+        if (strcmp(a, "--color") == 0) {
             use_color = true;
-        } else if (strncmp(a, "--color=", 8) == 0 || strncmp(a, "--colour=", 9) == 0) {
-            const char* v = (a[5] == 'r') ? (a + 8) : (a + 9);
+        } else if (strncmp(a, "--color=", 8) == 0) {
+            const char* v = a + 8;
             if (strcmp(v, "always") == 0 || strcmp(v, "yes") == 0 || strcmp(v, "force") == 0) use_color = true;
             else if (strcmp(v, "never") == 0 || strcmp(v, "no") == 0 || strcmp(v, "none") == 0) use_color = false;
             else if (strcmp(v, "auto") == 0 || strcmp(v, "tty") == 0 || strcmp(v, "if-tty") == 0) use_color = isatty(1) != 0;
