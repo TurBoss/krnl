@@ -11,11 +11,13 @@
 namespace gpu::shader::interp {
 namespace {
 
+constexpr uint32_t kNone = 0xffffffffu;
+
+#if !defined(GPU_HAVE_RIVR_JIT) || !GPU_HAVE_RIVR_JIT
 // kSPatch, kDPatch: outputs of a control shader, idx = output; hi = vertices, 1 for outputs of the patch
 enum : uint8_t { kSNone, kSReg, kSUni, kSRegRel, kSUniRel, kSPatch };
 enum : uint8_t { kDNone, kDReg, kDRegRel, kDPatch };
 constexpr uint8_t kModAbs = 1, kModNeg = 2, kDSat = 4;
-constexpr uint32_t kNone = 0xffffffffu;
 
 struct DSrc {
     uint8_t kind = kSNone, mod = 0, rel_comp = 0;
@@ -59,12 +61,15 @@ struct Opd {
     const VU* p[4];
     uint32_t step;
 };
+#endif
 
 } // namespace
 
 struct Program {
     Info info{};
+#if !defined(GPU_HAVE_RIVR_JIT) || !GPU_HAVE_RIVR_JIT
     Vec<DInst> code;
+#endif
     Vec<Io> ins, outs;
     Vec<uint32_t> imm;
     struct Cb {
@@ -73,12 +78,19 @@ struct Program {
     };
     Vec<Cb> cbs;
     Vec<uint32_t> pass; // Info::pass: input of each output
-    uint32_t uni_vec4s = 0, depth = 0;
+    uint32_t uni_vec4s = 0, depth = 0, code_len = 0;
     jit::Compiled* jit = nullptr;
 };
 
 namespace {
 
+const Program::Cb* find_cb(const Program& p, uint16_t binding) {
+    for (const Program::Cb& c : p.cbs)
+        if (c.binding == binding) return &c;
+    return nullptr;
+}
+
+#if !defined(GPU_HAVE_RIVR_JIT) || !GPU_HAVE_RIVR_JIT
 bool float_mods(Op op) {
     const OpClass c = op_info(op).cls;
     if (c == OpClass::kMem) return false;
@@ -100,12 +112,6 @@ bool array_of(const Module& m, uint32_t idx, uint32_t& lo, uint32_t& hi) {
             return true;
         }
     return false;
-}
-
-const Program::Cb* find_cb(const Program& p, uint16_t binding) {
-    for (const Program::Cb& c : p.cbs)
-        if (c.binding == binding) return &c;
-    return nullptr;
 }
 
 bool decode_src(const Module& m, const Program& p, const Src& s, bool mods, DSrc& d) {
@@ -426,6 +432,7 @@ uint32_t f2u(float f) {
     if (f >= 4294967296.0f) return 0xffffffffu;
     return static_cast<uint32_t>(f);
 }
+#endif
 
 } // namespace
 
@@ -450,8 +457,63 @@ Program* create(const Module& m) {
         base += c.vec4s;
     }
     p->uni_vec4s = base;
+    p->code_len = static_cast<uint32_t>(m.code.size());
     for (const Io& o : m.outputs) inf.writes_depth |= o.sem == Sem::kDepth;
     inf.straight = true;
+#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
+    bool ok = true;
+    for (const Inst& in : m.code) {
+        if (in.op >= Op::kCount) {
+            ok = false;
+            break;
+        }
+        const OpInfo& oi = op_info(in.op);
+        const bool st_op = in.op == Op::kStG || in.op == Op::kStS || in.op == Op::kStImg;
+        inf.straight &= oi.cls != OpClass::kCtl && !st_op && in.op != Op::kAtomG && in.op != Op::kAtomS && in.op != Op::kAtomImg;
+        inf.barrier |= in.op == Op::kBarrier;
+        inf.stores |= in.op == Op::kStG || in.op == Op::kStImg || in.op == Op::kAtomG || in.op == Op::kAtomImg;
+        inf.kills |= in.op == Op::kKill;
+        inf.derivs |= in.op == Op::kDdx || in.op == Op::kDdy || in.op == Op::kTex || in.op == Op::kTxb || in.op == Op::kTxp ||
+                     in.op == Op::kLodq;
+    }
+    if (m.stage != Stage::kFragment) inf.derivs = false;
+    if (m.stage == Stage::kTessCtrl) inf.straight = false;
+    ok = ok && p->pass.resize(inf.outputs);
+    for (uint32_t& i : p->pass) i = kNone;
+    inf.pass = ok;
+    for (const Inst& in : m.code) {
+        const Src& s = in.src[0];
+        inf.pass = inf.pass && in.op == Op::kMov && s.file == File::kInput && s.rel == kNoRel && !s.abs && !s.neg &&
+                   s.swizzle == kSwzId && in.dst.file == File::kOutput && in.dst.rel == kNoRel && !in.dst.sat &&
+                   in.dst.mask == kMaskAll && s.index < inf.inputs && in.dst.index < inf.outputs;
+        if (inf.pass) p->pass[in.dst.index] = s.index;
+    }
+    for (uint32_t i : p->pass) inf.pass = inf.pass && i != kNone;
+    if (!ok || p->ins.failed() || p->outs.failed() || p->imm.failed() || p->cbs.failed()) {
+        gpu::destroy(p);
+        return nullptr;
+    }
+    if (!m.code.empty()) {
+        Vec<uint32_t> cb_bases, cb_vec4s;
+        Vec<uint16_t> cb_bindings;
+        if (!cb_bases.resize(p->cbs.size()) || !cb_vec4s.resize(p->cbs.size()) || !cb_bindings.resize(p->cbs.size())) {
+            gpu::destroy(p);
+            return nullptr;
+        }
+        for (size_t i = 0; i < p->cbs.size(); ++i) {
+            cb_bases[i] = p->cbs[i].base;
+            cb_bindings[i] = p->cbs[i].binding;
+            cb_vec4s[i] = p->cbs[i].vec4s;
+        }
+        p->jit = jit::compile(m, cb_bases.data(), cb_bindings.data(), cb_vec4s.data(),
+                              static_cast<uint32_t>(p->cbs.size()), p->info.vertices);
+        if (!p->jit) {
+            gpu::destroy(p);
+            return nullptr;
+        }
+    }
+    return p;
+#else
     bool ok = p->code.resize(m.code.size());
     for (size_t pc = 0; ok && pc < m.code.size(); ++pc) {
         const Inst& in = m.code[pc];
@@ -522,19 +584,8 @@ Program* create(const Module& m) {
         gpu::destroy(p);
         return nullptr;
     }
-    if (!p->info.pass) {
-        Vec<uint32_t> cb_bases;
-        Vec<uint16_t> cb_bindings;
-        if (cb_bases.resize(p->cbs.size()) && cb_bindings.resize(p->cbs.size())) {
-            for (size_t i = 0; i < p->cbs.size(); ++i) {
-                cb_bases[i] = p->cbs[i].base;
-                cb_bindings[i] = p->cbs[i].binding;
-            }
-            p->jit = jit::compile(m, cb_bases.data(), cb_bindings.data(), static_cast<uint32_t>(p->cbs.size()),
-                                  p->info.vertices);
-        }
-    }
     return p;
+#endif
 }
 
 void destroy(Program* p) {
@@ -579,22 +630,6 @@ void Machine::set_cbuf(uint16_t binding, const uint8_t* bytes, uint64_t n) {
 }
 
 uint32_t Machine::run(uint32_t lanes, bool quad) {
-    if (p_->jit && !patch_) {
-        const uint32_t active = lanes & ((1u << kRunLanes) - 1);
-        if (!active) {
-            executed_ = 0;
-            return 0;
-        }
-        uint32_t ng = 1;
-        while (ng < kGroups && active >> (kLanes * ng)) ++ng;
-        for (uint32_t o = 0; o < p_->info.outputs; ++o)
-            for (uint32_t g = 0; g < ng; ++g) *out(o, g) = Reg{};
-        jit::RunCtx ctx{file_.data(), uni_.data(), active,    0,           ng,          quad ? 1u : 0u,
-                        in_base_,     tex_user_,   tex_,      interp_user_, interp_,     &group_};
-        jit::run(p_->jit, &ctx);
-        executed_ = static_cast<uint32_t>(p_->code.size());
-        return active & ~ctx.killed;
-    }
     start(lanes, quad, false);
     resume();
     return s_.lanes & ~s_.killed;
@@ -608,7 +643,7 @@ void Machine::start(uint32_t lanes, bool quad, bool barriers) {
     s_.done = ~s_.exec;
     for (uint32_t o = 0; o < p_->info.outputs; ++o)
         for (uint32_t g = 0; g < s_.ng; ++g) *out(o, g) = Reg{};
-    if (!s_.exec) s_.pc = static_cast<uint32_t>(p_->code.size());
+    if (!s_.exec) s_.pc = p_->code_len;
     executed_ = 0;
 }
 
@@ -629,6 +664,39 @@ void Machine::swap(Context& c) {
 }
 
 bool Machine::resume() {
+#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
+    if (!s_.exec || !p_->jit) {
+        executed_ = 0;
+        return true;
+    }
+    jit::RunCtx ctx{file_.data(),
+                    uni_.data(),
+                    s_.lanes,
+                    s_.killed,
+                    s_.ng,
+                    s_.quad ? 1u : 0u,
+                    in_base_,
+                    s_.barriers ? 1u : 0u,
+                    s_.pc,
+                    0u,
+                    tex_user_,
+                    tex_,
+                    mem_user_,
+                    mem_,
+                    emit_user_,
+                    emit_,
+                    interp_user_,
+                    interp_,
+                    &group_,
+                    patch_,
+                    patch_vtx_,
+                    p_->info.outputs};
+    jit::run(p_->jit, &ctx);
+    s_.killed = ctx.killed;
+    s_.pc = ctx.barrier_id;
+    executed_ = p_->code_len;
+    return ctx.waiting == 0;
+#else
     const Program& P = *p_;
     Reg* const R = file_.data();
     const uint32_t* const U = uni_.data();
@@ -962,6 +1030,7 @@ out:
     s_.exec = exec, s_.done = done, s_.killed = killed, s_.sp = sp, s_.loop = loop, s_.n = n, s_.pc = pc;
     executed_ = n;
     return !waiting;
+#endif
 }
 
 } // namespace gpu::shader::interp

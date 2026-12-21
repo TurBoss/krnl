@@ -1,4 +1,4 @@
-// Software 2D fills, copies, composition and text for devices without a programmable pipe
+// Software 2D fills, copies, composition and text (rivr JIT on JIT-enabled targets, C++ fallback otherwise)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -13,8 +13,6 @@ namespace {
 
 using abi::CompOp;
 using abi::Fmt2d;
-
-constexpr uint32_t kSpan = 64; // pixels converted at a time
 
 // Premultiplied or straight components, 65535 = 1.0
 struct Px {
@@ -64,7 +62,10 @@ void store(volatile uint8_t* p, uint32_t bytes, uint32_t v) {
     switch (bytes) {
     case 4: *reinterpret_cast<volatile uint32_t*>(p) = abi::cpu_to_le32(v); break;
     case 2: *reinterpret_cast<volatile uint16_t*>(p) = abi::cpu_to_le16(static_cast<uint16_t>(v)); break;
-    case 3: p[2] = static_cast<uint8_t>(v >> 16); p[1] = static_cast<uint8_t>(v >> 8); [[fallthrough]];
+    case 3:
+        p[2] = static_cast<uint8_t>(v >> 16);
+        p[1] = static_cast<uint8_t>(v >> 8);
+        [[fallthrough]];
     default: p[0] = static_cast<uint8_t>(v);
     }
 }
@@ -93,10 +94,7 @@ Px premultiply(uint32_t argb) {
             static_cast<uint16_t>(a)};
 }
 
-// Source pixels a destination column or row reads: i0 and i1 weighted by 256 - f and f.
-struct Tap {
-    uint32_t i0, i1, f;
-};
+using Tap = jit::Tap;
 
 int64_t ifloor(double v) {
     const auto i = static_cast<int64_t>(v);
@@ -117,6 +115,21 @@ Tap tap(const Axis& a, uint32_t i, bool linear) {
     const uint32_t k = u < a.lo ? a.lo : u >= a.hi ? a.hi - 1 : static_cast<uint32_t>(ifloor(u));
     return {k, k, 0};
 }
+
+bool inside_axis(const Axis a[2], uint32_t w, uint32_t h, uint32_t& sx, uint32_t& sy) {
+    if (a[0].du != 1.0 || a[1].du != 1.0) return false;
+    const int64_t x = ifloor(a[0].u0), y = ifloor(a[1].u0);
+    if (x < a[0].lo || y < a[1].lo || x + w > a[0].hi || y + h > a[1].hi) return false;
+    sx = static_cast<uint32_t>(x), sy = static_cast<uint32_t>(y);
+    return true;
+}
+
+#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
+uint32_t px_to_argb8888(const Px& c) {
+    return narrow(c.a, {24, 8}) | narrow(c.r, {16, 8}) | narrow(c.g, {8, 8}) | narrow(c.b, {0, 8});
+}
+#else
+constexpr uint32_t kSpan = 64;
 
 void read_span(const Surf& s, const Tap* x, Tap y, uint32_t n, Px* out) {
     const Fmt2dInfo& f = fmt2d(s.fmt);
@@ -143,7 +156,7 @@ void read_linear(const Surf& s, const Tap* x, Tap y, uint32_t n, Px* out) {
 
 enum class Factor : uint8_t { kZero, kOne, kAlpha, kInvAlpha };
 struct OpFactors {
-    Factor s, d; // of the destination and of the source alpha
+    Factor s, d;
 };
 constexpr OpFactors kOps[] = {
     {Factor::kZero, Factor::kZero},     {Factor::kOne, Factor::kZero},      {Factor::kZero, Factor::kOne},
@@ -163,7 +176,6 @@ uint16_t blend_ch(uint32_t s, uint32_t fs, uint32_t d, uint32_t fd) {
     return t >= 65535ull * 65535ull ? 65535 : static_cast<uint16_t>(div65535(static_cast<uint32_t>(t)));
 }
 
-// Blends n premultiplied pixels into a destination row.
 void blend_span(volatile uint8_t* p, const Fmt2dInfo& f, CompOp op, const Px* s, uint32_t n) {
     const uint32_t bytes = f.bytes();
     const OpFactors o = kOps[static_cast<uint32_t>(op)];
@@ -183,45 +195,7 @@ void blend_span(volatile uint8_t* p, const Fmt2dInfo& f, CompOp op, const Px* s,
 void scale_span(Px* s, uint32_t n, const Px& c) {
     for (uint32_t i = 0; i < n; ++i) s[i] = {mul(s[i].r, c.r), mul(s[i].g, c.g), mul(s[i].b, c.b), mul(s[i].a, c.a)};
 }
-
-// Premultiplied 8888 Over with equal channel order, two channels at a time.
-void over_8888(const Surf& d, const Surf& s, const Quad& q, uint32_t sx, uint32_t sy) {
-    const uint32_t dx = fmt2d(d.fmt).a.bits ? 0 : 0xff000000u;
-    auto sat_add = [](uint32_t a, uint32_t b) { // 0x00ff00ff lanes
-        const uint32_t t = a + b, o = t >> 8 & 0x00010001u;
-        return (t | ((o << 8) - o)) & 0x00ff00ffu;
-    };
-    for (uint32_t y = 0; y < q.h; ++y) {
-        auto* dp = reinterpret_cast<volatile uint32_t*>(at(d, q.x, q.y + y));
-        const auto* sp = reinterpret_cast<const volatile uint32_t*>(at(s, sx, sy + y));
-        for (uint32_t x = 0; x < q.w; ++x) {
-            const uint32_t v = abi::le32_to_cpu(sp[x]), ia = 255 - (v >> 24);
-            if (ia == 255 && !v) continue;
-            uint32_t r = v;
-            if (ia) {
-                const uint32_t t = abi::le32_to_cpu(dp[x]) | dx;
-                uint32_t lo = (t & 0x00ff00ffu) * ia + 0x00800080u, hi = (t >> 8 & 0x00ff00ffu) * ia + 0x00800080u;
-                lo = (lo + (lo >> 8 & 0x00ff00ffu)) >> 8 & 0x00ff00ffu, hi = (hi + (hi >> 8 & 0x00ff00ffu)) >> 8 & 0x00ff00ffu;
-                r = sat_add(lo, v & 0x00ff00ffu) | sat_add(hi, v >> 8 & 0x00ff00ffu) << 8;
-            }
-            dp[x] = abi::cpu_to_le32(r);
-        }
-    }
-}
-
-bool is_8888(const Fmt2dInfo& f) { return f.bpp == 32 && f.r.bits == 8; }
-
-bool inside_axis(const Axis a[2], uint32_t w, uint32_t h, uint32_t& sx, uint32_t& sy) {
-    if (a[0].du != 1.0 || a[1].du != 1.0) return false;
-    const int64_t x = ifloor(a[0].u0), y = ifloor(a[1].u0);
-    if (x < a[0].lo || y < a[1].lo || x + w > a[0].hi || y + h > a[1].hi) return false;
-    sx = static_cast<uint32_t>(x), sy = static_cast<uint32_t>(y);
-    return true;
-}
-
-uint32_t px_to_argb8888(const Px& c) {
-    return narrow(c.a, {24, 8}) | narrow(c.r, {16, 8}) | narrow(c.g, {8, 8}) | narrow(c.b, {0, 8});
-}
+#endif
 
 } // namespace
 
@@ -255,7 +229,6 @@ void copy(const Surf& d, uint32_t dx, uint32_t dy, const Surf& s, uint32_t sx, u
         volatile uint8_t* dp = at(d, dx, dy + r);
         const volatile uint8_t* sp = at(s, sx, sy + r);
         const uintptr_t both = reinterpret_cast<uintptr_t>(dp) | reinterpret_cast<uintptr_t>(sp);
-        // widest aligned unit; rows overlapping by less than a unit fall back to pixels
         const uintptr_t dist = back ? reinterpret_cast<uintptr_t>(dp) - reinterpret_cast<uintptr_t>(sp)
                                     : reinterpret_cast<uintptr_t>(sp) - reinterpret_cast<uintptr_t>(dp);
         const size_t unit = !(both & 7) && dist >= 8 ? 8 : !(both & 3) && dist >= 4 ? 4 : !(both & 1) && bytes == 2 ? 2 : 1;
@@ -267,7 +240,7 @@ void copy(const Surf& d, uint32_t dx, uint32_t dy, const Surf& s, uint32_t sx, u
             else dp[i0] = sp[i0];
         };
         auto tail = [&] {
-            if (bytes == 4 && n % unit) // keep pixel writes whole on mapped VRAM
+            if (bytes == 4 && n % unit)
                 reinterpret_cast<volatile uint32_t*>(dp)[n / 4 - 1] = reinterpret_cast<const volatile uint32_t*>(sp)[n / 4 - 1];
             else if (back)
                 for (size_t k = n; k-- > whole * unit;) dp[k] = sp[k];
@@ -305,32 +278,68 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
                 continue;
             }
         }
-        // Native JIT-compiled span fast path for unscaled 2D compositing (solid, 1:1 src, A8 mask).
-        const bool src_ok = !p.has_src || (!linear && inside_axis(q->s, q->w, q->h, ux, uy));
-        const bool msk_ok = !p.has_mask || (!linear && inside_axis(q->m, q->w, q->h, mx0, my0));
-        if (src_ok && msk_ok) {
-            uint8_t jflags = 0;
-            if (p.has_src) jflags |= jit::kFlagHasSrc;
-            if (p.has_mask) jflags |= jit::kFlagHasMask;
-            if (p.has_src && p.color != 0xffffffffu) jflags |= jit::kFlagModColor;
-            if (p.has_src && straight) jflags |= jit::kFlagStraightSrc;
-            if (const jit::SpanFn span = jit::lookup_or_compile(p.op, d.fmt, src.fmt, mask.fmt, jflags)) {
-                const uint32_t col8 = px_to_argb8888(c);
-                for (uint32_t y = 0; y < q->h; ++y) {
-                    volatile uint8_t* dp = at(d, q->x, q->y + y);
-                    const volatile uint8_t* sp = p.has_src ? at(src, ux, uy + y) : nullptr;
-                    const volatile uint8_t* mp = p.has_mask ? at(mask, mx0, my0 + y) : nullptr;
-                    span(dp, sp, mp, col8, q->w);
+#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
+        const bool mlin = linear && fmt2d(mask.fmt).bpp != 1;
+        const bool src1to1 = p.has_src && !linear && inside_axis(q->s, q->w, q->h, ux, uy);
+        const bool msk1to1 = p.has_mask && !mlin && inside_axis(q->m, q->w, q->h, mx0, my0);
+        uint16_t jflags = 0;
+        if (p.has_src) {
+            jflags |= jit::kFlagHasSrc;
+            if (linear) jflags |= jit::kFlagSrcLinear;
+            else if (!src1to1) jflags |= jit::kFlagSrcSampled;
+            if (p.color != 0xffffffffu) jflags |= jit::kFlagModColor;
+            if (straight) jflags |= jit::kFlagStraightSrc;
+        }
+        if (p.has_mask) {
+            jflags |= jit::kFlagHasMask;
+            if (mlin) jflags |= jit::kFlagMskLinear;
+            else if (!msk1to1) jflags |= jit::kFlagMskSampled;
+        }
+        const jit::SpanFn span = jit::lookup_or_compile(p.op, d.fmt, src.fmt, mask.fmt, jflags);
+        if (!span) return false;
+
+        const bool needSx = p.has_src && !src1to1;
+        const bool needMx = p.has_mask && !msk1to1;
+        if ((needSx && !sx.resize(q->w)) || (needMx && !mx.resize(q->w))) return false;
+        for (uint32_t i = 0; i < q->w; ++i) {
+            if (needSx) sx[i] = tap(q->s[0], i, linear);
+            if (needMx) mx[i] = tap(q->m[0], i, mlin);
+        }
+
+        const uint32_t col8 = px_to_argb8888(c);
+        const Fmt2dInfo& mf = fmt2d(mask.fmt);
+        for (uint32_t y = 0; y < q->h; ++y) {
+            jit::SpanArgs args{};
+            args.dst = at(d, q->x, q->y + y);
+            args.color = col8;
+            args.n = q->w;
+            if (p.has_src) {
+                if (src1to1) {
+                    args.src0 = sf.bpp == 1 ? src.p + size_t{uy + y} * src.pitch : at(src, ux, uy + y);
+                    args.src_x0 = ux;
+                } else {
+                    const Tap sy = tap(q->s[1], y, linear);
+                    args.src0 = src.p + size_t{sy.i0} * src.pitch;
+                    args.src1 = src.p + size_t{sy.i1} * src.pitch;
+                    args.sx = sx.data();
+                    args.sy_f = sy.f;
                 }
-                continue;
             }
-        }
-        if (plain && inside(*q, ux, uy)) {
-            if (p.op == CompOp::kOver && is_8888(df) && is_8888(sf) && sf.a.bits && df.r.shift == sf.r.shift) {
-                over_8888(d, src, *q, ux, uy);
-                continue;
+            if (p.has_mask) {
+                if (msk1to1) {
+                    args.msk0 = mf.bpp == 1 ? mask.p + size_t{my0 + y} * mask.pitch : at(mask, mx0, my0 + y);
+                    args.msk_x0 = mx0;
+                } else {
+                    const Tap my = tap(q->m[1], y, mlin);
+                    args.msk0 = mask.p + size_t{my.i0} * mask.pitch;
+                    args.msk1 = mask.p + size_t{my.i1} * mask.pitch;
+                    args.mx = mx.data();
+                    args.my_f = my.f;
+                }
             }
+            span(&args);
         }
+#else
         if ((p.has_src && !sx.resize(q->w)) || (p.has_mask && !mx.resize(q->w))) return false;
         const bool mlin = linear && fmt2d(mask.fmt).bpp != 1;
         for (uint32_t i = 0; i < q->w; ++i) {
@@ -360,34 +369,43 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
                 blend_span(row + size_t{x} * df.bytes(), df, p.op, s, k);
             }
         }
+#endif
     }
     return true;
 }
 
 void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, size_t n) {
     const Fmt2dInfo &df = fmt2d(d.fmt), &af = fmt2d(atlas.fmt);
-    const uint32_t bytes = df.bytes();
     for (; n; --n, ++g) {
         const Px fg = premultiply(g->fg), bg = background ? premultiply(g->bg) : Px{0, 0, 0, 0};
-        const uint32_t fpx = pack(fg, df), bpx = pack(bg, df);
+        const uint32_t bpx = pack(bg, df);
         const bool solid = background && bg.a == 65535;
         if (g->blank) {
             if (solid) fill(d, g->x, g->y, g->w, g->h, bpx);
             if (!background || solid) continue;
         }
-        const bool mono = af.bpp == 1 && fg.a == 65535 && (solid || !background) && !g->blank;
-        if (!background && !g->blank && af.bpp == 8 && af.a.bits == 8 && af.a.shift == 0) {
-            if (const jit::SpanFn span =
-                    jit::lookup_or_compile(CompOp::kOver, d.fmt, Fmt2d::kNative, atlas.fmt, jit::kFlagHasMask)) {
-                const uint32_t col8 = px_to_argb8888(fg);
-                for (uint32_t y = 0; y < g->h; ++y) {
-                    volatile uint8_t* dp = at(d, g->x, g->y + y);
-                    const volatile uint8_t* mp = at(atlas, g->ax, g->ay + y);
-                    span(dp, nullptr, mp, col8, g->w);
-                }
-                continue;
+#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
+        const uint16_t jflags = static_cast<uint16_t>((g->blank ? 0u : jit::kFlagHasMask) | (background ? jit::kFlagTextBg : 0u));
+        const jit::SpanFn span = jit::lookup_or_compile(CompOp::kOver, d.fmt, Fmt2d::kNative, atlas.fmt, jflags);
+        if (!span) continue;
+        const uint32_t fg8 = g->blank ? 0u : px_to_argb8888(fg);
+        const uint32_t bg8 = background ? px_to_argb8888(bg) : 0u;
+        for (uint32_t y = 0; y < g->h; ++y) {
+            jit::SpanArgs args{};
+            args.dst = at(d, g->x, g->y + y);
+            args.color = fg8;
+            args.bg_color = bg8;
+            args.n = g->w;
+            if (!g->blank) {
+                args.msk0 = af.bpp == 1 ? atlas.p + size_t{g->ay + y} * atlas.pitch : at(atlas, g->ax, g->ay + y);
+                args.msk_x0 = g->ax;
             }
+            span(&args);
         }
+#else
+        const uint32_t bytes = df.bytes();
+        const uint32_t fpx = pack(fg, df);
+        const bool mono = af.bpp == 1 && fg.a == 65535 && (solid || !background) && !g->blank;
         for (uint32_t y = 0; y < g->h; ++y) {
             volatile uint8_t* row = at(d, g->x, g->y + y);
             if (mono) {
@@ -412,6 +430,7 @@ void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, siz
                 blend_span(row + size_t{x} * bytes, df, CompOp::kOver, s, k);
             }
         }
+#endif
     }
 }
 

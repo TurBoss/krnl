@@ -2,9 +2,10 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Specializes (CompOp, dst_fmt, src_fmt, mask_fmt, flags) into tight native
-// scanline loops via rivr SSA IR, letting rivr's backend handle instruction
-// selection, register allocation, loop optimization, and vectorization per ISA.
+// Specializes every (CompOp, dst_fmt, src_fmt, mask_fmt, flags) combination —
+// including all 15 Fmt2d formats (1bpp..32bpp, 10-bit), 1:1 blits, nearest and
+// bilinear scaling, A1/A8/RGBA masks, and text with optional background — into
+// native scanline loops via rivr SSA IR.
 
 #include "core/util/sw_2d_jit.h"
 
@@ -38,21 +39,6 @@ constexpr OpFactors kOps[] = {
 };
 static_assert(sizeof(kOps) / sizeof(kOps[0]) == static_cast<uint32_t>(CompOp::kCount));
 
-static bool supported_pixel_fmt(Fmt2d f) {
-    const Fmt2dInfo& info = fmt2d(f);
-    if (info.bpp == 32 && info.r.bits == 8 && info.g.bits == 8 && info.b.bits == 8 &&
-        (info.a.bits == 0 || info.a.bits == 8))
-        return true;
-    if (info.bpp == 16 && info.r.bits == 5 && info.g.bits == 6 && info.b.bits == 5 && info.a.bits == 0)
-        return true;
-    return false;
-}
-
-static bool supported_mask_fmt(Fmt2d f) {
-    const Fmt2dInfo& info = fmt2d(f);
-    return info.bpp == 8 && info.a.bits == 8 && info.a.shift == 0;
-}
-
 struct Builder {
     IRFunc* f;
     Block* bb;
@@ -65,11 +51,15 @@ struct Builder {
     ::Inst* c(i64 v) { return add(f->newConst(v, IT_W, bb)); }
     ::Inst* op1(::Op op, ::Inst* a) { return add(f->newInst(op, IT_W, bb, IRFunc::zeroLoc, a)); }
     ::Inst* op2(::Op op, ::Inst* a, ::Inst* b) { return add(f->newInst(op, IT_W, bb, IRFunc::zeroLoc, a, b)); }
-    ::Inst* load(u8 size, ::Inst* addr) {
+    ::Inst* ptrAdd(::Inst* base, i64 off) { return off == 0 ? base : op2(::Op::Add, base, c(off)); }
+    ::Inst* loadRaw(u8 size, ::Inst* addr) {
         ::Inst* i = f->newInst(::Op::Load, IT_W, bb, IRFunc::zeroLoc, addr);
         i->size = size;
         i->sign = false;
-        ::Inst* v = add(i);
+        return add(i);
+    }
+    ::Inst* loadLE(u8 size, ::Inst* addr) {
+        ::Inst* v = loadRaw(size, addr);
         if (big_endian && size > 1) {
             ::Inst* bs = f->newInst(::Op::Bswap, IT_W, bb, IRFunc::zeroLoc, v);
             bs->imm = static_cast<i64>(size) * 8;
@@ -77,15 +67,18 @@ struct Builder {
         }
         return v;
     }
-    void store(u8 size, ::Inst* addr, ::Inst* val) {
+    void storeRaw(u8 size, ::Inst* addr, ::Inst* val) {
+        ::Inst* i = f->newInst(::Op::Store, IT_VOID, bb, IRFunc::zeroLoc, addr, val);
+        i->size = size;
+        add(i);
+    }
+    void storeLE(u8 size, ::Inst* addr, ::Inst* val) {
         if (big_endian && size > 1) {
             ::Inst* bs = f->newInst(::Op::Bswap, IT_W, bb, IRFunc::zeroLoc, val);
             bs->imm = static_cast<i64>(size) * 8;
             val = add(bs);
         }
-        ::Inst* i = f->newInst(::Op::Store, IT_VOID, bb, IRFunc::zeroLoc, addr, val);
-        i->size = size;
-        add(i);
+        storeRaw(size, addr, val);
     }
     ::Inst* slot(u32 size, u32 align) {
         u32 idx = f->slots.n;
@@ -95,8 +88,7 @@ struct Builder {
         return add(i);
     }
     ::Inst* select(::Inst* cond, ::Inst* tv, ::Inst* fv) {
-        ::Inst* i = f->newInst(::Op::Select, IT_W, bb, IRFunc::zeroLoc, cond, tv, fv);
-        return add(i);
+        return add(f->newInst(::Op::Select, IT_W, bb, IRFunc::zeroLoc, cond, tv, fv));
     }
     void br(Block* target) {
         ::Inst* i = f->newInst(::Op::Br, IT_VOID, bb);
@@ -124,21 +116,79 @@ struct Builder {
     }
     ::Inst* mul255(::Inst* a, ::Inst* b) { return div255(op2(::Op::Mul, a, b)); }
 
+    // Load a pixel word from `row` at pixel index `x` for any Fmt2dInfo (1/8/16/24/32 bpp).
+    ::Inst* loadPixel(::Inst* row, ::Inst* x, const Fmt2dInfo& f) {
+        if (f.bpp == 1) {
+            ::Inst* byteIdx = op2(::Op::ShrL, x, c(3));
+            ::Inst* bitIdx = op2(::Op::Sub, c(7), op2(::Op::And, x, c(7)));
+            ::Inst* b = loadRaw(1, op2(::Op::Add, row, byteIdx));
+            return op2(::Op::And, op2(::Op::ShrL, b, bitIdx), c(1));
+        }
+        const u8 bytes = static_cast<u8>(f.bytes());
+        ::Inst* off = bytes == 4 ? op2(::Op::Shl, x, c(2))
+                    : bytes == 2 ? op2(::Op::Shl, x, c(1))
+                    : bytes == 3 ? op2(::Op::Add, op2(::Op::Shl, x, c(1)), x)
+                                 : x;
+        ::Inst* addr = op2(::Op::Add, row, off);
+        if (bytes == 3) {
+            ::Inst* b0 = loadRaw(1, addr);
+            ::Inst* b1 = loadRaw(1, ptrAdd(addr, 1));
+            ::Inst* b2 = loadRaw(1, ptrAdd(addr, 2));
+            return op2(::Op::Or, b0, op2(::Op::Or, op2(::Op::Shl, b1, c(8)), op2(::Op::Shl, b2, c(16))));
+        }
+        return loadLE(bytes, addr);
+    }
+
+    // Store a pixel word to `row` at pixel index `x` for any byte-aligned Fmt2dInfo (8/16/24/32 bpp).
+    void storePixel(::Inst* row, ::Inst* x, ::Inst* val, const Fmt2dInfo& f) {
+        const u8 bytes = static_cast<u8>(f.bytes());
+        ::Inst* off = bytes == 4 ? op2(::Op::Shl, x, c(2))
+                    : bytes == 2 ? op2(::Op::Shl, x, c(1))
+                    : bytes == 3 ? op2(::Op::Add, op2(::Op::Shl, x, c(1)), x)
+                                 : x;
+        ::Inst* addr = op2(::Op::Add, row, off);
+        if (bytes == 3) {
+            storeRaw(1, addr, op2(::Op::And, val, c(0xff)));
+            storeRaw(1, ptrAdd(addr, 1), op2(::Op::And, op2(::Op::ShrL, val, c(8)), c(0xff)));
+            storeRaw(1, ptrAdd(addr, 2), op2(::Op::And, op2(::Op::ShrL, val, c(16)), c(0xff)));
+            return;
+        }
+        storeLE(bytes, addr, val);
+    }
+
     ::Inst* extractChan(::Inst* px, Chan2d ch, i64 absent) {
         if (ch.bits == 0) return c(absent);
         ::Inst* v = ch.shift ? op2(::Op::ShrL, px, c(ch.shift)) : px;
         v = op2(::Op::And, v, c((1ll << ch.bits) - 1));
-        if (ch.bits == 8) return v;
-        if (ch.bits == 5) return op2(::Op::Or, op2(::Op::Shl, v, c(3)), op2(::Op::ShrL, v, c(2)));
-        if (ch.bits == 6) return op2(::Op::Or, op2(::Op::Shl, v, c(2)), op2(::Op::ShrL, v, c(4)));
-        return v;
+        switch (ch.bits) {
+        case 8: return v;
+        case 5: return op2(::Op::Or, op2(::Op::Shl, v, c(3)), op2(::Op::ShrL, v, c(2)));
+        case 6: return op2(::Op::Or, op2(::Op::Shl, v, c(2)), op2(::Op::ShrL, v, c(4)));
+        case 4: return op2(::Op::Mul, v, c(17));
+        case 2: return op2(::Op::Mul, v, c(85));
+        case 1: return op2(::Op::Mul, v, c(255));
+        case 10: {
+            // Exact round(v * 255 / 1023)
+            ::Inst* t = op2(::Op::Add, op2(::Op::Mul, v, c(255)), c(512));
+            return op2(::Op::ShrL, op2(::Op::Add, t, op2(::Op::ShrL, t, c(10))), c(10));
+        }
+        default: return v;
+        }
     }
 
     ::Inst* packChan(::Inst* v, Chan2d ch) {
         if (ch.bits == 0) return c(0);
         ::Inst* out = v;
-        if (ch.bits == 5) out = div255(op2(::Op::Mul, v, c(31)));
-        else if (ch.bits == 6) out = div255(op2(::Op::Mul, v, c(63)));
+        switch (ch.bits) {
+        case 8: break;
+        case 5: out = div255(op2(::Op::Mul, v, c(31))); break;
+        case 6: out = div255(op2(::Op::Mul, v, c(63))); break;
+        case 4: out = div255(op2(::Op::Mul, v, c(15))); break;
+        case 2: out = div255(op2(::Op::Mul, v, c(3))); break;
+        case 1: out = op2(::Op::ShrL, op2(::Op::Add, v, c(128)), c(8)); break;
+        case 10: out = div255(op2(::Op::Mul, v, c(1023))); break;
+        default: break;
+        }
         return ch.shift ? op2(::Op::Shl, out, c(ch.shift)) : out;
     }
 };
@@ -161,6 +211,44 @@ static ::Inst* pack_px(Builder& B, const RGBA& p, const Fmt2dInfo& f) {
     v = B.op2(::Op::Or, v, B.packChan(p.b, f.b));
     if (f.a.bits) v = B.op2(::Op::Or, v, B.packChan(p.a, f.a));
     return v;
+}
+
+static RGBA unpack_argb8888(Builder& B, ::Inst* colArg) {
+    return {
+        B.op2(::Op::And, B.op2(::Op::ShrL, colArg, B.c(16)), B.c(0xff)),
+        B.op2(::Op::And, B.op2(::Op::ShrL, colArg, B.c(8)), B.c(0xff)),
+        B.op2(::Op::And, colArg, B.c(0xff)),
+        B.op2(::Op::And, B.op2(::Op::ShrL, colArg, B.c(24)), B.c(0xff)),
+    };
+}
+
+static RGBA read_bilinear(Builder& B, ::Inst* row0, ::Inst* row1, ::Inst* tapPtr, ::Inst* yf, const Fmt2dInfo& f) {
+    ::Inst* i0 = B.loadRaw(4, tapPtr);
+    ::Inst* i1 = B.loadRaw(4, B.ptrAdd(tapPtr, 4));
+    ::Inst* xf = B.loadRaw(4, B.ptrAdd(tapPtr, 8));
+    ::Inst* ixf = B.op2(::Op::Sub, B.c(256), xf);
+    ::Inst* iyf = B.op2(::Op::Sub, B.c(256), yf);
+
+    ::Inst* w0 = B.op2(::Op::Mul, ixf, iyf);
+    ::Inst* w1 = B.op2(::Op::Mul, xf, iyf);
+    ::Inst* w2 = B.op2(::Op::Mul, ixf, yf);
+    ::Inst* w3 = B.op2(::Op::Mul, xf, yf);
+
+    const RGBA p0 = unpack_px(B, B.loadPixel(row0, i0, f), f);
+    const RGBA p1 = unpack_px(B, B.loadPixel(row0, i1, f), f);
+    const RGBA p2 = unpack_px(B, B.loadPixel(row1, i0, f), f);
+    const RGBA p3 = unpack_px(B, B.loadPixel(row1, i1, f), f);
+
+    auto mix = [&](::Inst* c0, ::Inst* c1, ::Inst* c2, ::Inst* c3) -> ::Inst* {
+        ::Inst* s = B.c(0x8000);
+        s = B.op2(::Op::Add, s, B.op2(::Op::Mul, c0, w0));
+        s = B.op2(::Op::Add, s, B.op2(::Op::Mul, c1, w1));
+        s = B.op2(::Op::Add, s, B.op2(::Op::Mul, c2, w2));
+        s = B.op2(::Op::Add, s, B.op2(::Op::Mul, c3, w3));
+        return B.op2(::Op::ShrL, s, B.c(16));
+    };
+    return {mix(p0.r, p1.r, p2.r, p3.r), mix(p0.g, p1.g, p2.g, p3.g), mix(p0.b, p1.b, p2.b, p3.b),
+            mix(p0.a, p1.a, p2.a, p3.a)};
 }
 
 static ::Inst* factor_val(Builder& B, Factor f, ::Inst* alpha) {
@@ -186,36 +274,37 @@ static ::Inst* blend_chan(Builder& B, ::Inst* s, Factor fs_kind, ::Inst* fs, ::I
     if (fd_kind == Factor::kOne) termD = B.op2(::Op::Mul, d, B.c(255));
     else if (fd_kind != Factor::kZero) termD = B.op2(::Op::Mul, d, fd);
 
-    ::Inst* sum = nullptr;
-    if (termS && termD) sum = B.op2(::Op::Add, termS, termD);
-    else sum = termS ? termS : termD;
-
-    // Clamp to 255*255 = 65025 before dividing by 255 (prevents overflow on Add/Over).
+    ::Inst* sum = (termS && termD) ? B.op2(::Op::Add, termS, termD) : (termS ? termS : termD);
     ::Inst* res = B.div255(sum);
     ::Inst* over = B.op2(::Op::LtU, B.c(255), res);
     return B.select(over, B.c(255), res);
 }
 
-static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, uint8_t flags) {
+static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt,
+                         uint16_t flags) {
     IRFunc* f = M.A.make<IRFunc>();
     f->name = strtab.intern("sw2d_span");
     f->index = M.funcs.n;
     f->retTy = IT_VOID;
     f->retVal = false;
     f->exported = true;
-    // (uint8_t* dst, const uint8_t* src, const uint8_t* mask, uint32_t color, uint32_t n)
-    for (int i = 0; i < 5; ++i) f->paramTy.push(IT_W);
-    f->nparams = 5;
+    f->paramTy.push(IT_W); // const SpanArgs* args
+    f->nparams = 1;
     M.funcs.push(f);
 
     const Fmt2dInfo& df = fmt2d(dst_fmt);
     const Fmt2dInfo& sf = fmt2d(src_fmt);
-    const u8 dstBytes = static_cast<u8>(df.bytes());
-    const u8 srcBytes = static_cast<u8>(sf.bytes());
+    const Fmt2dInfo& mf = fmt2d(mask_fmt);
     const bool hasSrc = (flags & kFlagHasSrc) != 0;
     const bool hasMask = (flags & kFlagHasMask) != 0;
     const bool modColor = (flags & kFlagModColor) != 0;
     const bool straightSrc = (flags & kFlagStraightSrc) != 0 && sf.a.bits != 0;
+    const bool srcSampled = (flags & kFlagSrcSampled) != 0;
+    const bool srcLinear = (flags & kFlagSrcLinear) != 0;
+    const bool mskSampled = (flags & kFlagMskSampled) != 0;
+    const bool mskLinear = (flags & kFlagMskLinear) != 0;
+    const bool textBg = (flags & kFlagTextBg) != 0;
+
     const OpFactors of = kOps[static_cast<uint32_t>(op)];
     const bool needsDst = of.d != Factor::kZero || of.s == Factor::kAlpha || of.s == Factor::kInvAlpha;
 
@@ -225,60 +314,58 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     Block* bExit = f->newBlock();
 
     Builder B{f, bEntry, T.bigEndian};
-    ::Inst* dstArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
-    dstArg->imm = 0;
-    ::Inst* srcArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
-    srcArg->imm = 1;
-    ::Inst* mskArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
-    mskArg->imm = 2;
-    ::Inst* colArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
-    colArg->imm = 3;
-    ::Inst* nArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
-    nArg->imm = 4;
+    ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
+    argsPtr->imm = 0;
 
-    // Mask n to 32 bits (in case upper bits are non-zero on 64-bit ABIs).
-    ::Inst* n32 = B.op2(::Op::And, nArg, B.c(0xffffffffll));
+    ::Inst* dstRow = B.loadRaw(sizeof(void*), B.ptrAdd(argsPtr, offsetof(SpanArgs, dst)));
+    ::Inst* src0Row = hasSrc ? B.loadRaw(sizeof(void*), B.ptrAdd(argsPtr, offsetof(SpanArgs, src0))) : nullptr;
+    ::Inst* src1Row = (hasSrc && srcLinear) ? B.loadRaw(sizeof(void*), B.ptrAdd(argsPtr, offsetof(SpanArgs, src1))) : nullptr;
+    ::Inst* msk0Row = hasMask ? B.loadRaw(sizeof(void*), B.ptrAdd(argsPtr, offsetof(SpanArgs, msk0))) : nullptr;
+    ::Inst* msk1Row = (hasMask && mskLinear) ? B.loadRaw(sizeof(void*), B.ptrAdd(argsPtr, offsetof(SpanArgs, msk1))) : nullptr;
+    ::Inst* sxPtr = (hasSrc && (srcSampled || srcLinear)) ? B.loadRaw(sizeof(void*), B.ptrAdd(argsPtr, offsetof(SpanArgs, sx))) : nullptr;
+    ::Inst* mxPtr = (hasMask && (mskSampled || mskLinear)) ? B.loadRaw(sizeof(void*), B.ptrAdd(argsPtr, offsetof(SpanArgs, mx))) : nullptr;
+    ::Inst* syF = (hasSrc && srcLinear) ? B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, sy_f))) : nullptr;
+    ::Inst* myF = (hasMask && mskLinear) ? B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, my_f))) : nullptr;
+    ::Inst* colWord = B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, color)));
+    ::Inst* bgWord = textBg ? B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, bg_color))) : nullptr;
+    ::Inst* nWord = B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, n)));
+    ::Inst* srcX0 = (hasSrc && sf.bpp == 1 && !srcSampled && !srcLinear) ? B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, src_x0))) : nullptr;
+    ::Inst* mskX0 = (hasMask && mf.bpp == 1 && !mskSampled && !mskLinear) ? B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, msk_x0))) : nullptr;
 
-    // Pre-unpack solid/modulation color outside the loop.
-    const RGBA col{
-        B.op2(::Op::And, B.op2(::Op::ShrL, colArg, B.c(16)), B.c(0xff)),
-        B.op2(::Op::And, B.op2(::Op::ShrL, colArg, B.c(8)), B.c(0xff)),
-        B.op2(::Op::And, colArg, B.c(0xff)),
-        B.op2(::Op::And, B.op2(::Op::ShrL, colArg, B.c(24)), B.c(0xff)),
-    };
+    const RGBA col = unpack_argb8888(B, colWord);
+    const RGBA bg = textBg ? unpack_argb8888(B, bgWord) : RGBA{};
 
-    // Fast path for solid Src / Clear: pre-pack the pixel outside the loop!
     ::Inst* solidPacked = nullptr;
-    if (!hasSrc && !hasMask && !needsDst) {
-        if (op == CompOp::kClear) solidPacked = B.c(0);
-        else solidPacked = pack_px(B, col, df);
+    if (!hasSrc && !hasMask && !textBg && !needsDst) {
+        solidPacked = (op == CompOp::kClear) ? B.c(0) : pack_px(B, col, df);
     }
 
     ::Inst* iSlot = B.slot(sizeof(size_t), sizeof(size_t));
-    B.store(sizeof(size_t), iSlot, B.c(0));
+    B.storeRaw(sizeof(size_t), iSlot, B.c(0));
     B.br(bLoop);
 
     B.bb = bLoop;
-    ::Inst* idx = B.load(sizeof(size_t), iSlot);
-    ::Inst* cond = B.op2(::Op::LtU, idx, n32);
+    ::Inst* idx = B.loadRaw(sizeof(size_t), iSlot);
+    ::Inst* cond = B.op2(::Op::LtU, idx, nWord);
     B.condBr(cond, bBody, bExit);
 
     B.bb = bBody;
-    ::Inst* dstOff = dstBytes == 4 ? B.op2(::Op::Shl, idx, B.c(2))
-                   : dstBytes == 2 ? B.op2(::Op::Shl, idx, B.c(1))
-                                   : idx;
-    ::Inst* dstPtr = B.op2(::Op::Add, dstArg, dstOff);
-
     if (solidPacked) {
-        B.store(dstBytes, dstPtr, solidPacked);
+        B.storePixel(dstRow, idx, solidPacked, df);
     } else {
         RGBA s = col;
         if (hasSrc) {
-            ::Inst* srcOff = srcBytes == 4 ? B.op2(::Op::Shl, idx, B.c(2))
-                           : srcBytes == 2 ? B.op2(::Op::Shl, idx, B.c(1))
-                                           : idx;
-            ::Inst* spx = B.load(srcBytes, B.op2(::Op::Add, srcArg, srcOff));
-            s = unpack_px(B, spx, sf);
+            if (srcLinear) {
+                ::Inst* tapOff = B.op2(::Op::Mul, idx, B.c(sizeof(Tap)));
+                s = read_bilinear(B, src0Row, src1Row, B.op2(::Op::Add, sxPtr, tapOff), syF, sf);
+            } else if (srcSampled) {
+                ::Inst* tapOff = B.op2(::Op::Mul, idx, B.c(sizeof(Tap)));
+                ::Inst* xi = B.loadRaw(4, B.op2(::Op::Add, sxPtr, tapOff));
+                s = unpack_px(B, B.loadPixel(src0Row, xi, sf), sf);
+            } else {
+                ::Inst* xi = srcX0 ? B.op2(::Op::Add, srcX0, idx) : idx;
+                s = unpack_px(B, B.loadPixel(src0Row, xi, sf), sf);
+            }
             if (straightSrc) {
                 s.r = B.mul255(s.r, s.a);
                 s.g = B.mul255(s.g, s.a);
@@ -292,16 +379,36 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
             }
         }
         if (hasMask) {
-            ::Inst* ma = B.load(1, B.op2(::Op::Add, mskArg, idx));
+            ::Inst* ma = nullptr;
+            if (mskLinear) {
+                ::Inst* tapOff = B.op2(::Op::Mul, idx, B.c(sizeof(Tap)));
+                ma = read_bilinear(B, msk0Row, msk1Row, B.op2(::Op::Add, mxPtr, tapOff), myF, mf).a;
+            } else if (mskSampled) {
+                ::Inst* tapOff = B.op2(::Op::Mul, idx, B.c(sizeof(Tap)));
+                ::Inst* xi = B.loadRaw(4, B.op2(::Op::Add, mxPtr, tapOff));
+                ma = unpack_px(B, B.loadPixel(msk0Row, xi, mf), mf).a;
+            } else {
+                ::Inst* xi = mskX0 ? B.op2(::Op::Add, mskX0, idx) : idx;
+                ma = unpack_px(B, B.loadPixel(msk0Row, xi, mf), mf).a;
+            }
             s.r = B.mul255(s.r, ma);
             s.g = B.mul255(s.g, ma);
             s.b = B.mul255(s.b, ma);
             s.a = B.mul255(s.a, ma);
         }
+        if (textBg) {
+            // Composite glyph foreground (s) Over text background (bg):
+            // out = s + bg * (1 - s.a)
+            ::Inst* ia = B.op2(::Op::Sub, B.c(255), s.a);
+            s.r = blend_chan(B, s.r, Factor::kOne, B.c(255), bg.r, Factor::kInvAlpha, ia);
+            s.g = blend_chan(B, s.g, Factor::kOne, B.c(255), bg.g, Factor::kInvAlpha, ia);
+            s.b = blend_chan(B, s.b, Factor::kOne, B.c(255), bg.b, Factor::kInvAlpha, ia);
+            s.a = blend_chan(B, s.a, Factor::kOne, B.c(255), bg.a, Factor::kInvAlpha, ia);
+        }
 
         RGBA out = s;
         if (needsDst) {
-            ::Inst* dpx = B.load(dstBytes, dstPtr);
+            ::Inst* dpx = B.loadPixel(dstRow, idx, df);
             const RGBA d = unpack_px(B, dpx, df);
             ::Inst* fs = factor_val(B, of.s, d.a);
             ::Inst* fd = factor_val(B, of.d, s.a);
@@ -313,10 +420,10 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
             out = {B.c(0), B.c(0), B.c(0), B.c(0)};
         }
 
-        B.store(dstBytes, dstPtr, pack_px(B, out, df));
+        B.storePixel(dstRow, idx, pack_px(B, out, df), df);
     }
 
-    B.store(sizeof(size_t), iSlot, B.op2(::Op::Add, idx, B.c(1)));
+    B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, idx, B.c(1)));
     B.br(bLoop);
 
     B.bb = bExit;
@@ -324,7 +431,7 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     return true;
 }
 
-constexpr uint32_t kCacheCap = 64;
+constexpr uint32_t kCacheCap = 128;
 
 struct CacheEntry {
     uint64_t key = 0;
@@ -338,19 +445,19 @@ struct CacheEntry {
 static std::atomic_flag gCacheLock = ATOMIC_FLAG_INIT;
 static CacheEntry gCache[kCacheCap];
 
-static uint64_t make_key(CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt, uint8_t flags) {
+static uint64_t make_key(CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt, uint16_t flags) {
     return (static_cast<uint64_t>(op) << 0) | (static_cast<uint64_t>(dst_fmt) << 8) |
            (static_cast<uint64_t>(src_fmt) << 16) | (static_cast<uint64_t>(mask_fmt) << 24) |
-           (static_cast<uint64_t>(flags) << 32) | (1ull << 40);
+           (static_cast<uint64_t>(flags) << 32) | (1ull << 48);
 }
 
 } // namespace
 
-SpanFn lookup_or_compile(CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt, uint8_t flags) {
+SpanFn lookup_or_compile(CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt, uint16_t flags) {
     if (op >= CompOp::kCount || op == CompOp::kDst) return nullptr;
-    if (!supported_pixel_fmt(dst_fmt)) return nullptr;
-    if ((flags & kFlagHasSrc) && !supported_pixel_fmt(src_fmt)) return nullptr;
-    if ((flags & kFlagHasMask) && !supported_mask_fmt(mask_fmt)) return nullptr;
+    if (!fmt2d_valid(dst_fmt) || fmt2d(dst_fmt).bpp < 8) return nullptr;
+    if ((flags & kFlagHasSrc) && !fmt2d_valid(src_fmt)) return nullptr;
+    if ((flags & kFlagHasMask) && !fmt2d_valid(mask_fmt)) return nullptr;
 
     const Fmt2d normSrc = (flags & kFlagHasSrc) ? src_fmt : Fmt2d::kNative;
     const Fmt2d normMsk = (flags & kFlagHasMask) ? mask_fmt : Fmt2d::kNative;
@@ -382,7 +489,7 @@ SpanFn lookup_or_compile(CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt
     M.wordBits = T->wordBits();
     M.cc = T->cc;
 
-    if (!emit_span_ir(M, *T, op, dst_fmt, normSrc, flags)) {
+    if (!emit_span_ir(M, *T, op, dst_fmt, normSrc, normMsk, flags)) {
         freeSlot->used = true;
         freeSlot->key = key;
         freeSlot->failed = true;
@@ -412,7 +519,7 @@ SpanFn lookup_or_compile(CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt
 
 namespace gpu::sw2d::jit {
 
-SpanFn lookup_or_compile(abi::CompOp, abi::Fmt2d, abi::Fmt2d, abi::Fmt2d, uint8_t) { return nullptr; }
+SpanFn lookup_or_compile(abi::CompOp, abi::Fmt2d, abi::Fmt2d, abi::Fmt2d, uint16_t) { return nullptr; }
 
 } // namespace gpu::sw2d::jit
 
