@@ -487,8 +487,10 @@ int32_t handle(const abi::IpcMsg& m) {
     if (op == abi::OpCode::kOpen) return open_file(m);
     if (op == abi::OpCode::kStat) {
         File file;
-        const bool is_dir = lookup(m, &file) && (file == File::kDir || file == File::kBusDir || file == File::kBusDevDir);
-        return lookup(m, &file) ? (is_dir ? 2 : 4) << 28 : static_cast<int32_t>(abi::kErrNoEnt);
+        if (!lookup(m, &file)) return abi::kErrNoEnt;
+        const uint32_t skind = (file == File::kDir || file == File::kBusDir || file == File::kBusDevDir) ? 2u
+                             : (file == File::kBusAttr) ? 1u : 4u;
+        return static_cast<int32_t>(skind << 28);
     }
     Session* s = find_session(m.fid);
     if (!s) return abi::kErrBadFd;

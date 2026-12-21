@@ -500,7 +500,7 @@ int32_t Service::open(const abi::IpcMsg& msg) {
     }
     if (kind == Kind::kFree) return abi::kErrNoEnt;
     if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) {
-        return (kind == Kind::kDir || kind == Kind::kTables) ? (2 << 28) : 0;
+        return (kind == Kind::kDir || kind == Kind::kTables) ? (2 << 28) : (1 << 28);
     }
     if ((kind == Kind::kEval || kind == Kind::kEc) && msg.client_uid) return abi::kErrPerm;
     size_t slot = 0;
@@ -513,7 +513,7 @@ int32_t Service::open(const abi::IpcMsg& msg) {
     f.kind = kind, f.table = index, f.waits = false;
     f.in.reset(), f.out.reset();
     Text t;
-    if (kind == Kind::kDir) add_text(t, hw.ec.present() ? "devices ec event eval namespace tables\n" : "devices event eval namespace tables\n");
+    if (kind == Kind::kDir) add_text(t, hw.ec.present() ? "devices ec event eval namespace tables/\n" : "devices event eval namespace tables/\n");
     if (kind == Kind::kTables) for (const Table& x : tables) add_text(t, x.name), t.push('\n');
     if (t.size()) f.out.append(reinterpret_cast<const uint8_t*>(t.data()), t.size());
     if (kind == Kind::kDevices) devices(f.out);
@@ -616,7 +616,8 @@ int32_t Service::open_bus(const abi::IpcMsg& msg) {
         }
     }
     if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) {
-        return (kind == Kind::kBusDir) ? (2 << 28) : (4 << 28);
+        if (kind == Kind::kBusDir) return (2 << 28);
+        return (1 << 28) | static_cast<int32_t>(out.size() & 0x0FFFFFFFu);
     }
     size_t slot = 0;
     while (slot < files.size() && files[slot]->kind != Kind::kFree) ++slot;

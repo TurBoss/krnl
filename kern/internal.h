@@ -280,7 +280,6 @@ enum class FdKind : uint8_t {
     kProcArgs   = 7, // Virtual /proc/args (Plan 9 argv)
     kProcMounts = 8, // Virtual /proc/mounts (active Plan 9 service namespace)
     kBootElf    = 9, // Virtual /boot/hello (read-only raw ELF image for dynamic exec)
-    kDevBus     = 10,// Virtual /dev/bus (normalized PCI / VirtIO-MMIO / UART device registry)
     kDevTime    = 11,// Virtual /dev/time (monotonic uptime in ms + timer ticks)
     kProcStatus = 12,// Virtual /proc/<pid>/status (per-process state, core, pages, caps)
     kVfsDir      = 13,// Virtual directory listing (/proc, /proc/<pid>, /dev, /net, /tmp, /etc, /boot)
@@ -1224,6 +1223,13 @@ bool resolve_cwd_path(const Task* t, const char* raw, size_t raw_len, kern::Stri
 bool resolve_task_path(Task* t, const char* raw, size_t raw_len, kern::String& out);
 int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len, const abi::Sqe& sqe,
                      bool* should_resched);
+struct BuiltinEntry {
+    FdKind kind = FdKind::kNone;
+    uint32_t fid = 0;
+    uint32_t service = 0;
+    uint32_t stat_kind = 0; // 1=file, 2=dir, 4=device
+};
+int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len, bool for_open, BuiltinEntry& out);
 int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t resolved_len, bool stat);
 int32_t prefix_service(const char* resolved, size_t resolved_len);
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched);

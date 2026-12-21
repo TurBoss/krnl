@@ -1092,7 +1092,7 @@ int chdir(const char* path) {
                                                                  reinterpret_cast<uintptr_t>(path),
                                                                  static_cast<uint32_t>(strlen(path)), 0, 2));
     if (r == 0) return 0;
-    errno = (r == abi::kErrAgain) ? EAGAIN : ENOENT;
+    errno = (r == abi::kErrAgain) ? EAGAIN : (r == abi::kErrInval) ? ENOTDIR : (r == abi::kErrPerm) ? EACCES : ENOENT;
     return -1;
 }
 
@@ -1176,7 +1176,7 @@ int unlink(const char* path) {
                                 static_cast<uint32_t>(strlen(path)), 0, 13);
     const int32_t r = ring_call_retry(libc_ring(), sq);
     if (r == 0) return 0;
-    errno = (r == abi::kErrAgain) ? EAGAIN : ENOENT;
+    errno = (r == abi::kErrAgain) ? EAGAIN : (r == abi::kErrInval) ? ENOTDIR : (r == abi::kErrPerm) ? EACCES : ENOENT;
     return -1;
 }
 
@@ -1202,6 +1202,12 @@ struct krnl_dir {
 DIR* opendir(const char* path) {
     const int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return nullptr;
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && !S_ISDIR(st.st_mode)) {
+        close(fd);
+        errno = ENOTDIR;
+        return nullptr;
+    }
     auto* d = static_cast<krnl_dir*>(calloc(1, sizeof(krnl_dir)));
     if (!d) { close(fd); return nullptr; }
     const ssize_t n = read(fd, d->buf, sizeof(d->buf) - 1);

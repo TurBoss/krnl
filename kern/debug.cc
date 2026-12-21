@@ -371,49 +371,22 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return commit_cwd();
     }
 
-    // 1. Built-in kernel virtual directories.
-    if (str_eq(cand, cand_len, "/")     || str_eq(cand, cand_len, "/proc") ||
-        str_eq(cand, cand_len, "/dev")  ||
-        str_eq(cand, cand_len, "/tmp")  || str_eq(cand, cand_len, "/etc")  ||
-        str_eq(cand, cand_len, "/boot") || str_eq(cand, cand_len, "/srv")) {
-        return commit_cwd();
-    }
-    // 2. /proc/<pid> for an active task.
-    if (cand_len > 6 && prefix_matches(cand, cand_len, "/proc", 5)) {
-        bool all_digits = true;
-        uint32_t pid = 0;
-        for (size_t i = 6; i < cand_len; ++i) {
-            if (cand[i] < '0' || cand[i] > '9') { all_digits = false; break; }
-            pid = pid * 10u + static_cast<uint32_t>(cand[i] - '0');
-        }
-        if (all_digits && find_task_by_id(pid) != nullptr) {
-            return commit_cwd();
-        }
-    }
-    // 3. Exact prefix service mountpoints (e.g. /ext2, /fat, /dev/pts, /net/tcp) or namespace binds.
+    // 1. Exact non-prefix services are device/file endpoints, never directories.
     for (size_t i = 0; i < g_services.size(); ++i) {
-        if (g_services[i].active && g_services[i].is_prefix &&
+        if (g_services[i].active && !g_services[i].is_prefix &&
             str_eq(cand, cand_len, g_services[i].path.data())) {
-            return commit_cwd();
+            return abi::kErrInval;
         }
     }
-    if (g_namespaces.size() != 0 && (g_namespaces[process_of(t).ns].find(cand, cand_len) ||
-                                     (!g_namespaces[process_of(t).ns].isolated && g_namespaces[0].find(cand, cand_len)))) {
-        return commit_cwd();
-    }
-    // 4. Subdirectory inside a prefix-mounted server (e.g. /ext2/bin): validate via kStat IPC.
-    int32_t best_svc = -1;
-    size_t best_len = 0;
-    for (size_t i = 0; i < g_services.size(); ++i) {
-        if (g_services[i].active && g_services[i].is_prefix &&
-            g_services[i].path.size() > best_len &&
-            prefix_matches(cand, cand_len, g_services[i].path.data(), g_services[i].path.size())) {
-            best_svc = static_cast<int32_t>(i);
-            best_len = g_services[i].path.size();
-        }
-    }
+    // 2. Prefix-mounted servers (e.g. /ext2, /dev/net, /dev/acpi, /dev/bus/acpi, /dev/bus/usb):
+    //    exact mountpoint is a directory; subpaths are validated via kStat IPC.
+    const int32_t best_svc = prefix_service(cand, cand_len);
     if (best_svc >= 0) {
         ServiceEndpoint& svc = g_services[best_svc];
+        const size_t best_len = svc.path.size();
+        if (cand_len == best_len) {
+            return commit_cwd();
+        }
         if (!svc.room()) {
             return wait_service_space(t, static_cast<uint32_t>(best_svc), abi::OpCode::kChdir, should_resched);
         }
@@ -444,7 +417,17 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         *should_resched = true;
         return abi::kErrAgain;
     }
-    return abi::kErrNoEnt;
+    // 3. Namespace bind aliases.
+    if (g_namespaces.size() != 0 && (g_namespaces[process_of(t).ns].find(cand, cand_len) ||
+                                     (!g_namespaces[process_of(t).ns].isolated && g_namespaces[0].find(cand, cand_len)))) {
+        return commit_cwd();
+    }
+    // 4. Built-in VFS hierarchy (/, /proc, /proc/<pid>, /dev, /dev/bus/..., /tmp, /etc, /boot, /srv).
+    BuiltinEntry entry;
+    const int32_t br = resolve_builtin_path(t, cand, cand_len, false, entry);
+    if (br < 0) return br;
+    if (entry.stat_kind != 2u) return abi::kErrInval;
+    return commit_cwd();
 }
 
 bool on_debug_trap(hal::DebugTrap kind) {
