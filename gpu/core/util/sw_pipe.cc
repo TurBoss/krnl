@@ -521,9 +521,37 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
         }
     }
     if (batch) {
-        if (batch->input >= fins.size()) return false;
-        const FsIn& in = fins[batch->input];
-        if (in.kind != kFsFlat && (in.kind != kFsVary || in.np)) return false;
+        if (fins.empty()) {
+            // A fragment shader without inputs still occupies one hardware
+            // varying slot; feed it a constant zero varying.
+            batch->input = 0u;
+            batch->ninputs = 1u;
+            batch->inputs[0] = RasterInput{};
+            batch->perspective = false;
+        } else {
+            if (batch->input >= fins.size()) return false;
+            if (batch->ninputs == 0u) {
+                const FsIn& in = fins[batch->input];
+                if (in.kind != kFsFlat && (in.kind != kFsVary || in.np)) return false;
+                batch->ninputs = 1u;
+                batch->inputs[0] = {in.off, in.off_back, in.kind == kFsFlat, in.np};
+                batch->perspective = in.kind == kFsVary && !in.np;
+            } else {
+                if (batch->ninputs > kMaxRasterInputs || batch->ninputs > fins.size()) return false;
+                for (uint32_t i = 0; i < batch->ninputs; ++i) {
+                    const FsIn& fi = fins[i];
+                    if (fi.kind != kFsFlat && fi.kind != kFsVary && fi.kind != kFsFragCoord)
+                        return false;
+                    const bool np = fi.kind == kFsFragCoord || fi.np;
+                    batch->inputs[i] = {fi.off, fi.off_back, fi.kind == kFsFlat, np};
+                    if (i && (fi.kind == kFsFlat) != (fins[0].kind == kFsFlat)) return false;
+                    const bool np0 = fins[0].kind == kFsFragCoord || fins[0].np;
+                    if (i && np != np0) return false;
+                }
+                const FsIn& in = fins[batch->input];
+                batch->perspective = in.kind == kFsVary && !in.np;
+            }
+        }
         const auto& r = views[0].tri;
         if (r.x1 <= r.x0 || r.y1 <= r.y0) return true;
         batch->clip = {uint32_t(r.x0), uint32_t(r.y0), uint32_t(r.x1 - r.x0), uint32_t(r.y1 - r.y0)};
@@ -680,6 +708,7 @@ bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatc
     if (!c) return false;
     c->batch = &batch;
     batch.vertices.clear();
+    batch.extra.clear();
     return c->setup(nullptr, UINT64_MAX, st, draw) && !c->batch_failed && !batch.vertices.failed();
 }
 
