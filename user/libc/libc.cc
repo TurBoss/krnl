@@ -969,14 +969,14 @@ int ftruncate(int fd, off_t length) {
 int fchmod(int fd, mode_t mode) {
     abi::FileAttributes a{};
     a.mode = mode;
-    return io_result(krnl_libc::file_control(fd, nullptr, abi::FileControl::kChmod, &a, sizeof(a)));
+    return static_cast<int>(io_result(krnl_libc::file_control(fd, nullptr, abi::FileControl::kChmod, &a, sizeof(a))));
 }
 
 int fchown(int fd, uid_t uid, gid_t gid) {
     abi::FileAttributes a{};
     a.uid = uid;
     a.gid = gid;
-    return io_result(krnl_libc::file_control(fd, nullptr, abi::FileControl::kChown, &a, sizeof(a)));
+    return static_cast<int>(io_result(krnl_libc::file_control(fd, nullptr, abi::FileControl::kChown, &a, sizeof(a))));
 }
 
 ssize_t readlink(const char* path, char* buf, size_t size) {
@@ -995,7 +995,7 @@ int utimes(const char* path, const struct timeval times[2]) {
         a.atime = times[0].tv_sec;
         a.mtime = times[1].tv_sec;
     } else a.atime = a.mtime = time(nullptr);
-    return io_result(krnl_libc::file_control(-1, path, abi::FileControl::kSetTimes, &a, sizeof(a)));
+    return static_cast<int>(io_result(krnl_libc::file_control(-1, path, abi::FileControl::kSetTimes, &a, sizeof(a))));
 }
 
 static int stat_of(const abi::Sqe& sqe, struct stat* st, uint32_t* kind = nullptr) {
@@ -1019,7 +1019,7 @@ static int stat_of(const abi::Sqe& sqe, struct stat* st, uint32_t* kind = nullpt
         if (kind) *kind = S_ISDIR(a.mode) ? 2 : 1;
         return 0;
     }
-    if (dev != abi::kErrNotImpl) return io_result(dev == 0 ? abi::kErrIo : dev);
+    if (dev != abi::kErrNotImpl && dev != abi::kErrNoMem) return static_cast<int>(io_result(dev == 0 ? abi::kErrIo : dev));
     abi::StatInfo ki{};
     abi::Sqe sq = sqe;
     sq.aux[0] = reinterpret_cast<uintptr_t>(&ki);
@@ -2227,7 +2227,9 @@ void* mmap(void* /*addr*/, size_t length, int prot, int flags, int fd, off_t off
             done += n;
         }
         if (!(prot & PROT_WRITE) && mprotect(result, length, prot)) {
+            const int e = errno;
             munmap(result, length);
+            errno = e;
             return MAP_FAILED;
         }
     }
@@ -2241,7 +2243,7 @@ int msync(void* addr, size_t length, int flags) {
     }
     // Both modes can complete synchronously.
     auto sq = usr::make_sqe(abi::OpCode::kAdvise, 0, reinterpret_cast<uintptr_t>(addr), length, abi::kAdvSync, 253);
-    return io_result(ring_call_retry(libc_ring(), sq));
+    return static_cast<int>(io_result(ring_call_retry(libc_ring(), sq)));
 }
 
 int munmap(void* addr, size_t length) {

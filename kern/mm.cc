@@ -1362,14 +1362,34 @@ bool find_free_va_range(const Task* t, hal::VirtAddr start_va, size_t reserve_by
     }
 }
 
+void file_pages_released(const Vma& v) {
+    if (v.kind != VmaKind::kMapped || v.svc_fd >= g_services.size()) return;
+    const auto& svc = g_services[v.svc_fd];
+    if (svc.active && svc.epoch == v.mod_idx)
+        (void)send_note(v.svc_fd, ServiceNote{abi::OpCode::kUnmap, 0, 0, 0, 0, 0});
+}
+
 // While the filesystem is replying, its page vector is in the current address
 // space. Pin only frames it owns. Never grant the client access to the SHM ids.
 int32_t install_file_pages(Task& client, const abi::Sqe& reply) {
-    const auto& v = client.pending_map;
-    const size_t page = g_boot->page_size, n = (v.end - v.start) / page;
-    if (!n || reply.len != n || task_va_range_busy(&client, v.start, n)) return abi::kErrInval;
-    auto& vm = process_of(&client).vm;
-    if (!vm.vmas.reserve(vm.vmas.size() + 1)) return abi::kErrNoMem;
+    auto& v = client.pending_map;
+    const size_t page = g_boot->page_size, len = static_cast<size_t>(v.end - v.start), n = len / page;
+    auto fail = [&](int32_t err) -> int32_t {
+        file_pages_released(v);
+        return err;
+    };
+    if (!n || reply.len != n) return fail(abi::kErrInval);
+    Task& m = process_of(&client);
+    if (vma_range_overlaps(&client, v.start, v.end) || task_va_range_busy(&client, v.start, n)) {
+        if (!client.pending_map_choose_va) return fail(abi::kErrInval);
+        const hal::VirtAddr lo = m.vm.mmap_base ? m.vm.mmap_base : default_mmap_base();
+        hal::VirtAddr new_va = 0;
+        if (!find_free_va_range(&client, lo, len, user_mmap_limit(), &new_va)) return fail(abi::kErrNoMem);
+        v.start = new_va;
+        v.end = static_cast<hal::VirtAddr>(new_va + len);
+    }
+    auto& vm = m.vm;
+    if (!vm.vmas.reserve(vm.vmas.size() + 1)) return fail(abi::kErrNoMem);
     size_t i = 0;
     for (; i < n; ++i) {
         uint32_t id;
@@ -1388,23 +1408,25 @@ int32_t install_file_pages(Task& client, const abi::Sqe& reply) {
         }
     }
     if (i == n && vm.insert(v, page)) return 0;
+    hal::PhysAddr defer[64];
+    size_t defer_n = 0;
+    auto flush_defer = [&]() {
+        if (!defer_n) return;
+        tlb_shootdown_broadcast(client.aspace);
+        for (size_t d = 0; d < defer_n; ++d) g_pmm.free_page(defer[d]);
+        defer_n = 0;
+    };
     while (i) {
         const auto va = v.start + --i * page;
         hal::PhysAddr pa = 0;
         if (g_hal->aspace_query_page(client.aspace, va, &pa, nullptr) && pa) {
             g_hal->aspace_map_page(client.aspace, va, 0, 0);
-            tlb_shootdown_broadcast(client.aspace);
-            g_pmm.free_page(pa);
+            if (defer_n == 64) flush_defer();
+            defer[defer_n++] = pa;
         }
     }
-    return abi::kErrNoMem;
-}
-
-void file_pages_released(const Vma& v) {
-    if (v.kind != VmaKind::kMapped || v.svc_fd >= g_services.size()) return;
-    const auto& svc = g_services[v.svc_fd];
-    if (svc.active && svc.epoch == v.mod_idx)
-        (void)send_note(v.svc_fd, ServiceNote{abi::OpCode::kUnmap, 0, 0, 0, 0, 0});
+    flush_defer();
+    return fail(abi::kErrNoMem);
 }
 
 int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
@@ -1516,6 +1538,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         t->pending_map = Vma{VmaKind::kMapped, static_cast<uint8_t>(map_flags | kPageFlagShared), 0,
                              fd.service_idx, static_cast<uint32_t>(file_off), svc->epoch, base_va,
                              static_cast<hal::VirtAddr>(base_va + map_bytes), write};
+        t->pending_map_choose_va = (sqe.addr == 0);
         return send_meta_op(t, fd.service_idx, abi::OpCode::kMap, static_cast<uint32_t>(file_off) | (write ? 1u : 0u),
                             nullptr, 0, fd.server_fid, should_resched, static_cast<uint32_t>(map_bytes));
     }
@@ -1655,7 +1678,9 @@ int32_t handle_unmap(Task* t, const abi::Sqe& sqe) {
                 // Split around the hole [lo, hi): the right part keeps the guard page.
                 Vma right = v;
                 right.start = hi;
-                if (right.kind == VmaKind::kFile) right.file_off += static_cast<uint32_t>(hi - v.start);
+                if (right.kind == VmaKind::kFile || right.kind == VmaKind::kMapped) {
+                    right.file_off += static_cast<uint32_t>(hi - v.start);
+                }
                 if (!vmas.insert(i + 1u, right)) {
                     flush_deferred();
                     if (freed > 0 && !shot_down) tlb_shootdown_broadcast(t->aspace);
@@ -1682,7 +1707,9 @@ int32_t handle_unmap(Task* t, const abi::Sqe& sqe) {
                 continue;
             }
             if (lo == v.start) {
-                if (v.kind == VmaKind::kFile) vmas[i].file_off += static_cast<uint32_t>(hi - v.start);
+                if (v.kind == VmaKind::kFile || v.kind == VmaKind::kMapped) {
+                    vmas[i].file_off += static_cast<uint32_t>(hi - v.start);
+                }
                 vmas[i].start = hi;
             } else if (hi == v.end) {
                 vmas[i].end = lo;
@@ -1760,7 +1787,9 @@ int32_t handle_protect(Task* t, const abi::Sqe& sqe) {
             if (cut != 0) {
                 Vma right = vmas[i];
                 right.start = cut;
-                if (right.kind == VmaKind::kFile) right.file_off += static_cast<uint32_t>(cut - vmas[i].start);
+                if (right.kind == VmaKind::kFile || right.kind == VmaKind::kMapped) {
+                    right.file_off += static_cast<uint32_t>(cut - vmas[i].start);
+                }
                 if (!vmas.insert(i + 1u, right)) {
                     if (updated > 0) tlb_shootdown_broadcast(t->aspace);
                     return abi::kErrNoMem;
@@ -2062,6 +2091,7 @@ int32_t handle_advise(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             cursor = v.end;
             if (v.kind != VmaKind::kMapped) continue;
             if (mapped && mapped->svc_fd != v.svc_fd) return abi::kErrNotImpl;
+            if (v.svc_fd >= g_services.size()) return abi::kErrIo;
             const auto& svc = g_services[v.svc_fd];
             if (!svc.active || svc.epoch != v.mod_idx) return abi::kErrIo;
             mapped = &v;

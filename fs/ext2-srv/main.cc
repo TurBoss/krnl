@@ -1930,7 +1930,9 @@ int32_t file_control(Ext2Fs& fs, Locks& locks, abi::IoRing& ring, const abi::Ipc
     abi::FileAttributes a;
     __builtin_memcpy(&a, page, sizeof(a));
     if (op == Op::kChmod) {
-        wr_le16(raw + ext2::kInoMode, (mode & ext2::kSIfmt) | (a.mode & 0777u));
+        uint16_t perm = static_cast<uint16_t>(a.mode & 07777u);
+        if (msg.client_uid && gid != msg.client_gid) perm &= ~02000u;
+        wr_le16(raw + ext2::kInoMode, (mode & ext2::kSIfmt) | perm);
     } else if (op == Op::kChown) {
         if (a.uid == UINT32_MAX) a.uid = uid;
         if (a.gid == UINT32_MAX) a.gid = gid;
@@ -1938,7 +1940,7 @@ int32_t file_control(Ext2Fs& fs, Locks& locks, abi::IoRing& ring, const abi::Ipc
         if (msg.client_uid && (a.uid != uid || (a.gid != gid && a.gid != msg.client_gid))) return abi::kErrPerm;
         wr_le16(raw + ext2::kInoUid, a.uid);
         wr_le16(raw + ext2::kInoGid, a.gid);
-        wr_le16(raw + ext2::kInoMode, mode & ~06000u);
+        if (a.uid != uid || a.gid != gid) wr_le16(raw + ext2::kInoMode, mode & ~06000u);
     } else if (op == Op::kSetTimes) {
         wr_le32(raw + ext2::kInoAtime, a.atime);
         wr_le32(raw + ext2::kInoMtime, a.mtime);
@@ -2134,7 +2136,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if ((msg.file_offset & abi::kOpenTrunc) != 0 && (msg.file_offset & abi::kOpenWrite) != 0) {
                             uint8_t traw[128];
                             if (fs.read_inode(ino, traw) && (rd_le16(traw + ext2::kInoMode) & ext2::kSIfmt) == ext2::kSIfreg) {
-                                fs.mapped_io(ino, 0, rd_le32(traw + ext2::kInoSize), nullptr, nullptr);
+                                const uint64_t old = rd_le32(traw + ext2::kInoSize);
+                                const uint64_t zlen = (old + fs.page_size - 1u) & ~(static_cast<uint64_t>(fs.page_size) - 1u);
+                                fs.mapped_io(ino, 0, static_cast<size_t>(zlen), nullptr, nullptr);
                                 fs.free_inode_blocks(traw);
                                 fs.settle_released(fs.write_inode(ino, traw));
                             }
@@ -2255,7 +2259,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         reply_status = abi::kErrNotImpl;
                         goto send_reply;
                     }
-                    if (old > msg.file_offset) fs.mapped_io(ino, msg.file_offset, old - msg.file_offset, nullptr, nullptr);
+                    if (old > msg.file_offset) {
+                        const uint64_t end = (static_cast<uint64_t>(old) + fs.page_size - 1u) & ~(static_cast<uint64_t>(fs.page_size) - 1u);
+                        fs.mapped_io(ino, msg.file_offset, static_cast<size_t>(end - msg.file_offset), nullptr, nullptr);
+                    } else if (msg.file_offset > old) {
+                        fs.mapped_io(ino, old, msg.file_offset - old, nullptr, nullptr);
+                    }
                     const uint32_t now = read_rtc_epoch(ring);
                     wr_le32(raw + ext2::kInoCtime, now);
                     wr_le32(raw + ext2::kInoMtime, now);
@@ -2505,9 +2514,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (!client_page && wlen > sizeof(msg.data)) {
                         wlen = sizeof(msg.data);
                     }
-                    const uint32_t foff = (msg.reserved & abi::kIpcFlagAppend) ? rd_le32(ino_raw + ext2::kInoSize) : msg.file_offset;
+                    const uint32_t old_size = rd_le32(ino_raw + ext2::kInoSize);
+                    const uint32_t foff = (msg.reserved & abi::kIpcFlagAppend) ? old_size : msg.file_offset;
                     reply_status = fs.write_file(ino, ino_raw, foff, src, wlen);
-                    if (reply_status > 0) fs.mapped_io(ino, foff, reply_status, nullptr, src);
+                    if (reply_status > 0) {
+                        if (foff > old_size) fs.mapped_io(ino, old_size, foff - old_size, nullptr, nullptr);
+                        fs.mapped_io(ino, foff, reply_status, nullptr, src);
+                    }
                 }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kFileControl)) {

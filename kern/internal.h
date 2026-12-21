@@ -580,6 +580,7 @@ struct Task {
     bool pending_ipc_done;
     int32_t pending_ipc_status;
     Vma pending_map;
+    bool pending_map_choose_va;
     uint32_t pending_stat_high;
     uint32_t pending_ipc_flags;
     uint32_t cqe_flags;

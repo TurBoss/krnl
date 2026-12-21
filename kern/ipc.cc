@@ -283,8 +283,16 @@ bool request_waits(uint32_t req_id, uint32_t owner) {
     return false;
 }
 
-// The task will not take the file that it asked a server to open.
+// The task will not take the file that it asked a server to open or map.
 void give_up_open(Task& t) {
+    if (t.pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kMap)) {
+        if (!t.pending_ipc_done && t.blocked_needs_reply && t.blocked_req_id != 0 &&
+            t.pending_map.svc_fd < g_services.size()) {
+            (void)g_lost_opens.push_back(LostOpen{
+                t.blocked_req_id, t.pending_map.svc_fd, ServiceNote{abi::OpCode::kUnmap, 0, 0, 0, 0, 0}});
+        }
+        return;
+    }
     if (t.pending_ipc_op != static_cast<uint8_t>(abi::OpCode::kOpen)) return;
     ServiceNote close{abi::OpCode::kClose, t.pid, 0, 0, t.uid, t.gid};
     if (t.pending_ipc_done) {
@@ -303,6 +311,10 @@ void close_lost_open(uint32_t req_id, int32_t reply_status, uint32_t caller_owne
         const uint32_t owner = svc.remote_cpu != 0 ? kReqOwnerCore1 : svc.owner_task_idx;
         if (lost.req_id != req_id || (caller_owner != kReqOwnerAny && caller_owner != owner)) continue;
         g_lost_opens.erase(i);
+        if (lost.close.op == abi::OpCode::kUnmap) {
+            if (reply_status >= 0) (void)send_note(lost.svc_idx, lost.close);
+            return;
+        }
         lost.close.fid = static_cast<uint32_t>(reply_status);
         if (reply_status > 0) (void)send_note(lost.svc_idx, lost.close);
         return;
