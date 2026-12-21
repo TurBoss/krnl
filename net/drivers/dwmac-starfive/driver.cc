@@ -573,10 +573,10 @@ NicDev* probe_starfive_gmac(abi::IoRing& ring, const abi::PlatformDevInfo& dev, 
     d.ring = &ring;
     d.mmio = static_cast<uintptr_t>(dev.mmio_va);
 
-    // DMA allocations must be below 4 GiB and uncached (non-coherent JH7110).
-    d.descs_va = nic_dma_alloc(&d.base, ring, kDescStride * (kTxDescs + kRxDescs), &d.descs_pa, kDma32, true);
-    d.tx_buf_va = nic_dma_alloc(&d.base, ring, kTxBufSize, &d.tx_buf_pa, kDma32, true);
-    d.rx_buf_va = nic_dma_alloc(&d.base, ring, kRxBufSize * kRxDescs, &d.rx_buf_pa, kDma32, true);
+    // DMA allocations must be below 4 GiB (descriptors use 32-bit addresses).
+    d.descs_va = nic_dma_alloc(&d.base, ring, kDescStride * (kTxDescs + kRxDescs), &d.descs_pa, kDma32, false);
+    d.tx_buf_va = nic_dma_alloc(&d.base, ring, kTxBufSize, &d.tx_buf_pa, kDma32, false);
+    d.rx_buf_va = nic_dma_alloc(&d.base, ring, kRxBufSize * kRxDescs, &d.rx_buf_pa, kDma32, false);
     if (!d.descs_va || !d.tx_buf_va || !d.rx_buf_va) {
         (void)usr::KlogLine(ring).s("gmac").u(d.unit).s(": dma alloc failed");
         return nullptr;
