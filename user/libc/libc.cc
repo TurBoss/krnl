@@ -709,19 +709,29 @@ FILE* stderr = &g_stderr_obj;
 [[noreturn]] static void start_with(int (*main_fn)(int, char**),
                                     void (**init_start)(), void (**init_end)());
 
+static krnl_libc::Thread g_main_thread;
+
+// Initialize the main thread's IoRing when libc.so is loaded by ld.so so
+// executables without crt1 (e.g. rivr -lc binaries) can call libc directly.
+[[gnu::constructor]] static void libc_so_init() {
+    if (krnl_libc::g_first) return;
+    usr::ring_init(g_main_thread.ring);
+    krnl_libc::g_first = &g_main_thread;
+    krnl_libc::t_self = &g_main_thread;
+}
+
 // Entry point called by crt1.o (_start) for both static and dynamically linked programs.
 // Thread-local variables work in functions called from here, not in this one.
 [[noreturn]] void __libc_start_main(uintptr_t task_id, int (*main_fn)(int, char**),
                                     void (**init_start)(), void (**init_end)()) {
-    static krnl_libc::Thread first;
     g_pid = static_cast<pid_t>(task_id & 0xFFFFFFu);
-    first.tid = static_cast<uint32_t>(g_pid);
-    usr::ring_init(first.ring);
+    g_main_thread.tid = static_cast<uint32_t>(g_pid);
+    if (!krnl_libc::g_first) usr::ring_init(g_main_thread.ring);
     if (!krnl_libc::__krnl_dl_ops) {
         const uintptr_t tp = krnl_libc::make_tls(reinterpret_cast<uintptr_t>(__builtin_alloca(krnl_libc::tls_room())));
-        usr::ring_call(first.ring, usr::make_sqe(abi::OpCode::kSetTls, 0, tp, 0, 0, 0));
+        usr::ring_call(g_main_thread.ring, usr::make_sqe(abi::OpCode::kSetTls, 0, tp, 0, 0, 0));
     }
-    krnl_libc::g_first = &first;
+    krnl_libc::g_first = &g_main_thread;
     start_with(main_fn, init_start, init_end);
 }
 

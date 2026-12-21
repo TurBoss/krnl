@@ -799,9 +799,10 @@ endif
 	@if [ -n "$(RIVR_JIT_BACKEND)" ] && [ -f $(USER_DIR)/rivr_native.elf ]; then \
 		$(BOOT_STRIP) -o $(IMAGE_DIR)/ext2root/bin/rivr $(USER_DIR)/rivr_native.elf; \
 		chmod 755 $(IMAGE_DIR)/ext2root/bin/rivr; \
-		mkdir -p $(IMAGE_DIR)/ext2root/lib/rivr; \
-		cp rivr/lib/std.rv $(IMAGE_DIR)/ext2root/lib/rivr/; \
-		cp -r rivr/lib/std rivr/lib/krnl rivr/lib/sys $(IMAGE_DIR)/ext2root/lib/rivr/; \
+		mkdir -p $(IMAGE_DIR)/ext2root/lib/rivr $(IMAGE_DIR)/ext2root/usr/include; \
+		cp rivr/lib/std.rv rivr/lib/math.rv rivr/lib/utf8.rv $(IMAGE_DIR)/ext2root/lib/rivr/; \
+		cp -r rivr/lib/std rivr/lib/krnl rivr/lib/sys rivr/lib/c $(IMAGE_DIR)/ext2root/lib/rivr/; \
+		cp -r include/libc/. $(IMAGE_DIR)/ext2root/usr/include/; \
 	fi
 	@set -e; for b in $(BENCH_NAMES); do \
 		cp $(USER_DIR)/$$b.elf $(IMAGE_DIR)/ext2root/bin/$$b; \
