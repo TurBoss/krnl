@@ -83,7 +83,7 @@ else ifeq ($(ARCH),arm)
   USER_AFLAGS     := -march=armv6k -marm -mfpu=vfp -mfloat-abi=softfp -mtp=cp15
   USER_PIE_AFLAGS := -march=armv6k -marm -mfpu=vfp -mfloat-abi=softfp -mtp=cp15
   USER_LD     := user/user32.ld
-  RIVR_TARGET :=
+  RIVR_TARGET := arm-krnl
   QEMU        := qemu-system-arm
   ifeq ($(PLATFORM),raspi0)
     QEMUFLAGS := -machine raspi0 -nographic
@@ -130,7 +130,7 @@ else ifeq ($(ARCH),ppc64le)
   USER_AFLAGS     := -mcpu=power8 -mabi=elfv2 -mno-altivec -mlittle-endian
   USER_PIE_AFLAGS := -mcpu=power8 -mabi=elfv2 -mno-altivec -mlittle-endian
   USER_LD     := user/user64.ld
-  RIVR_TARGET :=
+  RIVR_TARGET := ppc64le-krnl
   QEMU        := qemu-system-ppc64
   QEMUFLAGS   := -machine pseries -cpu power8 -nographic -m 256M \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
@@ -176,7 +176,7 @@ else ifeq ($(ARCH),sparc)
   USER_AFLAGS     := -mcpu=v8
   USER_PIE_AFLAGS := -mcpu=v8
   USER_LD     := user/user32.ld
-  RIVR_TARGET :=
+  RIVR_TARGET := sparc-krnl
   QEMU        := qemu-system-sparc
   QEMUFLAGS   := -machine SS-5 -nographic -m 128M
 else ifeq ($(ARCH),mips64)
