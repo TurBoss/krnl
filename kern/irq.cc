@@ -472,9 +472,7 @@ void irq_look_for_stray(uint32_t irq, IrqLine& line) {
     line.stray = 0;
     if (g_timer_ticks - line.stray_tick > kIrqStrayTicks) return;
     line.limited = true;
-    kern::String out;
-    out.fmt("[kern] irq %u: never ends, now opened every %u ms only\n", irq, static_cast<uint32_t>(kIrqShareGraceTicks * 10u));
-    kwrite(out.c_str());
+    kwrite("[kern] irq %u: never ends, now opened every %u ms only\n", irq, static_cast<uint32_t>(kIrqShareGraceTicks * 10u));
 }
 
 // An MSI source that keeps firing while no claimant looks is masked and held like a shared line (kern lock held)
@@ -503,10 +501,8 @@ void msi_log_storm(uint32_t irq, IrqLine& line) {
     if (!line.msi_storm || line.msi_logged) return;
     for (const IrqClaim& c : line.claims) if (!c.pending) return;
     line.msi_logged = true;
-    kern::String out;
-    out.fmt("[kern] irq %u (%02x:%02x.%u): MSI fires without its driver looking, now opened every %u ms only\n", irq,
-            line.msi_bus, line.msi_slot, line.msi_func, static_cast<uint32_t>(kIrqShareGraceTicks * 10u));
-    kwrite(out.c_str());
+    kwrite("[kern] irq %u (%02x:%02x.%u): MSI fires without its driver looking, now opened every %u ms only\n", irq,
+           line.msi_bus, line.msi_slot, line.msi_func, static_cast<uint32_t>(kIrqShareGraceTicks * 10u));
 }
 
 // Marks the interrupt pending for every claimant and wakes those waiting for it; true when one should preempt

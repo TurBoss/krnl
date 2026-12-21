@@ -304,10 +304,8 @@ void pci_log_links() {
         const PciDevice& d = g_pci_devs[i];
         kern::pci::Link l;
         if (!kern::pci::port_link(*g_hal, kern::pci::Bdf{d.bus, d.slot, d.func}, d.pcie_cap, l)) continue;
-        kern::String out;
-        out.fmt("[kern] pci %02x:%02x.%u link %s GT/s x%u, port maximum %s GT/s x%u\n", d.bus, d.slot, d.func,
-                kern::pci::link_speed_name(l.speed), l.width, kern::pci::link_speed_name(l.max_speed), l.max_width);
-        kwrite(out.c_str());
+        kwrite("[kern] pci %02x:%02x.%u link %s GT/s x%u, port maximum %s GT/s x%u\n", d.bus, d.slot, d.func,
+               kern::pci::link_speed_name(l.speed), l.width, kern::pci::link_speed_name(l.max_speed), l.max_width);
     }
 }
 
@@ -342,7 +340,7 @@ void pci_resize_bars() {
             out += " max=";
             fmt_size(out, r.max_size);
             out.fmt(" %s\n", kWhat[r.status]);
-            kwrite(out.c_str());
+            kwrite_buf(out.data(), out.size());
         }
     }
 }
@@ -382,10 +380,8 @@ bool kexec_dma_ready() {
         const bool mastering = d.dma_pid && pci_responds(d) &&
             (g_hal->pci_read32(d.bus, d.slot, d.func, abi::kPciRegCommand) & abi::kPciCmdBusMaster);
         if (!d.dma_keep && !d.dma_on && !display && !mastering) continue;
-        kern::String out;
-        out.fmt("[kern] kexec: PCI %02x:%02x.%u still owns DMA or display resources\n",
-                d.bus, d.slot, d.func);
-        kwrite(out.c_str());
+        kwrite("[kern] kexec: PCI %02x:%02x.%u still owns DMA or display resources\n",
+               d.bus, d.slot, d.func);
         return false;
     }
     return true;
@@ -420,10 +416,8 @@ void pci_enable_bridges(const PciDevice& d) {
         if ((cmd & kNeed) == kNeed) continue;
         up.cmd = static_cast<uint16_t>(cmd | kNeed);
         g_hal->pci_write32(up.bus, up.slot, up.func, abi::kPciRegCommand, up.cmd);
-        kern::String out;
-        out.fmt("[kern] pci %02x:%02x.%u bridge enabled, command 0x%04x -> 0x%04x\n", up.bus, up.slot, up.func, cmd,
-                static_cast<uint32_t>(up.cmd));
-        kwrite(out.c_str());
+        kwrite("[kern] pci %02x:%02x.%u bridge enabled, command 0x%04x -> 0x%04x\n", up.bus, up.slot, up.func, cmd,
+               static_cast<uint32_t>(up.cmd));
     }
 }
 
@@ -442,7 +436,7 @@ void pci_log_bridge(const PciDevice& d) {
                      static_cast<unsigned long long>(wins[i].limit));
     }
     out += "\n";
-    kwrite(out.c_str());
+    kwrite_buf(out.data(), out.size());
 }
 
 void pci_log_write(void*, const kern::pci::CfgChange& c) {
@@ -450,7 +444,7 @@ void pci_log_write(void*, const kern::pci::CfgChange& c) {
     out.fmt("[kern] pci write %02x:%02x.%u +0x%02x 0x%08x -> 0x%08x", c.f.bus, c.f.slot, c.f.func, c.reg, c.old_val, c.val);
     if (c.ok) out += " ok\n";
     else out.fmt(" FAILED, reads 0x%08x\n", c.readback);
-    kwrite(out.c_str());
+    kwrite_buf(out.data(), out.size());
 }
 
 void pci_log_assign(void*, const kern::pci::AssignResult& r) {
@@ -461,7 +455,7 @@ void pci_log_assign(void*, const kern::pci::AssignResult& r) {
     if (r.status == kern::pci::AssignResult::kAssigned) out.fmt(" assigned 0x%llx\n", static_cast<unsigned long long>(r.addr));
     else out += r.status == kern::pci::AssignResult::kNoSpace ? " not assigned: no free space on the bridge path\n"
                                                               : " not assigned: register write failed, rolled back\n";
-    kwrite(out.c_str());
+    kwrite_buf(out.data(), out.size());
 }
 
 // Assign memory BARs the firmware left at 0 inside the ranges the host bridge routes to PCI.
@@ -478,10 +472,8 @@ void pci_assign_bars() {
         for (const kern::pci::Range& h : host) {
             if (base <= limit && base <= h.limit && h.base <= limit) {
                 ok = reserved.push_back({base, limit}) && ok;
-                kern::String out;
-                out.fmt("[kern] pci host reserved 0x%llx-0x%llx\n", static_cast<unsigned long long>(base),
-                        static_cast<unsigned long long>(limit));
-                kwrite(out.c_str());
+                kwrite("[kern] pci host reserved 0x%llx-0x%llx\n", static_cast<unsigned long long>(base),
+                       static_cast<unsigned long long>(limit));
                 break;
             }
         }
@@ -501,17 +493,13 @@ void pci_assign_bars() {
 void pci_log_host() {
     hal::PciHostInfo hi{};
     if (g_hal->pci_host_info && g_hal->pci_host_info(&hi)) {
-        kern::String out;
-        out.fmt("[kern] pci host: cpu family=0x%x model=0x%x phys_bits=%u ram_top=0x%llx,0x%llx\n", hi.cpu_family, hi.cpu_model,
-                hi.phys_bits, static_cast<unsigned long long>(hi.ram_top_low), static_cast<unsigned long long>(hi.ram_top_high));
-        kwrite(out.c_str());
+        kwrite("[kern] pci host: cpu family=0x%x model=0x%x phys_bits=%u ram_top=0x%llx,0x%llx\n", hi.cpu_family, hi.cpu_model,
+               hi.phys_bits, static_cast<unsigned long long>(hi.ram_top_low), static_cast<unsigned long long>(hi.ram_top_high));
     }
     hal::PciHostWindow w{};
     for (uint32_t i = 0; g_hal->pci_host_window && g_hal->pci_host_window(i, &w); ++i) {
-        kern::String out;
-        out.fmt("[kern] pci host window%u 0x%llx-0x%llx %s raw=%08x,%08x,%08x\n", i, static_cast<unsigned long long>(w.base),
-                static_cast<unsigned long long>(w.limit), w.enabled ? "enabled" : "free", w.raw[0], w.raw[1], w.raw[2]);
-        kwrite(out.c_str());
+        kwrite("[kern] pci host window%u 0x%llx-0x%llx %s raw=%08x,%08x,%08x\n", i, static_cast<unsigned long long>(w.base),
+               static_cast<unsigned long long>(w.limit), w.enabled ? "enabled" : "free", w.raw[0], w.raw[1], w.raw[2]);
     }
 }
 
@@ -533,7 +521,7 @@ void pci_log_devices() {
         if (d.pcie_cap) out += " pcie";
         if (d.rebar_cap) out.fmt(" rebar@0x%x", d.rebar_cap);
         out += "\n";
-        kwrite(out.c_str());
+        kwrite_buf(out.data(), out.size());
     }
 }
 
@@ -644,10 +632,8 @@ void pci_map_bar(Task* t, const PciDevice& d, uint32_t n, bool wc, abi::PciBar& 
         rc = dev_map_alloc(t, pa, bytes, attr, &va);
     }
     if (rc != abi::kErrOk) {
-        kern::String msg;
-        msg.fmt("[kern] pci %02x:%02x.%u bar%u: no device VA for %llu bytes\n", d.bus, d.slot, d.func, n,
-                static_cast<unsigned long long>(b.size));
-        kwrite(msg.c_str());
+        kwrite("[kern] pci %02x:%02x.%u bar%u: no device VA for %llu bytes\n", d.bus, d.slot, d.func, n,
+               static_cast<unsigned long long>(b.size));
         return;
     }
     uint32_t qflags = 0;

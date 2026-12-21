@@ -138,44 +138,31 @@ void kcons_reclaim() {
     if (owner >= 0) kcons_release(owner);
 }
 
-void kwrite(const char* s) {
+void kwrite(const char* fmt, ...) {
+    if (!fmt) return;
+    char buf[256];
     size_t len = 0;
-    while (s[len] != '\0') ++len;
-    kwrite_buf(s, len);
-}
-
-void kwrite_uint(uint64_t value) {
-    char buf[21];
-    size_t i = 0;
-    if (value == 0) {
-        buf[i++] = '0';
-    } else {
-        char rev[21];
-        size_t r = 0;
-        while (value > 0) {
-            rev[r++] = static_cast<char>('0' + (value % 10u));
-            value /= 10u;
+    auto flush = [&]() {
+        if (len > 0) {
+            kwrite_buf(buf, len);
+            len = 0;
         }
-        while (r > 0) buf[i++] = rev[--r];
-    }
-    kwrite_buf(buf, i);
-}
-
-void kwrite_hex(uint64_t value) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    char buf[20];
-    size_t len = 0;
-    buf[len++] = '0';
-    buf[len++] = 'x';
-    bool started = false;
-    for (int shift = 60; shift >= 0; shift -= 4) {
-        uint8_t nibble = static_cast<uint8_t>((value >> shift) & 0xf);
-        if (nibble != 0 || started || shift == 0) {
-            buf[len++] = kHex[nibble];
-            started = true;
+    };
+    auto emit = [&](const char* s, size_t n) {
+        while (n > 0) {
+            if (len == sizeof(buf)) flush();
+            const size_t space = sizeof(buf) - len;
+            const size_t take = n < space ? n : space;
+            for (size_t i = 0; i < take; ++i) buf[len++] = s[i];
+            s += take;
+            n -= take;
         }
-    }
-    kwrite_buf(buf, len);
+    };
+    va_list ap;
+    va_start(ap, fmt);
+    kern::vformat(emit, fmt, ap);
+    va_end(ap);
+    flush();
 }
 
 bool str_eq(const char* a, size_t a_len, const char* b) {
@@ -1240,9 +1227,7 @@ void init_limits(uint32_t cpus) {
         kwrite("[kern] not enough memory for the task table\n");
         g_hal->halt();
     }
-    kwrite("[kern] tasks: limit=");
-    kwrite_uint(static_cast<uint32_t>(limit));
-    kwrite("\n");
+    kwrite("[kern] tasks: limit=%zu\n", limit);
 }
 
 // Links the online threads of each core into a ring.
@@ -1260,11 +1245,7 @@ void link_smt_siblings() {
         ++cores;
     });
     if (cores == g_online_cpu_count) return;
-    kwrite("[smp] smt: cores=");
-    kwrite_uint(cores);
-    kwrite(" threads=");
-    kwrite_uint(g_online_cpu_count);
-    kwrite("\n");
+    kwrite("[smp] smt: cores=%u threads=%u\n", cores, g_online_cpu_count);
 }
 
 // Starts the CPUs one after another; each must answer an IPI before the scheduler may use it.
@@ -1279,11 +1260,7 @@ void start_secondary_cpus(const hal::HalOps& ops, const hal::BootInfo& boot) {
         return false;
     };
     auto report_failure = [](uint32_t c, const char* why) {
-        kwrite("[smp] cpu");
-        kwrite_uint(c);
-        kwrite(": ");
-        kwrite(why);
-        kwrite("\n");
+        kwrite("[smp] cpu%u: %s\n", c, why);
     };
     for (uint32_t c = 0; c < g_cpu_limit; ++c) {
         if (c == boot.boot_cpu_id) continue;
@@ -1317,15 +1294,17 @@ void start_secondary_cpus(const hal::HalOps& ops, const hal::BootInfo& boot) {
             abi::atomic_store_rel(&g_core1_online, 1u);
         }
     }
-    kwrite("[smp] online_cpus=");
-    kwrite_uint(g_online_cpu_count);
-    kwrite(" mask=");
-    cpuset_hex(g_online_cpus, [](char ch) { kwrite_buf(&ch, 1); });
+    char mask_buf[64];
+    size_t mask_len = 0;
+    cpuset_hex(g_online_cpus, [&](char ch) { if (mask_len + 1 < sizeof(mask_buf)) mask_buf[mask_len++] = ch; });
+    mask_buf[mask_len] = '\0';
     if (failed != 0) {
-        kwrite(" failed=");
-        kwrite_uint(failed);
+        kwrite("[smp] online_cpus=%u mask=%s failed=%u %s\n", g_online_cpu_count, mask_buf, failed,
+               ipi_all_ok ? "ipi_all=OK (symmetric SMP scheduler)" : "ipi_all=FAIL");
+    } else {
+        kwrite("[smp] online_cpus=%u mask=%s %s\n", g_online_cpu_count, mask_buf,
+               ipi_all_ok ? "ipi_all=OK (symmetric SMP scheduler)" : "ipi_all=FAIL");
     }
-    kwrite(ipi_all_ok ? " ipi_all=OK (symmetric SMP scheduler)\n" : " ipi_all=FAIL\n");
     link_smt_siblings();
 }
 
@@ -1340,9 +1319,7 @@ bool irq_without_source(uint32_t irq) {
             const uint32_t cmd = (cs & 0xFFFFu) | abi::kPciCmdIntxOff;
             g_hal->pci_write32(d.bus, d.slot, d.func, abi::kPciRegCommand, cmd);
             d.cmd = static_cast<uint16_t>(cmd);
-            kern::String out;
-            out.fmt("[kern] irq %u: switched off in %02x:%02x.%u, which has no driver for it\n", irq, d.bus, d.slot, d.func);
-            kwrite(out.c_str());
+            kwrite("[kern] irq %u: switched off in %02x:%02x.%u, which has no driver for it\n", irq, d.bus, d.slot, d.func);
         } else if (d.irq != irq) {
             continue; // the driver has kept the line it got at the start
         }
@@ -1550,13 +1527,8 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     g_clock_due = g_clock_start + g_tick_interval;
     if (g_hal->rtc_unix_secs) g_rtc_base_secs = g_hal->rtc_unix_secs();
 
-    kwrite("[kern] krnl booting on ");
-    kwrite(boot.arch_name);
-    kwrite(" (");
-    kwrite_uint(boot.word_bits);
-    kwrite("-bit) / ");
-    kwrite(boot.platform_name);
-    kwrite(" " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ")\n");
+    kwrite("[kern] krnl booting on %s (%u-bit) / %s " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ")\n",
+           boot.arch_name, boot.word_bits, boot.platform_name);
     if (ops.boot_report) ops.boot_report(kwrite_buf);
 
     g_pmm.init(boot.mem_regions, boot.mem_region_count, boot.phys_map_base, boot.cpu_count, boot.dma_limit);
@@ -1570,47 +1542,28 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     enumerate_device_tree();
     g_isa_dev_count = kern::isa::enumerate_isa_bus(g_isa_devs, kern::isa::kMaxIsaDevices, &g_isapnp_rd_port);
     if (g_dt_node_count > 0) {
-        kwrite("[kern] fdt: nodes=");
-        kwrite_uint(g_dt_node_count);
-        kwrite(" devs=");
-        kwrite_uint(g_dt_bus_devs.size());
-        kwrite("\n");
+        kwrite("[kern] fdt: nodes=%u devs=%zu\n", g_dt_node_count, g_dt_bus_devs.size());
     }
     if (boot.fb_phys != 0) {
-        kwrite("[kern] boot-fb: pa=0x");
-        kwrite_hex(boot.fb_phys);
-        kwrite(" ");
-        kwrite_uint(boot.fb_width);
-        kwrite("x");
-        kwrite_uint(boot.fb_height);
-        kwrite("x");
-        kwrite_uint(boot.fb_bpp);
-        kwrite("\n");
+        kwrite("[kern] boot-fb: pa=0x%llx %ux%ux%u\n", static_cast<unsigned long long>(boot.fb_phys),
+               boot.fb_width, boot.fb_height, boot.fb_bpp);
     }
     if (g_isa_dev_count > 0) {
-        kwrite("[kern] isa: devices=");
-        kwrite_uint(g_isa_dev_count);
         if (g_isapnp_rd_port != 0) {
-            kwrite(" isapnp_rd=");
-            kwrite_hex(g_isapnp_rd_port);
+            kwrite("[kern] isa: devices=%zu isapnp_rd=0x%x\n", g_isa_dev_count, static_cast<unsigned>(g_isapnp_rd_port));
+        } else {
+            kwrite("[kern] isa: devices=%zu\n", g_isa_dev_count);
         }
-        kwrite("\n");
     }
-    kwrite("[kern] pmm: regions=");
-    kwrite_uint(boot.mem_region_count);
-    kwrite(" usable_kib=");
-    kwrite_uint(g_pmm.total_usable_bytes() >> 10);
-    kwrite(" free_pages=");
-    kwrite_uint(g_pmm.free_pages());
-    kwrite(" cpus=");
-    kwrite_uint(boot.cpu_count);
     if (boot.blk_irq || boot.net_irq) {
-        kwrite(" blk_irq=");
-        kwrite_uint(boot.blk_irq);
-        kwrite(" net_irq=");
-        kwrite_uint(boot.net_irq);
+        kwrite("[kern] pmm: regions=%u usable_kib=%llu free_pages=%zu cpus=%u blk_irq=%u net_irq=%u\n",
+               boot.mem_region_count, static_cast<unsigned long long>(g_pmm.total_usable_bytes() >> 10),
+               g_pmm.free_pages(), boot.cpu_count, boot.blk_irq, boot.net_irq);
+    } else {
+        kwrite("[kern] pmm: regions=%u usable_kib=%llu free_pages=%zu cpus=%u\n",
+               boot.mem_region_count, static_cast<unsigned long long>(g_pmm.total_usable_bytes() >> 10),
+               g_pmm.free_pages(), boot.cpu_count);
     }
-    kwrite("\n");
 
     init_vdso_clock(boot);
     ops.register_callbacks(&g_callbacks);

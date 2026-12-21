@@ -422,10 +422,8 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                                 g_hal->pci_write32(d.bus, d.slot, d.func, static_cast<uint8_t>(reg + 4u),
                                                    static_cast<uint32_t>(d.bars[bn].addr >> 32));
                             }
-                            kern::String msg;
-                            msg.fmt("[kern] pci %02x:%02x.%u restored bar%u=0x%llx\n", d.bus, d.slot, d.func, bn,
-                                    static_cast<unsigned long long>(d.bars[bn].addr));
-                            kwrite(msg.c_str());
+                            kwrite("[kern] pci %02x:%02x.%u restored bar%u=0x%llx\n", d.bus, d.slot, d.func, bn,
+                                   static_cast<unsigned long long>(d.bars[bn].addr));
                         }
                         if (is_64) ++bn;
                     }

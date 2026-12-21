@@ -890,10 +890,8 @@ size_t dma_kept_pages(const DmaKeep& k) {
 }
 
 void log_dma_kept(const PciDevice& d, const DmaKeep& k, const char* what) {
-    kern::String out;
-    out.fmt("[kern] pci %02x:%02x.%u %s %llu KiB of driver #%u\n", d.bus, d.slot, d.func, what,
-            static_cast<unsigned long long>(dma_kept_pages(k)) * (g_boot->page_size / 1024u), k.pid);
-    kwrite(out.c_str());
+    kwrite("[kern] pci %02x:%02x.%u %s %llu KiB of driver #%u\n", d.bus, d.slot, d.func, what,
+           static_cast<unsigned long long>(dma_kept_pages(k)) * (g_boot->page_size / 1024u), k.pid);
 }
 
 // The device does no DMA any more.
