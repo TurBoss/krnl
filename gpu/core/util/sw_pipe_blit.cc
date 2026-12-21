@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/util/sw_pipe_priv.h"
+#include "core/util/sw_2d.h"
 #include "core/util/sw_2d_jit.h"
 
 namespace gpu::sw {
@@ -284,24 +285,58 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     const bool raw = dst.fmt == src.fmt && !linear && ns == 1;
     if (color && !raw && (!unpack || !pack_any(dst.fmt, probe, tmp))) return false;
 #if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
-    // Fast path for unscaled, non-mirrored same-format raw color blits using SIMD MemCopy JIT.
-    if (color && raw && !scaled && !scaled_y && b.dst[2] > b.dst[0] && b.src[2] > b.src[0] &&
-        b.dst[3] > b.dst[1] && b.src[3] > b.src[1]) {
-        const int64_t sx0 = floor_i64(ax.at(x0)), sy0 = floor_i64(ay.at(y0));
-        const int32_t rw = x1 - x0, rh = y1 - y0;
-        if (rw > 0 && rh > 0 && sx0 >= 0 && sx0 + rw <= sw && sy0 >= 0 && sy0 + rh <= sh) {
-            const size_t row_bytes = size_t(rw) * dbpp;
-            if (row_bytes >= 64) {
-                if (const sw2d::jit::CopyRowFn cfn = sw2d::jit::lookup_copy()) {
-                    const uint8_t* sbase = sb + uint64_t(sy0) * src.pitch + uint64_t(sx0) * sbpp;
-                    uint8_t* dbase = db + uint64_t(y0) * dst.pitch + uint64_t(x0) * dbpp;
-                    const bool back = dbase > sbase;
-                    for (int32_t i = 0; i < rh; ++i) {
-                        const int32_t r = back ? rh - 1 - i : i;
-                        cfn(dbase + uint64_t(r) * dst.pitch, sbase + uint64_t(r) * src.pitch, row_bytes);
+    // Fast path for unscaled, non-mirrored same-format raw color blits using SIMD MemCopy JIT,
+    // and scaled / format-converting color blits via sw2d::composite (4-core SMP + rivr JIT).
+    if (color && ns == 1 && !pipe::fmt_is_integer(src.fmt) && !pipe::fmt_is_integer(dst.fmt)) {
+        if (raw && !scaled && !scaled_y && b.dst[2] > b.dst[0] && b.src[2] > b.src[0] &&
+            b.dst[3] > b.dst[1] && b.src[3] > b.src[1]) {
+            const int64_t sx0 = floor_i64(ax.at(x0)), sy0 = floor_i64(ay.at(y0));
+            const int32_t rw = x1 - x0, rh = y1 - y0;
+            if (rw > 0 && rh > 0 && sx0 >= 0 && sx0 + rw <= sw && sy0 >= 0 && sy0 + rh <= sh) {
+                const size_t row_bytes = size_t(rw) * dbpp;
+                if (row_bytes >= 64) {
+                    if (const sw2d::jit::CopyRowFn cfn = sw2d::jit::lookup_copy()) {
+                        const uint8_t* sbase = sb + uint64_t(sy0) * src.pitch + uint64_t(sx0) * sbpp;
+                        uint8_t* dbase = db + uint64_t(y0) * dst.pitch + uint64_t(x0) * dbpp;
+                        const bool back = dbase > sbase;
+                        for (int32_t i = 0; i < rh; ++i) {
+                            const int32_t r = back ? rh - 1 - i : i;
+                            cfn(dbase + uint64_t(r) * dst.pitch, sbase + uint64_t(r) * src.pitch, row_bytes);
+                        }
+                        return true;
                     }
-                    return true;
                 }
+            }
+        }
+        auto to_fmt2d = [](PipeFmt f) -> abi::Fmt2d {
+            switch (f) {
+            case PipeFmt::kB8G8R8A8Unorm: return abi::Fmt2d::kArgb8888;
+            case PipeFmt::kR8G8B8A8Unorm: return abi::Fmt2d::kAbgr8888;
+            case PipeFmt::kB5G6R5Unorm: return abi::Fmt2d::kRgb565;
+            default: return abi::Fmt2d::kNative;
+            }
+        };
+        const abi::Fmt2d df2 = to_fmt2d(dst.fmt), sf2 = to_fmt2d(src.fmt);
+        const uintptr_t d0 = reinterpret_cast<uintptr_t>(db), d1 = d0 + uintptr_t(dh) * dst.pitch;
+        const uintptr_t s0 = reinterpret_cast<uintptr_t>(sb), s1 = s0 + uintptr_t(sh) * src.pitch;
+        const bool disjoint = d1 <= s0 || s1 <= d0;
+        if (df2 != abi::Fmt2d::kNative && sf2 != abi::Fmt2d::kNative && disjoint && x1 > x0 && y1 > y0) {
+            const double fx0 = ax.at(x0), fx1 = ax.at(x1 - 1);
+            const double fy0 = ay.at(y0), fy1 = ay.at(y1 - 1);
+            const bool sx_in = fx0 >= 0.0 && fx0 < sw && fx1 >= 0.0 && fx1 < sw;
+            const bool sy_in = fy0 >= 0.0 && fy0 < sh && fy1 >= 0.0 && fy1 < sh;
+            if (sx_in && sy_in) {
+                sw2d::Surf sD{db, uint32_t(dw), uint32_t(dh), dst.pitch, df2};
+                sw2d::Surf sS{const_cast<uint8_t*>(sb), uint32_t(sw), uint32_t(sh), src.pitch, sf2};
+                sw2d::Paint p{};
+                p.op = abi::CompOp::kSrc;
+                p.has_src = true;
+                if (linear) p.flags = abi::kCompLinear;
+                sw2d::Quad q{};
+                q.x = uint32_t(x0), q.y = uint32_t(y0), q.w = uint32_t(x1 - x0), q.h = uint32_t(y1 - y0);
+                q.s[0] = {fx0, ax.scale, 0, sw};
+                q.s[1] = {fy0, ay.scale, 0, sh};
+                if (sw2d::composite(sD, p, sS, {}, &q, 1)) return true;
             }
         }
     }

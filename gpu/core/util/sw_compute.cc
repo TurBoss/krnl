@@ -8,6 +8,7 @@
 #include "core/util/sw_fmt.h"
 #include "core/util/sw_mem.h"
 #include "core/util/sw_pipe.h"
+#include "core/util/sw_pool.h"
 #include "core/util/sw_tex.h"
 
 namespace gpu::sw {
@@ -98,6 +99,8 @@ struct Inputs {
     int32_t local = -1, group = -1, num = -1, global = -1, index = -1;
 };
 
+void mem_access(void* user, const ip::MemReq& q);
+
 void set_inputs(ip::Machine& m, const Inputs& in, const uint32_t* ls, const uint32_t* g, const uint32_t* ng,
                 uint32_t first, uint32_t threads) {
     for (uint32_t l = 0; l < ip::kLanes; ++l) {
@@ -172,6 +175,36 @@ bool dispatch(Run& r, const ip::Program* prog, const pipe::State& st, const uint
         const uint32_t left = threads - g * ip::kLanes;
         return left >= ip::kLanes ? ip::kAllLanes : (1u << left) - 1;
     };
+    const uint64_t total_wg = uint64_t{ng[0]} * ng[1] * ng[2];
+    const int nt = (!inf.barrier && total_wg >= 4) ? sw_pool::ncpus() : 1;
+    if (nt > 1) {
+        sw_pool::parallel(nt, [&](int tid) {
+            const uint64_t w0 = (uint64_t(tid) * total_wg) / uint64_t(nt);
+            const uint64_t w1 = (uint64_t(tid + 1) * total_wg) / uint64_t(nt);
+            if (w0 >= w1) return;
+            ip::Machine wm;
+            Vec<uint8_t> wshared;
+            if (!wm.clone_from(m) || !wshared.resize(inf.shared_bytes)) return;
+            StageMem wcs = r.cs;
+            wcs.shared = {wshared.data(), inf.shared_bytes};
+            wcs.m = &wm;
+            wm.set_mem(mem_access, &wcs);
+            const uint64_t nxy = uint64_t{ng[0]} * ng[1];
+            for (uint64_t wi = w0; wi < w1; ++wi) {
+                const uint32_t g3[3] = {
+                    static_cast<uint32_t>(wi % ng[0]),
+                    static_cast<uint32_t>((wi / ng[0]) % ng[1]),
+                    static_cast<uint32_t>(wi / nxy),
+                };
+                for (uint8_t& b : wshared) b = 0;
+                for (uint32_t g = 0; g < groups; ++g) {
+                    set_inputs(wm, in, ls, g3, ng, g * ip::kLanes, threads);
+                    wm.run(lanes(g), false);
+                }
+            }
+        });
+        return true;
+    }
     uint32_t g3[3];
     for (g3[2] = 0; g3[2] < ng[2]; ++g3[2])
         for (g3[1] = 0; g3[1] < ng[1]; ++g3[1])
@@ -255,8 +288,20 @@ void mem_access(void* user, const ip::MemReq& q) {
         case Op::kAtomG:
         case Op::kAtomS: {
             uint8_t* p = dword(q.op == Op::kAtomG ? cs.sb[q.unit] : cs.shared, a.v[0][l]);
-            const uint32_t old = p ? ld32(p) : 0;
-            if (p && w) st32(p, atom(q.atom, old, s.v[0][l], q.src[2]->v[0][l]));
+            uint32_t old = 0;
+            if (p) {
+                if (w && q.op == Op::kAtomG && (reinterpret_cast<uintptr_t>(p) & 3) == 0) {
+                    auto* ap = reinterpret_cast<uint32_t*>(p);
+                    old = __atomic_load_n(ap, __ATOMIC_RELAXED);
+                    for (;;) {
+                        const uint32_t nv = atom(q.atom, old, s.v[0][l], q.src[2]->v[0][l]);
+                        if (__atomic_compare_exchange_n(ap, &old, nv, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) break;
+                    }
+                } else {
+                    old = ld32(p);
+                    if (w) st32(p, atom(q.atom, old, s.v[0][l], q.src[2]->v[0][l]));
+                }
+            }
             d.v[0][l] = old;
             break;
         }

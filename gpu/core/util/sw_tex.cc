@@ -705,18 +705,74 @@ void tex_sample(void* stage, const TexReq& q) {
         (q.target == TexTarget::k2D || q.target == TexTarget::kRect)) {
         const bool rect = ti.rect || u.samp.unnormalized;
         const bool id_swz = u.tex.swizzle[0] == 0 && u.tex.swizzle[1] == 1 && u.tex.swizzle[2] == 2 && u.tex.swizzle[3] == 3;
-        if (q.op == Op::kTex && !u.compare && id_swz && u.samp.mip == PipeMipFilter::kNone &&
-            u.samp.min == u.samp.mag && u.lv[u.base_level].ok) {
-            const bool lin = u.samp.min == PipeFilter::kLinear;
-            if (detail::jit_rop::Tex2dFn tfn = detail::jit_rop::lookup_tex2d(u.tex.fmt, lin, u.wrap[0], u.wrap[1], rect)) {
-                const TexLevel& lv = u.lv[u.base_level];
-                alignas(16) float u4[4], v4[4], out4[16];
+        if (!u.compare && id_swz && u.lv[u.base_level].ok) {
+            alignas(16) float u4[4], v4[4];
+            if (q.op == Op::kTxp) {
+                for (uint32_t l = 0; l < 4; ++l) {
+                    const float iw = 1.0f / f(q.src[0]->v[3][l]);
+                    u4[l] = f(q.src[0]->v[0][l]) * iw;
+                    v4[l] = f(q.src[0]->v[1][l]) * iw;
+                }
+            } else {
                 __builtin_memcpy(u4, q.src[0]->v[0], 16);
                 __builtin_memcpy(v4, q.src[0]->v[1], 16);
-                detail::jit_rop::Tex2dArgs ta{u.base + lv.off, lv.w, lv.h, lv.pitch, u4, v4, out4};
-                tfn(&ta);
-                __builtin_memcpy(o.v, out4, 64);
-                return;
+            }
+            const TexLevel& b0 = u.lv[u.base_level];
+            float lod = 0.0f;
+            if (u.samp.mip != PipeMipFilter::kNone || u.samp.min != u.samp.mag) {
+                const float sx = rect ? 1.0f : static_cast<float>(b0.w);
+                const float sy = rect ? 1.0f : static_cast<float>(b0.h);
+                const float dux = (u4[1] - u4[0]) * sx, dvx = (v4[1] - v4[0]) * sy;
+                const float duy = (u4[2] - u4[0]) * sx, dvy = (v4[2] - v4[0]) * sy;
+                const float r2 = fm::max(dux * dux + dvx * dvx, duy * duy + dvy * dvy);
+                lod = (r2 > 0.0f ? 0.5f * fm::log2(r2) : -128.0f) + u.samp.lod_bias;
+            }
+            const bool lin = (lod <= 0.0f ? u.samp.mag : u.samp.min) == PipeFilter::kLinear;
+            if (detail::jit_rop::Tex2dFn tfn = detail::jit_rop::lookup_tex2d(u.tex.fmt, lin, u.wrap[0], u.wrap[1], rect)) {
+                if (u.samp.mip == PipeMipFilter::kNone || u.base_level == u.last_level) {
+                    alignas(16) float out4[16];
+                    detail::jit_rop::Tex2dArgs ta{u.base + b0.off, b0.w, b0.h, b0.pitch, u4, v4, out4};
+                    tfn(&ta);
+                    __builtin_memcpy(o.v, out4, 64);
+                    return;
+                }
+                const float cl = fm::clamp(lod, u.samp.min_lod, u.samp.max_lod);
+                const float max_d = static_cast<float>(u.last_level - u.base_level);
+                if (u.samp.mip == PipeMipFilter::kNearest) {
+                    const uint32_t lv_i = u.base_level + static_cast<uint32_t>(fm::clamp(fm::floor(cl + 0.5f), 0.0f, max_d));
+                    if (u.lv[lv_i].ok) {
+                        const TexLevel& lv = u.lv[lv_i];
+                        alignas(16) float out4[16];
+                        detail::jit_rop::Tex2dArgs ta{u.base + lv.off, lv.w, lv.h, lv.pitch, u4, v4, out4};
+                        tfn(&ta);
+                        __builtin_memcpy(o.v, out4, 64);
+                        return;
+                    }
+                } else {
+                    // Trilinear: reuse existing lookup_tex2d on both mip levels and lerp in 4-lane float.
+                    const float fl = fm::clamp(cl, 0.0f, max_d);
+                    const uint32_t d0 = static_cast<uint32_t>(fm::floor(fl));
+                    const uint32_t d1 = d0 < u.last_level - u.base_level ? d0 + 1 : d0;
+                    const float frac = fl - static_cast<float>(d0);
+                    if (u.lv[u.base_level + d0].ok && u.lv[u.base_level + d1].ok) {
+                        const TexLevel& lv0 = u.lv[u.base_level + d0];
+                        alignas(16) float out0[16];
+                        detail::jit_rop::Tex2dArgs ta0{u.base + lv0.off, lv0.w, lv0.h, lv0.pitch, u4, v4, out0};
+                        tfn(&ta0);
+                        if (d1 == d0 || frac <= 0.0f) {
+                            __builtin_memcpy(o.v, out0, 64);
+                            return;
+                        }
+                        const TexLevel& lv1 = u.lv[u.base_level + d1];
+                        alignas(16) float out1[16];
+                        detail::jit_rop::Tex2dArgs ta1{u.base + lv1.off, lv1.w, lv1.h, lv1.pitch, u4, v4, out1};
+                        tfn(&ta1);
+                        const float invf = 1.0f - frac;
+                        for (uint32_t k = 0; k < 16; ++k) out0[k] = out0[k] * invf + out1[k] * frac;
+                        __builtin_memcpy(o.v, out0, 64);
+                        return;
+                    }
+                }
             }
         }
         return tex_quad(u, rect, q);
