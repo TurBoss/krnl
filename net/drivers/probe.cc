@@ -182,9 +182,13 @@ struct Scan {
             }
             return true;
         }, abi::kPlatformBcmGenet);
+        // The platform device index includes unrelated devices (MMC, GPU, ...);
+        // the GMAC hardware unit is numbered among the GMAC platform devices.
+        uint32_t gmac_unit = 0;
         usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& dev) {
+            const uint32_t unit = gmac_unit++;
             if (!known(NicBus::kPlatform, i + 1u)) {
-                if (NicDev* nic = probe_starfive_gmac(ring, dev, i)) add(nic, NicBus::kPlatform, i + 1u);
+                if (NicDev* nic = probe_starfive_gmac(ring, dev, unit)) add(nic, NicBus::kPlatform, i + 1u);
             }
             return true;
         }, abi::kPlatformStarFiveGmac);
