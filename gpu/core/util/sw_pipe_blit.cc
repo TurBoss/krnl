@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/util/sw_pipe_priv.h"
+#include "core/util/sw_2d_jit.h"
 
 namespace gpu::sw {
 
@@ -11,7 +12,18 @@ using namespace detail;
 namespace {
 
 void fill_rows(uint8_t* base, uint32_t pitch, const Rect32& r, uint32_t bpp, const uint8_t* px, const uint8_t* wm, bool full) {
-    const uint32_t n = r.x1 > r.x0 ? uint32_t(r.x1 - r.x0) * bpp : 0, vec = 16 % bpp ? 0 : n & ~15u;
+    const uint32_t w = r.x1 > r.x0 ? uint32_t(r.x1 - r.x0) : 0;
+#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
+    if (full && w >= 16 && (bpp == 1 || bpp == 2 || bpp == 4)) {
+        if (const sw2d::jit::FillRowFn fn = sw2d::jit::lookup_fill(static_cast<uint8_t>(bpp))) {
+            uint32_t pix = 0;
+            __builtin_memcpy(&pix, px, bpp);
+            for (int32_t y = r.y0; y < r.y1; ++y) fn(base + uint64_t(y) * pitch + uint64_t(r.x0) * bpp, pix, w);
+            return;
+        }
+    }
+#endif
+    const uint32_t n = w * bpp, vec = 16 % bpp ? 0 : n & ~15u;
     VU v, keep;
     for (uint32_t i = 0; i < 16; ++i) {
         reinterpret_cast<uint8_t*>(&v)[i] = px[i % bpp] & wm[i % bpp];

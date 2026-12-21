@@ -4,9 +4,7 @@
 
 #include "core/util/sw_pipe_priv.h"
 #include "core/util/sw_pipe_rast_jit.h"
-
-#include <pthread.h>
-#include <unistd.h>
+#include "core/util/sw_pool.h"
 
 namespace gpu::sw::detail {
 
@@ -554,15 +552,11 @@ void Ctx::raster(Tri& t) {
         }
     };
 
-    // SMP band-parallel rasterization for large triangles: disjoint 2-pixel-aligned Y bands
-    // eliminate all framebuffer/depth-buffer races without locks.
-    static int32_t cached_ncpus = 0;
-    if (!cached_ncpus) {
-        const long n = sysconf(_SC_NPROCESSORS_ONLN);
-        cached_ncpus = n > 4 ? 4 : (n > 1 ? static_cast<int32_t>(n) : 1);
-    }
+    // SMP band-parallel rasterization via persistent worker pool: disjoint 2-pixel-aligned Y bands
+    // eliminate all framebuffer/depth-buffer races with ~1 us dispatch latency.
+    const int32_t nt = sw_pool::ncpus();
     const int32_t n_qrows = ((py1 - oy) >> 1) + 1;
-    const bool can_smp = cached_ncpus > 1 && n_qrows >= 32 && (px1 - px0 + 1) >= 64 && !progress && !samples && !fs_count && (!fsp || !ip::info(fsp).stores);
+    const bool can_smp = nt > 1 && n_qrows >= 16 && (px1 - px0 + 1) >= 32 && !progress && !samples && !fs_count && (!fsp || !ip::info(fsp).stores);
     if (!can_smp) {
         run_band(oy, py1, fsm, frags, true);
         return;
@@ -601,52 +595,26 @@ void Ctx::raster(Tri& t) {
         }
     };
 
-    struct BandJob {
-        decltype(run_band)* fn;
-        const Ctx* ctx;
-        const Setup* s;
-        int32_t y0, y1;
-        ip::Machine wf;
+    // Reuse persistent worker Machines to avoid per-triangle heap allocation.
+    static ip::Machine pool_wf[sw_pool::kMaxThreads];
+    sw_pool::parallel(nt, [&](int tid) {
+        const int32_t r0 = (tid * n_qrows) / nt;
+        const int32_t r1 = ((tid + 1) * n_qrows) / nt - 1;
+        if (r0 > r1) return;
+        const int32_t by0 = oy + 2 * r0;
+        const int32_t by1 = oy + 2 * r1;
+        if (tid == 0) {
+            run_band(by0, by1, fsm, frags, true);
+            return;
+        }
         Frags wfrags{};
-        WorkerInterpCtx ictx{};
-        pthread_t tid{};
-        bool spawned = false;
-    };
-    const int32_t nt = cached_ncpus;
-    BandJob jobs[4];
-    for (int32_t i = 1; i < nt; ++i) {
-        const int32_t r0 = (i * n_qrows) / nt;
-        const int32_t r1 = ((i + 1) * n_qrows) / nt - 1;
-        if (r0 > r1) continue;
-        jobs[i].fn = &run_band;
-        jobs[i].ctx = this;
-        jobs[i].s = &s;
-        jobs[i].y0 = oy + 2 * r0;
-        jobs[i].y1 = oy + 2 * r1;
-        if (!fsp || jobs[i].wf.clone_from(fsm)) {
-            if (fsp) {
-                jobs[i].ictx = {this, &s, &jobs[i].wfrags, &jobs[i].wf};
-                jobs[i].wf.set_interp(worker_interp_fn, &jobs[i].ictx);
-            }
-            auto entry = [](void* arg) -> void* {
-                auto* j = static_cast<BandJob*>(arg);
-                (*j->fn)(j->y0, j->y1, j->wf, j->wfrags, false);
-                return nullptr;
-            };
-            if (pthread_create(&jobs[i].tid, nullptr, entry, &jobs[i]) == 0) jobs[i].spawned = true;
+        ip::Machine& wf = pool_wf[tid];
+        if (!fsp || wf.clone_from(fsm)) {
+            WorkerInterpCtx ictx{this, &s, &wfrags, &wf};
+            if (fsp) wf.set_interp(worker_interp_fn, &ictx);
+            run_band(by0, by1, wf, wfrags, false);
         }
-    }
-
-    // Main thread executes band 0 (and any band that failed to spawn).
-    const int32_t r0_end = n_qrows / nt - 1;
-    if (r0_end >= 0) run_band(oy, oy + 2 * r0_end, fsm, frags, true);
-    for (int32_t i = 1; i < nt; ++i) {
-        if (jobs[i].spawned) {
-            pthread_join(jobs[i].tid, nullptr);
-        } else if (jobs[i].fn) {
-            run_band(jobs[i].y0, jobs[i].y1, fsm, frags, true);
-        }
-    }
+    });
 }
 
 // Depth is clamped for the test and the buffer only, gl_FragCoord.z is not (GL 4.6 section 17.3.6)

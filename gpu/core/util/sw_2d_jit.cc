@@ -381,7 +381,63 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
 
     ::Inst* iSlot = B.slot(sizeof(size_t), sizeof(size_t));
     B.storeRaw(sizeof(size_t), iSlot, B.c(0));
-    B.br(bLoop);
+
+    // Explicit 4-pixel IT_V32 SIMD fast path for 1:1 premultiplied ARGB8888 Over ARGB8888/XRGB8888.
+    const bool simdOver4 = (T.features & FT_VEC) && T.vec.width(IT_V32) == 16 && !T.bigEndian &&
+                           op == CompOp::kOver && hasSrc && !hasMask && !modColor && !straightSrc &&
+                           !srcSampled && !srcLinear && !textBg &&
+                           (dst_fmt == Fmt2d::kArgb8888 || dst_fmt == Fmt2d::kXrgb8888) &&
+                           src_fmt == Fmt2d::kArgb8888;
+    if (simdOver4) {
+        Block* bVLoop = f->newBlock();
+        Block* bVBody = f->newBlock();
+        ::Inst* vl = f->newInst(::Op::VLen, IT_W, bEntry, IRFunc::zeroLoc, B.c(4));
+        vl->imm = 4;
+        B.add(vl);
+        auto vsplat = [&](int64_t val) { return B.add(f->newInst(::Op::VSplat, IT_V32, bEntry, IRFunc::zeroLoc, B.c(val))); };
+        ::Inst* vFF = vsplat(0xff);
+        ::Inst* v128 = vsplat(128);
+        B.br(bVLoop);
+
+        B.bb = bVLoop;
+        ::Inst* vi = B.loadRaw(sizeof(size_t), iSlot);
+        B.condBr(B.op2(::Op::LeU, B.op2(::Op::Add, vi, B.c(4)), nWord), bVBody, bLoop);
+
+        B.bb = bVBody;
+        ::Inst* off = B.op2(::Op::Shl, vi, B.c(2));
+        ::Inst* dAddr = B.op2(::Op::Add, dstRow, off);
+        ::Inst* sAddr = B.op2(::Op::Add, src0Row, off);
+        ::Inst* vs = f->newInst(::Op::VLoad, IT_V32, bVBody, IRFunc::zeroLoc, sAddr, vl);
+        vs->size = 4;
+        B.add(vs);
+        ::Inst* vd = f->newInst(::Op::VLoad, IT_V32, bVBody, IRFunc::zeroLoc, dAddr, vl);
+        vd->size = 4;
+        B.add(vd);
+        auto vop2 = [&](::Op o, ::Inst* a, ::Inst* b) { return B.add(f->newInst(o, IT_V32, bVBody, IRFunc::zeroLoc, a, b)); };
+        ::Inst* sa = vop2(::Op::ShrL, vs, B.c(24));
+        ::Inst* invA = vop2(::Op::Sub, vFF, sa);
+        ::Inst* vOut = nullptr;
+        const int nch = dst_fmt == Fmt2d::kArgb8888 ? 4 : 3;
+        for (int c = 0; c < nch; ++c) {
+            const int sh = c * 8;
+            ::Inst* sc = sh ? vop2(::Op::And, vop2(::Op::ShrL, vs, B.c(sh)), vFF) : vop2(::Op::And, vs, vFF);
+            ::Inst* dc = sh ? vop2(::Op::And, vop2(::Op::ShrL, vd, B.c(sh)), vFF) : vop2(::Op::And, vd, vFF);
+            ::Inst* t = vop2(::Op::Add, vop2(::Op::Mul, dc, invA), v128);
+            ::Inst* scaled = vop2(::Op::ShrL, vop2(::Op::Add, t, vop2(::Op::ShrL, t, B.c(8))), B.c(8));
+            ::Inst* sum = vop2(::Op::Add, sc, scaled);
+            ::Inst* over = vop2(::Op::LtS, vFF, sum);
+            ::Inst* clamped = B.add(f->newInst(::Op::Select, IT_V32, bVBody, IRFunc::zeroLoc, over, vFF, sum));
+            ::Inst* placed = sh ? vop2(::Op::Shl, clamped, B.c(sh)) : clamped;
+            vOut = c == 0 ? placed : vop2(::Op::Or, vOut, placed);
+        }
+        ::Inst* vst = f->newInst(::Op::VStore, IT_VOID, bVBody, IRFunc::zeroLoc, dAddr, vOut, vl);
+        vst->size = 4;
+        B.add(vst);
+        B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, vi, B.c(4)));
+        B.br(bVLoop);
+    } else {
+        B.br(bLoop);
+    }
 
     B.bb = bLoop;
     ::Inst* idx = B.loadRaw(sizeof(size_t), iSlot);
@@ -721,65 +777,9 @@ CopyRowFn lookup_copy() {
     srcArg->imm = 1;
     ::Inst* lenArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     lenArg->imm = 2;
-
-    const bool useVec = (T->features & FT_VEC) && T->vec.width(IT_V32) == 16 && !T->bigEndian;
-    if (useVec) {
-        // 16-byte SIMD copy loop using IT_V32 VLoad/VStore, followed by 8-byte/1-byte tail.
-        ::Inst* pDstSlot = B.slot(sizeof(void*), sizeof(void*));
-        ::Inst* pSrcSlot = B.slot(sizeof(void*), sizeof(void*));
-        ::Inst* remSlot = B.slot(sizeof(void*), sizeof(void*));
-        B.storeRaw(sizeof(void*), pDstSlot, dstArg);
-        B.storeRaw(sizeof(void*), pSrcSlot, srcArg);
-        B.storeRaw(sizeof(void*), remSlot, lenArg);
-
-        ::Inst* vl = f->newInst(::Op::VLen, IT_W, bEntry, IRFunc::zeroLoc, B.c(4));
-        vl->imm = 4;
-        B.add(vl);
-
-        Block* bVecCond = f->newBlock();
-        Block* bVecBody = f->newBlock();
-        Block* bTailCond = f->newBlock();
-        Block* bTailBody = f->newBlock();
-        Block* bDone = f->newBlock();
-        B.br(bVecCond);
-
-        B.bb = bVecCond;
-        ::Inst* remV = B.loadRaw(sizeof(void*), remSlot);
-        B.condBr(B.op2(::Op::LeU, B.c(16), remV), bVecBody, bTailCond);
-
-        B.bb = bVecBody;
-        ::Inst* dP = B.loadRaw(sizeof(void*), pDstSlot);
-        ::Inst* sP = B.loadRaw(sizeof(void*), pSrcSlot);
-        ::Inst* vld = f->newInst(::Op::VLoad, IT_V32, bVecBody, IRFunc::zeroLoc, sP, vl);
-        vld->size = 4;
-        B.add(vld);
-        ::Inst* vst = f->newInst(::Op::VStore, IT_VOID, bVecBody, IRFunc::zeroLoc, dP, vld, vl);
-        vst->size = 4;
-        B.add(vst);
-        B.storeRaw(sizeof(void*), pDstSlot, B.ptrAdd(dP, 16));
-        B.storeRaw(sizeof(void*), pSrcSlot, B.ptrAdd(sP, 16));
-        B.storeRaw(sizeof(void*), remSlot, B.op2(::Op::Sub, remV, B.c(16)));
-        B.br(bVecCond);
-
-        B.bb = bTailCond;
-        ::Inst* remT = B.loadRaw(sizeof(void*), remSlot);
-        B.condBr(B.op2(::Op::Ne, remT, B.c(0)), bTailBody, bDone);
-
-        B.bb = bTailBody;
-        ::Inst* dT = B.loadRaw(sizeof(void*), pDstSlot);
-        ::Inst* sT = B.loadRaw(sizeof(void*), pSrcSlot);
-        B.storeRaw(1, dT, B.loadRaw(1, sT));
-        B.storeRaw(sizeof(void*), pDstSlot, B.ptrAdd(dT, 1));
-        B.storeRaw(sizeof(void*), pSrcSlot, B.ptrAdd(sT, 1));
-        B.storeRaw(sizeof(void*), remSlot, B.op2(::Op::Sub, remT, B.c(1)));
-        B.br(bTailCond);
-
-        B.bb = bDone;
-        B.add(f->newInst(::Op::Ret, IT_VOID, bDone));
-    } else {
-        B.add(f->newInst(::Op::MemCopy, IT_VOID, bEntry, IRFunc::zeroLoc, dstArg, srcArg, lenArg));
-        B.add(f->newInst(::Op::Ret, IT_VOID, bEntry));
-    }
+    // rivr's expandMemCopy lowers Op::MemCopy to a 16-byte SIMD VLoad/VStore loop + byte tail.
+    B.add(f->newInst(::Op::MemCopy, IT_VOID, bEntry, IRFunc::zeroLoc, dstArg, srcArg, lenArg));
+    B.add(f->newInst(::Op::Ret, IT_VOID, bEntry));
 
     CompileOptions opt;
     opt.optLevel = 2;

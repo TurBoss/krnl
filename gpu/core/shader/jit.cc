@@ -471,8 +471,9 @@ struct Builder {
     }
     Lane4 f2iBits(const Lane4& x) {
         if (use_vec) {
-            storeF(scratch, x);
-            return loadI(scratch);
+            Lane4 r;
+            r.v[0] = op1(::Op::Bitcast, IT_V32, x.v[0]);
+            return r;
         }
         Lane4 r;
         for (int l = 0; l < 4; ++l) r.v[l] = op1(::Op::Bitcast, IT_W, x.v[l]);
@@ -480,8 +481,9 @@ struct Builder {
     }
     Lane4 i2fBits(const Lane4& x) {
         if (use_vec) {
-            storeI(scratch, x);
-            return loadF(scratch);
+            Lane4 r;
+            r.v[0] = op1(::Op::Bitcast, IT_VF32, x.v[0]);
+            return r;
         }
         Lane4 r;
         for (int l = 0; l < 4; ++l) r.v[l] = op1(::Op::Bitcast, IT_F32, x.v[l]);
@@ -523,8 +525,7 @@ struct Builder {
     Lane4 iCmp(::Op op, bool isSigned, const Lane4& a, const Lane4& b) {
         if (use_vec) {
             Lane4 r;
-            if (op == ::Op::Ne) r.v[0] = op1(::Op::Not, IT_V32, op2(::Op::Eq, IT_V32, a.v[0], b.v[0]));
-            else r.v[0] = op2(op, IT_V32, a.v[0], b.v[0]);
+            r.v[0] = op2(op, IT_V32, a.v[0], b.v[0]);
             return r;
         }
         Lane4 r;
@@ -548,6 +549,12 @@ struct Builder {
         return r;
     }
     Lane4 selectI(const Lane4& mask, const Lane4& tv, const Lane4& fv) {
+        if (use_vec) {
+            Lane4 r;
+            ::Inst* i = f->newInst(::Op::Select, IT_V32, bb, IRFunc::zeroLoc, mask.v[0], tv.v[0], fv.v[0]);
+            r.v[0] = add(i);
+            return r;
+        }
         Lane4 r;
         for (uint32_t l = 0; l < nslots(); ++l) {
             ::Inst* a = op2(::Op::And, ity(), mask.v[l], tv.v[l]);
@@ -1210,7 +1217,10 @@ static bool emit_shader(IRModule& M, bool use_vec, bool has_fround, bool is64, c
             case gpu::shader::Op::kRcp:
                 writeF = true;
                 for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) resF[c] = B.fOp2(::Op::FDiv, getVfOne(), fetchF(in.src[0], c, mods));
+                    if (dm >> c & 1) {
+                        resF[c] = B.fOp2(::Op::FDiv, getVfOne(), fetchF(in.src[0], c, mods));
+                        if (use_vec) resF[c].v[0]->aux = 1;
+                    }
                 break;
 
             case gpu::shader::Op::kSqrt:
@@ -1222,7 +1232,10 @@ static bool emit_shader(IRModule& M, bool use_vec, bool has_fround, bool is64, c
             case gpu::shader::Op::kRsq:
                 writeF = true;
                 for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) resF[c] = B.fOp2(::Op::FDiv, getVfOne(), B.fOp1(::Op::FSqrt, fetchF(in.src[0], c, mods)));
+                    if (dm >> c & 1) {
+                        resF[c] = B.fOp2(::Op::FDiv, getVfOne(), B.fOp1(::Op::FSqrt, fetchF(in.src[0], c, mods)));
+                        if (use_vec) resF[c].v[0]->aux = 1;
+                    }
                 break;
             case gpu::shader::Op::kExp2:
                 writeF = true;

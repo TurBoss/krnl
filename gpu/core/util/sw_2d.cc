@@ -5,6 +5,7 @@
 #include "core/util/sw_2d.h"
 #include "abi/endian.h"
 #include "core/util/sw_2d_jit.h"
+#include "core/util/sw_pool.h"
 #include "core/vec.h"
 
 namespace gpu::sw2d {
@@ -208,7 +209,16 @@ void fill(const Surf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_
 #if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
     if (w >= 16 && (bytes == 1 || bytes == 2 || bytes == 4)) {
         if (const jit::FillRowFn fn = jit::lookup_fill(static_cast<uint8_t>(bytes))) {
-            for (uint32_t r = 0; r < h; ++r) fn(at(d, x, y + r), pixel, w);
+            const int nt = (uint64_t{w} * h >= 65536 && h >= 32) ? sw_pool::ncpus() : 1;
+            if (nt > 1) {
+                sw_pool::parallel(nt, [&](int tid) {
+                    const uint32_t r0 = (uint32_t(tid) * h) / uint32_t(nt);
+                    const uint32_t r1 = (uint32_t(tid + 1) * h) / uint32_t(nt);
+                    for (uint32_t r = r0; r < r1; ++r) fn(at(d, x, y + r), pixel, w);
+                });
+            } else {
+                for (uint32_t r = 0; r < h; ++r) fn(at(d, x, y + r), pixel, w);
+            }
             return;
         }
     }
@@ -237,13 +247,25 @@ void copy(const Surf& d, uint32_t dx, uint32_t dy, const Surf& s, uint32_t sx, u
     const uintptr_t sa0 = reinterpret_cast<uintptr_t>(at(s, sx, sy));
     const bool back = da0 > sa0;
 #if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
-    // Non-overlapping fast path using rivr JIT MemCopy (rep movsb / SIMD block copy).
+    // Non-overlapping fast path using rivr JIT SIMD MemCopy.
     const uintptr_t dist0 = back ? da0 - sa0 : sa0 - da0;
     if (n >= 64 && dist0 >= n) {
         if (const jit::CopyRowFn fn = jit::lookup_copy()) {
-            for (uint32_t i = 0; i < h; ++i) {
-                const uint32_t r = back ? h - 1 - i : i;
-                fn(at(d, dx, dy + r), at(s, sx, sy + r), n);
+            const uintptr_t d_end = da0 + uintptr_t{h} * d.pitch;
+            const uintptr_t s_end = sa0 + uintptr_t{h} * s.pitch;
+            const bool disjoint = d_end <= sa0 || s_end <= da0;
+            const int nt = (disjoint && uint64_t{n} * h >= 262144 && h >= 32) ? sw_pool::ncpus() : 1;
+            if (nt > 1) {
+                sw_pool::parallel(nt, [&](int tid) {
+                    const uint32_t r0 = (uint32_t(tid) * h) / uint32_t(nt);
+                    const uint32_t r1 = (uint32_t(tid + 1) * h) / uint32_t(nt);
+                    for (uint32_t r = r0; r < r1; ++r) fn(at(d, dx, dy + r), at(s, sx, sy + r), n);
+                });
+            } else {
+                for (uint32_t i = 0; i < h; ++i) {
+                    const uint32_t r = back ? h - 1 - i : i;
+                    fn(at(d, dx, dy + r), at(s, sx, sy + r), n);
+                }
             }
             return;
         }
@@ -342,42 +364,54 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
 
         const uint32_t col8 = px_to_argb8888(c);
         const Fmt2dInfo& mf = fmt2d(mask.fmt);
-        for (uint32_t y = 0; y < q->h; ++y) {
-            jit::SpanArgs args{};
-            args.dst = at(d, q->x, q->y + y);
-            args.color = col8;
-            args.n = q->w;
-            if (p.has_src) {
-                if (src1to1) {
-                    args.src0 = sf.bpp == 1 ? src.p + size_t{uy + y} * src.pitch : at(src, ux, uy + y);
-                    args.src_x0 = ux;
-                } else {
-                    const Tap sy = tap(q->s[1], y, linear);
-                    args.src0 = src.p + size_t{sy.i0} * src.pitch;
-                    args.src1 = src.p + size_t{sy.i1} * src.pitch;
-                    args.s_u0 = s_u0;
-                    args.s_du = s_du;
-                    args.s_lo = q->s[0].lo;
-                    args.s_hi = q->s[0].hi;
-                    args.sy_f = sy.f;
+        auto run_rows = [&](uint32_t y0, uint32_t y1) {
+            for (uint32_t y = y0; y < y1; ++y) {
+                jit::SpanArgs args{};
+                args.dst = at(d, q->x, q->y + y);
+                args.color = col8;
+                args.n = q->w;
+                if (p.has_src) {
+                    if (src1to1) {
+                        args.src0 = sf.bpp == 1 ? src.p + size_t{uy + y} * src.pitch : at(src, ux, uy + y);
+                        args.src_x0 = ux;
+                    } else {
+                        const Tap sy = tap(q->s[1], y, linear);
+                        args.src0 = src.p + size_t{sy.i0} * src.pitch;
+                        args.src1 = src.p + size_t{sy.i1} * src.pitch;
+                        args.s_u0 = s_u0;
+                        args.s_du = s_du;
+                        args.s_lo = q->s[0].lo;
+                        args.s_hi = q->s[0].hi;
+                        args.sy_f = sy.f;
+                    }
                 }
-            }
-            if (p.has_mask) {
-                if (msk1to1) {
-                    args.msk0 = mf.bpp == 1 ? mask.p + size_t{my0 + y} * mask.pitch : at(mask, mx0, my0 + y);
-                    args.msk_x0 = mx0;
-                } else {
-                    const Tap my = tap(q->m[1], y, mlin);
-                    args.msk0 = mask.p + size_t{my.i0} * mask.pitch;
-                    args.msk1 = mask.p + size_t{my.i1} * mask.pitch;
-                    args.m_u0 = m_u0;
-                    args.m_du = m_du;
-                    args.m_lo = q->m[0].lo;
-                    args.m_hi = q->m[0].hi;
-                    args.my_f = my.f;
+                if (p.has_mask) {
+                    if (msk1to1) {
+                        args.msk0 = mf.bpp == 1 ? mask.p + size_t{my0 + y} * mask.pitch : at(mask, mx0, my0 + y);
+                        args.msk_x0 = mx0;
+                    } else {
+                        const Tap my = tap(q->m[1], y, mlin);
+                        args.msk0 = mask.p + size_t{my.i0} * mask.pitch;
+                        args.msk1 = mask.p + size_t{my.i1} * mask.pitch;
+                        args.m_u0 = m_u0;
+                        args.m_du = m_du;
+                        args.m_lo = q->m[0].lo;
+                        args.m_hi = q->m[0].hi;
+                        args.my_f = my.f;
+                    }
                 }
+                span(&args);
             }
-            span(&args);
+        };
+        const int nt = (uint64_t{q->w} * q->h >= 65536 && q->h >= 32) ? sw_pool::ncpus() : 1;
+        if (nt > 1) {
+            sw_pool::parallel(nt, [&](int tid) {
+                const uint32_t y0 = (uint32_t(tid) * q->h) / uint32_t(nt);
+                const uint32_t y1 = (uint32_t(tid + 1) * q->h) / uint32_t(nt);
+                run_rows(y0, y1);
+            });
+        } else {
+            run_rows(0, q->h);
         }
 #else
         if ((p.has_src && !sx.resize(q->w)) || (p.has_mask && !mx.resize(q->w))) return false;

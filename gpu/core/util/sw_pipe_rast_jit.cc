@@ -218,7 +218,6 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
     // 4-lane IT_VF32 SIMD fast path for full-quad coverage (mask == 0xf) when FT_VEC is available.
     if (useVec) {
         ::Inst* quadScratch = B.slot(16, 16);
-        ::Inst* chScratch = B.slot(16, 16);
         Block* bSimd = f->newBlock();
         Block* bScalar = f->newBlock();
         B.condBr(B.op2(::Op::Eq, IT_W, maskArg, B.c64(0xf)), bSimd, bScalar);
@@ -232,38 +231,45 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
             i->size = 4;
             return B.add(i);
         };
-        auto vstoreF = [&](::Inst* addr, ::Inst* val) {
+        auto vloadI = [&](::Inst* addr) {
+            ::Inst* i = f->newInst(::Op::VLoad, IT_V32, bSimd, IRFunc::zeroLoc, addr, vl);
+            i->size = 4;
+            return B.add(i);
+        };
+        auto vstoreI = [&](::Inst* addr, ::Inst* val) {
             ::Inst* i = f->newInst(::Op::VStore, IT_VOID, bSimd, IRFunc::zeroLoc, addr, val, vl);
             i->size = 4;
             B.add(i);
         };
         auto vsplatF = [&](::Inst* sc) { return B.op1(::Op::VSplat, IT_VF32, sc); };
+        auto vsplatI = [&](int64_t val) { return B.op1(::Op::VSplat, IT_V32, B.c64(val)); };
         ::Inst* vf0 = vsplatF(B.cf32(0.0f));
         ::Inst* vf1 = vsplatF(B.cf32(1.0f));
         ::Inst* vf255 = vsplatF(B.cf32(255.0f));
         ::Inst* vfHalf = vsplatF(B.cf32(0.5f));
+        ::Inst* viFF = vsplatI(0xff);
         auto vclamp01 = [&](::Inst* v) { return B.op2(::Op::FMax, IT_VF32, vf0, B.op2(::Op::FMin, IT_VF32, vf1, v)); };
 
         ::Inst* vs[4];
         for (int c = 0; c < 4; ++c) vs[c] = vclamp01(vloadF(B.ptrAdd(colPtr, c * 16)));
 
         if (blendEn) {
-            // Load 2x2 destination quad (2 x 8 bytes) into quadScratch and unpack 4 lanes per channel.
+            // Load 2x2 destination quad (2 x 8 bytes) into quadScratch and unpack all 4 lanes in SIMD.
             ::Inst* row1 = B.op2(::Op::Add, IT_W, pxBase, pitch);
             B.storeRaw(8, quadScratch, B.loadRaw(IT_W, 8, pxBase));
             B.storeRaw(8, B.ptrAdd(quadScratch, 8), B.loadRaw(IT_W, 8, row1));
+            ::Inst* vDst = vloadI(quadScratch);
             ::Inst* vd[4];
             const int shifts[4] = {rShift, 8, bShift, 24};
             ::Inst* vfInv255 = vsplatF(B.cf32(1.0f / 255.0f));
             for (int c = 0; c < 4; ++c) {
-                for (int l = 0; l < 4; ++l) {
-                    ::Inst* w = B.loadRaw(IT_W, 4, B.ptrAdd(quadScratch, l * 4));
-                    ::Inst* ch = shifts[c] ? B.op2(::Op::ShrL, IT_W, w, B.c64(shifts[c])) : w;
-                    B.storeRaw(4, B.ptrAdd(chScratch, l * 4), B.op2(::Op::And, IT_W, ch, B.c64(0xff)));
+                if (c == 3 && !hasAlpha) {
+                    vd[c] = vf1;
+                    continue;
                 }
-                ::Inst* vi = f->newInst(::Op::VLoad, IT_V32, bSimd, IRFunc::zeroLoc, chScratch, vl);
-                vi->size = 4;
-                ::Inst* cv = f->newInst(::Op::IToF, IT_VF32, bSimd, IRFunc::zeroLoc, B.add(vi));
+                ::Inst* ch = shifts[c] ? B.op2(::Op::ShrL, IT_V32, vDst, B.c64(shifts[c])) : vDst;
+                ch = B.op2(::Op::And, IT_V32, ch, viFF);
+                ::Inst* cv = f->newInst(::Op::IToF, IT_VF32, bSimd, IRFunc::zeroLoc, ch);
                 cv->sign = true;
                 vd[c] = B.op2(::Op::FMul, IT_VF32, B.add(cv), vfInv255);
             }
@@ -318,19 +324,23 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
             for (int c = 0; c < 4; ++c) vs[c] = vclamp01(vout[c]);
         }
 
-        // Scale to [0..255] in 4-lane SIMD and pack 4 pixels into quadScratch, then 2x64-bit stores.
-        ::Inst* packed[4] = {};
+        // Scale to [0..255] and pack all 4 pixels completely in SIMD registers (FToI + Shl + Or).
+        ::Inst* vPack = nullptr;
+        const int pShifts[4] = {rShift, 8, bShift, 24};
         for (int c = 0; c < 4; ++c) {
-            ::Inst* sc = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, vs[c], vf255), vfHalf);
-            vstoreF(chScratch, sc);
-            const int sh = c == 0 ? rShift : c == 1 ? 8 : c == 2 ? bShift : 24;
-            for (int l = 0; l < 4; ++l) {
-                ::Inst* ch = B.op2(::Op::And, IT_W, B.f2i(B.loadRaw(IT_F32, 4, B.ptrAdd(chScratch, l * 4))), B.c64(0xff));
-                ::Inst* sCh = sh ? B.op2(::Op::Shl, IT_W, ch, B.c64(sh)) : ch;
-                packed[l] = c == 0 ? sCh : B.op2(::Op::Or, IT_W, packed[l], sCh);
+            ::Inst* chI = nullptr;
+            if (c == 3 && !hasAlpha) {
+                chI = viFF;
+            } else {
+                ::Inst* sc = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, vs[c], vf255), vfHalf);
+                ::Inst* fi = f->newInst(::Op::FToI, IT_V32, bSimd, IRFunc::zeroLoc, sc);
+                fi->sign = true;
+                chI = B.op2(::Op::And, IT_V32, B.add(fi), viFF);
             }
+            ::Inst* sCh = pShifts[c] ? B.op2(::Op::Shl, IT_V32, chI, B.c64(pShifts[c])) : chI;
+            vPack = c == 0 ? sCh : B.op2(::Op::Or, IT_V32, vPack, sCh);
         }
-        for (int l = 0; l < 4; ++l) B.storeRaw(4, B.ptrAdd(quadScratch, l * 4), packed[l]);
+        vstoreI(quadScratch, vPack);
         B.storeRaw(8, pxBase, B.loadRaw(IT_W, 8, quadScratch));
         B.storeRaw(8, B.op2(::Op::Add, IT_W, pxBase, pitch), B.loadRaw(IT_W, 8, B.ptrAdd(quadScratch, 8)));
         B.add(f->newInst(::Op::Ret, IT_VOID, bSimd));
@@ -438,9 +448,8 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
                            B.op2(::Op::Add, IT_W, B.op2(::Op::Mul, IT_W, qy, pitch), B.op2(::Op::Shl, IT_W, qx, B.c64(2))));
 
     ::Inst* passSlot = B.slot(4, 4);
-    const bool useVec = !isZ24 && (T.features & FT_VEC) && T.vec.width(IT_VF32) == 16 && !T.bigEndian;
+    const bool useVec = (T.features & FT_VEC) && T.vec.width(IT_VF32) == 16 && !T.bigEndian;
     ::Inst* zScratch = useVec ? B.slot(16, 16) : nullptr;
-    ::Inst* cmpScratch = useVec ? B.slot(16, 16) : nullptr;
     if (useVec) {
         Block* bSimd = f->newBlock();
         Block* bScalar = f->newBlock();
@@ -460,43 +469,59 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
             i->size = 4;
             return B.add(i);
         };
-        auto vstore = [&](::Inst* addr, ::Inst* val) {
-            ::Inst* i = f->newInst(::Op::VStore, IT_VOID, bSimd, IRFunc::zeroLoc, addr, val, vl);
-            i->size = 4;
-            B.add(i);
-        };
         ::Inst* zf = vload(IT_VF32, zPtr);
-        ::Inst* zsf = vload(IT_VF32, zScratch);
         ::Inst* cmpV = nullptr;
-        switch (zfunc) {
-        case PipeCompare::kLess: cmpV = B.op2(::Op::FLt, IT_V32, zf, zsf); break;
-        case PipeCompare::kEqual: cmpV = B.op2(::Op::FEq, IT_V32, zf, zsf); break;
-        case PipeCompare::kLessEqual: cmpV = B.op2(::Op::FLe, IT_V32, zf, zsf); break;
-        case PipeCompare::kGreater: cmpV = B.op2(::Op::FLt, IT_V32, zsf, zf); break;
-        case PipeCompare::kNotEqual: cmpV = B.op1(::Op::Not, IT_V32, B.op2(::Op::FEq, IT_V32, zf, zsf)); break;
-        case PipeCompare::kGreaterEqual: cmpV = B.op2(::Op::FLe, IT_V32, zsf, zf); break;
-        default: cmpV = B.op1(::Op::VSplat, IT_V32, B.c64(-1)); break;
+        ::Inst* newV = nullptr;
+        ::Inst* oldV = nullptr;
+
+        if (isZ24) {
+            ::Inst* vf0 = B.op1(::Op::VSplat, IT_VF32, B.cf32(0.0f));
+            ::Inst* vf1 = B.op1(::Op::VSplat, IT_VF32, B.cf32(1.0f));
+            ::Inst* vfScale = B.op1(::Op::VSplat, IT_VF32, B.cf32(16777215.0f));
+            ::Inst* vfHalf = B.op1(::Op::VSplat, IT_VF32, B.cf32(0.5f));
+            ::Inst* clamped = B.op2(::Op::FMax, IT_VF32, vf0, B.op2(::Op::FMin, IT_VF32, vf1, zf));
+            ::Inst* scaled = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, clamped, vfScale), vfHalf);
+            ::Inst* fi = f->newInst(::Op::FToI, IT_V32, bSimd, IRFunc::zeroLoc, scaled);
+            fi->sign = true;
+            ::Inst* mask24 = B.op1(::Op::VSplat, IT_V32, B.c64(0xffffff));
+            ::Inst* maskSt = B.op1(::Op::VSplat, IT_V32, B.c64(static_cast<i64>(0xff000000u)));
+            ::Inst* zi = B.op2(::Op::And, IT_V32, B.add(fi), mask24);
+            oldV = vload(IT_V32, zScratch);
+            ::Inst* zs = B.op2(::Op::And, IT_V32, oldV, mask24);
+            newV = B.op2(::Op::Or, IT_V32, zi, B.op2(::Op::And, IT_V32, oldV, maskSt));
+            // 24-bit unsigned fits in signed 31-bit so signed vector compares are exact.
+            switch (zfunc) {
+            case PipeCompare::kLess: cmpV = B.op2(::Op::LtS, IT_V32, zi, zs); break;
+            case PipeCompare::kEqual: cmpV = B.op2(::Op::Eq, IT_V32, zi, zs); break;
+            case PipeCompare::kLessEqual: cmpV = B.op1(::Op::Not, IT_V32, B.op2(::Op::LtS, IT_V32, zs, zi)); break;
+            case PipeCompare::kGreater: cmpV = B.op2(::Op::LtS, IT_V32, zs, zi); break;
+            case PipeCompare::kNotEqual: cmpV = B.op2(::Op::Ne, IT_V32, zi, zs); break;
+            case PipeCompare::kGreaterEqual: cmpV = B.op1(::Op::Not, IT_V32, B.op2(::Op::LtS, IT_V32, zi, zs)); break;
+            default: cmpV = B.op1(::Op::VSplat, IT_V32, B.c64(-1)); break;
+            }
+        } else {
+            ::Inst* zsf = vload(IT_VF32, zScratch);
+            oldV = B.op1(::Op::Bitcast, IT_V32, zsf);
+            newV = B.op1(::Op::Bitcast, IT_V32, zf);
+            switch (zfunc) {
+            case PipeCompare::kLess: cmpV = B.op2(::Op::FLt, IT_V32, zf, zsf); break;
+            case PipeCompare::kEqual: cmpV = B.op2(::Op::FEq, IT_V32, zf, zsf); break;
+            case PipeCompare::kLessEqual: cmpV = B.op2(::Op::FLe, IT_V32, zf, zsf); break;
+            case PipeCompare::kGreater: cmpV = B.op2(::Op::FLt, IT_V32, zsf, zf); break;
+            case PipeCompare::kNotEqual: cmpV = B.op2(::Op::FNe, IT_V32, zf, zsf); break;
+            case PipeCompare::kGreaterEqual: cmpV = B.op2(::Op::FLe, IT_V32, zsf, zf); break;
+            default: cmpV = B.op1(::Op::VSplat, IT_V32, B.c64(-1)); break;
+            }
         }
-        vstore(cmpScratch, cmpV);
-        ::Inst* p0 = B.op2(::Op::And, IT_W, B.loadRaw(IT_W, 4, cmpScratch), B.c64(1));
-        ::Inst* p1 = B.op2(::Op::Shl, IT_W, B.op2(::Op::And, IT_W, B.loadRaw(IT_W, 4, B.ptrAdd(cmpScratch, 4)), B.c64(1)), B.c64(1));
-        ::Inst* p2 = B.op2(::Op::Shl, IT_W, B.op2(::Op::And, IT_W, B.loadRaw(IT_W, 4, B.ptrAdd(cmpScratch, 8)), B.c64(1)), B.c64(2));
-        ::Inst* p3 = B.op2(::Op::Shl, IT_W, B.op2(::Op::And, IT_W, B.loadRaw(IT_W, 4, B.ptrAdd(cmpScratch, 12)), B.c64(1)), B.c64(3));
-        ::Inst* pass = B.op2(::Op::Or, IT_W, B.op2(::Op::Or, IT_W, p0, p1), B.op2(::Op::Or, IT_W, p2, p3));
+        // Single-instruction lane sign-bit mask extraction via Op::VMask (movmskps on x86).
+        ::Inst* pass = B.op1(::Op::VMask, IT_W, cmpV);
 
         if (write) {
             Block* bWrite = f->newBlock();
             Block* bRet = f->newBlock();
             B.condBr(B.op2(::Op::Ne, IT_W, pass, B.c64(0)), bWrite, bRet);
             B.bb = bWrite;
-            ::Inst* zfI = f->newInst(::Op::VLoad, IT_V32, bWrite, IRFunc::zeroLoc, zPtr, vl);
-            zfI->size = 4;
-            B.add(zfI);
-            ::Inst* zsfI = f->newInst(::Op::VLoad, IT_V32, bWrite, IRFunc::zeroLoc, zScratch, vl);
-            zsfI->size = 4;
-            B.add(zsfI);
-            ::Inst* merged = B.op2(::Op::Or, IT_V32, B.op2(::Op::And, IT_V32, zfI, cmpV),
-                                   B.op2(::Op::And, IT_V32, zsfI, B.op1(::Op::Not, IT_V32, cmpV)));
+            ::Inst* merged = B.add(f->newInst(::Op::Select, IT_V32, bWrite, IRFunc::zeroLoc, cmpV, newV, oldV));
             ::Inst* stM = f->newInst(::Op::VStore, IT_VOID, bWrite, IRFunc::zeroLoc, zScratch, merged, vl);
             stM->size = 4;
             B.add(stM);
