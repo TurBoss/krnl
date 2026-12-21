@@ -40,9 +40,7 @@ ifeq ($(ARCH),riscv64)
                  -device virtio-blk-device,drive=hd0 \
                  -netdev $(QEMU_USER_NET) \
                  -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56
-endif
-
-ifeq ($(ARCH),aarch64)
+else ifeq ($(ARCH),aarch64)
   PLATFORM    ?= qemu-virt
   TRIPLE      := aarch64-unknown-none-elf
   USER_TRIPLE := aarch64-unknown-none-elf

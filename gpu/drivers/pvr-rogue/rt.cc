@@ -116,11 +116,13 @@ uint32_t aux_fw(uint32_t off) {
     return fw::kMipsHeapBase + fw::kAuxHeapOffset + off;
 }
 
-void mmio_fence() { #if defined(__riscv)
+void mmio_fence() {
+#if defined(__riscv)
     asm volatile("fence iorw, iorw" ::: "memory");
 #else
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#endif }
+#endif
+}
 
 void program_exec_bases(const RogueDevice& d) {
     auto* const mmio = reinterpret_cast<volatile uint8_t*>(d.mmio_va);

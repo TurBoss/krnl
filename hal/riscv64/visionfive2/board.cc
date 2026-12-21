@@ -139,7 +139,7 @@ void vf2_devices(hal::BootInfo& boot) {
     for (uint32_t i = 0; i < existing; ++i) {
         g_vf2_platform_devices[g_vf2_platform_device_count++] = boot.platform_devices[i];
     }
-    auto add_dev = [&](uint64_t phys, uint32_t size, uint32_t irq, uint32_t kind, uint32_t clock_khz, uint32_t flags) {
+    auto add_dev = [&](uint64_t phys, uint32_t size, uint32_t irq, uint32_t kind, uint32_t clock_khz, const char* compat) {
         if (g_vf2_platform_device_count >= 16u) return;
         hal::PlatformDevice& d = g_vf2_platform_devices[g_vf2_platform_device_count++];
         d = {};
@@ -148,17 +148,19 @@ void vf2_devices(hal::BootInfo& boot) {
         d.irq = irq;
         d.kind = kind;
         d.clock_khz = clock_khz;
-        d.flags = flags;
+        if (compat) {
+            for (size_t i = 0; i < sizeof(d.compat) - 1u && compat[i]; ++i) d.compat[i] = compat[i];
+        }
     };
     // SDIO1 (microSD) via generic DW-MMC in PIO-only mode (non-coherent JH7110)
-    add_dev(0x16020000ULL, 0x10000u, 75u, abi::kPlatformDwMmc, 50000u, 1u);
+    add_dev(0x16020000ULL, 0x10000u, 75u, abi::kPlatformDwMmc, 50000u, "starfive,jh7110-mmc");
     // GMAC0 via StarFive DWMAC
-    add_dev(0x16030000ULL, 0x10000u, 7u, abi::kPlatformStarFiveGmac, 0u, 0u);
+    add_dev(0x16030000ULL, 0x10000u, 7u, abi::kPlatformStarFiveGmac, 0u, "starfive,jh7110-gmac");
 
     const char* const cmdline = boot.cmdline;
     if (cmdline && (hal::cmdline_has(cmdline, "vf2.gpu=1") || hal::cmdline_has(cmdline, "vf2.gpu"))) {
         if (vf2_gpu_probe()) {
-            add_dev(0x18000000ULL, 0x100000u, 82u, abi::kPlatformPvrRogue, 0u, 0u);
+            add_dev(0x18000000ULL, 0x100000u, 82u, abi::kPlatformPvrRogue, 0u, "img,img-axe");
         }
     }
     boot.platform_devices = g_vf2_platform_devices;

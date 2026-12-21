@@ -381,14 +381,14 @@ BlkDev* probe_dw_mmc(abi::IoRing& ring, const abi::PlatformDevInfo& info) {
     if (!d) return nullptr;
     d->regs = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(info.mmio_va));
     d->fifo_off = ((d->r32(kVerid) & 0xFFFFu) < 0x240Au) ? 0x100u : kFifo;
-    d->pio_only = (info.flags & 1u) != 0u;
+    d->pio_only = __builtin_memcmp(info.compat, "starfive,jh7110-mmc", 20) == 0;
     if (info.clock_hz) d->bus_hz = info.clock_hz;
     d->name = "dw-mmc";
     d->sector_size = 512u;
     d->max_copy_bytes = d->pio_only ? 4096u : kMaxDmaBytes;
     d->read_sector = dw_read;
     d->write_sector = dw_write;
-    d->sync_drive = [](BlkDev* dev, abi::IoRing&) -> bool {
+    d->sync = [](BlkDev* dev, abi::IoRing&) -> bool {
         auto* card = static_cast<DwMmcDev*>(dev);
         for (uint32_t i = 0; i < 1000u; ++i) {
             uint32_t st = 0;
