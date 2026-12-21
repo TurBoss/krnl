@@ -592,7 +592,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         return abi::kErrOk;
     }
     if (sqe.op_flags == 6) {
-        // Boot/firmware-initialized framebuffer passthrough (e.g., UEFI GOP).
+        // Boot/firmware-initialized framebuffer passthrough (e.g., UEFI GOP, VF2 HDMI).
         if ((t->caps & kCapConsole) == 0) {
             return abi::kErrPerm;
         }
@@ -605,13 +605,15 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             g_boot->fb_pitch >= g_boot->fb_width * 4u) {
             const uint64_t page_sz = g_boot->page_size;
             const hal::PhysAddr fb_pa = g_boot->fb_phys & ~(page_sz - 1u);
+            const hal::PhysAddr fb_map_pa = (g_boot->fb_uncached_phys ? g_boot->fb_uncached_phys : g_boot->fb_phys) &
+                                            ~(page_sz - 1u);
             const uint64_t sub = g_boot->fb_phys - fb_pa;
             uint64_t bytes = (sub + static_cast<uint64_t>(g_boot->fb_pitch) * g_boot->fb_height + page_sz - 1u) & ~(page_sz - 1u);
             hal::VirtAddr fb_va = 0;
-            int32_t fb_rc = dev_map_alloc(t, fb_pa, bytes, hal::kMapDevice | hal::kMapWriteCombine, &fb_va);
+            int32_t fb_rc = dev_map_alloc(t, fb_map_pa, bytes, hal::kMapDevice | hal::kMapWriteCombine, &fb_va);
             while (fb_rc != abi::kErrOk && bytes > page_sz) {
                 bytes = (bytes >> 1) & ~(page_sz - 1u);
-                fb_rc = dev_map_alloc(t, fb_pa, bytes, hal::kMapDevice | hal::kMapWriteCombine, &fb_va);
+                fb_rc = dev_map_alloc(t, fb_map_pa, bytes, hal::kMapDevice | hal::kMapWriteCombine, &fb_va);
             }
             if (fb_rc != abi::kErrOk || bytes <= sub) {
                 return abi::kErrNoMem;
@@ -803,7 +805,8 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
         return abi::kErrPerm;
     }
     const uint32_t page_sz = g_boot->page_size;
-    if (sqe.op_flags == abi::kDmaShm || sqe.op_flags == abi::kDmaShmPages) return dma_pin_shm(t, sqe);
+    const uint32_t dma_kind = sqe.op_flags & ~abi::kDmaWc;
+    if (dma_kind == abi::kDmaShm || dma_kind == abi::kDmaShmPages) return dma_pin_shm(t, sqe);
     size_t num_pages = (sqe.len == 0) ? 1 : ((sqe.len + page_sz - 1) / page_sz);
     if (num_pages > abi::kDmaAllocMaxPages || (sqe.addr & (page_sz - 1u)) != 0) {
         return abi::kErrInval;
@@ -829,17 +832,20 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     if (!owned.reserve(g_pmm, owned.size() + num_pages)) {
         return abi::kErrNoMem;
     }
-    const hal::PhysAddr pa = (sqe.op_flags == abi::kDmaIsa)
+    const hal::PhysAddr pa = (dma_kind == abi::kDmaIsa)
         ? g_pmm.alloc_contiguous_below(num_pages, 0x01000000u, 0x10000u, kern::PageUse::kUser)
         : dma_alloc_pages(num_pages, sqe.aux[2], kern::PageUse::kUser);
     if (pa == 0) {
         return abi::kErrNoMem;
     }
+    const bool want_wc = (sqe.op_flags & abi::kDmaWc) != 0u;
+    const uint32_t map_flags = hal::kMapRead | hal::kMapWrite |
+        (want_wc ? (hal::kMapDevice | hal::kMapWriteCombine) : 0u);
     for (size_t i = 0; i < num_pages; ++i) {
         const hal::PhysAddr p = pa + static_cast<hal::PhysAddr>(i) * page_sz;
         const hal::VirtAddr v = base_va + static_cast<hal::VirtAddr>(i) * page_sz;
         g_hal->phys_zero(p, page_sz);
-        if (!g_hal->aspace_map_page(t->aspace, v, p, hal::kMapRead | hal::kMapWrite)) {
+        if (!g_hal->aspace_map_page(t->aspace, v, p, map_flags)) {
             for (size_t j = 0; j < i; ++j) {
                 g_hal->aspace_map_page(t->aspace, base_va + static_cast<hal::VirtAddr>(j) * page_sz, 0, 0);
             }
@@ -848,6 +854,12 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
             }
             return abi::kErrInval;
         }
+    }
+    // Uncached/write-combining DMA pages were zeroed through the cached direct
+    // map above.  Flush those lines before the user or a device uses the alias,
+    // or a later L1 eviction could overwrite device output with zeros.
+    if (want_wc && g_boot->uncached_ram_size != 0 && g_hal->cache_clean) {
+        g_hal->cache_clean(pa, num_pages * static_cast<size_t>(page_sz));
     }
     for (size_t i = 0; i < num_pages; ++i) {
         owned.push(g_pmm,
@@ -1108,6 +1120,21 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
             for (size_t j = 0; j < p; ++j) g_hal->aspace_map_page(t->aspace, va + j * page_sz, 0, 0);
             vm.shm_drop_if_unused(sid);
             return abi::kErrInval;
+        }
+    }
+    // kMapWc pages are mapped through the uncached DRAM alias.  Their base
+    // physical pages were zeroed via the cached direct map (phys_zero) and
+    // may still have dirty cache lines; flush them now so they cannot write
+    // back over later GPU output, then the alias accesses stay coherent.
+    if (want_wc && g_boot->uncached_ram_size != 0 && g_hal->cache_clean) {
+        for (size_t p = 0; p < map_pages;) {
+            const hal::PhysAddr base = shm_page_pa(sid, p);
+            size_t n = 1;
+            while (p + n < map_pages && base &&
+                   shm_page_pa(sid, p + n) == base + static_cast<hal::PhysAddr>(n) * page_sz)
+                ++n;
+            if (base) g_hal->cache_clean(base, n * page_sz);
+            p += n;
         }
     }
     kern::ShmRef* r = vm.shm(sid);
@@ -1821,6 +1848,49 @@ int32_t handle_remap(Task* t, const abi::Sqe& sqe) {
 int32_t handle_advise(Task* t, const abi::Sqe& sqe) {
     if (!g_hal->aspace_query_page) return abi::kErrOk;
     const uint32_t page_sz = g_boot->page_size;
+    if (sqe.op_flags == abi::kAdvCacheFlush) {
+        if (!g_hal->cache_clean) return abi::kErrNotImpl;
+        if (sqe.len == 0) return abi::kErrInval;
+        const uint64_t ubase = static_cast<uint64_t>(g_boot->user_vbase);
+        const uint64_t uend = ubase + static_cast<uint64_t>(g_boot->user_vsize);
+        const uint64_t s64 = sqe.addr;
+        const uint64_t e64 = s64 + static_cast<uint64_t>(sqe.len);
+        if (e64 < s64 || s64 < ubase || e64 > uend) return abi::kErrInval;
+        const hal::VirtAddr start_va = static_cast<hal::VirtAddr>(s64);
+        const hal::VirtAddr end_va = static_cast<hal::VirtAddr>(e64);
+        hal::VirtAddr page = start_va & ~static_cast<hal::VirtAddr>(page_sz - 1u);
+        while (page < end_va) {
+            hal::PhysAddr pa = 0;
+            if (!g_hal->aspace_query_page(t->aspace, page, &pa, nullptr) || pa == 0) return abi::kErrNoEnt;
+            const hal::VirtAddr run_va = page;
+            const hal::PhysAddr run_pa = pa;
+            hal::VirtAddr next = page + page_sz;
+            hal::PhysAddr next_pa = pa + page_sz;
+            while (next < end_va) {
+                hal::PhysAddr npa = 0;
+                if (!g_hal->aspace_query_page(t->aspace, next, &npa, nullptr) || npa == 0) return abi::kErrNoEnt;
+                if (npa != next_pa) break;
+                next += page_sz;
+                next_pa += page_sz;
+            }
+            const hal::VirtAddr lo = run_va < start_va ? start_va : run_va;
+            const hal::VirtAddr hi = next > end_va ? end_va : next;
+            const hal::PhysAddr flush_pa = run_pa + (lo - run_va);
+            const uint64_t flush_len = static_cast<uint64_t>(hi - lo);
+            const uint64_t fb_alias = g_boot->fb_uncached_phys;
+            const uint64_t fb_span = fb_alias ? ((static_cast<uint64_t>(g_boot->fb_pitch) * g_boot->fb_height + page_sz - 1u) &
+                                                 ~(static_cast<uint64_t>(page_sz) - 1u)) : 0;
+            const bool fb_uncached = fb_alias != 0 && flush_pa >= fb_alias && flush_pa + flush_len <= fb_alias + fb_span;
+            const bool ram_uncached = g_boot->uncached_ram_size != 0 &&
+                flush_pa >= g_boot->uncached_ram_base &&
+                flush_pa + flush_len <= g_boot->uncached_ram_base + g_boot->uncached_ram_size;
+            if (!fb_uncached && !ram_uncached) {
+                g_hal->cache_clean(flush_pa, static_cast<size_t>(flush_len));
+            }
+            page = next;
+        }
+        return abi::kErrOk;
+    }
     if (sqe.len == 0 || (sqe.addr & (page_sz - 1u)) != 0) return abi::kErrInval;
     const uint64_t aligned_len64 = (static_cast<uint64_t>(sqe.len) + page_sz - 1ULL) & ~(static_cast<uint64_t>(page_sz) - 1ULL);
     if (aligned_len64 == 0 || aligned_len64 > g_boot->user_vsize) return abi::kErrInval;

@@ -144,6 +144,7 @@ void pci_assign_unset_bar0(PciDevice& d) {
 void enumerate_pci_bus_num(uint8_t bus, int32_t parent) {
     if (!g_hal || !g_hal->pci_read32) return;
     for (uint8_t slot = 0; slot < 32; ++slot) {
+        if (g_hal->pci_addr_valid && !g_hal->pci_addr_valid(bus, slot)) continue;
         const uint32_t id0 = g_hal->pci_read32(bus, slot, 0, abi::kPciRegVendorId);
         const uint16_t v0 = static_cast<uint16_t>(id0 & 0xFFFFu);
         if (v0 == 0xFFFFu || v0 == 0x0000u) continue;
@@ -727,9 +728,11 @@ int32_t set_pci_routes(const abi::Sqe& sqe) {
 }
 
 uint32_t platform_cap(uint32_t kind) {
-    if (kind == abi::kPlatformSun8iEmac || kind == abi::kPlatformBcmGenet || kind == abi::kPlatformBcmSdioWifi)
+    if (kind == abi::kPlatformSun8iEmac || kind == abi::kPlatformBcmGenet || kind == abi::kPlatformBcmSdioWifi ||
+        kind == abi::kPlatformStarFiveGmac)
         return kCapNet;
     if (kind == abi::kPlatformSunxiMmc || kind == abi::kPlatformSdhci || kind == abi::kPlatformDwMmc) return kCapBlk;
+    if (kind == abi::kPlatformPvrRogue) return kCapConsole;
     return kCapConsole;
 }
 
