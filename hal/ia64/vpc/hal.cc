@@ -285,7 +285,7 @@ hal::AspaceId aspace_create() {
         g_aspaces.release(id);
         return hal::kInvalidAspace;
     }
-    __builtin_memset(reinterpret_cast<void*>(pa), 0, kPageSize);
+    memset(reinterpret_cast<void*>(pa), 0, kPageSize);
     uint32_t rid = __atomic_fetch_add(&g_next_rid, 1u, __ATOMIC_RELAXED) & 0xFFFFFFu;
     if (rid == 0u) rid = __atomic_fetch_add(&g_next_rid, 1u, __ATOMIC_RELAXED) & 0xFFFFFFu;
     g_aspaces.get(id)->l1_pa = pa;
@@ -343,7 +343,7 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
         if (flags == 0u) return true;
         const hal::PhysAddr p = g_callbacks->alloc_pt_page();
         if (!p) return false;
-        __builtin_memset(reinterpret_cast<void*>(p), 0, kPageSize);
+        memset(reinterpret_cast<void*>(p), 0, kPageSize);
         l1[i1] = p;
     }
     auto* l2 = reinterpret_cast<uint64_t*>(l1[i1]);
@@ -351,7 +351,7 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
         if (flags == 0u) return true;
         const hal::PhysAddr p = g_callbacks->alloc_pt_page();
         if (!p) return false;
-        __builtin_memset(reinterpret_cast<void*>(p), 0, kPageSize);
+        memset(reinterpret_cast<void*>(p), 0, kPageSize);
         l2[i2] = p;
     }
     auto* l3 = reinterpret_cast<uint64_t*>(l2[i2]);
@@ -403,11 +403,11 @@ void aspace_switch(hal::AspaceId id) {
 }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
-    __builtin_memcpy(reinterpret_cast<void*>(pa), src, len);
+    memcpy(reinterpret_cast<void*>(pa), src, len);
 }
 
 void phys_zero(hal::PhysAddr pa, size_t len) {
-    __builtin_memset(reinterpret_cast<void*>(pa), 0, len);
+    memset(reinterpret_cast<void*>(pa), 0, len);
 }
 
 void icache_sync(hal::PhysAddr pa, size_t len) {
@@ -439,8 +439,8 @@ bool copy_to_user(hal::VirtAddr dst, const void* src, size_t len) {
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame64*>(ctx->storage);
-    __builtin_memset(f, 0, sizeof(*f));
-    __builtin_memset(ctx->fpu, 0, sizeof(ctx->fpu));
+    memset(f, 0, sizeof(*f));
+    memset(ctx->fpu, 0, sizeof(ctx->fpu));
     f->rse_buf_pa = reinterpret_cast<uintptr_t>(ctx->rse_buf);
     f->fpu_pa = reinterpret_cast<uintptr_t>(ctx->fpu);
     f->ipsr = kPsrIc | kPsrI | kPsrDt | kPsrRt | kPsrIt | kPsrCpl3 | kPsrBn;
@@ -465,7 +465,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
             f->iip = opd[0];
             f->r[1] = opd[1];
             // Pre-seed r32 = arg0 in the dirty RSE partition (IFS.v=1, CFM.sof=1).
-            __builtin_memcpy(ctx->rse_buf, &arg0, sizeof(arg0));
+            memcpy(ctx->rse_buf, &arg0, sizeof(arg0));
             f->ndirty = 8u;
             f->k_bsp_end = f->rse_buf_pa + 8u;
             f->k_rnat = 0;

@@ -197,7 +197,7 @@ struct AmdSvm {
         npt_available = (d & 1u) != 0u;
         if (max_asid < 2u || !npt_available) return;
 
-        __builtin_memset(iopm_12k, 0xFF, 12288u); // intercept all I/O ports
+        memset(iopm_12k, 0xFF, 12288u); // intercept all I/O ports
         iopm_pa = reinterpret_cast<uintptr_t>(iopm_12k);
         available = true;
         init_cpu(bsp_hsave_pa);
@@ -215,8 +215,8 @@ struct AmdSvm {
                 return -1;
             }
             auto* vmcb = reinterpret_cast<SvmVmcb*>(static_cast<uintptr_t>(vmcb_pa));
-            __builtin_memset(vmcb, 0, sizeof(SvmVmcb));
-            __builtin_memset(reinterpret_cast<void*>(static_cast<uintptr_t>(npt_pa)), 0, 4096u);
+            memset(vmcb, 0, sizeof(SvmVmcb));
+            memset(reinterpret_cast<void*>(static_cast<uintptr_t>(npt_pa)), 0, 4096u);
 
             // Control area: intercept HLT, IOIO, CPUID, SHUTDOWN, VMRUN, VMMCALL; enable NPT.
             vmcb->intercept_misc1 = kIntCpuid | kIntHlt | kIntIoio | kIntShutdown;
@@ -284,7 +284,7 @@ struct AmdSvm {
             if ((entries[idx] & kNptP) == 0) {
                 const PhysAddr next = alloc_page();
                 if (!next) return false;
-                __builtin_memset(reinterpret_cast<void*>(static_cast<uintptr_t>(next)), 0, 4096u);
+                memset(reinterpret_cast<void*>(static_cast<uintptr_t>(next)), 0, 4096u);
                 entries[idx] = (static_cast<uint64_t>(next) & kNptAddrMask) | kNptP | kNptRw | kNptUs;
             }
             tbl = entries[idx] & kNptAddrMask;

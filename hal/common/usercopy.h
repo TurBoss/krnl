@@ -28,7 +28,7 @@ inline bool user_range_valid(VirtAddr addr, size_t len, VirtAddr base, size_t si
 
 struct DefaultCopy {
     void operator()(void* dst, const void* src, size_t len) const {
-        __builtin_memcpy(dst, src, len);
+        memcpy(dst, src, len);
     }
 };
 

@@ -2103,14 +2103,14 @@ bool kexec(uint32_t entry, hal::PhysAddr scratch, bool execute) {
     // outside the destination, with no pointers into the outgoing kernel.
     auto* trampoline = reinterpret_cast<uint8_t*>(scratch);
     auto* bp = trampoline + 4096u;
-    __builtin_memcpy(trampoline, hal_reboot_start, length);
-    __builtin_memset(bp, 0, 4096);
-    auto store = [bp](size_t offset, auto value) { __builtin_memcpy(bp + offset, &value, sizeof(value)); };
+    memcpy(trampoline, hal_reboot_start, length);
+    memset(bp, 0, 4096);
+    auto store = [bp](size_t offset, auto value) { memcpy(bp + offset, &value, sizeof(value)); };
     store(0x70, g_acpi.rsdp);
     store(0x228, static_cast<uint32_t>(scratch + 8192u));
-    __builtin_memcpy(bp + 4096, g_cmdline, sizeof(g_cmdline));
+    memcpy(bp + 4096, g_cmdline, sizeof(g_cmdline));
     bp[0x1e8] = static_cast<uint8_t>(g_boot_ram_count);
-    __builtin_memcpy(bp + 0x2d0, g_boot_ram, g_boot_ram_count * sizeof(RamEntry));
+    memcpy(bp + 0x2d0, g_boot_ram, g_boot_ram_count * sizeof(RamEntry));
     if (g_gop_fb_phys && g_gop_fb_bpp == 32u && g_gop_fb_pitch <= 65535u &&
         g_gop_fb_w <= 65535u && g_gop_fb_h <= 65535u) {
         bp[0x0f] = 0x70;
@@ -2749,7 +2749,7 @@ uint64_t relocated(EfiBootServices* bs, uint64_t fn) {
     if (image + size <= kIdentityMax) return 0;
     uint64_t to = kIdentityMax - 1u;
     if (bs->allocate_pages(1 /* below address */, 1 /* loader code */, (size + 4095u) / 4096u, &to) != 0) return 0;
-    __builtin_memcpy(reinterpret_cast<void*>(to), reinterpret_cast<const void*>(image), size);
+    memcpy(reinterpret_cast<void*>(to), reinterpret_cast<const void*>(image), size);
     for (uint32_t off = 0; off + 8u <= reloc_size;) {
         const uint64_t block = to + reloc + off;
         const uint32_t page = u32_at(block), bytes = u32_at(block + 4u);
@@ -2927,7 +2927,7 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
         rsdp_pa = rd64(0x070);
         // MemMap can grow into the former scratch area. Read the whole table first.
         RamEntry ranges[128];
-        __builtin_memcpy(ranges, bp + 0x2d0, max_n * sizeof(RamEntry));
+        memcpy(ranges, bp + 0x2d0, max_n * sizeof(RamEntry));
         for (uint32_t i = 0; i < max_n; ++i)
             if (ranges[i].type == 1u) add_usable(ranges[i].base, ranges[i].size);
     }

@@ -6,6 +6,7 @@
 
 #include "abi/cpuidle.h"
 #include "abi/vm.h"
+#include "kern/mem.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -112,10 +113,10 @@ inline bool ctx_reg_from_table(const RegDesc* t, size_t n, const TaskContext* ct
     if (!ctx || idx >= n) return false;
     const uint8_t* p = ctx->storage + t[idx].off;
     uint64_t v = 0;
-    if (t[idx].bytes == 8) __builtin_memcpy(&v, p, 8);
+    if (t[idx].bytes == 8) memcpy(&v, p, 8);
     else {
         uint32_t w;
-        __builtin_memcpy(&w, p, 4);
+        memcpy(&w, p, 4);
         v = w;
     }
     out = {t[idx].name, static_cast<Word>(v), t[idx].role};
@@ -126,9 +127,9 @@ inline bool ctx_set_reg_from_table(const RegDesc* t, size_t n, TaskContext* ctx,
     uint8_t* p = ctx->storage + t[idx].off;
     auto merge = [&](auto w) {
         const auto mask = static_cast<decltype(w)>(t[idx].writable);
-        __builtin_memcpy(&w, p, sizeof(w));
+        memcpy(&w, p, sizeof(w));
         w = (w & ~mask) | (static_cast<decltype(w)>(value) & mask);
-        __builtin_memcpy(p, &w, sizeof(w));
+        memcpy(p, &w, sizeof(w));
     };
     if (t[idx].bytes == 8) merge(uint64_t{});
     else merge(uint32_t{});

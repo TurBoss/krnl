@@ -1137,7 +1137,7 @@ bool kexec(uint32_t source, hal::PhysAddr scratch, bool execute) {
     if (!execute) return true;
     if (this_cpu().id) return false;
 
-    __builtin_memcpy(reinterpret_cast<void*>(phys_ptr(scratch)), hal_reboot_start, length);
+    memcpy(reinterpret_cast<void*>(phys_ptr(scratch)), hal_reboot_start, length);
     // The next instruction fetch after disabling the MMU can bypass all caches.
     uint64_t ctr;
     asm volatile("mrs %0, ctr_el0" : "=r"(ctr));

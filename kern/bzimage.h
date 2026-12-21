@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "adler32.h"
+#include "kern/mem.h"
 
 namespace kern::bzimage {
 
@@ -21,7 +22,7 @@ inline bool equal(const uint8_t* p, const void* expected, size_t len) {
 
 inline uint32_t word(const uint8_t* p) {
     uint32_t value;
-    __builtin_memcpy(&value, p, sizeof(value));
+    memcpy(&value, p, sizeof(value));
     return value;
 }
 
@@ -45,9 +46,9 @@ inline bool valid(uint8_t* image, uint32_t len, uint32_t image_end) {
     if (!equal(image + kSetup + offset, expected, sizeof(expected))) return false;
 
     const uint32_t checksum = word(manifest + 16);
-    __builtin_memset(manifest + 16, 0, sizeof(checksum));
+    memset(manifest + 16, 0, sizeof(checksum));
     const bool ok = checksum == adler32(image, len);
-    __builtin_memcpy(manifest + 16, &checksum, sizeof(checksum));
+    memcpy(manifest + 16, &checksum, sizeof(checksum));
     return ok;
 }
 
@@ -68,7 +69,7 @@ inline bool relocate(uint8_t* image, uint32_t len, uint32_t base) {
         if (block < 8 || block > left || (block & 3) || (page & 4095)) return false;
         for (uint32_t i = 8; i < block; i += 2) {
             uint16_t item;
-            __builtin_memcpy(&item, payload + pos + i, sizeof(item));
+            memcpy(&item, payload + pos + i, sizeof(item));
             const uint32_t type = item >> 12;
             if (!type) continue;
             const uint32_t at = page | (item & 4095);
@@ -76,9 +77,9 @@ inline bool relocate(uint8_t* image, uint32_t len, uint32_t base) {
             const size_t width = type == 3 ? 4 : 8;
             if (at < 4096 || at > table - width) return false;
             uint64_t value = 0;
-            __builtin_memcpy(&value, payload + at, width);
+            memcpy(&value, payload + at, width);
             value += delta;
-            __builtin_memcpy(payload + at, &value, width);
+            memcpy(payload + at, &value, width);
         }
         pos += block;
     }
@@ -86,7 +87,7 @@ inline bool relocate(uint8_t* image, uint32_t len, uint32_t base) {
     for (uint32_t i = 1; i <= 3; ++i) {
         auto* field = payload + meta + i * 8;
         const uint64_t value = uint64_t{word(field)} + delta;
-        __builtin_memcpy(field, &value, sizeof(value));
+        memcpy(field, &value, sizeof(value));
     }
     return true;
 }

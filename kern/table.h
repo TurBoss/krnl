@@ -35,7 +35,7 @@ public:
                 return false;
             }
             auto* chunk = reinterpret_cast<T*>(PageHeap::direct_base + static_cast<uintptr_t>(pa));
-            __builtin_memset(static_cast<void*>(chunk), 0, kPages * Pmm::kPageSize);
+            memset(static_cast<void*>(chunk), 0, kPages * Pmm::kPageSize);
             chunks_.push_back(chunk);
         }
         return true;

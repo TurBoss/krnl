@@ -144,7 +144,7 @@ void init_ppc_mmu() {
     const uint32_t htab_pa = kRamSize - size;
     g_htab = reinterpret_cast<uint32_t*>(kPhysMapBase + htab_pa);
     g_pteg_mask = size / (kPtegWords * 4u) - 1u;
-    __builtin_memset(g_htab, 0, size);
+    memset(g_htab, 0, size);
     const uint32_t sdr1 = htab_pa | ((size >> 16) - 1u);
     asm volatile("sync; mtsdr1 %0; isync" : : "r"(sdr1) : "memory");
 

@@ -235,8 +235,8 @@ struct AmdIommu {
 
         // Default all DTEs to passthrough so firmware/boot/legacy devices continue uninterrupted.
         for (uint16_t bdf = 0; bdf < kDevTabBdfs; ++bdf) set_dte_passthrough(bdf);
-        __builtin_memset(cmd_buf, 0, kCmdRingBytes);
-        __builtin_memset(evt_log, 0, kEvtRingBytes);
+        memset(cmd_buf, 0, kCmdRingBytes);
+        memset(evt_log, 0, kEvtRingBytes);
 
         const uint64_t devtab_pa = reinterpret_cast<uintptr_t>(devtab);
         const uint64_t cmd_pa    = reinterpret_cast<uintptr_t>(cmd_buf);
@@ -280,7 +280,7 @@ struct AmdIommu {
             if (domains[i].used) continue;
             const PhysAddr root = alloc_page();
             if (!root) return -1;
-            __builtin_memset(reinterpret_cast<void*>(static_cast<uintptr_t>(root)), 0, 4096u);
+            memset(reinterpret_cast<void*>(static_cast<uintptr_t>(root)), 0, 4096u);
             domains[i] = Domain{true, static_cast<uint16_t>(i + 1u), static_cast<uint64_t>(root), 0, 0};
             return static_cast<int32_t>(i + 1u);
         }
@@ -319,7 +319,7 @@ struct AmdIommu {
             if ((entries[idx] & kPtePresent) == 0) {
                 const PhysAddr next = alloc_page();
                 if (!next) return false;
-                __builtin_memset(reinterpret_cast<void*>(static_cast<uintptr_t>(next)), 0, 4096u);
+                memset(reinterpret_cast<void*>(static_cast<uintptr_t>(next)), 0, 4096u);
                 // NextLevel in bits [11:9] = level - 1, PR=1, IR=1, IW=1
                 entries[idx] = (static_cast<uint64_t>(next) & kPteAddrMask) |
                                (static_cast<uint64_t>(level - 1) << 9) | kPtePresent | kPteIr | kPteIw;

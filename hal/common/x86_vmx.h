@@ -231,7 +231,7 @@ struct IntelVmx {
         asm volatile("mov %0, %%cr0; mov %1, %%cr4" : : "r"(cr0), "r"(cr4) : "memory");
 
         auto* region = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(vmxon_pa));
-        __builtin_memset(region, 0, 4096u);
+        memset(region, 0, 4096u);
         *reinterpret_cast<uint32_t*>(region) = vmcs_rev;
         return vmxon(vmxon_pa);
     }
@@ -398,11 +398,11 @@ struct IntelVmx {
                 if (vm86_pd && free_page) free_page(vm86_pd);
                 return -1;
             }
-            __builtin_memset(reinterpret_cast<void*>(static_cast<uintptr_t>(vmcs_pa)), 0, 4096u);
-            __builtin_memset(reinterpret_cast<void*>(static_cast<uintptr_t>(ept_pa)), 0, 4096u);
+            memset(reinterpret_cast<void*>(static_cast<uintptr_t>(vmcs_pa)), 0, 4096u);
+            memset(reinterpret_cast<void*>(static_cast<uintptr_t>(ept_pa)), 0, 4096u);
             if (vm86_pd) {
                 auto* pd = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(vm86_pd));
-                __builtin_memset(pd, 0, 4096u);
+                memset(pd, 0, 4096u);
                 pd[0] = 0x00000087u; // 0..4 MiB 4 MiB PSE identity map (Present | RW | User | PS)
             }
             *reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(vmcs_pa)) = vmcs_rev;
@@ -504,7 +504,7 @@ struct IntelVmx {
             if ((entries[idx] & kEptR) == 0ULL) {
                 const uint64_t next = alloc_page();
                 if (!next) return false;
-                __builtin_memset(reinterpret_cast<void*>(static_cast<uintptr_t>(next)), 0, 4096u);
+                memset(reinterpret_cast<void*>(static_cast<uintptr_t>(next)), 0, 4096u);
                 entries[idx] = (next & kEptAddrMask) | kEptR | kEptW | kEptX;
             }
             tbl = entries[idx] & kEptAddrMask;

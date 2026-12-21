@@ -2,6 +2,9 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#define KRNL_MEM_IMPL
+#include "kern/mem.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -66,6 +69,15 @@ void* memmove(void* dst, const void* src, size_t n) {
         }
     }
     return dst;
+}
+
+int memcmp(const void* a, const void* b, size_t n) {
+    const auto* pa = static_cast<const uint8_t*>(a);
+    const auto* pb = static_cast<const uint8_t*>(b);
+    for (size_t i = 0; i < n; ++i) {
+        if (pa[i] != pb[i]) return static_cast<int>(pa[i]) - static_cast<int>(pb[i]);
+    }
+    return 0;
 }
 
 } // extern "C"

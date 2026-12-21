@@ -774,7 +774,7 @@ public:
             return false;
         }
         auto* chunk = reinterpret_cast<ServiceEndpoint*>(kern::PageHeap::direct_base + static_cast<uintptr_t>(pa));
-        __builtin_memset(chunk, 0, kPages * kern::Pmm::kPageSize);
+        memset(static_cast<void*>(chunk), 0, kPages * kern::Pmm::kPageSize);
         for (size_t i = 0; i < kChunk; ++i) chunk[i].last_client_slot = kNoTask;
         return chunks_.push_back(chunk) != nullptr;
     }

@@ -330,11 +330,11 @@ void aspace_switch(hal::AspaceId id) {
 }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
-    __builtin_memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(pa)), src, len);
+    memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(pa)), src, len);
 }
 
 void phys_zero(hal::PhysAddr pa, size_t len) {
-    __builtin_memset(reinterpret_cast<void*>(static_cast<uintptr_t>(pa)), 0, len);
+    memset(reinterpret_cast<void*>(static_cast<uintptr_t>(pa)), 0, len);
 }
 
 void icache_sync(hal::PhysAddr pa, size_t len) {
@@ -365,7 +365,7 @@ bool copy_to_user(hal::VirtAddr dst, const void* src, size_t len) {
 
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame32*>(ctx->storage);
-    __builtin_memset(f, 0, sizeof(*f));
+    memset(f, 0, sizeof(*f));
     uint32_t cur_psr = 0;
     asm volatile("rd %%psr, %0" : "=r"(cur_psr));
     // User PSR: preserve IMPL/VER, EF=1, S=1 (before rett), PS=0 (user), PIL=0, ET=0.

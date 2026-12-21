@@ -171,7 +171,7 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
     if (meta_end == 0) return;
 
     const uintptr_t meta_va = phys_direct_base + static_cast<uintptr_t>(meta_pa);
-    __builtin_memset(reinterpret_cast<void*>(meta_va), 0, meta_bytes);
+    memset(reinterpret_cast<void*>(meta_va), 0, meta_bytes);
     bitmap_ = reinterpret_cast<uint32_t*>(meta_va);
     refcnt_ = reinterpret_cast<uint32_t*>(meta_va + bitmap_bytes);
     segments_ = reinterpret_cast<Segment*>(meta_va + segs_off);
