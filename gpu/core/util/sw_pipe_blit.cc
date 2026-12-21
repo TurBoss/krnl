@@ -283,6 +283,29 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     uint8_t tmp[16];
     const bool raw = dst.fmt == src.fmt && !linear && ns == 1;
     if (color && !raw && (!unpack || !pack_any(dst.fmt, probe, tmp))) return false;
+#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
+    // Fast path for unscaled, non-mirrored same-format raw color blits using SIMD MemCopy JIT.
+    if (color && raw && !scaled && !scaled_y && b.dst[2] > b.dst[0] && b.src[2] > b.src[0] &&
+        b.dst[3] > b.dst[1] && b.src[3] > b.src[1]) {
+        const int64_t sx0 = floor_i64(ax.at(x0)), sy0 = floor_i64(ay.at(y0));
+        const int32_t rw = x1 - x0, rh = y1 - y0;
+        if (rw > 0 && rh > 0 && sx0 >= 0 && sx0 + rw <= sw && sy0 >= 0 && sy0 + rh <= sh) {
+            const size_t row_bytes = size_t(rw) * dbpp;
+            if (row_bytes >= 64) {
+                if (const sw2d::jit::CopyRowFn cfn = sw2d::jit::lookup_copy()) {
+                    const uint8_t* sbase = sb + uint64_t(sy0) * src.pitch + uint64_t(sx0) * sbpp;
+                    uint8_t* dbase = db + uint64_t(y0) * dst.pitch + uint64_t(x0) * dbpp;
+                    const bool back = dbase > sbase;
+                    for (int32_t i = 0; i < rh; ++i) {
+                        const int32_t r = back ? rh - 1 - i : i;
+                        cfn(dbase + uint64_t(r) * dst.pitch, sbase + uint64_t(r) * src.pitch, row_bytes);
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+#endif
     const bool ints = color && pipe::fmt_is_integer(src.fmt) && pipe::fmt_is_integer(dst.fmt); // beyond float precision
     // Packed depth/stencil aspects: depth in the low 24 bits, stencil in the high 8
     uint32_t keep = 0;

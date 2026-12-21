@@ -745,6 +745,19 @@ void Ctx::flush(const Tri& t, const Setup& s) {
     mem[1].writers = live;
     if (fs_count) *fs_count += static_cast<uint32_t>(__builtin_popcount(live));
     if (!fs_pass) live &= fsm.run(fs_all ? (1u << n * ip::kLanes) - 1 : live, true);
+    if (nrt == 1 && !t.aa && smask == kNone && ms_alpha < 0.0f && depth_out == kNone && (!ds_on || early) && !samples && !st->ms.alpha_to_one) {
+        const Rt& r = rt[0];
+        const uint32_t out_reg = r.out;
+        const bool has_src1 = src1 != kNone;
+        for (uint32_t g = 0; g < n; ++g) {
+            if (const uint32_t mask = live >> (ip::kLanes * g) & ip::kAllLanes) {
+                const ip::Reg& col = fs_out(out_reg, g);
+                r.quad(r, r.base + uint64_t(frags.y[g]) * r.pitch + uint64_t(frags.x[g]) * r.bpp, r.pitch, col,
+                       has_src1 ? fs_out(src1, g) : col, mask);
+            }
+        }
+        return;
+    }
     for (uint32_t g = 0; g < n; ++g)
         if (const uint32_t mask = live >> (ip::kLanes * g) & ip::kAllLanes) output(t, g, mask);
 }
@@ -884,6 +897,19 @@ void Ctx::flush_w(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrags) 
         }
     }
     if (!fs_pass) live &= wf.run(fs_all ? (1u << n * ip::kLanes) - 1 : live, true);
+    if (nrt == 1 && !t.aa && smask == kNone && ms_alpha < 0.0f && depth_out == kNone && (!ds_on || early) && !st->ms.alpha_to_one) {
+        const Rt& r = rt[0];
+        const uint32_t out_reg = r.out;
+        const bool has_src1 = src1 != kNone;
+        for (uint32_t g = 0; g < n; ++g) {
+            if (const uint32_t mask = live >> (ip::kLanes * g) & ip::kAllLanes) {
+                const ip::Reg& col = fs_out_w(wf, out_reg, g);
+                r.quad(r, r.base + uint64_t(wfrags.y[g]) * r.pitch + uint64_t(wfrags.x[g]) * r.bpp, r.pitch, col,
+                       has_src1 ? fs_out_w(wf, src1, g) : col, mask);
+            }
+        }
+        return;
+    }
     for (uint32_t g = 0; g < n; ++g)
         if (const uint32_t mask = live >> (ip::kLanes * g) & ip::kAllLanes) output_w(t, g, mask, wf, wfrags);
 }

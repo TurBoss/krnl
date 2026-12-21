@@ -494,6 +494,17 @@ struct Builder {
         for (uint32_t l = 0; l < nslots(); ++l) r.v[l] = op1(op, fty(), a.v[l]);
         return r;
     }
+    Lane4 fFma(const Lane4& a, const Lane4& b, const Lane4& c, bool has_fma) {
+        if (has_fma) {
+            Lane4 r;
+            for (uint32_t l = 0; l < nslots(); ++l) {
+                ::Inst* i = f->newInst(::Op::FMA, fty(), bb, IRFunc::zeroLoc, a.v[l], b.v[l], c.v[l]);
+                r.v[l] = add(i);
+            }
+            return r;
+        }
+        return fOp2(::Op::FAdd, fOp2(::Op::FMul, a, b), c);
+    }
     Lane4 fOp2(::Op op, const Lane4& a, const Lane4& b) {
         Lane4 r;
         for (uint32_t l = 0; l < nslots(); ++l) r.v[l] = op2(op, fty(), a.v[l], b.v[l]);
@@ -606,7 +617,7 @@ struct Builder {
     }
 };
 
-static bool emit_shader(IRModule& M, bool use_vec, bool has_fround, bool is64, const Module& m,
+static bool emit_shader(IRModule& M, bool use_vec, bool has_fround, bool has_fma, bool is64, const Module& m,
                         const uint32_t* cb_bases, const uint16_t* cb_bindings, const uint32_t* cb_vec4s,
                         uint32_t cb_count, uint32_t vertices, const HelperIds& H) {
     if (m.code.size() > kMaxCode) return false;
@@ -1179,8 +1190,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool has_fround, bool is64, c
                 writeF = true;
                 for (uint32_t c = 0; c < 4; ++c)
                     if (dm >> c & 1)
-                        resF[c] = B.fOp2(::Op::FAdd, B.fOp2(::Op::FMul, fetchF(in.src[0], c, mods), fetchF(in.src[1], c, mods)),
-                                         fetchF(in.src[2], c, mods));
+                        resF[c] = B.fFma(fetchF(in.src[0], c, mods), fetchF(in.src[1], c, mods), fetchF(in.src[2], c, mods), has_fma);
                 break;
 
             case gpu::shader::Op::kDiv:
@@ -1196,7 +1206,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool has_fround, bool is64, c
                 const uint32_t nc = in.op == gpu::shader::Op::kDp2 ? 2 : in.op == gpu::shader::Op::kDp3 ? 3 : 4;
                 Lane4 acc = B.fOp2(::Op::FMul, fetchF(in.src[0], 0, mods), fetchF(in.src[1], 0, mods));
                 for (uint32_t k = 1; k < nc; ++k)
-                    acc = B.fOp2(::Op::FAdd, acc, B.fOp2(::Op::FMul, fetchF(in.src[0], k, mods), fetchF(in.src[1], k, mods)));
+                    acc = B.fFma(fetchF(in.src[0], k, mods), fetchF(in.src[1], k, mods), acc, has_fma);
                 for (uint32_t c = 0; c < 4; ++c)
                     if (dm >> c & 1) resF[c] = acc;
                 break;
@@ -1898,9 +1908,11 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     if (!targetName) return nullptr;
     Target* T = targetByName(targetName);
     if (!T) return nullptr;
+    enableHostExts(*T, false);
 
     const bool use_vec = (T->features & FT_VEC) && T->vec.width(IT_VF32) == 16;
     const bool has_fround = (T->features & FT_FROUND) != 0;
+    const bool has_fma = (T->features & FT_FMA) != 0;
 
     IRModule M;
     M.wordBits = T->wordBits();
@@ -1940,7 +1952,7 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     H.store_rel = declExt(M, "gpu_jit_store_rel", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
 
     const bool is64 = T->wordBits() == 64;
-    if (!emit_shader(M, use_vec, has_fround, is64, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
+    if (!emit_shader(M, use_vec, has_fround, has_fma, is64, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
 
     ::Vec<JitSym> hostSyms;
     auto regSym = [&](const char* name, void* addr) { hostSyms.push(JitSym{name, addr}); };

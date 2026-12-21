@@ -388,6 +388,11 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
                            !srcSampled && !srcLinear && !textBg &&
                            (dst_fmt == Fmt2d::kArgb8888 || dst_fmt == Fmt2d::kXrgb8888) &&
                            src_fmt == Fmt2d::kArgb8888;
+    // Explicit 4-pixel IT_V32 SIMD fast path for 1:1 A8 glyph/mask Over ARGB8888/XRGB8888 with 4-byte zero-skip.
+    const bool simdText4 = (T.features & FT_VEC) && T.vec.width(IT_V32) == 16 && !T.bigEndian &&
+                           op == CompOp::kOver && !hasSrc && hasMask && !mskSampled && !mskLinear && !textBg &&
+                           mask_fmt == Fmt2d::kA8 &&
+                           (dst_fmt == Fmt2d::kArgb8888 || dst_fmt == Fmt2d::kXrgb8888);
     if (simdOver4) {
         Block* bVLoop = f->newBlock();
         Block* bVBody = f->newBlock();
@@ -435,6 +440,102 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
         B.add(vst);
         B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, vi, B.c(4)));
         B.br(bVLoop);
+    } else if (simdText4) {
+        Block* bTLoop = f->newBlock();
+        Block* bTCheck = f->newBlock();
+        Block* bTSparse = f->newBlock();
+        Block* bTBlend = f->newBlock();
+        Block* bTNext = f->newBlock();
+        ::Inst* vl = f->newInst(::Op::VLen, IT_W, bEntry, IRFunc::zeroLoc, B.c(4));
+        vl->imm = 4;
+        B.add(vl);
+        auto vsplat = [&](::Inst* sc) { return B.add(f->newInst(::Op::VSplat, IT_V32, bEntry, IRFunc::zeroLoc, sc)); };
+        ::Inst* vFF = vsplat(B.c(0xff));
+        ::Inst* v128 = vsplat(B.c(128));
+        ::Inst* vCol[4] = {vsplat(col.b), vsplat(col.g), vsplat(col.r), vsplat(col.a)};
+        ::Inst* mScratch = B.slot(16, 16);
+        B.br(bTLoop);
+
+        B.bb = bTLoop;
+        ::Inst* vi = B.loadRaw(sizeof(size_t), iSlot);
+        B.condBr(B.op2(::Op::LeU, B.op2(::Op::Add, vi, B.c(4)), nWord), bTCheck, bLoop);
+
+        B.bb = bTCheck;
+        ::Inst* m4 = B.loadRaw(4, B.op2(::Op::Add, msk0Row, vi));
+        Block* bTNonZero = f->newBlock();
+        B.condBr(B.op2(::Op::Ne, m4, B.c(0)), bTNonZero, bTNext);
+
+        // SWAR zero-byte test: ((m4 - 0x01010101) & ~m4 & 0x80808080) == 0 -> all 4 bytes non-zero (dense glyph interior)
+        B.bb = bTNonZero;
+        ::Inst* hasZero = B.op2(::Op::And,
+                                B.op2(::Op::And, B.op2(::Op::Sub, m4, B.c(0x01010101)), B.op1(::Op::Not, m4)),
+                                B.c(static_cast<i64>(0x80808080u)));
+        B.condBr(B.op2(::Op::Eq, hasZero, B.c(0)), bTBlend, bTSparse);
+
+        // Sparse edge: only blend the non-zero bytes of the 4-byte chunk.
+        B.bb = bTSparse;
+        for (int k = 0; k < 4; ++k) {
+            Block* bDo = f->newBlock();
+            Block* bSk = f->newBlock();
+            ::Inst* ma = k ? B.op2(::Op::And, B.op2(::Op::ShrL, m4, B.c(k * 8)), B.c(0xff))
+                           : B.op2(::Op::And, m4, B.c(0xff));
+            B.condBr(B.op2(::Op::Ne, ma, B.c(0)), bDo, bSk);
+            B.bb = bDo;
+            ::Inst* idxK = k ? B.op2(::Op::Add, vi, B.c(k)) : vi;
+            RGBA s = {B.mul255(col.r, ma), B.mul255(col.g, ma), B.mul255(col.b, ma), B.mul255(col.a, ma)};
+            RGBA dv = unpack_px(B, B.loadPixel(dstRow, idxK, df), df);
+            ::Inst* inv = B.op2(::Op::Sub, B.c(255), s.a);
+            RGBA out = {
+                blend_chan(B, s.r, Factor::kOne, B.c(255), dv.r, Factor::kInvAlpha, inv),
+                blend_chan(B, s.g, Factor::kOne, B.c(255), dv.g, Factor::kInvAlpha, inv),
+                blend_chan(B, s.b, Factor::kOne, B.c(255), dv.b, Factor::kInvAlpha, inv),
+                dst_fmt == Fmt2d::kArgb8888 ? blend_chan(B, s.a, Factor::kOne, B.c(255), dv.a, Factor::kInvAlpha, inv) : B.c(255),
+            };
+            B.storePixel(dstRow, idxK, pack_px(B, out, df), df);
+            B.br(bSk);
+            B.bb = bSk;
+        }
+        B.br(bTNext);
+
+        B.bb = bTBlend;
+        B.storeRaw(4, mScratch, B.op2(::Op::And, m4, B.c(0xff)));
+        B.storeRaw(4, B.ptrAdd(mScratch, 4), B.op2(::Op::And, B.op2(::Op::ShrL, m4, B.c(8)), B.c(0xff)));
+        B.storeRaw(4, B.ptrAdd(mScratch, 8), B.op2(::Op::And, B.op2(::Op::ShrL, m4, B.c(16)), B.c(0xff)));
+        B.storeRaw(4, B.ptrAdd(mScratch, 12), B.op2(::Op::ShrL, m4, B.c(24)));
+        ::Inst* vMa = f->newInst(::Op::VLoad, IT_V32, bTBlend, IRFunc::zeroLoc, mScratch, vl);
+        vMa->size = 4;
+        B.add(vMa);
+        ::Inst* dAddr = B.op2(::Op::Add, dstRow, B.op2(::Op::Shl, vi, B.c(2)));
+        ::Inst* vd = f->newInst(::Op::VLoad, IT_V32, bTBlend, IRFunc::zeroLoc, dAddr, vl);
+        vd->size = 4;
+        B.add(vd);
+        auto vop2 = [&](::Op o, ::Inst* a, ::Inst* b) { return B.add(f->newInst(o, IT_V32, bTBlend, IRFunc::zeroLoc, a, b)); };
+        auto vmul255 = [&](::Inst* a, ::Inst* b) {
+            ::Inst* t = vop2(::Op::Add, vop2(::Op::Mul, a, b), v128);
+            return vop2(::Op::ShrL, vop2(::Op::Add, t, vop2(::Op::ShrL, t, B.c(8))), B.c(8));
+        };
+        ::Inst* sa = vmul255(vCol[3], vMa);
+        ::Inst* invA = vop2(::Op::Sub, vFF, sa);
+        ::Inst* vOut = nullptr;
+        const int nch = dst_fmt == Fmt2d::kArgb8888 ? 4 : 3;
+        for (int c = 0; c < nch; ++c) {
+            const int sh = c * 8;
+            ::Inst* sc = vmul255(vCol[c], vMa);
+            ::Inst* dc = sh ? vop2(::Op::And, vop2(::Op::ShrL, vd, B.c(sh)), vFF) : vop2(::Op::And, vd, vFF);
+            ::Inst* sum = vop2(::Op::Add, sc, vmul255(dc, invA));
+            ::Inst* over = vop2(::Op::LtS, vFF, sum);
+            ::Inst* clamped = B.add(f->newInst(::Op::Select, IT_V32, bTBlend, IRFunc::zeroLoc, over, vFF, sum));
+            ::Inst* placed = sh ? vop2(::Op::Shl, clamped, B.c(sh)) : clamped;
+            vOut = c == 0 ? placed : vop2(::Op::Or, vOut, placed);
+        }
+        ::Inst* vst = f->newInst(::Op::VStore, IT_VOID, bTBlend, IRFunc::zeroLoc, dAddr, vOut, vl);
+        vst->size = 4;
+        B.add(vst);
+        B.br(bTNext);
+
+        B.bb = bTNext;
+        B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, vi, B.c(4)));
+        B.br(bTLoop);
     } else {
         B.br(bLoop);
     }
@@ -580,6 +681,7 @@ SpanFn lookup_or_compile(CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt
 
     const char* targetName = hostTarget();
     Target* T = targetName ? targetByName(targetName) : nullptr;
+    if (T) enableHostExts(*T, false);
     if (!T) {
         freeSlot->used = true;
         freeSlot->key = key;
@@ -751,6 +853,7 @@ CopyRowFn lookup_copy() {
 
     const char* targetName = hostTarget();
     Target* T = targetName ? targetByName(targetName) : nullptr;
+    if (T) enableHostExts(*T, false);
     if (!T) {
         gCopyCache.failed = true;
         return nullptr;
