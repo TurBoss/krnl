@@ -174,6 +174,55 @@ static bool uses_src1(PipeBlendFactor bf) {
 }
 
 static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Blend& b, bool full) {
+    // Fast opaque 16-bit RGB565 and 128-bit RGBA32F render target paths.
+    if ((fmt == PipeFmt::kB5G6R5Unorm || fmt == PipeFmt::kR32G32B32A32Float) && !b.enable && full && !T.bigEndian) {
+        IRFunc* f = M.A.make<IRFunc>();
+        f->name = strtab.intern("sw_rt_quad");
+        f->index = M.funcs.n;
+        f->retTy = IT_VOID;
+        f->retVal = false;
+        f->exported = true;
+        for (int i = 0; i < 6; ++i) f->paramTy.push(IT_W);
+        f->nparams = 6;
+        M.funcs.push(f);
+        Block* bEntry = f->newBlock();
+        Builder B{f, bEntry, false};
+        ::Inst* pxBase = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
+        pxBase->imm = 1;
+        ::Inst* pitchArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
+        pitchArg->imm = 2;
+        ::Inst* colPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
+        colPtr->imm = 3;
+        ::Inst* maskArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
+        maskArg->imm = 5;
+        ::Inst* pitch = B.op2(::Op::And, IT_W, pitchArg, B.c64(0xffffffffll));
+        const int bpp = fmt == PipeFmt::kB5G6R5Unorm ? 2 : 16;
+        for (int l = 0; l < 4; ++l) {
+            Block* bLane = f->newBlock();
+            Block* bNext = f->newBlock();
+            B.condBr(B.op2(::Op::Ne, IT_W, B.op2(::Op::And, IT_W, maskArg, B.c64(1ll << l)), B.c64(0)), bLane, bNext);
+            B.bb = bLane;
+            ::Inst* addr = pxBase;
+            if (l >> 1) addr = B.op2(::Op::Add, IT_W, addr, pitch);
+            if (l & 1) addr = B.ptrAdd(addr, bpp);
+            if (fmt == PipeFmt::kB5G6R5Unorm) {
+                ::Inst* r5 = B.op2(::Op::And, IT_W, B.f2i(B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(colPtr, l * 4))), B.cf32(31.0f)), B.cf32(0.5f))), B.c64(31));
+                ::Inst* g6 = B.op2(::Op::And, IT_W, B.f2i(B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(colPtr, 16 + l * 4))), B.cf32(63.0f)), B.cf32(0.5f))), B.c64(63));
+                ::Inst* b5 = B.op2(::Op::And, IT_W, B.f2i(B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(colPtr, 32 + l * 4))), B.cf32(31.0f)), B.cf32(0.5f))), B.c64(31));
+                ::Inst* p16 = B.op2(::Op::Or, IT_W, B.op2(::Op::Shl, IT_W, r5, B.c64(11)),
+                                    B.op2(::Op::Or, IT_W, B.op2(::Op::Shl, IT_W, g6, B.c64(5)), b5));
+                B.storeRaw(2, addr, p16);
+            } else {
+                for (int c = 0; c < 4; ++c)
+                    B.storeRaw(4, B.ptrAdd(addr, c * 4), B.loadRaw(IT_W, 4, B.ptrAdd(colPtr, c * 16 + l * 4)));
+            }
+            B.br(bNext);
+            B.bb = bNext;
+        }
+        B.add(f->newInst(::Op::Ret, IT_VOID, B.bb));
+        return true;
+    }
+
     int rShift = 0, bShift = 0;
     bool hasAlpha = true;
     if (!supported_rt_fmt(fmt, rShift, bShift, hasAlpha)) return false;
@@ -397,8 +446,9 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
 }
 
 static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zfunc, bool write) {
-    if (fmt != PipeFmt::kZ32Float && fmt != PipeFmt::kZ24UnormS8Uint) return false;
+    if (fmt != PipeFmt::kZ32Float && fmt != PipeFmt::kZ24UnormS8Uint && fmt != PipeFmt::kZ16Unorm) return false;
     const bool isZ24 = fmt == PipeFmt::kZ24UnormS8Uint;
+    const bool isZ16 = fmt == PipeFmt::kZ16Unorm;
 
     IRFunc* f = M.A.make<IRFunc>();
     f->name = strtab.intern("sw_ds_quad");
@@ -435,10 +485,10 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
     ::Inst* qx = B.op2(::Op::And, IT_W, qxArg, B.c64(0xffffffffll));
     ::Inst* qy = B.op2(::Op::And, IT_W, qyArg, B.c64(0xffffffffll));
     ::Inst* pxBase = B.op2(::Op::Add, IT_W, zBase,
-                           B.op2(::Op::Add, IT_W, B.op2(::Op::Mul, IT_W, qy, pitch), B.op2(::Op::Shl, IT_W, qx, B.c64(2))));
+                           B.op2(::Op::Add, IT_W, B.op2(::Op::Mul, IT_W, qy, pitch), B.op2(::Op::Shl, IT_W, qx, B.c64(isZ16 ? 1 : 2))));
 
     ::Inst* passSlot = B.slot(4, 4);
-    const bool useVec = (T.features & FT_VEC) && T.vec.width(IT_VF32) == 16 && !T.bigEndian;
+    const bool useVec = !isZ16 && (T.features & FT_VEC) && T.vec.width(IT_VF32) == 16 && !T.bigEndian;
     if (useVec) {
         Block* bSimd = f->newBlock();
         Block* bScalar = f->newBlock();
@@ -531,13 +581,27 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
         B.bb = bLane;
         ::Inst* addr = pxBase;
         if (l >> 1) addr = B.op2(::Op::Add, IT_W, addr, pitch);
-        if (l & 1) addr = B.ptrAdd(addr, 4);
+        if (l & 1) addr = B.ptrAdd(addr, isZ16 ? 2 : 4);
 
         ::Inst* zf = B.loadRaw(IT_F32, 4, B.ptrAdd(zPtr, l * 4));
         ::Inst* ok = nullptr;
         ::Inst* newWord = nullptr;
 
-        if (isZ24) {
+        if (isZ16) {
+            ::Inst* scaled = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(zf), B.cf32(65535.0f)), B.cf32(0.5f));
+            ::Inst* zi = B.op2(::Op::And, IT_W, B.f2i(scaled), B.c64(0xffff));
+            ::Inst* zs = B.loadRaw(IT_W, 2, addr);
+            newWord = zi;
+            switch (zfunc) {
+            case PipeCompare::kLess: ok = B.op2(::Op::LtU, IT_W, zi, zs); break;
+            case PipeCompare::kEqual: ok = B.op2(::Op::Eq, IT_W, zi, zs); break;
+            case PipeCompare::kLessEqual: ok = B.op2(::Op::LeU, IT_W, zi, zs); break;
+            case PipeCompare::kGreater: ok = B.op2(::Op::LtU, IT_W, zs, zi); break;
+            case PipeCompare::kNotEqual: ok = B.op2(::Op::Ne, IT_W, zi, zs); break;
+            case PipeCompare::kGreaterEqual: ok = B.op2(::Op::LeU, IT_W, zs, zi); break;
+            default: ok = B.c64(1); break;
+            }
+        } else if (isZ24) {
             ::Inst* scaled = B.op2(::Op::FAdd, IT_F32, B.op2(::Op::FMul, IT_F32, B.clamp01(zf), B.cf32(16777215.0f)), B.cf32(0.5f));
             ::Inst* zi = B.op2(::Op::And, IT_W, B.f2i(scaled), B.c64(0xffffff));
             ::Inst* oldW = B.loadLE32(addr);
@@ -570,7 +634,10 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
         Block* bPass = f->newBlock();
         B.condBr(ok, bPass, bNext);
         B.bb = bPass;
-        if (write) B.storeLE32(addr, newWord);
+        if (write) {
+            if (isZ16) B.storeRaw(2, addr, newWord);
+            else B.storeLE32(addr, newWord);
+        }
         ::Inst* prev = B.loadRaw(IT_W, 4, passSlot);
         B.storeRaw(4, passSlot, B.op2(::Op::Or, IT_W, prev, B.c64(1ll << l)));
         B.br(bNext);
@@ -593,6 +660,7 @@ struct RopEntry {
 };
 static std::atomic_flag gRopLock = ATOMIC_FLAG_INIT;
 static RopEntry gRtCache[kRopCacheCap];
+static RopEntry gRtGroupCache[kRopCacheCap];
 static RopEntry gDsCache[kRopCacheCap];
 static RopEntry gInterpCache[kRopCacheCap];
 static RopEntry gTex2dCache[kRopCacheCap];
@@ -925,11 +993,225 @@ static bool emit_tex2d_ir(IRModule& M, const Target& T, PipeFmt fmt, bool linear
 
 } // namespace
 
-RtFn lookup_rt(PipeFmt fmt, const pipe::Blend& b, bool full) {
+static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Blend& b, bool full) {
     int rShift = 0, bShift = 0;
     bool hasAlpha = true;
-    if (!supported_rt_fmt(fmt, rShift, bShift, hasAlpha)) return nullptr;
+    if (!supported_rt_fmt(fmt, rShift, bShift, hasAlpha)) return false;
+    if (!(T.features & FT_VEC) || T.vec.width(IT_VF32) != 16 || !full || T.bigEndian) return false;
 
+    IRFunc* f = M.A.make<IRFunc>();
+    f->name = strtab.intern("sw_rt_group");
+    f->index = M.funcs.n;
+    f->retTy = IT_VOID;
+    f->retVal = false;
+    f->exported = true;
+    // (const Rt& rt, const int32_t* xs, const int32_t* ys, const ip::Reg* cols, const ip::Reg* src1s, uint32_t live, uint32_t n)
+    for (int i = 0; i < 7; ++i) f->paramTy.push(IT_W);
+    f->nparams = 7;
+    M.funcs.push(f);
+
+    const bool blendEn = b.enable;
+    const bool needSrc1 = blendEn && (uses_src1(b.src_rgb) || uses_src1(b.dst_rgb) || uses_src1(b.src_a) || uses_src1(b.dst_a));
+
+    Block* bEntry = f->newBlock();
+    Builder B{f, bEntry, false};
+    ::Inst* rtPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); rtPtr->imm = 0;
+    ::Inst* xsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); xsPtr->imm = 1;
+    ::Inst* ysPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); ysPtr->imm = 2;
+    ::Inst* colsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); colsPtr->imm = 3;
+    ::Inst* src1sPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); src1sPtr->imm = 4;
+    ::Inst* liveArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); liveArg->imm = 5;
+    ::Inst* nArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); nArg->imm = 6;
+
+    // Hoist RT state & SIMD constants once for all 1..4 quads.
+    ::Inst* rtBase = B.loadRaw(IT_W, sizeof(void*), B.ptrAdd(rtPtr, offsetof(Rt, base)));
+    ::Inst* pitch = B.loadRaw(IT_W, 4, B.ptrAdd(rtPtr, offsetof(Rt, pitch)));
+    ::Inst* bc[4] = {};
+    ::Inst* vbc[4] = {};
+    ::Inst* vl = f->newInst(::Op::VLen, IT_W, bEntry, IRFunc::zeroLoc, B.c64(4));
+    vl->imm = 4;
+    B.add(vl);
+    auto vsplatF = [&](::Inst* sc) { return B.op1(::Op::VSplat, IT_VF32, sc); };
+    auto vsplatI = [&](int64_t val) { return B.op1(::Op::VSplat, IT_V32, B.c64(val)); };
+    ::Inst* vf0 = vsplatF(B.cf32(0.0f));
+    ::Inst* vf1 = vsplatF(B.cf32(1.0f));
+    ::Inst* vf255 = vsplatF(B.cf32(255.0f));
+    ::Inst* vfHalf = vsplatF(B.cf32(0.5f));
+    ::Inst* vfInv255 = vsplatF(B.cf32(1.0f / 255.0f));
+    ::Inst* viFF = vsplatI(0xff);
+    if (blendEn) {
+        for (int c = 0; c < 4; ++c) {
+            bc[c] = B.loadRaw(IT_F32, 4, B.ptrAdd(rtPtr, offsetof(Rt, bc) + c * 4));
+            vbc[c] = vsplatF(bc[c]);
+        }
+    }
+
+    ::Inst* gSlot = B.slot(4, 4);
+    B.storeRaw(4, gSlot, B.c64(0));
+    Block* bLoop = f->newBlock();
+    Block* bCheck = f->newBlock();
+    Block* bSimd = f->newBlock();
+    Block* bScalar = f->newBlock();
+    Block* bStep = f->newBlock();
+    Block* bExit = f->newBlock();
+    B.br(bLoop);
+
+    B.bb = bLoop;
+    ::Inst* g = B.loadRaw(IT_W, 4, gSlot);
+    B.condBr(B.op2(::Op::LtU, IT_W, g, B.op2(::Op::And, IT_W, nArg, B.c64(0xffffffffll))), bCheck, bExit);
+
+    B.bb = bCheck;
+    ::Inst* shift = B.op2(::Op::Shl, IT_W, g, B.c64(2));
+    ::Inst* mask = B.op2(::Op::And, IT_W, B.op2(::Op::ShrL, IT_W, liveArg, shift), B.c64(0xf));
+    Block* bNonZero = f->newBlock();
+    B.condBr(B.op2(::Op::Ne, IT_W, mask, B.c64(0)), bNonZero, bStep);
+
+    B.bb = bNonZero;
+    ::Inst* qx = B.loadRaw(IT_W, 4, B.op2(::Op::Add, IT_W, xsPtr, shift));
+    ::Inst* qy = B.loadRaw(IT_W, 4, B.op2(::Op::Add, IT_W, ysPtr, shift));
+    ::Inst* pxBase = B.op2(::Op::Add, IT_W, rtBase,
+                           B.op2(::Op::Add, IT_W, B.op2(::Op::Mul, IT_W, qy, pitch), B.op2(::Op::Shl, IT_W, qx, B.c64(2))));
+    ::Inst* regOff = B.op2(::Op::Shl, IT_W, g, B.c64(6)); // sizeof(ip::Reg) == 64
+    ::Inst* colPtr = B.op2(::Op::Add, IT_W, colsPtr, regOff);
+    ::Inst* src1Ptr = needSrc1 ? B.op2(::Op::Add, IT_W, src1sPtr, regOff) : colPtr;
+    B.condBr(B.op2(::Op::Eq, IT_W, mask, B.c64(0xf)), bSimd, bScalar);
+
+    // Full-quad SIMD fast path (zero stack traffic via aux=5 quad load/store).
+    B.bb = bSimd;
+    auto vloadF = [&](::Inst* addr) {
+        ::Inst* i = f->newInst(::Op::VLoad, IT_VF32, bSimd, IRFunc::zeroLoc, addr, vl);
+        i->size = 4;
+        return B.add(i);
+    };
+    auto vclamp01 = [&](::Inst* v) { return B.op2(::Op::FMax, IT_VF32, vf0, B.op2(::Op::FMin, IT_VF32, vf1, v)); };
+    ::Inst* vs[4];
+    for (int c = 0; c < 4; ++c) vs[c] = vclamp01(vloadF(B.ptrAdd(colPtr, c * 16)));
+    if (blendEn) {
+        ::Inst* qLd = f->newInst(::Op::VLoad, IT_V32, bSimd, IRFunc::zeroLoc, pxBase, pitch);
+        qLd->size = 4;
+        qLd->aux = 5;
+        ::Inst* vDst = B.add(qLd);
+        ::Inst* vd[4];
+        const int shifts[4] = {rShift, 8, bShift, 24};
+        for (int c = 0; c < 4; ++c) {
+            if (c == 3 && !hasAlpha) { vd[c] = vf1; continue; }
+            ::Inst* ch = shifts[c] ? B.op2(::Op::ShrL, IT_V32, vDst, B.c64(shifts[c])) : vDst;
+            ch = B.op2(::Op::And, IT_V32, ch, viFF);
+            ::Inst* cv = f->newInst(::Op::IToF, IT_VF32, bSimd, IRFunc::zeroLoc, ch);
+            cv->sign = true;
+            vd[c] = B.op2(::Op::FMul, IT_VF32, B.add(cv), vfInv255);
+        }
+        ::Inst* vs1[4] = {};
+        if (needSrc1)
+            for (int c = 0; c < 4; ++c) vs1[c] = vclamp01(vloadF(B.ptrAdd(src1Ptr, c * 16)));
+        auto vbf = [&](PipeBlendFactor bf, int c) -> ::Inst* {
+            switch (bf) {
+            case PipeBlendFactor::kZero: return vf0;
+            case PipeBlendFactor::kOne: return vf1;
+            case PipeBlendFactor::kSrcColor: return vs[c];
+            case PipeBlendFactor::kOneMinusSrcColor: return B.op2(::Op::FSub, IT_VF32, vf1, vs[c]);
+            case PipeBlendFactor::kDstColor: return vd[c];
+            case PipeBlendFactor::kOneMinusDstColor: return B.op2(::Op::FSub, IT_VF32, vf1, vd[c]);
+            case PipeBlendFactor::kSrcAlpha: return vs[3];
+            case PipeBlendFactor::kOneMinusSrcAlpha: return B.op2(::Op::FSub, IT_VF32, vf1, vs[3]);
+            case PipeBlendFactor::kDstAlpha: return vd[3];
+            case PipeBlendFactor::kOneMinusDstAlpha: return B.op2(::Op::FSub, IT_VF32, vf1, vd[3]);
+            case PipeBlendFactor::kConstColor: return vbc[c];
+            case PipeBlendFactor::kOneMinusConstColor: return B.op2(::Op::FSub, IT_VF32, vf1, vbc[c]);
+            case PipeBlendFactor::kConstAlpha: return vbc[3];
+            case PipeBlendFactor::kOneMinusConstAlpha: return B.op2(::Op::FSub, IT_VF32, vf1, vbc[3]);
+            case PipeBlendFactor::kSrcAlphaSaturate:
+                return c == 3 ? vf1 : B.op2(::Op::FMin, IT_VF32, vs[3], B.op2(::Op::FSub, IT_VF32, vf1, vd[3]));
+            case PipeBlendFactor::kSrc1Color: return vs1[c];
+            case PipeBlendFactor::kOneMinusSrc1Color: return B.op2(::Op::FSub, IT_VF32, vf1, vs1[c]);
+            case PipeBlendFactor::kSrc1Alpha: return vs1[3];
+            case PipeBlendFactor::kOneMinusSrc1Alpha: return B.op2(::Op::FSub, IT_VF32, vf1, vs1[3]);
+            }
+            return vf0;
+        };
+        ::Inst* vout[4];
+        for (int c = 0; c < 4; ++c) {
+            const bool isA = c == 3;
+            ::Inst* sf = vbf(isA ? b.src_a : b.src_rgb, c);
+            ::Inst* df = vbf(isA ? b.dst_a : b.dst_rgb, c);
+            const PipeBlendEq eq = isA ? b.eq_a : b.eq_rgb;
+            if (eq == PipeBlendEq::kSubtract)
+                vout[c] = B.op2(::Op::FSub, IT_VF32, B.op2(::Op::FMul, IT_VF32, vs[c], sf), B.op2(::Op::FMul, IT_VF32, vd[c], df));
+            else if (eq == PipeBlendEq::kReverseSubtract)
+                vout[c] = B.op2(::Op::FSub, IT_VF32, B.op2(::Op::FMul, IT_VF32, vd[c], df), B.op2(::Op::FMul, IT_VF32, vs[c], sf));
+            else if (eq == PipeBlendEq::kMin) vout[c] = B.op2(::Op::FMin, IT_VF32, vs[c], vd[c]);
+            else if (eq == PipeBlendEq::kMax) vout[c] = B.op2(::Op::FMax, IT_VF32, vs[c], vd[c]);
+            else vout[c] = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, vs[c], sf), B.op2(::Op::FMul, IT_VF32, vd[c], df));
+        }
+        for (int c = 0; c < 4; ++c) vs[c] = vclamp01(vout[c]);
+    }
+    ::Inst* vPack = nullptr;
+    const int pShifts[4] = {rShift, 8, bShift, 24};
+    for (int c = 0; c < 4; ++c) {
+        ::Inst* chI = nullptr;
+        if (c == 3 && !hasAlpha) chI = viFF;
+        else {
+            ::Inst* sc = B.op2(::Op::FAdd, IT_VF32, B.op2(::Op::FMul, IT_VF32, vs[c], vf255), vfHalf);
+            ::Inst* fi = f->newInst(::Op::FToI, IT_V32, bSimd, IRFunc::zeroLoc, sc);
+            fi->sign = true;
+            chI = B.op2(::Op::And, IT_V32, B.add(fi), viFF);
+        }
+        ::Inst* sCh = pShifts[c] ? B.op2(::Op::Shl, IT_V32, chI, B.c64(pShifts[c])) : chI;
+        vPack = c == 0 ? sCh : B.op2(::Op::Or, IT_V32, vPack, sCh);
+    }
+    ::Inst* qSt = f->newInst(::Op::VStore, IT_VOID, bSimd, IRFunc::zeroLoc, pxBase, vPack, pitch);
+    qSt->size = 4;
+    qSt->aux = 5;
+    B.add(qSt);
+    B.br(bStep);
+
+    // Partial-quad scalar path.
+    B.bb = bScalar;
+    for (int l = 0; l < 4; ++l) {
+        Block* bLane = f->newBlock();
+        Block* bNext = f->newBlock();
+        B.condBr(B.op2(::Op::Ne, IT_W, B.op2(::Op::And, IT_W, mask, B.c64(1ll << l)), B.c64(0)), bLane, bNext);
+        B.bb = bLane;
+        ::Inst* addr = pxBase;
+        if (l >> 1) addr = B.op2(::Op::Add, IT_W, addr, pitch);
+        if (l & 1) addr = B.ptrAdd(addr, 4);
+        ::Inst* s[4];
+        for (int c = 0; c < 4; ++c) s[c] = B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(colPtr, c * 16 + l * 4)));
+        if (blendEn) {
+            ::Inst* dWord = B.loadLE32(addr);
+            ::Inst* s1[4] = {};
+            if (needSrc1)
+                for (int c = 0; c < 4; ++c) s1[c] = B.clamp01(B.loadRaw(IT_F32, 4, B.ptrAdd(src1Ptr, c * 16 + l * 4)));
+            ::Inst* d[4] = {B.unpackUnorm8(dWord, rShift), B.unpackUnorm8(dWord, 8), B.unpackUnorm8(dWord, bShift),
+                            hasAlpha ? B.unpackUnorm8(dWord, 24) : B.cf32(1.0f)};
+            ::Inst* out[4];
+            for (int c = 0; c < 4; ++c) {
+                const bool isA = c == 3;
+                out[c] = emit_blend_eq(B, isA ? b.eq_a : b.eq_rgb, s[c], emit_blend_factor(B, isA ? b.src_a : b.src_rgb, c, s, s1, d, bc),
+                                       d[c], emit_blend_factor(B, isA ? b.dst_a : b.dst_rgb, c, s, s1, d, bc));
+            }
+            for (int c = 0; c < 4; ++c) s[c] = out[c];
+        }
+        ::Inst* packed = B.op2(::Op::Or, IT_W, rShift ? B.op2(::Op::Shl, IT_W, B.packUnorm8(s[0]), B.c64(rShift)) : B.packUnorm8(s[0]),
+                               B.op2(::Op::Shl, IT_W, B.packUnorm8(s[1]), B.c64(8)));
+        packed = B.op2(::Op::Or, IT_W, packed, bShift ? B.op2(::Op::Shl, IT_W, B.packUnorm8(s[2]), B.c64(bShift)) : B.packUnorm8(s[2]));
+        packed = B.op2(::Op::Or, IT_W, packed, B.op2(::Op::Shl, IT_W, hasAlpha ? B.packUnorm8(s[3]) : B.c64(0xff), B.c64(24)));
+        B.storeLE32(addr, packed);
+        B.br(bNext);
+        B.bb = bNext;
+    }
+    B.br(bStep);
+
+    B.bb = bStep;
+    B.storeRaw(4, gSlot, B.op2(::Op::Add, IT_W, g, B.c64(1)));
+    B.br(bLoop);
+
+    B.bb = bExit;
+    B.add(f->newInst(::Op::Ret, IT_VOID, bExit));
+    return true;
+}
+
+static uint64_t rt_key(PipeFmt fmt, const pipe::Blend& b, bool full) {
     uint64_t key = (static_cast<uint64_t>(fmt) << 0) | (uint64_t{b.enable ? 1u : 0u} << 8) |
                    (uint64_t{full ? 1u : 0u} << 9) | (1ull << 63);
     if (b.enable) {
@@ -937,6 +1219,56 @@ RtFn lookup_rt(PipeFmt fmt, const pipe::Blend& b, bool full) {
                (static_cast<uint64_t>(b.eq_rgb) << 32) | (static_cast<uint64_t>(b.src_a) << 40) |
                (static_cast<uint64_t>(b.dst_a) << 48) | (static_cast<uint64_t>(b.eq_a) << 56);
     }
+    return key;
+}
+
+RtGroupFn lookup_rt_group(PipeFmt fmt, const pipe::Blend& b, bool full) {
+    int rShift = 0, bShift = 0;
+    bool hasAlpha = true;
+    if (!supported_rt_fmt(fmt, rShift, bShift, hasAlpha) || !full) return nullptr;
+    const uint64_t key = rt_key(fmt, b, full);
+    while (gRopLock.test_and_set(std::memory_order_acquire))
+        ;
+    struct Unlock {
+        ~Unlock() { gRopLock.clear(std::memory_order_release); }
+    } guard;
+    RopEntry* freeSlot = nullptr;
+    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
+        if (gRtGroupCache[i].used && gRtGroupCache[i].key == key)
+            return gRtGroupCache[i].failed ? nullptr : reinterpret_cast<RtGroupFn>(gRtGroupCache[i].fn);
+        if (!gRtGroupCache[i].used && !freeSlot) freeSlot = &gRtGroupCache[i];
+    }
+    if (!freeSlot) return nullptr;
+    const char* targetName = hostTarget();
+    Target* T = targetName ? targetByName(targetName) : nullptr;
+    if (T) enableHostExts(*T, false);
+    if (!T) { freeSlot->used = true; freeSlot->key = key; freeSlot->failed = true; return nullptr; }
+    IRModule M;
+    M.wordBits = T->wordBits();
+    M.cc = T->cc;
+    if (!emit_rt_group_ir(M, *T, fmt, b, full)) {
+        freeSlot->used = true; freeSlot->key = key; freeSlot->failed = true; return nullptr;
+    }
+    CompileOptions opt;
+    opt.optLevel = 2;
+    StrBuf err;
+    if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
+        freeSlot->used = true; freeSlot->key = key; freeSlot->failed = true; return nullptr;
+    }
+    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, "sw_rt_group");
+    freeSlot->key = key;
+    freeSlot->used = true;
+    freeSlot->failed = (freeSlot->fn == nullptr);
+    return reinterpret_cast<RtGroupFn>(freeSlot->fn);
+}
+
+RtFn lookup_rt(PipeFmt fmt, const pipe::Blend& b, bool full) {
+    int rShift = 0, bShift = 0;
+    bool hasAlpha = true;
+    const bool extraFmt = (fmt == PipeFmt::kB5G6R5Unorm || fmt == PipeFmt::kR32G32B32A32Float) && !b.enable && full;
+    if (!extraFmt && !supported_rt_fmt(fmt, rShift, bShift, hasAlpha)) return nullptr;
+
+    const uint64_t key = rt_key(fmt, b, full);
 
     while (gRopLock.test_and_set(std::memory_order_acquire))
         ;
@@ -989,7 +1321,7 @@ RtFn lookup_rt(PipeFmt fmt, const pipe::Blend& b, bool full) {
 }
 
 DsFn lookup_ds(PipeFmt fmt, PipeCompare zfunc, bool write) {
-    if (fmt != PipeFmt::kZ32Float && fmt != PipeFmt::kZ24UnormS8Uint) return nullptr;
+    if (fmt != PipeFmt::kZ32Float && fmt != PipeFmt::kZ24UnormS8Uint && fmt != PipeFmt::kZ16Unorm) return nullptr;
     const uint64_t key = (static_cast<uint64_t>(fmt) << 0) | (static_cast<uint64_t>(zfunc) << 8) |
                          (uint64_t{write ? 1u : 0u} << 16) | (1ull << 63);
 
@@ -1231,6 +1563,7 @@ VFetchFn lookup_vfetch(PipeFmt fmt) {
 namespace gpu::sw::detail::jit_rop {
 
 RtFn lookup_rt(PipeFmt, const pipe::Blend&, bool) { return nullptr; }
+RtGroupFn lookup_rt_group(PipeFmt, const pipe::Blend&, bool) { return nullptr; }
 DsFn lookup_ds(PipeFmt, PipeCompare, bool) { return nullptr; }
 InterpFn lookup_interp(uint32_t, uint32_t) { return nullptr; }
 Tex2dFn lookup_tex2d(PipeFmt, bool, abi::PipeWrap, abi::PipeWrap, bool) { return nullptr; }

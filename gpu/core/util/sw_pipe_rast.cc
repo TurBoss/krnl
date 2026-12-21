@@ -749,6 +749,11 @@ void Ctx::flush(const Tri& t, const Setup& s) {
         const Rt& r = rt[0];
         const uint32_t out_reg = r.out;
         const bool has_src1 = src1 != kNone;
+        if (r.group && live) {
+            const ip::Reg* cols = &fs_out(out_reg, 0);
+            r.group(r, frags.x, frags.y, cols, has_src1 ? &fs_out(src1, 0) : cols, live, n);
+            return;
+        }
         for (uint32_t g = 0; g < n; ++g) {
             if (const uint32_t mask = live >> (ip::kLanes * g) & ip::kAllLanes) {
                 const ip::Reg& col = fs_out(out_reg, g);
@@ -901,6 +906,11 @@ void Ctx::flush_w(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrags) 
         const Rt& r = rt[0];
         const uint32_t out_reg = r.out;
         const bool has_src1 = src1 != kNone;
+        if (r.group && live) {
+            const ip::Reg* cols = &fs_out_w(wf, out_reg, 0);
+            r.group(r, wfrags.x, wfrags.y, cols, has_src1 ? &fs_out_w(wf, src1, 0) : cols, live, n);
+            return;
+        }
         for (uint32_t g = 0; g < n; ++g) {
             if (const uint32_t mask = live >> (ip::kLanes * g) & ip::kAllLanes) {
                 const ip::Reg& col = fs_out_w(wf, out_reg, g);

@@ -8,10 +8,13 @@
 
 namespace gpu::sw::detail::jit_rop {
 
-// Specialized native RtFn for 8-bit 32bpp unorm render targets.
+// Specialized native RtFn for 8-bit 32bpp unorm, RGB565, and RGBA32F render targets.
 RtFn lookup_rt(PipeFmt fmt, const pipe::Blend& b, bool full);
 
-// Specialized native DsFn for Z32Float / Z24UnormS8Uint depth-only targets.
+// Batched native RtGroupFn for 1..4 quads of a Frags group (hoists blend/SIMD constants once).
+RtGroupFn lookup_rt_group(PipeFmt fmt, const pipe::Blend& b, bool full);
+
+// Specialized native DsFn for Z32Float / Z24UnormS8Uint / Z16Unorm depth-only targets.
 DsFn lookup_ds(PipeFmt fmt, PipeCompare zfunc, bool write);
 
 // Native JIT 4-lane perspective varying interpolation across n quad groups (1..4).

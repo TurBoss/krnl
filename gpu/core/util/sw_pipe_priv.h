@@ -114,11 +114,14 @@ struct Tri {
 struct Rt;
 // Writes the pixels `mask` of a quad at px, its rows `pitch` bytes apart
 using RtFn = void (*)(const Rt& rt, uint8_t* px, uint32_t pitch, const ip::Reg& col, const ip::Reg& src1, uint32_t mask);
+// Batched writer for n quads (1..4) of a Frags group, hoisting blend/format constants once.
+using RtGroupFn = void (*)(const Rt& rt, const int32_t* xs, const int32_t* ys, const ip::Reg* cols, const ip::Reg* src1s, uint32_t live, uint32_t n);
 struct Rt {
     uint8_t *base, *base0; // of the layer drawn to, of the first
     uint64_t layer_stride;
     uint32_t pitch, bpp, out;
     RtFn quad;
+    RtGroupFn group;
     pipe::Blend blend;
     float bc[4];
     bool full;

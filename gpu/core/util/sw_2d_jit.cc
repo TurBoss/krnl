@@ -394,6 +394,12 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
                            op == CompOp::kOver && !hasSrc && hasMask && !mskSampled && !mskLinear && !textBg &&
                            mask_fmt == Fmt2d::kA8 &&
                            (dst_fmt == Fmt2d::kArgb8888 || dst_fmt == Fmt2d::kXrgb8888);
+    // Explicit 4-pixel IT_V32 SIMD fast path for in-bounds 1-pass bilinear ARGB8888/XRGB8888 -> ARGB8888/XRGB8888.
+    const bool simdBilin4 = (T.features & FT_VEC) && T.vec.width(IT_V32) == 16 && !T.bigEndian &&
+                            op == CompOp::kSrc && hasSrc && srcLinear && srcInBounds && !hasMask && !modColor &&
+                            !straightSrc && !textBg &&
+                            (dst_fmt == Fmt2d::kArgb8888 || dst_fmt == Fmt2d::kXrgb8888) &&
+                            (src_fmt == Fmt2d::kArgb8888 || src_fmt == Fmt2d::kXrgb8888);
     if (simdOver4) {
         Block* bVLoop = f->newBlock();
         Block* bVBody = f->newBlock();
@@ -533,6 +539,85 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
         B.bb = bTNext;
         B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, vi, B.c(4)));
         B.br(bTLoop);
+    } else if (simdBilin4) {
+        Block* bBLoop = f->newBlock();
+        Block* bBBody = f->newBlock();
+        ::Inst* vl = f->newInst(::Op::VLen, IT_W, bEntry, IRFunc::zeroLoc, B.c(4));
+        vl->imm = 4;
+        B.add(vl);
+        auto vsplat = [&](::Inst* sc) { return B.add(f->newInst(::Op::VSplat, IT_V32, bEntry, IRFunc::zeroLoc, sc)); };
+        ::Inst* vFF = vsplat(B.c(0xff));
+        ::Inst* v256 = vsplat(B.c(256));
+        ::Inst* vHalf = vsplat(B.c(0x8000));
+        ::Inst* vyf = vsplat(syF);
+        ::Inst* viyf = vsplat(B.op2(::Op::Sub, B.c(256), syF));
+        ::Inst* p0Slot = B.slot(16, 16);
+        ::Inst* p1Slot = B.slot(16, 16);
+        ::Inst* p2Slot = B.slot(16, 16);
+        ::Inst* p3Slot = B.slot(16, 16);
+        ::Inst* xfSlot = B.slot(16, 16);
+        B.br(bBLoop);
+
+        B.bb = bBLoop;
+        ::Inst* vi = B.loadRaw(sizeof(size_t), iSlot);
+        B.condBr(B.op2(::Op::LeU, B.op2(::Op::Add, vi, B.c(4)), nWord), bBBody, bLoop);
+
+        B.bb = bBBody;
+        ::Inst* uBase = B.op2(::Op::Add, sU0, B.op2(::Op::Mul, vi, sDu));
+        for (int k = 0; k < 4; ++k) {
+            ::Inst* uk = k ? B.op2(::Op::Add, uBase, B.op2(::Op::Mul, B.c(k), sDu)) : uBase;
+            ::Inst* qk = B.op2(::Op::ShrA, B.op2(::Op::Add, uk, B.c(0x80)), B.c(8));
+            ::Inst* ik = B.op2(::Op::ShrA, qk, B.c(8));
+            ::Inst* off = B.op2(::Op::Shl, ik, B.c(2));
+            ::Inst* xfk = B.op2(::Op::And, qk, B.c(0xff));
+            // Single 64-bit load fetches adjacent (p0, p1) from row0 and (p2, p3) from row1.
+            ::Inst* pair0 = B.loadRaw(8, B.op2(::Op::Add, src0Row, off));
+            ::Inst* pair1 = B.loadRaw(8, B.op2(::Op::Add, src1Row, off));
+            B.storeRaw(4, B.ptrAdd(p0Slot, k * 4), pair0);
+            B.storeRaw(4, B.ptrAdd(p1Slot, k * 4), B.op2(::Op::ShrL, pair0, B.c(32)));
+            B.storeRaw(4, B.ptrAdd(p2Slot, k * 4), pair1);
+            B.storeRaw(4, B.ptrAdd(p3Slot, k * 4), B.op2(::Op::ShrL, pair1, B.c(32)));
+            B.storeRaw(4, B.ptrAdd(xfSlot, k * 4), xfk);
+        }
+        auto vld = [&](::Inst* addr) {
+            ::Inst* ld = f->newInst(::Op::VLoad, IT_V32, bBBody, IRFunc::zeroLoc, addr, vl);
+            ld->size = 4;
+            return B.add(ld);
+        };
+        auto vop2 = [&](::Op o, ::Inst* a, ::Inst* b) { return B.add(f->newInst(o, IT_V32, bBBody, IRFunc::zeroLoc, a, b)); };
+        ::Inst* vp0 = vld(p0Slot);
+        ::Inst* vp1 = vld(p1Slot);
+        ::Inst* vp2 = vld(p2Slot);
+        ::Inst* vp3 = vld(p3Slot);
+        ::Inst* vxf = vld(xfSlot);
+        ::Inst* vixf = vop2(::Op::Sub, v256, vxf);
+        ::Inst* vw0 = vop2(::Op::Mul, vixf, viyf);
+        ::Inst* vw1 = vop2(::Op::Mul, vxf, viyf);
+        ::Inst* vw2 = vop2(::Op::Mul, vixf, vyf);
+        ::Inst* vw3 = vop2(::Op::Mul, vxf, vyf);
+        ::Inst* vOut = nullptr;
+        const bool srcHasA = src_fmt == Fmt2d::kArgb8888;
+        const int nch = (dst_fmt == Fmt2d::kArgb8888 && srcHasA) ? 4 : 3;
+        for (int c = 0; c < nch; ++c) {
+            const int sh = c * 8;
+            auto ch = [&](::Inst* v) { return sh ? vop2(::Op::And, vop2(::Op::ShrL, v, B.c(sh)), vFF) : vop2(::Op::And, v, vFF); };
+            ::Inst* acc = vHalf;
+            acc = vop2(::Op::Add, acc, vop2(::Op::Mul, ch(vp0), vw0));
+            acc = vop2(::Op::Add, acc, vop2(::Op::Mul, ch(vp1), vw1));
+            acc = vop2(::Op::Add, acc, vop2(::Op::Mul, ch(vp2), vw2));
+            acc = vop2(::Op::Add, acc, vop2(::Op::Mul, ch(vp3), vw3));
+            ::Inst* res = vop2(::Op::ShrL, acc, B.c(16));
+            ::Inst* placed = sh ? vop2(::Op::Shl, res, B.c(sh)) : res;
+            vOut = c == 0 ? placed : vop2(::Op::Or, vOut, placed);
+        }
+        if (dst_fmt == Fmt2d::kArgb8888 && !srcHasA)
+            vOut = vop2(::Op::Or, vOut, vsplat(B.c(static_cast<i64>(0xff000000u))));
+        ::Inst* dAddr = B.op2(::Op::Add, dstRow, B.op2(::Op::Shl, vi, B.c(2)));
+        ::Inst* vst = f->newInst(::Op::VStore, IT_VOID, bBBody, IRFunc::zeroLoc, dAddr, vOut, vl);
+        vst->size = 4;
+        B.add(vst);
+        B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, vi, B.c(4)));
+        B.br(bBLoop);
     } else {
         B.br(bLoop);
     }

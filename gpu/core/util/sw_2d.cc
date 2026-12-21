@@ -450,6 +450,62 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
 
 void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, size_t n) {
     const Fmt2dInfo &df = fmt2d(d.fmt), &af = fmt2d(atlas.fmt);
+#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
+    if (!n) return;
+    // Hoist JIT span lookups out of the per-glyph loop (eliminates per-glyph cache lock).
+    const uint16_t bgFlag = background ? jit::kFlagTextBg : 0u;
+    const jit::SpanFn spanMask = jit::lookup_or_compile(CompOp::kOver, d.fmt, Fmt2d::kNative, atlas.fmt,
+                                                        static_cast<uint16_t>(jit::kFlagHasMask | bgFlag));
+    const jit::SpanFn spanBlank = background ? jit::lookup_or_compile(CompOp::kOver, d.fmt, Fmt2d::kNative, atlas.fmt, bgFlag) : nullptr;
+    auto draw_glyph = [&](const Glyph& gl) {
+        const Px fg = premultiply(gl.fg), bg = background ? premultiply(gl.bg) : Px{0, 0, 0, 0};
+        const uint32_t bpx = pack(bg, df);
+        const bool solid = background && bg.a == 65535;
+        if (gl.blank) {
+            if (solid) fill(d, gl.x, gl.y, gl.w, gl.h, bpx);
+            if (!background || solid) return;
+        }
+        const jit::SpanFn span = gl.blank ? spanBlank : spanMask;
+        if (!span) return;
+        const uint32_t fg8 = gl.blank ? 0u : px_to_argb8888(fg);
+        const uint32_t bg8 = background ? px_to_argb8888(bg) : 0u;
+        for (uint32_t y = 0; y < gl.h; ++y) {
+            jit::SpanArgs args{};
+            args.dst = at(d, gl.x, gl.y + y);
+            args.color = fg8;
+            args.bg_color = bg8;
+            args.n = gl.w;
+            if (!gl.blank) {
+                args.msk0 = af.bpp == 1 ? atlas.p + size_t{gl.ay + y} * atlas.pitch : at(atlas, gl.ax, gl.ay + y);
+                args.msk_x0 = gl.ax;
+            }
+            span(&args);
+        }
+    };
+    // Parallelize large non-overlapping glyph runs (e.g. terminal/UI redraws) across the SMP pool.
+    bool disjoint = n >= 64;
+    uint32_t rowBottom = n ? g[0].y + g[0].h : 0;
+    for (size_t i = 1; disjoint && i < n; ++i) {
+        const Glyph &a = g[i - 1], &b = g[i];
+        if (b.y >= rowBottom) {
+            rowBottom = b.y + b.h;
+        } else if (b.y == a.y && b.x >= a.x + a.w) {
+            if (b.y + b.h > rowBottom) rowBottom = b.y + b.h;
+        } else {
+            disjoint = false;
+        }
+    }
+    const int nt = disjoint ? sw_pool::ncpus() : 1;
+    if (nt > 1) {
+        sw_pool::parallel(nt, [&](int tid) {
+            const size_t i0 = (size_t(tid) * n) / size_t(nt);
+            const size_t i1 = (size_t(tid + 1) * n) / size_t(nt);
+            for (size_t i = i0; i < i1; ++i) draw_glyph(g[i]);
+        });
+    } else {
+        for (size_t i = 0; i < n; ++i) draw_glyph(g[i]);
+    }
+#else
     for (; n; --n, ++g) {
         const Px fg = premultiply(g->fg), bg = background ? premultiply(g->bg) : Px{0, 0, 0, 0};
         const uint32_t bpx = pack(bg, df);
@@ -458,25 +514,6 @@ void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, siz
             if (solid) fill(d, g->x, g->y, g->w, g->h, bpx);
             if (!background || solid) continue;
         }
-#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
-        const uint16_t jflags = static_cast<uint16_t>((g->blank ? 0u : jit::kFlagHasMask) | (background ? jit::kFlagTextBg : 0u));
-        const jit::SpanFn span = jit::lookup_or_compile(CompOp::kOver, d.fmt, Fmt2d::kNative, atlas.fmt, jflags);
-        if (!span) continue;
-        const uint32_t fg8 = g->blank ? 0u : px_to_argb8888(fg);
-        const uint32_t bg8 = background ? px_to_argb8888(bg) : 0u;
-        for (uint32_t y = 0; y < g->h; ++y) {
-            jit::SpanArgs args{};
-            args.dst = at(d, g->x, g->y + y);
-            args.color = fg8;
-            args.bg_color = bg8;
-            args.n = g->w;
-            if (!g->blank) {
-                args.msk0 = af.bpp == 1 ? atlas.p + size_t{g->ay + y} * atlas.pitch : at(atlas, g->ax, g->ay + y);
-                args.msk_x0 = g->ax;
-            }
-            span(&args);
-        }
-#else
         const uint32_t bytes = df.bytes();
         const uint32_t fpx = pack(fg, df);
         const bool mono = af.bpp == 1 && fg.a == 65535 && (solid || !background) && !g->blank;
@@ -504,8 +541,8 @@ void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, siz
                 blend_span(row + size_t{x} * bytes, df, CompOp::kOver, s, k);
             }
         }
-#endif
     }
+#endif
 }
 
 uint32_t read_argb(const Surf& s, uint32_t x, uint32_t y) {

@@ -134,11 +134,13 @@ bool Ctx::setup_targets() {
         for (int k = 0; k < 16; ++k) used |= r.wmask[k] != 0, full &= r.wmask[k] == all[k];
         bool unorm = false;
         if (out == kNone || !used || !select_rt(sf.fmt, b.enable, r.quad, unorm)) continue;
+        r.group = nullptr;
         if (b.logic && (unorm || pipe::fmt_is_integer(sf.fmt))) {
             select_rt(sf.fmt, false, r.store, unorm);
             r.quad = rt_logic;
         } else if (RtFn jfn = jit_rop::lookup_rt(sf.fmt, b, full)) {
             r.quad = jfn;
+            r.group = jit_rop::lookup_rt_group(sf.fmt, b, full);
         }
         r.base = r.base0 = mem_at(vram, sf.mem.vram), r.layer_stride = sf.layer_stride;
         limit_layers(sf);
