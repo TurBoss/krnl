@@ -154,8 +154,9 @@ void vf2_devices(hal::BootInfo& boot) {
     };
     // SDIO1 (microSD) via generic DW-MMC in PIO-only mode (non-coherent JH7110)
     add_dev(0x16020000ULL, 0x10000u, 75u, abi::kPlatformDwMmc, 50000u, "starfive,jh7110-mmc");
-    // GMAC0 via StarFive DWMAC
-    add_dev(0x16030000ULL, 0x10000u, 7u, abi::kPlatformStarFiveGmac, 0u, "starfive,jh7110-gmac");
+    // GMAC0 / GMAC1 via StarFive DWMAC
+    add_dev(0x16030000ULL, 0x10000u, 7u, abi::kPlatformStarFiveGmac, 0u, "starfive,jh7110-dwmac");
+    add_dev(0x16040000ULL, 0x10000u, 78u, abi::kPlatformStarFiveGmac, 0u, "starfive,jh7110-dwmac");
 
     const char* const cmdline = boot.cmdline;
     if (cmdline && (hal::cmdline_has(cmdline, "vf2.gpu=1") || hal::cmdline_has(cmdline, "vf2.gpu"))) {
