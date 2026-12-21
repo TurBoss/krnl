@@ -537,21 +537,45 @@ int32_t spawn_driver_proc(abi::IoRing& ring, const char* bdf_str, const char* mo
     return rc;
 }
 
-void append_cpu_report(abi::IoRing& ring, Registry& reg, Report& report) {
-    usr::Vec<char> text;
-    if (!usr::read_all(ring, "/dev/bus/cpu", text) || nothing(text)) return;
+bool read_attr(abi::IoRing& ring, const char* dir, const char* dev, const char* attr, char* out, size_t cap) {
+    char path[96]{};
+    size_t p = usr::append_str(path, 0, dir);
+    path[p++] = '/';
+    p = usr::append_str(path, p, dev);
+    path[p++] = '/';
+    p = usr::append_str(path, p, attr);
+    path[p] = '\0';
+    usr::Vec<char> v;
+    if (!usr::read_all(ring, path, v) || v.empty()) return false;
+    size_t n = v.size();
+    while (n > 0 && (v[n - 1] == '\0' || v[n - 1] == '\n' || v[n - 1] == '\r' || v[n - 1] == ' ')) --n;
+    copy_str(out, cap, v.data(), n);
+    return n > 0;
+}
 
-    const char* p = text.data();
-    const char* vend = nullptr;
-    size_t vlen = 0;
-    for (size_t i = 0; i + 7 < text.size(); ++i) {
-        if (usr::starts_with(p + i, text.size() - i, "vendor=")) {
-            vend = p + i + 7;
-            while (i + 7 + vlen < text.size() && vend[vlen] != ' ' && vend[vlen] != '\n' && vend[vlen] != '\0') ++vlen;
-            break;
-        }
+template <class F>
+void each_dir_entry(abi::IoRing& ring, const char* dir, F&& fn) {
+    usr::Vec<char> listing;
+    if (!usr::read_all(ring, dir, listing) || listing.empty()) return;
+    const char* p = listing.data();
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') ++p;
+        if (*p == '\0') break;
+        const char* tok = p;
+        while (*p != '\0' && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') ++p;
+        size_t len = static_cast<size_t>(p - tok);
+        if (len > 0 && tok[len - 1] == '/') --len;
+        if (len == 0 || len >= 48) continue;
+        char name[48]{};
+        copy_str(name, sizeof(name), tok, len);
+        fn(name, len);
     }
-    if (!vend || vlen == 0) return;
+}
+
+void append_cpu_report(abi::IoRing& ring, Registry& reg, Report& report) {
+    char vend[32]{};
+    if (!read_attr(ring, "/dev/bus/cpu", "cpu0", "vendor", vend, sizeof(vend))) return;
+    const size_t vlen = usr::cstr_len(vend);
 
     for (size_t i = 0; i < reg.mods.size(); ++i) {
         ModInfo& m = reg.mods[i];
@@ -571,9 +595,7 @@ void append_cpu_report(abi::IoRing& ring, Registry& reg, Report& report) {
                 if (m.spawned_pid > 0) (void)resume_driver(ring, m.spawned_pid);
             }
         }
-        report << "cpu ";
-        report.append(vend, vlen);
-        report << " drv=" << m.name;
+        report << "cpu " << vend << " drv=" << m.name;
         if (m.spawned_pid > 0) report << " pid=" << static_cast<uint32_t>(m.spawned_pid);
         report << " role=" << (m.role[0] ? m.role : "cpu")
                << (m.spawned_pid > 0 ? " state=bound\n" : " state=avail\n");
@@ -581,94 +603,41 @@ void append_cpu_report(abi::IoRing& ring, Registry& reg, Report& report) {
 }
 
 void append_isa_report(abi::IoRing& ring, Registry& reg, Report& report) {
-    usr::Vec<char> text;
-    if (!usr::read_all(ring, "/dev/bus/isa", text) || nothing(text)) return;
-
-    const char* p = text.data();
-    while (*p != '\0') {
-        const char* line = p;
-        while (*p != '\0' && *p != '\n') ++p;
-        const size_t llen = static_cast<size_t>(p - line);
-        if (*p == '\n') ++p;
-        if (llen < 10) continue;
-
-        size_t tlen = 0;
-        while (tlen < llen && line[tlen] != ' ') ++tlen;
-        const char* id_ptr = nullptr;
-        size_t id_len = 0;
-        const char* name_ptr = nullptr;
-        size_t name_len = 0;
-        for (size_t i = tlen; i + 3 < llen; ++i) {
-            if (!id_ptr && usr::starts_with(line + i, llen - i, "id=")) {
-                id_ptr = line + i + 3;
-                while (i + 3 + id_len < llen && id_ptr[id_len] != ' ') ++id_len;
-            } else if (!name_ptr && usr::starts_with(line + i, llen - i, "name=")) {
-                name_ptr = line + i + 5;
-                while (i + 5 + name_len < llen && name_ptr[name_len] != ' ') ++name_len;
-            }
-        }
-        ModInfo* m = (id_ptr && id_len > 0) ? reg.match_str(BusKind::kIsa, id_ptr, id_len) : nullptr;
+    each_dir_entry(ring, "/dev/bus/isa", [&](const char* dev, size_t) {
+        char id[24]{}, name[40]{};
+        const bool has_id = read_attr(ring, "/dev/bus/isa", dev, "id", id, sizeof(id)) && !usr::str_eq(id, "none");
+        if (!read_attr(ring, "/dev/bus/isa", dev, "name", name, sizeof(name))) copy_str(name, sizeof(name), "isa-dev", 7);
+        ModInfo* m = has_id ? reg.match_str(BusKind::kIsa, id, usr::cstr_len(id)) : nullptr;
         const int32_t pid = m ? find_driver_pid(ring, m->name) : -1;
 
-        report.append(line, tlen);
-        report << ' ';
-        if (name_len > 0) report.append(name_ptr, name_len);
-        else report << "isa-dev";
-        if (id_len > 0) {
-            report << " id=";
-            report.append(id_ptr, id_len);
-        }
+        report << dev << ' ' << name;
+        if (has_id) report << " id=" << id;
         report << " drv=" << (m ? m->name : "none");
         if (pid > 0) report << " pid=" << static_cast<uint32_t>(pid);
         report << " role=" << (m && m->role[0] ? m->role : "isa")
                << " state=" << (pid > 0 ? "bound" : m ? "avail" : "unmatched") << '\n';
-    }
+    });
 }
 
 void append_platform_report(abi::IoRing& ring, Registry& reg, Report& report) {
-    usr::Vec<char> text;
-    if (!usr::read_all(ring, "/dev/bus/platform", text) || nothing(text)) return;
-
-    const char* p = text.data();
-    while (*p != '\0') {
-        const char* line = p;
-        while (*p != '\0' && *p != '\n') ++p;
-        const size_t llen = static_cast<size_t>(p - line);
-        if (*p == '\n') ++p;
-        if (llen < 8) continue;
-
-        size_t node_len = 0;
-        while (node_len < llen && line[node_len] != ' ') ++node_len;
-        const char* compat_ptr = nullptr;
-        size_t compat_len = 0;
-        for (size_t i = node_len; i + 7 < llen; ++i) {
-            if (usr::starts_with(line + i, llen - i, "compat=")) {
-                compat_ptr = line + i + 7;
-                while (i + 7 + compat_len < llen && compat_ptr[compat_len] != ' ') ++compat_len;
-                break;
-            }
-        }
-        if (!compat_ptr || compat_len == 0 || (compat_len == 1 && compat_ptr[0] == '-')) continue;
-
-        ModInfo* m = reg.match_str(BusKind::kDt, compat_ptr, compat_len);
+    each_dir_entry(ring, "/dev/bus/platform", [&](const char* dev, size_t) {
+        char compat[48]{};
+        if (!read_attr(ring, "/dev/bus/platform", dev, "compatible", compat, sizeof(compat)) ||
+            usr::str_eq(compat, "-")) return;
+        ModInfo* m = reg.match_str(BusKind::kDt, compat, usr::cstr_len(compat));
         const int32_t pid = m ? find_driver_pid(ring, m->name) : -1;
 
-        report.append(line, node_len);
-        report << ' ';
-        report.append(compat_ptr, compat_len);
-        report << " drv=" << (m ? m->name : "none");
+        report << dev << ' ' << compat << " drv=" << (m ? m->name : "none");
         if (pid > 0) report << " pid=" << static_cast<uint32_t>(pid);
         report << " role=" << (m && m->role[0] ? m->role : "platform")
                << " state=" << (pid > 0 ? "bound" : m ? "avail" : "unmatched") << '\n';
-    }
+    });
 }
 
 void spawn_acpi_drivers(abi::IoRing& ring, Registry& reg, Report& acpi) {
     if (!acpi.empty()) return;
     usr::Vec<char> devices;
-    if (!usr::read_all(ring, "/dev/bus/acpi", devices) || nothing(devices)) {
-        if (!usr::read_all(ring, "/dev/acpi/devices", devices) || nothing(devices)) return;
-    }
+    if (!usr::read_all(ring, "/dev/acpi/devices", devices) || nothing(devices)) return;
     reg.ensure_loaded(ring);
 
     for (size_t i = 0; i < reg.mods.size(); ++i) {
@@ -708,70 +677,65 @@ void scan_and_bind(abi::IoRing& ring, Registry& reg, Report& report, const Repor
     reg.ensure_loaded(ring);
     report.clear();
 
-    usr::Vec<char> pci;
-    if (usr::read_all(ring, "/dev/bus/pci", pci) && !nothing(pci)) {
-        const char* p = pci.data();
-        while (*p != '\0') {
-            const char* line = p;
-            while (*p != '\0' && *p != '\n') ++p;
-            const size_t llen = static_cast<size_t>(p - line);
-            if (*p == '\n') ++p;
+    each_dir_entry(ring, "/dev/bus/pci", [&](const char* bdf, size_t bdf_len) {
+        if (bdf_len != 7) return;
+        char sv[12]{}, sd[12]{}, sc[12]{}, ss[12]{}, sen[8]{}, sdrv[32]{};
+        if (!read_attr(ring, "/dev/bus/pci", bdf, "vendor", sv, sizeof(sv)) ||
+            !read_attr(ring, "/dev/bus/pci", bdf, "device", sd, sizeof(sd))) return;
+        read_attr(ring, "/dev/bus/pci", bdf, "class", sc, sizeof(sc));
+        read_attr(ring, "/dev/bus/pci", bdf, "subclass", ss, sizeof(ss));
+        read_attr(ring, "/dev/bus/pci", bdf, "enabled", sen, sizeof(sen));
+        read_attr(ring, "/dev/bus/pci", bdf, "driver", sdrv, sizeof(sdrv));
 
-            if (llen < 27) continue;
-            uint16_t vend = 0, dev = 0, cls16 = 0, sub16 = 0;
-            if (!parse_hex_u16(line + 8, 4, vend) || line[12] != ':' ||
-                !parse_hex_u16(line + 13, 4, dev)) {
-                continue;
-            }
-            if (usr::starts_with(line + 18, llen - 18, "cls=")) {
-                parse_hex_u16(line + 22, 2, cls16);
-                parse_hex_u16(line + 25, 2, sub16);
-            }
-            const uint8_t cls = static_cast<uint8_t>(cls16);
-            const uint8_t sub = static_cast<uint8_t>(sub16);
-            const bool off = usr::pci_field_is(line, llen, " enabled=", "0");
-            ModInfo* m = off ? nullptr : reg.match_pci(vend, dev, cls, sub, false);
+        uint16_t vend = 0, dev = 0, cls16 = 0, sub16 = 0;
+        const char* vp = usr::starts_with(sv, "0x") ? (sv + 2) : sv;
+        const char* dp = usr::starts_with(sd, "0x") ? (sd + 2) : sd;
+        const char* cp = usr::starts_with(sc, "0x") ? (sc + 2) : sc;
+        const char* sp = usr::starts_with(ss, "0x") ? (ss + 2) : ss;
+        if (!parse_hex_u16(vp, 4, vend) || !parse_hex_u16(dp, 4, dev)) return;
+        parse_hex_u16(cp, 2, cls16);
+        parse_hex_u16(sp, 2, sub16);
 
-            // Check if a running service already owns this PCI function, or bind/spawn if auto_bind.
-            const char* drv_name = m ? m->name : "none";
-            bool bound = m && usr::pci_driver_is(line, llen, m->name);
-            int32_t drv_pid = -1;
-            if (m && (bound || m->auto_bind)) {
-                drv_pid = find_driver_pid(ring, m->name);
-                bool spawned = false;
-                if (drv_pid <= 0 && m->auto_bind && (m->is_drv || usr::str_eq(m->role, "i2c"))) {
-                    spawned = true;
-                    char bdf_str[8];
-                    copy_str(bdf_str, sizeof(bdf_str), line, 7);
-                    drv_pid = spawn_driver_proc(ring, bdf_str, m->name, true, 0, m->caps);
-                }
-                if (!bound && usr::pci_driver_is(line, llen, "none")) {
-                    if (usr::str_eq(m->role, "hwmon")) {
-                        bound = (drv_pid > 0);
-                    } else {
-                        bound = usr::pci_bind(ring, line, m->name, drv_pid > 0 ? static_cast<uint32_t>(drv_pid) : 0u) > 0;
-                        if (bound && !spawned && usr::str_eq(m->role, "i2c")) scan_smbus(ring);
-                        if (!bound && spawned) {
-                            kill_and_reap(ring, drv_pid);
-                            drv_pid = -1;
-                        }
+        const uint8_t cls = static_cast<uint8_t>(cls16);
+        const uint8_t sub = static_cast<uint8_t>(sub16);
+        const bool off = (sen[0] == '0' && sen[1] == '\0');
+        ModInfo* m = off ? nullptr : reg.match_pci(vend, dev, cls, sub, false);
+
+        const char* drv_name = m ? m->name : "none";
+        bool bound = m && usr::str_eq(sdrv, m->name);
+        int32_t drv_pid = -1;
+        if (m && (bound || m->auto_bind)) {
+            drv_pid = find_driver_pid(ring, m->name);
+            bool spawned = false;
+            if (drv_pid <= 0 && m->auto_bind && (m->is_drv || usr::str_eq(m->role, "i2c"))) {
+                spawned = true;
+                drv_pid = spawn_driver_proc(ring, bdf, m->name, true, 0, m->caps);
+            }
+            if (!bound && usr::str_eq(sdrv, "none")) {
+                if (usr::str_eq(m->role, "hwmon")) {
+                    bound = (drv_pid > 0);
+                } else {
+                    bound = usr::pci_bind(ring, bdf, m->name, drv_pid > 0 ? static_cast<uint32_t>(drv_pid) : 0u) > 0;
+                    if (bound && !spawned && usr::str_eq(m->role, "i2c")) scan_smbus(ring);
+                    if (!bound && spawned) {
+                        kill_and_reap(ring, drv_pid);
+                        drv_pid = -1;
                     }
                 }
-                if (spawned && drv_pid > 0) (void)resume_driver(ring, drv_pid);
             }
-
-            report.append(line, 7);
-            report << ' ' << abi::pci_device_name(vend, dev, cls, sub);
-            if (off) {
-                report << " enabled=0\n";
-                continue;
-            }
-            report << " drv=" << drv_name;
-            if (drv_pid > 0) report << " pid=" << static_cast<uint32_t>(drv_pid);
-            report << " role=" << (m && m->role[0] ? m->role : "other")
-                   << " state=" << (bound ? "bound" : m ? "avail" : "unmatched") << '\n';
+            if (spawned && drv_pid > 0) (void)resume_driver(ring, drv_pid);
         }
-    }
+
+        report << bdf << ' ' << abi::pci_device_name(vend, dev, cls, sub);
+        if (off) {
+            report << " enabled=0\n";
+            return;
+        }
+        report << " drv=" << drv_name;
+        if (drv_pid > 0) report << " pid=" << static_cast<uint32_t>(drv_pid);
+        report << " role=" << (m && m->role[0] ? m->role : "other")
+               << " state=" << (bound ? "bound" : m ? "avail" : "unmatched") << '\n';
+    });
 
     append_cpu_report(ring, reg, report);
     report.append(acpi.data(), acpi.size());
@@ -790,30 +754,32 @@ int32_t autospawn_by_role(abi::IoRing& ring, Registry& reg, const char* want_rol
     }
     role[rlen] = '\0';
 
-    usr::Vec<char> pci;
-    if (!usr::read_all(ring, "/dev/bus/pci", pci) || nothing(pci)) return -1;
-
-    const char* p = pci.data();
-    while (*p != '\0') {
-        const char* line = p;
-        while (*p != '\0' && *p != '\n') ++p;
-        const size_t llen = static_cast<size_t>(p - line);
-        if (*p == '\n') ++p;
-        if (llen < 27) continue;
+    int32_t result = -1;
+    each_dir_entry(ring, "/dev/bus/pci", [&](const char* bdf, size_t bdf_len) {
+        if (result > 0 || bdf_len != 7) return;
+        char sv[12]{}, sd[12]{}, sc[12]{}, ss[12]{}, sdrv[32]{};
+        if (!read_attr(ring, "/dev/bus/pci", bdf, "vendor", sv, sizeof(sv)) ||
+            !read_attr(ring, "/dev/bus/pci", bdf, "device", sd, sizeof(sd))) return;
+        read_attr(ring, "/dev/bus/pci", bdf, "class", sc, sizeof(sc));
+        read_attr(ring, "/dev/bus/pci", bdf, "subclass", ss, sizeof(ss));
+        read_attr(ring, "/dev/bus/pci", bdf, "driver", sdrv, sizeof(sdrv));
+        if (!usr::str_eq(sdrv, "none")) return;
 
         uint16_t vend = 0, dev = 0, cls16 = 0, sub16 = 0;
-        if (!parse_hex_u16(line + 8, 4, vend) || line[12] != ':' || !parse_hex_u16(line + 13, 4, dev)) continue;
-        if (usr::starts_with(line + 18, llen - 18, "cls=")) {
-            parse_hex_u16(line + 22, 2, cls16);
-            parse_hex_u16(line + 25, 2, sub16);
-        }
-        ModInfo* m = reg.match_pci(vend, dev, static_cast<uint8_t>(cls16), static_cast<uint8_t>(sub16), true, role);
-        if (!m || !usr::pci_driver_is(line, llen, "none")) continue;
+        const char* vp = usr::starts_with(sv, "0x") ? (sv + 2) : sv;
+        const char* dp = usr::starts_with(sd, "0x") ? (sd + 2) : sd;
+        const char* cp = usr::starts_with(sc, "0x") ? (sc + 2) : sc;
+        const char* sp = usr::starts_with(ss, "0x") ? (ss + 2) : ss;
+        if (!parse_hex_u16(vp, 4, vend) || !parse_hex_u16(dp, 4, dev)) return;
+        parse_hex_u16(cp, 2, cls16);
+        parse_hex_u16(sp, 2, sub16);
 
-        const int32_t pid = spawn_driver_proc(ring, line, m->name, true, 0, m->caps);
-        if (pid > 0) return bind_or_reap(ring, line, m->name, pid);
-    }
-    return -1;
+        ModInfo* m = reg.match_pci(vend, dev, static_cast<uint8_t>(cls16), static_cast<uint8_t>(sub16), true, role);
+        if (!m) return;
+        const int32_t pid = spawn_driver_proc(ring, bdf, m->name, true, 0, m->caps);
+        if (pid > 0) result = bind_or_reap(ring, bdf, m->name, pid);
+    });
+    return result;
 }
 
 } // namespace

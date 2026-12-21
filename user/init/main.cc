@@ -494,9 +494,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // blk-srv and the other class drivers are waiting for it.
     ManagedSvc& usb = daemons[11];
     const bool board_usb = file_contains(ring, "/dev/dt", "compat=allwinner,sun50i-a64-ohci") ||
-                           file_contains(ring, "/dev/bus", "usb-dwc2") ||
-                           file_contains(ring, "/dev/bus", "usb-ohci") ||
-                           file_contains(ring, "/dev/bus", "usb-ehci");
+                           file_contains(ring, "/dev/dt", "compat=brcm,bcm2835-usb") ||
+                           file_contains(ring, "/dev/dt", "compat=generic-ohci") ||
+                           file_contains(ring, "/dev/dt", "compat=generic-ehci");
     if (board_usb || file_contains(ring, "/dev/pci", "cls=0c:03"))
         usb.pid = spawn_with_caps(ring, usb.name, usb.caps, abi::kSpawnServer);
     if (board_usb && usb.pid >= 0) {

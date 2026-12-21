@@ -23,7 +23,7 @@ struct Table {
     uint64_t addr;
 };
 
-enum class Kind : uint8_t { kFree, kDir, kTables, kDevices, kNamespace, kEval, kEvent, kTable, kEc };
+enum class Kind : uint8_t { kFree, kDir, kTables, kDevices, kNamespace, kEval, kEvent, kTable, kEc, kBusDir, kBusAttr };
 
 struct File {
     Kind kind = Kind::kFree;
@@ -54,6 +54,7 @@ struct Service {
     void route_interrupts();
 
     int32_t open(const abi::IpcMsg& msg);
+    int32_t open_bus(const abi::IpcMsg& msg);
     int32_t read(File& f, const abi::IpcMsg& msg, const uint8_t** data);
     int32_t write(File& f, const abi::IpcMsg& msg);
     int32_t eval(File& f);
@@ -73,6 +74,7 @@ struct Service {
     usr::Vec<File*> files;
     usr::ClientShmWindow shm;
     uint32_t device_count = 0;
+    int32_t bus_ep = -1;
     bool started = false; // otherwise the tables and eval only
 };
 
@@ -497,7 +499,9 @@ int32_t Service::open(const abi::IpcMsg& msg) {
         if (index < tables.size()) kind = Kind::kTable;
     }
     if (kind == Kind::kFree) return abi::kErrNoEnt;
-    if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) return 0;
+    if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) {
+        return (kind == Kind::kDir || kind == Kind::kTables) ? (2 << 28) : 0;
+    }
     if ((kind == Kind::kEval || kind == Kind::kEc) && msg.client_uid) return abi::kErrPerm;
     size_t slot = 0;
     while (slot < files.size() && files[slot]->kind != Kind::kFree) ++slot;
@@ -514,6 +518,116 @@ int32_t Service::open(const abi::IpcMsg& msg) {
     if (t.size()) f.out.append(reinterpret_cast<const uint8_t*>(t.data()), t.size());
     if (kind == Kind::kDevices) devices(f.out);
     if (kind == Kind::kNamespace) objects(f.out);
+    return static_cast<int32_t>(slot + 1);
+}
+
+int32_t Service::open_bus(const abi::IpcMsg& msg) {
+    const usr::IpcPathView view(ring, msg);
+    const char* p = view.data();
+    size_t n = view.len();
+    while (n && *p == '/') ++p, --n;
+    while (n && p[n - 1] == '/') --n;
+
+    auto dev_slug = [](Text& out, const Node* node) {
+        Text raw;
+        add_path(raw, node);
+        const char* s = raw.data();
+        size_t sl = raw.size();
+        if (sl && s[0] == '\\') ++s, --sl;
+        for (size_t i = 0; i < sl; ++i) out.push(s[i] == '\\' ? '.' : s[i]);
+    };
+
+    Text out;
+    Kind kind = Kind::kFree;
+    if (!n || (n == 1 && p[0] == '.')) {
+        kind = Kind::kBusDir;
+        each_device(aml, aml.root(), [&](Node* node, uint32_t) {
+            if (out.size()) out.push(' ');
+            dev_slug(out, node);
+            out.push('/');
+        });
+    } else {
+        size_t slash = 0;
+        while (slash < n && p[slash] != '/') ++slash;
+        const char* dname = p;
+        const size_t dlen = slash;
+        const char* aname = (slash < n) ? (p + slash + 1) : nullptr;
+        const size_t alen = (slash < n) ? (n - slash - 1) : 0;
+
+        Node* found = nullptr;
+        uint32_t found_sta = 0;
+        each_device(aml, aml.root(), [&](Node* node, uint32_t sta) {
+            if (found) return;
+            Text slug;
+            dev_slug(slug, node);
+            if (slug.size() == dlen && !__builtin_memcmp(slug.data(), dname, dlen)) {
+                found = node;
+                found_sta = sta;
+            }
+        });
+        if (!found) return abi::kErrNoEnt;
+
+        if (!aname || alen == 0) {
+            kind = Kind::kBusDir;
+            add_text(out, "path type hid cid uid adr status");
+        } else {
+            auto attr_is = [&](const char* s) { return alen == usr::cstr_len(s) && !__builtin_memcmp(aname, s, alen); };
+            auto eval_id_list = [&](const char* obj_name) {
+                Node* const k = aml.child(found, obj_name);
+                const Ptr v = k ? aml.eval(k) : Ptr();
+                if (!v) return;
+                if (v->type != Type::kPkg) {
+                    if (!add_id(aml, out, v)) out.push('?');
+                } else {
+                    for (size_t i = 0; i < v->items.size(); ++i) {
+                        ++v->items[i]->refs;
+                        if (i) out.push(',');
+                        if (!add_id(aml, out, aml.value(Ptr(v->items[i])))) out.push('?');
+                    }
+                }
+            };
+            kind = Kind::kBusAttr;
+            if (attr_is("path")) {
+                add_path(out, found);
+                out.push('\n');
+            } else if (attr_is("type")) {
+                const Type ty = found->obj->type;
+                add_text(out, ty == Type::kProcessor ? "processor\n" : ty == Type::kThermal ? "thermal\n" : "device\n");
+            } else if (attr_is("hid")) {
+                eval_id_list("_HID");
+                out.push('\n');
+            } else if (attr_is("cid")) {
+                eval_id_list("_CID");
+                out.push('\n');
+            } else if (attr_is("uid")) {
+                eval_id_list("_UID");
+                out.push('\n');
+            } else if (attr_is("adr")) {
+                Node* const k = aml.child(found, "_ADR");
+                const Ptr v = k ? aml.eval(k) : Ptr();
+                if (v && v->type == Type::kInt) hex(out, v->num);
+                out.push('\n');
+            } else if (attr_is("status")) {
+                hex(out, found_sta);
+                out.push('\n');
+            } else {
+                return abi::kErrNoEnt;
+            }
+        }
+    }
+    if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) {
+        return (kind == Kind::kBusDir) ? (2 << 28) : (4 << 28);
+    }
+    size_t slot = 0;
+    while (slot < files.size() && files[slot]->kind != Kind::kFree) ++slot;
+    if (slot == files.size()) {
+        File* const f = usr::make<File>();
+        if (!f || !files.push(f)) return abi::kErrNoMem;
+    }
+    File& f = *files[slot];
+    f.kind = kind, f.table = 0, f.waits = false;
+    f.in.reset(), f.out.reset();
+    if (out.size()) f.out.append(reinterpret_cast<const uint8_t*>(out.data()), out.size());
     return static_cast<int32_t>(slot + 1);
 }
 
@@ -576,7 +690,8 @@ void Service::serve() {
     static constexpr char kPath[] = "/dev/acpi";
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kPath), sizeof(kPath) - 1, abi::kServePrefix | abi::kServeStreaming, 20));
     if (ep < 0) usr::exit(ring, 1);
-    (void)usr::bind(ring, "/dev/bus/acpi", "/dev/acpi/devices");
+    static constexpr char kBusPath[] = "/dev/bus/acpi";
+    bus_ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kBusPath), sizeof(kBusPath) - 1, abi::kServePrefix | abi::kServeStreaming, 20));
     const bool irq = started && fadt.sci && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, fadt.sci, 0, 0, 0, 21)) == 0;
     // The device manager starts the drivers; it reads /acpi/devices then.
     int32_t drivers = -1;
@@ -616,7 +731,7 @@ void Service::serve() {
         const uint8_t* data = nullptr;
         int32_t rc = abi::kErrNotImpl;
         if (op == abi::OpCode::kOpen || op == abi::OpCode::kStat) {
-            rc = open(msg);
+            rc = (bus_ep >= 0 && static_cast<int32_t>(msg.reserved & 0xFFFFu) == bus_ep) ? open_bus(msg) : open(msg);
         } else if (!f || f->kind == Kind::kFree) {
             rc = abi::kErrBadFd;
         } else if (op == abi::OpCode::kClose) {

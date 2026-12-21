@@ -466,7 +466,8 @@ int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t 
     auto found = [&](FdKind kind, uint32_t fid = 0, uint32_t service = 0) {
         if (!stat) return alloc_fd(t, kind, service, sqe.op_flags, fid);
         if (kind == FdKind::kBootElf) return stat_boot_module(sqe, fid);
-        return put_stat(sqe, {.inode = 0, .kind = kind == FdKind::kVfsDir ? 2u : 4u, .size = 0, .blocks = 0});
+        const uint32_t skind = (kind == FdKind::kVfsDir || kind == FdKind::kDevBusDir) ? 2u : 4u;
+        return put_stat(sqe, {.inode = 0, .kind = skind, .size = 0, .blocks = 0});
     };
     if (str_eq(resolved, resolved_len, "/dev/ticks")) {
         return found(FdKind::kTicks);
@@ -514,27 +515,147 @@ int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t 
                g_boot->acpi_pm1a_cnt != 0 || g_boot->acpi_hpet_base != 0 ||
                g_boot->acpi_rsdp != 0;
     };
-    if (str_eq(resolved, resolved_len, "/dev/bus")) {
-        return found(FdKind::kDevBus);
+    auto parse_u32_span = [](const char* s, size_t n, uint32_t& out) -> bool {
+        if (n == 0) return false;
+        uint32_t v = 0;
+        for (size_t i = 0; i < n; ++i) {
+            if (s[i] < '0' || s[i] > '9') return false;
+            v = v * 10u + static_cast<uint32_t>(s[i] - '0');
+        }
+        out = v;
+        return true;
+    };
+    auto parse_hex2 = [](const char* s, uint8_t& out) -> bool {
+        uint8_t v = 0;
+        for (int i = 0; i < 2; ++i) {
+            const char c = s[i];
+            uint8_t d = 0;
+            if (c >= '0' && c <= '9') d = static_cast<uint8_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') d = static_cast<uint8_t>(10 + c - 'a');
+            else if (c >= 'A' && c <= 'F') d = static_cast<uint8_t>(10 + c - 'A');
+            else return false;
+            v = static_cast<uint8_t>((v << 4) | d);
+        }
+        out = v;
+        return true;
+    };
+    // Dynamic sysfs-like /dev/bus/{pci,isa,platform,cpu}/<device>/<attr> hierarchy.
+    if (str_eq(resolved, resolved_len, "/dev/bus") || str_eq(resolved, resolved_len, "/dev/bus/")) {
+        return found(FdKind::kDevBusDir, 0, 0x00FFFFFFu);
     }
-    if (str_eq(resolved, resolved_len, "/dev/bus/")) {
-        return found(FdKind::kVfsDir, 9);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/bus/pci")) {
-        return !g_pci_devs.empty() ? found(FdKind::kDevPci) : abi::kErrNoEnt;
-    }
-    if (str_eq(resolved, resolved_len, "/dev/bus/isa")) {
-        return g_isa_dev_count > 0 ? found(FdKind::kDevIsa) : abi::kErrNoEnt;
-    }
-    if (str_eq(resolved, resolved_len, "/dev/bus/acpi")) {
-        return has_acpi() ? found(FdKind::kDevAcpi) : abi::kErrNoEnt;
-    }
-    if (str_eq(resolved, resolved_len, "/dev/bus/platform")) {
-        return (g_boot->platform_device_count > 0 || !g_dt_bus_devs.empty())
-                   ? found(FdKind::kDevBusPlatform) : abi::kErrNoEnt;
-    }
-    if (str_eq(resolved, resolved_len, "/dev/bus/cpu")) {
-        return found(FdKind::kDevBusCpu);
+    if (resolved_len > 9 && prefix_matches(resolved, resolved_len, "/dev/bus", 8)) {
+        const char* sub = resolved + 9;
+        size_t slen = resolved_len - 9;
+        while (slen > 0 && sub[slen - 1] == '/') --slen;
+        size_t s1 = 0;
+        while (s1 < slen && sub[s1] != '/') ++s1;
+        const char* bus_name = sub;
+        const size_t bus_len = s1;
+        const char* rest = (s1 < slen) ? (sub + s1 + 1) : nullptr;
+        const size_t rlen = (s1 < slen) ? (slen - s1 - 1) : 0;
+        size_t s2 = 0;
+        while (rest && s2 < rlen && rest[s2] != '/') ++s2;
+        const char* dev_name = rest;
+        const size_t dev_len = s2;
+        const char* attr_name = (rest && s2 < rlen) ? (rest + s2 + 1) : nullptr;
+        const size_t attr_len = (rest && s2 < rlen) ? (rlen - s2 - 1) : 0;
+
+        if (str_eq(bus_name, bus_len, "pci")) {
+            if (g_pci_devs.empty()) return abi::kErrNoEnt;
+            if (!dev_name || dev_len == 0) return found(FdKind::kDevBusDir, 0, (1u << 24) | 0xFFFFFFu);
+            if (dev_len != 7 || dev_name[2] != ':' || dev_name[5] != '.' ||
+                dev_name[6] < '0' || dev_name[6] > '7') return abi::kErrNoEnt;
+            uint8_t b = 0, s = 0;
+            if (!parse_hex2(dev_name, b) || !parse_hex2(dev_name + 3, s)) return abi::kErrNoEnt;
+            const uint8_t f = static_cast<uint8_t>(dev_name[6] - '0');
+            uint32_t idx = 0xFFFFFFu;
+            for (size_t i = 0; i < g_pci_devs.size(); ++i) {
+                if (g_pci_devs[i].bus == b && g_pci_devs[i].slot == s && g_pci_devs[i].func == f) {
+                    idx = static_cast<uint32_t>(i);
+                    break;
+                }
+            }
+            if (idx == 0xFFFFFFu) return abi::kErrNoEnt;
+            const uint32_t key = (1u << 24) | idx;
+            if (!attr_name || attr_len == 0) return found(FdKind::kDevBusDir, 0, key);
+            uint32_t aid = 0;
+            if (str_eq(attr_name, attr_len, "vendor")) aid = 1;
+            else if (str_eq(attr_name, attr_len, "device")) aid = 2;
+            else if (str_eq(attr_name, attr_len, "class")) aid = 3;
+            else if (str_eq(attr_name, attr_len, "subclass")) aid = 4;
+            else if (str_eq(attr_name, attr_len, "irq")) aid = 5;
+            else if (str_eq(attr_name, attr_len, "enabled")) aid = 6;
+            else if (str_eq(attr_name, attr_len, "bus_master")) aid = 7;
+            else if (str_eq(attr_name, attr_len, "driver")) aid = 8;
+            else if (str_eq(attr_name, attr_len, "name")) aid = 9;
+            else if (str_eq(attr_name, attr_len, "bars")) aid = 10;
+            else return abi::kErrNoEnt;
+            return found(FdKind::kDevBusAttr, aid, key);
+        }
+        if (str_eq(bus_name, bus_len, "isa")) {
+            if (g_isa_dev_count == 0) return abi::kErrNoEnt;
+            if (!dev_name || dev_len == 0) return found(FdKind::kDevBusDir, 0, (2u << 24) | 0xFFFFFFu);
+            uint32_t idx = 0;
+            if (dev_len <= 3 || !str_starts_with(dev_name, dev_len, "isa") ||
+                !parse_u32_span(dev_name + 3, dev_len - 3, idx) || idx >= g_isa_dev_count) {
+                return abi::kErrNoEnt;
+            }
+            const uint32_t key = (2u << 24) | idx;
+            if (!attr_name || attr_len == 0) return found(FdKind::kDevBusDir, 0, key);
+            uint32_t aid = 0;
+            if (str_eq(attr_name, attr_len, "id")) aid = 1;
+            else if (str_eq(attr_name, attr_len, "name")) aid = 2;
+            else if (str_eq(attr_name, attr_len, "csn")) aid = 3;
+            else if (str_eq(attr_name, attr_len, "io")) aid = 4;
+            else if (str_eq(attr_name, attr_len, "mem")) aid = 5;
+            else if (str_eq(attr_name, attr_len, "irq")) aid = 6;
+            else if (str_eq(attr_name, attr_len, "dma")) aid = 7;
+            else return abi::kErrNoEnt;
+            return found(FdKind::kDevBusAttr, aid, key);
+        }
+        if (str_eq(bus_name, bus_len, "platform")) {
+            const uint32_t pcnt = g_boot->platform_device_count;
+            const size_t dcnt = g_dt_bus_devs.size();
+            if (pcnt == 0 && dcnt == 0) return abi::kErrNoEnt;
+            if (!dev_name || dev_len == 0) return found(FdKind::kDevBusDir, 0, (3u << 24) | 0xFFFFFFu);
+            uint32_t idx = 0xFFFFFFu;
+            uint32_t n = 0;
+            if (dev_len > 4 && str_starts_with(dev_name, dev_len, "plat") &&
+                parse_u32_span(dev_name + 4, dev_len - 4, n) && n < pcnt) {
+                idx = n;
+            } else if (dev_len > 2 && str_starts_with(dev_name, dev_len, "dt") &&
+                       parse_u32_span(dev_name + 2, dev_len - 2, n) && n < dcnt) {
+                idx = pcnt + n;
+            }
+            if (idx == 0xFFFFFFu) return abi::kErrNoEnt;
+            const uint32_t key = (3u << 24) | idx;
+            if (!attr_name || attr_len == 0) return found(FdKind::kDevBusDir, 0, key);
+            uint32_t aid = 0;
+            if (str_eq(attr_name, attr_len, "compatible")) aid = 1;
+            else if (str_eq(attr_name, attr_len, "mmio")) aid = 2;
+            else if (str_eq(attr_name, attr_len, "size")) aid = 3;
+            else if (str_eq(attr_name, attr_len, "irq")) aid = 4;
+            else return abi::kErrNoEnt;
+            return found(FdKind::kDevBusAttr, aid, key);
+        }
+        if (str_eq(bus_name, bus_len, "cpu")) {
+            if (!dev_name || dev_len == 0) return found(FdKind::kDevBusDir, 0, (4u << 24) | 0xFFFFFFu);
+            uint32_t idx = 0;
+            if (dev_len <= 3 || !str_starts_with(dev_name, dev_len, "cpu") ||
+                !parse_u32_span(dev_name + 3, dev_len - 3, idx) || idx >= g_boot->cpu_count) {
+                return abi::kErrNoEnt;
+            }
+            const uint32_t key = (4u << 24) | idx;
+            if (!attr_name || attr_len == 0) return found(FdKind::kDevBusDir, 0, key);
+            uint32_t aid = 0;
+            if (str_eq(attr_name, attr_len, "arch")) aid = 1;
+            else if (str_eq(attr_name, attr_len, "platform")) aid = 2;
+            else if (str_eq(attr_name, attr_len, "vendor")) aid = 3;
+            else if (str_eq(attr_name, attr_len, "online")) aid = 4;
+            else return abi::kErrNoEnt;
+            return found(FdKind::kDevBusAttr, aid, key);
+        }
+        return abi::kErrNoEnt;
     }
     if (str_eq(resolved, resolved_len, "/dev/time")) {
         return found(FdKind::kDevTime);
@@ -629,6 +750,14 @@ int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t 
     if (str_eq(resolved, dir_len, "/etc"))  return found(FdKind::kVfsDir, 5);
     if (str_eq(resolved, dir_len, "/boot")) return found(FdKind::kVfsDir, 6);
     if (str_eq(resolved, dir_len, "/srv"))  return found(FdKind::kVfsDir, 8);
+    if (dir_len > 5 && prefix_matches(resolved, dir_len, "/dev", 4)) {
+        for (size_t i = 0; i < g_services.size(); ++i) {
+            if (!g_services[i].active) continue;
+            if (prefix_matches(g_services[i].path.data(), g_services[i].path.size(), resolved, dir_len)) {
+                return found(FdKind::kDevBusDir, static_cast<uint32_t>(dir_len), (5u << 24) | static_cast<uint32_t>(i));
+            }
+        }
+    }
     if (dir_len > 6 && prefix_matches(resolved, dir_len, "/proc", 5)) {
         // Parse "/proc/<pid>" or "/proc/<pid>/status"
         size_t p = 6;
@@ -770,7 +899,7 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
 int32_t stat_open_file(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
     const FdEntry& fd = process_of(t).fds[sqe.handle];
-    if (fd.kind == FdKind::kVfsDir) return put_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
+    if (fd.kind == FdKind::kVfsDir || fd.kind == FdKind::kDevBusDir) return put_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
     if (fd.kind == FdKind::kBootElf && fd.server_fid < g_boot->module_count) return stat_boot_module(sqe, fd.server_fid);
     const ServiceEndpoint* svc = service_of(fd);
     if (!svc || fd.server_fid == 0 || !svc->files) return put_stat(sqe, {.inode = 0, .kind = 4, .size = 0, .blocks = 0});
@@ -1865,69 +1994,193 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
-    if (fd.kind == FdKind::kDevBusPlatform) {
+    if (fd.kind == FdKind::kDevBusDir) {
         kern::String out;
-        for (uint32_t i = 0; i < g_boot->platform_device_count; ++i) {
-            const hal::PlatformDevice& d = g_boot->platform_devices[i];
-            const char* compat = d.compat[0] != '\0' ? d.compat
-                               : d.kind == abi::kPlatformSdhci       ? "sdhci"
-                               : d.kind == abi::kPlatformDwc2        ? "usb-dwc2"
-                               : d.kind == abi::kPlatformEhci        ? "usb-ehci"
-                               : d.kind == abi::kPlatformOhci        ? "usb-ohci"
-                               : d.kind == abi::kPlatformBcmGenet    ? "bcm-genet"
-                               : d.kind == abi::kPlatformBcmPwmAudio ? "bcm-pwm-audio"
-                               : d.kind == abi::kPlatformBcmSdioWifi ? "bcm-sdio-wifi"
-                               : d.kind == abi::kPlatformBcmBtUart   ? "bcm-bt-uart"
-                               : d.kind == abi::kPlatformBcmI2c      ? "bcm-i2c"
-                               : d.kind == abi::kPlatformBcmSpi      ? "bcm-spi"
-                               : d.kind == abi::kPlatformBcmThermal  ? "bcm-thermal"
-                               : d.kind == abi::kPlatformBcmVc4Disp  ? "bcm-vc4-disp"
-                               : d.kind == abi::kPlatformSunxiDe2    ? "sunxi-de2"
-                               : d.kind == abi::kPlatformSunxiTwi    ? "sunxi-twi"
-                               : d.kind == abi::kPlatformDwMmc       ? "dw-mmc"
-                               : d.kind == abi::kPlatformRkGamepad   ? "rk-gamepad"
-                               : d.kind == abi::kPlatformRk817Audio  ? "rk817-audio"
-                               : d.kind == abi::kPlatformRkVop       ? "rk-vop"
-                               : d.kind == abi::kPlatformMaliBifrost ? "mali-bifrost"
-                                                                     : "plat";
-            out.fmt("plat%u compat=%s mmio=0x%llx irq=%u\n",
-                    i, compat, static_cast<unsigned long long>(d.phys), d.irq);
-        }
-        for (size_t i = 0; i < g_dt_bus_devs.size(); ++i) {
-            const DtBusDev& d = g_dt_bus_devs[i];
-            bool dup = false;
-            for (uint32_t j = 0; j < g_boot->platform_device_count; ++j) {
-                if (g_boot->platform_devices[j].phys == d.reg_addr) {
-                    dup = true;
-                    break;
-                }
+        const uint32_t bus = fd.service_idx >> 24;
+        const uint32_t idx = fd.service_idx & 0xFFFFFFu;
+        auto add_entry = [&](const char* name, size_t nlen, bool is_dir) {
+            const char* p = out.data();
+            const size_t ol = out.size();
+            size_t pos = 0;
+            while (pos < ol) {
+                size_t end = pos;
+                while (end < ol && p[end] != ' ') ++end;
+                size_t el = end - pos;
+                if (el > 0 && p[pos + el - 1] == '/') --el;
+                if (el == nlen && memcmp(p + pos, name, nlen) == 0) return;
+                pos = (end < ol) ? (end + 1) : ol;
             }
-            if (dup) continue;
-            out.fmt("dt%zu compat=%s mmio=0x%llx size=0x%llx irq=%u\n",
-                    i, d.compat,
-                    static_cast<unsigned long long>(d.reg_addr),
-                    static_cast<unsigned long long>(d.reg_size), d.irq);
+            if (!out.empty()) out += ' ';
+            out.append(name, nlen);
+            if (is_dir) out += '/';
+        };
+        if (bus == 0) { // /dev/bus
+            for (size_t i = 0; i < g_services.size(); ++i) {
+                if (!g_services[i].active) continue;
+                if (!prefix_matches(g_services[i].path.data(), g_services[i].path.size(), "/dev/bus", 8)) continue;
+                const char* sub = g_services[i].path.data() + 9;
+                size_t sl = 0;
+                while (sub[sl] != '\0' && sub[sl] != '/') ++sl;
+                if (sl > 0) add_entry(sub, sl, g_services[i].is_prefix || sub[sl] == '/');
+            }
+            add_entry("cpu", 3, true);
+            if (!g_pci_devs.empty()) add_entry("pci", 3, true);
+            if (g_isa_dev_count > 0) add_entry("isa", 3, true);
+            if (g_boot->platform_device_count > 0 || !g_dt_bus_devs.empty()) add_entry("platform", 8, true);
+        } else if (bus == 1) { // /dev/bus/pci or /dev/bus/pci/<bdf>
+            if (idx == 0xFFFFFFu) {
+                for (size_t i = 0; i < g_pci_devs.size(); ++i) {
+                    const PciDevice& d = g_pci_devs[i];
+                    if (i > 0) out += ' ';
+                    out.fmt("%02x:%02x.%u/", d.bus, d.slot, d.func);
+                }
+            } else if (idx < g_pci_devs.size()) {
+                out += "vendor device class subclass irq enabled bus_master driver name bars";
+            }
+        } else if (bus == 2) { // /dev/bus/isa or /dev/bus/isa/isa<N>
+            if (idx == 0xFFFFFFu) {
+                for (size_t i = 0; i < g_isa_dev_count; ++i) {
+                    if (i > 0) out += ' ';
+                    out.fmt("isa%zu/", i);
+                }
+            } else if (idx < g_isa_dev_count) {
+                out += "id name csn io mem irq dma";
+            }
+        } else if (bus == 3) { // /dev/bus/platform or /dev/bus/platform/<dev>
+            if (idx == 0xFFFFFFu) {
+                for (uint32_t i = 0; i < g_boot->platform_device_count; ++i) {
+                    if (!out.empty()) out += ' ';
+                    out.fmt("plat%u/", i);
+                }
+                for (size_t i = 0; i < g_dt_bus_devs.size(); ++i) {
+                    const DtBusDev& d = g_dt_bus_devs[i];
+                    bool dup = false;
+                    for (uint32_t j = 0; j < g_boot->platform_device_count; ++j) {
+                        if (g_boot->platform_devices[j].phys == d.reg_addr) { dup = true; break; }
+                    }
+                    if (dup) continue;
+                    if (!out.empty()) out += ' ';
+                    out.fmt("dt%zu/", i);
+                }
+            } else {
+                out += "compatible mmio size irq";
+            }
+        } else if (bus == 4) { // /dev/bus/cpu or /dev/bus/cpu/cpu<N>
+            if (idx == 0xFFFFFFu) {
+                for (uint32_t i = 0; i < g_boot->cpu_count; ++i) {
+                    if (i > 0) out += ' ';
+                    out.fmt("cpu%u/", i);
+                }
+            } else if (idx < g_boot->cpu_count) {
+                out += "arch platform vendor online";
+            }
+        } else if (bus == 5 && idx < g_services.size() && g_services[idx].active) {
+            // Dynamic intermediate directory under /dev (e.g. /dev/hwmon, /dev/snd).
+            const char* full = g_services[idx].path.data();
+            const size_t pfx_len = fd.server_fid;
+            for (size_t i = 0; i < g_services.size(); ++i) {
+                if (!g_services[i].active) continue;
+                if (!prefix_matches(g_services[i].path.data(), g_services[i].path.size(), full, pfx_len)) continue;
+                const char* sub = g_services[i].path.data() + pfx_len + 1;
+                size_t sl = 0;
+                while (sub[sl] != '\0' && sub[sl] != '/') ++sl;
+                if (sl > 0) add_entry(sub, sl, g_services[i].is_prefix || sub[sl] == '/');
+            }
         }
-        if (out.empty()) out += "none\n";
         return emit_read_result(sqe, out.c_str(), out.size());
     }
-    if (fd.kind == FdKind::kDevBusCpu) {
+    if (fd.kind == FdKind::kDevBusAttr) {
         kern::String out;
+        const uint32_t bus = fd.service_idx >> 24;
+        const uint32_t idx = fd.service_idx & 0xFFFFFFu;
+        const uint32_t aid = fd.server_fid;
+        if (bus == 1 && idx < g_pci_devs.size()) {
+            const PciDevice& d = g_pci_devs[idx];
+            if (aid == 1) out.fmt("0x%04x\n", d.vendor);
+            else if (aid == 2) out.fmt("0x%04x\n", d.device);
+            else if (aid == 3) out.fmt("0x%02x\n", d.cls);
+            else if (aid == 4) out.fmt("0x%02x\n", d.sub);
+            else if (aid == 5) out.fmt("%u\n", d.irq);
+            else if (aid == 6) out.fmt("%u\n", (d.cmd & (abi::kPciCmdIoSpace | abi::kPciCmdMemSpace)) ? 1u : 0u);
+            else if (aid == 7) out.fmt("%u\n", (d.cmd & abi::kPciCmdBusMaster) ? 1u : 0u);
+            else if (aid == 8) out.fmt("%s\n", d.driver[0] ? d.driver : "none");
+            else if (aid == 9) out.fmt("%s\n", abi::pci_device_name(d.vendor, d.device, d.cls, d.sub));
+            else if (aid == 10) {
+                for (uint32_t b = 0; b < abi::kPciNumBars; ++b) {
+                    if (d.bars[b].size == 0) continue;
+                    out.fmt("bar%u=0x%llx size=%llu flags=%s%s\n", b,
+                            static_cast<unsigned long long>(d.bars[b].addr),
+                            static_cast<unsigned long long>(d.bars[b].size),
+                            (d.bars[b].flags & abi::kPciBarIo) ? "io" :
+                                ((d.bars[b].flags & abi::kPciBarMem64) ? "mem64" : "mem32"),
+                            (d.bars[b].flags & abi::kPciBarPrefetch) ? ",pref" : "");
+                }
+            }
+        } else if (bus == 2 && idx < g_isa_dev_count) {
+            const auto& d = g_isa_devs[idx];
+            if (aid == 1) out.fmt("%s\n", d.pnp_id[0] ? d.pnp_id : "none");
+            else if (aid == 2) out.fmt("%s\n", d.name[0] ? d.name : abi::isa_pnp_device_name(d.pnp_id));
+            else if (aid == 3) out.fmt("%u\n", static_cast<unsigned>(d.csn));
+            else if (aid == 4) out.fmt("0x%x/%u\n", static_cast<unsigned>(d.io_base), static_cast<unsigned>(d.io_len));
+            else if (aid == 5) out.fmt("0x%x/0x%x\n", static_cast<unsigned>(d.mem_base), static_cast<unsigned>(d.mem_len));
+            else if (aid == 6) out.fmt("%u\n", static_cast<unsigned>(d.irq));
+            else if (aid == 7) out.fmt("%u\n", static_cast<unsigned>(d.dma));
+        } else if (bus == 3) {
+            if (idx < g_boot->platform_device_count) {
+                const hal::PlatformDevice& d = g_boot->platform_devices[idx];
+                const char* compat = d.compat[0] != '\0' ? d.compat
+                                   : d.kind == abi::kPlatformSdhci       ? "sdhci"
+                                   : d.kind == abi::kPlatformDwc2        ? "usb-dwc2"
+                                   : d.kind == abi::kPlatformEhci        ? "usb-ehci"
+                                   : d.kind == abi::kPlatformOhci        ? "usb-ohci"
+                                   : d.kind == abi::kPlatformBcmGenet    ? "bcm-genet"
+                                   : d.kind == abi::kPlatformBcmPwmAudio ? "bcm-pwm-audio"
+                                   : d.kind == abi::kPlatformBcmSdioWifi ? "bcm-sdio-wifi"
+                                   : d.kind == abi::kPlatformBcmBtUart   ? "bcm-bt-uart"
+                                   : d.kind == abi::kPlatformBcmI2c      ? "bcm-i2c"
+                                   : d.kind == abi::kPlatformBcmSpi      ? "bcm-spi"
+                                   : d.kind == abi::kPlatformBcmThermal  ? "bcm-thermal"
+                                   : d.kind == abi::kPlatformBcmVc4Disp  ? "bcm-vc4-disp"
+                                   : d.kind == abi::kPlatformSunxiDe2    ? "sunxi-de2"
+                                   : d.kind == abi::kPlatformSunxiTwi    ? "sunxi-twi"
+                                   : d.kind == abi::kPlatformDwMmc       ? "dw-mmc"
+                                   : d.kind == abi::kPlatformRkGamepad   ? "rk-gamepad"
+                                   : d.kind == abi::kPlatformRk817Audio  ? "rk817-audio"
+                                   : d.kind == abi::kPlatformRkVop       ? "rk-vop"
+                                   : d.kind == abi::kPlatformMaliBifrost ? "mali-bifrost"
+                                                                         : "plat";
+                if (aid == 1) out.fmt("%s\n", compat);
+                else if (aid == 2) out.fmt("0x%llx\n", static_cast<unsigned long long>(d.phys));
+                else if (aid == 3) out.fmt("0x%llx\n", static_cast<unsigned long long>(d.size));
+                else if (aid == 4) out.fmt("%u\n", d.irq);
+            } else if (idx - g_boot->platform_device_count < g_dt_bus_devs.size()) {
+                const DtBusDev& d = g_dt_bus_devs[idx - g_boot->platform_device_count];
+                if (aid == 1) out.fmt("%s\n", d.compat);
+                else if (aid == 2) out.fmt("0x%llx\n", static_cast<unsigned long long>(d.reg_addr));
+                else if (aid == 3) out.fmt("0x%llx\n", static_cast<unsigned long long>(d.reg_size));
+                else if (aid == 4) out.fmt("%u\n", d.irq);
+            }
+        } else if (bus == 4 && idx < g_boot->cpu_count) {
+            if (aid == 1) out.fmt("%s\n", g_boot->arch_name);
+            else if (aid == 2) out.fmt("%s\n", g_boot->platform_name);
+            else if (aid == 3) {
 #if defined(__i386__) || defined(__x86_64__)
-        uint32_t a = 0, vb = 0, vc = 0, vd = 0;
-        asm volatile("cpuid" : "=a"(a), "=b"(vb), "=c"(vc), "=d"(vd) : "a"(0u), "c"(0u));
-        char vendor[13]{};
-        for (int i = 0; i < 4; ++i) {
-            vendor[i]     = static_cast<char>((vb >> (i * 8)) & 0xFFu);
-            vendor[4 + i] = static_cast<char>((vd >> (i * 8)) & 0xFFu);
-            vendor[8 + i] = static_cast<char>((vc >> (i * 8)) & 0xFFu);
-        }
-        out.fmt("cpu0 arch=%s platform=%s vendor=%s cpus=%u\n",
-                g_boot->arch_name, g_boot->platform_name, vendor, g_boot->cpu_count);
+                uint32_t a = 0, vb = 0, vc = 0, vd = 0;
+                asm volatile("cpuid" : "=a"(a), "=b"(vb), "=c"(vc), "=d"(vd) : "a"(0u), "c"(0u));
+                char vendor[13]{};
+                for (int i = 0; i < 4; ++i) {
+                    vendor[i]     = static_cast<char>((vb >> (i * 8)) & 0xFFu);
+                    vendor[4 + i] = static_cast<char>((vd >> (i * 8)) & 0xFFu);
+                    vendor[8 + i] = static_cast<char>((vc >> (i * 8)) & 0xFFu);
+                }
+                out.fmt("%s\n", vendor);
 #else
-        out.fmt("cpu0 arch=%s platform=%s vendor=%s cpus=%u\n",
-                g_boot->arch_name, g_boot->platform_name, g_boot->arch_name, g_boot->cpu_count);
+                out.fmt("%s\n", g_boot->arch_name);
 #endif
+            } else if (aid == 4) {
+                out.fmt("%u\n", g_online_cpus.test(idx) ? 1u : 0u);
+            }
+        }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kDevKcons) {
@@ -2490,14 +2743,30 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kVfsDir) {
         kern::String out;
+        auto add_unique = [&](const char* name, size_t nlen, bool is_dir) {
+            const char* p = out.data();
+            const size_t ol = out.size();
+            size_t pos = 0;
+            while (pos < ol) {
+                size_t end = pos;
+                while (end < ol && p[end] != ' ') ++end;
+                size_t el = end - pos;
+                if (el > 0 && p[pos + el - 1] == '/') --el;
+                if (el == nlen && memcmp(p + pos, name, nlen) == 0) return;
+                pos = (end < ol) ? (end + 1) : ol;
+            }
+            if (!out.empty()) out += ' ';
+            out.append(name, nlen);
+            if (is_dir) out += '/';
+        };
         auto list_svc_prefix = [&](const char* pfx, size_t pfx_len) {
             for (size_t i = 0; i < g_services.size(); ++i) {
                 if (!g_services[i].active) continue;
                 if (!prefix_matches(g_services[i].path.data(), g_services[i].path.size(), pfx, pfx_len)) continue;
                 const char* sub = g_services[i].path.data() + pfx_len + 1;
-                if (!out.empty()) out += ' ';
-                out += sub;
-                if (g_services[i].is_prefix) out += '/';
+                size_t sl = 0;
+                while (sub[sl] != '\0' && sub[sl] != '/') ++sl;
+                if (sl > 0) add_unique(sub, sl, g_services[i].is_prefix || sub[sl] == '/');
             }
         };
         if (fd.server_fid == 0) { // /proc
@@ -2512,29 +2781,22 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             out += "status fds";
         } else if (fd.server_fid == 2) { // /dev
             list_svc_prefix("/dev", 4);
-            if (!out.empty()) out += ' ';
-            out += "ticks time bus klog rtc";
-            if (!g_pci_devs.empty()) out += " pci";
+            add_unique("bus", 3, true);
+            add_unique("ticks", 5, false);
+            add_unique("time", 4, false);
+            add_unique("klog", 4, false);
+            add_unique("rtc", 3, false);
+            if (!g_pci_devs.empty()) add_unique("pci", 3, false);
             if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0 ||
                 g_boot->acpi_pm1a_cnt != 0 || g_boot->acpi_hpet_base != 0 ||
-                g_boot->acpi_rsdp != 0) out += " acpi";
-            if (g_dt_node_count > 0) out += " dt";
-            if (g_isa_dev_count > 0) out += " isa";
-            out += " null zero urandom power";
-            if (abi::atomic_load_acq(&g_core1_online) != 0) out += " remote";
-        } else if (fd.server_fid == 9) { // /dev/bus/
-            list_svc_prefix("/dev/bus", 8);
-            auto add = [&](const char* name) {
-                if (!out.empty()) out += ' ';
-                out += name;
-            };
-            add("cpu");
-            if (!g_pci_devs.empty()) add("pci");
-            if (g_isa_dev_count > 0) add("isa");
-            if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0 ||
-                g_boot->acpi_pm1a_cnt != 0 || g_boot->acpi_hpet_base != 0 ||
-                g_boot->acpi_rsdp != 0) add("acpi");
-            if (g_boot->platform_device_count > 0 || !g_dt_bus_devs.empty()) add("platform");
+                g_boot->acpi_rsdp != 0) add_unique("acpi", 4, false);
+            if (g_dt_node_count > 0) add_unique("dt", 2, false);
+            if (g_isa_dev_count > 0) add_unique("isa", 3, false);
+            add_unique("null", 4, false);
+            add_unique("zero", 4, false);
+            add_unique("urandom", 7, false);
+            add_unique("power", 5, false);
+            if (abi::atomic_load_acq(&g_core1_online) != 0) add_unique("remote", 6, false);
         } else if (fd.server_fid == 4) { // /tmp
             list_svc_prefix("/tmp", 4);
         } else if (fd.server_fid == 5) { // /etc
