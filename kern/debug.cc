@@ -378,9 +378,12 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return abi::kErrInval;
         }
     }
-    // 2. Prefix-mounted servers (e.g. /ext2, /dev/net, /dev/acpi, /dev/bus/acpi, /dev/bus/usb):
+    // 2. Prefix-mounted servers (e.g. /, /ext2, /dev/net, /dev/acpi, /dev/bus/acpi, /dev/bus/usb):
     //    exact mountpoint is a directory; subpaths are validated via kStat IPC.
-    const int32_t best_svc = prefix_service(cand, cand_len);
+    int32_t best_svc = prefix_service(cand, cand_len);
+    if (best_svc >= 0 && g_services[best_svc].path.size() == 1u && is_kernel_mount_path(cand, cand_len)) {
+        best_svc = -1;
+    }
     if (best_svc >= 0) {
         ServiceEndpoint& svc = g_services[best_svc];
         const size_t best_len = svc.path.size();
@@ -390,8 +393,9 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (!svc.room()) {
             return wait_service_space(t, static_cast<uint32_t>(best_svc), abi::OpCode::kChdir, should_resched);
         }
-        const char* sub = cand + best_len + 1;
-        const size_t sub_len = cand_len - best_len - 1;
+        const char* sub = nullptr;
+        size_t sub_len = 0u;
+        prefix_subpath(cand, cand_len, best_len, sub, sub_len);
         abi::IpcMsg& msg = svc.at(svc.tail);
         msg = abi::IpcMsg{};
         msg.req_id = new_req_id();

@@ -1236,6 +1236,8 @@ struct BuiltinEntry {
 int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len, bool for_open, BuiltinEntry& out);
 int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t resolved_len, bool stat);
 int32_t prefix_service(const char* resolved, size_t resolved_len);
+bool is_kernel_mount_path(const char* p, size_t len);
+void prefix_subpath(const char* path, size_t plen, size_t best_len, const char*& sub, size_t& sub_len);
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched);
 int32_t put_stat(const abi::Sqe& sqe, const abi::StatInfo& info);
 int32_t stat_boot_module(const abi::Sqe& sqe, uint32_t i);

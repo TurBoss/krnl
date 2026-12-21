@@ -435,7 +435,7 @@ int32_t kexec(abi::IoRing& ring, const char* path, ManagedSvc* svcs, ManagedSvc*
     }
     if (restore_root) {
         root.pid = spawn_with_caps(ring, root.name, root.caps, abi::kSpawnServer, root.args);
-        if (root.pid >= 0) wait_for_service(ring, "/", root.pid);
+        if (root.pid >= 0) wait_for_service(ring, "/.ctl", root.pid);
     }
     return rc;
 }
@@ -546,7 +546,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         service.args = nfs_args.text.data();
         service.pid = spawn_with_caps(ring, service.name, service.caps, abi::kSpawnServer, service.args);
     }
-    if (daemons[3].pid >= 0) wait_for_service(ring, root_len ? "/" : "/ext2", daemons[3].pid);
+    if (daemons[3].pid >= 0) wait_for_service(ring, root_len ? "/.ctl" : "/ext2", daemons[3].pid);
 
     // 3. Serve /proc/svc for live service inspection and supervised restarts. Early requests wait for the loop below.
     static constexpr char kSvcPath[] = "/proc/svc";
