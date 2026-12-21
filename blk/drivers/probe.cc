@@ -131,7 +131,7 @@ struct Finder {
 
 } // namespace
 
-void probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32_t pid, bool scan) {
+bool probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32_t pid, bool scan) {
     Finder f{ring, out, max, pid};
     if (!scan) {
         usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& dev) {
@@ -168,6 +168,16 @@ void probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
     if (has_pci && !scan) f.probe_rows(pci.data(), kFireWire, false); // its host controller driver starts once only
     if (has_pci) f.probe_rows(pci.data(), kIde, false);
     if (!scan && !f.full()) (void)f.add(probe_floppy_isa(ring), kNoPci);
+
+    // Empty SATA sockets must not displace a boot disk or the fallback ramdisk.
+    const bool found = !out->empty();
+    if (has_pci) usr::for_each_pci_row(pci.data(), [&](const usr::PciRow& r) {
+        if (r.len >= 27 && __builtin_memcmp(r.line + 18, "cls=01:06", 9) == 0 &&
+            (f.ports(r.bdf) || (!f.full() && !f.in_use(r.bdf))))
+            (void)f.ahci(r.bdf, AhciProbe::Empty);
+        return true;
+    });
+    return found;
 }
 
 } // namespace blk

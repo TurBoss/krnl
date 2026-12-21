@@ -48,6 +48,11 @@ struct AhciDev {
     DmaMem    mem;
     uintptr_t dma_va = 0;
     uint64_t  dma_pa = 0;
+    bool started = false;
+    bool failed = false;
+    uint64_t deadline = 0;
+    bool tried_override = false;
+    bool changed = false;
 };
 
 inline uint32_t a_r32(uintptr_t addr) {
@@ -131,10 +136,21 @@ bool ahci_start_port(const AhciDev& d, abi::IoRing& ring) {
     return wait_done(ring, nullptr, 500u, [&] { return (a_r32(port + 0x18) & running) == running; });
 }
 
+// Preserve the PHY change and COMINIT latches across normal command acknowledgments.
+// A disk may have been replaced between two polls even if DET is already 3 again.
+
+bool ahci_changed(BlkDev* self) {
+    auto& d = *reinterpret_cast<AhciDev*>(self);
+    if (!d.port || (a_r32(d.port + 0x28) & 15u) != 3u || (a_r32(d.port + 0x30) & kLinkEvents)) d.changed = true;
+    return d.changed;
+}
+
 // Ends the command in slot 0, so that the port does not touch its buffers any more, and starts the port again.
 bool ahci_recover(AhciDev* d, abi::IoRing& ring) {
     const bool stopped = ahci_stop_port(d->port, ring);
     if (!stopped || (a_r32(d->port + 0x20) & 0x88u) != 0) {
+        // A reset erases link history. Retire the disk before accepting I/O again.
+        if (d->base.media_ready) d->changed = true;
         // 10.4.2 port reset: COMRESET for at least 1 ms, then FIS receive on to see the drive's answer
         const uint32_t sctl = a_r32(d->port + 0x2C) & ~0xFu;
         a_w32(d->port + 0x2C, sctl | 1u);
@@ -155,14 +171,14 @@ bool ahci_recover(AhciDev* d, abi::IoRing& ring) {
 // Runs one command in slot 0, without data if there are no segments.
 bool ahci_command(AhciDev* d, abi::IoRing& ring, uint8_t command, bool is_write, uint64_t sector, uint32_t nsecs, const SgSeg* segs,
                   size_t seg_count, uint8_t feature = 0) {
-    if (!ahci_port_link_active(d->port)) return false;
+    if (ahci_changed(&d->base) || !ahci_port_link_active(d->port)) return false;
 
     // A port that did not come back after an error gets another chance.
     if (((a_r32(d->port + 0x20) & 0x88u) != 0 || (a_r32(d->port + 0x38) & 1u) != 0 || (a_r32(d->port + 0x18) & 1u) == 0) &&
         !ahci_recover(d, ring)) return false;
 
     a_w32(d->port + 0x10, 0xFFFFFFFFu); // Clear PxIS
-    a_w32(d->port + 0x30, 0xFFFFFFFFu); // Clear PxSERR
+    a_w32(d->port + 0x30, ~kLinkEvents);
 
     auto* hdr = reinterpret_cast<volatile AhciCmdHeader*>(d->dma_va + kClbOff);
     hdr[0].flags = abi::cpu_to_le16(static_cast<uint16_t>(5u | (is_write ? (1u << 6) : 0u)));
@@ -197,6 +213,7 @@ bool ahci_command(AhciDev* d, abi::IoRing& ring, uint8_t command, bool is_write,
     }
 
     blk_mb();
+    if (ahci_changed(&d->base)) return false;
     a_w32(d->port + 0x38, 1u); // PxCI = slot 0
 
     uint32_t seen = 0;
@@ -211,6 +228,10 @@ bool ahci_command(AhciDev* d, abi::IoRing& ring, uint8_t command, bool is_write,
                                  [&] { return (seen & kPxIsErrMask) != 0 || (a_r32(d->port + 0x38) & 1u) == 0; }, ack);
     blk_mb();
     const uint32_t tfd = a_r32(d->port + 0x20);
+    if (ahci_changed(&d->base)) {
+        (void)ahci_stop_port(d->port, ring);
+        return false;
+    }
     if (ended && (seen & kPxIsErrMask) == 0 && (tfd & 0x89u) == 0) return true;
     if (!ended) usr::KlogLine(ring).s("ahci: no answer from the disk, resetting the port");
     else usr::KlogLine(ring).s("ahci: ").s(!nsecs ? "flush" : is_write ? "write" : "read").s(" error at sector ").u(sector).s(" +").u(nsecs).s(": status ").x(tfd)
@@ -294,6 +315,90 @@ bool ahci_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const c
     return ahci_exec_dma(d, ring, true, sector, d->dma_pa + kBounceOff, 512);
 }
 
+bool ahci_configure(AhciDev& d, abi::IoRing& ring);
+AhciDev* ahci_activate(AhciDev& d, abi::IoRing& ring);
+void ahci_identify(AhciDev& d, abi::IoRing& ring);
+
+// Never reuse this port's command list until both engines
+// have stopped and blk-srv has retired the previous partition endpoints.
+bool ahci_media_ready(BlkDev* self, abi::IoRing& ring, bool online) {
+    auto& d = *reinterpret_cast<AhciDev*>(self);
+    if (online || d.started) {
+        if (!ahci_changed(self)) return true;
+        if (online) {
+            usr::KlogLine(ring).s("ahci: link change on port ").u(d.index)
+                .s(", SSTS ").x(a_r32(d.port + 0x28)).s(", SERR ").x(a_r32(d.port + 0x30));
+            return false;
+        }
+    }
+    if (d.deadline && !d.changed) {
+        const uint64_t now = usr::clock_us(ring);
+        // Wait across polls for a fresh signature FIS, without blocking other disks.
+        const bool linked = ahci_port_link_active(d.port);
+        if (linked) {
+            // Acknowledge COMINIT before waiting for the task file to leave BSY.
+            a_w32(d.port + 0x30, a_r32(d.port + 0x30));
+            a_w32(d.port + 0x10, a_r32(d.port + 0x10));
+            a_w32(d.abar + 0x08, 1u << d.index);
+            const uint32_t cmd = a_r32(d.port + 0x18);
+            if (!(cmd & (1u << 4))) a_w32(d.port + 0x18, cmd | (1u << 4));
+        }
+        const bool ata = linked && a_r32(d.port + 0x24) == kSataSigAta;
+        // One command-list override on controllers advertising CAP.SCLO.
+        // ST is still off. Require a successful sector read even after CLO.
+        if (ata && !d.tried_override && now + 2000000u >= d.deadline &&
+            (a_r32(d.port + 0x20) & 0x88u) == 0x80u && (a_r32(d.abar) & (1u << 24))) {
+            d.tried_override = true;
+            a_w32(d.port + 0x18, a_r32(d.port + 0x18) | (1u << 3));
+            return false;
+        }
+        if (ata && !(a_r32(d.port + 0x18) & (1u << 3)) && !(a_r32(d.port + 0x20) & 0x88u)) {
+            d.deadline = 0;
+            if (ahci_activate(d, ring) && ahci_exec_dma(&d, ring, false, 0, d.dma_pa + kBounceOff, 512)) {
+                d.started = true;
+                ahci_identify(d, ring);
+                if (ahci_changed(self)) return false;
+                usr::KlogLine(ring).s("ahci: SATA disk on port ").u(d.index);
+                return true;
+            }
+        } else if (now < d.deadline && (a_r32(d.port + 0x28) & 15u)) return false;
+        // Skip an unresponsive or non-ATA target until the next link event.
+        d.failed = true;
+        usr::KlogLine(ring).s("ahci: port ").u(d.index).s(" not ready, SSTS ").x(a_r32(d.port + 0x28))
+            .s(", SIG ").x(a_r32(d.port + 0x24)).s(", TFD ").x(a_r32(d.port + 0x20));
+        d.changed = true;
+    }
+    if (d.changed) {
+        a_w32(d.port + 0x14, 0);
+        if (!ahci_stop_port(d.port, ring)) return false;
+        a_w32(d.port + 0x30, 0xFFFFFFFFu);
+        a_w32(d.port + 0x10, 0xFFFFFFFFu);
+        a_w32(d.abar + 0x08, 1u << d.index);
+        d.started = false;
+        d.deadline = 0;
+        d.changed = false;
+    }
+    const uintptr_t p = d.port;
+    // DET=1 means the device is present but PHY communication has
+    // not started. Some controllers signal only COMINIT until reset.
+    const uint32_t det = a_r32(p + 0x28) & 15u;
+    const uint32_t events = a_r32(p + 0x30) & kLinkEvents;
+    if (events || det == 0) d.failed = false;
+    if (events) a_w32(p + 0x30, events);
+    if (det != 1u && det != 3u && !(det == 0 && (events & (1u << 26)))) return false;
+    if (d.failed || !ahci_configure(d, ring)) return false;
+    usr::KlogLine(ring).s("ahci: probing port ").u(d.index).s(", DET ").u(det).s(", events ").x(events);
+    // PxSIG may still contain the previous disk's signature. Receive the
+    // initial D2H FIS from COMRESET before starting the command engine.
+    const uint32_t ctl = a_r32(p + 0x2C) & ~15u;
+    d.tried_override = false;
+    a_w32(p + 0x2C, ctl | 1u);
+    usr::sleep_ms(ring, 2);
+    a_w32(p + 0x2C, ctl);
+    d.deadline = usr::clock_us(ring) + 5000000u;
+    return false;
+}
+
 void ahci_release(BlkDev* self, abi::IoRing& ring) {
     auto* d = reinterpret_cast<AhciDev*>(self);
     bool stopped = true;
@@ -357,6 +462,9 @@ bool ahci_attach(abi::IoRing& ring, AhciDev& d, bool active, bool is_atapi) {
     d.base.max_dma_bytes = 65536u;
     d.base.read_sector = ahci_read_sector;
     d.base.write_sector = ahci_write_sector;
+    d.started = active;
+    d.base.media_changed = ahci_changed;
+    d.base.media_ready = ahci_media_ready;
     d.base.io_direct_batch = ahci_io_direct_batch;
     d.base.io_direct_sg = ahci_io_direct_sg;
     d.base.sync = ahci_sync;

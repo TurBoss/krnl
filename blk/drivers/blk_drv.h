@@ -67,6 +67,8 @@ struct BlkDev {
                         char* out, size_t out_cap, size_t* out_len) = nullptr;
     // Optional: read `sectors` raw 2352-byte CD-DA audio frames starting at `lba` via SCSI READ CD (0xBE).
     bool (*read_cdda)(BlkDev* self, abi::IoRing& ring, uint32_t lba, void* out_buf, uint32_t sectors) = nullptr;
+    // Check for removal before serving even a cached read.
+    bool (*media_changed)(BlkDev* self) = nullptr;
     // A removable slot outlives its disk. When offline, initialize fresh
     // media before returning true. When online, false retires this disk.
     bool (*media_ready)(BlkDev* self, abi::IoRing& ring, bool online) = nullptr;
@@ -190,6 +192,7 @@ BlkDev* probe_sbp2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 
 // Appends the disks found on all buses, USB disks and others until there are `max`. Controllers are bound to `pid` in
 // /dev/pci. A scan is done later: `out` holds the disks in use, which are skipped.
-void probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32_t pid, bool scan = false);
+// Returns whether a device was found before reserving empty AHCI controllers.
+bool probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32_t pid, bool scan = false);
 
 } // namespace blk
