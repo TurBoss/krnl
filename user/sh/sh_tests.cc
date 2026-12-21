@@ -836,7 +836,7 @@ void env_default(abi::IoRing& ring, const char* name, const char* value) {
         rd.offset = 2560;
         usr::ring_call(ring, rd);
         usr::close(ring, dfd);
-        dhcp_ok = (shm_buf[2560] == 'd' && shm_buf[2561] == 'h' && shm_buf[2562] == 'c' && shm_buf[2563] == 'p');
+        dhcp_ok = usr::starts_with(shm_buf + 2560, "dhcp");
     }
 
     // 3. Verify concurrent 2-client loopback TCP accept backlog on port 9090.
@@ -1427,7 +1427,7 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
             char cap[256]{};
             const int32_t cat_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
                                                  "/ext2/bin/cat /ext2/etc/hostname", cap, sizeof(cap));
-            const bool cat_ok = (cat_rc == 0 && cap[0] == 'k' && cap[1] == 'r' && cap[2] == 'n' && cap[3] == 'l');
+            const bool cat_ok = (cat_rc == 0 && usr::starts_with(cap, "krnl"));
 
             static char lscap[1024];
             const int32_t ls_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ls",
@@ -1534,8 +1534,7 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                         usr::close(ring, rfd);
                         dind_ok = (wn == static_cast<int32_t>(sizeof(kMagic) - 1) &&
                                    rn == static_cast<int32_t>(sizeof(kMagic) - 1) &&
-                                   shm_buf[2560] == 'D' && shm_buf[2561] == 'I' &&
-                                   shm_buf[2562] == 'N' && shm_buf[2563] == 'D' &&
+                                   usr::starts_with(shm_buf + 2560, "DIND") &&
                                    shm_buf[2567] == '!');
                     }
                     (void)unlink_retry(ring, kBigPath);
@@ -1710,8 +1709,7 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                             int32_t rn = ring_call_retry(ring, tr);
                             usr::close(ring, rfd);
                             tind_ok = (wn == 8 && rn == 8 &&
-                                       shm_buf[2560] == 'T' && shm_buf[2561] == 'I' &&
-                                       shm_buf[2562] == 'N' && shm_buf[2567] == '!');
+                                       usr::starts_with(shm_buf + 2560, "TIN") && shm_buf[2567] == '!');
                         }
                         (void)unlink_retry(ring, kTindPath);
                     }
@@ -2259,7 +2257,7 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
         int32_t cn = ring_call_retry(ring, crd);
         if (cn > 0) {
             scratch[cn < 128 ? cn : 127] = '\0';
-            ctl_ok = (scratch[0] == 'd' && scratch[1] == 'r' && scratch[2] == 'v' && scratch[3] == '=');
+            ctl_ok = usr::starts_with(scratch, "drv=");
             if (ctl_ok) {
                 size_t di = 0;
                 while (di + 1 < sizeof(drv_name) && scratch[4 + di] != '\0' && scratch[4 + di] != ' ') {
@@ -2435,9 +2433,7 @@ bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char
             if (contains(scratch, "role=net state=bound")) has_net = 1;
             const char* q = scratch;
             while (*q != '\0') {
-                if (q[0] == 's' && q[1] == 't' && q[2] == 'a' && q[3] == 't' && q[4] == 'e' &&
-                    q[5] == '=' && q[6] == 'b' && q[7] == 'o' && q[8] == 'u' && q[9] == 'n' &&
-                    q[10] == 'd') {
+                if (usr::starts_with(q, "state=bound")) {
                     ++bound;
                     q += 11;
                 } else {
@@ -2459,7 +2455,7 @@ bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char
         ok = true;
         const char* const pci = rows.data();
         const auto ulen = static_cast<uint32_t>(rows.size() - 1); // without the NUL
-        if (!(pci[0] == 'n' && pci[1] == 'o' && pci[2] == 'n' && pci[3] == 'e')) {
+        if (!usr::starts_with(pci, "none")) {
             auto h2 = [](const char* p) -> uint8_t {
                 auto d = [](char c) -> uint8_t {
                     if (c >= '0' && c <= '9') return static_cast<uint8_t>(c - '0');

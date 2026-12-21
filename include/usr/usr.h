@@ -33,6 +33,37 @@ size_t usable_size(const void* ptr);
 size_t str_len(const char* s);
 bool   str_eq(const char* a, const char* b);
 
+template <size_t N>
+inline bool str_eq(const char* s, size_t n, const char (&lit)[N]) {
+    return n == N - 1 && __builtin_memcmp(s, lit, N - 1) == 0;
+}
+
+template <size_t N>
+inline bool starts_with(const char* s, size_t n, const char (&lit)[N]) {
+    return n >= N - 1 && __builtin_memcmp(s, lit, N - 1) == 0;
+}
+
+template <size_t N>
+inline bool starts_with(const uint8_t* s, size_t n, const char (&lit)[N]) {
+    return n >= N - 1 && __builtin_memcmp(s, lit, N - 1) == 0;
+}
+
+template <size_t N>
+inline bool starts_with(const char* s, const char (&lit)[N]) {
+    for (size_t i = 0; i < N - 1; ++i) {
+        if (s[i] != lit[i]) return false;
+    }
+    return true;
+}
+
+template <size_t N>
+inline bool starts_with(const uint8_t* s, const char (&lit)[N]) {
+    for (size_t i = 0; i < N - 1; ++i) {
+        if (s[i] != static_cast<uint8_t>(lit[i])) return false;
+    }
+    return true;
+}
+
 // Plan 9 / microkernel convenience wrappers.
 int32_t open(abi::IoRing& ring, const char* path, uint32_t flags);
 int32_t read(abi::IoRing& ring, int32_t fd, void* buf, size_t len);

@@ -1437,7 +1437,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         crd.aux[0] = shm_id;
         crd.offset = 2560;
         const int32_t cooked = usr::ring_call(ring, crd);
-        const bool edit_ok = cooked == 3 && rbuf[0] == 'a' && rbuf[1] == 'c' && rbuf[2] == '\n';
+        const bool edit_ok = cooked >= 0 && usr::str_eq(rbuf, static_cast<size_t>(cooked), "ac\n");
 
         // 2. Raw/cooked mode toggle via /dev/consctl.
         ctl_write("baud 115200");
@@ -1804,7 +1804,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         cl_fd(w_ctl);
         cl_fd(w_clone);
 
-        const bool tcp_ok = (is_id(cid) && http_rx[9] == '2' && http_rx[10] == '0' && http_rx[11] == '0');
+        const bool tcp_ok = (is_id(cid) && usr::starts_with(http_rx + 9, "200"));
         pos = 0;
         pos = usr::append_str(line, pos, tcp_ok ? "[sh] net_clone OK (tcp=200 udp=" : "[sh] net_clone FAIL (udp=");
         pos = usr::append_str(line, pos, udp_rx);

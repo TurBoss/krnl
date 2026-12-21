@@ -1111,8 +1111,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             __atomic_store_n(&g_pc_on, false, __ATOMIC_RELEASE);
             while (__atomic_load_n(&g_pc_users, __ATOMIC_ACQUIRE)) {} // ticks still using the ring
         };
-        if (cmd[0] == 'o' && cmd[1] == 'f' && cmd[2] == 'f') stop_sampling(), g_pc_ring.release();
-        if (cmd[0] == 'o' && cmd[1] == 'n') {
+        if (str_starts_with(cmd, clen, "off")) stop_sampling(), g_pc_ring.release();
+        if (str_starts_with(cmd, clen, "on")) {
             stop_sampling();
             size_t want = 0;
             for (size_t i = 2; i < clen && (cmd[i] == ' ' || (cmd[i] >= '0' && cmd[i] <= '9')); ++i)
@@ -1200,11 +1200,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             out = v;
             return true;
         };
-        bool is_bind = (n >= 13 && cmd_buf[0] == 'b' && cmd_buf[1] == 'i' &&
-                        cmd_buf[2] == 'n' && cmd_buf[3] == 'd' && cmd_buf[4] == ' ');
-        bool is_unbind = (n >= 14 && cmd_buf[0] == 'u' && cmd_buf[1] == 'n' &&
-                          cmd_buf[2] == 'b' && cmd_buf[3] == 'i' &&
-                          cmd_buf[4] == 'n' && cmd_buf[5] == 'd' && cmd_buf[6] == ' ');
+        bool is_bind = (n >= 13 && memcmp(cmd_buf, "bind ", 5) == 0);
+        bool is_unbind = (n >= 14 && memcmp(cmd_buf, "unbind ", 7) == 0);
         if (!is_bind && !is_unbind) return abi::kErrInval;
         const char* p = is_bind ? (cmd_buf + 5) : (cmd_buf + 7);
         uint8_t bus = 0, slot = 0;

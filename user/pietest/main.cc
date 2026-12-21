@@ -6,6 +6,7 @@
 #include <stddef.h>
 
 #include "../common/file_position.h"
+#include "usr/usr.h"
 
 namespace {
 
@@ -55,8 +56,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         ? static_cast<uintptr_t>(0x0000001000040000ULL)
         : static_cast<uintptr_t>(0x10040000UL);
 
-    const bool str_ok = (tag[0] == 'P' && tag[1] == 'I' && tag[2] == 'E' &&
-                         tag[3] == '_' && tag[4] == 'O' && tag[5] == 'K');
+    const bool str_ok = usr::starts_with(tag, "PIE_OK");
     const bool fn_ok = (val == 42u);
     const bool addr_ok = (entry_addr >= min_pie);
 

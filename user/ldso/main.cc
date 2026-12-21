@@ -8,6 +8,7 @@
 #include "abi/dyn.h"
 #include "abi/ring.h"
 #include "../common/ring_client.h"
+#include "usr/usr.h"
 
 extern "C" void* memset(void* dst, int c, size_t n) {
     auto* d = static_cast<volatile uint8_t*>(dst);
@@ -598,7 +599,7 @@ static Module* load_so(abi::IoRing& ring, const char* name, bool global) {
 
     ElfEhdr eh{};
     if (!sys_read_exact(ring, fd, 0, &eh, sizeof(eh)) ||
-        eh.e_ident[0] != 0x7Fu || eh.e_ident[1] != 'E' || eh.e_ident[2] != 'L' || eh.e_ident[3] != 'F' ||
+        !usr::starts_with(reinterpret_cast<const char*>(eh.e_ident), "\x7F" "ELF") ||
         eh.e_phnum == 0 || eh.e_phnum > 32 || eh.e_phentsize < sizeof(ElfPhdr)) {
         (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
         set_err("invalid ELF header", name);

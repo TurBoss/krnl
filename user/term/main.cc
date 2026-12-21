@@ -765,7 +765,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const char* read_path = nullptr;
         if (str_eq(cmd, "free")) read_path = "/proc/meminfo";
         else if (str_eq(cmd, "lspci")) read_path = "/dev/pci";
-        else if (cmd[0] == 'c' && cmd[1] == 'a' && cmd[2] == 't' && cmd[3] == ' ' && cmd[4] != '\0') {
+        else if (usr::starts_with(cmd, "cat ") && cmd[4] != '\0') {
             read_path = cmd + 4;
         }
         if (read_path) {

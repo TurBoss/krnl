@@ -602,8 +602,7 @@ inline void parse_hpet(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
 inline bool scan_rsdp_range(uintptr_t start, uintptr_t end, uint64_t& rsdp_out) {
     for (uintptr_t a = start; a + 20u <= end; a += 16u) {
         const auto* p = reinterpret_cast<const uint8_t*>(a);
-        if (p[0] == 'R' && p[1] == 'S' && p[2] == 'D' && p[3] == ' ' &&
-            p[4] == 'P' && p[5] == 'T' && p[6] == 'R' && p[7] == ' ') {
+        if (memcmp(p, "RSD PTR ", 8) == 0) {
             if (!checksum_ok(p, 20u)) continue;
             const uint8_t rev = p[15u];
             if (rev >= 2u && (a + 36u > end || !checksum_ok(p, 36u))) continue;
@@ -748,8 +747,7 @@ inline bool acpi_parse_tables(uint64_t rsdp_pa, uint64_t max_phys, AcpiInfo& out
     out = AcpiInfo{};
     if (rsdp_pa == 0 || rsdp_pa + 20ULL > max_phys) return false;
     const auto* rsdp = reinterpret_cast<const uint8_t*>(direct_base + static_cast<uintptr_t>(rsdp_pa));
-    if (!(rsdp[0] == 'R' && rsdp[1] == 'S' && rsdp[2] == 'D' && rsdp[3] == ' ' &&
-          rsdp[4] == 'P' && rsdp[5] == 'T' && rsdp[6] == 'R' && rsdp[7] == ' ')) {
+    if (memcmp(rsdp, "RSD PTR ", 8) != 0) {
         return false;
     }
     if (!acpi_detail::checksum_ok(rsdp, 20u)) return false;

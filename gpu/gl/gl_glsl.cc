@@ -310,7 +310,7 @@ bool str_eq(const char* a, size_t n, const char* b) {
 
 // "gl_LightSource[3].diffuse" -> kind of "LightSource.diffuse", index 3
 bool parse_builtin(const char* name, uint16_t& kind, uint16_t& index) {
-    if (name[0] != 'g' || name[1] != 'l' || name[2] != '_') return false;
+    if (!usr::starts_with(name, "gl_")) return false;
     char key[64];
     size_t n = 0;
     index = 0;

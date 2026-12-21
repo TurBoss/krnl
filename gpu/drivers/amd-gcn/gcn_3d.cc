@@ -718,7 +718,7 @@ bool gcn_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
             const char* ln = tgsi + pos;
             const size_t ll = nl - pos;
             pos = (nl < len) ? (nl + 1u) : len;
-            if (ll >= 4u && ln[0] == 'I' && ln[1] == 'M' && ln[2] == 'M' && ln[3] == '[') {
+            if (usr::starts_with(ln, ll, "IMM[")) {
                 size_t k = 4u;
                 uint32_t idx = 0u;
                 while (k < ll && ln[k] >= '0' && ln[k] <= '9') {

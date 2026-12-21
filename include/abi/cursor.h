@@ -36,7 +36,7 @@ enum class Shape : uint8_t {
 
 inline bool valid_asset(const uint8_t* data, size_t len, uint8_t* out_count = nullptr, uint8_t* out_dim = nullptr) {
     if (!data || len < kAssetHdrBytes) return false;
-    if (data[0] != 'K' || data[1] != 'C' || data[2] != 'U' || data[3] != 'R') return false;
+    if (__builtin_memcmp(data, "KCUR", 4) != 0) return false;
     const uint8_t cnt = data[4];
     const uint8_t dim = data[5];
     if (cnt == 0 || dim == 0 || dim > kCursorSize) return false;

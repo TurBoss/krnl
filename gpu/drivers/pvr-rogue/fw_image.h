@@ -12,6 +12,7 @@
 #include "drivers/pvr-rogue/fw_defs.h"
 #include <stddef.h>
 #include <stdint.h>
+#include "usr/usr.h"
 
 namespace pvr::rogue::fw {
 
@@ -211,7 +212,7 @@ inline bool load_elf(const uint8_t* data, size_t size, const Image& image,
         if (why) *why = reason;
         return false;
     };
-    if (!data || size < 52 || data[0] != 0x7f || data[1] != 'E' || data[2] != 'L' || data[3] != 'F')
+    if (!data || size < 52 || !usr::starts_with(data, "\x7f" "ELF"))
         return fail("not an ELF file");
     if (data[4] != 1 || data[5] != 1 || rd16(data + 16) != 2 || rd16(data + 18) != 8)
         return fail("not a 32-bit LE MIPS executable");

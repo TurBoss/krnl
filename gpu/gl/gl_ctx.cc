@@ -1484,12 +1484,12 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     int want_depth = g_win_depth_bits;
     if (getenv) {
         if (const char* env = getenv("KRNL_GL_BPP")) {
-            if (env[0] == '1' && env[1] == '6' && env[2] == '\0') want_bpp = 16;
-            else if (env[0] == '3' && env[1] == '2' && env[2] == '\0') want_bpp = 32;
+            if (usr::str_eq(env, "16")) want_bpp = 16;
+            else if (usr::str_eq(env, "32")) want_bpp = 32;
         }
         if (const char* env = getenv("KRNL_GL_DEPTH")) {
-            if (env[0] == '1' && env[1] == '6' && env[2] == '\0') want_depth = 16;
-            else if (env[0] == '2' && env[1] == '4' && env[2] == '\0') want_depth = 24;
+            if (usr::str_eq(env, "16")) want_depth = 16;
+            else if (usr::str_eq(env, "24")) want_depth = 24;
         }
     }
     const uint32_t color_bpp = (want_bpp == 16 && (g.caps & abi::kDrmCapPipeHw) != 0u) ? 16u : 32u;

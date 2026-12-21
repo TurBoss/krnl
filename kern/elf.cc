@@ -526,7 +526,7 @@ ElfLoadResult load_elf(const hal::HalOps& ops,
     if (!elf_data || elf_size < 16) {
         return res;
     }
-    if (elf_data[0] != 0x7F || elf_data[1] != 'E' || elf_data[2] != 'L' || elf_data[3] != 'F') {
+    if (memcmp(elf_data, "\x7F" "ELF", 4) != 0) {
         return res;
     }
 

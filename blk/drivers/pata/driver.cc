@@ -498,8 +498,7 @@ bool is_fat_esp(PataDev* d, abi::IoRing& ring) {
     if (!pata_io_pio(d, ring, 0u, false, sec0)) return false;
     if (sec0[510] != 0x55u || sec0[511] != 0xAAu) return false;
     // Check FAT16 ("FAT" at 54) or FAT32 ("FAT" at 82) or QEMU VVFAT MBR partition
-    if ((sec0[54] == 'F' && sec0[55] == 'A' && sec0[56] == 'T') ||
-        (sec0[82] == 'F' && sec0[83] == 'A' && sec0[84] == 'T')) {
+    if (usr::starts_with(sec0 + 54, "FAT") || usr::starts_with(sec0 + 82, "FAT")) {
         return true;
     }
     // Check MBR partition 0 type == FAT16/FAT32 (0x04, 0x06, 0x0B, 0x0C, 0x0E)

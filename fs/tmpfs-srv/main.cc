@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/ring_client.h"
+#include "usr/usr.h"
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
@@ -43,10 +44,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     status = static_cast<int32_t>(stored_len);
                 }
                 // Fault-injection hook for watchdog crash-recovery testing.
-                if (status == 9 &&
-                    storage[0] == '_' && storage[1] == '_' && storage[2] == 'C' &&
-                    storage[3] == 'R' && storage[4] == 'A' && storage[5] == 'S' &&
-                    storage[6] == 'H' && storage[7] == '_' && storage[8] == '_') {
+                if (status >= 0 && usr::str_eq(storage, static_cast<size_t>(status), "__CRASH__")) {
                     volatile uint32_t* bad = reinterpret_cast<volatile uint32_t*>(0x4);
                     *bad = 0xDEADu;
                 }

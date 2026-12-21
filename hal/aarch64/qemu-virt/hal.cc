@@ -657,8 +657,7 @@ bool discover_acpi(uintptr_t blob_pa, const hal::fdt::FdtView* fdt) {
     uint64_t rsdp_pa = 0;
     if (blob_pa != 0) {
         const auto* p = reinterpret_cast<const uint8_t*>(kDirectBase + blob_pa);
-        if (p[0] == 'R' && p[1] == 'S' && p[2] == 'D' && p[3] == ' ' &&
-            p[4] == 'P' && p[5] == 'T' && p[6] == 'R' && p[7] == ' ') {
+        if (memcmp(p, "RSD PTR ", 8) == 0) {
             rsdp_pa = blob_pa;
         }
     }

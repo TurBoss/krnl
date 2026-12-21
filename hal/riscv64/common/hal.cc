@@ -157,8 +157,7 @@ void discover(uint64_t hart_id, uintptr_t dtb_addr) {
     uint64_t rsdp_pa = 0;
     if (!described && dtb_addr != 0) {
         const auto* p = reinterpret_cast<const uint8_t*>(phys_ptr(dtb_addr));
-        if (p[0] == 'R' && p[1] == 'S' && p[2] == 'D' && p[3] == ' ' &&
-            p[4] == 'P' && p[5] == 'T' && p[6] == 'R' && p[7] == ' ') {
+        if (memcmp(p, "RSD PTR ", 8) == 0) {
             rsdp_pa = dtb_addr;
         }
     } else if (described) {

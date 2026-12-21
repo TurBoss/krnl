@@ -1377,8 +1377,7 @@ struct Ext2Fs {
                 const char* tp = target;
                 size_t tl = static_cast<size_t>(tlen);
                 const uint32_t target_root = tp[0] == '/' ? ext2::kRootIno : parent;
-                if (tl >= 5 && tp[0] == '/' && tp[1] == 'e' && tp[2] == 'x' && tp[3] == 't' && tp[4] == '2' &&
-                    (tl == 5 || tp[5] == '/')) {
+                if (usr::starts_with(tp, tl, "/ext2") && (tl == 5 || tp[5] == '/')) {
                     tp += 5;
                     tl -= 5;
                 }
@@ -1781,10 +1780,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_status = usr::open_fs_space(msg.file_offset);
             } else if (exclusive && fs.resolve_path(rel, rlen, false) != 0) {
                 reply_status = abi::kErrExists;
-            } else if (rlen == 4 && rel[0] == '.' && rel[1] == 'c' && rel[2] == 't' && rel[3] == 'l') {
+            } else if (usr::str_eq(rel, rlen, ".ctl")) {
                 reply_status = exclusive ? abi::kErrExists : static_cast<int32_t>(kCtlFid);
-            } else if (rlen == 7 && rel[0] == '.' && rel[1] == 's' && rel[2] == 't' && rel[3] == 'a' &&
-                       rel[4] == 't' && rel[5] == 'f' && rel[6] == 's') {
+            } else if (usr::str_eq(rel, rlen, ".statfs")) {
                 reply_status = exclusive ? abi::kErrExists : static_cast<int32_t>(kStatFsFid);
             } else {
                 Ext2Fs::MissingLeaf missing;
@@ -1974,17 +1972,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 bool perm_denied = false;
                 bool io_error = false;
                 bool busy = false;
-                if (clen >= 4 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'n' && cmd[3] == 'c') {
+                if (usr::starts_with(cmd, clen, "sync")) {
                     ok_ctl = fs.fsync_all();
                     io_error = !ok_ctl;
-                } else if (clen == 7 && __builtin_memcmp(cmd, "unmount", 7) == 0) {
+                } else if (usr::str_eq(cmd, clen, "unmount")) {
                     // Only init can give up the root volume during an orderly reboot.
                     bool in_use = (args.root && msg.client_id != 0) || !args.dev;
                     for (size_t i = 0; i < g_fids.size(); ++i) in_use |= g_fids[i].used;
                     if (msg.client_uid != 0) perm_denied = true;
                     else if (in_use) busy = true;
                     else ending = ok_ctl = fs.fsync_all(), io_error = !ok_ctl;
-                } else if (clen > 9 && __builtin_memcmp(cmd, "readlink ", 9) == 0) {
+                } else if (usr::starts_with(cmd, clen, "readlink ")) {
                     const uint32_t ino = fs.resolve_path(cmd + 9, clen - 9, false);
                     uint8_t raw[128];
                     if (ino && fs.read_inode(ino, raw) && rd_le32(raw + ext2::kInoSize) < sizeof(g_ctl_resp)) {
@@ -1994,10 +1992,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             ok_ctl = custom_resp = true;
                         }
                     }
-                } else if (__builtin_memcmp(cmd, "stat ", 5) != 0 && !fs.begin_write()) { // the others below change something
+                } else if (!usr::starts_with(cmd, clen, "stat ") && !fs.begin_write()) { // the others below change something
                     perm_denied = true;
-                } else if (clen > 8 && cmd[0] == 's' && cmd[1] == 'y' && cmd[2] == 'm' &&
-                           cmd[3] == 'l' && cmd[4] == 'i' && cmd[5] == 'n' && cmd[6] == 'k' && cmd[7] == ' ') {
+                } else if (usr::starts_with(cmd, clen, "symlink ")) {
                     if (msg.client_uid != 0) {
                         perm_denied = true;
                     } else {
@@ -2049,8 +2046,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     }
                     }
-                } else if (clen > 6 && cmd[0] == 'c' && cmd[1] == 'h' && cmd[2] == 'm' &&
-                           cmd[3] == 'o' && cmd[4] == 'd' && cmd[5] == ' ') {
+                } else if (usr::starts_with(cmd, clen, "chmod ")) {
                     if (msg.client_uid != 0) {
                         perm_denied = true;
                     } else {
@@ -2072,8 +2068,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     }
                     }
-                } else if (clen > 6 && cmd[0] == 't' && cmd[1] == 'o' && cmd[2] == 'u' &&
-                           cmd[3] == 'c' && cmd[4] == 'h' && cmd[5] == ' ') {
+                } else if (usr::starts_with(cmd, clen, "touch ")) {
                     if (msg.client_uid != 0) {
                         perm_denied = true;
                     } else {
@@ -2111,8 +2106,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     }
                     }
-                } else if (clen > 5 && cmd[0] == 'l' && cmd[1] == 'i' && cmd[2] == 'n' &&
-                           cmd[3] == 'k' && cmd[4] == ' ') {
+                } else if (usr::starts_with(cmd, clen, "link ")) {
                     if (msg.client_uid != 0) {
                         perm_denied = true;
                     } else {
@@ -2143,8 +2137,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     }
                     }
-                } else if (clen > 5 && cmd[0] == 's' && cmd[1] == 't' && cmd[2] == 'a' &&
-                           cmd[3] == 't' && cmd[4] == ' ') {
+                } else if (usr::starts_with(cmd, clen, "stat ")) {
                     const char* p = cmd + 5;
                     while (*p == ' ') ++p;
                     if (*p != '\0') {

@@ -98,7 +98,7 @@ struct Report : usr::Vec<char> {
     }
 };
 
-bool nothing(const usr::Vec<char>& t) { return t.size() > 4 && t[0] == 'n' && t[1] == 'o' && t[2] == 'n' && t[3] == 'e'; }
+bool nothing(const usr::Vec<char>& t) { return usr::starts_with(t.data(), t.size(), "none"); }
 
 bool contains(const usr::Vec<char>& t, const char* s) {
     const size_t n = usr::cstr_len(s);
@@ -634,10 +634,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
             int32_t reply_rc = static_cast<int32_t>(msg.len);
             bool spawn_request = true;
-            if (clen == 4 && __builtin_memcmp(cmd, "acpi", 4) == 0) {
+            if (usr::str_eq(cmd, clen, "acpi")) {
                 spawn_request = false;
                 spawn_acpi_drivers(ring, acpi);
-            } else if (clen >= 11 && __builtin_memcmp(cmd, "spawn usb ", 10) == 0) {
+            } else if (usr::starts_with(cmd, clen, "spawn usb ")) {
                 // Driver that finds its device in the USB service: "spawn usb <mod>"
                 char mod[24]{};
                 for (size_t k = 0; k + 1 < sizeof(mod) && cmd[10 + k] > ' '; ++k) mod[k] = cmd[10 + k];
@@ -646,8 +646,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     kill_and_reap(ring, reply_rc);
                     reply_rc = abi::kErrPerm;
                 }
-            } else if (clen >= 15 && cmd[0] == 's' && cmd[1] == 'p' && cmd[2] == 'a' &&
-                cmd[3] == 'w' && cmd[4] == 'n' && cmd[5] == ' ' &&
+            } else if (usr::starts_with(cmd, clen, "spawn ") && clen >= 15 &&
                 cmd[8] == ':' && cmd[11] == '.' && cmd[13] == ' ') {
                 // Dynamic driver spawn: "spawn BB:SS.F <mod> [mode]"
                 char bdf_str[8];
@@ -664,7 +663,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 uint32_t smode = 0;
                 const char* modep = mp + ml;
                 while (*modep == ' ') ++modep;
-                const bool as_srv = (modep[0] == 's' && modep[1] == 'r' && modep[2] == 'v' &&
+                const bool as_srv = (usr::starts_with(modep, "srv") &&
                                      (modep[3] == '\0' || modep[3] == ' ' || modep[3] == '\n'));
                 if (!as_srv) {
                     while (*modep >= '0' && *modep <= '9') {
@@ -674,9 +673,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
                 reply_rc = spawn_driver_proc(ring, bdf_str, mod, as_srv, smode);
                 if (reply_rc > 0) reply_rc = bind_or_reap(ring, bdf_str, mod, reply_rc);
-            } else if (clen >= 11 && cmd[0] == 'a' && cmd[1] == 'u' && cmd[2] == 't' &&
-                       cmd[3] == 'o' && cmd[4] == 's' && cmd[5] == 'p' && cmd[6] == 'a' &&
-                       cmd[7] == 'w' && cmd[8] == 'n' && cmd[9] == ' ') {
+            } else if (usr::starts_with(cmd, clen, "autospawn ")) {
                 reply_rc = autospawn_by_role(ring, cmd + 10);
             } else {
                 spawn_request = false;

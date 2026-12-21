@@ -186,9 +186,9 @@ struct Query {
             bool array;
             const char *a = name(i, array), *b = s;
             while (*a && *a == *b) ++a, ++b;
-            if (!*a && (!*b || (array && b[0] == '[' && b[1] == '0' && b[2] == ']' && !b[3]))) return i;
+            if (!*a && (!*b || (array && usr::str_eq(b, "[0]")))) return i;
             // a captured element or block named without its "[0]"
-            if (!array && !*b && a[0] == '[' && a[1] == '0' && a[2] == ']' && !a[3]) return i;
+            if (!array && !*b && usr::str_eq(a, "[0]")) return i;
         }
         return GL_INVALID_INDEX;
     }

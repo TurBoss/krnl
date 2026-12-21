@@ -315,7 +315,7 @@ bool read_mac(StarFiveGmac* d, abi::IoRing& ring, uint8_t mac[6]) {
         (void)usr::KlogLine(ring).s("gmac: eeprom read failed, using default mac");
         return false;
     }
-    if (buf[0] != 'S' || buf[1] != 'F' || buf[2] != 'V' || buf[3] != 'F') {
+    if (!usr::starts_with(buf, "SFVF")) {
         (void)usr::KlogLine(ring).s("gmac: eeprom has no SFVF signature");
         return false;
     }

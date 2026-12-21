@@ -1052,7 +1052,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const size_t rlen = pv.len();
             if (usr::is_fs_space(pv)) {
                 reply_status = usr::open_fs_space(msg.file_offset);
-            } else if (rlen == 4 && rel[0] == '.' && rel[1] == 'c' && rel[2] == 't' && rel[3] == 'l') {
+            } else if (usr::str_eq(rel, rlen, ".ctl")) {
                 reply_status = static_cast<int32_t>(kCtlFid);
             } else {
                 DirEntryLoc loc{};
@@ -1188,9 +1188,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (clen > sizeof(msg.data)) {
                     clen = sizeof(msg.data);
                 }
-                if (clen >= 4 && src[0] == 's' && src[1] == 'y' && src[2] == 'n' && src[3] == 'c') {
+                if (usr::starts_with(src, clen, "sync")) {
                     reply_status = fs.fsync_all() && !fs.ex.failed ? static_cast<int32_t>(clen) : abi::kErrIo;
-                } else if (clen == 7 && __builtin_memcmp(src, "unmount", 7) == 0) {
+                } else if (usr::str_eq(src, clen, "unmount")) {
                     bool in_use = false;
                     for (size_t i = 0; i < g_fids.size(); ++i) in_use |= g_fids[i].used;
                     ending = msg.client_uid == 0 && !in_use && fs.fsync_all() && (!fs.ex.dirty || fs.ex.mark(fs, false));

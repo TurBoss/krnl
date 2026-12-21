@@ -784,7 +784,7 @@ private:
             if (p.fixed) return static_cast<uint32_t>(abi::kErrInval);
             hangup(p);
             p.s2m.clear();
-        } else if (len > 3 && src[0] == 'f' && src[1] == 'g' && src[2] == ' ') {
+        } else if (usr::starts_with(src, len, "fg ")) {
             uint32_t pid = 0;
             for (size_t i = 3; i < len && src[i] >= '0' && src[i] <= '9'; ++i)
                 pid = pid * 10u + static_cast<uint32_t>(src[i] - '0');
@@ -1167,35 +1167,30 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (!client_page && n > sizeof(msg.data)) {
                             n = sizeof(msg.data);
                         }
-                        if (n > 7 && src[0] == 'i' && src[1] == 'n' && src[2] == 'j' &&
-                            src[3] == 'e' && src[4] == 'c' && src[5] == 't' && src[6] == ' ') {
+                        if (usr::starts_with(src, n, "inject ")) {
                             for (size_t i = 7; i < n; ++i) push_rx_char(u, src[i]);
                             reply_status = static_cast<uint32_t>(n);
-                        } else if (n >= 5 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' &&
-                                   src[3] == 'o' && src[4] == 'n') {
+                        } else if (usr::starts_with(src, n, "rawon")) {
                             u.rx.set_raw(true);
                             u.tty.echo_raw = false;
                             u.tty.signals = true;
                             u.tty.min_byte = true;
                             reply_status = static_cast<uint32_t>(n);
-                        } else if (n >= 6 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' &&
-                                   src[3] == 'o' && src[4] == 'f' && src[5] == 'f') {
+                        } else if (usr::starts_with(src, n, "rawoff")) {
                             u.rx.set_raw(false);
                             u.tty.signals = true;
                             reply_status = static_cast<uint32_t>(n);
-                        } else if (n >= 5 && src[0] == 'c' && src[1] == 't' && src[2] == 'r' &&
-                                   src[3] == 'l' && src[4] == 'c') {
+                        } else if (usr::starts_with(src, n, "ctrlc")) {
                             send_sigint(u);
                             reply_status = static_cast<uint32_t>(n);
-                        } else if (n > 3 && src[0] == 'f' && src[1] == 'g' && src[2] == ' ') {
+                        } else if (usr::starts_with(src, n, "fg ")) {
                             uint32_t pid = 0;
                             for (size_t i = 3; i < n && src[i] >= '0' && src[i] <= '9'; ++i) {
                                 pid = pid * 10u + static_cast<uint32_t>(src[i] - '0');
                             }
                             u.fg_pid = pid;
                             reply_status = static_cast<uint32_t>(n);
-                        } else if (n > 5 && src[0] == 'b' && src[1] == 'a' && src[2] == 'u' &&
-                                   src[3] == 'd' && src[4] == ' ') {
+                        } else if (usr::starts_with(src, n, "baud ")) {
                             uint32_t b = 0;
                             for (size_t i = 5; i < n && src[i] >= '0' && src[i] <= '9'; ++i) {
                                 b = b * 10u + static_cast<uint32_t>(src[i] - '0');
@@ -1205,7 +1200,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 hw_configure_uart(u.dev, u.baud, u.data_bits, u.stop_bits, u.parity, u.dtr, u.rts);
                             }
                             reply_status = static_cast<uint32_t>(n);
-                        } else if (n >= 7 && src[0] == 'f' && src[1] == 'm' && src[2] == 't' && src[3] == ' ') {
+                        } else if (usr::starts_with(src, n, "fmt ") && n >= 7) {
                             // e.g. "fmt 8n1", "fmt 7e1", "fmt 8o2"
                             const char db = src[4], pa = src[5], sb = src[6];
                             if (db >= '5' && db <= '8' &&
@@ -1217,16 +1212,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 hw_configure_uart(u.dev, u.baud, u.data_bits, u.stop_bits, u.parity, u.dtr, u.rts);
                             }
                             reply_status = static_cast<uint32_t>(n);
-                        } else if (n >= 5 && src[0] == 'd' && src[1] == 't' && src[2] == 'r' && src[3] == ' ') {
+                        } else if (usr::starts_with(src, n, "dtr ") && n >= 5) {
                             u.dtr = (src[4] != '0');
                             hw_configure_uart(u.dev, u.baud, u.data_bits, u.stop_bits, u.parity, u.dtr, u.rts);
                             reply_status = static_cast<uint32_t>(n);
-                        } else if (n >= 5 && src[0] == 'r' && src[1] == 't' && src[2] == 's' && src[3] == ' ') {
+                        } else if (usr::starts_with(src, n, "rts ") && n >= 5) {
                             u.rts = (src[4] != '0');
                             hw_configure_uart(u.dev, u.baud, u.data_bits, u.stop_bits, u.parity, u.dtr, u.rts);
                             reply_status = static_cast<uint32_t>(n);
-                        } else if (ctl_u == 0 && n >= 5 && src[0] == 'c' && src[1] == 'o' && src[2] == 'm' &&
-                                   src[3] == ' ' && src[4] >= '1' && src[4] <= '4') {
+                        } else if (ctl_u == 0 && usr::starts_with(src, n, "com ") && n >= 5 &&
+                                   src[4] >= '1' && src[4] <= '4') {
                             const uint32_t cidx = static_cast<uint32_t>(src[4] - '1');
                             if (u.dev.kind == abi::kConsoleCom1Io) {
                                 u.dev.io_port = kComPorts[cidx];
@@ -1320,10 +1315,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (!lp0.present) {
                         reply_status = static_cast<uint32_t>(abi::kErrNoEnt);
                     } else if (is_ctl) {
-                        if ((n >= 5 && src[0] == 'r' && src[1] == 'e' && src[2] == 's' && src[3] == 'e' && src[4] == 't') ||
-                            (n >= 4 && src[0] == 'i' && src[1] == 'n' && src[2] == 'i' && src[3] == 't')) {
+                        if (usr::starts_with(src, n, "reset") || usr::starts_with(src, n, "init")) {
                             parport::reset(lp0);
-                        } else if (n >= 5 && src[0] == 'r' && src[1] == 'a' && src[2] == 'w' && src[3] == ' ') {
+                        } else if (usr::starts_with(src, n, "raw ")) {
                             uint8_t v = 0;
                             for (size_t i = 4; i < n; ++i) {
                                 const char c = src[i];

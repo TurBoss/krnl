@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <stdint.h>
+#include "kern/mem.h"
 #include <stddef.h>
 
 extern "C" {
@@ -127,7 +128,7 @@ static uint64_t rd64(const uint8_t* p) {
 // Parse IA-64 SAL System Table ("SST_") for PAL_PROC, SAL_PROC, SAL_GP, and AP wakeup vector.
 static void parse_sal_system_table(const uint8_t* sst) {
     if (!sst) return;
-    if (sst[0] != 'S' || sst[1] != 'S' || sst[2] != 'T' || sst[3] != '_') return;
+    if (memcmp(sst, "SST_", 4) != 0) return;
     const uint32_t total_len = rd32(sst + 4);
     const uint16_t entry_count = rd16(sst + 16);
     if (total_len < 48u || total_len > 65536u) return;

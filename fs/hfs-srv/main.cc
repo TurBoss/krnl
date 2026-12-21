@@ -291,7 +291,7 @@ size_t list_dir(abi::IoRing& ring, uint32_t dir_cnid, char* dst, size_t cap) {
 }
 
 void skip_mount(const char*& sub, size_t& len) {
-    if (len >= 4 && sub[0] == '/' && sub[1] == 'h' && sub[2] == 'f' && sub[3] == 's') {
+    if (usr::starts_with(sub, len, "/hfs")) {
         sub += 4;
         len -= 4;
     }
@@ -366,7 +366,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const int32_t slot = g_fids.free_slot();
             if (slot < 0) {
                 rc = abi::kErrNoMem;
-            } else if (slen == 4 && sub[0] == '.' && sub[1] == 'c' && sub[2] == 't' && sub[3] == 'l') {
+            } else if (usr::str_eq(sub, slen, ".ctl")) {
                 g_fids[slot] = OpenFid{true, true, HfsNode{}};
                 rc = slot + 1;
             } else if (!g_hfs.mounted) {

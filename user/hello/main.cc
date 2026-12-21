@@ -514,7 +514,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             an = usr::p9_read(ring, afd, abuf, sizeof(abuf) - 1);
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(afd), 0, 0, 0, 1));
         }
-        if (an >= 11 && abuf[0] == 'p' && abuf[1] == 'c' && abuf[2] == 'i' && abuf[3] == '=' &&
+        if (usr::starts_with(abuf, static_cast<size_t>(an), "pci=") && an >= 11 &&
             abuf[6] == ':' && abuf[9] == '.') {
             auto h2 = [](const char* s) -> uint8_t {
                 auto d = [](char c) -> uint8_t {
@@ -817,8 +817,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         while (rc == abi::kErrAgain) {
             rc = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, 0, 56));
         }
-        const bool ok = (n == 7 && rx[0] == 'f' && rx[1] == 'o' && rx[2] == 'r' && rx[3] == 'k' &&
-                         rx[4] == '-' && rx[5] == 'o' && rx[6] == 'k' && rc == 0);
+        const bool ok = (n >= 0 && usr::str_eq(rx, static_cast<size_t>(n), "fork-ok") && rc == 0);
         usr::queue_exit(ring, ok ? 0u : 5u);
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
@@ -865,7 +864,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         p[7] = 'N';
         p[8] = 'E';
         p[9] = 'W';
-        const bool updated = (p[7] == 'N' && p[8] == 'E' && p[9] == 'W');
+        const bool updated = usr::starts_with(const_cast<const char*>(p + 7), "NEW");
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, kCowVa, 4096, 0, 60));
         usr::queue_exit(ring, (rc == 0 && still_orig && updated) ? 0u : 4u);
         abi::sys_ring_enter(&ring, 0);
@@ -943,7 +942,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kMap, static_cast<uint32_t>(bfd),
                                                    kBootVa, kVmPage, abi::kProtRead | abi::kMapFile, 69)) == 0) {
                 const volatile uint8_t* elf = reinterpret_cast<const volatile uint8_t*>(kBootVa);
-                boot_ok = (elf[0] == 0x7Fu && elf[1] == 'E' && elf[2] == 'L' && elf[3] == 'F');
+                boot_ok = usr::starts_with(const_cast<const uint8_t*>(elf), "\x7F" "ELF");
             }
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(bfd), 0, 0, 0, 70));
         }
@@ -1015,7 +1014,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
                 rd.aux[0] = reinterpret_cast<uintptr_t>(&rx_shm);
                 n = usr::ring_call(ring, rd);
             }
-            bool ok = (n == 4 && rx[0] == 'P' && rx[1] == 'I' && rx[2] == 'N' && rx[3] == 'G' && rx_shm != 0);
+            bool ok = (n >= 0 && usr::str_eq(rx, static_cast<size_t>(n), "PING") && rx_shm != 0);
             if (ok) {
                 if (const uintptr_t cva = usr::shm_map(ring, rx_shm, 4096)) {
                     volatile char* cbuf = reinterpret_cast<volatile char*>(cva);
@@ -1056,7 +1055,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         abi::PollFd pfd{s[0], abi::kPollIn | abi::kPollOut, 0};
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kPoll, 0, reinterpret_cast<uintptr_t>(&pfd), 1, 0, 87));
         const bool hup_ok = (pfd.revents & abi::kPollHup) != 0;
-        const bool duplex_ok = (n == 4 && rx[0] == 'P' && rx[1] == 'O' && rx[2] == 'N' && rx[3] == 'G');
+        const bool duplex_ok = (n >= 0 && usr::str_eq(rx, static_cast<size_t>(n), "PONG"));
         const bool shm_ok = (sbuf[0] == 'P' && sbuf[5] == 'S' && sbuf[7] == 'M');
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(s[0]), 0, 0, 0, 88));
         usr::shm_unmap(ring, static_cast<uint32_t>(sid));

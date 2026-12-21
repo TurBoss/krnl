@@ -1323,8 +1323,7 @@ struct DynamicElfStage {
                      const uint8_t* elf_data, size_t elf_size, uint32_t caps,
                      bool is_server, hal::Word entry_arg, const Task* parent,
                      const StrBlock& args) {
-    if (elf_size < 52 || elf_data[0] != 0x7Fu || elf_data[1] != 'E' ||
-        elf_data[2] != 'L' || elf_data[3] != 'F') {
+    if (elf_size < 52 || memcmp(elf_data, "\x7F" "ELF", 4) != 0) {
         return false;
     }
     const bool release_lock = (__atomic_load_n(&g_smp_sched_ready, __ATOMIC_ACQUIRE) != 0u);

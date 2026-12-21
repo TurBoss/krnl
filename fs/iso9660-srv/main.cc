@@ -92,7 +92,7 @@ struct Iso9660Fs {
         for (uint32_t lba = 16; lba < 32; ++lba) {
             const uint8_t* vd = read_lba(lba);
             if (!vd) return false;
-            if (vd[1] != 'C' || vd[2] != 'D' || vd[3] != '0' || vd[4] != '0' || vd[5] != '1') return false;
+            if (!usr::starts_with(vd + 1, "CD001")) return false;
             if (vd[0] == 255u) return false; // Volume Descriptor Set Terminator
             if (vd[0] == 1u && vd[6] == 1u) {
                 const uint16_t lbs = rd_le16(vd + 128);
