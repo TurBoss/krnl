@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/util/sw_pipe_priv.h"
+#include "core/util/sw_pipe_rast_jit.h"
 
 namespace gpu::sw {
 
@@ -136,6 +137,8 @@ bool Ctx::setup_targets() {
         if (b.logic && (unorm || pipe::fmt_is_integer(sf.fmt))) {
             select_rt(sf.fmt, false, r.store, unorm);
             r.quad = rt_logic;
+        } else if (RtFn jfn = jit_rop::lookup_rt(sf.fmt, b, full)) {
+            r.quad = jfn;
         }
         r.base = r.base0 = mem_at(vram, sf.mem.vram), r.layer_stride = sf.layer_stride;
         limit_layers(sf);
@@ -169,6 +172,9 @@ bool Ctx::setup_targets() {
             ds.face[0] = s.ds.front, ds.face[1] = s.ds.back;
             ds.bounds = s.ds.bounds, ds.zmin = s.ds.zmin, ds.zmax = s.ds.zmax;
             ds.quad = select_ds(s.zs.fmt, ds.stencil || ds.bounds); // z_quad has no bounds test
+            if (!ds.stencil && !ds.bounds && ds.test) {
+                if (DsFn jds = jit_rop::lookup_ds(s.zs.fmt, ds.zfunc, ds.write)) ds.quad = jds;
+            }
             ds_on = ds.test || ds.stencil || ds.bounds;
             // Two unorm steps: one step at z >= 0.5 can round to the same stored value (rounded conversion)
             zres = s.zs.fmt == PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : s.zs.fmt == PipeFmt::kZ24UnormS8Uint ? 2.0f / 16777216.0f : 0.0f;

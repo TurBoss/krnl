@@ -9,11 +9,6 @@
 
 namespace gpu::sw2d::jit {
 
-// Source/mask tap for scaled nearest or bilinear sampling (matches sw_2d.cc).
-struct Tap {
-    uint32_t i0, i1, f;
-};
-
 // Bit flags baked into the compiled span kernel key.
 enum Flags : uint16_t {
     kFlagHasSrc = 1 << 0,
@@ -33,8 +28,11 @@ struct SpanArgs {
     const volatile uint8_t* src1;
     const volatile uint8_t* msk0;
     const volatile uint8_t* msk1;
-    const Tap* sx;
-    const Tap* mx;
+    // 16.16 fixed-point horizontal stepping for scaled nearest/bilinear (no Tap buffer needed)
+    int64_t s_u0, s_du;
+    int32_t s_lo, s_hi;
+    int64_t m_u0, m_du;
+    int32_t m_lo, m_hi;
     uint32_t sy_f;
     uint32_t my_f;
     uint32_t color;    // premultiplied ARGB8888 (solid, modulation, or text fg)

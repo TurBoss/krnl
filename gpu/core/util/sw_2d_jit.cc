@@ -2,10 +2,11 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Specializes every (CompOp, dst_fmt, src_fmt, mask_fmt, flags) combination —
-// including all 15 Fmt2d formats (1bpp..32bpp, 10-bit), 1:1 blits, nearest and
-// bilinear scaling, A1/A8/RGBA masks, and text with optional background — into
-// native scanline loops via rivr SSA IR.
+// Specializes every (CompOp, dst_fmt, src_fmt, mask_fmt, flags) combination into
+// tight native scanline loops via rivr SSA IR:
+//  - SWAR 2-channel-at-a-time (0x00ff00ff) + alpha 0/255 VRAM fast-paths for 8888 Over
+//  - In-JIT 16.16 fixed-point stepping for scaled nearest and bilinear (zero Tap buffer)
+//  - Full coverage of all 15 Fmt2d formats (1bpp..32bpp, 10-bit) and text with background
 
 #include "core/util/sw_2d_jit.h"
 
@@ -52,10 +53,10 @@ struct Builder {
     ::Inst* op1(::Op op, ::Inst* a) { return add(f->newInst(op, IT_W, bb, IRFunc::zeroLoc, a)); }
     ::Inst* op2(::Op op, ::Inst* a, ::Inst* b) { return add(f->newInst(op, IT_W, bb, IRFunc::zeroLoc, a, b)); }
     ::Inst* ptrAdd(::Inst* base, i64 off) { return off == 0 ? base : op2(::Op::Add, base, c(off)); }
-    ::Inst* loadRaw(u8 size, ::Inst* addr) {
+    ::Inst* loadRaw(u8 size, ::Inst* addr, bool sign = false) {
         ::Inst* i = f->newInst(::Op::Load, IT_W, bb, IRFunc::zeroLoc, addr);
         i->size = size;
-        i->sign = false;
+        i->sign = sign;
         return add(i);
     }
     ::Inst* loadLE(u8 size, ::Inst* addr) {
@@ -116,7 +117,6 @@ struct Builder {
     }
     ::Inst* mul255(::Inst* a, ::Inst* b) { return div255(op2(::Op::Mul, a, b)); }
 
-    // Load a pixel word from `row` at pixel index `x` for any Fmt2dInfo (1/8/16/24/32 bpp).
     ::Inst* loadPixel(::Inst* row, ::Inst* x, const Fmt2dInfo& f) {
         if (f.bpp == 1) {
             ::Inst* byteIdx = op2(::Op::ShrL, x, c(3));
@@ -139,7 +139,6 @@ struct Builder {
         return loadLE(bytes, addr);
     }
 
-    // Store a pixel word to `row` at pixel index `x` for any byte-aligned Fmt2dInfo (8/16/24/32 bpp).
     void storePixel(::Inst* row, ::Inst* x, ::Inst* val, const Fmt2dInfo& f) {
         const u8 bytes = static_cast<u8>(f.bytes());
         ::Inst* off = bytes == 4 ? op2(::Op::Shl, x, c(2))
@@ -168,7 +167,6 @@ struct Builder {
         case 2: return op2(::Op::Mul, v, c(85));
         case 1: return op2(::Op::Mul, v, c(255));
         case 10: {
-            // Exact round(v * 255 / 1023)
             ::Inst* t = op2(::Op::Add, op2(::Op::Mul, v, c(255)), c(512));
             return op2(::Op::ShrL, op2(::Op::Add, t, op2(::Op::ShrL, t, c(10))), c(10));
         }
@@ -190,6 +188,25 @@ struct Builder {
         default: break;
         }
         return ch.shift ? op2(::Op::Shl, out, c(ch.shift)) : out;
+    }
+
+    // Clamp signed coordinate u_fp (16.16) to [lo_fp, hi_fp] and return (i0, i1, xf).
+    void fixedTap(::Inst* uFp, ::Inst* loFp, ::Inst* hiFp, ::Inst* hiMax, bool linear, ::Inst*& i0, ::Inst*& i1,
+                  ::Inst*& xf) {
+        ::Inst* u = select(op2(::Op::LtS, uFp, loFp), loFp, uFp);
+        u = select(op2(::Op::LtS, hiFp, u), hiFp, u);
+        if (linear) {
+            // Round to 8-bit subpixel: q = (u + 0x80) >> 8
+            ::Inst* q = op2(::Op::ShrA, op2(::Op::Add, u, c(0x80)), c(8));
+            i0 = op2(::Op::ShrA, q, c(8));
+            xf = op2(::Op::And, q, c(0xff));
+            ::Inst* next = op2(::Op::Add, i0, c(1));
+            i1 = select(op2(::Op::LtS, next, hiMax), next, i0);
+        } else {
+            i0 = op2(::Op::ShrA, u, c(16));
+            i1 = i0;
+            xf = c(0);
+        }
     }
 };
 
@@ -222,10 +239,8 @@ static RGBA unpack_argb8888(Builder& B, ::Inst* colArg) {
     };
 }
 
-static RGBA read_bilinear(Builder& B, ::Inst* row0, ::Inst* row1, ::Inst* tapPtr, ::Inst* yf, const Fmt2dInfo& f) {
-    ::Inst* i0 = B.loadRaw(4, tapPtr);
-    ::Inst* i1 = B.loadRaw(4, B.ptrAdd(tapPtr, 4));
-    ::Inst* xf = B.loadRaw(4, B.ptrAdd(tapPtr, 8));
+static RGBA read_bilinear_fp(Builder& B, ::Inst* row0, ::Inst* row1, ::Inst* i0, ::Inst* i1, ::Inst* xf, ::Inst* yf,
+                             const Fmt2dInfo& f) {
     ::Inst* ixf = B.op2(::Op::Sub, B.c(256), xf);
     ::Inst* iyf = B.op2(::Op::Sub, B.c(256), yf);
 
@@ -282,16 +297,6 @@ static ::Inst* blend_chan(Builder& B, ::Inst* s, Factor fs_kind, ::Inst* fs, ::I
 
 static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt,
                          uint16_t flags) {
-    IRFunc* f = M.A.make<IRFunc>();
-    f->name = strtab.intern("sw2d_span");
-    f->index = M.funcs.n;
-    f->retTy = IT_VOID;
-    f->retVal = false;
-    f->exported = true;
-    f->paramTy.push(IT_W); // const SpanArgs* args
-    f->nparams = 1;
-    M.funcs.push(f);
-
     const Fmt2dInfo& df = fmt2d(dst_fmt);
     const Fmt2dInfo& sf = fmt2d(src_fmt);
     const Fmt2dInfo& mf = fmt2d(mask_fmt);
@@ -304,6 +309,16 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     const bool mskSampled = (flags & kFlagMskSampled) != 0;
     const bool mskLinear = (flags & kFlagMskLinear) != 0;
     const bool textBg = (flags & kFlagTextBg) != 0;
+
+    IRFunc* f = M.A.make<IRFunc>();
+    f->name = strtab.intern("sw2d_span");
+    f->index = M.funcs.n;
+    f->retTy = IT_VOID;
+    f->retVal = false;
+    f->exported = true;
+    f->paramTy.push(IT_W);
+    f->nparams = 1;
+    M.funcs.push(f);
 
     const OpFactors of = kOps[static_cast<uint32_t>(op)];
     const bool needsDst = of.d != Factor::kZero || of.s == Factor::kAlpha || of.s == Factor::kInvAlpha;
@@ -322,8 +337,6 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     ::Inst* src1Row = (hasSrc && srcLinear) ? B.loadRaw(sizeof(void*), B.ptrAdd(argsPtr, offsetof(SpanArgs, src1))) : nullptr;
     ::Inst* msk0Row = hasMask ? B.loadRaw(sizeof(void*), B.ptrAdd(argsPtr, offsetof(SpanArgs, msk0))) : nullptr;
     ::Inst* msk1Row = (hasMask && mskLinear) ? B.loadRaw(sizeof(void*), B.ptrAdd(argsPtr, offsetof(SpanArgs, msk1))) : nullptr;
-    ::Inst* sxPtr = (hasSrc && (srcSampled || srcLinear)) ? B.loadRaw(sizeof(void*), B.ptrAdd(argsPtr, offsetof(SpanArgs, sx))) : nullptr;
-    ::Inst* mxPtr = (hasMask && (mskSampled || mskLinear)) ? B.loadRaw(sizeof(void*), B.ptrAdd(argsPtr, offsetof(SpanArgs, mx))) : nullptr;
     ::Inst* syF = (hasSrc && srcLinear) ? B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, sy_f))) : nullptr;
     ::Inst* myF = (hasMask && mskLinear) ? B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, my_f))) : nullptr;
     ::Inst* colWord = B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, color)));
@@ -331,6 +344,32 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     ::Inst* nWord = B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, n)));
     ::Inst* srcX0 = (hasSrc && sf.bpp == 1 && !srcSampled && !srcLinear) ? B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, src_x0))) : nullptr;
     ::Inst* mskX0 = (hasMask && mf.bpp == 1 && !mskSampled && !mskLinear) ? B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, msk_x0))) : nullptr;
+
+    // 16.16 fixed-point horizontal stepping state (no Tap array!).
+    const bool useSrcFp = hasSrc && (srcSampled || srcLinear);
+    const bool useMskFp = hasMask && (mskSampled || mskLinear);
+    ::Inst* sDu = nullptr, *sLoFp = nullptr, *sHiFp = nullptr, *sHiMax = nullptr, *sUSlot = nullptr;
+    if (useSrcFp) {
+        ::Inst* sU0 = B.loadRaw(sizeof(int64_t), B.ptrAdd(argsPtr, offsetof(SpanArgs, s_u0)), true);
+        sDu = B.loadRaw(sizeof(int64_t), B.ptrAdd(argsPtr, offsetof(SpanArgs, s_du)), true);
+        ::Inst* sLo = B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, s_lo)), true);
+        sHiMax = B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, s_hi)), true);
+        sLoFp = B.op2(::Op::Shl, sLo, B.c(16));
+        sHiFp = B.op2(::Op::Shl, B.op2(::Op::Sub, sHiMax, B.c(1)), B.c(16));
+        sUSlot = B.slot(sizeof(int64_t), sizeof(int64_t));
+        B.storeRaw(sizeof(int64_t), sUSlot, sU0);
+    }
+    ::Inst* mDu = nullptr, *mLoFp = nullptr, *mHiFp = nullptr, *mHiMax = nullptr, *mUSlot = nullptr;
+    if (useMskFp) {
+        ::Inst* mU0 = B.loadRaw(sizeof(int64_t), B.ptrAdd(argsPtr, offsetof(SpanArgs, m_u0)), true);
+        mDu = B.loadRaw(sizeof(int64_t), B.ptrAdd(argsPtr, offsetof(SpanArgs, m_du)), true);
+        ::Inst* mLo = B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, m_lo)), true);
+        mHiMax = B.loadRaw(4, B.ptrAdd(argsPtr, offsetof(SpanArgs, m_hi)), true);
+        mLoFp = B.op2(::Op::Shl, mLo, B.c(16));
+        mHiFp = B.op2(::Op::Shl, B.op2(::Op::Sub, mHiMax, B.c(1)), B.c(16));
+        mUSlot = B.slot(sizeof(int64_t), sizeof(int64_t));
+        B.storeRaw(sizeof(int64_t), mUSlot, mU0);
+    }
 
     const RGBA col = unpack_argb8888(B, colWord);
     const RGBA bg = textBg ? unpack_argb8888(B, bgWord) : RGBA{};
@@ -346,8 +385,7 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
 
     B.bb = bLoop;
     ::Inst* idx = B.loadRaw(sizeof(size_t), iSlot);
-    ::Inst* cond = B.op2(::Op::LtU, idx, nWord);
-    B.condBr(cond, bBody, bExit);
+    B.condBr(B.op2(::Op::LtU, idx, nWord), bBody, bExit);
 
     B.bb = bBody;
     if (solidPacked) {
@@ -355,13 +393,13 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     } else {
         RGBA s = col;
         if (hasSrc) {
-            if (srcLinear) {
-                ::Inst* tapOff = B.op2(::Op::Mul, idx, B.c(sizeof(Tap)));
-                s = read_bilinear(B, src0Row, src1Row, B.op2(::Op::Add, sxPtr, tapOff), syF, sf);
-            } else if (srcSampled) {
-                ::Inst* tapOff = B.op2(::Op::Mul, idx, B.c(sizeof(Tap)));
-                ::Inst* xi = B.loadRaw(4, B.op2(::Op::Add, sxPtr, tapOff));
-                s = unpack_px(B, B.loadPixel(src0Row, xi, sf), sf);
+            if (useSrcFp) {
+                ::Inst* uFp = B.loadRaw(sizeof(int64_t), sUSlot, true);
+                ::Inst *i0 = nullptr, *i1 = nullptr, *xf = nullptr;
+                B.fixedTap(uFp, sLoFp, sHiFp, sHiMax, srcLinear, i0, i1, xf);
+                B.storeRaw(sizeof(int64_t), sUSlot, B.op2(::Op::Add, uFp, sDu));
+                if (srcLinear) s = read_bilinear_fp(B, src0Row, src1Row, i0, i1, xf, syF, sf);
+                else s = unpack_px(B, B.loadPixel(src0Row, i0, sf), sf);
             } else {
                 ::Inst* xi = srcX0 ? B.op2(::Op::Add, srcX0, idx) : idx;
                 s = unpack_px(B, B.loadPixel(src0Row, xi, sf), sf);
@@ -380,13 +418,13 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
         }
         if (hasMask) {
             ::Inst* ma = nullptr;
-            if (mskLinear) {
-                ::Inst* tapOff = B.op2(::Op::Mul, idx, B.c(sizeof(Tap)));
-                ma = read_bilinear(B, msk0Row, msk1Row, B.op2(::Op::Add, mxPtr, tapOff), myF, mf).a;
-            } else if (mskSampled) {
-                ::Inst* tapOff = B.op2(::Op::Mul, idx, B.c(sizeof(Tap)));
-                ::Inst* xi = B.loadRaw(4, B.op2(::Op::Add, mxPtr, tapOff));
-                ma = unpack_px(B, B.loadPixel(msk0Row, xi, mf), mf).a;
+            if (useMskFp) {
+                ::Inst* uFp = B.loadRaw(sizeof(int64_t), mUSlot, true);
+                ::Inst *i0 = nullptr, *i1 = nullptr, *xf = nullptr;
+                B.fixedTap(uFp, mLoFp, mHiFp, mHiMax, mskLinear, i0, i1, xf);
+                B.storeRaw(sizeof(int64_t), mUSlot, B.op2(::Op::Add, uFp, mDu));
+                if (mskLinear) ma = read_bilinear_fp(B, msk0Row, msk1Row, i0, i1, xf, myF, mf).a;
+                else ma = unpack_px(B, B.loadPixel(msk0Row, i0, mf), mf).a;
             } else {
                 ::Inst* xi = mskX0 ? B.op2(::Op::Add, mskX0, idx) : idx;
                 ma = unpack_px(B, B.loadPixel(msk0Row, xi, mf), mf).a;
@@ -397,8 +435,6 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
             s.a = B.mul255(s.a, ma);
         }
         if (textBg) {
-            // Composite glyph foreground (s) Over text background (bg):
-            // out = s + bg * (1 - s.a)
             ::Inst* ia = B.op2(::Op::Sub, B.c(255), s.a);
             s.r = blend_chan(B, s.r, Factor::kOne, B.c(255), bg.r, Factor::kInvAlpha, ia);
             s.g = blend_chan(B, s.g, Factor::kOne, B.c(255), bg.g, Factor::kInvAlpha, ia);

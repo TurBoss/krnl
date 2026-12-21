@@ -23,6 +23,7 @@
 #include "comp/compile.h"
 #include "comp/ir.h"
 
+#include <atomic>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -598,7 +599,7 @@ struct Builder {
     }
 };
 
-static bool emit_shader(IRModule& M, bool use_vec, const Module& m, const uint32_t* cb_bases,
+static bool emit_shader(IRModule& M, bool use_vec, bool has_fround, const Module& m, const uint32_t* cb_bases,
                         const uint16_t* cb_bindings, const uint32_t* cb_vec4s, uint32_t cb_count, uint32_t vertices,
                         const HelperIds& H) {
     if (m.code.size() > kMaxCode) return false;
@@ -1007,13 +1008,16 @@ static bool emit_shader(IRModule& M, bool use_vec, const Module& m, const uint32
     struct IfFrame {
         ::Inst* savedSlot;
         ::Inst* altSlot;
+        Block* elseOrEnd;
+        Block* endBlock;
+        bool hasElse;
     };
-    Vec<IfFrame> ifStack;
+    ::Vec<IfFrame> ifStack;
     struct LoopFrame {
         Block* head;
         uint32_t depth;
     };
-    Vec<LoopFrame> loopStack;
+    ::Vec<LoopFrame> loopStack;
     uint32_t nextBarrier = 0;
 
     for (const gpu::shader::Inst& in : m.code) {
@@ -1167,34 +1171,51 @@ static bool emit_shader(IRModule& M, bool use_vec, const Module& m, const uint32
                     if (dm >> c & 1) resF[c] = callUnaryF(H.cos4, fetchF(in.src[0], c, mods));
                 break;
             case gpu::shader::Op::kFloor:
-                writeF = true;
-                for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) resF[c] = callUnaryF(H.floor4, fetchF(in.src[0], c, mods));
-                break;
             case gpu::shader::Op::kCeil:
+            case gpu::shader::Op::kTrunc:
+            case gpu::shader::Op::kRound:
                 writeF = true;
                 for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) resF[c] = callUnaryF(H.ceil4, fetchF(in.src[0], c, mods));
+                    if (dm >> c & 1) {
+                        const Lane4 x = fetchF(in.src[0], c, mods);
+                        if (has_fround && !use_vec) {
+                            const FRoundMode rm = in.op == gpu::shader::Op::kFloor ? FR_FLOOR
+                                                : in.op == gpu::shader::Op::kCeil  ? FR_CEIL
+                                                : in.op == gpu::shader::Op::kTrunc ? FR_TRUNC
+                                                                                   : FR_EVEN;
+                            Lane4 r;
+                            for (int l = 0; l < 4; ++l) {
+                                ::Inst* ri = f->newInst(::Op::FRound, IT_F32, B.bb, IRFunc::zeroLoc, x.v[l]);
+                                ri->imm = rm;
+                                r.v[l] = B.add(ri);
+                            }
+                            resF[c] = r;
+                        } else {
+                            const u32 fn = in.op == gpu::shader::Op::kFloor ? H.floor4
+                                         : in.op == gpu::shader::Op::kCeil  ? H.ceil4
+                                         : in.op == gpu::shader::Op::kTrunc ? H.trunc4
+                                                                            : H.round4;
+                            resF[c] = callUnaryF(fn, x);
+                        }
+                    }
                 break;
             case gpu::shader::Op::kFract:
                 writeF = true;
                 for (uint32_t c = 0; c < 4; ++c)
                     if (dm >> c & 1) resF[c] = callUnaryF(H.fract4, fetchF(in.src[0], c, mods));
                 break;
-            case gpu::shader::Op::kTrunc:
-                writeF = true;
-                for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) resF[c] = callUnaryF(H.trunc4, fetchF(in.src[0], c, mods));
-                break;
-            case gpu::shader::Op::kRound:
-                writeF = true;
-                for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) resF[c] = callUnaryF(H.round4, fetchF(in.src[0], c, mods));
-                break;
             case gpu::shader::Op::kSign:
                 writeF = true;
                 for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) resF[c] = callUnaryF(H.sign4, fetchF(in.src[0], c, mods));
+                    if (dm >> c & 1) {
+                        const Lane4 x = fetchF(in.src[0], c, mods);
+                        const Lane4 z = getVfZero();
+                        const Lane4 posM = B.fCmp(::Op::FLt, z, x);
+                        const Lane4 negM = B.fCmp(::Op::FLt, x, z);
+                        const Lane4 oneI = B.splatI(B.c64(0x3f800000));
+                        const Lane4 negOneI = B.splatI(B.c64(static_cast<i64>(0xbf800000u)));
+                        resF[c] = B.i2fBits(B.selectI(posM, oneI, B.selectI(negM, negOneI, getViZero())));
+                    }
                 break;
 
             case gpu::shader::Op::kDdx:
@@ -1311,19 +1332,33 @@ static bool emit_shader(IRModule& M, bool use_vec, const Module& m, const uint32
                     if (dm >> c & 1) resI[c] = callBinaryI(H.umod4, fetchI(in.src[0], c, false), fetchI(in.src[1], c, false));
                 break;
             case gpu::shader::Op::kShl:
-                writeI = true;
-                for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) resI[c] = callBinaryI(H.shl4, fetchI(in.src[0], c, false), fetchI(in.src[1], c, false));
-                break;
             case gpu::shader::Op::kIShr:
-                writeI = true;
-                for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) resI[c] = callBinaryI(H.ishr4, fetchI(in.src[0], c, false), fetchI(in.src[1], c, false));
-                break;
             case gpu::shader::Op::kUShr:
                 writeI = true;
                 for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) resI[c] = callBinaryI(H.ushr4, fetchI(in.src[0], c, false), fetchI(in.src[1], c, false));
+                    if (dm >> c & 1) {
+                        const Lane4 a = fetchI(in.src[0], c, false), b = fetchI(in.src[1], c, false);
+                        if (!use_vec) {
+                            Lane4 r;
+                            for (int l = 0; l < 4; ++l) {
+                                ::Inst* sh = B.op2(::Op::And, IT_W, b.v[l], B.c64(31));
+                                if (in.op == gpu::shader::Op::kShl) {
+                                    r.v[l] = B.op2(::Op::And, IT_W, B.op2(::Op::Shl, IT_W, a.v[l], sh), B.c64(static_cast<i64>(0xffffffffu)));
+                                } else if (in.op == gpu::shader::Op::kIShr) {
+                                    ::Inst* sx = f->newInst(::Op::SExt, IT_W, B.bb, IRFunc::zeroLoc, a.v[l]);
+                                    sx->imm = 32;
+                                    r.v[l] = B.op2(::Op::And, IT_W, B.op2(::Op::ShrA, IT_W, B.add(sx), sh), B.c64(static_cast<i64>(0xffffffffu)));
+                                } else {
+                                    ::Inst* za = B.op2(::Op::And, IT_W, a.v[l], B.c64(static_cast<i64>(0xffffffffu)));
+                                    r.v[l] = B.op2(::Op::ShrL, IT_W, za, sh);
+                                }
+                            }
+                            resI[c] = r;
+                        } else {
+                            const u32 fn = in.op == gpu::shader::Op::kShl ? H.shl4 : in.op == gpu::shader::Op::kIShr ? H.ishr4 : H.ushr4;
+                            resI[c] = callBinaryI(fn, a, b);
+                        }
+                    }
                 break;
             case gpu::shader::Op::kAnd:
                 writeI = true;
@@ -1517,11 +1552,12 @@ static bool emit_shader(IRModule& M, bool use_vec, const Module& m, const uint32
                 const Lane4 curExec = loadExec();
                 const Lane4 cond = B.iCmp(::Op::Ne, false, fetchI(in.src[0], 0, false), getViZero());
                 const Lane4 alt = B.iOp2(::Op::And, curExec, B.iOp1(::Op::Not, cond));
+                const Lane4 thenExec = B.iOp2(::Op::And, curExec, cond);
+                flushRange(0, total_regs, true);
                 Block* savedBB = B.bb;
                 B.bb = bEntry;
                 ::Inst* sSlot = B.slot(16, 16);
                 ::Inst* aSlot = B.slot(16, 16);
-                // Keep entry block terminator at the end of bEntry.
                 if (bEntry->insts.n >= 3) {
                     ::Inst* term = bEntry->insts[bEntry->insts.n - 3];
                     bEntry->insts[bEntry->insts.n - 3] = sSlot;
@@ -1531,28 +1567,54 @@ static bool emit_shader(IRModule& M, bool use_vec, const Module& m, const uint32
                 B.bb = savedBB;
                 B.storeI(sSlot, curExec);
                 B.storeI(aSlot, alt);
-                if (!ifStack.push(IfFrame{sSlot, aSlot})) return false;
-                storeExec(B.iOp2(::Op::And, curExec, cond));
+                storeExec(thenExec);
+                Block* bThen = f->newBlock();
+                Block* bSkip = f->newBlock();
+                Block* bEnd = f->newBlock();
+                B.condBr(B.op2(::Op::Ne, IT_W, computeExec4(), B.c64(0)), bThen, bSkip);
+                B.bb = bThen;
+                if (use_vec) B.vl = B.vlen4();
+                ifStack.push(IfFrame{sSlot, aSlot, bSkip, bEnd, false});
                 break;
             }
-            case gpu::shader::Op::kElse:
-                if (ifStack.empty()) return false;
-                storeExec(B.loadI(ifStack.back().altSlot));
+            case gpu::shader::Op::kElse: {
+                if (!ifStack.n) return false;
+                IfFrame& fr = ifStack[ifStack.n - 1];
+                flushRange(0, total_regs, true);
+                B.br(fr.elseOrEnd);
+                B.bb = fr.elseOrEnd;
+                if (use_vec) B.vl = B.vlen4();
+                storeExec(B.loadI(fr.altSlot));
+                Block* bElse = f->newBlock();
+                B.condBr(B.op2(::Op::Ne, IT_W, computeExec4(), B.c64(0)), bElse, fr.endBlock);
+                B.bb = bElse;
+                if (use_vec) B.vl = B.vlen4();
+                fr.hasElse = true;
                 break;
+            }
             case gpu::shader::Op::kEndIf: {
-                if (ifStack.empty()) return false;
-                Lane4 e = B.iOp2(::Op::And, B.loadI(ifStack.back().savedSlot), B.iOp1(::Op::Not, loadDone()));
-                if (!loopStack.empty()) {
-                    const uint32_t d = loopStack.back().depth;
+                if (!ifStack.n) return false;
+                const IfFrame fr = ifStack[ifStack.n - 1];
+                ifStack.n--;
+                flushRange(0, total_regs, true);
+                B.br(fr.endBlock);
+                if (!fr.hasElse) {
+                    B.bb = fr.elseOrEnd;
+                    B.br(fr.endBlock);
+                }
+                B.bb = fr.endBlock;
+                if (use_vec) B.vl = B.vlen4();
+                Lane4 e = B.iOp2(::Op::And, B.loadI(fr.savedSlot), B.iOp1(::Op::Not, loadDone()));
+                if (loopStack.n) {
+                    const uint32_t d = loopStack[loopStack.n - 1].depth;
                     const Lane4 stopped = B.iOp2(::Op::Or, B.loadI(loopBreakSlot[d]), B.loadI(loopContSlot[d]));
                     e = B.iOp2(::Op::And, e, B.iOp1(::Op::Not, stopped));
                 }
                 storeExec(e);
-                ifStack.pop();
                 break;
             }
             case gpu::shader::Op::kLoop: {
-                const uint32_t d = static_cast<uint32_t>(loopStack.size());
+                const uint32_t d = loopStack.n;
                 flushRange(0, total_regs, true);
                 B.storeI(loopSavedSlot[d], loadExec());
                 B.storeI(loopBreakSlot[d], getViZero());
@@ -1561,27 +1623,27 @@ static bool emit_shader(IRModule& M, bool use_vec, const Module& m, const uint32
                 B.br(bHead);
                 B.bb = bHead;
                 if (use_vec) B.vl = B.vlen4();
-                if (!loopStack.push(LoopFrame{bHead, d})) return false;
+                loopStack.push(LoopFrame{bHead, d});
                 break;
             }
             case gpu::shader::Op::kBreak: {
-                if (loopStack.empty()) return false;
-                const uint32_t d = loopStack.back().depth;
+                if (!loopStack.n) return false;
+                const uint32_t d = loopStack[loopStack.n - 1].depth;
                 B.storeI(loopBreakSlot[d], B.iOp2(::Op::Or, B.loadI(loopBreakSlot[d]), loadExec()));
                 storeExec(getViZero());
                 break;
             }
             case gpu::shader::Op::kCont: {
-                if (loopStack.empty()) return false;
-                const uint32_t d = loopStack.back().depth;
+                if (!loopStack.n) return false;
+                const uint32_t d = loopStack[loopStack.n - 1].depth;
                 B.storeI(loopContSlot[d], B.iOp2(::Op::Or, B.loadI(loopContSlot[d]), loadExec()));
                 storeExec(getViZero());
                 break;
             }
             case gpu::shader::Op::kEndLoop: {
-                if (loopStack.empty()) return false;
-                const LoopFrame lf = loopStack.back();
-                loopStack.pop();
+                if (!loopStack.n) return false;
+                const LoopFrame lf = loopStack[loopStack.n - 1];
+                loopStack.n--;
                 flushRange(0, total_regs, true);
                 const Lane4 nextExec = B.iOp2(::Op::And, B.iOp2(::Op::Or, loadExec(), B.loadI(loopContSlot[lf.depth])),
                                               B.iOp1(::Op::Not, loadDone()));
@@ -1649,7 +1711,7 @@ static bool emit_shader(IRModule& M, bool use_vec, const Module& m, const uint32
         }
     }
 
-    if (!ifStack.empty() || !loopStack.empty()) return false;
+    if (ifStack.n || loopStack.n) return false;
 
     // Flush dirty outputs back to ctx->regs.
     flushRange(out_base, total_regs, false);
@@ -1684,14 +1746,61 @@ static bool emit_shader(IRModule& M, bool use_vec, const Module& m, const uint32
 } // namespace
 
 struct Compiled {
+    uint64_t hash = 0;
     JitImage img;
     Obj obj;
     EntryFn entry = nullptr;
+    bool cached = false;
 };
+
+namespace {
+
+static uint64_t fnv1a_bytes(uint64_t h, const void* data, size_t n) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+static uint64_t hash_module(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_bindings,
+                            const uint32_t* cb_vec4s, uint32_t cb_count, uint32_t vertices) {
+    uint64_t h = 14695981039346656037ull;
+    const uint32_t hdr[6] = {static_cast<uint32_t>(m.stage), m.temps, static_cast<uint32_t>(m.inputs.size()),
+                             static_cast<uint32_t>(m.outputs.size()), vertices, m.patch_vertices};
+    h = fnv1a_bytes(h, hdr, sizeof(hdr));
+    if (cb_count) {
+        h = fnv1a_bytes(h, cb_bases, cb_count * sizeof(uint32_t));
+        h = fnv1a_bytes(h, cb_bindings, cb_count * sizeof(uint16_t));
+        h = fnv1a_bytes(h, cb_vec4s, cb_count * sizeof(uint32_t));
+    }
+    if (!m.imm.empty()) h = fnv1a_bytes(h, m.imm.data(), m.imm.size() * sizeof(uint32_t));
+    if (!m.code.empty()) h = fnv1a_bytes(h, m.code.data(), m.code.size() * sizeof(gpu::shader::Inst));
+    if (!m.arrays.empty()) h = fnv1a_bytes(h, m.arrays.data(), m.arrays.size() * sizeof(TempArray));
+    if (!m.samplers.empty()) h = fnv1a_bytes(h, m.samplers.data(), m.samplers.size() * sizeof(Sampler));
+    if (!m.images.empty()) h = fnv1a_bytes(h, m.images.data(), m.images.size() * sizeof(Image));
+    return h ? h : 1ull;
+}
+
+constexpr uint32_t kShaderCacheCap = 128;
+static std::atomic_flag gShaderCacheLock = ATOMIC_FLAG_INIT;
+static Compiled* gShaderCache[kShaderCacheCap] = {};
+
+} // namespace
 
 Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_bindings, const uint32_t* cb_vec4s,
                   uint32_t cb_count, uint32_t vertices) {
     if (m.code.empty()) return nullptr;
+
+    const uint64_t h = hash_module(m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices);
+    while (gShaderCacheLock.test_and_set(std::memory_order_acquire))
+        ;
+    for (uint32_t i = 0; i < kShaderCacheCap; ++i) {
+        if (gShaderCache[i] && gShaderCache[i]->hash == h) {
+            Compiled* hit = gShaderCache[i];
+            gShaderCacheLock.clear(std::memory_order_release);
+            return hit;
+        }
+    }
+    gShaderCacheLock.clear(std::memory_order_release);
 
     const char* targetName = hostTarget();
     if (!targetName) return nullptr;
@@ -1699,6 +1808,7 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     if (!T) return nullptr;
 
     const bool use_vec = (T->features & FT_VEC) && T->vec.width(IT_VF32) == 16;
+    const bool has_fround = (T->features & FT_FROUND) != 0;
 
     IRModule M;
     M.wordBits = T->wordBits();
@@ -1737,7 +1847,7 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     H.fetch_rel = declExt(M, "gpu_jit_fetch_rel", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W})->index;
     H.store_rel = declExt(M, "gpu_jit_store_rel", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
 
-    if (!emit_shader(M, use_vec, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
+    if (!emit_shader(M, use_vec, has_fround, m, cb_bases, cb_bindings, cb_vec4s, cb_count, vertices, H)) return nullptr;
 
     ::Vec<JitSym> hostSyms;
     auto regSym = [&](const char* name, void* addr) { hostSyms.push(JitSym{name, addr}); };
@@ -1788,10 +1898,23 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
         gpu::destroy(c);
         return nullptr;
     }
+    c->hash = h;
+    while (gShaderCacheLock.test_and_set(std::memory_order_acquire))
+        ;
+    for (uint32_t i = 0; i < kShaderCacheCap; ++i) {
+        if (!gShaderCache[i]) {
+            gShaderCache[i] = c;
+            c->cached = true;
+            break;
+        }
+    }
+    gShaderCacheLock.clear(std::memory_order_release);
     return c;
 }
 
-void destroy(Compiled* c) { gpu::destroy(c); }
+void destroy(Compiled* c) {
+    if (c && !c->cached) gpu::destroy(c);
+}
 
 void run(const Compiled* c, RunCtx* ctx) {
     if (c && c->entry) c->entry(ctx);

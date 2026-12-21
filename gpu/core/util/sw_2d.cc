@@ -94,7 +94,9 @@ Px premultiply(uint32_t argb) {
             static_cast<uint16_t>(a)};
 }
 
-using Tap = jit::Tap;
+struct Tap {
+    uint32_t i0, i1, f;
+};
 
 int64_t ifloor(double v) {
     const auto i = static_cast<int64_t>(v);
@@ -265,7 +267,9 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
     const bool clear = p.op == CompOp::kClear || (!p.has_src && !p.has_mask && p.op == CompOp::kSrc);
     const Px c = p.has_src || straight ? premultiply(p.color) : Px{widen(p.color, {16, 8}, 0), widen(p.color, {8, 8}, 0),
                                                                    widen(p.color, {0, 8}, 0), widen(p.color, {24, 8}, 0)};
+#if !defined(GPU_HAVE_RIVR_JIT) || !GPU_HAVE_RIVR_JIT
     Vec<Tap> sx, mx;
+#endif
     for (; n; --n, ++q) {
         if (clear) {
             fill(d, q->x, q->y, q->w, q->h, p.op == CompOp::kClear ? 0 : pack(c, df));
@@ -298,16 +302,12 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
         const jit::SpanFn span = jit::lookup_or_compile(p.op, d.fmt, src.fmt, mask.fmt, jflags);
         if (!span) return false;
 
-        const bool needSx = p.has_src && !src1to1;
-        const bool needMx = p.has_mask && !msk1to1;
-        if ((needSx && !sx.resize(q->w)) || (needMx && !mx.resize(q->w))) return false;
-        for (uint32_t i = 0; i < q->w; ++i) {
-            if (needSx) sx[i] = tap(q->s[0], i, linear);
-            if (needMx) mx[i] = tap(q->m[0], i, mlin);
-        }
-
         const uint32_t col8 = px_to_argb8888(c);
         const Fmt2dInfo& mf = fmt2d(mask.fmt);
+        const int64_t s_u0 = ifloor((q->s[0].u0 + (linear ? -0.5 : kNearestBias)) * 65536.0);
+        const int64_t s_du = ifloor(q->s[0].du * 65536.0 + 0.5);
+        const int64_t m_u0 = ifloor((q->m[0].u0 + (mlin ? -0.5 : kNearestBias)) * 65536.0);
+        const int64_t m_du = ifloor(q->m[0].du * 65536.0 + 0.5);
         for (uint32_t y = 0; y < q->h; ++y) {
             jit::SpanArgs args{};
             args.dst = at(d, q->x, q->y + y);
@@ -321,7 +321,10 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
                     const Tap sy = tap(q->s[1], y, linear);
                     args.src0 = src.p + size_t{sy.i0} * src.pitch;
                     args.src1 = src.p + size_t{sy.i1} * src.pitch;
-                    args.sx = sx.data();
+                    args.s_u0 = s_u0;
+                    args.s_du = s_du;
+                    args.s_lo = q->s[0].lo;
+                    args.s_hi = q->s[0].hi;
                     args.sy_f = sy.f;
                 }
             }
@@ -333,7 +336,10 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
                     const Tap my = tap(q->m[1], y, mlin);
                     args.msk0 = mask.p + size_t{my.i0} * mask.pitch;
                     args.msk1 = mask.p + size_t{my.i1} * mask.pitch;
-                    args.mx = mx.data();
+                    args.m_u0 = m_u0;
+                    args.m_du = m_du;
+                    args.m_lo = q->m[0].lo;
+                    args.m_hi = q->m[0].hi;
                     args.my_f = my.f;
                 }
             }
