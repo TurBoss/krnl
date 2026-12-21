@@ -496,6 +496,7 @@ struct ServiceEndpoint {
     bool streaming;   // kServeStreaming
     bool polls;       // kServePoll
     bool file_control; // kServeFileControl
+    bool maps; // kServeMap
     bool files;       // kServeFiles
     bool fs_space;    // kServeFsSpace
     bool read_only;   // kServeReadOnly
@@ -578,6 +579,7 @@ struct Task {
     bool blocked_xcore;
     bool pending_ipc_done;
     int32_t pending_ipc_status;
+    Vma pending_map;
     uint32_t pending_stat_high;
     uint32_t pending_ipc_flags;
     uint32_t cqe_flags;
@@ -1119,11 +1121,11 @@ bool idle_cpu_has_work(hal::CpuId cpu);
 bool any_pending_service_msgs();
 void wake_service_waiters(uint32_t svc_idx);
 uint32_t new_req_id();
-bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t caller_owner, uint32_t pass_cap = 0, uint32_t stat_high = 0);
+bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t caller_owner, uint32_t pass_cap = 0, uint32_t stat_high = 0, const abi::Sqe* reply = nullptr);
 bool request_waits(uint32_t req_id, uint32_t owner);
 void give_up_open(Task& t);
 void close_lost_open(uint32_t req_id, int32_t reply_status, uint32_t caller_owner);
-void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_owner, uint32_t pass_cap = 0, uint32_t stat_high = 0);
+void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_owner, uint32_t pass_cap = 0, uint32_t stat_high = 0, const abi::Sqe* reply = nullptr);
 void wake_space_waiters(uint32_t svc_idx);
 int32_t wait_service_space(Task* t, uint32_t svc_idx, abi::OpCode op, bool* should_resched);
 void wake_pipe_waiters(uint32_t pipe_idx, uint8_t dir);
@@ -1400,11 +1402,13 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched);
 bool vma_range_overlaps(const Task* t, hal::VirtAddr start, hal::VirtAddr end);
 bool find_free_va_range(const Task* t, hal::VirtAddr start_va, size_t reserve_bytes,
                         hal::VirtAddr guard_limit, hal::VirtAddr* out_va);
-int32_t handle_map(Task* t, const abi::Sqe& sqe);
+int32_t install_file_pages(Task& client, const abi::Sqe& reply);
+void file_pages_released(const Vma& v);
+int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched);
 int32_t handle_unmap(Task* t, const abi::Sqe& sqe);
 int32_t handle_protect(Task* t, const abi::Sqe& sqe);
 int32_t handle_remap(Task* t, const abi::Sqe& sqe);
-int32_t handle_advise(Task* t, const abi::Sqe& sqe);
+int32_t handle_advise(Task* t, const abi::Sqe& sqe, bool* should_resched);
 int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe);
 int32_t handle_futex_wait(Task* t, const abi::Sqe& sqe, bool* should_resched);
 int32_t handle_futex_wake(Task* t, const abi::Sqe& sqe);

@@ -996,7 +996,11 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
     }
     msg.op = static_cast<uint32_t>(op);
     msg.fid = fid;
-    if (fid == 0 && !fill_ipc_path(t, svc, msg, sub, sub_len)) {
+    if (op == abi::OpCode::kMap) {
+        msg.file_offset |= static_cast<uint64_t>(g_boot->page_size) << 32;
+        msg.len = payload;
+    }
+    if (fid == 0 && op != abi::OpCode::kAdvise && !fill_ipc_path(t, svc, msg, sub, sub_len)) {
         return abi::kErrNoMem;
     }
     ++svc.tail;

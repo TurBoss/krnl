@@ -64,7 +64,18 @@ still holds the fid, and `kClose` on the final close. A fork shares descriptors
 and leaves the locks with the parent. For `F_SETLKW`, libc retries conflicts
 after a short sleep. It does not detect deadlocks.
 
-SQLite's standard `unix` VFS can use regular database files on ext2 with the
-default rollback journal. Keep memory mapping disabled and use a rollback
-journal mode such as `DELETE`. WAL needs shared file mappings. libc rejects
-file-backed `mmap` requests with `ENOTSUP`.
+## File mappings
+
+For a shared file mapping, ext2-srv returns one private SHM id per page in
+the reply to `kMap`. The kernel checks ownership and pins the frames directly
+in the caller's VMAs. Aliases and forked processes share the same frames.
+A mapping follows the inode across close and rename. Reads and writes to
+the file also see mapped data. The last unmap or process exit lets the
+server write back and discard unused pages. `msync` and `fsync` flush the volume.
+Both `MS_SYNC` and `MS_ASYNC` currently wait for the flush.
+
+Mapping is eager. Private mappings copy the initial file contents with
+`pread`. Shared mappings require a server advertising `kServeMap`. Each
+page must start before EOF. Truncation clears discarded bytes in existing
+mappings without raising SIGBUS. Executable and fixed file mappings are
+unsupported. `filetest` and `vmmtest` exercise these paths.
