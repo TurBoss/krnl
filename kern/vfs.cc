@@ -509,20 +509,29 @@ int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t 
         }
         return abi::kErrNoEnt;
     }
+    auto has_acpi = []() -> bool {
+        return g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0 ||
+               g_boot->acpi_pm1a_cnt != 0 || g_boot->acpi_hpet_base != 0 ||
+               g_boot->acpi_rsdp != 0;
+    };
     if (str_eq(resolved, resolved_len, "/dev/bus")) {
         return found(FdKind::kDevBus);
     }
+    if (str_eq(resolved, resolved_len, "/dev/bus/")) {
+        return found(FdKind::kVfsDir, 9);
+    }
     if (str_eq(resolved, resolved_len, "/dev/bus/pci")) {
-        return found(FdKind::kDevPci);
+        return !g_pci_devs.empty() ? found(FdKind::kDevPci) : abi::kErrNoEnt;
     }
     if (str_eq(resolved, resolved_len, "/dev/bus/isa")) {
-        return found(FdKind::kDevIsa);
+        return g_isa_dev_count > 0 ? found(FdKind::kDevIsa) : abi::kErrNoEnt;
     }
     if (str_eq(resolved, resolved_len, "/dev/bus/acpi")) {
-        return found(FdKind::kDevAcpi);
+        return has_acpi() ? found(FdKind::kDevAcpi) : abi::kErrNoEnt;
     }
     if (str_eq(resolved, resolved_len, "/dev/bus/platform")) {
-        return found(FdKind::kDevBusPlatform);
+        return (g_boot->platform_device_count > 0 || !g_dt_bus_devs.empty())
+                   ? found(FdKind::kDevBusPlatform) : abi::kErrNoEnt;
     }
     if (str_eq(resolved, resolved_len, "/dev/bus/cpu")) {
         return found(FdKind::kDevBusCpu);
@@ -557,16 +566,16 @@ int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t 
         return found(FdKind::kDevUrandom);
     }
     if (str_eq(resolved, resolved_len, "/dev/pci")) {
-        return found(FdKind::kDevPci);
+        return !g_pci_devs.empty() ? found(FdKind::kDevPci) : abi::kErrNoEnt;
     }
     if (str_eq(resolved, resolved_len, "/dev/acpi")) {
-        return found(FdKind::kDevAcpi);
+        return has_acpi() ? found(FdKind::kDevAcpi) : abi::kErrNoEnt;
     }
     if (str_eq(resolved, resolved_len, "/dev/dt")) {
-        return found(FdKind::kDevDt);
+        return g_dt_node_count > 0 ? found(FdKind::kDevDt) : abi::kErrNoEnt;
     }
     if (str_eq(resolved, resolved_len, "/dev/isa")) {
-        return found(FdKind::kDevIsa);
+        return g_isa_dev_count > 0 ? found(FdKind::kDevIsa) : abi::kErrNoEnt;
     }
     if (str_eq(resolved, resolved_len, "/dev/null")) {
         return found(FdKind::kDevNull);
@@ -2504,8 +2513,28 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         } else if (fd.server_fid == 2) { // /dev
             list_svc_prefix("/dev", 4);
             if (!out.empty()) out += ' ';
-            out += "ticks time bus klog rtc pci acpi dt isa null zero urandom power";
+            out += "ticks time bus klog rtc";
+            if (!g_pci_devs.empty()) out += " pci";
+            if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0 ||
+                g_boot->acpi_pm1a_cnt != 0 || g_boot->acpi_hpet_base != 0 ||
+                g_boot->acpi_rsdp != 0) out += " acpi";
+            if (g_dt_node_count > 0) out += " dt";
+            if (g_isa_dev_count > 0) out += " isa";
+            out += " null zero urandom power";
             if (abi::atomic_load_acq(&g_core1_online) != 0) out += " remote";
+        } else if (fd.server_fid == 9) { // /dev/bus/
+            list_svc_prefix("/dev/bus", 8);
+            auto add = [&](const char* name) {
+                if (!out.empty()) out += ' ';
+                out += name;
+            };
+            add("cpu");
+            if (!g_pci_devs.empty()) add("pci");
+            if (g_isa_dev_count > 0) add("isa");
+            if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0 ||
+                g_boot->acpi_pm1a_cnt != 0 || g_boot->acpi_hpet_base != 0 ||
+                g_boot->acpi_rsdp != 0) add("acpi");
+            if (g_boot->platform_device_count > 0 || !g_dt_bus_devs.empty()) add("platform");
         } else if (fd.server_fid == 4) { // /tmp
             list_svc_prefix("/tmp", 4);
         } else if (fd.server_fid == 5) { // /etc
