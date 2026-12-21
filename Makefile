@@ -1217,7 +1217,7 @@ $(USER_DIR)/sh_tests.o: tests/selftest/sh_tests.cc $(SH_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iuser/sh -c $< -o $@
 
-$(USER_DIR)/sh.elf: $(SH_OBJS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/shtest.elf: $(SH_OBJS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(SH_OBJS) $(USER_LIB)
 
@@ -1591,6 +1591,21 @@ RIVR_LIBS := $(shell find rivr/lib rivr/tests/tools/lib -name '*.rv')
 endif
 rivr/build/rivr: rivr/Makefile $(RIVR_SOURCES)
 RIVR_RUNTIME_DEPS := rivr/build/rivr $(RIVR_LIBS)
+
+# Ship Rivr POSIX sh as default /boot/sh for interactive/GUI boots; keep C++ user/sh (shtest.elf) for headless self-tests.
+ifneq ($(INTERACTIVE)$(GUI),00)
+ifneq ($(RIVR_TARGET),)
+$(USER_DIR)/sh.elf: rivr/tests/tools/sh.rv $(RIVR_RUNTIME_DEPS) $(USER_DIR)/.interactive_mode
+	@mkdir -p $(dir $@)
+	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
+else
+$(USER_DIR)/sh.elf: $(USER_DIR)/shtest.elf
+	cp -f $< $@
+endif
+else
+$(USER_DIR)/sh.elf: $(USER_DIR)/shtest.elf
+	cp -f $< $@
+endif
 
 $(KRNL_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: user/rivr/%.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)

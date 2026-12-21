@@ -589,18 +589,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (!terminal_started && daemons[5].pid < 0)
         daemons[5].pid = spawn_with_caps(ring, daemons[5].name, daemons[5].caps, abi::kSpawnServer);
 #endif
-    // Spawn hello and the text shell in one batch so they are both ready before either runs.
+    // Spawn hello and the text shell; attach /dev/cons to stdio (0, 1, 2) for sh.
     if (!terminal_started) {
         static constexpr char kHello[] = "hello";
         static constexpr char kSh[] = "sh";
-        abi::Sqe s1 = usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSpawn | abi::kCapBind,
-                                    reinterpret_cast<uintptr_t>(kHello), sizeof(kHello) - 1, 0, 10);
+        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSpawn | abi::kCapBind,
+                                                 reinterpret_cast<uintptr_t>(kHello), sizeof(kHello) - 1, 0, 10));
+        const int32_t cfd = usr::p9_open(ring, "/dev/cons", abi::kOpenRead | abi::kOpenWrite);
         abi::Sqe s2 = usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSuper | abi::kCapSpawn | abi::kCapBind,
                                     reinterpret_cast<uintptr_t>(kSh), sizeof(kSh) - 1, 0, 11);
-        usr::ring_push(ring, s1);
-        usr::ring_push(ring, s2);
-        abi::sys_ring_enter(&ring, 0);
-        ring.cq_head = ring.cq_tail;
+        if (cfd >= 0) s2.aux[2] = abi::spawn_stdio(cfd, cfd, cfd);
+        (void)usr::ring_call(ring, s2);
+        if (cfd >= 0) usr::close(ring, cfd);
     }
     // Started as a server like the other resident daemons, so it does not keep a client session alive.
     if (remote_login_configured(ring)) daemons[2].pid = spawn_with_caps(ring, daemons[2].name, daemons[2].caps, abi::kSpawnServer);
