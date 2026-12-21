@@ -11,9 +11,6 @@
 //    instruction selection, register allocation, and optimization.
 
 #include "core/shader/jit.h"
-
-#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
-
 #include "core/mem.h"
 #include "core/shader/fmath.h"
 #include "core/vec.h"
@@ -533,7 +530,13 @@ struct Builder {
     Lane4 iCmp(::Op op, bool isSigned, const Lane4& a, const Lane4& b) {
         if (use_vec) {
             Lane4 r;
-            r.v[0] = op2(op, IT_V32, a.v[0], b.v[0]);
+            if (op == ::Op::LtU) {
+                ::Inst* signBit = op1(::Op::VSplat, IT_V32, c64(static_cast<i64>(0x80000000u)));
+                r.v[0] = op2(::Op::LtS, IT_V32, op2(::Op::Xor, IT_V32, a.v[0], signBit),
+                             op2(::Op::Xor, IT_V32, b.v[0], signBit));
+            } else {
+                r.v[0] = op2(op, IT_V32, a.v[0], b.v[0]);
+            }
             return r;
         }
         Lane4 r;
@@ -2023,15 +2026,3 @@ void run(const Compiled* c, RunCtx* ctx) {
 }
 
 } // namespace gpu::shader::jit
-
-#else
-
-namespace gpu::shader::jit {
-
-Compiled* compile(const Module&, const uint32_t*, const uint16_t*, const uint32_t*, uint32_t, uint32_t) { return nullptr; }
-void destroy(Compiled*) {}
-void run(const Compiled*, RunCtx*) {}
-
-} // namespace gpu::shader::jit
-
-#endif

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
-#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
 #define TNL_RIVR_MVP 1
 #include "codegen/jit.h"
 #include "codegen/target.h"
@@ -188,4 +187,3 @@ inline ProjKernel lookup_proj(unsigned stride) {
 }
 
 } // namespace fb::tnl::mvp_jit
-#endif

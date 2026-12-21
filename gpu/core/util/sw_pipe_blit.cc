@@ -14,7 +14,6 @@ namespace {
 
 void fill_rows(uint8_t* base, uint32_t pitch, const Rect32& r, uint32_t bpp, const uint8_t* px, const uint8_t* wm, bool full) {
     const uint32_t w = r.x1 > r.x0 ? uint32_t(r.x1 - r.x0) : 0;
-#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
     if (full && w >= 16 && (bpp == 1 || bpp == 2 || bpp == 4)) {
         if (const sw2d::jit::FillRowFn fn = sw2d::jit::lookup_fill(static_cast<uint8_t>(bpp))) {
             uint32_t pix = 0;
@@ -23,7 +22,6 @@ void fill_rows(uint8_t* base, uint32_t pitch, const Rect32& r, uint32_t bpp, con
             return;
         }
     }
-#endif
     const uint32_t n = w * bpp, vec = 16 % bpp ? 0 : n & ~15u;
     VU v, keep;
     for (uint32_t i = 0; i < 16; ++i) {
@@ -284,7 +282,6 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     uint8_t tmp[16];
     const bool raw = dst.fmt == src.fmt && !linear && ns == 1;
     if (color && !raw && (!unpack || !pack_any(dst.fmt, probe, tmp))) return false;
-#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
     // Fast path for unscaled, non-mirrored same-format raw color blits using SIMD MemCopy JIT,
     // and scaled / format-converting color blits via sw2d::composite (4-core SMP + rivr JIT).
     if (color && ns == 1 && !pipe::fmt_is_integer(src.fmt) && !pipe::fmt_is_integer(dst.fmt)) {
@@ -340,7 +337,6 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
             }
         }
     }
-#endif
     const bool ints = color && pipe::fmt_is_integer(src.fmt) && pipe::fmt_is_integer(dst.fmt); // beyond float precision
     // Packed depth/stencil aspects: depth in the low 24 bits, stencil in the high 8
     uint32_t keep = 0;

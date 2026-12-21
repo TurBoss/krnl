@@ -5,8 +5,9 @@ set -eu
 cd "$(dirname "$0")/../../../.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+[ -f rivr/build/librivr.a ] || make -C rivr -j4 build/librivr.a
 drv=gpu/drivers/amd-rdna
 "${CXX:-g++}" -std=c++20 -O0 -Wall -Wextra -Werror -ffunction-sections -Wl,--gc-sections \
-    -Iinclude -Iuser -Igpu "$drv"/test/depth_test.cc "$drv"/rdna_draw.cc "$drv"/rdna_cg.cc "$drv"/rdna_format.cc "$drv"/rdna_pipe.cc \
-    gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/pipe.cc -o "$tmp/depth"
+    -Iinclude -Iuser -Igpu -isystem rivr -isystem rivr/comp "$drv"/test/depth_test.cc "$drv"/rdna_draw.cc "$drv"/rdna_cg.cc "$drv"/rdna_format.cc "$drv"/rdna_pipe.cc \
+    gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/pipe.cc rivr/build/librivr.a -lpthread -o "$tmp/depth"
 "$tmp/depth"

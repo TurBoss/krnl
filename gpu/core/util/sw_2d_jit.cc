@@ -9,9 +9,6 @@
 //  - Full coverage of all 15 Fmt2d formats (1bpp..32bpp, 10-bit) and text with background
 
 #include "core/util/sw_2d_jit.h"
-
-#if defined(GPU_HAVE_RIVR_JIT) && GPU_HAVE_RIVR_JIT
-
 #include "codegen/jit.h"
 #include "codegen/target.h"
 #include "comp/compile.h"
@@ -995,15 +992,3 @@ CopyRowFn lookup_copy() {
 }
 
 } // namespace gpu::sw2d::jit
-
-#else
-
-namespace gpu::sw2d::jit {
-
-SpanFn lookup_or_compile(abi::CompOp, abi::Fmt2d, abi::Fmt2d, abi::Fmt2d, uint16_t) { return nullptr; }
-FillRowFn lookup_fill(uint8_t) { return nullptr; }
-CopyRowFn lookup_copy() { return nullptr; }
-
-} // namespace gpu::sw2d::jit
-
-#endif
