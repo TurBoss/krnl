@@ -14,8 +14,8 @@
 #include "libc/sys/wait.h"
 #include "libc/unistd.h"
 #include "usr/usr.h"
-#include "../common/ring_client.h"
-#include "../common/session.h"
+#include "common/ring_client.h"
+#include "common/session.h"
 
 namespace {
 

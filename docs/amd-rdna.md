@@ -271,7 +271,7 @@ the export hazard above.
 LLVM_MC=llvm-mc-19 gpu/drivers/amd-rdna/test/run.sh
 # Optional additional arguments are firmware directories (dimgrey_cavefish or gc_11_0_2 sets).
 make -j8 ARCH=x86_64 INTERACTIVE=1 build/x86_64/user/gpu-srv.elf build/x86_64/user/glgears.elf \
-    build/x86_64/user/glsuite.elf build/x86_64/user/vksuite.elf build/x86_64/user/2dsuite.elf
+    build/x86_64/tests/glsuite.elf build/x86_64/tests/vksuite.elf build/x86_64/tests/2dsuite.elf
 ```
 
 ## RX 6600 XT results
@@ -612,7 +612,7 @@ ran the rasterizer but used CPU vertex processing and staged targets.
 A passing suite alone cannot show which stage moved to the GPU.
 
 1. **Trace one sampled draw.** Start with `test_texture` in
-   [vksuite](../user/vksuite/main.cc). Check the combined and separate
+   [vksuite](../tests/vksuite/main.cc). Check the combined and separate
    sampler cases against the four expected quadrant colours. In
    [rdna_raster.cc](../gpu/drivers/amd-rdna/rdna_raster.cc), follow
    `raster`, `direct_draw` and `native_vertices` in that order. Check

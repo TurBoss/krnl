@@ -123,9 +123,9 @@ Porter-Duff operator.
 
 ## Tests
 
-- **`2dsuite`** (`user/2dsuite`) runs on the target. It is not part of the images:
+- **`2dsuite`** (`tests/2dsuite`) runs on the target. It is not part of the images:
   ```
-  make ARCH=x86_64 INTERACTIVE=1 build/x86_64/user/2dsuite.elf
+  make ARCH=x86_64 INTERACTIVE=1 build/x86_64/tests/2dsuite.elf
   ```
   It draws every operator, format, filter and text mode into offscreen surfaces and a window of the screen, reads
   the pixels back, and compares them with its own reference. The screen is restored. `-v` lists every check,

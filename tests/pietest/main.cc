@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#include "../common/file_position.h"
+#include "common/file_position.h"
 #include "usr/usr.h"
 
 namespace {

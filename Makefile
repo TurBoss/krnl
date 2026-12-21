@@ -499,12 +499,13 @@ RIVR_TOOLS := \
 	rmdir rsync rurl scp sed seq sh shasum shred shuf sleep sort split ssh sshd stat strings \
 	strip sync tac tail tar tee telnet test time timeout touch tr tree true truncate tsort \
 	umount uname unexpand uniq unzip uptime vi watch wc xargs xxd yes zip
-KRNL_RIVR_TOOLS := cryptotest httpget nslookup ping tftp vmmtest httpsget aplay
+KRNL_RIVR_TOOLS := httpget nslookup ping tftp httpsget aplay
+TESTS_RIVR_TOOLS := cryptotest vmmtest
 RIVR_TEST_DISK := build/$(ARCH)/test-rivr.img
 EXT2_CXX_TOOLS := arecord df top dmesg env fetch httpd ifconfig tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2
 
 ifeq ($(DISK_IMG),$(RIVR_TEST_DISK))
-KRNL_RIVR_TOOLS += udptest
+TESTS_RIVR_TOOLS += udptest
 EXT2_CXX_TOOLS += capturetest
 endif
 
@@ -512,7 +513,7 @@ ifneq ($(filter x86 x86_64,$(ARCH)),)
 EXT2_CXX_TOOLS += acpi cpupower powerstat
 endif
 
-EXT2_TOOLS := $(if $(RIVR_TARGET),$(RIVR_TOOLS) $(KRNL_RIVR_TOOLS)) $(EXT2_CXX_TOOLS)
+EXT2_TOOLS := $(if $(RIVR_TARGET),$(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(TESTS_RIVR_TOOLS)) $(EXT2_CXX_TOOLS)
 EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/hello_rivr.elf
 
 BENCH_NAMES := bench_ipc bench_timer bench_vm bench_smp bench_stress bench_fs bench_disk
@@ -1281,9 +1282,9 @@ $(USER_DIR)/wc.elf: user/wc/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/wc/main.cc -o $(USER_DIR)/wc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/wc.o $(LIBC_LIB)
 
-$(USER_DIR)/vmtest.elf: user/vmtest/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/vm.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/vmtest.elf: tests/vmtest/main.cc user/common/ring_client.h user/common/shm_map.h include/abi/vm.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/vmtest/main.cc -o $(USER_DIR)/vmtest.o
+	$(CXX) $(USER_CXXFLAGS) -c tests/vmtest/main.cc -o $(USER_DIR)/vmtest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vmtest.o $(LIBC_LIB)
 
 $(USER_DIR)/init.elf: user/init/main.cc user/common/klog.h user/common/volume.h user/common/read_all.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
@@ -1331,35 +1332,35 @@ $(USER_DIR)/syslogd.elf: user/syslogd/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/syslogd/main.cc -o $(USER_DIR)/syslogd.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/syslogd.o $(LIBC_LIB)
 
-$(USER_DIR)/smttest.elf: user/smttest/main.cc $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/smttest.elf: tests/smttest/main.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/smttest/main.cc -o $(USER_DIR)/smttest.o
+	$(CXX) $(USER_CXXFLAGS) -c tests/smttest/main.cc -o $(USER_DIR)/smttest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/smttest.o $(LIBC_LIB)
 
-$(USER_DIR)/tasktest.elf: user/tasktest/main.cc include/abi/pci.h user/common/pci_client.h user/common/stop.h user/common/ring_client.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/tasktest.elf: tests/tasktest/main.cc include/abi/pci.h user/common/pci_client.h user/common/stop.h user/common/ring_client.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/tasktest/main.cc -o $(USER_DIR)/tasktest.o
+	$(CXX) $(USER_CXXFLAGS) -c tests/tasktest/main.cc -o $(USER_DIR)/tasktest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tasktest.o $(LIBC_LIB)
 
-$(USER_DIR)/filetest.elf: user/filetest/main.cc user/common/file_position.h user/common/ring_client.h include/libc/termios.h include/libc/sys/ioctl.h include/libc/signal.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/filetest.elf: tests/filetest/main.cc user/common/file_position.h user/common/ring_client.h include/libc/termios.h include/libc/sys/ioctl.h include/libc/signal.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/filetest/main.cc -o $(USER_DIR)/filetest.o
+	$(CXX) $(USER_CXXFLAGS) -c tests/filetest/main.cc -o $(USER_DIR)/filetest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/filetest.o $(LIBC_LIB)
 $(USER_DIR)/filetest.elf: include/libc/sys/select.h include/libc/sys/uio.h
 
-$(USER_DIR)/threadtest.elf: user/threadtest/main.cc user/common/session.h user/common/tlsf.h include/libc/pthread.h include/libc/semaphore.h user/common/ring_client.h $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/threadtest.elf: tests/threadtest/main.cc user/common/session.h user/common/tlsf.h include/libc/pthread.h include/libc/semaphore.h user/common/ring_client.h $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/threadtest/main.cc -o $(USER_DIR)/threadtest.o
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c tests/threadtest/main.cc -o $(USER_DIR)/threadtest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/threadtest.o $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/debugtest.elf: user/debugtest/main.cc user/libdbg/dbg.h user/common/vec.h $(DBG_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/debugtest.elf: tests/debugtest/main.cc user/libdbg/dbg.h user/common/vec.h $(DBG_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/debugtest/main.cc -o $(USER_DIR)/debugtest.o
+	$(CXX) $(USER_CXXFLAGS) -c tests/debugtest/main.cc -o $(USER_DIR)/debugtest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/debugtest.o $(DBG_LIB) $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/polltest.elf: user/polltest/main.cc include/libc/pthread.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/polltest.elf: tests/polltest/main.cc include/libc/pthread.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/polltest/main.cc -o $(USER_DIR)/polltest.o
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c tests/polltest/main.cc -o $(USER_DIR)/polltest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/polltest.o $(LIBC_LIB)
 
 $(USER_DIR)/dbg.elf: user/dbg/main.cc user/libdbg/dbg.h user/libdbg/symbols.h user/common/ring_client.h user/common/shm_map.h user/common/vec.h $(DBG_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
@@ -1372,16 +1373,16 @@ $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/nc/main.cc -o $(USER_DIR)/nc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/nc.o $(LIBC_LIB)
 
-$(USER_DIR)/pietest.elf: user/pietest/main.cc user/common/file_position.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld $(USER_LD) $(USER_LIB)
+$(USER_DIR)/pietest.elf: tests/pietest/main.cc user/common/file_position.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld $(USER_LD) $(USER_LIB)
 	@mkdir -p $(dir $@)
 ifneq ($(filter sparc sparc64,$(ARCH)),)
-	$(CXX) $(USER_CXXFLAGS) -c user/pietest/main.cc -o $(USER_DIR)/pietest.o
+	$(CXX) $(USER_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc,$(ARCH)),$(USER_LIB))
 else ifeq ($(ARCH),ia64)
-	$(CXX) $(USER_PIE_CXXFLAGS) -c user/pietest/main.cc -o $(USER_DIR)/pietest.o
+	$(CXX) $(USER_PIE_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
 	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(USER_LIB)
 else
-	$(CXX) $(USER_PIE_CXXFLAGS) -c user/pietest/main.cc -o $(USER_DIR)/pietest.o
+	$(CXX) $(USER_PIE_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o
 endif
 
@@ -1521,31 +1522,31 @@ build/$(ARCH)/libSDL.so: $(PIC_DIR)/sdl.o $(PIC_DIR)/sdl_render.o build/$(ARCH)/
 	@mkdir -p $(dir $@)
 	$(LD) -shared -z now -z max-page-size=4096 --soname=libSDL.so -nostdlib -o $@ $(PIC_DIR)/sdl.o $(PIC_DIR)/sdl_render.o build/$(ARCH)/libGL.so build/$(ARCH)/libc.so
 
-build/$(ARCH)/libfoo.so: user/dltest/libfoo.cc
+build/$(ARCH)/libfoo.so: tests/dltest/libfoo.cc
 	@mkdir -p $(dir $@) $(PIC_DIR)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $(PIC_DIR)/libfoo.o
 	$(LD) -shared -z now -z max-page-size=4096 --soname=libfoo.so -nostdlib -o $@ $(PIC_DIR)/libfoo.o
 
-build/$(ARCH)/libbar.so: user/dltest/libbar.cc
+build/$(ARCH)/libbar.so: tests/dltest/libbar.cc
 	@mkdir -p $(dir $@) $(PIC_DIR)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $(PIC_DIR)/libbar.o
 	$(LD) -shared -z now -z max-page-size=4096 --soname=libbar.so -nostdlib -o $@ $(PIC_DIR)/libbar.o
 
-$(USER_DIR)/dltest.elf: user/dltest/main.cc $(PIC_DIR)/crt1.o build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
+$(USER_DIR)/dltest.elf: tests/dltest/main.cc $(PIC_DIR)/crt1.o build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_PIE_CXXFLAGS) -Iinclude/libc -c user/dltest/main.cc -o $(PIC_DIR)/dltest.o
+	$(CXX) $(USER_PIE_CXXFLAGS) -Iinclude/libc -c tests/dltest/main.cc -o $(PIC_DIR)/dltest.o
 	$(LD) -pie -z now -z max-page-size=4096 --dynamic-linker=/boot/ld.so -nostdlib -o $@ $(PIC_DIR)/crt1.o $(PIC_DIR)/dltest.o build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
 
-$(USER_DIR)/libctest.elf: user/libctest/main.cc user/libctest/jump.cc user/libctest/serve.cc user/common/ring_client.h user/common/shm_map.h include/libc/math.h include/libc/setjmp.h include/libc/time.h $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/libctest.elf: tests/libctest/main.cc tests/libctest/jump.cc tests/libctest/serve.cc user/common/ring_client.h user/common/shm_map.h include/libc/math.h include/libc/setjmp.h include/libc/time.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/libctest/main.cc -o $(USER_DIR)/libctest.o
-	$(CXX) $(USER_CXXFLAGS) -c user/libctest/jump.cc -o $(USER_DIR)/libctest_jump.o
-	$(CXX) $(USER_CXXFLAGS) -c user/libctest/serve.cc -o $(USER_DIR)/libctest_serve.o
+	$(CXX) $(USER_CXXFLAGS) -c tests/libctest/main.cc -o $(USER_DIR)/libctest.o
+	$(CXX) $(USER_CXXFLAGS) -c tests/libctest/jump.cc -o $(USER_DIR)/libctest_jump.o
+	$(CXX) $(USER_CXXFLAGS) -c tests/libctest/serve.cc -o $(USER_DIR)/libctest_serve.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/libctest.o $(USER_DIR)/libctest_jump.o $(USER_DIR)/libctest_serve.o $(LIBC_LIB)
 
-$(USER_DIR)/cxxtest.elf: user/cxxtest/main.cc $(LIBCXX_HEADERS) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LD)
+$(USER_DIR)/cxxtest.elf: tests/cxxtest/main.cc $(LIBCXX_HEADERS) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(LIBCXX_CXXFLAGS) -fthreadsafe-statics -c user/cxxtest/main.cc -o $(USER_DIR)/cxxtest.o
+	$(CXX) $(LIBCXX_CXXFLAGS) -fthreadsafe-statics -c tests/cxxtest/main.cc -o $(USER_DIR)/cxxtest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cxxtest.o $(LIBCXX_LIB) $(LIBC_LIB)
 
 $(BENCH_ELFS): $(USER_DIR)/%.elf: user/bench/%.cc user/bench/bench_util.h $(LIBC_LIB) $(USER_LD)
@@ -1581,6 +1582,10 @@ rivr/build/rivr: rivr/Makefile $(RIVR_SOURCES)
 RIVR_RUNTIME_DEPS := rivr/build/rivr $(RIVR_LIBS)
 
 $(KRNL_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: user/rivr/%.rv $(RIVR_RUNTIME_DEPS)
+	@mkdir -p $(dir $@)
+	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
+
+$(TESTS_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: tests/rivr/%.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
 
@@ -1715,8 +1720,17 @@ $(USER_DIR)/ext2_cpupower.elf: user/ext2bin/cpupower.cc $(ACPI_HDRS) $(USER_DIR)
 $(USER_DIR)/ext2_mkfs.ext2.elf: user/ext2bin/mkfs_ext2.h include/fs/ext2.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 
 $(USER_DIR)/ext2_tcpdump.elf: user/common/ring_client.h $(ABI_HDRS)
-$(USER_DIR)/ext2_capturetest.elf: user/common/ring_client.h $(ABI_HDRS)
 $(USER_DIR)/ext2_df.elf: user/common/fs_space.h $(ABI_HDRS)
+
+$(USER_DIR)/ext2_capturetest.elf: tests/capturetest.cc user/common/ring_client.h $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_capturetest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_capturetest.o $(LIBC_LIB)
+
+$(USER_DIR)/ext2_rvvtest.elf: tests/rvvtest.cc $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_rvvtest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_rvvtest.o $(LIBC_LIB)
 
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -2632,25 +2646,25 @@ $(USER_DIR)/glgears.elf: user/glgears/main.cc user/glgears/reference.h include/G
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glgears/main.cc -o $(USER_DIR)/glgears.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glgears.o $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/gltest.elf: user/gltest/main.cc include/GL/gl.h $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/gltest.elf: tests/gltest/main.cc include/GL/gl.h $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/gltest/main.cc -o $(USER_DIR)/gltest.o
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c tests/gltest/main.cc -o $(USER_DIR)/gltest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gltest.o $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/glsuite.elf: user/glsuite/main.cc user/glsuite/gl4.cc user/glsuite/gl43.cc user/glsuite/precision.cc user/glsuite/shaders.h user/glsuite/gl4.h user/glsuite/gltest.h include/GL/gl.h $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/glsuite.elf: tests/glsuite/main.cc tests/glsuite/gl4.cc tests/glsuite/gl43.cc tests/glsuite/precision.cc tests/glsuite/shaders.h tests/glsuite/gl4.h tests/glsuite/gltest.h include/GL/gl.h $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glsuite/main.cc -o $(USER_DIR)/glsuite.o
-	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glsuite/gl4.cc -o $(USER_DIR)/glsuite_gl4.o
-	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glsuite/gl43.cc -o $(USER_DIR)/glsuite_gl43.o
-	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glsuite/precision.cc -o $(USER_DIR)/glsuite_precision.o
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c tests/glsuite/main.cc -o $(USER_DIR)/glsuite.o
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c tests/glsuite/gl4.cc -o $(USER_DIR)/glsuite_gl4.o
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c tests/glsuite/gl43.cc -o $(USER_DIR)/glsuite_gl43.o
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c tests/glsuite/precision.cc -o $(USER_DIR)/glsuite_precision.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glsuite.o $(USER_DIR)/glsuite_gl4.o $(USER_DIR)/glsuite_gl43.o $(USER_DIR)/glsuite_precision.o $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB)
 
 # What drawing puts on the screen: OpenGL frames read back from /dev/fb0/data; deployed over NFS with 2dsuite and glbench
 all: $(USER_DIR)/fbsuite.elf $(USER_DIR)/2dsuite.elf $(USER_DIR)/glbench.elf
 
-$(USER_DIR)/fbsuite.elf: user/fbsuite/main.cc user/common/fbshown.h include/GL/gl.h $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/fbsuite.elf: tests/fbsuite/main.cc user/common/fbshown.h include/GL/gl.h $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/fbsuite/main.cc -o $(USER_DIR)/fbsuite.o
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c tests/fbsuite/main.cc -o $(USER_DIR)/fbsuite.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/fbsuite.o $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/glbench.elf: user/glbench/main.cc user/glbench/raster.cc user/glbench/read.cc user/glbench/glsl.cc user/glbench/bench.h include/GL/gl.h $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
@@ -2661,9 +2675,9 @@ $(USER_DIR)/glbench.elf: user/glbench/main.cc user/glbench/raster.cc user/glbenc
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/glbench/glsl.cc -o $(USER_DIR)/glbench_glsl.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glbench.o $(USER_DIR)/glbench_raster.o $(USER_DIR)/glbench_read.o $(USER_DIR)/glbench_glsl.o $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/2dsuite.elf: user/2dsuite/main.cc user/common/fbshown.h user/common/drm2d.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) include/SDL/SDL.h $(USER_SDL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/2dsuite.elf: tests/2dsuite/main.cc user/common/fbshown.h user/common/drm2d.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) include/SDL/SDL.h $(USER_SDL_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -Iinclude -c user/2dsuite/main.cc -o $(USER_DIR)/2dsuite.o
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -Iinclude -c tests/2dsuite/main.cc -o $(USER_DIR)/2dsuite.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/2dsuite.o $(USER_SDL_LIB) $(LIBC_LIB) $(USER_LIB)
 
 USER_VK_LIB  := build/$(ARCH)/libvk.a
@@ -2688,9 +2702,9 @@ all: $(USER_DIR)/vksuite.elf
 
 VKSUITE_SRCS := main test_core test_pipeline test_stages test_compute
 VKSUITE_OBJS := $(patsubst %,$(USER_DIR)/vksuite_%.o,$(VKSUITE_SRCS))
-$(VKSUITE_OBJS): $(USER_DIR)/vksuite_%.o: user/vksuite/%.cc user/vksuite/vksuite_priv.h user/vksuite/shaders.h gpu/core/util/bptc.h $(VK_HDRS)
+$(VKSUITE_OBJS): $(USER_DIR)/vksuite_%.o: tests/vksuite/%.cc tests/vksuite/vksuite_priv.h tests/vksuite/shaders.h gpu/core/util/bptc.h $(VK_HDRS)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Igpu -Iuser/vksuite -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Igpu -Itests/vksuite -c $< -o $@
 
 $(USER_DIR)/vksuite.elf: $(VKSUITE_OBJS) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -2699,34 +2713,34 @@ $(USER_DIR)/vksuite.elf: $(VKSUITE_OBJS) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB) 
 # Lock-ups of the GPU seen from Vulkan: hangs the GPU on purpose, only for runs by hand
 all: $(USER_DIR)/vklost.elf
 
-$(USER_DIR)/vklost.elf: user/vklost/main.cc user/vklost/shaders.h gpu/vk/vk_int.h $(VK_HDRS) $(ABI_HDRS) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/vklost.elf: tests/vklost/main.cc tests/vklost/shaders.h gpu/vk/vk_int.h $(VK_HDRS) $(ABI_HDRS) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Igpu -Iuser/vklost -c user/vklost/main.cc -o $(USER_DIR)/vklost.o
+	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Igpu -Itests/vklost -c tests/vklost/main.cc -o $(USER_DIR)/vklost.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/vklost.o $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB)
 
 all: $(USER_DIR)/shmbuf.elf
 
-$(USER_DIR)/shmbuf.elf: user/shmbuf/main.cc gpu/vk/vk_int.h $(VK_HDRS) $(ABI_HDRS) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/shmbuf.elf: tests/shmbuf/main.cc gpu/vk/vk_int.h $(VK_HDRS) $(ABI_HDRS) $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Igpu -c user/shmbuf/main.cc -o $(USER_DIR)/shmbuf.o
+	$(CXX) $(USER_CXXFLAGS) -Wno-missing-field-initializers -Iinclude/libc -Igpu -c tests/shmbuf/main.cc -o $(USER_DIR)/shmbuf.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/shmbuf.o $(USER_VK_LIB) $(LIBC_LIB) $(USER_LIB)
 
 # Colour buffers in the driver's layout, on the screen as well: run by hand
-$(USER_DIR)/tiletest.elf: user/tiletest/main.cc user/common/drm2d.h $(ABI_HDRS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/tiletest.elf: tests/tiletest/main.cc user/common/drm2d.h $(ABI_HDRS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/tiletest/main.cc -o $(USER_DIR)/tiletest.o
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c tests/tiletest/main.cc -o $(USER_DIR)/tiletest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tiletest.o $(LIBC_LIB) $(USER_LIB)
 
 # More render targets than video memory holds: run by hand
-$(USER_DIR)/bigbuf.elf: user/bigbuf/main.cc include/GL/gl.h $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/bigbuf.elf: tests/bigbuf/main.cc include/GL/gl.h $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/bigbuf/main.cc -o $(USER_DIR)/bigbuf.o
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c tests/bigbuf/main.cc -o $(USER_DIR)/bigbuf.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bigbuf.o $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB)
 
 # Depth in the shader against the depth of the fixed function: run by hand
-$(USER_DIR)/dbits.elf: user/dbits/main.cc include/GL/gl.h $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/dbits.elf: tests/dbits/main.cc include/GL/gl.h $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/dbits/main.cc -o $(USER_DIR)/dbits.o
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c tests/dbits/main.cc -o $(USER_DIR)/dbits.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/dbits.o $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB)
 
 # Speed of transfers between programs and the GPU: run by hand

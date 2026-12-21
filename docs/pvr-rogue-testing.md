@@ -53,8 +53,8 @@ sh gpu/drivers/pvr-rogue/test/fw_test.sh
 Rebuild/upload the GL test clients when their sources change:
 
 ```sh
-make ARCH=riscv64 PLATFORM=visionfive2 build/riscv64/user/gltest.elf -j"$(nproc)"
-llvm-strip -o /tmp/opencode/gltest-test.elf build/riscv64/user/gltest.elf
+make ARCH=riscv64 PLATFORM=visionfive2 build/riscv64/tests/gltest.elf -j"$(nproc)"
+llvm-strip -o /tmp/opencode/gltest-test.elf build/riscv64/tests/gltest.elf
 "${SCP[@]}" /tmp/opencode/gltest-test.elf "$BOARD:/fat/gltest-test.elf"
 ```
 

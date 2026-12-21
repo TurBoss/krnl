@@ -764,13 +764,13 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   different sets of native ones, with the host: bit for bit, only division and roots from Newton steps within 2.5 ulp,
   also from start values with an error of 2^-14.
 - `f64_test` (not in the repository) runs SPIR-V modules with Float64 from glslang and glslc on the interpreter.
-- `glsuite` (`user/glsuite/gl4.cc`): pixels of the OpenGL 4 extensions that the driver has.
-- `glsuite --precision [batches]` (`user/glsuite/precision.cc`, also part of the whole `glsuite` with fewer values): the
+- `glsuite` (`tests/glsuite/gl4.cc`): pixels of the OpenGL 4 extensions that the driver has.
+- `glsuite --precision [batches]` (`tests/glsuite/precision.cc`, also part of the whole `glsuite` with fewer values): the
   functions of GLSL against the table in section 4.7.1 of GLSL 4.60, with the error closest to its limit; doubles against the CPU.
-- `glsuite --gl43 [part of a name]` (`user/glsuite/gl43.cc`, also part of the whole `glsuite`): storage buffers, compute
+- `glsuite --gl43 [part of a name]` (`tests/glsuite/gl43.cc`, also part of the whole `glsuite`): storage buffers, compute
   shaders, images, atomic counters, stores of fragment and vertex shaders, clip control and texture reads. Tests that need
   something the context lacks are reported as skipped; `gl43_refusal` checks that it is refused.
-  `spirv_*` run modules from `user/glsuite/shaders`, which `user/vksuite/gen_shaders.sh glsuite opengl` puts into `shaders.h`.
+  `spirv_*` run modules from `tests/glsuite/shaders`, which `tests/vksuite/gen_shaders.sh glsuite opengl` puts into `shaders.h`.
   `wide_*` and `tall_stencil` copy depth and stencil that take more than one surface of 16384 texels on Intel GPUs.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.
@@ -785,7 +785,7 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   either, so the server reaps retired memory and shaders with the next allocation or shader, not when it goes idle.
 - `gpu/gpu-srv/test/run_file.sh`: two opens of one process, forks that close first or last, handles of another open,
   guilty resets over two opens, the screen until the last open.
-- `vklost` (`user/vklost/main.cc`): an endless draw on real hardware with two other processes (`vklost busy` while
+- `vklost` (`tests/vklost/main.cc`): an endless draw on real hardware with two other processes (`vklost busy` while
   other programs draw); `vklost long`: a draw that makes progress for hours; `vklost refused`: three resets, then the refusal.
 - `gpu/gpu-srv/test/run_fixed.sh`: server and T&L layer. Vertices against the GL 2.1 formulas in double precision,
   pictures against GLSL that does the same on the software pipe, split draws, two clients, random commands.
