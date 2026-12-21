@@ -1,0 +1,22 @@
+// poweroff: request system power-off via /dev/power
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std;
+import std.io;
+import std.fs;
+
+fn isize main() {
+    i64 fd = open("/dev/power", O_WRONLY);
+    if fd < 0 {
+        fprintf(stderr, "poweroff: /dev/power unavailable\n");
+        return 1;
+    }
+    i64 n = write(fd, "poweroff", 8);
+    close(fd);
+    if n < 0 {
+        fprintf(stderr, "poweroff: write failed\n");
+        return 1;
+    }
+    0
+}

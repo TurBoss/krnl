@@ -1,0 +1,22 @@
+// reboot: request system reboot via /dev/power
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std;
+import std.io;
+import std.fs;
+
+fn isize main() {
+    i64 fd = open("/dev/power", O_WRONLY);
+    if fd < 0 {
+        fprintf(stderr, "reboot: /dev/power unavailable\n");
+        return 1;
+    }
+    i64 n = write(fd, "reboot", 6);
+    close(fd);
+    if n < 0 {
+        fprintf(stderr, "reboot: write failed\n");
+        return 1;
+    }
+    0
+}

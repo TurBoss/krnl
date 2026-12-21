@@ -499,7 +499,7 @@ RIVR_TOOLS := \
 	rmdir rsync rurl scp sed seq sh shasum shred shuf sleep sort split ssh sshd stat strings \
 	strip sync tac tail tar tee telnet test time timeout touch tr tree true truncate tsort \
 	umount uname unexpand uniq unzip uptime vi watch wc xargs xxd yes zip
-KRNL_RIVR_TOOLS := httpget nslookup ping tftp httpsget aplay
+KRNL_RIVR_TOOLS := httpget nslookup ping tftp httpsget aplay poweroff reboot
 TESTS_RIVR_TOOLS := cryptotest vmmtest
 RIVR_TEST_DISK := build/$(ARCH)/test-rivr.img
 EXT2_CXX_TOOLS := arecord df top dmesg env fetch httpd ifconfig tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2
@@ -1202,9 +1202,13 @@ $(USER_DIR)/sh.o: user/sh/main.cc $(SH_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
-$(USER_DIR)/sh_%.o: user/sh/sh_%.cc $(SH_HDRS)
+$(USER_DIR)/sh_line.o: user/sh/sh_line.cc $(SH_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+
+$(USER_DIR)/sh_tests.o: tests/selftest/sh_tests.cc $(SH_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iuser/sh -c $< -o $@
 
 $(USER_DIR)/sh.elf: $(SH_OBJS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
