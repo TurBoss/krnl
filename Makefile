@@ -202,7 +202,7 @@ else ifeq ($(ARCH),x86_64)
   RIVR_TARGET := x86-64-krnl
   OVMF        ?= /usr/share/qemu/edk2-x86_64-code.fd
   QEMU        := qemu-system-x86_64
-  QEMUFLAGS   := -machine pc -smp 2 -nographic -no-reboot -m 128M -drive if=pflash,format=raw,readonly=on,file=$(OVMF) \
+  QEMUFLAGS   := -machine pc -smp 2 -nographic -no-reboot -m 256M -drive if=pflash,format=raw,readonly=on,file=$(OVMF) \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
                  -netdev $(QEMU_USER_NET) \
@@ -1481,7 +1481,7 @@ $(PIC_DIR)/gpu_pipe.o: gpu/core/pipe.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -Igpu -c $< -o $@
 
-$(PIC_DIR)/gpu_sw_tnl.o: gpu/drivers/common/tnl.cc $(GPU_CORE_HDRS)
+$(PIC_DIR)/gpu_sw_tnl.o: gpu/core/util/sw_tnl.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -1586,7 +1586,7 @@ $(KRNL_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: user/rivr/%
 
 $(RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: rivr/tests/tools/%.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
-	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
+	rivr/build/rivr --target $(RIVR_TARGET) -Os $< $(if $(filter awk bc,$*),rivr/lib/math.rv) -o $@
 
 # Bus-neutral hardware-monitoring core (provider registry, /dev/hwmon text format)
 HWMON_OBJS := $(USER_DIR)/hwmon_core.o
