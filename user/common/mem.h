@@ -7,7 +7,7 @@
 #include "usr/usr.h"
 #include <stddef.h>
 
-#if __STDC_HOSTED__
+#if __STDC_HOSTED__ || __has_include(<new>)
 #include <new>
 #else
 inline void* operator new(size_t, void* p) noexcept { return p; }

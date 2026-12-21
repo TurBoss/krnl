@@ -2419,10 +2419,10 @@ $(USER_DIR)/gpu_srv_drm_%.o: gpu/gpu-srv/drm_%.cc $(GPU_SRV_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/gpu-srv.elf: gpu/gpu-srv/main.cc $(GPU_SRV_HDRS) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(GPU_SRV_OBJS) $(I2C_CORE_OBJS) $(RIVR_JIT_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/gpu-srv.elf: gpu/gpu-srv/main.cc $(GPU_SRV_HDRS) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(GPU_SRV_OBJS) $(I2C_CORE_OBJS) $(RIVR_JIT_LIB) $(if $(RIVR_JIT_BACKEND),$(LIBCXX_LIB)) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c gpu/gpu-srv/main.cc -o $(USER_DIR)/gpu-srv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gpu-srv.o $(GPU_SRV_OBJS) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(I2C_CORE_OBJS) $(RIVR_JIT_LIB) $(LIBC_LIB) $(USER_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gpu-srv.o $(GPU_SRV_OBJS) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(I2C_CORE_OBJS) $(RIVR_JIT_LIB) $(if $(RIVR_JIT_BACKEND),$(LIBCXX_LIB)) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/term.elf: user/term/main.cc $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/terminal_input.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

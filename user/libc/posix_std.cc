@@ -639,4 +639,35 @@ int setrlimit(int /*resource*/, const struct rlimit* rlim) {
     return 0;
 }
 
+void __clear_cache(void* begin, void* end) {
+#if defined(__aarch64__)
+    const uintptr_t step = 64;
+    uintptr_t p = reinterpret_cast<uintptr_t>(begin) & ~(step - 1);
+    const uintptr_t e = reinterpret_cast<uintptr_t>(end);
+    for (uintptr_t a = p; a < e; a += step) __asm__ volatile("dc cvau, %0" : : "r"(a) : "memory");
+    __asm__ volatile("dsb ish" : : : "memory");
+    for (uintptr_t a = p; a < e; a += step) __asm__ volatile("ic ivau, %0" : : "r"(a) : "memory");
+    __asm__ volatile("dsb ish\n\tisb" : : : "memory");
+#elif defined(__riscv)
+    (void)begin;
+    (void)end;
+    __asm__ volatile("fence.i" : : : "memory");
+#elif defined(__powerpc__) || defined(__powerpc64__)
+    const uintptr_t step = 32;
+    uintptr_t p = reinterpret_cast<uintptr_t>(begin) & ~(step - 1);
+    const uintptr_t e = reinterpret_cast<uintptr_t>(end);
+    for (uintptr_t a = p; a < e; a += step) __asm__ volatile("dcbst 0, %0" : : "r"(a) : "memory");
+    __asm__ volatile("sync" : : : "memory");
+    for (uintptr_t a = p; a < e; a += step) __asm__ volatile("icbi 0, %0" : : "r"(a) : "memory");
+    __asm__ volatile("isync" : : : "memory");
+#elif defined(__sparc__)
+    uintptr_t p = reinterpret_cast<uintptr_t>(begin) & ~uintptr_t{7};
+    const uintptr_t e = reinterpret_cast<uintptr_t>(end);
+    for (uintptr_t a = p; a < e; a += 8) __asm__ volatile("flush %0" : : "r"(a) : "memory");
+#else
+    (void)begin;
+    (void)end;
+#endif
+}
+
 } // extern "C"

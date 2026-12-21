@@ -192,6 +192,37 @@ template <class _CharT, class _Traits = char_traits<_CharT>> class basic_string_
         return __p ? static_cast<size_type>(__p - __data_) : npos;
     }
 
+    constexpr size_type rfind(_CharT __c, size_type __pos = npos) const noexcept {
+        if (__size_ == 0) return npos;
+        size_type __i = __pos < __size_ ? __pos : __size_ - 1;
+        for (;; --__i) {
+            if (_Traits::eq(__data_[__i], __c)) return __i;
+            if (__i == 0) return npos;
+        }
+    }
+
+    constexpr size_type rfind(basic_string_view __v, size_type __pos = npos) const noexcept {
+        if (__v.__size_ == 0) return __pos < __size_ ? __pos : __size_;
+        if (__v.__size_ > __size_) return npos;
+        size_type __i = __size_ - __v.__size_;
+        if (__pos < __i) __i = __pos;
+        for (;; --__i) {
+            if (_Traits::compare(__data_ + __i, __v.__data_, __v.__size_) == 0) return __i;
+            if (__i == 0) return npos;
+        }
+    }
+
+    constexpr size_type find_last_of(basic_string_view __v, size_type __pos = npos) const noexcept {
+        if (__size_ == 0 || __v.__size_ == 0) return npos;
+        size_type __i = __pos < __size_ ? __pos : __size_ - 1;
+        for (;; --__i) {
+            if (_Traits::find(__v.__data_, __v.__size_, __data_[__i]) != nullptr) return __i;
+            if (__i == 0) return npos;
+        }
+    }
+
+    constexpr size_type find_last_of(_CharT __c, size_type __pos = npos) const noexcept { return rfind(__c, __pos); }
+
     constexpr bool starts_with(basic_string_view __v) const noexcept {
         return __size_ >= __v.__size_ && _Traits::compare(__data_, __v.__data_, __v.__size_) == 0;
     }

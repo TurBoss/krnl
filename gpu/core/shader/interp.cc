@@ -5,6 +5,7 @@
 #include "core/shader/interp.h"
 #include "core/mem.h"
 #include "core/shader/fmath.h"
+#include "core/shader/jit.h"
 #include "core/shader/vec.h"
 
 namespace gpu::shader::interp {
@@ -73,6 +74,7 @@ struct Program {
     Vec<Cb> cbs;
     Vec<uint32_t> pass; // Info::pass: input of each output
     uint32_t uni_vec4s = 0, depth = 0;
+    jit::Compiled* jit = nullptr;
 };
 
 namespace {
@@ -520,10 +522,28 @@ Program* create(const Module& m) {
         gpu::destroy(p);
         return nullptr;
     }
+    if (!p->info.pass) {
+        Vec<uint32_t> cb_bases;
+        Vec<uint16_t> cb_bindings;
+        if (cb_bases.resize(p->cbs.size()) && cb_bindings.resize(p->cbs.size())) {
+            for (size_t i = 0; i < p->cbs.size(); ++i) {
+                cb_bases[i] = p->cbs[i].base;
+                cb_bindings[i] = p->cbs[i].binding;
+            }
+            p->jit = jit::compile(m, cb_bases.data(), cb_bindings.data(), static_cast<uint32_t>(p->cbs.size()),
+                                  p->info.vertices);
+        }
+    }
     return p;
 }
 
-void destroy(Program* p) { gpu::destroy(p); }
+void destroy(Program* p) {
+    if (p && p->jit) {
+        jit::destroy(p->jit);
+        p->jit = nullptr;
+    }
+    gpu::destroy(p);
+}
 
 const Info& info(const Program* p) { return p->info; }
 const Io& input(const Program* p, uint32_t i) { return p->ins[i]; }
@@ -559,6 +579,22 @@ void Machine::set_cbuf(uint16_t binding, const uint8_t* bytes, uint64_t n) {
 }
 
 uint32_t Machine::run(uint32_t lanes, bool quad) {
+    if (p_->jit && !patch_) {
+        const uint32_t active = lanes & ((1u << kRunLanes) - 1);
+        if (!active) {
+            executed_ = 0;
+            return 0;
+        }
+        uint32_t ng = 1;
+        while (ng < kGroups && active >> (kLanes * ng)) ++ng;
+        for (uint32_t o = 0; o < p_->info.outputs; ++o)
+            for (uint32_t g = 0; g < ng; ++g) *out(o, g) = Reg{};
+        jit::RunCtx ctx{file_.data(), uni_.data(), active,    0,           ng,          quad ? 1u : 0u,
+                        in_base_,     tex_user_,   tex_,      interp_user_, interp_,     &group_};
+        jit::run(p_->jit, &ctx);
+        executed_ = static_cast<uint32_t>(p_->code.size());
+        return active & ~ctx.killed;
+    }
     start(lanes, quad, false);
     resume();
     return s_.lanes & ~s_.killed;

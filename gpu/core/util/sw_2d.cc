@@ -4,6 +4,7 @@
 
 #include "core/util/sw_2d.h"
 #include "abi/endian.h"
+#include "core/util/sw_2d_jit.h"
 #include "core/vec.h"
 
 namespace gpu::sw2d {
@@ -210,15 +211,21 @@ void over_8888(const Surf& d, const Surf& s, const Quad& q, uint32_t sx, uint32_
 
 bool is_8888(const Fmt2dInfo& f) { return f.bpp == 32 && f.r.bits == 8; }
 
-} // namespace
-
-bool inside(const Quad& q, uint32_t& sx, uint32_t& sy) {
-    if (q.s[0].du != 1.0 || q.s[1].du != 1.0) return false;
-    const int64_t x = ifloor(q.s[0].u0), y = ifloor(q.s[1].u0);
-    if (x < q.s[0].lo || y < q.s[1].lo || x + q.w > q.s[0].hi || y + q.h > q.s[1].hi) return false;
+bool inside_axis(const Axis a[2], uint32_t w, uint32_t h, uint32_t& sx, uint32_t& sy) {
+    if (a[0].du != 1.0 || a[1].du != 1.0) return false;
+    const int64_t x = ifloor(a[0].u0), y = ifloor(a[1].u0);
+    if (x < a[0].lo || y < a[1].lo || x + w > a[0].hi || y + h > a[1].hi) return false;
     sx = static_cast<uint32_t>(x), sy = static_cast<uint32_t>(y);
     return true;
 }
+
+uint32_t px_to_argb8888(const Px& c) {
+    return narrow(c.a, {24, 8}) | narrow(c.r, {16, 8}) | narrow(c.g, {8, 8}) | narrow(c.b, {0, 8});
+}
+
+} // namespace
+
+bool inside(const Quad& q, uint32_t& sx, uint32_t& sy) { return inside_axis(q.s, q.w, q.h, sx, sy); }
 
 void fill(const Surf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t pixel) {
     const uint32_t bytes = fmt2d(d.fmt).bytes();
@@ -291,12 +298,34 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
             fill(d, q->x, q->y, q->w, q->h, p.op == CompOp::kClear ? 0 : pack(c, df));
             continue;
         }
-        uint32_t ux, uy;
+        uint32_t ux = 0, uy = 0, mx0 = 0, my0 = 0;
         if (plain && inside(*q, ux, uy)) {
             if (p.op == CompOp::kSrc && fmt2d_same_layout(d.fmt, src.fmt) && (!df.a.bits || sf.a.bits)) {
                 copy(d, q->x, q->y, src, ux, uy, q->w, q->h);
                 continue;
             }
+        }
+        // Native JIT-compiled span fast path for unscaled 2D compositing (solid, 1:1 src, A8 mask).
+        const bool src_ok = !p.has_src || (!linear && inside_axis(q->s, q->w, q->h, ux, uy));
+        const bool msk_ok = !p.has_mask || (!linear && inside_axis(q->m, q->w, q->h, mx0, my0));
+        if (src_ok && msk_ok) {
+            uint8_t jflags = 0;
+            if (p.has_src) jflags |= jit::kFlagHasSrc;
+            if (p.has_mask) jflags |= jit::kFlagHasMask;
+            if (p.has_src && p.color != 0xffffffffu) jflags |= jit::kFlagModColor;
+            if (p.has_src && straight) jflags |= jit::kFlagStraightSrc;
+            if (const jit::SpanFn span = jit::lookup_or_compile(p.op, d.fmt, src.fmt, mask.fmt, jflags)) {
+                const uint32_t col8 = px_to_argb8888(c);
+                for (uint32_t y = 0; y < q->h; ++y) {
+                    volatile uint8_t* dp = at(d, q->x, q->y + y);
+                    const volatile uint8_t* sp = p.has_src ? at(src, ux, uy + y) : nullptr;
+                    const volatile uint8_t* mp = p.has_mask ? at(mask, mx0, my0 + y) : nullptr;
+                    span(dp, sp, mp, col8, q->w);
+                }
+                continue;
+            }
+        }
+        if (plain && inside(*q, ux, uy)) {
             if (p.op == CompOp::kOver && is_8888(df) && is_8888(sf) && sf.a.bits && df.r.shift == sf.r.shift) {
                 over_8888(d, src, *q, ux, uy);
                 continue;
@@ -347,6 +376,18 @@ void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, siz
             if (!background || solid) continue;
         }
         const bool mono = af.bpp == 1 && fg.a == 65535 && (solid || !background) && !g->blank;
+        if (!background && !g->blank && af.bpp == 8 && af.a.bits == 8 && af.a.shift == 0) {
+            if (const jit::SpanFn span =
+                    jit::lookup_or_compile(CompOp::kOver, d.fmt, Fmt2d::kNative, atlas.fmt, jit::kFlagHasMask)) {
+                const uint32_t col8 = px_to_argb8888(fg);
+                for (uint32_t y = 0; y < g->h; ++y) {
+                    volatile uint8_t* dp = at(d, g->x, g->y + y);
+                    const volatile uint8_t* mp = at(atlas, g->ax, g->ay + y);
+                    span(dp, nullptr, mp, col8, g->w);
+                }
+                continue;
+            }
+        }
         for (uint32_t y = 0; y < g->h; ++y) {
             volatile uint8_t* row = at(d, g->x, g->y + y);
             if (mono) {
