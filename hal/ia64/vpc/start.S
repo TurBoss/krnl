@@ -1,4 +1,4 @@
-/* IA-64 QEMU ia64-vpc kernel entry point (physical mode at 0x00100000) */
+/* IA-64 QEMU ia64-vpc kernel entry point (BSP + SMP APs in physical mode at 0x00100000) */
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
 
@@ -8,15 +8,17 @@
     .proc _start
     .explicit
 _start:
-    /* Park secondary CPUs until SMP bring-up. */
+    /* Extract CPU ID from cr.lid[31:24]. */
     mov r14 = cr.lid
+    ;;
+    extr.u r14 = r14, 24, 8
     ;;
     cmp.ne p6, p7 = r14, r0
     ;;
-(p6) br.cond.sptk.few _ap_park
+(p6) br.cond.sptk.few _ap_entry
     ;;
 
-    /* Clear .bss before touching any C++ globals. */
+    /* BSP: clear .bss before touching any C++ globals. */
     movl r14 = _bss_start
     ;;
     movl r15 = _bss_end
@@ -31,14 +33,15 @@ _start:
     br.cond.sptk.few 1b
     ;;
 2:
-    /* Set up kernel GP, memory stack, and RSE backing store (physical mode). */
+    /* BSP (CPU 0) GP, memory stack, and RSE backing store. */
     movl r1 = __gp
-    movl r12 = _boot_stack_top
+    movl r12 = _boot_stack_bases
+    mov r15 = 0xFFF0             /* 64 KiB - 16 */
     ;;
-    adds r12 = -16, r12
+    add r12 = r12, r15
     mov ar.rsc = r0
     ;;
-    movl r14 = _boot_bsp_base
+    movl r14 = _boot_bsp_bases
     ;;
     mov ar.bspstore = r14
     ;;
@@ -50,7 +53,7 @@ _start:
 
     /* Install 32 KiB-aligned IVT, disable VHPT walker (VE=0, size=15), set DCR. */
     movl r14 = ia64_ivt
-    mov r15 = (15 << 2)          /* PTA: VE=0, size=15 (minimum legal 32 KiB) */
+    mov r15 = (15 << 2)
     ;;
     mov cr.iva = r14
     mov cr.pta = r15
@@ -61,7 +64,6 @@ _start:
     srlz.i
     ;;
 
-    /* Enable interruption collection (PSR.ic=1) and switch to register bank 1. */
     ssm psr.ic
     ;;
     srlz.d
@@ -73,6 +75,55 @@ _start:
     alloc r2 = ar.pfs, 0, 0, 0, 0
     ;;
     br.call.sptk.many b0 = hal_main
+    ;;
+
+_ap_entry:
+    /* Secondary CPU (r14 = cpu_id in 1..3): set per-CPU stack, RSE BSP, IVT, and enter hal_ap_main(cpu). */
+    movl r1 = __gp
+    shl r15 = r14, 16            /* cpu * 64 KiB */
+    movl r12 = _boot_stack_bases
+    ;;
+    add r12 = r12, r15
+    mov r15 = 0xFFF0
+    ;;
+    add r12 = r12, r15           /* _boot_stack_bases + (cpu + 1) * 64 KiB - 16 */
+    mov ar.rsc = r0
+    ;;
+    shl r15 = r14, 15            /* cpu * 32 KiB */
+    movl r16 = _boot_bsp_bases
+    ;;
+    add r16 = r16, r15
+    ;;
+    mov ar.bspstore = r16
+    ;;
+    mov ar.rnat = r0
+    mov r15 = 3
+    ;;
+    mov ar.rsc = r15
+    ;;
+    movl r16 = ia64_ivt
+    mov r15 = (15 << 2)
+    ;;
+    mov cr.iva = r16
+    mov cr.pta = r15
+    mov r15 = 0x300
+    ;;
+    mov cr.dcr = r15
+    srlz.d
+    srlz.i
+    ;;
+    ssm psr.ic
+    ;;
+    srlz.d
+    srlz.i
+    ;;
+    bsw.1
+    ;;
+    alloc r2 = ar.pfs, 0, 0, 1, 0
+    ;;
+    mov r32 = r14
+    ;;
+    br.call.sptk.many b0 = hal_ap_main
     ;;
 
 _ap_park:

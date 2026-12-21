@@ -1,4 +1,4 @@
-// IA-64 QEMU ia64-vpc HAL (physical kernel, software-refilled 4 KiB Region-0 user TLB)
+// IA-64 QEMU ia64-vpc HAL (SMP up to 4 CPUs, physical kernel, software-refilled 4 KiB Region-0 TLB)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -13,7 +13,9 @@
 
 extern "C" char _kernel_end[];
 
-struct TrapFrame64 {
+constexpr uint32_t kMaxCpus = 4u;
+
+struct alignas(512) TrapFrame64 {
     uint64_t r[32];           // 0x000..0x0F8 (r[16..31] = bank-1)
     uint64_t b[8];            // 0x100..0x138
     uint64_t pr;              // 0x140
@@ -37,18 +39,25 @@ struct TrapFrame64 {
     uint64_t k_bsp_end;       // 0x1D0
     uint64_t k_rnat;          // 0x1D8
     uint64_t rse_buf_pa;      // 0x1E0
+    uint64_t fpu_pa;          // 0x1E8 (points to TaskContext::fpu, 480-byte low FP save area)
 };
 
+static_assert(sizeof(TrapFrame64) == 512, "TrapFrame64 must be 512 bytes for trap.S shift indexing");
 static_assert(sizeof(TrapFrame64) <= sizeof(hal::TaskContext::storage),
               "TrapFrame64 must fit in hal::TaskContext::storage");
 static_assert(offsetof(TrapFrame64, rse_buf_pa) == 0x1E0);
+static_assert(offsetof(TrapFrame64, fpu_pa) == 0x1E8);
 
 extern "C" [[noreturn]] void hal_enter_user_mode_asm(TrapFrame64* frame);
+extern "C" void ia64_fpu_save(uint8_t* dst);
+extern "C" void ia64_fpu_load(const uint8_t* src);
 
-// Exposed to trap.S
-extern "C" TrapFrame64* g_current_task = nullptr;
-extern "C" TrapFrame64 g_kern_trap_frame{};
-alignas(512) static uint8_t g_kern_rse_buf[1536];
+// Exposed to trap.S (per-CPU arrays indexed by cr.lid[25:24])
+extern "C" {
+TrapFrame64* g_current_task[kMaxCpus]{};
+TrapFrame64  g_kern_trap_frame[kMaxCpus]{};
+}
+alignas(512) static uint8_t g_kern_rse_buf[kMaxCpus][1536];
 
 namespace {
 
@@ -60,6 +69,7 @@ constexpr uint64_t kUserStackLow    = kUserVirtBase + kUserVirtSize - (8ULL * 10
 // QEMU ia64-vpc physical MMIO addresses (from hw/ia64/ia64_vpc.c & ia64_pci.h)
 constexpr uint64_t kUartBase        = 0x00000047f0000000ULL; // 16550 MMIO, 1-byte stride, IOSAPIC pin 4
 constexpr uint64_t kIosapicBase     = 0x0000000080110000ULL;
+constexpr uint64_t kLocalSapicBase  = 0x00000000fee00000ULL;
 constexpr uint64_t kRtcBase         = 0x00000000ffef0000ULL; // 64-bit Unix epoch seconds
 constexpr uint64_t kPciConfigBase   = 0x0000007ff0000000ULL; // ECAM
 constexpr uint64_t kPciIoBase       = 0x0000800010000000ULL; // Dense fallback PCI I/O
@@ -68,6 +78,7 @@ constexpr uint64_t kFwHandoffAddr   = 0x00000000000ff000ULL;
 constexpr uint64_t kFwHandoffMagic  = 0x4d41523436414951ULL; // "QIA64RAM"
 
 // Local SAPIC / ITC interrupt vectors
+constexpr uint8_t  kIpiVec          = 0xEEu;
 constexpr uint8_t  kTimerVec        = 0xEFu;
 constexpr uint8_t  kIrqVecBase      = 0x40u;
 
@@ -78,6 +89,7 @@ constexpr uint64_t kPsrDt           = 1ULL << 17;
 constexpr uint64_t kPsrRt           = 1ULL << 27;
 constexpr uint64_t kPsrCpl3         = 3ULL << 32;
 constexpr uint64_t kPsrIt           = 1ULL << 36;
+constexpr uint64_t kPsrSs           = 1ULL << 40;
 constexpr uint64_t kPsrBn           = 1ULL << 44;
 constexpr uint64_t kFpsrDefault     = 0x0009804c0270033fULL;
 
@@ -88,7 +100,6 @@ constexpr uint64_t kPteMaUc         = 4ULL << 2;
 constexpr uint64_t kPteAccessed     = 1ULL << 5;
 constexpr uint64_t kPteDirty        = 1ULL << 6;
 constexpr uint64_t kPtePlUser       = 3ULL << 7;
-// Access rights (bits 11:9): 0=R, 1=RX, 2=RW, 3=RWX
 constexpr uint64_t kPteArR          = 0ULL << 9;
 constexpr uint64_t kPteArRx         = 1ULL << 9;
 constexpr uint64_t kPteArRw         = 2ULL << 9;
@@ -111,6 +122,15 @@ inline void mmio_w32(uint64_t addr, uint32_t v) {
 }
 inline uint64_t mmio_r64(uint64_t addr) {
     return *reinterpret_cast<volatile uint64_t*>(addr);
+}
+inline void mmio_w64(uint64_t addr, uint64_t v) {
+    *reinterpret_cast<volatile uint64_t*>(addr) = v;
+}
+
+inline uint32_t hw_cpu_id() {
+    uint64_t lid;
+    asm volatile("mov %0 = cr.lid" : "=r"(lid));
+    return static_cast<uint32_t>((lid >> 24) & 3ULL);
 }
 
 inline uint64_t read_itc() {
@@ -142,13 +162,12 @@ inline void write_eoi() {
 }
 
 inline void write_rr0(uint64_t rid) {
-    // Region 0: RID in bits[31:8], PS = 12 (4 KiB) in bits[7:2], VE = 0 (Alt ITLB/DTLB).
     const uint64_t val = ((rid & 0xFFFFFFULL) << 8) | (12ULL << 2);
     asm volatile("mov rr[r0] = %0;; srlz.d;; srlz.i" : : "r"(val) : "memory");
 }
 
 inline void tlb_insert_i(uint64_t va, uint64_t pte) {
-    const uint64_t itir = 12ULL << 2; // PS = 12 (4 KiB), key = 0
+    const uint64_t itir = 12ULL << 2;
     asm volatile(
         "rsm psr.ic;; srlz.d;;\n"
         "mov cr.ifa = %0;;\n"
@@ -173,7 +192,8 @@ inline void tlb_insert_d(uint64_t va, uint64_t pte) {
 
 inline void tlb_purge_page(uint64_t va) {
     const uint64_t ps = 12ULL << 2;
-    asm volatile("ptc.l %0, %1;; srlz.d;; srlz.i" : : "r"(va & ~0xFFFULL), "r"(ps) : "memory");
+    // ptc.ga broadcasts the purge to all CPUs in SMP mode.
+    asm volatile("ptc.ga %0, %1;; srlz.d;; srlz.i" : : "r"(va & ~0xFFFULL), "r"(ps) : "memory");
 }
 
 // 16550 MMIO UART console
@@ -188,34 +208,38 @@ void console_write(const char* s, size_t n) {
 }
 
 void init_uart() {
-    mmio_w8(kUartBase + 1u, 0x00u); // Disable interrupts
-    mmio_w8(kUartBase + 3u, 0x80u); // DLAB=1
-    mmio_w8(kUartBase + 0u, 0x01u); // 115200 baud
     mmio_w8(kUartBase + 1u, 0x00u);
-    mmio_w8(kUartBase + 3u, 0x03u); // 8N1
-    mmio_w8(kUartBase + 2u, 0xC7u); // Enable FIFO
-    mmio_w8(kUartBase + 4u, 0x0Bu); // DTR|RTS|OUT2
+    mmio_w8(kUartBase + 3u, 0x80u);
+    mmio_w8(kUartBase + 0u, 0x01u);
+    mmio_w8(kUartBase + 1u, 0x00u);
+    mmio_w8(kUartBase + 3u, 0x03u);
+    mmio_w8(kUartBase + 2u, 0xC7u);
+    mmio_w8(kUartBase + 4u, 0x0Bu);
 }
 
-// Software 3-level page tables for Region 0 user space [0x10_0000_0000, 0x11_0000_0000) (4 GiB = 4 L2s)
+// Software 3-level page tables for Region 0 user space [0x10_0000_0000, 0x11_0000_0000)
 struct AspaceRec {
-    uint64_t l1_pa; // 4 KiB page holding 512 L2 pointers (only indices 0..3 used for 4 GiB)
+    uint64_t l1_pa;
+    uint32_t rid;
 };
 
 hal::AspaceRegistry<AspaceRec> g_aspaces;
-hal::AspaceId g_current_aspace = 0;
+hal::AspaceId g_current_aspace[kMaxCpus]{};
+uint32_t g_next_rid = 1u;
 const hal::KernelCallbacks* g_callbacks = nullptr;
 hal::MemRegion g_mem_regions[4];
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
+uint32_t g_cpu_count = 1u;
+void (*volatile g_ap_entry[kMaxCpus])(hal::CpuId){};
 
 uint64_t timer_now() {
-    return read_itc() / 1000ULL; // 1 GHz ITC -> microseconds
+    return read_itc(); // 1 GHz raw ar.itc ticks (matches timer_freq_hz = 1e9 for vDSO)
 }
 
-void timer_set_next(uint64_t us_from_now) {
-    const uint64_t delta = (us_from_now == 0 ? 1ULL : us_from_now) * 1000ULL;
-    write_itm(read_itc() + delta);
-    write_itv(kTimerVec); // Unmasked, vector = 0xEF
+void timer_set_next(uint64_t deadline) {
+    const uint64_t now = read_itc();
+    write_itm(deadline <= now ? now + 1000ULL : deadline);
+    write_itv(kTimerVec);
 }
 
 uint64_t rtc_read_epoch() {
@@ -236,7 +260,6 @@ bool irq_enable(hal::IrqId irq) {
     if (irq >= 24u) return false;
     const uint8_t vec = static_cast<uint8_t>(kIrqVecBase + irq);
     const uint32_t rte_reg = 0x10u + irq * 2u;
-    // Fixed delivery, active high, edge-triggered (level for PCI >= 16), unmasked, target CPU 0 (ID=0, EID=0)
     uint32_t lo = vec;
     if (irq >= 16u) lo |= (1u << 15); // level-triggered for PCI INTx
     iosapic_write_reg(rte_reg + 1u, 0u);
@@ -254,15 +277,19 @@ hal::AspaceId aspace_create() {
         return hal::kInvalidAspace;
     }
     __builtin_memset(reinterpret_cast<void*>(pa), 0, kPageSize);
+    uint32_t rid = __atomic_fetch_add(&g_next_rid, 1u, __ATOMIC_RELAXED) & 0xFFFFFFu;
+    if (rid == 0u) rid = __atomic_fetch_add(&g_next_rid, 1u, __ATOMIC_RELAXED) & 0xFFFFFFu;
     g_aspaces.get(id)->l1_pa = pa;
+    g_aspaces.get(id)->rid = rid;
     return id;
 }
 
 void aspace_destroy(hal::AspaceId id) {
     AspaceRec* rec = g_aspaces.get(id);
     if (!rec) return;
-    if (g_current_aspace == id) {
-        g_current_aspace = 0;
+    const uint32_t cpu = hw_cpu_id();
+    if (g_current_aspace[cpu] == id) {
+        g_current_aspace[cpu] = 0;
         write_rr0(0);
     }
     if (rec->l1_pa && g_callbacks && g_callbacks->free_pt_page) {
@@ -321,7 +348,8 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
     auto* l3 = reinterpret_cast<uint64_t*>(l2[i2]);
     l3[i3] = (flags == 0u) ? 0ULL : make_ia64_pte(pa, flags);
 
-    if (g_current_aspace == id) tlb_purge_page(va);
+    const uint32_t cpu = hw_cpu_id();
+    if (g_current_aspace[cpu] == id) tlb_purge_page(va);
     return true;
 }
 
@@ -359,9 +387,10 @@ bool aspace_query_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr* out_pa
 }
 
 void aspace_switch(hal::AspaceId id) {
-    if (id != 0 && !g_aspaces.get(id)) return;
-    g_current_aspace = id;
-    write_rr0(id);
+    AspaceRec* rec = (id != 0) ? g_aspaces.get(id) : nullptr;
+    if (id != 0 && !rec) return;
+    g_current_aspace[hw_cpu_id()] = id;
+    write_rr0(rec ? rec->rid : 0u);
 }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
@@ -382,7 +411,7 @@ void icache_sync(hal::PhysAddr pa, size_t len) {
 
 bool translate_user(hal::VirtAddr va, bool write, hal::PhysAddr* out_pa) {
     uint64_t pte = 0;
-    if (!lookup_pte(g_current_aspace, va, &pte)) return false;
+    if (!lookup_pte(g_current_aspace[hw_cpu_id()], va, &pte)) return false;
     const uint64_t ar = (pte >> 9) & 7ULL;
     if (write && ar != 2ULL && ar != 3ULL) return false;
     *out_pa = pte & ~0xFFFULL;
@@ -402,20 +431,46 @@ bool copy_to_user(hal::VirtAddr dst, const void* src, size_t len) {
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame64*>(ctx->storage);
     __builtin_memset(f, 0, sizeof(*f));
+    __builtin_memset(ctx->fpu, 0, sizeof(ctx->fpu));
     f->rse_buf_pa = reinterpret_cast<uintptr_t>(ctx->rse_buf);
+    f->fpu_pa = reinterpret_cast<uintptr_t>(ctx->fpu);
     f->ipsr = kPsrIc | kPsrI | kPsrDt | kPsrRt | kPsrIt | kPsrCpl3 | kPsrBn;
-    f->iip = entry;
-    f->ifs = 0;
     f->fpsr = kFpsrDefault;
     f->pr = 1; // p0 is always 1
-    f->r[8] = arg0;
     f->r[12] = (user_sp - 16ULL) & ~15ULL;
-    // RSE backing store grows upward from the bottom of the mapped stack VMA.
+    // RSE backing store grows upward from the bottom of the mapped stack VMA (512-byte aligned).
     const uint64_t bsp = (user_sp >= kUserStackLow) ? kUserStackLow : ((user_sp - 0x4000ULL) & ~511ULL);
     f->user_bsp = bsp;
     f->user_bspstore = bsp;
     f->user_rnat = 0;
     f->user_rsc = 3ULL | (3ULL << 2); // enforced lazy, PL=3
+
+    // Distinguish raw ELF entry (_ia64_start in executable .text) from C/C++ function pointers
+    // (pthread_create / sigaction) which point to a 16-byte Official Procedure Descriptor in .data/.opd.
+    hal::PhysAddr epa = 0;
+    uint32_t efl = 0;
+    const hal::AspaceId cur_as = g_current_aspace[hw_cpu_id()];
+    if (cur_as != 0 && aspace_query_page(cur_as, entry, &epa, &efl) && (efl & hal::kMapExec) == 0) {
+        uint64_t opd[2] = {0, 0};
+        if (copy_from_user(opd, entry, sizeof(opd)) && opd[0] != 0) {
+            f->iip = opd[0];
+            f->r[1] = opd[1];
+            // Pre-seed r32 = arg0 in the dirty RSE partition (IFS.v=1, CFM.sof=1).
+            __builtin_memcpy(ctx->rse_buf, &arg0, sizeof(arg0));
+            f->ndirty = 8u;
+            f->k_bsp_end = f->rse_buf_pa + 8u;
+            f->k_rnat = 0;
+            f->ifs = (1ULL << 63) | 1ULL;
+            ctx->fpu_valid = 0;
+            ctx->step = false;
+            ctx->tls = 0;
+            return;
+        }
+    }
+
+    f->iip = entry;
+    f->ifs = 0;
+    f->r[8] = arg0;
     f->ndirty = 0;
     ctx->fpu_valid = 0;
     ctx->step = false;
@@ -435,8 +490,16 @@ hal::Word ctx_get_tls(const hal::TaskContext* ctx) {
     return reinterpret_cast<const TrapFrame64*>(ctx->storage)->r[13];
 }
 
-void ctx_store(hal::TaskContext*) {}
-void ctx_load(const hal::TaskContext*) {}
+void ctx_store(hal::TaskContext* ctx) {
+    if (!ctx) return;
+    ia64_fpu_save(ctx->fpu);
+    ctx->fpu_valid = 1;
+}
+
+void ctx_load(const hal::TaskContext* ctx) {
+    if (!ctx || !ctx->fpu_valid) return;
+    ia64_fpu_load(ctx->fpu);
+}
 
 constexpr hal::RegDesc kRegs[] = {
     {"ip",   offsetof(TrapFrame64, iip),   8, hal::RegRole::kPc},
@@ -463,22 +526,36 @@ bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
     return hal::ctx_set_reg_from_table(kRegs, sizeof(kRegs) / sizeof(kRegs[0]), ctx, idx, value);
 }
 
+void ctx_set_step(hal::TaskContext* ctx, bool on) {
+    auto* f = reinterpret_cast<TrapFrame64*>(ctx->storage);
+    f->ipsr = on ? (f->ipsr | kPsrSs) : (f->ipsr & ~kPsrSs);
+    ctx->step = on;
+}
+
 void task_grant_io(hal::TaskContext*) {}
 
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
+    const uint32_t cpu = hw_cpu_id();
     if (ctx) {
         auto* f = reinterpret_cast<TrapFrame64*>(ctx->storage);
-        // Ensure rse_buf_pa always points to this TaskContext's own rse_buf (handles fork copies!).
-        f->rse_buf_pa = reinterpret_cast<uintptr_t>(ctx->rse_buf);
-        g_current_task = f;
+        // Keep rse_buf_pa pointing to this TaskContext's own rse_buf (handles fork copies).
+        const uint64_t new_buf = reinterpret_cast<uintptr_t>(ctx->rse_buf);
+        if (f->rse_buf_pa != new_buf) {
+            if (f->ndirty != 0 && f->k_bsp_end >= f->rse_buf_pa) {
+                f->k_bsp_end = new_buf + (f->k_bsp_end - f->rse_buf_pa);
+            }
+            f->rse_buf_pa = new_buf;
+        }
+        f->fpu_pa = reinterpret_cast<uintptr_t>(ctx->fpu);
+        g_current_task[cpu] = f;
     } else {
-        g_current_task = nullptr;
+        g_current_task[cpu] = nullptr;
     }
     if (aspace != hal::kInvalidAspace) aspace_switch(aspace);
 }
 
 [[noreturn]] void task_run_current() {
-    hal_enter_user_mode_asm(g_current_task);
+    hal_enter_user_mode_asm(g_current_task[hw_cpu_id()]);
 }
 
 uint32_t pci_read32(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t reg) {
@@ -495,13 +572,24 @@ void pci_write32(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t reg, uint32_t va
     mmio_w32(addr, val);
 }
 
-hal::CpuId current_cpu_id() { return 0; }
-const char* cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return "unsupported"; }
-void ipi_send(hal::CpuId) {}
+hal::CpuId current_cpu_id() { return hw_cpu_id(); }
+
+void ipi_send(hal::CpuId target) {
+    if (target >= g_cpu_count) return;
+    // Local SAPIC IPI: target ID in bits[19:12], delivery=0 (INT), vector=kIpiVec.
+    mmio_w64(kLocalSapicBase | (static_cast<uint64_t>(target) << 12), kIpiVec);
+}
+
+const char* cpu_start(hal::CpuId cpu, void (*entry)(hal::CpuId)) {
+    if (cpu == 0 || cpu >= g_cpu_count || !entry) return "invalid cpu";
+    __atomic_store_n(&g_ap_entry[cpu], entry, __ATOMIC_RELEASE);
+    ipi_send(cpu);
+    return nullptr;
+}
+
 void cpu_idle() { asm volatile("hint @pause"); }
 
 void wait_for_interrupt() {
-    // Enable interrupts briefly so pending ITC/IOSAPIC interrupts fire.
     asm volatile("ssm psr.i;; srlz.d;; hint @pause;; rsm psr.i;; srlz.d" : : : "memory");
 }
 
@@ -511,7 +599,6 @@ void wait_for_interrupt() {
 }
 
 [[noreturn]] void shutdown() {
-    // ACPI PM1a_CNT S5 sleep (SLP_TYP=5, SLP_EN=1)
     mmio_w16(kPciIoBase + kAcpiPmIoBase + 0x04u, 0x3400u);
     halt();
 }
@@ -528,32 +615,49 @@ void print_hex64(uint64_t v) {
 
 } // namespace
 
+extern "C" [[noreturn]] void hal_ap_main(uint32_t cpu) {
+    if (cpu < kMaxCpus) {
+        g_kern_trap_frame[cpu].rse_buf_pa = reinterpret_cast<uintptr_t>(g_kern_rse_buf[cpu]);
+    }
+    write_tpr(0);
+    write_itv(1ULL << 16);
+    write_rr0(0);
+    for (;;) {
+        auto fn = __atomic_load_n(&g_ap_entry[cpu], __ATOMIC_ACQUIRE);
+        if (fn) fn(cpu);
+        asm volatile("hint @pause");
+    }
+}
+
 extern "C" TrapFrame64* hal_trap_dispatch(TrapFrame64* frame, uint64_t vec) {
+    const uint32_t cpu = hw_cpu_id();
     const bool from_user = ((frame->ipsr >> 32) & 3u) == 3u;
 
     // Alternate ITLB / DTLB Miss: fast software refill from current aspace page table.
     if (from_user && (vec == 0x0C00u || vec == 0x1000u)) {
         uint64_t pte = 0;
-        if (lookup_pte(g_current_aspace, frame->ifa, &pte)) {
+        if (lookup_pte(g_current_aspace[cpu], frame->ifa, &pte)) {
             if (vec == 0x0C00u) tlb_insert_i(frame->ifa, pte);
             else tlb_insert_d(frame->ifa, pte);
-            return g_current_task ? g_current_task : frame;
+            return g_current_task[cpu] ? g_current_task[cpu] : frame;
         }
-        // Unmapped user page: let kernel demand-page or fault the task.
         if (g_callbacks && g_callbacks->on_user_fault) {
             g_callbacks->on_user_fault(vec, frame->iip, frame->ifa & ~0xFFFULL);
-            if (g_current_task) return g_current_task;
+            if (g_current_task[cpu]) return g_current_task[cpu];
         }
         halt();
     }
 
-    // External Interrupt (ITC Timer or IOSAPIC IRQ).
+    // External Interrupt (ITC Timer, IPI, or IOSAPIC IRQ).
     if (vec == 0x3000u) {
         const uint64_t ivr = read_ivr() & 0xFFu;
-        if (ivr != 0x0Fu) { // 0x0F = spurious
+        if (ivr != 0x0Fu) {
             if (ivr == kTimerVec) {
                 write_eoi();
                 if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+            } else if (ivr == kIpiVec) {
+                write_eoi();
+                if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(cpu);
             } else if (ivr >= kIrqVecBase && ivr < kIrqVecBase + 24u) {
                 const uint32_t irq = static_cast<uint32_t>(ivr - kIrqVecBase);
                 write_eoi();
@@ -563,12 +667,11 @@ extern "C" TrapFrame64* hal_trap_dispatch(TrapFrame64* frame, uint64_t vec) {
                 write_eoi();
             }
         }
-        return (from_user && g_current_task) ? g_current_task : frame;
+        return (from_user && g_current_task[cpu]) ? g_current_task[cpu] : frame;
     }
 
     // Syscall: break 0x80000 (vec == 0x2C00 && iim == 0x80000).
     if (from_user && vec == 0x2C00u && frame->iim == 0x80000u) {
-        // Advance past the break instruction slot in the 3-slot bundle.
         const uint64_t ri = (frame->ipsr >> 41) & 3u;
         if (ri < 2u) {
             frame->ipsr = (frame->ipsr & ~(3ULL << 41)) | ((ri + 1u) << 41);
@@ -578,15 +681,30 @@ extern "C" TrapFrame64* hal_trap_dispatch(TrapFrame64* frame, uint64_t vec) {
         }
         if (g_callbacks && g_callbacks->on_syscall) {
             const intptr_t res = g_callbacks->on_syscall(frame->r[15], frame->r[16], frame->r[17], frame->r[18]);
-            if (g_current_task == frame) frame->r[8] = static_cast<uint64_t>(res);
-        } else if (g_current_task == frame) {
+            if (g_current_task[cpu] == frame) frame->r[8] = static_cast<uint64_t>(res);
+        } else if (g_current_task[cpu] == frame) {
             frame->r[8] = static_cast<uint64_t>(-1);
         }
-        return g_current_task ? g_current_task : frame;
+        return g_current_task[cpu] ? g_current_task[cpu] : frame;
+    }
+
+    // User debugger breakpoint (break 0) or hardware single-step trap (PSR.ss, vec == 0x6000).
+    if (from_user && g_callbacks && g_callbacks->on_debug_trap) {
+        if (vec == 0x2C00u && frame->iim == 0u) {
+            if (g_callbacks->on_debug_trap(hal::DebugTrap::kBreakpoint)) {
+                return g_current_task[cpu] ? g_current_task[cpu] : frame;
+            }
+        } else if (vec == 0x6000u) {
+            if (g_callbacks->on_debug_trap(hal::DebugTrap::kStep)) {
+                return g_current_task[cpu] ? g_current_task[cpu] : frame;
+            }
+        }
     }
 
     if (!from_user) {
-        console_write("[ia64] KERNEL TRAP vec=0x", 25);
+        console_write("[ia64] KERNEL TRAP cpu=", 23);
+        console_putc(static_cast<char>('0' + cpu));
+        console_write(" vec=0x", 7);
         print_hex64(vec);
         console_write(" iip=0x", 7);
         print_hex64(frame->iip);
@@ -604,25 +722,30 @@ extern "C" TrapFrame64* hal_trap_dispatch(TrapFrame64* frame, uint64_t vec) {
 
     if (g_callbacks && g_callbacks->on_user_fault) {
         g_callbacks->on_user_fault(vec, frame->iip, frame->ifa & ~0xFFFULL);
-        if (g_current_task) return g_current_task;
+        if (g_current_task[cpu]) return g_current_task[cpu];
     }
     halt();
 }
 
 extern "C" [[noreturn]] void hal_main() {
-    g_kern_trap_frame.rse_buf_pa = reinterpret_cast<uintptr_t>(g_kern_rse_buf);
+    for (uint32_t i = 0; i < kMaxCpus; ++i) {
+        g_kern_trap_frame[i].rse_buf_pa = reinterpret_cast<uintptr_t>(g_kern_rse_buf[i]);
+    }
     init_uart();
-    write_tpr(0);           // Accept all interrupt priorities
-    write_itv(1ULL << 16);  // Mask timer until kernel arms it
+    write_tpr(0);
+    write_itv(1ULL << 16);
     write_rr0(0);
 
-    // Read RAM size from QEMU ia64-vpc firmware handoff struct at 0xFF000.
+    // Read RAM size & CPU count from QEMU ia64-vpc firmware handoff struct at 0xFF000.
     uint64_t ram_size = 256ULL * 1024 * 1024;
+    g_cpu_count = 1u;
     if (mmio_r64(kFwHandoffAddr) == kFwHandoffMagic) {
         const uint64_t reported = mmio_r64(kFwHandoffAddr + 16u);
         if (reported >= 64ULL * 1024 * 1024) ram_size = reported;
+        const uint64_t cpus = mmio_r64(kFwHandoffAddr + 64u);
+        if (cpus >= 1u && cpus <= kMaxCpus) g_cpu_count = static_cast<uint32_t>(cpus);
     }
-    if (ram_size > 0x80000000ULL) ram_size = 0x80000000ULL; // Low RAM cap (2 GiB)
+    if (ram_size > 0x80000000ULL) ram_size = 0x80000000ULL;
 
     const uint64_t k_end = (reinterpret_cast<uint64_t>(_kernel_end) + 0xFFFFFULL) & ~0xFFFFFULL;
     g_mem_regions[0] = hal::MemRegion{
@@ -662,6 +785,7 @@ extern "C" [[noreturn]] void hal_main() {
         .ctx_load = ctx_load,
         .ctx_reg = ctx_reg,
         .ctx_set_reg = ctx_set_reg,
+        .ctx_set_step = ctx_set_step,
         .task_grant_io = task_grant_io,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
@@ -685,14 +809,14 @@ extern "C" [[noreturn]] void hal_main() {
         .boot_cpu_id = 0,
         .page_size = kPageSize,
         .platform_blob = 0,
-        .timer_freq_hz = 1000000ULL, // timer_now() is in microseconds
+        .timer_freq_hz = 1000000000ULL, // 1 GHz ar.itc (enables lock-free vDSO clock)
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
         .mem_regions = g_mem_regions,
         .mem_region_count = 1,
         .modules = g_boot_modules,
         .module_count = mod_count,
-        .cpu_count = 1,
+        .cpu_count = g_cpu_count,
         .idle_ticks = true,
         .console_kind = abi::kConsole16550Mmio,
         .console_io_port = 0,

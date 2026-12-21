@@ -1,33 +1,6 @@
-/* IA-64 32 KiB Interruption Vector Table (IVT) and Trap Entry/Exit */
+/* IA-64 32 KiB Interruption Vector Table (IVT), SMP Trap Entry/Exit, and FPU Save/Restore */
 /* Copyright (C) 2026 René Rebe <rene@exactco.de> */
 /* SPDX-License-Identifier: GPL-2.0-only */
-
-/*
- * TrapFrame64 layout (must match hal/ia64/vpc/hal.cc):
- *   0x000..0x0F8: r[0..31]      (32 * 8 = 256 bytes; r[16..31] are bank-1 regs)
- *   0x100..0x138: b[0..7]       (8 * 8 = 64 bytes)
- *   0x140: pr
- *   0x148: ipsr
- *   0x150: iip
- *   0x158: ifs
- *   0x160: ifa
- *   0x168: isr
- *   0x170: iim
- *   0x178: pfs
- *   0x180: unat
- *   0x188: ccv
- *   0x190: lc
- *   0x198: ec
- *   0x1A0: fpsr
- *   0x1A8: user_rsc
- *   0x1B0: user_bsp
- *   0x1B8: user_bspstore
- *   0x1C0: user_rnat
- *   0x1C8: ndirty
- *   0x1D0: k_bsp_end
- *   0x1D8: k_rnat
- *   0x1E0: rse_buf_pa           (512-byte-aligned physical buffer inside TaskContext::rse_buf)
- */
 
 #define TF_R(n)          ((n) * 8)
 #define TF_B(n)          (0x100 + (n) * 8)
@@ -52,6 +25,8 @@
 #define TF_K_BSP_END     0x1D0
 #define TF_K_RNAT        0x1D8
 #define TF_RSE_BUF_PA    0x1E0
+#define TF_FPU_PA        0x1E8
+#define TF_SIZE          0x200
 
     .section .text.ivt, "ax"
     .align 32768
@@ -100,7 +75,7 @@ ia64_ivt:
     .org ia64_ivt + 0x8000
 
 /*
- * Common trap entry: PSR.ic=0, PSR.i=0, PSR.dt=0, PSR.rt=0, PSR.it=0, PSR.bn=0.
+ * Common trap entry: PSR.ic=0, PSR.i=0, PSR.bn=0.
  * Bank-0 r16 = vector ID. All other bank-0 r17..r31 are free scratch.
  */
     .section .text, "ax"
@@ -109,7 +84,6 @@ ia64_ivt:
     .type ia64_trap_common, @function
     .proc ia64_trap_common
 ia64_trap_common:
-    /* Save predicate registers and interruption CRs into bank-0 regs before switching to physical mode. */
     mov r17 = pr
     cover
     ;;
@@ -132,20 +106,33 @@ ia64_trap_common:
     ;;
 
 ia64_trap_phys:
+    /* Compute cpu_id = (cr.lid >> 24) & 3 into r31. */
+    mov r31 = cr.lid
+    ;;
+    extr.u r31 = r31, 24, 2
+    ;;
     /* Check if interrupted from user mode (CPL == 3, saved ipsr in r18 bits[33:32]). */
     extr.u r26 = r18, 32, 2
     ;;
     cmp.eq p6, p7 = 3, r26
     ;;
-    /* Select TrapFrame64* into r20: g_current_task (user) or g_kern_trap_frame (kernel). */
+    /* Compute g_current_task[cpu] or g_kern_trap_frame[cpu] into r20. */
+(p6) shl r27 = r31, 3           /* cpu * 8 */
 (p6) movl r21 = g_current_task
+(p7) shl r27 = r31, 9           /* cpu * 512 (TF_SIZE) */
 (p7) movl r20 = g_kern_trap_frame
+    ;;
+(p6) add r21 = r21, r27
+(p7) add r20 = r20, r27
     ;;
 (p6) ld8 r20 = [r21]
     ;;
     cmp.eq p8, p9 = r0, r20
     ;;
+(p8) shl r27 = r31, 9
 (p8) movl r20 = g_kern_trap_frame
+    ;;
+(p8) add r20 = r20, r27
     ;;
 
     /* Save r1..r15 into TrapFrame64 (use r21 as pointer). */
@@ -222,7 +209,7 @@ ia64_trap_phys:
     bsw.0
     ;;
 
-    /* Save branch registers b0..b7 (use r26 as temp; r18,r19,r22..r25 hold saved CRs!). */
+    /* Save branch registers b0..b7 (r26 = temp; r18,r19,r22..r25 hold saved CRs, r31 = cpu). */
     adds r21 = TF_B(0), r20
     mov r26 = b0
     ;;
@@ -250,7 +237,7 @@ ia64_trap_phys:
     st8 [r21] = r26, 8
     ;;
 
-    /* Save pr (r17) and original interruption CRs (r18=ipsr, r19=iip, r22=ifs, r23=ifa, r24=isr, r25=iim). */
+    /* Save pr (r17) and original interruption CRs. */
     st8 [r21] = r17, 8          /* TF_PR */
     ;;
     st8 [r21] = r18, 8          /* TF_IPSR */
@@ -326,8 +313,26 @@ ia64_trap_phys:
     st8 [r21] = r30, 8          /* TF_K_RNAT */
     ;;
 
-    /* Switch to kernel trap RSE backing store & stack, enable PSR.ic and bank 1. */
-    movl r28 = _trap_bsp_base
+    /* Save lower FP registers f2..f31 (480 bytes) into frame->fpu_pa before kernel C++ runs. */
+    adds r28 = TF_FPU_PA, r20
+    ;;
+    ld8 r28 = [r28]
+    ;;
+    cmp.eq p6, p7 = r0, r28
+    ;;
+(p6) br.cond.dpnt.few 2f
+    ;;
+    .irp n, 2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    stf.spill [r28] = f\n, 16
+    ;;
+    .endr
+2:
+
+    /* Switch to per-CPU kernel trap RSE backing store & stack, enable PSR.ic and bank 1. */
+    shl r27 = r31, 15           /* cpu * 32 KiB */
+    movl r28 = _trap_bsp_bases
+    ;;
+    add r28 = r28, r27
     ;;
     mov ar.bspstore = r28
     ;;
@@ -335,10 +340,14 @@ ia64_trap_phys:
     mov r29 = 3                 /* RSC.mode = 3 (enforced lazy) */
     ;;
     mov ar.rsc = r29
-    movl r12 = _trap_stack_top
+    shl r27 = r31, 16           /* cpu * 64 KiB */
+    movl r12 = _trap_stack_bases
     movl r1 = __gp
     ;;
-    adds r12 = -16, r12
+    add r12 = r12, r27
+    mov r27 = 0xFFF0
+    ;;
+    add r12 = r12, r27          /* _trap_stack_bases + (cpu + 1) * 64 KiB - 16 */
     mov r8 = r20                /* pass frame in unbanked r8 */
     mov r9 = r16                /* pass vector in unbanked r9 */
     ;;
@@ -357,7 +366,6 @@ ia64_trap_phys:
     ;;
     br.call.sptk.many b0 = hal_trap_dispatch
     ;;
-    /* hal_trap_dispatch returns TrapFrame64* to resume in r8. */
     mov r32 = r8
     ;;
     br.sptk.many hal_enter_user_mode_asm
@@ -367,14 +375,12 @@ ia64_trap_phys:
 
 /*
  * [[noreturn]] void hal_enter_user_mode_asm(TrapFrame64* frame)
- * Restores all state (including RSE dirty partition) from frame and executes rfi.
  */
     .align 16
     .global hal_enter_user_mode_asm
     .type hal_enter_user_mode_asm, @function
     .proc hal_enter_user_mode_asm
 hal_enter_user_mode_asm:
-    /* Move frame ptr to unbanked r14 and clear CFM.sof=0 (required before loadrs). */
     mov r14 = r32
     ;;
     alloc r2 = ar.pfs, 0, 0, 0, 0
@@ -504,6 +510,28 @@ hal_enter_user_mode_asm:
     mov pr = r22, -1
     ;;
 
+    /* Restore lower FP registers f2..f31 (480 bytes) from frame->fpu_pa. */
+    adds r28 = TF_FPU_PA, r20
+    ;;
+    ld8 r28 = [r28]
+    ;;
+    cmp.eq p6, p7 = r0, r28
+    ;;
+(p6) br.cond.dpnt.few 3f
+    ;;
+    .irp n, 2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    ldf.fill f\n = [r28], 16
+    ;;
+    .endr
+3:
+    /* Re-restore predicate registers (clobbered by cmp.eq above). */
+    adds r21 = TF_PR, r20
+    ;;
+    ld8 r22 = [r21]
+    ;;
+    mov pr = r22, -1
+    ;;
+
     /* Restore bank-1 r16..r31 using unbanked r14 as pointer. */
     adds r14 = TF_R(16), r20
     ;;
@@ -544,7 +572,7 @@ hal_enter_user_mode_asm:
     bsw.0
     ;;
 
-    /* Restore unbanked r1..r15 (still in bank 0, so r20/r21 are safe!). */
+    /* Restore unbanked r1..r15. */
     adds r21 = TF_R(1), r20
     ;;
     ld8 r1 = [r21], 8
@@ -582,3 +610,45 @@ hal_enter_user_mode_asm:
     ;;
     .endp hal_enter_user_mode_asm
     .size hal_enter_user_mode_asm, . - hal_enter_user_mode_asm
+
+/*
+ * void ia64_fpu_save(uint8_t* dst) — spills upper f32..f127 (96 * 16 = 1536 bytes) at dst+480
+ */
+    .align 16
+    .global ia64_fpu_save
+    .type ia64_fpu_save, @function
+    .proc ia64_fpu_save
+ia64_fpu_save:
+    alloc r2 = ar.pfs, 1, 0, 0, 0
+    ;;
+    adds r14 = 480, r32
+    ;;
+    .irp n, 32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127
+    stf.spill [r14] = f\n, 16
+    ;;
+    .endr
+    br.ret.sptk.many b0
+    ;;
+    .endp ia64_fpu_save
+    .size ia64_fpu_save, . - ia64_fpu_save
+
+/*
+ * void ia64_fpu_load(const uint8_t* src) — fills upper f32..f127 (96 * 16 = 1536 bytes) from src+480
+ */
+    .align 16
+    .global ia64_fpu_load
+    .type ia64_fpu_load, @function
+    .proc ia64_fpu_load
+ia64_fpu_load:
+    alloc r2 = ar.pfs, 1, 0, 0, 0
+    ;;
+    adds r14 = 480, r32
+    ;;
+    .irp n, 32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,69,70,71,72,73,74,75,76,77,78,79,80,81,82,83,84,85,86,87,88,89,90,91,92,93,94,95,96,97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127
+    ldf.fill f\n = [r14], 16
+    ;;
+    .endr
+    br.ret.sptk.many b0
+    ;;
+    .endp ia64_fpu_load
+    .size ia64_fpu_load, . - ia64_fpu_load

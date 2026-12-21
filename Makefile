@@ -223,13 +223,13 @@ else ifeq ($(ARCH),ia64)
   OBJCOPY     := $(IA64_PREFIX)objcopy
   TRIPLE      := ia64-unknown-none-elf
   USER_TRIPLE := ia64-unknown-none-elf
-  ARCHFLAGS       := -G 0 -mno-sdata -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  ARCHFLAGS       := -G 0 -mno-sdata -mfixed-range=f32-f127 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
   USER_AFLAGS     := -G 0 -mno-sdata -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
   USER_PIE_AFLAGS := -G 0 -mno-sdata -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
   USER_LD     := user/user_ia64.ld
   RIVR_TARGET :=
   QEMU        ?= /tmp/qemu-ia64-build/qemu-system-ia64
-  QEMUFLAGS   := -machine ia64-vpc -nographic -m 256M
+  QEMUFLAGS   := -machine ia64-vpc -smp 2 -nographic -m 256M -nic user,model=e1000
 else
   $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc, sparc64, ia64)
 endif

@@ -855,7 +855,7 @@ static uintptr_t ld_tls_init(uintptr_t at) {
         if (m.tls_filesz > 0) mcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(m.tls_image), m.tls_filesz);
     }
     return tp;
-#elif defined(__aarch64__) || defined(__arm__) || defined(__riscv)
+#elif defined(__aarch64__) || defined(__arm__) || defined(__riscv) || defined(__ia64__)
     const uintptr_t tp = at;
     mzero(reinterpret_cast<void*>(at), align_up(g_static_tls_total, kTlsAlign) + kTlsAlign);
     for (size_t i = 0; i < g_mod_count; ++i) {
@@ -1023,6 +1023,37 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             return true;
         }
         case 1030u: { // R_AARCH64_TLS_TPREL64
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv + A);
+            return true;
+        }
+        default: break;
+    }
+#elif defined(__ia64__)
+    switch (r_type) {
+        case 0x6fu: // R_IA64_REL64LSB
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
+            return true;
+        case 0x27u: // R_IA64_DIR64LSB
+        case 0x47u: { // R_IA64_FPTR64LSB
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 0x87u: { // R_IA64_IPLTLSB (16-byte function descriptor: { code_addr, gp })
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            if (!resolve(false, &s, &sm, nullptr)) return false;
+            where[0] = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            where[1] = sm ? sm->base : m.base;
+            return true;
+        }
+        case 0x97u: { // R_IA64_TPREL64LSB
             uintptr_t s = 0;
             const Module* sm = nullptr;
             const ElfSym* sym = nullptr;

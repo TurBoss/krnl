@@ -65,7 +65,7 @@ struct alignas(64) TaskContext {
 struct alignas(512) TaskContext {
     uint8_t storage[640];
     alignas(512) uint8_t rse_buf[1536];
-    alignas(16) uint8_t fpu[544];
+    alignas(16) uint8_t fpu[2048]; // f2..f127 (126 * 16 = 2016 bytes)
 #else
 struct alignas(16) TaskContext {
     uint8_t storage[320];

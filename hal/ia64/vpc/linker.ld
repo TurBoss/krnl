@@ -45,16 +45,16 @@ SECTIONS
         *(.sbss .sbss.* .gnu.linkonce.sb.*)
         *(.bss .bss.* .lbss .lbss.* .gnu.linkonce.b.* COMMON)
         . = ALIGN(4096);
-        _boot_bsp_base = .;
-        . += 0x8000;
-        _boot_stack_bottom = .;
-        . += 0x10000;
-        _boot_stack_top = .;
-        _trap_bsp_base = .;
-        . += 0x8000;
-        _trap_stack_bottom = .;
-        . += 0x10000;
-        _trap_stack_top = .;
+        /* Per-CPU boot stacks & RSE backing stores (4 CPUs: 32 KiB BSP + 64 KiB stack each) */
+        _boot_bsp_bases = .;
+        . += 4 * 0x8000;
+        _boot_stack_bases = .;
+        . += 4 * 0x10000;
+        /* Per-CPU trap stacks & RSE backing stores (4 CPUs: 32 KiB BSP + 64 KiB stack each) */
+        _trap_bsp_bases = .;
+        . += 4 * 0x8000;
+        _trap_stack_bases = .;
+        . += 4 * 0x10000;
     }
     . = ALIGN(4096);
     _bss_end = .;

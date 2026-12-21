@@ -144,7 +144,7 @@ inline VU unorm(VF f, uint32_t max) {
     const VD d = __builtin_convertvector(vsat(f), VD) * static_cast<double>(max) + 0.5;
     return reinterpret_cast<VU>(__builtin_convertvector(d, VI));
 #else
-    return {unorm(f[0], max), unorm(f[1], max), unorm(f[2], max), unorm(f[3], max)};
+    return VU{unorm(f[0], max), unorm(f[1], max), unorm(f[2], max), unorm(f[3], max)};
 #endif
 }
 inline uint32_t unorm24(float f) { return unorm(f, 16777215u); }
