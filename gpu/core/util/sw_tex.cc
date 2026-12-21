@@ -432,6 +432,18 @@ void init_unit(TexStage& ts, uint32_t un) {
     for (uint32_t l = 0; l < u.levels; ++l) quads = quads && u.lv[l].ok;
     for (int k = 0; k < 2; ++k) quads = quads && u.wrap[k] != PipeWrap::kClamp && u.wrap[k] != PipeWrap::kClampToBorder;
     u.quad = quads ? fn.quad : nullptr;
+    for (int r = 0; r < 2; ++r)
+        for (int l = 0; l < 2; ++l) u.jit_tex[r][l] = nullptr;
+    if (quads) {
+        const bool rect = t.target == abi::PipeTexTarget::kRect;
+        const bool want_lin_mag = b.samp.mag == PipeFilter::kLinear;
+        const bool want_lin_min = b.samp.min == PipeFilter::kLinear;
+        u.jit_tex[rect][want_lin_mag] =
+            reinterpret_cast<void*>(detail::jit_rop::lookup_tex2d(t.fmt, want_lin_mag, u.wrap[0], u.wrap[1], rect));
+        if (want_lin_min != want_lin_mag)
+            u.jit_tex[rect][want_lin_min] =
+                reinterpret_cast<void*>(detail::jit_rop::lookup_tex2d(t.fmt, want_lin_min, u.wrap[0], u.wrap[1], rect));
+    }
 }
 
 // Cube face (0..5 = +X -X +Y -Y +Z -Z) and its normalized coordinates for direction d.
@@ -728,7 +740,7 @@ void tex_sample(void* stage, const TexReq& q) {
                 lod = (r2 > 0.0f ? 0.5f * fm::log2(r2) : -128.0f) + u.samp.lod_bias;
             }
             const bool lin = (lod <= 0.0f ? u.samp.mag : u.samp.min) == PipeFilter::kLinear;
-            if (detail::jit_rop::Tex2dFn tfn = detail::jit_rop::lookup_tex2d(u.tex.fmt, lin, u.wrap[0], u.wrap[1], rect)) {
+            if (auto tfn = reinterpret_cast<detail::jit_rop::Tex2dFn>(u.jit_tex[rect][lin])) {
                 if (u.samp.mip == PipeMipFilter::kNone || u.base_level == u.last_level) {
                     alignas(16) float out4[16];
                     detail::jit_rop::Tex2dArgs ta{u.base + b0.off, b0.w, b0.h, b0.pitch, u4, v4, out4};

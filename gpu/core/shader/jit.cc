@@ -34,9 +34,6 @@ using EntryFn = void (*)(RunCtx* ctx);
 // Host helper callbacks bound via JitSym (works with -DRIVR_NO_DLOPEN on all targets).
 extern "C" {
 
-static void gpu_jit_rsq4(float* dst, const float* src) {
-    for (int i = 0; i < 4; ++i) dst[i] = fmath::rsqrt(src[i]);
-}
 static void gpu_jit_exp2_4(float* dst, const float* src) {
     for (int i = 0; i < 4; ++i) dst[i] = fmath::exp2(src[i]);
 }
@@ -63,9 +60,6 @@ static void gpu_jit_trunc4(float* dst, const float* src) {
 }
 static void gpu_jit_round4(float* dst, const float* src) {
     for (int i = 0; i < 4; ++i) dst[i] = fmath::round_even(src[i]);
-}
-static void gpu_jit_sign4(float* dst, const float* src) {
-    for (int i = 0; i < 4; ++i) dst[i] = src[i] > 0.0f ? 1.0f : src[i] < 0.0f ? -1.0f : 0.0f;
 }
 static void gpu_jit_pow4(float* dst, const float* a, const float* b) {
     for (int i = 0; i < 4; ++i) dst[i] = fmath::pow(a[i], b[i]);
@@ -304,8 +298,8 @@ static void gpu_jit_store_rel(RunCtx* ctx, uint32_t g, uint32_t exec4, uint64_t 
 } // extern "C"
 
 struct HelperIds {
-    u32 rsq4 = 0, exp2_4 = 0, log2_4 = 0, sin4 = 0, cos4 = 0;
-    u32 floor4 = 0, ceil4 = 0, fract4 = 0, trunc4 = 0, round4 = 0, sign4 = 0;
+    u32 exp2_4 = 0, log2_4 = 0, sin4 = 0, cos4 = 0;
+    u32 floor4 = 0, ceil4 = 0, fract4 = 0, trunc4 = 0, round4 = 0;
     u32 pow4 = 0, u2f4 = 0, f2i4 = 0, f2u4 = 0;
     u32 idiv4 = 0, udiv4 = 0, imod4 = 0, umod4 = 0, shl4 = 0, ishr4 = 0, ushr4 = 0;
     u32 ddx4 = 0, ddy4 = 0, tex = 0, mem = 0, emit = 0, interp = 0;
@@ -1304,7 +1298,20 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
             case gpu::shader::Op::kFract:
                 writeF = true;
                 for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) resF[c] = callUnaryF(H.fract4, fetchF(in.src[0], c, mods));
+                    if (dm >> c & 1) {
+                        const Lane4 x = fetchF(in.src[0], c, mods);
+                        if (has_fround && !use_vec) {
+                            Lane4 r;
+                            for (int l = 0; l < 4; ++l) {
+                                ::Inst* ri = f->newInst(::Op::FRound, IT_F32, B.bb, IRFunc::zeroLoc, x.v[l]);
+                                ri->imm = FR_FLOOR;
+                                r.v[l] = B.op2(::Op::FSub, IT_F32, x.v[l], B.add(ri));
+                            }
+                            resF[c] = r;
+                        } else {
+                            resF[c] = callUnaryF(H.fract4, x);
+                        }
+                    }
                 break;
             case gpu::shader::Op::kSign:
                 writeF = true;
@@ -1536,9 +1543,27 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 writeI = true;
                 for (uint32_t c = 0; c < 4; ++c)
                     if (dm >> c & 1) {
-                        B.storeF(scratchA, fetchF(in.src[0], c, false));
-                        B.callN(H.f2i4, {scratchR, scratchA});
-                        resI[c] = B.loadI(scratchR);
+                        const Lane4 x = fetchF(in.src[0], c, false);
+                        if (use_vec) {
+                            const Lane4 loF = B.splatF(B.cf32(-2147483648.0f));
+                            const Lane4 hiF = B.splatF(B.cf32(2147483648.0f));
+                            const Lane4 maxSafeF = B.splatF(B.cf32(2147483520.0f));
+                            const Lane4 isGeMax = B.fCmp(::Op::FLe, hiF, x);
+                            const Lane4 isLeMin = B.fCmp(::Op::FLe, x, loF);
+                            const Lane4 isNan = B.fCmp(::Op::FNe, x, x);
+                            const Lane4 clamped = B.fOp2(::Op::FMin, B.fOp2(::Op::FMax, x, loF), maxSafeF);
+                            ::Inst* cv = f->newInst(::Op::FToI, IT_V32, B.bb, IRFunc::zeroLoc, clamped.v[0]);
+                            cv->sign = true;
+                            Lane4 iv;
+                            iv.v[0] = B.add(cv);
+                            iv = B.selectI(isGeMax, B.splatI(B.c64(0x7fffffff)), iv);
+                            iv = B.selectI(isLeMin, B.splatI(B.c64(static_cast<i64>(0x80000000u))), iv);
+                            resI[c] = B.selectI(isNan, getViZero(), iv);
+                        } else {
+                            B.storeF(scratchA, x);
+                            B.callN(H.f2i4, {scratchR, scratchA});
+                            resI[c] = B.loadI(scratchR);
+                        }
                     }
                 break;
 
@@ -1913,7 +1938,6 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     M.cc = T->cc;
 
     HelperIds H{};
-    H.rsq4 = declExt(M, "gpu_jit_rsq4", IT_VOID, {IT_W, IT_W})->index;
     H.exp2_4 = declExt(M, "gpu_jit_exp2_4", IT_VOID, {IT_W, IT_W})->index;
     H.log2_4 = declExt(M, "gpu_jit_log2_4", IT_VOID, {IT_W, IT_W})->index;
     H.sin4 = declExt(M, "gpu_jit_sin4", IT_VOID, {IT_W, IT_W})->index;
@@ -1923,7 +1947,6 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     H.fract4 = declExt(M, "gpu_jit_fract4", IT_VOID, {IT_W, IT_W})->index;
     H.trunc4 = declExt(M, "gpu_jit_trunc4", IT_VOID, {IT_W, IT_W})->index;
     H.round4 = declExt(M, "gpu_jit_round4", IT_VOID, {IT_W, IT_W})->index;
-    H.sign4 = declExt(M, "gpu_jit_sign4", IT_VOID, {IT_W, IT_W})->index;
     H.pow4 = declExt(M, "gpu_jit_pow4", IT_VOID, {IT_W, IT_W, IT_W})->index;
     H.u2f4 = declExt(M, "gpu_jit_u2f4", IT_VOID, {IT_W, IT_W})->index;
     H.f2i4 = declExt(M, "gpu_jit_f2i4", IT_VOID, {IT_W, IT_W})->index;
@@ -1950,7 +1973,6 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
 
     ::Vec<JitSym> hostSyms;
     auto regSym = [&](const char* name, void* addr) { hostSyms.push(JitSym{name, addr}); };
-    regSym("gpu_jit_rsq4", reinterpret_cast<void*>(&gpu_jit_rsq4));
     regSym("gpu_jit_exp2_4", reinterpret_cast<void*>(&gpu_jit_exp2_4));
     regSym("gpu_jit_log2_4", reinterpret_cast<void*>(&gpu_jit_log2_4));
     regSym("gpu_jit_sin4", reinterpret_cast<void*>(&gpu_jit_sin4));
@@ -1960,7 +1982,6 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     regSym("gpu_jit_fract4", reinterpret_cast<void*>(&gpu_jit_fract4));
     regSym("gpu_jit_trunc4", reinterpret_cast<void*>(&gpu_jit_trunc4));
     regSym("gpu_jit_round4", reinterpret_cast<void*>(&gpu_jit_round4));
-    regSym("gpu_jit_sign4", reinterpret_cast<void*>(&gpu_jit_sign4));
     regSym("gpu_jit_pow4", reinterpret_cast<void*>(&gpu_jit_pow4));
     regSym("gpu_jit_u2f4", reinterpret_cast<void*>(&gpu_jit_u2f4));
     regSym("gpu_jit_f2i4", reinterpret_cast<void*>(&gpu_jit_f2i4));

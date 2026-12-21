@@ -43,6 +43,7 @@ struct TexUnit {
     TexFetchFn fetch;
     TexQuadFn quad;      // null if lanes have to be sampled one by one
     TexFetchIFn fetch_i; // integer formats only, sampled without filtering
+    void* jit_tex[2][2]; // cached detail::jit_rop::Tex2dFn[rect][linear]
     TexLevel lv[kTexMaxLevels];
 };
 

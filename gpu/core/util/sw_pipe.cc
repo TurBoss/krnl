@@ -46,6 +46,9 @@ void Ctx::reset_for_draw() {
     interp_fn = nullptr;
     interp_nv = 0;
     has_special_fins = false;
+    ds_clamped_01 = false;
+    static uint64_t next_draw_gen = 0;
+    draw_gen = ++next_draw_gen;
     caps.clear(); cap_off = 0;
     for (uint32_t& v : so_verts) v = 0;
     for (bool& f : so_full) f = false;
@@ -178,7 +181,10 @@ bool Ctx::setup_targets() {
             ds.bounds = s.ds.bounds, ds.zmin = s.ds.zmin, ds.zmax = s.ds.zmax;
             ds.quad = select_ds(s.zs.fmt, ds.stencil || ds.bounds); // z_quad has no bounds test
             if (!ds.stencil && !ds.bounds && ds.test) {
-                if (DsFn jds = jit_rop::lookup_ds(s.zs.fmt, ds.zfunc, ds.write)) ds.quad = jds;
+                if (DsFn jds = jit_rop::lookup_ds(s.zs.fmt, ds.zfunc, ds.write)) {
+                    ds.quad = jds;
+                    ds_clamped_01 = (s.zs.fmt == PipeFmt::kZ24UnormS8Uint || s.zs.fmt == PipeFmt::kZ16Unorm);
+                }
             }
             ds_on = ds.test || ds.stencil || ds.bounds;
             // Two unorm steps: one step at z >= 0.5 can round to the same stored value (rounded conversion)
@@ -233,6 +239,9 @@ bool Ctx::setup_link() {
     interp_fn = nullptr;
     interp_nv = 0;
     has_special_fins = false;
+    ds_clamped_01 = false;
+    static uint64_t next_draw_gen = 0;
+    draw_gen = ++next_draw_gen;
     uint32_t np_mask = 0;
     for (const FsIn& in : fins) {
         if (in.kind == kFsVary && interp_nv < 32) {

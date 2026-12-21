@@ -190,6 +190,14 @@ bool Machine::clone_from(const Machine& src) {
     return file_.copy_from(src.file_) && uni_.copy_from(src.uni_);
 }
 
+void Machine::sync_inputs_from(const Machine& src) {
+    s_ = src.s_;
+    executed_ = 0;
+    group_ = 0;
+    if (file_.size() == src.file_.size() && !file_.empty())
+        __builtin_memcpy(file_.data(), src.file_.data(), file_.size() * sizeof(Reg));
+}
+
 void Machine::swap(Context& c) {
     const State s = s_;
     s_ = c.s, c.s = s;

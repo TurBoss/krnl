@@ -245,6 +245,8 @@ struct Ctx {
     uint32_t interp_nv = 0;
     uint32_t interp_reg[32] = {};
     bool has_special_fins = false; // kFsFragCoord / kFsHelper / kFsPointCoord present in fins
+    bool ds_clamped_01 = false;    // ds.quad already clamps z to [0, 1]
+    uint64_t draw_gen = 0;         // unique per draw for SMP worker reuse
     // Fragment program output of a shaded quad
     ip::Reg& fs_out(uint32_t o, uint32_t g) { return fs_pass ? *fsm.in(ip::pass_input(fsp, o), 0, g) : *fsm.out(o, g); }
     ip::Reg& fs_out_w(ip::Machine& wf, uint32_t o, uint32_t g) const {
@@ -354,10 +356,12 @@ struct Ctx {
     void quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2);
     void quad_w(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2, ip::Machine& wf, Frags& wfrags) const;
     uint32_t depth_stencil(const float* z, int32_t qx, int32_t qy, uint32_t mask, bool front) const;
-    void flush(const Tri& t, const Setup& s);
-    void flush_w(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrags) const;
-    void output(const Tri& t, uint32_t g, uint32_t mask);
-    void output_w(const Tri& t, uint32_t g, uint32_t mask, ip::Machine& wf, Frags& wfrags) const;
+    void flush(const Tri& t, const Setup& s) { flush_impl(t, s, fsm, frags, true); }
+    void flush_w(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrags) const {
+        const_cast<Ctx*>(this)->flush_impl(t, s, wf, wfrags, false);
+    }
+    void flush_impl(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrags, bool is_main);
+    void output_impl(const Tri& t, uint32_t g, uint32_t mask, ip::Machine& wf, Frags& wfrags, bool is_main);
 };
 
 } // namespace detail

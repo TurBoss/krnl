@@ -595,8 +595,9 @@ void Ctx::raster(Tri& t) {
         }
     };
 
-    // Reuse persistent worker Machines to avoid per-triangle heap allocation.
+    // Reuse persistent worker Machines across triangles in the same draw (avoids per-triangle uni_ copy).
     static ip::Machine pool_wf[sw_pool::kMaxThreads];
+    static uint64_t pool_gen[sw_pool::kMaxThreads];
     sw_pool::parallel(nt, [&](int tid) {
         const int32_t r0 = (tid * n_qrows) / nt;
         const int32_t r1 = ((tid + 1) * n_qrows) / nt - 1;
@@ -609,7 +610,17 @@ void Ctx::raster(Tri& t) {
         }
         Frags wfrags{};
         ip::Machine& wf = pool_wf[tid];
-        if (!fsp || wf.clone_from(fsm)) {
+        bool ok = !fsp;
+        if (fsp) {
+            if (pool_gen[tid] == draw_gen) {
+                wf.sync_inputs_from(fsm);
+                ok = true;
+            } else if (wf.clone_from(fsm)) {
+                pool_gen[tid] = draw_gen;
+                ok = true;
+            }
+        }
+        if (ok) {
             WorkerInterpCtx ictx{this, &s, &wfrags, &wf};
             if (fsp) wf.set_interp(worker_interp_fn, &ictx);
             run_band(by0, by1, wf, wfrags, false);
@@ -619,10 +630,12 @@ void Ctx::raster(Tri& t) {
 
 // Depth is clamped for the test and the buffer only, gl_FragCoord.z is not (GL 4.6 section 17.3.6)
 uint32_t Ctx::depth_stencil(const float* z, int32_t qx, int32_t qy, uint32_t mask, bool front) const {
+    const auto& vp = views[cur_view];
+    if (ds_clamped_01 && vp.zlo == 0.0f && vp.zhi == 1.0f) return ds.quad(ds, qx, qy, z, mask, front);
     alignas(16) float in[4];
     VF v;
     __builtin_memcpy(&v, z, 16);
-    v = vclamp(v, splat(views[cur_view].zlo), splat(views[cur_view].zhi));
+    v = vclamp(v, splat(vp.zlo), splat(vp.zhi));
     __builtin_memcpy(in, &v, 16);
     return ds.quad(ds, qx, qy, in, mask, front);
 }
@@ -664,166 +677,8 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
     if (++frags.n == ip::kGroups) flush(t, s);
 }
 
-// Shades the waiting quads and writes them to the targets
-void Ctx::flush(const Tri& t, const Setup& s) {
-    const uint32_t n = frags.n;
-    uint32_t live = frags.mask;
-    frags.n = frags.mask = 0;
-    alignas(16) float wi[ip::kGroups][4];
-    bool jit_interped = false;
-    if (varying && interp_fn) {
-        ip::Reg* dst_regs[32];
-        for (uint32_t k = 0; k < interp_nv; ++k) dst_regs[k] = fsm.in(interp_reg[k]);
-        InterpArgs ia{&frags.b1[0][0], &frags.b2[0][0], &wi[0][0], planes.data(), dst_regs, s.q0, s.q1, s.q2, n};
-        interp_fn(&ia);
-        jit_interped = true;
-    }
-    if (!jit_interped || has_special_fins) {
-        VF b1[ip::kGroups], b2[ip::kGroups], p1[ip::kGroups], p2[ip::kGroups];
-        for (uint32_t g = 0; g < n && varying && !jit_interped; ++g) {
-            __builtin_memcpy(&b1[g], frags.b1[g], 16), __builtin_memcpy(&b2[g], frags.b2[g], 16);
-            const VF l1 = b1[g] * s.q1, l2 = b2[g] * s.q2, sum = (1.0f - b1[g] - b2[g]) * s.q0 + l1 + l2, is = 1.0f / sum;
-            p1[g] = l1 * is, p2[g] = l2 * is;
-            __builtin_memcpy(wi[g], &sum, 16);
-        }
-        const float* pl = planes.data();
-        for (const FsIn& in : fins) {
-            ip::Reg* const r = fsm.in(in.reg);
-            switch (in.kind) {
-            case kFsVary: {
-                if (jit_interped) {
-                    pl += 12;
-                    break;
-                }
-                const VF* w1 = in.np ? b1 : p1;
-                const VF* w2 = in.np ? b2 : p2;
-                for (uint32_t c = 0; c < 4; ++c, pl += 3)
-                    for (uint32_t g = 0; g < n && (pl[1] != 0.0f || pl[2] != 0.0f); ++g) { // else set with the primitive
-                        const VF v = pl[0] + w1[g] * pl[1] + w2[g] * pl[2];
-                        __builtin_memcpy(r[g].v[c], &v, 16);
-                    }
-                break;
-            }
-            case kFsFragCoord:
-                for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
-                    const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
-                    const float y = static_cast<float>(frags.y[g] + int32_t(l >> 1)) + 0.5f + (per_sample ? msy : 0.0f);
-                    r[g].v[0][l] = u(static_cast<float>(frags.x[g] + int32_t(l & 1)) + 0.5f + (per_sample ? msx : 0.0f));
-                    r[g].v[1][l] = u(fc.scale * y + fc.offset);
-                    r[g].v[2][l] = u(frags.z[g][l]), r[g].v[3][l] = u(wi[g][l]);
-                }
-                break;
-            case kFsHelper:
-                for (uint32_t k = 0; k < n * ip::kLanes; ++k)
-                    for (auto& c : r[k / ip::kLanes].v) c[k % ip::kLanes] = live >> k & 1 ? 0u : ~0u;
-                break;
-            case kFsPointCoord:
-                for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
-                    const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
-                    float ps = 0.0f, pt = 0.0f;
-                    if (t.kind == kPrimPoint) {
-                        ps = 0.5f + (static_cast<float>(frags.x[g] + int32_t(l & 1)) + 0.5f - t.px) / t.psize;
-                        pt = 0.5f + (static_cast<float>(frags.y[g] + int32_t(l >> 1)) + 0.5f - t.py) / t.psize;
-                        if (pc_lower) pt = 1.0f - pt;
-                    }
-                    r[g].v[0][l] = u(ps), r[g].v[1][l] = u(pt), r[g].v[2][l] = 0, r[g].v[3][l] = u(1.0f);
-                }
-                break;
-            default: break;
-            }
-        }
-    }
-    qs = &s;
-    mem[1].writers = live;
-    if (fs_count) *fs_count += static_cast<uint32_t>(__builtin_popcount(live));
-    if (!fs_pass) live &= fsm.run(fs_all ? (1u << n * ip::kLanes) - 1 : live, true);
-    if (nrt == 1 && !t.aa && smask == kNone && ms_alpha < 0.0f && depth_out == kNone && (!ds_on || early) && !samples && !st->ms.alpha_to_one) {
-        const Rt& r = rt[0];
-        const uint32_t out_reg = r.out;
-        const bool has_src1 = src1 != kNone;
-        if (r.group && live) {
-            const ip::Reg* cols = &fs_out(out_reg, 0);
-            r.group(r, frags.x, frags.y, cols, has_src1 ? &fs_out(src1, 0) : cols, live, n);
-            return;
-        }
-        for (uint32_t g = 0; g < n; ++g) {
-            if (const uint32_t mask = live >> (ip::kLanes * g) & ip::kAllLanes) {
-                const ip::Reg& col = fs_out(out_reg, g);
-                r.quad(r, r.base + uint64_t(frags.y[g]) * r.pitch + uint64_t(frags.x[g]) * r.bpp, r.pitch, col,
-                       has_src1 ? fs_out(src1, g) : col, mask);
-            }
-        }
-        return;
-    }
-    for (uint32_t g = 0; g < n; ++g)
-        if (const uint32_t mask = live >> (ip::kLanes * g) & ip::kAllLanes) output(t, g, mask);
-}
-
-// Late tests and target writes of shaded quad g
-void Ctx::output(const Tri& t, uint32_t g, uint32_t mask) {
-    const int32_t qx = frags.x[g], qy = frags.y[g];
-    float* const z = frags.z[g];
-    if (smask != kNone)
-        for (uint32_t l = 0; l < 4; ++l)
-            if (!(fs_out(smask, g).v[0][l] >> sample & 1)) mask &= ~(1u << l);
-    if (ms_alpha >= 0.0f && color0 != kNone)
-        for (uint32_t l = 0; l < 4; ++l)
-            if (!(f(fs_out(color0, g).v[3][l]) >= ms_alpha)) mask &= ~(1u << l);
-    if (!mask) return;
-    if (depth_out != kNone) {
-        const ip::Reg& d = fs_out(depth_out, g);
-        for (uint32_t l = 0; l < 4; ++l) z[l] = f(d.v[0][l]);
-    }
-    if (ds_on && !early && !(mask = depth_stencil(z, qx, qy, mask, t.front))) return;
-    if (samples && !count_early) *samples += static_cast<uint32_t>(__builtin_popcount(mask));
-    // Antialiased lines and points multiply the fragment alpha by the coverage, once per colour output
-    if (t.aa)
-        for (uint32_t i = 0; i < nrt; ++i) {
-            bool seen = false;
-            for (uint32_t j = 0; j < i; ++j) seen = seen || rt[j].out == rt[i].out;
-            if (seen) continue;
-            ip::Reg& c = fs_out(rt[i].out, g);
-            for (uint32_t l = 0; l < 4; ++l) c.v[3][l] = u(f(c.v[3][l]) * frags.aa[g][l]);
-        }
-    if (st->ms.alpha_to_one)
-        for (uint32_t i = 0; i < nrt; ++i)
-            for (uint32_t l = 0; l < 4; ++l) fs_out(rt[i].out, g).v[3][l] = u(1.0f);
-    if (st->ms.alpha_to_one && src1 != kNone)
-        for (uint32_t& a : fs_out(src1, g).v[3]) a = u(1.0f);
-    for (uint32_t i = 0; i < nrt; ++i) {
-        const Rt& r = rt[i];
-        r.quad(r, r.base + uint64_t(qy) * r.pitch + uint64_t(qx) * r.bpp, r.pitch, fs_out(r.out, g), src1 != kNone ? fs_out(src1, g) : fs_out(r.out, g), mask);
-    }
-}
-
-void Ctx::quad_w(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2, ip::Machine& wf, Frags& wfrags) const {
-    const pipe::Raster& rs = st->rs;
-    float* const aa_cov = wfrags.aa[wfrags.n];
-    if (t.aa) {
-        for (uint32_t l = 0; l < 4; ++l)
-            if (aa_cov[l] = 1.0f; cov >> l & 1 && !(aa_cov[l] = t.kind == kPrimPoint ? point_coverage(t, qx + int32_t(l & 1), qy + int32_t(l >> 1))
-                                                                   : line_coverage(t, rs, qx + int32_t(l & 1), qy + int32_t(l >> 1))))
-                cov &= ~(1u << l);
-    } else if (t.kind == kPrimTri && (rs.flags & abi::kPipeRsPolyStipple)) {
-        for (uint32_t l = 0; l < 4; ++l) {
-            const int32_t x = qx + int32_t(l & 1), y = qy + int32_t(l >> 1), gy = fc_lower ? fbh - 1 - y : y;
-            if (!(rs.poly_stipple[gy & 31] >> (31 - (x & 31)) & 1)) cov &= ~(1u << l);
-        }
-    }
-    if (!cov) return;
-    const uint32_t g = wfrags.n;
-    float* const z = wfrags.z[g];
-    const VF zv = s.z0 + b1 * s.dz1 + b2 * s.dz2;
-    __builtin_memcpy(z, &zv, 16);
-    uint32_t mask = cov;
-    if (early && !(mask = depth_stencil(z, qx, qy, mask, t.front))) return;
-    if (!fsp) return;
-    __builtin_memcpy(wfrags.b1[g], &b1, 16), __builtin_memcpy(wfrags.b2[g], &b2, 16);
-    wfrags.x[g] = qx, wfrags.y[g] = qy, wfrags.mask |= mask << (ip::kLanes * g);
-    if (++wfrags.n == ip::kGroups) flush_w(t, s, wf, wfrags);
-}
-
-void Ctx::flush_w(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrags) const {
+// Shades the waiting quads and writes them to the targets (shared by main thread and SMP workers).
+void Ctx::flush_impl(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrags, bool is_main) {
     const uint32_t n = wfrags.n;
     uint32_t live = wfrags.mask;
     wfrags.n = wfrags.mask = 0;
@@ -856,7 +711,7 @@ void Ctx::flush_w(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrags) 
                 const VF* w1 = in.np ? b1 : p1;
                 const VF* w2 = in.np ? b2 : p2;
                 for (uint32_t c = 0; c < 4; ++c, pl += 3)
-                    for (uint32_t g = 0; g < n && (pl[1] != 0.0f || pl[2] != 0.0f); ++g) {
+                    for (uint32_t g = 0; g < n && (pl[1] != 0.0f || pl[2] != 0.0f); ++g) { // else set with the primitive
                         const VF v = pl[0] + w1[g] * pl[1] + w2[g] * pl[2];
                         __builtin_memcpy(r[g].v[c], &v, 16);
                     }
@@ -878,15 +733,26 @@ void Ctx::flush_w(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrags) 
             case kFsPointCoord:
                 for (uint32_t k = 0; k < n * ip::kLanes; ++k) {
                     const uint32_t g = k / ip::kLanes, l = k % ip::kLanes;
-                    r[g].v[0][l] = 0, r[g].v[1][l] = 0, r[g].v[2][l] = 0, r[g].v[3][l] = u(1.0f);
+                    float ps = 0.0f, pt = 0.0f;
+                    if (is_main && t.kind == kPrimPoint) {
+                        ps = 0.5f + (static_cast<float>(wfrags.x[g] + int32_t(l & 1)) + 0.5f - t.px) / t.psize;
+                        pt = 0.5f + (static_cast<float>(wfrags.y[g] + int32_t(l >> 1)) + 0.5f - t.py) / t.psize;
+                        if (pc_lower) pt = 1.0f - pt;
+                    }
+                    r[g].v[0][l] = u(ps), r[g].v[1][l] = u(pt), r[g].v[2][l] = 0, r[g].v[3][l] = u(1.0f);
                 }
                 break;
             default: break;
             }
         }
     }
+    if (is_main) {
+        qs = &s;
+        mem[1].writers = live;
+        if (fs_count) *fs_count += static_cast<uint32_t>(__builtin_popcount(live));
+    }
     if (!fs_pass) live &= wf.run(fs_all ? (1u << n * ip::kLanes) - 1 : live, true);
-    if (nrt == 1 && !t.aa && smask == kNone && ms_alpha < 0.0f && depth_out == kNone && (!ds_on || early) && !st->ms.alpha_to_one) {
+    if (nrt == 1 && !t.aa && smask == kNone && ms_alpha < 0.0f && depth_out == kNone && (!ds_on || early) && !samples && !st->ms.alpha_to_one) {
         const Rt& r = rt[0];
         const uint32_t out_reg = r.out;
         const bool has_src1 = src1 != kNone;
@@ -905,10 +771,11 @@ void Ctx::flush_w(const Tri& t, const Setup& s, ip::Machine& wf, Frags& wfrags) 
         return;
     }
     for (uint32_t g = 0; g < n; ++g)
-        if (const uint32_t mask = live >> (ip::kLanes * g) & ip::kAllLanes) output_w(t, g, mask, wf, wfrags);
+        if (const uint32_t mask = live >> (ip::kLanes * g) & ip::kAllLanes) output_impl(t, g, mask, wf, wfrags, is_main);
 }
 
-void Ctx::output_w(const Tri& t, uint32_t g, uint32_t mask, ip::Machine& wf, Frags& wfrags) const {
+// Late tests and target writes of shaded quad g
+void Ctx::output_impl(const Tri& t, uint32_t g, uint32_t mask, ip::Machine& wf, Frags& wfrags, bool is_main) {
     const int32_t qx = wfrags.x[g], qy = wfrags.y[g];
     float* const z = wfrags.z[g];
     if (smask != kNone)
@@ -923,6 +790,8 @@ void Ctx::output_w(const Tri& t, uint32_t g, uint32_t mask, ip::Machine& wf, Fra
         for (uint32_t l = 0; l < 4; ++l) z[l] = f(d.v[0][l]);
     }
     if (ds_on && !early && !(mask = depth_stencil(z, qx, qy, mask, t.front))) return;
+    if (is_main && samples && !count_early) *samples += static_cast<uint32_t>(__builtin_popcount(mask));
+    // Antialiased lines and points multiply the fragment alpha by the coverage, once per colour output
     if (t.aa)
         for (uint32_t i = 0; i < nrt; ++i) {
             bool seen = false;
@@ -941,6 +810,33 @@ void Ctx::output_w(const Tri& t, uint32_t g, uint32_t mask, ip::Machine& wf, Fra
         r.quad(r, r.base + uint64_t(qy) * r.pitch + uint64_t(qx) * r.bpp, r.pitch, fs_out_w(wf, r.out, g),
                src1 != kNone ? fs_out_w(wf, src1, g) : fs_out_w(wf, r.out, g), mask);
     }
+}
+
+void Ctx::quad_w(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t cov, VF b1, VF b2, ip::Machine& wf, Frags& wfrags) const {
+    const pipe::Raster& rs = st->rs;
+    float* const aa_cov = wfrags.aa[wfrags.n];
+    if (t.aa) {
+        for (uint32_t l = 0; l < 4; ++l)
+            if (aa_cov[l] = 1.0f; cov >> l & 1 && !(aa_cov[l] = t.kind == kPrimPoint ? point_coverage(t, qx + int32_t(l & 1), qy + int32_t(l >> 1))
+                                                                   : line_coverage(t, rs, qx + int32_t(l & 1), qy + int32_t(l >> 1))))
+                cov &= ~(1u << l);
+    } else if (t.kind == kPrimTri && (rs.flags & abi::kPipeRsPolyStipple)) {
+        for (uint32_t l = 0; l < 4; ++l) {
+            const int32_t x = qx + int32_t(l & 1), y = qy + int32_t(l >> 1), gy = fc_lower ? fbh - 1 - y : y;
+            if (!(rs.poly_stipple[gy & 31] >> (31 - (x & 31)) & 1)) cov &= ~(1u << l);
+        }
+    }
+    if (!cov) return;
+    const uint32_t g = wfrags.n;
+    float* const z = wfrags.z[g];
+    const VF zv = s.z0 + b1 * s.dz1 + b2 * s.dz2;
+    __builtin_memcpy(z, &zv, 16);
+    uint32_t mask = cov;
+    if (early && !(mask = depth_stencil(z, qx, qy, mask, t.front))) return;
+    if (!fsp) return;
+    __builtin_memcpy(wfrags.b1[g], &b1, 16), __builtin_memcpy(wfrags.b2[g], &b2, 16);
+    wfrags.x[g] = qx, wfrags.y[g] = qy, wfrags.mask |= mask << (ip::kLanes * g);
+    if (++wfrags.n == ip::kGroups) flush_w(t, s, wf, wfrags);
 }
 
 } // namespace gpu::sw::detail
