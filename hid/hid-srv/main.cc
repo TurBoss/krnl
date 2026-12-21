@@ -372,9 +372,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                            starts_with(buf, msg.len, name);
                 };
                 if (drv && drv->ps2_aux && (cmd("synprobe") || cmd("syntest") || cmd("synstop"))) {
-                    const int32_t rc = cmd("synprobe") ? hid::probe_synaptics(sink) :
-                                       hid::syn_trial(ring, sink, cmd("synstop"));
-                    reply_code = rc < 0 ? rc : static_cast<int32_t>(msg.len);
+                    if (msg.client_uid != 0) {
+                        reply_code = abi::kErrPerm;
+                    } else {
+                        const int32_t rc = cmd("synprobe") ? hid::probe_synaptics(sink) :
+                                           hid::syn_trial(ring, sink, cmd("synstop"));
+                        reply_code = rc < 0 ? rc : static_cast<int32_t>(msg.len);
+                    }
                 } else if (starts_with(buf, msg.len, "sc ") && drv && drv->feed_scancode) {
                     size_t pos = 3;
                     while (pos < msg.len) {

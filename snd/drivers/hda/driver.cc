@@ -557,6 +557,7 @@ bool prepare_dma(HdaDev* d, abi::IoRing& ring, uintptr_t sd, uint32_t tag, uint1
     for (uint32_t i = 0; i < 2u; ++i)
         entries[i] = HdaBdlEntry{abi::cpu_to_le64(pcm + i * kRingBytes / 2u), abi::cpu_to_le32(kRingBytes / 2u), 0u};
     hda_mb();
+    w8(sd, kSdCtl + 3u, 0x1Cu); // Clear sticky W1C BCIS/FIFOE/DESE status bits
     w32(sd, kSdCtl, tag);
     w32(sd, kSdCbl, kRingBytes);
     w16(sd, kSdLvi, 1u);
@@ -696,6 +697,7 @@ int32_t capture_read(SndDev* self, abi::IoRing& ring, void* pcm, size_t bytes) {
         }
     }
     capture_stop(d, ring);
+    d->capture_overrun = true;
     return abi::kErrIo;
 }
 
