@@ -9,7 +9,12 @@
     .proc _ia64_start
     .explicit
 _ia64_start:
-    movl r1 = __gp
+    /* Compute GP PC-relatively: r14 = ip (runtime 1b), r15 = @gprel(1b) = 1b - __gp -> r1 = r14 - r15 = __gp. */
+1:
+    mov r14 = ip
+    movl r15 = @gprel(1b)
+    ;;
+    sub r1 = r14, r15
     ;;
     alloc r2 = ar.pfs, 0, 0, 1, 0
     ;;

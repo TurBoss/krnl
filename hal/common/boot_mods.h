@@ -187,7 +187,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("bt-srv",    g_mod_bt_srv_start,    g_mod_bt_srv_end);
     add("uvc-srv",   g_mod_uvc_srv_start,   g_mod_uvc_srv_end);
     add("i2c-srv",   g_mod_i2c_srv_start,   g_mod_i2c_srv_end);
-#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__ia64__)
+#if !(defined(__sparc__) && !defined(__arch64__))
     add("gpu-srv",   g_mod_gpu_srv_start,   g_mod_gpu_srv_end);
 #endif
     add("wm-srv",    g_mod_wm_srv_start,    g_mod_wm_srv_end);
@@ -196,7 +196,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("font8x8.psf",  g_mod_font8x8_start,  g_mod_font8x8_end);
     add("cursor.cur",   g_mod_cursor_cur_start, g_mod_cursor_cur_end);
     add("tri3d",        g_mod_tri3d_start,    g_mod_tri3d_end);
-#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__ia64__)
+#if !(defined(__sparc__) && !defined(__arch64__))
     add("gldemo",       g_mod_gldemo_start,   g_mod_gldemo_end);
     add("vkdemo",       g_mod_vkdemo_start,   g_mod_vkdemo_end);
     add("glgears",      g_mod_glgears_start,  g_mod_glgears_end);

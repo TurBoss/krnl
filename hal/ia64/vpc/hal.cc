@@ -604,10 +604,16 @@ const char* cpu_start(hal::CpuId cpu, void (*entry)(hal::CpuId)) {
     return nullptr;
 }
 
-void cpu_idle() { asm volatile("hint @pause"); }
+void cpu_idle() {
+    uint64_t r9 = 0, r10 = 0, r11 = 0;
+    ia64_pal_call_static(0x1Du, 0u, 0u, 0u, &r9, &r10, &r11); // PAL_HALT_LIGHT
+}
 
 void wait_for_interrupt() {
-    asm volatile("ssm psr.i;; srlz.d;; hint @pause;; rsm psr.i;; srlz.d" : : : "memory");
+    uint64_t r9 = 0, r10 = 0, r11 = 0;
+    asm volatile("ssm psr.i;; srlz.d" : : : "memory");
+    ia64_pal_call_static(0x1Du, 0u, 0u, 0u, &r9, &r10, &r11); // PAL_HALT_LIGHT
+    asm volatile("rsm psr.i;; srlz.d" : : : "memory");
 }
 
 [[noreturn]] void halt() {
@@ -744,11 +750,15 @@ extern "C" TrapFrame64* hal_trap_dispatch(TrapFrame64* frame, uint64_t vec) {
     halt();
 }
 
-extern "C" [[noreturn]] void hal_main() {
+extern "C" [[noreturn]] void hal_main(uint64_t efi_rsdp, uint64_t efi_mem_top) {
     for (uint32_t i = 0; i < kMaxCpus; ++i) {
         g_kern_trap_frame[i].rse_buf_pa = reinterpret_cast<uintptr_t>(g_kern_rse_buf[i]);
     }
     init_uart();
+    if (efi_rsdp != 0 || efi_mem_top != 0) {
+        static constexpr char msg[] = "[hal-ia64] UEFI PE32+ handoff ok\n";
+        console_write(msg, sizeof(msg) - 1);
+    }
     write_tpr(0);
     write_itv(1ULL << 16);
     write_rr0(0);

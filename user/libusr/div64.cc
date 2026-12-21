@@ -101,4 +101,26 @@ extern "C" int32_t __modsi3(int32_t a, int32_t b) {
     udivmod64(magnitude(a), magnitude(b), &r);
     return static_cast<int32_t>(with_sign(r, a < 0));
 }
+extern "C" unsigned __int128 __ashlti3(unsigned __int128 a, int b) {
+    const uint64_t lo = static_cast<uint64_t>(a);
+    const uint64_t hi = static_cast<uint64_t>(a >> 64);
+    if (b == 0) return a;
+    if (b >= 64) return static_cast<unsigned __int128>(lo << (b - 64)) << 64;
+    return (static_cast<unsigned __int128>((hi << b) | (lo >> (64 - b))) << 64) | (lo << b);
+}
+extern "C" unsigned __int128 __lshrti3(unsigned __int128 a, int b) {
+    const uint64_t lo = static_cast<uint64_t>(a);
+    const uint64_t hi = static_cast<uint64_t>(a >> 64);
+    if (b == 0) return a;
+    if (b >= 64) return hi >> (b - 64);
+    return (static_cast<unsigned __int128>(hi >> b) << 64) | ((hi << (64 - b)) | (lo >> b));
+}
+extern "C" __int128 __ashrti3(__int128 a, int b) {
+    const uint64_t lo = static_cast<uint64_t>(static_cast<unsigned __int128>(a));
+    const int64_t hi = static_cast<int64_t>(static_cast<unsigned __int128>(a) >> 64);
+    if (b == 0) return a;
+    if (b >= 64) return static_cast<__int128>(hi >> (b - 64));
+    const uint64_t nlo = (static_cast<uint64_t>(hi) << (64 - b)) | (lo >> b);
+    return (static_cast<__int128>(hi >> b) << 64) | nlo;
+}
 #endif

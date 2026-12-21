@@ -40,9 +40,6 @@ ifeq ($(ARCH),riscv64)
                  -device virtio-blk-device,drive=hd0 \
                  -netdev $(QEMU_USER_NET) \
                  -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56
-else ifeq ($(ARCH),ia64)
-$(BUILD_DIR)/krnl.bin: $(TARGET)
-	$(OBJCOPY) -O binary $< $@
 endif
 
 ifeq ($(ARCH),aarch64)
@@ -227,7 +224,7 @@ else ifeq ($(ARCH),ia64)
   USER_AFLAGS     := -G 0 -mno-sdata -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
   USER_PIE_AFLAGS := -G 0 -mno-sdata -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
   USER_LD     := user/user_ia64.ld
-  RIVR_TARGET :=
+  RIVR_TARGET := ia64-krnl
   QEMU        ?= /tmp/qemu-ia64-build/qemu-system-ia64
   QEMUFLAGS   := -machine ia64-vpc -smp 2 -nographic -m 256M -nic user,model=e1000
 else
@@ -461,8 +458,8 @@ USER_ELFS := \
 	$(USER_DIR)/glgears.elf \
 	$(USER_DIR)/vkdemo.elf
 
-ifneq ($(filter sparc ia64,$(ARCH)),)
-# SPARC32 sun4m and IA-64 vpc omit PCI 3D GPU modules from the compact boot image.
+ifeq ($(ARCH),sparc)
+# SPARC32 sun4m omits PCI 3D GPU modules from the compact boot image.
 USER_ELFS := $(filter-out $(USER_DIR)/gpu-srv.elf $(USER_DIR)/gldemo.elf $(USER_DIR)/glgears.elf $(USER_DIR)/vkdemo.elf,$(USER_ELFS))
 endif
 
@@ -592,6 +589,14 @@ $(BUILD_DIR)/hal/board.o: $(BOARD_DIR)/board.cc $(wildcard $(HAL_DIR)/*.h includ
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 endif
 
+ifeq ($(ARCH),ia64)
+HAL_OBJS += $(BUILD_DIR)/hal/efi.o
+
+$(BUILD_DIR)/hal/efi.o: $(HAL_DIR)/efi.cc $(wildcard $(HAL_DIR)/*.h include/hal/*.h include/abi/*.h)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+endif
+
 all: $(TARGET) $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 
 $(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
@@ -600,6 +605,14 @@ $(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
 ifeq ($(ARCH),ia64)
 $(BUILD_DIR)/krnl.bin: $(TARGET)
 	$(OBJCOPY) -O binary $< $@
+
+$(BUILD_DIR)/krnl_efi.elf: $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker_efi.ld
+	$(LD) -T $(HAL_DIR)/linker_efi.ld --gc-sections -nostdlib -o $@ $(HAL_OBJS) $(KERN_LIB)
+
+$(BUILD_DIR)/krnl.efi: $(BUILD_DIR)/krnl_efi.elf scripts/mk_efi_ia64.py
+	$(OBJCOPY) -O binary $< $(BUILD_DIR)/krnl_efi.bin
+	python3 scripts/mk_efi_ia64.py $< $(BUILD_DIR)/krnl_efi.bin $@
+	rm -f $(BUILD_DIR)/krnl_efi.bin
 endif
 
 ifeq ($(ARCH),aarch64)
@@ -1320,11 +1333,14 @@ $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/nc/main.cc -o $(USER_DIR)/nc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/nc.o $(LIBC_LIB)
 
-$(USER_DIR)/pietest.elf: user/pietest/main.cc user/common/file_position.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/user_pie.ld $(USER_LD) $(USER_LIB)
+$(USER_DIR)/pietest.elf: user/pietest/main.cc user/common/file_position.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld $(USER_LD) $(USER_LIB)
 	@mkdir -p $(dir $@)
-ifneq ($(filter sparc sparc64 ia64,$(ARCH)),)
+ifneq ($(filter sparc sparc64,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c user/pietest/main.cc -o $(USER_DIR)/pietest.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc ia64,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc,$(ARCH)),$(USER_LIB))
+else ifeq ($(ARCH),ia64)
+	$(CXX) $(USER_PIE_CXXFLAGS) -c user/pietest/main.cc -o $(USER_DIR)/pietest.o
+	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(USER_LIB)
 else
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/pietest/main.cc -o $(USER_DIR)/pietest.o
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o
@@ -1335,11 +1351,14 @@ ifeq ($(ARCH),arm)
 LDSO_EXTRA := $(USER_DIR)/pic/libusr_arm_aeabi.o $(USER_DIR)/pic/libusr_div64.o
 endif
 
-$(USER_DIR)/ld.so.elf: user/ldso/main.cc include/abi/dyn.h user/common/ring_client.h $(ABI_HDRS) user/user_pie.ld $(USER_LD) $(LDSO_EXTRA) $(USER_LIB)
+$(USER_DIR)/ld.so.elf: user/ldso/main.cc include/abi/dyn.h user/common/ring_client.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld $(USER_LD) $(LDSO_EXTRA) $(USER_LIB)
 	@mkdir -p $(dir $@)
-ifneq ($(filter sparc sparc64 ia64,$(ARCH)),)
+ifneq ($(filter sparc sparc64,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc ia64,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc,$(ARCH)),$(USER_LIB))
+else ifeq ($(ARCH),ia64)
+	$(CXX) $(USER_PIE_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
+	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(USER_LIB)
 else
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(LDSO_EXTRA)
@@ -1953,6 +1972,9 @@ else ifeq ($(ARCH),mips64)
 else ifneq ($(filter sparc sparc64,$(ARCH)),)
   RIVR_JIT_BACKEND := sparc
   RIVR_JIT_DEFINE  := RIVR_BACKEND_SPARC
+else ifeq ($(ARCH),ia64)
+  RIVR_JIT_BACKEND := ia64
+  RIVR_JIT_DEFINE  := RIVR_BACKEND_IA64
 endif
 
 ifneq ($(RIVR_JIT_BACKEND),)

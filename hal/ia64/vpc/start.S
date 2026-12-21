@@ -8,6 +8,10 @@
     .proc _start
     .explicit
 _start:
+    /* Raw -bios krnl.bin entry: no UEFI Boot Services. */
+    mov r4 = r0
+    mov r5 = r0
+    ;;
     /* Extract CPU ID from cr.lid[31:24]. */
     mov r14 = cr.lid
     ;;
@@ -30,6 +34,44 @@ ia64_pal_proc_entry:
     ;;
 
     /*
+     * UEFI PE32+ / QEMU -bios krnl.efi entry point.
+     * On UEFI StartImage: r32 = EFI_HANDLE, r33 = EFI_SYSTEM_TABLE*.
+     * On QEMU -bios krnl.efi: r32 = 0, r33 = 0 on all CPUs.
+     */
+    .align 16
+    .global _efi_entry
+    .type _efi_entry, @function
+_efi_entry:
+    mov r4 = r0
+    mov r5 = r0
+    mov r14 = cr.lid
+    ;;
+    extr.u r14 = r14, 24, 8
+    ;;
+    cmp.ne p6, p7 = r14, r0
+    ;;
+(p6) br.cond.sptk.few _ap_entry
+    ;;
+    /* Allocate frame so r32/r33 are valid on both UEFI StartImage and QEMU -bios reset. */
+    alloc r16 = ar.pfs, 2, 0, 2, 0
+    ;;
+    cmp.eq p6, p7 = r33, r0
+    ;;
+(p6) br.cond.sptk.few _bsp_entry
+    ;;
+    /* Real UEFI boot: discover ACPI RSDP + RAM top and ExitBootServices on UEFI stack. */
+    mov r34 = r32
+    mov r35 = r33
+    ;;
+    br.call.sptk.many b0 = ia64_efi_handoff
+    ;;
+    mov r4 = r8
+    mov r5 = r9
+    ;;
+    br.cond.sptk.few _bsp_entry
+    ;;
+
+    /*
      * int64_t ia64_pal_call_static(uint64_t idx, uint64_t a1, uint64_t a2, uint64_t a3,
      *                              uint64_t* out9, uint64_t* out10, uint64_t* out11)
      */
@@ -45,7 +87,7 @@ ia64_pal_call_static:
     mov r30 = r34
     mov r31 = r35
     ;;
-    movl r14 = ia64_pal_proc_entry
+    movl r14 = 0x00100060
     movl r15 = 1f
     ;;
     mov b6 = r14
@@ -119,7 +161,10 @@ _bsp_entry:
     bsw.1
     ;;
 
-    alloc r2 = ar.pfs, 0, 0, 0, 0
+    alloc r2 = ar.pfs, 0, 0, 2, 0
+    ;;
+    mov r32 = r4
+    mov r33 = r5
     ;;
     br.call.sptk.many b0 = hal_main
     ;;
