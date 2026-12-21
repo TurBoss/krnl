@@ -106,10 +106,10 @@ ia64_trap_common:
     ;;
 
 ia64_trap_phys:
-    /* Compute cpu_id = (cr.lid >> 24) & 3 into r31. */
+    /* Compute cpu_id = (cr.lid >> 24) & 15 into r31. */
     mov r31 = cr.lid
     ;;
-    extr.u r31 = r31, 24, 2
+    extr.u r31 = r31, 24, 4
     ;;
     /* Check if interrupted from user mode (CPL == 3, saved ipsr in r18 bits[33:32]). */
     extr.u r26 = r18, 32, 2
@@ -393,7 +393,9 @@ hal_enter_user_mode_asm:
     bsw.0
     ;;
     mov r20 = r14               /* bank-0 r20 = TrapFrame64* */
-    mov ar.rsc = r0             /* mode = 0 (off) */
+    mov ar.rsc = r0             /* mode = 0, loadrs = 0 */
+    ;;
+    loadrs                      /* discard any kernel dirty/clean RSE frames before loading user RSE */
     ;;
 
     /* Restore dirty RSE registers from k_bsp_end if ndirty > 0. */

@@ -13,7 +13,7 @@
 
 extern "C" char _kernel_end[];
 
-constexpr uint32_t kMaxCpus = 4u;
+constexpr uint32_t kMaxCpus = 16u;
 
 struct alignas(512) TrapFrame64 {
     uint64_t r[32];           // 0x000..0x0F8 (r[16..31] = bank-1)
@@ -130,7 +130,7 @@ inline void mmio_w64(uint64_t addr, uint64_t v) {
 inline uint32_t hw_cpu_id() {
     uint64_t lid;
     asm volatile("mov %0 = cr.lid" : "=r"(lid));
-    return static_cast<uint32_t>((lid >> 24) & 3ULL);
+    return static_cast<uint32_t>((lid >> 24) & 15ULL);
 }
 
 inline uint64_t read_itc() {
