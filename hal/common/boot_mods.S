@@ -314,7 +314,7 @@ g_mod_i2c_srv_start:
     .incbin "i2c-srv.elf"
 g_mod_i2c_srv_end:
 
-#if !(defined(__sparc__) && !defined(__arch64__))
+#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__ia64__)
 .balign 16
 .global g_mod_gpu_srv_start
 .global g_mod_gpu_srv_end
@@ -358,7 +358,7 @@ g_mod_tri3d_start:
     .incbin "tri3d.elf"
 g_mod_tri3d_end:
 
-#if !(defined(__sparc__) && !defined(__arch64__))
+#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__ia64__)
 .balign 16
 .global g_mod_gldemo_start
 .global g_mod_gldemo_end

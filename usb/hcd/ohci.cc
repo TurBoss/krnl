@@ -44,7 +44,7 @@ constexpr uint32_t kOhciCmdOcr   = 1u << 3;
 constexpr uint32_t kOhciIntrWdh  = 1u << 1;
 constexpr uint32_t kOhciIntrMie  = 1u << 31;
 
-struct [[gnu::packed]] OhciHcca {
+struct OhciHcca {
     uint32_t int_table[32];
     uint16_t frame_num;
     uint16_t pad1;
@@ -53,7 +53,7 @@ struct [[gnu::packed]] OhciHcca {
 };
 static_assert(sizeof(OhciHcca) == 256);
 
-struct [[gnu::packed]] OhciEd {
+struct OhciEd {
     uint32_t flags;
     uint32_t tail_p;
     uint32_t head_p;
@@ -61,7 +61,7 @@ struct [[gnu::packed]] OhciEd {
 };
 static_assert(sizeof(OhciEd) == 16);
 
-struct [[gnu::packed]] OhciTd {
+struct OhciTd {
     uint32_t flags;
     uint32_t cbp;
     uint32_t next_td;
@@ -69,7 +69,7 @@ struct [[gnu::packed]] OhciTd {
 };
 static_assert(sizeof(OhciTd) == 16);
 
-struct [[gnu::packed]] OhciIsoTd {
+struct OhciIsoTd {
     uint32_t flags;
     uint32_t bp0;
     uint32_t next_td;

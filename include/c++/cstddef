@@ -16,8 +16,24 @@ using ::max_align_t;
 enum class byte : unsigned char {};
 
 namespace __detail {
+#if defined(__clang__)
 template <class _Ip, bool = __is_integral(_Ip)> struct __byte_int {};
 template <class _Ip> struct __byte_int<_Ip, true> { typedef _Ip type; };
+#else
+template <class _Ip> struct __byte_int {};
+template <> struct __byte_int<bool> { typedef bool type; };
+template <> struct __byte_int<char> { typedef char type; };
+template <> struct __byte_int<signed char> { typedef signed char type; };
+template <> struct __byte_int<unsigned char> { typedef unsigned char type; };
+template <> struct __byte_int<short> { typedef short type; };
+template <> struct __byte_int<unsigned short> { typedef unsigned short type; };
+template <> struct __byte_int<int> { typedef int type; };
+template <> struct __byte_int<unsigned int> { typedef unsigned int type; };
+template <> struct __byte_int<long> { typedef long type; };
+template <> struct __byte_int<unsigned long> { typedef unsigned long type; };
+template <> struct __byte_int<long long> { typedef long long type; };
+template <> struct __byte_int<unsigned long long> { typedef unsigned long long type; };
+#endif
 } // namespace __detail
 
 constexpr byte operator|(byte __l, byte __r) noexcept {

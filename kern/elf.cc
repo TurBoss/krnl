@@ -507,6 +507,8 @@ constexpr uint16_t host_elf_machine() {
     return 20u;  // EM_PPC
 #elif defined(__mips__)
     return 8u;   // EM_MIPS
+#elif defined(__ia64__)
+    return 50u;  // EM_IA_64
 #else
     return 0u;
 #endif

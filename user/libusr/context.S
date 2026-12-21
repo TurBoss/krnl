@@ -349,6 +349,133 @@ longjmp:
     ret
     restore %i1, 0, %o0
 
+#elif defined(__ia64__)
+
+.explicit
+setjmp:
+    alloc r2 = ar.pfs, 1, 0, 0, 0
+    ;;
+    mov r3 = ar.unat
+    mov r14 = r32
+    ;;
+    st8 [r14] = r1, 8       /* gp */
+    ;;
+    st8 [r14] = r4, 8
+    ;;
+    st8 [r14] = r5, 8
+    ;;
+    st8 [r14] = r6, 8
+    ;;
+    st8 [r14] = r7, 8
+    ;;
+    st8 [r14] = r12, 8      /* sp */
+    ;;
+    mov r15 = b0
+    ;;
+    st8 [r14] = r15, 8
+    mov r15 = b1
+    ;;
+    st8 [r14] = r15, 8
+    mov r15 = b2
+    ;;
+    st8 [r14] = r15, 8
+    mov r15 = b3
+    ;;
+    st8 [r14] = r15, 8
+    mov r15 = b4
+    ;;
+    st8 [r14] = r15, 8
+    mov r15 = b5
+    ;;
+    st8 [r14] = r15, 8
+    mov r15 = ar.lc
+    ;;
+    st8 [r14] = r15, 8
+    mov r15 = pr
+    ;;
+    st8 [r14] = r15, 8
+    ;;
+    st8 [r14] = r2, 8       /* ar.pfs */
+    ;;
+    st8 [r14] = r3, 8       /* ar.unat */
+    mov r15 = ar.bsp
+    ;;
+    st8 [r14] = r15, 8      /* ar.bsp */
+    mov r8 = 0
+    ;;
+    mov ar.pfs = r2
+    br.ret.sptk.many b0
+    ;;
+
+longjmp:
+    alloc r2 = ar.pfs, 2, 0, 0, 0
+    ;;
+    flushrs
+    ;;
+    mov r14 = r32
+    mov r8 = r33
+    ;;
+    cmp.eq p6, p7 = 0, r8
+    ;;
+(p6) mov r8 = 1
+    ld8 r1 = [r14], 8
+    ;;
+    ld8 r4 = [r14], 8
+    ;;
+    ld8 r5 = [r14], 8
+    ;;
+    ld8 r6 = [r14], 8
+    ;;
+    ld8 r7 = [r14], 8
+    ;;
+    ld8 r12 = [r14], 8
+    ;;
+    ld8 r15 = [r14], 8
+    ;;
+    mov b0 = r15
+    ld8 r15 = [r14], 8
+    ;;
+    mov b1 = r15
+    ld8 r15 = [r14], 8
+    ;;
+    mov b2 = r15
+    ld8 r15 = [r14], 8
+    ;;
+    mov b3 = r15
+    ld8 r15 = [r14], 8
+    ;;
+    mov b4 = r15
+    ld8 r15 = [r14], 8
+    ;;
+    mov b5 = r15
+    ld8 r15 = [r14], 8
+    ;;
+    mov ar.lc = r15
+    ld8 r15 = [r14], 8
+    ;;
+    mov pr = r15, -1
+    ld8 r16 = [r14], 8      /* saved ar.pfs */
+    ;;
+    ld8 r17 = [r14], 8      /* saved ar.unat */
+    ;;
+    ld8 r18 = [r14], 8      /* saved ar.bsp */
+    ;;
+    mov r19 = ar.rsc
+    ;;
+    and r20 = ~3, r19       /* mode = 0 */
+    ;;
+    mov ar.rsc = r20
+    ;;
+    mov ar.bspstore = r18
+    ;;
+    invala
+    mov ar.rsc = r19
+    mov ar.unat = r17
+    mov ar.pfs = r16
+    ;;
+    br.ret.sptk.many b0
+    ;;
+
 #else
 #error "setjmp of this architecture"
 #endif

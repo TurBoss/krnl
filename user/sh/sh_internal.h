@@ -151,6 +151,8 @@ using ShEnv = usr::Vec<char>; // as in common/env_text.h
 #define SH_ARCH "mips64"
 #elif defined(__sparc__)
 #define SH_ARCH "sparc64"
+#elif defined(__ia64__)
+#define SH_ARCH "ia64"
 #endif
 constexpr char kDefaultPath[] = "/ext2/bin:/boot:/nfs/" SH_ARCH "/bin:/nfs/bin";
 #undef SH_ARCH

@@ -40,7 +40,12 @@ ifeq ($(ARCH),riscv64)
                  -device virtio-blk-device,drive=hd0 \
                  -netdev $(QEMU_USER_NET) \
                  -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56
-else ifeq ($(ARCH),aarch64)
+else ifeq ($(ARCH),ia64)
+$(BUILD_DIR)/krnl.bin: $(TARGET)
+	$(OBJCOPY) -O binary $< $@
+endif
+
+ifeq ($(ARCH),aarch64)
   PLATFORM    ?= qemu-virt
   TRIPLE      := aarch64-unknown-none-elf
   USER_TRIPLE := aarch64-unknown-none-elf
@@ -207,8 +212,26 @@ else ifeq ($(ARCH),x86_64)
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
                  -netdev $(QEMU_USER_NET) \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
+else ifeq ($(ARCH),ia64)
+  PLATFORM    ?= vpc
+  IA64_PREFIX ?= /srv/t2/build/ia64-desktop-26.8-desktop-ia64-itanium2-linux/TOOLCHAIN/cross/bin/ia64-t2-linux-gnu-
+  CC          := $(IA64_PREFIX)gcc
+  CXX         := $(IA64_PREFIX)g++
+  AS          := $(IA64_PREFIX)gcc
+  LD          := $(IA64_PREFIX)ld
+  AR          := $(IA64_PREFIX)ar
+  OBJCOPY     := $(IA64_PREFIX)objcopy
+  TRIPLE      := ia64-unknown-none-elf
+  USER_TRIPLE := ia64-unknown-none-elf
+  ARCHFLAGS       := -G 0 -mno-sdata -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_AFLAGS     := -G 0 -mno-sdata -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_PIE_AFLAGS := -G 0 -mno-sdata -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_LD     := user/user_ia64.ld
+  RIVR_TARGET :=
+  QEMU        ?= /tmp/qemu-ia64-build/qemu-system-ia64
+  QEMUFLAGS   := -machine ia64-vpc -nographic -m 256M
 else
-  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc, sparc64)
+  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc, sparc64, ia64)
 endif
 
 KERN_DIR := build/$(ARCH)/kern
@@ -338,6 +361,16 @@ USER_PIC_CXXFLAGS := \
 	-ffunction-sections \
 	-fdata-sections
 
+ifeq ($(ARCH),ia64)
+# GCC cross-compiler does not accept Clang's --target or -fno-c++-static-destructors.
+COMMON_FLAGS      := $(filter-out --target=%,$(COMMON_FLAGS))
+CXXFLAGS          := $(filter-out --target=% -fno-c++-static-destructors,$(CXXFLAGS)) -Wno-error
+ASFLAGS           := $(filter-out --target=%,$(ASFLAGS))
+USER_CXXFLAGS     := $(filter-out --target=% -fno-c++-static-destructors,$(USER_CXXFLAGS)) -Wno-error
+USER_PIE_CXXFLAGS := $(filter-out --target=% -fno-c++-static-destructors,$(USER_PIE_CXXFLAGS)) -Wno-error
+USER_PIC_CXXFLAGS := $(filter-out --target=% -fno-c++-static-destructors,$(USER_PIC_CXXFLAGS)) -Wno-error
+endif
+
 ifeq ($(INTERACTIVE),1)
 USER_CXXFLAGS += -DKRNL_INTERACTIVE=1
 endif
@@ -360,7 +393,7 @@ KERN_OBJS := \
 	$(KERN_DIR)/sched.o \
 	$(KERN_DIR)/main.o
 
-ifneq ($(filter x86 ppc arm sparc,$(ARCH)),)
+ifneq ($(filter x86 ppc arm sparc ia64,$(ARCH)),)
 KERN_OBJS += $(KERN_DIR)/div64.o
 endif
 
@@ -428,8 +461,8 @@ USER_ELFS := \
 	$(USER_DIR)/glgears.elf \
 	$(USER_DIR)/vkdemo.elf
 
-ifeq ($(ARCH),sparc)
-# SPARC32 sun4m keeps krnl.elf compact (< 8 MiB QEMU cmdline boundary) by omitting PCI 3D GPU modules.
+ifneq ($(filter sparc ia64,$(ARCH)),)
+# SPARC32 sun4m and IA-64 vpc omit PCI 3D GPU modules from the compact boot image.
 USER_ELFS := $(filter-out $(USER_DIR)/gpu-srv.elf $(USER_DIR)/gldemo.elf $(USER_DIR)/glgears.elf $(USER_DIR)/vkdemo.elf,$(USER_ELFS))
 endif
 
@@ -563,6 +596,11 @@ all: $(TARGET) $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 
 $(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(KERN_LIB)
+
+ifeq ($(ARCH),ia64)
+$(BUILD_DIR)/krnl.bin: $(TARGET)
+	$(OBJCOPY) -O binary $< $@
+endif
 
 ifeq ($(ARCH),aarch64)
 LDFLAGS += --defsym=KRNL_BASE=$(KRNL_BASE)
@@ -742,9 +780,9 @@ $(LIBC_LIB): $(USER_DIR)/libusr_context.o
 
 $(USER_DIR)/libusr_context.o: user/libusr/context.S
 	@mkdir -p $(dir $@)
-	$(CXX) --target=$(USER_TRIPLE) $(USER_AFLAGS) -c $< -o $@
+	$(CXX) $(if $(filter ia64,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_AFLAGS) -c $< -o $@
 
-ifneq ($(filter x86 ppc arm sparc,$(ARCH)),)
+ifneq ($(filter x86 ppc arm sparc ia64,$(ARCH)),)
 LIBUSR_OBJS += $(USER_DIR)/libusr_div64.o
 $(LIBC_LIB): $(USER_DIR)/libusr_div64.o
 
@@ -759,7 +797,7 @@ $(LIBC_LIB): $(USER_DIR)/libusr_arm_aeabi.o
 
 $(USER_DIR)/libusr_arm_aeabi.o: user/libusr/arm_aeabi.S
 	@mkdir -p $(dir $@)
-	$(CXX) --target=$(USER_TRIPLE) $(USER_AFLAGS) -c $< -o $@
+	$(CXX) $(if $(filter ia64,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_AFLAGS) -c $< -o $@
 endif
 
 ifneq ($(filter ppc arm sparc,$(ARCH)),)
@@ -776,6 +814,15 @@ LIBUSR_OBJS += $(USER_DIR)/libusr_sparc64_bits.o
 $(LIBC_LIB): $(USER_DIR)/libusr_sparc64_bits.o
 
 $(USER_DIR)/libusr_sparc64_bits.o: user/libusr/sparc64_bits.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+endif
+
+ifeq ($(ARCH),ia64)
+LIBUSR_OBJS += $(USER_DIR)/crt0_ia64.o
+$(LIBC_LIB): $(USER_DIR)/crt0_ia64.o
+
+$(USER_DIR)/crt0_ia64.o: user/libusr/crt0_ia64.S
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 endif
@@ -1275,9 +1322,9 @@ $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 
 $(USER_DIR)/pietest.elf: user/pietest/main.cc user/common/file_position.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/user_pie.ld $(USER_LD) $(USER_LIB)
 	@mkdir -p $(dir $@)
-ifneq ($(filter sparc sparc64,$(ARCH)),)
+ifneq ($(filter sparc sparc64 ia64,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c user/pietest/main.cc -o $(USER_DIR)/pietest.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc ia64,$(ARCH)),$(USER_LIB))
 else
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/pietest/main.cc -o $(USER_DIR)/pietest.o
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o
@@ -1290,9 +1337,9 @@ endif
 
 $(USER_DIR)/ld.so.elf: user/ldso/main.cc include/abi/dyn.h user/common/ring_client.h $(ABI_HDRS) user/user_pie.ld $(USER_LD) $(LDSO_EXTRA) $(USER_LIB)
 	@mkdir -p $(dir $@)
-ifneq ($(filter sparc sparc64,$(ARCH)),)
+ifneq ($(filter sparc sparc64 ia64,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc ia64,$(ARCH)),$(USER_LIB))
 else
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(LDSO_EXTRA)
@@ -1333,7 +1380,7 @@ $(PIC_DIR)/libusr_alloc.o: user/libusr/alloc.cc
 
 $(PIC_DIR)/libusr_context.o: user/libusr/context.S
 	@mkdir -p $(dir $@)
-	$(CXX) --target=$(USER_TRIPLE) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
+	$(CXX) $(if $(filter ia64,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
 
 $(PIC_DIR)/libusr_div64.o: user/libusr/div64.cc
 	@mkdir -p $(dir $@)
@@ -1341,7 +1388,7 @@ $(PIC_DIR)/libusr_div64.o: user/libusr/div64.cc
 
 $(PIC_DIR)/libusr_arm_aeabi.o: user/libusr/arm_aeabi.S
 	@mkdir -p $(dir $@)
-	$(CXX) --target=$(USER_TRIPLE) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
+	$(CXX) $(if $(filter ia64,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
 
 $(PIC_DIR)/libusr_ppc_float.o: user/libusr/ppc_float.cc
 	@mkdir -p $(dir $@)
@@ -1880,19 +1927,69 @@ $(USER_DIR)/uvc-srv.elf: usb/uvc-srv/main.cc $(USB_CLIENT_OBJS) $(USB_HDRS) $(AB
 	$(CXX) $(USER_CXXFLAGS) -I. -Iusb -c usb/uvc-srv/main.cc -o $(USER_DIR)/uvc-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/uvc-srv.o $(USB_CLIENT_OBJS) $(USER_LIB)
 
+# In-process native JIT library (librivr.a) for 2D/3D software GPU acceleration.
+RIVR_JIT_BACKEND :=
+ifeq ($(ARCH),x86_64)
+  RIVR_JIT_BACKEND := x86
+  RIVR_JIT_DEFINE  := RIVR_BACKEND_X86
+else ifeq ($(ARCH),x86)
+  RIVR_JIT_BACKEND := x86
+  RIVR_JIT_DEFINE  := RIVR_BACKEND_X86
+else ifeq ($(ARCH),aarch64)
+  RIVR_JIT_BACKEND := arm
+  RIVR_JIT_DEFINE  := RIVR_BACKEND_ARM
+else ifeq ($(ARCH),arm)
+  RIVR_JIT_BACKEND := arm32
+  RIVR_JIT_DEFINE  := RIVR_BACKEND_ARM32
+else ifeq ($(ARCH),riscv64)
+  RIVR_JIT_BACKEND := riscv
+  RIVR_JIT_DEFINE  := RIVR_BACKEND_RISCV
+else ifneq ($(filter ppc64 ppc64le,$(ARCH)),)
+  RIVR_JIT_BACKEND := ppc
+  RIVR_JIT_DEFINE  := RIVR_BACKEND_PPC
+else ifneq ($(filter sparc sparc64,$(ARCH)),)
+  RIVR_JIT_BACKEND := sparc
+  RIVR_JIT_DEFINE  := RIVR_BACKEND_SPARC
+endif
+
+ifneq ($(RIVR_JIT_BACKEND),)
+RIVR_JIT_DIR  := build/$(ARCH)/rivr
+RIVR_JIT_LIB  := build/$(ARCH)/librivr.a
+RIVR_JIT_SRCS := $(filter-out rivr/comp/main.cc rivr/comp/compile.cc rivr/comp/prelude.cc,$(sort $(wildcard rivr/comp/*.cc))) \
+                 $(sort $(wildcard rivr/codegen/*.cc)) \
+                 $(sort $(wildcard rivr/codegen/$(RIVR_JIT_BACKEND)/*.cc))
+RIVR_JIT_OBJS := $(RIVR_JIT_SRCS:rivr/%.cc=$(RIVR_JIT_DIR)/%.o) $(RIVR_JIT_DIR)/comp/compile.o
+RIVR_JIT_CXXFLAGS := $(filter-out -std=c++20 -Werror,$(USER_CXXFLAGS)) -std=c++17 \
+                     -Iinclude/c++ -Iinclude/libc -Irivr -Irivr/comp -D$(RIVR_JIT_DEFINE) -DRIVR_NO_FRONT -DRIVR_NO_DLOPEN \
+                     -Wno-unused-parameter -Wno-error
+GPU_JIT_FLAGS := -DGPU_HAVE_RIVR_JIT=1 -Iinclude/c++ -Iinclude/libc -isystem rivr -isystem rivr/comp
+
+$(RIVR_JIT_DIR)/%.o: rivr/%.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(RIVR_JIT_CXXFLAGS) -c $< -o $@
+
+$(RIVR_JIT_LIB): $(RIVR_JIT_OBJS)
+	@mkdir -p $(dir $@)
+	rm -f $@
+	$(AR) rcs $@ $(RIVR_JIT_OBJS)
+else
+RIVR_JIT_LIB  :=
+GPU_JIT_FLAGS :=
+endif
+
 GPU_CORE_HDRS := $(wildcard gpu/core/*.h gpu/core/shader/*.h gpu/core/util/*.h) $(ABI_HDRS) user/common/vec.h user/common/mem.h \
 	user/common/session.h user/common/lock.h user/common/tlsf.h user/common/ring_client.h user/common/shm_map.h include/libc/setjmp.h include/usr/usr.h
 FB_DRV_H := gpu/drivers/fb_drv.h $(GPU_CORE_HDRS)
 GPU_SHADER_OBJS := $(USER_DIR)/gpu_shader_ir.o $(USER_DIR)/gpu_shader_fragtest.o $(USER_DIR)/gpu_shader_doubles.o \
-	$(USER_DIR)/gpu_shader_interp.o $(USER_DIR)/gpu_pipe.o \
+	$(USER_DIR)/gpu_shader_interp.o $(if $(RIVR_JIT_BACKEND),$(USER_DIR)/gpu_shader_jit.o) $(USER_DIR)/gpu_pipe.o \
 	$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_pipe_geom.o $(USER_DIR)/gpu_sw_pipe_rast.o $(USER_DIR)/gpu_sw_pipe_blit.o \
-	$(USER_DIR)/gpu_sw_tess.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o $(USER_DIR)/gpu_sw_compute.o
+	$(USER_DIR)/gpu_sw_tess.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o $(if $(RIVR_JIT_BACKEND),$(USER_DIR)/gpu_sw_2d_jit.o) $(USER_DIR)/gpu_sw_compute.o
 GPU_SRV_OBJS := $(USER_DIR)/gpu_srv_pipe.o $(USER_DIR)/gpu_srv_sw.o $(USER_DIR)/gpu_srv_draw2d.o $(USER_DIR)/gpu_srv_draw2d_fs.o $(USER_DIR)/gpu_srv_drm_cs.o $(USER_DIR)/gpu_srv_drm_ctl.o
 
 $(USER_DIR)/gpu_shader_spirv.o $(USER_DIR)/gpu_glsl_spirv.o: $(wildcard gpu/core/shader/spirv/*)
 $(USER_DIR)/gpu_shader_%.o: gpu/core/shader/%.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) $(GPU_JIT_FLAGS) -Igpu -c $< -o $@
 
 GLSL_SRCS := binary builtins decimal eval join link lower lower_ops lower_expr opt parse parse_expr parse_type pp spirv util
 GLSL_OBJS := $(patsubst %,$(USER_DIR)/gpu_glsl_%.o,$(GLSL_SRCS))
@@ -1901,9 +1998,9 @@ $(USER_DIR)/gpu_glsl_%.o: gpu/core/shader/glsl/%.cc gpu/core/shader/glsl/interna
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_pipe_geom.o $(USER_DIR)/gpu_sw_pipe_rast.o $(USER_DIR)/gpu_sw_pipe_blit.o $(USER_DIR)/gpu_sw_tess.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o $(USER_DIR)/gpu_sw_compute.o: $(USER_DIR)/gpu_sw_%.o: gpu/core/util/sw_%.cc $(GPU_CORE_HDRS)
+$(USER_DIR)/gpu_sw_pipe.o $(USER_DIR)/gpu_sw_pipe_geom.o $(USER_DIR)/gpu_sw_pipe_rast.o $(USER_DIR)/gpu_sw_pipe_blit.o $(USER_DIR)/gpu_sw_tess.o $(USER_DIR)/gpu_sw_tex.o $(USER_DIR)/gpu_sw_2d.o $(USER_DIR)/gpu_sw_2d_jit.o $(USER_DIR)/gpu_sw_compute.o: $(USER_DIR)/gpu_sw_%.o: gpu/core/util/sw_%.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) $(GPU_JIT_FLAGS) -Igpu -c $< -o $@
 
 
 $(USER_DIR)/gpu_pipe.o: gpu/core/pipe.cc $(GPU_CORE_HDRS)
@@ -2322,10 +2419,10 @@ $(USER_DIR)/gpu_srv_drm_%.o: gpu/gpu-srv/drm_%.cc $(GPU_SRV_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-$(USER_DIR)/gpu-srv.elf: gpu/gpu-srv/main.cc $(GPU_SRV_HDRS) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(GPU_SRV_OBJS) $(I2C_CORE_OBJS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/gpu-srv.elf: gpu/gpu-srv/main.cc $(GPU_SRV_HDRS) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(GPU_SRV_OBJS) $(I2C_CORE_OBJS) $(RIVR_JIT_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c gpu/gpu-srv/main.cc -o $(USER_DIR)/gpu-srv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gpu-srv.o $(GPU_SRV_OBJS) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(I2C_CORE_OBJS) $(LIBC_LIB) $(USER_LIB)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gpu-srv.o $(GPU_SRV_OBJS) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(I2C_CORE_OBJS) $(RIVR_JIT_LIB) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/term.elf: user/term/main.cc $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/terminal_input.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

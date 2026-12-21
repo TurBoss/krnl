@@ -17,7 +17,11 @@ template <class _Tp, _Tp... _Ip> struct integer_sequence {
     static constexpr size_t size() noexcept { return sizeof...(_Ip); }
 };
 template <size_t... _Ip> using index_sequence = integer_sequence<size_t, _Ip...>;
+#if defined(__clang__)
 template <class _Tp, _Tp _Np> using make_integer_sequence = __make_integer_seq<integer_sequence, _Tp, _Np>;
+#else
+template <class _Tp, _Tp _Np> using make_integer_sequence = integer_sequence<_Tp, __integer_pack(_Np)...>;
+#endif
 template <size_t _Np> using make_index_sequence = make_integer_sequence<size_t, _Np>;
 template <class... _Tp> using index_sequence_for = make_index_sequence<sizeof...(_Tp)>;
 

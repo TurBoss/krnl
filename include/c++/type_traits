@@ -162,7 +162,11 @@ template <class _Tp> struct is_trivial : bool_constant<__is_trivial(_Tp)> {};
 template <class _Tp> struct is_trivially_copyable : bool_constant<__is_trivially_copyable(_Tp)> {};
 template <class _Tp> struct is_standard_layout : bool_constant<__is_standard_layout(_Tp)> {};
 template <class _Tp> struct is_pod : bool_constant<__is_pod(_Tp)> {};
+#if defined(__clang__)
 template <class _Tp> struct is_literal_type : bool_constant<__is_literal(_Tp)> {};
+#else
+template <class _Tp> struct is_literal_type : bool_constant<__is_literal_type(_Tp)> {};
+#endif
 template <class _Tp> struct is_empty : bool_constant<__is_empty(_Tp)> {};
 template <class _Tp> struct is_polymorphic : bool_constant<__is_polymorphic(_Tp)> {};
 template <class _Tp> struct is_abstract : bool_constant<__is_abstract(_Tp)> {};

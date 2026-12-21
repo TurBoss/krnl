@@ -45,12 +45,16 @@ inline constexpr uint8_t kBreak[] = {0x7F, 0xE0, 0, 8}; // trap
 inline constexpr uint8_t kBreak[] = {0, 0, 0, 0x0D};    // break
 #elif defined(__sparc__)
 inline constexpr uint8_t kBreak[] = {0x91, 0xD0, 0x20, 1}; // ta 1
+#elif defined(__ia64__)
+inline constexpr uint8_t kBreak[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; // break.m 0 bundle
 #endif
 
 #if defined(__x86_64__) || defined(__i386__)
 inline constexpr uint32_t kInsnAlign = 1;
 #elif defined(__riscv)
 inline constexpr uint32_t kInsnAlign = 2;
+#elif defined(__ia64__)
+inline constexpr uint32_t kInsnAlign = 16;
 #else
 inline constexpr uint32_t kInsnAlign = 4;
 #endif
@@ -112,6 +116,8 @@ inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
     return w == 0x7FE00008u ? 4u : 0u;
 #elif defined(__mips__)
     return (w & 0xFC00003Fu) == 0x0000000Du ? 4u : 0u;
+#elif defined(__ia64__)
+    return w == 0u ? 16u : 0u;
 #else
     return w == 0x91D02001u ? 4u : 0u;
 #endif

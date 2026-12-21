@@ -738,6 +738,8 @@ void breaks_and_fork() {
             "trap"
 #elif defined(__mips__)
             "break"
+#elif defined(__ia64__)
+            "break 0"
 #else
             "ta 1"
 #endif

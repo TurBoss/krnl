@@ -61,6 +61,11 @@ struct alignas(64) TaskContext {
     // 64-byte aligned for XSAVE/XRSTOR (x87 + SSE + AVX = 832 bytes), FXSAVE (512), or FNSAVE (108).
     alignas(64) uint8_t fpu[896];
 #endif
+#elif defined(__ia64__)
+struct alignas(512) TaskContext {
+    uint8_t storage[640];
+    alignas(512) uint8_t rse_buf[1536];
+    alignas(16) uint8_t fpu[544];
 #else
 struct alignas(16) TaskContext {
     uint8_t storage[320];

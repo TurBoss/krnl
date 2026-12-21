@@ -15,6 +15,7 @@ uint64_t udivmod64(uint64_t n, uint64_t d, uint64_t* rem) {
         if (rem) *rem = n;
         return 0;
     }
+#if !defined(__ia64__)
     if (n <= 0xFFFFFFFFULL) {
         const uint32_t n32 = static_cast<uint32_t>(n);
         const uint32_t d32 = static_cast<uint32_t>(d);
@@ -38,6 +39,7 @@ uint64_t udivmod64(uint64_t n, uint64_t d, uint64_t* rem) {
         if (rem) *rem = r;
         return (static_cast<uint64_t>(q_hi) << 32) | q_lo;
     }
+#endif
     uint64_t q = 0, r = 0;
     for (int i = 63; i >= 0; --i) {
         r = (r << 1) | ((n >> i) & 1u);
@@ -81,3 +83,22 @@ extern "C" int64_t __moddi3(int64_t a, int64_t b) {
     udivmod64(magnitude(a), magnitude(b), &r);
     return with_sign(r, a < 0);
 }
+
+#if defined(__ia64__)
+extern "C" uint32_t __udivsi3(uint32_t a, uint32_t b) {
+    return static_cast<uint32_t>(udivmod64(a, b, nullptr));
+}
+extern "C" uint32_t __umodsi3(uint32_t a, uint32_t b) {
+    uint64_t r;
+    udivmod64(a, b, &r);
+    return static_cast<uint32_t>(r);
+}
+extern "C" int32_t __divsi3(int32_t a, int32_t b) {
+    return static_cast<int32_t>(with_sign(udivmod64(magnitude(a), magnitude(b), nullptr), (a < 0) != (b < 0)));
+}
+extern "C" int32_t __modsi3(int32_t a, int32_t b) {
+    uint64_t r;
+    udivmod64(magnitude(a), magnitude(b), &r);
+    return static_cast<int32_t>(with_sign(r, a < 0));
+}
+#endif
