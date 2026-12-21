@@ -667,7 +667,7 @@ void spawn_acpi_drivers(abi::IoRing& ring, Registry& reg, Report& acpi) {
     if (!acpi.empty()) return;
     usr::Vec<char> devices;
     if (!usr::read_all(ring, "/dev/bus/acpi", devices) || nothing(devices)) {
-        if (!usr::read_all(ring, "/acpi/devices", devices) || nothing(devices)) return;
+        if (!usr::read_all(ring, "/dev/acpi/devices", devices) || nothing(devices)) return;
     }
     reg.ensure_loaded(ring);
 

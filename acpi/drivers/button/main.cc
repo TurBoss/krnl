@@ -38,7 +38,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t) {
         acpi::Client acpi(ring);
         acpi.each("PNP0C0C", [&](const char* path) { buttons.append(path, usr::cstr_len(path) + 1); });
     }
-    const int32_t events = usr::p9_open(ring, "/acpi/event", abi::kOpenRead);
+    const int32_t events = usr::p9_open(ring, "/dev/acpi/event", abi::kOpenRead);
     if (events < 0) usr::exit(ring, 1);
     usr::SharedPage page(ring);
     for (;;) {

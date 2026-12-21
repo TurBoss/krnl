@@ -151,7 +151,7 @@ fn isize main(isize argc, **u8 argv) {
     *u8 port = "443";
     if (argc >= 3) port = argv[2];
 
-    i64 cfd = open("/net/tcp/clone");
+    i64 cfd = open("/dev/net/tcp/clone");
     if cfd < 0 {
         print("httpsget: cannot open /net/tcp/clone");
         return 1;
@@ -164,12 +164,12 @@ fn isize main(isize argc, **u8 argv) {
     cid_buf[cid_len] = 0;
 
     [64]u8 ctl_path;
-    isize p = str_copy(&ctl_path[0], 64, "/net/tcp/");
+    isize p = str_copy(&ctl_path[0], 64, "/dev/net/tcp/");
     p = str_append(&ctl_path[0], p, 64, &cid_buf[0]);
     str_append(&ctl_path[0], p, 64, "/ctl");
 
     [64]u8 data_path;
-    p = str_copy(&data_path[0], 64, "/net/tcp/");
+    p = str_copy(&data_path[0], 64, "/dev/net/tcp/");
     p = str_append(&data_path[0], p, 64, &cid_buf[0]);
     str_append(&data_path[0], p, 64, "/data");
 

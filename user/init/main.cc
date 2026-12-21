@@ -487,7 +487,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         ManagedSvc& acpi = daemons[12];
         daemons[4].pid = spawn_with_caps(ring, daemons[4].name, daemons[4].caps, abi::kSpawnServer);
         acpi.pid = spawn_with_caps(ring, acpi.name, acpi.caps, abi::kSpawnServer);
-        if (acpi.pid >= 0) wait_for_service(ring, "/acpi/devices", acpi.pid);
+        if (acpi.pid >= 0) wait_for_service(ring, "/dev/acpi/devices", acpi.pid);
     }
 #endif
 

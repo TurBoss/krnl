@@ -15,7 +15,7 @@
 
 namespace {
 
-constexpr char kLoop[] = "/net/lo/capture";
+constexpr char kLoop[] = "/dev/net/lo/capture";
 
 bool echo(int fd, uint8_t sequence) {
     uint8_t msg[1408]{127, 0, 0, 1};
@@ -62,7 +62,7 @@ extern "C" int main(int argc, char** argv) {
 
     const int slow = open(kLoop, O_RDONLY | O_NONBLOCK);
     const int fast = open(kLoop, O_RDWR | O_NONBLOCK);
-    const int udp = open("/net/udp/datagram", O_RDWR);
+    const int udp = open("/dev/net/udp/datagram", O_RDWR);
     CHECK(slow >= 0 && fast >= 0 && udp >= 0);
     uint8_t data[2048];
     abi::CaptureHeader h{};
@@ -100,7 +100,7 @@ extern "C" int main(int argc, char** argv) {
     close(slow);
     close(udp);
 
-    const int eth = open("/net/eth0/capture", O_RDWR | O_NONBLOCK);
+    const int eth = open("/dev/net/eth0/capture", O_RDWR | O_NONBLOCK);
     CHECK(eth >= 0);
     CHECK(write(eth, "promisc", 7) < 0 && errno == EINVAL);
     CHECK(write(eth, "promisc on off", 14) < 0 && errno == EINVAL);
@@ -108,7 +108,7 @@ extern "C" int main(int argc, char** argv) {
         CHECK(write(eth, "promisc on", 10) == 10);
         CHECK(write(eth, "promisc off", 11) == 11);
         CHECK(write(eth, "promisc off", 11) == 11);
-        const int status = open("/net/eth0/status", O_RDONLY);
+        const int status = open("/dev/net/eth0/status", O_RDONLY);
         CHECK(status >= 0);
         const ssize_t n = read(status, data, sizeof(data) - 1);
         CHECK(n > 0);
@@ -118,7 +118,7 @@ extern "C" int main(int argc, char** argv) {
     } else {
         CHECK(errno == ENOSYS);
     }
-    const int ping = open("/net/ping", O_WRONLY);
+    const int ping = open("/dev/net/ping", O_WRONLY);
     CHECK(ping >= 0 && write(ping, "10.0.2.2", 8) == 8);
     bool tx = false, rx = false;
     while (!rx && next(eth, h, data, sizeof(data))) {

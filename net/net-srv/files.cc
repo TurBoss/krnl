@@ -1156,7 +1156,7 @@ void answer(const abi::IpcMsg& m, int32_t status) {
 }
 
 bool files_init() {
-    static constexpr char kPath[] = "/net";
+    static constexpr char kPath[] = "/dev/net";
     return usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kPath), sizeof(kPath) - 1,
                                                 abi::kServePrefix | abi::kServePoll, 0)) >= 0;
 }

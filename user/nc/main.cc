@@ -27,15 +27,15 @@ extern "C" int main(int argc, char** argv) {
     }
     if (!port_s) return 0;
 
-    const int lclone = open("/net/tcp/clone", O_RDONLY);
+    const int lclone = open("/dev/net/tcp/clone", O_RDONLY);
     if (lclone < 0) return 1;
 
     char cid[16]{};
     read(lclone, cid, sizeof(cid) - 1);
 
     char ctl_path[32], lis_path[32], acmd[32];
-    snprintf(ctl_path, sizeof(ctl_path), "/net/tcp/%s/ctl", cid);
-    snprintf(lis_path, sizeof(lis_path), "/net/tcp/%s/listen", cid);
+    snprintf(ctl_path, sizeof(ctl_path), "/dev/net/tcp/%s/ctl", cid);
+    snprintf(lis_path, sizeof(lis_path), "/dev/net/tcp/%s/listen", cid);
     const int alen = snprintf(acmd, sizeof(acmd), "announce %s", port_s);
 
     const int lctl = open(ctl_path, O_RDWR);
@@ -51,8 +51,8 @@ extern "C" int main(int argc, char** argv) {
     int exit_code = 2;
     if (acc_id[0] != '\0') {
         char data_path[32], actl_path[32];
-        snprintf(data_path, sizeof(data_path), "/net/tcp/%s/data", acc_id);
-        snprintf(actl_path, sizeof(actl_path), "/net/tcp/%s/ctl", acc_id);
+        snprintf(data_path, sizeof(data_path), "/dev/net/tcp/%s/data", acc_id);
+        snprintf(actl_path, sizeof(actl_path), "/dev/net/tcp/%s/ctl", acc_id);
 
         const int adata = open(data_path, O_RDWR), actl = open(actl_path, O_RDWR);
 

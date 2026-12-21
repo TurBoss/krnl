@@ -689,10 +689,10 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
     } else if (starts_with(cmd, "rm ") && cmd[3] != '\0') {
         g_last_status = unlink_retry(ring, cmd + 3) == 0 ? 0 : 1;
     } else if (cmd_eq(cmd, "ping 10.0.2.2")) {
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/net/ping");
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/net/ping");
     } else if (starts_with(cmd, "ping ") && cmd[5] != '\0') {
-        write_path(ring, shm_id, shm_buf, "/net/ping", cmd + 5);
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/net/ping");
+        write_path(ring, shm_id, shm_buf, "/dev/net/ping", cmd + 5);
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/net/ping");
     } else if (cmd_eq(cmd, "smptest")) {
         static constexpr char kMod[] = "hello";
         const int32_t child = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, 0,
@@ -1270,7 +1270,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 20, 96));
         auto http_get = [&](const char* req, char* out, size_t cap) {
             out[0] = '\0';
-            const int32_t cl = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
+            const int32_t cl = open_retry(ring, "/dev/net/tcp/clone", abi::kOpenRead);
             if (cl < 0) return;
             char* s = shm_buf + 2560;
             s[0] = '\0';
@@ -1283,7 +1283,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
             char p[48];
             auto mkp = [&](const char* leaf) {
                 size_t k = 0;
-                k = usr::append_str(p, k, "/net/tcp/");
+                k = usr::append_str(p, k, "/dev/net/tcp/");
                 k = usr::append_uint(p, k, cid);
                 k = usr::append_str(p, k, "/");
                 k = usr::append_str(p, k, leaf);
@@ -1719,7 +1719,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         line[pos] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
     } else if (cmd_eq(cmd, "nslookup") || starts_with(cmd, "nslookup ")) {
-        cat_path(ring, cons_fd, shm_id, shm_buf, "/net/dns");
+        cat_path(ring, cons_fd, shm_id, shm_buf, "/dev/net/dns");
     } else if (cmd_eq(cmd, "nettest")) {
         auto shm_rd = [&](int32_t fd, char* out, size_t max_len) {
             char* buf = shm_buf + 2560;
@@ -1745,7 +1745,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         // Conversation directories are numbered by the clone file; other services may already hold low numbers.
         auto open_conv = [&](const char* proto, const char* id, const char* leaf, uint32_t flags) {
             char path[48];
-            size_t p = usr::append_str(path, 0, "/net/");
+            size_t p = usr::append_str(path, 0, "/dev/net/");
             p = usr::append_str(path, p, proto);
             p = usr::append_str(path, p, "/");
             for (size_t i = 0; id[i] >= '0' && id[i] <= '9' && p + 1 < sizeof(path); ++i) path[p++] = id[i];
@@ -1758,7 +1758,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         auto is_id = [](const char* id) { return id[0] >= '0' && id[0] <= '9'; };
 
         int32_t tcp_clone = abi::kErrNoEnt;
-        while (tcp_clone < 0) tcp_clone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
+        while (tcp_clone < 0) tcp_clone = open_retry(ring, "/dev/net/tcp/clone", abi::kOpenRead);
         char cid[16]{};
         shm_rd(tcp_clone, cid, sizeof(cid));
         int32_t tcp_ctl = open_conv("tcp", cid, "ctl", abi::kOpenRead | abi::kOpenWrite);
@@ -1772,7 +1772,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         cl_fd(tcp_ctl);
         cl_fd(tcp_clone);
 
-        int32_t udp_clone = open_retry(ring, "/net/udp/clone", abi::kOpenRead);
+        int32_t udp_clone = open_retry(ring, "/dev/net/udp/clone", abi::kOpenRead);
         char ucid[16]{};
         shm_rd(udp_clone, ucid, sizeof(ucid));
         int32_t udp_ctl = open_conv("udp", ucid, "ctl", abi::kOpenRead | abi::kOpenWrite);
@@ -1785,7 +1785,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         cl_fd(udp_ctl);
         cl_fd(udp_clone);
 
-        int32_t w_clone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
+        int32_t w_clone = open_retry(ring, "/dev/net/tcp/clone", abi::kOpenRead);
         char wcid[16]{};
         shm_rd(w_clone, wcid, sizeof(wcid));
         int32_t w_ctl = open_conv("tcp", wcid, "ctl", abi::kOpenRead | abi::kOpenWrite);
@@ -1816,14 +1816,14 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
 
         // Plan 9 TCP server socket test: announce 8080 -> connect -> listen -> data exchange, over IPv4 and IPv6.
         for (uint32_t v6 = 0; v6 < 2; ++v6) {
-            int32_t l_clone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
+            int32_t l_clone = open_retry(ring, "/dev/net/tcp/clone", abi::kOpenRead);
             char lcid[16]{};
             shm_rd(l_clone, lcid, sizeof(lcid));
             int32_t l_ctl = open_conv("tcp", lcid, "ctl", abi::kOpenRead | abi::kOpenWrite);
             wr_str(l_ctl, "announce 8080");
             cl_fd(l_ctl);
 
-            int32_t c_clone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
+            int32_t c_clone = open_retry(ring, "/dev/net/tcp/clone", abi::kOpenRead);
             char ccid[16]{};
             shm_rd(c_clone, ccid, sizeof(ccid));
             int32_t c_ctl = open_conv("tcp", ccid, "ctl", abi::kOpenRead | abi::kOpenWrite);
@@ -2474,7 +2474,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "echo hello from planB tmpfs! > /tmp/note");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "cat /tmp/note");
     for (int tries = 0; tries < 600; ++tries) {
-        const int32_t mfd = usr::p9_open(ring, "/net/mac", abi::kOpenRead);
+        const int32_t mfd = usr::p9_open(ring, "/dev/net/mac", abi::kOpenRead);
         if (mfd >= 0) { usr::close(ring, mfd); break; }
         (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 15));
     }

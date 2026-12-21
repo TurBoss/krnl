@@ -330,7 +330,7 @@ struct Input {
 
     bool start(const char* name, bool promisc) {
         char path[64];
-        if (!*name || strchr(name, '/') || snprintf(path, sizeof(path), "/net/%s/capture", name) >= 64) return false;
+        if (!*name || strchr(name, '/') || snprintf(path, sizeof(path), "/dev/net/%s/capture", name) >= 64) return false;
         fd = open(path, O_RDWR | O_NONBLOCK);
         if (fd < 0) return false;
         live = true;

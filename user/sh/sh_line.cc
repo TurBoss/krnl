@@ -349,12 +349,12 @@ uint32_t parse_u32(const char* s) {
         drop();
         rx_len = mark = 0;
         closed = false;
-        cfd = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
+        cfd = open_retry(ring, "/dev/net/tcp/clone", abi::kOpenRead);
         if (cfd < 0) break;
         if (io(abi::OpCode::kRead, cfd, 16) <= 0) continue;
         const uint32_t cid = parse_u32(shm_buf + 2560);
         char path[32];
-        size_t p = usr::append_str(path, 0, "/net/tcp/");
+        size_t p = usr::append_str(path, 0, "/dev/net/tcp/");
         p = usr::append_uint(path, p, cid);
         path[usr::append_str(path, p, "/ctl")] = '\0';
         const int32_t ctl_fd = open_retry(ring, path, abi::kOpenWrite);

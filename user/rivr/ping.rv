@@ -13,7 +13,7 @@ fn isize cstr_len(*u8 s) {
 
 fn isize main(isize argc, **u8 argv) {
     if argc >= 2 {
-        i64 wfd = open("/net/ping", O_WRONLY, 0);
+        i64 wfd = open("/dev/net/ping", O_WRONLY, 0);
         if (wfd < 0)
             return 1;
         i64 len = cstr_len(argv[1]) as i64;
@@ -24,7 +24,7 @@ fn isize main(isize argc, **u8 argv) {
             return 1;
         }
     }
-    i64 fd = open("/net/ping");
+    i64 fd = open("/dev/net/ping");
     if fd < 0 {
         print("ping: cannot open /net/ping");
         return 1;

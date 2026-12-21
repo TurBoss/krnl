@@ -465,7 +465,7 @@ struct NfsClient {
         close_tcp(ring);
         if (!ensure_rpc_bufs(ring)) { last_err = "shm"; return false; }
 
-        clone_fd = open_retry(ring, "/net/tcp/clone", abi::kOpenRead | abi::kOpenWrite);
+        clone_fd = open_retry(ring, "/dev/net/tcp/clone", abi::kOpenRead | abi::kOpenWrite);
         if (clone_fd < 0) { last_err = "clone"; last_status = static_cast<uint32_t>(-clone_fd); return false; }
 
         // Read conversation ID from /net/tcp/clone via SHM
@@ -496,13 +496,13 @@ struct NfsClient {
         if (clen == 0) { close_tcp(ring); return false; }
 
         char ctl_path[64]{};
-        size_t p = usr::append_str(ctl_path, 0, "/net/tcp/");
+        size_t p = usr::append_str(ctl_path, 0, "/dev/net/tcp/");
         p = usr::append_str(ctl_path, p, cid);
         p = usr::append_str(ctl_path, p, "/ctl");
         ctl_path[p] = '\0';
 
         char data_path[64]{};
-        p = usr::append_str(data_path, 0, "/net/tcp/");
+        p = usr::append_str(data_path, 0, "/dev/net/tcp/");
         p = usr::append_str(data_path, p, cid);
         p = usr::append_str(data_path, p, "/data");
         data_path[p] = '\0';
@@ -772,7 +772,7 @@ struct NfsClient {
         if (read_small(ring, "/dev/urandom", boot_verf, sizeof(boot_verf), false) != sizeof(boot_verf))
             __builtin_memcpy(boot_verf, "KRNL4101", 8);
         char mac[32]{};
-        const size_t n = read_small(ring, "/net/mac", mac, sizeof(mac) - 1, true);
+        const size_t n = read_small(ring, "/dev/net/mac", mac, sizeof(mac) - 1, true);
         size_t p = usr::append_str(owner, 0, "krnl-nfs41-");
         for (size_t i = 0; i < n && mac[i] > ' ' && p + 1 < sizeof(owner); ++i)
             if (mac[i] != ':') owner[p++] = mac[i];
@@ -1428,7 +1428,7 @@ void mount_at_boot(abi::IoRing& ring) {
     for (size_t i = 0; start + i < path; ++i) ip[i] = start[i];
     for (uint32_t i = 0; i < 120u; ++i) {
         usr::Vec<char> dhcp;
-        if (usr::read_all(ring, "/net/dhcp", dhcp) &&
+        if (usr::read_all(ring, "/dev/net/dhcp", dhcp) &&
             starts_with(dhcp.data(), dhcp.size(), "dhcp=OK")) break;
         usr::sleep_ms(ring, 100u);
     }

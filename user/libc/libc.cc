@@ -1929,7 +1929,7 @@ static bool parse_dotted_ipv4(const char* s, uint32_t* be_out) {
 int dns_resolve(const char* host, uint32_t* ipv4_be_out) {
     if (!host || !ipv4_be_out || host[0] == '\0') return -1;
     if (parse_dotted_ipv4(host, ipv4_be_out)) return 0;
-    const int fd = open("/net/dns", O_RDWR);
+    const int fd = open("/dev/net/dns", O_RDWR);
     if (fd < 0) return -1;
     char q[80]{};
     const int qn = snprintf(q, sizeof(q), "resolve %s", host);

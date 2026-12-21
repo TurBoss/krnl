@@ -13,13 +13,13 @@ fn isize cstr_len(*u8 s) {
 
 fn isize main(isize argc, **u8 argv) {
     if argc >= 2 {
-        i64 wfd = open("/net/dns", O_WRONLY, 0);
+        i64 wfd = open("/dev/net/dns", O_WRONLY, 0);
         if wfd >= 0 {
             write(wfd, argv[1], cstr_len(argv[1]) as i64);
             close(wfd);
         }
     }
-    i64 fd = open("/net/dns");
+    i64 fd = open("/dev/net/dns");
     if fd < 0 {
         print("nslookup: cannot open /net/dns");
         return 1;

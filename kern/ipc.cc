@@ -36,8 +36,8 @@ bool service_is_streaming(const ServiceEndpoint& svc) {
            str_starts_with(svc.path.data(), svc.path.size(), "/dev/tty") ||
            str_starts_with(svc.path.data(), svc.path.size(), "/dev/hid") ||
            str_starts_with(svc.path.data(), svc.path.size(), "/dev/pty") ||
-           str_eq(svc.path.data(), svc.path.size(), "/net") ||
-           str_starts_with(svc.path.data(), svc.path.size(), "/net/");
+           str_eq(svc.path.data(), svc.path.size(), "/dev/net") ||
+           str_starts_with(svc.path.data(), svc.path.size(), "/dev/net/");
 }
 
 WaitList& wait_list(WaitOn kind, uint64_t id) {

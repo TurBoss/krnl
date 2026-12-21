@@ -52,7 +52,7 @@ size_t probe_acpi_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out) {
             void* const mem = usr::malloc(sizeof(AcpiBus));
             if (!mem) return;
             AcpiBus* const b = new (mem) AcpiBus(ring);
-            b->fd = usr::p9_open(ring, "/acpi/ec", abi::kOpenRead | abi::kOpenWrite);
+            b->fd = usr::p9_open(ring, "/dev/acpi/ec", abi::kOpenRead | abi::kOpenWrite);
             b->bus.base = static_cast<uint8_t>(ec >> 8), b->bus.ctx = b;
             b->bus.read = AcpiBus::read, b->bus.write = AcpiBus::write, b->bus.sleep_ms = AcpiBus::sleep;
             ec_smbus_init(b->bus, path, id[7] == '5');

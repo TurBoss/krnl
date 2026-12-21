@@ -373,7 +373,7 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
     // 1. Built-in kernel virtual directories.
     if (str_eq(cand, cand_len, "/")     || str_eq(cand, cand_len, "/proc") ||
-        str_eq(cand, cand_len, "/dev")  || str_eq(cand, cand_len, "/net")  ||
+        str_eq(cand, cand_len, "/dev")  ||
         str_eq(cand, cand_len, "/tmp")  || str_eq(cand, cand_len, "/etc")  ||
         str_eq(cand, cand_len, "/boot") || str_eq(cand, cand_len, "/srv")) {
         return commit_cwd();

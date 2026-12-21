@@ -202,7 +202,7 @@ bool resolve_srv_target(const char* srv_path, size_t srv_len, const char** targe
         {"/srv/cons",  "/dev/cons", false},
         {"/srv/blk",   "/dev/blk0", false},
         {"/srv/ext2",  "/ext2",     true},
-        {"/srv/net",   "/net",      true},
+        {"/srv/net",   "/dev/net",  true},
         {"/srv/tmpfs", "/tmp/note", false},
         {"/srv/svc",   "/proc/svc", false},
     };
@@ -616,7 +616,6 @@ int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t 
     if (str_eq(resolved, dir_len, "/"))     return found(FdKind::kVfsDir, 7);
     if (str_eq(resolved, dir_len, "/proc")) return found(FdKind::kVfsDir, 0);
     if (str_eq(resolved, dir_len, "/dev"))  return found(FdKind::kVfsDir, 2);
-    if (str_eq(resolved, dir_len, "/net"))  return found(FdKind::kVfsDir, 3);
     if (str_eq(resolved, dir_len, "/tmp"))  return found(FdKind::kVfsDir, 4);
     if (str_eq(resolved, dir_len, "/etc"))  return found(FdKind::kVfsDir, 5);
     if (str_eq(resolved, dir_len, "/boot")) return found(FdKind::kVfsDir, 6);
@@ -2507,8 +2506,6 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (!out.empty()) out += ' ';
             out += "ticks time bus klog rtc pci acpi dt isa null zero urandom power";
             if (abi::atomic_load_acq(&g_core1_online) != 0) out += " remote";
-        } else if (fd.server_fid == 3) { // /net
-            list_svc_prefix("/net", 4);
         } else if (fd.server_fid == 4) { // /tmp
             list_svc_prefix("/tmp", 4);
         } else if (fd.server_fid == 5) { // /etc
@@ -2519,7 +2516,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 out += g_boot->modules[i].name;
             }
         } else if (fd.server_fid == 7) { // /
-            static constexpr const char* kRootDirs[] = {"boot", "dev", "etc", "net", "proc", "srv", "tmp"};
+            static constexpr const char* kRootDirs[] = {"boot", "dev", "etc", "proc", "srv", "tmp"};
             struct RootEntry {
                 const char* data;
                 size_t len;

@@ -573,10 +573,10 @@ int32_t Service::write(File& f, const abi::IpcMsg& msg) {
 }
 
 void Service::serve() {
-    static constexpr char kPath[] = "/acpi";
+    static constexpr char kPath[] = "/dev/acpi";
     const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kPath), sizeof(kPath) - 1, abi::kServePrefix | abi::kServeStreaming, 20));
     if (ep < 0) usr::exit(ring, 1);
-    (void)usr::bind(ring, "/dev/bus/acpi", "/acpi/devices");
+    (void)usr::bind(ring, "/dev/bus/acpi", "/dev/acpi/devices");
     const bool irq = started && fadt.sci && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, fadt.sci, 0, 0, 0, 21)) == 0;
     // The device manager starts the drivers; it reads /acpi/devices then.
     int32_t drivers = -1;

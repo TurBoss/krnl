@@ -68,7 +68,7 @@ bool uid_of(const char* line, const char* end, uint32_t& uid) {
 bool Processors::load(abi::IoRing& ring, acpi::Client& acpi) {
     usr::Vec<char> devices, madt, topo;
     if (!acpi.list(devices)) return false;
-    (void)usr::read_all(ring, "/acpi/tables/APIC", madt);
+    (void)usr::read_all(ring, "/dev/acpi/tables/APIC", madt);
     (void)usr::read_all(ring, "/proc/cputopo", topo);
     const auto each_line = [](const usr::Vec<char>& text, const auto& fn) {
         for (const char* line = text.data(); line && *line;) {

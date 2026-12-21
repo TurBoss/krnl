@@ -54,7 +54,7 @@ struct Events {
     static void run(uintptr_t arg) {
         Events& e = *reinterpret_cast<Events*>(arg);
         usr::ring_init(e.ring);
-        const int32_t fd = usr::p9_open(e.ring, "/acpi/event", abi::kOpenRead);
+        const int32_t fd = usr::p9_open(e.ring, "/dev/acpi/event", abi::kOpenRead);
         usr::SharedPage page(e.ring);
         for (int32_t n; fd >= 0 && (n = page.read(fd, 0)) > 0;) {
             e.text = page.data(), e.len = static_cast<size_t>(n);

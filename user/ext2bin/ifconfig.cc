@@ -26,9 +26,9 @@ int show(const char* path) {
 
 // ifconfig [interface [command argument...]]
 extern "C" int main(int argc, char** argv) {
-    if (argc < 2) return show("/net/interfaces");
+    if (argc < 2) return show("/dev/net/interfaces");
     char path[64];
-    snprintf(path, sizeof(path), "/net/%s/%s", argv[1], argc > 2 ? "ctl" : "status");
+    snprintf(path, sizeof(path), "/dev/net/%s/%s", argv[1], argc > 2 ? "ctl" : "status");
     if (argc == 2) return show(path);
     char cmd[256]{};
     size_t n = 0;

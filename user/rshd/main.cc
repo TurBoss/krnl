@@ -215,7 +215,7 @@ private:
 
     bool announce() {
         for (int attempt = 0; attempt < 400; ++attempt) {
-            clone_fd_ = open("/net/tcp/clone", abi::kOpenRead);
+            clone_fd_ = open("/dev/net/tcp/clone", abi::kOpenRead);
             if (clone_fd_ >= 0) break;
             sleep_ms(50u);
         }
@@ -233,7 +233,7 @@ private:
             return false;
         }
         char path[48];
-        make_path(path, "/net/tcp/", cid, "listen");
+        make_path(path, "/dev/net/tcp/", cid, "listen");
         listen_fd_ = open(path, abi::kOpenRead);
         if (listen_fd_ < 0) return false;
         log_num("[rshd] remote login on tcp port ", port_, once_ ? " (single session)\n" : "\n");
@@ -284,7 +284,7 @@ private:
             return true;
         }
         const uint32_t cid = parse_u32(id);
-        make_path(path, "/net/tcp/", cid, "data");
+        make_path(path, "/dev/net/tcp/", cid, "data");
         const int32_t fd = open(path, abi::kOpenRead | abi::kOpenWrite);
         Session* s = (fd >= 0) ? gpu::make<Session>() : nullptr;
         if (!s || !sessions_.push(s)) {
@@ -297,7 +297,7 @@ private:
         s->conn = cid;
         s->data_fd = fd;
         s->deadline = now() + kLoginTimeout;
-        make_path(path, "/net/tcp/", cid, "remote");
+        make_path(path, "/dev/net/tcp/", cid, "remote");
         const int32_t rfd = open(path, abi::kOpenRead);
         if (rfd < 0 || shm_read(rfd, s->peer, sizeof(s->peer) - 1) <= 0) cstr_ncopy(s->peer, sizeof(s->peer), "?", 1);
         if (rfd >= 0) usr::close(ring_, rfd);
@@ -645,7 +645,7 @@ private:
 
     int32_t ctl(uint32_t cid, const char* cmd, size_t n) {
         char path[48];
-        make_path(path, "/net/tcp/", cid, "ctl");
+        make_path(path, "/dev/net/tcp/", cid, "ctl");
         const int32_t fd = open(path, abi::kOpenWrite);
         if (fd < 0) return fd;
         const int32_t r = io_write(fd, cmd, n);

@@ -881,7 +881,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     // Prefix VFS tree: /bt -> hci0/{ctl,scan,status,devices,audio}
-    static constexpr char kRootPath[] = "/bt";
+    static constexpr char kRootPath[] = "/dev/bt";
     (void)usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kRootPath), sizeof(kRootPath) - 1,
         abi::kServePrefix, 200));

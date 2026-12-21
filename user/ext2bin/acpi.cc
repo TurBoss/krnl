@@ -103,7 +103,7 @@ int hotkeys(abi::IoRing& ring, acpi::Client& client, const acpi::Brightness& lev
     // Use one source only. Never enable vendor events or change BIOS policy.
     const int event = client.eval(kWmi, "_WDG") == 0 ? acpi::eeepc_event(client.reply()) : -1;
     acpi::BrightnessKeys keys{last, apply};
-    const int32_t fd = usr::p9_open(ring, "/acpi/event", abi::kOpenRead);
+    const int32_t fd = usr::p9_open(ring, "/dev/acpi/event", abi::kOpenRead);
     if (fd < 0) return 1;
     printf("%s LCDD%s, level %d\n", apply ? "handling" : "watching", event >= 0 ? " and ASUS WMI" : "", last);
     fflush(stdout);
@@ -147,7 +147,7 @@ int brightness(abi::IoRing& ring, acpi::Client& client, const char* action) {
     if (client.eval(kPanel, "_BCL") || !levels.load(client.reply()) || !current_level(client, level))
         return fprintf(stderr, "acpi: cannot read panel brightness\n"), 1;
     uint8_t header[36]{};
-    const int dsdt = open("/acpi/tables/DSDT", O_RDONLY);
+    const int dsdt = open("/dev/acpi/tables/DSDT", O_RDONLY);
     if (dsdt >= 0) {
         const ssize_t size = read(dsdt, header, sizeof(header));
         close(dsdt);
@@ -185,10 +185,10 @@ int brightness(abi::IoRing& ring, acpi::Client& client, const char* action) {
 
 extern "C" int main(int argc, char** argv) {
     const char* const what = argc > 1 ? argv[1] : "devices";
-    if (!strcmp(what, "devices")) return copy_file("/acpi/devices");
-    if (!strcmp(what, "namespace")) return copy_file("/acpi/namespace");
-    if (!strcmp(what, "event")) return copy_file("/acpi/event");
-    if (!strcmp(what, "tables")) return copy_file("/acpi/tables");
+    if (!strcmp(what, "devices")) return copy_file("/dev/acpi/devices");
+    if (!strcmp(what, "namespace")) return copy_file("/dev/acpi/namespace");
+    if (!strcmp(what, "event")) return copy_file("/dev/acpi/event");
+    if (!strcmp(what, "tables")) return copy_file("/dev/acpi/tables");
     const bool crs = !strcmp(what, "resources");
     const bool panel = !strcmp(what, "brightness");
     if (panel ? argc > 3 : argc < 3 || (!crs && strcmp(what, "eval"))) {

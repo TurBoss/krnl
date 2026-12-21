@@ -584,16 +584,16 @@ void env_default(abi::IoRing& ring, const char* name, const char* value) {
         for (uint32_t y = 0; y < 8; ++y) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 218));
         }
-        const int32_t cclone = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
+        const int32_t cclone = open_retry(ring, "/dev/net/tcp/clone", abi::kOpenRead);
         if (cclone >= 0) {
             char cid[16]{};
             shm_rd(cclone, cid, sizeof(cid));
             char ctl_p[32]{}, dat_p[32]{};
-            size_t p = usr::append_str(ctl_p, 0, "/net/tcp/");
+            size_t p = usr::append_str(ctl_p, 0, "/dev/net/tcp/");
             p = usr::append_str(ctl_p, p, cid);
             p = usr::append_str(ctl_p, p, "/ctl");
             ctl_p[p] = '\0';
-            p = usr::append_str(dat_p, 0, "/net/tcp/");
+            p = usr::append_str(dat_p, 0, "/dev/net/tcp/");
             p = usr::append_str(dat_p, p, cid);
             p = usr::append_str(dat_p, p, "/data");
             dat_p[p] = '\0';
@@ -827,7 +827,7 @@ void env_default(abi::IoRing& ring, const char* name, const char* value) {
 
     // 2. Verify /net/dhcp endpoint.
     bool dhcp_ok = false;
-    const int32_t dfd = open_retry(ring, "/net/dhcp", abi::kOpenRead);
+    const int32_t dfd = open_retry(ring, "/dev/net/dhcp", abi::kOpenRead);
     if (dfd >= 0) {
         shm_buf[2560] = '\0';
         abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dfd), 0, 64, 0, 231);
@@ -857,7 +857,7 @@ void env_default(abi::IoRing& ring, const char* name, const char* value) {
                                            static_cast<uint32_t>(usr::cstr_len(s)), 0, 233));
     };
     auto make_path = [](char* dst, const char* id, const char* leaf) {
-        size_t p = usr::append_str(dst, 0, "/net/tcp/");
+        size_t p = usr::append_str(dst, 0, "/dev/net/tcp/");
         p = usr::append_str(dst, p, id);
         dst[p++] = '/';
         p = usr::append_str(dst, p, leaf);
@@ -865,9 +865,9 @@ void env_default(abi::IoRing& ring, const char* name, const char* value) {
     };
 
     bool backlog_ok = false;
-    const int32_t l_cl = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
-    const int32_t c1_cl = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
-    const int32_t c2_cl = open_retry(ring, "/net/tcp/clone", abi::kOpenRead);
+    const int32_t l_cl = open_retry(ring, "/dev/net/tcp/clone", abi::kOpenRead);
+    const int32_t c1_cl = open_retry(ring, "/dev/net/tcp/clone", abi::kOpenRead);
+    const int32_t c2_cl = open_retry(ring, "/dev/net/tcp/clone", abi::kOpenRead);
     if (l_cl >= 0 && c1_cl >= 0 && c2_cl >= 0) {
         char lid[8]{}, c1id[8]{}, c2id[8]{};
         net_rd(l_cl, lid, sizeof(lid));
@@ -2387,7 +2387,7 @@ bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char
 }
 
 [[gnu::noinline]] void run_pcitest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
-    (void)release_spare(ring, shm_id, shm_buf, "/net/eth1/status", "driver e1000 ", "/net/ctl", "detach eth1");
+    (void)release_spare(ring, shm_id, shm_buf, "/dev/net/eth1/status", "driver e1000 ", "/dev/net/ctl", "detach eth1");
     (void)release_spare(ring, shm_id, shm_buf, "/dev/blk0.ctl", " blk1=ahci", "/dev/blk0.ctl", "detach blk1");
     // 1. Start user-space devmgr via /proc/svc so it enumerates /dev/pci & binds matching drivers.
     const int32_t sfd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
@@ -2695,8 +2695,8 @@ bool release_spare(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char
         }
 
         // net-srv uses the isolated driver like any other card.
-        bool net_ok = write_ctl(ring, "/net/ctl", "scan") && file_has(ring, shm_id, shm_buf, "/net/eth1/status", "driver ether-ipc ");
-        for (uint32_t t = 0; net_ok && !file_has(ring, shm_id, shm_buf, "/net/eth1/status", "dhcp bound "); ++t) {
+        bool net_ok = write_ctl(ring, "/dev/net/ctl", "scan") && file_has(ring, shm_id, shm_buf, "/dev/net/eth1/status", "driver ether-ipc ");
+        for (uint32_t t = 0; net_ok && !file_has(ring, shm_id, shm_buf, "/dev/net/eth1/status", "dhcp bound "); ++t) {
             if (t == 60) net_ok = false;
             (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 50, 87));
         }

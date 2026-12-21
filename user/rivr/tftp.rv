@@ -28,7 +28,7 @@ fn isize str_append(*u8 dst, isize pos, isize cap, *u8 src) {
 
 fn isize main(isize argc, **u8 argv) {
     if argc >= 3 {
-        i64 wfd = open("/net/tftp", O_WRONLY, 0);
+        i64 wfd = open("/dev/net/tftp", O_WRONLY, 0);
         if wfd >= 0 {
             [128]u8 req;
             isize p = str_copy(&req[0], 128, argv[1]);
@@ -38,7 +38,7 @@ fn isize main(isize argc, **u8 argv) {
             close(wfd);
         }
     }
-    i64 fd = open("/net/tftp");
+    i64 fd = open("/dev/net/tftp");
     if fd < 0 {
         print("tftp: cannot open /net/tftp");
         return 1;

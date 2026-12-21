@@ -1502,7 +1502,7 @@ struct Ext2Fs {
     bool try_tftp_ramdisk() {
         int32_t tfd = abi::kErrNoEnt;
         for (int tries = 0; tries < 200 && tfd < 0; ++tries) {
-            tfd = usr::p9_open(*ring, "/net/tftp", abi::kOpenRead | abi::kOpenWrite);
+            tfd = usr::p9_open(*ring, "/dev/net/tftp", abi::kOpenRead | abi::kOpenWrite);
             if (tfd < 0) {
                 usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 309));
             }

@@ -27,7 +27,7 @@ bool has_dotdot(const char* s) {
 
 extern "C" int main(void) {
     // Announce Plan 9 TCP listener on port 8081.
-    const int l_clone = open("/net/tcp/clone", O_RDONLY);
+    const int l_clone = open("/dev/net/tcp/clone", O_RDONLY);
     if (l_clone < 0) return 2;
 
     char idbuf[16]{};
@@ -39,10 +39,10 @@ extern "C" int main(void) {
     }
 
     char path[48];
-    snprintf(path, sizeof(path), "/net/tcp/%d/ctl", lid);
+    snprintf(path, sizeof(path), "/dev/net/tcp/%d/ctl", lid);
     writefile(AT_FDCWD, path, "announce 8081", 13, O_WRONLY);
 
-    snprintf(path, sizeof(path), "/net/tcp/%d/listen", lid);
+    snprintf(path, sizeof(path), "/dev/net/tcp/%d/listen", lid);
     const int l_lis = open(path, O_RDONLY);
 
     for (;;) {
@@ -57,7 +57,7 @@ extern "C" int main(void) {
             continue;
         }
 
-        snprintf(path, sizeof(path), "/net/tcp/%d/data", aid);
+        snprintf(path, sizeof(path), "/dev/net/tcp/%d/data", aid);
         const int a_data = open(path, O_RDWR);
         if (a_data >= 0) {
             char req[256]{};

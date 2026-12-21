@@ -119,7 +119,7 @@ bool is_nonblock(int fd) {
 
 int open_leaf(const Sock& s, const char* leaf, int flags) {
     char path[40];
-    snprintf(path, sizeof(path), "/net/tcp/%u/%s", s.id, leaf);
+    snprintf(path, sizeof(path), "/dev/net/tcp/%u/%s", s.id, leaf);
     return open(path, flags);
 }
 
@@ -255,7 +255,7 @@ int socket(int domain, int type, int /*protocol*/) {
     Sock* const s = new_sock();
     if (!s) return fail(ENOMEM);
     s->udp = type == SOCK_DGRAM;
-    const int fd = s->udp ? open("/net/udp/datagram", O_RDWR | flags) : open("/net/tcp/clone", O_RDONLY | flags);
+    const int fd = s->udp ? open("/dev/net/udp/datagram", O_RDWR | flags) : open("/dev/net/tcp/clone", O_RDONLY | flags);
     if (fd < 0) return drop_sock(s, fd, EMFILE);
     if (s->udp) {
         s->state = Sock::kOpen;
@@ -467,7 +467,7 @@ int getifaddrs(struct ifaddrs** ifap) {
     };
     if (!ifap) return fail(EINVAL);
     *ifap = nullptr;
-    int fd = open("/net/interfaces", O_RDONLY);
+    int fd = open("/dev/net/interfaces", O_RDONLY);
     if (fd < 0) return -1;
     char* text = nullptr;
     size_t len = 0, cap = 0;

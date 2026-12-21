@@ -15,7 +15,7 @@ constexpr uint32_t kChunk = 64; // fits in a message without shared memory
 
 int32_t Client::eval(const char* path, const Writer* args) {
     reply_.clear();
-    if (fd_ < 0) fd_ = usr::p9_open(ring_, "/acpi/eval", abi::kOpenRead | abi::kOpenWrite);
+    if (fd_ < 0) fd_ = usr::p9_open(ring_, "/dev/acpi/eval", abi::kOpenRead | abi::kOpenWrite);
     if (fd_ < 0) return fd_;
     Writer w;
     const size_t name = usr::cstr_len(path) + 1, extra = args ? args->out.size() : 0;
@@ -50,7 +50,7 @@ bool Client::eval_int(const char* parent, const char* name, uint64_t* out) {
     return eval(parent, name) == 0 && reply().next_int(*out);
 }
 
-bool Client::list(usr::Vec<char>& out) { return usr::read_all(ring_, "/acpi/devices", out); }
+bool Client::list(usr::Vec<char>& out) { return usr::read_all(ring_, "/dev/acpi/devices", out); }
 
 bool Client::matches(const char* line, const char* end, const char* id) {
     const size_t n = usr::cstr_len(id);
