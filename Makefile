@@ -264,7 +264,7 @@ ifeq ($(ARCH),riscv64)
 # The boards share the HAL and add a board.cc
 BOARD_DIR := $(HAL_DIR)
 HAL_DIR   := hal/riscv64/common
-KRNL_BASE := $(if $(filter visionfive2 mangopi-mq-pro,$(PLATFORM)),0x48000000,0x80400000)
+KRNL_BASE := $(if $(filter visionfive2 mangopi-mq-pro,$(PLATFORM)),0x48000000,$(if $(filter milkv-duos,$(PLATFORM)),0x80200000,0x80400000))
 endif
 
 COMMON_FLAGS := \
@@ -677,6 +677,32 @@ $(VF2_DTB): $(VF2_DTS) $(VF2_DTS_DEPS)
 $(BUILD_DIR)/vf2.itb: $(BUILD_DIR)/krnl.bin $(VF2_DTB) scripts/mkfit.py scripts/vf2.its.in
 	@mkdir -p $(dir $@)
 	FIT_FDT_LOAD_ADDR=$(FIT_FDT_LOAD_ADDR) python3 scripts/mkfit.py $(BUILD_DIR)/krnl.bin $(KRNL_BASE) $(VF2_DTB) $@ $(BUILD_DIR)/vf2.its
+else ifeq ($(PLATFORM),milkv-duos)
+FIT_LOAD_ADDR ?= 0x80200000
+FIT_FDT_LOAD_ADDR ?= 0x81f00000
+DUOS_DTS_DIR := hal/riscv64/milkv-duos/dts
+DUOS_DTS := $(DUOS_DTS_DIR)/sg2000-milkv-duo-s.dts
+DUOS_DTB := $(BUILD_DIR)/sg2000-milkv-duo-s.dtb
+DUOS_DTS_DEPS := $(shell find $(DUOS_DTS_DIR) -type f)
+DUOS_ITB := $(BUILD_DIR)/milkv-duos.itb
+
+all: $(DUOS_ITB)
+
+.PHONY: fit
+fit: $(DUOS_ITB)
+
+$(BUILD_DIR)/krnl.bin: $(TARGET)
+	@mkdir -p $(dir $@)
+	llvm-objcopy -O binary $< $@
+
+$(DUOS_DTB): $(DUOS_DTS) $(DUOS_DTS_DEPS)
+	@mkdir -p $(dir $@)
+	clang -E -nostdinc -undef -x assembler-with-cpp -I$(DUOS_DTS_DIR) -I$(DUOS_DTS_DIR)/include $(DUOS_DTS) -o $(BUILD_DIR)/sg2000-milkv-duo-s.dts
+	dtc -I dts -O dtb -o $@ $(BUILD_DIR)/sg2000-milkv-duo-s.dts
+
+$(DUOS_ITB): $(BUILD_DIR)/krnl.bin $(DUOS_DTB) scripts/mkfit.py scripts/milkv-duos.its.in
+	@mkdir -p $(dir $@)
+	FIT_TEMPLATE=$(CURDIR)/scripts/milkv-duos.its.in FIT_FDT_LOAD_ADDR=$(FIT_FDT_LOAD_ADDR) python3 scripts/mkfit.py $(BUILD_DIR)/krnl.bin $(FIT_LOAD_ADDR) $(DUOS_DTB) $@ $(BUILD_DIR)/milkv-duos.its
 endif
 
 ifeq ($(ARCH),x86)
@@ -709,6 +735,10 @@ else ifeq ($(PLATFORM),visionfive2)
 	@exit 1
 else ifeq ($(ARCH):$(PLATFORM),aarch64:pine-a64-plus)
 	@echo "Use make ARCH=aarch64 PLATFORM=pine-a64-plus INTERACTIVE=1 pine-sd"
+	@exit 1
+else ifeq ($(PLATFORM),milkv-duos)
+	@echo "Milk-V Duo S FIT image: $(BUILD_DIR)/milkv-duos.itb"
+	@echo "Copy milkv-duos.itb to the boot FAT partition and load it from U-Boot (bootm)."
 	@exit 1
 else
 	$(QEMU) $(QEMUFLAGS) -kernel $(TARGET) -append '$(CMDLINE)'
