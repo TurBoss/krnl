@@ -87,8 +87,10 @@ ia64_pal_call_static:
     mov r30 = r34
     mov r31 = r35
     ;;
-    movl r14 = 0x00100060
+    movl r14 = ia64_pal_proc_addr
     movl r15 = 1f
+    ;;
+    ld8 r14 = [r14]
     ;;
     mov b6 = r14
     mov b0 = r15
@@ -105,6 +107,68 @@ ia64_pal_call_static:
     ;;
     br.ret.sptk.many b0
     ;;
+
+    /*
+     * int64_t ia64_sal_call_static(uint64_t idx, uint64_t a1, uint64_t a2, uint64_t a3,
+     *                              uint64_t* out9, uint64_t* out10, uint64_t* out11)
+     * Calls SAL_PROC discovered from EFI SAL_SYSTEM_TABLE (returns -1 if unavailable).
+     */
+    .align 16
+    .global ia64_sal_call_static
+    .type ia64_sal_call_static, @function
+ia64_sal_call_static:
+    alloc r2 = ar.pfs, 7, 2, 8, 0
+    ;;
+    mov r39 = b0
+    mov r40 = r1
+    movl r14 = ia64_sal_proc_addr
+    movl r15 = ia64_sal_gp
+    ;;
+    ld8 r14 = [r14]
+    ld8 r15 = [r15]
+    ;;
+    cmp.eq p6, p7 = r14, r0
+    ;;
+(p6) mov r8 = -1
+(p6) br.cond.dpnt.few 2f
+    ;;
+    mov r41 = r32
+    mov r42 = r33
+    mov r43 = r34
+    mov r44 = r35
+    mov r45 = r0
+    mov r46 = r0
+    mov r47 = r0
+    mov r48 = r0
+    mov b6 = r14
+    mov r1 = r15
+    ;;
+    br.call.sptk.many b0 = b6
+    ;;
+    mov r1 = r40
+    st8 [r36] = r9
+    st8 [r37] = r10
+    ;;
+    st8 [r38] = r11
+2:
+    mov b0 = r39
+    mov ar.pfs = r2
+    ;;
+    br.ret.sptk.many b0
+    ;;
+
+    .section .data
+    .align 8
+    .global ia64_pal_proc_addr
+ia64_pal_proc_addr:
+    .quad 0x0000000000100060
+    .global ia64_sal_proc_addr
+ia64_sal_proc_addr:
+    .quad 0
+    .global ia64_sal_gp
+ia64_sal_gp:
+    .quad 0
+    .section .text.boot, "ax"
 
 _bsp_entry:
     /* BSP: clear .bss before touching any C++ globals. */

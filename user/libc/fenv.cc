@@ -104,6 +104,28 @@ bool set_round(int r) {
     __asm__ volatile("fsrm %0" : : "r"(static_cast<unsigned long>(r)));
     return true;
 }
+#elif defined(__ia64__)
+inline uint64_t ia64_fpsr() {
+    uint64_t v;
+    __asm__ volatile("mov %0 = ar.fpsr" : "=r"(v));
+    return v;
+}
+inline void ia64_set_fpsr(uint64_t v) { __asm__ volatile("mov ar.fpsr = %0" : : "r"(v)); }
+// IA-64 ar.fpsr sf0: rc in bits [11:10] (0=nearest, 1=down, 2=up, 3=zero),
+// sticky exception flags in bits [18:13] (bit13=V, bit15=Z, bit16=O, bit17=U, bit18=I).
+unsigned get_flags() { return static_cast<unsigned>(ia64_fpsr() >> 13) & FE_ALL_EXCEPT; }
+void set_flags(unsigned clear, unsigned set) {
+    uint64_t v = ia64_fpsr();
+    v &= ~(static_cast<uint64_t>(clear & FE_ALL_EXCEPT) << 13);
+    v |= static_cast<uint64_t>(set & FE_ALL_EXCEPT) << 13;
+    ia64_set_fpsr(v);
+}
+int get_round() { return static_cast<int>(ia64_fpsr() & 0xC00u); }
+bool set_round(int r) {
+    if (r & ~0xC00) return false;
+    ia64_set_fpsr((ia64_fpsr() & ~0xC00ULL) | static_cast<uint64_t>(r));
+    return true;
+}
 #else
 // No accessible FPU environment: round-to-nearest only, exception flags are not tracked.
 __thread unsigned t_soft_flags;

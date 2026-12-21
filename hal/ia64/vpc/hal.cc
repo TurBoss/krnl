@@ -4,6 +4,7 @@
 
 #include "abi/ring.h"
 #include "hal/hal.h"
+#include "../../common/acpi.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/usercopy.h"
@@ -68,16 +69,22 @@ constexpr uint64_t kUserVirtBase    = 0x0000001000000000ULL; // 64 GiB (Region 0
 constexpr uint64_t kUserVirtSize    = 0x0000000100000000ULL; // 4 GiB
 constexpr uint64_t kUserStackLow    = kUserVirtBase + kUserVirtSize - (8ULL * 1024 * 1024);
 
-// QEMU ia64-vpc physical MMIO addresses (from hw/ia64/ia64_vpc.c & ia64_pci.h)
-constexpr uint64_t kUartBase        = 0x00000047f0000000ULL; // 16550 MMIO, 1-byte stride, IOSAPIC pin 4
-constexpr uint64_t kIosapicBase     = 0x0000000080110000ULL;
-constexpr uint64_t kLocalSapicBase  = 0x00000000fee00000ULL;
-constexpr uint64_t kRtcBase         = 0x00000000ffef0000ULL; // 64-bit Unix epoch seconds
-constexpr uint64_t kPciConfigBase   = 0x0000007ff0000000ULL; // ECAM
-constexpr uint64_t kPciIoBase       = 0x0000800010000000ULL; // Dense fallback PCI I/O
-constexpr uint64_t kAcpiPmIoBase    = 0x2000ULL;
-constexpr uint64_t kFwHandoffAddr   = 0x00000000000ff000ULL;
-constexpr uint64_t kFwHandoffMagic  = 0x4d41523436414951ULL; // "QIA64RAM"
+// QEMU ia64-vpc physical MMIO defaults (overridden by ACPI SPCR/MADT/MCFG on UEFI boot)
+constexpr uint64_t kDefaultUartBase       = 0x00000047f0000000ULL; // 16550 MMIO, 1-byte stride, IOSAPIC pin 4
+constexpr uint64_t kDefaultIosapicBase    = 0x0000000080110000ULL;
+constexpr uint64_t kDefaultLocalSapicBase = 0x00000000fee00000ULL;
+constexpr uint64_t kRtcBase               = 0x00000000ffef0000ULL; // 64-bit Unix epoch seconds
+constexpr uint64_t kDefaultPciConfigBase  = 0x0000007ff0000000ULL; // ECAM
+constexpr uint64_t kPciIoBase             = 0x0000800010000000ULL; // Dense fallback PCI I/O
+constexpr uint64_t kAcpiPmIoBase          = 0x2000ULL;
+constexpr uint64_t kFwHandoffAddr         = 0x00000000000ff000ULL;
+constexpr uint64_t kFwHandoffMagic        = 0x4d41523436414951ULL; // "QIA64RAM"
+
+uint64_t g_uart_base        = kDefaultUartBase;
+uint32_t g_uart_irq         = 4u;
+uint64_t g_iosapic_base     = kDefaultIosapicBase;
+uint64_t g_local_sapic_base = kDefaultLocalSapicBase;
+uint64_t g_pci_config_base  = kDefaultPciConfigBase;
 
 // Local SAPIC / ITC interrupt vectors
 constexpr uint8_t  kIpiVec          = 0xEEu;
@@ -201,8 +208,8 @@ inline void tlb_purge_page(uint64_t va) {
 // 16550 MMIO UART console
 void console_putc(char c) {
     if (c == '\n') console_putc('\r');
-    while ((mmio_r8(kUartBase + 5u) & 0x20u) == 0) {}
-    mmio_w8(kUartBase + 0u, static_cast<uint8_t>(c));
+    while ((mmio_r8(g_uart_base + 5u) & 0x20u) == 0) {}
+    mmio_w8(g_uart_base + 0u, static_cast<uint8_t>(c));
 }
 
 void console_write(const char* s, size_t n) {
@@ -210,13 +217,13 @@ void console_write(const char* s, size_t n) {
 }
 
 void init_uart() {
-    mmio_w8(kUartBase + 1u, 0x00u);
-    mmio_w8(kUartBase + 3u, 0x80u);
-    mmio_w8(kUartBase + 0u, 0x01u);
-    mmio_w8(kUartBase + 1u, 0x00u);
-    mmio_w8(kUartBase + 3u, 0x03u);
-    mmio_w8(kUartBase + 2u, 0xC7u);
-    mmio_w8(kUartBase + 4u, 0x0Bu);
+    mmio_w8(g_uart_base + 1u, 0x00u);
+    mmio_w8(g_uart_base + 3u, 0x80u);
+    mmio_w8(g_uart_base + 0u, 0x01u);
+    mmio_w8(g_uart_base + 1u, 0x00u);
+    mmio_w8(g_uart_base + 3u, 0x03u);
+    mmio_w8(g_uart_base + 2u, 0xC7u);
+    mmio_w8(g_uart_base + 4u, 0x0Bu);
 }
 
 // Software 3-level page tables for Region 0 user space [0x10_0000_0000, 0x11_0000_0000)
@@ -254,8 +261,8 @@ void register_callbacks(const hal::KernelCallbacks* cb) {
 }
 
 void iosapic_write_reg(uint32_t reg, uint32_t val) {
-    mmio_w32(kIosapicBase + 0x00u, reg);
-    mmio_w32(kIosapicBase + 0x10u, val);
+    mmio_w32(g_iosapic_base + 0x00u, reg);
+    mmio_w32(g_iosapic_base + 0x10u, val);
 }
 
 bool irq_enable(hal::IrqId irq) {
@@ -561,14 +568,14 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 }
 
 uint32_t pci_read32(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t reg) {
-    const uint64_t addr = kPciConfigBase | (static_cast<uint64_t>(bus) << 20) |
+    const uint64_t addr = g_pci_config_base | (static_cast<uint64_t>(bus) << 20) |
                           (static_cast<uint64_t>(dev) << 15) | (static_cast<uint64_t>(fn) << 12) |
                           (reg & 0xFFCu);
     return mmio_r32(addr);
 }
 
 void pci_write32(uint8_t bus, uint8_t dev, uint8_t fn, uint16_t reg, uint32_t val) {
-    const uint64_t addr = kPciConfigBase | (static_cast<uint64_t>(bus) << 20) |
+    const uint64_t addr = g_pci_config_base | (static_cast<uint64_t>(bus) << 20) |
                           (static_cast<uint64_t>(dev) << 15) | (static_cast<uint64_t>(fn) << 12) |
                           (reg & 0xFFCu);
     mmio_w32(addr, val);
@@ -594,7 +601,7 @@ bool cpu_topology(hal::CpuTopology* out) {
 void ipi_send(hal::CpuId target) {
     if (target >= g_cpu_count) return;
     // Local SAPIC IPI: target ID in bits[19:12], delivery=0 (INT), vector=kIpiVec.
-    mmio_w64(kLocalSapicBase | (static_cast<uint64_t>(target) << 12), kIpiVec);
+    mmio_w64(g_local_sapic_base | (static_cast<uint64_t>(target) << 12), kIpiVec);
 }
 
 const char* cpu_start(hal::CpuId cpu, void (*entry)(hal::CpuId)) {
@@ -684,7 +691,7 @@ extern "C" TrapFrame64* hal_trap_dispatch(TrapFrame64* frame, uint64_t vec) {
             } else if (ivr >= kIrqVecBase && ivr < kIrqVecBase + 24u) {
                 const uint32_t irq = static_cast<uint32_t>(ivr - kIrqVecBase);
                 write_eoi();
-                mmio_w32(kIosapicBase + 0x40u, static_cast<uint32_t>(ivr));
+                mmio_w32(g_iosapic_base + 0x40u, static_cast<uint32_t>(ivr));
                 if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
             } else {
                 write_eoi();
@@ -763,7 +770,8 @@ extern "C" [[noreturn]] void hal_main(uint64_t efi_rsdp, uint64_t efi_mem_top) {
     write_itv(1ULL << 16);
     write_rr0(0);
 
-    // Read RAM size & CPU count from QEMU ia64-vpc firmware handoff struct at 0xFF000.
+    // Read RAM size & CPU count from QEMU ia64-vpc firmware handoff struct at 0xFF000,
+    // or from UEFI EFI_MEMORY_DESCRIPTOR map + ACPI MADT/SPCR/MCFG on real Itanium hardware.
     uint64_t ram_size = 256ULL * 1024 * 1024;
     g_cpu_count = 1u;
     if (mmio_r64(kFwHandoffAddr) == kFwHandoffMagic) {
@@ -771,8 +779,27 @@ extern "C" [[noreturn]] void hal_main(uint64_t efi_rsdp, uint64_t efi_mem_top) {
         if (reported >= 64ULL * 1024 * 1024) ram_size = reported;
         const uint64_t cpus = mmio_r64(kFwHandoffAddr + 64u);
         if (cpus >= 1u && cpus <= kMaxCpus) g_cpu_count = static_cast<uint32_t>(cpus);
+    } else if (efi_mem_top >= 64ULL * 1024 * 1024) {
+        ram_size = efi_mem_top;
     }
     if (ram_size > 0x80000000ULL) ram_size = 0x80000000ULL;
+
+    if (efi_rsdp != 0) {
+        hal::AcpiInfo acpi{};
+        if (hal::acpi_parse_tables(efi_rsdp, ram_size, acpi)) {
+            if (acpi.spcr_valid && acpi.spcr_space == 0 && acpi.spcr_base != 0) {
+                g_uart_base = acpi.spcr_base;
+                if (acpi.spcr_irq != 0) g_uart_irq = acpi.spcr_irq;
+                init_uart();
+            }
+            if (acpi.ioapic_base != 0) g_iosapic_base = acpi.ioapic_base;
+            if (acpi.lapic_base != 0) g_local_sapic_base = acpi.lapic_base;
+            if (acpi.ecam_base != 0) g_pci_config_base = acpi.ecam_base;
+            if (acpi.cpu_count >= 1u && acpi.cpu_count <= kMaxCpus && acpi.cpu_count > g_cpu_count) {
+                g_cpu_count = acpi.cpu_count;
+            }
+        }
+    }
 
     const uint64_t k_end = (reinterpret_cast<uint64_t>(_kernel_end) + 0xFFFFFULL) & ~0xFFFFFULL;
     g_mem_regions[0] = hal::MemRegion{
@@ -790,6 +817,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t efi_rsdp, uint64_t efi_mem_top) {
         .console_write_screen = nullptr,
         .timer_now = timer_now,
         .timer_set_next = timer_set_next,
+        .rtc_read_epoch = rtc_read_epoch,
         .register_callbacks = register_callbacks,
         .irq_enable = irq_enable,
         .aspace_create = aspace_create,
@@ -848,9 +876,9 @@ extern "C" [[noreturn]] void hal_main(uint64_t efi_rsdp, uint64_t efi_mem_top) {
         .idle_ticks = true,
         .console_kind = abi::kConsole16550Mmio,
         .console_io_port = 0,
-        .console_irq = 4u,
+        .console_irq = g_uart_irq,
         .reserved_pad = 0,
-        .console_phys = kUartBase,
+        .console_phys = g_uart_base,
         .blk_mmio_phys = 0,
         .net_mmio_phys = 0,
         .blk_io_port = 0,

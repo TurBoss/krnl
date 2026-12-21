@@ -38,6 +38,16 @@ extern "C" {
 #define FE_TOWARDZERO 1
 #define FE_DOWNWARD   2
 #define FE_UPWARD     3
+#elif defined(__ia64__)
+#define FE_INVALID    0x01
+#define FE_DIVBYZERO  0x04
+#define FE_OVERFLOW   0x08
+#define FE_UNDERFLOW  0x10
+#define FE_INEXACT    0x20
+#define FE_TONEAREST  0x000
+#define FE_DOWNWARD   0x400
+#define FE_UPWARD     0x800
+#define FE_TOWARDZERO 0xC00
 #else
 #define FE_INVALID    0x01
 #define FE_DIVBYZERO  0x02

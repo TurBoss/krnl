@@ -430,6 +430,22 @@ inline void parse_madt(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
             }
         } else if (type == 5u && rlen >= 12u) {
             out.lapic_base = rd64(tbl + off + 4u);
+        } else if (type == 6u && rlen >= 16u) {
+            // IA-64 I/O SAPIC
+            if (out.ioapic_base == 0) {
+                out.ioapic_gsi_base = rd32(tbl + off + 4u);
+                out.ioapic_base = rd64(tbl + off + 8u);
+            }
+        } else if (type == 7u && rlen >= 16u) {
+            // IA-64 Local SAPIC
+            const uint32_t flags = rd32(tbl + off + 8u);
+            if ((flags & 1u) != 0u) {
+                ++out.cpu_count;
+                const uint64_t sapic_id = (static_cast<uint64_t>(tbl[off + 3u]) << 8) | tbl[off + 4u];
+                if (out.arch_cpu_count < AcpiInfo::kMaxArchCpus) {
+                    out.arch_cpu_ids[out.arch_cpu_count++] = sapic_id;
+                }
+            }
         } else if (type == 0x0Bu && rlen >= 76u) {
             // ARM64 GICC (GIC CPU Interface)
             const uint32_t flags = rd32(tbl + off + 12u);
