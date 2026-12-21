@@ -2175,6 +2175,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_virgl_hooks.o \
 	$(USER_DIR)/fb_virgl_tgsi.o \
 	$(USER_DIR)/fb_virgl_pipe.o \
+	$(USER_DIR)/fb_virgl_venus.o \
 	$(USER_DIR)/fb_bochs.o
 
 # Keep the complete software renderer and PCI drivers within the smaller
@@ -2438,6 +2439,10 @@ $(USER_DIR)/fb_virgl_tgsi.o: gpu/drivers/virtio-gpu/virgl_tgsi.cc gpu/drivers/vi
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_virgl_pipe.o: gpu/drivers/virtio-gpu/virgl_pipe.cc gpu/drivers/virtio-gpu/virgl_internal.h $(FB_DRV_H) gpu/core/pipe.h gpu/core/shader/ir.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_virgl_venus.o: gpu/drivers/virtio-gpu/venus.cc $(VIRGL_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

@@ -23,6 +23,14 @@ uintptr_t vgpu_cursor_dma_va() {
 #endif
 }
 
+uintptr_t vgpu_venus_dma_va() {
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
+    return driver_fixed_va(0x00000010001F0000ULL);
+#else
+    return driver_fixed_va(0x101F0000U);
+#endif
+}
+
 VirtioGpuDev g_vgpu{};
 
 // Waits until a virtqueue has used all buffers up to `avail`; a silent device is not waited for again
@@ -78,6 +86,55 @@ bool vgpu_send_cmd(VirtioGpuDev* d, const void* req, uint32_t req_len, void* res
     auto* out = reinterpret_cast<uint8_t*>(resp);
     for (uint32_t i = 0; resp && i < resp_len; ++i) out[i] = resp_dst[i];
     return true;
+}
+
+bool vgpu_submit_3d_ctx(VirtioGpuDev* d, uint32_t ctx_id, const uint32_t* words, uint32_t count) {
+    if (count == 0u) return true;
+    const uint32_t payload_bytes = count * 4u;
+    const uint32_t total_bytes = static_cast<uint32_t>(sizeof(VgpuCmdSubmit3d)) + payload_bytes;
+    if (total_bytes > kMaxCmdBytes) return false;
+    if (!vgpu_drain_ctrlq(d)) return false;
+
+    auto* hdr = reinterpret_cast<VgpuCmdSubmit3d*>(d->dma_va + kOffCmd);
+    *hdr = VgpuCmdSubmit3d{};
+    hdr->hdr.type   = abi::cpu_to_le32(kVgpuCmdSubmit3d);
+    hdr->hdr.ctx_id = abi::cpu_to_le32(ctx_id);
+    hdr->size       = abi::cpu_to_le32(payload_bytes);
+
+    auto* dst = reinterpret_cast<uint32_t*>(d->dma_va + kOffCmd + sizeof(VgpuCmdSubmit3d));
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    __builtin_memcpy(dst, words, payload_bytes);
+#else
+    for (uint32_t i = 0u; i < count; ++i) dst[i] = abi::cpu_to_le32(words[i]);
+#endif
+
+    auto* resp_dst = reinterpret_cast<uint8_t*>(d->dma_va + kOffResp);
+    __builtin_memset(resp_dst, 0, sizeof(VgpuCtrlHdr));
+
+    auto* desc = reinterpret_cast<volatile VirtqDesc*>(d->dma_va + kOffDesc);
+    desc[0].addr  = abi::cpu_to_le64(d->dma_pa + kOffCmd);
+    desc[0].len   = abi::cpu_to_le32(total_bytes);
+    desc[0].flags = abi::cpu_to_le16(kVringDescFNext);
+    desc[0].next  = abi::cpu_to_le16(1u);
+
+    desc[1].addr  = abi::cpu_to_le64(d->dma_pa + kOffResp);
+    desc[1].len   = abi::cpu_to_le32(sizeof(VgpuCtrlHdr));
+    desc[1].flags = abi::cpu_to_le16(kVringDescFWrite);
+    desc[1].next  = 0;
+
+    auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->dma_va + kOffAvail + 2u);
+    auto* avail_ring    = reinterpret_cast<volatile uint16_t*>(d->dma_va + kOffAvail + 4u);
+
+    avail_ring[d->avail_idx % d->qsz] = 0;
+    ++d->avail_idx;
+    mb();
+    *avail_idx_ptr = abi::cpu_to_le16(d->avail_idx);
+    mb();
+    w16(d->notify, 0);
+
+    if (!vgpu_drain_ctrlq(d)) return false;
+    const auto* resp = reinterpret_cast<const VgpuCtrlHdr*>(resp_dst);
+    return abi::le32_to_cpu(resp->type) == kVgpuRespOkNoData;
 }
 
 bool vgpu_submit_cb(VirtioGpuDev* d) {
@@ -613,7 +670,13 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t dev_f0 = r32(d.cfg + 0x04);
     if ((dev_f0 & kVgpuFeatVirgl) == 0u) return nullptr; // Require VirGL 3D
     const bool has_edid = (dev_f0 & kVgpuFeatEdid) != 0u;
-    w32(d.cfg + 0x08, 0u); w32(d.cfg + 0x0C, kVgpuFeatVirgl | (has_edid ? kVgpuFeatEdid : 0u));
+    d.has_blob     = (dev_f0 & kVgpuFeatResourceBlob) != 0u;
+    d.has_ctx_init = (dev_f0 & kVgpuFeatContextInit) != 0u;
+    const uint32_t drv_f0 = kVgpuFeatVirgl |
+                            (has_edid ? kVgpuFeatEdid : 0u) |
+                            (d.has_blob ? kVgpuFeatResourceBlob : 0u) |
+                            (d.has_ctx_init ? kVgpuFeatContextInit : 0u);
+    w32(d.cfg + 0x08, 0u); w32(d.cfg + 0x0C, drv_f0);
     w32(d.cfg + 0x08, 1u); w32(d.cfg + 0x0C, 1u); // VIRTIO_F_VERSION_1
     w8(d.cfg + 0x14, 1u | 2u | 8u); // FEATURES_OK
     if ((r8(d.cfg + 0x14) & 8u) == 0u) return nullptr;
@@ -771,6 +834,16 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     if (!vgpu_init_virgl_pipeline(&d)) return nullptr;
     virgl::attach_pipe_hooks(&d.base);
+
+    if (d.has_blob && d.has_ctx_init && pinfo.virtio.dev_off != 0u) {
+        const uint32_t num_capsets = r32(bar_va + pinfo.virtio.dev_off + 0x0Cu);
+        if (num_capsets > 0u && vgpu_init_venus(&d, ring, num_capsets)) {
+            d.base.hw_venus   = true;
+            d.base.hw_info    = d.venus_info_str;
+            d.base.venus_info = vgpu_venus_info;
+            d.base.venus_exec = vgpu_venus_exec;
+        }
+    }
     return &d.base;
 }
 

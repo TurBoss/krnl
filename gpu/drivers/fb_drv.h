@@ -110,6 +110,10 @@ struct FbDev {
     uint32_t tex_pitch_align = 0u; // required VRAM texture level-0 row pitch alignment in bytes (0 = tight)
     uint32_t target_row_align = 1; // allocation height in rows for linear colour targets, power of two
     bool hw_cursor = false;
+    bool hw_venus = false;
+    bool (*venus_info)(FbDev* self, abi::VenusInfo& out) = nullptr;
+    bool (*venus_exec)(FbDev* self, const uint8_t* cmd, uint32_t cmd_bytes,
+                       uint8_t* reply, uint32_t reply_cap, uint32_t* out_reply_bytes) = nullptr;
     uint32_t hw_warp_info = 0;
     const char* hw_info = nullptr; // Driver bring-up status reported via /dev/fb0/ctl
     // Optional: appends " key=value" pairs of the current state (clocks, limits) to that line.

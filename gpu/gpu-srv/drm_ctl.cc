@@ -603,7 +603,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 (dev->pipe_draw && dev->pipe_2d_pitch ? abi::kDrmCapCompositeHw : 0u) |
                 (gpusrv::SharedBufs::offered(dev) ? abi::kDrmCapShmBuffer : 0u) |
                 (has_color_layout(dev) && g_tile_scanout ? abi::kDrmCapTileScanout : 0u) |
-                (dev->hw_set_mode ? abi::kDrmCapModeset : 0u);
+                (dev->hw_set_mode ? abi::kDrmCapModeset : 0u) |
+                (dev->hw_venus ? abi::kDrmCapVenus : 0u);
     const char* dname = dev->name ? dev->name : "none";
     for (size_t i = 0; i < sizeof(resp.driver) - 1 && dname[i] != '\0'; ++i) resp.driver[i] = dname[i];
 
@@ -776,6 +777,29 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 abi::wr_le32(out + 4 + i * 4, c);
             }
             resp.size = 4 + k * 4;
+        }
+    } else if (op == abi::DrmOp::kVenusInfo) {
+        abi::VenusInfo vinfo{};
+        if (!dev->hw_venus || !dev->venus_info || !dev->venus_info(dev, vinfo)) {
+            resp.status = abi::kErrNotImpl;
+        } else if (uint8_t* out = client_data(ring, cctx, req, sizeof(vinfo), resp.status)) {
+            __builtin_memcpy(out, &vinfo, sizeof(vinfo));
+            resp.size = sizeof(vinfo);
+        }
+    } else if (op == abi::DrmOp::kVenusExec) {
+        if (!dev->hw_venus || !dev->venus_exec) {
+            resp.status = abi::kErrNotImpl;
+        } else {
+            const uint32_t need = (req.flags & 1u) && req.width > req.cs_bytes ? req.width : req.cs_bytes;
+            if (uint8_t* shm = client_data(ring, cctx, req, need, resp.status)) {
+                uint32_t reply_bytes = 0u;
+                const bool ok = dev->venus_exec(dev, shm, req.cs_bytes,
+                                                (req.flags & 1u) ? shm : nullptr,
+                                                (req.flags & 1u) ? req.width : 0u,
+                                                &reply_bytes);
+                resp.status = ok ? 0 : abi::kErrIo;
+                resp.size = reply_bytes;
+            }
         }
     } else if (op == abi::DrmOp::kPipeQuery) {
         abi::PipeQueryResult r{};

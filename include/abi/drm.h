@@ -35,6 +35,8 @@ enum class DrmOp : uint32_t {
     kResetStatus  = 15, // Write DrmResetStatus of the calling client to client SHM (cs_shm_id, cs_shm_off)
     kGemExport    = 16, // Owner exports GEM handle -> returns kernel capability fd via kReplyPassFd (Cqe::flags = fd + 1)
     kGemImport    = 17, // Importer passes capability fd via kSqeFlagPassFd -> grants access, returns handle + BO geometry
+    kVenusInfo    = 18, // Write VenusInfo to client SHM (cs_shm_id, cs_shm_off) when kDrmCapVenus is set
+    kVenusExec    = 19, // Execute Venus wire command stream (cs_bytes in client SHM); if flags&1 copy reply (up to width bytes) back
 };
 
 // kFormatCaps flags of one PipeFmt
@@ -71,6 +73,21 @@ constexpr uint32_t kDrmCapBufferedFlip = 1u << 19; // Accept a final kPresent be
 constexpr uint32_t kDrmCapPrivateWindow = 1u << 20; // Partial presents can copy GPU tiles from private targets
 constexpr uint32_t kDrmCapMailbox = 1u << 21; // Four scanout buffers with replaceable pending presentation
 constexpr uint32_t kDrmCapModeset = 1u << 22; // The driver can change the display mode at runtime
+constexpr uint32_t kDrmCapVenus   = 1u << 23; // VirtIO-GPU Venus (Vulkan command passthrough) available
+
+struct VenusInfo {
+    uint32_t wire_format_version = 0;
+    uint32_t vk_xml_version = 0;
+    uint32_t cmd_ser_version = 0;
+    uint32_t venus_proto_version = 0;
+    uint32_t supports_blob_id_0 = 0;
+    uint32_t host_api_version = 0;
+    uint32_t host_vendor_id = 0;
+    uint32_t host_device_id = 0;
+    uint32_t host_device_type = 0;
+    uint32_t pad = 0;
+    char     host_device_name[64]{};
+};
 
 // Most the server maps of one client SHM object; offsets and sizes are checked against the object's own size.
 constexpr uint32_t kDrmShmWindowMax = 64u << 20;
