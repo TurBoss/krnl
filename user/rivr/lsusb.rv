@@ -1,0 +1,33 @@
+// lsusb: USB bus device listing utility (/dev/usb/devices)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std;
+import std.io;
+import std.fs;
+
+fn isize main() {
+    i64 fd = open("/dev/usb/devices", O_RDONLY);
+    if fd < 0 {
+        fprintf(stderr, "lsusb: cannot open /dev/usb/devices\n");
+        return 1;
+    }
+    [1024]u8 buf;
+    while true {
+        i64 n = read(fd, &buf[0], 1024);
+        if n < 0 {
+            close(fd);
+            fprintf(stderr, "lsusb: read failed\n");
+            return 1;
+        }
+        if n == 0 {
+            break;
+        }
+        if write(1, &buf[0], n) != n {
+            close(fd);
+            return 1;
+        }
+    }
+    close(fd);
+    0
+}
