@@ -770,7 +770,7 @@ $(DISK_IMG): $(TCPDUMP_PORT)
 endif
 
 IMAGE_DIR := build/$(ARCH)/image
-EXT2_SIZE_MIB := 20
+EXT2_SIZE_MIB := 24
 ifneq ($(ARCH),sparc64)
 EXT2_SHARED_LIBS := build/$(ARCH)/libc.so build/$(ARCH)/libGL.so build/$(ARCH)/libSDL.so build/$(ARCH)/libfoo.so build/$(ARCH)/libbar.so
 EXT2_DYN_BINS := $(USER_DIR)/dltest.elf
@@ -778,7 +778,7 @@ else
 EXT2_SHARED_LIBS :=
 EXT2_DYN_BINS :=
 endif
-$(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHARED_LIBS) $(EXT2_DYN_BINS)
+$(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHARED_LIBS) $(EXT2_DYN_BINS) $(if $(RIVR_JIT_BACKEND),$(USER_DIR)/rivr_native.elf)
 	@rm -rf $@ $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img
 	@mkdir -p $(dir $@) $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv $(IMAGE_DIR)/ext2root/lib $(IMAGE_DIR)/ext2root/var/log $(IMAGE_DIR)/ext2root/dev $(IMAGE_DIR)/ext2root/proc $(IMAGE_DIR)/ext2root/boot $(IMAGE_DIR)/ext2root/srv $(IMAGE_DIR)/ext2root/mnt
 	@truncate -s $$((1 + $(EXT2_SIZE_MIB)))M $@
@@ -796,6 +796,13 @@ ifeq ($(DISK_IMG),$(TCPDUMP_DISK))
 	@cp $(TCPDUMP_PORT) $(IMAGE_DIR)/ext2root/bin/tcpdump
 endif
 	@cp $(USER_DIR)/hello_rivr.elf $(IMAGE_DIR)/ext2root/bin/hello_rivr
+	@if [ -n "$(RIVR_JIT_BACKEND)" ] && [ -f $(USER_DIR)/rivr_native.elf ]; then \
+		$(BOOT_STRIP) -o $(IMAGE_DIR)/ext2root/bin/rivr $(USER_DIR)/rivr_native.elf; \
+		chmod 755 $(IMAGE_DIR)/ext2root/bin/rivr; \
+		mkdir -p $(IMAGE_DIR)/ext2root/lib/rivr; \
+		cp rivr/lib/std.rv $(IMAGE_DIR)/ext2root/lib/rivr/; \
+		cp -r rivr/lib/std rivr/lib/krnl rivr/lib/sys $(IMAGE_DIR)/ext2root/lib/rivr/; \
+	fi
 	@set -e; for b in $(BENCH_NAMES); do \
 		cp $(USER_DIR)/$$b.elf $(IMAGE_DIR)/ext2root/bin/$$b; \
 		chmod 755 $(IMAGE_DIR)/ext2root/bin/$$b; \
@@ -2057,6 +2064,22 @@ $(RIVR_JIT_LIB): $(RIVR_JIT_OBJS)
 	@mkdir -p $(dir $@)
 	rm -f $@
 	$(AR) rcs $@ $(RIVR_JIT_OBJS)
+
+# Native on-target rivr compiler (/bin/rivr in disk.img)
+RIVR_NATIVE_DIR      := build/$(ARCH)/rivr-native
+RIVR_NATIVE_SRCS     := rivr/comp/main.cc rivr/comp/compile.cc rivr/comp/prelude.cc rivr/codegen/jit.cc \
+                        $(sort $(wildcard rivr/front/*.cc)) \
+                        $(sort $(wildcard rivr/front/c/*.cc))
+RIVR_NATIVE_OBJS     := $(RIVR_NATIVE_SRCS:rivr/%.cc=$(RIVR_NATIVE_DIR)/%.o)
+RIVR_NATIVE_CXXFLAGS := $(filter-out -DRIVR_NO_FRONT,$(RIVR_JIT_CXXFLAGS)) -DRIVR_HOST_TARGET=\"$(RIVR_TARGET)\"
+
+$(RIVR_NATIVE_DIR)/%.o: rivr/%.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(RIVR_NATIVE_CXXFLAGS) -c $< -o $@
+
+$(USER_DIR)/rivr_native.elf: $(RIVR_NATIVE_OBJS) $(filter-out %/comp/compile.o %/codegen/jit.o,$(RIVR_JIT_OBJS)) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(RIVR_NATIVE_OBJS) $(filter-out %/comp/compile.o %/codegen/jit.o,$(RIVR_JIT_OBJS)) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)
 else
 RIVR_JIT_LIB  :=
 GPU_JIT_FLAGS :=

@@ -854,9 +854,6 @@ int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len,
     if (str_eq(resolved, resolved_len, "/proc/uptime")) {
         return found(FdKind::kProcUptime);
     }
-    if (str_eq(resolved, resolved_len, "/proc/rtc")) {
-        return found(FdKind::kProcRtc);
-    }
     if (str_eq(resolved, resolved_len, "/proc/cmdline")) {
         return found(FdKind::kProcCmdline);
     }
@@ -1478,13 +1475,15 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return static_cast<int32_t>(sqe.len);
     }
-    if (fd.kind == FdKind::kProcRtc) {
+    if (fd.kind == FdKind::kDevRtc) {
         char cmd[32]{};
         size_t n = 0;
         if (!write_payload(t, sqe, cmd, sizeof(cmd) - 1, n)) return abi::kErrInval;
+        size_t i = 0;
+        if (n >= 6 && str_starts_with(cmd, n, "epoch=")) i = 6;
         uint64_t val = 0;
         bool any = false;
-        for (size_t i = 0; i < n && cmd[i] >= '0' && cmd[i] <= '9'; ++i) {
+        for (; i < n && cmd[i] >= '0' && cmd[i] <= '9'; ++i) {
             val = val * 10ULL + static_cast<uint64_t>(cmd[i] - '0');
             any = true;
         }
@@ -2354,12 +2353,6 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return static_cast<int32_t>(sqe.len);
     }
-    if (fd.kind == FdKind::kProcRtc) {
-        const uint64_t now = g_rtc_base_secs + g_timer_ticks / 100u;
-        kern::String out;
-        out.fmt("%llu\n", static_cast<unsigned long long>(now));
-        return emit_read_result(sqe, out.c_str(), out.size());
-    }
     if (fd.kind == FdKind::kDevIommu) {
         hal::IommuStatus st{};
         if (g_hal->iommu_status) (void)g_hal->iommu_status(&st);
@@ -2708,7 +2701,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_span(sqe, rbuf, n, false); // a stream: the offset does not apply
     }
     if (fd.kind == FdKind::kDevRtc) {
-        const uint64_t epoch = g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 1767225600ULL;
+        const uint64_t epoch = (g_rtc_base_secs != 0ULL)
+            ? (g_rtc_base_secs + g_timer_ticks / 100u)
+            : (g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 1767225600ULL);
         uint64_t days = epoch / 86400u;
         const uint32_t sec_of_day = static_cast<uint32_t>(epoch % 86400u);
         // Clamp to 1 billion years (2,500,000 Gregorian 400-year cycles) to prevent u32 year overflow.
@@ -2808,7 +2803,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            add_words("ps mounts args argv env cwd meminfo shm top uptime cmdline version rtc perf loadavg limits taskstats");
+            add_words("ps mounts args argv env cwd meminfo shm top uptime cmdline version perf loadavg limits taskstats");
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {

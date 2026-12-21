@@ -41,12 +41,12 @@ constexpr uint32_t kExt2ClientWindow = 65536u;
 uint32_t read_rtc_epoch(abi::IoRing& ring) {
     static uint32_t s_cached_epoch = 0;
     if (s_cached_epoch != 0) return s_cached_epoch;
-    const int32_t fd = usr::p9_open(ring, "/proc/rtc", abi::kOpenRead);
+    const int32_t fd = usr::p9_open(ring, "/dev/rtc", abi::kOpenRead);
     if (fd < 0) {
         s_cached_epoch = 1767225600u;
         return s_cached_epoch;
     }
-    char buf[32]{};
+    char buf[64]{};
     const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 206));
     if (n <= 0) {
@@ -54,8 +54,9 @@ uint32_t read_rtc_epoch(abi::IoRing& ring) {
         return s_cached_epoch;
     }
     buf[n] = '\0';
+    size_t i = (n >= 6 && usr::starts_with(buf, static_cast<size_t>(n), "epoch=")) ? 6u : 0u;
     uint32_t v = 0;
-    for (size_t i = 0; buf[i] >= '0' && buf[i] <= '9'; ++i) {
+    for (; buf[i] >= '0' && buf[i] <= '9'; ++i) {
         v = v * 10u + static_cast<uint32_t>(buf[i] - '0');
     }
     s_cached_epoch = (v > 0) ? v : 1767225600u;

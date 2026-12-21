@@ -885,14 +885,15 @@ struct Fat32Fs {
 
 void read_rtc_fat_datetime(abi::IoRing& ring, uint16_t* out_date, uint16_t* out_time) {
     *out_date = 0; *out_time = 0;
-    const int32_t fd = usr::p9_open(ring, "/proc/rtc", abi::kOpenRead);
+    const int32_t fd = usr::p9_open(ring, "/dev/rtc", abi::kOpenRead);
     if (fd < 0) return;
-    char buf[32]{};
+    char buf[64]{};
     const int32_t n = usr::p9_read(ring, fd, buf, sizeof(buf) - 1);
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 206));
     if (n <= 0) return;
+    int32_t i = (n >= 6 && usr::starts_with(buf, static_cast<size_t>(n), "epoch=")) ? 6 : 0;
     uint64_t secs = 0;
-    for (int32_t i = 0; i < n && buf[i] >= '0' && buf[i] <= '9'; ++i) {
+    for (; i < n && buf[i] >= '0' && buf[i] <= '9'; ++i) {
         secs = secs * 10ULL + static_cast<uint64_t>(buf[i] - '0');
     }
     if (secs < 315532800ULL) return; // < 1980-01-01
