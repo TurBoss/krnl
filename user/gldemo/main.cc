@@ -149,10 +149,9 @@ static uint32_t g_tex_pixels[64u * 64u];
 
 } // namespace
 
-extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
+int main(int, char**) {
     abi::IoRing ring;
     usr::ring_init(ring);
-    usr::init_heap(&ring); // glCreateContext allocates GLSL state from the user heap.
     int32_t cons_fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
     while (cons_fd == abi::kErrAgain) cons_fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
     uint32_t max_frames = parse_max_frames(ring);
@@ -161,7 +160,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (!glCreateContext()) {
         log_str(ring, cons_fd, "[gldemo] glCreateContext failed\n");
         close_fd(ring, cons_fd);
-        usr::exit(ring, 1);
+        return 1;
     }
 
     {
@@ -182,7 +181,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (!prog) {
         glDestroyContext();
         close_fd(ring, cons_fd);
-        usr::exit(ring, 1);
+        return 1;
     }
 
     uint32_t w = glGetWidth(), h = glGetHeight();
@@ -443,5 +442,5 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     close_fd(ring, cons_fd);
-    usr::exit(ring, gl_err == GL_NO_ERROR ? 0u : 1u);
+    return gl_err == GL_NO_ERROR ? 0 : 1;
 }
