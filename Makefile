@@ -225,7 +225,9 @@ else ifeq ($(ARCH),ia64)
   USER_LD     := user/user_ia64.ld
   RIVR_TARGET := ia64-krnl
   QEMU        ?= /tmp/qemu-ia64-build/qemu-system-ia64
-  QEMUFLAGS   := -machine ia64-vpc -smp 2 -nographic -m 256M $(if $(wildcard /usr/share/qemu),-L /usr/share/qemu) -nic user,model=e1000
+  QEMUFLAGS   := -machine ia64-vpc -smp 2 -nographic -m 256M $(if $(wildcard /usr/share/qemu),-L /usr/share/qemu) \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 -device ide-hd,drive=hd0,bus=ide.0 \
+                 -nic user,model=e1000
 else
   $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc, sparc64, ia64)
 endif
@@ -733,9 +735,11 @@ $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 
-run: $(TARGET) $(DISK_IMG)
+run: $(TARGET) $(if $(filter ia64,$(ARCH)),$(BUILD_DIR)/krnl.bin) $(DISK_IMG)
 ifeq ($(ARCH),mips64)
 	$(GXEMUL) $(GXEMULFLAGS) $(TARGET)
+else ifeq ($(ARCH),ia64)
+	$(QEMU) $(QEMUFLAGS) -bios $(BUILD_DIR)/krnl.bin
 else ifeq ($(PLATFORM),mangopi-mq-pro)
 	@echo "Allwinner D1 / MangoPi MQ-Pro image: $(BUILD_DIR)/krnl.bin (load at $(KRNL_BASE))"
 	@echo "Boot from U-Boot via OpenSBI with the board's sun20i-d1-mangopi-mq-pro.dtb."
