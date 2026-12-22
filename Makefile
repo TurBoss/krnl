@@ -461,6 +461,7 @@ KERN_OBJS := \
 	$(KERN_DIR)/debug.o \
 	$(KERN_DIR)/reboot.o \
 	$(KERN_DIR)/mm.o \
+	$(KERN_DIR)/swap.o \
 	$(KERN_DIR)/ipc.o \
 	$(KERN_DIR)/vfs.o \
 	$(KERN_DIR)/sched.o \
@@ -611,13 +612,13 @@ TEST_IMAGE ?= 1
 else
 TEST_IMAGE ?= 0
 endif
-EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) arecord df top dmesg env fetch httpd ifconfig tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2
+EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) arecord df top dmesg env fetch httpd ifconfig tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 swapon swapoff
 
 ifeq ($(TEST_IMAGE),1)
 TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS)
 RIVR_POSIX_CASES := $(wildcard rivr/tests/posix/cases.sh)
 $(DISK_IMG): $(RIVR_POSIX_CASES)
-EXT2_CXX_TOOLS += capturetest
+EXT2_CXX_TOOLS += capturetest swaptest
 else
 TESTS_RIVR_TOOLS :=
 endif
@@ -1956,6 +1957,11 @@ $(USER_DIR)/ext2_capturetest.elf: tests/capturetest.cc user/common/ring_client.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_capturetest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_capturetest.o $(LIBC_LIB)
+
+$(USER_DIR)/ext2_swaptest.elf: tests/swaptest.cc $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_swaptest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_swaptest.o $(LIBC_LIB)
 
 $(USER_DIR)/ext2_rvvtest.elf: tests/rvvtest.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
