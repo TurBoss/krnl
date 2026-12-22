@@ -18,6 +18,7 @@
 #include "drivers/common/gpu_util.h"
 #include "drivers/common/tnl.h"
 #include "drivers/fb_drv.h"
+#include "drivers/via-common/via_ddc.h"
 
 namespace fb::chrome9 {
 
@@ -337,6 +338,7 @@ struct Chrome9Dev {
     uint32_t      cursor_w = 0, cursor_h = 0;
     uint32_t      scanout_off = 0;
     EdidModeInfo  edid{};
+    via::DdcPort  ddc_port{};  // SR31 lines of ddc_i2c
     i2c::BitBang  ddc_i2c{};
 
     // Occlusion query & Fast-Z state

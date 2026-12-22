@@ -1,9 +1,11 @@
-// Host test of via-common: IGA1 timing and PLL against what via-chrome9 programs today (the switch of chrome9 to
-// via-common has to keep its registers), the registers as a CRTC decodes them, the PLL encodings and the DDC lines
+// Host test of via-common: IGA1 timing and PLL against what via-chrome9 programmed before it moved to via-common
+// (chrome9_ref.h), chrome9's mode check as it is now, the registers as a CRTC decodes them, the PLL encodings and
+// the DDC lines
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/via-chrome9/chrome9_display.cc"
+#include "drivers/via-common/test/chrome9_ref.h"
 #include "drivers/via-common/test/vga_model.h"
 #include "drivers/via-common/via_crtc.h"
 #include "drivers/via-common/via_ddc.h"
@@ -49,7 +51,7 @@ fb::modes::ModeTiming to_common(const fb::chrome9::ModeTiming& c) {
 }
 
 // The registers chrome9 writes, under the masks it writes them with
-bool same_as_chrome9(const fb::chrome9::Iga1ModeState& s, const fb::via::Iga1Timing& t) {
+bool same_as_chrome9(const ref::Iga1ModeState& s, const fb::via::Iga1Timing& t) {
     const uint8_t* r = t.cr;
     const uint8_t want[][2] = {{s.cr00, r[0x00]}, {s.cr01, r[0x01]}, {s.cr02, r[0x02]}, {static_cast<uint8_t>(s.cr03 & 0x9f), static_cast<uint8_t>(r[0x03] & 0x9f)},
                                {s.cr04, r[0x04]}, {static_cast<uint8_t>(s.cr05 & 0x9f), static_cast<uint8_t>(r[0x05] & 0x9f)}, {s.cr06, r[0x06]}, {s.cr07, r[0x07]},
@@ -76,17 +78,25 @@ fb::chrome9::ModeTiming random_mode() {
     return m;
 }
 
-// chrome9's modes and random ones: wherever chrome9 takes a mode, via-common gives the same registers and PLL
+// chrome9's modes and random ones: wherever chrome9 took a mode, via-common gives the same registers and PLL, and
+// chrome9 now takes the same modes
 void test_chrome9_equivalence() {
     uint32_t taken = 0, timing_only = 0;
     for (uint32_t i = 0; i < 200000; ++i) {
         const fb::chrome9::ModeTiming c = i < sizeof(fb::chrome9::kStdModes) / sizeof(fb::chrome9::kStdModes[0]) ? fb::chrome9::kStdModes[i] : random_mode();
         const uint32_t pitch = (c.hdisplay * 4u + 31u) & ~31u;
-        fb::chrome9::Iga1ModeState s{};
-        const bool old_ok = fb::chrome9::build_iga1_mode(c, pitch, s);
+        ref::Iga1ModeState s{};
+        const bool old_ok = ref::build_iga1_mode(c, pitch, s);
         fb::via::Iga1Timing t;
         const bool new_ok = fb::via::iga1_timing(to_common(c), pitch, 4, true, t);
+        fb::chrome9::Iga1ModeState now{};
+        if (!check(fb::chrome9::build_iga1_mode(c, pitch, now) == old_ok, "mode %ux%u: chrome9 takes it %u, took it %u", c.hdisplay, c.vdisplay,
+                   !old_ok))
+            break;
         if (old_ok) {
+            if (!check(same_as_chrome9(s, now.t) && now.pll.mul == s.sr44 && now.pll.div == s.sr46, "mode %ux%u: chrome9 registers changed", c.hdisplay,
+                       c.vdisplay))
+                break;
             ++taken;
             if (!check(new_ok && same_as_chrome9(s, t), "mode %ux%u, total %u: registers differ from chrome9", c.hdisplay, c.vdisplay, c.htotal)) break;
             const fb::via::Pll p = fb::via::pll_find(fb::via::PllFamily::kVx855, c.clock_khz * 1000u);

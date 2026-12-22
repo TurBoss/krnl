@@ -461,10 +461,27 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
     }
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_va = fault_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
-    const PageFault res = fault_user_page(t, page_va, false);
+    const bool prev_swap_err = t->swap_wait_err;
+    t->swap_wait_err = false;
+    const PageFault res = prev_swap_err ? PageFault::kNoPage : fault_user_page(t, page_va, false);
     if (res == PageFault::kResolved) {
         ++process_of(t).page_changes;
         return;
+    }
+    if (res == PageFault::kSwapIn && swap_begin_fault_in(t, page_va)) {
+        schedule_next();
+        return;
+    }
+    if (res == PageFault::kSwapReclaim) {
+        if (swap_wait_reclaim(t)) {
+            schedule_next();
+            return;
+        }
+        // Reclaimed synchronously or nothing left: retry faulting instruction if memory is now free.
+        if (fault_user_page(t, page_va, false) == PageFault::kResolved) {
+            ++process_of(t).page_changes;
+            return;
+        }
     }
     if (fault_was_raced(t, page_va)) return;
     if (debug_report(*t, abi::kDebugFault, static_cast<uint32_t>(cause), fault_addr)) {

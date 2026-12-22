@@ -40,12 +40,19 @@ struct ShmRef {
     uint8_t       flags;  // non-zero for sealed RO/RX mappings (hal::kMapRead | hal::kMapExec)
 };
 
+// A swapped-out anonymous page belonging to a process (sorted by va in VmMap::swaps).
+struct SwapEntry {
+    hal::VirtAddr va;
+    uint32_t      slot; // 1-based swap slot index
+};
+
 // VMAs are sorted by start and never overlap including their guard pages,
 // so both start and extent end are monotonic and searchable by bisection.
 class VmMap {
 public:
     Vec<Vma> vmas;
     Vec<ShmRef> shms; // sorted by id
+    Vec<SwapEntry> swaps; // sorted by va
     hal::VirtAddr mmap_base;
 
     static hal::VirtAddr extent_end(const Vma& v, size_t page) { return v.end + (v.has_guard ? page : 0u); }
@@ -129,14 +136,47 @@ public:
         if (i < shms.size() && shms[i].id == id && shms[i].va == 0 && !shms[i].owned) shms.erase(i);
     }
 
+    size_t swap_index(hal::VirtAddr va) const {
+        size_t lo = 0, hi = swaps.size();
+        while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2u;
+            if (swaps[mid].va < va) lo = mid + 1u; else hi = mid;
+        }
+        return lo;
+    }
+
+    uint32_t swap_find(hal::VirtAddr va) const {
+        const size_t i = swap_index(va);
+        return (i < swaps.size() && swaps[i].va == va) ? swaps[i].slot : 0u;
+    }
+
+    bool swap_set(hal::VirtAddr va, uint32_t slot) {
+        const size_t i = swap_index(va);
+        if (i < swaps.size() && swaps[i].va == va) {
+            swaps[i].slot = slot;
+            return true;
+        }
+        return swaps.insert(i, SwapEntry{va, slot}) != nullptr;
+    }
+
+    uint32_t swap_erase(hal::VirtAddr va) {
+        const size_t i = swap_index(va);
+        if (i >= swaps.size() || swaps[i].va != va) return 0u;
+        const uint32_t slot = swaps[i].slot;
+        swaps.erase(i);
+        return slot;
+    }
+
     void clear() {
         vmas.clear();
         shms.clear();
+        swaps.clear();
     }
 
     void release() {
         vmas.release();
         shms.release();
+        swaps.release();
         mmap_base = 0;
     }
 };
