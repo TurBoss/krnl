@@ -3,6 +3,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/platform.h"
 #include "xtalk.h"
 
 namespace {
@@ -21,6 +22,22 @@ constexpr uint8_t   kLsrThre         = 0x20u;
 
 hal::MemMap     g_mem{2048ULL << 20, kXkphysCached};
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
+hal::PlatformDevice g_platform_devs[ip30::kXbowMaxWidget - ip30::kXbowMinWidget + 1];
+uint32_t g_platform_dev_count = 0;
+
+// XIO graphics widgets for their drivers: the uncached 16 MiB small window; they poll, no interrupt is routed yet
+void register_xio_graphics() {
+    for (size_t i = 0; i < ip30::g_xbow.widget_count; ++i) {
+        const auto& w = ip30::g_xbow.widgets[i];
+        const bool impact = w.part == ip30::kPartImpact, odyssey = w.part == ip30::kPartOdyssey;
+        if ((!impact && !odyssey) || g_platform_dev_count >= sizeof(g_platform_devs) / sizeof(g_platform_devs[0])) continue;
+        hal::PlatformDevice& d = g_platform_devs[g_platform_dev_count++];
+        d.phys = ip30::swin_phys(w.wid), d.size = 16u << 20, d.irq = 0;
+        d.kind = impact ? abi::kPlatformSgiImpact : abi::kPlatformSgiOdyssey;
+        const char* compat = impact ? "sgi,impact" : "sgi,odyssey";
+        for (size_t k = 0; compat[k] && k + 1 < sizeof(d.compat); ++k) d.compat[k] = compat[k];
+    }
+}
 
 void console_putc_raw(char c) {
     const uintptr_t uart = ip30::ioc3_uarta_virt();
@@ -152,6 +169,7 @@ extern "C" [[noreturn]] void hal_main() {
     // Probe Crossbow (XBow) XIO widgets and initialize all PCI-mode Bridge/XBridge hosts.
     ip30::xbow_probe();
     log_xbow_topology();
+    register_xio_graphics();
 
     // Initialize shared MIPS64 TLB, exception vectors (via HEART low-16 MiB alias), and hooks.
     init_common(PlatformHooks{
@@ -243,6 +261,8 @@ extern "C" [[noreturn]] void hal_main() {
         .pci_mem_phys     = baseio_pci_mem,
         .call_frame       = 0,
         .phys_map_base    = kXkphysCached,
+        .platform_devices = g_platform_dev_count ? g_platform_devs : nullptr,
+        .platform_device_count = g_platform_dev_count,
     };
 
     kern_main(ops, boot);
