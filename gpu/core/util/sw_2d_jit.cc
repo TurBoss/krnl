@@ -327,10 +327,10 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     const OpFactors of = kOps[static_cast<uint32_t>(op)];
     const bool needsDst = of.d != Factor::kZero || of.s == Factor::kAlpha || of.s == Factor::kInvAlpha;
 
-    Block* bEntry = f->newBlock();
-    Block* bLoop = f->newBlock();
-    Block* bBody = f->newBlock();
-    Block* bExit = f->newBlock();
+    Block* bEntry = f->newBlock(nullptr);
+    Block* bLoop = f->newBlock(nullptr);
+    Block* bBody = f->newBlock(nullptr);
+    Block* bExit = f->newBlock(nullptr);
 
     Builder B{f, bEntry, T.bigEndian};
     ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
@@ -400,8 +400,8 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
                             (dst_fmt == Fmt2d::kArgb8888 || dst_fmt == Fmt2d::kXrgb8888) &&
                             (src_fmt == Fmt2d::kArgb8888 || src_fmt == Fmt2d::kXrgb8888);
     if (simdOver4) {
-        Block* bVLoop = f->newBlock();
-        Block* bVBody = f->newBlock();
+        Block* bVLoop = f->newBlock(nullptr);
+        Block* bVBody = f->newBlock(nullptr);
         ::Inst* vl = jit_vlen4(B, T.vec.partial);
         auto vsplat = [&](int64_t val) { return B.add(f->newInst(::Op::VSplat, IT_V32, bEntry, IRFunc::zeroLoc, B.c(val))); };
         ::Inst* vFF = vsplat(0xff);
@@ -445,11 +445,11 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
         B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, vi, B.c(4)));
         B.br(bVLoop);
     } else if (simdText4) {
-        Block* bTLoop = f->newBlock();
-        Block* bTCheck = f->newBlock();
-        Block* bTSparse = f->newBlock();
-        Block* bTBlend = f->newBlock();
-        Block* bTNext = f->newBlock();
+        Block* bTLoop = f->newBlock(nullptr);
+        Block* bTCheck = f->newBlock(nullptr);
+        Block* bTSparse = f->newBlock(nullptr);
+        Block* bTBlend = f->newBlock(nullptr);
+        Block* bTNext = f->newBlock(nullptr);
         ::Inst* vl = jit_vlen4(B, T.vec.partial);
         auto vsplat = [&](::Inst* sc) { return B.add(f->newInst(::Op::VSplat, IT_V32, bEntry, IRFunc::zeroLoc, sc)); };
         ::Inst* vFF = vsplat(B.c(0xff));
@@ -464,7 +464,7 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
 
         B.bb = bTCheck;
         ::Inst* m4 = B.loadRaw(4, B.op2(::Op::Add, msk0Row, vi));
-        Block* bTNonZero = f->newBlock();
+        Block* bTNonZero = f->newBlock(nullptr);
         B.condBr(B.op2(::Op::Ne, m4, B.c(0)), bTNonZero, bTNext);
 
         // SWAR zero-byte test: ((m4 - 0x01010101) & ~m4 & 0x80808080) == 0 -> all 4 bytes non-zero (dense glyph interior)
@@ -477,8 +477,8 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
         // Sparse edge: only blend the non-zero bytes of the 4-byte chunk.
         B.bb = bTSparse;
         for (int k = 0; k < 4; ++k) {
-            Block* bDo = f->newBlock();
-            Block* bSk = f->newBlock();
+            Block* bDo = f->newBlock(nullptr);
+            Block* bSk = f->newBlock(nullptr);
             ::Inst* ma = k ? B.op2(::Op::And, B.op2(::Op::ShrL, m4, B.c(k * 8)), B.c(0xff))
                            : B.op2(::Op::And, m4, B.c(0xff));
             B.condBr(B.op2(::Op::Ne, ma, B.c(0)), bDo, bSk);
@@ -539,8 +539,8 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
         B.storeRaw(sizeof(size_t), iSlot, B.op2(::Op::Add, vi, B.c(4)));
         B.br(bTLoop);
     } else if (simdBilin4) {
-        Block* bBLoop = f->newBlock();
-        Block* bBBody = f->newBlock();
+        Block* bBLoop = f->newBlock(nullptr);
+        Block* bBBody = f->newBlock(nullptr);
         ::Inst* vl = jit_vlen4(B, T.vec.partial);
         auto vsplat = [&](::Inst* sc) { return B.add(f->newInst(::Op::VSplat, IT_V32, bEntry, IRFunc::zeroLoc, sc)); };
         ::Inst* vFF = vsplat(B.c(0xff));
@@ -666,8 +666,8 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
             }
             // Sparse glyph/mask VRAM fast-path: skip dst read+write when ma == 0 on Over without bg!
             if (!hasSrc && !textBg && op == CompOp::kOver) {
-                Block* bDoBlend = f->newBlock();
-                bNext = f->newBlock();
+                Block* bDoBlend = f->newBlock(nullptr);
+                bNext = f->newBlock(nullptr);
                 B.condBr(B.op2(::Op::Eq, ma, B.c(0)), bNext, bDoBlend);
                 B.bb = bDoBlend;
             }
@@ -756,9 +756,9 @@ static void emit_row(Builder& B, const Target& T, uint8_t bytes, ::Inst* dstArg,
     B.storeRaw(sizeof(size_t), iSlot, B.c(0));
 
     Block* bVecLoop = nullptr;
-    Block* bScalarLoop = f->newBlock();
-    Block* bScalarBody = f->newBlock();
-    Block* bExit = f->newBlock();
+    Block* bScalarLoop = f->newBlock(nullptr);
+    Block* bScalarBody = f->newBlock(nullptr);
+    Block* bExit = f->newBlock(nullptr);
 
     if (useVec) {
         ::Inst* px32 = pxArg;
@@ -768,8 +768,8 @@ static void emit_row(Builder& B, const Target& T, uint8_t bytes, ::Inst* dstArg,
             px32 = B.op2(::Op::Mul, B.op2(::Op::And, pxArg, B.c(mask)), B.c(repeat));
         }
         const uint32_t perVec = 16 / bytes;
-        bVecLoop = f->newBlock();
-        Block* bVecBody = f->newBlock();
+        bVecLoop = f->newBlock(nullptr);
+        Block* bVecBody = f->newBlock(nullptr);
         B.br(bVecLoop);
 
         B.bb = bVecLoop;
@@ -825,7 +825,7 @@ bool emit_row_fn(IRModule& M, const Target& T, const char* name, uint8_t bytes, 
     f->nparams = 3;
     M.funcs.push(f);
 
-    Block* bEntry = f->newBlock();
+    Block* bEntry = f->newBlock(nullptr);
     Builder B{f, bEntry, false};
     ::Inst* arg[3];
     for (int i = 0; i < 3; ++i) arg[i] = B.add(f->newInst(::Op::Arg, IT_W, bEntry)), arg[i]->imm = i;
