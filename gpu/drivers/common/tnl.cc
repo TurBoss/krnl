@@ -104,6 +104,8 @@ struct Engine {
     float sx, cx, sy, cy, sz, cz, zunit;
     float eff_cx = 0, eff_cy = 0, eff_sz = 0, eff_cz = 0;
     float lim[4]; // x from, to, y from, to: the part of the view volume that is drawn, normalized
+    float range[4];      // x from, to, y from, to: pixels the device takes (FbDev::tnl_coord_min, max) within the guard
+    bool limited = false; // points and lines can reach beyond range
     simd::VpSimd vp_simd;
 #if defined(__x86_64__) && defined(__SSE2__)
     PackedViewport packed_vp;
@@ -171,6 +173,7 @@ struct Engine {
     void line_prim(uint32_t a, uint32_t b);
     void line(TV* a, TV* b, uint32_t face, float offset, TV* flat);
     void quad(const float (&corner)[4][kMaxOut]);
+    void cut_tri(const float* a, const float* b, const float* c);
     void point_prim(uint32_t a);
     void point(TV* v, uint32_t face, float offset, TV* flat);
 
@@ -309,11 +312,15 @@ bool Engine::setup() {
         sz = half_z ? vp.zfar - vp.znear : (vp.zfar - vp.znear) * 0.5f, cz = half_z ? vp.znear : (vp.zfar + vp.znear) * 0.5f;
         const pipe::Surface& target = st->ncolor && st->color[0].valid() ? st->color[0] : st->zs;
         const float size[2] = {static_cast<float>(target.width), static_cast<float>(target.height)};
+        limited = false;
         for (uint32_t i = 0; i < 2; ++i) { // the hardware has a limited range of coordinates
             const float s = i ? sy : sx;
             float& c = i ? cy : cx;
-            if (s == 0.0f) c = fm::clamp(c, -kGuard, size[i] + kGuard);
-            float lo = s != 0.0f ? (-kGuard - c) / s : -1.0f, hi = s != 0.0f ? (size[i] + kGuard - c) / s : 1.0f;
+            const float from = fm::max(-kGuard, dev->tnl_coord_min), to = fm::max(from, fm::min(size[i] + kGuard, dev->tnl_coord_max));
+            range[2 * i] = from, range[2 * i + 1] = to;
+            limited |= dev->tnl_coord_min > -kPointReach || dev->tnl_coord_max < size[i] + kPointReach;
+            if (s == 0.0f) c = fm::clamp(c, from, to);
+            float lo = s != 0.0f ? (from - c) / s : -1.0f, hi = s != 0.0f ? (to - c) / s : 1.0f;
             if (lo > hi) {
                 const float t = lo;
                 lo = hi, hi = t;
@@ -1135,10 +1142,42 @@ void Engine::line_prim(uint32_t ia, uint32_t ib) {
     line(x, y, 0, 0.0f, flat);
 }
 
+void lerp_out(float* o, const float* a, const float* b, float t, uint32_t floats);
+
 void Engine::quad(const float (&corner)[4][kMaxOut]) {
     constexpr uint8_t kOrder[6] = {0, 1, 2, 0, 2, 3};
     kind(false);
+    bool inside = true;
+    for (uint32_t k = 0; limited && k < 4; ++k)
+        inside &= corner[k][0] >= range[0] && corner[k][0] <= range[1] && corner[k][1] >= range[2] && corner[k][1] <= range[3];
+    if (!inside) return cut_tri(corner[0], corner[1], corner[2]), cut_tri(corner[0], corner[2], corner[3]);
     for (uint8_t k : kOrder) __builtin_memcpy(append(), corner[k], size_t{ostride} * 4u);
+}
+
+// A triangle of a point or line cut to the device's range on the screen, where its parameters are planar
+void Engine::cut_tri(const float* a, const float* b, const float* c) {
+    float poly[2][7][kMaxOut]; // three corners and one more per edge of the range
+    uint32_t n = 3, cur = 0;
+    __builtin_memcpy(poly[0][0], a, size_t{ostride} * 4u), __builtin_memcpy(poly[0][1], b, size_t{ostride} * 4u);
+    __builtin_memcpy(poly[0][2], c, size_t{ostride} * 4u);
+    for (uint32_t e = 0; e < 4 && n >= 3; ++e) {
+        const uint32_t axis = e >> 1;
+        const float edge = range[e], sign = e & 1u ? -1.0f : 1.0f;
+        uint32_t m = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            const float *p = poly[cur][i], *q = poly[cur][(i + 1) % n];
+            const float dp = (p[axis] - edge) * sign, dq = (q[axis] - edge) * sign;
+            if (dp >= 0.0f) __builtin_memcpy(poly[cur ^ 1][m++], p, size_t{ostride} * 4u);
+            if ((dp >= 0.0f) != (dq >= 0.0f)) {
+                float* o = poly[cur ^ 1][m++];
+                lerp_out(o, p, q, dp / (dp - dq), ostride);
+                o[axis] = edge;
+            }
+        }
+        n = m, cur ^= 1;
+    }
+    for (uint32_t i = 1; i + 1 < n; ++i)
+        for (uint32_t k : {0u, i, i + 1}) __builtin_memcpy(append(), poly[cur][k], size_t{ostride} * 4u);
 }
 
 // The point at t between two output vertices: linear on the screen, texture coordinates with perspective

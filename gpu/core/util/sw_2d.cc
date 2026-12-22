@@ -43,6 +43,7 @@ uint16_t widen(uint32_t v, Chan2d c, uint16_t absent) {
     case 6: return kW6.v[v];
     case 10: return static_cast<uint16_t>((v * 65535u + 511u) / 1023u);
     case 4: return static_cast<uint16_t>(v * 4369u);
+    case 3: return static_cast<uint16_t>((v * 65535u + 3u) / 7u);
     case 2: return static_cast<uint16_t>(v * 21845u);
     case 1: return v ? 65535 : 0;
     default: return absent;
