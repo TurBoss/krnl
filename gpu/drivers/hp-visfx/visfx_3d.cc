@@ -447,6 +447,7 @@ bool make_texture(VisfxDev* d, const pipe::State& st, Draw& w) {
     const float mx = static_cast<float>(1u << k0);
     w.tscale[0] = static_cast<float>(tw) / mx, w.tscale[1] = static_cast<float>(th) / mx;
     w.tcolor = fixed::pack_constant(f.unit[0].env.constant), w.tborder = fixed::pack_constant(s.border);
+    if (!alpha) w.tborder |= 0xff000000u; // textures without alpha sample alpha 1, their border too
     w.polymode |= poly_tex_coords(2) | kPolyTexState | (tnl::min_filter(s) != s.mag ? kPolyTexMinMag : 0);
     w.rctl |= kRctlTex, w.rena |= kRenaTex;
     w.persp = true;

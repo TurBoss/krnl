@@ -21,6 +21,7 @@ char __user_image_end[16]; // for the probe, which is not part of this test
 
 static visfxemu::Card g_emu;
 static bool g_wide = true;
+static uint64_t g_poll_us = 0; // the clock of hw_poll_display
 static std::vector<uint8_t> g_host;     // the driver's host memory of linear surfaces
 static std::vector<uint8_t> g_dma_buf;  // its DMA buffer
 constexpr uint64_t kDmaPa = 0x3f000000; // the bus address the model writes to
@@ -236,13 +237,21 @@ void test_screen_2d(uint32_t rounds) {
             for (uint32_t l = 0; l < rh; ++l) memcpy(&tmp[l * rw * 4], &want[(sy + l) * pitch + sx * 4], rw * 4);
             for (uint32_t l = 0; l < rh; ++l) memcpy(&want[(y + l) * pitch + x * 4], &tmp[l * rw * 4], rw * 4);
             check(b().hw_blit_2d(&b(), kScreenAt, kScreenAt, w, x, y, sx, sy, rw, rh), "%s: copy", g_where.c_str());
-        } else if (op == 2) { // the CPU draws after making its view current, as gpu-srv
+        } else if (op == 2) {
+            // the CPU draws after making its view current: rows through pipe_write as gpu-srv's send_pixels, or a
+            // client writing the mapped screen without a hook, seen by the next rehash of hw_poll_display
+            const bool mapped = rnd(2);
             b().hw_wait_idle(&b()), b().hw_sync_front(&b(), kScreenAt, 0, 0, w, h);
-            for (uint32_t l = 0; l < rh; ++l)
+            std::vector<uint8_t> row(rw * 4);
+            for (uint32_t l = 0; l < rh; ++l) {
                 for (uint32_t i = 0; i < rw; ++i) {
                     const uint32_t v = c ^ (i * 0x01020304u);
-                    memcpy(&g_host[kScreenAt + (y + l) * pitch + (x + i) * 4], &v, 4), memcpy(&want[(y + l) * pitch + (x + i) * 4], &v, 4);
+                    memcpy(&row[i * 4], &v, 4), memcpy(&want[(y + l) * pitch + (x + i) * 4], &v, 4);
                 }
+                if (mapped) memcpy(&g_host[kScreenAt + (y + l) * pitch + x * 4], row.data(), rw * 4);
+                else check(b().pipe_write(&b(), kScreenAt + (y + l) * pitch + x * 4, row.data(), rw * 4), "%s: pipe_write", g_where.c_str());
+            }
+            if (mapped) g_poll_us += 100000, b().hw_poll_display(&b(), g_poll_us);
         } else {
             b().hw_flush(&b());
         }
