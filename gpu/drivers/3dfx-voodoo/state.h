@@ -92,27 +92,40 @@ inline LevelGeom level_geom(const pipe::Texture& t, const TexLayout& o, uint32_t
     return g;
 }
 
-// Depth textures, which the TMUs cannot sample but the 3D engine draws to: one linear level, 16 byte aligned rows
-inline bool target_layout(const pipe::Texture& t, bool vsa, uint32_t& pitch, uint64_t& size) {
-    const bool flat = t.target == abi::PipeTexTarget::k2D || t.target == abi::PipeTexTarget::kRect;
-    const PipeFmt f = t.fmt;
-    const bool fmt = f == PipeFmt::kZ16Unorm || (vsa && f == PipeFmt::kZ24UnormS8Uint);
-    if (!flat || !fmt || t.depth > 1 || t.samples > 1 || t.levels > 1 || !t.width || !t.height || t.width > 2048 || t.height > 2048) return false;
-    pitch = (t.width * pipe::fmt_info(f).bytes + 15u) & ~15u, size = uint64_t{pitch} * t.height;
-    return true;
-}
-
-// A level as stored in either layout, cpp its texel size and size that of the whole texture
+// A level as stored in the layout of the TMUs, cpp its texel size and size that of the whole texture
 inline bool tex_geom(const pipe::Texture& t, bool vsa, uint32_t level, LevelGeom& g, uint32_t& cpp, uint64_t& size) {
     TexLayout l;
-    if (tex_layout(t, vsa, l)) {
-        g = level_geom(t, l, level), cpp = l.cpp, size = l.size;
-        return level < (t.levels ? t.levels : 1u);
-    }
-    uint32_t pitch;
-    if (level || !target_layout(t, vsa, pitch, size)) return false;
-    cpp = pipe::fmt_info(t.fmt).bytes, g = LevelGeom{0, pitch / cpp, t.height, 1, 1};
-    return true;
+    if (!tex_layout(t, vsa, l)) return false;
+    g = level_geom(t, l, level), cpp = l.cpp, size = l.size;
+    return level < (t.levels ? t.levels : 1u);
+}
+
+// --- colour and depth buffers in tiles: x in bytes, strides in tiles ---
+
+inline constexpr uint32_t kTiling = 1; // ColorSurf::tiling of a buffer in tiles
+
+inline uint32_t tile_stride(uint32_t width, uint32_t cpp) { return (width * cpp + kTileX - 1u) / kTileX; }
+inline uint64_t tile_bytes(uint32_t stride, uint32_t height) { return uint64_t{stride} * ((height + kTileY - 1u) / kTileY) * kTilePage; }
+inline uint64_t tile_at(uint32_t stride, uint32_t x, uint32_t y) {
+    return (uint64_t{y / kTileY} * stride + x / kTileX) * kTilePage + (y % kTileY) * kTileX + x % kTileX;
+}
+
+// Depth in tiles starts on an odd page and colour on an even one, as the X driver places them (allocateMemory): the two
+// pages of a pixel are in different SGRAM banks. The depth buffer has kZsSlack bytes of room for that before its tiles.
+inline constexpr uint64_t kZsSlack = 2 * kTilePage;
+inline uint64_t zs_base(uint64_t off) {
+    off = (off + kTilePage - 1u) & ~uint64_t{kTilePage - 1u};
+    return off & kTilePage ? off : off + kTilePage;
+}
+inline bool zs_fmt(PipeFmt f, bool vsa) { return f == PipeFmt::kZ16Unorm || (vsa && f == PipeFmt::kZ24UnormS8Uint); }
+inline uint64_t zs_bytes(PipeFmt f, bool vsa, uint32_t w, uint32_t h) {
+    if (!zs_fmt(f, vsa) || !w || !h || w > 2048 || h > 2048) return 0;
+    return kZsSlack + tile_bytes(tile_stride(w, pipe::fmt_info(f).bytes), h);
+}
+// Depth textures, which the TMUs cannot sample but the 3D engine draws to: one level in tiles
+inline uint64_t zs_texture(const pipe::Texture& t, bool vsa) {
+    const bool flat = t.target == abi::PipeTexTarget::k2D || t.target == abi::PipeTexTarget::kRect;
+    return flat && t.depth <= 1 && t.samples <= 1 && t.levels <= 1 ? zs_bytes(t.fmt, vsa, t.width, t.height) : 0;
 }
 
 // --- the combine units: GL texture environments as the two texture units and the FBI do them ---

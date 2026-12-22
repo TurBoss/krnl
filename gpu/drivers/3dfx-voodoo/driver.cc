@@ -229,6 +229,7 @@ void vd_status(FbDev* self, gpu::Vec<char>& out) {
         while (n) (void)out.push(b[--n]);
     };
     put(" tmus="), num(d->tmus), put(" vram_kb="), num(d->vram_size >> 10), put(" batches="), num(d->seq_queued), put(" retired="), num(d->seq_retired);
+    put(" tile_zs="), num(d->tile_zs);
 }
 
 // Video memory of the board from its strapping, as the X driver and the kernel driver read it

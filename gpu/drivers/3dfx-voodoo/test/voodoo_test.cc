@@ -10,6 +10,7 @@
 #include "drivers/3dfx-voodoo/voodoo_display.cc"
 #include "drivers/3dfx-voodoo/voodoo_2d.cc"
 #include "drivers/3dfx-voodoo/voodoo_3d.cc"
+#include "drivers/3dfx-voodoo/voodoo_tiles.cc"
 namespace fb { using namespace voodoo; }
 #include "drivers/3dfx-voodoo/test/emu.h"
 #include "drivers/common/test/fixed_driver.h"
@@ -31,6 +32,7 @@ const char* const kName[kCards] = {"Banshee", "Voodoo3", "VSA-100"};
 constexpr uint32_t kRing = 256u << 10;
 
 bool vsa() { return g_voodoo.chip == V::Chip::kVsa100; }
+bool g_linear = false; // colour and depth of windows in linear rows, the fallback
 
 // Turns what the card does not have into what it has, for the pictures to compare: the notes are in test_notes
 void scene(P::State& st, P::Fixed& f) {
@@ -64,13 +66,14 @@ void open_card(CardKind k) {
     d.base.depths = fb::kDepth8 | fb::kDepth16 | fb::kDepth24 | fb::kDepth32;
     (void)d.base.set_depth(32);
     d.base.hw_wait_idle = V::vd_wait_idle, d.base.hw_fill_area = V::vd_fill_area, d.base.hw_copy_area = V::vd_copy_area;
-    d.base.hw_fill_rect = V::vd_fill_rect, d.base.hw_blit_2d = V::vd_blit_2d;
+    d.base.hw_fill_rect = V::vd_fill_rect, d.base.hw_blit_2d = V::vd_blit_2d, d.base.hw_set_scanout = V::vd_set_scanout;
     V::init_pipe(&d);
     g_rig = Rig{};
     g_rig.name = kName[k], g_rig.dev = &d.base, g_rig.vram = &g_emu.vram, g_rig.units = d.tmus;
     g_rig.caps = {}, d.base.pipe_caps(dev(), g_rig.caps);
     g_rig.bias_below = g_rig.bias_above = 4; // 4.2 fixed point
-    g_rig.cube_border = false, g_rig.mixed_clamps = true, g_rig.stipple4 = true;
+    g_rig.cube_border = false, g_rig.mixed_clamps = true, g_rig.stipple4 = true, g_rig.tiled_color = !g_linear;
+    d.tile_zs = !g_linear;
     // the combine units have the texture environments of one unit; two units: modulate and replace in any order
     g_rig.classics = d.tmus > 1 ? 1u << kModulateEnv | 1u << kReplaceEnv : 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv | 1u << kAddEnv;
     g_rig.color_fmts = vsa() ? std::vector<PipeFmt>{PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm} : std::vector<PipeFmt>{PipeFmt::kB5G6R5Unorm};
@@ -81,8 +84,8 @@ void open_card(CardKind k) {
     g_rig.counts = [] {
         char s[160];
         auto n = [](uint64_t v) { return static_cast<unsigned long>(v); };
-        snprintf(s, sizeof(s), "%lu triangles, %lu pixels, %lu bumps, %lu fastfills, %lu fills, %lu blits, %lu texel cache flushes", n(g_emu.triangles), n(g_emu.pixels),
-                 n(g_emu.bumps), n(g_emu.fastfills), n(g_emu.fills), n(g_emu.blits), n(g_emu.flushes));
+        snprintf(s, sizeof(s), "%lu triangles, %lu pixels, %lu bumps, %lu fastfills, %lu fills, %lu blits, %lu texel cache flushes, %lu accesses in tiles",
+                 n(g_emu.triangles), n(g_emu.pixels), n(g_emu.bumps), n(g_emu.fastfills), n(g_emu.fills), n(g_emu.blits), n(g_emu.flushes), n(g_emu.tiled_px));
         return std::string(s);
     };
 }
@@ -260,6 +263,137 @@ void test_color_sum() {
     }
 }
 
+// --- buffers in tiles ---
+
+// Colour buffers in tiles: CPU views, reads and the 2D engine, also with linear rows, against a linear copy
+void test_tiles(uint32_t rounds) {
+    g_rig.open();
+    const uint64_t before = g_emu.tiled_px;
+    for (const PipeFmt fmt : g_rig.color_fmts) {
+        g_where = g_rig.name + ", tiles";
+        const uint32_t n = P::fmt_info(fmt).bytes, w = 200 + rnd(300), h = 50 + rnd(200), lpitch = w * n, lin = 10u << 20;
+        fb::ColorSurf c, l;
+        c.fmt = l.fmt = fmt, c.width = l.width = w, c.height = l.height = h, c.use = abi::kTexUseTarget;
+        check(dev()->color_layout(dev(), c) && c.tiling && c.bytes >= uint64_t{c.pitch} * h && !(c.align % 8192) && c.shows, "%s: layout", g_where.c_str());
+        c.vram_off = 6u << 20, l.vram_off = lin, l.pitch = lpitch, l.bytes = uint64_t{lpitch} * h;
+        std::vector<uint8_t> want(size_t{w} * h * n);
+        for (uint8_t& b : want) b = static_cast<uint8_t>(rnd(256));
+        for (uint32_t i = 0; i < lpitch * h; ++i) vram()[lin + i] = static_cast<uint8_t>(rnd(256));
+        fb::CpuRows v;
+        const P::Rect all{0, 0, w, h};
+        check(dev()->color_cpu_begin(dev(), c, all, false, v), "%s: view", g_where.c_str());
+        for (uint32_t y = 0; y < h; ++y) memcpy(v.at + size_t{y} * v.pitch, &want[size_t{y} * w * n], w * n);
+        dev()->color_cpu_end(dev(), c, all, true);
+        for (uint32_t round = 0; round < rounds; ++round) {
+            const uint32_t op = rnd(5), rw = 1 + rnd(w / 2), rh = 1 + rnd(h / 2), x = rnd(w - rw), y = rnd(h - rh), sx = rnd(w - rw), sy = rnd(h - rh);
+            const uint32_t px = rnd(~0u) & (n == 4 ? 0xffffffu : 0xffffu);
+            fb::ColorOp o;
+            o.bytes = n, o.dst = &c, o.src = &c, o.x = x, o.y = y, o.w = rw, o.h = rh, o.sx = sx, o.sy = sy, o.pixel = px;
+            const std::vector<uint8_t> old = want;
+            std::vector<uint8_t> lwant(vram().begin() + lin, vram().begin() + lin + lpitch * h);
+            if (op == 0) {
+                o.kind = fb::ColorOpKind::kFill;
+                for (uint32_t j = 0; j < rh; ++j)
+                    for (uint32_t i = 0; i < rw; ++i) memcpy(&want[(size_t{y + j} * w + x + i) * n], &px, n);
+            } else if (op == 1 || op == 3) { // from itself or from linear rows
+                o.kind = fb::ColorOpKind::kCopy, o.src = op == 1 ? &c : &l;
+                for (uint32_t j = 0; j < rh; ++j)
+                    memcpy(&want[(size_t{y + j} * w + x) * n], op == 1 ? &old[(size_t{sy + j} * w + sx) * n] : &lwant[(sy + j) * lpitch + sx * n], rw * n);
+            } else if (op == 4) { // to linear rows
+                o.kind = fb::ColorOpKind::kCopy, o.dst = &l;
+                for (uint32_t j = 0; j < rh; ++j) memcpy(&lwant[(y + j) * lpitch + x * n], &old[(size_t{sy + j} * w + sx) * n], rw * n);
+            } else { // a part of the CPU view
+                const P::Rect r{x, y, rw, rh};
+                check(dev()->color_cpu_begin(dev(), c, r, true, v), "%s: view of a part", g_where.c_str());
+                for (uint32_t j = 0; j < rh; ++j) {
+                    check(!memcmp(v.at + size_t{j} * v.pitch, &want[(size_t{y + j} * w + x) * n], rw * n), "%s: view row %u", g_where.c_str(), j);
+                    for (uint32_t i = 0; i < rw * n; ++i) v.at[size_t{j} * v.pitch + i] = want[(size_t{y + j} * w + x) * n + i] = static_cast<uint8_t>(rnd(256));
+                }
+                dev()->color_cpu_end(dev(), c, r, true);
+            }
+            if (op != 2) check(dev()->color_2d(dev(), o), "%s: 2D operation %u", g_where.c_str(), op);
+            g_rig.finish();
+            std::vector<uint8_t> got(want.size());
+            const bool same = dev()->color_read(dev(), c, all, got.data(), w * n) && got == want && std::equal(lwant.begin(), lwant.end(), vram().begin() + lin);
+            if (!check(same, "%s: operation %u, %ux%u at %u,%u from %u,%u", g_where.c_str(), op, rw, rh, x, y, sx, sy)) return;
+        }
+    }
+    check(g_emu.tiled_px > before, "%s: no access in tiles", g_where.c_str());
+}
+
+// A buffer in tiles on the desktop, then the linear screen again
+void test_show() {
+    g_rig.open();
+    g_where = g_rig.name + ", desktop in tiles";
+    const PipeFmt fmt = vsa() ? PipeFmt::kB8G8R8A8Unorm : PipeFmt::kB5G6R5Unorm;
+    const uint32_t n = P::fmt_info(fmt).bytes;
+    (void)dev()->set_depth(n * 8), g_voodoo.base.pitch = kW * n;
+    fb::ColorSurf c;
+    c.fmt = fmt, c.width = kW, c.height = kH, c.use = abi::kTexUseTarget | abi::kTexUseScanout;
+    check(dev()->color_layout(dev(), c) && c.shows, "%s: layout", g_where.c_str());
+    c.vram_off = 6u << 20;
+    std::vector<uint8_t> want(size_t{kW} * kH * n);
+    for (uint8_t& b : want) b = static_cast<uint8_t>(rnd(256));
+    fb::CpuRows v;
+    const P::Rect all{0, 0, kW, kH};
+    check(dev()->color_cpu_begin(dev(), c, all, false, v), "%s: view", g_where.c_str());
+    for (uint32_t y = 0; y < kH; ++y) memcpy(v.at + size_t{y} * v.pitch, &want[size_t{y} * kW * n], kW * n);
+    dev()->color_cpu_end(dev(), c, all, true);
+    auto bad = [&](uint64_t at, uint32_t pitch) {
+        uint32_t k = 0;
+        for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x) {
+                uint32_t p = 0;
+                memcpy(&p, at == ~uint64_t{0} ? &want[(size_t{y} * kW + x) * n] : &vram()[at + y * pitch + x * n], n);
+                k += g_emu.shown(x, y, n) != p;
+            }
+        return k;
+    };
+    uint32_t wrong = dev()->color_show(dev(), c, false) && (g_emu.vid_cfg >> 24 & 1) ? bad(~uint64_t{0}, 0) : kW * kH;
+    check(!wrong, "%s: %u pixels shown wrong", g_where.c_str(), wrong);
+    wrong = dev()->hw_set_scanout(dev(), 0, false) && !(g_emu.vid_cfg >> 24 & 1) && (g_emu.vid_stride & 0x7fff) == kW * n ? bad(0, kW * n) : kW * kH;
+    check(!wrong, "%s: linear screen after the tiles, %u pixels wrong", g_where.c_str(), wrong);
+}
+
+// The depth buffer of a window: gpu-srv sizes it and reads it back through the driver; its tiles start on an odd page
+void test_window_depth() {
+    g_rig.open();
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    gpusrv::PipeClient* pc = gpusrv::pipe_client_create();
+    check(gpusrv::pipe_set_fixed(dev(), *pc), "%s: fixed level", g_rig.name.c_str());
+    for (const PipeFmt fmt : {PipeFmt::kZ16Unorm, PipeFmt::kZ24UnormS8Uint}) {
+        if (fmt == PipeFmt::kZ24UnormS8Uint && !vsa()) continue;
+        g_where = g_rig.name + ", depth of a window";
+        const uint32_t cpp = P::fmt_info(fmt).bytes, pitch = kW * cpp;
+        gpusrv::BoView v;
+        v.in_vram = true, v.vram = kDepthAt, v.width = kW, v.height = kH, v.pitch = pitch, v.bpp = cpp * 8;
+        v.flags = cpp == 2 ? abi::kGemFlagDepth : abi::kGemFlagDepth24S8;
+        const uint64_t bytes = gpusrv::zs_layout_bytes(dev(), fmt, kW, kH, pitch, pc);
+        v.size = std::max(bytes, uint64_t{pitch} * kH);
+        check(bytes && gpusrv::bo_driver_zs(dev(), v, pc), "%s: in tiles", g_where.c_str());
+        st->zs = window(fmt, kDepthAt), st->scissor_en = true;
+        P::Clear c;
+        c.mask = abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks;
+        std::vector<uint32_t> want(size_t{kW} * kH), got(want.size());
+        for (uint32_t i = 0; i < 40; ++i) {
+            st->scissor = {i ? rnd(kW) : 0, i ? rnd(kH) : 0, i ? 1 + rnd(150) : kW, i ? 1 + rnd(100) : kH};
+            const uint32_t z = rnd(0x10000);
+            c.depth = static_cast<float>(z) / 65535, c.stencil = static_cast<uint8_t>(i);
+            dev()->pipe_clear(dev(), *st, c);
+            for (uint32_t y = st->scissor.y; y < std::min(kH, st->scissor.y + st->scissor.h); ++y)
+                for (uint32_t x = st->scissor.x; x < std::min(kW, st->scissor.x + st->scissor.w); ++x) want[y * kW + x] = cpp == 2 ? z : (z << 8 | z >> 8) | i << 24;
+        }
+        g_rig.finish();
+        check((g_emu.r3d[0][0x7b] & 0x1000) && (g_emu.r3d[0][0x7c] & 0x8000), "%s: tiles at %x stride %x", g_where.c_str(), g_emu.r3d[0][0x7b], g_emu.r3d[0][0x7c]);
+        const bool ok = gpusrv::bo_read_zs(dev(), v, {0, 0, kW, kH}, got.data());
+        uint32_t bad = 0;
+        for (size_t i = 0; i < want.size(); ++i) bad += distance(fmt, got[i], want[i]) > 1;
+        check(ok && !bad, "%s: %u pixels", g_where.c_str(), bad);
+    }
+    gpusrv::pipe_client_destroy(dev(), pc);
+}
+
 // --- what the hardware has not is named ---
 
 void test_notes() {
@@ -326,7 +460,8 @@ int main(int argc, char** argv) {
         const auto k = static_cast<CardKind>(i);
         test_combine(k, 2000);
         open_card(k), test_upload565(), test_rtt565(rounds / 4 + 1), test_clear565(rounds / 4 + 1), test_color_sum();
-        test_2d(rounds), test_pictures(rounds);
+        test_2d(rounds), test_pictures(rounds), test_tiles(rounds), test_show(), test_window_depth();
+        g_linear = true, test_pictures(rounds / 4 + 1), g_linear = false; // the fallback in linear rows
         if (k == kVsa100) test_upload(), test_levels(), test_render_to_texture(rounds), test_max_lod(); // they draw to ARGB8888
     }
     printf("VOODOO TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);

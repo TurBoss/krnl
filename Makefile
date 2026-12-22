@@ -2414,6 +2414,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_3dfx_voodoo_display.o \
 	$(USER_DIR)/fb_3dfx_voodoo_2d.o \
 	$(USER_DIR)/fb_3dfx_voodoo_3d.o \
+	$(USER_DIR)/fb_3dfx_voodoo_tiles.o \
 	$(USER_DIR)/fb_radeon.o \
 	$(USER_DIR)/fb_radeon_radeon_display.o \
 	$(USER_DIR)/fb_radeon_radeon_2d.o \
