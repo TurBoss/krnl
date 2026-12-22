@@ -379,8 +379,8 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     f->pc   = static_cast<uint32_t>(entry);
     f->npc  = static_cast<uint32_t>(entry + 4u);
     f->o[0] = static_cast<uint32_t>(arg0);
-    // SPARCv8 ABI requires a 96-byte register save + struct-return + 6-arg frame at [%sp].
-    f->o[6] = static_cast<uint32_t>((user_sp - 96u) & ~7u);
+    // SPARCv8 Linux ABI: 64-byte register window save area below argc at [sp + 64].
+    f->o[6] = static_cast<uint32_t>((user_sp - 64u) & ~7u);
     ctx->fpu_valid = 0;
     ctx->step = false;
     ctx->tls = 0;
@@ -713,7 +713,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t prom_vec) {
         .net_irq = 0,
         .arch_name = "sparc",
         .platform_name = "sun4m",
-        .call_frame = 96,
+        .call_frame = 32, // struct-return + 6 register arg slots above the 64-byte save area
         .cmdline = g_cmdline[0] ? g_cmdline : nullptr,
         .platform_devices = g_platform_dev_count ? g_platform_devs : nullptr,
         .platform_device_count = static_cast<uint32_t>(g_platform_dev_count),
