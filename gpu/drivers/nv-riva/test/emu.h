@@ -1,5 +1,6 @@
-// Model of the RIVA TNT/TNT2 and GeForce 256/2 MX (NV04, NV05, NV1x) for the host test: instance memory and RAMHT, the
-// DMA pusher of channel 0, the 2D objects the driver uses, the 3D surfaces and the DX6 multitexture triangle, VGA and DDC
+// Model of the RIVA TNT/TNT2, GeForce 256/2 MX and GeForce3/4 Ti (NV04, NV05, NV1x, NV2x) for the host test: instance
+// memory and RAMHT, the DMA pusher of channel 0, the 2D objects the driver uses, the 3D surfaces and the DX6
+// multitexture triangle, VGA and DDC; kelvin in emu_kelvin.h
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -24,6 +25,9 @@ struct Card {
     uint32_t chipset = 0x05;
     std::function<void(const std::string&)> error;
     std::function<bool(int, int)> dbg;
+    // the kelvin class of NV2x (emu_kelvin.h): its methods, object methods with the instance, the first bind
+    std::function<void(uint32_t, uint32_t)> kelvin_method, kelvin_dma;
+    std::function<void()> kelvin_bind;
     DdcSlave* ddc = nullptr;
     // VGA
     uint8_t sr[256] = {}, gr[256] = {}, cr[256] = {}, ar[32] = {}, misc = 0, sr_i = 0, gr_i = 0, cr_i = 0, ar_i = 0, pel_mask = 0;
@@ -213,22 +217,30 @@ struct Card {
         switch (c) {
         case R::kClsClip: case R::kClsRop: case R::kClsPattern: case R::kClsGdi: return true;
         case R::kClsSurf2d04: case R::kClsSurf3d04: case R::kClsTri04: return !nv10;
-        case R::kClsSurf2d10: case R::kClsSurf3d10: case R::kClsTri10: return nv10;
+        case R::kClsSurf2d10: return nv10;
+        case R::kClsSurf3d10: case R::kClsTri10: return nv10 && chipset < 0x20;
+        case 0x0097: return chipset == 0x20;
+        case 0x0597: return chipset >= 0x25 && chipset < 0x30;
         case R::kClsBlit04: return chipset < 0x11;
         case R::kClsBlit10: return chipset >= 0x11;
         default: return false;
         }
     }
-    uint32_t cls(uint32_t subc) { return sub_inst[subc] == ~0u ? 0 : inst(sub_inst[subc]) & 0xff; }
+    uint32_t cls(uint32_t subc) { return sub_inst[subc] == ~0u ? 0 : inst(sub_inst[subc]) & 0xfff; }
+    static bool is_kelvin(uint32_t c) { return c == 0x0097 || c == 0x0597; }
 
     void method(uint32_t subc, uint32_t m, uint32_t v) {
         if (m == R::kMthdObject) {
             const uint32_t ctx = lookup(v);
             if ((ctx >> 16 & 3) != 1) return fail("object %x is not of PGRAPH", v);
-            const uint32_t at = (ctx & 0xffff) * 16, c = inst(at) & 0xff;
+            const uint32_t at = (ctx & 0xffff) * 16, c = inst(at) & 0xfff;
             if (!class_ok(c)) return fail("class %x on this chipset", c);
-            if (c != R::kClsSurf3d04 && c != R::kClsSurf3d10 && c != R::kClsTri04 && c != R::kClsTri10 && (inst(at) & 0x01ff0000u) != 0x01000000u)
+            if (is_kelvin(c)) {
+                if (inst(at) != c || inst(at + 4) || inst(at + 8) || inst(at + 12)) fail("kelvin object %x: %x", v, inst(at));
+                if (kelvin_bind) kelvin_bind();
+            } else if (c != R::kClsSurf3d04 && c != R::kClsSurf3d10 && c != R::kClsTri04 && c != R::kClsTri10 && (inst(at) & 0x01ff0000u) != 0x01000000u) {
                 fail("object %x: context %x", v, inst(at));
+            }
             sub_inst[subc] = at;
             return;
         }
@@ -236,7 +248,7 @@ struct Card {
         if (!c) return fail("method %x on an empty subchannel %u", m, subc);
         // methods of objects and operations that NV04 traps to software
         if (m >= 0x180 && m < 0x200) return dma_method(c, m, v);
-        if (m == 0x2f8 || m == 0x2fc) return fail("software method %x of class %x", m, c);
+        if ((m == 0x2f8 || m == 0x2fc) && !is_kelvin(c)) return fail("software method %x of class %x", m, c);
         switch (c) {
         case R::kClsSurf2d04: case R::kClsSurf2d10:
             if (m == R::kS2Format) s2_fmt = v;
@@ -287,11 +299,15 @@ struct Card {
             return;
         case R::kClsTri04: case R::kClsTri10:
             return tri_method(m, v);
+        case 0x0097: case 0x0597:
+            if (!kelvin_method) return fail("kelvin method %x without a model", m);
+            return kelvin_method(m, v);
         default: return fail("class %x", c);
         }
     }
     void dma_method(uint32_t c, uint32_t m, uint32_t v) {
         const uint32_t ctx = lookup(v), at = (ctx & 0xffff) * 16;
+        if (is_kelvin(c)) return kelvin_dma ? kelvin_dma(m, at) : fail("kelvin object method %x without a model", m);
         const bool vram_dma = (inst(at) & 0x00033fffu) == 0x3000 && inst(at + 4) + 1 == vram.size();
         if ((c == R::kClsSurf3d04 || c == R::kClsSurf3d10) && (m == R::kS3DmaColor || m == R::kS3DmaZeta)) {
             if (!vram_dma) fail("3D surface DMA object %x", v);

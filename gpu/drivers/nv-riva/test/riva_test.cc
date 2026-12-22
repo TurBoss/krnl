@@ -1,4 +1,5 @@
-// Host test of the RIVA TNT to GeForce4 driver: the push buffer it fills runs on a model of the card (TNT2 and GeForce2 MX)
+// Host test of the RIVA TNT to GeForce4 driver: the push buffer it fills runs on a model of the card (TNT2, GeForce2 MX,
+// GeForce3 and GeForce4 Ti)
 // and gives the picture the software pipe draws from the same state and triangles; mode setting, PLL and DDC against the
 // registers
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
@@ -11,7 +12,9 @@
 #include "drivers/nv-riva/riva_display.cc"
 #include "drivers/nv-riva/riva_2d.cc"
 #include "drivers/nv-riva/riva_3d.cc"
+#include "drivers/nv-riva/riva_kelvin.cc"
 #include "drivers/nv-riva/test/emu.h"
+#include "drivers/nv-riva/test/emu_kelvin.h"
 #include "drivers/common/test/fixed_driver.h"
 
 extern "C" {
@@ -20,6 +23,7 @@ char __user_image_end[16]; // for the probe, which is not part of this test
 
 static emu::Card g_emu;
 static emu::DdcSlave g_ddc; // the monitor on the DDC lines
+static emu::Kelvin g_kelvin;
 
 namespace fb::riva {
 constexpr uintptr_t kRegs = 0x10000000;
@@ -34,15 +38,20 @@ namespace {
 using fb::riva::g_riva;
 namespace R = fb::riva;
 
-constexpr uint32_t kVram = 16u << 20;
 uint32_t g_chipset = 0x05;
+bool kelvin() { return g_chipset >= 0x20; }
+uint32_t vram_size() { return (kelvin() ? 64u : 16u) << 20; } // the hierarchical depth buffer of NV25 below the cursor
 
-const char* card_name() { return g_chipset < 0x10 ? "TNT2" : g_chipset == 0x10 ? "GeForce 256" : "GeForce2 MX"; }
+const char* card_name() {
+    return g_chipset < 0x10 ? "TNT2" : g_chipset == 0x10 ? "GeForce 256" : g_chipset < 0x20 ? "GeForce2 MX" : g_chipset == 0x20 ? "GeForce3" : "GeForce4 Ti";
+}
 
 void open_card() {
     g_emu = emu::Card{};
     g_emu.chipset = g_chipset, g_emu.ddc = &g_ddc;
+    const uint32_t kVram = vram_size();
     g_emu.vram.assign(kVram, 0), std::fill(g_vram.begin(), g_vram.end(), 0);
+    g_kelvin = emu::Kelvin{}, g_kelvin.attach(g_emu);
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
     if (const char* e = getenv("RIVA_DBG")) { // scene,x,y
         static std::string scene;
@@ -58,6 +67,8 @@ void open_card() {
     d = R::RivaDev{};
     d.regs = R::kRegs, d.chipset = g_chipset, d.vram = kVram, d.crystal = 13500, d.has_3d = true;
     d.push_off = kVram - R::kRaminReserve - R::kPushBytes, d.scratch_off = d.push_off - R::kScratchBytes, d.cursor_off = d.scratch_off - R::kCursorBytes;
+    d.bar1 = kVram;
+    if (const uint32_t hz = R::kelvin_hierz_bytes(&d)) d.hierz_off = (d.cursor_off - hz) & ~4095u;
     d.base.name = "nv-riva", d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data());
     d.base.mode_missing = on_missing;
     R::init_card(&d, 0);
@@ -78,6 +89,13 @@ void open_card() {
                 if (w == abi::PipeWrap::kClamp && linear) w = abi::PipeWrap::kClampToEdge;
         }
     };
+    if (kelvin()) { // four units with register combiners, every environment, a colour each, the polygon stipple
+        g_rig.units = 4, g_rig.one_env_color = false, g_rig.classics = ~0u, g_rig.bias_below = g_rig.bias_above = 16;
+        // the model sums the colours after the interpolators rounded them to 8 bits: a logic operation turns that step into other bits
+        g_rig.scene = [](P::State& st, P::Fixed& f) {
+            if (st.blend[0].logic) f.frag_flags &= ~abi::kPipeFragColorSum;
+        };
+    }
     g_rig.caps = {}, d.base.pipe_caps(dev(), g_rig.caps);
     g_rig.open = [] { open_card(); };
     g_rig.finish = [] {
@@ -172,6 +190,13 @@ void test_notes() {
     open_card();
     const P::Texture tex = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt);
     auto run = [&](const char* name, bool t, auto&& set) { expect_note(name, t ? &tex : nullptr, [] { return g_emu.triangles; }, set); };
+    if (kelvin()) {
+        run("blend factor", false, [](P::State& s, P::Fixed&) { s.blend[0].dst_rgb = s.blend[0].dst_a = abi::PipeBlendFactor::kSrcAlphaSaturate; });
+        run("separate alpha blending", false, [](P::State& s, P::Fixed&) { s.blend[0].eq_a = abi::PipeBlendEq::kMax; });
+        run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kBump); });
+        run("depth buffer of another size than the colour pixels", false, [](P::State& s, P::Fixed&) { s.zs = window(PipeFmt::kZ16Unorm, kDepthAt), s.ds.depth_test = true; });
+        return;
+    }
     run("blend factor", false, [](P::State& s, P::Fixed&) { s.blend[0].src_rgb = s.blend[0].src_a = abi::PipeBlendFactor::kConstColor; });
     run("blend equation", false, [](P::State& s, P::Fixed&) { s.blend[0].eq_rgb = s.blend[0].eq_a = abi::PipeBlendEq::kSubtract; });
     run("separate alpha blending", false, [](P::State& s, P::Fixed&) { s.blend[0].src_a = abi::PipeBlendFactor::kZero; });
@@ -212,10 +237,10 @@ int main(int argc, char** argv) {
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
     const char* only = getenv("RIVA_ONLY"); // chipset of the pictures alone
     test_pll();
-    for (const uint32_t chipset : {0x05u, 0x11u}) {
+    for (const uint32_t chipset : {0x05u, 0x11u, 0x20u, 0x25u}) {
         g_chipset = chipset;
         if (only) {
-            if (strtoul(only, nullptr, 16) == chipset) test_pictures(rounds);
+            if (strtoul(only, nullptr, 16) == chipset) open_card(), test_pictures(rounds);
             continue;
         }
         test_display(), test_notes(), test_wrap();

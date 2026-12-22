@@ -45,7 +45,7 @@ constexpr uint32_t kObjBase = 0x12000;         // 16 byte objects; the instance 
 constexpr uint32_t kRaminReserve = 512u << 10; // the window maps the end of video memory
 
 // Objects: handle kHandle + index, at kObjBase + 16 * index
-enum Obj : uint32_t { kObjVram, kObjSurf2d, kObjRop, kObjPattern, kObjClip, kObjBlit, kObjGdi, kObjSurf3d, kObjTri, kObjPush, kObjCount };
+enum Obj : uint32_t { kObjVram, kObjSurf2d, kObjRop, kObjPattern, kObjClip, kObjBlit, kObjGdi, kObjSurf3d, kObjTri, kObjKelvin, kObjPush, kObjCount };
 constexpr uint32_t kHandle = 0x80000010;
 constexpr uint32_t kCtxValid = 0x80000000, kCtxGraph = 0x00010000; // RAMHT context word
 constexpr uint32_t kObjFlags2d = 0x01008000;                      // valid, operation ROP_AND
@@ -57,6 +57,7 @@ constexpr uint32_t kClsSurf2d04 = 0x42, kClsSurf2d10 = 0x62, kClsSurf3d04 = 0x53
 
 // Subchannels the driver binds once
 enum Subc : uint32_t { kScSurf2d, kScRop, kScPattern, kScClip, kScSurf3d, kScBlit, kScGdi, kScTri };
+constexpr uint32_t kScKelvin = kScTri; // NV2x: the 3D class instead of the triangle
 
 // Push buffer words
 constexpr uint32_t kPushJump = 0x20000000;

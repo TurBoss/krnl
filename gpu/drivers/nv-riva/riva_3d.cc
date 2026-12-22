@@ -3,7 +3,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "drivers/nv-riva/riva_internal.h"
+#include "drivers/nv-riva/riva_layout.h"
 
 #include "core/fixed.h"
 #include "core/shader/fmath.h"
@@ -27,34 +27,6 @@ constexpr uint32_t bit(auto e) { return 1u << static_cast<uint32_t>(e); }
 constexpr float kCoordRange = 2048.0f; // setup range of the vertex positions taken for granted
 constexpr uint32_t kTailBytes = 256;    // texture levels below a base that is not 128 byte aligned
 
-bool is_depth(PipeFmt f) { return f == PipeFmt::kZ16Unorm || f == PipeFmt::kZ24UnormS8Uint; }
-
-// Levels as the triangle engine finds them from the base: one after the other, those above 16 bytes 64 byte aligned
-struct Layout {
-    uint32_t cpp = 0, levels = 0, bytes = 0;
-    uint32_t off[kMaxLevels + 1] = {};
-    bool init(PipeFmt fmt, uint32_t w, uint32_t h, uint32_t n) {
-        cpp = pipe::fmt_info(fmt).bytes, levels = n;
-        if (!fixed::pow2(w) || !fixed::pow2(h) || !n || n > kMaxLevels || (cpp != 2 && cpp != 4)) return false;
-        uint32_t at = 0;
-        for (uint32_t l = 0; l < n; ++l) {
-            const uint32_t size = fm::max(w >> l, 1u) * fm::max(h >> l, 1u) * cpp;
-            if (size > 16) at = fixed::align_to(at, 64);
-            off[l] = at, at += size;
-        }
-        off[n] = at, bytes = fixed::align_to(at, 64);
-        return true;
-    }
-};
-
-// Texel index of x, y in a swizzled image: the low bits of both interleaved, the rest of the longer side above
-uint32_t swizzle(uint32_t w, uint32_t h, uint32_t x, uint32_t y) {
-    const uint32_t k = fixed::log2_floor(fm::min(w, h));
-    uint32_t m = 0;
-    for (uint32_t i = 0; i < k; ++i) m |= (x >> i & 1u) << (2 * i) | (y >> i & 1u) << (2 * i + 1);
-    return m | (x >> k) << (2 * k) | (y >> k) << (2 * k);
-}
-
 uint32_t tex_format(PipeFmt f) {
     switch (f) {
     case PipeFmt::kB8G8R8A8Unorm: return kTfA8R8G8B8;
@@ -71,29 +43,6 @@ uint32_t target_format(PipeFmt f) {
 // Depth and stencil words of the hardware hold the stencil in the low byte, the pipe's in the high one
 uint32_t zs_to_hw(uint32_t v) { return v << 8 | v >> 24; }
 uint32_t zs_from_hw(uint32_t v) { return v >> 8 | v << 24; }
-
-// Where a surface is: linear rows, or a level of a swizzled texture
-struct Place {
-    uint32_t off = 0, pitch = 0, log2w = 0, log2h = 0;
-    bool swz = false;
-};
-bool place_of(const pipe::Surface& s, Place& p) {
-    const uint32_t cpp = pipe::fmt_info(s.fmt).bytes;
-    if (s.tiling || s.samples > 1 || s.layer || s.mem.vram > UINT32_MAX || !s.width || !s.height) return false;
-    if (s.pitch) {
-        p.off = static_cast<uint32_t>(s.mem.vram), p.pitch = s.pitch;
-        return !(p.off & 63u) && !(p.pitch & 63u) && p.pitch >= s.width * cpp && p.pitch < 65536;
-    }
-    if (is_depth(s.fmt) && (!fixed::pow2(s.tex_width) || !fixed::pow2(s.tex_height))) { // linear depth textures
-        p.off = static_cast<uint32_t>(s.mem.vram), p.pitch = fixed::align_to(s.tex_width * cpp, 64);
-        return !(p.off & 63u) && !s.level;
-    }
-    Layout l;
-    if (!l.init(s.fmt, s.tex_width, s.tex_height, s.levels) || s.level >= s.levels) return false;
-    p.off = static_cast<uint32_t>(s.mem.vram) + l.off[s.level], p.swz = true;
-    p.log2w = fixed::log2_floor(s.width), p.log2h = fixed::log2_floor(s.height), p.pitch = s.width * cpp;
-    return !(p.off & 63u);
-}
 
 // --- combiners ---
 
