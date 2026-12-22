@@ -259,7 +259,8 @@ bool build_context(const FbDev* dev, const pipe::State& st, Ctx3d& c) {
     }
     if (edge && border) note(dev, "edge and border clamps of one texture");
     if (border) tex |= kTxCcs;
-    float bc[4] = {sm.border[0], sm.border[1], sm.border[2], t.fmt == PipeFmt::kB5G6R5Unorm ? 1.0f : sm.border[3]}; // RGB textures: alpha 1
+    float bc[4];
+    pipe::fmt_border(t.fmt, sm.border, bc);
     c.border = fixed::pack_constant(bc);
     c.last_level = levels - 1;
     c.tex_cntrl = tex | (levels - 1) << kTxMmnShift | c.log2w << kTxSizeXShift | c.log2h << kTxSizeYShift | fmt << kTxFmtShift;

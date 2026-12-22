@@ -1,9 +1,11 @@
-// DEC Alpha Clipper (QEMU -M clipper, Typhoon/Tsunami, OSF/1 PALcode, 8 KiB 3-level MMU) HAL
+// DEC Alpha (EV56/EV6, Typhoon/Tsunami & 21174 Pyxis/164LX, OSF/1 PALcode, 8 KiB 3-level MMU) HAL
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "hal/hal.h"
+#include "abi/fmt.h"
 #include "abi/ring.h"
+#include "hwrpb.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/rtc.h"
@@ -39,16 +41,29 @@ constexpr uint64_t kPageShift     = 13u;
 constexpr uint64_t kUserVirtBase  = 0x0000001000000000ULL; // 64 GiB
 constexpr size_t   kUserVirtSize  = 0x0000000100000000ULL; // 4 GiB
 
-// Typhoon / Tsunami (QEMU -machine clipper) physical MMIO bases
-constexpr uint64_t kPciMemBase    = 0x0000080000000000ULL;
-constexpr uint64_t kPchip0Base    = 0x0000080180000000ULL;
-constexpr uint64_t kCchip0Base    = 0x00000801A0000000ULL;
-constexpr uint64_t kPciIoBase     = 0x00000801FC000000ULL;
-constexpr uint64_t kPciConfBase   = 0x00000801FE000000ULL;
-constexpr uint64_t kCom1Base      = kPciIoBase + 0x3F8ULL;
-constexpr uint64_t kRtcBase       = kPciIoBase + 0x070ULL;
+// Typhoon / Tsunami (21272: Clipper, DP264, DS10/DS20, XP1000) physical MMIO bases (43-bit PA)
+constexpr uint64_t kTyphoonPciMemBase  = 0x0000080000000000ULL;
+constexpr uint64_t kTyphoonPchip0Base  = 0x0000080180000000ULL;
+constexpr uint64_t kTyphoonCchip0Base  = 0x00000801A0000000ULL;
+constexpr uint64_t kTyphoonPciIoBase   = 0x00000801FC000000ULL;
+constexpr uint64_t kTyphoonPciCfg0Base = 0x00000801FE000000ULL;
+constexpr uint64_t kTyphoonPciCfg1Base = 0x00000801FF000000ULL;
 
-// Linux/Alpha ZERO_PGE command line physical address (set by QEMU palcode-clipper)
+// 21174 Pyxis / CIA (AlphaPC 164LX / 164SX, EV56 BWX) physical MMIO bases (40-bit PA)
+constexpr uint64_t kPyxisCsrBase       = 0x0000008740000000ULL;
+constexpr uint64_t kPyxisIocBase       = 0x0000008760000000ULL;
+constexpr uint64_t kPyxisIntBase       = 0x00000087A0000000ULL;
+constexpr uint64_t kPyxisPciMemBase    = 0x0000008800000000ULL;
+constexpr uint64_t kPyxisPciIoBase     = 0x0000008900000000ULL;
+constexpr uint64_t kPyxisPciCfg0Base   = 0x0000008A00000000ULL;
+constexpr uint64_t kPyxisPciCfg1Base   = 0x0000008B00000000ULL;
+
+// Pyxis interrupt CSR offsets (relative to kPyxisIntBase)
+constexpr uint64_t kPyxisIntReq        = 0x000ULL;
+constexpr uint64_t kPyxisIntMask       = 0x040ULL;
+constexpr uint32_t kPyxisSioBit        = 7u; // Intel 82378ZB SIO (dual 8259A PICs)
+
+// Linux/Alpha ZERO_PGE command line physical address (set by QEMU palcode-clipper / aboot)
 constexpr uint64_t kZeroPgePa     = 0x000000000030A000ULL;
 
 // Alpha OSF/1 PTE bits (8 KiB pages, 3-level table)
@@ -61,13 +76,23 @@ constexpr uint64_t kPteUre        = 1ULL << 9;  // User read enable
 constexpr uint64_t kPteKwe        = 1ULL << 12; // Kernel write enable
 constexpr uint64_t kPteUwe        = 1ULL << 13; // User write enable
 
-// QEMU clipper PALcode periodic clock rate (1024 Hz)
-constexpr uint64_t kClockHz       = 1024ULL;
 constexpr uint64_t kTimerFreqHz   = 1'000'000ULL; // 1 MHz microsecond ticks
 
+inline void alpha_mb() { asm volatile("mb" ::: "memory"); }
+
+// Portable trailing-zero count (avoids EV67 cttz / libgcc __ctzdi2 on EV56).
+inline uint32_t ctz64(uint64_t v) {
+    uint32_t n = 0;
+    while (n < 64u && (v & 1ULL) == 0ULL) {
+        v >>= 1;
+        ++n;
+    }
+    return n;
+}
+
 inline uintptr_t phys_to_virt(uint64_t pa) {
-    // Alpha EV6 43-bit KSEG (0xFFFFFC0000000000..0xFFFFFDFFFFFFFFFF):
-    // VA[40] = PA[43] (0 = RAM, 1 = I/O), VA[39:0] = PA[39:0].
+    // EV6 43-bit KSEG folds PA[43] into VA[40] (0xFFFFFD0000000000 for I/O).
+    // EV56 40-bit physical addresses have PA[43]==0 and map directly at kKsegBase | pa.
     if (pa & (1ULL << 43)) {
         return static_cast<uintptr_t>(0xFFFFFD0000000000ULL | (pa & 0x000000FFFFFFFFFFULL));
     }
@@ -151,12 +176,20 @@ struct AspaceRec {
 };
 
 hal::AspaceRegistry<AspaceRec> g_aspaces;
-hal::MemRegion  g_mem_regions[1];
+hal::MemRegion  g_mem_regions[16];
+uint32_t        g_mem_region_count = 0;
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 char            g_cmdline[256];
 
 alignas(8192) uint64_t g_kern_l1[1024];
 OsfPcb g_kern_pcb{};
+
+alpha::Chipset g_chipset      = alpha::Chipset::kTyphoon;
+uint64_t       g_pci_mem_base = kTyphoonPciMemBase;
+uint64_t       g_pci_io_base  = kTyphoonPciIoBase;
+uint64_t       g_pci_cfg0_base = kTyphoonPciCfg0Base;
+uint64_t       g_pci_cfg1_base = kTyphoonPciCfg1Base;
+uint64_t       g_clock_hz     = 1024ULL;
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
 TrapFrame64*  g_current_task = nullptr;
@@ -164,22 +197,29 @@ hal::AspaceId g_current_aspace = 0;
 uint64_t      g_clock_irqs = 0;
 uint64_t      g_next_tick_us = 0;
 uint64_t      g_cchip_irq_mask = 0;
+uint64_t      g_pyxis_irq_mask = 0;
+uint16_t      g_sio_pic_mask = 0xFFFFu;
+
+inline uint64_t com1_base() { return g_pci_io_base + 0x3F8ULL; }
+inline uint64_t rtc_base()  { return g_pci_io_base + 0x070ULL; }
 
 void init_uart() {
-    mmio_w8(kCom1Base + 1, 0x00); // Disable interrupts
-    mmio_w8(kCom1Base + 3, 0x80); // DLAB=1
-    mmio_w8(kCom1Base + 0, 0x01); // 115200 baud
-    mmio_w8(kCom1Base + 1, 0x00);
-    mmio_w8(kCom1Base + 3, 0x03); // 8N1
-    mmio_w8(kCom1Base + 2, 0xC7); // FIFO enable
-    mmio_w8(kCom1Base + 4, 0x0B); // RTS/DSR/OUT2
+    const uint64_t base = com1_base();
+    mmio_w8(base + 1, 0x00); // Disable interrupts
+    mmio_w8(base + 3, 0x80); // DLAB=1
+    mmio_w8(base + 0, 0x01); // 115200 baud
+    mmio_w8(base + 1, 0x00);
+    mmio_w8(base + 3, 0x03); // 8N1
+    mmio_w8(base + 2, 0xC7); // FIFO enable
+    mmio_w8(base + 4, 0x0B); // RTS/DSR/OUT2
 }
 
 void console_putc(char c) {
+    const uint64_t base = com1_base();
     for (uint32_t i = 0; i < 100000u; ++i) {
-        if ((mmio_r8(kCom1Base + 5) & 0x20u) != 0) break;
+        if ((mmio_r8(base + 5) & 0x20u) != 0) break;
     }
-    mmio_w8(kCom1Base + 0, static_cast<uint8_t>(c));
+    mmio_w8(base + 0, static_cast<uint8_t>(c));
 }
 
 void console_write(const char* s, size_t len) {
@@ -190,7 +230,7 @@ void console_write(const char* s, size_t len) {
 }
 
 uint64_t timer_now() {
-    return (g_clock_irqs * 1'000'000ULL) / kClockHz;
+    return (g_clock_irqs * 1'000'000ULL) / g_clock_hz;
 }
 
 void timer_set_next(uint64_t delta_ticks) {
@@ -199,21 +239,23 @@ void timer_set_next(uint64_t delta_ticks) {
 }
 
 void init_rtc_clock() {
-    // Program MC146818 RTC for 1024 Hz periodic clock interrupts (entInt arg0=1 on Clipper).
-    mmio_w8(kRtcBase + 0, 0x0A);
-    mmio_w8(kRtcBase + 1, 0x26); // 32.768 kHz base, 1024 Hz rate
-    mmio_w8(kRtcBase + 0, 0x0B);
-    const uint8_t regb = mmio_r8(kRtcBase + 1);
-    mmio_w8(kRtcBase + 0, 0x0B);
-    mmio_w8(kRtcBase + 1, static_cast<uint8_t>(regb | 0x40u)); // PIE = 1
-    mmio_w8(kRtcBase + 0, 0x0C);
-    (void)mmio_r8(kRtcBase + 1); // Clear pending IRQ
+    // Program MC146818 RTC for 1024 Hz periodic clock interrupts (entInt arg0=1).
+    const uint64_t rtc = rtc_base();
+    mmio_w8(rtc + 0, 0x0A);
+    mmio_w8(rtc + 1, 0x26); // 32.768 kHz base, 1024 Hz rate
+    mmio_w8(rtc + 0, 0x0B);
+    const uint8_t regb = mmio_r8(rtc + 1);
+    mmio_w8(rtc + 0, 0x0B);
+    mmio_w8(rtc + 1, static_cast<uint8_t>(regb | 0x40u)); // PIE = 1
+    mmio_w8(rtc + 0, 0x0C);
+    (void)mmio_r8(rtc + 1); // Clear pending IRQ
 }
 
 uint64_t rtc_read_epoch() {
-    auto cmos_rd = [](uint8_t reg) -> uint8_t {
-        mmio_w8(kRtcBase + 0, reg);
-        return mmio_r8(kRtcBase + 1);
+    const uint64_t rtc = rtc_base();
+    auto cmos_rd = [&](uint8_t reg) -> uint8_t {
+        mmio_w8(rtc + 0, reg);
+        return mmio_r8(rtc + 1);
     };
     for (uint32_t i = 0; i < 10000u; ++i) {
         if ((cmos_rd(0x0A) & 0x80u) == 0) break;
@@ -236,10 +278,45 @@ void register_callbacks(const hal::KernelCallbacks* cb) {
     g_aspaces.init(cb, phys_to_virt, 255u);
 }
 
+void sio_pic_sync_mask() {
+    mmio_w8(g_pci_io_base + 0x021ULL, static_cast<uint8_t>(g_sio_pic_mask & 0xFFu));
+    mmio_w8(g_pci_io_base + 0x0A1ULL, static_cast<uint8_t>((g_sio_pic_mask >> 8) & 0xFFu));
+    alpha_mb();
+}
+
+void sio_pic_eoi(uint32_t irq) {
+    if (irq >= 8u) mmio_w8(g_pci_io_base + 0x0A0ULL, 0x20u);
+    mmio_w8(g_pci_io_base + 0x020ULL, 0x20u);
+    alpha_mb();
+}
+
+void pyxis_sync_mask() {
+    mmio_w64(kPyxisIntBase + kPyxisIntMask, g_pyxis_irq_mask);
+    alpha_mb();
+    (void)mmio_r64(kPyxisIntBase + kPyxisIntMask);
+}
+
 bool irq_enable(hal::IrqId irq) {
     if (irq >= 64u) return false;
+    if (g_chipset == alpha::Chipset::kPyxis) {
+        if (irq < 16u) {
+            // ISA IRQ via 82378ZB SIO dual 8259A PICs, routed through Pyxis bit 7.
+            g_sio_pic_mask &= static_cast<uint16_t>(~(1u << irq));
+            if (irq >= 8u) g_sio_pic_mask &= static_cast<uint16_t>(~(1u << 2)); // cascade
+            sio_pic_sync_mask();
+            g_pyxis_irq_mask |= (1ULL << kPyxisSioBit);
+            pyxis_sync_mask();
+            return true;
+        }
+        const uint32_t bit = irq - 16u;
+        if (bit >= 48u) return false;
+        g_pyxis_irq_mask |= (1ULL << bit);
+        pyxis_sync_mask();
+        return true;
+    }
     g_cchip_irq_mask |= (1ULL << irq);
-    mmio_w64(kCchip0Base + 0x200ULL, g_cchip_irq_mask); // Cchip DIM0
+    mmio_w64(kTyphoonCchip0Base + 0x200ULL, g_cchip_irq_mask); // Cchip DIM0
+    alpha_mb();
     return true;
 }
 
@@ -472,10 +549,15 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
     hal_enter_user_mode_asm(g_current_task);
 }
 
-// Typhoon PCI0 Config Space (bus 0 only, direct byte-addressed at kPciConfBase).
+// PCI Config Space: Type 0 (bus 0) and Type 1 (bus > 0), direct BWX-addressed.
 uint64_t pci_cfg_addr(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
-    if (bus != 0 || slot >= 32u || func >= 8u) return 0;
-    return kPciConfBase | (static_cast<uint64_t>(slot) << 11) |
+    if (slot >= 32u || func >= 8u) return 0;
+    if (bus == 0) {
+        return g_pci_cfg0_base | (static_cast<uint64_t>(slot) << 11) |
+               (static_cast<uint64_t>(func) << 8) | (offset & 0xFCu);
+    }
+    return g_pci_cfg1_base | (static_cast<uint64_t>(bus) << 16) |
+           (static_cast<uint64_t>(slot) << 11) |
            (static_cast<uint64_t>(func) << 8) | (offset & 0xFCu);
 }
 
@@ -538,22 +620,61 @@ extern "C" void hal_trap_dispatch(TrapFrame64* frame) {
     // 0 = entInt (0=IPI, 1=clock, 2=mchk, 3=device, 4=perf)
     if (frame->trap_kind == 0ULL) {
         if (frame->arg0 == 1ULL) {
-            mmio_w8(kRtcBase + 0, 0x0C);
-            (void)mmio_r8(kRtcBase + 1); // Acknowledge MC146818 periodic IRQ
+            const uint64_t rtc = rtc_base();
+            mmio_w8(rtc + 0, 0x0C);
+            (void)mmio_r8(rtc + 1); // Acknowledge MC146818 periodic IRQ
             ++g_clock_irqs;
             if (g_callbacks && g_callbacks->on_timer_tick && timer_now() >= g_next_tick_us) {
                 g_callbacks->on_timer_tick();
             }
         } else if (frame->arg0 == 3ULL) {
-            uint64_t pending = mmio_r64(kCchip0Base + 0x280ULL) & g_cchip_irq_mask; // Cchip DIR0
-            if (pending) {
-                g_cchip_irq_mask &= ~pending;
-                mmio_w64(kCchip0Base + 0x200ULL, g_cchip_irq_mask); // Mask level-triggered PCI IRQs until re-enabled
-            }
-            while (pending) {
-                const uint32_t irq = static_cast<uint32_t>(__builtin_ctzll(pending));
-                pending &= pending - 1ULL;
-                if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
+            if (g_chipset == alpha::Chipset::kPyxis) {
+                // AlphaPC 164LX / 21174 Pyxis + 82378ZB SIO interrupt dispatch.
+                const uint64_t vec = frame->arg1;
+                if (vec >= 0x800ULL && vec < 0x900ULL) {
+                    const uint32_t irq = static_cast<uint32_t>((vec - 0x800ULL) >> 4);
+                    if (irq < 16u) {
+                        if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
+                        sio_pic_eoi(irq);
+                    }
+                } else {
+                    uint64_t pending = mmio_r64(kPyxisIntBase + kPyxisIntReq) & g_pyxis_irq_mask;
+                    const uint64_t pci_pending = pending & ~(1ULL << kPyxisSioBit);
+                    if (pci_pending) {
+                        g_pyxis_irq_mask &= ~pci_pending;
+                        pyxis_sync_mask();
+                        mmio_w64(kPyxisIntBase + kPyxisIntReq, pci_pending);
+                        alpha_mb();
+                    }
+                    uint64_t bits = pci_pending;
+                    while (bits) {
+                        const uint32_t bit = ctz64(bits);
+                        bits &= bits - 1ULL;
+                        if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(16u + bit);
+                    }
+                    if (!pci_pending && vec >= 0x900ULL) {
+                        const uint32_t bit = static_cast<uint32_t>((vec - 0x900ULL) >> 4);
+                        if (bit < 48u && bit != kPyxisSioBit) {
+                            g_pyxis_irq_mask &= ~(1ULL << bit);
+                            pyxis_sync_mask();
+                            mmio_w64(kPyxisIntBase + kPyxisIntReq, 1ULL << bit);
+                            alpha_mb();
+                            if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(16u + bit);
+                        }
+                    }
+                }
+            } else {
+                uint64_t pending = mmio_r64(kTyphoonCchip0Base + 0x280ULL) & g_cchip_irq_mask; // Cchip DIR0
+                if (pending) {
+                    g_cchip_irq_mask &= ~pending;
+                    mmio_w64(kTyphoonCchip0Base + 0x200ULL, g_cchip_irq_mask); // Mask level-triggered PCI IRQs until re-enabled
+                    alpha_mb();
+                }
+                while (pending) {
+                    const uint32_t irq = ctz64(pending);
+                    pending &= pending - 1ULL;
+                    if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
+                }
             }
         }
         if (from_user && g_current_task) *frame = *g_current_task;
@@ -595,7 +716,33 @@ extern "C" void hal_trap_dispatch(TrapFrame64* frame) {
 }
 
 extern "C" [[noreturn]] void hal_main() {
+    // Detect CPU, SRM HWRPB, and PCI chipset (Typhoon/Tsunami vs 21174 Pyxis on 164LX).
+    const alpha::Hwrpb* hwrpb = alpha::find_hwrpb(kKsegBase);
+    g_chipset = alpha::detect_chipset(hwrpb);
+    g_clock_hz = alpha::clock_hz_from_hwrpb(hwrpb);
+    const char* plat_name = alpha::platform_name(hwrpb, g_chipset);
+
+    if (g_chipset == alpha::Chipset::kPyxis) {
+        g_pci_mem_base  = kPyxisPciMemBase;
+        g_pci_io_base   = kPyxisPciIoBase;
+        g_pci_cfg0_base = kPyxisPciCfg0Base;
+        g_pci_cfg1_base = kPyxisPciCfg1Base;
+    } else {
+        g_pci_mem_base  = kTyphoonPciMemBase;
+        g_pci_io_base   = kTyphoonPciIoBase;
+        g_pci_cfg0_base = kTyphoonPciCfg0Base;
+        g_pci_cfg1_base = kTyphoonPciCfg1Base;
+    }
+
     init_uart();
+    {
+        char line[128];
+        const size_t n = abi::fmt_buf(line, "[alpha] cpu=%s platform=%s chipset=%s hwrpb=%u\n",
+                                      alpha::cpu_model_name(), plat_name,
+                                      g_chipset == alpha::Chipset::kPyxis ? "pyxis" : "typhoon",
+                                      hwrpb ? 1u : 0u);
+        console_write(line, n);
+    }
     init_rtc_clock();
     pal_wrfen(1); // Enable floating-point unit
 
@@ -605,16 +752,35 @@ extern "C" [[noreturn]] void hal_main() {
     g_kern_pcb.ptbr = virt_to_phys(reinterpret_cast<uintptr_t>(g_kern_l1)) >> kPageShift;
     g_kern_pcb.flags = 1ULL;
 
-    // Configure Pchip0 DMA Window 0: direct-mapped 2 GiB [0x00000000..0x7FFFFFFF] -> RAM 0x0.
-    // Typhoon Pchip CSR offsets: WSBA0..3 = 0x000..0x0C0, WSM0 = 0x100, TBA0 = 0x200.
-    mmio_w64(kPchip0Base + 0x000ULL, 0x00000001ULL); // WSBA0: base=0, direct, enable
-    mmio_w64(kPchip0Base + 0x100ULL, 0x7FF00000ULL); // WSM0: 2 GiB
-    mmio_w64(kPchip0Base + 0x200ULL, 0x00000000ULL); // TBA0: 0
-    mmio_w64(kPchip0Base + 0x040ULL, 0x00000000ULL); // Disable WSBA1..3
-    mmio_w64(kPchip0Base + 0x080ULL, 0x00000000ULL);
-    mmio_w64(kPchip0Base + 0x0C0ULL, 0x00000000ULL);
+    // Configure direct-mapped 2 GiB PCI DMA Window 0 [0x00000000..0x7FFFFFFF] -> RAM 0x0.
+    if (g_chipset == alpha::Chipset::kPyxis) {
+        // 21174 Pyxis IOC DMA windows: W_BASE0..3 = 0x400/0x500/0x600/0x700, W_MASK0 = 0x440, T_BASE0 = 0x480.
+        mmio_w64(kPyxisIocBase + 0x400ULL, 0x00000001ULL); // W_BASE0: base=0, direct, enable
+        mmio_w64(kPyxisIocBase + 0x440ULL, 0x7FF00000ULL); // W_MASK0: 2 GiB
+        mmio_w64(kPyxisIocBase + 0x480ULL, 0x00000000ULL); // T_BASE0: 0
+        mmio_w64(kPyxisIocBase + 0x500ULL, 0x00000000ULL); // Disable W_BASE1..3
+        mmio_w64(kPyxisIocBase + 0x600ULL, 0x00000000ULL);
+        mmio_w64(kPyxisIocBase + 0x700ULL, 0x00000000ULL);
+        mmio_w64(kPyxisIocBase + 0x100ULL, 0x00000003ULL); // PYXIS_TBIA: invalidate SG TLB
+        // Mask all Pyxis & SIO 8259A IRQs and clear latched requests.
+        g_pyxis_irq_mask = 0;
+        pyxis_sync_mask();
+        mmio_w64(kPyxisIntBase + kPyxisIntReq, ~0ULL);
+        alpha_mb();
+        g_sio_pic_mask = 0xFFFFu;
+        sio_pic_sync_mask();
+    } else {
+        // Typhoon Pchip CSR offsets: WSBA0..3 = 0x000..0x0C0, WSM0 = 0x100, TBA0 = 0x200.
+        mmio_w64(kTyphoonPchip0Base + 0x000ULL, 0x00000001ULL); // WSBA0: base=0, direct, enable
+        mmio_w64(kTyphoonPchip0Base + 0x100ULL, 0x7FF00000ULL); // WSM0: 2 GiB
+        mmio_w64(kTyphoonPchip0Base + 0x200ULL, 0x00000000ULL); // TBA0: 0
+        mmio_w64(kTyphoonPchip0Base + 0x040ULL, 0x00000000ULL); // Disable WSBA1..3
+        mmio_w64(kTyphoonPchip0Base + 0x080ULL, 0x00000000ULL);
+        mmio_w64(kTyphoonPchip0Base + 0x0C0ULL, 0x00000000ULL);
+        alpha_mb();
+    }
 
-    // Capture kernel command line from QEMU palcode-clipper Linux ZERO_PGE (0x30A000).
+    // Capture kernel command line from Linux/aboot/QEMU ZERO_PGE (0x30A000).
     {
         const char* src = reinterpret_cast<const char*>(phys_to_virt(kZeroPgePa));
         size_t i = 0;
@@ -625,15 +791,19 @@ extern "C" [[noreturn]] void hal_main() {
         g_cmdline[i] = '\0';
     }
 
-    // Reserve RAM below _kernel_end (aligned up to 2 MiB); expose remaining 256 MiB RAM.
+    // Reserve RAM below _kernel_end (aligned up to 2 MiB); discover usable RAM from HWRPB MDDT.
     const uint64_t k_end_pa = (virt_to_phys(reinterpret_cast<uintptr_t>(_kernel_end)) + 0x1FFFFFULL) & ~0x1FFFFFULL;
-    const uint64_t total_ram = 256ULL * 1024 * 1024;
-    g_mem_regions[0] = hal::MemRegion{
-        .base = k_end_pa,
-        .size = (total_ram > k_end_pa) ? (total_ram - k_end_pa) : 0ULL,
-        .kind = hal::kMemUsable,
-        .reserved = 0,
-    };
+    g_mem_region_count = alpha::collect_mem_regions(hwrpb, k_end_pa, g_mem_regions, 16u);
+    if (g_mem_region_count == 0) {
+        const uint64_t total_ram = 256ULL * 1024 * 1024;
+        g_mem_regions[0] = hal::MemRegion{
+            .base = k_end_pa,
+            .size = (total_ram > k_end_pa) ? (total_ram - k_end_pa) : 0ULL,
+            .kind = hal::kMemUsable,
+            .reserved = 0,
+        };
+        g_mem_region_count = 1u;
+    }
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
@@ -691,16 +861,16 @@ extern "C" [[noreturn]] void hal_main() {
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
         .mem_regions = g_mem_regions,
-        .mem_region_count = 1,
+        .mem_region_count = g_mem_region_count,
         .modules = g_boot_modules,
         .module_count = mod_count,
         .cpu_count = 1,
         .idle_ticks = true,
         .console_kind = abi::kConsole16550Mmio,
         .console_io_port = 0,
-        .console_irq = 0, // polled COM1 on Typhoon PCI0 I/O space
+        .console_irq = 0, // polled COM1 on PCI0 I/O space
         .reserved_pad = 0,
-        .console_phys = kCom1Base,
+        .console_phys = com1_base(),
         .blk_mmio_phys = 0,
         .net_mmio_phys = 0,
         .blk_io_port = 0,
@@ -708,9 +878,9 @@ extern "C" [[noreturn]] void hal_main() {
         .blk_irq = 0,
         .net_irq = 0,
         .arch_name = "alpha",
-        .platform_name = "clipper",
-        .pci_io_phys = kPciIoBase,
-        .pci_mem_phys = kPciMemBase,
+        .platform_name = plat_name,
+        .pci_io_phys = g_pci_io_base,
+        .pci_mem_phys = g_pci_mem_base,
         .call_frame = 0,
         .phys_map_base = kKsegBase,
         .cmdline = g_cmdline[0] ? g_cmdline : nullptr,
