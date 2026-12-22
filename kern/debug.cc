@@ -473,17 +473,13 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
     }
     {
         KlogBuf log;
-        log.puts(res == PageFault::kNoPage ? "[kern] no free page: killing task #" : "[kern] user fault isolated! killing task #");
-        log.put_uint(t->id);
-        log.puts(" (");
-        log.puts(t->name);
-        log.puts(") cause=");
-        log.put_hex(cause);
-        log.puts(" pc=");
-        log.put_hex(pc);
-        log.puts(" addr=");
-        log.put_hex(fault_addr);
-        log.putc('\n');
+        log.fmt("%s%u (%s) cause=0x%llx pc=0x%llx addr=0x%llx\n",
+                res == PageFault::kNoPage ? "[kern] no free page: killing task #"
+                                          : "[kern] user fault isolated! killing task #",
+                static_cast<unsigned>(t->id), t->name,
+                static_cast<unsigned long long>(cause),
+                static_cast<unsigned long long>(pc),
+                static_cast<unsigned long long>(fault_addr));
         FaultDetail& detail = g_fault_detail[current_cpu()];
         detail.reset();
         detail.collect(*t);

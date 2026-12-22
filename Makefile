@@ -567,6 +567,13 @@ EXT2_DRV_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf)
 USER_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf) # as above
 endif
 
+# Optional ISA peripheral drivers (spawned by devmgr from /ext2/drv only when matching HW is present)
+ISA_DRVS :=
+ifneq ($(filter x86 x86_64,$(ARCH)),)
+ISA_DRVS := parport-drv
+EXT2_DRV_ELFS += $(ISA_DRVS:%=$(USER_DIR)/%.elf)
+endif
+
 # Keep the disk and boot versions of each command identical.
 SYSINFO_TOOLS := mounts svc lsdrv ticks id whoami
 ifneq ($(INTERACTIVE)$(GUI),00)
@@ -943,7 +950,7 @@ endif
 	@cp $(USER_DIR)/virtio-input-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-input-drv
 	@cp $(USER_DIR)/bochs-vbe-drv.elf $(IMAGE_DIR)/ext2root/drv/bochs-vbe-drv
 	@cp $(USER_DIR)/virtio-gpu-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-gpu-drv
-	@set -e; for d in $(HWMON_CPU_DRVS) $(ACPI_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
+	@set -e; for d in $(HWMON_CPU_DRVS) $(ACPI_DRVS) $(ISA_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
 	@cp assets/font8x16.psf $(IMAGE_DIR)/ext2root/etc/font8x16.psf
 	@cp assets/font8x8.psf $(IMAGE_DIR)/ext2root/etc/font8x8.psf
 	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
@@ -1173,6 +1180,11 @@ $(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc include/abi/tty.h user/common/mem
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c srv/cons-srv/main.cc -o $(USER_DIR)/cons-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o $(USER_LIB)
+
+$(USER_DIR)/parport-drv.elf: srv/parport-drv/main.cc srv/parport-drv/parport.h include/abi/modinfo.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c srv/parport-drv/main.cc -o $(USER_DIR)/parport-drv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/parport-drv.o $(USER_LIB)
 
 # Class drivers reach their devices through the USB service
 USB_CLIENT_OBJS := $(USER_DIR)/usb_client.o $(USER_DIR)/usb_desc.o $(USER_DIR)/usb_pipe.o
@@ -2414,6 +2426,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_s3_savage_savage_display.o \
 	$(USER_DIR)/fb_s3_savage_savage_2d.o \
 	$(USER_DIR)/fb_s3_savage_savage_3d.o \
+	$(USER_DIR)/fb_i128.o \
+	$(USER_DIR)/fb_i128_i128_display.o \
+	$(USER_DIR)/fb_i128_i128_2d.o \
+	$(USER_DIR)/fb_i128_i128_3d.o \
 	$(USER_DIR)/fb_radeon.o \
 	$(USER_DIR)/fb_radeon_radeon_display.o \
 	$(USER_DIR)/fb_radeon_radeon_2d.o \
@@ -2452,6 +2468,8 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_sis300_sis300_2d.o \
 	$(USER_DIR)/fb_sis300_sis300_3d.o \
 	$(USER_DIR)/fb_sis300_sis6326_3d.o \
+	$(USER_DIR)/fb_sis315.o \
+	$(USER_DIR)/fb_sis315_sis315_3d.o \
 	$(USER_DIR)/fb_common_agp.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -2630,6 +2648,14 @@ $(USER_DIR)/fb_s3_savage_%.o: gpu/drivers/s3-savage/%.cc $(SAVAGE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
+I128_HDRS := $(wildcard gpu/drivers/number9-i128/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_i128.o: gpu/drivers/number9-i128/driver.cc $(I128_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_i128_%.o: gpu/drivers/number9-i128/%.cc $(I128_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
 RADEON_HDRS := $(wildcard gpu/drivers/ati-radeon/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_radeon.o: gpu/drivers/ati-radeon/driver.cc $(RADEON_HDRS)
 	@mkdir -p $(dir $@)
@@ -2740,6 +2766,14 @@ $(USER_DIR)/fb_sis300.o: gpu/drivers/sis-300/driver.cc $(SIS300_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_sis300_%.o: gpu/drivers/sis-300/%.cc $(SIS300_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+SIS315_HDRS := $(wildcard gpu/drivers/sis-315/*.h) gpu/drivers/sis-common/sis.h gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/vga_io.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_sis315.o: gpu/drivers/sis-315/driver.cc $(SIS315_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_sis315_%.o: gpu/drivers/sis-315/%.cc $(SIS315_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
