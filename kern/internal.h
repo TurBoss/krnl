@@ -320,6 +320,7 @@ enum class FdKind : uint8_t {
     kDevBusDir     = 47, // Virtual /dev/bus/... directory (bus list, device list, or per-device dir)
     kDevBusAttr    = 48, // Virtual /dev/bus/<bus>/<dev>/<attr> sysfs attribute file
     kDevDtProp     = 49, // Virtual /dev/dt/.../<prop> raw FDT property file
+    kProcSwaps     = 50, // Virtual /proc/swaps (active swap area stats)
 };
 
 struct PciDevice {
@@ -532,7 +533,7 @@ struct ServiceEndpoint {
 };
 
 // What a blocked task waits for, when others have to find it by that. Replies use g_req_senders.
-enum class WaitOn : uint8_t { kNothing = 0, kPipe, kSpace, kTask, kChild, kFutex, kService, kDebug, kPosition };
+enum class WaitOn : uint8_t { kNothing = 0, kPipe, kSpace, kTask, kChild, kFutex, kService, kDebug, kPosition, kSwap };
 
 constexpr uint8_t kStopJob = 1u << 0, kStopDebug = 1u << 1;
 
@@ -624,6 +625,8 @@ struct Task {
     uint32_t page_changes;     // of the leader: page faults resolved, pages made read-only
     uint32_t raced_changes;    // page_changes and page of the last fault that found the page in order
     hal::VirtAddr raced_page;
+    hal::VirtAddr swap_wait_va;
+    bool swap_wait_err;
     bool exiting;          // leader of a process that ends once no CPU runs one of its threads
     bool ending;           // never runs user code again
     uint32_t id_next; // slot + 1 of the next task in the id hash
@@ -811,7 +814,7 @@ struct ReqSender {
     uint32_t req_id, slot;
 };
 
-enum class PageFault : uint8_t { kResolved, kRefused, kNoPage };
+enum class PageFault : uint8_t { kResolved, kRefused, kNoPage, kSwapIn, kSwapReclaim };
 
 // Opens whose task ended or stopped waiting before the answer: the server closes them again.
 struct LostOpen {
@@ -1468,6 +1471,24 @@ intptr_t on_syscall(hal::Word num, hal::Word arg0, hal::Word /*arg1*/, hal::Word
 PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write);
 bool fault_was_raced(Task* t, hal::VirtAddr page_va);
 bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write);
+int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched);
+bool swap_begin_fault_in(Task* t, hal::VirtAddr page_va);
+bool swap_wait_reclaim(Task* t);
+bool swap_should_throttle(const Task* t);
+bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner);
+void swap_on_service_close(uint32_t svc_idx);
+bool swap_try_reclaim_one();
+void swap_maybe_reclaim();
+void swap_slot_retain(uint32_t slot);
+void swap_slot_release(uint32_t slot);
+void swap_drop_range(Task& p, hal::VirtAddr start_va, hal::VirtAddr end_va);
+void swap_drop_all(Task& p);
+bool swap_remap_range(Task& p, hal::VirtAddr old_va, hal::VirtAddr new_va, size_t old_bytes, size_t new_bytes);
+bool swap_clone_vmas(Task& parent, Task& child);
+bool swap_has_pending_io();
+size_t swap_free_slots();
+void swap_format_swaps(kern::String& out);
+void swap_format_meminfo(kern::String& out);
 bool on_debug_trap(hal::DebugTrap kind);
 void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr);
 void on_ipi(hal::CpuId cpu_id);

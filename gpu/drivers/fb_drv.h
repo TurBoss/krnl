@@ -150,6 +150,7 @@ struct FbDev {
     volatile uint32_t* pixels = nullptr;
     size_t fb_bytes = 0;   // active scanout size
     uint64_t fb_dma = 0;   // platform GPU address of the boot scanout, if available
+    uint64_t vram_bus = 0; // bus address of pixels[0] for peer bus masters (0 = unknown)
     uint64_t scanout_dma = 0; // nonzero reserves offscreen VRAM for full frames, beginning at offset fb_bytes
     uint32_t scanout_count = 0;
     uint64_t scanout_extra[2]{}; // independently backed slots after the fixed frames
@@ -511,6 +512,7 @@ FbDev* probe_number9_i128_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_3dlabs_wildcat_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_rendition_verite_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_s3_virge_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_nv_nv1_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_sis_315_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_3dlabs_permedia_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
@@ -520,6 +522,7 @@ FbDev* probe_amd_juniper_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_rdna_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_nv_riva_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_nv_fermi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_nv_tesla_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
@@ -530,6 +533,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_sis_300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_trident_3dimage_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_cirrus_laguna_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_bochs_vbe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_hp_visfx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_dec_tga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

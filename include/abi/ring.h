@@ -140,6 +140,12 @@ enum class OpCode : uint8_t {
     kVm         = 69,  // Hardware virtualization (AMD SVM + NPT + IOMMU, op_flags = VmOp)
     kFileControl = 70, // FileControl in op_flags, path or fd as for kStat, aux[0] = 4 KiB data SHM
     kDropLocks   = 71, // kernel to filesystem only: client closed a descriptor but the fid remains open
+    kSwap        = 72, // kCapSuper / uid 0: op_flags = SwapOp (kSwapOn: handle=open writable fd, offset=bytes, addr/len=optional label; kSwapOff)
+};
+
+enum SwapOp : uint32_t {
+    kSwapOn  = 0,
+    kSwapOff = 1,
 };
 
 enum CapOp : uint32_t {
