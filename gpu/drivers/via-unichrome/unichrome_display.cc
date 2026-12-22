@@ -143,14 +143,14 @@ void apply_screen(UniDev* d, uint32_t w, uint32_t h, uint32_t depth, uint32_t pi
 
 // openchrome ViaSetPrimaryFIFO for a single display on IGA1: SR16, SR17, SR18 and SR22 with their masks
 void fifo_regs(const UniDev* d, uint32_t hdisplay, uint32_t vdisplay, uint32_t bpp, uint8_t sr[4], uint8_t mask[4]) {
-    sr[kSr17] = 0x1f, mask[kSr17] = 0xff, mask[kSr22] = 0;
-    sr[kSr16] = hdisplay >= 1600 ? 0x0f : hdisplay >= 1024 ? 0x0c : 0x08, mask[kSr16] = 0xbf;
-    sr[kSr18] = hdisplay >= 1600 ? 0x4f : hdisplay >= 1024 ? 0x4c : 0x4e, mask[kSr18] = 0xff;
-    sr[kSr22] = 0;
+    for (uint32_t i = 0; i < 4; ++i) sr[i] = 0, mask[i] = 0;
+    // ViaSeqMask steps in openchrome order: later steps keep the bits of earlier ones outside their mask
+    auto seq = [&](uint32_t r, uint8_t v, uint8_t m) { sr[r] = static_cast<uint8_t>((sr[r] & ~m) | (v & m)), mask[r] |= m; };
+    seq(kSr17, 0x1f, 0xff);
+    seq(kSr16, hdisplay >= 1600 ? 0x0f : hdisplay >= 1024 ? 0x0c : 0x08, 0xbf);
+    seq(kSr18, hdisplay >= 1600 ? 0x4f : hdisplay >= 1024 ? 0x4c : 0x4e, 0xff);
     const bool wide32 = hdisplay >= 1400 && bpp == 32;
-    auto set = [&](uint8_t s16, uint8_t m16, uint8_t s17, uint8_t s18, uint8_t m18) {
-        sr[kSr16] = s16, mask[kSr16] = m16, sr[kSr17] = s17, sr[kSr18] = s18, mask[kSr18] = m18;
-    };
+    auto set = [&](uint8_t s16, uint8_t m16, uint8_t s17, uint8_t s18, uint8_t m18) { seq(kSr17, s17, 0xff), seq(kSr16, s16, m16), seq(kSr18, s18, m18); };
     switch (d->info->chip) {
     case Chip::kCle266:
         if (cle266_ax(d)) set_expire(d, kCle266A, sizeof(kCle266A) / sizeof(kCle266A[0]), hdisplay, vdisplay, bpp, sr, mask);
@@ -160,11 +160,11 @@ void fifo_regs(const UniDev* d, uint32_t hdisplay, uint32_t vdisplay, uint32_t b
         set(hdisplay > 1280 ? 0x1c : hdisplay > 1024 ? 0x17 : 0x10, 0x3f, 0x3f, 0x57, 0xff);
         set_expire(d, kKm400, sizeof(kKm400) / sizeof(kKm400[0]), hdisplay, vdisplay, bpp, sr, mask);
         break;
-    case Chip::kK8m800: set(0x92, 0xbf, 0xbf, 0x8a, 0xbf), sr[kSr22] = wide32 ? 0x10 : 0x00, mask[kSr22] = 0x1f; break;
-    case Chip::kPm800: set(0x20, 0xbf, 0x5f, 0x10, 0xbf), sr[kSr22] = wide32 ? 0x10 : 0x1f, mask[kSr22] = 0x1f; break;
-    case Chip::kCn700: set(0x14, 0xbf, 0x2f, 0x08, 0xbf), sr[kSr22] = wide32 ? 0x10 : 0x00, mask[kSr22] = 0x1f; break;
-    case Chip::kP4m890: set(0x13, 0xbf, 0x2f, 0x10, 0xbf), sr[kSr22] = 0x08, mask[kSr22] = 0x1f; break;
-    case Chip::kCx700: set(0x20, 0xbf, 0x5f, 0x20, 0xbf), sr[kSr22] = 0x1f, mask[kSr22] = 0x1f; break;
+    case Chip::kK8m800: set(0x92, 0xbf, 0xbf, 0x8a, 0xbf), seq(kSr22, wide32 ? 0x10 : 0x00, 0x1f); break;
+    case Chip::kPm800: set(0x20, 0xbf, 0x5f, 0x10, 0xbf), seq(kSr22, wide32 ? 0x10 : 0x1f, 0x1f); break;
+    case Chip::kCn700: set(0x14, 0xbf, 0x2f, 0x08, 0xbf), seq(kSr22, wide32 ? 0x10 : 0x00, 0x1f); break;
+    case Chip::kP4m890: set(0x13, 0xbf, 0x2f, 0x10, 0xbf), seq(kSr22, 0x08, 0x1f); break;
+    case Chip::kCx700: set(0x20, 0xbf, 0x5f, 0x20, 0xbf), seq(kSr22, 0x1f, 0x1f); break;
     }
 }
 

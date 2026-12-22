@@ -315,13 +315,14 @@ void test_2d_depths(uint32_t rounds) {
     }
 }
 
-// An EDID with 1024x768 at 60 Hz preferred and the established VGA and SVGA modes
+// An EDID with 1024x768 at 60 Hz preferred, the established VGA and SVGA modes, 1280x1024 and 1600x1200 at 60 Hz
 std::vector<uint8_t> make_edid() {
     std::vector<uint8_t> e(128, 0);
     const uint8_t head[] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0x04, 0x43, 0x01, 0x00, 0, 0, 0, 0, 1, 20, 1, 3, 0x08, 32, 24, 120, 0x0a};
     memcpy(e.data(), head, sizeof(head));
     e[35] = 0x21, e[36] = 0x08;
     for (int i = 38; i < 54; ++i) e[i] = 1;
+    e[38] = 0x81, e[39] = 0x80, e[40] = 0xa9, e[41] = 0x40;
     const uint8_t dtd[18] = {0x64, 0x19, 0x00, 0x40, 0x41, 0x00, 0x26, 0x30, 24, 136, 0x36, 0, 0, 0, 0, 0, 0, 0x18};
     memcpy(&e[54], dtd, sizeof(dtd));
     for (int d = 72; d < 126; d += 18) e[d + 3] = 0x10;
@@ -329,6 +330,56 @@ std::vector<uint8_t> make_edid() {
     for (int i = 0; i < 127; ++i) sum = static_cast<uint8_t>(sum + e[i]);
     e[127] = static_cast<uint8_t>(-sum);
     return e;
+}
+
+// openchrome ViaSetPrimaryFIFO and ViaSetPrimaryExpireNumber for one display, as ViaSeqMask steps
+struct SeqWant {
+    uint8_t val[256] = {}, mask[256] = {};
+    void set(uint8_t i, uint8_t v, uint8_t m) { val[i] = static_cast<uint8_t>((val[i] & ~m) | (v & m)), mask[i] |= m; }
+};
+
+SeqWant want_fifo(const U::UniDev& d, uint32_t w, uint32_t h, uint32_t bpp) {
+    struct Expire {
+        uint16_t w, h;
+        uint8_t bpp, mem, value;
+    };
+    static constexpr Expire kA[] = {{1280, 768, 32, 3, 3},   {1280, 1024, 32, 3, 4}, {1280, 1024, 32, 4, 3}, {1600, 1200, 16, 3, 4}, {1600, 1200, 32, 4, 4},
+                                    {1024, 768, 32, 3, 0xa}, {1400, 1050, 16, 3, 3}, {1400, 1050, 32, 3, 4}, {1400, 1050, 32, 4, 4}, {800, 600, 32, 3, 0xa}};
+    static constexpr Expire kC[] = {{1280, 768, 32, 3, 3},  {1280, 1024, 32, 3, 4}, {1280, 1024, 32, 4, 4}, {1600, 1200, 32, 3, 3}, {1600, 1200, 32, 4, 4},
+                                    {1024, 768, 32, 3, 0xa}, {1400, 1050, 32, 3, 4}, {1400, 1050, 32, 4, 4}, {800, 600, 32, 3, 0xa}};
+    static constexpr Expire kKm[] = {{1280, 1024, 32, 3, 3}, {1280, 1024, 32, 4, 9}, {1280, 768, 32, 3, 3}, {1280, 768, 32, 4, 9},
+                                     {1400, 1050, 32, 3, 3}, {1400, 1050, 32, 4, 9}, {1600, 1200, 32, 3, 4}, {1600, 1200, 32, 4, 0xa}};
+    SeqWant s;
+    auto expire = [&](const Expire* t, size_t n) {
+        for (size_t i = 0; i < n; ++i)
+            if (t[i].w == w && t[i].h == h && t[i].bpp == bpp && t[i].mem == d.mem_clk) return s.set(0x22, t[i].value, 0x1f);
+    };
+    s.set(0x17, 0x1f, 0xff);
+    s.set(0x16, w >= 1600 ? 0x0f : w >= 1024 ? 0x0c : 0x08, 0xbf);
+    s.set(0x18, w >= 1600 ? 0x4f : w >= 1024 ? 0x4c : 0x4e, 0xff);
+    const bool wide32 = w >= 1400 && bpp == 32;
+    switch (d.info->chip) {
+    case U::Chip::kCle266:
+        if (d.rev < 0x10) expire(kA, sizeof(kA) / sizeof(kA[0]));
+        else expire(kC, sizeof(kC) / sizeof(kC[0]));
+        break;
+    case U::Chip::kKm400:
+        s.set(0x16, w > 1280 ? 0x1c : w > 1024 ? 0x17 : 0x10, 0x3f), s.set(0x17, 0x3f, 0xff), s.set(0x18, 0x57, 0xff);
+        expire(kKm, sizeof(kKm) / sizeof(kKm[0]));
+        break;
+    case U::Chip::kK8m800: s.set(0x17, 0xbf, 0xff), s.set(0x16, 0x92, 0xbf), s.set(0x18, 0x8a, 0xbf), s.set(0x22, wide32 ? 0x10 : 0x00, 0x1f); break;
+    case U::Chip::kPm800: s.set(0x17, 0x5f, 0xff), s.set(0x16, 0x20, 0xbf), s.set(0x18, 0x10, 0xbf), s.set(0x22, wide32 ? 0x10 : 0x1f, 0x1f); break;
+    case U::Chip::kCn700: s.set(0x17, 0x2f, 0xff), s.set(0x16, 0x14, 0xbf), s.set(0x18, 0x08, 0xbf), s.set(0x22, wide32 ? 0x10 : 0x00, 0x1f); break;
+    case U::Chip::kP4m890: s.set(0x17, 0x2f, 0xff), s.set(0x16, 0x13, 0xbf), s.set(0x18, 0x10, 0xbf), s.set(0x22, 0x08, 0x1f); break;
+    case U::Chip::kCx700: s.set(0x17, 0x5f, 0xff), s.set(0x16, 0x20, 0xbf), s.set(0x18, 0x20, 0xbf), s.set(0x22, 0x1f, 0x1f); break;
+    }
+    return s;
+}
+
+bool fifo_ok(const emu::ViaVga& v, const SeqWant& s) {
+    for (uint32_t i = 0; i < 256; ++i)
+        if ((v.sr[i] & s.mask[i]) != (s.val[i] & s.mask[i])) return false;
+    return true;
 }
 
 // Mode setting as the VGA registers of the model hold it: depth, offset, PLL, LUT, start address; the icon and DDC
@@ -342,13 +393,14 @@ void test_display(uint16_t device) {
     struct Mode {
         uint32_t w, h, depth;
     };
-    for (const Mode& md : {Mode{640, 480, 8}, Mode{800, 600, 15}, Mode{1024, 768, 16}, Mode{1024, 768, 32}, Mode{640, 480, 32}}) {
+    for (const Mode& md : {Mode{640, 480, 8}, Mode{800, 600, 15}, Mode{1024, 768, 16}, Mode{1024, 768, 32}, Mode{640, 480, 32}, Mode{1280, 1024, 32}, Mode{1600, 1200, 32}}) {
         g_where = std::string(m.info->name) + ", mode " + std::to_string(md.w) + "x" + std::to_string(md.h) + "x" + std::to_string(md.depth);
         memset(g_emu.vram.data(), 0x5a, size_t{md.w} * md.h * 4);
         if (!check(dev()->hw_set_mode(dev(), md.w, md.h, md.depth), "%s: set", g_where.c_str())) continue;
         const emu::ViaVga& v = g_emu.vga;
         const uint32_t bpp = fb::depth_bpp(md.depth), pitch = (md.w * bpp / 8 + 31) & ~31u;
         check((v.sr[0x15] & 0x1c) == U::sr15_depth(md.depth), "%s: SR15 %x", g_where.c_str(), v.sr[0x15]);
+        check(fifo_ok(v, want_fifo(m, md.w, md.h, bpp)), "%s: FIFO SR16 %x SR17 %x SR18 %x SR22 %x", g_where.c_str(), v.sr[0x16], v.sr[0x17], v.sr[0x18], v.sr[0x22]);
         check((v.cr[0x13] | (v.cr[0x35] >> 5 & 7u) << 8) * 8 == pitch, "%s: offset %x", g_where.c_str(), v.cr[0x13]);
         check((v.cr[0x01] + 1u) * 8 == md.w && (v.cr[0x12] | (v.cr[0x07] & 2u) << 7 | (v.cr[0x07] & 0x40u) << 3 | (v.cr[0x35] & 4u) << 8) + 1 == md.h,
               "%s: display end", g_where.c_str());
@@ -369,6 +421,13 @@ void test_display(uint16_t device) {
     }
     g_where = std::string(m.info->name) + ", display limits";
     check(!dev()->hw_set_mode(dev(), 1024, 768, 12), "%s: depth 12", g_where.c_str());
+    m.mem_clk = 4; // DDR266: the expire tables of CLE266 and KM400
+    for (const uint8_t rev : {uint8_t{0x10}, uint8_t{0x02}}) {
+        m.rev = rev;
+        check(dev()->hw_set_mode(dev(), 1280, 1024, 32) && fifo_ok(g_emu.vga, want_fifo(m, 1280, 1024, 32)), "%s: FIFO of 1280x1024x32 on DDR266, revision %x, SR22 %x",
+              g_where.c_str(), rev, g_emu.vga.sr[0x22]);
+    }
+    m.rev = 0x10;
     m.mem_clk = 0; // SDR66: 74 MB/s
     check(!dev()->hw_set_mode(dev(), 1024, 768, 32) && dev()->hw_set_mode(dev(), 640, 480, 8), "%s: memory bandwidth of SDR", g_where.c_str());
     m.mem_clk = 6;
@@ -398,7 +457,7 @@ int main(int argc, char** argv) {
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
     test_combine(20000);
     test_notes();
-    for (const uint16_t id : {0x3122, 0x3108, 0x3157}) test_display(id);
+    for (const uint16_t id : {0x3122, 0x3022, 0x7205, 0x3108, 0x3118, 0x3344, 0x3157, 0x3343}) test_display(id);
     test_2d_depths(rounds / 3 + 1);
     test_window_depth();
     test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
