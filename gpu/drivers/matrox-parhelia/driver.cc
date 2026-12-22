@@ -19,23 +19,16 @@ const ChipInfo* find_chip(uint16_t device) {
     return nullptr;
 }
 
-uintptr_t parhelia_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x0000001000240000ULL);
-#else
-    return driver_fixed_va(0x10240000U);
-#endif
-}
-
 bool alloc_dma_pool(abi::IoRing& ring, ParheliaDev& d) {
     const uint32_t total = kRingBytes + kSecBytes + kVtxBytes + kWbBytes;
-    uint64_t dma_pa = 0;
-    const uintptr_t va = parhelia_dma_va_base();
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, total, 0, 510);
+    uint64_t dma_pa = 0, dma_va = 0;
+    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, total, 0, 510);
     sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-    if (usr::ring_call(ring, sqe) != 0 || dma_pa == 0 || dma_pa + total > 0x100000000ULL) {
+    sqe.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
+    if (usr::ring_call(ring, sqe) != 0 || dma_pa == 0 || dma_va == 0 || dma_pa + total > 0x100000000ULL) {
         return false;
     }
+    const uintptr_t va = static_cast<uintptr_t>(dma_va);
     const uint32_t pa = static_cast<uint32_t>(dma_pa);
     d.primary_cpu = reinterpret_cast<uint32_t*>(va);
     d.primary_bus = pa;
@@ -113,6 +106,7 @@ FbDev* probe_matrox_parhelia_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo
             d.base.pipe_shader_destroy = pipe_shader_destroy;
             d.base.pipe_draw_supported = pipe_draw_supported;
             d.base.pipe_draw = pipe_draw;
+            d.base.hw_upload_tex = hw_upload_tex;
             d.base.draw_tris = draw_tris;
             d.base.tnl_coord_min = -2048.0f;
             d.base.tnl_coord_max = 4096.0f;

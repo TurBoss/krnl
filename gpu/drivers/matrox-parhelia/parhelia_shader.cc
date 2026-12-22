@@ -428,42 +428,75 @@ float u2f(uint32_t u) {
     return f;
 }
 
+bool imm_is_scalar(const gpu::shader::Module& ir, const gpu::shader::Src& s, float val) {
+    if (s.file != gpu::shader::File::kImm || s.index * 4u + 3u >= ir.imm.size()) return false;
+    for (uint32_t c = 0; c < 3u; ++c) {
+        const float f = u2f(ir.imm[s.index * 4u + gpu::shader::swz_comp(s.swizzle, static_cast<uint8_t>(c))]);
+        const float v = s.neg ? -f : f;
+        if (v < val - 1e-5f || v > val + 1e-5f) return false;
+    }
+    return true;
+}
+
 bool compile_fs(const gpu::shader::Module& ir, ParheliaShader& sh) {
     using namespace gpu::shader;
-    if (ir.temps > 6u) return false;
+    if (ir.temps > 8u) return false;
     sh.stage = Stage::kFragment;
     sh.comb = CombProgram{};
     sh.fs_tex_mask = 0u;
 
-    // Track which temps hold texture sample results (t0..t3) vs ALU temps (r0..r1).
     uint8_t temp_reg[8]{4u, 5u, 4u, 5u, 4u, 5u, 4u, 5u};
     bool has_tex_temp[8]{};
+    // Track simple algebraic expressions per temp for polynomial folding (1-x, x-0.5, 2x-1, a*b).
+    struct ExprTrack {
+        bool valid = false;
+        uint8_t kind = 0; // 1=invert(1-x), 2=bias(x-0.5), 3=bx2(2x-1), 4=mul(a,b)
+        CombSrc a{}, b{};
+    };
+    ExprTrack expr[8]{};
 
     auto map_src = [&](const Src& s, CombInst& ci, CombSrc& out) -> bool {
         if (s.rel != kNoRel || s.abs) return false;
         out.mod = s.neg ? 1u : 0u;
-        // Uniform swizzle replicate (e.g. .xxxx -> R, .wwww -> A)
         const uint8_t c0 = swz_comp(s.swizzle, 0);
         const bool rep = (swz_comp(s.swizzle, 1) == c0 && swz_comp(s.swizzle, 2) == c0);
         out.rep = rep ? (c0 == 0 ? 3u : (c0 == 1 ? 2u : (c0 == 2 ? 1u : 4u))) : 0u;
         switch (s.file) {
             case File::kTemp:
                 if (s.index >= 8u) return false;
+                // Fold tracked source modifiers (invert, bias, bx2) directly into operand!
+                if (expr[s.index].valid && expr[s.index].kind >= 1u && expr[s.index].kind <= 3u && !s.neg) {
+                    out = expr[s.index].a;
+                    out.mod = (expr[s.index].kind == 1u) ? 0xFu
+                            : (expr[s.index].kind == 2u) ? 2u : 4u;
+                    return true;
+                }
                 out.reg = temp_reg[s.index];
                 return true;
             case File::kInput:
                 if (s.index >= ir.inputs.size()) return false;
-                out.reg = (ir.inputs[s.index].index == 0u) ? 0x10u : 0x11u; // v0 or v1
+                out.reg = (ir.inputs[s.index].index == 0u) ? 0x10u : 0x11u;
                 return true;
             case File::kImm: {
                 if (s.index * 4u + 3u >= ir.imm.size()) return false;
                 uint32_t slot = ci.has_const[0] ? 1u : 0u;
                 if (ci.has_const[slot]) return false;
                 ci.has_const[slot] = 1u;
+                ci.const_is_cb[slot] = 0u;
                 for (uint32_t c = 0; c < 4u; ++c) {
                     ci.constant[slot][c] = u2f(ir.imm[s.index * 4u + c]);
                 }
-                out.reg = static_cast<uint8_t>(0xEu + slot); // c0 or c1
+                out.reg = static_cast<uint8_t>(0xEu + slot);
+                return true;
+            }
+            case File::kConst: {
+                if (s.buf != 0u) return false;
+                uint32_t slot = ci.has_const[0] ? 1u : 0u;
+                if (ci.has_const[slot]) return false;
+                ci.has_const[slot] = 1u;
+                ci.const_is_cb[slot] = 1u;
+                ci.const_cb_idx[slot] = static_cast<uint16_t>(s.index);
+                out.reg = static_cast<uint8_t>(0xEu + slot);
                 return true;
             }
             default:
@@ -477,23 +510,107 @@ bool compile_fs(const gpu::shader::Module& ir, ParheliaShader& sh) {
         if (ins.op == Op::kTex) {
             if (ins.unit >= 4u || ins.dst.file != File::kTemp || ins.dst.index >= 8u) return false;
             sh.fs_tex_mask |= (1u << ins.unit);
-            temp_reg[ins.dst.index] = ins.unit; // t0..t3
+            temp_reg[ins.dst.index] = ins.unit;
             has_tex_temp[ins.dst.index] = true;
+            expr[ins.dst.index].valid = false;
             continue;
         }
-        if (sh.comb.count >= kCombQuantum) return false;
-        CombInst& ci = sh.comb.inst[sh.comb.count];
-        ci = CombInst{};
 
-        uint8_t dst_reg = 4u; // r0
+        // Peephole 1: fold Mul(prev_slot_dst, 2.0 / 4.0 / 0.5) into previous slot's result scale!
+        if (ins.op == Op::kMul && sh.comb.count > 0u && ins.src[0].file == File::kTemp &&
+            ins.src[0].index < 8u && !ins.src[0].neg) {
+            uint8_t sc = 0u;
+            if (imm_is_scalar(ir, ins.src[1], 2.0f)) sc = 1u;      // x2
+            else if (imm_is_scalar(ir, ins.src[1], 4.0f)) sc = 2u; // x4
+            else if (imm_is_scalar(ir, ins.src[1], 0.5f)) sc = 7u; // /2
+            if (sc != 0u) {
+                CombInst& prev = sh.comb.inst[sh.comb.count - 1u];
+                const uint8_t src_reg = temp_reg[ins.src[0].index];
+                const uint8_t dst_reg = (ins.dst.file == File::kOutput) ? 4u : src_reg;
+                if (prev.rgb.used && prev.rgb.dst == src_reg && prev.rgb.scale == 0u) {
+                    prev.rgb.scale = sc;
+                    prev.rgb.dst = dst_reg;
+                    if (ins.dst.sat) prev.rgb.sat = 1u;
+                    if (prev.alpha.used && prev.alpha.dst == src_reg && prev.alpha.scale == 0u) {
+                        prev.alpha.scale = sc;
+                        prev.alpha.dst = dst_reg;
+                        if (ins.dst.sat) prev.alpha.sat = 1u;
+                    }
+                    if (ins.dst.file == File::kTemp && ins.dst.index < 8u) temp_reg[ins.dst.index] = dst_reg;
+                    continue;
+                }
+            }
+        }
+
+        // Peephole 2: recognize source modifiers 1-x, x-0.5, 2x-1 into temp without spending a slot!
+        if (ins.dst.file == File::kTemp && ins.dst.index < 8u && !ins.dst.sat) {
+            CombInst scratch{};
+            CombSrc s0{};
+            if (ins.op == Op::kAdd && imm_is_scalar(ir, ins.src[0], 1.0f) && ins.src[1].neg) {
+                Src pos = ins.src[1]; pos.neg = false;
+                if (map_src(pos, scratch, s0) && !scratch.has_const[0]) {
+                    expr[ins.dst.index] = ExprTrack{true, 1u, s0, {}};
+                    continue;
+                }
+            }
+            if (ins.op == Op::kAdd && imm_is_scalar(ir, ins.src[1], -0.5f)) {
+                if (map_src(ins.src[0], scratch, s0) && !scratch.has_const[0]) {
+                    expr[ins.dst.index] = ExprTrack{true, 2u, s0, {}};
+                    continue;
+                }
+            }
+            if (ins.op == Op::kMad && imm_is_scalar(ir, ins.src[1], 2.0f) && imm_is_scalar(ir, ins.src[2], -1.0f)) {
+                if (map_src(ins.src[0], scratch, s0) && !scratch.has_const[0]) {
+                    expr[ins.dst.index] = ExprTrack{true, 3u, s0, {}};
+                    continue;
+                }
+            }
+        }
+
+        // Co-issue check: if this is an alpha-only op and the previous slot only used RGB, share the slot!
+        const bool want_rgb = (ins.dst.mask & 0x7u) != 0u;
+        const bool want_a   = (ins.dst.mask & 0x8u) != 0u;
+        bool coissue = false;
+        if (!want_rgb && want_a && sh.comb.count > 0u && !sh.comb.inst[sh.comb.count - 1u].alpha.used) {
+            coissue = true;
+        }
+        if (!coissue && sh.comb.count >= kCombQuantum) return false;
+        CombInst& ci = coissue ? sh.comb.inst[sh.comb.count - 1u] : sh.comb.inst[sh.comb.count];
+        if (!coissue) ci = CombInst{};
+
+        uint8_t dst_reg = 4u;
         if (ins.dst.file == File::kOutput) {
-            dst_reg = 4u; // r0 = fragment colour output
+            dst_reg = 4u;
         } else if (ins.dst.file == File::kTemp && ins.dst.index < 8u) {
             dst_reg = has_tex_temp[ins.dst.index] ? 4u : ((ins.dst.index & 1u) ? 5u : 4u);
             temp_reg[ins.dst.index] = dst_reg;
             has_tex_temp[ins.dst.index] = false;
+            expr[ins.dst.index].valid = false;
         } else {
             return false;
+        }
+
+        // Peephole 3: LRP fusion: Add(Mul(a, t), Mul(b, 1-t)) -> LRP(a, b, t) (op 0x05)!
+        if (ins.op == Op::kAdd && ins.src[0].file == File::kTemp && ins.src[1].file == File::kTemp &&
+            ins.src[0].index < 8u && ins.src[1].index < 8u &&
+            expr[ins.src[0].index].valid && expr[ins.src[0].index].kind == 4u &&
+            expr[ins.src[1].index].valid && expr[ins.src[1].index].kind == 4u) {
+            const auto& e0 = expr[ins.src[0].index];
+            const auto& e1 = expr[ins.src[1].index];
+            if (e1.b.mod == 0xFu && e1.b.reg == e0.b.reg) {
+                CombHalf half{};
+                half.used = 1u;
+                half.op = 0x05u; // LRP: A*C + B*(1-C)
+                half.dst = dst_reg;
+                half.sat = ins.dst.sat ? 1u : 0u;
+                half.src[0] = e0.a;
+                half.src[1] = e1.a;
+                half.src[2] = e0.b;
+                if (want_rgb) ci.rgb = half;
+                if (want_a)   ci.alpha = half;
+                if (!coissue) ++sh.comb.count;
+                continue;
+            }
         }
 
         uint8_t comb_op = 0u;
@@ -502,19 +619,28 @@ bool compile_fs(const gpu::shader::Module& ir, ParheliaShader& sh) {
         switch (ins.op) {
             case Op::kMov: comb_op = 0x02u; nsrc = 1u; break;
             case Op::kMul: comb_op = 0x00u; nsrc = 2u; break;
-            case Op::kAdd: comb_op = 0x06u; nsrc = 2u; break;
+            case Op::kAdd:
+                if (ins.src[1].neg && !ins.src[0].neg) {
+                    comb_op = 0x03u; nsrc = 2u; // SUB: A - B
+                } else {
+                    comb_op = 0x06u; nsrc = 2u; // ADD: A + B
+                }
+                break;
             case Op::kMad: comb_op = 0x04u; nsrc = 3u; break;
             case Op::kDp3: comb_op = 0x08u; nsrc = 2u; break;
             case Op::kDp4: comb_op = 0x10u; nsrc = 2u; break;
-            case Op::kSel: comb_op = 0x3Eu; nsrc = 3u; break; // CMP
+            case Op::kSel: comb_op = 0x3Eu; nsrc = 3u; break;
             default: return false;
         }
         for (uint32_t k = 0; k < nsrc; ++k) {
-            if (!map_src(ins.src[k], ci, s[k])) return false;
+            Src src_k = ins.src[k];
+            if (comb_op == 0x03u && k == 1u) src_k.neg = false;
+            if (!map_src(src_k, ci, s[k])) return false;
         }
-        // Parhelia combiner operand order:
-        // MUL = A * C (s[0] -> A, s[1] -> C); MAD = A * C + B (s[0] -> A, s[1] -> C, s[2] -> B);
-        // ADD = A + B; DP3/DP4 = dot(A, C).
+        // Track Mul(a, b) expression for downstream LRP fusion.
+        if (ins.op == Op::kMul && ins.dst.file == File::kTemp && ins.dst.index < 8u) {
+            expr[ins.dst.index] = ExprTrack{true, 4u, s[0], s[1]};
+        }
         CombHalf half{};
         half.used = 1u;
         half.op = comb_op;
@@ -527,9 +653,9 @@ bool compile_fs(const gpu::shader::Module& ir, ParheliaShader& sh) {
         } else {
             for (uint32_t k = 0; k < nsrc; ++k) half.src[k] = s[k];
         }
-        if (ins.dst.mask & 0x7u) ci.rgb = half;
-        if (ins.dst.mask & 0x8u) ci.alpha = half;
-        ++sh.comb.count;
+        if (want_rgb) ci.rgb = half;
+        if (want_a)   ci.alpha = half;
+        if (!coissue) ++sh.comb.count;
     }
 
     sh.comb.tex_mask = sh.fs_tex_mask;
@@ -629,13 +755,14 @@ bool pipe_draw(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) {
     const Rw end_loader[1] = {{kRPipeCtl, 0x0200200Cu}};
     if (!cs_bindpacket(*d, kWarpModeLoader, end_loader, 1u, false)) return false;
 
-    // 3. Emit render target, depth, scissor, descriptors, WARP bind, and compiled FS combiner.
-    const uint32_t sc_x0 = st.scissor_en ? st.scissor.x : 0u;
-    const uint32_t sc_y0 = st.scissor_en ? st.scissor.y : 0u;
-    const uint32_t sc_x1 = st.scissor_en ? (st.scissor.x + st.scissor.w) : st.color[0].width;
-    const uint32_t sc_y1 = st.scissor_en ? (st.scissor.y + st.scissor.h) : st.color[0].height;
-    const uint32_t color_cpp = (st.color[0].fmt == gpu::pipe::PipeFmt::kB5G6R5Unorm) ? 2u : 4u;
-    const uint32_t color_fmt = (color_cpp == 2u) ? kFmtRgb565 : kFmtArgb8888;
+    // 3. Emit complete 3D state (blend, stencil, alpha, fog, scissor, surfaces, texture units).
+    uint32_t units = 0u;
+    for (uint32_t u = 0; u < 4u; ++u) {
+        if (fs->fs_tex_mask & (1u << u)) units = u + 1u;
+    }
+    const bool faa = (st.color[0].samples > 1u);
+    if (!emit_3d_state(*d, st, units, faa)) return false;
+
     const uint32_t n_in = vs->vs_in_count > 0u ? vs->vs_in_count : 1u;
     const uint32_t dw_per_vtx = n_in * 4u; // vec4 per VS input attribute
 
@@ -652,23 +779,15 @@ bool pipe_draw(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) {
     }
     desc[nd++] = {kRDesc, 0u};
 
-    const Rw state_rw[14] = {
-        {kRScissorMin,   (sc_y0 << 16) | (sc_x0 & 0xFFFFu)},
-        {kRScissorMax,   (sc_y1 << 16) | (sc_x1 & 0xFFFFu)},
-        {kRRasterMode,   0x0BB80024u},
-        {kRAttrPresent,  attr_present},
-        {kRAttrMap0,     0x00287210u},
-        {kRAttrMap1,     0x00006543u},
-        {kRVtxCapHi,     0u},
-        {kRVtxCap,       0x321000u / (dw_per_vtx * 4u)},
-        {kRDescIndex,    0u},
-        {kRSurf0Base,    static_cast<uint32_t>(st.color[0].mem.vram)},
-        {kRSurf0Base + 4, surf_cfg(st.color[0].pitch / color_cpp, color_fmt, 2u)},
-        {kRColMask,      0xFFFFFFFFu},
-        {kRDwgCtl,       kDwgCtlTri3d},
-        {kRGuardband,    (d->chip->output_family != OutputFamily::kOriginal) ? 0x41F80000u : 0x42000000u},
+    const Rw vtx_rw[6] = {
+        {kRAttrPresent, attr_present},
+        {kRAttrMap0,    0x00287210u},
+        {kRAttrMap1,    0x00006543u},
+        {kRVtxCapHi,    0u},
+        {kRVtxCap,      0x321000u / (dw_per_vtx * 4u)},
+        {kRDescIndex,   0u},
     };
-    if (!cs_reglist(*d, state_rw, 14u) || !cs_reglist(*d, desc, nd)) return false;
+    if (!cs_reglist(*d, vtx_rw, 6u) || !cs_reglist(*d, desc, nd)) return false;
 
     const Rw bind_vs[3] = {
         {kRWarpEntry,  kWarpAddrShader},
@@ -677,9 +796,33 @@ bool pipe_draw(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) {
     };
     if (!cs_bindpacket(*d, kWarpModeTri, bind_vs, 3u, true)) return false;
 
-    // Emit compiled FS combiner program.
-    const uint32_t first_slot = (fs->fs_tex_mask != 0u) ? 1u : 0u;
-    if (!emit_comb_program(*d, fs->comb, first_slot)) return false;
+    // Emit pipe-merge slot 0 if textured, then resolve live FS UBO constants into CombProgram.
+    if (units > 0u) {
+        const Rw merge0[8] = {
+            {kRCombRgb,    0x00004000u},
+            {kRCombAlpha,  0x00004000u},
+            {kRCombRgb1,   0x00000C00u},
+            {kRCombAlpha1, 0x00000C00u},
+            {0x1278u, 0u}, {0x127Cu, 0u}, {0x1280u, 0u}, {0x1284u, 0u},
+        };
+        if (!cs_reglist(*d, merge0, 8u)) return false;
+    }
+    CombProgram resolved = fs->comb;
+    const auto& fs_cb0 = st.cb[1][0];
+    if (fs_cb0.cpu && fs_cb0.bytes >= 16u) {
+        for (uint32_t i = 0; i < resolved.count && i < kCombQuantum; ++i) {
+            for (uint32_t slot = 0; slot < 2u; ++slot) {
+                if (resolved.inst[i].has_const[slot] && resolved.inst[i].const_is_cb[slot]) {
+                    const uint32_t off = uint32_t(resolved.inst[i].const_cb_idx[slot]) * 16u;
+                    if (off + 16u <= fs_cb0.bytes) {
+                        __builtin_memcpy(resolved.inst[i].constant[slot], fs_cb0.cpu + off, 16u);
+                    }
+                }
+            }
+        }
+    }
+    const uint32_t first_slot = (units > 0u) ? 1u : 0u;
+    if (!emit_comb_program(*d, resolved, first_slot)) return false;
 
     // 4. Pack vertices (handling indexed & non-indexed, avoiding 9-vertex erratum).
     const Rw draw_arm[3] = {
@@ -739,6 +882,15 @@ bool pipe_draw(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) {
         const uint32_t bus_end   = d->vtx_bus + d->vtx_len * 4u;
         if (!cs_draw_vtx(*d, dw_per_vtx, bus_start, bus_end)) return false;
         v += chunk;
+    }
+
+    if (faa) {
+        const uint32_t color_cpp = (st.color[0].fmt == gpu::pipe::PipeFmt::kB5G6R5Unorm) ? 2u : 4u;
+        const uint32_t color_fmt = (color_cpp == 2u) ? kFmtRgb565 : kFmtArgb8888;
+        if (!emit_faa_resolve(*d, static_cast<uint32_t>(st.color[0].mem.vram),
+                              st.color[0].pitch / color_cpp, color_fmt)) {
+            return false;
+        }
     }
 
     return cs_submit(*d, false);

@@ -366,7 +366,7 @@ uint32_t parse_u32(const char* s) {
         dfd = open_retry(ring, path, abi::kOpenRead | abi::kOpenWrite);
     }
 
-    // Isolated drivers run as elf-exec, too, so the program under test is the one that adds to the count.
+    // Programs from files carry the name of their argv[0]: the wc under test adds to the count.
     auto live_programs = [&]() {
         static char ps[4096];
         const int32_t fd = usr::p9_open(ring, "/proc/ps", abi::kOpenRead);
@@ -374,7 +374,7 @@ uint32_t parse_u32(const char* s) {
         if (fd >= 0) usr::close(ring, fd);
         ps[n > 0 ? n : 0] = '\0';
         uint32_t count = 0;
-        for (const char* q = ps; *q; ++q) count += starts_with(q, " elf-exec ") && q[10] != 'Z';
+        for (const char* q = ps; *q; ++q) count += starts_with(q, " wc ") && q[4] != 'Z';
         return count;
     };
     // An external program only sees PTY input sent after sh switched the line back to cooked mode.

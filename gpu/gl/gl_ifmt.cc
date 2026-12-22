@@ -197,7 +197,7 @@ GLenum preferred(const Res& r) {
 int64_t component(const Res& r, GLenum pname) {
     if (!r.ok) return 0;
     if (pname == GL_INTERNALFORMAT_STENCIL_TYPE) return r.stencil() ? GL_UNSIGNED_INT : GL_NONE;
-    if (pname == GL_INTERNALFORMAT_STENCIL_SIZE) return r.stencil() ? 8 : 0;
+    if (pname == GL_INTERNALFORMAT_STENCIL_SIZE) return r.stencil() ? stencil_bits(ctx()) : 0;
     GLenum p;
     switch (pname) {
     case GL_INTERNALFORMAT_SHARED_SIZE: p = GL_TEXTURE_SHARED_SIZE; break;

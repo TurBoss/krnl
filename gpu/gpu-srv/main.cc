@@ -135,6 +135,7 @@ constinit gpu::RangeHeap g_high[2];
 bool g_high_ready = false;
 uint64_t g_high_bytes = 0, g_above4g_bytes = 0;
 gpu::Vec<Retiring> g_retiring;
+gpu::Vec<Placed> g_placed;
 // Rings the driver gave up (FbDev::hw_lost) since the start, and whether it has none now as far as the server noticed
 uint32_t g_epoch = 0u;
 bool g_lost = false;

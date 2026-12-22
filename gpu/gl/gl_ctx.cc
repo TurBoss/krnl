@@ -1142,12 +1142,6 @@ void glWindowTitle(const char* title) {
 }
 static bool wm_attach_slot(GlContext& g, uint32_t slot, uint32_t bo_handle);
 
-// Window colour buffers of format f (kNative: 32 bits)
-static void win_color_req(abi::DrmReq& gc, abi::Fmt2d f) {
-    gc.bpp = f == abi::Fmt2d::kNative ? 32u : gpu::fmt2d(f).bpp;
-    gc.fmt = static_cast<uint32_t>(f);
-}
-
 // kFmtCap* of one pipe format before glsl_init; 0 when the pipe does not report them
 static uint32_t pipe_fmt_caps_of(GlContext& g, abi::PipeFmt f) {
     constexpr uint32_t kOff = 128u;
@@ -1160,6 +1154,24 @@ static uint32_t pipe_fmt_caps_of(GlContext& g, abi::PipeFmt f) {
     return abi::rd_le32(reinterpret_cast<const uint8_t*>(g.shm_buf) + kOff + end - 4u);
 }
 
+namespace glint {
+void window_color_req(abi::DrmReq& gc, abi::Fmt2d f) {
+    gc.bpp = f == abi::Fmt2d::kNative ? 32u : gpu::fmt2d(f).bpp;
+    gc.fmt = static_cast<uint32_t>(f);
+}
+
+// Like a GLX visual of the screen's depth the window has its format where the pipe renders it, so it flips or
+// copies without conversion; other ones present from 32 bits
+abi::Fmt2d window_format(GlContext& g, abi::Fmt2d screen, int want_bpp) {
+    if (want_bpp == 16 && (g.caps & abi::kDrmCapPipeHw) != 0u)
+        return screen == abi::Fmt2d::kXrgb1555 ? screen : abi::Fmt2d::kRgb565;
+    if (!want_bpp && !gpu::fmt2d_same_layout(screen, abi::Fmt2d::kXrgb8888) && (g.caps & abi::kDrmCapPipe) &&
+        (pipe_fmt_caps_of(g, gpu::fmt2d_color(screen)) & abi::kFmtCapRender))
+        return screen;
+    return abi::Fmt2d::kNative;
+}
+} // namespace glint
+
 static void wm_resize_buffers(GlContext& g, uint32_t new_w, uint32_t new_h) {
     if (!g.wm_active || new_w < 32u || new_h < 32u) return;
     if (new_w == g.win_w && new_h == g.win_h) return;
@@ -1169,7 +1181,7 @@ static void wm_resize_buffers(GlContext& g, uint32_t new_w, uint32_t new_h) {
     gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     gc.flags = abi::kGemFlagVram;
     gc.width = bw; gc.height = bh; gc.x = abi::kTexUseTarget;
-    win_color_req(gc, g.win_fmt);
+    window_color_req(gc, g.win_fmt);
     abi::DrmResp r0{}, r1{};
     if (!drm_call(gc, &r0) || r0.handle == 0u) return;
     uint32_t new_bo0 = r0.handle, new_bo1 = r0.handle;
@@ -1511,23 +1523,16 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
             else if (usr::str_eq(env, "24")) want_depth = 24;
         }
     }
-    // Like a GLX visual of the screen's depth the window has its format where the pipe renders it, so it flips or
-    // copies without conversion; other ones present from 32 bits
     const auto screen = gpu::fmt2d_valid(static_cast<abi::Fmt2d>(res.shm_id)) ? static_cast<abi::Fmt2d>(res.shm_id) : abi::Fmt2d::kXrgb8888;
     const bool screen32 = gpu::fmt2d_same_layout(screen, abi::Fmt2d::kXrgb8888); // of the 32-bit default
-    g.win_fmt = abi::Fmt2d::kNative;
-    if (want_bpp == 16 && (g.caps & abi::kDrmCapPipeHw) != 0u)
-        g.win_fmt = screen == abi::Fmt2d::kXrgb1555 ? screen : abi::Fmt2d::kRgb565;
-    else if (!want_bpp && !screen32 && (g.caps & abi::kDrmCapPipe) &&
-             (pipe_fmt_caps_of(g, gpu::fmt2d_color(screen)) & abi::kFmtCapRender))
-        g.win_fmt = screen;
+    g.win_fmt = window_format(g, screen, want_bpp);
     const uint32_t color_bpp = g.win_fmt == abi::Fmt2d::kNative ? 32u : gpu::fmt2d(g.win_fmt).bpp;
     const bool screen_fmt = g.win_fmt == abi::Fmt2d::kNative ? screen32 : g.win_fmt == screen;
 
     abi::DrmReq gc{};
     gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     gc.width = g.width; gc.height = g.height;
-    win_color_req(gc, g.win_fmt);
+    window_color_req(gc, g.win_fmt);
     // The BOs take turns as the back buffer. On a fixed scanout, drawing
     // into any of them must leave the displayed frame intact until kPresent.
     const bool accelerated = (g.caps & (abi::kDrmCap3dAccel | abi::kDrmCapPipeHw)) != 0u;
@@ -1623,7 +1628,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     }
     if (g.core) set_gl_cap(GL_POINT_SPRITE, true); // always on there
     // The pipe keeps alpha out of draws and blending; the fixed-function paths always have it
-    g.win_rgb = (!g_win_alpha || (g.win_fmt != abi::Fmt2d::kNative && !gpu::fmt2d(g.win_fmt).a.bits)) && g.glsl;
+    g.win_rgb = window_rgb(g, g_win_alpha);
     g.point_size_max = max_point_size();
     return true;
 }
@@ -1924,7 +1929,8 @@ void glStencilFuncSeparate(GLenum face, GLenum func, GLint ref, GLuint mask) {
     flush_tris();
     ensure_z24s8();
     GlContext& g = ctx();
-    const uint8_t r = static_cast<uint8_t>(ref < 0 ? 0 : (ref > 255 ? 255 : ref)), m = static_cast<uint8_t>(mask & 0xFFu);
+    const GLint top = (1 << stencil_bits(g)) - 1;
+    const uint8_t r = static_cast<uint8_t>(ref < 0 ? 0 : (ref > top ? top : ref)), m = static_cast<uint8_t>(mask & 0xFFu);
     if (face != GL_BACK) g.stencil_func = func, g.stencil_ref = r, g.stencil_mask = m;
     if (face != GL_FRONT) g.stencil_back_func = func, g.stencil_back_ref = r, g.stencil_back_mask = m;
     g.stencil_dirty = true;

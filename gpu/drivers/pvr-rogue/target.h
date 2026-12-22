@@ -193,12 +193,27 @@ constexpr uint32_t z24s8_clear_word(uint32_t old, bool clear_depth,
 }
 
 // Hardware texture descriptor constants (TEXSTATE_IMAGE_WORD0/1 and
-// TEXSTATE_SAMPLER_WORD0; Mesa 22.1.3 csbgen rogue/texstate.xml).
+// TEXSTATE_SAMPLER_WORD0; Mesa csbgen rogue/texstate.xml).
 enum : uint32_t {
+    kTexFmtU8 = 0u,
     kTexFmtA4R4G4B4 = 2u,
     kTexFmtA1R5G5B5 = 4u,
     kTexFmtR5G6B5 = 5u,
+    kTexFmtU8U8 = 7u,
+    kTexFmtU16 = 9u,
+    kTexFmtF16 = 11u,
     kTexFmtU8U8U8U8 = 12u,
+    kTexFmtU16U16 = 15u,
+    kTexFmtF16F16 = 17u,
+    kTexFmtF32 = 18u,
+    kTexFmtSE9995 = 26u,
+    kTexFmtF11F11F10 = 27u,
+    kTexFmtF16F16F16F16 = 28u,
+    kTexFmtU16U16U16U16 = 29u,
+    kTexFmtF32F32 = 34u,
+    kTexFmtF32F32F32F32 = 61u,
+    kTexGammaNone = 0u,
+    kTexGammaSrgb = 1u,
     kTexSwizSrc0 = 0u,
     kTexSwizSrc1 = 1u,
     kTexSwizSrc2 = 2u,

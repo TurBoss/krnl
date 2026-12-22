@@ -516,7 +516,7 @@ int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, 
                          (op == abi::OpCode::kRead || op == abi::OpCode::kWrite ||
                           op == abi::OpCode::kTtyControl || op == abi::OpCode::kIsatty);
     if (res == abi::kErrAgain && *should_resched &&
-        (linked || use_last_fd || wait_io || op == abi::OpCode::kPoll || t->blocked_space_svc1 || t->cpu_probe_restore)) {
+        (linked || use_last_fd || wait_io || op == abi::OpCode::kPoll || op == abi::OpCode::kSwap || t->blocked_space_svc1 || t->cpu_probe_restore)) {
         *retry_in_place = true;
         return res;
     }
@@ -1415,6 +1415,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
         loaded.pages.free_all_and_clear(g_pmm);
         g_hal->aspace_destroy(aspace);
         if (release_lock) kern_lock_acquire();
+        klog_fmt_unlocked_kern("[kern] spawn of %s failed: ELF image not loadable\n", mod_name);
         return false;
     }
     if (release_lock) kern_lock_acquire();

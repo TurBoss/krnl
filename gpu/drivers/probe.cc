@@ -30,13 +30,35 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendMatrox, abi::kPciDevMatrox2164W_AGP, probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatrox1064SG,    probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatrox1064SG_2,  probe_matrox_mga_pci},
+    {abi::kPciVend3dfx,   abi::kPciDev3dfxBanshee,     probe_3dfx_voodoo_pci},
+    {abi::kPciVend3dfx,   abi::kPciDev3dfxVelocity,    probe_3dfx_voodoo_pci},
+    {abi::kPciVend3dfx,   abi::kPciDev3dfxVoodoo3,     probe_3dfx_voodoo_pci},
+    {abi::kPciVend3dfx,   abi::kPciDev3dfxVoodoo4,     probe_3dfx_voodoo_pci},
+    {abi::kPciVend3dfx,   abi::kPciDev3dfxVoodoo5,     probe_3dfx_voodoo_pci},
     {abi::kPciVendRendition, abi::kPciDevRenditionV2x00, probe_rendition_verite_pci},
+    {abi::kPciVendNvidia, abi::kPciDevNv1_0008, probe_nv_nv1_pci},
+    {abi::kPciVendNvidia, abi::kPciDevNv1_0009, probe_nv_nv1_pci},
+    {abi::kPciVendSgs, abi::kPciDevNv1_0008, probe_nv_nv1_pci},
+    {abi::kPciVendSgs, abi::kPciDevNv1_0009, probe_nv_nv1_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxParhelia512, probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxParhelia8x,  probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxParheliaLx,  probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxParheliaLx2, probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxP690,        probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxM9x,         probe_matrox_m9x_pci},
+    // 3Dlabs Wildcat II 5000/5110, XVR-500 (Bobcat), Intergraph Wildcat II PCI Lite
+    {0x3D3Du, 0x07A1u, probe_3dlabs_wildcat_pci}, {0x3D3Du, 0x07A2u, probe_3dlabs_wildcat_pci},
+    {0x1091u, 0x07A0u, probe_3dlabs_wildcat_pci},
+    {abi::kPciVendVia,    abi::kPciDevViaChrome9Vx900,   probe_via_chrome9_pci},
+    {abi::kPciVendS3, abi::kPciDevS3Virge, probe_s3_virge_pci},
+    {abi::kPciVendS3, abi::kPciDevS3VirgeVx, probe_s3_virge_pci},
+    {abi::kPciVendS3, abi::kPciDevS3VirgeDxGx, probe_s3_virge_pci},
+    {abi::kPciVendS3, abi::kPciDevS3VirgeGx2, probe_s3_virge_pci},
+    {abi::kPciVendS3, abi::kPciDevS3VirgeMx, probe_s3_virge_pci},
+    {abi::kPciVendS3, abi::kPciDevS3VirgeMxPlus, probe_s3_virge_pci},
+    {abi::kPciVendS3, abi::kPciDevS3VirgeMxPlusMv, probe_s3_virge_pci},
+    {abi::kPciVendS3, abi::kPciDevS3Trio3d, probe_s3_virge_pci},
+    {abi::kPciVendS3, abi::kPciDevS3Trio3d2x, probe_s3_virge_pci},
     {abi::kPciVendS3, abi::kPciDevS3Savage3D, probe_s3_savage_pci},
     {abi::kPciVendS3, abi::kPciDevS3Savage3DMv, probe_s3_savage_pci},
     {abi::kPciVendS3, abi::kPciDevS3Savage4, probe_s3_savage_pci},
@@ -60,6 +82,11 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendS3, abi::kPciDevS3TwisterK, probe_s3_savage_pci},
     {abi::kPciVendS3, abi::kPciDevS3ProSavageDdr, probe_s3_savage_pci},
     {abi::kPciVendS3, abi::kPciDevS3ProSavageDdrK, probe_s3_savage_pci},
+    {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia2,  probe_3dlabs_permedia_pci},
+    {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia2v, probe_3dlabs_permedia_pci},
+    {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia3,  probe_3dlabs_permedia_pci},
+    {abi::kPciVendTi,     abi::kPciDevTiPermedia2,      probe_3dlabs_permedia_pci},
+    {abi::kPciVend3dlabs, abi::kPciDev3dlabsGamma,      probe_3dlabs_glint_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiR100Qd,   probe_ati_radeon_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiR100Qe,   probe_ati_radeon_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiR100Qf,   probe_ati_radeon_pci},
@@ -72,6 +99,20 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendAti,    abi::kPciDevAtiRv200,    probe_ati_radeon_pci},
     // SiS 315H, 315, 315PRO
     {abi::kPciVendSis, 0x0310u, probe_sis_315_pci}, {abi::kPciVendSis, 0x0315u, probe_sis_315_pci}, {abi::kPciVendSis, 0x0325u, probe_sis_315_pci},
+    // Intel i810, i810-DC100, i810E, i815
+    {abi::kPciVendIntel, 0x7121u, probe_intel_i810_pci}, {abi::kPciVendIntel, 0x7123u, probe_intel_i810_pci},
+    {abi::kPciVendIntel, 0x7125u, probe_intel_i810_pci}, {abi::kPciVendIntel, 0x1132u, probe_intel_i810_pci},
+    // ATI Mach64: 3D Rage Pro, Rage LT Pro, Rage XL/XC, Rage Mobility
+    {abi::kPciVendAti, 0x4742u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4744u, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x4749u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4750u, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x4751u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4C42u, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x4C44u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4C49u, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x4C50u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4C51u, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x474Cu, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x474Du, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x474Eu, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x474Fu, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x4752u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4753u, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x4C4Du, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4C4Eu, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x4C52u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4C53u, probe_ati_mach64_pci},
     // AMD R300 / R350 / R360 / RV350 / RV360 / RV370 / RV380
     {abi::kPciVendAti, 0x4144u, probe_amd_r300_pci}, {abi::kPciVendAti, 0x4145u, probe_amd_r300_pci},
     {abi::kPciVendAti, 0x4146u, probe_amd_r300_pci}, {abi::kPciVendAti, 0x4147u, probe_amd_r300_pci},
@@ -169,6 +210,10 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendSis, 0x5300u, probe_sis_300_pci}, {abi::kPciVendSis, 0x6300u, probe_sis_300_pci},
     // Trident 3DImage 9750, 9850
     {0x1023u, 0x9750u, probe_trident_3dimage_pci}, {0x1023u, 0x9850u, probe_trident_3dimage_pci},
+    {abi::kPciVendHp,     abi::kPciDevHpVisfx,     probe_hp_visfx_pci},
+    {abi::kPciVendDec, abi::kPciDevDecTga, probe_dec_tga_pci}, {abi::kPciVendDec, abi::kPciDevDecTga2, probe_dec_tga_pci},
+    // Cirrus Logic CL-GD5465 (Laguna3D)
+    {0x1013u, 0x00d6u, probe_cirrus_laguna_pci},
 };
 
 constexpr PciFbDriverEntry kPciFbDrivers[] = {
@@ -193,8 +238,18 @@ uint16_t parse_hex_n(const char* s, int digs) {
 // Map the display BARs of the device on this /dev/pci line and hand them to a driver probe.
 // NVIDIA display controllers: each driver checks the PMC_BOOT_0 chipset itself.
 FbDev* probe_nv_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    if (pinfo.device == abi::kPciDevNv1_0008 || pinfo.device == abi::kPciDevNv1_0009) return nullptr; // NV1 has its own driver
+    if (FbDev* d = probe_nv_riva_pci(ring, pinfo)) return d;
     if (FbDev* d = probe_nv_tesla_pci(ring, pinfo)) return d;
     return probe_nv_fermi_pci(ring, pinfo);
+}
+
+// Bus address of a CPU address inside a mapped memory BAR, 0 outside of them
+uint64_t bar_bus_address(const abi::PciDevInfo& p, uintptr_t va) {
+    for (uint32_t n = 0; n < abi::kPciNumBars; ++n)
+        if (abi::pci_bar_is_mem(p, n) && abi::pci_bar_va(p, n) && va >= p.bar[n].va && va - p.bar[n].va < p.bar[n].map_size)
+            return p.bar[n].addr + (va - p.bar[n].va);
+    return 0;
 }
 
 FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoRing&, const abi::PciDevInfo&)) {
@@ -213,11 +268,14 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     const uint32_t pnv_dev = parse_hex_n(ln + 13, 4);
     if (parse_hex_n(ln + 8, 4) == 0x8086 && (pnv_dev == 0xa001 || pnv_dev == 0xa011)) q.aux[1] = 1u << 2;
     if (probe == probe_amd_juniper_pci) q.aux[1] = 1u; // BAR0 VRAM only. BAR2 holds device registers.
+    if (probe == probe_3dfx_voodoo_pci) q.aux[1] = 1u << 1; // BAR0 registers, BAR1 the frame buffer with the ring
+    if (probe == probe_nv_nv1_pci) q.aux[1] = 0u; // NV1 BAR0: registers, channel FIFO and VRAM in one, uncached
     const auto pid = static_cast<uint32_t>(usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 108)));
     // Fails when another process drives the function. Its owner keeps bus mastering when an earlier driver ends late.
     if (usr::pci_bind(ring, ln, "gpu-srv", pid) < 0) return nullptr;
     FbDev* const d = usr::ring_call(ring, q) == 0 && pinfo.present ? probe(ring, pinfo) : nullptr;
     if (!d) (void)usr::pci_unbind(ring, ln);
+    else if (!d->vram_bus) d->vram_bus = bar_bus_address(pinfo, reinterpret_cast<uintptr_t>(d->pixels));
     return d;
 }
 
@@ -263,13 +321,16 @@ FbDev* probe_fb(abi::IoRing& ring) {
         return d;
     }
 
-    // 0b. Platform-discovered native display engines (BCM2711 VC4 Mailbox/HDMI, Allwinner D1 DE2, Rockchip VOPB).
+    // 0b. Platform-discovered native display engines (BCM2711 VC4 Mailbox/HDMI, Allwinner D1 DE2, Rockchip VOPB, Sun FFB/AFB).
     {
         FbDev* plat = nullptr;
         usr::for_each_platform_dev(ring, [&](uint32_t, const abi::PlatformDevInfo& dev) {
             if (dev.kind == abi::kPlatformBcmVc4Disp) plat = probe_bcm_vc4(ring, dev);
             else if (dev.kind == abi::kPlatformSunxiDe2) plat = probe_sunxi_de2(ring, dev);
             else if (dev.kind == abi::kPlatformRkVop) plat = probe_rk_vop(ring, dev);
+            else if (dev.kind == abi::kPlatformSunFfb) plat = probe_sun_ffb(ring, dev);
+            else if (dev.kind == abi::kPlatformSgiOdyssey) plat = probe_sgi_vpro(ring, dev);
+            else if (dev.kind == abi::kPlatformSgiImpact) plat = probe_sgi_impact(ring, dev);
             return plat == nullptr;
         });
         if (plat) {

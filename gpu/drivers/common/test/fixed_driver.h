@@ -23,6 +23,8 @@ using abi::PipeEnvOperand;
 using abi::PipeEnvSrc;
 using abi::PipeTexTarget;
 
+constexpr uint32_t kW = 320, kH = 200, kColorAt = 1 << 20, kDepthAt = 2 << 20, kTexAt = 4 << 20, kTexRoom = 0x40000;
+
 // The driver with its card
 struct Rig {
     std::string name;
@@ -47,7 +49,14 @@ struct Rig {
     std::function<void(PipeFmt color)> color_target; // before the clears of a scene, the format it draws to (e.g. the CPU view)
     bool persp_mip = true; // perspective triangles sample mipmaps exactly (else they are drawn with a perspective of 1)
     uint32_t z24_tolerance = 8; // unorm24 steps a Z24 depth may differ from the reference (float depth formats: more)
+    // where the windows' depth, the textures and a second surface of copies go, within the memory the card addresses
+    uint32_t depth_at = kDepthAt, tex_at = kTexAt, second_at = 12 << 20;
+    float subpixel = 8;         // steps of a pixel in vertex positions
+    bool in_range = false;      // vertices within FbDev::tnl_coord_min/max, as tnl keeps them, for setups that take no others
     bool tiled_color = false; // colour windows in the driver's layout (color_layout), read through color_read or a CPU view
+    std::function<void(P::Surface&)> place; // moves a window's buffer where the card draws, as its hw_bo_place does
+    uint32_t color_pitch = 0; // bytes from row to row of linear colour windows, for cards with one pitch for all; 0: tight
+    bool target_alpha = true; // draws write the alpha of 8888 targets; false: the hardware's is unknown, it is not compared
     std::function<void()> open;   // a new card
     std::function<void()> finish; // what the CPU reads after this is what was drawn
     // What the state makes of the colours of the triangle and the textures
@@ -63,8 +72,6 @@ std::vector<uint8_t>& vram() { return *g_rig.vram; }
 std::set<std::string> g_notes;
 void on_missing(const fb::FbDev*, const char* mode) { g_notes.insert(mode); }
 
-
-constexpr uint32_t kW = 320, kH = 200, kColorAt = 1 << 20, kDepthAt = 2 << 20, kTexAt = 4 << 20, kTexRoom = 0x40000;
 
 uint32_t argb(const float* c) {
     uint32_t v = 0;
@@ -274,8 +281,9 @@ fb::ColorSurf color_surf(const P::Surface& s) {
 // A window's buffer, with its depth (and colour, with tiled_color) in tiles where the card wants that
 P::Surface window(PipeFmt fmt, uint32_t at) {
     P::Surface s;
-    s.fmt = fmt, s.width = s.tex_width = kW, s.height = s.tex_height = kH, s.pitch = kW * P::fmt_info(fmt).bytes;
     const bool depth = P::fmt_info(fmt).kind == P::kDepth;
+    s.fmt = fmt, s.width = s.tex_width = kW, s.height = s.tex_height = kH, s.pitch = kW * P::fmt_info(fmt).bytes;
+    if (!depth && g_rig.color_pitch) s.pitch = g_rig.color_pitch;
     const uint64_t tiled = depth && dev()->pipe_zs_size ? dev()->pipe_zs_size(dev(), fmt, kW, kH, s.pitch) : 0;
     s.driver_zs = tiled, s.mem = {at, std::max(tiled, uint64_t{s.pitch} * kH)};
     if (!depth && g_rig.tiled_color) { // as gpu-srv lays out a colour BO for a target
@@ -285,6 +293,7 @@ P::Surface window(PipeFmt fmt, uint32_t at) {
         check(ok, "colour layout of format %u", static_cast<uint32_t>(fmt));
         if (ok) s.tiling = c.tiling, s.pitch = c.pitch, s.mem = {at, c.bytes};
     }
+    if (g_rig.place) g_rig.place(s);
     return s;
 }
 // A level of a texture, as gpu-srv describes it to a driver with a layout of its own
@@ -332,7 +341,7 @@ uint32_t distance(PipeFmt f, uint32_t a, uint32_t b) { // largest difference of 
     else if (f == PipeFmt::kB5G5R5A1Unorm) part(10, 5), part(5, 5), part(0, 5); // the alpha bit is an X1 window's
     else if (f == PipeFmt::kZ16Unorm) return static_cast<uint32_t>(std::abs(static_cast<int>(a) - static_cast<int>(b)));
     else if (f == PipeFmt::kZ24UnormS8Uint) return a >> 24 != b >> 24 ? 1u << 24 : static_cast<uint32_t>(std::abs(static_cast<int>(a & 0xffffff) - static_cast<int>(b & 0xffffff)));
-    else part(24, 8), part(16, 8), part(8, 8), part(0, 8);
+    else part(16, 8), part(8, 8), part(0, 8), g_rig.target_alpha ? part(24, 8) : void();
     return d;
 }
 
@@ -340,10 +349,11 @@ struct Triangles {
     std::vector<float> data;
     fb::tnl::Batch b;
 };
-float grid(float lo, float hi) { return std::floor(frnd(lo, hi) * 8) / 8; } // the steps of the card
+float grid(float lo, float hi) { return std::floor(frnd(lo, hi) * g_rig.subpixel) / g_rig.subpixel; } // the steps of the card
 void random_triangles(Triangles& t, uint32_t n, uint32_t units, const P::State& st, bool extreme, bool sum, bool flat_color) {
     t.b = {}, t.b.units = units ? 32 - static_cast<uint32_t>(__builtin_clz(units)) : 0, t.b.stride = 6 + 4 * t.b.units, t.b.verts = n * 3;
     t.data.assign(size_t{t.b.verts} * t.b.stride, 0);
+    const float sub = g_rig.subpixel, lo = std::ceil(dev()->tnl_coord_min * sub) / sub, hi = std::floor(dev()->tnl_coord_max * sub) / sub;
     for (uint32_t i = 0; i < n; ++i) {
         const P::TexBinding& b0 = st.tex[1][0];
         const bool mip = b0.tex.levels > 1 && b0.samp.mip != abi::PipeMipFilter::kNone;
@@ -354,6 +364,7 @@ void random_triangles(Triangles& t, uint32_t n, uint32_t units, const P::State& 
         for (uint32_t k = 0; k < 3; ++k) {
             fb::tnl::Vertex v;
             v.x = grid(cx - size, cx + size), v.y = grid(cy - size, cy + size);
+            if (g_rig.in_range) v.x = std::clamp(v.x, lo, hi), v.y = std::clamp(v.y, lo, hi);
             v.z = std::clamp(zc + frnd(-0.1f, 0.1f), 0.0f, 1.0f), v.rhw = persp ? frnd(0.3f, 1.5f) : 1.0f;
             const bool one = persp || flat_color; // the card has colours linear on the screen, the software pipe with perspective
             v.argb = one ? flat[0] : rnd(~0u) ^ rnd(~0u) << 9, v.spec = one ? flat[1] : rnd(~0u) ^ rnd(~0u) << 9;
@@ -406,16 +417,19 @@ void test_upload() {
     f->unit[0].flags = abi::kPipeEnvEnable;
     plain_env(f->unit[0].env), f->unit[0].env.op_rgb = f->unit[0].env.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
     P::TexBinding& b = st->tex[1][0];
-    b.tex = make_texture(PipeTexTarget::k2D, 8, 8, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt), b.samp.mip = abi::PipeMipFilter::kNone;
+    b.tex = make_texture(PipeTexTarget::k2D, 8, 8, PipeFmt::kB8G8R8A8Unorm, 1, g_rig.tex_at), b.samp.mip = abi::PipeMipFilter::kNone;
     Triangles tri;
     random_triangles(tri, 1, 1, *st, false, false, false);
-    const float at[3][2] = {{-1, -1}, {3 * kW, -1}, {-1, 3 * kH}};
+    const float lo = g_rig.in_range ? std::max(-1.0f, dev()->tnl_coord_min) : -1.0f, at[3][2] = {{lo, lo}, {3 * kW, lo}, {lo, 3 * kH}};
     for (uint32_t i = 0; i < 3; ++i) memcpy(&tri.data[i * tri.b.stride], at[i], 8);
     for (uint32_t i = 0; i < 4; ++i) {
         const std::vector<uint32_t> px(64, rnd(~0u));
         const bool ok = dev()->pipe_tex_write(dev(), b.tex, 0, 0, 0, 0, 8, 8, px.data()) && dev()->draw_tris(dev(), *st, tri.b);
         g_rig.finish();
-        check(ok && pixels(st->color[0], true) == std::vector<uint32_t>(size_t{kW} * kH, px[0]), "%s %u", g_where.c_str(), i);
+        std::vector<uint32_t> got = pixels(st->color[0], true);
+        const uint32_t keep = g_rig.target_alpha ? ~0u : 0xffffffu;
+        for (uint32_t& v : got) v = (v ^ px[0]) & keep;
+        check(ok && got == std::vector<uint32_t>(got.size(), 0), "%s %u", g_where.c_str(), i);
     }
 }
 
@@ -424,9 +438,9 @@ bool same_memory(const std::vector<uint8_t>& want) { // what follows the memory 
 }
 // A copy in one surface, overlapping or not, or to another one: every byte of the card's memory
 void test_blit(const P::Surface& from) {
-    if (from.tiling) return; // copies of the driver's layout: color_2d, not the bytes of linear rows
+    if (from.tiling || !dev()->pipe_blit) return; // copies of the driver's layout: color_2d, not the bytes of linear rows
     P::Surface to = from;
-    if (rnd(2)) to.mem.vram = 12 << 20;
+    if (rnd(2)) to.mem.vram = g_rig.second_at;
     const uint32_t n = P::fmt_info(from.fmt).bytes, w = 1 + rnd(200), h = 1 + rnd(120);
     const P::Rect sr{rnd(kW - w), rnd(kH - h), w, h};
     P::Rect dr{rnd(kW - w), rnd(kH - h), w, h};
@@ -530,7 +544,7 @@ void test_pictures(uint32_t rounds) {
     std::vector<P::Texture> tex;
     auto add = [&](PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt f, uint32_t levels, uint32_t depth = 1) {
         if (!supported(target, w, h, f, levels, depth)) return;
-        tex.push_back(make_texture(target, w, h, f, levels, kTexAt + static_cast<uint32_t>(tex.size()) * kTexRoom, depth));
+        tex.push_back(make_texture(target, w, h, f, levels, g_rig.tex_at + static_cast<uint32_t>(tex.size()) * kTexRoom, depth));
     };
     add(PipeTexTarget::k2D, 64, 64, PipeFmt::kB8G8R8A8Unorm, 7), add(PipeTexTarget::k2D, 128, 32, PipeFmt::kB5G6R5Unorm, 8);
     add(PipeTexTarget::k2D, 32, 64, PipeFmt::kB4G4R4A4Unorm, 7), add(PipeTexTarget::k2D, 16, 16, PipeFmt::kB5G5R5A1Unorm, 5);
@@ -557,7 +571,7 @@ void test_pictures(uint32_t rounds) {
         const PipeFmt zr = rnd(2) ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm;
         const PipeFmt zf = g_rig.depth_for ? g_rig.depth_for(cf) : zr;
         if (g_rig.color_target) g_rig.color_target(cf);
-        st->ncolor = 1, st->color[0] = window(cf, kColorAt), st->zs = window(zf, kDepthAt);
+        st->ncolor = 1, st->color[0] = window(cf, kColorAt), st->zs = window(zf, g_rig.depth_at);
 
         // clears, with the masks they honour
         P::Clear c;
@@ -753,7 +767,7 @@ uint32_t quad_differs(const P::TexBinding& b, uint32_t level, uint32_t face, flo
 void test_max_lod() {
     g_rig.open(), g_where = g_rig.name + ", largest level of detail 0";
     P::TexBinding b;
-    b.tex = make_texture(PipeTexTarget::k2D, 16, 16, PipeFmt::kB8G8R8A8Unorm, 5, kTexAt);
+    b.tex = make_texture(PipeTexTarget::k2D, 16, 16, PipeFmt::kB8G8R8A8Unorm, 5, g_rig.tex_at);
     b.samp.max_lod = 0;
     for (uint32_t mip = 0; mip < 3; ++mip)
         for (const bool linear : {false, true}) {
@@ -782,7 +796,7 @@ void test_levels() {
             while (std::max({k.w, k.h, volume ? k.d : 1}) >> t.levels) ++t.levels;
             if (cube && !g_rig.cube_levels) t.levels = 1;
             if (!dev()->pipe_tex_size(dev(), t)) continue;
-            t = make_texture(k.target, k.w, k.h, fmt, t.levels, kTexAt, k.d);
+            t = make_texture(k.target, k.w, k.h, fmt, t.levels, g_rig.tex_at, k.d);
             for (uint32_t level = 0; level < t.levels; ++level)
                 for (uint32_t layer = 0; layer < (cube ? 6 : std::max(k.d >> level, 1u)); ++layer) {
                     P::TexBinding b;
@@ -805,9 +819,9 @@ void test_render_to_texture(uint32_t rounds) {
     auto add = [&](PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt fmt, uint32_t levels, uint32_t at, uint32_t depth = 1) {
         if (supported(target, w, h, fmt, levels, depth)) tex.push_back(make_texture(target, w, h, fmt, levels, at, depth));
     };
-    add(PipeTexTarget::k2D, 128, 64, PipeFmt::kB8G8R8A8Unorm, 8, kTexAt), add(PipeTexTarget::k2D, 64, 64, PipeFmt::kB5G6R5Unorm, 7, kTexAt + kTexRoom);
-    add(PipeTexTarget::kRect, 100, 60, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt + 2 * kTexRoom), add(PipeTexTarget::kCube, 64, 64, PipeFmt::kB8G8R8A8Unorm, g_rig.cube_levels ? 7 : 1, kTexAt + 3 * kTexRoom);
-    if (g_rig.caps.features & abi::kPipeFeatTex3d) add(PipeTexTarget::k3D, 64, 32, PipeFmt::kB8G8R8A8Unorm, 7, kTexAt + 4 * kTexRoom, 8);
+    add(PipeTexTarget::k2D, 128, 64, PipeFmt::kB8G8R8A8Unorm, 8, g_rig.tex_at), add(PipeTexTarget::k2D, 64, 64, PipeFmt::kB5G6R5Unorm, 7, g_rig.tex_at + kTexRoom);
+    add(PipeTexTarget::kRect, 100, 60, PipeFmt::kB8G8R8A8Unorm, 1, g_rig.tex_at + 2 * kTexRoom), add(PipeTexTarget::kCube, 64, 64, PipeFmt::kB8G8R8A8Unorm, g_rig.cube_levels ? 7 : 1, g_rig.tex_at + 3 * kTexRoom);
+    if (g_rig.caps.features & abi::kPipeFeatTex3d) add(PipeTexTarget::k3D, 64, 32, PipeFmt::kB8G8R8A8Unorm, 7, g_rig.tex_at + 4 * kTexRoom, 8);
     for (uint32_t round = 0; round < rounds; ++round) {
         g_where = g_rig.name + ", render to texture " + std::to_string(round);
         std::unique_ptr<P::State> st(new_state(*f));
@@ -820,7 +834,7 @@ void test_render_to_texture(uint32_t rounds) {
         z.fmt = rnd(2) ? PipeFmt::kZ16Unorm : PipeFmt::kZ24UnormS8Uint;
         if (g_rig.depth_for) z.fmt = g_rig.depth_for(t.fmt);
         z.width = st->color[0].width, z.height = st->color[0].height, z.driver_layout = true;
-        z.mem = {kDepthAt, dev()->pipe_tex_size(dev(), z)}, st->zs = level_of(z, 0, 0);
+        z.mem = {g_rig.depth_at, dev()->pipe_tex_size(dev(), z)}, st->zs = level_of(z, 0, 0);
         check(z.mem.size, "depth texture");
         P::Clear c;
         c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks, c.depth = 0.5f;
@@ -859,7 +873,7 @@ void test_render_to_texture(uint32_t rounds) {
         const std::vector<uint32_t> px = pixels(st->color[0], true);
         uint32_t bad = 0;
         for (uint32_t y = 0; y < static_cast<uint32_t>(h); ++y)
-            for (uint32_t x = 0; x < static_cast<uint32_t>(w); ++x) bad += px[y * kW + x] != want[x < static_cast<uint32_t>(w) / 2];
+            for (uint32_t x = 0; x < static_cast<uint32_t>(w); ++x) bad += ((px[y * kW + x] ^ want[x < static_cast<uint32_t>(w) / 2]) & (g_rig.target_alpha ? ~0u : 0xffffffu)) != 0;
         check(ok && drawn && !bad, "%s: target %u level %u face %u, %u wrong pixels", g_where.c_str(), static_cast<uint32_t>(t.target), level, face, bad);
     }
 }
@@ -868,7 +882,7 @@ void test_render_to_texture(uint32_t rounds) {
 void expect_note(const char* name, const P::Texture* tex, const std::function<uint64_t()>& triangles, const std::function<void(P::State&, P::Fixed&)>& set) {
     auto f = std::make_unique<P::Fixed>();
     std::unique_ptr<P::State> st(new_state(*f));
-    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, kDepthAt);
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, g_rig.depth_at);
     plain_env(f->unit[0].env), st->blend[0].enable = true;
     if (tex) {
         f->unit[0].flags = abi::kPipeEnvEnable, st->tex[1][0].tex = *tex;

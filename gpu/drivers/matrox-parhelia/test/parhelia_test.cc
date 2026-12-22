@@ -191,7 +191,7 @@ static SimState g_sim;
 
 uint32_t sim_r32(uintptr_t, uint32_t reg) {
     if (reg == kRegFsSun90Fs2 || reg == kRegFsSun90Fs3) return g_sim.mmio[reg / 4u] | (1u << 24);
-    if (reg == kMmioIrqStatus) return kIrqVblankHead0;
+    if (reg == kMmioIrqStatus) return kIrqVblankHead0 | (kIrqVblankHead0 << 1);
     if (reg == kCursorUpdStatus) return kCursorUpdReady;
     return reg < sizeof(g_sim.mmio) ? g_sim.mmio[reg / 4u] : 0u;
 }
@@ -243,6 +243,24 @@ int main() {
         d.wb_cpu      = dma_ptr + (kRingBytes + kSecBytes + kVtxBytes) / 4u;
         d.wb_bus      = g_sim.dma_base_bus + kRingBytes + kSecBytes + kVtxBytes;
 
+        // VBIOS PInS ROM parser & cold-boot POST test
+        std::vector<uint8_t> rom(0x8000u, 0u);
+        rom[0] = 0x55u; rom[1] = 0xAAu;
+        const uint16_t pins_off = 0x0200u;
+        rom[0x7FFCu] = pins_off & 0xFFu; rom[0x7FFDu] = pins_off >> 8;
+        rom[pins_off + 0] = 0x2Eu; rom[pins_off + 1] = 0x41u; // ".A"
+        rom[pins_off + 2] = 0xC0u; rom[pins_off + 3] = 0x01u; // length 0x1C0
+        rom[pins_off + 4] = 0x00u; rom[pins_off + 5] = 0x08u; // PInS v8.0
+        rom[pins_off + 0x90u] = 0x09u;                        // board_id = 9
+        rom[pins_off + 0x19Cu] = 0x06u; rom[pins_off + 0x19Du] = 0x06u; // 0x1C50 = 0x606
+        rom[pins_off + 0x1B4u] = 0x02u; rom[pins_off + 0x1B5u] = 0x01u;
+        rom[pins_off + 0x1B6u] = 0x04u; rom[pins_off + 0x1B7u] = 0x03u; // P690 DDC pins
+        check(bios_parse(rom.data(), rom.size(), d.bios), "VBIOS PInS parsed");
+        check(d.bios.pins_valid && d.bios.pins_version == 0x0800u && d.bios.ddc_pin_ids_from_rom, "PInS fields valid");
+        uint8_t dscl = 0, dsda = 0;
+        check(bios_ddc_pins(d.bios, 0u, dscl, dsda) && dscl == 1u && dsda == 0u, "PInS DDC line 0 resolved");
+        check(bios_ddc_pins(d.bios, 1u, dscl, dsda) && dscl == 3u && dsda == 2u, "PInS DDC line 1 resolved");
+
         display_init(d);
         const bool is_orig = (chip.output_family == OutputFamily::kOriginal);
         const bool is_p690 = (chip.output_family == OutputFamily::kP690);
@@ -254,8 +272,14 @@ int main() {
         d.edid_digital = true;
 
         check(engine_init(d), "engine_init");
+        check(g_sim.mmio[0x1C50u / 4u] == 0x606u && g_sim.mmio[0x1C58u / 4u] == 0x40u, "VBIOS PInS cold POST applied");
         check(d.warp_ok && g_sim.warp_writes == 20u, "WARP microcode uploaded (3+5+5+7 insns)");
         check(hw_set_mode(&d.base, 1024u, 768u, 32u), "modeset 1024x768x32");
+        // Dual-head KMS test (head 1 independent mode + scanout)
+        check(hw_set_mode_head(d, 1u, 800u, 600u, 32u), "dual-head modeset head 1 (800x600x32)");
+        check(d.heads[1].enabled && g_sim.mmio[(kDcBase + kDcStride + kDcCtrl) / 4u] == 1u, "head 1 DC enabled");
+        check(hw_set_scanout_head(d, 1u, 8192u, true), "head 1 scanout vsync");
+        check(g_sim.mmio[(kDcBase + kDcStride + kDcStart) / 4u] == 8192u, "head 1 scanout offset");
         if (is_orig) {
             check(i2c::g_ch7301_regs[0x49u] == 0xDEu && i2c::g_ch7301_regs[0x48u] == 0x18u, "CH7301 TMDS powered on");
             check(g_sim.mmio[kRegDvoFormat2 / 4u] == 0x1Fu, "DVO1 format programmed");
@@ -381,33 +405,74 @@ int main() {
             fs_mod.imm.push(0x3F000000u); fs_mod.imm.push(0x3F800000u);
             Inst f0{}; f0.op = Op::kMul; f0.dst = Dst{File::kOutput, kMaskAll, true, 0, 0u};
             f0.src[0] = Src{File::kInput, kSwzId, false, false, 0, 0, 0u};
-            f0.src[1] = Src{File::kImm, kSwzId, false, false, 0, 0, 0u};
+            f0.src[1] = Src{File::kConst, kSwzId, false, false, 0, 0, 0u}; // Live FS UBO uniform!
             fs_mod.code.push(f0);
 
             auto* vs = pipe_shader_create(&d.base, vs_mod);
             auto* fs = pipe_shader_create(&d.base, fs_mod);
-            check(vs != nullptr && fs != nullptr, "Parhelia VS & FS shaders compiled");
+            check(vs != nullptr && fs != nullptr, "Parhelia VS & FS (with UBO) shaders compiled");
 
             abi::PipeCaps caps{};
             pipe_caps(&d.base, caps);
             check(caps.hw_level == static_cast<uint32_t>(abi::PipeLevel::kSm2), "Parhelia reports PipeLevel::kSm2");
 
+            // Tiled texture upload check
+            uint32_t tex_px[16 * 16];
+            for (uint32_t& px : tex_px) px = 0xFFAABBCCu;
+            check(hw_upload_tex(&d.base, 0x300000u, 64u, 64u, 0u, 0u, 16u, 16u, tex_px), "Parhelia tiled hw_upload_tex");
+
             gpu::pipe::State pst = st;
             pst.vs = vs; pst.fs = fs;
+            pst.color[0].samples = 4u; // Exercise FAA mode + FAA resolve pass!
             pst.vp = {0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f};
             const float cb0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+            const float fscb[4] = {0.5f, 0.5f, 0.5f, 1.0f};
             pst.cb[0][0].cpu = reinterpret_cast<const uint8_t*>(cb0);
             pst.cb[0][0].bytes = sizeof(cb0);
+            pst.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(fscb);
+            pst.cb[1][0].bytes = sizeof(fscb);
             gpu::pipe::Draw pdraw{};
             pdraw.prim = abi::PipePrim::kTriangles;
             pdraw.count = 3u;
             const uint32_t draws_before = g_sim.draws_exec;
-            check(pipe_draw(&d.base, pst, pdraw), "Parhelia programmable pipe_draw");
+            check(pipe_draw(&d.base, pst, pdraw), "Parhelia programmable pipe_draw (UBO + FAA)");
             hw_wait_idle(&d.base);
             check(!g_sim.framing_error && g_sim.draws_exec == draws_before + 1u, "programmable draw packet verified");
 
             pipe_shader_destroy(&d.base, vs);
             pipe_shader_destroy(&d.base, fs);
+
+            // Polynomial combiner optimization test: scale folding (x2) + 1-x invert + LRP fusion + RGB/A co-issue
+            Module poly_fs{};
+            poly_fs.stage = Stage::kFragment;
+            poly_fs.temps = 4u;
+            poly_fs.inputs.push(Io{Sem::kColor, 0u});
+            poly_fs.inputs.push(Io{Sem::kColor, 1u});
+            // imm[0] = (1,1,1,1), imm[1] = (2,2,2,2)
+            for (int k = 0; k < 4; ++k) poly_fs.imm.push(0x3F800000u);
+            for (int k = 0; k < 4; ++k) poly_fs.imm.push(0x40000000u);
+            // t0 = 1.0 - v0 (folded to invert mod, 0 slots)
+            Inst p0{}; p0.op = Op::kAdd; p0.dst = Dst{File::kTemp, 0x7u, false, 0, 0u};
+            p0.src[0] = Src{File::kImm, kSwzId, false, false, 0, 0, 0u};
+            p0.src[1] = Src{File::kInput, kSwzId, true, false, 0, 0, 0u};
+            // t1 = v0 * v1 (slot 0)
+            Inst p1{}; p1.op = Op::kMul; p1.dst = Dst{File::kTemp, 0x7u, false, 0, 1u};
+            p1.src[0] = Src{File::kInput, kSwzId, false, false, 0, 0, 0u};
+            p1.src[1] = Src{File::kInput, kSwzId, false, false, 0, 0, 1u};
+            // t2 = t1 * 2.0 (folded into slot 0 scale=x2!)
+            Inst p2{}; p2.op = Op::kMul; p2.dst = Dst{File::kOutput, 0x7u, true, 0, 0u};
+            p2.src[0] = Src{File::kTemp, kSwzId, false, false, 0, 0, 1u};
+            p2.src[1] = Src{File::kImm, kSwzId, false, false, 0, 0, 1u};
+            // out.a = mov(v0.a) (co-issued into slot 0 alpha half!)
+            Inst p3{}; p3.op = Op::kMov; p3.dst = Dst{File::kOutput, 0x8u, false, 0, 0u};
+            p3.src[0] = Src{File::kInput, kSwzId, false, false, 0, 0, 0u};
+            poly_fs.code.push(p0); poly_fs.code.push(p1); poly_fs.code.push(p2); poly_fs.code.push(p3);
+            auto* pfs = pipe_shader_create(&d.base, poly_fs);
+            check(pfs != nullptr, "Parhelia polynomial combiner FS compiled");
+            const auto* psh = reinterpret_cast<const ParheliaShader*>(pfs);
+            check(psh->comb.count == 1u && psh->comb.inst[0].rgb.scale == 1u && psh->comb.inst[0].alpha.used == 1u,
+                  "Parhelia folded 4 IR ops into 1 co-issued x2-scaled combiner slot");
+            pipe_shader_destroy(&d.base, pfs);
         }
 
         std::printf("[parhelia-sim] %-20s PASS (pkts=%u fills=%u blits=%u draws=%u verts=%u)\n",

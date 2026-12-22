@@ -137,12 +137,37 @@ constexpr uint32_t kHmcDdcGrant         = 1u << 1;
 // External DisplayPort transmitter I2C pages & registers (from m9_dp.h / m9_reg.h)
 constexpr uint8_t  kDpI2cAddrPage0      = 0x39u; // Main page (0x72 >> 1)
 constexpr uint8_t  kDpI2cAddrPage3      = 0x3Du; // Page 3    (0x7A >> 1)
-constexpr uint8_t  kDpTxMain            = 0x05u;
-constexpr uint8_t  kDpTxGate            = 0x08u;
+constexpr uint8_t  kDpTxMain            = 0x00u;
+constexpr uint8_t  kDpTxGate            = 0x0Au;
 constexpr uint8_t  kDpTxGateOn          = 0x00u;
-constexpr uint8_t  kDpTxStatus          = 0x0Du;
-constexpr uint8_t  kDpTxEvent           = 0x0Eu;
-constexpr uint8_t  kDpTxFault           = 0x0Fu;
+constexpr uint8_t  kDpTxFault           = 0x75u;
+constexpr uint8_t  kDpTxStatus          = 0x76u;
+constexpr uint8_t  kDpTxEvent           = 0x77u;
+constexpr uint32_t kRegPadGate          = 0x1CACu;
+constexpr uint32_t kDcXend2             = 0x0010u;
+constexpr uint32_t kDcOpaque            = 0x0064u;
+constexpr uint32_t kDcOpaqueVal         = 0x80010000u;
+
+constexpr uint32_t kMaxHeads            = 4u;
+
+struct M9xHeadBank {
+    uint32_t dc;
+    uint32_t dct;
+    uint32_t clksel;
+    uint32_t fs_reg;
+    uint32_t clk_sel;
+    uint32_t vblank_bit;
+    uint8_t  ddc_scl;
+    uint8_t  ddc_sda;
+    bool     half_page;
+};
+
+constexpr M9xHeadBank kHeadBanks[kMaxHeads] = {
+    {0x1800u, 0x1900u, 0x1C00u, kFsRegBase + 2u * 4u, 2u, 1u << 0, 0u, 1u, false},
+    {0x1A00u, 0x1B00u, 0x1C04u, kFsRegBase + 3u * 4u, 3u, 1u << 1, 2u, 3u, false},
+    {0x1880u, 0x1980u, 0x1C08u, kFsRegBase + 4u * 4u, 4u, 1u << 8, 4u, 5u, true},
+    {0x1A80u, 0x1B80u, 0x1C0Cu, kFsRegBase + 1u * 4u, 1u, 1u << 9, 6u, 7u, true},
+};
 constexpr uint8_t  kDpCapMaxRate        = 0x51u;
 constexpr uint8_t  kDpCapMaxLanes       = 0x52u;
 constexpr uint8_t  kDpDongle            = 0x5Cu;
@@ -275,11 +300,30 @@ inline void udelay(uint32_t us) {
 }
 
 // Memory sizing
-constexpr uint32_t kCmdRingBytes    = 64u * 1024u;
-constexpr uint32_t kFencePageBytes  = 4096u;
-constexpr uint32_t kRestoreBytes    = 0x181000u; // 1.5 MiB local restore pool
+constexpr uint32_t kCmdRingBytes     = 64u * 1024u;
+constexpr uint32_t kFencePageBytes   = 4096u;
+constexpr uint32_t kRestoreBytes     = 0x181000u; // 1.5 MiB local restore pool
 constexpr uint32_t kFillScratchBytes = 64u * 1024u;
-constexpr size_t   kMaxCpuVramBytes = 224ULL << 20; // BAR0 [0, 224M) identity view
+constexpr uint32_t kTransientView    = 0x16800u;  // Per-stream transient view (m9_triangle.c)
+constexpr uint32_t kTransientBytes   = 4u * kTransientView; // 4 transient streams
+constexpr uint32_t kRecordBytes      = 0x40000u;  // 256 KiB inter-pass FS split record buffer
+constexpr uint32_t kSysArenaBytes    = 0x4000u;   // System constants + linked 6c record + prog
+constexpr size_t   kMaxCpuVramBytes  = 224ULL << 20; // BAR0 [0, 224M) identity view
+
+struct M9xHead {
+    bool         enabled = false;
+    bool         dp_present = false;
+    bool         dp_trained = false;
+    bool         edid_valid = false;
+    uint8_t      dp_rate = 0;
+    uint8_t      dp_lanes = 0;
+    uint32_t     width = 0;
+    uint32_t     height = 0;
+    uint32_t     pitch = 0;
+    uint32_t     vram_off = 0;
+    EdidModeInfo edid_info{};
+    i2c::BitBang ddc{};
+};
 
 struct M9xDev {
     FbDev              base{};
@@ -288,6 +332,8 @@ struct M9xDev {
     bool               engine_ok = false;
     bool               hung = false;
     bool               state_2d_loaded = false;
+    bool               ctx_3d_init = false;
+    uint32_t           ddc_head = 0;
 
     // DMA command buffer & fence page
     uint32_t*          cmd_cpu = nullptr;
@@ -301,6 +347,9 @@ struct M9xDev {
     uint32_t           restore_vram = 0;
     uint32_t           cursor_vram = 0;
     uint32_t           fill_src_vram = 0;
+    uint32_t           transient_vram = 0;
+    uint32_t           record_vram = 0;
+    uint32_t           sys_vram = 0;
 
     uint32_t           token_hw = 0x10u; // steps by 0x10
     uint64_t           token_seq = 0u;
@@ -314,6 +363,7 @@ struct M9xDev {
     uint8_t            dp_rate = 0;
     uint8_t            dp_lanes = 0;
 
+    M9xHead            heads[kMaxHeads]{};
     EdidModeInfo       edid_info{};
     i2c::BitBang       ddc{};
 };
@@ -327,9 +377,12 @@ bool cmd_submit(M9xDev& d, bool wait);
 bool engine_init(M9xDev& d);
 bool engine_wait_idle(M9xDev& d);
 
-// Display / KMS / Cursor / DisplayPort (m9x_display.cc)
+// Display / KMS / Cursor / Quad-Head / DisplayPort (m9x_display.cc)
 void display_init(M9xDev& d);
+bool dp_train_head(M9xDev& d, uint32_t head, uint32_t pixel_khz);
 bool dp_train(M9xDev& d, uint32_t pixel_khz);
+bool hw_set_mode_head(M9xDev& d, uint32_t head, uint32_t width, uint32_t height, uint32_t depth);
+bool hw_set_scanout_head(M9xDev& d, uint32_t head, uint32_t vram_off, bool vsync);
 bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth);
 bool hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
 bool hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y);
@@ -352,6 +405,8 @@ uint64_t hw_fence(FbDev* self);
 bool hw_fence_passed(FbDev* self, uint64_t token);
 
 // 3D accel (m9x_3d.cc)
+bool ensure_3d_context(M9xDev& d);
+bool emit_m9x_raster_state(M9xDev& d, const gpu::pipe::State& st, uint32_t units);
 void pipe_caps(FbDev* self, abi::PipeCaps& caps);
 bool pipe_clear(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Clear& clear);
 bool draw_tris(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch);

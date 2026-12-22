@@ -612,7 +612,7 @@ void wait_for_work(hal::CpuId cpu) {
 }
 
 void shutdown_if_finished() {
-    if (g_seen_client_task && !any_client_alive() && !any_pending_service_msgs() && !any_server_runnable()) {
+    if (g_seen_client_task && !any_client_alive() && !any_pending_service_msgs() && !any_server_runnable() && !swap_has_pending_io()) {
         static bool started = false;
         if (started) { // another CPU is already shutting down
             kern_lock_release();
@@ -1070,6 +1070,7 @@ int32_t handle_affinity(Task* t, Task& target, const abi::Sqe& sqe, bool* should
 
 // Unmaps and frees the pages of all VMAs; the (empty) list keeps its storage.
 void free_task_vmas(Task& t, hal::AspaceId aspace) {
+    swap_drop_all(t);
     if (!g_hal || !g_hal->aspace_query_page || aspace == hal::kInvalidAspace) {
         t.vm.vmas.clear();
         return;
@@ -1447,6 +1448,21 @@ struct DynamicElfStage {
     ~DynamicElfStage() { release(); }
 };
 
+// A program loaded from memory has no module name: ps, pkill and status show the file name of argv[0].
+void name_from_argv0(char (&name)[32], const StrBlock& args) {
+    static constexpr char kDyn[] = "elf-exec";
+    for (size_t i = 0; i < sizeof(kDyn); ++i) name[i] = kDyn[i];
+    size_t i = 0;
+    while (!args.packed && i < args.len && StrBlock::space(args.s[i])) ++i;
+    size_t base = i;
+    for (; i < args.len && args.at(i) != '\0'; ++i)
+        if (args.s[i] == '/' && i + 1 < args.len && args.at(i + 1) != '\0') base = i + 1;
+    if (i == base) return;
+    size_t n = 0;
+    while (base + n < i && n + 1 < sizeof(name)) name[n] = args.s[base + n], ++n;
+    name[n] = '\0';
+}
+
 [[gnu::noinline]] bool spawn_elf_bytes(const hal::BootInfo& boot, uint32_t task_id, const char* name,
                      const uint8_t* elf_data, size_t elf_size, uint32_t caps,
                      bool is_server, hal::Word entry_arg, const Task* parent,
@@ -1616,8 +1632,6 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
         if (!staged) {
             return (sqe.len < 52) ? abi::kErrInval : abi::kErrNoMem;
         }
-        static constexpr char kDynName[] = "elf-exec";
-        for (size_t i = 0; i < sizeof(kDynName); ++i) name[i] = kDynName[i];
     } else {
         if (sqe.len == 0 || sqe.len >= 32) {
             return abi::kErrInval;
@@ -1633,6 +1647,7 @@ int32_t handle_spawn(Task* caller, const abi::Sqe& sqe) {
     const int32_t copy_rc = copy_spawn_args(sqe, packed_args, &process_of(caller).env, args_buf);
     if (copy_rc != abi::kErrOk) return copy_rc;
     const StrBlock args_blk{args_buf.data(), args_buf.size(), packed_args};
+    if (from_elf_buf) name_from_argv0(name, args_blk);
     const uint32_t new_id = new_task_id();
     const bool spawn_srv = (sqe.op_flags & abi::kSpawnServer) != 0;
     if (spawn_srv && (caller->caps & (kCapSuper | kCapServer)) == 0) {
@@ -1695,6 +1710,7 @@ void end_service(size_t i) {
     for (size_t k = g_lost_opens.size(); k-- > 0;)
         if (g_lost_opens[k].svc_idx == i) g_lost_opens.erase(k);
     svc.active = false;
+    swap_on_service_close(static_cast<uint32_t>(i));
     svc.free_queue();
     svc.late_notes.release();
     if (svc.polls) forget_readiness(static_cast<uint32_t>(i));
@@ -2190,6 +2206,10 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
                 }
             }
         }
+        if (!swap_clone_vmas(*parent, child)) {
+            reap_task(child);
+            return fork_failed("swapped pages", *parent);
+        }
     }
     // The result is written to the child's ring; that of a thread is in anonymous memory.
     for (hal::VirtAddr va = ring_pg0; va <= ring_pg1; va += page_sz) {
@@ -2257,8 +2277,6 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
         }
         elf_data = elf_stage.data;
         elf_size = sqe.len;
-        static constexpr char kDyn[] = "elf-exec";
-        for (size_t i = 0; i < sizeof(kDyn); ++i) name[i] = kDyn[i];
     } else {
         if (sqe.len == 0 || sqe.len >= sizeof(name)) return abi::kErrInval;
         if (!copy_from_user(name, static_cast<hal::VirtAddr>(sqe.addr), sqe.len)) return abi::kErrPerm;
@@ -2274,6 +2292,7 @@ int32_t handle_exec(Task* t, const abi::Sqe& sqe, hal::Word* entry_arg_out) {
     const int32_t copy_rc = copy_spawn_args(sqe, packed_args, &process_of(t).env, args_buf);
     if (copy_rc != abi::kErrOk) return copy_rc;
     const StrBlock args_blk{args_buf.data(), args_buf.size(), packed_args};
+    if (from_elf_buf) name_from_argv0(name, args_blk);
 
     const hal::VirtAddr pie_bias = g_boot->user_vbase + 0x40000 + (((t->id + 1u) & 7u) * 0x10000);
     kern_lock_release();

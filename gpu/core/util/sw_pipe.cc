@@ -132,9 +132,9 @@ bool Ctx::setup_targets() {
         for (uint32_t o = 0; fi && o < fi->outputs; ++o)
             if (ip::output(fsp, o).sem == Sem::kColor && ip::output(fsp, o).index == (fi->color0_all ? 0u : i)) out = o;
         const pipe::Blend& b = s.blend[i];
-        uint8_t all[16];
+        uint8_t all[16]; // whole pixels: bits of no channel (X) are kept
         Rt& r = rt[nrt];
-        chan_mask(cl, 0xf, all);
+        for (uint32_t k = 0; k < 16; ++k) all[k] = k < bpp ? 0xff : 0;
         chan_mask(cl, b.color_mask & 0xf, r.wmask);
         bool used = false, full = true;
         for (int k = 0; k < 16; ++k) used |= r.wmask[k] != 0, full &= r.wmask[k] == all[k];
@@ -474,7 +474,7 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     if (!setup_link() || !setup_vertex() || !setup_stage(vm, vsp, 0)) return false;
     if (gsp && !setup_stage(gm, gsp, pipe::kStageGs)) return false;
     if (tep && (!setup_stage(tcm, tcp, pipe::kStageTcs) || !setup_stage(tem, tep, pipe::kStageTes))) return false;
-    gm.set_emit([](void* c, uint32_t, bool end, uint32_t stream) { static_cast<Ctx*>(c)->emit(end, stream); }, this);
+    gm.set_emit([](void* c, uint32_t lanes, bool end, uint32_t stream) { if (lanes & 1) static_cast<Ctx*>(c)->emit(end, stream); }, this);
     // Hardware raster batches use the linked varyings, but never execute
     // the fragment program or need its texture and register storage here.
     if (fsp && !batch && !geom) {

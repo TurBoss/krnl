@@ -381,12 +381,6 @@ struct RadeonDev {
     uint32_t      pipe_stipple[32] = {};
 };
 
-// --- I2C Bit-Banged DDC2 / VESA EDID 1.3 Probing (GPIO_VGA_DDC 0x0060, GPIO_DVI_DDC 0x0064) ---
-struct RadeonDdcCtx {
-    uintptr_t mmio;
-    uintptr_t reg;
-};
-
 // Hardware state of one batch and the layout of its vertices
 struct RadeonDraw {
     Regs regs;
@@ -397,15 +391,10 @@ struct RadeonDraw {
 constexpr uint32_t kStateDwords = (kStateRegs + 33u + 3u) * 2u;
 
 extern RadeonDev g_radeon;
-extern const i2c::BitBangOps kRadeonDdcOps;
 
-uintptr_t radeon_dma_va_base();
 void radeon_invalidate_cache(RadeonDev* r);
 RadeonChipset radeon_classify(uint16_t dev_id);
 const char* radeon_chip_name(RadeonChipset c);
-void radeon_ddc_set(void* ctx, bool sda_hi, bool scl_hi);
-bool radeon_ddc_get_sda(void* ctx);
-bool radeon_ddc_get_scl(void* ctx);
 bool radeon_probe_edid(uintptr_t mmio, EdidModeInfo* out);
 void radeon_wait_fifo(uintptr_t mmio, uint32_t entries);
 void radeon_flush_caches_mmio(uintptr_t mmio);

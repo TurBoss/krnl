@@ -3,36 +3,24 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "radeon_internal.h"
+#include "drivers/amd-common/ddc_gpio.h"
 
 namespace fb::radeon {
 
 
-void radeon_ddc_set(void* ctx, bool sda_hi, bool scl_hi) {
-    // Active-low open-drain: EN=1 drives 0, EN=0 releases line high (pull-up).
-    const auto* c = static_cast<const RadeonDdcCtx*>(ctx);
-    uint32_t v = (1u << 24) | (1u << 25); // GPIO_MASK_0 | GPIO_MASK_1
-    if (!sda_hi) v |= (1u << 16);
-    if (!scl_hi) v |= (1u << 17);
-    w32(c->mmio, c->reg, v);
-}
+namespace {
+uint32_t ddc_read(void* io, uint32_t reg) { return r32(reinterpret_cast<uintptr_t>(io), reg); }
+void ddc_write(void* io, uint32_t reg, uint32_t v) { w32(reinterpret_cast<uintptr_t>(io), reg, v); }
+} // namespace
 
-bool radeon_ddc_get_sda(void* ctx) {
-    const auto* c = static_cast<const RadeonDdcCtx*>(ctx);
-    return (r32(c->mmio, c->reg) & (1u << 8)) != 0u;
-}
-
-bool radeon_ddc_get_scl(void* ctx) {
-    const auto* c = static_cast<const RadeonDdcCtx*>(ctx);
-    return (r32(c->mmio, c->reg) & (1u << 9)) != 0u; // GPIO_Y_1
-}
-
-// VGA connector DDC first, then the DVI DDC lines (as the Linux combios defaults for R100/RV100).
+// VGA connector DDC first, then the DVI DDC lines (as the Linux combios defaults for R100/RV100): data on pin 0, clock on 1
 bool radeon_probe_edid(uintptr_t mmio, EdidModeInfo* out) {
-    static constexpr uintptr_t kPorts[] = {kRegGpioVgaDdc, kRegGpioDviDdc};
-    for (const uintptr_t reg : kPorts) {
-        RadeonDdcCtx ctx{mmio, reg};
+    static constexpr uint32_t kPorts[] = {static_cast<uint32_t>(kRegGpioVgaDdc), static_cast<uint32_t>(kRegGpioDviDdc)};
+    for (const uint32_t reg : kPorts) {
+        amd_common::GpioPinDdc pins{ddc_read, ddc_write, reinterpret_cast<void*>(mmio), reg, 0, 1};
+        amd_common::gpio_pin_ddc_begin(pins);
         i2c::BitBang ddc;
-        edid_ddc_init(ddc, &kRadeonDdcOps, &ctx, reg == kRegGpioVgaDdc ? "radeon VGA DDC" : "radeon DVI DDC");
+        edid_ddc_init(ddc, &amd_common::kGpioPinDdcOps, &pins, reg == kRegGpioVgaDdc ? "radeon VGA DDC" : "radeon DVI DDC");
         const bool ok = edid_read(ddc.ad, out);
         w32(mmio, reg, 0u); // release both lines
         if (ok) return true;

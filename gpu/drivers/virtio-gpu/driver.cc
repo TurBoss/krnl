@@ -6,31 +6,6 @@
 
 namespace fb::virgl_drv {
 
-
-uintptr_t vgpu_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x00000010001B0000ULL);
-#else
-    return driver_fixed_va(0x101B0000U);
-#endif
-}
-
-uintptr_t vgpu_cursor_dma_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x00000010001A0000ULL);
-#else
-    return driver_fixed_va(0x101A0000U);
-#endif
-}
-
-uintptr_t vgpu_venus_dma_va() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x00000010001F0000ULL);
-#else
-    return driver_fixed_va(0x101F0000U);
-#endif
-}
-
 VirtioGpuDev g_vgpu{};
 
 // Waits until a virtqueue has used all buffers up to `avail`; a silent device is not waited for again
@@ -653,13 +628,14 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uintptr_t bar_va = abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx);
     d.cfg    = bar_va + pinfo.virtio.common_off;
     d.isr    = bar_va + pinfo.virtio.isr_off;
-    d.dma_va = vgpu_dma_va_base();
 
     // Keep the readback window separate from the control queue and command buffers.
-    uint64_t pa = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, d.dma_va, kOffReadback + kReadbackBytes, 0, 130);
+    uint64_t pa = 0, va = 0;
+    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, kOffReadback + kReadbackBytes, 0, 130);
     dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0) return nullptr;
+    dma_sqe.aux[1] = reinterpret_cast<uintptr_t>(&va);
+    if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0 || va == 0) return nullptr;
+    d.dma_va = static_cast<uintptr_t>(va);
     d.dma_pa = pa;
 
     // VirtIO 1.0 modern feature negotiation: require VIRTIO_F_VERSION_1 + VIRTIO_GPU_F_VIRGL.
@@ -705,12 +681,12 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     w16(d.cfg + 0x16, 1u);
     const uint16_t cur_max_q = r16(d.cfg + 0x18);
     if (cur_max_q >= 2u) {
-        uint64_t cur_pa = 0;
-        const uintptr_t cur_va = vgpu_cursor_dma_va();
-        abi::Sqe csqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, cur_va, 20480u, 0, 132);
+        uint64_t cur_pa = 0, cur_va = 0;
+        abi::Sqe csqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, 20480u, 0, 132);
         csqe.aux[0] = reinterpret_cast<uintptr_t>(&cur_pa);
-        if (usr::ring_call(ring, csqe) == 0 && cur_pa != 0) {
-            d.cur_dma_va = cur_va;
+        csqe.aux[1] = reinterpret_cast<uintptr_t>(&cur_va);
+        if (usr::ring_call(ring, csqe) == 0 && cur_pa != 0 && cur_va != 0) {
+            d.cur_dma_va = static_cast<uintptr_t>(cur_va);
             d.cur_dma_pa = cur_pa;
             d.cur_qsz    = (cur_max_q < 16u) ? cur_max_q : 16u;
             w16(d.cfg + 0x18, d.cur_qsz);

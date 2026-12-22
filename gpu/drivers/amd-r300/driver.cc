@@ -8,17 +8,6 @@
 
 namespace fb::r300 {
 
-
-uintptr_t r300_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x0000001000240000ULL);
-#elif defined(__i386__)
-    return driver_fixed_va(0x20080000U);
-#else
-    return driver_fixed_va(0x10240000U);
-#endif
-}
-
 R300Dev g_r300{};
 
 void r300_invalidate_cache(R300Dev* d) {
@@ -100,28 +89,6 @@ const char* r300_classify(uint16_t dev_id, R300Gen* out_gen) {
             *out_gen = R300Gen::kR300; return "amd-r300";
     }
 }
-
-// --- DDC2B I2C Bit-Bang Callbacks for EDID Probing ---
-void r300_ddc_set_lines(void* ctx, bool sda_hi, bool scl_hi) {
-    auto* d = static_cast<R300Dev*>(ctx);
-    if (d->is_r500) {
-        // AVIVO DC_GPIO_DDC1: bit 0 = SCL, bit 8 = SDA (active-low open-drain via EN)
-        w32(d, kRegDcGpioDdc1Mask, (1u << 0) | (1u << 8));
-        w32(d, kRegDcGpioDdc1A, 0u);
-        uint32_t en = 0u;
-        if (!scl_hi) en |= (1u << 0);
-        if (!sda_hi) en |= (1u << 8);
-        w32(d, kRegDcGpioDdc1En, en);
-    } else {
-        // Legacy GPIO_VGA_DDC (0x0060): mask 24/25, EN 16(SDA)/17(SCL)
-        uint32_t v = (1u << 24) | (1u << 25);
-        if (!sda_hi) v |= (1u << 16);
-        if (!scl_hi) v |= (1u << 17);
-        w32(d, kRegGpioVgaDdc, v);
-    }
-}
-
-const i2c::BitBangOps kR300DdcOps = {r300_ddc_set_lines, r300_ddc_get_sda, r300_ddc_get_scl};
 
 // --- FIFO, Cache Flush, CP PM4 Ring & IRQ Fence ---
 void r300_wait_fifo(R300Dev* d, uint32_t entries) {
@@ -428,11 +395,12 @@ FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     // Allocate DMA page for CP RPTR writeback (fallback to VRAM tail scratch)
-    uint64_t dma_pa = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, r300_dma_va_base(), kDmaWbBytes, 0, 143);
+    uint64_t dma_pa = 0, dma_va = 0;
+    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, kDmaWbBytes, 0, 143);
     dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_pa + kDmaWbBytes <= 0x100000000ULL) {
-        d.wb_va = r300_dma_va_base();
+    dma_sqe.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
+    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_va != 0 && dma_pa + kDmaWbBytes <= 0x100000000ULL) {
+        d.wb_va = static_cast<uintptr_t>(dma_va);
         d.wb_mc = static_cast<uint32_t>(dma_pa);
     } else {
         d.wb_va = vram_va + tail_base + kWbFallbackRel;
