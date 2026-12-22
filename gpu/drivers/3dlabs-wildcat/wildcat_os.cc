@@ -122,8 +122,8 @@ FbDev* probe_3dlabs_wildcat_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo)
 
     // without microcode the display works, without acceleration
     d.ucode = load_ucode(d) && engine_init(d);
-    d.base.hw_info = d.ucode ? "wildcat: 2D engine" : "wildcat: no microcode, display only";
     init_display(d);
+    d.base.hw_info = d.ga ? "wildcat: 2D and 3D engine" : d.ucode ? "wildcat: 2D engine" : "wildcat: no microcode, display only";
     if (start_display(d)) return &d.base;
     note(d, "no mode");
     return nullptr;
