@@ -220,6 +220,34 @@ void test_upload565() {
     }
 }
 
+// Texels written while a draw that samples the old ones is queued: the left half shows the first, the right the second
+void test_upload_queued() {
+    g_rig.open();
+    g_where = g_rig.name + ", upload behind a queued draw";
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB5G6R5Unorm, kColorAt);
+    replace_unit0(*st, *f, make_texture(PipeTexTarget::k2D, 8, 8, PipeFmt::kB5G6R5Unorm, 1, kTexAt));
+    const P::Texture& t = st->tex[1][0].tex;
+    const uint16_t c[2] = {static_cast<uint16_t>(rnd(0x8000)), static_cast<uint16_t>(0x8000 | rnd(0x8000))};
+    bool ok = true;
+    for (uint32_t i = 0; i < 2; ++i) {
+        const std::vector<uint16_t> px(64, c[i]);
+        ok &= dev()->pipe_tex_write(dev(), t, 0, 0, 0, 0, 8, 8, px.data());
+        std::vector<float> data;
+        const float tc[4][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {1, 1, 0}};
+        quad(data, 1, i * kW / 2.0f, (i + 1) * kW / 2.0f, kH, 0, ~0u, tc);
+        fb::tnl::Batch b;
+        b.data = data.data(), b.verts = 6, b.stride = 10, b.units = 1;
+        ok &= dev()->draw_tris(dev(), *st, b);
+    }
+    g_rig.finish();
+    const std::vector<uint32_t> px = pixels(st->color[0], true);
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < px.size(); ++i) bad += px[i] != c[i % kW >= kW / 2];
+    check(ok && !bad, "%s: %u pixels", g_where.c_str(), bad);
+}
+
 // Drawn to a level of a 565 texture and sampled by the next draw without a wait
 void test_rtt565(uint32_t rounds) {
     g_rig.open();
@@ -359,7 +387,10 @@ void test_2d_depths(uint32_t rounds) {
             const uint32_t at = 16 * rnd(100000), from = one_in(3) ? at : 16 * rnd(100000);
             uint32_t w = 1 + rnd(std::min(ppx, 600u)), h = 1 + rnd(120);
             if (op == 2) w = 8 * (1 + rnd(std::min(ppx, 600u) / 8));
-            const uint32_t x = rnd(ppx - w + 1), y = rnd(40), sx = rnd(ppx - w + 1), sy = rnd(40);
+            const uint32_t x = rnd(ppx - w + 1), y = rnd(40);
+            uint32_t sx = rnd(ppx - w + 1), sy = rnd(40);
+            if (at == from && rnd(2)) // moves by a few pixels and rows, where the strips of the blitter matter
+                sx = std::min(ppx - w, static_cast<uint32_t>(std::max(0, static_cast<int>(x) + static_cast<int>(rnd(41)) - 20))), sy = static_cast<uint32_t>(std::clamp(static_cast<int>(y + rnd(5)) - 2, 0, 39));
             const uint32_t mask = area == 4 ? ~0u : (1u << 8 * area) - 1, c = rnd(~0u) & mask, c2 = rnd(~0u) & mask;
             auto px_at = [&](std::vector<uint8_t>& v, uint32_t base, uint32_t xx, uint32_t yy) { return &v[base + yy * pitch + xx * area]; };
             const uint64_t d0 = at + uint64_t{y} * pitch, d1 = at + uint64_t{y + h} * pitch, s0 = from + uint64_t{sy} * pitch, s1 = from + uint64_t{sy + h} * pitch;
@@ -700,7 +731,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < kCards; ++i) {
         const auto k = static_cast<CardKind>(i);
         test_display(k), test_notes(k), test_combine(k, 2000);
-        open_card(k), test_upload565(), test_color_sum(), test_rtt565(rounds / 4 + 1), test_clear565(rounds / 4 + 1);
+        open_card(k), test_upload565(), test_upload_queued(), test_color_sum(), test_rtt565(rounds / 4 + 1), test_clear565(rounds / 4 + 1);
         test_2d_depths(rounds), test_tiles(rounds), test_fences(), test_show(), test_sys_take();
         test_pictures(rounds);
     }
