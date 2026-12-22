@@ -388,7 +388,7 @@ bool g_tile_scanout = false, g_tile_rt = true; // new colour buffers of clients 
 bool g_tile_tex = true;                        // new typed textures get it, where FbDev::linear_tex leaves the choice
 
 bool has_color_layout(const fb::FbDev* dev) {
-    return dev->pipe_draw && dev->color_layout && dev->color_show && dev->color_cpu_begin && dev->color_cpu_end;
+    return (dev->pipe_draw || dev->draw_tris) && dev->color_layout && dev->color_show && dev->color_cpu_begin && dev->color_cpu_end;
 }
 
 // The driver's layout of a colour buffer for its uses; false: linear rows
