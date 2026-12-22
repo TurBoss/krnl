@@ -623,7 +623,7 @@ void test_display(CardKind k) {
         for (uint32_t y = 0; y < m.h; y += 13)
             for (uint32_t x = 0; x < m.w; x += 11) bad += g_emu.shown(x, y, cpp) != 0;
         check(!bad && g_emu.base() == 0, "%s: %u pixels not cleared", g_where.c_str(), bad);
-        if (m.depth == 16) check(g_emu.dac[0xff][0] == 0xff && g_emu.dac[0x08][1] == I::expand(2, 6), "%s: gamma ramps", g_where.c_str());
+        if (m.depth == 16) check(g_emu.dac[0xff][0] == 0xff && g_emu.dac[0x08][1] == (fb::dac_ramp(16, 8) >> 8 & 255), "%s: gamma ramps", g_where.c_str());
     }
     g_where = g_rig.name + ", start address";
     g_i810.ring_on = false; // without the ring the CRTC start
