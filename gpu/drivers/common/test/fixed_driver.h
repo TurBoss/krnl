@@ -52,6 +52,10 @@ struct Rig {
     // where the windows' depth, the textures and a second surface of copies go, within the memory the card addresses
     uint32_t depth_at = kDepthAt, tex_at = kTexAt, second_at = 12 << 20;
     float subpixel = 8;         // steps of a pixel in vertex positions
+    // the card's own precision where its setup is coarser than GL's, each stated by the rig with its reason (0: none)
+    float edge_band = 0;   // pixels within this many rows or columns of a triangle's edges may differ
+    float texel_slack = 0; // texels (below 1) texture coordinates may be off: a neighbouring texel's colour is accepted
+    bool color_start = false; // colour starts of whole steps: logic ops (which turn one step into any) on exact colours
     bool in_range = false;      // vertices within FbDev::tnl_coord_min/max, as tnl keeps them, for setups that take no others
     bool tiled_color = false; // colour windows in the driver's layout (color_layout), read through color_read or a CPU view
     std::function<void(P::Surface&)> place; // moves a window's buffer where the card draws, as its hw_bo_place does
@@ -345,6 +349,15 @@ uint32_t distance(PipeFmt f, uint32_t a, uint32_t b) { // largest difference of 
     return d;
 }
 
+// Largest step between neighbouring texels of the waves of make_texture up to level `to` (in its smallest one), with the
+// quantization of the format's narrowest channel
+uint32_t texel_step(const P::Texture& t, uint32_t to) {
+    const P::FmtInfo& fi = P::fmt_info(t.fmt);
+    const uint32_t q = fi.bytes == 2 ? (t.fmt == PipeFmt::kB4G4R4A4Unorm ? 17 : 8) : fi.compressed ? 16 : 1;
+    const uint32_t l = std::min(to, t.levels - 1), side = std::max(std::min(t.width >> l, t.height > 1 ? t.height >> l : t.width >> l), 1u);
+    return std::min(255u, static_cast<uint32_t>(std::ceil(127.5 * 6.2831853 / side)) + q);
+}
+
 struct Triangles {
     std::vector<float> data;
     fb::tnl::Batch b;
@@ -369,7 +382,8 @@ void random_triangles(Triangles& t, uint32_t n, uint32_t units, const P::State& 
             const bool one = persp || flat_color; // the card has colours linear on the screen, the software pipe with perspective
             v.argb = one ? flat[0] : rnd(~0u) ^ rnd(~0u) << 9, v.spec = one ? flat[1] : rnd(~0u) ^ rnd(~0u) << 9;
             if (!sum) v.spec &= 0xff000000u;
-            if (extreme) v.argb = (flat[0] & 1 ? 255u << 24 : 0) | (flat[0] & 2 ? 255u << 16 : 0) | (flat[0] & 4 ? 255u << 8 : 0) | (flat[0] & 8 ? 255u : 0);
+            if (extreme) // exact colours, the secondary one too
+                v.argb = (flat[0] & 1 ? 255u << 24 : 0) | (flat[0] & 2 ? 255u << 16 : 0) | (flat[0] & 4 ? 255u << 8 : 0) | (flat[0] & 8 ? 255u : 0), v.spec &= 0xff000000u;
             float* o = &t.data[size_t{i * 3 + k} * t.b.stride];
             memcpy(o, &v, sizeof(v));
             for (uint32_t u = 0; u < t.b.units; ++u) {
@@ -652,7 +666,7 @@ void test_pictures(uint32_t rounds) {
         if (g_rig.scene) g_rig.scene(*st, *f);
         Triangles tri;
         const bool sum = f->frag_flags & abi::kPipeFragColorSum;
-        random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), units, *st, logic && c565, sum, false);
+        random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), units, *st, logic && (c565 || g_rig.color_start), sum, false);
         tri.b.fill = stipple || rnd(2);
         // the software has no stipple in this path: what it leaves out comes back from a copy
         const std::vector<uint32_t> before[2] = {pixels(st->color[0], false), pixels(st->zs, false)};
@@ -683,7 +697,24 @@ void test_pictures(uint32_t rounds) {
         std::vector<uint32_t> sw = pixels(col, false), sz = pixels(st->zs, false);
         uint64_t differ = 0, drawn = 0;
         uint32_t worst = 0, at = 0;
-        const uint32_t tol = static_cast<uint32_t>((c16 ? 18 : 3) * (logic ? 1 : scale) + (units ? 2 : 0)) * (b.enable && tri.b.verts > 40 ? 3 : b.enable ? 2 : 1);
+        uint32_t slack = 0; // texture coordinates off by a fraction of a texel: a neighbour, or a share of the step to it
+        for (uint32_t u = 0; u < g_rig.units && g_rig.texel_slack > 0; ++u) {
+            if (!(units >> u & 1)) continue;
+            const P::TexBinding& tb = st->tex[1][u];
+            const bool mip = tb.samp.mip != abi::PipeMipFilter::kNone;
+            const uint32_t step = texel_step(tb.tex, mip ? tb.tex.max_level : tb.tex.base_level);
+            const bool nearest = tb.samp.mag == abi::PipeFilter::kNearest || tb.samp.min == abi::PipeFilter::kNearest;
+            slack = std::max(slack, nearest ? step : static_cast<uint32_t>(std::ceil(step * g_rig.texel_slack)));
+        }
+        const uint32_t tol = static_cast<uint32_t>((c16 ? 18 : 3) * (logic ? 1 : scale) + (units ? 2 : 0) + slack) * (b.enable && tri.b.verts > 40 ? 3 : b.enable ? 2 : 1);
+        double band = 0; // pixels along the edges, within the window
+        for (uint32_t i = 0; i < tri.b.verts && g_rig.edge_band > 0; ++i) {
+            const float* p = &tri.data[size_t{i} * tri.b.stride];
+            const float* q = &tri.data[size_t{i % 3 == 2 ? i - 2 : i + 1} * tri.b.stride];
+            auto cx = [](float x) { return std::clamp(x, 0.0f, static_cast<float>(kW)); };
+            auto cy = [](float y) { return std::clamp(y, 0.0f, static_cast<float>(kH)); };
+            band += g_rig.edge_band * (std::fabs(cx(q[0]) - cx(p[0])) + std::fabs(cy(q[1]) - cy(p[1])) + 1);
+        }
         for (uint32_t i = 0; i < kW * kH; ++i) {
             const uint32_t y = i / kW, row = st->rs.flags & abi::kPipeRsFragCoordLowerLeft ? kH - 1 - y : y;
             if (stipple && !(st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1)) sw[i] = before[0][i], sz[i] = before[1][i];
@@ -694,7 +725,7 @@ void test_pictures(uint32_t rounds) {
         ++t.scenes;
         if (inexact && twice) continue; // the first drawing left another stencil value for the second
         t.drawn += drawn, t.differ += differ;
-        if (!check(differ <= 12 + drawn / 200, "%s: %lu of %lu pixels differ, by up to %u (%u, %u), tolerance %u", g_where.c_str(), static_cast<unsigned long>(differ),
+        if (!check(differ <= 12 + drawn / 200 + static_cast<uint64_t>(band), "%s: %lu of %lu pixels differ, by up to %u (%u, %u), tolerance %u", g_where.c_str(), static_cast<unsigned long>(differ),
                    static_cast<unsigned long>(drawn), worst, at % kW, at / kW, tol) && g_fail < 12) {
             printf("  card %08x software %08x, depth %08x %08x; format %u units %u fog %u sum %u alpha %u blend %d %u %u %u logic %d %u mask %x depth %d %d %u stencil %d stipple %d tris %u\n",
                    hw[at], sw[at], hz[at], sz[at], static_cast<uint32_t>(col.fmt), units, static_cast<uint32_t>(f->fog), f->frag_flags, static_cast<uint32_t>(f->alpha_func), b.enable,
@@ -873,7 +904,10 @@ void test_render_to_texture(uint32_t rounds) {
         const std::vector<uint32_t> px = pixels(st->color[0], true);
         uint32_t bad = 0;
         for (uint32_t y = 0; y < static_cast<uint32_t>(h); ++y)
-            for (uint32_t x = 0; x < static_cast<uint32_t>(w); ++x) bad += ((px[y * kW + x] ^ want[x < static_cast<uint32_t>(w) / 2]) & (g_rig.target_alpha ? ~0u : 0xffffffu)) != 0;
+            for (uint32_t x = 0; x < static_cast<uint32_t>(w); ++x) { // the edge between the halves may lie edge_band off
+                const bool near = g_rig.edge_band > 0 && std::fabs(static_cast<float>(x) + 0.5f - w / 2) < g_rig.edge_band + 0.5f;
+                bad += ((px[y * kW + x] ^ want[x < static_cast<uint32_t>(w) / 2]) & (g_rig.target_alpha ? ~0u : 0xffffffu)) && !near;
+            }
         check(ok && drawn && !bad, "%s: target %u level %u face %u, %u wrong pixels", g_where.c_str(), static_cast<uint32_t>(t.target), level, face, bad);
     }
 }
