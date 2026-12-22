@@ -321,12 +321,6 @@ void aspace_switch(hal::AspaceId id) {
     if (id != 0 && !g_aspaces.get(id)) return;
     g_current_aspace = id;
     srmmu_wr(kSrmmuRegCtx, id);
-    // Mask all Slavio IRQs and stop/ack CPU0 timer left active by OpenBIOS.
-    mmio_w32(kSysIntBase + 0x0Cu, 0xFFFFFFFFu);
-    mmio_w32(0x71D00000u, 0u);
-    (void)mmio_r32(0x71D00000u);
-    mmio_w32(0x71E00004u, 0xFFFFFFFFu);
-    (void)mmio_r32(kSysTimerBase + 0u);
 }
 
 void phys_write(hal::PhysAddr pa, const void* src, size_t len) {

@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Minimal static ELF32 big-endian SPARC (EM_SPARC) linker for krnl."""
+"""Minimal ELF32 big-endian SPARC (EM_SPARC) static & dynamic/PIC linker for krnl."""
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 
+import os
 import struct
 import sys
 
 EM_SPARC = 2
 ET_EXEC = 2
+ET_DYN = 3
 PT_LOAD = 1
+PT_DYNAMIC = 2
+PT_INTERP = 3
+PT_TLS = 7
 SHT_PROGBITS = 1
 SHT_SYMTAB = 2
 SHT_RELA = 4
@@ -20,9 +25,58 @@ SHF_TLS = 0x400
 STB_LOCAL = 0
 STB_GLOBAL = 1
 STB_WEAK = 2
+STT_TLS = 6
 SHN_UNDEF = 0
 SHN_ABS = 0xFFF1
 SHN_COMMON = 0xFFF2
+
+# SPARC32 relocations
+R_SPARC_NONE = 0
+R_SPARC_32 = 3
+R_SPARC_WDISP30 = 7
+R_SPARC_WDISP22 = 8
+R_SPARC_HI22 = 9
+R_SPARC_22 = 10
+R_SPARC_13 = 11
+R_SPARC_LO10 = 12
+R_SPARC_GOT10 = 13
+R_SPARC_GOT13 = 14
+R_SPARC_GOT22 = 15
+R_SPARC_PC10 = 16
+R_SPARC_PC22 = 17
+R_SPARC_WPLT30 = 18
+R_SPARC_COPY = 19
+R_SPARC_GLOB_DAT = 20
+R_SPARC_JMP_SLOT = 21
+R_SPARC_RELATIVE = 22
+R_SPARC_UA32 = 23
+R_SPARC_TLS_IE_HI22 = 67
+R_SPARC_TLS_IE_LO10 = 68
+R_SPARC_TLS_IE_LD = 69
+R_SPARC_TLS_IE_ADD = 71
+R_SPARC_TLS_LE_HIX22 = 72
+R_SPARC_TLS_LE_LOX10 = 73
+R_SPARC_TLS_TPOFF32 = 78
+
+# Dynamic tags
+DT_NULL = 0
+DT_NEEDED = 1
+DT_PLTRELSZ = 2
+DT_HASH = 4
+DT_STRTAB = 5
+DT_SYMTAB = 6
+DT_RELA = 7
+DT_RELASZ = 8
+DT_RELAENT = 9
+DT_STRSZ = 10
+DT_SYMENT = 11
+DT_SONAME = 14
+DT_PLTREL = 20
+DT_JMPREL = 23
+DT_INIT_ARRAY = 25
+DT_FINI_ARRAY = 26
+DT_INIT_ARRAYSZ = 27
+DT_FINI_ARRAYSZ = 28
 
 def align_up(v, a):
     if a <= 1:
@@ -32,6 +86,16 @@ def align_up(v, a):
 def get_cstr(buf, off):
     end = buf.find(b"\x00", off)
     return buf[off:end].decode("latin1") if end != -1 else buf[off:].decode("latin1")
+
+def elf_hash(name_bytes):
+    h = 0
+    for b in name_bytes:
+        h = ((h << 4) + b) & 0xFFFFFFFF
+        g = h & 0xF0000000
+        if g:
+            h ^= g >> 24
+        h &= ~g & 0xFFFFFFFF
+    return h
 
 class Section:
     __slots__ = ("obj_id", "idx", "name", "sh_type", "flags", "align", "size", "data", "relas", "vaddr", "alive")
@@ -133,6 +197,10 @@ def main():
     out_path = ""
     inputs = []
     gc_sections = False
+    is_shared = False
+    is_pie = False
+    soname = ""
+    interp = ""
     i = 0
     while i < len(args):
         a = args[i]
@@ -140,6 +208,18 @@ def main():
             script = args[i + 1]; i += 2
         elif a == "-o":
             out_path = args[i + 1]; i += 2
+        elif a == "-shared":
+            is_shared = True; i += 1
+        elif a == "-pie":
+            is_pie = True; i += 1
+        elif a.startswith("--soname="):
+            soname = a.split("=", 1)[1]; i += 1
+        elif a in ("--soname", "-soname"):
+            soname = args[i + 1]; i += 2
+        elif a.startswith("--dynamic-linker="):
+            interp = a.split("=", 1)[1]; i += 1
+        elif a in ("--dynamic-linker", "-dynamic-linker"):
+            interp = args[i + 1]; i += 2
         elif a in ("-z", "-e", "-m"):
             i += 2
         elif a == "--gc-sections":
@@ -149,13 +229,19 @@ def main():
         else:
             inputs.append(a); i += 1
 
-    is_kernel = "sun4m" in script or "linker.ld" in script
+    is_dyn = is_shared or is_pie
+    is_kernel = (not is_dyn) and ("sun4m" in script or "linker.ld" in script)
 
     objs = []
     archives = []
+    needed_libs = []
     for p in inputs:
         if p.endswith(".a"):
             archives.append(parse_archive(p))
+        elif p.endswith(".so") or ".so." in os.path.basename(p):
+            base = os.path.basename(p)
+            if base not in needed_libs:
+                needed_libs.append(base)
         else:
             with open(p, "rb") as f:
                 objs.append(ObjFile(len(objs), p, f.read()))
@@ -166,12 +252,11 @@ def main():
         for sname, sval, ssz, bind, stype, shndx in o.syms:
             if bind in (STB_GLOBAL, STB_WEAK) and shndx != SHN_UNDEF and sname:
                 if sname not in defined or bind == STB_GLOBAL:
-                    defined[sname] = (o, sval, ssz, bind, shndx)
+                    defined[sname] = (o, sval, ssz, bind, stype, shndx)
 
     for o in objs:
         register_obj(o)
 
-    # Pre-index archive members by defined global/weak symbols.
     arch_used = [set() for _ in archives]
     arch_index = []
     for ai, members in enumerate(archives):
@@ -186,12 +271,12 @@ def main():
                         idx_map[sname] = mi
         arch_index.append((parsed, idx_map))
 
-    # Built-in linker symbols
     linker_syms = {
         "_kernel_start", "_bss_start", "_bss_end", "_stack_bottom", "_stack_top",
         "_trap_stack_bottom", "_trap_stack_top", "_kernel_end",
         "__init_array_start", "__init_array_end", "__fini_array_start", "__fini_array_end",
         "__tdata_start", "__tdata_end", "__tbss_end", "__user_image_end",
+        "_GLOBAL_OFFSET_TABLE_",
     }
 
     changed = True
@@ -221,15 +306,15 @@ def main():
     for o in objs:
         for si, (sname, sval, ssz, bind, stype, shndx) in enumerate(o.syms):
             if shndx == SHN_COMMON and sname:
-                if sname in defined and defined[sname][4] != SHN_COMMON:
+                if sname in defined and defined[sname][5] != SHN_COMMON:
                     continue
                 sec = Section(o.obj_id, len(o.sections), f".bss.common.{sname}", SHT_NOBITS, SHF_ALLOC | SHF_WRITE, max(sval, 4), ssz, b"")
                 o.sections.append(sec)
                 o.syms[si] = (sname, 0, ssz, bind, stype, sec.idx)
-                defined[sname] = (o, 0, ssz, bind, sec.idx)
+                defined[sname] = (o, 0, ssz, bind, stype, sec.idx)
 
-    # GC sections if requested.
-    if gc_sections:
+    # GC sections if requested (never GC exported globals in -shared).
+    if gc_sections and not is_shared:
         roots = []
         for o in objs:
             for s in o.sections:
@@ -238,7 +323,7 @@ def main():
                    s.name.startswith(".ctors") or s.name.startswith(".dtors"):
                     roots.append(s)
         if "_start" in defined:
-            o, _, _, _, shndx = defined["_start"]
+            o, _, _, _, _, shndx = defined["_start"]
             if shndx < len(o.sections):
                 roots.append(o.sections[shndx])
         work = list(roots)
@@ -250,7 +335,7 @@ def main():
             for _, sym_idx, _, _ in cur.relas:
                 sname, sval, ssz, bind, stype, shndx = co.syms[sym_idx]
                 if bind != STB_LOCAL and sname in defined:
-                    to, _, _, _, tsh = defined[sname]
+                    to, _, _, _, _, tsh = defined[sname]
                     if tsh < len(to.sections) and not to.sections[tsh].alive:
                         to.sections[tsh].alive = True
                         work.append(to.sections[tsh])
@@ -300,8 +385,122 @@ def main():
     buckets["init_array"].sort(key=lambda s: s.name)
     buckets["fini_array"].sort(key=lambda s: s.name)
 
+    # Pre-scan dynamic relocations to size .dynsym, .dynstr, .hash, .got, .plt, .rela.dyn, .rela.plt.
+    dynsyms = []        # list of (name, bind, stype, defined_tuple_or_None)
+    dynsym_map = {}     # name -> index (>= 1)
+    got_slots = {}      # key -> slot_index (4 bytes each)
+    got_order = []      # list of (kind, key, info)
+    plt_slots = {}      # name -> stub_index (16 bytes each)
+    plt_order = []      # list of name
+    data_relas_n = 0
+
+    if is_dyn:
+        def ensure_dynsym(sname, bind=STB_GLOBAL, stype=0):
+            if sname in dynsym_map:
+                return dynsym_map[sname]
+            idx = len(dynsyms) + 1
+            dynsym_map[sname] = idx
+            d = defined.get(sname)
+            if d is not None:
+                dynsyms.append((sname, d[3], d[4], d))
+            else:
+                dynsyms.append((sname, bind, stype, None))
+            return idx
+
+        # Export all defined global/weak symbols from live sections.
+        for sname, d in defined.items():
+            o, sval, ssz, bind, stype, shndx = d
+            if shndx == SHN_ABS or (shndx < len(o.sections) and o.sections[shndx].alive):
+                ensure_dynsym(sname, bind, stype)
+
+        for o in objs:
+            for s in o.sections:
+                if not s.alive or s.data is None or not s.relas:
+                    continue
+                for r_off, sym_idx, r_type, r_addend in s.relas:
+                    if r_type == R_SPARC_NONE:
+                        continue
+                    sname, sval, ssz, bind, stype, shndx = o.syms[sym_idx]
+                    is_ext = (bind != STB_LOCAL and sname not in defined and sname not in linker_syms)
+                    if is_ext:
+                        ensure_dynsym(sname, bind, stype)
+
+                    if r_type in (R_SPARC_GOT10, R_SPARC_GOT13, R_SPARC_GOT22):
+                        if bind != STB_LOCAL and sname:
+                            key = ("glob", sname)
+                            if key not in got_slots:
+                                got_slots[key] = len(got_order)
+                                if sname not in linker_syms:
+                                    ensure_dynsym(sname, bind, stype)
+                                got_order.append(("glob", sname, None))
+                        else:
+                            key = ("loc", o.obj_id, shndx, sval + r_addend)
+                            if key not in got_slots:
+                                got_slots[key] = len(got_order)
+                                got_order.append(("loc", key, (o, shndx, sval + r_addend)))
+                    elif r_type in (R_SPARC_TLS_IE_HI22, R_SPARC_TLS_IE_LO10):
+                        if bind != STB_LOCAL and sname:
+                            key = ("tls_glob", sname)
+                            if key not in got_slots:
+                                got_slots[key] = len(got_order)
+                                ensure_dynsym(sname, bind, STT_TLS)
+                                got_order.append(("tls_glob", sname, None))
+                        else:
+                            key = ("tls_loc", o.obj_id, shndx, sval + r_addend)
+                            if key not in got_slots:
+                                got_slots[key] = len(got_order)
+                                got_order.append(("tls_loc", key, (o, shndx, sval + r_addend)))
+                    elif r_type == R_SPARC_WPLT30:
+                        if is_ext:
+                            if sname not in plt_slots:
+                                plt_slots[sname] = len(plt_order)
+                                plt_order.append(sname)
+                    elif r_type in (R_SPARC_32, R_SPARC_UA32):
+                        if s.flags & SHF_ALLOC:
+                            data_relas_n += 1
+
+        # Build .dynstr and .hash now (sizes are fixed before layout).
+        dynstr = bytearray(b"\x00")
+        dynstr_map = {"": 0}
+        def add_dynstr(text):
+            if text in dynstr_map:
+                return dynstr_map[text]
+            off = len(dynstr)
+            dynstr.extend(text.encode("latin1") + b"\x00")
+            dynstr_map[text] = off
+            return off
+
+        needed_offs = [add_dynstr(lib) for lib in needed_libs]
+        soname_off = add_dynstr(soname) if soname else 0
+        dynsym_name_offs = [add_dynstr(sn) for sn, _, _, _ in dynsyms]
+
+        nchain = len(dynsyms) + 1
+        nbucket = max(1, nchain // 2)
+        hash_buckets = [0] * nbucket
+        hash_chains = [0] * nchain
+        for idx, (sn, _, _, _) in enumerate(dynsyms, start=1):
+            b = elf_hash(sn.encode("latin1")) % nbucket
+            hash_chains[idx] = hash_buckets[b]
+            hash_buckets[b] = idx
+        hash_data = bytearray(struct.pack(">II", nbucket, nchain))
+        for v in hash_buckets:
+            hash_data.extend(struct.pack(">I", v))
+        for v in hash_chains:
+            hash_data.extend(struct.pack(">I", v))
+
+        interp_data = (interp.encode("latin1") + b"\x00") if interp else b""
+        dynsym_size = (len(dynsyms) + 1) * 16
+        rela_dyn_count = len(got_order) + data_relas_n
+        rela_dyn_size = rela_dyn_count * 12
+        rela_plt_size = len(plt_order) * 12
+        got_size = max(4, len(got_order) * 4)
+        plt_size = len(plt_order) * 16
+        dyn_entries_max = len(needed_offs) + 20
+        dynamic_size = dyn_entries_max * 8
+
+    # Layout virtual addresses.
     sym_vals = {}
-    base_va = 0x00004000 if is_kernel else 0x10000000
+    base_va = 0x00004000 if is_kernel else (0x00000000 if is_dyn else 0x10000000)
     cur = base_va
     if is_kernel:
         sym_vals["_kernel_start"] = cur
@@ -316,47 +515,100 @@ def main():
             cur += s.size
         return start, cur
 
-    text_start = cur
-    place(buckets["boot"], 4)
-    if is_kernel and buckets["traptable"]:
-        place(buckets["traptable"], 4096)
-    place(buckets["text"], 4)
-    text_end = cur
+    if is_dyn:
+        # Place ELF header + phdrs at vaddr 0 in the first R segment, then metadata, then text, then RW(+X if plt).
+        # Reserve 4096 bytes for ELF header + program headers at vaddr 0.
+        ro_start = 0
+        cur = 4096
+        interp_va = cur
+        cur += len(interp_data)
+        cur = align_up(cur, 4)
+        hash_va = cur
+        cur += len(hash_data)
+        cur = align_up(cur, 4)
+        dynsym_va = cur
+        cur += dynsym_size
+        dynstr_va = cur
+        cur += len(dynstr)
+        cur = align_up(cur, 4)
+        rela_dyn_va = cur
+        cur += rela_dyn_size
+        rela_plt_va = cur
+        cur += rela_plt_size
+        place(buckets["rodata"], 4)
+        ro_end = cur
 
-    cur = align_up(cur, 4096)
-    ro_start = cur
-    place(buckets["rodata"], 4)
-    sym_vals["__init_array_start"], sym_vals["__init_array_end"] = place(buckets["init_array"], 4)
-    sym_vals["__fini_array_start"], sym_vals["__fini_array_end"] = place(buckets["fini_array"], 4)
-    ro_end = cur
-
-    cur = align_up(cur, 4096)
-    rw_start = cur
-    place(buckets["data"], 4)
-    sym_vals["__tdata_start"], sym_vals["__tdata_end"] = place(buckets["tdata"], 64)
-    _, sym_vals["__tbss_end"] = place(buckets["tbss"], 1)
-    rw_file_end = sym_vals["__tdata_end"]
-
-    cur = align_up(cur, 4096)
-    sym_vals["_bss_start"], sym_vals["_bss_end"] = place(buckets["bss"], 4)
-    if is_kernel:
-        cur = align_up(cur, 16)
-        sym_vals["_bss_end"] = cur
-        sym_vals["_stack_bottom"] = cur
-        cur += 32768
-        sym_vals["_stack_top"] = cur
-        sym_vals["_trap_stack_bottom"] = cur
-        cur += 32768
-        sym_vals["_trap_stack_top"] = cur
         cur = align_up(cur, 4096)
-        sym_vals["_kernel_end"] = cur
-    else:
+        text_start = cur
+        place(buckets["boot"], 4)
+        place(buckets["text"], 4)
+        text_end = cur
+
+        cur = align_up(cur, 4096)
+        rw_start = cur
+        # Put .plt first in RWX (or RW) segment so ld.so can patch JMP_SLOT stubs.
+        plt_va = cur
+        cur += plt_size
+        cur = align_up(cur, 4)
+        dynamic_va = cur
+        cur += dynamic_size
+        cur = align_up(cur, 4)
+        got_va = cur
+        sym_vals["_GLOBAL_OFFSET_TABLE_"] = got_va
+        cur += got_size
+        sym_vals["__init_array_start"], sym_vals["__init_array_end"] = place(buckets["init_array"], 4)
+        sym_vals["__fini_array_start"], sym_vals["__fini_array_end"] = place(buckets["fini_array"], 4)
+        place(buckets["data"], 4)
+        sym_vals["__tdata_start"], sym_vals["__tdata_end"] = place(buckets["tdata"], 64)
+        _, sym_vals["__tbss_end"] = place(buckets["tbss"], 1)
+        rw_file_end = sym_vals["__tdata_end"]
+
+        cur = align_up(cur, 4096)
+        sym_vals["_bss_start"], sym_vals["_bss_end"] = place(buckets["bss"], 4)
         sym_vals["__user_image_end"] = cur
-    rw_mem_end = cur
+        rw_mem_end = cur
+    else:
+        text_start = cur
+        place(buckets["boot"], 4)
+        if is_kernel and buckets["traptable"]:
+            place(buckets["traptable"], 4096)
+        place(buckets["text"], 4)
+        text_end = cur
+
+        cur = align_up(cur, 4096)
+        ro_start = cur
+        place(buckets["rodata"], 4)
+        sym_vals["__init_array_start"], sym_vals["__init_array_end"] = place(buckets["init_array"], 4)
+        sym_vals["__fini_array_start"], sym_vals["__fini_array_end"] = place(buckets["fini_array"], 4)
+        ro_end = cur
+
+        cur = align_up(cur, 4096)
+        rw_start = cur
+        place(buckets["data"], 4)
+        sym_vals["__tdata_start"], sym_vals["__tdata_end"] = place(buckets["tdata"], 64)
+        _, sym_vals["__tbss_end"] = place(buckets["tbss"], 1)
+        rw_file_end = sym_vals["__tdata_end"]
+
+        cur = align_up(cur, 4096)
+        sym_vals["_bss_start"], sym_vals["_bss_end"] = place(buckets["bss"], 4)
+        if is_kernel:
+            cur = align_up(cur, 16)
+            sym_vals["_bss_end"] = cur
+            sym_vals["_stack_bottom"] = cur
+            cur += 32768
+            sym_vals["_stack_top"] = cur
+            sym_vals["_trap_stack_bottom"] = cur
+            cur += 32768
+            sym_vals["_trap_stack_top"] = cur
+            cur = align_up(cur, 4096)
+            sym_vals["_kernel_end"] = cur
+        else:
+            sym_vals["__user_image_end"] = cur
+        rw_mem_end = cur
 
     # Compute final symbol values.
     global_addr = dict(sym_vals)
-    for sname, (o, sval, ssz, bind, shndx) in defined.items():
+    for sname, (o, sval, ssz, bind, stype, shndx) in defined.items():
         if shndx == SHN_ABS:
             global_addr[sname] = sval
         elif shndx < len(o.sections):
@@ -365,19 +617,57 @@ def main():
     tls_total = align_up(sym_vals["__tbss_end"] - sym_vals["__tdata_start"], 64)
     tdata_start = sym_vals["__tdata_start"]
 
+    # Build dynamic relocations and GOT/PLT contents when is_dyn.
+    rela_dyn = bytearray()
+    rela_plt = bytearray()
+    got_data = bytearray(got_size) if is_dyn else None
+    plt_data = bytearray(plt_size) if is_dyn else None
+
+    if is_dyn:
+        for slot_i, (kind, key, info) in enumerate(got_order):
+            slot_va = got_va + slot_i * 4
+            if kind == "glob":
+                sname = key
+                if sname in linker_syms:
+                    val = sym_vals[sname]
+                    rela_dyn.extend(struct.pack(">IIi", slot_va, R_SPARC_RELATIVE, val))
+                else:
+                    dsym = dynsym_map[sname]
+                    rela_dyn.extend(struct.pack(">IIi", slot_va, (dsym << 8) | R_SPARC_GLOB_DAT, 0))
+            elif kind == "loc":
+                o, shndx, off_val = info
+                target = (o.sections[shndx].vaddr + off_val) if shndx < len(o.sections) else off_val
+                rela_dyn.extend(struct.pack(">IIi", slot_va, R_SPARC_RELATIVE, target))
+            elif kind == "tls_glob":
+                sname = key
+                dsym = dynsym_map[sname]
+                rela_dyn.extend(struct.pack(">IIi", slot_va, (dsym << 8) | R_SPARC_TLS_TPOFF32, 0))
+            elif kind == "tls_loc":
+                o, shndx, off_val = info
+                target = (o.sections[shndx].vaddr + off_val) - tdata_start
+                rela_dyn.extend(struct.pack(">IIi", slot_va, R_SPARC_TLS_TPOFF32, target))
+
+        for stub_i, sname in enumerate(plt_order):
+            stub_va = plt_va + stub_i * 16
+            # Fill stub with nops; ld.so patches sethi/jmpl/nop via R_SPARC_JMP_SLOT.
+            struct.pack_into(">IIII", plt_data, stub_i * 16, 0x01000000, 0x01000000, 0x01000000, 0x01000000)
+            dsym = dynsym_map[sname]
+            rela_plt.extend(struct.pack(">IIi", stub_va, (dsym << 8) | R_SPARC_JMP_SLOT, 0))
+
     # Apply relocations.
     for o in objs:
         for s in o.sections:
             if not s.alive or s.data is None or not s.relas:
                 continue
             for r_off, sym_idx, r_type, r_addend in s.relas:
-                if r_type == 0:
+                if r_type == R_SPARC_NONE:
                     continue
                 sname, sval, ssz, bind, stype, shndx = o.syms[sym_idx]
+                is_ext = (bind != STB_LOCAL and sname not in global_addr)
                 if bind != STB_LOCAL and sname in global_addr:
                     S = global_addr[sname]
                 elif shndx == SHN_UNDEF:
-                    if bind == STB_WEAK:
+                    if bind == STB_WEAK or is_dyn:
                         S = 0
                     else:
                         raise RuntimeError(f"undefined symbol '{sname}' referenced by {o.name}:{s.name}")
@@ -388,50 +678,82 @@ def main():
                 P = s.vaddr + r_off
                 A = r_addend
 
-                if r_type in (3, 23):  # R_SPARC_32, R_SPARC_UA32
-                    struct.pack_into(">I", s.data, r_off, (S + A) & 0xFFFFFFFF)
-                elif r_type == 7:  # R_SPARC_WDISP30
+                if r_type in (R_SPARC_32, R_SPARC_UA32):
+                    if is_dyn:
+                        if is_ext:
+                            dsym = dynsym_map[sname]
+                            rela_dyn.extend(struct.pack(">IIi", P, (dsym << 8) | r_type, A))
+                        else:
+                            rela_dyn.extend(struct.pack(">IIi", P, R_SPARC_RELATIVE, (S + A) & 0xFFFFFFFF))
+                        struct.pack_into(">I", s.data, r_off, 0)
+                    else:
+                        struct.pack_into(">I", s.data, r_off, (S + A) & 0xFFFFFFFF)
+                elif r_type == R_SPARC_WDISP30:
                     w, = struct.unpack_from(">I", s.data, r_off)
                     disp = ((S + A - P) >> 2) & 0x3FFFFFFF
                     struct.pack_into(">I", s.data, r_off, (w & 0xC0000000) | disp)
-                elif r_type == 8:  # R_SPARC_WDISP22
+                elif r_type == R_SPARC_WPLT30:
+                    target = (plt_va + plt_slots[sname] * 16) if (is_dyn and is_ext) else (S + A)
+                    w, = struct.unpack_from(">I", s.data, r_off)
+                    disp = ((target - P) >> 2) & 0x3FFFFFFF
+                    struct.pack_into(">I", s.data, r_off, (w & 0xC0000000) | disp)
+                elif r_type == R_SPARC_WDISP22:
                     w, = struct.unpack_from(">I", s.data, r_off)
                     disp = ((S + A - P) >> 2) & 0x003FFFFF
                     struct.pack_into(">I", s.data, r_off, (w & 0xFFC00000) | disp)
-                elif r_type == 9:  # R_SPARC_HI22
+                elif r_type == R_SPARC_HI22:
                     w, = struct.unpack_from(">I", s.data, r_off)
                     struct.pack_into(">I", s.data, r_off, (w & 0xFFC00000) | (((S + A) >> 10) & 0x003FFFFF))
-                elif r_type == 10:  # R_SPARC_22
+                elif r_type == R_SPARC_22:
                     w, = struct.unpack_from(">I", s.data, r_off)
                     struct.pack_into(">I", s.data, r_off, (w & 0xFFC00000) | ((S + A) & 0x003FFFFF))
-                elif r_type == 11:  # R_SPARC_13
+                elif r_type == R_SPARC_13:
                     w, = struct.unpack_from(">I", s.data, r_off)
                     struct.pack_into(">I", s.data, r_off, (w & 0xFFFFE000) | ((S + A) & 0x00001FFF))
-                elif r_type == 12:  # R_SPARC_LO10
+                elif r_type == R_SPARC_LO10:
                     w, = struct.unpack_from(">I", s.data, r_off)
                     struct.pack_into(">I", s.data, r_off, (w & 0xFFFFFC00) | ((S + A) & 0x000003FF))
-                elif r_type == 16:  # R_SPARC_PC10
+                elif r_type in (R_SPARC_GOT10, R_SPARC_GOT13, R_SPARC_GOT22):
+                    key = ("glob", sname) if (bind != STB_LOCAL and sname) else ("loc", o.obj_id, shndx, sval + r_addend)
+                    G = got_slots[key] * 4
+                    w, = struct.unpack_from(">I", s.data, r_off)
+                    if r_type == R_SPARC_GOT10:
+                        struct.pack_into(">I", s.data, r_off, (w & 0xFFFFFC00) | (G & 0x000003FF))
+                    elif r_type == R_SPARC_GOT13:
+                        struct.pack_into(">I", s.data, r_off, (w & 0xFFFFE000) | (G & 0x00001FFF))
+                    else:
+                        struct.pack_into(">I", s.data, r_off, (w & 0xFFC00000) | ((G >> 10) & 0x003FFFFF))
+                elif r_type == R_SPARC_PC10:
                     w, = struct.unpack_from(">I", s.data, r_off)
                     struct.pack_into(">I", s.data, r_off, (w & 0xFFFFFC00) | ((S + A - P) & 0x000003FF))
-                elif r_type == 17:  # R_SPARC_PC22
+                elif r_type == R_SPARC_PC22:
                     w, = struct.unpack_from(">I", s.data, r_off)
                     struct.pack_into(">I", s.data, r_off, (w & 0xFFC00000) | (((S + A - P) >> 10) & 0x003FFFFF))
-                elif r_type == 72:  # R_SPARC_TLS_LE_HIX22
+                elif r_type in (R_SPARC_TLS_IE_HI22, R_SPARC_TLS_IE_LO10):
+                    key = ("tls_glob", sname) if (bind != STB_LOCAL and sname) else ("tls_loc", o.obj_id, shndx, sval + r_addend)
+                    G = got_slots[key] * 4
+                    w, = struct.unpack_from(">I", s.data, r_off)
+                    if r_type == R_SPARC_TLS_IE_HI22:
+                        struct.pack_into(">I", s.data, r_off, (w & 0xFFC00000) | ((G >> 10) & 0x003FFFFF))
+                    else:
+                        struct.pack_into(">I", s.data, r_off, (w & 0xFFFFFC00) | (G & 0x000003FF))
+                elif r_type in (R_SPARC_TLS_IE_LD, R_SPARC_TLS_IE_ADD):
+                    pass
+                elif r_type == R_SPARC_TLS_LE_HIX22:
                     tpoff = (S + A - tdata_start) - tls_total
                     w, = struct.unpack_from(">I", s.data, r_off)
                     struct.pack_into(">I", s.data, r_off, (w & 0xFFC00000) | (((~tpoff) >> 10) & 0x003FFFFF))
-                elif r_type == 73:  # R_SPARC_TLS_LE_LOX10
+                elif r_type == R_SPARC_TLS_LE_LOX10:
                     tpoff = (S + A - tdata_start) - tls_total
                     w, = struct.unpack_from(">I", s.data, r_off)
                     struct.pack_into(">I", s.data, r_off, (w & 0xFFFFE000) | ((tpoff & 0x3FF) | 0x1C00))
                 else:
                     raise RuntimeError(f"unsupported SPARC32 reloc type {r_type} in {o.name}:{s.name}")
 
-    entry = global_addr.get("_start", base_va)
+    entry = global_addr.get("_start", base_va) if not is_shared else 0
 
-    # Emit ELF32 big-endian executable.
+    # Emit ELF32 big-endian output.
     if is_kernel:
-        # Single RWX PT_LOAD segment at 0x00004000 (p_paddr = 0xF0004000 for QEMU sun4m).
         hdr_size = 4096
         file_sz = rw_file_end - base_va
         mem_sz = rw_mem_end - base_va
@@ -448,8 +770,121 @@ def main():
         phdr = struct.pack(">IIIIIIII", PT_LOAD, hdr_size, base_va, paddr, file_sz, mem_sz, 7, 4096)
         img[0:52] = ehdr
         img[52:84] = phdr
+    elif is_dyn:
+        # Assemble .dynsym and .dynamic
+        dynsym_data = bytearray(16)  # index 0 = STN_UNDEF
+        for (sn, bind, stype, d), name_off in zip(dynsyms, dynsym_name_offs):
+            if d is None:
+                st_val, st_size, st_shndx = 0, 0, SHN_UNDEF
+            else:
+                o, sval, ssz, _, _, shndx = d
+                st_size = ssz
+                if stype == STT_TLS:
+                    st_val = (o.sections[shndx].vaddr + sval) - tdata_start
+                    st_shndx = 1
+                elif shndx == SHN_ABS:
+                    st_val, st_shndx = sval, SHN_ABS
+                else:
+                    st_val, st_shndx = o.sections[shndx].vaddr + sval, 1
+            dynsym_data.extend(struct.pack(">IIIBBH", name_off, st_val & 0xFFFFFFFF, st_size, (bind << 4) | (stype & 0xF), 0, st_shndx))
+
+        dyn_entries = []
+        for noff in needed_offs:
+            dyn_entries.append((DT_NEEDED, noff))
+        if soname:
+            dyn_entries.append((DT_SONAME, soname_off))
+        dyn_entries.append((DT_HASH, hash_va))
+        dyn_entries.append((DT_STRTAB, dynstr_va))
+        dyn_entries.append((DT_SYMTAB, dynsym_va))
+        dyn_entries.append((DT_STRSZ, len(dynstr)))
+        dyn_entries.append((DT_SYMENT, 16))
+        if len(rela_dyn) > 0:
+            dyn_entries.append((DT_RELA, rela_dyn_va))
+            dyn_entries.append((DT_RELASZ, len(rela_dyn)))
+            dyn_entries.append((DT_RELAENT, 12))
+        if len(rela_plt) > 0:
+            dyn_entries.append((DT_JMPREL, rela_plt_va))
+            dyn_entries.append((DT_PLTRELSZ, len(rela_plt)))
+            dyn_entries.append((DT_PLTREL, DT_RELA))
+        init_sz = sym_vals["__init_array_end"] - sym_vals["__init_array_start"]
+        if init_sz > 0:
+            dyn_entries.append((DT_INIT_ARRAY, sym_vals["__init_array_start"]))
+            dyn_entries.append((DT_INIT_ARRAYSZ, init_sz))
+        fini_sz = sym_vals["__fini_array_end"] - sym_vals["__fini_array_start"]
+        if fini_sz > 0:
+            dyn_entries.append((DT_FINI_ARRAY, sym_vals["__fini_array_start"]))
+            dyn_entries.append((DT_FINI_ARRAYSZ, fini_sz))
+        dyn_entries.append((DT_NULL, 0))
+        dynamic_data = bytearray()
+        for tag, val in dyn_entries:
+            dynamic_data.extend(struct.pack(">II", tag, val & 0xFFFFFFFF))
+
+        # Segment 0 (R): vaddr 0..ro_end (file offset 0..ro_end)
+        # Segment 1 (RX): text_start..text_end
+        # Segment 2 (RWX if plt else RW): rw_start..rw_mem_end
+        ro_buf = bytearray(ro_end)
+        ro_buf[interp_va:interp_va + len(interp_data)] = interp_data
+        ro_buf[hash_va:hash_va + len(hash_data)] = hash_data
+        ro_buf[dynsym_va:dynsym_va + len(dynsym_data)] = dynsym_data
+        ro_buf[dynstr_va:dynstr_va + len(dynstr)] = dynstr
+        ro_buf[rela_dyn_va:rela_dyn_va + len(rela_dyn)] = rela_dyn
+        ro_buf[rela_plt_va:rela_plt_va + len(rela_plt)] = rela_plt
+        for s in buckets["rodata"]:
+            if s.data:
+                ro_buf[s.vaddr:s.vaddr + len(s.data)] = s.data
+
+        text_fsz = text_end - text_start
+        text_buf = bytearray(text_fsz)
+        for bn in ("boot", "text"):
+            for s in buckets[bn]:
+                if s.data:
+                    rel = s.vaddr - text_start
+                    text_buf[rel:rel + len(s.data)] = s.data
+
+        rw_fsz = rw_file_end - rw_start
+        rw_msz = rw_mem_end - rw_start
+        rw_buf = bytearray(rw_fsz)
+        rw_buf[plt_va - rw_start:plt_va - rw_start + len(plt_data)] = plt_data
+        rw_buf[dynamic_va - rw_start:dynamic_va - rw_start + len(dynamic_data)] = dynamic_data
+        rw_buf[got_va - rw_start:got_va - rw_start + len(got_data)] = got_data
+        for bn in ("init_array", "fini_array", "data", "tdata"):
+            for s in buckets[bn]:
+                if s.data:
+                    rel = s.vaddr - rw_start
+                    rw_buf[rel:rel + len(s.data)] = s.data
+
+        text_foff = align_up(len(ro_buf), 4096)
+        rw_foff = align_up(text_foff + len(text_buf), 4096)
+        img = bytearray(rw_foff + len(rw_buf))
+        img[0:len(ro_buf)] = ro_buf
+        img[text_foff:text_foff + len(text_buf)] = text_buf
+        img[rw_foff:rw_foff + len(rw_buf)] = rw_buf
+
+        phdrs = []
+        phdrs.append(struct.pack(">IIIIIIII", PT_LOAD, 0, 0, 0, len(ro_buf), len(ro_buf), 4, 4096))
+        if text_fsz > 0:
+            phdrs.append(struct.pack(">IIIIIIII", PT_LOAD, text_foff, text_start, text_start, text_fsz, text_fsz, 5, 4096))
+        rw_flags = 7 if plt_size > 0 else 6
+        phdrs.append(struct.pack(">IIIIIIII", PT_LOAD, rw_foff, rw_start, rw_start, rw_fsz, rw_msz, rw_flags, 4096))
+        if interp_data:
+            phdrs.append(struct.pack(">IIIIIIII", PT_INTERP, interp_va, interp_va, interp_va, len(interp_data), len(interp_data), 4, 1))
+        dyn_foff = rw_foff + (dynamic_va - rw_start)
+        phdrs.append(struct.pack(">IIIIIIII", PT_DYNAMIC, dyn_foff, dynamic_va, dynamic_va, len(dynamic_data), len(dynamic_data), 6, 4))
+        tls_memsz = sym_vals["__tbss_end"] - sym_vals["__tdata_start"]
+        if tls_memsz > 0:
+            tls_filesz = sym_vals["__tdata_end"] - sym_vals["__tdata_start"]
+            tls_foff = rw_foff + (sym_vals["__tdata_start"] - rw_start)
+            phdrs.append(struct.pack(">IIIIIIII", PT_TLS, tls_foff, sym_vals["__tdata_start"], sym_vals["__tdata_start"], tls_filesz, tls_memsz, 4, 64))
+
+        ehdr = struct.pack(">4sBBBBB7sHHIIIIIHHHHHH",
+                           b"\x7fELF", 1, 2, 1, 0, 0, b"\x00" * 7,
+                           ET_DYN, EM_SPARC, 1, entry, 52, 0, 0, 52, 32, len(phdrs), 0, 0, 0)
+        img[0:52] = ehdr
+        po = 52
+        for ph in phdrs:
+            img[po:po + 32] = ph
+            po += 32
     else:
-        # Three PT_LOAD segments: RX (.text), R (.rodata), RW (.data/.tdata/.tbss/.bss).
         segs = [
             (text_start, text_end - text_start, text_end - text_start, 5, ("boot", "text")),
             (ro_start, ro_end - ro_start, ro_end - ro_start, 4, ("rodata", "init_array", "fini_array")),

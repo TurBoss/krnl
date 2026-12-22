@@ -771,7 +771,7 @@ endif
 
 IMAGE_DIR := build/$(ARCH)/image
 EXT2_SIZE_MIB := 32
-ifeq ($(filter sparc sparc64,$(ARCH)),)
+ifneq ($(ARCH),sparc64)
 EXT2_SHARED_LIBS := build/$(ARCH)/libc.so build/$(ARCH)/libGL.so build/$(ARCH)/libSDL.so build/$(ARCH)/libfoo.so build/$(ARCH)/libbar.so
 EXT2_DYN_BINS := $(USER_DIR)/dltest.elf
 else

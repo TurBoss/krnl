@@ -1188,6 +1188,48 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
         }
         default: break;
     }
+#elif defined(__sparc__) && !defined(__arch64__)
+    switch (r_type) {
+        case 22u: // R_SPARC_RELATIVE
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
+            return true;
+        case 3u:  // R_SPARC_32
+        case 20u: // R_SPARC_GLOB_DAT
+        case 23u: { // R_SPARC_UA32
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 21u: { // R_SPARC_JMP_SLOT (patch 12-byte SPARC32 PLT stub: sethi %hi(t),%g1; jmpl %g1+%lo(t),%g0; nop)
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            const uint32_t target = static_cast<uint32_t>(static_cast<intptr_t>(s) + A);
+            auto* insn = reinterpret_cast<uint32_t*>(where);
+            insn[0] = 0x03000000u | ((target >> 10) & 0x3FFFFFu);
+            insn[1] = 0x81C06000u | (target & 0x3FFu);
+            insn[2] = 0x01000000u;
+            asm volatile("flush %0; flush %1; flush %2" : : "r"(insn), "r"(insn + 1), "r"(insn + 2) : "memory");
+            return true;
+        }
+        case 19u: { // R_SPARC_COPY
+            uintptr_t s = 0;
+            const ElfSym* sym = nullptr;
+            if (!resolve(true, &s, nullptr, &sym)) return false;
+            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
+            return true;
+        }
+        case 78u: { // R_SPARC_TLS_TPOFF32
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            *where = static_cast<uintptr_t>((sm ? sm->tls_offset : 0) + sv + A);
+            return true;
+        }
+        default: break;
+    }
 #elif defined(__mips__)
     switch (r_type) {
         case 3u: { // R_MIPS_REL32
