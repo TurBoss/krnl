@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // g++ -O2 -g -std=c++20 -Wall -Wextra -fsanitize=address,undefined -Igpu -Ii2c -Iinclude -Iuser gpu/drivers/sis-common/test/sis_common_test.cc gpu/drivers/sis-common/sis.cc gpu/drivers/common/mode.cc -o objs/sis_common_test
 #include "drivers/sis-common/sis.h"
+#include "drivers/sis-common/test/ports.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +15,8 @@ void free(void* p) { ::free(p); }
 } // namespace usr
 
 using namespace fb;
+using fb::sis::test::Ports;
+using fb::sis::test::io_for;
 
 namespace {
 
@@ -22,70 +25,6 @@ void check(bool ok, const char* what, long got = 0, long want = 0) {
     if (ok) return;
     ++g_fail;
     std::printf("FAIL %s: got 0x%lx want 0x%lx\n", what, got, want);
-}
-
-// Relocated VGA port file: SR/CR/GR/attribute arrays, DAC, misc, the SR05 password and SR11 DDC lines
-struct Ports {
-    uint8_t sr[256]{}, cr[256]{}, gr[256]{}, ar[32]{}, dac[256 * 3]{}, misc = 0;
-    uint8_t sr_i = 0, cr_i = 0, gr_i = 0, ar_i = 0, dac_i = 0, dac_c = 0;
-    bool ar_flip = false, unlocked = false, retrace = false;
-    bool sda_in = true; // what the monitor drives
-    uint32_t writes = 0;
-};
-
-uint8_t port_in(void* ctx, uintptr_t a) {
-    auto& p = *static_cast<Ports*>(ctx);
-    switch (a - 0x1040) {
-    case vga::kSrIdx + 1:
-        if (p.sr_i == 0x05) return p.unlocked ? sis::kUnlocked : 0x21;
-        if (p.sr_i == 0x11) return static_cast<uint8_t>((p.sr[0x11] & ~2u) | ((p.sr[0x11] & 2u) && p.sda_in ? 2u : 0u));
-        return p.unlocked ? p.sr[p.sr_i] : 0;
-    case vga::kCrIdx + 1: return p.cr[p.cr_i];
-    case vga::kGrIdx + 1: return p.gr[p.gr_i];
-    case vga::kAttrR: return p.ar[p.ar_i & 0x1f];
-    case vga::kMiscR: return p.misc;
-    case vga::kInStat:
-        p.ar_flip = false;
-        p.retrace = !p.retrace;
-        return p.retrace ? 8 : 0;
-    }
-    return 0xff;
-}
-
-void port_out(void* ctx, uintptr_t a, uint8_t v) {
-    auto& p = *static_cast<Ports*>(ctx);
-    ++p.writes;
-    switch (a - 0x1040) {
-    case vga::kSrIdx: p.sr_i = v; break;
-    case vga::kSrIdx + 1:
-        if (p.sr_i == 0x05) p.unlocked = v == sis::kUnlockKey;
-        else if (p.unlocked) p.sr[p.sr_i] = v;
-        break;
-    case vga::kCrIdx: p.cr_i = v; break;
-    case vga::kCrIdx + 1:
-        if (p.cr_i <= 7 && (p.cr[0x11] & 0x80)) break; // CR0-7 protected
-        p.cr[p.cr_i] = v;
-        break;
-    case vga::kGrIdx: p.gr_i = v; break;
-    case vga::kGrIdx + 1: p.gr[p.gr_i] = v; break;
-    case vga::kAttr:
-        if (!p.ar_flip) p.ar_i = v;
-        else p.ar[p.ar_i & 0x1f] = v;
-        p.ar_flip = !p.ar_flip;
-        break;
-    case vga::kMiscW: p.misc = v; break;
-    case vga::kDacWIdx: p.dac_i = v, p.dac_c = 0; break;
-    case vga::kDacData:
-        p.dac[p.dac_i * 3 + p.dac_c] = v;
-        if (++p.dac_c == 3) p.dac_c = 0, ++p.dac_i;
-        break;
-    }
-}
-
-vga::Io io_for(Ports& p) {
-    vga::Io io;
-    io.ctx = &p, io.base = 0x1000 + sis::kRelIo3c0, io.in = port_in, io.out = port_out;
-    return io;
 }
 
 void test_vclk() {
