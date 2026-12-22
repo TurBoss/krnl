@@ -30,6 +30,11 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendMatrox, abi::kPciDevMatrox2164W_AGP, probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatrox1064SG,    probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatrox1064SG_2,  probe_matrox_mga_pci},
+    {abi::kPciVend3dfx,   abi::kPciDev3dfxBanshee,     probe_3dfx_voodoo_pci},
+    {abi::kPciVend3dfx,   abi::kPciDev3dfxVelocity,    probe_3dfx_voodoo_pci},
+    {abi::kPciVend3dfx,   abi::kPciDev3dfxVoodoo3,     probe_3dfx_voodoo_pci},
+    {abi::kPciVend3dfx,   abi::kPciDev3dfxVoodoo4,     probe_3dfx_voodoo_pci},
+    {abi::kPciVend3dfx,   abi::kPciDev3dfxVoodoo5,     probe_3dfx_voodoo_pci},
     {abi::kPciVendRendition, abi::kPciDevRenditionV2x00, probe_rendition_verite_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxParhelia512, probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxParhelia8x,  probe_matrox_parhelia_pci},
@@ -37,6 +42,15 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendMatrox, abi::kPciDevMatroxParheliaLx2, probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxP690,        probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxM9x,         probe_matrox_m9x_pci},
+    {abi::kPciVendS3, abi::kPciDevS3Virge, probe_s3_virge_pci},
+    {abi::kPciVendS3, abi::kPciDevS3VirgeVx, probe_s3_virge_pci},
+    {abi::kPciVendS3, abi::kPciDevS3VirgeDxGx, probe_s3_virge_pci},
+    {abi::kPciVendS3, abi::kPciDevS3VirgeGx2, probe_s3_virge_pci},
+    {abi::kPciVendS3, abi::kPciDevS3VirgeMx, probe_s3_virge_pci},
+    {abi::kPciVendS3, abi::kPciDevS3VirgeMxPlus, probe_s3_virge_pci},
+    {abi::kPciVendS3, abi::kPciDevS3VirgeMxPlusMv, probe_s3_virge_pci},
+    {abi::kPciVendS3, abi::kPciDevS3Trio3d, probe_s3_virge_pci},
+    {abi::kPciVendS3, abi::kPciDevS3Trio3d2x, probe_s3_virge_pci},
     {abi::kPciVendS3, abi::kPciDevS3Savage3D, probe_s3_savage_pci},
     {abi::kPciVendS3, abi::kPciDevS3Savage3DMv, probe_s3_savage_pci},
     {abi::kPciVendS3, abi::kPciDevS3Savage4, probe_s3_savage_pci},
@@ -217,6 +231,7 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     const uint32_t pnv_dev = parse_hex_n(ln + 13, 4);
     if (parse_hex_n(ln + 8, 4) == 0x8086 && (pnv_dev == 0xa001 || pnv_dev == 0xa011)) q.aux[1] = 1u << 2;
     if (probe == probe_amd_juniper_pci) q.aux[1] = 1u; // BAR0 VRAM only. BAR2 holds device registers.
+    if (probe == probe_3dfx_voodoo_pci) q.aux[1] = 1u << 1; // BAR0 registers, BAR1 the frame buffer with the ring
     const auto pid = static_cast<uint32_t>(usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 108)));
     // Fails when another process drives the function. Its owner keeps bus mastering when an earlier driver ends late.
     if (usr::pci_bind(ring, ln, "gpu-srv", pid) < 0) return nullptr;
