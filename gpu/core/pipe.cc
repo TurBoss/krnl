@@ -43,6 +43,7 @@ constexpr FmtInfo kFmt[] = {
     {16, 4, kUnorm, true, false}, {16, 4, kUnorm, true, false, true},                          // ETC2 RGBA8, sRGB
     {8, 1, kUnorm, true, false},  {8, 1, kSnorm, true, false},                                 // EAC R11
     {16, 2, kUnorm, true, false}, {16, 2, kSnorm, true, false},                                // EAC RG11
+    {3, 3, kUnorm, false, false}, {1, 3, kUnorm, false, false},                                // B8G8R8, B2G3R3
 };
 static_assert(sizeof(kFmt) / sizeof(kFmt[0]) == static_cast<size_t>(PipeFmt::kCount));
 
@@ -51,12 +52,15 @@ uint32_t mip(uint32_t v, uint32_t l) { return (v >> l) ? (v >> l) : 1; }
 // Texture formats packing components below byte granularity
 bool packed32(PipeFmt f) { return f == PipeFmt::kR10G10B10A2Uint || f == PipeFmt::kR11G11B10Float || f == PipeFmt::kR9G9B9E5Float; }
 
+// Colour formats of 24 and 8 bpp screens: textures and targets, never vertex data
+bool screen_only(PipeFmt f) { return f == PipeFmt::kB8G8R8Unorm || f == PipeFmt::kB2G3R3Unorm; }
+
 } // namespace
 
 const FmtInfo& fmt_info(PipeFmt f) { return kFmt[f < PipeFmt::kCount ? static_cast<uint32_t>(f) : 0]; }
 
 bool fmt_is_texture(PipeFmt f) {
-    if (f > PipeFmt::kNone && f <= PipeFmt::kBc3Unorm) return true;
+    if ((f > PipeFmt::kNone && f <= PipeFmt::kBc3Unorm) || screen_only(f)) return true;
     if (f >= PipeFmt::kCount || f == PipeFmt::kS8Uint) return false; // kS8Uint only views a depth/stencil texture
     if (packed32(f)) return true;
     // vertex-only: three whole components and scaled formats
@@ -82,7 +86,7 @@ bool fmt_is_vertex(PipeFmt f) {
     if (f == PipeFmt::kNone || f >= PipeFmt::kCount || f == PipeFmt::kS8Uint) return false;
     const FmtInfo& i = fmt_info(f);
     return !i.compressed && i.kind != kDepth && f != PipeFmt::kB5G6R5Unorm && f != PipeFmt::kB4G4R4A4Unorm &&
-           f != PipeFmt::kB5G5R5A1Unorm && (!packed32(f) || f == PipeFmt::kR11G11B10Float);
+           f != PipeFmt::kB5G5R5A1Unorm && !screen_only(f) && (!packed32(f) || f == PipeFmt::kR11G11B10Float);
 }
 
 uint64_t level_bytes(PipeFmt f, uint32_t width, uint32_t height, uint32_t l) {

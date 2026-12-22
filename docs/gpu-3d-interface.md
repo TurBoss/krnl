@@ -534,6 +534,41 @@ The sizes are estimates from nv-tesla and amd-gcn (compilers of 2700 and 3300 li
 
 Before and after: Quake timedemo on every card at hand, gltest, glsuite.
 
+## Screen depths
+
+The screen can have 8, 15, 16, 24 or 32 bits per pixel. A driver declares and sets them in `gpu/drivers/fb_drv.h`:
+
+| Depth | `FbDev::fmt` | `bpp` | Bytes |
+|---|---|---|---|
+| 8 | `Fmt2d::kRgb332`: red in bits 7..5, green 4..2, blue 1..0, TrueColor through a fixed palette | 8 | 1 |
+| 15 | `kXrgb1555` | 16 | 2 |
+| 16 | `kRgb565` | 16 | 2 |
+| 24 | `kRgb888`, packed bytes B, G, R | 24 | 3 |
+| 32 | `kXrgb8888` (default) | 32 | 4 |
+
+- **`depths`:** the depths `hw_set_mode` takes, as `kDepth8 | kDepth15 | kDepth16 | kDepth24 | kDepth32`. The default is
+  `kDepth32` only.
+- **`hw_set_mode(dev, width, height, depth)`:** programs the CRTC and DAC for one of them and sets `width`, `height`,
+  `pitch` and `set_depth(depth)`, which fills in `fmt` and `bpp`. It returns false for anything it cannot do and leaves
+  the old mode.
+- **Probe:** the driver chooses the depth of its first mode itself, for example the largest one whose front buffer,
+  back buffer and depth buffer fit into its VRAM, and calls `set_depth` for it. gpu-srv derives `fmt` from `bpp`
+  (16 as `kRgb565`) for a driver that only sets `bpp`, and adds the depth to `depths`.
+- **8 bpp:** the screen is TrueColor. The driver loads its DAC with `fb::rgb332_palette(i)` for the 256 entries, the
+  ramps of X11 TrueColor with the masks 0xe0, 0x1c and 0x03 (as the xf86-video-tga 8-plane visual of mesa-remeber
+  used: `docs/tga/NOTES.md`). Colour index modes are not offered.
+- **Direct colour at 15, 16, 24 and 32 bpp:** the driver loads its gamma table as an identity ramp, at the index the
+  DAC uses at that depth.
+- **2D hooks:** `hw_fill_rect` and `hw_blit_2d` get surfaces of the screen's pixel size, `hw_blit_mono1bpp` surfaces of
+  its format; `pitch_px` counts such pixels and colours are pixel values of the screen's format (0x00RRGGBB at 32 bpp).
+  A 2D engine set up for the screen's depth can take them as they come. `hw_fill_area` and `hw_copy_area` take any
+  pixel size.
+
+Clients choose a depth with `DrmOp::kModeSetCrtc` (`DrmReq::bpp` holds the depth, 0 keeps the current one) or
+`mode <width> <height> [depth]` written to `/dev/fb0/ctl`. Mode lists count the frame at the smallest depth the driver
+has. `kGetResources` and `kModeSetCrtc` return the screen's `Fmt2d` in `DrmResp::shm_id` (`Drm2d::fmt`), `/dev/fb0/ctl`
+shows `fmt=`, `depth=` and `depths=`. bochs-vbe implements all five depths (8 bpp with the VGA DAC of the std VGA).
+
 ## Colour buffers in the driver's layout
 
 Used by gpu-srv as soon as a driver sets the hooks. The driver chooses how a plain colour buffer lies in memory, as

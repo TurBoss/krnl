@@ -9,7 +9,8 @@ Fills, copies, composition and batched text for clients of `/dev/dri/card0`. The
 
 A 2D surface is a buffer object created with `DrmOp::kGemCreate` and `kGemFlag2d`: width, height, `fmt` (`Fmt2d`)
 and an optional row `pitch` in bytes. Surfaces of one command may have different pitches. The server places them
-in VRAM when the GPU composites, else in system memory. Handle 0 is the visible framebuffer (`kXrgb8888`).
+in VRAM when the GPU composites, else in system memory. Handle 0 is the visible framebuffer, in the screen's format (`kXrgb8888`, or the format of
+its [depth](gpu-3d-interface.md#screen-depths): `Drm2d::fmt`).
 Fixed-function colour buffers can be used as surfaces as well.
 
 | Bits | Formats (little-endian pixel words) |
@@ -17,7 +18,7 @@ Fixed-function colour buffers can be used as surfaces as well.
 | 16 | `kRgb565` `kBgr565` `kXrgb1555` `kArgb1555` `kArgb4444` |
 | 24 | `kRgb888` `kBgr888` (packed) |
 | 32 | `kXrgb8888` `kArgb8888` `kXbgr8888` `kAbgr8888` `kXrgb2101010` `kArgb2101010` |
-| 8 | `kA8` |
+| 8 | `kA8`, `kRgb332` |
 | 1 | `kA1` (leftmost pixel in bit 7; only masks and glyph atlases) |
 
 A command can read a surface in another format of the same pixel size, for example a `kArgb8888` surface as
