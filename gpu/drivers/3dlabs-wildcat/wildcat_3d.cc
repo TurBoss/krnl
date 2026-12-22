@@ -360,9 +360,9 @@ bool tex_state(Dev& d, const pipe::State& st, State3d& s, uint32_t& f) {
     const uint32_t dims = one_d ? 0u : 0x1000u;
     s.g2[0] = fixed::log2_floor(t.width) | (one_d ? 0u : fixed::log2_floor(t.height) << 4) | wrap_code(d, sp.wrap[0]) << 16 |
               wrap_code(d, sp.wrap[1]) << 19;
-    // the border has the components of the format and its swizzle, as the stored texels do
-    float bc[4] = {sp.border[0], sp.border[1], sp.border[2], sp.border[3]};
-    for (uint32_t c = pipe::fmt_info(t.fmt).comps; c < 4; ++c) bc[c] = c == 3 ? 1.0f : 0.0f;
+    // the border as a texel of the format, through the swizzle of the stored texels
+    float bc[4];
+    pipe::fmt_border(t.fmt, sp.border, bc);
     s.g2[1] = texel_word(bc, t.swizzle);
     // absolute levels: the sampler's range from the base level
     const float fb = static_cast<float>(base);
