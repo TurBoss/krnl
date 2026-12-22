@@ -40,8 +40,9 @@ struct Rig {
     bool stipple4 = true;    // 4x4 patterns without kPipeFixedPolyStipple
     bool mixed_clamps = true; // one axis to the edge, the other to the border
     uint32_t classics = ~0u; // texture environments of glTexEnv the pictures use, one bit per Classic
+    bool one_env_color = false; // the units share one texture environment colour
     std::function<PipeFmt(PipeFmt color)> depth_for; // the one depth format of a colour format, if the card ties them
-    std::function<bool(PipeFmt color)> color_ok;      // colour formats the card draws to, if not all
+    std::vector<PipeFmt> color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm}; // of the pictures, the first one most often
     std::function<void(P::State&, P::Fixed&)> scene; // makes a random scene one the card draws without notes
     bool persp_mip = true; // perspective triangles sample mipmaps exactly (else they are drawn with a perspective of 1)
     uint32_t z24_tolerance = 8; // unorm24 steps a Z24 depth may differ from the reference (float depth formats: more)
@@ -327,6 +328,7 @@ uint32_t distance(PipeFmt f, uint32_t a, uint32_t b) { // largest difference of 
         d = std::max(d, static_cast<uint32_t>(std::abs(x - y) * 255 / m));
     };
     if (f == PipeFmt::kB5G6R5Unorm) part(11, 5), part(5, 6), part(0, 5);
+    else if (f == PipeFmt::kB5G5R5A1Unorm) part(10, 5), part(5, 5), part(0, 5); // the alpha bit is an X1 window's
     else if (f == PipeFmt::kZ16Unorm) return static_cast<uint32_t>(std::abs(static_cast<int>(a) - static_cast<int>(b)));
     else if (f == PipeFmt::kZ24UnormS8Uint) return a >> 24 != b >> 24 ? 1u << 24 : static_cast<uint32_t>(std::abs(static_cast<int>(a & 0xffffff) - static_cast<int>(b & 0xffffff)));
     else part(24, 8), part(16, 8), part(8, 8), part(0, 8);
@@ -547,9 +549,10 @@ void test_pictures(uint32_t rounds) {
         g_where = g_rig.name + ", scene " + std::to_string(round);
         std::unique_ptr<P::State> st(new_state(*f));
         *f = {};
-        PipeFmt cf = one_in(3) ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm;
-        if (g_rig.color_ok && !g_rig.color_ok(cf)) cf = cf == PipeFmt::kB5G6R5Unorm ? PipeFmt::kB8G8R8A8Unorm : PipeFmt::kB5G6R5Unorm;
-        const bool c565 = cf == PipeFmt::kB5G6R5Unorm;
+        const std::vector<PipeFmt>& cfs = g_rig.color_fmts;
+        const uint32_t ncf = static_cast<uint32_t>(cfs.size());
+        const PipeFmt cf = ncf > 1 && one_in(3) ? cfs[ncf == 2 ? 1 : 1 + rnd(ncf - 1)] : cfs[0];
+        const bool c565 = cf == PipeFmt::kB5G6R5Unorm, c16 = P::fmt_info(cf).bytes == 2; // 16 bpp: 5-bit channels
         const PipeFmt zr = rnd(2) ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm;
         const PipeFmt zf = g_rig.depth_for ? g_rig.depth_for(cf) : zr;
         st->ncolor = 1, st->color[0] = window(cf, kColorAt), st->zs = window(zf, kDepthAt);
@@ -585,6 +588,8 @@ void test_pictures(uint32_t rounds) {
             b.tex = tex[rnd(static_cast<uint32_t>(tex.size()))];
             random_sampler(b.samp, b.tex);
         }
+        if (g_rig.one_env_color)
+            for (uint32_t u = 1; u < g_rig.units; ++u) memcpy(f->unit[u].env.constant, f->unit[0].env.constant, sizeof(f->unit[0].env.constant));
         if (rnd(2)) f->fog = abi::PipeFog::kLinear, rand_reg(f->fog_color);
         if (rnd(2)) f->frag_flags = abi::kPipeFragColorSum;
         if (one_in(3)) f->alpha_func = static_cast<PipeCompare>(rnd(8));
@@ -662,7 +667,7 @@ void test_pictures(uint32_t rounds) {
         std::vector<uint32_t> sw = pixels(col, false), sz = pixels(st->zs, false);
         uint64_t differ = 0, drawn = 0;
         uint32_t worst = 0, at = 0;
-        const uint32_t tol = static_cast<uint32_t>((c565 ? 18 : 3) * (logic ? 1 : scale) + (units ? 2 : 0)) * (b.enable && tri.b.verts > 40 ? 3 : b.enable ? 2 : 1);
+        const uint32_t tol = static_cast<uint32_t>((c16 ? 18 : 3) * (logic ? 1 : scale) + (units ? 2 : 0)) * (b.enable && tri.b.verts > 40 ? 3 : b.enable ? 2 : 1);
         for (uint32_t i = 0; i < kW * kH; ++i) {
             const uint32_t y = i / kW, row = st->rs.flags & abi::kPipeRsFragCoordLowerLeft ? kH - 1 - y : y;
             if (stipple && !(st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1)) sw[i] = before[0][i], sz[i] = before[1][i];

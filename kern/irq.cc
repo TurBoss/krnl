@@ -452,19 +452,15 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 KlogBuf log;
                 if (g_timer_ticks / 100u != second) {
                     if (exits > kExitLinesPerSecond) {
-                        log.puts("[kern] ");
-                        log.put_uint(exits - kExitLinesPerSecond);
-                        log.puts(" more tasks exited\n");
+                        log.fmt("[kern] %u more tasks exited\n",
+                                static_cast<unsigned>(exits - kExitLinesPerSecond));
                     }
                     second = g_timer_ticks / 100u;
                     exits = 0;
                 }
                 if (++exits <= kExitLinesPerSecond) {
-                    log.puts("[kern] task #");
-                    log.put_uint(p.id);
-                    log.puts(" exited (code=");
-                    log.put_uint(p.exit_code);
-                    log.puts(")\n");
+                    log.fmt("[kern] task #%u exited (code=%u)\n",
+                            static_cast<unsigned>(p.id), static_cast<unsigned>(p.exit_code));
                 }
                 klog_emit_unlocked_kern(log);
             }
