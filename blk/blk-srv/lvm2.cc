@@ -244,6 +244,14 @@ enum class SegType : uint8_t {
     Striped,
     Raid0,
     Raid1,
+    Raid5,
+};
+
+enum class Raid5Layout : uint8_t {
+    LeftSymmetric,   // raid5, raid5_ls (default)
+    LeftAsymmetric,  // raid5_la
+    RightSymmetric,  // raid5_rs
+    RightAsymmetric, // raid5_ra
 };
 
 struct ParsedPv {
@@ -260,15 +268,16 @@ struct ParsedLegRef {
 };
 
 struct ParsedSeg {
-    uint64_t start_extent = 0;
-    uint64_t extent_count = 0;
-    SegType  type = SegType::Linear;
-    uint32_t stripe_count = 0;
-    uint32_t stripe_size = 0;
-    uint32_t device_count = 0;
-    uint32_t leg_off = 0;
-    uint32_t leg_cnt = 0;
-    bool     supported = false;
+    uint64_t    start_extent = 0;
+    uint64_t    extent_count = 0;
+    SegType     type = SegType::Linear;
+    Raid5Layout raid5_layout = Raid5Layout::LeftSymmetric;
+    uint32_t    stripe_count = 0;
+    uint32_t    stripe_size = 0;
+    uint32_t    device_count = 0;
+    uint32_t    leg_off = 0;
+    uint32_t    leg_cnt = 0;
+    bool        supported = false;
 };
 
 struct ParsedLv {
@@ -739,6 +748,16 @@ private:
             seg.type = SegType::Raid1;
             seg.stripe_count = seg.device_count ? seg.device_count : seg.leg_cnt;
             seg.supported = true;
+        } else if (str_eq(type_str, "raid5") || str_eq(type_str, "raid5_ls") ||
+                   str_eq(type_str, "raid5_la") || str_eq(type_str, "raid5_rs") ||
+                   str_eq(type_str, "raid5_ra")) {
+            seg.type = SegType::Raid5;
+            if (str_eq(type_str, "raid5_la"))      seg.raid5_layout = Raid5Layout::LeftAsymmetric;
+            else if (str_eq(type_str, "raid5_rs")) seg.raid5_layout = Raid5Layout::RightSymmetric;
+            else if (str_eq(type_str, "raid5_ra")) seg.raid5_layout = Raid5Layout::RightAsymmetric;
+            else                                   seg.raid5_layout = Raid5Layout::LeftSymmetric;
+            if (seg.stripe_count == 0) seg.stripe_count = seg.device_count ? seg.device_count : seg.leg_cnt;
+            seg.supported = true;
         }
     }
 
@@ -763,13 +782,14 @@ struct Leg {
 };
 
 struct Segment {
-    uint64_t start_extent = 0;
-    uint64_t extent_count = 0;
-    SegType  type = SegType::Linear;
-    uint32_t stripe_count = 1u;
-    uint32_t stripe_size = 0; // in 512-byte sectors
-    uint32_t leg_off = 0;
-    uint32_t leg_cnt = 0;
+    uint64_t    start_extent = 0;
+    uint64_t    extent_count = 0;
+    SegType     type = SegType::Linear;
+    Raid5Layout raid5_layout = Raid5Layout::LeftSymmetric;
+    uint32_t    stripe_count = 1u;
+    uint32_t    stripe_size = 0; // in 512-byte sectors
+    uint32_t    leg_off = 0;
+    uint32_t    leg_cnt = 0;
 };
 
 struct BoundPv {
@@ -784,6 +804,7 @@ struct LvmDev {
     char lv_name[48]{};
     char name_buf[104]{};
     uint64_t extent_size = 0; // in 512-byte sectors
+    bool degraded = false;
     usr::Vec<BoundPv> pvs{};
     usr::Vec<Segment> segs{};
     usr::Vec<Leg>     legs{};
@@ -820,6 +841,40 @@ bool map_leg_sector(const LvmDev& lv, uint32_t leg_index, uint64_t leg_lba,
         }
     }
     return false;
+}
+
+constexpr size_t kRaidXorBuf = 1024u;
+
+void xor_bytes(uint8_t* dst, const uint8_t* src, size_t len) {
+    for (size_t i = 0; i < len; ++i) dst[i] ^= src[i];
+}
+
+uint32_t raid5_parity_disk(Raid5Layout layout, uint32_t n_disks, uint64_t stripe_row) {
+    const uint32_t r = static_cast<uint32_t>(stripe_row % n_disks);
+    if (layout == Raid5Layout::LeftSymmetric || layout == Raid5Layout::LeftAsymmetric) {
+        return (n_disks - 1u) - r;
+    }
+    return r;
+}
+
+void raid5_map_row(Raid5Layout layout, uint32_t n_disks, uint64_t stripe_row,
+                   uint32_t data_col, uint32_t& out_parity_disk, uint32_t& out_data_disk) {
+    out_parity_disk = raid5_parity_disk(layout, n_disks, stripe_row);
+    if (layout == Raid5Layout::LeftSymmetric || layout == Raid5Layout::RightSymmetric) {
+        out_data_disk = (out_parity_disk + 1u + data_col) % n_disks;
+    } else {
+        out_data_disk = (data_col < out_parity_disk) ? data_col : (data_col + 1u);
+    }
+}
+
+bool leg_io_bytes(const LvmDev& lv, abi::IoRing& ring, uint32_t leg_index,
+                  bool write, uint64_t leg_lba, uint32_t sec_off, uint8_t* buf, size_t len) {
+    uint32_t pv_idx = kMissingPv;
+    uint64_t pv_sec = 0;
+    uint64_t run_secs = 0;
+    if (!map_leg_sector(lv, leg_index, leg_lba, pv_idx, pv_sec, run_secs)) return false;
+    if (run_secs * kLvmSectorSize < sec_off + len) return false;
+    return pv_io_bytes(ring, lv.pvs[pv_idx].src, write, pv_sec * kLvmSectorSize + sec_off, buf, len);
 }
 
 bool lvm_io_span(LvmDev* lv, abi::IoRing& ring, bool write, uint64_t sector, uint8_t* buf, size_t len) {
@@ -881,7 +936,7 @@ bool lvm_io_span(LvmDev* lv, abi::IoRing& ring, bool write, uint64_t sector, uin
                 return false;
             }
             done += chunk;
-        } else { // SegType::Raid1
+        } else if (seg->type == SegType::Raid1) {
             // Cap chunk to the current extent boundary so each leg maps cleanly in one call.
             const uint64_t in_ext = seg_lba % lv->extent_size;
             uint64_t take_secs = lv->extent_size - in_ext;
@@ -892,12 +947,7 @@ bool lvm_io_span(LvmDev* lv, abi::IoRing& ring, bool write, uint64_t sector, uin
             if (!write) {
                 bool ok = false;
                 for (uint32_t i = 0; i < seg->leg_cnt; ++i) {
-                    uint32_t pv_idx = kMissingPv;
-                    uint64_t pv_sec = 0;
-                    uint64_t run_secs = 0;
-                    if (!map_leg_sector(*lv, seg->leg_off + i, seg_lba, pv_idx, pv_sec, run_secs)) continue;
-                    if (run_secs * kLvmSectorSize < sec_off + chunk) continue;
-                    if (pv_io_bytes(ring, lv->pvs[pv_idx].src, false, pv_sec * kLvmSectorSize + sec_off, buf + done, chunk)) {
+                    if (leg_io_bytes(*lv, ring, seg->leg_off + i, false, seg_lba, sec_off, buf + done, chunk)) {
                         ok = true;
                         break;
                     }
@@ -906,18 +956,94 @@ bool lvm_io_span(LvmDev* lv, abi::IoRing& ring, bool write, uint64_t sector, uin
             } else {
                 uint32_t written_legs = 0;
                 for (uint32_t i = 0; i < seg->leg_cnt; ++i) {
-                    uint32_t pv_idx = kMissingPv;
-                    uint64_t pv_sec = 0;
-                    uint64_t run_secs = 0;
-                    if (!map_leg_sector(*lv, seg->leg_off + i, seg_lba, pv_idx, pv_sec, run_secs)) continue;
-                    if (run_secs * kLvmSectorSize < sec_off + chunk) continue;
-                    if (pv_io_bytes(ring, lv->pvs[pv_idx].src, true, pv_sec * kLvmSectorSize + sec_off, buf + done, chunk)) {
+                    if (leg_io_bytes(*lv, ring, seg->leg_off + i, true, seg_lba, sec_off, buf + done, chunk)) {
                         ++written_legs;
                     }
                 }
                 if (written_legs == 0) return false;
             }
             done += chunk;
+        } else { // SegType::Raid5
+            const uint32_t n_disks = seg->stripe_count;
+            const uint64_t ss = seg->stripe_size;
+            if (n_disks < 3u || ss == 0 || n_disks > seg->leg_cnt) return false;
+            const uint32_t data_disks = n_disks - 1u;
+
+            const uint64_t stripe_num = seg_lba / ss;
+            const uint64_t in_stripe  = seg_lba % ss;
+            const uint64_t stripe_row = stripe_num / data_disks;
+            const uint32_t data_col   = static_cast<uint32_t>(stripe_num % data_disks);
+            const uint64_t leg_lba    = stripe_row * ss + in_stripe;
+
+            uint32_t parity_disk = 0;
+            uint32_t data_disk   = 0;
+            raid5_map_row(seg->raid5_layout, n_disks, stripe_row, data_col, parity_disk, data_disk);
+
+            uint64_t take_secs = ss - in_stripe;
+            const uint64_t leg_ext_rem = lv->extent_size - (leg_lba % lv->extent_size);
+            if (leg_ext_rem < take_secs) take_secs = leg_ext_rem;
+            if (seg_rem_secs < take_secs) take_secs = seg_rem_secs;
+            const uint64_t avail_bytes = take_secs * kLvmSectorSize - sec_off;
+            size_t chunk = (len - done) < avail_bytes ? (len - done) : static_cast<size_t>(avail_bytes);
+
+            if (!write) {
+                // Fast path: direct read from mapped data leg.
+                if (leg_io_bytes(*lv, ring, seg->leg_off + data_disk, false, leg_lba, sec_off, buf + done, chunk)) {
+                    done += chunk;
+                    continue;
+                }
+                // Degraded read: reconstruct from the other N-1 legs via XOR.
+                if (chunk > kRaidXorBuf) chunk = kRaidXorBuf;
+                uint8_t xor_tmp[kRaidXorBuf];
+                __builtin_memset(buf + done, 0, chunk);
+                for (uint32_t i = 0; i < n_disks; ++i) {
+                    if (i == data_disk) continue;
+                    if (!leg_io_bytes(*lv, ring, seg->leg_off + i, false, leg_lba, sec_off, xor_tmp, chunk)) {
+                        return false;
+                    }
+                    xor_bytes(buf + done, xor_tmp, chunk);
+                }
+                done += chunk;
+            } else {
+                if (chunk > kRaidXorBuf) chunk = kRaidXorBuf;
+                uint8_t parity_buf[kRaidXorBuf];
+                uint8_t xor_tmp[kRaidXorBuf];
+
+                // Try full-stripe parity recomputation: new_data XOR (other N-2 data legs).
+                __builtin_memcpy(parity_buf, buf + done, chunk);
+                bool full_stripe_ok = true;
+                for (uint32_t i = 0; i < n_disks; ++i) {
+                    if (i == data_disk || i == parity_disk) continue;
+                    if (!leg_io_bytes(*lv, ring, seg->leg_off + i, false, leg_lba, sec_off, xor_tmp, chunk)) {
+                        full_stripe_ok = false;
+                        break;
+                    }
+                    xor_bytes(parity_buf, xor_tmp, chunk);
+                }
+
+                if (full_stripe_ok) {
+                    const bool data_ok   = leg_io_bytes(*lv, ring, seg->leg_off + data_disk, true, leg_lba, sec_off, buf + done, chunk);
+                    const bool parity_ok = leg_io_bytes(*lv, ring, seg->leg_off + parity_disk, true, leg_lba, sec_off, parity_buf, chunk);
+                    if (!data_ok && !parity_ok) return false;
+                } else {
+                    // Another data leg is missing/unreadable -> Read-Modify-Write using old data + old parity.
+                    if (!leg_io_bytes(*lv, ring, seg->leg_off + data_disk, false, leg_lba, sec_off, xor_tmp, chunk)) {
+                        return false;
+                    }
+                    if (!leg_io_bytes(*lv, ring, seg->leg_off + parity_disk, false, leg_lba, sec_off, parity_buf, chunk)) {
+                        return false;
+                    }
+                    xor_bytes(parity_buf, xor_tmp, chunk);
+                    xor_bytes(parity_buf, buf + done, chunk);
+                    if (!leg_io_bytes(*lv, ring, seg->leg_off + data_disk, true, leg_lba, sec_off, buf + done, chunk)) {
+                        return false;
+                    }
+                    if (!leg_io_bytes(*lv, ring, seg->leg_off + parity_disk, true, leg_lba, sec_off, parity_buf, chunk)) {
+                        return false;
+                    }
+                }
+                done += chunk;
+            }
         }
     }
     return true;
@@ -1020,6 +1146,7 @@ const char* seg_type_name(SegType t) {
     case SegType::Striped: return "striped";
     case SegType::Raid0:   return "raid0";
     case SegType::Raid1:   return "raid1";
+    case SegType::Raid5:   return "raid5";
     }
     return "unknown";
 }
@@ -1066,6 +1193,7 @@ LvmDev* assemble_lv(const ParsedVg& vg, const ParsedLv& plv, const usr::Vec<Disc
         seg.start_extent = ps.start_extent;
         seg.extent_count = ps.extent_count;
         seg.type         = ps.type;
+        seg.raid5_layout = ps.raid5_layout;
         seg.stripe_count = ps.stripe_count ? ps.stripe_count : ps.leg_cnt;
         seg.stripe_size  = ps.stripe_size;
         seg.leg_off      = static_cast<uint32_t>(lv->legs.size());
@@ -1075,10 +1203,19 @@ LvmDev* assemble_lv(const ParsedVg& vg, const ParsedLv& plv, const usr::Vec<Disc
             usr::destroy(lv);
             return nullptr;
         }
+        if (seg.type == SegType::Raid5 &&
+            (seg.stripe_size == 0 || seg.stripe_count < 3u || seg.stripe_count > ps.leg_cnt)) {
+            usr::destroy(lv);
+            return nullptr;
+        }
 
-        const uint64_t leg_extents = (seg.type == SegType::Striped || seg.type == SegType::Raid0)
-            ? (seg.extent_count + seg.stripe_count - 1u) / seg.stripe_count
-            : seg.extent_count;
+        uint64_t leg_extents = seg.extent_count;
+        if (seg.type == SegType::Striped || seg.type == SegType::Raid0) {
+            leg_extents = (seg.extent_count + seg.stripe_count - 1u) / seg.stripe_count;
+        } else if (seg.type == SegType::Raid5) {
+            const uint64_t data_disks = seg.stripe_count - 1u;
+            leg_extents = (seg.extent_count + data_disks - 1u) / data_disks;
+        }
 
         uint32_t healthy_legs = 0;
         bool all_legs_present = true;
@@ -1099,11 +1236,21 @@ LvmDev* assemble_lv(const ParsedVg& vg, const ParsedLv& plv, const usr::Vec<Disc
         }
         seg.leg_cnt = static_cast<uint32_t>(lv->legs.size()) - seg.leg_off;
 
-        // Linear, striped, and raid0 require all legs; raid1 can run degraded with >= 1 healthy leg.
-        if (seg.type == SegType::Raid1 ? (healthy_legs == 0) : !all_legs_present) {
+        // Linear, striped, and raid0 require all legs; raid1 needs >= 1 healthy leg;
+        // raid5 tolerates at most 1 missing leg.
+        bool seg_ok = false;
+        if (seg.type == SegType::Raid1) {
+            seg_ok = (healthy_legs >= 1u);
+        } else if (seg.type == SegType::Raid5) {
+            seg_ok = (healthy_legs + 1u >= seg.stripe_count);
+        } else {
+            seg_ok = all_legs_present;
+        }
+        if (!seg_ok) {
             usr::destroy(lv);
             return nullptr;
         }
+        if (!all_legs_present) lv->degraded = true;
 
         if (!lv->segs.push(seg)) {
             usr::destroy(lv);
@@ -1132,7 +1279,9 @@ LvmDev* assemble_lv(const ParsedVg& vg, const ParsedLv& plv, const usr::Vec<Disc
 
 } // namespace
 
-size_t discover_lvm2(abi::IoRing& ring, const PvSource* pvs, size_t pv_count, usr::Vec<BlkDev*>& out_lvs) {
+size_t discover_lvm2(abi::IoRing& ring, const PvSource* pvs, size_t pv_count,
+                     usr::Vec<BlkDev*>& out_lvs,
+                     const char* const* existing_names, size_t existing_count) {
     if (!pvs || pv_count == 0) return 0;
 
     usr::Vec<DiscoveredPv> found_pvs;
@@ -1197,6 +1346,26 @@ size_t discover_lvm2(abi::IoRing& ring, const PvSource* pvs, size_t pv_count, us
             const ParsedLv& plv = vg.lvs[l];
             if (is_internal_lv(plv)) continue;
 
+            // Skip LVs that are already registered (e.g. during hot-plug rescans).
+            char cand_name[104]{};
+            (void)usr::fmt_buf(cand_name, "lvm:%s-%s", vg.name, plv.name);
+            bool already_exists = false;
+            for (size_t e = 0; e < existing_count && existing_names; ++e) {
+                if (existing_names[e] && str_eq(existing_names[e], cand_name)) {
+                    already_exists = true;
+                    break;
+                }
+            }
+            if (!already_exists) {
+                for (size_t e = 0; e < out_lvs.size(); ++e) {
+                    if (out_lvs[e] && out_lvs[e]->name && str_eq(out_lvs[e]->name, cand_name)) {
+                        already_exists = true;
+                        break;
+                    }
+                }
+            }
+            if (already_exists) continue;
+
             LvmDev* lv = assemble_lv(vg, plv, found_pvs);
             if (!lv) continue;
 
@@ -1206,13 +1375,111 @@ size_t discover_lvm2(abi::IoRing& ring, const PvSource* pvs, size_t pv_count, us
             }
             ++added;
             const uint32_t mb = static_cast<uint32_t>((lv->dev.sectors * kLvmSectorSize) / (1024u * 1024u));
-            usr::KlogLine(ring).s("lvm2: ").s(lv->name_buf).s(" (").s(seg_type_name(lv->segs[0].type))
-                               .s(", ").u(mb).s(" MiB)");
+            usr::KlogLine log(ring);
+            log.s("lvm2: ").s(lv->name_buf).s(" (").s(seg_type_name(lv->segs[0].type))
+               .s(", ").u(mb).s(" MiB)");
+            if (lv->degraded) log.s(" (degraded)");
         }
     }
 
     for (size_t v = 0; v < vgs.size(); ++v) usr::destroy(vgs[v]);
     return added;
+}
+
+bool is_lvm_dev(const BlkDev* dev) {
+    return dev && dev->read_sector == lvm_read_sector;
+}
+
+bool resync_lvm_lv(BlkDev* dev, abi::IoRing& ring) {
+    if (!is_lvm_dev(dev)) return false;
+    auto* lv = reinterpret_cast<LvmDev*>(dev);
+
+    uint8_t buf[kLvmSectorSize];
+    uint8_t xor_tmp[kLvmSectorSize];
+
+    for (size_t s = 0; s < lv->segs.size(); ++s) {
+        const Segment& seg = lv->segs[s];
+        const uint64_t seg_secs = seg.extent_count * lv->extent_size;
+
+        if (seg.type == SegType::Raid1) {
+            for (uint64_t sec = 0; sec < seg_secs; ++sec) {
+                uint32_t src_leg = seg.leg_cnt;
+                for (uint32_t i = 0; i < seg.leg_cnt; ++i) {
+                    if (leg_io_bytes(*lv, ring, seg.leg_off + i, false, sec, 0, buf, kLvmSectorSize)) {
+                        src_leg = i;
+                        break;
+                    }
+                }
+                if (src_leg == seg.leg_cnt) return false;
+
+                for (uint32_t i = 0; i < seg.leg_cnt; ++i) {
+                    if (i == src_leg) continue;
+                    uint32_t pv_idx = kMissingPv;
+                    uint64_t pv_sec = 0;
+                    uint64_t run_secs = 0;
+                    if (!map_leg_sector(*lv, seg.leg_off + i, sec, pv_idx, pv_sec, run_secs)) continue;
+                    if (!pv_io_bytes(ring, lv->pvs[pv_idx].src, true, pv_sec * kLvmSectorSize, buf, kLvmSectorSize)) {
+                        return false;
+                    }
+                }
+            }
+        } else if (seg.type == SegType::Raid5) {
+            const uint32_t n_disks = seg.stripe_count;
+            const uint64_t ss = seg.stripe_size;
+            if (n_disks < 3u || ss == 0 || n_disks > seg.leg_cnt) return false;
+            const uint32_t data_disks = n_disks - 1u;
+            const uint64_t leg_secs = (seg_secs + data_disks - 1u) / data_disks;
+
+            for (uint64_t leg_lba = 0; leg_lba < leg_secs; ++leg_lba) {
+                const uint64_t stripe_row = leg_lba / ss;
+                const uint32_t parity_disk = raid5_parity_disk(seg.raid5_layout, n_disks, stripe_row);
+
+                // Read all N-1 data legs; if one data leg fails to read, reconstruct it from the other N-1 legs.
+                __builtin_memset(buf, 0, kLvmSectorSize);
+                uint32_t failed_data_leg = n_disks;
+                uint32_t failed_count = 0;
+                for (uint32_t i = 0; i < n_disks; ++i) {
+                    if (i == parity_disk) continue;
+                    if (leg_io_bytes(*lv, ring, seg.leg_off + i, false, leg_lba, 0, xor_tmp, kLvmSectorSize)) {
+                        xor_bytes(buf, xor_tmp, kLvmSectorSize);
+                    } else {
+                        failed_data_leg = i;
+                        ++failed_count;
+                    }
+                }
+
+                if (failed_count == 0) {
+                    // All data legs readable: write recomputed parity to the parity leg if present.
+                    uint32_t pv_idx = kMissingPv;
+                    uint64_t pv_sec = 0;
+                    uint64_t run_secs = 0;
+                    if (map_leg_sector(*lv, seg.leg_off + parity_disk, leg_lba, pv_idx, pv_sec, run_secs)) {
+                        if (!pv_io_bytes(ring, lv->pvs[pv_idx].src, true, pv_sec * kLvmSectorSize, buf, kLvmSectorSize)) {
+                            return false;
+                        }
+                    }
+                } else if (failed_count == 1u) {
+                    // Single data leg unreadable: XOR in parity to reconstruct it, then write back if present.
+                    if (!leg_io_bytes(*lv, ring, seg.leg_off + parity_disk, false, leg_lba, 0, xor_tmp, kLvmSectorSize)) {
+                        return false;
+                    }
+                    xor_bytes(buf, xor_tmp, kLvmSectorSize);
+                    uint32_t pv_idx = kMissingPv;
+                    uint64_t pv_sec = 0;
+                    uint64_t run_secs = 0;
+                    if (map_leg_sector(*lv, seg.leg_off + failed_data_leg, leg_lba, pv_idx, pv_sec, run_secs)) {
+                        if (!pv_io_bytes(ring, lv->pvs[pv_idx].src, true, pv_sec * kLvmSectorSize, buf, kLvmSectorSize)) {
+                            return false;
+                        }
+                    }
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+
+    return lvm_sync(dev, ring);
 }
 
 } // namespace blk
