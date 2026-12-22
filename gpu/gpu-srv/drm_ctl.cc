@@ -42,7 +42,7 @@ bool vram_mode_fits(fb::FbDev* dev, uint32_t w, uint32_t h, uint32_t depth) {
     if (need <= g_vram_heap_base) return true;
     if (g_retiring.size()) vram_reap(dev, true);
     for (const GemBo& bo : g_gem_bos) {
-        if (bo.used && bo.in_vram && !bo.sys && bo.vram_off < need) return false;
+        if (bo.used && bo.in_vram && !bo.sys && bo.alloc_sz && bo.vram_off < need) return false; // aliases of the screen move with it
     }
     for (const auto& r : g_retiring) {
         if (!r.sys && r.vram_off < need) return false;
