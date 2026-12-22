@@ -29,9 +29,19 @@ namespace {
 
 using fb::g_radeon;
 
-enum CardKind { kR100Cp, kRv100Cp, kRv200Cp, kRv100Mmio, kRv200Mmio, kCards };
-const char* const kName[kCards] = {"R100, ring", "RV100, ring", "RV200, ring", "RV100, registers", "RV200, registers"};
-bool has_ring(CardKind k) { return k <= kRv200Cp; }
+enum CardKind { kR100Cp, kRv100Cp, kRv200Cp, kRv100Mmio, kRv200Mmio, kR200Cp, kRv250Cp, kRv280Cp, kRv280Mmio, kRs300Mmio, kCards };
+using Chip = emu::Card::Chip;
+const struct {
+    const char* name;
+    Chip chip;
+    bool ring;
+} kCard[kCards] = {{"R100, ring", Chip::kR100, true},       {"RV100, ring", Chip::kRv100, true},     {"RV200, ring", Chip::kRv200, true},
+                   {"RV100, registers", Chip::kRv100, false}, {"RV200, registers", Chip::kRv200, false}, {"R200, ring", Chip::kR200, true},
+                   {"RV250, ring", Chip::kRv250, true},     {"RV280, ring", Chip::kRv280, true},     {"RV280, registers", Chip::kRv280, false},
+                   {"RS300, registers", Chip::kRs300, false}};
+const char* const kName[kCards] = {kCard[0].name, kCard[1].name, kCard[2].name, kCard[3].name, kCard[4].name, kCard[5].name, kCard[6].name, kCard[7].name, kCard[8].name, kCard[9].name};
+bool has_ring(CardKind k) { return kCard[k].ring; }
+bool r200_card(CardKind k) { return kCard[k].chip >= Chip::kR200; }
 
 constexpr uint32_t kMcBase = 0xd0000000;
 alignas(4096) uint32_t g_ring_mem[4096];
@@ -50,14 +60,14 @@ bool fragment(const P::State& st, uint32_t units, const emu::Color& primary, con
 uint64_t old_hooks();
 void open_card(CardKind k) {
     g_emu = emu::Card{};
-    g_emu.chip = k == kR100Cp ? emu::Card::kR100 : k == kRv200Cp || k == kRv200Mmio ? emu::Card::kRv200 : emu::Card::kRv100;
+    g_emu.chip = kCard[k].chip;
     g_emu.vram.assign(16u << 20, 0), std::fill(g_vram.begin(), g_vram.end(), 0), std::fill(std::begin(g_ring_mem), std::end(g_ring_mem), 0);
     g_emu.base = kMcBase, g_emu.ring = reinterpret_cast<uint8_t*>(g_ring_mem), g_emu.ring_pa = 0x01000000, g_emu.ring_dwords = fb::kCpRingDwords;
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
     fb::RadeonDev& r = g_radeon;
     r = fb::RadeonDev{};
     r.mmio = 0x1000, r.mc_fb_base = kMcBase;
-    r.chipset = g_emu.chip == emu::Card::kR100 ? fb::RadeonChipset::kR100 : g_emu.chip == emu::Card::kRv200 ? fb::RadeonChipset::kRv200 : fb::RadeonChipset::kRv100;
+    r.chipset = static_cast<fb::RadeonChipset>(g_emu.chip);
     r.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), r.base.vram_bytes = g_emu.vram.size();
     r.base.width = kW, r.base.height = kH, r.base.pitch = kW * 4, r.base.mode_missing = on_missing;
     r.cp_dma_va = reinterpret_cast<uintptr_t>(g_ring_mem), r.cp_dma_pa = g_emu.ring_pa, r.cp_enabled = has_ring(k);
@@ -65,9 +75,11 @@ void open_card(CardKind k) {
     r.base.hw_fill_rect = fb::radeon_hw_fill_rect, r.base.hw_blit_2d = fb::radeon_hw_blit_2d, r.base.hw_blit_mono1bpp = fb::radeon_hw_blit_mono1bpp;
     r.base.hw_clear_z16 = fb::radeon_hw_clear_z16, r.base.hw_clear_z24s8 = fb::radeon_hw_clear_z24s8;
     r.base.hw_set_3d_state = fb::amd_common::amd_set_3d_state<fb::RadeonDev>;
-    fb::radeon_init_2d(&r), fb::radeon_init_pipe(r.base);
+    fb::radeon_init_2d(&r);
+    if (!fb::radeon_is_r200(r.chipset)) fb::radeon_init_pipe(r.base);
     g_rig.name = kName[k], g_rig.dev = &r.base, g_rig.vram = &g_emu.vram, g_rig.bias_below = 127.5f, g_rig.bias_above = 31.875f;
-    g_rig.caps = {}, r.base.pipe_caps(dev(), g_rig.caps);
+    g_rig.caps = {};
+    if (r.base.pipe_caps) r.base.pipe_caps(dev(), g_rig.caps);
     g_rig.open = [k] { open_card(k); }, g_rig.fragment = fragment, g_rig.old_hooks = old_hooks;
     g_rig.finish = [] {
         fb::radeon_wait_idle(dev());
@@ -178,6 +190,46 @@ void test_window_depth(CardKind kind) {
     }
 }
 
+// What the probe finds of an R200 family card: the chip of each ID, the memory the CPU sees, and the pixel clock of the modes
+void test_probe(CardKind kind) {
+    using fb::RadeonChipset;
+    static const struct {
+        uint16_t id;
+        RadeonChipset chip;
+    } kIds[] = {{abi::kPciDevAtiRv200, RadeonChipset::kRv200},      {abi::kPciDevAtiR200Bb, RadeonChipset::kR200},     {abi::kPciDevAtiR200Qh, RadeonChipset::kR200},
+                {abi::kPciDevAtiR200Ql, RadeonChipset::kR200},      {abi::kPciDevAtiR200Qm, RadeonChipset::kR200},     {abi::kPciDevAtiRv250If, RadeonChipset::kRv250},
+                {abi::kPciDevAtiRv250Ig, RadeonChipset::kRv250},    {abi::kPciDevAtiM9Ld, RadeonChipset::kRv250},      {abi::kPciDevAtiM9Lf, RadeonChipset::kRv250},
+                {abi::kPciDevAtiM9Lg, RadeonChipset::kRv250},       {abi::kPciDevAtiRv2805960, RadeonChipset::kRv280}, {abi::kPciDevAtiRv2805961, RadeonChipset::kRv280},
+                {abi::kPciDevAtiRv2805962, RadeonChipset::kRv280},  {abi::kPciDevAtiRv2805964, RadeonChipset::kRv280}, {abi::kPciDevAtiRv2805965, RadeonChipset::kRv280},
+                {abi::kPciDevAtiM9p5c61, RadeonChipset::kRv280},    {abi::kPciDevAtiM9p5c63, RadeonChipset::kRv280},   {abi::kPciDevAtiRs3005834, RadeonChipset::kRs300},
+                {abi::kPciDevAtiRs3005835, RadeonChipset::kRs300},  {abi::kPciDevAtiRs3507834, RadeonChipset::kRs300}, {abi::kPciDevAtiRs3507835, RadeonChipset::kRs300}};
+    for (const auto& i : kIds) check(fb::radeon_classify(i.id) == i.chip && fb::radeon_chip_name(i.chip) != fb::radeon_chip_name(RadeonChipset::kRv100), "chip of %x", i.id);
+    open_card(kind);
+    fb::RadeonDev& r = g_radeon;
+    const bool igp = r.chipset == RadeonChipset::kRs300, gen2 = r.chipset == RadeonChipset::kRv280;
+    constexpr uint32_t kM = 1u << 20;
+    const struct {
+        uint32_t mem, aper, tom, want;
+    } kMem[] = {{64 * kM, 64 * kM, 0x1fff1c00, igp ? 64 * kM : 64 * kM}, {128 * kM, 64 * kM, 0x1fff1e00, igp ? 32 * kM : gen2 ? 128 * kM : 64 * kM},
+                {0, 128 * kM, 0x0fff0800, igp ? 128 * kM : 8 * kM}, {32 * kM, 0, 0x0fff0e00, igp ? 32 * kM : 32 * kM}};
+    for (const auto& m : kMem) {
+        g_emu.reg[0xf8 / 4] = m.mem, g_emu.reg[0x108 / 4] = m.aper, g_emu.reg[0x15c / 4] = m.tom, g_emu.reg[0x130 / 4] = 0;
+        const size_t got = fb::radeon::r200_vram_bytes(r);
+        const uint32_t mem = igp ? ((m.tom >> 16) - (m.tom & 0xffff) + 1) << 16 : m.mem ? m.mem : 8 * kM;
+        check(got == m.want && g_emu.R(0xf8) == mem && ((g_emu.R(0x130) & 1u << 23) != 0) == gen2, "%s: %zu bytes of memory, want %u", kName[kind], got, m.want);
+    }
+    for (const fb::VesaModeTiming& m : fb::kVesaModes) {
+        open_card(kind);
+        g_emu.pll[3] = igp ? 7u << 18 | 0x155 : 0;
+        const bool ok = fb::radeon_hw_set_mode(dev(), m.w, m.h, 32);
+        static constexpr uint32_t kPost[8] = {1, 2, 4, 8, 3, 0, 6, 12};
+        const uint32_t ref = igp ? g_emu.pll[3] >> 18 & 0x3ff : g_emu.pll[3] & 0x3ff, fbd = g_emu.pll[7] & 0x7ff, post = kPost[g_emu.pll[7] >> 16 & 7];
+        const double khz = (igp ? 14318.0 : 27000.0) * fbd / (ref * std::max(post, 1u)), vco = khz * post;
+        check(ok && ref == (igp ? 7 : 12) && (!igp || (g_emu.pll[3] & 0x3ff) == 0x155) && std::fabs(khz - m.dotclk_khz) < m.dotclk_khz * 0.005 && vco >= 125000 && vco <= 350000,
+              "%s: %ux%u at %.0f kHz, VCO %.0f kHz", kName[kind], m.w, m.h, khz, vco);
+    }
+}
+
 void test_notes() {
     open_card(kRv100Cp);
     const P::Texture cube = make_texture(PipeTexTarget::kCube, 32, 32, PipeFmt::kB8G8R8A8Unorm, 6, kTexAt);
@@ -201,6 +253,10 @@ int main(int argc, char** argv) {
     test_notes();
     for (int i = 0; i < kCards; ++i) {
         const auto k = static_cast<CardKind>(i);
+        if (r200_card(k)) {
+            test_probe(k), test_2d(rounds);
+            continue;
+        }
         test_window_depth(k), test_upload(), test_levels(), test_mixed(k), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
     }
     printf("RADEON TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);

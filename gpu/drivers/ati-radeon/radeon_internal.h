@@ -42,6 +42,9 @@ constexpr uintptr_t kRegPaletteData       = 0x00B4;
 constexpr uintptr_t kRegRbbmSoftReset     = 0x00F0;
 constexpr uintptr_t kRegConfigMemSize     = 0x00F8;
 constexpr uintptr_t kRegHostPathCntl      = 0x0130;
+constexpr uintptr_t kRegConfigAperSize    = 0x0108;
+constexpr uintptr_t kRegNbTom              = 0x015C; // IGP: top and bottom of the memory in 64 KiB
+constexpr uint32_t  kHdpAperCntl           = 1u << 23;
 constexpr uintptr_t kRegMcFbLocation      = 0x0148;
 
 constexpr uintptr_t kRegCrtcHTotalDisp    = 0x0200;
@@ -290,7 +293,12 @@ enum class RadeonChipset : uint8_t {
     kR100  = 0, // Radeon 7200 (QD/QE/QF/QG)
     kRv100 = 1, // Radeon 7000/VE, Mobility M6, ES1000/RN50
     kRv200 = 2, // Radeon 7500 (QW)
+    kR200  = 3, // Radeon 8500/8500 LE/9100, FireGL 8800
+    kRv250 = 4, // Radeon 9000, Mobility M9
+    kRv280 = 5, // Radeon 9200/9250, Mobility M9+
+    kRs300 = 6, // Radeon 9100 IGP (RS300/RS350): no TCL, memory of the north bridge
 };
+inline bool radeon_is_r200(RadeonChipset c) { return c >= RadeonChipset::kR200; }
 
 struct RadeonTexMeta {
     uint8_t  fmt = 0;        // 0=ARGB8888, 1=RGB565, 2=ARGB4444, 3=ARGB1555

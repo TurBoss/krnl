@@ -410,6 +410,26 @@ constexpr uint16_t kPciDevAtiRn50          = 0x515Eu; // ATI ES1000 / RN50 (RV10
 constexpr uint16_t kPciDevAtiM6Ly          = 0x4C59u; // ATI Radeon Mobility M6 (RV100 LY)
 constexpr uint16_t kPciDevAtiM6Lz          = 0x4C5Au; // ATI Radeon Mobility M6 (RV100 LZ)
 constexpr uint16_t kPciDevAtiRv200         = 0x5157u; // ATI Radeon 7500 (RV200 QW)
+constexpr uint16_t kPciDevAtiR200Bb          = 0x4242u; // ATI All-in-Wonder Radeon 8500 DV (R200 BB)
+constexpr uint16_t kPciDevAtiR200Qh          = 0x5148u; // ATI FireGL 8800 (R200 QH)
+constexpr uint16_t kPciDevAtiR200Ql          = 0x514Cu; // ATI Radeon 8500 / 8500 LE (R200 QL)
+constexpr uint16_t kPciDevAtiR200Qm          = 0x514Du; // ATI Radeon 9100 (R200 QM)
+constexpr uint16_t kPciDevAtiRv250If         = 0x4966u; // ATI Radeon 9000 (RV250 If)
+constexpr uint16_t kPciDevAtiRv250Ig         = 0x4967u; // ATI Radeon 9000 (RV250 Ig)
+constexpr uint16_t kPciDevAtiM9Ld            = 0x4C64u; // ATI Mobility FireGL 9000 (RV250 M9 Ld)
+constexpr uint16_t kPciDevAtiM9Lf            = 0x4C66u; // ATI Mobility Radeon 9000 (RV250 M9 Lf)
+constexpr uint16_t kPciDevAtiM9Lg            = 0x4C67u; // ATI Mobility Radeon 9000 (RV250 M9 Lg)
+constexpr uint16_t kPciDevAtiRv2805960       = 0x5960u; // ATI Radeon 9200 PRO / 9250 (RV280)
+constexpr uint16_t kPciDevAtiRv2805961       = 0x5961u; // ATI Radeon 9200 (RV280)
+constexpr uint16_t kPciDevAtiRv2805962       = 0x5962u; // ATI Radeon 9200 (RV280)
+constexpr uint16_t kPciDevAtiRv2805964       = 0x5964u; // ATI Radeon 9200 SE (RV280)
+constexpr uint16_t kPciDevAtiRv2805965       = 0x5965u; // ATI FireMV 2200 (RV280)
+constexpr uint16_t kPciDevAtiM9p5c61         = 0x5C61u; // ATI Mobility Radeon 9200 (RV280 M9+)
+constexpr uint16_t kPciDevAtiM9p5c63         = 0x5C63u; // ATI Mobility Radeon 9200 (RV280 M9+)
+constexpr uint16_t kPciDevAtiRs3005834       = 0x5834u; // ATI Radeon 9100 IGP (RS300)
+constexpr uint16_t kPciDevAtiRs3005835       = 0x5835u; // ATI Mobility Radeon 9100 IGP (RS300M)
+constexpr uint16_t kPciDevAtiRs3507834       = 0x7834u; // ATI Radeon 9100 PRO IGP (RS350)
+constexpr uint16_t kPciDevAtiRs3507835       = 0x7835u; // ATI Mobility Radeon 9000 IGP (RS350M)
 constexpr uint16_t kPciDevAmdNavi23       = 0x73FFu; // Radeon RX 6600 series (gfx1032)
 constexpr uint16_t kPciDevAmdRaphael      = 0x164Eu; // Ryzen 7000 iGPU (gfx1036)
 constexpr uint16_t kPciDevAmdNavi33       = 0x7480u; // Radeon RX 7600 series (gfx1102)
@@ -749,6 +769,26 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevAtiM6Ly:
             case kPciDevAtiM6Lz:         return "ati-radeon-m6";
             case kPciDevAtiRv200:        return "ati-radeon-rv200";
+            case kPciDevAtiR200Bb:
+            case kPciDevAtiR200Qh:
+            case kPciDevAtiR200Ql:
+            case kPciDevAtiR200Qm:       return "ati-radeon-r200";
+            case kPciDevAtiRv250If:
+            case kPciDevAtiRv250Ig:      return "ati-radeon-rv250";
+            case kPciDevAtiM9Ld:
+            case kPciDevAtiM9Lf:
+            case kPciDevAtiM9Lg:         return "ati-radeon-m9";
+            case kPciDevAtiRv2805960:
+            case kPciDevAtiRv2805961:
+            case kPciDevAtiRv2805962:
+            case kPciDevAtiRv2805964:
+            case kPciDevAtiRv2805965:    return "ati-radeon-rv280";
+            case kPciDevAtiM9p5c61:
+            case kPciDevAtiM9p5c63:      return "ati-radeon-m9plus";
+            case kPciDevAtiRs3005834:
+            case kPciDevAtiRs3005835:    return "ati-radeon-rs300";
+            case kPciDevAtiRs3507834:
+            case kPciDevAtiRs3507835:    return "ati-radeon-rs350";
             case kPciDevAmdR600:         return "amd-r600";
             case kPciDevAmdRv610:
             case kPciDevAmdRv610Pro:     return "amd-rv610";

@@ -51,7 +51,8 @@ inline Color combine(uint32_t cb, uint32_t ab, const Color* src) {
 }
 
 struct Card {
-    enum Chip { kR100, kRv100, kRv200 } chip = kRv100;
+    enum Chip { kR100, kRv100, kRv200, kR200, kRv250, kRv280, kRs300 } chip = kRv100;
+    bool r200() const { return chip >= kR200; }
     std::vector<uint8_t> vram;
     uint32_t base = 0;                         // address of the memory for the engines
     const uint8_t* ring = nullptr;             // system memory at bus address ring_pa
@@ -59,6 +60,7 @@ struct Card {
     std::function<void(const std::string&)> error;
 
     std::vector<uint32_t> reg = std::vector<uint32_t>(0x4000 / 4);
+    uint32_t pll[64] = {}; // behind CLOCK_CNTL_INDEX and CLOCK_CNTL_DATA
     uint32_t stipple[32] = {}, stipple_at = 0;
     std::vector<uint32_t> host; // HOST_DATA of a blit that waits for it
     size_t host_need = 0;
@@ -83,6 +85,7 @@ struct Card {
     uint32_t read(uint32_t off) {
         if (off == 0x0e40) return busy ? --busy, 64 | 1u << 31 : (waited = true, 64); // the FIFO is empty; idle after some reads
         if (off == 0x0710) return rptr;
+        if (off == 0x000c) return pll[R(0x0008) & 63];
         if (off == 0x325c || off == 0x3254 || off == 0x342c) return 0;
         return R(off & 0x3ffc);
     }
@@ -130,6 +133,7 @@ struct Card {
         if (in(0x2000, 0x203c)) return vertex_data(v);
         switch (off) {
         case 0x0130: hdp_stale &= !(v & 1u << 27); break;
+        case 0x000c: if (R(0x0008) & 0x80) pll[R(0x0008) & 63] = v; break;
         case 0x1438: break;
         case 0x143c: blit_2d(); break;
         case 0x17c0: case 0x17e0: host_data(v, off == 0x17e0); break;
