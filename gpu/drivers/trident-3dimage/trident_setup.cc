@@ -69,6 +69,9 @@ uint32_t lod_word(const double g[4], uint32_t levels, uint32_t shift) {
     return w & 0xffff0000u;
 }
 
+// GL's level of the triangle: the engine draws level exponent - 1
+uint32_t gl_lod(const SetupState& st) { return (st.level < 6 ? st.level + 1 : 7) << 28 | 0x08000000u; }
+
 // --- vendor encoder: whole pixel vertices ---
 
 uint32_t* edge_vendor(uint32_t* w, int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
@@ -96,7 +99,7 @@ int32_t major_step(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
 // the row centre. X(0) is its first pixel boundary.
 struct Edge {
     uint32_t w[3];
-    int32_t x_first;
+    int32_t x0, x_first; // the start column, X(0)
     int32_t step; // signed whole pixels per row
 };
 
@@ -108,7 +111,7 @@ void edge_words(int32_t r, int64_t x0, int64_t S, int64_t E, int32_t sigma, Edge
     e.w[0] = static_cast<uint32_t>(r & 0xfff) << 16 | static_cast<uint32_t>(x0);
     e.w[1] = kEdgeBase | (sigma < 0 ? kEdgeDec : 0u) | B << 16 | B;
     e.w[2] = (static_cast<uint32_t>(E) & 0xffffu) << 16 | I;
-    e.x_first = static_cast<int32_t>(x0 + sigma * floordiv(E - (S >> 1), 2048));
+    e.x0 = static_cast<int32_t>(x0), e.x_first = static_cast<int32_t>(x0 + sigma * floordiv(E - (S >> 1), 2048));
     e.step = sigma * static_cast<int32_t>(I);
 }
 
@@ -223,7 +226,8 @@ bool fog_split(const SetupState& st, const SetupVertex v[3], uint32_t depth) {
 }
 
 
-void pieces(const SetupState& st, const SetupVertex v[3], const SetupVertex* planes, uint32_t sat, bool gl, SetupEmit emit, void* ctx, uint32_t depth);
+struct Run;
+void pieces(Run& r, const SetupVertex v[3], const SetupVertex* planes, uint32_t sat, uint32_t depth);
 
 // The value at (x, y) of the plane through an attribute of three vertices
 double plane_at(const SetupVertex* p, const double a[3], double x, double y) {
@@ -234,17 +238,26 @@ double plane_at(const SetupVertex* p, const double a[3], double x, double y) {
     return a[0] + gx * (x - px[0]) + gy * (y - py[0]);
 }
 
+// What the pieces of one triangle go to
+struct Run {
+    const SetupState& st;
+    bool gl;
+    SetupEmit emit;
+    void* ctx;
+    bool dropped = false; // a piece that the setup takes nowhere
+};
+
 // Fans of a polygon as pieces with the planes of their source
-void fan(const SetupState& st, const SetupVertex* p, uint32_t n, const SetupVertex* planes, uint32_t sat, bool gl, SetupEmit emit, void* ctx, uint32_t depth) {
+void fan(Run& r, const SetupVertex* p, uint32_t n, const SetupVertex* planes, uint32_t sat, uint32_t depth) {
     for (uint32_t k = 1; k + 1 < n; ++k) {
         const SetupVertex t3[3] = {p[0], p[k], p[k + 1]};
-        pieces(st, t3, planes, sat, gl, emit, ctx, depth + 1);
+        pieces(r, t3, planes, sat, depth + 1);
     }
 }
 
 // GL clamps colour + secondary colour per fragment: pieces on both sides of where a channel's sum reaches 255, the
 // part above saturated; a channel above 255 in all of the piece saturates without a cut
-bool spec_cut(const SetupState& st, const SetupVertex v[3], const SetupVertex* planes, uint32_t& sat, bool gl, SetupEmit emit, void* ctx, uint32_t depth) {
+bool spec_cut(Run& r, const SetupVertex v[3], const SetupVertex* planes, uint32_t& sat, uint32_t depth) {
     const SetupVertex* P = planes ? planes : v;
     for (uint32_t ch = 0; ch < 3; ++ch) {
         if (sat >> ch & 1) continue;
@@ -267,9 +280,9 @@ bool spec_cut(const SetupState& st, const SetupVertex v[3], const SetupVertex* p
             for (uint32_t i = 0; i < 3; ++i) {
                 const uint32_t j = (i + 1) % 3;
                 if (above ? f[i] >= 0.0 : f[i] <= 0.0) p[n++] = v[i];
-                if ((f[i] < 0.0 && f[j] > 0.0) || (f[i] > 0.0 && f[j] < 0.0)) lerp(st, v[i], v[j], static_cast<float>(f[i] / (f[i] - f[j])), p[n++]);
+                if ((f[i] < 0.0 && f[j] > 0.0) || (f[i] > 0.0 && f[j] < 0.0)) lerp(r.st, v[i], v[j], static_cast<float>(f[i] / (f[i] - f[j])), p[n++]);
             }
-            fan(st, p, n, P, above ? sat | 1u << ch : sat, gl, emit, ctx, depth);
+            fan(r, p, n, P, above ? sat | 1u << ch : sat, depth);
         }
         return true;
     }
@@ -277,10 +290,12 @@ bool spec_cut(const SetupState& st, const SetupVertex v[3], const SetupVertex* p
 }
 
 // The parts on both sides of the pixel boundary y = cut (rows) or x = cut
-void cut(const SetupState& st, const SetupVertex v[3], const SetupVertex* planes, uint32_t sat, bool rows, bool gl, SetupEmit emit, void* ctx, uint32_t depth) {
+void cut(Run& r, const SetupVertex v[3], const SetupVertex* planes, uint32_t sat, bool rows, uint32_t depth) {
     auto c = [rows](const SetupVertex& p) { return rows ? p.y : p.x; };
     const float lo = minf(minf(c(v[0]), c(v[1])), c(v[2])), hi = maxf(maxf(c(v[0]), c(v[1])), c(v[2]));
-    const float at = static_cast<float>(fm::floor_d((fm::ceil_d(lo - 0.5) + fm::ceil_d(hi - 0.5)) * 0.5));
+    // the boundary between the middle rows or columns: GL's pixel centres, the vendor's whole pixel vertices
+    const double r0 = r.gl ? fm::ceil_d(lo - 0.5) : rint(lo), r1 = r.gl ? fm::ceil_d(hi - 0.5) : rint(hi);
+    const float at = static_cast<float>(fm::floor_d((r0 + r1) * 0.5));
     for (uint32_t side = 0; side < 2; ++side) {
         const bool below = !side;
         SetupVertex p[4];
@@ -290,55 +305,42 @@ void cut(const SetupState& st, const SetupVertex v[3], const SetupVertex* planes
             const bool ia = below ? c(a) <= at : c(a) >= at, ib = below ? c(b) <= at : c(b) >= at;
             if (ia) p[n++] = a;
             if (ia != ib && c(a) != at && c(b) != at) {
-                lerp(st, a, b, (at - c(a)) / (c(b) - c(a)), p[n]);
+                lerp(r.st, a, b, (at - c(a)) / (c(b) - c(a)), p[n]);
                 (rows ? p[n].y : p[n].x) = at, ++n;
             }
         }
-        fan(st, p, n, planes ? planes : v, sat, gl, emit, ctx, depth);
+        fan(r, p, n, planes ? planes : v, sat, depth);
     }
 }
 
 // Splits (fog, the vendor's texture extent) take planes of their own vertices; cuts keep those of their source
-void pieces(const SetupState& st, const SetupVertex v[3], const SetupVertex* planes, uint32_t sat, bool gl, SetupEmit emit, void* ctx, uint32_t depth) {
+void pieces(Run& r, const SetupVertex v[3], const SetupVertex* planes, uint32_t sat, uint32_t depth) {
+    const SetupState& st = r.st;
     if (depth < kMaxDepth && ((st.tex && extent(v) > kSetupMaxTexExtent) || fog_split(st, v, depth))) {
         SetupVertex n[2][3];
         split(st, v, n);
-        pieces(st, n[0], nullptr, 0, gl, emit, ctx, depth + 1);
-        pieces(st, n[1], nullptr, 0, gl, emit, ctx, depth + 1);
+        pieces(r, n[0], nullptr, 0, depth + 1);
+        pieces(r, n[1], nullptr, 0, depth + 1);
         return;
     }
-    if (st.spec_add && depth < kMaxCutDepth && spec_cut(st, v, planes, sat, gl, emit, ctx, depth)) return;
+    if (st.spec_add && depth < kMaxCutDepth && spec_cut(r, v, planes, sat, depth)) return;
     // a step or start that does not fit its field: pieces of fewer rows or columns, at last single pixels that need none
-    if (gl && depth < kMaxCutDepth) {
+    if (r.gl && depth < kMaxCutDepth) { // the GL encoder checks its fields and the texture drift first
         uint32_t w[kSetupMaxWords];
         double err = 0.0;
-        const uint32_t r = setup_gl(st, v, w, st.tex ? &err : nullptr, planes, sat);
-        if (r == kSetupRows || r == kSetupCols) {
-            cut(st, v, planes, sat, r == kSetupRows, gl, emit, ctx, depth);
-            return;
-        }
+        const uint32_t k = setup_gl(st, v, w, st.tex ? &err : nullptr, planes, sat);
+        if (k == kSetupRows || k == kSetupCols) return cut(r, v, planes, sat, k == kSetupRows, depth);
         // texture coordinates drifting further than the filter hides: halves of the longer side
         if (err > st.tex_drift && extent(v) > 2.0f) {
             const float w0 = maxf(maxf(v[0].x, v[1].x), v[2].x) - minf(minf(v[0].x, v[1].x), v[2].x);
             const float h0 = maxf(maxf(v[0].y, v[1].y), v[2].y) - minf(minf(v[0].y, v[1].y), v[2].y);
-            cut(st, v, planes, sat, h0 >= w0, gl, emit, ctx, depth);
-            return;
+            return cut(r, v, planes, sat, h0 >= w0, depth);
         }
     }
-    emit(ctx, v, planes ? planes : v, sat);
-}
-
-// Half a pixel step in x and y of an attribute: k = 0.5 / det
-float half_step(float a0, float a1, float a2, float ex, float ey, float k) { return ((a1 - a0) * ex + (a2 - a0) * ey) * k; }
-
-uint32_t shift_packed(const uint32_t c[3], uint32_t i, float ex, float ey, float k) {
-    uint32_t r = 0;
-    for (uint32_t s = 0; s < 32; s += 8) {
-        const float a0 = static_cast<float>(c[0] >> s & 0xff), a1 = static_cast<float>(c[1] >> s & 0xff), a2 = static_cast<float>(c[2] >> s & 0xff);
-        const float f = fm::clamp(static_cast<float>(c[i] >> s & 0xff) + half_step(a0, a1, a2, ex, ey, k) + 0.5f, 0.0f, 255.0f);
-        r |= static_cast<uint32_t>(f) << s;
-    }
-    return r;
+    const uint32_t k = r.emit(r.ctx, v, planes ? planes : v, sat);
+    if (k != kSetupRows && k != kSetupCols) return;
+    if (depth < kMaxCutDepth) return cut(r, v, planes, sat, k == kSetupRows, depth);
+    r.dropped = true;
 }
 
 } // namespace
@@ -357,7 +359,8 @@ uint32_t setup_attr_words(const SetupState& st) {
     return (st.z ? 3u : 0u) + (st.tex ? 3u + (st.perspective ? 2u : 0u) : 0u) + (st.color ? (st.color_rgb ? 4u : 5u) : 0u);
 }
 
-uint32_t setup_vendor(const SetupState& st, const SetupVertex v[3], uint32_t* out) {
+uint32_t setup_vendor(const SetupState& st, const SetupVertex v[3], uint32_t* out, bool hal) {
+    const bool fit = !hal;
     int32_t x[3], y[3];
     for (uint32_t i = 0; i < 3; ++i) x[i] = rint(v[i].x), y[i] = rint(v[i].y);
     uint32_t o[3];
@@ -371,22 +374,45 @@ uint32_t setup_vendor(const SetupState& st, const SetupVertex v[3], uint32_t* ou
     const int32_t step = major_step(x[t], y[t], x[b], y[b]); // y gradients follow the major edge's whole pixel x step
     uint32_t flags = 0, attrs[16], *a = attrs;
     double gx, gy, val[3];
+    // a gradient beyond its field: fewer rows or columns; one row needs no row step, single pixels saturate
+    const bool one_row = y[b] - y[t] == 1;
+    const int32_t xl = x[0] < x[1] ? (x[0] < x[2] ? x[0] : x[2]) : (x[1] < x[2] ? x[1] : x[2]);
+    const int32_t xr = x[0] > x[1] ? (x[0] > x[2] ? x[0] : x[2]) : (x[1] > x[2] ? x[1] : x[2]);
+    const bool one_col = xr - xl <= 1;
+    bool rows_cut = false, cols_cut = false;
+    auto row = [&](double d, double lim) {
+        if (!fit) return d; // the vendor's words, wrapped
+        rows_cut |= !one_row && absd(d) > lim;
+        return clampd(d, -lim, lim);
+    };
+    auto col = [&](double d, double lim) {
+        if (!fit) return d;
+        if (absd(d) > lim) cols_cut |= !one_col, rows_cut |= one_col && !one_row;
+        return clampd(d, -lim, lim);
+    };
+    auto grad = [&](double dy, double dx) { return grad_word(row(dy, 32767.0), col(dx, 32767.0)); };
 
     if (st.z) {
         flags |= kHdrZ;
         for (uint32_t i = 0; i < 3; ++i) val[i] = v[i].z;
         plane(x, y, val, gx, gy);
+        constexpr double kLim = 2147483647.0;
         *a++ = static_cast<uint32_t>(rint(v[t].z * static_cast<double>(1 << 23)));
-        *a++ = static_cast<uint32_t>(rint((gy + step * gx) * static_cast<double>(1 << 24)));
-        *a++ = static_cast<uint32_t>(rint(sdir * gx * static_cast<double>(1 << 24)));
+        *a++ = static_cast<uint32_t>(rint(row((gy + step * gx) * static_cast<double>(1 << 24), kLim)));
+        *a++ = static_cast<uint32_t>(rint(col(sdir * gx * static_cast<double>(1 << 24), kLim)));
     }
     if (st.tex) {
         const double tw = static_cast<double>(1u << st.log2w) * 16.0, th = static_cast<double>(1u << st.log2h) * 16.0;
         double wn[3] = {1.0, 1.0, 1.0}, uu[3], vv[3], ux, uy, vx, vy;
         float uo = 0.0f, vo = 0.0f;
         flags |= kHdrTex;
-        if (!st.clamp) // whole texture repeats keep the 12.4 coordinates small
-            uo = fm::trunc(minf(minf(v[0].u, v[1].u), v[2].u)), vo = fm::trunc(minf(minf(v[0].v, v[1].v), v[2].v));
+        // whole texture repeats keep the 12.4 coordinates small; clamped ones all beyond an edge stay beyond it
+        auto rebase = [&](float p, float q, float r) {
+            const float lo = minf(minf(p, q), r), hi = maxf(maxf(p, q), r);
+            if (!st.clamp) return fm::trunc(lo);
+            return lo >= 1.0f ? fm::floor(lo) - 1.0f : hi <= 0.0f ? fm::ceil(hi) : 0.0f;
+        };
+        uo = rebase(v[0].u, v[1].u, v[2].u), vo = rebase(v[0].v, v[1].v, v[2].v);
         if (st.perspective) {
             const double mx = maxf(maxf(v[0].rhw, v[1].rhw), v[2].rhw);
             int e = frexp_e(mx);
@@ -397,16 +423,24 @@ uint32_t setup_vendor(const SetupState& st, const SetupVertex v[3], uint32_t* ou
         for (uint32_t i = 0; i < 3; ++i) uu[i] = rint((v[i].u - uo) * tw * wn[i]), vv[i] = rint((v[i].v - vo) * th * wn[i]);
         plane(x, y, uu, ux, uy);
         plane(x, y, vv, vx, vy);
-        *a++ = s16(static_cast<int32_t>(vv[t])) << 16 | s16(static_cast<int32_t>(uu[t]));
-        *a++ = grad_word((uy + step * ux) * 16, sdir * ux * 16);
-        *a++ = grad_word((vy + step * vx) * 16, sdir * vx * 16);
+        *a++ = s16(static_cast<int32_t>(fit ? sat16(vv[t]) : vv[t])) << 16 | s16(static_cast<int32_t>(fit ? sat16(uu[t]) : uu[t]));
+        *a++ = grad((uy + step * ux) * 16, sdir * ux * 16);
+        *a++ = grad((vy + step * vx) * 16, sdir * vx * 16);
         if (st.perspective) {
             double ws[3], wx, wy;
             const double g[4] = {ux, uy, vx, vy};
             for (uint32_t i = 0; i < 3; ++i) ws[i] = wn[i] * static_cast<double>(1 << 15);
             plane(x, y, ws, wx, wy);
-            *a++ = lod_word(g, st.levels, st.lod_shift) | ((static_cast<uint32_t>(rint(ws[t])) >> 1) & 0xffff);
-            *a++ = grad_word(wy + step * wx, sdir * wx);
+            if (one_row && one_col) wx = wy = 0.0; // a pixel: its start
+            // W stays positive on what the walk covers: each edge a row late, its run of a row beyond the vertices
+            double run = 0.0;
+            for (uint32_t i = 0; i < 3; ++i) {
+                const int32_t dx = x[(i + 1) % 3] - x[i], dy = y[(i + 1) % 3] - y[i];
+                if (dy) run = maxd(run, absd(static_cast<double>(dx) / dy));
+            }
+            if (fit && mind(mind(ws[0], ws[1]), ws[2]) - absd(wx) * (run + 1.0) - absd(wy) <= 0.0 && !(one_row && one_col)) (one_col ? rows_cut : cols_cut) = true;
+            *a++ = (hal ? lod_word(g, st.levels, st.lod_shift) : gl_lod(st)) | ((static_cast<uint32_t>(rint(ws[t])) >> 1) & 0xffff);
+            *a++ = grad(wy + step * wx, sdir * wx);
         }
     }
     if (st.color) {
@@ -421,9 +455,11 @@ uint32_t setup_vendor(const SetupState& st, const SetupVertex v[3], uint32_t* ou
             }
             for (uint32_t k = 0; k < 3; ++k) val[k] = static_cast<double>(v[k].argb >> kShift[i] & 0xff);
             plane(x, y, val, gx, gy);
-            *a++ = grad_word((gy + step * gx) * 256, sdir * gx * 256);
+            *a++ = grad((gy + step * gx) * 256, sdir * gx * 256);
         }
     }
+    if (rows_cut) return kSetupRows;
+    if (cols_cut) return kSetupCols;
 
     const uint32_t last = static_cast<uint32_t>((y[m] == y[t] || y[m] >= y[b] ? y[b] : y[m]) - 1);
     uint32_t* w = out;
@@ -467,16 +503,18 @@ uint32_t setup_gl(const SetupState& st, const SetupVertex v[3], uint32_t* out, d
         if (!edge_gl(x[t], y[t], x[m], y[m], r0, mid - r0, minor1)) return kSetupRows;
         if (rm < re && !edge_gl(x[m], y[m], x[b], y[b], rm, re - rm, minor2)) return kSetupRows;
     }
-    // the reference pixel: first of the span on the major edge's side, row r0; attributes from the planes' vertices
+    // the reference column: the major edge's start, row r0 (right majors step once before their first pixel); attributes
+    // from the planes' vertices
     const SetupVertex* P = planes ? planes : v;
     float xp[3], yp[3];
     for (uint32_t i = 0; i < 3; ++i) xp[i] = P[i].x, yp[i] = P[i].y;
-    const double px = (right ? major.x_first - 1 : major.x_first) + 0.5 - xp[0], py = r0 + 0.5 - yp[0];
     const int32_t step = major.step;
-    // steps or starts beyond their fields: pieces of fewer rows or columns; one row needs no row step, a single pixel
-    // no pixel step, and its start lies on it
+    // steps or starts beyond their fields: pieces of fewer rows or columns; one row needs no row step, one column no
+    // pixel step, its start lies on its pixels
     const float xl = minf(minf(x[0], x[1]), x[2]), xr = maxf(maxf(x[0], x[1]), x[2]);
     const bool one_row = re - r0 == 1, one_col = fm::ceil_d(xr - 0.5) - fm::ceil_d(xl - 0.5) <= 1.0;
+    const double px = (one_col ? fm::ceil_d(xl - 0.5) : major.x0) + 0.5 - xp[0], py = r0 + 0.5 - yp[0];
+    auto sx = [one_col](double g) { return one_col ? 0.0 : g; }; // x gradient of the steps
     bool rows_cut = false, cols_cut = false, bad_start = false;
     auto row_step = [&](double d, double lim) {
         if (one_row) return 0.0;
@@ -498,7 +536,8 @@ uint32_t setup_gl(const SetupState& st, const SetupVertex v[3], uint32_t* out, d
         for (uint32_t i = 0; i < 3; ++i) val[i] = fm::clamp(P[i].z, 0.0f, 1.0f);
         plane(xp, yp, val, gx, gy);
         constexpr double kLim = 2147483647.0;
-        const double z0 = at(val, gx, gy) * kZ, dy = row_step((gy + step * gx) * kZ, kLim), dx = px_step(sdir * gx * kZ, kLim);
+        // Z16 truncates the accumulator: half a step rounds it
+        const double z0 = at(val, gx, gy) * kZ + 128.0, dy = row_step((gy + step * sx(gx)) * kZ, kLim), dx = px_step(sdir * sx(gx) * kZ, kLim);
         bad_start |= z0 < -1.0 || z0 > 2.0 * 4294967295.0; // an extrapolated start beyond the field
         *a++ = static_cast<uint32_t>(rint(clampd(z0, 0.0, 2.0 * 4294967295.0) * 0.5));
         *a++ = static_cast<uint32_t>(static_cast<int32_t>(rint(dy))), *a++ = static_cast<uint32_t>(static_cast<int32_t>(rint(dx)));
@@ -534,18 +573,17 @@ uint32_t setup_gl(const SetupState& st, const SetupVertex v[3], uint32_t* out, d
         const double u0 = at(pu, ux, uy), v0 = at(pv, vx, vy), w0 = at(ws, wx, wy);
         bad_start |= !fits16(u0) || !fits16(v0) || (st.perspective && (w0 < 0.0 || w0 > 131071.0));
         *a++ = s16(rint(sat16(v0))) << 16 | s16(rint(sat16(u0)));
-        *a++ = grad_word(row_step((uy + step * ux) * 16, 32767.0), px_step(sdir * ux * 16, 32767.0));
-        *a++ = grad_word(row_step((vy + step * vx) * 16, 32767.0), px_step(sdir * vx * 16, 32767.0));
+        *a++ = grad_word(row_step((uy + step * sx(ux)) * 16, 32767.0), px_step(sdir * sx(ux) * 16, 32767.0));
+        *a++ = grad_word(row_step((vy + step * sx(vx)) * 16, 32767.0), px_step(sdir * sx(vx) * 16, 32767.0));
         if (st.perspective) {
-            const uint32_t lod = (st.level < 15 ? st.level : 15) << 28 | 0x08000000u;
-            *a++ = lod | ((static_cast<uint32_t>(rint(clampd(w0, 0.0, 131071.0))) >> 1) & 0xffff);
-            *a++ = grad_word(row_step(wy + step * wx, 32767.0), px_step(sdir * wx, 32767.0));
+            *a++ = gl_lod(st) | ((static_cast<uint32_t>(rint(clampd(w0, 0.0, 131071.0))) >> 1) & 0xffff);
+            *a++ = grad_word(row_step(wy + step * sx(wx), 32767.0), px_step(sdir * sx(wx), 32767.0));
         }
         // texels the rounded steps add up to across the piece (u w and w for perspective), at the level drawn
         if (tex_err) {
             auto res = [](double d) { return absd(d - rint(d)); };
             const double nx = xr - xl + 1.0, ny = re - r0, ry = one_row ? 0.0 : ny;
-            auto walk = [&](double gx, double gy, double scale) { return (res(sdir * gx * scale) * (nx + ry) + res((gy + step * gx) * scale) * ry); };
+            auto walk = [&](double gx, double gy, double scale) { return (res(sdir * sx(gx) * scale) * (nx + ry) + res((gy + step * sx(gx)) * scale) * ry); };
             double e = maxd(walk(ux, uy, 16), walk(vx, vy, 16)) / 256;
             if (st.perspective) {
                 double wmin = 1.0, umax = 0.0;
@@ -566,7 +604,7 @@ uint32_t setup_gl(const SetupState& st, const SetupVertex v[3], uint32_t* out, d
                 val[k] = sh < 24 && (sat >> (sh / 8) & 1) ? 255.0 : static_cast<double>((P[k].argb >> sh & 0xff) + (st.spec_add && sh < 24 ? P[k].spec >> sh & 0xff : 0));
             plane(xp, yp, val, gx, gy);
             if (st.flat) gx = gy = 0.0;
-            const double c0 = at(val, gx, gy), dy = row_step((gy + step * gx) * 256, i < n ? 32767.0 : 1e300), dx = i < n ? px_step(sdir * gx * 256, 32767.0) : 0.0;
+            const double c0 = at(val, gx, gy), dy = row_step((gy + step * sx(gx)) * 256, i < n ? 32767.0 : 1e300), dx = i < n ? px_step(sdir * sx(gx) * 256, 32767.0) : 0.0;
             bad_start |= i < n && (c0 < -0.5 || c0 > 255.5); // 8 bits without a sign at the reference pixel
             // the 8.8 accumulators truncate: the start rounded up keeps exact values exact and centres the error
             start |= static_cast<uint32_t>(fm::ceil_d(clampd(c0, 0.0, 255.0) - 1.0 / 64)) << sh;
@@ -592,49 +630,176 @@ uint32_t setup_gl(const SetupState& st, const SetupVertex v[3], uint32_t* out, d
     return static_cast<uint32_t>(w - out);
 }
 
-void setup_center(const SetupState& st, SetupVertex v[3], bool color, bool spec) {
-    const float x1 = v[1].x - v[0].x, y1 = v[1].y - v[0].y, x2 = v[2].x - v[0].x, y2 = v[2].y - v[0].y;
-    const float det = x1 * y2 - x2 * y1;
-    const float ex = y2 - x2, ey = x1 - y1; // d(gx + gy) = (da1 * (y2 - x2) + da2 * (x1 - y1)) / det
-    if (fm::fabs(det) < 1e-6f) return;
-    const float k = 0.5f / det;
-    uint32_t c[3];
-    if (st.z) {
-        const float d = half_step(v[0].z, v[1].z, v[2].z, ex, ey, k);
-        for (uint32_t i = 0; i < 3; ++i) v[i].z = fm::clamp(v[i].z + d, 0.0f, 1.0f);
+// --- vertex setup (port of mesa-remeber tr_setup_vtx, the vendor's fn 0xB00D58C0) ---
+
+namespace {
+
+// x * 2^frac rounded half to even, modulo 2^32 (the vendor's magic add)
+uint32_t vtx_magic(double x, int frac) { return static_cast<uint32_t>(rint64(ldexp_d(x, frac))); }
+float vtx_exp_add(float f, uint32_t e) {
+    const uint32_t b = fm::bits(f);
+    return b & 0x7fffffffu ? fm::from_bits(b + (e << 23)) : 0.0f;
+}
+uint32_t vtx_pos(float c) { return fm::bits(c) & 0x80000000u ? 0u : vtx_magic(c, 0) << 4; }
+int32_t iabs(int32_t v) { return v < 0 ? -v : v; }
+int32_t vtx_spread(const uint32_t a[3]) {
+    const int32_t d0 = iabs(static_cast<int32_t>(a[1] - a[0])), d1 = iabs(static_cast<int32_t>(a[2] - a[1])), d2 = iabs(static_cast<int32_t>(a[2] - a[0]));
+    return d0 > d1 ? (d0 > d2 ? d0 : d2) : (d1 > d2 ? d1 : d2);
+}
+// Mode word bits 7:0: top, middle and bottom slot, the shared rows
+uint32_t vtx_order(const uint32_t y[3]) {
+    uint32_t t, m, b;
+    if (y[0] < y[1]) {
+        if (y[1] < y[2]) t = 0, m = 1, b = 2;
+        else if (y[0] < y[2]) t = 0, m = 2, b = 1;
+        else t = 2, m = 0, b = 1;
+    } else if (y[1] < y[2]) {
+        if (y[0] < y[2]) t = 1, m = 0, b = 2;
+        else t = 1, m = 2, b = 0;
+    } else {
+        t = 2, m = 1, b = 0;
     }
-    if (color && !st.flat) {
-        for (uint32_t i = 0; i < 3; ++i) c[i] = v[i].argb;
-        for (uint32_t i = 0; i < 3; ++i) v[i].argb = shift_packed(c, i, ex, ey, k);
-    }
-    if (spec && !st.flat) {
-        for (uint32_t i = 0; i < 3; ++i) c[i] = v[i].spec;
-        for (uint32_t i = 0; i < 3; ++i) v[i].spec = shift_packed(c, i, ex, ey, k);
-    }
-    if (!st.tex) return;
-    if (!st.perspective) {
-        const float du = half_step(v[0].u, v[1].u, v[2].u, ex, ey, k), dv = half_step(v[0].v, v[1].v, v[2].v, ex, ey, k);
-        for (uint32_t i = 0; i < 3; ++i) v[i].u += du, v[i].v += dv;
-        return;
-    }
-    float q[3];
-    for (uint32_t i = 0; i < 3; ++i) q[i] = v[i].rhw;
-    const float d = half_step(q[0], q[1], q[2], ex, ey, k);
-    for (uint32_t i = 0; i < 3; ++i)
-        if (q[i] + d <= 0.0f) return;
-    const float du = half_step(v[0].u * q[0], v[1].u * q[1], v[2].u * q[2], ex, ey, k);
-    const float dv = half_step(v[0].v * q[0], v[1].v * q[1], v[2].v * q[2], ex, ey, k);
+    uint32_t o = t << 4 | m << 2 | b;
+    if (!((y[t] ^ y[m]) & ~0xfu)) o |= kVtxTieTop;
+    if (!((y[m] ^ y[b]) & ~0xfu)) o |= kVtxTieBottom;
+    return o;
+}
+// Texture coordinates rebased by trunc(min) once one reaches |u| >= 2, each step rounded to a float as the vendor's
+void vtx_rebase(float u[3]) {
+    if (!((fm::bits(u[0]) | fm::bits(u[1]) | fm::bits(u[2])) & 0x40000000u)) return;
+    const double k = fm::trunc(minf(u[0], minf(u[1], u[2])));
+    for (uint32_t i = 0; i < 3; ++i) u[i] = static_cast<float>(static_cast<double>(u[i]) - k);
+}
+
+} // namespace
+
+uint32_t setup_vtx(const SetupState& st, const SetupVertex v[3], uint32_t* out, bool hal) {
+    uint32_t x[3], y[3], z[3], col[3], uu[3] = {}, vv[3] = {}, w[3] = {};
     for (uint32_t i = 0; i < 3; ++i) {
-        const float rq = 1.0f / (q[i] + d);
-        v[i].u = (v[i].u * q[i] + du) * rq, v[i].v = (v[i].v * q[i] + dv) * rq, v[i].rhw = q[i] + d;
+        x[i] = vtx_pos(v[i].x), y[i] = vtx_pos(v[i].y), z[i] = vtx_magic(v[i].z, 20);
+        col[i] = st.flat ? v[st.provoking].argb : v[i].argb;
+    }
+    const int32_t cross = static_cast<int32_t>((y[2] - y[1]) * (x[1] - x[0]) - (x[2] - x[1]) * (y[1] - y[0]));
+    if (!cross) return 0;
+    for (uint32_t i = 0; i < 3; ++i) { // the decision of the vendor's fn 0xB00D52A0
+        const uint32_t j = (i + 1) % 3;
+        if (iabs(static_cast<int32_t>(x[j] - x[i])) > static_cast<int32_t>(kVtxLimit << 4) || iabs(static_cast<int32_t>(y[j] - y[i])) > static_cast<int32_t>(kVtxLimit << 4)) return 0;
+    }
+    if (st.z && vtx_spread(z) > static_cast<int32_t>(kVtxRange)) return 0;
+    if (st.tex) {
+        float u[3], tv[3];
+        for (uint32_t i = 0; i < 3; ++i) u[i] = v[i].u, tv[i] = v[i].v;
+        vtx_rebase(u), vtx_rebase(tv);
+        uint32_t adj = 0;
+        if (st.perspective) {
+            uint32_t mx = 0;
+            for (uint32_t i = 0; i < 3; ++i) {
+                const uint32_t b = fm::bits(v[i].rhw) & 0x7fffffffu;
+                mx = b > mx ? b : mx;
+            }
+            adj = (0x3f800000u - mx) & 0xff800000u;
+        }
+        for (uint32_t i = 0; i < 3; ++i) {
+            float a = u[i], b = tv[i];
+            if (st.perspective) {
+                const float rhw = fm::from_bits(fm::bits(v[i].rhw) + adj);
+                a = static_cast<float>(static_cast<double>(a) * rhw), b = static_cast<float>(static_cast<double>(b) * rhw);
+                w[i] = vtx_magic(rhw, 15);
+            }
+            uu[i] = vtx_magic(vtx_exp_add(a, st.log2w), 4), vv[i] = vtx_magic(vtx_exp_add(b, st.log2h), 4);
+        }
+        if (vtx_spread(uu) + vtx_spread(vv) > static_cast<int32_t>(kVtxRange)) return 0;
+        if (!hal && st.perspective) { // W positive where the walk covers (see setup_vendor), else the edge setup's cuts
+            int32_t px[3], py[3];
+            double a[3], gx, gy, run = 0.0, lo = 1e300;
+            for (uint32_t i = 0; i < 3; ++i) px[i] = static_cast<int32_t>(x[i] >> 4), py[i] = static_cast<int32_t>(y[i] >> 4), a[i] = w[i], lo = mind(lo, a[i]);
+            plane(px, py, a, gx, gy);
+            for (uint32_t i = 0; i < 3; ++i) {
+                const int32_t dx = px[(i + 1) % 3] - px[i], dy = py[(i + 1) % 3] - py[i];
+                if (dy) run = maxd(run, absd(static_cast<double>(dx) / dy));
+            }
+            if (lo - absd(gx) * (run + 1.0) - absd(gy) <= 0.0) return 0;
+        }
+        if (!hal && st.levels > 1) { // the engine's level (the HAL's LOD formula on its gradients) only where it is GL's
+            int32_t px[3], py[3];
+            double a[3], b[3], g[4];
+            for (uint32_t i = 0; i < 3; ++i) px[i] = static_cast<int32_t>(x[i] >> 4), py[i] = static_cast<int32_t>(y[i] >> 4), a[i] = static_cast<int16_t>(uu[i]), b[i] = static_cast<int16_t>(vv[i]);
+            plane(px, py, a, g[0], g[1]), plane(px, py, b, g[2], g[3]);
+            const uint32_t e = lod_word(g, st.levels, 0) >> 28;
+            if ((e ? e - 1 : 0) != (st.level < st.levels - 1 ? st.level : st.levels - 1)) return 0;
+        }
+    }
+    uint32_t* o = out + 1;
+    out[0] = kVtxFull | (st.z ? kVtxZOn : 0u) | (st.color ? kVtxColorOn : 0u) | (st.tex ? kVtxTexOn | (st.perspective ? kVtxWOn : 0u) : 0u) | vtx_order(y);
+    for (uint32_t i = 0; i < 3; ++i) {
+        if (st.z) *o++ = z[i];
+        if (st.color) *o++ = col[i];
+        if (st.tex) {
+            *o++ = vv[i] << 16 | (uu[i] & 0xffffu);
+            if (st.perspective) *o++ = w[i];
+        }
+        *o++ = y[i] << 16 | (x[i] & 0xffffu);
+    }
+    return static_cast<uint32_t>(o - out);
+}
+
+void setup_snap(const SetupState& st, SetupVertex v[3], const SetupVertex planes[3], bool spec) {
+    float px[3], py[3], sx[3], sy[3];
+    for (uint32_t i = 0; i < 3; ++i) {
+        px[i] = planes[i].x, py[i] = planes[i].y;
+        v[i].x = static_cast<float>(rint(v[i].x)), v[i].y = static_cast<float>(rint(v[i].y));
+        sx[i] = v[i].x + 0.5f, sy[i] = v[i].y + 0.5f;
+    }
+    const double det = static_cast<double>(px[1] - px[0]) * (py[2] - py[0]) - static_cast<double>(px[2] - px[0]) * (py[1] - py[0]);
+    if (absd(det) < 1e-6) return;
+    double a[3], gx, gy;
+    auto put = [&](uint32_t i) { return a[0] + gx * (sx[i] - px[0]) + gy * (sy[i] - py[0]); }; // the plane at a centre
+    auto packed = [&](uint32_t SetupVertex::*m) {
+        uint32_t r[3] = {};
+        for (uint32_t sh = 0; sh < 32; sh += 8) {
+            for (uint32_t i = 0; i < 3; ++i) a[i] = static_cast<double>(planes[i].*m >> sh & 0xff);
+            plane(px, py, a, gx, gy);
+            for (uint32_t i = 0; i < 3; ++i) r[i] |= static_cast<uint32_t>(clampd(put(i) + 0.5, 0.0, 255.0)) << sh;
+        }
+        for (uint32_t i = 0; i < 3; ++i) v[i].*m = r[i];
+    };
+    if (st.z) {
+        for (uint32_t i = 0; i < 3; ++i) a[i] = planes[i].z;
+        plane(px, py, a, gx, gy);
+        // Z16 truncates z * 2^16: half a step rounds it
+        for (uint32_t i = 0; i < 3; ++i) v[i].z = static_cast<float>(clampd(put(i), 0.0, 1.0) * (65535.0 / 65536.0) + 0.5 / 65536.0);
+    }
+    if (st.color && !st.flat) packed(&SetupVertex::argb);
+    if (spec && !st.flat) packed(&SetupVertex::spec);
+    if (!st.tex) return;
+    double q[3] = {1.0, 1.0, 1.0}, u[3], t[3];
+    if (st.perspective) {
+        for (uint32_t i = 0; i < 3; ++i) a[i] = planes[i].rhw;
+        plane(px, py, a, gx, gy);
+        for (uint32_t i = 0; i < 3; ++i) q[i] = put(i);
+        for (uint32_t i = 0; i < 3; ++i)
+            if (q[i] <= 0.0) return;
+    }
+    for (uint32_t i = 0; i < 3; ++i) a[i] = planes[i].u * (st.perspective ? planes[i].rhw : 1.0f);
+    plane(px, py, a, gx, gy);
+    for (uint32_t i = 0; i < 3; ++i) u[i] = put(i) / q[i];
+    for (uint32_t i = 0; i < 3; ++i) a[i] = planes[i].v * (st.perspective ? planes[i].rhw : 1.0f);
+    plane(px, py, a, gx, gy);
+    for (uint32_t i = 0; i < 3; ++i) t[i] = put(i) / q[i];
+    for (uint32_t i = 0; i < 3; ++i) {
+        v[i].u = static_cast<float>(u[i]), v[i].v = static_cast<float>(t[i]);
+        if (st.perspective) v[i].rhw = static_cast<float>(q[i]);
     }
 }
 
-void setup_pieces(const SetupState& st, const SetupVertex v[3], bool gl, SetupEmit emit, void* ctx) {
-    SetupVertex c[3] = {v[0], v[1], v[2]};
+bool setup_pieces(const SetupState& st, const SetupVertex v[3], bool gl, SetupEmit emit, void* ctx, const SetupVertex* planes) {
+    SetupVertex c[3] = {v[0], v[1], v[2]}, p[3];
+    if (planes) p[0] = planes[0], p[1] = planes[1], p[2] = planes[2];
     if (st.flat)
-        for (uint32_t i = 0; i < 3; ++i) c[i].argb = v[st.provoking].argb, c[i].spec = v[st.provoking].spec;
-    pieces(st, c, nullptr, 0, gl, emit, ctx, 0);
+        for (uint32_t i = 0; i < 3; ++i) c[i].argb = p[i].argb = v[st.provoking].argb, c[i].spec = p[i].spec = v[st.provoking].spec;
+    Run r{st, gl, emit, ctx};
+    pieces(r, c, planes ? p : nullptr, 0, 0);
+    return !r.dropped;
 }
 
 } // namespace fb::trident

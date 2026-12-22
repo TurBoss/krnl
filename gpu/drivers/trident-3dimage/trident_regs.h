@@ -60,9 +60,9 @@ constexpr uint32_t kHdrAttrs = 0x07e00000u, kHdrEnd = 0x00080000u, kHdrAlways = 
 constexpr uint32_t kHdrLastRow = 0xfffu, kSetupClose = 0x000a0000u;
 constexpr uint32_t kEdgeBase = 0x08000000u, kEdgeDec = 0x40000000u; // x decreases along the edge
 
-// Vertex setup mode word
+// Vertex setup mode word, then per vertex Z, colour, texture, W and position (12.4) in register order
 constexpr uint32_t kVtxClose = 0x30000000u, kVtxFull = 0x8000u, kVtxZOn = 0x1000u, kVtxWOn = 0x0800u, kVtxTexOn = 0x0400u, kVtxColorOn = 0x0300u;
-constexpr uint32_t kVtxTieTop = 0x80u, kVtxTieBottom = 0x40u;
+constexpr uint32_t kVtxTieTop = 0x80u, kVtxTieBottom = 0x40u, kVtxCull = 0xc0000000u;
 constexpr uint32_t kVtxLimit = 32;     // pixels between the vertices
 constexpr uint32_t kVtxRange = 0x4000; // Z and texture word spreads
 
@@ -73,7 +73,7 @@ constexpr uint32_t kStripPixels = 4096, kStripTexLog2W = 4, kStripTexLog2H = 8;
 constexpr uint32_t kMaxCoord = 2047;  // 12 bit rows and columns of the 2D and 3D engine
 constexpr uint32_t kMaxPitchPx = 4096; // kOpPitch in pixels, multiples of 8
 constexpr uint32_t kMaxTexLog2 = 8;    // larger textures are addressed wrong
-constexpr uint32_t kMaxLevels = 9;    // of a 256 texel chain; the engine draws the first 8 (LOD exponent clamp 7)
+constexpr uint32_t kMaxLevels = 9;    // of a 256 texel chain; the engine draws the first 7 (level = LOD exponent - 1, exponent clamp 7)
 constexpr uint32_t kMinTexLog2 = 4;    // smaller textures enlarged as the vendor does
 
 // VGA extensions
