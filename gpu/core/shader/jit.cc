@@ -645,17 +645,17 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     }
 
     // Create entry, group loop, and exit blocks.
-    Block* bEntry = f->newBlock();
-    Block* bLoop = f->newBlock();
-    Block* bBody = f->newBlock();
-    Block* bNextG = f->newBlock();
-    Block* bExit = f->newBlock();
+    Block* bEntry = f->newBlock(nullptr);
+    Block* bLoop = f->newBlock(nullptr);
+    Block* bBody = f->newBlock(nullptr);
+    Block* bNextG = f->newBlock(nullptr);
+    Block* bExit = f->newBlock(nullptr);
 
     // Pre-create resume blocks for barriers so bBody can dispatch to them via barrier_id.
     ::Vec<Block*> barrierResume;
     if (num_barriers) {
         barrierResume.resize(num_barriers);
-        for (uint32_t i = 0; i < num_barriers; ++i) barrierResume[i] = f->newBlock();
+        for (uint32_t i = 0; i < num_barriers; ++i) barrierResume[i] = f->newBlock(nullptr);
     }
 
     Builder B{f, bEntry, use_vec, partial};
@@ -760,9 +760,9 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
 
     // If the shader has barriers, dispatch to the resume block when barrier_id > 0.
     if (num_barriers) {
-        Block* bStart = f->newBlock();
+        Block* bStart = f->newBlock(nullptr);
         for (uint32_t bi = 0; bi < num_barriers; ++bi) {
-            Block* bNext = (bi + 1 < num_barriers) ? f->newBlock() : bStart;
+            Block* bNext = (bi + 1 < num_barriers) ? f->newBlock(nullptr) : bStart;
             ::Inst* isThis = B.op2(::Op::Eq, IT_W, barrierIdIn, B.c64(bi + 1));
             B.condBr(isThis, barrierResume[bi], bNext);
             B.bb = bNext;
@@ -1695,9 +1695,9 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 B.storeI(sSlot, curExec);
                 B.storeI(aSlot, alt);
                 storeExec(thenExec);
-                Block* bThen = f->newBlock();
-                Block* bSkip = f->newBlock();
-                Block* bEnd = f->newBlock();
+                Block* bThen = f->newBlock(nullptr);
+                Block* bSkip = f->newBlock(nullptr);
+                Block* bEnd = f->newBlock(nullptr);
                 B.condBr(B.op2(::Op::Ne, IT_W, computeExec4(), B.c64(0)), bThen, bSkip);
                 B.bb = bThen;
                 if (use_vec) B.vl = B.vlen4();
@@ -1712,7 +1712,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 B.bb = fr.elseOrEnd;
                 if (use_vec) B.vl = B.vlen4();
                 storeExec(B.loadI(fr.altSlot));
-                Block* bElse = f->newBlock();
+                Block* bElse = f->newBlock(nullptr);
                 B.condBr(B.op2(::Op::Ne, IT_W, computeExec4(), B.c64(0)), bElse, fr.endBlock);
                 B.bb = bElse;
                 if (use_vec) B.vl = B.vlen4();
@@ -1746,7 +1746,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 B.storeI(loopSavedSlot[d], loadExec());
                 B.storeI(loopBreakSlot[d], getViZero());
                 B.storeI(loopContSlot[d], getViZero());
-                Block* bHead = f->newBlock();
+                Block* bHead = f->newBlock(nullptr);
                 B.br(bHead);
                 B.bb = bHead;
                 if (use_vec) B.vl = B.vlen4();
@@ -1781,7 +1781,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 ::Inst* anyExec = B.op2(::Op::Ne, IT_W, computeExec4(), B.c64(0));
                 ::Inst* underBudget = B.op2(::Op::LtU, IT_W, it, B.c64(interp::kBudget));
                 ::Inst* keepGoing = B.op2(::Op::And, IT_W, anyExec, underBudget);
-                Block* bAfter = f->newBlock();
+                Block* bAfter = f->newBlock(nullptr);
                 B.condBr(keepGoing, lf.head, bAfter);
                 B.bb = bAfter;
                 if (use_vec) B.vl = B.vlen4();
@@ -1811,7 +1811,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
             case gpu::shader::Op::kBarrier: {
                 flushRange(0, total_regs, true);
                 const uint32_t bid = ++nextBarrier;
-                Block* bYield = f->newBlock();
+                Block* bYield = f->newBlock(nullptr);
                 Block* bCont = barrierResume[bid - 1];
                 B.condBr(barriersFlag, bYield, bCont);
 
