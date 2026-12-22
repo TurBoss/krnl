@@ -2366,10 +2366,12 @@ XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drive
 RDNA_SRCS := driver rdna_device rdna_gart rdna_cg rdna_queue rdna_fw rdna_pipe rdna_pipe3d rdna_pipe3d_draw rdna_gfx_ring rdna_graphics_cg rdna_format rdna_draw rdna_raster rdna_discovery rdna_gfx11 rdna_smu rdna_dcn
 RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
 
+SUN_FFB_OBJS := $(patsubst %,$(USER_DIR)/fb_sun_ffb_%.o,driver ffb_2d ffb_display ffb_3d ffb_fog afb)
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \
 	$(USER_DIR)/fb_bcm_vc4.o \
+	$(SUN_FFB_OBJS) \
 	$(USER_DIR)/fb_sunxi_de2.o \
 	$(USER_DIR)/fb_rk_vop.o \
 	$(USER_DIR)/fb_mali400.o \
@@ -2506,6 +2508,12 @@ $(USER_DIR)/fb_boot.o: gpu/drivers/boot-fb/driver.cc gpu/drivers/boot-fb/de2.h u
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_bcm_vc4.o: gpu/drivers/bcm-vc4/driver.cc $(FB_DRV_H) gpu/drivers/common/mode.h user/common/hwio.h user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+SUN_FFB_HDRS := $(wildcard gpu/drivers/sun-ffb/*.h) gpu/drivers/common/firmware.h gpu/drivers/common/fixed_util.h gpu/drivers/common/tnl.h \
+	gpu/core/fixed.h gpu/core/pipe.h user/common/klog.h user/common/pci_client.h user/common/read_all.h $(FB_DRV_H) $(ABI_HDRS)
+$(USER_DIR)/fb_sun_ffb_%.o: gpu/drivers/sun-ffb/%.cc $(SUN_FFB_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
