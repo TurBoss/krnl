@@ -216,9 +216,21 @@ bool resolve_srv_target(const char* srv_path, size_t srv_len, const char** targe
             if (!g_services[i].active || g_services[i].is_prefix != d.is_prefix) continue;
             if (!str_eq(g_services[i].path.data(), g_services[i].path.size(), d.svc_path)) continue;
             if (str_eq(d.svc_path, 1, "/")) {
-                if (str_eq(d.name, 9, "/srv/ext2") && g_services[i].fs_type != abi::FsType::kExt2) continue;
-                if (str_eq(d.name, 10, "/srv/tmpfs") && g_services[i].fs_type != abi::FsType::kTmpfs) continue;
+                if (str_eq(d.name, 9, "/srv/ext2") && !str_eq("ext2", 4, g_services[i].fs_type)) continue;
+                if (str_eq(d.name, 10, "/srv/tmpfs") && !str_eq("tmpfs", 5, g_services[i].fs_type)) continue;
             }
+            *target_out = g_services[i].path.data();
+            *target_len_out = g_services[i].path.size();
+            return true;
+        }
+    }
+    // Dynamic match: "/srv/<fstype>" matches any active service registered with that fs_type string.
+    if (srv_len > 5 && str_eq(srv_path, 5, "/srv/")) {
+        const char* want = srv_path + 5;
+        const size_t wlen = srv_len - 5;
+        for (size_t i = 0; i < g_services.size(); ++i) {
+            if (!g_services[i].active || !g_services[i].fs_type[0]) continue;
+            if (!str_eq(want, wlen, g_services[i].fs_type)) continue;
             *target_out = g_services[i].path.data();
             *target_len_out = g_services[i].path.size();
             return true;
@@ -3267,23 +3279,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             const char* src = "srv";
             if (svc.owner_task_idx < g_task_count && g_tasks[svc.owner_task_idx].name[0] != '\0')
                 src = g_tasks[svc.owner_task_idx].name;
-            const char* fstype = svc.is_prefix ? "p9fs" : "devfs";
-            switch (svc.fs_type) {
-                case abi::FsType::kExt2: fstype = "ext2"; break;
-                case abi::FsType::kFat32: fstype = "vfat"; break;
-                case abi::FsType::kExFat: fstype = "exfat"; break;
-                case abi::FsType::kIso9660: fstype = "iso9660"; break;
-                case abi::FsType::kHfsPlus: fstype = "hfsplus"; break;
-                case abi::FsType::kTmpfs: fstype = "tmpfs"; break;
-                case abi::FsType::kUdf: fstype = "udf"; break;
-                case abi::FsType::kSquashfs: fstype = "squashfs"; break;
-                case abi::FsType::kBtrfs: fstype = "btrfs"; break;
-                case abi::FsType::kSmb: fstype = "smb3"; break;
-                default:
-                    if (str_eq(svc.path.data(), svc.path.size(), "/nfs")) fstype = "nfs4";
-                    else if (str_eq(svc.path.data(), svc.path.size(), "/tmp")) fstype = "tmpfs";
-                    break;
-            }
+            const char* fstype = svc.fs_type[0] ? svc.fs_type : (svc.is_prefix ? "p9fs" : "devfs");
             out.fmt("%s %s %s %s 0 0\n", src, svc.path.data(), fstype,
                     svc.remote_cpu != 0 ? "rw,c1" : svc.read_only ? "ro" : "rw");
         }

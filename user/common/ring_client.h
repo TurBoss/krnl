@@ -60,6 +60,11 @@ inline size_t cstr_len(const char* s) {
     return n;
 }
 
+inline void set_serve_fstype(abi::Sqe& sq, const char* name) {
+    sq.aux[0] = reinterpret_cast<uintptr_t>(name);
+    sq.aux[1] = name ? cstr_len(name) : 0u;
+}
+
 inline abi::Sqe make_sqe(abi::OpCode op,
                          uint32_t handle,
                          uint64_t addr,
