@@ -171,6 +171,7 @@ constexpr uint16_t kPciVendQemu     = 0x1B36u;
 constexpr uint16_t kPciVendBochs    = 0x1234u;
 constexpr uint16_t kPciVendRealtek  = 0x10ECu;
 constexpr uint16_t kPciVendMatrox   = 0x102Bu;
+constexpr uint16_t kPciVend3dfx     = 0x121Au;
 constexpr uint16_t kPciVendApple    = 0x106Bu;
 constexpr uint16_t kPciVend3Com     = 0x10B7u;
 constexpr uint16_t kPciVendVia      = 0x1106u;
@@ -277,6 +278,12 @@ constexpr uint16_t kPciDevMatroxG200_PCI   = 0x0520u; // Matrox Millennium G200 
 constexpr uint16_t kPciDevMatroxG200       = 0x0521u; // Matrox Millennium G200 AGP
 constexpr uint16_t kPciDevMatroxG400       = 0x0525u; // Matrox Millennium G400 / G450
 constexpr uint16_t kPciDevMatroxG550       = 0x2527u; // Matrox Millennium G550
+constexpr uint16_t kPciDev3dfxVoodoo2      = 0x0002u; // 3dfx Voodoo2 (CVG)
+constexpr uint16_t kPciDev3dfxBanshee      = 0x0003u; // 3dfx Voodoo Banshee
+constexpr uint16_t kPciDev3dfxVelocity     = 0x0004u; // 3dfx Velocity 100/200 (Voodoo3 core)
+constexpr uint16_t kPciDev3dfxVoodoo3      = 0x0005u; // 3dfx Voodoo3
+constexpr uint16_t kPciDev3dfxVoodoo4      = 0x0007u; // 3dfx Voodoo4 (VSA-100)
+constexpr uint16_t kPciDev3dfxVoodoo5      = 0x0009u; // 3dfx Voodoo5 (VSA-100)
 constexpr uint16_t kPciDevRealtek8168      = 0x8168u;
 constexpr uint16_t kPciDevRtl8111          = 0x8168u; // RTL8111/8168/8411 PCIe GbE
 constexpr uint16_t kPciDevRtl8161          = 0x8161u; // RTL8111/8168 variant
@@ -518,6 +525,17 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevMatroxG400: return "matrox-g400";
             case kPciDevMatroxG550: return "matrox-g550";
             default: return "matrox-mga";
+        }
+    }
+    if (vendor == kPciVend3dfx) {
+        switch (device) {
+            case kPciDev3dfxVoodoo2: return "3dfx-voodoo2";
+            case kPciDev3dfxBanshee: return "3dfx-banshee";
+            case kPciDev3dfxVelocity: return "3dfx-velocity";
+            case kPciDev3dfxVoodoo3: return "3dfx-voodoo3";
+            case kPciDev3dfxVoodoo4: return "3dfx-voodoo4";
+            case kPciDev3dfxVoodoo5: return "3dfx-voodoo5";
+            default: return "3dfx";
         }
     }
     if (vendor == kPciVendRealtek) {
