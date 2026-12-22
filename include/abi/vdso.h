@@ -27,6 +27,8 @@ constexpr uintptr_t kVdsoClockAddr = 0x1DFFF000u;           // 0x10000000 + 224 
 constexpr uintptr_t kVdsoClockAddr = 0x000000004FFFE000ULL; // 0x10000000 + 1 GiB - 8 KiB
 #elif defined(__ia64__)
 constexpr uintptr_t kVdsoClockAddr = 0x00000010FFFFF000ULL; // 0x1000000000 + 4 GiB - 4 KiB
+#elif defined(__alpha__)
+constexpr uintptr_t kVdsoClockAddr = 0x00000010FFFFE000ULL; // 0x1000000000 + 4 GiB - 8 KiB
 #else
 constexpr uintptr_t kVdsoClockAddr = 0u;
 #endif

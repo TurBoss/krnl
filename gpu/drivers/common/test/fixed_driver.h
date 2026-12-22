@@ -35,6 +35,15 @@ struct Rig {
     bool any_level = false;   // the smallest levels can be drawn to
     float bias_below = 16, bias_above = 16; // steps of the level of detail bias, of negative and other ones
     std::string level_note; // for levels of a texture that the card has no place for
+    bool lod_clamps = true;  // base and largest level, smallest and largest level of detail
+    bool lod_bias = true;
+    bool stipple4 = true;    // 4x4 patterns without kPipeFixedPolyStipple
+    bool mixed_clamps = true; // one axis to the edge, the other to the border
+    uint32_t classics = ~0u; // texture environments of glTexEnv the pictures use, one bit per Classic
+    std::function<PipeFmt(PipeFmt color)> depth_for; // the one depth format of a colour format, if the card ties them
+    std::function<void(P::State&, P::Fixed&)> scene; // makes a random scene one the card draws without notes
+    bool persp_mip = true; // perspective triangles sample mipmaps exactly (else they are drawn with a perspective of 1)
+    uint32_t z24_tolerance = 8; // unorm24 steps a Z24 depth may differ from the reference (float depth formats: more)
     std::function<void()> open;   // a new card
     std::function<void()> finish; // what the CPU reads after this is what was drawn
     // What the state makes of the colours of the triangle and the textures
@@ -198,6 +207,13 @@ void classic_env(abi::PipeTexEnv& e, Classic c, uint32_t units) {
 
 const uint8_t* ref_bytes() { return reinterpret_cast<const uint8_t*>(g_vram.data()); }
 
+// Whether the card has a texture of this kind
+bool supported(PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt fmt, uint32_t levels, uint32_t depth = 1) {
+    P::Texture t;
+    t.fmt = fmt, t.target = target, t.width = w, t.height = h, t.depth = target == PipeTexTarget::kCube ? 6 : depth, t.levels = levels, t.driver_layout = true;
+    return dev()->pipe_tex_size(dev(), t) != 0;
+}
+
 P::Texture make_texture(PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt fmt, uint32_t levels, uint32_t at, uint32_t depth = 1) {
     P::Texture t;
     const bool cube = target == PipeTexTarget::kCube;
@@ -299,7 +315,9 @@ void random_triangles(Triangles& t, uint32_t n, uint32_t units, const P::State& 
     t.b = {}, t.b.units = units ? 32 - static_cast<uint32_t>(__builtin_clz(units)) : 0, t.b.stride = 6 + 4 * t.b.units, t.b.verts = n * 3;
     t.data.assign(size_t{t.b.verts} * t.b.stride, 0);
     for (uint32_t i = 0; i < n; ++i) {
-        const bool persp = t.b.units && rnd(2);
+        const P::TexBinding& b0 = st.tex[1][0];
+        const bool mip = b0.tex.levels > 1 && b0.samp.mip != abi::PipeMipFilter::kNone;
+        const bool persp = t.b.units && rnd(2) && (g_rig.persp_mip || !mip);
         const float cx = frnd(0, kW), cy = frnd(0, kH), size = n > 100 ? frnd(3, 30) : one_in(8) ? 900 : frnd(5, 120);
         const uint32_t flat[2] = {rnd(~0u), rnd(~0u)};
         const float zc = frnd(0.1f, 0.9f), q = one_in(2) ? 1.0f : frnd(0.5f, 2);
@@ -403,6 +421,7 @@ void test_2d(uint32_t rounds) {
         std::vector<uint32_t> px(w * h, c);
         bool ok = false;
         g_where = g_rig.name + ", 2D hook " + std::to_string(op);
+        if ((op == 2 && !dev()->hw_blit_mono1bpp) || (op == 3 && !dev()->hw_clear_z16) || (op == 4 && !dev()->hw_clear_z24s8)) continue;
         if (op == 0) {
             ok = dev()->hw_fill_rect(dev(), at, pitch, x, y, w, h, c);
         } else if (op == 1) {
@@ -449,17 +468,20 @@ void random_sampler(P::Sampler& s, P::Texture& t) {
     // the two clamps that see the border need different modes of it for the whole unit
     for (int i = 0; i < 2; ++i)
         if (s.wrap[i] == abi::PipeWrap::kClamp && s.wrap[1 - i] == abi::PipeWrap::kClampToBorder) s.wrap[i] = abi::PipeWrap::kClampToBorder;
+    if (!g_rig.mixed_clamps)
+        for (int i = 0; i < 2; ++i)
+            if (s.wrap[i] == abi::PipeWrap::kClampToEdge && (s.wrap[1 - i] == abi::PipeWrap::kClampToBorder || s.wrap[1 - i] == abi::PipeWrap::kClamp)) s.wrap[i] = s.wrap[1 - i];
     s.min = rnd(4) ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest, s.mag = rnd(4) ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
     s.mip = rect || cube ? abi::PipeMipFilter::kNone : static_cast<abi::PipeMipFilter>(rnd(3));
     if (cube) s.min = s.mag, s.cube_faces = true;
     for (const abi::PipeWrap w : s.wrap)
         if (w == abi::PipeWrap::kClamp) s.min = s.mag; // the coordinate of GL_CLAMP ends at the edge for both or none
     rand_reg(s.border);
-    if (one_in(3) && s.mip != abi::PipeMipFilter::kNone) { // in the steps of the card, off their ends
+    if (one_in(3) && s.mip != abi::PipeMipFilter::kNone && g_rig.lod_bias) { // in the steps of the card, off their ends
         const int k = static_cast<int>(rnd(180)) - 60;
         s.lod_bias = (static_cast<float>(k) + 0.01f) / (k < 0 ? g_rig.bias_below : g_rig.bias_above);
     }
-    if (t.levels <= 3 || s.mip == abi::PipeMipFilter::kNone) return;
+    if (t.levels <= 3 || s.mip == abi::PipeMipFilter::kNone || !g_rig.lod_clamps) return;
     if (one_in(5)) t.base_level = 1, t.max_level = 2, s.min = s.mag;
     else if (one_in(5)) {
         s.min_lod = static_cast<float>(rnd(2)), s.max_lod = s.min_lod + static_cast<float>(rnd(3));
@@ -475,6 +497,7 @@ void test_pictures(uint32_t rounds) {
     const bool two = caps.fixed_flags & abi::kPipeFixedTwoStencil;
     std::vector<P::Texture> tex;
     auto add = [&](PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt f, uint32_t levels, uint32_t depth = 1) {
+        if (!supported(target, w, h, f, levels, depth)) return;
         tex.push_back(make_texture(target, w, h, f, levels, kTexAt + static_cast<uint32_t>(tex.size()) * kTexRoom, depth));
     };
     add(PipeTexTarget::k2D, 64, 64, PipeFmt::kB8G8R8A8Unorm, 7), add(PipeTexTarget::k2D, 128, 32, PipeFmt::kB5G6R5Unorm, 8);
@@ -496,16 +519,19 @@ void test_pictures(uint32_t rounds) {
         std::unique_ptr<P::State> st(new_state(*f));
         *f = {};
         const bool c565 = one_in(3);
-        const PipeFmt zf = rnd(2) ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm;
-        st->ncolor = 1, st->color[0] = window(c565 ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm, kColorAt), st->zs = window(zf, kDepthAt);
+        const PipeFmt cf = c565 ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm, zr = rnd(2) ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm;
+        const PipeFmt zf = g_rig.depth_for ? g_rig.depth_for(cf) : zr;
+        st->ncolor = 1, st->color[0] = window(cf, kColorAt), st->zs = window(zf, kDepthAt);
 
         // clears, with the masks they honour
         P::Clear c;
         c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks;
         rand4(c.color, 0, 1), c.depth = frnd(0.4f, 1), c.stencil = static_cast<uint8_t>(rnd(256));
+        if (!caps.stencil_ops) c.stencil = 0;
         bool ok = clear_both(*st, c);
         if (one_in(3)) {
             c.mask &= ~abi::kPipeClearNoMasks, c.color[0] = frnd(0, 1), c.depth = frnd(0.4f, 1), c.stencil = static_cast<uint8_t>(rnd(256));
+            if (!caps.stencil_ops) c.stencil = 0;
             st->scissor_en = true, st->scissor = {rnd(kW - 20), rnd(kH - 20), 20 + rnd(200), 20 + rnd(150)};
             st->blend[0].color_mask = static_cast<uint8_t>(rnd(16)), st->ds.depth_write = rnd(2), st->ds.front.writemask = static_cast<uint8_t>(rnd(256));
             ok &= clear_both(*st, c);
@@ -518,7 +544,10 @@ void test_pictures(uint32_t rounds) {
             if (!(units >> u & 1)) continue;
             f->unit[u].flags = abi::kPipeEnvEnable;
             abi::PipeTexEnv& e = f->unit[u].env;
-            classic_env(e, static_cast<Classic>(rnd(kClassics)), units);
+            uint32_t kind;
+            do kind = rnd(kClassics);
+            while (!(g_rig.classics >> kind & 1));
+            classic_env(e, static_cast<Classic>(kind), units);
             scale *= e.op_rgb >= 6 ? 4 : 1 << std::max(e.shift_rgb, e.shift_a);
             P::TexBinding& b = st->tex[1][u];
             b.tex = tex[rnd(static_cast<uint32_t>(tex.size()))];
@@ -531,7 +560,7 @@ void test_pictures(uint32_t rounds) {
         f->alpha_ref = static_cast<float>(ref) / 255;
 
         P::Blend& b = st->blend[0];
-        const bool logic = !units && one_in(4) && f->fog == abi::PipeFog::kOff;
+        const bool logic = !units && one_in(4) && f->fog == abi::PipeFog::kOff && (caps.fixed_flags & abi::kPipeFixedLogicOp);
         if (logic) {
             b.logic = true, b.logic_op = static_cast<abi::PipeLogicOp>(rnd(16)), b.enable = false;
         } else if (rnd(2)) {
@@ -541,10 +570,10 @@ void test_pictures(uint32_t rounds) {
             if ((caps.fixed_flags & abi::kPipeFixedSepAlpha) && rnd(2)) b.src_a = pick<F>(caps.blend_src), b.dst_a = pick<F>(caps.blend_dst), b.eq_a = pick<abi::PipeBlendEq>(caps.blend_eqs);
             rand_reg(st->blend_color);
         }
-        if (one_in(4)) b.color_mask = static_cast<uint8_t>(rnd(16));
+        if (one_in(4) && (caps.fixed_flags & abi::kPipeFixedColorMask)) b.color_mask = static_cast<uint8_t>(rnd(16));
         st->ds.depth_test = rnd(4), st->ds.depth_write = rnd(3), st->ds.depth_func = rnd(2) ? PipeCompare::kLessEqual : static_cast<PipeCompare>(rnd(8));
         bool inexact = false;
-        if (zf == PipeFmt::kZ24UnormS8Uint && rnd(2) && st->ds.depth_func != PipeCompare::kNever) {
+        if (caps.stencil_ops && zf == PipeFmt::kZ24UnormS8Uint && rnd(2) && st->ds.depth_func != PipeCompare::kNever) {
             auto op = [&] {
                 const auto o = static_cast<abi::PipeStencilOp>(rnd(8));
                 inexact |= !(caps.stencil_ops >> static_cast<uint32_t>(o) & 1);
@@ -559,7 +588,7 @@ void test_pictures(uint32_t rounds) {
             if (two && rnd(2)) st->rs.flags |= abi::kPipeRsFrontCcw;
         }
         if (one_in(3)) st->scissor_en = true, st->scissor = {rnd(kW), rnd(kH), 1 + rnd(kW), 1 + rnd(kH)};
-        const bool stipple = one_in(4);
+        const bool stipple = one_in(4) && ((caps.fixed_flags & abi::kPipeFixedPolyStipple) || g_rig.stipple4);
         if (stipple) {
             st->rs.flags |= abi::kPipeRsPolyStipple | (rnd(2) ? abi::kPipeRsFragCoordLowerLeft : 0u);
             for (uint32_t& r : st->rs.poly_stipple) r = rnd(0x10000) | rnd(0x10000) << 16;
@@ -567,6 +596,7 @@ void test_pictures(uint32_t rounds) {
                 for (uint32_t y = 0; y < 32; ++y) st->rs.poly_stipple[y] = (st->rs.poly_stipple[y & 3] & 15) * 0x11111111u;
         }
 
+        if (g_rig.scene) g_rig.scene(*st, *f);
         Triangles tri;
         const bool sum = f->frag_flags & abi::kPipeFragColorSum;
         random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), units, *st, logic && c565, sum, false);
@@ -606,7 +636,7 @@ void test_pictures(uint32_t rounds) {
             if (stipple && !(st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1)) sw[i] = before[0][i], sz[i] = before[1][i];
             drawn += sw[i] != before[0][i] || sz[i] != before[1][i];
             const uint32_t d = distance(col.fmt, hw[i], sw[i]);
-            if (d > tol || (!inexact && distance(st->zs.fmt, hz[i], sz[i]) > (zf == PipeFmt::kZ16Unorm ? 2u : 8u))) ++differ, worst = std::max(worst, d), at = i;
+            if (d > tol || (!inexact && distance(st->zs.fmt, hz[i], sz[i]) > (zf == PipeFmt::kZ16Unorm ? 2u : g_rig.z24_tolerance))) ++differ, worst = std::max(worst, d), at = i;
         }
         ++t.scenes;
         if (inexact && twice) continue; // the first drawing left another stencil value for the second
@@ -732,9 +762,13 @@ void test_levels() {
 void test_render_to_texture(uint32_t rounds) {
     g_rig.open();
     auto f = std::make_unique<P::Fixed>();
-    std::vector<P::Texture> tex = {make_texture(PipeTexTarget::k2D, 128, 64, PipeFmt::kB8G8R8A8Unorm, 8, kTexAt), make_texture(PipeTexTarget::k2D, 64, 64, PipeFmt::kB5G6R5Unorm, 7, kTexAt + kTexRoom),
-                               make_texture(PipeTexTarget::kRect, 100, 60, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt + 2 * kTexRoom), make_texture(PipeTexTarget::kCube, 64, 64, PipeFmt::kB8G8R8A8Unorm, g_rig.cube_levels ? 7 : 1, kTexAt + 3 * kTexRoom)};
-    if (g_rig.caps.features & abi::kPipeFeatTex3d) tex.push_back(make_texture(PipeTexTarget::k3D, 64, 32, PipeFmt::kB8G8R8A8Unorm, 7, kTexAt + 4 * kTexRoom, 8));
+    std::vector<P::Texture> tex;
+    auto add = [&](PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt fmt, uint32_t levels, uint32_t at, uint32_t depth = 1) {
+        if (supported(target, w, h, fmt, levels, depth)) tex.push_back(make_texture(target, w, h, fmt, levels, at, depth));
+    };
+    add(PipeTexTarget::k2D, 128, 64, PipeFmt::kB8G8R8A8Unorm, 8, kTexAt), add(PipeTexTarget::k2D, 64, 64, PipeFmt::kB5G6R5Unorm, 7, kTexAt + kTexRoom);
+    add(PipeTexTarget::kRect, 100, 60, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt + 2 * kTexRoom), add(PipeTexTarget::kCube, 64, 64, PipeFmt::kB8G8R8A8Unorm, g_rig.cube_levels ? 7 : 1, kTexAt + 3 * kTexRoom);
+    if (g_rig.caps.features & abi::kPipeFeatTex3d) add(PipeTexTarget::k3D, 64, 32, PipeFmt::kB8G8R8A8Unorm, 7, kTexAt + 4 * kTexRoom, 8);
     for (uint32_t round = 0; round < rounds; ++round) {
         g_where = g_rig.name + ", render to texture " + std::to_string(round);
         std::unique_ptr<P::State> st(new_state(*f));
@@ -744,7 +778,9 @@ void test_render_to_texture(uint32_t rounds) {
         const uint32_t level = t.levels > 1 ? rnd(g_rig.any_level ? t.levels : 2) : 0, slices = std::max(t.depth >> level, 1u), face = cube ? rnd(6) : volume ? rnd(slices) : 0;
         st->ncolor = 1, st->color[0] = level_of(t, level, face);
         P::Texture z;
-        z.fmt = rnd(2) ? PipeFmt::kZ16Unorm : PipeFmt::kZ24UnormS8Uint, z.width = st->color[0].width, z.height = st->color[0].height, z.driver_layout = true;
+        z.fmt = rnd(2) ? PipeFmt::kZ16Unorm : PipeFmt::kZ24UnormS8Uint;
+        if (g_rig.depth_for) z.fmt = g_rig.depth_for(t.fmt);
+        z.width = st->color[0].width, z.height = st->color[0].height, z.driver_layout = true;
         z.mem = {kDepthAt, dev()->pipe_tex_size(dev(), z)}, st->zs = level_of(z, 0, 0);
         check(z.mem.size, "depth texture");
         P::Clear c;

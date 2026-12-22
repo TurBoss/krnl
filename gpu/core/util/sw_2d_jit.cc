@@ -13,9 +13,9 @@
 #include "codegen/target.h"
 #include "comp/compile.h"
 #include "comp/ir.h"
+#include "core/util/jit_cache.h"
 #include "core/util/jit_vlen.h"
 
-#include <atomic>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -713,19 +713,7 @@ static bool emit_span_ir(IRModule& M, const Target& T, CompOp op, Fmt2d dst_fmt,
     return true;
 }
 
-constexpr uint32_t kCacheCap = 128;
-
-struct CacheEntry {
-    uint64_t key = 0;
-    JitImage img;
-    Obj obj;
-    SpanFn fn = nullptr;
-    bool failed = false;
-    std::atomic<bool> ready{false};
-};
-
-static std::atomic_flag gCacheLock = ATOMIC_FLAG_INIT;
-static CacheEntry gCache[kCacheCap];
+sw::JitCache gCache;
 
 static uint64_t make_key(CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt, uint16_t flags) {
     return (static_cast<uint64_t>(op) << 0) | (static_cast<uint64_t>(dst_fmt) << 8) |
@@ -743,76 +731,11 @@ SpanFn lookup_or_compile(CompOp op, Fmt2d dst_fmt, Fmt2d src_fmt, Fmt2d mask_fmt
 
     const Fmt2d normSrc = (flags & kFlagHasSrc) ? src_fmt : Fmt2d::kNative;
     const Fmt2d normMsk = (flags & kFlagHasMask) ? mask_fmt : Fmt2d::kNative;
-    const uint64_t key = make_key(op, dst_fmt, normSrc, normMsk, flags);
-
-    // Lock-free fast path on cache hit.
-    for (uint32_t i = 0; i < kCacheCap; ++i) {
-        if (gCache[i].ready.load(std::memory_order_acquire) && gCache[i].key == key)
-            return gCache[i].failed ? nullptr : gCache[i].fn;
-    }
-
-    while (gCacheLock.test_and_set(std::memory_order_acquire))
-        ;
-    struct Unlock {
-        ~Unlock() { gCacheLock.clear(std::memory_order_release); }
-    } guard;
-
-    CacheEntry* freeSlot = nullptr;
-    for (uint32_t i = 0; i < kCacheCap; ++i) {
-        if (gCache[i].ready.load(std::memory_order_relaxed)) {
-            if (gCache[i].key == key) return gCache[i].failed ? nullptr : gCache[i].fn;
-        } else if (!freeSlot) {
-            freeSlot = &gCache[i];
-        }
-    }
-    if (!freeSlot) return nullptr;
-
-    freeSlot->key = key;
-    const char* targetName = hostTarget();
-    Target* T = targetName ? targetByName(targetName) : nullptr;
-    if (T) enableHostExts(*T, false);
-    if (!T) {
-        freeSlot->failed = true;
-        freeSlot->ready.store(true, std::memory_order_release);
-        return nullptr;
-    }
-
-    IRModule M;
-    M.wordBits = T->wordBits();
-    M.cc = T->cc;
-
-    if (!emit_span_ir(M, *T, op, dst_fmt, normSrc, normMsk, flags)) {
-        freeSlot->failed = true;
-        freeSlot->ready.store(true, std::memory_order_release);
-        return nullptr;
-    }
-
-    CompileOptions opt;
-    opt.optLevel = 2;
-    StrBuf err;
-    if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
-        freeSlot->failed = true;
-        freeSlot->ready.store(true, std::memory_order_release);
-        return nullptr;
-    }
-
-    freeSlot->fn = reinterpret_cast<SpanFn>(freeSlot->img.lookup(freeSlot->obj, "sw2d_span"));
-    freeSlot->failed = (freeSlot->fn == nullptr);
-    freeSlot->ready.store(true, std::memory_order_release);
-    return freeSlot->fn;
+    return reinterpret_cast<SpanFn>(gCache.get(make_key(op, dst_fmt, normSrc, normMsk, flags), "sw2d_span", [&](IRModule& M, const Target& T) {
+        return emit_span_ir(M, T, op, dst_fmt, normSrc, normMsk, flags);
+    }));
 }
 
-namespace {
-struct RawCacheEntry {
-    JitImage img;
-    Obj obj;
-    void* fn = nullptr;
-    bool failed = false;
-    std::atomic<bool> ready{false};
-};
-static RawCacheEntry gFillCache[5];
-static RawCacheEntry gCopyCache;
-} // namespace
 
 // rivr expands MemCopy and MemSet with VLen even on fixed-width SIMD.
 // Share the explicit full-vector loop and scalar tail for those byte rows.
@@ -889,32 +812,11 @@ static void emit_row(Builder& B, const Target& T, uint8_t bytes, ::Inst* dstArg,
     B.add(f->newInst(::Op::Ret, IT_VOID, bExit));
 }
 
-FillRowFn lookup_fill(uint8_t bytes) {
-    if (bytes != 1 && bytes != 2 && bytes != 4) return nullptr;
-    RawCacheEntry& e = gFillCache[bytes];
-    if (e.ready.load(std::memory_order_acquire)) return e.failed ? nullptr : reinterpret_cast<FillRowFn>(e.fn);
-    while (gCacheLock.test_and_set(std::memory_order_acquire))
-        ;
-    struct Unlock {
-        ~Unlock() { gCacheLock.clear(std::memory_order_release); }
-    } guard;
-
-    if (e.ready.load(std::memory_order_relaxed)) return e.failed ? nullptr : reinterpret_cast<FillRowFn>(e.fn);
-
-    const char* targetName = hostTarget();
-    Target* T = targetName ? targetByName(targetName) : nullptr;
-    if (T) enableHostExts(*T, false);
-    if (!T || T->bigEndian) {
-        e.failed = true;
-        e.ready.store(true, std::memory_order_release);
-        return nullptr;
-    }
-
-    IRModule M;
-    M.wordBits = T->wordBits();
-    M.cc = T->cc;
+namespace {
+// A row function (dst, pixel or src, count) of name around emit_row
+bool emit_row_fn(IRModule& M, const Target& T, const char* name, uint8_t bytes, bool copy) {
     IRFunc* f = M.A.make<IRFunc>();
-    f->name = strtab.intern("sw2d_fill_row");
+    f->name = strtab.intern(name);
     f->index = M.funcs.n;
     f->retTy = IT_VOID;
     f->retVal = false;
@@ -925,85 +827,26 @@ FillRowFn lookup_fill(uint8_t bytes) {
 
     Block* bEntry = f->newBlock();
     Builder B{f, bEntry, false};
-    ::Inst* dstArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
-    dstArg->imm = 0;
-    ::Inst* pxArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
-    pxArg->imm = 1;
-    ::Inst* cntArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
-    cntArg->imm = 2;
+    ::Inst* arg[3];
+    for (int i = 0; i < 3; ++i) arg[i] = B.add(f->newInst(::Op::Arg, IT_W, bEntry)), arg[i]->imm = i;
+    emit_row(B, T, bytes, arg[0], copy ? arg[1] : nullptr, copy ? nullptr : arg[1], arg[2]);
+    return true;
+}
+sw::JitCache gRowCache; // fills by pixel bytes, copies at kCopyKey
+constexpr uint64_t kCopyKey = 0x100;
+} // namespace
 
-    emit_row(B, *T, bytes, dstArg, nullptr, pxArg, cntArg);
-
-    CompileOptions opt;
-    opt.optLevel = 2;
-    StrBuf err;
-    if (!jitCompileIR(M, *T, opt, e.img, e.obj, &err)) {
-        e.failed = true;
-        e.ready.store(true, std::memory_order_release);
-        return nullptr;
-    }
-    e.fn = e.img.lookup(e.obj, "sw2d_fill_row");
-    e.failed = (e.fn == nullptr);
-    e.ready.store(true, std::memory_order_release);
-    return reinterpret_cast<FillRowFn>(e.fn);
+FillRowFn lookup_fill(uint8_t bytes) {
+    if (bytes != 1 && bytes != 2 && bytes != 4) return nullptr;
+    return reinterpret_cast<FillRowFn>(gRowCache.get(bytes, "sw2d_fill_row", [&](IRModule& M, const Target& T) {
+        return !T.bigEndian && emit_row_fn(M, T, "sw2d_fill_row", bytes, false);
+    }));
 }
 
 CopyRowFn lookup_copy() {
-    if (gCopyCache.ready.load(std::memory_order_acquire))
-        return gCopyCache.failed ? nullptr : reinterpret_cast<CopyRowFn>(gCopyCache.fn);
-    while (gCacheLock.test_and_set(std::memory_order_acquire))
-        ;
-    struct Unlock {
-        ~Unlock() { gCacheLock.clear(std::memory_order_release); }
-    } guard;
-
-    if (gCopyCache.ready.load(std::memory_order_relaxed))
-        return gCopyCache.failed ? nullptr : reinterpret_cast<CopyRowFn>(gCopyCache.fn);
-
-    const char* targetName = hostTarget();
-    Target* T = targetName ? targetByName(targetName) : nullptr;
-    if (T) enableHostExts(*T, false);
-    if (!T) {
-        gCopyCache.failed = true;
-        gCopyCache.ready.store(true, std::memory_order_release);
-        return nullptr;
-    }
-
-    IRModule M;
-    M.wordBits = T->wordBits();
-    M.cc = T->cc;
-    IRFunc* f = M.A.make<IRFunc>();
-    f->name = strtab.intern("sw2d_copy_row");
-    f->index = M.funcs.n;
-    f->retTy = IT_VOID;
-    f->retVal = false;
-    f->exported = true;
-    for (int i = 0; i < 3; ++i) f->paramTy.push(IT_W);
-    f->nparams = 3;
-    M.funcs.push(f);
-
-    Block* bEntry = f->newBlock();
-    Builder B{f, bEntry, false};
-    ::Inst* dstArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
-    dstArg->imm = 0;
-    ::Inst* srcArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
-    srcArg->imm = 1;
-    ::Inst* lenArg = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
-    lenArg->imm = 2;
-    emit_row(B, *T, 1, dstArg, srcArg, nullptr, lenArg);
-
-    CompileOptions opt;
-    opt.optLevel = 2;
-    StrBuf err;
-    if (!jitCompileIR(M, *T, opt, gCopyCache.img, gCopyCache.obj, &err)) {
-        gCopyCache.failed = true;
-        gCopyCache.ready.store(true, std::memory_order_release);
-        return nullptr;
-    }
-    gCopyCache.fn = gCopyCache.img.lookup(gCopyCache.obj, "sw2d_copy_row");
-    gCopyCache.failed = (gCopyCache.fn == nullptr);
-    gCopyCache.ready.store(true, std::memory_order_release);
-    return reinterpret_cast<CopyRowFn>(gCopyCache.fn);
+    return reinterpret_cast<CopyRowFn>(gRowCache.get(kCopyKey, "sw2d_copy_row", [](IRModule& M, const Target& T) {
+        return emit_row_fn(M, T, "sw2d_copy_row", 1, true);
+    }));
 }
 
 } // namespace gpu::sw2d::jit
