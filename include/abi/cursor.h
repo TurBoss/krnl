@@ -130,4 +130,17 @@ inline void encode_2bpp_and_xor_lsb(const uint32_t* argb64x64, uint8_t out[1024]
     }
 }
 
+// Encode 64x64 ARGB8888 cursor into packed 2bpp codes, first pixel in the low bits of a byte (1024 bytes):
+// 00 colour 0 (outline), 01 colour 1 (fill), 10 transparent. Used by the ATI Mach64 hardware cursor.
+inline void encode_2bpp_packed_lsb(const uint32_t* argb64x64, uint8_t out[1024]) {
+    for (uint32_t i = 0; i < kCursorSize * kCursorSize / 4u; ++i) {
+        uint8_t b = 0;
+        for (uint32_t k = 0; k < 4u; ++k) {
+            const uint8_t c = argb64x64 ? classify_argb(argb64x64[i * 4u + k]) : 0u;
+            b |= static_cast<uint8_t>((c == 1u ? 0u : c == 2u ? 1u : 2u) << (k * 2u));
+        }
+        out[i] = b;
+    }
+}
+
 } // namespace abi::cursor
