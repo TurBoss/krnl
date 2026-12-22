@@ -23,7 +23,7 @@ bool show(fb::FbDev* dev, const SurfaceView& s, bool vsync) {
         return true;
     }
     if (!s.color.tiling) return flippable(dev, s) && set_scanout(dev, s.vram_off, vsync);
-    if (!s.color.shows || s.width != dev->width || s.height < dev->height || !dev->color_show(dev, s.color, vsync)) return false;
+    if (!s.color.shows || (dev->bpp != 32 && !screen_format(dev, s)) || s.width != dev->width || s.height < dev->height || !dev->color_show(dev, s.color, vsync)) return false;
     g_scanout = static_cast<uint32_t>(s.vram_off), g_scanout_pitch = s.color.pitch;
     return true;
 }
@@ -585,7 +585,7 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
                 const bool whole = !arg(2) && !arg(3) && w >= dst.width && h >= dst.height;
                 const bool buffered = !lost && whole && !vsync && (dev->hw_flip_fenced || dev->hw_queue_scanout) &&
                     (arg(6) & abi::kPageFlipFlagBuffered) && off + words * 4u == cs_bytes &&
-                    !src.color.tiling && src.bpp == 32u && src.vram_off < vram_total(dev) && flippable(dev, src);
+                    !src.color.tiling && src.bpp == dev->bpp && src.vram_off < vram_total(dev) && flippable(dev, src);
                 if (mailbox && !buffered) finish_flip(dev);
                 const uint64_t fence = buffered && dev->hw_flip_fenced ? dev->hw_fence(dev) : 0;
                 bool queued = false;

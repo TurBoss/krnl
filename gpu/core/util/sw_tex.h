@@ -47,7 +47,7 @@ struct TexUnit {
     TexLevel lv[kTexMaxLevels];
 };
 
-// Per-stage sampling state; units are set up lazily from the bindings on first use in a draw.
+// Per-stage sampling state; units are set up lazily from the bindings on first use in a draw, by any worker thread.
 struct TexStage {
     const uint8_t* vram;
     uint64_t vram_size;

@@ -269,8 +269,15 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
                 : (req.flags & abi::kGemFlagFmtArgb4444) ? 2u
                 : (req.flags & abi::kGemFlagFmtArgb1555) ? 3u : 0u;
         const bool is_z24s8 = (req.flags & abi::kGemFlagDepth24S8) != 0u;
-        bpp = req.bpp ? req.bpp : (is_z24s8 ? 32u : (((req.flags & abi::kGemFlagDepth) || tex_fmt != 0u) ? 16u : 32u));
-        if ((bpp != 16u && bpp != 32u) || w == 0 || h == 0 || w > abi::kMaxTexDim || h > abi::kMaxTexDim) return;
+        const auto by_fmt = static_cast<abi::Fmt2d>(req.fmt); // colour buffers of the screen's formats
+        if (req.fmt && ((req.flags & (abi::kGemFlagDepth | abi::kGemFlagDepth24S8)) || !gpu::fmt_depth(by_fmt)))
+            return;
+        if (req.fmt) tex_fmt = legacy_tex_fmt(by_fmt);
+        bpp = req.fmt ? gpu::fmt2d(by_fmt).bpp
+                      : req.bpp ? req.bpp : (is_z24s8 ? 32u : (((req.flags & abi::kGemFlagDepth) || tex_fmt != 0u) ? 16u : 32u));
+        if ((bpp != 8u && bpp != 16u && bpp != 24u && bpp != 32u) || (!req.fmt && bpp != 16u && bpp != 32u) || w == 0 || h == 0 ||
+            w > abi::kMaxTexDim || h > abi::kMaxTexDim)
+            return;
         uint64_t pitch64 = (w == dev->width && bpp == dev->bpp && (req.flags & abi::kGemFlagMipmap) == 0u)
                              ? uint64_t{dev->pitch} : uint64_t{w} * (bpp / 8u);
         const bool is_depth_bo = (req.flags & (abi::kGemFlagDepth | abi::kGemFlagDepth24S8)) != 0u;
@@ -307,7 +314,8 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         }
         if (bytes > kMaxBoBytes) return;
         if (!is_depth_bo)
-            fmt = bpp == 32u ? ((req.flags & abi::kGemFlagScanout) ? abi::Fmt2d::kXrgb8888 : abi::Fmt2d::kArgb8888)
+            fmt = req.fmt ? by_fmt
+                : bpp == 32u ? ((req.flags & abi::kGemFlagScanout) ? (dev->bpp == 32u && gpu::fmt2d_color(dev->fmt) != gpu::pipe::PipeFmt::kNone ? dev->fmt : abi::Fmt2d::kXrgb8888) : abi::Fmt2d::kArgb8888)
                 : tex_fmt == 2u ? abi::Fmt2d::kArgb4444 : tex_fmt == 3u ? abi::Fmt2d::kArgb1555 : abi::Fmt2d::kRgb565;
     }
     fb::ColorSurf color;
@@ -385,7 +393,8 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             bo.in_vram = true, bo.alloc = bo.vram_off = color.vram_off = off, bo.alloc_sz = (color.bytes + 4095u) & ~uint64_t{4095};
             bo.color = color, bo.pitch = color.pitch, bo.size = static_cast<uint32_t>(color.bytes);
         };
-        const bool flippable = !pipe_bo && bo.bpp == 32u && bytes >= dev->fb_bytes; // may become the scanout
+        const bool screen_fmt = dev->bpp == 32u ? bo.bpp == 32u : gpu::fmt2d_same_layout(fmt, dev->fmt);
+        const bool flippable = !pipe_bo && screen_fmt && bytes >= dev->fb_bytes; // may become the scanout
         // Reserved scanout memory consists of whole, tile-padded frames.
         // Keep the original console separate from the drawing buffers.
         const bool spare = dev->scanout_dma && flippable && plain_color && !depth &&
@@ -404,6 +413,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         };
         for (const GemBo& o : g_gem_bos) front_taken |= o.used && o.in_vram && !o.alloc_sz;
         if (!dev->scanout_dma && (req.flags & abi::kGemFlagScanout) && !front_taken && bytes <= dev->fb_bytes && dev->pixels &&
+            gpu::fmt2d_same_layout(fmt, dev->fmt) &&
             can_access_scanout(cctx.client_pid, cctx.client_uid)) {
             bo.in_vram = true, bo.vram_off = 0; // aliases the boot scanout, not heap-owned
             bo.flags |= abi::kGemFlagScanout, resp.caps |= abi::kDrmCapBoScanout;
@@ -715,7 +725,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
         bool perm_denied = false;
         if (resolve_surface(dev, req.handle, &s, cctx.file, &perm_denied, true)) {
             resp.status = 0;
-            if (s.color.tiling) {
+            if (s.color.tiling || !screen_format(dev, s)) {
                 resp.status = present(dev, cctx, req.handle, s, true, false, 0, 0, 0, 0, s.width, s.height);
             } else {
                 note_shown(cctx, req.handle);
@@ -882,8 +892,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             const bool raw = (req.flags & abi::kReadPixelsRaw) != 0u;
             gpusrv::BoView v;
             const bool viewed = gpusrv::bo_view(dev, target_h, reader, v);
-            if (req.handle == 0u && v.fmt == abi::Fmt2d::kNative && v.bpp == 32u) v.fmt = abi::Fmt2d::kXrgb8888;
-            const bool as_2d = viewed && v.fmt != abi::Fmt2d::kNative && (raw || (v.flags & abi::kGemFlag2d) != 0u);
+            const bool as_2d = viewed && v.fmt != abi::Fmt2d::kNative &&
+                               (raw || (v.flags & abi::kGemFlag2d) != 0u || !legacy_readable(v.bpp, v.fmt));
             const bool placed = viewed && dev->pipe_tex_read && gpusrv::bo_driver_layout(dev, v, cctx.pipe);
             if ((placed || v.high) && v.tex.levels > 1u) s.mip_levels = static_cast<uint8_t>(v.tex.levels); // only the size of a level matters
             const bool compressed = viewed && gpu::pipe::fmt_info(v.tex.fmt).compressed;

@@ -42,6 +42,8 @@ struct Rig {
     uint32_t classics = ~0u; // texture environments of glTexEnv the pictures use, one bit per Classic
     bool one_env_color = false; // the units share one texture environment colour
     std::function<PipeFmt(PipeFmt color)> depth_for; // the one depth format of a colour format, if the card ties them
+    std::function<void(P::State&, P::Fixed&)> scene; // makes a random scene one the card draws without notes
+    bool persp_mip = true; // perspective triangles sample mipmaps exactly (else they are drawn with a perspective of 1)
     uint32_t z24_tolerance = 8; // unorm24 steps a Z24 depth may differ from the reference (float depth formats: more)
     std::function<void()> open;   // a new card
     std::function<void()> finish; // what the CPU reads after this is what was drawn
@@ -314,7 +316,9 @@ void random_triangles(Triangles& t, uint32_t n, uint32_t units, const P::State& 
     t.b = {}, t.b.units = units ? 32 - static_cast<uint32_t>(__builtin_clz(units)) : 0, t.b.stride = 6 + 4 * t.b.units, t.b.verts = n * 3;
     t.data.assign(size_t{t.b.verts} * t.b.stride, 0);
     for (uint32_t i = 0; i < n; ++i) {
-        const bool persp = t.b.units && rnd(2);
+        const P::TexBinding& b0 = st.tex[1][0];
+        const bool mip = b0.tex.levels > 1 && b0.samp.mip != abi::PipeMipFilter::kNone;
+        const bool persp = t.b.units && rnd(2) && (g_rig.persp_mip || !mip);
         const float cx = frnd(0, kW), cy = frnd(0, kH), size = n > 100 ? frnd(3, 30) : one_in(8) ? 900 : frnd(5, 120);
         const uint32_t flat[2] = {rnd(~0u), rnd(~0u)};
         const float zc = frnd(0.1f, 0.9f), q = one_in(2) ? 1.0f : frnd(0.5f, 2);
@@ -595,6 +599,7 @@ void test_pictures(uint32_t rounds) {
                 for (uint32_t y = 0; y < 32; ++y) st->rs.poly_stipple[y] = (st->rs.poly_stipple[y & 3] & 15) * 0x11111111u;
         }
 
+        if (g_rig.scene) g_rig.scene(*st, *f);
         Triangles tri;
         const bool sum = f->frag_flags & abi::kPipeFragColorSum;
         random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), units, *st, logic && c565, sum, false);
