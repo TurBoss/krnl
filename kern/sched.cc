@@ -612,7 +612,7 @@ void wait_for_work(hal::CpuId cpu) {
 }
 
 void shutdown_if_finished() {
-    if (g_seen_client_task && !any_client_alive() && !any_pending_service_msgs() && !any_server_runnable()) {
+    if (g_seen_client_task && !any_client_alive() && !any_pending_service_msgs() && !any_server_runnable() && !swap_has_pending_io()) {
         static bool started = false;
         if (started) { // another CPU is already shutting down
             kern_lock_release();
@@ -1070,6 +1070,7 @@ int32_t handle_affinity(Task* t, Task& target, const abi::Sqe& sqe, bool* should
 
 // Unmaps and frees the pages of all VMAs; the (empty) list keeps its storage.
 void free_task_vmas(Task& t, hal::AspaceId aspace) {
+    swap_drop_all(t);
     if (!g_hal || !g_hal->aspace_query_page || aspace == hal::kInvalidAspace) {
         t.vm.vmas.clear();
         return;
@@ -1695,6 +1696,7 @@ void end_service(size_t i) {
     for (size_t k = g_lost_opens.size(); k-- > 0;)
         if (g_lost_opens[k].svc_idx == i) g_lost_opens.erase(k);
     svc.active = false;
+    swap_on_service_close(static_cast<uint32_t>(i));
     svc.free_queue();
     svc.late_notes.release();
     if (svc.polls) forget_readiness(static_cast<uint32_t>(i));
@@ -2189,6 +2191,10 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
                     }
                 }
             }
+        }
+        if (!swap_clone_vmas(*parent, child)) {
+            reap_task(child);
+            return fork_failed("swapped pages", *parent);
         }
     }
     // The result is written to the child's ring; that of a thread is in anonymous memory.

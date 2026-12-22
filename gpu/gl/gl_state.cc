@@ -1040,7 +1040,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_DEPTH_BITS) {
         params[0] = (g.z_is_24s8 || has_glsl(g)) ? 24 : 16;
     } else if (pname == GL_STENCIL_BITS) {
-        params[0] = (g.z_is_24s8 || has_glsl(g) || (g.caps & abi::kDrmCapStencil)) ? 8 : 0;
+        params[0] = (g.z_is_24s8 || has_glsl(g) || (g.caps & abi::kDrmCapStencil)) ? stencil_bits(g) : 0;
     } else if (pname == GL_SAMPLES || pname == GL_SAMPLE_BUFFERS) {
         params[0] = static_cast<GLint>(pname == GL_SAMPLES ? draw_samples(g) : draw_samples(g) != 0u);
     } else if (pname == GL_SUBPIXEL_BITS) {
@@ -1600,7 +1600,7 @@ bool glint::tex_format_param(GLenum base, GLenum ifmt, bool comp_signed, GLenum 
         *params = !depth ? 0 : static_cast<GLint>(ds_depth_bits(ds_fmt(ifmt)) == 32 ? GL_FLOAT : GL_UNSIGNED_NORMALIZED);
         break;
     case GL_TEXTURE_DEPTH_SIZE: *params = depth ? ds_depth_bits(ds_fmt(ifmt)) : 0; break;
-    case GL_TEXTURE_STENCIL_SIZE: *params = base == GL_DEPTH_STENCIL || base == GL_STENCIL_INDEX ? 8 : 0; break;
+    case GL_TEXTURE_STENCIL_SIZE: *params = base == GL_DEPTH_STENCIL || base == GL_STENCIL_INDEX ? stencil_bits(ctx()) : 0; break;
     default: return false;
     }
     return true;

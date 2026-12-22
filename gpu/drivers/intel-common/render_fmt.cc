@@ -125,6 +125,7 @@ constexpr FmtMap kMap[] = {
     {kEacSignedRg11, kNoFmt, false, true},                  // kEacRg11Snorm
     {kNoFmt, kNoFmt, false, false},                         // kB8G8R8Unorm
     {kNoFmt, kNoFmt, false, false},                         // kB2G3R3Unorm
+    {kNoFmt, kNoFmt, false, false},                         // kX8B8G8R8Unorm
 };
 static_assert(sizeof(kMap) / sizeof(kMap[0]) == static_cast<size_t>(PipeFmt::kCount));
 

@@ -43,7 +43,7 @@ inline constexpr Fmt2dInfo kFmt2d[static_cast<uint32_t>(abi::Fmt2d::kCount)] = {
     {8, {0, 0}, {0, 0}, {0, 0}, {0, 8}, abi::PipeFmt::kR8Unorm, false},
     {1, {0, 0}, {0, 0}, {0, 0}, {0, 1}, abi::PipeFmt::kR8Unorm, false},
     {8, {5, 3}, {2, 3}, {0, 2}, {0, 0}, abi::PipeFmt::kB2G3R3Unorm, false},
-    {32, {24, 8}, {16, 8}, {8, 8}, {0, 0}, abi::PipeFmt::kNone, false},
+    {32, {24, 8}, {16, 8}, {8, 8}, {0, 0}, abi::PipeFmt::kX8B8G8R8Unorm, false},
 };
 constexpr const Fmt2dInfo& fmt2d(abi::Fmt2d f) { return kFmt2d[static_cast<uint32_t>(f)]; }
 

@@ -9,6 +9,17 @@
 
 namespace abi {
 
+constexpr uint16_t kPciVendSgi            = 0x10A9u;
+constexpr uint16_t kPciDevSgiIoc3         = 0x0003u; // SGI IOC3 (Octane BaseIO Ethernet/Serial/PS2/RTC)
+constexpr uint16_t kPciDevSgiRad1         = 0x0005u; // SGI RAD1 (Octane BaseIO Audio)
+constexpr uint16_t kPciVendQlogic         = 0x1077u;
+constexpr uint16_t kPciDevQla1020         = 0x1020u; // QLogic ISP1020/1040A/1040B SCSI (Octane BaseIO)
+constexpr uint16_t kPciDevQla1080         = 0x1080u;
+constexpr uint16_t kPciDevQla1240         = 0x1240u;
+constexpr uint16_t kPciDevQla1280         = 0x1280u;
+constexpr uint16_t kPciDevQla1216         = 0x1216u;
+constexpr uint16_t kPciDevQla1016         = 0x1016u;
+
 // PCI Capability IDs
 constexpr uint8_t kPciCapIdPm            = 0x01u;
 constexpr uint8_t kPciCapIdAgp           = 0x02u;
@@ -179,6 +190,8 @@ constexpr uint16_t kPciVend3Com     = 0x10B7u;
 constexpr uint16_t kPciVendVia      = 0x1106u;
 constexpr uint16_t kPciVendAti      = 0x1002u;
 constexpr uint16_t kPciVendNvidia   = 0x10DEu;
+constexpr uint16_t kPciVendSgs      = 0x104Au; // SGS-Thomson, STG2000 (NV1)
+constexpr uint16_t kPciDevNv1_0008 = 0x0008u, kPciDevNv1_0009 = 0x0009u; // NV1 / STG2000, driven on function 1
 constexpr uint16_t kPciVendAmd      = 0x1022u;
 constexpr uint16_t kPciVendAli      = 0x10B9u;
 constexpr uint16_t kPciVendTi       = 0x104Cu; // Texas Instruments
@@ -385,6 +398,7 @@ constexpr uint16_t kPciDevViaRhine1        = 0x3043u; // VIA VT86C100A Rhine-I
 constexpr uint16_t kPciDevViaRhine2        = 0x3065u; // VIA VT6102 Rhine-II
 constexpr uint16_t kPciDevViaRhine3        = 0x3106u; // VIA VT6105/VT6105LOM Rhine-III
 constexpr uint16_t kPciDevViaRhine3M       = 0x3053u; // VIA VT6105M Rhine-III Management
+constexpr uint16_t kPciDevViaChrome9Vx900  = 0x7122u; // VIA VX900 Chrome9 HD Graphics
 constexpr uint16_t kPciDevAtiR100Qd        = 0x5144u; // ATI Radeon 7200 (R100 QD)
 constexpr uint16_t kPciDevAtiR100Qe        = 0x5145u; // ATI Radeon 7200 (R100 QE)
 constexpr uint16_t kPciDevAtiR100Qf        = 0x5146u; // ATI Radeon 7200 (R100 QF)
@@ -645,6 +659,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevViaRhine3M:      return "via-rhine3m";
             case kPciDevViaVt6306:       return "via-vt6306-fw";
             case kPciDevViaVt6315:       return "via-vt6315-fw";
+            case kPciDevViaChrome9Vx900: return "via-chrome9-vx900";
             default: break;
         }
     }

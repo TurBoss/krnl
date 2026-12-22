@@ -132,9 +132,9 @@ bool Ctx::setup_targets() {
         for (uint32_t o = 0; fi && o < fi->outputs; ++o)
             if (ip::output(fsp, o).sem == Sem::kColor && ip::output(fsp, o).index == (fi->color0_all ? 0u : i)) out = o;
         const pipe::Blend& b = s.blend[i];
-        uint8_t all[16];
+        uint8_t all[16]; // whole pixels: bits of no channel (X) are kept
         Rt& r = rt[nrt];
-        chan_mask(cl, 0xf, all);
+        for (uint32_t k = 0; k < 16; ++k) all[k] = k < bpp ? 0xff : 0;
         chan_mask(cl, b.color_mask & 0xf, r.wmask);
         bool used = false, full = true;
         for (int k = 0; k < 16; ++k) used |= r.wmask[k] != 0, full &= r.wmask[k] == all[k];
