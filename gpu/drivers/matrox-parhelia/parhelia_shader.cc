@@ -460,9 +460,20 @@ bool compile_fs(const gpu::shader::Module& ir, ParheliaShader& sh) {
                 uint32_t slot = ci.has_const[0] ? 1u : 0u;
                 if (ci.has_const[slot]) return false;
                 ci.has_const[slot] = 1u;
+                ci.const_is_cb[slot] = 0u;
                 for (uint32_t c = 0; c < 4u; ++c) {
                     ci.constant[slot][c] = u2f(ir.imm[s.index * 4u + c]);
                 }
+                out.reg = static_cast<uint8_t>(0xEu + slot); // c0 or c1
+                return true;
+            }
+            case File::kConst: {
+                if (s.buf != 0u) return false;
+                uint32_t slot = ci.has_const[0] ? 1u : 0u;
+                if (ci.has_const[slot]) return false;
+                ci.has_const[slot] = 1u;
+                ci.const_is_cb[slot] = 1u;
+                ci.const_cb_idx[slot] = static_cast<uint16_t>(s.index);
                 out.reg = static_cast<uint8_t>(0xEu + slot); // c0 or c1
                 return true;
             }
@@ -629,13 +640,14 @@ bool pipe_draw(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) {
     const Rw end_loader[1] = {{kRPipeCtl, 0x0200200Cu}};
     if (!cs_bindpacket(*d, kWarpModeLoader, end_loader, 1u, false)) return false;
 
-    // 3. Emit render target, depth, scissor, descriptors, WARP bind, and compiled FS combiner.
-    const uint32_t sc_x0 = st.scissor_en ? st.scissor.x : 0u;
-    const uint32_t sc_y0 = st.scissor_en ? st.scissor.y : 0u;
-    const uint32_t sc_x1 = st.scissor_en ? (st.scissor.x + st.scissor.w) : st.color[0].width;
-    const uint32_t sc_y1 = st.scissor_en ? (st.scissor.y + st.scissor.h) : st.color[0].height;
-    const uint32_t color_cpp = (st.color[0].fmt == gpu::pipe::PipeFmt::kB5G6R5Unorm) ? 2u : 4u;
-    const uint32_t color_fmt = (color_cpp == 2u) ? kFmtRgb565 : kFmtArgb8888;
+    // 3. Emit complete 3D state (blend, stencil, alpha, fog, scissor, surfaces, texture units).
+    uint32_t units = 0u;
+    for (uint32_t u = 0; u < 4u; ++u) {
+        if (fs->fs_tex_mask & (1u << u)) units = u + 1u;
+    }
+    const bool faa = (st.color[0].samples > 1u);
+    if (!emit_3d_state(*d, st, units, faa)) return false;
+
     const uint32_t n_in = vs->vs_in_count > 0u ? vs->vs_in_count : 1u;
     const uint32_t dw_per_vtx = n_in * 4u; // vec4 per VS input attribute
 
@@ -652,23 +664,15 @@ bool pipe_draw(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) {
     }
     desc[nd++] = {kRDesc, 0u};
 
-    const Rw state_rw[14] = {
-        {kRScissorMin,   (sc_y0 << 16) | (sc_x0 & 0xFFFFu)},
-        {kRScissorMax,   (sc_y1 << 16) | (sc_x1 & 0xFFFFu)},
-        {kRRasterMode,   0x0BB80024u},
-        {kRAttrPresent,  attr_present},
-        {kRAttrMap0,     0x00287210u},
-        {kRAttrMap1,     0x00006543u},
-        {kRVtxCapHi,     0u},
-        {kRVtxCap,       0x321000u / (dw_per_vtx * 4u)},
-        {kRDescIndex,    0u},
-        {kRSurf0Base,    static_cast<uint32_t>(st.color[0].mem.vram)},
-        {kRSurf0Base + 4, surf_cfg(st.color[0].pitch / color_cpp, color_fmt, 2u)},
-        {kRColMask,      0xFFFFFFFFu},
-        {kRDwgCtl,       kDwgCtlTri3d},
-        {kRGuardband,    (d->chip->output_family != OutputFamily::kOriginal) ? 0x41F80000u : 0x42000000u},
+    const Rw vtx_rw[6] = {
+        {kRAttrPresent, attr_present},
+        {kRAttrMap0,    0x00287210u},
+        {kRAttrMap1,    0x00006543u},
+        {kRVtxCapHi,    0u},
+        {kRVtxCap,      0x321000u / (dw_per_vtx * 4u)},
+        {kRDescIndex,   0u},
     };
-    if (!cs_reglist(*d, state_rw, 14u) || !cs_reglist(*d, desc, nd)) return false;
+    if (!cs_reglist(*d, vtx_rw, 6u) || !cs_reglist(*d, desc, nd)) return false;
 
     const Rw bind_vs[3] = {
         {kRWarpEntry,  kWarpAddrShader},
@@ -677,9 +681,33 @@ bool pipe_draw(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) {
     };
     if (!cs_bindpacket(*d, kWarpModeTri, bind_vs, 3u, true)) return false;
 
-    // Emit compiled FS combiner program.
-    const uint32_t first_slot = (fs->fs_tex_mask != 0u) ? 1u : 0u;
-    if (!emit_comb_program(*d, fs->comb, first_slot)) return false;
+    // Emit pipe-merge slot 0 if textured, then resolve live FS UBO constants into CombProgram.
+    if (units > 0u) {
+        const Rw merge0[8] = {
+            {kRCombRgb,    0x00004000u},
+            {kRCombAlpha,  0x00004000u},
+            {kRCombRgb1,   0x00000C00u},
+            {kRCombAlpha1, 0x00000C00u},
+            {0x1278u, 0u}, {0x127Cu, 0u}, {0x1280u, 0u}, {0x1284u, 0u},
+        };
+        if (!cs_reglist(*d, merge0, 8u)) return false;
+    }
+    CombProgram resolved = fs->comb;
+    const auto& fs_cb0 = st.cb[1][0];
+    if (fs_cb0.cpu && fs_cb0.bytes >= 16u) {
+        for (uint32_t i = 0; i < resolved.count && i < kCombQuantum; ++i) {
+            for (uint32_t slot = 0; slot < 2u; ++slot) {
+                if (resolved.inst[i].has_const[slot] && resolved.inst[i].const_is_cb[slot]) {
+                    const uint32_t off = uint32_t(resolved.inst[i].const_cb_idx[slot]) * 16u;
+                    if (off + 16u <= fs_cb0.bytes) {
+                        __builtin_memcpy(resolved.inst[i].constant[slot], fs_cb0.cpu + off, 16u);
+                    }
+                }
+            }
+        }
+    }
+    const uint32_t first_slot = (units > 0u) ? 1u : 0u;
+    if (!emit_comb_program(*d, resolved, first_slot)) return false;
 
     // 4. Pack vertices (handling indexed & non-indexed, avoiding 9-vertex erratum).
     const Rw draw_arm[3] = {
@@ -739,6 +767,15 @@ bool pipe_draw(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) {
         const uint32_t bus_end   = d->vtx_bus + d->vtx_len * 4u;
         if (!cs_draw_vtx(*d, dw_per_vtx, bus_start, bus_end)) return false;
         v += chunk;
+    }
+
+    if (faa) {
+        const uint32_t color_cpp = (st.color[0].fmt == gpu::pipe::PipeFmt::kB5G6R5Unorm) ? 2u : 4u;
+        const uint32_t color_fmt = (color_cpp == 2u) ? kFmtRgb565 : kFmtArgb8888;
+        if (!emit_faa_resolve(*d, static_cast<uint32_t>(st.color[0].mem.vram),
+                              st.color[0].pitch / color_cpp, color_fmt)) {
+            return false;
+        }
     }
 
     return cs_submit(*d, false);
