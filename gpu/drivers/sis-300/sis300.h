@@ -184,9 +184,11 @@ uint32_t sis_max_clock(const SisDev* d, uint32_t depth);
 
 // sis300_2d.cc
 void sis_init_2d(SisDev* d);
-// rop: a raster operation of source and destination, 6326 only
+// rop: a raster operation of the colour as source and the destination
 bool sis_fill(SisDev* d, uint32_t off, uint32_t pitch, uint32_t cpp, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
               uint32_t pixel, uint8_t rop = 0xcc);
+bool sis_fill_masked(SisDev* d, uint32_t off, uint32_t pitch, uint32_t cpp, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                     uint32_t pixel, uint32_t planes);
 bool sis_copy(SisDev* d, uint32_t dst, uint32_t dpitch, uint32_t dx, uint32_t dy, uint32_t src, uint32_t spitch,
               uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, uint32_t cpp);
 uint32_t sis_2d_cpp_6326(SisDev* d);

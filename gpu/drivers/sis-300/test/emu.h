@@ -169,11 +169,15 @@ struct Sis {
         if (depth == 1) return fail("2D depth %x", R(0x8204));
         busy = 3;
         const int xs = cmd & 0x10000 ? 1 : -1, ys = cmd & 0x20000 ? 1 : -1;
-        if (rop == 0xf0) {
+        if (((rop >> 2) & 0x33) == (rop & 0x33) && rop != 0xcc) {
+            // fills: an operation of the pattern colour and the destination
             if ((cmd & 0x30000) != 0x30000) fail("fill direction %x", cmd);
             ++fills;
             for (int j = 0; j < h; ++j)
-                for (int i = 0; i < w; ++i) store(int64_t{dst} + int64_t{dy + j} * dpitch + int64_t{dx + i} * n, R(0x821c), n);
+                for (int i = 0; i < w; ++i) {
+                    const int64_t at = int64_t{dst} + int64_t{dy + j} * dpitch + int64_t{dx + i} * n;
+                    store(at, pattern_rop(rop, R(0x821c), load(at, n)), n);
+                }
         } else if (rop == 0xcc) {
             const uint32_t src = R(0x8200);
             const int sx = static_cast<int>(R(0x8208) >> 16), sy = static_cast<int>(R(0x8208) & 0xffff);
@@ -187,6 +191,12 @@ struct Sis {
         } else {
             fail("2D command %x", cmd);
         }
+    }
+    static uint32_t pattern_rop(uint32_t rop, uint32_t p, uint32_t d) {
+        uint32_t r = 0;
+        for (uint32_t i = 0; i < 8; ++i)
+            if (rop >> i & 1) r |= (i & 4 ? p : ~p) & (i & 1 ? d : ~d);
+        return r;
     }
     // Raster operation of source and destination; the pattern is not part of a fill of the 6326
     static uint32_t rop3(uint32_t rop, uint32_t s, uint32_t d) {

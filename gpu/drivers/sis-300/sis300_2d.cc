@@ -40,6 +40,13 @@ bool rect_6326(SisDev* d, uint32_t off, uint32_t pitch, uint32_t cpp, uint32_t x
     return true;
 }
 
+// The 300 fills with the colour as pattern: the same operation with the pattern in place of the source
+uint8_t pattern_rop(uint8_t rop) {
+    uint8_t p = 0;
+    for (uint32_t i = 0; i < 8; ++i) p |= static_cast<uint8_t>((rop >> ((i >> 2 & 1) << 1 | (i & 1)) & 1) << i);
+    return p;
+}
+
 bool in_reach(SisDev* d, uint32_t off, uint32_t pitch, uint32_t cpp, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     return uint64_t{off} + (uint64_t{y} + h - 1) * pitch + (uint64_t{x} + w) * cpp <= d->engine_end;
 }
@@ -63,11 +70,17 @@ bool sis_fill(SisDev* d, uint32_t off, uint32_t pitch, uint32_t cpp, uint32_t x,
     }
     uint32_t base;
     sis::Op2d o;
-    if (rop != k6RopSrc || !in_reach(d, off, pitch, cpp, x, y, w, h) || !split(off, cpp, base, x) || !sis::op2d_fill(d->gen, {base, pitch, cpp}, x, y, w, h, pixel, o))
+    if (!in_reach(d, off, pitch, cpp, x, y, w, h) || !split(off, cpp, base, x) || !sis::op2d_fill(d->gen, {base, pitch, cpp}, x, y, w, h, pixel, o, pattern_rop(rop)))
         return false;
     emit(d, o);
     ++d->fills;
     return !d->hung;
+}
+
+// Bits outside planes keep their value: an AND fill, then an OR fill
+bool sis_fill_masked(SisDev* d, uint32_t off, uint32_t pitch, uint32_t cpp, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t pixel,
+                     uint32_t planes) {
+    return sis_fill(d, off, pitch, cpp, x, y, w, h, ~planes, k6RopAnd) && sis_fill(d, off, pitch, cpp, x, y, w, h, pixel & planes, k6RopOr);
 }
 
 bool sis_copy(SisDev* d, uint32_t dst, uint32_t dpitch, uint32_t dx, uint32_t dy, uint32_t src, uint32_t spitch, uint32_t sx, uint32_t sy,
@@ -147,13 +160,7 @@ bool clear_z24s8(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t w, uint3
     SisDev* d = sis(self);
     if ((mask & 3) == 3) return sis_fill(d, off, pitch_px * 4, 4, 0, 0, w, h, v);
     if (!(mask & 3)) return true;
-    if (!w || !h || (off & 3)) return false;
-    // A start below the 16 byte alignment moves into x
-    const uint32_t k = (off & 15) / 4;
-    pipe::Surface zs;
-    zs.fmt = PipeFmt::kZ24UnormS8Uint, zs.width = w + k, zs.height = h, zs.pitch = pitch_px * 4, zs.mem = {off - k * 4, uint64_t{zs.pitch} * h};
-    const float z = static_cast<float>(static_cast<double>(v & 0xffffff) / 16777215.0);
-    return sis300_clear_rect(d, nullptr, &zs, {k, 0, w, h}, 0, z, 0, mask & 1, v >> 24, mask & 2 ? 0xffu : 0u);
+    return sis_fill_masked(d, off, pitch_px * 4, 4, 0, 0, w, h, v, (mask & 1 ? 0x00ffffffu : 0u) | (mask & 2 ? 0xff000000u : 0u));
 }
 
 } // namespace

@@ -170,7 +170,7 @@ uint32_t z_value(PipeFmt f, float depth) {
     return static_cast<uint32_t>(static_cast<int64_t>(z * (f == PipeFmt::kZ16Unorm ? kZMax16 : kZMax24) + 0.5));
 }
 
-// Colour by 2D fills where nothing is masked, the rest by one quad
+// 2D fills, masked ones as two logic operations; what the 2D engine cannot reach by one quad
 bool sis_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
     SisDev* d = sis(self);
     if (d->hung) return pipe_decline(*self, "sis: engine locked up");
@@ -186,16 +186,16 @@ bool sis_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
         const uint32_t channels = s.fmt == PipeFmt::kB5G6R5Unorm ? 7u : 15u, mask = all ? channels : st.blend[0].color_mask & channels;
         if (fixed::clip_rect(st, s.width, s.height, r) && mask) {
             const bool whole = mask == channels;
-            if (!whole && is6326(d)) {
+            const uint32_t px = pack_pixel(s.fmt, clr.color), argb8 = pack_constant(clr.color);
+            const bool done = whole ? sis_fill(d, off, pitch, cpp, r.x, r.y, r.w, r.h, px)
+                                    : sis_fill_masked(d, off, pitch, cpp, r.x, r.y, r.w, r.h, px, plane_mask(s.fmt, mask));
+            if (!done && !whole && is6326(d)) {
                 // No colour mask: AND keeps the other channels, then OR sets the cleared ones
-                const uint32_t px = pack_pixel(s.fmt, clr.color) & plane_mask(s.fmt, mask), keep = plane_mask(s.fmt, channels & ~mask);
-                const uint32_t a = pack_constant(clr.color) & plane_mask(PipeFmt::kB8G8R8A8Unorm, mask), akeep = plane_mask(PipeFmt::kB8G8R8A8Unorm, channels & ~mask);
-                if (!sis_fill(d, off, pitch, cpp, r.x, r.y, r.w, r.h, keep, k6RopAnd) || !sis_fill(d, off, pitch, cpp, r.x, r.y, r.w, r.h, px, k6RopOr)) {
-                    if (!sis6326_clear_rect(d, &s, nullptr, r, akeep, 0.0f, false, 0x8) || !sis6326_clear_rect(d, &s, nullptr, r, a, 0.0f, false, 0xe))
-                        return pipe_decline(*self, "sis: clear");
-                }
-            } else if (!whole || !sis_fill(d, off, pitch, cpp, r.x, r.y, r.w, r.h, pack_pixel(s.fmt, clr.color))) {
-                color = &s, planes = whole ? ~0u : plane_mask(s.fmt, mask), argb = pack_constant(clr.color);
+                const uint32_t keep = plane_mask(PipeFmt::kB8G8R8A8Unorm, channels & ~mask), set = argb8 & plane_mask(PipeFmt::kB8G8R8A8Unorm, mask);
+                if (!sis6326_clear_rect(d, &s, nullptr, r, keep, 0.0f, false, 0x8) || !sis6326_clear_rect(d, &s, nullptr, r, set, 0.0f, false, 0xe))
+                    return pipe_decline(*self, "sis: clear");
+            } else if (!done) {
+                color = &s, planes = whole ? ~0u : plane_mask(s.fmt, mask), argb = argb8;
             }
         }
     }
@@ -210,6 +210,7 @@ bool sis_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
             bool done = false;
             if (z16) done = sis_fill(d, off, pitch, 2, r.x, r.y, r.w, r.h, z);
             else if (zwrite && smask == 0xff) done = sis_fill(d, off, pitch, 4, r.x, r.y, r.w, r.h, uint32_t{clr.stencil} << 24 | z);
+            else done = sis_fill_masked(d, off, pitch, 4, r.x, r.y, r.w, r.h, uint32_t{clr.stencil} << 24 | z, (zwrite ? 0x00ffffffu : 0u) | smask << 24);
             if (!done) zs = &s;
         }
     }
