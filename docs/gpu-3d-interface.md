@@ -391,7 +391,9 @@ texture coordinates that are exact every 16 pixels only.
 On fixed-function cards:
 
 - Textures are stored as the RGBA of their base format, in 16 bits where the internal format allows it. Sizes other than
-  powers of two are an error where the card cannot sample them.
+  powers of two are an error where the card cannot sample them. `PipeCaps::fixed_tex_rgb` names the 16 bit format a
+  card samples without a copy (the Trident 3DImage at 16 bpp, whose texels are in the target's format): RGB images of
+  up to 8 bits are stored in it, so the driver needs no converted copy.
 - Materials that change between glBegin and glEnd are vertex attributes (`kPipeMatVertex`).
 - Colour images of glDrawPixels are a texture while texturing is off. Other images and bitmaps are rectangles of equal
   neighbours in a row.
