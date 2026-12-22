@@ -37,10 +37,18 @@ struct Target {
     DepthFormat depth_fmt = DepthFormat::kNone;
     bool depth_test = false, depth_write = false;
     uint8_t depth_func = 7; // TA_CMPMODE: 0 never .. 7 always
-    // Single-sided (front) packed Z24S8 stencil state.
+    // Front and optional two-sided back packed Z24S8 stencil state.
     bool stencil_test = false;
+    bool two_sided_stencil = false;
     uint8_t stencil_func = 7, stencil_fail = 0, stencil_zfail = 0, stencil_zpass = 0;
     uint8_t stencil_ref = 0, stencil_mask = 0xff, stencil_wmask = 0xff;
+    uint8_t back_stencil_func = 7, back_stencil_fail = 0, back_stencil_zfail = 0, back_stencil_zpass = 0;
+    uint8_t back_stencil_ref = 0, back_stencil_mask = 0xff, back_stencil_wmask = 0xff;
+    // Optional occlusion query counter index (ISP_VISTEST / ISP_VISBOOL).
+    bool vis_test = false, vis_bool = false;
+    uint16_t vis_reg = 0;
+    // Render-target array layer index for layered rendering (default 0).
+    uint16_t rta_layer = 0;
     // Optional 2D textures bound to fragment sampler units 0..kMaxTextureUnits-1.
     TextureState tex[usc::kMaxTextureUnits]{};
 };

@@ -5,6 +5,7 @@
 #include "drivers/pvr-rogue/regs.h"
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 
 int main() {
     namespace rogue = pvr::rogue;
@@ -18,6 +19,20 @@ int main() {
     assert(rogue::bvnc_from_id(0x003600B6u, 0x00240032u) == 0x00240032003600B6ULL);
     assert(rogue::bvnc_from_id(0u, 0u) == 0);
     assert(rogue::bvnc_from_id(0xFFFFFFFFu, 0xFFFFFFFFu) == 0xFFFFFFFFFFFFFFFFULL);
+
+    // Multi-BVNC device database (Mesa pvr_device_info + fml13v05-linux).
+    const rogue::DeviceInfo* bxe = rogue::find_device_info(rogue::kBvncBxe4_32);
+    assert(bxe && std::strcmp(bxe->name, "BXE-4-32") == 0 && bxe->fw_proc == rogue::FwProcessor::kMips);
+    const rogue::DeviceInfo* bxm = rogue::find_device_info(rogue::kBvncBxm4_64);
+    assert(bxm && std::strcmp(bxm->name, "BXM-4-64") == 0 && bxm->fw_proc == rogue::FwProcessor::kRiscv);
+    const rogue::DeviceInfo* bxm2 = rogue::find_device_info(rogue::kBvncBxm4_64V2);
+    assert(bxm2 && std::strcmp(bxm2->name, "BXM-4-64") == 0 && bxm2->fw_proc == rogue::FwProcessor::kRiscv);
+    const rogue::DeviceInfo* bxs = rogue::find_device_info(rogue::kBvncBxs4_64);
+    assert(bxs && std::strcmp(bxs->name, "BXS-4-64") == 0 && bxs->fw_proc == rogue::FwProcessor::kRiscv);
+    const rogue::DeviceInfo* axe = rogue::find_device_info(rogue::kBvncAxe1_16M);
+    assert(axe && std::strcmp(axe->name, "AXE-1-16M") == 0 && axe->fw_proc == rogue::FwProcessor::kMips && axe->has_brn71242);
+    assert(rogue::find_device_info(0x123456789ABCDEF0ULL) == nullptr);
+
     std::puts("pvr-rogue probe constants: ok");
     return 0;
 }

@@ -8,6 +8,8 @@
 #include "core/util/sw_pipe.h"
 #include "core/shader/fmath.h"
 #include "drivers/fb_drv.h"
+#include "drivers/pvr-rogue/boot.h"
+#include "drivers/pvr-rogue/cdm.h"
 #include "drivers/pvr-rogue/rt.h"
 #include "drivers/pvr-rogue/raster.h"
 #include "drivers/pvr-rogue/target.h"
@@ -116,29 +118,99 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
         return false;
     }
     uint32_t hw_fmt = 0;
+    uint32_t gamma = pvr::rogue::kTexGammaNone;
     bool alpha_msb = false;
     // Logical R,G,B,A -> hardware source channel (low memory field first),
-    // or constant one for an absent alpha channel.
+    // or constant zero/one for absent channels.
     uint32_t phys[4] = {0u, 1u, 2u, 3u};
-    if (t.fmt == abi::PipeFmt::kB8G8R8A8Unorm) {
+    switch (t.fmt) {
+    case abi::PipeFmt::kB8G8R8A8Unorm:
         hw_fmt = pvr::rogue::kTexFmtU8U8U8U8;
         alpha_msb = true;
         phys[0] = 2u; phys[2] = 0u; // B,G,R,A memory bytes
-    } else if (t.fmt == abi::PipeFmt::kR8G8B8A8Unorm) {
+        break;
+    case abi::PipeFmt::kR8G8B8A8Unorm:
         hw_fmt = pvr::rogue::kTexFmtU8U8U8U8;
         alpha_msb = true;
-    } else if (t.fmt == abi::PipeFmt::kB5G6R5Unorm) {
+        break;
+    case abi::PipeFmt::kB8G8R8A8Srgb:
+        hw_fmt = pvr::rogue::kTexFmtU8U8U8U8;
+        gamma = pvr::rogue::kTexGammaSrgb;
+        alpha_msb = true;
+        phys[0] = 2u; phys[2] = 0u;
+        break;
+    case abi::PipeFmt::kR8G8B8A8Srgb:
+        hw_fmt = pvr::rogue::kTexFmtU8U8U8U8;
+        gamma = pvr::rogue::kTexGammaSrgb;
+        alpha_msb = true;
+        break;
+    case abi::PipeFmt::kB5G6R5Unorm:
         hw_fmt = pvr::rogue::kTexFmtR5G6B5;
         phys[0] = 2u; phys[2] = 0u; phys[3] = pvr::rogue::kTexSwizOne;
-    } else if (t.fmt == abi::PipeFmt::kB4G4R4A4Unorm) {
+        break;
+    case abi::PipeFmt::kB4G4R4A4Unorm:
         hw_fmt = pvr::rogue::kTexFmtA4R4G4B4;
         alpha_msb = true;
         phys[0] = 2u; phys[2] = 0u;
-    } else if (t.fmt == abi::PipeFmt::kB5G5R5A1Unorm) {
+        break;
+    case abi::PipeFmt::kB5G5R5A1Unorm:
         hw_fmt = pvr::rogue::kTexFmtA1R5G5B5;
         alpha_msb = true;
         phys[0] = 2u; phys[2] = 0u;
-    } else {
+        break;
+    case abi::PipeFmt::kR8Unorm:
+        hw_fmt = pvr::rogue::kTexFmtU8;
+        phys[1] = pvr::rogue::kTexSwizZero; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR8G8Unorm:
+        hw_fmt = pvr::rogue::kTexFmtU8U8;
+        phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR16Unorm:
+        hw_fmt = pvr::rogue::kTexFmtU16;
+        phys[1] = pvr::rogue::kTexSwizZero; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR16Float:
+        hw_fmt = pvr::rogue::kTexFmtF16;
+        phys[1] = pvr::rogue::kTexSwizZero; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR16G16Unorm:
+        hw_fmt = pvr::rogue::kTexFmtU16U16;
+        phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR16G16Float:
+        hw_fmt = pvr::rogue::kTexFmtF16F16;
+        phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR32Float:
+        hw_fmt = pvr::rogue::kTexFmtF32;
+        phys[1] = pvr::rogue::kTexSwizZero; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR32G32Float:
+        hw_fmt = pvr::rogue::kTexFmtF32F32;
+        phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR9G9B9E5Float:
+        hw_fmt = pvr::rogue::kTexFmtSE9995;
+        phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR11G11B10Float:
+        hw_fmt = pvr::rogue::kTexFmtF11F11F10;
+        phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR16G16B16A16Float:
+        hw_fmt = pvr::rogue::kTexFmtF16F16F16F16;
+        alpha_msb = true;
+        break;
+    case abi::PipeFmt::kR16G16B16A16Unorm:
+        hw_fmt = pvr::rogue::kTexFmtU16U16U16U16;
+        alpha_msb = true;
+        break;
+    case abi::PipeFmt::kR32G32B32A32Float:
+        hw_fmt = pvr::rogue::kTexFmtF32F32F32F32;
+        alpha_msb = true;
+        break;
+    default:
         why = "texture layout or format";
         return false;
     }
@@ -196,11 +268,16 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
             why = "texture swizzle";
             return false;
         }
-    if (smp.compare != abi::kPipeNone || smp.max_aniso > 1u ||
-        smp.cube_faces || smp.lod_bias != smp.lod_bias) {
+    if (smp.cube_faces || smp.lod_bias != smp.lod_bias) {
         why = "unsupported sampler state";
         return false;
     }
+    uint32_t anisoctl = pvr::rogue::kTexAnisoDisabled;
+    if (smp.max_aniso >= 16u) anisoctl = pvr::rogue::kTexAniso16x;
+    else if (smp.max_aniso >= 8u) anisoctl = pvr::rogue::kTexAniso8x;
+    else if (smp.max_aniso >= 4u) anisoctl = pvr::rogue::kTexAniso4x;
+    else if (smp.max_aniso >= 2u) anisoctl = pvr::rogue::kTexAniso2x;
+    const uint32_t cmp_func = smp.compare != abi::kPipeNone ? (smp.compare & 7u) : 0u;
     uint32_t wrap_u = 0, wrap_v = 0;
     if (!map_tex_wrap(smp.wrap[0], wrap_u) || !map_tex_wrap(smp.wrap[1], wrap_v)) {
         why = "unsupported sampler state";
@@ -223,12 +300,13 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
     ts = {};
     ts.enabled = true;
     ts.image_word0 = pvr::rogue::tex_image_word0(base_w, base_h, hw_fmt,
-                                                 swiz[0], swiz[1], swiz[2], swiz[3]);
+                                                 swiz[0], swiz[1], swiz[2], swiz[3],
+                                                 0u, 0u, gamma);
     ts.image_word1 = pvr::rogue::tex_image_word1(stride_px, base_gva, alpha_msb,
                                                  mip_levels, t.levels > 1u);
     ts.sampler_word0 = pvr::rogue::tex_sampler_word0(
         tex_dadjust(smp.lod_bias), minlod, maxlod, mag, min, mipfilter, wrap_u, wrap_v,
-        0u, 0u, 0u, false, false, rect);
+        0u, 0u, cmp_func, false, false, rect, anisoctl);
     ts.sampler_word1 = 0u;
     return true;
 }
@@ -420,14 +498,6 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
     }
     if (st.ds.bounds) return decline("depth bounds");
     if (st.stencil.valid()) return decline("separate stencil target");
-    if (st.ds.stencil) {
-        const auto& f = st.ds.front;
-        const auto& b = st.ds.back;
-        if (f.func != b.func || f.fail != b.fail || f.zfail != b.zfail ||
-            f.zpass != b.zpass || f.mask != b.mask || f.writemask != b.writemask ||
-            f.ref != b.ref)
-            return decline("two-sided stencil");
-    }
     pvr::rogue::raster::Target tgt{gva, s.width, s.height, s.pitch,
                                    s.fmt == abi::PipeFmt::kB8G8R8A8Unorm};
     if (st.ds.depth_test || st.ds.stencil) {
@@ -447,6 +517,7 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
         tgt.depth_func = static_cast<uint8_t>(st.ds.depth_func);
         if (st.ds.stencil) {
             const auto& f = st.ds.front;
+            const auto& bk = st.ds.back;
             tgt.stencil_test = true;
             tgt.stencil_func = static_cast<uint8_t>(f.func);
             tgt.stencil_fail = static_cast<uint8_t>(f.fail);
@@ -455,6 +526,18 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
             tgt.stencil_ref = f.ref;
             tgt.stencil_mask = f.mask;
             tgt.stencil_wmask = f.writemask;
+            if (f.func != bk.func || f.fail != bk.fail || f.zfail != bk.zfail ||
+                f.zpass != bk.zpass || f.mask != bk.mask || f.writemask != bk.writemask ||
+                f.ref != bk.ref) {
+                tgt.two_sided_stencil = true;
+                tgt.back_stencil_func = static_cast<uint8_t>(bk.func);
+                tgt.back_stencil_fail = static_cast<uint8_t>(bk.fail);
+                tgt.back_stencil_zfail = static_cast<uint8_t>(bk.zfail);
+                tgt.back_stencil_zpass = static_cast<uint8_t>(bk.zpass);
+                tgt.back_stencil_ref = bk.ref;
+                tgt.back_stencil_mask = bk.mask;
+                tgt.back_stencil_wmask = bk.writemask;
+            }
         }
     }
     if (st.ms.min_shading > 0.0f) return decline("multisampling or min shading");
@@ -792,20 +875,134 @@ void hook_wait_idle(fb::FbDev*) { pvr::rogue::rt::wait_idle(); }
 void hook_stop(fb::FbDev*) { pvr::rogue::rt::wait_idle(); }
 
 void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
+    const pvr::rogue::RogueDevice* const dev = pvr::rogue::rogue_device();
+    const bool has_8k = dev && dev->dev_info && dev->dev_info->has_screen_size8k;
     c.level          = static_cast<uint32_t>(abi::PipeLevel::kSm3);
     c.hw_level       = c.level;
-    c.features       = abi::kPipeFeatHw | abi::kPipeFeatFallback;
-    c.max_tex_size   = 4096u;
-    c.max_fs_units   = 16u;
+    c.features       = abi::kPipeFeatHw | abi::kPipeFeatFallback |
+                       abi::kPipeFeatNpot | abi::kPipeFeatTexFloat |
+                       abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb |
+                       abi::kPipeFeatShadow;
+    c.max_tex_size   = has_8k ? 8192u : 4096u;
+    c.max_tex3d_size = 2048u;
+    c.max_cube_size  = has_8k ? 8192u : 4096u;
+    c.max_layers     = 2048u;
+    c.max_fs_units   = pvr::rogue::usc::kMaxTextureUnits;
     c.max_vs_units   = 0u;
-    c.max_targets    = 1u;
+    c.max_targets    = pvr::rogue::usc::kMaxColorTargets;
     c.max_attribs    = 16u;
     c.max_varyings   = 16u;
     c.max_cbuf_vec4s = 256u;
     c.max_temps      = 32u;
+    c.max_aniso      = 16u;
     c.max_point_size = 0x42800000u; // 64.0f
     c.max_line_width = 0x41800000u; // 16.0f
     c.sample_counts  = 1u;
+    if (pvr::rogue::cdm::ready()) {
+        c.features            |= abi::kPipeFeatCompute;
+        c.max_cs_threads       = pvr::rogue::cdm::kMaxWorkgroupInvocations;
+        c.max_cs_size_x        = 512u;
+        c.max_cs_size_y        = 512u;
+        c.max_cs_size_z        = 64u;
+        c.max_cs_shared        = 16384u;
+        c.max_cs_storage_bufs  = 8u;
+        c.max_cs_images        = 0u;
+    }
+}
+
+uint32_t hook_fmt_caps(fb::FbDev*, abi::PipeFmt fmt) {
+    switch (fmt) {
+    case abi::PipeFmt::kB8G8R8A8Unorm:
+    case abi::PipeFmt::kR8G8B8A8Unorm:
+        return abi::kFmtCapRender | abi::kFmtCapBlend | abi::kFmtCapFilter | abi::kFmtCapTexture;
+    case abi::PipeFmt::kB8G8R8A8Srgb:
+    case abi::PipeFmt::kR8G8B8A8Srgb:
+    case abi::PipeFmt::kB5G6R5Unorm:
+    case abi::PipeFmt::kB4G4R4A4Unorm:
+    case abi::PipeFmt::kB5G5R5A1Unorm:
+    case abi::PipeFmt::kR8Unorm:
+    case abi::PipeFmt::kR8G8Unorm:
+    case abi::PipeFmt::kR16Unorm:
+    case abi::PipeFmt::kR16Float:
+    case abi::PipeFmt::kR16G16Unorm:
+    case abi::PipeFmt::kR16G16Float:
+    case abi::PipeFmt::kR32Float:
+    case abi::PipeFmt::kR32G32Float:
+    case abi::PipeFmt::kR9G9B9E5Float:
+    case abi::PipeFmt::kR11G11B10Float:
+    case abi::PipeFmt::kR16G16B16A16Float:
+    case abi::PipeFmt::kR16G16B16A16Unorm:
+    case abi::PipeFmt::kR32G32B32A32Float:
+        return abi::kFmtCapFilter | abi::kFmtCapTexture;
+    case abi::PipeFmt::kZ24UnormS8Uint:
+    case abi::PipeFmt::kZ32Float:
+    case abi::PipeFmt::kZ16Unorm:
+        return abi::kFmtCapRender;
+    default:
+        return 0u;
+    }
+}
+
+bool prepare_compute_binding(const P::State& st, const P::Dispatch& d,
+                             pvr::rogue::cdm::Binding& bind, uint64_t& indirect_gva,
+                             const char*& why) {
+    bind = {};
+    indirect_gva = 0u;
+    if (!pvr::rogue::cdm::ready()) { why = "CDM compute runtime not ready"; return false; }
+    if (!st.cs_ir) { why = "no compute shader IR"; return false; }
+    for (uint32_t i = 0; i < 8u && i < P::kMaxStorageBufs; ++i) {
+        if (st.sbuf[i].size == 0u) continue;
+        uint64_t gva = 0u;
+        if (!pvr::rogue::rt::host_to_gpu(st.sbuf[i].vram, st.sbuf[i].size, gva)) {
+            why = "compute storage buffer mapping";
+            return false;
+        }
+        bind.sbuf_va[i] = gva;
+        bind.sbuf_mask |= (1u << i);
+    }
+    if (d.indirect.size >= 12u) {
+        if (!pvr::rogue::rt::host_to_gpu(d.indirect.vram, d.indirect.size, indirect_gva)) {
+            why = "compute indirect buffer mapping";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool hook_dispatch_supported(fb::FbDev* self, const P::State& st, const P::Dispatch& d) {
+    pvr::rogue::cdm::Binding bind{};
+    uint64_t ind_va = 0u;
+    const char* why = nullptr;
+    if (!prepare_compute_binding(st, d, bind, ind_va, why)) {
+        self->pipe_reason = why;
+        return false;
+    }
+    pvr::rogue::usc::ComputeProgram prog{};
+    if (!pvr::rogue::usc::compile_compute(*st.cs_ir, prog)) {
+        self->pipe_reason = prog.why ? prog.why : "compute shader compile";
+        return false;
+    }
+    return true;
+}
+
+bool hook_dispatch(fb::FbDev* self, P::State& st, const P::Dispatch& d) {
+    pvr::rogue::cdm::Binding bind{};
+    uint64_t ind_va = 0u;
+    const char* why = nullptr;
+    if (!prepare_compute_binding(st, d, bind, ind_va, why)) {
+        self->pipe_reason = why;
+        return false;
+    }
+    pvr::rogue::usc::ComputeProgram prog{};
+    if (!pvr::rogue::usc::compile_compute(*st.cs_ir, prog)) {
+        self->pipe_reason = prog.why ? prog.why : "compute shader compile";
+        return false;
+    }
+    if (!pvr::rogue::cdm::dispatch(prog, bind, d.groups[0], d.groups[1], d.groups[2], ind_va)) {
+        self->pipe_reason = "CDM dispatch failed";
+        return false;
+    }
+    return true;
 }
 
 bool hook_sys_take(fb::FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
@@ -842,11 +1039,15 @@ namespace pvr::rogue {
 void pipe_attach(fb::FbDev& display) {
     if (!rt::ready()) return;
     display.pipe_caps          = hook_caps;
+    display.pipe_fmt_caps      = hook_fmt_caps;
     display.pipe_raster        = hook_raster;
     display.pipe_raster_clear  = hook_clear;
     display.pipe_raster_flush  = hook_flush;
     display.pipe_resolve_host  = hook_resolve;
     display.pipe_discard_host  = hook_discard;
+    display.pipe_compute_host  = true;
+    display.pipe_dispatch_supported = hook_dispatch_supported;
+    display.pipe_dispatch      = hook_dispatch;
     display.hw_sys_take        = hook_sys_take;
     display.hw_sys_give        = hook_sys_give;
     display.hw_sys_map         = hook_sys_map;

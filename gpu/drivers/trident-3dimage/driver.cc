@@ -202,7 +202,7 @@ FbDev* probe_trident_3dimage_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
     b.hw_flush = tr_flush, b.hw_wait_idle = tr_wait_idle, b.hw_stop = tr_stop;
     b.hw_fence = tr_fence, b.hw_fence_passed = tr_fence_passed;
     init_display(b);
-    init_2d(b);
+    init_2d(b), init_pipe(b);
     if (!display_init(&d)) return nullptr;
     return &d.base;
 }

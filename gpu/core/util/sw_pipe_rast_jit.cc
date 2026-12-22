@@ -182,7 +182,7 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
         for (int i = 0; i < 6; ++i) f->paramTy.push(IT_W);
         f->nparams = 6;
         M.funcs.push(f);
-        Block* bEntry = f->newBlock();
+        Block* bEntry = f->newBlock(nullptr);
         Builder B{f, bEntry, false};
         ::Inst* pxBase = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
         pxBase->imm = 1;
@@ -195,8 +195,8 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
         ::Inst* pitch = B.op2(::Op::And, IT_W, pitchArg, B.c64(0xffffffffll));
         const int bpp = fmt == PipeFmt::kB5G6R5Unorm ? 2 : 16;
         for (int l = 0; l < 4; ++l) {
-            Block* bLane = f->newBlock();
-            Block* bNext = f->newBlock();
+            Block* bLane = f->newBlock(nullptr);
+            Block* bNext = f->newBlock(nullptr);
             B.condBr(B.op2(::Op::Ne, IT_W, B.op2(::Op::And, IT_W, maskArg, B.c64(1ll << l)), B.c64(0)), bLane, bNext);
             B.bb = bLane;
             ::Inst* addr = pxBase;
@@ -239,7 +239,7 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
     const bool needSrc1 = blendEn && (uses_src1(b.src_rgb) || uses_src1(b.dst_rgb) || uses_src1(b.src_a) || uses_src1(b.dst_a));
     const bool useVec = (T.features & FT_VEC) && T.vec.width(IT_VF32) == 16 && full && !T.bigEndian;
 
-    Block* bEntry = f->newBlock();
+    Block* bEntry = f->newBlock(nullptr);
     Builder B{f, bEntry, T.bigEndian};
 
     ::Inst* rtPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
@@ -264,8 +264,8 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
 
     // 4-lane IT_VF32 SIMD fast path for full-quad coverage (mask == 0xf) when FT_VEC is available.
     if (useVec) {
-        Block* bSimd = f->newBlock();
-        Block* bScalar = f->newBlock();
+        Block* bSimd = f->newBlock(nullptr);
+        Block* bScalar = f->newBlock(nullptr);
         B.condBr(B.op2(::Op::Eq, IT_W, maskArg, B.c64(0xf)), bSimd, bScalar);
 
         B.bb = bSimd;
@@ -386,8 +386,8 @@ static bool emit_rt_ir(IRModule& M, const Target& T, PipeFmt fmt, const pipe::Bl
 
     // Unrolled 4-pixel quad loop (l = 0..3) with per-lane mask check.
     for (int l = 0; l < 4; ++l) {
-        Block* bLane = f->newBlock();
-        Block* bNext = f->newBlock();
+        Block* bLane = f->newBlock(nullptr);
+        Block* bNext = f->newBlock(nullptr);
         ::Inst* active = B.op2(::Op::And, IT_W, maskArg, B.c64(1ll << l));
         B.condBr(B.op2(::Op::Ne, IT_W, active, B.c64(0)), bLane, bNext);
 
@@ -458,7 +458,7 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
     f->nparams = 6;
     M.funcs.push(f);
 
-    Block* bEntry = f->newBlock();
+    Block* bEntry = f->newBlock(nullptr);
     Builder B{f, bEntry, T.bigEndian};
 
     ::Inst* dsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
@@ -487,8 +487,8 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
     ::Inst* passSlot = B.slot(4, 4);
     const bool useVec = !isZ16 && (T.features & FT_VEC) && T.vec.width(IT_VF32) == 16 && !T.bigEndian;
     if (useVec) {
-        Block* bSimd = f->newBlock();
-        Block* bScalar = f->newBlock();
+        Block* bSimd = f->newBlock(nullptr);
+        Block* bScalar = f->newBlock(nullptr);
         B.condBr(B.op2(::Op::Eq, IT_W, maskArg, B.c64(0xf)), bSimd, bScalar);
 
         B.bb = bSimd;
@@ -552,8 +552,8 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
         ::Inst* pass = B.op1(::Op::VMask, IT_W, cmpV);
 
         if (write) {
-            Block* bWrite = f->newBlock();
-            Block* bRet = f->newBlock();
+            Block* bWrite = f->newBlock(nullptr);
+            Block* bRet = f->newBlock(nullptr);
             B.condBr(B.op2(::Op::Ne, IT_W, pass, B.c64(0)), bWrite, bRet);
             B.bb = bWrite;
             ::Inst* merged = B.add(f->newInst(::Op::Select, IT_V32, bWrite, IRFunc::zeroLoc, cmpV, newV, oldV));
@@ -570,8 +570,8 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
     B.storeRaw(4, passSlot, B.c64(0));
 
     for (int l = 0; l < 4; ++l) {
-        Block* bLane = f->newBlock();
-        Block* bNext = f->newBlock();
+        Block* bLane = f->newBlock(nullptr);
+        Block* bNext = f->newBlock(nullptr);
         ::Inst* active = B.op2(::Op::And, IT_W, maskArg, B.c64(1ll << l));
         B.condBr(B.op2(::Op::Ne, IT_W, active, B.c64(0)), bLane, bNext);
 
@@ -628,7 +628,7 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
             }
         }
 
-        Block* bPass = f->newBlock();
+        Block* bPass = f->newBlock(nullptr);
         B.condBr(ok, bPass, bNext);
         B.bb = bPass;
         if (write) {
@@ -672,13 +672,13 @@ static bool emit_vfetch_ir(IRModule& M, const Target& T, PipeFmt fmt) {
     f->nparams = 1;
     M.funcs.push(f);
 
-    Block* bEntry = f->newBlock();
-    Block* bLoop = f->newBlock();
-    Block* bBody = f->newBlock();
-    Block* bIn = f->newBlock();
-    Block* bOob = f->newBlock();
-    Block* bNext = f->newBlock();
-    Block* bExit = f->newBlock();
+    Block* bEntry = f->newBlock(nullptr);
+    Block* bLoop = f->newBlock(nullptr);
+    Block* bBody = f->newBlock(nullptr);
+    Block* bIn = f->newBlock(nullptr);
+    Block* bOob = f->newBlock(nullptr);
+    Block* bNext = f->newBlock(nullptr);
+    Block* bExit = f->newBlock(nullptr);
 
     Builder B{f, bEntry, T.bigEndian};
     ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
@@ -754,10 +754,10 @@ static bool emit_interp_ir(IRModule& M, const Target& T, uint32_t n_varyings, ui
     f->nparams = 1;
     M.funcs.push(f);
 
-    Block* bEntry = f->newBlock();
-    Block* bLoop = f->newBlock();
-    Block* bBody = f->newBlock();
-    Block* bExit = f->newBlock();
+    Block* bEntry = f->newBlock(nullptr);
+    Block* bLoop = f->newBlock(nullptr);
+    Block* bBody = f->newBlock(nullptr);
+    Block* bExit = f->newBlock(nullptr);
 
     Builder B{f, bEntry, T.bigEndian};
     ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
@@ -884,7 +884,7 @@ static bool emit_tex2d_ir(IRModule& M, const Target& T, PipeFmt fmt, bool linear
     f->nparams = 1;
     M.funcs.push(f);
 
-    Block* bEntry = f->newBlock();
+    Block* bEntry = f->newBlock(nullptr);
     Builder B{f, bEntry, T.bigEndian};
     ::Inst* argsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry));
     argsPtr->imm = 0;
@@ -995,7 +995,7 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
     const bool blendEn = b.enable;
     const bool needSrc1 = blendEn && (uses_src1(b.src_rgb) || uses_src1(b.dst_rgb) || uses_src1(b.src_a) || uses_src1(b.dst_a));
 
-    Block* bEntry = f->newBlock();
+    Block* bEntry = f->newBlock(nullptr);
     Builder B{f, bEntry, false};
     ::Inst* rtPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); rtPtr->imm = 0;
     ::Inst* xsPtr = B.add(f->newInst(::Op::Arg, IT_W, bEntry)); xsPtr->imm = 1;
@@ -1028,12 +1028,12 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
 
     ::Inst* gSlot = B.slot(4, 4);
     B.storeRaw(4, gSlot, B.c64(0));
-    Block* bLoop = f->newBlock();
-    Block* bCheck = f->newBlock();
-    Block* bSimd = f->newBlock();
-    Block* bScalar = f->newBlock();
-    Block* bStep = f->newBlock();
-    Block* bExit = f->newBlock();
+    Block* bLoop = f->newBlock(nullptr);
+    Block* bCheck = f->newBlock(nullptr);
+    Block* bSimd = f->newBlock(nullptr);
+    Block* bScalar = f->newBlock(nullptr);
+    Block* bStep = f->newBlock(nullptr);
+    Block* bExit = f->newBlock(nullptr);
     B.br(bLoop);
 
     B.bb = bLoop;
@@ -1043,7 +1043,7 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
     B.bb = bCheck;
     ::Inst* shift = B.op2(::Op::Shl, IT_W, g, B.c64(2));
     ::Inst* mask = B.op2(::Op::And, IT_W, B.op2(::Op::ShrL, IT_W, liveArg, shift), B.c64(0xf));
-    Block* bNonZero = f->newBlock();
+    Block* bNonZero = f->newBlock(nullptr);
     B.condBr(B.op2(::Op::Ne, IT_W, mask, B.c64(0)), bNonZero, bStep);
 
     B.bb = bNonZero;
@@ -1148,8 +1148,8 @@ static bool emit_rt_group_ir(IRModule& M, const Target& T, PipeFmt fmt, const pi
     // Partial-quad scalar path.
     B.bb = bScalar;
     for (int l = 0; l < 4; ++l) {
-        Block* bLane = f->newBlock();
-        Block* bNext = f->newBlock();
+        Block* bLane = f->newBlock(nullptr);
+        Block* bNext = f->newBlock(nullptr);
         B.condBr(B.op2(::Op::Ne, IT_W, B.op2(::Op::And, IT_W, mask, B.c64(1ll << l)), B.c64(0)), bLane, bNext);
         B.bb = bLane;
         ::Inst* addr = pxBase;

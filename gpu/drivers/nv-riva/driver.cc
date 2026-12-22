@@ -266,6 +266,7 @@ void init_card(RivaDev* d, uint32_t tnt1_bus) {
     if (d->has_3d) init_pipe(d->base);
     if (is_kelvin(d)) kelvin_pipe(d->base);
     riva_wait_idle(&d->base); // the channel runs
+    init_tiles(d);
 }
 
 } // namespace fb::riva

@@ -242,6 +242,17 @@ bool pool_table(ImpactDev* d, bool board_writes) {
     return table_install(d, kSelPool, &pa, 1, d->pool.bytes, kOwnerPool, board_writes);
 }
 
+// Start of a host->GE transfer set up in the stream before (libGLcore texture loads, 3D §5.3 [T]): the done flag is
+// cleared before DMACTRL, then only it is waited for (__glMgrWaitForDMAWrite [S], Linux SYNC_WAIT_WRITE_GE)
+bool dma_to_ge(ImpactDev* d, uint32_t sel) {
+    if (d->hung) return false;
+    flag_clear(d);
+    if (!wait_fifo(d, 4)) return false;
+    fifo_w32(d, 0, kHqDmaCtrl);
+    fifo_pair(d, uint64_t{dmactrl_to_ge(sel)} << 32 | kHqDmaStart);
+    return dma_flag_wait(d) && (d->dma_flag_ok || wait_dma_done(d));
+}
+
 bool upload(ImpactDev* d, uint32_t sel, const HostRect& r, uint32_t buf) {
     if (!r.w || !r.h) return true;
     if (!aligned_for(d, r) || d->hung || (sel == kSelPool && !pool_table(d, false))) return false;

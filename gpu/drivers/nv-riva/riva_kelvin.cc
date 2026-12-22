@@ -26,7 +26,7 @@ constexpr uint32_t bit(auto e) { return 1u << static_cast<uint32_t>(e); }
 constexpr uint32_t kTexAlign = 128, kTailBytes = 256; // texture bases; levels below one that is not aligned
 
 void inst_w(RivaDev* d, uint32_t at, uint32_t v) { wr(d, kPramin + at, v); }
-void rdi(RivaDev* d, uint32_t index, uint32_t v) { wr(d, kv::kGrRdiIndex, index), wr(d, kv::kGrRdiData, v); }
+void rdi(RivaDev* d, uint32_t index, uint32_t v) { wr(d, kGrRdiIndex, index), wr(d, kGrRdiData, v); }
 void k1(RivaDev* d, uint32_t m, uint32_t v) { push1(d, kScKelvin, m, v); }
 void kn(RivaDev* d, uint32_t m, const uint32_t* v, uint32_t n) { push(d, kScKelvin, m, v, n); }
 uint32_t fbits(float f) { return fm::bits(f); }
@@ -278,7 +278,7 @@ bool texture(RivaDev* d, Ctx& c, uint32_t u, const pipe::TexBinding& tb) {
 bool target(RivaDev* d, const pipe::Surface& cs, const pipe::State& st, bool want_z, Ctx& c) {
     const FbDev* dev = &d->base;
     const uint32_t cfmt = rt_code(cs.fmt);
-    if (!cfmt || !place_of(cs, c.color) || cs.width > kMaxCoord || cs.height > kMaxCoord)
+    if (!cfmt || !place_of(d, cs, c.color) || cs.width > kMaxCoord || cs.height > kMaxCoord)
         return pipe_decline(*dev, "riva kelvin: colour target", static_cast<uint32_t>(cs.fmt));
     const uint32_t cpp = pipe::fmt_info(cs.fmt).bytes;
     const PipeFmt zf = cpp == 4 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm;
@@ -288,7 +288,7 @@ bool target(RivaDev* d, const pipe::Surface& cs, const pipe::State& st, bool wan
     if (want_z) {
         if (st.zs.fmt != zf) {
             note(dev, "depth buffer of another size than the colour pixels");
-        } else if (!place_of(st.zs, c.zeta) || c.zeta.swz != c.color.swz || st.zs.width < cs.width || st.zs.height < cs.height ||
+        } else if (!place_of(d, st.zs, c.zeta) || c.zeta.swz != c.color.swz || st.zs.width < cs.width || st.zs.height < cs.height ||
                    (c.zeta.swz && (c.zeta.log2w != c.color.log2w || c.zeta.log2h != c.color.log2h))) {
             return pipe_decline(*dev, "riva kelvin: depth target");
         } else if (d->hierz_off && (cs.width > kv::kHierzMaxW || cs.height > kv::kHierzMaxH)) {
@@ -585,12 +585,12 @@ void kelvin_pgraph(RivaDev* d) {
     wr(d, 0x400820, 0), wr(d, 0x400824, 0), wr(d, 0x400864, vramsz - 1), wr(d, 0x400868, vramsz - 1);
     wr(d, 0x400b20, 0), wr(d, 0x400b04, ~0u);
     wr(d, kGrClipMinX, 0), wr(d, kGrClipMinY, 0), wr(d, kGrClipMaxX, 0x7fff), wr(d, kGrClipMaxY, 0x7fff);
-    for (uint32_t i = 0; i < 8; ++i) {
-        const uint32_t addr = rd(d, kPfbTile + 16 * i), limit = rd(d, kPfbTile + 16 * i + 4), pitch = rd(d, kPfbTile + 16 * i + 8);
-        const uint32_t zcomp = rd(d, 0x100300 + 4 * i);
-        wr(d, kGrTile + 16 * i + 4, limit), wr(d, kGrTile + 16 * i + 8, pitch), wr(d, kGrTile + 16 * i, addr);
-        kelvin::rdi(d, 0x00ea0030 + 4 * i, limit), kelvin::rdi(d, 0x00ea0050 + 4 * i, pitch), kelvin::rdi(d, 0x00ea0010 + 4 * i, addr);
-        wr(d, 0x400980 + 4 * i, zcomp), kelvin::rdi(d, 0x00ea0090 + 4 * i, zcomp);
+    for (uint32_t i = 0; i < kTileRegions; ++i) {
+        const uint32_t addr = rd(d, kPfbTile + 16 * i), limit = rd(d, kPfbTileLimit + 16 * i), pitch = rd(d, kPfbTileSize + 16 * i);
+        const uint32_t zcomp = rd(d, kPfbZcomp + 4 * i);
+        wr(d, kGrTileLimit20 + 16 * i, limit), wr(d, kGrTileSize20 + 16 * i, pitch), wr(d, kGrTile20 + 16 * i, addr);
+        kelvin::rdi(d, kRdiTileLimit + 4 * i, limit), kelvin::rdi(d, kRdiTileSize + 4 * i, pitch), kelvin::rdi(d, kRdiTile + 4 * i, addr);
+        wr(d, kGrZcomp20 + 4 * i, zcomp), kelvin::rdi(d, kRdiZcomp + 4 * i, zcomp);
     }
 }
 

@@ -11,8 +11,7 @@ namespace fb::riva::kv {
 
 // PGRAPH of NV2x
 constexpr uint32_t kGrDebug4 = 0x400090, kGrCtxControl = 0x400144, kGrSurface = 0x400710, kGrState = 0x400714;
-constexpr uint32_t kGrRdiIndex = 0x400750, kGrRdiData = 0x400754, kGrCtxTable = 0x400780;
-constexpr uint32_t kGrTile = 0x400900;
+constexpr uint32_t kGrCtxTable = 0x400780;
 constexpr uint32_t kPfbUnk324 = 0x100324;
 constexpr uint32_t kDebug3AutoCtx = 0xf3ce0475; // 0x4: the context switches without interrupts
 

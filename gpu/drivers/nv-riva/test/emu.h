@@ -49,7 +49,7 @@ struct Card {
     bool s3_dma[2] = {}, tri_dma[2] = {}, tri_surf = false;
     uint32_t t_off[2] = {}, t_fmt[2] = {}, t_filter[2] = {}, cb_a[2] = {}, cb_c[2] = {}, factor = 0, blend = 0, ctrl[3] = {}, fogc = 0;
     uint32_t slot[R::kTriSlots][R::kTriVertexWords] = {};
-    uint64_t triangles = 0, kicks = 0, words = 0, fills = 0, blits = 0;
+    uint64_t triangles = 0, kicks = 0, words = 0, fills = 0, blits = 0, tiles_on = 0;
 
     void fail(const char* f, uint32_t a = 0, uint32_t b = 0) {
         char s[200];
@@ -74,6 +74,42 @@ struct Card {
     // Instance memory: the words of the window from the end of video memory down
     uint32_t ramin_at(uint32_t off) { return static_cast<uint32_t>(vram.size()) - 4 - (off & ~3u); }
     uint32_t inst(uint32_t off) { return load(ramin_at(off), 4); }
+
+    // Tile regions: pixels are linear for every client, but a region turned on or off moves those in its range
+    bool tile_on(uint32_t v) const { return chipset >= 0x20 ? (v & R::kTileValid20) : (v & R::kTileValid10); }
+    void tile_move(uint32_t addr, uint32_t limit, uint32_t pitch) {
+        if (pitch <= 256 || limit >= vram.size()) return;
+        std::vector<uint8_t> row(pitch);
+        for (uint64_t at = addr; at + pitch <= uint64_t{limit} + 1; at += pitch) {
+            for (uint32_t i = 0; i < pitch; ++i) row[(i + 256) % pitch] = vram[at + i];
+            std::copy(row.begin(), row.end(), vram.begin() + static_cast<long>(at));
+        }
+    }
+    void tile(uint32_t off, uint32_t v) {
+        const uint32_t i = (off - R::kPfbTile) / 16, old = reg[off / 4], limit = reg[off / 4 + 1], pitch = reg[off / 4 + 2];
+        if (busy) fail("tile region %u changed while the engine runs", i);
+        const uint32_t addr = v & 0x7fffc000u;
+        if (tile_on(old) && old != v) tile_move(old & 0x7fffc000u, limit, pitch);
+        if (!tile_on(v) || old == v) return;
+        uint32_t a = 256;
+        while (a * 2 <= pitch / 4) a *= 2;
+        const uint64_t band = uint64_t{pitch} * (chipset >= 0x20 ? 64 : 32), size = uint64_t{limit} + 1 - addr;
+        if ((v & ~0x80000003u) != addr || !pitch || pitch % a || limit < addr || size % band || limit >= vram.size() - R::kRaminReserve)
+            fail("tile region %u: %x", i, v);
+        for (uint32_t j = 0; j < R::kTileRegions; ++j) {
+            const uint32_t* o = &reg[(R::kPfbTile + 16 * j) / 4];
+            if (j != i && tile_on(o[0]) && (o[0] & 0x7fffc000u) <= limit && addr <= o[1]) fail("tile regions %u and %u overlap", i, j);
+        }
+        tile_move(addr, limit, pitch);
+        ++tiles_on;
+    }
+    // PGRAPH keeps a copy that has to match when the engine runs
+    void tile_check() {
+        if (chipset < 0x10) return;
+        const uint32_t gr = chipset >= 0x20 ? R::kGrTile20 : R::kGrTile10;
+        for (uint32_t i = 0; i < R::kTileRegions * 4; ++i)
+            if ((i & 3) != 3 && reg[(R::kPfbTile + 4 * i) / 4] != reg[(gr + 4 * i) / 4]) return fail("PGRAPH tile region word %u differs from PFB", i);
+    }
 
     // --- host side ---
     uint32_t read(uint32_t off) {
@@ -106,6 +142,7 @@ struct Card {
             return;
         }
         if (off >= 0x400000 && off < 0x402000 && busy) fail("PGRAPH register %x written while the engine runs", off);
+        if (chipset >= 0x10 && off >= R::kPfbTile && off < R::kPfbTile + 16 * R::kTileRegions && !(off & 15)) tile(off, v);
         if (off >= R::kGrClipMinX && off <= R::kGrClipMaxY) uclip[(off - R::kGrClipMinX) / 4] = v;
         if (off == R::kCache1DmaPut || off == R::kCache1DmaGet) get = put = v;
         if (off == R::kUser + R::kUserPut) return kick(v);
@@ -172,6 +209,7 @@ struct Card {
         if (reg[R::kFifoCaches / 4] != 1 || reg[R::kCache1DmaPush / 4] != 1 || reg[R::kCache1Push1 / 4] != R::kPush1Dma || reg[R::kCache1Pull0 / 4] != 1)
             return fail("PUT %x with the channel off", v);
         if (reg[R::kCache1DmaFetch / 4] != R::kFetch32) fail("DMA fetch %x: reads ahead of PUT", reg[R::kCache1DmaFetch / 4]);
+        tile_check();
         const uint32_t obj = reg[R::kCache1DmaInstance / 4] * 16, dw0 = inst(obj), limit = inst(obj + 4), dw2 = inst(obj + 8);
         if ((dw0 & 0x00033fffu) != 0x3002 || !(dw2 & 2)) return fail("push buffer DMA object %x %x", dw0, dw2);
         const uint32_t base = (dw2 & ~0xfffu) | dw0 >> 20;
@@ -603,9 +641,13 @@ struct Card {
                 if (type == 2 && (static_cast<uint32_t>(x) >= sw || static_cast<uint32_t>(y) >= sh)) return fail("pixel %u,%u outside the swizzled surface", x, y);
                 Rgba src[8] = {};
                 src[R::kCbZero] = {{0, 0, 0, 0}}, src[R::kCbConstant] = argb(factor);
+                // colours, specular and fog in perspective, as the PERSPECTIVE bit asks (a hardware question)
+                double pw[3], pd = 0;
+                for (int i = 0; i < 3; ++i) pd += w[i] * p[i][3];
+                for (int i = 0; i < 3; ++i) pw[i] = w[i] * p[i][3] / pd;
                 auto lin = [&](int which, int shift) {
                     double r = 0;
-                    for (int i = 0; i < 3; ++i) r += w[i] * (col[i][which] >> shift & 255);
+                    for (int i = 0; i < 3; ++i) r += pw[i] * (col[i][which] >> shift & 255);
                     return std::clamp(r, 0.0, 255.0);
                 };
                 Rgba spec;
@@ -631,7 +673,7 @@ struct Card {
                     c.c[3] = combine(cb_a[s], s, 3, src, prim);
                 }
                 if (dbg && dbg(x, y))
-                    fprintf(stderr, "DBG %d,%d z %.6f c %u %u %u %u t0 %u %u %u %u\n", x, y, w[0] * p[0][2] + w[1] * p[1][2] + w[2] * p[2][2], c.c[0], c.c[1], c.c[2], c.c[3], src[5].c[0], src[5].c[1], src[5].c[2], src[5].c[3]);
+                    fprintf(stderr, "DBG %d,%d prim a %.4f t1 a %u z %.6f c %u %u %u %u t0 %u %u %u %u\n", x, y, prim[3], src[6].c[3], w[0] * p[0][2] + w[1] * p[1][2] + w[2] * p[2][2], c.c[0], c.c[1], c.c[2], c.c[3], src[5].c[0], src[5].c[1], src[5].c[2], src[5].c[3]);
                 if (bl & R::kBlSpecular)
                     for (int k = 0; k < 3; ++k) c.c[k] = std::min(c.c[k] + spec.c[k], 255u);
                 if (bl & R::kBlFog) {
@@ -678,6 +720,7 @@ struct Card {
                     st = (st & ~wm) | (ns & wm);
                 }
             }
+            if (dbg && dbg(static_cast<int>(x), static_cast<int>(y))) fprintf(stderr, "DBG zs at %x word %x nz %x zpass %d spass %d c0 %x c1 %x c2 %x\n", za, zw, nz, zpass, spass, c0, c1, c2);
             if (spass && zpass && (c0 & R::kC0ZEnable) && (c0 & R::kC0ZWrite)) zv = nz;
             if (c0 & (R::kC0ZEnable | R::kC0StencilWrite)) store(za, cpp == 4 ? zv << 8 | st : zv, cpp);
             if (!spass || !zpass) return;

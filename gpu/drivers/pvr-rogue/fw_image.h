@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include "drivers/pvr-rogue/device_info.h"
 #include "drivers/pvr-rogue/fw_defs.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -18,13 +19,17 @@ namespace pvr::rogue::fw {
 
 constexpr uint64_t kExpectedBvnc = 0x00240032003600B6ULL; // 36.50.54.182
 constexpr uint32_t kFwInfoVersion = 2u;
+constexpr uint32_t kFwInfoVersion3 = 3u;
 constexpr uint32_t kFwInfoHeaderSize = 40u;
+constexpr uint32_t kFwInfoHeaderSizeV3 = 48u;
 constexpr uint32_t kLayoutEntrySize = 24u;
 constexpr uint32_t kMaxLayoutEntries = 8u;
 constexpr uint32_t kExpectedPageSize = 4096u;
 constexpr uint32_t kFwHeapSize = kFwRawHeapSize;
 constexpr uint32_t kShaderExpectedVersion = 0x00010113u; // TQ shaders 1, DDK 1.19
 constexpr uint32_t kShaderHeaderSize = 24u;
+constexpr uint16_t kElfMachineMips = 8u;
+constexpr uint16_t kElfMachineRiscv = 243u;
 
 enum SectionId : uint32_t {
     kMetaCode = 0,
@@ -68,11 +73,15 @@ struct Image {
     uint32_t fw_version_major = 0;
     uint32_t fw_version_minor = 0;
     uint32_t fw_version_build = 0;
+    uint32_t device_info_size = 0;
     uint64_t bvnc = 0;
+    FwProcessor fw_proc = FwProcessor::kUnknown;
     uint32_t entry_count = 0;
     LayoutEntry entries[kMaxLayoutEntries]{};
     uint32_t code_size = 0;
     uint32_t data_size = 0;
+    uint32_t coremem_code_size = 0;
+    uint32_t coremem_data_size = 0;
     uint32_t data_heap_offset = 0;
 
     const LayoutEntry* find(uint32_t id) const {
@@ -105,7 +114,8 @@ inline uint64_t rd64(const uint8_t* p) {
     return static_cast<uint64_t>(rd32(p)) | (static_cast<uint64_t>(rd32(p + 4)) << 32);
 }
 
-inline bool parse_fw(const uint8_t* data, size_t size, Image& out, const char** why = nullptr) {
+inline bool parse_fw(const uint8_t* data, size_t size, Image& out, const char** why = nullptr,
+                     uint64_t expected_bvnc = kExpectedBvnc) {
     auto fail = [&](const char* reason) {
         if (why) *why = reason;
         return false;
@@ -124,14 +134,21 @@ inline bool parse_fw(const uint8_t* data, size_t size, Image& out, const char** 
     const uint32_t pvr_major = rd16(info + 32);
     const uint32_t pvr_minor = rd16(info + 34);
     const uint32_t pvr_build = rd32(info + 36);
+    const uint32_t dev_info_size = (version == kFwInfoVersion3 && header_len >= kFwInfoHeaderSizeV3)
+                                       ? rd32(info + 40)
+                                       : 0u;
 
-    if (version != kFwInfoVersion) return fail("unsupported firmware info version");
-    if (header_len != kFwInfoHeaderSize || entry_size != kLayoutEntrySize) return fail("firmware info header/layout size");
+    if (version != kFwInfoVersion && version != kFwInfoVersion3)
+        return fail("unsupported firmware info version");
+    const uint32_t expected_hdr = (version == kFwInfoVersion3) ? kFwInfoHeaderSizeV3 : kFwInfoHeaderSize;
+    if (header_len != expected_hdr || entry_size != kLayoutEntrySize)
+        return fail("firmware info header/layout size");
     if (entry_num == 0 || entry_num > kMaxLayoutEntries) return fail("invalid layout entry count");
     if (header_len + entry_num * entry_size > kBlockSize) return fail("layout table outside footer");
-    if (bvnc != kExpectedBvnc) return fail("firmware BVNC mismatch");
+    if (dev_info_size > size - kBlockSize) return fail("device info outside firmware image");
+    if (expected_bvnc != 0 && bvnc != expected_bvnc) return fail("firmware BVNC mismatch");
     if (page_size != kExpectedPageSize) return fail("unsupported firmware page size");
-    if (pvr_major != 1u) return fail("unsupported DDK major version");
+    if (version == kFwInfoVersion && pvr_major != 1u) return fail("unsupported DDK major version");
 
     Image tmp{};
     tmp.fw_info_version = version;
@@ -140,6 +157,7 @@ inline bool parse_fw(const uint8_t* data, size_t size, Image& out, const char** 
     tmp.fw_version_major = pvr_major;
     tmp.fw_version_minor = pvr_minor;
     tmp.fw_version_build = pvr_build;
+    tmp.device_info_size = dev_info_size;
     tmp.bvnc = bvnc;
     tmp.entry_count = entry_num;
 
@@ -157,13 +175,41 @@ inline bool parse_fw(const uint8_t* data, size_t size, Image& out, const char** 
         if (le.base_addr > 0xFFFFFFFFu - le.alloc_size) return fail("layout address overflow");
         if (le.type == kFwCode) {
             if (le.alloc_offset > 0xFFFFFFFFu - le.alloc_size) return fail("code allocation overflow");
-            if (le.alloc_size > 0x100000u - tmp.code_size) return fail("code allocation too large");
+            if (le.alloc_size > 0x200000u - tmp.code_size) return fail("code allocation too large");
             tmp.code_size += le.alloc_size;
         } else if (le.type == kFwData) {
             if (le.alloc_offset > 0xFFFFFFFFu - le.alloc_size) return fail("data allocation overflow");
-            if (le.alloc_size > 0x100000u - tmp.data_size) return fail("data allocation too large");
+            if (le.alloc_size > 0x200000u - tmp.data_size) return fail("data allocation too large");
             tmp.data_size += le.alloc_size;
+        } else if (le.type == kFwCorememCode) {
+            if (le.alloc_size > 0x200000u - tmp.coremem_code_size) return fail("coremem code too large");
+            tmp.coremem_code_size += le.alloc_size;
+        } else if (le.type == kFwCorememData) {
+            if (le.alloc_size > 0x200000u - tmp.coremem_data_size) return fail("coremem data too large");
+            tmp.coremem_data_size += le.alloc_size;
         }
+    }
+
+    if (tmp.find(kRiscvUncachedCode) || tmp.find(kRiscvCachedCode) || tmp.find(kRiscvPrivateData)) {
+        const LayoutEntry* priv = tmp.find(kRiscvPrivateData);
+        const LayoutEntry* ucode = tmp.find(kRiscvUncachedCode);
+        const LayoutEntry* ccode = tmp.find(kRiscvCachedCode);
+        if ((!ucode && !ccode) || !priv) return fail("missing RISC-V firmware section");
+        if ((ucode && ucode->type != kFwCode) || (ccode && ccode->type != kFwCode) || priv->type != kFwData)
+            return fail("RISC-V section type mismatch");
+        for (uint32_t i = 0; i < tmp.entry_count; ++i) {
+            const LayoutEntry& le = tmp.entries[i];
+            if (le.type == kFwCode && ((le.alloc_offset & 0xFFFu) != 0 || le.alloc_offset > tmp.code_size ||
+                                       le.alloc_size > tmp.code_size - le.alloc_offset))
+                return fail("code section outside code allocation");
+            if (le.type == kFwData && ((le.alloc_offset & 0xFFFu) != 0 || le.alloc_offset > tmp.data_size ||
+                                       le.alloc_size > tmp.data_size - le.alloc_offset))
+                return fail("data section outside data allocation");
+        }
+        tmp.fw_proc = FwProcessor::kRiscv;
+        tmp.data_heap_offset = priv->base_addr & kFwHeapMask;
+        out = tmp;
+        return true;
     }
 
     const LayoutEntry* code = tmp.find(kMipsCode);
@@ -194,6 +240,7 @@ inline bool parse_fw(const uint8_t* data, size_t size, Image& out, const char** 
             return fail("data section outside data allocation");
         }
     }
+    tmp.fw_proc = FwProcessor::kMips;
     tmp.data_heap_offset = priv->base_addr & kFwHeapMask;
     if ((tmp.data_heap_offset & 0xFFFu) != 0 ||
         tmp.data_heap_offset > kFwHeapSize - tmp.data_size ||
@@ -207,15 +254,20 @@ inline bool parse_fw(const uint8_t* data, size_t size, Image& out, const char** 
 
 inline bool load_elf(const uint8_t* data, size_t size, const Image& image,
                      uint8_t* code, uint32_t code_size, uint8_t* data_buf, uint32_t data_size,
-                     const char** why = nullptr) {
+                     const char** why = nullptr,
+                     uint8_t* core_code = nullptr, uint32_t core_code_size = 0,
+                     uint8_t* core_data = nullptr, uint32_t core_data_size = 0) {
     auto fail = [&](const char* reason) {
         if (why) *why = reason;
         return false;
     };
     if (!data || size < 52 || !usr::starts_with(data, "\x7f" "ELF"))
         return fail("not an ELF file");
-    if (data[4] != 1 || data[5] != 1 || rd16(data + 16) != 2 || rd16(data + 18) != 8)
-        return fail("not a 32-bit LE MIPS executable");
+    const uint16_t machine = rd16(data + 18);
+    const uint16_t expected_machine = (image.fw_proc == FwProcessor::kRiscv) ? kElfMachineRiscv : kElfMachineMips;
+    if (data[4] != 1 || data[5] != 1 || rd16(data + 16) != 2 || machine != expected_machine)
+        return fail(image.fw_proc == FwProcessor::kRiscv ? "not a 32-bit LE RISC-V executable"
+                                                         : "not a 32-bit LE MIPS executable");
     const uint32_t phoff = rd32(data + 28);
     const uint16_t phentsize = rd16(data + 42);
     const uint16_t phnum = rd16(data + 44);
@@ -240,7 +292,7 @@ inline bool load_elf(const uint8_t* data, size_t size, const Image& image,
         const LayoutEntry* le = nullptr;
         for (uint32_t e = 0; e < image.entry_count; ++e) {
             const LayoutEntry& cand = image.entries[e];
-            if (cand.type != kFwCode && cand.type != kFwData) continue;
+            if (cand.type < kFwCode || cand.type > kFwCorememData) continue;
             if (cand.base_addr > 0xFFFFFFFFu - cand.alloc_size) continue;
             const uint32_t end = cand.base_addr + cand.alloc_size;
             if (p_vaddr >= cand.base_addr && vaddr_end <= end) {
@@ -253,8 +305,12 @@ inline bool load_elf(const uint8_t* data, size_t size, const Image& image,
         uint32_t dst_size = 0;
         if (le->type == kFwCode) {
             dst = code; dst_size = code_size;
-        } else {
+        } else if (le->type == kFwData) {
             dst = data_buf; dst_size = data_size;
+        } else if (le->type == kFwCorememCode) {
+            dst = core_code; dst_size = core_code_size;
+        } else if (le->type == kFwCorememData) {
+            dst = core_data; dst_size = core_data_size;
         }
         const uint64_t off64 = static_cast<uint64_t>(le->alloc_offset) + (p_vaddr - le->base_addr);
         if (!dst || off64 + p_memsz > dst_size) return fail("ELF segment outside firmware allocation");

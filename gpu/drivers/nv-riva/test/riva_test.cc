@@ -13,6 +13,7 @@
 #include "drivers/nv-riva/riva_2d.cc"
 #include "drivers/nv-riva/riva_3d.cc"
 #include "drivers/nv-riva/riva_kelvin.cc"
+#include "drivers/nv-riva/riva_tile.cc"
 #include "drivers/nv-riva/test/emu.h"
 #include "drivers/nv-riva/test/emu_kelvin.h"
 #include "drivers/common/test/fixed_driver.h"
@@ -74,13 +75,23 @@ void open_card() {
     R::init_card(&d, 0);
     d.base.width = kW, d.base.height = kH, d.base.pitch = kW * 4, d.base.set_depth(32);
     g_rig.name = card_name(), g_rig.dev = &d.base, g_rig.vram = &g_emu.vram, g_rig.units = 2;
+    g_rig.tiled_color = g_chipset >= 0x10 && !getenv("RIVA_LINEAR");
     g_rig.lod_clamps = g_rig.lod_bias = true, g_rig.bias_below = g_rig.bias_above = 8;
     g_rig.mixed_clamps = true, g_rig.stipple4 = false, g_rig.one_env_color = true;
     g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv | 1u << kAddEnv;
     g_rig.depth_for = [](PipeFmt c) { return P::fmt_info(c).bytes == 4 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm; };
     // GL_CLAMP takes the border colour into a linear filter: edge clamps where the scene filters linearly. The +0.5
     // of *_MIPMAP_NEAREST moves the switch to minification by half a level: one filter for both there
-    g_rig.scene = [](P::State& st, P::Fixed&) {
+    // Filtered texels and the first stage's result are rounded to 8 bits, which moves alpha by up to a step and flips the
+    // alpha test at the half steps of the pictures: exact texels and one stage with it
+    g_rig.scene = [](P::State& st, P::Fixed& f) {
+        bool atest = f.alpha_func != abi::PipeCompare::kAlways && f.alpha_func != abi::PipeCompare::kNever;
+        if (atest && (fb::tnl::tex_units(st) & 3u) == 3u) f.alpha_func = abi::PipeCompare::kAlways, atest = false;
+        for (uint32_t u = 0; u < 2 && atest; ++u) {
+            P::Sampler& s = st.tex[1][u].samp;
+            s.min = s.mag = abi::PipeFilter::kNearest;
+            if (s.mip == abi::PipeMipFilter::kLinear) s.mip = abi::PipeMipFilter::kNearest;
+        }
         for (uint32_t u = 0; u < 2; ++u) {
             P::Sampler& s = st.tex[1][u].samp;
             if (s.mip == abi::PipeMipFilter::kNearest) s.min = s.mag;
@@ -229,6 +240,65 @@ void test_wrap() {
     check(!memcmp(&g_emu.vram[at], want.data(), want.size() * 4) && g_riva.lockups == 0, "fills across %lu kicks", static_cast<unsigned long>(g_emu.kicks));
 }
 
+// Colour buffers of color_layout: eight take a region on first use, the others stay linear, a freed one gives it back
+void test_tiles() {
+    open_card();
+    g_where = std::string(card_name()) + ", tile regions";
+    fb::FbDev* fbd = &g_riva.base;
+    fb::ColorSurf c;
+    c.fmt = PipeFmt::kB8G8R8A8Unorm, c.width = 300, c.height = 150, c.use = abi::kTexUseTarget;
+    if (g_chipset < 0x10) {
+        check(!fbd->color_layout, "no colour layout before NV10");
+        return;
+    }
+    const bool laid = fbd->color_layout(fbd, c);
+    check(laid && c.tiling == R::kTilingRegion && c.pitch == 1280 && !(c.bytes % (32 * c.pitch)) && c.bytes >= c.pitch * c.height,
+          "layout %u %u", c.pitch, static_cast<uint32_t>(c.bytes));
+    constexpr uint32_t kBufs = 10;
+    std::vector<fb::ColorSurf> bufs(kBufs, c);
+    std::vector<std::vector<uint32_t>> want(kBufs, std::vector<uint32_t>(size_t{c.width} * c.height));
+    const P::Rect all{0, 0, c.width, c.height};
+    auto use = [&](uint32_t i, uint32_t seed) {
+        fb::ColorSurf& b = bufs[i];
+        fb::CpuRows rows;
+        check(fbd->color_cpu_begin(fbd, b, all, false, rows), "view %u", i);
+        for (uint32_t y = 0; y < b.height; ++y)
+            for (uint32_t x = 0; x < b.width; ++x) {
+                want[i][y * b.width + x] = seed * 0x9e3779b9u + y * 977u + x;
+                memcpy(rows.at + y * rows.pitch + x * 4, &want[i][y * b.width + x], 4);
+            }
+        fbd->color_cpu_end(fbd, b, all, true);
+        P::State st;
+        st.ncolor = 1, st.blend[0].color_mask = 15;
+        P::Surface& sf = st.color[0];
+        sf.fmt = b.fmt, sf.width = b.width, sf.height = b.height, sf.pitch = b.pitch, sf.tiling = b.tiling, sf.mem.vram = b.vram_off, sf.mem.size = b.bytes;
+        P::Clear clr;
+        clr.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks, clr.color[0] = 1.0f, clr.color[3] = 1.0f;
+        st.scissor_en = true, st.scissor = {10 + i, 20, 100, 50};
+        check(fbd->pipe_clear(fbd, st, clr), "clear %u", i);
+        for (uint32_t y = 20; y < 70; ++y)
+            for (uint32_t x = 10 + i; x < 110 + i; ++x) want[i][y * b.width + x] = 0xffff0000u;
+    };
+    auto same = [&](uint32_t i) {
+        fb::CpuRows rows;
+        if (!fbd->color_cpu_begin(fbd, bufs[i], all, true, rows)) return false;
+        bool ok = true;
+        for (uint32_t y = 0; y < c.height && ok; ++y) ok = !memcmp(rows.at + y * rows.pitch, &want[i][y * c.width], c.width * 4);
+        fbd->color_cpu_end(fbd, bufs[i], all, false);
+        return ok;
+    };
+    for (uint32_t i = 0; i < kBufs; ++i) bufs[i].vram_off = 0x400000 + i * fb::fixed::align_to(c.bytes, 16384), use(i, i);
+    check(g_riva.tile_used == 0xff && g_emu.tiles_on == 8, "regions %x, %u turned on", g_riva.tile_used, static_cast<uint32_t>(g_emu.tiles_on));
+    for (uint32_t i = 0; i < kBufs; ++i) check(same(i), "buffer %u", i);
+    // gpu-srv clears a new buffer before it hands it out
+    fbd->hw_vram_free(fbd, bufs[3].vram_off, bufs[3].bytes), fbd->hw_vram_free(fbd, bufs[8].vram_off, bufs[8].bytes);
+    memset(&g_emu.vram[bufs[3].vram_off], 0, bufs[3].bytes), memset(&g_emu.vram[bufs[8].vram_off], 0, bufs[8].bytes);
+    use(8, 80), use(3, 30);
+    check(g_riva.tile_used == 0xff && g_emu.tiles_on == 9, "regions after free %x", g_riva.tile_used);
+    for (uint32_t i = 0; i < kBufs; ++i) check(same(i), "buffer %u after a free", i);
+    g_rig.finish();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -243,7 +313,7 @@ int main(int argc, char** argv) {
             if (strtoul(only, nullptr, 16) == chipset) open_card(), test_pictures(rounds);
             continue;
         }
-        test_display(), test_notes(), test_wrap();
+        test_display(), test_notes(), test_wrap(), test_tiles();
         open_card();
         test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
     }

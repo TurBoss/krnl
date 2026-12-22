@@ -855,8 +855,9 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     }
     // Uncached/write-combining DMA pages were zeroed through the cached direct
     // map above.  Flush those lines before the user or a device uses the alias,
-    // or a later L1 eviction could overwrite device output with zeros.
-    if (want_wc && g_boot->uncached_ram_size != 0 && g_hal->cache_clean) {
+    // or a later eviction could overwrite device output with zeros; devices that
+    // do not snoop (i810 GTT) would also read stale data.
+    if (want_wc && g_hal->cache_clean) {
         g_hal->cache_clean(pa, num_pages * static_cast<size_t>(page_sz));
     }
     for (size_t i = 0; i < num_pages; ++i) {
@@ -1120,11 +1121,11 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
             return abi::kErrInval;
         }
     }
-    // kMapWc pages are mapped through the uncached DRAM alias.  Their base
-    // physical pages were zeroed via the cached direct map (phys_zero) and
-    // may still have dirty cache lines; flush them now so they cannot write
-    // back over later GPU output, then the alias accesses stay coherent.
-    if (want_wc && g_boot->uncached_ram_size != 0 && g_hal->cache_clean) {
+    // kMapWc pages get a non-cached mapping (uncached DRAM alias or PAT WC).
+    // Their pages were zeroed via the cached direct map (phys_zero) and may
+    // still have dirty cache lines; flush them now so they cannot write back
+    // over later GPU output and a device that does not snoop sees the zeros.
+    if (want_wc && g_hal->cache_clean) {
         for (size_t p = 0; p < map_pages;) {
             const hal::PhysAddr base = shm_page_pa(sid, p);
             size_t n = 1;

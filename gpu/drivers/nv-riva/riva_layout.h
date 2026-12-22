@@ -44,12 +44,15 @@ struct Place {
     uint32_t off = 0, pitch = 0, log2w = 0, log2h = 0;
     bool swz = false;
 };
-inline bool place_of(const pipe::Surface& s, Place& p) {
+// Buffers of color_layout and the driver's depth layout take a tile region on their first use
+inline bool place_of(RivaDev* d, const pipe::Surface& s, Place& p) {
     const uint32_t cpp = pipe::fmt_info(s.fmt).bytes;
-    if (s.tiling || s.samples > 1 || s.layer || s.mem.vram > UINT32_MAX || !s.width || !s.height) return false;
+    if ((s.tiling && s.tiling != kTilingRegion) || s.samples > 1 || s.layer || s.mem.vram > UINT32_MAX || !s.width || !s.height) return false;
     if (s.pitch) {
-        p.off = static_cast<uint32_t>(s.mem.vram), p.pitch = s.pitch;
-        return !(p.off & 63u) && !(p.pitch & 63u) && p.pitch >= s.width * cpp && p.pitch < 65536;
+        p.off = static_cast<uint32_t>(s.mem.vram), p.pitch = s.driver_zs ? tile_pitch(d, s.width * cpp) : s.pitch;
+        if ((p.off & 63u) || (p.pitch & 63u) || p.pitch < s.width * cpp || p.pitch >= 65536) return false;
+        if (s.tiling || s.driver_zs) tile_touch(d, s.mem.vram, s.mem.size, p.pitch);
+        return true;
     }
     if (is_depth(s.fmt) && (!fixed::pow2(s.tex_width) || !fixed::pow2(s.tex_height))) { // linear depth textures
         p.off = static_cast<uint32_t>(s.mem.vram), p.pitch = fixed::align_to(s.tex_width * cpp, 64);

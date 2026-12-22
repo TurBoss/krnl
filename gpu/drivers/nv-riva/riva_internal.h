@@ -16,6 +16,12 @@ namespace fb::riva {
 namespace pipe = gpu::pipe;
 using abi::PipeFmt;
 
+// A buffer that may get a tile region on its first use, or has one (region >= 0)
+struct TiledRange {
+    uint32_t off, bytes;
+    int region;
+};
+
 struct RivaDev {
     FbDev base;
     abi::IoRing* ring = nullptr;
@@ -39,6 +45,9 @@ struct RivaDev {
     uint32_t pat_fmt = 0, gdi_fmt = 0, pat_color1 = 0;
     bool surf2d_valid = false;
     gpu::Vec<uint8_t> edid;
+    gpu::Vec<TiledRange> tiled; // buffers used since they were allocated
+    uint32_t tile_used = 0;     // regions, a bit each
+    uint64_t tile_regions = 0;
     uint64_t kicks = 0, words = 0, triangles = 0, fills = 0, blits = 0, lockups = 0, clears_3d = 0;
 };
 
@@ -80,6 +89,13 @@ void set_clip(RivaDev* d, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 bool fill_2d(RivaDev* d, const Target2d& t, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t value, uint32_t mask);
 bool copy_2d(RivaDev* d, const Target2d& dst, uint32_t dx, uint32_t dy, const Target2d& src, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
 void init_2d(FbDev& b);
+
+// Tile regions (riva_tile.cc): row bytes of colour and depth buffers, their size, and the region on first use
+uint32_t tile_pitch(const RivaDev* d, uint32_t row_bytes);
+uint64_t tile_bytes(const RivaDev* d, uint32_t pitch, uint32_t height);
+void tile_touch(RivaDev* d, uint64_t off, uint64_t bytes, uint32_t pitch);
+void tile_free(FbDev* self, uint64_t off, uint64_t bytes);
+void init_tiles(RivaDev* d);
 
 // 3D (riva_3d.cc)
 void init_pipe(FbDev& b);
