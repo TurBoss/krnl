@@ -168,7 +168,7 @@ void _Qp_dtoq(long double* to, double x) { *to = double_to_quad(x); }
 
 #endif
 
-#if defined(__SIZEOF_INT128__)
+#if defined(__SIZEOF_INT128__) && !defined(__ia64__)
 extern "C" {
 
 namespace {

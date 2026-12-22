@@ -175,7 +175,7 @@ void set_speed_clocks(StarFiveGmac* d, uint16_t speed) {
 void mdio_settle(StarFiveGmac* d) {
     // The GMAC MDIO transaction takes ~25 us at the slowest MDC; give it
     // time to start before polling the busy bit (matches U-Boot/Linux).
-    for (uint32_t i = 0; i < 20000u; ++i) asm volatile("nop");
+    for (uint32_t i = 0; i < 20000u; ++i) asm volatile("" ::: "memory");
     (void)d;
 }
 

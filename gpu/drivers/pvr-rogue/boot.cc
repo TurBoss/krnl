@@ -1970,7 +1970,7 @@ void boot_firmware(abi::IoRing& ring, uintptr_t mmio_va, uint32_t mmio_size,
     if (mmio_va == 0 || mmio_size < fw::kRegMipsDebugConfig + 4u) {
         st.phase = BootPhase::kError;
         usr::KlogLine(ring).s("[pvr-rogue] boot: invalid mmio mapping")
-            .s(" va=0x").x(static_cast<uint32_t>(mmio_va >> 32))
+            .s(" va=0x").x(static_cast<uint32_t>(static_cast<uint64_t>(mmio_va) >> 32))
             .x(static_cast<uint32_t>(mmio_va))
             .s(" size=0x").x(mmio_size);
         return;

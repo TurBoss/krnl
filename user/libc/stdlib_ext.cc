@@ -188,6 +188,12 @@ int __cxa_atexit(void (*func)(void*), void* arg, void* /*dso*/) {
     return push_exit_handler(ExitHandler{nullptr, func, arg});
 }
 
+// Thread-local destructor hook emitted by GCC for thread_local objects with non-trivial destructors.
+int __cxa_thread_atexit(void (*func)(void*), void* arg, void* /*dso*/) {
+    if (!func) return -1;
+    return push_exit_handler(ExitHandler{nullptr, func, arg});
+}
+
 // Static executables have a single module; handlers already run from exit().
 void __cxa_finalize(void* /*dso*/) {}
 
