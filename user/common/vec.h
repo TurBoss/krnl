@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "abi/fmt.h"
 #include "usr/usr.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -73,6 +74,14 @@ public:
     bool copy_from(const Vec& o) {
         clear();
         return append(o.p_, o.n_);
+    }
+    [[gnu::format(printf, 2, 3)]] bool fmt(const char* pattern, ...) {
+        static_assert(sizeof(T) == 1, "Vec::fmt requires byte-sized element type");
+        va_list ap;
+        va_start(ap, pattern);
+        abi::vformat([this](const char* s, size_t n) { (void)append(reinterpret_cast<const T*>(s), n); }, pattern, ap);
+        va_end(ap);
+        return !err_;
     }
 
     void clear() { n_ = 0; }

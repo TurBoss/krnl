@@ -14,13 +14,43 @@
 #include "drivers/matrox-m9x/m9x_display.cc"
 #include "drivers/matrox-m9x/m9x_2d.cc"
 #include "drivers/matrox-m9x/m9x_3d.cc"
+#include "drivers/matrox-m9x/m9x_shader.cc"
+
+namespace usr {
+void* malloc(size_t n) { return std::malloc(n); }
+void  free(void* p)    { std::free(p); }
+} // namespace usr
 
 namespace i2c {
+static uint8_t g_dp_p0[256]{};
+static uint8_t g_dp_p3[256]{};
+
 void bit_init(BitBang& bb, const BitBangOps* ops, void* ctx, const char*) {
     bb.ops = ops;
     bb.ctx = ctx;
 }
-int32_t read_reg_block(Adapter&, uint16_t, uint8_t, uint8_t*, size_t) { return -1; }
+int32_t read_reg_block(Adapter&, uint16_t addr, uint8_t reg, uint8_t* out, size_t len) {
+    if (!out || len != 1u) return -1;
+    if (addr == fb::m9x::kDpI2cAddrPage0) {
+        if (reg == fb::m9x::kDpTxStatus) { out[0] = (1u << 0) | (1u << 1) | (1u << 5); return 1; }
+        if (reg == fb::m9x::kDpCapMaxRate) { out[0] = fb::m9x::kDpRateHbr; return 1; }
+        if (reg == fb::m9x::kDpCapMaxLanes) { out[0] = 0x84u; return 1; } // 4 lanes + EF
+        if (reg == fb::m9x::kDpStatus) { out[0] = 0x40u; return 1; } // TRAINED
+        out[0] = g_dp_p0[reg];
+        return 1;
+    }
+    if (addr == fb::m9x::kDpI2cAddrPage3) {
+        out[0] = g_dp_p3[reg];
+        return 1;
+    }
+    return -1;
+}
+int32_t transfer(Adapter&, Msg* msgs, size_t nmsgs) {
+    if (!msgs || nmsgs != 1u || msgs[0].flags != 0u || msgs[0].len != 2u) return -1;
+    if (msgs[0].addr == fb::m9x::kDpI2cAddrPage0) { g_dp_p0[msgs[0].buf[0]] = msgs[0].buf[1]; return 1; }
+    if (msgs[0].addr == fb::m9x::kDpI2cAddrPage3) { g_dp_p3[msgs[0].buf[0]] = msgs[0].buf[1]; return 1; }
+    return -1;
+}
 } // namespace i2c
 
 namespace fb::m9x {
@@ -38,7 +68,9 @@ struct SimState {
     uint32_t kicks = 0;
     uint32_t words_parsed = 0;
     uint32_t launches_2d = 0;
-    uint32_t tris_3d = 0;
+    uint32_t draws_3d = 0;
+    uint32_t verts_3d = 0;
+    uint32_t transitions = 0;
     bool     framing_error = false;
 
     void reset() {
@@ -48,7 +80,7 @@ struct SimState {
         vga_misc = 0x63u;
         vram.assign((16u * 1024u * 1024u) / 4u, 0u);
         dma.assign((kCmdRingBytes + kFencePageBytes) / 4u, 0u);
-        kicks = words_parsed = launches_2d = tris_3d = 0;
+        kicks = words_parsed = launches_2d = draws_3d = verts_3d = transitions = 0;
         framing_error = false;
     }
 
@@ -94,6 +126,15 @@ struct SimState {
         size_t i = 0;
         while (i < n) {
             const uint32_t hdr = p[i++];
+            if (hdr == kDrawNumericHdr || hdr == kDrawIndexed16Hdr) {
+                if (i + 2u > n) { framing_error = true; return; }
+                const uint32_t op0 = p[i++];
+                const uint32_t op1 = p[i++];
+                ++draws_3d;
+                verts_3d += (hdr == kDrawNumericHdr) ? (op1 & 0x0FFFFFFFu) : ((op1 - op0) / 2u);
+                words_parsed += 2u;
+                continue;
+            }
             for (int k = 0; k < 4; ++k) {
                 const uint32_t idx = (hdr >> (8 * k)) & 0xFFu;
                 if (idx == kHwIdxEnd) break;
@@ -102,7 +143,7 @@ struct SimState {
                 reg3d[idx] = val;
                 ++words_parsed;
                 if (idx == 0xFCu) exec_2d_launch(val);
-                if (idx == 0x6Cu) ++tris_3d;
+                if (idx == 0xE6u && val == kTransitionOpen) ++transitions;
                 if (idx == 0xE3u && (val & 1u)) {
                     uint32_t* f = bus_to_dma(reg3d[0x1Bu]);
                     if (f) f[0] = val;
@@ -167,8 +208,11 @@ int main() {
     check(pool[0x1C0 + 3] == 0x62000000u && pool[0x340 + 3] == 0x0C000000u, "restore pool records");
     check(g_sim.mmio[kRegRequesterCtl0 / 4u] == kReqCtl0Fallback, "requester ctl0 programmed");
 
-    // 2. Modesetting + VGA->native handoff + scanout + 64x64 cursor
+    // 2. DisplayPort probe + Modesetting + VGA->native handoff + DP link training + scanout + cursor
+    display_init(d);
+    check(d.dp_present, "external DisplayPort transmitter probed");
     check(hw_set_mode(&d.base, 1280u, 720u, 32u), "modeset 1280x720x32");
+    check(d.dp_trained && d.dp_lanes == 4u && d.dp_rate == kDpRateRbr, "DP trained 4 lanes @ 1.62 Gbps");
     check((g_sim.mmio[kRegVgaFlag / 4u] & kVgaFlagVga) == 0u, "VGA flag cleared");
     check((g_sim.mmio[kRegVgaFlag / 4u] & kVgaFlagNative) != 0u, "native flag set");
     check(g_sim.vga_misc == kVgaMiscNative, "VGA MISC switched to synth (0x68)");
@@ -192,7 +236,18 @@ int main() {
     check(g_sim.launches_2d == 2u, "2D copy executed");
     check(g_sim.vram[0x400000u / 4u + 10u * 1280u + 5u] == 0xFF336699u, "2D copy pixel match");
 
-    // 4. 3D clear + triangle draw
+    // 3b. Tiled upload (hw_write_tiled) & tiled readback (hw_read_tiled)
+    const uint32_t tile_d0 = hw_surface_desc0(kFmtA8R8G8B8, 0u, 0u, kKindLargeTile, 256u);
+    const uint32_t tile_d1 = hw_surface_desc1(256u, 1u);
+    check(hw_write_tiled(d, 0x500000u, tile_d0, tile_d1, 0u, 0u, 64u, 16u, d.fill_src_vram, kFillScratchBytes),
+          "hw_write_tiled");
+    hw_wait_idle(&d.base);
+    check(hw_read_tiled(d, 0x500000u, tile_d0, tile_d1, 0u, 0u, 64u, 16u, d.cmd_bus + 0x4000u, 16384u),
+          "hw_read_tiled");
+    hw_wait_idle(&d.base);
+    check(!g_sim.framing_error, "tiled write/read framing clean");
+
+    // 4. 3D clear + transition-framed triangle draw + stencil + depth bias
     gpu::pipe::State st{};
     st.color[0].mem.vram = 0x100000u;
     st.color[0].width = 256u; st.color[0].height = 256u; st.color[0].pitch = 256u * 4u;
@@ -201,6 +256,8 @@ int main() {
     st.zs.width = 256u; st.zs.height = 256u; st.zs.pitch = 256u * 4u;
     st.zs.fmt = gpu::pipe::PipeFmt::kZ24UnormS8Uint;
     st.ds.depth_test = true; st.ds.depth_write = true;
+    st.ds.stencil = true; st.ds.front.ref = 0x33u; st.ds.front.mask = 0xFFu; st.ds.front.writemask = 0xFFu;
+    st.rs.offset_factor = 1.0f; st.rs.offset_units = 2.0f;
 
     gpu::pipe::Clear clr{};
     clr.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil;
@@ -213,11 +270,63 @@ int main() {
     constexpr uint32_t kStride = sizeof(tnl::Vertex) / sizeof(float);
     float vbuf[6 * kStride]{};
     tnl::Batch batch{vbuf, kStride, 6u, 0u, true};
-    check(draw_tris(&d.base, st, batch), "3D draw_tris (2 tris)");
+    check(draw_tris(&d.base, st, batch), "3D transition-framed draw_tris (6 verts)");
     hw_wait_idle(&d.base);
-    check(!g_sim.framing_error && g_sim.tris_3d == 2u, "3D tris parsed & executed");
+    check(!g_sim.framing_error && g_sim.transitions == 1u && g_sim.draws_3d == 1u && g_sim.verts_3d == 6u,
+          "transition-framed 3D numeric draw executed");
 
-    std::printf("[m9x-sim]      matrox-m9x           PASS (kicks=%u words=%u blits=%u tris=%u)\n",
-                g_sim.kicks, g_sim.words_parsed, g_sim.launches_2d, g_sim.tris_3d);
+    // 5. Programmable VS + FS 64-bit dual-scalar shader compilation & pipe_draw
+    {
+        using namespace gpu::shader;
+        Module vs_mod{};
+        vs_mod.stage = Stage::kVertex;
+        vs_mod.temps = 1u;
+        vs_mod.inputs.push(Io{Sem::kPosition, 0u});
+        vs_mod.inputs.push(Io{Sem::kColor, 0u});
+        vs_mod.outputs.push(Io{Sem::kPosition, 0u});
+        vs_mod.outputs.push(Io{Sem::kColor, 0u});
+        Inst i0{}; i0.op = Op::kMov; i0.dst = Dst{File::kOutput, kMaskAll, false, 0, 0u};
+        i0.src[0] = Src{File::kInput, kSwzId, false, false, 0, 0, 0u};
+        Inst i1{}; i1.op = Op::kMov; i1.dst = Dst{File::kOutput, kMaskAll, false, 0, 1u};
+        i1.src[0] = Src{File::kInput, kSwzId, false, false, 0, 0, 1u};
+        vs_mod.code.push(i0); vs_mod.code.push(i1);
+
+        Module fs_mod{};
+        fs_mod.stage = Stage::kFragment;
+        fs_mod.temps = 1u;
+        fs_mod.inputs.push(Io{Sem::kColor, 0u});
+        fs_mod.outputs.push(Io{Sem::kColor, 0u});
+        fs_mod.imm.push(0x3F000000u); fs_mod.imm.push(0x3F000000u);
+        fs_mod.imm.push(0x3F000000u); fs_mod.imm.push(0x3F800000u);
+        Inst f0{}; f0.op = Op::kMul; f0.dst = Dst{File::kOutput, kMaskAll, false, 0, 0u};
+        f0.src[0] = Src{File::kInput, kSwzId, false, false, 0, 0, 0u};
+        f0.src[1] = Src{File::kImm, kSwzId, false, false, 0, 0, 0u};
+        fs_mod.code.push(f0);
+
+        auto* vs = pipe_shader_create(&d.base, vs_mod);
+        auto* fs = pipe_shader_create(&d.base, fs_mod);
+        check(vs != nullptr && fs != nullptr, "M9x VS & FS shaders compiled");
+
+        abi::PipeCaps caps{};
+        pipe_caps(&d.base, caps);
+        check(caps.hw_level == static_cast<uint32_t>(abi::PipeLevel::kSm2), "M9x reports PipeLevel::kSm2");
+
+        gpu::pipe::State pst = st;
+        pst.vs = vs; pst.fs = fs;
+        pst.vb[0].mem.vram = 0x300000u; pst.vb[0].stride = 32u;
+        gpu::pipe::Draw pdraw{};
+        pdraw.prim = abi::PipePrim::kTriangles;
+        pdraw.count = 3u;
+        check(pipe_draw(&d.base, pst, pdraw), "M9x programmable pipe_draw");
+        hw_wait_idle(&d.base);
+        check(!g_sim.framing_error && g_sim.transitions == 2u && g_sim.draws_3d == 2u && g_sim.verts_3d == 9u,
+              "programmable transition-framed draw verified");
+
+        pipe_shader_destroy(&d.base, vs);
+        pipe_shader_destroy(&d.base, fs);
+    }
+
+    std::printf("[m9x-sim]      matrox-m9x           PASS (kicks=%u words=%u blits=%u draws=%u verts=%u trans=%u)\n",
+                g_sim.kicks, g_sim.words_parsed, g_sim.launches_2d, g_sim.draws_3d, g_sim.verts_3d, g_sim.transitions);
     return 0;
 }

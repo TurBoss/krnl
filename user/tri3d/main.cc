@@ -226,25 +226,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     {
-        char msg[128]{};
-        size_t p = usr::append_str(msg, 0, "[tri3d] drv=");
-        p = usr::append_str(msg, p, res.driver);
-        p = usr::append_str(msg, p, " ");
-        p = usr::append_uint(msg, p, W);
-        msg[p++] = 'x';
-        p = usr::append_uint(msg, p, H);
-        p = usr::append_str(msg, p, "x32 hw3d=");
-        p = usr::append_uint(msg, p, (res.caps & abi::kDrmCap3dAccel) ? 1u : 0u);
-        p = usr::append_str(msg, p, " dblbuf=");
-        p = usr::append_uint(msg, p, double_buf ? 1u : 0u);
-        p = usr::append_str(msg, p, " zbuf=");
-        p = usr::append_uint(msg, p, z_bo ? 1u : 0u);
-        p = usr::append_str(msg, p, " tex=");
-        p = usr::append_uint(msg, p, tex_bo ? 1u : 0u);
-        p = usr::append_str(msg, p, " frames=");
-        p = usr::append_uint(msg, p, max_frames);
-        msg[p++] = '\n';
-        msg[p] = '\0';
+        char msg[128];
+        (void)usr::fmt_buf(msg, "[tri3d] drv=%s %ux%ux32 hw3d=%u dblbuf=%u zbuf=%u tex=%u frames=%u\n",
+                           res.driver, W, H,
+                           (res.caps & abi::kDrmCap3dAccel) ? 1u : 0u,
+                           double_buf ? 1u : 0u, z_bo ? 1u : 0u, tex_bo ? 1u : 0u, max_frames);
         log_str(ring, cons_fd, msg);
     }
 
@@ -517,15 +503,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     {
         const uint32_t dt_ms = (read_ticks() - t_start) * 10u;
         const uint32_t fps = (dt_ms > 0) ? ((rendered * 1000u) / dt_ms) : 0u;
-        char done[96]{};
-        size_t p = usr::append_str(done, 0, "[tri3d] done rendered=");
-        p = usr::append_uint(done, p, rendered);
-        p = usr::append_str(done, p, " ms=");
-        p = usr::append_uint(done, p, dt_ms);
-        p = usr::append_str(done, p, " fps=");
-        p = usr::append_uint(done, p, fps);
-        done[p++] = '\n';
-        done[p] = '\0';
+        char done[96];
+        (void)usr::fmt_buf(done, "[tri3d] done rendered=%u ms=%u fps=%u\n", rendered, dt_ms, fps);
         log_str(ring, cons_fd, done);
     }
 

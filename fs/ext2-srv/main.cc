@@ -2177,22 +2177,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                      .available_blocks = fs.free_blocks_count, .inodes = fs.inodes_count,
                      .free_inodes = fs.free_inodes_count, .block_size = fs.block_size}, source);
             } else if (fid == kStatFsFid) {
-                char sbuf[96]{};
-                size_t sp = 0;
+                char sbuf[96];
                 const uint32_t used_b = (fs.blocks_count >= fs.free_blocks_count) ? (fs.blocks_count - fs.free_blocks_count) : 0u;
                 const uint32_t used_i = (fs.inodes_count >= fs.free_inodes_count) ? (fs.inodes_count - fs.free_inodes_count) : 0u;
-                sp = usr::append_str(sbuf, sp, "blocks=");
-                sp = usr::append_uint(sbuf, sp, used_b);
-                sbuf[sp++] = '/';
-                sp = usr::append_uint(sbuf, sp, fs.blocks_count);
-                sp = usr::append_str(sbuf, sp, " inodes=");
-                sp = usr::append_uint(sbuf, sp, used_i);
-                sbuf[sp++] = '/';
-                sp = usr::append_uint(sbuf, sp, fs.inodes_count);
-                sp = usr::append_str(sbuf, sp, " blksize=");
-                sp = usr::append_uint(sbuf, sp, fs.block_size);
-                sbuf[sp++] = '\n';
-                sbuf[sp] = '\0';
+                const size_t sp = usr::fmt_buf(sbuf, "blocks=%u/%u inodes=%u/%u blksize=%u\n",
+                                               used_b, fs.blocks_count, used_i, fs.inodes_count, fs.block_size);
                 reply_status = static_cast<int32_t>(usr::read_slice(sbuf, sp, msg.file_offset, client_page + msg.shm_offset, msg.len));
             } else if (fid == kCtlFid) {
                 reply_status = static_cast<int32_t>(usr::read_slice(g_ctl_resp, usr::cstr_len(g_ctl_resp), msg.file_offset,
@@ -2473,21 +2462,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             const uint32_t size = rd_le32(raw + ext2::kInoSize);
                             const uint32_t mtime = rd_le32(raw + ext2::kInoMtime);
                             const uint16_t nlink = rd_le16(raw + ext2::kInoLinksCount);
-                            size_t rp = usr::append_str(g_ctl_resp, 0, "mode=0");
-                            g_ctl_resp[rp++] = static_cast<char>('0' + ((mode >> 9) & 7u));
-                            g_ctl_resp[rp++] = static_cast<char>('0' + ((mode >> 6) & 7u));
-                            g_ctl_resp[rp++] = static_cast<char>('0' + ((mode >> 3) & 7u));
-                            g_ctl_resp[rp++] = static_cast<char>('0' + (mode & 7u));
-                            rp = usr::append_str(g_ctl_resp, rp, " ino=");
-                            rp = usr::append_uint(g_ctl_resp, rp, ino);
-                            rp = usr::append_str(g_ctl_resp, rp, " nlink=");
-                            rp = usr::append_uint(g_ctl_resp, rp, nlink);
-                            rp = usr::append_str(g_ctl_resp, rp, " size=");
-                            rp = usr::append_uint(g_ctl_resp, rp, size);
-                            rp = usr::append_str(g_ctl_resp, rp, " mtime=");
-                            rp = usr::append_uint(g_ctl_resp, rp, mtime);
-                            g_ctl_resp[rp++] = '\n';
-                            g_ctl_resp[rp] = '\0';
+                            (void)usr::fmt_buf(g_ctl_resp, "mode=0%u%u%u%u ino=%u nlink=%u size=%u mtime=%u\n",
+                                               (mode >> 9) & 7u, (mode >> 6) & 7u, (mode >> 3) & 7u, mode & 7u,
+                                               ino, static_cast<unsigned>(nlink), size, mtime);
                             ok_ctl = true;
                             custom_resp = true;
                         }
