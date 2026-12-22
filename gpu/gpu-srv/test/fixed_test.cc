@@ -43,8 +43,8 @@ static bool check(bool ok, const char* fmt, ...) {
 
 // --- the card ---
 
-constexpr size_t kVram = 48u << 20;
-static std::vector<uint32_t> g_vram(kVram / 4);
+constexpr size_t kVram = 48u << 20, kScratch = 4u << 20; // behind video memory: linear copies of tiled surfaces
+static std::vector<uint32_t> g_vram((kVram + kScratch) / 4);
 static fb::FbDev g_card;
 static bool g_record, g_raster = true, g_line_batches = false; // draws under test make no points
 static std::vector<float> g_verts; // batches of recorded draws
@@ -173,7 +173,7 @@ fb::FbDev* fb::probe_fb(abi::IoRing&) {
         g_card.high_start = kHighStart, g_card.high_end = kVram, g_card.high_write = card_high_write, g_card.high_read = card_high_read;
         g_card.zs_high = true;
     }
-    soft::g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), soft::g_mem_size = kVram, soft::g_batch_hook = card_batch;
+    soft::g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), soft::g_mem_size = kVram + kScratch, soft::g_batch_hook = card_batch;
     soft::card_hooks(g_card);
     return &g_card;
 }
@@ -1249,6 +1249,199 @@ static void test_copies(const Objects& o) {
     printf("copies: uploads, read back, mirrored, converting and scaling blits\n");
 }
 
+// --- 6: colour buffers in the driver's layout ---
+
+// Tiles of 128 bytes by 32 rows in 4 KiB as on 3dfx cards; the pitch has a tile more than the rows need
+constexpr uint32_t kTiling = 1, kTileW = 128, kTileH = 32;
+static uint8_t* mem_at(uint64_t off) { return reinterpret_cast<uint8_t*>(g_vram.data()) + off; }
+static uint8_t* tiled_byte(uint64_t base, uint32_t pitch, uint64_t x, uint64_t y) {
+    return mem_at(base + y / kTileH * (uint64_t{pitch} * kTileH) + x / kTileW * 4096 + y % kTileH * kTileW + x % kTileW);
+}
+static uint32_t g_tiled_draws, g_tiled_clears, g_tiled_blits, g_views;
+
+static bool tiled_layout(fb::FbDev*, fb::ColorSurf& s) {
+    s.tiling = kTiling, s.pitch = (s.width * P::fmt_info(s.fmt).bytes + kTileW - 1) / kTileW * kTileW + kTileW;
+    s.align = 4096, s.bytes = uint64_t{s.pitch} * ((s.height + kTileH - 1) / kTileH * kTileH);
+    return true;
+}
+static std::vector<uint8_t> g_view;
+static bool tiled_begin(fb::FbDev*, const fb::ColorSurf& s, const P::Rect& r, bool keep, fb::CpuRows& out) {
+    const uint32_t b = P::fmt_info(s.fmt).bytes, row = r.w * b;
+    g_view.assign(size_t{row} * r.h, 0xa5), ++g_views;
+    for (uint32_t y = 0; keep && y < r.h; ++y)
+        for (uint32_t x = 0; x < row; ++x) g_view[size_t{y} * row + x] = *tiled_byte(s.vram_off, s.pitch, r.x * b + x, r.y + y);
+    return out = {g_view.data(), row}, true;
+}
+static void tiled_end(fb::FbDev*, const fb::ColorSurf& s, const P::Rect& r, bool written) {
+    const uint32_t b = P::fmt_info(s.fmt).bytes, row = r.w * b;
+    for (uint32_t y = 0; written && y < r.h; ++y)
+        for (uint32_t x = 0; x < row; ++x) *tiled_byte(s.vram_off, s.pitch, r.x * b + x, r.y + y) = g_view[size_t{y} * row + x];
+}
+
+// Tiled surfaces of a call, linear in scratch memory while the soft card runs
+struct Linear {
+    struct Item {
+        P::Surface s;
+        uint64_t off;
+        bool out;
+    };
+    std::vector<Item> items;
+    uint64_t next = kVram;
+    void take(P::Surface& s, bool out) {
+        if (!s.valid() || !s.tiling) return;
+        const uint32_t row = s.width * P::fmt_info(s.fmt).bytes;
+        for (uint32_t y = 0; y < s.height; ++y)
+            for (uint32_t x = 0; x < row; ++x) *mem_at(next + uint64_t{y} * row + x) = *tiled_byte(s.mem.vram, s.pitch, x, y);
+        items.push_back({s, next, out});
+        s.mem = {next, uint64_t{row} * s.height}, s.pitch = row, s.tiling = 0, s.sample_stride = s.mem.size;
+        next += (s.mem.size + 4095) & ~uint64_t{4095};
+        if (next > kVram + kScratch) printf("scratch\n"), abort();
+    }
+    ~Linear() {
+        for (const Item& i : items) {
+            const uint32_t row = i.s.width * P::fmt_info(i.s.fmt).bytes;
+            for (uint32_t y = 0; i.out && y < i.s.height; ++y)
+                for (uint32_t x = 0; x < row; ++x) *tiled_byte(i.s.mem.vram, i.s.pitch, x, y) = *mem_at(i.off + uint64_t{y} * row + x);
+        }
+    }
+};
+static bool tiled_draw(fb::FbDev* d, const P::State& st, const fb::tnl::Batch& b) {
+    if (!st.color[0].tiling) return soft::card_draw(d, st, b);
+    auto s = std::make_unique<P::State>(st);
+    Linear l;
+    l.take(s->color[0], true), ++g_tiled_draws;
+    return soft::card_draw(d, *s, b);
+}
+static bool tiled_clear(fb::FbDev* d, P::State& st, const P::Clear& c) {
+    auto s = std::make_unique<P::State>(st);
+    Linear l;
+    g_tiled_clears += s->color[0].tiling != 0, l.take(s->color[0], true);
+    return soft::card_clear(d, *s, c);
+}
+static bool tiled_blit(fb::FbDev* d, const P::Surface& ds, const P::Rect& dr, const P::Surface& ss, const P::Rect& sr, abi::PipeFilter f, bool mx, bool my) {
+    if (mx || my || ds.fmt != ss.fmt || dr.w != sr.w || dr.h != sr.h) return false;
+    P::Surface a = ds, b = ss;
+    Linear l;
+    g_tiled_blits += a.tiling || b.tiling;
+    l.take(b, false), l.take(a, true);
+    return soft::card_blit(d, a, dr, b, sr, f, false, false);
+}
+
+// A card that tiles colour buffers: pictures of the fixed-function level, read back, uploads and blits on them
+static void test_tiles(const Objects& o, uint32_t rounds) {
+    Client& c = g_fix;
+    g_card.color_layout = tiled_layout, g_card.color_show = [](fb::FbDev*, const fb::ColorSurf&, bool) { return false; };
+    g_card.color_cpu_begin = tiled_begin, g_card.color_cpu_end = tiled_end;
+    g_card.draw_tris = tiled_draw, g_card.pipe_clear = tiled_clear, g_card.pipe_blit = tiled_blit;
+    auto make = [&] {
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate), r.flags = abi::kGemFlagVram, r.width = kW, r.height = kH;
+        r.x = abi::kTexUseTarget;
+        return c.call(r) < 0 ? 0u : c.read_resp().handle;
+    };
+    auto bo = [](uint32_t h) -> const GemBo* {
+        for (const GemBo& b : g_gem_bos)
+            if (b.used && b.handle == h) return &b;
+        return nullptr;
+    };
+    auto pixels = [&](uint32_t h) {
+        std::vector<uint32_t> p(kW * kH);
+        if (const GemBo* b = bo(h))
+            for (uint32_t i = 0; i < kW * kH * 4; ++i)
+                reinterpret_cast<uint8_t*>(p.data())[i] = *tiled_byte(b->color.vram_off, b->color.pitch, i % (kW * 4), i / (kW * 4));
+        return p;
+    };
+    const uint32_t t = make(), t2 = make(), buf = c.create(abi::kGemFlagBuffer, kW * kH * 4);
+    const uint32_t a = c.create(abi::kGemFlagTexture, kW, kH, PipeFmt::kB8G8R8A8Unorm), b565 = c.create(abi::kGemFlagTexture, kW, kH, PipeFmt::kB5G6R5Unorm);
+    const bool tiled = bo(t) && bo(t2) && bo(t)->color.tiling == kTiling && bo(t2)->color.tiling == kTiling && bo(t)->color.pitch > kW * 4;
+    if (check(tiled && buf && a && b565, "tiled colour buffers of a fixed-function card")) {
+        Objects to = o;
+        to.color = t;
+        uint32_t scenes = 0, same = 0;
+        for (int k = 0; k < static_cast<int>(Kind::kCount); ++k)
+            for (uint32_t r = 0; r < rounds; ++r) {
+                const uint64_t seed = g_seed;
+                const Scene s = random_scene(static_cast<Kind>(k));
+                emit_scene(c, o, s, true, nullptr);
+                const int32_t lin = c.submit();
+                emit_scene(c, to, s, true, nullptr);
+                const int32_t til = c.submit();
+                ++scenes;
+                if (!check(!lin && !til, "tiled %s %u: status %d, linear %d", kKindName[k], r, til, lin)) continue;
+                gpusrv::BoView v;
+                same += check(!memcmp(c.peek(o.color, v), pixels(t).data(), kW * kH * 4), "%s %u (seed %llu): the tiled picture is not the linear one",
+                              kKindName[k], r, static_cast<unsigned long long>(seed));
+            }
+        gpusrv::BoView v;
+        auto copy = [&](uint32_t tex, bool to_buf) {
+            c.cmd(GpuCmdOp::kPipeCopyTexBuffer).u(to_buf ? abi::kPipeCopyToBuffer : 0).u(tex).u(0).u(0).u(0).u(0).u(kW).u(kH).u(1).u(buf).u(0).u(kW * 4).u(0);
+        };
+        copy(t, true);
+        check(!c.submit() && !memcmp(c.peek(buf, v), pixels(t).data(), kW * kH * 4), "the tiled picture read back");
+        std::vector<uint32_t> px(kW * kH);
+        for (uint32_t& p : px) p = rnd(0x7fffffff) | 0xff000000;
+        c.write_buffer(buf, px.data(), px.size() * 4), copy(t2, false);
+        check(!c.submit() && pixels(t2) == px, "an upload to a tiled buffer");
+        auto region = [&](uint32_t dst, uint32_t src, int dx0, int dy0, int dx1, int dy1, int sx0, int sy0, int sx1, int sy1, uint32_t filter) {
+            Client::Cmd r = c.cmd(GpuCmdOp::kPipeBlitRegion);
+            r.u(dst).u(0).u(0).u(src).u(0).u(0);
+            for (int i : {dx0, dy0, dx1, dy1, sx0, sy0, sx1, sy1}) r.u(static_cast<uint32_t>(i));
+            r.u(0).u(0).u(kW).u(kH).u(abi::kPipeBlitColor).u(filter);
+            return !c.submit();
+        };
+        const int w = kW, h = kH;
+        std::vector<uint32_t> want(kW * kH);
+        // mirrored in x: the CPU reads the tiled source
+        bool ok = region(a, t2, w, 0, 0, h, 0, 0, w, h, 0);
+        const auto* q = reinterpret_cast<const uint32_t*>(c.peek(a, v));
+        for (uint32_t i = 0; i < kW * kH; ++i) want[i] = px[i / kW * kW + kW - 1 - i % kW], ok &= q[i] == want[i];
+        check(ok, "a mirrored blit from a tiled buffer");
+        // mirrored in y: the driver copies rows into the tiled buffer
+        ok = region(t, a, 0, h, w, 0, 0, 0, w, h, 0);
+        std::vector<uint32_t> tw(kW * kH);
+        for (uint32_t i = 0; i < kW * kH; ++i) tw[i] = want[(kH - 1 - i / kW) * kW + i % kW];
+        check(ok && pixels(t) == tw, "a blit into a tiled buffer mirrored in y");
+        // tiled to tiled, a part unmirrored by the driver, then the whole mirrored in x by the CPU
+        ok = region(t, t2, 16, 8, 16 + 64, 8 + 40, 3, 5, 3 + 64, 5 + 40, 0);
+        for (uint32_t y = 0; y < 40; ++y)
+            for (uint32_t x = 0; x < 64; ++x) tw[(8 + y) * kW + 16 + x] = px[(5 + y) * kW + 3 + x];
+        check(ok && pixels(t) == tw, "a blit between tiled buffers");
+        ok = region(t, t2, w, 0, 0, h, 0, 0, w, h, 0);
+        check(ok && pixels(t) == want, "a mirrored blit between tiled buffers");
+        // conversion and scaling by the CPU
+        ok = region(b565, t2, 0, 0, w, h, 0, 0, w, h, 0);
+        const auto* hp = reinterpret_cast<const uint16_t*>(c.peek(b565, v));
+        int worst = 0;
+        for (uint32_t i = 0; i < kW * kH; ++i)
+            worst = std::max({worst, std::abs(static_cast<int>(hp[i] >> 11) * 255 / 31 - static_cast<int>(px[i] >> 16 & 255)),
+                              std::abs(static_cast<int>(hp[i] >> 5 & 63) * 255 / 63 - static_cast<int>(px[i] >> 8 & 255)),
+                              std::abs(static_cast<int>(hp[i] & 31) * 255 / 31 - static_cast<int>(px[i] & 255))});
+        check(ok && worst <= 5, "a converting blit from a tiled buffer, off by %d", worst);
+        ok = region(t, t2, 10, 10, 10 + w / 2, 10 + h / 2, 0, 0, w, h, 1);
+        const std::vector<uint32_t> got = pixels(t);
+        worst = 0;
+        for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x)
+                for (int s = 0; s < 24; s += 8) {
+                    const bool in = x >= 10 && x < 10 + kW / 2 && y >= 10 && y < 10 + kH / 2;
+                    int mean = 0;
+                    for (int k = 0; in && k < 4; ++k) mean += static_cast<int>(px[((y - 10) * 2 + k / 2) * kW + (x - 10) * 2 + (k & 1)] >> s & 255);
+                    const int at = static_cast<int>(got[y * kW + x] >> s & 255);
+                    worst = std::max(worst, std::abs(at - (in ? mean / 4 : static_cast<int>(want[y * kW + x] >> s & 255))));
+                }
+        check(ok && worst <= 2, "a scaling blit into a tiled buffer, off by %d", worst);
+        check(g_tiled_draws && g_tiled_clears && g_tiled_blits && g_views, "each path on tiled buffers: %u draws, %u clears, %u blits, %u views", g_tiled_draws,
+              g_tiled_clears, g_tiled_blits, g_views);
+        printf("tiles: %u scenes, %u the same as on a linear buffer; %u draws, %u clears, %u blits and %u CPU views of tiled buffers\n", scenes, same,
+               g_tiled_draws, g_tiled_clears, g_tiled_blits, g_views);
+    }
+    emit_common(c, o), check(!c.submit(), "the linear targets again");
+    for (uint32_t x : {t, t2, buf, a, b565})
+        if (x) c.close(x);
+    g_card.color_layout = nullptr, g_card.color_show = nullptr, g_card.color_cpu_begin = nullptr, g_card.color_cpu_end = nullptr;
+    g_card.draw_tris = soft::card_draw, g_card.pipe_clear = soft::card_clear, g_card.pipe_blit = soft::card_blit;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 200;
@@ -1291,6 +1484,7 @@ int main(int argc, char** argv) {
         test_stipple(fo, rounds), test_offset(fo, rounds), test_range(fo, std::max(rounds * 20, 4000u));
         test_slices(fo, rounds);
         test_copies(fo);
+        test_tiles(fo, std::max(rounds / 10, 3u));
         test_validation(fo, rounds * 40);
         // a rasterizer with a range of coordinates just beyond the target: tnl cuts to it, the pictures stay the same
         g_card.tnl_coord_min = -1.5f, g_card.tnl_coord_max = static_cast<float>(kW) + 1.5f;
