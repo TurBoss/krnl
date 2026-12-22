@@ -381,28 +381,37 @@ int main() {
             fs_mod.imm.push(0x3F000000u); fs_mod.imm.push(0x3F800000u);
             Inst f0{}; f0.op = Op::kMul; f0.dst = Dst{File::kOutput, kMaskAll, true, 0, 0u};
             f0.src[0] = Src{File::kInput, kSwzId, false, false, 0, 0, 0u};
-            f0.src[1] = Src{File::kImm, kSwzId, false, false, 0, 0, 0u};
+            f0.src[1] = Src{File::kConst, kSwzId, false, false, 0, 0, 0u}; // Live FS UBO uniform!
             fs_mod.code.push(f0);
 
             auto* vs = pipe_shader_create(&d.base, vs_mod);
             auto* fs = pipe_shader_create(&d.base, fs_mod);
-            check(vs != nullptr && fs != nullptr, "Parhelia VS & FS shaders compiled");
+            check(vs != nullptr && fs != nullptr, "Parhelia VS & FS (with UBO) shaders compiled");
 
             abi::PipeCaps caps{};
             pipe_caps(&d.base, caps);
             check(caps.hw_level == static_cast<uint32_t>(abi::PipeLevel::kSm2), "Parhelia reports PipeLevel::kSm2");
 
+            // Tiled texture upload check
+            uint32_t tex_px[16 * 16];
+            for (uint32_t& px : tex_px) px = 0xFFAABBCCu;
+            check(hw_upload_tex(&d.base, 0x300000u, 64u, 64u, 0u, 0u, 16u, 16u, tex_px), "Parhelia tiled hw_upload_tex");
+
             gpu::pipe::State pst = st;
             pst.vs = vs; pst.fs = fs;
+            pst.color[0].samples = 4u; // Exercise FAA mode + FAA resolve pass!
             pst.vp = {0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f};
             const float cb0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+            const float fscb[4] = {0.5f, 0.5f, 0.5f, 1.0f};
             pst.cb[0][0].cpu = reinterpret_cast<const uint8_t*>(cb0);
             pst.cb[0][0].bytes = sizeof(cb0);
+            pst.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(fscb);
+            pst.cb[1][0].bytes = sizeof(fscb);
             gpu::pipe::Draw pdraw{};
             pdraw.prim = abi::PipePrim::kTriangles;
             pdraw.count = 3u;
             const uint32_t draws_before = g_sim.draws_exec;
-            check(pipe_draw(&d.base, pst, pdraw), "Parhelia programmable pipe_draw");
+            check(pipe_draw(&d.base, pst, pdraw), "Parhelia programmable pipe_draw (UBO + FAA)");
             hw_wait_idle(&d.base);
             check(!g_sim.framing_error && g_sim.draws_exec == draws_before + 1u, "programmable draw packet verified");
 
