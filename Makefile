@@ -2310,6 +2310,8 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_gcn_ring.o \
 	$(USER_DIR)/fb_common_mode.o \
 	$(USER_DIR)/fb_sis_common.o \
+	$(USER_DIR)/fb_sis315.o \
+	$(USER_DIR)/fb_sis315_sis315_3d.o \
 	$(USER_DIR)/fb_common_agp.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -2582,6 +2584,14 @@ $(USER_DIR)/fb_common_mode.o: gpu/drivers/common/mode.cc gpu/drivers/common/mode
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_sis_common.o: gpu/drivers/sis-common/sis.cc gpu/drivers/sis-common/sis.h gpu/core/fmt2d.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/mode.h $(I2C_CORE_HDRS) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+SIS315_HDRS := $(wildcard gpu/drivers/sis-315/*.h) gpu/drivers/sis-common/sis.h gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/vga_io.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_sis315.o: gpu/drivers/sis-315/driver.cc $(SIS315_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_sis315_%.o: gpu/drivers/sis-315/%.cc $(SIS315_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
