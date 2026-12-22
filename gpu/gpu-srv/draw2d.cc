@@ -143,13 +143,14 @@ pipe::Shader* program(fb::FbDev* dev, Context& c, bool vertex, uint32_t key, con
 // ---- surfaces as the pipe sees them ----
 
 bool is_bytes24(const Surf& s) { return s.info().bpp == 24; }
-bool is_rgb332(const Surf& s) { return s.info().bpp == 8 && s.info().r.bits; } // no GPU samples or renders it
+// no GPU samples or renders it
+bool cpu_only(const Surf& s) { return (s.info().bpp == 8 && s.info().r.bits) || s.info().pipe == PipeFmt::kNone; }
 // Texels of the pipe format per row: packed 24-bit pixels and 1 bpp rows are addressed as bytes.
 uint32_t texels(const Fmt2dInfo& f, uint32_t w) { return f.bpp == 24 ? w * 3 : f.bpp == 1 ? (w + 7) / 8 : w; }
 
 bool target_ok(const fb::FbDev* dev, const Context& c, const Surf& d) {
     if (dev->hw_lost || !dev->pipe_2d_pitch || !dev->pipe_draw || !(dev->pipe_cpu_upload || dev->pipe_write) || !d.v.in_vram ||
-        is_rgb332(d))
+        cpu_only(d))
         return false;
     const uint32_t bytes = pipe::fmt_info(d.info().pipe).bytes, w = texels(d.info(), d.v.width);
     if ((!d.tiled() && (d.v.pitch % dev->pipe_2d_pitch || d.v.pitch % bytes)) || w > c.caps.max_tex_size || d.v.height > c.caps.max_tex_size)
@@ -271,7 +272,7 @@ bool sampled(fb::FbDev* dev, Context& c, Temp& temp, const Surf& s, const Region
              Sampled& out) {
     const Fmt2dInfo& f = s.info();
     const uint32_t bytes = pipe::fmt_info(f.pipe).bytes, w = texels(f, s.v.width), max = c.caps.max_tex_size;
-    if (is_rgb332(s)) return false;
+    if (cpu_only(s)) return false;
     if (dev->pipe_tex_linear && s.v.in_vram && w <= max && s.v.height <= max &&
         (s.tiled() || (!(s.v.pitch % dev->pipe_2d_pitch) && !(s.v.pitch % bytes))) && !overlaps(s, r, d, dr)) {
         out.tex.fmt = f.pipe, out.tex.width = w, out.tex.height = s.v.height, out.tex.pitch = s.v.pitch;
@@ -707,7 +708,7 @@ bool hw_fill(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w, 
     if (!d.v.in_vram) return false;
     if (d.tiled()) return engine_2d(dev, color_op(fb::ColorOpKind::kFill, x, y, w, h, px), d);
     const uint32_t bytes = d.info().bytes();
-    if ((dev->bpp == 32 ? is_8888(d) && !(px >> 24) : d.info().bpp == dev->bpp) && dev->hw_fill_rect && hook_ok(dev, d.v) &&
+    if ((dev->fmt == Fmt2d::kXrgb8888 ? is_8888(d) && !(px >> 24) : d.info().bpp == dev->bpp) && dev->hw_fill_rect && hook_ok(dev, d.v) &&
         dev->hw_fill_rect(dev, static_cast<uint32_t>(d.v.vram), d.v.pitch / bytes, x, y, w, h, px))
         return true;
     if (!dev->hw_fill_area || !in_video_memory(dev, d.v)) return false;

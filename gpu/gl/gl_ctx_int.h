@@ -6,6 +6,7 @@
 
 #include "gl/gl_int.h"
 #include "core/util/bc.h"
+#include "core/fmt2d.h"
 #include "core/mem.h"
 #include "core/util/sw_fmt.h"
 #include "core/vec.h"

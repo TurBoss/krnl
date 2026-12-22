@@ -162,6 +162,7 @@ struct Builder {
         case 5: return op2(::Op::Or, op2(::Op::Shl, v, c(3)), op2(::Op::ShrL, v, c(2)));
         case 6: return op2(::Op::Or, op2(::Op::Shl, v, c(2)), op2(::Op::ShrL, v, c(4)));
         case 4: return op2(::Op::Mul, v, c(17));
+        case 3: return op2(::Op::Or, op2(::Op::Or, op2(::Op::Shl, v, c(5)), op2(::Op::Shl, v, c(2))), op2(::Op::ShrL, v, c(1)));
         case 2: return op2(::Op::Mul, v, c(85));
         case 1: return op2(::Op::Mul, v, c(255));
         case 10: {
@@ -180,6 +181,7 @@ struct Builder {
         case 5: out = div255(op2(::Op::Mul, v, c(31))); break;
         case 6: out = div255(op2(::Op::Mul, v, c(63))); break;
         case 4: out = div255(op2(::Op::Mul, v, c(15))); break;
+        case 3: out = div255(op2(::Op::Mul, v, c(7))); break;
         case 2: out = div255(op2(::Op::Mul, v, c(3))); break;
         case 1: out = op2(::Op::ShrL, op2(::Op::Add, v, c(128)), c(8)); break;
         case 10: out = div255(op2(::Op::Mul, v, c(1023))); break;
