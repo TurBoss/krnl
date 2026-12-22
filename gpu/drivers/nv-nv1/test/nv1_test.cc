@@ -306,7 +306,15 @@ void test_notes() {
         st->ncolor = 1, st->color[0] = window(PipeFmt::kB5G5R5A1Unorm, kColorAt);
         set(*st, *f);
         Triangles tri;
-        random_triangles(tri, 1, 0, *st, false, false, false);
+        auto inside = [&] { // a triangle that draws something
+            for (uint32_t i = 0; i < 3; ++i) {
+                const float x = tri.data[i * tri.b.stride], y = tri.data[i * tri.b.stride + 1];
+                if (x < 0 || y < 0 || x >= kW || y >= kH) return false;
+            }
+            return true;
+        };
+        do random_triangles(tri, 1, 0, *st, false, false, false);
+        while (!inside());
         g_notes.clear(), g_where = name;
         const uint64_t before = g_emu.triangles + g_emu.patches;
         const bool ok = dev()->draw_tris(dev(), *st, tri.b);

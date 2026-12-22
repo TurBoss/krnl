@@ -2536,6 +2536,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_riva_riva_display.o \
 	$(USER_DIR)/fb_riva_riva_2d.o \
 	$(USER_DIR)/fb_riva_riva_3d.o \
+	$(USER_DIR)/fb_riva_riva_kelvin.o \
+	$(USER_DIR)/fb_riva_riva_tile.o \
+	$(USER_DIR)/fb_riva_riva_nv3.o \
+	$(USER_DIR)/fb_riva_riva_nv3_3d.o \
 	$(USER_DIR)/fb_3dlabs_glint.o \
 	$(USER_DIR)/fb_permedia.o \
 	$(USER_DIR)/fb_permedia_pm_display.o \
@@ -2553,6 +2557,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_mach64_mach64_display.o \
 	$(USER_DIR)/fb_mach64_mach64_2d.o \
 	$(USER_DIR)/fb_mach64_mach64_3d.o \
+	$(USER_DIR)/fb_unichrome.o \
+	$(USER_DIR)/fb_unichrome_unichrome_display.o \
+	$(USER_DIR)/fb_unichrome_unichrome_2d.o \
+	$(USER_DIR)/fb_unichrome_unichrome_3d.o \
 	$(USER_DIR)/fb_i810.o \
 	$(USER_DIR)/fb_i810_i810_display.o \
 	$(USER_DIR)/fb_i810_i810_2d.o \
@@ -2914,6 +2922,14 @@ $(USER_DIR)/fb_mach64.o: gpu/drivers/ati-mach64/driver.cc $(MACH64_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_mach64_%.o: gpu/drivers/ati-mach64/%.cc $(MACH64_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+UNICHROME_HDRS := $(wildcard gpu/drivers/via-unichrome/*.h) $(wildcard gpu/drivers/via-common/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h gpu/drivers/common/vga_io.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/pci_client.h
+$(USER_DIR)/fb_unichrome.o: gpu/drivers/via-unichrome/driver.cc $(UNICHROME_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_unichrome_%.o: gpu/drivers/via-unichrome/%.cc $(UNICHROME_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 

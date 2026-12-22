@@ -50,6 +50,11 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {0x3D3Du, 0x07A1u, probe_3dlabs_wildcat_pci}, {0x3D3Du, 0x07A2u, probe_3dlabs_wildcat_pci},
     {0x1091u, 0x07A0u, probe_3dlabs_wildcat_pci},
     {abi::kPciVendVia,    abi::kPciDevViaChrome9Vx900,   probe_via_chrome9_pci},
+    // VIA UniChrome: CLE266, KM400/P4M800, K8M800, PM800, CN700/P4M800 Pro, CX700, P4M890
+    {abi::kPciVendVia, 0x3122u, probe_via_unichrome_pci}, {abi::kPciVendVia, 0x3022u, probe_via_unichrome_pci},
+    {abi::kPciVendVia, 0x7205u, probe_via_unichrome_pci}, {abi::kPciVendVia, 0x3108u, probe_via_unichrome_pci},
+    {abi::kPciVendVia, 0x3118u, probe_via_unichrome_pci}, {abi::kPciVendVia, 0x3344u, probe_via_unichrome_pci},
+    {abi::kPciVendVia, 0x3157u, probe_via_unichrome_pci}, {abi::kPciVendVia, 0x3343u, probe_via_unichrome_pci},
     {abi::kPciVendS3, abi::kPciDevS3Virge, probe_s3_virge_pci},
     {abi::kPciVendS3, abi::kPciDevS3VirgeVx, probe_s3_virge_pci},
     {abi::kPciVendS3, abi::kPciDevS3VirgeDxGx, probe_s3_virge_pci},
@@ -309,8 +314,9 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
             if (FbDev* d = map_and_probe(ring, ln, probe_amd_gcn_pci)) return d;
         }
         const bool display = ll >= 24 && ln[18] == 'c' && ln[21] == '=' && parse_hex_n(ln + 22, 2) == abi::kPciClassDisplay;
-        if (table == kNativeGpuDrivers && display && (vend == abi::kPciVendNvidia || vend == abi::kPciVendIntel)) {
-            if (FbDev* d = map_and_probe(ring, ln, vend == abi::kPciVendNvidia ? probe_nv_pci : probe_intel_gen6_pci)) return d;
+        const bool nv = vend == abi::kPciVendNvidia || vend == abi::kPciVendNvidiaSgs;
+        if (table == kNativeGpuDrivers && display && (nv || vend == abi::kPciVendIntel)) {
+            if (FbDev* d = map_and_probe(ring, ln, nv ? probe_nv_pci : probe_intel_gen6_pci)) return d;
         }
     }
     return nullptr;
