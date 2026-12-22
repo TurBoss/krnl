@@ -612,7 +612,7 @@ uintptr_t make_tls(uintptr_t at) {
     *reinterpret_cast<uintptr_t*>(tp) = tp; // read through the segment on x86
 #elif defined(__aarch64__) || defined(__arm__) || defined(__ia64__)
     const uintptr_t data = at + kTlsAlign, tp = at; // after two words, aligned
-#elif defined(__riscv)
+#elif defined(__riscv) || defined(__alpha__)
     const uintptr_t data = at, tp = at;
 #elif defined(__powerpc__) || defined(__mips__)
     const uintptr_t data = at, tp = at + 0x7000;
