@@ -1415,6 +1415,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
         loaded.pages.free_all_and_clear(g_pmm);
         g_hal->aspace_destroy(aspace);
         if (release_lock) kern_lock_acquire();
+        klog_fmt_unlocked_kern("[kern] spawn of %s failed: ELF image not loadable\n", mod_name);
         return false;
     }
     if (release_lock) kern_lock_acquire();
