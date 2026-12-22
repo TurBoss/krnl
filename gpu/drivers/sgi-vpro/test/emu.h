@@ -6,7 +6,7 @@
 // Rejects what the IRIX traces never show (command headers, DBE writes, widget registers), DMA outside the host pages
 // or across 16 KiB blocks, descriptor groups without the flags clear, DMA while drawing is not seen done, kernel port
 // words past the low water mark and DBE stores without a level poll. DMA runs at the next token (the board fetches
-// late), a token reaches host memory with the next register read (posted write).
+// late), a token reaches host memory with the next register read (posted write). emu_gl.h has the GL paths.
 
 #pragma once
 
@@ -46,6 +46,23 @@ struct Quad {
     int32_t x0, y0, x1, y1;
 };
 
+// The state a descriptor group runs with: the board reads it at the token, after the words that followed
+struct Snap {
+    uint32_t sel_d = 0, sel_r = 0, sel_m = 0, buf[4] = {}, section = 0, pixmode = 0, pixfmt = 0, enables = 0, enables2 = 0, masks = 0;
+    uint32_t depthfunc = 0, stencil = 0, scissor[2] = {};
+    bool rmw = false; // inside the pixel rectangle primitive of a read-modify-write strip
+    float rect[4] = {};
+};
+struct Dma {
+    uint64_t p;
+    Snap s;
+    bool tex;
+};
+
+struct GlVert {
+    float x, y, z, q, c[4], t[4];
+};
+
 struct Card {
     std::function<void(const std::string&)> error;
     // Board
@@ -76,7 +93,19 @@ struct Card {
     uint32_t prim = 0;
     std::vector<int32_t> verts;
     bool flags_clr = false, unit_sel = false;
-    std::vector<uint64_t> dma_queue;
+    std::vector<Dma> dma_queue;
+    // GE: program list, SetProgram, the section the next primitives run, matrices (emu_gl.h)
+    uint32_t ge_index = 0, ge_list[3] = {}, ge_section = 0, ge_sel = 0, ge_half = 0, ge_step = 0;
+    bool ge_set = false;
+    float comb[16] = {}, v1df[4] = {}, texmat[16] = {};
+    // GL raster, pixel and texture state
+    uint32_t depthfunc = 0, stencil = 0x0e00ff00, alpha = 0, masks = 0, scissor[2] = {0xfff, 0xfff}, height = 0, polymode = 0;
+    uint32_t pixmode = 0, pixfmt = 0, texenv[5] = {}, texsetup[7] = {}, tex13[4] = {}, level[kTexLevels][3] = {};
+    float cur_col[4] = {1, 1, 1, 1}, cur_tc[4] = {0, 0, 0, 1}, clear_rect[10] = {}, pix_rect[10] = {};
+    bool have_clear = false, rmw_frame = false;
+    uint32_t tex_pending = 0;
+    std::vector<GlVert> gl_verts;
+    uint64_t triangles = 0, clears = 0, fragments = 0, zs_descs = 0, tex_descs = 0;
     // DBE I2C
     I2cPort i2c[2];
     I2cDev ddc, ami, ics;
@@ -263,6 +292,7 @@ struct Card {
         ++words, ++fifo;
         if (++kport_since_lw > 32) fail("kernel port word past the low water mark");
         if (!need) {
+            if (ge_record(w)) return;
             if (!std::count(std::begin(kTracedCmds), std::end(kTracedCmds), w) && !std::count(std::begin(kLinuxCmds), std::end(kLinuxCmds), w))
                 return fail("command header %08x", w);
             cmd.assign(1, w);
@@ -279,6 +309,7 @@ struct Card {
         const uint32_t* a = cmd.data() + 1;
         prev_hdr = last_hdr, last_hdr = h;
         if (h != kCmdDmaAddr && h != kCmdUnitSel) unit_sel = false;
+        if (gl_execute(h, a)) return;
         switch (h) {
         case kCmdUnitSel: unit_sel = a[0] == 0x00120000; break;
         case kCmdToken: token(a[0], a[1]); break;
@@ -310,7 +341,10 @@ struct Card {
         case kCmdEnd:
             if (!in_prim) fail("End without Begin");
             in_prim = false;
-            end_prim();
+            if (prim == kPrimTris) gl_triangles();
+            else if (prim == kPrimQuads && have_clear) gl_clear();
+            else if (prim == kPrimRect) rmw_frame = false;
+            else end_prim();
             break;
         case kCmdCopy: copy(a); break;
         default: break;
@@ -320,43 +354,73 @@ struct Card {
     void token(uint32_t slot, uint32_t val) {
         ++tokens;
         if (slot != kSlotKernel) fail("token into slot %u", slot);
-        for (uint64_t p : dma_queue) run_desc(p);
+        for (const Dma& q : dma_queue) run_desc(q);
         dma_queue.clear();
         posted.emplace_back(slot, val & 0xffff), posted_gen = draw_gen;
     }
 
     void dma_addr(const uint32_t* a) {
+        // read-modify-write strips: unit select, pixel rectangle, Begin 0xa and Vertex2i before the descriptors
+        const bool rmw = in_prim && prim == kPrimRect && rmw_frame;
         if (prev_hdr != kCmdDmaAddr) {
             if (!flags_clr) fail("descriptor group without the flags clear 0x800");
-            if (prev_hdr != kCmdUnitSel || !unit_sel) fail("descriptor group without the unit select 0x120000");
+            if ((prev_hdr != kCmdUnitSel || !unit_sel) && !(rmw && prev_hdr == kCmdVertex2i)) fail("descriptor group without the unit select 0x120000");
             if (seen_gen != draw_gen) fail("DMA while drawing before it is not seen done");
             flags_clr = false;
         }
         unit_sel = true;
         auto unpack = [](uint32_t w) { return uint64_t{w & 0x1ffff} | uint64_t{w >> 23 & 0x1ff} << 17; };
         if (a[2]) fail("third word of a descriptor address %x", a[2]);
-        dma_queue.push_back(unpack(a[0]) << 24 | unpack(a[1]));
+        Dma q{unpack(a[0]) << 24 | unpack(a[1]), snap(rmw), false};
+        const uint8_t* f = host_at(q.p + 16);
+        q.tex = f && (uint32_t{f[0]} << 24 | f[1] << 16 | f[2] << 8 | f[3]) == kTexFmt;
+        tex_pending += q.tex;
+        dma_queue.push_back(q);
     }
 
     // One descriptor: board rectangle, host rows from page entries in 16 KiB blocks, the board skipping the host gap
     // after each row within an entry
-    void run_desc(uint64_t p) {
+    void run_desc(const Dma& q) {
         ++descs;
         uint32_t w[kDescBytes / 4];
         for (uint32_t i = 0; i < kDescBytes / 4; ++i) {
-            const uint8_t* b = host_at(p + 4 * i);
-            if (!b) return fail("descriptor at %llx outside the host pages", static_cast<unsigned long long>(p));
+            const uint8_t* b = host_at(q.p + 4 * i);
+            if (!b) return fail("descriptor at %llx outside the host pages", static_cast<unsigned long long>(q.p));
             w[i] = uint32_t{b[0]} << 24 | b[1] << 16 | b[2] << 8 | b[3];
         }
         const uint32_t base = w[0], x = w[1] & 0xffff, y = w[1] >> 16, pitch16 = w[2], cols = w[3] & 0xffff, rows = w[3] >> 16;
         const uint32_t fmt = w[4], gap = w[5], rowbytes = w[6], dir = w[7];
         const uint32_t cls = dir >> 24;
-        int order = -1; // 0 X, B, G, R; 1 R, G, B, A; 2 B, G, R, A
-        if (cls == 0x32 && fmt == kXimgFmt8) order = (dir & 0xff) == 0x4c ? 0 : (dir & 0xff) == 0x4b ? 1 : (dir & 0xff) == 0x51 ? 2 : -1;
-        else if (cls == 0x33 && (fmt & ~0xffffu) == (kXimgFmt8 & ~0xffffu))
-            order = fmt == kXimgFmt8 && dir == kXimgToHost ? 0 : (fmt & 0xffff) == kRdRgba && (dir & 0xff) == 0x4b ? 1 : (fmt & 0xffff) == kRdBgra && (dir & 0xff) == 0x51 ? 2 : -1;
-        if (order < 0 || (dir & 0x00ff0000) != 0x00010000 || rowbytes != cols * 4 || (base >> 28) || !rows || !cols)
-            return fail("descriptor words %x fmt %x dir %x row bytes %u width %u", base, fmt, dir, rowbytes, cols);
+        if (q.tex) --tex_pending;
+        // pixel(c, r, host bytes) of each pixel in host order
+        std::function<void(uint32_t, uint32_t, uint8_t* const*)> pixel;
+        uint32_t cpp = 4;
+        if (base == kGlDrawBuf || base == kGlReadBuf) {
+            if (!gl_desc(q.s, base, x, y, pitch16, cols, rows, fmt, dir, cpp, pixel)) return;
+        } else if (fmt == kTexFmt && cls == 0x32) {
+            if (!tex_desc(q.s, base, x, y, pitch16, cols, rows, dir, pixel)) return;
+        } else {
+            int order = -1; // 0 X, B, G, R; 1 R, G, B, A; 2 B, G, R, A
+            if (cls == 0x32 && fmt == kXimgFmt8) order = (dir & 0xff) == 0x4c ? 0 : (dir & 0xff) == 0x4b ? 1 : (dir & 0xff) == 0x51 ? 2 : -1;
+            else if (cls == 0x33 && (fmt & ~0xffffu) == (kXimgFmt8 & ~0xffffu))
+                order = fmt == kXimgFmt8 && dir == kXimgToHost ? 0 : (fmt & 0xffff) == kRdRgba && (dir & 0xff) == 0x4b ? 1 : (fmt & 0xffff) == kRdBgra && (dir & 0xff) == 0x51 ? 2 : -1;
+            if (order < 0 || (dir & 0x00ff0000) != 0x00010000 || (base >> 28) || q.s.rmw)
+                return fail("descriptor words %x fmt %x dir %x row bytes %u width %u", base, fmt, dir, rowbytes, cols);
+            pixel = [this, base, pitch16, x, y, cls, order](uint32_t c, uint32_t r, uint8_t* const* hb) {
+                const size_t i = px(base, pitch16, x + c, y + r);
+                if (cls == 0x32) {
+                    const uint8_t p0 = *hb[0], p1 = *hb[1], p2 = *hb[2], p3 = *hb[3];
+                    color[i] = order == 0 ? uint32_t{p0} << 24 | p1 << 16 | p2 << 8 | p3
+                             : order == 1 ? uint32_t{p3} << 24 | p2 << 16 | p1 << 8 | p0
+                                          : uint32_t{p3} << 24 | p0 << 16 | p1 << 8 | p2;
+                    return;
+                }
+                const uint32_t v = color[i], R = v & 0xff, G = v >> 8 & 0xff, B = v >> 16 & 0xff, A = v >> 24;
+                const uint32_t o[4] = {order == 0 ? A : order == 1 ? R : B, order == 0 ? B : G, order == 0 ? G : order == 1 ? B : R, order == 0 ? R : A};
+                for (uint32_t k = 0; k < 4; ++k) *hb[k] = static_cast<uint8_t>(o[k]);
+            };
+        }
+        if (rowbytes != cols * cpp || !rows || !cols) return fail("descriptor of %u bytes per row for %u pixels of %u bytes", rowbytes, cols, cpp);
         uint32_t e = 0, left = 0, block = 0;
         uint64_t a = 0;
         auto next_entry = [&]() {
@@ -367,35 +431,43 @@ struct Card {
             return left != 0;
         };
         if (!next_entry()) return fail("descriptor without page entries");
+        uint8_t* hb[16];
         for (uint32_t r = 0; r < rows; ++r) {
             for (uint32_t c = 0; c < cols; ++c) {
-                uint8_t px4[4];
-                for (uint32_t k = 0; k < 4; ++k) {
+                for (uint32_t k = 0; k < cpp; ++k) {
                     if (!left && !next_entry()) return fail("page entries shorter than the rows");
                     if (a / kSpanMax != block) return fail("page entry across a 16 KiB block");
-                    uint8_t* hb = host_at(a);
-                    if (!hb) return fail("DMA at %llx outside the host pages", static_cast<unsigned long long>(a));
-                    if (cls == 0x32) px4[k] = *hb;
-                    else hb_out[k] = hb;
+                    hb[k] = host_at(a);
+                    if (!hb[k]) return fail("DMA at %llx outside the host pages", static_cast<unsigned long long>(a));
                     ++a, --left;
                 }
-                const size_t i = px(base, pitch16, x + c, y + r);
-                if (cls == 0x32) {
-                    color[i] = order == 0 ? uint32_t{px4[0]} << 24 | px4[1] << 16 | px4[2] << 8 | px4[3]
-                             : order == 1 ? uint32_t{px4[3]} << 24 | px4[2] << 16 | px4[1] << 8 | px4[0]
-                                          : uint32_t{px4[3]} << 24 | px4[0] << 16 | px4[1] << 8 | px4[2];
-                } else {
-                    const uint32_t v = color[i], R = v & 0xff, G = v >> 8 & 0xff, B = v >> 16 & 0xff, A = v >> 24;
-                    const uint32_t o[4] = {order == 0 ? A : order == 1 ? R : B, order == 0 ? B : G, order == 0 ? G : order == 1 ? B : R, order == 0 ? R : A};
-                    for (uint32_t k = 0; k < 4; ++k) *hb_out[k] = static_cast<uint8_t>(o[k]);
-                }
+                pixel(c, r, hb);
             }
             if (left) a += gap;
         }
         if (left || (e < kDescPages && (w[9 + 2 * e] & 0xffff))) fail("page entries longer than the rows");
         dma_bytes += uint64_t{rows} * rowbytes;
     }
-    uint8_t* hb_out[4] = {};
+
+    Snap snap(bool rmw) const {
+        Snap n;
+        n.sel_d = sel_d, n.sel_r = sel_r, n.sel_m = sel_m, n.section = ge_section, n.pixmode = pixmode, n.pixfmt = pixfmt, n.enables = enables;
+        n.enables2 = enables2, n.masks = masks, n.depthfunc = depthfunc, n.stencil = stencil, n.rmw = rmw;
+        std::copy(buf, buf + 4, n.buf), std::copy(scissor, scissor + 2, n.scissor);
+        n.rect[0] = pix_rect[4], n.rect[1] = pix_rect[5], n.rect[2] = pix_rect[7], n.rect[3] = pix_rect[8];
+        return n;
+    }
+
+    // emu_gl.h
+    bool ge_record(uint32_t w);
+    bool gl_execute(uint32_t h, const uint32_t* a);
+    bool gl_desc(const Snap& s, uint32_t code, uint32_t x, uint32_t y, uint32_t pitch16, uint32_t cols, uint32_t rows, uint32_t fmt, uint32_t dir, uint32_t& cpp,
+                 std::function<void(uint32_t, uint32_t, uint8_t* const*)>& pixel);
+    bool tex_desc(const Snap& s, uint32_t base, uint32_t x, uint32_t y, uint32_t pitch16, uint32_t cols, uint32_t rows, uint32_t dir,
+                  std::function<void(uint32_t, uint32_t, uint8_t* const*)>& pixel);
+    void gl_triangles();
+    void gl_clear();
+    uint32_t& tex_word(uint64_t byte);
 
     bool in_clip(int32_t x, int32_t y) const {
         for (uint32_t s = 0; s < 4; ++s) {
@@ -501,3 +573,5 @@ struct Card {
 };
 
 } // namespace emu
+
+#include "drivers/sgi-vpro/test/emu_gl.h"
