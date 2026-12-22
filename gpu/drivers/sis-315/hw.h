@@ -87,8 +87,8 @@ enum : uint32_t { kVcX = 0, kVcY = 1, kVcZ = 2, kVcRhw = 3, kVcDiffuse = 6, kVcS
 // 0x8ae8: Gouraud triangle list, packet mode, the clear's flat list
 constexpr uint32_t kPrimTriangles = 0x41b04088, kPrimClear = 0x300000a8;
 
-// Texture formats, stage +0x00 [31:24]
-constexpr uint32_t kTexA1R5G5B5 = 0x62, kTexR5G6B5 = 0x61, kTexA4R4G4B4 = 0x63, kTexA8R8G8B8 = 0x73;
+// Texture formats, stage +0x00 [31:24], as the ICD uses them; no R5G6B5 is traced (0x60 is X1R5G5B5, 0x74 X8R8G8B8)
+constexpr uint32_t kTexA1R5G5B5 = 0x62, kTexA4R4G4B4 = 0x63, kTexA8R8G8B8 = 0x73;
 constexpr uint32_t kTexDxt1 = 0x19, kTexDxt3 = 0x1a, kTexDxt5 = 0x1b;
 // Wrap bits, stage +0x00 [23:16], s in the even bits
 constexpr uint32_t kWrapRepeat = 0x01, kWrapMirror = 0x04, kWrapClamp = 0x10, kWrapBorder = 0x44;

@@ -15,7 +15,6 @@ namespace fb::sis315 {
 namespace pipe = gpu::pipe;
 namespace fm = gpu::fmath;
 using abi::PipeEnvOp;
-using abi::PipeEnvOperand;
 using abi::PipeEnvSrc;
 using abi::PipeFmt;
 using abi::PipeTexTarget;
@@ -71,7 +70,6 @@ inline bool depth_format(PipeFmt f) { return f == PipeFmt::kZ16Unorm || f == Pip
 inline uint32_t tex_format(PipeFmt f) {
     switch (f) {
     case PipeFmt::kB8G8R8A8Unorm: return kTexA8R8G8B8;
-    case PipeFmt::kB5G6R5Unorm: return kTexR5G6B5;
     case PipeFmt::kB4G4R4A4Unorm: return kTexA4R4G4B4;
     case PipeFmt::kB5G5R5A1Unorm: return kTexA1R5G5B5;
     case PipeFmt::kBc1Unorm: return kTexDxt1;
@@ -80,7 +78,6 @@ inline uint32_t tex_format(PipeFmt f) {
     default: return 0;
     }
 }
-inline bool tex_alpha(PipeFmt f) { return f != PipeFmt::kB5G6R5Unorm; }
 
 struct Layout {
     PipeFmt fmt;
@@ -170,7 +167,6 @@ struct Stages {
     uint32_t n = 0;                        // stages of user textures
     uint32_t unit[kTexStages] = {};        // unit of each stage
     int32_t of_unit[abi::kPipeFixedUnits]; // stage of each unit, -1: none
-    PipeFmt fmt[kTexStages] = {};
 };
 
 struct Env {
@@ -200,21 +196,15 @@ struct Env {
                 return false;
         return true;
     }
-    // The alpha of a texture without alpha is one
     uint32_t color(uint32_t i) const {
         uint32_t s = stage;
-        const uint32_t src = e.src_rgb[i], op = e.operand_rgb[i] & 3u;
-        if (is_tex(src)) tex_stage(src, s);
-        if (is_tex(src) && op >= static_cast<uint32_t>(PipeEnvOperand::kAlpha) && !tex_alpha(st.fmt[s])) return op & 1u ? kCZero : kCOne;
-        return carg(code(src, s), op);
+        if (is_tex(e.src_rgb[i])) tex_stage(e.src_rgb[i], s);
+        return carg(code(e.src_rgb[i], s), e.operand_rgb[i] & 3u);
     }
     uint32_t alpha(uint32_t i) const {
         uint32_t s = stage;
-        const uint32_t src = e.src_a[i];
-        const bool inv = e.operand_a[i] & 1u;
-        if (is_tex(src)) tex_stage(src, s);
-        if (is_tex(src) && !tex_alpha(st.fmt[s])) return inv ? kAZero : kAOne;
-        return aarg(code(src, s), inv);
+        if (is_tex(e.src_a[i])) tex_stage(e.src_a[i], s);
+        return aarg(code(e.src_a[i], s), e.operand_a[i] & 1u);
     }
     // A, B, C, D and subtract of an operation (Mesa sis315_combine.c)
     static void args(PipeEnvOp op, const uint32_t* a, uint32_t zero, uint32_t one, uint32_t half, uint32_t* o, bool& sub) {

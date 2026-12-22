@@ -86,13 +86,13 @@ void cache_clear(Sis315Dev& d) {
 
 constexpr uint32_t kCacheClearDwords = 2u * (kCc8b00Count + 3u), kEndDwords = 2u * kEndListCount + kCacheClearDwords + 2u;
 
-// Vertices in bursts of whole triangles; put(i, out) writes vertex i
+// Vertices in bursts of whole triangles, each a list of its own; put(i) writes vertex i
 template <typename Put> bool bursts(Sis315Dev& d, uint32_t verts, uint32_t vdw, uint32_t prim, Put&& put) {
     const uint32_t per = kBurstDwords / (3u * vdw) * 3u;
     for (uint32_t first = 0; first < verts;) {
         const uint32_t n = verts - first < per ? verts - first : per, dw = n * vdw;
-        if (!q_room(d, dw + 4u + kEndDwords)) return false;
-        if (first) q_reg(d, kPrim, prim);
+        if (!q_room(d, dw + 6u + kEndDwords)) return false;
+        q_reg(d, kPrim, prim); // each list starts with its primitive word (ICD, Mesa sis315_burst_next)
         q_even(d);
         q_put(d, kVertexData), q_put(d, pkt_len(dw));
         for (uint32_t i = 0; i < n; ++i) put(first + i);
@@ -222,7 +222,7 @@ bool prepare(Sis315Dev& d, const pipe::State& st, const tnl::Batch& b, Draw& w, 
             note(dev, "another texture unit");
             break;
         }
-        sg.of_unit[u] = static_cast<int32_t>(sg.n), sg.unit[sg.n] = u, sg.fmt[sg.n] = tb.tex.fmt, ++sg.n;
+        sg.of_unit[u] = static_cast<int32_t>(sg.n), sg.unit[sg.n] = u, ++sg.n;
     }
     const bool stipple = b.fill && (st.rs.flags & abi::kPipeRsPolyStipple);
     if (stipple && sg.n == kTexStages) note(dev, "polygon stipple with two textures");
@@ -322,8 +322,7 @@ uint64_t sis315_tex_size(FbDev*, const pipe::Texture& t) {
     const bool flat = (t.target == PipeTexTarget::k2D || t.target == PipeTexTarget::k1D) && t.depth == 1 && t.samples == 1;
     if (!flat || !t.width || !t.height || t.width > kMaxTex || t.height > kMaxTex || t.levels > kTexLevels) return 0;
     if (depth_format(t.fmt)) return t.levels == 1 ? uint64_t{Layout(t).offset(1)} : 0;
-    if (!tex_format(t.fmt) && !color_format(t.fmt)) return 0;
-    if ((!pow2(t.width) || !pow2(t.height)) && t.levels > 1) return 0; // single levels: render targets
+    if (!tex_format(t.fmt) || ((!pow2(t.width) || !pow2(t.height)) && t.levels > 1)) return 0; // NPOT: render targets
     return Layout(t).offset(t.levels);
 }
 
