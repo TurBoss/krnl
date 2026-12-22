@@ -12,6 +12,14 @@ namespace fb::riva {
 constexpr uint32_t kPmcBoot0 = 0x000000, kPmcIntrEn = 0x000140, kPmcEnable = 0x000200;
 constexpr uint32_t kPtimerNum = 0x009200, kPtimerDen = 0x009210, kPtimerIntr = 0x009100, kPtimerIntrEn = 0x009140;
 constexpr uint32_t kPfbBoot0 = 0x100000, kPfbCfg0 = 0x100200, kPfbCfg1 = 0x100204, kPfbSize = 0x10020c, kPfbTile = 0x100240;
+// Tile regions (nouveau fb nv10/nv20, gr nv10/nv20): 16 bytes apart, Z compression 4 apart
+constexpr uint32_t kPfbTileLimit = 0x100244, kPfbTileSize = 0x100248, kPfbZcomp = 0x100300;
+constexpr uint32_t kGrTile10 = 0x400b00, kGrTileLimit10 = 0x400b04, kGrTileSize10 = 0x400b08;
+constexpr uint32_t kGrTile20 = 0x400900, kGrTileLimit20 = 0x400904, kGrTileSize20 = 0x400908, kGrZcomp20 = 0x400980;
+constexpr uint32_t kGrRdiIndex = 0x400750, kGrRdiData = 0x400754;
+constexpr uint32_t kRdiTile = 0x00ea0010, kRdiTileLimit = 0x00ea0030, kRdiTileSize = 0x00ea0050, kRdiZcomp = 0x00ea0090;
+constexpr uint32_t kTileValid10 = 0x80000000u, kTileValid20 = 1, kTileRegions = 8;
+constexpr uint32_t kTilingRegion = 1; // ColorSurf::tiling of buffers that take a tile region
 constexpr uint32_t kPextdevBoot0 = 0x101000;
 constexpr uint32_t kPcrtcIntr = 0x600100, kPcrtcIntrEn = 0x600140, kPcrtcStart = 0x600800, kPcrtcCursor = 0x600810;
 constexpr uint32_t kPramdacNvpll = 0x680500, kPramdacMpll = 0x680504, kPramdacVpll = 0x680508, kPramdacPllSel = 0x68050c;
