@@ -4,158 +4,42 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/via-chrome9/chrome9_internal.h"
+#include "drivers/via-common/via_crtc.h"
+#include "drivers/via-common/via_pll.h"
 
 namespace fb::chrome9 {
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// VX900 PLL limits & search (chrome9_vx900_display.c)
-// ---------------------------------------------------------------------------
-struct PllLimit {
-    uint16_t mul_min;
-    uint16_t mul_max;
-    uint8_t  div;
-    uint8_t  rshift;
-};
-
-struct Pll {
-    uint16_t mul = 86;
-    uint8_t  div = 4;
-    uint8_t  rshift = 1;
-};
-
-constexpr PllLimit kPllLimits[] = {
-    { 86,  86, 4, 1},
-    {108, 208, 5, 1},
-    {110, 208, 5, 2},
-    { 83, 112, 3, 3},
-    {103, 161, 4, 3},
-    {112, 209, 5, 3},
-    {142, 161, 4, 4},
-    {141, 176, 5, 4},
-};
-
-uint32_t pll_rate(const Pll& p) {
-    const uint64_t rate = 14318180ULL * p.mul;
-    return static_cast<uint32_t>(rate / (static_cast<uint32_t>(p.div) << p.rshift));
-}
-
-Pll find_pll(uint32_t clock_hz) {
-    Pll best{86, 4, 1};
-    uint32_t best_err = 0xFFFFFFFFu;
-    for (const auto& lim : kPllLimits) {
-        Pll p{0, lim.div, lim.rshift};
-        const uint64_t num = (static_cast<uint64_t>(clock_hz) * p.div) << p.rshift;
-        uint64_t m = (num + 14318180ULL / 2u) / 14318180ULL;
-        if (m < lim.mul_min) m = lim.mul_min;
-        if (m > lim.mul_max) m = lim.mul_max;
-        p.mul = static_cast<uint16_t>(m);
-        const uint32_t rate = pll_rate(p);
-        const uint32_t err = (rate > clock_hz) ? (rate - clock_hz) : (clock_hz - rate);
-        if (err < best_err) {
-            best = p;
-            best_err = err;
-        }
-    }
-    return best;
-}
-
+// IGA1 timing and the VX855/VX900 PLL of via-common
 struct Iga1ModeState {
-    uint8_t cr00, cr01, cr02, cr03, cr04, cr05, cr06, cr07;
-    uint8_t cr09, cr10, cr11, cr12, cr13, cr15, cr16;
-    uint8_t cr33, cr35_timing, cr35_pitch, cr36, cr45;
-    uint8_t sr1c, sr1d, sr16, sr17, sr18, sr22;
-    uint8_t sr44, sr45, sr46;
-    uint8_t misc;
+    via::Iga1Timing t;
+    via::Pll pll;
 };
+
+modes::ModeTiming common_timing(const ModeTiming& m) {
+    modes::ModeTiming c;
+    c.clock = m.clock_khz;
+    c.hdisplay = static_cast<uint16_t>(m.hdisplay), c.hsync_start = static_cast<uint16_t>(m.hsync_start);
+    c.hsync_end = static_cast<uint16_t>(m.hsync_end), c.htotal = static_cast<uint16_t>(m.htotal);
+    c.vdisplay = static_cast<uint16_t>(m.vdisplay), c.vsync_start = static_cast<uint16_t>(m.vsync_start);
+    c.vsync_end = static_cast<uint16_t>(m.vsync_end), c.vtotal = static_cast<uint16_t>(m.vtotal);
+    c.flags = static_cast<uint16_t>((m.phsync ? modes::kModePHSync : 0) | (m.nhsync ? modes::kModeNHSync : 0) |
+                                    (m.pvsync ? modes::kModePVSync : 0) | (m.nvsync ? modes::kModeNVSync : 0));
+    return c;
+}
 
 bool build_iga1_mode(const ModeTiming& m, uint32_t pitch, Iga1ModeState& s) {
     if (m.clock_khz < 20000u || m.clock_khz > 230000u) return false;
     if (m.hdisplay < 320u || m.hdisplay > 2048u || m.vdisplay < 200u || m.vdisplay > 2048u) return false;
-    if ((m.hdisplay & 7u) != 0u) return false;
-    if (m.htotal < m.hsync_end || m.hsync_end <= m.hsync_start || m.hsync_start < m.hdisplay) return false;
-    if (m.vtotal < m.vsync_end || m.vsync_end <= m.vsync_start || m.vsync_start < m.vdisplay) return false;
-    if (m.hsync_end / 8u - 1u <= m.hsync_start / 8u) return false;
-    if (m.htotal - m.hdisplay > 127u * 8u || m.hsync_end - m.hsync_start > 31u * 8u) return false;
-    if (m.vtotal - m.vdisplay > 255u || m.vsync_end - m.vsync_start > 15u) return false;
-    if ((pitch & 7u) != 0u || pitch < m.hdisplay * 4u || (pitch / 8u) > 0x7FFu) return false;
-
-    const uint32_t htotal       = m.htotal / 8u - 5u;
-    const uint32_t hdisplay     = m.hdisplay / 8u - 1u;
-    const uint32_t hblank_start = m.hdisplay / 8u;
-    const uint32_t hblank_end   = m.htotal / 8u - 1u;
-    const uint32_t hsync_start  = m.hsync_start / 8u;
-    const uint32_t hsync_end    = m.hsync_end / 8u - 1u;
-    const uint32_t vtotal       = m.vtotal - 2u;
-    const uint32_t vdisplay     = m.vdisplay - 1u;
-    const uint32_t vblank_start = m.vdisplay;
-    const uint32_t vblank_end   = m.vtotal - 1u;
-    const uint32_t vsync_start  = m.vsync_start;
-    const uint32_t vsync_end    = m.vsync_end - 1u;
-
-    if (htotal > 0x1FFu || hdisplay > 0xFFu || hblank_start > 0x1FFu || hsync_start > 0x1FFu ||
-        vtotal > 0x7FFu || vdisplay > 0x7FFu || vblank_start > 0x7FFu || vsync_start > 0x7FFu) {
-        return false;
-    }
-
+    if (m.htotal > 0xffffu || m.vtotal > 0xffffu) return false;
+    if (!via::iga1_timing(common_timing(m), pitch, 4, true, s.t)) return false;
     const uint32_t clock_hz = m.clock_khz * 1000u;
-    const Pll pll = find_pll(clock_hz);
-    const uint32_t rate = pll_rate(pll);
+    s.pll = via::pll_find(via::PllFamily::kVx855, clock_hz);
+    const uint32_t rate = via::pll_rate(s.pll);
     const uint32_t err = (rate > clock_hz) ? (rate - clock_hz) : (clock_hz - rate);
     const uint32_t tol = (clock_hz / 200u > 100000u) ? (clock_hz / 200u) : 100000u;
-    if (err > tol) return false;
-
-    const uint32_t fetch = m.hdisplay / 4u + 4u;
-    if (fetch > 0x3FFu) return false;
-
-    s = Iga1ModeState{};
-    s.cr00 = static_cast<uint8_t>(htotal);
-    s.cr01 = static_cast<uint8_t>(hdisplay);
-    s.cr02 = static_cast<uint8_t>(hblank_start);
-    s.cr45 = ((hblank_start >> 8) & 1u) ? (1u << 2) : 0u;
-    s.cr03 = static_cast<uint8_t>(0x80u | (hblank_end & 0x1Fu));
-    s.cr04 = static_cast<uint8_t>(hsync_start);
-    s.cr05 = static_cast<uint8_t>((hsync_end & 0x1Fu) | ((hblank_end << 2) & 0x80u));
-    s.cr06 = static_cast<uint8_t>(vtotal);
-    s.cr07 = static_cast<uint8_t>(
-        (1u << 4) |
-        (((vtotal >> 8) & 1u) << 0) |
-        (((vdisplay >> 8) & 1u) << 1) |
-        (((vsync_start >> 8) & 1u) << 2) |
-        (((vblank_start >> 8) & 1u) << 3) |
-        (((vtotal >> 9) & 1u) << 5) |
-        (((vdisplay >> 9) & 1u) << 6) |
-        (((vsync_start >> 9) & 1u) << 7));
-    s.cr09 = ((vblank_start >> 9) & 1u) ? (1u << 5) : 0u;
-    s.cr10 = static_cast<uint8_t>(vsync_start);
-    s.cr11 = static_cast<uint8_t>(vsync_end & 0x0Fu);
-    s.cr12 = static_cast<uint8_t>(vdisplay);
-    s.cr13 = static_cast<uint8_t>(pitch >> 3);
-    s.cr15 = static_cast<uint8_t>(vblank_start);
-    s.cr16 = static_cast<uint8_t>(vblank_end);
-    s.cr33 = static_cast<uint8_t>(((hsync_start >> 4) & (1u << 4)) | ((hblank_end >> 1) & (1u << 5)));
-    s.cr35_timing = static_cast<uint8_t>(
-        ((vtotal >> 10) & 1u) |
-        (((vsync_start >> 10) & 1u) << 1) |
-        (((vdisplay >> 10) & 1u) << 2) |
-        (((vblank_start >> 10) & 1u) << 3) |
-        (1u << 4)); // Line compare bit 10: no split screen past line 1023
-    s.cr35_pitch = static_cast<uint8_t>((pitch >> 6) & 0xE0u);
-    s.cr36 = ((htotal >> 8) & 1u) ? (1u << 3) : 0u;
-    s.sr1c = static_cast<uint8_t>(fetch);
-    s.sr1d = static_cast<uint8_t>(fetch >> 8);
-    s.sr17 = 0xC7u;
-    s.sr16 = 0x90u;
-    s.sr18 = 0x90u;
-    s.sr22 = 0x08u;
-    s.sr44 = static_cast<uint8_t>(pll.mul);
-    s.sr45 = static_cast<uint8_t>(pll.rshift << 2);
-    s.sr46 = pll.div;
-    s.misc = 0x0Cu;
-    if (m.nhsync) s.misc |= (1u << 6);
-    if (m.nvsync) s.misc |= (1u << 7);
-    return true;
+    return err <= tol;
 }
 
 // Standard VESA/CEA mode table
@@ -370,20 +254,6 @@ void hdmi_enable(Chrome9Dev& d, const ModeTiming& m) {
 }
 
 // ---------------------------------------------------------------------------
-// DVP1 / VGA SR31 bit-banged DDC (chrome9_kms.c)
-// ---------------------------------------------------------------------------
-void ddc_set_lines(void* ctx, bool sda_hi, bool scl_hi) {
-    auto* d = static_cast<Chrome9Dev*>(ctx);
-    uint8_t v = static_cast<uint8_t>(seq_r(d->mmio, 0x31u) & 0xC0u);
-    if (scl_hi) v |= (1u << 5);
-    if (sda_hi) v |= (1u << 4);
-    seq_w(d->mmio, 0x31u, static_cast<uint8_t>(v | 1u));
-}
-bool ddc_getsda(void* ctx) { return (seq_r(static_cast<Chrome9Dev*>(ctx)->mmio, 0x31u) & (1u << 2)) != 0u; }
-bool ddc_getscl(void* ctx) { return (seq_r(static_cast<Chrome9Dev*>(ctx)->mmio, 0x31u) & (1u << 3)) != 0u; }
-constexpr i2c::BitBangOps kDdcOps{ddc_set_lines, ddc_getsda, ddc_getscl};
-
-// ---------------------------------------------------------------------------
 // IGA1 VGA & VX900 common register programming (chrome9_kms.c)
 // ---------------------------------------------------------------------------
 constexpr uint8_t kVpitGfx[9] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x0F, 0xFF};
@@ -481,7 +351,8 @@ bool mode_valid(const ModeTiming& m, uint32_t pitch) {
 }
 
 void display_init(Chrome9Dev& d) {
-    i2c::bit_init(d.ddc_i2c, &kDdcOps, &d, "chrome9-ddc");
+    d.ddc_port = via::DdcPort{vga::mmio_io(d.mmio + kRegVgaAttIw), 0x31};
+    via::ddc_init(d.ddc_i2c, d.ddc_port, "chrome9-ddc");
 
     // 1. Try HDMI hardware DDC first to detect integrated HDMI sink & EDID.
     uint8_t raw[128]{};
@@ -553,47 +424,17 @@ bool hw_set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t bpp) {
     crt_mask(mmio, 0x32u, 1u, 0u); // direct 0214 flip by frame
 
     // Program IGA1 timing, pitch, fetch count, FIFO tuple, and PLL.
-    crt_mask(mmio, 0x11u, 1u << 7, 0u);
-    crt_w(mmio, 0x00u, s.cr00);
-    crt_w(mmio, 0x01u, s.cr01);
-    crt_w(mmio, 0x02u, s.cr02);
-    crt_mask(mmio, 0x03u, 0x9Fu, s.cr03);
-    crt_w(mmio, 0x04u, s.cr04);
-    crt_mask(mmio, 0x05u, 0x9Fu, s.cr05);
-    crt_w(mmio, 0x06u, s.cr06);
-    crt_w(mmio, 0x07u, s.cr07);
-    crt_mask(mmio, 0x09u, 1u << 5, s.cr09);
-    crt_w(mmio, 0x10u, s.cr10);
-    crt_mask(mmio, 0x11u, 0x0Fu, s.cr11);
-    crt_w(mmio, 0x12u, s.cr12);
-    crt_w(mmio, 0x15u, s.cr15);
-    crt_w(mmio, 0x16u, s.cr16);
-    crt_mask(mmio, 0x33u, 0x30u, s.cr33);
-    crt_mask(mmio, 0x35u, 0x1Fu, s.cr35_timing);
-    crt_mask(mmio, 0x36u, 1u << 3, s.cr36);
-    crt_mask(mmio, 0x45u, 1u << 2, s.cr45);
-    crt_mask(mmio, 0x11u, 1u << 7, 1u << 7);
+    const vga::Io io = vga::mmio_io(mmio + kRegVgaAttIw);
+    via::iga1_apply(io, s.t, true);
     crt_w(mmio, 0x17u, 0x63u);
     crt_w(mmio, 0x17u, 0xE3u);
 
-    crt_w(mmio, 0x13u, s.cr13);
-    crt_mask(mmio, 0x35u, 0xE0u, s.cr35_pitch);
-    seq_w(mmio, 0x1Cu, s.sr1c);
-    seq_mask(mmio, 0x1Du, 0x03u, s.sr1d);
+    seq_w(mmio, 0x17u, 0xC7u);
+    seq_mask(mmio, 0x16u, 0xBFu, 0x90u);
+    seq_mask(mmio, 0x18u, 0xBFu, 0x90u);
+    seq_mask(mmio, 0x22u, 0x1Fu, 0x08u);
 
-    seq_w(mmio, 0x17u, s.sr17);
-    seq_mask(mmio, 0x16u, 0xBFu, s.sr16);
-    seq_mask(mmio, 0x18u, 0xBFu, s.sr18);
-    seq_mask(mmio, 0x22u, 0x1Fu, s.sr22);
-
-    seq_mask(mmio, 0x40u, 1u << 1, 1u << 1);
-    seq_w(mmio, 0x44u, s.sr44);
-    seq_w(mmio, 0x45u, s.sr45);
-    seq_w(mmio, 0x46u, s.sr46);
-    seq_mask(mmio, 0x40u, 1u << 1, 0u);
-
-    const uint8_t misc = static_cast<uint8_t>((r8(mmio, kRegVgaMisR) & ~0xCCu) | s.misc);
-    w8(mmio, kRegVgaMisW, misc);
+    via::pll_apply(io, via::PllFamily::kVx855, s.pll);
     crt_mask(mmio, 0x6Cu, 0xF0u, 0x00u);
     seq_mask(mmio, 0x2Du, 0x30u, 0x20u);
     seq_mask(mmio, 0x1Bu, 0x30u, 0x20u);
