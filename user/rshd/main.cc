@@ -506,24 +506,25 @@ private:
         static constexpr char kSh[] = "sh";
         // A requested mask of ~0 hands the login shell exactly rshd's own capabilities.
         abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, ~0u, reinterpret_cast<uintptr_t>(kSh), sizeof(kSh) - 1, 2u, 4);
-#ifdef KRNL_POSIX_SHELL
         make_path(path, "/dev/pts/", s.pty, "slave");
         const int32_t slave = open(path, abi::kOpenRead | abi::kOpenWrite);
         if (slave < 0) {
             fail_session(s, "cannot open pseudo-terminal slave");
             return;
         }
+        sp.op_flags |= abi::kSpawnTty;
+        sp.offset = slave;
+#ifdef KRNL_POSIX_SHELL
         sp.aux[2] = abi::spawn_stdio(slave, slave, slave);
-        const int32_t pid = usr::ring_call(ring_, sp);
-        usr::close(ring_, slave);
 #else
         char args[64];
         const size_t n = usr::append_str(args, 0, "sh --pty ");
         make_path(args + n, "/dev/pts/", s.pty, "slave");
         sp.aux[0] = reinterpret_cast<uintptr_t>(args);
         sp.aux[1] = usr::cstr_len(args);
-        const int32_t pid = usr::ring_call(ring_, sp);
 #endif
+        const int32_t pid = usr::ring_call(ring_, sp);
+        usr::close(ring_, slave);
         if (pid < 0) {
             fail_session(s, "cannot start sh");
             return;
