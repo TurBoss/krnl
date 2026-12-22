@@ -12,6 +12,18 @@ namespace fb::riva {
 constexpr uint32_t kPmcBoot0 = 0x000000, kPmcIntrEn = 0x000140, kPmcEnable = 0x000200;
 constexpr uint32_t kPtimerNum = 0x009200, kPtimerDen = 0x009210, kPtimerIntr = 0x009100, kPtimerIntrEn = 0x009140;
 constexpr uint32_t kPfbBoot0 = 0x100000, kPfbCfg0 = 0x100200, kPfbCfg1 = 0x100204, kPfbSize = 0x10020c, kPfbTile = 0x100240;
+// Tile regions (nouveau fb nv10/nv20, gr nv10/nv20): 16 bytes apart, Z compression 4 apart
+constexpr uint32_t kPfbTileLimit = 0x100244, kPfbTileSize = 0x100248, kPfbZcomp = 0x100300;
+constexpr uint32_t kGrTile10 = 0x400b00, kGrTileLimit10 = 0x400b04, kGrTileSize10 = 0x400b08;
+constexpr uint32_t kGrTile20 = 0x400900, kGrTileLimit20 = 0x400904, kGrTileSize20 = 0x400908, kGrZcomp20 = 0x400980;
+constexpr uint32_t kGrRdiIndex = 0x400750, kGrRdiData = 0x400754;
+constexpr uint32_t kRdiTile = 0x00ea0010, kRdiTileLimit = 0x00ea0030, kRdiTileSize = 0x00ea0050, kRdiZcomp = 0x00ea0090;
+constexpr uint32_t kTileValid10 = 0x80000000u, kTileValid20 = 1, kTileComp20 = 2, kTileRegions = 8;
+constexpr uint32_t kPfbZcompTags = 0x100320; // the last tag of Z compression (nouveau nv20_fb_tags)
+// Z compression word: NV20 enable, Z24S8 and the first tag; NV25 Z16 or Z24S8 and the first tag
+constexpr uint32_t kZcompEnable20 = 0x80000000u, kZcompZ24s8_20 = 0x04000000, kZcompZ16_25 = 0x00100000, kZcompZ24s8_25 = 0x00200000;
+constexpr uint32_t kZetaZ16 = 1, kZetaZ24s8 = 2; // tile_touch of depth buffers, as nouveau's tile flags 16BPP and 32BPP
+constexpr uint32_t kTilingRegion = 1; // ColorSurf::tiling of buffers that take a tile region
 constexpr uint32_t kPextdevBoot0 = 0x101000;
 constexpr uint32_t kPcrtcIntr = 0x600100, kPcrtcIntrEn = 0x600140, kPcrtcStart = 0x600800, kPcrtcCursor = 0x600810;
 constexpr uint32_t kPramdacNvpll = 0x680500, kPramdacMpll = 0x680504, kPramdacVpll = 0x680508, kPramdacPllSel = 0x68050c;
@@ -45,7 +57,7 @@ constexpr uint32_t kObjBase = 0x12000;         // 16 byte objects; the instance 
 constexpr uint32_t kRaminReserve = 512u << 10; // the window maps the end of video memory
 
 // Objects: handle kHandle + index, at kObjBase + 16 * index
-enum Obj : uint32_t { kObjVram, kObjSurf2d, kObjRop, kObjPattern, kObjClip, kObjBlit, kObjGdi, kObjSurf3d, kObjTri, kObjPush, kObjCount };
+enum Obj : uint32_t { kObjVram, kObjSurf2d, kObjRop, kObjPattern, kObjClip, kObjBlit, kObjGdi, kObjSurf3d, kObjTri, kObjKelvin, kObjPush, kObjCount };
 constexpr uint32_t kHandle = 0x80000010;
 constexpr uint32_t kCtxValid = 0x80000000, kCtxGraph = 0x00010000; // RAMHT context word
 constexpr uint32_t kObjFlags2d = 0x01008000;                      // valid, operation ROP_AND
@@ -57,6 +69,7 @@ constexpr uint32_t kClsSurf2d04 = 0x42, kClsSurf2d10 = 0x62, kClsSurf3d04 = 0x53
 
 // Subchannels the driver binds once
 enum Subc : uint32_t { kScSurf2d, kScRop, kScPattern, kScClip, kScSurf3d, kScBlit, kScGdi, kScTri };
+constexpr uint32_t kScKelvin = kScTri; // NV2x: the 3D class instead of the triangle
 
 // Push buffer words
 constexpr uint32_t kPushJump = 0x20000000;

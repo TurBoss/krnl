@@ -3,7 +3,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "drivers/nv-riva/riva_internal.h"
+#include "drivers/nv-riva/riva_layout.h"
 
 #include "core/fixed.h"
 #include "core/shader/fmath.h"
@@ -27,34 +27,6 @@ constexpr uint32_t bit(auto e) { return 1u << static_cast<uint32_t>(e); }
 constexpr float kCoordRange = 2048.0f; // setup range of the vertex positions taken for granted
 constexpr uint32_t kTailBytes = 256;    // texture levels below a base that is not 128 byte aligned
 
-bool is_depth(PipeFmt f) { return f == PipeFmt::kZ16Unorm || f == PipeFmt::kZ24UnormS8Uint; }
-
-// Levels as the triangle engine finds them from the base: one after the other, those above 16 bytes 64 byte aligned
-struct Layout {
-    uint32_t cpp = 0, levels = 0, bytes = 0;
-    uint32_t off[kMaxLevels + 1] = {};
-    bool init(PipeFmt fmt, uint32_t w, uint32_t h, uint32_t n) {
-        cpp = pipe::fmt_info(fmt).bytes, levels = n;
-        if (!fixed::pow2(w) || !fixed::pow2(h) || !n || n > kMaxLevels || (cpp != 2 && cpp != 4)) return false;
-        uint32_t at = 0;
-        for (uint32_t l = 0; l < n; ++l) {
-            const uint32_t size = fm::max(w >> l, 1u) * fm::max(h >> l, 1u) * cpp;
-            if (size > 16) at = fixed::align_to(at, 64);
-            off[l] = at, at += size;
-        }
-        off[n] = at, bytes = fixed::align_to(at, 64);
-        return true;
-    }
-};
-
-// Texel index of x, y in a swizzled image: the low bits of both interleaved, the rest of the longer side above
-uint32_t swizzle(uint32_t w, uint32_t h, uint32_t x, uint32_t y) {
-    const uint32_t k = fixed::log2_floor(fm::min(w, h));
-    uint32_t m = 0;
-    for (uint32_t i = 0; i < k; ++i) m |= (x >> i & 1u) << (2 * i) | (y >> i & 1u) << (2 * i + 1);
-    return m | (x >> k) << (2 * k) | (y >> k) << (2 * k);
-}
-
 uint32_t tex_format(PipeFmt f) {
     switch (f) {
     case PipeFmt::kB8G8R8A8Unorm: return kTfA8R8G8B8;
@@ -72,38 +44,15 @@ uint32_t target_format(PipeFmt f) {
 uint32_t zs_to_hw(uint32_t v) { return v << 8 | v >> 24; }
 uint32_t zs_from_hw(uint32_t v) { return v >> 8 | v << 24; }
 
-// Where a surface is: linear rows, or a level of a swizzled texture
-struct Place {
-    uint32_t off = 0, pitch = 0, log2w = 0, log2h = 0;
-    bool swz = false;
-};
-bool place_of(const pipe::Surface& s, Place& p) {
-    const uint32_t cpp = pipe::fmt_info(s.fmt).bytes;
-    if (s.tiling || s.samples > 1 || s.layer || s.mem.vram > UINT32_MAX || !s.width || !s.height) return false;
-    if (s.pitch) {
-        p.off = static_cast<uint32_t>(s.mem.vram), p.pitch = s.pitch;
-        return !(p.off & 63u) && !(p.pitch & 63u) && p.pitch >= s.width * cpp && p.pitch < 65536;
-    }
-    if (is_depth(s.fmt) && (!fixed::pow2(s.tex_width) || !fixed::pow2(s.tex_height))) { // linear depth textures
-        p.off = static_cast<uint32_t>(s.mem.vram), p.pitch = fixed::align_to(s.tex_width * cpp, 64);
-        return !(p.off & 63u) && !s.level;
-    }
-    Layout l;
-    if (!l.init(s.fmt, s.tex_width, s.tex_height, s.levels) || s.level >= s.levels) return false;
-    p.off = static_cast<uint32_t>(s.mem.vram) + l.off[s.level], p.swz = true;
-    p.log2w = fixed::log2_floor(s.width), p.log2h = fixed::log2_floor(s.height), p.pitch = s.width * cpp;
-    return !(p.off & 63u);
-}
-
 // --- combiners ---
 
 struct Combiner {
     const FbDev* dev;
-    uint32_t stage;
+    uint32_t stage, unit; // the GL unit whose environment the stage computes
     bool ok = true;
     uint32_t source(uint32_t src) {
         switch (static_cast<PipeEnvSrc>(src)) {
-        case PipeEnvSrc::kTexture: return stage ? kCbTexture1 : kCbTexture0;
+        case PipeEnvSrc::kTexture: return unit ? kCbTexture1 : kCbTexture0;
         case PipeEnvSrc::kConstant: return kCbConstant;
         case PipeEnvSrc::kPrimary: return kCbPrimary;
         case PipeEnvSrc::kPrevious: return stage ? kCbPrevious : kCbPrimary;
@@ -241,7 +190,7 @@ bool build(RivaDev* d, const pipe::State& st, Ctx& c) {
     if (!st.ncolor || !st.color[0].valid()) return pipe_decline(*dev, "riva: no colour target");
     const pipe::Surface& cs = st.color[0];
     const uint32_t cfmt = target_format(cs.fmt);
-    if (!cfmt || !place_of(cs, c.color) || cs.width > kMaxCoord || cs.height > kMaxCoord) return pipe_decline(*dev, "riva: colour target", static_cast<uint32_t>(cs.fmt));
+    if (!cfmt || !place_of(d, cs, c.color) || cs.width > kMaxCoord || cs.height > kMaxCoord) return pipe_decline(*dev, "riva: colour target", static_cast<uint32_t>(cs.fmt));
     const pipe::Fixed& f = *st.ff;
     const uint32_t cpp = pipe::fmt_info(cs.fmt).bytes;
 
@@ -253,7 +202,7 @@ bool build(RivaDev* d, const pipe::State& st, Ctx& c) {
     if (want_z || want_s) {
         if (st.zs.fmt != zf) {
             note(dev, "depth buffer of another size than the colour pixels");
-        } else if (!place_of(st.zs, c.zeta) || c.zeta.swz != c.color.swz || st.zs.width < cs.width || st.zs.height < cs.height ||
+        } else if (!place_of(d, st.zs, c.zeta) || c.zeta.swz != c.color.swz || st.zs.width < cs.width || st.zs.height < cs.height ||
                    (c.zeta.swz && (c.zeta.log2w != c.color.log2w || c.zeta.log2h != c.color.log2h))) {
             return pipe_decline(*dev, "riva: depth target");
         } else {
@@ -290,8 +239,14 @@ bool build(RivaDev* d, const pipe::State& st, Ctx& c) {
     }
     const uint32_t mask = b.color_mask;
     c.ctrl0 |= (mask & 1u ? kC0RedWrite : 0u) | (mask & 2u ? kC0GreenWrite : 0u) | (mask & 4u ? kC0BlueWrite : 0u) | (mask & 8u ? kC0AlphaWrite : 0u);
-    if (f.alpha_func != PipeCompare::kAlways)
-        c.ctrl0 |= kC0AlphaEnable | (static_cast<uint32_t>(f.alpha_func) + 1) << kC0AlphaFuncShift | fixed::unorm8(f.alpha_ref);
+    if (f.alpha_func != PipeCompare::kAlways) {
+        // 8 bit alpha against the reference: the step on the right side of it for the inequalities
+        const float r = fm::clamp(f.alpha_ref, 0.0f, 1.0f) * 255.0f;
+        const bool up = f.alpha_func == PipeCompare::kLess || f.alpha_func == PipeCompare::kGreaterEqual;
+        const bool down = f.alpha_func == PipeCompare::kGreater || f.alpha_func == PipeCompare::kLessEqual;
+        const uint32_t ref = up ? static_cast<uint32_t>(fm::ceil(r - 1e-3f)) : down ? static_cast<uint32_t>(r + 1e-3f) : fixed::unorm8(f.alpha_ref);
+        c.ctrl0 |= kC0AlphaEnable | (static_cast<uint32_t>(f.alpha_func) + 1) << kC0AlphaFuncShift | (ref > 255u ? 255u : ref);
+    }
     else
         c.ctrl0 |= 8u << kC0AlphaFuncShift;
     if (pipe::color_sum(f)) c.blend |= kBlSpecular;
@@ -304,19 +259,21 @@ bool build(RivaDev* d, const pipe::State& st, Ctx& c) {
     const uint32_t units = tnl::tex_units(st);
     if (units & ~3u) note(dev, "texture units");
     bool constant[2] = {};
+    // unit 1 alone runs in the first stage: one rounding less of the primary colour
     for (uint32_t s = 0; s < 2; ++s) {
-        Combiner cb{dev, s};
-        if (!(units >> s & 1u)) {
+        const uint32_t u = (units & 3u) == 2u ? s + 1 : s;
+        Combiner cb{dev, s, u};
+        if (u > 1 || !(units >> u & 1u)) {
             const uint32_t pass = (s ? kCbPrevious : kCbPrimary) << 2 | (kCbZero << 2 | kCbInverse) << 8 | kCbZero << 18 | kCbZero << 26 | kCbMapIdentity;
             c.comb_a[s] = c.comb_c[s] = pass;
             continue;
         }
-        const abi::PipeTexEnv& e = f.unit[s].env;
+        const abi::PipeTexEnv& e = f.unit[u].env;
         c.comb_c[s] = cb.build(e.op_rgb, e.src_rgb, e.operand_rgb, e.shift_rgb, false);
         c.comb_a[s] = cb.build(e.op_a, e.src_a, e.operand_a, e.shift_a, true);
         if (!cb.ok) note(dev, "texture environment");
         for (uint32_t k = 0; k < 4; ++k)
-            constant[s] |= (c.comb_c[s] >> (8 * k + 2) & 7u) == kCbConstant || (c.comb_a[s] >> (8 * k + 2) & 7u) == kCbConstant;
+            constant[u] |= (c.comb_c[s] >> (8 * k + 2) & 7u) == kCbConstant || (c.comb_a[s] >> (8 * k + 2) & 7u) == kCbConstant;
     }
     if (constant[0] && constant[1] && fixed::pack_constant(f.unit[0].env.constant) != fixed::pack_constant(f.unit[1].env.constant))
         note(dev, "texture environment colour of each unit");
@@ -448,8 +405,8 @@ bool riva_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
     const bool want_z = (clr.mask & abi::kPipeClearDepth) && st.zs.valid() && (all || st.ds.depth_write);
     const bool want_s = (clr.mask & abi::kPipeClearStencil) && st.zs.valid() && st.zs.fmt == PipeFmt::kZ24UnormS8Uint && (all || st.ds.front.writemask);
     Place cp, zp;
-    if (want_c && !place_of(cs, cp)) return pipe_decline(*self, "riva: clear target", static_cast<uint32_t>(cs.fmt));
-    if ((want_z || want_s) && !place_of(st.zs, zp)) return pipe_decline(*self, "riva: clear depth target");
+    if (want_c && !place_of(d, cs, cp)) return pipe_decline(*self, "riva: clear target", static_cast<uint32_t>(cs.fmt));
+    if ((want_z || want_s) && !place_of(d, st.zs, zp)) return pipe_decline(*self, "riva: clear depth target");
     if ((want_c && cp.swz) || ((want_z || want_s) && zp.swz)) {
         if (!want_c && !st.ncolor) return pipe_decline(*self, "riva: depth clear of a swizzled buffer without colour");
         return clear_3d(d, st, clr, want_c, want_z, want_s);
@@ -459,7 +416,6 @@ bool riva_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
         const uint32_t cpp = pipe::fmt_info(cs.fmt).bytes;
         const uint32_t mask = fixed::plane_mask(cs.fmt, all ? 15u : st.blend[0].color_mask);
         uint32_t px = fixed::pack_constant(clr.color);
-        if (cs.fmt == PipeFmt::kB5G6R5Unorm) px = fixed::unorm8(clr.color[0]) * 31 / 255 << 11 | fixed::unorm8(clr.color[1]) * 63 / 255 << 5 | fixed::unorm8(clr.color[2]) * 31 / 255;
         if (cs.fmt == PipeFmt::kB5G6R5Unorm) {
             auto q = [](float v, float m) { return static_cast<uint32_t>(fm::iround(fm::clamp(v, 0.0f, 1.0f) * m)); };
             px = q(clr.color[0], 31) << 11 | q(clr.color[1], 63) << 5 | q(clr.color[2], 31);
@@ -493,8 +449,11 @@ uint64_t riva_pipe_tex_size(FbDev*, const pipe::Texture& t) {
     return l.bytes;
 }
 
-uint64_t riva_pipe_zs_size(FbDev*, PipeFmt fmt, uint32_t, uint32_t height, uint32_t pitch) {
-    return fmt == PipeFmt::kZ24UnormS8Uint ? uint64_t{pitch} * height : 0;
+// Depth in the hardware's words, rows of tile_pitch: a tile region on NV1x and NV2x
+uint64_t riva_pipe_zs_size(FbDev* self, PipeFmt fmt, uint32_t width, uint32_t height, uint32_t) {
+    const RivaDev* d = dev_of(self);
+    if (!is_depth(fmt) || !width || !height || width > kMaxCoord || height > kMaxCoord) return 0;
+    return tile_bytes(d, tile_pitch(d, width * pipe::fmt_info(fmt).bytes), height);
 }
 
 // Texels through the aperture after the engine finished: swizzled levels texel by texel, the depth words turned
@@ -504,11 +463,11 @@ bool tex_rows(RivaDev* d, const pipe::Texture& t, uint32_t level, uint32_t layer
     const bool zs = t.fmt == PipeFmt::kZ24UnormS8Uint && (t.driver_zs || t.driver_layout);
     uint32_t pitch = 0, base = 0, lw = 0, lh = 0;
     bool swz = false;
-    if (t.pitch || (!t.driver_layout && !t.driver_zs)) {
+    if (!t.driver_zs && (t.pitch || !t.driver_layout)) {
         pitch = t.pitch ? t.pitch : t.width * cpp;
     } else if (t.driver_zs || (is_depth(t.fmt) && (!fixed::pow2(t.width) || !fixed::pow2(t.height)))) {
-        pitch = t.driver_zs ? fixed::align_to(t.width * cpp, 1) : fixed::align_to(t.width * cpp, 64);
-        if (t.driver_zs) pitch = static_cast<uint32_t>(t.mem.size / fm::max(t.height, 1u));
+        pitch = t.driver_zs ? tile_pitch(d, t.width * cpp) : fixed::align_to(t.width * cpp, 64);
+        if (t.driver_zs) tile_touch(d, t.mem.vram, t.mem.size, pitch, tile_zeta(t.fmt));
     } else {
         Layout l;
         if (!l.init(t.fmt, t.width, t.height, t.levels) || level >= t.levels) return false;
@@ -551,7 +510,7 @@ bool riva_pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, 
     Place dp, sp;
     const uint32_t cpp = pipe::fmt_info(ds.fmt).bytes;
     if (mirror_x || mirror_y || ds.fmt != ss.fmt || dr.w != sr.w || dr.h != sr.h) return pipe_decline(*self, "blit: scaled, mirrored or converting");
-    if (ds.driver_zs || ss.driver_zs || !place_of(ds, dp) || !place_of(ss, sp) || dp.swz || sp.swz) return pipe_decline(*self, "blit: layout");
+    if (ds.driver_zs || ss.driver_zs || !place_of(d, ds, dp) || !place_of(d, ss, sp) || dp.swz || sp.swz) return pipe_decline(*self, "blit: layout");
     if (!copy_2d(d, {dp.off, dp.pitch, cpp}, dr.x, dr.y, {sp.off, sp.pitch, cpp}, sr.x, sr.y, sr.w, sr.h)) return pipe_decline(*self, "blit: 2D engine");
     return true;
 }

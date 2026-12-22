@@ -37,8 +37,12 @@ constexpr uint32_t kGenVdmOff = 0x07000u;
 constexpr uint32_t kGenPppOff = 0x17000u;
 constexpr uint32_t kGenScissorOff = 0x17100u;
 constexpr uint64_t kGenScissorVa = kGeneralVa + kGenScissorOff;
-constexpr uint32_t kGenTexStateOff = 0x17200u; // 32-byte shared image/sampler block
+constexpr uint32_t kGenDbiasOff = 0x17140u;
+constexpr uint64_t kGenDbiasVa = kGeneralVa + kGenDbiasOff;
+constexpr uint32_t kGenTexStateOff = 0x17200u; // 32-byte shared image/sampler block (8 units = 256B)
 constexpr uint64_t kGenTexStateVa = kGeneralVa + kGenTexStateOff;
+constexpr uint32_t kGenOcqueryOff = 0x17400u;  // 64 x uint32 hardware occlusion query counters
+constexpr uint64_t kGenOcqueryVa = kGeneralVa + kGenOcqueryOff;
 // Free PDS heap offsets (pds.cpu maps PDS heap +0x4000); 16-byte aligned.
 constexpr uint32_t kPdsPageOff = 0x00004000u;
 constexpr uint32_t kPdsTexDataOff = 0x00000600u;
@@ -386,19 +390,30 @@ void setup_aux(const RogueDevice& d, const Dma& gen,
     __builtin_memset(ccb3d, 0, 0x168u);
     write_ccb_header(ccb3d, 0u, fw::kFwCcbCmd3D, cap::kCapCmd3d_size);
     __builtin_memcpy(ccb3d + base, cap::kCapCmd3d, cap::kCapCmd3d_size);
+    const uint32_t num_rt = (tgt.num_targets >= 1u && tgt.num_targets <= usc::kMaxColorTargets)
+                                ? tgt.num_targets : 1u;
     wr32(ccb3d, base + 0x04u, aux_fw(kHwrtOff));
-    wr32(ccb3d, base + 0x10u, 0x00001ff9u); // USC_PIXEL_OUTPUT_CTRL
+    wr32(ccb3d, base + 0x10u, 0x00001ff8u | num_rt); // USC_PIXEL_OUTPUT_CTRL (1..4 MRT regs)
+    wr32(ccb3d, base + 0x24u, isp_aa_mode(tgt.samples)); // ISP_AA (1x/2x/4x/8x MSAA)
     wr32(ccb3d, base + 0x28u, 0x00000300u); // ISP_BGOBJVALS: preserve background (load-op)
     wr32(ccb3d, base + 0x30u, 0x80033000u); // ISP_CTL: 4 tiles in flight
-    // RGXFWIF_3DREGISTERS.u3DReg_ISP_SCISSOR_BASE (s3DRegs + 0x38):
-    // pointer to the per-job IPF scissor table in the general heap.
+    // RGXFWIF_3DREGISTERS: scissor (+0x48), depth-bias (+0x50), occlusion query (+0x58).
     wr64(ccb3d, base + 0x48u, kGenScissorVa);
-    // PBE_WORD0/1 for the target address, format, stride and crop.
-    const uint32_t stride_px = tgt.pitch / 4u;
-    const uint64_t pbe0 = tgt.bgra ? pbe_word0_bgra8(stride_px) : pbe_word0_rgba8(stride_px);
+    wr64(ccb3d, base + 0x50u, kGenDbiasVa);
+    wr64(ccb3d, base + 0x58u, kGenOcqueryVa);
+    // PBE_WORD0/1 for MRT 0..num_rt-1 (24 bytes per MRT entry starting at base+0x78).
+    const bool downsample = tgt.samples > 1u;
     const uint64_t pbe1 = pbe_word1(tgt.width, tgt.height);
-    wr64(ccb3d, base + 0x78u, pbe0);
-    wr64(ccb3d, base + 0x80u, pbe1);
+    for (uint32_t rt_i = 0; rt_i < num_rt; ++rt_i) {
+        const uint32_t pitch = rt_i == 0u ? tgt.pitch : tgt.extra_targets[rt_i - 1u].pitch;
+        const bool bgra = rt_i == 0u ? tgt.bgra : tgt.extra_targets[rt_i - 1u].bgra;
+        const uint32_t stride_px = pitch / 4u;
+        const uint64_t pbe0 = bgra ? pbe_word0(stride_px, kPbeChan2, kPbeChan1, kPbeChan0, kPbeChan3, 0u, downsample)
+                                   : pbe_word0(stride_px, kPbeChan0, kPbeChan1, kPbeChan2, kPbeChan3, 0u, downsample);
+        wr64(ccb3d, base + 0x78u + rt_i * 24u, pbe0);
+        wr64(ccb3d, base + 0x80u + rt_i * 24u, pbe1);
+        wr64(ccb3d, base + 0x88u + rt_i * 24u, 0u);
+    }
     if (tgt.depth_fmt != DepthFormat::kNone) {
         const uint32_t tx = (tgt.depth_width + 15u) / 16u;
         const uint32_t ty = (tgt.depth_height + 15u) / 16u;
@@ -694,9 +709,19 @@ uint64_t target_tex_image_word1(const Target& tgt) {
 
 void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
                const Target& tgt, const usc::FragProgram& frag) {
-    // Pixel-event / EOT target address in PDS data and USC code.
-    wr32(pds.cpu, 0x08u, pbe_state_word0(tgt.gpu_va));
-    wr32(pds.cpu, 0x0cu, pbe_state_word1(tgt.gpu_va));
+    // Pixel-event / EOT target address(es) in PDS data and USC code.
+    const uint32_t num_rt = (tgt.num_targets >= 1u && tgt.num_targets <= usc::kMaxColorTargets)
+                                ? tgt.num_targets : 1u;
+    if (num_rt > 1u) {
+        uint64_t vas[usc::kMaxColorTargets]{};
+        vas[0] = tgt.gpu_va;
+        for (uint32_t rt_i = 1u; rt_i < num_rt; ++rt_i)
+            vas[rt_i] = tgt.extra_targets[rt_i - 1u].gpu_va;
+        store_pds_prog(pds.cpu, 0x00u, pds::pixel_event_mrt(0x18480u, vas, num_rt), true);
+    } else {
+        wr32(pds.cpu, 0x08u, pbe_state_word0(tgt.gpu_va));
+        wr32(pds.cpu, 0x0cu, pbe_state_word1(tgt.gpu_va));
+    }
     wr32(usc.cpu, 0x486u, pbe_state_word0(tgt.gpu_va));
     wr32(usc.cpu, 0x498u, pbe_state_word1(tgt.gpu_va));
     // Background/load-op texture state samples the target surface itself.
@@ -764,10 +789,16 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
          rd32(gen.cpu, kGenPppOff + kPppHeaderOff) |
              kPppHeaderPresIspDbsc | kPppHeaderPresPdsStatePtr2);
     uint32_t isp_ctl = rd32(gen.cpu, kGenPppOff + kPppIspCtlOff) | kIspCtlScEnable;
+    if (tgt.depth_bias_en) isp_ctl |= kIspCtlDbEnable;
+    else isp_ctl &= ~kIspCtlDbEnable;
     if (tgt.stencil_test && tgt.two_sided_stencil) isp_ctl |= kIspCtlTwoSided;
     else isp_ctl &= ~kIspCtlTwoSided;
     if (tgt.vis_test) isp_ctl = (isp_ctl & ~0xffffu) | isp_ocquery_bits(tgt.vis_reg, tgt.vis_bool);
     wr32(gen.cpu, kGenPppOff + kPppIspCtlOff, isp_ctl);
+    const DepthBiasEntry db = depth_bias_entry(tgt.depth_bias_units, tgt.depth_bias_factor, tgt.depth_bias_clamp);
+    wr32(gen.cpu, kGenDbiasOff + 0u, db.units);
+    wr32(gen.cpu, kGenDbiasOff + 4u, db.factor);
+    wr32(gen.cpu, kGenDbiasOff + 8u, db.clamp);
 
     // Shared image/sampler state block in General heap, 32 bytes per sampler
     // unit: sampler at sh0 (two qwords) and image at sh4 (two qwords) for unit
@@ -847,6 +878,8 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
     wr32(gen.cpu, kGenPppOff + kPppFrontIspbOff, front_ispb);
     wr32(gen.cpu, kGenPppOff + kPppBackIspbOff, back_ispb);
     const PppTerminate term = ppp_terminate(tgt.width, tgt.height, 0u, 0u, tgt.rta_layer);
+    wr32(gen.cpu, kGenPppOff + kPppStreamOut0Off,
+         tgt.stream_out_en ? stream_out_size_word(tgt.stream_out_dwords) : 0u);
     wr32(gen.cpu, kGenPppOff + kPppTerminate0Off, term.word0);
     wr32(gen.cpu, kGenPppOff + kPppTerminate1Off, term.word1);
 }
@@ -866,6 +899,8 @@ bool flush_draw_resources(const RogueDevice& d, const Dma& gen, const Dma& vb, c
            flush_range(gen.cpu + kGenPppOff, kPppBytes) &&
            flush_range(gen.cpu + kGenTexStateOff, 32u * usc::kMaxTextureUnits) &&
            flush_range(gen.cpu + kGenScissorOff, 8u) &&
+           flush_range(gen.cpu + kGenDbiasOff, 16u) &&
+           flush_range(gen.cpu + kGenOcqueryOff, kMaxOcQuerySlots * 4u) &&
            flush_range(gen.cpu + kFreelistTableOff, 3u * mmu::kPageSize) &&
            flush_range(vb.cpu, vertex_count * vertex_stride(frag)) &&
            flush_range(ib.cpu, vertex_count * 2u);
@@ -1107,6 +1142,18 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
 uint32_t draw_count() { return g_r.draws; }
 uint32_t failure_count() { return g_r.failures; }
 uint32_t retry_count() { return g_r.retries; }
+
+void reset_ocquery(uint16_t slot) {
+    if (!g_r.ready || !g_r.gen.cpu || slot >= kMaxOcQuerySlots) return;
+    wr32(g_r.gen.cpu, kGenOcqueryOff + uint32_t{slot} * 4u, 0u);
+    (void)flush_range(g_r.gen.cpu + kGenOcqueryOff + uint32_t{slot} * 4u, 4u);
+}
+
+uint32_t read_ocquery(uint16_t slot) {
+    if (!g_r.ready || !g_r.gen.cpu || slot >= kMaxOcQuerySlots) return 0u;
+    (void)flush_range(g_r.gen.cpu + kGenOcqueryOff + uint32_t{slot} * 4u, 4u);
+    return rd32(g_r.gen.cpu, kGenOcqueryOff + uint32_t{slot} * 4u);
+}
 
 bool selftest(abi::IoRing& ring) {
     if (!init(ring)) return false;

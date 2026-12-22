@@ -265,6 +265,26 @@ int main() {
         // RTA terminate layer in word1 bits 0..10.
         const auto trta = ppp_terminate(64u, 64u, 0u, 0u, 5u);
         assert((trta.word1 & 0x7ffu) == 5u);
+
+        // MSAA ISP_AA mode and PBE downsample bit.
+        assert(isp_aa_mode(1u) == 0u && isp_aa_mode(2u) == 1u &&
+               isp_aa_mode(4u) == 2u && isp_aa_mode(8u) == 3u);
+        const uint64_t pbe_ms = pbe_word0(64u, kPbeChan0, kPbeChan1, kPbeChan2, kPbeChan3, 0u, true);
+        assert(((pbe_ms >> 51u) & 1u) == 1u);
+
+        // Compressed texture format IDs (BC1-7, ETC2/EAC, ASTC).
+        static_assert(kTexFmtAstc4x4 == 0u && kTexFmtBc1 == 44u && kTexFmtBc7 == 53u);
+        static_assert(kTexFmtEtc2Rgb == 68u && kTexFmtEtc2Rgba == 69u && kTexFmtEacRg11S == 74u);
+
+        // Morton twiddle / detwiddle round-trip (rectangular 5x3 and square 8x8).
+        uint32_t src_px[15]{};
+        for (uint32_t i = 0; i < 15u; ++i) src_px[i] = 0x1000u + i;
+        uint8_t tw[8u * 4u * 4u]{};
+        uint32_t dst_px[15]{};
+        assert(twiddled_2d_size(5u, 3u, 4u) == 8u * 4u * 4u);
+        twiddle_2d_copy(tw, reinterpret_cast<const uint8_t*>(src_px), 5u, 3u, 5u * 4u, 4u);
+        detwiddle_2d_copy(reinterpret_cast<uint8_t*>(dst_px), tw, 5u, 3u, 5u * 4u, 4u);
+        for (uint32_t i = 0; i < 15u; ++i) assert(dst_px[i] == src_px[i]);
     }
 
     std::puts("pvr-rogue target geometry: ok");
