@@ -837,6 +837,10 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   `spirv_*` run modules from `tests/glsuite/shaders`, which `tests/vksuite/gen_shaders.sh glsuite opengl` puts into `shaders.h`.
   `wide_*` and `tall_stencil` copy depth and stencil that take more than one surface of 16384 texels on Intel GPUs.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
+- `gpu/core/util/test/run_tex.sh`: threads that sample one texture stage at once, as the raster and compute workers do,
+  under ThreadSanitizer.
+- `gpu/core/util/test/run_sw2d.sh`: software composition of every operator into every 2D format, more JIT spans than
+  any fixed cache holds.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.
 - `gpu/gpu-srv/test/run_lost.sh`: a driver that loses its ring mid-work, also withdrawing its hooks: what is refused,
   what goes on, and opens before and after the new ring.

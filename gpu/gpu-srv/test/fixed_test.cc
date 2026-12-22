@@ -58,7 +58,9 @@ static bool card_batch(const P::State& st, const fb::tnl::Batch& b) {
         const fb::tnl::Vertex& v = b.vertex(i);
         const P::Surface& to = st.color[0];
         const float g = (b.fill ? fb::tnl::kGuard : g_line_batches ? fb::tnl::kLineReach : fb::tnl::kPointReach) + 0.01f;
-        if (!(v.x >= -g && v.y >= -g && v.x <= static_cast<float>(to.width) + g && v.y <= static_cast<float>(to.height) + g))
+        const float lo = std::max(-g, g_card.tnl_coord_min - 0.01f), hx = std::min(static_cast<float>(to.width) + g, g_card.tnl_coord_max + 0.01f),
+                    hy = std::min(static_cast<float>(to.height) + g, g_card.tnl_coord_max + 0.01f);
+        if (!(v.x >= lo && v.y >= lo && v.x <= hx && v.y <= hy))
             return check(false, "vertex %g %g outside of the range of its kind", v.x, v.y);
         if (!std::isfinite(v.x) || !std::isfinite(v.y) || !(v.z >= 0 && v.z <= 1) || !(v.rhw > 0)) return check(false, "vertex %g %g %g %g", v.x, v.y, v.z, v.rhw);
         for (uint32_t u = 0; u < b.units; ++u)
@@ -960,7 +962,7 @@ static void test_offset(const Objects& o, uint32_t rounds) {
 
 // Coordinates stay in the range tnl.h documents for any size of points and lines and any viewport
 static void test_range(const Objects& o, uint32_t rounds) {
-    float far_fill = 0, far_line = 0, far_point = 0;
+    float far_fill = 0, far_line = 0, far_point = 0, beyond = -1e30f;
     g_raster = false, g_record = true;
     for (uint32_t r = 0; r < rounds; ++r) {
         Scene s;
@@ -987,11 +989,16 @@ static void test_range(const Objects& o, uint32_t rounds) {
         emit_scene(g_fix, o, s, true, nullptr);
         check(!g_fix.submit(), "range %u", r);
         float& worst = kind == 0 ? far_fill : kind == 1 ? far_line : far_point;
-        for (size_t i = 0; i + 5 < g_verts.size(); i += g_stride)
+        for (size_t i = 0; i + 5 < g_verts.size(); i += g_stride) {
             worst = std::max({worst, -g_verts[i], -g_verts[i + 1], g_verts[i] - static_cast<float>(kW), g_verts[i + 1] - static_cast<float>(kH)});
+            for (int k = 0; k < 2; ++k) beyond = std::max({beyond, g_card.tnl_coord_min - g_verts[i + k], g_verts[i + k] - g_card.tnl_coord_max});
+        }
     }
     g_raster = true, g_record = g_line_batches = false;
-    check(far_point > 2040 && far_point <= 2049 && far_line > 1050 && far_line <= 1057, "points reach %g pixels, lines %g", far_point, far_line);
+    if (g_card.tnl_coord_max < 1e30f)
+        check(beyond <= 0.01f && far_point > -g_card.tnl_coord_min - 0.01f, "device range: %g beyond it, points reach %g", beyond, far_point);
+    else
+        check(far_point > 2040 && far_point <= 2049 && far_line > 1050 && far_line <= 1057, "points reach %g pixels, lines %g", far_point, far_line);
     printf("range: filled polygons, lines and points reach %g, %g and %g pixels beyond the target\n", far_fill, far_line, far_point);
 }
 
@@ -1267,6 +1274,10 @@ int main(int argc, char** argv) {
         test_slices(fo, rounds);
         test_copies(fo);
         test_validation(fo, rounds * 40);
+        // a rasterizer with a range of coordinates just beyond the target: tnl cuts to it, the pictures stay the same
+        g_card.tnl_coord_min = -1.5f, g_card.tnl_coord_max = static_cast<float>(kW) + 1.5f;
+        test_images(fo, ro, std::max(rounds / 2, 20u), out), test_range(fo, std::max(rounds * 5, 1000u));
+        g_card.tnl_coord_min = -1e30f, g_card.tnl_coord_max = 1e30f;
     }
     if (out) printf("%s", mock::g_kernel.log.c_str());
     printf("FIXED TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);

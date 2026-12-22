@@ -9,6 +9,8 @@
 #include "core/util/bptc.h"
 #include "core/util/etc2.h"
 
+#include <pthread.h>
+
 namespace gpu::sw {
 namespace {
 
@@ -690,6 +692,18 @@ void gather_lane(const TexUnit& u, bool rect, const float c[3], const int8_t off
     }
 }
 
+// The raster and compute workers share a stage: the first one to sample a unit sets it up, the others wait for it
+pthread_mutex_t g_unit_mu = PTHREAD_MUTEX_INITIALIZER;
+const TexUnit& unit_of(TexStage& ts, uint32_t un) {
+    const uint32_t bit = 1u << un;
+    if (!(__atomic_load_n(&ts.ready, __ATOMIC_ACQUIRE) & bit)) {
+        pthread_mutex_lock(&g_unit_mu);
+        if (!(ts.ready & bit)) init_unit(ts, un), __atomic_store_n(&ts.ready, ts.ready | bit, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_unit_mu);
+    }
+    return ts.unit[un];
+}
+
 } // namespace
 
 void tex_stage_init(TexStage& ts, const uint8_t* vram, uint64_t vram_size, const pipe::TexBinding* binds) {
@@ -699,8 +713,7 @@ void tex_stage_init(TexStage& ts, const uint8_t* vram, uint64_t vram_size, const
 void tex_sample(void* stage, const TexReq& q) {
     TexStage& ts = *static_cast<TexStage*>(stage);
     const uint32_t un = q.unit % pipe::kMaxUnits;
-    if (!(ts.ready >> un & 1)) init_unit(ts, un), ts.ready |= 1u << un;
-    const TexUnit& u = ts.unit[un];
+    const TexUnit& u = unit_of(ts, un);
     const Target ti = target_info(q.target);
     Reg& o = *q.dst;
     if (q.op == Op::kTxs) return tex_size(u, ti, q.target, q);
@@ -739,7 +752,9 @@ void tex_sample(void* stage, const TexReq& q) {
                 const float r2 = fm::max(dux * dux + dvx * dvx, duy * duy + dvy * dvy);
                 lod = (r2 > 0.0f ? 0.5f * fm::log2(r2) : -128.0f) + u.samp.lod_bias;
             }
-            const bool lin = (lod <= 0.0f ? u.samp.mag : u.samp.min) == PipeFilter::kLinear;
+            // magnification or minification by the clamped LOD, as select_levels()
+            const float cl = fm::clamp(lod, u.samp.min_lod, u.samp.max_lod);
+            const bool lin = (cl <= 0.0f ? u.samp.mag : u.samp.min) == PipeFilter::kLinear;
             if (auto tfn = reinterpret_cast<detail::jit_rop::Tex2dFn>(u.jit_tex[rect][lin])) {
                 if (u.samp.mip == PipeMipFilter::kNone || u.base_level == u.last_level) {
                     alignas(16) float out4[16];
@@ -748,7 +763,6 @@ void tex_sample(void* stage, const TexReq& q) {
                     __builtin_memcpy(o.v, out4, 64);
                     return;
                 }
-                const float cl = fm::clamp(lod, u.samp.min_lod, u.samp.max_lod);
                 const float max_d = static_cast<float>(u.last_level - u.base_level);
                 if (u.samp.mip == PipeMipFilter::kNearest) {
                     const uint32_t lv_i = u.base_level + static_cast<uint32_t>(fm::clamp(fm::floor(cl + 0.5f), 0.0f, max_d));

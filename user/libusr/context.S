@@ -476,6 +476,100 @@ longjmp:
     br.ret.sptk.many b0
     ;;
 
+#elif defined(__alpha__)
+
+setjmp:
+    stq     $9,  0($16)
+    stq     $10, 8($16)
+    stq     $11, 16($16)
+    stq     $12, 24($16)
+    stq     $13, 32($16)
+    stq     $14, 40($16)
+    stq     $15, 48($16)
+    stq     $26, 56($16)    /* ra */
+    stq     $30, 64($16)    /* sp */
+    stt     $f2, 72($16)
+    stt     $f3, 80($16)
+    stt     $f4, 88($16)
+    stt     $f5, 96($16)
+    stt     $f6, 104($16)
+    stt     $f7, 112($16)
+    stt     $f8, 120($16)
+    stt     $f9, 128($16)
+    clr     $0
+    ret     $31, ($26), 1
+
+longjmp:
+    ldq     $9,  0($16)
+    ldq     $10, 8($16)
+    ldq     $11, 16($16)
+    ldq     $12, 24($16)
+    ldq     $13, 32($16)
+    ldq     $14, 40($16)
+    ldq     $15, 48($16)
+    ldq     $26, 56($16)    /* ra */
+    ldq     $30, 64($16)    /* sp */
+    ldt     $f2, 72($16)
+    ldt     $f3, 80($16)
+    ldt     $f4, 88($16)
+    ldt     $f5, 96($16)
+    ldt     $f6, 104($16)
+    ldt     $f7, 112($16)
+    ldt     $f8, 120($16)
+    ldt     $f9, 128($16)
+    mov     $17, $0
+    cmoveq  $0, 1, $0
+    ret     $31, ($26), 1
+
+#elif defined(__hppa__)
+
+setjmp:
+    stw     %r3,   0(%r26)
+    stw     %r4,   4(%r26)
+    stw     %r5,   8(%r26)
+    stw     %r6,  12(%r26)
+    stw     %r7,  16(%r26)
+    stw     %r8,  20(%r26)
+    stw     %r9,  24(%r26)
+    stw     %r10, 28(%r26)
+    stw     %r11, 32(%r26)
+    stw     %r12, 36(%r26)
+    stw     %r13, 40(%r26)
+    stw     %r14, 44(%r26)
+    stw     %r15, 48(%r26)
+    stw     %r16, 52(%r26)
+    stw     %r17, 56(%r26)
+    stw     %r18, 60(%r26)
+    stw     %r2,  64(%r26)   /* rp */
+    stw     %r30, 68(%r26)   /* sp */
+    bv      %r0(%r2)
+    ldi     0, %r28
+
+longjmp:
+    ldw      0(%r26), %r3
+    ldw      4(%r26), %r4
+    ldw      8(%r26), %r5
+    ldw     12(%r26), %r6
+    ldw     16(%r26), %r7
+    ldw     20(%r26), %r8
+    ldw     24(%r26), %r9
+    ldw     28(%r26), %r10
+    ldw     32(%r26), %r11
+    ldw     36(%r26), %r12
+    ldw     40(%r26), %r13
+    ldw     44(%r26), %r14
+    ldw     48(%r26), %r15
+    ldw     52(%r26), %r16
+    ldw     56(%r26), %r17
+    ldw     60(%r26), %r18
+    ldw     64(%r26), %r2    /* rp */
+    ldw     68(%r26), %r30   /* sp */
+    comib,<> 0, %r25, 1f
+    copy    %r25, %r28
+    ldi     1, %r28
+1:
+    bv,n    %r0(%r2)
+
 #else
 #error "setjmp of this architecture"
 #endif
