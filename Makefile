@@ -226,8 +226,9 @@ else ifeq ($(ARCH),ia64)
   RIVR_TARGET := ia64-krnl
   QEMU        ?= /tmp/qemu-ia64-build/qemu-system-ia64
   QEMUFLAGS   := -machine ia64-vpc -smp 2 -nographic -m 256M $(if $(wildcard /usr/share/qemu),-L /usr/share/qemu) \
-                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 -device ide-hd,drive=hd0,bus=ide.0 \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 -device scsi-hd,drive=hd0 \
                  -nic user,model=e1000
+  HAL_PLATFORM_FLAGS += -DKRNL_CMDLINE=\"$(CMDLINE)\"
 else
   $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc, sparc64, ia64)
 endif

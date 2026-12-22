@@ -888,6 +888,9 @@ extern "C" [[noreturn]] void hal_main(uint64_t efi_rsdp, uint64_t efi_mem_top) {
         .arch_name = "ia64",
         .platform_name = "vpc",
         .call_frame = 16,
+#ifdef KRNL_CMDLINE
+        .cmdline = KRNL_CMDLINE[0] ? KRNL_CMDLINE : nullptr,
+#endif
     };
 
     kern_main(ops, boot);
