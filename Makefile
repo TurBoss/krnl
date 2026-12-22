@@ -2434,10 +2434,12 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_parhelia_parhelia_display.o \
 	$(USER_DIR)/fb_parhelia_parhelia_2d.o \
 	$(USER_DIR)/fb_parhelia_parhelia_3d.o \
+	$(USER_DIR)/fb_parhelia_parhelia_shader.o \
 	$(USER_DIR)/fb_m9x.o \
 	$(USER_DIR)/fb_m9x_m9x_display.o \
 	$(USER_DIR)/fb_m9x_m9x_2d.o \
 	$(USER_DIR)/fb_m9x_m9x_3d.o \
+	$(USER_DIR)/fb_m9x_m9x_shader.o \
 	$(USER_DIR)/fb_i128.o \
 	$(USER_DIR)/fb_i128_i128_display.o \
 	$(USER_DIR)/fb_i128_i128_2d.o \
@@ -2446,6 +2448,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_radeon_radeon_display.o \
 	$(USER_DIR)/fb_radeon_radeon_2d.o \
 	$(USER_DIR)/fb_radeon_radeon_3d.o \
+	$(USER_DIR)/fb_verite.o \
+	$(USER_DIR)/fb_verite_verite_display.o \
+	$(USER_DIR)/fb_verite_verite_2d.o \
+	$(USER_DIR)/fb_verite_verite_3d.o \
 	$(USER_DIR)/fb_r300.o \
 	$(USER_DIR)/fb_r300_r300_display.o \
 	$(USER_DIR)/fb_r300_r300_2d.o \
@@ -2697,6 +2703,14 @@ $(USER_DIR)/fb_radeon.o: gpu/drivers/ati-radeon/driver.cc $(RADEON_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_radeon_%.o: gpu/drivers/ati-radeon/%.cc $(RADEON_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+VERITE_HDRS := $(wildcard gpu/drivers/rendition-verite/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/firmware.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_verite.o: gpu/drivers/rendition-verite/driver.cc $(VERITE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_verite_%.o: gpu/drivers/rendition-verite/%.cc $(VERITE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 

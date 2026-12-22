@@ -496,17 +496,9 @@ struct NfsClient {
         cid[clen] = '\0';
         if (clen == 0) { close_tcp(ring); return false; }
 
-        char ctl_path[64]{};
-        size_t p = usr::append_str(ctl_path, 0, "/dev/net/tcp/");
-        p = usr::append_str(ctl_path, p, cid);
-        p = usr::append_str(ctl_path, p, "/ctl");
-        ctl_path[p] = '\0';
-
-        char data_path[64]{};
-        p = usr::append_str(data_path, 0, "/dev/net/tcp/");
-        p = usr::append_str(data_path, p, cid);
-        p = usr::append_str(data_path, p, "/data");
-        data_path[p] = '\0';
+        char ctl_path[64], data_path[64];
+        (void)usr::fmt_buf(ctl_path, "/dev/net/tcp/%s/ctl", cid);
+        (void)usr::fmt_buf(data_path, "/dev/net/tcp/%s/data", cid);
 
         ctl_fd = open_retry(ring, ctl_path, abi::kOpenRead | abi::kOpenWrite);
         if (ctl_fd < 0) { close_tcp(ring); return false; }
@@ -528,14 +520,8 @@ struct NfsClient {
         const uint16_t lport = next_priv_port;
         next_priv_port = (next_priv_port < 1019u) ? static_cast<uint16_t>(next_priv_port + 1u) : 700u;
 
-        char cmd[96]{};
-        p = usr::append_str(cmd, 0, "connect ");
-        p = usr::append_str(cmd, p, ip);
-        p = usr::append_str(cmd, p, "!");
-        p = usr::append_str(cmd, p, port);
-        p = usr::append_str(cmd, p, "!");
-        p = usr::append_uint(cmd, p, lport);
-        cmd[p] = '\0';
+        char cmd[96];
+        const size_t p = usr::fmt_buf(cmd, "connect %s!%s!%u", ip, port, static_cast<unsigned>(lport));
         for (size_t i = 0; i < p; ++i) g_tcp_shm_buf[2048u + i] = static_cast<uint8_t>(cmd[i]);
 
         abi::Sqe wsqe = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(ctl_fd),
@@ -1509,61 +1495,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = abi::kErrInval;
                 } else {
                     // labels, 16 numbers of up to 20 digits, the address, export and error strings
-                    char out[256 + 16 * 20 + sizeof(g_nfs.owner) + sizeof(g_nfs.server_ip) + sizeof(g_nfs.server_port) + sizeof(g_nfs.export_path)]{};
-                    size_t p = 0;
-                    p = usr::append_str(out, p, "mounted=");
-                    p = usr::append_uint(out, p, g_nfs.mounted ? 1u : 0u);
+                    char out[256 + 16 * 20 + sizeof(g_nfs.owner) + sizeof(g_nfs.server_ip) + sizeof(g_nfs.server_port) + sizeof(g_nfs.export_path)];
+                    size_t p = usr::fmt_buf(out, "mounted=%u", g_nfs.mounted ? 1u : 0u);
                     if (g_nfs.mounted) {
-                        p = usr::append_str(out, p, " server=");
-                        p = usr::append_str(out, p, g_nfs.server_ip);
-                        p = usr::append_str(out, p, ":");
-                        p = usr::append_str(out, p, g_nfs.server_port);
-                        p = usr::append_str(out, p, " export=");
-                        p = usr::append_str(out, p, g_nfs.export_path);
+                        p = usr::fmt_append(out, p, " server=%s:%s export=%s",
+                                            g_nfs.server_ip, g_nfs.server_port, g_nfs.export_path);
                     }
-                    p = usr::append_str(out, p, " rpcs=");
-                    p = usr::append_uint(out, p, g_nfs.rpc_count);
-                    p = usr::append_str(out, p, " rahit=");
-                    p = usr::append_uint(out, p, g_nfs.ra_hits);
-                    p = usr::append_str(out, p, " rafill=");
-                    p = usr::append_uint(out, p, g_nfs.ra_fills);
-                    p = usr::append_str(out, p, " txsleep=");
-                    p = usr::append_uint(out, p, g_nfs.tx_sleeps);
-                    p = usr::append_str(out, p, " rxsleep=");
-                    p = usr::append_uint(out, p, g_nfs.rx_sleeps);
-                    p = usr::append_str(out, p, " wr=");
-                    p = usr::append_uint(out, p, g_nfs.wr_calls);
-                    p = usr::append_str(out, p, " wrmax=");
-                    p = usr::append_uint(out, p, g_nfs.wr_max);
-                    p = usr::append_str(out, p, " wrinval=");
-                    p = usr::append_uint(out, p, g_nfs.wr_inval);
-                    p = usr::append_str(out, p, " maxwr=");
-                    p = usr::append_uint(out, p, static_cast<uint32_t>(g_nfs.max_nfs_write));
-                    p = usr::append_str(out, p, " tcpshm=");
-                    p = usr::append_uint(out, p, g_tcp_shm_bytes);
-                    p = usr::append_str(out, p, " srvreq=");
-                    p = usr::append_uint(out, p, g_nfs.srv_max_req);
-                    p = usr::append_str(out, p, " srvresp=");
-                    p = usr::append_uint(out, p, g_nfs.srv_max_resp);
-                    p = usr::append_str(out, p, " wrlast=");
-                    p = usr::append_uint(out, p, static_cast<uint32_t>(g_nfs.wr_last));
-                    p = usr::append_str(out, p, " wrsent=");
-                    p = usr::append_uint(out, p, g_nfs.wr_sent);
-                    p = usr::append_str(out, p, " owner=");
-                    p = usr::append_str(out, p, g_nfs.owner);
-                    p = usr::append_str(out, p, " recov=");
-                    p = usr::append_uint(out, p, g_nfs.recoveries);
-                    p = usr::append_str(out, p, " recov_st=");
-                    p = usr::append_uint(out, p, g_nfs.recov_status);
-                    p = usr::append_str(out, p, " stale=");
-                    p = usr::append_uint(out, p, g_nfs.stale_replies);
-                    p = usr::append_str(out, p, " delays=");
-                    p = usr::append_uint(out, p, g_nfs.delays);
-                    p = usr::append_str(out, p, " err=");
-                    p = usr::append_str(out, p, g_nfs.last_err);
-                    p = usr::append_str(out, p, " st=");
-                    p = usr::append_uint(out, p, g_nfs.last_status);
-                    p = usr::append_str(out, p, "\n");
+                    p = usr::fmt_append(
+                        out, p,
+                        " rpcs=%u rahit=%u rafill=%u txsleep=%u rxsleep=%u wr=%u wrmax=%u wrinval=%u maxwr=%u"
+                        " tcpshm=%u srvreq=%u srvresp=%u wrlast=%u wrsent=%u owner=%s recov=%u recov_st=%u"
+                        " stale=%u delays=%u err=%s st=%u\n",
+                        g_nfs.rpc_count, g_nfs.ra_hits, g_nfs.ra_fills, g_nfs.tx_sleeps, g_nfs.rx_sleeps,
+                        g_nfs.wr_calls, g_nfs.wr_max, g_nfs.wr_inval, static_cast<unsigned>(g_nfs.max_nfs_write),
+                        g_tcp_shm_bytes, g_nfs.srv_max_req, g_nfs.srv_max_resp, static_cast<unsigned>(g_nfs.wr_last),
+                        g_nfs.wr_sent, g_nfs.owner, g_nfs.recoveries, g_nfs.recov_status,
+                        g_nfs.stale_replies, g_nfs.delays, g_nfs.last_err, g_nfs.last_status);
                     size_t start = 0;
                     const size_t n = usr::read_window(p, msg.file_offset, msg.len, &start);
                     for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = out[start + i];

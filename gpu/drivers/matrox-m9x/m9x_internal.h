@@ -134,6 +134,58 @@ constexpr uint32_t kVgaMiscNative       = 0x68u;
 constexpr uint32_t kHmcDdcRequest       = 1u << 29;
 constexpr uint32_t kHmcDdcGrant         = 1u << 1;
 
+// External DisplayPort transmitter I2C pages & registers (from m9_dp.h / m9_reg.h)
+constexpr uint8_t  kDpI2cAddrPage0      = 0x39u; // Main page (0x72 >> 1)
+constexpr uint8_t  kDpI2cAddrPage3      = 0x3Du; // Page 3    (0x7A >> 1)
+constexpr uint8_t  kDpTxMain            = 0x05u;
+constexpr uint8_t  kDpTxGate            = 0x08u;
+constexpr uint8_t  kDpTxGateOn          = 0x00u;
+constexpr uint8_t  kDpTxStatus          = 0x0Du;
+constexpr uint8_t  kDpTxEvent           = 0x0Eu;
+constexpr uint8_t  kDpTxFault           = 0x0Fu;
+constexpr uint8_t  kDpCapMaxRate        = 0x51u;
+constexpr uint8_t  kDpCapMaxLanes       = 0x52u;
+constexpr uint8_t  kDpDongle            = 0x5Cu;
+constexpr uint8_t  kDpLinkBw            = 0x5Du;
+constexpr uint8_t  kDpLaneCount         = 0x5Eu;
+constexpr uint8_t  kDpTrain             = 0x5Fu;
+constexpr uint8_t  kDpPattern           = 0x60u;
+constexpr uint8_t  kDpAuxAddr0          = 0x7Du;
+constexpr uint8_t  kDpAuxAddr1          = 0x7Eu;
+constexpr uint8_t  kDpAuxCmd            = 0x7Fu;
+constexpr uint8_t  kDpAuxLen            = 0x80u;
+constexpr uint8_t  kDpAuxWdata          = 0x81u;
+constexpr uint8_t  kDpAuxRdata          = 0x82u;
+constexpr uint8_t  kDpAuxGo             = 0x83u;
+constexpr uint8_t  kDpAuxReply          = 0x84u;
+constexpr uint8_t  kDpStatus            = 0x8Du;
+constexpr uint8_t  kDpStatusSel         = 0x8Fu;
+constexpr uint8_t  kDpArmA              = 0xAAu;
+constexpr uint8_t  kDpArmB              = 0xACu;
+constexpr uint8_t  kDpRateRbr           = 0x06u; // 1.62 Gbps
+constexpr uint8_t  kDpRateHbr           = 0x0Au; // 2.7 Gbps
+
+constexpr uint32_t kKindLinear          = 0x00u;
+constexpr uint32_t kKindSmallTile       = 0x01u;
+constexpr uint32_t kKindLargeTile       = 0x21u;
+
+// M9x transition framing constants (from m9_hw_encode.h)
+constexpr uint32_t kE6Step              = 0x00000003u;
+constexpr uint32_t kE6RangeOpen         = 0x42000000u;
+constexpr uint32_t kTransitionEnd       = 0x38000000u;
+constexpr uint32_t kTransitionPublish   = 0x40004000u;
+constexpr uint32_t kTransitionRecord    = 0x0C000000u;
+constexpr uint32_t kTransitionOpen      = 0x60600060u;
+constexpr uint32_t kTransitionResume    = 0x604FFF9Fu;
+constexpr uint32_t kTransitionFirst     = 0x2C000002u;
+constexpr uint32_t kTransitionNext      = 0x2C000000u;
+constexpr uint32_t kTransitionLength    = 0x49D00000u;
+constexpr uint32_t kTransitionStart     = 0x08000000u;
+constexpr uint32_t kDrawNumericHdr      = 0x23000001u;
+constexpr uint32_t kDrawIndexed16Hdr    = 0x25000001u;
+constexpr uint32_t kStencilA9Off        = 0x00000000u;
+constexpr uint32_t kStencilAaOff        = 0x00000000u;
+
 // ---------------------------------------------------------------------------
 // M9x command packet encoder (from m9_hw_encode.h)
 // ---------------------------------------------------------------------------
@@ -257,6 +309,11 @@ struct M9xDev {
     uint32_t           cursor_hot_x = 0;
     uint32_t           cursor_hot_y = 0;
 
+    bool               dp_present = false;
+    bool               dp_trained = false;
+    uint8_t            dp_rate = 0;
+    uint8_t            dp_lanes = 0;
+
     EdidModeInfo       edid_info{};
     i2c::BitBang       ddc{};
 };
@@ -270,14 +327,19 @@ bool cmd_submit(M9xDev& d, bool wait);
 bool engine_init(M9xDev& d);
 bool engine_wait_idle(M9xDev& d);
 
-// Display / KMS / Cursor (m9x_display.cc)
+// Display / KMS / Cursor / DisplayPort (m9x_display.cc)
 void display_init(M9xDev& d);
+bool dp_train(M9xDev& d, uint32_t pixel_khz);
 bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth);
 bool hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
 bool hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y);
 bool hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible);
 
-// 2D accel (m9x_2d.cc)
+// 2D accel & tiled upload/readback (m9x_2d.cc)
+bool hw_write_tiled(M9xDev& d, uint32_t dst_vram, uint32_t desc0, uint32_t desc1,
+                    uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t src_vram, uint32_t src_bytes);
+bool hw_read_tiled(M9xDev& d, uint32_t src_vram, uint32_t desc0, uint32_t desc1,
+                   uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t dst_bus, uint32_t dst_bytes);
 bool hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                   uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb);
 bool hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
@@ -293,5 +355,11 @@ bool hw_fence_passed(FbDev* self, uint64_t token);
 void pipe_caps(FbDev* self, abi::PipeCaps& caps);
 bool pipe_clear(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Clear& clear);
 bool draw_tris(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch);
+
+// Programmable VS & FS shaders (m9x_shader.cc)
+gpu::pipe::Shader* pipe_shader_create(FbDev* self, const gpu::shader::Module& ir);
+void pipe_shader_destroy(FbDev* self, gpu::pipe::Shader* sh);
+bool pipe_draw_supported(FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Draw& draw);
+bool pipe_draw(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw);
 
 } // namespace fb::m9x
