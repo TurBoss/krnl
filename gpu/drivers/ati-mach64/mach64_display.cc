@@ -49,11 +49,6 @@ uint32_t depth_of_pix_width(uint32_t pw) {
     return pw == 2u ? 8u : pw == 3u ? 15u : pw == 4u ? 16u : pw == 5u ? 24u : pw == 6u ? 32u : 0u;
 }
 
-uint32_t expand(uint32_t v, uint32_t bits) {
-    v <<= 8u - bits;
-    return v | v >> bits;
-}
-
 // The DAC as TrueColor ramps at 8 bpp, else gamma identity at the entries the depth indexes
 void load_dac(Mach64Dev* m, uint32_t depth) {
     const uintptr_t mmio = m->mmio;
@@ -61,18 +56,10 @@ void load_dac(Mach64Dev* m, uint32_t depth) {
     w8(mmio, kRegDacRegs + 2, 0xff);
     w8(mmio, kRegDacRegs + 0, 0);
     for (uint32_t i = 0; i < 256u; ++i) {
-        uint32_t r = i, g = i, b = i;
-        if (depth == 8) {
-            const uint32_t c = rgb332_palette(i);
-            r = c >> 16 & 0xffu, g = c >> 8 & 0xffu, b = c & 0xffu;
-        } else if (depth == 15) {
-            r = g = b = expand(i >> 3, 5);
-        } else if (depth == 16) {
-            r = b = expand(i >> 3, 5), g = expand(i >> 2, 6);
-        }
-        w8(mmio, kRegDacRegs + 1, static_cast<uint8_t>(r));
-        w8(mmio, kRegDacRegs + 1, static_cast<uint8_t>(g));
-        w8(mmio, kRegDacRegs + 1, static_cast<uint8_t>(b));
+        const uint32_t c = dac_ramp(depth, i);
+        w8(mmio, kRegDacRegs + 1, static_cast<uint8_t>(c >> 16));
+        w8(mmio, kRegDacRegs + 1, static_cast<uint8_t>(c >> 8));
+        w8(mmio, kRegDacRegs + 1, static_cast<uint8_t>(c));
     }
 }
 
@@ -237,7 +224,7 @@ bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) {
     auto* m = reinterpret_cast<Mach64Dev*>(self);
     if (!(self->depths & depth_bit(depth)) || !width || !height || m->base.hw_lost) return false;
     const uint32_t bpp = depth_bpp(depth), pitch_px = (width + 7u) & ~7u, pitch = pitch_px * bpp / 8u;
-    if (static_cast<uint64_t>(pitch) * height > m->base.vram_bytes - 4096u || pitch_px > kMaxPitch) return false;
+    if (static_cast<uint64_t>(pitch) * height > m->base.vram_bytes || pitch_px > kMaxPitch) return false;
     const uintptr_t mmio = m->mmio;
     Display d = m->disp;
     if (m->panel) {
@@ -402,7 +389,7 @@ bool adopt_boot_mode(Mach64Dev* m) {
     if (boot && (bi.width != d.mode.hdisplay || bi.height != d.mode.vdisplay || depth_bpp(depth) != bi.bpp)) {
         if (!m->panel) return false;
     }
-    if (static_cast<uint64_t>(pitch) * d.mode.vdisplay > m->base.vram_bytes - 4096u || !pitch) return false;
+    if (static_cast<uint64_t>(pitch) * d.mode.vdisplay > m->base.vram_bytes || !pitch) return false;
     apply_screen(m, d.mode.hdisplay, d.mode.vdisplay, depth, pitch);
     write_off_pitch(m, 0);
     if (m->ring)
