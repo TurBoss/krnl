@@ -32,9 +32,9 @@ uint32_t fifo_delay_300(const vga::Io& v, uint32_t mclk, uint32_t vclk, uint32_t
     return num / den + (num % den ? 1u : 0u);
 }
 
-void fifo_300(const vga::Io& v, uint32_t vclk_mhz, uint32_t bpp) {
+void fifo_300(const vga::Io& v, uint32_t vclk_mhz, uint32_t depth) {
     static constexpr uint16_t kMclk300[8] = {125, 125, 125, 100, 100, 100, 100, 100}; // SiS300_MCLKData_300 by SR3A
-    const uint32_t colorth = bpp <= 8 ? 1u : bpp <= 16 ? 2u : 4u;
+    const uint32_t colorth = depth <= 8 ? 1u : depth <= 16 ? 2u : 4u;
     const uint32_t mclk = kMclk300[v.sr(0x3a) & 7u];
     v.sr_rmw(0x16, 0x3c, u8(v.cr(0x35) & 0xc3u));
     uint32_t b = fifo_delay_300(v, mclk, vclk_mhz, colorth, true);
@@ -131,15 +131,15 @@ bool vclk_compute(uint32_t khz, Vclk& out) {
     return true;
 }
 
-uint8_t sr06_depth(Gen g, uint32_t bpp) {
-    // 6326: linear and enhanced mode plus 15/16/24 bpp (sis_vga.c SISInit); 300/315: ModeType - ModeVGA << 2 | 2
-    if (g == Gen::k6326) return bpp == 8 ? 0x82 : bpp == 15 ? 0x86 : bpp == 16 ? 0x8a : bpp == 24 ? 0x92 : 0;
-    return bpp == 8 ? 0x02 : bpp == 15 ? 0x06 : bpp == 16 ? 0x0a : bpp == 32 ? 0x12 : 0;
+uint8_t sr06_depth(Gen g, uint32_t depth) {
+    // 6326: linear and enhanced mode plus 15/16/24 depth (sis_vga.c SISInit); 300/315: ModeType - ModeVGA << 2 | 2
+    if (g == Gen::k6326) return depth == 8 ? 0x82 : depth == 15 ? 0x86 : depth == 16 ? 0x8a : depth == 24 ? 0x92 : 0;
+    return depth == 8 ? 0x02 : depth == 15 ? 0x06 : depth == 16 ? 0x0a : depth == 32 ? 0x12 : 0;
 }
 
-bool crt1_compute(Gen g, const modes::ModeTiming& m, uint32_t bpp, uint32_t pitch, Crt1& c) {
+bool crt1_compute(Gen g, const modes::ModeTiming& m, uint32_t depth, uint32_t pitch, Crt1& c) {
     c = Crt1{};
-    c.sr06 = sr06_depth(g, bpp);
+    c.sr06 = sr06_depth(g, depth);
     if (!c.sr06 || (m.flags & modes::kModeInterlace) || (pitch & 7u) || (pitch >> 3) > 0xfffu || m.vsync_start < 1 ||
         m.vsync_end < 1)
         return false;
@@ -170,17 +170,17 @@ bool crt1_compute(Gen g, const modes::ModeTiming& m, uint32_t bpp, uint32_t pitc
                 bit(v.vblank_end, 8, 4) | bit(m.vsync_end, 4, 5)); // the vendor takes bit 4 of the unadjusted sync end
     c.sr0b = u8(bits2(v.htotal, 8, 0) | bits2(v.hdisplay, 8, 2) | bits2(v.hblank_start, 8, 4) | bits2(v.hsync_start, 8, 6));
     c.sr0c = u8(bits2(v.hblank_end, 6, 0) | bit(v.hsync_end, 5, 2));
-    const uint8_t wide = bpp == 8 ? 0 : m.hdisplay >= 1600 ? 0x60 : m.hdisplay >= 640 ? 0x40 : 0;
+    const uint8_t wide = depth == 8 ? 0 : m.hdisplay >= 1600 ? 0x60 : m.hdisplay >= 640 ? 0x40 : 0;
     c.sr0e = u8(wide | ((c.offset >> 8) & 0x0fu));
     const uint32_t unit = static_cast<uint32_t>(c.offset) << 5;
     c.sr10 = u8((unit >> 8) + 1 + ((unit & 0xff) ? 1 : 0));
     return true;
 }
 
-bool crt1_set_mode(const vga::Io& v, Gen g, const modes::ModeTiming& m, uint32_t bpp, uint32_t pitch) {
+bool crt1_set_mode(const vga::Io& v, Gen g, const modes::ModeTiming& m, uint32_t depth, uint32_t pitch) {
     Crt1 c;
     Vclk clk;
-    if (g == Gen::k6326 || !crt1_compute(g, m, bpp, pitch, c) || !vclk_compute(m.clock, clk)) return false;
+    if (g == Gen::k6326 || !crt1_compute(g, m, depth, pitch, c) || !vclk_compute(m.clock, clk)) return false;
     const uint32_t mhz = m.clock / 1000u + 1u; // CSRClock
 
     // Sequencer, misc, CRTC, attribute and graphics of ExtVGATable (init.h entry 0x0f), display off
@@ -223,7 +223,7 @@ bool crt1_set_mode(const vga::Io& v, Gen g, const modes::ModeTiming& m, uint32_t
     v.sr(0x2c, vclk_den(clk, true));
     v.sr(0x2d, g == Gen::k315 ? 0x01 : 0x80);
 
-    if (g == Gen::k300) fifo_300(v, mhz, bpp);
+    if (g == Gen::k300) fifo_300(v, mhz, depth);
     else if (g == Gen::k315) fifo_315(v);
 
     // Mode registers (SiS_SetCRT1ModeRegs)
@@ -249,7 +249,7 @@ bool crt1_set_mode(const vga::Io& v, Gen g, const modes::ModeTiming& m, uint32_t
     v.sr_rmw(0x07, is_300(g) ? 0xfc : 0xf8, dac);
     if (g == Gen::k315) v.cr(0x52, (v.cr(0x31) & 0x40) ? 0x2c : 0x6c);
 
-    dac_ramp(v);
+    dac_load(v, g, depth);
     v.wait_vretrace();
     v.screen_off(false);
     return true;
@@ -268,11 +268,16 @@ void crt1_set_start(const vga::Io& v, Gen g, uint32_t offset) {
     if (g == Gen::k315) v.sr_rmw(0x37, 0xfe, u8((base >> 24) & 1));
 }
 
-void dac_ramp(const vga::Io& v) {
+void dac_load(const vga::Io& v, Gen g, uint32_t depth) {
     v.wr(vga::kPelMask, 0xff);
+    if (g == Gen::k6326) v.sr_rmw(0x07, 0xfb, depth == 8 ? 0x04 : 0);
+    else if (depth != 8) return;
     uint8_t rgb[3 * 64];
     for (uint32_t part = 0; part < 4; ++part) {
-        for (uint32_t i = 0; i < 64; ++i) rgb[i * 3] = rgb[i * 3 + 1] = rgb[i * 3 + 2] = u8((part * 64 + i) >> 2);
+        for (uint32_t i = 0; i < 64; ++i) {
+            const uint32_t k = part * 64 + i, c = gpu::fmt2d_expand_rgb(abi::Fmt2d::kRgb332, k);
+            for (uint32_t n = 0; n < 3; ++n) rgb[i * 3 + n] = depth == 8 ? u8((c >> (16 - 8 * n) & 0xff) >> 2) : u8(k);
+        }
         v.dac(u8(part * 64), rgb, 64);
     }
 }
