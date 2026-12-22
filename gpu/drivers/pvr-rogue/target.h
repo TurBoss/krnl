@@ -317,6 +317,7 @@ enum : uint32_t {
     kTexFmtU16 = 9u,
     kTexFmtF16 = 11u,
     kTexFmtU8U8U8U8 = 12u,
+    kTexFmtA2R10G10B10 = 14u,
     kTexFmtU16U16 = 15u,
     kTexFmtF16F16 = 17u,
     kTexFmtF32 = 18u,

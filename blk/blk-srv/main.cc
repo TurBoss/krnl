@@ -536,7 +536,32 @@ void register_device(blk::BlkDev* dev) {
     }
 }
 
+// Scan non-LVM physical disks and partitions for new LVM2 logical volumes (safe to call on hot-plug).
+void probe_lvm2() {
+    if (g_disks.empty()) return;
+    usr::Vec<blk::PvSource> pvs;
+    usr::Vec<const char*> existing;
+    for (const Disk* d : g_disks) {
+        if (!d->dev || !d->dev->sectors) continue;
+        if (blk::is_lvm_dev(d->dev)) {
+            if (d->dev->name) (void)existing.push(d->dev->name);
+            continue;
+        }
+        const uint32_t ss = d->sector_size();
+        (void)pvs.push(blk::PvSource{d->dev, 0, d->dev->sectors, ss});
+        for (const blk::Partition& p : d->parts) {
+            (void)pvs.push(blk::PvSource{d->dev, p.start, p.count, ss});
+        }
+    }
+    if (pvs.empty()) return;
+    usr::Vec<blk::BlkDev*> lvs;
+    if (blk::discover_lvm2(g_ring, pvs.data(), pvs.size(), lvs, existing.data(), existing.size()) > 0) {
+        for (blk::BlkDev* lv : lvs) register_device(lv);
+    }
+}
+
 void poll_slots() {
+    bool added = false;
     for (Slot& slot : g_slots) {
         if (slot.detached) continue;
         Disk* disk = find_disk(slot.number);
@@ -545,8 +570,10 @@ void poll_slots() {
         if (!disk && ready) {
             if (slot.number == kUnnumbered) slot.number = next_number();
             add_disk(slot.dev, nullptr, slot.number);
+            added = true;
         }
     }
+    if (added) probe_lvm2();
 }
 
 // Takes up the USB disks that were plugged in or out since the last look; a scan finds every disk that is not in use.
@@ -564,11 +591,13 @@ bool update_disks(bool scan) {
         if (d->dev && d->dev->usb_id && !blk::usb_disk_present(d->dev)) remove_disk(d);
         else ++i;
     }
+    const bool added = devs.size() > known;
     for (size_t i = known; i < devs.size(); ++i) register_device(devs[i]);
     if (scan) {
         for (Slot& slot : g_slots) slot.detached = false;
         poll_slots();
     }
+    if (added || scan) probe_lvm2();
     return true;
 }
 
@@ -702,12 +731,24 @@ int32_t read_ctl(const abi::IpcMsg& msg) {
     return t.s("\n").read(msg);
 }
 
-// "detach blk<n>", "scan", "optical <n> <cmd>", or sync all disks.
+// "detach blk<n>", "scan", "lvm resync", "lvm scan", "optical <n> <cmd>", or sync all disks.
 int32_t write_ctl(const abi::IpcMsg& msg) {
-    static constexpr char kDetach[] = "detach blk", kScan[] = "scan", kOptical[] = "optical ";
+    static constexpr char kDetach[] = "detach blk", kScan[] = "scan", kOptical[] = "optical ",
+                          kLvmResync[] = "lvm resync", kLvmScan[] = "lvm scan";
     constexpr size_t kPrefix = sizeof(kDetach) - 1u;
     const auto len = static_cast<int32_t>(msg.len);
     const char* text = msg.shm_id ? client_data(msg) : msg.len <= sizeof(msg.data) ? msg.data : nullptr;
+    if (text && msg.len >= sizeof(kLvmResync) - 1u && __builtin_memcmp(text, kLvmResync, sizeof(kLvmResync) - 1u) == 0) {
+        bool ok = true;
+        for (Disk* d : g_disks) {
+            if (d->dev && blk::is_lvm_dev(d->dev)) ok = blk::resync_lvm_lv(d->dev, g_ring) && ok;
+        }
+        return ok ? len : static_cast<int32_t>(abi::kErrIo);
+    }
+    if (text && msg.len >= sizeof(kLvmScan) - 1u && __builtin_memcmp(text, kLvmScan, sizeof(kLvmScan) - 1u) == 0) {
+        probe_lvm2();
+        return len;
+    }
     if (text && msg.len > kPrefix && __builtin_memcmp(text, kDetach, kPrefix) == 0) {
         uint32_t number = 0;
         size_t i = kPrefix;
@@ -945,23 +986,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
     if (fallback) add_disk(nullptr, ram, 0);
     for (blk::BlkDev* dev : devs) register_device(dev);
-
-    // Probe physical disks and partitions for LVM2 volume groups (linear, striped, raid0, raid1).
-    if (!g_disks.empty()) {
-        usr::Vec<blk::PvSource> pvs;
-        for (const Disk* d : g_disks) {
-            if (!d->dev || !d->dev->sectors) continue;
-            const uint32_t ss = d->sector_size();
-            (void)pvs.push(blk::PvSource{d->dev, 0, d->dev->sectors, ss});
-            for (const blk::Partition& p : d->parts) {
-                (void)pvs.push(blk::PvSource{d->dev, p.start, p.count, ss});
-            }
-        }
-        usr::Vec<blk::BlkDev*> lvs;
-        if (blk::discover_lvm2(g_ring, pvs.data(), pvs.size(), lvs) > 0) {
-            for (blk::BlkDev* lv : lvs) register_device(lv);
-        }
-    }
+    probe_lvm2();
 
     static constexpr char kAlias[] = "/disk0", kFirst[] = "/dev/blk0";
     abi::Sqe bind = usr::make_sqe(abi::OpCode::kBind, 0, reinterpret_cast<uintptr_t>(kAlias), sizeof(kAlias) - 1u, 0, 103);
