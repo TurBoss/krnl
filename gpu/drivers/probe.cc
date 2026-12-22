@@ -50,6 +50,11 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {0x3D3Du, 0x07A1u, probe_3dlabs_wildcat_pci}, {0x3D3Du, 0x07A2u, probe_3dlabs_wildcat_pci},
     {0x1091u, 0x07A0u, probe_3dlabs_wildcat_pci},
     {abi::kPciVendVia,    abi::kPciDevViaChrome9Vx900,   probe_via_chrome9_pci},
+    // VIA UniChrome: CLE266, KM400/P4M800, K8M800, PM800, CN700/P4M800 Pro, CX700, P4M890
+    {abi::kPciVendVia, 0x3122u, probe_via_unichrome_pci}, {abi::kPciVendVia, 0x3022u, probe_via_unichrome_pci},
+    {abi::kPciVendVia, 0x7205u, probe_via_unichrome_pci}, {abi::kPciVendVia, 0x3108u, probe_via_unichrome_pci},
+    {abi::kPciVendVia, 0x3118u, probe_via_unichrome_pci}, {abi::kPciVendVia, 0x3344u, probe_via_unichrome_pci},
+    {abi::kPciVendVia, 0x3157u, probe_via_unichrome_pci}, {abi::kPciVendVia, 0x3343u, probe_via_unichrome_pci},
     {abi::kPciVendS3, abi::kPciDevS3Virge, probe_s3_virge_pci},
     {abi::kPciVendS3, abi::kPciDevS3VirgeVx, probe_s3_virge_pci},
     {abi::kPciVendS3, abi::kPciDevS3VirgeDxGx, probe_s3_virge_pci},
@@ -214,6 +219,8 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendDec, abi::kPciDevDecTga, probe_dec_tga_pci}, {abi::kPciVendDec, abi::kPciDevDecTga2, probe_dec_tga_pci},
     // Cirrus Logic CL-GD5465 (Laguna3D)
     {0x1013u, 0x00d6u, probe_cirrus_laguna_pci},
+    // Silicon Motion Lynx3DM / Lynx3DM+ (SM720), Lynx3D (SM820)
+    {0x126fu, 0x0720u, probe_smi_lynx3d_pci}, {0x126fu, 0x0820u, probe_smi_lynx3d_pci},
 };
 
 constexpr PciFbDriverEntry kPciFbDrivers[] = {

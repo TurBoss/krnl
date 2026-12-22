@@ -1237,7 +1237,7 @@ $(USER_DIR)/blk_partitions.o: blk/blk-srv/partitions.cc blk/blk-srv/partitions.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_lvm2.o: blk/blk-srv/lvm2.cc blk/blk-srv/lvm2.h $(BLK_DRV_H) user/common/vec.h user/common/klog.h $(ABI_HDRS)
+$(USER_DIR)/blk_lvm2.o: blk/blk-srv/lvm2.cc blk/blk-srv/lvm2.h $(BLK_DRV_H) user/common/vec.h user/common/klog.h user/common/mem.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -1340,7 +1340,7 @@ $(USER_DIR)/ahci-drv.elf: blk/drivers/ahci/main.cc blk/drivers/rawblk_main.h $(U
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/drivers/ahci/main.cc -o $(USER_DIR)/ahci-drv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ahci-drv.o $(USER_DIR)/blk_ahci.o $(USER_DIR)/scsi_core.o $(USER_LIB)
 
-$(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h blk/blk-srv/partitions.h blk/blk-srv/lvm2.h $(USER_DIR)/blk_partitions.o $(USER_DIR)/blk_lvm2.o user/common/lru_cache.h $(BLK_DRV_H) $(BLK_DRV_OBJS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h user/common/mem.h blk/blk-srv/partitions.h blk/blk-srv/lvm2.h $(USER_DIR)/blk_partitions.o $(USER_DIR)/blk_lvm2.o user/common/lru_cache.h $(BLK_DRV_H) $(BLK_DRV_OBJS) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/blk-srv/main.cc -o $(USER_DIR)/blk-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(USER_DIR)/blk_lvm2.o $(BLK_DRV_OBJS) $(USER_LIB)
@@ -1655,11 +1655,11 @@ $(PIC_DIR)/libc_%.o: user/libc/%.cc $(LIBC_HDRS) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(PIC_DIR)/libusr_mem.o: user/libusr/mem.cc
+$(PIC_DIR)/libusr_mem.o: user/libusr/mem.cc user/common/memops.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 
-$(PIC_DIR)/libusr_alloc.o: user/libusr/alloc.cc
+$(PIC_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h user/common/session.h include/libc/setjmp.h include/usr/usr.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 
@@ -2329,7 +2329,10 @@ GPU_JIT_FLAGS := -DGPU_HAVE_RIVR_JIT=1 -Iinclude/c++ -Iinclude/libc -isystem riv
 # The JIT links libc, so gpu-srv needs CRT startup to initialize TLS before probing.
 $(USER_DIR)/gpu-srv.elf: private USER_CXXFLAGS += -DGPU_LIBC_ENTRY
 
-$(RIVR_JIT_DIR)/%.o: rivr/%.cc
+# A rivr pin change has to rebuild what includes its headers
+RIVR_HDRS := $(wildcard rivr/comp/*.h rivr/codegen/*.h rivr/codegen/*/*.h rivr/front/*.h rivr/front/c/*.h) $(LIBC_HDRS) $(LIBCXX_HEADERS)
+
+$(RIVR_JIT_DIR)/%.o: rivr/%.cc $(RIVR_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(RIVR_JIT_CXXFLAGS) -c $< -o $@
 
@@ -2346,13 +2349,15 @@ RIVR_NATIVE_SRCS     := rivr/comp/main.cc rivr/comp/compile.cc rivr/comp/prelude
 RIVR_NATIVE_OBJS     := $(RIVR_NATIVE_SRCS:rivr/%.cc=$(RIVR_NATIVE_DIR)/%.o)
 RIVR_NATIVE_CXXFLAGS := $(filter-out -DRIVR_NO_FRONT,$(RIVR_JIT_CXXFLAGS)) -DRIVR_HOST_TARGET=\"$(RIVR_TARGET)\"
 
-$(RIVR_NATIVE_DIR)/%.o: rivr/%.cc
+$(RIVR_NATIVE_DIR)/%.o: rivr/%.cc $(RIVR_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(RIVR_NATIVE_CXXFLAGS) -c $< -o $@
 
 $(USER_DIR)/rivr_native.elf: $(RIVR_NATIVE_OBJS) $(filter-out %/comp/compile.o %/codegen/jit.o,$(RIVR_JIT_OBJS)) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(RIVR_NATIVE_OBJS) $(filter-out %/comp/compile.o %/codegen/jit.o,$(RIVR_JIT_OBJS)) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)
+# The objects built with GPU_JIT_FLAGS include the rivr headers, too
+$(USER_DIR)/gpu_shader_jit.o $(USER_DIR)/gpu_sw_pipe_rast_jit.o $(USER_DIR)/gpu_sw_2d_jit.o $(USER_DIR)/fb_common_tnl.o: $(RIVR_HDRS)
 else
 RIVR_JIT_LIB  :=
 GPU_JIT_FLAGS :=
@@ -2552,6 +2557,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_mach64_mach64_display.o \
 	$(USER_DIR)/fb_mach64_mach64_2d.o \
 	$(USER_DIR)/fb_mach64_mach64_3d.o \
+	$(USER_DIR)/fb_unichrome.o \
+	$(USER_DIR)/fb_unichrome_unichrome_display.o \
+	$(USER_DIR)/fb_unichrome_unichrome_2d.o \
+	$(USER_DIR)/fb_unichrome_unichrome_3d.o \
 	$(USER_DIR)/fb_i810.o \
 	$(USER_DIR)/fb_i810_i810_display.o \
 	$(USER_DIR)/fb_i810_i810_2d.o \
@@ -2619,6 +2628,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_laguna_laguna_2d.o \
 	$(USER_DIR)/fb_laguna_laguna_tex.o \
 	$(USER_DIR)/fb_laguna_laguna_3d.o \
+	$(USER_DIR)/fb_lynx3d.o \
+	$(USER_DIR)/fb_lynx3d_lynx3d_display.o \
+	$(USER_DIR)/fb_lynx3d_lynx3d_2d.o \
+	$(USER_DIR)/fb_lynx3d_lynx3d_3d.o \
 	$(USER_DIR)/fb_common_agp.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -2912,6 +2925,14 @@ $(USER_DIR)/fb_mach64_%.o: gpu/drivers/ati-mach64/%.cc $(MACH64_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
+UNICHROME_HDRS := $(wildcard gpu/drivers/via-unichrome/*.h) $(wildcard gpu/drivers/via-common/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h gpu/drivers/common/vga_io.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/pci_client.h
+$(USER_DIR)/fb_unichrome.o: gpu/drivers/via-unichrome/driver.cc $(UNICHROME_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_unichrome_%.o: gpu/drivers/via-unichrome/%.cc $(UNICHROME_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
 I810_HDRS := $(wildcard gpu/drivers/intel-i810/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
 $(USER_DIR)/fb_i810.o: gpu/drivers/intel-i810/driver.cc $(I810_HDRS)
 	@mkdir -p $(dir $@)
@@ -3086,6 +3107,14 @@ $(USER_DIR)/fb_laguna.o: gpu/drivers/cirrus-laguna/driver.cc $(LAGUNA_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_laguna_%.o: gpu/drivers/cirrus-laguna/%.cc $(LAGUNA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+LYNX3D_HDRS := $(wildcard gpu/drivers/smi-lynx3d/*.h) gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/fixed_util.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h gpu/drivers/common/mode.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_lynx3d.o: gpu/drivers/smi-lynx3d/driver.cc $(LYNX3D_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_lynx3d_%.o: gpu/drivers/smi-lynx3d/%.cc $(LYNX3D_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
