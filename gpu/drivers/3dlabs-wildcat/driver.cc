@@ -91,7 +91,9 @@ bool set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) {
     if (d.ucode && (!select_screen(d, 0) || !wait_idle(d))) d.ucode = false;
     FbDev& b = d.base;
     b.width = w, b.height = h, b.pitch = d.layout.pitch * 4;
+    // the display reads the bytes B, G, R, X on every host; 2D colours come as 0x00RRGGBB
     (void)b.set_depth(32);
+    (void)b.set_format(abi::Fmt2d::kXrgb8888);
     b.fb_bytes = size_t{b.pitch} * h;
     // the aperture: BOs are placed by bo_place only
     b.vram_bytes = d.vram_size;
