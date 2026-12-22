@@ -167,3 +167,71 @@ void _Qp_dtoq(long double* to, double x) { *to = double_to_quad(x); }
 }
 
 #endif
+
+#if defined(__SIZEOF_INT128__)
+extern "C" {
+
+namespace {
+union TiWords {
+    __int128 ti;
+    unsigned __int128 uti;
+    struct {
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+        uint64_t hi;
+        uint64_t lo;
+#else
+        uint64_t lo;
+        uint64_t hi;
+#endif
+    } w;
+};
+} // namespace
+
+__int128 __ashlti3(__int128 a, int b) {
+    TiWords u;
+    u.ti = a;
+    const unsigned s = static_cast<unsigned>(b) & 127u;
+    if (s == 0u) return a;
+    if (s >= 64u) {
+        u.w.hi = u.w.lo << (s - 64u);
+        u.w.lo = 0;
+    } else {
+        u.w.hi = (u.w.hi << s) | (u.w.lo >> (64u - s));
+        u.w.lo <<= s;
+    }
+    return u.ti;
+}
+
+__int128 __lshrti3(__int128 a, int b) {
+    TiWords u;
+    u.ti = a;
+    const unsigned s = static_cast<unsigned>(b) & 127u;
+    if (s == 0u) return a;
+    if (s >= 64u) {
+        u.w.lo = u.w.hi >> (s - 64u);
+        u.w.hi = 0;
+    } else {
+        u.w.lo = (u.w.lo >> s) | (u.w.hi << (64u - s));
+        u.w.hi >>= s;
+    }
+    return u.ti;
+}
+
+__int128 __ashrti3(__int128 a, int b) {
+    TiWords u;
+    u.ti = a;
+    const unsigned s = static_cast<unsigned>(b) & 127u;
+    if (s == 0u) return a;
+    const int64_t sh = static_cast<int64_t>(u.w.hi);
+    if (s >= 64u) {
+        u.w.lo = static_cast<uint64_t>(sh >> (s - 64u));
+        u.w.hi = static_cast<uint64_t>(sh >> 63);
+    } else {
+        u.w.lo = (u.w.lo >> s) | (u.w.hi << (64u - s));
+        u.w.hi = static_cast<uint64_t>(sh >> s);
+    }
+    return u.ti;
+}
+
+} // extern "C"
+#endif

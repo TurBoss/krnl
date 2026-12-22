@@ -2894,7 +2894,10 @@ deploy-nfs: all $(USER_DIR)/gltest.elf $(USER_DIR)/glsuite.elf
 	@echo "Deployed $(ARCH) to $(NFS_DIR)/$(ARCH)/"
 
 # libc has to replace heap_ring() and heap_session() of libusr in every program that links both, whatever the order of the libraries.
+# sparc32's ld_sparc32.py emits stripped ELFs without .symtab, so llvm-nm cannot inspect them.
+ifneq ($(ARCH),sparc)
 all: $(BUILD_DIR)/heap-ring.ok
+endif
 $(BUILD_DIR)/heap-ring.ok: $(USER_ELFS) $(EXT2_BIN_ELFS) $(USER_DIR)/fbsuite.elf $(USER_DIR)/glbench.elf $(USER_DIR)/vksuite.elf $(USER_DIR)/vklost.elf $(USER_DIR)/shmbuf.elf
 	@llvm-nm -A $(USER_DIR)/*.elf 2>/dev/null | awk '/ _ZN9krnl_libc6t_selfE$$/ { sub(/: .*/, ""); libc[$$0] = 1 } \
 		/ W _ZN3usr(9heap_ring|12heap_session)Ev$$/ { sub(/: .*/, ""); weak[$$0] = 1 } / T _ZN3usr9heap_ringEv$$/ { ++n } \
