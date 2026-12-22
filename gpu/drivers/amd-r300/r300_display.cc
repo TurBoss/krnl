@@ -5,48 +5,34 @@
 #include "r300_internal.h"
 #include "drivers/amd-common/avivo_display.h"
 #include "drivers/amd-common/ddc_gpio.h"
+#include "drivers/amd-common/legacy_pll.h"
 
 namespace fb::r300 {
 
 
-bool r300_ddc_get_sda(void* ctx) {
-    auto* d = static_cast<R300Dev*>(ctx);
-    return (r32(d, kRegGpioVgaDdc) & (1u << 8)) != 0u;
-}
-
-bool r300_ddc_get_scl(void* ctx) {
-    auto* d = static_cast<R300Dev*>(ctx);
-    return (r32(d, kRegGpioVgaDdc) & (1u << 9)) != 0u;
-}
+namespace {
+uint32_t ddc_read(void* io, uint32_t reg) { return r32(static_cast<const R300Dev*>(io), reg); }
+void ddc_write(void* io, uint32_t reg, uint32_t v) { w32(static_cast<R300Dev*>(io), reg, v); }
+} // namespace
 
 bool r300_probe_edid(R300Dev* d) {
     if (d->is_r500) {
         return amd_common::probe_edid_ddc_gpio(d->mmio, kRegDcGpioDdc1Mask, &d->edid, "avivo DDC1");
     }
+    // legacy GPIO_VGA_DDC: data on pin 0, clock on pin 1
+    amd_common::GpioPinDdc pins{ddc_read, ddc_write, d, static_cast<uint32_t>(kRegGpioVgaDdc), 0, 1};
+    amd_common::gpio_pin_ddc_begin(pins);
     i2c::BitBang ddc;
-    edid_ddc_init(ddc, &kR300DdcOps, d, "r300 DDC");
+    edid_ddc_init(ddc, &amd_common::kGpioPinDdcOps, &pins, "r300 DDC");
     return edid_read(ddc.ad, &d->edid);
 }
 
 void r300_set_legacy_pll(R300Dev* d, uint32_t dotclk_khz) {
     // 27.00 MHz XTAL: pclk = (27000 * fb_div) / (ref_div * post_div)
-    static constexpr uint32_t kPostDivs[]  = {1u, 2u, 4u, 8u, 3u, 6u, 12u};
-    static constexpr uint32_t kPostCodes[] = {0u, 1u, 2u, 3u, 4u, 6u, 7u};
     const uint32_t ref_div = 12u;
-    uint32_t best_fb = 116u, best_code = 2u, best_err = 0xFFFFFFFFu;
-    for (size_t i = 0; i < sizeof(kPostDivs) / sizeof(kPostDivs[0]); ++i) {
-        const uint32_t vco = dotclk_khz * kPostDivs[i];
-        if (vco < 200000u || vco > 500000u) continue;
-        const uint32_t fb = (vco * ref_div + 13500u) / 27000u;
-        if (fb < 4u || fb > 511u) continue;
-        const uint32_t clk = (27000u * fb) / (ref_div * kPostDivs[i]);
-        const uint32_t err = (clk > dotclk_khz) ? (clk - dotclk_khz) : (dotclk_khz - clk);
-        if (err < best_err) {
-            best_err  = err;
-            best_fb   = fb;
-            best_code = kPostCodes[i];
-        }
-    }
+    amd_common::LegacyPll p{116u, 4u, 2u, 0u};
+    (void)amd_common::legacy_ppll(27000u, ref_div, dotclk_khz, 200000u, 500000u, 4u, 511u, p);
+    const uint32_t best_fb = p.fb, best_code = p.code;
 
     w_pll(d, kPllVclkEcpCntl, r_pll(d, kPllVclkEcpCntl) & ~3u);
     w_pll(d, kPllPpllCntl, r_pll(d, kPllPpllCntl) | kPpllReset | kPpllAtomicUpdateEn | kPpllVgaAtomicUpdateEn);

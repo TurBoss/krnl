@@ -29,6 +29,15 @@ constexpr uint32_t depth_bit(uint32_t depth) {
 constexpr uint32_t depth_bpp(uint32_t depth) { return depth == 15 ? 16 : depth; }
 // DAC entry i of an 8 bpp screen as 0x00RRGGBB: the ramps of X11 TrueColor with masks 0xe0, 0x1c, 0x03
 constexpr uint32_t rgb332_palette(uint32_t i) { return gpu::fmt2d_expand_rgb(abi::Fmt2d::kRgb332, i); }
+// DAC entry i of a screen at depth as 0x00RRGGBB: rgb332_palette at 8, at 15 and 16 the ramps of DACs that take each
+// field at the top bits of its index (the 5 or 6 bits replicated below), at 24 and 32 identity
+constexpr uint32_t dac_ramp(uint32_t depth, uint32_t i) {
+    auto rep = [](uint32_t v, uint32_t bits) { return (v >> (8u - bits)) << (8u - bits) | (v >> (8u - bits)) >> (2u * bits - 8u); };
+    if (depth == 8) return rgb332_palette(i);
+    if (depth == 15) return rep(i, 5) * 0x010101u;
+    if (depth == 16) return rep(i, 5) << 16 | rep(i, 6) << 8 | rep(i, 5);
+    return i * 0x010101u;
+}
 
 // Rectangle origin in a linear surface at byte offset off from FbDev::pixels; pitch in bytes.
 struct Area {

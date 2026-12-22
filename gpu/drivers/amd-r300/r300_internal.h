@@ -462,13 +462,9 @@ struct R300Dev {
 };
 
 extern R300Dev g_r300;
-extern const i2c::BitBangOps kR300DdcOps;
 
 void r300_invalidate_cache(R300Dev* d);
 const char* r300_classify(uint16_t dev_id, R300Gen* out_gen);
-void r300_ddc_set_lines(void* ctx, bool sda_hi, bool scl_hi);
-bool r300_ddc_get_sda(void* ctx);
-bool r300_ddc_get_scl(void* ctx);
 bool r300_probe_edid(R300Dev* d);
 void r300_wait_fifo(R300Dev* d, uint32_t entries);
 void r300_flush_caches_mmio(R300Dev* d);
