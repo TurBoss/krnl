@@ -317,6 +317,8 @@ struct Ctx {
     uint32_t view_of(uint32_t i) const { return i < st->views ? i : 0; }
     float dist(const Vtx* v, uint32_t p) const;
     uint64_t outcode(const Vtx* v) const;
+    float line_dist(const Vtx* v, uint32_t p) const;
+    uint64_t line_code(const Vtx* v) const;
     void to_window(Vtx* v) const;
     void shade(const int32_t* slots, const uint32_t* vids, uint32_t n);
     void store_vertex(ip::Machine& m, uint32_t l, Vtx* v, bool alive);

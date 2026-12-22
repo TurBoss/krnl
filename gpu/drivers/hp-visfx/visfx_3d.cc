@@ -323,7 +323,7 @@ uint32_t wrap_code(PipeWrap w, const FbDev* dev) {
 }
 
 uint32_t min_code(const pipe::Sampler& s, bool mips) {
-    const bool lin = s.min == abi::PipeFilter::kLinear;
+    const bool lin = tnl::min_filter(s) == abi::PipeFilter::kLinear; // a level of detail clamped to 0 always magnifies
     if (!mips || s.mip == abi::PipeMipFilter::kNone) return lin ? 1 : 0;
     return s.mip == abi::PipeMipFilter::kNearest ? (lin ? 3 : 2) : (lin ? 5 : 4);
 }

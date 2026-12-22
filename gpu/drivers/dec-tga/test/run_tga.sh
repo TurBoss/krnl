@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 cd "$(dirname "$0")/../../../.." || exit 1
 mkdir -p objs/tga-test
-[ -f rivr/build/librivr.a ] || make -C rivr -j3 build/librivr.a || exit 1
+. scripts/host-rivr.sh
 export TGA_FLAGS="-std=c++20 -O2 -g -Wall -Wextra -fno-rtti -Igpu/drivers/dec-tga/test/shadow -Iinclude -Iuser -Igpu -Ii2c -I. -isystem rivr -isystem rivr/comp -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
 srcs="gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/shader/spirv.cc $(ls gpu/core/shader/glsl/*.cc) gpu/core/util/sw_pipe.cc $(ls gpu/core/util/sw_pipe_*.cc) gpu/core/util/sw_tess.cc gpu/core/util/sw_tex.cc
       gpu/core/util/sw_2d.cc gpu/core/util/sw_2d_jit.cc gpu/core/util/sw_compute.cc gpu/core/util/sw_rast.cc gpu/core/pipe.cc gpu/drivers/common/tnl.cc
