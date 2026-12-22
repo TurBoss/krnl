@@ -5,6 +5,7 @@
 
 #include "core/fixed.h"
 #include "core/shader/fmath.h"
+#include "drivers/3dlabs-common/tex_env.h"
 #include "drivers/3dlabs-permedia/pm_internal.h"
 #include "drivers/common/tnl.h"
 
@@ -407,13 +408,6 @@ bool tex_unit(const PmDev* d, const pipe::TexBinding& tb, uint32_t unit, TexUnit
         if (npot && u.period[a] != 0.0f) note(dev, "repeat of a texture of this size"), u.period[a] = 0.0f, u.wrap[a] = is_pm3(d) ? 3u : kTrmClamp;
     }
     return true;
-}
-
-bool env_is(uint32_t src, uint32_t operand, PipeEnvSrc s, PipeEnvOperand o, uint32_t unit) {
-    const bool tex = s == PipeEnvSrc::kTexture;
-    const bool hit = src == static_cast<uint32_t>(s) || (tex && src == static_cast<uint32_t>(PipeEnvSrc::kTexture0) + unit) ||
-                     (s == PipeEnvSrc::kPrevious && !unit && src == static_cast<uint32_t>(PipeEnvSrc::kPrimary));
-    return hit && operand == static_cast<uint32_t>(o);
 }
 
 // Permedia 2 TextureColorMode of a unit's environment: COPY, DECAL or MODULATE (PRM p.170)
