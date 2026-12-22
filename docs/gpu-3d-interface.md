@@ -513,6 +513,7 @@ are needed for geometry caching.
 | [amd-rdna](amd-rdna.md#continuing-the-driver) | Navi 23 uses the host-addressed pipe with native compute and selected graphics draws |
 | [mali-400](pine-a64-plus.md#scope-of-acceleration) | Utgard compiles selected shared IR vertex programs, bins triangles, interpolates color, tests depth and presents by GPU copy or direct writeback to a flippable frame |
 | intel-xe, intel-gen6 | none |
+| number9-i128 | new: Revolution IV (T2R4), display lists, one texture unit, `draw_tris` |
 
 amd-r300, amd-r600 and intel-i965 have programmable hardware and get the pipe like the other cards with shaders. None of
 them compiles the shader IR today. Their drivers translate fragment programs line by line from TGSI text, without flow
@@ -860,6 +861,9 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   layouts of Mesa.
 - `gpu/drivers/3dfx-voodoo/test/run_voodoo.sh`: the same for Banshee, Voodoo3 and VSA-100. The model reads the command
   FIFO from video memory and reports stale texel cache data, unset VSA-100 combine modes and vertices beyond 12.4.
+- `gpu/drivers/number9-i128/test/run_i128.sh`: the same for the Revolution IV. The model runs the display lists and reports
+  lists that end in a triangle, CPU access to video memory while a list runs, texels that TEX_INV did not fetch, and
+  2D commands with the blender on; mode set, PLL and DDC with an EDID on the model's lines.
 - `gpu/drivers/intel-gen6/test/run_sysmem.sh`: GTT entries, flushes and pages of BOs in system memory, with the addresses, the
   pages or the budget used up.
 

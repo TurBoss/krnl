@@ -8,7 +8,6 @@
 #include "common/memops.h"
 #include "common/ring_client.h"
 #include "common/terminal_input.h"
-#include "parport.h"
 #include "usr/usr.h"
 #include "../../gpu/core/mem.h"
 #include "../../gpu/core/vec.h"
@@ -836,8 +835,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     static constexpr char kCtlPath[]   = "/dev/consctl";
     static constexpr char kPtsPath[]   = "/dev/pts";
-    static constexpr char kLpPath[]    = "/dev/lp0";
-    static constexpr char kLpCtlPath[] = "/dev/lp0ctl";
     static constexpr char kTtyPath[]   = "/dev/tty";
     static constexpr char kPath[]      = "/dev/cons";
     const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
@@ -847,18 +844,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                               reinterpret_cast<uintptr_t>(kPtsPath),
                                                               sizeof(kPtsPath) - 1,
                                                               abi::kServePrefix | abi::kServeTerminal | abi::kServeStreaming | abi::kServePoll, 108));
-    const int32_t ep_lp = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                             reinterpret_cast<uintptr_t>(kLpPath),
-                                                             sizeof(kLpPath) - 1, 0, 111));
-    const int32_t ep_lpctl = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
-                                                                reinterpret_cast<uintptr_t>(kLpCtlPath),
-                                                                sizeof(kLpCtlPath) - 1, 0, 112));
     const int32_t ep_tty = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kTtyPath),
                                                               sizeof(kTtyPath) - 1, abi::kServeTerminal | abi::kServePoll, 114));
-
-    parport::ParPort lp0{};
-    if (dev.io_port != 0) (void)parport::probe(lp0);
 
     // Per-port UART driver instances (/dev/ttyS0..3 and /dev/ttyS0ctl..3ctl).
     // uarts[0] is backed by the primary console UART (/dev/cons; the VFS resolves /dev/tty per process).
@@ -1289,77 +1277,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                        0, 0, reply_status, 103));
                     continue;
                 }
-            }
-            if (static_cast<int32_t>(usr::msg_endpoint(msg)) == ep_lp ||
-                static_cast<int32_t>(usr::msg_endpoint(msg)) == ep_lpctl) {
-                const bool is_ctl = (static_cast<int32_t>(usr::msg_endpoint(msg)) == ep_lpctl);
-                if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-                    if (msg.file_offset > 0) {
-                        reply_status = 0u;
-                    } else if (msg.shm_id == 0 || !client_page || msg.shm_offset > 4096u || msg.len > 4096u - msg.shm_offset) {
-                        reply_status = static_cast<uint32_t>(abi::kErrInval);
-                    } else {
-                        char* base = client_page;
-                        char st[128];
-                        size_t pos = 0;
-                        const uint8_t sr = parport::status(lp0);
-                        pos = usr::append_str(st, pos, "port=0x");
-                        static constexpr char kHex[] = "0123456789abcdef";
-                        st[pos++] = kHex[(lp0.io_base >> 8) & 0xFu];
-                        st[pos++] = kHex[(lp0.io_base >> 4) & 0xFu];
-                        st[pos++] = kHex[lp0.io_base & 0xFu];
-                        pos = usr::append_str(st, pos, " present=");
-                        pos = usr::append_uint(st, pos, lp0.present ? 1u : 0u);
-                        pos = usr::append_str(st, pos, " status=0x");
-                        st[pos++] = kHex[(sr >> 4) & 0xFu];
-                        st[pos++] = kHex[sr & 0xFu];
-                        pos = usr::append_str(st, pos, " busy=");
-                        pos = usr::append_uint(st, pos, (sr & parport::kStatNotBusy) ? 0u : 1u);
-                        pos = usr::append_str(st, pos, " paperout=");
-                        pos = usr::append_uint(st, pos, (sr & parport::kStatPaperOut) ? 1u : 0u);
-                        pos = usr::append_str(st, pos, " select=");
-                        pos = usr::append_uint(st, pos, (sr & parport::kStatSelect) ? 1u : 0u);
-                        pos = usr::append_str(st, pos, " tx=");
-                        pos = usr::append_uint(st, pos, lp0.tx_bytes);
-                        st[pos++] = '\n';
-                        const size_t n = pos < msg.len ? pos : msg.len;
-                        for (size_t i = 0; i < n; ++i) base[msg.shm_offset + i] = st[i];
-                        if (n < msg.len) base[msg.shm_offset + n] = '\0';
-                        reply_status = static_cast<uint32_t>(n);
-                    }
-                } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-                    const char* src = client_page ? client_page + msg.shm_offset : msg.data;
-                    size_t n = msg.len;
-                    if (!client_page && n > sizeof(msg.data)) {
-                        n = sizeof(msg.data);
-                    }
-                    if (!lp0.present) {
-                        reply_status = static_cast<uint32_t>(abi::kErrNoEnt);
-                    } else if (is_ctl) {
-                        if (usr::starts_with(src, n, "reset") || usr::starts_with(src, n, "init")) {
-                            parport::reset(lp0);
-                        } else if (usr::starts_with(src, n, "raw ")) {
-                            uint8_t v = 0;
-                            for (size_t i = 4; i < n; ++i) {
-                                const char c = src[i];
-                                if (c >= '0' && c <= '9') v = static_cast<uint8_t>((v << 4) | (c - '0'));
-                                else if (c >= 'a' && c <= 'f') v = static_cast<uint8_t>((v << 4) | (10 + c - 'a'));
-                                else if (c >= 'A' && c <= 'F') v = static_cast<uint8_t>((v << 4) | (10 + c - 'A'));
-                                else break;
-                            }
-                            parport::write_raw(lp0, v);
-                        }
-                        reply_status = static_cast<uint32_t>(n);
-                    } else if (n > 0) {
-                        const size_t sent = parport::write_spp(lp0, reinterpret_cast<const uint8_t*>(src), n);
-                        reply_status = static_cast<uint32_t>(sent);
-                    }
-                } else {
-                    reply_status = other_op(msg.op);
-                }
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                                   0, 0, reply_status, 113));
-                continue;
             }
             UartPort& u = uart_of(usr::msg_endpoint(msg));
             const bool console = &u == &uarts[0];

@@ -350,7 +350,10 @@ struct Registry {
 
     void ensure_loaded(abi::IoRing& ring) {
         if (!scanned_boot) scan_dir(ring, "/boot", false);
-        if (!scanned_ext2) scan_dir(ring, "/ext2/drv", true);
+        if (!scanned_ext2) {
+            scan_dir(ring, "/ext2/drv", true);
+            if (!scanned_ext2) scan_dir(ring, "/drv", true);
+        }
     }
 
     // Score a module against a PCI device: 4 = exact vend:dev, 3 = vend:*, 2 = cls:sub, 1 = cls:*, 0 = none.
@@ -456,18 +459,25 @@ int32_t bind_or_reap(abi::IoRing& ring, const char* bdf, const char* drv, int32_
 size_t load_drv_elf_from_ext2(abi::IoRing& ring, const char* mod, uint64_t* out_va, size_t* out_map_len) {
     *out_va = 0;
     *out_map_len = 0;
-    char path[64];
-    size_t p = usr::append_str(path, 0, "/ext2/drv/");
-    p = usr::append_str(path, p, mod);
-    path[p] = '\0';
-
+    static constexpr const char* kDirs[2] = {"/ext2/drv/", "/drv/"};
+    char path[64]{};
     abi::StatInfo st{};
-    abi::Sqe ssq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
-                                 static_cast<uint32_t>(p), 0, 110);
-    ssq.aux[0] = reinterpret_cast<uintptr_t>(&st);
-    int32_t sr = abi::kErrAgain;
-    while (sr == abi::kErrAgain) sr = usr::ring_call(ring, ssq);
-    if (sr != 0 || st.kind != 1 || st.size < 52 || st.size > 0xFFFFF000ULL) return 0;
+    bool found = false;
+    for (const char* dir : kDirs) {
+        size_t p = usr::append_str(path, 0, dir);
+        p = usr::append_str(path, p, mod);
+        path[p] = '\0';
+        abi::Sqe ssq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
+                                     static_cast<uint32_t>(p), 0, 110);
+        ssq.aux[0] = reinterpret_cast<uintptr_t>(&st);
+        int32_t sr = abi::kErrAgain;
+        while (sr == abi::kErrAgain) sr = usr::ring_call(ring, ssq);
+        if (sr == 0 && st.kind == 1 && st.size >= 52 && st.size <= 0xFFFFF000ULL) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) return 0;
 
     const size_t file_size = static_cast<size_t>(st.size);
     const size_t map_len = (file_size + 4095u) & ~size_t(4095u);
@@ -612,7 +622,14 @@ void append_isa_report(abi::IoRing& ring, Registry& reg, Report& report) {
         const bool has_id = read_attr(ring, "/dev/bus/isa", dev, "id", id, sizeof(id)) && !usr::str_eq(id, "none");
         if (!read_attr(ring, "/dev/bus/isa", dev, "name", name, sizeof(name))) copy_str(name, sizeof(name), "isa-dev", 7);
         ModInfo* m = has_id ? reg.match_str(BusKind::kIsa, id, usr::cstr_len(id)) : nullptr;
-        const int32_t pid = m ? find_driver_pid(ring, m->name) : -1;
+        int32_t pid = m ? find_driver_pid(ring, m->name) : -1;
+        if (m && pid <= 0 && m->auto_bind) {
+            pid = spawn_driver_proc(ring, nullptr, m->name, true, 0, m->caps);
+            if (pid > 0 && resume_driver(ring, pid) != abi::kErrOk) {
+                kill_and_reap(ring, pid);
+                pid = -1;
+            }
+        }
 
         report << dev << ' ' << name;
         if (has_id) report << " id=" << id;

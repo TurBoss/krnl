@@ -22,6 +22,7 @@ struct PciFbDriverEntry {
 
 constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendMatrox, abi::kPciDevMatroxG400,      probe_matrox_mga_pci},
+    {abi::kPciVendNumber9, abi::kPciDevNumber9I128T2r4, probe_number9_i128_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxG550,      probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxG200,      probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxG200_PCI,  probe_matrox_mga_pci},
