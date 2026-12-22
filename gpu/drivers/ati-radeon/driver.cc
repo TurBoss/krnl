@@ -60,7 +60,6 @@ const char* radeon_chip_name(RadeonChipset c) {
     }
 }
 
-const i2c::BitBangOps kRadeonDdcOps = {radeon_ddc_set, radeon_ddc_get_sda, radeon_ddc_get_scl};
 
 void radeon_wait_fifo(uintptr_t mmio, uint32_t entries) {
     for (uint32_t spin = 0; spin < 200000u; ++spin) {

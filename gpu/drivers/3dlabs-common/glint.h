@@ -106,6 +106,8 @@ struct Ring {
     // The engine stopped with batches in it: true once it works again (done and started are then queued)
     bool (*reset)(Ring& r) = nullptr;
     void (*on_reset)(Ring& r, bool ok, uint64_t hung) = nullptr;
+    // Acknowledges the Sync interrupt, null: IntFlags = irq_mask
+    void (*irq_ack)(Ring& r) = nullptr;
 };
 constexpr uint32_t kTrailerWords = 8;
 constexpr uint64_t kStallUs = 2000000;

@@ -115,6 +115,13 @@ void test_probe(const Model& m) {
         for (uint32_t x = 0; x < kScrW; x += 3) wid_ok &= x_of(0, x, y) == g_prom_wid && (!accel || !(f.caps & ffb::kCapDouble) || x_of(1, x, y) == g_prom_wid);
     check(wid_ok, "%s: the window ID in the X planes", m.name);
     check(!d->draw_tris == !accel && !d->hw_fill_rect == !accel && d->hw_set_scanout && d->hw_cursor_set, "%s: hooks", m.name);
+    if (accel) {
+        abi::PipeCaps caps{};
+        d->pipe_caps(d, caps);
+        const uint32_t fc = d->pipe_fmt_caps(d, PipeFmt::kX8B8G8R8Unorm);
+        check(caps.stencil_bits == (afb ? 4u : 0u) && !caps.stencil_ops == !afb && (fc & abi::kFmtCapRender) && (fc & abi::kFmtCapBlend),
+              "%s: stencil bits %u, render format caps %#x", m.name, caps.stencil_bits, fc);
+    }
     check(d->fmt == abi::Fmt2d::kRgbx8888 && d->pitch == ffb::kPitch && d->fb_bytes == size_t{ffb::kPitch} * kScrH, "%s: screen format", m.name);
     if (afb && m.ucode) {
         check(f.afb_clut_ok, "%s: texture colour table", m.name);
@@ -295,7 +302,8 @@ uint32_t board_rgb(const ffb::Spot& at, uint32_t x, uint32_t y) {
 uint32_t ref_rgb(PipeFmt f, uint32_t x, uint32_t y) {
     uint32_t v;
     memcpy(&v, reinterpret_cast<const uint8_t*>(g_vram.data()) + kRefColor + (size_t{y} * kTW + x) * 4, 4);
-    return f == PipeFmt::kB8G8R8A8Unorm ? v & 0xffffffu : (v & 0xff) << 16 | (v & 0xff00) | (v >> 16 & 0xff);
+    (void)f;
+    return v & 0xffffffu; // the software draws B8G8R8A8
 }
 uint32_t ref_zs(uint32_t x, uint32_t y) {
     uint32_t v;
@@ -333,7 +341,7 @@ void test_pictures(const Model& m, uint32_t rounds) {
         g_where = std::string(m.name) + ", scene " + std::to_string(round);
         *f = {};
         std::unique_ptr<P::State> st(new_state(*f));
-        const PipeFmt cf = rnd(2) ? PipeFmt::kB8G8R8A8Unorm : PipeFmt::kR8G8B8A8Unorm;
+        const PipeFmt cf = PipeFmt::kX8B8G8R8Unorm;
         const ffb::Spot at{dbl ? rnd(2) : 0u, rnd(kScrW - kTW + 1), rnd(kScrH - kTH + 1)};
         P::Surface& col = st->color[0];
         st->ncolor = 1, col.fmt = cf, col.width = col.tex_width = kTW, col.height = col.tex_height = kTH, col.pitch = ffb::kPitch;
@@ -346,7 +354,7 @@ void test_pictures(const Model& m, uint32_t rounds) {
         // the software's own buffers in g_vram
         auto ref_state = [&] {
             auto r = std::make_unique<P::State>(*st);
-            r->color[0].pitch = kTW * 4, r->color[0].mem = {kRefColor, uint64_t{kTW} * 4 * kTH};
+            r->color[0].fmt = PipeFmt::kB8G8R8A8Unorm, r->color[0].pitch = kTW * 4, r->color[0].mem = {kRefColor, uint64_t{kTW} * 4 * kTH};
             if (depth) r->zs.pitch = kTW * 4, r->zs.mem = {kRefZ, uint64_t{kTW} * 4 * kTH};
             return r;
         };
@@ -507,7 +515,7 @@ void test_stipple(const Model& m, uint32_t rounds) {
         g_where = std::string(m.name) + ", stipple " + std::to_string(n);
         const ffb::Spot at{dbl ? rnd(2) : 0u, rnd(kScrW - kTW + 1), rnd(kScrH - kTH + 1)};
         P::Surface& col = st->color[0];
-        st->ncolor = 1, col.fmt = PipeFmt::kB8G8R8A8Unorm, col.width = col.tex_width = kTW, col.height = col.tex_height = kTH, col.pitch = ffb::kPitch;
+        st->ncolor = 1, col.fmt = PipeFmt::kX8B8G8R8Unorm, col.width = col.tex_width = kTW, col.height = col.tex_height = kTH, col.pitch = ffb::kPitch;
         col.mem = {(at.plane ? ffb::kVramB : 0u) + uint64_t{at.y} * ffb::kPitch + at.x * 4u, uint64_t{ffb::kPitch} * kTH};
         const bool up = rnd(2);
         st->rs.flags = abi::kPipeRsPolyStipple | (up ? abi::kPipeRsFragCoordLowerLeft : 0u);
@@ -537,7 +545,7 @@ void test_notes(const Model& m) {
     auto f = std::make_unique<P::Fixed>();
     std::unique_ptr<P::State> st(new_state(*f));
     P::Surface& col = st->color[0];
-    st->ncolor = 1, col.fmt = PipeFmt::kB8G8R8A8Unorm, col.width = col.tex_width = kTW, col.height = col.tex_height = kTH, col.pitch = ffb::kPitch;
+    st->ncolor = 1, col.fmt = PipeFmt::kX8B8G8R8Unorm, col.width = col.tex_width = kTW, col.height = col.tex_height = kTH, col.pitch = ffb::kPitch;
     col.mem = {0, uint64_t{ffb::kPitch} * kTH};
     st->vp = {0, 0, static_cast<float>(kTW), static_cast<float>(kTH), 0, 1};
     Triangles tri;
@@ -573,9 +581,12 @@ void test_notes(const Model& m) {
     expect("secondary colour", "secondary colour (added per vertex)");
     f->frag_flags = 0;
     // targets the board cannot draw to
-    st->color[0].fmt = PipeFmt::kB5G6R5Unorm;
-    check(!d->draw_tris(d, *st, tri.b) && d->pipe_reason, "%s: 16-bit target declined", m.name);
-    st->color[0].fmt = PipeFmt::kB8G8R8A8Unorm, st->color[0].pitch = kTW * 4;
+    for (const PipeFmt f : {PipeFmt::kB5G6R5Unorm, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR8G8B8A8Unorm}) { // layouts the engine does not write
+        st->color[0].fmt = f;
+        check(!d->draw_tris(d, *st, tri.b) && d->pipe_reason && !(d->pipe_fmt_caps(d, f) & abi::kFmtCapRender), "%s: target format %u declined", m.name,
+              static_cast<uint32_t>(f));
+    }
+    st->color[0].fmt = PipeFmt::kX8B8G8R8Unorm, st->color[0].pitch = kTW * 4;
     check(!d->draw_tris(d, *st, tri.b) && d->pipe_reason, "%s: linear target declined", m.name);
     if (!(g_ffb.caps & ffb::kCapZ)) {
         st->color[0].pitch = ffb::kPitch, st->zs = st->color[0], st->zs.fmt = PipeFmt::kZ24UnormS8Uint;

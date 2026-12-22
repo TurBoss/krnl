@@ -73,7 +73,7 @@ constexpr uint32_t kStripPixels = 4096, kStripTexLog2W = 4, kStripTexLog2H = 8;
 constexpr uint32_t kMaxCoord = 2047;  // 12 bit rows and columns of the 2D and 3D engine
 constexpr uint32_t kMaxPitchPx = 4096; // kOpPitch in pixels, multiples of 8
 constexpr uint32_t kMaxTexLog2 = 8;    // larger textures are addressed wrong
-constexpr uint32_t kMaxLevels = 8;
+constexpr uint32_t kMaxLevels = 9;    // of a 256 texel chain; the engine draws the first 8 (LOD exponent clamp 7)
 constexpr uint32_t kMinTexLog2 = 4;    // smaller textures enlarged as the vendor does
 
 // VGA extensions

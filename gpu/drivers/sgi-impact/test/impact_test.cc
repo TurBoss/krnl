@@ -1,5 +1,6 @@
 // Host test of the IMPACT driver: what it sends to a model of the board gives the pictures and memory the 2D hooks,
-// transfers, slots, cursor and scanout promise; with the geometry engine: its bring-up, contexts and 3D pictures
+// transfers, slots, cursor and scanout promise; with the geometry engine: its bring-up, contexts, textures in TRAM and
+// 3D pictures
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -16,6 +17,7 @@
 #include "drivers/sgi-impact/impact_ddc.cc"
 #include "drivers/sgi-impact/impact_ge.cc"
 #include "drivers/sgi-impact/impact_3d.cc"
+#include "drivers/sgi-impact/impact_tex.cc"
 #include "drivers/sgi-impact/test/emu.h"
 #include "drivers/sgi-impact/test/pcf8584.h"
 #include "drivers/common/test/fixed_driver.h"
@@ -135,11 +137,16 @@ void open_board(uint8_t cfg = 0x62, uint8_t clk = 0x00, bool ge = g_with_ge) {
     if (ge) {
         d.ge_host = &g_ge_host;
         g_emu.ge.hq_img = g_uc_hq, g_emu.ge.ge_img = g_uc_ge, g_emu.ge.u_img = g_uc_u, g_emu.ge.num_ge = cfg & 3;
+        // TRAM of the PROM codes: 4 MiB on boards of class 2 and 3 unless clock bits 1:0 are 3 (Linux impact_board [T])
+        g_emu.ge.tram_units = (cfg >> 5 & 3) >= 2 && (clk & 3) != 3 ? 256 : 0;
     }
     check(im::dma_alloc(&d, abi::kDmaAllocMaxPages * 4096u, d.pool) && im::board_start(&d), "board start");
     g_rig.name = ge ? "IMPACT GE" : "IMPACT", g_rig.dev = &d.base, g_rig.vram = &g_host;
     g_rig.open = [] { open_board(); };
     g_rig.tiled_color = ge, g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm};
+    // one texture unit, no level of detail bias, GL_CLAMP and the border clamp share bit 14 of 0x180, no ADD
+    g_rig.units = 1, g_rig.lod_bias = false, g_rig.mixed_clamps = false, g_rig.cube_levels = false;
+    g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv;
     g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ24UnormS8Uint; };
     // the GE's single-precision viewport transform moves vertices by up to 1e-4 pixels: steep depth slopes then differ
     g_rig.z24_tolerance = ge ? 64 : 8;
@@ -328,13 +335,304 @@ void test_ge_mode() {
     check(b.hw_set_mode(&b, 1024, 768, 32) && g_emu.ge.screenres == 767, "%s: screen height %u", g_where.c_str(), g_emu.ge.screenres);
 }
 
-// Random untextured scenes through draw_tris and pipe_clear against the software pipe. The driver has no depth readback
-// yet (GE pixel path): depth and stencil come from the model's Z buffer under the target.
+// --- Textures: RGBA8 in TRAM, one unit; the frame buffer stores no alpha, so pictures compare colour only ---
+
+P::Texture tex_desc(PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt fmt, uint32_t levels) {
+    P::Texture t;
+    t.fmt = fmt, t.target = target, t.width = w, t.height = h, t.levels = levels, t.driver_layout = true;
+    return t;
+}
+uint32_t tex_levels(uint32_t w, uint32_t h) {
+    uint32_t n = 1;
+    while (std::max(w, h) >> n) ++n;
+    return n;
+}
+
+// A texture of random texels at vram offset at, written in pieces and read back, also in a random part; the software
+// pipe gets the same texels
+P::Texture tex_new(PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt fmt, uint32_t levels, uint32_t at, uint32_t serial = 0) {
+    P::Texture t = tex_desc(target, w, h, fmt, levels);
+    const uint64_t size = dev()->pipe_tex_size(dev(), t);
+    check(size == P::linear_size(fmt, target, w, h, 1, levels, 1), "texture %ux%u, %u levels: %lu bytes", w, h, levels, static_cast<unsigned long>(size));
+    t.mem = {at, size}, t.serial = serial;
+    for (uint32_t l = 0; l < levels; ++l) {
+        const uint32_t lw = std::max(w >> l, 1u), lh = std::max(h >> l, 1u);
+        std::vector<uint32_t> px(size_t{lw} * lh);
+        for (uint32_t& v : px) v = rnd(~0u);
+        const uint32_t cut = lh > 1 ? 1 + rnd(lh - 1) : lh;
+        bool ok = dev()->pipe_tex_write(dev(), t, l, 0, 0, 0, lw, cut, px.data());
+        if (cut < lh) ok &= dev()->pipe_tex_write(dev(), t, l, 0, 0, cut, lw, lh - cut, &px[size_t{cut} * lw]);
+        std::vector<uint32_t> back(px.size());
+        ok &= dev()->pipe_tex_read(dev(), t, l, 0, 0, 0, lw, lh, back.data());
+        const uint32_t x = rnd(lw), y = rnd(lh), pw = 1 + rnd(lw - x), ph = 1 + rnd(lh - y);
+        std::vector<uint32_t> part(size_t{pw} * ph);
+        ok &= dev()->pipe_tex_read(dev(), t, l, 0, x, y, pw, ph, part.data());
+        for (uint32_t r = 0; r < ph; ++r) ok &= !memcmp(&part[size_t{r} * pw], &px[size_t{y + r} * lw + x], size_t{pw} * 4);
+        memcpy(g_mem + t.mem.vram + P::linear_offset(t, l, 0), px.data(), px.size() * 4);
+        check(ok && back == px, "texture %ux%u format %u level %u written and read back", w, h, static_cast<uint32_t>(fmt), l);
+    }
+    return t;
+}
+
+// b drawn to the w x h pixels at the top left with (0, 0) .. (s1, t1) at the corners in an environment; the pixels whose
+// colour differs from the software pipe by more than tolerance
+uint32_t tex_quad(const P::TexBinding& b, float w, float h, float s1, float t1, Classic env, uint32_t tolerance, uint32_t color = ~0u) {
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    *f = {};
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->tex[1][0] = b;
+    f->unit[0].flags = abi::kPipeEnvEnable;
+    classic_env(f->unit[0].env, env, 1);
+    const float tc[4][3] = {{0, 0, 0}, {s1, 0, 0}, {0, t1, 0}, {s1, t1, 0}};
+    std::vector<float> data;
+    quad(data, 1, 0, w, h, 0, color, tc);
+    fb::tnl::Batch tri;
+    tri.data = data.data(), tri.verts = 6, tri.stride = 10, tri.units = 1;
+    g_notes.clear();
+    check(dev()->draw_tris(dev(), *st, tri), "%s: draw: %s", g_where.c_str(), dev()->pipe_reason ? dev()->pipe_reason : "");
+    on_reference(*st, nullptr, &tri);
+    g_rig.finish();
+    check(g_notes.empty(), "%s: %s reported missing", g_where.c_str(), g_notes.empty() ? "" : g_notes.begin()->c_str());
+    const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
+    uint32_t bad = 0;
+    for (uint32_t y = 0; y < static_cast<uint32_t>(h); ++y)
+        for (uint32_t x = 0; x < static_cast<uint32_t>(w); ++x) bad += distance(PipeFmt::kB8G8R8A8Unorm, hw[y * kW + x] | 0xff000000u, sw[y * kW + x] | 0xff000000u) > tolerance;
+    return bad;
+}
+
+// What the hardware takes: RGBA8 2D and 1D textures of power-of-two sides to 512 with full chains, one unit, only with
+// 2 MiB of TRAM per RSS
+void test_tex_caps() {
+    struct Board {
+        uint8_t cfg, clk;
+        bool tex;
+    } boards[] = {{0x62, 0x00, true}, {0x41, 0x00, true}, {0x62, 0x0f, false}, {0x41, 0x03, false}};
+    using W = abi::PipeWrap;
+    for (const Board& bd : boards) {
+        open_board(bd.cfg, bd.clk, true);
+        g_where = "texture caps of board " + std::to_string(bd.cfg) + "/" + std::to_string(bd.clk);
+        const abi::PipeCaps& c = g_rig.caps;
+        const uint32_t wraps = 1u << static_cast<uint32_t>(W::kRepeat) | 1u << static_cast<uint32_t>(W::kClamp) | 1u << static_cast<uint32_t>(W::kClampToEdge) | 1u << static_cast<uint32_t>(W::kClampToBorder);
+        if (!bd.tex) {
+            check(!c.max_tex_size && !c.max_fs_units && !supported(PipeTexTarget::k2D, 8, 8, PipeFmt::kB8G8R8A8Unorm, 1), "%s: none", g_where.c_str());
+            continue;
+        }
+        check(c.max_tex_size == 512 && c.max_fs_units == 1 && c.tex_wraps == wraps, "%s: %u texels, %u units, wraps %x", g_where.c_str(), c.max_tex_size, c.max_fs_units, c.tex_wraps);
+        check(c.env_ops == (1u << static_cast<uint32_t>(PipeEnvOp::kReplace) | 1u << static_cast<uint32_t>(PipeEnvOp::kModulate) | 1u << static_cast<uint32_t>(PipeEnvOp::kInterpolate)), "%s: environments %x", g_where.c_str(), c.env_ops);
+        const uint32_t ft = abi::kFmtCapTexture | abi::kFmtCapFilter;
+        check((dev()->pipe_fmt_caps(dev(), PipeFmt::kB8G8R8A8Unorm) & ft) == ft && (dev()->pipe_fmt_caps(dev(), PipeFmt::kR8G8B8A8Unorm) & ft) == ft &&
+                  !(dev()->pipe_fmt_caps(dev(), PipeFmt::kB5G6R5Unorm) & ft) && !(dev()->pipe_fmt_caps(dev(), PipeFmt::kB4G4R4A4Unorm) & ft),
+              "%s: texel formats", g_where.c_str());
+        check(supported(PipeTexTarget::k2D, 512, 512, PipeFmt::kB8G8R8A8Unorm, 10) && supported(PipeTexTarget::k2D, 1, 512, PipeFmt::kR8G8B8A8Unorm, 10) &&
+                  supported(PipeTexTarget::k1D, 512, 1, PipeFmt::kB8G8R8A8Unorm, 10) && supported(PipeTexTarget::k2D, 1, 1, PipeFmt::kB8G8R8A8Unorm, 1),
+              "%s: the sizes of the board", g_where.c_str());
+        check(!supported(PipeTexTarget::k2D, 1024, 1, PipeFmt::kB8G8R8A8Unorm, 1) && !supported(PipeTexTarget::k2D, 48, 16, PipeFmt::kB8G8R8A8Unorm, 1) &&
+                  !supported(PipeTexTarget::k2D, 16, 16, PipeFmt::kB8G8R8A8Unorm, 6) && !supported(PipeTexTarget::kCube, 16, 16, PipeFmt::kB8G8R8A8Unorm, 1) &&
+                  !supported(PipeTexTarget::k3D, 16, 16, PipeFmt::kB8G8R8A8Unorm, 1, 4) && !supported(PipeTexTarget::kRect, 16, 16, PipeFmt::kB8G8R8A8Unorm, 1) &&
+                  !supported(PipeTexTarget::k2D, 16, 16, PipeFmt::kB5G6R5Unorm, 1) && !supported(PipeTexTarget::k2D, 16, 16, PipeFmt::kBc1Unorm, 1),
+              "%s: what it has not", g_where.c_str());
+        P::Texture z = tex_desc(PipeTexTarget::k2D, 16, 16, PipeFmt::kZ24UnormS8Uint, 1);
+        z.driver_zs = true;
+        uint32_t px[256];
+        check(!dev()->pipe_tex_read(dev(), z, 0, 0, 0, 0, 16, 16, px) && dev()->pipe_reason, "%s: depth readback declined", g_where.c_str());
+    }
+}
+
+// Writes and reads of random parts of random levels of textures up to 512x512, also between draws that sample them
+void test_tex_transfers(uint32_t rounds) {
+    open_board(0x62, 0x00, true);
+    g_where = "texture transfers";
+    for (uint32_t r = 0; r < rounds; ++r) {
+        const bool one = rnd(4) == 0;
+        const uint32_t w = 1u << rnd(10), h = one ? 1 : 1u << rnd(10), levels = 1 + rnd(tex_levels(w, h));
+        const PipeFmt fmt = rnd(2) ? PipeFmt::kB8G8R8A8Unorm : PipeFmt::kR8G8B8A8Unorm;
+        P::Texture t = tex_new(one ? PipeTexTarget::k1D : PipeTexTarget::k2D, w, h, fmt, levels, kTexAt);
+        for (uint32_t k = 0; k < 4; ++k) {
+            const uint32_t l = rnd(levels), lw = std::max(w >> l, 1u), lh = std::max(h >> l, 1u);
+            const uint32_t x = rnd(lw), y = rnd(lh), pw = 1 + rnd(lw - x), ph = 1 + rnd(lh - y);
+            std::vector<uint32_t> px(size_t{pw} * ph), back(px.size()), all(size_t{lw} * lh);
+            for (uint32_t& v : px) v = rnd(~0u);
+            bool ok = dev()->pipe_tex_write(dev(), t, l, 0, x, y, pw, ph, px.data()) && dev()->pipe_tex_read(dev(), t, l, 0, x, y, pw, ph, back.data());
+            ok &= dev()->pipe_tex_read(dev(), t, l, 0, 0, 0, lw, lh, all.data());
+            uint8_t* ref = g_mem + t.mem.vram + P::linear_offset(t, l, 0);
+            for (uint32_t row = 0; row < ph; ++row) memcpy(ref + (size_t{y + row} * lw + x) * 4, &px[size_t{row} * pw], size_t{pw} * 4);
+            check(ok && back == px && !memcmp(all.data(), ref, all.size() * 4), "%s: %ux%u level %u part %u,%u %ux%u", g_where.c_str(), w, h, l, x, y, pw, ph);
+        }
+        check(!dev()->pipe_tex_write(dev(), t, levels, 0, 0, 0, 1, 1, &r) && !dev()->pipe_tex_read(dev(), t, 0, 0, w, 0, 1, 1, &r), "%s: outside the texture", g_where.c_str());
+    }
+}
+
+// Loads of whole chains on boards of one and two GEs: TRAM of the model holds every level's texels at the slots the driver
+// placed them. One-RSS boards have no offscreen slot to draw into at 1280x1024 (no DB32): their loads are checked here.
+void test_tex_loads() {
+    struct Kind {
+        PipeTexTarget target;
+        uint32_t w, h;
+    };
+    static constexpr Kind kKinds[] = {{PipeTexTarget::k2D, 512, 512}, {PipeTexTarget::k2D, 128, 32}, {PipeTexTarget::k2D, 16, 64}, {PipeTexTarget::k2D, 1, 8},
+                                      {PipeTexTarget::k2D, 256, 2}, {PipeTexTarget::k1D, 512, 1}, {PipeTexTarget::k2D, 64, 64}, {PipeTexTarget::k2D, 2, 128},
+                                      {PipeTexTarget::k2D, 32, 32}, {PipeTexTarget::k2D, 128, 128}, {PipeTexTarget::k2D, 4, 32}};
+    for (const uint8_t cfg : {0x41, 0x62}) {
+        open_board(cfg, 0x00, true);
+        im::ImpactDev& d = g_impact;
+        for (const Kind& k : kKinds)
+            for (const PipeFmt fmt : {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR8G8B8A8Unorm}) {
+                g_where = std::string(cfg == 0x62 ? "2 GE" : "1 GE") + " texture load " + std::to_string(k.w) + "x" + std::to_string(k.h);
+                const uint32_t levels = tex_levels(k.w, k.h);
+                auto f = std::make_unique<P::Fixed>();
+                std::unique_ptr<P::State> st(new_state(*f));
+                *f = {};
+                f->unit[0].flags = abi::kPipeEnvEnable;
+                classic_env(f->unit[0].env, kModulateEnv, 1);
+                P::TexBinding& b = st->tex[1][0];
+                b.tex = tex_new(k.target, k.w, k.h, fmt, levels, kTexAt), b.samp.mip = abi::PipeMipFilter::kNearest;
+                im::TexDraw td;
+                if (!check(im::ge_gl_ctx(&d) && im::tex_prepare(&d, *st, td) && td.on && td.res && td.res->levels == levels, "%s: placed and loaded", g_where.c_str())) continue;
+                for (uint32_t l = 0; l < levels; ++l) {
+                    const uint32_t lw = std::max(k.w >> l, 1u), lh = std::max(k.h >> l, 1u);
+                    std::vector<uint8_t> px(size_t{lw} * lh * 4);
+                    dev()->pipe_tex_read(dev(), b.tex, l, 0, 0, 0, lw, lh, px.data());
+                    const emu::Ge::Level* in = nullptr;
+                    for (const emu::Ge::Level& v : g_emu.ge.tram)
+                        if (v.slot == td.res->level[l].slot && v.level == l) in = &v;
+                    bool same = in && in->w == lw && in->h == lh;
+                    const bool bgra = fmt == PipeFmt::kB8G8R8A8Unorm;
+                    for (size_t i = 0; same && i < size_t{lw} * lh; ++i) {
+                        const uint8_t* p = &px[i * 4];
+                        same = in->texels[i] == (uint32_t{p[bgra ? 2 : 0]} | uint32_t{p[1]} << 8 | uint32_t{p[bgra ? 0 : 2]} << 16 | uint32_t{p[3]} << 24);
+                    }
+                    check(same, "%s, format %u, level %u in TRAM at slot %x", g_where.c_str(), static_cast<uint32_t>(fmt), l, td.res->level[l].slot);
+                }
+                g_rig.finish();
+            }
+    }
+}
+
+// Every level one to one, through the base level and as the chain's level by the level of detail, both texel formats;
+// then the largest level of detail 0 and the minimum level of detail
+void test_tex_levels() {
+    struct Kind {
+        PipeTexTarget target;
+        uint32_t w, h;
+    };
+    static constexpr Kind kKinds[] = {{PipeTexTarget::k2D, 512, 512}, {PipeTexTarget::k2D, 128, 32}, {PipeTexTarget::k2D, 16, 64}, {PipeTexTarget::k2D, 1, 8},
+                                      {PipeTexTarget::k2D, 256, 2}, {PipeTexTarget::k1D, 512, 1}, {PipeTexTarget::k2D, 64, 64}, {PipeTexTarget::k2D, 2, 128}};
+    for (const uint8_t cfg : {0x62}) {
+        open_board(cfg, 0x00, true);
+        for (const Kind& k : kKinds)
+            for (const PipeFmt fmt : {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR8G8B8A8Unorm}) {
+                const uint32_t levels = tex_levels(k.w, k.h);
+                const P::Texture t = tex_new(k.target, k.w, k.h, fmt, levels, kTexAt);
+                for (uint32_t l = 0; l < levels; ++l) {
+                    const uint32_t lw = std::max(k.w >> l, 1u), lh = std::max(k.h >> l, 1u), qw = std::min(lw, kW), qh = std::min(lh, kH);
+                    const float s1 = static_cast<float>(qw) / static_cast<float>(lw), t1 = static_cast<float>(qh) / static_cast<float>(lh);
+                    g_where = std::string(cfg == 0x62 ? "2 GE" : "1 GE") + " texture levels " + std::to_string(k.w) + "x" + std::to_string(k.h) + " level " + std::to_string(l);
+                    P::TexBinding b;
+                    b.tex = t, b.tex.base_level = l, b.samp.mip = abi::PipeMipFilter::kNone, b.samp.mag = b.samp.min = abi::PipeFilter::kNearest;
+                    uint32_t bad = tex_quad(b, static_cast<float>(qw), static_cast<float>(qh), s1, t1, kReplaceEnv, 0);
+                    check(!bad, "%s, base level: %u pixels differ", g_where.c_str(), bad);
+                    b.tex.base_level = 0, b.samp.mip = abi::PipeMipFilter::kNearest, b.samp.min_lod = b.samp.max_lod = static_cast<float>(l);
+                    bad = tex_quad(b, static_cast<float>(qw), static_cast<float>(qh), s1, t1, kReplaceEnv, 0);
+                    check(!bad, "%s, chain: %u pixels differ", g_where.c_str(), bad);
+                }
+            }
+    }
+    open_board(0x62, 0x00, true);
+    g_where = "texture, largest level of detail 0";
+    P::TexBinding b;
+    b.tex = tex_new(PipeTexTarget::k2D, 16, 16, PipeFmt::kB8G8R8A8Unorm, 5, kTexAt);
+    b.samp.max_lod = 0;
+    for (uint32_t mip = 0; mip < 3; ++mip)
+        for (const bool linear : {false, true}) {
+            b.samp.mip = static_cast<abi::PipeMipFilter>(mip);
+            b.samp.mag = linear ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest, b.samp.min = linear ? abi::PipeFilter::kNearest : abi::PipeFilter::kLinear;
+            const uint32_t bad = tex_quad(b, 7.25f, 5.25f, 1, 1, kReplaceEnv, 2);
+            check(!bad, "%s: mipmap filter %u, linear %d: %u pixels differ", g_where.c_str(), mip, linear, bad);
+        }
+    g_where = "texture, minimum level of detail";
+    b.tex = tex_new(PipeTexTarget::k2D, 64, 32, PipeFmt::kR8G8B8A8Unorm, 7, kTexAt);
+    for (uint32_t r = 0; r < 12; ++r) {
+        b.samp = {};
+        b.samp.mip = rnd(2) ? abi::PipeMipFilter::kLinear : abi::PipeMipFilter::kNearest, b.samp.min = b.samp.mag = rnd(2) ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
+        b.samp.min_lod = static_cast<float>(rnd(256)) / 64, b.samp.max_lod = rnd(2) ? 1000.0f : static_cast<float>(3 + rnd(4));
+        const float w = frnd(4, 300);
+        const uint32_t bad = tex_quad(b, w, std::min(w / 2, 199.0f), 1, 1, kReplaceEnv, 3);
+        check(bad <= w / 4, "%s %g to %g, mipmap %u filter %u: %u pixels differ", g_where.c_str(), b.samp.min_lod, b.samp.max_lod, static_cast<uint32_t>(b.samp.mip), static_cast<uint32_t>(b.samp.min), bad);
+    }
+}
+
+// Texels written between draws load again; a freed BO with a new texture at its place too; more textures than TRAM holds,
+// drawn in random order, give up their units to the next
+void test_tex_tram(uint32_t rounds) {
+    open_board(0x62, 0x00, true);
+    g_where = "texture written between draws";
+    P::TexBinding b;
+    b.tex = tex_new(PipeTexTarget::k2D, 8, 8, PipeFmt::kB8G8R8A8Unorm, 4, kTexAt), b.samp.mip = abi::PipeMipFilter::kNearest;
+    for (uint32_t i = 0; i < 4; ++i) {
+        for (uint32_t l = 0; l < 4; ++l) {
+            const uint32_t n = std::max(8u >> l, 1u);
+            const std::vector<uint32_t> px(size_t{n} * n, rnd(~0u));
+            check(dev()->pipe_tex_write(dev(), b.tex, l, 0, 0, 0, n, n, px.data()), "%s: write", g_where.c_str());
+            memcpy(g_mem + b.tex.mem.vram + P::linear_offset(b.tex, l, 0), px.data(), px.size() * 4);
+        }
+        const uint32_t bad = tex_quad(b, frnd(1, 40), frnd(1, 40), 1, 1, kReplaceEnv, 0);
+        check(!bad, "%s %u: %u pixels differ", g_where.c_str(), i, bad);
+    }
+    g_where = "texture at the place of a freed one";
+    auto resident = [](uint64_t at) {
+        uint32_t n = 0;
+        for (const im::TexRes& r : im::ge_of(&g_impact)->tex) n += r.vram == at;
+        return n;
+    };
+    const uint32_t before = resident(b.tex.mem.vram);
+    dev()->hw_vram_free(dev(), b.tex.mem.vram, b.tex.mem.size);
+    check(before == 1 && !resident(b.tex.mem.vram), "%s: TRAM given back", g_where.c_str());
+    b.tex = tex_new(PipeTexTarget::k2D, 8, 8, PipeFmt::kB8G8R8A8Unorm, 4, kTexAt, 1);
+    const uint32_t bad = tex_quad(b, 30, 30, 1, 1, kReplaceEnv, 2);
+    check(!bad, "%s: %u pixels differ", g_where.c_str(), bad);
+
+    // 40 chains of 16 units each where 256 units are
+    g_where = "textures over the TRAM";
+    std::vector<P::Texture> tex;
+    for (uint32_t i = 0; i < 40; ++i) tex.push_back(tex_new(PipeTexTarget::k2D, 256, 128, i & 1 ? PipeFmt::kR8G8B8A8Unorm : PipeFmt::kB8G8R8A8Unorm, 9, kTexAt + i * 0x30000));
+    const uint64_t loads = g_emu.ge.tex_loads;
+    for (uint32_t r = 0; r < rounds; ++r) {
+        P::TexBinding c;
+        c.tex = tex[rnd(static_cast<uint32_t>(tex.size()))];
+        c.samp.mip = rnd(2) ? abi::PipeMipFilter::kNone : abi::PipeMipFilter::kNearest, c.samp.min = c.samp.mag = abi::PipeFilter::kNearest;
+        const float w = c.samp.mip == abi::PipeMipFilter::kNone ? 256 : static_cast<float>(256 >> rnd(9));
+        const uint32_t bad = tex_quad(c, std::min(w, 320.0f), std::min(w / 2, 200.0f), 1, 1, kReplaceEnv, 0);
+        check(bad <= static_cast<uint32_t>(w / 8), "%s %u: %u pixels differ", g_where.c_str(), r, bad);
+    }
+    check(g_emu.ge.tex_loads > loads + rounds / 2, "%s: %llu loads", g_where.c_str(), static_cast<unsigned long long>(g_emu.ge.tex_loads - loads));
+}
+
+// Random scenes through draw_tris and pipe_clear against the software pipe, three in four with a texture in a classic
+// environment. The driver has no depth readback (GE depth pixel path): depth and stencil come from the model's Z buffer
+// under the target. CLAMP_TO_EDGE draws as GL_CLAMP (noted): the software pipe gets GL_CLAMP.
 void test_ge_pictures(uint32_t rounds) {
     g_rig.open();
     if (!check(dev()->draw_tris && dev()->pipe_clear, "%s: 3D hooks", g_rig.name.c_str())) return;
     const abi::PipeCaps& caps = g_rig.caps;
+    std::vector<P::Texture> tex;
+    if (caps.max_fs_units) {
+        struct Kind {
+            PipeTexTarget target;
+            uint32_t w, h;
+            PipeFmt fmt;
+        };
+        static constexpr Kind kKinds[] = {{PipeTexTarget::k2D, 64, 64, PipeFmt::kB8G8R8A8Unorm}, {PipeTexTarget::k2D, 128, 32, PipeFmt::kR8G8B8A8Unorm},
+                                          {PipeTexTarget::k2D, 32, 64, PipeFmt::kB8G8R8A8Unorm}, {PipeTexTarget::k2D, 256, 16, PipeFmt::kR8G8B8A8Unorm},
+                                          {PipeTexTarget::k1D, 64, 1, PipeFmt::kB8G8R8A8Unorm}, {PipeTexTarget::k2D, 512, 256, PipeFmt::kB8G8R8A8Unorm},
+                                          {PipeTexTarget::k2D, 4, 4, PipeFmt::kR8G8B8A8Unorm}};
+        uint32_t at = kTexAt;
+        for (const Kind& k : kKinds) {
+            tex.push_back(tex_new(k.target, k.w, k.h, k.fmt, tex_levels(k.w, k.h), at));
+            at += (static_cast<uint32_t>(tex.back().mem.size) + 0xffff) & ~0xffffu;
+        }
+    }
     Totals t;
+    uint64_t textured = 0;
     auto f = std::make_unique<P::Fixed>();
     for (uint32_t round = 0; round < rounds; ++round) {
         g_where = g_rig.name + ", scene " + std::to_string(round);
@@ -354,11 +652,27 @@ void test_ge_pictures(uint32_t rounds) {
             st->blend[0].color_mask = 15, st->ds.front.writemask = 255, st->scissor_en = false;
         }
         const bool sum = false; // the screen-space path adds the secondary colour per vertex (noted)
+        uint32_t units = 0;
+        bool edge = false;
+        if (!tex.empty() && rnd(4)) {
+            units = 1, ++textured;
+            f->unit[0].flags = abi::kPipeEnvEnable;
+            uint32_t kind;
+            do kind = rnd(kClassics);
+            while (!(g_rig.classics >> kind & 1));
+            classic_env(f->unit[0].env, static_cast<Classic>(kind), 1);
+            P::TexBinding& tb = st->tex[1][0];
+            tb.tex = tex[rnd(static_cast<uint32_t>(tex.size()))];
+            random_sampler(tb.samp, tb.tex);
+            // the border registers hold 12-bit fractions (0x184 / 0x185): colours they hold exactly, as alpha tests see them
+            for (float& c : tb.samp.border) c = static_cast<float>(rnd(16)) / 16;
+            for (const abi::PipeWrap w : tb.samp.wrap) edge |= w == abi::PipeWrap::kClampToEdge;
+        }
         if (one_in(3)) f->alpha_func = static_cast<PipeCompare>(rnd(8));
         const uint32_t ref = f->alpha_func == PipeCompare::kEqual || f->alpha_func == PipeCompare::kNotEqual ? rnd(2) * 255 : rnd(256);
         f->alpha_ref = static_cast<float>(ref) / 255;
         P::Blend& b = st->blend[0];
-        const bool logic = one_in(4);
+        const bool logic = !units && one_in(4);
         if (logic) {
             b.logic = true, b.logic_op = static_cast<abi::PipeLogicOp>(rnd(16));
         } else if (rnd(2)) {
@@ -388,7 +702,7 @@ void test_ge_pictures(uint32_t rounds) {
             for (uint32_t& r : st->rs.poly_stipple) r = rnd(0x10000) | rnd(0x10000) << 16;
         }
         Triangles tri;
-        random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), 0, *st, false, sum, false);
+        random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), units, *st, false, sum, false);
         tri.b.fill = stipple || rnd(2);
         const std::vector<uint32_t> before[2] = {pixels(st->color[0], false), pixels(st->zs, false)};
         g_notes.clear();
@@ -399,6 +713,11 @@ void test_ge_pictures(uint32_t rounds) {
         check(ok, "%s: draw: %s", g_where.c_str(), dev()->pipe_reason ? dev()->pipe_reason : "");
         if (st->ds.stencil) check(g_notes.count("stencil operation") == inexact, "%s: note of the stencil operation", g_where.c_str());
         g_notes.erase("stencil operation");
+        if (edge) {
+            g_notes.erase("texture clamp to the edge (GL_CLAMP)");
+            for (abi::PipeWrap& w : st->tex[1][0].samp.wrap)
+                if (w == abi::PipeWrap::kClampToEdge) w = abi::PipeWrap::kClamp;
+        }
         for (const std::string& n : g_notes) check(false, "%s: %s reported missing", g_where.c_str(), n.c_str());
         if (f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
             if (f->alpha_func == PipeCompare::kEqual) f->alpha_func = ref ? PipeCompare::kGreaterEqual : PipeCompare::kLessEqual;
@@ -417,7 +736,7 @@ void test_ge_pictures(uint32_t rounds) {
             for (uint32_t x = 0; x < kW; ++x) hz[size_t{y} * kW + x] = g_emu.ge.z[size_t{y} * g_emu.W + x];
         uint64_t differ = 0, drawn = 0;
         uint32_t worst = 0, at = 0;
-        const uint32_t tol = (logic ? 1u : 3u) * (b.enable && tri.b.verts > 40 ? 3 : b.enable ? 2 : 1);
+        const uint32_t tol = ((logic ? 1u : 3u) + (units ? 3u : 0u)) * (b.enable && tri.b.verts > 40 ? 3 : b.enable ? 2 : 1);
         for (uint32_t i = 0; i < kW * kH; ++i) {
             const uint32_t y = i / kW, row = st->rs.flags & abi::kPipeRsFragCoordLowerLeft ? kH - 1 - y : y;
             if (stipple && !(st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1)) sw[i] = before[0][i], sz[i] = before[1][i];
@@ -429,16 +748,26 @@ void test_ge_pictures(uint32_t rounds) {
         ++t.scenes, t.drawn += drawn, t.differ += differ;
         if (!check(differ <= 12 + drawn / 200, "%s: %lu of %lu pixels differ, by up to %u (%u, %u), tolerance %u", g_where.c_str(), static_cast<unsigned long>(differ),
                    static_cast<unsigned long>(drawn), worst, at % kW, at / kW, tol) && g_fail < 12)
+        {
             printf("  card %08x software %08x, depth %08x %08x; sum %u alpha %u blend %d %u %u %u logic %d %u mask %x depth %d %d %u stencil %d stipple %d tris %u\n",
                    hw[at], sw[at], hz[at], sz[at], f->frag_flags, static_cast<uint32_t>(f->alpha_func), b.enable, static_cast<uint32_t>(b.src_rgb),
                    static_cast<uint32_t>(b.dst_rgb), static_cast<uint32_t>(b.eq_rgb), b.logic, static_cast<uint32_t>(b.logic_op), b.color_mask,
                    st->ds.depth_test, st->ds.depth_write, static_cast<uint32_t>(st->ds.depth_func), st->ds.stencil, stipple, tri.b.verts / 3);
+            if (units) {
+                const P::TexBinding& q = st->tex[1][0];
+                printf("  texture %u %ux%u format %u env %u/%u min %u mag %u mip %u wrap %u %u levels %u to %u lod %g to %g\n", static_cast<uint32_t>(q.tex.target), q.tex.width, q.tex.height,
+                       static_cast<uint32_t>(q.tex.fmt), f->unit[0].env.op_rgb, f->unit[0].env.op_a, static_cast<uint32_t>(q.samp.min), static_cast<uint32_t>(q.samp.mag),
+                       static_cast<uint32_t>(q.samp.mip), static_cast<uint32_t>(q.samp.wrap[0]), static_cast<uint32_t>(q.samp.wrap[1]), q.tex.base_level, q.tex.max_level, q.samp.min_lod, q.samp.max_lod);
+            }
+        }
         // 2D between the scenes: the X role and back
         if (one_in(4)) check(dev()->hw_fill_rect(dev(), 0, 1280, 400 + rnd(100), 300 + rnd(100), 10, 10, rnd(~0u) & 0xffffff), "%s: 2D fill", g_where.c_str());
     }
-    printf("%-18s %lu scenes, %lu pixels drawn, %lu differ; %llu triangles, %llu clears, %llu context switches\n", g_rig.name.c_str(),
-           static_cast<unsigned long>(t.scenes), static_cast<unsigned long>(t.drawn), static_cast<unsigned long>(t.differ),
-           static_cast<unsigned long long>(g_emu.ge.tris), static_cast<unsigned long long>(g_emu.ge.clears), static_cast<unsigned long long>(g_emu.ge.switches));
+    printf("%-18s %lu scenes (%llu textured), %lu pixels drawn, %lu differ; %llu triangles, %llu clears, %llu context switches; %llu texture loads, %llu strips, %llu texels, %llu textured fragments\n",
+           g_rig.name.c_str(), static_cast<unsigned long>(t.scenes), static_cast<unsigned long long>(textured), static_cast<unsigned long>(t.drawn), static_cast<unsigned long>(t.differ),
+           static_cast<unsigned long long>(g_emu.ge.tris), static_cast<unsigned long long>(g_emu.ge.clears), static_cast<unsigned long long>(g_emu.ge.switches),
+           static_cast<unsigned long long>(g_emu.ge.tex_loads), static_cast<unsigned long long>(g_emu.ge.tex_strips), static_cast<unsigned long long>(g_emu.ge.tex_pixels),
+           static_cast<unsigned long long>(g_emu.ge.tex_frags));
 }
 
 } // namespace
@@ -456,6 +785,12 @@ int main(int argc, char** argv) {
     test_ge_start(), test_ge_mode();
     g_with_ge = true;
     test_color(rounds / 4), test_scanout();
+    open_board();
+    if (g_rig.caps.max_fs_units) {
+        test_tex_caps(), test_tex_transfers(rounds / 4), test_tex_loads(), test_tex_levels(), test_tex_tram(rounds / 4);
+    } else {
+        printf("  textures: none with the %s microcode (no pixel path tiles in its .u)\n", g_ucode_from.c_str());
+    }
     test_ge_pictures(rounds);
     open_board();
     test_2d(rounds / 4);

@@ -40,7 +40,8 @@ uint32_t pixel_of(const float* c) { return pixel_of(fixed::pack_constant(c)); }
 
 uint32_t pmask_of(uint32_t mask) { return (mask & 1u ? 0xffu : 0u) | (mask & 2u ? 0xff00u : 0u) | (mask & 4u ? 0xff0000u : 0u); }
 
-bool color_fmt(PipeFmt f) { return f == PipeFmt::kB8G8R8A8Unorm || f == PipeFmt::kR8G8B8A8Unorm; }
+// The engine writes the bytes X, B, G, R; X is the window ID, never alpha
+bool color_fmt(PipeFmt f) { return f == PipeFmt::kX8B8G8R8Unorm; }
 
 // Blend factor codes of BLENDC: 0 zero, 1 one, 2 one minus alpha, 3 alpha (of the source or, on AFB, the constant)
 bool blend_code(PipeBlendFactor f, uint32_t& code, uint32_t& nalpha, uint32_t& nconst) {
@@ -292,6 +293,7 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
                                 bit(PipeBlendFactor::kOneMinusSrcAlpha) |
                                 (afb(d) ? bit(PipeBlendFactor::kConstAlpha) | bit(PipeBlendFactor::kOneMinusConstAlpha) : 0u);
     c.blend_eqs = bit(abi::PipeBlendEq::kAdd);
+    if (d.caps & kCapStencil) c.stencil_bits = 4; // Y of plane C
     if (d.caps & kCapStencil)
         c.stencil_ops = bit(PipeStencilOp::kKeep) | bit(PipeStencilOp::kZero) | bit(PipeStencilOp::kReplace) |
                         bit(PipeStencilOp::kIncrSat) | bit(PipeStencilOp::kDecrSat) | bit(PipeStencilOp::kInvert);

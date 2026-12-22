@@ -602,15 +602,115 @@ void test_pds() {
         assert(n.data[0] == 0x030c0000u && n.data[1] == 0x80000000u);
         assert(n.code[0] == 0xf4000004u && n.code_words == 1u);
     }
-    // Texture state PDS data block and UniTex code.
+    // Texture state PDS data block and UniTex code (1..8 units).
     {
         const auto d = pds::texture_state_data(0x200017200ULL);
         assert(d.data_words == 4u && d.code_words == 0u);
         assert(d.data[0] == 0x00017200u && d.data[1] == 0x00000002u);
         assert(d.data[2] == 0x90000010u && d.data[3] == 0u);
+        const auto d8 = pds::texture_state_data(0x200017200ULL, 8u);
+        assert(d8.data_words == 4u && (d8.data[2] & 0xfffu) == 64u);
         const auto c = pds::texture_unitex_code();
         assert(c.data_words == 0u && c.code_words == 2u);
         assert(c.code[0] == 0xf4020000u && c.code[1] == 0xd3000000u);
+    }
+    // Multi-RT pixel event PDS and CDM compute kick / shared update PDS.
+    {
+        const uint64_t vas[3] = {0x200000000ULL, 0x200010000ULL, 0x200020000ULL};
+        const auto mrt = pds::pixel_event_mrt(0x18480u, vas, 3u);
+        assert(mrt.data_words == 12u && mrt.code_words == 2u);
+        assert(mrt.data[0] == 0x00018480u);
+        assert(mrt.data[2] == pbe_state_word0(vas[0]));
+        assert(mrt.data[4] == pbe_state_word0(vas[1]));
+        assert(mrt.data[6] == pbe_state_word0(vas[2]));
+
+        const auto ck = pds::compute_kick(0x20000u, 12u, 4u);
+        assert(ck.data_words == 4u && ck.code_words == 1u);
+        assert(ck.data[0] == 0x00020000u && ck.code[0] == 0xf4000002u);
+
+        const auto su = pds::compute_shared_update(0x200080000ULL, 16u);
+        assert(su.data_words == 4u && su.code_words == 2u);
+        assert(su.data[0] == 0x00080000u && su.data[1] == 0x00000002u);
+        assert((su.data[2] & 0x3fu) == 16u);
+    }
+}
+
+void test_modern_usc_and_compute() {
+    // Low-level encoders: atst, depthf, ld, st, barrier, end.compute.
+    {
+        uint8_t b[16]{};
+        assert(usc::enc_atst(b, 0u, usc::temp(0), usc::const_reg(0), 6u) == 8u);
+        assert(usc::enc_depthf(b) == 4u);
+        assert(usc::enc_ld(b, 0u, usc::temp(0), usc::temp(4), 1u) == 8u);
+        assert(usc::enc_st(b, 0u, usc::temp(0), usc::temp(4), 1u) == 8u);
+        assert(usc::enc_barrier(b) == 8u);
+        assert(usc::enc_end_compute(b) == 8u);
+    }
+    // MRT fragment shader (3 colour targets) + kCeil + kKill (discard).
+    {
+        gpu::shader::Module m;
+        m.stage = gpu::shader::Stage::kFragment;
+        const uint32_t in = m.input(gpu::shader::Sem::kColor, 0);
+        const uint32_t o0 = m.output(gpu::shader::Sem::kColor, 0);
+        const uint32_t o1 = m.output(gpu::shader::Sem::kColor, 1);
+        const uint32_t o2 = m.output(gpu::shader::Sem::kColor, 2);
+        const uint32_t t0 = m.temp();
+        const uint32_t half = m.imm_f(0.5f, 0.5f, 0.5f, 0.5f);
+        m.emit(gpu::shader::Op::kCeil, gpu::shader::rdst(t0), gpu::shader::isrc(in));
+        m.emit(gpu::shader::Op::kKill, gpu::shader::Dst{}, gpu::shader::rsrc(t0));
+        m.emit(gpu::shader::Op::kMov, gpu::shader::odst(o0), gpu::shader::rsrc(t0));
+        m.emit(gpu::shader::Op::kMov, gpu::shader::odst(o1), gpu::shader::msrc(half));
+        m.emit(gpu::shader::Op::kMov, gpu::shader::odst(o2), gpu::shader::isrc(in));
+        assert(!m.failed());
+
+        usc::FragProgram p{};
+        assert(usc::compile_fragment(m, p));
+        assert(p.num_targets == 3u && p.uses_discard);
+        assert(p.bytes > 0u && (p.bytes & 15u) == 0u);
+    }
+    // Register recycling keeps temp count bounded across a long chain of dead temps.
+    {
+        gpu::shader::Module m;
+        m.stage = gpu::shader::Stage::kFragment;
+        const uint32_t in = m.input(gpu::shader::Sem::kColor, 0);
+        const uint32_t out = m.output(gpu::shader::Sem::kColor, 0);
+        const uint32_t one = m.imm_f(1.0f, 1.0f, 1.0f, 1.0f);
+        uint32_t cur = m.temp();
+        m.emit(gpu::shader::Op::kMov, gpu::shader::rdst(cur), gpu::shader::isrc(in));
+        for (uint32_t i = 0; i < 12u; ++i) {
+            const uint32_t nxt = m.temp();
+            m.emit(gpu::shader::Op::kAdd, gpu::shader::rdst(nxt),
+                   gpu::shader::rsrc(cur), gpu::shader::msrc(one));
+            cur = nxt;
+        }
+        m.emit(gpu::shader::Op::kMov, gpu::shader::odst(out), gpu::shader::rsrc(cur));
+        usc::FragProgram p{};
+        assert(usc::compile_fragment(m, p));
+        assert(p.temps <= 24u); // without recycling, 13 vec4 temps would exceed 52 regs
+    }
+    // Compute shader compilation (kMov / kAdd / kBarrier / kStG / kLdG).
+    {
+        gpu::shader::Module cs;
+        cs.stage = gpu::shader::Stage::kCompute;
+        cs.local_size[0] = 64u;
+        cs.local_size[1] = 1u;
+        cs.local_size[2] = 1u;
+        const uint32_t addr = cs.imm_u(0u, 0u, 0u, 0u);
+        const uint32_t val = cs.imm_f(2.0f, 3.0f, 4.0f, 5.0f);
+        const uint32_t r0 = cs.temp(), r1 = cs.temp();
+        cs.emit(gpu::shader::Op::kLdG, gpu::shader::rdst(r0), gpu::shader::msrc(addr));
+        cs.emit(gpu::shader::Op::kAdd, gpu::shader::rdst(r1),
+                gpu::shader::rsrc(r0), gpu::shader::msrc(val));
+        cs.emit(gpu::shader::Op::kBarrier, gpu::shader::Dst{});
+        cs.emit(gpu::shader::Op::kStG, gpu::shader::Dst{},
+                gpu::shader::msrc(addr), gpu::shader::rsrc(r1));
+        assert(!cs.failed());
+
+        usc::ComputeProgram cp{};
+        assert(usc::compile_compute(cs, cp));
+        assert(cp.local_size[0] == 64u && cp.local_size[1] == 1u && cp.local_size[2] == 1u);
+        assert(cp.uses_barrier && cp.shared_dwords > 0u);
+        assert(cp.bytes > 0u && (cp.bytes & 15u) == 0u);
     }
 }
 
@@ -620,6 +720,7 @@ int main() {
     test_encoders();
     test_fragment_ir();
     test_pds();
+    test_modern_usc_and_compute();
     std::puts("pvr-rogue usc/pds: ok");
     return 0;
 }
