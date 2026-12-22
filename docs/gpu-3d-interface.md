@@ -750,11 +750,16 @@ in the GPU-only heap (`high_start`) are not asked.
 Fixed-function drivers whose textures live in memory the CPU does not reach (the Wildcat's texture memory) set `high_start`,
 `high_end`, `high_write` and `high_read`: their driver-layout textures then come from that GPU-only heap, as the textures of
 `pipe_draw` drivers do. Uploads and reads go through `pipe_tex_write` and `pipe_tex_read`.
+A driver whose depth buffer lives in such memory (the local buffer of the GLINT MX) also sets `zs_high`: depth/stencil
+surfaces then come from the GPU-only heap, after `hw_bo_place` was asked and before the VRAM heap and system memory. Every
+allocation is announced with `high_write(off, nullptr, bytes)` as for textures. The CPU has no view of them: uploads, reads
+and copies go through `pipe_tex_write`/`pipe_tex_read` for a `driver_zs` layout, else through `high_write`/`high_read`. Either
+may decline, which fails only that CPU access.
 
 `sh gpu/gpu-srv/test/run_place.sh` checks placement with a mock card of two screen windows and a depth window: the first client
 gets both, a second one system memory, a linear buffer is refused, released windows go back to the driver and not into the
 heap, and a client that leaves releases what it held. `FIXED_HIGH=1 objs/fixed-test/fixed_test` runs the fixed-function test
-with the textures in a GPU-only heap.
+with the textures and the depth buffer in a GPU-only heap.
 
 ## Clients
 

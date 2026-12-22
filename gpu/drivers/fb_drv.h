@@ -233,6 +233,8 @@ struct FbDev {
     // Null source clears the range before first use.
     bool (*high_write)(FbDev*, uint64_t off, const void* src, uint32_t bytes) = nullptr;
     bool (*high_read)(FbDev*, uint64_t off, void* dst, uint32_t bytes) = nullptr;
+    // Depth/stencil surfaces from that heap too, after hw_bo_place: the depth buffer of the MX is local buffer memory.
+    bool zs_high = false;
     // Optional pair: zeroed system memory for BOs that video memory has no room for. The GPU reaches it at off, an offset
     // like vram_off past the end of video memory; cpu is the mapping for the CPU. Given back once no GPU work uses it.
     bool (*hw_sys_take)(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) = nullptr;

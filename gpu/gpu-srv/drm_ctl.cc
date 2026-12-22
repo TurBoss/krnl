@@ -436,10 +436,24 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             (void)g_placed.push({off, q.bytes});
             return true;
         };
+        // zs_high: depth/stencil from the GPU-only heap, after the driver's placement
+        const bool zs = depth || (pipe_bo && (req.flags & abi::kGemFlagTexture) && gpu::pipe::fmt_info(tex.fmt).kind == gpu::pipe::kDepth);
+        const bool zs_high = dev->zs_high && want_vram && zs && tex.samples <= 1 && !dev->scanout_dma &&
+                             !(req.flags & (abi::kGemFlagBuffer | abi::kGemFlagScanout | abi::kGemFlagShm));
+        const bool zs_placed = zs_high && !heap && place(nullptr);
+        const uint64_t zs_addr = zs_high && !zs_placed ? high_alloc(dev, aligned) : 0;
+        if (zs_addr && !dev->high_write(dev, zs_addr, nullptr, static_cast<uint32_t>(aligned))) {
+            gpu_release(dev, zs_addr, aligned, false, 0);
+            resp.status = abi::kErrIo;
+            return;
+        }
         const auto vram_take_color = [&] {
             return heap ? gpusrv::vram_alloc(dev, (color.bytes + 4095u) & ~uint64_t{4095}, off, color_align()) : place(&color);
         };
-        if (!dev->scanout_dma && (req.flags & abi::kGemFlagScanout) && !front_taken && bytes <= dev->fb_bytes && dev->pixels &&
+        if (zs_addr) {
+            bo.high = bo.in_vram = true;
+            bo.alloc = bo.vram_off = zs_addr, bo.alloc_sz = aligned;
+        } else if (!dev->scanout_dma && (req.flags & abi::kGemFlagScanout) && !front_taken && bytes <= dev->fb_bytes && dev->pixels &&
             gpu::fmt2d_same_layout(fmt, dev->fmt) &&
             can_access_scanout(cctx.client_pid, cctx.client_uid)) {
             bo.in_vram = true, bo.vram_off = 0; // aliases the boot scanout, not heap-owned
@@ -448,7 +462,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             place_color();
             gpusrv::vram_zero(dev, off, bo.alloc_sz);
         } else if (want_vram && (!dev->scanout_dma || spare) &&
-                   (heap ? gpusrv::vram_alloc(dev, allocation, off, flippable ? dev->scanout_align : 4096u) || take_extra() : place(nullptr))) {
+                   (heap ? gpusrv::vram_alloc(dev, allocation, off, flippable ? dev->scanout_align : 4096u) || take_extra() : zs_placed || place(nullptr))) {
             bo.in_vram = true, bo.alloc = off, bo.alloc_sz = allocation, bo.vram_off = off;
             if (is_2d) bo.flags |= abi::kGemFlagVram;
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
@@ -474,7 +488,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             if (!warned) warned = true, warn_bo_alloc(ring, "BO allocation failed:", aligned);
             return;
         }
-        if (bo.in_vram && !bo.sys && !bo.color.tiling) {
+        if (bo.in_vram && !bo.sys && !bo.high && !bo.color.tiling) {
             bo.pixels = dev->pixels + bo.vram_off / 4u;
         }
     } else {
