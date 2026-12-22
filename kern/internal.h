@@ -740,6 +740,8 @@ struct alignas(64) PerCpu {
     volatile uint32_t idle = 0; // waiting in schedule_next(); g_idle_cpus also drops CPUs already chosen for a task
     volatile uint32_t tlb_req = 0; // flushes asked for, tlb_ack follows it
     volatile uint32_t tlb_ack = 0;
+    volatile uint32_t cache_req = 0; // cache write-backs asked for (HalOps::cache_wb_cpu), cache_ack follows it
+    volatile uint32_t cache_ack = 0;
     uint64_t tick_deadline = 0;
     uint64_t timer_at = 0;         // what the timer is set for
     uint64_t local_deadline = 0;   // earliest deadline of pinned RT tasks homed on this CPU, 0 = none
@@ -1121,6 +1123,7 @@ void inherit_affinity(Task& t, const Task* parent);
 hal::Word pc_caller(hal::Word fp);
 bool map_filled_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags);
 void tlb_shootdown_broadcast(uint32_t aspace);
+void cache_wb_other_cpus();
 ServiceEndpoint* service_of(const FdEntry& fd);
 int32_t controlling_tty(Task& process, uint64_t fd, ControllingTty& out);
 int32_t no_service(const FdEntry& fd);
@@ -1582,8 +1585,17 @@ inline void service_cpu_reg_request(hal::CpuId cpu_id) {
     __atomic_store_n(&pc.reg_ack_seq, req, __ATOMIC_RELEASE);
 }
 
+inline void service_pending_cache_wb(PerCpu& pc) {
+    const uint32_t req = __atomic_load_n(&pc.cache_req, __ATOMIC_ACQUIRE);
+    if (req == __atomic_load_n(&pc.cache_ack, __ATOMIC_RELAXED)) return;
+    g_hal->cache_wb_cpu();
+    __atomic_store_n(&pc.cache_ack, req, __ATOMIC_RELEASE);
+}
+
+// Also answers cache write-backs: every wait for another CPU services both
 inline void service_pending_tlb_shootdown(hal::CpuId cpu_id) {
     PerCpu& pc = g_per_cpu[cpu_id];
+    service_pending_cache_wb(pc);
     const uint32_t req = __atomic_load_n(&pc.tlb_req, __ATOMIC_ACQUIRE);
     if (req == __atomic_load_n(&pc.tlb_ack, __ATOMIC_RELAXED)) return;
     __atomic_fetch_add(&pc.tlb_flushes, 1u, __ATOMIC_RELAXED);

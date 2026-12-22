@@ -57,7 +57,10 @@ constexpr uint32_t kDb8Did[] = {0x521101, 0x521c01, 0x520601, 0x5219a7, 0x5217a7
 constexpr uint32_t kOvlDid[] = {0xa1, 0xa9, 0xb1, 0xbb, 0xc3};
 constexpr uint32_t kOvlFirstDid = 32;
 
-PipeFmt plain(PipeFmt f) { return f == PipeFmt::kR8G8B8A8Unorm || f == PipeFmt::kR8G8B8A8Srgb ? PipeFmt::kR8G8B8A8Unorm : PipeFmt::kB8G8R8A8Unorm; }
+PipeFmt plain(PipeFmt f) {
+    if (f == PipeFmt::kB5G6R5Unorm) return f;
+    return f == PipeFmt::kR8G8B8A8Unorm || f == PipeFmt::kR8G8B8A8Srgb ? PipeFmt::kR8G8B8A8Unorm : PipeFmt::kB8G8R8A8Unorm;
+}
 uint32_t c12(uint32_t c) { return (c & 0xff) << 4 | (c & 0xff) >> 4; }
 uint32_t screen_word(uint32_t px) { return (px >> 16 & 0xff) | (px & 0xff00ff00u) | (px & 0xff) << 16; }
 
@@ -127,19 +130,25 @@ void drop_color(VproDev* d, uint32_t i) {
     if (!o.main && !o.zs.used) obj_free(d, i);
 }
 
-// Room in the pool: least recently used objects not touched by the current operation go back to the host
+} // namespace
+
+// Room in the pool: the least recently used object or texture not touched by the current operation leaves the board
 bool evict_one(VproDev* d, uint64_t keep_from) {
-    int32_t v = -1;
+    int32_t v = -1, t = -1;
     for (size_t i = 1; i < d->objs.size(); ++i)
         if (d->objs[i].live && d->objs[i].used_at < keep_from && (v < 0 || d->objs[i].used_at < d->objs[v].used_at)) v = static_cast<int32_t>(i);
+    for (size_t i = 0; i < d->texs.size(); ++i)
+        if (d->texs[i].live && d->texs[i].used_at < keep_from && (t < 0 || d->texs[i].used_at < d->texs[t].used_at)) t = static_cast<int32_t>(i);
+    if (t >= 0 && (v < 0 || d->texs[t].used_at < d->objs[v].used_at)) {
+        tex_free(d, static_cast<uint32_t>(t));
+        return true;
+    }
     if (v < 0) return false;
     const bool ok = flush_obj(d, static_cast<uint32_t>(v));
     d->objs[v].color = d->objs[v].zs = Cache{};
     obj_free(d, static_cast<uint32_t>(v));
     return ok;
 }
-
-} // namespace
 
 bool obj_new(VproDev* d, uint32_t w, uint32_t h, uint32_t& index) {
     if (!w || !h || w > kMaxObjPx || h > kMaxObjPx) return false;
@@ -221,16 +230,22 @@ void default_state(VproDev* d) {
     d->sel_d = ~0u, d->sel_clip = false;
     (void)select(d, nullptr, 3);
     did_paint_screen(d);
-    put_n(d, kIdhwState);
-    // X's start after GL: height 0, scissor off, the TrueColor colour path (xf86-video-vpro vpro_build_restore, T)
-    put(d, kCmdHeight, 0u, kCmdScissor, 0xfffu, 0xfffu, 0x22008000u, 0x23008002u);
-    x_state(d);
-    d->sel_d = ~0u, d->sel_clip = false, d->cur_buf[0] = ~0u, d->state_3d = false;
+    x_restore(d);
     (void)select(d, nullptr, 3);
 }
 
+// X's start after GL: the default state, height 0, scissor off, the TrueColor colour path (xf86-video-vpro
+// vpro_build_restore, T)
+void x_restore(VproDev* d) {
+    put_n(d, kIdhwState);
+    put(d, kCmdHeight, 0u, kCmdScissor, 0xfffu, 0xfffu, 0x22008000u, 0x23008002u);
+    x_state(d);
+    d->sel_d = ~0u, d->sel_clip = false, d->cur_buf[0] = ~0u, d->state_3d = false, d->hw = Hw3d{};
+}
+
 int32_t color_obj(VproDev* d, uint64_t off, uint32_t pitch, PipeFmt fmt, uint32_t w, uint32_t h, bool claim) {
-    if (!color_fmt_ok(fmt) || !pitch || pitch % 4 || off % 4 || w > pitch / 4 || !h || off + uint64_t{pitch} * h > d->base.vram_bytes) return -1;
+    const uint32_t cpp = pipe::fmt_info(fmt).bytes;
+    if (!color_fmt_ok(fmt) || !pitch || pitch % 4 || off % 4 || w > pitch / cpp || !h || off + uint64_t{pitch} * h > d->base.vram_bytes) return -1;
     for (size_t i = 0; i < d->objs.size(); ++i) {
         Obj& o = d->objs[i];
         if (!o.color.used || o.color.off != off) continue;
@@ -250,7 +265,7 @@ int32_t color_obj(VproDev* d, uint64_t off, uint32_t pitch, PipeFmt fmt, uint32_
     if (rows > fit) rows = static_cast<uint32_t>(fit);
     if (rows > kMaxObjPx) rows = kMaxObjPx;
     uint32_t i;
-    if (rows < h || !obj_new(d, pitch / 4 < kMaxObjPx ? pitch / 4 : kMaxObjPx, rows, i)) return -1;
+    if (rows < h || !obj_new(d, pitch / cpp < kMaxObjPx ? pitch / cpp : kMaxObjPx, rows, i)) return -1;
     Obj& o = d->objs[i];
     if (w > o.w) {
         obj_free(d, i);
@@ -280,7 +295,8 @@ bool flush_obj(VproDev* d, uint32_t i) {
     bool ok = true;
     if (o.color.used && o.color.dirty()) {
         Cache& c = o.color;
-        ok = get_color(d, o, host(d, c.off + uint64_t{c.dy0} * c.pitch + c.dx0 * 4u), c.pitch, c.fmt, c.dx0, c.dy0, c.dx1 - c.dx0, c.dy1 - c.dy0);
+        const uint32_t cpp = pipe::fmt_info(c.fmt).bytes;
+        ok = get_color(d, o, host(d, c.off + uint64_t{c.dy0} * c.pitch + c.dx0 * cpp), c.pitch, c.fmt, c.dx0, c.dy0, c.dx1 - c.dx0, c.dy1 - c.dy0);
         c.clean();
     }
     if (o.zs.used && o.zs.dirty()) ok = flush_zs(d, i) && ok;
@@ -301,11 +317,16 @@ void forget(VproDev* d, uint64_t off, uint64_t bytes, bool flush) {
         if (!c && !z) continue;
         if (flush) (void)flush_obj(d, static_cast<uint32_t>(i));
         if (c) o.color = Cache{};
-        if (z) o.zs = Cache{};
+        if (z) o.zs = Cache{}, o.z_ok = o.s_ok = false;
         if (!o.main && !o.color.used && !o.zs.used) obj_free(d, static_cast<uint32_t>(i));
     }
-    for (TexObj& t : d->texs)
-        if (t.live && bytes && off < t.off + t.bytes && t.off < off + bytes) t.loaded = false;
+    // a freed range takes its textures off the board, a claimed one makes them stale
+    for (size_t i = 0; i < d->texs.size(); ++i) {
+        TexObj& t = d->texs[i];
+        if (!t.live || !bytes || off >= t.off + t.bytes || t.off >= off + bytes) continue;
+        if (flush) t.loaded = false;
+        else tex_free(d, static_cast<uint32_t>(i));
+    }
 }
 
 // The CPU changed host memory: loaded rows there go stale; the shown surface follows at once
@@ -319,7 +340,7 @@ void cpu_wrote(VproDev* d, uint64_t off, uint64_t bytes) {
             if (y0 < y1 && o.main) (void)load_except(d, static_cast<uint32_t>(i), y0, y1, 0, 0);
             else if (y0 < y1) c.vy0 = c.vy1 = 0;
         }
-        if (o.live && overlaps(o.zs, off, bytes)) o.zs.vy0 = o.zs.vy1 = 0;
+        if (o.live && overlaps(o.zs, off, bytes)) o.z_ok = o.s_ok = false, o.zs.clean();
     }
     for (TexObj& t : d->texs)
         if (t.live && bytes && off < t.off + t.bytes && t.off < off + bytes) t.loaded = false;

@@ -5,7 +5,7 @@
 cd "$(dirname "$0")/../../../.." || exit 1
 out=objs/vpro-test
 mkdir -p $out
-[ -f rivr/build/librivr.a ] || make -C rivr -j3 librivr || exit 1
+. scripts/host-rivr.sh
 flags="-std=c++20 -O2 -g -Wall -Wextra -fno-rtti -Igpu/drivers/sgi-vpro/test/shadow -Iinclude -Iuser -Igpu -Ii2c -I. -isystem rivr -isystem rivr/comp -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
 objs="" pids="" shared=1
 # the shared sources are rebuilt when anything they include changed since the last build

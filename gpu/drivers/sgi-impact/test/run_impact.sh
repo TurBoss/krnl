@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 cd "$(dirname "$0")/../../../.." || exit 1
 mkdir -p objs/impact-test
-[ -f rivr/build/librivr.a ] || make -C rivr -j3 build/librivr.a || exit 1
+. scripts/host-rivr.sh
 flags="-std=c++20 -O2 -g -Wall -Wextra -fno-rtti -Igpu/drivers/sgi-impact/test/shadow -Iinclude -Iuser -Igpu -Ii2c -I. -isystem rivr -isystem rivr/comp -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
 # at most 3 compilers (loaded build machine); an object is rebuilt when it is older than its source or a header it read
 jobs=${JOBS:-3}

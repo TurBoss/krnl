@@ -19,6 +19,7 @@ KRNL_MATCH_DT("brcm,bcm2711-emmc2");
 KRNL_MATCH_DT("sdhci");
 KRNL_MATCH_DT("dw-mmc");
 #include "abi/endian.h"
+#include "blk-srv/lvm2.h"
 #include "blk-srv/partitions.h"
 #include "common/klog.h"
 #include "common/lru_cache.h"
@@ -934,6 +935,23 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
 
     if (fallback) add_disk(nullptr, ram, 0);
     for (blk::BlkDev* dev : devs) register_device(dev);
+
+    // Probe physical disks and partitions for LVM2 volume groups (linear, striped, raid0, raid1).
+    if (!g_disks.empty()) {
+        usr::Vec<blk::PvSource> pvs;
+        for (const Disk* d : g_disks) {
+            if (!d->dev || !d->dev->sectors) continue;
+            const uint32_t ss = d->sector_size();
+            (void)pvs.push(blk::PvSource{d->dev, 0, d->dev->sectors, ss});
+            for (const blk::Partition& p : d->parts) {
+                (void)pvs.push(blk::PvSource{d->dev, p.start, p.count, ss});
+            }
+        }
+        usr::Vec<blk::BlkDev*> lvs;
+        if (blk::discover_lvm2(g_ring, pvs.data(), pvs.size(), lvs) > 0) {
+            for (blk::BlkDev* lv : lvs) register_device(lv);
+        }
+    }
 
     static constexpr char kAlias[] = "/disk0", kFirst[] = "/dev/blk0";
     abi::Sqe bind = usr::make_sqe(abi::OpCode::kBind, 0, reinterpret_cast<uintptr_t>(kAlias), sizeof(kAlias) - 1u, 0, 103);
