@@ -41,6 +41,7 @@ struct Rig {
     bool mixed_clamps = true; // one axis to the edge, the other to the border
     uint32_t classics = ~0u; // texture environments of glTexEnv the pictures use, one bit per Classic
     std::function<PipeFmt(PipeFmt color)> depth_for; // the one depth format of a colour format, if the card ties them
+    std::function<void(P::State&, P::Fixed&)> scene; // makes a random scene one the card draws without notes
     uint32_t z24_tolerance = 8; // unorm24 steps a Z24 depth may differ from the reference (float depth formats: more)
     std::function<void()> open;   // a new card
     std::function<void()> finish; // what the CPU reads after this is what was drawn
@@ -592,6 +593,7 @@ void test_pictures(uint32_t rounds) {
                 for (uint32_t y = 0; y < 32; ++y) st->rs.poly_stipple[y] = (st->rs.poly_stipple[y & 3] & 15) * 0x11111111u;
         }
 
+        if (g_rig.scene) g_rig.scene(*st, *f);
         Triangles tri;
         const bool sum = f->frag_flags & abi::kPipeFragColorSum;
         random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), units, *st, logic && c565, sum, false);

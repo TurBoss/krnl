@@ -229,8 +229,28 @@ else ifeq ($(ARCH),ia64)
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 -device scsi-hd,drive=hd0 \
                  -nic user,model=e1000
   HAL_PLATFORM_FLAGS += -DKRNL_CMDLINE=\"$(CMDLINE)\"
+else ifeq ($(ARCH),alpha)
+  PLATFORM    ?= clipper
+  ALPHA_PREFIX ?= /srv/t2/build/alpha-desktop-26.10-desktop-alpha-ev56-linux/TOOLCHAIN/cross/bin/alpha-t2-linux-gnu-
+  CXX         := $(ALPHA_PREFIX)g++
+  AS          := $(ALPHA_PREFIX)gcc
+  LD          := $(ALPHA_PREFIX)ld
+  AR          := $(ALPHA_PREFIX)ar
+  OBJCOPY     := $(ALPHA_PREFIX)objcopy
+  BOOT_STRIP  := $(ALPHA_PREFIX)strip
+  TRIPLE      := alpha-unknown-none-elf
+  USER_TRIPLE := alpha-unknown-none-elf
+  ARCHFLAGS       := -mcpu=ev67 -mno-fp-regs -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_AFLAGS     := -mcpu=ev67 -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_PIE_AFLAGS := -mcpu=ev67 -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_LD     := user/user_alpha.ld
+  RIVR_TARGET := alpha-krnl
+  QEMU        := qemu-system-alpha
+  QEMUFLAGS   := -machine clipper -nographic -m 256M \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 -device virtio-blk-pci,drive=hd0,disable-modern=on \
+                 -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-modern=on
 else
-  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc, sparc64, ia64)
+  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc, sparc64, ia64, alpha)
 endif
 
 KERN_DIR := build/$(ARCH)/kern
@@ -380,7 +400,7 @@ USER_PIC_CXXFLAGS := \
 	-ffunction-sections \
 	-fdata-sections
 
-ifeq ($(ARCH),ia64)
+ifneq ($(filter ia64 alpha,$(ARCH)),)
 # GCC cross-compiler does not accept Clang's --target or -fno-c++-static-destructors.
 COMMON_FLAGS      := $(filter-out --target=%,$(COMMON_FLAGS))
 CXXFLAGS          := $(filter-out --target=% -fno-c++-static-destructors,$(CXXFLAGS)) -Wno-error
@@ -897,7 +917,21 @@ $(LIBC_LIB): $(USER_DIR)/libusr_context.o
 
 $(USER_DIR)/libusr_context.o: user/libusr/context.S
 	@mkdir -p $(dir $@)
-	$(CXX) $(if $(filter ia64,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_AFLAGS) -c $< -o $@
+	$(CXX) $(if $(filter ia64 alpha,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_AFLAGS) -c $< -o $@
+
+ifeq ($(ARCH),alpha)
+LIBUSR_OBJS += $(USER_DIR)/libusr_div_alpha.o
+$(LIBC_LIB): $(USER_DIR)/libusr_div_alpha.o
+KERN_OBJS += $(KERN_DIR)/div_alpha.o
+
+$(USER_DIR)/libusr_div_alpha.o: user/libusr/div_alpha.S
+	@mkdir -p $(dir $@)
+	$(AS) $(USER_AFLAGS) -c $< -o $@
+
+$(KERN_DIR)/div_alpha.o: user/libusr/div_alpha.S
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) -c $< -o $@
+endif
 
 ifneq ($(filter x86 ppc arm sparc ia64,$(ARCH)),)
 LIBUSR_OBJS += $(USER_DIR)/libusr_div64.o
@@ -926,6 +960,9 @@ $(USER_DIR)/libusr_ppc_float.o: user/libusr/ppc_float.cc
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 endif
 
+ifeq ($(ARCH),alpha)
+LIBC_PIC_OBJS += $(USER_DIR)/libusr_div_alpha.o
+endif
 ifeq ($(ARCH),sparc64)
 LIBUSR_OBJS += $(USER_DIR)/libusr_sparc64_bits.o
 $(LIBC_LIB): $(USER_DIR)/libusr_sparc64_bits.o
@@ -1443,9 +1480,9 @@ $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 
 $(USER_DIR)/pietest.elf: tests/pietest/main.cc user/common/file_position.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld $(USER_LD) $(USER_LIB)
 	@mkdir -p $(dir $@)
-ifneq ($(filter sparc sparc64,$(ARCH)),)
+ifneq ($(filter sparc sparc64 alpha,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=8192 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc alpha,$(ARCH)),$(USER_LIB))
 else ifeq ($(ARCH),ia64)
 	$(CXX) $(USER_PIE_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
 	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(USER_LIB)
@@ -1458,12 +1495,15 @@ LDSO_EXTRA :=
 ifeq ($(ARCH),arm)
 LDSO_EXTRA := $(USER_DIR)/pic/libusr_arm_aeabi.o $(USER_DIR)/pic/libusr_div64.o
 endif
+ifeq ($(ARCH),alpha)
+LDSO_EXTRA := $(USER_DIR)/libusr_div_alpha.o
+endif
 
 $(USER_DIR)/ld.so.elf: user/ldso/main.cc include/abi/dyn.h user/common/ring_client.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld $(USER_LD) $(LDSO_EXTRA) $(USER_LIB)
 	@mkdir -p $(dir $@)
-ifneq ($(filter sparc sparc64,$(ARCH)),)
+ifneq ($(filter sparc sparc64 alpha,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=8192 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc alpha,$(ARCH)),$(USER_LIB))
 else ifeq ($(ARCH),ia64)
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
 	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(USER_LIB)
@@ -1484,6 +1524,9 @@ LIBC_PIC_OBJS += $(PIC_DIR)/libusr_arm_aeabi.o
 endif
 ifneq ($(filter ppc arm sparc,$(ARCH)),)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_ppc_float.o
+endif
+ifeq ($(ARCH),alpha)
+LIBC_PIC_OBJS += $(USER_DIR)/libusr_div_alpha.o
 endif
 ifeq ($(ARCH),sparc64)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_sparc64_bits.o
@@ -1507,7 +1550,7 @@ $(PIC_DIR)/libusr_alloc.o: user/libusr/alloc.cc
 
 $(PIC_DIR)/libusr_context.o: user/libusr/context.S
 	@mkdir -p $(dir $@)
-	$(CXX) $(if $(filter ia64,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
+	$(CXX) $(if $(filter ia64 alpha,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
 
 $(PIC_DIR)/libusr_div64.o: user/libusr/div64.cc
 	@mkdir -p $(dir $@)
@@ -1515,7 +1558,7 @@ $(PIC_DIR)/libusr_div64.o: user/libusr/div64.cc
 
 $(PIC_DIR)/libusr_arm_aeabi.o: user/libusr/arm_aeabi.S
 	@mkdir -p $(dir $@)
-	$(CXX) $(if $(filter ia64,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
+	$(CXX) $(if $(filter ia64 alpha,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
 
 $(PIC_DIR)/libusr_ppc_float.o: user/libusr/ppc_float.cc
 	@mkdir -p $(dir $@)
@@ -2114,6 +2157,9 @@ else ifneq ($(filter sparc sparc64,$(ARCH)),)
 else ifeq ($(ARCH),ia64)
   RIVR_JIT_BACKEND := ia64
   RIVR_JIT_DEFINE  := RIVR_BACKEND_IA64
+else ifeq ($(ARCH),alpha)
+  RIVR_JIT_BACKEND := alpha
+  RIVR_JIT_DEFINE  := RIVR_BACKEND_ALPHA
 endif
 
 ifneq ($(RIVR_JIT_BACKEND),)
