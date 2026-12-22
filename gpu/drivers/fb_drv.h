@@ -219,7 +219,8 @@ struct FbDev {
     void (*vram_give)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
     // Video memory is full: returns some of what vram_take handed out, false when nothing can go.
     bool (*hw_vram_reclaim)(FbDev* self) = nullptr;
-    // GPU-only VRAM, in offsets from pixels. No CPU mapping exists for this range.
+    // GPU-only VRAM, in offsets from pixels. No CPU mapping exists for this range. With high_write and high_read it holds
+    // sampled textures: those of pipe_draw drivers, and the driver-layout textures of draw_tris drivers.
     uint64_t high_start = 0, high_end = 0;
     // Null source clears the range before first use.
     bool (*high_write)(FbDev*, uint64_t off, const void* src, uint32_t bytes) = nullptr;

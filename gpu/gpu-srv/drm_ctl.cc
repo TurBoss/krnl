@@ -204,7 +204,7 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::Pi
 
 static uint64_t high_alloc(fb::FbDev* dev, uint64_t bytes) {
     const uint64_t start = dev->high_start, end = dev->high_end;
-    if (!dev->high_write || !dev->high_read || !dev->pipe_draw || dev->hw_lost ||
+    if (!dev->high_write || !dev->high_read || (!dev->pipe_draw && !dev->draw_tris) || dev->hw_lost ||
         start < dev->vram_bytes || !start || end <= start || bytes > UINT32_MAX) return 0;
     if (!g_high_ready) {
         const uint64_t split = start > kFourGiB ? start : end < kFourGiB ? end : kFourGiB;
@@ -343,7 +343,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     const bool high_texture = want_vram && (req.flags & abi::kGemFlagTexture) &&
         !(req.flags & (abi::kGemFlagBuffer | abi::kGemFlagScanout | abi::kGemFlag2d | abi::kGemFlagShm)) &&
         !(req.x & (abi::kTexUseDepth | abi::kTexUseScanout)) && tex.samples == 1 &&
-        gpu::pipe::fmt_info(tex.fmt).kind != gpu::pipe::kDepth && !tex.driver_layout;
+        gpu::pipe::fmt_info(tex.fmt).kind != gpu::pipe::kDepth && (!tex.driver_layout || (fixed && dev->draw_tris));
     // A shader or blit can fall back to software even for sampled-only
     // textures. Prefer CPU-visible VRAM on hybrid drivers, then spill to
     // the high heap if the aperture cannot hold the allocation.
