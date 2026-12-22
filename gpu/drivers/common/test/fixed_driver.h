@@ -51,6 +51,8 @@ struct Rig {
     uint32_t z24_tolerance = 8; // unorm24 steps a Z24 depth may differ from the reference (float depth formats: more)
     // where the windows' depth, the textures and a second surface of copies go, within the memory the card addresses
     uint32_t depth_at = kDepthAt, tex_at = kTexAt, second_at = 12 << 20;
+    float subpixel = 8;         // steps of a pixel in vertex positions
+    bool in_range = false;      // vertices within FbDev::tnl_coord_min/max, as tnl keeps them, for setups that take no others
     bool tiled_color = false; // colour windows in the driver's layout (color_layout), read through color_read or a CPU view
     std::function<void()> open;   // a new card
     std::function<void()> finish; // what the CPU reads after this is what was drawn
@@ -342,10 +344,11 @@ struct Triangles {
     std::vector<float> data;
     fb::tnl::Batch b;
 };
-float grid(float lo, float hi) { return std::floor(frnd(lo, hi) * 8) / 8; } // the steps of the card
+float grid(float lo, float hi) { return std::floor(frnd(lo, hi) * g_rig.subpixel) / g_rig.subpixel; } // the steps of the card
 void random_triangles(Triangles& t, uint32_t n, uint32_t units, const P::State& st, bool extreme, bool sum, bool flat_color) {
     t.b = {}, t.b.units = units ? 32 - static_cast<uint32_t>(__builtin_clz(units)) : 0, t.b.stride = 6 + 4 * t.b.units, t.b.verts = n * 3;
     t.data.assign(size_t{t.b.verts} * t.b.stride, 0);
+    const float sub = g_rig.subpixel, lo = std::ceil(dev()->tnl_coord_min * sub) / sub, hi = std::floor(dev()->tnl_coord_max * sub) / sub;
     for (uint32_t i = 0; i < n; ++i) {
         const P::TexBinding& b0 = st.tex[1][0];
         const bool mip = b0.tex.levels > 1 && b0.samp.mip != abi::PipeMipFilter::kNone;
@@ -356,6 +359,7 @@ void random_triangles(Triangles& t, uint32_t n, uint32_t units, const P::State& 
         for (uint32_t k = 0; k < 3; ++k) {
             fb::tnl::Vertex v;
             v.x = grid(cx - size, cx + size), v.y = grid(cy - size, cy + size);
+            if (g_rig.in_range) v.x = std::clamp(v.x, lo, hi), v.y = std::clamp(v.y, lo, hi);
             v.z = std::clamp(zc + frnd(-0.1f, 0.1f), 0.0f, 1.0f), v.rhw = persp ? frnd(0.3f, 1.5f) : 1.0f;
             const bool one = persp || flat_color; // the card has colours linear on the screen, the software pipe with perspective
             v.argb = one ? flat[0] : rnd(~0u) ^ rnd(~0u) << 9, v.spec = one ? flat[1] : rnd(~0u) ^ rnd(~0u) << 9;
@@ -411,7 +415,7 @@ void test_upload() {
     b.tex = make_texture(PipeTexTarget::k2D, 8, 8, PipeFmt::kB8G8R8A8Unorm, 1, g_rig.tex_at), b.samp.mip = abi::PipeMipFilter::kNone;
     Triangles tri;
     random_triangles(tri, 1, 1, *st, false, false, false);
-    const float at[3][2] = {{-1, -1}, {3 * kW, -1}, {-1, 3 * kH}};
+    const float lo = g_rig.in_range ? std::max(-1.0f, dev()->tnl_coord_min) : -1.0f, at[3][2] = {{lo, lo}, {3 * kW, lo}, {lo, 3 * kH}};
     for (uint32_t i = 0; i < 3; ++i) memcpy(&tri.data[i * tri.b.stride], at[i], 8);
     for (uint32_t i = 0; i < 4; ++i) {
         const std::vector<uint32_t> px(64, rnd(~0u));
