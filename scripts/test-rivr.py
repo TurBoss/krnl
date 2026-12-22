@@ -109,6 +109,11 @@ def test_guest(command):
             console.mount_disk("/dev/blk0p2")
             check("capturetest", b"Packet capture passed")
             check("seq 1 3", rb"1\n2\n3\n")
+            if os.path.isfile("rivr/tests/posix/cases.sh"):
+                results = check("/boot/sh /ext2/etc/posix.sh /ext2/bin /boot/sh /ext2/tmp", b"POSIX checks complete")
+                print(results.decode().strip(), flush=True)
+            else:
+                print("SKIP POSIX checks (Rivr checkout lacks tests/posix/cases.sh)", flush=True)
             # Exercise the boot filter even when PATH prefers the disk utilities.
             check("cat /ext2/etc/seq.txt | /boot/grep 100000", rb"\n100000\n")
             check("seq 1 1000 | /boot/grep 9 | wc -l", rb"\n *271\n")
