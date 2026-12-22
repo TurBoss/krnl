@@ -171,6 +171,8 @@ constexpr uint16_t kPciVendQemu     = 0x1B36u;
 constexpr uint16_t kPciVendBochs    = 0x1234u;
 constexpr uint16_t kPciVendRealtek  = 0x10ECu;
 constexpr uint16_t kPciVendMatrox   = 0x102Bu;
+constexpr uint16_t kPciVendS3       = 0x5333u;
+constexpr uint16_t kPciVendNumber9  = 0x105Du;
 constexpr uint16_t kPciVendApple    = 0x106Bu;
 constexpr uint16_t kPciVend3Com     = 0x10B7u;
 constexpr uint16_t kPciVendVia      = 0x1106u;
@@ -276,8 +278,38 @@ constexpr uint16_t kPciDevMatrox2164W      = 0x051Bu; // Matrox Millennium II PC
 constexpr uint16_t kPciDevMatrox2164W_AGP  = 0x051Fu; // Matrox Millennium II AGP (MGA-2164W)
 constexpr uint16_t kPciDevMatroxG200_PCI   = 0x0520u; // Matrox Millennium G200 PCI
 constexpr uint16_t kPciDevMatroxG200       = 0x0521u; // Matrox Millennium G200 AGP
+constexpr uint16_t kPciDevNumber9I128T2r4 = 0x5348u; // Number Nine Revolution IV (Imagine 128 Series 2, T2R4)
 constexpr uint16_t kPciDevMatroxG400       = 0x0525u; // Matrox Millennium G400 / G450
+constexpr uint16_t kPciDevMatroxParhelia512 = 0x0527u; // Matrox Parhelia-512
+constexpr uint16_t kPciDevMatroxParhelia8x  = 0x0528u; // Matrox Parhelia8x / P750
+constexpr uint16_t kPciDevMatroxM9x         = 0x0540u; // Matrox M9120 / M9128 / M9140 / M9148 / M9188
 constexpr uint16_t kPciDevMatroxG550       = 0x2527u; // Matrox Millennium G550
+constexpr uint16_t kPciDevMatroxParheliaLx  = 0x2537u; // Matrox Parhelia-LX / P650
+constexpr uint16_t kPciDevMatroxParheliaLx2 = 0x2538u; // Matrox Parhelia-LX2 / APVe
+constexpr uint16_t kPciDevMatroxP690        = 0x2539u; // Matrox Millennium P690
+constexpr uint16_t kPciDevS3Savage3D       = 0x8A20u; // S3 Savage3D
+constexpr uint16_t kPciDevS3Savage3DMv     = 0x8A21u; // S3 Savage3D/MV
+constexpr uint16_t kPciDevS3Savage4        = 0x8A22u; // S3 Savage4
+constexpr uint16_t kPciDevS3Savage4B       = 0x8A23u; // S3 Savage4 (second ID)
+constexpr uint16_t kPciDevS3ProSavagePm    = 0x8A25u; // S3 ProSavage PM133
+constexpr uint16_t kPciDevS3ProSavageKm    = 0x8A26u; // S3 ProSavage KM133
+constexpr uint16_t kPciDevS3SavageMxMv     = 0x8C10u; // S3 Savage/MX-MV
+constexpr uint16_t kPciDevS3SavageMx       = 0x8C11u; // S3 Savage/MX
+constexpr uint16_t kPciDevS3SavageIxMv     = 0x8C12u; // S3 Savage/IX-MV
+constexpr uint16_t kPciDevS3SavageIx       = 0x8C13u; // S3 Savage/IX
+constexpr uint16_t kPciDevS3SuperSavageMx128 = 0x8C22u; // S3 SuperSavage MX/128
+constexpr uint16_t kPciDevS3SuperSavageMx64  = 0x8C24u; // S3 SuperSavage MX/64
+constexpr uint16_t kPciDevS3SuperSavageMx64C = 0x8C26u; // S3 SuperSavage MX/64C
+constexpr uint16_t kPciDevS3SuperSavageIx128Sdr = 0x8C2Au; // S3 SuperSavage IX/128 SDR
+constexpr uint16_t kPciDevS3SuperSavageIx128Ddr = 0x8C2Bu; // S3 SuperSavage IX/128 DDR
+constexpr uint16_t kPciDevS3SuperSavageIx64Sdr  = 0x8C2Cu; // S3 SuperSavage IX/64 SDR
+constexpr uint16_t kPciDevS3SuperSavageIx64Ddr  = 0x8C2Du; // S3 SuperSavage IX/64 DDR
+constexpr uint16_t kPciDevS3SuperSavageIxCSdr   = 0x8C2Eu; // S3 SuperSavage IX/C SDR
+constexpr uint16_t kPciDevS3SuperSavageIxCDdr   = 0x8C2Fu; // S3 SuperSavage IX/C DDR
+constexpr uint16_t kPciDevS3TwisterP       = 0x8D01u; // S3 Twister (ProSavage PN133)
+constexpr uint16_t kPciDevS3TwisterK       = 0x8D02u; // S3 TwisterK (ProSavage KN133)
+constexpr uint16_t kPciDevS3ProSavageDdr   = 0x8D03u; // S3 ProSavage DDR (P4M266)
+constexpr uint16_t kPciDevS3ProSavageDdrK  = 0x8D04u; // S3 ProSavage DDR-K (KM266)
 constexpr uint16_t kPciDev3dlabsGlintMx    = 0x0006u; // 3Dlabs GLINT MX
 constexpr uint16_t kPciDev3dlabsPermedia2  = 0x0007u; // 3Dlabs Permedia 2
 constexpr uint16_t kPciDev3dlabsGamma      = 0x0008u; // 3Dlabs GLINT Gamma
@@ -534,6 +566,12 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevMatroxG200: return "matrox-g200";
             case kPciDevMatroxG400: return "matrox-g400";
             case kPciDevMatroxG550: return "matrox-g550";
+            case kPciDevMatroxParhelia512: return "matrox-parhelia-512";
+            case kPciDevMatroxParhelia8x:  return "matrox-parhelia-8x";
+            case kPciDevMatroxParheliaLx:  return "matrox-parhelia-lx";
+            case kPciDevMatroxParheliaLx2: return "matrox-parhelia-lx2";
+            case kPciDevMatroxP690:        return "matrox-p690";
+            case kPciDevMatroxM9x:         return "matrox-m9x";
             default: return "matrox-mga";
         }
     }

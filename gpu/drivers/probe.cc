@@ -22,6 +22,7 @@ struct PciFbDriverEntry {
 
 constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendMatrox, abi::kPciDevMatroxG400,      probe_matrox_mga_pci},
+    {abi::kPciVendNumber9, abi::kPciDevNumber9I128T2r4, probe_number9_i128_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxG550,      probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxG200,      probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxG200_PCI,  probe_matrox_mga_pci},
@@ -29,6 +30,35 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendMatrox, abi::kPciDevMatrox2164W_AGP, probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatrox1064SG,    probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatrox1064SG_2,  probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxParhelia512, probe_matrox_parhelia_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxParhelia8x,  probe_matrox_parhelia_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxParheliaLx,  probe_matrox_parhelia_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxParheliaLx2, probe_matrox_parhelia_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxP690,        probe_matrox_parhelia_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxM9x,         probe_matrox_m9x_pci},
+    {abi::kPciVendS3, abi::kPciDevS3Savage3D, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3Savage3DMv, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3Savage4, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3Savage4B, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3ProSavagePm, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3ProSavageKm, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3SavageMxMv, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3SavageMx, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3SavageIxMv, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3SavageIx, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3SuperSavageMx128, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3SuperSavageMx64, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3SuperSavageMx64C, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3SuperSavageIx128Sdr, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3SuperSavageIx128Ddr, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3SuperSavageIx64Sdr, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3SuperSavageIx64Ddr, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3SuperSavageIxCSdr, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3SuperSavageIxCDdr, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3TwisterP, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3TwisterK, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3ProSavageDdr, probe_s3_savage_pci},
+    {abi::kPciVendS3, abi::kPciDevS3ProSavageDdrK, probe_s3_savage_pci},
     {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia2,  probe_3dlabs_permedia_pci},
     {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia2v, probe_3dlabs_permedia_pci},
     {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia3,  probe_3dlabs_permedia_pci},
@@ -43,6 +73,8 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendAti,    abi::kPciDevAtiM6Ly,     probe_ati_radeon_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiM6Lz,     probe_ati_radeon_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiRv200,    probe_ati_radeon_pci},
+    // SiS 315H, 315, 315PRO
+    {abi::kPciVendSis, 0x0310u, probe_sis_315_pci}, {abi::kPciVendSis, 0x0315u, probe_sis_315_pci}, {abi::kPciVendSis, 0x0325u, probe_sis_315_pci},
     // AMD R300 / R350 / R360 / RV350 / RV360 / RV370 / RV380
     {abi::kPciVendAti, 0x4144u, probe_amd_r300_pci}, {abi::kPciVendAti, 0x4145u, probe_amd_r300_pci},
     {abi::kPciVendAti, 0x4146u, probe_amd_r300_pci}, {abi::kPciVendAti, 0x4147u, probe_amd_r300_pci},
@@ -135,6 +167,9 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     // Intel Battlemage G21/G31 (Xe2 discrete): Arc Pro B50 0xE212, Arc Pro B70 0xE223.
     {abi::kPciVendIntel, 0xE212u, probe_intel_xe_pci}, {abi::kPciVendIntel, 0xE223u, probe_intel_xe_pci},
     {abi::kPciVendVirtio, abi::kPciDevVirtioGpuModern, probe_virtio_gpu_pci},
+    // SiS 6326, 300/305, 540, 630/730
+    {abi::kPciVendSis, 0x6326u, probe_sis_300_pci}, {abi::kPciVendSis, 0x0300u, probe_sis_300_pci},
+    {abi::kPciVendSis, 0x5300u, probe_sis_300_pci}, {abi::kPciVendSis, 0x6300u, probe_sis_300_pci},
 };
 
 constexpr PciFbDriverEntry kPciFbDrivers[] = {

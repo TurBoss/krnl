@@ -1529,19 +1529,9 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     g_hal->aspace_switch(aspace);
     const hal::Word arg0 = has_dyn ? static_cast<hal::Word>(dyn_info_va) : raw_arg0;
     g_hal->task_init_context(&t.ctx, loaded.entry, init_sp, arg0);
-    {
-        KlogBuf log;
-        log.puts("[kern] spawned task #");
-        log.put_uint(id);
-        log.puts(" (");
-        log.puts(mod_name);
-        log.puts(") aspace=");
-        log.put_uint(aspace);
-        log.puts(" entry=");
-        log.put_hex(loaded.entry);
-        log.putc('\n');
-        klog_emit_unlocked_kern(log);
-    }
+    klog_fmt_unlocked_kern("[kern] spawned task #%u (%s) aspace=%u entry=0x%llx\n",
+                           static_cast<unsigned>(id), mod_name, static_cast<unsigned>(aspace),
+                           static_cast<unsigned long long>(loaded.entry));
     t.set_state(TaskState::kRunnable);
     return true;
 }

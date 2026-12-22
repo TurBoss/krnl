@@ -4,10 +4,12 @@
 
 #include "hal/hal.h"
 #include "abi/endian.h"
+#include "abi/platform.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
 #include "../../common/ofw_fdt.h"
+#include "../../common/fdt_platform.h"
 #include "../../common/rtc.h"
 #include "../../common/soft_page_table.h"
 #include "../../common/usercopy.h"
@@ -577,6 +579,34 @@ extern "C" char hal_bootargs[]; // filled by start.S
 alignas(8) static uint8_t g_ofw_fdt[65536];
 static uint32_t g_ofw_fdt_size = 0;
 
+// UPA framebuffers: the board apertures from PROM up to and including DFB24B, buffer B (docs/FFB.md)
+static constexpr uint32_t kFfbApertureBytes = 0x0b000000u;
+static hal::PlatformDevice g_platform_devs[4];
+static uint32_t g_platform_dev_count = 0;
+
+static void discover_upa_framebuffers() {
+    hal::fdt::FdtView fdt{};
+    if (!g_ofw_fdt_size || !hal::fdt::FdtView::parse(reinterpret_cast<uintptr_t>(g_ofw_fdt), fdt)) return;
+    fdt.walk([&](const hal::fdt::Node& n) {
+        using hal::fdt::detail::str_eq;
+        using hal::fdt::detail::str_starts_with;
+        static constexpr const char* kCompat[] = {"SUNW,ffb", "SUNW,afb"};
+        const char* compat = nullptr;
+        for (const char* c : kCompat)
+            if (str_eq(n.name, c) || (str_starts_with(n.name, c) && n.name[8] == '@')) compat = c;
+        uint64_t base = 0, size = 0;
+        if (!compat || g_platform_dev_count >= sizeof(g_platform_devs) / sizeof(g_platform_devs[0]) || !n.is_okay() ||
+            !n.get_reg_phys(0, base, size) || !base)
+            return;
+        hal::PlatformDevice& dev = g_platform_devs[g_platform_dev_count++];
+        dev.phys = static_cast<hal::PhysAddr>(base);
+        dev.size = kFfbApertureBytes;
+        dev.irq = 0;
+        dev.kind = abi::kPlatformSunFfb;
+        hal::fdt::copy_compat_str(dev.compat, compat);
+    });
+}
+
 extern "C" void hal_ofw_flatten(uint64_t of_entry) {
     if (!of_entry) return;
     using OfFn = void (*)(uint64_t*);
@@ -652,6 +682,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t /*of_entry*/) {
 
     hal::PhysAddr blk_mmio_phys = 0, net_mmio_phys = 0;
     probe_virtio(&blk_mmio_phys, &net_mmio_phys);
+    discover_upa_framebuffers();
     const hal::BootInfo boot{
         .abi_version = hal::kAbiVersion,
         .word_bits = 64,
@@ -684,6 +715,8 @@ extern "C" [[noreturn]] void hal_main(uint64_t /*of_entry*/) {
         .pci_mem_phys = kSabrePciMem,
         .call_frame = 48, // the six register arguments, above the save area of task_init_context
         .cmdline = hal_bootargs,
+        .platform_devices = g_platform_dev_count ? g_platform_devs : nullptr,
+        .platform_device_count = g_platform_dev_count,
     };
 
     kern_main(ops, boot);
