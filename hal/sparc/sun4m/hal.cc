@@ -8,6 +8,8 @@
 #include "abi/ring.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
+#include "../../common/fdt_platform.h"
+#include "../../common/ofw_fdt.h"
 #include "../../common/rtc.h"
 #include "../../common/usercopy.h"
 
@@ -32,14 +34,13 @@ static_assert(sizeof(TrapFrame32) <= sizeof(hal::TaskContext::storage));
 
 namespace {
 
-// Sun4m Slavio & SBus physical MMIO bases (QEMU -M SS-5 / SPARCstation 5)
+// Sun4m Slavio physical MMIO bases (QEMU -M SS-5 / SPARCstation 5)
 constexpr uint32_t kZs0Base       = 0x71100000u; // Zilog Z8530 SCC (Ch A ctrl=+4, data=+6)
 constexpr uint32_t kNvramRtcBase  = 0x71201FF8u; // Mostek M48T08 NVRAM RTC
 constexpr uint32_t kPowerBase     = 0x71910000u; // Slavio poweroff
 constexpr uint32_t kSysTimerBase  = 0x71D10000u; // Slavio System Counter/Timer (IRL 10, 2 MHz)
 constexpr uint32_t kSysIntBase    = 0x71E10000u; // Slavio System Interrupt Controller
 constexpr uint32_t kSysCtrlBase   = 0x71F00000u; // Slavio System Control (reset)
-constexpr uint32_t kEspScsiBase   = 0x78800000u; // SBus NCR 53C9x ESP SCSI HBA (stride 4)
 
 // Slavio System Interrupt Controller mask bits
 constexpr uint32_t kIntTimer10Bit = 1u << 19;    // Level 10 system timer
@@ -112,9 +113,10 @@ hal::AspaceRegistry<AspaceRec> g_aspaces;
 hal::MemRegion  g_mem_regions[1];
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 char g_cmdline[256];
-const hal::PlatformDevice g_platform_devs[] = {
-    {.phys = kEspScsiBase, .size = 0x1000u, .irq = 4u, .kind = abi::kPlatformEspScsi, .compat = "SUNW,esp"},
-};
+alignas(8) uint8_t g_ofw_fdt[32768];
+uint32_t g_ofw_fdt_size = 0;
+hal::PlatformDevice g_platform_devs[16];
+size_t g_platform_dev_count = 0;
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
 TrapFrame32* g_current_task = nullptr;
@@ -143,6 +145,10 @@ uint64_t timer_now() {
 }
 
 void timer_set_next(uint64_t delta_ticks) {
+    // Writing the Slavio Limit register resets the hardware counter to 0;
+    // fold the elapsed microseconds into g_timer_base_us so timer_now() never stalls.
+    const uint32_t elapsed = (mmio_r32(kSysTimerBase + 4u) >> 9) & 0x001FFFFFu;
+    g_timer_base_us += elapsed;
     uint32_t us = (delta_ticks > 500000u) ? 500000u : static_cast<uint32_t>(delta_ticks);
     if (us < 1000u) us = 1000u;
     g_timer_period_us = us;
@@ -560,27 +566,68 @@ extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
 }
 
 extern "C" [[noreturn]] void hal_main(uint32_t prom_vec) {
-    // Capture OpenBIOS/PROM v2+ bootargs (-append) while firmware mappings are active.
+    // Capture OpenBIOS/PROM v2+ bootargs (-append) and device tree while firmware mappings are active.
     if (prom_vec) {
         const auto* rv = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(prom_vec));
-        if (rv[0] == 0x10010407u && rv[1] >= 2u) {
-            const uint32_t bootargs_pp = rv[0x8Cu / 4u]; // pv_v2bootargs.bootargs
-            if (bootargs_pp) {
-                const uint32_t bootargs_p = *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(bootargs_pp));
-                if (bootargs_p) {
-                    const char* s = reinterpret_cast<const char*>(static_cast<uintptr_t>(bootargs_p));
-                    size_t i = 0;
-                    while (i + 1 < sizeof(g_cmdline) && s[i]) {
-                        g_cmdline[i] = s[i];
-                        ++i;
+        if (rv[0] == 0x10010407u) {
+            if (rv[1] >= 2u) {
+                const uint32_t bootargs_pp = rv[0x8Cu / 4u]; // pv_v2bootargs.bootargs
+                if (bootargs_pp) {
+                    const uint32_t bootargs_p = *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(bootargs_pp));
+                    if (bootargs_p) {
+                        const char* s = reinterpret_cast<const char*>(static_cast<uintptr_t>(bootargs_p));
+                        size_t i = 0;
+                        while (i + 1 < sizeof(g_cmdline) && s[i]) {
+                            g_cmdline[i] = s[i];
+                            ++i;
+                        }
+                        g_cmdline[i] = '\0';
                     }
-                    g_cmdline[i] = '\0';
                 }
             }
+            const auto* nops = reinterpret_cast<const hal::ofw::SunPromNodeOps*>(
+                static_cast<uintptr_t>(rv[0x1Cu / 4u])); // pv_nodeops
+            g_ofw_fdt_size = hal::ofw::flatten_prom_v2_to_fdt(g_ofw_fdt, sizeof(g_ofw_fdt), nops);
         }
     }
 
     init_srmmu();
+
+    // Discover platform devices (including SBus ESP SCSI) from the flattened OpenBIOS device tree.
+    if (g_ofw_fdt_size != 0) {
+        hal::fdt::FdtView fdt{};
+        if (hal::fdt::FdtView::parse(reinterpret_cast<uintptr_t>(g_ofw_fdt), fdt)) {
+            (void)hal::fdt::discover_platform_devices(fdt, g_platform_devs, 16u, g_platform_dev_count);
+            // OpenBOOT PROM v2 ESP nodes may carry only `name = "esp"` without a `compatible` property.
+            fdt.walk([&](const hal::fdt::Node& n) {
+                if (g_platform_dev_count >= 16u || !n.is_okay()) return;
+                if (!hal::fdt::detail::str_eq(n.name, "esp") &&
+                    !hal::fdt::detail::str_starts_with(n.name, "esp@") &&
+                    !hal::fdt::detail::str_eq(n.name, "SUNW,esp") &&
+                    !hal::fdt::detail::str_starts_with(n.name, "SUNW,esp@")) {
+                    return;
+                }
+                uint64_t base = 0, size = 0;
+                if (!n.get_reg_phys(0, base, size) || !base) return;
+                if (size == 0) size = 0x1000u;
+                for (size_t i = 0; i < g_platform_dev_count; ++i) {
+                    if (g_platform_devs[i].kind == abi::kPlatformEspScsi &&
+                        g_platform_devs[i].phys == static_cast<hal::PhysAddr>(base)) {
+                        return;
+                    }
+                }
+                uint32_t irq = 0;
+                (void)n.first_irq(irq);
+                hal::PlatformDevice dev{};
+                dev.phys = static_cast<hal::PhysAddr>(base);
+                dev.size = static_cast<uint32_t>(size > 0xFFFFFFFFu ? 0xFFFFFFFFu : size);
+                dev.irq = irq;
+                dev.kind = abi::kPlatformEspScsi;
+                hal::fdt::copy_compat_str(dev.compat, "SUNW,esp");
+                g_platform_devs[g_platform_dev_count++] = dev;
+            });
+        }
+    }
 
     // 128 MiB RAM: reserve [0x00000000, 0x01000000) (16 MiB for OpenBIOS + kernel), usable = 112 MiB.
     g_mem_regions[0] = hal::MemRegion{
@@ -643,7 +690,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t prom_vec) {
         .word_bits = 32,
         .boot_cpu_id = 0,
         .page_size = kPageSize,
-        .platform_blob = 0,
+        .platform_blob = g_ofw_fdt_size ? reinterpret_cast<uintptr_t>(g_ofw_fdt) : 0u,
         .timer_freq_hz = kTimerFreqHz,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,
@@ -668,8 +715,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t prom_vec) {
         .platform_name = "sun4m",
         .call_frame = 96,
         .cmdline = g_cmdline[0] ? g_cmdline : nullptr,
-        .platform_devices = g_platform_devs,
-        .platform_device_count = 1,
+        .platform_devices = g_platform_dev_count ? g_platform_devs : nullptr,
+        .platform_device_count = static_cast<uint32_t>(g_platform_dev_count),
     };
 
     kern_main(ops, boot);

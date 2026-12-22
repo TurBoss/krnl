@@ -1,4 +1,4 @@
-// Shared IEEE 1275 Open Firmware -> Flattened Device Tree (FDT v17) flattener
+// Shared Open Firmware / Sun PROM v2 -> Flattened Device Tree (FDT v17) flattener
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -12,12 +12,17 @@
 
 namespace hal::ofw {
 
-// Walks an IEEE 1275 Open Firmware device tree using `call(Cell* args)` and
-// writes a self-contained FDT v17 blob into `buf[0..cap)`.
-// `Cell` is uint32_t on PowerPC (32/64-bit OpenBIOS) and uint64_t on SPARC64.
-// Returns the FDT total size in bytes on success, or 0 on failure.
-template <typename Cell, typename CallFn>
-inline uint32_t flatten_to_fdt(uint8_t* buf, size_t cap, CallFn&& call) {
+// Core iterative DFS + FDT v17 serializer shared by IEEE 1275 OFW and Sun4m PROM v2/v3.
+// `ops` must provide:
+//   int32_t root();
+//   int32_t peer(int32_t ph);
+//   int32_t child(int32_t ph);
+//   const char* node_name(int32_t ph, char* buf, size_t cap);
+//   bool nextprop(int32_t ph, const char* prev, char* out, size_t cap);
+//   int32_t getproplen(int32_t ph, const char* name);
+//   int32_t getprop(int32_t ph, const char* name, void* out, uint32_t max_len);
+template <typename TreeOps>
+inline uint32_t flatten_tree_to_fdt(uint8_t* buf, size_t cap, TreeOps&& ops) {
     constexpr size_t kHdrSize = 40u;
     constexpr size_t kRsvSize = 16u; // 1 empty terminator entry (addr=0, size=0)
     constexpr size_t kStrCap  = 8192u;
@@ -66,65 +71,10 @@ inline uint32_t flatten_to_fdt(uint8_t* buf, size_t cap, CallFn&& call) {
         return off;
     };
 
-    auto to_cell = [](const void* p) -> Cell {
-        return static_cast<Cell>(reinterpret_cast<uintptr_t>(p));
-    };
-    auto of_finddevice = [&](const char* path) -> int32_t {
-        Cell a[5] = { to_cell("finddevice"), 1, 1, to_cell(path), static_cast<Cell>(-1) };
-        call(a);
-        return static_cast<int32_t>(a[4]);
-    };
-    auto of_peer = [&](int32_t ph) -> int32_t {
-        Cell a[5] = { to_cell("peer"), 1, 1, static_cast<Cell>(static_cast<uint32_t>(ph)), 0 };
-        call(a);
-        return static_cast<int32_t>(a[4]);
-    };
-    auto of_child = [&](int32_t ph) -> int32_t {
-        Cell a[5] = { to_cell("child"), 1, 1, static_cast<Cell>(static_cast<uint32_t>(ph)), 0 };
-        call(a);
-        return static_cast<int32_t>(a[4]);
-    };
-    auto of_pkg_to_path = [&](int32_t ph, char* out, uint32_t max_len) -> int32_t {
-        Cell a[7] = {
-            to_cell("package-to-path"), 3, 1,
-            static_cast<Cell>(static_cast<uint32_t>(ph)),
-            to_cell(out), static_cast<Cell>(max_len), static_cast<Cell>(-1),
-        };
-        call(a);
-        return static_cast<int32_t>(a[6]);
-    };
-    auto of_nextprop = [&](int32_t ph, const char* prev, char* out) -> int32_t {
-        Cell a[7] = {
-            to_cell("nextprop"), 3, 1,
-            static_cast<Cell>(static_cast<uint32_t>(ph)),
-            to_cell(prev), to_cell(out), static_cast<Cell>(-1),
-        };
-        call(a);
-        return static_cast<int32_t>(a[6]);
-    };
-    auto of_getproplen = [&](int32_t ph, const char* name) -> int32_t {
-        Cell a[6] = {
-            to_cell("getproplen"), 2, 1,
-            static_cast<Cell>(static_cast<uint32_t>(ph)),
-            to_cell(name), static_cast<Cell>(-1),
-        };
-        call(a);
-        return static_cast<int32_t>(a[5]);
-    };
-    auto of_getprop = [&](int32_t ph, const char* name, void* out, uint32_t max_len) -> int32_t {
-        Cell a[8] = {
-            to_cell("getprop"), 4, 1,
-            static_cast<Cell>(static_cast<uint32_t>(ph)),
-            to_cell(name), to_cell(out), static_cast<Cell>(max_len), static_cast<Cell>(-1),
-        };
-        call(a);
-        return static_cast<int32_t>(a[7]);
-    };
-
-    const int32_t root = of_finddevice("/");
+    const int32_t root = ops.root();
     if (root == 0 || root == -1) return 0;
 
-    // Iterative pre-order DFS over the Open Firmware device tree.
+    // Iterative pre-order DFS over the firmware device tree.
     struct Frame {
         int32_t ph;
         int32_t next_child;
@@ -145,24 +95,8 @@ inline uint32_t flatten_to_fdt(uint8_t* buf, size_t cap, CallFn&& call) {
             cur.entered = true;
 
             // Emit FDT_BEGIN_NODE with unit-qualified basename ("" for root).
-            const char* node_name = "";
-            if (sp > 1u) {
-                path_buf[0] = '\0';
-                const int32_t plen = of_pkg_to_path(cur.ph, path_buf, sizeof(path_buf) - 1u);
-                if (plen > 0) {
-                    const size_t n = (static_cast<size_t>(plen) < sizeof(path_buf))
-                                         ? static_cast<size_t>(plen)
-                                         : (sizeof(path_buf) - 1u);
-                    path_buf[n] = '\0';
-                    size_t end = n;
-                    while (end > 0 && path_buf[end - 1u] == '\0') --end;
-                    while (end > 1u && path_buf[end - 1u] == '/') --end;
-                    path_buf[end] = '\0';
-                    size_t slash = end;
-                    while (slash > 0 && path_buf[slash - 1u] != '/') --slash;
-                    node_name = path_buf + slash;
-                }
-            }
+            const char* node_name = (sp > 1u) ? ops.node_name(cur.ph, path_buf, sizeof(path_buf)) : "";
+            if (!node_name) node_name = "";
             size_t nlen = 0;
             while (node_name[nlen] != '\0') ++nlen;
             put_u32(hal::fdt::kTokBeginNode);
@@ -172,8 +106,7 @@ inline uint32_t flatten_to_fdt(uint8_t* buf, size_t cap, CallFn&& call) {
             prev_name[0] = '\0';
             for (uint32_t pguard = 0; pguard < 128u && !overflow; ++pguard) {
                 prop_name[0] = '\0';
-                const int32_t nr = of_nextprop(cur.ph, prev_name, prop_name);
-                if (nr <= 0 || prop_name[0] == '\0') break;
+                if (!ops.nextprop(cur.ph, prev_name, prop_name, sizeof(prop_name)) || prop_name[0] == '\0') break;
                 size_t k = 0;
                 while (k + 1u < sizeof(prev_name) && prop_name[k] != '\0') {
                     prev_name[k] = prop_name[k];
@@ -181,12 +114,12 @@ inline uint32_t flatten_to_fdt(uint8_t* buf, size_t cap, CallFn&& call) {
                 }
                 prev_name[k] = '\0';
 
-                const int32_t vlen = of_getproplen(cur.ph, prop_name);
+                const int32_t vlen = ops.getproplen(cur.ph, prop_name);
                 if (vlen < 0) continue;
                 uint32_t actual = static_cast<uint32_t>(vlen);
                 if (actual > sizeof(prop_val)) actual = sizeof(prop_val);
                 if (actual > 0) {
-                    const int32_t got = of_getprop(cur.ph, prop_name, prop_val, actual);
+                    const int32_t got = ops.getprop(cur.ph, prop_name, prop_val, actual);
                     if (got < 0) continue;
                     if (static_cast<uint32_t>(got) < actual) actual = static_cast<uint32_t>(got);
                 }
@@ -198,12 +131,12 @@ inline uint32_t flatten_to_fdt(uint8_t* buf, size_t cap, CallFn&& call) {
                 if (actual > 0) put_bytes_aligned(prop_val, actual);
             }
 
-            cur.next_child = of_child(cur.ph);
+            cur.next_child = ops.child(cur.ph);
         }
 
         if (cur.next_child != 0 && cur.next_child != -1 && sp < hal::fdt::kMaxDepth) {
             const int32_t ch = cur.next_child;
-            cur.next_child = of_peer(ch);
+            cur.next_child = ops.peer(ch);
             stack[sp++] = Frame{ch, 0, false};
         } else {
             put_u32(hal::fdt::kTokEndNode);
@@ -236,6 +169,135 @@ inline uint32_t flatten_to_fdt(uint8_t* buf, size_t cap, CallFn&& call) {
     abi::wr_be32(buf + 32, static_cast<uint32_t>(str_len));
     abi::wr_be32(buf + 36, static_cast<uint32_t>(st_len));
     return total;
+}
+
+// Walks an IEEE 1275 Open Firmware device tree using `call(Cell* args)` and
+// writes a self-contained FDT v17 blob into `buf[0..cap)`.
+// `Cell` is uint32_t on PowerPC (32/64-bit OpenBIOS) and uint64_t on SPARC64.
+// Returns the FDT total size in bytes on success, or 0 on failure.
+template <typename Cell, typename CallFn>
+inline uint32_t flatten_to_fdt(uint8_t* buf, size_t cap, CallFn&& call) {
+    struct Ieee1275Ops {
+        CallFn& call;
+        static Cell to_cell(const void* p) {
+            return static_cast<Cell>(reinterpret_cast<uintptr_t>(p));
+        }
+        int32_t root() {
+            Cell a[5] = { to_cell("finddevice"), 1, 1, to_cell("/"), static_cast<Cell>(-1) };
+            call(a);
+            return static_cast<int32_t>(a[4]);
+        }
+        int32_t peer(int32_t ph) {
+            Cell a[5] = { to_cell("peer"), 1, 1, static_cast<Cell>(static_cast<uint32_t>(ph)), 0 };
+            call(a);
+            return static_cast<int32_t>(a[4]);
+        }
+        int32_t child(int32_t ph) {
+            Cell a[5] = { to_cell("child"), 1, 1, static_cast<Cell>(static_cast<uint32_t>(ph)), 0 };
+            call(a);
+            return static_cast<int32_t>(a[4]);
+        }
+        const char* node_name(int32_t ph, char* out, size_t max_len) {
+            out[0] = '\0';
+            Cell a[7] = {
+                to_cell("package-to-path"), 3, 1,
+                static_cast<Cell>(static_cast<uint32_t>(ph)),
+                to_cell(out), static_cast<Cell>(max_len - 1u), static_cast<Cell>(-1),
+            };
+            call(a);
+            const int32_t plen = static_cast<int32_t>(a[6]);
+            if (plen <= 0) return "";
+            const size_t n = (static_cast<size_t>(plen) < max_len) ? static_cast<size_t>(plen) : (max_len - 1u);
+            out[n] = '\0';
+            size_t end = n;
+            while (end > 0 && out[end - 1u] == '\0') --end;
+            while (end > 1u && out[end - 1u] == '/') --end;
+            out[end] = '\0';
+            size_t slash = end;
+            while (slash > 0 && out[slash - 1u] != '/') --slash;
+            return out + slash;
+        }
+        bool nextprop(int32_t ph, const char* prev, char* out, size_t) {
+            Cell a[7] = {
+                to_cell("nextprop"), 3, 1,
+                static_cast<Cell>(static_cast<uint32_t>(ph)),
+                to_cell(prev), to_cell(out), static_cast<Cell>(-1),
+            };
+            call(a);
+            return static_cast<int32_t>(a[6]) > 0;
+        }
+        int32_t getproplen(int32_t ph, const char* name) {
+            Cell a[6] = {
+                to_cell("getproplen"), 2, 1,
+                static_cast<Cell>(static_cast<uint32_t>(ph)),
+                to_cell(name), static_cast<Cell>(-1),
+            };
+            call(a);
+            return static_cast<int32_t>(a[5]);
+        }
+        int32_t getprop(int32_t ph, const char* name, void* out, uint32_t max_len) {
+            Cell a[8] = {
+                to_cell("getprop"), 4, 1,
+                static_cast<Cell>(static_cast<uint32_t>(ph)),
+                to_cell(name), to_cell(out), static_cast<Cell>(max_len), static_cast<Cell>(-1),
+            };
+            call(a);
+            return static_cast<int32_t>(a[7]);
+        }
+    };
+    return flatten_tree_to_fdt(buf, cap, Ieee1275Ops{call});
+}
+
+// Sun4m OpenBOOT PROM v2/v3 linux_nodeops table (romvec->pv_nodeops at offset 0x1C).
+struct SunPromNodeOps {
+    int32_t (*no_nextnode)(int32_t node);
+    int32_t (*no_child)(int32_t node);
+    int32_t (*no_proplen)(int32_t node, const char* name);
+    int32_t (*no_getprop)(int32_t node, const char* name, char* val);
+    int32_t (*no_setprop)(int32_t node, const char* name, char* val, int32_t len);
+    const char* (*no_nextprop)(int32_t node, const char* name);
+};
+
+// Walks a Sun4m OpenBOOT PROM v2/v3 device tree via `pv_nodeops` into an FDT v17 blob.
+inline uint32_t flatten_prom_v2_to_fdt(uint8_t* buf, size_t cap, const SunPromNodeOps* nops) {
+    if (!nops || !nops->no_nextnode || !nops->no_child || !nops->no_proplen ||
+        !nops->no_getprop || !nops->no_nextprop) {
+        return 0;
+    }
+    struct PromV2Ops {
+        const SunPromNodeOps* nops;
+        int32_t root() { return nops->no_nextnode(0); }
+        int32_t peer(int32_t ph) { return nops->no_nextnode(ph); }
+        int32_t child(int32_t ph) { return nops->no_child(ph); }
+        const char* node_name(int32_t ph, char* out, size_t max_len) {
+            const int32_t len = nops->no_proplen(ph, "name");
+            if (len <= 0 || static_cast<size_t>(len) >= max_len) return "";
+            if (nops->no_getprop(ph, "name", out) < 0) return "";
+            out[len] = '\0';
+            return out;
+        }
+        bool nextprop(int32_t ph, const char* prev, char* out, size_t max_len) {
+            const char* nxt = nops->no_nextprop(ph, prev);
+            if (!nxt || nxt[0] == '\0') return false;
+            size_t i = 0;
+            while (i + 1u < max_len && nxt[i] != '\0') {
+                out[i] = nxt[i];
+                ++i;
+            }
+            out[i] = '\0';
+            return true;
+        }
+        int32_t getproplen(int32_t ph, const char* name) {
+            return nops->no_proplen(ph, name);
+        }
+        int32_t getprop(int32_t ph, const char* name, void* out, uint32_t max_len) {
+            // no_getprop has no length parameter; skip properties larger than our buffer.
+            const int32_t len = nops->no_proplen(ph, name);
+            if (len < 0 || static_cast<uint32_t>(len) > max_len) return -1;
+            return nops->no_getprop(ph, name, static_cast<char*>(out));
+        }
+    };
+    return flatten_tree_to_fdt(buf, cap, PromV2Ops{nops});
 }
 
 } // namespace hal::ofw

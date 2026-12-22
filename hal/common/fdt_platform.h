@@ -312,6 +312,8 @@ inline constexpr CompatMap kPlatformCompatTable[] = {
     {"rockchip,rk3066-i2s",           abi::kPlatformRk817Audio},
     {"rockchip,rk3399-saradc",        abi::kPlatformRkGamepad},
     {"rockchip,rk3066-saradc",        abi::kPlatformRkGamepad},
+    {"SUNW,esp",                      abi::kPlatformEspScsi},
+    {"sunw,esp",                      abi::kPlatformEspScsi},
 };
 
 // Match in Devicetree `compatible` list order (most-specific first), optionally returning the matched string.
