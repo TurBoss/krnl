@@ -2398,6 +2398,8 @@ XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drive
 
 RDNA_SRCS := driver rdna_device rdna_gart rdna_cg rdna_queue rdna_fw rdna_pipe rdna_pipe3d rdna_pipe3d_draw rdna_gfx_ring rdna_graphics_cg rdna_format rdna_draw rdna_raster rdna_discovery rdna_gfx11 rdna_smu rdna_dcn
 RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
+SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display impact_2d impact_mode impact_vfc impact_ddc
+SGI_IMPACT_OBJS := $(patsubst %,$(USER_DIR)/fb_sgi_impact_%.o,$(SGI_IMPACT_SRCS))
 
 SUN_FFB_OBJS := $(patsubst %,$(USER_DIR)/fb_sun_ffb_%.o,driver ffb_2d ffb_display ffb_3d ffb_fog afb)
 FB_DRV_OBJS := \
@@ -2424,6 +2426,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_matrox_mga_display.o \
 	$(USER_DIR)/fb_matrox_mga_2d.o \
 	$(USER_DIR)/fb_matrox_mga_3d.o \
+	$(SGI_IMPACT_OBJS) \
 	$(USER_DIR)/fb_s3_savage.o \
 	$(USER_DIR)/fb_s3_savage_savage_display.o \
 	$(USER_DIR)/fb_s3_savage_savage_2d.o \
@@ -2442,6 +2445,11 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_i128_i128_display.o \
 	$(USER_DIR)/fb_i128_i128_2d.o \
 	$(USER_DIR)/fb_i128_i128_3d.o \
+	$(USER_DIR)/fb_3dlabs_glint.o \
+	$(USER_DIR)/fb_permedia.o \
+	$(USER_DIR)/fb_permedia_pm_display.o \
+	$(USER_DIR)/fb_permedia_pm_2d.o \
+	$(USER_DIR)/fb_permedia_pm_3d.o \
 	$(USER_DIR)/fb_radeon.o \
 	$(USER_DIR)/fb_radeon_radeon_display.o \
 	$(USER_DIR)/fb_radeon_radeon_2d.o \
@@ -2486,6 +2494,9 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_sis300_sis6326_3d.o \
 	$(USER_DIR)/fb_sis315.o \
 	$(USER_DIR)/fb_sis315_sis315_3d.o \
+	$(USER_DIR)/fb_trident.o \
+	$(USER_DIR)/fb_trident_trident_display.o \
+	$(USER_DIR)/fb_trident_trident_2d.o \
 	$(USER_DIR)/fb_common_agp.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -2662,6 +2673,24 @@ $(USER_DIR)/fb_matrox_%.o: gpu/drivers/matrox-mga/%.cc $(MATROX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
+SGI_IMPACT_HDRS := $(wildcard gpu/drivers/sgi-impact/*.h) gpu/drivers/sgi-common/xio.h gpu/drivers/common/tnl.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(FB_DRV_H) $(I2C_CORE_HDRS) $(ABI_HDRS) user/common/klog.h
+$(USER_DIR)/fb_sgi_impact_%.o: gpu/drivers/sgi-impact/%.cc $(SGI_IMPACT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+GLINT_HDRS := $(wildcard gpu/drivers/3dlabs-common/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_3dlabs_glint.o: gpu/drivers/3dlabs-common/glint.cc $(GLINT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+PERMEDIA_HDRS := $(wildcard gpu/drivers/3dlabs-permedia/*.h) $(GLINT_HDRS) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h user/common/klog.h
+$(USER_DIR)/fb_permedia.o: gpu/drivers/3dlabs-permedia/driver.cc $(PERMEDIA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_permedia_%.o: gpu/drivers/3dlabs-permedia/%.cc $(PERMEDIA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
 SAVAGE_HDRS := $(wildcard gpu/drivers/s3-savage/*.h gpu/drivers/s3-common/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/mode.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
 $(USER_DIR)/fb_s3_savage.o: gpu/drivers/s3-savage/driver.cc $(SAVAGE_HDRS)
 	@mkdir -p $(dir $@)
@@ -2820,6 +2849,14 @@ $(USER_DIR)/fb_sis315.o: gpu/drivers/sis-315/driver.cc $(SIS315_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_sis315_%.o: gpu/drivers/sis-315/%.cc $(SIS315_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+TRIDENT_HDRS := $(wildcard gpu/drivers/trident-3dimage/*.h) gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/fixed_util.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h gpu/drivers/common/mode.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_trident.o: gpu/drivers/trident-3dimage/driver.cc $(TRIDENT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_trident_%.o: gpu/drivers/trident-3dimage/%.cc $(TRIDENT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
