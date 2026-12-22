@@ -194,6 +194,7 @@ constexpr uint16_t kPciVendNetvin   = 0x4A14u;
 constexpr uint16_t kPciVendSurecom  = 0x10BDu;
 constexpr uint16_t kPciVendHoltek   = 0x12C3u;
 constexpr uint16_t kPciVendProlan   = 0x8C4Au;
+constexpr uint16_t kPciVendDec      = 0x1011u; // Digital Equipment Corporation
 constexpr uint16_t kPciDevAliM5455  = 0x5455u; // ALi / ULi M5455 AC'97 Audio Controller
 
 // IEEE 1394 OHCI FireWire Controller PCI Device IDs
@@ -277,6 +278,8 @@ constexpr uint16_t kPciDevMatroxG200_PCI   = 0x0520u; // Matrox Millennium G200 
 constexpr uint16_t kPciDevMatroxG200       = 0x0521u; // Matrox Millennium G200 AGP
 constexpr uint16_t kPciDevMatroxG400       = 0x0525u; // Matrox Millennium G400 / G450
 constexpr uint16_t kPciDevMatroxG550       = 0x2527u; // Matrox Millennium G550
+constexpr uint16_t kPciDevDecTga           = 0x0004u; // DEC 21030 TGA (ZLXp-E1/E2/E3)
+constexpr uint16_t kPciDevDecTga2          = 0x000Du; // DEC 21130 TGA2 (PowerStorm 3D30/4D20)
 constexpr uint16_t kPciDevRealtek8168      = 0x8168u;
 constexpr uint16_t kPciDevRtl8111          = 0x8168u; // RTL8111/8168/8411 PCIe GbE
 constexpr uint16_t kPciDevRtl8161          = 0x8161u; // RTL8111/8168 variant
@@ -507,6 +510,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
         }
     }
     if (vendor == kPciVendBochs && device == kPciDevBochsVga) return "qemu-vga";
+    if (vendor == kPciVendDec && (device == kPciDevDecTga || device == kPciDevDecTga2)) return "dec-tga";
     if (vendor == kPciVendMatrox) {
         switch (device) {
             case kPciDevMatrox1064SG:
