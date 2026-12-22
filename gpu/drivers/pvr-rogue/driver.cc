@@ -20,6 +20,7 @@ struct ProbeState {
     uint32_t bvnc_hi = 0;
     uint32_t irq = 0;
     uint32_t mmio_size = 0;
+    const pvr::rogue::DeviceInfo* dev_info = nullptr;
     bool matched = false;
 };
 
@@ -65,6 +66,12 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     append_hex32(out, g_probe.bvnc_lo);
     append_text(out, " pvr_bvnc_match=");
     (void)out.push(g_probe.matched ? '1' : '0');
+    if (g_probe.dev_info) {
+        append_text(out, " pvr_name=");
+        append_text(out, g_probe.dev_info->name);
+        append_text(out, " pvr_fwproc_type=");
+        append_text(out, pvr::rogue::fw_processor_name(g_probe.dev_info->fw_proc));
+    }
     append_key_uint(out, " pvr_irq=", g_probe.irq);
     append_key_uint(out, " pvr_mmio_bytes=", g_probe.mmio_size);
     append_text(out, " pvr_boot=");
@@ -201,19 +208,20 @@ void attach_pvr_rogue(abi::IoRing& ring, FbDev& display) {
         g_probe.bvnc_hi = hi;
         g_probe.irq = info.irq;
         g_probe.mmio_size = info.mmio_size;
-        g_probe.matched = bvnc == pvr::rogue::kExpectedBvnc;
+        g_probe.dev_info = pvr::rogue::find_device_info(bvnc);
+        g_probe.matched = g_probe.dev_info != nullptr;
 
         usr::KlogLine(ring).s("[pvr-rogue] pbvnc lo=0x").x(lo, 8).s(" hi=0x").x(hi, 8)
-            .s(" bvnc=0x").x(static_cast<uint32_t>(bvnc >> 32), 8)
-            .x(static_cast<uint32_t>(bvnc), 8)
-            .s(" expected=0x").x(static_cast<uint32_t>(pvr::rogue::kExpectedBvnc >> 32), 8)
-            .x(static_cast<uint32_t>(pvr::rogue::kExpectedBvnc), 8);
+            .s(" bvnc=").u(pvr::rogue::bvnc_b(bvnc)).s(".").u(pvr::rogue::bvnc_v(bvnc))
+            .s(".").u(pvr::rogue::bvnc_n(bvnc)).s(".").u(pvr::rogue::bvnc_c(bvnc));
         display.hw_status = status;
         if (g_probe.matched) {
             display.hw_info = "pvr-rogue-detected";
-            usr::KlogLine(ring).s("[pvr-rogue] detected BXE-4-32");
+            usr::KlogLine(ring).s("[pvr-rogue] detected ").s(g_probe.dev_info->name)
+                .s(" (").s(g_probe.dev_info->series).s(", fw=")
+                .s(pvr::rogue::fw_processor_name(g_probe.dev_info->fw_proc)).s(")");
             pvr::rogue::boot_firmware(ring, static_cast<uintptr_t>(info.mmio_va),
-                                      info.mmio_size, info.irq, g_boot);
+                                      info.mmio_size, info.irq, g_boot, g_probe.dev_info);
             switch (g_boot.phase) {
                 case pvr::rogue::BootPhase::kBooted:
                     if (pvr::rogue::runtime_self_test_passed() && pvr::rogue::rt::init(ring)) {

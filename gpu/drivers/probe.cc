@@ -86,6 +86,7 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia2v, probe_3dlabs_permedia_pci},
     {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia3,  probe_3dlabs_permedia_pci},
     {abi::kPciVendTi,     abi::kPciDevTiPermedia2,      probe_3dlabs_permedia_pci},
+    {abi::kPciVend3dlabs, abi::kPciDev3dlabsGamma,      probe_3dlabs_glint_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiR100Qd,   probe_ati_radeon_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiR100Qe,   probe_ati_radeon_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiR100Qf,   probe_ati_radeon_pci},
@@ -98,6 +99,9 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendAti,    abi::kPciDevAtiRv200,    probe_ati_radeon_pci},
     // SiS 315H, 315, 315PRO
     {abi::kPciVendSis, 0x0310u, probe_sis_315_pci}, {abi::kPciVendSis, 0x0315u, probe_sis_315_pci}, {abi::kPciVendSis, 0x0325u, probe_sis_315_pci},
+    // Intel i810, i810-DC100, i810E, i815
+    {abi::kPciVendIntel, 0x7121u, probe_intel_i810_pci}, {abi::kPciVendIntel, 0x7123u, probe_intel_i810_pci},
+    {abi::kPciVendIntel, 0x7125u, probe_intel_i810_pci}, {abi::kPciVendIntel, 0x1132u, probe_intel_i810_pci},
     // ATI Mach64: 3D Rage Pro, Rage LT Pro, Rage XL/XC, Rage Mobility
     {abi::kPciVendAti, 0x4742u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4744u, probe_ati_mach64_pci},
     {abi::kPciVendAti, 0x4749u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4750u, probe_ati_mach64_pci},

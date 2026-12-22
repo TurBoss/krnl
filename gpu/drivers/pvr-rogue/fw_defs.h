@@ -444,7 +444,10 @@ constexpr uint32_t kMipsStateUnmappedAddr = 44u;
 // GPU registers used by the MIPS wrapper boot sequence.
 constexpr uint64_t kRegBasePhys = 0x18000000ULL;
 constexpr uint32_t kRegSoftReset = 0x0100u;
-constexpr uint64_t kSoftResetMask = 0xFFEFFFFFFFFFFC3DULL;
+constexpr uint32_t kRegSoftReset2 = 0x0108u;
+constexpr uint64_t kSoftResetMask = 0xFFEFFFFFFFFFFC3DULL;       // PBE2_IN_XE
+constexpr uint64_t kSoftResetMaskStandard = 0x00E7FFFFFFFFFC3DULL;
+constexpr uint64_t kSoftReset2Mask = 0x00000000001FFFFFULL;
 constexpr uint64_t kSoftResetRascalDusts = 0x000001F8E0000000ULL;
 constexpr uint64_t kSoftResetGarten = 0x0000000100000000ULL;
 constexpr uint32_t kRegSysBusSecure = 0xA100u;
@@ -452,7 +455,46 @@ constexpr uint32_t kRegSlcCtrlMisc = 0x3800u;
 constexpr uint32_t kSlcCtrlMiscPsgHazard = 0x00000002u;
 constexpr uint32_t kSlcCtrlMiscAddrDecodePvrHash1 = 0x00200000u;
 constexpr uint32_t kSlcCtrlMiscBypassBurstCombiner = 0x00000001u;
+constexpr uint32_t kSlcCtrlMiscLazyWbOverride = 0x00000010u;
 constexpr uint32_t kRegAxiAceLiteConfig = 0x38C0u;
+constexpr uint32_t kRegBifCatBase0 = 0x1200u;
+
+// RISC-V firmware processor registers (BXM-4-64, BXS-4-64, etc.).
+constexpr uint32_t kRegFwcoreAddrRemapConfig0 = 0x3000u;
+constexpr uint32_t kRegFwcoreBoot = 0x3090u;
+constexpr uint32_t kRegFwcoreMemCatBase0 = 0x30F0u;
+constexpr uint32_t kRegIrqOs0EventStatus = 0x0BD8u;
+constexpr uint32_t kRegIrqOs0EventClear = 0x0BE8u;
+constexpr uint32_t kIrqOs0EventSourceEn = 0x00000001u;
+constexpr uint64_t kFwcoreRemapFetchEn = 1ULL << 60;
+constexpr uint64_t kFwcoreRemapLoadStoreEn = 1ULL << 61;
+constexpr uint32_t kFwcoreRemapSizeShift = 44u;
+constexpr uint32_t kFwcoreRemapSizeAlignShift = 12u;
+constexpr uint32_t kFwcoreRemapCbaseShift = 40u;
+constexpr uint32_t kRiscvRegionSize = 0x10000000u; // 256 MiB per region
+constexpr uint32_t kRiscvRegionShift = 28u;
+constexpr uint32_t kRiscvRegionBootldrData = 5u;
+constexpr uint32_t kRiscvRegionSharedCachedData = 6u;
+constexpr uint32_t kRiscvRegionCoremem = 8u;
+constexpr uint32_t kRiscvRegionBootldrCode = 12u;
+constexpr uint32_t kRiscvRegionSharedUncachedData = 13u;
+
+constexpr uint32_t riscv_region_base(uint32_t region) {
+    return region << kRiscvRegionShift;
+}
+constexpr uint32_t riscv_region_remap_reg(uint32_t region) {
+    return kRegFwcoreAddrRemapConfig0 + region * 8u;
+}
+
+// rogue_riscv_fw_boot_data layout at start of RISC-V private data allocation.
+constexpr uint32_t kRiscvBootDataCoreCodeDevVa = 0u;
+constexpr uint32_t kRiscvBootDataCoreDataDevVa = 8u;
+constexpr uint32_t kRiscvBootDataCoreCodeFwAddr = 16u;
+constexpr uint32_t kRiscvBootDataCoreDataFwAddr = 20u;
+constexpr uint32_t kRiscvBootDataCoreCodeSize = 24u;
+constexpr uint32_t kRiscvBootDataCoreDataSize = 28u;
+constexpr uint32_t kRiscvBootDataFlags = 32u;
+constexpr uint32_t kRiscvBootDataSize = 40u;
 // PDS/USC execution base registers (normally programmed by the firmware's
 // GPU init routine from SYSINIT sPDSExecBase/sUSCExecBase).
 constexpr uint32_t kRegPdsExecBase = 0x0610u;
