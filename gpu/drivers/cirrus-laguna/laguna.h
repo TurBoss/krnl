@@ -28,6 +28,7 @@ struct TexLayout {
     uint32_t sw[kMaxLevels] = {}, sh[kMaxLevels] = {};   // stored size, texels
     uint32_t x[kMaxLevels] = {}, y[kMaxLevels] = {};     // origin of a level in the rectangle, bytes and lines
     bool init(PipeFmt fmt, abi::PipeTexTarget target, uint32_t width, uint32_t height, uint32_t levels, uint32_t pitch);
+    bool init_zs(uint32_t width, uint32_t height, uint32_t pitch); // Z16: lines of the whole pitch from byte 0
     uint32_t kx(uint32_t l) const { return fixed_pow2(lw[l]) ? sw[l] / lw[l] : 1u; } // texel repeats when scaled up
     uint32_t ky(uint32_t l) const { return fixed_pow2(lh[l]) ? sh[l] / lh[l] : 1u; }
     static bool fixed_pow2(uint32_t v) { return !(v & (v - 1u)); }
@@ -47,8 +48,9 @@ struct Shelf {
 struct Span {
     uint32_t shelf = 0, x = 0, w = 0;
 };
+// A placed texture (hw_bo_place); the slot in LgDev::tex is its key
 struct TexEntry {
-    uint64_t bo = 0; // the texture's BO, which identifies it
+    bool live = false, lost = false; // lost: no room after a change of the pitch, the key stays until hw_bo_unplace
     bool dirty_pad = false; // drawn to: the padding of its levels is stale
     uint32_t serial = 0, width = 0, height = 0, levels = 0;
     PipeFmt fmt = PipeFmt::kNone;
@@ -128,10 +130,11 @@ void init_2d(FbDev& b);
 
 // Textures (laguna_tex.cc)
 uint32_t texel_format(PipeFmt fmt);
-TexEntry* tex_find(LgDev* d, const pipe::Texture& t, bool create);
+TexEntry* tex_find(LgDev* d, const pipe::Texture& t);
 TexEntry* tex_of_surface(LgDev* d, const pipe::Surface& s);
+TexEntry* zs_of_surface(LgDev* d, const pipe::Surface& s);
+uint32_t tex_count(const LgDev* d);
 bool tex_repad(LgDev* d, TexEntry& e);
-void tex_drop(LgDev* d, uint64_t off, uint64_t bytes);
 bool heap_reclaim(LgDev* d);
 void init_tex(FbDev& b);
 uint64_t zs_bytes(const LgDev* d, uint32_t height);

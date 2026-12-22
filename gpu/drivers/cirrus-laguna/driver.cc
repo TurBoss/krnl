@@ -135,10 +135,9 @@ void hw_status(FbDev* self, gpu::Vec<char>& out) {
         while (n) out.append(&s[--n], 1);
     };
     num("triangles", d->triangles), num("primitives", d->prims), num("packets", d->packets), num("fills", d->fills), num("copies", d->copies);
-    num("tex_pages", d->pages.size()), num("textures", d->tex.size()), num("lockups", d->lockups);
+    num("tex_pages", d->pages.size()), num("textures", tex_count(d)), num("lockups", d->lockups);
 }
 
-void hw_vram_free(FbDev* self, uint64_t off, uint64_t bytes) { tex_drop(dev_of(self), off, bytes); }
 bool hw_vram_reclaim(FbDev* self) { return heap_reclaim(dev_of(self)); }
 
 } // namespace
@@ -172,7 +171,7 @@ FbDev* probe_cirrus_laguna_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
     d.base.hw_present = d.base.hw_2d_accel = d.base.hw_3d_accel = true;
     d.base.hw_status = hw_status;
     d.base.hw_flush = lg_flush, d.base.hw_wait_idle = lg_wait_idle;
-    d.base.hw_vram_free = hw_vram_free, d.base.hw_vram_reclaim = hw_vram_reclaim;
+    d.base.hw_vram_reclaim = hw_vram_reclaim;
     d.base.hw_set_mode = lg_hw_set_mode, d.base.hw_set_scanout = lg_hw_set_scanout;
     d.base.depths = kDepth8 | kDepth15 | kDepth16 | kDepth24 | kDepth32;
     init_2d(d.base);

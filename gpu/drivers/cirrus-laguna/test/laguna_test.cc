@@ -119,6 +119,7 @@ void open_card() {
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
     dbg_from_env();
     g_free.clear(), g_free[kHeapAt] = kVram - kHeapAt, g_taken = 0;
+    forget_textures();
     fb::LgDev& d = g_lg;
     d = fb::LgDev{};
     d.mmio = 0x1000, d.rev = 3, d.vram = kVram, d.il = 2, d.device = fb::kDev5465;
@@ -127,7 +128,7 @@ void open_card() {
     d.base.vram_take = vram_take, d.base.vram_give = vram_give;
     d.base.depths = fb::kDepth8 | fb::kDepth15 | fb::kDepth16 | fb::kDepth24 | fb::kDepth32;
     d.base.hw_flush = fb::lg_flush, d.base.hw_wait_idle = fb::lg_wait_idle;
-    d.base.hw_vram_free = fb::hw_vram_free, d.base.hw_vram_reclaim = fb::hw_vram_reclaim;
+    d.base.hw_vram_reclaim = fb::hw_vram_reclaim;
     fb::init_2d(d.base), fb::init_tex(d.base), fb::init_pipe(d.base);
     check(fb::lg_hw_set_mode(&d.base, 1024, 768, 32) && d.pitch == 4096, "mode for the pictures");
     g_rig.name = "Laguna3D", g_rig.dev = &d.base, g_rig.vram = &g_emu.vram, g_rig.units = 1;
@@ -241,16 +242,35 @@ void test_display() {
     check(start == 0x300000 / 4 && !fb::lg_hw_set_scanout(&b, 0x300002, false), "scanout address %x", start);
 }
 
-// Textures come and go in the heap, empty pages go back, a new pitch keeps their texels
+// gpu-srv's question for a texture in the driver's layout
+bool place(P::Texture& t, fb::BoKind kind = fb::BoKind::kTexLayout) {
+    fb::BoPlace q;
+    q.kind = kind, q.tex = &t, q.width = t.width, q.height = t.height, q.align = 4096;
+    q.bytes = (dev()->pipe_tex_size(dev(), t) + 4095u) & ~uint64_t{4095};
+    uint64_t key = 0;
+    if (!q.bytes || !dev()->hw_bo_place(dev(), q, key)) return false;
+    t.mem = {key, q.bytes};
+    return true;
+}
+
+// Textures come and go in the heap, empty pages go back, a new pitch keeps their texels, a new one is cleared
 void test_heap() {
     open_card();
     g_where = "heap";
     std::vector<P::Texture> tex;
     std::vector<std::vector<uint8_t>> data;
-    for (uint32_t i = 0; i < 40; ++i) {
+    auto make = [&](uint32_t i) {
         P::Texture t;
         t.fmt = i & 1 ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm, t.target = PipeTexTarget::k2D, t.width = 16u << rnd(4), t.height = 8u << rnd(5);
-        t.levels = 1 + rnd(3), t.driver_layout = true, t.mem = {(8u << 20) + i * 0x40000u, 0x40000};
+        t.levels = 1 + rnd(3), t.driver_layout = true;
+        check(place(t), "place %u", i);
+        return t;
+    };
+    P::Texture t;
+    t.fmt = PipeFmt::kB8G8R8A8Unorm, t.target = PipeTexTarget::k2D, t.width = t.height = 32, t.driver_layout = true;
+    check(!place(t, fb::BoKind::kTexture) && !place(t, fb::BoKind::kColor), "only textures in the driver's layout are placed");
+    for (uint32_t i = 0; i < 40; ++i) {
+        t = make(i);
         const uint32_t n = t.width * t.height * P::fmt_info(t.fmt).bytes;
         std::vector<uint8_t> px(n);
         for (uint8_t& v : px) v = static_cast<uint8_t>(rnd(256));
@@ -268,15 +288,25 @@ void test_heap() {
     };
     verify("written");
     const uint64_t full = g_taken;
-    for (size_t i = 0; i < tex.size(); i += 2) dev()->hw_vram_free(dev(), tex[i].mem.vram, tex[i].mem.size), tex[i].mem.size = 0;
+    for (size_t i = 0; i < tex.size(); i += 2) dev()->hw_bo_unplace(dev(), tex[i].mem.vram, tex[i].mem.size), tex[i].mem.size = 0;
     verify("half freed");
+    uint32_t dirty = 0;
+    for (size_t i = 0; i < tex.size(); i += 2) { // in the lines of the freed ones
+        P::Texture n = tex[i];
+        check(place(n), "place again %u", static_cast<uint32_t>(i));
+        std::vector<uint8_t> back(size_t{n.width} * n.height * P::fmt_info(n.fmt).bytes, 1);
+        dirty += !dev()->pipe_tex_read(dev(), n, 0, 0, 0, 0, n.width, n.height, back.data()) || std::any_of(back.begin(), back.end(), [](uint8_t b) { return b; });
+        dev()->hw_bo_unplace(dev(), n.mem.vram, n.mem.size);
+    }
+    check(!dirty, "%u of 20 new textures not cleared", dirty);
+    verify("cleared new ones");
     check(fb::lg_hw_set_mode(dev(), 1024, 768, 32) && g_lg.pitch == 4096, "pitch 4096");
     verify("pitch 4096");
     check(fb::lg_hw_set_mode(dev(), 1024, 768, 8) && g_lg.pitch == 1024, "pitch 1024");
     verify("pitch 1024");
-    for (size_t i = 1; i < tex.size(); i += 2) dev()->hw_vram_free(dev(), tex[i].mem.vram, tex[i].mem.size), tex[i].mem.size = 0;
+    for (size_t i = 1; i < tex.size(); i += 2) dev()->hw_bo_unplace(dev(), tex[i].mem.vram, tex[i].mem.size), tex[i].mem.size = 0;
     while (dev()->hw_vram_reclaim(dev())) {}
-    check(!g_taken && g_lg.tex.size() == 0, "all pages back: %lu KiB of %lu KiB still taken", static_cast<unsigned long>(g_taken >> 10), static_cast<unsigned long>(full >> 10));
+    check(!g_taken && g_lg.tex.size() == 0 && !fb::laguna::tex_count(&g_lg), "all pages back: %lu KiB of %lu KiB still taken", static_cast<unsigned long>(g_taken >> 10), static_cast<unsigned long>(full >> 10));
 }
 
 // What the hardware has not is named
