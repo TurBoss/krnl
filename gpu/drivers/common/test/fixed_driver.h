@@ -57,7 +57,8 @@ struct Rig {
     // the card's own precision where its setup is coarser than GL's, each stated by the rig with its reason (0: none)
     float edge_band = 0;   // pixels within this many rows or columns of a triangle's edges may differ
     float texel_slack = 0; // texels (below 1) texture coordinates may be off: a neighbouring texel's colour is accepted
-    bool color_start = false; // colour starts of whole steps: logic ops (which turn one step into any) on exact colours
+    bool color_start = false; // colour starts of whole steps: logic ops (which turn one step into any) on exact colours,
+                              // alpha tests undecided within a step of the reference
     bool in_range = false;      // vertices within FbDev::tnl_coord_min/max, as tnl keeps them, for setups that take no others
     bool tiled_color = false; // colour windows in the driver's layout (color_layout), read through color_read or a CPU view
     std::function<void(P::Surface&)> place; // moves a window's buffer where the card draws, as its hw_bo_place does
@@ -711,10 +712,22 @@ void test_pictures(uint32_t rounds) {
             on_reference(*st, nullptr, &tri.b);
             if (twice) st->ds.depth_func = PipeCompare::kEqual, on_reference(*st, nullptr, &tri.b);
         };
-        // alpha within half a step of the vertex colours around the reference: the card's rounding decides the test
+        uint32_t slack = 0; // texture coordinates off by a fraction of a texel: a neighbour, or a share of the step to it
+        for (uint32_t u = 0; u < g_rig.units && g_rig.texel_slack > 0; ++u) {
+            if (!(units >> u & 1)) continue;
+            const P::TexBinding& tb = st->tex[1][u];
+            const bool mip = tb.samp.mip != abi::PipeMipFilter::kNone;
+            const uint32_t step = texel_step(tb.tex, mip ? tb.tex.max_level : tb.tex.base_level);
+            const bool nearest = tb.samp.mag == abi::PipeFilter::kNearest || tb.samp.min == abi::PipeFilter::kNearest;
+            slack = std::max(slack, nearest ? step : static_cast<uint32_t>(std::ceil(step * g_rig.texel_slack)));
+        }
+        // alpha within half a step of the vertex colours, a step of whole colour starts or the texture slack around the
+        // reference: the card's rounding decides the test
         std::vector<bool> undecided;
-        if (g_rig.vertex_color_bits && f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
-            const float ref0 = f->alpha_ref, half = 0.5f / static_cast<float>((1u << g_rig.vertex_color_bits) - 1);
+        const float half = std::max({g_rig.vertex_color_bits ? 0.5f / static_cast<float>((1u << g_rig.vertex_color_bits) - 1) : 0.0f, g_rig.color_start ? 1.0f / 255 : 0.0f,
+                                     static_cast<float>(slack) / 255});
+        if (half > 0 && f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
+            const float ref0 = f->alpha_ref;
             const std::vector<uint8_t> start[2] = {ref_save(st->color[0]), ref_save(st->zs)};
             std::vector<uint32_t> edge[2][2];
             for (int k = 0; k < 2; ++k) {
@@ -736,15 +749,6 @@ void test_pictures(uint32_t rounds) {
         const std::vector<uint32_t>& hz = g_rig.depth_readable ? hz_card : sz;
         uint64_t differ = 0, drawn = 0;
         uint32_t worst = 0, at = 0;
-        uint32_t slack = 0; // texture coordinates off by a fraction of a texel: a neighbour, or a share of the step to it
-        for (uint32_t u = 0; u < g_rig.units && g_rig.texel_slack > 0; ++u) {
-            if (!(units >> u & 1)) continue;
-            const P::TexBinding& tb = st->tex[1][u];
-            const bool mip = tb.samp.mip != abi::PipeMipFilter::kNone;
-            const uint32_t step = texel_step(tb.tex, mip ? tb.tex.max_level : tb.tex.base_level);
-            const bool nearest = tb.samp.mag == abi::PipeFilter::kNearest || tb.samp.min == abi::PipeFilter::kNearest;
-            slack = std::max(slack, nearest ? step : static_cast<uint32_t>(std::ceil(step * g_rig.texel_slack)));
-        }
         const uint32_t tol = static_cast<uint32_t>((c16 ? 18 : 3) * (logic ? 1 : scale) + (units ? 2 : 0) + slack) * (b.enable && tri.b.verts > 40 ? 3 : b.enable ? 2 : 1);
         double band = 0; // pixels along the edges, within the window
         for (uint32_t i = 0; i < tri.b.verts && g_rig.edge_band > 0; ++i) {
