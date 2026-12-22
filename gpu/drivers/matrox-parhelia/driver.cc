@@ -19,23 +19,16 @@ const ChipInfo* find_chip(uint16_t device) {
     return nullptr;
 }
 
-uintptr_t parhelia_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x0000001000240000ULL);
-#else
-    return driver_fixed_va(0x10240000U);
-#endif
-}
-
 bool alloc_dma_pool(abi::IoRing& ring, ParheliaDev& d) {
     const uint32_t total = kRingBytes + kSecBytes + kVtxBytes + kWbBytes;
-    uint64_t dma_pa = 0;
-    const uintptr_t va = parhelia_dma_va_base();
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, total, 0, 510);
+    uint64_t dma_pa = 0, dma_va = 0;
+    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, total, 0, 510);
     sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-    if (usr::ring_call(ring, sqe) != 0 || dma_pa == 0 || dma_pa + total > 0x100000000ULL) {
+    sqe.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
+    if (usr::ring_call(ring, sqe) != 0 || dma_pa == 0 || dma_va == 0 || dma_pa + total > 0x100000000ULL) {
         return false;
     }
+    const uintptr_t va = static_cast<uintptr_t>(dma_va);
     const uint32_t pa = static_cast<uint32_t>(dma_pa);
     d.primary_cpu = reinterpret_cast<uint32_t*>(va);
     d.primary_bus = pa;
@@ -76,7 +69,14 @@ FbDev* probe_matrox_parhelia_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo
     d.base.name = chip->name;
     d.base.hw_present = true;
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(pinfo.bar[0].va));
-    d.base.vram_bytes = static_cast<size_t>(pinfo.bar[0].size);
+    const size_t total_vram = static_cast<size_t>(pinfo.bar[0].size);
+    if (total_vram > kCursorBytes + 0x10000u) {
+        d.cursor_vram = static_cast<uint32_t>((total_vram - kCursorBytes) & ~size_t(0xFFFu));
+        d.base.vram_bytes = d.cursor_vram;
+        d.base.hw_cursor = true;
+    } else {
+        d.base.vram_bytes = total_vram;
+    }
     d.base.depths = kDepth16 | kDepth32;
     d.base.scanout_align = 4096u;
     d.base.hw_depth24 = true;
@@ -102,6 +102,11 @@ FbDev* probe_matrox_parhelia_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo
         if (d.warp_ok) {
             d.base.pipe_caps = pipe_caps;
             d.base.pipe_clear = pipe_clear;
+            d.base.pipe_shader_create = pipe_shader_create;
+            d.base.pipe_shader_destroy = pipe_shader_destroy;
+            d.base.pipe_draw_supported = pipe_draw_supported;
+            d.base.pipe_draw = pipe_draw;
+            d.base.hw_upload_tex = hw_upload_tex;
             d.base.draw_tris = draw_tris;
             d.base.tnl_coord_min = -2048.0f;
             d.base.tnl_coord_max = 4096.0f;
@@ -110,6 +115,10 @@ FbDev* probe_matrox_parhelia_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo
 
     d.base.hw_set_mode = hw_set_mode;
     d.base.hw_set_scanout = hw_set_scanout;
+    if (d.cursor_vram) {
+        d.base.hw_cursor_set = hw_cursor_set;
+        d.base.hw_cursor_move = hw_cursor_move;
+    }
 
     // Adopt boot framebuffer geometry if available, otherwise set 1024x768x32.
     if (pinfo.fb_boot_width >= 320u && pinfo.fb_boot_height >= 200u) {

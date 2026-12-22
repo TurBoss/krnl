@@ -10,11 +10,15 @@ SECTIONS
 
     .text : ALIGN(4096) {
         *(.text.user_entry)
-        *(.text .text.*)
+        *(.text .text.* .ltext .ltext.*)
     }
 
     .rodata : ALIGN(4096) {
         *(.rodata .rodata.* .srodata .srodata.* .lrodata .lrodata.*)
+    }
+
+    . = ALIGN(4096);
+    .data : ALIGN(4096) {
         . = ALIGN(8);
         PROVIDE_HIDDEN(__init_array_start = .);
         KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))
@@ -24,10 +28,6 @@ SECTIONS
         KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) SORT_BY_INIT_PRIORITY(.dtors.*)))
         KEEP(*(.fini_array .dtors))
         PROVIDE_HIDDEN(__fini_array_end = .);
-    }
-
-    . = ALIGN(4096);
-    .data : ALIGN(4096) {
         *(.got .got.*)
         *(.data .data.* .sdata .sdata.* .ldata .ldata.*)
     }

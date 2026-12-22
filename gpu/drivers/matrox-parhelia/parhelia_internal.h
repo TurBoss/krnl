@@ -73,6 +73,93 @@ constexpr uint32_t kDcVdisp          = 0x04Cu;
 constexpr uint32_t kDcParams         = 0x088u;
 constexpr uint32_t kDcLutLatch       = 1u << 31;
 
+// Parhelia 64x64 16-color + 5-bit-alpha planar hardware cursor (DC + 0xC0)
+constexpr uint32_t kCursorOff        = 0x00C0u;
+constexpr uint32_t kCursorColor      = 0x0000u;
+constexpr uint32_t kCursorCtl        = 0x0004u;
+constexpr uint32_t kCursorPos        = 0x0008u;
+constexpr uint32_t kCursorAddr       = 0x000Cu;
+constexpr uint32_t kCursorCfg        = 0x0010u;
+constexpr uint32_t kCursorCfg16Color = 0x04000000u;
+constexpr uint32_t kCursorCtl16Color = 0x00000004u;
+constexpr uint32_t kCursorDcEnable   = 0x00000016u;
+constexpr uint32_t kCursorUpdStatus  = 0x0450u;
+constexpr uint32_t kCursorUpdReady   = 1u << 22;
+constexpr uint32_t kCursorBytes      = 128u * 64u; // 8 KiB planar 64x64
+
+// Native tile layouts (p3d_tile.c)
+enum class TileLayout : uint8_t { k64x32_8k = 0, k64x16_4k = 1 };
+
+inline uint32_t tile_offset_32bpp(uint32_t x, uint32_t y, uint32_t pitch_px, TileLayout layout) {
+    const uint32_t tpr = pitch_px / 64u;
+    const uint32_t tcol = x / 64u;
+    const uint32_t ix = x % 64u;
+    if (layout == TileLayout::k64x32_8k) {
+        const uint32_t trow = y / 32u, iy = y % 32u;
+        const uint32_t x5 = ((ix >> 5) & 1u) ^ (trow & 1u);
+        const uint32_t i = (ix & 1u) | (((ix >> 1) & 1u) << 1) | (((ix >> 2) & 1u) << 2) |
+                           (((iy >> 1) & 1u) << 3) | (((ix >> 3) & 1u) << 4) | (((ix >> 4) & 1u) << 5) |
+                           ((iy & 1u) << 6) | (x5 << 7) | (((iy >> 2) & 1u) << 8) |
+                           (((iy >> 3) & 1u) << 9) | (((iy >> 4) & 1u) << 10);
+        return (trow * tpr + tcol) * 8192u + i * 4u;
+    }
+    const uint32_t trow = y / 16u, iy = y % 16u;
+    const uint32_t x5 = ((ix >> 5) & 1u) ^ (trow & 1u);
+    const uint32_t i = (ix & 1u) | (((ix >> 1) & 1u) << 1) | (((ix >> 2) & 1u) << 2) |
+                       ((iy & 1u) << 3) | (((ix >> 3) & 1u) << 4) | (((ix >> 4) & 1u) << 5) |
+                       (((iy >> 1) & 1u) << 6) | (x5 << 7) | (((iy >> 2) & 1u) << 8) |
+                       (((iy >> 3) & 1u) << 9);
+    return (trow * tpr + tcol) * 4096u + i * 4u;
+}
+
+inline uint32_t tile_offset_16bpp(uint32_t x, uint32_t y, uint32_t pitch_px, TileLayout layout) {
+    if (layout == TileLayout::k64x32_8k) {
+        const uint32_t tpr = pitch_px / 64u, tcol = x / 64u, trow = y / 32u;
+        const uint32_t ix = x % 64u, iy = y % 32u;
+        const uint32_t x5 = ((ix >> 5) & 1u) ^ (trow & 1u);
+        return (trow * tpr + tcol) * 4096u |
+               ((ix & 1u) << 1) | (((ix >> 1) & 1u) << 2) | (((ix >> 2) & 1u) << 3) |
+               (((ix >> 3) & 1u) << 4) | (((iy >> 1) & 1u) << 5) | (((ix >> 4) & 1u) << 6) |
+               (((iy >> 2) & 1u) << 7) | ((iy & 1u) << 8) | (x5 << 9) |
+               (((iy >> 3) & 1u) << 10) | (((iy >> 4) & 1u) << 11);
+    }
+    const uint32_t tpr = pitch_px / 128u, tcol = x / 128u, trow = y / 16u;
+    const uint32_t ix = x % 128u, iy = y % 16u;
+    const uint32_t x5 = ((ix >> 5) & 1u) ^ (trow & 1u);
+    return (trow * tpr + tcol) * 4096u |
+           ((ix & 1u) << 1) | (((ix >> 1) & 1u) << 2) | (((ix >> 2) & 1u) << 3) |
+           (((ix >> 3) & 1u) << 4) | ((iy & 1u) << 5) | (((ix >> 4) & 1u) << 6) |
+           (((iy >> 1) & 1u) << 7) | (((iy >> 2) & 1u) << 8) | (x5 << 9) |
+           (((iy >> 3) & 1u) << 10) | (((ix >> 6) & 1u) << 11);
+}
+
+// Native texture tile swizzles (p3d_tile.c: 32x16 block for original, 64x16 for P690)
+inline uint32_t tex_tile_offset_32x16(uint32_t x, uint32_t y, uint32_t pitch_px, uint32_t cpp) {
+    const uint32_t block = ((y >> 4) * pitch_px + x) >> 5;
+    if (cpp == 4u) {
+        const uint32_t in_b = ((y & 0xCu) << 7) | ((y & 3u) << 2) | ((x & 0x1Fu) << 4);
+        return block * 2048u + in_b;
+    }
+    if (cpp == 2u) {
+        const uint32_t in_b = ((y & 0xCu) << 6) | ((y & 3u) << 2) | ((x & 1u) << 1) | ((x & 0x1Eu) << 3);
+        return block * 1024u + in_b;
+    }
+    const uint32_t in_b = ((y & 0xCu) << 5) | ((y & 3u) << 2) | (x & 3u) | ((x & 0x1Cu) << 2);
+    return block * 512u + in_b;
+}
+
+inline uint32_t tex_tile_offset_p690_64x16(uint32_t x, uint32_t y, uint32_t pitch_px) {
+    const uint32_t trow = y / 16u;
+    const uint32_t tile = (trow * pitch_px + x) / 64u;
+    const uint32_t ix = x % 64u, iy = y % 16u;
+    const uint32_t x5 = ((ix >> 5) & 1u) ^ (trow & 1u);
+    const uint32_t i = (ix & 1u) | (((ix >> 1) & 1u) << 1) | (((ix >> 2) & 1u) << 2) |
+                       (((iy >> 1) & 1u) << 3) | (((ix >> 3) & 1u) << 4) | (((ix >> 4) & 1u) << 5) |
+                       ((iy & 1u) << 6) | (x5 << 7) | (((iy >> 2) & 1u) << 8) |
+                       (((iy >> 3) & 1u) << 9);
+    return tile * 4096u + i * 4u;
+}
+
 constexpr uint32_t kDctMisc          = 0x000u;
 constexpr uint32_t kDctHtiming       = 0x008u;
 constexpr uint32_t kDctHtiming2      = 0x010u;
@@ -123,6 +210,7 @@ constexpr uint32_t kP3dBreak         = 0xFFFFFFFFu;
 constexpr uint32_t kP3dCallHdr       = 0x20292820u;
 
 constexpr uint32_t kRStream0         = 0x1000u;
+constexpr uint32_t kRLineStipple     = 0x1028u;
 constexpr uint32_t kRStride0         = 0x1040u;
 constexpr uint32_t kRVtxCap          = 0x1060u;
 constexpr uint32_t kRVtxCapHi        = 0x1064u;
@@ -168,7 +256,10 @@ constexpr uint32_t kRFogStart        = 0x12D8u;
 constexpr uint32_t kRFogEnd          = 0x12DCu;
 constexpr uint32_t kRAlphaTest       = 0x12E4u;
 constexpr uint32_t kRBlend           = 0x12E8u;
+constexpr uint32_t kRBlendConstRg    = 0x12ECu;
+constexpr uint32_t kRBlendConstBa    = 0x12F0u;
 constexpr uint32_t kRGuardband       = 0x12F4u;
+constexpr uint32_t kRThresholdAa     = 0x12F8u;
 constexpr uint32_t kRRasterMode      = 0x12FCu;
 constexpr uint32_t kRDwgCtl          = 0x1300u;
 constexpr uint32_t kRSrcXy           = 0x1304u;
@@ -195,13 +286,66 @@ constexpr uint32_t kDwgCtlSolid      = 0x000000C0u;
 constexpr uint32_t kDwgCtlBitblt2To0 = 0x000002C2u;
 constexpr uint32_t kDwgCtlBottomUp   = 1u << 13;
 constexpr uint32_t kDwgCtlTri3d      = 0x000000C3u;
+constexpr uint32_t kDwgCtlSync       = 0x00000307u;
+
+// Z-tracking / Z-init one-shot DWGCTL words (parhelia3d.h)
+constexpr uint32_t kZTrackOff        = 0x0000000Au;
+constexpr uint32_t kZTrackOn         = 0x0000020Au;
+constexpr uint32_t kZInitLoad        = 0x00000208u;
+constexpr uint32_t kZInitReset       = 0x00000308u;
+constexpr uint32_t kZInitLoadOrig    = 0x00000008u;
+constexpr uint32_t kZInitResetOrig   = 0x00000108u;
+
+// FAA (Fragment Anti-Aliasing) constants (parhelia3d.h)
+constexpr uint32_t kFaaSlot2Cfg      = 0x10000020u;
+constexpr uint32_t kFaaMemlevels     = (0x3FFF8842u & ~0x18000u) | 0x000E0000u;
+constexpr uint32_t kFaaResolveDwgCtl = 0x002000C4u;
+constexpr uint32_t kFaaResolve       = 0x00000009u;
+constexpr uint32_t kFaaResolveGuard  = 0x41F80000u; // 31.0f
+constexpr uint32_t kFaaDrawGuard     = 0x41700000u; // 15.0f
 
 // WARP instruction store addresses (3 dwords / 96 bits per instruction)
 constexpr uint32_t kWarpAddrConstLoader = 0x000u;
 constexpr uint32_t kWarpAddrPassthrough = 0x020u;
 constexpr uint32_t kWarpAddrTextured    = 0x030u;
 constexpr uint32_t kWarpAddrMultitex    = 0x040u;
+constexpr uint32_t kWarpAddrShader      = 0x080u;
 constexpr uint32_t kWarpModeTri         = 0x20000002u;
+constexpr uint32_t kWarpModeLoader      = 0x20000028u;
+
+// Parhelia fragment combiner ISA structs (shared by fixed-function & FS compiler)
+constexpr uint32_t kCombMaxInst = 10u;
+constexpr uint32_t kCombQuantum = 5u;
+
+struct CombSrc {
+    uint8_t reg = 0; // 0..3 = t0..t3, 4 = r0, 5 = r1, 14 = c0, 15 = c1, 16 = v0, 17 = v1
+    uint8_t mod = 0; // 0 none, 1 neg, 2 bias, 3 bias+neg, 4 bx2, 5 bx2+neg, 6 inv (1-x)
+    uint8_t rep = 0; // 0 none, 1 alpha, 3 red, 4 green, 5 blue
+};
+
+struct CombHalf {
+    uint8_t used = 0;
+    uint8_t op = 0;    // 0 MUL, 2 MOV, 4 MAD, 5 LRP, 6 ADD, 7 SUB, 8 DP3, 9 DP4, ...
+    uint8_t dst = 4;   // 0..3 = t0..t3, 4 = r0, 5 = r1
+    uint8_t scale = 0; // 0 = x1, 1 = x2, 2 = x4, 3 = /2
+    uint8_t sat = 0;
+    CombSrc src[3]{};
+};
+
+struct CombInst {
+    CombHalf rgb{};
+    CombHalf alpha{};
+    uint8_t  has_const[2]{};
+    uint8_t  const_is_cb[2]{}; // 1 = live uniform from cb[1][0][cb_idx]
+    uint16_t const_cb_idx[2]{};
+    float    constant[2][4]{};
+};
+
+struct CombProgram {
+    uint32_t count = 0;
+    uint32_t tex_mask = 0;
+    CombInst inst[kCombMaxInst]{};
+};
 
 // ---------------------------------------------------------------------------
 // MMIO accessors
@@ -250,6 +394,44 @@ constexpr uint32_t kSecBytes    = 128u * 1024u; // Secondary packet buffer
 constexpr uint32_t kVtxBytes    = 256u * 1024u; // DMA vertex buffer for 3D draws
 constexpr uint32_t kWbBytes     = 4096u;        // Writeback fence page
 
+constexpr uint32_t kMaxHeads = 2u;
+
+struct ParheliaBios {
+    bool     pins_valid = false;
+    bool     ddc_pin_ids_from_rom = false;
+    uint16_t pins_version = 0;
+    uint32_t pins_offset = 0;
+    uint32_t ddc_pin_ids = 0x05070608u;
+    uint8_t  pins[512]{};
+    uint32_t pins_len = 0;
+
+    uint16_t u16(uint32_t off) const {
+        if (!pins_valid || off + 2u > pins_len) return 0u;
+        return static_cast<uint16_t>(pins[off] | (static_cast<uint16_t>(pins[off + 1u]) << 8));
+    }
+    uint32_t u32(uint32_t off) const {
+        if (!pins_valid || off + 4u > pins_len) return 0u;
+        return static_cast<uint32_t>(pins[off]) |
+               (static_cast<uint32_t>(pins[off + 1u]) << 8) |
+               (static_cast<uint32_t>(pins[off + 2u]) << 16) |
+               (static_cast<uint32_t>(pins[off + 3u]) << 24);
+    }
+};
+
+struct ParheliaHead {
+    bool         enabled = false;
+    bool         edid_valid = false;
+    bool         edid_digital = false;
+    uint32_t     width = 0;
+    uint32_t     height = 0;
+    uint32_t     pitch = 0;
+    uint32_t     vram_off = 0;
+    uint8_t      ddc_scl = 0;
+    uint8_t      ddc_sda = 1;
+    EdidModeInfo edid_info{};
+    i2c::BitBang ddc{};
+};
+
 struct ParheliaDev {
     FbDev            base{};
     abi::IoRing*     ring = nullptr;
@@ -261,6 +443,9 @@ struct ParheliaDev {
     bool             warp_ok = false;
     bool             hung = false;
     bool             edid_digital = false;
+
+    ParheliaBios     bios{};
+    ParheliaHead     heads[kMaxHeads]{};
 
     // DMA buffers (primary ring, secondary command buffer, vertex buffer, writeback page)
     uint32_t*        primary_cpu = nullptr;
@@ -283,6 +468,14 @@ struct ParheliaDev {
     uint64_t         token_seq = 0u;
     uint64_t         token_done = 0u;
 
+    uint32_t         cursor_vram = 0;
+    uint32_t         cursor_hot_x = 0;
+    uint32_t         cursor_hot_y = 0;
+    bool             ch7301_present = false;
+    uint8_t          ch7301_addr = 0;
+    uint8_t          ch7301_vid = 0;
+    i2c::BitBang     miscio_i2c{};
+
     EdidModeInfo     edid_info{};
     i2c::BitBang     ddc{};
     uint8_t          ddc_scl = 0;
@@ -294,16 +487,26 @@ extern ParheliaDev g_parhelia;
 // Command stream builders (parhelia_2d.cc)
 bool cs_begin(ParheliaDev& d);
 bool cs_reglist(ParheliaDev& d, const Rw* rw, size_t n);
+bool cs_bindpacket(ParheliaDev& d, uint32_t mode, const Rw* rw, size_t n, bool strobe_alone);
+bool cs_blockload(ParheliaDev& d, uint32_t first_vec4, const uint32_t* vec4s, size_t nvec);
 bool cs_raw(ParheliaDev& d, const uint32_t* dw, size_t n);
 bool cs_draw_vtx(ParheliaDev& d, uint32_t dw_per_vtx, uint32_t vtx_start_bus, uint32_t vtx_end_bus);
+bool cs_index_u16(ParheliaDev& d, uint32_t idx_start_bus, uint32_t idx_end_bus);
+bool cs_index_u32(ParheliaDev& d, uint32_t idx_start_bus, uint32_t idx_end_bus);
 bool cs_submit(ParheliaDev& d, bool wait);
 bool engine_init(ParheliaDev& d);
 bool engine_wait_idle(ParheliaDev& d);
 
-// Display / KMS (parhelia_display.cc)
+// Display / KMS / VBIOS PInS / Dual-Head (parhelia_display.cc)
+bool bios_parse(const uint8_t* rom, size_t size, ParheliaBios& out);
+bool bios_ddc_pins(const ParheliaBios& bios, uint32_t line, uint8_t& scl, uint8_t& sda);
 void display_init(ParheliaDev& d);
+bool hw_set_mode_head(ParheliaDev& d, uint32_t head, uint32_t width, uint32_t height, uint32_t depth);
+bool hw_set_scanout_head(ParheliaDev& d, uint32_t head, uint32_t vram_off, bool vsync);
 bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth);
 bool hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
+bool hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y);
+bool hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible);
 
 // 2D accel (parhelia_2d.cc)
 bool hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
@@ -319,8 +522,23 @@ bool hw_fence_passed(FbDev* self, uint64_t token);
 
 // 3D accel & WARP (parhelia_3d.cc)
 bool warp_init(ParheliaDev& d);
+void upload_warp_prog(ParheliaDev& d, uint32_t addr, const uint32_t* words, size_t count);
+bool emit_3d_state(ParheliaDev& d, const gpu::pipe::State& st, uint32_t units, bool faa);
+bool emit_depth_control(ParheliaDev& d, uint32_t z_base, uint32_t z_pitch_px,
+                        uint32_t control, bool load, uint32_t value, uint32_t resume);
+bool emit_faa_resolve(ParheliaDev& d, uint32_t color_base, uint32_t color_pitch_px, uint32_t color_fmt);
+bool emit_comb_program(ParheliaDev& d, const CombProgram& prog, uint32_t first_slot);
+bool emit_comb_pad(ParheliaDev& d, uint32_t slot);
+bool hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
+                   uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint32_t* pixels);
 void pipe_caps(FbDev* self, abi::PipeCaps& caps);
 bool pipe_clear(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Clear& clear);
 bool draw_tris(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch);
+
+// Programmable VS (WARP) & FS (Combiner) shaders (parhelia_shader.cc)
+gpu::pipe::Shader* pipe_shader_create(FbDev* self, const gpu::shader::Module& ir);
+void pipe_shader_destroy(FbDev* self, gpu::pipe::Shader* sh);
+bool pipe_draw_supported(FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Draw& draw);
+bool pipe_draw(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw);
 
 } // namespace fb::parhelia

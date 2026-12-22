@@ -99,6 +99,29 @@ bool cs_reglist(ParheliaDev& d, const Rw* rw, size_t n) {
     return true;
 }
 
+bool cs_bindpacket(ParheliaDev& d, uint32_t mode, const Rw* rw, size_t n, bool strobe_alone) {
+    Rw buf[12];
+    size_t k = 0;
+    buf[k++] = {kRStrobe, 0u};
+    if (strobe_alone) buf[k++] = {kP3dBreak, 0u};
+    buf[k++] = {kRWarpMode, mode};
+    buf[k++] = {kRWarpMode, mode};
+    for (size_t i = 0; i < n && k < 12; ++i) buf[k++] = rw[i];
+    return cs_reglist(d, buf, k);
+}
+
+bool cs_blockload(ParheliaDev& d, uint32_t first_vec4, const uint32_t* vec4s, size_t nvec) {
+    if (nvec == 0u || nvec > 256u) return false;
+    const size_t total = 1u + nvec * 4u;
+    uint32_t* p = reserve_packet(d, total);
+    if (!p) return false;
+    // Opcode 0x41: constant-loader block load; [23:16] = first vec4 slot, [15:0] = total - 2.
+    p[0] = abi::cpu_to_le32(0x41000000u | ((first_vec4 & 0xFFu) << 16) |
+                            static_cast<uint32_t>(total - 2u));
+    for (size_t i = 0; i < nvec * 4u; ++i) p[1u + i] = abi::cpu_to_le32(vec4s[i]);
+    return true;
+}
+
 bool cs_raw(ParheliaDev& d, const uint32_t* dw, size_t n) {
     uint32_t* p = reserve_packet(d, n);
     if (!p) return false;
@@ -112,6 +135,16 @@ bool cs_draw_vtx(ParheliaDev& d, uint32_t dw_per_vtx, uint32_t vtx_start_bus, ui
         vtx_start_bus,
         vtx_end_bus,
     };
+    return cs_raw(d, pkt, 3u);
+}
+
+bool cs_index_u16(ParheliaDev& d, uint32_t idx_start_bus, uint32_t idx_end_bus) {
+    const uint32_t pkt[3] = {0x9B000001u, idx_start_bus, idx_end_bus};
+    return cs_raw(d, pkt, 3u);
+}
+
+bool cs_index_u32(ParheliaDev& d, uint32_t idx_start_bus, uint32_t idx_end_bus) {
+    const uint32_t pkt[3] = {0x9F000001u, idx_start_bus, idx_end_bus};
     return cs_raw(d, pkt, 3u);
 }
 
@@ -177,6 +210,20 @@ bool engine_init(ParheliaDev& d) {
     w32(d.mmio, kDcmClkCtlHead, 2u);
     w32(d.mmio, kRegDvoPwr, 7u);
     w32(d.mmio, kMmioIrqMask, 0u);
+    // Cold-boot PInS POST (parhelia_engine.c: HSLS90InitializeHardware / HSLPARInitializeHardware).
+    if (d.chip->clock_family == ClockFamily::kSun90) {
+        if (d.bios.pins_valid) {
+            const uint32_t board = d.bios.u32(0x90u) & 0xFFu;
+            const uint32_t r1c50 = d.bios.u32(0x19Cu);
+            if (r1c50) w32(d.mmio, 0x1C50u, r1c50);
+            if (board == 9u || board == 2u) w32(d.mmio, 0x1C58u, 0x40u);
+        }
+    } else {
+        const uint32_t r1c50 = (d.bios.pins_valid && d.bios.pins_version > 0x0607u)
+                               ? d.bios.u32(0x19Cu) : 0x606u;
+        w32(d.mmio, 0x1C50u, r1c50 ? r1c50 : 0x606u);
+        w32(d.mmio, 0x1C58u, 0x40u);
+    }
     rmw32(d.mmio, 0x0920u, 0x7FFFFFFFu, 0u);
     w32(d.mmio, kRPrimWord, 0x40u);
     rmw32(d.mmio, 0x1C0Cu, ~0u, 0x0808u);

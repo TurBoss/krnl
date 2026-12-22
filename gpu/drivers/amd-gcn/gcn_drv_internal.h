@@ -81,7 +81,6 @@ struct GcnDdcCtx {
 extern GcnDev g_gcn;
 extern const i2c::BitBangOps kGcnDdcOps;
 
-uintptr_t gcn_dma_va_base();
 void gcn_hdp_flush(const GcnDev* d);
 uint8_t* gcn_dma_alloc(GcnDev* d, uint32_t pages, uint64_t* bus, uint32_t* handle);
 void gcn_dma_free(GcnDev* d, uint32_t handle);
