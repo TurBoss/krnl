@@ -43,20 +43,30 @@ constexpr float kSetupMaxTexExtent = 64.0f;
 // GL encoder: a step or start does not fit its field, pieces of fewer rows or columns
 constexpr uint32_t kSetupRows = ~0u, kSetupCols = ~0u - 1;
 
-// Words of one triangle, 0 when no pixel is drawn
-uint32_t setup_vendor(const SetupState& st, const SetupVertex v[3], uint32_t* out);
+// Words of one triangle, 0 when no pixel is drawn, kSetupRows / kSetupCols when a gradient does not fit its field, GL's
+// level in the LOD word; hal: the HAL's words, wrapped gradients and its LOD formula
+uint32_t setup_vendor(const SetupState& st, const SetupVertex v[3], uint32_t* out, bool hal = false);
 // Edges of v; attributes from the planes through the vertices `planes` (v if null), colour channels of the bits in sat
 // at 255; tex_err: texels the texture coordinates drift by across the triangle from the rounding of their steps
 uint32_t setup_gl(const SetupState& st, const SetupVertex v[3], uint32_t* out, double* tex_err = nullptr, const SetupVertex* planes = nullptr, uint32_t sat = 0);
 // The colour of a vertex with the secondary colour added, the channels of sat (bit 0 blue) at 255
 uint32_t setup_color(const SetupState& st, const SetupVertex& v, uint32_t sat);
 
-// GL attributes at pixel centres from the vendor's corner sampling (tr_setup_center)
-void setup_center(const SetupState& st, SetupVertex v[3], bool color, bool spec);
+// Vertex setup of the vendor's small triangles: the mode word and three vertex records (whole pixel positions); 0 when
+// the vendor takes the edge setup (vertices more than 32 pixels apart, Z or texture word spreads beyond 0x4000), or
+// unless hal (the vendor's decision only) when the engine's level is not GL's or W would reach 0 on the walk
+constexpr uint32_t kVtxMaxWords = 1 + 3 * 5;
+uint32_t setup_vtx(const SetupState& st, const SetupVertex v[3], uint32_t* out, bool hal = false);
 
-// Pieces of a triangle the setup takes, flat colours kept; emit(void*, const SetupVertex[3]) per piece
-using SetupEmit = void (*)(void* ctx, const SetupVertex* v, const SetupVertex* planes, uint32_t sat);
-void setup_pieces(const SetupState& st, const SetupVertex v[3], bool gl, SetupEmit emit, void* ctx);
+// Vertices at the whole pixels of the vendor's setup with GL's attributes there: planes at the pixel centre (the
+// vendor samples at the corner)
+void setup_snap(const SetupState& st, SetupVertex v[3], const SetupVertex planes[3], bool spec);
+
+// Pieces of a triangle the setup takes, flat colours kept: emit per piece, planes == v for a piece with its own vertex
+// attributes; it returns kSetupRows / kSetupCols for pieces of fewer rows or columns, else 0. False: a piece too small
+// to cut was dropped. planes: those of the whole triangle v is a part of (clipped)
+using SetupEmit = uint32_t (*)(void* ctx, const SetupVertex* v, const SetupVertex* planes, uint32_t sat);
+bool setup_pieces(const SetupState& st, const SetupVertex v[3], bool gl, SetupEmit emit, void* ctx, const SetupVertex* planes = nullptr);
 
 // Number of attribute words of a first block for the state
 uint32_t setup_attr_words(const SetupState& st);
