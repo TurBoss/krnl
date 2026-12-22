@@ -2404,7 +2404,7 @@ XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drive
 
 RDNA_SRCS := driver rdna_device rdna_gart rdna_cg rdna_queue rdna_fw rdna_pipe rdna_pipe3d rdna_pipe3d_draw rdna_gfx_ring rdna_graphics_cg rdna_format rdna_draw rdna_raster rdna_discovery rdna_gfx11 rdna_smu rdna_dcn
 RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
-SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display impact_2d impact_mode impact_vfc impact_ddc impact_ge impact_ge_fw impact_3d
+SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display impact_2d impact_mode impact_vfc impact_ddc impact_ge impact_ge_fw impact_3d impact_tex
 SGI_IMPACT_OBJS := $(patsubst %,$(USER_DIR)/fb_sgi_impact_%.o,$(SGI_IMPACT_SRCS))
 
 FB_DRV_OBJS := \
