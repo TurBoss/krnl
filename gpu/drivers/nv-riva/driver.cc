@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "drivers/nv-riva/riva_internal.h"
+#include "drivers/nv-riva/riva_nv3.h"
 
 #include "common/klog.h"
 #include "common/pci_client.h"
@@ -11,8 +11,6 @@ namespace fb::riva {
 
 RivaDev g_riva;
 
-constexpr uint64_t kLockupUs = 2000000;
-constexpr uint32_t kSpinPolls = 2000;
 constexpr uint32_t kPushWords = kPushBytes / 4 - 1; // the last word stays free for the jump back
 
 void sleep_ms(RivaDev* d, uint32_t ms) {
@@ -48,24 +46,16 @@ static void word(RivaDev* d, uint32_t v) {
 
 bool engine_idle(RivaDev* d) { return get(d) == d->put && !rd(d, kGrStatus); }
 
-static void lockup(RivaDev* d, const char* where) {
+void lockup(RivaDev* d, const char* where) {
     ++d->lockups;
     d->dead = d->base.hw_lost = true;
-    if (d->ring)
+    if (!d->ring) return;
+    if (d->chipset == 0x03)
+        usr::KlogLine(*d->ring).s("[riva] engine lockup ").s(where).s(": CACHE1 status ").x(rd(d, nv3::kCache1Status)).s(" PGRAPH status ")
+            .x(rd(d, nv3::kGrStatus)).s(" intr ").x(rd(d, nv3::kGrIntr)).s(" ").x(rd(d, nv3::kGrIntr1)).s(" PFIFO intr ").x(rd(d, kFifoIntr));
+    else
         usr::KlogLine(*d->ring).s("[riva] engine lockup ").s(where).s(": GET ").x(get(d)).s(" PUT ").x(d->put).s(" PGRAPH status ")
             .x(rd(d, kGrStatus)).s(" intr ").x(rd(d, kGrIntr)).s(" PFIFO intr ").x(rd(d, kFifoIntr));
-}
-
-// Waits until cond(d) holds; false after a lockup
-template <typename F> static bool wait_for(RivaDev* d, F cond, const char* where) {
-    const uint64_t start = now_us(d);
-    for (uint32_t polls = 0; !cond(d); ++polls) {
-        if (d->dead) return false;
-        if (polls < kSpinPolls) continue;
-        if (!d->ring || now_us(d) - start > kLockupUs) return lockup(d, where), false;
-        sleep_ms(d, 1);
-    }
-    return true;
 }
 
 // Room for words more; wraps to the start with a jump as the X driver does (NVDmaWait)
@@ -115,7 +105,7 @@ void riva_wait_idle(FbDev* self) {
     (void)wait_for(d, engine_idle, "idle");
 }
 
-static void hw_status(FbDev* self, gpu::Vec<char>& out) {
+void riva_hw_status(FbDev* self, gpu::Vec<char>& out) {
     const RivaDev* d = dev_of(self);
     auto num = [&](const char* key, uint64_t v) {
         char s[24];
@@ -264,7 +254,7 @@ void init_card(RivaDev* d, uint32_t tnt1_bus) {
     d->base.vram_bytes = vram_usable(d);
     d->base.hw_present = d->base.hw_2d_accel = true;
     d->base.hw_3d_accel = d->has_3d;
-    d->base.hw_status = hw_status;
+    d->base.hw_status = riva_hw_status;
     d->base.hw_flush = riva_flush, d->base.hw_wait_idle = riva_wait_idle;
     d->base.hw_set_mode = riva_hw_set_mode, d->base.hw_set_scanout = riva_hw_set_scanout;
     d->base.scanout_align = 4096;
@@ -280,7 +270,7 @@ void init_card(RivaDev* d, uint32_t tnt1_bus) {
 namespace fb {
 using namespace riva;
 
-// TNT (NV04), TNT2 (NV05), GeForce 256/2/4 MX (NV1x) and GeForce 3/4 Ti (NV2x, 2D only); others return nullptr
+// RIVA 128 (NV03), TNT (NV04), TNT2 (NV05), GeForce 256/2/4 MX (NV1x) and GeForce 3/4 Ti (NV2x, 2D only); others return nullptr
 FbDev* probe_nv_riva_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
     const uintptr_t regs = abi::pci_bar_va(p, 0), fb_va = abi::pci_bar_va(p, 1);
     if (!regs || !fb_va || p.bar[0].map_size < (16u << 20)) return nullptr;
@@ -288,6 +278,7 @@ FbDev* probe_nv_riva_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
     uint32_t chipset = 0;
     if (boot0 & 0x1f000000u) chipset = (boot0 & 0x1ff00000u) >> 20;
     else if ((boot0 & 0xff00fff0u) == 0x20004000u) chipset = boot0 & 0x00f00000u ? 0x05 : 0x04;
+    else if ((boot0 & 0xffff0000u) == 0x00030000u) return nv3::probe_nv3(ring, p, regs, fb_va, boot0);
     if (chipset < 0x04 || chipset > 0x2f || chipset == 0x1a || chipset == 0x1f) return nullptr; // nForce: memory from the host bridge
     RivaDev& d = g_riva;
     d = RivaDev{};

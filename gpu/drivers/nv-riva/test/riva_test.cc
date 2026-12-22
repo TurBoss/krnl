@@ -1,6 +1,6 @@
-// Host test of the RIVA TNT to GeForce4 driver: the push buffer it fills runs on a model of the card (TNT2 and GeForce2 MX)
-// and gives the picture the software pipe draws from the same state and triangles; mode setting, PLL and DDC against the
-// registers
+// Host test of the RIVA 128 to GeForce4 driver: the push buffer or PIO methods it writes run on a model of the card
+// (RIVA 128ZX, TNT2 and GeForce2 MX) and give the picture the software pipe draws from the same state and triangles; mode
+// setting, PLL and DDC against the registers; the vertex slot results of nv03-3dtest
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -13,6 +13,9 @@
 #include "drivers/nv-riva/riva_3d.cc"
 #include "drivers/nv-riva/riva_tile.cc"
 #include "drivers/nv-riva/test/emu.h"
+#include "drivers/nv-riva/riva_nv3.cc"
+#include "drivers/nv-riva/riva_nv3_3d.cc"
+#include "drivers/nv-riva/test/emu_nv3.h"
 #include "drivers/common/test/fixed_driver.h"
 
 extern "C" {
@@ -20,14 +23,28 @@ char __user_image_end[16]; // for the probe, which is not part of this test
 }
 
 static emu::Card g_emu;
+static emu::Nv3Card g_emu3;
+static bool g_nv03 = false; // the registers are g_emu3's
 static emu::DdcSlave g_ddc; // the monitor on the DDC lines
 
 namespace fb::riva {
 constexpr uintptr_t kRegs = 0x10000000;
-uint32_t r32(uintptr_t base, uintptr_t off) { return g_emu.read(static_cast<uint32_t>(base + off - kRegs)); }
-void w32(uintptr_t base, uintptr_t off, uint32_t v) { g_emu.write(static_cast<uint32_t>(base + off - kRegs), v); }
-uint8_t r8(uintptr_t base, uintptr_t off) { return g_emu.read8(static_cast<uint32_t>(base + off - kRegs)); }
-void w8(uintptr_t base, uintptr_t off, uint8_t v) { g_emu.write8(static_cast<uint32_t>(base + off - kRegs), v); }
+uint32_t r32(uintptr_t base, uintptr_t off) {
+    const auto at = static_cast<uint32_t>(base + off - kRegs);
+    return g_nv03 ? g_emu3.read(at) : g_emu.read(at);
+}
+void w32(uintptr_t base, uintptr_t off, uint32_t v) {
+    const auto at = static_cast<uint32_t>(base + off - kRegs);
+    g_nv03 ? g_emu3.write(at, v) : g_emu.write(at, v);
+}
+uint8_t r8(uintptr_t base, uintptr_t off) {
+    const auto at = static_cast<uint32_t>(base + off - kRegs);
+    return g_nv03 ? g_emu3.read8(at) : g_emu.read8(at);
+}
+void w8(uintptr_t base, uintptr_t off, uint8_t v) {
+    const auto at = static_cast<uint32_t>(base + off - kRegs);
+    g_nv03 ? g_emu3.write8(at, v) : g_emu.write8(at, v);
+}
 } // namespace fb::riva
 
 namespace {
@@ -38,9 +55,12 @@ namespace R = fb::riva;
 constexpr uint32_t kVram = 16u << 20;
 uint32_t g_chipset = 0x05;
 
-const char* card_name() { return g_chipset < 0x10 ? "TNT2" : g_chipset == 0x10 ? "GeForce 256" : "GeForce2 MX"; }
+const char* card_name() { return g_chipset == 0x03 ? "RIVA 128ZX" : g_chipset < 0x10 ? "TNT2" : g_chipset == 0x10 ? "GeForce 256" : "GeForce2 MX"; }
+void open_nv3();
 
 void open_card() {
+    g_nv03 = g_chipset == 0x03;
+    if (g_nv03) return open_nv3();
     g_emu = emu::Card{};
     g_emu.chipset = g_chipset, g_emu.ddc = &g_ddc;
     g_emu.vram.assign(kVram, 0), std::fill(g_vram.begin(), g_vram.end(), 0);
@@ -65,6 +85,7 @@ void open_card() {
     d.base.width = kW, d.base.height = kH, d.base.pitch = kW * 4, d.base.set_depth(32);
     g_rig.name = card_name(), g_rig.dev = &d.base, g_rig.vram = &g_emu.vram, g_rig.units = 2;
     g_rig.tiled_color = g_chipset >= 0x10 && !getenv("RIVA_LINEAR");
+    g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm}, g_rig.persp_mip = true, g_rig.second_at = 12 << 20;
     g_rig.lod_clamps = g_rig.lod_bias = true, g_rig.bias_below = g_rig.bias_above = 8;
     g_rig.mixed_clamps = true, g_rig.stipple4 = false, g_rig.one_env_color = true;
     g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv | 1u << kAddEnv;
@@ -199,14 +220,14 @@ void test_wrap() {
     const uint32_t pitch = 256, at = kColorAt;
     std::vector<uint32_t> want(size_t{pitch} * 64);
     for (uint32_t i = 0; i < 40000; ++i) {
-        const uint32_t x = rnd(pitch - 8), y = rnd(56), w = 1 + rnd(8), h = 1 + rnd(8), c = rnd(~0u);
+        const uint32_t x = rnd(pitch - 8), y = rnd(56), w = 1 + rnd(8), h = 1 + rnd(8), c = rnd(~0u) & (g_nv03 ? 0xffffffu : ~0u); // NV03: X8R8G8B8
         check(g_riva.base.hw_fill_rect(&g_riva.base, at, pitch, x, y, w, h, c), "fill %u", i);
         for (uint32_t j = y; j < y + h; ++j)
             for (uint32_t k = x; k < x + w; ++k) want[j * pitch + k] = c;
         if (one_in(500)) g_rig.finish();
     }
     g_rig.finish();
-    check(!memcmp(&g_emu.vram[at], want.data(), want.size() * 4) && g_riva.lockups == 0, "fills across %lu kicks", static_cast<unsigned long>(g_emu.kicks));
+    check(!memcmp(&vram()[at], want.data(), want.size() * 4) && g_riva.lockups == 0, "fills in %lu words", static_cast<unsigned long>(g_riva.words));
 }
 
 // Colour buffers of color_layout: eight take a region on first use, the others stay linear, a freed one gives it back
@@ -267,6 +288,7 @@ void test_tiles() {
     for (uint32_t i = 0; i < kBufs; ++i) check(same(i), "buffer %u after a free", i);
     g_rig.finish();
 }
+#include "drivers/nv-riva/test/nv3_test.h"
 
 } // namespace
 
@@ -275,11 +297,16 @@ int main(int argc, char** argv) {
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
     const char* only = getenv("RIVA_ONLY"); // chipset of the pictures alone
-    test_pll();
-    for (const uint32_t chipset : {0x05u, 0x11u}) {
+    test_pll(), test_pll_nv3();
+    for (const uint32_t chipset : {0x03u, 0x05u, 0x11u}) {
         g_chipset = chipset;
         if (only) {
             if (strtoul(only, nullptr, 16) == chipset) open_card(), test_pictures(rounds);
+            continue;
+        }
+        if (chipset == 0x03) {
+            test_display_nv3(), test_notes_nv3(), test_wrap(), test_probe_nv3(), test_dma_nv3();
+            test_upload_nv3(), test_levels_nv3(), test_2d(rounds), test_pictures(rounds), test_max_lod_nv3();
             continue;
         }
         test_display(), test_notes(), test_wrap(), test_tiles();

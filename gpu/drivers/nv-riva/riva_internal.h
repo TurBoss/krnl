@@ -11,6 +11,9 @@
 #include "drivers/nv-riva/mmio.h"
 #include "drivers/nv-riva/riva_regs.h"
 
+namespace fb::vga { struct Io; }
+namespace fb::modes { struct EdidInfo; }
+
 namespace fb::riva {
 
 namespace pipe = gpu::pipe;
@@ -26,7 +29,7 @@ struct RivaDev {
     FbDev base;
     abi::IoRing* ring = nullptr;
     uintptr_t regs = 0;    // BAR0
-    uint32_t chipset = 0;  // 0x04, 0x05, 0x10 .. 0x2f
+    uint32_t chipset = 0;  // 0x03, 0x04, 0x05, 0x10 .. 0x2f
     uint32_t vram = 0;     // bytes
     uint32_t crystal = 0;  // kHz
     uint32_t push_off = 0; // push buffer in video memory, below the instance memory
@@ -58,6 +61,22 @@ inline bool is_nv10(const RivaDev* d) { return d->chipset >= 0x10; }
 inline uint32_t cls_surf2d(const RivaDev* d) { return is_nv10(d) ? kClsSurf2d10 : kClsSurf2d04; }
 void sleep_ms(RivaDev* d, uint32_t ms);
 uint64_t now_us(RivaDev* d);
+void lockup(RivaDev* d, const char* where);
+
+constexpr uint64_t kLockupUs = 2000000;
+constexpr uint32_t kSpinPolls = 2000;
+
+// Waits until cond(d) holds; false after a lockup
+template <typename F> bool wait_for(RivaDev* d, F cond, const char* where) {
+    const uint64_t start = now_us(d);
+    for (uint32_t polls = 0; !cond(d); ++polls) {
+        if (d->dead) return false;
+        if (polls < kSpinPolls) continue;
+        if (!d->ring || now_us(d) - start > kLockupUs) return lockup(d, where), false;
+        sleep_ms(d, 1);
+    }
+    return true;
+}
 
 // Push buffer (driver.cc)
 void push_wait(RivaDev* d, uint32_t words);
@@ -69,6 +88,7 @@ void init_card(RivaDev* d, uint32_t tnt1_bus);
 bool engine_idle(RivaDev* d);
 void riva_flush(FbDev* self);
 void riva_wait_idle(FbDev* self);
+void riva_hw_status(FbDev* self, gpu::Vec<char>& out);
 void vram_bytes(RivaDev* d, uint32_t at, uint8_t* data, uint32_t n, bool write);
 uint32_t vram_usable(const RivaDev* d);
 
@@ -77,6 +97,11 @@ bool riva_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t dep
 bool riva_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
 uint32_t vpll_calc(uint32_t khz, uint32_t crystal, uint32_t& pll);
 bool riva_display_init(RivaDev* d);
+vga::Io vga_of(RivaDev* d);
+void unlock(const RivaDev* d, const vga::Io& io, bool on);
+void read_edid(RivaDev* d);
+void load_palette(const vga::Io& io, uint32_t depth);
+const modes::EdidInfo& riva_edid();
 
 // 2D (riva_2d.cc); pitch in bytes
 struct Target2d {

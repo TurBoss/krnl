@@ -2504,6 +2504,8 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_riva_riva_2d.o \
 	$(USER_DIR)/fb_riva_riva_3d.o \
 	$(USER_DIR)/fb_riva_riva_tile.o \
+	$(USER_DIR)/fb_riva_riva_nv3.o \
+	$(USER_DIR)/fb_riva_riva_nv3_3d.o \
 	$(USER_DIR)/fb_3dlabs_glint.o \
 	$(USER_DIR)/fb_permedia.o \
 	$(USER_DIR)/fb_permedia_pm_display.o \
