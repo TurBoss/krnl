@@ -727,6 +727,35 @@ Open: libGL creates the first of its two buffers with `kGemFlagScanout`. One of 
 display would change its tiling with every flip. Proposal: libGL sets the flag only for windows with a single buffer. Then
 both are tiled, for one screen more of video memory (4 MB at 1366x768, 12 MB at 2160x1440).
 
+## Video memory the driver places
+
+Some cards render only to fixed places: the Wildcat II draws into its two screen windows and the depth window behind them,
+the FFB into its frame buffer planes. Such a driver sets `FbDev::hw_bo_place` (with `hw_bo_unplace`), and gpu-srv asks it
+for every BO that would go into video memory: colour, depth, textures and linear BOs (buffers, 2D surfaces), with kind,
+size, pitch, usage hints and the layout `color_layout` chose. The handle 0 alias of the firmware's framebuffer and textures
+in the GPU-only heap (`high_start`) are not asked.
+
+- True places the BO at the offset the driver returns, aligned like a heap allocation. gpu-srv never gives that range to its
+  heap. Once the GPU is done with the BO (the same fences and waits as for heap ranges), it calls `hw_bo_unplace`, and the
+  driver can place the next one there.
+- False means "not in video memory": the BO gets system memory, as when video memory is full. A flippable buffer with
+  `kGemFlagScanout` has no such fallback and its creation fails.
+- A driver without the hook keeps the heap. With it, gpu-srv has no heap at all, also not for the staging memory of the 2D
+  paths and `vram_take`, which then fail as when video memory is full; drivers that render anywhere have no reason to set it.
+  `vram_bytes` stays the size of the aperture, which bounds the offsets of placed BOs and the mode list.
+- The driver decides with its own knowledge of the mode: the Wildcat places a screen-size colour buffer with the layout pitch
+  in the second screen window and a screen-size depth buffer in the depth window, one client at a time, and refuses the rest.
+  The FFB refuses linear BOs.
+
+Fixed-function drivers whose textures live in memory the CPU does not reach (the Wildcat's texture memory) set `high_start`,
+`high_end`, `high_write` and `high_read`: their driver-layout textures then come from that GPU-only heap, as the textures of
+`pipe_draw` drivers do. Uploads and reads go through `pipe_tex_write` and `pipe_tex_read`.
+
+`sh gpu/gpu-srv/test/run_place.sh` checks placement with a mock card of two screen windows and a depth window: the first client
+gets both, a second one system memory, a linear buffer is refused, released windows go back to the driver and not into the
+heap, and a client that leaves releases what it held. `FIXED_HIGH=1 objs/fixed-test/fixed_test` runs the fixed-function test
+with the textures in a GPU-only heap.
+
 ## Clients
 
 A client of gpu-srv is an open of `/dev/dri/card0`, not a process. The server serves the path with `kServeOpenNotify`,

@@ -155,8 +155,20 @@ void discover_ip30_memory() {
 }
 
 uint64_t rtc_read_epoch() {
-    // M48T35 RTC on BaseIO IOC3 ByteBus (if IOC3 BAR0 is decoded).
-    return 0ULL;
+    // M48T35 Timekeeper RTC on BaseIO IOC3 ByteBus (clock regs at +0x7FF8..0x7FFF).
+    const uintptr_t rtc = ip30::ioc3_virt(ip30::kIoc3M48t35Off + 0x7FF8u);
+    if (!rtc) return 0ULL;
+    const uint8_t ctrl = ip30::xtalk_r8(rtc + 0u);
+    ip30::xtalk_w8(rtc + 0u, static_cast<uint8_t>(ctrl | 0x40u)); // Freeze clock registers (READ=1)
+    const uint32_t sec  = hal::bcd_to_bin(ip30::xtalk_r8(rtc + 1u) & 0x7Fu);
+    const uint32_t min  = hal::bcd_to_bin(ip30::xtalk_r8(rtc + 2u) & 0x7Fu);
+    const uint32_t hour = hal::bcd_to_bin(ip30::xtalk_r8(rtc + 3u) & 0x3Fu);
+    const uint32_t day  = hal::bcd_to_bin(ip30::xtalk_r8(rtc + 5u) & 0x3Fu);
+    const uint32_t mon  = hal::bcd_to_bin(ip30::xtalk_r8(rtc + 6u) & 0x1Fu);
+    const uint32_t yr   = hal::bcd_to_bin(ip30::xtalk_r8(rtc + 7u));
+    ip30::xtalk_w8(rtc + 0u, static_cast<uint8_t>(ctrl & ~0x40u)); // Unfreeze
+    const uint32_t year = (yr >= 70u ? 1900u : 2000u) + yr;
+    return hal::civil_to_unix(year, mon, day, hour, min, sec);
 }
 
 } // namespace
