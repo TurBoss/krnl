@@ -123,6 +123,12 @@ _start:
     ba      1b
     add     %g1, 8, %g1
 2:
+    /* Flatten OpenBIOS device tree into an FDT while OpenBIOS trap table is still active */
+    brz,pn  %l0, 4f
+    nop
+    call    hal_ofw_flatten
+    mov     %l0, %o0
+4:
     /* Install our 32 KiB-aligned SPARCv9 trap table (%tba) */
     sethi   %hi(hal_trap_table), %g1
     or      %g1, %lo(hal_trap_table), %g1

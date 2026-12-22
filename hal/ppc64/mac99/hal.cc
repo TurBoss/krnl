@@ -8,6 +8,7 @@
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
+#include "../../common/ofw_fdt.h"
 #include "../../common/rtc.h"
 #include "../../common/soft_page_table.h"
 
@@ -200,7 +201,15 @@ void wait_for_interrupt() {
 
 } // namespace
 
+extern "C" void hal_ofw_call(uint32_t* args);
+alignas(8) static uint8_t g_ofw_fdt[65536];
+
 extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
+    // Flatten OpenBIOS's device tree into an FDT before taking over vectors/MMU.
+    const uint32_t fdt_size = of_entry
+        ? hal::ofw::flatten_to_fdt<uint32_t>(g_ofw_fdt, sizeof(g_ofw_fdt), hal_ofw_call)
+        : 0u;
+
     hal::ppc64::g_state.hooks = {
         .vsid_base_for = vsid_base_for,
         .aspace_query_page = aspace_query_page,
@@ -285,7 +294,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .word_bits = 64,
         .boot_cpu_id = 0,
         .page_size = 4096,
-        .platform_blob = static_cast<hal::PhysAddr>(of_entry),
+        .platform_blob = fdt_size ? reinterpret_cast<hal::PhysAddr>(g_ofw_fdt) : 0u,
         .timer_freq_hz = kPpc64TimebaseHz,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,

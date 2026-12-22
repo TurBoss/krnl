@@ -387,6 +387,10 @@ public:
 
     bool valid() const { return base_ != nullptr; }
     const Header& header() const { return hdr_; }
+    const uint8_t* struct_data() const { return base_ ? base_ + hdr_.off_dt_struct : nullptr; }
+    uint32_t struct_size() const { return hdr_.size_dt_struct; }
+    const char* strings_data() const { return base_ ? reinterpret_cast<const char*>(base_ + hdr_.off_dt_strings) : nullptr; }
+    uint32_t strings_size() const { return hdr_.size_dt_strings; }
 
     // Walk every node in the FDT in pre-order. Callback signature: `void(const Node&)`.
     // Returns true if the tree terminated cleanly with FDT_END, false on truncation/malformed data.

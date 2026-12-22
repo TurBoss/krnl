@@ -202,8 +202,6 @@ uint64_t g_pci_mmio_next = 0xE0000000ULL;
 
 kern::Vec<DtBusDev> g_dt_bus_devs;
 uint32_t g_dt_node_count    = 0;
-char*    g_dt_text          = nullptr;
-size_t   g_dt_text_len      = 0;
 
 // ISA & ISAPnP 1.0a discovered devices.
 abi::IsaDevice g_isa_devs[kern::isa::kMaxIsaDevices];

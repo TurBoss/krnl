@@ -300,7 +300,7 @@ enum class FdKind : uint8_t {
     kDevPower    = 29,// Virtual /dev/power (write "poweroff" or "reboot")
     kProcCmdline = 31,// Virtual /proc/cmdline (bootloader kernel command line)
     kProcPerf    = 32,// Virtual /proc/perf (kernel & per-task syscall/IPC/IRQ/PC profiler)
-    kDevDt       = 33,// Virtual /dev/dt (Flattened Device Tree node listing)
+    kDevDtDir    = 33,// Virtual /dev/dt/... (hierarchical Flattened Device Tree node directory)
     kDevIsa      = 34,// Virtual /dev/isa (ISA & ISAPnP 1.0a bus enumeration)
     kProcLoadAvg = 36,// Virtual /proc/loadavg (one-, five- and fifteen-minute averages)
     kProcArgv    = 37,// Virtual /proc/argv (exact NUL-separated argv block)
@@ -315,6 +315,7 @@ enum class FdKind : uint8_t {
     kVm            = 46, // Hardware VM descriptor (AMD SVM)
     kDevBusDir     = 47, // Virtual /dev/bus/... directory (bus list, device list, or per-device dir)
     kDevBusAttr    = 48, // Virtual /dev/bus/<bus>/<dev>/<attr> sysfs attribute file
+    kDevDtProp     = 49, // Virtual /dev/dt/.../<prop> raw FDT property file
 };
 
 struct PciDevice {
@@ -934,8 +935,6 @@ extern kern::CpuSet g_online_cpus;
 extern uint64_t g_pci_mmio_next;
 extern kern::Vec<DtBusDev> g_dt_bus_devs;
 extern uint32_t g_dt_node_count;
-extern char*    g_dt_text;
-extern size_t   g_dt_text_len;
 extern abi::IsaDevice g_isa_devs[kern::isa::kMaxIsaDevices];
 extern size_t         g_isa_dev_count;
 extern uint16_t       g_isapnp_rd_port;

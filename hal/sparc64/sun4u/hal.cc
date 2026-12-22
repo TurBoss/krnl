@@ -7,6 +7,7 @@
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
+#include "../../common/ofw_fdt.h"
 #include "../../common/rtc.h"
 #include "../../common/soft_page_table.h"
 #include "../../common/usercopy.h"
@@ -573,8 +574,17 @@ extern "C" void hal_trap_handler(TrapFrame64* frame) {
 }
 
 extern "C" char hal_bootargs[]; // filled by start.S
+alignas(8) static uint8_t g_ofw_fdt[65536];
+static uint32_t g_ofw_fdt_size = 0;
 
-extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
+extern "C" void hal_ofw_flatten(uint64_t of_entry) {
+    if (!of_entry) return;
+    using OfFn = void (*)(uint64_t*);
+    const auto fn = reinterpret_cast<OfFn>(static_cast<uintptr_t>(of_entry));
+    g_ofw_fdt_size = hal::ofw::flatten_to_fdt<uint64_t>(g_ofw_fdt, sizeof(g_ofw_fdt), fn);
+}
+
+extern "C" [[noreturn]] void hal_main(uint64_t /*of_entry*/) {
     set_primary_ctx(0);
 
     // Clear %tick.NPT (bit 63) so user-mode `rd %tick` does not trap (0x11) for vDSO hrtimer.
@@ -647,7 +657,7 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
         .word_bits = 64,
         .boot_cpu_id = 0,
         .page_size = kPageSize,
-        .platform_blob = static_cast<hal::PhysAddr>(of_entry),
+        .platform_blob = g_ofw_fdt_size ? reinterpret_cast<hal::PhysAddr>(g_ofw_fdt) : 0u,
         .timer_freq_hz = kSparcTickHz,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,

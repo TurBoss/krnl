@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "internal.h"
+#include "hal/fdt.h"
 
 namespace kern_int {
 
@@ -849,13 +850,173 @@ void format_dev_bus_attr(uint32_t bus, uint32_t idx, uint32_t aid, kern::String&
     }
 }
 
+bool open_boot_fdt(hal::fdt::FdtView& fdt) {
+    if (!g_boot || g_boot->platform_blob == 0 || g_dt_node_count == 0) return false;
+    return hal::fdt::FdtView::parse(
+        g_boot->phys_map_base + static_cast<uintptr_t>(g_boot->platform_blob), fdt);
+}
+
+bool dt_resolve_path(const hal::fdt::FdtView& fdt, const char* rel, size_t rel_len,
+                     bool& is_dir, uint32_t& struct_off, uint32_t& prop_len) {
+    const uint8_t* const sbase = fdt.struct_data();
+    const uint32_t ssize = fdt.struct_size();
+    const char* const strs = fdt.strings_data();
+    const uint32_t strsz = fdt.strings_size();
+    if (!sbase || !strs) return false;
+
+    const char* seg_ptr[hal::fdt::kMaxDepth]{};
+    size_t seg_len[hal::fdt::kMaxDepth]{};
+    int32_t nsegs = 0;
+    size_t pos = 0;
+    while (pos < rel_len) {
+        while (pos < rel_len && rel[pos] == '/') ++pos;
+        if (pos >= rel_len) break;
+        const size_t start = pos;
+        while (pos < rel_len && rel[pos] != '/') ++pos;
+        if (nsegs >= static_cast<int32_t>(hal::fdt::kMaxDepth)) return false;
+        seg_ptr[nsegs] = rel + start;
+        seg_len[nsegs] = pos - start;
+        ++nsegs;
+    }
+
+    int32_t depth = -1;
+    int32_t matched = 0;
+    uint32_t off = 0;
+    while (off + 4u <= ssize) {
+        const uint32_t tok = abi::rd_be32(sbase + off);
+        if (tok == hal::fdt::kTokNop) {
+            off += 4u;
+            continue;
+        }
+        if (tok == hal::fdt::kTokBeginNode) {
+            const uint32_t node_off = off;
+            off += 4u;
+            const char* name = reinterpret_cast<const char*>(sbase + off);
+            uint32_t nlen = 0;
+            while (off + nlen < ssize && sbase[off + nlen] != 0) ++nlen;
+            if (off + nlen >= ssize) return false;
+            off = (off + nlen + 1u + 3u) & ~3u;
+            ++depth;
+            if (depth == 0) {
+                if (nsegs == 0) {
+                    is_dir = true;
+                    struct_off = node_off;
+                    prop_len = 0;
+                    return true;
+                }
+            } else if (depth == matched + 1 && matched < nsegs) {
+                if (nlen == seg_len[matched] && str_eq(seg_ptr[matched], seg_len[matched], name)) {
+                    ++matched;
+                    if (matched == nsegs) {
+                        is_dir = true;
+                        struct_off = node_off;
+                        prop_len = 0;
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+        if (tok == hal::fdt::kTokEndNode) {
+            if (depth == matched) return false;
+            --depth;
+            off += 4u;
+            continue;
+        }
+        if (tok == hal::fdt::kTokProp) {
+            const uint32_t prop_off = off;
+            if (off + 12u > ssize) return false;
+            const uint32_t plen = abi::rd_be32(sbase + off + 4u);
+            const uint32_t noff = abi::rd_be32(sbase + off + 8u);
+            const uint32_t aligned = (plen + 3u) & ~3u;
+            if (aligned > ssize - (off + 12u)) return false;
+            if (depth == matched && matched + 1 == nsegs && noff < strsz) {
+                const char* pname = strs + noff;
+                if (str_eq(seg_ptr[matched], seg_len[matched], pname)) {
+                    is_dir = false;
+                    struct_off = prop_off;
+                    prop_len = plen;
+                    return true;
+                }
+            }
+            off += 12u + aligned;
+            continue;
+        }
+        break;
+    }
+    return false;
+}
+
+void dt_list_dir(const hal::fdt::FdtView& fdt, uint32_t node_off, kern::String& out) {
+    const uint8_t* const sbase = fdt.struct_data();
+    const uint32_t ssize = fdt.struct_size();
+    const char* const strs = fdt.strings_data();
+    const uint32_t strsz = fdt.strings_size();
+    if (!sbase || !strs || node_off + 4u > ssize) return;
+    if (abi::rd_be32(sbase + node_off) != hal::fdt::kTokBeginNode) return;
+
+    uint32_t off = node_off + 4u;
+    while (off < ssize && sbase[off] != 0) ++off;
+    if (off >= ssize) return;
+    off = (off + 1u + 3u) & ~3u;
+
+    int32_t depth = 0;
+    while (off + 4u <= ssize) {
+        const uint32_t tok = abi::rd_be32(sbase + off);
+        if (tok == hal::fdt::kTokNop) {
+            off += 4u;
+            continue;
+        }
+        if (tok == hal::fdt::kTokBeginNode) {
+            off += 4u;
+            const char* name = reinterpret_cast<const char*>(sbase + off);
+            uint32_t nlen = 0;
+            while (off + nlen < ssize && sbase[off + nlen] != 0) ++nlen;
+            if (off + nlen >= ssize) break;
+            if (depth == 0 && nlen > 0) {
+                if (!out.empty()) out += '\0';
+                out.append(name, nlen);
+                out += '/';
+            }
+            off = (off + nlen + 1u + 3u) & ~3u;
+            ++depth;
+            continue;
+        }
+        if (tok == hal::fdt::kTokEndNode) {
+            off += 4u;
+            if (depth == 0) break;
+            --depth;
+            continue;
+        }
+        if (tok == hal::fdt::kTokProp) {
+            if (off + 12u > ssize) break;
+            const uint32_t plen = abi::rd_be32(sbase + off + 4u);
+            const uint32_t noff = abi::rd_be32(sbase + off + 8u);
+            const uint32_t aligned = (plen + 3u) & ~3u;
+            if (aligned > ssize - (off + 12u)) break;
+            if (depth == 0 && noff < strsz) {
+                const char* pname = strs + noff;
+                size_t pnlen = 0;
+                while (noff + pnlen < strsz && pname[pnlen] != '\0') ++pnlen;
+                if (pnlen > 0) {
+                    if (!out.empty()) out += '\0';
+                    out.append(pname, pnlen);
+                }
+            }
+            off += 12u + aligned;
+            continue;
+        }
+        break;
+    }
+}
+
 int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len, bool for_open, BuiltinEntry& out) {
     auto found = [&](FdKind kind, uint32_t fid = 0, uint32_t service = 0) -> int32_t {
         out.kind = kind;
         out.fid = fid;
         out.service = service;
-        out.stat_kind = (kind == FdKind::kVfsDir || kind == FdKind::kDevBusDir) ? 2u
-                      : (kind == FdKind::kDevBusAttr || kind == FdKind::kBootElf) ? 1u : 4u;
+        out.stat_kind = (kind == FdKind::kVfsDir || kind == FdKind::kDevBusDir || kind == FdKind::kDevDtDir) ? 2u
+                      : (kind == FdKind::kDevBusAttr || kind == FdKind::kDevDtProp || kind == FdKind::kBootElf) ? 1u : 4u;
         return abi::kErrOk;
     };
     if (str_eq(resolved, resolved_len, "/dev/ticks")) {
@@ -1103,8 +1264,17 @@ int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len,
     if (str_eq(resolved, resolved_len, "/dev/acpi")) {
         return has_acpi() ? found(FdKind::kDevAcpi) : abi::kErrNoEnt;
     }
-    if (str_eq(resolved, resolved_len, "/dev/dt")) {
-        return g_dt_node_count > 0 ? found(FdKind::kDevDt) : abi::kErrNoEnt;
+    if (str_eq(resolved, resolved_len, "/dev/dt") || str_eq(resolved, resolved_len, "/dev/dt/") ||
+        (resolved_len > 8 && prefix_matches(resolved, resolved_len, "/dev/dt", 7))) {
+        hal::fdt::FdtView fdt;
+        if (!open_boot_fdt(fdt)) return abi::kErrNoEnt;
+        const char* rel = (resolved_len > 8) ? (resolved + 8) : "";
+        const size_t rel_len = (resolved_len > 8) ? (resolved_len - 8) : 0;
+        bool is_dir = false;
+        uint32_t soff = 0, plen = 0;
+        if (!dt_resolve_path(fdt, rel, rel_len, is_dir, soff, plen)) return abi::kErrNoEnt;
+        return is_dir ? found(FdKind::kDevDtDir, 0, soff)
+                      : found(FdKind::kDevDtProp, plen, soff);
     }
     if (str_eq(resolved, resolved_len, "/dev/isa")) {
         return g_isa_dev_count > 0 ? found(FdKind::kDevIsa) : abi::kErrNoEnt;
@@ -1199,6 +1369,10 @@ int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t 
     if (r < 0) return r;
     if (!stat) return alloc_fd(t, entry.kind, entry.service, sqe.op_flags, entry.fid);
     if (entry.kind == FdKind::kBootElf) return stat_boot_module(sqe, entry.fid);
+    if (entry.kind == FdKind::kDevDtProp) {
+        const uint32_t sz = entry.fid;
+        return put_stat(sqe, {.inode = 0, .kind = 1u, .size = sz, .blocks = sz / 512u + (sz % 512u != 0)});
+    }
     if (entry.kind == FdKind::kDevBusAttr) {
         const uint32_t bus = entry.service >> 24;
         if (bus == 4 && (entry.fid == 3 || entry.fid == 5 || entry.fid == 6)) {
@@ -1333,7 +1507,13 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
 int32_t stat_open_file(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
     const FdEntry& fd = process_of(t).fds[sqe.handle];
-    if (fd.kind == FdKind::kVfsDir || fd.kind == FdKind::kDevBusDir) return put_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
+    if (fd.kind == FdKind::kVfsDir || fd.kind == FdKind::kDevBusDir || fd.kind == FdKind::kDevDtDir) {
+        return put_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
+    }
+    if (fd.kind == FdKind::kDevDtProp) {
+        const uint32_t sz = fd.server_fid;
+        return put_stat(sqe, {.inode = 0, .kind = 1, .size = sz, .blocks = sz / 512u + (sz % 512u != 0)});
+    }
     if (fd.kind == FdKind::kDevBusAttr) {
         const uint32_t bus = fd.service_idx >> 24;
         if (bus == 4 && (fd.server_fid == 3 || fd.server_fid == 5 || fd.server_fid == 6)) {
@@ -2710,12 +2890,23 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
-    if (fd.kind == FdKind::kDevDt) {
-        if (g_dt_text && g_dt_text_len > 0) {
-            return emit_read_result(sqe, g_dt_text, g_dt_text_len);
-        }
-        static constexpr char kNone[] = "none\n";
-        return emit_read_result(sqe, kNone, sizeof(kNone) - 1);
+    if (fd.kind == FdKind::kDevDtDir) {
+        hal::fdt::FdtView fdt;
+        if (!open_boot_fdt(fdt)) return 0;
+        kern::String out;
+        dt_list_dir(fdt, fd.service_idx, out);
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
+    if (fd.kind == FdKind::kDevDtProp) {
+        hal::fdt::FdtView fdt;
+        if (!open_boot_fdt(fdt)) return 0;
+        const uint8_t* const sbase = fdt.struct_data();
+        const uint32_t ssize = fdt.struct_size();
+        const uint32_t off = fd.service_idx;
+        if (!sbase || off + 12u > ssize || abi::rd_be32(sbase + off) != hal::fdt::kTokProp) return 0;
+        const uint32_t plen = abi::rd_be32(sbase + off + 4u);
+        if (off + 12u + plen > ssize) return 0;
+        return emit_read_result(sqe, sbase + off + 12u, plen);
     }
     if (fd.kind == FdKind::kDevIsa) {
         kern::String out;
@@ -2965,7 +3156,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0 ||
                 g_boot->acpi_pm1a_cnt != 0 || g_boot->acpi_hpet_base != 0 ||
                 g_boot->acpi_rsdp != 0) add_unique("acpi", 4, false);
-            if (g_dt_node_count > 0) add_unique("dt", 2, false);
+            if (g_dt_node_count > 0) add_unique("dt", 2, true);
             if (g_isa_dev_count > 0) add_unique("isa", 3, false);
             add_unique("null", 4, false);
             add_unique("zero", 4, false);

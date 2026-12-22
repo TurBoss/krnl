@@ -543,8 +543,6 @@ void enumerate_pci_bus() {
 void enumerate_device_tree() {
     g_dt_bus_devs.clear();
     g_dt_node_count = 0;
-    g_dt_text = nullptr;
-    g_dt_text_len = 0;
 
     if (!g_boot || g_boot->platform_blob == 0) return;
 
@@ -553,7 +551,6 @@ void enumerate_device_tree() {
         return;
     }
 
-    kern::String out;
     fdt.walk([&](const hal::fdt::Node& n) {
         ++g_dt_node_count;
         const char* compat = n.first_compatible();
@@ -561,19 +558,6 @@ void enumerate_device_tree() {
         const bool has_reg = n.get_reg_phys(0, reg_addr, reg_size);
         uint32_t irq = 0;
         const bool has_irq = n.first_irq(irq);
-
-        if (compat || has_reg || n.depth <= 1) {
-            out.fmt("%s compat=%s", n.path, compat ? compat : "-");
-            if (has_reg) {
-                out.fmt(" reg=0x%llx(+0x%llx)",
-                        static_cast<unsigned long long>(reg_addr),
-                        static_cast<unsigned long long>(reg_size));
-            }
-            if (has_irq) {
-                out.fmt(" irq=%u", irq);
-            }
-            out.fmt(" status=%s\n", n.status_str());
-        }
 
         // Register enabled platform devices with compatible + reg in /dev/bus.
         if (n.is_okay() && compat && has_reg && reg_addr != 0 &&
@@ -592,18 +576,6 @@ void enumerate_device_tree() {
             (void)g_dt_bus_devs.push_back(d);
         }
     });
-
-    if (!out.empty()) {
-        const size_t pages = (out.size() + 1u + 4095u) / 4096u;
-        const hal::PhysAddr pa = g_pmm.alloc_contiguous(pages);
-        if (pa != 0) {
-            const uintptr_t direct_base = g_boot->phys_map_base;
-            g_dt_text = reinterpret_cast<char*>(static_cast<uintptr_t>(pa) + direct_base);
-            for (size_t i = 0; i < out.size(); ++i) g_dt_text[i] = out[i];
-            g_dt_text[out.size()] = '\0';
-            g_dt_text_len = out.size();
-        }
-    }
 }
 
 // Map memory BAR n uncached (or write-combining if requested and prefetchable) and describe it in `out`.
