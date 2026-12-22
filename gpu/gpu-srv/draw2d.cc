@@ -205,13 +205,13 @@ void cpu_view(fb::FbDev* dev, const BoView& v) {
 // What a view of a tiled surface covers, addressed by the surface's own pixel positions
 sw2d::Surf viewed(const ColorView& v, const Surf& s) { return {v.origin(), s.v.width, s.v.height, v.pitch(), s.fmt}; }
 
-bool temp_reserve(fb::FbDev* dev, Temp& t, uint64_t bytes) {
-    if (t.bytes >= bytes) return true;
+bool temp_reserve(fb::FbDev* dev, Temp& t, uint64_t bytes, uint64_t align) {
+    if (t.bytes >= bytes && !(t.off & (align - 1u))) return true;
     wait_idle(dev);
     if (t.bytes) vram_free(t.off, t.bytes);
     t.bytes = 0;
     bytes = (bytes + 0xffff) & ~uint64_t{0xffff};
-    if (!vram_alloc(dev, bytes, t.off)) return false;
+    if (!vram_alloc(dev, bytes, t.off, align)) return false;
     t.bytes = bytes;
     return true;
 }
@@ -244,7 +244,10 @@ bool staged(fb::FbDev* dev, Context& c, Temp& temp, const Surf& s, Region r, Sam
     if (small) {
         if (!(t.mem.vram = ring_alloc(dev, c.uploads, size, kTempAlign))) return false;
     } else {
-        if (!temp_reserve(dev, temp, size)) return false;
+        pipe::Texture lt = t;
+        lt.driver_layout = laid_out;
+        const uint64_t align = gpusrv::layout_align(dev, lt);
+        if (!align || !temp_reserve(dev, temp, size, align)) return false;
         t.mem.vram = temp.off;
     }
     t.mem.size = size;
