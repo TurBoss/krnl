@@ -1204,15 +1204,14 @@ void cleanup_task_services(uint32_t owner_idx, bool remote_only) {
 }
 
 void log_process(const char* what, uint32_t number, const Task& p) {
-    KlogBuf log;
-    log.puts("[kern] ");
-    log.puts(what);
-    if (number) log.put_uint(number), log.puts(" -> task #");
-    log.put_uint(p.id);
-    log.puts(" (");
-    log.puts(p.name);
-    log.puts(")\n");
-    klog_emit_unlocked_kern(log);
+    if (number) {
+        klog_fmt_unlocked_kern("[kern] %s%u -> task #%u (%s)\n",
+                               what, static_cast<unsigned>(number),
+                               static_cast<unsigned>(p.id), p.name);
+    } else {
+        klog_fmt_unlocked_kern("[kern] %s%u (%s)\n",
+                               what, static_cast<unsigned>(p.id), p.name);
+    }
 }
 
 int32_t handle_futex_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {

@@ -43,9 +43,7 @@ void tlb_shootdown_broadcast(uint32_t aspace) {
             g_hal->ipi_send(c);
             if (++resent == 100u) {
                 KlogBuf log;
-                log.puts("[smp] cpu");
-                log.put_uint(c);
-                log.puts(" does not answer a TLB flush\n");
+                log.fmt("[smp] cpu%u does not answer a TLB flush\n", static_cast<unsigned>(c));
                 kwrite_buf(log.data, log.len);
             }
         }

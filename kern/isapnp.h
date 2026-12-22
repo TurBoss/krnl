@@ -410,6 +410,21 @@ inline bool probe_ne2000(uint16_t base) {
     return (cr2 & 0x3Fu) == 0x21u;
 }
 
+inline bool probe_parport_spp(uint16_t base) {
+    outb(static_cast<uint16_t>(base + 2u), 0x0Cu); // nINIT | SELECT_IN, forward mode
+    outb(base, 0xAAu);
+    io_delay();
+    const uint8_t r1 = inb(base);
+    outb(base, 0x55u);
+    io_delay();
+    const uint8_t r2 = inb(base);
+    if (r1 == 0xAAu && r2 == 0x55u) {
+        outb(base, 0x00u);
+        return true;
+    }
+    return false;
+}
+
 inline size_t enumerate_isa_bus(abi::IsaDevice* out_devs, size_t max_devs, uint16_t* out_rd_port = nullptr) {
     size_t count = 0;
     const uint16_t rd_port = enumerate_isapnp(out_devs, max_devs, count);
@@ -422,8 +437,13 @@ inline size_t enumerate_isa_bus(abi::IsaDevice* out_devs, size_t max_devs, uint1
     if (probe_uart_16550(0x2F8u)) {
         add_legacy_dev(out_devs, max_devs, count, "PNP0501", 0x2F8u, 8u, 3u, abi::kIsaNoDma, "ns16550a-uart");
     }
-    if (inb(0x379u) != 0xFFu) {
-        add_legacy_dev(out_devs, max_devs, count, "PNP0400", 0x378u, 3u, 7u, abi::kIsaNoDma, "lpt-parallel");
+    static constexpr uint16_t kLptPorts[3] = {0x378u, 0x278u, 0x3BCu};
+    for (uint16_t lpt : kLptPorts) {
+        if (probe_parport_spp(lpt)) {
+            add_legacy_dev(out_devs, max_devs, count, "PNP0400", lpt, 3u,
+                           lpt == 0x278u ? 5u : 7u, abi::kIsaNoDma, "lpt-parallel");
+            break;
+        }
     }
     if (inb(0x64u) != 0xFFu) {
         add_legacy_dev(out_devs, max_devs, count, "PNP0303", 0x60u, 5u, 1u, abi::kIsaNoDma, "i8042-ps2");
