@@ -190,8 +190,13 @@ else ifeq ($(ARCH),mips64)
   USER_LD     := user/user64.ld
   RIVR_TARGET := mips64-krnl
   GXEMUL      := gxemul
-  # RM5200 supports WAIT. A host timer keeps IP7 running while the guest sleeps.
-  GXEMULFLAGS := -E sgi -e ip32 -C RM5200 -I 50000000 -M 64 -q
+  ifeq ($(PLATFORM),sgi-ip30)
+    # SGI Octane (IP30): R10000/R12000, XKPHYS kernel at 0xa800000020100000.
+    GXEMULFLAGS := -E sgi -e ip30 -C R10000 -I 125000000 -M 256 -q
+  else
+    # RM5200 supports WAIT. A host timer keeps IP7 running while the guest sleeps.
+    GXEMULFLAGS := -E sgi -e ip32 -C RM5200 -I 50000000 -M 64 -q
+  endif
 else ifeq ($(ARCH),x86_64)
   PLATFORM    ?= efi
   TRIPLE      := x86_64-unknown-windows
@@ -585,15 +590,23 @@ KRNL_RIVR_TOOLS := httpget nslookup ping tftp httpsget aplay poweroff reboot lsu
 ifneq ($(filter x86_64 aarch64,$(ARCH)),)
 KRNL_RIVR_TOOLS += kexec
 endif
-TESTS_RIVR_TOOLS := cryptotest vmmtest
+ALL_TESTS_RIVR_TOOLS := cryptotest vmmtest udptest
 RIVR_TEST_DISK := build/$(ARCH)/test-rivr.img
+TEST_DISK_IMGS := $(RIVR_TEST_DISK) build/test-disk.img build/$(ARCH)/test-disk.img
+ifneq ($(filter $(TEST_DISK_IMGS),$(DISK_IMG)),)
+TEST_IMAGE ?= 1
+else
+TEST_IMAGE ?= 0
+endif
 EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) arecord df top dmesg env fetch httpd ifconfig tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2
 
-ifeq ($(DISK_IMG),$(RIVR_TEST_DISK))
-TESTS_RIVR_TOOLS += udptest
+ifeq ($(TEST_IMAGE),1)
+TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS)
 RIVR_POSIX_CASES := $(wildcard rivr/tests/posix/cases.sh)
-$(RIVR_TEST_DISK): $(RIVR_POSIX_CASES)
+$(DISK_IMG): $(RIVR_POSIX_CASES)
 EXT2_CXX_TOOLS += capturetest
+else
+TESTS_RIVR_TOOLS :=
 endif
 
 ifneq ($(filter x86 x86_64,$(ARCH)),)
@@ -605,7 +618,7 @@ ifneq ($(RIVR_SHELL),)
 USER_ELFS += $(USER_DIR)/ext2_stat.elf
 endif
 
-EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/hello_rivr.elf
+EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(if $(filter 1,$(TEST_IMAGE)),$(USER_DIR)/hello_rivr.elf)
 
 BENCH_NAMES := bench_ipc bench_timer bench_vm bench_smp bench_stress bench_fs bench_disk
 ifeq ($(ARCH),riscv64)
@@ -865,8 +878,13 @@ endif
 IMAGE_DIR := build/$(ARCH)/image
 EXT2_SIZE_MIB := 32
 ifneq ($(ARCH),sparc64)
-EXT2_SHARED_LIBS := build/$(ARCH)/libc.so build/$(ARCH)/libGL.so build/$(ARCH)/libSDL.so build/$(ARCH)/libfoo.so build/$(ARCH)/libbar.so
+EXT2_SHARED_LIBS := build/$(ARCH)/libc.so build/$(ARCH)/libGL.so build/$(ARCH)/libSDL.so
+ifeq ($(TEST_IMAGE),1)
+EXT2_SHARED_LIBS += build/$(ARCH)/libfoo.so build/$(ARCH)/libbar.so
 EXT2_DYN_BINS := $(USER_DIR)/dltest.elf
+else
+EXT2_DYN_BINS :=
+endif
 else
 EXT2_SHARED_LIBS :=
 EXT2_DYN_BINS :=
@@ -876,11 +894,13 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHA
 	@mkdir -p $(dir $@) $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv $(IMAGE_DIR)/ext2root/lib $(IMAGE_DIR)/ext2root/var/log $(IMAGE_DIR)/ext2root/dev $(IMAGE_DIR)/ext2root/proc $(IMAGE_DIR)/ext2root/boot $(IMAGE_DIR)/ext2root/srv $(IMAGE_DIR)/ext2root/mnt
 	@truncate -s $$((1 + $(EXT2_SIZE_MIB)))M $@
 	@printf 'Welcome to krnl planB ext2!\n' > $(IMAGE_DIR)/ext2root/etc/motd
-	@printf 'hello from real Linux ext2!' > $(IMAGE_DIR)/ext2root/etc/hello.txt
 	@printf 'krnl\n' > $(IMAGE_DIR)/ext2root/etc/hostname
+ifeq ($(TEST_IMAGE),1)
+	@printf 'hello from real Linux ext2!' > $(IMAGE_DIR)/ext2root/etc/hello.txt
 	@seq 1 100000 > $(IMAGE_DIR)/ext2root/etc/seq.txt
 ifneq ($(RIVR_POSIX_CASES),)
 	@cp $(RIVR_POSIX_CASES) $(IMAGE_DIR)/ext2root/etc/posix.sh
+endif
 endif
 	@printf '# krnl ext2 rc (httpd_port=8082)\nexport HOSTNAME=krnl\nexport HTTPD_PORT=8082\n' > $(IMAGE_DIR)/ext2root/etc/rc
 	@set -e; for tool in $(EXT2_TOOLS); do \
@@ -891,7 +911,9 @@ ifeq ($(DISK_IMG),$(TCPDUMP_DISK))
 	@mv $(IMAGE_DIR)/ext2root/bin/tcpdump $(IMAGE_DIR)/ext2root/bin/tcpdump-lite
 	@cp $(TCPDUMP_PORT) $(IMAGE_DIR)/ext2root/bin/tcpdump
 endif
+ifeq ($(TEST_IMAGE),1)
 	@cp $(USER_DIR)/hello_rivr.elf $(IMAGE_DIR)/ext2root/bin/hello_rivr
+endif
 	@if [ -n "$(RIVR_JIT_BACKEND)" ] && [ -f $(USER_DIR)/rivr_native.elf ]; then \
 		$(BOOT_STRIP) -o $(IMAGE_DIR)/ext2root/bin/rivr $(USER_DIR)/rivr_native.elf; \
 		chmod 755 $(IMAGE_DIR)/ext2root/bin/rivr; \
@@ -1392,6 +1414,10 @@ $(USER_DIR)/.interactive_mode: FORCE
 	@prev=$$(cat $@ 2>/dev/null || true); \
 	if [ "$$prev" != "$(INTERACTIVE):$(GUI):$(RIVR_SHELL)" ]; then echo "$(INTERACTIVE):$(GUI):$(RIVR_SHELL)" > $@; fi
 
+.PHONY: test-disk
+test-disk:
+	$(MAKE) --no-print-directory ARCH=$(ARCH) TEST_IMAGE=1 DISK_IMG=build/$(ARCH)/test-disk.img build/$(ARCH)/test-disk.img
+
 ifneq ($(ARCH),mips64)
 .PHONY: test-rivr
 comma := ,
@@ -1763,7 +1789,7 @@ $(KRNL_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: user/rivr/%
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
 
-$(TESTS_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: tests/rivr/%.rv $(RIVR_RUNTIME_DEPS)
+$(ALL_TESTS_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: tests/rivr/%.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
 
@@ -2419,6 +2445,13 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_gcn_tiling.o \
 	$(USER_DIR)/fb_gcn_ring.o \
 	$(USER_DIR)/fb_common_mode.o \
+	$(USER_DIR)/fb_sis_common.o \
+	$(USER_DIR)/fb_sis300.o \
+	$(USER_DIR)/fb_sis300_sis300_state.o \
+	$(USER_DIR)/fb_sis300_sis300_display.o \
+	$(USER_DIR)/fb_sis300_sis300_2d.o \
+	$(USER_DIR)/fb_sis300_sis300_3d.o \
+	$(USER_DIR)/fb_sis300_sis6326_3d.o \
 	$(USER_DIR)/fb_common_agp.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -2581,7 +2614,7 @@ $(USER_DIR)/fb_pvr_rogue_usc.o: gpu/drivers/pvr-rogue/usc.cc gpu/drivers/pvr-rog
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-MATROX_HDRS := $(wildcard gpu/drivers/matrox-mga/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+MATROX_HDRS := $(wildcard gpu/drivers/matrox-mga/*.h) gpu/drivers/common/firmware.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc $(MATROX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
@@ -2697,6 +2730,18 @@ $(USER_DIR)/fb_common_tnl.o: gpu/drivers/common/tnl.cc gpu/drivers/common/tnl.h 
 $(USER_DIR)/fb_common_mode.o: gpu/drivers/common/mode.cc gpu/drivers/common/mode.h gpu/drivers/common/dmt_data.h gpu/core/vec.h user/common/vec.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_sis_common.o: gpu/drivers/sis-common/sis.cc gpu/drivers/sis-common/sis.h gpu/core/fmt2d.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/mode.h $(I2C_CORE_HDRS) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+SIS300_HDRS := $(wildcard gpu/drivers/sis-300/*.h) gpu/drivers/sis-common/sis.h gpu/drivers/common/vga_io.h gpu/drivers/common/fixed_util.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h gpu/drivers/common/mode.h $(ABI_HDRS) user/common/ring_client.h user/common/pci_client.h
+$(USER_DIR)/fb_sis300.o: gpu/drivers/sis-300/driver.cc $(SIS300_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_sis300_%.o: gpu/drivers/sis-300/%.cc $(SIS300_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 $(USER_DIR)/fb_common_agp.o: gpu/drivers/common/agp.cc gpu/drivers/common/agp.h user/common/read_all.h user/common/ring_client.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
