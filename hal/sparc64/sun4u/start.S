@@ -58,20 +58,6 @@ _start:
 9:
     restore
 
-    /* Disable interrupts (PSTATE = PRIV | PEF = 0x14), enable FPRS.FEF, clear TL, set clean window state */
-    wrpr    %g0, 0x14, %pstate
-    wr      %g0, 4, %fprs
-    wrpr    %g0, 0, %tl
-    wrpr    %g0, 0, %cwp
-    wrpr    %g0, 6, %cansave
-    wrpr    %g0, 0, %canrestore
-    wrpr    %g0, 0, %otherwin
-    wrpr    %g0, 6, %cleanwin
-    wrpr    %g0, 0, %wstate
-
-    /* Save Open Firmware client interface pointer in %l0 */
-    mov     %o4, %l0
-
     /*
      * OpenBIOS loads our ELF at PA 0x00400000, VA 0x40004000.
      * Lock identity-mapped 4 MiB TLB entries up to _kernel_end in both ITLB and
@@ -105,12 +91,7 @@ _start:
     nop
 
 .Llow:
-    /* Set up 64-bit SPARCv9 biased kernel boot stack (%sp = _stack_top - 2047 - 192) */
-    sethi   %hi(_stack_top), %sp
-    or      %sp, %lo(_stack_top), %sp
-    sub     %sp, 2047 + 192, %sp
-
-    /* Zero kernel .bss (8 bytes at a time) */
+    /* Zero kernel .bss (8 bytes at a time) while keeping OpenBIOS %sp/%pstate/%wstate/%tba intact */
     sethi   %hi(_bss_start), %g1
     or      %g1, %lo(_bss_start), %g1
     sethi   %hi(_bss_end), %g2
@@ -123,12 +104,34 @@ _start:
     ba      1b
     add     %g1, 8, %g1
 2:
-    /* Flatten OpenBIOS device tree into an FDT while OpenBIOS trap table is still active */
-    brz,pn  %l0, 4f
+    /* Flatten OpenBIOS device tree into an FDT while OpenBIOS window/trap state is still active */
+    save    %sp, -192, %sp
+    brz,pn  %i4, 4f
     nop
     call    hal_ofw_flatten
-    mov     %l0, %o0
+    mov     %i4, %o0
 4:
+    restore
+
+    /* Disable interrupts (PSTATE = PRIV | PEF = 0x14), enable FPRS.FEF, clear TL, set clean window state */
+    wrpr    %g0, 0x14, %pstate
+    wr      %g0, 4, %fprs
+    wrpr    %g0, 0, %tl
+    wrpr    %g0, 0, %cwp
+    wrpr    %g0, 6, %cansave
+    wrpr    %g0, 0, %canrestore
+    wrpr    %g0, 0, %otherwin
+    wrpr    %g0, 6, %cleanwin
+    wrpr    %g0, 0, %wstate
+
+    /* Save Open Firmware client interface pointer in %l0 */
+    mov     %o4, %l0
+
+    /* Set up 64-bit SPARCv9 biased kernel boot stack (%sp = _stack_top - 2047 - 192) */
+    sethi   %hi(_stack_top), %sp
+    or      %sp, %lo(_stack_top), %sp
+    sub     %sp, 2047 + 192, %sp
+
     /* Install our 32 KiB-aligned SPARCv9 trap table (%tba) */
     sethi   %hi(hal_trap_table), %g1
     or      %g1, %lo(hal_trap_table), %g1

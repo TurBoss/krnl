@@ -62,10 +62,11 @@ extern "C" int __popcountdi2(uint64_t value) {
 namespace {
 
 uint64_t umul64_hi(uint64_t x, uint64_t y) {
-    const uint64_t x0 = static_cast<uint32_t>(x);
-    const uint64_t x1 = x >> 32;
-    const uint64_t y0 = static_cast<uint32_t>(y);
-    const uint64_t y1 = y >> 32;
+    uint64_t x0 = static_cast<uint32_t>(x);
+    uint64_t x1 = x >> 32;
+    uint64_t y0 = static_cast<uint32_t>(y);
+    uint64_t y1 = y >> 32;
+    asm volatile("" : "+r"(x0), "+r"(x1), "+r"(y0), "+r"(y1));
     const uint64_t p00 = x0 * y0;
     const uint64_t p01 = x0 * y1;
     const uint64_t p10 = x1 * y0;
@@ -77,14 +78,17 @@ uint64_t umul64_hi(uint64_t x, uint64_t y) {
 } // namespace
 
 extern "C" __int128 __multi3(__int128 a, __int128 b) {
-    const unsigned __int128 ua = static_cast<unsigned __int128>(a);
-    const unsigned __int128 ub = static_cast<unsigned __int128>(b);
-    const uint64_t a_lo = static_cast<uint64_t>(ua);
-    const uint64_t a_hi = static_cast<uint64_t>(ua >> 64);
-    const uint64_t b_lo = static_cast<uint64_t>(ub);
-    const uint64_t b_hi = static_cast<uint64_t>(ub >> 64);
-    const uint64_t lo = a_lo * b_lo;
-    const uint64_t hi = umul64_hi(a_lo, b_lo) + a_lo * b_hi + a_hi * b_lo;
-    return static_cast<__int128>((static_cast<unsigned __int128>(hi) << 64) | lo);
+    union U {
+        __int128 ti;
+        struct { uint64_t hi; uint64_t lo; } w; // sparc64 is big-endian
+    };
+    U ua{a}, ub{b}, out{};
+    uint64_t a_lo = ua.w.lo, a_hi = ua.w.hi;
+    uint64_t b_lo = ub.w.lo, b_hi = ub.w.hi;
+    // Prevent Clang from folding this back into a recursive __multi3 call.
+    asm volatile("" : "+r"(a_lo), "+r"(b_lo));
+    out.w.lo = a_lo * b_lo;
+    out.w.hi = umul64_hi(a_lo, b_lo) + a_lo * b_hi + a_hi * b_lo;
+    return out.ti;
 }
 #endif
