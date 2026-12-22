@@ -157,9 +157,9 @@ struct SimState {
 static SimState g_sim;
 
 uint32_t sim_r32(uintptr_t, uint32_t reg) {
-    if (reg == kFsRegBase + kFsPixelFirst * 4u) return g_sim.mmio[reg / 4u] | kFsLock;
+    if (reg >= kFsRegBase && reg <= kFsRegBase + 5u * 4u) return g_sim.mmio[reg / 4u] | kFsLock;
     if (reg == kRegHmcGrant) return kHmcDdcGrant;
-    if (reg == kRegIrqLowRaw) return kIrqLowVblank0;
+    if (reg == kRegIrqLowRaw) return (1u << 0) | (1u << 1) | (1u << 8) | (1u << 9);
     return reg < sizeof(g_sim.mmio) ? g_sim.mmio[reg / 4u] : 0u;
 }
 void sim_w32(uintptr_t, uint32_t reg, uint32_t val) {
@@ -190,14 +190,15 @@ int main() {
     d.base.pixels = g_sim.vram.data();
     const size_t total_vram = g_sim.vram.size() * 4u;
     const size_t reserved = ((kRestoreBytes + kCursorBytes + kFillScratchBytes +
-                              kTransientBytes + kSysArenaBytes + 0x1FFFFu) & ~size_t(0xFFFFu));
+                              kTransientBytes + kRecordBytes + kSysArenaBytes + 0x2FFFFu) & ~size_t(0xFFFFu));
     const uint32_t rsv_base = static_cast<uint32_t>(total_vram - reserved);
     d.base.vram_bytes = rsv_base;
     d.restore_vram = rsv_base;
     d.cursor_vram = (rsv_base + kRestoreBytes + 0xFFFu) & ~0xFFFu;
     d.fill_src_vram = (d.cursor_vram + kCursorBytes + 0xFFFu) & ~0xFFFu;
     d.transient_vram = (d.fill_src_vram + kFillScratchBytes + 0xFFFu) & ~0xFFFu;
-    d.sys_vram = (d.transient_vram + kTransientBytes + 0xFFFu) & ~0xFFFu;
+    d.record_vram = (d.transient_vram + kTransientBytes + 0xFFFu) & ~0xFFFu;
+    d.sys_vram = (d.record_vram + kRecordBytes + 0xFFFu) & ~0xFFFu;
 
     d.cmd_cpu = g_sim.dma.data();
     d.cmd_bus = g_sim.dma_base_bus;
@@ -211,11 +212,16 @@ int main() {
     check(pool[0x1C0 + 3] == 0x62000000u && pool[0x340 + 3] == 0x0C000000u, "restore pool records");
     check(g_sim.mmio[kRegRequesterCtl0 / 4u] == kReqCtl0Fallback, "requester ctl0 programmed");
 
-    // 2. DisplayPort probe + Modesetting + VGA->native handoff + DP link training + scanout + cursor
+    // 2. Quad-head DisplayPort probe + Modesetting + VGA->native handoff + DP link training + scanout + cursor
     display_init(d);
-    check(d.dp_present, "external DisplayPort transmitter probed");
-    check(hw_set_mode(&d.base, 1280u, 720u, 32u), "modeset 1280x720x32");
+    check(d.dp_present && d.heads[3].dp_present, "external DisplayPort transmitters probed on all 4 heads");
+    check(hw_set_mode(&d.base, 1280u, 720u, 32u), "modeset 1280x720x32 (quad-head)");
     check(d.dp_trained && d.dp_lanes == 4u && d.dp_rate == kDpRateRbr, "DP trained 4 lanes @ 1.62 Gbps");
+    for (uint32_t h = 0; h < kMaxHeads; ++h) {
+        check(d.heads[h].enabled && d.heads[h].dp_trained, "all 4 heads active and DP-trained");
+    }
+    check(g_sim.mmio[(kHeadBanks[2].dc + kDcOpaque) / 4u] == kDcOpaqueVal, "half-page head 2 opaque reg programmed");
+    check(hw_set_scanout_head(d, 3u, 8192u, true), "head 3 independent scanout vsync");
     check((g_sim.mmio[kRegVgaFlag / 4u] & kVgaFlagVga) == 0u, "VGA flag cleared");
     check((g_sim.mmio[kRegVgaFlag / 4u] & kVgaFlagNative) != 0u, "native flag set");
     check(g_sim.vga_misc == kVgaMiscNative, "VGA MISC switched to synth (0x68)");
@@ -342,6 +348,37 @@ int main() {
 
         pipe_shader_destroy(&d.base, vs);
         pipe_shader_destroy(&d.base, fs);
+
+        // 6. Multi-pass FS splitting test (5 texture units -> splits into 2 raster passes via record_vram!)
+        Module split_fs{};
+        split_fs.stage = Stage::kFragment;
+        split_fs.temps = 2u;
+        split_fs.inputs.push(Io{Sem::kColor, 0u});
+        split_fs.outputs.push(Io{Sem::kColor, 0u});
+        for (uint8_t u = 0; u < 5u; ++u) {
+            Inst t{}; t.op = Op::kTex; t.unit = u;
+            t.dst = Dst{File::kTemp, kMaskAll, false, 0, 0u};
+            t.src[0] = Src{File::kInput, kSwzId, false, false, 0, 0, 0u};
+            split_fs.code.push(t);
+        }
+        Inst sm{}; sm.op = Op::kMov; sm.dst = Dst{File::kOutput, kMaskAll, false, 0, 0u};
+        sm.src[0] = Src{File::kTemp, kSwzId, false, false, 0, 0, 0u};
+        split_fs.code.push(sm);
+
+        auto* vs2 = pipe_shader_create(&d.base, vs_mod);
+        auto* sfs = pipe_shader_create(&d.base, split_fs);
+        check(vs2 != nullptr && sfs != nullptr, "M9x 5-sampler multi-pass FS compiled");
+        const auto* sfsh = reinterpret_cast<const M9xShader*>(sfs);
+        check(sfsh->pass_count == 2u && sfsh->passes[0].writes_record && sfsh->passes[1].reads_record,
+              "M9x split 5-sampler FS into 2 passes (producer -> record -> consumer)");
+        pst.vs = vs2; pst.fs = sfs;
+        const uint32_t draws_before = g_sim.draws_3d;
+        check(pipe_draw(&d.base, pst, pdraw), "M9x multi-pass FS pipe_draw");
+        hw_wait_idle(&d.base);
+        // 1 preprocess draw + 2 raster pass draws = 3 draws!
+        check(!g_sim.framing_error && g_sim.draws_3d == draws_before + 3u, "multi-pass FS emitted 1 pre + 2 raster draws");
+        pipe_shader_destroy(&d.base, vs2);
+        pipe_shader_destroy(&d.base, sfs);
     }
 
     std::printf("[m9x-sim]      matrox-m9x           PASS (kicks=%u words=%u blits=%u draws=%u verts=%u trans=%u)\n",
