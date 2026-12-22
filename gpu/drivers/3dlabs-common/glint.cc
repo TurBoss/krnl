@@ -110,7 +110,8 @@ bool ring_wait(Ring& r, uint64_t seq) {
         if (ring_poll(r, seq)) return !r.lost;
         if (r.irq_claimed) {
             (void)usr::ring_call(*r.io, usr::make_sqe(abi::OpCode::kIrqWait, r.irq, 0, 0, 20u, 134));
-            w32(r.mmio, kIntFlags, r.irq_mask);
+            if (r.irq_ack) r.irq_ack(r);
+            else w32(r.mmio, kIntFlags, r.irq_mask);
         } else if (iter > 256) {
             usr::sleep_ms(*r.io, 1);
         }

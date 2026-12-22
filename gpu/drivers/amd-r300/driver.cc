@@ -90,28 +90,6 @@ const char* r300_classify(uint16_t dev_id, R300Gen* out_gen) {
     }
 }
 
-// --- DDC2B I2C Bit-Bang Callbacks for EDID Probing ---
-void r300_ddc_set_lines(void* ctx, bool sda_hi, bool scl_hi) {
-    auto* d = static_cast<R300Dev*>(ctx);
-    if (d->is_r500) {
-        // AVIVO DC_GPIO_DDC1: bit 0 = SCL, bit 8 = SDA (active-low open-drain via EN)
-        w32(d, kRegDcGpioDdc1Mask, (1u << 0) | (1u << 8));
-        w32(d, kRegDcGpioDdc1A, 0u);
-        uint32_t en = 0u;
-        if (!scl_hi) en |= (1u << 0);
-        if (!sda_hi) en |= (1u << 8);
-        w32(d, kRegDcGpioDdc1En, en);
-    } else {
-        // Legacy GPIO_VGA_DDC (0x0060): mask 24/25, EN 16(SDA)/17(SCL)
-        uint32_t v = (1u << 24) | (1u << 25);
-        if (!sda_hi) v |= (1u << 16);
-        if (!scl_hi) v |= (1u << 17);
-        w32(d, kRegGpioVgaDdc, v);
-    }
-}
-
-const i2c::BitBangOps kR300DdcOps = {r300_ddc_set_lines, r300_ddc_get_sda, r300_ddc_get_scl};
-
 // --- FIFO, Cache Flush, CP PM4 Ring & IRQ Fence ---
 void r300_wait_fifo(R300Dev* d, uint32_t entries) {
     for (uint32_t spin = 0; spin < 200000u; ++spin) {

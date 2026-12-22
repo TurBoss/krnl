@@ -9,6 +9,17 @@
 
 namespace abi {
 
+constexpr uint16_t kPciVendSgi            = 0x10A9u;
+constexpr uint16_t kPciDevSgiIoc3         = 0x0003u; // SGI IOC3 (Octane BaseIO Ethernet/Serial/PS2/RTC)
+constexpr uint16_t kPciDevSgiRad1         = 0x0005u; // SGI RAD1 (Octane BaseIO Audio)
+constexpr uint16_t kPciVendQlogic         = 0x1077u;
+constexpr uint16_t kPciDevQla1020         = 0x1020u; // QLogic ISP1020/1040A/1040B SCSI (Octane BaseIO)
+constexpr uint16_t kPciDevQla1080         = 0x1080u;
+constexpr uint16_t kPciDevQla1240         = 0x1240u;
+constexpr uint16_t kPciDevQla1280         = 0x1280u;
+constexpr uint16_t kPciDevQla1216         = 0x1216u;
+constexpr uint16_t kPciDevQla1016         = 0x1016u;
+
 // PCI Capability IDs
 constexpr uint8_t kPciCapIdPm            = 0x01u;
 constexpr uint8_t kPciCapIdAgp           = 0x02u;
@@ -179,6 +190,8 @@ constexpr uint16_t kPciVend3Com     = 0x10B7u;
 constexpr uint16_t kPciVendVia      = 0x1106u;
 constexpr uint16_t kPciVendAti      = 0x1002u;
 constexpr uint16_t kPciVendNvidia   = 0x10DEu;
+constexpr uint16_t kPciVendSgs      = 0x104Au; // SGS-Thomson, STG2000 (NV1)
+constexpr uint16_t kPciDevNv1_0008 = 0x0008u, kPciDevNv1_0009 = 0x0009u; // NV1 / STG2000, driven on function 1
 constexpr uint16_t kPciVendAmd      = 0x1022u;
 constexpr uint16_t kPciVendAli      = 0x10B9u;
 constexpr uint16_t kPciVendTi       = 0x104Cu; // Texas Instruments
@@ -200,6 +213,9 @@ constexpr uint16_t kPciVendProlan   = 0x8C4Au;
 constexpr uint16_t kPciVendRendition = 0x1163u;
 constexpr uint16_t kPciDevRenditionV2x00 = 0x2000u; // Verite V2000, V2100, V2200
 constexpr uint16_t kPciVend3dlabs   = 0x3D3Du;
+constexpr uint16_t kPciVendHp       = 0x103Cu;
+constexpr uint16_t kPciDevHpVisfx   = 0x1008u; // HP VISUALIZE-FX5/FX10
+constexpr uint16_t kPciVendDec      = 0x1011u; // Digital Equipment Corporation
 constexpr uint16_t kPciDevAliM5455  = 0x5455u; // ALi / ULi M5455 AC'97 Audio Controller
 
 // IEEE 1394 OHCI FireWire Controller PCI Device IDs
@@ -334,6 +350,8 @@ constexpr uint16_t kPciDev3dlabsGamma      = 0x0008u; // 3Dlabs GLINT Gamma
 constexpr uint16_t kPciDev3dlabsPermedia2v = 0x0009u; // 3Dlabs Permedia 2v
 constexpr uint16_t kPciDev3dlabsPermedia3  = 0x000Au; // 3Dlabs Permedia 3 (GLINT R3)
 constexpr uint16_t kPciDevTiPermedia2      = 0x3D07u; // TI TVP4020 Permedia 2
+constexpr uint16_t kPciDevDecTga           = 0x0004u; // DEC 21030 TGA (ZLXp-E1/E2/E3)
+constexpr uint16_t kPciDevDecTga2          = 0x000Du; // DEC 21130 TGA2 (PowerStorm 3D30/4D20)
 constexpr uint16_t kPciDevRealtek8168      = 0x8168u;
 constexpr uint16_t kPciDevRtl8111          = 0x8168u; // RTL8111/8168/8411 PCIe GbE
 constexpr uint16_t kPciDevRtl8161          = 0x8161u; // RTL8111/8168 variant
@@ -380,6 +398,7 @@ constexpr uint16_t kPciDevViaRhine1        = 0x3043u; // VIA VT86C100A Rhine-I
 constexpr uint16_t kPciDevViaRhine2        = 0x3065u; // VIA VT6102 Rhine-II
 constexpr uint16_t kPciDevViaRhine3        = 0x3106u; // VIA VT6105/VT6105LOM Rhine-III
 constexpr uint16_t kPciDevViaRhine3M       = 0x3053u; // VIA VT6105M Rhine-III Management
+constexpr uint16_t kPciDevViaChrome9Vx900  = 0x7122u; // VIA VX900 Chrome9 HD Graphics
 constexpr uint16_t kPciDevAtiR100Qd        = 0x5144u; // ATI Radeon 7200 (R100 QD)
 constexpr uint16_t kPciDevAtiR100Qe        = 0x5145u; // ATI Radeon 7200 (R100 QE)
 constexpr uint16_t kPciDevAtiR100Qf        = 0x5146u; // ATI Radeon 7200 (R100 QF)
@@ -574,6 +593,8 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             default: break;
         }
     }
+    if (vendor == kPciVendHp && device == kPciDevHpVisfx) return "hp-visfx";
+    if (vendor == kPciVendDec && (device == kPciDevDecTga || device == kPciDevDecTga2)) return "dec-tga";
     if (vendor == kPciVendMatrox) {
         switch (device) {
             case kPciDevMatrox1064SG:
@@ -638,6 +659,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevViaRhine3M:      return "via-rhine3m";
             case kPciDevViaVt6306:       return "via-vt6306-fw";
             case kPciDevViaVt6315:       return "via-vt6315-fw";
+            case kPciDevViaChrome9Vx900: return "via-chrome9-vx900";
             default: break;
         }
     }

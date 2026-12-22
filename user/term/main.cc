@@ -624,7 +624,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     // Query display resources & bind primary scanout GEM BO via /dev/dri/card0.
-    uint32_t width = 320, height = 200, pitch = 1280;
+    uint32_t width = 320, height = 200, pitch = 1280, depth = 32, screen_fmt = 0;
     bool drm_ok = false;
     bool watch_modes = false;
     uint64_t mode_at = 0;
@@ -639,6 +639,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             watch_modes = (r.caps & abi::kDrmCapModeset) != 0u;
             width = r.width;
             height = r.height;
+            screen_fmt = r.shm_id;
+            depth = r.shm_id == static_cast<uint32_t>(abi::Fmt2d::kXrgb1555) ? 15u : r.bpp >= 8u ? r.bpp : 32u;
             const uint32_t px = r.bpp >= 8u ? r.bpp / 8u : 4u; // bytes of a screen pixel
             pitch = (r.pitch >= width * px) ? r.pitch : (width * px);
             // On small fixed displays, use the implicit scanout for text.
@@ -689,7 +691,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto update_bar = [&] {
         size_t old = usr::cstr_len(bar);
         if (old > g_grid_cols) old = g_grid_cols;
-        const size_t bp = usr::fmt_buf(bar, " krnl term | %ux%ux32 | ANSI/VT100 ", width, height);
+        const size_t bp = usr::fmt_buf(bar, " krnl term | %ux%ux%u | ANSI/VT100 ", width, height, depth);
         for (size_t i = 0; i < bp && i < g_grid_cols; ++i) cell(0, i) = TermCell{bar[i], 0u, 6u};
         for (size_t i = bp; i < old; ++i) cell(0, i) = TermCell{' ', 8u, 8u};
         g_row_dirty[0] = 1;
@@ -708,14 +710,30 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     int32_t kfd = open_wait("/dev/kbd", abi::kOpenRead, 200);
     int32_t mfd = open_wait("/dev/mouse", abi::kOpenRead, 50);
-    const int32_t pty_ctl = open_wait("/dev/pts/0/ctl", abi::kOpenRead | abi::kOpenWrite, 100);
-    const int32_t pty_m   = open_wait("/dev/pts/0/master", abi::kOpenRead | abi::kOpenWrite, 100);
-    const int32_t pty_s   = once_mode ? open_wait("/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite, 100) : -1;
+    // A pseudo-terminal of its own: another term gets its own shell, and the shell a hangup when term ends
+    const int32_t pty_ctl = open_wait("/dev/pts/ptmx", abi::kOpenRead | abi::kOpenWrite, 100);
+    uint32_t pty_idx = ~0u;
     if (pty_ctl >= 0) {
-        static constexpr char kRst[] = "reset";
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pty_ctl),
-                                           reinterpret_cast<uintptr_t>(kRst), sizeof(kRst) - 1, 0, 19));
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pty_ctl), 0, 32, 0, 19);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = static_cast<uint32_t>(shm_id);
+        rd.offset = 512;
+        int32_t n = abi::kErrAgain;
+        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        if (n > 4 && usr::starts_with(shm_buf + 512, "pty=")) {
+            pty_idx = 0;
+            for (int32_t i = 4; i < n && shm_buf[512 + i] >= '0' && shm_buf[512 + i] <= '9'; ++i)
+                pty_idx = pty_idx * 10u + static_cast<uint32_t>(shm_buf[512 + i] - '0');
+        }
     }
+    auto open_pty = [&](const char* leaf) -> int32_t {
+        if (pty_idx == ~0u) return abi::kErrNoEnt;
+        char path[40];
+        (void)usr::fmt_buf(path, "/dev/pts/%u/%s", pty_idx, leaf);
+        return open_wait(path, abi::kOpenRead | abi::kOpenWrite, 100);
+    };
+    const int32_t pty_m = open_pty("master");
+    const int32_t pty_s = once_mode ? open_pty("slave") : -1;
     auto publish_size = [&] {
         if (pty_m < 0) return;
         const abi::TtyWindow window{static_cast<uint16_t>(g_grid_rows), static_cast<uint16_t>(g_grid_cols),
@@ -733,16 +751,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         static constexpr char kShMod[] = "sh";
         abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kShMod),
                                     sizeof(kShMod) - 1, 2u, 27);
-        const int32_t slave = open_wait("/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite, 100);
+        const int32_t slave = open_pty("slave");
         if (slave >= 0) {
             sp.op_flags |= abi::kSpawnTty;
             sp.offset = slave;
 #ifdef KRNL_POSIX_SHELL
             sp.aux[2] = abi::spawn_stdio(slave, slave, slave);
 #else
-            static constexpr char kShArgs[] = "sh --pty /dev/pts/0/slave";
-            sp.aux[0] = reinterpret_cast<uintptr_t>(kShArgs);
-            sp.aux[1] = sizeof(kShArgs) - 1;
+            char sh_args[48];
+            sp.aux[0] = reinterpret_cast<uintptr_t>(sh_args);
+            sp.aux[1] = usr::fmt_buf(sh_args, "sh --pty /dev/pts/%u/slave", pty_idx);
 #endif
             sh_pid = usr::ring_call(ring, sp);
             close_fd(ring, slave);
@@ -993,7 +1011,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
 
     if (once_mode) {
-        // Self-test: feed "uname\n" through /dev/pts/0/master -> slave -> framebuffer render.
+        // Self-test: feed "uname\n" through the PTY master -> slave -> framebuffer render.
         bool pty_ok = true;
         if (pty_m >= 0 && pty_s >= 0) {
             static constexpr char kTestCmd[] = "uname\n";
@@ -1188,7 +1206,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             r.handle == abi::kDrmHandleScanout && r.width && r.height) {
                             const uint32_t px = r.bpp >= 8u ? r.bpp / 8u : 4u;
                             const uint32_t eff_pitch = (r.pitch >= r.width * px) ? r.pitch : (r.width * px);
-                            if (width != r.width || height != r.height || pitch != eff_pitch) {
+                            if (width != r.width || height != r.height || pitch != eff_pitch || screen_fmt != r.shm_id) {
                                 close_fd(ring, gpu_status);
                                 gpu_status = -1;
                                 gpu_gone = true;

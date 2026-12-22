@@ -54,6 +54,9 @@ struct Rig {
     float subpixel = 8;         // steps of a pixel in vertex positions
     bool in_range = false;      // vertices within FbDev::tnl_coord_min/max, as tnl keeps them, for setups that take no others
     bool tiled_color = false; // colour windows in the driver's layout (color_layout), read through color_read or a CPU view
+    std::function<void(P::Surface&)> place; // moves a window's buffer where the card draws, as its hw_bo_place does
+    uint32_t color_pitch = 0; // bytes from row to row of linear colour windows, for cards with one pitch for all; 0: tight
+    bool target_alpha = true; // draws write the alpha of 8888 targets; false: the hardware's is unknown, it is not compared
     std::function<void()> open;   // a new card
     std::function<void()> finish; // what the CPU reads after this is what was drawn
     // What the state makes of the colours of the triangle and the textures
@@ -278,8 +281,9 @@ fb::ColorSurf color_surf(const P::Surface& s) {
 // A window's buffer, with its depth (and colour, with tiled_color) in tiles where the card wants that
 P::Surface window(PipeFmt fmt, uint32_t at) {
     P::Surface s;
-    s.fmt = fmt, s.width = s.tex_width = kW, s.height = s.tex_height = kH, s.pitch = kW * P::fmt_info(fmt).bytes;
     const bool depth = P::fmt_info(fmt).kind == P::kDepth;
+    s.fmt = fmt, s.width = s.tex_width = kW, s.height = s.tex_height = kH, s.pitch = kW * P::fmt_info(fmt).bytes;
+    if (!depth && g_rig.color_pitch) s.pitch = g_rig.color_pitch;
     const uint64_t tiled = depth && dev()->pipe_zs_size ? dev()->pipe_zs_size(dev(), fmt, kW, kH, s.pitch) : 0;
     s.driver_zs = tiled, s.mem = {at, std::max(tiled, uint64_t{s.pitch} * kH)};
     if (!depth && g_rig.tiled_color) { // as gpu-srv lays out a colour BO for a target
@@ -289,6 +293,7 @@ P::Surface window(PipeFmt fmt, uint32_t at) {
         check(ok, "colour layout of format %u", static_cast<uint32_t>(fmt));
         if (ok) s.tiling = c.tiling, s.pitch = c.pitch, s.mem = {at, c.bytes};
     }
+    if (g_rig.place) g_rig.place(s);
     return s;
 }
 // A level of a texture, as gpu-srv describes it to a driver with a layout of its own
@@ -336,7 +341,7 @@ uint32_t distance(PipeFmt f, uint32_t a, uint32_t b) { // largest difference of 
     else if (f == PipeFmt::kB5G5R5A1Unorm) part(10, 5), part(5, 5), part(0, 5); // the alpha bit is an X1 window's
     else if (f == PipeFmt::kZ16Unorm) return static_cast<uint32_t>(std::abs(static_cast<int>(a) - static_cast<int>(b)));
     else if (f == PipeFmt::kZ24UnormS8Uint) return a >> 24 != b >> 24 ? 1u << 24 : static_cast<uint32_t>(std::abs(static_cast<int>(a & 0xffffff) - static_cast<int>(b & 0xffffff)));
-    else part(24, 8), part(16, 8), part(8, 8), part(0, 8);
+    else part(16, 8), part(8, 8), part(0, 8), g_rig.target_alpha ? part(24, 8) : void();
     return d;
 }
 
@@ -421,7 +426,10 @@ void test_upload() {
         const std::vector<uint32_t> px(64, rnd(~0u));
         const bool ok = dev()->pipe_tex_write(dev(), b.tex, 0, 0, 0, 0, 8, 8, px.data()) && dev()->draw_tris(dev(), *st, tri.b);
         g_rig.finish();
-        check(ok && pixels(st->color[0], true) == std::vector<uint32_t>(size_t{kW} * kH, px[0]), "%s %u", g_where.c_str(), i);
+        std::vector<uint32_t> got = pixels(st->color[0], true);
+        const uint32_t keep = g_rig.target_alpha ? ~0u : 0xffffffu;
+        for (uint32_t& v : got) v = (v ^ px[0]) & keep;
+        check(ok && got == std::vector<uint32_t>(got.size(), 0), "%s %u", g_where.c_str(), i);
     }
 }
 
@@ -430,7 +438,7 @@ bool same_memory(const std::vector<uint8_t>& want) { // what follows the memory 
 }
 // A copy in one surface, overlapping or not, or to another one: every byte of the card's memory
 void test_blit(const P::Surface& from) {
-    if (from.tiling) return; // copies of the driver's layout: color_2d, not the bytes of linear rows
+    if (from.tiling || !dev()->pipe_blit) return; // copies of the driver's layout: color_2d, not the bytes of linear rows
     P::Surface to = from;
     if (rnd(2)) to.mem.vram = g_rig.second_at;
     const uint32_t n = P::fmt_info(from.fmt).bytes, w = 1 + rnd(200), h = 1 + rnd(120);
@@ -865,7 +873,7 @@ void test_render_to_texture(uint32_t rounds) {
         const std::vector<uint32_t> px = pixels(st->color[0], true);
         uint32_t bad = 0;
         for (uint32_t y = 0; y < static_cast<uint32_t>(h); ++y)
-            for (uint32_t x = 0; x < static_cast<uint32_t>(w); ++x) bad += px[y * kW + x] != want[x < static_cast<uint32_t>(w) / 2];
+            for (uint32_t x = 0; x < static_cast<uint32_t>(w); ++x) bad += ((px[y * kW + x] ^ want[x < static_cast<uint32_t>(w) / 2]) & (g_rig.target_alpha ? ~0u : 0xffffffu)) != 0;
         check(ok && drawn && !bad, "%s: target %u level %u face %u, %u wrong pixels", g_where.c_str(), static_cast<uint32_t>(t.target), level, face, bad);
     }
 }

@@ -42,7 +42,7 @@ The RAM-backed `tmpfs-srv` exposes only `/tmp/note` for mount, cross-core I/O an
 | Commands | Supported use and limits |
 | --- | --- |
 | `less`, `more`, `reset` | Page through a named file or piped output on the serial console with Space and quit with `q`. Use `reset` to restore terminal settings. |
-| `hostname`, `pgrep`, `pkill` | Read the fixed host name and match or signal tasks by their names in `/proc/ps`. Changing the host name needs a setter. Disk programs can appear as `elf-exec`. The runtime supplies placeholder UID and start time values and lacks full command lines. |
+| `hostname`, `pgrep`, `pkill` | Read the fixed host name and match or signal tasks by their names in `/proc/ps`. Changing the host name needs a setter. The runtime supplies placeholder UID and start time values and lacks full command lines. |
 | `jq`, `shuf`, `make` | Filter JSON, shuffle input and run makefile recipes through the krnl shell. |
 | `rsync`, `shred`, `strip`, `zip` | Copy local files, overwrite file contents, strip ELF files and create ZIP archives. The runtime cannot preserve arbitrary timestamps with `rsync -t`. |
 | `mkswap` | Write a swap header to a file. Activating swap requires VM support. |

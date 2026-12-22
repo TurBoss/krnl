@@ -46,6 +46,8 @@ inline void mmio_w32(uintptr_t base, uintptr_t reg, uint32_t val) {
     *reinterpret_cast<volatile uint32_t*>(base + reg) = abi::cpu_to_le32(val);
 }
 
+inline uint8_t mmio_r8(uintptr_t base, uintptr_t reg) { return *reinterpret_cast<volatile uint8_t*>(base + reg); }
+
 inline uint32_t f2u(float f) {
     union {
         float fv;

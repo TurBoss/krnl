@@ -29,6 +29,15 @@ constexpr uint32_t depth_bit(uint32_t depth) {
 constexpr uint32_t depth_bpp(uint32_t depth) { return depth == 15 ? 16 : depth; }
 // DAC entry i of an 8 bpp screen as 0x00RRGGBB: the ramps of X11 TrueColor with masks 0xe0, 0x1c, 0x03
 constexpr uint32_t rgb332_palette(uint32_t i) { return gpu::fmt2d_expand_rgb(abi::Fmt2d::kRgb332, i); }
+// DAC entry i of a screen at depth as 0x00RRGGBB: rgb332_palette at 8, at 15 and 16 the ramps of DACs that take each
+// field at the top bits of its index (the 5 or 6 bits replicated below), at 24 and 32 identity
+constexpr uint32_t dac_ramp(uint32_t depth, uint32_t i) {
+    auto rep = [](uint32_t v, uint32_t bits) { return (v >> (8u - bits)) << (8u - bits) | (v >> (8u - bits)) >> (2u * bits - 8u); };
+    if (depth == 8) return rgb332_palette(i);
+    if (depth == 15) return rep(i, 5) * 0x010101u;
+    if (depth == 16) return rep(i, 5) << 16 | rep(i, 6) << 8 | rep(i, 5);
+    return i * 0x010101u;
+}
 
 // Rectangle origin in a linear surface at byte offset off from FbDev::pixels; pitch in bytes.
 struct Area {
@@ -63,6 +72,19 @@ struct ColorSurf {
     uint32_t align = 4096; // of vram_off, any power of two
     uint64_t bytes = 0;    // with private data of the driver behind the pixels: never pitch * height
     bool shows = false;    // the display can show it: color_show
+};
+
+// A BO that gpu-srv would put into VRAM, for FbDev::hw_bo_place
+enum class BoKind : uint8_t { kColor, kDepth, kTexture, kLinear }; // kLinear: buffers and 2D surfaces
+struct BoPlace {
+    BoKind kind = BoKind::kLinear;
+    uint32_t width = 0, height = 0;
+    uint32_t pitch = 0;   // bytes of a row, 0 if it has none
+    uint64_t bytes = 0;   // multiple of 4 KiB
+    uint32_t use = 0;     // abi::kTexUse* hints, 0: unknown
+    uint32_t align = 4096;
+    bool scanout = false; // may be shown
+    const ColorSurf* color = nullptr; // kColor: the layout color_layout chose, if any
 };
 
 enum class ColorOpKind : uint8_t { kFill, kCopy, kMono };
@@ -137,6 +159,7 @@ struct FbDev {
     volatile uint32_t* pixels = nullptr;
     size_t fb_bytes = 0;   // active scanout size
     uint64_t fb_dma = 0;   // platform GPU address of the boot scanout, if available
+    uint64_t vram_bus = 0; // bus address of pixels[0] for peer bus masters (0 = unknown)
     uint64_t scanout_dma = 0; // nonzero reserves offscreen VRAM for full frames, beginning at offset fb_bytes
     uint32_t scanout_count = 0;
     uint64_t scanout_extra[2]{}; // independently backed slots after the fixed frames
@@ -208,11 +231,19 @@ struct FbDev {
     void (*vram_give)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
     // Video memory is full: returns some of what vram_take handed out, false when nothing can go.
     bool (*hw_vram_reclaim)(FbDev* self) = nullptr;
-    // GPU-only VRAM, in offsets from pixels. No CPU mapping exists for this range.
+    // Optional pair: the driver places BOs in VRAM itself, for hardware that renders only to fixed places. Asked before
+    // gpu-srv allocates a BO from its VRAM heap. True: the BO is at off, gpu-srv never gives the range to its heap and
+    // calls hw_bo_unplace once the GPU is done with it. False: not in VRAM, the BO gets system memory as when VRAM is full.
+    bool (*hw_bo_place)(FbDev* self, const BoPlace& bo, uint64_t& off) = nullptr;
+    void (*hw_bo_unplace)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
+    // GPU-only VRAM, in offsets from pixels. No CPU mapping exists for this range. With high_write and high_read it holds
+    // sampled textures: those of pipe_draw drivers, and the driver-layout textures of draw_tris drivers.
     uint64_t high_start = 0, high_end = 0;
     // Null source clears the range before first use.
     bool (*high_write)(FbDev*, uint64_t off, const void* src, uint32_t bytes) = nullptr;
     bool (*high_read)(FbDev*, uint64_t off, void* dst, uint32_t bytes) = nullptr;
+    // Depth/stencil surfaces from that heap too, after hw_bo_place: the depth buffer of the MX is local buffer memory.
+    bool zs_high = false;
     // Optional pair: zeroed system memory for BOs that video memory has no room for. The GPU reaches it at off, an offset
     // like vram_off past the end of video memory; cpu is the mapping for the CPU. Given back once no GPU work uses it.
     bool (*hw_sys_take)(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) = nullptr;
@@ -477,23 +508,32 @@ FbDev* probe_boot_fb(abi::IoRing& ring);
 FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sunxi_de2(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_rk_vop(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_sun_ffb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_sgi_vpro(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sgi_impact(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_3dfx_voodoo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_s3_savage_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_matrox_parhelia_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_matrox_m9x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_via_chrome9_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_number9_i128_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_3dlabs_wildcat_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_rendition_verite_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_s3_virge_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_nv_nv1_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_sis_315_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_3dlabs_permedia_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_3dlabs_glint_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_ati_mach64_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_intel_i810_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_juniper_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_rdna_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_nv_riva_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_nv_fermi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_nv_tesla_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
@@ -504,7 +544,10 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_sis_300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_trident_3dimage_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_cirrus_laguna_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_bochs_vbe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_hp_visfx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_dec_tga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_fb(abi::IoRing& ring);
 
 } // namespace fb

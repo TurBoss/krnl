@@ -39,6 +39,7 @@ constexpr ClassDriver kControllers[] = {
     {"cls=01:00", scsi::probe_esp_pci},
     {"cls=01:00", scsi::probe_lsi53c8xx_pci},
     {"cls=01:00", scsi::probe_aic7xxx_pci},
+    {"cls=01:00", scsi::probe_qla1040_pci},
     {"cls=08:05", probe_sdhci_pci},
 };
 constexpr ClassDriver kFireWire[] = {{"cls=0c:00", sbp2::probe_sbp2_pci}};

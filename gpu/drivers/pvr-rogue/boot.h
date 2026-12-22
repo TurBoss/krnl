@@ -5,6 +5,7 @@
 #pragma once
 
 #include "abi/ring.h"
+#include "drivers/pvr-rogue/device_info.h"
 #include <stdint.h>
 
 namespace pvr::rogue {
@@ -119,7 +120,8 @@ struct BootStatus {
 };
 
 const char* boot_phase_name(BootPhase phase);
-void boot_firmware(abi::IoRing& ring, uintptr_t mmio_va, uint32_t mmio_size, uint32_t irq, BootStatus& status);
+void boot_firmware(abi::IoRing& ring, uintptr_t mmio_va, uint32_t mmio_size, uint32_t irq,
+                   BootStatus& status, const DeviceInfo* dev_info = nullptr);
 
 // Snapshot of the booted device handed to the persistent runtime.
 struct RogueDevice {
