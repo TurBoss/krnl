@@ -289,7 +289,7 @@ P::Surface window(PipeFmt fmt, uint32_t at) {
 P::Surface level_of(const P::Texture& t, uint32_t level, uint32_t layer) {
     P::Surface s;
     s.fmt = t.fmt, s.target = t.target, s.width = std::max(t.width >> level, 1u), s.height = std::max(t.height >> level, 1u), s.level = level, s.layer = layer;
-    s.tex_width = t.width, s.tex_height = t.height, s.depth = t.depth, s.levels = t.levels, s.mem = t.mem;
+    s.tex_width = t.width, s.tex_height = t.height, s.depth = t.depth, s.levels = t.levels, s.mem = t.mem, s.use = t.use;
     return s;
 }
 
@@ -310,7 +310,7 @@ std::vector<uint32_t> pixels(const P::Surface& s, bool card) {
     } else if (card && (!s.pitch || s.driver_zs)) {
         P::Texture t;
         t.fmt = s.fmt, t.target = s.target, t.width = s.tex_width, t.height = s.tex_height, t.depth = s.depth, t.levels = s.levels, t.mem = s.mem;
-        t.pitch = s.pitch, t.driver_zs = s.driver_zs, t.driver_layout = !s.pitch;
+        t.pitch = s.pitch, t.driver_zs = s.driver_zs, t.driver_layout = !s.pitch, t.use = s.use;
         check(dev()->pipe_tex_read(dev(), t, s.level, s.layer, 0, 0, s.width, s.height, raw.data()), "reading a surface");
     } else {
         const P::Surface l = card ? s : tight(s);
