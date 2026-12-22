@@ -2428,6 +2428,14 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_matrox_mga_display.o \
 	$(USER_DIR)/fb_matrox_mga_2d.o \
 	$(USER_DIR)/fb_matrox_mga_3d.o \
+	$(USER_DIR)/fb_parhelia.o \
+	$(USER_DIR)/fb_parhelia_parhelia_display.o \
+	$(USER_DIR)/fb_parhelia_parhelia_2d.o \
+	$(USER_DIR)/fb_parhelia_parhelia_3d.o \
+	$(USER_DIR)/fb_m9x.o \
+	$(USER_DIR)/fb_m9x_m9x_display.o \
+	$(USER_DIR)/fb_m9x_m9x_2d.o \
+	$(USER_DIR)/fb_m9x_m9x_3d.o \
 	$(USER_DIR)/fb_i128.o \
 	$(USER_DIR)/fb_i128_i128_display.o \
 	$(USER_DIR)/fb_i128_i128_2d.o \
@@ -2649,6 +2657,23 @@ $(USER_DIR)/fb_sgi_vpro.o: gpu/drivers/sgi-vpro/driver.cc $(VPRO_HDRS)
 $(USER_DIR)/fb_sgi_vpro_%.o: gpu/drivers/sgi-vpro/%.cc $(VPRO_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+PARHELIA_HDRS := $(wildcard gpu/drivers/matrox-parhelia/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_parhelia.o: gpu/drivers/matrox-parhelia/driver.cc $(PARHELIA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_parhelia_%.o: gpu/drivers/matrox-parhelia/%.cc $(PARHELIA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+M9X_HDRS := $(wildcard gpu/drivers/matrox-m9x/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_m9x.o: gpu/drivers/matrox-m9x/driver.cc $(M9X_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_m9x_%.o: gpu/drivers/matrox-m9x/%.cc $(M9X_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
 I128_HDRS := $(wildcard gpu/drivers/number9-i128/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_i128.o: gpu/drivers/number9-i128/driver.cc $(I128_HDRS)
 	@mkdir -p $(dir $@)
