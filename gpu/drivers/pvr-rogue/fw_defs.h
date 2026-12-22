@@ -495,6 +495,32 @@ constexpr uint32_t kRiscvBootDataCoreCodeSize = 24u;
 constexpr uint32_t kRiscvBootDataCoreDataSize = 28u;
 constexpr uint32_t kRiscvBootDataFlags = 32u;
 constexpr uint32_t kRiscvBootDataSize = 40u;
+
+// 40-bit GPU VA base for the kernel/FW heap in MMU context 0 (32 MiB aligned).
+constexpr uint64_t kRiscvFwHeapGpuVa = 0x000000E1C0000000ULL;
+
+constexpr uint32_t riscv_fw_addr(uint32_t heap_off, bool uncached) {
+    return (heap_off & kFwHeapMask) |
+           riscv_region_base(uncached ? kRiscvRegionSharedUncachedData : kRiscvRegionSharedCachedData);
+}
+
+// Firmware stop / idle-check registers (pvr_fw_startstop.c).
+constexpr uint32_t kRegSidekickIdle = 0x03C8u;
+constexpr uint32_t kSidekickIdleMask = 0x7Fu;
+constexpr uint32_t kSidekickIdleGarten = 0x04u;
+constexpr uint32_t kSidekickIdleHostif = 0x02u;
+constexpr uint32_t kSidekickIdleSocif = 0x01u;
+constexpr uint32_t kRegMtsBgctxThread0DmAssoc = 0x0B30u;
+constexpr uint32_t kRegMtsBgctxThread1DmAssoc = 0x0B38u;
+constexpr uint32_t kRegMtsIntctxThread0DmAssoc = 0x0B40u;
+constexpr uint32_t kRegMtsIntctxThread1DmAssoc = 0x0B48u;
+constexpr uint32_t kRegBifReadsExtStatus = 0x1320u;
+constexpr uint32_t kRegBifpmReadsExtStatus = 0x1338u;
+constexpr uint32_t kRegBifpmStatusMmu = 0x1350u;
+constexpr uint32_t kRegBifStatusMmu = 0x1358u;
+constexpr uint32_t kRegSlcStatus1 = 0x3870u;
+constexpr uint32_t kRegSlcIdle = 0x3898u;
+constexpr uint32_t kSlcIdleMask = 0x000000FFu;
 // PDS/USC execution base registers (normally programmed by the firmware's
 // GPU init routine from SYSINIT sPDSExecBase/sUSCExecBase).
 constexpr uint32_t kRegPdsExecBase = 0x0610u;

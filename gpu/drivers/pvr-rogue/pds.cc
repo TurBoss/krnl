@@ -37,13 +37,22 @@ Program pixel_kick(uint32_t usc_offset, uint32_t temps) {
 }
 
 Program pixel_event(uint32_t eot_usc_offset, uint64_t target_va) {
+    return pixel_event_mrt(eot_usc_offset, &target_va, 1u);
+}
+
+Program pixel_event_mrt(uint32_t eot_usc_offset, const uint64_t* target_vas, uint32_t num_targets) {
     Program p{};
+    if (!target_vas || num_targets == 0u) return p;
+    if (num_targets > 4u) num_targets = 4u;
     p.data[0] = eot_usc_offset;
     p.data[1] = 0x00000008u; // temps = 4 (one block of four)
-    p.data[2] = pbe_state_word0(target_va);
-    p.data[3] = pbe_state_word1(target_va);
-    p.data[4] = 0x90000002u;
-    p.data_words = 8u;
+    for (uint32_t i = 0; i < num_targets; ++i) {
+        p.data[2u + 2u * i] = pbe_state_word0(target_vas[i]);
+        p.data[3u + 2u * i] = pbe_state_word1(target_vas[i]);
+    }
+    const uint32_t dwords = 2u * num_targets;
+    p.data[2u + dwords] = 0x90000000u | (dwords & 0xfffu);
+    p.data_words = ((3u + dwords + 3u) & ~3u);
     p.code[0] = 0xf0040101u;
     p.code[1] = 0xf4000002u;
     p.code_words = 2u;
@@ -86,11 +95,14 @@ Program coeff_noperspective_vec4(uint32_t f16_off) {
     return p;
 }
 
-Program texture_state_data(uint64_t state_va) {
+Program texture_state_data(uint64_t state_va, uint32_t num_units) {
     Program p{};
+    if (num_units == 0u) num_units = 1u;
+    if (num_units > 8u) num_units = 8u;
+    const uint32_t dwords = num_units * 8u;
     p.data[0] = static_cast<uint32_t>(state_va);
     p.data[1] = static_cast<uint32_t>(state_va >> 32u);
-    p.data[2] = 0x90000010u; // DOUTD: 16 dwords (2 sampler units), a0=0 (sh0), COMMON_STORE, last
+    p.data[2] = 0x90000000u | (dwords & 0xfffu); // DOUTD: 8 dwords/unit into common store, last
     p.data[3] = 0u;
     p.data_words = 4u;
     return p;
@@ -99,6 +111,33 @@ Program texture_state_data(uint64_t state_va) {
 Program texture_unitex_code() {
     Program p{};
     p.code[0] = 0xf4020000u;
+    p.code[1] = 0xd3000000u;
+    p.code_words = 2u;
+    return p;
+}
+
+Program compute_kick(uint32_t usc_offset, uint32_t temps, uint32_t coeffs) {
+    Program p{};
+    p.data[0] = usc_offset;
+    const uint32_t temp_blocks = temps ? (((temps + 3u) / 4u) & 0x7fu) : 0u;
+    const uint32_t coeff_blocks = coeffs ? (((coeffs + 3u) / 4u) & 0x7fu) : 0u;
+    p.data[1] = (temp_blocks << 3u) | (coeff_blocks << 10u);
+    p.data_words = 4u;
+    p.code[0] = 0xf4000002u; // DOUTU + HALT
+    p.code_words = 1u;
+    return p;
+}
+
+Program compute_shared_update(uint64_t shared_va, uint32_t dwords) {
+    Program p{};
+    if (dwords == 0u) return p;
+    if (dwords > 256u) dwords = 256u;
+    p.data[0] = static_cast<uint32_t>(shared_va);
+    p.data[1] = static_cast<uint32_t>(shared_va >> 32u);
+    p.data[2] = 0x90000000u | (dwords & 0xfffu);
+    p.data[3] = 0u;
+    p.data_words = 4u;
+    p.code[0] = 0xf4020000u; // DOUTD + HALT
     p.code[1] = 0xd3000000u;
     p.code_words = 2u;
     return p;

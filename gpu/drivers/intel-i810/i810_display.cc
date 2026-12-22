@@ -53,7 +53,6 @@ bool ddc_sda(void* ctx) { return ddc_line(ctx, kSdaDirMask, kSdaIn); }
 bool ddc_scl(void* ctx) { return ddc_line(ctx, kSclDirMask, kSclIn); }
 const i2c::BitBangOps kDdcOps = {ddc_set, ddc_sda, ddc_scl};
 
-uint32_t expand(uint32_t v, uint32_t bits) { return (v << (8u - bits)) | (v >> (2u * bits - 8u)); }
 
 void delay_ms(I810Dev* d, uint32_t ms) {
     if (d->ring) usr::sleep_ms(*d->ring, ms);
@@ -63,16 +62,8 @@ void delay_ms(I810Dev* d, uint32_t ms) {
 void load_dac(I810Dev* d, uint32_t depth) {
     uint8_t rgb[256 * 3];
     for (uint32_t i = 0; i < 256u; ++i) {
-        uint32_t r = i, g = i, b = i;
-        if (depth == 8) {
-            const uint32_t c = rgb332_palette(i);
-            r = c >> 16 & 0xffu, g = c >> 8 & 0xffu, b = c & 0xffu;
-        } else if (depth == 15) {
-            r = g = b = expand(i >> 3, 5);
-        } else if (depth == 16) {
-            r = b = expand(i >> 3, 5), g = expand(i >> 2, 6);
-        }
-        rgb[i * 3] = static_cast<uint8_t>(r), rgb[i * 3 + 1] = static_cast<uint8_t>(g), rgb[i * 3 + 2] = static_cast<uint8_t>(b);
+        const uint32_t c = dac_ramp(depth, i);
+        rgb[i * 3] = static_cast<uint8_t>(c >> 16), rgb[i * 3 + 1] = static_cast<uint8_t>(c >> 8), rgb[i * 3 + 2] = static_cast<uint8_t>(c);
     }
     d->vga.wr(vga::kPelMask, 0xff);
     d->vga.dac(0, rgb, 256);

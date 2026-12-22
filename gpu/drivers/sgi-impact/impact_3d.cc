@@ -67,7 +67,8 @@ void wait_idle_x(FbDev* s) {
 }
 bool set_mode_x(FbDev* s, uint32_t w, uint32_t h, uint32_t d) { return x_role(s) && g_2d.set_mode(s, w, h, d); }
 void vram_free_x(FbDev* s, uint64_t o, uint64_t n) {
-    if (x_role(s)) g_2d.vram_free(s, o, n);
+    tex_forget(dev_of(s), o, n);
+    if (g_2d.vram_free && x_role(s)) g_2d.vram_free(s, o, n);
 }
 
 uint32_t fui(float f) {
@@ -76,38 +77,7 @@ uint32_t fui(float f) {
     return u;
 }
 
-// Words of one GE command run, sent when full and at the end
-struct Stream {
-    ImpactDev* d;
-    uint32_t w[512];
-    uint32_t n = 0;
-    bool ok = true;
-    explicit Stream(ImpactDev* dev) : d(dev) {}
-    void room(uint32_t k) {
-        if (n + k > sizeof(w) / sizeof(w[0])) flush();
-    }
-    Stream& op(uint32_t hdr) {
-        room(1);
-        w[n++] = hdr;
-        return *this;
-    }
-    Stream& op(uint32_t hdr, uint32_t a) {
-        room(2);
-        w[n++] = hdr, w[n++] = a;
-        return *this;
-    }
-    Stream& opv(uint32_t hdr, const uint32_t* v, uint32_t k) {
-        room(k + 1);
-        w[n++] = hdr;
-        for (uint32_t i = 0; i < k; ++i) w[n++] = v[i];
-        return *this;
-    }
-    bool flush() {
-        ok = ok && ge_stream(d, w, n);
-        n = 0;
-        return ok;
-    }
-};
+using Stream = GeStream;
 
 constexpr uint32_t kGlZero = 0, kGlOne = 1, kGlSrcColor = 0x300, kGlOneMinusSrcColor = 0x301, kGlSrcAlpha = 0x302,
                    kGlOneMinusSrcAlpha = 0x303, kGlDstColor = 0x306, kGlOneMinusDstColor = 0x307,
@@ -195,6 +165,11 @@ bool target_slot(ImpactDev* d, const pipe::Surface& s, const pipe::Rect& r, bool
     }
     slot = static_cast<uint32_t>(i);
     return true;
+}
+
+// Without DB32 the screen is the only colour buffer: other targets have no slot
+bool slot_decline(FbDev* self, const ImpactDev* d) {
+    return pipe_decline(*self, d->hung ? "impact: board hung" : "impact: colour target has no frame buffer slot (single-buffered layout)");
 }
 
 // The board Z buffer belongs to one depth surface; its contents are lost when another takes it
@@ -340,15 +315,16 @@ Fit make_target(ImpactDev* d, const pipe::State& st, Target& t, pipe::Rect& clip
     return fixed::clip_rect(st, t.w, t.h, clip) ? Fit::kDraw : Fit::kEmpty;
 }
 
-// Vertices: Color4ub {r << 24 | g << 16 | b << 8 | a} when it changed, Vertex3f in normalised device coordinates
+// Vertices: Color4ub {r << 24 | g << 16 | b << 8 | a} when it changed, Vertex3f in normalised device coordinates. With
+// a texture: its coordinates before each vertex, TexCoord2f, or TexCoord4f {s, t, 0, q} when a q is not 1; Vertex4f
+// {x w, y w, z w, w} with w = 1 / rhw when the batch has perspective, so the GE interpolates them with it [S]
 bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     ImpactDev* d = dev_of(self);
     if (!usable(d)) return pipe_decline(*self, "impact: no geometry engine");
-    if (b.units) return pipe_decline(*self, "impact: textures");
     Target t;
     pipe::Rect clip;
     if (const Fit f = make_target(d, st, t, clip); f != Fit::kDraw) return f == Fit::kEmpty;
-    if (!target_slot(d, st.color[0], clip, false, t.slot)) return false;
+    if (!target_slot(d, st.color[0], clip, false, t.slot)) return slot_decline(self, d);
     if (t.depth) depth_owner(d, st.zs, false);
     if (st.ff && st.ff->fog != abi::PipeFog::kOff) fixed::note(self, "fog");
     if (st.ff && pipe::color_sum(*st.ff)) fixed::note(self, "secondary colour per pixel (added per vertex)");
@@ -362,6 +338,11 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
             fixed::note(self, "stencil operation");
     }
     if (!ge_gl_ctx(d)) return false;
+    TexDraw td;
+    if (!tex_prepare(d, st, td)) return false;
+    const bool tex = td.on && b.units;
+    bool proj = false, persp = false;
+    for (uint32_t i = 0; tex && i < b.verts; ++i) proj |= b.tex(i, 0)[3] != 1.0f, persp |= b.vertex(i).rhw != 1.0f;
 
     Stream s(d);
     window(d, s, t.slot);
@@ -369,24 +350,37 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     depth_state(s, st, t);
     color_state(d, s, st);
     stipple(d, s, st, t, b.fill);
+    tex_state(d, s, td);
 
     const float sx = 2.0f / static_cast<float>(d->width), sy = 2.0f / static_cast<float>(d->height);
+    const uint32_t per = 2 + 5 + (tex ? 5 : 0);
     uint32_t last = 0;
     bool have = false;
     for (uint32_t v0 = 0; v0 + 3 <= b.verts;) {
         // one Begin / End per stream buffer, whole triangles (the GE hangs on fragments [T])
-        s.room(2 + 3 * 6 + 1);
+        s.room(2 + 3 * per + 1);
         s.op(ge_cmd(kOpBegin + 4, 0)); // GL_TRIANGLES 0x1a00
-        while (v0 + 3 <= b.verts && s.n + 3 * 6 + 1 <= sizeof(s.w) / sizeof(s.w[0])) {
+        while (v0 + 3 <= b.verts && s.n + 3 * per + 1 <= sizeof(s.w) / sizeof(s.w[0])) {
             for (uint32_t k = 0; k < 3; ++k) {
                 const tnl::Vertex& v = b.vertex(v0 + k);
                 const uint32_t c = tnl::color_with_spec(v);
-                const uint32_t ub = (c >> 16 & 255) << 24 | (c >> 8 & 255) << 16 | (c & 255) << 8 | c >> 24;
-                if (!have || ub != last) s.w[s.n++] = 0x14800204u, s.w[s.n++] = ub, last = ub, have = true;
-                s.w[s.n++] = kVertex3f;
-                s.w[s.n++] = fui(v.x * sx - 1.0f);
-                s.w[s.n++] = fui(1.0f - v.y * sy);
-                s.w[s.n++] = fui(v.z * 2.0f - 1.0f);
+                const uint32_t ub = ((c >> 16 & 255) << 24 | (c >> 8 & 255) << 16 | (c & 255) << 8 | c >> 24) | (tex ? td.white : 0);
+                if (!have || ub != last) s.w[s.n++] = kColor4ub, s.w[s.n++] = ub, last = ub, have = true;
+                if (tex) {
+                    const float* tc = b.tex(v0 + k, 0);
+                    if (proj) {
+                        s.w[s.n++] = kTexCoord4f, s.w[s.n++] = fui(tc[0]), s.w[s.n++] = fui(tc[1]), s.w[s.n++] = 0, s.w[s.n++] = fui(tc[3]);
+                    } else {
+                        s.w[s.n++] = kTexCoord2f, s.w[s.n++] = fui(tc[0]), s.w[s.n++] = fui(tc[1]);
+                    }
+                }
+                const float x = v.x * sx - 1.0f, y = 1.0f - v.y * sy, z = v.z * 2.0f - 1.0f;
+                if (persp) {
+                    const float w = 1.0f / v.rhw;
+                    s.w[s.n++] = kVertex4f, s.w[s.n++] = fui(x * w), s.w[s.n++] = fui(y * w), s.w[s.n++] = fui(z * w), s.w[s.n++] = fui(w);
+                } else {
+                    s.w[s.n++] = kVertex3f, s.w[s.n++] = fui(x), s.w[s.n++] = fui(y), s.w[s.n++] = fui(z);
+                }
             }
             v0 += 3;
         }
@@ -413,7 +407,7 @@ bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
     pipe::Rect clip;
     if (const Fit f = make_target(d, st, t, clip); f != Fit::kDraw) return f == Fit::kEmpty;
     const uint8_t mask = all ? 15 : st.blend[0].color_mask;
-    if (!target_slot(d, st.color[0], clip, color && (mask & 7) == 7, t.slot)) return false;
+    if (!target_slot(d, st.color[0], clip, color && (mask & 7) == 7, t.slot)) return slot_decline(self, d);
     if (t.depth) depth_owner(d, st.zs, depth && clip.x == 0 && clip.y == 0 && clip.w == st.zs.width && clip.h == st.zs.height);
     if (!ge_gl_ctx(d)) return false;
     Stream s(d);
@@ -442,33 +436,46 @@ uint64_t pipe_zs_size(FbDev* self, PipeFmt fmt, uint32_t w, uint32_t h, uint32_t
     return uint64_t{pitch} * h;
 }
 
-// No texture memory path yet (TRAM loads through the GE pixel path, 3D §5.3): 0 = not sampled by the hardware
-uint64_t pipe_tex_size(FbDev*, const pipe::Texture&) { return 0; }
+// Textures in the driver's layout (impact_tex.cc); depth stays in the board Z buffer: its readback and upload need the
+// GE's ReadPixels / DrawPixels path of depth, not built
+uint64_t pipe_tex_size(FbDev* self, const pipe::Texture& t) { return tex_size(dev_of(self), t); }
 
-bool pipe_tex_read(FbDev* self, const pipe::Texture&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*) {
-    return pipe_decline(*self, "impact: depth readback needs the GE pixel path");
+bool pipe_tex_read(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* data) {
+    if (t.driver_zs) return pipe_decline(*self, "impact: depth readback needs the GE depth pixel path");
+    return (!layer && tex_read(dev_of(self), t, level, x, y, w, h, data)) || pipe_decline(*self, "impact: texture readback", static_cast<uint32_t>(t.fmt));
 }
-bool pipe_tex_write(FbDev* self, const pipe::Texture&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const void*) {
-    return pipe_decline(*self, "impact: depth upload needs the GE pixel path");
+bool pipe_tex_write(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* data) {
+    if (t.driver_zs) return pipe_decline(*self, "impact: depth upload needs the GE depth pixel path");
+    return (!layer && tex_write(dev_of(self), t, level, x, y, w, h, data)) || pipe_decline(*self, "impact: texture upload", static_cast<uint32_t>(t.fmt));
 }
 
-void pipe_caps(FbDev*, abi::PipeCaps& c) {
+// One texture unit of RGBA8 with TRAM (Mesa: MaxTextureUnits 1); environments
+// MODULATE, DECAL and BLEND with REPLACE by white vertex colours, no ADD [T]; wraps REPEAT, CLAMP, CLAMP_TO_BORDER [T]
+// and CLAMP_TO_EDGE as GL_CLAMP's word [I]
+void pipe_caps(FbDev* self, abi::PipeCaps& c) {
+    const bool tex = tex_ready(dev_of(self));
     c.level = static_cast<uint32_t>(abi::PipeLevel::kFixed);
     c.hw_level = c.level;
     c.features = abi::kPipeFeatHw;
-    c.max_tex_size = 0, c.max_fs_units = 0, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
+    c.max_tex_size = tex ? 1u << kTexMaxLog2 : 0, c.max_fs_units = tex ? 1 : 0, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
     c.max_point_size = fui(1.0f), c.max_line_width = fui(1.0f);
-    c.env_ops = 0;
+    c.env_ops = tex ? 1u << static_cast<uint32_t>(abi::PipeEnvOp::kReplace) | 1u << static_cast<uint32_t>(abi::PipeEnvOp::kModulate) |
+                          1u << static_cast<uint32_t>(abi::PipeEnvOp::kInterpolate)
+                    : 0;
     c.blend_src = kSrcFactors, c.blend_dst = kDstFactors, c.blend_eqs = kBlendEqs;
     c.stencil_ops = kStencilOps;
-    c.tex_wraps = 0;
+    c.tex_wraps = tex ? 1u << static_cast<uint32_t>(abi::PipeWrap::kRepeat) | 1u << static_cast<uint32_t>(abi::PipeWrap::kClamp) |
+                            1u << static_cast<uint32_t>(abi::PipeWrap::kClampToEdge) | 1u << static_cast<uint32_t>(abi::PipeWrap::kClampToBorder)
+                      : 0;
     c.fixed_flags = abi::kPipeFixedLogicOp | abi::kPipeFixedPolyStipple | abi::kPipeFixedColorMask;
 }
 
-uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
-    if (color_fmt(f)) return abi::kFmtCapRender | abi::kFmtCapBlend;
+uint32_t pipe_fmt_caps(FbDev* self, PipeFmt f) {
+    const bool tex = tex_ready(dev_of(self)) && (f == PipeFmt::kB8G8R8A8Unorm || f == PipeFmt::kR8G8B8A8Unorm);
+    const uint32_t t = tex ? abi::kFmtCapFilter | abi::kFmtCapTexture : 0;
+    if (color_fmt(f)) return abi::kFmtCapRender | abi::kFmtCapBlend | t;
     if (f == PipeFmt::kZ24UnormS8Uint) return abi::kFmtCapRender;
-    return 0;
+    return t;
 }
 
 } // namespace
@@ -493,7 +500,7 @@ void init_3d(FbDev& b) {
     b.color_2d = g_2d.op_2d ? op_2d_x : nullptr;
     b.hw_wait_idle = g_2d.wait_idle ? wait_idle_x : nullptr;
     b.hw_set_mode = g_2d.set_mode ? set_mode_x : nullptr;
-    b.hw_vram_free = g_2d.vram_free ? vram_free_x : nullptr;
+    b.hw_vram_free = vram_free_x;
     b.pipe_caps = pipe_caps;
     b.pipe_fmt_caps = pipe_fmt_caps;
     b.draw_tris = draw_tris;
