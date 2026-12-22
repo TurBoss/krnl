@@ -11,17 +11,6 @@
 
 namespace fb::i915 {
 
-
-uintptr_t i915_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x0000001000200000ULL);
-#elif defined(__i386__)
-    return driver_fixed_va(0x20040000U);
-#else
-    return driver_fixed_va(0x10200000U);
-#endif
-}
-
 I915Dev g_i915{};
 
 void i915_invalidate_cache(I915Dev* d) {
@@ -835,11 +824,12 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     // Allocate 64 KiB contiguous <4 GiB DMA memory (32 KiB PRB0 ring + 4 KiB HWS + scratch + 16 KiB cursor).
-    uint64_t dma_pa = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, i915_dma_va_base(), kDmaTotalBytes, 0, 132);
+    uint64_t dma_pa = 0, dma_va = 0;
+    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, kDmaTotalBytes, 0, 132);
     dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_pa + kDmaTotalBytes <= 0x100000000ULL) {
-        d.dma_va = i915_dma_va_base();
+    dma_sqe.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
+    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_va != 0 && dma_pa + kDmaTotalBytes <= 0x100000000ULL) {
+        d.dma_va = static_cast<uintptr_t>(dma_va);
         d.dma_pa = static_cast<uint32_t>(dma_pa);
         i915_place_status_page(&d, abi::pci_bar_va(pinfo, 2), static_cast<uint32_t>(d.base.vram_bytes));
         (void)i915_ring_init(&d);

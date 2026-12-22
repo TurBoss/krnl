@@ -9,17 +9,6 @@
 
 namespace fb::gcn {
 
-
-uintptr_t gcn_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x00000010002C0000ULL);
-#elif defined(__i386__)
-    return driver_fixed_va(0x20100000U);
-#else
-    return driver_fixed_va(0x102C0000U);
-#endif
-}
-
 GcnDev g_gcn{};
 
 // --- Bounded HDP Coherency Flush ---
