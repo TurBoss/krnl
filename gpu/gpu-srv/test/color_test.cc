@@ -351,6 +351,19 @@ void geometry_versions() {
     g_card.pipe_draw = draw;
 }
 
+// Fixed-function drivers (draw_tris) take the layout as well; without a way to draw neither does
+void fixed_layout() {
+    const auto draw = g_card.pipe_draw;
+    g_card.pipe_draw = nullptr;
+    Client c{62};
+    const uint32_t none = c.make(kW, kH, abi::kGemFlagVram, abi::kTexUseTarget | abi::kTexUseScanout);
+    g_card.draw_tris = [](fb::FbDev*, const P::State&, const fb::tnl::Batch&) { return true; };
+    const uint32_t fixed = c.make(kW, kH, abi::kGemFlagVram, abi::kTexUseTarget | abi::kTexUseScanout);
+    check(!bo(none).color.tiling && bo(fixed).color.tiling == kX && bo(fixed).color.shows, "tiled buffers of a fixed-function driver");
+    c.leave();
+    g_card.draw_tris = nullptr, g_card.pipe_draw = draw;
+}
+
 fb::ColorSurf surf(const GemBo& b) {
     if (b.color.tiling) return b.color;
     fb::ColorSurf s;
@@ -1012,7 +1025,7 @@ int main(int argc, char** argv) {
     display();
     geometry_versions();
     display_fence();
-    g_tile_scanout = true, parts();
+    g_tile_scanout = true, parts(), fixed_layout();
     paths(), stencil_image(), lost();
     g_card.pipe_tex_linear = true, commands(argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 39);
     g_card.pipe_tex_linear = false, commands(13); // sources are copied before they are sampled

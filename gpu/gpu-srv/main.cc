@@ -101,51 +101,25 @@ void cpu_sync(fb::FbDev* dev, bool vram) {
     if (vram && dev) gpusrv::gpu_wait_idle(dev);
 }
 
+gpusrv::BoView screen_view(fb::FbDev* dev) {
+    gpusrv::BoView v;
+    v.cpu = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(dev->pixels));
+    v.in_vram = dev->hw_present, v.size = dev->fb_bytes;
+    v.width = dev->width, v.height = dev->height, v.pitch = dev->pitch, v.bpp = dev->bpp;
+    v.flags = abi::kGemFlagScanout, v.fmt = dev->fmt;
+    return v;
+}
+
 void fb_fill_rect(fb::FbDev* dev, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     if (!dev || !dev->pixels) return;
-    if (x >= dev->width || y >= dev->height) return;
-    if (w > dev->width - x) w = dev->width - x;
-    if (h > dev->height - y) h = dev->height - y;
-    const uint32_t stride = (dev->pitch >= dev->width * 4u) ? (dev->pitch / 4u) : dev->width;
-    if (dev->hw_fill_rect && dev->hw_fill_rect(dev, 0u, stride, x, y, w, h, rgb)) {
-        if (dev->hw_flush) dev->hw_flush(dev);
-        return;
-    }
-    cpu_sync(dev, true);
-    if (x == 0u && y == 0u && w == dev->width && h == dev->height) {
-        gpu::core::util::sw_clear_color32({dev->pixels, dev->width, dev->height, stride}, rgb);
-        return;
-    }
-    const uint32_t px = abi::cpu_to_le32(rgb & 0x00FFFFFFu);
-    for (uint32_t row = y; row < y + h; ++row) {
-        volatile uint32_t* line = dev->pixels + row * stride;
-        for (uint32_t col = x; col < x + w; ++col) {
-            line[col] = px;
-        }
-    }
+    (void)gpusrv::fill_2d(dev, screen_view(dev), x, y, w, h, rgb);
+    if (dev->hw_flush && !dev->hw_lost) dev->hw_flush(dev);
 }
 
 void fb_scroll_up(fb::FbDev* dev, uint32_t dy, uint32_t rgb) {
     if (!dev || !dev->pixels || dy == 0) return;
-    if (dy >= dev->height) {
-        fb_fill_rect(dev, 0, 0, dev->width, dev->height, rgb);
-        return;
-    }
-    const uint32_t stride = (dev->pitch >= dev->width * 4u) ? (dev->pitch / 4u) : dev->width;
-    if (dev->hw_blit_2d &&
-        dev->hw_blit_2d(dev, 0u, 0u, stride, 0u, 0u, 0u, dy, dev->width, dev->height - dy)) {
-        fb_fill_rect(dev, 0, dev->height - dy, dev->width, dy, rgb);
-        return;
-    }
-    cpu_sync(dev, true);
-    for (uint32_t row = 0; row + dy < dev->height; ++row) {
-        volatile uint32_t* dst = dev->pixels + row * stride;
-        const volatile uint32_t* src = dev->pixels + (row + dy) * stride;
-        for (uint32_t col = 0; col < dev->width; ++col) {
-            dst[col] = src[col];
-        }
-    }
-    fb_fill_rect(dev, 0, dev->height - dy, dev->width, dy, rgb);
+    if (dy < dev->height) (void)gpusrv::blit_2d(dev, screen_view(dev), screen_view(dev), 0, 0, 0, dy, dev->width, dev->height - dy);
+    fb_fill_rect(dev, 0, dy < dev->height ? dev->height - dy : 0, dev->width, dy, rgb);
 }
 
 // Resolved vertex bindings also hold the version. Invalidate them
@@ -388,7 +362,7 @@ bool g_tile_scanout = false, g_tile_rt = true; // new colour buffers of clients 
 bool g_tile_tex = true;                        // new typed textures get it, where FbDev::linear_tex leaves the choice
 
 bool has_color_layout(const fb::FbDev* dev) {
-    return dev->pipe_draw && dev->color_layout && dev->color_show && dev->color_cpu_begin && dev->color_cpu_end;
+    return (dev->pipe_draw || dev->draw_tris) && dev->color_layout && dev->color_show && dev->color_cpu_begin && dev->color_cpu_end;
 }
 
 // The driver's layout of a colour buffer for its uses; false: linear rows
@@ -502,8 +476,9 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::
         out->pixels   = dev->pixels;
         out->width    = dev->width;
         out->height   = dev->height;
-        out->stride   = (dev->pitch >= dev->width * 4u) ? (dev->pitch / 4u) : dev->width;
-        out->bpp      = 32u;
+        const uint32_t bytes = gpu::fmt2d(dev->fmt).bytes();
+        out->stride   = (dev->pitch >= dev->width * bytes) ? (dev->pitch / bytes) : dev->width;
+        out->bpp      = dev->bpp;
         out->size     = static_cast<uint32_t>(dev->fb_bytes);
         out->vram_off = 0u;
         out->tex_fmt  = 0u;
@@ -563,10 +538,7 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, 
         const DrmClientCtx* c = find_drm_file(file);
         if (!c || !can_access_scanout(c->client_pid, c->client_uid)) return false;
         if (!raster_attachment && dev->pipe_raster_flush && !dev->pipe_raster_flush(dev, false)) return false;
-        out.cpu = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(dev->pixels));
-        out.in_vram = dev->hw_present, out.size = dev->fb_bytes;
-        out.width = dev->width, out.height = dev->height, out.pitch = dev->pitch, out.bpp = 32;
-        out.flags = abi::kGemFlagScanout, out.fmt = abi::Fmt2d::kXrgb8888;
+        out = screen_view(dev);
         return true;
     }
     GemBo* b = gem_find(handle);
@@ -631,6 +603,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     fb::FbDev* dev = fb::probe_fb(ring);
     if (dev) dev->vram_take = vram_take, dev->vram_give = vram_give, dev->mode_missing = gpusrv::mode_missing;
     if (dev) g_tile_scanout = dev->tile_scanout;
+    if (dev && (!dev->depth() || gpu::fmt2d(dev->fmt).bpp != dev->bpp) && !dev->set_depth(dev->bpp)) dev = nullptr;
+    if (dev && !(dev->depths & fb::depth_bit(dev->depth()))) dev->depths |= fb::depth_bit(dev->depth());
     if (dev) dev->gpu_reset = [](fb::FbDev* d, const fb::GpuReset& r) { g_work.reset(d, r), g_shared.reset(r); };
     if (dev) {
         dev->sys_limit = usr::query_system_ram_bytes(ring) / 2; // the rest stays for programs
@@ -758,7 +732,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (dev) {
                     app_u(dev->width), app_s("x"), app_u(dev->height), app_s("x"), app_u(dev->bpp);
                     app_s(" pitch="), app_u(dev->pitch);
-                    app_s(" fmt=xrgb8888 drv="), app_s(dev->name ? dev->name : "none");
+                    static const char* const kDepthFmts[] = {"rgb332", "xrgb1555", "rgb565", "rgb888", "xrgb8888"};
+                    app_s(" fmt="), app_s(kDepthFmts[__builtin_ctz(fb::depth_bit(dev->depth()))]);
+                    app_s(" depth="), app_u(dev->depth()), app_s(" depths=");
+                    const char* sep = "";
+                    for (uint32_t d : gpu::kDepths)
+                        if (dev->depths & fb::depth_bit(d)) app_s(sep), app_u(d), sep = ",";
+                    app_s(" drv="), app_s(dev->name ? dev->name : "none");
                     app_s(" hw="), app_u(dev->hw_present ? 1u : 0u);
                     app_s(" hw_cursor="), app_u(dev->hw_cursor ? 1u : 0u);
                     app_s(" pid="), app_u(static_cast<uint32_t>(own_pid));
@@ -902,7 +882,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                 {1280u, 720u},  {1024u, 768u},  {800u, 600u},   {640u, 480u},
                             };
                             for (const auto& sm : kStdModes) {
-                                const uint64_t need = static_cast<uint64_t>(sm[0]) * static_cast<uint64_t>(sm[1]) * 4u;
+                                const uint64_t need = mode_bytes(dev, sm[0], sm[1]);
                                 if (dev->vram_bytes != 0u && need > dev->vram_bytes) continue;
                                 abi::DrmModeInfo m{};
                                 m.width = sm[0]; m.height = sm[1]; m.refresh_hz = 60u;
@@ -1104,8 +1084,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     size_t pos = 5;
                     const uint32_t mw = parse_dec(buf, msg.len, &pos);
                     const uint32_t mh = parse_dec(buf, msg.len, &pos);
-                    if (dev->hw_set_mode && vram_mode_fits(dev, mw, mh, 32u) && dev->hw_set_mode(dev, mw, mh, 32u)) {
-                        vram_mode_commit(dev);
+                    const uint32_t depth = parse_dec(buf, msg.len, &pos);
+                    if (set_mode(dev, mw, mh, depth)) {
                         g_active_crtc_handle = 0u;
                         reply_code = static_cast<int32_t>(msg.len);
                     } else {
