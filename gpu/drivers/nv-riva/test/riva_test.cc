@@ -69,18 +69,12 @@ void open_card() {
     g_rig.mixed_clamps = true, g_rig.stipple4 = false, g_rig.one_env_color = true;
     g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv | 1u << kAddEnv;
     g_rig.depth_for = [](PipeFmt c) { return P::fmt_info(c).bytes == 4 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm; };
+    // Filtered texels and the first stage's result are rounded to 8 bits: an alpha half a step off each time, so the
+    // alpha test of pixels within a step of the reference is the card's to decide
+    g_rig.vertex_color_bits = 7;
     // GL_CLAMP takes the border colour into a linear filter: edge clamps where the scene filters linearly. The +0.5
     // of *_MIPMAP_NEAREST moves the switch to minification by half a level: one filter for both there
-    // Filtered texels and the first stage's result are rounded to 8 bits, which moves alpha by up to a step and flips the
-    // alpha test at the half steps of the pictures: exact texels and one stage with it
-    g_rig.scene = [](P::State& st, P::Fixed& f) {
-        bool atest = f.alpha_func != abi::PipeCompare::kAlways && f.alpha_func != abi::PipeCompare::kNever;
-        if (atest && (fb::tnl::tex_units(st) & 3u) == 3u) f.alpha_func = abi::PipeCompare::kAlways, atest = false;
-        for (uint32_t u = 0; u < 2 && atest; ++u) {
-            P::Sampler& s = st.tex[1][u].samp;
-            s.min = s.mag = abi::PipeFilter::kNearest;
-            if (s.mip == abi::PipeMipFilter::kLinear) s.mip = abi::PipeMipFilter::kNearest;
-        }
+    g_rig.scene = [](P::State& st, P::Fixed&) {
         for (uint32_t u = 0; u < 2; ++u) {
             P::Sampler& s = st.tex[1][u].samp;
             if (s.mip == abi::PipeMipFilter::kNearest) s.min = s.mag;
