@@ -1,5 +1,6 @@
 #!/bin/sh
-# Builds and runs the host test of the Silicon Motion Lynx3D family driver: run_lynx3d.sh [scenes per card [seed]]
+# Builds and runs the host test of the Silicon Motion Lynx3D family driver: run_lynx3d.sh [scenes per card [seed]];
+# without arguments the regression seeds (alpha tests of clipped triangles: 1, 7 and 3)
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 cd "$(dirname "$0")/../../../.." || exit 1
@@ -20,4 +21,5 @@ for f in gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc 
 done
 for p in $pids; do wait "$p" || exit 1; done
 ${CXX:-g++} -fsanitize=address,undefined $objs rivr/build/librivr.a -lpthread -o objs/lynx3d-test/lynx3d_test || exit 1
-exec objs/lynx3d-test/lynx3d_test "$@"
+[ $# -gt 0 ] && exec objs/lynx3d-test/lynx3d_test "$@"
+objs/lynx3d-test/lynx3d_test 300 1 && objs/lynx3d-test/lynx3d_test 300 7 && objs/lynx3d-test/lynx3d_test 600 3

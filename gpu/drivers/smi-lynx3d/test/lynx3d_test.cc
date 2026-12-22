@@ -96,6 +96,7 @@ void open_card(bool c0720 = true) {
     g_rig.name = c0720 ? "Lynx3DM" : "Lynx3D", g_rig.dev = &d.base, g_rig.vram = &g_emu.vram, g_rig.units = 1;
     g_rig.color_fmts = {PipeFmt::kB5G6R5Unorm, PipeFmt::kB8G8R8A8Unorm};
     g_rig.target_alpha = false, g_rig.second_at = 3u << 20;
+    g_rig.vertex_color_bits = 8; // clipped vertices get 8-bit colours
     g_rig.lod_clamps = g_rig.lod_bias = g_rig.stipple4 = g_rig.mixed_clamps = false;
     g_rig.classics = c0720 ? (1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kAddEnv) : (1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal);
     g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ16Unorm; };
