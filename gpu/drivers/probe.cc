@@ -131,6 +131,9 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     // Intel Battlemage G21/G31 (Xe2 discrete): Arc Pro B50 0xE212, Arc Pro B70 0xE223.
     {abi::kPciVendIntel, 0xE212u, probe_intel_xe_pci}, {abi::kPciVendIntel, 0xE223u, probe_intel_xe_pci},
     {abi::kPciVendVirtio, abi::kPciDevVirtioGpuModern, probe_virtio_gpu_pci},
+    // SiS 6326, 300/305, 540, 630/730
+    {abi::kPciVendSis, 0x6326u, probe_sis_300_pci}, {abi::kPciVendSis, 0x0300u, probe_sis_300_pci},
+    {abi::kPciVendSis, 0x5300u, probe_sis_300_pci}, {abi::kPciVendSis, 0x6300u, probe_sis_300_pci},
 };
 
 constexpr PciFbDriverEntry kPciFbDrivers[] = {
