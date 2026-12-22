@@ -489,7 +489,6 @@ bool radeon_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t
                                     const abi::GpuWarpVtx2F* verts, uint32_t tri_count);
 bool radeon_tiled_depth(const RadeonDev* r);
 bool radeon_surface(const RadeonDev* r, const pipe::Surface& s, uint32_t& off, uint32_t& pitch, bool& tiled);
-bool radeon_clip_rect(const pipe::State& st, uint32_t w, uint32_t h, pipe::Rect& r);
 void radeon_pipe_state(RadeonDev* r, const RadeonDraw& d);
 void radeon_base_regs(const pipe::Rect& clip, Regs& g);
 bool radeon_target_regs(const RadeonDev* r, const pipe::Surface& color, const pipe::Surface& zs, Regs& g);

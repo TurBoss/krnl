@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/shader/fmath.h"
+#include "drivers/common/fixed_util.h"
 #include "drivers/common/tnl.h"
 #include "drivers/fb_drv.h"
 
@@ -21,16 +22,8 @@ using abi::PipeTexTarget;
 // More units would need more than the 64 arithmetic instructions of a program
 constexpr uint32_t kUnits = 4, kMaxDim = 2048, kMaxDim3d = 256, kMaxCubeDim = 1024, kMaxPitch = 8192;
 
-inline void note(const FbDev* dev, const char* mode) {
-    if (dev->mode_missing) dev->mode_missing(dev, mode);
-}
-inline uint32_t unorm8(float v) { return static_cast<uint32_t>(static_cast<int32_t>(fm::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f)); }
-inline uint32_t pack_constant(const float* c) {
-    return unorm8(c[3]) << 24 | unorm8(c[0]) << 16 | unorm8(c[1]) << 8 | unorm8(c[2]);
-}
-inline bool pow2(uint32_t v) { return !(v & (v - 1u)); }
+using namespace fb::fixed;
 inline uint32_t max_u(uint32_t a, uint32_t b) { return a > b ? a : b; }
-inline uint32_t align_to(uint32_t v, uint32_t a) { return (v + a - 1u) & ~(a - 1u); } // a: a power of two
 
 inline uint32_t compare(abi::PipeCompare f) { return (static_cast<uint32_t>(f) + 1u) & 7u; }
 
@@ -527,11 +520,10 @@ inline uint32_t stipple_mask(const FbDev* dev, const pipe::State& st, uint32_t h
 }
 
 inline void fragment_state(const FbDev* dev, const pipe::State& st, bool filled, uint32_t h, Fragment& f) {
-    constexpr uint8_t kLogic[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
     const pipe::Blend& b = st.blend[0];
     if (st.ncolor && st.color[0].valid()) {
         f.s6 |= kS6Color, f.s5 |= write_disables(b.color_mask);
-        if (b.logic) f.s5 |= kS5Logic, f.modes4 = (f.modes4 & ~(15u << 18)) | uint32_t{kLogic[static_cast<uint32_t>(b.logic_op) & 15u]} << 18;
+        if (b.logic) f.s5 |= kS5Logic, f.modes4 = (f.modes4 & ~(15u << 18)) | logic_rop(b.logic_op) << 18;
         else if (b.enable) blend_state(st, b, f);
     }
     if (st.zs.valid() && st.ds.depth_test) f.s6 |= kS6DepthTest | compare(st.ds.depth_func) << 16 | (st.ds.depth_write ? kS6DepthWrite : 0u);

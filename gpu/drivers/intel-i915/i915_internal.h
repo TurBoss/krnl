@@ -483,7 +483,6 @@ bool i915_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
                            const char* tgsi, size_t len);
 bool i915_hw_bind_shader(FbDev* self, uint32_t stage, uint32_t shader_id);
 bool i915_surface(const I915Dev* d, const pipe::Surface& s, uint32_t& off, uint32_t& pitch);
-bool i915_clip_rect(const pipe::State& st, uint32_t w, uint32_t h, pipe::Rect& r);
 bool i915_targets(const I915Dev* d, const pipe::Surface& color, const pipe::Surface& zs, pipe::Rect& size, Commands& c);
 void i915_pipe_state(I915Dev* d, const Commands& c);
 bool i915_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c);
