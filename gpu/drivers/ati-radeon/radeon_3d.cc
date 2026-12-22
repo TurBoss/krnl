@@ -577,16 +577,6 @@ bool radeon_surface(const RadeonDev* r, const pipe::Surface& s, uint32_t& off, u
     return !(pitch & 63u) && pitch / fi.bytes >= 32u && s.width <= kMaxDim && s.height <= kMaxDim;
 }
 
-// Part of a w x h target inside the scissor, false: none
-bool radeon_clip_rect(const pipe::State& st, uint32_t w, uint32_t h, pipe::Rect& r) {
-    r = {0, 0, w, h};
-    if (!st.scissor_en) return w && h;
-    const pipe::Rect& s = st.scissor;
-    if (s.x >= w || s.y >= h || !s.w || !s.h) return false;
-    r = {s.x, s.y, s.w < w - s.x ? s.w : w - s.x, s.h < h - s.y ? s.h : h - s.y};
-    return true;
-}
-
 // Sends what the card does not have yet; the caller has reserved kStateDwords
 void radeon_pipe_state(RadeonDev* r, const RadeonDraw& d) {
     if (r->reg_cache_valid) radeon_invalidate_cache(r);
@@ -646,7 +636,7 @@ bool radeon_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
             auto field = [&c](uint32_t i, float max) { return static_cast<uint32_t>(fm::iround(fm::clamp(c.color[i], 0.0f, 1.0f) * max)); };
             px = field(0, 31.0f) << 11 | field(1, 63.0f) << 5 | field(2, 31.0f), px |= px << 16;
         }
-        if (radeon_clip_rect(st, s.width, s.height, to))
+        if (clip_rect(st, s.width, s.height, to))
             radeon_fill(r, off, pitch, cpp, to, px, plane_mask(s.fmt, all ? 15u : st.blend[0].color_mask));
     }
     const pipe::Surface& zs = st.zs;
@@ -655,7 +645,7 @@ bool radeon_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     const bool z = (c.mask & abi::kPipeClearDepth) && (all || st.ds.depth_write), z24 = zs.fmt == PipeFmt::kZ24UnormS8Uint;
     const uint32_t planes = z24 && (c.mask & abi::kPipeClearStencil) ? (all ? 255u : st.ds.front.writemask) : 0u;
     RadeonDraw d;
-    if (!radeon_clip_rect(st, zs.width, zs.height, to) || (!z && !planes)) return true;
+    if (!clip_rect(st, zs.width, zs.height, to) || (!z && !planes)) return true;
     radeon_base_regs(to, d.regs);
     if (!radeon_target_regs(r, {}, zs, d.regs)) return false;
     d.regs[kPpMisc] = kCmpAlways << 8;
@@ -683,7 +673,7 @@ bool radeon_prepare(RadeonDev* r, const pipe::State& st, const tnl::Batch& b, Ra
     if (color.valid()) w = color.width, h = color.height;
     if (zs.valid()) w = w < zs.width ? w : zs.width, h = h < zs.height ? h : zs.height;
     pipe::Rect clip;
-    if (!radeon_clip_rect(st, w, h, clip)) return failed = false;
+    if (!clip_rect(st, w, h, clip)) return failed = false;
     radeon_base_regs(clip, d.regs);
     if (!radeon_target_regs(r, color, zs, d.regs)) return false;
     failed = false;

@@ -241,16 +241,6 @@ bool mga_surface(const pipe::Surface& s, uint32_t& off, uint32_t& pitch) {
     return pitch && !(pitch & 31u) && pitch < 4096u && s.height < 4096u;
 }
 
-// Part of a w x h target inside the scissor, false: none
-bool mga_clip_rect(const pipe::State& st, uint32_t w, uint32_t h, pipe::Rect& r) {
-    r = {0, 0, w, h};
-    if (!st.scissor_en) return w && h;
-    const pipe::Rect& s = st.scissor;
-    if (s.x >= w || s.y >= h || !s.w || !s.h) return false;
-    r = {s.x, s.y, s.w < w - s.x ? s.w : w - s.x, s.h < h - s.y ? s.h : h - s.y};
-    return true;
-}
-
 bool mga_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     auto* m = reinterpret_cast<MgaDev*>(self);
     const bool all = c.mask & abi::kPipeClearNoMasks;
@@ -264,7 +254,7 @@ bool mga_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
             auto field = [&c](uint32_t i, uint32_t max) { return static_cast<uint32_t>(fm::iround(fm::clamp(c.color[i], 0.0f, 1.0f) * static_cast<float>(max))); };
             px = field(0, 31) << 11 | field(1, 63) << 5 | field(2, 31), px |= px << 16;
         }
-        if (mga_clip_rect(st, s.width, s.height, r)) mga_fill(m, off, pitch, cpp, r, px, plane_mask(s.fmt, all ? 15u : st.blend[0].color_mask));
+        if (clip_rect(st, s.width, s.height, r)) mga_fill(m, off, pitch, cpp, r, px, plane_mask(s.fmt, all ? 15u : st.blend[0].color_mask));
     }
     if (const pipe::Surface& s = st.zs; (c.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil)) && s.valid()) {
         if (!mga_surface(s, off, pitch)) return pipe_decline(*self, "clear: depth pitch", s.width);
@@ -273,7 +263,7 @@ bool mga_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
         const uint32_t sten = !z16 && (c.mask & abi::kPipeClearStencil) ? (all ? 255u : st.ds.front.writemask) : 0u;
         uint32_t px = static_cast<uint32_t>(static_cast<int32_t>(d * (z16 ? 65535.0 : 16777215.0) + 0.5));
         px = z16 ? px | px << 16 : px << 8 | uint32_t{c.stencil};
-        if (mga_clip_rect(st, s.width, s.height, r)) mga_fill(m, off, pitch, z16 ? 2 : 4, r, px, (z ? z16 ? ~0u : 0xffffff00u : 0u) | sten);
+        if (clip_rect(st, s.width, s.height, r)) mga_fill(m, off, pitch, z16 ? 2 : 4, r, px, (z ? z16 ? ~0u : 0xffffff00u : 0u) | sten);
     }
     return true;
 }
@@ -294,7 +284,7 @@ bool mga_prepare_uncached(MgaDev* m, const pipe::State& st, const tnl::Batch& b,
     if (!has_color) d.dst = d.z, d.pitch = zpitch, d.planes = 0; // depth only
     uint32_t w = has_color ? color.width : zs.width, h = has_color ? color.height : zs.height;
     if (has_color && zs.valid()) w = w < zs.width ? w : zs.width, h = h < zs.height ? h : zs.height;
-    if (!mga_clip_rect(st, w, h, d.clip)) return false;
+    if (!clip_rect(st, w, h, d.clip)) return false;
 
     const bool z24 = zs.fmt == PipeFmt::kZ24UnormS8Uint, stencil = st.ds.stencil && z24;
     const uint32_t stipple = b.fill && (st.rs.flags & abi::kPipeRsPolyStipple) ? stipple_index(dev, st, h) : 0u;

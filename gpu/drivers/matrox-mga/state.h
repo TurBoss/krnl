@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/shader/fmath.h"
+#include "drivers/common/fixed_util.h"
 #include "drivers/common/tnl.h"
 #include "drivers/fb_drv.h"
 
@@ -17,10 +18,7 @@ using abi::PipeEnvOperand;
 using abi::PipeEnvSrc;
 using abi::PipeFmt;
 
-inline void note(const FbDev* dev, const char* mode) {
-    if (dev->mode_missing) dev->mode_missing(dev, mode);
-}
-inline uint32_t unorm8(float v) { return static_cast<uint32_t>(static_cast<int32_t>(fm::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f)); }
+using namespace fb::fixed;
 
 // TEXCTL, TEXCTL2
 constexpr uint32_t kTcClampV = 1u << 27, kTcClampU = 1u << 28, kTcModulate = 1u << 29;
@@ -71,9 +69,6 @@ struct Constant {
         return value = (value & ~mask) | (v & mask), used |= mask, true;
     }
 };
-inline uint32_t pack_constant(const float* c) {
-    return unorm8(c[3]) << 24 | unorm8(c[0]) << 16 | unorm8(c[1]) << 8 | unorm8(c[2]);
-}
 
 // One stage of the G400 combiner
 struct Stage {
@@ -378,7 +373,6 @@ inline uint32_t cube_project(float s, float t, float r, float& u, float& v) {
     v = tc * inv + 0.5f;
     return face;
 }
-inline uint32_t log2_floor(uint32_t v) { return 31u - static_cast<uint32_t>(__builtin_clz(v | 1u)); }
 inline bool sampled_fmt(PipeFmt f) {
     return f == PipeFmt::kB8G8R8A8Unorm || f == PipeFmt::kB5G6R5Unorm || f == PipeFmt::kB4G4R4A4Unorm || f == PipeFmt::kB5G5R5A1Unorm;
 }
@@ -457,10 +451,7 @@ inline bool dwgctl(const FbDev* dev, const pipe::State& st, bool stencil, uint32
     out = 0x00004000u | (z ? zmode(ds.depth_func) : 0u) | (z && ds.depth_write ? 0x30u : 0x70u) | stipple << 20;
     // raster operation of s and d, bit n: result for s = n / 2, d = n % 2
     uint32_t rop = 0xcu;
-    if (st.blend[0].logic) {
-        constexpr uint8_t kRop[16] = {0x0, 0x8, 0x4, 0xc, 0x2, 0xa, 0x6, 0xe, 0x1, 0x9, 0x5, 0xd, 0x3, 0xb, 0x7, 0xf};
-        rop = kRop[static_cast<uint32_t>(st.blend[0].logic_op) & 15u];
-    }
+    if (st.blend[0].logic) rop = logic_rop(st.blend[0].logic_op);
     out |= rop << 16;
     return true;
 }
@@ -502,16 +493,6 @@ inline void stencil_regs(const FbDev* dev, const pipe::State& st, uint32_t& reg,
     reg = s.ref | uint32_t{s.mask} << 8 | uint32_t{s.writemask} << 16;
     ctl = kMode[static_cast<uint32_t>(s.func) & 7u] | static_cast<uint32_t>(s.fail) << 3 | static_cast<uint32_t>(s.zfail) << 6 |
           static_cast<uint32_t>(s.zpass) << 9;
-}
-
-// Bits of a pixel the colour mask (bit 0 red) lets through, for PLNWT
-inline uint32_t plane_mask(PipeFmt f, uint32_t m) {
-    const bool r = m & 1u, g = m & 2u, b = m & 4u, a = m & 8u;
-    if (f == PipeFmt::kB5G6R5Unorm) {
-        const uint32_t p = (r ? 0xf800u : 0u) | (g ? 0x7e0u : 0u) | (b ? 0x1fu : 0u);
-        return p | p << 16;
-    }
-    return (r ? 0xff0000u : 0u) | (g ? 0xff00u : 0u) | (b ? 0xffu : 0u) | (a ? 0xff000000u : 0u);
 }
 
 // One of the 16 patterns of 4x4 pixels, bit 4 y + x; others take that of the closest coverage

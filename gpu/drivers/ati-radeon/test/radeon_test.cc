@@ -64,6 +64,7 @@ void open_card(CardKind k) {
     // of the probe, which is not part of this test
     r.base.hw_fill_rect = fb::radeon_hw_fill_rect, r.base.hw_blit_2d = fb::radeon_hw_blit_2d, r.base.hw_blit_mono1bpp = fb::radeon_hw_blit_mono1bpp;
     r.base.hw_clear_z16 = fb::radeon_hw_clear_z16, r.base.hw_clear_z24s8 = fb::radeon_hw_clear_z24s8;
+    r.base.hw_set_3d_state = fb::amd_common::amd_set_3d_state<fb::RadeonDev>;
     fb::radeon_init_2d(&r), fb::radeon_init_pipe(r.base);
     g_rig.name = kName[k], g_rig.dev = &r.base, g_rig.vram = &g_emu.vram, g_rig.bias_below = 127.5f, g_rig.bias_above = 31.875f;
     g_rig.caps = {}, r.base.pipe_caps(dev(), g_rig.caps);
@@ -86,7 +87,7 @@ uint64_t old_hooks() {
     for (uint32_t i = 0; i < 1024; ++i) tex[i] = 0xff000000u | i * 0x3779b1u;
     constexpr uint32_t kAt = 12 << 20, kZ = 13 << 20, kT = 14 << 20;
     memcpy(&g_emu.vram[kT], tex, sizeof(tex));
-    fb::radeon_hw_set_3d_state(dev(), 0, 0, 0, 0, 0), fb::radeon_hw_set_tex_meta(dev(), 0, 0, 1, nullptr);
+    dev()->hw_set_3d_state(dev(), 0, 0, 0, 0, 0), fb::radeon_hw_set_tex_meta(dev(), 0, 0, 1, nullptr);
     fb::radeon_hw_fill_rect(dev(), kAt, kW, 0, 0, kW, kH, 0x102030), fb::radeon_hw_clear_z16(dev(), kZ, kW, kW, kH, 0xffff);
     fb::radeon_hw_draw_gouraud_tri(dev(), kAt, kW, kZ, true, 10, 10, 20000, 0xffff0000, 300, 50, 30000, 0xff00ff00, 120, 190, 10000, 0xff0000ff);
     abi::GpuWarpVtx1F v[3] = {};
@@ -118,7 +119,7 @@ void test_mixed(CardKind kind) {
         st->ncolor = 1, st->color[0] = window(PipeFmt::kB5G6R5Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, kDepthAt);
         st->ds.depth_test = st->ds.depth_write = true, st->ds.depth_func = PipeCompare::kGreaterEqual, st->blend[0].color_mask = 5;
         f->fog = abi::PipeFog::kLinear, f->fog_color[0] = 1, f->alpha_func = PipeCompare::kGreater, f->alpha_ref = 0.25f;
-        fb::radeon_hw_set_3d_state(dev(), abi::k3dStateAlphaTest, 0, 0, 0, 0), fb::radeon_hw_set_tex_meta(dev(), 0, 0, 1, nullptr);
+        dev()->hw_set_3d_state(dev(), abi::k3dStateAlphaTest, 0, 0, 0, 0), fb::radeon_hw_set_tex_meta(dev(), 0, 0, 1, nullptr);
         for (uint32_t i = 0; i < 6; ++i) {
             auto at = [] { return static_cast<int32_t>(rnd(kH)); };
             fb::radeon_hw_draw_gouraud_tri(dev(), 12 << 20, kW, 13 << 20, true, at(), at(), 20000, 0xffff0000, at(), at(), 30000, 0xff00ff00, at(), at(), 10000, 0xff0000ff);

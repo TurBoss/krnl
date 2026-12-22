@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/shader/fmath.h"
+#include "drivers/common/fixed_util.h"
 #include "drivers/common/tnl.h"
 #include "drivers/fb_drv.h"
 
@@ -66,15 +67,7 @@ constexpr uint32_t kVtxBase = 0x80000049u; // x, y, z, w0, packed colour and spe
 constexpr uint32_t vtx_st(uint32_t unit) { return unit == 2 ? 0x400u : 0x80u << unit; }
 constexpr uint32_t vtx_q(uint32_t unit) { return unit == 2 ? 0x800u : unit ? 0x200u : 0x4000u; }
 
-inline void note(const FbDev* dev, const char* mode) {
-    if (dev->mode_missing) dev->mode_missing(dev, mode);
-}
-inline uint32_t unorm8(float v) { return static_cast<uint32_t>(static_cast<int32_t>(fm::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f)); }
-inline uint32_t pack_constant(const float* c) {
-    return unorm8(c[3]) << 24 | unorm8(c[0]) << 16 | unorm8(c[1]) << 8 | unorm8(c[2]);
-}
-inline uint32_t log2_floor(uint32_t v) { return 31u - static_cast<uint32_t>(__builtin_clz(v | 1u)); }
-inline bool pow2(uint32_t v) { return !(v & (v - 1u)); }
+using namespace fb::fixed;
 
 inline uint32_t compare(abi::PipeCompare f) {
     constexpr uint8_t kFunc[8] = {0, 1, 3, 2, 5, 6, 4, kCmpAlways};
@@ -270,16 +263,6 @@ inline uint32_t color_format(PipeFmt f) {
     return f == PipeFmt::kB8G8R8A8Unorm ? 6u << 10 : f == PipeFmt::kB5G6R5Unorm ? 4u << 10 : 0u;
 }
 
-// Bits of a pixel the colour mask (bit 0 red) lets through
-inline uint32_t plane_mask(PipeFmt f, uint32_t m) {
-    const bool r = m & 1u, g = m & 2u, b = m & 4u, a = m & 8u;
-    if (f == PipeFmt::kB5G6R5Unorm) {
-        const uint32_t p = (r ? 0xf800u : 0u) | (g ? 0x7e0u : 0u) | (b ? 0x1fu : 0u);
-        return p | p << 16;
-    }
-    return (r ? 0xff0000u : 0u) | (g ? 0xff00u : 0u) | (b ? 0xffu : 0u) | (a ? 0xff000000u : 0u);
-}
-
 // RB3D_BLENDCNTL
 inline uint32_t blend_cntl(const FbDev* dev, const pipe::Blend& b) {
     using F = abi::PipeBlendFactor;
@@ -324,8 +307,7 @@ inline void fragment_regs(const FbDev* dev, const pipe::State& st, bool r100, Re
     r[kRbBlendCntl] = 33u << 16 | 32u << 24;
     r[kRbRopCntl] = 12u << 8;
     if (color && b.logic) {
-        constexpr uint8_t kRop[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
-        r[kRbCntl] |= kRbRop, r[kRbRopCntl] = uint32_t{kRop[static_cast<uint32_t>(b.logic_op) & 15u]} << 8;
+        r[kRbCntl] |= kRbRop, r[kRbRopCntl] = logic_rop(b.logic_op) << 8;
     } else if (color && b.enable) {
         r[kRbCntl] |= kRbBlend, r[kRbBlendCntl] = blend_cntl(dev, b);
     }

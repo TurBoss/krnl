@@ -580,7 +580,7 @@ Used by gpu-srv as soon as a driver sets the hooks. The driver chooses how a pla
 | `kTexUseTarget` and `kTexUseScanout` | the best one the display can show | Gen6, Gen7.5: X; Gfx12: Y; GCN: DISPLAY micro tiles | `tile_scanout` |
 | 0, unknown | linear, as today | | |
 
-The switches are settings in `/dev/fb0/ctl` for new buffers of drivers with the four hooks and `pipe_draw`. `tile_scanout`
+The switches are settings in `/dev/fb0/ctl` for new buffers of drivers with the four hooks and `pipe_draw` or, at the fixed level, `draw_tris`. `tile_scanout`
 starts as `FbDev::tile_scanout` says, off unless the driver sets it for hardware where it was tried. `tile_rt` starts on; a
 driver that only wants shown buffers tiled returns false for the others. The status shows both and the number of `tiled`
 buffers. With `tile_scanout` gpu-srv reports `kDrmCapTileScanout`, and libGL takes two new buffers for a window that
