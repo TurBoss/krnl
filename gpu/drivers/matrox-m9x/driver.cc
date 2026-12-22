@@ -12,23 +12,16 @@ M9xDev g_m9x{};
 
 namespace {
 
-uintptr_t m9x_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x00000010002C0000ULL);
-#else
-    return driver_fixed_va(0x102C0000U);
-#endif
-}
-
 bool alloc_dma_pool(abi::IoRing& ring, M9xDev& d) {
     const uint32_t total = kCmdRingBytes + kFencePageBytes;
-    uint64_t dma_pa = 0;
-    const uintptr_t va = m9x_dma_va_base();
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, total, 0, 520);
+    uint64_t dma_pa = 0, dma_va = 0;
+    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, total, 0, 520);
     sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-    if (usr::ring_call(ring, sqe) != 0 || dma_pa == 0 || dma_pa + total > 0x100000000ULL) {
+    sqe.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
+    if (usr::ring_call(ring, sqe) != 0 || dma_pa == 0 || dma_va == 0 || dma_pa + total > 0x100000000ULL) {
         return false;
     }
+    const uintptr_t va = static_cast<uintptr_t>(dma_va);
     const uint32_t pa = static_cast<uint32_t>(dma_pa);
     d.cmd_cpu   = reinterpret_cast<uint32_t*>(va);
     d.cmd_bus   = pa;

@@ -464,7 +464,6 @@ struct R300Dev {
 extern R300Dev g_r300;
 extern const i2c::BitBangOps kR300DdcOps;
 
-uintptr_t r300_dma_va_base();
 void r300_invalidate_cache(R300Dev* d);
 const char* r300_classify(uint16_t dev_id, R300Gen* out_gen);
 void r300_ddc_set_lines(void* ctx, bool sda_hi, bool scl_hi);
