@@ -59,6 +59,7 @@ struct Rig {
     std::function<void(P::Surface&)> place; // moves a window's buffer where the card draws, as its hw_bo_place does
     uint32_t color_pitch = 0; // bytes from row to row of linear colour windows, for cards with one pitch for all; 0: tight
     bool target_alpha = true; // draws write the alpha of 8888 targets; false: the hardware's is unknown, it is not compared
+    bool depth_readable = true; // false: the card keeps no depth buffer in memory, depth is not compared, colour shows its tests
     std::function<void()> open;   // a new card
     std::function<void()> finish; // what the CPU reads after this is what was drawn
     // What the state makes of the colours of the triangle and the textures
@@ -716,18 +717,19 @@ void test_pictures(uint32_t rounds) {
         g_rig.finish();
 
         const P::Surface& col = st->color[0];
-        const std::vector<uint32_t> hw = pixels(col, true), hz = pixels(st->zs, true);
+        const std::vector<uint32_t> hw = pixels(col, true), hz_card = g_rig.depth_readable ? pixels(st->zs, true) : std::vector<uint32_t>();
         std::vector<uint32_t> sw = pixels(col, false), sz = pixels(st->zs, false);
+        const std::vector<uint32_t>& hz = g_rig.depth_readable ? hz_card : sz;
         uint64_t differ = 0, drawn = 0;
         uint32_t worst = 0, at = 0;
         const uint32_t tol = static_cast<uint32_t>((c16 ? 18 : 3) * (logic ? 1 : scale) + (units ? 2 : 0)) * (b.enable && tri.b.verts > 40 ? 3 : b.enable ? 2 : 1);
         for (uint32_t i = 0; i < kW * kH; ++i) {
             const uint32_t y = i / kW, row = st->rs.flags & abi::kPipeRsFragCoordLowerLeft ? kH - 1 - y : y;
             if (stipple && !(st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1)) sw[i] = before[0][i], sz[i] = before[1][i];
-            drawn += sw[i] != before[0][i] || sz[i] != before[1][i];
+            drawn += sw[i] != before[0][i] || (g_rig.depth_readable && sz[i] != before[1][i]);
             if (!undecided.empty() && undecided[i]) continue;
             const uint32_t d = distance(col.fmt, hw[i], sw[i]);
-            if (d > tol || (!inexact && distance(st->zs.fmt, hz[i], sz[i]) > (zf == PipeFmt::kZ16Unorm ? 2u : g_rig.z24_tolerance))) ++differ, worst = std::max(worst, d), at = i;
+            if (d > tol || (g_rig.depth_readable && !inexact && distance(st->zs.fmt, hz[i], sz[i]) > (zf == PipeFmt::kZ16Unorm ? 2u : g_rig.z24_tolerance))) ++differ, worst = std::max(worst, d), at = i;
         }
         ++t.scenes;
         if (inexact && twice) continue; // the first drawing left another stencil value for the second
