@@ -1,0 +1,305 @@
+// Host test of the GLINT Gamma + MX driver: the logical command DMA it sends to a model of the Gamma with one or two
+// MX gives the picture the software pipe draws from the same state and triangles; mode setting and the RGB640 against
+// the registers, fills and copies in the interleaved aperture of two MX
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#define main fixed_main
+#include "gpu-srv/test/fixed_test.cc"
+#undef main
+#include "drivers/3dlabs-common/glint.cc"
+#include "drivers/3dlabs-glint/driver.cc"
+#include "drivers/3dlabs-glint/gl_display.cc"
+#include "drivers/3dlabs-glint/gl_2d.cc"
+#include "drivers/3dlabs-glint/gl_3d.cc"
+namespace fb { using namespace gl; }
+#include "drivers/3dlabs-glint/test/emu.h"
+#include "drivers/common/test/fixed_driver.h"
+
+extern "C" {
+char __user_image_end[16]; // for the probe, which is not part of this test
+}
+
+static emu::Card g_emu;
+constexpr uint32_t kBusPa = 0x10000000, kSlots = 8;
+static std::vector<uint8_t> g_bus(kSlots * 65536 + fb::gl::kPageTableEntries * 4); // slots and page table
+
+namespace fb::glint {
+uint32_t r32(uintptr_t, uint32_t off) { return g_emu.read(off); }
+void w32(uintptr_t, uint32_t off, uint32_t v) { g_emu.write(off, v); }
+} // namespace fb::glint
+
+namespace {
+
+using fb::g_gl;
+namespace GL = fb::gl;
+
+constexpr uint32_t kVram = 16u << 20, kLb = 8u << 20;
+
+// The local buffer through the model: the card has no CPU view of it, the test reads what the engine wrote
+bool model_tex_read(fb::FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                    void* out) {
+    const GL::GlDev* d = GL::dev_of(self);
+    uint32_t base;
+    if (layer || !GL::lb_addr(d, t.mem.vram, base)) return false;
+    auto* o = static_cast<uint8_t*>(out);
+    if (t.driver_zs) {
+        const uint32_t pitch = GL::eng_pitch(d, t.width), n = P::fmt_info(t.fmt).bytes;
+        for (uint32_t j = 0; j < h; ++j)
+            for (uint32_t i = 0; i < w; ++i) {
+                const uint32_t row = y + j, k = d->nmx == 2 ? row & 1 : 0, lr = d->nmx == 2 ? row >> 1 : row;
+                const uint32_t v = static_cast<uint32_t>(g_emu.mx[k].lb.at(base + size_t{lr} * pitch + x + i));
+                memcpy(o + (size_t{j} * w + i) * n, &v, n);
+            }
+        return true;
+    }
+    if (!t.driver_layout || level >= t.levels) return false;
+    const uint32_t lw = std::max(t.width >> level, 1u);
+    base += static_cast<uint32_t>(GL::level_texels(t, level));
+    for (uint32_t k = 0; k < d->nmx; ++k) // every MX holds the texture
+        for (uint32_t j = 0; j < h; ++j)
+            for (uint32_t i = 0; i < w; ++i) {
+                const uint32_t v = static_cast<uint32_t>(g_emu.mx[k].lb.at(base + size_t{y + j} * lw + x + i));
+                if (k) {
+                    uint32_t first;
+                    memcpy(&first, o + (size_t{j} * w + i) * 4, 4);
+                    if (first != v) return false;
+                } else {
+                    memcpy(o + (size_t{j} * w + i) * 4, &v, 4);
+                }
+            }
+    return true;
+}
+
+std::string card_name(uint32_t nmx) { return nmx == 2 ? "Gamma + 2 MX" : "Gamma + MX"; }
+
+void open_card(uint32_t nmx) {
+    g_emu = emu::Card{};
+    g_emu.open(nmx, kVram, kLb);
+    std::fill(g_vram.begin(), g_vram.end(), 0), std::fill(g_bus.begin(), g_bus.end(), 0);
+    g_emu.bus = g_bus.data(), g_emu.bus_pa = kBusPa, g_emu.bus_bytes = g_bus.size();
+    g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
+    if (const char* e = getenv("GLINT_DBG")) { // scene,x,y
+        static std::string scene;
+        static int dx, dy;
+        char buf[64];
+        if (sscanf(e, "%63[^,],%d,%d", buf, &dx, &dy) == 3) scene = std::string("scene ") + buf;
+        g_emu.dbg = [](int x, int y) { return x == dx && y == dy && g_where.size() >= scene.size() && g_where.compare(g_where.size() - scene.size(), scene.size(), scene) == 0; };
+    }
+    GL::GlDev& d = g_gl;
+    d = GL::GlDev{};
+    d.nmx = nmx, d.mmio = 0x1000, d.vram = g_emu.vram.data(), d.fb_bytes = kVram, d.lb_bytes = kLb;
+    if (nmx == 2) fb::glint::w32(d.mmio, GL::kGCsrAperture, GL::kCsrSecondary);
+    fb::glint::Ring& r = d.ring;
+    r.mmio = d.mmio, r.ctx = &d;
+    r.start = GL::gamma_start, r.trailer = GL::gamma_trailer, r.read_output = GL::gamma_read_output, r.irq_ack = GL::gamma_irq_ack;
+    r.on_reset = [](fb::glint::Ring&, bool, uint64_t hung) { check(false, "%s: engine reset after batch %u", g_where.c_str(), static_cast<uint32_t>(hung)); };
+    check(GL::map_ring(&d, g_bus.data(), kBusPa, kSlots), "ring");
+    fb::FbDev& b = d.base;
+    b.name = "3dlabs-glint", b.hw_present = b.hw_2d_accel = true;
+    b.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), b.vram_bytes = kVram;
+    b.width = kW, b.height = kH, b.pitch = kW * 4, b.mode_missing = on_missing;
+    b.depths = fb::kDepth8 | fb::kDepth15 | fb::kDepth16 | fb::kDepth32, b.hw_set_mode = GL::gl_hw_set_mode;
+    (void)b.set_depth(32);
+    b.hw_flush = GL::gl_hw_flush, b.hw_wait_idle = GL::gl_wait_idle;
+    GL::emit_reset(&d), GL::gl_init_2d(b), GL::gl_init_pipe(b);
+    check(b.high_start == kVram && b.high_end == kVram + kLb && b.zs_high && b.high_write && b.high_read, "local buffer as GPU-only memory");
+    b.pipe_tex_read = model_tex_read;
+    // two MX: a mode sets up the interleaved aperture and the engine rows
+    if (nmx == 2) check(GL::gl_hw_set_mode(&b, 640, 480, 32) && d.stride == 4096 && d.eng_pitch == 640, "two MX: mode");
+
+    g_rig.name = card_name(nmx), g_rig.dev = &b, g_rig.vram = &g_emu.vram, g_rig.units = 1;
+    g_rig.stipple4 = false, g_rig.any_level = false, g_rig.level_note = "", g_rig.lod_bias = false, g_rig.lod_clamps = false;
+    g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv;
+    g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm}, g_rig.depth_for = nullptr, g_rig.tiled_color = true;
+    g_rig.persp_mip = false; // how the MX derives the level of detail under perspective is not known
+    g_rig.depth_at = kVram, g_rig.tex_at = kVram + (1u << 20), g_rig.second_at = 12u << 20;
+    g_rig.scene = [](P::State&, P::Fixed& f) {
+        f.frag_flags &= ~abi::kPipeFragColorSum; // added at the vertices without textures (see the Permedia test)
+    };
+    g_rig.caps = {}, b.pipe_caps(dev(), g_rig.caps);
+    g_rig.open = [nmx] { open_card(nmx); };
+    g_rig.finish = [] {
+        GL::gl_wait_idle(dev());
+        check(!g_gl.ring.lost && g_emu.mx[0].out.empty() && g_emu.mx[1].out.empty(), "%s: engine not idle", g_where.c_str());
+    };
+    g_rig.counts = [] {
+        char s[200];
+        auto n = [](uint64_t v) { return static_cast<unsigned long>(v); };
+        snprintf(s, sizeof(s), "%lu triangles, %lu batches, %lu words, %lu fills, %lu copies, %lu depth fills, %lu texels", n(g_emu.triangles),
+                 n(g_emu.batches), n(g_emu.words), n(g_emu.fills), n(g_emu.copies), n(g_emu.lb_fills), n(g_emu.texels));
+        return std::string(s);
+    };
+}
+
+// RGB640 clocks at or a little above each wanted one, inside the VCO range
+void test_pll() {
+    uint32_t bad = 0, worst = 0;
+    for (uint32_t khz = 25000; khz <= 220000; khz += 250) {
+        uint8_t m, n, p, c;
+        const uint32_t got = GL::rgb640_pll(khz, m, n, p, c), vco = GL::kRgb640RefKhz / (n + 1) * (m + 1);
+        worst = std::max(worst, static_cast<uint32_t>((got - khz) * 10000ull / khz));
+        bad += got < khz || vco < GL::kRgb640VcoMin || vco > GL::kRgb640VcoMax || GL::kRgb640RefKhz / (n + 1) < 1000 ||
+               got != GL::kRgb640RefKhz * (m + 1) / ((n + 1) * (p ? 2 * p : 1)) || c != (vco <= GL::kRgb640VcoHigh ? 1 : 2);
+    }
+    check(!bad && worst <= 100, "RGB640 PLL: %u settings outside the ranges, largest error %u/10000", bad, worst);
+}
+
+// Local buffer sizes from the EDO bank setup (Linux glint_probe_lb)
+void test_lb_size() {
+    open_card(2);
+    g_where = "local buffer size";
+    struct Case {
+        uint32_t ctl, edo;
+        uint64_t bytes;
+    };
+    static constexpr Case kCases[] = {{0, 0, 0}, {0, 1 | 1u << 1, 256u << 10}, {1, 1 | 3u << 1, 2u << 20}, {1, 1 | 6u << 1, 16u << 20}, {0, 3u << 1, 0}};
+    for (const Case& c : kCases)
+        for (uint32_t n = 0; n < 2; ++n) {
+            g_emu.mx[n].ctl[GL::kLbMemoryCtl / 4] = c.ctl, g_emu.mx[n].ctl[GL::kLbMemoryEdo / 4] = c.edo;
+            check(GL::lb_bytes(&g_gl, n) == c.bytes, "%s: control %x EDO %x: %lu bytes", g_where.c_str(), c.ctl, c.edo, static_cast<unsigned long>(GL::lb_bytes(&g_gl, n)));
+        }
+}
+
+// Modes at each depth: the MX video timing, the RGB640, the palette and the cleared screen
+void test_display(uint32_t nmx) {
+    open_card(nmx);
+    g_where = card_name(nmx) + ", display";
+    fb::FbDev& b = g_gl.base;
+    check(GL::rgb640_probe(&g_gl), "%s: RGB640", g_where.c_str());
+    for (const uint32_t depth : {8u, 15u, 16u, 24u, 32u}) {
+        std::fill(g_emu.vram.begin(), g_emu.vram.begin() + (4 << 20), 0xee);
+        const bool ok = GL::gl_hw_set_mode(&b, 1024, 768, depth);
+        if (depth == 24) {
+            check(!ok, "%s: no packed 24 bit pixels", g_where.c_str());
+            continue;
+        }
+        check(ok, "%s: mode at depth %u", g_where.c_str(), depth);
+        const uint32_t cpp = fb::depth_bpp(depth) / 8, pitch = nmx == 2 ? (cpp == 1 ? 1024u : cpp == 2 ? 2048u : 4096u) : 1024 * cpp;
+        check(b.depth() == depth && b.pitch == pitch && b.fb_bytes == size_t{pitch} * 768, "%s, depth %u: pitch %u", g_where.c_str(), depth, b.pitch);
+        const uint32_t shift = cpp == 1 ? 4 : cpp == 2 ? 3 : 2;
+        for (uint32_t n = 0; n < nmx; ++n) {
+            auto C = [n](uint32_t off) { return g_emu.mx[n].ctl[off / 4]; };
+            check(C(GL::kVtgHLimit) == 1344u >> shift && C(GL::kVtgVLimit) == 806 && C(GL::kVtgPolarity) == GL::kGmxPolarity &&
+                      C(GL::kFbModeSel) == GL::kGmxFbModeSel && C(GL::kVtgModeCtl) == GL::kGmxModeCtl,
+                  "%s, depth %u, MX %u: timing %u %u", g_where.c_str(), depth, n, C(GL::kVtgHLimit), C(GL::kVtgVLimit));
+        }
+        uint8_t m, nn, p, c;
+        GL::rgb640_pll(65000, m, nn, p, c);
+        const uint8_t wat = cpp == 1 ? 0x03 : depth == 15 ? 0x0e : depth == 16 ? 0x05 : 0x09;
+        const uint8_t* rd = g_emu.rd;
+        check(rd[GL::kRgbPllM] == m && rd[GL::kRgbPllN] == nn && rd[GL::kRgbPllP] == p << 1 && rd[GL::kRgbFbWat] == wat && rd[GL::kRgbFbWat + 0x3c] == wat &&
+                  rd[GL::kRgbOverlayWat + 3] == 0x44,
+              "%s, depth %u: RGB640 PLL %u %u %u, window attribute %x", g_where.c_str(), depth, rd[GL::kRgbPllM], rd[GL::kRgbPllN], rd[GL::kRgbFbWat]);
+        uint32_t pal_bad = 0;
+        for (uint32_t i = 0; i < 256; ++i) pal_bad += g_emu.palette[i] != (cpp == 1 ? fb::rgb332_palette(i) : i * 0x010101u);
+        check(!pal_bad, "%s, depth %u: %u palette entries", g_where.c_str(), depth, pal_bad);
+        uint32_t dirty = 0;
+        for (uint32_t y = 0; y < 768; ++y)
+            for (uint32_t x = 0; x < 1024 * cpp; ++x) dirty += g_emu.vram[size_t{y} * pitch + x] != 0;
+        check(!dirty, "%s, depth %u: %u bytes of the screen not cleared", g_where.c_str(), depth, dirty);
+        if (nmx == 2) {
+            const uint32_t ap = g_emu.gctl[GL::kGMultGlintAperture / 4];
+            check((ap & 3) == (cpp == 1 ? 0u : cpp == 2 ? 1u : 2u) && (ap >> 10 & 3) == 2, "%s, depth %u: aperture %x", g_where.c_str(), depth, ap);
+        }
+    }
+    check(!GL::gl_hw_set_mode(&b, 8192, 768, 32), "%s: rows wider than the partial products", g_where.c_str());
+}
+
+// Fills and copies on the screen of two MX: rows alternate between them, a copy keeps the row parity
+void test_dual_2d(uint32_t rounds) {
+    open_card(2);
+    fb::FbDev& b = g_gl.base;
+    check(GL::gl_hw_set_mode(&b, 800, 600, 16), "two MX: 16 bit mode");
+    const uint32_t pitch = b.pitch, cpp = 2;
+    for (size_t i = 0; i < size_t{pitch} * 600; ++i) g_emu.vram[i] = static_cast<uint8_t>(rnd(256));
+    std::vector<uint8_t> want(g_emu.vram.begin(), g_emu.vram.begin() + size_t{pitch} * 600);
+    for (uint32_t round = 0; round < rounds; ++round) {
+        g_where = "two MX, 2D " + std::to_string(round);
+        const uint32_t w = 1 + rnd(300), h = 1 + rnd(200), x = rnd(800 - w), y = rnd(600 - h);
+        bool ok;
+        if (rnd(2)) {
+            const uint32_t px = rnd(0x10000);
+            ok = b.hw_fill_area(&b, fb::Area{0, pitch, x, y}, w, h, cpp, px);
+            for (uint32_t j = 0; j < h; ++j)
+                for (uint32_t i = 0; i < w; ++i) memcpy(&want[size_t{y + j} * pitch + (x + i) * cpp], &px, cpp);
+        } else {
+            uint32_t sx = rnd(800 - w), sy = rnd(600 - h);
+            if (rnd(2)) sx = std::min(x + rnd(9), 800 - w), sy = std::min(y + rnd(3), 600 - h);
+            ok = b.hw_copy_area(&b, fb::Area{0, pitch, x, y}, fb::Area{0, pitch, sx, sy}, w, h, cpp);
+            if ((sy ^ y) & 1) {
+                check(!ok, "%s: copy between rows of the two MX", g_where.c_str());
+                continue;
+            }
+            std::vector<uint8_t> src(size_t{w} * h * cpp);
+            for (uint32_t j = 0; j < h; ++j) memcpy(&src[size_t{j} * w * cpp], &want[size_t{sy + j} * pitch + sx * cpp], w * cpp);
+            for (uint32_t j = 0; j < h; ++j) memcpy(&want[size_t{y + j} * pitch + x * cpp], &src[size_t{j} * w * cpp], w * cpp);
+        }
+        GL::gl_wait_idle(&b);
+        check(ok && std::equal(want.begin(), want.end(), g_emu.vram.begin()), "%s: %ux%u at %u,%u", g_where.c_str(), w, h, x, y);
+    }
+}
+
+// What the hardware has not is named
+void test_notes(uint32_t nmx) {
+    open_card(nmx);
+    const P::Texture tex = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 1, g_rig.tex_at);
+    auto drawn = [] {
+        static uint64_t last = 0, n = 0;
+        if (g_emu.triangles != last) last = g_emu.triangles, ++n;
+        return n;
+    };
+    auto run = [&](const char* name, bool t, auto&& set) { expect_note(name, t ? &tex : nullptr, drawn, set); };
+    using F = abi::PipeBlendFactor;
+    run("blend factor", false, [](P::State& s, P::Fixed&) { s.blend[0].src_rgb = s.blend[0].src_a = F::kConstColor; });
+    run("blend equation", false, [](P::State& s, P::Fixed&) {
+        s.blend[0].eq_rgb = s.blend[0].eq_a = abi::PipeBlendEq::kSubtract, s.blend[0].src_rgb = s.blend[0].src_a = F::kSrcAlpha;
+        s.blend[0].dst_rgb = s.blend[0].dst_a = F::kOneMinusSrcAlpha;
+    });
+    run("separate alpha blend factors", false, [](P::State& s, P::Fixed&) { s.blend[0].src_a = F::kZero; });
+    run("polygon stipple", false, [](P::State& s, P::Fixed&) { s.rs.flags |= abi::kPipeRsPolyStipple; });
+    run("colour sum", true, [](P::State&, P::Fixed& f) { f.frag_flags = abi::kPipeFragColorSum; });
+    run("two-sided stencil", false, [](P::State& s, P::Fixed&) { s.ds.stencil = true, s.ds.back.func = PipeCompare::kLess; });
+    run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kAdd); });
+    run("wrap mode", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClampToBorder; });
+    run("level of detail range", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.lod_bias = 1; });
+}
+
+// GPU-only memory: zeroed by the engine, no CPU reads, depth buffers of the window rows
+void test_high(uint32_t nmx) {
+    open_card(nmx);
+    g_where = card_name(nmx) + ", local buffer";
+    fb::FbDev& b = g_gl.base;
+    for (uint32_t k = 0; k < nmx; ++k) std::fill(g_emu.mx[k].lb.begin(), g_emu.mx[k].lb.end(), ~0ull);
+    check(b.high_write(&b, kVram + 4096, nullptr, 8192), "%s: clear", g_where.c_str());
+    GL::gl_wait_idle(&b);
+    uint32_t bad = 0;
+    for (uint32_t k = 0; k < nmx; ++k)
+        for (size_t i = 0; i < g_emu.mx[k].lb.size(); ++i) bad += (i >= 512 && i < 1536) != (g_emu.mx[k].lb[i] == 0);
+    uint8_t buf[16] = {};
+    check(!bad && !b.high_write(&b, kVram, buf, 16) && !b.high_read(&b, kVram, buf, 16) && !b.high_write(&b, kVram - 8, nullptr, 8) &&
+              !b.high_write(&b, kVram + kLb - 8, nullptr, 16),
+          "%s: %u pixels, CPU data and ranges", g_where.c_str(), bad);
+    check(b.pipe_zs_size(&b, PipeFmt::kZ24UnormS8Uint, 320, 200, 1280) == (nmx == 2 ? 640ull * 100 * 8 : 320ull * 200 * 8) &&
+              !b.pipe_zs_size(&b, PipeFmt::kZ32Float, 320, 200, 1280),
+          "%s: depth buffer sizes", g_where.c_str());
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
+    g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
+    g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
+    test_pll(), test_lb_size();
+    for (const uint32_t nmx : {1u, 2u}) {
+        test_display(nmx), test_notes(nmx), test_high(nmx);
+        open_card(nmx);
+        test_upload(), test_levels(), test_pictures(rounds), test_max_lod();
+        if (nmx == 1) open_card(1), test_2d(rounds);
+    }
+    test_dual_2d(rounds);
+    printf("GLINT TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
+    fflush(stdout);
+    _Exit(g_fail ? 1 : 0);
+}

@@ -111,7 +111,7 @@ void open_card(CardKind k) {
     M::Mach64Dev& m = g_mach64;
     m = M::Mach64Dev{};
     m.mmio = 0x1000, m.device_id = 0x4750;
-    m.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), m.base.vram_bytes = kVram - 4096;
+    m.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), m.base.vram_bytes = kVram - 4096, m.cursor_off = kVram - 4096;
     m.base.width = kW, m.base.height = kH, m.base.pitch = kW * 4;
     m.base.mode_missing = [](const fb::FbDev* d, const char* s) { // M64_NOTES=1 lists them
         if (getenv("M64_NOTES")) printf("note: %s (%s)\n", s, g_where.c_str());
@@ -353,8 +353,8 @@ void test_display() {
         for (uint32_t i = 0; i < 256; ++i) {
             uint32_t want = i * 0x010101u;
             if (md.depth == 8) want = fb::rgb332_palette(i);
-            if (md.depth == 15) want = M::expand(i >> 3, 5) * 0x010101u;
-            if (md.depth == 16) want = M::expand(i >> 3, 5) << 16 | M::expand(i >> 2, 6) << 8 | M::expand(i >> 3, 5);
+            if (md.depth == 15) want = ((i & 0xf8u) | i >> 5) * 0x010101u;
+            if (md.depth == 16) want = ((i & 0xf8u) | i >> 5) << 16 | ((i & 0xfcu) | i >> 6) << 8 | ((i & 0xf8u) | i >> 5);
             dac &= (uint32_t{g_emu.dac[i][0]} << 16 | uint32_t{g_emu.dac[i][1]} << 8 | g_emu.dac[i][2]) == want;
         }
         check(dac, "%s: DAC", g_where.c_str());

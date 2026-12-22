@@ -84,6 +84,8 @@ struct BootRam {
     uint32_t fwccb_drained = 0;
     uint32_t stack_off = 0;
     uint32_t fw_reset_count = 0;
+    FwProcessor fw_proc = FwProcessor::kMips;
+    const DeviceInfo* dev_info = nullptr;
     bool booted = false;
 };
 
@@ -116,6 +118,67 @@ bool read_first(abi::IoRing& ring, const char* const* paths, size_t count,
             if (used_path) *used_path = paths[i];
             return true;
         }
+    }
+    return false;
+}
+
+size_t format_bvnc_path(char* dst, size_t cap, const char* prefix, uint64_t bvnc, const char* suffix) {
+    size_t n = 0;
+    auto put_s = [&](const char* s) {
+        while (*s && n + 1u < cap) dst[n++] = *s++;
+    };
+    auto put_u = [&](uint32_t v) {
+        char tmp[16]{};
+        const size_t k = usr::append_uint(tmp, 0, v);
+        for (size_t i = 0; i < k && n + 1u < cap; ++i) dst[n++] = tmp[i];
+    };
+    put_s(prefix);
+    put_u(bvnc_b(bvnc)); put_s(".");
+    put_u(bvnc_v(bvnc)); put_s(".");
+    put_u(bvnc_n(bvnc)); put_s(".");
+    put_u(bvnc_c(bvnc));
+    put_s(suffix);
+    dst[n] = '\0';
+    return n;
+}
+
+bool read_fw_for_bvnc(abi::IoRing& ring, uint64_t bvnc, usr::Vec<char>& out,
+                      char* used_buf, size_t used_cap) {
+    static const char* const kPrefixes[] = {
+        "/lib/firmware/powervr/rogue_",
+        "/fat/firmware/powervr/rogue_",
+        "/ext2/lib/firmware/powervr/rogue_",
+        "/lib/firmware/rgx.fw.",
+        "/fat/firmware/rgx.fw.",
+        "/fat/rgx.fw.",
+        "/ext2/lib/firmware/rgx.fw.",
+        "/ext2/firmware/rgx.fw.",
+        "/ext2/rgx.fw.",
+    };
+    static const char* const kSuffixes[] = {
+        "_v1.fw",
+        "_v1.fw",
+        "_v1.fw",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+    };
+    for (size_t i = 0; i < sizeof(kPrefixes) / sizeof(kPrefixes[0]); ++i) {
+        format_bvnc_path(used_buf, used_cap, kPrefixes[i], bvnc, kSuffixes[i]);
+        if (usr::read_all(ring, used_buf, out)) return true;
+    }
+    const char* fallback = nullptr;
+    if (read_first(ring, kFwPaths, sizeof(kFwPaths) / sizeof(kFwPaths[0]), out, &fallback)) {
+        size_t n = 0;
+        while (fallback && fallback[n] && n + 1u < used_cap) {
+            used_buf[n] = fallback[n];
+            ++n;
+        }
+        used_buf[n] = '\0';
+        return true;
     }
     return false;
 }
@@ -294,6 +357,111 @@ void start_mips_gpu(abi::IoRing& ring, const Mmio& mmio, uint64_t boot_code_pa,
     usr::sleep_ms(ring, 1);
 }
 
+void start_riscv_gpu(abi::IoRing& ring, const Mmio& mmio, const DeviceInfo& dev,
+                     uint64_t code_gva, uint64_t data_gva, uint64_t pc_pa) {
+    const uint64_t soft_reset_mask = dev.has_pbe2_in_xe ? fw::kSoftResetMask : fw::kSoftResetMaskStandard;
+    if (dev.has_sys_bus_secure_reset) {
+        mmio.wr32(fw::kRegSysBusSecure, 0);
+        (void)mmio.rd32(fw::kRegSysBusSecure);
+    }
+
+    // Hold RISC-V FW core in boot-hold, then cycle soft-reset.
+    mmio.wr32(fw::kRegFwcoreBoot, 0);
+    mmio.wr64(fw::kRegSoftReset, soft_reset_mask);
+    if (dev.has_xe_tpu2) mmio.wr64(fw::kRegSoftReset2, fw::kSoftReset2Mask);
+    (void)mmio.rd64(fw::kRegSoftReset);
+    if (dev.has_xe_tpu2) (void)mmio.rd64(fw::kRegSoftReset2);
+
+    // Release Rascal and Dust.
+    mmio.wr64(fw::kRegSoftReset, soft_reset_mask ^ fw::kSoftResetRascalDusts);
+    if (dev.has_xe_tpu2) mmio.wr64(fw::kRegSoftReset2, 0);
+    (void)mmio.rd64(fw::kRegSoftReset);
+    if (dev.has_xe_tpu2) (void)mmio.rd64(fw::kRegSoftReset2);
+
+    // Release everything except the FW processor (Garten).
+    mmio.wr64(fw::kRegSoftReset, fw::kSoftResetGarten);
+    if (dev.has_xe_tpu2) mmio.wr64(fw::kRegSoftReset2, 0);
+    (void)mmio.rd64(fw::kRegSoftReset);
+    if (dev.has_xe_tpu2) (void)mmio.rd64(fw::kRegSoftReset2);
+
+    // SLC control: PVR HASH1, bypass burst combiner if line < 1024 bits, BRN 71242.
+    uint32_t slc = (mmio.rd32(fw::kRegSlcCtrlMisc) & fw::kSlcCtrlMiscPsgHazard) |
+                   fw::kSlcCtrlMiscAddrDecodePvrHash1;
+    if (dev.slc_cache_line_bits < 1024u) slc |= fw::kSlcCtrlMiscBypassBurstCombiner;
+    if (dev.has_brn71242 && !dev.has_gpu_multicore) slc |= fw::kSlcCtrlMiscLazyWbOverride;
+    mmio.wr32(fw::kRegSlcCtrlMisc, slc);
+
+    // RISC-V address remap wrapper: 32 MiB FW heap in MMU context 0 (FWPRIV).
+    const uint64_t common_opts =
+        (uint64_t{fw::kFwRawHeapSize >> fw::kFwcoreRemapSizeAlignShift} << fw::kFwcoreRemapSizeShift);
+    mmio.wr64(fw::riscv_region_remap_reg(fw::kRiscvRegionBootldrCode),
+              (code_gva & ~0xFFFULL) | common_opts | fw::kFwcoreRemapFetchEn);
+    mmio.wr64(fw::riscv_region_remap_reg(fw::kRiscvRegionBootldrData),
+              (data_gva & ~0xFFFULL) | common_opts | fw::kFwcoreRemapLoadStoreEn);
+    mmio.wr64(fw::kRegGartenWrapperConfig, fw::kGartenIdleCtrlMeta);
+
+    // AXI-ACE coherent configuration before first BIF transaction.
+    mmio.wr64(fw::kRegAxiAceLiteConfig, fw::kAxiAceLiteConfigValue);
+
+    // BIF and FWCORE kernel page catalogue base (MMU context 0).
+    const uint64_t pc_reg = pc_pa & ~0xFFFULL;
+    mmio.wr64(fw::kRegBifCatBase0, pc_reg);
+    mmio.wr64(fw::kRegFwcoreMemCatBase0, pc_reg);
+    mmio_fence();
+
+    usr::sleep_ms(ring, 1u);
+    mmio.wr64(fw::kRegSoftReset, 0);
+    (void)mmio.rd64(fw::kRegSoftReset);
+    usr::sleep_ms(ring, 1u);
+
+    // Start RISC-V firmware processor.
+    mmio.wr32(fw::kRegFwcoreBoot, 1);
+    usr::sleep_ms(ring, 1u);
+}
+
+bool poll_cr32(abi::IoRing& ring, const Mmio& mmio, uint32_t reg, uint32_t mask,
+               uint32_t want, uint32_t timeout_ms) {
+    for (uint32_t ms = 0; ms <= timeout_ms; ++ms) {
+        if ((mmio.rd32(reg) & mask) == want) return true;
+        if (ms < timeout_ms) usr::sleep_ms(ring, 1u);
+    }
+    return false;
+}
+
+bool stop_gpu_hw(abi::IoRing& ring, const Mmio& mmio, const DeviceInfo* dev) {
+    const uint32_t sidekick_non_garten =
+        fw::kSidekickIdleMask & ~(fw::kSidekickIdleGarten | fw::kSidekickIdleSocif | fw::kSidekickIdleHostif);
+    if (!poll_cr32(ring, mmio, fw::kRegSidekickIdle, sidekick_non_garten, sidekick_non_garten, 200u))
+        return false;
+    mmio.wr32(fw::kRegMtsIntctxThread0DmAssoc, 0u);
+    mmio.wr32(fw::kRegMtsBgctxThread0DmAssoc, 0u);
+    mmio.wr32(fw::kRegMtsIntctxThread1DmAssoc, 0u);
+    mmio.wr32(fw::kRegMtsBgctxThread1DmAssoc, 0u);
+    (void)poll_cr32(ring, mmio, fw::kRegBifStatusMmu, 0xFFFFFFFFu, 0u, 100u);
+    (void)poll_cr32(ring, mmio, fw::kRegBifpmStatusMmu, 0xFFFFFFFFu, 0u, 100u);
+    (void)poll_cr32(ring, mmio, fw::kRegBifReadsExtStatus, 0x0FFFFFFFu, 0u, 100u);
+    (void)poll_cr32(ring, mmio, fw::kRegBifpmReadsExtStatus, 0xFFFFu, 0u, 100u);
+    (void)poll_cr32(ring, mmio, fw::kRegSlcIdle, fw::kSlcIdleMask, fw::kSlcIdleMask, 100u);
+    (void)poll_cr32(ring, mmio, fw::kRegSidekickIdle, fw::kSidekickIdleGarten, fw::kSidekickIdleGarten, 100u);
+    const uint64_t reset_mask = (!dev || dev->has_pbe2_in_xe) ? fw::kSoftResetMask : fw::kSoftResetMaskStandard;
+    mmio.wr64(fw::kRegSoftReset, reset_mask);
+    (void)mmio.rd64(fw::kRegSoftReset);
+    return true;
+}
+
+bool fw_irq_pending(const Mmio& mmio) {
+    if (g_ram.fw_proc == FwProcessor::kRiscv)
+        return (mmio.rd32(fw::kRegIrqOs0EventStatus) & fw::kIrqOs0EventSourceEn) != 0u;
+    return (mmio.rd32(fw::kRegMipsIrqStatus) & 1u) != 0u;
+}
+
+void fw_irq_clear(const Mmio& mmio) {
+    if (g_ram.fw_proc == FwProcessor::kRiscv)
+        mmio.wr32(fw::kRegIrqOs0EventClear, fw::kIrqOs0EventSourceEn);
+    else
+        mmio.wr32(fw::kRegMipsIrqClear, 1u);
+}
+
 bool wait_sysinit_flag(abi::IoRing& ring, const uint8_t* sysinit, uint32_t off,
                        uint32_t want, uint32_t timeout_ms, uint32_t step_ms,
                        uint32_t& last_value) {
@@ -312,8 +480,8 @@ bool wait_sysinit_flag(abi::IoRing& ring, const uint8_t* sysinit, uint32_t off,
 }
 
 bool clear_mips_irq(const Mmio& mmio) {
-    if ((mmio.rd32(fw::kRegMipsIrqStatus) & 1u) == 0u) return false;
-    mmio.wr32(fw::kRegMipsIrqClear, 1u);
+    if (!fw_irq_pending(mmio)) return false;
+    fw_irq_clear(mmio);
     return true;
 }
 
@@ -439,7 +607,7 @@ KccbResult kccb_submit(abi::IoRing& ring, const uint8_t* cmd_data, uint32_t cmd_
         (void)flush_range(ring, g_ram.kccb_ctl, fw::kCcbCtlSize);
         out.rd = volatile_get32(g_ram.kccb_ctl, fw::kCcbCtlReadOffset);
         const bool done = (out.rtn & fw::kKccbRtnCmdExecuted) || out.rd == next;
-        if ((mmio.rd32(fw::kRegMipsIrqStatus) & 1u) != 0u) {
+        if (fw_irq_pending(mmio)) {
             // Leave the level asserted briefly so the PLIC can deliver it,
             // then consume the claim and clear the wrapper event.
             if (!irq_checked) {
@@ -1817,6 +1985,8 @@ void fill_rogue_device() {
     g_dev.mmio_va = g_ram.mmio_va;
     g_dev.mmio_size = g_ram.mmio_size;
     g_dev.irq = g_ram.irq;
+    g_dev.fw_proc = g_ram.fw_proc;
+    g_dev.dev_info = g_ram.dev_info;
     g_dev.aux = g_ram.aux.va;
     g_dev.aux_pa = g_ram.aux.pa;
     g_dev.aux_bytes = g_ram.aux.bytes;
@@ -1964,9 +2134,11 @@ const char* boot_phase_name(BootPhase phase) {
 }
 
 void boot_firmware(abi::IoRing& ring, uintptr_t mmio_va, uint32_t mmio_size,
-                   uint32_t irq, BootStatus& st) {
+                   uint32_t irq, BootStatus& st, const DeviceInfo* dev_info) {
     st = BootStatus{};
     g_ram = BootRam{};
+    if (!dev_info) dev_info = find_device_info(kExpectedBvnc);
+    const uint64_t expected_bvnc = dev_info ? dev_info->bvnc : kExpectedBvnc;
     if (mmio_va == 0 || mmio_size < fw::kRegMipsDebugConfig + 4u) {
         st.phase = BootPhase::kError;
         usr::KlogLine(ring).s("[pvr-rogue] boot: invalid mmio mapping")
@@ -1977,18 +2149,19 @@ void boot_firmware(abi::IoRing& ring, uintptr_t mmio_va, uint32_t mmio_size,
     }
 
     usr::Vec<char> fw_raw;
-    const char* fw_path = nullptr;
-    if (!read_first(ring, kFwPaths, sizeof(kFwPaths) / sizeof(kFwPaths[0]), fw_raw, &fw_path)) {
+    char fw_path_buf[128]{};
+    if (!read_fw_for_bvnc(ring, expected_bvnc, fw_raw, fw_path_buf, sizeof(fw_path_buf))) {
         st.phase = BootPhase::kNoFirmware;
         usr::KlogLine(ring).s("[pvr-rogue] boot: firmware image not found");
         return;
     }
+    const char* fw_path = fw_path_buf;
 
     const uint8_t* fw_data = reinterpret_cast<const uint8_t*>(fw_raw.data());
     const size_t fw_bytes = fw_raw.size() ? fw_raw.size() - 1u : 0u; // read_all appends NUL
     fw::Image image{};
     const char* why = nullptr;
-    if (!fw::parse_fw(fw_data, fw_bytes, image, &why)) {
+    if (!fw::parse_fw(fw_data, fw_bytes, image, &why, expected_bvnc)) {
         st.phase = BootPhase::kBadFirmware;
         usr::KlogLine(ring).s("[pvr-rogue] boot: bad firmware ").s(fw_path)
             .s(": ").s(why ? why : "parse error");
@@ -1999,6 +2172,8 @@ void boot_firmware(abi::IoRing& ring, uintptr_t mmio_va, uint32_t mmio_size,
     st.fw_build = image.fw_version_build;
 
     usr::KlogLine(ring).s("[pvr-rogue] fw ").s(fw_path)
+        .s(" info_v=").u(image.fw_info_version)
+        .s(" proc=").s(fw_processor_name(image.fw_proc))
         .s(" version=").u(image.fw_version_major).s(".").u(image.fw_version_minor)
         .s(" build=").u(image.fw_version_build)
         .s(" bvnc=0x").x(static_cast<uint32_t>(image.bvnc >> 32))
@@ -2006,6 +2181,166 @@ void boot_firmware(abi::IoRing& ring, uintptr_t mmio_va, uint32_t mmio_size,
         .s(" code=0x").x(image.code_size)
         .s(" data=0x").x(image.data_size)
         .s(" data_off=0x").x(image.data_heap_offset);
+
+    if (image.fw_proc == FwProcessor::kRiscv) {
+        if (!dev_info || mmio_size < fw::kRegSysBusSecure + 4u) {
+            st.phase = BootPhase::kError;
+            return;
+        }
+        const uint32_t code_pages = (image.code_size + fw::kBlockSize - 1u) / fw::kBlockSize;
+        const uint32_t data_pages = (image.data_size + fw::kBlockSize - 1u) / fw::kBlockSize;
+        const uint32_t config_pages = fw::kFwConfigHeapSize / fw::kBlockSize;
+        const uint32_t core_code_pages = (image.coremem_code_size + fw::kBlockSize - 1u) / fw::kBlockSize;
+        const uint32_t core_data_pages = (image.coremem_data_size + fw::kBlockSize - 1u) / fw::kBlockSize;
+
+        // Allocate FW code, data, aux, config, optional coremem, and 3-level MMU tables
+        // (1 PC page + 1 PD page + 2 PT pages covering low 2 MiB + high config 2 MiB of the 32 MiB FW heap).
+        DmaBlock code{}, data{}, aux{}, config{}, core_code{}, core_data{};
+        DmaBlock pc{}, pd{}, pt_lo{}, pt_hi{};
+        if (!alloc_dma(ring, code, code_pages, 0x7111) ||
+            !alloc_dma(ring, data, data_pages, 0x7112) ||
+            !alloc_dma(ring, aux, fw::kAuxBlockPages, 0x7113) ||
+            !alloc_dma(ring, config, config_pages, 0x7114) ||
+            !alloc_dma(ring, pc, 1u, 0x7115) ||
+            !alloc_dma(ring, pd, 1u, 0x7116) ||
+            !alloc_dma(ring, pt_lo, 1u, 0x7117) ||
+            !alloc_dma(ring, pt_hi, 1u, 0x7118) ||
+            (core_code_pages && !alloc_dma(ring, core_code, core_code_pages, 0x7119)) ||
+            (core_data_pages && !alloc_dma(ring, core_data, core_data_pages, 0x711A))) {
+            st.phase = BootPhase::kNoMemory;
+            return;
+        }
+        if (!fw::load_elf(fw_data, fw_bytes, image, code.va, code.bytes, data.va, data.bytes, &why,
+                          core_code.va, core_code.bytes, core_data.va, core_data.bytes)) {
+            st.phase = BootPhase::kBadFirmware;
+            usr::KlogLine(ring).s("[pvr-rogue] boot: RISC-V ELF load failed: ").s(why ? why : "error");
+            return;
+        }
+
+        // Map code (offset 0), data (data_heap_offset), aux (kAuxHeapOffset) into pt_lo (0..2 MiB),
+        // and config (kFwConfigHeapOffset) into pt_hi (30..32 MiB) of the 32 MiB FW heap at kRiscvFwHeapGpuVa.
+        const uint64_t heap_gva = fw::kRiscvFwHeapGpuVa;
+        const uint32_t pc_i = mmu::pc_index(heap_gva);
+        const uint32_t pd_lo_i = mmu::pd_index(heap_gva);
+        const uint32_t pd_hi_i = mmu::pd_index(heap_gva + fw::kFwConfigHeapOffset);
+        put32(pc.va, pc_i * 4u, mmu::pc_entry(pd.pa));
+        put64(pd.va, pd_lo_i * 8u, mmu::pd_entry(pt_lo.pa));
+        put64(pd.va, pd_hi_i * 8u, mmu::pd_entry(pt_hi.pa));
+
+        auto map_pt = [](uint8_t* pt, uint32_t base_off, uint64_t pa, uint32_t pages, uint64_t pte_flags) {
+            for (uint32_t p = 0; p < pages; ++p) {
+                const uint32_t idx = ((base_off >> 12u) + p) & (mmu::kPtEntries - 1u);
+                put64(pt, idx * 8u, mmu::pte_entry(pa + uint64_t{p} * mmu::kPageSize, pte_flags));
+            }
+        };
+        map_pt(pt_lo.va, 0u, code.pa, code_pages, 0u);
+        map_pt(pt_lo.va, image.data_heap_offset, data.pa, data_pages, 0u);
+        map_pt(pt_lo.va, fw::kAuxHeapOffset, aux.pa, fw::kAuxBlockPages, mmu::kPteSlcBypass);
+        map_pt(pt_hi.va, fw::kFwConfigHeapOffset, config.pa, config_pages, mmu::kPteSlcBypass);
+
+        // Populate rogue_riscv_fw_boot_data at the start of the RISC-V private data allocation.
+        if (core_code_pages) {
+            const uint32_t cc_off = fw::kAuxHeapOffset + fw::kAuxBlockBytes;
+            map_pt(pt_lo.va, cc_off, core_code.pa, core_code_pages, 0u);
+            put64(data.va, fw::kRiscvBootDataCoreCodeDevVa, heap_gva + cc_off);
+            put32(data.va, fw::kRiscvBootDataCoreCodeFwAddr, fw::riscv_fw_addr(cc_off, false));
+            put32(data.va, fw::kRiscvBootDataCoreCodeSize, core_code.bytes);
+        }
+        if (core_data_pages) {
+            const uint32_t cd_off = fw::kAuxHeapOffset + fw::kAuxBlockBytes + core_code.bytes;
+            map_pt(pt_lo.va, cd_off, core_data.pa, core_data_pages, 0u);
+            put64(data.va, fw::kRiscvBootDataCoreDataDevVa, heap_gva + cd_off);
+            put32(data.va, fw::kRiscvBootDataCoreDataFwAddr, fw::riscv_fw_addr(cd_off, false));
+            put32(data.va, fw::kRiscvBootDataCoreDataSize, core_data.bytes);
+        }
+
+        // Populate CONNECTION_CTL, SYSINIT, RUNTIME_CFG, KCCB, FWCCB using RISC-V uncached FW addresses.
+        auto aux_fw = [](uint32_t off) -> uint32_t {
+            return fw::riscv_fw_addr(fw::kAuxHeapOffset + off, true);
+        };
+        uint8_t* const conn = config.va + fw::kConfigConnectionCtlOffset;
+        uint8_t* const sysinit = config.va + fw::kConfigSysInitOffset;
+        uint8_t* const aux_va = aux.va;
+        put32(conn, fw::kConnOsState, fw::kConnOsOffline);
+        put32(conn, fw::kConnFwState, fw::kConnFwOffline);
+        uint8_t* const runtime = aux_va + fw::kAuxRuntimeCfg;
+        put32(runtime, fw::kRuntimeCoreClockSpeed, fw::kDefaultCoreClockHz);
+        put32(runtime, fw::kRuntimeActivePmLatency, fw::kDefaultActivePmLatencyMs);
+        put32(runtime, fw::kRuntimeDefaultDusts, dev_info->num_clusters ? dev_info->num_clusters : 1u);
+        put32(runtime, fw::kRuntimeHcsDeadline, fw::kDefaultHcsDeadlineMs);
+        uint8_t* const kccb_ctl = aux_va + fw::kAuxKccbCtl;
+        put32(kccb_ctl, fw::kCcbCtlWrapMask, fw::kKccbNumCmds - 1u);
+        put32(kccb_ctl, fw::kCcbCtlCmdSize, fw::kKccbCmdSize);
+        uint8_t* const fwccb_ctl = aux_va + fw::kAuxFwccbCtl;
+        put32(fwccb_ctl, fw::kCcbCtlWrapMask, fw::kFwccbNumCmds - 1u);
+        put32(fwccb_ctl, fw::kCcbCtlCmdSize, fw::kFwccbCmdSize);
+
+        put64(sysinit, fw::kSysInitFaultPhys, aux.pa + fw::kAuxFaultPage);
+        put64(sysinit, fw::kSysInitPdsExecBase, fw::kPdsExecHeapBase);
+        put64(sysinit, fw::kSysInitUscExecBase, fw::kUscExecHeapBase);
+        put64(sysinit, fw::kSysInitFbcdcBase, fw::kFbcdcHeapBase);
+        put64(sysinit, fw::kSysInitFbcdcLargeBase, fw::kFbcdcLargeHeapBase);
+        put64(sysinit, fw::kSysInitTextureHeapBase, fw::kTextureHeapBase);
+        put32(sysinit, fw::kSysInitRuntimeCfg, aux_fw(fw::kAuxRuntimeCfg));
+        put32(sysinit, fw::kSysInitTraceBufCtl, aux_fw(fw::kAuxTraceBuf));
+        put32(sysinit, fw::kSysInitFwSysData, aux_fw(fw::kAuxSysData));
+        put32(sysinit, fw::kSysInitGpuUtilCb, aux_fw(fw::kAuxGpuUtil));
+        put32(sysinit, fw::kSysInitInitialCoreClockSpeed, fw::kDefaultCoreClockHz);
+        put32(sysinit, fw::kSysInitInitialActivePmLatency, fw::kDefaultActivePmLatencyMs);
+        put32(sysinit, fw::kSysInitMarkerVal, 1u);
+
+        flush_range(ring, code.va, code.bytes);
+        flush_range(ring, data.va, data.bytes);
+        flush_range(ring, aux.va, aux.bytes);
+        flush_range(ring, config.va, config.bytes);
+        flush_range(ring, pc.va, pc.bytes);
+        flush_range(ring, pd.va, pd.bytes);
+        flush_range(ring, pt_lo.va, pt_lo.bytes);
+        flush_range(ring, pt_hi.va, pt_hi.bytes);
+        if (core_code.va) flush_range(ring, core_code.va, core_code.bytes);
+        if (core_data.va) flush_range(ring, core_data.va, core_data.bytes);
+
+        g_ram.code = code;
+        g_ram.data = data;
+        g_ram.aux = aux;
+        g_ram.config = config;
+        g_ram.mmu_pc = pc;
+        g_ram.mmu_pd = pd;
+        g_ram.mmu_pt = pt_lo;
+        g_ram.kccb_ctl = kccb_ctl;
+        g_ram.kccb = aux_va + fw::kAuxKccb;
+        g_ram.kccb_rtn = aux_va + fw::kAuxKccbRtn;
+        g_ram.fwccb_ctl = fwccb_ctl;
+        g_ram.fwccb = aux_va + fw::kAuxFwccb;
+        g_ram.mmio_va = mmio_va;
+        g_ram.mmio_size = mmio_size;
+        g_ram.irq = irq;
+        g_ram.fw_proc = FwProcessor::kRiscv;
+        g_ram.dev_info = dev_info;
+
+        const Mmio mmio{mmio_va};
+        usr::KlogLine(ring).s("[pvr-rogue] boot: starting RISC-V fw (").s(dev_info->name).s(")")
+            .s(" code_gva=0x").x(static_cast<uint32_t>(heap_gva >> 32)).x(static_cast<uint32_t>(heap_gva))
+            .s(" pc_pa=0x").x(static_cast<uint32_t>(pc.pa >> 32)).x(static_cast<uint32_t>(pc.pa));
+        start_riscv_gpu(ring, mmio, *dev_info, heap_gva, heap_gva + image.data_heap_offset, pc.pa);
+
+        uint32_t flag = 0;
+        const bool started = wait_sysinit_flag(ring, sysinit, fw::kSysInitFirmwareStarted, 1u, 3000u, 5u, flag);
+        st.firmware_started = flag;
+        if (!started) {
+            st.phase = BootPhase::kBootTimeout;
+            usr::KlogLine(ring).s("[pvr-rogue] RISC-V firmware boot timeout");
+            return;
+        }
+        put32(conn, fw::kConnOsState, fw::kConnOsActive);
+        flush_range(ring, conn, fw::kConnSize);
+        st.phase = BootPhase::kBooted;
+        g_ram.booted = true;
+        fill_rogue_device();
+        return;
+    }
+    g_ram.fw_proc = image.fw_proc;
+    g_ram.dev_info = dev_info;
 
     // Shader firmware is not required for the boot handshake, but validate it
     // when present so bring-up catches a mismatched upload early.
@@ -2364,6 +2699,14 @@ bool rogue_kccb_submit(abi::IoRing& ring, const uint8_t* cmd, uint32_t len,
 }
 
 void rogue_fwccb_drain(abi::IoRing& ring) { fwccb_drain(ring); }
+
+bool rogue_stop(abi::IoRing& ring) {
+    if (!g_ram.booted || !g_ram.mmio_va) return false;
+    const Mmio mmio{g_ram.mmio_va};
+    const bool ok = stop_gpu_hw(ring, mmio, g_ram.dev_info);
+    g_ram.booted = false;
+    return ok;
+}
 
 uint32_t rogue_reset_count() { return g_ram.fw_reset_count; }
 uint32_t boot_fw_data32(uint32_t mips_va) {
