@@ -387,7 +387,7 @@ struct Card {
         auto edge = [](const Vtx& a, const Vtx& b, double x, double y) { return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x); };
         const double area = edge(v[0], v[1], v[2].x, v[2].y);
         for (int i = 0; i < 3; ++i)
-            if (std::fabs(v[i].x) > 4096 || std::fabs(v[i].y) > 4096) return fail("vertex outside of the assumed range (open)");
+            if (std::min(v[i].x, v[i].y) < -1100 || std::max(v[i].x, v[i].y) > 3200) return fail("vertex outside of the T&L guard band (range open)");
         if (area == 0) return;
         const uint32_t cx = R(0x8b68), cy = R(0x8b64);
         const int x0 = std::max(static_cast<int>(std::floor(std::min({v[0].x, v[1].x, v[2].x}))), static_cast<int>(cx >> 13 & 0x1fff));
@@ -397,11 +397,13 @@ struct Card {
         auto weights = [&](double x, double y, double* w) {
             for (int i = 0; i < 3; ++i) w[i] = edge(v[(i + 1) % 3], v[(i + 2) % 3], x, y) / area;
         };
+        // the mask stage of stipples interpolates without the perspective divide (3D-NOTES, VERIFIED)
         auto coord = [&](double x, double y, uint32_t s, double* o) {
             double w[3], d = 0, k[2] = {};
             weights(x, y, w);
+            const bool mask = R(0x8b04) >> (28 + s) & 1;
             for (int i = 0; i < 3; ++i) {
-                const double p = w[i] * v[i].w;
+                const double p = w[i] * (mask ? 1 : v[i].w);
                 k[0] += p * v[i].st[s][0], k[1] += p * v[i].st[s][1], d += p;
             }
             o[0] = k[0] / d, o[1] = k[1] / d;

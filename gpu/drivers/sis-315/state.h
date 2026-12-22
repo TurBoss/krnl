@@ -146,7 +146,8 @@ inline void texture_regs(const FbDev* dev, const pipe::TexBinding& b, uint32_t s
     const uint32_t wrap = wrap_bits(dev, s, t.target == PipeTexTarget::k1D);
     r.stage(stage, kTexCtl, tex_format(t.fmt) << 24 | wrap << 16 | (last - first) << 8 | sel);
     uint32_t filt = s.mag == abi::PipeFilter::kLinear ? kFiltMagLinear : 0u;
-    if (tnl::min_filter(s) == abi::PipeFilter::kLinear) filt |= kFiltMinLinear;
+    const bool mag_only = s.max_lod <= 0.0f; // the level of detail is clamped into magnification
+    if ((mag_only ? s.mag : tnl::min_filter(s)) == abi::PipeFilter::kLinear) filt |= kFiltMinLinear;
     if (last > first) filt |= (s.mip == abi::PipeMipFilter::kLinear ? kFiltMipLinear : kFiltMipNearest) | lod_bias(dev, s.lod_bias) << 5;
     r.stage(stage, kTexFilter, filt);
     r.stage(stage, kTexSize, Layout::dim(t.width, first) << 12 | Layout::dim(t.height, first));

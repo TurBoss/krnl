@@ -289,12 +289,6 @@ bool sis315_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
                 break;
             }
         }
-    if (w.stipple >= 0 && w.stages.n)
-        for (uint32_t i = 0; i < b.verts; ++i)
-            if (b.vertex(i).rhw * (projective ? b.tex(i, q_unit)[3] : 1.0f) != b.vertex(0).rhw * (projective ? b.tex(0, q_unit)[3] : 1.0f)) {
-                note(self, "polygon stipple with a perspective texture");
-                break;
-            }
 
     if (!end_2d(d) || !send_state(d, w.regs) || !q_room(d, kCacheClearDwords + 2u)) return false;
     cache_clear(d);
@@ -302,14 +296,14 @@ bool sis315_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     const bool ok = bursts(d, b.verts, w.vdw, kPrimTriangles, [&](uint32_t i) {
         const tnl::Vertex& v = b.vertex(i);
         const float q = projective ? b.tex(i, q_unit)[3] : 1.0f;
-        q_put(d, fm::bits(v.x - 0.5f)), q_put(d, fm::bits(v.y - 0.5f)), q_put(d, fm::bits(v.z)), q_put(d, fm::bits(stip && !w.stages.n ? 1.0f : v.rhw * q));
+        q_put(d, fm::bits(v.x - 0.5f)), q_put(d, fm::bits(v.y - 0.5f)), q_put(d, fm::bits(v.z)), q_put(d, fm::bits(v.rhw * q));
         q_put(d, v.argb);
         if (w.spec) q_put(d, v.spec);
         for (uint32_t s = 0; s < w.stages.n; ++s) {
             const float* t = b.tex(i, w.stages.unit[s]);
             q_put(d, fm::bits(t[0] / t[3])), q_put(d, fm::bits(t[1] / t[3]));
         }
-        if (stip) q_put(d, fm::bits(v.x / 32.0f)), q_put(d, fm::bits(v.y / 32.0f));
+        if (stip) q_put(d, fm::bits(v.x / 32.0f)), q_put(d, fm::bits(v.y / 32.0f)); // the mask stage interpolates without the divide
     });
     if (!ok) return pipe_decline(*self, "draw: the queue stopped");
     d.triangles += b.verts / 3u;
@@ -409,7 +403,7 @@ void sis315_caps(FbDev*, abi::PipeCaps& c) {
     c.blend_eqs = bit(abi::PipeBlendEq::kAdd) | bit(abi::PipeBlendEq::kSubtract) | bit(abi::PipeBlendEq::kMin) | bit(abi::PipeBlendEq::kMax);
     c.stencil_ops = 0xff;
     c.tex_wraps = bit(abi::PipeWrap::kRepeat) | bit(abi::PipeWrap::kMirroredRepeat) | bit(abi::PipeWrap::kClampToEdge) | bit(abi::PipeWrap::kClampToBorder);
-    c.fixed_flags = abi::kPipeFixedCrossbar | abi::kPipeFixedLogicOp | abi::kPipeFixedColorMask;
+    c.fixed_flags = abi::kPipeFixedCrossbar | abi::kPipeFixedLogicOp | abi::kPipeFixedColorMask | abi::kPipeFixedPolyStipple;
 }
 
 uint32_t sis315_fmt_caps(FbDev*, PipeFmt f) {
@@ -427,6 +421,7 @@ void sis315_init_pipe(FbDev& b) {
     b.pipe_zs_size = sis315_zs_size;
     b.pipe_clear = sis315_pipe_clear, b.pipe_blit = sis315_blit, b.draw_tris = sis315_draw_tris;
     b.hw_stencil = true;
+    // tnl_coord_min/max stay unlimited: the ICD sends vertices off the target (trace fbsize320240), no limit is known
 }
 
 } // namespace fb::sis315

@@ -80,8 +80,18 @@ void open_card() {
     S::sis315_init_pipe(b);
     g_rig.name = "315PRO", g_rig.dev = &b, g_rig.vram = &g_emu.vram, g_rig.units = S::kTexStages, g_rig.cube_levels = false, g_rig.any_level = true;
     g_rig.bias_below = g_rig.bias_above = 32, g_rig.z24_tolerance = 72; // E7M17 has 64 unorm24 steps below 1
+    g_rig.stipple4 = false;
     g_rig.caps = {}, b.pipe_caps(dev(), g_rig.caps);
     g_rig.open = [] { open_card(); }, g_rig.fragment = fragment, g_rig.old_hooks = nullptr;
+    // the stipple takes the stage after the user textures, which two textures leave none of; one environment colour
+    g_rig.scene = [](P::State& st, P::Fixed& f) {
+        const bool two = (f.unit[0].flags & abi::kPipeEnvEnable) && (f.unit[1].flags & abi::kPipeEnvEnable);
+        if (two && (st.rs.flags & abi::kPipeRsPolyStipple)) {
+            st.rs.flags &= ~abi::kPipeRsPolyStipple;
+            for (uint32_t& r : st.rs.poly_stipple) r = ~0u;
+        }
+        memcpy(f.unit[1].env.constant, f.unit[0].env.constant, sizeof(f.unit[0].env.constant));
+    };
     g_rig.finish = [] {
         S::sis315_wait_idle(dev());
         check(g_emu.clean(), "%s: caches not written back", g_where.c_str());
@@ -405,6 +415,7 @@ void test_icd_streams(const char* dir) {
 } // namespace
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
