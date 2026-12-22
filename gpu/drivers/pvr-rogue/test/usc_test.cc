@@ -472,10 +472,26 @@ void test_fragment_ir() {
                            gpu::shader::isrc(uv));
         op.unit = 0;
         op.target = gpu::shader::TexTarget::kCube;
+        // Cube map sampling compiles via enc_smp3d.
         mb.emit(gpu::shader::Op::kMov, gpu::shader::odst(out), gpu::shader::rsrc(t));
         usc::FragProgram pb{};
-        assert(!usc::compile_fragment(mb, pb));
-        assert(pb.why != nullptr);
+        assert(usc::compile_fragment(mb, pb));
+        assert(pb.uses_texture && pb.bytes > 0u);
+    }
+    // Unsupported integer sampler return type still declines cleanly.
+    {
+        gpu::shader::Module mi;
+        mi.stage = gpu::shader::Stage::kFragment;
+        const uint32_t uv = mi.input(gpu::shader::Sem::kTexCoord, 0);
+        const uint32_t out = mi.output(gpu::shader::Sem::kColor, 0);
+        mi.sampler(0, gpu::shader::TexTarget::k2D, gpu::shader::TexRet::kInt);
+        const uint32_t t = mi.temp();
+        auto& op = mi.emit(gpu::shader::Op::kTex, gpu::shader::rdst(t), gpu::shader::isrc(uv));
+        op.unit = 0; op.target = gpu::shader::TexTarget::k2D;
+        mi.emit(gpu::shader::Op::kMov, gpu::shader::odst(out), gpu::shader::rsrc(t));
+        usc::FragProgram pi{};
+        assert(!usc::compile_fragment(mi, pi));
+        assert(pi.why != nullptr);
     }
 
     // Fixed-function blend and colour mask are lowered into the fragment
@@ -711,6 +727,68 @@ void test_modern_usc_and_compute() {
         assert(cp.local_size[0] == 64u && cp.local_size[1] == 1u && cp.local_size[2] == 1u);
         assert(cp.uses_barrier && cp.shared_dwords > 0u);
         assert(cp.bytes > 0u && (cp.bytes & 15u) == 0u);
+    }
+    // Extended USC ISA: control flow (if/else/loop/break), int ALU, cmp/sel,
+    // derivatives (ddx/ddy), explicit LOD texture (txl), and storage images.
+    {
+        gpu::shader::Module mx;
+        mx.stage = gpu::shader::Stage::kFragment;
+        const uint32_t uv = mx.input(gpu::shader::Sem::kTexCoord, 0);
+        const uint32_t out = mx.output(gpu::shader::Sem::kColor, 0);
+        mx.sampler(0, gpu::shader::TexTarget::k3D, gpu::shader::TexRet::kFloat);
+        mx.image(0, gpu::shader::TexTarget::k2D, gpu::shader::TexRet::kFloat, true);
+        const uint32_t c0 = mx.imm_f(0.5f, 0.5f, 0.5f, 0.5f);
+        const uint32_t i1 = mx.imm_u(1u, 1u, 1u, 1u);
+        const uint32_t t0 = mx.temp(), t1 = mx.temp(), t2 = mx.temp(), cmp = mx.temp();
+        mx.emit(gpu::shader::Op::kDdx, gpu::shader::rdst(t0), gpu::shader::isrc(uv));
+        mx.emit(gpu::shader::Op::kDdy, gpu::shader::rdst(t1), gpu::shader::isrc(uv));
+        mx.emit(gpu::shader::Op::kSlt, gpu::shader::rdst(cmp), gpu::shader::rsrc(t0), gpu::shader::msrc(c0));
+        mx.emit(gpu::shader::Op::kIf, gpu::shader::Dst{}, gpu::shader::rsrc(cmp));
+        auto& txl = mx.emit(gpu::shader::Op::kTxl, gpu::shader::rdst(t2), gpu::shader::isrc(uv), gpu::shader::msrc(c0));
+        txl.unit = 0; txl.target = gpu::shader::TexTarget::k3D;
+        mx.emit(gpu::shader::Op::kElse, gpu::shader::Dst{});
+        mx.emit(gpu::shader::Op::kIAdd, gpu::shader::rdst(t2), gpu::shader::rsrc(t0), gpu::shader::msrc(i1));
+        mx.emit(gpu::shader::Op::kEndIf, gpu::shader::Dst{});
+        mx.emit(gpu::shader::Op::kLoop, gpu::shader::Dst{});
+        mx.emit(gpu::shader::Op::kBreak, gpu::shader::Dst{});
+        mx.emit(gpu::shader::Op::kEndLoop, gpu::shader::Dst{});
+        auto& st = mx.emit(gpu::shader::Op::kStImg, gpu::shader::Dst{}, gpu::shader::isrc(uv), gpu::shader::rsrc(t2));
+        st.unit = 0;
+        mx.emit(gpu::shader::Op::kSel, gpu::shader::odst(out), gpu::shader::rsrc(cmp), gpu::shader::rsrc(t2), gpu::shader::rsrc(t1));
+        assert(!mx.failed());
+
+        usc::FragProgram px{};
+        assert(usc::compile_fragment(mx, px));
+        assert(px.uses_control_flow && px.uses_texture && px.image_mask == 1u);
+        assert(px.bytes > 0u && (px.bytes & 15u) == 0u);
+    }
+    // Hardware vertex shader compilation + multi-stream PDS vertex fetch & stream-out.
+    {
+        gpu::shader::Module vs;
+        vs.stage = gpu::shader::Stage::kVertex;
+        const uint32_t pos_in = vs.input(gpu::shader::Sem::kGeneric, 0);
+        const uint32_t col_in = vs.input(gpu::shader::Sem::kGeneric, 1);
+        const uint32_t pos_out = vs.output(gpu::shader::Sem::kPosition, 0);
+        const uint32_t col_out = vs.output(gpu::shader::Sem::kColor, 0);
+        const uint32_t scale = vs.imm_f(2.0f, 2.0f, 1.0f, 1.0f);
+        vs.emit(gpu::shader::Op::kMul, gpu::shader::odst(pos_out), gpu::shader::isrc(pos_in), gpu::shader::msrc(scale));
+        vs.emit(gpu::shader::Op::kMov, gpu::shader::odst(col_out), gpu::shader::isrc(col_in));
+        assert(!vs.failed());
+
+        usc::VertProgram vp{};
+        assert(usc::compile_vertex(vs, vp));
+        assert(vp.input_dwords == 8u && vp.output_dwords == 8u);
+        assert(vp.bytes > 0u && (vp.bytes & 15u) == 0u);
+
+        pds::VertexAttr attrs[2]{};
+        attrs[0] = {0x4000010000ULL, 32u, 0u, 4u, 0u, 0u};
+        attrs[1] = {0x4000010000ULL, 32u, 16u, 4u, 4u, 0u};
+        const auto vf = pds::vertex_attrib_fetch(0x18000u, attrs, 2u, vp.temps);
+        assert(vf.data_words >= 10u && vf.code_words == 6u);
+
+        const auto so = pds::stream_out_program(0x4000020000ULL, 4096u, 8u);
+        assert(so.data_words == 4u && so.code_words == 2u);
+        assert(so.data[2] == 4096u && so.data[3] == 8u);
     }
 }
 

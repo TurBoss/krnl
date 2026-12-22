@@ -317,7 +317,7 @@ ifeq ($(ARCH),riscv64)
 # The boards share the HAL and add a board.cc
 BOARD_DIR := $(HAL_DIR)
 HAL_DIR   := hal/riscv64/common
-KRNL_BASE := $(if $(filter visionfive2 mangopi-mq-pro,$(PLATFORM)),0x48000000,$(if $(filter milkv-duos,$(PLATFORM)),0x80200000,0x80400000))
+KRNL_BASE := $(if $(filter spacemit-k3,$(PLATFORM)),0x102000000,$(if $(filter visionfive2 mangopi-mq-pro,$(PLATFORM)),0x48000000,$(if $(filter milkv-duos,$(PLATFORM)),0x80200000,0x80400000)))
 endif
 
 # VisionFive 2 I2C buses are enabled by default only for that board.
@@ -766,7 +766,7 @@ $(PINE_IMAGE): $(BUILD_DIR)/pine-a64-plus.itb $(BUILD_DIR)/boot.scr $(PINE_UBOOT
 	python3 scripts/mk-pine-sd.py $(PINE_UBOOT)/u-boot-sunxi-with-spl.bin $(BUILD_DIR)/pine-a64-plus.itb $(BUILD_DIR)/boot.scr $@
 endif
 
-ifeq ($(PLATFORM),mangopi-mq-pro)
+ifneq ($(filter mangopi-mq-pro spacemit-k3,$(PLATFORM)),)
 all: $(BUILD_DIR)/krnl.bin
 
 $(BUILD_DIR)/krnl.bin: $(TARGET)
@@ -862,6 +862,10 @@ else ifeq ($(ARCH),ia64)
 else ifeq ($(PLATFORM),mangopi-mq-pro)
 	@echo "Allwinner D1 / MangoPi MQ-Pro image: $(BUILD_DIR)/krnl.bin (load at $(KRNL_BASE))"
 	@echo "Boot from U-Boot via OpenSBI with the board's sun20i-d1-mangopi-mq-pro.dtb."
+	@exit 1
+else ifeq ($(PLATFORM),spacemit-k3)
+	@echo "SpacemiT K3 image: $(BUILD_DIR)/krnl.bin (load at $(KRNL_BASE))"
+	@echo "Boot from U-Boot via OpenSBI with k3-deepcomputing-fml13v05.dtb / k3-pico-itx.dtb."
 	@exit 1
 else ifeq ($(PLATFORM),visionfive2)
 	@echo "VisionFive 2 FIT image: $(BUILD_DIR)/vf2.itb"
@@ -2536,6 +2540,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_riva_riva_display.o \
 	$(USER_DIR)/fb_riva_riva_2d.o \
 	$(USER_DIR)/fb_riva_riva_3d.o \
+	$(USER_DIR)/fb_riva_riva_kelvin.o \
+	$(USER_DIR)/fb_riva_riva_tile.o \
+	$(USER_DIR)/fb_riva_riva_nv3.o \
+	$(USER_DIR)/fb_riva_riva_nv3_3d.o \
 	$(USER_DIR)/fb_3dlabs_glint.o \
 	$(USER_DIR)/fb_permedia.o \
 	$(USER_DIR)/fb_permedia_pm_display.o \
@@ -2553,6 +2561,14 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_mach64_mach64_display.o \
 	$(USER_DIR)/fb_mach64_mach64_2d.o \
 	$(USER_DIR)/fb_mach64_mach64_3d.o \
+	$(USER_DIR)/fb_unichrome.o \
+	$(USER_DIR)/fb_unichrome_unichrome_display.o \
+	$(USER_DIR)/fb_unichrome_unichrome_2d.o \
+	$(USER_DIR)/fb_unichrome_unichrome_3d.o \
+	$(USER_DIR)/fb_r128.o \
+	$(USER_DIR)/fb_r128_r128_display.o \
+	$(USER_DIR)/fb_r128_r128_2d.o \
+	$(USER_DIR)/fb_r128_r128_3d.o \
 	$(USER_DIR)/fb_i810.o \
 	$(USER_DIR)/fb_i810_i810_display.o \
 	$(USER_DIR)/fb_i810_i810_2d.o \
@@ -2914,6 +2930,22 @@ $(USER_DIR)/fb_mach64.o: gpu/drivers/ati-mach64/driver.cc $(MACH64_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_mach64_%.o: gpu/drivers/ati-mach64/%.cc $(MACH64_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+UNICHROME_HDRS := $(wildcard gpu/drivers/via-unichrome/*.h) $(wildcard gpu/drivers/via-common/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h gpu/drivers/common/vga_io.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/pci_client.h
+$(USER_DIR)/fb_unichrome.o: gpu/drivers/via-unichrome/driver.cc $(UNICHROME_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_unichrome_%.o: gpu/drivers/via-unichrome/%.cc $(UNICHROME_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+R128_HDRS := $(wildcard gpu/drivers/ati-rage128/*.h) gpu/drivers/amd-common/ddc_gpio.h gpu/drivers/amd-common/legacy_pll.h gpu/drivers/common/pm4.h gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h gpu/drivers/common/firmware.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_r128.o: gpu/drivers/ati-rage128/driver.cc $(R128_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_r128_%.o: gpu/drivers/ati-rage128/%.cc $(R128_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 

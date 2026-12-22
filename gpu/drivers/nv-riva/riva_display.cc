@@ -13,6 +13,8 @@ namespace fb::riva {
 
 namespace {
 
+modes::EdidInfo g_edid;
+
 // The VGA registers sit in three windows of BAR0: sequencer, graphics and miscellaneous in PRMVIO, CRTC and attributes
 // in PRMCIO, the DAC in PRMDIO
 uintptr_t vga_addr(uintptr_t off) {
@@ -23,11 +25,16 @@ uintptr_t vga_addr(uintptr_t off) {
 }
 uint8_t vga_in(void* ctx, uintptr_t off) { return r8(static_cast<RivaDev*>(ctx)->regs, vga_addr(off)); }
 void vga_out(void* ctx, uintptr_t off, uint8_t v) { w8(static_cast<RivaDev*>(ctx)->regs, vga_addr(off), v); }
+
+} // namespace
+
 vga::Io vga_of(RivaDev* d) {
     vga::Io io;
     io.ctx = d, io.in = vga_in, io.out = vga_out;
     return io;
 }
+
+namespace {
 
 // DDC on CR3E (read: SCL bit 2, SDA bit 3) and CR3F (write: SCL bit 5, SDA bit 4, bit 0 enables the outputs)
 void ddc_set(void* ctx, bool sda, bool scl) {
@@ -38,21 +45,27 @@ bool ddc_sda(void* ctx) { return vga_of(static_cast<RivaDev*>(ctx)).cr(0x3e) & 0
 bool ddc_scl(void* ctx) { return vga_of(static_cast<RivaDev*>(ctx)).cr(0x3e) & 0x04u; }
 constexpr i2c::BitBangOps kDdcOps = {ddc_set, ddc_sda, ddc_scl};
 
-modes::EdidInfo g_edid;
+} // namespace
 
-void unlock(const vga::Io& io, bool on) {
-    io.cr(0x1f, on ? 0x57 : 0x99);
+const modes::EdidInfo& riva_edid() { return g_edid; }
+
+// The extended registers: NV03 locks them with SR06, the others with CR1F
+void unlock(const RivaDev* d, const vga::Io& io, bool on) {
+    if (d->chipset == 0x03) io.sr(0x06, on ? 0x57 : 0x99);
+    else io.cr(0x1f, on ? 0x57 : 0x99);
     if (on) io.unlock_crtc();
 }
 
 void read_edid(RivaDev* d) {
     const vga::Io io = vga_of(d);
-    unlock(io, true);
+    unlock(d, io, true);
     i2c::BitBang ddc;
     edid_ddc_init(ddc, &kDdcOps, d, "riva DDC");
     if (!edid_read_all(ddc.ad, d->edid) || !modes::edid_parse(d->edid.data(), d->edid.size(), g_edid) || !g_edid.valid) return;
     d->base.edid_data = d->edid.data(), d->base.edid_len = d->edid.size();
 }
+
+namespace {
 
 uint32_t max_clock(const RivaDev* d) { return d->chipset == 0x04 ? 250000 : d->chipset == 0x05 ? 300000 : 350000; }
 
@@ -117,6 +130,8 @@ Arb arb_nv10(int64_t pclk, int64_t mclk, int64_t nvclk, int64_t bpp, uint32_t cf
     return {burst, static_cast<uint32_t>(clwm) >> 3, valid};
 }
 
+} // namespace
+
 void load_palette(const vga::Io& io, uint32_t depth) {
     io.wr(vga::kPelMask, 0xff);
     io.wr(vga::kDacWIdx, 0);
@@ -125,8 +140,6 @@ void load_palette(const vga::Io& io, uint32_t depth) {
         io.wr(vga::kDacData, static_cast<uint8_t>(c >> 16)), io.wr(vga::kDacData, static_cast<uint8_t>(c >> 8)), io.wr(vga::kDacData, static_cast<uint8_t>(c));
     }
 }
-
-} // namespace
 
 // Closest VPLL as CalcVClock searches it, with N rounded both ways: VCO 128 to 350 MHz, M by crystal, P 0 to 4; returns
 // the clock it gives
@@ -172,7 +185,7 @@ bool riva_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t dep
     const uint8_t extra = b(c.vtotal, 11, 0) | b(c.vdisplay, 11, 2) | b(c.vsync_start, 11, 4) | b(c.vblank_start, 11, 6);
 
     const vga::Io io = vga_of(d);
-    unlock(io, true);
+    unlock(d, io, true);
     io.seq_reset(true);
     io.misc(c.misc);
     static constexpr uint8_t kSeq[5] = {0x00, 0x01, 0x0f, 0x00, 0x0e};

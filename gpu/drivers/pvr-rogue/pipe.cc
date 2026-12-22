@@ -102,10 +102,19 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
     const P::Texture& t = tb.tex;
     const P::Sampler& smp = tb.samp;
     const bool rect = t.target == abi::PipeTexTarget::kRect;
-    if ((t.target != abi::PipeTexTarget::k2D && !rect) || t.samples != 1u ||
-        t.levels == 0u || t.levels > 15u || t.depth != 1u || t.first_layer != 0u ||
-        gpu::pipe::view_layers(t) != 1u || t.tiling != 0u || t.driver_zs ||
+    const bool is_1d = t.target == abi::PipeTexTarget::k1D;
+    const bool is_3d = t.target == abi::PipeTexTarget::k3D;
+    const bool is_cube = t.target == abi::PipeTexTarget::kCube;
+    const bool is_arr = t.target == abi::PipeTexTarget::k2DArray;
+    const bool is_2d = t.target == abi::PipeTexTarget::k2D || rect;
+    if ((!is_2d && !is_1d && !is_3d && !is_cube && !is_arr) ||
+        t.samples == 0u || t.samples > 4u ||
+        t.levels == 0u || t.levels > 15u || t.tiling != 0u || t.driver_zs ||
         t.driver_layout) {
+        why = "texture layout or format";
+        return false;
+    }
+    if (is_2d && (t.depth != 1u || t.first_layer != 0u || gpu::pipe::view_layers(t) != 1u)) {
         why = "texture layout or format";
         return false;
     }
@@ -210,6 +219,31 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
         hw_fmt = pvr::rogue::kTexFmtF32F32F32F32;
         alpha_msb = true;
         break;
+    // Block-compressed formats (BC1-7, ETC2/EAC).
+    case abi::PipeFmt::kBc1Unorm:  hw_fmt = pvr::rogue::kTexFmtBc1; alpha_msb = true; break;
+    case abi::PipeFmt::kBc1Srgb:   hw_fmt = pvr::rogue::kTexFmtBc1; gamma = pvr::rogue::kTexGammaSrgb; alpha_msb = true; break;
+    case abi::PipeFmt::kBc2Unorm:  hw_fmt = pvr::rogue::kTexFmtBc2; alpha_msb = true; break;
+    case abi::PipeFmt::kBc2Srgb:   hw_fmt = pvr::rogue::kTexFmtBc2; gamma = pvr::rogue::kTexGammaSrgb; alpha_msb = true; break;
+    case abi::PipeFmt::kBc3Unorm:  hw_fmt = pvr::rogue::kTexFmtBc3; alpha_msb = true; break;
+    case abi::PipeFmt::kBc3Srgb:   hw_fmt = pvr::rogue::kTexFmtBc3; gamma = pvr::rogue::kTexGammaSrgb; alpha_msb = true; break;
+    case abi::PipeFmt::kBc4Unorm:  hw_fmt = pvr::rogue::kTexFmtBc4U; phys[1] = phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne; break;
+    case abi::PipeFmt::kBc4Snorm:  hw_fmt = pvr::rogue::kTexFmtBc4S; phys[1] = phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne; break;
+    case abi::PipeFmt::kBc5Unorm:  hw_fmt = pvr::rogue::kTexFmtBc5U; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne; break;
+    case abi::PipeFmt::kBc5Snorm:  hw_fmt = pvr::rogue::kTexFmtBc5S; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne; break;
+    case abi::PipeFmt::kBc6hUfloat: hw_fmt = pvr::rogue::kTexFmtBc6hU; phys[3] = pvr::rogue::kTexSwizOne; break;
+    case abi::PipeFmt::kBc6hSfloat: hw_fmt = pvr::rogue::kTexFmtBc6hS; phys[3] = pvr::rogue::kTexSwizOne; break;
+    case abi::PipeFmt::kBc7Unorm:  hw_fmt = pvr::rogue::kTexFmtBc7; alpha_msb = true; break;
+    case abi::PipeFmt::kBc7Srgb:   hw_fmt = pvr::rogue::kTexFmtBc7; gamma = pvr::rogue::kTexGammaSrgb; alpha_msb = true; break;
+    case abi::PipeFmt::kEtc2Rgb8Unorm:  hw_fmt = pvr::rogue::kTexFmtEtc2Rgb; phys[3] = pvr::rogue::kTexSwizOne; break;
+    case abi::PipeFmt::kEtc2Rgb8Srgb:   hw_fmt = pvr::rogue::kTexFmtEtc2Rgb; gamma = pvr::rogue::kTexGammaSrgb; phys[3] = pvr::rogue::kTexSwizOne; break;
+    case abi::PipeFmt::kEtc2Rgb8A1Unorm: hw_fmt = pvr::rogue::kTexFmtEtc2PunchthroughA; alpha_msb = true; break;
+    case abi::PipeFmt::kEtc2Rgb8A1Srgb:  hw_fmt = pvr::rogue::kTexFmtEtc2PunchthroughA; gamma = pvr::rogue::kTexGammaSrgb; alpha_msb = true; break;
+    case abi::PipeFmt::kEtc2Rgba8Unorm: hw_fmt = pvr::rogue::kTexFmtEtc2Rgba; alpha_msb = true; break;
+    case abi::PipeFmt::kEtc2Rgba8Srgb:  hw_fmt = pvr::rogue::kTexFmtEtc2Rgba; gamma = pvr::rogue::kTexGammaSrgb; alpha_msb = true; break;
+    case abi::PipeFmt::kEacR11Unorm:    hw_fmt = pvr::rogue::kTexFmtEacR11U; phys[1] = phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne; break;
+    case abi::PipeFmt::kEacR11Snorm:    hw_fmt = pvr::rogue::kTexFmtEacR11S; phys[1] = phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne; break;
+    case abi::PipeFmt::kEacRg11Unorm:   hw_fmt = pvr::rogue::kTexFmtEacRg11U; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne; break;
+    case abi::PipeFmt::kEacRg11Snorm:   hw_fmt = pvr::rogue::kTexFmtEacRg11S; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne; break;
     default:
         why = "texture layout or format";
         return false;
@@ -299,14 +333,30 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
     }
     ts = {};
     ts.enabled = true;
-    ts.image_word0 = pvr::rogue::tex_image_word0(base_w, base_h, hw_fmt,
-                                                 swiz[0], swiz[1], swiz[2], swiz[3],
-                                                 0u, 0u, gamma);
-    ts.image_word1 = pvr::rogue::tex_image_word1(stride_px, base_gva, alpha_msb,
-                                                 mip_levels, t.levels > 1u);
+    const uint32_t hw_samples = pvr::rogue::isp_aa_mode(t.samples);
+    if (is_1d || is_3d || is_cube || is_arr) {
+        const uint32_t ttype = is_1d ? pvr::rogue::kTexType1D
+                             : is_3d ? pvr::rogue::kTexType3D
+                             : is_cube ? pvr::rogue::kTexTypeCube
+                             : pvr::rogue::kTexType2D;
+        const uint32_t depth_or_layers = is_3d ? t.depth : gpu::pipe::view_layers(t);
+        ts.image_word0 = pvr::rogue::tex_image_word0_typed(
+            ttype, base_w, base_h, hw_fmt,
+            swiz[0], swiz[1], swiz[2], swiz[3], 0u, hw_samples, gamma);
+        ts.image_word1 = pvr::rogue::tex_image_word1_layered(
+            base_gva, depth_or_layers, mip_levels, base, alpha_msb, t.levels > 1u);
+    } else {
+        ts.image_word0 = pvr::rogue::tex_image_word0(base_w, base_h, hw_fmt,
+                                                     swiz[0], swiz[1], swiz[2], swiz[3],
+                                                     0u, hw_samples, gamma);
+        ts.image_word1 = pvr::rogue::tex_image_word1(stride_px, base_gva, alpha_msb,
+                                                     mip_levels, t.levels > 1u);
+    }
+    uint32_t wrap_w = pvr::rogue::kTexWrapClampToEdge;
+    (void)map_tex_wrap(smp.wrap[2], wrap_w);
     ts.sampler_word0 = pvr::rogue::tex_sampler_word0(
         tex_dadjust(smp.lod_bias), minlod, maxlod, mag, min, mipfilter, wrap_u, wrap_v,
-        0u, 0u, cmp_func, false, false, rect, anisoctl);
+        wrap_w, 0u, cmp_func, false, false, rect, anisoctl);
     ts.sampler_word1 = 0u;
     return true;
 }
@@ -354,6 +404,72 @@ struct ScreenCopy {
     uint32_t width = 0, height = 0, pitch = 0;
 };
 ScreenCopy g_screen{};
+
+struct RogueQuery {
+    bool used = false;
+    bool active = false;
+    abi::PipeQueryType type = abi::PipeQueryType::kSamplesPassed;
+    uint16_t slot = 0;
+    uint64_t accum = 0;
+};
+
+RogueQuery g_queries[pvr::rogue::raster::kMaxOcQuerySlots]{};
+RogueQuery* g_active_ocq = nullptr;
+
+P::Query* hook_query_create(fb::FbDev*, abi::PipeQueryType type, uint32_t) {
+    if (type != abi::PipeQueryType::kSamplesPassed && type != abi::PipeQueryType::kFence)
+        return nullptr;
+    for (uint16_t i = 0; i < pvr::rogue::raster::kMaxOcQuerySlots; ++i) {
+        if (!g_queries[i].used) {
+            g_queries[i] = {};
+            g_queries[i].used = true;
+            g_queries[i].type = type;
+            g_queries[i].slot = i;
+            return reinterpret_cast<P::Query*>(&g_queries[i]);
+        }
+    }
+    return nullptr;
+}
+
+void hook_query_destroy(fb::FbDev*, P::Query* pq) {
+    if (!pq) return;
+    auto* q = reinterpret_cast<RogueQuery*>(pq);
+    if (g_active_ocq == q) g_active_ocq = nullptr;
+    q->used = false;
+    q->active = false;
+}
+
+bool hook_query_begin(fb::FbDev*, P::Query* pq) {
+    if (!pq) return false;
+    auto* q = reinterpret_cast<RogueQuery*>(pq);
+    q->active = true;
+    if (q->type == abi::PipeQueryType::kSamplesPassed) {
+        pvr::rogue::raster::reset_ocquery(q->slot);
+        g_active_ocq = q;
+    }
+    return true;
+}
+
+bool hook_query_end(fb::FbDev*, P::Query* pq) {
+    if (!pq) return false;
+    auto* q = reinterpret_cast<RogueQuery*>(pq);
+    if (q->type == abi::PipeQueryType::kSamplesPassed) {
+        if (g_active_ocq == q) g_active_ocq = nullptr;
+        q->accum += pvr::rogue::raster::read_ocquery(q->slot);
+    } else if (q->type == abi::PipeQueryType::kFence) {
+        q->accum = 1u;
+    }
+    q->active = false;
+    return true;
+}
+
+fb::QueryState hook_query_result(fb::FbDev*, P::Query* pq, bool, uint64_t& value) {
+    if (!pq) return fb::QueryState::kLost;
+    auto* q = reinterpret_cast<RogueQuery*>(pq);
+    if (pvr::rogue::rt::lost()) return fb::QueryState::kLost;
+    value = q->accum;
+    return fb::QueryState::kReady;
+}
 
 bool build_copy_program(pvr::rogue::usc::FragProgram& out) {
     gpu::shader::Module tm;
@@ -468,12 +584,23 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
     };
     if (!pvr::rogue::raster::ready()) return decline("raster runtime not ready");
     if (!st.fs_ir || !st.vs || !st.fs) return decline("no shader stages");
-    if (st.ncolor != 1u) return decline("multiple render targets");
+    if (st.ncolor == 0u || st.ncolor > pvr::rogue::usc::kMaxColorTargets)
+        return decline("multiple render targets");
     const P::Surface& s = st.color[0];
     uint64_t gva = 0;
     if (!draw_target_va(s, gva)) return decline("target layout or format");
+    uint64_t extra_gvas[pvr::rogue::usc::kMaxColorTargets - 1u]{};
+    for (uint32_t t = 1u; t < st.ncolor; ++t) {
+        const P::Surface& es = st.color[t];
+        if (es.width != s.width || es.height != s.height)
+            return decline("MRT target size mismatch");
+        if (!draw_target_va(es, extra_gvas[t - 1u]))
+            return decline("MRT target layout or format");
+    }
     const P::Blend& b = st.blend[0];
     if (b.logic) return decline("blending or colour mask");
+    if (st.ncolor > 1u && (b.enable || (b.color_mask & 0xfu) != 0xfu))
+        return decline("MRT blending not supported");
     pvr::rogue::usc::FragBlend fb{};
     fb.color_mask = b.color_mask & 0xfu;
     if (b.enable) {
@@ -500,6 +627,24 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
     if (st.stencil.valid()) return decline("separate stencil target");
     pvr::rogue::raster::Target tgt{gva, s.width, s.height, s.pitch,
                                    s.fmt == abi::PipeFmt::kB8G8R8A8Unorm};
+    tgt.num_targets = st.ncolor;
+    for (uint32_t t = 1u; t < st.ncolor; ++t) {
+        tgt.extra_targets[t - 1u].gpu_va = extra_gvas[t - 1u];
+        tgt.extra_targets[t - 1u].pitch = st.color[t].pitch;
+        tgt.extra_targets[t - 1u].bgra = st.color[t].fmt == abi::PipeFmt::kB8G8R8A8Unorm;
+    }
+    if ((st.rs.flags & abi::kPipeRsOffsetFill) &&
+        (st.rs.offset_factor != 0.0f || st.rs.offset_units != 0.0f)) {
+        tgt.depth_bias_en = true;
+        tgt.depth_bias_factor = st.rs.offset_factor;
+        tgt.depth_bias_units = st.rs.offset_units;
+        tgt.depth_bias_clamp = st.rs.offset_clamp;
+    }
+    if (st.count_samples && g_active_ocq) {
+        tgt.vis_test = true;
+        tgt.vis_bool = false;
+        tgt.vis_reg = g_active_ocq->slot;
+    }
     if (st.ds.depth_test || st.ds.stencil) {
         uint64_t zgva = 0, zbytes = 0;
         pvr::rogue::raster::DepthFormat zfmt = pvr::rogue::raster::DepthFormat::kNone;
@@ -852,6 +997,89 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
     return Result::kSubmitted;
 }
 
+bool hook_blit(fb::FbDev*, const P::Surface& dst, const P::Rect& dr,
+               const P::Surface& src, const P::Rect& sr, abi::PipeFilter filter,
+               bool mirror_x, bool mirror_y) {
+    if (!pvr::rogue::raster::ready()) return false;
+    if (dr.w == 0u || dr.h == 0u || sr.w == 0u || sr.h == 0u) return true;
+    // Decline potentially overlapping in-place blits (fall back to CPU).
+    if (dst.mem.vram == src.mem.vram) return false;
+    uint64_t dst_gva = 0u;
+    if (!draw_target_va(dst, dst_gva)) return false;
+
+    // Build a temporary TexBinding from `src` to reuse full Rogue format/swizzle mapping.
+    P::TexBinding tb{};
+    tb.tex.mem = src.mem;
+    tb.tex.fmt = src.fmt;
+    tb.tex.target = src.target;
+    tb.tex.width = src.width;
+    tb.tex.height = src.height;
+    tb.tex.depth = 1u;
+    tb.tex.levels = 1u;
+    tb.tex.samples = src.samples;
+    tb.tex.pitch = src.pitch;
+    tb.tex.tiling = src.tiling;
+    tb.tex.driver_zs = src.driver_zs;
+    tb.tex.swizzle[0] = abi::kPipeSwzR;
+    tb.tex.swizzle[1] = abi::kPipeSwzG;
+    tb.tex.swizzle[2] = abi::kPipeSwzB;
+    tb.tex.swizzle[3] = abi::kPipeSwzA;
+    tb.samp.min = filter;
+    tb.samp.mag = filter;
+    tb.samp.mip = abi::PipeMipFilter::kNone;
+    tb.samp.wrap[0] = abi::PipeWrap::kClampToEdge;
+    tb.samp.wrap[1] = abi::PipeWrap::kClampToEdge;
+    tb.samp.max_aniso = 1u;
+    tb.samp.compare = abi::kPipeNone;
+
+    pvr::rogue::raster::TextureState ts{};
+    const char* why = nullptr;
+    if (!make_texture_state(tb, ts, why)) return false;
+
+    static pvr::rogue::usc::FragProgram blit_frag{};
+    static bool blit_compiled = false;
+    if (!blit_compiled) blit_compiled = build_copy_program(blit_frag);
+    if (!blit_compiled) return false;
+
+    const float dx0 = static_cast<float>(dr.x) - 0.5f;
+    const float dy0 = static_cast<float>(dr.y) - 0.5f;
+    const float dx1 = static_cast<float>(dr.x + dr.w) - 0.5f;
+    const float dy1 = static_cast<float>(dr.y + dr.h) - 0.5f;
+    const float inv_sw = 1.0f / static_cast<float>(src.width);
+    const float inv_sh = 1.0f / static_cast<float>(src.height);
+    float u0 = static_cast<float>(sr.x) * inv_sw;
+    float u1 = static_cast<float>(sr.x + sr.w) * inv_sw;
+    float v0 = static_cast<float>(sr.y) * inv_sh;
+    float v1 = static_cast<float>(sr.y + sr.h) * inv_sh;
+    if (mirror_x) { const float t = u0; u0 = u1; u1 = t; }
+    if (mirror_y) { const float t = v0; v0 = v1; v1 = t; }
+
+    gpu::sw::RasterVertex qv[6]{};
+    const float pos[6][2] = {{dx0, dy0}, {dx1, dy0}, {dx1, dy1},
+                             {dx1, dy1}, {dx0, dy1}, {dx0, dy0}};
+    const float uv[6][2]  = {{u0, v0}, {u1, v0}, {u1, v1},
+                             {u1, v1}, {u0, v1}, {u0, v0}};
+    for (uint32_t i = 0; i < 6u; ++i) {
+        qv[i].x = pos[i][0];
+        qv[i].y = pos[i][1];
+        qv[i].z = 0.5f;
+        qv[i].inv_w = 1.0f;
+        qv[i].value[0] = uv[i][0];
+        qv[i].value[1] = uv[i][1];
+        qv[i].value[2] = 0.0f;
+        qv[i].value[3] = 1.0f;
+    }
+
+    pvr::rogue::raster::Target tgt{dst_gva, dst.width, dst.height, dst.pitch,
+                                   dst.fmt == abi::PipeFmt::kB8G8R8A8Unorm};
+    tgt.clip_x = dr.x;
+    tgt.clip_y = dr.y;
+    tgt.clip_w = dr.w;
+    tgt.clip_h = dr.h;
+    tgt.tex[0] = ts;
+    return pvr::rogue::raster::submit(tgt, blit_frag, qv, 6u);
+}
+
 bool hook_flush(fb::FbDev*, bool) {
     pvr::rogue::rt::wait_idle();
     return true;
@@ -880,9 +1108,15 @@ void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
     c.level          = static_cast<uint32_t>(abi::PipeLevel::kSm3);
     c.hw_level       = c.level;
     c.features       = abi::kPipeFeatHw | abi::kPipeFeatFallback |
-                       abi::kPipeFeatNpot | abi::kPipeFeatTexFloat |
-                       abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb |
-                       abi::kPipeFeatShadow;
+                       abi::kPipeFeatFlowControl | abi::kPipeFeatInteger |
+                       abi::kPipeFeatNpot | abi::kPipeFeatTex3d |
+                       abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
+                       abi::kPipeFeatTexFloat | abi::kPipeFeatTexCompressed |
+                       abi::kPipeFeatTexRgtc | abi::kPipeFeatDepthFloat |
+                       abi::kPipeFeatSrgb | abi::kPipeFeatShadow |
+                       abi::kPipeFeatStreamOut;
+    c.features2      = abi::kPipeFeat2TexBptc | abi::kPipeFeat2TexEtc2;
+    c.max_xfb_components = 64u;
     c.max_tex_size   = has_8k ? 8192u : 4096u;
     c.max_tex3d_size = 2048u;
     c.max_cube_size  = has_8k ? 8192u : 4096u;
@@ -897,7 +1131,8 @@ void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
     c.max_aniso      = 16u;
     c.max_point_size = 0x42800000u; // 64.0f
     c.max_line_width = 0x41800000u; // 16.0f
-    c.sample_counts  = 1u;
+    c.samples_bits   = 32u;
+    c.sample_counts  = (1u << 1u) | (1u << 2u) | (1u << 4u);
     if (pvr::rogue::cdm::ready()) {
         c.features            |= abi::kPipeFeatCompute;
         c.max_cs_threads       = pvr::rogue::cdm::kMaxWorkgroupInvocations;
@@ -906,7 +1141,7 @@ void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
         c.max_cs_size_z        = 64u;
         c.max_cs_shared        = 16384u;
         c.max_cs_storage_bufs  = 8u;
-        c.max_cs_images        = 0u;
+        c.max_cs_images        = 4u;
     }
 }
 
@@ -933,6 +1168,30 @@ uint32_t hook_fmt_caps(fb::FbDev*, abi::PipeFmt fmt) {
     case abi::PipeFmt::kR16G16B16A16Float:
     case abi::PipeFmt::kR16G16B16A16Unorm:
     case abi::PipeFmt::kR32G32B32A32Float:
+    case abi::PipeFmt::kBc1Unorm:
+    case abi::PipeFmt::kBc1Srgb:
+    case abi::PipeFmt::kBc2Unorm:
+    case abi::PipeFmt::kBc2Srgb:
+    case abi::PipeFmt::kBc3Unorm:
+    case abi::PipeFmt::kBc3Srgb:
+    case abi::PipeFmt::kBc4Unorm:
+    case abi::PipeFmt::kBc4Snorm:
+    case abi::PipeFmt::kBc5Unorm:
+    case abi::PipeFmt::kBc5Snorm:
+    case abi::PipeFmt::kBc6hUfloat:
+    case abi::PipeFmt::kBc6hSfloat:
+    case abi::PipeFmt::kBc7Unorm:
+    case abi::PipeFmt::kBc7Srgb:
+    case abi::PipeFmt::kEtc2Rgb8Unorm:
+    case abi::PipeFmt::kEtc2Rgb8Srgb:
+    case abi::PipeFmt::kEtc2Rgb8A1Unorm:
+    case abi::PipeFmt::kEtc2Rgb8A1Srgb:
+    case abi::PipeFmt::kEtc2Rgba8Unorm:
+    case abi::PipeFmt::kEtc2Rgba8Srgb:
+    case abi::PipeFmt::kEacR11Unorm:
+    case abi::PipeFmt::kEacR11Snorm:
+    case abi::PipeFmt::kEacRg11Unorm:
+    case abi::PipeFmt::kEacRg11Snorm:
         return abi::kFmtCapFilter | abi::kFmtCapTexture;
     case abi::PipeFmt::kZ24UnormS8Uint:
     case abi::PipeFmt::kZ32Float:
@@ -1043,11 +1302,17 @@ void pipe_attach(fb::FbDev& display) {
     display.pipe_raster        = hook_raster;
     display.pipe_raster_clear  = hook_clear;
     display.pipe_raster_flush  = hook_flush;
+    display.pipe_blit          = hook_blit;
     display.pipe_resolve_host  = hook_resolve;
     display.pipe_discard_host  = hook_discard;
     display.pipe_compute_host  = true;
     display.pipe_dispatch_supported = hook_dispatch_supported;
     display.pipe_dispatch      = hook_dispatch;
+    display.pipe_query_create  = hook_query_create;
+    display.pipe_query_destroy = hook_query_destroy;
+    display.pipe_query_begin   = hook_query_begin;
+    display.pipe_query_end     = hook_query_end;
+    display.pipe_query_result  = hook_query_result;
     display.hw_sys_take        = hook_sys_take;
     display.hw_sys_give        = hook_sys_give;
     display.hw_sys_map         = hook_sys_map;

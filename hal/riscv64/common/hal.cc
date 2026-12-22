@@ -132,7 +132,52 @@ hal::BootModule g_boot_modules[hal::kMaxBootModules];
 uintptr_t plic_enable_word(uint32_t irq) { return phys_ptr(g_hw.plic_base + 0x2000 + g_hw.plic_context * 0x80 + (irq / 32) * 4); }
 uintptr_t plic_context_regs() { return phys_ptr(g_hw.plic_base + 0x200000 + g_hw.plic_context * 0x1000); } // threshold, claim
 
+// RISC-V AIA (APLIC + S-mode IMSIC) support (SpacemiT K3, etc.).
+inline void imsic_csr_write(uint64_t sel, uint64_t val) {
+    asm volatile("csrw 0x150, %0\ncsrw 0x151, %1" :: "r"(sel), "r"(val) : "memory");
+}
+inline uint64_t imsic_csr_read(uint64_t sel) {
+    uint64_t val = 0;
+    asm volatile("csrw 0x150, %1\ncsrr %0, 0x151" : "=r"(val) : "r"(sel) : "memory");
+    return val;
+}
+void imsic_init_hart() {
+    if (!g_hw.aplic_base || !g_hw.aplic_msi) return;
+    imsic_csr_write(0x70u, 1u); // EIDELIVERY = 1 (enable delivery)
+    imsic_csr_write(0x72u, 0u); // EITHRESHOLD = 0 (accept all priorities)
+}
+void aplic_init() {
+    if (!g_hw.aplic_base) return;
+    auto* const aplic = reinterpret_cast<volatile uint32_t*>(phys_ptr(g_hw.aplic_base));
+    if (g_hw.aplic_msi) {
+        aplic[0] = (1u << 8u) | (1u << 2u); // domaincfg: IE=1, DM=1 (MSI mode)
+        imsic_init_hart();
+    } else {
+        aplic[0] = (1u << 8u); // domaincfg: IE=1, DM=0 (direct mode)
+        auto* const idc = reinterpret_cast<volatile uint32_t*>(phys_ptr(g_hw.aplic_base + 0x4000u + g_hw.boot_hart_idx * 0x20u));
+        idc[0] = 1u; // idelivery = 1
+        idc[2] = 0u; // ithreshold = 0
+    }
+    asm volatile("fence iorw, iorw" ::: "memory");
+}
+
 bool irq_enable(hal::IrqId irq) {
+    if (g_hw.aplic_base) {
+        if (irq == 0 || irq > g_hw.aplic_irqs) return false;
+        auto* const aplic = reinterpret_cast<volatile uint32_t*>(phys_ptr(g_hw.aplic_base));
+        aplic[irq] = 4u; // sourcecfg[irq] = LEVEL1 (active-high level)
+        if (g_hw.aplic_msi) {
+            // target[irq]: hart_index in bits 31:18, EIID in bits 10:0.
+            aplic[(0x3000u / 4u) + irq] = (g_hw.boot_hart_idx << 18u) | (irq & 0x7ffu);
+            const uint64_t eie_sel = 0xC0u + (irq / 64u) * 2u; // RV64 EIE[2*k]
+            imsic_csr_write(eie_sel, imsic_csr_read(eie_sel) | (1ULL << (irq % 64u)));
+        } else {
+            aplic[(0x3000u / 4u) + irq] = (g_hw.boot_hart_idx << 18u) | 1u; // IPRIO = 1
+        }
+        aplic[0x1EDCu / 4u] = irq; // setienum
+        asm volatile("fence iorw, iorw" ::: "memory");
+        return true;
+    }
     if (irq == 0 || irq > g_hw.plic_irqs) return false;
     *reinterpret_cast<volatile uint32_t*>(phys_ptr(g_hw.plic_base + irq * 4)) = 1;
     *reinterpret_cast<volatile uint32_t*>(plic_enable_word(irq)) |= (1u << (irq % 32));
@@ -1004,15 +1049,30 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
     }
 
     if (frame->scause == kScauseSExt) {
-        auto* claim = reinterpret_cast<volatile uint32_t*>(plic_context_regs() + 4);
-        const uint32_t irq = *claim;
-        if (irq != 0) {
-            // Complete before masking: T-Head C900 PLIC ignores completion of a disabled IRQ.
-            *claim = irq;
-            // Mask level-triggered IRQ until user driver clears device & calls kIrqWait.
-            *reinterpret_cast<volatile uint32_t*>(plic_enable_word(irq)) &= ~(1u << (irq % 32));
+        uint32_t irq = 0;
+        if (g_hw.aplic_base) {
+            auto* const aplic = reinterpret_cast<volatile uint32_t*>(phys_ptr(g_hw.aplic_base));
+            if (g_hw.aplic_msi) {
+                uint64_t topei = 0;
+                asm volatile("csrrwi %0, 0x15c, 0" : "=r"(topei)); // stopei atomic claim
+                irq = static_cast<uint32_t>((topei >> 16u) & 0x7ffu);
+            } else {
+                auto* const idc = reinterpret_cast<volatile uint32_t*>(
+                    phys_ptr(g_hw.aplic_base + 0x4000u + g_hw.boot_hart_idx * 0x20u));
+                irq = (idc[7] >> 16u) & 0x3ffu; // claimi
+            }
+            if (irq != 0) aplic[0x1FDCu / 4u] = irq; // clrienum until user driver calls kIrqWait
         } else {
-            *claim = irq;
+            auto* claim = reinterpret_cast<volatile uint32_t*>(plic_context_regs() + 4);
+            irq = *claim;
+            if (irq != 0) {
+                // Complete before masking: T-Head C900 PLIC ignores completion of a disabled IRQ.
+                *claim = irq;
+                // Mask level-triggered IRQ until user driver clears device & calls kIrqWait.
+                *reinterpret_cast<volatile uint32_t*>(plic_enable_word(irq)) &= ~(1u << (irq % 32));
+            } else {
+                *claim = irq;
+            }
         }
         if (irq != 0 && g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
         if (from_user && me.task) *frame = *me.task;
@@ -1068,6 +1128,7 @@ extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
     if (g_vlenb && vector_width() != g_vlenb) halt();
 
     // The secondary waits for the boot hart's ping before its first task.
+    imsic_init_hart();
     asm volatile("csrs sie, %0" : : "r"(kSieSsie) : "memory");
     asm volatile("csrw scounteren, %0" : : "r"(2UL));
     cpu->entry(cpu->id);
@@ -1085,6 +1146,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         g_hw.thead_mae = (sxstatus & (1ULL << 21)) != 0;
     }
     init_mmu();
+    aplic_init();
     riscv::BootFb boot_fb{};
     if (riscv::kBoard.framebuffer) (void)riscv::kBoard.framebuffer(g_mem, boot_fb);
     if (boot_fb.note) for (const char* p = boot_fb.note; *p; ++p) console_putc(*p);

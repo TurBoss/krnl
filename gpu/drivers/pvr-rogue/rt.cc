@@ -62,6 +62,8 @@ struct Runtime {
     uint32_t clears = 0;
     uint32_t clear_failures = 0;
     uint32_t clear_retries = 0;
+    bool cdm_ctx_ready = false;
+    uint32_t cdm_ufo_seq = 0;
 };
 
 Runtime g_rt{};
@@ -113,6 +115,8 @@ bool flush_cached_range(abi::IoRing& ring, const void* va, size_t bytes) {
 }
 
 uint32_t aux_fw(uint32_t off) {
+    if (g_rt.dev && g_rt.dev->fw_proc == FwProcessor::kRiscv)
+        return fw::riscv_fw_addr(fw::kAuxHeapOffset + off, true);
     return fw::kMipsHeapBase + fw::kAuxHeapOffset + off;
 }
 
@@ -766,6 +770,129 @@ bool submit_clear_rgba8(uint64_t gpu_va, uint32_t width, uint32_t height,
 uint32_t clear_count() { return g_rt.clears; }
 uint32_t clear_failure_count() { return g_rt.clear_failures; }
 uint32_t clear_retry_count() { return g_rt.clear_retries; }
+
+bool submit_cdm(uint64_t ctrl_stream_va, uint32_t flags) {
+    if (!g_rt.ready || g_rt.hw_lost || !ctrl_stream_va) return false;
+    if ((ctrl_stream_va & 3u) != 0u || (ctrl_stream_va >> 40) != 0u) return false;
+    if (!slc_flush_inval()) {
+        log_error("CDM SLC flush/inval failed");
+        return false;
+    }
+    if (g_rt.mmu_dirty && !sync_mmu()) {
+        log_error("CDM MMU cache sync failed");
+        return false;
+    }
+    const RogueDevice& d = *g_rt.dev;
+    abi::IoRing& ring = *g_rt.ring;
+    if (!d.aux) return false;
+
+    if (!g_rt.cdm_ctx_ready) {
+        uint8_t* const ctx = d.aux + fw::kAuxCdmCtx;
+        uint8_t* const ctl = d.aux + fw::kAuxCdmCtl;
+        uint8_t* const ccb = d.aux + fw::kAuxCdmCcb;
+        __builtin_memset(ctx, 0, fw::kFwCommonCtxSize);
+        __builtin_memset(ctl, 0, fw::kFwCccbCtlSize);
+        __builtin_memset(d.aux + fw::kAuxCdmState, 0, 0x600u);
+        __builtin_memset(ccb, 0, fw::kAuxClientCcbBytes);
+        wr32(ctx, fw::kFwCommonCtxCcbCtl, aux_fw(fw::kAuxCdmCtl));
+        wr32(ctx, fw::kFwCommonCtxCcb, aux_fw(fw::kAuxCdmCcb));
+        wr32(ctx, fw::kFwCommonCtxState, aux_fw(fw::kAuxCdmState));
+        wr32(ctx, fw::kFwCommonCtxMiscFlags, fw::kFwCommonCtxMiscHasDeferCount);
+        wr32(ctx, fw::kFwCommonCtxDM, fw::kFwDmCdm);
+        wr32(ctx, fw::kFwCommonCtxMaxDeadline, fw::kFwMaxDeadlineMs);
+        wr32(ctx, fw::kFwCommonCtxFWMemCtx, aux_fw(fw::kAuxFwMemCtx));
+        wr32(ctx, fw::kFwCommonCtxServerID, 4u);
+        wr32(ctl, fw::kFwCccbCtlWrapMask, fw::kAuxClientCcbBytes - 1u);
+        (void)flush_range(ring, ctx, fw::kFwCommonCtxSize);
+        (void)flush_range(ring, ctl, fw::kFwCccbCtlSize);
+        (void)flush_range(ring, d.aux + fw::kAuxCdmState, 0x600u);
+        g_rt.cdm_ctx_ready = true;
+    }
+
+    uint8_t* const ctl = d.aux + fw::kAuxCdmCtl;
+    uint8_t* const ccb = d.aux + fw::kAuxCdmCcb;
+    constexpr uint32_t kCmdBlockBytes = fw::kFwCcbHeaderSize + fw::kCmdCdmPayloadBytes; // 0x70
+    constexpr uint32_t kUpdBytes = fw::kFwCcbHeaderSize + fw::kFwUfoSize;               // 0x18
+    constexpr uint32_t kTotalBytes = kCmdBlockBytes + kUpdBytes;                        // 0x88
+
+    for (uint32_t attempt = 0; attempt < 4u; ++attempt) {
+        (void)flush_range(ring, ctl, fw::kFwCccbCtlSize);
+        uint32_t off = vrd32(ctl, fw::kFwCccbCtlReadOffset);
+        if ((off & 7u) != 0u || off >= fw::kAuxClientCcbBytes) return false;
+        if (off + kTotalBytes + fw::kFwCcbHeaderSize > fw::kAuxClientCcbBytes) {
+            const uint32_t remain = fw::kAuxClientCcbBytes - off;
+            if (remain < fw::kFwCcbHeaderSize) return false;
+            __builtin_memset(ccb + off, 0, remain);
+            wr32(ccb, off + fw::kFwCcbHeaderType, fw::kFwCcbCmdPadding);
+            wr32(ccb, off + fw::kFwCcbHeaderSizeField, remain - fw::kFwCcbHeaderSize);
+            (void)flush_range(ring, ccb + off, fw::kFwCcbHeaderSize);
+            off = 0u;
+        }
+        const uint32_t upd_off = off + kCmdBlockBytes;
+        __builtin_memset(ccb + off, 0, kTotalBytes);
+        wr32(ccb, off + fw::kFwCcbHeaderType, fw::kFwCcbCmdCdm);
+        wr32(ccb, off + fw::kFwCcbHeaderSizeField, fw::kCmdCdmPayloadBytes);
+        wr64(ccb, off + fw::kFwCcbHeaderSize + fw::kCmdCdmCtrlStreamBaseOff, ctrl_stream_va);
+        wr32(ccb, off + fw::kFwCcbHeaderSize + fw::kCmdCdmFlagsOff, flags);
+
+        const uint32_t ufo_val = 0xC0DE0001u + (g_rt.cdm_ufo_seq++ & 0xFFFFu);
+        wr32(ccb, upd_off + fw::kFwCcbHeaderType, fw::kFwCcbCmdUpdate);
+        wr32(ccb, upd_off + fw::kFwCcbHeaderSizeField, fw::kFwUfoSize);
+        wr32(ccb, upd_off + fw::kFwCcbHeaderSize + fw::kFwUfoAddr, aux_fw(fw::kAuxCdmUfo));
+        wr32(ccb, upd_off + fw::kFwCcbHeaderSize + fw::kFwUfoValue, ufo_val);
+        wr32(d.aux, fw::kAuxCdmUfo, fw::kKickUfoSentinel);
+        (void)flush_range(ring, ccb + off, kTotalBytes);
+        (void)flush_range(ring, d.aux + fw::kAuxCdmUfo, 4u);
+
+        program_exec_bases(d);
+        const uint32_t resets_before = rogue_reset_count();
+        uint8_t cmd[fw::kKccbCmdSize]{};
+        wr32(cmd, 0, fw::kKccbCmdKick);
+        wr32(cmd, fw::kKccbKickContextOffset, aux_fw(fw::kAuxCdmCtx));
+        wr32(cmd, fw::kKccbKickCwOffOffset, upd_off + kUpdBytes);
+        wr32(cmd, fw::kKccbKickCwWrapOffset, fw::kAuxClientCcbBytes - 1u);
+        uint32_t slot = 0, rtn = 0;
+        if (!rogue_kccb_submit(ring, cmd, sizeof(cmd), 500u, &slot, &rtn)) {
+            log_error("CDM KICK submit failed", slot, rtn);
+            return false;
+        }
+        ++g_rt.submitted;
+
+        uint32_t ufo = 0, elapsed = 0;
+        for (;;) {
+            (void)flush_range(ring, d.aux + fw::kAuxCdmUfo, 4u);
+            ufo = vrd32(d.aux, fw::kAuxCdmUfo);
+            if (ufo == ufo_val || elapsed >= 1000u) break;
+            if ((elapsed % 100u) == 99u) usr::still_working(ring);
+            usr::sleep_ms(ring, 1u);
+            ++elapsed;
+        }
+        rogue_fwccb_drain(ring);
+        if (rogue_reset_count() != resets_before) {
+            if (attempt + 1u < 4u) {
+                usr::sleep_ms(ring, 5u);
+                continue;
+            }
+            log_error("CDM context reset", elapsed, ufo);
+            return false;
+        }
+        if (ufo != ufo_val || elapsed >= 1000u) {
+            log_error("CDM UFO timeout", elapsed, ufo);
+            return false;
+        }
+        const uint32_t ccb_end = (off + kTotalBytes) & (fw::kAuxClientCcbBytes - 1u);
+        for (uint32_t ms = 0; ms <= 100u; ++ms) {
+            (void)flush_range(ring, ctl, fw::kFwCccbCtlSize);
+            if (vrd32(ctl, fw::kFwCccbCtlReadOffset) == ccb_end &&
+                vrd32(ctl, fw::kFwCccbCtlDepOffset) == ccb_end)
+                break;
+            usr::sleep_ms(ring, 1u);
+        }
+        ++g_rt.completed;
+        return true;
+    }
+    return false;
+}
 uint64_t fence() { return g_rt.submitted; }
 bool fence_passed(uint64_t token) { return token <= g_rt.completed; }
 void wait_idle() {}

@@ -288,8 +288,9 @@ void unpack(uint32_t argb, float* o) {
 }
 
 // Half a texel of the level the engine picks per pixel, from the texel to pixel ratio of the triangle (exact for a constant
-// scale): texel centres sit at integer coordinates of the selected level, GL's half a texel further
-void uv_bias(const Ctx3d& c, const float (*v)[4], float* bias) {
+// scale): texel centres sit at integer coordinates of the selected level, GL's half a texel further. up: the second
+// trilinear pass, one level smaller
+void uv_bias(const Ctx3d& c, const float (*v)[4], float* bias, uint32_t up) {
     const float w = static_cast<float>(1u << c.log2w), h = static_cast<float>(1u << c.log2h);
     bias[0] = 0.5f / w, bias[1] = 0.5f / h;
     if (!c.last_level) return;
@@ -303,7 +304,7 @@ void uv_bias(const Ctx3d& c, const float (*v)[4], float* bias) {
     // the nearest level rounds lambda: floor(log2(2 rho^2)) / 2; trilinear passes take the level below
     int e;
     (void)__builtin_frexpf(c.trilinear ? rho2 : 2.0f * rho2, &e);
-    const uint32_t level = fm::min(static_cast<uint32_t>(e - 1) / 2, c.last_level);
+    const uint32_t level = fm::min(static_cast<uint32_t>(e - 1) / 2 + up, c.last_level);
     bias[0] = 0.5f / static_cast<float>(1u << (c.log2w > level ? c.log2w - level : 0));
     bias[1] = 0.5f / static_cast<float>(1u << (c.log2h > level ? c.log2h - level : 0));
 }
@@ -319,15 +320,19 @@ void emit(Draw& dr, const HwVert* v) {
     I128Dev* d = dr.d;
     const Ctx3d& c = dr.c;
     uint32_t vals[3][8];
-    float uv[3][4];
+    float uv[3][4], uv2[3][2] = {};
     for (uint32_t i = 0; i < 3; ++i) uv[i][0] = v[i].x, uv[i][1] = v[i].y, uv[i][2] = v[i].uw / v[i].w, uv[i][3] = v[i].vw / v[i].w;
     if (c.tex) {
-        float bias[2];
-        uv_bias(c, uv, bias);
+        float bias[2], bias2[2] = {};
+        uv_bias(c, uv, bias, 0);
+        if (c.trilinear) uv_bias(c, uv, bias2, 1);
         for (uint32_t k = 0; k < 2; ++k) {
             const bool repeat = k ? c.repeat_v : c.repeat_u;
             const float shift = repeat ? fm::floor(fm::min(uv[0][2 + k], fm::min(uv[1][2 + k], uv[2][2 + k]))) : 0.0f;
-            for (uint32_t i = 0; i < 3; ++i) uv[i][2 + k] = fm::clamp(uv[i][2 + k] - shift - bias[k], -kMaxVertexUV, kMaxVertexUV);
+            for (uint32_t i = 0; i < 3; ++i) {
+                const float t = uv[i][2 + k] - shift;
+                uv[i][2 + k] = fm::clamp(t - bias[k], -kMaxVertexUV, kMaxVertexUV), uv2[i][k] = fm::clamp(t - bias2[k], -kMaxVertexUV, kMaxVertexUV);
+            }
         }
     }
     // one factor on all w keeps the perspective division: the largest becomes 1
@@ -351,7 +356,7 @@ void emit(Draw& dr, const HwVert* v) {
             }
         if (hits > best_hits) best = p, best_hits = hits;
     }
-    dl_reserve(d, 24 + 1 + (c.trilinear ? 15u : 0u));
+    dl_reserve(d, 24 + 1 + (c.trilinear ? 21u : 0u));
     for (uint32_t s = 0; s < 3; ++s)
         for (uint32_t k = 0; k < 8; ++k)
             if (mask >> k & 1) dl_reg(d, vertex_reg(s, k), vals[kPerm[best][s]][k]);
@@ -364,6 +369,7 @@ void emit(Draw& dr, const HwVert* v) {
     dl_reg(d, kAlpha, 0);
     dl_reg(d, kAcntrl, kAcBe | kAcAsl | (c.acntrl & kAcDab) | kBlendOne << kAcSrcShift | kBlendOne << kAcDstShift);
     for (uint32_t s = 0; s < 3; ++s) dl_reg(d, vertex_reg(s, kVcC), vals[kPerm[best][s]][kVcC] & 0x00ffffffu);
+    for (uint32_t s = 0; s < 3; ++s) dl_reg(d, vertex_reg(s, kVcU), fm::bits(uv2[kPerm[best][s]][0])), dl_reg(d, vertex_reg(s, kVcV), fm::bits(uv2[kPerm[best][s]][1]));
     dl_reg(d, k3dCtrl, ctrl2);
     dl_reg(d, kTexCntrl, c.tex_cntrl | kTxMlp2);
     dl_trigger(d, k3dTrig, 1);

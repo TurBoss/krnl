@@ -677,10 +677,13 @@ struct Wildcat {
                     for (int k = 0; k < 4; ++k) col.c[k] += l[i] * rw[i] * c.c[k] / den;
                 }
                 if (tex) {
-                    float c0[4], cx[4], cy[4];
-                    coords(fx, fy, c0), coords(fx + 1, fy, cx), coords(fx, fy + 1, cy);
-                    const float s = c0[0] / c0[3], t = c0[1] / c0[3];
-                    const float dsx = (cx[0] / cx[3] - s) * W, dtx = (cx[1] / cx[3] - t) * H, dsy = (cy[0] / cy[3] - s) * W, dty = (cy[1] / cy[3] - t) * H;
+                    // one level of detail for 2x2 pixels from their first row and column, as the software pipe has it: the card's
+                    // per pixel formula is not known
+                    float c0[4], q0[4], cx[4], cy[4];
+                    const float qx = (x & ~1) + 0.5f, qy = (y & ~1) + 0.5f;
+                    coords(fx, fy, c0), coords(qx, qy, q0), coords(qx + 1, qy, cx), coords(qx, qy + 1, cy);
+                    const float s = c0[0] / c0[3], t = c0[1] / c0[3], s0 = q0[0] / q0[3], t0 = q0[1] / q0[3];
+                    const float dsx = (cx[0] / cx[3] - s0) * W, dtx = (cx[1] / cx[3] - t0) * H, dsy = (cy[0] / cy[3] - s0) * W, dty = (cy[1] / cy[3] - t0) * H;
                     const float rho = std::max(std::sqrt(dsx * dsx + dtx * dtx), std::sqrt(dsy * dsy + dty * dty));
                     const C4 tx = sample(s, t, rho > 0 ? std::log2(rho) : -32.0f);
                     col = environment(col, tx);

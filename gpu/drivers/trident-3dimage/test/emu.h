@@ -51,6 +51,10 @@ struct Card {
     uint32_t need = 0, got = 0, blk[32] = {}; // setup block being written
     uint32_t hdr = 0, kind = 0;
     bool in_tri = false;
+    // vertex setup: a batch is open from its first mode word after the fire word to the close word
+    bool vtx_open = false;
+    uint32_t vtx_mode = 0, vtx_n = 0, vtx_got = 0, vtx_words[16] = {};
+    uint64_t vtx_triangles = 0;
     struct Edge {
         int32_t x0 = 0, y0 = 0, sigma = 1;
         int64_t S = 0, E = 0;
@@ -202,6 +206,9 @@ struct Card {
             if (got == need) block_done();
             return;
         }
+        if (vtx_n) return vtx_word(off, v);
+        if (off == R::kVtxMode) return vtx_mode_word(v);
+        if (vtx_open) fail("register %x written inside an open vertex batch", off);
         if (off == R::kSetup) return header(v);
         if (in_tri) fail("register %x written inside a triangle's setup", off);
         switch (off) {
@@ -384,11 +391,13 @@ struct Card {
     void rows(const Edge& minor, int32_t y0, int32_t y1) {
         const Tri& t = tri;
         if (bpp_sel == 0 || D(R::kDstBase) & 7 || dst_px & 7) return fail("3D target base %x pitch %x", D(R::kDstBase), dst_px);
-        const int32_t sdir = t.right ? -1 : 1, I = static_cast<int32_t>(t.major.S >> 11), xm0 = t.major.X(t.major.y0);
+        // the starts belong to the column of the major edge's start vertex; spans from a right major edge step once
+        // before their first pixel (hypothesis: keeps the vendor's starts at their vertices)
+        const int32_t sdir = t.right ? -1 : 1, I = static_cast<int32_t>(t.major.S >> 11), xm0 = t.major.x0;
         for (int32_t y = y0; y <= y1; ++y) {
             const int32_t xm = t.major.X(y), xn = minor.X(y), k = y - t.major.y0;
             const int64_t cm = int64_t{xm - xm0} - int64_t{t.major.sigma} * k * I; // carries of the major edge
-            const int32_t from = t.right ? xn : xm, to = t.right ? xm : xn, ref = t.right ? xm - 1 : xm;
+            const int32_t from = t.right ? xn : xm, to = t.right ? xm : xn, ref = xm;
             auto at = [&](int32_t base, const int32_t* d, int32_t x) {
                 const int64_t j = t.right ? ref - x : x - ref;
                 return static_cast<int64_t>(base) + k * int64_t{d[0]} + cm * sdir * d[1] + j * d[1];
@@ -402,6 +411,117 @@ struct Card {
                 shade(f, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
             }
         }
+    }
+
+    // --- vertex setup: three vertex records, the engine's own edges and gradients ---
+    // Hypothesis (unverified on hardware): the engine derives what the vendor HAL computes for the edge setup of the same
+    // whole pixel vertices (Bresenham terms of the 16.16 reciprocal, planes over the vertices, the HAL's LOD formula).
+    void vtx_mode_word(uint32_t v) {
+        if (v == R::kVtxClose) {
+            vtx_open = false;
+            return;
+        }
+        constexpr uint32_t known = R::kVtxCull | R::kVtxFull | R::kVtxZOn | R::kVtxWOn | R::kVtxTexOn | R::kVtxColorOn | R::kVtxTieTop | R::kVtxTieBottom | 0x3fu;
+        if ((v & ~known) || !(v & R::kVtxFull) || ((v & R::kVtxColorOn) && (v & R::kVtxColorOn) != R::kVtxColorOn) || ((v & R::kVtxWOn) && !(v & R::kVtxTexOn)))
+            return fail("vertex setup mode %x", v);
+        if (in_tri || need) return fail("vertex setup inside an edge setup");
+        if ((fire_word & R::kFireTri) != R::kFireTri) return fail("vertex setup after fire %x", fire_word);
+        const uint32_t t = v >> 4 & 3, m = v >> 2 & 3, b = v & 3;
+        if (t == m || m == b || t == b || t > 2 || m > 2 || b > 2) return fail("vertex setup order %x", v);
+        vtx_mode = v, vtx_got = 0, vtx_n = 3 * (1 + (v & R::kVtxZOn ? 1 : 0) + (v & R::kVtxColorOn ? 1 : 0) + (v & R::kVtxTexOn ? 1 : 0) + (v & R::kVtxWOn ? 1 : 0));
+        vtx_open = true;
+    }
+    uint32_t vtx_reg(uint32_t i) const { // register of the i-th vertex word
+        uint32_t regs[5], n = 0;
+        if (vtx_mode & R::kVtxZOn) regs[n++] = R::kVtxZ;
+        if (vtx_mode & R::kVtxColorOn) regs[n++] = R::kVtxColor;
+        if (vtx_mode & R::kVtxTexOn) regs[n++] = R::kVtxUv;
+        if (vtx_mode & R::kVtxWOn) regs[n++] = R::kVtxW;
+        regs[n++] = R::kVtxXy;
+        return regs[i % n];
+    }
+    void vtx_word(uint32_t off, uint32_t v) {
+        if (off != vtx_reg(vtx_got)) return fail("vertex word at %x, expected %x", off, vtx_reg(vtx_got)), (void)(vtx_n = 0);
+        vtx_words[vtx_got++] = v;
+        if (vtx_got < vtx_n) return;
+        vtx_n = 0, ++vtx_triangles;
+        vtx_draw();
+        work();
+    }
+    static double vtx_grad(const int32_t x[3], const int32_t y[3], const double a[3], double& gy) {
+        const double det = static_cast<double>(x[1] - x[0]) * (y[2] - y[0]) - static_cast<double>(x[2] - x[0]) * (y[1] - y[0]);
+        if (det == 0.0) return gy = 0.0, 0.0;
+        gy = (static_cast<double>(x[1] - x[0]) * (a[2] - a[0]) - static_cast<double>(x[2] - x[0]) * (a[1] - a[0])) / det;
+        return ((a[1] - a[0]) * (y[2] - y[0]) - (a[2] - a[0]) * (y[1] - y[0])) / det;
+    }
+    static Edge vtx_edge(int32_t x0, int32_t y0, int32_t x1, int32_t y1) {
+        Edge e;
+        const int32_t dx = x1 - x0, dy = y1 - y0;
+        uint32_t b = 0, i = 0;
+        if (dy) {
+            const uint32_t q = (0x10000u / static_cast<uint32_t>(dy)) * static_cast<uint32_t>(std::abs(dx));
+            b = q >> 5 & 0x7f8, i = q >> 16;
+        }
+        e.x0 = x0, e.y0 = y0, e.sigma = dx < 0 ? -1 : 1, e.S = int64_t{i} * 2048 + b, e.E = b;
+        return e;
+    }
+    void vtx_draw() {
+        const uint32_t per = vtx_got / 3;
+        int32_t x[3], y[3];
+        double z[3] = {}, c[4][3] = {}, u[3] = {}, v[3] = {}, w[3] = {};
+        for (uint32_t k = 0; k < 3; ++k) {
+            const uint32_t* r = vtx_words + k * per;
+            if (vtx_mode & R::kVtxZOn) z[k] = static_cast<double>(*r++);
+            if (vtx_mode & R::kVtxColorOn) {
+                static constexpr uint32_t kShift[4] = {16, 8, 0, 24};
+                for (uint32_t i = 0; i < 4; ++i) c[i][k] = static_cast<double>(*r >> kShift[i] & 255);
+                ++r;
+            }
+            if (vtx_mode & R::kVtxTexOn) u[k] = lo(*r), v[k] = hi(*r), ++r;
+            if (vtx_mode & R::kVtxWOn) w[k] = static_cast<double>(*r++);
+            if (*r & 0x000f000fu) return fail("vertex setup position %x with a fraction", *r);
+            x[k] = lo(*r) >> 4, y[k] = hi(*r) >> 4;
+        }
+        const uint32_t t = vtx_mode >> 4 & 3, m = vtx_mode >> 2 & 3, b = vtx_mode & 3;
+        if (y[t] > y[m] || y[m] > y[b]) return fail("vertex setup order %x for rows %d %d %d", vtx_mode, y[0], y[1], y[2]);
+        if (y[t] == y[b]) return;
+        const int64_t cross = int64_t{x[b] - x[t]} * (y[m] - y[t]) - int64_t{x[m] - x[t]} * (y[b] - y[t]);
+        if (!cross) return;
+        Tri& tr = tri;
+        tr = Tri{};
+        tr.fire = fire_word, tr.right = cross > 0, tr.major = vtx_edge(x[t], y[t], x[b], y[b]);
+        const double sdir = tr.right ? -1.0 : 1.0, step = static_cast<double>(tr.major.sigma) * static_cast<double>(tr.major.S >> 11);
+        auto grads = [&](const double a[3], double scale, int32_t d[2]) {
+            double gy;
+            const double gx = vtx_grad(x, y, a, gy);
+            d[0] = static_cast<int32_t>(std::nearbyint((gy + step * gx) * scale)), d[1] = static_cast<int32_t>(std::nearbyint(sdir * gx * scale));
+            return gx;
+        };
+        if (vtx_mode & R::kVtxZOn) tr.flags |= R::kHdrZ, tr.z0 = static_cast<int32_t>(z[t] * 16), grads(z, 16, tr.dz);
+        if (vtx_mode & R::kVtxColorOn) {
+            tr.flags |= R::kHdrColor;
+            for (uint32_t i = 0; i < 4; ++i) tr.c0[i] = static_cast<int32_t>(c[i][t]) * 256, grads(c[i], 256, tr.dc[i]);
+        }
+        if (vtx_mode & R::kVtxTexOn) {
+            tr.flags |= R::kHdrTex, tr.u0 = static_cast<int32_t>(u[t]) * 16, tr.v0 = static_cast<int32_t>(v[t]) * 16;
+            double g[4];
+            g[0] = vtx_grad(x, y, u, g[1]), g[2] = vtx_grad(x, y, v, g[3]);
+            grads(u, 16, tr.du), grads(v, 16, tr.dv);
+            float mx = 0.0f; // the HAL's LOD: the largest gradient against half a texel in 12.4
+            for (const double q : g) mx = std::max(mx, std::fabs(static_cast<float>(q)));
+            int e = 1;
+            if (mx >= 8.0f) std::frexp(mx / 8.0f, &e);
+            tr.lod = std::min<int32_t>({e - 1, 7, static_cast<int32_t>((texfmt >> 8 & 15) + 1)});
+        }
+        if (vtx_mode & R::kVtxWOn) tr.flags |= R::kHdrW, tr.w0 = static_cast<int32_t>(w[t]), grads(w, 1, tr.dw);
+        if (y[m] == y[t]) {
+            tr.last = static_cast<uint32_t>(y[b] - 1);
+            rows(vtx_edge(x[m], y[m], x[b], y[b]), y[t], y[b] - 1);
+            return;
+        }
+        tr.last = static_cast<uint32_t>((y[m] < y[b] ? y[m] : y[b]) - 1);
+        rows(vtx_edge(x[t], y[t], x[m], y[m]), y[t], static_cast<int32_t>(tr.last));
+        if (y[m] < y[b]) rows(vtx_edge(x[m], y[m], x[b], y[b]), y[m], y[b] - 1);
     }
 
     // --- pixels ---
@@ -428,13 +548,14 @@ struct Card {
         keyed |= tex_key && cpp() == 2 && raw == (D(R::kColorFg) & 0xffff);
         return to_argb(raw);
     }
-    uint32_t sample(const Frag& f, bool bilinear, bool& keyed) {
+    uint32_t sample(const Frag& f, uint32_t x, uint32_t y, bool bilinear, bool& keyed) {
         const uint32_t levels = (texfmt >> 8 & 15) + 1;
         if ((texfmt & 0xf0000000u) != R::kOpTexFmt || (texfmt & 15) > R::kMaxTexLog2 || (texfmt >> 4 & 15) > R::kMaxTexLog2) fail("texture format %x", texfmt);
-        const uint32_t level = texmode & R::kTexModeMipmap ? std::min<uint32_t>({static_cast<uint32_t>(tri.lod), levels - 1, 7}) : 0;
+        // the LOD exponent minus one, the exponent clamped to 7 (the 8th level is never drawn)
+        const uint32_t e = std::min<uint32_t>(static_cast<uint32_t>(tri.lod), 7), level = texmode & R::kTexModeMipmap ? std::min<uint32_t>(e ? e - 1 : 0, levels - 1) : 0;
         double u = static_cast<double>(f.u) / 256.0, v = static_cast<double>(f.v) / 256.0;
         if (texmode & R::kTexModePerspective) {
-            if ((tri.flags & R::kHdrW) != R::kHdrW || f.w <= 0) fail("perspective texture without W: %lld at start %d, steps %d %d", static_cast<long long>(f.w), tri.w0, tri.dw[0], tri.dw[1]);
+            if ((tri.flags & R::kHdrW) != R::kHdrW || f.w <= 0) fail("perspective texture without W: %lld at start %d, steps %d %d; pixel %u,%u, %s major %d,%d right %d", static_cast<long long>(f.w), tri.w0, tri.dw[0], tri.dw[1], x, y, vtx_open ? "vertex" : "edge", tri.major.x0, tri.major.y0, tri.right);
             const double w = static_cast<double>(f.w) / 32768.0;
             if (w > 0) u /= w, v /= w;
         }
@@ -487,7 +608,7 @@ struct Card {
         if (t.fire & R::kFireTex) {
             if (!(t.flags & R::kHdrTex)) return fail("textured triangle without coordinates");
             bool keyed = false;
-            const uint32_t tx = sample(f, t.fire & R::kFireBilinear, keyed);
+            const uint32_t tx = sample(f, x, y, t.fire & R::kFireBilinear, keyed);
             if (keyed) return;
             texa = tx >> 24;
             if (t.fire & R::kFireModulate) {
@@ -502,7 +623,7 @@ struct Card {
             return fail("untextured triangle without colour");
         }
         if (dbg && dbg(static_cast<int>(x), static_cast<int>(y)))
-            printf("  pixel %u,%u: colour %08x z %lld u %lld v %lld w %lld\n", x, y, c, static_cast<long long>(f.z), static_cast<long long>(f.u), static_cast<long long>(f.v), static_cast<long long>(f.w));
+            printf("  pixel %u,%u (%s): colour %08x z %lld u %lld v %lld w %lld\n", x, y, vtx_open ? "vertex" : "edge", c, static_cast<long long>(f.z), static_cast<long long>(f.u), static_cast<long long>(f.v), static_cast<long long>(f.w));
         const bool fog = pixel == R::kOpPixelFog, plain = pixel == R::kOpPixelModulate || pixel == R::kOpPixelPlain;
         if (!fog && !plain && (pixel & 0xfc800000u) != R::kOpPixel) return fail("pixel word %x", pixel);
         if (fog) {
