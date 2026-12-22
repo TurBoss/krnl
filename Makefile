@@ -2452,6 +2452,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_permedia_pm_display.o \
 	$(USER_DIR)/fb_permedia_pm_2d.o \
 	$(USER_DIR)/fb_permedia_pm_3d.o \
+	$(USER_DIR)/fb_gamma.o \
+	$(USER_DIR)/fb_gamma_gl_display.o \
+	$(USER_DIR)/fb_gamma_gl_2d.o \
+	$(USER_DIR)/fb_gamma_gl_3d.o \
 	$(USER_DIR)/fb_radeon.o \
 	$(USER_DIR)/fb_radeon_radeon_display.o \
 	$(USER_DIR)/fb_radeon_radeon_2d.o \
@@ -2684,6 +2688,14 @@ $(USER_DIR)/fb_permedia.o: gpu/drivers/3dlabs-permedia/driver.cc $(PERMEDIA_HDRS
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_permedia_%.o: gpu/drivers/3dlabs-permedia/%.cc $(PERMEDIA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+GAMMA_HDRS := $(wildcard gpu/drivers/3dlabs-glint/*.h) $(GLINT_HDRS) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h user/common/klog.h user/common/pci_client.h
+$(USER_DIR)/fb_gamma.o: gpu/drivers/3dlabs-glint/driver.cc $(GAMMA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_gamma_%.o: gpu/drivers/3dlabs-glint/%.cc $(GAMMA_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
