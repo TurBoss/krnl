@@ -1,4 +1,4 @@
-// VIA Chrome9 HD (VX900): shared register definitions, engine/display/3D state and prototypes
+// VIA Chrome9 HD (VX900): shared register definitions, engine/display/3D/VS/PS state and prototypes
 // Ported from René Rebe's Linux DRM & Mesa Chrome9 drivers (git-chrome9).
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
@@ -11,8 +11,8 @@
 #include "abi/endian.h"
 #include "abi/pci.h"
 #include "abi/ring.h"
-#include "core/algo_bit.h"
 #include "common/ring_client.h"
+#include "core/algo_bit.h"
 #include "core/pipe.h"
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
@@ -24,8 +24,6 @@ namespace fb::chrome9 {
 // ---------------------------------------------------------------------------
 // MMIO registers (BAR1)
 // ---------------------------------------------------------------------------
-
-// 2D engine registers (H0 packet targets & MMIO)
 constexpr uint32_t kReg2dCommand      = 0x0000u;
 constexpr uint32_t kReg2dMode         = 0x0004u;
 constexpr uint32_t kReg2dPitch        = 0x0008u;
@@ -37,7 +35,6 @@ constexpr uint32_t kReg2dSrcBase      = 0x001Cu;
 constexpr uint32_t kReg2dFgColor      = 0x0058u;
 constexpr uint32_t kReg2dSync         = 0x006Cu;
 
-// Display & hardware cursor registers
 constexpr uint32_t kRegDisplayStatus  = 0x0200u;
 constexpr uint32_t kRegBaseUpdStatus  = 0x0204u;
 constexpr uint32_t kRegIga1Base       = 0x0214u;
@@ -46,6 +43,10 @@ constexpr uint32_t kDisplayIga1Blank  = 1u << 1;
 constexpr uint32_t kBaseUpdIga1Pend   = 1u << 1;
 constexpr uint32_t kIga1BaseKeepMask  = 0xE0000000u;
 constexpr uint32_t kIga1BaseAddrMask  = 0x1FFFFFFFu;
+constexpr uint32_t kIrqGlobalGate     = 1u << 31;
+constexpr uint32_t kIrqCrBit          = 1u << 5;
+constexpr uint32_t kRegDpStatus       = 0x1280u;
+constexpr uint32_t kDpStatusIrqAck    = 0x2A00u;
 
 constexpr uint32_t kCursorSize        = 64u;
 constexpr uint32_t kCursorBytes       = kCursorSize * kCursorSize * 4u;
@@ -59,7 +60,6 @@ constexpr uint32_t kRegCursorOrigin   = 0x02FCu;
 constexpr uint32_t kRegCursorMask     = 0x120Cu;
 constexpr uint32_t kCursorVisible     = 0x36000005u;
 
-// Engine status, Command Reader (CR), Front End (FE) & Fence
 constexpr uint32_t kRegEngineStatus   = 0x0400u;
 constexpr uint32_t kRegFifoEmpty      = 0x0404u;
 constexpr uint32_t kRegFifoFull       = 0x0408u;
@@ -117,13 +117,14 @@ constexpr uint32_t kPrimePause        = 0x70u;
 constexpr uint32_t kPrimeStop         = 0xF0u;
 constexpr uint32_t kWrapAppend        = 0x380u;
 constexpr uint32_t kFe33SystemWrite   = 0xFE330004u;
+constexpr uint32_t kFe33Irq           = 0x00000022u;
 constexpr uint32_t kFe33Wait3d        = 0x00200000u;
 constexpr uint32_t kFe33SlotBytes     = 16u;
 constexpr uint32_t kFe33Slots         = kPageBytes / kFe33SlotBytes;
 constexpr uint32_t kStagingDwords     = 16384u; // 64 KiB CPU staging buffer
 
 // ---------------------------------------------------------------------------
-// Fragment shader ISA structures (ported from chrome9_fragment.h)
+// Fragment shader (PS) ISA structures (ported from chrome9_fragment.h)
 // ---------------------------------------------------------------------------
 constexpr uint32_t kPsMaxAlu          = 96u;
 constexpr uint32_t kPsMaxTau          = 32u;
@@ -131,6 +132,7 @@ constexpr uint32_t kPsMaxConsts       = 32u;
 constexpr uint32_t kPsMaxVaryings     = 8u;
 constexpr uint32_t kPsMaxTextures     = 4u;
 constexpr uint32_t kPsMaxPhysTemps    = 12u;
+constexpr uint32_t kMaxMrtTargets     = 4u;
 
 enum class PsOp : uint8_t {
     kMov = 1, kMul, kAdd, kSub, kMad, kMin, kMax, kDp3, kDp4,
@@ -162,7 +164,7 @@ struct PsDst {
 struct PsInst {
     PsOp    op = PsOp::kMov;
     uint8_t sampler = 0;
-    uint8_t flags = 0; // bit0 = bias, bit1 = project
+    uint8_t flags = 0; // bit0 = TEXLDB (bias), bit1 = TEXLDP (project)
     PsDst   dst{};
     PsSrc   src[3]{};
 };
@@ -175,7 +177,10 @@ struct PsProgram {
     uint32_t varying_count = 0;
     uint32_t active_texture_count = 0;
     uint8_t  tau_coordinate_mask = 0;
+    uint8_t  color_outputs = 1;
     bool     primary_used = false;
+    bool     position_used = false;
+    uint8_t  position_id = 15;
     bool     depth_output = false;
     uint8_t  varying_logical[kPsMaxVaryings]{};
     uint8_t  varying_width[kPsMaxVaryings]{};
@@ -186,15 +191,93 @@ struct PsProgram {
     uint32_t constants[kPsMaxConsts * 4u]{};
 };
 
-// Compiled shader handle stored by pipe_shader_create
+// ---------------------------------------------------------------------------
+// Vertex shader (VS) ISA structures (ported from chrome9_vertex.h)
+// ---------------------------------------------------------------------------
+constexpr uint32_t kVsMaxInsns        = 224u;
+constexpr uint32_t kVsMaxRecords      = 256u;
+constexpr uint32_t kVsMaxConsts       = 128u;
+constexpr uint32_t kVsMaxInputs       = 16u;
+constexpr uint32_t kVsMaxPhysTemps    = 16u;
+constexpr uint32_t kVsMaxClipPlanes   = 6u;
+
+enum class VsOp : uint8_t {
+    kMov = 1, kAdd, kSub, kMul, kMad, kDp3, kDp4, kDph,
+    kMin, kMax, kAbs, kSge, kSlt, kSgn, kFrc, kFlr,
+    kRcp, kRsq, kExp2, kLog2, kArl,
+    kRep, kEndRep, kIf, kElse, kEndIf,
+};
+
+enum class VsFile : uint8_t {
+    kTemp = 0, kInput = 1, kConstant = 2, kInt = 3, kBool = 4,
+};
+
+enum class VsDstFile : uint8_t {
+    kTemp = 0, kPosition = 1, kPrimary = 2, kBackPrimary = 3,
+    kVarying = 4, kClipDist = 5, kPointSize = 6, kAddress = 7,
+};
+
+struct VsSrc {
+    VsFile  file = VsFile::kTemp;
+    uint8_t index = 0;
+    uint8_t swizzle[4] = {0, 1, 2, 3}; // 0..3=XYZW, 4=ONE, 5=ZERO
+    bool    neg = false;
+    uint8_t relative = 0; // 0=none, 1..4=a0.x..a0.w
+};
+
+struct VsDst {
+    VsDstFile file = VsDstFile::kTemp;
+    uint8_t   index = 0;
+    uint8_t   writemask = 0xFu;
+    bool      sat = false;
+};
+
+struct VsInst {
+    VsOp  op = VsOp::kMov;
+    VsDst dst{};
+    VsSrc src[3]{};
+};
+
+struct VsProgram {
+    uint32_t record_count = 0;
+    uint32_t active_count = 0;
+    uint32_t physical_temps = 0;
+    uint32_t input_count = 0;
+    uint32_t constant_count = 0;
+    uint32_t clip_mask = 0;
+    bool     writes_point_size = false;
+    bool     writes_primary = false;
+    bool     flow = false;
+    uint32_t a60 = 0;
+    uint32_t a61 = 0;
+    uint32_t a62 = 0;
+    uint32_t records[kVsMaxRecords][4]{};
+    uint32_t constants[kVsMaxConsts * 4u]{};
+};
+
+// Compiled shader handle stored by pipe_shader_create (VS or FS)
 struct Chrome9Shader {
     gpu::shader::Stage stage = gpu::shader::Stage::kFragment;
     bool      valid = false;
     PsProgram ps{};
-    uint32_t  const_cb0_map[kPsMaxConsts]{}; // PS const index -> cb[0] vec4 index (0xFF = literal)
+    VsProgram vs{};
+    uint32_t  const_cb0_map[kVsMaxConsts]{}; // const index -> cb[0] vec4 index (0xFF = literal)
     uint32_t  literal_count = 0;
     uint32_t  cb0_const_count = 0;
     uint32_t  tex_mask = 0;
+    uint8_t   vs_in_loc[kVsMaxInputs]{}; // VS input register -> pipe vertex attrib location
+    uint32_t  vs_in_count = 0;
+};
+
+// Hardware occlusion query object (PPC type 0x17 HZOcclusionCNT)
+constexpr uint32_t kMaxQueries = 16u;
+struct Chrome9Query {
+    bool     in_use = false;
+    bool     active = false;
+    bool     ended = false;
+    uint32_t slot = 0;
+    uint64_t accum = 0;
+    uint64_t fence = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -217,11 +300,15 @@ struct Chrome9Dev {
     uintptr_t     vram = 0;       // BAR2 local VRAM (SL)
     size_t        vram_size = 0;
     uint8_t       revision = 0;
+    uint8_t       irq_line = 0;
+    bool          irq_claimed = false;
 
     // Reserved top-of-VRAM (SL byte offsets)
     uint32_t      gart_vram = 0;
     uint32_t      cursor_vram[2]{};
     uint32_t      scratch_vram = 0;
+    uint32_t      query_vram = 0;        // 4 KiB occlusion snapshot page (SL)
+    uint32_t      depth_only_rt_vram = 0; // 64 KiB scratch RT for depth-only draws
 
     // Contiguous DMA pool (ring + scratch page + FE33 fence page)
     uint32_t*     ring_cpu = nullptr;
@@ -252,8 +339,13 @@ struct Chrome9Dev {
     EdidModeInfo  edid{};
     i2c::BitBang  ddc_i2c{};
 
-    // 3D state
-    bool          sim_mode = false; // skips real hardware polling in host simulator
+    // Occlusion query & Fast-Z state
+    Chrome9Query  queries[kMaxQueries]{};
+    Chrome9Query* active_query = nullptr;
+    bool          fast_z_armed = false;
+    uint32_t      fast_z_index = 0;
+
+    bool          sim_mode = false;
 };
 
 extern Chrome9Dev g_chrome9;
@@ -341,11 +433,14 @@ bool hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible);
 
 // chrome9_2d.cc
 bool engine_init(Chrome9Dev& d);
+void engine_reset_2d(Chrome9Dev& d);
 void emit_h0(uint32_t*& p, const uint32_t* pairs, uint32_t count);
 void emit_h2(uint32_t*& p, uint32_t transspace, uint32_t transset, uint32_t paratype,
              const uint32_t* payload, uint32_t count);
 void emit_h3(uint32_t*& p, uint32_t paratype, const uint32_t* payload, uint32_t count);
 bool emit_fe33(Chrome9Dev& d, uint32_t*& p, uint32_t& out_id);
+void emit_occlusion_reset(uint32_t*& p);
+void emit_occlusion_snapshot(uint32_t*& p, uint32_t sl_addr);
 bool submit_segment(Chrome9Dev& d, uint32_t* end_ptr, bool wait);
 bool hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                   uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb);
@@ -364,12 +459,21 @@ bool ps_compile(const PsInst* insns, uint32_t count, const uint32_t* consts, uin
                 uint32_t tex_count, uint32_t varying_count, PsProgram& out);
 bool ps_build_fixed(uint32_t tex_units, const gpu::pipe::FixedUnit* u0, const gpu::pipe::FixedUnit* u1,
                     PsProgram& out);
+bool vs_compile(const VsInst* insns, uint32_t count, const uint32_t* consts, uint32_t const_count,
+                uint32_t input_count, uint32_t clip_mask, bool point_size, VsProgram& out);
 gpu::pipe::Shader* pipe_shader_create(FbDev* self, const gpu::shader::Module& ir);
 void pipe_shader_destroy(FbDev* self, gpu::pipe::Shader* sh);
 
 // chrome9_3d.cc
 void pipe_caps(FbDev* self, abi::PipeCaps& caps);
 bool pipe_clear(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Clear& clear);
+bool pipe_draw_supported(FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Draw& draw);
+bool pipe_draw(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw);
 bool draw_tris(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch);
+gpu::pipe::Query* pipe_query_create(FbDev* self, abi::PipeQueryType type, uint32_t stream);
+void pipe_query_destroy(FbDev* self, gpu::pipe::Query* q);
+bool pipe_query_begin(FbDev* self, gpu::pipe::Query* q);
+bool pipe_query_end(FbDev* self, gpu::pipe::Query* q);
+QueryState pipe_query_result(FbDev* self, gpu::pipe::Query* q, bool wait, uint64_t& value);
 
 } // namespace fb::chrome9

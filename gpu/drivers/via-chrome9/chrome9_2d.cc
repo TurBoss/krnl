@@ -232,12 +232,41 @@ bool emit_fe33(Chrome9Dev& d, uint32_t*& p, uint32_t& out_id) {
     io_barrier();
 
     while ((reinterpret_cast<uintptr_t>(p) & 15u) != 0u) *p++ = 0xCC000000u;
-    *p++ = kFe33SystemWrite;
+    *p++ = kFe33SystemWrite | (d.irq_claimed ? kFe33Irq : 0u);
     *p++ = kFe33Wait3d | ((id & 0xFFu) << 24);
     *p++ = (id >> 8) | ((slot_pa & 0x00000FF0u) << 20);
     *p++ = (slot_pa >> 12) & 0x000FFFFFu;
     out_id = id;
     return true;
+}
+
+void emit_occlusion_reset(uint32_t*& p) {
+    constexpr uint32_t kReset[4] = {0x1C000000u, 0x1D000000u, 0xCCCCCCCCu, 0xCCCCCCCCu};
+    emit_h2(p, 0x440u, 0x0000043Cu, 0x00010000u, kReset, 4u);
+}
+
+void emit_occlusion_snapshot(uint32_t*& p, uint32_t sl_addr) {
+    // Drain 3D pipeline then fire PPC type 0x17 (HZOcclusionCNT) writeback to SL byte address.
+    const uint32_t sync[2] = {kReg2dSync, 0x00800000u};
+    const uint32_t ppc[4] = {
+        0x01000017u,
+        0x02000000u | (sl_addr & 0x00FFFFFFu),
+        0x03000100u | (sl_addr >> 24),
+        0xCCCCCCCCu,
+    };
+    emit_h0(p, sync, 1u);
+    emit_h2(p, 0x440u, 0x0000043Cu, 0x00080000u, ppc, 4u);
+}
+
+void engine_reset_2d(Chrome9Dev& d) {
+    const uint8_t saved_idx = r8(d.mmio, kRegVgaSeqI);
+    const uint8_t sr4e = seq_r(d.mmio, 0x4Eu);
+    seq_w(d.mmio, 0x4Eu, static_cast<uint8_t>((sr4e & ~0x0Cu) | 0x04u));
+    if (!d.sim_mode) {
+        for (uint32_t i = 0; i < 200u; ++i) (void)r32(d.mmio, kRegEngineStatus);
+    }
+    seq_w(d.mmio, 0x4Eu, sr4e);
+    w8(d.mmio, kRegVgaSeqI, saved_idx);
 }
 
 bool submit_segment(Chrome9Dev& d, uint32_t* end_ptr, bool wait) {
@@ -277,6 +306,12 @@ bool engine_init(Chrome9Dev& d) {
     if (!d.ring_cpu || !d.ring_pa || !d.scratch_pa) return false;
     if (!gart_bind_ring(d)) return false;
     if (!install_prime_ring(d)) return false;
+    if (d.irq_claimed) {
+        // Clear any stale DP/CR interrupts and enable global CR fence IRQ gate.
+        w32(d.mmio, kRegDpStatus, kDpStatusIrqAck);
+        w32(d.mmio, kRegBaseUpdStatus, kIrqCrBit);
+        rmw32(d.mmio, kRegDisplayStatus, kIrqGlobalGate, kIrqGlobalGate);
+    }
     d.ring_ready = true;
     return true;
 }
@@ -418,6 +453,10 @@ bool hw_fence_passed(FbDev* self, uint64_t seq) {
     if (seq == 0u || d->sim_mode) return true;
     if (seq <= d->fence_completed) return true;
     if (d->fence_cpu) {
+        if (d->irq_claimed && (r32(d->mmio, kRegBaseUpdStatus) & kIrqCrBit) != 0u) {
+            w32(d->mmio, kRegBaseUpdStatus, kIrqCrBit);
+            w32(d->mmio, kRegDpStatus, kDpStatusIrqAck);
+        }
         const uint32_t slot_idx = static_cast<uint32_t>(seq) % kFe33Slots;
         const uint32_t seen = d->fence_cpu[slot_idx * 4u];
         if (seen == static_cast<uint32_t>(seq)) {
