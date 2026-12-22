@@ -512,7 +512,7 @@ bool surface(const fb::FbDev* dev, FileId file, uint32_t handle, bool depth, uin
         s.fmt = legacy_fmt(v), s.width = v.width, s.height = v.height, s.pitch = v.pitch;
         s.driver_zs = bo_driver_zs(dev, v);
         if (v.tiled()) {
-            if (!dev->pipe_draw || g_fixed) return false;
+            if (!hw_mode(dev)) return false; // pipe_draw, or draw_tris of a fixed-function client
             s = color_surface(v.color);
         } else {
             uint64_t bytes = uint64_t{s.pitch} * s.height;
@@ -1403,9 +1403,26 @@ bool rect_in(const pipe::Rect& r, const pipe::Surface& s) {
     return r.w && r.h && uint64_t{r.x} + r.w <= s.width && uint64_t{r.y} + r.h <= s.height;
 }
 
+// Rows of rectangle r of a tiled colour buffer from or to the CPU, pitch apart
+bool color_rows(fb::FbDev* dev, const fb::ColorSurf& c, const pipe::Rect& r, uint8_t* rows, uint32_t pitch, bool write) {
+    ColorView v;
+    if (!v.open(dev, c, r, !write)) return false;
+    const uint32_t row = r.w * pipe::fmt_info(c.fmt).bytes;
+    for (uint32_t i = 0; i < r.h; ++i)
+        write ? copy_bytes(v.at() + size_t{i} * v.pitch(), rows + size_t{i} * pitch, row) : copy_bytes(rows + size_t{i} * pitch, v.at() + size_t{i} * v.pitch(), row);
+    return v.close(write);
+}
+
+// The driver's layout of a tiled colour BO for the CPU; tiling 0 for other BOs
+fb::ColorSurf bo_color(fb::FbDev* dev, FileId file, uint32_t handle) {
+    BoView v;
+    return bo_view(dev, handle, file, v) && v.tiled() ? v.color : fb::ColorSurf{};
+}
+
 // Blits of fixed-function cards the driver declined, by the CPU: format conversion, scaling and mirroring. Parts of
-// surfaces in the driver's layout are copied from and to it.
-int32_t cpu_blit(fb::FbDev* dev, const pipe::Surface& ds, const pipe::Surface& ss, const pipe::Blit& b) {
+// surfaces in the driver's layout, dc and sc for tiled colour, are copied from and to it.
+int32_t cpu_blit(fb::FbDev* dev, const pipe::Surface& ds, const pipe::Surface& ss, const pipe::Blit& b, const fb::ColorSurf& dc,
+                 const fb::ColorSurf& sc) {
     if (dev->draw_fixed) return refused(dev, kOpBlit, dev->pipe_blit);
     struct Stage {
         pipe::Surface s;
@@ -1413,24 +1430,24 @@ int32_t cpu_blit(fb::FbDev* dev, const pipe::Surface& ds, const pipe::Surface& s
         pipe::Rect box;
         Vec<uint8_t> rows;
     } d, r;
-    auto stage = [&](Stage& t, const pipe::Surface& s, int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
+    auto stage = [&](Stage& t, const pipe::Surface& s, const fb::ColorSurf& c, int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
         t.s = s, t.box = {};
-        if (s.tiling) return static_cast<int>(abi::kErrNotImpl);
-        if (s.pitch) {
+        if (s.pitch && !s.tiling) {
             if (!sw_visible(dev, s.mem)) return static_cast<int>(abi::kErrNotImpl);
             t.s.mem.vram += reinterpret_cast<uintptr_t>(dev->pixels);
             return 0;
         }
-        if (!dev->pipe_tex_read || !dev->pipe_tex_write) return static_cast<int>(abi::kErrNotImpl);
+        if (s.tiling ? !c.tiling : (!dev->pipe_tex_read || !dev->pipe_tex_write)) return static_cast<int>(abi::kErrNotImpl);
         x0 = x0 < 0 ? 0 : x0, y0 = y0 < 0 ? 0 : y0;
         x1 = x1 > s.width ? s.width : x1, y1 = y1 > s.height ? s.height : y1;
         if (x0 >= x1 || y0 >= y1) return 1; // nothing to read or write
         t.box = {static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)};
         t.tex.fmt = s.fmt, t.tex.target = s.target, t.tex.width = s.tex_width, t.tex.height = s.tex_height;
         t.tex.depth = s.depth, t.tex.levels = s.levels, t.tex.mem = s.mem, t.tex.driver_layout = true, t.tex.use = s.use;
-        t.s.width = t.box.w, t.s.height = t.box.h, t.s.pitch = t.box.w * pipe::fmt_info(s.fmt).bytes;
+        t.s.width = t.box.w, t.s.height = t.box.h, t.s.pitch = t.box.w * pipe::fmt_info(s.fmt).bytes, t.s.tiling = 0;
         if (!t.rows.resize(size_t{t.s.pitch} * t.box.h)) return static_cast<int>(abi::kErrNoMem);
         t.s.mem = {reinterpret_cast<uintptr_t>(t.rows.data()), t.rows.size()}, t.s.sample_stride = t.rows.size();
+        if (s.tiling) return color_rows(dev, c, t.box, t.rows.data(), t.s.pitch, false) ? 0 : static_cast<int>(abi::kErrIo);
         return dev->pipe_tex_read(dev, t.tex, s.level, s.layer, t.box.x, t.box.y, t.box.w, t.box.h, t.rows.data()) ? 0
                                                                                                                    : static_cast<int>(abi::kErrInval);
     };
@@ -1440,9 +1457,9 @@ int32_t cpu_blit(fb::FbDev* dev, const pipe::Surface& ds, const pipe::Surface& s
     auto lo = [](int32_t x, int32_t y) { return int64_t{x < y ? x : y}; };
     auto hi = [](int32_t x, int32_t y) { return int64_t{x < y ? y : x}; };
     if (b.dst[0] == b.dst[2] || b.dst[1] == b.dst[3] || b.src[0] == b.src[2] || b.src[1] == b.src[3]) return 0;
-    if (const int32_t e = stage(d, ds, b.clip.x, b.clip.y, int64_t{b.clip.x} + b.clip.w, int64_t{b.clip.y} + b.clip.h)) return e < 0 ? e : 0;
+    if (const int32_t e = stage(d, ds, dc, b.clip.x, b.clip.y, int64_t{b.clip.x} + b.clip.w, int64_t{b.clip.y} + b.clip.h)) return e < 0 ? e : 0;
     // one texel more than the rectangle: neighbours of linear filters
-    if (const int32_t e = stage(r, ss, lo(b.src[0], b.src[2]) - 1, lo(b.src[1], b.src[3]) - 1, hi(b.src[0], b.src[2]) + 1,
+    if (const int32_t e = stage(r, ss, sc, lo(b.src[0], b.src[2]) - 1, lo(b.src[1], b.src[3]) - 1, hi(b.src[0], b.src[2]) + 1,
                                 hi(b.src[1], b.src[3]) + 1))
         return e < 0 ? e : 0;
     pipe::Blit m = b;
@@ -1453,6 +1470,7 @@ int32_t cpu_blit(fb::FbDev* dev, const pipe::Surface& ds, const pipe::Surface& s
     }
     if (!g_sw_backend.blit_region(nullptr, ~uint64_t{0}, d.s, r.s, m)) return abi::kErrInval;
     dev->pipe_reason ? sw_used_driver(dev, kOpBlit) : sw_used(dev, kOpBlit, "conversion, scaling or mirroring");
+    if (ds.tiling) return color_rows(dev, dc, d.box, d.rows.data(), d.s.pitch, true) ? 0 : abi::kErrIo;
     return ds.pitch || dev->pipe_tex_write(dev, d.tex, ds.level, ds.layer, d.box.x, d.box.y, d.box.w, d.box.h, d.rows.data())
                ? 0
                : abi::kErrInval;
@@ -1477,7 +1495,7 @@ int32_t blit(fb::FbDev* dev, FileId file, const uint8_t* cmd) {
         b.src[0] = static_cast<int32_t>(sr.x), b.src[1] = static_cast<int32_t>(sr.y);
         b.src[2] = static_cast<int32_t>(sr.x + sr.w), b.src[3] = static_cast<int32_t>(sr.y + sr.h);
         b.clip = dr, b.filter = static_cast<abi::PipeFilter>(filter);
-        return cpu_blit(dev, ds, ss, b);
+        return cpu_blit(dev, ds, ss, b, bo_color(dev, file, arg(1)), bo_color(dev, file, arg(8)));
     }
     if (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear(dev, ds) || !sw_linear(dev, ss)))
         return refused(dev, kOpBlit, dev->pipe_blit);
@@ -1573,7 +1591,7 @@ int32_t blit_region(fb::FbDev* dev, FileId file, const uint8_t* cmd) {
     const uint32_t aspects = abi::kPipeBlitDepth | (pipe::fmt_has_stencil(ds.fmt) ? abi::kPipeBlitStencil : 0u);
     const bool texels = ds.samples == 1 && ss.samples == 1 && (!zs || (ds.fmt == ss.fmt && (b.mask & aspects) == aspects));
     if (texels && hw_mode(dev) && dev->pipe_blit && driver_region_blit(dev, ds, ss, b)) return driver_ok(dev, kOpBlit), 0;
-    if (g_fixed) return cpu_blit(dev, ds, ss, b);
+    if (g_fixed) return cpu_blit(dev, ds, ss, b, bo_color(dev, file, arg(1)), bo_color(dev, file, arg(4)));
     if (dev->pipe_ms_linearize && (ds.samples > 1 || ss.samples > 1) && (!sw_linear(dev, ds) || !sw_linear(dev, ss))) {
         if (!surface(dev, file, arg(1), zs, arg(2), arg(3), ds, ds.fmt, false, true) ||
             !surface(dev, file, arg(4), zs, arg(5), arg(6), ss, ss.fmt, false, true)) return abi::kErrInval;
