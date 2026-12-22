@@ -722,12 +722,32 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
         for (uint32_t rt_i = 1u; rt_i < num_rt; ++rt_i)
             vas[rt_i] = tgt.extra_targets[rt_i - 1u].gpu_va;
         store_pds_prog(pds.cpu, 0x00u, pds::pixel_event_mrt(0x18480u, vas, num_rt), true);
+        // Generate dynamic multi-emit EOT USC program at usc.cpu + 0x480u:
+        // for each target t, load PBE state words 0/1 into r0/r1 and emitpix
+        // (setting freep on the final emit).
+        uint32_t eot_at = 0x480u;
+        uint8_t ins[16]{};
+        for (uint32_t rt_i = 0u; rt_i < num_rt; ++rt_i) {
+            const uint32_t w0 = pbe_state_word0(vas[rt_i]);
+            const uint32_t w1 = pbe_state_word1_mrt(vas[rt_i], rt_i, rt_i, false);
+            const uint32_t n0 = usc::enc_mov_imm(ins, usc::temp(0u), w0);
+            for (uint32_t k = 0; k < n0; ++k) usc.cpu[eot_at++] = ins[k];
+            const uint32_t n1 = usc::enc_mov_imm(ins, usc::temp(1u), w1);
+            for (uint32_t k = 0; k < n1; ++k) usc.cpu[eot_at++] = ins[k];
+            // emitpix (freep bit on last target)
+            static constexpr uint8_t kEmitPix[8] = {0x04, 0x80, 0x20, 0x00, 0x01, 0x00, 0xf1, 0xff};
+            for (uint32_t k = 0; k < 8u; ++k) usc.cpu[eot_at + k] = kEmitPix[k];
+            if (rt_i + 1u == num_rt) usc.cpu[eot_at + 3u] = 0x01u; // freep
+            eot_at += 8u;
+        }
+        const uint32_t ne = usc::enc_end_frag(ins);
+        for (uint32_t k = 0; k < ne; ++k) usc.cpu[eot_at++] = ins[k];
     } else {
         wr32(pds.cpu, 0x08u, pbe_state_word0(tgt.gpu_va));
         wr32(pds.cpu, 0x0cu, pbe_state_word1(tgt.gpu_va));
+        wr32(usc.cpu, 0x486u, pbe_state_word0(tgt.gpu_va));
+        wr32(usc.cpu, 0x498u, pbe_state_word1(tgt.gpu_va));
     }
-    wr32(usc.cpu, 0x486u, pbe_state_word0(tgt.gpu_va));
-    wr32(usc.cpu, 0x498u, pbe_state_word1(tgt.gpu_va));
     // Background/load-op texture state samples the target surface itself.
     wr64(usc.cpu, 0x550u, target_tex_image_word0(tgt));
     wr64(usc.cpu, 0x558u, target_tex_image_word1(tgt));
@@ -805,12 +825,11 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
     wr32(gen.cpu, kGenDbiasOff + 8u, db.clamp);
 
     // Shared image/sampler state block in General heap, 32 bytes per sampler
-    // unit: sampler at sh0 (two qwords) and image at sh4 (two qwords) for unit
-    // 0, then sh8/sh12 for unit 1.  Always store a valid image state (the
-    // target image when no sampler is active).
+    // unit: upload only up to the highest used unit (descriptor trimming).
     const uint64_t target_img0 = target_tex_image_word0(tgt);
     const uint64_t target_img1 = target_tex_image_word1(tgt);
-    for (uint32_t u = 0; u < usc::kMaxTextureUnits; ++u) {
+    const uint32_t upload_units = frag.uses_texture ? tex_units : 1u;
+    for (uint32_t u = 0; u < upload_units; ++u) {
         const TextureState& tx = tgt.tex[u];
         const uint32_t off = kGenTexStateOff + u * 0x20u;
         wr64(gen.cpu, off + 0x00u, tx.enabled ? tx.sampler_word0 : 0u);

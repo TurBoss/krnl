@@ -7,6 +7,7 @@
 #include "common/open_files.h"
 #include "common/ring_client.h"
 #include "abi/endian.h"
+#include "usr/usr.h"
 
 namespace {
 
@@ -14,6 +15,7 @@ using abi::rd_le16;
 using abi::rd_le32;
 using abi::rd_le64;
 
+constexpr uint16_t kTagSpar = 0u;   // Sparing Table
 constexpr uint16_t kTagAvdp = 2u;   // Anchor Volume Descriptor Pointer
 constexpr uint16_t kTagPd   = 5u;   // Partition Descriptor
 constexpr uint16_t kTagLvd  = 6u;   // Logical Volume Descriptor
@@ -24,9 +26,13 @@ constexpr uint16_t kTagAed  = 258u; // Allocation Extent Descriptor
 constexpr uint16_t kTagFe   = 261u; // File Entry
 constexpr uint16_t kTagEfe  = 266u; // Extended File Entry
 
-constexpr uint8_t kFileTypeDir     = 4u;
-constexpr uint8_t kFileTypeFile    = 5u;
-constexpr uint8_t kFileTypeSymlink = 12u;
+constexpr uint8_t kFileTypeUnspec     = 0u;
+constexpr uint8_t kFileTypeDir        = 4u;
+constexpr uint8_t kFileTypeFile       = 5u;
+constexpr uint8_t kFileTypeSymlink    = 12u;
+constexpr uint8_t kFileTypeVat        = 248u;
+constexpr uint8_t kFileTypeMetaFile   = 250u;
+constexpr uint8_t kFileTypeMetaMirror = 251u;
 
 constexpr uint8_t kFidDeleted = 0x04u;
 constexpr uint8_t kFidParent  = 0x08u;
@@ -34,6 +40,94 @@ constexpr uint8_t kFidParent  = 0x08u;
 constexpr uint32_t kAdShort  = 0u;
 constexpr uint32_t kAdLong   = 1u;
 constexpr uint32_t kAdInline = 3u;
+
+constexpr uint32_t kInvalidLoc = 0xFFFFFFFFu;
+constexpr uint32_t kSparingDefective = 0xFFFFFFF0u;
+
+enum class PartMapType : uint8_t {
+    kNone = 0,
+    kPhys = 1,
+    kSparable = 2,
+    kMeta = 3,
+    kVat = 4,
+};
+
+// Trivially destructible dynamic buffer (safe in static objects with -fno-c++-static-destructors).
+template <typename T>
+struct PodBuf {
+    T*     data;
+    size_t count;
+    size_t cap;
+
+    void reset() {
+        if (data) usr::free(data);
+        data = nullptr;
+        count = 0;
+        cap = 0;
+    }
+
+    bool reserve(size_t n) {
+        if (n <= cap) return true;
+        size_t next = cap ? cap : 16u;
+        while (next < n) next *= 2u;
+        T* p = static_cast<T*>(usr::malloc(next * sizeof(T)));
+        if (!p) return false;
+        for (size_t i = 0; i < count; ++i) p[i] = data[i];
+        if (data) usr::free(data);
+        data = p;
+        cap = next;
+        return true;
+    }
+
+    bool push(const T& v) {
+        if (count == cap && !reserve(count + 1u)) return false;
+        data[count++] = v;
+        return true;
+    }
+};
+
+struct PhysPart {
+    uint16_t part_num;
+    uint32_t start; // in logical sectors
+    uint32_t len;   // in logical blocks
+};
+
+struct SparingEntry {
+    uint32_t orig_loc;   // partition-relative LBN (packet-aligned)
+    uint32_t mapped_loc; // absolute logical sector number
+};
+
+struct MetaExtent {
+    uint32_t meta_lbn;
+    uint32_t phys_lbn;
+    uint32_t blocks;
+    uint16_t part_ref;
+    bool     sparse;
+};
+
+struct PartMap {
+    PartMapType type;
+    uint16_t    part_num;
+    uint16_t    phys_idx;
+    uint16_t    base_part_ref; // underlying Type 1 / Sparable part_ref (0xFFFF if none)
+    // Sparable Partition fields
+    uint16_t    packet_len;
+    uint8_t     num_sparing_tables;
+    uint32_t    sparing_table_size;
+    uint32_t    sparing_table_locs[4];
+    // Metadata Partition fields
+    uint32_t    meta_file_loc;
+    uint32_t    meta_mirror_loc;
+};
+
+bool regid_eq(const uint8_t* regid, const char* id) {
+    const uint8_t* p = regid + 1u; // skip flags byte
+    size_t i = 0;
+    for (; id[i] != '\0'; ++i) {
+        if (i >= 23u || p[i] != static_cast<uint8_t>(id[i])) return false;
+    }
+    return i == 23u || p[i] == 0u;
+}
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
     static usr::ClientShmWindow w{};
@@ -96,9 +190,10 @@ size_t decode_cs0(const uint8_t* src, size_t slen, char* out, size_t cap) {
 
 struct UdfEntry {
     uint32_t icb_lbn;
+    uint16_t icb_part_ref;
     uint64_t info_len;
     uint32_t unique_id;
-    uint8_t  file_type; // 4=dir, 5=file, 12=symlink
+    uint8_t  file_type; // 4=dir, 5=file, 12=symlink (plus 0/248/250/251 internally)
     uint8_t  ad_type;   // icb_flags & 7
     uint32_t ad_off;
     uint32_t ad_len;
@@ -115,11 +210,24 @@ struct UdfFs {
 
     uint32_t sector_size;
     uint32_t block_size;
-    uint32_t part_start; // in logical sectors
-    uint32_t part_len;   // in logical blocks
+    uint32_t part_start; // primary partition start in logical sectors
+    uint32_t part_len;   // primary partition length in logical blocks
     uint32_t fsd_lbn;
+    uint16_t fsd_part_ref;
     UdfEntry root;
     bool     mounted;
+
+    static constexpr size_t kMaxPhysParts = 8;
+    static constexpr size_t kMaxPartMaps  = 8;
+    PhysPart phys_parts[kMaxPhysParts];
+    uint32_t num_phys_parts;
+    PartMap  part_maps[kMaxPartMaps];
+    uint32_t num_part_maps;
+
+    PodBuf<SparingEntry> sparing_entries;
+    PodBuf<MetaExtent>   meta_extents;
+    PodBuf<uint32_t>     vat_entries;
+    PartMapType          active_map_type;
 
     // 8-slot 4096-byte block cache inside 32 KiB SHM (covers 512/1024/2048/4096-byte blocks).
     static constexpr size_t kCacheSlots = 8;
@@ -132,6 +240,28 @@ struct UdfFs {
 
     void invalidate_cache() {
         for (size_t i = 0; i < kCacheSlots; ++i) cache_valid[i] = false;
+    }
+
+    void reset_maps() {
+        num_phys_parts = 0;
+        num_part_maps = 0;
+        sparing_entries.reset();
+        meta_extents.reset();
+        vat_entries.reset();
+        active_map_type = PartMapType::kPhys;
+        part_start = 0;
+        part_len = 0;
+        fsd_lbn = 0;
+        fsd_part_ref = 0;
+    }
+
+    const char* active_map_name() const {
+        switch (active_map_type) {
+            case PartMapType::kMeta:     return "meta";
+            case PartMapType::kVat:      return "vat";
+            case PartMapType::kSparable: return "sparable";
+            default:                     return "phys";
+        }
     }
 
     const uint8_t* read_bytes_cached(uint64_t byte_off, uint32_t len) {
@@ -156,7 +286,7 @@ struct UdfFs {
         sq.aux[1] = byte_off;
         int32_t r = abi::kErrAgain;
         while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
-        if (r < 0) return nullptr;
+        if (r < static_cast<int32_t>(len)) return nullptr;
         cache_valid[victim] = true;
         cache_off[victim] = byte_off;
         cache_len[victim] = len;
@@ -164,18 +294,76 @@ struct UdfFs {
         return reinterpret_cast<const uint8_t*>(shm_buf) + victim * kSlotSize;
     }
 
-    const uint8_t* read_sector(uint32_t sec) {
-        return read_bytes_cached(static_cast<uint64_t>(sec) * sector_size, sector_size);
+    const uint8_t* read_sector(uint64_t sec) {
+        return read_bytes_cached(sec * sector_size, sector_size);
     }
 
-    const uint8_t* read_part_block(uint32_t lbn) {
-        const uint64_t base = static_cast<uint64_t>(part_start) * sector_size;
+    const uint8_t* read_phys_block(uint32_t phys_idx, uint32_t lbn) {
+        if (phys_idx >= num_phys_parts) return nullptr;
+        const uint64_t base = static_cast<uint64_t>(phys_parts[phys_idx].start) * sector_size;
         return read_bytes_cached(base + static_cast<uint64_t>(lbn) * block_size, block_size);
     }
 
-    bool parse_icb(uint32_t lbn, UdfEntry* out) {
-        const uint8_t* blk = read_part_block(lbn);
-        if (!blk) return false;
+    const uint8_t* read_block(uint16_t part_ref, uint32_t lbn, uint32_t depth = 0) {
+        if (depth >= 4u || part_ref >= num_part_maps) return nullptr;
+        const PartMap& pm = part_maps[part_ref];
+        if (pm.type == PartMapType::kPhys) {
+            return read_phys_block(pm.phys_idx, lbn);
+        }
+        if (pm.type == PartMapType::kSparable) {
+            if (pm.packet_len > 0 && sparing_entries.count > 0) {
+                const uint32_t pkt_lbn = (lbn / pm.packet_len) * pm.packet_len;
+                const uint32_t pkt_off = lbn % pm.packet_len;
+                for (size_t i = 0; i < sparing_entries.count; ++i) {
+                    if (sparing_entries.data[i].orig_loc == pkt_lbn) {
+                        const uint64_t byte_off =
+                            static_cast<uint64_t>(sparing_entries.data[i].mapped_loc) * sector_size +
+                            static_cast<uint64_t>(pkt_off) * block_size;
+                        return read_bytes_cached(byte_off, block_size);
+                    }
+                }
+            }
+            return read_phys_block(pm.phys_idx, lbn);
+        }
+        if (pm.type == PartMapType::kMeta) {
+            // Binary search sorted metadata extents.
+            size_t lo = 0, hi = meta_extents.count;
+            while (lo < hi) {
+                const size_t mid = lo + ((hi - lo) >> 1);
+                const MetaExtent& e = meta_extents.data[mid];
+                if (lbn < e.meta_lbn) {
+                    hi = mid;
+                } else if (lbn >= e.meta_lbn + e.blocks) {
+                    lo = mid + 1u;
+                } else {
+                    if (e.sparse) {
+                        static const uint8_t kZeroBlock[kSlotSize]{};
+                        return kZeroBlock;
+                    }
+                    const uint32_t target_lbn = e.phys_lbn + (lbn - e.meta_lbn);
+                    if (e.part_ref < num_part_maps && e.part_ref != part_ref) {
+                        return read_block(e.part_ref, target_lbn, depth + 1u);
+                    }
+                    return read_phys_block(pm.phys_idx, target_lbn);
+                }
+            }
+            return nullptr;
+        }
+        if (pm.type == PartMapType::kVat) {
+            if (lbn >= vat_entries.count) return nullptr;
+            const uint32_t phys_lbn = vat_entries.data[lbn];
+            if (phys_lbn == kInvalidLoc) return nullptr;
+            if (pm.base_part_ref < num_part_maps && pm.base_part_ref != part_ref) {
+                return read_block(pm.base_part_ref, phys_lbn, depth + 1u);
+            }
+            return read_phys_block(pm.phys_idx, phys_lbn);
+        }
+        return nullptr;
+    }
+
+    bool parse_icb_buf(const uint8_t* blk, uint32_t buf_len, uint32_t lbn, uint16_t part_ref,
+                       UdfEntry* out, bool allow_special = false) const {
+        if (!blk || buf_len < 176u) return false;
         const uint16_t tag_id = rd_le16(blk);
         uint32_t ea_off = 0;
         uint32_t hdr_size = 0;
@@ -191,55 +379,452 @@ struct UdfFs {
         } else {
             return false;
         }
-        if (hdr_size > block_size) return false;
+        if (hdr_size > buf_len) return false;
         const uint8_t ftype = blk[27];
-        if (ftype != kFileTypeDir && ftype != kFileTypeFile && ftype != kFileTypeSymlink) {
-            return false;
+        if (!allow_special) {
+            if (ftype != kFileTypeDir && ftype != kFileTypeFile && ftype != kFileTypeSymlink) {
+                return false;
+            }
         }
         const uint16_t icb_flags = rd_le16(blk + 34);
         const uint32_t l_ea = rd_le32(blk + ea_off);
         const uint32_t l_ad = rd_le32(blk + ea_off + 4u);
         const uint64_t ad_off = static_cast<uint64_t>(hdr_size) + l_ea;
-        if (ad_off > block_size) return false;
+        if (ad_off > buf_len) return false;
         uint32_t clamped_ad = l_ad;
-        if (ad_off + clamped_ad > block_size) {
-            clamped_ad = static_cast<uint32_t>(block_size - ad_off);
+        if (ad_off + clamped_ad > buf_len) {
+            clamped_ad = static_cast<uint32_t>(buf_len - ad_off);
         }
-        out->icb_lbn   = lbn;
-        out->info_len  = rd_le64(blk + 56);
-        out->unique_id = static_cast<uint32_t>(rd_le64(blk + uid_off));
-        out->file_type = ftype;
-        out->ad_type   = static_cast<uint8_t>(icb_flags & 7u);
-        out->ad_off    = static_cast<uint32_t>(ad_off);
-        out->ad_len    = clamped_ad;
+        out->icb_lbn      = lbn;
+        out->icb_part_ref = part_ref;
+        out->info_len     = rd_le64(blk + 56);
+        out->unique_id    = static_cast<uint32_t>(rd_le64(blk + uid_off));
+        out->file_type    = ftype;
+        out->ad_type      = static_cast<uint8_t>(icb_flags & 7u);
+        out->ad_off       = static_cast<uint32_t>(ad_off);
+        out->ad_len       = clamped_ad;
         return true;
+    }
+
+    bool parse_icb(uint32_t lbn, uint16_t part_ref, UdfEntry* out, bool allow_special = false) {
+        const uint8_t* blk = read_block(part_ref, lbn);
+        return parse_icb_buf(blk, block_size, lbn, part_ref, out, allow_special);
+    }
+
+    bool load_sparing_table(const PartMap& pm) {
+        sparing_entries.reset();
+        const uint8_t ntables = pm.num_sparing_tables <= 4u ? pm.num_sparing_tables : 4u;
+        uint32_t best_seq = 0;
+        bool have_best = false;
+        uint32_t best_loc = 0;
+        uint16_t best_rt_l = 0;
+
+        for (uint8_t i = 0; i < ntables; ++i) {
+            const uint32_t loc = pm.sparing_table_locs[i];
+            if (loc == 0 || loc == kInvalidLoc) continue;
+            const uint8_t* s = read_sector(loc);
+            if (!s || sector_size < 56u) continue;
+            if (!valid_tag(s, kTagSpar)) continue;
+            if (!regid_eq(s + 16u, "*UDF Sparing Table")) continue;
+            const uint16_t rt_l = rd_le16(s + 48u);
+            const uint32_t seq = rd_le32(s + 52u);
+            if (!have_best || seq > best_seq) {
+                have_best = true;
+                best_seq = seq;
+                best_loc = loc;
+                best_rt_l = rt_l;
+            }
+        }
+        if (!have_best) return false;
+
+        uint32_t tbl_bytes = 56u + static_cast<uint32_t>(best_rt_l) * 8u;
+        if (pm.sparing_table_size >= 56u && pm.sparing_table_size < tbl_bytes) {
+            tbl_bytes = pm.sparing_table_size;
+        }
+        constexpr uint32_t kMaxSparingBytes = 65536u;
+        if (tbl_bytes > kMaxSparingBytes) tbl_bytes = kMaxSparingBytes;
+        const uint32_t nentries = (tbl_bytes > 56u) ? ((tbl_bytes - 56u) / 8u) : 0u;
+
+        for (uint32_t e = 0; e < nentries; ++e) {
+            const uint32_t byte_in_tbl = 56u + e * 8u;
+            const uint32_t sec_idx = byte_in_tbl / sector_size;
+            const uint32_t sec_off = byte_in_tbl % sector_size;
+            uint8_t raw[8];
+            if (sec_off + 8u <= sector_size) {
+                const uint8_t* s = read_sector(static_cast<uint64_t>(best_loc) + sec_idx);
+                if (!s) break;
+                for (size_t k = 0; k < 8u; ++k) raw[k] = s[sec_off + k];
+            } else {
+                const uint8_t* s0 = read_sector(static_cast<uint64_t>(best_loc) + sec_idx);
+                const uint8_t* s1 = read_sector(static_cast<uint64_t>(best_loc) + sec_idx + 1u);
+                if (!s0 || !s1) break;
+                const uint32_t first = sector_size - sec_off;
+                for (uint32_t k = 0; k < first; ++k) raw[k] = s0[sec_off + k];
+                for (uint32_t k = first; k < 8u; ++k) raw[k] = s1[k - first];
+            }
+            const uint32_t orig_loc = rd_le32(raw);
+            const uint32_t mapped_loc = rd_le32(raw + 4u);
+            if (orig_loc < kSparingDefective && mapped_loc != kInvalidLoc) {
+                if (!sparing_entries.push(SparingEntry{orig_loc, mapped_loc})) break;
+            }
+        }
+        return true;
+    }
+
+    bool load_meta_file_extents(uint32_t meta_lbn, uint16_t base_part_ref, uint32_t phys_idx) {
+        meta_extents.reset();
+        const uint8_t* fe = (base_part_ref < num_part_maps)
+                          ? read_block(base_part_ref, meta_lbn)
+                          : read_phys_block(phys_idx, meta_lbn);
+        if (!fe) return false;
+        static uint8_t fe_buf[kSlotSize];
+        for (uint32_t i = 0; i < block_size; ++i) fe_buf[i] = fe[i];
+
+        UdfEntry ent{};
+        if (!parse_icb_buf(fe_buf, block_size, meta_lbn, base_part_ref, &ent, true)) return false;
+        if (ent.file_type != kFileTypeMetaFile && ent.file_type != kFileTypeMetaMirror) {
+            return false;
+        }
+        const uint32_t ad_size = (ent.ad_type == kAdShort) ? 8u
+                               : (ent.ad_type == kAdLong)  ? 16u : 0u;
+        if (ad_size == 0) return false;
+
+        const uint8_t* ad_ptr = fe_buf + ent.ad_off;
+        uint32_t ad_rem = ent.ad_len;
+        uint32_t cur_meta_lbn = 0;
+        uint16_t cur_part_ref = base_part_ref;
+        uint32_t aed_hops = 0;
+
+        while (ad_rem >= ad_size) {
+            const uint32_t raw_len = rd_le32(ad_ptr);
+            const uint32_t ext_type = raw_len >> 30;
+            const uint32_t ext_len = raw_len & 0x3FFFFFFFu;
+            const uint32_t ext_lbn = rd_le32(ad_ptr + 4u);
+            const uint16_t ext_part = (ent.ad_type == kAdLong) ? rd_le16(ad_ptr + 8u) : cur_part_ref;
+            ad_ptr += ad_size;
+            ad_rem -= ad_size;
+
+            if (ext_len == 0) break;
+
+            if (ext_type == 3u) {
+                if (++aed_hops > 64u) break;
+                const uint8_t* aed = (ext_part < num_part_maps)
+                                   ? read_block(ext_part, ext_lbn)
+                                   : read_phys_block(phys_idx, ext_lbn);
+                if (!aed || !valid_tag(aed, kTagAed)) break;
+                for (uint32_t i = 0; i < block_size; ++i) fe_buf[i] = aed[i];
+                uint32_t next_len = rd_le32(fe_buf + 20u);
+                if (24u + next_len > block_size) next_len = block_size - 24u;
+                ad_ptr = fe_buf + 24u;
+                ad_rem = next_len;
+                cur_part_ref = ext_part;
+                continue;
+            }
+
+            const uint32_t nblks = (ext_len + block_size - 1u) / block_size;
+            if (nblks > 0) {
+                if (!meta_extents.push(MetaExtent{cur_meta_lbn, ext_lbn, nblks, ext_part, ext_type != 0u})) {
+                    return false;
+                }
+                cur_meta_lbn += nblks;
+            }
+        }
+        return meta_extents.count > 0;
+    }
+
+    uint64_t find_last_readable_sector() {
+        uint64_t lo = 256u;
+        if (!read_sector(lo)) {
+            lo = 0u;
+            if (!read_sector(lo)) return 0u;
+        }
+        uint64_t hi = static_cast<uint64_t>(part_start) + static_cast<uint64_t>(part_len);
+        if (hi <= lo) hi = lo + 1u;
+        constexpr uint64_t kMaxSector = 1ULL << 32;
+        uint64_t step = hi - lo;
+        while (hi < kMaxSector && read_sector(hi)) {
+            lo = hi;
+            if (step < (kMaxSector >> 1)) step <<= 1;
+            hi = (lo <= kMaxSector - step) ? (lo + step) : kMaxSector;
+        }
+        while (lo + 1u < hi) {
+            const uint64_t mid = lo + ((hi - lo) >> 1);
+            if (read_sector(mid)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    bool load_vat(const PartMap& pm) {
+        vat_entries.reset();
+        const uint64_t last_sec = find_last_readable_sector();
+        if (last_sec == 0) return false;
+
+        constexpr uint64_t kMaxProbeBack = 512u;
+        const uint64_t min_sec = (last_sec > kMaxProbeBack) ? (last_sec - kMaxProbeBack) : 0u;
+        constexpr uint64_t kMaxVatBytes = 4u * 1024u * 1024u;
+
+        static uint8_t vat_fe_buf[kSlotSize];
+        for (uint64_t sec = last_sec; ; --sec) {
+            const uint8_t* raw = read_sector(sec);
+            if (raw) {
+                const uint32_t fe_bytes = (sector_size < kSlotSize) ? sector_size : kSlotSize;
+                for (uint32_t i = 0; i < fe_bytes; ++i) vat_fe_buf[i] = raw[i];
+                UdfEntry vent{};
+                if (parse_icb_buf(vat_fe_buf, fe_bytes, 0u, pm.base_part_ref, &vent, true) &&
+                    (vent.file_type == kFileTypeUnspec || vent.file_type == kFileTypeVat ||
+                     vent.file_type == kFileTypeFile) &&
+                    vent.info_len >= 36u && vent.info_len <= kMaxVatBytes) {
+                    const size_t vlen = static_cast<size_t>(vent.info_len);
+                    uint8_t* vdata = static_cast<uint8_t*>(usr::malloc(vlen));
+                    if (vdata) {
+                        const size_t got = read_icb_stream(vat_fe_buf, vent, pm.base_part_ref,
+                                                           pm.phys_idx, 0, vdata, vlen);
+                        bool ok = false;
+                        size_t tbl_off = 0;
+                        size_t tbl_count = 0;
+                        if (got == vlen) {
+                            // Check UDF 1.50 VAT trailer at end of file (36 bytes).
+                            if (vlen >= 36u && regid_eq(vdata + vlen - 36u, "*UDF Virtual Alloc Tbl")) {
+                                tbl_off = 0;
+                                tbl_count = (vlen - 36u) / 4u;
+                                ok = true;
+                            } else if (vlen >= 152u) {
+                                // Check UDF 2.00+ VAT header at start of file.
+                                const uint16_t hdr_len = rd_le16(vdata);
+                                const uint16_t imp_len = rd_le16(vdata + 2u);
+                                if (hdr_len >= 152u && hdr_len <= vlen &&
+                                    hdr_len == static_cast<uint32_t>(152u) + imp_len) {
+                                    tbl_off = hdr_len;
+                                    tbl_count = (vlen - hdr_len) / 4u;
+                                    ok = true;
+                                }
+                            }
+                        }
+                        if (ok && tbl_count > 0 && vat_entries.reserve(tbl_count)) {
+                            for (size_t i = 0; i < tbl_count; ++i) {
+                                (void)vat_entries.push(rd_le32(vdata + tbl_off + i * 4u));
+                            }
+                            usr::free(vdata);
+                            return true;
+                        }
+                        usr::free(vdata);
+                    }
+                }
+            }
+            if (sec == min_sec || sec == 0) break;
+        }
+        return false;
+    }
+
+    bool init_partition_maps() {
+        if (num_phys_parts == 0) return false;
+        if (num_part_maps == 0) {
+            part_maps[0] = PartMap{};
+            part_maps[0].type = PartMapType::kPhys;
+            part_maps[0].part_num = phys_parts[0].part_num;
+            num_part_maps = 1;
+        }
+
+        // Resolve physical partition indices.
+        for (uint32_t i = 0; i < num_part_maps; ++i) {
+            part_maps[i].phys_idx = 0;
+            part_maps[i].base_part_ref = 0xFFFFu;
+            for (uint32_t p = 0; p < num_phys_parts; ++p) {
+                if (phys_parts[p].part_num == part_maps[i].part_num) {
+                    part_maps[i].phys_idx = static_cast<uint16_t>(p);
+                    break;
+                }
+            }
+        }
+
+        // Resolve base_part_ref for Metadata and VAT partitions (pointing to matching Phys/Sparable map).
+        for (uint32_t i = 0; i < num_part_maps; ++i) {
+            if (part_maps[i].type == PartMapType::kMeta || part_maps[i].type == PartMapType::kVat) {
+                for (uint32_t j = 0; j < num_part_maps; ++j) {
+                    if (j == i) continue;
+                    if ((part_maps[j].type == PartMapType::kPhys ||
+                         part_maps[j].type == PartMapType::kSparable) &&
+                        part_maps[j].part_num == part_maps[i].part_num) {
+                        part_maps[i].base_part_ref = static_cast<uint16_t>(j);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Set primary part_start / part_len from first physical partition (or fsd partition's phys).
+        uint32_t primary_phys = 0;
+        if (fsd_part_ref < num_part_maps) primary_phys = part_maps[fsd_part_ref].phys_idx;
+        part_start = phys_parts[primary_phys].start;
+        part_len   = phys_parts[primary_phys].len;
+
+        // Step 1: Load Sparable partition tables first (Metadata/VAT may sit on top of Sparable).
+        for (uint32_t i = 0; i < num_part_maps; ++i) {
+            if (part_maps[i].type == PartMapType::kSparable) {
+                // Sparing table load is best-effort if all entries are unused, but fail if none valid.
+                if (!load_sparing_table(part_maps[i])) return false;
+            }
+        }
+
+        // Step 2: Load Metadata partition extent list (with mirror fallback).
+        for (uint32_t i = 0; i < num_part_maps; ++i) {
+            if (part_maps[i].type == PartMapType::kMeta) {
+                bool ok = false;
+                if (part_maps[i].meta_file_loc != kInvalidLoc) {
+                    ok = load_meta_file_extents(part_maps[i].meta_file_loc,
+                                                part_maps[i].base_part_ref,
+                                                part_maps[i].phys_idx);
+                }
+                if (!ok && part_maps[i].meta_mirror_loc != kInvalidLoc) {
+                    ok = load_meta_file_extents(part_maps[i].meta_mirror_loc,
+                                                part_maps[i].base_part_ref,
+                                                part_maps[i].phys_idx);
+                }
+                if (!ok) return false;
+            }
+        }
+
+        // Step 3: Load VAT for Virtual partition.
+        for (uint32_t i = 0; i < num_part_maps; ++i) {
+            if (part_maps[i].type == PartMapType::kVat) {
+                if (!load_vat(part_maps[i])) return false;
+            }
+        }
+
+        // Determine active map type for .ctl reporting.
+        active_map_type = PartMapType::kPhys;
+        if (fsd_part_ref < num_part_maps && part_maps[fsd_part_ref].type != PartMapType::kNone) {
+            active_map_type = part_maps[fsd_part_ref].type;
+        }
+        if (active_map_type == PartMapType::kPhys) {
+            for (uint32_t i = 0; i < num_part_maps; ++i) {
+                if (part_maps[i].type == PartMapType::kMeta) {
+                    active_map_type = PartMapType::kMeta;
+                    break;
+                }
+                if (part_maps[i].type == PartMapType::kVat) {
+                    active_map_type = PartMapType::kVat;
+                } else if (part_maps[i].type == PartMapType::kSparable &&
+                           active_map_type == PartMapType::kPhys) {
+                    active_map_type = PartMapType::kSparable;
+                }
+            }
+        }
+        return true;
+    }
+
+    void parse_lvd_part_maps(uint32_t lvd_sec, uint32_t map_table_len, uint32_t nmaps) {
+        num_part_maps = 0;
+        if (nmaps == 0 || map_table_len == 0) return;
+        if (nmaps > kMaxPartMaps) nmaps = kMaxPartMaps;
+        constexpr uint32_t kMaxMapTable = 2048u;
+        if (map_table_len > kMaxMapTable) map_table_len = kMaxMapTable;
+
+        uint8_t tbl[kMaxMapTable];
+        uint32_t copied = 0;
+        while (copied < map_table_len) {
+            const uint32_t abs_off = 440u + copied;
+            const uint32_t sec_idx = abs_off / sector_size;
+            const uint32_t sec_off = abs_off % sector_size;
+            const uint8_t* s = read_sector(static_cast<uint64_t>(lvd_sec) + sec_idx);
+            if (!s) break;
+            uint32_t step = sector_size - sec_off;
+            if (step > map_table_len - copied) step = map_table_len - copied;
+            for (uint32_t k = 0; k < step; ++k) tbl[copied + k] = s[sec_off + k];
+            copied += step;
+        }
+
+        uint32_t off = 0;
+        for (uint32_t m = 0; m < nmaps && off + 2u <= copied; ++m) {
+            const uint8_t mtype = tbl[off];
+            const uint8_t mlen = tbl[off + 1u];
+            if (mlen < 2u || off + mlen > copied) break;
+
+            PartMap pm{};
+            if (mtype == 1u && mlen >= 6u) {
+                pm.type = PartMapType::kPhys;
+                pm.part_num = rd_le16(tbl + off + 4u);
+            } else if (mtype == 2u && mlen >= 64u) {
+                const uint8_t* eid = tbl + off + 4u;
+                pm.part_num = rd_le16(tbl + off + 38u);
+                if (regid_eq(eid, "*UDF Virtual Partition")) {
+                    pm.type = PartMapType::kVat;
+                } else if (regid_eq(eid, "*UDF Sparable Partition")) {
+                    pm.type = PartMapType::kSparable;
+                    pm.packet_len = rd_le16(tbl + off + 40u);
+                    pm.num_sparing_tables = tbl[off + 42u];
+                    pm.sparing_table_size = rd_le32(tbl + off + 44u);
+                    for (uint32_t k = 0; k < 4u; ++k) {
+                        pm.sparing_table_locs[k] = rd_le32(tbl + off + 48u + k * 4u);
+                    }
+                } else if (regid_eq(eid, "*UDF Metadata Partition")) {
+                    pm.type = PartMapType::kMeta;
+                    pm.meta_file_loc = rd_le32(tbl + off + 40u);
+                    pm.meta_mirror_loc = rd_le32(tbl + off + 44u);
+                } else {
+                    pm.type = PartMapType::kNone;
+                }
+            }
+            part_maps[num_part_maps++] = pm;
+            off += mlen;
+        }
     }
 
     bool parse_vds(uint32_t vds_loc, uint32_t vds_len) {
         if (vds_len < sector_size) return false;
+        reset_maps();
         uint32_t nsec = vds_len / sector_size;
         if (nsec > 256u) nsec = 256u;
         bool got_pd = false;
         bool got_lvd = false;
+        uint32_t lvd_sec = 0;
+        uint32_t lvd_map_table_len = 0;
+        uint32_t lvd_num_part_maps = 0;
+
         for (uint32_t i = 0; i < nsec; ++i) {
-            const uint8_t* d = read_sector(vds_loc + i);
+            const uint8_t* d = read_sector(static_cast<uint64_t>(vds_loc) + i);
             if (!d) break;
             const uint16_t tag_id = rd_le16(d);
             if (tag_id == kTagTd && valid_tag(d, kTagTd)) break;
             if (tag_id == kTagPd && valid_tag(d, kTagPd)) {
-                part_start = rd_le32(d + 188);
-                part_len   = rd_le32(d + 192);
-                got_pd = true;
+                const uint16_t pnum = rd_le16(d + 22u);
+                const uint32_t pstart = rd_le32(d + 188u);
+                const uint32_t plen = rd_le32(d + 192u);
+                if (plen > 0) {
+                    bool updated = false;
+                    for (uint32_t p = 0; p < num_phys_parts; ++p) {
+                        if (phys_parts[p].part_num == pnum) {
+                            phys_parts[p].start = pstart;
+                            phys_parts[p].len = plen;
+                            updated = true;
+                            break;
+                        }
+                    }
+                    if (!updated && num_phys_parts < kMaxPhysParts) {
+                        phys_parts[num_phys_parts++] = PhysPart{pnum, pstart, plen};
+                    }
+                    got_pd = true;
+                }
             } else if (tag_id == kTagLvd && valid_tag(d, kTagLvd)) {
-                const uint32_t lbs = rd_le32(d + 212);
+                const uint32_t lbs = rd_le32(d + 212u);
                 if (lbs == 512u || lbs == 1024u || lbs == 2048u || lbs == 4096u) {
                     block_size = lbs;
-                    fsd_lbn = rd_le32(d + 252);
+                    fsd_lbn = rd_le32(d + 252u);
+                    fsd_part_ref = rd_le16(d + 256u);
+                    lvd_map_table_len = rd_le32(d + 264u);
+                    lvd_num_part_maps = rd_le32(d + 268u);
+                    lvd_sec = vds_loc + i;
                     got_lvd = true;
                 }
             }
         }
-        return got_pd && got_lvd && part_len > 0;
+        if (!got_pd || !got_lvd) return false;
+        parse_lvd_part_maps(lvd_sec, lvd_map_table_len, lvd_num_part_maps);
+        return init_partition_maps();
     }
 
     bool try_mount_sector_size(uint32_t ssz) {
@@ -262,10 +847,11 @@ struct UdfFs {
             }
 
             invalidate_cache();
-            const uint8_t* fsd = read_part_block(fsd_lbn);
+            const uint8_t* fsd = read_block(fsd_part_ref, fsd_lbn);
             if (!fsd || !valid_tag(fsd, kTagFsd) || block_size < 416u) continue;
             const uint32_t root_icb_lbn = rd_le32(fsd + 404);
-            if (!parse_icb(root_icb_lbn, &root) || !root.is_dir()) continue;
+            const uint16_t root_icb_part = rd_le16(fsd + 408);
+            if (!parse_icb(root_icb_lbn, root_icb_part, &root) || !root.is_dir()) continue;
             mounted = true;
             return true;
         }
@@ -280,17 +866,20 @@ struct UdfFs {
         return false;
     }
 
-    // Read bytes from an ICB's data stream (inline, short ADs, long ADs, plus AED chaining).
-    size_t read_file_data(const UdfEntry& ent, uint64_t off, uint8_t* dst, size_t want) {
-        if (off >= ent.info_len || want == 0) return 0;
+    // Read bytes from an ICB's data stream given its FE/EFE block buffer.
+    size_t read_icb_stream(const uint8_t* fe_src, const UdfEntry& ent,
+                           uint16_t default_part_ref, uint32_t fallback_phys_idx,
+                           uint64_t off, uint8_t* dst, size_t want) {
+        if (!fe_src || off >= ent.info_len || want == 0) return 0;
         const uint64_t avail = ent.info_len - off;
         if (want > avail) want = static_cast<size_t>(avail);
 
         // Copy the FE/EFE block into a local buffer so reading data blocks cannot evict it.
         static uint8_t icb_buf[kSlotSize];
-        const uint8_t* fe = read_part_block(ent.icb_lbn);
-        if (!fe) return 0;
-        for (uint32_t i = 0; i < block_size; ++i) icb_buf[i] = fe[i];
+        if (fe_src != icb_buf) {
+            const uint32_t copy_len = (block_size <= kSlotSize) ? block_size : kSlotSize;
+            for (uint32_t i = 0; i < copy_len; ++i) icb_buf[i] = fe_src[i];
+        }
 
         if (ent.ad_type == kAdInline) {
             const uint64_t lim = ent.ad_len;
@@ -309,6 +898,7 @@ struct UdfFs {
 
         const uint8_t* ad_ptr = icb_buf + ent.ad_off;
         uint32_t ad_rem = ent.ad_len;
+        uint16_t cur_part_ref = default_part_ref;
         uint64_t cur_pos = 0;
         size_t copied = 0;
         uint32_t aed_hops = 0;
@@ -318,6 +908,7 @@ struct UdfFs {
             const uint32_t ext_type = raw_len >> 30;
             const uint32_t ext_len = raw_len & 0x3FFFFFFFu;
             const uint32_t ext_lbn = rd_le32(ad_ptr + 4u);
+            const uint16_t ext_part = (ent.ad_type == kAdLong) ? rd_le16(ad_ptr + 8u) : cur_part_ref;
             ad_ptr += ad_size;
             ad_rem -= ad_size;
 
@@ -326,13 +917,16 @@ struct UdfFs {
             if (ext_type == 3u) {
                 // Continuation to an Allocation Extent Descriptor (tag 258).
                 if (++aed_hops > 64u) break;
-                const uint8_t* aed = read_part_block(ext_lbn);
+                const uint8_t* aed = (ext_part < num_part_maps)
+                                   ? read_block(ext_part, ext_lbn)
+                                   : read_phys_block(fallback_phys_idx, ext_lbn);
                 if (!aed || !valid_tag(aed, kTagAed)) break;
                 for (uint32_t i = 0; i < block_size; ++i) icb_buf[i] = aed[i];
                 uint32_t next_len = rd_le32(icb_buf + 20u);
                 if (24u + next_len > block_size) next_len = block_size - 24u;
                 ad_ptr = icb_buf + 24u;
                 ad_rem = next_len;
+                cur_part_ref = ext_part;
                 continue;
             }
 
@@ -350,7 +944,9 @@ struct UdfFs {
                         const uint32_t blk_off = static_cast<uint32_t>((in_ext + done) % block_size);
                         size_t step = block_size - blk_off;
                         if (step > chunk - done) step = chunk - done;
-                        const uint8_t* bp = read_part_block(ext_lbn + blk_idx);
+                        const uint8_t* bp = (ext_part < num_part_maps)
+                                          ? read_block(ext_part, ext_lbn + blk_idx)
+                                          : read_phys_block(fallback_phys_idx, ext_lbn + blk_idx);
                         if (!bp) return copied;
                         for (size_t i = 0; i < step; ++i) {
                             dst[copied + done + i] = bp[blk_off + i];
@@ -366,6 +962,16 @@ struct UdfFs {
             cur_pos = ext_end;
         }
         return copied;
+    }
+
+    // Read bytes from an ICB's data stream (inline, short ADs, long ADs, plus AED chaining).
+    size_t read_file_data(const UdfEntry& ent, uint64_t off, uint8_t* dst, size_t want) {
+        if (off >= ent.info_len || want == 0) return 0;
+        const uint8_t* fe = read_block(ent.icb_part_ref, ent.icb_lbn);
+        if (!fe) return 0;
+        const uint32_t fb_phys = (ent.icb_part_ref < num_part_maps)
+                               ? part_maps[ent.icb_part_ref].phys_idx : 0u;
+        return read_icb_stream(fe, ent, ent.icb_part_ref, fb_phys, off, dst, want);
     }
 
     // Decode ECMA-167 symlink path components into a POSIX path string.
@@ -414,6 +1020,7 @@ struct UdfFs {
             const uint8_t chars = hdr[18];
             const uint8_t l_fi  = hdr[19];
             const uint32_t icb_lbn = rd_le32(hdr + 24u);
+            const uint16_t icb_part = rd_le16(hdr + 28u);
             const uint16_t l_iu = rd_le16(hdr + 36u);
             const uint64_t rec_len = (static_cast<uint64_t>(38u) + l_iu + l_fi + 3u) & ~3ULL;
             if (rec_len == 0 || off + 38u + l_iu + l_fi > dir.info_len) break;
@@ -422,7 +1029,7 @@ struct UdfFs {
                 if (read_file_data(dir, off + 38u + l_iu, fi_buf, l_fi) == l_fi) {
                     const size_t dlen = decode_cs0(fi_buf, l_fi, decoded, sizeof(decoded));
                     if (name_eq(decoded, dlen, name, nlen)) {
-                        return parse_icb(icb_lbn, out);
+                        return parse_icb(icb_lbn, icb_part, out);
                     }
                 }
             }
@@ -599,8 +1206,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = abi::kErrInval;
                 } else if (g_fids[fid - 1u].is_ctl) {
                     char info[128];
-                    const size_t ilen = usr::fmt_buf(info, "udf ssz=%u bsz=%u part=%u blocks=%u\n",
-                                                     fs.sector_size, fs.block_size, fs.part_start, fs.part_len);
+                    const size_t ilen = usr::fmt_buf(info, "udf ssz=%u bsz=%u part=%u blocks=%u map=%s\n",
+                                                     fs.sector_size, fs.block_size, fs.part_start, fs.part_len,
+                                                     fs.active_map_name());
                     reply_status = static_cast<int32_t>(
                         usr::read_slice(info, ilen, msg.file_offset, dst + msg.shm_offset, msg.len));
                 } else {
