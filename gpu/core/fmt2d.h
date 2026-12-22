@@ -42,8 +42,22 @@ inline constexpr Fmt2dInfo kFmt2d[static_cast<uint32_t>(abi::Fmt2d::kCount)] = {
     {32, {20, 10}, {10, 10}, {0, 10}, {30, 2}, abi::PipeFmt::kR10G10B10A2Unorm, true},
     {8, {0, 0}, {0, 0}, {0, 0}, {0, 8}, abi::PipeFmt::kR8Unorm, false},
     {1, {0, 0}, {0, 0}, {0, 0}, {0, 1}, abi::PipeFmt::kR8Unorm, false},
+    {8, {5, 3}, {2, 3}, {0, 2}, {0, 0}, abi::PipeFmt::kB2G3R3Unorm, false},
 };
 constexpr const Fmt2dInfo& fmt2d(abi::Fmt2d f) { return kFmt2d[static_cast<uint32_t>(f)]; }
+
+// Screen depths (FbDev::depths, hw_set_mode, kModeSetCrtc) and their formats; kNative for others
+constexpr abi::Fmt2d depth_fmt(uint32_t depth) {
+    using F = abi::Fmt2d;
+    return depth == 8 ? F::kRgb332 : depth == 15 ? F::kXrgb1555 : depth == 16 ? F::kRgb565 : depth == 24 ? F::kRgb888
+         : depth == 32 ? F::kXrgb8888 : F::kNative;
+}
+constexpr uint32_t kDepths[] = {8, 15, 16, 24, 32};
+constexpr uint32_t fmt_depth(abi::Fmt2d f) {
+    for (uint32_t d : kDepths)
+        if (depth_fmt(d) == f) return d;
+    return 0;
+}
 
 // Same colour bits: a copy keeps every component both formats have.
 constexpr bool fmt2d_same_layout(abi::Fmt2d a, abi::Fmt2d b) {

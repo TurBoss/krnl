@@ -206,7 +206,7 @@ struct alignas(8) DrmReq {
     uint32_t handle;     // GEM handle (kGemClose, kModeSetCrtc, kPageFlip)
     uint32_t width;      // Width in pixels (or damage rect w)
     uint32_t height;     // Height in pixels (or damage rect h)
-    uint32_t bpp;        // Bits per pixel (32)
+    uint32_t bpp;        // Bits per pixel (32); kModeSetCrtc: screen depth 8, 15, 16, 24 or 32 (0: the current one)
     uint32_t x;          // X offset (CRTC / damage rect); kGemCreate of textures, colour and depth BOs: kTexUse*
     uint32_t y;          // Y offset (CRTC / damage rect)
     uint32_t cs_bytes;   // Byte length of command stream payload following DrmReq
@@ -232,6 +232,7 @@ struct alignas(8) DrmResp {
     uint32_t bpp;        // Bits per pixel
     uint32_t size;       // BO size in bytes or total VRAM bytes; kCsSubmit: how often the client lost work (DrmResetStatus)
     uint32_t shm_id;     // Kernel SHM id for kGemFlagShm BO (map via kShmMap), 0: the BO is not shared
+                         // kGetResources, kModeSetCrtc: Fmt2d of the screen (bpp 16 is kRgb565 or kXrgb1555)
     uint32_t caps;       // kDrmCap* bitmask
     uint32_t vram_off;   // Offset in hardware VRAM for kGemFlagVram BO
                          // kGetResources with kDrmCapShmBuffer: MiB of shared buffers that one client may have
@@ -435,6 +436,7 @@ enum class Fmt2d : uint32_t {
     kXrgb2101010, kArgb2101010,
     kA8, // alpha only: colour reads as black
     kA1, // 1 bit per pixel, leftmost pixel in bit 7; masks and glyph atlases only
+    kRgb332, // 8-bit TrueColor: red in bits 7..5, green 4..2, blue 1..0 (the screen of 8 bpp displays)
     kCount
 };
 
@@ -675,6 +677,9 @@ enum class PipeFmt : uint32_t {
     kS8Uint,
     kEtc2Rgb8Unorm, kEtc2Rgb8Srgb, kEtc2Rgb8A1Unorm, kEtc2Rgb8A1Srgb, kEtc2Rgba8Unorm, kEtc2Rgba8Srgb, // kPipeFeat2TexEtc2
     kEacR11Unorm, kEacR11Snorm, kEacRg11Unorm, kEacRg11Snorm,
+    // Screen and window formats of 24 and 8 bpp displays: bytes B, G, R (DRM RGB888, packed), and one byte with red in
+    // bits 7..5, green 4..2, blue 1..0 (DRM RGB332, GL_UNSIGNED_BYTE_3_3_2)
+    kB8G8R8Unorm, kB2G3R3Unorm,
     kCount
 };
 
