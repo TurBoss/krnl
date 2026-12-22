@@ -15,16 +15,6 @@ namespace {
 constexpr uint32_t kSlotBytes = 65536, kSlots = 8, kPageTableBytes = kPageTableEntries * 4;
 constexpr uint32_t kKickPolls = 100000;
 
-uintptr_t dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x0000001000360000ULL);
-#elif defined(__i386__)
-    return driver_fixed_va(0x20320000U);
-#else
-    return driver_fixed_va(0x10360000U);
-#endif
-}
-
 GlDev* ctx_of(glint::Ring& r) { return static_cast<GlDev*>(r.ctx); }
 
 // Logical address setup of the DRI1 driver: command mode, page table (Linux glint_gamma_dma_hw_init)
@@ -113,12 +103,13 @@ void setup_ring(GlDev* d) {
     r.start = gamma_start, r.trailer = gamma_trailer, r.read_output = gamma_read_output, r.irq_ack = gamma_irq_ack;
     r.reset = gamma_reset, r.on_reset = on_reset;
     for (uint32_t slots = kSlots; slots >= 2; slots /= 2) {
-        uint64_t pa = 0;
+        uint64_t pa = 0, va = 0;
         const uint32_t bytes = slots * kSlotBytes;
-        abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, dma_va_base(), bytes + kPageTableBytes, 0, 131);
+        abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, bytes + kPageTableBytes, 0, 131);
         q.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-        if (usr::ring_call(*d->io, q) || !pa || pa + bytes + kPageTableBytes > 0xffffffffull) continue;
-        d->dma_va = dma_va_base();
+        q.aux[1] = reinterpret_cast<uintptr_t>(&va);
+        if (usr::ring_call(*d->io, q) || !pa || !va || pa + bytes + kPageTableBytes > 0xffffffffull) continue;
+        d->dma_va = static_cast<uintptr_t>(va);
         if (map_ring(d, reinterpret_cast<uint8_t*>(d->dma_va), pa, slots)) return;
     }
     usr::KlogLine(*d->io).s("[glint] no DMA memory, commands go through the input FIFO");
