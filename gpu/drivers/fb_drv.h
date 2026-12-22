@@ -81,6 +81,19 @@ struct ColorSurf {
     bool shows = false;    // the display can show it: color_show
 };
 
+// A BO that gpu-srv would put into VRAM, for FbDev::hw_bo_place
+enum class BoKind : uint8_t { kColor, kDepth, kTexture, kLinear }; // kLinear: buffers and 2D surfaces
+struct BoPlace {
+    BoKind kind = BoKind::kLinear;
+    uint32_t width = 0, height = 0;
+    uint32_t pitch = 0;   // bytes of a row, 0 if it has none
+    uint64_t bytes = 0;   // multiple of 4 KiB
+    uint32_t use = 0;     // abi::kTexUse* hints, 0: unknown
+    uint32_t align = 4096;
+    bool scanout = false; // may be shown
+    const ColorSurf* color = nullptr; // kColor: the layout color_layout chose, if any
+};
+
 enum class ColorOpKind : uint8_t { kFill, kCopy, kMono };
 
 // A 2D operation on raw pixels inside dst and src, of which one may be linear
@@ -219,6 +232,11 @@ struct FbDev {
     void (*vram_give)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
     // Video memory is full: returns some of what vram_take handed out, false when nothing can go.
     bool (*hw_vram_reclaim)(FbDev* self) = nullptr;
+    // Optional pair: the driver places BOs in VRAM itself, for hardware that renders only to fixed places. Asked before
+    // gpu-srv allocates a BO from its VRAM heap. True: the BO is at off, gpu-srv never gives the range to its heap and
+    // calls hw_bo_unplace once the GPU is done with it. False: not in VRAM, the BO gets system memory as when VRAM is full.
+    bool (*hw_bo_place)(FbDev* self, const BoPlace& bo, uint64_t& off) = nullptr;
+    void (*hw_bo_unplace)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
     // GPU-only VRAM, in offsets from pixels. No CPU mapping exists for this range. With high_write and high_read it holds
     // sampled textures: those of pipe_draw drivers, and the driver-layout textures of draw_tris drivers.
     uint64_t high_start = 0, high_end = 0;
