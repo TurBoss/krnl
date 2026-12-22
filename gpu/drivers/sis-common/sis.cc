@@ -283,7 +283,7 @@ void dac_load(const vga::Io& v, Gen g, uint32_t depth) {
     }
 }
 
-bool op2d_fill(Gen g, const Surf2d& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color, Op2d& o) {
+bool op2d_fill(Gen g, const Surf2d& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color, Op2d& o, uint8_t rop) {
     o = Op2d{};
     uint32_t addr = 0;
     if (!fits_2d(g, d, x, w, h) || !rebase(g, d, y, h, addr)) return false;
@@ -293,7 +293,7 @@ bool op2d_fill(Gen g, const Surf2d& d, uint32_t x, uint32_t y, uint32_t w, uint3
         o.put(k2dDstXY, x << 16 | y);
         o.put(k2dRect, h << 16 | w);
         o.put(k2dDstAddr, addr);
-        o.put(k2dCommand, depth_315(d.cpp) | k2dRopPat);
+        o.put(k2dCommand, depth_315(d.cpp) | uint32_t{rop} << 8);
         return true;
     }
     o.put(k2dSrcPitch, depth_300(d.cpp));
@@ -302,7 +302,7 @@ bool op2d_fill(Gen g, const Surf2d& d, uint32_t x, uint32_t y, uint32_t w, uint3
     o.put(k2dDstPitch, 0xffff0000u | d.pitch);
     o.put(k2dRect, h << 16 | w);
     o.put(k2dPatFg, color);
-    o.put(k2dCommand, k2dXInc | k2dYInc | k2dRopPat);
+    o.put(k2dCommand, k2dXInc | k2dYInc | uint32_t{rop} << 8);
     o.put(k2dFire300, 0);
     return true;
 }

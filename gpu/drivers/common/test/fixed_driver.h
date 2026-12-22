@@ -40,6 +40,7 @@ struct Rig {
     bool stipple4 = true;    // 4x4 patterns without kPipeFixedPolyStipple
     bool mixed_clamps = true; // one axis to the edge, the other to the border
     uint32_t classics = ~0u; // texture environments of glTexEnv the pictures use, one bit per Classic
+    bool one_env_color = false; // the units share one texture environment colour
     std::function<PipeFmt(PipeFmt color)> depth_for; // the one depth format of a colour format, if the card ties them
     std::function<bool(PipeFmt color)> color_ok;      // colour formats the card draws to, if not all
     std::function<void(P::State&, P::Fixed&)> scene; // makes a random scene one the card draws without notes
@@ -585,6 +586,8 @@ void test_pictures(uint32_t rounds) {
             b.tex = tex[rnd(static_cast<uint32_t>(tex.size()))];
             random_sampler(b.samp, b.tex);
         }
+        if (g_rig.one_env_color)
+            for (uint32_t u = 1; u < g_rig.units; ++u) memcpy(f->unit[u].env.constant, f->unit[0].env.constant, sizeof(f->unit[0].env.constant));
         if (rnd(2)) f->fog = abi::PipeFog::kLinear, rand_reg(f->fog_color);
         if (rnd(2)) f->frag_flags = abi::kPipeFragColorSum;
         if (one_in(3)) f->alpha_func = static_cast<PipeCompare>(rnd(8));

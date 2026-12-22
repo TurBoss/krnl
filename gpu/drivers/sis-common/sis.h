@@ -90,8 +90,10 @@ struct Op2d {
 struct Surf2d {
     uint32_t addr, pitch, cpp; // VRAM offset 16 byte aligned, pitch 4 byte aligned, 1, 2 or 4 bytes per pixel
 };
-// False for what the engine cannot do (sis_check_rect, sis315_check_2d); rows past the limits are rebased
-bool op2d_fill(Gen g, const Surf2d& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color, Op2d& out);
+// False for what the engine cannot do (sis_check_rect, sis315_check_2d); rows past the limits are rebased.
+// rop: raster operation of the colour as pattern and the destination
+bool op2d_fill(Gen g, const Surf2d& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color, Op2d& out,
+               uint8_t rop = 0xf0);
 bool op2d_copy(Gen g, const Surf2d& s, uint32_t sx, uint32_t sy, const Surf2d& d, uint32_t dx, uint32_t dy,
                uint32_t w, uint32_t h, Op2d& out);
 
