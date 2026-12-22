@@ -2309,6 +2309,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_gcn_tiling.o \
 	$(USER_DIR)/fb_gcn_ring.o \
 	$(USER_DIR)/fb_common_mode.o \
+	$(USER_DIR)/fb_sis_common.o \
 	$(USER_DIR)/fb_common_agp.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -2579,6 +2580,10 @@ $(USER_DIR)/fb_common_tnl.o: gpu/drivers/common/tnl.cc gpu/drivers/common/tnl.h 
 $(USER_DIR)/fb_common_mode.o: gpu/drivers/common/mode.cc gpu/drivers/common/mode.h gpu/drivers/common/dmt_data.h gpu/core/vec.h user/common/vec.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_sis_common.o: gpu/drivers/sis-common/sis.cc gpu/drivers/sis-common/sis.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/mode.h $(I2C_CORE_HDRS) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 $(USER_DIR)/fb_common_agp.o: gpu/drivers/common/agp.cc gpu/drivers/common/agp.h user/common/read_all.h user/common/ring_client.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
