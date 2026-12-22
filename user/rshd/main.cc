@@ -49,12 +49,9 @@ uint16_t parse_port(const char* s, uint16_t fallback) {
     return (n > 0 && v > 0 && v <= 65535u) ? static_cast<uint16_t>(v) : fallback;
 }
 
-void make_path(char* out, const char* dir, uint32_t id, const char* leaf) {
-    size_t n = usr::append_str(out, 0, dir);
-    n = usr::append_uint(out, n, id);
-    out[n++] = '/';
-    n = usr::append_str(out, n, leaf);
-    out[n] = '\0';
+template <size_t N>
+void make_path(char (&out)[N], const char* dir, uint32_t id, const char* leaf) {
+    (void)usr::fmt_buf(out, "%s%u/%s", dir, id, leaf);
 }
 
 // FIFO byte buffer that grows on demand and compacts its consumed head.
@@ -65,6 +62,13 @@ public:
     const char* data() const { return data_.data() + head_; }
     bool append(const char* s, size_t n) { return data_.append(s, n); }
     bool append(const char* s) { return append(s, usr::cstr_len(s)); }
+    [[gnu::format(printf, 2, 3)]] bool fmt(const char* pattern, ...) {
+        va_list ap;
+        va_start(ap, pattern);
+        abi::vformat([this](const char* s, size_t n) { (void)data_.append(s, n); }, pattern, ap);
+        va_end(ap);
+        return !data_.failed();
+    }
     bool push(char c) { return data_.push(c); }
     void consume(size_t n) {
         head_ += n;
@@ -206,11 +210,7 @@ private:
         banner_ok_ = read_file("/etc/hostname", host, sizeof(host)) > 0 ||
                      read_file("/ext2/etc/hostname", host, sizeof(host)) > 0;
         if (!banner_ok_) cstr_ncopy(host, sizeof(host), "krnl", 4);
-        (void)banner_.append("\r\n");
-        (void)banner_.append(host);
-        (void)banner_.append(" - ");
-        (void)banner_.append(version);
-        (void)banner_.append("\r\n\r\n");
+        (void)banner_.fmt("\r\n%s - %s\r\n\r\n", host, version);
     }
 
     bool announce() {
@@ -225,18 +225,16 @@ private:
             return false;
         }
         const uint32_t cid = parse_u32(id);
-        size_t n = usr::append_str(cmd, 0, "announce ");
-        n = usr::append_uint(cmd, n, port_);
+        const size_t n = usr::fmt_buf(cmd, "announce %u", static_cast<unsigned>(port_));
         if (const int32_t r = ctl(cid, cmd, n); r < 0) {
-            log_num("[rshd] cannot announce tcp port ", port_, "");
-            log_num(" (error ", static_cast<uint32_t>(-r), ")\n");
+            log_fmt("[rshd] cannot announce tcp port %u (error %u)\n", static_cast<unsigned>(port_), static_cast<unsigned>(-r));
             return false;
         }
         char path[48];
         make_path(path, "/dev/net/tcp/", cid, "listen");
         listen_fd_ = open(path, abi::kOpenRead);
         if (listen_fd_ < 0) return false;
-        log_num("[rshd] remote login on tcp port ", port_, once_ ? " (single session)\n" : "\n");
+        log_fmt("[rshd] remote login on tcp port %u%s", static_cast<unsigned>(port_), once_ ? " (single session)\n" : "\n");
         return true;
     }
 
@@ -311,7 +309,7 @@ private:
         load_banner();
         (void)s->to_net.append(banner_.data(), banner_.size());
         (void)s->to_net.append("Password: ");
-        log_peer("[rshd] connection from ", *s, "\n");
+        log_fmt("[rshd] connection from %s\n", s->peer);
         if (once_) stop_listening();
         return true;
     }
@@ -340,7 +338,7 @@ private:
         case St::kLogin:
             if (t < s.deadline) break;
             (void)s.to_net.append("\r\nLogin timed out\r\n");
-            log_peer("[rshd] login timeout from ", s, "\n");
+            log_fmt("[rshd] login timeout from %s\n", s.peer);
             finish(s);
             break;
         case St::kHold:
@@ -355,8 +353,7 @@ private:
             busy |= relay_pty(s);
             reap(s);
             if (s.state == St::kDrain && ((s.pty_idle && s.to_net.empty()) || t >= s.deadline)) {
-                log_peer("[rshd] session from ", s, "");
-                log_num(" ended, sh exit=", static_cast<uint32_t>(s.exit_code), "\n");
+                log_fmt("[rshd] session from %s ended, sh exit=%u\n", s.peer, static_cast<unsigned>(s.exit_code));
                 finish(s);
             }
             break;
@@ -476,7 +473,7 @@ private:
             return;
         }
         ++s.tries;
-        log_peer("[rshd] login failed from ", s, "\n");
+        log_fmt("[rshd] login failed from %s\n", s.peer);
         (void)s.to_net.append("Login incorrect\r\n");
         if (s.tries >= kMaxTries) {
             finish(s);
@@ -518,10 +515,9 @@ private:
         sp.aux[2] = abi::spawn_stdio(slave, slave, slave);
 #else
         char args[64];
-        const size_t n = usr::append_str(args, 0, "sh --pty ");
-        make_path(args + n, "/dev/pts/", s.pty, "slave");
+        const size_t n = usr::fmt_buf(args, "sh --pty /dev/pts/%u/slave", s.pty);
         sp.aux[0] = reinterpret_cast<uintptr_t>(args);
-        sp.aux[1] = usr::cstr_len(args);
+        sp.aux[1] = n;
 #endif
         const int32_t pid = usr::ring_call(ring_, sp);
         usr::close(ring_, slave);
@@ -533,18 +529,12 @@ private:
         make_path(path, "/proc/", static_cast<uint32_t>(pid), "status");
         s.sh_status_fd = open(path, abi::kOpenRead);
         s.state = Session::State::kShell;
-        log_peer("[rshd] login from ", s, "");
-        log_num(" pty=", s.pty, "");
-        log_num(" sh=#", static_cast<uint32_t>(pid), "\n");
+        log_fmt("[rshd] login from %s pty=%u sh=#%u\n", s.peer, s.pty, static_cast<unsigned>(pid));
     }
 
     void fail_session(Session& s, const char* why) {
-        (void)s.to_net.append("rshd: ");
-        (void)s.to_net.append(why);
-        (void)s.to_net.append("\r\n");
-        log("[rshd] ");
-        log(why);
-        log("\n");
+        (void)s.to_net.fmt("rshd: %s\r\n", why);
+        log_fmt("[rshd] %s\n", why);
         release_pty(s);
         finish(s);
     }
@@ -607,8 +597,7 @@ private:
     // TCP peer vanished: hang up the PTY so sh and its foreground job see SIGHUP and EOF.
     void client_gone(Session& s, const char* what, int32_t err) {
         if (s.data_fd < 0) return;
-        log_peer("[rshd] connection closed by ", s, "");
-        log_num(what, static_cast<uint32_t>(-err), ")\n");
+        log_fmt("[rshd] connection closed by %s%s%u)\n", s.peer, what, static_cast<unsigned>(-err));
         s.to_net.reset();
         close_conn(s);
         if (s.sh_pid >= 0) hangup(s);
@@ -745,20 +734,13 @@ private:
         if (log_fd_ >= 0) (void)usr::write(ring_, log_fd_, msg, usr::cstr_len(msg));
     }
 
-    void log_num(const char* a, uint32_t v, const char* b) {
-        char line[96];
-        size_t n = cstr_ncopy(line, 48, a, usr::cstr_len(a));
-        n = usr::append_uint(line, n, v);
-        cstr_ncopy(line + n, sizeof(line) - n, b, usr::cstr_len(b));
-        log(line);
-    }
-
-    void log_peer(const char* a, const Session& s, const char* b) {
-        char line[96];
-        size_t n = cstr_ncopy(line, 40, a, usr::cstr_len(a));
-        n += cstr_ncopy(line + n, sizeof(line) - n, s.peer, sizeof(s.peer));
-        cstr_ncopy(line + n, sizeof(line) - n, b, usr::cstr_len(b));
-        log(line);
+    [[gnu::format(printf, 2, 3)]] void log_fmt(const char* pattern, ...) {
+        char line[128];
+        va_list ap;
+        va_start(ap, pattern);
+        const size_t n = abi::vfmt_append(line, sizeof(line), 0, pattern, ap);
+        va_end(ap);
+        if (log_fd_ >= 0) (void)usr::write(ring_, log_fd_, line, n);
     }
 
     abi::IoRing& ring_;

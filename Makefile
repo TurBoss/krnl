@@ -2430,10 +2430,12 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_parhelia_parhelia_display.o \
 	$(USER_DIR)/fb_parhelia_parhelia_2d.o \
 	$(USER_DIR)/fb_parhelia_parhelia_3d.o \
+	$(USER_DIR)/fb_parhelia_parhelia_shader.o \
 	$(USER_DIR)/fb_m9x.o \
 	$(USER_DIR)/fb_m9x_m9x_display.o \
 	$(USER_DIR)/fb_m9x_m9x_2d.o \
 	$(USER_DIR)/fb_m9x_m9x_3d.o \
+	$(USER_DIR)/fb_m9x_m9x_shader.o \
 	$(USER_DIR)/fb_i128.o \
 	$(USER_DIR)/fb_i128_i128_display.o \
 	$(USER_DIR)/fb_i128_i128_2d.o \
