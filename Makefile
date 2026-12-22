@@ -2320,6 +2320,12 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_pvr_rogue_cs_data.o \
 	$(USER_DIR)/fb_pvr_rogue_pds.o \
 	$(USER_DIR)/fb_pvr_rogue_usc.o \
+	$(USER_DIR)/fb_sgi_vpro.o \
+	$(USER_DIR)/fb_sgi_vpro_vpro_vtg.o \
+	$(USER_DIR)/fb_sgi_vpro_vpro_dma.o \
+	$(USER_DIR)/fb_sgi_vpro_vpro_2d.o \
+	$(USER_DIR)/fb_sgi_vpro_vpro_3d.o \
+	$(USER_DIR)/fb_sgi_vpro_vpro_display.o \
 	$(USER_DIR)/fb_matrox.o \
 	$(USER_DIR)/fb_matrox_mga_display.o \
 	$(USER_DIR)/fb_matrox_mga_2d.o \
@@ -2524,6 +2530,14 @@ $(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc $(MATROX_HDRS)
 $(USER_DIR)/fb_matrox_%.o: gpu/drivers/matrox-mga/%.cc $(MATROX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+VPRO_HDRS := $(wildcard gpu/drivers/sgi-vpro/*.h) gpu/drivers/sgi-common/xio.h gpu/drivers/common/tnl.h gpu/drivers/common/mode.h $(FB_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/klog.h
+$(USER_DIR)/fb_sgi_vpro.o: gpu/drivers/sgi-vpro/driver.cc $(VPRO_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+$(USER_DIR)/fb_sgi_vpro_%.o: gpu/drivers/sgi-vpro/%.cc $(VPRO_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 RADEON_HDRS := $(wildcard gpu/drivers/ati-radeon/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_radeon.o: gpu/drivers/ati-radeon/driver.cc $(RADEON_HDRS)
