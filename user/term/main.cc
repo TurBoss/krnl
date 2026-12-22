@@ -710,14 +710,30 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     int32_t kfd = open_wait("/dev/kbd", abi::kOpenRead, 200);
     int32_t mfd = open_wait("/dev/mouse", abi::kOpenRead, 50);
-    const int32_t pty_ctl = open_wait("/dev/pts/0/ctl", abi::kOpenRead | abi::kOpenWrite, 100);
-    const int32_t pty_m   = open_wait("/dev/pts/0/master", abi::kOpenRead | abi::kOpenWrite, 100);
-    const int32_t pty_s   = once_mode ? open_wait("/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite, 100) : -1;
+    // A pseudo-terminal of its own: another term gets its own shell, and the shell a hangup when term ends
+    const int32_t pty_ctl = open_wait("/dev/pts/ptmx", abi::kOpenRead | abi::kOpenWrite, 100);
+    uint32_t pty_idx = ~0u;
     if (pty_ctl >= 0) {
-        static constexpr char kRst[] = "reset";
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pty_ctl),
-                                           reinterpret_cast<uintptr_t>(kRst), sizeof(kRst) - 1, 0, 19));
+        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pty_ctl), 0, 32, 0, 19);
+        rd.flags = abi::kSqeFlagShm;
+        rd.aux[0] = static_cast<uint32_t>(shm_id);
+        rd.offset = 512;
+        int32_t n = abi::kErrAgain;
+        while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
+        if (n > 4 && usr::starts_with(shm_buf + 512, "pty=")) {
+            pty_idx = 0;
+            for (int32_t i = 4; i < n && shm_buf[512 + i] >= '0' && shm_buf[512 + i] <= '9'; ++i)
+                pty_idx = pty_idx * 10u + static_cast<uint32_t>(shm_buf[512 + i] - '0');
+        }
     }
+    auto open_pty = [&](const char* leaf) -> int32_t {
+        if (pty_idx == ~0u) return abi::kErrNoEnt;
+        char path[40];
+        (void)usr::fmt_buf(path, "/dev/pts/%u/%s", pty_idx, leaf);
+        return open_wait(path, abi::kOpenRead | abi::kOpenWrite, 100);
+    };
+    const int32_t pty_m = open_pty("master");
+    const int32_t pty_s = once_mode ? open_pty("slave") : -1;
     auto publish_size = [&] {
         if (pty_m < 0) return;
         const abi::TtyWindow window{static_cast<uint16_t>(g_grid_rows), static_cast<uint16_t>(g_grid_cols),
@@ -735,16 +751,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         static constexpr char kShMod[] = "sh";
         abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kShMod),
                                     sizeof(kShMod) - 1, 2u, 27);
-        const int32_t slave = open_wait("/dev/pts/0/slave", abi::kOpenRead | abi::kOpenWrite, 100);
+        const int32_t slave = open_pty("slave");
         if (slave >= 0) {
             sp.op_flags |= abi::kSpawnTty;
             sp.offset = slave;
 #ifdef KRNL_POSIX_SHELL
             sp.aux[2] = abi::spawn_stdio(slave, slave, slave);
 #else
-            static constexpr char kShArgs[] = "sh --pty /dev/pts/0/slave";
-            sp.aux[0] = reinterpret_cast<uintptr_t>(kShArgs);
-            sp.aux[1] = sizeof(kShArgs) - 1;
+            char sh_args[48];
+            sp.aux[0] = reinterpret_cast<uintptr_t>(sh_args);
+            sp.aux[1] = usr::fmt_buf(sh_args, "sh --pty /dev/pts/%u/slave", pty_idx);
 #endif
             sh_pid = usr::ring_call(ring, sp);
             close_fd(ring, slave);
@@ -995,7 +1011,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     };
 
     if (once_mode) {
-        // Self-test: feed "uname\n" through /dev/pts/0/master -> slave -> framebuffer render.
+        // Self-test: feed "uname\n" through the PTY master -> slave -> framebuffer render.
         bool pty_ok = true;
         if (pty_m >= 0 && pty_s >= 0) {
             static constexpr char kTestCmd[] = "uname\n";

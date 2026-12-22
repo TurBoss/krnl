@@ -2507,6 +2507,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_permedia_pm_display.o \
 	$(USER_DIR)/fb_permedia_pm_2d.o \
 	$(USER_DIR)/fb_permedia_pm_3d.o \
+	$(USER_DIR)/fb_gamma.o \
+	$(USER_DIR)/fb_gamma_gl_display.o \
+	$(USER_DIR)/fb_gamma_gl_2d.o \
+	$(USER_DIR)/fb_gamma_gl_3d.o \
 	$(USER_DIR)/fb_s3_virge.o \
 	$(USER_DIR)/fb_s3_virge_virge_display.o \
 	$(USER_DIR)/fb_s3_virge_virge_2d.o \
@@ -2515,6 +2519,11 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_mach64_mach64_display.o \
 	$(USER_DIR)/fb_mach64_mach64_2d.o \
 	$(USER_DIR)/fb_mach64_mach64_3d.o \
+	$(USER_DIR)/fb_i810.o \
+	$(USER_DIR)/fb_i810_i810_display.o \
+	$(USER_DIR)/fb_i810_i810_2d.o \
+	$(USER_DIR)/fb_i810_i810_3d.o \
+	$(USER_DIR)/fb_i810_i810_tiles.o \
 	$(USER_DIR)/fb_tga.o \
 	$(USER_DIR)/fb_tga_tga_display.o \
 	$(USER_DIR)/fb_tga_tga_2d.o \
@@ -2527,6 +2536,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_verite_verite_display.o \
 	$(USER_DIR)/fb_verite_verite_2d.o \
 	$(USER_DIR)/fb_verite_verite_3d.o \
+	$(USER_DIR)/fb_nv1.o \
+	$(USER_DIR)/fb_nv1_nv1_display.o \
+	$(USER_DIR)/fb_nv1_nv1_2d.o \
+	$(USER_DIR)/fb_nv1_nv1_3d.o \
 	$(USER_DIR)/fb_r300.o \
 	$(USER_DIR)/fb_r300_r300_display.o \
 	$(USER_DIR)/fb_r300_r300_2d.o \
@@ -2566,6 +2579,11 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_trident.o \
 	$(USER_DIR)/fb_trident_trident_display.o \
 	$(USER_DIR)/fb_trident_trident_2d.o \
+	$(USER_DIR)/fb_laguna.o \
+	$(USER_DIR)/fb_laguna_laguna_display.o \
+	$(USER_DIR)/fb_laguna_laguna_2d.o \
+	$(USER_DIR)/fb_laguna_laguna_tex.o \
+	$(USER_DIR)/fb_laguna_laguna_3d.o \
 	$(USER_DIR)/fb_common_agp.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -2784,6 +2802,14 @@ $(USER_DIR)/fb_permedia_%.o: gpu/drivers/3dlabs-permedia/%.cc $(PERMEDIA_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
+GAMMA_HDRS := $(wildcard gpu/drivers/3dlabs-glint/*.h) $(GLINT_HDRS) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h user/common/klog.h user/common/pci_client.h
+$(USER_DIR)/fb_gamma.o: gpu/drivers/3dlabs-glint/driver.cc $(GAMMA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_gamma_%.o: gpu/drivers/3dlabs-glint/%.cc $(GAMMA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
 SAVAGE_HDRS := $(wildcard gpu/drivers/s3-savage/*.h gpu/drivers/s3-common/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/mode.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
 $(USER_DIR)/fb_s3_savage.o: gpu/drivers/s3-savage/driver.cc $(SAVAGE_HDRS)
 	@mkdir -p $(dir $@)
@@ -2816,7 +2842,7 @@ $(USER_DIR)/fb_m9x_%.o: gpu/drivers/matrox-m9x/%.cc $(M9X_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-CHROME9_HDRS := $(wildcard gpu/drivers/via-chrome9/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+CHROME9_HDRS := $(wildcard gpu/drivers/via-chrome9/*.h) $(wildcard gpu/drivers/via-common/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
 $(USER_DIR)/fb_chrome9.o: gpu/drivers/via-chrome9/driver.cc $(CHROME9_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
@@ -2844,6 +2870,14 @@ $(USER_DIR)/fb_mach64.o: gpu/drivers/ati-mach64/driver.cc $(MACH64_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_mach64_%.o: gpu/drivers/ati-mach64/%.cc $(MACH64_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+I810_HDRS := $(wildcard gpu/drivers/intel-i810/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_i810.o: gpu/drivers/intel-i810/driver.cc $(I810_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_i810_%.o: gpu/drivers/intel-i810/%.cc $(I810_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
@@ -2876,6 +2910,14 @@ $(USER_DIR)/fb_verite.o: gpu/drivers/rendition-verite/driver.cc $(VERITE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_verite_%.o: gpu/drivers/rendition-verite/%.cc $(VERITE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+NV1_HDRS := $(wildcard gpu/drivers/nv-nv1/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_nv1.o: gpu/drivers/nv-nv1/driver.cc $(NV1_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_nv1_%.o: gpu/drivers/nv-nv1/%.cc $(NV1_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
@@ -2997,6 +3039,14 @@ $(USER_DIR)/fb_trident.o: gpu/drivers/trident-3dimage/driver.cc $(TRIDENT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_trident_%.o: gpu/drivers/trident-3dimage/%.cc $(TRIDENT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+LAGUNA_HDRS := $(wildcard gpu/drivers/cirrus-laguna/*.h) gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/fixed_util.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h gpu/drivers/common/mode.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_laguna.o: gpu/drivers/cirrus-laguna/driver.cc $(LAGUNA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_laguna_%.o: gpu/drivers/cirrus-laguna/%.cc $(LAGUNA_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 

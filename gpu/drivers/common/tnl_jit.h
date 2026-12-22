@@ -44,7 +44,7 @@ inline ProjKernel compile_proj(Program& p) {
     for (unsigned i = 0; i < 5; ++i) f->paramTy.push(IT_W);
     f->nparams = 5;
     m.funcs.push(f);
-    Block* bb = f->newBlock();
+    Block* bb = f->newBlock(nullptr);
     auto add = [&](::Inst* i) { bb->insts.push(i); return i; };
     auto op = [&](::Op code, u8 ty, ::Inst* a, ::Inst* b = nullptr, ::Inst* c = nullptr) {
         return add(f->newInst(code, ty, bb, IRFunc::zeroLoc, a, b, c));
@@ -137,7 +137,7 @@ inline Kernel compile(Program& p) {
     for (unsigned i = 0; i < 3; ++i) f->paramTy.push(IT_W);
     f->nparams = 3;
     m.funcs.push(f);
-    Block* bb = f->newBlock();
+    Block* bb = f->newBlock(nullptr);
     auto add = [&](::Inst* i) { bb->insts.push(i); return i; };
     auto op = [&](::Op code, u8 ty, ::Inst* a, ::Inst* b = nullptr, ::Inst* c = nullptr) {
         return add(f->newInst(code, ty, bb, IRFunc::zeroLoc, a, b, c));
