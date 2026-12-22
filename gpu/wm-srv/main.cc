@@ -207,12 +207,10 @@ struct Compositor {
 
     void update_hw_cursor() {
         if (fb_ctl_fd < 0 || !ring) return;
-        char cmd[48]{};
-        size_t p = usr::append_str(cmd, 0, "cursor ");
-        p = usr::append_uint(cmd, p, static_cast<uint32_t>(cur_x < 0 ? 0 : cur_x));
-        cmd[p++] = ' ';
-        p = usr::append_uint(cmd, p, static_cast<uint32_t>(cur_y < 0 ? 0 : cur_y));
-        p = usr::append_str(cmd, p, " 1");
+        char cmd[48];
+        const size_t p = usr::fmt_buf(cmd, "cursor %u %u 1",
+                                      static_cast<unsigned>(cur_x < 0 ? 0 : cur_x),
+                                      static_cast<unsigned>(cur_y < 0 ? 0 : cur_y));
         (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fb_ctl_fd),
                                                   reinterpret_cast<uintptr_t>(cmd), static_cast<uint32_t>(p), 0, 130));
     }
@@ -986,46 +984,17 @@ struct Compositor {
     }
 
     size_t format_status(char* out, size_t cap) const {
-        (void)cap;
-        size_t p = 0;
-        p = usr::append_str(out, p, "wm-srv tier=");
-        p = usr::append_uint(out, p, tier);
-        p = usr::append_str(out, p, " screen=");
-        p = usr::append_uint(out, p, width);
-        out[p++] = 'x';
-        p = usr::append_uint(out, p, height);
-        p = usr::append_str(out, p, " dbuf=");
-        p = usr::append_uint(out, p, double_buf ? 1u : 0u);
-        p = usr::append_str(out, p, " hwcur=");
-        p = usr::append_uint(out, p, hw_cursor ? 1u : 0u);
-        p = usr::append_str(out, p, " wins=");
-        p = usr::append_uint(out, p, static_cast<uint32_t>(z_count));
-        p = usr::append_str(out, p, " frames=");
-        p = usr::append_uint(out, p, frames);
-        p = usr::append_str(out, p, " direct=");
-        p = usr::append_uint(out, p, direct_flips);
-        out[p++] = '\n';
+        size_t p = usr::fmt_buf(out, cap, "wm-srv tier=%u screen=%ux%u dbuf=%u hwcur=%u wins=%u frames=%u direct=%u\n",
+                                tier, width, height, double_buf ? 1u : 0u, hw_cursor ? 1u : 0u,
+                                static_cast<unsigned>(z_count), frames, direct_flips);
         for (size_t zi = 0; zi < z_count; ++zi) {
             const Window& w = wins[z_order[zi]];
-            p = usr::append_str(out, p, "  win=");
-            p = usr::append_uint(out, p, w.id);
-            p = usr::append_str(out, p, " pid=");
-            p = usr::append_uint(out, p, w.owner_pid);
-            p = usr::append_str(out, p, " rect=");
-            p = usr::append_uint(out, p, static_cast<uint32_t>(w.x > 0 ? w.x : 0));
-            out[p++] = ',';
-            p = usr::append_uint(out, p, static_cast<uint32_t>(w.y > 0 ? w.y : 0));
-            out[p++] = ' ';
-            p = usr::append_uint(out, p, w.w);
-            out[p++] = 'x';
-            p = usr::append_uint(out, p, w.h);
-            p = usr::append_str(out, p, " bo=");
-            p = usr::append_uint(out, p, w.has_buf ? w.bo[w.active_slot] : 0u);
-            if (w.title[0]) {
-                p = usr::append_str(out, p, " title=");
-                p = usr::append_str(out, p, w.title);
-            }
-            out[p++] = '\n';
+            p = usr::fmt_append(out, cap, p, "  win=%u pid=%u rect=%u,%u %ux%u bo=%u%s%s\n",
+                                w.id, w.owner_pid,
+                                static_cast<unsigned>(w.x > 0 ? w.x : 0),
+                                static_cast<unsigned>(w.y > 0 ? w.y : 0),
+                                w.w, w.h, w.has_buf ? w.bo[w.active_slot] : 0u,
+                                w.title[0] ? " title=" : "", w.title[0] ? w.title : "");
         }
         return p;
     }

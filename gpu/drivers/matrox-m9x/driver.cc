@@ -98,6 +98,10 @@ FbDev* probe_matrox_m9x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.base.hw_fence_passed = hw_fence_passed;
         d.base.pipe_caps = pipe_caps;
         d.base.pipe_clear = pipe_clear;
+        d.base.pipe_shader_create = pipe_shader_create;
+        d.base.pipe_shader_destroy = pipe_shader_destroy;
+        d.base.pipe_draw_supported = pipe_draw_supported;
+        d.base.pipe_draw = pipe_draw;
         d.base.draw_tris = draw_tris;
         d.base.tnl_coord_min = -2048.0f;
         d.base.tnl_coord_max = 4096.0f;

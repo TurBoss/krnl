@@ -174,11 +174,8 @@ struct CddaFs {
         if (disk_num < 0) return false;
 
         // Open raw CD-DA endpoint (/dev/blkN.cdda) — fails immediately on non-optical drives.
-        char cdda_path[32]{};
-        size_t p = usr::append_str(cdda_path, 0, "/dev/blk");
-        p = usr::append_uint(cdda_path, p, static_cast<uint32_t>(disk_num));
-        p = usr::append_str(cdda_path, p, ".cdda");
-        cdda_path[p] = '\0';
+        char cdda_path[32];
+        (void)usr::fmt_buf(cdda_path, "/dev/blk%u.cdda", static_cast<unsigned>(disk_num));
         cdda_fd = usr::p9_open(*ring, cdda_path, abi::kOpenRead);
         if (cdda_fd < 0) return false;
 
@@ -186,10 +183,8 @@ struct CddaFs {
         const int32_t ctl_fd = usr::p9_open(*ring, "/dev/blk0.ctl", abi::kOpenRead | abi::kOpenWrite);
         if (ctl_fd < 0) return false;
 
-        char cmd[48]{};
-        size_t cp = usr::append_str(cmd, 0, "optical ");
-        cp = usr::append_uint(cmd, cp, static_cast<uint32_t>(disk_num));
-        cp = usr::append_str(cmd, cp, " toc");
+        char cmd[48];
+        const size_t cp = usr::fmt_buf(cmd, "optical %u toc", static_cast<unsigned>(disk_num));
         abi::Sqe wq = usr::make_sqe(
             abi::OpCode::kWrite, static_cast<uint32_t>(ctl_fd),
             reinterpret_cast<uintptr_t>(cmd), static_cast<uint32_t>(cp), 0, 311);
