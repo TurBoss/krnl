@@ -196,11 +196,8 @@ bool remote_login_configured(abi::IoRing& ring) {
 // "dev=<volume> at=<directory> [rw] [root]" for a file system service
 struct VolumeArgs {
     void set(const char* dev, size_t dev_len, const char* at, const char* options) {
-        (void)text.append("dev=", 4);
-        (void)text.append(dev, dev_len);
-        (void)text.append(" at=", 4);
-        (void)text.append(at, usr::cstr_len(at));
-        (void)text.append(options, usr::cstr_len(options) + 1u);
+        (void)text.fmt("dev=%.*s at=%s%s", static_cast<int>(dev_len), dev, at, options);
+        (void)text.push('\0');
     }
     usr::Vec<char> text;
 };
@@ -664,22 +661,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             supervise_daemon(ring, daemons[2], restarts);
             size_t pos = 0;
             for (size_t i = 0; i < kCoreSvcs; ++i) {
-                if (i > 0 && pos + 1 < sizeof(reply_buf)) reply_buf[pos++] = ' ';
-                pos = usr::append_str(reply_buf, pos, svcs[i].name);
-                pos = usr::append_str(reply_buf, pos, ":#");
-                pos = usr::append_uint(reply_buf, pos, static_cast<uint64_t>(svcs[i].pid >= 0 ? svcs[i].pid : 0));
+                pos = usr::fmt_append(reply_buf, pos, "%s%s:#%u", i > 0 ? " " : "",
+                                      svcs[i].name, static_cast<unsigned>(svcs[i].pid >= 0 ? svcs[i].pid : 0));
             }
-            pos = usr::append_str(reply_buf, pos, " restarts=");
-            pos = usr::append_uint(reply_buf, pos, restarts);
+            pos = usr::fmt_append(reply_buf, pos, " restarts=%u", static_cast<unsigned>(restarts));
             for (size_t i = 0; i < 3; ++i) {
-                if (daemons[i].pid >= 0 && pos + 20 < sizeof(reply_buf)) {
-                    reply_buf[pos++] = ' ';
-                    pos = usr::append_str(reply_buf, pos, daemons[i].name);
-                    pos = usr::append_str(reply_buf, pos, ":#");
-                    pos = usr::append_uint(reply_buf, pos, static_cast<uint64_t>(daemons[i].pid));
+                if (daemons[i].pid >= 0) {
+                    pos = usr::fmt_append(reply_buf, pos, " %s:#%u",
+                                          daemons[i].name, static_cast<unsigned>(daemons[i].pid));
                 }
             }
-            reply_buf[pos] = '\0';
             if (msg.shm_id != 0) {
                 has_reply = true;
                 reply_req_id = msg.req_id;

@@ -165,15 +165,9 @@ extern "C" int main(int, char**) {
 
     {
         char msg[160];
-        size_t p = usr::append_str(msg, 0u, "[gldemo] drv=");
-        p = usr::append_str(msg, p, glGetDriverName());
-        p = usr::append_str(msg, p, " ");
-        p = usr::append_uint(msg, p, glGetWidth());
-        p = usr::append_str(msg, p, "x");
-        p = usr::append_uint(msg, p, glGetHeight());
-        p = usr::append_str(msg, p, glHasHw3d() ? " hw3d=1" : " hw3d=0");
-        p = usr::append_str(msg, p, glHasDepthBuffer() ? " zbuf=1\n" : " zbuf=0\n");
-        msg[p] = '\0';
+        (void)usr::fmt_buf(msg, "[gldemo] drv=%s %ux%u hw3d=%u zbuf=%u\n",
+                           glGetDriverName(), glGetWidth(), glGetHeight(),
+                           glHasHw3d() ? 1u : 0u, glHasDepthBuffer() ? 1u : 0u);
         log_str(ring, cons_fd, msg);
     }
 
@@ -424,20 +418,9 @@ extern "C" int main(int, char**) {
 
     {
         char done[192];
-        size_t p = usr::append_str(done, 0u, "[gldemo] done rendered=");
-        p = usr::append_uint(done, p, rendered);
-        p = usr::append_str(done, p, " ver=");
-        p = usr::append_str(done, p, gl_ver ? gl_ver : "?");
-        p = usr::append_str(done, p, " tmu=");
-        p = usr::append_uint(done, p, static_cast<uint32_t>(max_tmu));
-        p = usr::append_str(done, p, " qpx=");
-        p = usr::append_uint(done, p, q_samples);
-        p = usr::append_str(done, p, " vbo=");
-        p = usr::append_uint(done, p, static_cast<uint32_t>(vbo_sz));
-        p = usr::append_str(done, p, " err=");
-        p = usr::append_uint(done, p, gl_err);
-        p = usr::append_str(done, p, "\n");
-        done[p] = '\0';
+        (void)usr::fmt_buf(done, "[gldemo] done rendered=%u ver=%s tmu=%u qpx=%u vbo=%u err=%u\n",
+                           rendered, gl_ver ? gl_ver : "?", static_cast<unsigned>(max_tmu),
+                           q_samples, static_cast<unsigned>(vbo_sz), static_cast<unsigned>(gl_err));
         log_str(ring, cons_fd, done);
     }
 

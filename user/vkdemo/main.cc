@@ -493,16 +493,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     {
         char msg[192];
-        size_t p = usr::append_str(msg, 0u, "[vkdemo] dev=");
-        p = usr::append_str(msg, p, props.deviceName);
-        p = usr::append_str(msg, p, " ");
-        p = usr::append_uint(msg, p, W);
-        p = usr::append_str(msg, p, "x");
-        p = usr::append_uint(msg, p, H);
-        p = usr::append_str(msg, p, props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? " hw3d=0" : " hw3d=1");
-        p = usr::append_str(msg, p, spv_ok ? " spirv=OK" : " spirv=FAIL");
-        p = usr::append_str(msg, p, pipes_ok ? " pipelines=3\n" : " pipelines=FAIL\n");
-        msg[p] = '\0';
+        (void)usr::fmt_buf(msg, "[vkdemo] dev=%s %ux%u hw3d=%u spirv=%s pipelines=%s\n",
+                           props.deviceName, W, H,
+                           props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? 0u : 1u,
+                           spv_ok ? "OK" : "FAIL", pipes_ok ? "3" : "FAIL");
         log_str(ring, cons_fd, msg);
     }
 
@@ -674,10 +668,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     {
         char done[96];
-        size_t p = usr::append_str(done, 0u, "[vkdemo] done rendered=");
-        p = usr::append_uint(done, p, rendered);
-        p = usr::append_str(done, p, "\n");
-        done[p] = '\0';
+        (void)usr::fmt_buf(done, "[vkdemo] done rendered=%u\n", rendered);
         log_str(ring, cons_fd, done);
     }
 

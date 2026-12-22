@@ -597,9 +597,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         uint32_t lost = 0;
         for (uint32_t i = 0; i < 64; ++i) {
             char line[48];
-            size_t pos = usr::append_str(line, 0, "[cons-burst] line ");
-            pos = usr::append_uint(line, pos, i);
-            pos = usr::append_str(line, pos, " of 64\n");
+            const size_t pos = usr::fmt_buf(line, "[cons-burst] line %u of 64\n", i);
             const int32_t fd = usr::p9_open(ring, "/dev/cons", abi::kOpenWrite);
             if (fd < 0) {
                 ++lost;
@@ -1299,9 +1297,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
             char name[96];
             for (uint32_t step = 0; step < 3; ++step) {
                 for (uint32_t i = 0; i < 60; ++i) {
-                    size_t len = usr::append_str(name, 0, "/my/a-directory-with-a-name-longer-than-thirty-two-characters/");
-                    len = usr::append_uint(name, len, i);
-                    name[len] = '\0';
+                    const size_t len = usr::fmt_buf(name, "/my/a-directory-with-a-name-longer-than-thirty-two-characters/%u", i);
                     b.addr = reinterpret_cast<uintptr_t>(name);
                     b.len = static_cast<uint32_t>(len);
                     if (step == 0 && usr::ring_call(ring, b) != 0) cok = false;
@@ -1371,16 +1367,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         abi::sys_ring_enter(&ring, 0);
         for (;;) {}
     }
-    size_t pos = 0;
-    pos = usr::append_str(shm_buf, pos, "[user #");
-    pos = usr::append_uint(shm_buf, pos, task_id);
-    pos = usr::append_str(shm_buf, pos, "] Hello via zero-copy SHM! (dev_map=");
-    pos = usr::append_str(shm_buf, pos, (cap_check == abi::kErrPerm) ? "EPERM" : "ERR");
-    if (spawned_id >= 0) {
-        pos = usr::append_str(shm_buf, pos, ", spawned=#");
-        pos = usr::append_uint(shm_buf, pos, static_cast<uint64_t>(spawned_id));
-    }
-    pos = usr::append_str(shm_buf, pos, ")\n");
+    size_t pos = usr::fmt_buf(shm_buf, 256, "[user #%llu] Hello via zero-copy SHM! (dev_map=%s",
+                              static_cast<unsigned long long>(task_id), (cap_check == abi::kErrPerm) ? "EPERM" : "ERR");
+    if (spawned_id >= 0) pos = usr::fmt_append(shm_buf, 256, pos, ", spawned=#%u", static_cast<unsigned>(spawned_id));
+    pos = usr::fmt_append(shm_buf, 256, pos, ")\n");
 
     abi::Sqe zc = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons_fd),
                                 0, static_cast<uint32_t>(pos), 0, 12);
@@ -1420,19 +1410,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(remote_fd), 0, 0, 0, 19));
     }
 
-    size_t pos2 = 0;
-    pos2 = usr::append_str(shm_buf + 256, pos2, "[user #");
-    pos2 = usr::append_uint(shm_buf + 256, pos2, task_id);
-    pos2 = usr::append_str(shm_buf + 256, pos2, "] Done ticks=");
-    pos2 = usr::append_uint(shm_buf + 256, pos2, ticks);
-    pos2 = usr::append_str(shm_buf + 256, pos2, " motd=\"");
-    pos2 = usr::append_str(shm_buf + 256, pos2, motd_buf);
-    pos2 = usr::append_str(shm_buf + 256, pos2, "\"");
-    if (remote_fd >= 0) {
-        pos2 = usr::append_str(shm_buf + 256, pos2, " remote_core1=");
-        pos2 = usr::append_uint(shm_buf + 256, pos2, remote_val);
-    }
-    pos2 = usr::append_str(shm_buf + 256, pos2, "\n");
+    size_t pos2 = usr::fmt_buf(shm_buf + 256, 256, "[user #%llu] Done ticks=%llu motd=\"%s\"",
+                               static_cast<unsigned long long>(task_id), static_cast<unsigned long long>(ticks), motd_buf);
+    if (remote_fd >= 0) pos2 = usr::fmt_append(shm_buf + 256, 256, pos2, " remote_core1=%u", remote_val);
+    pos2 = usr::fmt_append(shm_buf + 256, 256, pos2, "\n");
 
     abi::Sqe zc2 = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cons_fd),
                                  0, static_cast<uint32_t>(pos2), 0, 20);
