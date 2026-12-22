@@ -59,6 +59,7 @@ struct Rig {
     float texel_slack = 0; // texels (below 1) texture coordinates may be off: a neighbouring texel's colour is accepted
     bool color_start = false; // colour starts of whole steps: logic ops (which turn one step into any) on exact colours,
                               // alpha tests undecided within a step of the reference
+    bool sum_steps = false; // colour and secondary colour each in whole steps before their sum: logic ops on exact colours
     bool in_range = false;      // vertices within FbDev::tnl_coord_min/max, as tnl keeps them, for setups that take no others
     bool tiled_color = false; // colour windows in the driver's layout (color_layout), read through color_read or a CPU view
     std::function<void(P::Surface&)> place; // moves a window's buffer where the card draws, as its hw_bo_place does
@@ -227,6 +228,30 @@ void classic_env(abi::PipeTexEnv& e, Classic c, uint32_t units) {
 
 const uint8_t* ref_bytes() { return reinterpret_cast<const uint8_t*>(g_vram.data()); }
 
+// A card that places its driver-layout textures (bo_place_kinds with kTexLayout) gets them by hw_bo_place, as from
+// gpu-srv: one live texture at each address of the reference, which finds its texels through soft::g_keyed
+bool places_textures() { return dev()->hw_bo_place && (dev()->bo_place_kinds >> static_cast<uint32_t>(fb::BoKind::kTexLayout) & 1u); }
+void unplace_at(uint64_t at) {
+    for (size_t i = 0; i < soft::g_keyed.size(); ++i)
+        if (soft::g_keyed[i].at == at) {
+            dev()->hw_bo_unplace(dev(), soft::g_keyed[i].key, soft::g_keyed[i].bytes);
+            soft::g_keyed.erase(soft::g_keyed.begin() + static_cast<ptrdiff_t>(i));
+            return;
+        }
+}
+void place_texture(P::Texture& t, uint64_t at, uint64_t size) {
+    t.mem = {at, size};
+    if (!places_textures()) return;
+    unplace_at(at);
+    fb::BoPlace q;
+    q.kind = fb::BoKind::kTexLayout, q.tex = &t, q.width = t.width, q.height = t.height, q.use = t.use;
+    q.bytes = (size + 4095u) & ~uint64_t{4095}, q.align = 4096;
+    uint64_t key = 0;
+    if (!check(dev()->hw_bo_place(dev(), q, key), "%s: placing a texture %ux%u format %u", g_rig.name.c_str(), t.width, t.height, static_cast<uint32_t>(t.fmt))) return;
+    soft::g_keyed.push_back({key, at, q.bytes}), t.mem.vram = key;
+}
+void forget_textures() { soft::g_keyed.clear(); } // a new card
+
 // Whether the card has a texture of this kind
 bool supported(PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt fmt, uint32_t levels, uint32_t depth = 1) {
     P::Texture t;
@@ -242,7 +267,7 @@ P::Texture make_texture(PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt fm
     const uint32_t n = fi.bytes, block = fi.compressed ? 4 : 1;
     const uint64_t size = dev()->pipe_tex_size(dev(), t);
     check(size && size >= P::linear_size(fmt, target, w, h, 1, levels, 1) && size <= kTexRoom, "texture %ux%u format %u: %lu bytes", w, h, static_cast<uint32_t>(fmt), static_cast<unsigned long>(size));
-    t.mem = {at, std::max(size, P::linear_size(fmt, target, w, h, t.depth, levels, 1))};
+    place_texture(t, at, std::max(size, P::linear_size(fmt, target, w, h, t.depth, levels, 1)));
     for (uint32_t layer = 0; layer < t.depth; ++layer)
         for (uint32_t l = 0; l < levels; ++l) {
             if (!cube && layer >= std::max(depth >> l, 1u)) break;
@@ -274,7 +299,7 @@ P::Texture make_texture(PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt fm
             if (cut < bh) ok &= dev()->pipe_tex_write(dev(), t, l, layer, 0, cut * block, lw, lh - cut * block, &px[size_t{cut} * bw * n]);
             std::vector<uint8_t> back(px.size());
             ok &= dev()->pipe_tex_read(dev(), t, l, layer, 0, 0, lw, lh, back.data());
-            memcpy(g_mem + t.mem.vram + P::linear_offset(t, l, layer), px.data(), px.size());
+            memcpy(g_mem + soft::texels_at(t.mem.vram) + P::linear_offset(t, l, layer), px.data(), px.size());
             check(ok && back == px, "texture %ux%u format %u level %u read back", w, h, static_cast<uint32_t>(fmt), l);
         }
     return t;
@@ -687,7 +712,7 @@ void test_pictures(uint32_t rounds) {
         }
         Triangles tri;
         const bool sum = f->frag_flags & abi::kPipeFragColorSum;
-        random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), units, *st, logic && (c565 || g_rig.color_start), sum, false);
+        random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), units, *st, logic && (c565 || g_rig.color_start || (sum && g_rig.sum_steps)), sum, false);
         tri.b.fill = stipple || rnd(2);
         // the software has no stipple in this path: what it leaves out comes back from a copy
         const std::vector<uint32_t> before[2] = {pixels(st->color[0], false), pixels(st->zs, false)};
@@ -914,7 +939,7 @@ void test_render_to_texture(uint32_t rounds) {
         z.fmt = rnd(2) ? PipeFmt::kZ16Unorm : PipeFmt::kZ24UnormS8Uint;
         if (g_rig.depth_for) z.fmt = g_rig.depth_for(t.fmt);
         z.width = st->color[0].width, z.height = st->color[0].height, z.driver_layout = true;
-        z.mem = {g_rig.depth_at, dev()->pipe_tex_size(dev(), z)}, st->zs = level_of(z, 0, 0);
+        place_texture(z, g_rig.depth_at, dev()->pipe_tex_size(dev(), z)), st->zs = level_of(z, 0, 0);
         check(z.mem.size, "depth texture");
         P::Clear c;
         c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks, c.depth = 0.5f;

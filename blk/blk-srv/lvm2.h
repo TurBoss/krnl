@@ -17,8 +17,21 @@ struct PvSource {
 };
 
 // Scans candidate PV sources for LVM2 labels and VG metadata, assembles user-facing
-// logical volumes (linear, striped, raid0, raid1), and appends virtual BlkDev* instances
-// to `out_lvs`. Returns the number of logical volumes appended.
-size_t discover_lvm2(abi::IoRing& ring, const PvSource* pvs, size_t pv_count, usr::Vec<BlkDev*>& out_lvs);
+// logical volumes (linear, striped, raid0, raid1, raid5), and appends virtual BlkDev*
+// instances to `out_lvs`. Any LV whose full name ("lvm:<vg>-<lv>") matches an entry in
+// `existing_names[0..existing_count)` is skipped. Returns the number of LVs appended.
+size_t discover_lvm2(abi::IoRing& ring, const PvSource* pvs, size_t pv_count,
+                     usr::Vec<BlkDev*>& out_lvs,
+                     const char* const* existing_names = nullptr, size_t existing_count = 0);
+
+// Returns true if `dev` is a virtual LVM2 logical volume created by discover_lvm2().
+bool is_lvm_dev(const BlkDev* dev);
+
+// Resynchronizes redundant LVM2 logical volumes:
+// - RAID1: copies each sector from the first readable leg to all other healthy legs.
+// - RAID5: recomputes parity across every stripe row (or reconstructs a single failed
+//          data leg from the remaining N-1 legs).
+// Returns true on success (or for non-redundant linear/striped/raid0 volumes).
+bool resync_lvm_lv(BlkDev* dev, abi::IoRing& ring);
 
 } // namespace blk

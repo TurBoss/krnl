@@ -16,11 +16,15 @@ public:
     KlogLine(const KlogLine&) = delete;
     KlogLine& operator=(const KlogLine&) = delete;
     ~KlogLine() {
+#ifndef KRNL_HOST_TEST
         const int32_t fd = text_.push('\n') ? p9_open(ring_, "/dev/klog", abi::kOpenWrite) : -1;
         if (fd < 0) return;
         ring_call(ring_, make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd), reinterpret_cast<uintptr_t>(text_.data()),
                                   static_cast<uint32_t>(text_.size()), 0, 0));
         ring_call(ring_, make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 0));
+#else
+        (void)ring_;
+#endif
     }
     KlogLine& s(const char* t) {
         (void)text_.append(t, cstr_len(t));

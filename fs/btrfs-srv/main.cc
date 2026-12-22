@@ -1,10 +1,12 @@
-// Read-only Btrfs filesystem server
+// Read-only Btrfs filesystem server (single-device; native multi-device Btrfs pools are intentionally unsupported — use LVM2)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/endian.h"
 #include "abi/ring.h"
+#include "common/decompress.h"
 #include "common/fs_space.h"
+#include "common/klog.h"
 #include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/ring_client.h"
@@ -435,8 +437,8 @@ struct BtrfsFs {
                             uint64_t ext_start = k.offset;
                             uint64_t ext_end = ext_start;
                             if (ext_type == kExtentInline) {
-                                const uint64_t avail_inline = sz - kExtentInlineOffset;
-                                const uint64_t ext_len = (ram_bytes < avail_inline) ? ram_bytes : avail_inline;
+                                const uint64_t ext_len = compression ? ram_bytes
+                                    : (ram_bytes < (sz - kExtentInlineOffset) ? ram_bytes : (sz - kExtentInlineOffset));
                                 ext_end = ext_start + ext_len;
                             } else if (ext_type == kExtentReg || ext_type == kExtentPrealloc) {
                                 if (sz < kExtentRegSize) return true;
@@ -449,26 +451,70 @@ struct BtrfsFs {
                             const uint64_t ov_end = (req_end < ext_end) ? req_end : ext_end;
                             if (ov_start >= ov_end) return true;
 
-                            if (compression != 0 || encryption != 0 || other_enc != 0) {
+                            if (encryption != 0 || other_enc != 0 ||
+                                (compression != 0 && compression != 1 && compression != 3)) {
                                 io_err = true;
                                 return false;
                             }
 
                             const size_t ov_len = static_cast<size_t>(ov_end - ov_start);
                             const size_t dst_off = static_cast<size_t>(ov_start - file_off);
-                            if (ext_type == kExtentInline) {
-                                const size_t src_off = static_cast<size_t>(ov_start - ext_start);
-                                __builtin_memcpy(dst + dst_off, data + kExtentInlineOffset + src_off, ov_len);
-                            } else if (ext_type == kExtentReg) {
-                                const uint64_t disk_bytenr = rd_le64(data + 0x15);
-                                const uint64_t disk_offset = rd_le64(data + 0x25);
-                                if (disk_bytenr != 0) {
-                                    const uint64_t log_addr = disk_bytenr + disk_offset + (ov_start - ext_start);
-                                    if (!read_logical(log_addr, dst + dst_off, ov_len)) {
+                            if (compression == 0) {
+                                if (ext_type == kExtentInline) {
+                                    const size_t src_off = static_cast<size_t>(ov_start - ext_start);
+                                    __builtin_memcpy(dst + dst_off, data + kExtentInlineOffset + src_off, ov_len);
+                                } else if (ext_type == kExtentReg) {
+                                    const uint64_t disk_bytenr = rd_le64(data + 0x15);
+                                    const uint64_t disk_offset = rd_le64(data + 0x25);
+                                    if (disk_bytenr != 0) {
+                                        const uint64_t log_addr = disk_bytenr + disk_offset + (ov_start - ext_start);
+                                        if (!read_logical(log_addr, dst + dst_off, ov_len)) {
+                                            io_err = true;
+                                            return false;
+                                        }
+                                    }
+                                }
+                            } else if (ext_type == kExtentInline || ext_type == kExtentReg) {
+                                // Compressed extent (zlib=1 or zstd=3): decode full extent into scratch buffer.
+                                if (ram_bytes == 0 || ram_bytes > (2u << 20)) {
+                                    io_err = true;
+                                    return false;
+                                }
+                                usr::Vec<uint8_t> comp_buf, raw_buf;
+                                const uint8_t* csrc = nullptr;
+                                size_t csrc_len = 0;
+                                uint64_t disk_offset = 0;
+                                if (ext_type == kExtentInline) {
+                                    csrc = data + kExtentInlineOffset;
+                                    csrc_len = sz - kExtentInlineOffset;
+                                } else {
+                                    const uint64_t disk_bytenr = rd_le64(data + 0x15);
+                                    const uint64_t disk_num_bytes = rd_le64(data + 0x1D);
+                                    disk_offset = rd_le64(data + 0x25);
+                                    if (disk_bytenr == 0) return true; // sparse hole
+                                    if (disk_num_bytes == 0 || disk_num_bytes > (2u << 20) ||
+                                        !comp_buf.resize(static_cast<size_t>(disk_num_bytes)) ||
+                                        !read_logical(disk_bytenr, comp_buf.data(), static_cast<size_t>(disk_num_bytes))) {
                                         io_err = true;
                                         return false;
                                     }
+                                    csrc = comp_buf.data();
+                                    csrc_len = static_cast<size_t>(disk_num_bytes);
                                 }
+                                if (!raw_buf.resize(static_cast<size_t>(ram_bytes))) {
+                                    io_err = true;
+                                    return false;
+                                }
+                                size_t dec_len = 0;
+                                const bool dec_ok = (compression == 1)
+                                    ? usr::inflate_zlib(csrc, csrc_len, raw_buf.data(), raw_buf.size(), &dec_len)
+                                    : usr::decompress_zstd(csrc, csrc_len, raw_buf.data(), raw_buf.size(), &dec_len);
+                                const uint64_t src_off = disk_offset + (ov_start - ext_start);
+                                if (!dec_ok || src_off + ov_len > dec_len) {
+                                    io_err = true;
+                                    return false;
+                                }
+                                __builtin_memcpy(dst + dst_off, raw_buf.data() + src_off, ov_len);
                             }
                             return true;
                         })) {
@@ -494,6 +540,11 @@ struct BtrfsFs {
         total_bytes = rd_le64(sb + 0x70);
         bytes_used = rd_le64(sb + 0x78);
         root_dir_objectid = rd_le64(sb + 0x80);
+        const uint64_t num_devices = rd_le64(sb + 0x88);
+        if (num_devices > 1u) {
+            usr::KlogLine(*ring).s("btrfs: native multi-device pools are not supported (use LVM2)");
+            return false;
+        }
         sectorsize = rd_le32(sb + 0x90);
         nodesize = rd_le32(sb + 0x94);
         const uint32_t sys_chunk_array_size = rd_le32(sb + 0xA0);
@@ -612,7 +663,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
         static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
         abi::kServeFsSpace | abi::kServeReadOnly, 103);
-    serve.aux[0] = static_cast<uint32_t>(abi::FsType::kUnknown);
+    usr::set_serve_fstype(serve, "btrfs");
     const int32_t ep_root = usr::ring_call(ring, serve);
     (void)ep_root;
 

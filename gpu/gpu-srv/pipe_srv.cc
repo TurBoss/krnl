@@ -447,6 +447,7 @@ struct SwMem {
 // Tiled BOs have no such range.
 bool bo_mem(const fb::FbDev* dev, const BoView& v, uint64_t off, uint64_t size, pipe::Mem& m, bool buffer = false) {
     if (off > v.size || size > v.size - off || v.tiled() || (buffer && !v.cpu)) return false;
+    if (v.keyed && (off || size != v.size || buffer || !hw_mode(dev))) return false; // the whole texture, to the driver
     // A hardware backend staging geometry from system memory must never
     // mistake a VRAM offset for a host address (or vice versa).
     if (buffer && dev->pipe_draw && dev->pipe_buf_sys && v.in_vram) return false;
@@ -481,7 +482,7 @@ bool surface(const fb::FbDev* dev, FileId file, uint32_t handle, bool depth, uin
              pipe::Surface& s, PipeFmt view = PipeFmt::kNone, bool attachment = false, bool linear = false) {
     BoView v;
     const auto use = linear ? BoUse::kLinear : attachment ? BoUse::kRasterAttachment : BoUse::kGeneral;
-    if (!bo_view(const_cast<fb::FbDev*>(dev), handle, file, v, use)) return false;
+    if (!bo_view(const_cast<fb::FbDev*>(dev), handle, file, v, use, true)) return false;
     s = {};
     if (v.tex.fmt != PipeFmt::kNone) {
         const pipe::Texture& t = v.tex;
@@ -615,7 +616,7 @@ int32_t resolve_images(fb::FbDev* dev, FileId file, const shader::Module& m, con
             im.tex.width = b.layers, im.tex.height = im.tex.depth = im.tex.levels = im.tex.layers = 1;
             continue;
         }
-        if (!bo_view(dev, b.handle, file, v) || v.tex.fmt == PipeFmt::kNone || v.tex.samples > 1 || b.level >= v.tex.levels ||
+        if (!bo_view(dev, b.handle, file, v, BoUse::kGeneral, true) || v.tex.fmt == PipeFmt::kNone || v.tex.samples > 1 || b.level >= v.tex.levels ||
             !bo_mem(dev, v, 0, v.size, im.tex.mem))
             return abi::kErrInval;
         const bool is3d = v.tex.target == abi::PipeTexTarget::k3D;
@@ -687,7 +688,7 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t s, c
             continue;
         }
         const bool sw = s == pipe::kStageCs ? pc.sw_dispatch : pc.sw_draw;
-        if (!bo_view(dev, b.handle, file, v, sw ? BoUse::kLinear : BoUse::kGeneral) || v.tex.fmt == PipeFmt::kNone ||
+        if (!bo_view(dev, b.handle, file, v, sw ? BoUse::kLinear : BoUse::kGeneral, true) || v.tex.fmt == PipeFmt::kNone ||
             !bo_mem(dev, v, 0, v.size, tb.tex.mem))
             return abi::kErrInval;
         const auto vt = static_cast<abi::PipeTexTarget>(b.target);
@@ -1175,7 +1176,8 @@ int32_t tex_write(fb::FbDev* dev, FileId file, const uint8_t* cmd, uint32_t word
                   uint32_t shm_id = 0u, uint64_t shm_off = 0u) {
     auto arg = [&](uint32_t i) { return abi::rd_le32(cmd + i * 4); };
     BoView v;
-    if (!bo_view(dev, arg(1), file, v)) return abi::kErrInval;
+    if (!bo_view(dev, arg(1), file, v, BoUse::kGeneral, true)) return abi::kErrInval;
+    if (v.keyed && !(hw_mode(dev) && v.tex.driver_layout)) return abi::kErrInval;
     if (v.fmt != abi::Fmt2d::kNative) return surface_write(dev, v, cmd, words, src);
     if (v.tex.fmt == PipeFmt::kNone) return abi::kErrInval;
     const pipe::Texture& t = v.tex;
@@ -1322,8 +1324,9 @@ int32_t tex_copy_buffer(fb::FbDev* dev, FileId file, TexCopy& c, uint32_t& budge
     const uint32_t aspect = flags & (abi::kPipeCopyDepth | abi::kPipeCopyStencil);
     BoView tv, bv;
     if ((flags & ~7u) || aspect == (abi::kPipeCopyDepth | abi::kPipeCopyStencil) || !w || !h || !layers ||
-        !bo_view(dev, arg(2), file, tv) || !bo_view(dev, arg(10), file, bv))
+        !bo_view(dev, arg(2), file, tv, BoUse::kGeneral, true) || !bo_view(dev, arg(10), file, bv))
         return abi::kErrInval;
+    if (tv.keyed && !(hw_mode(dev) && bo_driver_layout(dev, tv))) return abi::kErrInval; // only through the driver
     const bool typed = tv.tex.fmt != PipeFmt::kNone;
     const PipeFmt fmt = typed ? tv.tex.fmt : legacy_fmt(tv);
     if (fmt == PipeFmt::kNone) return abi::kErrInval;

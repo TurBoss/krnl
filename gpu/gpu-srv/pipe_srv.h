@@ -22,6 +22,7 @@ struct BoView {
     fb::ColorSurf color;    // plain colour buffers in the driver's layout
     uint64_t geometry_version = 0;
     bool high = false; // GPU-only VRAM, cpu is null
+    bool keyed = false; // vram is the driver's key of a placed texture (GemBo::keyed), cpu is null
     bool tiled() const { return color.tiling != 0; }
 };
 
@@ -33,7 +34,8 @@ struct FileId {
 
 // Implemented by the server core (BO table owner).
 enum class BoUse { kGeneral, kRasterAttachment, kGeometry, kLinear };
-bool bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, BoUse use = BoUse::kGeneral);
+// keyed: also placed driver-layout textures, for callers that hand them only to the driver's texture hooks
+bool bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, BoUse use = BoUse::kGeneral, bool keyed = false);
 
 // Software execution of the pipeline: for drivers without pipe hooks (Mem = CPU addresses, base nullptr),
 // and per draw for shaders a linear-layout driver rejects (Mem relative to base = mapped VRAM).

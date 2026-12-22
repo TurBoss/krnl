@@ -209,7 +209,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             return handle_unserve(t, sqe);
         case abi::OpCode::kIpcRecv: {
             int32_t res = handle_ipc_recv(t, sqe);
-            if (res == abi::kErrAgain) {
+            if (res == abi::kErrAgain && (sqe.op_flags & abi::kIpcRecvNoWait) == 0) {
                 *should_resched = true;
             }
             return res;

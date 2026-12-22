@@ -202,6 +202,13 @@ bool att_image(GlContext& g, const GlAttach& a, Image& im) {
     return true;
 }
 
+// Storage of a texture attachment's image on fixed-function cards
+abi::PipeFmt fixed_att_fmt(const GlContext& g, const GlAttach& a) {
+    const GlTexture* t = find_tex(g, a.name);
+    if (!t) return kColorFmt;
+    return fixed_store_fmt(t->target == GL_TEXTURE_CUBE_MAP && a.layer < kCubeFaces ? t->face_ifmt[a.layer] : t->ifmt);
+}
+
 GLenum fbo_status(GlContext& g, const GlFbo& f) {
     Image im[kAttCount];
     uint32_t n = 0, samples = 0, nlayered = 0;
@@ -989,7 +996,7 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
         Image im{};
         if (type != GL_NONE && att_image(g, a, im)) {
             base = color_base(im.base) ? im.base : GL_NONE;
-            if (base != GL_NONE) cfmt = im.fmt;
+            if (base != GL_NONE) cfmt = a.type == GL_TEXTURE && hw_fixed(g) ? fixed_att_fmt(g, a) : im.fmt;
             if (i >= kAttDepth) {
                 depth = im.base == GL_DEPTH_COMPONENT || im.base == GL_DEPTH_STENCIL ? ds_depth_bits(im.fmt) : 0;
                 stencil = im.base == GL_STENCIL_INDEX || im.base == GL_DEPTH_STENCIL ? stencil_bits(g) : 0;
@@ -998,6 +1005,7 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
     }
     GLint bits[4] = {};
     color_bits(base, cfmt, bits);
+    if (type == GL_FRAMEBUFFER_DEFAULT && base != GL_NONE) window_color_bits(g, bits);
     if (pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE) { *params = static_cast<GLint>(type); return; }
     if (pname == GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME && type != GL_FRAMEBUFFER_DEFAULT) { *params = name; return; }
     if (type == GL_NONE) return set_err(GL_INVALID_OPERATION);

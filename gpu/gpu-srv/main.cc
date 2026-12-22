@@ -494,7 +494,7 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::
         return true;
     }
     GemBo* bo = gem_find(handle);
-    if (!bo || (!bo->pixels && !(readback && bo->high) && !(any_layout && bo->color.tiling))) return false;
+    if (!bo || (!bo->pixels && !(readback && (bo->high || bo->keyed)) && !(any_layout && bo->color.tiling))) return false;
     if (!bo_accessible(*bo, file)) {
         if (out_perm_denied) *out_perm_denied = true;
         return false;
@@ -537,7 +537,7 @@ using namespace gpusrv_int;
 
 
 
-bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, BoUse use) {
+bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, BoUse use, bool keyed) {
     const bool raster_attachment = use == BoUse::kRasterAttachment;
     out = {};
     if (!dev || !dev->pixels) return false;
@@ -550,14 +550,16 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, 
         return true;
     }
     GemBo* b = gem_find(handle);
-    if (!b || (!b->pixels && !b->color.tiling && !b->high) || !bo_accessible(*b, file)) return false;
+    if (!b || (!b->pixels && !b->color.tiling && !b->high && !(keyed && b->keyed)) || (b->keyed && !keyed) || !bo_accessible(*b, file))
+        return false;
     GemBo& bo = *b;
-    if (g_flip.client && bo.in_vram && (bo.vram_off == g_scanout || bo.vram_off == g_flip.src.vram_off ||
+    if (g_flip.client && bo.in_vram && !bo.keyed && (bo.vram_off == g_scanout || bo.vram_off == g_flip.src.vram_off ||
         (g_mailbox.client && bo.vram_off == g_mailbox.src.vram_off)))
         finish_flip(dev);
-    out.high = bo.high;
-    if (!bo.high && !raster_attachment && dev->pipe_resolve_host &&
+    out.high = bo.high, out.keyed = bo.keyed;
+    if (!bo.high && !bo.keyed && !raster_attachment && dev->pipe_resolve_host &&
         !dev->pipe_resolve_host(dev, reinterpret_cast<uintptr_t>(bo.pixels), bo.size)) return false;
+    if (use == BoUse::kLinear && bo.keyed) return false; // only the driver reaches its texels
     if (use == BoUse::kLinear && bo.tex.driver_layout && bo.tex.samples > 1 && dev->pipe_ms_linearize) {
         auto t = bo.tex;
         t.mem = {bo.vram_off, bo.size};

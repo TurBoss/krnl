@@ -317,7 +317,7 @@ ifeq ($(ARCH),riscv64)
 # The boards share the HAL and add a board.cc
 BOARD_DIR := $(HAL_DIR)
 HAL_DIR   := hal/riscv64/common
-KRNL_BASE := $(if $(filter visionfive2 mangopi-mq-pro,$(PLATFORM)),0x48000000,$(if $(filter milkv-duos,$(PLATFORM)),0x80200000,0x80400000))
+KRNL_BASE := $(if $(filter spacemit-k3,$(PLATFORM)),0x102000000,$(if $(filter visionfive2 mangopi-mq-pro,$(PLATFORM)),0x48000000,$(if $(filter milkv-duos,$(PLATFORM)),0x80200000,0x80400000)))
 endif
 
 # VisionFive 2 I2C buses are enabled by default only for that board.
@@ -766,7 +766,7 @@ $(PINE_IMAGE): $(BUILD_DIR)/pine-a64-plus.itb $(BUILD_DIR)/boot.scr $(PINE_UBOOT
 	python3 scripts/mk-pine-sd.py $(PINE_UBOOT)/u-boot-sunxi-with-spl.bin $(BUILD_DIR)/pine-a64-plus.itb $(BUILD_DIR)/boot.scr $@
 endif
 
-ifeq ($(PLATFORM),mangopi-mq-pro)
+ifneq ($(filter mangopi-mq-pro spacemit-k3,$(PLATFORM)),)
 all: $(BUILD_DIR)/krnl.bin
 
 $(BUILD_DIR)/krnl.bin: $(TARGET)
@@ -862,6 +862,10 @@ else ifeq ($(ARCH),ia64)
 else ifeq ($(PLATFORM),mangopi-mq-pro)
 	@echo "Allwinner D1 / MangoPi MQ-Pro image: $(BUILD_DIR)/krnl.bin (load at $(KRNL_BASE))"
 	@echo "Boot from U-Boot via OpenSBI with the board's sun20i-d1-mangopi-mq-pro.dtb."
+	@exit 1
+else ifeq ($(PLATFORM),spacemit-k3)
+	@echo "SpacemiT K3 image: $(BUILD_DIR)/krnl.bin (load at $(KRNL_BASE))"
+	@echo "Boot from U-Boot via OpenSBI with k3-deepcomputing-fml13v05.dtb / k3-pico-itx.dtb."
 	@exit 1
 else ifeq ($(PLATFORM),visionfive2)
 	@echo "VisionFive 2 FIT image: $(BUILD_DIR)/vf2.itb"
@@ -2037,12 +2041,12 @@ $(USER_DIR)/udf-srv.elf: fs/udf-srv/main.cc user/common/fs_space.h user/common/m
 	$(CXX) $(USER_CXXFLAGS) -c fs/udf-srv/main.cc -o $(USER_DIR)/udf-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/udf-srv.o $(USER_LIB)
 
-$(USER_DIR)/squashfs-srv.elf: fs/squashfs-srv/main.cc user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/squashfs-srv.elf: fs/squashfs-srv/main.cc user/common/decompress.h user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/squashfs-srv/main.cc -o $(USER_DIR)/squashfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/squashfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/btrfs-srv.elf: fs/btrfs-srv/main.cc user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/btrfs-srv.elf: fs/btrfs-srv/main.cc user/common/decompress.h user/common/klog.h user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/btrfs-srv/main.cc -o $(USER_DIR)/btrfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/btrfs-srv.o $(USER_LIB)

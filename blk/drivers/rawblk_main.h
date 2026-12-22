@@ -5,6 +5,7 @@
 #pragma once
 
 #include "common/pci_client.h"
+#include "common/shm_map.h"
 #include "drivers/blk_drv.h"
 
 namespace blk {
@@ -13,6 +14,127 @@ namespace blk {
 // Spawned dynamically by devmgr with ONLY kCapServer (no global kCapBlk);
 // hardware MMIO/PIO, DMA, and IRQ are authorized solely via per-device PCI ownership.
 using PciBlkProbeFn = BlkDev* (*)(abi::IoRing&, const abi::PciDevInfo&);
+
+namespace detail {
+
+constexpr uint32_t kRawPageBytes  = 4096u;
+constexpr size_t   kRawMaxPages   = 64u;   // up to 256 KiB per scatter/gather request
+constexpr uint32_t kRawMaxBytes   = kRawPageBytes * static_cast<uint32_t>(kRawMaxPages);
+constexpr size_t   kRawMaxBatch   = 8u;
+
+struct RawShmPins {
+    uint64_t pa[kRawMaxPages]{};
+    uint32_t npages = 0;
+};
+
+inline RawShmPins* raw_resolve_pins(abi::IoRing& ring, usr::ShmVaMap& shm_cache,
+                                    usr::IdMap<RawShmPins>& shm_pins,
+                                    uint32_t shm_id, uint32_t need_pages) {
+    if (need_pages == 0 || need_pages > kRawMaxPages) return nullptr;
+    if (!shm_cache.find(shm_id)) shm_pins.erase(shm_id);
+    if (!shm_cache.map(ring, shm_id, 0)) return nullptr;
+    RawShmPins* pins = shm_pins.insert(ring, shm_id, RawShmPins{});
+    if (!pins) return nullptr;
+    while (pins->npages < need_pages) {
+        const uint32_t p = pins->npages;
+        uint64_t pa = 0;
+        abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, shm_id, 0, kRawPageBytes, 1u, 21);
+        sqe.offset = static_cast<uint64_t>(p) * kRawPageBytes;
+        sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
+        if (usr::ring_call(ring, sqe) != 0 || pa == 0) return nullptr;
+        pins->pa[p] = pa;
+        pins->npages = p + 1u;
+    }
+    return pins;
+}
+
+inline size_t raw_build_sg(const BlkDev* dev, const RawShmPins* pins, uint32_t shm_off, uint32_t len,
+                           SgSeg* segs, size_t max_segs) {
+    size_t n = 0;
+    for (uint32_t off = shm_off, left = len, take; left; off += take, left -= take) {
+        const uint32_t in_page = off % kRawPageBytes;
+        take = (kRawPageBytes - in_page < left) ? (kRawPageBytes - in_page) : left;
+        const uint64_t pa = pins->pa[off / kRawPageBytes] + in_page;
+        if (dev->dma32 && pa + take > kDma32) return 0;
+        if (n && segs[n - 1u].phys_addr + segs[n - 1u].byte_len == pa) {
+            segs[n - 1u].byte_len += take;
+        } else {
+            if (n >= max_segs) return 0;
+            segs[n++] = SgSeg{pa, take};
+        }
+    }
+    return n;
+}
+
+inline int32_t raw_handle_one(BlkDev* dev, abi::IoRing& ring, usr::ShmVaMap& shm_cache,
+                              usr::IdMap<RawShmPins>& shm_pins, const abi::IpcMsg& msg) {
+    const uint32_t ss = dev->sector_size ? dev->sector_size : 512u;
+    const uint32_t ss_mask = ss - 1u;
+    const bool is_read = (msg.op == static_cast<uint32_t>(abi::OpCode::kRead));
+    const bool is_write = (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite));
+    if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) return abi::kErrOk;
+    if (is_read && msg.len == 0) {
+        return (!dev->sync || dev->sync(dev, ring)) ? abi::kErrOk : static_cast<int32_t>(abi::kErrIo);
+    }
+    if ((!is_read && !is_write) || msg.shm_id == 0 || msg.len == 0 || msg.len > kRawMaxBytes ||
+        (msg.file_offset & ss_mask) != 0 || (msg.len & ss_mask) != 0) {
+        return abi::kErrInval;
+    }
+    if (is_write && !dev->write_sector) return abi::kErrPerm;
+
+    if (!shm_cache.find(msg.shm_id)) shm_pins.erase(msg.shm_id);
+    char* base = shm_cache.map(ring, msg.shm_id, 0);
+    if (!base) return abi::kErrInval;
+    const uint64_t shm_size = shm_cache.entry(msg.shm_id)->size;
+    if (msg.shm_offset > shm_size || msg.len > shm_size - msg.shm_offset) return abi::kErrInval;
+
+    const uint64_t lba = msg.file_offset / ss;
+    bool done = false;
+
+    if ((dev->io_direct_sg || dev->io_direct_batch) &&
+        msg.shm_offset + msg.len <= kRawMaxBytes && (msg.shm_offset & ss_mask) == 0) {
+        const uint32_t need_pages = (msg.shm_offset + msg.len + kRawPageBytes - 1u) / kRawPageBytes;
+        const RawShmPins* pins = raw_resolve_pins(ring, shm_cache, shm_pins, msg.shm_id, need_pages);
+        if (pins) {
+            SgSeg segs[kRawMaxPages]{};
+            const size_t n = raw_build_sg(dev, pins, msg.shm_offset, msg.len, segs, kRawMaxPages);
+            if (n > 0) {
+                blk_mb();
+                if (dev->io_direct_sg) {
+                    done = dev->io_direct_sg(dev, ring, is_write, lba, segs, n);
+                } else if (n == 1u && dev->io_direct_batch) {
+                    DirectReq req{is_write, lba, segs[0].phys_addr, segs[0].byte_len, msg.req_id};
+                    done = dev->io_direct_batch(dev, ring, &req, 1u);
+                }
+                if (!done) shm_cache.entry(msg.shm_id)->owner = msg.client_id;
+                blk_mb();
+            }
+        }
+    }
+
+    if (!done) {
+        char* target = base + msg.shm_offset;
+        const uint32_t cap = dev->max_copy_bytes >= ss ? (dev->max_copy_bytes & ~ss_mask) : ss;
+        blk_mb();
+        done = true;
+        for (uint32_t off = 0; off < msg.len;) {
+            uint32_t chunk = msg.len - off;
+            if (chunk > cap) chunk = cap;
+            const bool ok = is_write
+                ? dev->write_sector(dev, ring, lba + off / ss, target + off, chunk)
+                : dev->read_sector(dev, ring, lba + off / ss, target + off, chunk);
+            if (!ok) {
+                done = false;
+                break;
+            }
+            off += chunk;
+        }
+        blk_mb();
+    }
+    return done ? static_cast<int32_t>(msg.len) : static_cast<int32_t>(abi::kErrIo);
+}
+
+} // namespace detail
 
 [[noreturn]] inline void run_rawblk_driver(PciBlkProbeFn probe_fn) {
     abi::IoRing ring;
@@ -50,55 +172,105 @@ using PciBlkProbeFn = BlkDev* (*)(abi::IoRing&, const abi::PciDevInfo&);
     }
 
     usr::ShmVaMap shm_cache{};
-    abi::IpcMsg msg{};
-    bool has_reply = false;
-    uint32_t reply_req_id = 0;
-    uint32_t reply_status = 0;
+    usr::IdMap<detail::RawShmPins> shm_pins{};
+    const uint32_t ss = dev->sector_size ? dev->sector_size : 512u;
+    const uint32_t ss_mask = ss - 1u;
+
+    abi::IpcMsg msgs[detail::kRawMaxBatch]{};
+    uint32_t reply_ids[detail::kRawMaxBatch]{};
+    uint32_t reply_stats[detail::kRawMaxBatch]{};
+    size_t nreplies = 0;
 
     for (;;) {
-        const int32_t r = usr::ipc_reply_and_recv(ring, static_cast<uint32_t>(ep), &msg,
-                                                  has_reply, reply_req_id, reply_status);
-        has_reply = false;
-        if (r <= 0) continue;
-
-        int32_t rc = abi::kErrInval;
-        const bool is_read = (msg.op == static_cast<uint32_t>(abi::OpCode::kRead));
-        const bool is_write = (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite));
-        if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
-            rc = abi::kErrOk;
-        } else if ((is_read || is_write) && msg.shm_id != 0 && msg.len > 0 && msg.len <= 4096 &&
-                   msg.shm_offset <= 4096u && msg.len <= 4096u - msg.shm_offset &&
-                   (msg.file_offset & 511u) == 0) {
-            const uint64_t lba = msg.file_offset >> 9;
-            bool done = false;
-            if (dev->io_direct_batch && shm_cache.map(ring, msg.shm_id)) { // the pin ends with the mapping
-                uint64_t shm_pa = 0;
-                abi::Sqe pin = usr::make_sqe(abi::OpCode::kDmaAlloc, msg.shm_id, 0, msg.len, 1, 21);
-                pin.offset = msg.shm_offset;
-                pin.aux[0] = reinterpret_cast<uintptr_t>(&shm_pa);
-                if (usr::ring_call(ring, pin) == 0 && shm_pa != 0) {
-                    DirectReq req{is_write, lba, shm_pa, msg.len, msg.req_id};
-                    blk_mb();
-                    done = dev->io_direct_batch(dev, ring, &req, 1);
-                    if (!done) shm_cache.entry(msg.shm_id)->owner = msg.client_id; // the disk may still write there
-                    blk_mb();
-                }
-            }
-            if (!done) {
-                char* base = shm_cache.map(ring, msg.shm_id);
-                if (base) {
-                    char* target = base + msg.shm_offset;
-                    blk_mb();
-                    done = is_write ? dev->write_sector(dev, ring, lba, target, msg.len)
-                                    : dev->read_sector(dev, ring, lba, target, msg.len);
-                    blk_mb();
-                }
-            }
-            rc = done ? static_cast<int32_t>(msg.len) : abi::kErrInval;
+        for (size_t i = 0; i < nreplies; ++i) {
+            usr::ring_push(ring, usr::make_sqe(abi::OpCode::kIpcReply, reply_ids[i], 0, 0, reply_stats[i], 240));
         }
-        has_reply = true;
-        reply_req_id = msg.req_id;
-        reply_status = static_cast<uint32_t>(rc);
+        nreplies = 0;
+        usr::ring_push(ring, usr::make_sqe(abi::OpCode::kIpcRecv, static_cast<uint32_t>(ep),
+                                           reinterpret_cast<uintptr_t>(&msgs[0]), sizeof(abi::IpcMsg), 0, 241));
+        abi::sys_ring_enter(&ring, 0);
+
+        int32_t r0 = abi::kErrAgain;
+        abi::Cqe cqe;
+        while (usr::ring_pop_cqe(ring, cqe)) {
+            if (cqe.user_data == 241u) r0 = cqe.result;
+        }
+        if (r0 <= 0) continue;
+
+        size_t nmsgs = 1u;
+        if (dev->io_direct_batch) {
+            while (nmsgs < detail::kRawMaxBatch) {
+                abi::Sqe poll = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
+                                              reinterpret_cast<uintptr_t>(&msgs[nmsgs]),
+                                              sizeof(abi::IpcMsg), abi::kIpcRecvNoWait, 242);
+                if (usr::ring_call(ring, poll) <= 0) break;
+                ++nmsgs;
+            }
+        }
+
+        // Try to submit consecutive single-segment non-conflicting direct DMA requests in one batch.
+        size_t idx = 0;
+        while (idx < nmsgs) {
+            DirectReq breqs[detail::kRawMaxBatch]{};
+            size_t bcount = 0;
+            if (dev->io_direct_batch && nmsgs - idx >= 2u) {
+                for (size_t j = idx; j < nmsgs; ++j) {
+                    const abi::IpcMsg& m = msgs[j];
+                    const bool is_read = (m.op == static_cast<uint32_t>(abi::OpCode::kRead));
+                    const bool is_write = (m.op == static_cast<uint32_t>(abi::OpCode::kWrite));
+                    if ((!is_read && !is_write) || m.shm_id == 0 || m.len == 0 ||
+                        m.len > detail::kRawMaxBytes || m.len > dev->max_dma_bytes ||
+                        (m.file_offset & ss_mask) != 0 || (m.len & ss_mask) != 0 ||
+                        (m.shm_offset & ss_mask) != 0 || (is_write && !dev->write_sector)) {
+                        break;
+                    }
+                    if (m.shm_offset + m.len > detail::kRawMaxBytes) break;
+                    const uint32_t need_pages = (m.shm_offset + m.len + detail::kRawPageBytes - 1u) / detail::kRawPageBytes;
+                    const detail::RawShmPins* pins = detail::raw_resolve_pins(ring, shm_cache, shm_pins, m.shm_id, need_pages);
+                    if (!pins) break;
+                    SgSeg segs[detail::kRawMaxPages]{};
+                    if (detail::raw_build_sg(dev, pins, m.shm_offset, m.len, segs, detail::kRawMaxPages) != 1u) break;
+
+                    const uint64_t lba = m.file_offset / ss;
+                    const uint64_t nsec = m.len / ss;
+                    bool conflict = false;
+                    for (size_t k = 0; k < bcount; ++k) {
+                        if (!is_write && !breqs[k].is_write) continue;
+                        const uint64_t klba = breqs[k].sector;
+                        const uint64_t knsec = breqs[k].byte_len / ss;
+                        if (lba < klba + knsec && klba < lba + nsec) {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                    if (conflict) break;
+                    breqs[bcount++] = DirectReq{is_write, lba, segs[0].phys_addr, segs[0].byte_len, m.req_id};
+                }
+            }
+
+            if (bcount >= 2u) {
+                blk_mb();
+                const bool ok = dev->io_direct_batch(dev, ring, breqs, bcount);
+                blk_mb();
+                for (size_t k = 0; k < bcount; ++k) {
+                    const abi::IpcMsg& m = msgs[idx + k];
+                    const int32_t rc = ok ? static_cast<int32_t>(m.len) : static_cast<int32_t>(abi::kErrIo);
+                    if (!ok) shm_cache.entry(m.shm_id)->owner = m.client_id;
+                    reply_ids[nreplies] = m.req_id;
+                    reply_stats[nreplies] = static_cast<uint32_t>(rc);
+                    ++nreplies;
+                }
+                idx += bcount;
+                continue;
+            }
+
+            const abi::IpcMsg& m = msgs[idx];
+            const int32_t rc = detail::raw_handle_one(dev, ring, shm_cache, shm_pins, m);
+            reply_ids[nreplies] = m.req_id;
+            reply_stats[nreplies] = static_cast<uint32_t>(rc);
+            ++nreplies;
+            ++idx;
+        }
     }
 }
 

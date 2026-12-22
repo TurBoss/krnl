@@ -264,11 +264,350 @@ void hmac_md5(const uint8_t* key, size_t key_len, const uint8_t* msg, size_t msg
 }
 
 // ---------------------------------------------------------------------------
+// Minimal inline SHA-256, HMAC-SHA256, and NIST SP800-108 Counter Mode KDF
+// ---------------------------------------------------------------------------
+
+inline uint32_t rotr32(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32u - n));
+}
+
+bool ct_eq16(const uint8_t a[16], const uint8_t b[16]) {
+    uint8_t diff = 0u;
+    for (size_t i = 0; i < 16u; ++i) diff |= static_cast<uint8_t>(a[i] ^ b[i]);
+    return diff == 0u;
+}
+
+void sha256_block(uint32_t st[8], const uint8_t blk[64]) {
+    static constexpr uint32_t kK[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+    };
+    uint32_t w[64];
+    for (uint32_t i = 0; i < 16u; ++i) w[i] = abi::rd_be32(blk + i * 4u);
+    for (uint32_t i = 16u; i < 64u; ++i) {
+        const uint32_t s0 = rotr32(w[i - 15u], 7u) ^ rotr32(w[i - 15u], 18u) ^ (w[i - 15u] >> 3);
+        const uint32_t s1 = rotr32(w[i - 2u], 17u) ^ rotr32(w[i - 2u], 19u) ^ (w[i - 2u] >> 10);
+        w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+    }
+    uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
+    uint32_t e = st[4], f = st[5], g = st[6], h = st[7];
+    for (uint32_t i = 0; i < 64u; ++i) {
+        const uint32_t S1 = rotr32(e, 6u) ^ rotr32(e, 11u) ^ rotr32(e, 25u);
+        const uint32_t ch = (e & f) ^ (~e & g);
+        const uint32_t t1 = h + S1 + ch + kK[i] + w[i];
+        const uint32_t S0 = rotr32(a, 2u) ^ rotr32(a, 13u) ^ rotr32(a, 22u);
+        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        const uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+    st[4] += e; st[5] += f; st[6] += g; st[7] += h;
+}
+
+void sha256_hash(const uint8_t* data, size_t len, uint8_t out[32]) {
+    uint32_t st[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    };
+    size_t off = 0;
+    while (off + 64u <= len) {
+        sha256_block(st, data + off);
+        off += 64u;
+    }
+    uint8_t tail[128]{};
+    const size_t rem = len - off;
+    if (rem > 0u) __builtin_memcpy(tail, data + off, rem);
+    tail[rem] = 0x80u;
+    const size_t total_tail = (rem < 56u) ? 64u : 128u;
+    abi::wr_be64(tail + total_tail - 8u, static_cast<uint64_t>(len) * 8ULL);
+    sha256_block(st, tail);
+    if (total_tail == 128u) sha256_block(st, tail + 64u);
+    for (uint32_t i = 0; i < 8u; ++i) abi::wr_be32(out + i * 4u, st[i]);
+}
+
+void hmac_sha256(const uint8_t* key, size_t key_len, const uint8_t* msg, size_t msg_len, uint8_t out[32]) {
+    uint8_t kbuf[64]{};
+    if (key_len > 64u) {
+        sha256_hash(key, key_len, kbuf);
+    } else if (key_len > 0u) {
+        __builtin_memcpy(kbuf, key, key_len);
+    }
+    uint8_t ipad[64], opad[64];
+    for (uint32_t i = 0; i < 64u; ++i) {
+        ipad[i] = static_cast<uint8_t>(kbuf[i] ^ 0x36u);
+        opad[i] = static_cast<uint8_t>(kbuf[i] ^ 0x5Cu);
+    }
+    usr::Vec<uint8_t> inner;
+    (void)inner.reserve(64u + msg_len);
+    (void)inner.append(ipad, 64u);
+    (void)inner.append(msg, msg_len);
+    uint8_t ih[32];
+    sha256_hash(inner.data(), inner.size(), ih);
+
+    uint8_t outer[96];
+    __builtin_memcpy(outer, opad, 64u);
+    __builtin_memcpy(outer + 64u, ih, 32u);
+    sha256_hash(outer, sizeof(outer), out);
+}
+
+// NIST SP800-108 Counter Mode KDF (HMAC-SHA256, L=128 bits) for SMB 3.0/3.0.2
+void sp800_108_kdf128(const uint8_t ki[16], const uint8_t* label, size_t label_len,
+                      const uint8_t* ctx, size_t ctx_len, uint8_t out[16]) {
+    usr::Vec<uint8_t> buf;
+    (void)buf.reserve(4u + label_len + 1u + ctx_len + 4u);
+    uint8_t ctr[4];
+    abi::wr_be32(ctr, 1u);
+    (void)buf.append(ctr, 4u);
+    (void)buf.append(label, label_len);
+    (void)buf.push(0u);
+    (void)buf.append(ctx, ctx_len);
+    uint8_t lbits[4];
+    abi::wr_be32(lbits, 128u);
+    (void)buf.append(lbits, 4u);
+    uint8_t digest[32];
+    hmac_sha256(ki, 16u, buf.data(), buf.size(), digest);
+    __builtin_memcpy(out, digest, 16u);
+}
+
+// ---------------------------------------------------------------------------
+// Minimal inline AES-128, AES-128-CMAC (RFC 4493), and AES-128-CCM (RFC 3610)
+// ---------------------------------------------------------------------------
+
+constexpr uint8_t kAesSbox[256] = {
+    0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+    0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+    0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+    0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+    0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+    0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+    0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+    0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+    0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+    0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+    0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+    0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+    0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+    0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+    0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+    0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16,
+};
+
+inline uint8_t aes_xtime(uint8_t x) {
+    return static_cast<uint8_t>((x << 1) ^ ((x & 0x80u) ? 0x1Bu : 0u));
+}
+
+struct Aes128Key {
+    uint8_t rk[11][16]{};
+};
+
+void aes128_init(Aes128Key& ctx, const uint8_t key[16]) {
+    static constexpr uint8_t kRcon[10] = {0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,0x1b,0x36};
+    __builtin_memcpy(ctx.rk[0], key, 16u);
+    for (uint32_t r = 1u; r <= 10u; ++r) {
+        const uint8_t* prev = ctx.rk[r - 1u];
+        uint8_t* cur = ctx.rk[r];
+        uint8_t t[4] = {
+            static_cast<uint8_t>(kAesSbox[prev[13]] ^ kRcon[r - 1u]),
+            kAesSbox[prev[14]],
+            kAesSbox[prev[15]],
+            kAesSbox[prev[12]],
+        };
+        for (uint32_t i = 0; i < 4u; ++i) cur[i] = static_cast<uint8_t>(prev[i] ^ t[i]);
+        for (uint32_t i = 4u; i < 16u; ++i) cur[i] = static_cast<uint8_t>(prev[i] ^ cur[i - 4u]);
+    }
+}
+
+void aes128_encrypt_block(const Aes128Key& ctx, const uint8_t in[16], uint8_t out[16]) {
+    uint8_t s[16];
+    for (uint32_t i = 0; i < 16u; ++i) s[i] = static_cast<uint8_t>(in[i] ^ ctx.rk[0][i]);
+
+    for (uint32_t r = 1u; r <= 10u; ++r) {
+        for (uint32_t i = 0; i < 16u; ++i) s[i] = kAesSbox[s[i]];
+
+        // ShiftRows
+        uint8_t tmp = s[1]; s[1] = s[5]; s[5] = s[9]; s[9] = s[13]; s[13] = tmp;
+        tmp = s[2]; s[2] = s[10]; s[10] = tmp;
+        tmp = s[6]; s[6] = s[14]; s[14] = tmp;
+        tmp = s[15]; s[15] = s[11]; s[11] = s[7]; s[7] = s[3]; s[3] = tmp;
+
+        if (r < 10u) {
+            // MixColumns
+            for (uint32_t c = 0; c < 4u; ++c) {
+                uint8_t* col = s + c * 4u;
+                const uint8_t a0 = col[0], a1 = col[1], a2 = col[2], a3 = col[3];
+                const uint8_t x = static_cast<uint8_t>(a0 ^ a1 ^ a2 ^ a3);
+                col[0] = static_cast<uint8_t>(a0 ^ x ^ aes_xtime(static_cast<uint8_t>(a0 ^ a1)));
+                col[1] = static_cast<uint8_t>(a1 ^ x ^ aes_xtime(static_cast<uint8_t>(a1 ^ a2)));
+                col[2] = static_cast<uint8_t>(a2 ^ x ^ aes_xtime(static_cast<uint8_t>(a2 ^ a3)));
+                col[3] = static_cast<uint8_t>(a3 ^ x ^ aes_xtime(static_cast<uint8_t>(a3 ^ a0)));
+            }
+        }
+        for (uint32_t i = 0; i < 16u; ++i) s[i] ^= ctx.rk[r][i];
+    }
+    __builtin_memcpy(out, s, 16u);
+}
+
+void cmac_left_shift(const uint8_t in[16], uint8_t out[16]) {
+    uint8_t carry = 0u;
+    for (int i = 15; i >= 0; --i) {
+        const uint8_t b = in[i];
+        out[i] = static_cast<uint8_t>((b << 1) | carry);
+        carry = (b >> 7) & 1u;
+    }
+    if ((in[0] & 0x80u) != 0u) out[15] ^= 0x87u;
+}
+
+void aes128_cmac(const uint8_t key[16], const uint8_t* msg, size_t len, uint8_t out[16]) {
+    Aes128Key aes;
+    aes128_init(aes, key);
+
+    uint8_t zero[16]{};
+    uint8_t l[16], k1[16], k2[16];
+    aes128_encrypt_block(aes, zero, l);
+    cmac_left_shift(l, k1);
+    cmac_left_shift(k1, k2);
+
+    size_t n = (len + 15u) / 16u;
+    bool complete = (len > 0u) && ((len % 16u) == 0u);
+    if (n == 0u) { n = 1u; complete = false; }
+
+    uint8_t x[16]{};
+    uint8_t y[16];
+    for (size_t i = 0; i + 1u < n; ++i) {
+        for (size_t j = 0; j < 16u; ++j) y[j] = static_cast<uint8_t>(x[j] ^ msg[i * 16u + j]);
+        aes128_encrypt_block(aes, y, x);
+    }
+
+    uint8_t last[16]{};
+    const size_t off = (n - 1u) * 16u;
+    const size_t rem = len - off;
+    if (complete) {
+        for (size_t j = 0; j < 16u; ++j) last[j] = static_cast<uint8_t>(msg[off + j] ^ k1[j]);
+    } else {
+        if (rem > 0u) __builtin_memcpy(last, msg + off, rem);
+        last[rem] = 0x80u;
+        for (size_t j = 0; j < 16u; ++j) last[j] ^= k2[j];
+    }
+    for (size_t j = 0; j < 16u; ++j) y[j] = static_cast<uint8_t>(x[j] ^ last[j]);
+    aes128_encrypt_block(aes, y, out);
+}
+
+// AES-128-CCM (RFC 3610) with N=11-byte nonce, L=4-byte length, M=16-byte tag (SMB3)
+void aes128_ccm_cbcmac(const Aes128Key& aes, const uint8_t nonce[11],
+                       const uint8_t* aad, size_t aad_len,
+                       const uint8_t* plain, size_t len, uint8_t tag[16]) {
+    uint8_t b0[16]{};
+    // Flags: Adata(0x40 if aad_len>0) | ((M-2)/2 << 3 = 0x38) | (L-1 = 0x03)
+    b0[0] = static_cast<uint8_t>((aad_len > 0u ? 0x40u : 0u) | 0x38u | 0x03u);
+    __builtin_memcpy(b0 + 1u, nonce, 11u);
+    abi::wr_be32(b0 + 12u, static_cast<uint32_t>(len));
+
+    uint8_t x[16];
+    aes128_encrypt_block(aes, b0, x);
+
+    auto feed_block = [&](const uint8_t blk[16]) {
+        uint8_t y[16];
+        for (size_t j = 0; j < 16u; ++j) y[j] = static_cast<uint8_t>(x[j] ^ blk[j]);
+        aes128_encrypt_block(aes, y, x);
+    };
+
+    if (aad_len > 0u) {
+        uint8_t blk[16]{};
+        abi::wr_be16(blk, static_cast<uint16_t>(aad_len));
+        size_t pos = 2u;
+        for (size_t i = 0; i < aad_len; ++i) {
+            blk[pos++] = aad[i];
+            if (pos == 16u) {
+                feed_block(blk);
+                __builtin_memset(blk, 0, 16u);
+                pos = 0u;
+            }
+        }
+        if (pos > 0u) feed_block(blk);
+    }
+
+    for (size_t off = 0; off < len; off += 16u) {
+        uint8_t blk[16]{};
+        const size_t chunk = (len - off < 16u) ? (len - off) : 16u;
+        __builtin_memcpy(blk, plain + off, chunk);
+        feed_block(blk);
+    }
+    __builtin_memcpy(tag, x, 16u);
+}
+
+void aes128_ccm_ctr(const Aes128Key& aes, const uint8_t nonce[11],
+                    const uint8_t* in, uint8_t* out, size_t len) {
+    uint8_t ctr[16]{};
+    ctr[0] = 0x03u; // L - 1 = 3
+    __builtin_memcpy(ctr + 1u, nonce, 11u);
+    uint32_t block_num = 1u;
+    for (size_t off = 0; off < len; off += 16u) {
+        abi::wr_be32(ctr + 12u, block_num++);
+        uint8_t ks[16];
+        aes128_encrypt_block(aes, ctr, ks);
+        const size_t chunk = (len - off < 16u) ? (len - off) : 16u;
+        for (size_t j = 0; j < chunk; ++j) out[off + j] = static_cast<uint8_t>(in[off + j] ^ ks[j]);
+    }
+}
+
+void aes128_ccm_encrypt(const uint8_t key[16], const uint8_t nonce[11],
+                        const uint8_t* aad, size_t aad_len,
+                        const uint8_t* plain, size_t len,
+                        uint8_t* cipher, uint8_t tag[16]) {
+    Aes128Key aes;
+    aes128_init(aes, key);
+
+    uint8_t t[16];
+    aes128_ccm_cbcmac(aes, nonce, aad, aad_len, plain, len, t);
+
+    uint8_t a0[16]{};
+    a0[0] = 0x03u;
+    __builtin_memcpy(a0 + 1u, nonce, 11u);
+    uint8_t s0[16];
+    aes128_encrypt_block(aes, a0, s0);
+    for (size_t j = 0; j < 16u; ++j) tag[j] = static_cast<uint8_t>(t[j] ^ s0[j]);
+
+    aes128_ccm_ctr(aes, nonce, plain, cipher, len);
+}
+
+bool aes128_ccm_decrypt(const uint8_t key[16], const uint8_t nonce[11],
+                        const uint8_t* aad, size_t aad_len,
+                        const uint8_t* cipher, size_t len,
+                        const uint8_t tag[16], uint8_t* plain) {
+    Aes128Key aes;
+    aes128_init(aes, key);
+
+    aes128_ccm_ctr(aes, nonce, cipher, plain, len);
+
+    uint8_t t[16];
+    aes128_ccm_cbcmac(aes, nonce, aad, aad_len, plain, len, t);
+
+    uint8_t a0[16]{};
+    a0[0] = 0x03u;
+    __builtin_memcpy(a0 + 1u, nonce, 11u);
+    uint8_t s0[16];
+    aes128_encrypt_block(aes, a0, s0);
+
+    uint8_t expected[16];
+    for (size_t j = 0; j < 16u; ++j) expected[j] = static_cast<uint8_t>(t[j] ^ s0[j]);
+    return ct_eq16(expected, tag);
+}
+
+// ---------------------------------------------------------------------------
 // SMB2/SMB3 constants
 // ---------------------------------------------------------------------------
 
-constexpr uint32_t kSmb2Magic = 0x424D53FEu; // 0xFE 'S' 'M' 'B'
-constexpr size_t   kSmb2HdrLen = 64u;
+constexpr uint32_t kSmb2Magic          = 0x424D53FEu; // 0xFE 'S' 'M' 'B'
+constexpr uint32_t kSmb3TransformMagic = 0x424D53FDu; // 0xFD 'S' 'M' 'B'
+constexpr size_t   kSmb2HdrLen         = 64u;
+constexpr size_t   kSmb3TransformHdrLen = 52u;
 
 constexpr uint16_t kCmdNegotiate      = 0u;
 constexpr uint16_t kCmdSessionSetup   = 1u;
@@ -280,6 +619,19 @@ constexpr uint16_t kCmdClose          = 6u;
 constexpr uint16_t kCmdRead           = 8u;
 constexpr uint16_t kCmdWrite          = 9u;
 constexpr uint16_t kCmdQueryDirectory = 14u;
+constexpr uint16_t kCmdSetInfo        = 17u;
+
+constexpr uint32_t kFlagSigned             = 0x00000008u;
+constexpr uint16_t kSecModeSigningRequired = 0x0002u;
+constexpr uint32_t kCapEncryption          = 0x00000040u;
+constexpr uint16_t kSessFlagIsGuest        = 0x0001u;
+constexpr uint16_t kSessFlagIsNull         = 0x0002u;
+constexpr uint16_t kSessFlagEncryptData    = 0x0004u;
+constexpr uint32_t kShareFlagEncryptData   = 0x00000800u;
+
+constexpr uint8_t  kInfoTypeFile       = 1u;
+constexpr uint8_t  kFileRenameInfo     = 0x0Au;
+constexpr uint8_t  kFileEndOfFileInfo  = 0x14u;
 
 constexpr uint32_t kStatusSuccess          = 0x00000000u;
 constexpr uint32_t kStatusPending          = 0x00000103u;
@@ -333,6 +685,7 @@ struct SmbClient {
     char     mount_path[64]{};
 
     uint16_t dialect = 0;
+    uint16_t server_sec_mode = 0;
     uint64_t message_id = 0;
     uint64_t session_id = 0;
     uint32_t tree_id = 0;
@@ -342,6 +695,17 @@ struct SmbClient {
     uint32_t ops_count = 0;
     uint32_t last_status = 0;
     const char* last_err = "none";
+
+    bool     want_sign = false;
+    bool     want_encrypt = false;
+    bool     keys_derived = false;
+    bool     sign_active = false;
+    bool     encrypt_active = false;
+    uint64_t enc_nonce_ctr = 0;
+    uint8_t  session_base_key[16]{};
+    uint8_t  signing_key[16]{};
+    uint8_t  encrypt_key[16]{};
+    uint8_t  decrypt_key[16]{};
 
     int32_t open_retry(abi::IoRing& ring, const char* path, uint32_t flags) {
         const size_t len = usr::cstr_len(path);
@@ -385,9 +749,18 @@ struct SmbClient {
         }
         mounted = false;
         dialect = 0;
+        server_sec_mode = 0;
         session_id = 0;
         tree_id = 0;
         message_id = 0;
+        keys_derived = false;
+        sign_active = false;
+        encrypt_active = false;
+        enc_nonce_ctr = 0;
+        __builtin_memset(session_base_key, 0, sizeof(session_base_key));
+        __builtin_memset(signing_key, 0, sizeof(signing_key));
+        __builtin_memset(encrypt_key, 0, sizeof(encrypt_key));
+        __builtin_memset(decrypt_key, 0, sizeof(decrypt_key));
     }
 
     bool tcp_write_all(abi::IoRing& ring, const uint8_t* data, size_t len) {
@@ -528,17 +901,68 @@ struct SmbClient {
         return true;
     }
 
+    void compute_smb_signature(const uint8_t* msg, size_t len, uint8_t out[16]) const {
+        if (dialect >= 0x0300u) {
+            aes128_cmac(signing_key, msg, len, out);
+        } else {
+            uint8_t digest[32];
+            hmac_sha256(signing_key, 16u, msg, len, digest);
+            __builtin_memcpy(out, digest, 16u);
+        }
+    }
+
     bool transact(abi::IoRing& ring, usr::Vec<uint8_t>& pkt, usr::Vec<uint8_t>& resp, uint32_t* out_status) {
         if (pkt.size() < 4u + kSmb2HdrLen) return false;
         const uint32_t smb_len = static_cast<uint32_t>(pkt.size() - 4u);
-        abi::wr_be32(pkt.data(), smb_len & 0x00FFFFFFu);
 
         const uint64_t expected_mid = message_id++;
         abi::wr_le64(pkt.data() + 4u + 24u, expected_mid);
 
-        if (!tcp_write_all(ring, pkt.data(), pkt.size())) {
-            last_err = "tx";
-            return false;
+        // Sign outgoing SMB2 message when signing is active and not encrypting
+        if (sign_active && keys_derived && !encrypt_active) {
+            uint8_t* h = pkt.data() + 4u;
+            abi::wr_le32(h + 16u, abi::rd_le32(h + 16u) | kFlagSigned);
+            __builtin_memset(h + 48u, 0, 16u);
+            uint8_t sig[16];
+            compute_smb_signature(h, smb_len, sig);
+            __builtin_memcpy(h + 48u, sig, 16u);
+        }
+
+        if (encrypt_active && keys_derived) {
+            usr::Vec<uint8_t> enc;
+            if (!enc.resize(4u + kSmb3TransformHdrLen + smb_len)) {
+                last_err = "oom";
+                return false;
+            }
+            const uint32_t total_len = static_cast<uint32_t>(kSmb3TransformHdrLen + smb_len);
+            abi::wr_be32(enc.data(), total_len & 0x00FFFFFFu);
+            uint8_t* th = enc.data() + 4u;
+            abi::wr_le32(th + 0u, kSmb3TransformMagic);
+            // 11-byte CCM nonce (remaining 5 bytes zero-padded)
+            uint8_t nonce11[11]{};
+            read_random(ring, nonce11, 3u);
+            abi::wr_le64(nonce11 + 3u, ++enc_nonce_ctr);
+            __builtin_memcpy(th + 20u, nonce11, 11u);
+            __builtin_memset(th + 31u, 0, 5u);
+            abi::wr_le32(th + 36u, smb_len);
+            abi::wr_le16(th + 40u, 0u);     // Reserved
+            abi::wr_le16(th + 42u, 0x0001u); // AES-128-CCM / Encrypted
+            abi::wr_le64(th + 44u, session_id);
+
+            aes128_ccm_encrypt(encrypt_key, th + 20u, th + 20u, 32u,
+                               pkt.data() + 4u, smb_len,
+                               th + kSmb3TransformHdrLen, th + 4u);
+
+            if (!tcp_write_all(ring, enc.data(), enc.size())) {
+                last_err = "tx";
+                return false;
+            }
+        } else {
+            abi::wr_be32(pkt.data(), smb_len & 0x00FFFFFFu);
+            if (!tcp_write_all(ring, pkt.data(), pkt.size())) {
+                last_err = "tx";
+                return false;
+            }
         }
 
         for (uint32_t tries = 0; tries < 16u; ++tries) {
@@ -563,10 +987,57 @@ struct SmbClient {
                 last_err = "rx_body";
                 return false;
             }
-            if (abi::rd_le32(resp.data()) != kSmb2Magic) {
+
+            const uint32_t magic = abi::rd_le32(resp.data());
+            if (magic == kSmb3TransformMagic) {
+                if (!keys_derived || resp.size() < kSmb3TransformHdrLen + kSmb2HdrLen) {
+                    last_err = "enc_hdr";
+                    return false;
+                }
+                const uint32_t orig_len = abi::rd_le32(resp.data() + 36u);
+                if (orig_len < kSmb2HdrLen || kSmb3TransformHdrLen + orig_len > resp.size()) {
+                    last_err = "enc_len";
+                    return false;
+                }
+                usr::Vec<uint8_t> plain;
+                if (!plain.resize(orig_len)) {
+                    last_err = "oom";
+                    return false;
+                }
+                if (!aes128_ccm_decrypt(decrypt_key, resp.data() + 20u,
+                                        resp.data() + 20u, 32u,
+                                        resp.data() + kSmb3TransformHdrLen, orig_len,
+                                        resp.data() + 4u, plain.data())) {
+                    last_err = "decrypt";
+                    return false;
+                }
+                resp = static_cast<usr::Vec<uint8_t>&&>(plain);
+                if (abi::rd_le32(resp.data()) != kSmb2Magic) {
+                    last_err = "bad_magic";
+                    return false;
+                }
+            } else if (magic == kSmb2Magic) {
+                if (encrypt_active) {
+                    last_err = "unencrypted";
+                    return false;
+                }
+                if (sign_active && keys_derived && (abi::rd_le32(resp.data() + 16u) & kFlagSigned) != 0u) {
+                    uint8_t got_sig[16];
+                    __builtin_memcpy(got_sig, resp.data() + 48u, 16u);
+                    __builtin_memset(resp.data() + 48u, 0, 16u);
+                    uint8_t exp_sig[16];
+                    compute_smb_signature(resp.data(), resp.size(), exp_sig);
+                    __builtin_memcpy(resp.data() + 48u, got_sig, 16u);
+                    if (!ct_eq16(got_sig, exp_sig)) {
+                        last_err = "bad_sig";
+                        return false;
+                    }
+                }
+            } else {
                 last_err = "bad_magic";
                 return false;
             }
+
             const uint32_t st = abi::rd_le32(resp.data() + 8u);
             if (st == kStatusPending) continue; // Wait for final async completion
             last_status = st;
@@ -580,34 +1051,22 @@ struct SmbClient {
 
     // 1. NEGOTIATE (cmd 0)
     bool smb_negotiate(abi::IoRing& ring) {
-        static constexpr uint16_t kDialects[5] = {0x0202u, 0x0210u, 0x0300u, 0x0302u, 0x0311u};
-        // Body: 36B fixed + 10B dialects + 2B align pad + 8B ctx hdr + 38B preauth ctx = 94B
-        constexpr size_t kBodyLen = 36u + 10u + 2u + 8u + 38u;
+        static constexpr uint16_t kDialects[4] = {0x0202u, 0x0210u, 0x0300u, 0x0302u};
+        // Body: 36B fixed + 8B dialects = 44B
+        constexpr size_t kBodyLen = 36u + 8u;
         usr::Vec<uint8_t> req, resp;
         if (!begin_smb2(req, kCmdNegotiate, kBodyLen, 0u)) return false;
         uint8_t* b = req.data() + 4u + kSmb2HdrLen;
 
         abi::wr_le16(b + 0u, 36u);          // StructureSize
-        abi::wr_le16(b + 2u, 5u);           // DialectCount
+        abi::wr_le16(b + 2u, 4u);           // DialectCount
         abi::wr_le16(b + 4u, 1u);           // SecurityMode: SIGNING_ENABLED
         abi::wr_le16(b + 6u, 0u);           // Reserved
-        abi::wr_le32(b + 8u, 0u);           // Capabilities
+        abi::wr_le32(b + 8u, kCapEncryption); // Capabilities: SMB2_GLOBAL_CAP_ENCRYPTION
         read_random(ring, b + 12u, 16u);    // ClientGuid
-        abi::wr_le32(b + 28u, static_cast<uint32_t>(kSmb2HdrLen + 48u)); // NegotiateContextOffset
-        abi::wr_le16(b + 32u, 1u);          // NegotiateContextCount
-        abi::wr_le16(b + 34u, 0u);          // Reserved2
+        abi::wr_le64(b + 28u, 0u);          // ClientStartTime
 
-        for (size_t i = 0; i < 5u; ++i) abi::wr_le16(b + 36u + i * 2u, kDialects[i]);
-
-        // SMB2_PREAUTH_INTEGRITY_CAPABILITIES (required when advertising 0x0311)
-        uint8_t* ctx = b + 48u;
-        abi::wr_le16(ctx + 0u, 0x0001u);    // ContextType = PREAUTH_INTEGRITY
-        abi::wr_le16(ctx + 2u, 38u);        // DataLength
-        abi::wr_le32(ctx + 4u, 0u);         // Reserved
-        abi::wr_le16(ctx + 8u, 1u);         // HashAlgorithmCount = 1
-        abi::wr_le16(ctx + 10u, 32u);       // SaltLength = 32
-        abi::wr_le16(ctx + 12u, 0x0001u);   // SHA-512
-        read_random(ring, ctx + 14u, 32u);  // Salt
+        for (size_t i = 0; i < 4u; ++i) abi::wr_le16(b + 36u + i * 2u, kDialects[i]);
 
         uint32_t st = 1u;
         if (!transact(ring, req, resp, &st) || st != kStatusSuccess || resp.size() < kSmb2HdrLen + 64u) {
@@ -615,6 +1074,7 @@ struct SmbClient {
             return false;
         }
         const uint8_t* rb = resp.data() + kSmb2HdrLen;
+        server_sec_mode = abi::rd_le16(rb + 2u);
         dialect = abi::rd_le16(rb + 4u);
         max_transact = abi::rd_le32(rb + 28u);
         max_read = abi::rd_le32(rb + 32u);
@@ -710,9 +1170,13 @@ struct SmbClient {
 
             uint8_t nt_proof[16]{};
             hmac_md5(resp_key_nt, sizeof(resp_key_nt), chal_and_blob.data(), chal_and_blob.size(), nt_proof);
+            // NTLMv2 SessionBaseKey = HMAC-MD5(ResponseKeyNT, NTProofStr)
+            hmac_md5(resp_key_nt, sizeof(resp_key_nt), nt_proof, sizeof(nt_proof), session_base_key);
             (void)nt_resp.append(nt_proof, sizeof(nt_proof));
             (void)nt_resp.append(chal_and_blob.data() + blob_start, chal_and_blob.size() - blob_start);
             (void)lm_resp.resize(24u);
+        } else {
+            __builtin_memset(session_base_key, 0, sizeof(session_base_key));
         }
 
         // Assemble NTLMSSP Type 3 message (64-byte header + payloads)
@@ -822,6 +1286,33 @@ struct SmbClient {
             return false;
         }
         session_id = abi::rd_le64(resp2.data() + 40u);
+
+        uint16_t sess_flags = 0u;
+        if (resp2.size() >= kSmb2HdrLen + 4u) {
+            sess_flags = abi::rd_le16(resp2.data() + kSmb2HdrLen + 2u);
+        }
+        const bool is_guest = (username[0] == '\0') || ((sess_flags & (kSessFlagIsGuest | kSessFlagIsNull)) != 0u);
+        if (!is_guest) {
+            if (dialect >= 0x0300u) {
+                static constexpr uint8_t kLblSign[] = "SMB2AESCMAC";
+                static constexpr uint8_t kCtxSign[] = "SmbSign";
+                static constexpr uint8_t kLblCcm[]  = "SMB2AESCCM";
+                static constexpr uint8_t kCtxEnc[]  = "ServerIn ";
+                static constexpr uint8_t kCtxDec[]  = "ServerOut";
+                sp800_108_kdf128(session_base_key, kLblSign, sizeof(kLblSign), kCtxSign, sizeof(kCtxSign), signing_key);
+                sp800_108_kdf128(session_base_key, kLblCcm,  sizeof(kLblCcm),  kCtxEnc,  sizeof(kCtxEnc),  encrypt_key);
+                sp800_108_kdf128(session_base_key, kLblCcm,  sizeof(kLblCcm),  kCtxDec,  sizeof(kCtxDec),  decrypt_key);
+            } else {
+                __builtin_memcpy(signing_key, session_base_key, 16u);
+            }
+            keys_derived = true;
+            if (want_sign || ((server_sec_mode & kSecModeSigningRequired) != 0u)) {
+                sign_active = true;
+            }
+            if (dialect >= 0x0300u && (want_encrypt || ((sess_flags & kSessFlagEncryptData) != 0u))) {
+                encrypt_active = true;
+            }
+        }
         return true;
     }
 
@@ -848,6 +1339,12 @@ struct SmbClient {
             return false;
         }
         tree_id = abi::rd_le32(resp.data() + 36u);
+        if (resp.size() >= kSmb2HdrLen + 16u) {
+            const uint32_t share_flags = abi::rd_le32(resp.data() + kSmb2HdrLen + 4u);
+            if ((share_flags & kShareFlagEncryptData) != 0u && dialect >= 0x0300u && keys_derived) {
+                encrypt_active = true;
+            }
+        }
         return true;
     }
 
@@ -873,7 +1370,7 @@ struct SmbClient {
     }
 
     bool mount(abi::IoRing& ring, const char* ip, const char* port, const char* share,
-               const char* user, const char* pass) {
+               const char* user, const char* pass, bool sign = false, bool encrypt = false) {
         smb_disconnect(ring);
         copy_cstr(server_ip, sizeof(server_ip), ip);
         copy_cstr(server_port, sizeof(server_port), port);
@@ -881,6 +1378,8 @@ struct SmbClient {
         copy_cstr(share_name, sizeof(share_name), share);
         copy_cstr(username, sizeof(username), user ? user : "");
         copy_cstr(password, sizeof(password), pass ? pass : "");
+        want_sign = sign;
+        want_encrypt = encrypt;
 
         last_err = "none";
         last_status = 0u;
@@ -1098,6 +1597,63 @@ struct SmbClient {
         return true;
     }
 
+    // 10. SET_INFO (cmd 17)
+    bool smb_set_info(abi::IoRing& ring, const SmbFileId& fid, uint8_t info_type,
+                      uint8_t info_class, const uint8_t* data, size_t len) {
+        if (!mounted) return false;
+        usr::Vec<uint8_t> req, resp;
+        if (!begin_smb2(req, kCmdSetInfo, 32u + len)) return false;
+        uint8_t* b = req.data() + 4u + kSmb2HdrLen;
+        abi::wr_le16(b + 0u, 33u);          // StructureSize
+        b[2] = info_type;                   // InfoType
+        b[3] = info_class;                  // FileInfoClass
+        abi::wr_le32(b + 4u, static_cast<uint32_t>(len)); // BufferLength
+        abi::wr_le16(b + 8u, static_cast<uint16_t>(kSmb2HdrLen + 32u)); // BufferOffset
+        abi::wr_le16(b + 10u, 0u);          // Reserved
+        abi::wr_le32(b + 12u, 0u);          // AdditionalInformation
+        __builtin_memcpy(b + 16u, fid.raw, 16u);
+        if (len > 0u) __builtin_memcpy(b + 32u, data, len);
+
+        uint32_t st = 1u;
+        return transact(ring, req, resp, &st) && st == kStatusSuccess;
+    }
+
+    bool smb_ftruncate(abi::IoRing& ring, const SmbFileId& fid, uint64_t new_size) {
+        uint8_t eof[8];
+        abi::wr_le64(eof, new_size);
+        return smb_set_info(ring, fid, kInfoTypeFile, kFileEndOfFileInfo, eof, sizeof(eof));
+    }
+
+    bool smb_rename(abi::IoRing& ring, const char* src, size_t slen, const char* dst, size_t dlen) {
+        while (dlen > 0u && dst[0] == '/') { ++dst; --dlen; }
+        while (dlen > 0u && dst[dlen - 1u] == '/') --dlen;
+        if (dlen == 0u) return false;
+
+        SmbFileId fid{};
+        if (!smb_create(ring, src, slen, kAccessDelete | kAccessReadAttr, 0u,
+                        kDispOpen, 0u, &fid, nullptr, nullptr, nullptr)) {
+            return false;
+        }
+
+        usr::Vec<uint8_t> dst_u16;
+        append_utf16le(dst_u16, dst, dlen, /*upper=*/false, /*slash_to_bs=*/true);
+
+        // FILE_RENAME_INFORMATION_TYPE_2 (SMB2/SMB3): 20-byte header + UTF-16LE FileName
+        usr::Vec<uint8_t> info;
+        if (!info.resize(20u + dst_u16.size())) {
+            (void)smb_close(ring, fid);
+            return false;
+        }
+        info[0] = 1u; // ReplaceIfExists = TRUE
+        abi::wr_le64(info.data() + 8u, 0u); // RootDirectory = 0
+        abi::wr_le32(info.data() + 16u, static_cast<uint32_t>(dst_u16.size()));
+        __builtin_memcpy(info.data() + 20u, dst_u16.data(), dst_u16.size());
+
+        const bool ok = smb_set_info(ring, fid, kInfoTypeFile, kFileRenameInfo, info.data(), info.size());
+        (void)smb_close(ring, fid);
+        return ok;
+    }
+
     bool smb_unlink(abi::IoRing& ring, const char* path, size_t plen) {
         SmbFileId fid{};
         if (!smb_create(ring, path, plen, kAccessDelete, 0u,
@@ -1122,6 +1678,8 @@ struct OpenFid {
 
 struct MountSpec {
     bool has_smb = false;
+    bool sign = false;
+    bool encrypt = false;
     char ip[32]{};
     char port[12]{};
     char share[64]{};
@@ -1181,6 +1739,10 @@ bool parse_mount_line(const char* s, size_t len, MountSpec& out) {
             copy_str(out.pass, sizeof(out.pass), tok + 5u, tlen - 5u);
         } else if (starts_with(tok, tlen, "at=")) {
             copy_str(out.at, sizeof(out.at), tok + 3u, tlen - 3u);
+        } else if (starts_with(tok, tlen, "sign=")) {
+            out.sign = (tlen > 5u && tok[5] == '1');
+        } else if (starts_with(tok, tlen, "encrypt=")) {
+            out.encrypt = (tlen > 8u && tok[8] == '1');
         }
     }
     return out.has_smb;
@@ -1240,10 +1802,12 @@ void fill_stat_reply(abi::IoRing& ring, const abi::IpcMsg& msg, abi::Sqe& reply,
 
 int32_t serve_mount(abi::IoRing& ring, const char* path) {
     copy_cstr(g_smb.mount_path, sizeof(g_smb.mount_path), path);
-    return usr::ring_call(ring, usr::make_sqe(
+    abi::Sqe sq = usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(g_smb.mount_path),
         static_cast<uint32_t>(usr::cstr_len(g_smb.mount_path)),
-        abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 261));
+        abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 261);
+    usr::set_serve_fstype(sq, "smb3");
+    return usr::ring_call(ring, sq);
 }
 
 } // namespace
@@ -1273,7 +1837,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             usr::sleep_ms(ring, 100u);
         }
         const bool ok = g_smb.mount(ring, boot_spec.ip, boot_spec.port, boot_spec.share,
-                                    boot_spec.user, boot_spec.pass);
+                                    boot_spec.user, boot_spec.pass, boot_spec.sign, boot_spec.encrypt);
         usr::KlogLine(ring).s(ok ? "[smb-srv] mounted //" : "[smb-srv] mount failed: //")
             .s(boot_spec.ip).s("/").s(boot_spec.share).s(" at ").s(g_smb.mount_path);
     }
@@ -1320,7 +1884,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                             static_cast<unsigned>(g_smb.dialect),
                                             g_smb.username[0] ? g_smb.username : "guest");
                     }
-                    p = usr::fmt_append(out, p, " at=%s ops=%u err=%s ntstatus=0x%08x\n",
+                    p = usr::fmt_append(out, p, " signed=%u encrypted=%u at=%s ops=%u err=%s ntstatus=0x%08x\n",
+                                        g_smb.sign_active ? 1u : 0u, g_smb.encrypt_active ? 1u : 0u,
                                         g_smb.mount_path, g_smb.ops_count, g_smb.last_err, g_smb.last_status);
                     size_t start = 0;
                     const size_t n = usr::read_window(p, msg.file_offset, msg.len, &start);
@@ -1358,7 +1923,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             }
                             ep_mnt = serve_mount(ring, spec.at);
                         }
-                        if (g_smb.mount(ring, spec.ip, spec.port, spec.share, spec.user, spec.pass)) {
+                        if (g_smb.mount(ring, spec.ip, spec.port, spec.share, spec.user, spec.pass,
+                                        spec.sign, spec.encrypt)) {
                             reply_status = static_cast<int32_t>(wlen);
                         } else {
                             reply_status = abi::kErrIo;
@@ -1479,6 +2045,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (w > 0 && at + static_cast<uint32_t>(w) > f.size) f.size = at + static_cast<uint32_t>(w);
                 reply_status = w;
             }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kFtruncate)) {
+            const uint32_t fid = msg.fid;
+            if (!g_fids.open(fid)) {
+                reply_status = abi::kErrBadFd;
+            } else if (OpenFid& f = g_fids[fid - 1u]; f.is_dir) {
+                reply_status = abi::kErrInval;
+            } else if (!g_smb.smb_ftruncate(ring, f.file_id, msg.file_offset)) {
+                reply_status = (g_smb.last_status == kStatusAccessDenied) ? abi::kErrPerm : abi::kErrInval;
+            } else {
+                f.size = msg.file_offset;
+            }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             const uint32_t fid = msg.fid;
             if (g_fids.open(fid)) {
@@ -1516,6 +2093,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             usr::IpcPathView pv(ring, msg);
             if (!pv.ok() || !g_smb.smb_unlink(ring, pv.data(), pv.len())) {
                 reply_status = abi::kErrNoEnt;
+            } else {
+                g_dir_cache_fid = 0;
+                g_dir_cache.clear();
+            }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
+            usr::IpcRenamePaths rp(ring, msg);
+            if (!rp.ok()) {
+                reply_status = abi::kErrInval;
+            } else if (!g_smb.smb_rename(ring, rp.src(), rp.slen(), rp.dst(), rp.dlen())) {
+                reply_status = (g_smb.last_status == kStatusAccessDenied) ? abi::kErrPerm : abi::kErrNoEnt;
+            } else {
+                g_dir_cache_fid = 0;
+                g_dir_cache.clear();
             }
         } else {
             reply_status = abi::kErrNotImpl;

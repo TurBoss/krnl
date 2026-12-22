@@ -4,6 +4,7 @@
 //
 // The engine finds a texture by line and byte of the frame buffer (0x4124: y in 16 line, x in 32 byte steps) and steps
 // the global pitch between its rows, so textures share lines: shelves of a heap the driver takes from gpu-srv's memory.
+// gpu-srv places textures here through hw_bo_place (kTexLayout); their key names the slot of the entry.
 // mesa-remeber lg_texheap.c and lg_texmem.c: levels below 16 texels are scaled up or padded, rows 32 byte aligned.
 
 #include "drivers/cirrus-laguna/laguna.h"
@@ -23,6 +24,7 @@ constexpr uint32_t kMinTex = 1u << kMinTexLog2, kMaxTex = 1u << kMaxTexLog2;
 constexpr uint32_t kXAlign = 64;           // a level can be a render target (vendor: 64 byte aligned)
 constexpr uint64_t kPageAlign = 16 * 4096; // 16 lines of any global pitch
 constexpr uint64_t kPageBytes = 256 * 1024;
+constexpr uint64_t kKeyStep = 64 * 1024; // keys of hw_bo_place: (slot + 1) * kKeyStep, a multiple of any alignment gpu-srv asks
 
 uint32_t ceil_pow2(uint32_t v) { return v <= 1 ? 1u : 1u << (fixed::log2_floor(v - 1) + 1); }
 
@@ -64,6 +66,14 @@ bool TexLayout::init(PipeFmt fmt, PipeTexTarget target, uint32_t width, uint32_t
     h = 0, w = fixed::align_to(sw[0] * cpp, kXAlign);
     for (uint32_t l = 0; l < n; ++l) x[l] = 0, y[l] = h, h += sh[l];
     return w <= pitch;
+}
+
+bool TexLayout::init_zs(uint32_t width, uint32_t height, uint32_t pitch) {
+    *this = {};
+    if (!width || !height || width * 2 > pitch || width > kMaxCoord || height > kMaxCoord) return false;
+    cpp = 2, levels = 1, lw[0] = sw[0] = width, lh[0] = sh[0] = height;
+    w = pitch, h = fixed::align_to(height, kMinTex); // whole lines keep the next shelf on a 16 line step
+    return true;
 }
 
 namespace {
@@ -153,49 +163,75 @@ void heap_free(LgDev* d, uint32_t shelf, uint32_t x, uint32_t w) {
     }
 }
 
-void drop_entry(LgDev* d, uint32_t i) {
-    TexEntry& e = d->tex[i];
-    heap_free(d, e.shelf, e.sx, e.lay.w);
-    e = d->tex[d->tex.size() - 1], d->tex.pop();
+bool lay_init(TexEntry& e, uint32_t pitch) {
+    if (e.fmt != PipeFmt::kZ16Unorm) return e.lay.init(e.fmt, e.target, e.width, e.height, e.levels, pitch);
+    return e.levels == 1 && e.target == PipeTexTarget::k2D && e.lay.init_zs(e.width, e.height, pitch);
 }
 
-bool same(const TexEntry& e, PipeFmt fmt, PipeTexTarget target, uint32_t w, uint32_t h, uint32_t levels) {
-    return e.fmt == fmt && e.target == target && e.width == w && e.height == h && e.levels == levels;
-}
-
-TexEntry* find_or_make(LgDev* d, uint64_t bo, PipeFmt fmt, PipeTexTarget target, uint32_t w, uint32_t h, uint32_t levels, bool create) {
-    for (uint32_t i = 0; i < d->tex.size(); ++i) {
-        if (d->tex[i].bo != bo) continue;
-        if (same(d->tex[i], fmt, target, w, h, levels)) return &d->tex[i];
-        drop_entry(d, i); // a new texture in the memory of a freed one
-        break;
-    }
-    if (!create || !d->pitch) return nullptr;
-    TexEntry e;
-    e.bo = bo, e.fmt = fmt, e.target = target, e.width = w, e.height = h, e.levels = levels;
-    if (!e.lay.init(fmt, target, w, h, levels, d->pitch) || !heap_alloc(d, e.lay.w, e.lay.h, e.shelf, e.sx)) return nullptr;
+// A rectangle of the heap for the entry's layout at the current pitch
+bool heap_place(LgDev* d, TexEntry& e) {
+    if (!lay_init(e, d->pitch) || !heap_alloc(d, e.lay.w, e.lay.h, e.shelf, e.sx)) return false;
     const Shelf& s = d->shelves[e.shelf];
     e.x = e.sx, e.y = static_cast<uint32_t>(d->pages[s.page].off / d->pitch) + s.y;
-    if (!d->tex.push(e)) return heap_free(d, e.shelf, e.sx, e.lay.w), nullptr;
-    return &d->tex[d->tex.size() - 1];
+    return true;
+}
+
+TexEntry* of_key(LgDev* d, uint64_t key) {
+    const uint64_t slot = key / kKeyStep - 1;
+    if (key % kKeyStep || !key || slot >= d->tex.size() || !d->tex[slot].live || d->tex[slot].lost) return nullptr;
+    return &d->tex[slot];
+}
+
+TexEntry* of_key(LgDev* d, uint64_t key, PipeFmt fmt, PipeTexTarget target, uint32_t w, uint32_t h, uint32_t levels) {
+    TexEntry* e = of_key(d, key);
+    return e && e->fmt == fmt && e->target == target && e->width == w && e->height == h && e->levels == levels ? e : nullptr;
+}
+
+// The rectangle of a new texture, cleared: no texels of the last owner of these lines
+bool lg_bo_place(FbDev* self, const BoPlace& q, uint64_t& off) {
+    LgDev* d = dev_of(self);
+    if (q.kind != BoKind::kTexLayout || !q.tex || !d->pitch || d->dead || kKeyStep % (q.align ? q.align : 1)) return false;
+    const pipe::Texture& t = *q.tex;
+    if (t.depth != 1 || t.samples > 1) return false;
+    TexEntry e;
+    e.live = true, e.fmt = t.fmt, e.target = t.target, e.width = t.width, e.height = t.height, e.levels = t.levels;
+    uint32_t slot = 0;
+    while (slot < d->tex.size() && d->tex[slot].live) ++slot;
+    if ((slot + 1) * kKeyStep > 0xfffff000u || !heap_place(d, e)) return false;
+    if (!fill_rect(d, e.x, e.y, e.lay.w, e.lay.h, 0, ~0u) || (slot == d->tex.size() && !d->tex.push(e)))
+        return heap_free(d, e.shelf, e.sx, e.lay.w), false;
+    d->tex[slot] = e, off = (slot + 1) * kKeyStep;
+    return true;
+}
+
+void lg_bo_unplace(FbDev* self, uint64_t off, uint64_t) {
+    LgDev* d = dev_of(self);
+    const uint64_t slot = off / kKeyStep - 1;
+    if (off % kKeyStep || !off || slot >= d->tex.size() || !d->tex[slot].live) return;
+    TexEntry& e = d->tex[slot];
+    if (!e.lost) heap_free(d, e.shelf, e.sx, e.lay.w);
+    e = TexEntry{};
+    while (d->tex.size() && !d->tex[d->tex.size() - 1].live) d->tex.pop();
 }
 
 } // namespace
 
-TexEntry* tex_find(LgDev* d, const pipe::Texture& t, bool create) {
+TexEntry* tex_find(LgDev* d, const pipe::Texture& t) {
     if (!t.driver_layout || t.depth != 1 || t.samples > 1) return nullptr;
-    return find_or_make(d, t.mem.vram, t.fmt, t.target, t.width, t.height, t.levels, create);
+    return of_key(d, t.mem.vram, t.fmt, t.target, t.width, t.height, t.levels);
 }
 TexEntry* tex_of_surface(LgDev* d, const pipe::Surface& s) {
-    if (s.pitch || s.tiling || s.driver_zs || s.layer || s.samples > 1) return nullptr;
-    return find_or_make(d, s.mem.vram, s.fmt, s.target, s.tex_width, s.tex_height, s.levels, true);
+    if (s.pitch || s.tiling || s.driver_zs || s.layer || s.samples > 1 || s.fmt == PipeFmt::kZ16Unorm) return nullptr;
+    return of_key(d, s.mem.vram, s.fmt, s.target, s.tex_width, s.tex_height, s.levels);
 }
-
-// gpu-srv frees a BO: textures that lived in it go
-void tex_drop(LgDev* d, uint64_t off, uint64_t bytes) {
-    for (uint32_t i = 0; i < d->tex.size();)
-        if (d->tex[i].bo >= off && d->tex[i].bo < off + bytes) drop_entry(d, i);
-        else ++i;
+TexEntry* zs_of_surface(LgDev* d, const pipe::Surface& s) {
+    if (s.pitch || s.tiling || s.driver_zs || s.layer || s.level || s.samples > 1 || s.fmt != PipeFmt::kZ16Unorm) return nullptr;
+    return of_key(d, s.mem.vram, s.fmt, s.target, s.tex_width, s.tex_height, s.levels);
+}
+uint32_t tex_count(const LgDev* d) {
+    uint32_t n = 0;
+    for (const TexEntry& e : d->tex) n += e.live;
+    return n;
 }
 
 // Empty pages back to gpu-srv
@@ -236,7 +272,7 @@ void level_rows(LgDev* d, const TexEntry& e, uint32_t l, uint32_t x, uint32_t y,
     d->tex_bytes += uint64_t{w} * h * cpp;
 }
 
-// Depth in rows of the global pitch from the start of its BO
+// Depth in rows of the global pitch from byte off
 bool zs_rows(LgDev* d, uint64_t off, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t* data, bool write) {
     if (!d->pitch || (x + w) * 2 > d->pitch || off + uint64_t{y + h} * d->pitch > d->vram) return false;
     volatile uint8_t* const base = aperture(d) + off;
@@ -252,14 +288,11 @@ bool zs_rows(LgDev* d, uint64_t off, uint32_t x, uint32_t y, uint32_t w, uint32_
 bool tex_rows(LgDev* d, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t* data, bool write) {
     if (layer || !w || !h || d->dead) return false;
     lg_wait_idle(&d->base);
-    if (t.fmt == PipeFmt::kZ16Unorm && (t.driver_zs || t.driver_layout) && !level) return zs_rows(d, t.mem.vram, x, y, w, h, data, write);
-    TexEntry* e = tex_find(d, t, write);
-    if (!e) {
-        if (write) return false;
-        // never written: what the BO holds, as gpu-srv cleared it
-        for (size_t i = 0; i < size_t{w} * h * pipe::fmt_info(t.fmt).bytes; ++i) data[i] = 0;
-        return true;
-    }
+    if (t.fmt == PipeFmt::kZ16Unorm && t.driver_zs && !level) return zs_rows(d, t.mem.vram, x, y, w, h, data, write);
+    TexEntry* e = tex_find(d, t);
+    if (!e) return false;
+    if (t.fmt == PipeFmt::kZ16Unorm)
+        return !level && x + w <= e->width && y + h <= e->height && zs_rows(d, uint64_t{e->y} * d->pitch, x, y, w, h, data, write);
     if (level >= e->lay.levels || x + w > e->lay.lw[level] || y + h > e->lay.lh[level]) return false;
     if (e->dirty_pad && write) tex_repad(d, *e), lg_wait_idle(&d->base);
     level_rows(d, *e, level, x, y, w, h, data, write);
@@ -273,7 +306,7 @@ bool lg_tex_read(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t l
     return tex_rows(dev_of(self), t, level, layer, x, y, w, h, static_cast<uint8_t*>(data), false);
 }
 
-// Textures live in the driver's heap; the BO only names them, at the size of the linear layout
+// Textures live in the driver's heap (lg_bo_place); gpu-srv books the size of the linear layout
 uint64_t lg_tex_size(FbDev* self, const pipe::Texture& t) {
     const LgDev* d = dev_of(self);
     if (t.depth != 1 || t.samples > 1 || !d->pitch) return 0;
@@ -319,7 +352,7 @@ bool tex_save(LgDev* d, gpu::Vec<uint8_t>& out) {
     out.clear();
     lg_wait_idle(&d->base);
     for (const TexEntry& e : d->tex)
-        for (uint32_t l = 0; l < e.lay.levels; ++l)
+        for (uint32_t l = 0; e.live && !e.lost && l < e.lay.levels; ++l)
             for (uint32_t y = 0; y < e.lay.sh[l]; ++y) {
                 const size_t at = out.size(), n = size_t{e.lay.sw[l]} * e.lay.cpp;
                 if (!out.resize(at + n)) return false;
@@ -328,24 +361,26 @@ bool tex_save(LgDev* d, gpu::Vec<uint8_t>& out) {
     return true;
 }
 
+// Every texture keeps its slot and so its key
 void tex_restore(LgDev* d, uint32_t old_pitch, const gpu::Vec<uint8_t>& saved) {
-    gpu::Vec<TexEntry> old;
-    old.swap(d->tex);
-    const uint32_t pitch = d->pitch;
-    d->pitch = old_pitch;
     for (Page& p : d->pages)
         if (p.live) d->base.vram_give(&d->base, p.off, uint64_t{p.rows} * old_pitch);
-    d->pitch = pitch;
     d->pages.clear(), d->shelves.clear(), d->spans.clear();
+    const uint32_t pitch = d->pitch;
     size_t at = 0;
-    for (const TexEntry& o : old) {
-        TexEntry* e = find_or_make(d, o.bo, o.fmt, o.target, o.width, o.height, o.levels, true);
-        if (!e && d->ring) usr::KlogLine(*d->ring).s("[laguna] texture lost at the change of the pitch");
-        for (uint32_t l = 0; l < o.lay.levels; ++l)
-            for (uint32_t y = 0; y < o.lay.sh[l]; ++y) {
-                const size_t n = size_t{o.lay.sw[l]} * o.lay.cpp;
-                if (e && at + n <= saved.size())
-                    for (size_t i = 0; i < n; ++i) aperture(d)[size_t{e->y + e->lay.y[l] + y} * pitch + e->x + e->lay.x[l] + i] = saved[at + i];
+    for (TexEntry& e : d->tex) {
+        if (!e.live || e.lost) continue;
+        const TexLayout o = e.lay;
+        e.dirty_pad = false;
+        if (!heap_place(d, e)) {
+            e.lost = true;
+            if (d->ring) usr::KlogLine(*d->ring).s("[laguna] texture lost at the change of the pitch");
+        }
+        for (uint32_t l = 0; l < o.levels; ++l)
+            for (uint32_t y = 0; y < o.sh[l]; ++y) {
+                const size_t n = size_t{o.sw[l]} * o.cpp;
+                if (!e.lost && at + n <= saved.size())
+                    for (size_t i = 0; i < n; ++i) aperture(d)[size_t{e.y + e.lay.y[l] + y} * pitch + e.x + e.lay.x[l] + i] = saved[at + i];
                 at += n;
             }
     }
@@ -353,6 +388,7 @@ void tex_restore(LgDev* d, uint32_t old_pitch, const gpu::Vec<uint8_t>& saved) {
 
 void init_tex(FbDev& b) {
     b.pipe_tex_size = lg_tex_size, b.pipe_tex_write = lg_tex_write, b.pipe_tex_read = lg_tex_read, b.pipe_zs_size = lg_zs_size;
+    b.hw_bo_place = lg_bo_place, b.hw_bo_unplace = lg_bo_unplace, b.bo_place_kinds = 1u << static_cast<uint32_t>(BoKind::kTexLayout);
 }
 
 } // namespace fb::laguna

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/endian.h"
+#include "common/decompress.h"
 #include "common/fs_space.h"
 #include "common/mount_args.h"
 #include "common/open_files.h"
@@ -17,6 +18,8 @@ using abi::rd_le64;
 
 constexpr uint32_t kSqfsMagic            = 0x73717368u; // "hsqs"
 constexpr uint16_t kSqfsCompGzip         = 1u;
+constexpr uint16_t kSqfsCompLz4          = 5u;
+constexpr uint16_t kSqfsCompZstd         = 6u;
 constexpr uint32_t kSqfsMetaBlockSize    = 8192u;
 constexpr uint16_t kSqfsMetaUncompressed = 0x8000u;
 constexpr uint32_t kSqfsDataUncompressed = 0x01000000u;
@@ -47,267 +50,6 @@ bool name_eq(const char* a, size_t alen, const char* b, size_t blen) {
 
 bool name_eq_cstr(const char* a, size_t alen, const char* b) {
     return name_eq(a, alen, b, usr::cstr_len(b));
-}
-
-// ---------------------------------------------------------------------------
-// Minimal freestanding RFC 1951 (DEFLATE) + RFC 1950 (zlib) inflater
-// ---------------------------------------------------------------------------
-
-struct BitReader {
-    const uint8_t* src;
-    size_t         len;
-    size_t         pos;
-    uint64_t       bitbuf;
-    uint32_t       bitcnt;
-
-    void fill() {
-        while (bitcnt <= 56u && pos < len) {
-            bitbuf |= static_cast<uint64_t>(src[pos++]) << bitcnt;
-            bitcnt += 8u;
-        }
-    }
-
-    bool read_bits(uint32_t n, uint32_t* out) {
-        if (n == 0u) {
-            *out = 0u;
-            return true;
-        }
-        if (bitcnt < n) {
-            fill();
-            if (bitcnt < n) return false;
-        }
-        *out = static_cast<uint32_t>(bitbuf & ((1ULL << n) - 1ULL));
-        bitbuf >>= n;
-        bitcnt -= n;
-        return true;
-    }
-
-    void align_byte() {
-        const uint32_t drop = bitcnt & 7u;
-        bitbuf >>= drop;
-        bitcnt -= drop;
-        const size_t whole = bitcnt >> 3;
-        pos -= whole;
-        bitbuf = 0u;
-        bitcnt = 0u;
-    }
-};
-
-struct HuffTable {
-    static constexpr uint32_t kMaxBits = 15u;
-    uint16_t count[kMaxBits + 1u];
-    uint16_t symbol[288];
-
-    bool build(const uint8_t* lengths, uint32_t num_syms) {
-        for (uint32_t i = 0; i <= kMaxBits; ++i) count[i] = 0u;
-        for (uint32_t i = 0; i < num_syms; ++i) {
-            if (lengths[i] > kMaxBits) return false;
-            if (lengths[i] != 0u) ++count[lengths[i]];
-        }
-        int32_t left = 1;
-        for (uint32_t len = 1u; len <= kMaxBits; ++len) {
-            left <<= 1;
-            left -= static_cast<int32_t>(count[len]);
-            if (left < 0) return false;
-        }
-        uint16_t offs[kMaxBits + 1u];
-        offs[1] = 0u;
-        for (uint32_t len = 1u; len < kMaxBits; ++len) {
-            offs[len + 1u] = static_cast<uint16_t>(offs[len] + count[len]);
-        }
-        for (uint32_t i = 0; i < num_syms; ++i) {
-            if (lengths[i] != 0u) {
-                symbol[offs[lengths[i]]++] = static_cast<uint16_t>(i);
-            }
-        }
-        return true;
-    }
-
-    bool decode(BitReader& br, uint16_t* out) const {
-        int32_t code = 0;
-        int32_t first = 0;
-        int32_t index = 0;
-        for (uint32_t len = 1u; len <= kMaxBits; ++len) {
-            uint32_t b = 0u;
-            if (!br.read_bits(1u, &b)) return false;
-            code |= static_cast<int32_t>(b);
-            const int32_t cnt = static_cast<int32_t>(count[len]);
-            if (code - cnt < first) {
-                *out = symbol[index + (code - first)];
-                return true;
-            }
-            index += cnt;
-            first = (first + cnt) << 1;
-            code <<= 1;
-        }
-        return false;
-    }
-};
-
-bool inflate_codes(BitReader& br, const HuffTable& litlen, const HuffTable& dist,
-                   uint8_t* dst, size_t dst_cap, size_t* dst_pos) {
-    static constexpr uint16_t kLenBase[29] = {
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
-    };
-    static constexpr uint8_t kLenExtra[29] = {
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
-        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
-    };
-    static constexpr uint16_t kDistBase[30] = {
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
-        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
-    };
-    static constexpr uint8_t kDistExtra[30] = {
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
-    };
-
-    for (;;) {
-        uint16_t sym = 0u;
-        if (!litlen.decode(br, &sym)) return false;
-        if (sym < 256u) {
-            if (*dst_pos >= dst_cap) return false;
-            dst[(*dst_pos)++] = static_cast<uint8_t>(sym);
-        } else if (sym == 256u) {
-            return true;
-        } else if (sym <= 285u) {
-            const uint32_t li = sym - 257u;
-            uint32_t extra = 0u;
-            if (!br.read_bits(kLenExtra[li], &extra)) return false;
-            const size_t length = static_cast<size_t>(kLenBase[li]) + extra;
-
-            uint16_t dsym = 0u;
-            if (!dist.decode(br, &dsym) || dsym >= 30u) return false;
-            uint32_t dextra = 0u;
-            if (!br.read_bits(kDistExtra[dsym], &dextra)) return false;
-            const size_t distance = static_cast<size_t>(kDistBase[dsym]) + dextra;
-
-            if (distance == 0u || distance > *dst_pos || *dst_pos + length > dst_cap) return false;
-            for (size_t i = 0; i < length; ++i) {
-                dst[*dst_pos] = dst[*dst_pos - distance];
-                ++(*dst_pos);
-            }
-        } else {
-            return false;
-        }
-    }
-}
-
-uint32_t adler32(const uint8_t* data, size_t len) {
-    uint32_t s1 = 1u;
-    uint32_t s2 = 0u;
-    for (size_t i = 0; i < len; ++i) {
-        s1 += data[i];
-        if (s1 >= 65521u) s1 -= 65521u;
-        s2 += s1;
-        if (s2 >= 65521u) s2 -= 65521u;
-    }
-    return (s2 << 16) | s1;
-}
-
-bool zlib_inflate(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_cap, size_t* out_len) {
-    if (src_len < 6u) return false;
-    const uint8_t cmf = src[0];
-    const uint8_t flg = src[1];
-    if ((cmf & 0x0Fu) != 8u || (cmf >> 4) > 7u) return false;
-    if ((((static_cast<uint16_t>(cmf) << 8) | flg) % 31u) != 0u) return false;
-    if ((flg & 0x20u) != 0u) return false; // preset dictionary unsupported
-
-    BitReader br{src + 2, src_len - 2u, 0u, 0u, 0u};
-    size_t dst_pos = 0u;
-    uint32_t bfinal = 0u;
-
-    do {
-        uint32_t btype = 0u;
-        if (!br.read_bits(1u, &bfinal) || !br.read_bits(2u, &btype)) return false;
-        if (btype == 0u) {
-            br.align_byte();
-            if (br.pos + 4u > br.len) return false;
-            const uint16_t blen = rd_le16(br.src + br.pos);
-            const uint16_t nlen = rd_le16(br.src + br.pos + 2u);
-            br.pos += 4u;
-            if (static_cast<uint16_t>(blen ^ 0xFFFFu) != nlen) return false;
-            if (br.pos + blen > br.len || dst_pos + blen > dst_cap) return false;
-            for (size_t i = 0; i < blen; ++i) dst[dst_pos++] = br.src[br.pos++];
-        } else if (btype == 1u) {
-            uint8_t ll_lens[288];
-            uint8_t d_lens[30];
-            for (uint32_t i = 0u; i <= 143u; ++i) ll_lens[i] = 8u;
-            for (uint32_t i = 144u; i <= 255u; ++i) ll_lens[i] = 9u;
-            for (uint32_t i = 256u; i <= 279u; ++i) ll_lens[i] = 7u;
-            for (uint32_t i = 280u; i <= 287u; ++i) ll_lens[i] = 8u;
-            for (uint32_t i = 0u; i < 30u; ++i) d_lens[i] = 5u;
-            HuffTable litlen{}, dist{};
-            if (!litlen.build(ll_lens, 288u) || !dist.build(d_lens, 30u)) return false;
-            if (!inflate_codes(br, litlen, dist, dst, dst_cap, &dst_pos)) return false;
-        } else if (btype == 2u) {
-            uint32_t hlit = 0u, hdist = 0u, hclen = 0u;
-            if (!br.read_bits(5u, &hlit) || !br.read_bits(5u, &hdist) || !br.read_bits(4u, &hclen)) {
-                return false;
-            }
-            hlit += 257u;
-            hdist += 1u;
-            hclen += 4u;
-            if (hlit > 286u || hdist > 30u) return false;
-
-            static constexpr uint8_t kOrder[19] = {
-                16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
-            };
-            uint8_t cl_lens[19]{};
-            for (uint32_t i = 0u; i < hclen; ++i) {
-                uint32_t v = 0u;
-                if (!br.read_bits(3u, &v)) return false;
-                cl_lens[kOrder[i]] = static_cast<uint8_t>(v);
-            }
-            HuffTable cl_tbl{};
-            if (!cl_tbl.build(cl_lens, 19u)) return false;
-
-            uint8_t lens[286u + 30u]{};
-            const uint32_t total = hlit + hdist;
-            uint32_t idx = 0u;
-            while (idx < total) {
-                uint16_t sym = 0u;
-                if (!cl_tbl.decode(br, &sym)) return false;
-                if (sym < 16u) {
-                    lens[idx++] = static_cast<uint8_t>(sym);
-                } else {
-                    uint8_t val = 0u;
-                    uint32_t rep = 0u;
-                    if (sym == 16u) {
-                        if (idx == 0u) return false;
-                        val = lens[idx - 1u];
-                        if (!br.read_bits(2u, &rep)) return false;
-                        rep += 3u;
-                    } else if (sym == 17u) {
-                        if (!br.read_bits(3u, &rep)) return false;
-                        rep += 3u;
-                    } else if (sym == 18u) {
-                        if (!br.read_bits(7u, &rep)) return false;
-                        rep += 11u;
-                    } else {
-                        return false;
-                    }
-                    if (idx + rep > total) return false;
-                    for (uint32_t r = 0u; r < rep; ++r) lens[idx++] = val;
-                }
-            }
-            HuffTable litlen{}, dist{};
-            if (!litlen.build(lens, hlit) || !dist.build(lens + hlit, hdist)) return false;
-            if (!inflate_codes(br, litlen, dist, dst, dst_cap, &dst_pos)) return false;
-        } else {
-            return false;
-        }
-    } while (bfinal == 0u);
-
-    br.align_byte();
-    if (br.pos + 4u <= br.len) {
-        const uint32_t expected = abi::rd_be32(br.src + br.pos);
-        if (adler32(dst, dst_pos) != expected) return false;
-    }
-
-    *out_len = dst_pos;
-    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -448,8 +190,10 @@ struct SquashFs {
             *out_len = src_len;
             return true;
         }
-        if (sb.compression_id != kSqfsCompGzip) return false;
-        return zlib_inflate(src, src_len, dst, dst_cap, out_len);
+        if (sb.compression_id == kSqfsCompGzip) return usr::inflate_zlib(src, src_len, dst, dst_cap, out_len);
+        if (sb.compression_id == kSqfsCompLz4)  return usr::decompress_lz4_block(src, src_len, dst, dst_cap, out_len);
+        if (sb.compression_id == kSqfsCompZstd) return usr::decompress_zstd(src, src_len, dst, dst_cap, out_len);
+        return false;
     }
 
     const MetaCacheSlot* read_meta_block(uint64_t disk_off) {
@@ -896,7 +640,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         static_cast<uint32_t>(usr::cstr_len(at)),
         abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
         abi::kServeFsSpace | abi::kServeReadOnly, 103);
-    serve.aux[0] = static_cast<uint32_t>(abi::FsType::kUnknown);
+    usr::set_serve_fstype(serve, "squashfs");
     const int32_t ep_root = usr::ring_call(ring, serve);
 
     abi::IpcMsg msg;

@@ -838,8 +838,9 @@ bool tr_pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, co
     return true;
 }
 
-void tr_pipe_caps(FbDev*, abi::PipeCaps& c) {
+void tr_pipe_caps(FbDev* self, abi::PipeCaps& c) {
     c.level = static_cast<uint32_t>(abi::PipeLevel::kFixed);
+    if (self->bpp == 16) c.fixed_tex_rgb = static_cast<uint32_t>(PipeFmt::kB5G6R5Unorm); // texels in the target's format
     c.features = abi::kPipeFeatHw;
     c.max_tex_size = 1u << kMaxTexLog2, c.max_fs_units = 1, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
     c.max_point_size = c.max_line_width = fm::bits(64.0f);
