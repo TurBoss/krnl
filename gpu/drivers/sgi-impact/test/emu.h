@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <string>
@@ -70,6 +71,7 @@ struct Impact {
         for (auto& b : fb) b.assign(size_t{w} * h, 0);
         ge.reset(w, h, fb, rss);
         ge.error = [this](const std::string& m) { fail(m); };
+        ge.flags = &flags;
     }
     void fail(const std::string& s) {
         if (error) error(s);
@@ -181,6 +183,26 @@ struct Impact {
         armed = false, flags |= 0x10000, ++uploads, pixels_in += uint64_t{w} * h;
     }
 
+    // Host -> GE after DMA_START with DMACTRL 0xa1 | s << 1: the texels of a pixel transfer, through selector 3 as
+    // libGLcore loads textures (Mesa impact_emit_dma_write [T])
+    void dma_ge() {
+        armed = false;
+        const uint32_t s = dmactrl >> 1 & 7;
+        if (s != 3) return fail("host->GE DMA through selector " + std::to_string(s) + " (libGLcore: 3; 1 hung the board [T])");
+        if (hq[4][0] != 0x80000000u || hq[4][5]) return fail("host->GE DMA without its mode and offset words [T]");
+        const uint32_t rows = hq[4][7], bytes = hq[4][8], pitch = hq[4][4];
+        if (!rows || !bytes || bytes % 4 || hq[4][6] % 4) return fail("host->GE DMA of " + std::to_string(rows) + " rows of " + std::to_string(bytes) + " bytes");
+        std::vector<uint8_t> data(size_t{rows} * bytes);
+        for (uint32_t r = 0; r < rows; ++r)
+            for (uint32_t i = 0; i < bytes; i += 4) {
+                const uint8_t* p = xlate(s, uint64_t{hq[4][6]} + uint64_t{r} * pitch + i, false);
+                if (!p) return;
+                memcpy(&data[size_t{r} * bytes + i], p, 4);
+            }
+        ge.tex_dma(data, rows, bytes, pitch);
+        flags |= 0x10000;
+    }
+
     // RSS -> host at DMACTRL: X §6, rows bottom up with the flip off, CONFIG naming the RSS of the last row
     void readback() {
         int32_t x0, x1, t0, t1;
@@ -227,6 +249,7 @@ struct Impact {
     void unit_hq(uint32_t unit, uint32_t op, const std::vector<uint32_t>& p) {
         const uint32_t v = p.empty() ? 0 : p[0];
         if (unit == 7) {
+            if (op == 4 && armed && (dmactrl & 0xf1) == 0xa1) return dma_ge();
             if (op == 4) upload();
             return;
         }
@@ -280,7 +303,7 @@ struct Impact {
         switch (off) {
         case 0x020000: return 3; // RE sync, RSS idle
         case 0x020008: case 0x020100: case 0x020200: return 0;
-        case 0x020010: return flags;
+        case 0x020010: return ge.flags_read(flags), flags;
         case 0x011020: return ge.intr;
         case 0x011008: return other.count(off) ? other[off] & 0xffff : 0; // the companion reads back 0x0000900f [T]
         }

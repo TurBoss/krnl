@@ -2425,7 +2425,7 @@ XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drive
 
 RDNA_SRCS := driver rdna_device rdna_gart rdna_cg rdna_queue rdna_fw rdna_pipe rdna_pipe3d rdna_pipe3d_draw rdna_gfx_ring rdna_graphics_cg rdna_format rdna_draw rdna_raster rdna_discovery rdna_gfx11 rdna_smu rdna_dcn
 RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
-SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display impact_2d impact_mode impact_vfc impact_ddc impact_ge impact_ge_fw impact_3d
+SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display impact_2d impact_mode impact_vfc impact_ddc impact_ge impact_ge_fw impact_3d impact_tex
 SGI_IMPACT_OBJS := $(patsubst %,$(USER_DIR)/fb_sgi_impact_%.o,$(SGI_IMPACT_SRCS))
 
 SUN_FFB_OBJS := $(patsubst %,$(USER_DIR)/fb_sun_ffb_%.o,driver ffb_2d ffb_display ffb_3d ffb_fog afb)
@@ -2449,6 +2449,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_pvr_rogue_cs_data.o \
 	$(USER_DIR)/fb_pvr_rogue_pds.o \
 	$(USER_DIR)/fb_pvr_rogue_usc.o \
+	$(USER_DIR)/fb_pvr_rogue_cdm.o \
 	$(USER_DIR)/fb_sgi_vpro.o \
 	$(USER_DIR)/fb_sgi_vpro_vpro_vtg.o \
 	$(USER_DIR)/fb_sgi_vpro_vpro_dma.o \
@@ -2579,6 +2580,8 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_trident.o \
 	$(USER_DIR)/fb_trident_trident_display.o \
 	$(USER_DIR)/fb_trident_trident_2d.o \
+	$(USER_DIR)/fb_trident_trident_setup.o \
+	$(USER_DIR)/fb_trident_trident_3d.o \
 	$(USER_DIR)/fb_laguna.o \
 	$(USER_DIR)/fb_laguna_laguna_display.o \
 	$(USER_DIR)/fb_laguna_laguna_2d.o \
@@ -2749,6 +2752,10 @@ $(USER_DIR)/fb_pvr_rogue_pds.o: gpu/drivers/pvr-rogue/pds.cc gpu/drivers/pvr-rog
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_pvr_rogue_usc.o: gpu/drivers/pvr-rogue/usc.cc gpu/drivers/pvr-rogue/usc.h gpu/core/shader/ir.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_pvr_rogue_cdm.o: gpu/drivers/pvr-rogue/cdm.cc gpu/drivers/pvr-rogue/cdm.h gpu/drivers/pvr-rogue/boot.h gpu/drivers/pvr-rogue/fw_defs.h gpu/drivers/pvr-rogue/pds.h gpu/drivers/pvr-rogue/rt.h gpu/drivers/pvr-rogue/target.h gpu/drivers/pvr-rogue/usc.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

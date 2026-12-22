@@ -7,6 +7,7 @@
 #include "common/klog.h"
 #include "drivers/fb_drv.h"
 #include "drivers/pvr-rogue/boot.h"
+#include "drivers/pvr-rogue/cdm.h"
 #include "drivers/pvr-rogue/pipe.h"
 #include "drivers/pvr-rogue/raster.h"
 #include "drivers/pvr-rogue/regs.h"
@@ -169,6 +170,7 @@ void status(FbDev* self, gpu::Vec<char>& out) {
         append_key_uint(out, " pvr_rt_clear_fail=", pvr::rogue::rt::clear_failure_count());
         append_key_uint(out, " pvr_rt_clear_retry=", pvr::rogue::rt::clear_retry_count());
         append_key_uint(out, " pvr_raster_retry=", pvr::rogue::raster::retry_count());
+        append_key_uint(out, " pvr_cdm_dispatches=", pvr::rogue::cdm::dispatch_count());
         append_key_uint(out, " pvr_sys_used_kib=", static_cast<uint32_t>(self ? self->sys_used / 1024u : 0u));
         append_key_uint(out, " pvr_sys_limit_kib=", static_cast<uint32_t>(self ? self->sys_limit / 1024u : 0u));
     }
@@ -225,6 +227,7 @@ void attach_pvr_rogue(abi::IoRing& ring, FbDev& display) {
             switch (g_boot.phase) {
                 case pvr::rogue::BootPhase::kBooted:
                     if (pvr::rogue::runtime_self_test_passed() && pvr::rogue::rt::init(ring)) {
+                        (void)pvr::rogue::cdm::init(ring);
                         pvr::rogue::pipe_attach(display);
                     } else {
                         display.hw_info = "pvr-rogue-fw-booted";

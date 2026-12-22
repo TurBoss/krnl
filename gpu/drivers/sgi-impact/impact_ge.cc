@@ -354,6 +354,7 @@ GeStart ge_bringup(ImpactDev* d) {
     g.idle.flag = 0x90000000; // MgrasStart +0x294..0x2b0 [S, T irixemu]
     g.texmode = false;
     g.up = true;
+    tex_init(d);
     if (!ge_x_ctx(d) || !pool_table(d, false)) return g.up = false, GeStart::kFailed;
     ge_log(d, "GE microcode set loaded, GE contexts", g.ctx_count);
     return GeStart::kUp;
