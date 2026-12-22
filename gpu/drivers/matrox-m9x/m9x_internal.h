@@ -275,11 +275,14 @@ inline void udelay(uint32_t us) {
 }
 
 // Memory sizing
-constexpr uint32_t kCmdRingBytes    = 64u * 1024u;
-constexpr uint32_t kFencePageBytes  = 4096u;
-constexpr uint32_t kRestoreBytes    = 0x181000u; // 1.5 MiB local restore pool
+constexpr uint32_t kCmdRingBytes     = 64u * 1024u;
+constexpr uint32_t kFencePageBytes   = 4096u;
+constexpr uint32_t kRestoreBytes     = 0x181000u; // 1.5 MiB local restore pool
 constexpr uint32_t kFillScratchBytes = 64u * 1024u;
-constexpr size_t   kMaxCpuVramBytes = 224ULL << 20; // BAR0 [0, 224M) identity view
+constexpr uint32_t kTransientView    = 0x16800u;  // Per-stream transient view (m9_triangle.c)
+constexpr uint32_t kTransientBytes   = 4u * kTransientView; // 4 transient streams
+constexpr uint32_t kSysArenaBytes    = 0x4000u;   // System constants + linked 6c record + prog
+constexpr size_t   kMaxCpuVramBytes  = 224ULL << 20; // BAR0 [0, 224M) identity view
 
 struct M9xDev {
     FbDev              base{};
@@ -288,6 +291,7 @@ struct M9xDev {
     bool               engine_ok = false;
     bool               hung = false;
     bool               state_2d_loaded = false;
+    bool               ctx_3d_init = false;
 
     // DMA command buffer & fence page
     uint32_t*          cmd_cpu = nullptr;
@@ -301,6 +305,8 @@ struct M9xDev {
     uint32_t           restore_vram = 0;
     uint32_t           cursor_vram = 0;
     uint32_t           fill_src_vram = 0;
+    uint32_t           transient_vram = 0;
+    uint32_t           sys_vram = 0;
 
     uint32_t           token_hw = 0x10u; // steps by 0x10
     uint64_t           token_seq = 0u;
@@ -352,6 +358,8 @@ uint64_t hw_fence(FbDev* self);
 bool hw_fence_passed(FbDev* self, uint64_t token);
 
 // 3D accel (m9x_3d.cc)
+bool ensure_3d_context(M9xDev& d);
+bool emit_m9x_raster_state(M9xDev& d, const gpu::pipe::State& st, uint32_t units);
 void pipe_caps(FbDev* self, abi::PipeCaps& caps);
 bool pipe_clear(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Clear& clear);
 bool draw_tris(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch);
