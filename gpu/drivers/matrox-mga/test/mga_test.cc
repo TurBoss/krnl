@@ -574,6 +574,14 @@ void test_pictures(CardKind kind, uint32_t rounds) {
         const bool sum = f->frag_flags & abi::kPipeFragColorSum;
         random_triangles(tri, trap ? 1 : one_in(6) ? 512 : 1 + rnd(12), units, trap, logic && c565, sum, sum && !units);
         while (trap && width(tri) < 20) random_triangles(tri, 1, units, trap, logic && c565, sum, true); // else all outline
+        if (!g400 && units && f->unit[0].env.shift_rgb) // the G200 doubles vertex colours: exact while they stay below one half
+            for (uint32_t i = 0; i < tri.b.verts; ++i)
+                for (uint32_t k = 4; k < 6; ++k) {
+                    uint32_t c;
+                    memcpy(&c, &tri.data[size_t{i} * tri.b.stride + k], 4);
+                    c &= sum ? 0xff3f3f3fu : k == 4 ? 0xff7f7f7fu : 0xffffffffu;
+                    memcpy(&tri.data[size_t{i} * tri.b.stride + k], &c, 4);
+                }
         g_notes.clear();
         const bool twice = st->ds.depth_func == PipeCompare::kEqual;
         if (twice) st->ds.depth_func = PipeCompare::kAlways;

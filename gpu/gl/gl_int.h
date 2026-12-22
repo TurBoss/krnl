@@ -14,6 +14,7 @@
 #include "core/state.h"
 #include "core/util/sw_tnl.h"
 #include "core/pipe.h"
+#include "core/fmt2d.h"
 #include "core/shader/arb.h"
 
 namespace gpu::shader::glsl {
@@ -1625,6 +1626,12 @@ inline uint32_t window_draw_bos(const GlContext& g, uint32_t out[kMaxDrawBuffers
 }
 // Base format of the window colour buffers
 inline GLenum window_base(const GlContext& g) { return g.win_rgb ? GL_RGB : GL_RGBA; }
+// Window colour buffers of format f (kNative: 32 bits), the format for a screen's (gl_ctx.cc), and whether they lack alpha
+void window_color_req(abi::DrmReq& gc, abi::Fmt2d f);
+abi::Fmt2d window_format(GlContext& g, abi::Fmt2d screen, int want_bpp);
+inline bool window_rgb(const GlContext& g, bool want_alpha) {
+    return (!want_alpha || (g.win_fmt != abi::Fmt2d::kNative && !gpu::fmt2d(g.win_fmt).a.bits)) && g.glsl;
+}
 // First drawn window buffer, or the draw framebuffer's colour target
 inline uint32_t active_color_bo(const GlContext& g) {
     if (g.bound_fbo) return g.dfb.target;
