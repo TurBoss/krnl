@@ -219,6 +219,8 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendDec, abi::kPciDevDecTga, probe_dec_tga_pci}, {abi::kPciVendDec, abi::kPciDevDecTga2, probe_dec_tga_pci},
     // Cirrus Logic CL-GD5465 (Laguna3D)
     {0x1013u, 0x00d6u, probe_cirrus_laguna_pci},
+    // Silicon Motion Lynx3DM / Lynx3DM+ (SM720), Lynx3D (SM820)
+    {0x126fu, 0x0720u, probe_smi_lynx3d_pci}, {0x126fu, 0x0820u, probe_smi_lynx3d_pci},
 };
 
 constexpr PciFbDriverEntry kPciFbDrivers[] = {
