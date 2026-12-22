@@ -110,6 +110,59 @@ constexpr uint32_t pbe_state_word0(uint64_t va) {
 constexpr uint32_t pbe_state_word1(uint64_t va) {
     return 0x00082000u | static_cast<uint32_t>((va >> 34u) & 0x3fu);
 }
+constexpr uint32_t pbe_state_word1_mrt(uint64_t va, uint32_t mrt_index,
+                                       uint32_t source_pos, bool wide_src = false) {
+    return (wide_src ? (1u << 19u) : 0u) |
+           ((mrt_index & 7u) << 16u) |
+           ((source_pos & 3u) << 14u) |
+           0x00002000u |
+           static_cast<uint32_t>((va >> 34u) & 0x3fu);
+}
+
+// ISP depth-bias table entry (three IEEE-754 float32 words: units, factor, clamp).
+struct DepthBiasEntry {
+    uint32_t units = 0u, factor = 0u, clamp = 0u;
+};
+inline DepthBiasEntry depth_bias_entry(float units, float factor, float clamp) {
+    DepthBiasEntry e{};
+    __builtin_memcpy(&e.units, &units, 4u);
+    __builtin_memcpy(&e.factor, &factor, 4u);
+    __builtin_memcpy(&e.clamp, &clamp, 4u);
+    return e;
+}
+
+// TA_STATE_ISPDBSC: scissor index in bits 0..15, depth-bias index in bits 16..31.
+constexpr uint32_t isp_dbsc_word(uint32_t scindex, uint32_t dbindex = 0u) {
+    return (scindex & 0xffffu) | ((dbindex & 0xffffu) << 16u);
+}
+
+// TA_STATE_ISPCTL bitfields for scissor, depth-bias, two-sided stencil, and
+// occlusion queries (visreg bits 0..13, visbool bit 14, vistest bit 15,
+// scenable bit 16, dbenable bit 17, bpres bit 18, two_sided bit 19).
+constexpr uint32_t kIspCtlVisBool   = 1u << 14u;
+constexpr uint32_t kIspCtlVisTest   = 1u << 15u;
+constexpr uint32_t kIspCtlScEnable  = 1u << 16u;
+constexpr uint32_t kIspCtlDbEnable  = 1u << 17u;
+constexpr uint32_t kIspCtlBPres     = 1u << 18u;
+constexpr uint32_t kIspCtlTwoSided  = 1u << 19u;
+
+constexpr uint32_t isp_ocquery_bits(uint32_t visreg, bool boolean = false) {
+    return kIspCtlVisTest | (boolean ? kIspCtlVisBool : 0u) | (visreg & 0x3fffu);
+}
+
+// TA_STATE_STREAM_OUT0/1/2 (VCE transform feedback / stream-out descriptors).
+constexpr uint32_t stream_out_size_word(uint32_t s0_dwords, uint32_t s1_dwords = 0u,
+                                        uint32_t s2_dwords = 0u, uint32_t s3_dwords = 0u) {
+    return (s0_dwords & 0xffu) | ((s1_dwords & 0xffu) << 8u) |
+           ((s2_dwords & 0xffu) << 16u) | ((s3_dwords & 0xffu) << 24u);
+}
+constexpr uint32_t stream_out_prog_word1(uint32_t pds_data_16b, uint32_t pds_temp_16b,
+                                         bool sync = false) {
+    return (sync ? (1u << 10u) : 0u) | ((pds_data_16b & 0x3fu) << 4u) | (pds_temp_16b & 0xfu);
+}
+constexpr uint32_t stream_out_prog_word2(uint32_t pds_data_addr) {
+    return pds_data_addr & 0xFFFFFFF0u;
+}
 
 // IPF scissor table entry (two 32-bit words): x/y min/max are inclusive min
 // and exclusive max in pixels.
@@ -229,7 +282,34 @@ enum : uint32_t {
     kTexFilterPoint = 0u,
     kTexFilterLinear = 1u,
     kTexSamplerZeroBias = 4095u, // 5.8 signed fixed point encodes 0.0
+    kTexType1D = 0u,
+    kTexType2D = 1u,
+    kTexType3D = 2u,
+    kTexTypeCube = 3u,
+    kTexTypeStride = 4u,
+    kTexTypePageTile = 5u,
+    kTexTypeBuffer = 6u,
+    kTexAnisoDisabled = 0u,
+    kTexAniso2x = 1u,
+    kTexAniso4x = 2u,
+    kTexAniso8x = 3u,
+    kTexAniso16x = 4u,
 };
+
+// Typed texture IMAGE_WORD0 (64-bit): supports 1D, 2D, 3D, Cube, and Stride
+// layouts, channel swizzles, width/height minus one, samples, and gamma.
+constexpr uint64_t tex_image_word0_typed(uint32_t textype, uint32_t width, uint32_t height,
+                                         uint32_t texformat, uint32_t swiz0, uint32_t swiz1,
+                                         uint32_t swiz2, uint32_t swiz3, uint32_t minlod = 0u,
+                                         uint32_t samples = 0u, uint32_t gamma = 0u) {
+    return uint64_t{textype & 7u} | (uint64_t{gamma & 3u} << 3u) | (uint64_t{swiz3 & 7u} << 5u) |
+           (uint64_t{swiz2 & 7u} << 8u) | (uint64_t{swiz1 & 7u} << 11u) |
+           (uint64_t{swiz0 & 7u} << 14u) | (uint64_t{minlod & 0x3ffu} << 17u) |
+           (uint64_t{texformat & 0x7fu} << 27u) |
+           (uint64_t{(width ? width - 1u : 0u) & 0x3fffu} << 34u) |
+           (uint64_t{(height ? height - 1u : 0u) & 0x3fffu} << 48u) |
+           (uint64_t{samples & 3u} << 62u);
+}
 
 // Linear texture IMAGE_WORD0 (64-bit): STRIDE layout (textype=4), linear
 // U8U8U8U8/etc format, channel swizzles, width/height minus one, samples.
@@ -239,13 +319,28 @@ constexpr uint64_t tex_image_word0(uint32_t width, uint32_t height, uint32_t tex
                                    uint32_t swiz0, uint32_t swiz1, uint32_t swiz2,
                                    uint32_t swiz3, uint32_t minlod = 0u,
                                    uint32_t samples = 0u, uint32_t gamma = 0u) {
-    return 4ull | (uint64_t{gamma & 3u} << 3u) | (uint64_t{swiz3 & 7u} << 5u) |
-           (uint64_t{swiz2 & 7u} << 8u) | (uint64_t{swiz1 & 7u} << 11u) |
-           (uint64_t{swiz0 & 7u} << 14u) | (uint64_t{minlod & 0x3ffu} << 17u) |
-           (uint64_t{texformat & 0x7fu} << 27u) |
-           (uint64_t{(width ? width - 1u : 0u) & 0x3fffu} << 34u) |
-           (uint64_t{(height ? height - 1u : 0u) & 0x3fffu} << 48u) |
-           (uint64_t{samples & 3u} << 62u);
+    return tex_image_word0_typed(kTexTypeStride, width, height, texformat,
+                                 swiz0, swiz1, swiz2, swiz3, minlod, samples, gamma);
+}
+
+// Non-stride IMAGE_WORD1 (64-bit) for 1D, 2D, 3D, and Cube textures:
+// num_mip_levels in bits 0..3, 3D depth-1 in bits 4..14, mipmaps_present bit 15,
+// 4-byte aligned texaddr in bits 16..53, border bit 58, alpha_msb bit 59,
+// baselevel in bits 60..63.
+constexpr uint64_t tex_image_word1_layered(uint64_t gpu_va, uint32_t depth = 1u,
+                                           uint32_t num_mip_levels = 1u,
+                                           uint32_t base_level = 0u,
+                                           bool alpha_msb = true,
+                                           bool mipmaps_present = false,
+                                           bool border = false) {
+    const uint64_t texaddr = (gpu_va >> 2u) & ((uint64_t{1} << 38u) - 1u);
+    return uint64_t{num_mip_levels & 0xfu} |
+           (uint64_t{(depth ? depth - 1u : 0u) & 0x7ffu} << 4u) |
+           (mipmaps_present ? (uint64_t{1} << 15u) : 0ull) |
+           (texaddr << 16u) |
+           (border ? (uint64_t{1} << 58u) : 0ull) |
+           (alpha_msb ? (uint64_t{1} << 59u) : 0ull) |
+           (uint64_t{base_level & 0xfu} << 60u);
 }
 
 // Linear STRIDE_IMAGE_WORD1 (64-bit): row stride in pixels minus one (15
@@ -327,13 +422,13 @@ struct PppTerminate {
     uint32_t word0 = 0, word1 = 0;
 };
 constexpr PppTerminate ppp_terminate(uint32_t width, uint32_t height, uint32_t clip_left = 0u,
-                                     uint32_t clip_top = 0u) {
+                                     uint32_t clip_top = 0u, uint32_t rta_layer = 0u) {
     PppTerminate t{};
     if (!width || !height) return t;
     const uint32_t right = ceil_div(width, 32u) - 1u;
     const uint32_t bottom = ceil_div(height, 32u) - 1u;
     t.word0 = ((right & 0x1ffu) << 18u) | ((clip_top & 0x1ffu) << 9u) | (bottom & 0x1ffu);
-    t.word1 = (clip_left & 0x1ffu) << 23u;
+    t.word1 = ((clip_left & 0x1ffu) << 23u) | (rta_layer & 0x7ffu);
     return t;
 }
 

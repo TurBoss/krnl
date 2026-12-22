@@ -708,7 +708,10 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
     store_pds_prog(pds.cpu, 0x0a0u, pds::pixel_kick(0x19000u, frag.temps));
     store_pds_prog(pds.cpu, 0x0d0u, pds::coeff_program(input_count(frag), frag.perspective));
     // Texture-state PDS data block and static UniTex fetch code.
-    store_pds_prog(pds.cpu, kPdsTexDataOff, pds::texture_state_data(kGenTexStateVa), false);
+    uint32_t tex_units = 1u;
+    for (uint32_t u = 0; u < usc::kMaxTextureUnits; ++u)
+        if (tgt.tex[u].enabled) tex_units = u + 1u;
+    store_pds_prog(pds.cpu, kPdsTexDataOff, pds::texture_state_data(kGenTexStateVa, tex_units), false);
     store_pds_prog(pds.cpu, kPdsUniTexOff, pds::texture_unitex_code(), true);
     {
         const uint32_t nin = input_count(frag);
@@ -755,12 +758,16 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
         if (off == kPppPdsTextureDataBaseOff) break;
     }
     // Set pres_ispctl_dbsc (header bit 5) and pres_pds_state_ptr2 (header bit
-    // 8), plus TA_STATE_ISPCTL.scenable.
+    // 8), plus TA_STATE_ISPCTL.scenable, optional two-sided stencil, and
+    // optional occlusion query visibility test bits.
     wr32(gen.cpu, kGenPppOff + kPppHeaderOff,
          rd32(gen.cpu, kGenPppOff + kPppHeaderOff) |
              kPppHeaderPresIspDbsc | kPppHeaderPresPdsStatePtr2);
-    wr32(gen.cpu, kGenPppOff + kPppIspCtlOff,
-         rd32(gen.cpu, kGenPppOff + kPppIspCtlOff) | (1u << 16u));
+    uint32_t isp_ctl = rd32(gen.cpu, kGenPppOff + kPppIspCtlOff) | kIspCtlScEnable;
+    if (tgt.stencil_test && tgt.two_sided_stencil) isp_ctl |= kIspCtlTwoSided;
+    else isp_ctl &= ~kIspCtlTwoSided;
+    if (tgt.vis_test) isp_ctl = (isp_ctl & ~0xffffu) | isp_ocquery_bits(tgt.vis_reg, tgt.vis_bool);
+    wr32(gen.cpu, kGenPppOff + kPppIspCtlOff, isp_ctl);
 
     // Shared image/sampler state block in General heap, 32 bytes per sampler
     // unit: sampler at sh0 (two qwords) and image at sh4 (two qwords) for unit
@@ -807,7 +814,7 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
              ((usc_vary_field & 0x3fu) << 4u) |
              ((frag_textured ? 1u : 0u) << kPppSizeInfoTextureStateShift) | 1u);
     wr32(gen.cpu, kGenPppOff + kPppPdsSizeInfo2Off,
-         (frag_textured ? 8u * usc::kMaxTextureUnits : 0u) << kPppSizeInfo2UscSharedShift);
+         (frag_textured ? 8u * tex_units : 0u) << kPppSizeInfo2UscSharedShift);
     wr32(gen.cpu, kGenPppOff + kPppRegionClip0Off, region_clip0(clip_x, clip_w));
     wr32(gen.cpu, kGenPppOff + kPppRegionClip1Off, region_clip1(clip_y, clip_h));
     wr32(gen.cpu, kGenPppOff + kPppOutputSelOff, out_count << 24u); // OUTPUT_SEL vtxsize
@@ -819,19 +826,27 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
     // region clip +0x38/+0x3c, output selects +0x40, varying words
     // +0x44..+0x4c, PPP control +0x50, stream out +0x54, terminate header
     // +0x58 and terminate words +0x5c/+0x60.
-    const uint32_t ispa = ispa_word(tgt.depth_func,
-                                    tgt.depth_fmt != DepthFormat::kNone && tgt.depth_test,
-                                    tgt.depth_write,
-                                    tgt.stencil_test ? tgt.stencil_ref : 0);
-    wr32(gen.cpu, kGenPppOff + kPppFrontIspaOff, ispa);
-    wr32(gen.cpu, kGenPppOff + kPppBackIspaOff, ispa);
-    const uint32_t ispb = tgt.stencil_test
-                              ? ispb_word(tgt.stencil_func, tgt.stencil_fail, tgt.stencil_zfail,
-                                          tgt.stencil_zpass, tgt.stencil_mask, tgt.stencil_wmask)
-                              : kIspbStencilOff;
-    wr32(gen.cpu, kGenPppOff + kPppFrontIspbOff, ispb);
-    wr32(gen.cpu, kGenPppOff + kPppBackIspbOff, ispb);
-    const PppTerminate term = ppp_terminate(tgt.width, tgt.height);
+    const bool depth_active = tgt.depth_fmt != DepthFormat::kNone && tgt.depth_test;
+    const uint32_t front_ispa = ispa_word(tgt.depth_func, depth_active, tgt.depth_write,
+                                          tgt.stencil_test ? tgt.stencil_ref : 0);
+    const uint32_t back_ispa = (tgt.stencil_test && tgt.two_sided_stencil)
+                                   ? ispa_word(tgt.depth_func, depth_active, tgt.depth_write,
+                                               tgt.back_stencil_ref)
+                                   : front_ispa;
+    wr32(gen.cpu, kGenPppOff + kPppFrontIspaOff, front_ispa);
+    wr32(gen.cpu, kGenPppOff + kPppBackIspaOff, back_ispa);
+    const uint32_t front_ispb = tgt.stencil_test
+                                    ? ispb_word(tgt.stencil_func, tgt.stencil_fail, tgt.stencil_zfail,
+                                                tgt.stencil_zpass, tgt.stencil_mask, tgt.stencil_wmask)
+                                    : kIspbStencilOff;
+    const uint32_t back_ispb = (tgt.stencil_test && tgt.two_sided_stencil)
+                                   ? ispb_word(tgt.back_stencil_func, tgt.back_stencil_fail,
+                                               tgt.back_stencil_zfail, tgt.back_stencil_zpass,
+                                               tgt.back_stencil_mask, tgt.back_stencil_wmask)
+                                   : front_ispb;
+    wr32(gen.cpu, kGenPppOff + kPppFrontIspbOff, front_ispb);
+    wr32(gen.cpu, kGenPppOff + kPppBackIspbOff, back_ispb);
+    const PppTerminate term = ppp_terminate(tgt.width, tgt.height, 0u, 0u, tgt.rta_layer);
     wr32(gen.cpu, kGenPppOff + kPppTerminate0Off, term.word0);
     wr32(gen.cpu, kGenPppOff + kPppTerminate1Off, term.word1);
 }

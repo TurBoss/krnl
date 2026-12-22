@@ -2449,6 +2449,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_pvr_rogue_cs_data.o \
 	$(USER_DIR)/fb_pvr_rogue_pds.o \
 	$(USER_DIR)/fb_pvr_rogue_usc.o \
+	$(USER_DIR)/fb_pvr_rogue_cdm.o \
 	$(USER_DIR)/fb_sgi_vpro.o \
 	$(USER_DIR)/fb_sgi_vpro_vpro_vtg.o \
 	$(USER_DIR)/fb_sgi_vpro_vpro_dma.o \
@@ -2749,6 +2750,10 @@ $(USER_DIR)/fb_pvr_rogue_pds.o: gpu/drivers/pvr-rogue/pds.cc gpu/drivers/pvr-rog
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_pvr_rogue_usc.o: gpu/drivers/pvr-rogue/usc.cc gpu/drivers/pvr-rogue/usc.h gpu/core/shader/ir.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_pvr_rogue_cdm.o: gpu/drivers/pvr-rogue/cdm.cc gpu/drivers/pvr-rogue/cdm.h gpu/drivers/pvr-rogue/boot.h gpu/drivers/pvr-rogue/fw_defs.h gpu/drivers/pvr-rogue/pds.h gpu/drivers/pvr-rogue/rt.h gpu/drivers/pvr-rogue/target.h gpu/drivers/pvr-rogue/usc.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
