@@ -204,6 +204,8 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {0x1023u, 0x9750u, probe_trident_3dimage_pci}, {0x1023u, 0x9850u, probe_trident_3dimage_pci},
     {abi::kPciVendHp,     abi::kPciDevHpVisfx,     probe_hp_visfx_pci},
     {abi::kPciVendDec, abi::kPciDevDecTga, probe_dec_tga_pci}, {abi::kPciVendDec, abi::kPciDevDecTga2, probe_dec_tga_pci},
+    // Cirrus Logic CL-GD5465 (Laguna3D)
+    {0x1013u, 0x00d6u, probe_cirrus_laguna_pci},
 };
 
 constexpr PciFbDriverEntry kPciFbDrivers[] = {
