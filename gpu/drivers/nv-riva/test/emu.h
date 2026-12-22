@@ -134,7 +134,7 @@ struct Card {
         if (unit == R::kPrmcio && port == 0x3d4) return void(cr_i = v);
         if (unit == R::kPrmcio && port == 0x3d5) {
             const bool ext = cr_i >= 0x19 && cr_i != 0x1f && cr_i != 0x22 && cr_i != 0x24 && cr_i != 0x26;
-            if (ext && cr[0x1f] != 0x57) return fail("extended CRTC register %x written while locked", cr_i);
+            if (ext && (chipset == 0x03 ? sr[0x06] : cr[0x1f]) != 0x57) return fail("extended CRTC register %x written while locked", cr_i);
             if (cr_i < 8 && (cr[0x11] & 0x80)) return fail("CRTC register %x written while protected", cr_i);
             if (cr_i == 0x3f && ddc) ddc->update(v & 0x20, v & 0x10);
             cr[cr_i] = v;
@@ -149,7 +149,7 @@ struct Card {
         }
         if (unit == R::kPrmvio && port == 0x3c2) return void(misc = v);
         if (unit == R::kPrmvio && port == 0x3c4) return void(sr_i = v);
-        if (unit == R::kPrmvio && port == 0x3c5) return void(sr[sr_i] = v);
+        if (unit == R::kPrmvio && port == 0x3c5) return void(sr[sr_i] = sr_i == 0x06 && chipset == 0x03 && v != 0x57 ? 0 : v); // NV03: SR06 locks
         if (unit == R::kPrmvio && port == 0x3ce) return void(gr_i = v);
         if (unit == R::kPrmvio && port == 0x3cf) return void(gr[gr_i] = v);
         if (unit == R::kPrmdio && port == 0x3c6) return void(pel_mask = v);
