@@ -70,7 +70,8 @@ constexpr uint16_t kPartHeart       = 0xC001u;
 constexpr uint16_t kPartBridge      = 0xC002u;
 constexpr uint16_t kPartXBridge     = 0xD002u;
 constexpr uint16_t kPartImpact      = 0xC003u; // MGRAS / Impact graphics
-constexpr uint16_t kPartOdyssey     = 0xC102u; // VPro / Odyssey graphics
+constexpr uint16_t kPartOdyssey     = 0xC013u; // VPro / Odyssey graphics
+constexpr uint16_t kPartKona        = 0xC102u; // InfiniteReality graphics
 
 // XBow link register block: widget w (0x8..0xF) -> offset 0x100 + (w - 8) * 0x40.
 constexpr uint32_t kXbowLinkStatus    = 0x14u;
@@ -107,6 +108,7 @@ inline const char* widget_name(uint16_t part, bool gio_mode) {
         case kPartXBridge: return "xbridge";
         case kPartImpact:  return "impact";
         case kPartOdyssey: return "odyssey";
+        case kPartKona:    return "kona";
         default:           return "xtalk-widget";
     }
 }
