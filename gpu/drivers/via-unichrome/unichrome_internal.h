@@ -112,7 +112,6 @@ bool read_edid(UniDev* d);
 bool adopt_boot_mode(UniDev* d);
 bool mode_regs(const UniDev* d, const modes::ModeTiming& t, uint32_t pitch, uint32_t bytes_pp, Display& out);
 void fifo_regs(const UniDev* d, uint32_t hdisplay, uint32_t vdisplay, uint32_t bpp, uint8_t sr[4], uint8_t mask[4]);
-uint32_t expand(uint32_t v, uint32_t bits);
 
 // unichrome_2d.cc
 uint32_t gemode(uint32_t bytes);

@@ -99,7 +99,7 @@ uint32_t read_start(const UniDev* d) {
     return base << 1;
 }
 
-// 8-bit LUT for IGA1: the 3-3-2 palette at 8 bpp, identity ramps otherwise (gamma correction is off)
+// 8-bit LUT for IGA1: the 3-3-2 palette at 8 bpp, ramps otherwise (gamma correction is off)
 void load_lut(UniDev* d, uint32_t depth) {
     const vga::Io& io = d->vga;
     io.sr_rmw(0x15, 0x7f, 0x80);
@@ -107,7 +107,7 @@ void load_lut(UniDev* d, uint32_t depth) {
     io.wr(vga::kPelMask, 0xff);
     io.wr(vga::kDacWIdx, 0);
     for (uint32_t i = 0; i < 256u; ++i) {
-        const uint32_t c = depth == 8 ? rgb332_palette(i) : i * 0x010101u;
+        const uint32_t c = dac_ramp(depth, i);
         io.wr(vga::kDacData, static_cast<uint8_t>(c >> 16));
         io.wr(vga::kDacData, static_cast<uint8_t>(c >> 8));
         io.wr(vga::kDacData, static_cast<uint8_t>(c));
@@ -140,11 +140,6 @@ void apply_screen(UniDev* d, uint32_t w, uint32_t h, uint32_t depth, uint32_t pi
 }
 
 } // namespace
-
-uint32_t expand(uint32_t v, uint32_t bits) {
-    v <<= 8u - bits;
-    return v | v >> bits;
-}
 
 // openchrome ViaSetPrimaryFIFO for a single display on IGA1: SR16, SR17, SR18 and SR22 with their masks
 void fifo_regs(const UniDev* d, uint32_t hdisplay, uint32_t vdisplay, uint32_t bpp, uint8_t sr[4], uint8_t mask[4]) {

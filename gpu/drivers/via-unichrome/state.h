@@ -215,9 +215,9 @@ inline Stage combine(const abi::PipeTexEnv& e, uint32_t s, uint32_t u) {
             cop |= c[1].c << kTbCBiasShift, g.rcbias = c[1].rgb >> 1 & 0x7f7f7fu;
         }
         break;
-    default:
+    default: // the previous colour passes
         g.exact = false;
-        col |= kOne << kTbAShift | kXtcCur << kTbBShift;
+        col |= kOne << kTbAShift | (s ? kXtcCur : kXtcDif) << kTbBShift;
         break;
     }
     // alpha has no zero input: a constant register of 0 takes its place
@@ -253,7 +253,7 @@ inline Stage combine(const abi::PipeTexEnv& e, uint32_t s, uint32_t u) {
         break;
     default:
         g.exact = false;
-        alp |= kXtaReg << kTbAShift | kXtaReg << kTbBShift | kXtaReg << kTbCShift, bias = kTbABiasAcur;
+        alp |= kXtaReg << kTbAShift | kXtaReg << kTbBShift | kXtaReg << kTbCShift, bias = s ? kTbABiasAcur : kTbABiasAdif;
         break;
     }
     static constexpr uint32_t kCShift[3] = {kTbCShiftNo, kTbCShift1, kTbCShift2}, kAShift[3] = {kTbAShiftNo, kTbAShift1, kTbAShift2};
