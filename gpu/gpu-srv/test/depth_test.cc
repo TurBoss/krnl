@@ -268,7 +268,17 @@ int main() {
         surface_2d(c, depth);
         window(c, depth);
     }
+    // a console's buffer on the screen itself does not keep a mode of more bytes out
+    g_fmt32 = Fmt2d::kXrgb8888;
+    mode(c, 8);
     abi::DrmReq q{};
+    q.flags = abi::kGemFlagVram | abi::kGemFlagScanout, q.width = 300, q.height = 200, q.bpp = 32;
+    q.fmt = static_cast<uint32_t>(g_card.fmt);
+    const abi::DrmResp con = c.create(q);
+    check(con.handle && con.vram_off == 0, "a console buffer aliases the screen", 8);
+    mode(c, 32);
+    c.close(con.handle);
+    q = {};
     q.op = static_cast<uint32_t>(abi::DrmOp::kModeSetCrtc), q.width = 300, q.height = 200, q.bpp = 12;
     abi::DrmResp r{};
     const int32_t rc = c.call(q, &r);
