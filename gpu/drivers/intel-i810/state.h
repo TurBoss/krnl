@@ -103,9 +103,12 @@ inline bool sampled_only(uint32_t use) {
 }
 struct Layout {
     uint32_t width, height, levels, pitch;
+    bool tiled = false; // all levels in X tiles behind one fence: Z16 and the textures that are drawn to
     explicit Layout(const pipe::Texture& t) : width(t.width), height(t.height), levels(t.levels) {
         pitch = pow2_ceil(width * 2u < 32u ? 32u : width * 2u);
         if (!sampled_only(t.use) || t.fmt == PipeFmt::kZ16Unorm) pitch = pitch < 512u ? 512u : pitch;
+        tiled = (t.fmt == PipeFmt::kZ16Unorm || (t.use & (abi::kTexUseTarget | abi::kTexUseDepth))) && pitch <= 4096u &&
+                tiled_bytes(pitch, rows());
     }
     Layout(uint32_t w, uint32_t h, uint32_t l, uint32_t p) : width(w), height(h), levels(l), pitch(p) {}
     static uint32_t dim(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1u; }
@@ -114,6 +117,8 @@ struct Layout {
         for (uint32_t i = 0; i < l; ++i) o += uint64_t{pitch} * dim(height, i);
         return o;
     }
+    uint32_t rows() const { return static_cast<uint32_t>(offset(levels) / pitch); }
+    uint64_t bytes() const { return tiled ? tiled_bytes(pitch, rows()) : offset(levels); }
 };
 
 inline Layout layout_of(const pipe::Surface& s) {

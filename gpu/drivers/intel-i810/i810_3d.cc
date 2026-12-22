@@ -14,16 +14,18 @@ namespace {
 
 struct Dest {
     uint32_t off = 0, pitch = 0, tiling = 0, height = 0;
+    uint32_t fence = 0; // start of the tiled buffer, height its rows
 };
 
 // First pixel, pitch and tiling of a surface the pipe hands over
 bool dest_of(const FbDev* dev, const pipe::Surface& s, Dest& d) {
-    d.off = static_cast<uint32_t>(s.mem.vram), d.pitch = s.pitch, d.tiling = s.tiling, d.height = s.height;
+    d.off = d.fence = static_cast<uint32_t>(s.mem.vram), d.pitch = s.pitch, d.tiling = s.tiling, d.height = s.height;
     if (s.driver_zs) {
-        d.pitch = dest_pitch(s.width);
+        d.pitch = dest_pitch(s.width), d.tiling = kTiling;
     } else if (!s.pitch) {
         const Layout l = layout_of(s);
         d.off += static_cast<uint32_t>(l.offset(s.level)), d.pitch = l.pitch;
+        if (l.tiled) d.tiling = kTiling, d.height = l.rows();
     }
     return mapped(dev_of(dev), s.mem.vram, s.mem.size) && s.samples == 1 && s.layers == 1 && d.pitch;
 }
@@ -37,7 +39,7 @@ bool target_of(const FbDev* dev, const pipe::Surface& s, Dest& d) {
 }
 
 // Fences for the tiled surfaces before the work that reads or writes them goes out
-bool fence_for(I810Dev* d, const Dest& t) { return !t.tiling || surface_fence(d, t.off, t.tiling, t.pitch, t.height); }
+bool fence_for(I810Dev* d, const Dest& t) { return !t.tiling || surface_fence(d, t.fence, t.tiling, t.pitch, t.height); }
 
 void put_ring(I810Dev* d, const uint32_t* w, uint32_t n) {
     for (uint32_t i = 0; i < n; ++i) ring_put(d, w[i]);
@@ -119,18 +121,20 @@ void map_words(I810Dev* d, const pipe::TexBinding& b, uint32_t map, Draw& w) {
     const bool rect = t.target == PipeTexTarget::kRect;
     uint32_t first = 0, last = 0, pitch = 0;
     uint64_t base = t.mem.vram;
-    if (t.tiling) {
+    bool fenced = t.tiling != 0;
+    if (fenced) {
         pitch = t.pitch;
-        w.tex[map] = Dest{static_cast<uint32_t>(t.mem.vram), t.pitch, t.tiling, t.height};
+        w.tex[map] = Dest{static_cast<uint32_t>(t.mem.vram), t.pitch, t.tiling, t.height, static_cast<uint32_t>(t.mem.vram)};
     } else {
         const Layout l(t);
         level_range(b, first, last);
-        base += l.offset(first), pitch = l.pitch;
+        base += l.offset(first), pitch = l.pitch, fenced = l.tiled;
+        if (fenced) w.tex[map] = Dest{static_cast<uint32_t>(base), l.pitch, kTiling, l.rows(), static_cast<uint32_t>(t.mem.vram)};
     }
     const uint32_t lw = Layout::dim(t.width, first), lh = Layout::dim(t.height, first);
     Ctx& c = w.ctx;
     c.put(kOpMapInfo);
-    c.put(map << 28 | tex_format(t.fmt) | (t.tiling ? kMi1FenceRegs : 0u) | map_pitch_code(pitch));
+    c.put(map << 28 | tex_format(t.fmt) | (fenced ? kMi1FenceRegs : 0u) | map_pitch_code(pitch));
     c.put(rect ? (lh - 1u) << 16 | (lw - 1u) : kMi2Log2 | log2_floor(lh) << 16 | log2_floor(lw));
     c.put(static_cast<uint32_t>(base));
     const bool one_d = t.target == PipeTexTarget::k1D;
@@ -375,28 +379,39 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
 uint64_t pipe_tex_size(FbDev*, const pipe::Texture& t) {
     const bool flat = t.target == PipeTexTarget::k2D || t.target == PipeTexTarget::k1D || t.target == PipeTexTarget::kRect;
     if (!flat || t.depth != 1 || t.samples != 1 || !t.width || !t.height || t.levels > kTexLevels) return 0;
-    if (t.fmt == PipeFmt::kZ16Unorm) return t.levels == 1 && t.width <= kMaxTarget && t.height <= kMaxTarget ? Layout(t).offset(1) : 0;
+    if (t.fmt == PipeFmt::kZ16Unorm) return t.levels == 1 && t.width <= kMaxTarget && t.height <= kMaxTarget ? Layout(t).bytes() : 0;
     if (!tex_format(t.fmt) || t.width > kMaxTarget || t.height > kMaxTarget) return 0;
     if ((!pow2(t.width) || !pow2(t.height)) && t.levels > 1) return 0;
-    return Layout(t).offset(t.levels);
+    return Layout(t).bytes();
 }
 
-uint64_t pipe_zs_size(FbDev*, PipeFmt fmt, uint32_t w, uint32_t h, uint32_t) {
-    return fmt == PipeFmt::kZ16Unorm && w && w <= kMaxTarget && h <= kMaxTarget ? uint64_t{dest_pitch(w)} * h : 0;
+// A fence covers a power of two on a boundary of its size
+uint64_t pipe_tex_align(FbDev* self, const pipe::Texture& t) {
+    const Layout l(t);
+    return l.tiled && pipe_tex_size(self, t) ? l.bytes() : 0;
 }
+
+// Depth in X tiles, as the X driver gives DRI (I810SetTiledMemory)
+uint64_t pipe_zs_size(FbDev*, PipeFmt fmt, uint32_t w, uint32_t h, uint32_t) {
+    return fmt == PipeFmt::kZ16Unorm && w && w <= kMaxTarget && h && h <= kMaxTarget ? tiled_bytes(dest_pitch(w), h) : 0;
+}
+uint64_t pipe_zs_align(FbDev* self, PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch) { return pipe_zs_size(self, fmt, w, h, pitch); }
 
 bool tex_rows(I810Dev* d, const pipe::Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t* data, bool write) {
     if (!w || !h) return true;
     const uint32_t cpp = pipe::fmt_info(t.fmt).bytes;
-    uint32_t pitch = 0;
+    uint32_t pitch = 0, rows = t.height;
     uint64_t base = t.mem.vram;
+    bool tiled = t.driver_zs;
     if (t.driver_zs) {
         pitch = dest_pitch(t.width);
     } else {
         const Layout l(t);
-        pitch = l.pitch, base += l.offset(level);
+        pitch = l.pitch, base += l.offset(level), tiled = l.tiled, rows = l.rows();
     }
     if (cpp != 2u || level >= t.levels || !mapped(d, base + uint64_t{y} * pitch + x * cpp, uint64_t{h - 1u} * pitch + w * cpp)) return false;
+    // the CPU reaches tiled texels through the fence of the buffer, held until the rows are done
+    if (tiled && !surface_fence(d, t.mem.vram, kTiling, pitch, rows, true)) return false;
     hw_wait_idle(&d->base);
     auto* p = reinterpret_cast<volatile uint8_t*>(d->base.pixels) + base;
     for (uint32_t j = 0; j < h; ++j) {
@@ -408,6 +423,7 @@ bool tex_rows(I810Dev* d, const pipe::Texture& t, uint32_t level, uint32_t x, ui
         }
     }
     if (write) i810_mb(), d->tex_dirty = true;
+    if (tiled) fence_unpin(d, static_cast<uint32_t>(t.mem.vram));
     return true;
 }
 
@@ -459,7 +475,7 @@ uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
 void init_pipe(FbDev& b) {
     b.pipe_caps = pipe_caps, b.pipe_fmt_caps = pipe_fmt_caps;
     b.pipe_tex_size = pipe_tex_size, b.pipe_tex_write = pipe_tex_write, b.pipe_tex_read = pipe_tex_read;
-    b.pipe_zs_size = pipe_zs_size;
+    b.pipe_zs_size = pipe_zs_size, b.pipe_zs_align = pipe_zs_align, b.pipe_tex_align = pipe_tex_align;
     b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.draw_tris = draw_tris;
     b.hw_dual_tex = true;
     // DR4 and the vertices: the Mesa driver only sent positions inside the drawing rectangle, no guard band is known

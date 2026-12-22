@@ -1,5 +1,6 @@
 // Host test of the VPro driver: the words it sends to a model of the board give the memory the software pipe and the 2D
-// reference give; identification, display set, DDC, timing loads, PLL, cursor and gamma against the DBE registers
+// reference give; identification, display set, DDC, timing loads, PLL, cursor and gamma against the DBE registers; the
+// fixed-function pipe against the software pipe
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -13,10 +14,6 @@
 #include "drivers/sgi-vpro/vpro_3d.cc"
 #include "drivers/sgi-vpro/test/emu.h"
 #include "drivers/common/test/fixed_driver.h"
-
-extern "C" {
-char __user_image_end[16]; // for the probe, which is not part of this test
-}
 
 static emu::Card g_emu;
 
@@ -82,7 +79,28 @@ bool open_card(uint32_t prom_w = 1280, uint32_t prom_h = 1024) {
     d.base.mode_missing = on_missing;
     const bool ok = V::setup(&d);
     check(ok, "setup of the board (%s)", g_where.c_str());
-    g_rig.name = std::string("VPro ") + d.model, g_rig.dev = &d.base, g_rig.vram = &g_host;
+    g_rig.name = std::string("VPro ") + d.model, g_rig.dev = &d.base, g_rig.vram = &g_host, g_rig.units = 1;
+    g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv | 1u << kAddEnv;
+    // depth and stencil are the Z/S word of the 8-byte pixel, whatever the colour
+    g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ24UnormS8Uint; };
+    // EyeZ24 keeps 18 mantissa bits, 32 steps of unorm24 from depth 0.5 on: a compare within one step, the readback
+    // in the middle of it
+    g_rig.z24_tolerance = 48;
+    // the board's level of detail of perspective triangles is not known (I)
+    g_rig.persp_mip = false;
+    // no fog of the eye distance, no colour sum and no wrapping stencil operations on the raster engine
+    g_rig.scene = [](P::State& st, P::Fixed& f) {
+        f.fog = abi::PipeFog::kOff, f.frag_flags &= ~abi::kPipeFragColorSum;
+        f.light_flags &= ~abi::kPipeLtSepSpecular;
+        auto sat = [](abi::PipeStencilOp& o) {
+            if (o == abi::PipeStencilOp::kIncrWrap) o = abi::PipeStencilOp::kIncrSat;
+            if (o == abi::PipeStencilOp::kDecrWrap) o = abi::PipeStencilOp::kDecrSat;
+        };
+        for (P::Stencil* s : {&st.ds.front, &st.ds.back}) sat(s->fail), sat(s->zfail), sat(s->zpass);
+    };
+    // the alpha test reference has 12 bits (Mesa, libGLcore)
+    g_rig.alpha_bits = 12;
+    g_rig.caps = {}, d.base.pipe_caps(dev(), g_rig.caps);
     g_rig.open = [] { open_card(); };
     g_rig.finish = [] {
         V::hw_wait_idle_hook(dev());
@@ -90,10 +108,11 @@ bool open_card(uint32_t prom_w = 1280, uint32_t prom_h = 1024) {
         check(!g_vpro.dead && g_emu.posted.empty() && g_emu.dma_queue.empty(), "%s: board not idle", g_where.c_str());
     };
     g_rig.counts = [] {
-        char s[200];
+        char s[320];
         auto n = [](uint64_t v) { return static_cast<unsigned long>(v); };
-        snprintf(s, sizeof(s), "%lu words, %lu rectangles, %lu stippled, %lu copies, %lu descriptors, %lu DMA bytes, %lu tokens", n(g_emu.words), n(g_emu.quads),
-                 n(g_emu.stipples), n(g_emu.copies), n(g_emu.descs), n(g_emu.dma_bytes), n(g_emu.tokens));
+        snprintf(s, sizeof(s), "%lu words, %lu rectangles, %lu stippled, %lu copies, %lu triangles, %lu clears, %lu descriptors (%lu depth/stencil, %lu texture), %lu DMA bytes, %lu tokens",
+                 n(g_emu.words), n(g_emu.quads), n(g_emu.stipples), n(g_emu.copies), n(g_emu.triangles), n(g_emu.clears), n(g_emu.descs), n(g_emu.zs_descs), n(g_emu.tex_descs),
+                 n(g_emu.dma_bytes), n(g_emu.tokens));
         return std::string(s);
     };
     return ok;
@@ -313,20 +332,36 @@ void test_scanout() {
     check(b.hw_set_scanout(&b, a, false) && shown(0, 0) == 0x0000ff && shown(10, 20) == 0x563412, "back to the first surface");
 }
 
+// What the raster engine has not is named
+void test_notes() {
+    g_edid.clear();
+    open_card();
+    const P::Texture tex = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt);
+    auto run = [&](const char* name, bool t, auto&& set) { expect_note(name, t ? &tex : nullptr, [] { return g_emu.triangles; }, set); };
+    run("fog", false, [](P::State&, P::Fixed& f) { f.fog = abi::PipeFog::kLinear; });
+    run("colour sum", false, [](P::State&, P::Fixed& f) { f.frag_flags |= abi::kPipeFragColorSum; });
+    run("separate alpha blending", false, [](P::State& s, P::Fixed&) { s.blend[0].src_a = abi::PipeBlendFactor::kZero; });
+    run("stencil operation", false, [](P::State& s, P::Fixed&) { s.ds.stencil = true, s.ds.front.zpass = s.ds.back.zpass = abi::PipeStencilOp::kIncrWrap; });
+    run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kSubtract); });
+    run("mirrored texture wrap", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[0] = abi::PipeWrap::kMirroredRepeat; });
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
-    test_identify(), test_setup(), test_display(), test_cursor(), test_dma(rounds / 4 + 1), test_scanout();
+    test_identify(), test_setup(), test_display(), test_cursor(), test_dma(rounds / 4 + 1), test_scanout(), test_notes();
     g_edid.clear();
     open_card();
-    test_2d(rounds);
+    test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
     g_widget = kBuzzA1;
     g_where = "Buzz A minor 1";
     open_card();
     test_2d(rounds / 3 + 1);
+    // depth and stencil in strips of 64 pixels
+    test_render_to_texture(rounds / 10 + 1);
     g_widget = kBuzzB;
     printf("%s\n", g_rig.counts().c_str());
     printf("VPRO TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
