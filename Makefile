@@ -2432,6 +2432,11 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_sgi_vpro_vpro_2d.o \
 	$(USER_DIR)/fb_sgi_vpro_vpro_3d.o \
 	$(USER_DIR)/fb_sgi_vpro_vpro_display.o \
+	$(USER_DIR)/fb_visfx.o \
+	$(USER_DIR)/fb_visfx_visfx_mem.o \
+	$(USER_DIR)/fb_visfx_visfx_2d.o \
+	$(USER_DIR)/fb_visfx_visfx_3d.o \
+	$(USER_DIR)/fb_visfx_visfx_display.o \
 	$(USER_DIR)/fb_matrox.o \
 	$(USER_DIR)/fb_matrox_mga_display.o \
 	$(USER_DIR)/fb_matrox_mga_2d.o \
@@ -2469,6 +2474,14 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_s3_virge_virge_display.o \
 	$(USER_DIR)/fb_s3_virge_virge_2d.o \
 	$(USER_DIR)/fb_s3_virge_virge_3d.o \
+	$(USER_DIR)/fb_mach64.o \
+	$(USER_DIR)/fb_mach64_mach64_display.o \
+	$(USER_DIR)/fb_mach64_mach64_2d.o \
+	$(USER_DIR)/fb_mach64_mach64_3d.o \
+	$(USER_DIR)/fb_tga.o \
+	$(USER_DIR)/fb_tga_tga_display.o \
+	$(USER_DIR)/fb_tga_tga_2d.o \
+	$(USER_DIR)/fb_tga_tga_3d.o \
 	$(USER_DIR)/fb_radeon.o \
 	$(USER_DIR)/fb_radeon_radeon_display.o \
 	$(USER_DIR)/fb_radeon_radeon_2d.o \
@@ -2678,6 +2691,14 @@ $(USER_DIR)/fb_pvr_rogue_usc.o: gpu/drivers/pvr-rogue/usc.cc gpu/drivers/pvr-rog
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
+VISFX_HDRS := $(wildcard gpu/drivers/hp-visfx/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h $(FB_DRV_H) $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS)
+$(USER_DIR)/fb_visfx.o: gpu/drivers/hp-visfx/driver.cc $(VISFX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_visfx_%.o: gpu/drivers/hp-visfx/%.cc $(VISFX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
 MATROX_HDRS := $(wildcard gpu/drivers/matrox-mga/*.h) gpu/drivers/common/firmware.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc $(MATROX_HDRS)
 	@mkdir -p $(dir $@)
@@ -2757,6 +2778,21 @@ $(USER_DIR)/fb_i128.o: gpu/drivers/number9-i128/driver.cc $(I128_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_i128_%.o: gpu/drivers/number9-i128/%.cc $(I128_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+TGA_HDRS := $(wildcard gpu/drivers/dec-tga/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_tga.o: gpu/drivers/dec-tga/driver.cc $(TGA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+$(USER_DIR)/fb_tga_%.o: gpu/drivers/dec-tga/%.cc $(TGA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+MACH64_HDRS := $(wildcard gpu/drivers/ati-mach64/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_mach64.o: gpu/drivers/ati-mach64/driver.cc $(MACH64_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_mach64_%.o: gpu/drivers/ati-mach64/%.cc $(MACH64_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
