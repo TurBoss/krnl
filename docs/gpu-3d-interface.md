@@ -415,6 +415,8 @@ with 1/w, the render state, the fragment state and the bound textures. A driver 
 - its caps.
 
 Filled triangles end within 1024 pixels of the target (`tnl::kGuard`), so that the coordinates fit the hardware. A
+rasterizer with a smaller range sets `FbDev::tnl_coord_min` and `tnl_coord_max` (screen pixels, e.g. -2047 and 2047 for
+12.4 fixed point): tnl cuts filled triangles, lines and points to it as well. A
 batch says whether it has filled polygons: the polygon stipple applies to these only. The secondary colour is a separate
 vertex colour; `tnl::color_with_spec()` adds it for cards that cannot do so after texturing.
 
@@ -505,6 +507,7 @@ are needed for geometry caching.
 | Drivers | Change |
 |---|---|
 | matrox-mga, ati-radeon, intel-i915 | old hooks become the one draw function |
+| 3dfx-voodoo | new, the one draw function only: Banshee and Voodoo3 at 16 bpp, VSA-100 at 16 and 32 bpp; colour (`color_layout`) and depth (`pipe_zs_size`, depth textures) in tiles, depth on an odd page, `set tile_zs 0` for linear depth |
 | amd-r300, amd-r600, intel-i965 | old hooks are replaced by the pipe |
 | nv-tesla, nv-fermi, amd-gcn, virtio-gpu | old hooks are removed, they have the pipe |
 | [amd-rdna](amd-rdna.md#continuing-the-driver) | Navi 23 uses the host-addressed pipe with native compute and selected graphics draws |
@@ -890,6 +893,10 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   model also reports work that does not wait for what is in a cache: 2D operations, texture reads and CPU reads.
 - `gpu/drivers/intel-i915/test/run_i915.sh`: the same for Intel Gen3. The model runs the pixel shaders and has the texture
   layouts of Mesa.
+- `gpu/drivers/3dfx-voodoo/test/run_voodoo.sh`: the same for Banshee, Voodoo3 and VSA-100. The model reads the command
+  FIFO from video memory and reports stale texel cache data, unset VSA-100 combine modes and vertices beyond 12.4. It
+  addresses colour, aux, 2D and desktop surfaces in tiled space as the spec describes it (17.3), and fails tiled bases
+  off a page.
 - `gpu/drivers/number9-i128/test/run_i128.sh`: the same for the Revolution IV. The model runs the display lists and reports
   lists that end in a triangle, CPU access to video memory while a list runs, texels that TEX_INV did not fetch, and
   2D commands with the blender on; mode set, PLL and DDC with an EDID on the model's lines.

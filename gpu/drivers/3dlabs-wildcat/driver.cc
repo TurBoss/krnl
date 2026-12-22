@@ -107,6 +107,7 @@ bool set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) {
         d.cursor_shown = false;
     }
     init_2d(d);
+    init_3d(d);
     return true;
 }
 
@@ -176,7 +177,8 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     };
     s(" units="), u(d.hw.cfg.units), s(" fb_mib="), u(d.hw.cfg.memfill >> 20), s(" tex_mib="), u(d.hw.cfg.memsize >> 20);
     s(" planes="), u(d.hw.fb96 ? 96 : 128), s(" ucode="), u(d.ucode ? d.ucode_words : 0), s(" shown="), u(d.displayed < 0 ? 9 : static_cast<uint32_t>(d.displayed));
-    s(" fills="), u(d.fills), s(" copies="), u(d.copies), s(" monos="), u(d.monos), s(" flips="), u(d.flips), s(" timeouts="), u(d.timeouts);
+    s(" fills="), u(d.fills), s(" copies="), u(d.copies), s(" monos="), u(d.monos), s(" flips="), u(d.flips), s(" tris="), u(d.tris), s(" clears="), u(d.clears);
+    s(" timeouts="), u(d.timeouts);
 }
 
 } // namespace
@@ -203,6 +205,7 @@ void init_display(Dev& d) {
     b.hw_bo_place = bo_place;
     b.hw_bo_unplace = bo_unplace;
     init_2d(d);
+    init_3d(d);
 }
 
 // EDID's preferred mode, else the firmware's, else 1280x1024 (the Linux driver's default without DDC)

@@ -236,6 +236,7 @@ else ifeq ($(ARCH),ia64)
   HAL_PLATFORM_FLAGS += -DKRNL_CMDLINE=\"$(CMDLINE)\"
 else ifeq ($(ARCH),alpha)
   PLATFORM    ?= clipper
+  ALPHA_CPU   ?= ev56
   ALPHA_PREFIX ?= /srv/t2/build/alpha-desktop-26.10-desktop-alpha-ev56-linux/TOOLCHAIN/cross/bin/alpha-t2-linux-gnu-
   CXX         := $(ALPHA_PREFIX)g++
   AS          := $(ALPHA_PREFIX)gcc
@@ -245,9 +246,9 @@ else ifeq ($(ARCH),alpha)
   BOOT_STRIP  := $(ALPHA_PREFIX)strip
   TRIPLE      := alpha-unknown-none-elf
   USER_TRIPLE := alpha-unknown-none-elf
-  ARCHFLAGS       := -mcpu=ev67 -mno-fp-regs -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
-  USER_AFLAGS     := -mcpu=ev67 -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
-  USER_PIE_AFLAGS := -mcpu=ev67 -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  ARCHFLAGS       := -mcpu=$(ALPHA_CPU) -mno-fp-regs -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_AFLAGS     := -mcpu=$(ALPHA_CPU) -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_PIE_AFLAGS := -mcpu=$(ALPHA_CPU) -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
   USER_LD     := user/user_alpha.ld
   RIVR_TARGET := alpha-krnl
   QEMU        := qemu-system-alpha
@@ -288,6 +289,11 @@ BUILD_DIR := build/$(ARCH)-$(PLATFORM)
 HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
 ifeq ($(ARCH),ppc64le)
 HAL_DIR     := hal/ppc64/$(PLATFORM)
+endif
+ifneq ($(filter alpha:164lx alpha:164sx alpha:eb164,$(ARCH):$(PLATFORM)),)
+# Compaq AlphaPC 164LX / 164SX / EB164 (EV56 + 21174 Pyxis) share the Alpha HAL.
+HAL_DIR := hal/alpha/clipper
+HAL_PLATFORM_FLAGS := -DKRNL_ALPHA_164LX
 endif
 ifeq ($(ARCH):$(PLATFORM),aarch64:pine-a64-plus)
 # The Pine A64+ uses the ARM64 HAL with an Allwinner board configuration.
@@ -1214,6 +1220,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/scsi_esp.o \
 	$(USER_DIR)/scsi_lsi.o \
 	$(USER_DIR)/scsi_aic7xxx.o \
+	$(USER_DIR)/scsi_qla1040.o \
 	$(USER_DIR)/blk_usb_msc.o \
 	$(USER_DIR)/blk_usb_uas.o \
 	$(USB_CLIENT_OBJS) \
@@ -1305,6 +1312,10 @@ $(USER_DIR)/scsi_aic7xxx.o: blk/scsi/aic7xxx.cc blk/scsi/scsi.h $(BLK_DRV_H) $(A
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
+$(USER_DIR)/scsi_qla1040.o: blk/scsi/qla1040.cc blk/scsi/scsi.h $(BLK_DRV_H) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
 $(USER_DIR)/nvme-drv.elf: blk/drivers/nvme/main.cc blk/drivers/rawblk_main.h $(USER_DIR)/blk_nvme.o $(BLK_DRV_H) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/drivers/nvme/main.cc -o $(USER_DIR)/nvme-drv.o
@@ -1326,7 +1337,7 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h blk/blk-srv/part
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(BLK_DRV_OBJS) $(USER_LIB)
 
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem tg3 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac dwmac-starfive $(USB_NET_DRVS)
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem ioc3-eth tg3 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac dwmac-starfive $(USB_NET_DRVS)
 NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_WIFI_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
@@ -2023,6 +2034,7 @@ HID_DRV_OBJS := \
 	$(USER_DIR)/hid_probe.o \
 	$(USER_DIR)/hid_ipc.o \
 	$(USER_DIR)/hid_ps2.o \
+	$(USER_DIR)/hid_ioc3_ps2.o \
 	$(USER_DIR)/hid_rk_gamepad.o \
 	$(USER_DIR)/hid_gameport.o \
 	$(USER_DIR)/hid_virtio.o \
@@ -2071,6 +2083,10 @@ $(USER_DIR)/hid_ps2.o: hid/drivers/ps2/driver.cc $(HID_DRV_H) $(ABI_HDRS) user/c
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
+$(USER_DIR)/hid_ioc3_ps2.o: hid/drivers/ioc3-ps2/driver.cc $(HID_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
+
 $(USER_DIR)/hid_virtio.o: hid/drivers/virtio-input/driver.cc $(HID_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
@@ -2102,6 +2118,7 @@ SND_DRV_OBJS := \
 	$(USER_DIR)/snd_rk817.o \
 	$(USER_DIR)/snd_hda.o \
 	$(USER_DIR)/snd_ac97.o \
+	$(USER_DIR)/snd_rad1.o \
 	$(USER_DIR)/snd_usb_audio.o \
 	$(USER_DIR)/snd_sb16.o \
 	$(USER_DIR)/snd_opl3.o \
@@ -2129,6 +2146,10 @@ $(USER_DIR)/snd_hda.o: snd/drivers/hda/driver.cc user/common/read_all.h $(SND_DR
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
 $(USER_DIR)/snd_ac97.o: snd/drivers/ac97/driver.cc $(SND_DRV_H) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(USER_DIR)/snd_rad1.o: snd/drivers/sgi-rad1/driver.cc $(SND_DRV_H) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
@@ -2398,13 +2419,15 @@ XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drive
 
 RDNA_SRCS := driver rdna_device rdna_gart rdna_cg rdna_queue rdna_fw rdna_pipe rdna_pipe3d rdna_pipe3d_draw rdna_gfx_ring rdna_graphics_cg rdna_format rdna_draw rdna_raster rdna_discovery rdna_gfx11 rdna_smu rdna_dcn
 RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
-SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display impact_2d impact_mode impact_vfc impact_ddc
+SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display impact_2d impact_mode impact_vfc impact_ddc impact_ge impact_ge_fw impact_3d
 SGI_IMPACT_OBJS := $(patsubst %,$(USER_DIR)/fb_sgi_impact_%.o,$(SGI_IMPACT_SRCS))
 
+SUN_FFB_OBJS := $(patsubst %,$(USER_DIR)/fb_sun_ffb_%.o,driver ffb_2d ffb_display ffb_3d ffb_fog afb)
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \
 	$(USER_DIR)/fb_bcm_vc4.o \
+	$(SUN_FFB_OBJS) \
 	$(USER_DIR)/fb_sunxi_de2.o \
 	$(USER_DIR)/fb_rk_vop.o \
 	$(USER_DIR)/fb_mali400.o \
@@ -2420,10 +2443,26 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_pvr_rogue_cs_data.o \
 	$(USER_DIR)/fb_pvr_rogue_pds.o \
 	$(USER_DIR)/fb_pvr_rogue_usc.o \
+	$(USER_DIR)/fb_sgi_vpro.o \
+	$(USER_DIR)/fb_sgi_vpro_vpro_vtg.o \
+	$(USER_DIR)/fb_sgi_vpro_vpro_dma.o \
+	$(USER_DIR)/fb_sgi_vpro_vpro_2d.o \
+	$(USER_DIR)/fb_sgi_vpro_vpro_3d.o \
+	$(USER_DIR)/fb_sgi_vpro_vpro_display.o \
+	$(USER_DIR)/fb_visfx.o \
+	$(USER_DIR)/fb_visfx_visfx_mem.o \
+	$(USER_DIR)/fb_visfx_visfx_2d.o \
+	$(USER_DIR)/fb_visfx_visfx_3d.o \
+	$(USER_DIR)/fb_visfx_visfx_display.o \
 	$(USER_DIR)/fb_matrox.o \
 	$(USER_DIR)/fb_matrox_mga_display.o \
 	$(USER_DIR)/fb_matrox_mga_2d.o \
 	$(USER_DIR)/fb_matrox_mga_3d.o \
+	$(USER_DIR)/fb_3dfx.o \
+	$(USER_DIR)/fb_3dfx_voodoo_display.o \
+	$(USER_DIR)/fb_3dfx_voodoo_2d.o \
+	$(USER_DIR)/fb_3dfx_voodoo_3d.o \
+	$(USER_DIR)/fb_3dfx_voodoo_tiles.o \
 	$(SGI_IMPACT_OBJS) \
 	$(USER_DIR)/fb_s3_savage.o \
 	$(USER_DIR)/fb_s3_savage_savage_display.o \
@@ -2439,6 +2478,11 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_m9x_m9x_2d.o \
 	$(USER_DIR)/fb_m9x_m9x_3d.o \
 	$(USER_DIR)/fb_m9x_m9x_shader.o \
+	$(USER_DIR)/fb_chrome9.o \
+	$(USER_DIR)/fb_chrome9_chrome9_display.o \
+	$(USER_DIR)/fb_chrome9_chrome9_2d.o \
+	$(USER_DIR)/fb_chrome9_chrome9_3d.o \
+	$(USER_DIR)/fb_chrome9_chrome9_shader.o \
 	$(USER_DIR)/fb_i128.o \
 	$(USER_DIR)/fb_i128_i128_display.o \
 	$(USER_DIR)/fb_i128_i128_2d.o \
@@ -2447,11 +2491,24 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_wildcat_wildcat_hw.o \
 	$(USER_DIR)/fb_wildcat_wildcat_engine.o \
 	$(USER_DIR)/fb_wildcat_wildcat_os.o \
+	$(USER_DIR)/fb_wildcat_wildcat_3d.o \
 	$(USER_DIR)/fb_3dlabs_glint.o \
 	$(USER_DIR)/fb_permedia.o \
 	$(USER_DIR)/fb_permedia_pm_display.o \
 	$(USER_DIR)/fb_permedia_pm_2d.o \
 	$(USER_DIR)/fb_permedia_pm_3d.o \
+	$(USER_DIR)/fb_s3_virge.o \
+	$(USER_DIR)/fb_s3_virge_virge_display.o \
+	$(USER_DIR)/fb_s3_virge_virge_2d.o \
+	$(USER_DIR)/fb_s3_virge_virge_3d.o \
+	$(USER_DIR)/fb_mach64.o \
+	$(USER_DIR)/fb_mach64_mach64_display.o \
+	$(USER_DIR)/fb_mach64_mach64_2d.o \
+	$(USER_DIR)/fb_mach64_mach64_3d.o \
+	$(USER_DIR)/fb_tga.o \
+	$(USER_DIR)/fb_tga_tga_display.o \
+	$(USER_DIR)/fb_tga_tga_2d.o \
+	$(USER_DIR)/fb_tga_tga_3d.o \
 	$(USER_DIR)/fb_radeon.o \
 	$(USER_DIR)/fb_radeon_radeon_display.o \
 	$(USER_DIR)/fb_radeon_radeon_2d.o \
@@ -2588,6 +2645,12 @@ $(USER_DIR)/fb_bcm_vc4.o: gpu/drivers/bcm-vc4/driver.cc $(FB_DRV_H) gpu/drivers/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
+SUN_FFB_HDRS := $(wildcard gpu/drivers/sun-ffb/*.h) gpu/drivers/common/firmware.h gpu/drivers/common/fixed_util.h gpu/drivers/common/tnl.h \
+	gpu/core/fixed.h gpu/core/pipe.h user/common/klog.h user/common/pci_client.h user/common/read_all.h $(FB_DRV_H) $(ABI_HDRS)
+$(USER_DIR)/fb_sun_ffb_%.o: gpu/drivers/sun-ffb/%.cc $(SUN_FFB_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
 $(USER_DIR)/fb_sunxi_de2.o: gpu/drivers/sunxi-de2/driver.cc $(FB_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
@@ -2661,6 +2724,14 @@ $(USER_DIR)/fb_pvr_rogue_usc.o: gpu/drivers/pvr-rogue/usc.cc gpu/drivers/pvr-rog
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
+VISFX_HDRS := $(wildcard gpu/drivers/hp-visfx/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h $(FB_DRV_H) $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS)
+$(USER_DIR)/fb_visfx.o: gpu/drivers/hp-visfx/driver.cc $(VISFX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_visfx_%.o: gpu/drivers/hp-visfx/%.cc $(VISFX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
 MATROX_HDRS := $(wildcard gpu/drivers/matrox-mga/*.h) gpu/drivers/common/firmware.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc $(MATROX_HDRS)
 	@mkdir -p $(dir $@)
@@ -2669,7 +2740,23 @@ $(USER_DIR)/fb_matrox_%.o: gpu/drivers/matrox-mga/%.cc $(MATROX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-SGI_IMPACT_HDRS := $(wildcard gpu/drivers/sgi-impact/*.h) gpu/drivers/sgi-common/xio.h gpu/drivers/common/tnl.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(FB_DRV_H) $(I2C_CORE_HDRS) $(ABI_HDRS) user/common/klog.h
+VPRO_HDRS := $(wildcard gpu/drivers/sgi-vpro/*.h) gpu/drivers/sgi-common/xio.h gpu/drivers/common/tnl.h gpu/drivers/common/mode.h $(FB_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/klog.h
+$(USER_DIR)/fb_sgi_vpro.o: gpu/drivers/sgi-vpro/driver.cc $(VPRO_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+$(USER_DIR)/fb_sgi_vpro_%.o: gpu/drivers/sgi-vpro/%.cc $(VPRO_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+VOODOO_HDRS := $(wildcard gpu/drivers/3dfx-voodoo/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/vga_io.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_3dfx.o: gpu/drivers/3dfx-voodoo/driver.cc $(VOODOO_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_3dfx_%.o: gpu/drivers/3dfx-voodoo/%.cc $(VOODOO_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+SGI_IMPACT_HDRS := $(wildcard gpu/drivers/sgi-impact/*.h) gpu/drivers/sgi-common/xio.h gpu/drivers/common/tnl.h gpu/drivers/common/firmware.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(FB_DRV_H) $(I2C_CORE_HDRS) $(ABI_HDRS) user/common/klog.h
 $(USER_DIR)/fb_sgi_impact_%.o: gpu/drivers/sgi-impact/%.cc $(SGI_IMPACT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
@@ -2695,6 +2782,14 @@ $(USER_DIR)/fb_s3_savage_%.o: gpu/drivers/s3-savage/%.cc $(SAVAGE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
+VIRGE_HDRS := $(wildcard gpu/drivers/s3-virge/*.h gpu/drivers/s3-common/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/mode.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_s3_virge.o: gpu/drivers/s3-virge/driver.cc $(VIRGE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_s3_virge_%.o: gpu/drivers/s3-virge/%.cc $(VIRGE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
 PARHELIA_HDRS := $(wildcard gpu/drivers/matrox-parhelia/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
 $(USER_DIR)/fb_parhelia.o: gpu/drivers/matrox-parhelia/driver.cc $(PARHELIA_HDRS)
 	@mkdir -p $(dir $@)
@@ -2711,6 +2806,14 @@ $(USER_DIR)/fb_m9x_%.o: gpu/drivers/matrox-m9x/%.cc $(M9X_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
+CHROME9_HDRS := $(wildcard gpu/drivers/via-chrome9/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_chrome9.o: gpu/drivers/via-chrome9/driver.cc $(CHROME9_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_chrome9_%.o: gpu/drivers/via-chrome9/%.cc $(CHROME9_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
 I128_HDRS := $(wildcard gpu/drivers/number9-i128/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_i128.o: gpu/drivers/number9-i128/driver.cc $(I128_HDRS)
 	@mkdir -p $(dir $@)
@@ -2718,8 +2821,23 @@ $(USER_DIR)/fb_i128.o: gpu/drivers/number9-i128/driver.cc $(I128_HDRS)
 $(USER_DIR)/fb_i128_%.o: gpu/drivers/number9-i128/%.cc $(I128_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+TGA_HDRS := $(wildcard gpu/drivers/dec-tga/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_tga.o: gpu/drivers/dec-tga/driver.cc $(TGA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+$(USER_DIR)/fb_tga_%.o: gpu/drivers/dec-tga/%.cc $(TGA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-WILDCAT_HDRS := $(wildcard gpu/drivers/3dlabs-wildcat/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/mode.h gpu/drivers/common/firmware.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+MACH64_HDRS := $(wildcard gpu/drivers/ati-mach64/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_mach64.o: gpu/drivers/ati-mach64/driver.cc $(MACH64_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_mach64_%.o: gpu/drivers/ati-mach64/%.cc $(MACH64_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+WILDCAT_HDRS := $(wildcard gpu/drivers/3dlabs-wildcat/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/core/util/sw_fmt.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/mode.h gpu/drivers/common/firmware.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_wildcat.o: gpu/drivers/3dlabs-wildcat/driver.cc $(WILDCAT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
