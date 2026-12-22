@@ -170,6 +170,10 @@ extern constinit gpu::RangeHeap g_high[2];
 extern bool g_high_ready;
 extern uint64_t g_high_bytes, g_above4g_bytes;
 extern gpu::Vec<Retiring> g_retiring;
+struct Placed {
+    uint64_t off, bytes;
+};
+extern gpu::Vec<Placed> g_placed; // VRAM ranges of BOs that the driver placed (hw_bo_place)
 extern uint32_t g_epoch;
 extern bool g_lost;
 extern constinit gpu::RangeHeap g_slab_heap;

@@ -36,6 +36,9 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendMatrox, abi::kPciDevMatroxParheliaLx2, probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxP690,        probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxM9x,         probe_matrox_m9x_pci},
+    // 3Dlabs Wildcat II 5000/5110, XVR-500 (Bobcat), Intergraph Wildcat II PCI Lite
+    {0x3D3Du, 0x07A1u, probe_3dlabs_wildcat_pci}, {0x3D3Du, 0x07A2u, probe_3dlabs_wildcat_pci},
+    {0x1091u, 0x07A0u, probe_3dlabs_wildcat_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiR100Qd,   probe_ati_radeon_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiR100Qe,   probe_ati_radeon_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiR100Qf,   probe_ati_radeon_pci},

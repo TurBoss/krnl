@@ -81,7 +81,8 @@ bool vram_take(fb::FbDev* dev, uint64_t bytes, uint64_t align, uint64_t& off) {
     const uint64_t start = dev->vram_heap_start > dev->fb_bytes ? dev->vram_heap_start : dev->fb_bytes;
     const uint64_t base = (start + 4095u) & ~uint64_t{4095};
     // The heap must never hand an unmapped optional slot to a general BO.
-    const uint64_t total = dev->hw_scanout_frame ? base + dev->scanout_count * dev->scanout_span : vram_total(dev);
+    // A driver that places BOs itself owns all of video memory
+    const uint64_t total = dev->hw_bo_place ? base : dev->hw_scanout_frame ? base + dev->scanout_count * dev->scanout_span : vram_total(dev);
     if (!g_vram_heap_end) {
         g_vram_heap_base = base;
         g_vram_heap_end = base;
@@ -204,7 +205,7 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::Pi
 
 static uint64_t high_alloc(fb::FbDev* dev, uint64_t bytes) {
     const uint64_t start = dev->high_start, end = dev->high_end;
-    if (!dev->high_write || !dev->high_read || !dev->pipe_draw || dev->hw_lost ||
+    if (!dev->high_write || !dev->high_read || (!dev->pipe_draw && !dev->draw_tris) || dev->hw_lost ||
         start < dev->vram_bytes || !start || end <= start || bytes > UINT32_MAX) return 0;
     if (!g_high_ready) {
         const uint64_t split = start > kFourGiB ? start : end < kFourGiB ? end : kFourGiB;
@@ -351,7 +352,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     const bool high_texture = want_vram && (req.flags & abi::kGemFlagTexture) &&
         !(req.flags & (abi::kGemFlagBuffer | abi::kGemFlagScanout | abi::kGemFlag2d | abi::kGemFlagShm)) &&
         !(req.x & (abi::kTexUseDepth | abi::kTexUseScanout)) && tex.samples == 1 &&
-        gpu::pipe::fmt_info(tex.fmt).kind != gpu::pipe::kDepth && !tex.driver_layout;
+        gpu::pipe::fmt_info(tex.fmt).kind != gpu::pipe::kDepth && (!tex.driver_layout || (fixed && dev->draw_tris));
     // A shader or blit can fall back to software even for sampled-only
     // textures. Prefer CPU-visible VRAM on hybrid drivers, then spill to
     // the high heap if the aperture cannot hold the allocation.
@@ -412,18 +413,42 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             return false;
         };
         for (const GemBo& o : g_gem_bos) front_taken |= o.used && o.in_vram && !o.alloc_sz;
+        // the driver's placement replaces the heap: at its offset, or system memory
+        const bool heap = !dev->hw_bo_place;
+        bool asked = false;
+        const auto color_align = [&] {
+            return color.shows && dev->scanout_align > color.align ? dev->scanout_align : color.align > 4096u ? color.align : 4096u;
+        };
+        const auto place = [&](const fb::ColorSurf* c) {
+            if (heap || asked || !want_vram || (dev->scanout_dma && !spare) || !g_placed.reserve(g_placed.size() + 1)) return false;
+            asked = true;
+            fb::BoPlace q;
+            q.kind = depth ? fb::BoKind::kDepth : c || plain_color ? fb::BoKind::kColor
+                   : (req.flags & abi::kGemFlagTexture) ? fb::BoKind::kTexture : fb::BoKind::kLinear;
+            q.width = w, q.height = h, q.pitch = c ? c->pitch : pitch, q.use = bo.use, q.scanout = flippable, q.color = c;
+            q.bytes = c ? (c->bytes + 4095u) & ~uint64_t{4095} : allocation;
+            q.align = c ? color_align() : flippable ? dev->scanout_align : 4096u;
+            if (!dev->hw_bo_place(dev, q, off)) return false;
+            if (off % q.align || off > kMaxBoBytes) {
+                if (dev->hw_bo_unplace) dev->hw_bo_unplace(dev, off, q.bytes);
+                return false;
+            }
+            (void)g_placed.push({off, q.bytes});
+            return true;
+        };
+        const auto vram_take_color = [&] {
+            return heap ? gpusrv::vram_alloc(dev, (color.bytes + 4095u) & ~uint64_t{4095}, off, color_align()) : place(&color);
+        };
         if (!dev->scanout_dma && (req.flags & abi::kGemFlagScanout) && !front_taken && bytes <= dev->fb_bytes && dev->pixels &&
             gpu::fmt2d_same_layout(fmt, dev->fmt) &&
             can_access_scanout(cctx.client_pid, cctx.client_uid)) {
             bo.in_vram = true, bo.vram_off = 0; // aliases the boot scanout, not heap-owned
             bo.flags |= abi::kGemFlagScanout, resp.caps |= abi::kDrmCapBoScanout;
-        } else if (plain_color && color_layout(dev, fmt, w, h, req.x, color) &&
-                   gpusrv::vram_alloc(dev, (color.bytes + 4095u) & ~uint64_t{4095}, off,
-                                      color.shows && dev->scanout_align > color.align ? dev->scanout_align : color.align > 4096u ? color.align : 4096u)) {
+        } else if (plain_color && color_layout(dev, fmt, w, h, req.x, color) && vram_take_color()) {
             place_color();
             gpusrv::vram_zero(dev, off, bo.alloc_sz);
         } else if (want_vram && (!dev->scanout_dma || spare) &&
-                   (gpusrv::vram_alloc(dev, allocation, off, flippable ? dev->scanout_align : 4096u) || take_extra())) {
+                   (heap ? gpusrv::vram_alloc(dev, allocation, off, flippable ? dev->scanout_align : 4096u) || take_extra() : place(nullptr))) {
             bo.in_vram = true, bo.alloc = off, bo.alloc_sz = allocation, bo.vram_off = off;
             if (is_2d) bo.flags |= abi::kGemFlagVram;
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
