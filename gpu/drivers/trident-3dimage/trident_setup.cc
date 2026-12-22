@@ -260,7 +260,8 @@ bool spec_cut(const SetupState& st, const SetupVertex v[3], const SetupVertex* p
             continue;
         }
         if (!hi) continue;
-        for (const bool above : {false, true}) {
+        for (uint32_t side = 0; side < 2; ++side) {
+            const bool above = side;
             SetupVertex p[4];
             uint32_t n = 0;
             for (uint32_t i = 0; i < 3; ++i) {
@@ -280,7 +281,8 @@ void cut(const SetupState& st, const SetupVertex v[3], const SetupVertex* planes
     auto c = [rows](const SetupVertex& p) { return rows ? p.y : p.x; };
     const float lo = minf(minf(c(v[0]), c(v[1])), c(v[2])), hi = maxf(maxf(c(v[0]), c(v[1])), c(v[2]));
     const float at = static_cast<float>(fm::floor_d((fm::ceil_d(lo - 0.5) + fm::ceil_d(hi - 0.5)) * 0.5));
-    for (const bool below : {true, false}) {
+    for (uint32_t side = 0; side < 2; ++side) {
+        const bool below = !side;
         SetupVertex p[4];
         uint32_t n = 0;
         for (uint32_t i = 0; i < 3; ++i) {

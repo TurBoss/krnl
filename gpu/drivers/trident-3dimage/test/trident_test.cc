@@ -220,7 +220,7 @@ void test_display() {
         check(!g_emu.cr[0x0c] && !g_emu.cr[0x0d] && !(g_emu.cr[fb::kCrCrtcStartHi] & 0x20) && !(g_emu.cr[fb::kCrHiOrd] & 7), "depth %u: start 0", depth);
         uint32_t pal_bad = 0;
         for (uint32_t p = 0; p < 256; ++p) {
-            const uint32_t want = depth == 8 ? fb::rgb332_palette(p) : p * 0x010101u;
+            const uint32_t want = fb::dac_ramp(depth, p);
             pal_bad += g_emu.pal[p][0] != (want >> 18 & 63) || g_emu.pal[p][1] != (want >> 10 & 63) || g_emu.pal[p][2] != (want >> 2 & 63);
         }
         check(!pal_bad, "depth %u: %u palette entries", depth, pal_bad);

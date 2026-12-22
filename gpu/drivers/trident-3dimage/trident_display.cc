@@ -32,12 +32,12 @@ void read_edid(TrDev* d) {
     d->base.edid_data = d->edid.data(), d->base.edid_len = d->edid.size();
 }
 
-// The RGB332 TrueColor ramps at 8 bits per pixel, else identity; 6 bit DAC
+// The TrueColor ramps of the screen depth; 6 bit DAC
 void load_palette(const vga::Io& io, uint32_t depth) {
     io.wr(vga::kPelMask, 0xff);
     io.wr(vga::kDacWIdx, 0);
     for (uint32_t i = 0; i < 256; ++i) {
-        const uint32_t c = depth == 8 ? rgb332_palette(i) : i * 0x010101u;
+        const uint32_t c = dac_ramp(depth, i);
         io.wr(vga::kDacData, static_cast<uint8_t>(c >> 18 & 0x3f));
         io.wr(vga::kDacData, static_cast<uint8_t>(c >> 10 & 0x3f));
         io.wr(vga::kDacData, static_cast<uint8_t>(c >> 2 & 0x3f));
