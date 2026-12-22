@@ -397,9 +397,8 @@ void init_unit(TexStage& ts, uint32_t un) {
     if (is3d && depth > maxdim) maxdim = depth;
     while (maxdim >> possible) ++possible;
     u.base = mem_at(ts.vram, t.mem.vram), u.tex = t, u.samp = b.samp;
-    // The border has the components of the format, as texels do
     const pipe::FmtInfo& fi = pipe::fmt_info(t.fmt);
-    for (uint32_t c = fi.kind == pipe::kDepth ? 1 : fi.comps; c < 4; ++c) u.samp.border[c] = c == 3 ? 1.0f : 0.0f;
+    pipe::fmt_border(t.fmt, u.samp.border, u.samp.border);
     u.levels = t.levels ? (t.levels < possible ? t.levels : possible) : 1;
     for (uint32_t l = 0; l < u.levels; ++l) {
         TexLevel& lv = u.lv[l];
