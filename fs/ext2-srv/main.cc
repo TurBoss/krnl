@@ -22,7 +22,7 @@ using abi::wr_le16;
 using abi::wr_le32;
 
 // Fallback in-memory ext2 disk for non-VirtIO targets (ppc/mips64) when LBA 2048 has no ext2 superblock.
-constexpr uint32_t kMemDiskBlocks = 128; // 128 KiB built-in fallback (mapped lazily only if needed)
+constexpr uint32_t kMemDiskBlocks = 4096; // 4 MiB built-in fallback (mapped lazily only if needed)
 uint8_t* g_mem_disk = nullptr;
 uint8_t* g_tftp_disk = nullptr;
 size_t g_tftp_disk_bytes = 0; // the size of the downloaded image
@@ -1582,19 +1582,16 @@ struct Ext2Fs {
 
     void format_mem_fallback() {
         if (!g_mem_disk) {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-            const uintptr_t mva = 0x0000001000200000ULL;
-#else
-            const uintptr_t mva = 0x10200000U;
-#endif
-            abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, mva, kMemDiskBlocks * 1024u,
+            uint64_t mva = 0;
+            abi::Sqe msq = usr::make_sqe(abi::OpCode::kMap, 0, 0, kMemDiskBlocks * 1024u,
                                          abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 314);
-            if (usr::ring_call(*ring, msq) != 0) return;
-            g_mem_disk = reinterpret_cast<uint8_t*>(mva);
+            msq.aux[0] = reinterpret_cast<uintptr_t>(&mva);
+            if (usr::ring_call(*ring, msq) != 0 || mva == 0) return;
+            g_mem_disk = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(mva));
         }
         g_use_mem_disk = true;
         for (size_t i = 0; i < kMemDiskBlocks * 1024u; ++i) g_mem_disk[i] = 0;
-        // Build a valid 128-block (128 KiB, 1 KiB block size) ext2 rev 1 filesystem in g_mem_disk:
+        // Build a valid 4 MiB (4096 blocks of 1 KiB) ext2 rev 1 filesystem in g_mem_disk:
         // Block 1: superblock, Block 2: group desc, Block 3: block bitmap, Block 4: inode bitmap,
         // Blocks 5..8: inode table (32 inodes x 128B), Block 9: root dir, Block 10: /etc dir, Block 11: /etc/hello.txt
         uint8_t* sb = g_mem_disk + 1024;
