@@ -35,7 +35,7 @@ bool surface(const FbDev* dev, const pipe::Surface& s, uint32_t& off, uint32_t& 
     } else {
         pipe::Texture t;
         t.target = s.target, t.fmt = s.fmt, t.width = s.tex_width, t.height = s.tex_height, t.levels = s.levels;
-        off = static_cast<uint32_t>(s.mem.vram) + level_offset(t, s.level), pitch_px = level_dim(t.width, s.level);
+        off = static_cast<uint32_t>(s.mem.vram) + packed_level_offset(t, s.level), pitch_px = mip_dim(t.width, s.level);
     }
     return !(off & 7u) && pitch_px && !(pitch_px & 7u) && pitch_px <= kMaxPitch && s.height <= kMaxHeight && s.width <= pitch_px &&
            off + uint64_t{pitch_px} * s.height * cpp <= dev->vram_bytes;
@@ -64,7 +64,7 @@ uint32_t texture_regs(const FbDev* dev, const pipe::TexBinding& tb, bool primary
     const pipe::Texture& t = tb.tex;
     const pipe::Sampler& s = tb.samp;
     const uint32_t base = t.base_level < t.levels ? t.base_level : t.levels - 1u;
-    const uint32_t lw = log2_floor(level_dim(t.width, base)), lh = log2_floor(level_dim(t.height, base)), max_log2 = lw > lh ? lw : lh;
+    const uint32_t lw = log2_floor(mip_dim(t.width, base)), lh = log2_floor(mip_dim(t.height, base)), max_log2 = lw > lh ? lw : lh;
     const uint32_t last = t.max_level < t.levels - 1u ? t.max_level : t.levels - 1u;
     const uint32_t have = last >= base ? last - base + 1u : 1u;
     f.min_lin = s.min == abi::PipeFilter::kLinear, f.mag_lin = s.mag == abi::PipeFilter::kLinear;
@@ -90,9 +90,9 @@ uint32_t texture_regs(const FbDev* dev, const pipe::TexBinding& tb, bool primary
     const uint32_t at = static_cast<uint32_t>(t.mem.vram);
     for (uint32_t i = 0; off && i < kTexLevels; ++i) {
         const uint32_t level = i > max_log2 ? 0u : max_log2 - i;
-        off[i] = at + level_offset(t, base + (mip ? level : 0u));
+        off[i] = at + packed_level_offset(t, base + (mip ? level : 0u));
     }
-    return at + level_offset(t, base);
+    return at + packed_level_offset(t, base);
 }
 
 // False: nothing to draw, or with `failed` set nothing the hardware can do
@@ -155,7 +155,7 @@ bool prepare(Mach64Dev* m, const pipe::State& st, const tnl::Batch& b, Draw& d, 
     for (uint32_t u = 0; u < abi::kPipeFixedUnits; ++u) {
         if (!(units >> u & 1u)) continue;
         const pipe::Texture& t = st.tex[1][u].tex;
-        if (!texture_ok(t) || (t.mem.vram & 7u) || t.mem.vram + level_offset(t, t.levels) > dev->vram_bytes) {
+        if (!texture_ok(t) || (t.mem.vram & 7u) || t.mem.vram + packed_level_offset(t, t.levels) > dev->vram_bytes) {
             note(dev, "texture of this size or format");
             continue;
         }
@@ -320,13 +320,13 @@ uint64_t pipe_tex_size(FbDev*, const pipe::Texture& t) {
     const bool flat = t.target == PipeTexTarget::k2D || t.target == PipeTexTarget::k1D;
     if (!flat || t.depth != 1 || t.samples > 1 || t.width > kMaxPitch || t.height > kMaxHeight) return 0;
     if (!tex_format(t.fmt) && t.fmt != PipeFmt::kZ16Unorm) return 0;
-    if (texture_ok(t)) return level_offset(t, t.levels);
-    return t.levels == 1 ? level_offset(t, 1) : 0; // other sizes are render targets only
+    if (texture_ok(t)) return packed_level_offset(t, t.levels);
+    return t.levels == 1 ? packed_level_offset(t, 1) : 0; // other sizes are render targets only
 }
 
 bool tex_rows(Mach64Dev* m, const pipe::Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t* data, bool write) {
-    const uint32_t cpp = pipe::fmt_info(t.fmt).bytes, pitch = level_dim(t.width, level) * cpp, row = w * cpp;
-    const uint64_t at = t.mem.vram + level_offset(t, level);
+    const uint32_t cpp = pipe::fmt_info(t.fmt).bytes, pitch = mip_dim(t.width, level) * cpp, row = w * cpp;
+    const uint64_t at = t.mem.vram + packed_level_offset(t, level);
     if (!h || !w) return true;
     if (at + uint64_t{y + h - 1u} * pitch + x * cpp + row > m->base.vram_bytes) return false;
     for (uint32_t j = 0; j < h; ++j, data += row) vram_bytes(m, static_cast<uint32_t>(at + uint64_t{y + j} * pitch + x * cpp), data, row, write);

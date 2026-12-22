@@ -203,7 +203,7 @@ bool texture_desc(const fb::FbDev* dev, const abi::DrmReq& req, const gpusrv::Pi
     return bytes && bytes <= kMaxBoBytes;
 }
 
-static uint64_t high_alloc(fb::FbDev* dev, uint64_t bytes) {
+static uint64_t high_alloc(fb::FbDev* dev, uint64_t bytes, uint64_t align = 4096) {
     const uint64_t start = dev->high_start, end = dev->high_end;
     if (!dev->high_write || !dev->high_read || (!dev->pipe_draw && !dev->draw_tris) || dev->hw_lost ||
         start < dev->vram_bytes || !start || end <= start || bytes > UINT32_MAX) return 0;
@@ -214,8 +214,8 @@ static uint64_t high_alloc(fb::FbDev* dev, uint64_t bytes) {
         g_high_ready = true;
     }
     auto take = [&] {
-        const uint64_t upper = g_high[1].alloc(bytes);
-        return upper ? upper : g_high[0].alloc(bytes);
+        const uint64_t upper = g_high[1].alloc(bytes, align);
+        return upper ? upper : g_high[0].alloc(bytes, align);
     };
     vram_reap(dev, false);
     uint64_t off = take();
@@ -242,6 +242,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     abi::Fmt2d fmt = abi::Fmt2d::kNative;
     uint32_t mip_rel[abi::kMaxTexLevels - 1]{};
     gpu::pipe::Texture tex;
+    uint64_t layout_align = 4096; // of textures and depth in the driver's layout
     resp.status = abi::kErrInval;
     // Uses hint the layout of textures and of the colour and depth buffers clients draw to and flip
     const bool hinted = (req.flags & abi::kGemFlagTexture) ||
@@ -252,7 +253,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         bytes = req.width, w = req.width, h = 1, bpp = 8, pitch = req.width;
         if (!bytes || bytes > kMaxBoBytes) return;
     } else if (req.flags & abi::kGemFlagTexture) {
-        if (!texture_desc(dev, req, cctx.pipe, tex, bytes)) return;
+        if (!texture_desc(dev, req, cctx.pipe, tex, bytes) || !(layout_align = gpusrv::layout_align(dev, tex))) return;
         w = tex.width, h = tex.height;
         bpp = gpu::pipe::fmt_info(tex.fmt).bytes * 8u;
         pitch = gpu::pipe::fmt_info(tex.fmt).compressed ? 0u : gpu::pipe::linear_pitch(tex, 0);
@@ -312,6 +313,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             const uint64_t zb = dev->draw_fixed && dev->pipe_zs_size ? dev->pipe_zs_size(dev, depth_fmt, w, h, pitch)
                 : gpusrv::zs_layout_bytes(dev, depth_fmt, w, h, pitch, cctx.pipe);
             if (zb > bytes) bytes = zb;
+            if (zb && !(layout_align = gpusrv::zs_layout_align(dev, depth_fmt, w, h, pitch))) return;
         }
         if (bytes > kMaxBoBytes) return;
         if (!is_depth_bo)
@@ -370,14 +372,15 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         bo.shared = true, bo.shm_id = s.shm_id, bo.alloc = bo.vram_off = s.off, bo.alloc_sz = s.bytes;
         bo.in_vram = bo.sys = s.off != 0;
         bo.pixels = reinterpret_cast<volatile uint32_t*>(s.cpu);
-    } else if (uint8_t* cpu = nullptr; sys_texture && sys_take(ring, dev, aligned, sys_off, cpu)) {
+    } else if (uint8_t* cpu = nullptr; sys_texture && sys_take(ring, dev, aligned, sys_off, cpu) &&
+                                       (!(sys_off & (layout_align - 1u)) || (dev->hw_sys_give(dev, sys_off), false))) {
         bo.in_vram = bo.sys = true, bo.alloc = bo.vram_off = sys_off, bo.alloc_sz = aligned;
         bo.pixels = reinterpret_cast<volatile uint32_t*>(cpu);
-    } else if (high_texture && hybrid && !dev->scanout_dma && gpusrv::vram_alloc(dev, aligned, visible, 4096u)) {
+    } else if (high_texture && hybrid && !dev->scanout_dma && gpusrv::vram_alloc(dev, aligned, visible, layout_align)) {
         bo.in_vram = true, bo.alloc = bo.vram_off = visible, bo.alloc_sz = aligned;
         bo.pixels = dev->pixels + visible / 4u;
         gpusrv::vram_zero(dev, visible, aligned);
-    } else if (const uint64_t addr = high_texture ? high_alloc(dev, aligned) : 0) {
+    } else if (const uint64_t addr = high_texture ? high_alloc(dev, aligned, layout_align) : 0) {
         if (!dev->high_write(dev, addr, nullptr, static_cast<uint32_t>(aligned))) {
             gpu_release(dev, addr, aligned, false, 0);
             resp.status = abi::kErrIo;
@@ -421,6 +424,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         for (const GemBo& o : g_gem_bos) front_taken |= o.used && o.in_vram && !o.alloc_sz;
         // the driver's placement replaces the heap: at its offset, or system memory
         const bool heap = !dev->hw_bo_place;
+        const auto with_layout = [&](uint64_t a) { return layout_align > 4096u && layout_align > a ? layout_align : a; };
         bool asked = false;
         const auto color_align = [&] {
             return color.shows && dev->scanout_align > color.align ? dev->scanout_align : color.align > 4096u ? color.align : 4096u;
@@ -433,7 +437,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
                    : (req.flags & abi::kGemFlagTexture) ? fb::BoKind::kTexture : fb::BoKind::kLinear;
             q.width = w, q.height = h, q.pitch = c ? c->pitch : pitch, q.use = bo.use, q.scanout = flippable, q.color = c;
             q.bytes = c ? (c->bytes + 4095u) & ~uint64_t{4095} : allocation;
-            q.align = c ? color_align() : flippable ? dev->scanout_align : 4096u;
+            q.align = c ? color_align() : with_layout(flippable ? dev->scanout_align : 4096u);
             if (!dev->hw_bo_place(dev, q, off)) return false;
             if (off % q.align || off > kMaxBoBytes) {
                 if (dev->hw_bo_unplace) dev->hw_bo_unplace(dev, off, q.bytes);
@@ -447,7 +451,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         const bool zs_high = dev->zs_high && want_vram && zs && tex.samples <= 1 && !dev->scanout_dma &&
                              !(req.flags & (abi::kGemFlagBuffer | abi::kGemFlagScanout | abi::kGemFlagShm));
         const bool zs_placed = zs_high && !heap && place(nullptr);
-        const uint64_t zs_addr = zs_high && !zs_placed ? high_alloc(dev, aligned) : 0;
+        const uint64_t zs_addr = zs_high && !zs_placed ? high_alloc(dev, aligned, layout_align) : 0;
         if (zs_addr && !dev->high_write(dev, zs_addr, nullptr, static_cast<uint32_t>(aligned))) {
             gpu_release(dev, zs_addr, aligned, false, 0);
             resp.status = abi::kErrIo;
@@ -468,7 +472,8 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             place_color();
             gpusrv::vram_zero(dev, off, bo.alloc_sz);
         } else if (want_vram && (!dev->scanout_dma || spare) &&
-                   (heap ? gpusrv::vram_alloc(dev, allocation, off, flippable ? dev->scanout_align : 4096u) || take_extra() : zs_placed || place(nullptr))) {
+                   (heap ? gpusrv::vram_alloc(dev, allocation, off, with_layout(flippable ? dev->scanout_align : 4096u)) || take_extra()
+                         : zs_placed || place(nullptr))) {
             bo.in_vram = true, bo.alloc = off, bo.alloc_sz = allocation, bo.vram_off = off;
             if (is_2d) bo.flags |= abi::kGemFlagVram;
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
@@ -476,7 +481,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         } else if (plain_color && !(req.flags & abi::kGemFlagScanout) && color_sys_take(ring, dev, fmt, w, h, req.x, color, off)) {
             place_color(), bo.sys = true, warn_full(bo.alloc_sz);
         } else if (uint8_t* cpu = nullptr; want_vram && (pipe_bo || depth || (plain_color && !(req.flags & abi::kGemFlagScanout))) &&
-                   sys_take(ring, dev, aligned, off, cpu)) {
+                   sys_take(ring, dev, aligned, off, cpu) && (!(off & (layout_align - 1u)) || (dev->hw_sys_give(dev, off), false))) {
             warn_full(aligned);
             bo.in_vram = bo.sys = true, bo.alloc = bo.vram_off = off, bo.alloc_sz = aligned;
             bo.pixels = reinterpret_cast<volatile uint32_t*>(cpu);

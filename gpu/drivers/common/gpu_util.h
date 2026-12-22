@@ -48,6 +48,35 @@ inline void mmio_w32(uintptr_t base, uintptr_t reg, uint32_t val) {
 
 inline uint8_t mmio_r8(uintptr_t base, uintptr_t reg) { return *reinterpret_cast<volatile uint8_t*>(base + reg); }
 
+// Bytes of a linear aperture that swaps in units of `unit` bytes (2 or 4, 0: none) on big-endian hosts: whole units
+// are read and written so that memory holds the little-endian bytes
+inline void aperture_bytes(volatile uint8_t* base, uint32_t unit, uint32_t at, uint8_t* data, uint32_t n, bool write) {
+    if (unit != 2u && unit != 4u) {
+        for (uint32_t i = 0; i < n; ++i) {
+            if (write) base[at + i] = data[i];
+            else data[i] = base[at + i];
+        }
+        return;
+    }
+    while (n) {
+        const uint32_t k = at & (unit - 1u), part = n < unit - k ? n : unit - k;
+        uint8_t b[4] = {};
+        volatile uint8_t* p = base + (at - k);
+        if (unit == 4u) {
+            volatile uint32_t& w = *reinterpret_cast<volatile uint32_t*>(p);
+            if (!write || part < 4u) abi::wr_le32(b, w);
+            __builtin_memcpy(write ? b + k : data, write ? data : b + k, part);
+            if (write) w = abi::rd_le32(b);
+        } else {
+            volatile uint16_t& w = *reinterpret_cast<volatile uint16_t*>(p);
+            if (!write || part < 2u) abi::wr_le16(b, w);
+            __builtin_memcpy(write ? b + k : data, write ? data : b + k, part);
+            if (write) w = abi::rd_le16(b);
+        }
+        at += part, data += part, n -= part;
+    }
+}
+
 inline uint32_t f2u(float f) {
     union {
         float fv;
