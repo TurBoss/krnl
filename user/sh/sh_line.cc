@@ -354,9 +354,7 @@ uint32_t parse_u32(const char* s) {
         if (io(abi::OpCode::kRead, cfd, 16) <= 0) continue;
         const uint32_t cid = parse_u32(shm_buf + 2560);
         char path[32];
-        size_t p = usr::append_str(path, 0, "/dev/net/tcp/");
-        p = usr::append_uint(path, p, cid);
-        path[usr::append_str(path, p, "/ctl")] = '\0';
+        (void)usr::fmt_buf(path, "/dev/net/tcp/%u/ctl", cid);
         const int32_t ctl_fd = open_retry(ring, path, abi::kOpenWrite);
         if (ctl_fd >= 0) {
             static constexpr char kConn[] = "connect 127.0.0.1!2324";
@@ -364,7 +362,7 @@ uint32_t parse_u32(const char* s) {
                                                       reinterpret_cast<uintptr_t>(kConn), sizeof(kConn) - 1, 0, 178));
             usr::close(ring, ctl_fd);
         }
-        path[usr::append_str(path, p, "/data")] = '\0';
+        (void)usr::fmt_buf(path, "/dev/net/tcp/%u/data", cid);
         dfd = open_retry(ring, path, abi::kOpenRead | abi::kOpenWrite);
     }
 
@@ -390,7 +388,7 @@ uint32_t parse_u32(const char* s) {
     // How often rshd ran, read from its status
     auto switches = [&]() {
         char path[48];
-        path[usr::append_str(path, usr::append_uint(path, usr::append_str(path, 0, "/proc/"), static_cast<uint32_t>(tid)), "/status")] = '\0';
+        (void)usr::fmt_buf(path, "/proc/%u/status", static_cast<unsigned>(tid));
         static char status[512];
         const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
         const int32_t n = fd >= 0 ? usr::p9_read(ring, fd, status, sizeof(status) - 1) : -1;
@@ -435,20 +433,14 @@ uint32_t parse_u32(const char* s) {
     drop();
     const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
     char out[256];
-    size_t pos = usr::append_str(out, 0, (ok && rc == 0) ? "[sh] rshd_pty OK (rx=" : "[sh] rshd_pty FAIL (rx=");
-    pos = usr::append_str(out, pos, got);
+    size_t pos = usr::fmt_buf(out, "[sh] rshd_pty %s (rx=%s", (ok && rc == 0) ? "OK" : "FAIL", got);
     if (!ok) {
-        pos = usr::append_str(out, pos, " stage=");
-        pos = usr::append_str(out, pos, stage);
-        pos = usr::append_str(out, pos, " tail=");
-        for (size_t k = (rx_len > 120) ? rx_len - 120 : 0; k < rx_len; ++k) {
+        pos = usr::fmt_append(out, pos, " stage=%s tail=", stage);
+        for (size_t k = (rx_len > 120) ? rx_len - 120 : 0; k < rx_len && pos + 16 < sizeof(out); ++k) {
             out[pos++] = (static_cast<uint8_t>(rx[k]) >= 0x20 && static_cast<uint8_t>(rx[k]) < 0x7F) ? rx[k] : '.';
         }
     }
-    pos = usr::append_str(out, pos, " exit=");
-    pos = usr::append_uint(out, pos, static_cast<uint64_t>(rc >= 0 ? rc : 99));
-    pos = usr::append_str(out, pos, ")\n");
-    out[pos] = '\0';
+    (void)usr::fmt_append(out, pos, " exit=%u)\n", static_cast<unsigned>(rc >= 0 ? rc : 99));
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
@@ -513,15 +505,10 @@ uint32_t parse_u32(const char* s) {
     const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
 
     char out[96];
-    size_t pos = 0;
     const bool ok = (str_contains(rbuf, "epoch=") && str_contains(rbuf, "UTC") &&
                      date_str[0] == '2' && date_str[1] == '0' && rc == 142);
-    pos = usr::append_str(out, pos, ok ? "[sh] rtc_alarm OK (date=" : "[sh] rtc_alarm FAIL (date=");
-    pos = usr::append_str(out, pos, date_str);
-    pos = usr::append_str(out, pos, " alarm_exit=");
-    pos = usr::append_uint(out, pos, static_cast<uint64_t>(rc >= 0 ? rc : 99));
-    pos = usr::append_str(out, pos, ")\n");
-    out[pos] = '\0';
+    (void)usr::fmt_buf(out, "[sh] rtc_alarm %s (date=%s alarm_exit=%u)\n",
+                       ok ? "OK" : "FAIL", date_str, static_cast<unsigned>(rc >= 0 ? rc : 99));
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
@@ -533,12 +520,8 @@ uint32_t parse_u32(const char* s) {
                                                            sizeof(kMod) - 1, 21u, 194));
     const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
     char out[64];
-    size_t pos = usr::append_str(out, 0, rc == 0 ? "[sh] cons_burst OK (refused=0)\n" : "[sh] cons_burst FAIL (refused=");
-    if (rc != 0) {
-        pos = usr::append_uint(out, pos, static_cast<uint64_t>(rc >= 0 ? rc : 999));
-        pos = usr::append_str(out, pos, ")\n");
-    }
-    out[pos] = '\0';
+    (void)usr::fmt_buf(out, "[sh] cons_burst %s (refused=%u)\n",
+                       rc == 0 ? "OK" : "FAIL", static_cast<unsigned>(rc >= 0 ? rc : 999));
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
@@ -585,19 +568,10 @@ uint32_t parse_u32(const char* s) {
     const uint32_t after = read_cow_faults(ring);
     const uint32_t delta = (after >= before) ? (after - before) : 0;
     char out[96];
-    size_t pos = 0;
-    if (rc == 0 && delta >= 2) {
-        pos = usr::append_str(out, pos, "[sh] cow_fork OK (faults=");
-        pos = usr::append_uint(out, pos, delta);
-        pos = usr::append_str(out, pos, " exit=0)\n");
-    } else {
-        pos = usr::append_str(out, pos, "[sh] cow_fork FAIL (faults=");
-        pos = usr::append_uint(out, pos, delta);
-        pos = usr::append_str(out, pos, " exit=");
-        pos = usr::append_uint(out, pos, static_cast<uint64_t>(rc >= 0 ? rc : 99));
-        pos = usr::append_str(out, pos, ")\n");
-    }
-    out[pos] = '\0';
+    (void)usr::fmt_buf(out, "[sh] cow_fork %s (faults=%llu exit=%u)\n",
+                       (rc == 0 && delta >= 2) ? "OK" : "FAIL",
+                       static_cast<unsigned long long>(delta),
+                       static_cast<unsigned>(rc >= 0 ? rc : 99));
     sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
@@ -682,9 +656,7 @@ int32_t list_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm
     size_t pos = usr::append_str(line, 0, prefix);
     const int32_t n = read_listing(ring, shm_id, shm_buf, path, line + pos, kListingBytes);
     if (n < 0) {
-        pos = usr::append_str(line, pos, "ls: ");
-        pos = usr::append_str(line, pos, path);
-        pos = usr::append_str(line, pos, n == abi::kErrNoEnt ? ": ENOENT" : ": cannot read directory");
+        pos = usr::fmt_append(line, pos, "ls: %s: %s", path, n == abi::kErrNoEnt ? "ENOENT" : "cannot read directory");
     } else {
         const size_t end = pos + static_cast<size_t>(n);
         for (size_t i = pos; i < end; ++i) {
@@ -720,11 +692,7 @@ bool cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
 #endif
     if (fd < 0) {
         char line[192];
-        size_t pos = 0;
-        pos = usr::append_str(line, pos, "[sh] cat: ");
-        pos = usr::append_str(line, pos, path);
-        pos = usr::append_str(line, pos, ": ENOENT\n");
-        line[pos] = '\0';
+        (void)usr::fmt_buf(line, "[sh] cat: %s: ENOENT\n", path);
         sh_print(ring, cons_fd, shm_id, shm_buf, line);
         return false;
     }
@@ -937,11 +905,8 @@ static void add_completion(usr::Vec<char>& matches, const char* name, size_t siz
         rline.p[rp] = '\0';
         sh_print(ring, cons_fd, shm_id, shm_buf, rline.p);
         if (cur < len) {
-            char mv[16]{};
-            size_t mp = usr::append_str(mv, 0, "\x1b[");
-            mp = usr::append_uint(mv, mp, static_cast<uint64_t>(len - cur));
-            mv[mp++] = 'D';
-            mv[mp] = '\0';
+            char mv[16];
+            (void)usr::fmt_buf(mv, "\x1b[%zuD", len - cur);
             sh_print(ring, cons_fd, shm_id, shm_buf, mv);
         }
     };
@@ -1229,9 +1194,8 @@ static void add_completion(usr::Vec<char>& matches, const char* name, size_t siz
     if (!g_ctl_path || g_ctl_path[0] == '\0') return;
     const int32_t cfd = open_retry(ring, g_ctl_path, abi::kOpenWrite);
     if (cfd < 0) return;
-    char msg[24]{};
-    size_t mp = usr::append_str(msg, 0, "fg ");
-    mp = usr::append_uint(msg, mp, static_cast<uint64_t>(pid > 0 ? pid : 0));
+    char msg[24];
+    const size_t mp = usr::fmt_buf(msg, "fg %u", static_cast<unsigned>(pid > 0 ? pid : 0));
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(cfd),
                                        reinterpret_cast<uintptr_t>(msg), static_cast<uint32_t>(mp), 0, 252));
     usr::close(ring, cfd);

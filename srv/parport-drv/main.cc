@@ -73,25 +73,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 status = static_cast<uint32_t>(abi::kErrInval);
             } else {
                 char st[128];
-                size_t pos = 0;
                 const uint8_t sr = parport::status(lp0);
-                static constexpr char kHex[] = "0123456789abcdef";
-                pos = usr::append_str(st, pos, "port=0x");
-                st[pos++] = kHex[(lp0.io_base >> 8) & 0xFu];
-                st[pos++] = kHex[(lp0.io_base >> 4) & 0xFu];
-                st[pos++] = kHex[lp0.io_base & 0xFu];
-                pos = usr::append_str(st, pos, " present=1 status=0x");
-                st[pos++] = kHex[(sr >> 4) & 0xFu];
-                st[pos++] = kHex[sr & 0xFu];
-                pos = usr::append_str(st, pos, " busy=");
-                pos = usr::append_uint(st, pos, (sr & parport::kStatNotBusy) ? 0u : 1u);
-                pos = usr::append_str(st, pos, " paperout=");
-                pos = usr::append_uint(st, pos, (sr & parport::kStatPaperOut) ? 1u : 0u);
-                pos = usr::append_str(st, pos, " select=");
-                pos = usr::append_uint(st, pos, (sr & parport::kStatSelect) ? 1u : 0u);
-                pos = usr::append_str(st, pos, " tx=");
-                pos = usr::append_uint(st, pos, lp0.tx_bytes);
-                st[pos++] = '\n';
+                const size_t pos = usr::fmt_buf(
+                    st, "port=0x%03x present=1 status=0x%02x busy=%u paperout=%u select=%u tx=%llu\n",
+                    static_cast<unsigned>(lp0.io_base), static_cast<unsigned>(sr),
+                    (sr & parport::kStatNotBusy) ? 0u : 1u,
+                    (sr & parport::kStatPaperOut) ? 1u : 0u,
+                    (sr & parport::kStatSelect) ? 1u : 0u,
+                    static_cast<unsigned long long>(lp0.tx_bytes));
                 const size_t n = pos < msg.len ? pos : msg.len;
                 for (size_t i = 0; i < n; ++i) client_page[msg.shm_offset + i] = st[i];
                 if (n < msg.len) client_page[msg.shm_offset + n] = '\0';

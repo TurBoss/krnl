@@ -93,15 +93,6 @@ bool parse_hex_byte(const char* s, size_t len, size_t* pos, uint8_t* out) {
     return true;
 }
 
-size_t append_hex(char* out, size_t p, uint32_t v) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    char tmp[8];
-    unsigned n = 0;
-    do { tmp[n++] = kHex[v & 0xFu]; v >>= 4; } while (v);
-    while (n) out[p++] = tmp[--n];
-    return p;
-}
-
 bool starts_with(const char* s, size_t len, const char* pre) {
     size_t i = 0;
     while (pre[i] != '\0') {
@@ -286,84 +277,47 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_code = static_cast<int32_t>(n);
             } else if (ep == ep_js && gp && buf) {
                 if (gp->poll) gp->poll(gp, sink);
-                char out[128]{};
-                size_t p = usr::append_str(out, 0, "drv=");
-                p = usr::append_str(out, p, gp->name ? gp->name : "gameport");
-                p = usr::append_str(out, p, " io=0x");
-                p = append_hex(out, p, gp->io_port);
-                p = usr::append_str(out, p, " btn=0x");
-                p = append_hex(out, p, gp->buttons);
-                p = usr::append_str(out, p, " x1=");
-                p = usr::append_uint(out, p, gp->axes[0]);
-                p = usr::append_str(out, p, " y1=");
-                p = usr::append_uint(out, p, gp->axes[1]);
-                p = usr::append_str(out, p, " x2=");
-                p = usr::append_uint(out, p, gp->axes[2]);
-                p = usr::append_str(out, p, " y2=");
-                p = usr::append_uint(out, p, gp->axes[3]);
-                p = usr::append_str(out, p, "\n");
+                char out[128];
+                const size_t p = usr::fmt_buf(
+                    out, "drv=%s io=0x%x btn=0x%x x1=%u y1=%u x2=%u y2=%u\n",
+                    gp->name ? gp->name : "gameport", static_cast<unsigned>(gp->io_port),
+                    static_cast<unsigned>(gp->buttons), static_cast<unsigned>(gp->axes[0]),
+                    static_cast<unsigned>(gp->axes[1]), static_cast<unsigned>(gp->axes[2]),
+                    static_cast<unsigned>(gp->axes[3]));
                 reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
             } else if (ep == ep_ctl && buf) {
-                char out[640]{};
-                size_t p = usr::append_str(out, 0, "drv=");
-                p = usr::append_str(out, p, (drv && drv->name) ? drv->name : "none");
-                p = usr::append_str(out, p, " hw=");
-                p = usr::append_uint(out, p, (drv && drv->hw_present) ? 1u : 0u);
-                p = usr::append_str(out, p, " kbd_q=");
-                p = usr::append_uint(out, p, static_cast<uint32_t>(state.kbd.count()));
-                p = usr::append_str(out, p, " mouse_q=");
-                p = usr::append_uint(out, p, static_cast<uint32_t>(state.mouse.count()));
+                char out[640];
+                size_t p = usr::fmt_buf(
+                    out, "drv=%s hw=%u kbd_q=%u mouse_q=%u",
+                    (drv && drv->name) ? drv->name : "none",
+                    (drv && drv->hw_present) ? 1u : 0u,
+                    static_cast<unsigned>(state.kbd.count()),
+                    static_cast<unsigned>(state.mouse.count()));
                 if (drv && drv->ps2_aux) {
-                    p = usr::append_str(out, p, " aux_ack=");
-                    p = usr::append_uint(out, p, drv->ps2_aux->ack);
-                    p = usr::append_str(out, p, " aux_packets=");
-                    p = usr::append_uint(out, p, drv->ps2_aux->packets);
-                    p = usr::append_str(out, p, " aux_stream_ack=");
-                    p = usr::append_uint(out, p, drv->ps2_aux->stream_ack);
-                    p = usr::append_str(out, p, " aux_bytes=");
-                    p = usr::append_uint(out, p, drv->ps2_aux->bytes);
-                    p = usr::append_str(out, p, " aux_errors=");
-                    p = usr::append_uint(out, p, drv->ps2_aux->errors);
-                    p = usr::append_str(out, p, " aux_unsynced=");
-                    p = usr::append_uint(out, p, drv->ps2_aux->unsynced);
-                    p = usr::append_str(out, p, " aux_moves=");
-                    p = usr::append_uint(out, p, drv->ps2_aux->moves);
+                    p = usr::fmt_append(
+                        out, p, " aux_ack=%u aux_packets=%u aux_stream_ack=%u aux_bytes=%u aux_errors=%u aux_unsynced=%u aux_moves=%u",
+                        drv->ps2_aux->ack, drv->ps2_aux->packets, drv->ps2_aux->stream_ack,
+                        drv->ps2_aux->bytes, drv->ps2_aux->errors, drv->ps2_aux->unsynced, drv->ps2_aux->moves);
                     const auto& syn = drv->ps2_aux->syn;
                     if (syn.state) {
-                        auto hex = [&](const char* key, uint32_t value) {
-                            p = usr::append_str(out, p, key);
-                            for (int i = 20; i >= 0; i -= 4) out[p++] = "0123456789abcdef"[(value >> i) & 15u];
-                        };
-                        p = usr::append_str(out, p, "\nsyn=");
-                        p = usr::append_str(out, p, syn.state);
-                        p = usr::append_str(out, p, syn.restored ? " restored=1" : " restored=0");
-                        hex(" id=", syn.id);
+                        p = usr::fmt_append(out, p, "\nsyn=%s restored=%u id=%06x",
+                                            syn.state, syn.restored ? 1u : 0u, syn.id & 0xFFFFFFu);
                         if (syn.valid) {
-                            hex(" caps=", syn.caps);
-                            p = usr::append_str(out, p, syn.multifinger() ? " multifinger=1" : " multifinger=0");
+                            p = usr::fmt_append(out, p, " caps=%06x multifinger=%u",
+                                                syn.caps & 0xFFFFFFu, syn.multifinger() ? 1u : 0u);
                         }
                         if (syn.has_ext) {
-                            hex(" ext0c=", syn.ext);
-                            p = usr::append_str(out, p, syn.advanced() ? " agm=1" : " agm=0");
-                            p = usr::append_str(out, p, syn.image_sensor() ? " image_sensor=1" : " image_sensor=0");
+                            p = usr::fmt_append(out, p, " ext0c=%06x agm=%u image_sensor=%u",
+                                                syn.ext & 0xFFFFFFu, syn.advanced() ? 1u : 0u, syn.image_sensor() ? 1u : 0u);
                         }
                     }
                     const auto& t = drv->ps2_aux->trial;
                     if (t.started || t.pending || t.saved_valid) {
-                        p = usr::append_str(out, p, "\nsyntest=");
-                        p = usr::append_str(out, p, t.active ? "active" : t.pending ? "restore_failed" :
-                                                    t.started ? "done" : "setup_failed");
-                        auto count = [&](const char* name, uint32_t value) {
-                            p = usr::append_str(out, p, name);
-                            p = usr::append_uint(out, p, value);
-                        };
-                        count(" single=", t.single);
-                        count(" two=", t.two);
-                        count(" three_plus=", t.three_plus);
-                        count(" agm_secondary=", t.secondary);
-                        count(" agm_two=", t.contact2);
-                        count(" agm_three=", t.contact3);
-                        count(" bad=", t.bad);
+                        const char* st = t.active ? "active" : t.pending ? "restore_failed" :
+                                         t.started ? "done" : "setup_failed";
+                        p = usr::fmt_append(
+                            out, p, "\nsyntest=%s single=%u two=%u three_plus=%u agm_secondary=%u agm_two=%u agm_three=%u bad=%u",
+                            st, t.single, t.two, t.three_plus, t.secondary, t.contact2, t.contact3, t.bad);
                     }
                 }
                 reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));

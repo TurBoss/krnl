@@ -205,6 +205,98 @@ bool engine_init(M9xDev& d) {
 }
 
 // ---------------------------------------------------------------------------
+// Hardware 2D tiled upload (m9_engine_write_encode.c) & readback (m9_engine_read_encode.c)
+// ---------------------------------------------------------------------------
+bool hw_write_tiled(M9xDev& d, uint32_t dst_vram, uint32_t desc0, uint32_t desc1,
+                    uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                    uint32_t src_vram, uint32_t src_bytes) {
+    if (!d.engine_ok || d.hung || !dst_vram || (dst_vram & 0xFFu) || !src_vram || (src_vram & 0xFFFu)) {
+        return false;
+    }
+    const uint32_t span = desc0 & 0xFFFFu;
+    const uint32_t pitch = span * 4u;
+    if (span == 0u || (span & 31u) || w == 0u || h == 0u || x + w > span || y + h > (desc1 & 0xFFFFu)) {
+        return false;
+    }
+    const uint32_t held = src_bytes / pitch;
+    if (held == 0u) return false;
+    const uint32_t rows = held < h ? held : h;
+    const uint32_t ext = m9_extent(rows, w);
+    const uint32_t t0 = d.token_hw;
+
+    if (!cmd_begin(d) || !emit_2d_state(d, t0)) return false;
+    const uint32_t cmds[] = {
+        hw_hdr3(0xF0, 0xEF, 0xD7), 0x080C040Cu, 0x000000AAu, 0u,
+        hw_hdr(0xEC, 0xF2, 0xF3, 0xF4), 0u, 0u, (y << 16) | (x & 0xFFFFu), ext,
+        hw_hdr2(0xB0, 0xB1), dst_vram | kTagLocal, (kFmtRaw32 << 25) | (desc0 & 0x00FFFFFFu),
+        hw_hdr2(0xB8, 0xB9), 0u, 0u,
+        hw_hdr(0xAD, 0xAD, 0xAD, 0xAD), 0x20u, 0x20u, 0x20u, 0x20u,
+        hw_hdr1(0xAF), 0u,
+        hw_hdr(0xF5, 0xF6, 0xC4, 0xC5), 0u, 0x7FFF7FFFu, 0x40004000u, 0x40004000u,
+        hw_hdr1(0x70), 0u,
+        hw_hdr3(0x78, 0x79, 0x7A), src_vram | kTagLocal, (kFmtRaw32 << 25) | span, (1u << 16) | held,
+        hw_hdr3(0x7C, 0x7D, 0x87), 0u, 0u, 0u,
+        hw_hdr(0x82, 0x83, 0x84, 0x85), 0u, 0u, 0u, 0u,
+        hw_hdr(0x80, 0x81, 0x7E, 0x7F), 0u, 0u, 0u, 0u,
+        hw_hdr1(0xF0), 0x080C040Cu,
+        hw_hdr1(0xFC), ext,
+        hw_hdr3(0x78, 0x79, 0x7A), 0u, 0u, 0u,
+        hw_hdr(0xEC, 0xF2, 0xF3, 0xF4), 0u, 0u, 0u, 0u,
+        hw_hdr(0xE6, 0x8F, 0x90, 0x91), 0x04000001u, 0x80000600u, 0x007FF000u, 0u,
+        hw_hdr1(0x92), 0xFFFFFFFFu,
+    };
+    for (uint32_t cw : cmds) if (!cmd_put(d, cw)) return false;
+    return cmd_submit(d, false);
+}
+
+bool hw_read_tiled(M9xDev& d, uint32_t src_vram, uint32_t desc0, uint32_t desc1,
+                   uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                   uint32_t dst_bus, uint32_t dst_bytes) {
+    if (!d.engine_ok || d.hung || !src_vram || (src_vram & 0xFFu) || !dst_bus || (dst_bus & 0x7Fu)) {
+        return false;
+    }
+    const uint32_t pitch_px = (w + 7u) & ~7u;
+    const uint32_t pitch = pitch_px * 4u;
+    if (w == 0u || h == 0u || dst_bytes < pitch || x + w > (desc0 & 0xFFFFu) || y + h > (desc1 & 0xFFFFu)) {
+        return false;
+    }
+    const uint32_t t0 = d.token_hw;
+    if (!cmd_begin(d) || !emit_2d_state(d, t0)) return false;
+
+    const uint32_t setup[] = {
+        hw_hdr3(0xE6, 0x8F, 0x93), 0x04000001u, 0xC0000600u, 0xFFFFFFFFu,
+        hw_hdr(0xF0, 0x78, 0x79, 0x7A), 0x280C1C0Cu, src_vram | kTagLocal,
+            (kFmtRaw32 << 25) | (desc0 & 0x01FFFFFFu), desc1,
+        hw_hdr2(0xF3, 0xB7), 0u, (kFmtRaw32 << 25) | (desc0 & 0x00800000u) | pitch_px,
+    };
+    for (uint32_t cw : setup) if (!cmd_put(d, cw)) return false;
+
+    uint32_t row = 0u, off = 0u;
+    while (row < h) {
+        uint32_t rows = h - row;
+        if (rows > 32u) rows = 32u;
+        if (off + rows * pitch > dst_bytes) break;
+        const uint32_t chunk[4] = {
+            hw_hdr3(0xB6, 0xF2, 0xFC),
+            (dst_bus + off) | kTagBus,
+            ((y + row) << 16) | (x & 0xFFFFu),
+            (rows << 16) | (w & 0xFFFFu),
+        };
+        for (uint32_t cw : chunk) if (!cmd_put(d, cw)) return false;
+        row += rows;
+        off = (off + rows * pitch + 127u) & ~127u;
+    }
+
+    const uint32_t cleanup[] = {
+        hw_hdr3(0xF2, 0xB6, 0xB7), 0u, 0u, 0xCC010100u,
+        hw_hdr(0xE6, 0x8F, 0x90, 0x91), 0x04000001u, 0x80000600u, 0x007FF000u, 0u,
+        hw_hdr1(0x92), 0xFFFFFFFFu,
+    };
+    for (uint32_t cw : cleanup) if (!cmd_put(d, cw)) return false;
+    return cmd_submit(d, false);
+}
+
+// ---------------------------------------------------------------------------
 // Hardware 2D fill & copy via M9x 2D engine
 // ---------------------------------------------------------------------------
 bool hw_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes) {
