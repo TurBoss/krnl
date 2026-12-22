@@ -391,7 +391,6 @@ extern const i2c::BitBangOps kMgaDdcOps;
 extern MgaDraw g_prep_draw;
 extern const MgaDraw* g_direct_draw;
 
-uintptr_t mga_dma_va_base();
 void mga_invalidate_cache(MgaDev* m);
 bool mga_dma_at_end(MgaDev* m);
 bool mga_dma_poll(MgaDev* m);

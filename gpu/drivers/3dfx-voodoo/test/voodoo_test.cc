@@ -1,0 +1,470 @@
+// Host test of the 3dfx Voodoo driver: the command FIFO it writes drives a model of Banshee, Voodoo3 and VSA-100, whose
+// pictures are compared with the software pipe drawing the same state and triangles
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#define main fixed_main
+#include "gpu-srv/test/fixed_test.cc"
+#undef main
+#include "drivers/3dfx-voodoo/driver.cc"
+#include "drivers/3dfx-voodoo/voodoo_display.cc"
+#include "drivers/3dfx-voodoo/voodoo_2d.cc"
+#include "drivers/3dfx-voodoo/voodoo_3d.cc"
+#include "drivers/3dfx-voodoo/voodoo_tiles.cc"
+namespace fb { using namespace voodoo; }
+#include "drivers/3dfx-voodoo/test/emu.h"
+#include "drivers/common/test/fixed_driver.h"
+
+static emu::Card g_emu;
+
+namespace fb::voodoo {
+uint32_t r32(uintptr_t, uintptr_t off) { return g_emu.read(static_cast<uint32_t>(off)); }
+void w32(uintptr_t, uintptr_t off, uint32_t v) { g_emu.write(static_cast<uint32_t>(off), v); }
+} // namespace fb::voodoo
+
+namespace {
+
+using fb::g_voodoo;
+namespace V = fb::voodoo;
+
+enum CardKind { kBanshee, kVoodoo3, kVsa100, kCards };
+const char* const kName[kCards] = {"Banshee", "Voodoo3", "VSA-100"};
+constexpr uint32_t kRing = 256u << 10;
+
+bool vsa() { return g_voodoo.chip == V::Chip::kVsa100; }
+bool g_linear = false; // colour and depth of windows in linear rows, the fallback
+
+// Turns what the card does not have into what it has, for the pictures to compare: the notes are in test_notes
+void scene(P::State& st, P::Fixed& f) {
+    f.frag_flags &= ~abi::kPipeFragColorSum; // the card sums at the vertices: exact without clamping only
+    for (uint32_t u = 0; u < 2; ++u) {
+        if ((f.unit[u].flags & abi::kPipeEnvEnable) && !V::sampled(&g_voodoo, st.tex[1][u].tex)) f.unit[u].flags = 0; // render targets only
+        P::Sampler& s = st.tex[1][u].samp;
+        if (s.mip == abi::PipeMipFilter::kLinear) s.mip = abi::PipeMipFilter::kNearest;
+        if (s.mip != abi::PipeMipFilter::kNone && s.max_lod > 0 && s.min_lod <= 0) s.mag = s.min;
+        const bool linear = s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear;
+        for (abi::PipeWrap& w : s.wrap)
+            if (w == abi::PipeWrap::kClampToBorder || (w == abi::PipeWrap::kClamp && linear)) w = abi::PipeWrap::kClampToEdge;
+    }
+}
+
+void open_card(CardKind k) {
+    g_emu = emu::Card{};
+    g_emu.chip = k == kBanshee ? emu::Card::kBanshee : k == kVoodoo3 ? emu::Card::kVoodoo3 : emu::Card::kVsa100;
+    g_emu.tmus = k == kBanshee ? 1 : 2;
+    g_emu.vram.assign(k == kVsa100 ? 32u << 20 : 16u << 20, 0), g_emu.reset();
+    g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
+    std::fill(g_vram.begin(), g_vram.end(), 0);
+    V::VoodooDev& d = g_voodoo;
+    d = V::VoodooDev{};
+    d.chip = k == kBanshee ? V::Chip::kBanshee : k == kVoodoo3 ? V::Chip::kVoodoo3 : V::Chip::kVsa100;
+    d.base.name = kName[k], d.mmio = 0x1000, d.tmus = g_emu.tmus, d.vram_size = g_emu.vram.size();
+    // as the probe places them
+    d.ring_dw = kRing / 4, d.ring_off = static_cast<uint32_t>(d.vram_size - kRing), d.cur_off = d.ring_off - 4096, d.null_tex = d.cur_off + 1024;
+    d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), d.base.vram_bytes = d.cur_off;
+    d.base.width = kW, d.base.height = kH, d.base.pitch = kW * 4, d.base.mode_missing = on_missing;
+    d.base.depths = fb::kDepth8 | fb::kDepth16 | fb::kDepth24 | fb::kDepth32;
+    (void)d.base.set_depth(32);
+    d.base.hw_wait_idle = V::vd_wait_idle, d.base.hw_fill_area = V::vd_fill_area, d.base.hw_copy_area = V::vd_copy_area;
+    d.base.hw_fill_rect = V::vd_fill_rect, d.base.hw_blit_2d = V::vd_blit_2d, d.base.hw_set_scanout = V::vd_set_scanout;
+    V::init_pipe(&d);
+    g_rig = Rig{};
+    g_rig.name = kName[k], g_rig.dev = &d.base, g_rig.vram = &g_emu.vram, g_rig.units = d.tmus;
+    g_rig.caps = {}, d.base.pipe_caps(dev(), g_rig.caps);
+    g_rig.bias_below = g_rig.bias_above = 4; // 4.2 fixed point
+    g_rig.cube_border = false, g_rig.mixed_clamps = true, g_rig.stipple4 = true, g_rig.tiled_color = !g_linear;
+    d.tile_zs = !g_linear;
+    // the combine units have the texture environments of one unit; two units: modulate and replace in any order
+    g_rig.classics = d.tmus > 1 ? 1u << kModulateEnv | 1u << kReplaceEnv : 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv | 1u << kAddEnv;
+    g_rig.color_fmts = vsa() ? std::vector<PipeFmt>{PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm} : std::vector<PipeFmt>{PipeFmt::kB5G6R5Unorm};
+    g_rig.depth_for = [](PipeFmt c) { return c == PipeFmt::kB5G6R5Unorm ? PipeFmt::kZ16Unorm : PipeFmt::kZ24UnormS8Uint; };
+    g_rig.scene = scene;
+    g_rig.open = [k] { open_card(k); };
+    g_rig.finish = [] { V::vd_wait_idle(dev()); };
+    g_rig.counts = [] {
+        char s[160];
+        auto n = [](uint64_t v) { return static_cast<unsigned long>(v); };
+        snprintf(s, sizeof(s), "%lu triangles, %lu pixels, %lu bumps, %lu fastfills, %lu fills, %lu blits, %lu texel cache flushes, %lu accesses in tiles",
+                 n(g_emu.triangles), n(g_emu.pixels), n(g_emu.bumps), n(g_emu.fastfills), n(g_emu.fills), n(g_emu.blits), n(g_emu.flushes), n(g_emu.tiled_px));
+        return std::string(s);
+    };
+}
+
+// --- the combine units against GL texture environments ---
+
+void test_combine(CardKind k, uint32_t rounds) {
+    open_card(k);
+    auto f = std::make_unique<P::Fixed>();
+    uint32_t drawn = 0, noted = 0, wrong_note = 0;
+    for (uint32_t round = 0; round < rounds; ++round) {
+        *f = {};
+        const uint32_t units = 1 + rnd((1u << g_rig.units) - 1);
+        bool classic = true;
+        for (uint32_t u = 0; u < g_rig.units; ++u) {
+            Classic c;
+            do c = static_cast<Classic>(rnd(kClassics));
+            while (one_in(4) ? false : !(g_rig.classics >> c & 1));
+            classic &= (g_rig.classics >> c & 1) != 0;
+            classic_env(f->unit[u].env, c, units);
+            f->unit[u].flags = abi::kPipeEnvEnable;
+        }
+        g_notes.clear();
+        const V::Combine c = V::combine(dev(), *f, units, g_voodoo.tmus);
+        g_emu.r3d[0][0x41] = V::color_path(c), g_emu.r3d[0][0x51] = 0, g_emu.r3d[0][0x52] = c.color1;
+        for (uint32_t t = 0; t < 2; ++t) g_emu.r3d[1 + t][0xc0] = V::tex_combine(c.tc[t], c.tca[t]);
+        for (uint32_t i = 0; i < 20; ++i) {
+            emu::Color tex[2] = {random_color(), random_color()}, src[8 + soft::kUnits] = {}, want = random_color();
+            src[8] = tex[0], src[9] = tex[1];
+            const emu::Color primary = want;
+            for (uint32_t s = 0; s < g_rig.units; ++s) {
+                if (!(units >> s & 1)) continue;
+                src[0] = tex[s], src[1] = emu::unpack(argb(f->unit[s].env.constant)), src[2] = primary, src[3] = want;
+                emu::Color o;
+                for (int ch = 0; ch < 4; ++ch) o.c[ch] = env_gl(f->unit[s].env, ch, src);
+                want = o;
+            }
+            emu::Color up{};
+            for (int t = static_cast<int>(g_voodoo.tmus) - 1; t >= 0; --t)
+                up = g_emu.tmu_combine(static_cast<uint32_t>(t), c.unit[t] >= 0 ? tex[c.unit[t]] : emu::Color{}, up);
+            const emu::Color got = g_emu.color_path(primary, up);
+            double err = 0;
+            for (int ch = 0; ch < 4; ++ch) err = std::max(err, std::fabs(got.c[ch] - want.c[ch]));
+            if (g_notes.empty() && !check(err < 1e-9, "%s: units %u environments %u %u: error %g", kName[k], units, f->unit[0].env.op_rgb, f->unit[1].env.op_rgb, err)) return;
+        }
+        noted += !g_notes.empty(), drawn += g_notes.empty();
+        if (classic && !g_notes.empty()) ++wrong_note;
+    }
+    check(!wrong_note, "%s: %u environments of the pictures reported missing", kName[k], wrong_note);
+    printf("%-18s %u environments exact, %u reported missing\n", kName[k], drawn, noted);
+}
+
+// --- what Banshee and Voodoo3 draw to: RGB565 ---
+
+// A 565 texture written between two draws of the same state: the texel cache is flushed
+void test_upload565() {
+    g_where = g_rig.name + ", upload 565";
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB5G6R5Unorm, kColorAt);
+    f->unit[0].flags = abi::kPipeEnvEnable;
+    plain_env(f->unit[0].env), f->unit[0].env.op_rgb = f->unit[0].env.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
+    P::TexBinding& b = st->tex[1][0];
+    b.tex = make_texture(PipeTexTarget::k2D, 8, 8, PipeFmt::kB5G6R5Unorm, 1, kTexAt), b.samp.mip = abi::PipeMipFilter::kNone;
+    Triangles tri;
+    random_triangles(tri, 1, 1, *st, false, false, false);
+    const float at[3][2] = {{-1, -1}, {3 * kW, -1}, {-1, 3 * kH}};
+    for (uint32_t i = 0; i < 3; ++i) memcpy(&tri.data[i * tri.b.stride], at[i], 8);
+    for (uint32_t i = 0; i < 4; ++i) {
+        const std::vector<uint16_t> px(64, static_cast<uint16_t>(rnd(0x10000)));
+        const bool ok = dev()->pipe_tex_write(dev(), b.tex, 0, 0, 0, 0, 8, 8, px.data()) && dev()->draw_tris(dev(), *st, tri.b);
+        g_rig.finish();
+        check(ok && pixels(st->color[0], true) == std::vector<uint32_t>(size_t{kW} * kH, px[0]), "%s %u", g_where.c_str(), i);
+    }
+}
+
+// Drawn to a level of a 565 texture and sampled by the next draw without a wait
+void test_rtt565(uint32_t rounds) {
+    const P::Texture t = make_texture(PipeTexTarget::k2D, 128, 64, PipeFmt::kB5G6R5Unorm, 8, kTexAt);
+    auto f = std::make_unique<P::Fixed>();
+    for (uint32_t round = 0; round < rounds; ++round) {
+        g_where = g_rig.name + ", render to a 565 texture " + std::to_string(round);
+        std::unique_ptr<P::State> st(new_state(*f));
+        *f = {};
+        const uint32_t level = rnd(3);
+        st->ncolor = 1, st->color[0] = level_of(t, level, 0);
+        const float w = static_cast<float>(st->color[0].width), h = static_cast<float>(st->color[0].height);
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+        uint32_t want[2];
+        auto color = [&](float* o, uint32_t& px) {
+            const uint32_t bits = rnd(8);
+            for (int i = 0; i < 4; ++i) o[i] = static_cast<float>(i == 3 ? 1 : bits >> i & 1);
+            px = argb(o);
+        };
+        color(c.color, want[0]);
+        bool ok = dev()->pipe_clear(dev(), *st, c);
+        float top[4];
+        color(top, want[1]);
+        std::vector<float> data;
+        quad(data, 0, w / 2, w, h, 0.5f, want[1], nullptr);
+        fb::tnl::Batch b;
+        b.data = data.data(), b.verts = 6, b.stride = 6;
+        ok &= dev()->draw_tris(dev(), *st, b);
+
+        st->color[0] = window(PipeFmt::kB5G6R5Unorm, kColorAt);
+        f->unit[0].flags = abi::kPipeEnvEnable;
+        plain_env(f->unit[0].env), f->unit[0].env.op_rgb = f->unit[0].env.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
+        P::TexBinding& tb = st->tex[1][0];
+        tb.tex = t, tb.tex.base_level = level, tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.mag = tb.samp.min = abi::PipeFilter::kNearest;
+        float tc[4][3] = {};
+        corners(t, level, 0, tc);
+        std::vector<float> show;
+        quad(show, 1, 0, w, h, 0, ~0u, tc);
+        b.data = show.data(), b.verts = 6, b.stride = 10, b.units = 1;
+        ok &= dev()->draw_tris(dev(), *st, b);
+        g_rig.finish();
+        const std::vector<uint32_t> px = pixels(st->color[0], true);
+        uint32_t bad = 0;
+        auto to565 = [](uint32_t v) { return (v >> 19 & 31) << 11 | (v >> 10 & 63) << 5 | (v >> 3 & 31); };
+        for (uint32_t y = 0; y < static_cast<uint32_t>(h); ++y)
+            for (uint32_t x = 0; x < static_cast<uint32_t>(w); ++x) bad += px[y * kW + x] != to565(want[x >= static_cast<uint32_t>(w) / 2]);
+        check(ok && !bad, "%s: level %u, %u wrong pixels", g_where.c_str(), level, bad);
+    }
+}
+
+// Masked clears of 565 colour and Z16 depth: the hardware has no channel masks at 16 bpp
+void test_clear565(uint32_t rounds) {
+    g_rig.open();
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB5G6R5Unorm, kColorAt), st->zs = window(PipeFmt::kZ16Unorm, kDepthAt);
+    for (uint32_t round = 0; round < rounds; ++round) {
+        g_where = g_rig.name + ", 565 clear " + std::to_string(round);
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | (rnd(2) ? abi::kPipeClearNoMasks : 0u);
+        rand4(c.color, 0, 1), c.depth = frnd(0, 1);
+        st->blend[0].color_mask = rnd(2) ? 15 : 0, st->ds.depth_write = rnd(2);
+        st->scissor_en = rnd(2), st->scissor = {rnd(kW), rnd(kH), 1 + rnd(kW), 1 + rnd(kH)};
+        g_notes.clear();
+        const bool ok = clear_both(*st, c);
+        g_rig.finish();
+        const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false), hz = pixels(st->zs, true), sz = pixels(st->zs, false);
+        uint32_t bad = 0, at = 0;
+        for (size_t i = 0; i < hw.size(); ++i)
+            if (distance(PipeFmt::kB5G6R5Unorm, hw[i], sw[i]) > 8 || distance(PipeFmt::kZ16Unorm, hz[i], sz[i]) > 1) ++bad, at = static_cast<uint32_t>(i);
+        check(ok && !bad && g_notes.empty(), "%s: %u pixels differ, colour %04x %04x depth %04x %04x at %u, %u", g_where.c_str(), bad, hw[at], sw[at], hz[at], sz[at], at % kW, at / kW);
+    }
+}
+
+// The colour sum at the vertices: exact while no sum clamps, a note where one does
+void test_color_sum() {
+    g_rig.open();
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB5G6R5Unorm, kColorAt), f->frag_flags = abi::kPipeFragColorSum;
+    for (const bool clamp : {false, true}) {
+        g_where = g_rig.name + (clamp ? ", colour sum beyond 1" : ", colour sum");
+        Triangles tri;
+        random_triangles(tri, 8, 0, *st, false, true, false);
+        for (uint32_t i = 0; i < tri.b.verts; ++i) {
+            auto* v = reinterpret_cast<fb::tnl::Vertex*>(&tri.data[size_t{i} * tri.b.stride]);
+            if (!clamp) v->argb &= 0xff7f7f7fu, v->spec &= 0xff7f7f7fu;
+            else v->argb |= 0x00800000u, v->spec |= 0x00800000u;
+        }
+        g_notes.clear();
+        const bool ok = dev()->draw_tris(dev(), *st, tri.b);
+        on_reference(*st, nullptr, &tri.b);
+        g_rig.finish();
+        const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
+        uint32_t bad = 0;
+        for (size_t i = 0; i < hw.size(); ++i) bad += distance(PipeFmt::kB5G6R5Unorm, hw[i], sw[i]) > 18;
+        if (!clamp) check(ok && !bad && g_notes.empty(), "%s: %u pixels differ", g_where.c_str(), bad);
+        else check(ok && g_notes == std::set<std::string>{"colour sum beyond full intensity"}, "%s: note", g_where.c_str());
+    }
+}
+
+// --- buffers in tiles ---
+
+// Colour buffers in tiles: CPU views, reads and the 2D engine, also with linear rows, against a linear copy
+void test_tiles(uint32_t rounds) {
+    g_rig.open();
+    const uint64_t before = g_emu.tiled_px;
+    for (const PipeFmt fmt : g_rig.color_fmts) {
+        g_where = g_rig.name + ", tiles";
+        const uint32_t n = P::fmt_info(fmt).bytes, w = 200 + rnd(300), h = 50 + rnd(200), lpitch = w * n, lin = 10u << 20;
+        fb::ColorSurf c, l;
+        c.fmt = l.fmt = fmt, c.width = l.width = w, c.height = l.height = h, c.use = abi::kTexUseTarget;
+        check(dev()->color_layout(dev(), c) && c.tiling && c.bytes >= uint64_t{c.pitch} * h && !(c.align % 8192) && c.shows, "%s: layout", g_where.c_str());
+        c.vram_off = 6u << 20, l.vram_off = lin, l.pitch = lpitch, l.bytes = uint64_t{lpitch} * h;
+        std::vector<uint8_t> want(size_t{w} * h * n);
+        for (uint8_t& b : want) b = static_cast<uint8_t>(rnd(256));
+        for (uint32_t i = 0; i < lpitch * h; ++i) vram()[lin + i] = static_cast<uint8_t>(rnd(256));
+        fb::CpuRows v;
+        const P::Rect all{0, 0, w, h};
+        check(dev()->color_cpu_begin(dev(), c, all, false, v), "%s: view", g_where.c_str());
+        for (uint32_t y = 0; y < h; ++y) memcpy(v.at + size_t{y} * v.pitch, &want[size_t{y} * w * n], w * n);
+        dev()->color_cpu_end(dev(), c, all, true);
+        for (uint32_t round = 0; round < rounds; ++round) {
+            const uint32_t op = rnd(5), rw = 1 + rnd(w / 2), rh = 1 + rnd(h / 2), x = rnd(w - rw), y = rnd(h - rh), sx = rnd(w - rw), sy = rnd(h - rh);
+            const uint32_t px = rnd(~0u) & (n == 4 ? 0xffffffu : 0xffffu);
+            fb::ColorOp o;
+            o.bytes = n, o.dst = &c, o.src = &c, o.x = x, o.y = y, o.w = rw, o.h = rh, o.sx = sx, o.sy = sy, o.pixel = px;
+            const std::vector<uint8_t> old = want;
+            std::vector<uint8_t> lwant(vram().begin() + lin, vram().begin() + lin + lpitch * h);
+            if (op == 0) {
+                o.kind = fb::ColorOpKind::kFill;
+                for (uint32_t j = 0; j < rh; ++j)
+                    for (uint32_t i = 0; i < rw; ++i) memcpy(&want[(size_t{y + j} * w + x + i) * n], &px, n);
+            } else if (op == 1 || op == 3) { // from itself or from linear rows
+                o.kind = fb::ColorOpKind::kCopy, o.src = op == 1 ? &c : &l;
+                for (uint32_t j = 0; j < rh; ++j)
+                    memcpy(&want[(size_t{y + j} * w + x) * n], op == 1 ? &old[(size_t{sy + j} * w + sx) * n] : &lwant[(sy + j) * lpitch + sx * n], rw * n);
+            } else if (op == 4) { // to linear rows
+                o.kind = fb::ColorOpKind::kCopy, o.dst = &l;
+                for (uint32_t j = 0; j < rh; ++j) memcpy(&lwant[(y + j) * lpitch + x * n], &old[(size_t{sy + j} * w + sx) * n], rw * n);
+            } else { // a part of the CPU view
+                const P::Rect r{x, y, rw, rh};
+                check(dev()->color_cpu_begin(dev(), c, r, true, v), "%s: view of a part", g_where.c_str());
+                for (uint32_t j = 0; j < rh; ++j) {
+                    check(!memcmp(v.at + size_t{j} * v.pitch, &want[(size_t{y + j} * w + x) * n], rw * n), "%s: view row %u", g_where.c_str(), j);
+                    for (uint32_t i = 0; i < rw * n; ++i) v.at[size_t{j} * v.pitch + i] = want[(size_t{y + j} * w + x) * n + i] = static_cast<uint8_t>(rnd(256));
+                }
+                dev()->color_cpu_end(dev(), c, r, true);
+            }
+            if (op != 2) check(dev()->color_2d(dev(), o), "%s: 2D operation %u", g_where.c_str(), op);
+            g_rig.finish();
+            std::vector<uint8_t> got(want.size());
+            const bool same = dev()->color_read(dev(), c, all, got.data(), w * n) && got == want && std::equal(lwant.begin(), lwant.end(), vram().begin() + lin);
+            if (!check(same, "%s: operation %u, %ux%u at %u,%u from %u,%u", g_where.c_str(), op, rw, rh, x, y, sx, sy)) return;
+        }
+    }
+    check(g_emu.tiled_px > before, "%s: no access in tiles", g_where.c_str());
+}
+
+// A buffer in tiles on the desktop, then the linear screen again
+void test_show() {
+    g_rig.open();
+    g_where = g_rig.name + ", desktop in tiles";
+    const PipeFmt fmt = vsa() ? PipeFmt::kB8G8R8A8Unorm : PipeFmt::kB5G6R5Unorm;
+    const uint32_t n = P::fmt_info(fmt).bytes;
+    (void)dev()->set_depth(n * 8), g_voodoo.base.pitch = kW * n;
+    fb::ColorSurf c;
+    c.fmt = fmt, c.width = kW, c.height = kH, c.use = abi::kTexUseTarget | abi::kTexUseScanout;
+    check(dev()->color_layout(dev(), c) && c.shows, "%s: layout", g_where.c_str());
+    c.vram_off = 6u << 20;
+    std::vector<uint8_t> want(size_t{kW} * kH * n);
+    for (uint8_t& b : want) b = static_cast<uint8_t>(rnd(256));
+    fb::CpuRows v;
+    const P::Rect all{0, 0, kW, kH};
+    check(dev()->color_cpu_begin(dev(), c, all, false, v), "%s: view", g_where.c_str());
+    for (uint32_t y = 0; y < kH; ++y) memcpy(v.at + size_t{y} * v.pitch, &want[size_t{y} * kW * n], kW * n);
+    dev()->color_cpu_end(dev(), c, all, true);
+    auto bad = [&](uint64_t at, uint32_t pitch) {
+        uint32_t k = 0;
+        for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x) {
+                uint32_t p = 0;
+                memcpy(&p, at == ~uint64_t{0} ? &want[(size_t{y} * kW + x) * n] : &vram()[at + y * pitch + x * n], n);
+                k += g_emu.shown(x, y, n) != p;
+            }
+        return k;
+    };
+    uint32_t wrong = dev()->color_show(dev(), c, false) && (g_emu.vid_cfg >> 24 & 1) ? bad(~uint64_t{0}, 0) : kW * kH;
+    check(!wrong, "%s: %u pixels shown wrong", g_where.c_str(), wrong);
+    wrong = dev()->hw_set_scanout(dev(), 0, false) && !(g_emu.vid_cfg >> 24 & 1) && (g_emu.vid_stride & 0x7fff) == kW * n ? bad(0, kW * n) : kW * kH;
+    check(!wrong, "%s: linear screen after the tiles, %u pixels wrong", g_where.c_str(), wrong);
+}
+
+// The depth buffer of a window: gpu-srv sizes it and reads it back through the driver; its tiles start on an odd page
+void test_window_depth() {
+    g_rig.open();
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    gpusrv::PipeClient* pc = gpusrv::pipe_client_create();
+    check(gpusrv::pipe_set_fixed(dev(), *pc), "%s: fixed level", g_rig.name.c_str());
+    for (const PipeFmt fmt : {PipeFmt::kZ16Unorm, PipeFmt::kZ24UnormS8Uint}) {
+        if (fmt == PipeFmt::kZ24UnormS8Uint && !vsa()) continue;
+        g_where = g_rig.name + ", depth of a window";
+        const uint32_t cpp = P::fmt_info(fmt).bytes, pitch = kW * cpp;
+        gpusrv::BoView v;
+        v.in_vram = true, v.vram = kDepthAt, v.width = kW, v.height = kH, v.pitch = pitch, v.bpp = cpp * 8;
+        v.flags = cpp == 2 ? abi::kGemFlagDepth : abi::kGemFlagDepth24S8;
+        const uint64_t bytes = gpusrv::zs_layout_bytes(dev(), fmt, kW, kH, pitch, pc);
+        v.size = std::max(bytes, uint64_t{pitch} * kH);
+        check(bytes && gpusrv::bo_driver_zs(dev(), v, pc), "%s: in tiles", g_where.c_str());
+        st->zs = window(fmt, kDepthAt), st->scissor_en = true;
+        P::Clear c;
+        c.mask = abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks;
+        std::vector<uint32_t> want(size_t{kW} * kH), got(want.size());
+        for (uint32_t i = 0; i < 40; ++i) {
+            st->scissor = {i ? rnd(kW) : 0, i ? rnd(kH) : 0, i ? 1 + rnd(150) : kW, i ? 1 + rnd(100) : kH};
+            const uint32_t z = rnd(0x10000);
+            c.depth = static_cast<float>(z) / 65535, c.stencil = static_cast<uint8_t>(i);
+            dev()->pipe_clear(dev(), *st, c);
+            for (uint32_t y = st->scissor.y; y < std::min(kH, st->scissor.y + st->scissor.h); ++y)
+                for (uint32_t x = st->scissor.x; x < std::min(kW, st->scissor.x + st->scissor.w); ++x) want[y * kW + x] = cpp == 2 ? z : (z << 8 | z >> 8) | i << 24;
+        }
+        g_rig.finish();
+        check((g_emu.r3d[0][0x7b] & 0x1000) && (g_emu.r3d[0][0x7c] & 0x8000), "%s: tiles at %x stride %x", g_where.c_str(), g_emu.r3d[0][0x7b], g_emu.r3d[0][0x7c]);
+        const bool ok = gpusrv::bo_read_zs(dev(), v, {0, 0, kW, kH}, got.data());
+        uint32_t bad = 0;
+        for (size_t i = 0; i < want.size(); ++i) bad += distance(fmt, got[i], want[i]) > 1;
+        check(ok && !bad, "%s: %u pixels", g_where.c_str(), bad);
+    }
+    gpusrv::pipe_client_destroy(dev(), pc);
+}
+
+// --- what the hardware has not is named ---
+
+void test_notes() {
+    open_card(kVsa100);
+    const P::Texture tex = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 6, kTexAt);
+    auto run = [&](const char* name, bool textured, auto&& set) { expect_note(name, textured ? &tex : nullptr, [] { return g_emu.triangles; }, set); };
+    run("blend factor", false, [](P::State& s, P::Fixed&) { s.blend[0].src_rgb = s.blend[0].src_a = abi::PipeBlendFactor::kConstColor; });
+    run("blend equation", false, [](P::State& s, P::Fixed&) { s.blend[0].eq_rgb = s.blend[0].eq_a = abi::PipeBlendEq::kMin; });
+    run("logic operation", false, [](P::State& s, P::Fixed&) { s.blend[0].logic = true, s.blend[0].logic_op = abi::PipeLogicOp::kXor; });
+    run("two-sided stencil", false, [](P::State& s, P::Fixed&) { s.ds.stencil = true, s.ds.back.ref = 3; });
+    run("colour sum after texturing", true, [](P::State&, P::Fixed& f) { f.frag_flags |= abi::kPipeFragColorSum; });
+
+    run("trilinear filtering", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.mip = abi::PipeMipFilter::kLinear; });
+    run("mipmaps with other filters for minification and magnification", true, [](P::State& s, P::Fixed&) {
+        P::Sampler& m = s.tex[1][0].samp;
+        m.mip = abi::PipeMipFilter::kNearest, m.min = abi::PipeFilter::kLinear, m.mag = abi::PipeFilter::kNearest;
+    });
+    run("texture border", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClampToBorder; });
+    run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kDot3Rgb); });
+    run("polygon stipple beyond 8x4 pixels", false, [](P::State& s, P::Fixed&) {
+        s.rs.flags |= abi::kPipeRsPolyStipple;
+        for (uint32_t y = 0; y < 32; ++y) s.rs.poly_stipple[y] = 0x80000000u >> y;
+    });
+}
+
+// --- display ---
+
+void test_pll() {
+    uint32_t worst = 0;
+    for (uint32_t khz = 20000; khz <= 350000; khz += 250) {
+        uint32_t got;
+        const uint32_t v = V::pll_value(khz, &got), n = v >> 8 & 255, m = v >> 2 & 63, k = v & 3;
+        const double f = 14318.18 * (n + 2) / (m + 2) / (1 << k); // spec 9.1
+        const uint32_t err = static_cast<uint32_t>(std::fabs(f - khz) * 1000 / khz);
+        worst = std::max(worst, err);
+        if (!check(!(v >> 16) && m < 57 && err <= 5 && std::fabs(f - got) < 2, "pll %u kHz: n %u m %u k %u is %g kHz", khz, n, m, k, f)) return;
+    }
+    printf("pixel clocks within %u per mille\n", worst);
+}
+
+void test_edid() {
+    open_card(kVoodoo3);
+    std::vector<uint8_t>& e = g_emu.ddc.edid;
+    e.assign(128, 0);
+    memset(&e[1], 255, 6);
+    e[18] = 1, e[19] = 3, e[20] = 0x80, e[24] = 2, e[35] = 0x21;
+    constexpr uint8_t kXga[] = {0x64, 0x19, 0, 0x40, 0x41, 0, 0x26, 0x30, 24, 136, 0x36, 0, 64, 240, 16, 0, 0, 0x18}; // 1024x768 at 60 Hz
+    memcpy(&e[54], kXga, sizeof(kXga));
+    for (int i = 0; i < 127; ++i) e[127] = static_cast<uint8_t>(e[127] - e[i]);
+    V::read_edid(&g_voodoo);
+    fb::modes::ModeTiming m;
+    const bool pref = g_voodoo.edid.valid && fb::modes::mode_preferred(g_voodoo.edid, 300000, m);
+    check(g_voodoo.base.edid_len == 128 && pref && m.hdisplay == 1024 && m.vdisplay == 768, "EDID over DDC: %u bytes", static_cast<uint32_t>(g_voodoo.base.edid_len));
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
+    g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
+    g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
+    test_pll(), test_edid(), test_notes();
+    for (int i = 0; i < kCards; ++i) {
+        const auto k = static_cast<CardKind>(i);
+        test_combine(k, 2000);
+        open_card(k), test_upload565(), test_rtt565(rounds / 4 + 1), test_clear565(rounds / 4 + 1), test_color_sum();
+        test_2d(rounds), test_pictures(rounds), test_tiles(rounds), test_show(), test_window_depth();
+        g_linear = true, test_pictures(rounds / 4 + 1), g_linear = false; // the fallback in linear rows
+        if (k == kVsa100) test_upload(), test_levels(), test_render_to_texture(rounds), test_max_lod(); // they draw to ARGB8888
+    }
+    printf("VOODOO TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
+    fflush(stdout);
+    _Exit(g_fail ? 1 : 0);
+}
