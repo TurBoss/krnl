@@ -86,6 +86,7 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia2v, probe_3dlabs_permedia_pci},
     {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia3,  probe_3dlabs_permedia_pci},
     {abi::kPciVendTi,     abi::kPciDevTiPermedia2,      probe_3dlabs_permedia_pci},
+    {abi::kPciVend3dlabs, abi::kPciDev3dlabsGamma,      probe_3dlabs_glint_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiR100Qd,   probe_ati_radeon_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiR100Qe,   probe_ati_radeon_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiR100Qf,   probe_ati_radeon_pci},
