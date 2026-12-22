@@ -127,7 +127,7 @@ enum class OpCode : uint8_t {
                    // of kServePrefix and kServeOpenNotify paths stay dead -> 0
     kSetSched    = 62, // handle = tid (0 or 0xFFFFFFFF = self); op_flags = real-time priority 1..8 (8 highest, FIFO, no
                        // time slice), 0 = back to nice scheduling, 0x7FFFFFFF = query -> current RT priority (0 = none).
-                       // Setting needs uid 0 or kCapSuper
+                       // Setting needs uid 0 or kCapSuper. Without RT_CLASS (build option), non-zero priorities return kErrNotImpl
     kSleepAbs    = 63, // aux[0] = absolute deadline in timer counter ticks (rdtime on RISC-V, /dev/time freq_hz): blocks
                        // until timer_now() >= aux[0]; returns kErrAgain while waiting like kSleep, repeat the same SQE -> 0
     kTtyControl  = 64, // handle = fd, op_flags = TtyControl, SHM payload as for kRead

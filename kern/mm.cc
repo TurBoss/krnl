@@ -2153,6 +2153,7 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     t.switches = 0;
     t.nice = parent ? parent->nice : 0;
     t.rt_prio = 0;
+    t.rt_cpu1 = 0;
     t.time_slice = slice_for(t);
     inherit_affinity(t, parent);
     t.running_on_cpu = -1;

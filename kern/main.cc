@@ -981,6 +981,24 @@ void expire_deadlines(bool busy) {
     const auto over = [now](uint64_t at) { return at != 0 && at <= now; };
     uint64_t next_earliest = 0, next_lazy = 0;
     const auto track = [](uint64_t& next, uint64_t at) { if (next == 0 || at < next) next = at; };
+    if constexpr (kRtLocalTimer) {
+        for (uint32_t c = g_online_cpus.next(0); c != kern::CpuSet::kNone; c = g_online_cpus.next(c + 1u)) {
+            __atomic_store_n(&g_per_cpu[c].local_deadline, uint64_t{0}, __ATOMIC_RELAXED);
+        }
+    }
+    const auto track_local = [](const Task& t, uint64_t at) {
+        if constexpr (!kRtLocalTimer) {
+            (void)t;
+            (void)at;
+            return;
+        } else {
+            const uint32_t home = pinned_rt_cpu(t);
+            if (home == kern::CpuSet::kNone) return;
+            uint64_t& deadline = g_per_cpu[home].local_deadline;
+            const uint64_t cur = __atomic_load_n(&deadline, __ATOMIC_RELAXED);
+            if (cur == 0 || at < cur) __atomic_store_n(&deadline, at, __ATOMIC_RELEASE);
+        }
+    };
     if (const uint64_t tick = irq_release_held()) track(next_earliest, time_of_tick(tick));
     for (uint32_t i : g_timed) {
         bool woke = false;
@@ -1040,6 +1058,7 @@ void expire_deadlines(bool busy) {
         for (const uint64_t at : times) {
             if (!live || at == 0 || over(at)) continue;
             track(next_earliest, at);
+            track_local(t, at);
             pending = true;
         }
         if (!pending) g_timed.clear(i);
@@ -1169,6 +1188,7 @@ bool TaskTable::grow() {
     for (size_t i = 0; i < kChunk && count_ < limit_; ++i, ++count_) {
         chunk[i].slot = static_cast<uint32_t>(count_);
         chunk[i].rt_prio = 0;
+        chunk[i].rt_cpu1 = 0;
         chunk[i].cpus.attach(words + (2u * i) * cpu_words_, cpu_words_);
         chunk[i].cpu_probe_saved_cpus.attach(words + (2u * i + 1u) * cpu_words_, cpu_words_);
         g_in_state[static_cast<size_t>(TaskState::kUnused)].set(chunk[i].slot);
@@ -1462,6 +1482,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     t.switches = 0;
     t.nice = parent ? parent->nice : 0;
     t.rt_prio = 0;
+    t.rt_cpu1 = 0;
     t.time_slice = slice_for(t);
     inherit_affinity(t, parent);
     t.running_on_cpu = -1;

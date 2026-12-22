@@ -265,6 +265,19 @@ HAL_DIR   := hal/riscv64/common
 KRNL_BASE := $(if $(filter visionfive2 mangopi-mq-pro,$(PLATFORM)),0x48000000,$(if $(filter milkv-duos,$(PLATFORM)),0x80200000,0x80400000))
 endif
 
+# Real-time scheduling class and its scheduler tweaks. Real-time is disabled by
+# default; each switch can be set to 0 or 1, with RT supplying the default for the
+# others (RT=1 turns all on, RT=0 turns all off).
+#   RT=0              no RT FIFO priority class, no CPU reservation, no local timers
+#   RT_CLASS=0        nice scheduling only (kSetSched refuses RT priorities)
+#   RT_RESERVE=0      no nice-task avoidance on CPUs reserved by pinned RT tasks
+#                     (inactive when RT_CLASS=0)
+#   RT_LOCAL_TIMER=0  no per-CPU next-deadline tracking for pinned RT tasks
+RT ?= 0
+RT_CLASS ?= $(RT)
+RT_RESERVE ?= $(RT)
+RT_LOCAL_TIMER ?= $(RT)
+
 COMMON_FLAGS := \
 	--target=$(TRIPLE) \
 	$(ARCHFLAGS) \
@@ -2839,6 +2852,18 @@ $(KERN_DIR)/elf.o: kern/elf.cc $(KERN_HDRS)
 $(KERN_DIR)/pci.o: kern/pci.cc $(KERN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+
+# Rebuild all kernel objects when the RT build switches change. The stamp lives in
+# the arch-shared kernel build dir because KERN_DIR and KERN_LIB are shared by all
+# platforms of an architecture. Update it while parsing so unchanged settings keep
+# the stamp timestamp.
+KRNL_RT_STAMP := build/$(ARCH)/krnl_rt
+KRNL_RT_FLAGS := -DKRNL_RT_CLASS=$(RT_CLASS) -DKRNL_RT_RESERVE=$(RT_RESERVE) -DKRNL_RT_LOCAL_TIMER=$(RT_LOCAL_TIMER)
+KRNL_RT_CONFIG := $(RT_CLASS) $(RT_RESERVE) $(RT_LOCAL_TIMER)
+KRNL_RT_SYNC := $(shell mkdir -p $(dir $(KRNL_RT_STAMP)); [ "$$(cat $(KRNL_RT_STAMP) 2>/dev/null)" = "$(KRNL_RT_CONFIG)" ] || printf '%s\n' "$(KRNL_RT_CONFIG)" > $(KRNL_RT_STAMP))
+$(KERN_OBJS): private CXXFLAGS += $(KRNL_RT_FLAGS)
+$(KERN_OBJS): $(KRNL_RT_STAMP)
 
 $(KERN_DIR)/main.o: kern/main.cc $(KERN_HDRS) $(KRNL_REV_STAMP)
 	@mkdir -p $(dir $@)
