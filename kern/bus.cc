@@ -639,6 +639,7 @@ void enumerate_device_tree() {
                            : p.kind == abi::kPlatformRk817Audio  ? "rk817-audio"
                            : p.kind == abi::kPlatformRkVop       ? "rk-vop"
                            : p.kind == abi::kPlatformMaliBifrost ? "mali-bifrost"
+                           : p.kind == abi::kPlatformJh7110I2c ? "jh7110-i2c"
                                                                  : "platform";
         const char* bname = compat;
         for (const char* q = compat; *q; ++q) {
@@ -771,6 +772,9 @@ uint32_t platform_cap(uint32_t kind) {
     if (kind == abi::kPlatformSunxiMmc || kind == abi::kPlatformSdhci || kind == abi::kPlatformDwMmc ||
         kind == abi::kPlatformEspScsi)
         return kCapBlk;
+    if (kind == abi::kPlatformBcmI2c || kind == abi::kPlatformSunxiTwi ||
+        kind == abi::kPlatformJh7110I2c)
+        return kCapServer;
     if (kind == abi::kPlatformPvrRogue) return kCapConsole;
     return kCapConsole;
 }

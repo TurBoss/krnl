@@ -317,11 +317,12 @@ struct Registry {
         usr::Vec<char> listing;
         if (!usr::read_all(ring, dir, listing) || listing.empty()) return;
         const char* p = listing.data();
-        while (*p != '\0') {
-            while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') ++p;
-            if (*p == '\0') break;
+        const char* const end = p + listing.size();
+        while (p < end) {
+            while (p < end && (*p == '\0' || *p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) ++p;
+            if (p >= end) break;
             const char* tok = p;
-            while (*p != '\0' && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') ++p;
+            while (p < end && *p != '\0' && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') ++p;
             const size_t tlen = static_cast<size_t>(p - tok);
             if (tlen == 0 || tlen >= 32 || tok[tlen - 1] == '/') continue;
 
@@ -557,12 +558,15 @@ template <class F>
 void each_dir_entry(abi::IoRing& ring, const char* dir, F&& fn) {
     usr::Vec<char> listing;
     if (!usr::read_all(ring, dir, listing) || listing.empty()) return;
+    // Dynamic /dev/bus directory listings are NUL-separated; bootfs listings
+    // may use whitespace. Accept both.
     const char* p = listing.data();
-    while (*p != '\0') {
-        while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') ++p;
-        if (*p == '\0') break;
+    const char* const end = p + listing.size();
+    while (p < end) {
+        while (p < end && (*p == '\0' || *p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) ++p;
+        if (p >= end) break;
         const char* tok = p;
-        while (*p != '\0' && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') ++p;
+        while (p < end && *p != '\0' && *p != ' ' && *p != '\n' && *p != '\r' && *p != '\t') ++p;
         size_t len = static_cast<size_t>(p - tok);
         if (len > 0 && tok[len - 1] == '/') --len;
         if (len == 0 || len >= 48) continue;
@@ -625,7 +629,14 @@ void append_platform_report(abi::IoRing& ring, Registry& reg, Report& report) {
         if (!read_attr(ring, "/dev/bus/platform", dev, "compatible", compat, sizeof(compat)) ||
             usr::str_eq(compat, "-")) return;
         ModInfo* m = reg.match_str(BusKind::kDt, compat, usr::cstr_len(compat));
-        const int32_t pid = m ? find_driver_pid(ring, m->name) : -1;
+        int32_t pid = m ? find_driver_pid(ring, m->name) : -1;
+        if (m && pid <= 0 && m->auto_bind && usr::str_eq(m->role, "i2c")) {
+            pid = spawn_driver_proc(ring, nullptr, m->name, true, 0, m->caps);
+            if (pid > 0 && resume_driver(ring, pid) != abi::kErrOk) {
+                kill_and_reap(ring, pid);
+                pid = -1;
+            }
+        }
 
         report << dev << ' ' << compat << " drv=" << (m ? m->name : "none");
         if (pid > 0) report << " pid=" << static_cast<uint32_t>(pid);

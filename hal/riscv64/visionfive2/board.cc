@@ -7,12 +7,21 @@
 #include "../../common/cmdline.h"
 #include "../../common/percpu.h"
 
+#ifndef KRNL_VF2_I2C
+#define KRNL_VF2_I2C 0
+#endif
+
 namespace {
 
 constexpr uint64_t kJh7110TimerHz = 4'000'000;
 constexpr uintptr_t kSysconPcie0 = 0x10240000ULL;
+#if KRNL_VF2_I2C
+constexpr uintptr_t kVf2SysCrg = 0x13020000ULL;
+constexpr uintptr_t kVf2SysIomux = 0x13040000ULL;
+#endif
 
-hal::PlatformDevice g_vf2_platform_devices[16]{};
+constexpr uint32_t kVf2MaxPlatformDevices = 24u;
+hal::PlatformDevice g_vf2_platform_devices[kVf2MaxPlatformDevices]{};
 uint32_t g_vf2_platform_device_count = 0;
 
 uint64_t vf2_timer_now() {
@@ -133,14 +142,109 @@ bool vf2_gpu_probe() {
     return ok;
 }
 
+#if KRNL_VF2_I2C
+uint32_t vf2_i2c_apb_hz() {
+    // PLL2 is configured to 1188 MHz by the SPL; bus_root mux bit 24 selects
+    // PLL2 over OSC (24 MHz), followed by the AXI, AHB and APB dividers.
+    volatile uint32_t* const crg =
+        reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(kVf2SysCrg));
+    const uint64_t root = (crg[5] & (1u << 24)) ? 1'188'000'000ULL : 24'000'000ULL;
+    auto div = [&](uint32_t id) {
+        const uint32_t d = crg[id] & 0xFFFFFFu;
+        return d ? d : 1u;
+    };
+    const uint64_t total = static_cast<uint64_t>(div(7)) * div(8) * div(11);
+    const uint64_t apb = total ? root / total : 0;
+    if (apb < 1'000'000ULL || apb > 200'000'000ULL) return 49'500'000u;
+    return static_cast<uint32_t>(apb);
+}
+
+void vf2_i2c_rmw32(uintptr_t pa, uint32_t mask, uint32_t value) {
+    auto* const p = reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(pa));
+    *p = (*p & ~mask) | (value & mask);
+}
+
+void vf2_i2c_pin_function0(uint32_t pin) {
+    uint32_t offset = 0;
+    uint32_t shift = 0;
+    switch (pin) {
+    case 16: offset = 0x29Cu; shift = 20u; break;
+    case 17: offset = 0x29Cu; shift = 23u; break;
+    case 19: offset = 0x29Cu; shift = 29u; break;
+    case 20: offset = 0x2A0u; shift = 0u; break;
+    case 57: offset = 0x2ACu; shift = 12u; break;
+    case 58: offset = 0x2ACu; shift = 15u; break;
+    default: return; // GPIO2/3 have no function select register
+    }
+    vf2_i2c_rmw32(kVf2SysIomux + offset, 0x3u << shift, 0u);
+}
+
+void vf2_i2c_pin(uint32_t pin, uint32_t din, uint32_t doen) {
+    const uintptr_t off = 4u * (pin / 4u);
+    const uint32_t shift = 8u * (pin % 4u);
+    // DTS: GPOUT_LOW, GPOEN_SYS_I2Cx_{CLK,DATA}, GPI_SYS_I2Cx_{CLK,DATA}.
+    vf2_i2c_rmw32(kVf2SysIomux + 0x040u + off, 0x7Fu << shift, 0u);
+    vf2_i2c_rmw32(kVf2SysIomux + 0x000u + off, 0x3Fu << shift, (doen & 0x3Fu) << shift);
+    const uintptr_t ioff = 4u * (din / 4u);
+    const uint32_t ishift = 8u * (din % 4u);
+    vf2_i2c_rmw32(kVf2SysIomux + 0x080u + ioff, 0x7Fu << ishift,
+                  ((pin + 2u) & 0x7Fu) << ishift);
+    // bias-disable, input-enable, input-schmitt-enable (external pull-ups).
+    vf2_i2c_rmw32(kVf2SysIomux + 0x120u + 4u * pin,
+                  (1u << 0) | (1u << 3) | (1u << 4) | (1u << 6),
+                  (1u << 0) | (1u << 6));
+    vf2_i2c_pin_function0(pin);
+}
+
+void vf2_i2c_init_bus(uint32_t bus) {
+    volatile uint32_t* const crg =
+        reinterpret_cast<volatile uint32_t*>(riscv::phys_ptr(kVf2SysCrg));
+    // APB0, sys_iomux and the bus APB clock gate (I2C0..6 are ids 138..144).
+    crg[12] |= 1u << 31; // APB0
+    crg[112] |= 1u << 31; // IOMUX_APB
+    crg[138u + bus] |= 1u << 31;
+    asm volatile("fence iorw, iorw" ::: "memory");
+
+    switch (bus) {
+    case 0:
+        vf2_i2c_pin(57u, 9u, 5u);   // SCL
+        vf2_i2c_pin(58u, 10u, 6u);  // SDA
+        break;
+    case 2:
+        vf2_i2c_pin(3u, 59u, 30u);  // SCL
+        vf2_i2c_pin(2u, 60u, 31u);  // SDA
+        break;
+    case 5:
+        vf2_i2c_pin(19u, 79u, 42u); // SCL
+        vf2_i2c_pin(20u, 80u, 43u); // SDA
+        break;
+    case 6:
+        vf2_i2c_pin(16u, 86u, 46u); // SCL
+        vf2_i2c_pin(17u, 87u, 47u); // SDA
+        break;
+    default:
+        break;
+    }
+
+    // Reset group 2: I2C0..6 are ids 76..82, i.e. bits 12..18.
+    // Only release the reset; the GMAC driver reads the board EEPROM through
+    // i2c5 before i2c-srv runs and relies on the controller configuration left
+    // by the firmware.
+    const uint32_t bit = 1u << (12u + bus);
+    crg[0x300u / 4u] &= ~bit;
+    for (uint32_t i = 0; i < 100000u && (crg[0x310u / 4u] & bit) == 0; ++i) {}
+    asm volatile("fence iorw, iorw" ::: "memory");
+}
+#endif
+
 void vf2_devices(hal::BootInfo& boot) {
     g_vf2_platform_device_count = 0;
-    const uint32_t existing = boot.platform_device_count < 12u ? boot.platform_device_count : 12u;
+    const uint32_t existing = boot.platform_device_count < 16u ? boot.platform_device_count : 16u;
     for (uint32_t i = 0; i < existing; ++i) {
         g_vf2_platform_devices[g_vf2_platform_device_count++] = boot.platform_devices[i];
     }
     auto add_dev = [&](uint64_t phys, uint32_t size, uint32_t irq, uint32_t kind, uint32_t clock_khz, const char* compat) {
-        if (g_vf2_platform_device_count >= 16u) return;
+        if (g_vf2_platform_device_count >= kVf2MaxPlatformDevices) return;
         hal::PlatformDevice& d = g_vf2_platform_devices[g_vf2_platform_device_count++];
         d = {};
         d.phys = phys;
@@ -157,6 +261,19 @@ void vf2_devices(hal::BootInfo& boot) {
     // GMAC0 / GMAC1 via StarFive DWMAC
     add_dev(0x16030000ULL, 0x10000u, 7u, abi::kPlatformStarFiveGmac, 0u, "starfive,jh7110-dwmac");
     add_dev(0x16040000ULL, 0x10000u, 78u, abi::kPlatformStarFiveGmac, 0u, "starfive,jh7110-dwmac");
+
+#if KRNL_VF2_I2C
+    // DesignWare I2C buses enabled on the VisionFive 2 (i2c0, i2c2, i2c5, i2c6).
+    const uint32_t i2c_clk_khz = (vf2_i2c_apb_hz() + 500u) / 1000u;
+    auto add_i2c = [&](uint64_t phys, uint32_t irq, uint32_t bus) {
+        vf2_i2c_init_bus(bus);
+        add_dev(phys, 0x10000u, irq, abi::kPlatformJh7110I2c, i2c_clk_khz, "snps,designware-i2c");
+    };
+    add_i2c(0x10030000ULL, 35u, 0u); // i2c0 (GPIO57/58)
+    add_i2c(0x10050000ULL, 37u, 2u); // i2c2 (GPIO3/2)
+    add_i2c(0x12050000ULL, 50u, 5u); // i2c5 (GPIO19/20, AXP15060/EEPROM)
+    add_i2c(0x12060000ULL, 51u, 6u); // i2c6 (GPIO16/17)
+#endif
 
     const char* const cmdline = boot.cmdline;
     if (cmdline && (hal::cmdline_has(cmdline, "vf2.gpu=1") || hal::cmdline_has(cmdline, "vf2.gpu"))) {

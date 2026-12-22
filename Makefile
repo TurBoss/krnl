@@ -269,6 +269,13 @@ HAL_DIR   := hal/riscv64/common
 KRNL_BASE := $(if $(filter visionfive2 mangopi-mq-pro,$(PLATFORM)),0x48000000,$(if $(filter milkv-duos,$(PLATFORM)),0x80200000,0x80400000))
 endif
 
+# VisionFive 2 I2C buses are enabled by default only for that board.
+# Override VF2_I2C=0/1 to disable or enable them explicitly.
+VF2_I2C ?= $(if $(filter visionfive2,$(PLATFORM)),1,0)
+I2C_PLATFORM_FLAGS := -DKRNL_VF2_I2C=$(VF2_I2C)
+I2C_PLATFORM_STAMP := build/$(ARCH)/i2c_platform
+I2C_PLATFORM_SYNC := $(shell mkdir -p $(dir $(I2C_PLATFORM_STAMP)); [ "$$(cat $(I2C_PLATFORM_STAMP) 2>/dev/null)" = "$(VF2_I2C)" ] || printf '%s\n' "$(VF2_I2C)" > $(I2C_PLATFORM_STAMP))
+
 COMMON_FLAGS := \
 	--target=$(TRIPLE) \
 	$(ARCHFLAGS) \
@@ -614,9 +621,9 @@ ifeq ($(ARCH),riscv64)
 LDFLAGS  += --defsym=KRNL_BASE=$(KRNL_BASE)
 HAL_OBJS += $(BUILD_DIR)/hal/board.o
 
-$(BUILD_DIR)/hal/board.o: $(BOARD_DIR)/board.cc $(wildcard $(HAL_DIR)/*.h include/hal/*.h include/abi/*.h)
+$(BUILD_DIR)/hal/board.o: $(BOARD_DIR)/board.cc $(wildcard $(HAL_DIR)/*.h include/hal/*.h include/abi/*.h) $(I2C_PLATFORM_STAMP)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(I2C_PLATFORM_FLAGS) -c $< -o $@
 endif
 
 ifeq ($(ARCH),ia64)
@@ -1679,6 +1686,9 @@ I2C_SRV_OBJS := \
 	$(USER_DIR)/acpi_client_client.o \
 	$(USER_DIR)/i2c_chips.o \
 	$(USER_DIR)/i2c_spd.o
+ifeq ($(VF2_I2C),1)
+I2C_SRV_OBJS += $(USER_DIR)/i2c_dw_i2c.o
+endif
 I2C_BUS_HDRS := i2c/busses/busses.h i2c/busses/smbus_host.h i2c/busses/ec_smbus.h i2c/busses/match.h i2c/busses/i801_ids.h \
 	i2c/busses/piix4_ids.h gpu/core/vec.h user/common/vec.h
 
@@ -1686,17 +1696,17 @@ $(USER_DIR)/i2c_%.o: i2c/core/%.cc $(I2C_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ii2c -c $< -o $@
 
-$(USER_DIR)/i2c_%.o: i2c/busses/%.cc $(I2C_CORE_HDRS) $(I2C_BUS_HDRS) $(wildcard acpi/client/*.h)
+$(USER_DIR)/i2c_%.o: i2c/busses/%.cc $(I2C_CORE_HDRS) $(I2C_BUS_HDRS) $(wildcard acpi/client/*.h) $(I2C_PLATFORM_STAMP)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Ii2c -I. -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) $(I2C_PLATFORM_FLAGS) -Ii2c -I. -c $< -o $@
 
 $(USER_DIR)/i2c_%.o: i2c/sensors/%.cc i2c/sensors/sensors.h gpu/core/vec.h user/common/vec.h i2c/sensors/jc42_ids.h hwmon/core/hwmon.h $(I2C_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ii2c -c $< -o $@
 
-$(USER_DIR)/i2c-srv.elf: i2c/i2c-srv/main.cc $(I2C_CORE_OBJS) $(I2C_SRV_OBJS) $(HWMON_OBJS) $(I2C_BUS_HDRS) i2c/sensors/sensors.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/i2c-srv.elf: i2c/i2c-srv/main.cc $(I2C_CORE_OBJS) $(I2C_SRV_OBJS) $(HWMON_OBJS) $(I2C_BUS_HDRS) i2c/sensors/sensors.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD) $(I2C_PLATFORM_STAMP)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Ii2c -c i2c/i2c-srv/main.cc -o $(USER_DIR)/i2c-srv.o
+	$(CXX) $(USER_CXXFLAGS) $(I2C_PLATFORM_FLAGS) -Ii2c -c i2c/i2c-srv/main.cc -o $(USER_DIR)/i2c-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/i2c-srv.o $(I2C_SRV_OBJS) $(I2C_CORE_OBJS) $(HWMON_OBJS) $(USER_LIB)
 
 $(USER_DIR)/ext2_i2c%.elf: user/ext2bin/i2c%.cc user/ext2bin/i2c_client.h $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)

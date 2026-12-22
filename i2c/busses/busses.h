@@ -10,6 +10,10 @@
 #include "busses/smbus_host.h"
 #include "../../gpu/core/vec.h"
 
+#ifndef KRNL_VF2_I2C
+#define KRNL_VF2_I2C 0
+#endif
+
 namespace i2c {
 
 using gpu::Vec;
@@ -53,5 +57,8 @@ size_t probe_acpi_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out);
 size_t probe_platform_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out);
 size_t probe_bcm_bsc(abi::IoRing& ring, const abi::PlatformDevInfo& dev, Vec<SmbusHost*>& out);
 size_t probe_sunxi_twi(abi::IoRing& ring, const abi::PlatformDevInfo& dev, Vec<SmbusHost*>& out);
+#if KRNL_VF2_I2C
+size_t probe_dw_i2c(abi::IoRing& ring, const abi::PlatformDevInfo& dev, Vec<SmbusHost*>& out);
+#endif
 
 } // namespace i2c
