@@ -41,6 +41,7 @@ struct Rig {
     bool mixed_clamps = true; // one axis to the edge, the other to the border
     uint32_t classics = ~0u; // texture environments of glTexEnv the pictures use, one bit per Classic
     std::function<PipeFmt(PipeFmt color)> depth_for; // the one depth format of a colour format, if the card ties them
+    uint32_t z24_tolerance = 8; // unorm24 steps a Z24 depth may differ from the reference (float depth formats: more)
     std::function<void()> open;   // a new card
     std::function<void()> finish; // what the CPU reads after this is what was drawn
     // What the state makes of the colours of the triangle and the textures
@@ -630,7 +631,7 @@ void test_pictures(uint32_t rounds) {
             if (stipple && !(st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1)) sw[i] = before[0][i], sz[i] = before[1][i];
             drawn += sw[i] != before[0][i] || sz[i] != before[1][i];
             const uint32_t d = distance(col.fmt, hw[i], sw[i]);
-            if (d > tol || (!inexact && distance(st->zs.fmt, hz[i], sz[i]) > (zf == PipeFmt::kZ16Unorm ? 2u : 8u))) ++differ, worst = std::max(worst, d), at = i;
+            if (d > tol || (!inexact && distance(st->zs.fmt, hz[i], sz[i]) > (zf == PipeFmt::kZ16Unorm ? 2u : g_rig.z24_tolerance))) ++differ, worst = std::max(worst, d), at = i;
         }
         ++t.scenes;
         if (inexact && twice) continue; // the first drawing left another stencil value for the second
