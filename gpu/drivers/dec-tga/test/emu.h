@@ -409,7 +409,8 @@ struct Card {
             if ((v >> 8 & 0xffu) != setup || (setup & 1u)) return fail("Bt485 data 0x%x with setup 0x%x", v, setup);
             return bt485(setup >> 1, v);
         }
-        if ((v >> 10) != (setup >> 2) || (setup & 3u)) return fail("Bt463 data 0x%x with setup 0x%x", v, setup);
+        // single writes carry the select in bits 11:10, palette and window type streams the bare bytes
+        if (((v >> 10) != (setup >> 2) && v > 0xffu) || (setup & 3u)) return fail("Bt463 data 0x%x with setup 0x%x", v, setup);
         bt463(setup >> 2, v & 0xffu);
     }
     void ibm561(uint32_t cmd, uint32_t v) {

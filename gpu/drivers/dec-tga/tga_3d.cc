@@ -87,10 +87,10 @@ struct Ctx {
     uint32_t zoff = 0, zpitch = 0; // hardware Z and CPU Z in video memory: bytes
     ZStore* store = nullptr;
     PipeCompare zfunc = PipeCompare::kAlways;
-    bool zwrite = false, stipple = false, colors = true, dither = false, spec = false, fog = false;
+    bool none = false, zwrite = false, stipple = false, colors = true, dither = false, spec = false, fog = false;
     Door door = Door::kOpaque;
     PipeCompare afunc = PipeCompare::kAlways;
-    double aref = 0.0;
+    uint32_t aref = 0;
     uint32_t fog_rgb = 0, rows[32] = {};
     bool cpu_z() const { return z == ZPath::kStore || z == ZPath::kVram; }
     bool masks() const { return stipple || door != Door::kOpaque || afunc != PipeCompare::kAlways || cpu_z(); }
@@ -103,7 +103,7 @@ bool build_context(TgaDev* d, const pipe::State& st, bool fill, Ctx& c) {
     if (cs.fmt != color_fmt(d) || !surface_at(d, cs, d->cpp, c.coff, c.cpitch))
         return pipe_decline(*dev, "tga: colour target", static_cast<uint32_t>(cs.fmt));
     pipe::Rect r;
-    if (!fixed::clip_rect(st, cs.width, cs.height, r)) return false;
+    if (!fixed::clip_rect(st, cs.width, cs.height, r)) return c.none = true, true;
     c.cx0 = static_cast<int32_t>(r.x), c.cy0 = static_cast<int32_t>(r.y);
     c.cx1 = static_cast<int32_t>(r.x + r.w), c.cy1 = static_cast<int32_t>(r.y + r.h);
     const pipe::Fixed& f = *st.ff;
@@ -160,7 +160,7 @@ bool build_context(TgaDev* d, const pipe::State& st, bool fill, Ctx& c) {
         else if (s != PipeBlendFactor::kOne || dd != PipeBlendFactor::kZero) note(dev, "blend factors other than a screen door");
     }
     c.rop |= d->cpp == 4 ? kRopBpp24 : 0u;
-    if (f.alpha_func != PipeCompare::kAlways) c.afunc = f.alpha_func, c.aref = fm::clamp(f.alpha_ref, 0.0f, 1.0f) * 255.0;
+    if (f.alpha_func != PipeCompare::kAlways) c.afunc = f.alpha_func, c.aref = fixed::unorm8(f.alpha_ref);
     c.stipple = fill && (st.rs.flags & abi::kPipeRsPolyStipple);
     if (c.stipple) {
         const pipe::CoordRows cr = pipe::coord_rows(st.rs.flags, st.rs.coord_row, cs.height);
@@ -254,17 +254,7 @@ uint32_t span_masks(Draw& dr, int32_t& x, int32_t y, uint32_t n, const Plane& pz
         double a = pa.base + pa.dx * x + pa.dy * y;
         for (uint32_t k = 0; k < n; ++k, a += pa.dx) {
             const double av = a < 0.0 ? 0.0 : a > 255.0 ? 255.0 : a;
-            bool ok = true;
-            switch (c.afunc) {
-            case PipeCompare::kNever: ok = false; break;
-            case PipeCompare::kLess: ok = av < c.aref; break;
-            case PipeCompare::kEqual: ok = fm::fabs(static_cast<float>(av - c.aref)) < 0.5f; break;
-            case PipeCompare::kLessEqual: ok = av <= c.aref; break;
-            case PipeCompare::kGreater: ok = av > c.aref; break;
-            case PipeCompare::kNotEqual: ok = fm::fabs(static_cast<float>(av - c.aref)) >= 0.5f; break;
-            case PipeCompare::kGreaterEqual: ok = av >= c.aref; break;
-            default: break;
-            }
+            bool ok = compare(c.afunc, static_cast<uint32_t>(av + 0.5), c.aref); // alpha in 8 bits, as fixed-function cards compare
             if (ok && c.door != Door::kOpaque) {
                 const double cover = c.door == Door::kAlpha ? av : 255.0 - av;
                 ok = cover * 16.0 > (kBayer[y & 3][(x + static_cast<int32_t>(k)) & 3] + 0.5) * 255.0;
@@ -432,8 +422,8 @@ bool tga_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     TgaDev* d = dev_of(self);
     if (d->dead) return pipe_decline(*self, "tga: engine locked up");
     Ctx c;
-    if (!build_context(d, st, b.fill, c)) return d->dead ? false : true;
-    if (b.verts < 3 || (!c.colors && (!c.zwrite || c.z == ZPath::kNone))) return true;
+    if (!build_context(d, st, b.fill, c)) return false;
+    if (c.none || b.verts < 3 || (!c.colors && (!c.zwrite || c.z == ZPath::kNone))) return true;
     if (c.cpu_z() && !wait_idle(d)) return false; // earlier Z mode spans
     Draw dr{d, c};
     reg_w(d, kPlanemask, c.colors ? c.planemask : 0u);

@@ -81,7 +81,7 @@ void bt463_init(TgaDev* d) {
     bt463_addr(d, 0);
     reg_w(d, kRamdacSetup, kBt463Palette << 2);
     for (uint32_t i = 0; i < 256; ++i)
-        for (uint32_t k = 0; k < 3; ++k) reg_w(d, kRamdac, kBt463Palette << 10 | i);
+        for (uint32_t k = 0; k < 3; ++k) reg_w(d, kRamdac, i); // streams carry the bare bytes, as tgafb writes them
     // the window type table after the start of a vertical retrace
     (void)retrace(d), (void)retrace(d);
     bt463_addr(d, kBt463WindowType);
@@ -112,7 +112,8 @@ void ibm561_init(TgaDev* d, uint32_t vco_div, uint32_t ref) {
     for (uint32_t i = 0; i < 4; ++i) ibm_data(d, kIbmRegs, 0);
     ibm_w(d, kIbmCursorCtrl, 0);
     ibm_addr(d, kIbmCursorHs);
-    for (const uint32_t v : {0x00u, 0x00u, 0xffu, 0x00u, 0xffu, 0x00u}) ibm_data(d, kIbmRegs, v);
+    constexpr uint8_t kHotSpot[] = {0x00, 0x00, 0xff, 0x00, 0xff, 0x00};
+    for (const uint8_t v : kHotSpot) ibm_data(d, kIbmRegs, v);
     ibm_addr(d, kIbmVramMask);
     for (uint32_t i = 0; i < 7; ++i) ibm_data(d, kIbmRegs, 0xff);
     ibm_addr(d, kIbmColorTable);
@@ -173,9 +174,8 @@ bool ibm561_pll(uint32_t khz, uint32_t& vco_div, uint32_t& ref, uint32_t& out_kh
     int64_t best_err = -1, best_f = 0;
     for (int64_t n = 1; n <= 255; ++n)
         for (int64_t pfr = 3; pfr >= 0; --pfr) {
-            const int64_t den = n << (4 - pfr), m0 = target * den / kIbmRef - 65;
-            for (int64_t m = m0; m <= m0 + 1; ++m) {
-                if (m < 0 || m > 63) continue;
+            const int64_t den = n << (4 - pfr);
+            for (int64_t m = 0; m <= 63; ++m) {
                 const int64_t vco = kIbmRef * (m + 65) / n;
                 if (vco < kIbmVcoMin || vco > kIbmVcoMax) continue;
                 const int64_t f = kIbmRef * (m + 65) / den, err = absdiff(f, target);
@@ -199,7 +199,8 @@ uint32_t ics1562_bits(uint32_t khz, uint8_t* bits) {
     put(shift & 1), put(shift >> 1);
     for (uint32_t r = 0; r < 10; ++r) put(0);
     put(f > 120000 && f <= 200000), put(f > 200000);
-    for (const uint32_t b : {1u, 0u, 0u, 1u, 0u, 1u}) put(b);
+    constexpr uint8_t kFixed[] = {1, 0, 0, 1, 0, 1};
+    for (const uint8_t b : kFixed) put(b);
     const uint32_t target = (f << shift) / kIcsBase;
     uint32_t min_diff = kIcsMax, vm = 34, va = 1, vr = 30, got = 0;
     auto check = [&](uint32_t m, uint32_t a, uint32_t r, uint32_t x) {

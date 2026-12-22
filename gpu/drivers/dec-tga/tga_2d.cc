@@ -47,7 +47,7 @@ void line_forward(Copy& c, uint32_t src, uint32_t dst, uint32_t w) {
         uint32_t ms = all, md = w - done >= c.cando ? all : all >> (c.cando - (w - done)), shift;
         const uint32_t sa = src & 7u, da = dst & 7u;
         src -= sa, dst -= da;
-        ms <<= sa / c.cpp, md <<= da / c.cpp;
+        ms = ms << sa / c.cpp & all, md = md << da / c.cpp & all;
         if (da >= sa) {
             shift = da - sa;
         } else {
