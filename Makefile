@@ -2386,7 +2386,7 @@ XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drive
 
 RDNA_SRCS := driver rdna_device rdna_gart rdna_cg rdna_queue rdna_fw rdna_pipe rdna_pipe3d rdna_pipe3d_draw rdna_gfx_ring rdna_graphics_cg rdna_format rdna_draw rdna_raster rdna_discovery rdna_gfx11 rdna_smu rdna_dcn
 RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
-SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display impact_2d impact_mode impact_vfc impact_ddc
+SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display impact_2d impact_mode impact_vfc impact_ddc impact_ge impact_ge_fw impact_3d
 SGI_IMPACT_OBJS := $(patsubst %,$(USER_DIR)/fb_sgi_impact_%.o,$(SGI_IMPACT_SRCS))
 
 FB_DRV_OBJS := \
@@ -2621,7 +2621,7 @@ $(USER_DIR)/fb_matrox_%.o: gpu/drivers/matrox-mga/%.cc $(MATROX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-SGI_IMPACT_HDRS := $(wildcard gpu/drivers/sgi-impact/*.h) gpu/drivers/sgi-common/xio.h gpu/drivers/common/tnl.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(FB_DRV_H) $(I2C_CORE_HDRS) $(ABI_HDRS) user/common/klog.h
+SGI_IMPACT_HDRS := $(wildcard gpu/drivers/sgi-impact/*.h) gpu/drivers/sgi-common/xio.h gpu/drivers/common/tnl.h gpu/drivers/common/firmware.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(FB_DRV_H) $(I2C_CORE_HDRS) $(ABI_HDRS) user/common/klog.h
 $(USER_DIR)/fb_sgi_impact_%.o: gpu/drivers/sgi-impact/%.cc $(SGI_IMPACT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
