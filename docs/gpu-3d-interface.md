@@ -657,6 +657,7 @@ A hint is never a promise. Every use has to give the correct picture, only the s
 | target and scanout | flip with another size than the screen | copied to the screen in the same way |
 | no hint | drawn to, flipped | linear, as today |
 | any tiled one | sampled, drawn to, copied by the pipe | by its `tiling`, without a copy |
+| any tiled one | blit that a fixed-function driver declines (conversion, scaling, mirroring) | by the CPU through `color_cpu_begin` |
 | any tiled one | `kFillRect`, `kBlit2d`, `kComposite`, text | see "2D operations" |
 | any tiled one | `kReadPixels`, reads of `/dev/fb0/data` | `color_cpu_begin` |
 
