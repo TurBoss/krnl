@@ -689,12 +689,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto update_bar = [&] {
         size_t old = usr::cstr_len(bar);
         if (old > g_grid_cols) old = g_grid_cols;
-        size_t bp = usr::append_str(bar, 0, " krnl term | ");
-        bp = usr::append_uint(bar, bp, width);
-        bar[bp++] = 'x';
-        bp = usr::append_uint(bar, bp, height);
-        bp = usr::append_str(bar, bp, "x32 | ANSI/VT100 ");
-        bar[bp] = '\0';
+        const size_t bp = usr::fmt_buf(bar, " krnl term | %ux%ux32 | ANSI/VT100 ", width, height);
         for (size_t i = 0; i < bp && i < g_grid_cols; ++i) cell(0, i) = TermCell{bar[i], 0u, 6u};
         for (size_t i = bp; i < old; ++i) cell(0, i) = TermCell{' ', 8u, 8u};
         g_row_dirty[0] = 1;
@@ -1159,9 +1154,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     int32_t sh_status = -1;
     if (sh_pid > 0) {
         char path[32];
-        size_t n = usr::append_str(path, 0, "/proc/");
-        n = usr::append_uint(path, n, static_cast<uint32_t>(sh_pid));
-        path[usr::append_str(path, n, "/status")] = '\0';
+        (void)usr::fmt_buf(path, "/proc/%u/status", static_cast<unsigned>(sh_pid));
         sh_status = usr::p9_open(ring, path, abi::kOpenRead);
     }
     while (running) {

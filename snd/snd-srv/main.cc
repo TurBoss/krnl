@@ -28,15 +28,6 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint3
     return g_shm.map(ring, shm_id);
 }
 
-size_t append_hex(char* out, size_t p, uint32_t v) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    char tmp[8];
-    unsigned n = 0;
-    do { tmp[n++] = kHex[v & 0xFu]; v >>= 4; } while (v);
-    while (n) out[p++] = tmp[--n];
-    return p;
-}
-
 bool starts_with(const char* s, size_t len, const char* pre) {
     size_t i = 0;
     while (pre[i] != '\0') {
@@ -241,78 +232,43 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_code = got;
             } else if (ctl_idx >= 0 && buf) {
                 const CardState& c = cards[ctl_idx];
-                char out[512]{};
-                size_t p = 0;
-                p = usr::append_str(out, p, "card=");
-                p = usr::append_uint(out, p, static_cast<uint32_t>(ctl_idx));
-                p = usr::append_str(out, p, " drv=");
-                p = usr::append_str(out, p, (c.drv && c.drv->name) ? c.drv->name : "unknown");
-                p = usr::append_str(out, p, " hw=");
-                p = usr::append_uint(out, p, (c.drv && c.drv->hw_present) ? 1u : 0u);
-                p = usr::append_str(out, p, " rate=");
-                p = usr::append_uint(out, p, c.format.rate);
-                p = usr::append_str(out, p, " ch=");
-                p = usr::append_uint(out, p, c.format.channels);
-                p = usr::append_str(out, p, " bits=");
-                p = usr::append_uint(out, p, c.format.bits);
-                p = usr::append_str(out, p, " vol=");
-                p = usr::append_uint(out, p, c.volume);
-                p = usr::append_str(out, p, " mute=");
-                p = usr::append_uint(out, p, c.mute);
-                p = usr::append_str(out, p, " hw_rate=");
-                p = usr::append_uint(out, p, c.drv->sample_rate);
-                p = usr::append_str(out, p, " underruns=");
-                p = usr::append_uint(out, p, c.drv->underruns);
-                p = usr::append_str(out, p, " frames=");
-                p = usr::append_uint(out, p, static_cast<uint32_t>(c.frames_played));
-                p = usr::append_str(out, p, " cap=");
-                p = usr::append_uint(out, p, (c.drv && c.drv->read_pcm) ? 1u : 0u);
+                char out[512];
+                size_t p = usr::fmt_buf(
+                    out, "card=%u drv=%s hw=%u rate=%u ch=%u bits=%u vol=%u mute=%u hw_rate=%u underruns=%u frames=%u cap=%u",
+                    static_cast<unsigned>(ctl_idx), (c.drv && c.drv->name) ? c.drv->name : "unknown",
+                    (c.drv && c.drv->hw_present) ? 1u : 0u, c.format.rate,
+                    static_cast<unsigned>(c.format.channels), static_cast<unsigned>(c.format.bits),
+                    c.volume, c.mute, c.drv->sample_rate, c.drv->underruns,
+                    static_cast<unsigned>(c.frames_played), (c.drv && c.drv->read_pcm) ? 1u : 0u);
                 if (c.drv && c.drv->read_pcm) {
-                    p = usr::append_str(out, p, " rec_frames=");
-                    p = usr::append_uint(out, p, static_cast<uint32_t>(c.frames_recorded));
+                    p = usr::fmt_append(out, p, " rec_frames=%u", static_cast<unsigned>(c.frames_recorded));
                 }
-                p = usr::append_str(out, p, "\n");
+                p = usr::fmt_append(out, p, "\n");
                 if (!c.drv->inputs.empty()) {
-                    p = usr::append_str(out, p, "capture=48000/2/16 input=");
-                    p = usr::append_uint(out, p, c.drv->input);
-                    p = usr::append_str(out, p, " boost_db=");
-                    p = usr::append_uint(out, p, c.drv->boost_db);
+                    p = usr::fmt_append(out, p, "capture=48000/2/16 input=%u boost_db=%u",
+                                        c.drv->input, c.drv->boost_db);
                     for (size_t i = 0; i < c.drv->inputs.size() && p + 32 < sizeof(out); ++i) {
                         const auto& src = c.drv->inputs[i];
-                        p = usr::append_str(out, p, "\n");
-                        p = usr::append_uint(out, p, i);
-                        p = usr::append_str(out, p, src.mic ? " mic" : " line");
-                        if (src.location == 1 || src.location == 2)
-                            p = usr::append_str(out, p, src.location == 1 ? " rear" : " front");
-                        p = usr::append_str(out, p, " pin=");
-                        p = usr::append_uint(out, p, src.pin);
+                        const char* loc = src.location == 1 ? " rear" : src.location == 2 ? " front" : "";
+                        p = usr::fmt_append(out, p, "\n%zu %s%s pin=%u",
+                                            i, src.mic ? "mic" : "line", loc, static_cast<unsigned>(src.pin));
                     }
-                    p = usr::append_str(out, p, "\n");
+                    p = usr::fmt_append(out, p, "\n");
                 }
                 reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
             } else if (ep == ep_opl3 && opl3 && buf) {
-                char out[128]{};
-                size_t p = 0;
-                p = usr::append_str(out, p, "chip=");
-                p = usr::append_str(out, p, opl3->name);
-                p = usr::append_str(out, p, " io=0x");
-                p = append_hex(out, p, opl3->io_base);
-                p = usr::append_str(out, p, " ch=");
-                p = usr::append_uint(out, p, opl3->channels);
-                p = usr::append_str(out, p, "\n");
+                char out[128];
+                const size_t p = usr::fmt_buf(out, "chip=%s io=0x%x ch=%u\n",
+                                              opl3->name, static_cast<unsigned>(opl3->io_base),
+                                              static_cast<unsigned>(opl3->channels));
                 reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
             } else if (ep == ep_midi && midi && midi->read && buf) {
                 reply_code = midi->read(midi, reinterpret_cast<uint8_t*>(buf), msg.len);
             } else if (ep == ep_seq && buf) {
-                char out[128]{};
-                size_t p = 0;
-                p = usr::append_str(out, p, "cards=");
-                p = usr::append_uint(out, p, static_cast<uint32_t>(card_count));
-                p = usr::append_str(out, p, " active_card=");
-                p = usr::append_uint(out, p, static_cast<uint32_t>(seq_card));
-                p = usr::append_str(out, p, " events=");
-                p = usr::append_uint(out, p, seq_events);
-                p = usr::append_str(out, p, "\n");
+                char out[128];
+                const size_t p = usr::fmt_buf(out, "cards=%u active_card=%u events=%u\n",
+                                              static_cast<unsigned>(card_count),
+                                              static_cast<unsigned>(seq_card), seq_events);
                 reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
             } else {
                 reply_code = abi::kErrInval;
