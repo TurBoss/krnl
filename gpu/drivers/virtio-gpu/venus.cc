@@ -314,11 +314,12 @@ bool vgpu_init_venus(VirtioGpuDev* d, abi::IoRing& ring, uint32_t num_capsets) {
     }
 
     // 3. Allocate 64 KiB DMA buffer and bind as a Guest-RAM blob resource for ring + reply shmem.
-    uint64_t pa = 0u;
-    const uintptr_t va = vgpu_venus_dma_va();
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, kVenusDmaBytes, 0, 133);
+    uint64_t pa = 0u, dma_va = 0u;
+    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, kVenusDmaBytes, 0, 133);
     dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0u) return false;
+    dma_sqe.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
+    if (usr::ring_call(ring, dma_sqe) != 0 || pa == 0u || dma_va == 0u) return false;
+    const uintptr_t va = static_cast<uintptr_t>(dma_va);
     __builtin_memset(reinterpret_cast<void*>(va), 0, kVenusDmaBytes);
     d->venus_dma_va = va;
     d->venus_dma_pa = pa;
