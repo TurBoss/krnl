@@ -58,6 +58,9 @@ struct BlkDev {
     bool (*write_sector)(BlkDev* self, abi::IoRing& ring, uint64_t sector, const char* in_buf, size_t len) = nullptr;
     bool (*io_direct_batch)(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) = nullptr;
     bool (*io_direct_sg)(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector, const SgSeg* segs, size_t seg_count) = nullptr;
+    // Optional: zero-copy passthrough directly on a client SHM buffer (used by IPC proxy and LVM2).
+    bool (*io_direct_shm)(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector,
+                          uint32_t shm_id, uint32_t shm_offset, uint32_t byte_len) = nullptr;
     // Optional: the drive writes its own cache to the medium.
     bool (*sync)(BlkDev* self, abi::IoRing& ring) = nullptr;
     // Optional: discard (TRIM/UNMAP/Deallocate) `count` logical sectors starting at `sector`.

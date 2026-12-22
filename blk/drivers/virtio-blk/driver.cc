@@ -151,56 +151,65 @@ bool vblk_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t 
 
 bool vblk_io_direct_batch(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) {
     auto* d = reinterpret_cast<VirtioBlkDev*>(self);
-    if (!d->ready || count == 0 || count > 2) return false;
+    if (!d->ready || count == 0) return false;
+    const size_t max_batch = (d->qsz / 3u > 8u) ? 8u : static_cast<size_t>(d->qsz / 3u);
+    if (max_batch == 0) return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (reqs[i].phys_buf == 0 || reqs[i].byte_len == 0 || (reqs[i].byte_len & 511u) != 0) return false;
+    }
+
     auto* desc = reinterpret_cast<volatile VirtqDesc*>(d->dma_va + 0x000);
     auto* avail_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->dma_va + d->avail_off + 2);
     auto* avail_ring = reinterpret_cast<volatile uint16_t*>(d->dma_va + d->avail_off + 4);
     auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->dma_va + d->used_off + 2);
 
-    for (size_t i = 0; i < count; ++i) {
-        const DirectReq& q = reqs[i];
-        if (q.phys_buf == 0 || q.byte_len == 0 || (q.byte_len & 511u) != 0) return false;
-        const uint16_t d0 = static_cast<uint16_t>(i * 3u);
-        const uint32_t h_off = d->buf_off + static_cast<uint32_t>(i) * 0x20u;
-        const uint32_t s_off = d->buf_off + 0x300u + static_cast<uint32_t>(i);
-        auto* hdr  = reinterpret_cast<volatile VirtioBlkReqHdr*>(d->dma_va + h_off);
-        auto* stat = reinterpret_cast<volatile uint8_t*>(d->dma_va + s_off);
-        hdr->type     = q.is_write ? 1u : 0u;
-        hdr->reserved = 0;
-        hdr->sector   = q.sector;
-        *stat         = 0xFF;
+    for (size_t at = 0; at < count;) {
+        if (!d->ready) return false;
+        const size_t n = (count - at < max_batch) ? (count - at) : max_batch;
+        for (size_t i = 0; i < n; ++i) {
+            const DirectReq& q = reqs[at + i];
+            const uint16_t d0 = static_cast<uint16_t>(i * 3u);
+            const uint32_t h_off = d->buf_off + static_cast<uint32_t>(i) * 0x20u;
+            const uint32_t s_off = d->buf_off + 0x300u + static_cast<uint32_t>(i);
+            auto* hdr  = reinterpret_cast<volatile VirtioBlkReqHdr*>(d->dma_va + h_off);
+            auto* stat = reinterpret_cast<volatile uint8_t*>(d->dma_va + s_off);
+            hdr->type     = q.is_write ? 1u : 0u;
+            hdr->reserved = 0;
+            hdr->sector   = q.sector;
+            *stat         = 0xFF;
 
-        desc[d0 + 0].addr  = d->dma_pa + h_off;
-        desc[d0 + 0].len   = sizeof(VirtioBlkReqHdr);
-        desc[d0 + 0].flags = kVringDescFNext;
-        desc[d0 + 0].next  = static_cast<uint16_t>(d0 + 1u);
+            desc[d0 + 0].addr  = d->dma_pa + h_off;
+            desc[d0 + 0].len   = sizeof(VirtioBlkReqHdr);
+            desc[d0 + 0].flags = kVringDescFNext;
+            desc[d0 + 0].next  = static_cast<uint16_t>(d0 + 1u);
 
-        desc[d0 + 1].addr  = q.phys_buf;
-        desc[d0 + 1].len   = q.byte_len;
-        desc[d0 + 1].flags = q.is_write ? kVringDescFNext : (kVringDescFNext | kVringDescFWrite);
-        desc[d0 + 1].next  = static_cast<uint16_t>(d0 + 2u);
+            desc[d0 + 1].addr  = q.phys_buf;
+            desc[d0 + 1].len   = q.byte_len;
+            desc[d0 + 1].flags = q.is_write ? kVringDescFNext : (kVringDescFNext | kVringDescFWrite);
+            desc[d0 + 1].next  = static_cast<uint16_t>(d0 + 2u);
 
-        desc[d0 + 2].addr  = d->dma_pa + s_off;
-        desc[d0 + 2].len   = 1;
-        desc[d0 + 2].flags = kVringDescFWrite;
-        desc[d0 + 2].next  = 0;
+            desc[d0 + 2].addr  = d->dma_pa + s_off;
+            desc[d0 + 2].len   = 1;
+            desc[d0 + 2].flags = kVringDescFWrite;
+            desc[d0 + 2].next  = 0;
 
-        avail_ring[d->avail_idx % d->qsz] = d0;
-        ++d->avail_idx;
+            avail_ring[d->avail_idx % d->qsz] = d0;
+            ++d->avail_idx;
+        }
+        blk_mb();
+        *avail_idx_ptr = d->avail_idx;
+        blk_mb();
+        d->notify_queue0();
+
+        if (!d->wait_completion(ring, used_idx_ptr)) return false;
+        blk_mb();
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t s_off = d->buf_off + 0x300u + static_cast<uint32_t>(i);
+            if (*reinterpret_cast<volatile uint8_t*>(d->dma_va + s_off) != 0) return false;
+        }
+        at += n;
     }
-    blk_mb();
-    *avail_idx_ptr = d->avail_idx;
-    blk_mb();
-    d->notify_queue0();
-
-    if (!d->wait_completion(ring, used_idx_ptr)) return false;
-    blk_mb();
-    bool all_ok = true;
-    for (size_t i = 0; i < count; ++i) {
-        const uint32_t s_off = d->buf_off + 0x300u + static_cast<uint32_t>(i);
-        if (*reinterpret_cast<volatile uint8_t*>(d->dma_va + s_off) != 0) all_ok = false;
-    }
-    return all_ok;
+    return true;
 }
 
 bool vblk_read_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) {
