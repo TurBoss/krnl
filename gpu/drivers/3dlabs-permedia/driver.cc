@@ -15,16 +15,6 @@ constexpr uint32_t kSlotBytes = 65536, kSlots = 8;
 constexpr uint32_t kUnpostedBoot = 0x31, kUnpostedConfig = 0x259fffff, kDefaultBoot = 0x20, kDefaultConfig = 0xe6002021;
 constexpr uint32_t kMinReserve = 1u << 20;
 
-uintptr_t dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x0000001000340000ULL);
-#elif defined(__i386__)
-    return driver_fixed_va(0x20300000U);
-#else
-    return driver_fixed_va(0x10340000U);
-#endif
-}
-
 void restore_memory(PmDev* d) {
     if (is_pm3(d)) {
         for (uint32_t i = 0; i < kPm3LocalMemRegs; ++i) glint::w32(d->mmio, kPm3LocalMemCaps + i * 8, d->local_mem[i]);
@@ -142,12 +132,13 @@ void setup_ring(PmDev* d) {
     r.start = glint::pm_start, r.trailer = glint::pm_trailer, r.read_output = glint::pm_read_output;
     r.reset = soft_reset, r.on_reset = on_reset;
     for (uint32_t slots = kSlots; slots >= 2; slots /= 2) {
-        uint64_t pa = 0;
+        uint64_t pa = 0, va = 0;
         const uint32_t bytes = slots * kSlotBytes;
-        abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, dma_va_base(), bytes, 0, 131);
+        abi::Sqe q = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, bytes, 0, 131);
         q.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-        if (usr::ring_call(*d->io, q) == 0 && pa && pa + bytes <= 0xffffffffull) {
-            d->dma_va = dma_va_base();
+        q.aux[1] = reinterpret_cast<uintptr_t>(&va);
+        if (usr::ring_call(*d->io, q) == 0 && pa && va && pa + bytes <= 0xffffffffull) {
+            d->dma_va = static_cast<uintptr_t>(va);
             if (glint::ring_init(r, reinterpret_cast<uint8_t*>(d->dma_va), static_cast<uint32_t>(pa), kSlotBytes, slots)) return;
         }
     }
