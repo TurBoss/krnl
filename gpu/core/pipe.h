@@ -67,6 +67,7 @@ struct Surface {
     uint32_t level = 0, layer = 0;
     abi::PipeTexTarget target = abi::PipeTexTarget::k2D;
     uint32_t tex_width = 0, tex_height = 0, depth = 1, levels = 1; // driver layout only
+    uint32_t use = 0; // driver layout only: Texture::use, from which the driver may have chosen the layout
     bool driver_zs = false; // depth/stencil in the driver's layout (FbDev::pipe_zs_size): mem is the whole BO
     uint32_t samples = 1;
     uint64_t sample_stride = 0; // linear: bytes from one sample's plane to the next

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "mga_internal.h"
+#include "drivers/common/firmware.h"
 
 namespace fb::mga {
 
@@ -135,65 +136,16 @@ bool mga_install_warp(MgaDev* m, const uint8_t* fw, size_t len) {
 }
 
 bool mga_load_warp_fw(abi::IoRing& ring, MgaDev* m) {
-    const bool g200 = mga_is_g200(m);
-    const char* const kPaths[2] = {
-        g200 ? "/nfs/firmware/matrox/g200_warp.fw" : "/nfs/firmware/matrox/g400_warp.fw",
-        g200 ? "/lib/firmware/matrox/g200_warp.fw" : "/lib/firmware/matrox/g400_warp.fw",
-    };
-    int32_t fd = -1;
-    for (const char* p : kPaths) {
-        int32_t r = abi::kErrAgain;
-        for (uint32_t tries = 0; tries < 256u && r == abi::kErrAgain; ++tries) {
-            r = usr::p9_open(ring, p, abi::kOpenRead);
-            if (r == abi::kErrAgain) {
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 138));
-            }
-        }
-        if (r >= 0) { fd = r; break; }
-    }
-    if (fd < 0) { m->base.hw_warp_info = 2u; return false; }
-
-    const int32_t shmid = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, 0, 132));
-    if (shmid <= 0) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 133));
-        m->base.hw_warp_info = 3u;
-        return false;
-    }
-    const uintptr_t shm_va = usr::shm_map(ring, static_cast<uint32_t>(shmid), 4096u);
-    if (shm_va == 0) {
-        usr::shm_unmap(ring, static_cast<uint32_t>(shmid));
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 133));
-        m->base.hw_warp_info = 4u;
-        return false;
-    }
-    static uint8_t fw_buf[20480];
+    uint8_t* fw_buf = nullptr;
     size_t fw_len = 0;
-    const auto* sbuf = reinterpret_cast<const uint8_t*>(shm_va);
-    while (fw_len < sizeof(fw_buf)) {
-        size_t ch = sizeof(fw_buf) - fw_len;
-        if (ch > 1024u) ch = 1024u;
-        abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(ch), 0, 135);
-        rd.flags = abi::kSqeFlagShm;
-        rd.aux[0] = static_cast<uint32_t>(shmid);
-        rd.offset = 0;
-        rd.aux[1] = fw_len;
-        int32_t rr = abi::kErrAgain;
-        for (uint32_t tries = 0; tries < 256u && rr == abi::kErrAgain; ++tries) {
-            rr = usr::ring_call(ring, rd);
-            if (rr == abi::kErrAgain) {
-                usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 139));
-            }
-        }
-        if (rr <= 0) break;
-        const size_t got = (static_cast<size_t>(rr) < ch) ? static_cast<size_t>(rr) : ch;
-        for (size_t i = 0; i < got; ++i) fw_buf[fw_len + i] = sbuf[i];
-        fw_len += got;
-        if (got < ch) break;
+    if (!fw::Reader(ring).load(mga_is_g200(m) ? "matrox/g200_warp.fw" : "matrox/g400_warp.fw", &fw_buf, &fw_len, 6u,
+                               65536u)) {
+        m->base.hw_warp_info = 2u;
+        return false;
     }
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 136));
-    usr::shm_unmap(ring, static_cast<uint32_t>(shmid));
-
-    if (!mga_install_warp(m, fw_buf, fw_len)) { m->base.hw_warp_info = 500000u + static_cast<uint32_t>(fw_len); return false; }
+    const bool placed = mga_install_warp(m, fw_buf, fw_len);
+    usr::free(fw_buf);
+    if (!placed) { m->base.hw_warp_info = 500000u + static_cast<uint32_t>(fw_len); return false; }
     mga_mb();
     if (!mga_warp_hw_init(m)) return false;
     m->warp_enabled = true;
