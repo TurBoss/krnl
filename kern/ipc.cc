@@ -257,6 +257,11 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
         if (t.pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kOpen))
             t.pending_tty_generation = reply && reply->aux[0] == abi::kReplyTerminal
                 ? static_cast<uint32_t>(reply->aux[1]) : 0;
+        if (t.pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kStat)) {
+            t.pending_mtime = {};
+            if (reply && reply->aux[0] == abi::kReplyStat && (reply->aux[1] & abi::kReplyStatMtime) && reply->len < 1000000000u)
+                t.pending_mtime = {reply->offset, reply->len, 0};
+        }
         t.pending_stat_high = stat_high;
         t.pending_stat_mode = reply && reply->aux[0] == abi::kReplyStat
             ? static_cast<uint16_t>(reply->aux[2] & (abi::kStatModeValid | 07777u)) : 0;

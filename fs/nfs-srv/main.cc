@@ -207,6 +207,7 @@ constexpr uint32_t kNf4Reg            = 1u;
 constexpr uint32_t kNf4Dir            = 2u;
 constexpr uint32_t kFattrTypeBit      = 1u << 1; // FATTR4_TYPE (1)
 constexpr uint32_t kFattrSizeBit      = 1u << 4; // FATTR4_SIZE (4)
+constexpr uint32_t kFattrMtimeBit     = 1u << 21; // FATTR4_TIME_MODIFY (53)
 constexpr uint32_t kFattrModeBit      = 1u << 1; // word1 bit 1 = FATTR4_MODE (33)
 
 constexpr uint32_t kOpenAccessRead    = 1u;
@@ -1768,6 +1769,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             usr::IpcPathView pv(ring, msg);
             attrs.mask |= kFattrModeBit;
             uint32_t ftype = kNf4Reg;
+            attrs.mask |= kFattrMtimeBit;
             uint64_t fsize = 0;
             const bool found = msg.fid != 0 ? g_fids.open(msg.fid) && g_nfs.getattr(ring, g_fids[msg.fid - 1].fh, &ftype, &fsize, &attrs)
                                             : pv.ok() && g_nfs.lookup_path(ring, pv.data(), pv.len(), nullptr, &ftype, &fsize, &attrs);
@@ -1787,6 +1789,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 st.kind = kind;
                 st.size = sz32;
                 st.blocks = (sz32 + 511u) / 512u;
+                if (attrs.mask & kFattrMtimeBit) {
+                    const uint64_t sec = attrs.values.get_u64();
+                    const uint32_t nsec = attrs.values.get_u32();
+                    if (!attrs.values.ok || nsec >= 1000000000u) { reply_status = abi::kErrIo; goto send_reply; }
+                    reply.aux[1] |= abi::kReplyStatMtime;
+                    reply.offset = sec;
+                    reply.len = nsec;
+                }
                 if (msg.shm_id != 0 && (msg.reserved & abi::kIpcFlagPathShm) == 0) {
                     char* dst = map_client_shm(ring, msg.shm_id, msg.shm_offset, sizeof(st));
                     if (dst) {

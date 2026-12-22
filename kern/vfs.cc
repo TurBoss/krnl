@@ -1349,19 +1349,19 @@ int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t 
     if (entry.kind == FdKind::kBootElf) return stat_boot_module(sqe, entry.fid);
     if (entry.kind == FdKind::kDevDtProp) {
         const uint32_t sz = entry.fid;
-        return put_stat(sqe, {.inode = 0, .kind = 1u, .size = sz, .blocks = sz / 512u + (sz % 512u != 0)});
+        return put_synthetic_stat(sqe, {.inode = 0, .kind = 1u, .size = sz, .blocks = sz / 512u + (sz % 512u != 0)});
     }
     if (entry.kind == FdKind::kDevBusAttr) {
         const uint32_t bus = entry.service >> 24;
         if (bus == 4 && (entry.fid == 3 || entry.fid == 5 || entry.fid == 6)) {
-            return put_stat(sqe, {.inode = 0, .kind = 1u, .size = 0, .blocks = 0});
+            return put_synthetic_stat(sqe, {.inode = 0, .kind = 1u, .size = 0, .blocks = 0});
         }
         kern::String out;
         format_dev_bus_attr(bus, entry.service & 0xFFFFFFu, entry.fid, out);
         const uint32_t sz = static_cast<uint32_t>(out.size());
-        return put_stat(sqe, {.inode = 0, .kind = 1u, .size = sz, .blocks = sz / 512u + (sz % 512u != 0)});
+        return put_synthetic_stat(sqe, {.inode = 0, .kind = 1u, .size = sz, .blocks = sz / 512u + (sz % 512u != 0)});
     }
-    return put_stat(sqe, {.inode = 0, .kind = entry.stat_kind, .size = 0, .blocks = 0});
+    return put_synthetic_stat(sqe, {.inode = 0, .kind = entry.stat_kind, .size = 0, .blocks = 0});
 }
 
 int32_t prefix_service(const char* resolved, size_t resolved_len) {
@@ -1453,13 +1453,24 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     return builtin_path(t, sqe, resolved, resolved_len, false);
 }
 
-int32_t put_stat(const abi::Sqe& sqe, const abi::StatInfo& info) {
+static bool put_mtime(const abi::Sqe& sqe, const abi::ClockTime& mtime) {
+    return !(sqe.op_flags & abi::kStatMtime) ||
+           (sqe.aux[1] && copy_to_user(static_cast<hal::VirtAddr>(sqe.aux[1]), &mtime, sizeof(mtime)));
+}
+
+static int32_t put_stat(const abi::Sqe& sqe, const abi::StatInfo& info) {
     const auto to = static_cast<hal::VirtAddr>(sqe.aux[0]);
     return to == 0 || copy_to_user(to, &info, sizeof(info)) ? abi::kErrOk : abi::kErrPerm;
 }
 
+int32_t put_synthetic_stat(const abi::Sqe& sqe, const abi::StatInfo& info) {
+    if (!put_mtime(sqe, {g_boot_epoch, 0, 0})) return abi::kErrPerm;
+    return put_stat(sqe, info);
+}
+
 int32_t stat_boot_module(const abi::Sqe& sqe, uint32_t i) {
     const auto size = static_cast<uint32_t>(g_boot->modules[i].size);
+    if (!put_mtime(sqe, {KRNL_BUILD_EPOCH, 0, 0})) return abi::kErrPerm;
     return put_stat(sqe, {.inode = i + 1u, .kind = 1, .size = size, .blocks = size / 512u + (size % 512u != 0)});
 }
 
@@ -1511,25 +1522,25 @@ int32_t stat_open_file(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
     const FdEntry& fd = process_of(t).fds[sqe.handle];
     if (fd.kind == FdKind::kVfsDir || fd.kind == FdKind::kDevBusDir || fd.kind == FdKind::kDevDtDir) {
-        return put_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
+        return put_synthetic_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
     }
     if (fd.kind == FdKind::kDevDtProp) {
         const uint32_t sz = fd.server_fid;
-        return put_stat(sqe, {.inode = 0, .kind = 1, .size = sz, .blocks = sz / 512u + (sz % 512u != 0)});
+        return put_synthetic_stat(sqe, {.inode = 0, .kind = 1, .size = sz, .blocks = sz / 512u + (sz % 512u != 0)});
     }
     if (fd.kind == FdKind::kDevBusAttr) {
         const uint32_t bus = fd.service_idx >> 24;
         if (bus == 4 && (fd.server_fid == 3 || fd.server_fid == 5 || fd.server_fid == 6)) {
-            return put_stat(sqe, {.inode = 0, .kind = 1, .size = 0, .blocks = 0});
+            return put_synthetic_stat(sqe, {.inode = 0, .kind = 1, .size = 0, .blocks = 0});
         }
         kern::String out;
         format_dev_bus_attr(bus, fd.service_idx & 0xFFFFFFu, fd.server_fid, out);
         const uint32_t sz = static_cast<uint32_t>(out.size());
-        return put_stat(sqe, {.inode = 0, .kind = 1, .size = sz, .blocks = sz / 512u + (sz % 512u != 0)});
+        return put_synthetic_stat(sqe, {.inode = 0, .kind = 1, .size = sz, .blocks = sz / 512u + (sz % 512u != 0)});
     }
     if (fd.kind == FdKind::kBootElf && fd.server_fid < g_boot->module_count) return stat_boot_module(sqe, fd.server_fid);
     const ServiceEndpoint* svc = service_of(fd);
-    if (!svc || fd.server_fid == 0 || !svc->files) return put_stat(sqe, {.inode = 0, .kind = 4, .size = 0, .blocks = 0});
+    if (!svc || fd.server_fid == 0 || !svc->files) return put_synthetic_stat(sqe, {.inode = 0, .kind = 4, .size = 0, .blocks = 0});
     return send_meta_op(t, fd.service_idx, abi::OpCode::kStat, 0, nullptr, 0, fd.server_fid, should_resched);
 }
 
@@ -1543,6 +1554,7 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
             sqe.op_flags <= static_cast<uint32_t>(abi::FileControl::kLstat))
             return static_cast<int32_t>(t->pending_ipc_svc + 1); // device identity within this boot
         if (op == abi::OpCode::kStat && st >= 0) {
+            if (!put_mtime(sqe, t->pending_mtime)) return abi::kErrPerm;
             const uint32_t u = static_cast<uint32_t>(st), size = (u & 0x0FFFFFFFu) | t->pending_stat_high;
             const int32_t rc = put_stat(sqe, {.inode = 0, .kind = (u >> 28) & 0xFu, .size = size, .blocks = size / 512u + (size % 512u != 0)});
             if (rc == 0 && (sqe.op_flags & abi::kStatMode) && (t->pending_stat_mode & abi::kStatModeValid))
@@ -1574,7 +1586,7 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
         for (size_t i = 0; i < g_services.size(); ++i) {
             const ServiceEndpoint& svc = g_services[i];
             if (svc.active && !svc.is_prefix && str_eq(path, plen, svc.path.data()))
-                return (sqe.op_flags & abi::kStatMount) ? abi::kErrNotImpl : put_stat(sqe, {.inode = 0, .kind = 4, .size = 0, .blocks = 0});
+                return (sqe.op_flags & abi::kStatMount) ? abi::kErrNotImpl : put_synthetic_stat(sqe, {.inode = 0, .kind = 4, .size = 0, .blocks = 0});
         }
     }
     int32_t best_svc = prefix_service(path, plen);
@@ -1594,7 +1606,7 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     const ServiceEndpoint& svc = g_services[best_svc];
     const size_t best_len = svc.path.size();
     const bool is_root = (plen == best_len);
-    if (op == abi::OpCode::kStat && is_root && !svc.files) return put_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
+    if (op == abi::OpCode::kStat && is_root && !svc.files) return put_synthetic_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
     const char* sub = nullptr;
     size_t sub_len = 0u;
     prefix_subpath(path, plen, best_len, sub, sub_len);
@@ -3030,9 +3042,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return emit_read_span(sqe, rbuf, n, false); // a stream: the offset does not apply
     }
     if (fd.kind == FdKind::kDevRtc) {
-        const uint64_t epoch = (g_rtc_base_secs != 0ULL)
-            ? (g_rtc_base_secs + g_timer_ticks / 100u)
-            : (g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 1767225600ULL);
+        const uint64_t epoch = realtime().sec;
         uint64_t days = epoch / 86400u;
         const uint32_t sec_of_day = static_cast<uint32_t>(epoch % 86400u);
         // Clamp to 1 billion years (2,500,000 Gregorian 400-year cycles) to prevent u32 year overflow.

@@ -45,6 +45,7 @@ uint64_t g_alarm_at = 0;
 uint32_t g_load_due = 500;    // tick of the next load sample
 // Runnable tasks, sampled every five seconds in units of 1/2048 task.
 uint32_t g_load_avg[3]{};
+uint64_t g_boot_epoch = 0;
 uint64_t g_rtc_base_secs = 0;
 
 // Signed seconds added to a board's RTC at boot. Never alter the hardware clock.
@@ -1546,6 +1547,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     kwrite("[kern] krnl booting on %s (%u-bit) / %s " KRNL_VERSION " (" KRNL_GIT_REV ", " __DATE__ " " __TIME__ ")\n",
            boot.arch_name, boot.word_bits, boot.platform_name);
     if (ops.boot_report) ops.boot_report(kwrite_buf);
+    g_boot_epoch = realtime().sec;
 
     g_pmm.init(boot.mem_regions, boot.mem_region_count, boot.phys_map_base, boot.cpu_count, boot.dma_limit);
     kern::String::set_allocator(&g_pmm, boot.phys_map_base);
