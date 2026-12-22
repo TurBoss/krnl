@@ -42,6 +42,7 @@ struct Rig {
     uint32_t classics = ~0u; // texture environments of glTexEnv the pictures use, one bit per Classic
     std::function<PipeFmt(PipeFmt color)> depth_for; // the one depth format of a colour format, if the card ties them
     std::function<void(P::State&, P::Fixed&)> scene; // makes a random scene one the card draws without notes
+    std::function<void(PipeFmt color)> color_target; // before the clears of a scene, the format it draws to (e.g. the CPU view)
     bool persp_mip = true; // perspective triangles sample mipmaps exactly (else they are drawn with a perspective of 1)
     uint32_t z24_tolerance = 8; // unorm24 steps a Z24 depth may differ from the reference (float depth formats: more)
     std::function<void()> open;   // a new card
@@ -521,6 +522,7 @@ void test_pictures(uint32_t rounds) {
         const bool c565 = one_in(3);
         const PipeFmt cf = c565 ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm, zr = rnd(2) ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm;
         const PipeFmt zf = g_rig.depth_for ? g_rig.depth_for(cf) : zr;
+        if (g_rig.color_target) g_rig.color_target(cf);
         st->ncolor = 1, st->color[0] = window(cf, kColorAt), st->zs = window(zf, kDepthAt);
 
         // clears, with the masks they honour
