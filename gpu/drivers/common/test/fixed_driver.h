@@ -749,7 +749,10 @@ void test_pictures(uint32_t rounds) {
                 }
             if (units) printf("%s", fragment_glsl(*f, units).c_str());
         }
-        if (one_in(3)) test_blit(rnd(3) ? st->color[0] : st->zs);
+        if (one_in(3)) { // a depth the CPU cannot read is not checked after a copy either
+            const bool color = rnd(3);
+            if (color || g_rig.depth_readable) test_blit(color ? st->color[0] : st->zs);
+        }
         if (g_rig.old_hooks && one_in(5)) check(g_rig.old_hooks() == old, "%s: the old hooks draw something else", g_where.c_str());
     }
     printf("%-18s %lu scenes, %lu pixels drawn, %lu differ; %s\n", g_rig.name.c_str(), static_cast<unsigned long>(t.scenes), static_cast<unsigned long>(t.drawn),
