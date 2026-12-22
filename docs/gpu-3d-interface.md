@@ -584,7 +584,10 @@ Colour buffers take the format of a screen depth in `DrmReq::fmt` (see `include/
 list what they render in `kFormatCaps`). One in the screen's format flips; any other is converted when it is presented.
 libGL creates its window buffers in the screen's format when the pipe renders it, like a GLX visual of the screen's
 depth, and reports their channel sizes in `GL_RED_BITS` and the others; else they are 32-bit and converted at present.
-`KRNL_GL_BPP=32` keeps 32 bits. `GL_DITHER` changes nothing: no depth is dithered.
+`KRNL_GL_BPP=32` keeps 32 bits. `GL_DITHER` changes nothing: no depth is dithered. Vulkan swapchains keep
+`VK_FORMAT_B8G8R8A8` images on every screen and are converted when presented at other depths: the GPUs Vulkan runs on
+drive 32 bpp screens, where they flip. wm-srv composes into scanout buffers of the screen's format, the text console
+draws into one, and both flip them.
 
 ## Colour buffers in the driver's layout
 

@@ -199,7 +199,20 @@ void window(Client& c, uint32_t depth) {
     caps.op = static_cast<uint32_t>(abi::DrmOp::kPipeCaps), caps.cs_shm_id = c.shm, caps.cs_shm_off = 4096;
     check(c.call(caps) >= 0, "pipe caps", depth);
     for (const bool same : {true, false}) {
-        if (same && gpu::fmt2d_color(g_card.fmt) == abi::PipeFmt::kNone) continue; // 2D only
+        if (same && gpu::fmt2d_color(g_card.fmt) == abi::PipeFmt::kNone) { // 2D only: the console's buffer
+            abi::DrmReq q{};
+            q.flags = abi::kGemFlagVram | abi::kGemFlagScanout, q.width = 300, q.height = 200, q.bpp = 32;
+            q.fmt = static_cast<uint32_t>(g_card.fmt);
+            const abi::DrmResp b = c.create(q);
+            c.cmd(GpuCmdOp::kFillRect, {b.handle, 0, 0, 300, 200, 0x00405060});
+            abi::DrmReq ms{};
+            ms.op = static_cast<uint32_t>(abi::DrmOp::kModeSetCrtc), ms.handle = b.handle, ms.width = 300, ms.height = 200;
+            check(b.handle && c.submit() >= 0 && c.call(ms) >= 0 && g_shown_at == b.vram_off && screen_px(7, 7) == packed(0x405060),
+                  "a buffer of a 2D-only screen format is shown", depth);
+            g_shown_at = 0;
+            c.close(b.handle);
+            continue;
+        }
         abi::DrmReq q{};
         q.flags = abi::kGemFlagVram, q.width = 300, q.height = 200, q.x = abi::kTexUseTarget;
         if (same && g_card.fmt != Fmt2d::kXrgb8888) q.fmt = static_cast<uint32_t>(g_card.fmt);

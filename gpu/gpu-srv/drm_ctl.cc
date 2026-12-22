@@ -270,7 +270,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
                 : (req.flags & abi::kGemFlagFmtArgb1555) ? 3u : 0u;
         const bool is_z24s8 = (req.flags & abi::kGemFlagDepth24S8) != 0u;
         const auto by_fmt = static_cast<abi::Fmt2d>(req.fmt); // colour buffers of the screen's formats
-        if (req.fmt && ((req.flags & (abi::kGemFlagDepth | abi::kGemFlagDepth24S8)) || gpu::fmt2d_color(by_fmt) == gpu::pipe::PipeFmt::kNone))
+        if (req.fmt && ((req.flags & (abi::kGemFlagDepth | abi::kGemFlagDepth24S8)) || !gpu::fmt_depth(by_fmt)))
             return;
         if (req.fmt) tex_fmt = legacy_tex_fmt(by_fmt);
         bpp = req.fmt ? gpu::fmt2d(by_fmt).bpp
