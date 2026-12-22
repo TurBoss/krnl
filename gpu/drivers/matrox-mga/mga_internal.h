@@ -451,7 +451,7 @@ bool mga_prepare(MgaDev* m, const pipe::State& st, const tnl::Batch& b, bool war
 void mga_draw_state(MgaDev* m, const MgaDraw& d);
 void mga_tex_regs(MgaDev* m, uint32_t stage, const TexRegs& t, const TexRegs* prev, bool warp, uint32_t& cur_ctl2);
 void mga_textures(MgaDev* m, const MgaDraw& d, bool warp);
-uint32_t mga_twice(uint32_t argb);
+uint32_t mga_twice(const FbDev* dev, uint32_t argb);
 void mga_coords(const FbDev* dev, const MgaDraw& d, const tnl::Batch& b, uint32_t first, MgaCoords& o);
 bool mga_draw_warp(MgaDev* m, const MgaDraw& d, const tnl::Batch& b);
 void mga_trapezoids(MgaDev* m, const MgaDraw& d, const tnl::Batch& b, uint32_t first);

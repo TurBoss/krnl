@@ -420,8 +420,8 @@ inline TexRegs texture_regs(const FbDev* dev, const pipe::TexBinding& b, const C
     const bool lin = tnl::min_filter(s) == abi::PipeFilter::kLinear, mag = s.mag == abi::PipeFilter::kLinear;
     const uint32_t min = !mip ? (lin ? 2u : 0u) : s.mip == abi::PipeMipFilter::kNearest ? (lin ? 0xau : 8u) : lin ? 0xcu : 9u;
     const uint32_t maps = last - first;
-    // magnification starts at a LOD of 0.5 instead of 0 as GL has it for this pair of filters
-    r.filter = 0x00100000u | min | (mag ? 0x20u : 0u) | (mag && mip && !lin ? 0x20u : 0x10u) << 21 | (maps & 7u) << 29 | (maps >> 3) << 18;
+    // FTHRES 0x10: minification above a LOD of 0 whatever the filters (GL 4.6, Vulkan; 0x20 is the 0.5 of GL 2.1)
+    r.filter = 0x00100000u | min | (mag ? 0x20u : 0u) | 0x10u << 21 | (maps & 7u) << 29 | (maps >> 3) << 18;
     float bc[4];
     pipe::fmt_border(t.fmt, s.border, bc);
     r.border = pack_constant(bc);
