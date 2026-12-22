@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "drivers/3dlabs-common/test/glint_model.h"
+
 namespace emu {
 
 namespace R = fb::pm;
@@ -89,28 +91,9 @@ struct Card {
     // --- the command stream ---
     void run(uint32_t pa, uint32_t n) {
         if (pa < dma_pa || pa - dma_pa + uint64_t{n} * 4 > dma_bytes) return fail("DMA of %u words at %x", n, pa);
-        const uint8_t* p = dma + (pa - dma_pa);
-        auto word = [p](uint32_t i) {
-            uint32_t v;
-            memcpy(&v, p + i * 4, 4);
-            return abi::le32_to_cpu(v);
-        };
         ++batches, words += n;
-        for (uint32_t i = 0; i < n;) {
-            const uint32_t c = word(i++), t = G::cmd_tag(c);
-            if (G::cmd_mode(c) == 2) {
-                for (uint32_t m = G::cmd_count(c), k = 0; m; m >>= 1, ++k)
-                    if (m & 1) {
-                        if (i >= n) return fail("indexed command past the batch end");
-                        exec((t & ~15u) | k, word(i++));
-                    }
-                continue;
-            }
-            if (G::cmd_mode(c) == 3) return fail("command mode 3: %x", c);
-            const uint32_t count = G::cmd_count(c) + 1, step = G::cmd_mode(c) == 1;
-            if (i + count > n) return fail("command %x past the batch end", c);
-            for (uint32_t k = 0; k < count; ++k) exec(t + k * step, word(i++));
-        }
+        glint::run_stream(dma + (pa - dma_pa), n, [this](uint32_t t, uint32_t v) { exec(t, v); },
+                          [this](const char* m, uint32_t a, uint32_t b) { fail(m, a, b); });
         if (mono_left) fail("batch ended inside a bit mask rectangle");
     }
 
@@ -165,14 +148,7 @@ struct Card {
         store(at, (old & ~m) | (px & m), n);
         ++pixels;
     }
-    // GL logic operation op on source and destination bits (GLINT LogicalOpMode codes are in GL order)
-    static uint32_t rop(uint32_t op, uint32_t s, uint32_t d) {
-        static const uint8_t kTable[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15}; // bit 2 s + d
-        uint32_t r = 0;
-        for (uint32_t k = 0; k < 4; ++k)
-            if (kTable[op & 15] >> k & 1) r |= (k & 2 ? s : ~s) & (k & 1 ? d : ~d);
-        return r;
-    }
+    static uint32_t rop(uint32_t op, uint32_t s, uint32_t d) { return glint::rop(op, s, d); }
 
     // Render: rectangles of the 2D operations (fills, copies, bit masks) and the fast fill trapezoids of the Permedia 3
     void render(uint32_t cmd) {
@@ -342,15 +318,9 @@ struct Card {
         return r;
     }
 
-    struct Vtx {
-        double x, y, z, c[4], f, s[2][3]; // s, t, q of each unit
-    };
+    using Vtx = glint::Vtx;
     Vtx vertex(uint32_t store) {
-        Vtx v{};
-        for (int k = 0; k < 4; ++k) v.c[k] = f(store + R::kVsR + k);
-        v.f = f(store + R::kVsR + 4), v.x = f(store + R::kVsR + 5), v.y = f(store + R::kVsR + 6), v.z = f(store + R::kVsR + 7);
-        for (int k = 0; k < 3; ++k) v.s[0][k] = f(store + R::kVsS + k), v.s[1][k] = f(store - R::kPm3VsS1Below + R::kVsS + k);
-        return v;
+        return glint::vertex([this](uint32_t t) { return f(t); }, store, pm3 ? R::kPm3VsS1Below : 0);
     }
     Unit unit(uint32_t i) {
         Unit u;
@@ -414,18 +384,7 @@ struct Card {
         return r;
     }
 
-    static bool compare(uint32_t func, uint32_t a, uint32_t b) { // GL order: a passes against reference b
-        switch (func & 7) {
-        case 0: return false;
-        case 1: return a < b;
-        case 2: return a == b;
-        case 3: return a <= b;
-        case 4: return a > b;
-        case 5: return a != b;
-        case 6: return a >= b;
-        default: return true;
-        }
-    }
+    static bool compare(uint32_t func, uint32_t a, uint32_t b) { return glint::compare(func, a, b); }
     static Rgba abgr(uint32_t v) { return {{(v & 255) / 255.0, (v >> 8 & 255) / 255.0, (v >> 16 & 255) / 255.0, (v >> 24) / 255.0}}; }
     // Permedia 3 composite stage word over previous, fragment, constant, texture 0 and texture 1 colours
     Rgba composite(uint32_t word, const Rgba* src, bool alpha_word) {
@@ -660,9 +619,6 @@ struct Card {
                 if (v[k].y < v[top].y || (v[k].y == v[top].y && v[k].x < v[top].x)) top = k;
             for (int k = 0; k < 3; ++k) v[k].c[3] = v[top].c[3];
         }
-        auto edge = [](const Vtx& a, const Vtx& b, double x, double y) { return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x); };
-        const double area = edge(v[0], v[1], v[2].x, v[2].y);
-        if (area == 0) return;
         const uint32_t sm = tag[G::kScissorMode], ss = tag[G::kScreenSize];
         int x0 = 0, y0 = 0, x1 = static_cast<int>(lim), y1 = x1;
         if (sm & G::kScissorScreen) x1 = std::min<int>(x1, ss & 0xffff), y1 = std::min<int>(y1, ss >> 16);
@@ -670,48 +626,11 @@ struct Card {
             x0 = std::max<int>(x0, tag[G::kScissorMinXY] & 0xffff), y0 = std::max<int>(y0, tag[G::kScissorMinXY] >> 16);
             x1 = std::min<int>(x1, tag[G::kScissorMaxXY] & 0xffff), y1 = std::min<int>(y1, tag[G::kScissorMaxXY] >> 16);
         }
-        x0 = std::max(x0, static_cast<int>(std::floor(std::min({v[0].x, v[1].x, v[2].x}))));
-        y0 = std::max(y0, static_cast<int>(std::floor(std::min({v[0].y, v[1].y, v[2].y}))));
-        x1 = std::min(x1, static_cast<int>(std::ceil(std::max({v[0].x, v[1].x, v[2].x}))) + 1);
-        y1 = std::min(y1, static_cast<int>(std::ceil(std::max({v[0].y, v[1].y, v[2].y}))) + 1);
-        auto at = [&](double x, double y) {
-            double w[3];
-            for (int i = 0; i < 3; ++i) w[i] = edge(v[(i + 1) % 3], v[(i + 2) % 3], x, y) / area;
-            Vtx p{};
-            p.x = x, p.y = y;
-            for (int i = 0; i < 3; ++i) {
-                p.z += w[i] * v[i].z, p.f += w[i] * v[i].f;
-                for (int k = 0; k < 4; ++k) p.c[k] += w[i] * v[i].c[k];
-                for (int u = 0; u < 2; ++u)
-                    for (int k = 0; k < 3; ++k) p.s[u][k] += w[i] * v[i].s[u][k];
-            }
-            for (uint32_t u = 0; u < nunits; ++u) { // texels of the bound level (Permedia 2) or of level 0 (Permedia 3)
-                const double q = p.s[u][2], sx = pm3 ? (1 << units[u].wl) : 2048.0, sy = pm3 ? (1 << units[u].hl) : 2048.0;
-                p.s[u][0] = q != 0 ? p.s[u][0] / q * sx : 0, p.s[u][1] = q != 0 ? p.s[u][1] / q * sy : 0;
-            }
-            return p;
-        };
-        for (int y = y0; y < y1; ++y)
-            for (int x = x0; x < x1; ++x) {
-                const double cx = x + 0.5, cy = y + 0.5;
-                bool in = true;
-                for (int i = 0; i < 3 && in; ++i) {
-                    const Vtx &a = v[(i + 1) % 3], &b = v[(i + 2) % 3];
-                    const double w = edge(a, b, cx, cy) / area;
-                    const double ex = (b.x - a.x) * (area > 0 ? 1 : -1), ey = (b.y - a.y) * (area > 0 ? 1 : -1);
-                    in = w > 0 || (w == 0 && (ey < 0 || (ey == 0 && ex > 0)));
-                }
-                if (!in) continue;
-                const Vtx p = at(cx, cy);
-                double lambda[2] = {0, 0};
-                for (uint32_t u = 0; u < nunits; ++u) {
-                    const Vtx px = at(cx + 1, cy), py = at(cx, cy + 1);
-                    const double dx = std::hypot(px.s[u][0] - p.s[u][0], px.s[u][1] - p.s[u][1]);
-                    const double dy = std::hypot(py.s[u][0] - p.s[u][0], py.s[u][1] - p.s[u][1]);
-                    lambda[u] = std::log2(std::max(std::max(dx, dy), 1e-12));
-                }
-                fragment(x, y, p, lambda, units, nunits);
-            }
+        // texels of the bound level (Permedia 2) or of level 0 (Permedia 3)
+        double tw[2], th[2];
+        for (uint32_t u = 0; u < nunits; ++u) tw[u] = pm3 ? (1 << units[u].wl) : 2048.0, th[u] = pm3 ? (1 << units[u].hl) : 2048.0;
+        glint::rasterize(v, x0, y0, x1, y1, nunits, tw, th,
+                         [&](int x, int y, const Vtx& p, const double* lambda) { fragment(x, y, p, lambda, units, nunits); });
     }
 };
 

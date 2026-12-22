@@ -63,16 +63,17 @@ FbDev* probe_matrox_m9x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     size_t vram = static_cast<size_t>(pinfo.bar[0].size);
     if (vram > kMaxCpuVramBytes) vram = kMaxCpuVramBytes;
 
-    // Reserve top of identity VRAM for restore pool, cursor, 2D scratch, 3D transient streams, and system arena.
+    // Reserve top of identity VRAM for restore pool, cursor, 2D scratch, 3D transient streams, record buf, and sys arena.
     const size_t reserved = ((kRestoreBytes + kCursorBytes + kFillScratchBytes +
-                              kTransientBytes + kSysArenaBytes + 0x1FFFFu) & ~size_t(0xFFFFu));
+                              kTransientBytes + kRecordBytes + kSysArenaBytes + 0x2FFFFu) & ~size_t(0xFFFFu));
     if (vram <= reserved + (4ULL << 20)) return nullptr;
     const uint32_t rsv_base = static_cast<uint32_t>(vram - reserved);
     d.restore_vram   = rsv_base;
     d.cursor_vram    = (rsv_base + kRestoreBytes + 0xFFFu) & ~0xFFFu;
     d.fill_src_vram  = (d.cursor_vram + kCursorBytes + 0xFFFu) & ~0xFFFu;
     d.transient_vram = (d.fill_src_vram + kFillScratchBytes + 0xFFFu) & ~0xFFFu;
-    d.sys_vram       = (d.transient_vram + kTransientBytes + 0xFFFu) & ~0xFFFu;
+    d.record_vram    = (d.transient_vram + kTransientBytes + 0xFFFu) & ~0xFFFu;
+    d.sys_vram       = (d.record_vram + kRecordBytes + 0xFFFu) & ~0xFFFu;
 
     d.base.name = "matrox-m9x";
     d.base.hw_present = true;

@@ -394,6 +394,44 @@ constexpr uint32_t kSecBytes    = 128u * 1024u; // Secondary packet buffer
 constexpr uint32_t kVtxBytes    = 256u * 1024u; // DMA vertex buffer for 3D draws
 constexpr uint32_t kWbBytes     = 4096u;        // Writeback fence page
 
+constexpr uint32_t kMaxHeads = 2u;
+
+struct ParheliaBios {
+    bool     pins_valid = false;
+    bool     ddc_pin_ids_from_rom = false;
+    uint16_t pins_version = 0;
+    uint32_t pins_offset = 0;
+    uint32_t ddc_pin_ids = 0x05070608u;
+    uint8_t  pins[512]{};
+    uint32_t pins_len = 0;
+
+    uint16_t u16(uint32_t off) const {
+        if (!pins_valid || off + 2u > pins_len) return 0u;
+        return static_cast<uint16_t>(pins[off] | (static_cast<uint16_t>(pins[off + 1u]) << 8));
+    }
+    uint32_t u32(uint32_t off) const {
+        if (!pins_valid || off + 4u > pins_len) return 0u;
+        return static_cast<uint32_t>(pins[off]) |
+               (static_cast<uint32_t>(pins[off + 1u]) << 8) |
+               (static_cast<uint32_t>(pins[off + 2u]) << 16) |
+               (static_cast<uint32_t>(pins[off + 3u]) << 24);
+    }
+};
+
+struct ParheliaHead {
+    bool         enabled = false;
+    bool         edid_valid = false;
+    bool         edid_digital = false;
+    uint32_t     width = 0;
+    uint32_t     height = 0;
+    uint32_t     pitch = 0;
+    uint32_t     vram_off = 0;
+    uint8_t      ddc_scl = 0;
+    uint8_t      ddc_sda = 1;
+    EdidModeInfo edid_info{};
+    i2c::BitBang ddc{};
+};
+
 struct ParheliaDev {
     FbDev            base{};
     abi::IoRing*     ring = nullptr;
@@ -405,6 +443,9 @@ struct ParheliaDev {
     bool             warp_ok = false;
     bool             hung = false;
     bool             edid_digital = false;
+
+    ParheliaBios     bios{};
+    ParheliaHead     heads[kMaxHeads]{};
 
     // DMA buffers (primary ring, secondary command buffer, vertex buffer, writeback page)
     uint32_t*        primary_cpu = nullptr;
@@ -456,8 +497,12 @@ bool cs_submit(ParheliaDev& d, bool wait);
 bool engine_init(ParheliaDev& d);
 bool engine_wait_idle(ParheliaDev& d);
 
-// Display / KMS (parhelia_display.cc)
+// Display / KMS / VBIOS PInS / Dual-Head (parhelia_display.cc)
+bool bios_parse(const uint8_t* rom, size_t size, ParheliaBios& out);
+bool bios_ddc_pins(const ParheliaBios& bios, uint32_t line, uint8_t& scl, uint8_t& sda);
 void display_init(ParheliaDev& d);
+bool hw_set_mode_head(ParheliaDev& d, uint32_t head, uint32_t width, uint32_t height, uint32_t depth);
+bool hw_set_scanout_head(ParheliaDev& d, uint32_t head, uint32_t vram_off, bool vsync);
 bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth);
 bool hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
 bool hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y);
