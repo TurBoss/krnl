@@ -2449,6 +2449,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_i128_i128_display.o \
 	$(USER_DIR)/fb_i128_i128_2d.o \
 	$(USER_DIR)/fb_i128_i128_3d.o \
+	$(USER_DIR)/fb_riva.o \
+	$(USER_DIR)/fb_riva_riva_display.o \
+	$(USER_DIR)/fb_riva_riva_2d.o \
+	$(USER_DIR)/fb_riva_riva_3d.o \
 	$(USER_DIR)/fb_3dlabs_glint.o \
 	$(USER_DIR)/fb_permedia.o \
 	$(USER_DIR)/fb_permedia_pm_display.o \
@@ -2718,6 +2722,14 @@ $(USER_DIR)/fb_i128.o: gpu/drivers/number9-i128/driver.cc $(I128_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_i128_%.o: gpu/drivers/number9-i128/%.cc $(I128_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+RIVA_HDRS := $(wildcard gpu/drivers/nv-riva/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_riva.o: gpu/drivers/nv-riva/driver.cc $(RIVA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_riva_%.o: gpu/drivers/nv-riva/%.cc $(RIVA_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
