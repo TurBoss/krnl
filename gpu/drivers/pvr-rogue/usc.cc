@@ -532,9 +532,14 @@ struct Compiler {
     const FragBlend& blend;
     const FragConsts* consts = nullptr;
     uint8_t temp_map[kMaxIrTemps][4]{};
-    uint32_t temp_last_use[kMaxIrTemps]{};
+    uint32_t temp_last_use[kMaxIrTemps][4]{};
     uint8_t free_pool[kMaxTempRegs]{};
     uint32_t free_count = 0;
+    static constexpr uint32_t kImmCacheSize = 16u;
+    uint32_t imm_cache_bits[kImmCacheSize]{};
+    uint8_t imm_cache_reg[kImmCacheSize]{};
+    uint32_t imm_cache_n = 0;
+    bool in_control_flow = false;
     bool input_loaded[4][4]{};
     uint8_t input_temp[4][4]{};
     uint32_t next_temp = 4;
@@ -549,16 +554,41 @@ struct Compiler {
 
     bool init() {
         for (uint32_t i = 0; i < kMaxIrTemps; ++i) {
-            temp_last_use[i] = 0u;
-            for (uint32_t c = 0; c < 4; ++c) temp_map[i][c] = 0xffu;
+            for (uint32_t c = 0; c < 4u; ++c) {
+                temp_last_use[i][c] = 0u;
+                temp_map[i][c] = 0xffu;
+            }
         }
         for (uint32_t i = 0; i < 4u; ++i)
             for (uint32_t c = 0; c < 4u; ++c) input_temp[i][c] = 0xffu;
+        // Per-channel liveness: track the last PC each (temp, channel) is read,
+        // extending loop-carried uses to the end of the enclosing loop.
+        uint32_t loop_depth = 0u;
+        uint32_t loop_end_pc[8]{};
         for (uint32_t pc = 0; pc < ir.code.size(); ++pc) {
             const auto& ins = ir.code[pc];
+            if (ins.op == gpu::shader::Op::kLoop && loop_depth < 8u) {
+                uint32_t d = 1u, end_pc = static_cast<uint32_t>(ir.code.size());
+                for (uint32_t q = pc + 1u; q < ir.code.size(); ++q) {
+                    if (ir.code[q].op == gpu::shader::Op::kLoop) ++d;
+                    else if (ir.code[q].op == gpu::shader::Op::kEndLoop && --d == 0u) {
+                        end_pc = q + 1u;
+                        break;
+                    }
+                }
+                loop_end_pc[loop_depth++] = end_pc;
+            } else if (ins.op == gpu::shader::Op::kEndLoop && loop_depth > 0u) {
+                --loop_depth;
+            }
+            const uint32_t live_until = loop_depth > 0u ? loop_end_pc[loop_depth - 1u] : (pc + 1u);
             for (uint32_t s = 0; s < 3u; ++s) {
                 if (ins.src[s].file == gpu::shader::File::kTemp && ins.src[s].index < kMaxIrTemps) {
-                    temp_last_use[ins.src[s].index] = pc + 1u;
+                    const uint32_t ti = ins.src[s].index;
+                    for (uint32_t c = 0; c < 4u; ++c) {
+                        const uint32_t lane = gpu::shader::swz_comp(ins.src[s].swizzle, static_cast<uint8_t>(c));
+                        if (lane < 4u && live_until > temp_last_use[ti][lane])
+                            temp_last_use[ti][lane] = live_until;
+                    }
                 }
             }
         }
@@ -594,12 +624,11 @@ struct Compiler {
     void reclaim_dead_temps(uint32_t pc) {
         const uint32_t end_pc = pc + 1u;
         for (uint32_t i = 0; i < ir.temps && i < kMaxIrTemps; ++i) {
-            if (temp_last_use[i] == end_pc) {
-                for (uint32_t c = 0; c < 4u; ++c) {
-                    if (temp_map[i][c] != 0xffu && free_count < kMaxTempRegs) {
-                        free_pool[free_count++] = temp_map[i][c];
-                        temp_map[i][c] = 0xffu;
-                    }
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (temp_last_use[i][c] == end_pc && temp_map[i][c] != 0xffu &&
+                    free_count < kMaxTempRegs) {
+                    free_pool[free_count++] = temp_map[i][c];
+                    temp_map[i][c] = 0xffu;
                 }
             }
         }
@@ -669,11 +698,24 @@ struct Compiler {
             result = const_reg(kConstOne);
             return true;
         }
+        if (!in_control_flow) {
+            for (uint32_t i = 0; i < imm_cache_n; ++i) {
+                if (imm_cache_bits[i] == bits) {
+                    result = temp(imm_cache_reg[i]);
+                    return true;
+                }
+            }
+        }
         const uint8_t t = alloc_temp();
         if (t == 0xffu) return false;
         uint8_t ins[16];
         const uint32_t n = enc_mov_imm(ins, temp(t), bits);
         if (!emit(ins, n)) return false;
+        if (!in_control_flow && imm_cache_n < kImmCacheSize) {
+            imm_cache_bits[imm_cache_n] = bits;
+            imm_cache_reg[imm_cache_n] = t;
+            ++imm_cache_n;
+        }
         result = temp(t);
         return true;
     }
@@ -1667,6 +1709,7 @@ struct Compiler {
             case gpu::shader::Op::kU2F:  if (!emit_ialu_op(IntOp::kU2F,  true,  ins)) return false; break;
             case gpu::shader::Op::kIf: {
                 out.uses_control_flow = true;
+                in_control_flow = true;
                 Reg cond{};
                 if (!resolve_src(ins.src[0], 0u, cond) || !to_temp(cond, cond)) return false;
                 uint8_t buf[16];
@@ -1685,10 +1728,12 @@ struct Compiler {
                 uint8_t buf[16];
                 if (!emit(buf, enc_cndend(buf))) return false;
                 --if_depth;
+                if (if_depth == 0u && loop_depth == 0u) in_control_flow = false;
                 break;
             }
             case gpu::shader::Op::kLoop: {
                 out.uses_control_flow = true;
+                in_control_flow = true;
                 if (loop_depth >= 8u) { fail("loop nesting too deep"); return false; }
                 loop_stack[loop_depth++] = {out.bytes, {}, 0u};
                 break;
@@ -2168,7 +2213,51 @@ bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out) {
         return false;
     };
 
-    for (const auto& ins : ir.code) {
+    // Shared DRC wait tracking (allows back-to-back loads to overlap in flight)
+    // and dead workgroup barrier elimination when no memory op follows.
+    bool pending_drc0 = false;
+    uint64_t pending_temp_mask = 0u;
+    auto flush_drc0 = [&]() -> bool {
+        if (!pending_drc0) return true;
+        uint8_t wbuf[8]{};
+        if (!emit(wbuf, enc_wdf(wbuf, 0u))) return false;
+        pending_drc0 = false;
+        pending_temp_mask = 0u;
+        return true;
+    };
+    auto has_later_mem_op = [&](size_t from_pc) -> bool {
+        for (size_t q = from_pc + 1u; q < ir.code.size(); ++q) {
+            switch (ir.code[q].op) {
+            case gpu::shader::Op::kLdG:
+            case gpu::shader::Op::kStG:
+            case gpu::shader::Op::kLdS:
+            case gpu::shader::Op::kStS:
+            case gpu::shader::Op::kLdImg:
+            case gpu::shader::Op::kStImg:
+            case gpu::shader::Op::kAtomG:
+            case gpu::shader::Op::kAtomS:
+            case gpu::shader::Op::kAtomImg:
+                return true;
+            default:
+                break;
+            }
+        }
+        return false;
+    };
+
+    for (size_t pc = 0; pc < ir.code.size(); ++pc) {
+        const auto& ins = ir.code[pc];
+        // Wait on pending DRC0 loads before reading any temp they target.
+        if (pending_drc0) {
+            for (uint32_t s = 0; s < 3u; ++s) {
+                if (ins.src[s].file == gpu::shader::File::kTemp &&
+                    ins.src[s].index < 64u &&
+                    ((pending_temp_mask >> ins.src[s].index) & 1u)) {
+                    if (!flush_drc0()) return false;
+                    break;
+                }
+            }
+        }
         uint8_t buf[16]{};
         switch (ins.op) {
         case gpu::shader::Op::kNop:
@@ -2229,10 +2318,12 @@ bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out) {
             const uint8_t d0 = get_temp(ins.dst.index, 0u);
             if (d0 == 0xffu) return false;
             if (!emit(buf, enc_ld(buf, 0u, temp(d0), shared(static_cast<uint16_t>(unit * 2u)), 1u))) return false;
-            if (!emit(buf, enc_wdf(buf, 0u))) return false;
+            pending_drc0 = true;
+            if (ins.dst.index < 64u) pending_temp_mask |= (uint64_t{1} << ins.dst.index);
             break;
         }
         case gpu::shader::Op::kStG: {
+            if (!flush_drc0()) return false;
             const uint32_t unit = ins.unit;
             if (unit >= 8u) { out.why = "compute sbuf unit out of range"; return false; }
             out.sbuf_mask |= 1u << unit;
@@ -2240,7 +2331,7 @@ bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out) {
             Reg val{};
             if (!resolve_src(ins.src[1], 0u, val)) return false;
             if (!emit(buf, enc_st(buf, 0u, val, shared(static_cast<uint16_t>(unit * 2u)), 1u))) return false;
-            if (!emit(buf, enc_wdf(buf, 0u))) return false;
+            pending_drc0 = true;
             break;
         }
         case gpu::shader::Op::kLdImg: {
@@ -2251,10 +2342,12 @@ bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out) {
             const uint8_t d0 = get_temp(ins.dst.index, 0u);
             if (d0 == 0xffu) return false;
             if (!emit(buf, enc_ld(buf, 0u, temp(d0), shared(static_cast<uint16_t>(16u + unit * 2u)), 1u))) return false;
-            if (!emit(buf, enc_wdf(buf, 0u))) return false;
+            pending_drc0 = true;
+            if (ins.dst.index < 64u) pending_temp_mask |= (uint64_t{1} << ins.dst.index);
             break;
         }
         case gpu::shader::Op::kStImg: {
+            if (!flush_drc0()) return false;
             const uint32_t unit = ins.unit;
             if (unit >= 4u) { out.why = "compute image unit out of range"; return false; }
             out.image_mask |= 1u << unit;
@@ -2262,7 +2355,7 @@ bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out) {
             Reg val{};
             if (!resolve_src(ins.src[1], 0u, val)) return false;
             if (!emit(buf, enc_st(buf, 0u, val, shared(static_cast<uint16_t>(16u + unit * 2u)), 1u))) return false;
-            if (!emit(buf, enc_wdf(buf, 0u))) return false;
+            pending_drc0 = true;
             break;
         }
         case gpu::shader::Op::kIAdd:
@@ -2307,8 +2400,11 @@ bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out) {
             break;
         case gpu::shader::Op::kBarrier:
         case gpu::shader::Op::kMemBar:
-            out.uses_barrier = true;
-            if (!emit(buf, enc_barrier(buf))) return false;
+            if (!flush_drc0()) return false;
+            if (has_later_mem_op(pc)) {
+                out.uses_barrier = true;
+                if (!emit(buf, enc_barrier(buf))) return false;
+            }
             break;
         default:
             out.why = "unsupported compute op";
@@ -2316,6 +2412,7 @@ bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out) {
         }
     }
 
+    if (!flush_drc0()) return false;
     uint8_t end_ins[16]{};
     if (!emit(end_ins, enc_end_compute(end_ins))) return false;
     while (out.bytes & 15u) {

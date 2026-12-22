@@ -56,27 +56,30 @@ struct DeviceInfo {
     bool has_gpu_multicore;
     bool has_sys_bus_secure_reset;
     bool has_brn71242;
+    bool has_gs_rta_support;
+    bool slc_coherent;
+    uint16_t optimal_temps;
 };
 
 constexpr DeviceInfo kKnownDevices[] = {
     // B-Series (Rogue XE, 16x16 tiles)
-    {bvnc_pack(36, 50,  54, 182), "BXE-4-32",  "B-Series", FwProcessor::kMips,  16, 16, 1, 512,  1216u * 16u, 156, 12, true,  false, true,  true,  true,  false, false},
-    {bvnc_pack(36, 29,  52, 182), "BXE-2-32",  "B-Series", FwProcessor::kMips,  16, 16, 1, 512,  1216u * 16u, 156, 12, true,  false, true,  true,  true,  false, false},
-    {bvnc_pack(36, 52, 104, 182), "BXM-4-64",  "B-Series", FwProcessor::kRiscv, 16, 16, 1, 512,  1216u * 16u, 156, 12, true,  false, true,  true,  true,  false, false},
-    {bvnc_pack(36, 56, 104, 183), "BXM-4-64",  "B-Series", FwProcessor::kRiscv, 16, 16, 1, 512,  1216u * 16u, 156, 12, true,  false, true,  true,  true,  false, false},
-    {bvnc_pack(36, 53, 104, 796), "BXS-4-64",  "B-Series", FwProcessor::kRiscv, 16, 16, 1, 512,  1216u * 16u, 156, 12, true,  false, true,  true,  true,  false, false},
+    {bvnc_pack(36, 50,  54, 182), "BXE-4-32",  "B-Series", FwProcessor::kMips,  16, 16, 1, 512,  1216u * 16u, 156, 12, true,  false, true,  true,  true,  false, false, false, false, 16},
+    {bvnc_pack(36, 29,  52, 182), "BXE-2-32",  "B-Series", FwProcessor::kMips,  16, 16, 1, 512,  1216u * 16u, 156, 12, true,  false, true,  true,  true,  false, false, false, false, 16},
+    {bvnc_pack(36, 52, 104, 182), "BXM-4-64",  "B-Series", FwProcessor::kRiscv, 16, 16, 1, 512,  1216u * 16u, 156, 12, true,  false, true,  true,  true,  false, false, true,  true,  16},
+    {bvnc_pack(36, 56, 104, 183), "BXM-4-64",  "B-Series", FwProcessor::kRiscv, 16, 16, 1, 512,  1216u * 16u, 156, 12, true,  false, true,  true,  true,  false, false, true,  true,  16},
+    {bvnc_pack(36, 53, 104, 796), "BXS-4-64",  "B-Series", FwProcessor::kRiscv, 16, 16, 1, 512,  1216u * 16u, 156, 12, true,  false, true,  true,  true,  false, false, true,  true,  16},
     // A-Series (Rogue XE, 16x16 tiles)
-    {bvnc_pack(33, 15,  11,   3), "AXE-1-16M", "A-Series", FwProcessor::kMips,  16, 16, 1, 256,   512u * 16u, 104,  8, true,  false, true,  true,  false, false, true},
+    {bvnc_pack(33, 15,  11,   3), "AXE-1-16M", "A-Series", FwProcessor::kMips,  16, 16, 1, 256,   512u * 16u, 104,  8, true,  false, true,  true,  false, false, true,  false, false, 16},
     // Series8XE (GE8300)
-    {bvnc_pack(22, 67,  54,  30), "GE8300",    "Series8XE", FwProcessor::kMeta, 16, 16, 1, 512,  1024u * 16u, 104,  8, false, true,  false, false, false, false, false},
-    {bvnc_pack(22, 68,  54,  30), "GE8300",    "Series8XE", FwProcessor::kMeta, 16, 16, 1, 512,  1024u * 16u, 104,  8, false, true,  false, false, false, false, false},
-    {bvnc_pack(22, 102, 54,  38), "GE8300",    "Series8XE", FwProcessor::kMeta, 16, 16, 1, 512,  1024u * 16u, 104,  8, false, true,  false, false, false, false, false},
+    {bvnc_pack(22, 67,  54,  30), "GE8300",    "Series8XE", FwProcessor::kMeta, 16, 16, 1, 512,  1024u * 16u, 104,  8, false, true,  false, false, false, false, false, false, false, 16},
+    {bvnc_pack(22, 68,  54,  30), "GE8300",    "Series8XE", FwProcessor::kMeta, 16, 16, 1, 512,  1024u * 16u, 104,  8, false, true,  false, false, false, false, false, false, false, 16},
+    {bvnc_pack(22, 102, 54,  38), "GE8300",    "Series8XE", FwProcessor::kMeta, 16, 16, 1, 512,  1024u * 16u, 104,  8, false, true,  false, false, false, false, false, false, false, 16},
     // Series7XE / Series6XT / Series6 (META FW)
-    {bvnc_pack(15,  5,   1,  64), "GE7800",    "Series7XE", FwProcessor::kMeta, 32, 32, 1, 512,  1024u * 16u, 104,  8, false, false, false, false, false, false, false},
-    {bvnc_pack( 5,  9,   1,  46), "GX6110",    "Series6",   FwProcessor::kMeta, 32, 32, 1, 512,  1024u * 16u,  56,  8, false, false, false, false, false, false, false},
-    {bvnc_pack( 4, 40,   2,  51), "GX6250",    "Series6XT", FwProcessor::kMeta, 32, 32, 2, 512,  1152u * 16u,  56,  8, false, false, false, false, false, false, false},
-    {bvnc_pack( 4, 45,   2,  58), "GX6250",    "Series6XT", FwProcessor::kMeta, 32, 32, 2, 512,  1152u * 16u,  56,  8, false, false, false, false, false, false, false},
-    {bvnc_pack( 4, 46,   6,  62), "GX6650",    "Series6XT", FwProcessor::kMeta, 32, 32, 6, 512,  1152u * 16u,  56,  8, false, false, false, false, false, false, false},
+    {bvnc_pack(15,  5,   1,  64), "GE7800",    "Series7XE", FwProcessor::kMeta, 32, 32, 1, 512,  1024u * 16u, 104,  8, false, false, false, false, false, false, false, false, false, 16},
+    {bvnc_pack( 5,  9,   1,  46), "GX6110",    "Series6",   FwProcessor::kMeta, 32, 32, 1, 512,  1024u * 16u,  56,  8, false, false, false, false, false, false, false, false, false, 16},
+    {bvnc_pack( 4, 40,   2,  51), "GX6250",    "Series6XT", FwProcessor::kMeta, 32, 32, 2, 512,  1152u * 16u,  56,  8, false, false, false, false, false, false, false, false, false, 16},
+    {bvnc_pack( 4, 45,   2,  58), "GX6250",    "Series6XT", FwProcessor::kMeta, 32, 32, 2, 512,  1152u * 16u,  56,  8, false, false, false, false, false, false, false, false, false, 16},
+    {bvnc_pack( 4, 46,   6,  62), "GX6650",    "Series6XT", FwProcessor::kMeta, 32, 32, 6, 512,  1152u * 16u,  56,  8, false, false, false, false, false, false, false, false, false, 16},
 };
 
 inline const DeviceInfo* find_device_info(uint64_t bvnc) {
