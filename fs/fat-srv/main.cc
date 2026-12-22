@@ -1131,7 +1131,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (fs.ex.fat) {
                         reply_status = fs.read_exfat(f.loc, msg.file_offset, dst + msg.shm_offset, msg.len);
                     } else if (f.is_root || (f.loc.attr & kAttrDir) != 0) {
-                        char lbuf[512]{};
+                        static char lbuf[2048];
                         const uint32_t dclus = f.is_root ? fs.root_clus
                                                          : ((f.loc.first_clus >= 2u) ? f.loc.first_clus : fs.root_clus);
                         const size_t lpos = fs.list_dir(dclus, lbuf, sizeof(lbuf));

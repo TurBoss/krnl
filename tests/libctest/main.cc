@@ -136,6 +136,7 @@ extern "C" int main(int argc, char** argv) {
     }
 
     // 4. POSIX mkdir + open/write + stat + rename + opendir/readdir + unlink.
+    // Names with spaces keep their full spelling through the directory read ABI.
     bool fs_ok = false;
     if (mkdir("/ext2/tmp/lctmp", 0755) == 0) {
         const int f = open("/ext2/tmp/lctmp/a", O_WRONLY | O_CREAT);
@@ -146,16 +147,24 @@ extern "C" int main(int argc, char** argv) {
             struct stat st{};
             if (synced && stat("/ext2/tmp/lctmp/a", &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 8 &&
                 rename("/ext2/tmp/lctmp/a", "/ext2/tmp/lctmp/b") == 0) {
+                const int sf = open("/ext2/tmp/lctmp/space file", O_WRONLY | O_CREAT | O_TRUNC);
+                const bool space_file = sf >= 0 && write(sf, "space", 5) == 5;
+                if (sf >= 0) close(sf);
+                const bool space_dir = mkdir("/ext2/tmp/lctmp/space dir", 0755) == 0;
                 DIR* dir = opendir("/ext2/tmp/lctmp");
-                bool saw_b = false;
+                bool saw_b = false, saw_file = false, saw_dir = false;
                 if (dir) {
                     struct dirent* ent;
                     while ((ent = readdir(dir)) != nullptr) {
                         if (strcmp(ent->d_name, "b") == 0) saw_b = true;
+                        if (strcmp(ent->d_name, "space file") == 0 && ent->d_type == DT_REG) saw_file = true;
+                        if (strcmp(ent->d_name, "space dir") == 0 && ent->d_type == DT_DIR) saw_dir = true;
                     }
                     closedir(dir);
                 }
-                if (saw_b && unlink("/ext2/tmp/lctmp/b") == 0) fs_ok = true;
+                if (saw_b && saw_file && saw_dir && space_file && space_dir &&
+                    unlink("/ext2/tmp/lctmp/b") == 0 && unlink("/ext2/tmp/lctmp/space file") == 0 &&
+                    rmdir("/ext2/tmp/lctmp/space dir") == 0) fs_ok = true;
             }
         }
     }

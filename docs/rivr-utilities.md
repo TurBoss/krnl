@@ -111,7 +111,7 @@ The Rivr submodule supplies the runtime changes. The i386 entry point skips krnl
 
 - **Ownership and timestamps** — `install` rejects `-o`, `-g` and `-p`. The filesystem API needs ownership changes and arbitrary timestamp updates for these options. Do not rely on archive extraction to restore all host metadata.
 - **Console** — `vi` uses the serial console and an 80 × 24 fallback. Terminal resizing and full PTY control are outside this port. For filters, supply a file, a pipe or `<` redirection.
-- **Arguments and paths** — The interactive line holds 127 bytes. Each disk process gets up to 15 arguments including the program name, totaling at most 128 bytes with NUL terminators. Pipelines support four stages. The kernel resolves paths in a 64-byte buffer. Directory listings and the inherited environment are whitespace-delimited.
+- **Arguments and paths** — The interactive line holds 127 bytes. Each disk process gets up to 15 arguments including the program name, totaling at most 128 bytes with NUL terminators. Pipelines support four stages. The kernel resolves paths in a 64-byte buffer. Directory listings are NUL-delimited (directory entries end in `/`); the inherited environment is NUL-delimited NAME=value strings, so names and values keep their spaces.
 - **Resources** — The ELF loader accepts at most 160 KiB per executable. A single heap mapping is limited to 256 KiB. Commands that buffer an entire input, including `xargs` and `vi`, can run out of memory on large files.
 - **MIPS64** — The binaries cross-build. The GXemul target needs a disk attachment or another way to load the populated ext2 image before it can run the pack.
 
