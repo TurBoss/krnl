@@ -524,6 +524,16 @@ void register_device(blk::BlkDev* dev) {
         }
     }
     add_disk(dev, nullptr, number);
+    // Bind /dev/mapper/<vg>-<lv> -> /dev/blk<number> for LVM2 logical volumes.
+    if (dev->name && usr::starts_with(dev->name, "lvm:") && dev->name[4]) {
+        char alias[96], target[32];
+        const size_t alen = usr::fmt_buf(alias, "/dev/mapper/%s", dev->name + 4);
+        const size_t tlen = usr::fmt_buf(target, "/dev/blk%u", number);
+        abi::Sqe b = usr::make_sqe(abi::OpCode::kBind, 0, reinterpret_cast<uintptr_t>(alias), static_cast<uint32_t>(alen), 0, 104);
+        b.aux[0] = reinterpret_cast<uintptr_t>(target);
+        b.aux[1] = static_cast<uint32_t>(tlen);
+        (void)usr::ring_call(g_ring, b);
+    }
 }
 
 void poll_slots() {

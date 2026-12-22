@@ -96,11 +96,17 @@ void open_card(Chip chip) {
             P::Sampler& s = st.tex[1][u].samp;
             // levels of detail per primitive: Permedia 2 always, Permedia 3 with two textures
             if (!pm3 || units == 3) s.mip = abi::PipeMipFilter::kNone, s.min = s.mag;
+            // Permedia 3 nearest mipmaps: one filter on both sides of the level of detail the half level bias moves
+            if (pm3 && s.mip == abi::PipeMipFilter::kNearest) s.min = s.mag;
+            const P::Texture& t = st.tex[1][u].tex;
+            const uint32_t first = std::min(t.base_level, t.levels - 1), last = std::max(first, std::min(t.max_level, t.levels - 1));
+            const bool mip = s.mip != abi::PipeMipFilter::kNone && last > first;
             for (uint32_t a = 0; a < 2; ++a) {
                 abi::PipeWrap& w = s.wrap[a];
                 if (w == abi::PipeWrap::kClamp && (s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear)) w = abi::PipeWrap::kClampToBorder;
-                // Permedia 3 one texel levels: the repeated texel instead of the border
-                if (pm3 && w == abi::PipeWrap::kClampToBorder && (a ? st.tex[1][u].tex.height : st.tex[1][u].tex.width) == 1) w = abi::PipeWrap::kClampToEdge;
+                // Permedia 3 one texel levels, also the smallest of a mipmap: the repeated texel instead of the border
+                const uint32_t size = a ? t.height : t.width;
+                if (pm3 && w == abi::PipeWrap::kClampToBorder && (fb::fixed::mip_dim(size, first) == 1 || (mip && fb::fixed::mip_dim(size, last) == 1))) w = abi::PipeWrap::kClampToEdge;
             }
             abi::PipeTexEnv& e = f.unit[u].env;
             if (!pm3) continue;

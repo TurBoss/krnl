@@ -511,7 +511,7 @@ struct ServiceEndpoint {
     bool files;       // kServeFiles
     bool fs_space;    // kServeFsSpace
     bool read_only;   // kServeReadOnly
-    abi::FsType fs_type;
+    char fs_type[16]; // optional registered filesystem type name (from kServe aux[0]/aux[1])
     Readiness ready;  // of all files of an exact path, which share fid 0
     uint32_t remote_cpu;
     uint32_t epoch;     // another one for each server whose descriptors are not those of the server before

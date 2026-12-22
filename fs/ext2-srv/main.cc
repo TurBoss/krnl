@@ -2025,7 +2025,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
         static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
         abi::kServeFileControl | abi::kServeMap | abi::kServeFsSpace | (fs.read_only ? abi::kServeReadOnly : 0u), 102);
-    serve.aux[0] = static_cast<uint32_t>(abi::FsType::kExt2);
+    usr::set_serve_fstype(serve, "ext2");
     const int32_t ep_root = usr::ring_call(ring, serve);
 
     Locks locks;
