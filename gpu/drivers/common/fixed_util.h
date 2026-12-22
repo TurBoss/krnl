@@ -23,6 +23,15 @@ inline uint32_t log2_floor(uint32_t v) { return 31u - static_cast<uint32_t>(__bu
 inline bool pow2(uint32_t v) { return !(v & (v - 1u)); }
 inline uint32_t align_to(uint32_t v, uint32_t a) { return (v + a - 1u) & ~(a - 1u); } // a: a power of two
 
+// Mip levels packed one after the other at multiples of 32 bytes, rows of their width (Mesa mach64 and r128)
+inline uint32_t mip_dim(uint32_t d, uint32_t l) { return d >> l ? d >> l : 1u; }
+inline uint32_t packed_level_offset(const gpu::pipe::Texture& t, uint32_t l) {
+    const uint32_t cpp = gpu::pipe::fmt_info(t.fmt).bytes;
+    uint32_t o = 0;
+    for (uint32_t i = 0; i < l; ++i) o += align_to(mip_dim(t.width, i) * mip_dim(t.height, i) * cpp, 32u);
+    return o;
+}
+
 // Bits of a pixel the colour mask (bit 0 red) lets through, repeated to 32 bits for 16-bit formats
 inline uint32_t plane_mask(abi::PipeFmt f, uint32_t m) {
     const bool r = m & 1u, g = m & 2u, b = m & 4u, a = m & 8u;
