@@ -60,6 +60,7 @@ struct Rig {
     uint32_t color_pitch = 0; // bytes from row to row of linear colour windows, for cards with one pitch for all; 0: tight
     bool target_alpha = true; // draws write the alpha of 8888 targets; false: the hardware's is unknown, it is not compared
     bool depth_readable = true; // false: the card keeps no depth buffer in memory, depth is not compared, colour shows its tests
+    bool edge_neighbours = false; // a differing pixel passes with the card's colour at one of its 8 neighbours in the reference: rasterizers without exact edges
     std::function<void()> open;   // a new card
     std::function<void()> finish; // what the CPU reads after this is what was drawn
     // What the state makes of the colours of the triangle and the textures
@@ -723,12 +724,20 @@ void test_pictures(uint32_t rounds) {
         uint64_t differ = 0, drawn = 0;
         uint32_t worst = 0, at = 0;
         const uint32_t tol = static_cast<uint32_t>((c16 ? 18 : 3) * (logic ? 1 : scale) + (units ? 2 : 0)) * (b.enable && tri.b.verts > 40 ? 3 : b.enable ? 2 : 1);
-        for (uint32_t i = 0; i < kW * kH; ++i) {
+        for (uint32_t i = 0; stipple && i < kW * kH; ++i) {
             const uint32_t y = i / kW, row = st->rs.flags & abi::kPipeRsFragCoordLowerLeft ? kH - 1 - y : y;
-            if (stipple && !(st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1)) sw[i] = before[0][i], sz[i] = before[1][i];
+            if (!(st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1)) sw[i] = before[0][i], sz[i] = before[1][i];
+        }
+        for (uint32_t i = 0; i < kW * kH; ++i) {
             drawn += sw[i] != before[0][i] || (g_rig.depth_readable && sz[i] != before[1][i]);
             if (!undecided.empty() && undecided[i]) continue;
-            const uint32_t d = distance(col.fmt, hw[i], sw[i]);
+            uint32_t d = distance(col.fmt, hw[i], sw[i]);
+            const int x = static_cast<int>(i % kW), y = static_cast<int>(i / kW);
+            for (int k = 0; g_rig.edge_neighbours && d > tol && k < 9; ++k) {
+                const int nx = x + k % 3 - 1, ny = y + k / 3 - 1;
+                if (k != 4 && nx >= 0 && ny >= 0 && nx < static_cast<int>(kW) && ny < static_cast<int>(kH))
+                    d = std::min(d, distance(col.fmt, hw[i], sw[static_cast<uint32_t>(ny) * kW + static_cast<uint32_t>(nx)]));
+            }
             if (d > tol || (g_rig.depth_readable && !inexact && distance(st->zs.fmt, hz[i], sz[i]) > (zf == PipeFmt::kZ16Unorm ? 2u : g_rig.z24_tolerance))) ++differ, worst = std::max(worst, d), at = i;
         }
         ++t.scenes;
