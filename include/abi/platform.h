@@ -43,6 +43,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformStarFiveGmac = 46,
     kPlatformEspScsi = 47,
     kPlatformJh7110I2c = 48,
+    kPlatformSunFfb = 49, // Sun Creator/Creator3D (SUNW,ffb) and Elite3D (SUNW,afb) on UPA
 };
 
 struct PlatformDevInfo {
