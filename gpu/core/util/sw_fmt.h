@@ -211,6 +211,22 @@ template <> struct Px<PipeFmt::kB5G5R5A1Unorm> {
         st16(p, static_cast<uint16_t>(unorm(c[3], 1) << 15 | unorm(c[0], 31) << 10 | unorm(c[1], 31) << 5 | unorm(c[2], 31)));
     }
 };
+template <> struct Px<PipeFmt::kB8G8R8Unorm> {
+    static constexpr uint32_t kBytes = 3;
+    static constexpr bool kUnorm = true;
+    static void unpack(const uint8_t* p, float o[4]) { o[0] = un8(p[2]), o[1] = un8(p[1]), o[2] = un8(p[0]), o[3] = 1.0f; }
+    static void pack(const float c[4], uint8_t* p) {
+        for (int i = 0; i < 3; ++i) p[2 - i] = static_cast<uint8_t>(unorm(c[i], 255));
+    }
+};
+template <> struct Px<PipeFmt::kB2G3R3Unorm> {
+    static constexpr uint32_t kBytes = 1;
+    static constexpr bool kUnorm = true;
+    static void unpack(const uint8_t* p, float o[4]) {
+        o[0] = unorm_f(p[0] >> 5, 7), o[1] = unorm_f((p[0] >> 2) & 7, 7), o[2] = unorm_f(p[0] & 3, 3), o[3] = 1.0f;
+    }
+    static void pack(const float c[4], uint8_t* p) { p[0] = static_cast<uint8_t>(unorm(c[0], 7) << 5 | unorm(c[1], 7) << 2 | unorm(c[2], 3)); }
+};
 template <> struct Px<PipeFmt::kR8Unorm> {
     static constexpr uint32_t kBytes = 1;
     static constexpr bool kUnorm = true;
@@ -492,7 +508,8 @@ template <> struct Px<PipeFmt::kR10G10B10A2Uint> {
     X(kR16G16Snorm) X(kR16G16B16A16Snorm) X(kR8Uint) X(kR8Sint) X(kR8G8Uint) X(kR8G8Sint) X(kR8G8B8A8Uint)           \
     X(kR8G8B8A8Sint) X(kR16Uint) X(kR16Sint) X(kR16G16Uint) X(kR16G16Sint) X(kR16G16B16A16Uint) X(kR16G16B16A16Sint) \
     X(kR32Uint) X(kR32Sint) X(kR32G32Uint) X(kR32G32Sint) X(kR32G32B32A32Uint) X(kR32G32B32A32Sint) X(kR8G8B8A8Srgb)  \
-    X(kB8G8R8A8Srgb) X(kR11G11B10Float) X(kR9G9B9E5Float) X(kR10G10B10A2Uint) X(kR16Unorm) X(kR16Snorm)
+    X(kB8G8R8A8Srgb) X(kR11G11B10Float) X(kR9G9B9E5Float) X(kR10G10B10A2Uint) X(kR16Unorm) X(kR16Snorm)            \
+    X(kB8G8R8Unorm) X(kB2G3R3Unorm)
 
 // Bit ranges of the R, G, B, A channels inside a pixel (width 0 = absent).
 struct ChanLayout {
@@ -505,6 +522,8 @@ inline bool chan_layout(PipeFmt f, ChanLayout& l) {
     case PipeFmt::kB5G6R5Unorm: l = {{11, 5, 0, 0}, {5, 6, 5, 0}}; return true;
     case PipeFmt::kB4G4R4A4Unorm: l = {{8, 4, 0, 12}, {4, 4, 4, 4}}; return true;
     case PipeFmt::kB5G5R5A1Unorm: l = {{10, 5, 0, 15}, {5, 5, 5, 1}}; return true;
+    case PipeFmt::kB8G8R8Unorm: l = {{16, 8, 0, 0}, {8, 8, 8, 0}}; return true;
+    case PipeFmt::kB2G3R3Unorm: l = {{5, 2, 0, 0}, {3, 3, 2, 0}}; return true;
     case PipeFmt::kR8Unorm: l = {{0, 0, 0, 0}, {8, 0, 0, 0}}; return true;
     case PipeFmt::kR8G8Unorm: l = {{0, 8, 0, 0}, {8, 8, 0, 0}}; return true;
     case PipeFmt::kR16G16B16A16Float: l = {{0, 16, 32, 48}, {16, 16, 16, 16}}; return true;

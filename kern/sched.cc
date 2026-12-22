@@ -620,17 +620,13 @@ void shutdown_if_finished() {
         }
         started = true;
         KlogBuf log;
-        log.puts("[kern] all client tasks exited (switches=");
-        log.put_uint(g_context_switches);
-        log.puts(", ipc_replies=");
-        log.put_uint(g_ipc_replies);
-        log.puts(", zero_copy=");
-        log.put_uint(g_zero_copy_writes);
-        log.puts(", timer_ticks=");
-        log.put_uint(g_timer_ticks);
+        log.fmt("[kern] all client tasks exited (switches=%llu, ipc_replies=%llu, zero_copy=%llu, timer_ticks=%llu",
+                static_cast<unsigned long long>(g_context_switches),
+                static_cast<unsigned long long>(g_ipc_replies),
+                static_cast<unsigned long long>(g_zero_copy_writes),
+                static_cast<unsigned long long>(g_timer_ticks));
         if (g_xcore_ipc_replies > 0) {
-            log.puts(", xcore_ipc=");
-            log.put_uint(g_xcore_ipc_replies);
+            log.fmt(", xcore_ipc=%llu", static_cast<unsigned long long>(g_xcore_ipc_replies));
         }
         log.puts("). Shutting down.\n");
         kern_lock_release();
@@ -1591,19 +1587,9 @@ struct DynamicElfStage {
     g_hal->task_init_context(&t.ctx, elf.entry, init_sp, arg);
     if (task_id >= g_next_task_id) g_next_task_id = task_id + 1;
 
-    {
-        KlogBuf log;
-        log.puts("[kern] spawned task #");
-        log.put_uint(task_id);
-        log.puts(" (");
-        log.puts(name);
-        log.puts(") aspace=");
-        log.put_uint(aspace);
-        log.puts(" entry=");
-        log.put_hex(elf.entry);
-        log.putc('\n');
-        klog_emit_unlocked_kern(log);
-    }
+    klog_fmt_unlocked_kern("[kern] spawned task #%u (%s) aspace=%u entry=0x%llx\n",
+                           static_cast<unsigned>(task_id), name, static_cast<unsigned>(aspace),
+                           static_cast<unsigned long long>(elf.entry));
     t.set_state(TaskState::kRunnable);
     return true;
 }
@@ -1968,12 +1954,10 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 // The child has one thread, a copy of the caller.
 int32_t fork_failed(const char* what, const Task& p) {
-    KlogBuf log;
-    log.puts("[kern] fork of task #"), log.put_uint(p.id), log.puts(" ("), log.puts(p.name);
-    log.puts(") failed at: "), log.puts(what);
-    log.puts(", pages="), log.put_uint(static_cast<uint32_t>(p.owned.size()));
-    log.puts(" free="), log.put_uint(static_cast<uint32_t>(g_pmm.free_pages())), log.puts("\n");
-    klog_emit_unlocked_kern(log);
+    klog_fmt_unlocked_kern("[kern] fork of task #%u (%s) failed at: %s, pages=%u free=%u\n",
+                           static_cast<unsigned>(p.id), p.name, what,
+                           static_cast<unsigned>(p.owned.size()),
+                           static_cast<unsigned>(g_pmm.free_pages()));
     return abi::kErrNoMem;
 }
 
@@ -2401,11 +2385,7 @@ void log_clock_source() {
     const char* const source = g_hal->clock_source ? g_hal->clock_source() : nullptr;
     if (!source || source == logged) return;
     logged = source;
-    KlogBuf log;
-    log.puts("[kern] clock: ");
-    log.puts(source);
-    log.puts("\n");
-    klog_emit_unlocked_kern(log);
+    klog_fmt_unlocked_kern("[kern] clock: %s\n", source);
 }
 
 void sample_load() {
