@@ -151,8 +151,12 @@ void program_output_path(ParheliaDev& d, uint32_t clock_khz, uint32_t head) {
         udelay(200);
         return;
     }
-    // Analog DAC1 route (shared across original / LX / P690).
-    rmw32(d.mmio, kRegDac1, ~((1u << 14) | 0x0000BC00u), head ? (1u << 14) : 0u);
+    // Analog DAC1 (head 0) / DAC2 (head 1) route (shared across original / LX / P690).
+    if (head == 0u) {
+        rmw32(d.mmio, kRegDac1, ~((1u << 14) | 0x0000BC00u), 0u);
+    } else {
+        rmw32(d.mmio, kRegDac2, ~((1u << 14) | 0x00002800u), 1u << 14);
+    }
     udelay(200);
 }
 
@@ -322,118 +326,229 @@ void apply_vid_reset(ParheliaDev& d, uint32_t head) {
     rmw32(d.mmio, dct + kDctMisc, ~kDctReset, 0u);
 }
 
-void wait_vblank(ParheliaDev& d) {
-    w32(d.mmio, kMmioIrqAck, kIrqVblankHead0);
+void wait_vblank_head(ParheliaDev& d, uint32_t head) {
+    const uint32_t bit = (head == 0u) ? kIrqVblankHead0 : (kIrqVblankHead0 << 1);
+    w32(d.mmio, kMmioIrqAck, bit);
     for (uint32_t i = 0; i < 200000u; ++i) {
-        if ((r32(d.mmio, kMmioIrqStatus) & kIrqVblankHead0) != 0u) break;
+        if ((r32(d.mmio, kMmioIrqStatus) & bit) != 0u) break;
     }
-    w32(d.mmio, kMmioIrqAck, kIrqVblankHead0);
+    w32(d.mmio, kMmioIrqAck, bit);
+}
+
+uint16_t rd_le16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+}
+
+uint32_t rd_le32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+bool pins_valid_at(const uint8_t* rom, size_t size, size_t base) {
+    if (base >= size || size - base < 6u) return false;
+    if (rd_le16(rom + base) != 0x412Eu) return false; // ".A" PInS signature
+    const uint16_t ver = rd_le16(rom + base + 4u);
+    if (ver < 0x0600u) return false;
+    const size_t len = rd_le16(rom + base + 2u);
+    const size_t req = (ver > 0x0609u) ? 0x01B8u : 6u;
+    if (len < req || len > size - base) return false;
+    if (ver >= 0x0800u) return true; // PInS 8.0+ has no checksum
+    uint8_t sum = 0;
+    for (size_t i = 0; i < len; ++i) sum = static_cast<uint8_t>(sum + rom[base + i]);
+    return sum == 0u;
 }
 
 } // namespace
 
+// ---------------------------------------------------------------------------
+// VBIOS PInS ROM parser & DDC pin resolver (parhelia_bios.c)
+// ---------------------------------------------------------------------------
+bool bios_parse(const uint8_t* rom, size_t size, ParheliaBios& out) {
+    out = ParheliaBios{};
+    if (!rom || size < 0x7FFEu || rom[0] != 0x55u || rom[1] != 0xAAu) return false;
+
+    size_t base = rd_le16(rom + 0x7FFCu);
+    if (!pins_valid_at(rom, size, base)) {
+        base = 0u;
+        for (size_t i = 0; i + 6u <= size; ++i) {
+            if (rd_le16(rom + i) == 0x412Eu && pins_valid_at(rom, size, i)) {
+                base = i;
+                break;
+            }
+        }
+        if (base == 0u) return false;
+    }
+
+    const uint16_t ver = rd_le16(rom + base + 4u);
+    const size_t len = rd_le16(rom + base + 2u);
+    out.pins_valid = true;
+    out.pins_version = ver;
+    out.pins_offset = static_cast<uint32_t>(base);
+    out.pins_len = static_cast<uint32_t>(len < sizeof(out.pins) ? len : sizeof(out.pins));
+    for (uint32_t i = 0; i < out.pins_len; ++i) out.pins[i] = rom[base + i];
+    if (ver > 0x0609u && base + 0x01B8u <= size) {
+        out.ddc_pin_ids = rd_le32(rom + base + 0x01B4u);
+        out.ddc_pin_ids_from_rom = true;
+    }
+    return true;
+}
+
+bool bios_ddc_pins(const ParheliaBios& bios, uint32_t line, uint8_t& scl, uint8_t& sda) {
+    static constexpr uint8_t kCand[2][4][2] = {
+        {{1, 2}, {5, 6}, {0xD, 0xE}, {9, 0xA}},
+        {{3, 4}, {7, 8}, {0xD, 0xE}, {0xB, 0xC}},
+    };
+    if (line >= 2u) return false;
+    auto find_pin = [&](uint8_t id) -> int {
+        for (int p = 0; p < 4; ++p) {
+            if (((bios.ddc_pin_ids >> (8 * p)) & 0xFFu) == id) return p;
+        }
+        return -1;
+    };
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const int sp = find_pin(kCand[line][i][0]);
+        const int dp = find_pin(kCand[line][i][1]);
+        if (sp >= 0 && dp >= 0) {
+            scl = static_cast<uint8_t>(sp);
+            sda = static_cast<uint8_t>(dp);
+            return true;
+        }
+    }
+    return false;
+}
+
 void display_init(ParheliaDev& d) {
-    // Release native DDC pins 0..3 and probe EDID on primary DDC line.
     rmw32(d.mmio, kRegDdc, ~(0xFu << 16), 0u);
     if (d.chip->output_family == OutputFamily::kOriginal) {
         rmw32(d.mmio, kRegDdcChannel, ~0u, kDdcChannelOn);
     }
 
-    static constexpr uint8_t kPairs[2][2] = {{0, 1}, {2, 3}};
-    for (uint32_t p = 0; p < 2u; ++p) {
-        d.ddc_scl = kPairs[p][0];
-        d.ddc_sda = kPairs[p][1];
-        d.ddc = i2c::BitBang{};
-        i2c::bit_init(d.ddc, &kDdcOps, &d, "parhelia-ddc");
+    // Probe both heads (head 0 = DVI-1, head 1 = DVI-2) using PInS DDC pin wiring.
+    bool primary_found = false;
+    for (uint32_t h = 0; h < kMaxHeads; ++h) {
+        uint8_t scl = static_cast<uint8_t>(h * 2u), sda = static_cast<uint8_t>(h * 2u + 1u);
+        (void)bios_ddc_pins(d.bios, h, scl, sda);
+        d.heads[h].ddc_scl = scl;
+        d.heads[h].ddc_sda = sda;
+        d.ddc_scl = scl;
+        d.ddc_sda = sda;
+        d.heads[h].ddc = i2c::BitBang{};
+        i2c::bit_init(d.heads[h].ddc, &kDdcOps, &d, h == 0u ? "parhelia-ddc0" : "parhelia-ddc1");
 
         EdidModeInfo parsed{};
-        if (edid_read(d.ddc.ad, &parsed) && parsed.valid) {
-            d.edid_info = parsed;
-            d.edid_digital = (parsed.raw[20] & 0x80u) != 0u;
-            d.base.edid_data = d.edid_info.raw;
-            d.base.edid_len = sizeof(d.edid_info.raw);
-            break;
+        if (edid_read(d.heads[h].ddc.ad, &parsed) && parsed.valid) {
+            d.heads[h].edid_info = parsed;
+            d.heads[h].edid_valid = true;
+            d.heads[h].edid_digital = (parsed.raw[20] & 0x80u) != 0u;
+            if (!primary_found) {
+                d.edid_info = parsed;
+                d.edid_digital = d.heads[h].edid_digital;
+                d.base.edid_data = d.edid_info.raw;
+                d.base.edid_len = sizeof(d.edid_info.raw);
+                primary_found = true;
+            }
         }
     }
     ch7301_probe(d);
 }
 
-bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) {
-    auto* d = reinterpret_cast<ParheliaDev*>(self);
-    if (!d || !d->mmio) return false;
+bool hw_set_mode_head(ParheliaDev& d, uint32_t head, uint32_t width, uint32_t height, uint32_t depth) {
+    if (!d.mmio || head >= kMaxHeads) return false;
     if (width < 320u || height < 200u || width > 2048u || height > 2048u) return false;
     if (depth != 16u && depth != 32u) return false;
 
-    const uint32_t bpp = depth == 16u ? 16u : 32u;
-    const uint32_t cpp = bpp / 8u;
+    const uint32_t cpp = (depth == 16u) ? 2u : 4u;
     const uint32_t pitch_px = (width + 63u) & ~63u;
     const uint32_t pitch_bytes = pitch_px * cpp;
-    if (static_cast<size_t>(pitch_bytes) * height > d->base.vram_bytes) return false;
+    if (static_cast<size_t>(pitch_bytes) * height > d.base.vram_bytes) return false;
 
+    const auto& ed = d.heads[head].edid_valid ? d.heads[head].edid_info : d.edid_info;
     const uint32_t hdisplay = width;
     const uint32_t hsync_start = width + width / 16u;
     const uint32_t hsync_end = hsync_start + 96u;
-    const uint32_t htotal = (d->edid_info.valid && d->edid_info.width == width && d->edid_info.h_blank)
-        ? (width + d->edid_info.h_blank) : (hsync_end + width / 8u);
+    const uint32_t htotal = (ed.valid && ed.width == width && ed.h_blank)
+        ? (width + ed.h_blank) : (hsync_end + width / 8u);
     const uint32_t vdisplay = height;
     const uint32_t vsync_start = height + 3u;
     const uint32_t vsync_end = vsync_start + 6u;
-    const uint32_t vtotal = (d->edid_info.valid && d->edid_info.height == height && d->edid_info.v_blank)
-        ? (height + d->edid_info.v_blank) : (vsync_end + 25u);
-    const uint32_t clock_khz = (d->edid_info.valid && d->edid_info.width == width &&
-                                d->edid_info.height == height && d->edid_info.dotclk_khz)
-        ? d->edid_info.dotclk_khz
+    const uint32_t vtotal = (ed.valid && ed.height == height && ed.v_blank)
+        ? (height + ed.v_blank) : (vsync_end + 25u);
+    const uint32_t clock_khz = (ed.valid && ed.width == width && ed.height == height && ed.dotclk_khz)
+        ? ed.dotclk_khz
         : static_cast<uint32_t>((static_cast<uint64_t>(htotal) * vtotal * 60ULL) / 1000ULL);
-    if (clock_khz > d->chip->max_clock_khz) return false;
+    if (clock_khz > d.chip->max_clock_khz) return false;
 
-    const uint32_t head = d->head;
     const uint32_t dc = kDcBase + head * kDcStride;
     const uint32_t dct = kDctBase + head * kDcStride;
 
-    // Stop active scanout before reprogramming timing and clocks.
-    rmw32(d->mmio, dc + kDcCtrl, ~1u, 0u);
+    rmw32(d.mmio, dc + kDcCtrl, ~1u, 0u);
     mb();
 
-    if (!program_clock(*d, clock_khz, head)) return false;
+    if (!program_clock(d, clock_khz, head)) return false;
 
-    w32(d->mmio, dct + kDctMisc, 0u);
-    w32(d->mmio, dct + kDctHtiming,  ((htotal - 2u) << 16) | (hdisplay - 2u));
-    w32(d->mmio, dct + kDctHtiming2, ((hdisplay - 2u) << 16) | (htotal - 2u));
-    w32(d->mmio, dct + kDctHsync,    ((hsync_end - 2u) << 16) | (hsync_start - 2u));
-    w32(d->mmio, dct + kDctVtiming,  ((vtotal - 1u) << 16) | (vdisplay - 1u));
-    w32(d->mmio, dct + kDctVtiming2, ((vdisplay - 1u) << 16) | (vtotal - 1u));
-    w32(d->mmio, dct + kDctVsync,    ((vsync_end - 1u) << 16) | (vsync_start - 1u));
-    w32(d->mmio, dct + kDctVsyncEnd, vsync_end);
+    w32(d.mmio, dct + kDctMisc, 0u);
+    w32(d.mmio, dct + kDctHtiming,  ((htotal - 2u) << 16) | (hdisplay - 2u));
+    w32(d.mmio, dct + kDctHtiming2, ((hdisplay - 2u) << 16) | (htotal - 2u));
+    w32(d.mmio, dct + kDctHsync,    ((hsync_end - 2u) << 16) | (hsync_start - 2u));
+    w32(d.mmio, dct + kDctVtiming,  ((vtotal - 1u) << 16) | (vdisplay - 1u));
+    w32(d.mmio, dct + kDctVtiming2, ((vdisplay - 1u) << 16) | (vtotal - 1u));
+    w32(d.mmio, dct + kDctVsync,    ((vsync_end - 1u) << 16) | (vsync_start - 1u));
+    w32(d.mmio, dct + kDctVsyncEnd, vsync_end);
 
     const uint32_t surf_fmt = (depth == 16u) ? (kFmtRgb565 << 24) : (kFmtArgb8888 << 24);
-    w32(d->mmio, dc + kDcXpan, 0u);
-    w32(d->mmio, dc + kDcYpan, 0u);
-    w32(d->mmio, dc + kDcHdisp, (hdisplay - 1u) << 16);
-    w32(d->mmio, dc + kDcVdisp, vdisplay - 1u);
-    w32(d->mmio, dc + kDcStart, 0u);
-    w32(d->mmio, dc + kDcFormat, surf_fmt | (pitch_px & 0x3FFFu)); // Type 0 linear scanout
+    w32(d.mmio, dc + kDcXpan, 0u);
+    w32(d.mmio, dc + kDcYpan, 0u);
+    w32(d.mmio, dc + kDcHdisp, (hdisplay - 1u) << 16);
+    w32(d.mmio, dc + kDcVdisp, vdisplay - 1u);
+    w32(d.mmio, dc + kDcStart, d.heads[head].vram_off);
+    w32(d.mmio, dc + kDcFormat, surf_fmt | (pitch_px & 0x3FFFu));
 
-    load_linear_lut(*d, head);
-    program_output_path(*d, clock_khz, head);
-    apply_vid_reset(*d, head);
-    w32(d->mmio, dc + kDcCtrl, 1u);
-    update_priority_levels(*d, head);
+    load_linear_lut(d, head);
+    program_output_path(d, clock_khz, head);
+    apply_vid_reset(d, head);
+    w32(d.mmio, dc + kDcCtrl, 1u);
+    update_priority_levels(d, head);
 
+    d.heads[head].enabled = true;
+    d.heads[head].width = width;
+    d.heads[head].height = height;
+    d.heads[head].pitch = pitch_bytes;
+    return true;
+}
+
+bool hw_set_scanout_head(ParheliaDev& d, uint32_t head, uint32_t vram_off, bool vsync) {
+    if (!d.mmio || head >= kMaxHeads || (vram_off & 1023u) != 0u) return false;
+    mb();
+    d.heads[head].vram_off = vram_off;
+    w32(d.mmio, kDcBase + head * kDcStride + kDcStart, vram_off);
+    if (vsync) wait_vblank_head(d, head);
+    return true;
+}
+
+bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) {
+    auto* d = reinterpret_cast<ParheliaDev*>(self);
+    if (!d) return false;
+    if (!hw_set_mode_head(*d, d->head, width, height, depth)) return false;
+    // Automatically clone secondary head if a second monitor was detected via DDC.
+    const uint32_t other = d->head ^ 1u;
+    if (d->heads[other].edid_valid) {
+        (void)hw_set_mode_head(*d, other, width, height, depth);
+    }
     d->base.width = width;
     d->base.height = height;
-    d->base.pitch = pitch_bytes;
+    d->base.pitch = d->heads[d->head].pitch;
     d->base.set_depth(depth);
-    d->base.fb_bytes = static_cast<size_t>(pitch_bytes) * height;
+    d->base.fb_bytes = static_cast<size_t>(d->base.pitch) * height;
     return true;
 }
 
 bool hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     auto* d = reinterpret_cast<ParheliaDev*>(self);
-    if (!d || !d->mmio || (vram_off & 1023u) != 0u) return false;
-    mb();
-    const uint32_t dc = kDcBase + d->head * kDcStride;
-    w32(d->mmio, dc + kDcStart, vram_off);
-    if (vsync) wait_vblank(*d);
+    if (!d || !hw_set_scanout_head(*d, d->head, vram_off, vsync)) return false;
+    const uint32_t other = d->head ^ 1u;
+    if (d->heads[other].enabled) {
+        (void)hw_set_scanout_head(*d, other, vram_off, false);
+    }
     return true;
 }
 

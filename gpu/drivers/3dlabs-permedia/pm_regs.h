@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 
+#include "drivers/3dlabs-common/delta.h"
+
 namespace fb::pm {
 
 // Control and memory registers (Permedia 2 PRM chapter 5, PM3 reference guide)
@@ -51,8 +53,6 @@ enum Tag : uint32_t {
     kPixelSize = 0x018, kSpanColorMask = 0x02d, kDeltaTexS = 0x071, kTextureBaseAddress = 0x0b0,
     kTextureMapFormat = 0x0b1, kTextureDataFormat = 0x0b2, kTextureReadMode = 0x0ce, kTexelLutMode = 0x0cf,
     kRStart = 0x0f0, kFbReadPixel = 0x15a, kYuvMode = 0x1e0, kChromaUpper = 0x1e1, kChromaLower = 0x1e2,
-    kV0Float = 0x230, kV1Float = 0x240, kV2Float = 0x250, kDeltaMode = 0x260, kDrawTriangle = 0x261,
-    kDrawLine01 = 0x263,
     // Permedia 3
     kTextureCoordMode = 0x070, kLod = 0x07a, kLod1 = 0x089, kTextureLodBiasS = 0x08a, kTextureLodBiasT = 0x08b,
     kTextureCacheControl = 0x092, kTextureBorderColor0 = 0x095, kTextureFilterMode = 0x09c,
@@ -74,13 +74,12 @@ enum Tag : uint32_t {
     kRender2D = 0x6c8,
 };
 
-// Delta unit vertex stores: S, T, Q at 0..2, R, G, B, A, F, X, Y, Z from 5 (PM3: S1, T1, Q1 at -0x30)
-constexpr uint32_t kVsS = 0, kVsR = 5, kPm3VsS1Below = 0x30; // S1 in the Fixed store of the vertex, below its Float one
-
-constexpr uint32_t kDeltaDepth15 = 0u << 2, kDeltaDepth16 = 1u << 2, kDeltaDepth24 = 2u << 2, kDeltaFog = 1u << 4,
-                   kDeltaTexture = 1u << 5, kDeltaSmooth = 1u << 6, kDeltaDepth = 1u << 7, kDeltaSubPixel = 1u << 10,
-                   kDeltaDiamondExit = 1u << 11, kDeltaClamp = 1u << 13, kDeltaTexNormalize = 2u << 14,
-                   kDeltaTexture1 = 1u << 26;
+// Delta unit (3dlabs-common/delta.h); PM3: S1, T1, Q1 in the Fixed store of the vertex, 0x30 below its Float one
+using glint::kV0Float, glint::kV1Float, glint::kV2Float, glint::kDeltaMode, glint::kDrawTriangle, glint::kDrawLine01;
+using glint::kVsS, glint::kVsR, glint::kDeltaDepth15, glint::kDeltaDepth16, glint::kDeltaDepth24, glint::kDeltaFog,
+    glint::kDeltaTexture, glint::kDeltaSmooth, glint::kDeltaDepth, glint::kDeltaSubPixel, glint::kDeltaDiamondExit,
+    glint::kDeltaClamp, glint::kDeltaTexNormalize;
+constexpr uint32_t kPm3VsS1Below = 0x30, kDeltaTexture1 = 1u << 26;
 constexpr float kPm2StUnit = 1.0f / 2048.0f; // s, t of the Delta unit with normalization: texels / 2048
 
 constexpr uint32_t kCddaEnable = 1u << 0, kCddaGouraud = 1u << 1;
