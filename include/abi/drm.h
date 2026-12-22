@@ -439,7 +439,7 @@ enum class Fmt2d : uint32_t {
     kA8, // alpha only: colour reads as black
     kA1, // 1 bit per pixel, leftmost pixel in bit 7; masks and glyph atlases only
     kRgb332, // 8-bit TrueColor: red in bits 7..5, green 4..2, blue 1..0 (the screen of 8 bpp displays)
-    kRgbx8888, // the bytes X, B, G, R: a big-endian word 0xXXBBGGRR (Sun FFB/AFB screens; X is not alpha); 2D only
+    kRgbx8888, // the bytes X, B, G, R: a big-endian word 0xXXBBGGRR (Sun FFB/AFB screens; X is not alpha); PipeFmt::kX8B8G8R8Unorm
     kCount
 };
 
@@ -683,6 +683,9 @@ enum class PipeFmt : uint32_t {
     // Screen and window formats of 24 and 8 bpp displays: bytes B, G, R (DRM RGB888, packed), and one byte with red in
     // bits 7..5, green 4..2, blue 1..0 (DRM RGB332, GL_UNSIGNED_BYTE_3_3_2)
     kB8G8R8Unorm, kB2G3R3Unorm,
+    // Bytes X, B, G, R (the big-endian word 0xXXBBGGRR of Fmt2d::kRgbx8888, Sun FFB/AFB): X is not alpha, it reads as
+    // 1 and draws leave it alone
+    kX8B8G8R8Unorm,
     kCount
 };
 
