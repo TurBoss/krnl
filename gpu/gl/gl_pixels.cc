@@ -634,13 +634,27 @@ bool fmt_wide(abi::PipeFmt f) {
            f == PF::kR10G10B10A2Unorm;
 }
 
+// Component sizes R, G, B, A of the format, zero for those it lacks
 void color_fmt_bits(abi::PipeFmt f, GLint bits[4]) {
-    const bool r11 = f == abi::PipeFmt::kR11G11B10Float;
-    const bool rgb10 = f == abi::PipeFmt::kR10G10B10A2Unorm || f == abi::PipeFmt::kR10G10B10A2Uint;
-    const GLint n = r11 ? 11 : rgb10 ? 10 : f == abi::PipeFmt::kR9G9B9E5Float ? 9 : static_cast<GLint>(fmt_words(f) * 8u);
+    struct Packed {
+        PF f;
+        GLint r, g, b, a;
+    };
+    static constexpr Packed kPacked[] = {
+        {PF::kB5G6R5Unorm, 5, 6, 5, 0},          {PF::kB4G4R4A4Unorm, 4, 4, 4, 4},        {PF::kB5G5R5A1Unorm, 5, 5, 5, 1},
+        {PF::kB2G3R3Unorm, 3, 3, 2, 0},          {PF::kB8G8R8Unorm, 8, 8, 8, 0},          {PF::kX8B8G8R8Unorm, 8, 8, 8, 0},
+        {PF::kR10G10B10A2Unorm, 10, 10, 10, 2},  {PF::kR10G10B10A2Uint, 10, 10, 10, 2},   {PF::kR11G11B10Float, 11, 11, 10, 0},
+        {PF::kR9G9B9E5Float, 9, 9, 9, 0},
+    };
+    for (const Packed& p : kPacked)
+        if (p.f == f) {
+            bits[0] = p.r, bits[1] = p.g, bits[2] = p.b, bits[3] = p.a;
+            return;
+        }
+    // Components of one size; callers drop those the base format lacks
+    const gpu::pipe::FmtInfo& fi = gpu::pipe::fmt_info(f);
+    const GLint n = fi.compressed || !fi.comps ? 8 : static_cast<GLint>(fi.bytes * 8u / fi.comps);
     bits[0] = bits[1] = bits[2] = bits[3] = n;
-    if (r11) bits[2] = 10;
-    if (rgb10) bits[3] = 2;
 }
 
 void color_load(abi::PipeFmt f, const uint32_t* p, float v[4]) {

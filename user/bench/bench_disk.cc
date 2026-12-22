@@ -105,8 +105,8 @@ bool run(Disk& disk, bool writes, uint64_t seed, unsigned who, unsigned procs, u
 extern "C" int main(int argc, char** argv) {
     const unsigned procs = argc > 4 ? static_cast<unsigned>(atoi(argv[4])) : 2u, blocks = argc > 5 ? static_cast<unsigned>(atoi(argv[5])) : 3u;
     const size_t bytes = (argc > 6 ? static_cast<size_t>(atoi(argv[6])) : 64u) * 1024u;
-    if (argc < 4 || !procs || !blocks || !bytes || bytes > 65536u) {
-        printf("usage: bench_disk <device> fill|check|run <seed> [<processes> <blocks> <KiB per block, at most 64>]\n");
+    if (argc < 4 || !procs || !blocks || !bytes || bytes > 262144u) {
+        printf("usage: bench_disk <device> fill|check|run <seed> [<processes> <blocks> <KiB per block, at most 256>]\n");
         return 2;
     }
     const uint64_t seed = static_cast<uint64_t>(atoi(argv[3]));

@@ -68,11 +68,17 @@ bool place_color(LgDev* d, const pipe::Surface& s, Place& p) {
     return p.w && p.h && p.w <= kMaxCoord && p.h <= kMaxCoord && !(p.x & 63u) && p.x + p.w * cpp <= d->pitch && uint64_t{p.y + p.h} * d->pitch <= d->vram;
 }
 
-// Depth in lines of the global pitch from the start of its BO, byte 0
+// Depth in lines of the global pitch from byte 0: a placed Z16 texture, or a depth BO of gpu-srv's heap
 bool place_depth(LgDev* d, const pipe::Surface& s, uint32_t w, uint32_t h, uint32_t& y) {
-    if (s.fmt != PipeFmt::kZ16Unorm || s.samples > 1 || s.layer || s.level || s.mem.vram % d->pitch) return false;
-    if (!s.driver_zs && s.pitch && s.pitch != d->pitch) return false;
-    y = static_cast<uint32_t>(s.mem.vram / d->pitch);
+    if (s.fmt != PipeFmt::kZ16Unorm || s.samples > 1 || s.layer || s.level) return false;
+    if (!s.pitch && !s.driver_zs) {
+        const TexEntry* e = zs_of_surface(d, s);
+        if (!e) return false;
+        y = e->y;
+    } else {
+        if (s.mem.vram % d->pitch || (!s.driver_zs && s.pitch != d->pitch)) return false;
+        y = static_cast<uint32_t>(s.mem.vram / d->pitch);
+    }
     return s.width >= w && s.height >= h && uint64_t{y + h} * d->pitch <= d->vram;
 }
 
@@ -171,7 +177,7 @@ bool build(LgDev* d, const pipe::State& st, Ctx& c) {
         if (rgb == Src::kPrimary && b.enable && alpha != Src::kPrimary && alpha != Src::kOne)
             note(self, "texture environment"), alpha = Src::kPrimary; // the texel replaces or modulates the colour too
         if (rgb != Src::kPrimary) {
-            c.t = tex_find(d, *tx, true);
+            c.t = tex_find(d, *tx);
             if (fmt == ~0u || !c.t) return pipe_decline(*self, "laguna: texture", static_cast<uint32_t>(tx->fmt));
             c.tex = true;
         }

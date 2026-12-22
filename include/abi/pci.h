@@ -298,6 +298,15 @@ constexpr uint16_t kPciDevMatrox2164W      = 0x051Bu; // Matrox Millennium II PC
 constexpr uint16_t kPciDevMatrox2164W_AGP  = 0x051Fu; // Matrox Millennium II AGP (MGA-2164W)
 constexpr uint16_t kPciDevMatroxG200_PCI   = 0x0520u; // Matrox Millennium G200 PCI
 constexpr uint16_t kPciDevMatroxG200       = 0x0521u; // Matrox Millennium G200 AGP
+constexpr uint16_t kPciDevMatroxG200SE_A   = 0x0522u; // Matrox G200SE A (server BMC graphics)
+constexpr uint16_t kPciDevMatroxG200SE_B   = 0x0524u; // Matrox G200SE B
+constexpr uint16_t kPciDevMatroxG200EV     = 0x0530u; // Matrox G200eV
+constexpr uint16_t kPciDevMatroxG200WB     = 0x0532u; // Matrox G200eW (Winbond BMC)
+constexpr uint16_t kPciDevMatroxG200EH     = 0x0533u; // Matrox G200eH
+constexpr uint16_t kPciDevMatroxG200ER     = 0x0534u; // Matrox G200eR
+constexpr uint16_t kPciDevMatroxG200EW3    = 0x0536u; // Matrox G200eW3
+constexpr uint16_t kPciDevMatroxG200EH3    = 0x0538u; // Matrox G200eH3
+constexpr uint16_t kPciDevMatroxG200EH5    = 0x053Au; // Matrox G200eH5
 constexpr uint16_t kPciDevNumber9I128T2r4 = 0x5348u; // Number Nine Revolution IV (Imagine 128 Series 2, T2R4)
 constexpr uint16_t kPciDevMatroxG400       = 0x0525u; // Matrox Millennium G400 / G450
 constexpr uint16_t kPciDevMatroxParhelia512 = 0x0527u; // Matrox Parhelia-512
@@ -604,6 +613,15 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevMatrox2164W_AGP: return "matrox-2164w";
             case kPciDevMatroxG200_PCI:
             case kPciDevMatroxG200: return "matrox-g200";
+            case kPciDevMatroxG200SE_A: return "matrox-g200se-a";
+            case kPciDevMatroxG200SE_B: return "matrox-g200se-b";
+            case kPciDevMatroxG200EV:  return "matrox-g200ev";
+            case kPciDevMatroxG200WB:  return "matrox-g200wb";
+            case kPciDevMatroxG200EH:  return "matrox-g200eh";
+            case kPciDevMatroxG200ER:  return "matrox-g200er";
+            case kPciDevMatroxG200EW3: return "matrox-g200ew3";
+            case kPciDevMatroxG200EH3: return "matrox-g200eh3";
+            case kPciDevMatroxG200EH5: return "matrox-g200eh5";
             case kPciDevMatroxG400: return "matrox-g400";
             case kPciDevMatroxG550: return "matrox-g550";
             case kPciDevMatroxParhelia512: return "matrox-parhelia-512";

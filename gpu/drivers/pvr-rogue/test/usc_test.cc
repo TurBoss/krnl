@@ -790,6 +790,30 @@ void test_modern_usc_and_compute() {
         assert(so.data_words == 4u && so.code_words == 2u);
         assert(so.data[2] == 4096u && so.data[3] == 8u);
     }
+    // Perf checks: dead trailing workgroup barrier elimination & shared DRC wait.
+    {
+        gpu::shader::Module cs;
+        cs.stage = gpu::shader::Stage::kCompute;
+        cs.local_size[0] = 32u; cs.local_size[1] = 1u; cs.local_size[2] = 1u;
+        const uint32_t addr = cs.imm_u(0u, 0u, 0u, 0u);
+        const uint32_t r0 = cs.temp(), r1 = cs.temp(), r2 = cs.temp();
+        auto& l0 = cs.emit(gpu::shader::Op::kLdG, gpu::shader::rdst(r0), gpu::shader::msrc(addr));
+        l0.unit = 0;
+        auto& l1 = cs.emit(gpu::shader::Op::kLdG, gpu::shader::rdst(r1), gpu::shader::msrc(addr));
+        l1.unit = 1;
+        // Both loads overlap before the single shared WDF triggered by kAdd.
+        cs.emit(gpu::shader::Op::kAdd, gpu::shader::rdst(r2), gpu::shader::rsrc(r0), gpu::shader::rsrc(r1));
+        // Trailing barrier with no subsequent memory access must be dropped.
+        cs.emit(gpu::shader::Op::kBarrier, gpu::shader::Dst{});
+        usc::ComputeProgram cp{};
+        assert(usc::compile_compute(cs, cp));
+        assert(!cp.uses_barrier);
+        uint32_t wdf_count = 0u;
+        for (uint32_t i = 0; i + 4u <= cp.bytes; ++i)
+            if (cp.code[i] == 0x02 && cp.code[i + 1] == 0x80 && cp.code[i + 2] == 0x6a && cp.code[i + 3] == 0xff)
+                ++wdf_count;
+        assert(wdf_count == 1u);
+    }
 }
 
 } // namespace

@@ -63,11 +63,30 @@ bool mem_write(blk::BlkDev* self, abi::IoRing&, uint64_t lba, const char* in, si
     return true;
 }
 
+bool mem_io_direct_sg(blk::BlkDev* self, abi::IoRing&, bool is_write, uint64_t lba,
+                      const blk::SgSeg* segs, size_t seg_count) {
+    auto* d = reinterpret_cast<MemDisk*>(self);
+    if ((is_write && d->fail_writes) || (!is_write && d->fail_reads)) return false;
+    size_t off = static_cast<size_t>(lba) * 512u;
+    for (size_t i = 0; i < seg_count; ++i) {
+        if (off + segs[i].byte_len > kDiskBytes) return false;
+        auto* ptr = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(segs[i].phys_addr));
+        if (is_write) std::memcpy(d->data + off, ptr, segs[i].byte_len);
+        else std::memcpy(ptr, d->data + off, segs[i].byte_len);
+        off += segs[i].byte_len;
+    }
+    return true;
+}
+
 void init_mem_disk(MemDisk& d, const char* name) {
     std::memset(&d, 0, sizeof(d));
     d.dev.name = name;
     d.dev.sectors = kDiskSectors;
     d.dev.sector_size = 512u;
+    d.dev.max_copy_bytes = 65536u;
+    d.dev.read_sector = mem_read;
+    d.dev.write_sector = mem_write;
+    d.dev.io_direct_sg = mem_io_direct_sg;
     d.dev.read_sector = mem_read;
     d.dev.write_sector = mem_write;
 }
@@ -128,17 +147,18 @@ int main() {
     abi::IoRing ring{};
     usr::ring_init(ring);
 
-    MemDisk pv0, pv1;
+    MemDisk pv0, pv1, pv2;
     init_mem_disk(pv0, "pv0");
     init_mem_disk(pv1, "pv1");
+    init_mem_disk(pv2, "pv2");
 
     // Extent size = 8 sectors (4 KiB), pe_start = 32 sectors (16 KiB).
-    // 4 LVs: linear (spanning pv0+pv1), striped (2-way, stripe_size=4), raid0 (2-way, stripe_size=4),
-    // and raid1 (2-way mirror via _rimage_0 / _rimage_1).
+    // 5 LVs: linear (spanning pv0+pv1), striped (2-way, stripe_size=4), raid0 (2-way, stripe_size=4),
+    // raid1 (2-way mirror via _rimage_0 / _rimage_1), and raid5 (3-way left-symmetric via _rimage_0..2).
     static constexpr char kVgText[] =
         "testvg {\n"
         "  id = \"VG0001-0000-0000-0000-0000-0000-000001\"\n"
-        "  seqno = 5\n"
+        "  seqno = 6\n"
         "  extent_size = 8\n"
         "  physical_volumes {\n"
         "    pv0 {\n"
@@ -148,6 +168,11 @@ int main() {
         "    }\n"
         "    pv1 {\n"
         "      id = \"PV1111-1111-1111-1111-1111-1111-111111\"\n"
+        "      pe_start = 32\n"
+        "      pe_count = 20\n"
+        "    }\n"
+        "    pv2 {\n"
+        "      id = \"PV2222-2222-2222-2222-2222-2222-222222\"\n"
         "      pe_start = 32\n"
         "      pe_count = 20\n"
         "    }\n"
@@ -228,27 +253,83 @@ int main() {
         "        raids = [ \"lv_r1_rmeta_0\", \"lv_r1_rimage_0\", \"lv_r1_rmeta_1\", \"lv_r1_rimage_1\" ]\n"
         "      }\n"
         "    }\n"
+        "    lv_r5_rimage_0 {\n"
+        "      status = [\"READ\", \"WRITE\"]\n"
+        "      segment_count = 1\n"
+        "      segment1 {\n"
+        "        start_extent = 0\n"
+        "        extent_count = 2\n"
+        "        type = \"striped\"\n"
+        "        stripe_count = 1\n"
+        "        stripes = [ \"pv0\", 8 ]\n"
+        "      }\n"
+        "    }\n"
+        "    lv_r5_rimage_1 {\n"
+        "      status = [\"READ\", \"WRITE\"]\n"
+        "      segment_count = 1\n"
+        "      segment1 {\n"
+        "        start_extent = 0\n"
+        "        extent_count = 2\n"
+        "        type = \"striped\"\n"
+        "        stripe_count = 1\n"
+        "        stripes = [ \"pv1\", 8 ]\n"
+        "      }\n"
+        "    }\n"
+        "    lv_r5_rimage_2 {\n"
+        "      status = [\"READ\", \"WRITE\"]\n"
+        "      segment_count = 1\n"
+        "      segment1 {\n"
+        "        start_extent = 0\n"
+        "        extent_count = 2\n"
+        "        type = \"striped\"\n"
+        "        stripe_count = 1\n"
+        "        stripes = [ \"pv2\", 8 ]\n"
+        "      }\n"
+        "    }\n"
+        "    lv_r5 {\n"
+        "      status = [\"READ\", \"WRITE\", \"VISIBLE\"]\n"
+        "      segment_count = 1\n"
+        "      segment1 {\n"
+        "        start_extent = 0\n"
+        "        extent_count = 4\n"
+        "        type = \"raid5\"\n"
+        "        stripe_count = 3\n"
+        "        stripe_size = 4\n"
+        "        region_size = 1024\n"
+        "        raids = [\n"
+        "          \"lv_r5_rmeta_0\", \"lv_r5_rimage_0\",\n"
+        "          \"lv_r5_rmeta_1\", \"lv_r5_rimage_1\",\n"
+        "          \"lv_r5_rmeta_2\", \"lv_r5_rimage_2\"\n"
+        "        ]\n"
+        "      }\n"
+        "    }\n"
         "  }\n"
         "}\n";
 
     write_pv_and_mda(pv0, "PV000000000000000000000000000000", kVgText);
     write_pv_and_mda(pv1, "PV111111111111111111111111111111", kVgText);
+    write_pv_and_mda(pv2, "PV222222222222222222222222222222", kVgText);
 
-    const blk::PvSource pvs[2] = {
+    const blk::PvSource pvs[3] = {
         {&pv0.dev, 0, kDiskSectors, 512u},
         {&pv1.dev, 0, kDiskSectors, 512u},
+        {&pv2.dev, 0, kDiskSectors, 512u},
     };
     usr::Vec<blk::BlkDev*> lvs;
-    const size_t n = blk::discover_lvm2(ring, pvs, 2u, lvs);
-    CHECK(n == 4u);
+    const size_t n = blk::discover_lvm2(ring, pvs, 3u, lvs);
+    CHECK(n == 5u);
 
     blk::BlkDev* lin    = find_lv(lvs, "lvm:testvg-lv_lin");
     blk::BlkDev* stripe = find_lv(lvs, "lvm:testvg-lv_stripe");
     blk::BlkDev* r0     = find_lv(lvs, "lvm:testvg-lv_r0");
     blk::BlkDev* r1     = find_lv(lvs, "lvm:testvg-lv_r1");
-    CHECK(lin && stripe && r0 && r1);
+    blk::BlkDev* r5     = find_lv(lvs, "lvm:testvg-lv_r5");
+    CHECK(lin && stripe && r0 && r1 && r5);
+    CHECK(blk::is_lvm_dev(r5) && !blk::is_lvm_dev(&pv0.dev));
     CHECK(find_lv(lvs, "lvm:testvg-lv_r1_rimage_0") == nullptr);
-    CHECK(lin->sectors == 32u && stripe->sectors == 32u && r0->sectors == 32u && r1->sectors == 16u);
+    CHECK(find_lv(lvs, "lvm:testvg-lv_r5_rimage_0") == nullptr);
+    CHECK(lin->sectors == 32u && stripe->sectors == 32u && r0->sectors == 32u &&
+          r1->sectors == 16u && r5->sectors == 32u);
 
     // 1. Linear: write to sector 0 (pv0 PE 0 = LBA 32) and sector 16 (pv1 PE 0 = LBA 32).
     char wbuf[512], rbuf[512];
@@ -275,7 +356,7 @@ int main() {
     CHECK(pv1.data[65u * 512u] == 0xE5u);
     CHECK(r0->read_sector(r0, ring, 5, rbuf, 512) && static_cast<uint8_t>(rbuf[0]) == 0xE5u);
 
-    // 4. RAID1: write mirrors to BOTH pv0 PE 6 (LBA 80) and pv1 PE 6 (LBA 80); failover when pv0 fails.
+    // 4. RAID1: write mirrors to BOTH pv0 PE 6 (LBA 80) and pv1 PE 6 (LBA 80); failover + resync.
     std::memset(wbuf, 0xF6, sizeof(wbuf));
     CHECK(r1->write_sector(r1, ring, 3, wbuf, 512));
     CHECK(pv0.data[83u * 512u] == 0xF6u);
@@ -285,8 +366,128 @@ int main() {
     std::memset(rbuf, 0, sizeof(rbuf));
     CHECK(r1->read_sector(r1, ring, 3, rbuf, 512));
     CHECK(static_cast<uint8_t>(rbuf[0]) == 0xF6u);
+    pv0.fail_reads = false;
+
+    // Corrupt mirror leg pv1 and resync RAID1.
+    std::memset(pv1.data + 83u * 512u, 0x00, 512);
+    CHECK(blk::resync_lvm_lv(r1, ring));
+    CHECK(pv1.data[83u * 512u] == 0xF6u);
+
+    // 5. RAID5 (3-PV left-symmetric, stripe_size=4, PE 8 = LBA 96):
+    // Row 0 (leg_lba 0..3, LBA 96..99):  D0=pv0 (sec 0..3),   D1=pv1 (sec 4..7),   P=pv2
+    // Row 1 (leg_lba 4..7, LBA 100..103): D0=pv2 (sec 8..11),  D1=pv0 (sec 12..15), P=pv1
+    // Row 2 (leg_lba 8..11, LBA 104..107): D0=pv1 (sec 16..19), D1=pv2 (sec 20..23), P=pv0
+    std::memset(wbuf, 0x3A, sizeof(wbuf));
+    CHECK(r5->write_sector(r5, ring, 0, wbuf, 512)); // Row 0 D0 -> pv0 LBA 96
+    std::memset(wbuf, 0x5C, sizeof(wbuf));
+    CHECK(r5->write_sector(r5, ring, 4, wbuf, 512)); // Row 0 D1 -> pv1 LBA 96
+    CHECK(pv0.data[96u * 512u] == 0x3Au);
+    CHECK(pv1.data[96u * 512u] == 0x5Cu);
+    CHECK(pv2.data[96u * 512u] == (0x3Au ^ 0x5Cu)); // Parity verified!
+
+    std::memset(wbuf, 0x71, sizeof(wbuf));
+    CHECK(r5->write_sector(r5, ring, 8, wbuf, 512));  // Row 1 D0 -> pv2 LBA 100
+    std::memset(wbuf, 0x29, sizeof(wbuf));
+    CHECK(r5->write_sector(r5, ring, 12, wbuf, 512)); // Row 1 D1 -> pv0 LBA 100
+    CHECK(pv2.data[100u * 512u] == 0x71u);
+    CHECK(pv0.data[100u * 512u] == 0x29u);
+    CHECK(pv1.data[100u * 512u] == (0x71u ^ 0x29u)); // Parity verified!
+
+    // Normal RAID5 reads.
+    CHECK(r5->read_sector(r5, ring, 0, rbuf, 512) && static_cast<uint8_t>(rbuf[0]) == 0x3Au);
+    CHECK(r5->read_sector(r5, ring, 8, rbuf, 512) && static_cast<uint8_t>(rbuf[0]) == 0x71u);
+
+    // Degraded RAID5 single-disk read reconstruction (pv0 fails -> reconstruct sec 0 from pv1 ^ pv2).
+    pv0.fail_reads = true;
+    std::memset(rbuf, 0, sizeof(rbuf));
+    CHECK(r5->read_sector(r5, ring, 0, rbuf, 512));
+    CHECK(static_cast<uint8_t>(rbuf[0]) == 0x3Au);
+    // Degraded RAID5 RMW write while pv0 is unreadable: update sec 4 (D1 on pv1) -> updates pv1 + parity pv2.
+    std::memset(wbuf, 0x6D, sizeof(wbuf));
+    CHECK(r5->write_sector(r5, ring, 4, wbuf, 512));
+    CHECK(pv1.data[96u * 512u] == 0x6Du);
+    CHECK(pv2.data[96u * 512u] == (0x3Au ^ 0x6Du));
+    pv0.fail_reads = false;
+
+    // Degraded RAID5 read reconstruction on Row 1 (pv2 fails -> reconstruct sec 8 from pv0 ^ pv1).
+    pv2.fail_reads = true;
+    std::memset(rbuf, 0, sizeof(rbuf));
+    CHECK(r5->read_sector(r5, ring, 8, rbuf, 512));
+    CHECK(static_cast<uint8_t>(rbuf[0]) == 0x71u);
+    pv2.fail_reads = false;
+
+    // RAID5 resync: corrupt parity on pv2 LBA 96 and pv1 LBA 100, then resync and verify parity restored.
+    std::memset(pv2.data + 96u * 512u, 0xFF, 512);
+    std::memset(pv1.data + 100u * 512u, 0xFF, 512);
+    CHECK(blk::resync_lvm_lv(r5, ring));
+    CHECK(pv2.data[96u * 512u] == (0x3Au ^ 0x6Du));
+    CHECK(pv1.data[100u * 512u] == (0x71u ^ 0x29u));
+
+    // 6. Direct SG zero-copy passthrough (linear, striped cross-boundary, raid1; null for raid5).
+    CHECK(lin->io_direct_sg != nullptr);
+    CHECK(stripe->io_direct_sg != nullptr);
+    CHECK(r0->io_direct_sg != nullptr);
+    CHECK(r1->io_direct_sg != nullptr);
+    CHECK(r5->io_direct_sg == nullptr);
+    {
+        uint8_t sg_w0[1024], sg_w1[1024], sg_r0[1024]{}, sg_r1[1024]{};
+        std::memset(sg_w0, 0x42, sizeof(sg_w0));
+        std::memset(sg_w1, 0x99, sizeof(sg_w1));
+        const blk::SgSeg wsegs[2] = {
+            {reinterpret_cast<uintptr_t>(sg_w0), sizeof(sg_w0)},
+            {reinterpret_cast<uintptr_t>(sg_w1), sizeof(sg_w1)},
+        };
+        const blk::SgSeg rsegs[2] = {
+            {reinterpret_cast<uintptr_t>(sg_r0), sizeof(sg_r0)},
+            {reinterpret_cast<uintptr_t>(sg_r1), sizeof(sg_r1)},
+        };
+        // Striped write starting at sector 2 (4 sectors = 2 KiB -> 2 sectors on pv0, 2 on pv1).
+        CHECK(stripe->io_direct_sg(stripe, ring, true, 2u, wsegs, 2u));
+        CHECK(pv0.data[50u * 512u] == 0x42u);
+        CHECK(pv1.data[48u * 512u] == 0x99u);
+        CHECK(stripe->io_direct_sg(stripe, ring, false, 2u, rsegs, 2u));
+        CHECK(sg_r0[0] == 0x42u && sg_r1[0] == 0x99u);
+        // RAID1 SG write mirrors to both legs.
+        CHECK(r1->io_direct_sg(r1, ring, true, 4u, wsegs, 2u));
+        CHECK(pv0.data[84u * 512u] == 0x42u && pv1.data[84u * 512u] == 0x42u);
+        CHECK(pv0.data[86u * 512u] == 0x99u && pv1.data[86u * 512u] == 0x99u);
+    }
+
+    // 7. Hot-plug rescan deduplication via existing_names: no duplicate LVs added.
+    const char* existing[5] = {lin->name, stripe->name, r0->name, r1->name, r5->name};
+    CHECK(blk::discover_lvm2(ring, pvs, 3u, lvs, existing, 5u) == 0u);
+    CHECK(lvs.size() == 5u);
 
     for (blk::BlkDev* d : lvs) if (d->release) d->release(d, ring);
-    std::printf("lvm2_test: ALL PASS (linear, striped, raid0, raid1 + failover)\n");
+
+    // 7. Partial VG activation: omit pv1 from pvs[]; only raid1 and raid5 should activate (degraded).
+    const blk::PvSource partial_pvs[2] = {
+        {&pv0.dev, 0, kDiskSectors, 512u},
+        {&pv2.dev, 0, kDiskSectors, 512u},
+    };
+    usr::Vec<blk::BlkDev*> deg_lvs;
+    const size_t deg_n = blk::discover_lvm2(ring, partial_pvs, 2u, deg_lvs);
+    CHECK(deg_n == 2u);
+    CHECK(find_lv(deg_lvs, "lvm:testvg-lv_lin") == nullptr);
+    CHECK(find_lv(deg_lvs, "lvm:testvg-lv_stripe") == nullptr);
+    CHECK(find_lv(deg_lvs, "lvm:testvg-lv_r0") == nullptr);
+
+    blk::BlkDev* deg_r1 = find_lv(deg_lvs, "lvm:testvg-lv_r1");
+    blk::BlkDev* deg_r5 = find_lv(deg_lvs, "lvm:testvg-lv_r5");
+    CHECK(deg_r1 && deg_r5);
+
+    // Read from degraded RAID1 (served from pv0).
+    std::memset(rbuf, 0, sizeof(rbuf));
+    CHECK(deg_r1->read_sector(deg_r1, ring, 3, rbuf, 512));
+    CHECK(static_cast<uint8_t>(rbuf[0]) == 0xF6u);
+
+    // Read from degraded RAID5: sec 4 lived on missing pv1 -> reconstructed from pv0 ^ pv2!
+    std::memset(rbuf, 0, sizeof(rbuf));
+    CHECK(deg_r5->read_sector(deg_r5, ring, 4, rbuf, 512));
+    CHECK(static_cast<uint8_t>(rbuf[0]) == 0x6Du);
+
+    for (blk::BlkDev* d : deg_lvs) if (d->release) d->release(d, ring);
+
+    std::printf("lvm2_test: ALL PASS (linear, striped, raid0, raid1, raid5, resync, partial VG)\n");
     return 0;
 }

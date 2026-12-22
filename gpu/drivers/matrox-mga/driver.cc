@@ -580,10 +580,12 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             m.chipset = MgaChipset::kG200; m.base.name = "matrox-g200"; break;
         case abi::kPciDevMatroxG550:
             m.chipset = MgaChipset::kG550; m.base.name = "matrox-g550"; break;
-        default:
+        case abi::kPciDevMatroxG400:
             m.chipset = MgaChipset::kG400;
             m.base.name = (pinfo.rev >= 0x80u) ? "matrox-g450" : "matrox-g400";
             break;
+        default:
+            return nullptr;
     }
     m.is_g450_dac = (m.chipset == MgaChipset::kG550) ||
                     (m.device_id == abi::kPciDevMatroxG400 && m.pci_rev >= 0x80u);

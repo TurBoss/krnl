@@ -64,6 +64,11 @@ struct Runtime {
     uint32_t clear_retries = 0;
     bool cdm_ctx_ready = false;
     uint32_t cdm_ufo_seq = 0;
+    // Size-class BO recycling cache (avoids repeated SHM/DMA alloc + MMU flush).
+    static constexpr uint32_t kRecycleCap = 16u;
+    static constexpr uint64_t kRecycleMaxBytes = 4ULL << 20;
+    SysMap recycle[kRecycleCap]{};
+    uint32_t recycle_count = 0;
 };
 
 Runtime g_rt{};
@@ -365,6 +370,20 @@ bool sys_take(uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
     if (!g_rt.ready || g_rt.hw_lost || bytes == 0) return false;
     const uint64_t size = (bytes + mmu::kPageSize - 1u) & ~uint64_t{mmu::kPageSize - 1u};
     if (size == 0 || size > kSysVaSize || size > 0xFFFFFFFFull) return false;
+    // Recycle a previously freed BO of the exact (or up to 2x) size class first.
+    for (uint32_t r = 0; r < g_rt.recycle_count; ++r) {
+        if (g_rt.recycle[r].size >= size && g_rt.recycle[r].size <= size * 2u) {
+            SysMap m = g_rt.recycle[r];
+            g_rt.recycle[r] = g_rt.recycle[--g_rt.recycle_count];
+            if (!g_rt.maps.push(m)) {
+                g_rt.recycle[g_rt.recycle_count++] = m;
+                return false;
+            }
+            off = m.off;
+            cpu = m.cpu;
+            return true;
+        }
+    }
     const uint32_t pages = static_cast<uint32_t>(size / mmu::kPageSize);
     abi::IoRing& ring = *g_rt.ring;
 
@@ -450,6 +469,10 @@ void sys_give(uint64_t off) {
     SysMap m = g_rt.maps[i];
     if (m.shared) return;
     drop_map(i);
+    if (m.size <= Runtime::kRecycleMaxBytes && g_rt.recycle_count < Runtime::kRecycleCap) {
+        g_rt.recycle[g_rt.recycle_count++] = m;
+        return;
+    }
     const uint32_t first = static_cast<uint32_t>(m.off / mmu::kPageSize);
     unmap_pages(first, m.pages);
     (void)usr::shm_unmap(*g_rt.ring, m.shm_id);
@@ -601,7 +624,8 @@ bool submit_clear_rgba8(uint64_t gpu_va, uint32_t width, uint32_t height,
     const uint32_t stride_texels = pitch_bytes / 4u;
     if (stride_texels < width) return false;
     if ((gpu_va & 3u) != 0 || (gpu_va >> 40) != 0) return false;
-    if (!slc_flush_inval()) {
+    const bool coherent = g_rt.dev && g_rt.dev->dev_info && g_rt.dev->dev_info->slc_coherent;
+    if (!coherent && !slc_flush_inval()) {
         log_error("SLC flush/inval failed");
         return false;
     }
@@ -774,7 +798,8 @@ uint32_t clear_retry_count() { return g_rt.clear_retries; }
 bool submit_cdm(uint64_t ctrl_stream_va, uint32_t flags) {
     if (!g_rt.ready || g_rt.hw_lost || !ctrl_stream_va) return false;
     if ((ctrl_stream_va & 3u) != 0u || (ctrl_stream_va >> 40) != 0u) return false;
-    if (!slc_flush_inval()) {
+    const bool coherent = g_rt.dev && g_rt.dev->dev_info && g_rt.dev->dev_info->slc_coherent;
+    if (!coherent && !slc_flush_inval()) {
         log_error("CDM SLC flush/inval failed");
         return false;
     }

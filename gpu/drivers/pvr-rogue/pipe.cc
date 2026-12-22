@@ -109,8 +109,7 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
     const bool is_2d = t.target == abi::PipeTexTarget::k2D || rect;
     if ((!is_2d && !is_1d && !is_3d && !is_cube && !is_arr) ||
         t.samples == 0u || t.samples > 4u ||
-        t.levels == 0u || t.levels > 15u || t.tiling != 0u || t.driver_zs ||
-        t.driver_layout) {
+        t.levels == 0u || t.levels > 15u || t.tiling != 0u || t.driver_zs) {
         why = "texture layout or format";
         return false;
     }
@@ -213,6 +212,10 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
         break;
     case abi::PipeFmt::kR16G16B16A16Unorm:
         hw_fmt = pvr::rogue::kTexFmtU16U16U16U16;
+        alpha_msb = true;
+        break;
+    case abi::PipeFmt::kR10G10B10A2Unorm:
+        hw_fmt = pvr::rogue::kTexFmtA2R10G10B10;
         alpha_msb = true;
         break;
     case abi::PipeFmt::kR32G32B32A32Float:
@@ -577,6 +580,202 @@ bool draw_vertices_supported(const gpu::sw::RasterVertex* v, uint32_t n,
     return true;
 }
 
+// Compiled USC shader LRU caches to avoid recompiling identical shaders on every draw/dispatch.
+struct FragCacheEntry {
+    bool valid = false;
+    uint32_t stamp = 0;
+    const gpu::shader::Module* ir = nullptr;
+    uint32_t ir_insts = 0;
+    bool perspective = false;
+    pvr::rogue::usc::FragBlend blend{};
+    uint64_t const_hash = 0;
+    pvr::rogue::usc::FragProgram prog{};
+};
+constexpr uint32_t kFragCacheSize = 32u;
+FragCacheEntry g_frag_cache[kFragCacheSize]{};
+uint32_t g_frag_cache_clock = 0u;
+
+uint64_t hash_frag_consts(const pvr::rogue::usc::FragConsts& c) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (uint32_t b = 0; b < pvr::rogue::usc::FragConsts::kMaxBufs; ++b) {
+        if (!c.data[b] || !c.bytes[b]) continue;
+        h ^= (uint64_t{b} << 32u) | c.bytes[b];
+        h *= 0x100000001b3ULL;
+        const uint32_t n = c.bytes[b] < 256u ? c.bytes[b] : 256u;
+        for (uint32_t i = 0; i < n; ++i) {
+            h ^= c.data[b][i];
+            h *= 0x100000001b3ULL;
+        }
+    }
+    return h;
+}
+
+bool blend_eq(const pvr::rogue::usc::FragBlend& a, const pvr::rogue::usc::FragBlend& b) {
+    if (a.enable != b.enable || a.color_mask != b.color_mask) return false;
+    if (!a.enable) return true;
+    return a.src_rgb == b.src_rgb && a.dst_rgb == b.dst_rgb && a.eq_rgb == b.eq_rgb &&
+           a.src_a == b.src_a && a.dst_a == b.dst_a && a.eq_a == b.eq_a &&
+           __builtin_memcmp(a.color, b.color, sizeof(a.color)) == 0;
+}
+
+const pvr::rogue::usc::FragProgram* get_or_compile_frag(
+    const gpu::shader::Module& ir, bool perspective,
+    const pvr::rogue::usc::FragBlend& fb, const pvr::rogue::usc::FragConsts& consts,
+    const char*& why) {
+    const uint64_t chash = hash_frag_consts(consts);
+    const uint32_t ninst = static_cast<uint32_t>(ir.code.size());
+    uint32_t lru_i = 0u, lru_stamp = ~0u;
+    for (uint32_t i = 0; i < kFragCacheSize; ++i) {
+        auto& e = g_frag_cache[i];
+        if (e.valid && e.ir == &ir && e.ir_insts == ninst &&
+            e.perspective == perspective && e.const_hash == chash &&
+            blend_eq(e.blend, fb)) {
+            e.stamp = ++g_frag_cache_clock;
+            return &e.prog;
+        }
+        if (!e.valid) {
+            lru_i = i;
+            lru_stamp = 0u;
+        } else if (e.stamp < lru_stamp) {
+            lru_stamp = e.stamp;
+            lru_i = i;
+        }
+    }
+    auto& slot = g_frag_cache[lru_i];
+    slot.valid = false;
+    if (!pvr::rogue::usc::compile_fragment(ir, slot.prog, perspective, fb, &consts)) {
+        why = slot.prog.why ? slot.prog.why : "fragment shader";
+        return nullptr;
+    }
+    slot.ir = &ir;
+    slot.ir_insts = ninst;
+    slot.perspective = perspective;
+    slot.blend = fb;
+    slot.const_hash = chash;
+    slot.stamp = ++g_frag_cache_clock;
+    slot.valid = true;
+    return &slot.prog;
+}
+
+struct CompCacheEntry {
+    bool valid = false;
+    uint32_t stamp = 0;
+    const gpu::shader::Module* ir = nullptr;
+    uint32_t ir_insts = 0;
+    pvr::rogue::usc::ComputeProgram prog{};
+};
+constexpr uint32_t kCompCacheSize = 16u;
+CompCacheEntry g_comp_cache[kCompCacheSize]{};
+uint32_t g_comp_cache_clock = 0u;
+
+const pvr::rogue::usc::ComputeProgram* get_or_compile_compute(
+    const gpu::shader::Module& ir, const char*& why) {
+    const uint32_t ninst = static_cast<uint32_t>(ir.code.size());
+    uint32_t lru_i = 0u, lru_stamp = ~0u;
+    for (uint32_t i = 0; i < kCompCacheSize; ++i) {
+        auto& e = g_comp_cache[i];
+        if (e.valid && e.ir == &ir && e.ir_insts == ninst) {
+            e.stamp = ++g_comp_cache_clock;
+            return &e.prog;
+        }
+        if (!e.valid) {
+            lru_i = i;
+            lru_stamp = 0u;
+        } else if (e.stamp < lru_stamp) {
+            lru_stamp = e.stamp;
+            lru_i = i;
+        }
+    }
+    auto& slot = g_comp_cache[lru_i];
+    slot.valid = false;
+    if (!pvr::rogue::usc::compile_compute(ir, slot.prog)) {
+        why = slot.prog.why ? slot.prog.why : "compute shader compile";
+        return nullptr;
+    }
+    slot.ir = &ir;
+    slot.ir_insts = ninst;
+    slot.stamp = ++g_comp_cache_clock;
+    slot.valid = true;
+    return &slot.prog;
+}
+
+// Twiddled (Morton Z-order) driver texture layout for 3D, Cube, and 2D-Array textures.
+bool tex_uses_twiddled_layout(const P::Texture& t) {
+    if (t.samples != 1u || t.tiling != 0u || t.driver_zs) return false;
+    const auto& fi = gpu::pipe::fmt_info(t.fmt);
+    if (fi.bytes == 0u || fi.compressed) return false;
+    return t.target == abi::PipeTexTarget::k3D ||
+           t.target == abi::PipeTexTarget::kCube ||
+           t.target == abi::PipeTexTarget::k2DArray;
+}
+
+uint64_t twiddled_slice_offset(const P::Texture& t, uint32_t level, uint32_t layer, uint32_t& out_w, uint32_t& out_h) {
+    const uint32_t bpp = gpu::pipe::fmt_info(t.fmt).bytes;
+    const uint32_t layers = t.target == abi::PipeTexTarget::k3D ? t.depth : gpu::pipe::view_layers(t);
+    uint64_t off = 0u;
+    for (uint32_t l = 0; l < level; ++l) {
+        const uint32_t w = (t.width >> l) ? (t.width >> l) : 1u;
+        const uint32_t h = (t.height >> l) ? (t.height >> l) : 1u;
+        const uint32_t d = t.target == abi::PipeTexTarget::k3D ? ((t.depth >> l) ? (t.depth >> l) : 1u) : layers;
+        off += pvr::rogue::twiddled_2d_size(w, h, bpp) * d;
+    }
+    out_w = (t.width >> level) ? (t.width >> level) : 1u;
+    out_h = (t.height >> level) ? (t.height >> level) : 1u;
+    return off + pvr::rogue::twiddled_2d_size(out_w, out_h, bpp) * layer;
+}
+
+uint64_t hook_tex_size(fb::FbDev*, const P::Texture& t) {
+    if (!tex_uses_twiddled_layout(t)) return 0u;
+    uint32_t w = 0u, h = 0u;
+    return twiddled_slice_offset(t, t.levels, 0u, w, h);
+}
+
+bool hook_tex_write(fb::FbDev*, const P::Texture& t, uint32_t level, uint32_t layer,
+                    uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* data) {
+    if (!tex_uses_twiddled_layout(t) || !data || !t.mem.vram) return false;
+    const uint32_t bpp = gpu::pipe::fmt_info(t.fmt).bytes;
+    uint32_t lw = 0u, lh = 0u;
+    const uint64_t slice_off = twiddled_slice_offset(t, level, layer, lw, lh);
+    const uint64_t slice_sz = pvr::rogue::twiddled_2d_size(lw, lh, bpp);
+    if (slice_off + slice_sz > t.mem.size) return false;
+    uint8_t* const dst = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(t.mem.vram)) + slice_off;
+    const uint8_t* const src = static_cast<const uint8_t*>(data);
+    const uint32_t pw = pvr::rogue::next_pow2(lw), ph = pvr::rogue::next_pow2(lh);
+    for (uint32_t row = 0; row < h; ++row) {
+        const uint8_t* srow = src + uint64_t{row} * w * bpp;
+        for (uint32_t col = 0; col < w; ++col) {
+            const uint32_t idx = pvr::rogue::morton_2d(x + col, y + row, pw, ph);
+            __builtin_memcpy(dst + uint64_t{idx} * bpp, srow + uint64_t{col} * bpp, bpp);
+        }
+    }
+    uint64_t gva = 0u;
+    if (pvr::rogue::rt::host_to_gpu(t.mem.vram + slice_off, slice_sz, gva))
+        (void)pvr::rogue::rt::flush_gpu_range(gva, slice_sz);
+    return true;
+}
+
+bool hook_tex_read(fb::FbDev*, const P::Texture& t, uint32_t level, uint32_t layer,
+                   uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* data) {
+    if (!tex_uses_twiddled_layout(t) || !data || !t.mem.vram) return false;
+    pvr::rogue::rt::wait_idle();
+    const uint32_t bpp = gpu::pipe::fmt_info(t.fmt).bytes;
+    uint32_t lw = 0u, lh = 0u;
+    const uint64_t slice_off = twiddled_slice_offset(t, level, layer, lw, lh);
+    const uint64_t slice_sz = pvr::rogue::twiddled_2d_size(lw, lh, bpp);
+    if (slice_off + slice_sz > t.mem.size) return false;
+    const uint8_t* const src = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(t.mem.vram)) + slice_off;
+    uint8_t* const dst = static_cast<uint8_t*>(data);
+    const uint32_t pw = pvr::rogue::next_pow2(lw), ph = pvr::rogue::next_pow2(lh);
+    for (uint32_t row = 0; row < h; ++row) {
+        uint8_t* drow = dst + uint64_t{row} * w * bpp;
+        for (uint32_t col = 0; col < w; ++col) {
+            const uint32_t idx = pvr::rogue::morton_2d(x + col, y + row, pw, ph);
+            __builtin_memcpy(drow + uint64_t{col} * bpp, src + uint64_t{idx} * bpp, bpp);
+        }
+    }
+    return true;
+}
+
 Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
     auto decline = [&](const char* why) {
         self->pipe_reason = why;
@@ -773,13 +972,14 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
             consts.bytes[b] = cb.bytes;
         }
     }
-    pvr::rogue::usc::FragProgram frag{};
-    if (!pvr::rogue::usc::compile_fragment(*st.fs_ir, frag, batch.perspective, fb, &consts))
-        return decline(frag.why ? frag.why : "fragment shader");
-    if (frag.input_count != nin) return decline("fragment shader inputs");
+    const char* frag_why = nullptr;
+    const pvr::rogue::usc::FragProgram* const frag =
+        get_or_compile_frag(*st.fs_ir, batch.perspective, fb, consts, frag_why);
+    if (!frag) return decline(frag_why ? frag_why : "fragment shader");
+    if (frag->input_count != nin) return decline("fragment shader inputs");
     for (uint32_t i = 0; i < pvr::rogue::usc::kMaxTextureUnits; ++i)
         tgt.tex[i] = tstates[i];
-    if (!pvr::rogue::raster::submit(tgt, frag, batch.vertices.data(), nverts, extra)) {
+    if (!pvr::rogue::raster::submit(tgt, *frag, batch.vertices.data(), nverts, extra)) {
         self->pipe_reason = "raster submit failed";
         return Result::kFailed;
     }
@@ -1167,6 +1367,7 @@ uint32_t hook_fmt_caps(fb::FbDev*, abi::PipeFmt fmt) {
     case abi::PipeFmt::kR11G11B10Float:
     case abi::PipeFmt::kR16G16B16A16Float:
     case abi::PipeFmt::kR16G16B16A16Unorm:
+    case abi::PipeFmt::kR10G10B10A2Unorm:
     case abi::PipeFmt::kR32G32B32A32Float:
     case abi::PipeFmt::kBc1Unorm:
     case abi::PipeFmt::kBc1Srgb:
@@ -1236,9 +1437,8 @@ bool hook_dispatch_supported(fb::FbDev* self, const P::State& st, const P::Dispa
         self->pipe_reason = why;
         return false;
     }
-    pvr::rogue::usc::ComputeProgram prog{};
-    if (!pvr::rogue::usc::compile_compute(*st.cs_ir, prog)) {
-        self->pipe_reason = prog.why ? prog.why : "compute shader compile";
+    if (!get_or_compile_compute(*st.cs_ir, why)) {
+        self->pipe_reason = why ? why : "compute shader compile";
         return false;
     }
     return true;
@@ -1252,12 +1452,12 @@ bool hook_dispatch(fb::FbDev* self, P::State& st, const P::Dispatch& d) {
         self->pipe_reason = why;
         return false;
     }
-    pvr::rogue::usc::ComputeProgram prog{};
-    if (!pvr::rogue::usc::compile_compute(*st.cs_ir, prog)) {
-        self->pipe_reason = prog.why ? prog.why : "compute shader compile";
+    const pvr::rogue::usc::ComputeProgram* const prog = get_or_compile_compute(*st.cs_ir, why);
+    if (!prog) {
+        self->pipe_reason = why ? why : "compute shader compile";
         return false;
     }
-    if (!pvr::rogue::cdm::dispatch(prog, bind, d.groups[0], d.groups[1], d.groups[2], ind_va)) {
+    if (!pvr::rogue::cdm::dispatch(*prog, bind, d.groups[0], d.groups[1], d.groups[2], ind_va)) {
         self->pipe_reason = "CDM dispatch failed";
         return false;
     }
@@ -1313,6 +1513,9 @@ void pipe_attach(fb::FbDev& display) {
     display.pipe_query_begin   = hook_query_begin;
     display.pipe_query_end     = hook_query_end;
     display.pipe_query_result  = hook_query_result;
+    display.pipe_tex_size      = hook_tex_size;
+    display.pipe_tex_write     = hook_tex_write;
+    display.pipe_tex_read      = hook_tex_read;
     display.hw_sys_take        = hook_sys_take;
     display.hw_sys_give        = hook_sys_give;
     display.hw_sys_map         = hook_sys_map;
