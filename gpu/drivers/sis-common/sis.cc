@@ -61,10 +61,11 @@ void fifo_315(const vga::Io& v) {
     v.sr_rmw(0x3d, 0xff, 0x01);
 }
 
+// x + w may pass the pitch: callers fold a start below 16 byte alignment into x
 bool fits_2d(Gen g, const Surf2d& s, uint32_t x, uint32_t w, uint32_t h) {
     const bool cpp_ok = s.cpp == 1 || s.cpp == 2 || s.cpp == 4;
     return g != Gen::k6326 && cpp_ok && s.pitch && !(s.pitch & 3u) && s.pitch <= k2dMaxPitch && !(s.addr & 15u) &&
-           w && h && x + w <= k2dMaxX && h <= k2dMaxRows && (x + w) * s.cpp <= s.pitch;
+           w && h && x + w <= k2dMaxX && h <= k2dMaxRows;
 }
 
 // Rows past the coordinate range move into the base at a 16 byte aligned row; the 315 always rebases when
