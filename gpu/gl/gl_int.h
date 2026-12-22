@@ -1627,6 +1627,10 @@ inline uint32_t window_draw_bos(const GlContext& g, uint32_t out[kMaxDrawBuffers
 }
 // Base format of the window colour buffers
 inline GLenum window_base(const GlContext& g) { return g.win_rgb ? GL_RGB : GL_RGBA; }
+inline void window_color_bits(const GlContext& g, GLint bits[4]) { // R, G, B, A sizes of the window colour buffers
+    const gpu::Fmt2dInfo& f = gpu::fmt2d(g.win_fmt == abi::Fmt2d::kNative ? abi::Fmt2d::kArgb8888 : g.win_fmt);
+    bits[0] = f.r.bits, bits[1] = f.g.bits, bits[2] = f.b.bits, bits[3] = g.win_rgb ? 0 : f.a.bits;
+}
 // Window colour buffers of format f (kNative: 32 bits), the format for a screen's (gl_ctx.cc), and whether they lack alpha
 void window_color_req(abi::DrmReq& gc, abi::Fmt2d f);
 abi::Fmt2d window_format(GlContext& g, abi::Fmt2d screen, int want_bpp);
