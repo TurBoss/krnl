@@ -9,6 +9,8 @@
 #include "core/util/bptc.h"
 #include "core/util/etc2.h"
 
+#include <pthread.h>
+
 namespace gpu::sw {
 namespace {
 
@@ -690,6 +692,18 @@ void gather_lane(const TexUnit& u, bool rect, const float c[3], const int8_t off
     }
 }
 
+// The raster and compute workers share a stage: the first one to sample a unit sets it up, the others wait for it
+pthread_mutex_t g_unit_mu = PTHREAD_MUTEX_INITIALIZER;
+const TexUnit& unit_of(TexStage& ts, uint32_t un) {
+    const uint32_t bit = 1u << un;
+    if (!(__atomic_load_n(&ts.ready, __ATOMIC_ACQUIRE) & bit)) {
+        pthread_mutex_lock(&g_unit_mu);
+        if (!(ts.ready & bit)) init_unit(ts, un), __atomic_store_n(&ts.ready, ts.ready | bit, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&g_unit_mu);
+    }
+    return ts.unit[un];
+}
+
 } // namespace
 
 void tex_stage_init(TexStage& ts, const uint8_t* vram, uint64_t vram_size, const pipe::TexBinding* binds) {
@@ -699,8 +713,7 @@ void tex_stage_init(TexStage& ts, const uint8_t* vram, uint64_t vram_size, const
 void tex_sample(void* stage, const TexReq& q) {
     TexStage& ts = *static_cast<TexStage*>(stage);
     const uint32_t un = q.unit % pipe::kMaxUnits;
-    if (!(ts.ready >> un & 1)) init_unit(ts, un), ts.ready |= 1u << un;
-    const TexUnit& u = ts.unit[un];
+    const TexUnit& u = unit_of(ts, un);
     const Target ti = target_info(q.target);
     Reg& o = *q.dst;
     if (q.op == Op::kTxs) return tex_size(u, ti, q.target, q);

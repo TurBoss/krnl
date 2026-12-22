@@ -82,6 +82,16 @@ inline intptr_t sys_ring_enter(IoRing* ring, uintptr_t flags) {
                  : "r"(r15), "r"(r16), "r"(r17)
                  : "memory");
     return r8;
+#elif defined(__alpha__)
+    register uintptr_t v0 asm("$0") = static_cast<uintptr_t>(Syscall::kRingEnter);
+    register uintptr_t a0 asm("$16") = reinterpret_cast<uintptr_t>(ring);
+    register uintptr_t a1 asm("$17") = flags;
+    asm volatile("call_pal 0x83"
+                 : "+r"(v0)
+                 : "r"(a0), "r"(a1)
+                 : "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8",
+                   "$19", "$20", "$21", "$22", "$23", "$24", "$25", "$27", "$28", "memory");
+    return static_cast<intptr_t>(v0);
 #elif defined(__i386__)
     constexpr uintptr_t kX86VdsoAddr = 0xFF000000u;
     uintptr_t ret = static_cast<uintptr_t>(Syscall::kRingEnter);

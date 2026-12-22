@@ -509,6 +509,8 @@ constexpr uint16_t host_elf_machine() {
     return 8u;   // EM_MIPS
 #elif defined(__ia64__)
     return 50u;  // EM_IA_64
+#elif defined(__alpha__)
+    return 0x9026u; // EM_ALPHA (unofficial GNU/Linux Alpha e_machine)
 #else
     return 0u;
 #endif
