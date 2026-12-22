@@ -17,6 +17,7 @@ constexpr uint16_t kVbeIdxVirtWidth   = 6;
 constexpr uint16_t kVbeIdxVirtHeight  = 7;
 constexpr uint16_t kVbeIdxXOffset     = 8;
 constexpr uint16_t kVbeIdxYOffset     = 9;
+constexpr uint16_t kVbeIdxVideoMem64k = 10;
 
 constexpr uint16_t kVbeDisabled       = 0x00u;
 constexpr uint16_t kVbeEnabled        = 0x01u;
@@ -63,6 +64,44 @@ struct BochsVbeDev {
 
 BochsVbeDev g_bochs{};
 
+// VGA DAC of the std VGA: its ports 0x3c0.. at BAR2 + 0x400, or the legacy I/O ports
+void dac_write(uint16_t port, uint8_t v) {
+    if (g_bochs.mmio_regs != 0) {
+        *reinterpret_cast<volatile uint8_t*>(g_bochs.mmio_regs + 0x400u + (port - 0x3C0u)) = v;
+        return;
+    }
+#if defined(__i386__) || defined(__x86_64__)
+    asm volatile("outb %0, %1" : : "a"(v), "Nd"(port));
+#else
+    (void)port, (void)v;
+#endif
+}
+
+bool set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) {
+    const uint32_t bytes = depth_bpp(depth) / 8u, pitch = w * bytes;
+    const uint64_t vram = uint64_t{g_bochs.vbe_read(kVbeIdxVideoMem64k)} << 16;
+    if (!(self->depths & depth_bit(depth)) || !w || !h || w > 0xffffu || h > 0xffffu || uint64_t{pitch} * h > vram) return false;
+    g_bochs.vbe_write(kVbeIdxEnable, kVbeDisabled);
+    g_bochs.vbe_write(kVbeIdxXres, static_cast<uint16_t>(w));
+    g_bochs.vbe_write(kVbeIdxYres, static_cast<uint16_t>(h));
+    g_bochs.vbe_write(kVbeIdxBpp, static_cast<uint16_t>(depth));
+    g_bochs.vbe_write(kVbeIdxVirtWidth, static_cast<uint16_t>(w));
+    g_bochs.vbe_write(kVbeIdxVirtHeight, static_cast<uint16_t>(h));
+    g_bochs.vbe_write(kVbeIdxXOffset, 0);
+    g_bochs.vbe_write(kVbeIdxYOffset, 0);
+    g_bochs.vbe_write(kVbeIdxEnable, kVbeEnabled | kVbeLfbEnabled);
+    if (g_bochs.vbe_read(kVbeIdxXres) != w || g_bochs.vbe_read(kVbeIdxYres) != h || g_bochs.vbe_read(kVbeIdxBpp) != depth) return false;
+    if (depth == 8) { // 6-bit DAC
+        dac_write(0x3C8u, 0);
+        for (uint32_t i = 0; i < 256u; ++i) {
+            const uint32_t rgb = rgb332_palette(i);
+            for (uint32_t sh = 24; sh; sh -= 8) dac_write(0x3C9u, static_cast<uint8_t>((rgb >> (sh - 8) & 0xffu) >> 2));
+        }
+    }
+    self->width = w, self->height = h, self->pitch = pitch, self->fb_bytes = size_t{pitch} * h;
+    return self->set_depth(depth);
+}
+
 } // namespace
 
 FbDev* probe_bochs_vbe_pci(abi::IoRing& /*ring*/, const abi::PciDevInfo& pinfo) {
@@ -74,27 +113,14 @@ FbDev* probe_bochs_vbe_pci(abi::IoRing& /*ring*/, const abi::PciDevInfo& pinfo) 
     const uint16_t id = g_bochs.vbe_read(kVbeIdxId);
     if ((id & 0xFFF0u) != 0xB0C0u) return nullptr;
 
-    constexpr uint32_t kW = 320;
-    constexpr uint32_t kH = 200;
-    g_bochs.vbe_write(kVbeIdxEnable, kVbeDisabled);
-    g_bochs.vbe_write(kVbeIdxXres, static_cast<uint16_t>(kW));
-    g_bochs.vbe_write(kVbeIdxYres, static_cast<uint16_t>(kH));
-    g_bochs.vbe_write(kVbeIdxBpp, 32);
-    g_bochs.vbe_write(kVbeIdxVirtWidth, static_cast<uint16_t>(kW));
-    g_bochs.vbe_write(kVbeIdxVirtHeight, static_cast<uint16_t>(kH));
-    g_bochs.vbe_write(kVbeIdxXOffset, 0);
-    g_bochs.vbe_write(kVbeIdxYOffset, 0);
-    g_bochs.vbe_write(kVbeIdxEnable, kVbeEnabled | kVbeLfbEnabled);
-
-    g_bochs.base.name = "bochs-vbe";
-    g_bochs.base.hw_present = true;
-    g_bochs.base.width = kW;
-    g_bochs.base.height = kH;
-    g_bochs.base.bpp = 32;
-    g_bochs.base.pitch = kW * 4u;
-    g_bochs.base.pixels = reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 0));
-    g_bochs.base.fb_bytes = static_cast<size_t>(kW) * kH * 4u;
-    return &g_bochs.base;
+    FbDev& b = g_bochs.base;
+    b.name = "bochs-vbe";
+    b.hw_present = true;
+    b.depths = kDepth8 | kDepth15 | kDepth16 | kDepth24 | kDepth32;
+    b.hw_set_mode = set_mode;
+    if (!set_mode(&b, 320, 200, 32)) return nullptr;
+    b.pixels = reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 0));
+    return &b;
 }
 
 } // namespace fb

@@ -84,7 +84,7 @@ void probe_edid(BcmVc4Dev& d) {
     }
 }
 
-bool vc4_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
+bool vc4_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) { // depth 16 or 32
     BcmVc4Dev& d = dev_of(self);
     if (width < 320u || height < 200u || width > 4096u || height > 2160u) return false;
     if (bpp != 32u && bpp != 16u) return false;
@@ -104,7 +104,7 @@ bool vc4_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
     self->width    = got.width;
     self->height   = got.height;
     self->pitch    = got.pitch;
-    self->bpp      = got.bpp;
+    (void)self->set_depth(got.bpp);
     self->fb_bytes = static_cast<size_t>(got.pitch) * got.height;
     d.virt_height  = got.virt_height;
     return true;
@@ -261,7 +261,8 @@ FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     fb.width          = info.width;
     fb.height         = info.height;
     fb.pitch          = info.pitch;
-    fb.bpp            = info.bpp;
+    (void)fb.set_depth(info.bpp);
+    fb.depths         = kDepth16 | kDepth32; // the firmware's 16 bpp is RGB565
     fb.pixels         = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(info.fb_va));
     fb.fb_bytes       = static_cast<size_t>(info.pitch) * info.height;
     fb.fb_dma         = info.fb_dma;

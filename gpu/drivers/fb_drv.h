@@ -9,6 +9,7 @@
 #include "abi/pci.h"
 #include "abi/platform.h"
 #include "common/ring_client.h"
+#include "core/fmt2d.h"
 #include "core/pipe.h"
 #include "core/vec.h"
 
@@ -34,6 +35,16 @@ inline uintptr_t driver_fixed_va(uintptr_t va) {
     if (va < kWindowLo || va >= kUserBase + 0x400000u || end <= kWindowLo) return va;
     return va + (end - kWindowLo);
 }
+
+// Screen depths a driver can set (FbDev::depths), by the depth argument of hw_set_mode: 8 (kRgb332 TrueColor through
+// the fixed palette rgb332_palette), 15 (kXrgb1555), 16 (kRgb565), 24 (kRgb888, 3 bytes) and 32 (kXrgb8888)
+constexpr uint32_t kDepth8 = 1u << 0, kDepth15 = 1u << 1, kDepth16 = 1u << 2, kDepth24 = 1u << 3, kDepth32 = 1u << 4;
+constexpr uint32_t depth_bit(uint32_t depth) {
+    return depth == 8 ? kDepth8 : depth == 15 ? kDepth15 : depth == 16 ? kDepth16 : depth == 24 ? kDepth24 : depth == 32 ? kDepth32 : 0;
+}
+constexpr uint32_t depth_bpp(uint32_t depth) { return depth == 15 ? 16 : depth; }
+// DAC entry i of an 8 bpp screen as 0x00RRGGBB: the ramps of X11 TrueColor with masks 0xe0, 0x1c, 0x03
+constexpr uint32_t rgb332_palette(uint32_t i) { return gpu::fmt2d_expand_rgb(abi::Fmt2d::kRgb332, i); }
 
 // Rectangle origin in a linear surface at byte offset off from FbDev::pixels; pitch in bytes.
 struct Area {
@@ -125,7 +136,15 @@ struct FbDev {
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t pitch = 0; // bytes per scanline
-    uint32_t bpp = 32;
+    uint32_t bpp = 32;  // bits per pixel of the screen, with fmt set by set_depth
+    abi::Fmt2d fmt = abi::Fmt2d::kXrgb8888;
+    uint32_t depths = kDepth32; // depths hw_set_mode takes (kDepth*)
+    bool set_depth(uint32_t depth) {
+        if (!depth_bit(depth)) return false;
+        fmt = gpu::depth_fmt(depth), bpp = depth_bpp(depth);
+        return true;
+    }
+    uint32_t depth() const { return gpu::fmt_depth(fmt); }
     volatile uint32_t* pixels = nullptr;
     size_t fb_bytes = 0;   // active scanout size
     uint64_t fb_dma = 0;   // platform GPU address of the boot scanout, if available
@@ -144,7 +163,9 @@ struct FbDev {
     size_t vram_low_end = 0; // optional first-fit BO range [fb_bytes, low_end) below a reserved gap
     size_t vram_heap_start = 0; // first usable BO offset beyond any driver reservation
 
-    // Optional hardware 2D acceleration & KMS hooks (nullptr = software fallback in gpu-srv).
+    // Optional hardware 2D acceleration & KMS hooks (nullptr = software fallback in gpu-srv). The first three take
+    // surfaces of the screen's pixel size (mono: of its format), pitch_px in such pixels, and colours as pixel values of
+    // the screen's format (0x00RRGGBB at 32 bpp).
     bool (*hw_fill_rect)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                          uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) = nullptr;
     bool (*hw_blit_2d)(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, uint32_t pitch_px,
@@ -157,7 +178,8 @@ struct FbDev {
     // Copies handle overlap like memmove or refuse it.
     bool (*hw_fill_area)(FbDev* self, const Area& dst, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) = nullptr;
     bool (*hw_copy_area)(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes) = nullptr;
-    bool (*hw_set_mode)(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) = nullptr;
+    // Mode at one of the depths (8, 15, 16, 24, 32) it lists in depths; sets width, height, pitch and set_depth(depth).
+    bool (*hw_set_mode)(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) = nullptr;
     // Optional hotplug poll between requests. Refresh connector metadata only;
     // mode changes still go through the normal scanout allocation checks.
     void (*hw_poll_display)(FbDev* self, uint64_t now_us) = nullptr;
