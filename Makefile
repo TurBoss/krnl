@@ -2472,6 +2472,11 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_mach64_mach64_display.o \
 	$(USER_DIR)/fb_mach64_mach64_2d.o \
 	$(USER_DIR)/fb_mach64_mach64_3d.o \
+	$(USER_DIR)/fb_i810.o \
+	$(USER_DIR)/fb_i810_i810_display.o \
+	$(USER_DIR)/fb_i810_i810_2d.o \
+	$(USER_DIR)/fb_i810_i810_3d.o \
+	$(USER_DIR)/fb_i810_i810_tiles.o \
 	$(USER_DIR)/fb_tga.o \
 	$(USER_DIR)/fb_tga_tga_display.o \
 	$(USER_DIR)/fb_tga_tga_2d.o \
@@ -2779,6 +2784,14 @@ $(USER_DIR)/fb_mach64.o: gpu/drivers/ati-mach64/driver.cc $(MACH64_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_mach64_%.o: gpu/drivers/ati-mach64/%.cc $(MACH64_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+I810_HDRS := $(wildcard gpu/drivers/intel-i810/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_i810.o: gpu/drivers/intel-i810/driver.cc $(I810_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_i810_%.o: gpu/drivers/intel-i810/%.cc $(I810_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
