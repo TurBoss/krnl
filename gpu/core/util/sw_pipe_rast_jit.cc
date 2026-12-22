@@ -7,9 +7,9 @@
 #include "codegen/target.h"
 #include "comp/compile.h"
 #include "comp/ir.h"
+#include "core/util/jit_cache.h"
 #include "core/util/jit_vlen.h"
 
-#include <atomic>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -646,22 +646,7 @@ static bool emit_ds_ir(IRModule& M, const Target& T, PipeFmt fmt, PipeCompare zf
     return true;
 }
 
-constexpr uint32_t kRopCacheCap = 64;
-struct RopEntry {
-    uint64_t key = 0;
-    JitImage img;
-    Obj obj;
-    void* fn = nullptr;
-    bool failed = false;
-    std::atomic<bool> ready{false};
-};
-static std::atomic_flag gRopLock = ATOMIC_FLAG_INIT;
-static RopEntry gRtCache[kRopCacheCap];
-static RopEntry gRtGroupCache[kRopCacheCap];
-static RopEntry gDsCache[kRopCacheCap];
-static RopEntry gInterpCache[kRopCacheCap];
-static RopEntry gTex2dCache[kRopCacheCap];
-static RopEntry gVFetchCache[kRopCacheCap];
+static JitCache gRtCache, gRtGroupCache, gDsCache, gInterpCache, gTex2dCache, gVFetchCache;
 
 static bool emit_vfetch_ir(IRModule& M, const Target& T, PipeFmt fmt) {
     uint32_t bytes = 0, comps = 0;
@@ -1217,61 +1202,8 @@ static uint64_t rt_key(PipeFmt fmt, const pipe::Blend& b, bool full) {
     return key;
 }
 
-template <typename Fn, typename Emit>
-static Fn cached_jit(RopEntry (&cache)[kRopCacheCap], uint64_t key, const char* sym, Emit&& emit) {
-    // Lock-free fast path on cache hit (critical for SMP 3D workers).
-    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
-        if (cache[i].ready.load(std::memory_order_acquire) && cache[i].key == key)
-            return cache[i].failed ? nullptr : reinterpret_cast<Fn>(cache[i].fn);
-    }
-    while (gRopLock.test_and_set(std::memory_order_acquire))
-        ;
-    struct Unlock {
-        ~Unlock() { gRopLock.clear(std::memory_order_release); }
-    } guard;
-
-    RopEntry* freeSlot = nullptr;
-    for (uint32_t i = 0; i < kRopCacheCap; ++i) {
-        if (cache[i].ready.load(std::memory_order_relaxed)) {
-            if (cache[i].key == key) return cache[i].failed ? nullptr : reinterpret_cast<Fn>(cache[i].fn);
-        } else if (!freeSlot) {
-            freeSlot = &cache[i];
-        }
-    }
-    if (!freeSlot) return nullptr;
-
-    freeSlot->key = key;
-    const char* targetName = hostTarget();
-    Target* T = targetName ? targetByName(targetName) : nullptr;
-    if (T) enableHostExts(*T, false);
-    if (!T) {
-        freeSlot->failed = true;
-        freeSlot->ready.store(true, std::memory_order_release);
-        return nullptr;
-    }
-
-    IRModule M;
-    M.wordBits = T->wordBits();
-    M.cc = T->cc;
-    if (!emit(M, *T)) {
-        freeSlot->failed = true;
-        freeSlot->ready.store(true, std::memory_order_release);
-        return nullptr;
-    }
-
-    CompileOptions opt;
-    opt.optLevel = 2;
-    StrBuf err;
-    if (!jitCompileIR(M, *T, opt, freeSlot->img, freeSlot->obj, &err)) {
-        freeSlot->failed = true;
-        freeSlot->ready.store(true, std::memory_order_release);
-        return nullptr;
-    }
-
-    freeSlot->fn = freeSlot->img.lookup(freeSlot->obj, sym);
-    freeSlot->failed = (freeSlot->fn == nullptr);
-    freeSlot->ready.store(true, std::memory_order_release);
-    return reinterpret_cast<Fn>(freeSlot->fn);
+template <typename Fn, typename Emit> static Fn cached_jit(JitCache& cache, uint64_t key, const char* sym, Emit&& emit) {
+    return reinterpret_cast<Fn>(cache.get(key, sym, emit));
 }
 
 RtGroupFn lookup_rt_group(PipeFmt fmt, const pipe::Blend& b, bool full) {
