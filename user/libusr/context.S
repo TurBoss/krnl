@@ -476,6 +476,51 @@ longjmp:
     br.ret.sptk.many b0
     ;;
 
+#elif defined(__alpha__)
+
+setjmp:
+    stq     $9,  0($16)
+    stq     $10, 8($16)
+    stq     $11, 16($16)
+    stq     $12, 24($16)
+    stq     $13, 32($16)
+    stq     $14, 40($16)
+    stq     $15, 48($16)
+    stq     $26, 56($16)    /* ra */
+    stq     $30, 64($16)    /* sp */
+    stt     $f2, 72($16)
+    stt     $f3, 80($16)
+    stt     $f4, 88($16)
+    stt     $f5, 96($16)
+    stt     $f6, 104($16)
+    stt     $f7, 112($16)
+    stt     $f8, 120($16)
+    stt     $f9, 128($16)
+    clr     $0
+    ret     $31, ($26), 1
+
+longjmp:
+    ldq     $9,  0($16)
+    ldq     $10, 8($16)
+    ldq     $11, 16($16)
+    ldq     $12, 24($16)
+    ldq     $13, 32($16)
+    ldq     $14, 40($16)
+    ldq     $15, 48($16)
+    ldq     $26, 56($16)    /* ra */
+    ldq     $30, 64($16)    /* sp */
+    ldt     $f2, 72($16)
+    ldt     $f3, 80($16)
+    ldt     $f4, 88($16)
+    ldt     $f5, 96($16)
+    ldt     $f6, 104($16)
+    ldt     $f7, 112($16)
+    ldt     $f8, 120($16)
+    ldt     $f9, 128($16)
+    mov     $17, $0
+    cmoveq  $0, 1, $0
+    ret     $31, ($26), 1
+
 #else
 #error "setjmp of this architecture"
 #endif
