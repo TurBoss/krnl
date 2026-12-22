@@ -8,17 +8,6 @@
 
 namespace fb::r300 {
 
-
-uintptr_t r300_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x0000001000240000ULL);
-#elif defined(__i386__)
-    return driver_fixed_va(0x20080000U);
-#else
-    return driver_fixed_va(0x10240000U);
-#endif
-}
-
 R300Dev g_r300{};
 
 void r300_invalidate_cache(R300Dev* d) {
@@ -428,11 +417,12 @@ FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     // Allocate DMA page for CP RPTR writeback (fallback to VRAM tail scratch)
-    uint64_t dma_pa = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, r300_dma_va_base(), kDmaWbBytes, 0, 143);
+    uint64_t dma_pa = 0, dma_va = 0;
+    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, kDmaWbBytes, 0, 143);
     dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_pa + kDmaWbBytes <= 0x100000000ULL) {
-        d.wb_va = r300_dma_va_base();
+    dma_sqe.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
+    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_va != 0 && dma_pa + kDmaWbBytes <= 0x100000000ULL) {
+        d.wb_va = static_cast<uintptr_t>(dma_va);
         d.wb_mc = static_cast<uint32_t>(dma_pa);
     } else {
         d.wb_va = vram_va + tail_base + kWbFallbackRel;

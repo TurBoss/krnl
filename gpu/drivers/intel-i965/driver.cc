@@ -7,17 +7,6 @@
 
 namespace fb::i965 {
 
-
-uintptr_t i965_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x0000001000240000ULL);
-#elif defined(__i386__)
-    return driver_fixed_va(0x20080000U);
-#else
-    return driver_fixed_va(0x10240000U);
-#endif
-}
-
 I965Dev g_i965{};
 
 
@@ -259,11 +248,12 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
 
-    uint64_t dma_pa = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, i965_dma_va_base(), kDmaTotalBytes, 0, 142);
+    uint64_t dma_pa = 0, dma_va = 0;
+    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, kDmaTotalBytes, 0, 142);
     dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_pa + kDmaTotalBytes <= 0x100000000ULL) {
-        d.dma_va = i965_dma_va_base();
+    dma_sqe.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
+    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_va != 0 && dma_pa + kDmaTotalBytes <= 0x100000000ULL) {
+        d.dma_va = static_cast<uintptr_t>(dma_va);
         d.dma_pa = static_cast<uint32_t>(dma_pa);
         (void)i965_ring_init(&d);
     }

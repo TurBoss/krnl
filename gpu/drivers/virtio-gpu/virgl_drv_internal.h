@@ -426,9 +426,6 @@ constexpr uint32_t kVgpuTimeoutUs = 10'000'000u;
 
 extern VirtioGpuDev g_vgpu;
 
-uintptr_t vgpu_dma_va_base();
-uintptr_t vgpu_cursor_dma_va();
-uintptr_t vgpu_venus_dma_va();
 bool vgpu_wait_used(VirtioGpuDev* d, uintptr_t used_va, uint16_t avail);
 bool vgpu_drain_ctrlq(VirtioGpuDev* d);
 bool vgpu_send_cmd(VirtioGpuDev* d, const void* req, uint32_t req_len, void* resp, uint32_t resp_len);
