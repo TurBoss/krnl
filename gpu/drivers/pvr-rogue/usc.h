@@ -19,6 +19,7 @@ struct Reg {
 };
 
 constexpr Reg temp(uint16_t n) { return {1u, n}; }
+constexpr Reg vertex_in(uint16_t n) { return {2u, n}; }
 constexpr Reg const_reg(uint16_t n) { return {0u, n}; }
 constexpr Reg internal(uint16_t n) { return {0u, static_cast<uint16_t>(36u + n)}; }
 constexpr Reg pixout(uint16_t n) { return {0u, static_cast<uint16_t>(32u + n)}; }
@@ -71,6 +72,34 @@ uint32_t enc_st(uint8_t* out, uint32_t drc, Reg src, Reg addr_lo, uint32_t burst
 uint32_t enc_barrier(uint8_t* out);
 uint32_t enc_end_compute(uint8_t* out);
 
+// Control flow, integer/bitwise ALU, comparisons, derivatives, and 3D/LOD texture encoders.
+enum class IntOp : uint8_t {
+    kIAdd = 0, kISub = 1, kIMul = 2, kIMin = 3, kIMax = 4,
+    kUMin = 5, kUMax = 6, kAnd = 7, kOr = 8, kXor = 9,
+    kShl = 10, kIShr = 11, kUShr = 12, kNot = 13,
+    kINeg = 14, kIAbs = 15, kF2I = 16, kF2U = 17, kI2F = 18, kU2F = 19,
+};
+enum class CmpOp : uint8_t {
+    kFLt = 0, kFLe = 1, kFEq = 2, kFNe = 3, kFGe = 4, kFGt = 5,
+    kILt = 6, kIGe = 7, kIEq = 8, kINe = 9, kULt = 10, kUGe = 11,
+};
+enum class SmpLodMode : uint8_t {
+    kAuto = 0, kBias = 1, kReplace = 2, kGrad = 3, kFetch = 4,
+};
+
+uint32_t enc_cndst(uint8_t* out, Reg cond);
+uint32_t enc_cndef(uint8_t* out);
+uint32_t enc_cndend(uint8_t* out);
+uint32_t enc_br(uint8_t* out, int32_t rel_bytes);
+uint32_t enc_ialu(uint8_t* out, Reg dst, Reg src0, Reg src1, IntOp op);
+uint32_t enc_tst(uint8_t* out, Reg dst, Reg src0, Reg src1, CmpOp op);
+uint32_t enc_sel(uint8_t* out, Reg dst, Reg cond, Reg src1, Reg src2);
+uint32_t enc_dsx(uint8_t* out, Reg dst, Reg src);
+uint32_t enc_dsy(uint8_t* out, Reg dst, Reg src);
+uint32_t enc_smp3d(uint8_t* out, Reg dst, uint32_t drc, Reg coord, Reg image,
+                   Reg sampler, uint32_t channels, SmpLodMode lod_mode,
+                   bool is_3d_or_cube = false, bool nncoords = false);
+
 // Constant register aliases for common float values.
 constexpr uint16_t kConstZero = 0u; // 0.0f
 constexpr uint16_t kConstOne = 64u; // 1.0f
@@ -109,9 +138,11 @@ struct FragProgram {
     uint32_t num_targets = 1u; // number of MRT color targets (1..4)
     uint32_t target_mask = 1u; // bitmask of written color targets
     bool uses_discard = false; // fragment shader executes kKill
-    bool uses_texture = false; // at least one 2D float sampler/kTex present
+    bool uses_control_flow = false;
+    bool uses_texture = false; // at least one sampler/kTex present
     uint32_t texture_unit = 0; // last sampled unit (compatibility/diagnostics)
     uint32_t texture_mask = 0; // bit per unit sampled by the fragment shader
+    uint32_t image_mask = 0;   // bit per storage image accessed
     const char* why = nullptr;
 };
 
@@ -124,9 +155,26 @@ struct ComputeProgram {
     uint32_t shared_dwords = 0;
     uint32_t local_size[3] = {1u, 1u, 1u};
     bool uses_barrier = false;
+    bool uses_control_flow = false;
     uint32_t sbuf_mask = 0;
+    uint32_t image_mask = 0;
     const char* why = nullptr;
 };
+
+struct VertProgram {
+    static constexpr uint32_t kMaxBytes = 4096u;
+    uint8_t code[kMaxBytes]{};
+    uint32_t bytes = 0;
+    uint32_t temps = 0;
+    uint32_t input_dwords = 0;
+    uint32_t output_dwords = 4;
+    uint32_t stream_out_dwords = 0;
+    bool uses_control_flow = false;
+    const char* why = nullptr;
+};
+
+bool compile_vertex(const gpu::shader::Module& ir, VertProgram& out,
+                    const FragConsts* consts = nullptr);
 
 bool compile_fragment(const gpu::shader::Module& ir, FragProgram& out,
                       bool perspective = false, const FragBlend& blend = {},

@@ -395,6 +395,132 @@ uint32_t enc_end_compute(uint8_t* out) {
     return enc_end_frag(out);
 }
 
+uint32_t enc_cndst(uint8_t* out, Reg cond) {
+    static constexpr uint8_t kBase[8] = {0x04, 0x80, 0xc0, 0x00, 0x00, 0x00, 0xf1, 0xff};
+    copy_base(out, kBase, 8u);
+    out[3] = static_cast<uint8_t>(cond.bank & 7u);
+    out[4] = static_cast<uint8_t>(cond.num & 0xffu);
+    out[5] = static_cast<uint8_t>((cond.num >> 8u) & 7u);
+    return 8u;
+}
+
+uint32_t enc_cndef(uint8_t* out) {
+    static constexpr uint8_t kBase[8] = {0x04, 0x80, 0xc1, 0x00, 0x00, 0x00, 0xf1, 0xff};
+    copy_base(out, kBase, 8u);
+    return 8u;
+}
+
+uint32_t enc_cndend(uint8_t* out) {
+    static constexpr uint8_t kBase[8] = {0x04, 0x80, 0xc2, 0x00, 0x00, 0x00, 0xf1, 0xff};
+    copy_base(out, kBase, 8u);
+    return 8u;
+}
+
+uint32_t enc_br(uint8_t* out, int32_t rel_bytes) {
+    static constexpr uint8_t kBase[8] = {0x04, 0x80, 0x60, 0x00, 0x00, 0x00, 0x00, 0xff};
+    copy_base(out, kBase, 8u);
+    const uint32_t off = static_cast<uint32_t>(rel_bytes);
+    out[3] = static_cast<uint8_t>(off & 0xffu);
+    out[4] = static_cast<uint8_t>((off >> 8u) & 0xffu);
+    out[5] = static_cast<uint8_t>((off >> 16u) & 0xffu);
+    out[6] = static_cast<uint8_t>((off >> 24u) & 0xffu);
+    return 8u;
+}
+
+uint32_t enc_ialu(uint8_t* out, Reg dst, Reg src0, Reg src1, IntOp op) {
+    static constexpr uint8_t kBase[16] = {
+        0x68, 0x42, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0xf2, 0xff, 0xff, 0xff,
+    };
+    copy_base(out, kBase, 16u);
+    out[3] = static_cast<uint8_t>(op);
+    out[4] = static_cast<uint8_t>(dst.bank & 7u);
+    out[5] = static_cast<uint8_t>(dst.num & 0xffu);
+    out[6] = static_cast<uint8_t>((dst.num >> 8u) & 7u);
+    out[7] = static_cast<uint8_t>(src0.bank & 7u);
+    out[8] = static_cast<uint8_t>(src0.num & 0xffu);
+    out[9] = static_cast<uint8_t>(src1.bank & 7u);
+    out[10] = static_cast<uint8_t>(src1.num & 0xffu);
+    out[11] = static_cast<uint8_t>(((src0.num >> 8u) & 7u) | (((src1.num >> 8u) & 7u) << 4u));
+    return 16u;
+}
+
+uint32_t enc_tst(uint8_t* out, Reg dst, Reg src0, Reg src1, CmpOp op) {
+    static constexpr uint8_t kBase[16] = {
+        0x68, 0x42, 0xd4, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0xf2, 0xff, 0xff, 0xff,
+    };
+    copy_base(out, kBase, 16u);
+    out[3] = static_cast<uint8_t>(op);
+    out[4] = static_cast<uint8_t>(dst.bank & 7u);
+    out[5] = static_cast<uint8_t>(dst.num & 0xffu);
+    out[6] = static_cast<uint8_t>((dst.num >> 8u) & 7u);
+    out[7] = static_cast<uint8_t>(src0.bank & 7u);
+    out[8] = static_cast<uint8_t>(src0.num & 0xffu);
+    out[9] = static_cast<uint8_t>(src1.bank & 7u);
+    out[10] = static_cast<uint8_t>(src1.num & 0xffu);
+    out[11] = static_cast<uint8_t>(((src0.num >> 8u) & 7u) | (((src1.num >> 8u) & 7u) << 4u));
+    return 16u;
+}
+
+uint32_t enc_sel(uint8_t* out, Reg dst, Reg cond, Reg src1, Reg src2) {
+    static constexpr uint8_t kBase[16] = {
+        0x68, 0x42, 0xd8, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0xf2, 0xff, 0xff, 0xff,
+    };
+    copy_base(out, kBase, 16u);
+    out[3] = static_cast<uint8_t>(dst.bank & 7u);
+    out[4] = static_cast<uint8_t>(dst.num & 0xffu);
+    out[5] = static_cast<uint8_t>(cond.bank & 7u);
+    out[6] = static_cast<uint8_t>(cond.num & 0xffu);
+    out[7] = static_cast<uint8_t>(src1.bank & 7u);
+    out[8] = static_cast<uint8_t>(src1.num & 0xffu);
+    out[9] = static_cast<uint8_t>(src2.bank & 7u);
+    out[10] = static_cast<uint8_t>(src2.num & 0xffu);
+    out[11] = static_cast<uint8_t>(((dst.num >> 8u) & 3u) | (((cond.num >> 8u) & 3u) << 2u) |
+                                   (((src1.num >> 8u) & 3u) << 4u) | (((src2.num >> 8u) & 3u) << 6u));
+    return 16u;
+}
+
+uint32_t enc_dsx(uint8_t* out, Reg dst, Reg src) {
+    static constexpr uint8_t kBase[8] = {0x24, 0x02, 0x90, 0x00, 0x00, 0x00, 0x40, 0xff};
+    copy_base(out, kBase, 8u);
+    out[3] = static_cast<uint8_t>((dst.bank & 7u) | ((src.bank & 7u) << 4u));
+    out[4] = static_cast<uint8_t>(dst.num & 0xffu);
+    out[5] = static_cast<uint8_t>(src.num & 0xffu);
+    return 8u;
+}
+
+uint32_t enc_dsy(uint8_t* out, Reg dst, Reg src) {
+    static constexpr uint8_t kBase[8] = {0x24, 0x02, 0x91, 0x00, 0x00, 0x00, 0x40, 0xff};
+    copy_base(out, kBase, 8u);
+    out[3] = static_cast<uint8_t>((dst.bank & 7u) | ((src.bank & 7u) << 4u));
+    out[4] = static_cast<uint8_t>(dst.num & 0xffu);
+    out[5] = static_cast<uint8_t>(src.num & 0xffu);
+    return 8u;
+}
+
+uint32_t enc_smp3d(uint8_t* out, Reg dst, uint32_t drc, Reg coord, Reg image,
+                   Reg sampler, uint32_t channels, SmpLodMode lod_mode,
+                   bool is_3d_or_cube, bool nncoords) {
+    if (channels == 0u || channels > 4u || drc > 1u) return 0u;
+    static constexpr uint8_t kBase[16] = {
+        0x58, 0x20, 0xf4, 0x5c, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0xf1, 0xff, 0xff,
+    };
+    copy_base(out, kBase, 16u);
+    out[2] = static_cast<uint8_t>(0xc4u | ((channels - 1u) << 4u) | (is_3d_or_cube ? 0x02u : 0x00u));
+    out[3] = static_cast<uint8_t>(0x50u | ((static_cast<uint32_t>(lod_mode) & 7u) << 1u) | (drc & 1u));
+    out[4] = static_cast<uint8_t>(nncoords ? 0x08u : 0x00u);
+    out[5] = static_cast<uint8_t>(dst.num & 0xffu);
+    out[6] = static_cast<uint8_t>(coord.num & 0xffu);
+    out[7] = static_cast<uint8_t>(image.num & 0xffu);
+    out[8] = static_cast<uint8_t>(sampler.num & 0xffu);
+    out[9] = static_cast<uint8_t>(((dst.num >> 8u) & 3u) | (((coord.num >> 8u) & 3u) << 2u) |
+                                  (((image.num >> 8u) & 3u) << 4u) | (((sampler.num >> 8u) & 3u) << 6u));
+    return 16u;
+}
+
 namespace {
 
 constexpr uint32_t kMaxIrTemps = 64u;
@@ -1302,7 +1428,7 @@ struct Compiler {
             return false;
         }
         out.input_count = static_cast<uint32_t>(ir.inputs.size());
-        if (!ir.arrays.empty() || !ir.sbufs.empty() || !ir.images.empty()) {
+        if (!ir.arrays.empty() || !ir.sbufs.empty() || ir.images.size() > 4u) {
             fail("unsupported shader resources");
             return false;
         }
@@ -1311,8 +1437,12 @@ struct Compiler {
             return false;
         }
         for (const gpu::shader::Sampler& sm : ir.samplers) {
-            if ((sm.target != gpu::shader::TexTarget::k2D &&
-                 sm.target != gpu::shader::TexTarget::kRect) ||
+            if ((sm.target != gpu::shader::TexTarget::k1D &&
+                 sm.target != gpu::shader::TexTarget::k2D &&
+                 sm.target != gpu::shader::TexTarget::kRect &&
+                 sm.target != gpu::shader::TexTarget::k3D &&
+                 sm.target != gpu::shader::TexTarget::kCube &&
+                 sm.target != gpu::shader::TexTarget::k2DArray) ||
                 sm.ret != gpu::shader::TexRet::kFloat) {
                 fail("unsupported sampler target or return type");
                 return false;
@@ -1328,6 +1458,45 @@ struct Compiler {
             return false;
         }
         out.input_index = 0u;
+        struct LoopFrame {
+            uint32_t start_off = 0;
+            uint32_t break_offs[8]{};
+            uint32_t nbreaks = 0;
+        };
+        LoopFrame loop_stack[8]{};
+        uint32_t loop_depth = 0u;
+        uint32_t if_depth = 0u;
+
+        auto emit_ialu_op = [&](IntOp iop, bool unary, const gpu::shader::Inst& ins) -> bool {
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (!(ins.dst.mask & (1u << c))) continue;
+                Reg s0{}, s1 = const_reg(kConstZero), dreg{};
+                bool to_int = false;
+                if (!resolve_src(ins.src[0], c, s0) || !to_temp(s0, s0)) return false;
+                if (!unary && (!resolve_src(ins.src[1], c, s1) || !to_temp(s1, s1))) return false;
+                if (!resolve_dst(ins.dst, c, false, dreg, to_int)) return false;
+                uint8_t buf[16];
+                if (!emit(buf, enc_ialu(buf, dreg, s0, s1, iop))) return false;
+                if (!finish_dst(ins.dst, c, false, dreg, to_int)) return false;
+            }
+            return true;
+        };
+
+        auto emit_cmp_op = [&](CmpOp cop, const gpu::shader::Inst& ins) -> bool {
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (!(ins.dst.mask & (1u << c))) continue;
+                Reg s0{}, s1{}, dreg{};
+                bool to_int = false;
+                if (!resolve_src(ins.src[0], c, s0) || !to_temp(s0, s0)) return false;
+                if (!resolve_src(ins.src[1], c, s1) || !to_temp(s1, s1)) return false;
+                if (!resolve_dst(ins.dst, c, false, dreg, to_int)) return false;
+                uint8_t buf[16];
+                if (!emit(buf, enc_tst(buf, dreg, s0, s1, cop))) return false;
+                if (!finish_dst(ins.dst, c, false, dreg, to_int)) return false;
+            }
+            return true;
+        };
+
         for (uint32_t pc = 0; pc < ir.code.size(); ++pc) {
             const auto& ins = ir.code[pc];
             if (failed) break;
@@ -1354,8 +1523,250 @@ struct Compiler {
                 break;
             case gpu::shader::Op::kTex:
             case gpu::shader::Op::kTxp:
-                if (!emit_tex(ins)) return false;
+                if (ins.target == gpu::shader::TexTarget::k3D ||
+                    ins.target == gpu::shader::TexTarget::kCube ||
+                    ins.target == gpu::shader::TexTarget::k2DArray) {
+                    const uint32_t unit = ins.unit;
+                    if (unit >= kMaxTextureUnits) { fail("fragment sampler unit"); return false; }
+                    out.uses_texture = true;
+                    out.texture_unit = unit;
+                    out.texture_mask |= (1u << unit);
+                    const uint8_t coord_base = alloc_temp_contiguous(3u);
+                    const uint8_t res_base = alloc_temp_contiguous(4u);
+                    if (coord_base == 0xffu || res_base == 0xffu) return false;
+                    uint8_t buf[16];
+                    for (uint32_t k = 0; k < 3u; ++k) {
+                        Reg cr{};
+                        if (!resolve_src(ins.src[0], k, cr)) return false;
+                        if (!emit(buf, enc_mov(buf, temp(static_cast<uint16_t>(coord_base + k)), cr))) return false;
+                    }
+                    const uint16_t smp_sh = static_cast<uint16_t>(unit * 8u);
+                    const uint16_t img_sh = static_cast<uint16_t>(unit * 8u + 4u);
+                    if (!emit(buf, enc_smp3d(buf, temp(res_base), 0u, temp(coord_base),
+                                             shared(img_sh), shared(smp_sh), 4u,
+                                             SmpLodMode::kAuto, true, false))) return false;
+                    if (!emit(buf, enc_wdf(buf, 0u))) return false;
+                    for (uint32_t c = 0; c < 4u; ++c) {
+                        if (!(ins.dst.mask & (1u << c))) continue;
+                        Reg dreg{};
+                        bool to_int = false;
+                        if (!resolve_dst(ins.dst, c, false, dreg, to_int)) return false;
+                        if (!emit(buf, enc_mov(buf, dreg, temp(static_cast<uint16_t>(res_base + c))))) return false;
+                        if (!finish_dst(ins.dst, c, false, dreg, to_int)) return false;
+                    }
+                } else {
+                    if (!emit_tex(ins)) return false;
+                }
                 break;
+            case gpu::shader::Op::kTxb:
+            case gpu::shader::Op::kTxl:
+            case gpu::shader::Op::kTxd:
+            case gpu::shader::Op::kTxf: {
+                const uint32_t unit = ins.unit;
+                if (unit >= kMaxTextureUnits) { fail("fragment sampler unit"); return false; }
+                out.uses_texture = true;
+                out.texture_unit = unit;
+                out.texture_mask |= (1u << unit);
+                const bool is3d = ins.target == gpu::shader::TexTarget::k3D ||
+                                  ins.target == gpu::shader::TexTarget::kCube ||
+                                  ins.target == gpu::shader::TexTarget::k2DArray;
+                const uint32_t ncoord = is3d ? 4u : 3u;
+                const uint8_t coord_base = alloc_temp_contiguous(ncoord);
+                const uint8_t res_base = alloc_temp_contiguous(4u);
+                if (coord_base == 0xffu || res_base == 0xffu) return false;
+                uint8_t buf[16];
+                for (uint32_t k = 0; k < (is3d ? 3u : 2u); ++k) {
+                    Reg cr{};
+                    if (!resolve_src(ins.src[0], k, cr)) return false;
+                    if (!emit(buf, enc_mov(buf, temp(static_cast<uint16_t>(coord_base + k)), cr))) return false;
+                }
+                Reg lod_r{};
+                if (!resolve_src(ins.src[1], 0u, lod_r)) return false;
+                if (!emit(buf, enc_mov(buf, temp(static_cast<uint16_t>(coord_base + (is3d ? 3u : 2u))), lod_r))) return false;
+                const SmpLodMode lmode = ins.op == gpu::shader::Op::kTxb ? SmpLodMode::kBias
+                                       : ins.op == gpu::shader::Op::kTxl ? SmpLodMode::kReplace
+                                       : ins.op == gpu::shader::Op::kTxd ? SmpLodMode::kGrad
+                                       : SmpLodMode::kFetch;
+                const uint16_t smp_sh = static_cast<uint16_t>(unit * 8u);
+                const uint16_t img_sh = static_cast<uint16_t>(unit * 8u + 4u);
+                if (!emit(buf, enc_smp3d(buf, temp(res_base), 0u, temp(coord_base),
+                                         shared(img_sh), shared(smp_sh), 4u, lmode,
+                                         is3d, ins.op == gpu::shader::Op::kTxf))) return false;
+                if (!emit(buf, enc_wdf(buf, 0u))) return false;
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    if (!(ins.dst.mask & (1u << c))) continue;
+                    Reg dreg{};
+                    bool to_int = false;
+                    if (!resolve_dst(ins.dst, c, false, dreg, to_int)) return false;
+                    if (!emit(buf, enc_mov(buf, dreg, temp(static_cast<uint16_t>(res_base + c))))) return false;
+                    if (!finish_dst(ins.dst, c, false, dreg, to_int)) return false;
+                }
+                break;
+            }
+            case gpu::shader::Op::kDdx:
+            case gpu::shader::Op::kDdy:
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    if (!(ins.dst.mask & (1u << c))) continue;
+                    Reg s0{}, dreg{};
+                    bool to_int = false;
+                    if (!resolve_src(ins.src[0], c, s0) || !to_temp(s0, s0)) return false;
+                    if (!resolve_dst(ins.dst, c, false, dreg, to_int)) return false;
+                    uint8_t buf[16];
+                    const uint32_t n = ins.op == gpu::shader::Op::kDdx
+                                           ? enc_dsx(buf, dreg, s0)
+                                           : enc_dsy(buf, dreg, s0);
+                    if (!emit(buf, n)) return false;
+                    if (!finish_dst(ins.dst, c, false, dreg, to_int)) return false;
+                }
+                break;
+            case gpu::shader::Op::kSel:
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    if (!(ins.dst.mask & (1u << c))) continue;
+                    Reg sc{}, s1{}, s2{}, dreg{};
+                    bool to_int = false;
+                    if (!resolve_src(ins.src[0], c, sc) || !to_temp(sc, sc)) return false;
+                    if (!resolve_src(ins.src[1], c, s1) || !to_temp(s1, s1)) return false;
+                    if (!resolve_src(ins.src[2], c, s2) || !to_temp(s2, s2)) return false;
+                    if (!resolve_dst(ins.dst, c, false, dreg, to_int)) return false;
+                    uint8_t buf[16];
+                    if (!emit(buf, enc_sel(buf, dreg, sc, s1, s2))) return false;
+                    if (!finish_dst(ins.dst, c, false, dreg, to_int)) return false;
+                }
+                break;
+            case gpu::shader::Op::kSlt: if (!emit_cmp_op(CmpOp::kFLt, ins)) return false; break;
+            case gpu::shader::Op::kSle: if (!emit_cmp_op(CmpOp::kFLe, ins)) return false; break;
+            case gpu::shader::Op::kSeq: if (!emit_cmp_op(CmpOp::kFEq, ins)) return false; break;
+            case gpu::shader::Op::kSne: if (!emit_cmp_op(CmpOp::kFNe, ins)) return false; break;
+            case gpu::shader::Op::kSge: if (!emit_cmp_op(CmpOp::kFGe, ins)) return false; break;
+            case gpu::shader::Op::kSgt: if (!emit_cmp_op(CmpOp::kFGt, ins)) return false; break;
+            case gpu::shader::Op::kILt: if (!emit_cmp_op(CmpOp::kILt, ins)) return false; break;
+            case gpu::shader::Op::kIGe: if (!emit_cmp_op(CmpOp::kIGe, ins)) return false; break;
+            case gpu::shader::Op::kIEq: if (!emit_cmp_op(CmpOp::kIEq, ins)) return false; break;
+            case gpu::shader::Op::kINe: if (!emit_cmp_op(CmpOp::kINe, ins)) return false; break;
+            case gpu::shader::Op::kULt: if (!emit_cmp_op(CmpOp::kULt, ins)) return false; break;
+            case gpu::shader::Op::kUGe: if (!emit_cmp_op(CmpOp::kUGe, ins)) return false; break;
+            case gpu::shader::Op::kIAdd: if (!emit_ialu_op(IntOp::kIAdd, false, ins)) return false; break;
+            case gpu::shader::Op::kISub: if (!emit_ialu_op(IntOp::kISub, false, ins)) return false; break;
+            case gpu::shader::Op::kIMul: if (!emit_ialu_op(IntOp::kIMul, false, ins)) return false; break;
+            case gpu::shader::Op::kIMin: if (!emit_ialu_op(IntOp::kIMin, false, ins)) return false; break;
+            case gpu::shader::Op::kIMax: if (!emit_ialu_op(IntOp::kIMax, false, ins)) return false; break;
+            case gpu::shader::Op::kUMin: if (!emit_ialu_op(IntOp::kUMin, false, ins)) return false; break;
+            case gpu::shader::Op::kUMax: if (!emit_ialu_op(IntOp::kUMax, false, ins)) return false; break;
+            case gpu::shader::Op::kAnd:  if (!emit_ialu_op(IntOp::kAnd,  false, ins)) return false; break;
+            case gpu::shader::Op::kOr:   if (!emit_ialu_op(IntOp::kOr,   false, ins)) return false; break;
+            case gpu::shader::Op::kXor:  if (!emit_ialu_op(IntOp::kXor,  false, ins)) return false; break;
+            case gpu::shader::Op::kShl:  if (!emit_ialu_op(IntOp::kShl,  false, ins)) return false; break;
+            case gpu::shader::Op::kIShr: if (!emit_ialu_op(IntOp::kIShr, false, ins)) return false; break;
+            case gpu::shader::Op::kUShr: if (!emit_ialu_op(IntOp::kUShr, false, ins)) return false; break;
+            case gpu::shader::Op::kNot:  if (!emit_ialu_op(IntOp::kNot,  true,  ins)) return false; break;
+            case gpu::shader::Op::kINeg: if (!emit_ialu_op(IntOp::kINeg, true,  ins)) return false; break;
+            case gpu::shader::Op::kIAbs: if (!emit_ialu_op(IntOp::kIAbs, true,  ins)) return false; break;
+            case gpu::shader::Op::kF2I:  if (!emit_ialu_op(IntOp::kF2I,  true,  ins)) return false; break;
+            case gpu::shader::Op::kF2U:  if (!emit_ialu_op(IntOp::kF2U,  true,  ins)) return false; break;
+            case gpu::shader::Op::kI2F:  if (!emit_ialu_op(IntOp::kI2F,  true,  ins)) return false; break;
+            case gpu::shader::Op::kU2F:  if (!emit_ialu_op(IntOp::kU2F,  true,  ins)) return false; break;
+            case gpu::shader::Op::kIf: {
+                out.uses_control_flow = true;
+                Reg cond{};
+                if (!resolve_src(ins.src[0], 0u, cond) || !to_temp(cond, cond)) return false;
+                uint8_t buf[16];
+                if (!emit(buf, enc_cndst(buf, cond))) return false;
+                ++if_depth;
+                break;
+            }
+            case gpu::shader::Op::kElse: {
+                if (if_depth == 0u) { fail("unmatched else"); return false; }
+                uint8_t buf[16];
+                if (!emit(buf, enc_cndef(buf))) return false;
+                break;
+            }
+            case gpu::shader::Op::kEndIf: {
+                if (if_depth == 0u) { fail("unmatched endif"); return false; }
+                uint8_t buf[16];
+                if (!emit(buf, enc_cndend(buf))) return false;
+                --if_depth;
+                break;
+            }
+            case gpu::shader::Op::kLoop: {
+                out.uses_control_flow = true;
+                if (loop_depth >= 8u) { fail("loop nesting too deep"); return false; }
+                loop_stack[loop_depth++] = {out.bytes, {}, 0u};
+                break;
+            }
+            case gpu::shader::Op::kBreak: {
+                if (loop_depth == 0u) { fail("break outside loop"); return false; }
+                auto& lf = loop_stack[loop_depth - 1u];
+                if (lf.nbreaks >= 8u) { fail("too many breaks in loop"); return false; }
+                lf.break_offs[lf.nbreaks++] = out.bytes;
+                uint8_t buf[16];
+                if (!emit(buf, enc_br(buf, 0))) return false;
+                break;
+            }
+            case gpu::shader::Op::kCont: {
+                if (loop_depth == 0u) { fail("continue outside loop"); return false; }
+                const int32_t rel = static_cast<int32_t>(loop_stack[loop_depth - 1u].start_off) -
+                                    static_cast<int32_t>(out.bytes);
+                uint8_t buf[16];
+                if (!emit(buf, enc_br(buf, rel))) return false;
+                break;
+            }
+            case gpu::shader::Op::kEndLoop: {
+                if (loop_depth == 0u) { fail("unmatched endloop"); return false; }
+                const auto lf = loop_stack[--loop_depth];
+                const int32_t back_rel = static_cast<int32_t>(lf.start_off) -
+                                         static_cast<int32_t>(out.bytes);
+                uint8_t buf[16];
+                if (!emit(buf, enc_br(buf, back_rel))) return false;
+                for (uint32_t bi = 0; bi < lf.nbreaks; ++bi) {
+                    const uint32_t boff = lf.break_offs[bi];
+                    const int32_t fwd_rel = static_cast<int32_t>(out.bytes) -
+                                            static_cast<int32_t>(boff);
+                    enc_br(out.code + boff, fwd_rel);
+                }
+                break;
+            }
+            case gpu::shader::Op::kLdImg: {
+                const uint32_t unit = ins.unit;
+                if (unit >= 4u) { fail("storage image unit out of range"); return false; }
+                out.image_mask |= (1u << unit);
+                const uint8_t res_base = alloc_temp_contiguous(4u);
+                if (res_base == 0xffu) return false;
+                uint8_t buf[16];
+                if (!emit(buf, enc_ld(buf, 0u, temp(res_base),
+                                      shared(static_cast<uint16_t>(64u + unit * 2u)), 4u))) return false;
+                if (!emit(buf, enc_wdf(buf, 0u))) return false;
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    if (!(ins.dst.mask & (1u << c))) continue;
+                    Reg dreg{};
+                    bool to_int = false;
+                    if (!resolve_dst(ins.dst, c, false, dreg, to_int)) return false;
+                    if (!emit(buf, enc_mov(buf, dreg, temp(static_cast<uint16_t>(res_base + c))))) return false;
+                    if (!finish_dst(ins.dst, c, false, dreg, to_int)) return false;
+                }
+                break;
+            }
+            case gpu::shader::Op::kStImg: {
+                const uint32_t unit = ins.unit;
+                if (unit >= 4u) { fail("storage image unit out of range"); return false; }
+                out.image_mask |= (1u << unit);
+                const uint8_t src_base = alloc_temp_contiguous(4u);
+                if (src_base == 0xffu) return false;
+                uint8_t buf[16];
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    Reg v{};
+                    if (!resolve_src(ins.src[1], c, v)) return false;
+                    if (!emit(buf, enc_mov(buf, temp(static_cast<uint16_t>(src_base + c)), v))) return false;
+                }
+                if (!emit(buf, enc_st(buf, 0u, temp(src_base),
+                                      shared(static_cast<uint16_t>(64u + unit * 2u)), 4u))) return false;
+                if (!emit(buf, enc_wdf(buf, 0u))) return false;
+                break;
+            }
+            case gpu::shader::Op::kMemBar: {
+                uint8_t buf[16];
+                if (!emit(buf, enc_barrier(buf))) return false;
+                break;
+            }
             case gpu::shader::Op::kDiv:
             case gpu::shader::Op::kPow:
                 if (!emit_unary_binary(ins.op, ins.dst, ins.src[0], ins.src[1])) return false;
@@ -1443,6 +1854,234 @@ struct Compiler {
 };
 
 } // namespace
+
+bool compile_vertex(const gpu::shader::Module& ir, VertProgram& out,
+                    const FragConsts* consts) {
+    out = {};
+    if (ir.stage != gpu::shader::Stage::kVertex) {
+        out.why = "not a vertex shader";
+        return false;
+    }
+    if (ir.inputs.size() > 16u || ir.outputs.empty() || ir.outputs.size() > 16u) {
+        out.why = "unsupported vertex IO count";
+        return false;
+    }
+    if (ir.temps > kMaxIrTemps) {
+        out.why = "too many vertex temps";
+        return false;
+    }
+    out.input_dwords = static_cast<uint32_t>(ir.inputs.size()) * 4u;
+    out.output_dwords = static_cast<uint32_t>(ir.outputs.size()) * 4u;
+
+    auto emit = [&](const uint8_t* bytes, uint32_t n) -> bool {
+        if (!n || out.bytes + n > VertProgram::kMaxBytes) {
+            out.why = "vertex code too large";
+            return false;
+        }
+        for (uint32_t i = 0; i < n; ++i) out.code[out.bytes + i] = bytes[i];
+        out.bytes += n;
+        return true;
+    };
+
+    // Outputs live in temps 0..output_dwords-1 (pos first in o0..o3).
+    uint32_t next_temp = out.output_dwords;
+    uint8_t tmap[kMaxIrTemps][4]{};
+    for (uint32_t i = 0; i < kMaxIrTemps; ++i)
+        for (uint32_t c = 0; c < 4u; ++c) tmap[i][c] = 0xffu;
+
+    auto alloc_t = [&]() -> uint8_t {
+        if (next_temp >= kMaxTempRegs) {
+            out.why = "too many vertex temps";
+            return 0xffu;
+        }
+        return static_cast<uint8_t>(next_temp++);
+    };
+
+    auto get_temp = [&](uint32_t idx, uint32_t comp) -> uint8_t {
+        if (idx >= kMaxIrTemps || comp >= 4u) return 0xffu;
+        if (tmap[idx][comp] == 0xffu) tmap[idx][comp] = alloc_t();
+        return tmap[idx][comp];
+    };
+
+    auto resolve_dst = [&](const gpu::shader::Dst& d, uint32_t c, Reg& r) -> bool {
+        if (d.file == gpu::shader::File::kOutput) {
+            if (d.index >= ir.outputs.size()) { out.why = "vertex output out of range"; return false; }
+            r = temp(static_cast<uint16_t>(d.index * 4u + c));
+            return true;
+        }
+        if (d.file == gpu::shader::File::kTemp) {
+            const uint8_t t = get_temp(d.index, c);
+            if (t == 0xffu) return false;
+            r = temp(t);
+            return true;
+        }
+        out.why = "unsupported vertex dst";
+        return false;
+    };
+
+    auto resolve_src = [&](const gpu::shader::Src& s, uint32_t c, Reg& r) -> bool {
+        const uint32_t lane = gpu::shader::swz_comp(s.swizzle, static_cast<uint8_t>(c));
+        if (s.file == gpu::shader::File::kInput) {
+            if (s.index >= ir.inputs.size()) { out.why = "vertex input out of range"; return false; }
+            const uint8_t t = alloc_t();
+            if (t == 0xffu) return false;
+            uint8_t buf[16];
+            if (!emit(buf, enc_mov(buf, temp(t), vertex_in(static_cast<uint16_t>(s.index * 4u + lane)))))
+                return false;
+            r = temp(t);
+            return true;
+        }
+        if (s.file == gpu::shader::File::kTemp) {
+            const uint8_t t = get_temp(s.index, lane);
+            if (t == 0xffu) return false;
+            r = temp(t);
+            return true;
+        }
+        if (s.file == gpu::shader::File::kConst) {
+            const uint32_t b = s.buf;
+            if (!consts || b >= FragConsts::kMaxBufs || !consts->data[b]) {
+                out.why = "vertex const buffer missing";
+                return false;
+            }
+            const uint64_t off = (uint64_t{s.index} * 4u + lane) * 4u;
+            if (off + 4u > consts->bytes[b]) {
+                out.why = "vertex const buffer out of range";
+                return false;
+            }
+            const uint8_t* p = consts->data[b] + off;
+            uint32_t bits = uint32_t{p[0]} | (uint32_t{p[1]} << 8u) |
+                            (uint32_t{p[2]} << 16u) | (uint32_t{p[3]} << 24u);
+            if (s.abs) bits &= 0x7fffffffu;
+            if (s.neg) bits ^= 0x80000000u;
+            if (bits == 0u) { r = const_reg(kConstZero); return true; }
+            if (bits == 0x3f800000u) { r = const_reg(kConstOne); return true; }
+            const uint8_t t = alloc_t();
+            if (t == 0xffu) return false;
+            uint8_t buf[16];
+            if (!emit(buf, enc_mov_imm(buf, temp(t), bits))) return false;
+            r = temp(t);
+            return true;
+        }
+        if (s.file == gpu::shader::File::kImm) {
+            const uint32_t idx = s.index * 4u + lane;
+            if (idx >= ir.imm.size()) return false;
+            uint32_t bits = ir.imm[idx];
+            if (s.abs) bits &= 0x7fffffffu;
+            if (s.neg) bits ^= 0x80000000u;
+            if (bits == 0u) { r = const_reg(kConstZero); return true; }
+            if (bits == 0x3f800000u) { r = const_reg(kConstOne); return true; }
+            const uint8_t t = alloc_t();
+            if (t == 0xffu) return false;
+            uint8_t buf[16];
+            if (!emit(buf, enc_mov_imm(buf, temp(t), bits))) return false;
+            r = temp(t);
+            return true;
+        }
+        out.why = "unsupported vertex source";
+        return false;
+    };
+
+    for (const auto& ins : ir.code) {
+        uint8_t buf[16]{};
+        switch (ins.op) {
+        case gpu::shader::Op::kNop:
+        case gpu::shader::Op::kRet:
+            break;
+        case gpu::shader::Op::kMov:
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (!(ins.dst.mask & (1u << c))) continue;
+                Reg s{}, d{};
+                if (!resolve_src(ins.src[0], c, s) || !resolve_dst(ins.dst, c, d)) return false;
+                if (!emit(buf, enc_mov(buf, d, s))) return false;
+            }
+            break;
+        case gpu::shader::Op::kAdd:
+        case gpu::shader::Op::kMul:
+        case gpu::shader::Op::kMad:
+        case gpu::shader::Op::kMin:
+        case gpu::shader::Op::kMax:
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (!(ins.dst.mask & (1u << c))) continue;
+                Reg s0{}, s1{}, s2{}, d{};
+                if (!resolve_src(ins.src[0], c, s0) || !resolve_src(ins.src[1], c, s1) ||
+                    !resolve_dst(ins.dst, c, d)) return false;
+                if (ins.op == gpu::shader::Op::kMad && !resolve_src(ins.src[2], c, s2)) return false;
+                uint32_t n = 0;
+                if (ins.op == gpu::shader::Op::kMul) n = enc_mul(buf, d, s0, s1, ins.dst.sat);
+                else if (ins.op == gpu::shader::Op::kAdd) n = enc_fma(buf, d, s0, const_reg(kConstOne), s1, ins.dst.sat);
+                else if (ins.op == gpu::shader::Op::kMad) n = enc_fma(buf, d, s0, s1, s2, ins.dst.sat);
+                else if (ins.op == gpu::shader::Op::kMin) n = enc_min(buf, d, s0, s1);
+                else n = enc_max(buf, d, s0, s1);
+                if (!emit(buf, n)) return false;
+            }
+            break;
+        case gpu::shader::Op::kDp2:
+        case gpu::shader::Op::kDp3:
+        case gpu::shader::Op::kDp4: {
+            const uint32_t lanes = ins.op == gpu::shader::Op::kDp2 ? 2u
+                                 : ins.op == gpu::shader::Op::kDp3 ? 3u : 4u;
+            const uint8_t acc = alloc_t();
+            if (acc == 0xffu) return false;
+            for (uint32_t k = 0; k < lanes; ++k) {
+                Reg a{}, b{};
+                if (!resolve_src(ins.src[0], k, a) || !resolve_src(ins.src[1], k, b)) return false;
+                if (k == 0u) {
+                    if (!emit(buf, enc_mul(buf, temp(acc), a, b))) return false;
+                } else {
+                    if (!emit(buf, enc_fma(buf, temp(acc), a, b, temp(acc)))) return false;
+                }
+            }
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (!(ins.dst.mask & (1u << c))) continue;
+                Reg d{};
+                if (!resolve_dst(ins.dst, c, d)) return false;
+                if (!emit(buf, enc_mov(buf, d, temp(acc)))) return false;
+            }
+            break;
+        }
+        case gpu::shader::Op::kRcp:
+        case gpu::shader::Op::kRsq:
+        case gpu::shader::Op::kLog2:
+        case gpu::shader::Op::kExp2:
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (!(ins.dst.mask & (1u << c))) continue;
+                Reg s0{}, d{};
+                if (!resolve_src(ins.src[0], c, s0) || !resolve_dst(ins.dst, c, d)) return false;
+                const SnglOp sop = ins.op == gpu::shader::Op::kRcp ? SnglOp::kRcp
+                                 : ins.op == gpu::shader::Op::kRsq ? SnglOp::kRsq
+                                 : ins.op == gpu::shader::Op::kLog2 ? SnglOp::kLog2
+                                 : SnglOp::kExp2;
+                if (!emit(buf, enc_sngl(buf, d, s0, sop))) return false;
+            }
+            break;
+        case gpu::shader::Op::kIf: {
+            out.uses_control_flow = true;
+            Reg cond{};
+            if (!resolve_src(ins.src[0], 0u, cond)) return false;
+            if (!emit(buf, enc_cndst(buf, cond))) return false;
+            break;
+        }
+        case gpu::shader::Op::kElse:
+            if (!emit(buf, enc_cndef(buf))) return false;
+            break;
+        case gpu::shader::Op::kEndIf:
+            if (!emit(buf, enc_cndend(buf))) return false;
+            break;
+        default:
+            out.why = "unsupported vertex op";
+            return false;
+        }
+    }
+
+    uint8_t end_ins[16]{};
+    if (!emit(end_ins, enc_end_vert(end_ins))) return false;
+    while (out.bytes & 15u) {
+        if (out.bytes >= VertProgram::kMaxBytes) { out.why = "vertex code too large"; return false; }
+        out.code[out.bytes++] = 0xffu;
+    }
+    out.temps = next_temp;
+    return true;
+}
 
 bool compile_fragment(const gpu::shader::Module& ir, FragProgram& out, bool perspective,
                       const FragBlend& blend, const FragConsts* consts) {
@@ -1604,6 +2243,68 @@ bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out) {
             if (!emit(buf, enc_wdf(buf, 0u))) return false;
             break;
         }
+        case gpu::shader::Op::kLdImg: {
+            const uint32_t unit = ins.unit;
+            if (unit >= 4u) { out.why = "compute image unit out of range"; return false; }
+            out.image_mask |= 1u << unit;
+            if (out.shared_dwords < 16u + (unit + 1u) * 2u) out.shared_dwords = 16u + (unit + 1u) * 2u;
+            const uint8_t d0 = get_temp(ins.dst.index, 0u);
+            if (d0 == 0xffu) return false;
+            if (!emit(buf, enc_ld(buf, 0u, temp(d0), shared(static_cast<uint16_t>(16u + unit * 2u)), 1u))) return false;
+            if (!emit(buf, enc_wdf(buf, 0u))) return false;
+            break;
+        }
+        case gpu::shader::Op::kStImg: {
+            const uint32_t unit = ins.unit;
+            if (unit >= 4u) { out.why = "compute image unit out of range"; return false; }
+            out.image_mask |= 1u << unit;
+            if (out.shared_dwords < 16u + (unit + 1u) * 2u) out.shared_dwords = 16u + (unit + 1u) * 2u;
+            Reg val{};
+            if (!resolve_src(ins.src[1], 0u, val)) return false;
+            if (!emit(buf, enc_st(buf, 0u, val, shared(static_cast<uint16_t>(16u + unit * 2u)), 1u))) return false;
+            if (!emit(buf, enc_wdf(buf, 0u))) return false;
+            break;
+        }
+        case gpu::shader::Op::kIAdd:
+        case gpu::shader::Op::kISub:
+        case gpu::shader::Op::kIMul:
+        case gpu::shader::Op::kAnd:
+        case gpu::shader::Op::kOr:
+        case gpu::shader::Op::kXor:
+        case gpu::shader::Op::kShl:
+        case gpu::shader::Op::kIShr:
+        case gpu::shader::Op::kUShr: {
+            const IntOp iop = ins.op == gpu::shader::Op::kIAdd ? IntOp::kIAdd
+                            : ins.op == gpu::shader::Op::kISub ? IntOp::kISub
+                            : ins.op == gpu::shader::Op::kIMul ? IntOp::kIMul
+                            : ins.op == gpu::shader::Op::kAnd  ? IntOp::kAnd
+                            : ins.op == gpu::shader::Op::kOr   ? IntOp::kOr
+                            : ins.op == gpu::shader::Op::kXor  ? IntOp::kXor
+                            : ins.op == gpu::shader::Op::kShl  ? IntOp::kShl
+                            : ins.op == gpu::shader::Op::kIShr ? IntOp::kIShr
+                            : IntOp::kUShr;
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (!(ins.dst.mask & (1u << c))) continue;
+                Reg s0{}, s1{};
+                if (!resolve_src(ins.src[0], c, s0) || !resolve_src(ins.src[1], c, s1)) return false;
+                const uint8_t d = get_temp(ins.dst.index, c);
+                if (d == 0xffu || !emit(buf, enc_ialu(buf, temp(d), s0, s1, iop))) return false;
+            }
+            break;
+        }
+        case gpu::shader::Op::kIf: {
+            out.uses_control_flow = true;
+            Reg cond{};
+            if (!resolve_src(ins.src[0], 0u, cond)) return false;
+            if (!emit(buf, enc_cndst(buf, cond))) return false;
+            break;
+        }
+        case gpu::shader::Op::kElse:
+            if (!emit(buf, enc_cndef(buf))) return false;
+            break;
+        case gpu::shader::Op::kEndIf:
+            if (!emit(buf, enc_cndend(buf))) return false;
+            break;
         case gpu::shader::Op::kBarrier:
         case gpu::shader::Op::kMemBar:
             out.uses_barrier = true;

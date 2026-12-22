@@ -42,6 +42,9 @@ bool flush_gpu_range(uint64_t, uint64_t) {
     g_flushed = true;
     return true;
 }
+bool submit_cdm(uint64_t ctrl_stream_va, uint32_t) {
+    return ctrl_stream_va == 0x4000004000ULL;
+}
 void wait_idle() { g_waited = true; }
 } // namespace pvr::rogue::rt
 

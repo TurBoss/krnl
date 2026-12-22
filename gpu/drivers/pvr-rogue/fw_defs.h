@@ -79,6 +79,16 @@ constexpr uint32_t kAuxContextStateBytes = 0x1000u;
 constexpr uint32_t kAuxKickUfo = 0x1F000u;
 constexpr uint32_t kAuxClearUfo = 0x1F004u;
 
+// CDM compute context & CCB in unused auxiliary tail (0x1B800..0x1F000).
+constexpr uint32_t kAuxCdmCtx = 0x1B800u;
+constexpr uint32_t kAuxCdmCtl = 0x1B900u;
+constexpr uint32_t kAuxCdmState = 0x1BA00u;
+constexpr uint32_t kAuxCdmCcb = 0x1C000u;
+constexpr uint32_t kAuxCdmUfo = 0x1F020u;
+constexpr uint32_t kCmdCdmPayloadBytes = 0x60u;
+constexpr uint32_t kCmdCdmCtrlStreamBaseOff = 0x28u;
+constexpr uint32_t kCmdCdmFlagsOff = 0x50u;
+
 constexpr uint32_t kKccbSizeLog2 = 7u; // PVRSRV_APPHINT_KCCB_SIZE_LOG2
 constexpr uint32_t kKccbNumCmds = 1u << kKccbSizeLog2;
 constexpr uint32_t kKccbCmdSize = 88u;
