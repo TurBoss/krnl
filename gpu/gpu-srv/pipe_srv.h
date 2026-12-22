@@ -64,6 +64,10 @@ void pipe_bo_invalidated();
 void pipe_invalidate_draw(PipeClient& pc);
 // Bytes of a depth BO of the client in the driver's depth/stencil layout (FbDev::pipe_zs_size); 0: linear rows
 uint64_t zs_layout_bytes(const fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch, const PipeClient* pc = nullptr);
+// Alignment of a texture in the driver's layout or of driver depth (FbDev::pipe_tex_align, pipe_zs_align): at least 4 KiB,
+// 0 when the driver gave no power of two
+uint64_t layout_align(const fb::FbDev* dev, const gpu::pipe::Texture& t);
+uint64_t zs_layout_align(const fb::FbDev* dev, gpu::pipe::PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch);
 // The BO holds depth in that layout: neither the CPU nor the software pipeline may address its texels.
 bool bo_driver_zs(const fb::FbDev* dev, const BoView& v, const PipeClient* pc = nullptr);
 // Such a depth BO or a texture in the driver's layout: only the driver can reach the texels
