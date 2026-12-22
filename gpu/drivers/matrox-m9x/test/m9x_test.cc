@@ -189,12 +189,15 @@ int main() {
     d.base.name = "matrox-m9x";
     d.base.pixels = g_sim.vram.data();
     const size_t total_vram = g_sim.vram.size() * 4u;
-    const size_t reserved = ((kRestoreBytes + kCursorBytes + kFillScratchBytes + 0xFFFFu) & ~size_t(0xFFFFu));
+    const size_t reserved = ((kRestoreBytes + kCursorBytes + kFillScratchBytes +
+                              kTransientBytes + kSysArenaBytes + 0x1FFFFu) & ~size_t(0xFFFFu));
     const uint32_t rsv_base = static_cast<uint32_t>(total_vram - reserved);
     d.base.vram_bytes = rsv_base;
     d.restore_vram = rsv_base;
     d.cursor_vram = (rsv_base + kRestoreBytes + 0xFFFu) & ~0xFFFu;
     d.fill_src_vram = (d.cursor_vram + kCursorBytes + 0xFFFu) & ~0xFFFu;
+    d.transient_vram = (d.fill_src_vram + kFillScratchBytes + 0xFFFu) & ~0xFFFu;
+    d.sys_vram = (d.transient_vram + kTransientBytes + 0xFFFu) & ~0xFFFu;
 
     d.cmd_cpu = g_sim.dma.data();
     d.cmd_bus = g_sim.dma_base_bus;
@@ -270,12 +273,14 @@ int main() {
     constexpr uint32_t kStride = sizeof(tnl::Vertex) / sizeof(float);
     float vbuf[6 * kStride]{};
     tnl::Batch batch{vbuf, kStride, 6u, 0u, true};
-    check(draw_tris(&d.base, st, batch), "3D transition-framed draw_tris (6 verts)");
+    check(draw_tris(&d.base, st, batch), "3D two-pass transition-framed draw_tris (6 verts)");
     hw_wait_idle(&d.base);
-    check(!g_sim.framing_error && g_sim.transitions == 1u && g_sim.draws_3d == 1u && g_sim.verts_3d == 6u,
-          "transition-framed 3D numeric draw executed");
+    check(d.ctx_3d_init, "sequence0 3D context activated");
+    // Two-pass job emits 2 draws (preprocess + raster) per chunk
+    check(!g_sim.framing_error && g_sim.transitions == 1u && g_sim.draws_3d == 2u && g_sim.verts_3d == 12u,
+          "two-pass 3D numeric draw executed (preprocess + raster)");
 
-    // 5. Programmable VS + FS 64-bit dual-scalar shader compilation & pipe_draw
+    // 5. Programmable VS (with 25-slot tail) + FS (rcp/exp2/ddx/kill/MRT) & two-pass pipe_draw
     {
         using namespace gpu::shader;
         Module vs_mod{};
@@ -293,34 +298,47 @@ int main() {
 
         Module fs_mod{};
         fs_mod.stage = Stage::kFragment;
-        fs_mod.temps = 1u;
+        fs_mod.temps = 2u;
         fs_mod.inputs.push(Io{Sem::kColor, 0u});
         fs_mod.outputs.push(Io{Sem::kColor, 0u});
+        fs_mod.outputs.push(Io{Sem::kColor, 1u}); // MRT target 1!
         fs_mod.imm.push(0x3F000000u); fs_mod.imm.push(0x3F000000u);
         fs_mod.imm.push(0x3F000000u); fs_mod.imm.push(0x3F800000u);
-        Inst f0{}; f0.op = Op::kMul; f0.dst = Dst{File::kOutput, kMaskAll, false, 0, 0u};
+        Inst f0{}; f0.op = Op::kRcp; f0.dst = Dst{File::kTemp, 1u, false, 0, 0u};
         f0.src[0] = Src{File::kInput, kSwzId, false, false, 0, 0, 0u};
-        f0.src[1] = Src{File::kImm, kSwzId, false, false, 0, 0, 0u};
-        fs_mod.code.push(f0);
+        Inst f1{}; f1.op = Op::kDdx; f1.dst = Dst{File::kTemp, 1u, false, 0, 1u};
+        f1.src[0] = Src{File::kInput, kSwzId, false, false, 0, 0, 0u};
+        Inst f2{}; f2.op = Op::kKill; f2.src[0] = Src{File::kTemp, kSwzId, false, false, 0, 0, 1u};
+        Inst f3{}; f3.op = Op::kMul; f3.dst = Dst{File::kOutput, kMaskAll, false, 0, 0u};
+        f3.src[0] = Src{File::kInput, kSwzId, false, false, 0, 0, 0u};
+        f3.src[1] = Src{File::kImm, kSwzId, false, false, 0, 0, 0u};
+        Inst f4{}; f4.op = Op::kMov; f4.dst = Dst{File::kOutput, kMaskAll, false, 0, 1u};
+        f4.src[0] = Src{File::kInput, kSwzId, false, false, 0, 0, 0u};
+        fs_mod.code.push(f0); fs_mod.code.push(f1); fs_mod.code.push(f2);
+        fs_mod.code.push(f3); fs_mod.code.push(f4);
 
         auto* vs = pipe_shader_create(&d.base, vs_mod);
         auto* fs = pipe_shader_create(&d.base, fs_mod);
-        check(vs != nullptr && fs != nullptr, "M9x VS & FS shaders compiled");
+        check(vs != nullptr && fs != nullptr, "M9x VS (25-slot tail) & FS (rcp/ddx/kill/MRT) compiled");
 
         abi::PipeCaps caps{};
         pipe_caps(&d.base, caps);
-        check(caps.hw_level == static_cast<uint32_t>(abi::PipeLevel::kSm2), "M9x reports PipeLevel::kSm2");
+        check(caps.hw_level == static_cast<uint32_t>(abi::PipeLevel::kSm2) && caps.max_targets == 4u,
+              "M9x reports PipeLevel::kSm2 with 4 MRT targets");
 
         gpu::pipe::State pst = st;
         pst.vs = vs; pst.fs = fs;
+        pst.color[1] = st.color[0]; pst.color[1].mem.vram = 0x180000u; // Bind MRT target 1
+        pst.color[0].samples = 4u; // Exercise M9x FAA
+        pst.vp = {0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f};
         pst.vb[0].mem.vram = 0x300000u; pst.vb[0].stride = 32u;
         gpu::pipe::Draw pdraw{};
         pdraw.prim = abi::PipePrim::kTriangles;
         pdraw.count = 3u;
-        check(pipe_draw(&d.base, pst, pdraw), "M9x programmable pipe_draw");
+        check(pipe_draw(&d.base, pst, pdraw), "M9x two-pass programmable pipe_draw (MRT + FAA)");
         hw_wait_idle(&d.base);
-        check(!g_sim.framing_error && g_sim.transitions == 2u && g_sim.draws_3d == 2u && g_sim.verts_3d == 9u,
-              "programmable transition-framed draw verified");
+        check(!g_sim.framing_error && g_sim.transitions == 2u && g_sim.draws_3d == 4u && g_sim.verts_3d == 18u,
+              "programmable two-pass draw verified");
 
         pipe_shader_destroy(&d.base, vs);
         pipe_shader_destroy(&d.base, fs);

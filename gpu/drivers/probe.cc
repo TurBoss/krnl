@@ -63,6 +63,10 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendS3, abi::kPciDevS3TwisterK, probe_s3_savage_pci},
     {abi::kPciVendS3, abi::kPciDevS3ProSavageDdr, probe_s3_savage_pci},
     {abi::kPciVendS3, abi::kPciDevS3ProSavageDdrK, probe_s3_savage_pci},
+    {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia2,  probe_3dlabs_permedia_pci},
+    {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia2v, probe_3dlabs_permedia_pci},
+    {abi::kPciVend3dlabs, abi::kPciDev3dlabsPermedia3,  probe_3dlabs_permedia_pci},
+    {abi::kPciVendTi,     abi::kPciDevTiPermedia2,      probe_3dlabs_permedia_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiR100Qd,   probe_ati_radeon_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiR100Qe,   probe_ati_radeon_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiR100Qf,   probe_ati_radeon_pci},
@@ -170,6 +174,8 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     // SiS 6326, 300/305, 540, 630/730
     {abi::kPciVendSis, 0x6326u, probe_sis_300_pci}, {abi::kPciVendSis, 0x0300u, probe_sis_300_pci},
     {abi::kPciVendSis, 0x5300u, probe_sis_300_pci}, {abi::kPciVendSis, 0x6300u, probe_sis_300_pci},
+    // Trident 3DImage 9750, 9850
+    {0x1023u, 0x9750u, probe_trident_3dimage_pci}, {0x1023u, 0x9850u, probe_trident_3dimage_pci},
 };
 
 constexpr PciFbDriverEntry kPciFbDrivers[] = {
@@ -271,6 +277,7 @@ FbDev* probe_fb(abi::IoRing& ring) {
             if (dev.kind == abi::kPlatformBcmVc4Disp) plat = probe_bcm_vc4(ring, dev);
             else if (dev.kind == abi::kPlatformSunxiDe2) plat = probe_sunxi_de2(ring, dev);
             else if (dev.kind == abi::kPlatformRkVop) plat = probe_rk_vop(ring, dev);
+            else if (dev.kind == abi::kPlatformSgiImpact) plat = probe_sgi_impact(ring, dev);
             return plat == nullptr;
         });
         if (plat) {

@@ -113,6 +113,7 @@ FbDev* probe_matrox_parhelia_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo
             d.base.pipe_shader_destroy = pipe_shader_destroy;
             d.base.pipe_draw_supported = pipe_draw_supported;
             d.base.pipe_draw = pipe_draw;
+            d.base.hw_upload_tex = hw_upload_tex;
             d.base.draw_tris = draw_tris;
             d.base.tnl_coord_min = -2048.0f;
             d.base.tnl_coord_max = 4096.0f;
