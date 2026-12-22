@@ -195,6 +195,8 @@ constexpr uint16_t kPciVendNetvin   = 0x4A14u;
 constexpr uint16_t kPciVendSurecom  = 0x10BDu;
 constexpr uint16_t kPciVendHoltek   = 0x12C3u;
 constexpr uint16_t kPciVendProlan   = 0x8C4Au;
+constexpr uint16_t kPciVendRendition = 0x1163u;
+constexpr uint16_t kPciDevRenditionV2x00 = 0x2000u; // Verite V2000, V2100, V2200
 constexpr uint16_t kPciDevAliM5455  = 0x5455u; // ALi / ULi M5455 AC'97 Audio Controller
 
 // IEEE 1394 OHCI FireWire Controller PCI Device IDs
