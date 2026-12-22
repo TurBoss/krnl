@@ -1032,38 +1032,14 @@ uint32_t vertex_words(const PmDev* d, const Draw& o, const Corner& c, uint32_t* 
     return n;
 }
 
-void send_vertex(PmDev* d, uint32_t s, const uint32_t* w, uint32_t n) {
-    const uint32_t store = kV0Float + s * (kV1Float - kV0Float);
-    ring_put(d->ring, increment(store + kVsR, 8));
-    ring_words(d->ring, w, 8);
-    if (n > 8) ring_put(d->ring, increment(store + kVsS, 3)), ring_words(d->ring, w + 8, 3);
-    if (n > 11) ring_put(d->ring, increment(store - kPm3VsS1Below + kVsS, 3)), ring_words(d->ring, w + 11, 3);
-    for (uint32_t k = 0; k < n; ++k) d->store[s][k] = w[k];
-    d->store_n[s] = n;
-}
-
-constexpr uint32_t kTriWords = 3 * (14 + 3) + 2 * 8;
+constexpr uint32_t kTriWords = kDeltaTriWords + 2 * 8;
 
 void emit_triangle(PmDev* d, const Draw& o, const Corner* c) {
     if (!room(d, kTriWords)) return;
     if (o.ntex) tex_coords(d, o, c);
-    uint32_t w[3][14], n[3], slot[3], used = 0;
-    for (uint32_t k = 0; k < 3; ++k) n[k] = vertex_words(d, o, c[k], w[k]), slot[k] = ~0u;
-    // vertices already in a store stay there
-    for (uint32_t k = 0; k < 3; ++k)
-        for (uint32_t s = 0; s < 3; ++s)
-            if (!(used & 1u << s) && d->store_n[s] == n[k] && !__builtin_memcmp(d->store[s], w[k], n[k] * 4)) {
-                used |= 1u << s, slot[k] = s;
-                break;
-            }
-    for (uint32_t k = 0; k < 3; ++k) {
-        if (slot[k] != ~0u) continue;
-        uint32_t s = 0;
-        while (used & 1u << s) ++s;
-        used |= 1u << s;
-        send_vertex(d, s, w[k], n[k]);
-    }
-    reg(d, kDrawTriangle, o.render);
+    uint32_t w[3][kDeltaMaxWords], n[3];
+    for (uint32_t k = 0; k < 3; ++k) n[k] = vertex_words(d, o, c[k], w[k]);
+    delta_triangle(d->ring, d->stores, w, n, o.render, kPm3VsS1Below);
     ++d->tris;
 }
 
@@ -1224,7 +1200,7 @@ bool pm_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     if (d->engine_dirty || d->sent_id != d->prep_id) {
         emit_state(d, o);
         d->engine_dirty = false, d->engine_3d = true, d->sent_id = d->prep_id;
-        d->store_n[0] = d->store_n[1] = d->store_n[2] = 0;
+        d->stores.forget();
         d->tex_k[0] = d->tex_k[1] = 1.0f;
     }
     for (uint32_t i = 0; i + 3 <= b.verts; i += 3) triangle(d, o, b, i);

@@ -12,23 +12,16 @@ M9xDev g_m9x{};
 
 namespace {
 
-uintptr_t m9x_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x00000010002C0000ULL);
-#else
-    return driver_fixed_va(0x102C0000U);
-#endif
-}
-
 bool alloc_dma_pool(abi::IoRing& ring, M9xDev& d) {
     const uint32_t total = kCmdRingBytes + kFencePageBytes;
-    uint64_t dma_pa = 0;
-    const uintptr_t va = m9x_dma_va_base();
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, total, 0, 520);
+    uint64_t dma_pa = 0, dma_va = 0;
+    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, total, 0, 520);
     sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-    if (usr::ring_call(ring, sqe) != 0 || dma_pa == 0 || dma_pa + total > 0x100000000ULL) {
+    sqe.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
+    if (usr::ring_call(ring, sqe) != 0 || dma_pa == 0 || dma_va == 0 || dma_pa + total > 0x100000000ULL) {
         return false;
     }
+    const uintptr_t va = static_cast<uintptr_t>(dma_va);
     const uint32_t pa = static_cast<uint32_t>(dma_pa);
     d.cmd_cpu   = reinterpret_cast<uint32_t*>(va);
     d.cmd_bus   = pa;
@@ -63,16 +56,17 @@ FbDev* probe_matrox_m9x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     size_t vram = static_cast<size_t>(pinfo.bar[0].size);
     if (vram > kMaxCpuVramBytes) vram = kMaxCpuVramBytes;
 
-    // Reserve top of identity VRAM for restore pool, cursor, 2D scratch, 3D transient streams, and system arena.
+    // Reserve top of identity VRAM for restore pool, cursor, 2D scratch, 3D transient streams, record buf, and sys arena.
     const size_t reserved = ((kRestoreBytes + kCursorBytes + kFillScratchBytes +
-                              kTransientBytes + kSysArenaBytes + 0x1FFFFu) & ~size_t(0xFFFFu));
+                              kTransientBytes + kRecordBytes + kSysArenaBytes + 0x2FFFFu) & ~size_t(0xFFFFu));
     if (vram <= reserved + (4ULL << 20)) return nullptr;
     const uint32_t rsv_base = static_cast<uint32_t>(vram - reserved);
     d.restore_vram   = rsv_base;
     d.cursor_vram    = (rsv_base + kRestoreBytes + 0xFFFu) & ~0xFFFu;
     d.fill_src_vram  = (d.cursor_vram + kCursorBytes + 0xFFFu) & ~0xFFFu;
     d.transient_vram = (d.fill_src_vram + kFillScratchBytes + 0xFFFu) & ~0xFFFu;
-    d.sys_vram       = (d.transient_vram + kTransientBytes + 0xFFFu) & ~0xFFFu;
+    d.record_vram    = (d.transient_vram + kTransientBytes + 0xFFFu) & ~0xFFFu;
+    d.sys_vram       = (d.record_vram + kRecordBytes + 0xFFFu) & ~0xFFFu;
 
     d.base.name = "matrox-m9x";
     d.base.hw_present = true;

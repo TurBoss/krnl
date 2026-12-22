@@ -27,6 +27,12 @@ struct FmtInfo {
 };
 enum : uint8_t { kUnorm, kSnorm, kUint, kSint, kFloat, kUscaled, kSscaled, kDepth };
 const FmtInfo& fmt_info(PipeFmt f);
+// The border colour as a texel of the format: components it lacks read 0, alpha 1 (GL 2.1 3.8.8); in may be out
+inline void fmt_border(PipeFmt f, const float in[4], float out[4]) {
+    const FmtInfo& fi = fmt_info(f);
+    const uint32_t n = fi.kind == kDepth ? 1u : fi.comps;
+    for (uint32_t c = 0; c < 4; ++c) out[c] = c < n ? in[c] : c == 3 ? 1.0f : 0.0f;
+}
 bool fmt_is_texture(PipeFmt f); // usable as texture / render target
 bool fmt_view_ok(PipeFmt image, PipeFmt view); // texels of image can be accessed as those of view
 bool fmt_has_stencil(abi::PipeFmt f);

@@ -60,6 +60,8 @@ constexpr uint32_t kVsTailWords[50] = {
 
 constexpr uint32_t kMaxSlots = 128u;
 constexpr uint32_t kMaxConstPairs = 63u;
+constexpr uint32_t kMaxFsPasses = 4u;
+constexpr uint32_t kSinglePassSlotLimit = 48u;
 
 inline uint32_t w0_make(uint32_t a, uint32_t b, uint32_t cf, uint32_t d, uint32_t cls, uint32_t op0) {
     return ((a & 7u) << 29) | ((b & 0x7Fu) << 22) | ((cf & 0x7Fu) << 15) |
@@ -69,6 +71,14 @@ inline uint32_t w0_make(uint32_t a, uint32_t b, uint32_t cf, uint32_t d, uint32_
 inline uint32_t w1_make(uint32_t base, uint32_t e, uint32_t a) {
     return base | ((e & 0x7Fu) << 14) | ((a & 0x7Fu) >> 3);
 }
+
+struct M9xFsPass {
+    uint32_t first_slot = 0u;
+    uint32_t slot_count = 0u;
+    uint32_t tex_mask = 0u;
+    bool     writes_record = false;
+    bool     reads_record = false;
+};
 
 struct M9xShader {
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
@@ -80,6 +90,8 @@ struct M9xShader {
     uint32_t in_count = 0u;
     uint32_t tex_mask = 0u;
     bool     has_kill = false;
+    uint32_t pass_count = 1u;
+    M9xFsPass passes[kMaxFsPasses]{};
 };
 
 bool emit_slot(M9xShader& sh, uint32_t w0, uint32_t w1) {
@@ -184,7 +196,7 @@ bool compile_m9x_ir(const gpu::shader::Module& ir, M9xShader& sh) {
         const Inst& ins = ir.code[i];
         if (ins.op == Op::kNop || ins.op == Op::kRet) continue;
         if (ins.op == Op::kTex) {
-            if (is_vs || ins.unit >= 4u) return false;
+            if (is_vs || ins.unit >= 8u) return false;
             sh.tex_mask |= (1u << ins.unit);
             continue;
         }
@@ -360,17 +372,44 @@ bool compile_m9x_ir(const gpu::shader::Module& ir, M9xShader& sh) {
 
     // Append canonical M9x STOP pair.
     if (!emit_slot(sh, kStopW0, kStopW1)) return false;
+
+    // Multi-pass FS splitting (m9_draw.c / m9_fs_compile.c):
+    // Split when an FS uses >4 texture units OR exceeds single-pass slot budget.
+    if (!is_vs) {
+        const bool need_split = ((sh.tex_mask >> 4) != 0u) || (sh.slots > kSinglePassSlotLimit);
+        if (need_split) {
+            const uint32_t body_slots = sh.slots > 1u ? (sh.slots - 1u) : 1u;
+            uint32_t np = (body_slots + kSinglePassSlotLimit - 1u) / kSinglePassSlotLimit;
+            if ((sh.tex_mask >> 4) != 0u && np < 2u) np = 2u;
+            if (np > kMaxFsPasses) np = kMaxFsPasses;
+            sh.pass_count = np;
+            const uint32_t per = (body_slots + np - 1u) / np;
+            for (uint32_t p = 0; p < np; ++p) {
+                const uint32_t start = p * per;
+                const uint32_t end = (p + 1u == np) ? sh.slots : ((start + per < body_slots) ? (start + per) : body_slots);
+                sh.passes[p].first_slot = start;
+                sh.passes[p].slot_count = end > start ? (end - start) : 1u;
+                sh.passes[p].tex_mask = (p == 0u) ? (sh.tex_mask & 0xFu) : ((sh.tex_mask >> (4u * p)) & 0xFu);
+                sh.passes[p].writes_record = (p + 1u < np);
+                sh.passes[p].reads_record = (p > 0u);
+            }
+        } else {
+            sh.pass_count = 1u;
+            sh.passes[0] = M9xFsPass{0u, sh.slots, sh.tex_mask & 0xFu, false, false};
+        }
+    }
     return sh.slots > 1u;
 }
 
-bool upload_m9x_program(M9xDev& d, const M9xShader& sh, uint32_t base_addr) {
-    for (uint32_t s = 0; s < sh.slots; ++s) {
+bool upload_m9x_pass(M9xDev& d, const M9xShader& sh, uint32_t first_slot, uint32_t slot_count, uint32_t base_addr) {
+    for (uint32_t s = 0; s < slot_count; ++s) {
         const uint32_t pair = s % 8u;
         const uint32_t block = s / 8u;
+        const uint32_t idx = first_slot + s;
         if (!cmd_put(d, hw_hdr3(0x8Fu, 0x90u + 2u * pair, 0x91u + 2u * pair)) ||
             !cmd_put(d, base_addr + block * 0x40u) ||
-            !cmd_put(d, sh.code[s * 2u + 0u]) ||
-            !cmd_put(d, sh.code[s * 2u + 1u])) return false;
+            !cmd_put(d, sh.code[idx * 2u + 0u]) ||
+            !cmd_put(d, sh.code[idx * 2u + 1u])) return false;
     }
     for (uint32_t c = 0; c < sh.const_count; ++c) {
         const uint32_t pair = c % 8u;
@@ -381,6 +420,10 @@ bool upload_m9x_program(M9xDev& d, const M9xShader& sh, uint32_t base_addr) {
             !cmd_put(d, sh.const_pairs[c][1])) return false;
     }
     return true;
+}
+
+bool upload_m9x_program(M9xDev& d, const M9xShader& sh, uint32_t base_addr) {
+    return upload_m9x_pass(d, sh, 0u, sh.slots, base_addr);
 }
 
 uint32_t f2u_sh(float f) {
@@ -480,46 +523,73 @@ bool pipe_draw(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& draw) {
     if (!cmd_put(*d, hw_hdr2(0xE6u, 0xE3u)) || !cmd_put(*d, kE6Step) || !cmd_put(*d, dep_tok) ||
         !cmd_put(*d, hw_hdr1(0x43u)) || !cmd_put(*d, dep_tok)) return false;
 
-    // 2. Pass 2 (Raster): continuation transition block, upload FS + CB0, full raster state, draw.
-    const uint32_t rast_len_idx = d->cmd_len + 3u;
-    const uint32_t rast_pro[6] = {
-        hw_hdr3(0xE6u, 0xE6u, 0xE6u), kTransitionResume, kTransitionNext, kTransitionLength,
-        hw_hdr1(0xE6u), kTransitionStart,
-    };
-    for (uint32_t cw : rast_pro) if (!cmd_put(*d, cw)) return false;
-    if (!upload_m9x_program(*d, *fs, 0x80000200u)) return false;
+    // 2. Pass 2..N (Raster passes): supports multi-pass FS splitting via record_vram!
+    const uint32_t npass = fs->pass_count > 0u ? fs->pass_count : 1u;
+    for (uint32_t p = 0; p < npass; ++p) {
+        const M9xFsPass& fp = fs->passes[p];
+        const uint32_t rast_len_idx = d->cmd_len + 3u;
+        const uint32_t rast_pro[6] = {
+            hw_hdr3(0xE6u, 0xE6u, 0xE6u), kTransitionResume, kTransitionNext, kTransitionLength,
+            hw_hdr1(0xE6u), kTransitionStart,
+        };
+        for (uint32_t cw : rast_pro) if (!cmd_put(*d, cw)) return false;
+        if (!upload_m9x_pass(*d, *fs, fp.first_slot, fp.slot_count, 0x80000200u + p * 0x100u)) return false;
 
-    uint32_t units = 0u;
-    for (uint32_t u = 0; u < 4u; ++u) {
-        if (fs->tex_mask & (1u << u)) units = u + 1u;
+        uint32_t units = 0u;
+        for (uint32_t u = 0; u < 4u; ++u) {
+            if (fp.tex_mask & (1u << u)) units = u + 1u;
+        }
+        // Producer pass renders into record_vram; final pass renders into application colour targets.
+        gpu::pipe::State pass_st = st;
+        if (fp.writes_record && d->record_vram) {
+            pass_st.color[0].mem.vram = d->record_vram;
+            pass_st.blend[0].enable = false;
+        }
+        if (!emit_m9x_raster_state(*d, pass_st, units)) return false;
+
+        // Consumer pass binds inter-pass route 0x74 -> record_vram and emits consumer marker 0x30 = 0!
+        if (fp.reads_record && d->record_vram) {
+            const uint32_t route_w[6] = {
+                hw_hdr1(0x74u), 0x00000010u,
+                hw_hdr2(0x78u, 0x79u), d->record_vram | kTagLocal, 0xEE190004u,
+                hw_hdr1(0x30u),
+            };
+            for (uint32_t cw : route_w) if (!cmd_put(*d, cw)) return false;
+            if (!cmd_put(*d, 0u)) return false;
+        }
+
+        const uint32_t rast_streams[] = {
+            hw_hdr(0x88u, 0x89u, 0x8Au, 0xC1u), 0x0100DFF0u, 0xFE207FF8u, 0u, 0u,
+            hw_hdr3(0x00u, 0x01u, 0x10u),
+                (d->transient_vram + 0u * kTransientView) | kTagLocal,
+                (d->transient_vram + 1u * kTransientView) | kTagLocal, 0x00100010u,
+            hw_hdr3(0x02u, 0x03u, 0x11u),
+                (d->transient_vram + 2u * kTransientView) | kTagLocal,
+                (d->transient_vram + 3u * kTransientView) | kTagLocal, 0x00100006u,
+        };
+        for (uint32_t cw : rast_streams) if (!cmd_put(*d, cw)) return false;
+
+        const uint32_t rast_draw_at = d->cmd_len;
+        if (draw.indexed && st.ib.index_bytes == 2u) {
+            const uint32_t ib_start = static_cast<uint32_t>(st.ib.mem.vram) + draw.first * 2u;
+            const uint32_t ib_end   = ib_start + draw.count * 2u;
+            if (!cmd_put(*d, kDrawIndexed16Hdr) ||
+                !cmd_put(*d, ib_start | kTagLocal) ||
+                !cmd_put(*d, ib_end | kTagLocal)) return false;
+        } else {
+            if (!cmd_put(*d, kDrawNumericHdr) ||
+                !cmd_put(*d, draw.first) ||
+                !cmd_put(*d, 0x20000000u | (draw.count & 0x0FFFFFFFu))) return false;
+        }
+        d->cmd_cpu[rast_len_idx] = abi::cpu_to_le32(kTransitionLength | ((rast_draw_at - (rast_len_idx - 3u)) & 0xFFFFu));
+        for (uint32_t cw : epilogue) if (!cmd_put(*d, cw)) return false;
+        if (fp.writes_record) {
+            if (!cmd_put(*d, hw_hdr1(0xE6u)) || !cmd_put(*d, kTransitionRecord)) return false;
+            const uint32_t split_tok = d->token_hw + (p + 1u) * 0x20u;
+            if (!cmd_put(*d, hw_hdr2(0xE6u, 0xE3u)) || !cmd_put(*d, kE6Step) || !cmd_put(*d, split_tok) ||
+                !cmd_put(*d, hw_hdr1(0x43u)) || !cmd_put(*d, split_tok)) return false;
+        }
     }
-    if (!emit_m9x_raster_state(*d, st, units)) return false;
-
-    const uint32_t rast_streams[] = {
-        hw_hdr(0x88u, 0x89u, 0x8Au, 0xC1u), 0x0100DFF0u, 0xFE207FF8u, 0u, 0u,
-        hw_hdr3(0x00u, 0x01u, 0x10u),
-            (d->transient_vram + 0u * kTransientView) | kTagLocal,
-            (d->transient_vram + 1u * kTransientView) | kTagLocal, 0x00100010u,
-        hw_hdr3(0x02u, 0x03u, 0x11u),
-            (d->transient_vram + 2u * kTransientView) | kTagLocal,
-            (d->transient_vram + 3u * kTransientView) | kTagLocal, 0x00100006u,
-    };
-    for (uint32_t cw : rast_streams) if (!cmd_put(*d, cw)) return false;
-
-    const uint32_t rast_draw_at = d->cmd_len;
-    if (draw.indexed && st.ib.index_bytes == 2u) {
-        const uint32_t ib_start = static_cast<uint32_t>(st.ib.mem.vram) + draw.first * 2u;
-        const uint32_t ib_end   = ib_start + draw.count * 2u;
-        if (!cmd_put(*d, kDrawIndexed16Hdr) ||
-            !cmd_put(*d, ib_start | kTagLocal) ||
-            !cmd_put(*d, ib_end | kTagLocal)) return false;
-    } else {
-        if (!cmd_put(*d, kDrawNumericHdr) ||
-            !cmd_put(*d, draw.first) ||
-            !cmd_put(*d, 0x20000000u | (draw.count & 0x0FFFFFFFu))) return false;
-    }
-    d->cmd_cpu[rast_len_idx] = abi::cpu_to_le32(kTransitionLength | ((rast_draw_at - (rast_len_idx - 3u)) & 0xFFFFu));
-    for (uint32_t cw : epilogue) if (!cmd_put(*d, cw)) return false;
 
     return cmd_submit(*d, false);
 }

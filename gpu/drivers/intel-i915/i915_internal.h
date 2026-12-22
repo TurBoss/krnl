@@ -389,7 +389,6 @@ constexpr uint32_t kPipeStateDwords = Commands::kMost + sizeof(kInvariant) / 4u 
 
 extern I915Dev g_i915;
 
-uintptr_t i915_dma_va_base();
 void i915_invalidate_cache(I915Dev* d);
 bool i915_probe_edid_gpio(uintptr_t mmio, uintptr_t gpio_reg, EdidModeInfo* out);
 [[maybe_unused]] bool i915_gtt_map_page(I915Dev* d, uint32_t page_idx, uint64_t phys_addr, bool valid);
