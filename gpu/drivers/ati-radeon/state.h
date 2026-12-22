@@ -196,7 +196,9 @@ inline void texture_regs(const FbDev* dev, const pipe::TexBinding& b, uint32_t u
     for (uint32_t i = 0; i < 5; ++i) r.unit(unit, kTxFaceOffset0 + i) = cube ? at + i * face : 0u;
     r.unit(unit, kTxSize) = (w - 1u) | (h - 1u) << 16;
     r.unit(unit, kTxPitch) = texel_coords(b) ? layout.pitch(first) - 32u : 0u;
-    r.unit(unit, kTxBorder) = pack_constant(s.border);
+    float border[4];
+    pipe::fmt_border(t.fmt, s.border, border);
+    r.unit(unit, kTxBorder) = pack_constant(border);
 }
 
 // TXCBLEND and TXABLEND: A * B + C in the first three modes, with C taken away in the second and 0.5 in the third

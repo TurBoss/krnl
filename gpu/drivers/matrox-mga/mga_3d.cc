@@ -371,7 +371,9 @@ void mga_textures(MgaDev* m, const MgaDraw& d, bool warp) {
     m->tex_stages = d.c.stages, m->tex_warp = warp;
 }
 
-uint32_t mga_twice(uint32_t argb) {
+// The G200's 2x scale as twice the vertex colour: exact while no doubled component saturates
+uint32_t mga_twice(const FbDev* dev, uint32_t argb) {
+    if (argb & 0x808080u) note(dev, "texture environment scale of vertex colours above one half");
     uint32_t r = argb & 0xff000000u;
     for (uint32_t k = 0; k < 24; k += 8) {
         const uint32_t c = (argb >> k & 255u) * 2u;
@@ -469,7 +471,7 @@ bool mga_draw_warp(MgaDev* m, const MgaDraw& d, const tnl::Batch& b) {
                 out[1] = abi::cpu_to_le32(fm::bits(v.y - 0.375f));
                 out[2] = abi::cpu_to_le32(fm::bits(v.z * d.zscale));
                 out[3] = abi::cpu_to_le32(fm::bits(d.c.stages ? v.rhw * tc.q[k] : v.rhw));
-                out[4] = abi::cpu_to_le32(d.c.double_color ? mga_twice(argb) : argb);
+                out[4] = abi::cpu_to_le32(d.c.double_color ? mga_twice(&m->base, argb) : argb);
                 out[5] = abi::cpu_to_le32((d.fog ? v.spec & 0xff000000u : 0xff000000u) | (d.sum ? v.spec & 0xffffffu : 0u));
                 if (d.c.stages) {
                     out[6] = abi::cpu_to_le32(fm::bits(tc.u[0][k][0]));
@@ -531,7 +533,7 @@ void mga_trapezoids(MgaDev* m, const MgaDraw& d, const tnl::Batch& b, uint32_t f
     for (uint32_t k = 0; k < 3; ++k) {
         const tnl::Vertex& v = b.vertex(first + k);
         uint32_t argb = tnl::color_with_spec(v);
-        if (d.c.double_color) argb = mga_twice(argb);
+        if (d.c.double_color) argb = mga_twice(&m->base, argb);
         c[k].x = -fm::ifloor(0.5f - v.x), c[k].y = -fm::ifloor(0.5f - v.y); // first pixel with its centre inside
         // Z in 15 bits above 16 of fraction, colours above 15, coordinates above 24
         c[k].a[kZ] = static_cast<double>(v.z) * 32767.5 * 65536.0;
@@ -667,7 +669,7 @@ bool mga_draw_begin(FbDev* self, const pipe::State& st, bool fill, tnl::DirectSi
     }
     g_direct_draw = &g_prep_draw;
     const MgaDraw& d = g_prep_draw;
-    if (d.cube_mask) return false; // cube maps use per-triangle face selection in mga_draw_warp
+    if (d.cube_mask || d.c.double_color) return false; // cube faces per triangle, doubled colours checked in mga_draw_warp
     const uint32_t words = d.c.stages == 2 ? 10u : 8u;
     const uint32_t pipe = mga_select_warp_pipe(m, d);
     sink = tnl::DirectSink{};
