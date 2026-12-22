@@ -229,6 +229,7 @@ uint16_t parse_hex_n(const char* s, int digs) {
 // Map the display BARs of the device on this /dev/pci line and hand them to a driver probe.
 // NVIDIA display controllers: each driver checks the PMC_BOOT_0 chipset itself.
 FbDev* probe_nv_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    if (FbDev* d = probe_nv_riva_pci(ring, pinfo)) return d;
     if (FbDev* d = probe_nv_tesla_pci(ring, pinfo)) return d;
     return probe_nv_fermi_pci(ring, pinfo);
 }

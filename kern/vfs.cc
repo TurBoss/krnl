@@ -1021,6 +1021,9 @@ int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len,
     if (str_eq(resolved, resolved_len, "/proc/meminfo")) {
         return found(FdKind::kProcMeminfo);
     }
+    if (str_eq(resolved, resolved_len, "/proc/swaps")) {
+        return found(FdKind::kProcSwaps);
+    }
     if (str_eq(resolved, resolved_len, "/proc/shm")) {
         return found(FdKind::kProcShm);
     }
@@ -2531,6 +2534,12 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 static_cast<unsigned long long>(g_pmm.used_pages(kern::PageUse::kUser)),
                 static_cast<unsigned long long>(g_pmm.used_pages(kern::PageUse::kKernel)),
                 zombies, static_cast<unsigned long long>(zombie_pages));
+        swap_format_meminfo(out);
+        return emit_read_result(sqe, out.c_str(), out.size());
+    }
+    if (fd.kind == FdKind::kProcSwaps) {
+        kern::String out;
+        swap_format_swaps(out);
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcShm) {
@@ -3142,7 +3151,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
         };
         if (fd.server_fid == 0) { // /proc
-            add_words("ps mounts args argv env cwd meminfo shm top uptime cmdline version perf loadavg limits taskstats");
+            add_words("ps mounts args argv env cwd meminfo swaps shm top uptime cmdline version perf loadavg limits taskstats");
             list_svc_prefix("/proc", 5);
             for (size_t i = 0; i < g_task_count; ++i) {
                 if (g_tasks[i].state != TaskState::kUnused) {

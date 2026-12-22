@@ -461,6 +461,7 @@ KERN_OBJS := \
 	$(KERN_DIR)/debug.o \
 	$(KERN_DIR)/reboot.o \
 	$(KERN_DIR)/mm.o \
+	$(KERN_DIR)/swap.o \
 	$(KERN_DIR)/ipc.o \
 	$(KERN_DIR)/vfs.o \
 	$(KERN_DIR)/sched.o \
@@ -611,13 +612,13 @@ TEST_IMAGE ?= 1
 else
 TEST_IMAGE ?= 0
 endif
-EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) arecord df top dmesg env fetch httpd ifconfig tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2
+EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) arecord df top dmesg env fetch httpd ifconfig tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 swapon swapoff
 
 ifeq ($(TEST_IMAGE),1)
 TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS)
 RIVR_POSIX_CASES := $(wildcard rivr/tests/posix/cases.sh)
 $(DISK_IMG): $(RIVR_POSIX_CASES)
-EXT2_CXX_TOOLS += capturetest
+EXT2_CXX_TOOLS += capturetest swaptest
 else
 TESTS_RIVR_TOOLS :=
 endif
@@ -1957,6 +1958,11 @@ $(USER_DIR)/ext2_capturetest.elf: tests/capturetest.cc user/common/ring_client.h
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_capturetest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_capturetest.o $(LIBC_LIB)
 
+$(USER_DIR)/ext2_swaptest.elf: tests/swaptest.cc $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_swaptest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_swaptest.o $(LIBC_LIB)
+
 $(USER_DIR)/ext2_rvvtest.elf: tests/rvvtest.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_rvvtest.o
@@ -2492,6 +2498,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_wildcat_wildcat_engine.o \
 	$(USER_DIR)/fb_wildcat_wildcat_os.o \
 	$(USER_DIR)/fb_wildcat_wildcat_3d.o \
+	$(USER_DIR)/fb_riva.o \
+	$(USER_DIR)/fb_riva_riva_display.o \
+	$(USER_DIR)/fb_riva_riva_2d.o \
+	$(USER_DIR)/fb_riva_riva_3d.o \
 	$(USER_DIR)/fb_3dlabs_glint.o \
 	$(USER_DIR)/fb_permedia.o \
 	$(USER_DIR)/fb_permedia_pm_display.o \
@@ -2818,7 +2828,7 @@ $(USER_DIR)/fb_m9x_%.o: gpu/drivers/matrox-m9x/%.cc $(M9X_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-CHROME9_HDRS := $(wildcard gpu/drivers/via-chrome9/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+CHROME9_HDRS := $(wildcard gpu/drivers/via-chrome9/*.h) $(wildcard gpu/drivers/via-common/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
 $(USER_DIR)/fb_chrome9.o: gpu/drivers/via-chrome9/driver.cc $(CHROME9_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
@@ -2854,6 +2864,14 @@ $(USER_DIR)/fb_wildcat.o: gpu/drivers/3dlabs-wildcat/driver.cc $(WILDCAT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_wildcat_%.o: gpu/drivers/3dlabs-wildcat/%.cc $(WILDCAT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+RIVA_HDRS := $(wildcard gpu/drivers/nv-riva/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_riva.o: gpu/drivers/nv-riva/driver.cc $(RIVA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_riva_%.o: gpu/drivers/nv-riva/%.cc $(RIVA_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
