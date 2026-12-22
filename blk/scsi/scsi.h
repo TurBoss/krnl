@@ -95,9 +95,10 @@ BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring);
 // The same for an adapter of its own, which is released if it has no disk.
 BlkDev* attach_scsi_adapter(ScsiHba* hba, abi::IoRing& ring);
 
-// SCSI HBA PCI probe entry points (blk/scsi/)
+// SCSI HBA PCI and platform probe entry points (blk/scsi/)
 BlkDev* probe_virtio_scsi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_esp_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+BlkDev* probe_esp_platform(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 BlkDev* probe_lsi53c8xx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_aic7xxx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 

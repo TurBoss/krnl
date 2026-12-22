@@ -633,6 +633,7 @@ void enumerate_device_tree() {
                            : p.kind == abi::kPlatformBcmVc4Disp  ? "bcm-vc4-disp"
                            : p.kind == abi::kPlatformSunxiDe2    ? "sunxi-de2"
                            : p.kind == abi::kPlatformSunxiTwi    ? "sunxi-twi"
+                           : p.kind == abi::kPlatformEspScsi     ? "sunw,esp"
                            : p.kind == abi::kPlatformDwMmc       ? "dw-mmc"
                            : p.kind == abi::kPlatformRkGamepad   ? "rk-gamepad"
                            : p.kind == abi::kPlatformRk817Audio  ? "rk817-audio"
@@ -767,7 +768,9 @@ uint32_t platform_cap(uint32_t kind) {
     if (kind == abi::kPlatformSun8iEmac || kind == abi::kPlatformBcmGenet || kind == abi::kPlatformBcmSdioWifi ||
         kind == abi::kPlatformStarFiveGmac)
         return kCapNet;
-    if (kind == abi::kPlatformSunxiMmc || kind == abi::kPlatformSdhci || kind == abi::kPlatformDwMmc) return kCapBlk;
+    if (kind == abi::kPlatformSunxiMmc || kind == abi::kPlatformSdhci || kind == abi::kPlatformDwMmc ||
+        kind == abi::kPlatformEspScsi)
+        return kCapBlk;
     if (kind == abi::kPlatformPvrRogue) return kCapConsole;
     return kCapConsole;
 }

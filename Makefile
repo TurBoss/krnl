@@ -178,7 +178,8 @@ else ifeq ($(ARCH),sparc)
   USER_LD     := user/user32.ld
   RIVR_TARGET := sparc-krnl
   QEMU        := qemu-system-sparc
-  QEMUFLAGS   := -machine SS-5 -nographic -m 128M
+  QEMUFLAGS   := -machine SS-5 -nographic -m 128M \
+                 -drive file=$(DISK_IMG),format=raw,if=scsi,unit=0
 else ifeq ($(ARCH),mips64)
   PLATFORM    ?= sgi-ip32
   TRIPLE      := mips64-unknown-none-elf
