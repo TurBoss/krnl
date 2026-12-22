@@ -67,10 +67,12 @@ void open_card() {
     g_rig.mixed_clamps = true, g_rig.stipple4 = false, g_rig.one_env_color = true;
     g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv | 1u << kAddEnv;
     g_rig.depth_for = [](PipeFmt c) { return P::fmt_info(c).bytes == 4 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm; };
-    // GL_CLAMP takes the border colour into a linear filter: edge clamps where the scene filters linearly
+    // GL_CLAMP takes the border colour into a linear filter: edge clamps where the scene filters linearly. The +0.5
+    // of *_MIPMAP_NEAREST moves the switch to minification by half a level: one filter for both there
     g_rig.scene = [](P::State& st, P::Fixed&) {
         for (uint32_t u = 0; u < 2; ++u) {
             P::Sampler& s = st.tex[1][u].samp;
+            if (s.mip == abi::PipeMipFilter::kNearest) s.min = s.mag;
             const bool linear = s.mag == abi::PipeFilter::kLinear || fb::tnl::min_filter(s) == abi::PipeFilter::kLinear;
             for (abi::PipeWrap& w : s.wrap)
                 if (w == abi::PipeWrap::kClamp && linear) w = abi::PipeWrap::kClampToEdge;
