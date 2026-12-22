@@ -2324,6 +2324,11 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_matrox_mga_display.o \
 	$(USER_DIR)/fb_matrox_mga_2d.o \
 	$(USER_DIR)/fb_matrox_mga_3d.o \
+	$(USER_DIR)/fb_3dlabs_glint.o \
+	$(USER_DIR)/fb_permedia.o \
+	$(USER_DIR)/fb_permedia_pm_display.o \
+	$(USER_DIR)/fb_permedia_pm_2d.o \
+	$(USER_DIR)/fb_permedia_pm_3d.o \
 	$(USER_DIR)/fb_radeon.o \
 	$(USER_DIR)/fb_radeon_radeon_display.o \
 	$(USER_DIR)/fb_radeon_radeon_2d.o \
@@ -2522,6 +2527,19 @@ $(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc $(MATROX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_matrox_%.o: gpu/drivers/matrox-mga/%.cc $(MATROX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+GLINT_HDRS := $(wildcard gpu/drivers/3dlabs-common/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_3dlabs_glint.o: gpu/drivers/3dlabs-common/glint.cc $(GLINT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+PERMEDIA_HDRS := $(wildcard gpu/drivers/3dlabs-permedia/*.h) $(GLINT_HDRS) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h user/common/klog.h
+$(USER_DIR)/fb_permedia.o: gpu/drivers/3dlabs-permedia/driver.cc $(PERMEDIA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_permedia_%.o: gpu/drivers/3dlabs-permedia/%.cc $(PERMEDIA_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
