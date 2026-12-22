@@ -639,8 +639,11 @@ struct PipeCaps {
     uint32_t max_gfx_images;       // kPipeSetImage slots of each graphics stage
     uint32_t max_vertex_streams;   // of geometry shaders, stream output and primitive queries; 0 = only stream 0
     uint32_t stencil_bits;         // of every stencil buffer the pipe draws, whatever its format; 0 = 8
+    // PipeLevel::kFixed: the PipeFmt (a 16 bit one) RGB textures of up to 8 bits are stored in, as the hardware
+    // samples them without a copy; 0 = kB8G8R8A8Unorm
+    uint32_t fixed_tex_rgb;
 };
-static_assert(sizeof(PipeCaps) == 300);
+static_assert(sizeof(PipeCaps) == 304);
 
 constexpr uint32_t kPipeCapsFixed = 1u << 0; // DrmOp::kPipeCaps: the client can drive PipeLevel::kFixed
 

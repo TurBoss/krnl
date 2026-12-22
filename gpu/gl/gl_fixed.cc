@@ -476,7 +476,8 @@ bool fixed_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t
 
 // --- Texture formats -----------------------------------------------------------------------------------
 
-// Storage of a colour image: the 16-bit format of the requested sizes where the hardware samples it
+// Storage of a colour image: the 16-bit format of the requested sizes where the hardware samples it; RGB of up to 8
+// bits in the device's format of them (PipeCaps::fixed_tex_rgb)
 abi::PipeFmt fixed_store_fmt(GLenum ifmt) {
     using F = abi::PipeFmt;
     F f = F::kNone;
@@ -484,6 +485,12 @@ abi::PipeFmt fixed_store_fmt(GLenum ifmt) {
     case GL_R3_G3_B2: case GL_RGB4: case GL_RGB5: case GL_RGB565: f = F::kB5G6R5Unorm; break;
     case GL_RGBA2: case GL_RGBA4: f = F::kB4G4R4A4Unorm; break;
     case GL_RGB5_A1: f = F::kB5G5R5A1Unorm; break;
+    case 3: case GL_RGB: case GL_RGB8: {
+        const F p = static_cast<F>(ctx().pipe_caps.fixed_tex_rgb);
+        if (p != F::kB5G6R5Unorm && p != F::kB5G5R5A1Unorm && p != F::kB4G4R4A4Unorm) return kColorFmt;
+        f = p;
+        break;
+    }
     default: return kColorFmt;
     }
     return glsl_fmt_caps(f, 0u) & abi::kFmtCapFilter ? f : kColorFmt;
