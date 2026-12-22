@@ -2531,6 +2531,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_verite_verite_display.o \
 	$(USER_DIR)/fb_verite_verite_2d.o \
 	$(USER_DIR)/fb_verite_verite_3d.o \
+	$(USER_DIR)/fb_nv1.o \
+	$(USER_DIR)/fb_nv1_nv1_display.o \
+	$(USER_DIR)/fb_nv1_nv1_2d.o \
+	$(USER_DIR)/fb_nv1_nv1_3d.o \
 	$(USER_DIR)/fb_r300.o \
 	$(USER_DIR)/fb_r300_r300_display.o \
 	$(USER_DIR)/fb_r300_r300_2d.o \
@@ -2570,6 +2574,11 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_trident.o \
 	$(USER_DIR)/fb_trident_trident_display.o \
 	$(USER_DIR)/fb_trident_trident_2d.o \
+	$(USER_DIR)/fb_laguna.o \
+	$(USER_DIR)/fb_laguna_laguna_display.o \
+	$(USER_DIR)/fb_laguna_laguna_2d.o \
+	$(USER_DIR)/fb_laguna_laguna_tex.o \
+	$(USER_DIR)/fb_laguna_laguna_3d.o \
 	$(USER_DIR)/fb_common_agp.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -2891,6 +2900,14 @@ $(USER_DIR)/fb_verite_%.o: gpu/drivers/rendition-verite/%.cc $(VERITE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
+NV1_HDRS := $(wildcard gpu/drivers/nv-nv1/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_nv1.o: gpu/drivers/nv-nv1/driver.cc $(NV1_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_nv1_%.o: gpu/drivers/nv-nv1/%.cc $(NV1_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
 R300_HDRS := $(wildcard gpu/drivers/amd-r300/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_r300.o: gpu/drivers/amd-r300/driver.cc $(R300_HDRS)
 	@mkdir -p $(dir $@)
@@ -3009,6 +3026,14 @@ $(USER_DIR)/fb_trident.o: gpu/drivers/trident-3dimage/driver.cc $(TRIDENT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_trident_%.o: gpu/drivers/trident-3dimage/%.cc $(TRIDENT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+LAGUNA_HDRS := $(wildcard gpu/drivers/cirrus-laguna/*.h) gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/fixed_util.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h gpu/drivers/common/mode.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_laguna.o: gpu/drivers/cirrus-laguna/driver.cc $(LAGUNA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_laguna_%.o: gpu/drivers/cirrus-laguna/%.cc $(LAGUNA_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
