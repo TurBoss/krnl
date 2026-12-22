@@ -622,6 +622,9 @@ reads them, so `shows` is false and flips copy. Without `color_layout` they get 
 the server, which the GPU does not reach.
 
 Typed textures and depth buffers have their own hooks (`pipe_tex_size`, `pipe_zs_size`, `pipe_tex_write`, `pipe_tex_read`).
+`pipe_tex_align` and `pipe_zs_align` give the alignment of such a BO in GPU memory, a power of two (default 4 KiB), for
+layouts that need more, such as fence regions aligned to their size. gpu-srv honours it in every heap, in system pages and in
+the questions to `hw_bo_place`.
 `pipe_tex_copy` copies between such an image and a buffer on the GPU; without it, or where it returns false, the texels go
 through the CPU. A driver that also takes linear textures sets `FbDev::linear_tex` and gets the setting `tile_tex`, which
 starts on. Like the others it decides about new textures only.
