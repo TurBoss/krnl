@@ -12,10 +12,10 @@ srcs="gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu
       gpu/drivers/dec-tga/test/tga_test.cc"
 objs=""
 for f in $srcs; do objs="$objs objs/tga-test/$(echo "$f" | tr / _).o"; done
-# the shared sources once, the driver and its test on every run
+# the shared sources again when they or a header changed, the driver and its test on every run
 echo $srcs | tr ' ' '\n' | xargs -P "${JOBS:-3}" -I{} sh -c '
     o=objs/tga-test/$(echo "{}" | tr / _).o
-    case "{}" in *tga_test.cc) ;; *) [ "$o" -nt "{}" ] && exit 0 ;; esac
+    case "{}" in *tga_test.cc) ;; *) [ "$o" -nt "{}" ] && [ -z "$(find gpu include user/common i2c -name "*.h" -newer "$o" | head -1)" ] && exit 0 ;; esac
     ${CXX:-g++} $TGA_FLAGS -Wno-unused-function -c "{}" -o "$o"' || exit 1
 ${CXX:-g++} -fsanitize=address,undefined $objs rivr/build/librivr.a -lpthread -o objs/tga-test/tga_test || exit 1
 exec objs/tga-test/tga_test "$@"

@@ -381,8 +381,8 @@ void test_scenes(uint32_t rounds) {
             printf("  dumped: f %x sum %u flat-colour tris\n", f->frag_flags, f->frag_flags != 0);
         }
         ++t.scenes, t.drawn += drawn, t.differ += differ;
-        // logic operations turn the pixels where two depths are within rounding of each other into large differences
-        if (!check(differ <= 12 + drawn / (logic ? 100 : 200), "%s: %lu of %lu pixels differ, by up to %u (%u, %u)", g_where.c_str(), static_cast<unsigned long>(differ),
+        // logic operations turn one step of colour interpolation (12 fraction bits on the card) into large differences
+        if (!check(differ <= 12 + drawn / (logic ? 50 : 400), "%s: %lu of %lu pixels differ, by up to %u (%u, %u)", g_where.c_str(), static_cast<unsigned long>(differ),
                    static_cast<unsigned long>(drawn), worst, at % kW, at / kW) &&
             g_fail < 12)
             printf("  card %08x software %08x, depth %08x %08x; alpha %u logic %d %u mask %x depth %d %d %u stencil %d stipple %d tris %u fill %d\n", hw[at], sw[at],

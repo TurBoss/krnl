@@ -35,7 +35,16 @@ int64_t round64(double v) {
     const double r = fm::floor_d(v + 0.5), hi = fm::floor_d(r / kFixOne);
     return static_cast<int64_t>(static_cast<uint64_t>(static_cast<int64_t>(fm::d2i(hi))) << 32 | fm::d2u(r - hi * kFixOne));
 }
-int32_t iceil(double v) { return fm::d2i(fm::ceil_d(v)); }
+constexpr int32_t kSub = 256;
+
+// ceil(v / (den * kSub)), exact in doubles: the operands stay below 2^53, the quotients clear of rounding
+int32_t sub_ceil(double v, double den) { return fm::d2i(fm::ceil_d(v / (den * kSub))); }
+
+// the first pixel whose centre is at or right of the edge on scan line yc
+int32_t edge_x(int32_t xa, int32_t ya, int32_t xb, int32_t yb, int32_t yc) {
+    const double den = yb - ya;
+    return sub_ceil(static_cast<double>(xa - kSub / 2) * den + static_cast<double>(yc - ya) * (xb - xa), den);
+}
 
 bool compare(PipeCompare f, uint32_t a, uint32_t b) {
     switch (f) {
@@ -334,15 +343,18 @@ void triangle(Draw& dr, const tnl::Vertex* const* vin, const uint32_t* col) {
         const uint32_t t = o[0];
         o[0] = o[1], o[1] = t;
     }
+    // vertices snapped to 1/256 pixel, the edges then exact with the top-left rule (as the software pipe draws)
+    int32_t sx[3], sy[3];
     double x[3], y[3], a[3];
-    for (uint32_t i = 0; i < 3; ++i) x[i] = vin[o[i]]->x, y[i] = vin[o[i]]->y;
-    const int32_t iy0 = fm::max(iceil(y[0] - 0.5), c.cy0), iy1 = fm::min(iceil(y[2] - 0.5), c.cy1);
+    for (uint32_t i = 0; i < 3; ++i) {
+        sx[i] = fm::iround(vin[o[i]]->x * kSub), sy[i] = fm::iround(vin[o[i]]->y * kSub);
+        x[i] = sx[i] / static_cast<double>(kSub), y[i] = sy[i] / static_cast<double>(kSub);
+    }
+    const int32_t iy0 = fm::max(sub_ceil(sy[0] - kSub / 2, 1), c.cy0), iy1 = fm::min(sub_ceil(sy[2] - kSub / 2, 1), c.cy1);
     if (iy0 >= iy1) return;
     double det = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
     if (!(det != 0.0)) return;
     const bool long_left = det > 0;
-    const double long_dxdy = (x[2] - x[0]) / (y[2] - y[0]);
-    const double top_dxdy = y[1] > y[0] ? (x[1] - x[0]) / (y[1] - y[0]) : 0.0, bot_dxdy = y[2] > y[1] ? (x[2] - x[1]) / (y[2] - y[1]) : 0.0;
     const double inv = 1.0 / det;
     auto setup = [&]() {
         const double da1 = a[1] - a[0], da2 = a[2] - a[0];
@@ -384,17 +396,15 @@ void triangle(Draw& dr, const tnl::Vertex* const* vin, const uint32_t* col) {
     }
     if (c.z == ZPath::kHw) w64(d->regs, kZIncrLo, static_cast<uint32_t>(pz.dx), static_cast<uint32_t>(pz.dx >> 32) & 0xfu);
 
-    // edges in 32.32 fixed point from the first scan line centre, as the vendor walks them
-    const int32_t iymid = iceil(y[1] - 0.5);
-    const double yc = iy0 + 0.5;
-    int64_t xl = round64((x[0] + (yc - y[0]) * long_dxdy) * kFixOne), dl = round64(long_dxdy * kFixOne), xs, ds;
-    if (iy0 < iymid) xs = round64((x[0] + (yc - y[0]) * top_dxdy) * kFixOne), ds = round64(top_dxdy * kFixOne);
-    else xs = round64((x[1] + (yc - y[1]) * bot_dxdy) * kFixOne), ds = round64(bot_dxdy * kFixOne);
-    for (int32_t iy = iy0; iy < iy1; ++iy, xl += dl, xs += ds) {
-        if (iy == iymid && iy != iy0) xs = round64((x[1] + (iy + 0.5 - y[1]) * bot_dxdy) * kFixOne), ds = round64(bot_dxdy * kFixOne);
-        // ceil(x - 0.5): the first pixel centre at or right of the edge
-        int32_t ix0 = static_cast<int32_t>(((long_left ? xl : xs) + 0x7fffffff) >> 32);
-        int32_t ix1 = static_cast<int32_t>(((long_left ? xs : xl) + 0x7fffffff) >> 32);
+    const int32_t iymid = sub_ceil(sy[1] - kSub / 2, 1);
+    for (int32_t iy = iy0; iy < iy1; ++iy) {
+        const int32_t yc = iy * kSub + kSub / 2;
+        const uint32_t e = iy < iymid ? 0 : 1;
+        int32_t ix0 = edge_x(sx[0], sy[0], sx[2], sy[2], yc), ix1 = edge_x(sx[e], sy[e], sx[e + 1], sy[e + 1], yc);
+        if (!long_left) {
+            const int32_t t = ix0;
+            ix0 = ix1, ix1 = t;
+        }
         ix0 = fm::max(ix0, c.cx0), ix1 = fm::min(ix1, c.cx1);
         if (ix0 >= ix1) continue;
         uint32_t n = static_cast<uint32_t>(ix1 - ix0);
