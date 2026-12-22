@@ -898,7 +898,7 @@ pseudo-terminal: line editing, history, tab completion, external programs with t
 on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: `docs/remote-login.md`.
 
 ### 31.1 PTYs (`srv/cons-srv`, `/dev/pts`)
-- `PtyTable` is a growable `gpu::Vec<Pty*>`. `pts/0` and `pts/1` are fixed (term, self-tests). Opening
+- `PtyTable` is a growable `gpu::Vec<Pty*>`. `pts/0` and `pts/1` are fixed for the self-tests; term and rshd take dynamic ones. Opening
   `/dev/pts/ptmx` allocates (or recycles) a dynamic PTY and returns its ctl fid. A ctl read reports
   `pty=N fg=PID raw=R echo=E hup=H`. Only the allocating task may open a dynamic PTY's `master`.
 - Queues are `ByteQueue`s (power-of-two ring growing on demand): input up to 64 KiB, output up to 1 MiB.
