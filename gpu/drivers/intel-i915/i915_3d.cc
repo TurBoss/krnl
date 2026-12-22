@@ -862,16 +862,6 @@ bool i915_surface(const I915Dev* d, const pipe::Surface& s, uint32_t& off, uint3
     return !(pitch & 3u) && pitch <= kMaxPitch && s.width <= kMaxDim && s.height <= kMaxDim && at + uint64_t{pitch} * s.height <= end;
 }
 
-// Part of a w x h target inside the scissor, false: none
-bool i915_clip_rect(const pipe::State& st, uint32_t w, uint32_t h, pipe::Rect& r) {
-    r = {0, 0, w, h};
-    if (!st.scissor_en) return w && h;
-    const pipe::Rect& s = st.scissor;
-    if (s.x >= w || s.y >= h || !s.w || !s.h) return false;
-    r = {s.x, s.y, s.w < w - s.x ? s.w : w - s.x, s.h < h - s.y ? s.h : h - s.y};
-    return true;
-}
-
 // Size of the target, false: none. Without a colour buffer the depth buffer is in its place, and not written as one.
 bool i915_targets(const I915Dev* d, const pipe::Surface& color, const pipe::Surface& zs, pipe::Rect& size, Commands& c) {
     const pipe::Surface& first = color.valid() ? color : zs;
@@ -1004,7 +994,7 @@ bool i915_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
         f.modes4 = (f.modes4 & ~255u) | (all ? 255u : st.ds.front.writemask);
     }
     if (!i915_targets(d, color, zs, size, to)) return false;
-    if (!i915_clip_rect(st, size.w, size.h, clip)) return true;
+    if (!clip_rect(st, size.w, size.h, clip)) return true;
     immediate_state(v, f, to), dynamic_state(f, clip, to);
     to.close(kMaps), to.close(kSamplers);
     to.put(k3dCmdPixelShaderConst | 4u), to.put(1), put_constant(to, c.color), to.close(kConstants);
@@ -1026,7 +1016,7 @@ static bool draw_batch(FbDev* self, const pipe::State& st, const tnl::Batch& b, 
     Commands c;
     pipe::Rect size, clip;
     if (!i915_targets(d, st.ncolor ? st.color[0] : none, st.zs, size, c)) return false;
-    if (!i915_clip_rect(st, size.w, size.h, clip)) return true;
+    if (!clip_rect(st, size.w, size.h, clip)) return true;
 
     uint32_t units = tnl::tex_units(st), components[kUnits] = {}, projected = 0;
     if (m && (units >> kUnits || ff.fog != abi::PipeFog::kOff || st.ncolor != 1)) return false;

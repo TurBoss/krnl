@@ -445,7 +445,6 @@ bool mga_install_warp(MgaDev* m, const uint8_t* fw, size_t len);
 bool mga_load_warp_fw(abi::IoRing& ring, MgaDev* m);
 bool mga_warp_hw_init(MgaDev* m);
 bool mga_surface(const pipe::Surface& s, uint32_t& off, uint32_t& pitch);
-bool mga_clip_rect(const pipe::State& st, uint32_t w, uint32_t h, pipe::Rect& r);
 bool mga_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c);
 bool mga_prepare_uncached(MgaDev* m, const pipe::State& st, const tnl::Batch& b, bool warp, MgaDraw& d, bool& failed);
 bool mga_prepare(MgaDev* m, const pipe::State& st, const tnl::Batch& b, bool warp, MgaDraw& d, bool& failed);
