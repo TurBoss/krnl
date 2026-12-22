@@ -225,7 +225,7 @@ else ifeq ($(ARCH),ia64)
   USER_LD     := user/user_ia64.ld
   RIVR_TARGET := ia64-krnl
   QEMU        ?= /tmp/qemu-ia64-build/qemu-system-ia64
-  QEMUFLAGS   := -machine ia64-vpc -smp 2 -nographic -m 256M -nic user,model=e1000
+  QEMUFLAGS   := -machine ia64-vpc -smp 2 -nographic -m 256M $(if $(wildcard /usr/share/qemu),-L /usr/share/qemu) -nic user,model=e1000
 else
   $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc, sparc64, ia64)
 endif
