@@ -495,6 +495,7 @@ FbDev* probe_sunxi_de2(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_rk_vop(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sgi_impact(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_3dfx_voodoo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_s3_savage_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_matrox_parhelia_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_matrox_m9x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

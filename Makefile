@@ -236,6 +236,7 @@ else ifeq ($(ARCH),ia64)
   HAL_PLATFORM_FLAGS += -DKRNL_CMDLINE=\"$(CMDLINE)\"
 else ifeq ($(ARCH),alpha)
   PLATFORM    ?= clipper
+  ALPHA_CPU   ?= ev56
   ALPHA_PREFIX ?= /srv/t2/build/alpha-desktop-26.10-desktop-alpha-ev56-linux/TOOLCHAIN/cross/bin/alpha-t2-linux-gnu-
   CXX         := $(ALPHA_PREFIX)g++
   AS          := $(ALPHA_PREFIX)gcc
@@ -245,9 +246,9 @@ else ifeq ($(ARCH),alpha)
   BOOT_STRIP  := $(ALPHA_PREFIX)strip
   TRIPLE      := alpha-unknown-none-elf
   USER_TRIPLE := alpha-unknown-none-elf
-  ARCHFLAGS       := -mcpu=ev67 -mno-fp-regs -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
-  USER_AFLAGS     := -mcpu=ev67 -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
-  USER_PIE_AFLAGS := -mcpu=ev67 -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  ARCHFLAGS       := -mcpu=$(ALPHA_CPU) -mno-fp-regs -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_AFLAGS     := -mcpu=$(ALPHA_CPU) -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_PIE_AFLAGS := -mcpu=$(ALPHA_CPU) -mlong-double-64 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
   USER_LD     := user/user_alpha.ld
   RIVR_TARGET := alpha-krnl
   QEMU        := qemu-system-alpha
@@ -288,6 +289,11 @@ BUILD_DIR := build/$(ARCH)-$(PLATFORM)
 HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
 ifeq ($(ARCH),ppc64le)
 HAL_DIR     := hal/ppc64/$(PLATFORM)
+endif
+ifneq ($(filter alpha:164lx alpha:164sx alpha:eb164,$(ARCH):$(PLATFORM)),)
+# Compaq AlphaPC 164LX / 164SX / EB164 (EV56 + 21174 Pyxis) share the Alpha HAL.
+HAL_DIR := hal/alpha/clipper
+HAL_PLATFORM_FLAGS := -DKRNL_ALPHA_164LX
 endif
 ifeq ($(ARCH):$(PLATFORM),aarch64:pine-a64-plus)
 # The Pine A64+ uses the ARM64 HAL with an Allwinner board configuration.
@@ -2429,6 +2435,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_matrox_mga_display.o \
 	$(USER_DIR)/fb_matrox_mga_2d.o \
 	$(USER_DIR)/fb_matrox_mga_3d.o \
+	$(USER_DIR)/fb_3dfx.o \
+	$(USER_DIR)/fb_3dfx_voodoo_display.o \
+	$(USER_DIR)/fb_3dfx_voodoo_2d.o \
+	$(USER_DIR)/fb_3dfx_voodoo_3d.o \
 	$(SGI_IMPACT_OBJS) \
 	$(USER_DIR)/fb_s3_savage.o \
 	$(USER_DIR)/fb_s3_savage_savage_display.o \
@@ -2675,6 +2685,14 @@ $(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc $(MATROX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_matrox_%.o: gpu/drivers/matrox-mga/%.cc $(MATROX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+VOODOO_HDRS := $(wildcard gpu/drivers/3dfx-voodoo/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/vga_io.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_3dfx.o: gpu/drivers/3dfx-voodoo/driver.cc $(VOODOO_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_3dfx_%.o: gpu/drivers/3dfx-voodoo/%.cc $(VOODOO_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
