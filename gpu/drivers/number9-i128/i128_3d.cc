@@ -286,40 +286,6 @@ void unpack(uint32_t argb, float* o) {
     for (int i = 0; i < 4; ++i) o[i] = static_cast<float>(argb >> (24 - 8 * i) & 255u) / 255.0f;
 }
 
-HwVert lerp(const HwVert& a, const HwVert& b, float t) {
-    HwVert o;
-    const float* pa = &a.x;
-    const float* pb = &b.x;
-    float* po = &o.x;
-    for (size_t i = 0; i < sizeof(HwVert) / sizeof(float); ++i) po[i] = pa[i] + (pb[i] - pa[i]) * t;
-    return o;
-}
-
-// Against the square of coordinates the setup engine takes; at most 7 vertices out of 3
-uint32_t clip(const HwVert* in, HwVert* out) {
-    HwVert a[8], b[8];
-    uint32_t n = 3;
-    for (uint32_t i = 0; i < 3; ++i) a[i] = in[i];
-    constexpr float kLim = kMaxVertexXY - 1.0f;
-    for (uint32_t plane = 0; plane < 4 && n; ++plane) {
-        auto dist = [plane](const HwVert& v) {
-            const float p = plane & 2 ? v.y : v.x;
-            return plane & 1 ? kLim + p : kLim - p;
-        };
-        uint32_t m = 0;
-        for (uint32_t i = 0; i < n; ++i) {
-            const HwVert &p = a[i], &q = a[(i + 1) % n];
-            const float dp = dist(p), dq = dist(q);
-            if (dp >= 0) b[m++] = p;
-            if ((dp >= 0) != (dq >= 0)) b[m++] = lerp(p, q, dp / (dp - dq));
-        }
-        n = m;
-        for (uint32_t i = 0; i < n; ++i) a[i] = b[i];
-    }
-    for (uint32_t i = 0; i < n; ++i) out[i] = a[i];
-    return n;
-}
-
 // Half a texel of the level the engine picks per pixel, from the texel to pixel ratio of the triangle (exact for a constant
 // scale): texel centres sit at integer coordinates of the selected level, GL's half a texel further
 void uv_bias(const Ctx3d& c, const float (*v)[4], float* bias) {
@@ -448,7 +414,6 @@ bool i128_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     Draw dr{d, c, c.zbits == 24 ? 16777215.0f / 16777216.0f : 65535.0f / 65536.0f}; // ZS scales by 2^n: 1.0 would wrap
     for (uint32_t i = 0; i + 3 <= b.verts; i += 3) {
         HwVert v[3];
-        bool inside = true;
         for (uint32_t k = 0; k < 3; ++k) {
             const tnl::Vertex& t = b.vertex(i + k);
             HwVert& o = v[k];
@@ -458,19 +423,9 @@ bool i128_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
                 const float* tc = b.tex(i + k, 0);
                 o.w = t.rhw * tc[3], o.uw = tc[0] * t.rhw, o.vw = tc[1] * t.rhw;
             }
-            inside &= fm::fabs(o.x - 0.5f) < kMaxVertexXY && fm::fabs(o.y - 0.5f) < kMaxVertexXY;
             if (!(o.w > 0.0f)) o.w = 1.0f / 65536.0f; // q of 0 or below: no perspective the engine can do
         }
-        if (inside) {
-            emit(dr, v);
-            continue;
-        }
-        HwVert poly[8];
-        const uint32_t n = clip(v, poly);
-        for (uint32_t k = 2; k < n; ++k) {
-            const HwVert tri[3] = {poly[0], poly[k - 1], poly[k]};
-            emit(dr, tri);
-        }
+        emit(dr, v);
     }
     return true;
 }
@@ -583,6 +538,7 @@ uint32_t i128_pipe_fmt_caps(FbDev*, PipeFmt f) {
 } // namespace
 
 void init_pipe(FbDev& b) {
+    b.tnl_coord_min = 0.5f - kMaxVertexXY + 1.0f, b.tnl_coord_max = kMaxVertexXY - 1.0f; // the setup engine's range, x and y less 0.5
     b.pipe_caps = i128_pipe_caps, b.pipe_fmt_caps = i128_pipe_fmt_caps;
     b.pipe_tex_size = i128_pipe_tex_size, b.pipe_tex_write = i128_pipe_tex_write, b.pipe_tex_read = i128_pipe_tex_read;
     b.pipe_clear = i128_pipe_clear, b.pipe_blit = i128_pipe_blit, b.draw_tris = i128_draw_tris;

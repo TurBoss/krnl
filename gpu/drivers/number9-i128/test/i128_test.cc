@@ -12,6 +12,7 @@
 #include "drivers/number9-i128/i128_3d.cc"
 namespace fb { using namespace i128; }
 #include "drivers/number9-i128/test/emu.h"
+#include "drivers/common/test/ddc_eeprom.h"
 #include "drivers/common/test/fixed_driver.h"
 
 extern "C" {
@@ -20,44 +21,7 @@ char __user_image_end[16]; // for the probe, which is not part of this test
 
 static emu::Card g_emu;
 
-// The monitor on the DDC lines: an EEPROM at 0x50 with the EDID
-struct DdcSlave {
-    std::vector<uint8_t> edid;
-    bool scl = true, sda = true, out = true, ack = false, master_ack = false;
-    enum { kIdle, kAddr, kOffset, kRead } mode = kIdle;
-    uint32_t bit = 0, byte = 0, offset = 0;
-    bool line_sda() const { return sda && out; }
-    void update(bool nscl, bool nsda) {
-        if (scl && nscl && sda != nsda) { // start or stop
-            mode = nsda ? kIdle : kAddr, bit = byte = 0, out = true, ack = false;
-        } else if (!scl && nscl) { // rising: data is valid
-            if (ack && mode == kRead) master_ack = !(nsda && out);
-            else if (!ack && (mode == kAddr || mode == kOffset)) byte = byte << 1 | nsda, ++bit;
-        } else if (scl && !nscl && mode != kIdle) { // falling: the next bit
-            if (ack) {
-                ack = false, out = true;
-                if (mode == kAddr) {
-                    mode = byte >> 1 != 0x50 ? kIdle : byte & 1 ? kRead : kOffset;
-                    if (mode == kRead) load();
-                } else if (mode == kOffset) {
-                    offset = byte;
-                } else if (master_ack) {
-                    ++offset, load();
-                } else {
-                    mode = kIdle;
-                }
-                if (mode != kRead) bit = byte = 0;
-            } else if (mode == kRead) {
-                if (++bit < 8) out = byte >> (7 - bit) & 1;
-                else out = true, ack = true;
-            } else if (bit == 8) {
-                ack = true, out = mode == kOffset || byte >> 1 == 0x50 ? false : true;
-            }
-        }
-        scl = nscl, sda = nsda;
-    }
-    void load() { byte = offset < edid.size() ? edid[offset] : 0xff, bit = 0, out = byte >> 7 & 1; }
-} g_ddc;
+static emu::DdcSlave g_ddc; // the monitor on the DDC lines
 
 namespace fb::i128 {
 // the driver adds block offsets to the base address or to the offset
@@ -164,7 +128,7 @@ std::vector<uint8_t> edid_1024x768() {
 void test_display() {
     open_card();
     g_where = "display";
-    g_ddc = DdcSlave{}, g_ddc.edid = edid_1024x768();
+    g_ddc = emu::DdcSlave{}, g_ddc.edid = edid_1024x768();
     check(fb::i128_display_init(&g_i128), "display init");
     check(g_i128.base.edid_len == 128 && !memcmp(g_i128.base.edid_data, g_ddc.edid.data(), 128), "EDID through DDC: %u bytes", static_cast<uint32_t>(g_i128.base.edid_len));
     fb::FbDev& b = g_i128.base;
