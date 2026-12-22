@@ -61,7 +61,7 @@ inline constexpr uint32_t k2dSrcSize = 1u << 20, k2dSrcXY = 1u << 21, k2dColorBa
 inline constexpr uint32_t k2dDstSize = 1u << 24, k2dDstXY = 1u << 25, k2dCommand = 1u << 26;
 inline constexpr uint32_t k2dCmdNop = 0, k2dCmdBlt = 1, k2dCmdFill = 5, k2dCmdGo = 1u << 8, k2dCmdXrl = 1u << 14, k2dCmdYbt = 1u << 15;
 inline constexpr uint32_t k2dRopShift = 24, k2dRopCopy = 0xcc, k2dFmtShift = 16;
-inline constexpr uint32_t k2dMaxStride = 0x3fff, k2dMaxXY = 0x1fff, k2dMaxAddr = 0xffffff;
+inline constexpr uint32_t k2dMaxStride = 0x3fff, k2dMaxXY = 0x1fff, k2dMaxAddr = 0xffffff, k2dBaseTiled = 1u << 31;
 constexpr uint32_t fmt_2d(uint32_t cpp) { return (cpp == 1 ? 1u : cpp + 1u) << k2dFmtShift; }
 
 // --- 3D registers, by dword index (BAR0 + 0x200000) ---
@@ -112,6 +112,10 @@ inline constexpr uint32_t kTexArgb8888 = 15; // VSA-100
 inline constexpr uint32_t kLodMaxShift = 6, kLodBiasShift = 12, kLodOdd = 1u << 18, kLodTsplit = 1u << 19, kLodSWider = 1u << 20;
 inline constexpr uint32_t kLodAspectShift = 21, kLodMirrorS = 1u << 28, kLodMirrorT = 1u << 29, kLodTBig = 1u << 30;
 inline constexpr uint32_t kBufferAddrMask = 0x3ffffff, kBufferStrideMask = 0x3fff, kTexBaseMask = 0xfffff0;
+inline constexpr uint32_t kBufferTiled = 1u << 15; // colBufferStride, auxBufferStride: [6:0] in tiles
+
+// --- tiled space (spec 17.3): 128 byte x 32 line tiles of one 4 KiB page; strides in tiles, at most 127 ---
+inline constexpr uint32_t kTileX = 128, kTileY = 32, kTilePage = 4096, kMaxTileStride = 0x7f;
 
 // Combine units (fbzColorPath cc/cca, textureMode tc/tca): 9 bits each
 inline constexpr uint32_t kCuZeroOther = 1u << 0, kCuSubLocal = 1u << 1, kCuMselShift = 2, kCuReverse = 1u << 5;
