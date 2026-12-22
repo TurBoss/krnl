@@ -90,6 +90,17 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendAti,    abi::kPciDevAtiRv200,    probe_ati_radeon_pci},
     // SiS 315H, 315, 315PRO
     {abi::kPciVendSis, 0x0310u, probe_sis_315_pci}, {abi::kPciVendSis, 0x0315u, probe_sis_315_pci}, {abi::kPciVendSis, 0x0325u, probe_sis_315_pci},
+    // ATI Mach64: 3D Rage Pro, Rage LT Pro, Rage XL/XC, Rage Mobility
+    {abi::kPciVendAti, 0x4742u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4744u, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x4749u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4750u, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x4751u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4C42u, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x4C44u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4C49u, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x4C50u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4C51u, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x474Cu, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x474Du, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x474Eu, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x474Fu, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x4752u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4753u, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x4C4Du, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4C4Eu, probe_ati_mach64_pci},
+    {abi::kPciVendAti, 0x4C52u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4C53u, probe_ati_mach64_pci},
     // AMD R300 / R350 / R360 / RV350 / RV360 / RV370 / RV380
     {abi::kPciVendAti, 0x4144u, probe_amd_r300_pci}, {abi::kPciVendAti, 0x4145u, probe_amd_r300_pci},
     {abi::kPciVendAti, 0x4146u, probe_amd_r300_pci}, {abi::kPciVendAti, 0x4147u, probe_amd_r300_pci},
