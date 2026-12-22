@@ -45,6 +45,7 @@ struct Rig {
     std::function<void(P::State&, P::Fixed&)> scene; // makes a random scene one the card draws without notes
     bool persp_mip = true; // perspective triangles sample mipmaps exactly (else they are drawn with a perspective of 1)
     uint32_t z24_tolerance = 8; // unorm24 steps a Z24 depth may differ from the reference (float depth formats: more)
+    bool tiled_color = false; // colour windows in the driver's layout (color_layout), read through color_read or a CPU view
     std::function<void()> open;   // a new card
     std::function<void()> finish; // what the CPU reads after this is what was drawn
     // What the state makes of the colours of the triangle and the textures
@@ -261,12 +262,27 @@ P::Texture make_texture(PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt fm
     return t;
 }
 
-// A window's buffer, with its depth in tiles where the card wants that
+// The ColorSurf of a colour buffer in the driver's layout
+fb::ColorSurf color_surf(const P::Surface& s) {
+    fb::ColorSurf c;
+    c.vram_off = s.mem.vram, c.fmt = s.fmt, c.width = s.width, c.height = s.height, c.use = abi::kTexUseTarget;
+    c.tiling = s.tiling, c.pitch = s.pitch, c.bytes = s.mem.size;
+    return c;
+}
+// A window's buffer, with its depth (and colour, with tiled_color) in tiles where the card wants that
 P::Surface window(PipeFmt fmt, uint32_t at) {
     P::Surface s;
     s.fmt = fmt, s.width = s.tex_width = kW, s.height = s.tex_height = kH, s.pitch = kW * P::fmt_info(fmt).bytes;
-    const uint64_t tiled = P::fmt_info(fmt).kind == P::kDepth && dev()->pipe_zs_size ? dev()->pipe_zs_size(dev(), fmt, kW, kH, s.pitch) : 0;
+    const bool depth = P::fmt_info(fmt).kind == P::kDepth;
+    const uint64_t tiled = depth && dev()->pipe_zs_size ? dev()->pipe_zs_size(dev(), fmt, kW, kH, s.pitch) : 0;
     s.driver_zs = tiled, s.mem = {at, std::max(tiled, uint64_t{s.pitch} * kH)};
+    if (!depth && g_rig.tiled_color) { // as gpu-srv lays out a colour BO for a target
+        fb::ColorSurf c;
+        c.fmt = fmt, c.width = kW, c.height = kH, c.use = abi::kTexUseTarget;
+        const bool ok = dev()->color_layout(dev(), c) && c.tiling && c.pitch && c.bytes && !(at & (c.align - 1));
+        check(ok, "colour layout of format %u", static_cast<uint32_t>(fmt));
+        if (ok) s.tiling = c.tiling, s.pitch = c.pitch, s.mem = {at, c.bytes};
+    }
     return s;
 }
 // A level of a texture, as gpu-srv describes it to a driver with a layout of its own
@@ -281,7 +297,17 @@ P::Surface level_of(const P::Texture& t, uint32_t level, uint32_t layer) {
 std::vector<uint32_t> pixels(const P::Surface& s, bool card) {
     const uint32_t n = P::fmt_info(s.fmt).bytes;
     std::vector<uint8_t> raw(size_t{s.width} * s.height * n);
-    if (card && (!s.pitch || s.driver_zs)) {
+    if (card && s.tiling) { // as gpu-srv reads a colour BO in the driver's layout
+        const fb::ColorSurf c = color_surf(s);
+        const P::Rect r{0, 0, s.width, s.height};
+        fb::CpuRows v;
+        bool ok = dev()->color_read && dev()->color_read(dev(), c, r, raw.data(), s.width * n);
+        if (!ok && dev()->color_cpu_begin(dev(), c, r, true, v)) {
+            for (uint32_t y = 0; y < s.height; ++y) memcpy(&raw[size_t{y} * s.width * n], v.at + size_t{y} * v.pitch, s.width * n);
+            dev()->color_cpu_end(dev(), c, r, false), ok = true;
+        }
+        check(ok, "reading a colour buffer in the driver's layout");
+    } else if (card && (!s.pitch || s.driver_zs)) {
         P::Texture t;
         t.fmt = s.fmt, t.target = s.target, t.width = s.tex_width, t.height = s.tex_height, t.depth = s.depth, t.levels = s.levels, t.mem = s.mem;
         t.pitch = s.pitch, t.driver_zs = s.driver_zs, t.driver_layout = !s.pitch;
@@ -355,10 +381,11 @@ void random_triangles(Triangles& t, uint32_t n, uint32_t units, const P::State& 
 // The software pipe addresses its depth buffer in rows
 void on_reference(P::State& st, const P::Clear* c, const fb::tnl::Batch* b) {
     const bool tiled = st.zs.driver_zs;
-    st.zs.driver_zs = false;
+    const uint32_t tiling = st.color[0].tiling;
+    st.zs.driver_zs = false, st.color[0].tiling = 0;
     if (c) card_clear(nullptr, st, *c);
     if (b) card_draw(nullptr, st, *b);
-    st.zs.driver_zs = tiled;
+    st.zs.driver_zs = tiled, st.color[0].tiling = tiling;
 }
 bool clear_both(P::State& st, const P::Clear& c) {
     const bool ok = dev()->pipe_clear(dev(), st, c);
@@ -394,6 +421,7 @@ bool same_memory(const std::vector<uint8_t>& want) { // what follows the memory 
 }
 // A copy in one surface, overlapping or not, or to another one: every byte of the card's memory
 void test_blit(const P::Surface& from) {
+    if (from.tiling) return; // copies of the driver's layout: color_2d, not the bytes of linear rows
     P::Surface to = from;
     if (rnd(2)) to.mem.vram = 12 << 20;
     const uint32_t n = P::fmt_info(from.fmt).bytes, w = 1 + rnd(200), h = 1 + rnd(120);
