@@ -39,6 +39,73 @@ bool ddc_getscl(void* ctx) { return (r32(static_cast<M9xDev*>(ctx)->mmio, kRegDd
 constexpr i2c::BitBangOps kDdcOps{ddc_set_lines, ddc_getsda, ddc_getscl};
 
 // ---------------------------------------------------------------------------
+// External DisplayPort transmitter (from git-m9x/driver/gpu/drm/m9x/m9_dp.c)
+// ---------------------------------------------------------------------------
+bool dp_rd(M9xDev& d, uint8_t page, uint8_t reg, uint8_t& val) {
+    const uint16_t addr = (page == 0u) ? kDpI2cAddrPage0 : kDpI2cAddrPage3;
+    return i2c::read_reg_block(d.ddc.ad, addr, reg, &val, 1u) == 1;
+}
+
+bool dp_wr(M9xDev& d, uint8_t page, uint8_t reg, uint8_t val) {
+    const uint16_t addr = (page == 0u) ? kDpI2cAddrPage0 : kDpI2cAddrPage3;
+    uint8_t buf[2] = {reg, val};
+    i2c::Msg m{};
+    m.addr = addr;
+    m.flags = 0u;
+    m.len = 2u;
+    m.buf = buf;
+    return i2c::transfer(d.ddc.ad, &m, 1u) == 1;
+}
+
+bool dp_rmw(M9xDev& d, uint8_t page, uint8_t reg, uint8_t clear, uint8_t set) {
+    uint8_t v = 0;
+    if (!dp_rd(d, page, reg, v)) return false;
+    return dp_wr(d, page, reg, static_cast<uint8_t>((v & ~clear) | set));
+}
+
+bool dp_wait(M9xDev& d, uint8_t mask) {
+    for (uint32_t i = 0; i < 4000u; ++i) {
+        uint8_t v = 0;
+        if (!dp_rd(d, 0u, kDpTxStatus, v)) return false;
+        if ((v & mask) != 0u) return true;
+        udelay(50);
+    }
+    return false;
+}
+
+bool dp_aux(M9xDev& d, uint32_t addr, uint8_t cmd, uint8_t* buf, uint8_t len) {
+    if (addr > 0x7FFFFu || len == 0u || len > 16u) return false;
+    if (!dp_wr(d, 0u, kDpAuxAddr0, static_cast<uint8_t>(addr & 0xFFu)) ||
+        !dp_wr(d, 0u, kDpAuxAddr1, static_cast<uint8_t>((addr >> 8) & 0xFFu)) ||
+        !dp_wr(d, 0u, kDpAuxCmd, static_cast<uint8_t>(cmd | ((addr >> 16) & 0x0Fu))) ||
+        !dp_wr(d, 0u, kDpAuxLen, static_cast<uint8_t>(len - 1u))) return false;
+    if (cmd == 0x80u) {
+        for (uint8_t k = 0; k < len; ++k) {
+            if (!dp_wr(d, 0u, kDpAuxWdata, buf[k])) return false;
+        }
+    }
+    if (!dp_wr(d, 0u, kDpTxStatus, 1u << 5) || !dp_wr(d, 0u, kDpAuxGo, 0x01u) ||
+        !dp_wait(d, 1u << 5)) return false;
+    uint8_t reply = 0;
+    const bool ok = dp_rd(d, 0u, kDpAuxReply, reply);
+    (void)dp_wr(d, 0u, kDpTxStatus, 1u << 5);
+    if (!ok || (reply & 0xE0u) != 0u) return false;
+    if (cmd != 0x90u) return true;
+    if ((reply & 0x1Fu) != len) return false;
+    for (uint8_t k = 0; k < len; ++k) {
+        if (!dp_rd(d, 0u, kDpAuxRdata, buf[k])) return false;
+    }
+    return true;
+}
+
+uint8_t dp_pick_rate(uint8_t max_rate, uint8_t lanes, uint32_t pixel_khz) {
+    static constexpr uint32_t kMaxRbrKhz[4] = {45000u, 85000u, 125000u, 165000u};
+    const uint32_t idx = (lanes < 1u ? 1u : (lanes > 4u ? 4u : lanes)) - 1u;
+    if (max_rate < kDpRateHbr) return kDpRateRbr;
+    return pixel_khz > kMaxRbrKhz[idx] ? kDpRateHbr : kDpRateRbr;
+}
+
+// ---------------------------------------------------------------------------
 // M9x 4-field pixel PLL solver (27 MHz reference)
 // ---------------------------------------------------------------------------
 struct M9Pll {
@@ -177,6 +244,10 @@ void display_init(M9xDev& d) {
     d.ddc = i2c::BitBang{};
     i2c::bit_init(d.ddc, &kDdcOps, &d, "m9x-ddc");
 
+    // Probe external DisplayPort transmitter on I2C page 0 (0x39).
+    uint8_t tx_main = 0;
+    d.dp_present = dp_rd(d, 0u, kDpTxMain, tx_main);
+
     EdidModeInfo parsed{};
     if (edid_read(d.ddc.ad, &parsed) && parsed.valid) {
         d.edid_info = parsed;
@@ -184,6 +255,76 @@ void display_init(M9xDev& d) {
         d.base.edid_len = sizeof(d.edid_info.raw);
     }
     hmc_release_ddc(d);
+}
+
+bool dp_train(M9xDev& d, uint32_t pixel_khz) {
+    if (!d.dp_present) return false;
+    if (!hmc_acquire_ddc(d)) return false;
+
+    static constexpr uint8_t kMainTab[][2] = {
+        {0x2C, 0x00}, {0x2D, 0x00}, {0x2E, 0x0C}, {0x76, 0xFF},
+        {0x78, 0x33}, {0x75, 0xF8}, {0x75, 0x00}, {0x87, 0x70},
+        {0x5F, 0x0C}, {0x71, 0x20}, {0x5E, 0x04}, {0x87, 0x74},
+    };
+    static constexpr uint8_t kPage3Tab[][2] = {
+        {0x00, 0x18}, {0x03, 0x06}, {0x24, 0x10}, {0x25, 0x04}, {0x26, 0x04},
+    };
+
+    (void)dp_wr(d, 0u, kDpTxEvent, 0xB2u);
+    bool trained = false;
+    for (uint32_t attempt = 0; attempt < 2u && !trained; ++attempt) {
+        bool ok = true;
+        for (const auto& rv : kMainTab) ok = ok && dp_wr(d, 0u, rv[0], rv[1]);
+        ok = ok && dp_rmw(d, 0u, kDpTxMain, 1u << 3, 0u);
+        for (const auto& rv : kPage3Tab) ok = ok && dp_wr(d, 2u, rv[0], rv[1]);
+        ok = ok && dp_wr(d, 0u, kDpTxGate, kDpTxGateOn);
+        if (!ok) break;
+
+        // Settle bridge + arm capability mirror (0xAA/0xAC).
+        (void)dp_wait(d, 1u << 0);
+        (void)dp_wr(d, 0u, kDpTxStatus, 1u << 0);
+        (void)dp_wr(d, 0u, kDpArmB, 0xE4u);
+        uint8_t arm_a = 0;
+        if (dp_rd(d, 0u, kDpArmA, arm_a)) (void)dp_wr(d, 0u, kDpArmA, arm_a & 0xF0u);
+
+        // Read sink capabilities from mirror or DPCD 0x00001..0x00002.
+        uint8_t max_rate = 0, lanes = 0;
+        (void)dp_rd(d, 0u, kDpCapMaxRate, max_rate);
+        (void)dp_rd(d, 0u, kDpCapMaxLanes, lanes);
+        if ((lanes & 0x1Fu) == 0u) {
+            uint8_t cap[2]{};
+            if (!dp_aux(d, 0x00001u, 0x90u, cap, 2u)) continue;
+            max_rate = cap[0];
+            lanes = cap[1];
+        }
+        if ((lanes & 0x1Fu) == 0u) continue;
+
+        const uint8_t rate = dp_pick_rate(max_rate, lanes & 0x1Fu, pixel_khz);
+        (void)dp_wr(d, 0u, kDpDongle, 0x00u);
+        (void)dp_wr(d, 0u, kDpLinkBw, rate);
+        (void)dp_wr(d, 0u, kDpLaneCount, lanes);
+        (void)dp_wr(d, 0u, kDpPattern, 0x00u);
+        (void)dp_wr(d, 0u, kDpTxStatus, 1u << 1);
+        uint8_t tv = 0;
+        if (!dp_rd(d, 0u, kDpTrain, tv)) continue;
+        (void)dp_wr(d, 0u, kDpTrain, tv & ~1u);
+        if (!dp_wr(d, 0u, kDpTrain, tv | 1u)) continue;
+        if (!dp_wait(d, 1u << 1)) continue;
+
+        (void)dp_wr(d, 0u, kDpStatusSel, 0x04u);
+        uint8_t st = 0;
+        (void)dp_rd(d, 0u, kDpStatus, st);
+        (void)dp_wr(d, 0u, kDpTxStatus, 1u << 1);
+        if (st && (st & 0x70u) != 0x40u) continue;
+
+        d.dp_trained = true;
+        d.dp_rate = rate;
+        d.dp_lanes = lanes & 0x1Fu;
+        trained = true;
+    }
+
+    hmc_release_ddc(d);
+    return trained;
 }
 
 bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) {
@@ -245,6 +386,7 @@ bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) {
 
     load_linear_lut(*d);
     apply_vid_reset(*d);
+    if (d->dp_present) (void)dp_train(*d, clock_khz);
 
     d->base.width = width;
     d->base.height = height;

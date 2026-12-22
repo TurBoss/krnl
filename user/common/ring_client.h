@@ -4,11 +4,15 @@
 
 #pragma once
 
+#include "abi/fmt.h"
 #include "abi/ring.h"
 #include "abi/syscall.h"
 #include "abi/vdso.h"
 
 namespace usr {
+
+using abi::fmt_append;
+using abi::fmt_buf;
 
 inline void ring_init(abi::IoRing& ring) {
     ring.sq_head = 0;

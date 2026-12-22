@@ -219,19 +219,17 @@ private:
 
     void show() {
         text_.clear();
-        const auto put = [&](const char* s) { text_.append(s, usr::cstr_len(s)); };
         for (const Device* d : devices_) {
-            char b[12];
             const uint32_t index = index_of(*d);
             const bool adapter = d->kind == Device::Kind::kAdapter;
             if (!adapter && d->known && d->present) battery::format(text_, index, d->info, d->status);
             else {
-                put(adapter ? "ac" : "battery"), text_.append(b, usr::append_uint(b, 0, index));
-                put(!d->known ? " state=unknown" : !adapter ? " state=absent" : d->online ? " online=1" : " online=0");
+                (void)text_.fmt("%s%u%s", adapter ? "ac" : "battery", index,
+                                !d->known ? " state=unknown" : !adapter ? " state=absent" : d->online ? " online=1" : " online=0");
             }
-            put(" path="), put(d->path.data()), put("\n");
+            (void)text_.fmt(" path=%s\n", d->path.data());
         }
-        if (text_.empty()) put("none\n");
+        if (text_.empty()) (void)text_.fmt("none\n");
     }
 
     void answer(const abi::IpcMsg& msg) {

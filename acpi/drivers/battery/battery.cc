@@ -38,12 +38,8 @@ bool next_text(acpi::Reader& r, Text& out) {
     return true;
 }
 
-void put(Text& t, const char* s) { t.append(s, usr::cstr_len(s)); }
-
 void put(Text& t, const char* key, uint32_t v, const char* unit) {
-    if (v == kUnknown) return;
-    char b[16];
-    put(t, key), t.append(b, usr::append_uint(b, 0, v)), put(t, unit);
+    if (v != kUnknown) (void)t.fmt("%s%u%s", key, v, unit);
 }
 
 void put(Text& t, const char* key, const Text& v) {
@@ -52,7 +48,7 @@ void put(Text& t, const char* key, const Text& v) {
     while (from < to && v[from] <= ' ') ++from;
     while (to > from && v[to - 1] <= ' ') --to;
     if (from == to) return;
-    put(t, key), t.push('"');
+    (void)t.fmt("%s\"", key);
     for (; from < to; ++from) t.push(v[from] >= ' ' && v[from] < 127 && v[from] != '"' ? v[from] : '?');
     t.push('"');
 }
@@ -121,9 +117,7 @@ const char* state(const Info& i, const Status& s) {
 
 void format(Text& t, uint32_t index, const Info& i, const Status& s) {
     const char *const rate = i.amps ? "mA" : "mW", *const capacity = i.amps ? "mAh" : "mWh";
-    put(t, "battery", index, "");
-    put(t, " state="), put(t, state(i, s));
-    if (s.critical) put(t, " critical=1");
+    (void)t.fmt("battery%u state=%s%s", index, state(i, s), s.critical ? " critical=1" : "");
     put(t, " percent=", percent(i, s), "");
     put(t, " minutes=", minutes(i, s), "");
     put(t, " rate=", s.rate, rate);
