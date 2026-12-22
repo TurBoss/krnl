@@ -19,7 +19,8 @@ inline uint64_t jit_batches = 0;
 
 // Farthest vertices in pixels beyond the edges of the target, whatever the client asks for: 1024 for filled polygons,
 // 1057 for lines (half of pipe::kMaxLineWidth and the shift of their ends more), 2049 for points (half of
-// pipe::kMaxPointSize and rounding). With targets of 2048 pixels, coordinates are within -2049 and 4097.
+// pipe::kMaxPointSize and rounding). With targets of 2048 pixels, coordinates are within -2049 and 4097. A device with
+// a smaller range sets FbDev::tnl_coord_min and tnl_coord_max: all three stay within it.
 constexpr float kGuard = 1024.0f, kLineReach = kGuard + gpu::pipe::kMaxLineWidth * 0.5f + 1.0f,
                 kPointReach = kGuard + gpu::pipe::kMaxPointSize * 0.5f + 1.0f;
 
