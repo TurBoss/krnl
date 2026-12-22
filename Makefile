@@ -2426,6 +2426,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_3dfx_voodoo_display.o \
 	$(USER_DIR)/fb_3dfx_voodoo_2d.o \
 	$(USER_DIR)/fb_3dfx_voodoo_3d.o \
+	$(USER_DIR)/fb_s3_savage.o \
+	$(USER_DIR)/fb_s3_savage_savage_display.o \
+	$(USER_DIR)/fb_s3_savage_savage_2d.o \
+	$(USER_DIR)/fb_s3_savage_savage_3d.o \
 	$(USER_DIR)/fb_parhelia.o \
 	$(USER_DIR)/fb_parhelia_parhelia_display.o \
 	$(USER_DIR)/fb_parhelia_parhelia_2d.o \
@@ -2653,6 +2657,14 @@ $(USER_DIR)/fb_3dfx.o: gpu/drivers/3dfx-voodoo/driver.cc $(VOODOO_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_3dfx_%.o: gpu/drivers/3dfx-voodoo/%.cc $(VOODOO_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+SAVAGE_HDRS := $(wildcard gpu/drivers/s3-savage/*.h gpu/drivers/s3-common/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/mode.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_s3_savage.o: gpu/drivers/s3-savage/driver.cc $(SAVAGE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_s3_savage_%.o: gpu/drivers/s3-savage/%.cc $(SAVAGE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
