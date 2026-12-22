@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 cd "$(dirname "$0")/../../../.." || exit 1
 mkdir -p objs/ffb-test
-make -s -C rivr -j3 build/librivr.a || exit 1 # also when the rivr pin moved
+. scripts/host-rivr.sh
 flags="-std=c++20 -O2 -g -Wall -Wextra -fno-rtti -Igpu/drivers/sun-ffb/test/shadow -Iinclude -Iuser -Igpu -Ii2c -I. -isystem rivr -isystem rivr/comp -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
 # the shared objects again when a source or header under them changed since the last build
 stamp=objs/ffb-test/.stamp
