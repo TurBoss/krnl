@@ -13,7 +13,7 @@ namespace usr {
 
 constexpr uint32_t fmt2d_bits(abi::Fmt2d f) {
     if (f == abi::Fmt2d::kA1) return 1;
-    if (f == abi::Fmt2d::kA8) return 8;
+    if (f == abi::Fmt2d::kA8 || f == abi::Fmt2d::kRgb332) return 8;
     return f <= abi::Fmt2d::kArgb4444 ? 16 : f <= abi::Fmt2d::kBgr888 ? 24 : 32;
 }
 constexpr uint32_t fmt2d_row(abi::Fmt2d f, uint32_t w) { return (w * fmt2d_bits(f) + 7) / 8; }
@@ -24,6 +24,7 @@ public:
     static constexpr uint32_t kMaxWords = (abi::kDrmShmMaxBytes - sizeof(abi::DrmReq)) / 4;
 
     uint32_t width = 0, height = 0, pitch = 0, caps = 0;
+    abi::Fmt2d fmt = abi::Fmt2d::kXrgb8888; // of the screen
     char driver[17]{};
 
     explicit Drm2d(abi::IoRing& ring) : ring_(ring) {}
@@ -43,6 +44,7 @@ public:
         abi::DrmResp r{};
         if (fd_ < 0 || call(q, r) != 0) return false;
         width = r.width, height = r.height, pitch = r.pitch, caps = r.caps;
+        if (r.shm_id && r.shm_id < static_cast<uint32_t>(abi::Fmt2d::kCount)) fmt = static_cast<abi::Fmt2d>(r.shm_id);
         for (uint32_t i = 0; i < 16; ++i) driver[i] = r.driver[i];
         return true;
     }

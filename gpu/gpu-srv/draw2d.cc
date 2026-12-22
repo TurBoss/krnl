@@ -143,11 +143,13 @@ pipe::Shader* program(fb::FbDev* dev, Context& c, bool vertex, uint32_t key, con
 // ---- surfaces as the pipe sees them ----
 
 bool is_bytes24(const Surf& s) { return s.info().bpp == 24; }
+bool is_rgb332(const Surf& s) { return s.info().bpp == 8 && s.info().r.bits; } // no GPU samples or renders it
 // Texels of the pipe format per row: packed 24-bit pixels and 1 bpp rows are addressed as bytes.
 uint32_t texels(const Fmt2dInfo& f, uint32_t w) { return f.bpp == 24 ? w * 3 : f.bpp == 1 ? (w + 7) / 8 : w; }
 
 bool target_ok(const fb::FbDev* dev, const Context& c, const Surf& d) {
-    if (dev->hw_lost || !dev->pipe_2d_pitch || !dev->pipe_draw || !(dev->pipe_cpu_upload || dev->pipe_write) || !d.v.in_vram)
+    if (dev->hw_lost || !dev->pipe_2d_pitch || !dev->pipe_draw || !(dev->pipe_cpu_upload || dev->pipe_write) || !d.v.in_vram ||
+        is_rgb332(d))
         return false;
     const uint32_t bytes = pipe::fmt_info(d.info().pipe).bytes, w = texels(d.info(), d.v.width);
     if ((!d.tiled() && (d.v.pitch % dev->pipe_2d_pitch || d.v.pitch % bytes)) || w > c.caps.max_tex_size || d.v.height > c.caps.max_tex_size)
@@ -269,6 +271,7 @@ bool sampled(fb::FbDev* dev, Context& c, Temp& temp, const Surf& s, const Region
              Sampled& out) {
     const Fmt2dInfo& f = s.info();
     const uint32_t bytes = pipe::fmt_info(f.pipe).bytes, w = texels(f, s.v.width), max = c.caps.max_tex_size;
+    if (is_rgb332(s)) return false;
     if (dev->pipe_tex_linear && s.v.in_vram && w <= max && s.v.height <= max &&
         (s.tiled() || (!(s.v.pitch % dev->pipe_2d_pitch) && !(s.v.pitch % bytes))) && !overlaps(s, r, d, dr)) {
         out.tex.fmt = f.pipe, out.tex.width = w, out.tex.height = s.v.height, out.tex.pitch = s.v.pitch;
@@ -667,16 +670,17 @@ Surf native(const BoView& v) {
 }
 
 bool is_8888(const Surf& s) { return s.info().bpp == 32 && s.info().r.bits == 8; }
-bool is_xrgb(const Surf& s) { return is_8888(s) && s.info().r.shift == 16; } // channel order of the mono hook
 
 // Not in system pages that the GPU reaches behind it: only pipe operations know those
 bool in_video_memory(const fb::FbDev* dev, const BoView& v) { return v.in_vram && (!dev->vram_bytes || v.vram < dev->vram_bytes); }
 
-// The 32-bit hooks address surfaces by VRAM offset and pixel pitch; a host GPU takes any surface with the
-// display's pitch for the front or back buffer.
+// The hooks of the screen's pixel size address surfaces by VRAM offset and pixel pitch; a host GPU takes any surface
+// with the display's pitch for the front or back buffer.
 bool hook_ok(const fb::FbDev* dev, const BoView& v) {
-    return in_video_memory(dev, v) && !(v.pitch & 3) && (!dev->pipe_2d_host || host_only(dev, v) || v.pitch / 4 != dev->width);
+    const uint32_t b = v.bpp >= 8 ? v.bpp / 8 : 1;
+    return in_video_memory(dev, v) && !(v.pitch % b) && (!dev->pipe_2d_host || host_only(dev, v) || v.pitch / b != dev->width);
 }
+bool screen_layout(const fb::FbDev* dev, const Surf& d) { return fmt2d_same_layout(d.fmt, dev->fmt); } // of the mono hook
 
 fb::ColorSurf color_of(const Surf& s) {
     if (s.tiled()) return s.v.color;
@@ -703,8 +707,8 @@ bool hw_fill(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w, 
     if (!d.v.in_vram) return false;
     if (d.tiled()) return engine_2d(dev, color_op(fb::ColorOpKind::kFill, x, y, w, h, px), d);
     const uint32_t bytes = d.info().bytes();
-    if (is_8888(d) && !(px >> 24) && dev->hw_fill_rect && hook_ok(dev, d.v) &&
-        dev->hw_fill_rect(dev, static_cast<uint32_t>(d.v.vram), d.v.pitch / 4, x, y, w, h, px))
+    if ((dev->bpp == 32 ? is_8888(d) && !(px >> 24) : d.info().bpp == dev->bpp) && dev->hw_fill_rect && hook_ok(dev, d.v) &&
+        dev->hw_fill_rect(dev, static_cast<uint32_t>(d.v.vram), d.v.pitch / bytes, x, y, w, h, px))
         return true;
     if (!dev->hw_fill_area || !in_video_memory(dev, d.v)) return false;
     if (bytes == 3) // grey levels are equal bytes
@@ -723,8 +727,8 @@ bool hw_copy(fb::FbDev* dev, const Surf& d, const Surf& s, uint32_t dx, uint32_t
         return engine_2d(dev, op, d, &s);
     }
     const uint32_t bytes = d.info().bytes();
-    if (bytes == 4 && d.v.pitch == s.v.pitch && dev->hw_blit_2d && hook_ok(dev, d.v) && hook_ok(dev, s.v) &&
-        dev->hw_blit_2d(dev, static_cast<uint32_t>(d.v.vram), static_cast<uint32_t>(s.v.vram), d.v.pitch / 4, dx, dy, sx,
+    if (d.info().bpp == dev->bpp && d.v.pitch == s.v.pitch && dev->hw_blit_2d && hook_ok(dev, d.v) && hook_ok(dev, s.v) &&
+        dev->hw_blit_2d(dev, static_cast<uint32_t>(d.v.vram), static_cast<uint32_t>(s.v.vram), d.v.pitch / bytes, dx, dy, sx,
                         sy, w, h))
         return true;
     if (!dev->hw_copy_area || !in_video_memory(dev, d.v) || !in_video_memory(dev, s.v)) return false;
@@ -865,7 +869,7 @@ int32_t blit_fmt(fb::FbDev* dev, const Surf& d, const Surf& s, uint32_t dx, uint
 // the 2D engine takes them, up to the first that it declines. How many are done.
 size_t text_mono_hook(fb::FbDev* dev, const Surf& d, const Surf& atlas, const Glyph* g, size_t n) {
     if (atlas.info().bpp != 1) return 0;
-    if (d.tiled() ? !dev->color_2d || (d.info().a.bits && !is_8888(d)) : !dev->hw_blit_mono1bpp || !is_xrgb(d) || !hook_ok(dev, d.v))
+    if (d.tiled() ? !dev->color_2d || (d.info().a.bits && !is_8888(d)) : !dev->hw_blit_mono1bpp || !screen_layout(dev, d) || !hook_ok(dev, d.v))
         return 0;
     if (atlas.v.in_vram) cpu_view(dev, atlas.v);
     constexpr uint32_t kMaxWidth = 512; // pixels per call, within the limits of every driver
@@ -899,8 +903,8 @@ size_t text_mono_hook(fb::FbDev* dev, const Surf& d, const Surf& atlas, const Gl
                 op.bits = bits.data(), op.bits_len = bits.size();
                 ok = engine_2d(dev, op, d);
             } else {
-                ok = dev->hw_blit_mono1bpp(dev, static_cast<uint32_t>(d.v.vram), d.v.pitch / 4, run.x, run.y, run.w, run.h,
-                                           run.fg & 0xffffffu, run.bg & 0xffffffu, bits.data(), bits.size());
+                ok = dev->hw_blit_mono1bpp(dev, static_cast<uint32_t>(d.v.vram), d.v.pitch / d.info().bytes(), run.x, run.y, run.w,
+                                           run.h, fmt2d_pack_rgb(dev->fmt, run.fg), fmt2d_pack_rgb(dev->fmt, run.bg), bits.data(), bits.size());
             }
         }
         if (ok) continue;
@@ -946,8 +950,9 @@ int32_t mono_1bpp(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_
         fb::ColorOp op = color_op(fb::ColorOpKind::kMono, x, y, w, h, fmt2d_pack_rgb(d.fmt, fg), fmt2d_pack_rgb(d.fmt, bg));
         op.bits = bits, op.bits_len = static_cast<size_t>(len);
         if (engine_2d(dev, op, d)) return ++g_2d_hw, 0;
-    } else if (is_xrgb(d) && dev->hw_blit_mono1bpp && hook_ok(dev, d.v) &&
-        dev->hw_blit_mono1bpp(dev, static_cast<uint32_t>(d.v.vram), d.v.pitch / 4, x, y, w, h, fg, bg, bits,
+    } else if (screen_layout(dev, d) && dev->hw_blit_mono1bpp && hook_ok(dev, d.v) &&
+        dev->hw_blit_mono1bpp(dev, static_cast<uint32_t>(d.v.vram), d.v.pitch / d.info().bytes(), x, y, w, h,
+                              fmt2d_pack_rgb(dev->fmt, fg), fmt2d_pack_rgb(dev->fmt, bg), bits,
                               static_cast<size_t>(len))) {
         return ++g_2d_hw, 0;
     }
@@ -1103,6 +1108,10 @@ int32_t cmd_text(fb::FbDev* dev, FileId file, const Args& a, uint32_t words) {
 
 int32_t clear_2d(fb::FbDev* dev, const BoView& d, uint32_t argb) {
     return d.fmt == Fmt2d::kNative ? 0 : fill_fmt(dev, native(d), 0, 0, d.width, d.height, argb, true);
+}
+
+int32_t fill_2d(fb::FbDev* dev, const BoView& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
+    return d.fmt == Fmt2d::kNative ? 0 : fill_fmt(dev, native(d), x, y, w, h, rgb);
 }
 
 int32_t blit_2d(fb::FbDev* dev, const BoView& d, const BoView& s, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,

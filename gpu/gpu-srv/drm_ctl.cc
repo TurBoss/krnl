@@ -34,9 +34,9 @@ void lost_watch(fb::FbDev* dev) {
     for (DrmClientCtx* c : g_drm_clients) c->pace = {};
     vram_reap(dev, true), gpusrv::pipe_reap(dev, true);
 }
-bool vram_mode_fits(fb::FbDev* dev, uint32_t w, uint32_t h, uint32_t bpp) {
+bool vram_mode_fits(fb::FbDev* dev, uint32_t w, uint32_t h, uint32_t depth) {
     if (!g_vram_heap_end || !w || !h) return true;
-    const uint64_t pitch = ((uint64_t{w} + 63u) & ~uint64_t{63}) * (bpp / 8u);
+    const uint64_t pitch = ((uint64_t{w} + 63u) & ~uint64_t{63}) * (fb::depth_bpp(depth) / 8u);
     const uint64_t need = (pitch * h + 4095u) & ~uint64_t{4095};
     if (dev->vram_low_end && need > dev->vram_low_end) return false;
     if (need <= g_vram_heap_base) return true;
@@ -47,6 +47,22 @@ bool vram_mode_fits(fb::FbDev* dev, uint32_t w, uint32_t h, uint32_t bpp) {
     for (const auto& r : g_retiring) {
         if (!r.sys && r.vram_off < need) return false;
     }
+    return true;
+}
+
+uint64_t mode_bytes(const fb::FbDev* dev, uint32_t w, uint32_t h) {
+    uint32_t bpp = 32;
+    for (uint32_t d : gpu::kDepths)
+        if (dev->depths & fb::depth_bit(d) && fb::depth_bpp(d) < bpp) bpp = fb::depth_bpp(d);
+    return uint64_t{w} * h * (bpp / 8u);
+}
+
+bool set_mode(fb::FbDev* dev, uint32_t w, uint32_t h, uint32_t depth) {
+    if (!depth) depth = dev->depth();
+    if (!dev->hw_set_mode || !(dev->depths & fb::depth_bit(depth)) || !vram_mode_fits(dev, w, h, depth) ||
+        !dev->hw_set_mode(dev, w, h, depth))
+        return false;
+    vram_mode_commit(dev);
     return true;
 }
 
@@ -622,6 +638,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
     if (op == abi::DrmOp::kGetResources) {
         resp.status = 0;
         resp.handle = g_active_crtc_handle;
+        resp.shm_id = static_cast<uint32_t>(dev->fmt);
         resp.size = static_cast<uint32_t>(vram_total(dev));
         resp.vram_off = static_cast<uint32_t>(gpusrv::SharedBufs::client_limit(dev) >> 20);
         resp.fence_seq = g_drm_fence_seq;
@@ -680,20 +697,20 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             cctx.last_resp = resp;
             return;
         }
+        const uint32_t depth = req.bpp ? req.bpp : dev->depth();
         if (req.width != 0 && req.height != 0 &&
-            (req.width != dev->width || req.height != dev->height) && dev->hw_set_mode) {
-            const uint32_t mbpp = req.bpp ? req.bpp : 32u;
-            if (!vram_mode_fits(dev, req.width, req.height, mbpp) || !dev->hw_set_mode(dev, req.width, req.height, mbpp)) {
+            (req.width != dev->width || req.height != dev->height || depth != dev->depth()) && dev->hw_set_mode) {
+            if (!set_mode(dev, req.width, req.height, depth)) {
                 resp.status = abi::kErrInval;
                 cctx.last_resp = resp;
                 return;
             }
-            vram_mode_commit(dev);
             resp.width = dev->width;
             resp.height = dev->height;
             resp.pitch = dev->pitch;
             resp.bpp = dev->bpp;
         }
+        resp.shm_id = static_cast<uint32_t>(dev->fmt);
         SurfaceView s{};
         bool perm_denied = false;
         if (resolve_surface(dev, req.handle, &s, cctx.file, &perm_denied, true)) {
@@ -997,7 +1014,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 fb::modes::EdidInfo ei{};
                 if (fb::modes::edid_parse(dev->edid_data, dev->edid_len, ei) && ei.valid) {
                     for (const fb::modes::ModeTiming& t : ei.modes) {
-                        const uint64_t need = static_cast<uint64_t>(t.hdisplay) * static_cast<uint64_t>(t.vdisplay) * 4u;
+                        const uint64_t need = mode_bytes(dev, t.hdisplay, t.vdisplay);
                         if (dev->vram_bytes == 0u || need <= dev->vram_bytes) push_unique(from_timing(t));
                     }
                 }
@@ -1008,7 +1025,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                     {1280u, 720u},  {1024u, 768u},  {800u, 600u},   {640u, 480u},
                 };
                 for (const auto& sm : kStdModes) {
-                    const uint64_t need = static_cast<uint64_t>(sm[0]) * static_cast<uint64_t>(sm[1]) * 4u;
+                    const uint64_t need = mode_bytes(dev, sm[0], sm[1]);
                     if (dev->vram_bytes != 0u && need > dev->vram_bytes) continue;
                     fb::modes::ModeTiming t{};
                     if (fb::modes::mode_dmt(sm[0], sm[1], 60u, false, t) ||
