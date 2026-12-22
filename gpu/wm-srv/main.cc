@@ -252,8 +252,8 @@ struct Compositor {
         // Double-buffered VRAM scanout BOs for tear-free Tier 2 compositing.
         if (drm->caps & abi::kDrmCapHwScanout) {
             const uint32_t flags = abi::kGemFlagVram | abi::kGemFlagScanout;
-            scan_bo[0] = drm->create(abi::Fmt2d::kXrgb8888, width, height, 0, flags);
-            scan_bo[1] = drm->create(abi::Fmt2d::kXrgb8888, width, height, 0, flags);
+            scan_bo[0] = drm->create(drm->fmt, width, height, 0, flags); // in the screen's format, so they flip
+            scan_bo[1] = drm->create(drm->fmt, width, height, 0, flags);
             if (scan_bo[0] && scan_bo[1]) {
                 double_buf = true;
             } else {
@@ -593,7 +593,7 @@ struct Compositor {
             const uint32_t bh = top.has_buf ? top.bo_h[top.active_slot] : 0u;
             const uint32_t bp = top.has_buf ? top.bo_pitch[top.active_slot] : 0u;
             const bool b_vram = top.has_buf && top.bo_vram[top.active_slot];
-            const bool pitch_ok = (drm->pitch == 0u) ? (bp == width * 4u) : (bp == drm->pitch);
+            const bool pitch_ok = (drm->pitch == 0u) ? (bp == usr::fmt2d_row(drm->fmt, width)) : (bp == drm->pitch);
             if ((top.flags & abi::kWmFlagFullscreen) != 0u &&
                 (top.flags & abi::kWmFlagOpaque) != 0u &&
                 top.x == 0 && top.y == 0 &&

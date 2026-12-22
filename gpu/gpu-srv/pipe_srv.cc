@@ -463,6 +463,7 @@ bool bo_mem(const fb::FbDev* dev, const BoView& v, uint64_t off, uint64_t size, 
 PipeFmt legacy_fmt(const BoView& v) {
     if (v.flags & abi::kGemFlagDepth24S8) return PipeFmt::kZ24UnormS8Uint;
     if (v.flags & abi::kGemFlagDepth) return PipeFmt::kZ16Unorm;
+    if (gpu::fmt2d_color(v.fmt) != PipeFmt::kNone) return gpu::fmt2d_color(v.fmt);
     if (v.bpp == 16)
         return v.tex_fmt == 2 ? PipeFmt::kB4G4R4A4Unorm : v.tex_fmt == 3 ? PipeFmt::kB5G5R5A1Unorm : PipeFmt::kB5G6R5Unorm;
     return v.bpp == 32 ? PipeFmt::kB8G8R8A8Unorm : PipeFmt::kNone;
@@ -494,7 +495,7 @@ bool surface(const fb::FbDev* dev, FileId file, uint32_t handle, bool depth, uin
         s.fmt = t.fmt, s.width = w, s.height = h, s.target = t.target, s.level = level, s.layer = layer;
         s.samples = t.samples;
         if (hw_mode(dev) && t.driver_layout) {
-            s.tex_width = t.width, s.tex_height = t.height, s.depth = t.depth, s.levels = t.levels;
+            s.tex_width = t.width, s.tex_height = t.height, s.depth = t.depth, s.levels = t.levels, s.use = t.use;
             if (!bo_mem(dev, v, 0, v.size, s.mem)) return false;
         } else if (hw_mode(dev) && t.driver_zs) {
             s.pitch = w * fi.bytes, s.driver_zs = true;
@@ -1426,7 +1427,7 @@ int32_t cpu_blit(fb::FbDev* dev, const pipe::Surface& ds, const pipe::Surface& s
         if (x0 >= x1 || y0 >= y1) return 1; // nothing to read or write
         t.box = {static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)};
         t.tex.fmt = s.fmt, t.tex.target = s.target, t.tex.width = s.tex_width, t.tex.height = s.tex_height;
-        t.tex.depth = s.depth, t.tex.levels = s.levels, t.tex.mem = s.mem, t.tex.driver_layout = true;
+        t.tex.depth = s.depth, t.tex.levels = s.levels, t.tex.mem = s.mem, t.tex.driver_layout = true, t.tex.use = s.use;
         t.s.width = t.box.w, t.s.height = t.box.h, t.s.pitch = t.box.w * pipe::fmt_info(s.fmt).bytes;
         if (!t.rows.resize(size_t{t.s.pitch} * t.box.h)) return static_cast<int>(abi::kErrNoMem);
         t.s.mem = {reinterpret_cast<uintptr_t>(t.rows.data()), t.rows.size()}, t.s.sample_stride = t.rows.size();

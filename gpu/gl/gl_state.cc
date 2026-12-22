@@ -1034,7 +1034,9 @@ void glGetIntegerv(GLenum pname, GLint* params) {
         if (type != GL_NONE) glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, att, q, params);
     } else if (pname == GL_RED_BITS || pname == GL_GREEN_BITS ||
                pname == GL_BLUE_BITS || pname == GL_ALPHA_BITS) {
-        params[0] = pname == GL_ALPHA_BITS && g.win_rgb ? 0 : 8;
+        const gpu::Fmt2dInfo& f = gpu::fmt2d(g.win_fmt == abi::Fmt2d::kNative ? abi::Fmt2d::kArgb8888 : g.win_fmt);
+        params[0] = pname == GL_RED_BITS ? f.r.bits : pname == GL_GREEN_BITS ? f.g.bits : pname == GL_BLUE_BITS ? f.b.bits
+                  : g.win_rgb ? 0 : f.a.bits;
     } else if (pname == GL_DEPTH_BITS) {
         params[0] = (g.z_is_24s8 || has_glsl(g)) ? 24 : 16;
     } else if (pname == GL_STENCIL_BITS) {
