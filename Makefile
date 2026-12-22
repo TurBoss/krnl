@@ -2575,6 +2575,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_laguna_laguna_2d.o \
 	$(USER_DIR)/fb_laguna_laguna_tex.o \
 	$(USER_DIR)/fb_laguna_laguna_3d.o \
+	$(USER_DIR)/fb_lynx3d.o \
+	$(USER_DIR)/fb_lynx3d_lynx3d_display.o \
+	$(USER_DIR)/fb_lynx3d_lynx3d_2d.o \
+	$(USER_DIR)/fb_lynx3d_lynx3d_3d.o \
 	$(USER_DIR)/fb_common_agp.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -3022,6 +3026,14 @@ $(USER_DIR)/fb_laguna.o: gpu/drivers/cirrus-laguna/driver.cc $(LAGUNA_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_laguna_%.o: gpu/drivers/cirrus-laguna/%.cc $(LAGUNA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+LYNX3D_HDRS := $(wildcard gpu/drivers/smi-lynx3d/*.h) gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/fixed_util.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h gpu/drivers/common/mode.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_lynx3d.o: gpu/drivers/smi-lynx3d/driver.cc $(LYNX3D_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_lynx3d_%.o: gpu/drivers/smi-lynx3d/%.cc $(LYNX3D_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
