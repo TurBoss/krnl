@@ -638,8 +638,9 @@ struct PipeCaps {
     uint32_t max_tess_total_vec4s; // control shader outputs of all vertices and of the patch
     uint32_t max_gfx_images;       // kPipeSetImage slots of each graphics stage
     uint32_t max_vertex_streams;   // of geometry shaders, stream output and primitive queries; 0 = only stream 0
+    uint32_t stencil_bits;         // of every stencil buffer the pipe draws, whatever its format; 0 = 8
 };
-static_assert(sizeof(PipeCaps) == 296);
+static_assert(sizeof(PipeCaps) == 300);
 
 constexpr uint32_t kPipeCapsFixed = 1u << 0; // DrmOp::kPipeCaps: the client can drive PipeLevel::kFixed
 

@@ -16,6 +16,9 @@ libGL, Vulkan --> pipe commands --> gpu-srv --> cards with shaders:    driver
 `PipeCaps::level` is `PipeLevel::kFixed` for a card without shaders. libGL then offers the GL 1.x version and the
 extensions whose features the card reports, and no GLSL. The caps have masks for it: texture environment modes, blend
 factors and equations, stencil operations, wrap modes and `kPipeFixed*` flags; formats are in `DrmOp::kFormatCaps`.
+`PipeCaps::stencil_bits` is for hardware with fewer stencil planes than its depth/stencil formats have (the Elite3D
+has 4 under `kZ24UnormS8Uint`): libGL reports them as `GL_STENCIL_BITS` and in the stencil size queries, and clamps
+stencil references to them.
 A client gets this level only when it asks with `kPipeCapsFixed` in `DrmOp::kPipeCaps`. For all others such a card has
 `PipeLevel::kNone`, and gpu-srv refuses their pipe commands.
 
