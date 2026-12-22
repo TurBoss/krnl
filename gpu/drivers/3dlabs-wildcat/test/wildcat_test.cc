@@ -435,6 +435,37 @@ void test_cursor() {
     check(b.hw_cursor_move(&b, 100, 200, false) && g_card.cursor_pos == kCursorHide, "hidden");
 }
 
+// An EDID 1.3 block with the preferred detailed timing 1152x864 at 75 Hz (108 MHz, VESA)
+std::vector<uint8_t> edid_1152() {
+    std::vector<uint8_t> e(128, 0);
+    const uint8_t hdr[8] = {0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0};
+    memcpy(e.data(), hdr, 8);
+    e[18] = 1, e[19] = 3, e[20] = 0x0e, e[24] = 0x0a;
+    const uint32_t clk = 10800, ha = 1152, hb = 448, va = 864, vb = 36, hso = 64, hsw = 128, vso = 1, vsw = 3;
+    uint8_t* d = e.data() + 54;
+    d[0] = clk & 0xff, d[1] = clk >> 8, d[2] = ha & 0xff, d[3] = hb & 0xff, d[4] = (ha >> 8) << 4 | hb >> 8;
+    d[5] = va & 0xff, d[6] = vb & 0xff, d[7] = (va >> 8) << 4 | vb >> 8, d[8] = hso, d[9] = hsw, d[10] = vso << 4 | vsw;
+    d[17] = 0x1e;
+    uint8_t sum = 0;
+    for (uint32_t i = 0; i < 127; ++i) sum += e[i];
+    e[127] = static_cast<uint8_t>(-sum);
+    return e;
+}
+
+// The monitor's preferred mode through DDC
+void test_edid() {
+    g_where = "EDID";
+    emu::DdcSlave mon;
+    mon.edid = edid_1152();
+    g_card.ddc = &mon;
+    Dev& d = g_d;
+    check(start_display(d), "start_display");
+    check(d.base.edid_len == 128 && d.base.edid_data && !memcmp(d.base.edid_data, mon.edid.data(), 128), "EDID read");
+    check(d.base.width == 1152 && d.base.height == 864 && g_card.width() == 1152, "preferred mode, %ux%u", d.base.width, d.base.height);
+    check((g_card.read(kDdc0) & 3) == 3, "lines released");
+    g_card.ddc = nullptr;
+}
+
 void test_place() {
     g_where = "placement";
     Dev& d = g_d;
@@ -476,6 +507,8 @@ int main(int argc, char** argv) {
         test_place();
         test_mode(1024, 768);
         test_2d(rounds / 4, seed + 1);
+        test_edid();
+        test_2d(rounds / 4, seed + 2);
     }
     printf("WILDCAT TEST %s (%u checks, %u failed)\n", g_failed ? "FAIL" : "PASS", g_checks, g_failed);
     return g_failed ? 1 : 0;

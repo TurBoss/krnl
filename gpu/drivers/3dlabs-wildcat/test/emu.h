@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "drivers/common/test/ddc_eeprom.h"
+
 #include <cstdint>
 #include <algorithm>
 #include <cstdio>
@@ -27,6 +29,7 @@ struct Wildcat {
     std::map<uint32_t, uint32_t> unit_reg[8];
     uint8_t cfg[0x50] = {};
     bool running = true; // firmware brought the board up
+    DdcSlave* ddc = nullptr; // the monitor on head 0: 0x31b0 SDA out bit 0, SCL out bit 1, SDA in bit 2
 
     // FIFO
     std::vector<uint32_t> pending;  // words of the packet being collected
@@ -95,6 +98,7 @@ struct Wildcat {
             case 0x3008: return reg[off] | 0x2000000;
             case 0x3190: return reg[off] & ~3u;
             case 0x8044: return reg[off] | 4;
+            case 0x31b0: return (reg[off] & ~4u) | (!ddc || ddc->line_sda() ? 4u : 0u);
         }
         if (off >= 0x8000 && off < 0x8400 && off != 0x8040) {
             const uint32_t u = read_unit();
@@ -122,6 +126,7 @@ struct Wildcat {
             reg[off] = v;
             return;
         }
+        if (off == 0x31b0 && ddc) ddc->update(v & 2, v & 1);
         if (off == 0x3018) {
             readback_bytes = v;
             return;
