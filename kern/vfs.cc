@@ -982,6 +982,12 @@ void dt_list_dir(const hal::fdt::FdtView& fdt, uint32_t node_off, kern::String& 
     }
 }
 
+bool has_iommu() {
+    if (!g_hal || !g_hal->iommu_status) return false;
+    hal::IommuStatus st{};
+    return g_hal->iommu_status(&st) && st.units > 0;
+}
+
 int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len, bool for_open, BuiltinEntry& out) {
     auto found = [&](FdKind kind, uint32_t fid = 0, uint32_t service = 0) -> int32_t {
         out.kind = kind;
@@ -1196,7 +1202,7 @@ int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len,
         return found(FdKind::kDevBusAttr, aid, key);
     }
     if (str_eq(resolved, resolved_len, "/dev/iommu")) {
-        return found(FdKind::kDevIommu);
+        return has_iommu() ? found(FdKind::kDevIommu) : abi::kErrNoEnt;
     }
     if (str_eq(resolved, resolved_len, "/dev/time")) {
         return found(FdKind::kDevTime);
@@ -3109,7 +3115,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             list_svc_prefix("/dev", 4);
             add_unique("bus", 3, true);
             add_unique("cpu", 3, true);
-            add_unique("iommu", 5, false);
+            if (has_iommu()) add_unique("iommu", 5, false);
             add_unique("ticks", 5, false);
             add_unique("time", 4, false);
             add_unique("klog", 4, false);
