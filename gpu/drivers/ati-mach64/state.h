@@ -114,15 +114,6 @@ inline uint32_t blend_dst(abi::PipeBlendFactor f) {
     return i < 10 ? kDst[i] : 0xffu;
 }
 
-// --- Texture layout: levels at multiples of 32 bytes, rows with a pitch of their width (Mesa mach64SetTexImages) ---
-
-inline uint32_t level_dim(uint32_t d, uint32_t l) { return d >> l ? d >> l : 1u; }
-inline uint32_t level_offset(const pipe::Texture& t, uint32_t l) {
-    const uint32_t cpp = pipe::fmt_info(t.fmt).bytes;
-    uint32_t o = 0;
-    for (uint32_t i = 0; i < l; ++i) o += align_to(level_dim(t.width, i) * level_dim(t.height, i) * cpp, 32u);
-    return o;
-}
 inline bool texture_ok(const pipe::Texture& t) {
     const bool flat = t.target == PipeTexTarget::k2D || t.target == PipeTexTarget::k1D;
     return flat && t.depth == 1 && t.samples <= 1 && tex_format(t.fmt) && pow2(t.width) && pow2(t.height) &&
