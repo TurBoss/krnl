@@ -172,7 +172,7 @@ void test_cursor() {
     check(b.hw_cursor_move(&b, 0, 0, false) && g_emu.vc3[0x1d] == 0, "cursor off");
 }
 
-// A frame in host memory shown: through the buffer not shown, then the screen again without a transfer
+// A frame in host memory shown through the buffer not shown, again without a transfer; the screen after a wait: loaded again
 void test_scanout() {
     open_board();
     g_where = "scanout";
@@ -186,7 +186,8 @@ void test_scanout() {
     for (uint32_t i = 0; i < 1280 * 1024; ++i) bad += g_emu.fb[1][i] != board_of(abi::rd_le32(&frame[i * 4]) & 0xffffff);
     check(!bad, "frame: %u pixels differ", bad);
     const uint64_t up = g_emu.uploads;
-    check(b.hw_set_scanout(&b, 0, true) && g_emu.shown() == 0 && g_emu.uploads == up, "screen shown again without a transfer");
+    check(b.hw_set_scanout(&b, at, true) && g_emu.shown() == 1 && g_emu.uploads == up, "frame shown again without a transfer");
+    check(b.hw_set_scanout(&b, 0, true) && g_emu.shown() == 0 && g_emu.uploads > up, "screen loaded again after the CPU's write");
     check(b.hw_fill_rect(&b, 0, 1280, 10, 10, 20, 20, 0x123456) && g_emu.fb[0][15 * 1280 + 15] == board_of(0x123456), "screen fill on the board");
     g_rig.finish();
     check(abi::rd_le32(&g_host[(15 * 1280 + 15) * 4]) == 0xff123456 || (abi::rd_le32(&g_host[(15 * 1280 + 15) * 4]) & 0xffffff) == 0x123456, "the fill reaches host memory");
@@ -202,7 +203,10 @@ void test_color(uint32_t rounds) {
         check(b.color_layout(&b, s[i]) && s[i].tiling == 1 && s[i].shows, "colour layout %u", i);
         s[i].vram_off = (2u + 6u * i) << 20;
     }
-    std::vector<uint32_t> ref[2] = {std::vector<uint32_t>(1280 * 1024, 0), std::vector<uint32_t>(1280 * 1024, 0)};
+    // the board keeps no alpha: opaque pixels before
+    std::vector<uint32_t> ref[2] = {std::vector<uint32_t>(1280 * 1024), std::vector<uint32_t>(1280 * 1024)};
+    for (uint32_t k = 0; k < 2; ++k)
+        for (uint32_t i = 0; i < 1280 * 1024; ++i) ref[k][i] = rnd(~0u) | 0xff000000u, abi::wr_le32(&g_host[s[k].vram_off + i * 4], ref[k][i]);
     for (uint32_t round = 0; round < rounds; ++round) {
         const uint32_t k = rnd(2), op = rnd(3), w = 8 * (1 + rnd(40)), h = 1 + rnd(60), x = rnd(1280 - w), y = rnd(1024 - h);
         g_where = "colour op " + std::to_string(op);

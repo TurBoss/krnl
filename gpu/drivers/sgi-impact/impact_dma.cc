@@ -269,9 +269,10 @@ uint32_t to_board(PipeFmt fmt, const uint8_t* px) {
     return abi::cpu_to_be32(r | g << 8 | b << 16);
 }
 
-void from_board(PipeFmt fmt, uint32_t word, uint8_t* px) {
+void from_board(PipeFmt fmt, uint32_t word, uint8_t* px, bool keep_x) {
     const uint32_t v = abi::be32_to_cpu(word), r = v & 0xff, g = v >> 8 & 0xff, b = v >> 16 & 0xff;
-    const uint32_t out = 0xff000000u | (fmt == PipeFmt::kR8G8B8A8Unorm ? b << 16 | g << 8 | r : r << 16 | g << 8 | b);
+    const uint32_t x = keep_x ? uint32_t{px[3]} << 24 : 0xff000000u;
+    const uint32_t out = x | (fmt == PipeFmt::kR8G8B8A8Unorm ? b << 16 | g << 8 | r : r << 16 | g << 8 | b);
     const uint32_t le = abi::cpu_to_le32(out);
     __builtin_memcpy(px, &le, 4);
 }
@@ -298,7 +299,7 @@ bool put_rect(ImpactDev* d, const uint8_t* src, uint32_t pitch, PipeFmt fmt, uin
     return true;
 }
 
-bool get_rect(ImpactDev* d, uint8_t* dst, uint32_t pitch, PipeFmt fmt, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t buf) {
+bool get_rect(ImpactDev* d, uint8_t* dst, uint32_t pitch, PipeFmt fmt, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t buf, bool keep_x) {
     const uint32_t row = (w * 4 + 7) & ~7u, rows = d->pool.bytes / row;
     if (!rows) return false;
     for (uint32_t done = 0; done < h;) {
@@ -310,7 +311,7 @@ bool get_rect(ImpactDev* d, uint8_t* dst, uint32_t pitch, PipeFmt fmt, uint32_t 
         for (uint32_t i = 0; i < n; ++i) {
             const auto* s = reinterpret_cast<const uint32_t*>(d->pool.va + size_t{i} * row);
             uint8_t* o = dst + size_t{done + i} * pitch;
-            for (uint32_t k = 0; k < w; ++k) from_board(fmt, s[k], o + k * 4);
+            for (uint32_t k = 0; k < w; ++k) from_board(fmt, s[k], o + k * 4, keep_x);
         }
         done += n;
     }

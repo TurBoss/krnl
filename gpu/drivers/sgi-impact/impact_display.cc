@@ -198,7 +198,6 @@ bool display_init(ImpactDev* d) {
     cmap_init(d);
     if (d->chip->ddc && ddc_read_edid(d, d->edid) && d->edid.size() >= 128) {
         d->base.edid_data = d->edid.data(), d->base.edid_len = d->edid.size();
-        d->edid_dpms = d->edid[0x18] & 0x20;
     }
     return !d->hung;
 }

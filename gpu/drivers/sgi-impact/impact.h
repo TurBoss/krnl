@@ -196,9 +196,10 @@ bool upload(ImpactDev* d, uint32_t sel, const HostRect& r, uint32_t bank);
 bool readback(ImpactDev* d, uint32_t sel, const HostRect& r, uint32_t bank);
 // Pixels of a surface format to board words and back, through the staging pool
 bool put_rect(ImpactDev* d, const uint8_t* src, uint32_t pitch, PipeFmt fmt, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bank);
-bool get_rect(ImpactDev* d, uint8_t* dst, uint32_t pitch, PipeFmt fmt, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bank);
+// keep_x: the board has no fourth byte, the one in host memory stays (X8 of linear 2D surfaces); else 0xff
+bool get_rect(ImpactDev* d, uint8_t* dst, uint32_t pitch, PipeFmt fmt, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bank, bool keep_x = false);
 uint32_t to_board(PipeFmt fmt, const uint8_t* px);
-void from_board(PipeFmt fmt, uint32_t word, uint8_t* px);
+void from_board(PipeFmt fmt, uint32_t word, uint8_t* px, bool keep_x = false);
 uint32_t bank_drb(const ImpactDev* d, uint32_t bank);
 // PP1 buffer field of TrueColor 24: the first buffer 0x4000, the second 0x4000 << 2
 inline uint32_t buf_field(uint32_t bank) { return kPp1BufFirst << (bank ? 2 : 0); }
@@ -230,6 +231,7 @@ void prom_mode(const ImpactDev* d, abi::DrmModeInfo& m);
 bool hw_set_mode_hook(FbDev* self, uint32_t width, uint32_t height, uint32_t depth);
 void hw_get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out);
 bool ddc_read_edid(ImpactDev* d, gpu::Vec<uint8_t>& out);
+bool mode_boot_timing(ImpactDev* d); // the timing of the boot after a board reset, mode_set stays false
 
 // 2D and the frame buffer slots (impact_2d.cc)
 uint8_t* host(ImpactDev* d, uint64_t off);
@@ -245,6 +247,7 @@ bool slot_flush(ImpactDev* d, uint32_t i);
 void slots_sync(ImpactDev* d);
 void slots_forget(ImpactDev* d, uint64_t off, uint64_t bytes);
 void slots_wrote(ImpactDev* d, uint64_t off, uint64_t bytes);
+bool slots_reset(ImpactDev* d); // after a mode set: the screen alone, in buffer 0 and shown
 void init_2d(FbDev& b);
 
 } // namespace fb::impact

@@ -34,7 +34,7 @@ bool store(ImpactDev* d, uint32_t i, uint32_t x0, uint32_t x1, uint32_t ty) {
     const Slot& s = d->slot[i];
     const uint32_t y0 = ty * kTileH, y1 = y0 + kTileH < s.h ? y0 + kTileH : s.h;
     x1 = x1 < s.w ? x1 : s.w;
-    return get_rect(d, host(d, s.off + uint64_t{y0} * s.pitch + x0 * 4u), s.pitch, s.fmt, x0, y0, x1 - x0, y1 - y0, i);
+    return get_rect(d, host(d, s.off + uint64_t{y0} * s.pitch + x0 * 4u), s.pitch, s.fmt, x0, y0, x1 - x0, y1 - y0, i, !s.tiled);
 }
 
 // The rows of [off, off + bytes) inside slot s, false: none
@@ -44,6 +44,27 @@ bool rows_of(const Slot& s, uint64_t off, uint64_t bytes, uint32_t& y0, uint32_t
     const uint64_t a = off > s.off ? off - s.off : 0, b = off + bytes < end ? off + bytes - s.off : end - s.off;
     y0 = static_cast<uint32_t>(a / s.pitch), y1 = static_cast<uint32_t>((b + s.pitch - 1) / s.pitch);
     return true;
+}
+
+// The X byte of linear 2D pixels lives in host memory only: 0 for drawn ones, copied with the pixels
+void x_set(ImpactDev* d, uint64_t off, uint32_t pitch, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    for (uint32_t r = 0; r < h; ++r) {
+        uint8_t* p = host(d, off + uint64_t{y + r} * pitch + x * 4u) + 3;
+        for (uint32_t k = 0; k < w; ++k) p[k * 4] = 0;
+    }
+}
+
+void x_copy(ImpactDev* d, uint64_t dst, uint64_t src, uint32_t pitch, uint32_t spitch, uint32_t w, uint32_t h) {
+    const bool back = dst > src;
+    for (uint32_t i = 0; i < h; ++i) {
+        const uint32_t r = back ? h - 1 - i : i;
+        uint8_t* o = host(d, dst + uint64_t{r} * pitch) + 3;
+        const uint8_t* p = host(d, src + uint64_t{r} * spitch) + 3;
+        for (uint32_t j = 0; j < w; ++j) {
+            const uint32_t k = back ? w - 1 - j : j;
+            o[k * 4] = p[k * 4];
+        }
+    }
 }
 } // namespace
 
@@ -117,6 +138,14 @@ int32_t slot_of(ImpactDev* d, uint64_t off, uint32_t pitch, PipeFmt fmt, bool cl
     const uint64_t fit = (d->base.vram_bytes - off) / pitch;
     if (!w) w = pitch / 4 < d->width ? pitch / 4 : d->width, h = fit < d->height ? static_cast<uint32_t>(fit) : d->height;
     if (w > d->width || h > d->height || h > fit || w > pitch / 4) return -1;
+    // other views of these bytes go to host memory and load again
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t y0, y1;
+        if (d->slot[i].used && rows_of(d->slot[i], off, uint64_t{pitch} * h, y0, y1)) {
+            if (!slot_flush(d, i)) return -1;
+            for (uint8_t& t : d->slot[i].tile) t = 0;
+        }
+    }
     int32_t v = -1;
     for (uint32_t i = 0; i < n; ++i) {
         const Slot& s = d->slot[i];
@@ -220,6 +249,14 @@ void slots_wrote(ImpactDev* d, uint64_t off, uint64_t bytes) {
     }
 }
 
+bool slots_reset(ImpactDev* d) {
+    for (Slot& s : d->slot) s.used = false;
+    const uint32_t pitch = d->width * 4;
+    if (slot_of(d, 0, pitch, kScreenFmt, true, false, d->width, d->height) != 0 || !slot_need(d, 0, 0, 0, d->width, d->height, false)) return false;
+    show_bank(d, 0);
+    return !d->hung;
+}
+
 namespace {
 
 // The slot of a linear 2D surface of the screen's pixels, with the rectangle on the board
@@ -233,7 +270,9 @@ int32_t linear_slot(ImpactDev* d, uint32_t off, uint32_t pitch_px, uint32_t x, u
 bool hw_fill_rect_hook(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     ImpactDev* d = dev_of(self);
     const int32_t i = linear_slot(d, off, pitch_px, x, y, w, h, true);
-    return i >= 0 && fill_rect(d, static_cast<uint32_t>(i), x, y, w, h, board_rgb(rgb));
+    if (i < 0) return false;
+    x_set(d, off, pitch_px * 4, x, y, w, h);
+    return fill_rect(d, static_cast<uint32_t>(i), x, y, w, h, board_rgb(rgb));
 }
 
 bool hw_blit_mono_hook(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t fg,
@@ -241,7 +280,9 @@ bool hw_blit_mono_hook(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t x,
     ImpactDev* d = dev_of(self);
     if ((w & 7) || size_t{w / 8} * h > bits_len) return false;
     const int32_t i = linear_slot(d, off, pitch_px, x, y, w, h, true);
-    return i >= 0 && mono_rect(d, static_cast<uint32_t>(i), x, y, w, h, board_rgb(fg), board_rgb(bg), bits, w / 8);
+    if (i < 0) return false;
+    x_set(d, off, pitch_px * 4, x, y, w, h);
+    return mono_rect(d, static_cast<uint32_t>(i), x, y, w, h, board_rgb(fg), board_rgb(bg), bits, w / 8);
 }
 
 // From a slot: through the staging pool; from host memory, which is current after the wait gpu-srv did: an upload
@@ -266,6 +307,7 @@ bool hw_blit_2d_hook(FbDev* self, uint32_t dst, uint32_t src, uint32_t pitch_px,
     const uint32_t pitch = pitch_px * 4;
     const int32_t di = d->hung ? -1 : slot_of(d, dst, pitch, kScreenFmt, true);
     if (di < 0 || dx + w > d->slot[di].w || dy + h > d->slot[di].h) return false;
+    x_copy(d, dst + uint64_t{dy} * pitch + dx * 4u, src + uint64_t{sy} * pitch + sx * 4u, pitch, pitch, w, h);
     return copy_in(d, static_cast<uint32_t>(di), dx, dy, src, pitch, kScreenFmt, false, sx, sy, w, h);
 }
 
