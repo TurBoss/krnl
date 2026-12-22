@@ -15,8 +15,8 @@ void vram_reap(fb::FbDev* dev, bool all) {
     for (; n < g_retiring.size(); ++n) {
         const Retiring r = g_retiring[n];
         if (!gpusrv::token_passed(dev, r.token, all)) break;
-        if (dev->hw_vram_free) dev->hw_vram_free(dev, r.vram_off, r.alloc_sz);
-        gpu_release(dev, r.alloc, r.alloc_sz, r.sys, r.shared);
+        if (dev->hw_vram_free && !r.keyed) dev->hw_vram_free(dev, r.vram_off, r.alloc_sz);
+        gpu_release(dev, r.alloc, r.alloc_sz, r.sys, r.shared, r.keyed);
     }
     g_shared.reap(*g_ring, dev);
     if (!n) return;
@@ -42,10 +42,10 @@ bool vram_mode_fits(fb::FbDev* dev, uint32_t w, uint32_t h, uint32_t depth) {
     if (need <= g_vram_heap_base) return true;
     if (g_retiring.size()) vram_reap(dev, true);
     for (const GemBo& bo : g_gem_bos) {
-        if (bo.used && bo.in_vram && !bo.sys && bo.alloc_sz && bo.vram_off < need) return false; // aliases of the screen move with it
+        if (bo.used && bo.in_vram && !bo.sys && !bo.keyed && bo.alloc_sz && bo.vram_off < need) return false; // aliases of the screen move with it
     }
     for (const auto& r : g_retiring) {
-        if (!r.sys && r.vram_off < need) return false;
+        if (!r.sys && !r.keyed && r.vram_off < need) return false;
     }
     return true;
 }
@@ -81,8 +81,8 @@ bool vram_take(fb::FbDev* dev, uint64_t bytes, uint64_t align, uint64_t& off) {
     const uint64_t start = dev->vram_heap_start > dev->fb_bytes ? dev->vram_heap_start : dev->fb_bytes;
     const uint64_t base = (start + 4095u) & ~uint64_t{4095};
     // The heap must never hand an unmapped optional slot to a general BO.
-    // A driver that places BOs itself owns all of video memory
-    const uint64_t total = dev->hw_bo_place ? base : dev->hw_scanout_frame ? base + dev->scanout_count * dev->scanout_span : vram_total(dev);
+    // A driver that places all BOs itself owns all of video memory
+    const uint64_t total = dev->hw_bo_place && (dev->bo_place_kinds & fb::kBoPlaceAll) == fb::kBoPlaceAll ? base : dev->hw_scanout_frame ? base + dev->scanout_count * dev->scanout_span : vram_total(dev);
     if (!g_vram_heap_end) {
         g_vram_heap_base = base;
         g_vram_heap_end = base;
@@ -422,8 +422,13 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             return false;
         };
         for (const GemBo& o : g_gem_bos) front_taken |= o.used && o.in_vram && !o.alloc_sz;
-        // the driver's placement replaces the heap: at its offset, or system memory
-        const bool heap = !dev->hw_bo_place;
+        // the driver's placement replaces the heap for its kinds: at its offset, or system memory
+        const bool tex_layout = pipe_bo && tex.driver_layout && (dev->bo_place_kinds >> static_cast<uint32_t>(fb::BoKind::kTexLayout) & 1u);
+        const fb::BoKind kind = depth ? fb::BoKind::kDepth : plain_color ? fb::BoKind::kColor
+                              : !(req.flags & abi::kGemFlagTexture) ? fb::BoKind::kLinear
+                              : tex_layout ? fb::BoKind::kTexLayout : fb::BoKind::kTexture;
+        const bool heap = !dev->hw_bo_place || !(dev->bo_place_kinds >> static_cast<uint32_t>(kind) & 1u);
+        const bool keyed = kind == fb::BoKind::kTexLayout;
         const auto with_layout = [&](uint64_t a) { return layout_align > 4096u && layout_align > a ? layout_align : a; };
         bool asked = false;
         const auto color_align = [&] {
@@ -433,8 +438,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             if (heap || asked || !want_vram || (dev->scanout_dma && !spare) || !g_placed.reserve(g_placed.size() + 1)) return false;
             asked = true;
             fb::BoPlace q;
-            q.kind = depth ? fb::BoKind::kDepth : c || plain_color ? fb::BoKind::kColor
-                   : (req.flags & abi::kGemFlagTexture) ? fb::BoKind::kTexture : fb::BoKind::kLinear;
+            q.kind = c && !depth ? fb::BoKind::kColor : kind, q.tex = keyed ? &tex : nullptr;
             q.width = w, q.height = h, q.pitch = c ? c->pitch : pitch, q.use = bo.use, q.scanout = flippable, q.color = c;
             q.bytes = c ? (c->bytes + 4095u) & ~uint64_t{4095} : allocation;
             q.align = c ? color_align() : with_layout(flippable ? dev->scanout_align : 4096u);
@@ -443,7 +447,8 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
                 if (dev->hw_bo_unplace) dev->hw_bo_unplace(dev, off, q.bytes);
                 return false;
             }
-            (void)g_placed.push({off, q.bytes});
+            (void)g_placed.push({off, q.bytes, keyed});
+            bo.keyed = keyed;
             return true;
         };
         // zs_high: depth/stencil from the GPU-only heap, after the driver's placement
@@ -477,7 +482,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             bo.in_vram = true, bo.alloc = off, bo.alloc_sz = allocation, bo.vram_off = off;
             if (is_2d) bo.flags |= abi::kGemFlagVram;
             // No data from the previous owner; drivers may also round reads up within the 4 KiB allocation.
-            gpusrv::vram_zero(dev, off, allocation);
+            if (!bo.keyed) gpusrv::vram_zero(dev, off, allocation); // a placed texture comes back cleared
         } else if (plain_color && !(req.flags & abi::kGemFlagScanout) && color_sys_take(ring, dev, fmt, w, h, req.x, color, off)) {
             place_color(), bo.sys = true, warn_full(bo.alloc_sz);
         } else if (uint8_t* cpu = nullptr; want_vram && (pipe_bo || depth || (plain_color && !(req.flags & abi::kGemFlagScanout))) &&
@@ -499,7 +504,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
             if (!warned) warned = true, warn_bo_alloc(ring, "BO allocation failed:", aligned);
             return;
         }
-        if (bo.in_vram && !bo.sys && !bo.high && !bo.color.tiling) {
+        if (bo.in_vram && !bo.sys && !bo.high && !bo.keyed && !bo.color.tiling) {
             bo.pixels = dev->pixels + bo.vram_off / 4u;
         }
     } else {
@@ -523,7 +528,7 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
     bo_account(bo, true);
     resp.status = 0;
     resp.handle = bo.handle, resp.width = bo.width, resp.height = bo.height, resp.pitch = bo.pitch, resp.bpp = bo.bpp;
-    resp.size = bo.size, resp.shm_id = bo.shm_id, resp.vram_off = bo.in_vram && !bo.sys && !bo.high ? static_cast<uint32_t>(bo.vram_off) : 0u;
+    resp.size = bo.size, resp.shm_id = bo.shm_id, resp.vram_off = bo.in_vram && !bo.sys && !bo.high && !bo.keyed ? static_cast<uint32_t>(bo.vram_off) : 0u;
 }
 
 int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32_t handle) {
@@ -553,21 +558,23 @@ int32_t gem_close(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file, uint32
         bool deferred = false;
         if (bo.in_vram && bo.alloc_sz && (dev->hw_lost || (dev->hw_fence && dev->hw_fence_passed)))
             if (const uint64_t token = dev->hw_lost ? gpusrv::kHeldToken : dev->hw_fence(dev))
-                deferred = g_retiring.push({bo.alloc, bo.alloc_sz, token, bo.vram_off, bo.sys, bo.shared ? bo.shm_id : 0u});
+                deferred = g_retiring.push({bo.alloc, bo.alloc_sz, token, bo.vram_off, bo.sys, bo.shared ? bo.shm_id : 0u, bo.keyed});
         const bool kept = !deferred && bo.in_vram && dev->hw_lost; // no memory to hold it: stays taken
         if (kept) {
+        } else if (!deferred && bo.keyed) {
+            gpusrv::gpu_wait_idle(dev); // hw_bo_unplace frees the texture, not a range
         } else if (!deferred && bo.in_vram && dev->hw_vram_retire) {
             dev->hw_vram_retire(dev, bo.vram_off, vbytes);
         } else if (!deferred && bo.in_vram) {
             gpusrv::gpu_wait_idle(dev);
             if (dev->hw_vram_free) dev->hw_vram_free(dev, bo.vram_off, vbytes);
         }
-        if (!bo.high && dev->pipe_discard_host) dev->pipe_discard_host(dev, reinterpret_cast<uintptr_t>(bo.pixels), bo.size);
+        if (!bo.high && !bo.keyed && dev->pipe_discard_host) dev->pipe_discard_host(dev, reinterpret_cast<uintptr_t>(bo.pixels), bo.size);
         if (bo.is_kmap && bo.pixels)
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, reinterpret_cast<uintptr_t>(bo.pixels),
                                                (bo.size + 4095u) & ~4095u, 0, 203));
         if (bo.alloc_sz && !deferred && !kept) {
-            if (bo.in_vram || bo.shared) gpu_release(dev, bo.alloc, bo.alloc_sz, bo.sys, bo.shared ? bo.shm_id : 0u);
+            if (bo.in_vram || bo.shared) gpu_release(dev, bo.alloc, bo.alloc_sz, bo.sys, bo.shared ? bo.shm_id : 0u, bo.keyed);
             else slab_free(ring, bo.alloc, bo.alloc_sz);
         }
         const uint32_t single_shm = (!bo.shared && bo.shm_id != 0u) ? bo.shm_id : 0u;
@@ -745,7 +752,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                     resp.bpp = bo->bpp;
                     resp.size = bo->size;
                     resp.shm_id = bo->shm_id;
-                    resp.vram_off = bo->high ? 0u : static_cast<uint32_t>(bo->vram_off);
+                    resp.vram_off = bo->high || bo->keyed ? 0u : static_cast<uint32_t>(bo->vram_off);
                 }
             } else {
                 resp.status = abi::kErrNoEnt;
@@ -941,7 +948,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             uint32_t loff = 0, lw = s.width, lh = s.height, lp = s.stride;
             const bool raw = (req.flags & abi::kReadPixelsRaw) != 0u;
             gpusrv::BoView v;
-            const bool viewed = gpusrv::bo_view(dev, target_h, reader, v);
+            const bool viewed = gpusrv::bo_view(dev, target_h, reader, v, gpusrv::BoUse::kGeneral, true);
             const bool as_2d = viewed && v.fmt != abi::Fmt2d::kNative &&
                                (raw || (v.flags & abi::kGemFlag2d) != 0u || !legacy_readable(v.bpp, v.fmt));
             const bool placed = viewed && dev->pipe_tex_read && gpusrv::bo_driver_layout(dev, v, cctx.pipe);
@@ -953,6 +960,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             const bool drawn = viewed && req.handle != 0u && !(v.flags & abi::kGemFlag2d) && cctx.losses.cut; // 2D goes on with the CPU
             if ((placed || drawn) && file_lost(dev, cctx)) {
                 resp.status = abi::kErrReset; // the driver's layout needs the GPU, and rows may lack lost draws
+            } else if (!viewed || (v.keyed && !placed)) {
+                resp.status = abi::kErrNotImpl; // a placed texture has no address
             } else if (!fmt_ok || req.width == 0 || req.height == 0 ||
                 !tex_level(s, req.levels, loff, lw, lh, lp) || req.x >= lw || req.y >= lh) {
                 resp.status = abi::kErrInval;

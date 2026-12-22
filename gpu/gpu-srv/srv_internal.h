@@ -51,6 +51,7 @@ struct GemBo {
     uint32_t  mip_rel[abi::kMaxTexLevels - 1]{}; // byte offsets of levels 1.. from the BO start
     bool      is_kmap  = false;
     bool      high = false; // GPU-only, no pixels mapping
+    bool      keyed = false; // placed kTexLayout texture: vram_off is the driver's key, only its texture hooks reach it
     bool      in_vram  = false; // the GPU reaches it at vram_off
     bool      sys      = false; // ... or by hw_sys_take, hw_sys_map
     bool      shared   = false; // pages of g_shared
@@ -69,6 +70,7 @@ struct Retiring {
     uint64_t alloc, alloc_sz, token, vram_off;
     bool sys;
     uint32_t shared; // SHM id of a shared buffer, or 0
+    bool keyed = false;
 };
 // An open of /dev/dri/card0 (kServeOpenNotify): its objects, state and losses. Forks of the opener use it too.
 struct DrmClientCtx {
@@ -172,6 +174,7 @@ extern uint64_t g_high_bytes, g_above4g_bytes;
 extern gpu::Vec<Retiring> g_retiring;
 struct Placed {
     uint64_t off, bytes;
+    bool keyed; // off is a key of hw_bo_place, not an address
 };
 extern gpu::Vec<Placed> g_placed; // VRAM ranges of BOs that the driver placed (hw_bo_place)
 extern uint32_t g_epoch;
@@ -306,7 +309,7 @@ int32_t run_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t
                    uint32_t cs_shm_id = 0u, uint64_t cs_shm_base_off = 0u);
 int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_t cs_bytes, size_t& off, bool resume, bool shared,
                     uint32_t cs_shm_id = 0u, uint64_t cs_shm_base_off = 0u);
-void gpu_release(fb::FbDev* dev, uint64_t off, uint64_t bytes, bool sys, uint32_t shared);
+void gpu_release(fb::FbDev* dev, uint64_t off, uint64_t bytes, bool sys, uint32_t shared, bool keyed = false);
 void vram_reap(fb::FbDev* dev, bool all);
 void lost_watch(fb::FbDev* dev);
 bool vram_mode_fits(fb::FbDev* dev, uint32_t w, uint32_t h, uint32_t depth);

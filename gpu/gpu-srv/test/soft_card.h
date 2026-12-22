@@ -35,6 +35,17 @@ inline bool (*g_batch_hook)(const P::State&, const fb::tnl::Batch&) = nullptr; /
 
 inline uint32_t card_fmt_caps(fb::FbDev*, PipeFmt f);
 
+// Driver-layout textures that the card placed (bo_place_kinds with kTexLayout): its key to the address of the texels
+struct Keyed {
+    uint64_t key, at, bytes;
+};
+inline std::vector<Keyed> g_keyed;
+inline uint64_t texels_at(uint64_t vram) {
+    for (const Keyed& k : g_keyed)
+        if (k.key == vram) return k.at;
+    return vram;
+}
+
 inline uint64_t card_tex_size(fb::FbDev*, const P::Texture& t) {
     const bool ok = t.fmt == PipeFmt::kB8G8R8A8Unorm || t.fmt == PipeFmt::kB5G6R5Unorm || t.fmt == PipeFmt::kZ24UnormS8Uint;
     const bool target = t.target == abi::PipeTexTarget::k2D || t.target == abi::PipeTexTarget::kRect;
@@ -45,7 +56,7 @@ inline uint64_t card_tex_size(fb::FbDev*, const P::Texture& t) {
 inline bool card_tex_rows(const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                           uint8_t* data, bool write) {
     const uint32_t b = P::fmt_info(t.fmt).bytes, lw = std::max(t.width >> level, 1u);
-    auto* at = g_mem + t.mem.vram + P::linear_offset(t, level, layer);
+    auto* at = g_mem + texels_at(t.mem.vram) + P::linear_offset(t, level, layer);
     for (uint32_t r = 0; r < h; ++r) {
         uint8_t* p = at + (size_t{y + r} * lw + x) * b;
         write ? memcpy(p, data + size_t{r} * w * b, w * b) : memcpy(data + size_t{r} * w * b, p, w * b);
@@ -65,7 +76,7 @@ inline P::Surface tight(P::Surface s) {
     P::Texture t;
     t.fmt = s.fmt, t.target = s.target, t.width = s.tex_width, t.height = s.tex_height, t.depth = s.depth, t.levels = s.levels;
     s.pitch = s.width * P::fmt_info(s.fmt).bytes;
-    s.mem.vram += P::linear_offset(t, s.level, s.layer), s.mem.size = uint64_t{s.pitch} * s.height;
+    s.mem.vram = texels_at(s.mem.vram) + P::linear_offset(t, s.level, s.layer), s.mem.size = uint64_t{s.pitch} * s.height;
     s.sample_stride = s.mem.size;
     return s;
 }
@@ -245,7 +256,7 @@ inline bool card_draw(fb::FbDev*, const P::State& st, const fb::tnl::Batch& b) {
     for (uint32_t u = 0; u < kUnits; ++u) {
         if (e.first->unit[u] < 0) continue;
         P::TexBinding& t = s->tex[1][e.first->unit[u]];
-        t = st.tex[1][u], t.tex.driver_layout = false, t.tex.mem.vram += base;
+        t = st.tex[1][u], t.tex.driver_layout = false, t.tex.mem.vram = texels_at(t.tex.mem.vram) + base;
     }
     P::Draw d;
     d.prim = PipePrim::kTriangles, d.first = 0, d.count = b.verts, d.instances = 1;
