@@ -2310,6 +2310,12 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_gcn_ring.o \
 	$(USER_DIR)/fb_common_mode.o \
 	$(USER_DIR)/fb_sis_common.o \
+	$(USER_DIR)/fb_sis300.o \
+	$(USER_DIR)/fb_sis300_sis300_state.o \
+	$(USER_DIR)/fb_sis300_sis300_display.o \
+	$(USER_DIR)/fb_sis300_sis300_2d.o \
+	$(USER_DIR)/fb_sis300_sis300_3d.o \
+	$(USER_DIR)/fb_sis300_sis6326_3d.o \
 	$(USER_DIR)/fb_common_agp.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -2582,6 +2588,14 @@ $(USER_DIR)/fb_common_mode.o: gpu/drivers/common/mode.cc gpu/drivers/common/mode
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_sis_common.o: gpu/drivers/sis-common/sis.cc gpu/drivers/sis-common/sis.h gpu/core/fmt2d.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/mode.h $(I2C_CORE_HDRS) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+SIS300_HDRS := $(wildcard gpu/drivers/sis-300/*.h) gpu/drivers/sis-common/sis.h gpu/drivers/common/vga_io.h gpu/drivers/common/fixed_util.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h gpu/drivers/common/mode.h $(ABI_HDRS) user/common/ring_client.h user/common/pci_client.h
+$(USER_DIR)/fb_sis300.o: gpu/drivers/sis-300/driver.cc $(SIS300_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_sis300_%.o: gpu/drivers/sis-300/%.cc $(SIS300_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
