@@ -784,6 +784,8 @@ int32_t dma_pin_shm(Task* t, const abi::Sqe& sqe) {
 // with little memory a shell still has to start the program that ends the one using it.
 bool may_take(const Task* t, size_t pages) {
     if (g_pmm.can_spare(pages)) return true;
+    const size_t sw_free = swap_free_slots();
+    if (sw_free != 0 && pages <= g_pmm.free_pages() + sw_free) return true;
     constexpr size_t kSmall = (1u << 20) / kern::Pmm::kPageSize;
     const Task& p = process_of(t);
     size_t n = p.owned.size();
@@ -1548,7 +1550,8 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (is_lazy)   vflags |= kPageFlagLazy;
         if (!is_lazy) {
             for (size_t i = 0; i < num_pages; ++i) {
-                const hal::PhysAddr pa = g_pmm.alloc_page(kern::PageUse::kUser);
+                hal::PhysAddr pa = g_pmm.alloc_page(kern::PageUse::kUser);
+                if (pa == 0 && swap_try_reclaim_one()) pa = g_pmm.alloc_page(kern::PageUse::kUser);
                 if (pa == 0) {
                     for (size_t j = 0; j < i; ++j) {
                         hal::PhysAddr rpa = 0;
@@ -1584,6 +1587,7 @@ int32_t handle_map(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         m.vm.insert(Vma{is_file ? VmaKind::kFile : VmaKind::kAnon, vflags, static_cast<uint8_t>(is_guard ? 1u : 0u),
                         file_svc_fd, static_cast<uint32_t>(file_off), file_mod_idx, base_va,
                         static_cast<hal::VirtAddr>(base_va + map_bytes)}, page_sz);
+        if (!is_lazy) swap_maybe_reclaim();
     } else {
         kern::PageArray& owned = m.owned;
         if (!owned.reserve(g_pmm, owned.size() + num_pages)) {
@@ -1665,6 +1669,7 @@ int32_t handle_unmap(Task* t, const abi::Sqe& sqe) {
     };
     size_t freed = 0;
     Task& m = process_of(t);
+    swap_drop_range(m, start_va, end_va);
     if (g_hal->aspace_query_page != nullptr) {
         kern::Vec<Vma>& vmas = m.vm.vmas;
         size_t i = m.vm.first_end_above(start_va);
@@ -1890,6 +1895,7 @@ int32_t handle_remap(Task* t, const abi::Sqe& sqe) {
             }
         }
         v->end = old_va + new_bytes;
+        swap_drop_range(process_of(t), old_va + new_bytes, old_va + old_bytes);
         flush_deferred();
         if (new_bytes < old_bytes && !shot_down) {
             tlb_shootdown_broadcast(t->aspace);
@@ -1952,6 +1958,7 @@ int32_t handle_remap(Task* t, const abi::Sqe& sqe) {
     moved.end   = new_va + new_bytes;
     moved.flags |= kPageFlagLazy; // Grown tail pages fault in on demand
     vm.insert(moved, page_sz);
+    (void)swap_remap_range(process_of(t), old_va, new_va, old_bytes, new_bytes);
     tlb_shootdown_broadcast(t->aspace);
     if (sqe.aux[1] != 0) {
         const uint64_t va64 = static_cast<uint64_t>(new_va);
@@ -2037,6 +2044,7 @@ int32_t handle_advise(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (v.kind != VmaKind::kAnon || (v.flags & kPageFlagShared) != 0) continue;
             const hal::VirtAddr lo = (start_va > v.start) ? start_va : v.start;
             const hal::VirtAddr hi = (end_va < v.end) ? end_va : v.end;
+            swap_drop_range(process_of(t), lo, hi);
             for (hal::VirtAddr va = lo; va < hi; va += page_sz) {
                 hal::PhysAddr pa = 0;
                 if (g_hal->aspace_query_page(t->aspace, va, &pa, nullptr) && pa != 0) {
@@ -2203,14 +2211,17 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
                     ++g_cow_faults;
                     return PageFault::kResolved;
                 }
-                const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
-                if (new_pa == 0) return PageFault::kNoPage;
+                if (swap_should_throttle(t) && !swap_try_reclaim_one()) return PageFault::kSwapReclaim;
+                hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
+                if (new_pa == 0 && swap_try_reclaim_one()) new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
+                if (new_pa == 0) return swap_should_throttle(t) ? PageFault::kSwapReclaim : PageFault::kNoPage;
                 if (g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
                     g_hal->phys_write(new_pa, g_fork_page_buf, page_sz);
                     if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
                         tlb_shootdown_broadcast(t->aspace);
                         g_pmm.free_page(old_pa);
                         ++g_cow_faults;
+                        swap_maybe_reclaim();
                         return PageFault::kResolved;
                     }
                 }
@@ -2218,9 +2229,13 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
             }
             return PageFault::kRefused;
         }
+        // Swapped-out anonymous page: must be faulted in asynchronously from swap storage.
+        if (vt.vm.swap_find(page_va) != 0) return PageFault::kSwapIn;
+        if (swap_should_throttle(t) && !swap_try_reclaim_one()) return PageFault::kSwapReclaim;
         // Non-resident page inside VMA: demand-zero or demand-paged file fill
-        const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
-        if (new_pa == 0) return PageFault::kNoPage;
+        hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
+        if (new_pa == 0 && swap_try_reclaim_one()) new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
+        if (new_pa == 0) return swap_should_throttle(t) ? PageFault::kSwapReclaim : PageFault::kNoPage;
         g_hal->phys_zero(new_pa, page_sz);
         if (v.kind == VmaKind::kFile && v.mod_idx < g_boot->module_count) {
             const hal::BootModule& m = g_boot->modules[v.mod_idx];
@@ -2234,6 +2249,7 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
         if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
             ++g_demand_faults;
             if (page_va >= user_stack_low()) ++g_stack_grows;
+            swap_maybe_reclaim();
             return PageFault::kResolved;
         }
         g_pmm.free_page(new_pa);
