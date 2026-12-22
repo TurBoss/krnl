@@ -289,7 +289,7 @@ void sis_pipe_caps(FbDev* self, abi::PipeCaps& c) {
     c.level = static_cast<uint32_t>(abi::PipeLevel::kFixed);
     c.features = abi::kPipeFeatHw;
     c.max_tex_size = 1u << tex_max_log2(d->gen), c.max_fs_units = old ? 1 : 2, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
-    c.max_point_size = c.max_line_width = fm::bits(64.0f);
+    c.max_point_size = c.max_line_width = fm::bits(kMaxPointSize);
     c.env_ops = bit(abi::PipeEnvOp::kReplace) | bit(abi::PipeEnvOp::kModulate) | bit(abi::PipeEnvOp::kInterpolate);
     c.blend_src = blend_src_mask(d->gen), c.blend_dst = blend_dst_mask(d->gen);
     c.blend_eqs = bit(abi::PipeBlendEq::kAdd);

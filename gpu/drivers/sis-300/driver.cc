@@ -244,6 +244,8 @@ void sis_init_hooks(SisDev* d) {
     b.hw_flush = sis_flush, b.hw_wait_idle = sis_wait_idle, b.hw_stop = sis_stop;
     b.hw_fence = sis_fence, b.hw_fence_passed = sis_fence_passed;
     b.scanout_align = 4096;
+    // What the DRI1 driver sent: viewport clipped vertices, wide points and lines up to their size beyond (docs/SIS.md)
+    b.tnl_coord_min = -kMaxPointSize, b.tnl_coord_max = static_cast<float>(kMaxDim) + kMaxPointSize;
     sis_init_2d(d);
     sis_init_pipe(d);
 }

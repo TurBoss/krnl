@@ -54,6 +54,7 @@ constexpr uint32_t kStencil8 = 0x30000000;
 constexpr uint32_t kFogVertex = 0x04000000; // FOGMODE_CHEAP without the Z lookup: factor per vertex, unverified
 constexpr uint32_t kTexLevels = 12, kTexMaxLog2 = 10;
 constexpr uint32_t kMaxDim = 4096, kMaxPitch = 0xfff * 4;
+constexpr float kMaxPointSize = 64.0f; // also the widest line
 // The 300 has no limit of its own for the engines; the 6326 reaches the first 4 MB
 constexpr uint32_t k6326EngineVram = 4u << 20;
 
