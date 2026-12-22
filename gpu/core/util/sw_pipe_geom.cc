@@ -34,6 +34,26 @@ uint64_t Ctx::outcode(const Vtx* v) const {
     return code;
 }
 
+// GL clips lines to the view volume, not to the guard band of the triangles (GL 4.6 section 13.7)
+float Ctx::line_dist(const Vtx* v, uint32_t p) const {
+    const float x = v->clip[0], y = v->clip[1], w = v->clip[3];
+    switch (p) {
+    case 0: return x + w;
+    case 1: return w - x;
+    case 2: return y + w;
+    case 3: return w - y;
+    default: return dist(v, p);
+    }
+}
+
+uint64_t Ctx::line_code(const Vtx* v) const {
+    uint64_t code = v->code & ~0xfull;
+    if (code & kCodeKilled) return code;
+    for (uint32_t p = 0; p < 4; ++p)
+        if (!(line_dist(v, p) >= 0.0f)) code |= 1ull << p;
+    return code;
+}
+
 void Ctx::to_window(Vtx* v) const {
     const float iw = 1.0f / v->clip[3];
     const View& a = views[v->view];
@@ -710,15 +730,15 @@ void Ctx::line_prim(int32_t i0, int32_t i1) {
         return;
     }
     Vtx *a = v[0], *b = v[1];
-    const uint64_t co = a->code | b->code;
-    if ((co & kCodeKilled) || (a->code & b->code)) return;
+    const uint64_t ca = line_code(a), cb = line_code(b), co = ca | cb;
+    if ((co & kCodeKilled) || (ca & cb)) return;
     const float* flat = attr(flat_first ? a : b);
     if (!drawn) return;
     if (!co) return stat(abi::PipeQueryType::kClipPrims), line(a, b, true, 0.0f, flat);
     float t0 = 0.0f, t1 = 1.0f;
     for (uint32_t p = 0; p < kPlaneUser + ncd; ++p) {
         if (!(co >> p & 1)) continue;
-        const float da = dist(a, p), db = dist(b, p);
+        const float da = line_dist(a, p), db = line_dist(b, p);
         if (da < 0.0f && db < 0.0f) return;
         if (da < 0.0f) t0 = fm::max(t0, da / (da - db));
         else if (db < 0.0f) t1 = fm::min(t1, da / (da - db));

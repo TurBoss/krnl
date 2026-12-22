@@ -248,7 +248,9 @@ int32_t mount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, char* 
     VolumeArgs args;
     const bool explicit_cdda = fs_type && str_eq(fs_type, "cdda");
     args.set(dev, usr::cstr_len(dev), mnt_arg, (rw || explicit_cdda) ? " rw" : "");
-    static constexpr const char* kServices[] = {"ext2-srv", "fat-srv", "iso9660-srv", "hfs-srv", "cdda-srv"};
+    static constexpr const char* kServices[] = {
+        "ext2-srv", "fat-srv", "btrfs-srv", "udf-srv", "squashfs-srv", "iso9660-srv", "hfs-srv", "cdda-srv",
+    };
     uint32_t ms = 0; // of all services together: init does nothing else meanwhile
     for (const char* name : kServices) {
         if (fs_type) {

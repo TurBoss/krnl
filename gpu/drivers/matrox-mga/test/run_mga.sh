@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 cd "$(dirname "$0")/../../../.." || exit 1
 mkdir -p objs/mga-test
-[ -f rivr/build/librivr.a ] || make -C rivr -j4 build/librivr.a || exit 1
+. scripts/host-rivr.sh
 flags="-std=c++20 -O2 -g -Wall -Wextra -fno-rtti -Igpu/drivers/matrox-mga/test/shadow -Iinclude -Iuser -Igpu -Ii2c -I. -isystem rivr -isystem rivr/comp -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
 objs="" pids=""
 for f in gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/shader/spirv.cc gpu/core/shader/glsl/*.cc gpu/core/util/sw_pipe.cc gpu/core/util/sw_pipe_*.cc gpu/core/util/sw_tess.cc gpu/core/util/sw_tex.cc \

@@ -451,8 +451,9 @@ struct Card {
         Map& t = map[m];
         const uint32_t* r = mi[m];
         if (!(seen >> (17 + m) & 1)) return fail("map %u without MAP_INFO", m), false;
-        if ((r[0] >> 24 & 7) != 2 || (r[0] & (0xfu << 16 | 3u << 8 | 0x1f0u))) return fail("map format %x", r[0]), false;
-        t.pf = r[0] >> 21 & 3, t.pitch = 8u << (r[0] & 15), t.fences = r[0] >> 10 & 1, t.base = r[2] & ~0xfu;
+        // bit 9 with an X walk only as XvMC uses it, behind fences; bit 10 (Mesa MI1_ENABLE_FENCE_REGS) is not known in use
+        if ((r[0] >> 24 & 7) != 2 || (r[0] & (0xfu << 16 | 1u << 10 | 1u << 8 | 0x1f0u))) return fail("map format %x", r[0]), false;
+        t.pf = r[0] >> 21 & 3, t.pitch = 8u << (r[0] & 15), t.fences = r[0] >> 9 & 1, t.base = r[2] & ~0xfu;
         t.exact = !(r[1] >> 31), t.norm = mcs[m] >> 14 & 1;
         if (t.exact) t.w = (r[1] & 0x1ff) + 1, t.h = (r[1] >> 16 & 0x1ff) + 1;
         else t.w = 1u << (r[1] & 15), t.h = 1u << (r[1] >> 16 & 15);
@@ -476,6 +477,7 @@ struct Card {
         const uint64_t at = level_at(t, l) + static_cast<uint64_t>(y) * t.pitch + static_cast<uint64_t>(x) * 2;
         for (size_t i = 0; cache && i < drawn.size(); ++i)
             if (at >= drawn[i].from && at < drawn[i].to) return fail("map at %x written without a flush of the map cache", static_cast<uint32_t>(t.base)), 0;
+        if (t.fences && !fenced(at, at + 2)) return fail("tiled map at %x outside a fence", static_cast<uint32_t>(at)), 0;
         return t.fences ? load(at, 2) : physical(at, 2);
     }
     Color texel(const Map& t, uint32_t l, int x, int y) {

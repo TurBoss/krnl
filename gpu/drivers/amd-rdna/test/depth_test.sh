@@ -5,7 +5,7 @@ set -eu
 cd "$(dirname "$0")/../../../.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-[ -f rivr/build/librivr.a ] || make -C rivr -j4 build/librivr.a
+. scripts/host-rivr.sh
 drv=gpu/drivers/amd-rdna
 "${CXX:-g++}" -std=c++20 -O0 -Wall -Wextra -Werror -ffunction-sections -Wl,--gc-sections \
     -Iinclude -Iuser -Igpu -isystem rivr -isystem rivr/comp "$drv"/test/depth_test.cc "$drv"/rdna_draw.cc "$drv"/rdna_cg.cc "$drv"/rdna_format.cc "$drv"/rdna_pipe.cc \

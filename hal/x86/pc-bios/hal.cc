@@ -2147,6 +2147,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .phys_write = phys_write,
         .phys_zero = phys_zero,
         .cache_clean = cache_clean,
+        .cache_wb_cpu = hal::x86::clflush_line() ? nullptr : hal::x86::wb_cpu,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,
