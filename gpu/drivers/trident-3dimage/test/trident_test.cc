@@ -1,5 +1,6 @@
 // Host test of the Trident 3DImage driver against a model of the card: PLL, DDC, mode setting at every depth, the FIFO
-// room checks of both chips, 2D fills and copies, flips and lockups
+// room checks of both chips, 2D fills and copies, flips, lockups, the setup encoders against the vectors of mesa-remeber
+// and the fixed-function pictures of fixed_driver.h
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -9,10 +10,18 @@
 #include "drivers/trident-3dimage/driver.cc"
 #include "drivers/trident-3dimage/trident_display.cc"
 #include "drivers/trident-3dimage/trident_2d.cc"
+#include "drivers/trident-3dimage/trident_setup.cc"
+#include "drivers/trident-3dimage/trident_3d.cc"
 namespace fb { using namespace trident; }
 #include "drivers/trident-3dimage/test/emu.h"
 #include "drivers/common/test/fixed_driver.h"
 #include "drivers/common/vga_crtc.h"
+// hardware-derived vectors of mesa-remeber/tools, when its directory is on the include path (run_trident.sh)
+#if __has_include("trident-setup-vectors.h") && __has_include("trident-encode-vectors.h")
+#include "trident-encode-vectors.h"
+#include "trident-setup-vectors.h"
+#define HAVE_VECTORS 1
+#endif
 
 extern "C" {
 char __user_image_end[16]; // for the probe, which is not part of this test
@@ -46,7 +55,35 @@ void vga_out(void*, uintptr_t a, uint8_t v) {
     g_emu.vga_out(port, v);
 }
 
+// Offscreen memory of gpu-srv for the driver's texture copies: first fit above what the tests place
+constexpr uint64_t kTakeAt = 14u << 20;
+std::vector<std::pair<uint64_t, uint64_t>> g_taken;
+bool vram_take(fb::FbDev*, uint64_t bytes, uint64_t align, uint64_t& off) {
+    std::sort(g_taken.begin(), g_taken.end());
+    uint64_t at = kTakeAt;
+    for (const auto& [o, n] : g_taken) {
+        at = (at + align - 1) / align * align;
+        if (at + bytes <= o) break;
+        at = std::max(at, o + n);
+    }
+    at = (at + align - 1) / align * align;
+    if (at + bytes > kVram) return false;
+    g_taken.push_back({at, bytes}), off = at;
+    return true;
+}
+void vram_give(fb::FbDev*, uint64_t off, uint64_t bytes) {
+    const auto it = std::find(g_taken.begin(), g_taken.end(), std::make_pair(off, bytes));
+    check(it != g_taken.end(), "video memory given back at %lx that was not taken", static_cast<unsigned long>(off));
+    if (it != g_taken.end()) g_taken.erase(it);
+}
+
+bool reads_alpha(abi::PipeBlendFactor f) {
+    using F = abi::PipeBlendFactor;
+    return f == F::kSrcAlpha || f == F::kOneMinusSrcAlpha || f == F::kSrcAlphaSaturate;
+}
+
 void open_card(uint16_t device = fb::kDev9750) {
+
     g_emu = emu::Card{};
     g_emu.device = device;
     g_emu.cr[fb::kCrPci] = 0x01; // the MMIO window as the probe enabled it
@@ -60,9 +97,49 @@ void open_card(uint16_t device = fb::kDev9750) {
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), d.base.vram_bytes = kVram;
     d.base.width = kW, d.base.height = kH, d.base.pitch = kW * 4, d.base.mode_missing = on_missing;
     d.base.hw_flush = [](fb::FbDev*) {}, d.base.hw_wait_idle = fb::tr_wait_idle;
-    fb::init_display(d.base), fb::init_2d(d.base);
+    fb::init_display(d.base), fb::init_2d(d.base), fb::init_pipe(d.base);
+    d.base.vram_take = vram_take, d.base.vram_give = vram_give, g_taken.clear();
+    if (const char* e = getenv("TRIDENT_DBG")) { // scene,x,y
+        static std::string scene;
+        static int dx, dy;
+        char buf[64];
+        if (sscanf(e, "%63[^,],%d,%d", buf, &dx, &dy) == 3) scene = std::string("scene ") + buf;
+        g_emu.dbg = [](int x, int y) { return x == dx && y == dy && g_where.size() >= scene.size() && g_where.compare(g_where.size() - scene.size(), scene.size(), scene) == 0; };
+    }
     g_rig.name = device == fb::kDev9750 ? "3DImage 9750" : "3DImage 9850";
     g_rig.dev = &d.base, g_rig.vram = &g_emu.vram, g_rig.units = 1;
+    g_rig.mixed_clamps = g_rig.stipple4 = g_rig.persp_mip = false;
+    g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv;
+    g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ16Unorm; };
+    // scenes without what the driver names missing (the policy of the mesa-remeber driver)
+    g_rig.scene = [](P::State& st, P::Fixed& f) {
+        using F = abi::PipeBlendFactor;
+        const bool c16 = st.color[0].fmt == PipeFmt::kB5G6R5Unorm, tex = f.unit[0].flags & abi::kPipeEnvEnable;
+        P::Blend& b = st.blend[0];
+        auto no_alpha = [&] {
+            if (reads_alpha(b.src_rgb)) b.src_rgb = b.src_a = F::kOne;
+            if (reads_alpha(b.dst_rgb)) b.dst_rgb = b.dst_a = F::kZero;
+        };
+        const bool atest = f.alpha_func != PipeCompare::kAlways;
+        if (!tex) {
+            if (b.enable) no_alpha(); // one alpha per triangle for blending, the vertices have several
+            if (f.fog != abi::PipeFog::kOff && (b.enable || atest || !c16)) f.fog = abi::PipeFog::kOff;
+            return;
+        }
+        if (f.unit[0].env.op_rgb == static_cast<uint32_t>(abi::PipeEnvOp::kModulate) && (b.enable || atest)) classic_env(f.unit[0].env, kReplaceEnv, 1);
+        f.fog = abi::PipeFog::kOff, f.frag_flags &= ~abi::kPipeFragColorSum;
+        P::TexBinding& tb = st.tex[1][0];
+        P::Sampler& s = tb.samp;
+        for (auto& w : s.wrap)
+            if (w == abi::PipeWrap::kClamp) w = abi::PipeWrap::kClampToEdge;
+        if (tb.tex.target != abi::PipeTexTarget::k1D) s.wrap[1] = s.wrap[0];
+        if (s.mip == abi::PipeMipFilter::kLinear) s.mip = abi::PipeMipFilter::kNearest;
+        const bool alpha = tb.tex.fmt != PipeFmt::kB5G6R5Unorm;
+        if (c16 && alpha && b.enable) no_alpha(); // texture alpha at 16 bpp: a key, no partial alpha
+        if (c16 && alpha && atest) s.mag = s.min = abi::PipeFilter::kNearest;
+    };
+    g_rig.caps = {}, d.base.pipe_caps(&d.base, g_rig.caps);
+
     g_rig.open = [device] { open_card(device); };
     g_rig.finish = [] {
         fb::wait_idle(&g_tr);
@@ -70,8 +147,9 @@ void open_card(uint16_t device = fb::kDev9750) {
     };
     g_rig.counts = [] {
         char s[160];
-        snprintf(s, sizeof(s), "%lu writes, %lu FIFO checks, %lu fills, %lu copies", static_cast<unsigned long>(g_emu.writes),
-                 static_cast<unsigned long>(g_tr.fifo_waits), static_cast<unsigned long>(g_emu.fills), static_cast<unsigned long>(g_emu.copies));
+        auto n = [](uint64_t v) { return static_cast<unsigned long>(v); };
+        snprintf(s, sizeof(s), "%lu triangles, %lu setups, %lu pixels, %lu writes, %lu FIFO checks, %lu fills, %lu copies, %u texture copies", n(g_tr.triangles),
+                 n(g_emu.triangles), n(g_emu.pixels), n(g_emu.writes), n(g_tr.fifo_waits), n(g_emu.fills), n(g_emu.copies), static_cast<uint32_t>(g_tr.copies_.size()));
         return std::string(s);
     };
 }
@@ -238,6 +316,151 @@ void test_lockup() {
     }
 }
 
+// The vendor encoder bit exact against the setup vectors of the reference model (tools/trident/trsetup.py)
+void test_setup_vectors() {
+#ifdef HAVE_VECTORS
+    g_where = "setup vectors";
+    uint32_t bad = 0, n = 0;
+    for (const setup_vec& c : setup_vecs) {
+        const setup_mode& m = setup_modes[c.mode];
+        fb::SetupState st;
+        st.z = m.z, st.color = m.color, st.flat = m.flat, st.tex = m.tex, st.perspective = m.persp;
+        st.log2w = static_cast<uint32_t>(m.log2w), st.log2h = static_cast<uint32_t>(m.log2h), st.levels = static_cast<uint32_t>(m.levels);
+        fb::SetupVertex v[3];
+        for (uint32_t k = 0; k < 3; ++k) v[k] = {c.v[k][0], c.v[k][1], c.v[k][2], c.v[k][3], c.argb[k], c.v[k][4], c.v[k][5], 0xff000000u};
+        uint32_t w[fb::kSetupMaxWords];
+        const uint32_t got = fb::setup_vendor(st, v, w);
+        ++n;
+        if (got != c.n || memcmp(w, c.w, got * 4)) {
+            if (bad++ < 3) {
+                printf("  vector %u mode %u: %u words, want %u\n   ", n - 1, c.mode, got, c.n);
+                for (uint32_t i = 0; i < got; ++i) printf(" %08x", w[i]);
+                printf("\n   ");
+                for (uint32_t i = 0; i < c.n; ++i) printf(" %08x", c.w[i]);
+                printf("\n");
+            }
+        }
+    }
+    check(!bad, "setup vectors: %u of %u differ", bad, n);
+#else
+    printf("setup vectors: mesa-remeber/tools not on the include path, skipped\n");
+#endif
+}
+
+// The register writes the vendor HAL made for each render state (tools/trident-encode-vectors.h) through the model:
+// accepted, the triangles closed, pixels drawn
+void test_encode_vectors() {
+#ifdef HAVE_VECTORS
+    for (const vec_case& c : vec_cases) {
+        open_card();
+        g_where = std::string("encode vector ") + c.name;
+        for (uint32_t i = 0; i < 0x40000; ++i) g_emu.vram[c.tex_base + i] = static_cast<uint8_t>(i * 7 + (i >> 9));
+        for (uint32_t i = 0; i < VEC_WIDTH * VEC_HEIGHT * 2; i += 2) g_emu.vram[VEC_DEPTH_BASE + i + 1] = 0xff;
+        uint32_t n = 0;
+        auto run = [&](const vec_write* w, uint32_t count) {
+            for (uint32_t i = 0; i < count; ++i, ++n) {
+                if (!(n & 7)) (void)g_emu.read(fb::kStatus);
+                g_emu.write(w[i].reg, w[i].val);
+            }
+        };
+        run(c.state, c.nstate), run(c.draw, c.ndraw);
+        for (int i = 0; i < 3; ++i) (void)g_emu.read(fb::kStatus);
+        uint32_t closes = 0;
+        for (uint32_t i = 0; i < c.ntri; ++i) closes += c.tri[i] == fb::kSetupClose;
+        check(g_emu.triangles == closes && !g_emu.in_tri && !g_emu.need, "%s: %lu of %u triangles closed", g_where.c_str(), static_cast<unsigned long>(g_emu.triangles), closes);
+        check(g_emu.pixels > 0 || c.tex_key, "%s: no pixel drawn", g_where.c_str());
+    }
+#endif
+}
+
+// The GL encoder: fans of slivers around a centre cover every pixel centre of the polygon once
+void test_coverage(uint32_t rounds) {
+    open_card();
+    g_where = "coverage";
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt);
+    st->blend[0].logic = true, st->blend[0].logic_op = abi::PipeLogicOp::kXor; // twice drawn pixels go back
+    for (uint32_t round = 0; round < rounds; ++round) {
+        const uint32_t n = 3 + rnd(40);
+        std::vector<float> data;
+        const float cx = frnd(40, kW - 40), cy = frnd(40, kH - 40), r = frnd(5, 120);
+        std::vector<std::pair<float, float>> ring;
+        for (uint32_t i = 0; i < n; ++i) {
+            const float a = 6.2831853f * (static_cast<float>(i) + frnd(0, 0.9f)) / static_cast<float>(n);
+            ring.push_back({cx + r * std::cos(a), cy + r * std::sin(a)});
+        }
+        for (uint32_t i = 0; i < n; ++i)
+            for (const auto& p : {std::make_pair(cx, cy), ring[i], ring[(i + 1) % n]}) {
+                const fb::tnl::Vertex v = {p.first, p.second, 0.5f, 1.0f, 0xffffffffu, 0xff000000u};
+                const size_t at = data.size();
+                data.resize(at + 6), memcpy(&data[at], &v, sizeof(v));
+            }
+        fb::tnl::Batch b;
+        b.data = data.data(), b.verts = n * 3, b.stride = 6;
+        std::fill(g_emu.vram.begin() + kColorAt, g_emu.vram.begin() + kColorAt + kW * kH * 4, 0);
+        check(dev()->draw_tris(dev(), *st, b), "draw");
+        g_rig.finish();
+        uint32_t bad = 0;
+        for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x) {
+                const double px = x + 0.5, py = y + 0.5;
+                bool in = false;
+                for (uint32_t i = 0, j = n - 1; i < n; j = i++) {
+                    const double xi = ring[i].first, yi = ring[i].second, xj = ring[j].first, yj = ring[j].second;
+                    if ((yi > py) != (yj > py) && px < (xj - xi) * (py - yi) / (yj - yi) + xi) in = !in;
+                }
+                uint32_t v;
+                memcpy(&v, &g_emu.vram[kColorAt + (y * kW + x) * 4], 4);
+                bad += (v == ~0u) != in || (v && v != ~0u);
+            }
+        if (!check(bad <= n, "coverage %u: %u of the pixels of a %u sided polygon wrong", round, bad, n)) return;
+    }
+}
+
+// A texture one to one on a quad of its size: every texel at its pixel
+void test_quad() {
+    open_card();
+    for (const auto& [w, h, fmt] : {std::tuple{128u, 64u, PipeFmt::kB8G8R8A8Unorm}, std::tuple{16u, 16u, PipeFmt::kB8G8R8A8Unorm}, std::tuple{128u, 32u, PipeFmt::kB5G6R5Unorm}}) {
+        g_where = "quad " + std::to_string(w) + "x" + std::to_string(h);
+        P::TexBinding b;
+        b.tex = make_texture(PipeTexTarget::k2D, w, h, fmt, 1, kTexAt), b.samp.mip = abi::PipeMipFilter::kNone, b.samp.mag = b.samp.min = abi::PipeFilter::kNearest;
+        const uint32_t bad = quad_differs(b, 0, 0, static_cast<float>(w), static_cast<float>(h), 1);
+        if (bad) {
+            const std::vector<uint32_t> hw = pixels(window(PipeFmt::kB8G8R8A8Unorm, kColorAt), true), sw = pixels(window(PipeFmt::kB8G8R8A8Unorm, kColorAt), false);
+            for (uint32_t y = 0, shown = 0; y < h && shown < 6; ++y)
+                for (uint32_t x = 0; x < w && shown < 6; ++x)
+                    if (hw[y * kW + x] != sw[y * kW + x]) printf("  %u,%u: card %08x software %08x\n", x, y, hw[y * kW + x], sw[y * kW + x]), ++shown;
+        }
+        check(!bad && g_notes.empty(), "%s: %u pixels differ", g_where.c_str(), bad);
+    }
+}
+
+// What the hardware has not is named
+void test_notes() {
+    open_card();
+    const P::Texture tex = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt);
+    auto run = [&](const char* name, bool t, auto&& set) { expect_note(name, t ? &tex : nullptr, [] { return g_tr.triangles; }, set); };
+    run("blend factor", false, [](P::State& s, P::Fixed&) { s.blend[0].src_rgb = s.blend[0].src_a = abi::PipeBlendFactor::kConstColor; });
+    run("blend equation", false, [](P::State& s, P::Fixed&) { s.blend[0].eq_rgb = s.blend[0].eq_a = abi::PipeBlendEq::kSubtract; });
+    run("separate alpha blending", false, [](P::State& s, P::Fixed&) { s.blend[0].src_a = abi::PipeBlendFactor::kZero; });
+    run("stencil", false, [](P::State& s, P::Fixed&) { s.ds.stencil = true; });
+    run("colour mask", false, [](P::State& s, P::Fixed&) { s.blend[0].color_mask = 5; });
+    run("polygon stipple", false, [](P::State& s, P::Fixed&) { s.rs.flags |= abi::kPipeRsPolyStipple; });
+    run("fog on a target with alpha", false, [](P::State& s, P::Fixed& f) { s.blend[0].enable = false, f.fog = abi::PipeFog::kLinear; });
+    run("vertex alpha varying in a blended untextured triangle", false, [](P::State& s, P::Fixed&) {
+        s.blend[0].src_rgb = s.blend[0].src_a = abi::PipeBlendFactor::kSrcAlpha, s.blend[0].dst_rgb = s.blend[0].dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+    });
+    run("texture environment", true, [](P::State&, P::Fixed& f) { classic_env(f.unit[0].env, kBlendEnv, 1); });
+    run("texture modulate with blending or alpha test", true, [](P::State& s, P::Fixed& f) {
+        classic_env(f.unit[0].env, kModulateEnv, 1), s.blend[0].src_rgb = s.blend[0].src_a = abi::PipeBlendFactor::kDstColor;
+    });
+    run("fog with textures, blending or alpha test", true, [](P::State& s, P::Fixed& f) { s.blend[0].enable = false, f.fog = abi::PipeFog::kLinear; });
+    run("different wraps of the two texture axes", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[1] = abi::PipeWrap::kClampToEdge; });
+    run("texture border", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[0] = s.tex[1][0].samp.wrap[1] = abi::PipeWrap::kClampToBorder; });
+    run("depth buffer other than 16 bits at the pitch of the colour pixels", false, [](P::State& s, P::Fixed&) { s.ds.depth_test = true; });
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -249,6 +472,9 @@ int main(int argc, char** argv) {
         open_card(device);
         test_areas(rounds), test_2d(rounds);
     }
+    test_setup_vectors(), test_encode_vectors(), test_coverage(rounds), test_quad(), test_notes();
+    open_card();
+    test_upload(), test_levels(), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
     printf("TRIDENT TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);
