@@ -130,6 +130,7 @@ struct SurfaceView {
     uint32_t mip_rel[abi::kMaxTexLevels - 1]{};
     bool     is_vram  = false;
     bool     raster_present = false; // fixed scanout, same byte layout as kXrgb8888
+    abi::Fmt2d fmt = abi::Fmt2d::kNative; // as in GemBo
     fb::ColorSurf color; // as in GemBo
 };
 // Triple buffering permits one queued image, one on screen and a third
@@ -241,6 +242,7 @@ bool color_layout(fb::FbDev* dev, abi::Fmt2d fmt, uint32_t w, uint32_t h, uint32
 bool sys_take(abi::IoRing& ring, fb::FbDev* dev, uint64_t bytes, uint64_t& off, uint8_t*& cpu);
 bool color_sys_take(abi::IoRing& ring, fb::FbDev* dev, abi::Fmt2d fmt, uint32_t w, uint32_t h, uint32_t use, fb::ColorSurf& s, uint64_t& off);
 bool set_scanout(fb::FbDev* dev, uint64_t at, bool vsync);
+bool screen_format(const fb::FbDev* dev, const SurfaceView& s); // the display can show its pixels
 bool flippable(const fb::FbDev* dev, const SurfaceView& s);
 bool valid_surface_bounds(const fb::FbDev* dev, const SurfaceView& s);
 bool valid_zbuf_for_dst(const fb::FbDev* dev, const SurfaceView& dst, const SurfaceView& zbuf);
@@ -280,6 +282,16 @@ bool tex_level(const SurfaceView& t, uint32_t lvl, uint32_t& off, uint32_t& lw, 
 bool buf_read(fb::FbDev* dev, const gpusrv::BoView& v, uint32_t off, uint32_t n, uint8_t* out);
 uint32_t texel_from_argb(uint32_t px, uint8_t fmt);
 uint32_t texel_to_argb(uint32_t t, uint8_t fmt);
+// GemBo::tex_fmt of a colour buffer format: 1 RGB565, 2 ARGB4444, 3 (X/A)RGB1555, else 0
+constexpr uint8_t legacy_tex_fmt(abi::Fmt2d f) {
+    using F = abi::Fmt2d;
+    return f == F::kRgb565 ? 1 : f == F::kArgb4444 ? 2 : f == F::kArgb1555 || f == F::kXrgb1555 ? 3 : 0;
+}
+// Read back by texel_to_argb as it is: ARGB words and the 16-bit formats with alpha bits or none at all
+constexpr bool legacy_readable(uint32_t bpp, abi::Fmt2d f) {
+    return (bpp == 32 && (f == abi::Fmt2d::kNative || gpu::fmt2d_same_layout(f, abi::Fmt2d::kArgb8888))) ||
+           (bpp == 16 && f != abi::Fmt2d::kXrgb1555 && f != abi::Fmt2d::kBgr565);
+}
 uint32_t tex_read(const SurfaceView& t, uint32_t off, uint32_t idx);
 bool color_read(fb::FbDev* dev, const gpusrv::BoView& v, const gpu::pipe::Rect& r, bool raw, uint32_t* out);
 bool color_rows(fb::FbDev* dev, const GemBo& bo, size_t off, size_t n, char* out);

@@ -19,6 +19,10 @@ constexpr uint16_t kVbeIdxXOffset     = 8;
 constexpr uint16_t kVbeIdxYOffset     = 9;
 constexpr uint16_t kVbeIdxVideoMem64k = 10;
 
+// QEMU extended registers at BAR2 + 0x600: their size, then the byte order the display reads pixels in
+constexpr uintptr_t kQextSize = 0x600, kQextEndian = 0x604;
+constexpr uint32_t kQextLittle = 0x1e1e1e1eu;
+
 constexpr uint16_t kVbeDisabled       = 0x00u;
 constexpr uint16_t kVbeEnabled        = 0x01u;
 constexpr uint16_t kVbeLfbEnabled     = 0x40u;
@@ -112,6 +116,10 @@ FbDev* probe_bochs_vbe_pci(abi::IoRing& /*ring*/, const abi::PciDevInfo& pinfo) 
 
     const uint16_t id = g_bochs.vbe_read(kVbeIdxId);
     if ((id & 0xFFF0u) != 0xB0C0u) return nullptr;
+
+    // Screen formats are little-endian pixel words; QEMU starts big-endian targets with big-endian ones
+    if (g_bochs.mmio_regs && abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(g_bochs.mmio_regs + kQextSize)) >= 8u)
+        *reinterpret_cast<volatile uint32_t*>(g_bochs.mmio_regs + kQextEndian) = kQextLittle;
 
     FbDev& b = g_bochs.base;
     b.name = "bochs-vbe";

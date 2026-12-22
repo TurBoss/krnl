@@ -1142,6 +1142,24 @@ void glWindowTitle(const char* title) {
 }
 static bool wm_attach_slot(GlContext& g, uint32_t slot, uint32_t bo_handle);
 
+// Window colour buffers of format f (kNative: 32 bits)
+static void win_color_req(abi::DrmReq& gc, abi::Fmt2d f) {
+    gc.bpp = f == abi::Fmt2d::kNative ? 32u : gpu::fmt2d(f).bpp;
+    gc.fmt = static_cast<uint32_t>(f);
+}
+
+// kFmtCap* of one pipe format before glsl_init; 0 when the pipe does not report them
+static uint32_t pipe_fmt_caps_of(GlContext& g, abi::PipeFmt f) {
+    constexpr uint32_t kOff = 128u;
+    const uint32_t end = 4u + (static_cast<uint32_t>(f) + 1u) * 4u;
+    abi::DrmReq r{};
+    r.op = static_cast<uint32_t>(abi::DrmOp::kFormatCaps);
+    r.cs_shm_id = static_cast<uint32_t>(g.shm_id), r.cs_shm_off = kOff, r.cs_bytes = end;
+    abi::DrmResp resp{};
+    if (f == abi::PipeFmt::kNone || !drm_call(r, &resp) || resp.size < end) return 0u;
+    return abi::rd_le32(reinterpret_cast<const uint8_t*>(g.shm_buf) + kOff + end - 4u);
+}
+
 static void wm_resize_buffers(GlContext& g, uint32_t new_w, uint32_t new_h) {
     if (!g.wm_active || new_w < 32u || new_h < 32u) return;
     if (new_w == g.win_w && new_h == g.win_h) return;
@@ -1150,7 +1168,8 @@ static void wm_resize_buffers(GlContext& g, uint32_t new_w, uint32_t new_h) {
     abi::DrmReq gc{};
     gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     gc.flags = abi::kGemFlagVram;
-    gc.width = bw; gc.height = bh; gc.bpp = 32u; gc.x = abi::kTexUseTarget;
+    gc.width = bw; gc.height = bh; gc.x = abi::kTexUseTarget;
+    win_color_req(gc, g.win_fmt);
     abi::DrmResp r0{}, r1{};
     if (!drm_call(gc, &r0) || r0.handle == 0u) return;
     uint32_t new_bo0 = r0.handle, new_bo1 = r0.handle;
@@ -1492,11 +1511,23 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
             else if (usr::str_eq(env, "24")) want_depth = 24;
         }
     }
-    const uint32_t color_bpp = (want_bpp == 16 && (g.caps & abi::kDrmCapPipeHw) != 0u) ? 16u : 32u;
+    // Like a GLX visual of the screen's depth the window has its format where the pipe renders it, so it flips or
+    // copies without conversion; other ones present from 32 bits
+    const auto screen = gpu::fmt2d_valid(static_cast<abi::Fmt2d>(res.shm_id)) ? static_cast<abi::Fmt2d>(res.shm_id) : abi::Fmt2d::kXrgb8888;
+    const bool screen32 = gpu::fmt2d_same_layout(screen, abi::Fmt2d::kXrgb8888); // of the 32-bit default
+    g.win_fmt = abi::Fmt2d::kNative;
+    if (want_bpp == 16 && (g.caps & abi::kDrmCapPipeHw) != 0u)
+        g.win_fmt = screen == abi::Fmt2d::kXrgb1555 ? screen : abi::Fmt2d::kRgb565;
+    else if (!want_bpp && !screen32 && (g.caps & abi::kDrmCapPipe) &&
+             (pipe_fmt_caps_of(g, gpu::fmt2d_color(screen)) & abi::kFmtCapRender))
+        g.win_fmt = screen;
+    const uint32_t color_bpp = g.win_fmt == abi::Fmt2d::kNative ? 32u : gpu::fmt2d(g.win_fmt).bpp;
+    const bool screen_fmt = g.win_fmt == abi::Fmt2d::kNative ? screen32 : g.win_fmt == screen;
 
     abi::DrmReq gc{};
     gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
-    gc.width = g.width; gc.height = g.height; gc.bpp = color_bpp;
+    gc.width = g.width; gc.height = g.height;
+    win_color_req(gc, g.win_fmt);
     // The BOs take turns as the back buffer. On a fixed scanout, drawing
     // into any of them must leave the displayed frame intact until kPresent.
     const bool accelerated = (g.caps & (abi::kDrmCap3dAccel | abi::kDrmCapPipeHw)) != 0u;
@@ -1504,7 +1535,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     g.covers = !g.wm_active && g.win_w >= res.width && g.win_h >= res.height;
     // A partial window can have screen-sized backing buffers. Keep those
     // out of reserved scanout memory so the tile renderer can copy them.
-    const bool scanout = !padded && !g.wm_active && color_bpp == 32u && (g.covers || !(g.caps & abi::kDrmCapPrivateWindow));
+    const bool scanout = !padded && !g.wm_active && screen_fmt && (g.covers || !(g.caps & abi::kDrmCapPrivateWindow));
     const bool direct = scanout && accelerated && !wide && (!double_buffer || (g.covers && (g.caps & abi::kDrmCapHwScanout)));
     // The framebuffer itself is linear: windows that flip leave it alone when others are faster
     const bool framebuffer = direct && !(double_buffer && (g.caps & abi::kDrmCapTileScanout));
@@ -1592,7 +1623,7 @@ GLboolean glCreateWindowContext(GLboolean double_buffer, GLsizei win_w, GLsizei 
     }
     if (g.core) set_gl_cap(GL_POINT_SPRITE, true); // always on there
     // The pipe keeps alpha out of draws and blending; the fixed-function paths always have it
-    g.win_rgb = !g_win_alpha && g.glsl;
+    g.win_rgb = (!g_win_alpha || (g.win_fmt != abi::Fmt2d::kNative && !gpu::fmt2d(g.win_fmt).a.bits)) && g.glsl;
     g.point_size_max = max_point_size();
     return true;
 }
