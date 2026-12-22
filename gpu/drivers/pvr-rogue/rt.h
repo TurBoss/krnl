@@ -36,6 +36,9 @@ void program_bases();
 bool submit_clear_rgba8(uint64_t gpu_va, uint32_t width, uint32_t height,
                         uint32_t pitch_bytes, uint32_t color_word);
 
+// Submit a CDM compute control stream via the CDM FWCOMMONCONTEXT & KCCB.
+bool submit_cdm(uint64_t ctrl_stream_va, uint32_t flags = 0u);
+
 // Synchronous execution: completed work is immediately visible to fences.
 uint32_t clear_count();
 uint32_t clear_failure_count();

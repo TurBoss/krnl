@@ -2561,6 +2561,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_unichrome_unichrome_display.o \
 	$(USER_DIR)/fb_unichrome_unichrome_2d.o \
 	$(USER_DIR)/fb_unichrome_unichrome_3d.o \
+	$(USER_DIR)/fb_r128.o \
+	$(USER_DIR)/fb_r128_r128_display.o \
+	$(USER_DIR)/fb_r128_r128_2d.o \
+	$(USER_DIR)/fb_r128_r128_3d.o \
 	$(USER_DIR)/fb_i810.o \
 	$(USER_DIR)/fb_i810_i810_display.o \
 	$(USER_DIR)/fb_i810_i810_2d.o \
@@ -2930,6 +2934,14 @@ $(USER_DIR)/fb_unichrome.o: gpu/drivers/via-unichrome/driver.cc $(UNICHROME_HDRS
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_unichrome_%.o: gpu/drivers/via-unichrome/%.cc $(UNICHROME_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+R128_HDRS := $(wildcard gpu/drivers/ati-rage128/*.h) gpu/drivers/amd-common/ddc_gpio.h gpu/drivers/amd-common/legacy_pll.h gpu/drivers/common/pm4.h gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h gpu/drivers/common/firmware.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_r128.o: gpu/drivers/ati-rage128/driver.cc $(R128_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_r128_%.o: gpu/drivers/ati-rage128/%.cc $(R128_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 

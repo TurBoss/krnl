@@ -143,6 +143,52 @@ Program compute_shared_update(uint64_t shared_va, uint32_t dwords) {
     return p;
 }
 
+Program vertex_attrib_fetch(uint32_t usc_offset, const VertexAttr* attrs,
+                            uint32_t nattrs, uint32_t temps) {
+    Program p{};
+    if (!attrs || nattrs == 0u) return p;
+    if (nattrs > 4u) nattrs = 4u;
+    // Data words 0..1: DOUTU task descriptor (USC offset + temp blocks).
+    p.data[0] = usc_offset;
+    const uint32_t temp_blocks = temps ? (((temps + 3u) / 4u) & 0x7fu) : 0u;
+    p.data[1] = temp_blocks << 3u;
+    uint32_t dw = 2u;
+    uint32_t cw = 0u;
+    for (uint32_t i = 0; i < nattrs && dw + 4u <= Program::kMaxDataWords && cw + 4u <= Program::kMaxCodeWords; ++i) {
+        const VertexAttr& a = attrs[i];
+        const uint64_t va = a.vb_va + a.offset;
+        const uint32_t stride_slot = dw;
+        p.data[dw++] = a.stride;
+        p.data[dw++] = static_cast<uint32_t>(va);
+        p.data[dw++] = static_cast<uint32_t>(va >> 32u);
+        p.data[dw++] = 0x80000000u | ((a.dst_vi & 0xffu) << 16u) | (a.dwords & 0x3fu);
+        // MAD(idx, stride, base) + DOUTD
+        p.code[cw++] = 0xe0080083u | ((stride_slot & 0x3fu) << 8u);
+        p.code[cw++] = 0xf0000000u | ((stride_slot + 1u) & 0x3fu);
+    }
+    p.code[cw++] = 0xfc000002u; // DOUTU + HALT
+    p.code[cw++] = 0xd3000000u;
+    while (dw & 3u) p.data[dw++] = 0u;
+    p.data_words = dw;
+    p.code_words = cw;
+    return p;
+}
+
+Program stream_out_program(uint64_t so_va, uint32_t max_bytes, uint32_t stride_dwords) {
+    Program p{};
+    if (!so_va || max_bytes == 0u || stride_dwords == 0u) return p;
+    p.data[0] = static_cast<uint32_t>(so_va);
+    p.data[1] = static_cast<uint32_t>(so_va >> 32u);
+    p.data[2] = max_bytes;
+    p.data[3] = stride_dwords;
+    p.data_words = 4u;
+    // ST + HALT for VCE stream-out buffer descriptor update.
+    p.code[0] = 0xf0080000u;
+    p.code[1] = 0xd3000000u;
+    p.code_words = 2u;
+    return p;
+}
+
 Program coeff_program(uint32_t ninputs, bool perspective) {
     Program p{};
     if (ninputs == 0u || ninputs > 4u) return p;

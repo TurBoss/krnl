@@ -75,14 +75,75 @@ enum : uint32_t {
     kPbeZero = 5u,
 };
 
-// PBE_WORD0_MRT0: linear single-sampled colour target, no compression.
+// PBE_WORD0_MRT0: linear single-sampled or MSAA-downsampled colour target.
 // swiz bytes are the source channels for destination memory bytes 0..3.
 constexpr uint64_t pbe_word0(uint32_t stride_pixels, uint32_t swiz0, uint32_t swiz1,
-                             uint32_t swiz2, uint32_t swiz3, uint32_t min_clip_x = 0u) {
+                             uint32_t swiz2, uint32_t swiz3, uint32_t min_clip_x = 0u,
+                             bool downsample = false) {
     const uint32_t lo = (swiz0 << 20u) | (swiz1 << 23u) | (swiz2 << 26u) |
                         (swiz3 << 29u) | ((min_clip_x & 0x3fffu) << 6u);
-    const uint32_t hi = 0x02000000u | (((stride_pixels ? stride_pixels - 1u : 0u) >> 1u) << 2u);
+    const uint32_t hi = 0x02000000u | (downsample ? (1u << 19u) : 0u) |
+                        (((stride_pixels ? stride_pixels - 1u : 0u) >> 1u) << 2u);
     return (uint64_t{hi} << 32u) | lo;
+}
+
+// ISP_AA register mode for MSAA sample count (1->0, 2->1, 4->2, 8->3).
+constexpr uint32_t isp_aa_mode(uint32_t samples) {
+    if (samples >= 8u) return 3u;
+    if (samples >= 4u) return 2u;
+    if (samples >= 2u) return 1u;
+    return 0u;
+}
+
+// PowerVR Rogue rectangular Morton (Z-order) twiddle index for 2D textures:
+// interleaves bits up to min(w, h) (x in bit 1, y in bit 0 for PowerVR TPU),
+// then places remaining high bits of the larger dimension above.
+constexpr uint32_t morton_2d(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    uint32_t idx = 0u;
+    uint32_t bit = 0u;
+    uint32_t shift = 0u;
+    uint32_t mw = w > 1u ? next_pow2(w) : 1u;
+    uint32_t mh = h > 1u ? next_pow2(h) : 1u;
+    while (mw > 1u || mh > 1u) {
+        if (mh > 1u) {
+            idx |= ((y >> bit) & 1u) << shift++;
+            mh >>= 1u;
+        }
+        if (mw > 1u) {
+            idx |= ((x >> bit) & 1u) << shift++;
+            mw >>= 1u;
+        }
+        ++bit;
+    }
+    return idx;
+}
+
+constexpr uint64_t twiddled_2d_size(uint32_t w, uint32_t h, uint32_t bpp) {
+    return uint64_t{next_pow2(w)} * next_pow2(h) * bpp;
+}
+
+inline void twiddle_2d_copy(uint8_t* dst, const uint8_t* src, uint32_t w, uint32_t h,
+                            uint32_t src_pitch, uint32_t bpp) {
+    const uint32_t pw = next_pow2(w), ph = next_pow2(h);
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* row = src + uint64_t{y} * src_pitch;
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint32_t idx = morton_2d(x, y, pw, ph);
+            __builtin_memcpy(dst + uint64_t{idx} * bpp, row + uint64_t{x} * bpp, bpp);
+        }
+    }
+}
+
+inline void detwiddle_2d_copy(uint8_t* dst, const uint8_t* src, uint32_t w, uint32_t h,
+                              uint32_t dst_pitch, uint32_t bpp) {
+    const uint32_t pw = next_pow2(w), ph = next_pow2(h);
+    for (uint32_t y = 0; y < h; ++y) {
+        uint8_t* row = dst + uint64_t{y} * dst_pitch;
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint32_t idx = morton_2d(x, y, pw, ph);
+            __builtin_memcpy(row + uint64_t{x} * bpp, src + uint64_t{idx} * bpp, bpp);
+        }
+    }
 }
 
 // PBE_WORD0_MRT0 swizzles for the gpu-srv linear formats (memory byte order).
@@ -265,6 +326,26 @@ enum : uint32_t {
     kTexFmtU16U16U16U16 = 29u,
     kTexFmtF32F32 = 34u,
     kTexFmtF32F32F32F32 = 61u,
+    // Compressed formats (TEXSTATE_FORMAT_COMPRESSED).
+    kTexFmtAstc4x4 = 0u,
+    kTexFmtAstc8x8 = 7u,
+    kTexFmtBc1 = 44u,
+    kTexFmtBc2 = 45u,
+    kTexFmtBc3 = 46u,
+    kTexFmtBc4U = 47u,
+    kTexFmtBc4S = 48u,
+    kTexFmtBc5U = 49u,
+    kTexFmtBc5S = 50u,
+    kTexFmtBc6hU = 51u,
+    kTexFmtBc6hS = 52u,
+    kTexFmtBc7 = 53u,
+    kTexFmtEtc2Rgb = 68u,
+    kTexFmtEtc2Rgba = 69u,
+    kTexFmtEtc2PunchthroughA = 70u,
+    kTexFmtEacR11U = 71u,
+    kTexFmtEacR11S = 72u,
+    kTexFmtEacRg11U = 73u,
+    kTexFmtEacRg11S = 74u,
     kTexGammaNone = 0u,
     kTexGammaSrgb = 1u,
     kTexSwizSrc0 = 0u,

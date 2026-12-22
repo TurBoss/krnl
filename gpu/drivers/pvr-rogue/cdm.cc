@@ -144,6 +144,7 @@ bool dispatch(const usc::ComputeProgram& prog, const Binding& bind,
     cs_words += kw;
 
     if (!rt::flush_gpu_range(g_cdm.arena_gva, kOffCtrlStream + cs_words * 4u)) return false;
+    if (!rt::submit_cdm(g_cdm.arena_gva + kOffCtrlStream)) return false;
     ++g_cdm.dispatches;
     return true;
 }
