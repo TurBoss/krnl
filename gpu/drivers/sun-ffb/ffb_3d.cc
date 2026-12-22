@@ -242,6 +242,37 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
 }
 
 // Colour, depth and stencil of the target in one rectangle; fast fills when nothing is masked
+// Constant colour into the pmask planes of A or B, constant Z and the ymask planes of Y into C
+bool clear_rect(FfbDev& d, uint32_t plane, const pipe::Rect& r, uint32_t pmask, bool z, uint32_t ymask, uint32_t pixel, uint32_t zv,
+                uint32_t yv) {
+    uint32_t fbcv = (pmask ? fbc_wb(plane) : 0u) | fbc_rb(plane) | kFbcWeForceOn | kFbcWmCombined | kFbcSbBoth | kFbcXeOff |
+                    (pmask ? kFbcRgbeOn : kFbcRgbeOff) | (z ? kFbcZeOn : kFbcZeOff) | (ymask ? kFbcYeOn : kFbcYeOff);
+    if (z || ymask) fbcv |= kFbcWbC;
+    if (!fifo_reserve(d, 16)) return false;
+    set(d, kRegPpc, kPpcRaw | kPpcZsConst | kPpcCsConst);
+    set(d, kRegFg, pixel);
+    set(d, kRegConstZ, zv);
+    set(d, kRegCmp, kCmpAllAlways);
+    set(d, kRegRop, kRopAllNew);
+    set(d, kRegPmask, pmask);
+    set(d, kRegXpmask, 0);
+    set(d, kRegZpmask, kZMax);
+    set(d, kRegYpmask, ymask ? ymask : 0xfu);
+    set(d, kRegXclip, 0);
+    set(d, kRegWid, d.wid);
+    set(d, kRegVclipMin, 0);
+    set(d, kRegVclipMax, 0x7fff7fffu);
+    if (d.caps & kCapStencil) {
+        set(d, kRegConstY, yv & 0xfu);
+        set(d, kRegStencil, kStencilDefault);
+        set(d, kRegStencilCtl, ymask ? kStencilCtlReplace : kStencilCtlOff);
+    }
+    const bool fast = (!pmask || pmask == 0xffffffu) && (!ymask || ymask == 0xfu); // fast fills ignore plane masks
+    if (!fill_area(d, fbcv, r.x, r.y, r.w, r.h, fast)) return false;
+    ++d.n_clears;
+    return true;
+}
+
 bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     FfbDev& d = dev_of(self);
     if (!accel(d)) return pipe_decline(*self, "Elite3D without float microcode");
@@ -256,33 +287,24 @@ bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     const bool ys = st.zs.valid() && (c.mask & abi::kPipeClearStencil) && (d.caps & kCapStencil);
     const uint32_t ymask = ys ? (all ? 0xfu : st.ds.front.writemask & 0xfu) : 0u;
     if (!pmask && !z && !ymask) return true;
-    uint32_t fbcv = (pmask ? fbc_wb(at.plane) : 0u) | fbc_rb(at.plane) | kFbcWeForceOn | kFbcWmCombined | kFbcSbBoth | kFbcXeOff |
-                    (pmask ? kFbcRgbeOn : kFbcRgbeOff) | (z ? kFbcZeOn : kFbcZeOff) | (ymask ? kFbcYeOn : kFbcYeOff);
-    if (z || ymask) fbcv |= kFbcWbC;
-    if (!fifo_reserve(d, 16)) return pipe_decline(*self, "engine timeout");
-    set(d, kRegPpc, kPpcRaw | kPpcZsConst | kPpcCsConst);
-    set(d, kRegFg, pixel_of(c.color) & 0xffffffu);
-    set(d, kRegConstZ, zs_value(c.depth));
-    set(d, kRegCmp, kCmpAllAlways);
-    set(d, kRegRop, kRopAllNew);
-    set(d, kRegPmask, pmask);
-    set(d, kRegXpmask, 0);
-    set(d, kRegZpmask, kZMax);
-    set(d, kRegYpmask, ymask ? ymask : 0xfu);
-    set(d, kRegXclip, 0);
-    set(d, kRegWid, d.wid);
-    set(d, kRegVclipMin, 0);
-    set(d, kRegVclipMax, 0x7fff7fffu);
-    if (d.caps & kCapStencil) {
-        set(d, kRegConstY, c.stencil & 0xfu);
-        set(d, kRegStencil, kStencilDefault);
-        set(d, kRegStencilCtl, ymask ? kStencilCtlReplace : kStencilCtlOff);
-    }
-    const bool fast = (!pmask || pmask == 0xffffffu) && (!ymask || ymask == 0xfu); // fast fills ignore plane masks
-    if (!fill_area(d, fbcv, at.x + r.x, at.y + r.y, r.w, r.h, fast)) return pipe_decline(*self, "engine timeout");
-    ++d.n_clears;
+    r.x += at.x, r.y += at.y;
+    if (!clear_rect(d, at.plane, r, pmask, z, ymask, pixel_of(c.color) & 0xffffffu, zs_value(c.depth), c.stencil))
+        return pipe_decline(*self, "engine timeout");
     return true;
 }
+
+// gpu-srv's depth buffers: kVramC ranges, cleared on first use by whole rows; the CPU has no view of plane C
+bool zs_write(FbDev* self, uint64_t off, const void* src, uint32_t bytes) {
+    FfbDev& d = dev_of(self);
+    const uint64_t rel = off - kVramC, end = rel + bytes;
+    if (src || off < kVramC || end > self->fb_bytes) return false;
+    pipe::Rect r;
+    r.x = 0, r.y = static_cast<uint32_t>(rel / kPitch), r.w = self->width;
+    r.h = static_cast<uint32_t>((end + kPitch - 1u) / kPitch) - r.y;
+    return !bytes || clear_rect(d, 0, r, 0, true, d.caps & kCapStencil ? 0xfu : 0u, 0, 0, 0);
+}
+
+bool zs_read(FbDev*, uint64_t, void*, uint32_t) { return false; }
 
 void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     const FfbDev& d = dev_of(self);
@@ -321,6 +343,10 @@ void init_pipe(FbDev& b) {
     b.pipe_caps = pipe_caps, b.pipe_fmt_caps = pipe_fmt_caps, b.pipe_zs_size = pipe_zs_size;
     b.pipe_clear = pipe_clear, b.draw_tris = draw_tris;
     b.hw_3d_accel = true, b.hw_stencil = dev_of(&b).caps & kCapStencil;
+    if (dev_of(&b).caps & kCapZ) {
+        b.high_start = kVramC, b.high_end = kVramC + b.fb_bytes;
+        b.high_write = zs_write, b.high_read = zs_read, b.zs_high = true;
+    }
 }
 
 } // namespace fb::ffb
