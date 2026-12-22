@@ -351,9 +351,11 @@ struct PciDevice {
     char     driver[24];
 };
 
-// Flattened Device Tree (FDT) discovered platform devices and dynamic /dev/dt text.
+// Unified platform bus device entry (merged from FDT and HAL platform_devices[]).
 struct DtBusDev {
+    char     name[48];
     char     compat[32];
+    char     dt_path[96];
     uint64_t reg_addr;
     uint64_t reg_size;
     uint32_t irq;

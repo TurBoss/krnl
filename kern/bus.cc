@@ -544,38 +544,116 @@ void enumerate_device_tree() {
     g_dt_bus_devs.clear();
     g_dt_node_count = 0;
 
-    if (!g_boot || g_boot->platform_blob == 0) return;
+    if (!g_boot) return;
 
-    hal::fdt::FdtView fdt;
-    if (!hal::fdt::FdtView::parse(g_boot->phys_map_base + static_cast<uintptr_t>(g_boot->platform_blob), fdt)) {
-        return;
+    auto copy_cstr = [](char* dst, size_t cap, const char* src, size_t max_len = ~size_t{0}) {
+        size_t k = 0;
+        while (k + 1u < cap && k < max_len && src && src[k] != '\0') {
+            dst[k] = src[k];
+            ++k;
+        }
+        dst[k] = '\0';
+    };
+
+    auto make_unique_name = [&](char* dst, size_t cap, uint64_t addr, const char* base, size_t base_len) {
+        kern::String s;
+        s.fmt("%llx.", static_cast<unsigned long long>(addr));
+        s.append(base, base_len);
+        const size_t prefix_len = s.size();
+        for (uint32_t suffix = 0; ; ++suffix) {
+            if (suffix > 0) {
+                s.set_size(prefix_len);
+                s.fmt(".%u", suffix);
+            }
+            bool dup = false;
+            for (size_t i = 0; i < g_dt_bus_devs.size(); ++i) {
+                if (str_eq(s.c_str(), s.size(), g_dt_bus_devs[i].name)) { dup = true; break; }
+            }
+            if (!dup) break;
+        }
+        copy_cstr(dst, cap, s.c_str(), s.size());
+    };
+
+    if (g_boot->platform_blob != 0) {
+        hal::fdt::FdtView fdt;
+        if (hal::fdt::FdtView::parse(g_boot->phys_map_base + static_cast<uintptr_t>(g_boot->platform_blob), fdt)) {
+            fdt.walk([&](const hal::fdt::Node& n) {
+                ++g_dt_node_count;
+                const char* compat = n.first_compatible();
+                uint64_t reg_addr = 0, reg_size = 0;
+                const bool has_reg = n.get_reg_phys(0, reg_addr, reg_size);
+                uint32_t irq = 0;
+                const bool has_irq = n.first_irq(irq);
+
+                // Register enabled platform devices with compatible + reg in /dev/bus/platform.
+                if (n.is_okay() && compat && has_reg && reg_addr != 0 &&
+                    !(n.device_type && (hal::fdt::detail::str_eq(n.device_type, "memory") ||
+                                        hal::fdt::detail::str_eq(n.device_type, "cpu")))) {
+                    DtBusDev d{};
+                    const char* bname = (n.name && n.name[0] != '\0') ? n.name : "dev";
+                    size_t blen = 0;
+                    while (bname[blen] != '\0' && bname[blen] != '@') ++blen;
+                    if (blen == 0) { bname = "dev"; blen = 3; }
+                    make_unique_name(d.name, sizeof(d.name), reg_addr, bname, blen);
+                    copy_cstr(d.compat, sizeof(d.compat), compat);
+                    copy_cstr(d.dt_path, sizeof(d.dt_path), n.path);
+                    d.reg_addr = reg_addr;
+                    d.reg_size = reg_size;
+                    d.irq      = has_irq ? irq : 0u;
+                    (void)g_dt_bus_devs.push_back(d);
+                }
+            });
+        }
     }
 
-    fdt.walk([&](const hal::fdt::Node& n) {
-        ++g_dt_node_count;
-        const char* compat = n.first_compatible();
-        uint64_t reg_addr = 0, reg_size = 0;
-        const bool has_reg = n.get_reg_phys(0, reg_addr, reg_size);
-        uint32_t irq = 0;
-        const bool has_irq = n.first_irq(irq);
-
-        // Register enabled platform devices with compatible + reg in /dev/bus.
-        if (n.is_okay() && compat && has_reg && reg_addr != 0 &&
-            !(n.device_type && (hal::fdt::detail::str_eq(n.device_type, "memory") ||
-                                hal::fdt::detail::str_eq(n.device_type, "cpu")))) {
-            DtBusDev d{};
-            size_t k = 0;
-            while (k + 1 < sizeof(d.compat) && compat[k] != '\0') {
-                d.compat[k] = compat[k];
-                ++k;
+    // Merge board-static HAL platform_devices[] into the same unified table.
+    for (uint32_t i = 0; i < g_boot->platform_device_count; ++i) {
+        const hal::PlatformDevice& p = g_boot->platform_devices[i];
+        bool merged = false;
+        for (size_t j = 0; j < g_dt_bus_devs.size(); ++j) {
+            if (g_dt_bus_devs[j].reg_addr == p.phys) {
+                if (g_dt_bus_devs[j].irq == 0 && p.irq != 0) g_dt_bus_devs[j].irq = p.irq;
+                merged = true;
+                break;
             }
-            d.compat[k] = '\0';
-            d.reg_addr = reg_addr;
-            d.reg_size = reg_size;
-            d.irq      = has_irq ? irq : 0u;
-            (void)g_dt_bus_devs.push_back(d);
         }
-    });
+        if (merged) continue;
+        const char* compat = p.compat[0] != '\0' ? p.compat
+                           : p.kind == abi::kPlatformSdhci       ? "sdhci"
+                           : p.kind == abi::kPlatformDwc2        ? "usb-dwc2"
+                           : p.kind == abi::kPlatformEhci        ? "usb-ehci"
+                           : p.kind == abi::kPlatformOhci        ? "usb-ohci"
+                           : p.kind == abi::kPlatformBcmGenet    ? "bcm-genet"
+                           : p.kind == abi::kPlatformBcmPwmAudio ? "bcm-pwm-audio"
+                           : p.kind == abi::kPlatformBcmSdioWifi ? "bcm-sdio-wifi"
+                           : p.kind == abi::kPlatformBcmBtUart   ? "bcm-bt-uart"
+                           : p.kind == abi::kPlatformBcmI2c      ? "bcm-i2c"
+                           : p.kind == abi::kPlatformBcmSpi      ? "bcm-spi"
+                           : p.kind == abi::kPlatformBcmThermal  ? "bcm-thermal"
+                           : p.kind == abi::kPlatformBcmVc4Disp  ? "bcm-vc4-disp"
+                           : p.kind == abi::kPlatformSunxiDe2    ? "sunxi-de2"
+                           : p.kind == abi::kPlatformSunxiTwi    ? "sunxi-twi"
+                           : p.kind == abi::kPlatformDwMmc       ? "dw-mmc"
+                           : p.kind == abi::kPlatformRkGamepad   ? "rk-gamepad"
+                           : p.kind == abi::kPlatformRk817Audio  ? "rk817-audio"
+                           : p.kind == abi::kPlatformRkVop       ? "rk-vop"
+                           : p.kind == abi::kPlatformMaliBifrost ? "mali-bifrost"
+                                                                 : "platform";
+        const char* bname = compat;
+        for (const char* q = compat; *q; ++q) {
+            if (*q == ',' && q[1] != '\0') bname = q + 1;
+        }
+        size_t blen = 0;
+        while (bname[blen] != '\0') ++blen;
+        DtBusDev d{};
+        make_unique_name(d.name, sizeof(d.name), p.phys, bname, blen);
+        copy_cstr(d.compat, sizeof(d.compat), compat);
+        d.dt_path[0] = '\0';
+        d.reg_addr = p.phys;
+        d.reg_size = p.size;
+        d.irq      = p.irq;
+        (void)g_dt_bus_devs.push_back(d);
+    }
 }
 
 // Map memory BAR n uncached (or write-combining if requested and prefetchable) and describe it in `out`.
