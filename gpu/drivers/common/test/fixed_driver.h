@@ -49,6 +49,7 @@ struct Rig {
     std::function<void(PipeFmt color)> color_target; // before the clears of a scene, the format it draws to (e.g. the CPU view)
     bool persp_mip = true; // perspective triangles sample mipmaps exactly (else they are drawn with a perspective of 1)
     uint32_t z24_tolerance = 8; // unorm24 steps a Z24 depth may differ from the reference (float depth formats: more)
+    uint32_t alpha_bits = 8;    // precision in which the card compares alpha with the alpha test reference
     // where the windows' depth, the textures and a second surface of copies go, within the memory the card addresses
     uint32_t depth_at = kDepthAt, tex_at = kTexAt, second_at = 12 << 20;
     float subpixel = 8;         // steps of a pixel in vertex positions
@@ -650,6 +651,11 @@ void test_pictures(uint32_t rounds) {
         }
 
         if (g_rig.scene) g_rig.scene(*st, *f);
+        if (inexact) { // the scene may have replaced the operations the card has not
+            auto has = [&](abi::PipeStencilOp o) { return caps.stencil_ops >> static_cast<uint32_t>(o) & 1; };
+            inexact = false;
+            for (const P::Stencil* s : {&st->ds.front, &st->ds.back}) inexact |= !has(s->fail) || !has(s->zfail) || !has(s->zpass);
+        }
         Triangles tri;
         const bool sum = f->frag_flags & abi::kPipeFragColorSum;
         random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), units, *st, logic && c565, sum, false);
@@ -666,12 +672,13 @@ void test_pictures(uint32_t rounds) {
         if (caps.stencil_ops != 0xff && st->ds.stencil) check(g_notes.count("stencil operation") == inexact, "%s: note of the stencil operation", g_where.c_str());
         g_notes.erase("stencil operation");
         for (const std::string& n : g_notes) check(false, "%s: %s reported missing", g_where.c_str(), n.c_str());
-        // the card compares alpha in 8 bits: thresholds between two steps make the software do the same
+        // the card compares alpha in alpha_bits: thresholds between two steps make the software do the same
         if (f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
             if (f->alpha_func == PipeCompare::kEqual) f->alpha_func = ref ? PipeCompare::kGreaterEqual : PipeCompare::kLessEqual;
             if (f->alpha_func == PipeCompare::kNotEqual) f->alpha_func = ref ? PipeCompare::kLess : PipeCompare::kGreater;
             const bool below = f->alpha_func == PipeCompare::kLess || f->alpha_func == PipeCompare::kGreaterEqual;
-            f->alpha_ref = (static_cast<float>(ref) + (below ? -0.5f : 0.5f)) / 255;
+            const uint32_t top = (1u << g_rig.alpha_bits) - 1, step = (ref * top + 127) / 255;
+            f->alpha_ref = (static_cast<float>(step) + (below ? -0.5f : 0.5f)) / static_cast<float>(top);
         }
         if (twice) st->ds.depth_func = PipeCompare::kAlways;
         on_reference(*st, nullptr, &tri.b);
