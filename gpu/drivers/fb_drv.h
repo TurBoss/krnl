@@ -509,6 +509,7 @@ FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_bochs_vbe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_hp_visfx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_fb(abi::IoRing& ring);
 
 } // namespace fb

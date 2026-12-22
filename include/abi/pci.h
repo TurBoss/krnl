@@ -194,6 +194,8 @@ constexpr uint16_t kPciVendNetvin   = 0x4A14u;
 constexpr uint16_t kPciVendSurecom  = 0x10BDu;
 constexpr uint16_t kPciVendHoltek   = 0x12C3u;
 constexpr uint16_t kPciVendProlan   = 0x8C4Au;
+constexpr uint16_t kPciVendHp       = 0x103Cu;
+constexpr uint16_t kPciDevHpVisfx   = 0x1008u; // HP VISUALIZE-FX5/FX10
 constexpr uint16_t kPciDevAliM5455  = 0x5455u; // ALi / ULi M5455 AC'97 Audio Controller
 
 // IEEE 1394 OHCI FireWire Controller PCI Device IDs
@@ -507,6 +509,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
         }
     }
     if (vendor == kPciVendBochs && device == kPciDevBochsVga) return "qemu-vga";
+    if (vendor == kPciVendHp && device == kPciDevHpVisfx) return "hp-visfx";
     if (vendor == kPciVendMatrox) {
         switch (device) {
             case kPciDevMatrox1064SG:
