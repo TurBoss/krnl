@@ -115,6 +115,8 @@ bool flush_cached_range(abi::IoRing& ring, const void* va, size_t bytes) {
 }
 
 uint32_t aux_fw(uint32_t off) {
+    if (g_rt.dev && g_rt.dev->fw_proc == FwProcessor::kRiscv)
+        return fw::riscv_fw_addr(fw::kAuxHeapOffset + off, true);
     return fw::kMipsHeapBase + fw::kAuxHeapOffset + off;
 }
 

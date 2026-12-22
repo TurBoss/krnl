@@ -139,7 +139,11 @@ uint32_t f32bits(float v) {
     __builtin_memcpy(&u, &v, sizeof(u));
     return u;
 }
-uint32_t aux_fw(uint32_t off) { return fw::kMipsHeapBase + fw::kAuxHeapOffset + off; }
+uint32_t aux_fw(uint32_t off) {
+    if (g_r.dev && g_r.dev->fw_proc == FwProcessor::kRiscv)
+        return fw::riscv_fw_addr(fw::kAuxHeapOffset + off, true);
+    return fw::kMipsHeapBase + fw::kAuxHeapOffset + off;
+}
 
 bool flush_range(const void* va, size_t bytes) {
     return va && bytes && rt::flush_cpu(va, bytes);

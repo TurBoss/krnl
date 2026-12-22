@@ -58,6 +58,10 @@ struct Platform {
     uintptr_t plic_base;
     uint32_t plic_irqs;
     uint32_t plic_context; // of supervisor mode on the boot hart
+    uintptr_t aplic_base = 0;
+    uint32_t aplic_irqs = 0;
+    bool aplic_msi = false;
+    uint32_t boot_hart_idx = 0;
     uintptr_t ecam_base;
     uint32_t ecam_buses; // 0 without PCI
     uint32_t cpu_features = 0;
@@ -172,13 +176,23 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
                 if (addr + size > ram_end) ram_end = addr + size;
                 on_memory(addr, size);
             }
-        } else if (!uart_seen && (n.has_compatible("ns16550a") || n.has_compatible("ns16550") || n.has_compatible("snps,dw-apb-uart"))) {
+        } else if (!uart_seen && (n.has_compatible("ns16550a") || n.has_compatible("ns16550") ||
+                                  n.has_compatible("snps,dw-apb-uart") ||
+                                  n.has_compatible("spacemit,k1-uart") ||
+                                  n.has_compatible("intel,xscale-uart"))) {
             if (!n.get_reg_phys(0, addr, size) || addr == 0) return;
             hw.uart = Uart{.base = static_cast<uintptr_t>(addr), .irq = hw.uart.irq,
                            .shift = n.prop_u32("reg-shift", 0), .width = n.prop_u32("reg-io-width", 1)};
             uint32_t irq = 0;
             if (n.first_irq(irq) && irq != 0) hw.uart.irq = irq;
             uart_seen = true;
+        } else if (n.has_compatible("riscv,aplic")) {
+            if (n.get_reg_phys(0, addr, size) && addr != 0) {
+                hw.aplic_base = static_cast<uintptr_t>(addr);
+                const uint32_t nsrc = n.prop_u32("riscv,num-sources", 512u);
+                hw.aplic_irqs = nsrc < 1023u ? nsrc : 1023u;
+                hw.aplic_msi = n.prop("msi-parent") != nullptr;
+            }
         } else if (n.has_compatible("riscv,plic0") || n.has_compatible("sifive,plic-1.0.0") ||
                    n.has_compatible("allwinner,sun20i-d1-plic") || n.has_compatible("thead,c900-plic") ||
                    n.has_compatible("sophgo,sg2000-plic")) {
