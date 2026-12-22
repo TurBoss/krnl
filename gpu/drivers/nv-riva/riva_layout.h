@@ -12,6 +12,7 @@
 namespace fb::riva {
 
 inline bool is_depth(PipeFmt f) { return f == PipeFmt::kZ16Unorm || f == PipeFmt::kZ24UnormS8Uint; }
+inline uint32_t tile_zeta(PipeFmt f) { return f == PipeFmt::kZ16Unorm ? kZetaZ16 : f == PipeFmt::kZ24UnormS8Uint ? kZetaZ24s8 : 0u; }
 
 // Levels as the 3D engines find them from the base: one after the other, those above 16 bytes 64 byte aligned
 struct Layout {
@@ -51,7 +52,7 @@ inline bool place_of(RivaDev* d, const pipe::Surface& s, Place& p) {
     if (s.pitch) {
         p.off = static_cast<uint32_t>(s.mem.vram), p.pitch = s.driver_zs ? tile_pitch(d, s.width * cpp) : s.pitch;
         if ((p.off & 63u) || (p.pitch & 63u) || p.pitch < s.width * cpp || p.pitch >= 65536) return false;
-        if (s.tiling || s.driver_zs) tile_touch(d, s.mem.vram, s.mem.size, p.pitch);
+        if (s.tiling || s.driver_zs) tile_touch(d, s.mem.vram, s.mem.size, p.pitch, s.driver_zs ? tile_zeta(s.fmt) : 0u);
         return true;
     }
     if (is_depth(s.fmt) && (!fixed::pow2(s.tex_width) || !fixed::pow2(s.tex_height))) { // linear depth textures

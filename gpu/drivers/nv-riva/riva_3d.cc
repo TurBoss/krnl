@@ -467,7 +467,7 @@ bool tex_rows(RivaDev* d, const pipe::Texture& t, uint32_t level, uint32_t layer
         pitch = t.pitch ? t.pitch : t.width * cpp;
     } else if (t.driver_zs || (is_depth(t.fmt) && (!fixed::pow2(t.width) || !fixed::pow2(t.height)))) {
         pitch = t.driver_zs ? tile_pitch(d, t.width * cpp) : fixed::align_to(t.width * cpp, 64);
-        if (t.driver_zs) tile_touch(d, t.mem.vram, t.mem.size, pitch);
+        if (t.driver_zs) tile_touch(d, t.mem.vram, t.mem.size, pitch, tile_zeta(t.fmt));
     } else {
         Layout l;
         if (!l.init(t.fmt, t.width, t.height, t.levels) || level >= t.levels) return false;

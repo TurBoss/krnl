@@ -20,6 +20,7 @@ using abi::PipeFmt;
 struct TiledRange {
     uint32_t off, bytes;
     int region;
+    uint32_t tag = 0, tags = 0; // NV2x depth buffers: the tags of Z compression
 };
 
 struct RivaDev {
@@ -93,7 +94,7 @@ void init_2d(FbDev& b);
 // Tile regions (riva_tile.cc): row bytes of colour and depth buffers, their size, and the region on first use
 uint32_t tile_pitch(const RivaDev* d, uint32_t row_bytes);
 uint64_t tile_bytes(const RivaDev* d, uint32_t pitch, uint32_t height);
-void tile_touch(RivaDev* d, uint64_t off, uint64_t bytes, uint32_t pitch);
+void tile_touch(RivaDev* d, uint64_t off, uint64_t bytes, uint32_t pitch, uint32_t zeta = 0); // zeta: kZetaZ16 or kZetaZ24s8
 void tile_free(FbDev* self, uint64_t off, uint64_t bytes);
 void init_tiles(RivaDev* d);
 

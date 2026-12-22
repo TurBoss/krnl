@@ -49,7 +49,7 @@ struct Card {
     bool s3_dma[2] = {}, tri_dma[2] = {}, tri_surf = false;
     uint32_t t_off[2] = {}, t_fmt[2] = {}, t_filter[2] = {}, cb_a[2] = {}, cb_c[2] = {}, factor = 0, blend = 0, ctrl[3] = {}, fogc = 0;
     uint32_t slot[R::kTriSlots][R::kTriVertexWords] = {};
-    uint64_t triangles = 0, kicks = 0, words = 0, fills = 0, blits = 0, tiles_on = 0;
+    uint64_t triangles = 0, kicks = 0, words = 0, fills = 0, blits = 0, tiles_on = 0, zcomp_on = 0;
 
     void fail(const char* f, uint32_t a = 0, uint32_t b = 0) {
         char s[200];
@@ -103,12 +103,49 @@ struct Card {
         tile_move(addr, limit, pitch);
         ++tiles_on;
     }
+    // NV2x Z compression of a region: the format and the tags it takes, within those of PFB and apart from the others
+    uint32_t zcomp_tags(uint32_t i) const {
+        const uint32_t* t = &reg[(R::kPfbTile + 16 * i) / 4];
+        const uint32_t parts = (reg[R::kPfbCfg0 / 4] & 3) + 1, size = t[1] + 1 - (t[0] & 0x7fffc000u);
+        return ((size + 63) / 64 / parts + 63) & ~63u;
+    }
+    uint32_t zcomp_tag(uint32_t v) const { return v & (chipset >= 0x25 ? 0x000fffffu : 0x03ffffffu); }
+    void zcomp(uint32_t off, uint32_t v) {
+        const uint32_t i = (off - R::kPfbZcomp) / 4, addr = reg[(R::kPfbTile + 16 * i) / 4];
+        if (busy) fail("Z compression %u changed while the engine runs", i);
+        if (!v) return;
+        const bool nv25 = chipset >= 0x25;
+        const uint32_t fmt = v & ~zcomp_tag(v);
+        const bool fmt_ok = nv25 ? fmt == R::kZcompZ16_25 || fmt == R::kZcompZ24s8_25 : fmt == R::kZcompEnable20 || fmt == (R::kZcompEnable20 | R::kZcompZ24s8_20);
+        const uint32_t tag = zcomp_tag(v), n = zcomp_tags(i), last = reg[R::kPfbZcompTags / 4];
+        if (!fmt_ok || !(addr & R::kTileValid20) || !(addr & R::kTileComp20) || uint64_t{tag} + n > uint64_t{last} + 1) return fail("Z compression %u: %x", i, v);
+        for (uint32_t j = 0; j < R::kTileRegions; ++j) {
+            const uint32_t o = reg[(R::kPfbZcomp + 4 * j) / 4];
+            if (j != i && o && (reg[(R::kPfbTile + 16 * j) / 4] & R::kTileComp20) && zcomp_tag(o) < tag + n && tag < zcomp_tag(o) + zcomp_tags(j))
+                fail("Z compression %u and %u share tags", i, j);
+        }
+        ++zcomp_on;
+    }
+    // The compressed region of a depth buffer at off: true without one; false for another format or a colour buffer in it
+    bool zcomp_fits(uint32_t off, bool zeta, bool z24) const {
+        if (chipset < 0x20) return true;
+        for (uint32_t i = 0; i < R::kTileRegions; ++i) {
+            const uint32_t* t = &reg[(R::kPfbTile + 16 * i) / 4];
+            if (!(t[0] & R::kTileValid20) || off < (t[0] & 0x7fffc000u) || off > t[1]) continue;
+            if (!(t[0] & R::kTileComp20)) return true;
+            const uint32_t v = reg[(R::kPfbZcomp + 4 * i) / 4];
+            return zeta && z24 == (chipset >= 0x25 ? (v & R::kZcompZ24s8_25) != 0 : (v & R::kZcompZ24s8_20) != 0);
+        }
+        return true;
+    }
     // PGRAPH keeps a copy that has to match when the engine runs
     void tile_check() {
         if (chipset < 0x10) return;
         const uint32_t gr = chipset >= 0x20 ? R::kGrTile20 : R::kGrTile10;
         for (uint32_t i = 0; i < R::kTileRegions * 4; ++i)
             if ((i & 3) != 3 && reg[(R::kPfbTile + 4 * i) / 4] != reg[(gr + 4 * i) / 4]) return fail("PGRAPH tile region word %u differs from PFB", i);
+        for (uint32_t i = 0; chipset >= 0x20 && i < R::kTileRegions; ++i)
+            if (reg[(R::kPfbZcomp + 4 * i) / 4] != reg[(R::kGrZcomp20 + 4 * i) / 4]) return fail("PGRAPH Z compression %u differs from PFB", i);
     }
 
     // --- host side ---
@@ -143,6 +180,7 @@ struct Card {
         }
         if (off >= 0x400000 && off < 0x402000 && busy) fail("PGRAPH register %x written while the engine runs", off);
         if (chipset >= 0x10 && off >= R::kPfbTile && off < R::kPfbTile + 16 * R::kTileRegions && !(off & 15)) tile(off, v);
+        if (chipset >= 0x20 && off >= R::kPfbZcomp && off < R::kPfbZcomp + 4 * R::kTileRegions) zcomp(off, v);
         if (off >= R::kGrClipMinX && off <= R::kGrClipMaxY) uclip[(off - R::kGrClipMinX) / 4] = v;
         if (off == R::kCache1DmaPut || off == R::kCache1DmaGet) get = put = v;
         if (off == R::kUser + R::kUserPut) return kick(v);

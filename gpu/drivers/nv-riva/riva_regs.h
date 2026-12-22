@@ -18,7 +18,11 @@ constexpr uint32_t kGrTile10 = 0x400b00, kGrTileLimit10 = 0x400b04, kGrTileSize1
 constexpr uint32_t kGrTile20 = 0x400900, kGrTileLimit20 = 0x400904, kGrTileSize20 = 0x400908, kGrZcomp20 = 0x400980;
 constexpr uint32_t kGrRdiIndex = 0x400750, kGrRdiData = 0x400754;
 constexpr uint32_t kRdiTile = 0x00ea0010, kRdiTileLimit = 0x00ea0030, kRdiTileSize = 0x00ea0050, kRdiZcomp = 0x00ea0090;
-constexpr uint32_t kTileValid10 = 0x80000000u, kTileValid20 = 1, kTileRegions = 8;
+constexpr uint32_t kTileValid10 = 0x80000000u, kTileValid20 = 1, kTileComp20 = 2, kTileRegions = 8;
+constexpr uint32_t kPfbZcompTags = 0x100320; // the last tag of Z compression (nouveau nv20_fb_tags)
+// Z compression word: NV20 enable, Z24S8 and the first tag; NV25 Z16 or Z24S8 and the first tag
+constexpr uint32_t kZcompEnable20 = 0x80000000u, kZcompZ24s8_20 = 0x04000000, kZcompZ16_25 = 0x00100000, kZcompZ24s8_25 = 0x00200000;
+constexpr uint32_t kZetaZ16 = 1, kZetaZ24s8 = 2; // tile_touch of depth buffers, as nouveau's tile flags 16BPP and 32BPP
 constexpr uint32_t kTilingRegion = 1; // ColorSurf::tiling of buffers that take a tile region
 constexpr uint32_t kPextdevBoot0 = 0x101000;
 constexpr uint32_t kPcrtcIntr = 0x600100, kPcrtcIntrEn = 0x600140, kPcrtcStart = 0x600800, kPcrtcCursor = 0x600810;

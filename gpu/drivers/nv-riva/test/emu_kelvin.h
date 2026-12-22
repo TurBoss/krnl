@@ -138,6 +138,7 @@ struct Kelvin {
             return fail("render target format %x at %x", fmt, t.color), false;
         if (!t.swz && ((t.cpitch & 63) || (t.zpitch & 63) || !t.cpitch)) return fail("render target pitch %x", m[KV::kRtPitch / 4]), false;
         if (!dma_color || !dma_zeta) return fail("render target without DMA objects"), false;
+        if (!c->zcomp_fits(t.color, false, false)) return fail("colour buffer %x in a compressed region", t.color), false;
         return true;
     }
     uint32_t color_at(const Target& t, uint32_t x, uint32_t y) { return t.swz ? t.color + Card::swz(t.w, t.h, x, y) * t.cpp : t.color + y * t.cpitch + x * t.cpp; }
@@ -162,6 +163,7 @@ struct Kelvin {
         for (int k = 0; k < 4; ++k)
             if (bits >> (4 + k) & 1)
                 cmask |= t.cpp == 4 ? 0xffu << (k == 3 ? 24 : 16 - 8 * k) : k == 0 ? 0xf800u : k == 1 ? 0x07e0u : k == 2 ? 0x001fu : 0u;
+        if ((bits & 3) && !c->zcomp_fits(t.zeta, true, t.zcpp == 4)) fail("depth buffer %x in a region compressed for another format", t.zeta);
         const uint32_t zmask = (bits & 1 ? (t.zcpp == 4 ? 0xffffff00u : 0xffffu) : 0u) | (bits & 2 && t.zcpp == 4 ? 0xffu : 0u);
         if ((bits & 2) && t.zcpp != 4) fail("stencil clear of a 16 bit depth buffer");
         for (int y = y0; y <= y1; ++y)
@@ -398,6 +400,8 @@ struct Kelvin {
             if (hp < ((t.swz ? t.w : t.cpitch / t.cpp) + 127) / 128 * 128 || !ho || uint64_t{ho} + hp * 2048 > c->vram.size() - R::kRaminReserve)
                 return fail("hierarchical depth buffer %x pitch %x", ho, hp);
         }
+        if ((m[KV::kDepthTestEnable / 4] || m[KV::kStencilEnable / 4]) && !c->zcomp_fits(t.zeta, true, t.zcpp == 4))
+            return fail("depth buffer %x in a region compressed for another format", t.zeta);
         // transform: projection (as GL column major), divide, translation; positions on a 1/16 grid
         double p[3][5], inv_w[3];
         for (int i = 0; i < 3; ++i) {
