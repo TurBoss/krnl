@@ -2462,6 +2462,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_verite_verite_display.o \
 	$(USER_DIR)/fb_verite_verite_2d.o \
 	$(USER_DIR)/fb_verite_verite_3d.o \
+	$(USER_DIR)/fb_nv1.o \
+	$(USER_DIR)/fb_nv1_nv1_display.o \
+	$(USER_DIR)/fb_nv1_nv1_2d.o \
+	$(USER_DIR)/fb_nv1_nv1_3d.o \
 	$(USER_DIR)/fb_r300.o \
 	$(USER_DIR)/fb_r300_r300_display.o \
 	$(USER_DIR)/fb_r300_r300_2d.o \
@@ -2734,6 +2738,14 @@ $(USER_DIR)/fb_verite.o: gpu/drivers/rendition-verite/driver.cc $(VERITE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_verite_%.o: gpu/drivers/rendition-verite/%.cc $(VERITE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+NV1_HDRS := $(wildcard gpu/drivers/nv-nv1/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_nv1.o: gpu/drivers/nv-nv1/driver.cc $(NV1_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_nv1_%.o: gpu/drivers/nv-nv1/%.cc $(NV1_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 

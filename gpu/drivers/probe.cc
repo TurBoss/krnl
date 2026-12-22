@@ -31,6 +31,10 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendMatrox, abi::kPciDevMatrox1064SG,    probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatrox1064SG_2,  probe_matrox_mga_pci},
     {abi::kPciVendRendition, abi::kPciDevRenditionV2x00, probe_rendition_verite_pci},
+    {abi::kPciVendNvidia, abi::kPciDevNv1_0008, probe_nv_nv1_pci},
+    {abi::kPciVendNvidia, abi::kPciDevNv1_0009, probe_nv_nv1_pci},
+    {abi::kPciVendSgs, abi::kPciDevNv1_0008, probe_nv_nv1_pci},
+    {abi::kPciVendSgs, abi::kPciDevNv1_0009, probe_nv_nv1_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxParhelia512, probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxParhelia8x,  probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxParheliaLx,  probe_matrox_parhelia_pci},
@@ -217,6 +221,7 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     const uint32_t pnv_dev = parse_hex_n(ln + 13, 4);
     if (parse_hex_n(ln + 8, 4) == 0x8086 && (pnv_dev == 0xa001 || pnv_dev == 0xa011)) q.aux[1] = 1u << 2;
     if (probe == probe_amd_juniper_pci) q.aux[1] = 1u; // BAR0 VRAM only. BAR2 holds device registers.
+    if (probe == probe_nv_nv1_pci) q.aux[1] = 0u; // NV1 BAR0: registers, channel FIFO and VRAM in one, uncached
     const auto pid = static_cast<uint32_t>(usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 108)));
     // Fails when another process drives the function. Its owner keeps bus mastering when an earlier driver ends late.
     if (usr::pci_bind(ring, ln, "gpu-srv", pid) < 0) return nullptr;
