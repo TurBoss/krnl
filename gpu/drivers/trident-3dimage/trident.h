@@ -54,9 +54,12 @@ struct TrDev {
     bool flip_pending = false;
     // 3D
     gpu::Vec<TexCopy> copies_;
-    bool vendor_edges = false; // the vendor's setup of whole pixel vertices instead of GL's edges
+    bool exact = false;    // option exact_setup: GL's edges and precision cuts instead of the vendor's whole pixel setup
+    bool vtx_open = false; // a vertex setup batch since the fire word vtx_fire
+    uint32_t vtx_fire = 0;
     // Counters
     uint64_t writes = 0, fifo_waits = 0, fills = 0, copies = 0, triangles = 0, lockups = 0, resets = 0;
+    uint64_t edge_setups = 0, vtx_setups = 0;
 };
 
 extern TrDev g_tr;

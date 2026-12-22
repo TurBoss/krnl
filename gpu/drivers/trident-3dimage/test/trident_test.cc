@@ -22,6 +22,10 @@ namespace fb { using namespace trident; }
 #include "trident-setup-vectors.h"
 #define HAVE_VECTORS 1
 #endif
+#if __has_include("trident-vsetup-vectors.h")
+#include "trident-vsetup-vectors.h"
+#define HAVE_VSETUP_VECTORS 1
+#endif
 
 extern "C" {
 char __user_image_end[16]; // for the probe, which is not part of this test
@@ -29,6 +33,7 @@ char __user_image_end[16]; // for the probe, which is not part of this test
 
 static emu::Card g_emu;
 static bool g_stuck = false; // the engine stays busy until CR3A bit 2 is pulsed
+static bool g_exact = false; // cards with the option exact_setup
 
 namespace fb::trident {
 uint32_t r32(uintptr_t mmio, uintptr_t off) {
@@ -92,7 +97,7 @@ void open_card(uint16_t device = fb::kDev9750) {
     g_stuck = false;
     fb::TrDev& d = g_tr;
     d = fb::TrDev{};
-    d.mmio = 0x10000, d.device = device, d.vram = kVram;
+    d.mmio = 0x10000, d.device = device, d.vram = kVram, d.exact = g_exact;
     d.io = fb::vga::mmio_io(d.mmio + fb::kVgaBase), d.io.in = vga_in, d.io.out = vga_out;
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), d.base.vram_bytes = kVram;
     d.base.width = kW, d.base.height = kH, d.base.pitch = kW * 4, d.base.mode_missing = on_missing;
@@ -106,7 +111,15 @@ void open_card(uint16_t device = fb::kDev9750) {
         if (sscanf(e, "%63[^,],%d,%d", buf, &dx, &dy) == 3) scene = std::string("scene ") + buf;
         g_emu.dbg = [](int x, int y) { return x == dx && y == dy && g_where.size() >= scene.size() && g_where.compare(g_where.size() - scene.size(), scene.size(), scene) == 0; };
     }
-    g_rig.name = device == fb::kDev9750 ? "3DImage 9750" : "3DImage 9850";
+    g_rig.name = std::string(device == fb::kDev9750 ? "3DImage 9750" : "3DImage 9850") + (g_exact ? " exact" : "");
+    // The card's precision. Both setups: colour starts of whole 8 bit steps; texture starts in 12.4 (1/32 texel).
+    // exact_setup: GL's edges, the texture steps cut to drift below 1/16 texel. The vendor's setup: whole pixel
+    // vertices; edges one row behind GL's pixel centres (mesa-remeber SETUP-NOTES, measured), so the pixels along them
+    // may differ; the 1/256 texel steps over the 64 pixels of a piece in x and y drift by up to 1/4 texel.
+    g_rig.subpixel = g_exact ? 8 : 1;
+    g_rig.edge_band = g_exact ? 0.0f : 1.0f;
+    g_rig.texel_slack = g_exact ? 1.0f / 32 + 1.0f / 16 : 1.0f / 32 + 1.0f / 4;
+    g_rig.color_start = true;
     g_rig.dev = &d.base, g_rig.vram = &g_emu.vram, g_rig.units = 1;
     g_rig.mixed_clamps = g_rig.stipple4 = g_rig.persp_mip = false;
     g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv;
@@ -134,9 +147,16 @@ void open_card(uint16_t device = fb::kDev9750) {
             if (w == abi::PipeWrap::kClamp) w = abi::PipeWrap::kClampToEdge;
         if (tb.tex.target != abi::PipeTexTarget::k1D) s.wrap[1] = s.wrap[0];
         if (s.mip == abi::PipeMipFilter::kLinear) s.mip = abi::PipeMipFilter::kNearest;
+        if (s.mip != abi::PipeMipFilter::kNone) { // the 7 levels the engine draws, not the first row of one texel wide ones
+            const P::Texture& t = tb.tex;
+            const uint32_t base = std::min(t.base_level, t.levels - 1);
+            uint32_t n = 0;
+            while (n < 6 && base + n + 1 < t.levels && !((t.width >> (base + n + 1)) <= 1 && (t.height >> (base + n + 1)) > 1)) ++n;
+            s.max_lod = std::min(s.max_lod, static_cast<float>(n));
+        }
         const bool alpha = tb.tex.fmt != PipeFmt::kB5G6R5Unorm;
         if (c16 && alpha && b.enable) no_alpha(); // texture alpha at 16 bpp: a key, no partial alpha
-        if (c16 && alpha && atest) s.mag = s.min = abi::PipeFilter::kNearest;
+        if (c16 && atest) s.mag = s.min = abi::PipeFilter::kNearest; // the alpha test at 16 bpp is a key of every texture
     };
     g_rig.caps = {}, d.base.pipe_caps(&d.base, g_rig.caps);
 
@@ -146,10 +166,12 @@ void open_card(uint16_t device = fb::kDev9750) {
         check(!g_emu.busy && !g_tr.dead, "%s: engine not idle", g_where.c_str());
     };
     g_rig.counts = [] {
-        char s[160];
+        char s[240];
         auto n = [](uint64_t v) { return static_cast<unsigned long>(v); };
-        snprintf(s, sizeof(s), "%lu triangles, %lu setups, %lu pixels, %lu writes, %lu FIFO checks, %lu fills, %lu copies, %u texture copies", n(g_tr.triangles),
-                 n(g_emu.triangles), n(g_emu.pixels), n(g_emu.writes), n(g_tr.fifo_waits), n(g_emu.fills), n(g_emu.copies), static_cast<uint32_t>(g_tr.copies_.size()));
+        const double per = g_tr.triangles ? static_cast<double>(g_emu.triangles + g_emu.vtx_triangles) / static_cast<double>(g_tr.triangles) : 0.0;
+        snprintf(s, sizeof(s), "%lu triangles, %lu edge and %lu vertex setups (%.2f per triangle), %lu pixels, %lu writes, %lu FIFO checks, %lu fills, %lu copies, %u texture copies",
+                 n(g_tr.triangles), n(g_emu.triangles), n(g_emu.vtx_triangles), per, n(g_emu.pixels), n(g_emu.writes), n(g_tr.fifo_waits), n(g_emu.fills), n(g_emu.copies),
+                 static_cast<uint32_t>(g_tr.copies_.size()));
         return std::string(s);
     };
 }
@@ -329,7 +351,7 @@ void test_setup_vectors() {
         fb::SetupVertex v[3];
         for (uint32_t k = 0; k < 3; ++k) v[k] = {c.v[k][0], c.v[k][1], c.v[k][2], c.v[k][3], c.argb[k], c.v[k][4], c.v[k][5], 0xff000000u};
         uint32_t w[fb::kSetupMaxWords];
-        const uint32_t got = fb::setup_vendor(st, v, w);
+        const uint32_t got = fb::setup_vendor(st, v, w, true);
         ++n;
         if (got != c.n || memcmp(w, c.w, got * 4)) {
             if (bad++ < 3) {
@@ -369,6 +391,65 @@ void test_encode_vectors() {
         for (uint32_t i = 0; i < c.ntri; ++i) closes += c.tri[i] == fb::kSetupClose;
         check(g_emu.triangles == closes && !g_emu.in_tri && !g_emu.need, "%s: %lu of %u triangles closed", g_where.c_str(), static_cast<unsigned long>(g_emu.triangles), closes);
         check(g_emu.pixels > 0 || c.tex_key, "%s: no pixel drawn", g_where.c_str());
+    }
+#endif
+}
+
+// The vertex setup encoder bit exact against the vectors of the reference model (tools/trident/vsetup.py, which matches
+// the vendor HAL), the vendor's batches through the card model
+void test_vsetup_vectors() {
+#ifdef HAVE_VSETUP_VECTORS
+    g_where = "vertex setup vectors";
+    uint32_t bad = 0, n = 0;
+    auto state = [](const vtx_mode& m) {
+        fb::SetupState st;
+        st.z = m.z, st.color = m.color, st.flat = m.flat, st.tex = m.tex, st.perspective = m.persp;
+        st.log2w = static_cast<uint32_t>(m.log2w), st.log2h = static_cast<uint32_t>(m.log2h);
+        return st;
+    };
+    for (const vtx_vec& c : vtx_vecs) {
+        const fb::SetupState st = state(vtx_modes[c.mode]);
+        fb::SetupVertex v[3];
+        for (uint32_t k = 0; k < 3; ++k) {
+            float f[7];
+            for (uint32_t j = 0; j < 7; ++j) f[j] = fb::fm::from_bits(c.v[k][j]);
+            v[k] = {f[0], f[1], f[2], f[3], c.v[k][4], f[5], f[6], 0};
+        }
+        uint32_t w[fb::kVtxMaxWords];
+        const uint32_t got = fb::setup_vtx(st, v, w, true);
+        ++n;
+        if (got != c.n || memcmp(w, c.w, got * 4)) {
+            if (bad++ < 3) {
+                printf("  vector %u mode %s: %u words, want %u\n   ", n - 1, vtx_modes[c.mode].name, got, c.n);
+                for (uint32_t i = 0; i < got; ++i) printf(" %08x", w[i]);
+                printf("\n   ");
+                for (uint32_t i = 0; i < c.n; ++i) printf(" %08x", c.w[i]);
+                printf("\n");
+            }
+        }
+    }
+    check(!bad, "vertex setup vectors: %u of %u differ", bad, n);
+    // the vendor's framing: fire word, mode words with their vertices, the close word
+    for (const vtx_batch& b : vtx_batches) {
+        open_card();
+        g_where = std::string("vertex setup batch ") + vtx_modes[b.mode].name;
+        g_emu.write(fb::kCmd, fb::kOpDstBpp | 1), g_emu.write(fb::kCmd, fb::kOpPitch | 640u << 16 | 640u);
+        const vtx_mode& m = vtx_modes[b.mode];
+        if (m.tex) { // a wrapped 16 bpp texture at 1 MB
+            g_emu.texfmt = fb::kOpTexFmt | fb::kTexFmtWrap | static_cast<uint32_t>(m.log2w) | static_cast<uint32_t>(m.log2h) << 4;
+            g_emu.texmode = fb::kOpTexMode | (m.persp ? fb::kTexModePerspective : 0u);
+            g_emu.D(fb::kTexBase) = 1u << 20;
+        }
+        if (m.tex && m.color) g_emu.pixel = fb::kOpPixelModulate;
+        for (uint32_t i = 0; i < b.nwrites; ++i) {
+            if (!(i & 7)) (void)g_emu.read(fb::kStatus);
+            g_emu.write(b.writes[i][0], b.writes[i][1]);
+        }
+        for (int i = 0; i < 3; ++i) (void)g_emu.read(fb::kStatus);
+        uint32_t modes = 0;
+        for (uint32_t i = 0; i < b.nwrites; ++i) modes += b.writes[i][0] == fb::kVtxMode && b.writes[i][1] != fb::kVtxClose;
+        check(g_emu.vtx_triangles == modes && !g_emu.vtx_open, "%s: %lu of %u triangles", g_where.c_str(), static_cast<unsigned long>(g_emu.vtx_triangles), modes);
+        check(g_emu.pixels > 0, "%s: no pixel drawn", g_where.c_str());
     }
 #endif
 }
@@ -436,6 +517,60 @@ void test_quad() {
     }
 }
 
+// A mesh of small triangles as applications draw it, depth tested, smooth colours or a mipmapped texture in perspective:
+// the setups per triangle (the vertex setup's case) and the picture against the software pipe
+void test_mesh() {
+    open_card();
+    for (const bool textured : {false, true}) {
+        g_where = g_rig.name + (textured ? ", textured mesh" : ", smooth mesh");
+        auto f = std::make_unique<P::Fixed>();
+        std::unique_ptr<P::State> st(new_state(*f));
+        st->ncolor = 1, st->color[0] = window(PipeFmt::kB5G6R5Unorm, kColorAt), st->zs = window(PipeFmt::kZ16Unorm, g_rig.depth_at);
+        st->ds.depth_test = st->ds.depth_write = true, st->ds.depth_func = abi::PipeCompare::kLess;
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks, c.depth = 1.0f;
+        clear_both(*st, c);
+        P::TexBinding& tb = st->tex[1][0];
+        if (textured) {
+            f->unit[0].flags = abi::kPipeEnvEnable;
+            plain_env(f->unit[0].env), f->unit[0].env.op_rgb = f->unit[0].env.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
+            tb.tex = make_texture(PipeTexTarget::k2D, 64, 64, PipeFmt::kB8G8R8A8Unorm, 7, kTexAt);
+            tb.samp.mip = abi::PipeMipFilter::kNearest, tb.samp.mag = tb.samp.min = abi::PipeFilter::kNearest;
+        }
+        // a plane leaning back: 12 x 10 pixel cells, depth and 1/w smooth over it
+        const uint32_t units = textured ? 1 : 0, stride = 6 + 4 * units, cols = 24, rows = 18;
+        std::vector<float> data;
+        auto vertex = [&](uint32_t i, uint32_t j) {
+            const float x = 16.0f + 12.0f * static_cast<float>(i), y = 12.0f + 10.0f * static_cast<float>(j), w = 1.0f + static_cast<float>(j) / 12.0f;
+            const uint32_t r = 40 + 8 * i, g = 30 + 12 * j, b = 200 - 5 * (i + j);
+            const fb::tnl::Vertex v = {x, y, 0.3f + 0.0005f * x + 0.0003f * y, 1.0f / w, 0xff000000u | r << 16 | g << 8 | b, 0xff000000u};
+            const size_t at = data.size();
+            data.resize(at + stride), memcpy(&data[at], &v, sizeof(v));
+            if (units) data[at + 6] = static_cast<float>(i) / 6.0f, data[at + 7] = static_cast<float>(j) / 6.0f, data[at + 8] = 0, data[at + 9] = 1;
+        };
+        for (uint32_t j = 0; j < rows; ++j)
+            for (uint32_t i = 0; i < cols; ++i)
+                for (const uint32_t k : {0u, 1u, 2u, 2u, 1u, 3u}) vertex(i + (k & 1), j + (k >> 1));
+        fb::tnl::Batch b;
+        b.data = data.data(), b.verts = static_cast<uint32_t>(data.size() / stride), b.stride = stride, b.units = units;
+        const uint64_t tris = g_tr.triangles, edge = g_emu.triangles, vtx = g_emu.vtx_triangles;
+        g_notes.clear();
+        check(dev()->draw_tris(dev(), *st, b), "%s: draw", g_where.c_str());
+        on_reference(*st, nullptr, &b);
+        g_rig.finish();
+        const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
+        const uint32_t tol = 18 + (textured ? 2 + texel_step(tb.tex, tb.tex.levels - 1) : 0);
+        uint32_t bad = 0, drawn = 0;
+        for (uint32_t i = 0; i < kW * kH; ++i) bad += distance(PipeFmt::kB5G6R5Unorm, hw[i], sw[i]) > tol, drawn += (sw[i] & 0xffffffu) != 0;
+        // the outline of the mesh lies edge_band off
+        const uint32_t band = static_cast<uint32_t>(g_rig.edge_band * 2 * (12 * cols + 10 * rows + 2));
+        const uint64_t n = g_tr.triangles - tris, ne = g_emu.triangles - edge, nv = g_emu.vtx_triangles - vtx;
+        printf("%s: %lu triangles, %lu edge and %lu vertex setups (%.2f per triangle), %u pixels differ\n", g_where.c_str(), static_cast<unsigned long>(n), static_cast<unsigned long>(ne),
+               static_cast<unsigned long>(nv), n ? static_cast<double>(ne + nv) / static_cast<double>(n) : 0.0, bad);
+        check(drawn > 12 * cols * 10 * rows * 9 / 10 && bad <= band && g_notes.empty(), "%s: %u of %u pixels differ", g_where.c_str(), bad, drawn);
+    }
+}
+
 // What the hardware has not is named
 void test_notes() {
     open_card();
@@ -472,9 +607,16 @@ int main(int argc, char** argv) {
         open_card(device);
         test_areas(rounds), test_2d(rounds);
     }
-    test_setup_vectors(), test_encode_vectors(), test_coverage(rounds), test_quad(), test_notes();
-    open_card();
-    test_upload(), test_levels(), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
+    test_setup_vectors(), test_vsetup_vectors(), test_encode_vectors(), test_notes();
+    const char* only = getenv("TRIDENT_MODE"); // vendor or exact: the 3D tests of one setup
+    for (const bool exact : {false, true}) { // the vendor's setup by default, the GL encoder of exact_setup
+        if (only && strcmp(only, exact ? "exact" : "vendor")) continue;
+        g_exact = exact;
+        if (exact) test_coverage(rounds);
+        test_quad();
+        open_card();
+        test_upload(), test_levels(), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod(), test_mesh();
+    }
     printf("TRIDENT TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

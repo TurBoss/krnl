@@ -12,9 +12,11 @@
 namespace pvr::rogue::pds {
 
 struct Program {
-    uint32_t data[24]{};
+    static constexpr uint32_t kMaxDataWords = 24u;
+    static constexpr uint32_t kMaxCodeWords = 12u;
+    uint32_t data[kMaxDataWords]{};
     uint32_t data_words = 0;
-    uint32_t code[12]{};
+    uint32_t code[kMaxCodeWords]{};
     uint32_t code_words = 0;
 };
 
@@ -62,5 +64,20 @@ Program compute_kick(uint32_t usc_offset, uint32_t temps, uint32_t coeffs = 0u);
 
 // Compute shared-register DMA upload program (DOUTD) for uniform/SSBO descriptors.
 Program compute_shared_update(uint64_t shared_va, uint32_t dwords);
+
+// Multi-attribute VDM vertex fetch PDS program (up to 4 streams) and
+// VCE transform-feedback stream-out PDS program.
+struct VertexAttr {
+    uint64_t vb_va = 0;
+    uint32_t stride = 0;   // bytes
+    uint32_t offset = 0;   // bytes into vertex
+    uint32_t dwords = 4u;  // 1..4 32-bit components
+    uint32_t dst_vi = 0u;  // destination vertex-input register
+    uint32_t divisor = 0u; // 0 = per-vertex, >0 = per-instance
+};
+
+Program vertex_attrib_fetch(uint32_t usc_offset, const VertexAttr* attrs,
+                            uint32_t nattrs, uint32_t temps);
+Program stream_out_program(uint64_t so_va, uint32_t max_bytes, uint32_t stride_dwords);
 
 } // namespace pvr::rogue::pds

@@ -50,6 +50,11 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {0x3D3Du, 0x07A1u, probe_3dlabs_wildcat_pci}, {0x3D3Du, 0x07A2u, probe_3dlabs_wildcat_pci},
     {0x1091u, 0x07A0u, probe_3dlabs_wildcat_pci},
     {abi::kPciVendVia,    abi::kPciDevViaChrome9Vx900,   probe_via_chrome9_pci},
+    // VIA UniChrome: CLE266, KM400/P4M800, K8M800, PM800, CN700/P4M800 Pro, CX700, P4M890
+    {abi::kPciVendVia, 0x3122u, probe_via_unichrome_pci}, {abi::kPciVendVia, 0x3022u, probe_via_unichrome_pci},
+    {abi::kPciVendVia, 0x7205u, probe_via_unichrome_pci}, {abi::kPciVendVia, 0x3108u, probe_via_unichrome_pci},
+    {abi::kPciVendVia, 0x3118u, probe_via_unichrome_pci}, {abi::kPciVendVia, 0x3344u, probe_via_unichrome_pci},
+    {abi::kPciVendVia, 0x3157u, probe_via_unichrome_pci}, {abi::kPciVendVia, 0x3343u, probe_via_unichrome_pci},
     {abi::kPciVendS3, abi::kPciDevS3Virge, probe_s3_virge_pci},
     {abi::kPciVendS3, abi::kPciDevS3VirgeVx, probe_s3_virge_pci},
     {abi::kPciVendS3, abi::kPciDevS3VirgeDxGx, probe_s3_virge_pci},
@@ -102,6 +107,31 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     // Intel i810, i810-DC100, i810E, i815
     {abi::kPciVendIntel, 0x7121u, probe_intel_i810_pci}, {abi::kPciVendIntel, 0x7123u, probe_intel_i810_pci},
     {abi::kPciVendIntel, 0x7125u, probe_intel_i810_pci}, {abi::kPciVendIntel, 0x1132u, probe_intel_i810_pci},
+    // ATI Rage 128: GL/VR, 4X, Pro, Pro Ultra, Mobility M3/M4
+    {abi::kPciVendAti, 0x4C45u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x4C46u, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x4D46u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x4D4Cu, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x5041u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5042u, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x5043u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5044u, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x5045u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5046u, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x5047u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5048u, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x5049u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x504Au, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x504Bu, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x504Cu, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x504Du, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x504Eu, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x504Fu, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5050u, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x5051u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5052u, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x5053u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5054u, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x5055u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5056u, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x5057u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5058u, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x5245u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5246u, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x5247u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x524Bu, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x524Cu, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5345u, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x5346u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5347u, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x5348u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x534Bu, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x534Cu, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x534Du, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x534Eu, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5446u, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x544Cu, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5452u, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x5453u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x5454u, probe_ati_rage128_pci},
+    {abi::kPciVendAti, 0x5455u, probe_ati_rage128_pci},
     // ATI Mach64: 3D Rage Pro, Rage LT Pro, Rage XL/XC, Rage Mobility
     {abi::kPciVendAti, 0x4742u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4744u, probe_ati_mach64_pci},
     {abi::kPciVendAti, 0x4749u, probe_ati_mach64_pci}, {abi::kPciVendAti, 0x4750u, probe_ati_mach64_pci},
@@ -214,6 +244,8 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendDec, abi::kPciDevDecTga, probe_dec_tga_pci}, {abi::kPciVendDec, abi::kPciDevDecTga2, probe_dec_tga_pci},
     // Cirrus Logic CL-GD5465 (Laguna3D)
     {0x1013u, 0x00d6u, probe_cirrus_laguna_pci},
+    // Silicon Motion Lynx3DM / Lynx3DM+ (SM720), Lynx3D (SM820)
+    {0x126fu, 0x0720u, probe_smi_lynx3d_pci}, {0x126fu, 0x0820u, probe_smi_lynx3d_pci},
 };
 
 constexpr PciFbDriverEntry kPciFbDrivers[] = {
@@ -307,8 +339,9 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
             if (FbDev* d = map_and_probe(ring, ln, probe_amd_gcn_pci)) return d;
         }
         const bool display = ll >= 24 && ln[18] == 'c' && ln[21] == '=' && parse_hex_n(ln + 22, 2) == abi::kPciClassDisplay;
-        if (table == kNativeGpuDrivers && display && (vend == abi::kPciVendNvidia || vend == abi::kPciVendIntel)) {
-            if (FbDev* d = map_and_probe(ring, ln, vend == abi::kPciVendNvidia ? probe_nv_pci : probe_intel_gen6_pci)) return d;
+        const bool nv = vend == abi::kPciVendNvidia || vend == abi::kPciVendNvidiaSgs;
+        if (table == kNativeGpuDrivers && display && (nv || vend == abi::kPciVendIntel)) {
+            if (FbDev* d = map_and_probe(ring, ln, nv ? probe_nv_pci : probe_intel_gen6_pci)) return d;
         }
     }
     return nullptr;

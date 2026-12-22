@@ -3275,6 +3275,10 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 case abi::FsType::kIso9660: fstype = "iso9660"; break;
                 case abi::FsType::kHfsPlus: fstype = "hfsplus"; break;
                 case abi::FsType::kTmpfs: fstype = "tmpfs"; break;
+                case abi::FsType::kUdf: fstype = "udf"; break;
+                case abi::FsType::kSquashfs: fstype = "squashfs"; break;
+                case abi::FsType::kBtrfs: fstype = "btrfs"; break;
+                case abi::FsType::kSmb: fstype = "smb3"; break;
                 default:
                     if (str_eq(svc.path.data(), svc.path.size(), "/nfs")) fstype = "nfs4";
                     else if (str_eq(svc.path.data(), svc.path.size(), "/tmp")) fstype = "tmpfs";

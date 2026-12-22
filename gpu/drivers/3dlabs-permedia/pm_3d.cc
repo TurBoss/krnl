@@ -402,6 +402,8 @@ bool tex_unit(const PmDev* d, const pipe::TexBinding& tb, uint32_t unit, TexUnit
             u.wrap[a] = kTrmClamp;
             // one texel levels are read as two: the repeated texel instead of the border
             if (is_pm3(d) && dim(a ? t.height : t.width, first) == 1) note(dev, "border of a one texel level"), u.wrap[a] = 3u;
+            // and smaller levels of a mipmap, whose coordinates also keep shrinking along such an axis
+            else if (is_pm3(d) && u.mip && dim(a ? t.height : t.width, last) == 1) note(dev, "border of a one texel level");
             break;
         default: note(dev, "wrap mode"), u.wrap[a] = is_pm3(d) ? 3u : kTrmClamp; break;
         }
@@ -562,6 +564,8 @@ void pm3_textures(const PmDev* d, const pipe::State& st, Draw& o) {
                           (u.mag_linear ? kPm3TimMagLinear : 0u) | min << kPm3TimMinShift | (lod ? kPm3TimLod : 0u) | kPm3TimDefault21;
         o.filter_mode |= u.fmt << (i ? kPm3TfmFormat1Shift : kPm3TfmFormat0Shift) | (i ? kPm3TfmOrder1 : kPm3TfmOrder0);
         if (!i) {
+            // the half level for nearest mipmaps also moves the switch to the magnification filter to -0.5
+            if ((min == 2 || min == 4) && u.min_linear != u.mag_linear && u.max_lod > 0.0f && u.min_lod <= 0.0f) note(dev, "magnification filter with nearest mipmaps");
             const float b = fm::clamp(u.bias + (min == 2 || min == 4 ? 0.5f : 0.0f), -16.0f, 15.0f) * 256.0f;
             o.lod_bias = static_cast<uint32_t>(fm::iround(b));
             o.lod_range = (static_cast<uint32_t>(fm::clamp(u.min_lod, 0.0f, 15.0f) * 256.0f) & 0xfff) |

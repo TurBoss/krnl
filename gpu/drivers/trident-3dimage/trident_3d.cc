@@ -311,7 +311,7 @@ struct Ctx {
     uint32_t base[kMaxLevels] = {};
     float tw = 1, th = 1, bias = 0, min_lod = 0, max_lod = 0, c_lod = 0;
     PipeFilter mag = PipeFilter::kNearest, min = PipeFilter::kNearest;
-    bool enlarged = false;
+    bool enlarged = false, short_chain = false;
 };
 
 // GL's level of detail of a triangle at its centre, in texels of the base level
@@ -429,7 +429,9 @@ bool build(TrDev* d, const pipe::State& st, const tnl::Batch& batch, Ctx& c) {
         c.tw = static_cast<float>(w), c.th = static_cast<float>(h);
         // levels beyond the largest level of detail are never sampled
         const float top = fm::max(sm.max_lod, 0.0f);
-        const uint32_t used = top < static_cast<float>(last - base) ? base + static_cast<uint32_t>(fm::ceil_d(top)) : last;
+        uint32_t used = top < static_cast<float>(last - base) ? base + static_cast<uint32_t>(fm::ceil_d(top)) : last;
+        // the engine draws 7 levels, one texel wide levels of taller textures only by their first row
+        while (used > base && (used - base > 6 || ((t.width >> used) <= 1 && (t.height >> used) > 1))) --used, c.short_chain = true;
         c.mip = sm.mip != abi::PipeMipFilter::kNone && used > base;
         if (c.mip && sm.mip == abi::PipeMipFilter::kLinear) note(dev, "trilinear filter");
         c.levels = c.mip ? used - base + 1 : 1;
@@ -452,7 +454,7 @@ bool build(TrDev* d, const pipe::State& st, const tnl::Batch& batch, Ctx& c) {
         // texture alpha: the texels at 32 bpp; at 16 bpp a colour key of what the alpha test or blending drops
         const bool alpha = c.atest || c.blend_alpha;
         // nearest texels only (no triangle minified with a linear filter): an enlarged copy gives finer coordinates
-        bool sharp = sm.mag == PipeFilter::kNearest && (c.levels == 1 || sm.min == PipeFilter::kNearest);
+        bool sharp = d->exact && sm.mag == PipeFilter::kNearest && (c.levels == 1 || sm.min == PipeFilter::kNearest);
         if (sharp && tnl::min_filter(sm) != PipeFilter::kNearest)
             for (uint32_t i = 0; i + 3 <= batch.verts && sharp; i += 3) {
                 SetupVertex v[3];
@@ -593,25 +595,58 @@ struct Draw {
     const Ctx& c;
     SetupState st;
     uint32_t fire;
+    bool vtx = false; // the triangle may go through the vertex setup
     bool dropped = false;
 };
 
-void emit_piece(void* ctx, const SetupVertex* v, const SetupVertex* planes, uint32_t sat) {
+void close_vtx(TrDev* d) {
+    if (d->vtx_open) out(d, kVtxMode, kVtxClose), d->vtx_open = false;
+}
+
+// The vendor's vertex setup for small triangles: one fire word per batch, the mode word and the vertices
+bool emit_vtx(Draw& dr, const SetupVertex* c) {
+    TrDev* d = dr.d;
+    uint32_t w[kVtxMaxWords];
+    const uint32_t n = setup_vtx(dr.st, c, w);
+    if (!n) return false;
+    if (d->vtx_open && d->vtx_fire != dr.fire) close_vtx(d);
+    if (!d->vtx_open) out(d, kFire, dr.fire), d->vtx_open = true, d->vtx_fire = dr.fire;
+    out(d, kVtxMode, w[0]);
+    const uint32_t per = (n - 1) / 3;
+    for (uint32_t i = 1; i < n; ++i) {
+        const uint32_t k = (i - 1) % per;
+        uint32_t reg = kVtxXy;
+        if (k + 1 < per) { // Z, colour, texture, W in register order, the present ones
+            uint32_t regs[4], m = 0;
+            if (dr.st.z) regs[m++] = kVtxZ;
+            if (dr.st.color) regs[m++] = kVtxColor;
+            if (dr.st.tex) regs[m++] = kVtxUv;
+            if (dr.st.tex && dr.st.perspective) regs[m++] = kVtxW;
+            reg = regs[k];
+        }
+        out(d, reg, w[i]);
+    }
+    ++d->vtx_setups;
+    return true;
+}
+
+uint32_t emit_piece(void* ctx, const SetupVertex* v, const SetupVertex* planes, uint32_t sat) {
     Draw& dr = *static_cast<Draw*>(ctx);
     TrDev* d = dr.d;
     uint32_t w[kSetupMaxWords], n;
-    if (d->vendor_edges) {
+    if (!d->exact) {
         SetupVertex c[3] = {v[0], v[1], v[2]};
+        setup_snap(dr.st, c, planes, dr.st.spec_add);
         for (SetupVertex& p : c) p.argb = setup_color(dr.st, p, sat);
+        if (dr.vtx && planes == v && emit_vtx(dr, c)) return 0;
         n = setup_vendor(dr.st, c, w);
     } else {
         n = setup_gl(dr.st, v, w, nullptr, planes, sat);
     }
-    if (n == kSetupRows || n == kSetupCols) {
-        dr.dropped = true;
-        return;
-    }
-    if (!n) return;
+    if (n == kSetupRows || n == kSetupCols) return n;
+    if (!n) return 0;
+    close_vtx(d);
+    ++d->edge_setups;
     const uint32_t len = 1 + 3 + setup_attr_words(dr.st) + 3;
     if (dr.c.const_alpha) {
         uint32_t a = 0;
@@ -632,6 +667,7 @@ void emit_piece(void* ctx, const SetupVertex* v, const SetupVertex* planes, uint
     out(d, kSetup, w[at]);
     // blocks of 18 words and more overwrite the key colour and the fog colour
     if (len > 18 && dr.c.key) out(d, kColorFg, dr.c.key_color | dr.c.key_color << 16);
+    return 0;
 }
 
 } // namespace
@@ -670,17 +706,24 @@ bool tr_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     ss.log2w = c.log2w, ss.log2h = c.log2h, ss.levels = c.sent, ss.perspective = c.tex, ss.spec_add = c.spec, ss.fog = c.fog;
     uint32_t fire = kFireTri | (c.depth ? kFireZ : 0u) | (c.logic ? kFireRop : 0u);
     if (c.tex) fire |= kFireTex | (c.modulate ? kFireModulate : 0u);
-    bool varying = false, small_linear = false;
+    bool varying = false, small_linear = false, deep = false;
     for (uint32_t i = 0; i + 3 <= b.verts; i += 3) {
         SetupVertex v[3];
         vertices(c, b, i, v);
         if (c.const_alpha && (v[0].argb >> 24 != v[1].argb >> 24 || v[0].argb >> 24 != v[2].argb >> 24)) varying = true;
         uint32_t f = fire;
+        dr.vtx = !d->exact && !c.const_alpha && !c.key;
         if (c.tex) { // level and filter of the triangle
             const float lam = tri_lod(c, v);
+            // the vertex setup finds its own level, of the texture as sent: not past 64 texels per pixel, not enlarged
+            if (c.mip && (c.enlarged || lam >= 5.0f)) dr.vtx = false;
+            if (c.clamp) // its rebase by whole repeats from 2 on would move clamped coordinates
+                for (uint32_t k = 0; k < 3; ++k) dr.vtx &= fm::fabs(v[k].u) < 2.0f && fm::fabs(v[k].v) < 2.0f;
             const bool minify = lam > c.c_lod;
             uint32_t level = 0;
-            if (minify && c.mip && lam > 0.5f) level = fm::min(static_cast<uint32_t>(fm::ceil(lam + 0.5f)) - 1u, c.levels - 1);
+            if (minify && c.mip && lam > 0.5f) level = static_cast<uint32_t>(fm::ceil(lam + 0.5f)) - 1u;
+            if (level >= c.levels && c.short_chain) deep = true;
+            level = fm::min(level, c.levels - 1);
             const bool linear = (minify ? c.min : c.mag) == PipeFilter::kLinear;
             if (linear) f |= kFireBilinear;
             ss.tex_drift = linear ? 1.0f / 8 : 1.0f / 16; // nearest texels flip at their borders, bilinear ones blend
@@ -692,7 +735,7 @@ bool tr_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
         bool outside = false;
         for (uint32_t k = 0; k < 3; ++k) outside |= v[k].x < 0.0f || v[k].y < 0.0f || v[k].x > kClipX || v[k].y > kClipY;
         if (!outside) {
-            setup_pieces(ss, v, !d->vendor_edges, emit_piece, &dr);
+            dr.dropped |= !setup_pieces(ss, v, d->exact, emit_piece, &dr);
             continue;
         }
         SetupVertex p[kClipMax], q[kClipMax];
@@ -702,12 +745,14 @@ bool tr_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
         n = clip_plane(p, n, q, 0, kClipX, false), n = clip_plane(q, n, p, 1, kClipY, false);
         for (uint32_t k = 1; k + 1 < n; ++k) {
             const SetupVertex t3[3] = {p[0], p[k], p[k + 1]};
-            setup_pieces(ss, t3, !d->vendor_edges, emit_piece, &dr);
+            dr.dropped |= !setup_pieces(ss, t3, d->exact, emit_piece, &dr, v); // the planes of the whole triangle
         }
     }
+    close_vtx(d);
     for (int i = 0; i < 6; ++i) out(d, kColorBg, c.fog_color); // pushes the setup pipeline
     if (varying) note(self, "vertex alpha varying in a blended untextured triangle");
     if (small_linear) note(self, "linear filter of a texture smaller than 16 texels");
+    if (deep) note(self, "mip level beyond the 7th or one texel wide");
     if (dr.dropped) note(self, "triangle beyond the range of the setup");
     return true;
 }
@@ -823,10 +868,11 @@ bool tr_vram_reclaim(FbDev* self) {
     return any;
 }
 
+// exact_setup = 1: GL's edges and the precision cuts (a quality and debug switch, 2 to 4 times the setups)
 bool tr_hw_set(FbDev* self, const char* key, size_t len, uint32_t value) {
-    constexpr char kEdges[] = "vendor_edges";
-    if (len != sizeof(kEdges) - 1 || __builtin_memcmp(key, kEdges, len)) return false;
-    dev_of(self)->vendor_edges = value != 0;
+    constexpr char kExact[] = "exact_setup";
+    if (len != sizeof(kExact) - 1 || __builtin_memcmp(key, kExact, len)) return false;
+    dev_of(self)->exact = value != 0;
     return true;
 }
 

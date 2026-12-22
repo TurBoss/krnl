@@ -248,7 +248,9 @@ int32_t mount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, char* 
     VolumeArgs args;
     const bool explicit_cdda = fs_type && str_eq(fs_type, "cdda");
     args.set(dev, usr::cstr_len(dev), mnt_arg, (rw || explicit_cdda) ? " rw" : "");
-    static constexpr const char* kServices[] = {"ext2-srv", "fat-srv", "iso9660-srv", "hfs-srv", "cdda-srv"};
+    static constexpr const char* kServices[] = {
+        "ext2-srv", "fat-srv", "btrfs-srv", "udf-srv", "squashfs-srv", "iso9660-srv", "hfs-srv", "cdda-srv",
+    };
     uint32_t ms = 0; // of all services together: init does nothing else meanwhile
     for (const char* name : kServices) {
         if (fs_type) {
@@ -468,15 +470,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         {"acpi-srv", abi::kCapServer | abi::kCapSuper, -1},
         {"bt-srv",   abi::kCapConsole | abi::kCapServer, -1},
         {"uvc-srv",  abi::kCapConsole | abi::kCapServer, -1},
+        {"smb-srv",  abi::kCapServer, -1},
     };
 
     // Parse kernel command line early so tmpfs-srv knows whether to mount at "/" or "/tmp".
-    VolumeArgs root_args, nfs_args;
+    VolumeArgs root_args, nfs_args, smb_args;
     usr::Vec<char> cmdline;
     const char* root_spec = nullptr;
     size_t root_len = 0;
     const char* nfs_spec = nullptr;
     size_t nfs_len = 0;
+    const char* smb_spec = nullptr;
+    size_t smb_len = 0;
     bool vga_console = false;
     bool pine_graphical_opt = false;
     bool pine_audio_opt = false;
@@ -485,6 +490,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (p != cmdline.data() && p[-1] != ' ') continue;
             if (starts_with(p, "root=")) root_spec = p + 5;
             if (starts_with(p, "nfs=")) nfs_spec = p + 4;
+            if (starts_with(p, "smb=")) smb_spec = p + 4;
             if (starts_with(p, "console=vga") && (!p[11] || p[11] == ' ' || p[11] == '\n'))
                 vga_console = true;
             if (starts_with(p, "pine.gui=1") && (!p[10] || p[10] == ' ' || p[10] == '\n'))
@@ -494,6 +500,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
         while (root_spec && root_spec[root_len] && root_spec[root_len] != ' ' && root_spec[root_len] != '\n') ++root_len;
         while (nfs_spec && nfs_spec[nfs_len] && nfs_spec[nfs_len] != ' ' && nfs_spec[nfs_len] != '\n') ++nfs_len;
+        while (smb_spec && smb_spec[smb_len] && smb_spec[smb_len] != ' ' && smb_spec[smb_len] != '\n') ++smb_len;
     }
     // When root= is given, ext2-srv mounts at "/" and tmpfs-srv mounts at "/tmp".
     // Without root=, tmpfs-srv mounts at "/" (with /boot zero-copy bootfs, /dev, /proc, /tmp).
@@ -552,6 +559,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         ManagedSvc& service = daemons[9];
         nfs_args.set(nfs_spec, nfs_len, "/nfs", "");
         service.args = nfs_args.text.data();
+        service.pid = spawn_with_caps(ring, service.name, service.caps, abi::kSpawnServer, service.args);
+    }
+    if (smb_len) {
+        ManagedSvc& service = daemons[15];
+        smb_args.set(smb_spec, smb_len, "/smb", "");
+        service.args = smb_args.text.data();
         service.pid = spawn_with_caps(ring, service.name, service.caps, abi::kSpawnServer, service.args);
     }
     if (daemons[3].pid >= 0) wait_for_service(ring, root_len ? "/.ctl" : "/ext2", daemons[3].pid);

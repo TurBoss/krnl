@@ -116,9 +116,12 @@ void rasterize(const Vtx* v, int x0, int y0, int x1, int y1, uint32_t nunits, co
             const Vtx p = at(cx, cy);
             double lambda[2] = {0, 0};
             for (uint32_t u = 0; u < nunits; ++u) {
-                const Vtx px = at(cx + 1, cy), py = at(cx, cy + 1);
-                const double dx = std::hypot(px.s[u][0] - p.s[u][0], px.s[u][1] - p.s[u][1]);
-                const double dy = std::hypot(py.s[u][0] - p.s[u][0], py.s[u][1] - p.s[u][1]);
+                // one level of detail for 2x2 pixels from their first row and column, as the software pipe has it: the
+                // card's per pixel formula is not known
+                const double qx = (x & ~1) + 0.5, qy = (y & ~1) + 0.5;
+                const Vtx p0 = at(qx, qy), px = at(qx + 1, qy), py = at(qx, qy + 1);
+                const double dx = std::hypot(px.s[u][0] - p0.s[u][0], px.s[u][1] - p0.s[u][1]);
+                const double dy = std::hypot(py.s[u][0] - p0.s[u][0], py.s[u][1] - p0.s[u][1]);
                 lambda[u] = std::log2(std::max(std::max(dx, dy), 1e-12));
             }
             frag(x, y, p, lambda);
