@@ -2426,6 +2426,11 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_pvr_rogue_cs_data.o \
 	$(USER_DIR)/fb_pvr_rogue_pds.o \
 	$(USER_DIR)/fb_pvr_rogue_usc.o \
+	$(USER_DIR)/fb_visfx.o \
+	$(USER_DIR)/fb_visfx_visfx_mem.o \
+	$(USER_DIR)/fb_visfx_visfx_2d.o \
+	$(USER_DIR)/fb_visfx_visfx_3d.o \
+	$(USER_DIR)/fb_visfx_visfx_display.o \
 	$(USER_DIR)/fb_matrox.o \
 	$(USER_DIR)/fb_matrox_mga_display.o \
 	$(USER_DIR)/fb_matrox_mga_2d.o \
@@ -2679,6 +2684,14 @@ $(USER_DIR)/fb_pvr_rogue_pds.o: gpu/drivers/pvr-rogue/pds.cc gpu/drivers/pvr-rog
 $(USER_DIR)/fb_pvr_rogue_usc.o: gpu/drivers/pvr-rogue/usc.cc gpu/drivers/pvr-rogue/usc.h gpu/core/shader/ir.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+VISFX_HDRS := $(wildcard gpu/drivers/hp-visfx/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h $(FB_DRV_H) $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS)
+$(USER_DIR)/fb_visfx.o: gpu/drivers/hp-visfx/driver.cc $(VISFX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_visfx_%.o: gpu/drivers/hp-visfx/%.cc $(VISFX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 MATROX_HDRS := $(wildcard gpu/drivers/matrox-mga/*.h) gpu/drivers/common/firmware.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc $(MATROX_HDRS)

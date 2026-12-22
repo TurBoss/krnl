@@ -198,6 +198,7 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendSis, 0x5300u, probe_sis_300_pci}, {abi::kPciVendSis, 0x6300u, probe_sis_300_pci},
     // Trident 3DImage 9750, 9850
     {0x1023u, 0x9750u, probe_trident_3dimage_pci}, {0x1023u, 0x9850u, probe_trident_3dimage_pci},
+    {abi::kPciVendHp,     abi::kPciDevHpVisfx,     probe_hp_visfx_pci},
     {abi::kPciVendDec, abi::kPciDevDecTga, probe_dec_tga_pci}, {abi::kPciVendDec, abi::kPciDevDecTga2, probe_dec_tga_pci},
 };
 

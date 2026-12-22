@@ -506,6 +506,7 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_sis_300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_trident_3dimage_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_bochs_vbe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_hp_visfx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_dec_tga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_fb(abi::IoRing& ring);
 
