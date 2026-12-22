@@ -265,7 +265,10 @@ void set_name(Adapter& ad, const char* a, const char* b, uint32_t hex) {
 
 uint32_t functionality(const Adapter& ad) {
     uint32_t f = ad.hw_func;
-    if (ad.ops && ad.ops->master_xfer) f |= abi::kI2cFuncI2c | abi::kI2cFuncSmbusEmul;
+    if (ad.ops && ad.ops->master_xfer) {
+        f |= abi::kI2cFuncI2c | abi::kI2cFuncSmbusEmul;
+        if (ad.no_zero_len) f &= ~abi::kI2cFuncQuick;
+    }
     return f;
 }
 

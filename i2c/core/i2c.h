@@ -52,6 +52,7 @@ struct Adapter {
     uint32_t hw_func = 0;        // abi::I2cFunc natively implemented by the controller
     uint32_t timeout_us = 100000;
     uint8_t  retries = 2;        // repeats after lost arbitration
+    bool     no_zero_len = false; // master_xfer cannot issue zero-length (quick) messages
     uint8_t  port = 0;           // multiplexed controller port
     bool     detect = true;      // look for sensors and memory modules; not on buses of other devices
     uint16_t io_base = 0;

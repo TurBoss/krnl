@@ -41,6 +41,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformMaliBifrost = 44,
     kPlatformPvrRogue = 45,
     kPlatformStarFiveGmac = 46,
+    kPlatformJh7110I2c = 47,
 };
 
 struct PlatformDevInfo {

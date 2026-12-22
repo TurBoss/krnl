@@ -9,6 +9,10 @@
 #include "sensors/sensors.h"
 #include "../../gpu/core/mem.h"
 
+#ifndef KRNL_VF2_I2C
+#define KRNL_VF2_I2C 0
+#endif
+
 KRNL_MOD_NAME("i2c-srv");
 KRNL_MOD_ROLE("i2c");
 KRNL_MOD_CAPS("server");
@@ -17,6 +21,9 @@ KRNL_MATCH_PCI_CLASS("0c:05");
 KRNL_MATCH_ACPI("ACPI0001");
 KRNL_MATCH_ACPI("ACPI0005");
 KRNL_MATCH_DT("brcm,bcm2835-i2c");
+#if KRNL_VF2_I2C
+KRNL_MATCH_DT("snps,designware-i2c");
+#endif
 KRNL_MATCH_DT("allwinner,sun6i-a31-i2c");
 KRNL_MATCH_DT("bcm-i2c");
 KRNL_MATCH_DT("sunxi-twi");
