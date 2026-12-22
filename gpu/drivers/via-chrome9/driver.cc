@@ -60,14 +60,24 @@ FbDev* probe_via_chrome9_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.vram_size = static_cast<size_t>(pinfo.bar[2].map_size);
     d.revision  = pinfo.rev;
 
-    // Reserve top of local VRAM (SL): 64 KiB GART, 2x16 KiB hardware cursor, 64 KiB scratch.
-    constexpr size_t kReserved = kGartSize + 2u * kCursorBytes + 65536u;
+    // Reserve top of local VRAM (SL): 64 KiB GART, 4 KiB query page, 2x16 KiB cursor,
+    // 64 KiB depth-only scratch RT, 64 KiB general scratch.
+    constexpr size_t kReserved = kGartSize + kPageBytes + 2u * kCursorBytes + 131072u;
     if (d.vram_size <= kReserved + (4ULL << 20)) return nullptr;
     const uint32_t rsv_base = static_cast<uint32_t>((d.vram_size - kReserved) & ~size_t(0xFFFFu));
-    d.scratch_vram   = rsv_base;
-    d.cursor_vram[0] = rsv_base + 65536u;
-    d.cursor_vram[1] = d.cursor_vram[0] + kCursorBytes;
-    d.gart_vram      = static_cast<uint32_t>((d.vram_size - kGartSize) & ~size_t(0xFFFu));
+    d.scratch_vram       = rsv_base;
+    d.depth_only_rt_vram = rsv_base + 65536u;
+    d.cursor_vram[0]     = d.depth_only_rt_vram + 65536u;
+    d.cursor_vram[1]     = d.cursor_vram[0] + kCursorBytes;
+    d.query_vram         = static_cast<uint32_t>((d.vram_size - kGartSize - kPageBytes) & ~size_t(0xFFFu));
+    d.gart_vram          = static_cast<uint32_t>((d.vram_size - kGartSize) & ~size_t(0xFFFu));
+
+    if (pinfo.irq != 0u) {
+        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 531)) == 0) {
+            d.irq_line = pinfo.irq;
+            d.irq_claimed = true;
+        }
+    }
 
     d.base.name          = "via-chrome9";
     d.base.hw_present    = true;
@@ -98,7 +108,14 @@ FbDev* probe_via_chrome9_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.base.pipe_clear          = pipe_clear;
         d.base.pipe_shader_create  = pipe_shader_create;
         d.base.pipe_shader_destroy = pipe_shader_destroy;
+        d.base.pipe_draw_supported = pipe_draw_supported;
+        d.base.pipe_draw           = pipe_draw;
         d.base.draw_tris           = draw_tris;
+        d.base.pipe_query_create   = pipe_query_create;
+        d.base.pipe_query_destroy  = pipe_query_destroy;
+        d.base.pipe_query_begin    = pipe_query_begin;
+        d.base.pipe_query_end      = pipe_query_end;
+        d.base.pipe_query_result   = pipe_query_result;
         d.base.tnl_coord_min       = -2048.0f;
         d.base.tnl_coord_max       = 4096.0f;
     }

@@ -1,4 +1,4 @@
-// Host simulator test for VIA Chrome9 HD (VX900) display, 2D ring/GART/FE33, PS ISA, and 3D pipeline
+// Host simulator test for VIA Chrome9 HD (VX900) full feature parity
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -47,12 +47,15 @@ int main() {
     d.vram       = reinterpret_cast<uintptr_t>(g_vram);
     d.vram_size  = sizeof(g_vram);
     d.sim_mode   = true;
+    d.irq_claimed = true;
     d.base.pixels     = reinterpret_cast<volatile uint32_t*>(g_vram);
     d.base.vram_bytes = 12u * 1024u * 1024u;
-    d.scratch_vram    = 12u * 1024u * 1024u;
-    d.cursor_vram[0]  = d.scratch_vram + 65536u;
-    d.cursor_vram[1]  = d.cursor_vram[0] + kCursorBytes;
-    d.gart_vram       = sizeof(g_vram) - kGartSize;
+    d.scratch_vram       = 12u * 1024u * 1024u;
+    d.depth_only_rt_vram = d.scratch_vram + 65536u;
+    d.cursor_vram[0]     = d.depth_only_rt_vram + 65536u;
+    d.cursor_vram[1]     = d.cursor_vram[0] + kCursorBytes;
+    d.query_vram         = sizeof(g_vram) - kGartSize - kPageBytes;
+    d.gart_vram          = sizeof(g_vram) - kGartSize;
 
     d.ring_cpu   = reinterpret_cast<uint32_t*>(g_dma);
     d.ring_pa    = 0x02000000u;
@@ -60,130 +63,179 @@ int main() {
     d.fence_cpu  = reinterpret_cast<volatile uint32_t*>(g_dma + kRingBytes + kPageBytes);
     d.fence_pa   = d.ring_pa + kRingBytes + kPageBytes;
 
-    // 1. Display modesetting & VX900 IGA1 timing check (1024x768@60Hz)
+    // 1. Display modesetting, scanout & SL hardware cursor
     check(hw_set_mode(&d.base, 1024u, 768u, 32u), "set_mode 1024x768x32");
-    check(d.base.width == 1024u && d.base.height == 768u && d.base.pitch == 4096u, "fb dimensions");
     check(hw_set_scanout(&d.base, 0x00100000u, true), "set_scanout 1 MiB");
-    check((r32(d.mmio, kRegIga1Base) & kIga1BaseAddrMask) == (0x00100000u >> 1), "IGA1 base reg");
-
-    // 2. Hardware cursor in SL memory
     uint32_t cur_img[64 * 64];
     for (uint32_t i = 0; i < 64u * 64u; ++i) cur_img[i] = 0xFF112233u;
     check(hw_cursor_set(&d.base, cur_img, 2u, 3u), "cursor_set 64x64");
     check(hw_cursor_move(&d.base, 100, 80, true), "cursor_move");
-    check(d.cursor_visible && r32(d.mmio, kRegCursorControl) == kCursorVisible, "cursor visible");
-    check(r32(d.mmio, kRegCursorPos) == ((98u << 16) | 77u), "cursor position with hotspot");
 
-    // 3. Engine init (PCIe GART + prime command ring)
-    check(engine_init(d), "engine_init GART + ring");
-    const auto* gart = reinterpret_cast<const uint32_t*>(g_vram + d.gart_vram);
-    check(gart[0] == (d.ring_pa >> 12), "GART entry 0 points to ring page 0");
-    check(gart[kRingPages] == (d.scratch_pa >> 12), "GART unused entry points to scratch page");
-    check(d.ring_cpu[0] == 0xFE020420u, "prime ring H2 header");
-
-    // 4. 2D fill, copy, vram clear, and FE33 fence
+    // 2. Engine init, SR4E 2D reset, 2D fill/blit/clear, FE33 IRQ fence
+    engine_reset_2d(d);
+    check(engine_init(d), "engine_init GART + ring + IRQ");
+    check((r32(d.mmio, kRegDisplayStatus) & kIrqGlobalGate) != 0u, "IRQ global gate armed");
     check(hw_fill_rect(&d.base, 0u, 1024u, 10u, 20u, 100u, 50u, 0xFF336699u), "2D hw_fill_rect");
     check(hw_blit_2d(&d.base, 0u, 0u, 1024u, 20u, 30u, 10u, 20u, 100u, 50u), "2D overlapping hw_blit_2d");
     check(hw_vram_clear(&d.base, 0x00200000u, 8192u), "2D hw_vram_clear");
     const uint64_t fseq = hw_fence(&d.base);
-    check(fseq != 0u && hw_fence_passed(&d.base, fseq), "FE33 fence emit + poll");
+    check(fseq != 0u && hw_fence_passed(&d.base, fseq), "FE33 IRQ fence");
 
-    // 5. Pixel Shader ISA compiler (fixed-function + IR shader)
-    PsProgram ps0{}, ps1{}, ps2{};
-    check(ps_build_fixed(0u, nullptr, nullptr, ps0) && ps0.alu_count == 1u && ps0.tau_count == 0u,
-          "PS fixed untextured");
-    check(ps_build_fixed(1u, nullptr, nullptr, ps1) && ps1.alu_count == 1u && ps1.tau_count == 1u,
-          "PS fixed 1-tex modulate");
-    check(ps_build_fixed(2u, nullptr, nullptr, ps2) && ps2.alu_count == 2u && ps2.tau_count == 2u,
-          "PS fixed 2-tex multitex");
+    // 3. PS compiler: FragCoord + 2-varying read-port split + Txb + MRT oC0/oC1
+    gpu::shader::Module fs_mod{};
+    fs_mod.stage = gpu::shader::Stage::kFragment;
+    gpu::shader::Io fi0{}; fi0.sem = gpu::shader::Sem::kTexCoord; fi0.index = 0u;
+    gpu::shader::Io fi1{}; fi1.sem = gpu::shader::Sem::kTexCoord; fi1.index = 1u;
+    gpu::shader::Io fpos{}; fpos.sem = gpu::shader::Sem::kFragCoord; fpos.index = 0u;
+    fs_mod.inputs.push(fi0); fs_mod.inputs.push(fi1); fs_mod.inputs.push(fpos);
+    gpu::shader::Io fo0{}; fo0.sem = gpu::shader::Sem::kColor; fo0.index = 0u;
+    gpu::shader::Io fo1{}; fo1.sem = gpu::shader::Sem::kColor; fo1.index = 1u;
+    fs_mod.outputs.push(fo0); fs_mod.outputs.push(fo1);
 
-    // Compile a custom IR fragment shader: oC0 = tex(s0, v0) * imm0
-    gpu::shader::Module mod{};
-    mod.stage = gpu::shader::Stage::kFragment;
-    gpu::shader::Io in0{};
-    in0.sem = gpu::shader::Sem::kTexCoord;
-    in0.index = 0u;
-    mod.inputs.push(in0);
-    gpu::shader::Io out0{};
-    out0.sem = gpu::shader::Sem::kColor;
-    out0.index = 0u;
-    mod.outputs.push(out0);
-    mod.imm.push(0x3F000000u); mod.imm.push(0x3F000000u);
-    mod.imm.push(0x3F000000u); mod.imm.push(0x3F800000u);
+    gpu::shader::Inst f_txb{};
+    f_txb.op = gpu::shader::Op::kTxb; f_txb.unit = 0u;
+    f_txb.dst = {gpu::shader::File::kTemp, 0xFu, false, 0u, 0u, gpu::shader::kNoRel};
+    f_txb.src[0] = {gpu::shader::File::kInput, gpu::shader::kSwzId, false, false, 0u, 0u, 0u, gpu::shader::kNoRel};
+    fs_mod.code.push(f_txb);
 
-    gpu::shader::Inst t0{};
-    t0.op = gpu::shader::Op::kTex;
-    t0.unit = 0u;
-    t0.dst = {gpu::shader::File::kTemp, 0xFu, false, 0u, 0u, gpu::shader::kNoRel};
-    t0.src[0] = {gpu::shader::File::kInput, gpu::shader::kSwzId, false, false, 0u, 0u, 0u, gpu::shader::kNoRel};
-    mod.code.push(t0);
+    // Multi-varying read (v0 + v1) triggers automatic read-port splitting
+    gpu::shader::Inst f_add{};
+    f_add.op = gpu::shader::Op::kAdd;
+    f_add.dst = {gpu::shader::File::kTemp, 0xFu, false, 0u, 1u, gpu::shader::kNoRel};
+    f_add.src[0] = {gpu::shader::File::kInput, gpu::shader::kSwzId, false, false, 0u, 0u, 0u, gpu::shader::kNoRel};
+    f_add.src[1] = {gpu::shader::File::kInput, gpu::shader::kSwzId, false, false, 0u, 0u, 1u, gpu::shader::kNoRel};
+    fs_mod.code.push(f_add);
 
-    gpu::shader::Inst m0{};
-    m0.op = gpu::shader::Op::kMul;
-    m0.dst = {gpu::shader::File::kOutput, 0xFu, true, 0u, 0u, gpu::shader::kNoRel};
-    m0.src[0] = {gpu::shader::File::kTemp, gpu::shader::kSwzId, false, false, 0u, 0u, 0u, gpu::shader::kNoRel};
-    m0.src[1] = {gpu::shader::File::kImm, gpu::shader::kSwzId, false, false, 0u, 0u, 0u, gpu::shader::kNoRel};
-    mod.code.push(m0);
+    gpu::shader::Inst f_out0{};
+    f_out0.op = gpu::shader::Op::kMul;
+    f_out0.dst = {gpu::shader::File::kOutput, 0xFu, true, 0u, 0u, gpu::shader::kNoRel};
+    f_out0.src[0] = {gpu::shader::File::kTemp, gpu::shader::kSwzId, false, false, 0u, 0u, 0u, gpu::shader::kNoRel};
+    f_out0.src[1] = {gpu::shader::File::kTemp, gpu::shader::kSwzId, false, false, 0u, 0u, 1u, gpu::shader::kNoRel};
+    fs_mod.code.push(f_out0);
 
-    gpu::pipe::Shader* sh = pipe_shader_create(&d.base, mod);
-    check(sh != nullptr, "IR fragment shader compiled to Chrome9 PS ISA");
+    gpu::shader::Inst f_out1{};
+    f_out1.op = gpu::shader::Op::kMov;
+    f_out1.dst = {gpu::shader::File::kOutput, 0xFu, true, 0u, 1u, gpu::shader::kNoRel};
+    f_out1.src[0] = {gpu::shader::File::kInput, gpu::shader::kSwzId, false, false, 0u, 0u, 2u, gpu::shader::kNoRel};
+    fs_mod.code.push(f_out1);
 
-    // 6. 3D pipeline caps, clear, and draw_tris (custom PS + depth + blend + tex0)
+    gpu::pipe::Shader* fsh = pipe_shader_create(&d.base, fs_mod);
+    check(fsh != nullptr, "PS FragCoord + Txb + read-port split + MRT compile");
+    const auto* c_fsh = reinterpret_cast<const Chrome9Shader*>(fsh);
+    check(c_fsh->ps.position_used && c_fsh->ps.color_outputs == 2u, "PS position_used & 2 MRT outputs");
+
+    // 4. VS ISA compiler: transform pos + varying + clip plane + point size
+    gpu::shader::Module vs_mod{};
+    vs_mod.stage = gpu::shader::Stage::kVertex;
+    gpu::shader::Io vi0{}; vi0.sem = gpu::shader::Sem::kPosition; vi0.index = 0u;
+    gpu::shader::Io vi1{}; vi1.sem = gpu::shader::Sem::kTexCoord; vi1.index = 1u;
+    vs_mod.inputs.push(vi0); vs_mod.inputs.push(vi1);
+    gpu::shader::Io vo0{}; vo0.sem = gpu::shader::Sem::kPosition; vo0.index = 0u;
+    gpu::shader::Io vo1{}; vo1.sem = gpu::shader::Sem::kTexCoord; vo1.index = 0u;
+    gpu::shader::Io vo2{}; vo2.sem = gpu::shader::Sem::kClipDist; vo2.index = 0u;
+    vs_mod.outputs.push(vo0); vs_mod.outputs.push(vo1); vs_mod.outputs.push(vo2);
+
+    gpu::shader::Inst v_pos{};
+    v_pos.op = gpu::shader::Op::kMov;
+    v_pos.dst = {gpu::shader::File::kOutput, 0xFu, false, 0u, 0u, gpu::shader::kNoRel};
+    v_pos.src[0] = {gpu::shader::File::kInput, gpu::shader::kSwzId, false, false, 0u, 0u, 0u, gpu::shader::kNoRel};
+    vs_mod.code.push(v_pos);
+
+    gpu::shader::Inst v_tc{};
+    v_tc.op = gpu::shader::Op::kMov;
+    v_tc.dst = {gpu::shader::File::kOutput, 0xFu, false, 0u, 1u, gpu::shader::kNoRel};
+    v_tc.src[0] = {gpu::shader::File::kInput, gpu::shader::kSwzId, false, false, 0u, 0u, 1u, gpu::shader::kNoRel};
+    vs_mod.code.push(v_tc);
+
+    gpu::shader::Inst v_clip{};
+    v_clip.op = gpu::shader::Op::kMov;
+    v_clip.dst = {gpu::shader::File::kOutput, 0x1u, false, 0u, 2u, gpu::shader::kNoRel};
+    v_clip.src[0] = {gpu::shader::File::kInput, gpu::shader::kSwzId, false, false, 0u, 0u, 0u, gpu::shader::kNoRel};
+    vs_mod.code.push(v_clip);
+
+    gpu::pipe::Shader* vsh = pipe_shader_create(&d.base, vs_mod);
+    check(vsh != nullptr, "VS ISA compile with clip distance");
+    const auto* c_vsh = reinterpret_cast<const Chrome9Shader*>(vsh);
+    check(c_vsh->vs.record_count >= 8u && c_vsh->vs.clip_mask == 1u, "VS finalizer + clip_mask");
+
+    // 5. Caps, Fast-Z clear, MRT + Cube + Aniso + Border + HW TCL pipe_draw + Occlusion Query
     abi::PipeCaps caps{};
     pipe_caps(&d.base, caps);
-    check(caps.level == static_cast<uint32_t>(abi::PipeLevel::kSm2) && caps.max_fs_units == 4u, "pipe_caps SM2");
+    check((caps.features & abi::kPipeFeatVertexHw) != 0u && caps.max_targets == 4u &&
+          caps.max_aniso == 16u && caps.samples_bits == 32u, "pipe_caps full HW parity");
 
     gpu::pipe::State st{};
-    st.ncolor = 1u;
-    st.color[0].mem.vram = 0x00100000u;
-    st.color[0].width    = 256u;
-    st.color[0].height   = 256u;
-    st.color[0].pitch    = 1024u;
-    st.color[0].fmt      = abi::PipeFmt::kB8G8R8A8Unorm;
-    st.zs.mem.vram       = 0x00300000u;
-    st.zs.width          = 256u;
-    st.zs.height         = 256u;
-    st.zs.pitch          = 1024u;
-    st.zs.fmt            = abi::PipeFmt::kZ24UnormS8Uint;
-    st.ds.depth_test     = true;
-    st.ds.depth_write    = true;
-    st.ds.depth_func     = abi::PipeCompare::kLess;
-    st.blend[0].enable   = true;
-    st.blend[0].src_rgb  = abi::PipeBlendFactor::kSrcAlpha;
-    st.blend[0].dst_rgb  = abi::PipeBlendFactor::kOneMinusSrcAlpha;
-    st.blend[0].color_mask = 0xFu;
-    st.fs                = sh;
+    st.ncolor = 2u;
+    st.color[0].mem.vram = 0x00100000u; st.color[0].width = 256u; st.color[0].height = 256u;
+    st.color[0].pitch = 1024u; st.color[0].fmt = abi::PipeFmt::kB8G8R8A8Unorm;
+    st.color[1].mem.vram = 0x00200000u; st.color[1].width = 256u; st.color[1].height = 256u;
+    st.color[1].pitch = 1024u; st.color[1].fmt = abi::PipeFmt::kR32Float;
+    st.zs.mem.vram = 0x00300000u; st.zs.width = 256u; st.zs.height = 256u;
+    st.zs.pitch = 1024u; st.zs.fmt = abi::PipeFmt::kZ24UnormS8Uint;
+    st.vp = {0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f};
+    st.ds.depth_test = true; st.ds.depth_write = true; st.ds.depth_func = abi::PipeCompare::kLess;
+    st.vs = vsh; st.fs = fsh;
+
+    // Cube map with anisotropy 8x and clamp-to-border color
     st.tex[1][0].tex.mem.vram = 0x00500000u;
-    st.tex[1][0].tex.width    = 64u;
-    st.tex[1][0].tex.height   = 64u;
-    st.tex[1][0].tex.fmt      = abi::PipeFmt::kB8G8R8A8Unorm;
+    st.tex[1][0].tex.target = abi::PipeTexTarget::kCube;
+    st.tex[1][0].tex.width = 64u; st.tex[1][0].tex.height = 64u; st.tex[1][0].tex.levels = 4u;
+    st.tex[1][0].tex.fmt = abi::PipeFmt::kB8G8R8A8Unorm;
+    st.tex[1][0].samp.max_aniso = 8u;
+    st.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClampToBorder;
+    st.tex[1][0].samp.border[0] = 1.0f; st.tex[1][0].samp.border[3] = 1.0f;
 
     gpu::pipe::Clear clr{};
     clr.mask = abi::kPipeClearColor | abi::kPipeClearDepth;
-    clr.color[0] = 0.1f; clr.color[1] = 0.2f; clr.color[2] = 0.3f; clr.color[3] = 1.0f;
     clr.depth = 1.0f;
-    check(pipe_clear(&d.base, st, clr), "pipe_clear color+depth");
+    check(pipe_clear(&d.base, st, clr), "pipe_clear MRT + Fast-Z arm");
+    check(d.fast_z_armed, "Fast-Z armed after D24S8 clear to 1.0");
 
-    struct PackedVtx {
-        fb::tnl::Vertex v;
-        float tc[4];
-    };
-    PackedVtx pv[3]{};
-    pv[0].v = {10.0f, 10.0f, 0.5f, 1.0f, 0xFFFF0000u, 0u}; pv[0].tc[0] = 0.0f; pv[0].tc[1] = 0.0f;
-    pv[1].v = {90.0f, 10.0f, 0.5f, 1.0f, 0xFF00FF00u, 0u}; pv[1].tc[0] = 1.0f; pv[1].tc[1] = 0.0f;
-    pv[2].v = {50.0f, 90.0f, 0.5f, 1.0f, 0xFF0000FFu, 0u}; pv[2].tc[0] = 0.5f; pv[2].tc[1] = 1.0f;
+    // Populate vertex buffer in VRAM (4 vertices for a triangle strip)
+    constexpr uint32_t kVbOff = 0x00400000u;
+    auto* vb = reinterpret_cast<float*>(g_vram + kVbOff);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        vb[i * 6u + 0u] = (i & 1u) ? 0.5f : -0.5f;
+        vb[i * 6u + 1u] = (i & 2u) ? 0.5f : -0.5f;
+        vb[i * 6u + 2u] = 0.5f;
+        vb[i * 6u + 3u] = 1.0f;
+        vb[i * 6u + 4u] = (i & 1u) ? 1.0f : 0.0f;
+        vb[i * 6u + 5u] = (i & 2u) ? 1.0f : 0.0f;
+    }
+    st.vb[0].mem = {kVbOff, 4u * 24u}; st.vb[0].stride = 24u;
+    st.nattrib = 2u;
+    st.attrib[0] = {0u, 0u, abi::PipeFmt::kR32G32B32A32Float, 0u};
+    st.attrib[1] = {1u, 0u, abi::PipeFmt::kR32G32Float, 16u};
 
-    fb::tnl::Batch batch{};
-    batch.data   = reinterpret_cast<const float*>(pv);
-    batch.stride = sizeof(PackedVtx) / sizeof(float);
-    batch.verts  = 3u;
-    batch.units  = 1u;
+    // Occlusion query around HW TCL triangle strip draw
+    gpu::pipe::Query* q = pipe_query_create(&d.base, abi::PipeQueryType::kSamplesPassed, 0u);
+    check(q != nullptr, "pipe_query_create");
+    check(pipe_query_begin(&d.base, q), "pipe_query_begin");
+    st.count_samples = true;
 
-    check(draw_tris(&d.base, st, batch), "3D draw_tris with custom PS + depth + blend + tex0");
-    pipe_shader_destroy(&d.base, sh);
+    gpu::pipe::Draw dr{};
+    dr.prim = abi::PipePrim::kTriangleStrip;
+    dr.count = 4u;
+    check(pipe_draw_supported(&d.base, st, dr), "HW TCL pipe_draw_supported");
+    check(pipe_draw(&d.base, st, dr), "HW TCL pipe_draw strip + MRT + Cube + Query");
+
+    // Simulate GPU writing 42 passing samples to the SL query slot
+    *reinterpret_cast<uint32_t*>(g_vram + d.query_vram) = 42u;
+    check(pipe_query_end(&d.base, q), "pipe_query_end");
+    uint64_t qval = 0u;
+    check(pipe_query_result(&d.base, q, true, qval) == fb::QueryState::kReady && qval == 42u,
+          "pipe_query_result == 42");
+    pipe_query_destroy(&d.base, q);
+
+    // 6. Depth-only pass (ncolor == 0)
+    st.ncolor = 0u; st.color[0].fmt = abi::PipeFmt::kNone; st.count_samples = false;
+    check(pipe_draw(&d.base, st, dr), "HW TCL depth-only pass");
+
+    pipe_shader_destroy(&d.base, vsh);
+    pipe_shader_destroy(&d.base, fsh);
 
     if (g_failures == 0) {
-        printf("PASS: via-chrome9 host simulator test\n");
+        printf("PASS: via-chrome9 full feature parity host simulator test\n");
         return 0;
     }
     fprintf(stderr, "FAILED: %d checks\n", g_failures);

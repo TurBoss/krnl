@@ -16,6 +16,9 @@ libGL, Vulkan --> pipe commands --> gpu-srv --> cards with shaders:    driver
 `PipeCaps::level` is `PipeLevel::kFixed` for a card without shaders. libGL then offers the GL 1.x version and the
 extensions whose features the card reports, and no GLSL. The caps have masks for it: texture environment modes, blend
 factors and equations, stencil operations, wrap modes and `kPipeFixed*` flags; formats are in `DrmOp::kFormatCaps`.
+`PipeCaps::stencil_bits` is for hardware with fewer stencil planes than its depth/stencil formats have (the Elite3D
+has 4 under `kZ24UnormS8Uint`): libGL reports them as `GL_STENCIL_BITS` and in the stencil size queries, and clamps
+stencil references to them.
 A client gets this level only when it asks with `kPipeCapsFixed` in `DrmOp::kPipeCaps`. For all others such a card has
 `PipeLevel::kNone`, and gpu-srv refuses their pipe commands.
 
@@ -560,9 +563,12 @@ The screen can have 8, 15, 16, 24 or 32 bits per pixel. A driver declares and se
   (16 as `kRgb565`) for a driver that only sets `bpp`, and adds the depth to `depths`.
 - **Other channel orders:** a display that reads 32-bit pixels in another order calls `set_format` after `set_depth`
   (`set_depth` keeps it at 32 bpp). `kRgbx8888` is the big-endian word 0xXXBBGGRR of Sun FFB/AFB; its X byte (their
-  window ID plane) is never alpha, gpu-srv writes it as 0 and a driver that keeps window IDs maps an aperture that
-  leaves it alone. No GPU renders `kRgbx8888`: windows stay 32-bit and gpu-srv converts them at present; with
-  `kXbgr8888` they render in it (`kR8G8B8A8Unorm`) and flip.
+  window ID plane) is never alpha: 2D writes it as 0, the software pipe leaves it alone, and a driver that keeps window
+  IDs maps an aperture that leaves it alone. Its pipe format is `kX8B8G8R8Unorm` (bytes X, B, G, R, alpha reads 1), the
+  layout the FFB engine writes whatever target format is set: a driver reporting `kFmtCapRender` for it gets windows
+  in `kRgbx8888` that it renders and flips, and gpu-srv reads them back; otherwise windows stay 32-bit and gpu-srv
+  converts them at present. 2D on `kRgbx8888` stays on the CPU. With `kXbgr8888` windows render in it
+  (`kR8G8B8A8Unorm`) and flip.
 - **8 bpp:** the screen is TrueColor. The driver loads its DAC with `fb::rgb332_palette(i)` for the 256 entries, the
   ramps of X11 TrueColor with the masks 0xe0, 0x1c and 0x03 (as the xf86-video-tga 8-plane visual of mesa-remeber
   used: `docs/tga/NOTES.md`). Colour index modes are not offered.
