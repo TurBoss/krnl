@@ -342,6 +342,7 @@ void close_lost_open(uint32_t req_id, int32_t reply_status, uint32_t caller_owne
 
 void wake_req_waiters(uint32_t req_id, int32_t reply_status, uint32_t caller_owner, uint32_t pass_cap, uint32_t stat_high, const abi::Sqe* reply) {
     if (req_id == 0) return;
+    if (swap_handle_reply(req_id, reply_status, caller_owner)) return;
     const ReqSender& sender = g_req_senders[req_id & g_req_sender_mask];
     if (sender.req_id == req_id) {
         if (finish_request(sender.slot, req_id, reply_status, caller_owner, pass_cap, stat_high, reply)) return;

@@ -17,16 +17,6 @@ namespace {
 constexpr uint64_t kLockupUs = 2000000;
 constexpr uint32_t kSpinPolls = 2000, kPollMax = 100000; // polls of a register without a clock (host test), ~100 ms of PCI reads
 
-uintptr_t dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x0000001000380000ULL);
-#elif defined(__i386__)
-    return driver_fixed_va(0x20280000U);
-#else
-    return driver_fixed_va(0x10380000U);
-#endif
-}
-
 const uint8_t* g_fw = nullptr; // the microcode file, kept for reloads after a lockup
 size_t g_fw_len = 0;
 
@@ -351,13 +341,14 @@ FbDev* probe_rendition_verite_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
     usr::KlogLine(ring).s("[verite] V2x00 rev ").u(d.revision).s(", ").u(d.vram >> 20).s(" MB");
 
     // Command lists from system memory below 4 GiB; without them the engine stays unused
-    uint64_t pa = 0;
+    uint64_t pa = 0, va = 0;
     const uint32_t total = 2 * kDmaPairBlock + 2 * kDmaBufBytes;
-    abi::Sqe sq = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, dma_va_base(), total, 0, 131);
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, total, 0, 131);
     sq.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    if (usr::ring_call(ring, sq) == 0 && pa && pa + total <= 0xffffffffull) {
+    sq.aux[1] = reinterpret_cast<uintptr_t>(&va);
+    if (usr::ring_call(ring, sq) == 0 && pa && va && pa + total <= 0xffffffffull) {
         const uint32_t skip = static_cast<uint32_t>(-pa & (kDmaPairBlock - 1)); // the pair block on its 16 KiB boundary
-        d.dma_va = dma_va_base() + skip, d.dma_pa = static_cast<uint32_t>(pa) + skip;
+        d.dma_va = static_cast<uintptr_t>(va) + skip, d.dma_pa = static_cast<uint32_t>(pa) + skip;
     }
 
     d.base.vram_bytes = d.vram - kUcReserve;

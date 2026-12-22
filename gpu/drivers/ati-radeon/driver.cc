@@ -8,17 +8,6 @@
 
 namespace fb::radeon {
 
-
-uintptr_t radeon_dma_va_base() {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    return driver_fixed_va(0x00000010001E0000ULL);
-#elif defined(__i386__)
-    return driver_fixed_va(0x20020000U);
-#else
-    return driver_fixed_va(0x101E0000U);
-#endif
-}
-
 RadeonDev g_radeon{};
 
 void radeon_invalidate_cache(RadeonDev* r) {
@@ -346,11 +335,12 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     // Allocate 16 KiB contiguous <4 GiB DMA memory for the CP bus-mastering ring buffer.
     // Activates automatically if CP microcode is already running; otherwise uses MMIO FIFO.
-    uint64_t dma_pa = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, radeon_dma_va_base(), 16384u, 0, 132);
+    uint64_t dma_pa = 0, dma_va = 0;
+    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, 16384u, 0, 132);
     dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_pa + 16384u <= 0x100000000ULL) {
-        r.cp_dma_va = radeon_dma_va_base();
+    dma_sqe.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
+    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_va != 0 && dma_pa + 16384u <= 0x100000000ULL) {
+        r.cp_dma_va = static_cast<uintptr_t>(dma_va);
         r.cp_dma_pa = static_cast<uint32_t>(dma_pa);
         auto* z = reinterpret_cast<uint8_t*>(r.cp_dma_va);
         for (size_t i = 0; i < 16384u; ++i) z[i] = 0;

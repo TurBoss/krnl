@@ -44,6 +44,7 @@ constexpr FmtInfo kFmt[] = {
     {8, 1, kUnorm, true, false},  {8, 1, kSnorm, true, false},                                 // EAC R11
     {16, 2, kUnorm, true, false}, {16, 2, kSnorm, true, false},                                // EAC RG11
     {3, 3, kUnorm, false, false}, {1, 3, kUnorm, false, false},                                // B8G8R8, B2G3R3
+    {4, 3, kUnorm, false, false},                                                              // X8B8G8R8
 };
 static_assert(sizeof(kFmt) / sizeof(kFmt[0]) == static_cast<size_t>(PipeFmt::kCount));
 
@@ -53,7 +54,7 @@ uint32_t mip(uint32_t v, uint32_t l) { return (v >> l) ? (v >> l) : 1; }
 bool packed32(PipeFmt f) { return f == PipeFmt::kR10G10B10A2Uint || f == PipeFmt::kR11G11B10Float || f == PipeFmt::kR9G9B9E5Float; }
 
 // Colour formats of 24 and 8 bpp screens: textures and targets, never vertex data
-bool screen_only(PipeFmt f) { return f == PipeFmt::kB8G8R8Unorm || f == PipeFmt::kB2G3R3Unorm; }
+bool screen_only(PipeFmt f) { return f == PipeFmt::kB8G8R8Unorm || f == PipeFmt::kB2G3R3Unorm || f == PipeFmt::kX8B8G8R8Unorm; }
 
 } // namespace
 

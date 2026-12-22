@@ -2281,6 +2281,55 @@ int mprotect(void* addr, size_t len, int prot) {
     return -1;
 }
 
+int swapon(const char* path, int /*swapflags*/) {
+    if (!path || !*path) {
+        errno = EINVAL;
+        return -1;
+    }
+    const bool is_blk = strncmp(path, "/dev/blk", 8) == 0;
+    const int fd = open(path, O_RDWR | (is_blk ? O_EXCL : 0));
+    if (fd < 0) return -1;
+    uint64_t bytes = 0;
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && st.st_size > 0) {
+        bytes = static_cast<uint64_t>(st.st_size);
+    }
+    // Check Linux v1 swap header ("SWAPSPACE2" at offset 4086) if present (e.g. raw block devices or mkswap files).
+    unsigned char hdr[4096];
+    if (pread(fd, hdr, sizeof(hdr), 0) == static_cast<ssize_t>(sizeof(hdr)) &&
+        memcmp(hdr + 4086, "SWAPSPACE2", 10) == 0) {
+        uint32_t version = 0, last_page = 0;
+        memcpy(&version, hdr + 1024, sizeof(version));
+        memcpy(&last_page, hdr + 1028, sizeof(last_page));
+        if (version == 1u && last_page >= 1u) {
+            const uint64_t hdr_bytes = (static_cast<uint64_t>(last_page) + 1u) * 4096u;
+            if (bytes == 0 || hdr_bytes < bytes) bytes = hdr_bytes;
+        }
+    }
+    if (bytes < 8192u) {
+        close(fd);
+        errno = EINVAL;
+        return -1;
+    }
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kSwap, static_cast<uint32_t>(fd),
+                                reinterpret_cast<uintptr_t>(path), static_cast<uint32_t>(strlen(path)),
+                                abi::kSwapOn, 254);
+    sq.offset = bytes;
+    const int32_t r = ring_call_retry(libc_ring(), sq);
+    close(fd);
+    if (r == 0) return 0;
+    errno = (r == abi::kErrPerm) ? EPERM : (r == abi::kErrBusy) ? EBUSY : (r == abi::kErrNoMem) ? ENOMEM : EINVAL;
+    return -1;
+}
+
+int swapoff(const char* /*path*/) {
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kSwap, 0, 0, 0, abi::kSwapOff, 255);
+    const int32_t r = ring_call_retry(libc_ring(), sq);
+    if (r == 0) return 0;
+    errno = (r == abi::kErrPerm) ? EPERM : (r == abi::kErrNoEnt) ? EINVAL : (r == abi::kErrNoMem) ? ENOMEM : (r == abi::kErrBusy) ? EBUSY : EIO;
+    return -1;
+}
+
 } // extern "C"
 
 void krnl_libc::sync_streams() {

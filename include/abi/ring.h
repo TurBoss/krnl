@@ -11,7 +11,7 @@ namespace abi {
 
 inline constexpr uint32_t kRingCapacity = 16; // Power of two
 inline constexpr uint32_t kRingMask = kRingCapacity - 1;
-inline constexpr uint32_t kDmaAllocMaxPages = 64; // largest kDmaAlloc, in pages of at least 4 KiB
+inline constexpr uint32_t kDmaAllocMaxPages = 256; // largest kDmaAlloc, in pages of at least 4 KiB (1 MiB)
 inline constexpr size_t   kPathMax = 4096;    // POSIX PATH_MAX (including NUL)
 inline constexpr size_t   kNameMax = 255;     // POSIX NAME_MAX
 inline constexpr uint32_t kIpcRecvAny = 0xFFFFFFFFu; // Receive from any owned service endpoint, in the order of arrival
@@ -140,6 +140,12 @@ enum class OpCode : uint8_t {
     kVm         = 69,  // Hardware virtualization (AMD SVM + NPT + IOMMU, op_flags = VmOp)
     kFileControl = 70, // FileControl in op_flags, path or fd as for kStat, aux[0] = 4 KiB data SHM
     kDropLocks   = 71, // kernel to filesystem only: client closed a descriptor but the fid remains open
+    kSwap        = 72, // kCapSuper / uid 0: op_flags = SwapOp (kSwapOn: handle=open writable fd, offset=bytes, addr/len=optional label; kSwapOff)
+};
+
+enum SwapOp : uint32_t {
+    kSwapOn  = 0,
+    kSwapOff = 1,
 };
 
 enum CapOp : uint32_t {

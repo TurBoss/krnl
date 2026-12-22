@@ -624,7 +624,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     // Query display resources & bind primary scanout GEM BO via /dev/dri/card0.
-    uint32_t width = 320, height = 200, pitch = 1280;
+    uint32_t width = 320, height = 200, pitch = 1280, depth = 32, screen_fmt = 0;
     bool drm_ok = false;
     bool watch_modes = false;
     uint64_t mode_at = 0;
@@ -639,6 +639,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             watch_modes = (r.caps & abi::kDrmCapModeset) != 0u;
             width = r.width;
             height = r.height;
+            screen_fmt = r.shm_id;
+            depth = r.shm_id == static_cast<uint32_t>(abi::Fmt2d::kXrgb1555) ? 15u : r.bpp >= 8u ? r.bpp : 32u;
             const uint32_t px = r.bpp >= 8u ? r.bpp / 8u : 4u; // bytes of a screen pixel
             pitch = (r.pitch >= width * px) ? r.pitch : (width * px);
             // On small fixed displays, use the implicit scanout for text.
@@ -689,7 +691,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto update_bar = [&] {
         size_t old = usr::cstr_len(bar);
         if (old > g_grid_cols) old = g_grid_cols;
-        const size_t bp = usr::fmt_buf(bar, " krnl term | %ux%ux32 | ANSI/VT100 ", width, height);
+        const size_t bp = usr::fmt_buf(bar, " krnl term | %ux%ux%u | ANSI/VT100 ", width, height, depth);
         for (size_t i = 0; i < bp && i < g_grid_cols; ++i) cell(0, i) = TermCell{bar[i], 0u, 6u};
         for (size_t i = bp; i < old; ++i) cell(0, i) = TermCell{' ', 8u, 8u};
         g_row_dirty[0] = 1;
@@ -1188,7 +1190,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             r.handle == abi::kDrmHandleScanout && r.width && r.height) {
                             const uint32_t px = r.bpp >= 8u ? r.bpp / 8u : 4u;
                             const uint32_t eff_pitch = (r.pitch >= r.width * px) ? r.pitch : (r.width * px);
-                            if (width != r.width || height != r.height || pitch != eff_pitch) {
+                            if (width != r.width || height != r.height || pitch != eff_pitch || screen_fmt != r.shm_id) {
                                 close_fd(ring, gpu_status);
                                 gpu_status = -1;
                                 gpu_gone = true;

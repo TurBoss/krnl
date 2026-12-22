@@ -99,6 +99,7 @@ HidDev* probe_rk_gamepad(abi::IoRing& ring);
 GameportDev* probe_gameport_isa(abi::IoRing& ring);
 HidDev* probe_hid_ipc(abi::IoRing& ring);
 HidDev* probe_virtio_input_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+HidDev* probe_ioc3_ps2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 HidDev* probe_hid(abi::IoRing& ring);
 
 } // namespace hid

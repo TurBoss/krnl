@@ -504,7 +504,6 @@ struct R600ShaderProg {
 
 extern R600Dev g_r600;
 
-uintptr_t r600_dma_va_base();
 void r600_build_fetch_shader(R600Dev* d, uint32_t pool_off, uint32_t tex_count);
 void r600_build_pass_vs(R600Dev* d, uint32_t pool_off);
 void r600_build_solid_ps(R600Dev* d, uint32_t pool_off);
