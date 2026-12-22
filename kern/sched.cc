@@ -1211,6 +1211,18 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     const size_t argc = argv.count();
     const size_t words = argc + envp.count() + 3u;
     const hal::VirtAddr top = g_boot->user_vbase + g_boot->user_vsize - (g_vdso_va != 0 ? page : 0u);
+#ifdef __hppa__
+    // PA-RISC stacks grow upward: place startup frame at the bottom of the stack reservation
+    // and set initial sp 64-byte aligned right above it, with [sp-8]=argc, [sp-4]=argv.
+    const hal::VirtAddr low = user_stack_low();
+    const hal::VirtAddr arr_va = low;
+    const hal::VirtAddr dyn_va = (arr_va + words * sizeof(hal::Word) + 15u) & ~static_cast<hal::VirtAddr>(15u);
+    const hal::VirtAddr str_va = dyn_va + dyn_bytes;
+    const hal::VirtAddr env_va = str_va + argv.bytes();
+    const hal::VirtAddr sp = (env_va + envp.bytes() + 16u + 63u) & ~static_cast<hal::VirtAddr>(63u);
+    const hal::VirtAddr mapped_end = (sp + 4u * page + page - 1u) & ~static_cast<hal::VirtAddr>(page - 1u);
+    const size_t npages = static_cast<size_t>(mapped_end - low) / page;
+#else
     const hal::VirtAddr str_va =
         (top - argv.bytes() - envp.bytes()) & ~static_cast<hal::VirtAddr>(sizeof(hal::Word) - 1u);
     const hal::VirtAddr env_va = str_va + argv.bytes();
@@ -1226,6 +1238,7 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
 #endif
     const hal::VirtAddr low = (sp - headroom) & ~static_cast<hal::VirtAddr>(page - 1u);
     const size_t npages = static_cast<size_t>(top - low) / page;
+#endif
     if (!pages.reserve(g_pmm, pages.size() + npages)) return abi::kErrNoMem;
     const size_t first = pages.size();
     for (size_t i = 0; i < npages; ++i) {
@@ -1268,7 +1281,11 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     put_strings(envp, env_va);
     hal::Word wbuf[32];
     size_t wn = 0;
+#ifdef __hppa__
+    hal::VirtAddr wva = arr_va;
+#else
     hal::VirtAddr wva = sp;
+#endif
     auto push_word = [&](hal::Word w) {
         wbuf[wn++] = w;
         if (wn == sizeof(wbuf) / sizeof(wbuf[0])) {
@@ -1287,6 +1304,13 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     }
     push_word(0);
     if (wn > 0) put(wva, wbuf, wn * sizeof(hal::Word));
+#ifdef __hppa__
+    {
+        const hal::Word hp_args[2] = {static_cast<hal::Word>(argc),
+                                      static_cast<hal::Word>(arr_va + sizeof(hal::Word))};
+        put(sp - 2u * sizeof(hal::Word), hp_args, sizeof(hp_args));
+    }
+#endif
     if (dyn_info != nullptr) {
         abi::DynStartInfo copy = *dyn_info;
         copy.user_sp = static_cast<uint64_t>(sp);
@@ -1296,7 +1320,11 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
         *dyn_info_va_out = 0;
     }
     *sp_out = sp;
+#ifdef __hppa__
+    *lazy_end = mapped_end;
+#else
     *lazy_end = low;
+#endif
     return abi::kErrOk;
 }
 
@@ -1375,8 +1403,13 @@ bool init_task_vm(Task& t, hal::VirtAddr bss_start, hal::VirtAddr bss_end, hal::
     if (min_mmap > t.vm.mmap_base) t.vm.mmap_base = min_mmap;
     if (!t.vm.vmas.reserve(2)) return false;
     if (bss_end > bss_start && !t.vm.insert(lazy_anon_vma(bss_start, bss_end), page_sz)) return false;
+#ifdef __hppa__
+    const hal::VirtAddr top = g_boot->user_vbase + g_boot->user_vsize - (g_vdso_va != 0 ? page_sz : 0u);
+    return stack_lazy_end >= top || t.vm.insert(lazy_anon_vma(stack_lazy_end, top), page_sz);
+#else
     const hal::VirtAddr low = user_stack_low();
     return stack_lazy_end <= low || t.vm.insert(lazy_anon_vma(low, stack_lazy_end), page_sz);
+#endif
 }
 
 struct DynamicElfStage {
