@@ -210,6 +210,10 @@ bool engine_init(ParheliaDev& d) {
     w32(d.mmio, kDcmClkCtlHead, 2u);
     w32(d.mmio, kRegDvoPwr, 7u);
     w32(d.mmio, kMmioIrqMask, 0u);
+    if (d.chip->clock_family == ClockFamily::kHslpar) {
+        w32(d.mmio, 0x1C50u, 0x606u);
+        w32(d.mmio, 0x1C58u, 0x40u);
+    }
     rmw32(d.mmio, 0x0920u, 0x7FFFFFFFu, 0u);
     w32(d.mmio, kRPrimWord, 0x40u);
     rmw32(d.mmio, 0x1C0Cu, ~0u, 0x0808u);

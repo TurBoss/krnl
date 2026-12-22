@@ -133,6 +133,33 @@ inline uint32_t tile_offset_16bpp(uint32_t x, uint32_t y, uint32_t pitch_px, Til
            (((iy >> 3) & 1u) << 10) | (((ix >> 6) & 1u) << 11);
 }
 
+// Native texture tile swizzles (p3d_tile.c: 32x16 block for original, 64x16 for P690)
+inline uint32_t tex_tile_offset_32x16(uint32_t x, uint32_t y, uint32_t pitch_px, uint32_t cpp) {
+    const uint32_t block = ((y >> 4) * pitch_px + x) >> 5;
+    if (cpp == 4u) {
+        const uint32_t in_b = ((y & 0xCu) << 7) | ((y & 3u) << 2) | ((x & 0x1Fu) << 4);
+        return block * 2048u + in_b;
+    }
+    if (cpp == 2u) {
+        const uint32_t in_b = ((y & 0xCu) << 6) | ((y & 3u) << 2) | ((x & 1u) << 1) | ((x & 0x1Eu) << 3);
+        return block * 1024u + in_b;
+    }
+    const uint32_t in_b = ((y & 0xCu) << 5) | ((y & 3u) << 2) | (x & 3u) | ((x & 0x1Cu) << 2);
+    return block * 512u + in_b;
+}
+
+inline uint32_t tex_tile_offset_p690_64x16(uint32_t x, uint32_t y, uint32_t pitch_px) {
+    const uint32_t trow = y / 16u;
+    const uint32_t tile = (trow * pitch_px + x) / 64u;
+    const uint32_t ix = x % 64u, iy = y % 16u;
+    const uint32_t x5 = ((ix >> 5) & 1u) ^ (trow & 1u);
+    const uint32_t i = (ix & 1u) | (((ix >> 1) & 1u) << 1) | (((ix >> 2) & 1u) << 2) |
+                       (((iy >> 1) & 1u) << 3) | (((ix >> 3) & 1u) << 4) | (((ix >> 4) & 1u) << 5) |
+                       ((iy & 1u) << 6) | (x5 << 7) | (((iy >> 2) & 1u) << 8) |
+                       (((iy >> 3) & 1u) << 9);
+    return tile * 4096u + i * 4u;
+}
+
 constexpr uint32_t kDctMisc          = 0x000u;
 constexpr uint32_t kDctHtiming       = 0x008u;
 constexpr uint32_t kDctHtiming2      = 0x010u;
@@ -261,6 +288,22 @@ constexpr uint32_t kDwgCtlBottomUp   = 1u << 13;
 constexpr uint32_t kDwgCtlTri3d      = 0x000000C3u;
 constexpr uint32_t kDwgCtlSync       = 0x00000307u;
 
+// Z-tracking / Z-init one-shot DWGCTL words (parhelia3d.h)
+constexpr uint32_t kZTrackOff        = 0x0000000Au;
+constexpr uint32_t kZTrackOn         = 0x0000020Au;
+constexpr uint32_t kZInitLoad        = 0x00000208u;
+constexpr uint32_t kZInitReset       = 0x00000308u;
+constexpr uint32_t kZInitLoadOrig    = 0x00000008u;
+constexpr uint32_t kZInitResetOrig   = 0x00000108u;
+
+// FAA (Fragment Anti-Aliasing) constants (parhelia3d.h)
+constexpr uint32_t kFaaSlot2Cfg      = 0x10000020u;
+constexpr uint32_t kFaaMemlevels     = (0x3FFF8842u & ~0x18000u) | 0x000E0000u;
+constexpr uint32_t kFaaResolveDwgCtl = 0x002000C4u;
+constexpr uint32_t kFaaResolve       = 0x00000009u;
+constexpr uint32_t kFaaResolveGuard  = 0x41F80000u; // 31.0f
+constexpr uint32_t kFaaDrawGuard     = 0x41700000u; // 15.0f
+
 // WARP instruction store addresses (3 dwords / 96 bits per instruction)
 constexpr uint32_t kWarpAddrConstLoader = 0x000u;
 constexpr uint32_t kWarpAddrPassthrough = 0x020u;
@@ -293,6 +336,8 @@ struct CombInst {
     CombHalf rgb{};
     CombHalf alpha{};
     uint8_t  has_const[2]{};
+    uint8_t  const_is_cb[2]{}; // 1 = live uniform from cb[1][0][cb_idx]
+    uint16_t const_cb_idx[2]{};
     float    constant[2][4]{};
 };
 
@@ -433,8 +478,14 @@ bool hw_fence_passed(FbDev* self, uint64_t token);
 // 3D accel & WARP (parhelia_3d.cc)
 bool warp_init(ParheliaDev& d);
 void upload_warp_prog(ParheliaDev& d, uint32_t addr, const uint32_t* words, size_t count);
+bool emit_3d_state(ParheliaDev& d, const gpu::pipe::State& st, uint32_t units, bool faa);
+bool emit_depth_control(ParheliaDev& d, uint32_t z_base, uint32_t z_pitch_px,
+                        uint32_t control, bool load, uint32_t value, uint32_t resume);
+bool emit_faa_resolve(ParheliaDev& d, uint32_t color_base, uint32_t color_pitch_px, uint32_t color_fmt);
 bool emit_comb_program(ParheliaDev& d, const CombProgram& prog, uint32_t first_slot);
 bool emit_comb_pad(ParheliaDev& d, uint32_t slot);
+bool hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
+                   uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint32_t* pixels);
 void pipe_caps(FbDev* self, abi::PipeCaps& caps);
 bool pipe_clear(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Clear& clear);
 bool draw_tris(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch);

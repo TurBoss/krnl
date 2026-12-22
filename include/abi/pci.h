@@ -198,6 +198,7 @@ constexpr uint16_t kPciVendHoltek   = 0x12C3u;
 constexpr uint16_t kPciVendProlan   = 0x8C4Au;
 constexpr uint16_t kPciVendRendition = 0x1163u;
 constexpr uint16_t kPciDevRenditionV2x00 = 0x2000u; // Verite V2000, V2100, V2200
+constexpr uint16_t kPciVend3dlabs   = 0x3D3Du;
 constexpr uint16_t kPciVendDec      = 0x1011u; // Digital Equipment Corporation
 constexpr uint16_t kPciDevAliM5455  = 0x5455u; // ALi / ULi M5455 AC'97 Audio Controller
 
@@ -312,6 +313,12 @@ constexpr uint16_t kPciDevS3TwisterP       = 0x8D01u; // S3 Twister (ProSavage P
 constexpr uint16_t kPciDevS3TwisterK       = 0x8D02u; // S3 TwisterK (ProSavage KN133)
 constexpr uint16_t kPciDevS3ProSavageDdr   = 0x8D03u; // S3 ProSavage DDR (P4M266)
 constexpr uint16_t kPciDevS3ProSavageDdrK  = 0x8D04u; // S3 ProSavage DDR-K (KM266)
+constexpr uint16_t kPciDev3dlabsGlintMx    = 0x0006u; // 3Dlabs GLINT MX
+constexpr uint16_t kPciDev3dlabsPermedia2  = 0x0007u; // 3Dlabs Permedia 2
+constexpr uint16_t kPciDev3dlabsGamma      = 0x0008u; // 3Dlabs GLINT Gamma
+constexpr uint16_t kPciDev3dlabsPermedia2v = 0x0009u; // 3Dlabs Permedia 2v
+constexpr uint16_t kPciDev3dlabsPermedia3  = 0x000Au; // 3Dlabs Permedia 3 (GLINT R3)
+constexpr uint16_t kPciDevTiPermedia2      = 0x3D07u; // TI TVP4020 Permedia 2
 constexpr uint16_t kPciDevDecTga           = 0x0004u; // DEC 21030 TGA (ZLXp-E1/E2/E3)
 constexpr uint16_t kPciDevDecTga2          = 0x000Du; // DEC 21130 TGA2 (PowerStorm 3D30/4D20)
 constexpr uint16_t kPciDevRealtek8168      = 0x8168u;
@@ -544,6 +551,16 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
         }
     }
     if (vendor == kPciVendBochs && device == kPciDevBochsVga) return "qemu-vga";
+    if (vendor == kPciVend3dlabs) {
+        switch (device) {
+            case kPciDev3dlabsPermedia2:  return "3dlabs-permedia2";
+            case kPciDev3dlabsPermedia2v: return "3dlabs-permedia2v";
+            case kPciDev3dlabsPermedia3:  return "3dlabs-permedia3";
+            case kPciDev3dlabsGamma:      return "3dlabs-gamma";
+            case kPciDev3dlabsGlintMx:    return "3dlabs-glint-mx";
+            default: break;
+        }
+    }
     if (vendor == kPciVendDec && (device == kPciDevDecTga || device == kPciDevDecTga2)) return "dec-tga";
     if (vendor == kPciVendMatrox) {
         switch (device) {
@@ -606,6 +623,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevTiTsb43Ab22:     return "ti-tsb43ab22-fw";
             case kPciDevTiTsb43Ab23:     return "ti-tsb43ab23-fw";
             case kPciDevTiTsb82Aa2:      return "ti-tsb82aa2-fw";
+            case kPciDevTiPermedia2:     return "3dlabs-permedia2";
             default: break;
         }
     }
