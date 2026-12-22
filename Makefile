@@ -190,8 +190,13 @@ else ifeq ($(ARCH),mips64)
   USER_LD     := user/user64.ld
   RIVR_TARGET := mips64-krnl
   GXEMUL      := gxemul
-  # RM5200 supports WAIT. A host timer keeps IP7 running while the guest sleeps.
-  GXEMULFLAGS := -E sgi -e ip32 -C RM5200 -I 50000000 -M 64 -q
+  ifeq ($(PLATFORM),sgi-ip30)
+    # SGI Octane (IP30): R10000/R12000, XKPHYS kernel at 0xa800000020100000.
+    GXEMULFLAGS := -E sgi -e ip30 -C R10000 -I 125000000 -M 256 -q
+  else
+    # RM5200 supports WAIT. A host timer keeps IP7 running while the guest sleeps.
+    GXEMULFLAGS := -E sgi -e ip32 -C RM5200 -I 50000000 -M 64 -q
+  endif
 else ifeq ($(ARCH),x86_64)
   PLATFORM    ?= efi
   TRIPLE      := x86_64-unknown-windows

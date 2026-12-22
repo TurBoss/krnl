@@ -873,6 +873,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     uint32_t  cond_query;   // query of the conditional rendering in progress
     bool      cond_discard; // its result discards rendering commands
     bool      win_rgb; // window colour buffers without alpha bits: alpha reads as 1 and is not written
+    abi::Fmt2d win_fmt; // of the window colour buffers, kNative: 32 bits
     uint32_t  sc_x, sc_y, sc_w, sc_h;
     bool      scissor_dirty, state_dirty, alpha_dirty, fog_dirty, stencil_dirty;
     CullMode  cull_mode;

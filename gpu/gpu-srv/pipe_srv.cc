@@ -463,6 +463,7 @@ bool bo_mem(const fb::FbDev* dev, const BoView& v, uint64_t off, uint64_t size, 
 PipeFmt legacy_fmt(const BoView& v) {
     if (v.flags & abi::kGemFlagDepth24S8) return PipeFmt::kZ24UnormS8Uint;
     if (v.flags & abi::kGemFlagDepth) return PipeFmt::kZ16Unorm;
+    if (gpu::fmt2d_color(v.fmt) != PipeFmt::kNone) return gpu::fmt2d_color(v.fmt);
     if (v.bpp == 16)
         return v.tex_fmt == 2 ? PipeFmt::kB4G4R4A4Unorm : v.tex_fmt == 3 ? PipeFmt::kB5G5R5A1Unorm : PipeFmt::kB5G6R5Unorm;
     return v.bpp == 32 ? PipeFmt::kB8G8R8A8Unorm : PipeFmt::kNone;

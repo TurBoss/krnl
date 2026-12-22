@@ -212,7 +212,7 @@ struct alignas(8) DrmReq {
     uint32_t cs_bytes;   // Byte length of command stream payload following DrmReq
     uint32_t cs_shm_id;  // Optional SHM id for large command stream (0 = inline after DrmReq)
     uint32_t cs_shm_off; // Offset inside cs_shm_id
-    uint32_t fmt;        // kGemFlagTexture: PipeFmt; kGemFlag2d: Fmt2d
+    uint32_t fmt;        // kGemFlagTexture: PipeFmt; kGemFlag2d: Fmt2d; colour buffers: 0 or the Fmt2d of a screen depth
     uint32_t levels;     // kGemFlagTexture: mip levels (0 = 1)
     uint32_t depth;      // kGemFlagTexture: depth or array layers (0 = 1); 6 * n for cube maps
     uint32_t target;     // kGemFlagTexture: PipeTexTarget
@@ -430,6 +430,8 @@ constexpr uint32_t kPipeStreamAppend = 1u << 8;      // kPipeSetStreamOut: conti
 
 // 2D pixel formats, named from the most to the least significant bit of a little-endian pixel word (DRM fourcc
 // order: kRgb888 is stored B, G, R). X bits read as opaque and are undefined after a write.
+// Pixels are little-endian words in memory on every host, the channels named from the high bits down: kXrgb8888
+// is the bytes B, G, R, X, kRgb565 the low byte (green 2..0, blue) first, kRgb888 the bytes B, G, R.
 enum class Fmt2d : uint32_t {
     kNative = 0, // the format the surface was created with
     kRgb565, kBgr565, kXrgb1555, kArgb1555, kArgb4444, kRgb888, kBgr888, kXrgb8888, kArgb8888, kXbgr8888, kAbgr8888,
@@ -437,11 +439,12 @@ enum class Fmt2d : uint32_t {
     kA8, // alpha only: colour reads as black
     kA1, // 1 bit per pixel, leftmost pixel in bit 7; masks and glyph atlases only
     kRgb332, // 8-bit TrueColor: red in bits 7..5, green 4..2, blue 1..0 (the screen of 8 bpp displays)
+    kRgbx8888, // the bytes X, B, G, R: a big-endian word 0xXXBBGGRR (Sun FFB/AFB screens; X is not alpha); 2D only
     kCount
 };
 
-// 2D surfaces are BOs created with kGemFlag2d, the scanout (kXrgb8888) and fixed-function colour BOs (32 bits:
-// kArgb8888, or kXrgb8888 with kGemFlagScanout; 16 bits: their kGemFlagFmt*). fmts_2d() selects per command how a
+// 2D surfaces are BOs created with kGemFlag2d, the scanout (in the screen's format) and fixed-function colour BOs
+// (DrmReq::fmt, else 32 bits: kArgb8888, or kXrgb8888 with kGemFlagScanout; 16 bits: their kGemFlagFmt*). fmts_2d() selects per command how a
 // surface is interpreted; the format must have the same number of bits per pixel as the surface.
 //
 // kFillRect takes 0x00RRGGBB, converted to the surface format with the alpha bits cleared (kA8: alpha in bits 7..0).
