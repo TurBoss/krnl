@@ -128,6 +128,8 @@ struct RogueDevice {
     uintptr_t mmio_va = 0;
     uint32_t mmio_size = 0;
     uint32_t irq = 0;
+    FwProcessor fw_proc = FwProcessor::kMips;
+    const DeviceInfo* dev_info = nullptr;
     uint8_t* aux = nullptr;
     uint64_t aux_pa = 0;
     uint32_t aux_bytes = 0;
@@ -161,6 +163,7 @@ const RogueDevice* rogue_device();
 bool rogue_kccb_submit(abi::IoRing& ring, const uint8_t* cmd, uint32_t len,
                        uint32_t timeout_ms, uint32_t* slot, uint32_t* rtn);
 void rogue_fwccb_drain(abi::IoRing& ring);
+bool rogue_stop(abi::IoRing& ring);
 uint32_t rogue_reset_count();
 uint32_t boot_fw_data32(uint32_t mips_va);
 bool runtime_self_test_passed();

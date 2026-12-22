@@ -166,7 +166,9 @@ enum GeOp : uint32_t {
     kOpAlphaEnable = 0x64, kOpBlendEnable = 0x65, kOpDepthEnable = 0x66, kOpDitherEnable = 0x67, kOpFogEnable = 0x68,
     kOpLineSmooth = 0x69, kOpLineStippleEnable = 0x6a, kOpLogicOpEnable = 0x6b, kOpPointSmooth = 0x6c,
     kOpPolyStippleEnable = 0x6d, kOpScissorEnable = 0x6e, kOpStencilEnable = 0x6f, kOpCullOn = 0x72, kOpCullOff = 0x73,
-    kOpCullFace = 0x74, kOpRegList = 0x7c, kOpRegListB = 0x7f, kOpTexLoadBegin = 0x9b, kOpTexLoadEnd = 0x9c,
+    kOpCullFace = 0x74, kOpRegList = 0x7c, kOpRegListB = 0x7f, kOpCram = 0x80, kOpPixelXfer = 0x8d,
+    kOpTexLoadBegin = 0x9b, kOpTexLoadEnd = 0x9c, kOpTexDraw5f = 0x5f, kOpRssSave = 0xd2, kOpRssRestore = 0xd3,
+    kOpTexmodeSave = 0xe9,
     kOpLightDisable = 0xa0, kOpGeFence = 0xa2, kOpClipDisable = 0xa7, kOpPolygonMode = 0xa8,
     kOpFogColor = 0xb4, kOpFogStart = 0xb5, kOpFogEnd = 0xb6, kOpFogDensity = 0xb7, kOpFogMode = 0xb9,
     kOpClearColor = 0xba, kOpClearDepth = 0xbc, kOpClearStencil = 0xbe, kOpColorMaterialOff = 0xc3,
@@ -175,6 +177,7 @@ enum GeOp : uint32_t {
 };
 // Vertex attribute headers: prefix (4 - n) << 29, opcode 0 vertex, 2 colour, 8 texcoord [T]
 constexpr uint32_t kVertex3f = 0x2000000cu, kVertex4f = 0x00000010u, kColor4f = 0x00000210u, kTexCoord4f = 0x00000810u;
+constexpr uint32_t kColor4ub = 0x14800204u, kTexCoord2f = 0x40000808u; // [T]; kVertex4f, kTexCoord4f [S] by the prefix rule
 constexpr uint32_t ge_hdr(uint32_t op, uint32_t bytes) { return op << 8 | bytes; }
 
 // Display and HQ token words of the kernel streams

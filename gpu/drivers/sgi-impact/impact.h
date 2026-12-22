@@ -199,6 +199,7 @@ bool pool_table(ImpactDev* d, bool board_writes);
 // Board <-> host transfers of 32-bit board words (0x00BBGGRR), rows of the screen buffer `bank`
 bool upload(ImpactDev* d, uint32_t sel, const HostRect& r, uint32_t bank);
 bool readback(ImpactDev* d, uint32_t sel, const HostRect& r, uint32_t bank);
+bool dma_to_ge(ImpactDev* d, uint32_t sel); // DMACTRL and start of a host->GE transfer, then its done flag
 // Pixels of a surface format to board words and back, through the staging pool
 bool put_rect(ImpactDev* d, const uint8_t* src, uint32_t pitch, PipeFmt fmt, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bank);
 // keep_x: the board has no fourth byte, the one in host memory stays (X8 of linear 2D surfaces); else 0xff

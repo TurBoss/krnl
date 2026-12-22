@@ -347,6 +347,54 @@ uint32_t enc_sngl(uint8_t* out, Reg dst, Reg src, SnglOp op) {
     return total;
 }
 
+uint32_t enc_atst(uint8_t* out, uint32_t drc, Reg src, Reg ref, uint32_t cmp_mode) {
+    static constexpr uint8_t kBase[8] = {0x04, 0x80, 0x1a, 0x00, 0x00, 0x00, 0x00, 0xff};
+    copy_base(out, kBase, 8u);
+    out[3] = static_cast<uint8_t>(((drc & 1u) << 7u) | ((cmp_mode & 7u) << 4u) | (src.bank & 7u));
+    out[4] = static_cast<uint8_t>(src.num & 0xffu);
+    out[5] = static_cast<uint8_t>(((ref.bank & 7u) << 4u) | ((src.num >> 8u) & 7u));
+    out[6] = static_cast<uint8_t>(ref.num & 0xffu);
+    return 8u;
+}
+
+uint32_t enc_depthf(uint8_t* out) {
+    static constexpr uint8_t kBase[4] = {0x02, 0x80, 0x1b, 0xff};
+    copy_base(out, kBase, 4u);
+    return 4u;
+}
+
+uint32_t enc_ld(uint8_t* out, uint32_t drc, Reg dst, Reg addr_lo, uint32_t burst_len) {
+    if (burst_len == 0u || burst_len > 16u) return 0u;
+    static constexpr uint8_t kBase[8] = {0x04, 0x80, 0x10, 0x00, 0x00, 0x00, 0x00, 0xff};
+    copy_base(out, kBase, 8u);
+    out[3] = static_cast<uint8_t>(((drc & 1u) << 7u) | (((burst_len - 1u) & 0xfu) << 3u) | (dst.bank & 7u));
+    out[4] = static_cast<uint8_t>(dst.num & 0xffu);
+    out[5] = static_cast<uint8_t>(((addr_lo.bank & 7u) << 4u) | ((dst.num >> 8u) & 7u));
+    out[6] = static_cast<uint8_t>(addr_lo.num & 0xffu);
+    return 8u;
+}
+
+uint32_t enc_st(uint8_t* out, uint32_t drc, Reg src, Reg addr_lo, uint32_t burst_len) {
+    if (burst_len == 0u || burst_len > 16u) return 0u;
+    static constexpr uint8_t kBase[8] = {0x04, 0x80, 0x11, 0x00, 0x00, 0x00, 0x00, 0xff};
+    copy_base(out, kBase, 8u);
+    out[3] = static_cast<uint8_t>(((drc & 1u) << 7u) | (((burst_len - 1u) & 0xfu) << 3u) | (src.bank & 7u));
+    out[4] = static_cast<uint8_t>(src.num & 0xffu);
+    out[5] = static_cast<uint8_t>(((addr_lo.bank & 7u) << 4u) | ((src.num >> 8u) & 7u));
+    out[6] = static_cast<uint8_t>(addr_lo.num & 0xffu);
+    return 8u;
+}
+
+uint32_t enc_barrier(uint8_t* out) {
+    static constexpr uint8_t kBase[8] = {0x04, 0x80, 0x6c, 0x01, 0x02, 0x80, 0x6b, 0xff};
+    copy_base(out, kBase, 8u);
+    return 8u;
+}
+
+uint32_t enc_end_compute(uint8_t* out) {
+    return enc_end_frag(out);
+}
+
 namespace {
 
 constexpr uint32_t kMaxIrTemps = 64u;
@@ -358,10 +406,14 @@ struct Compiler {
     const FragBlend& blend;
     const FragConsts* consts = nullptr;
     uint8_t temp_map[kMaxIrTemps][4]{};
+    uint32_t temp_last_use[kMaxIrTemps]{};
+    uint8_t free_pool[kMaxTempRegs]{};
+    uint32_t free_count = 0;
     bool input_loaded[4][4]{};
     uint8_t input_temp[4][4]{};
     uint32_t next_temp = 4;
-    uint32_t out_written = 0;
+    uint32_t num_targets = 1;
+    uint32_t out_written[kMaxColorTargets]{};
     bool failed = false;
     uint8_t one_tmp = 0xffu, zero_tmp = 0xffu;
     static constexpr uint32_t kBlendConstCache = 8u;
@@ -370,11 +422,20 @@ struct Compiler {
     uint32_t blend_const_n = 0;
 
     bool init() {
-        for (uint32_t i = 0; i < kMaxIrTemps; ++i)
+        for (uint32_t i = 0; i < kMaxIrTemps; ++i) {
+            temp_last_use[i] = 0u;
             for (uint32_t c = 0; c < 4; ++c) temp_map[i][c] = 0xffu;
+        }
         for (uint32_t i = 0; i < 4u; ++i)
             for (uint32_t c = 0; c < 4u; ++c) input_temp[i][c] = 0xffu;
-        // r0..r3 are the four consecutive scalar temps packed by pack.u8888.
+        for (uint32_t pc = 0; pc < ir.code.size(); ++pc) {
+            const auto& ins = ir.code[pc];
+            for (uint32_t s = 0; s < 3u; ++s) {
+                if (ins.src[s].file == gpu::shader::File::kTemp && ins.src[s].index < kMaxIrTemps) {
+                    temp_last_use[ins.src[s].index] = pc + 1u;
+                }
+            }
+        }
         return true;
     }
 
@@ -386,11 +447,36 @@ struct Compiler {
     }
 
     uint8_t alloc_temp() {
+        if (free_count > 0u) return free_pool[--free_count];
         if (next_temp >= kMaxTempRegs) {
             fail("too many temps");
             return 0xffu;
         }
         return static_cast<uint8_t>(next_temp++);
+    }
+
+    uint8_t alloc_temp_contiguous(uint32_t count) {
+        if (next_temp + count > kMaxTempRegs) {
+            fail("too many temps");
+            return 0xffu;
+        }
+        const uint8_t base = static_cast<uint8_t>(next_temp);
+        next_temp += count;
+        return base;
+    }
+
+    void reclaim_dead_temps(uint32_t pc) {
+        const uint32_t end_pc = pc + 1u;
+        for (uint32_t i = 0; i < ir.temps && i < kMaxIrTemps; ++i) {
+            if (temp_last_use[i] == end_pc) {
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    if (temp_map[i][c] != 0xffu && free_count < kMaxTempRegs) {
+                        free_pool[free_count++] = temp_map[i][c];
+                        temp_map[i][c] = 0xffu;
+                    }
+                }
+            }
+        }
     }
 
     bool emit(const uint8_t* bytes, uint32_t n) {
@@ -467,10 +553,19 @@ struct Compiler {
     }
 
     // Most USC ALU operands only accept temp registers on BXE; move a
-    // constant register operand into a fresh temp when required.
+    // constant register operand into a fresh temp when required (reusing
+    // cached 0.0 / 1.0 temp slots to keep register pressure low).
     bool to_temp(const Reg& r, Reg& out) {
         if (r.bank == 1u) {
             out = r;
+            return true;
+        }
+        if (r.bank == 0u && r.num == kConstOne && one_tmp != 0xffu) {
+            out = temp(one_tmp);
+            return true;
+        }
+        if (r.bank == 0u && r.num == kConstZero && zero_tmp != 0xffu) {
+            out = temp(zero_tmp);
             return true;
         }
         const uint8_t t = alloc_temp();
@@ -478,6 +573,8 @@ struct Compiler {
         uint8_t ins[16];
         const uint32_t n = enc_mov(ins, temp(t), r);
         if (!emit(ins, n)) return false;
+        if (r.bank == 0u && r.num == kConstOne) one_tmp = t;
+        else if (r.bank == 0u && r.num == kConstZero) zero_tmp = t;
         out = temp(t);
         return true;
     }
@@ -580,14 +677,9 @@ struct Compiler {
     bool load_tex_coords(const gpu::shader::Src& s, uint8_t& base) {
         Reg rx{}, ry{};
         if (!resolve_src(s, 0u, rx) || !resolve_src(s, 1u, ry)) return false;
-        const uint8_t cx = alloc_temp();
+        const uint8_t cx = alloc_temp_contiguous(2u);
         if (cx == 0xffu) return false;
-        const uint8_t cy = alloc_temp();
-        if (cy == 0xffu) return false;
-        if (cy != cx + 1u) {
-            fail("temp allocation");
-            return false;
-        }
+        const uint8_t cy = static_cast<uint8_t>(cx + 1u);
         uint8_t ins[16];
         if (!(rx.bank == 1u && rx.num == cx)) {
             const uint32_t n = enc_mov(ins, temp(cx), rx);
@@ -616,14 +708,9 @@ struct Compiler {
             return false;
         }
         if (!emit(ins, n)) return false;
-        const uint8_t cx = alloc_temp();
+        const uint8_t cx = alloc_temp_contiguous(2u);
         if (cx == 0xffu) return false;
-        const uint8_t cy = alloc_temp();
-        if (cy == 0xffu) return false;
-        if (cy != cx + 1u) {
-            fail("temp allocation");
-            return false;
-        }
+        const uint8_t cy = static_cast<uint8_t>(cx + 1u);
         n = enc_mul(ins, temp(cx), ru, temp(rqt));
         if (!emit(ins, n)) return false;
         n = enc_mul(ins, temp(cy), rv, temp(rqt));
@@ -657,7 +744,7 @@ struct Compiler {
             return false;
         }
         const bool dst_temp = in.dst.file == gpu::shader::File::kTemp;
-        const bool dst_out = in.dst.file == gpu::shader::File::kOutput && in.dst.index == 0u;
+        const bool dst_out = in.dst.file == gpu::shader::File::kOutput && in.dst.index < num_targets;
         if ((!dst_temp && !dst_out) || in.dst.mask == 0u ||
             in.dst.rel != gpu::shader::kNoRel ||
             (dst_temp && in.dst.index >= kMaxIrTemps)) {
@@ -721,11 +808,16 @@ struct Compiler {
                     if (!emit(ins2, mn)) return false;
                 }
             } else {
+                const uint32_t oidx = in.dst.index;
+                if (oidx >= num_targets) {
+                    fail("output index out of range");
+                    return false;
+                }
                 uint8_t ins3[16]{};
-                const uint32_t mn = enc_mov(ins3, temp(static_cast<uint16_t>(c)),
+                const uint32_t mn = enc_mov(ins3, temp(static_cast<uint16_t>(4u * oidx + c)),
                                             temp(res_base + c));
                 if (!emit(ins3, mn)) return false;
-                out_written |= 1u << c;
+                out_written[oidx] |= 1u << c;
             }
         }
         out.uses_texture = true;
@@ -762,8 +854,8 @@ struct Compiler {
             return true;
         }
         if (d.file == gpu::shader::File::kOutput) {
-            if (d.index != 0u) {
-                fail("multiple fragment outputs");
+            if (d.index >= num_targets) {
+                fail("output index out of range");
                 return false;
             }
             if (sat) {
@@ -773,7 +865,7 @@ struct Compiler {
                 to_internal = true;
                 return true;
             }
-            result = temp(static_cast<uint16_t>(comp));
+            result = temp(static_cast<uint16_t>(4u * d.index + comp));
             return true;
         }
         fail("unsupported destination file");
@@ -790,7 +882,7 @@ struct Compiler {
             n = enc_min(ins, result, result, c1);
             if (!emit(ins, n)) return false;
             if (to_internal) {
-                n = enc_mov(ins, temp(static_cast<uint16_t>(comp)), result);
+                n = enc_mov(ins, temp(static_cast<uint16_t>(4u * d.index + comp)), result);
                 if (!emit(ins, n)) return false;
             } else if (d.file == gpu::shader::File::kTemp) {
                 uint8_t& slot = temp_map[d.index][comp];
@@ -802,7 +894,8 @@ struct Compiler {
                 }
             }
         }
-        if (d.file == gpu::shader::File::kOutput && d.mask & (1u << comp)) out_written |= 1u << comp;
+        if (d.file == gpu::shader::File::kOutput && d.index < num_targets && (d.mask & (1u << comp)))
+            out_written[d.index] |= 1u << comp;
         return true;
     }
 
@@ -1186,9 +1279,22 @@ struct Compiler {
             fail("not a fragment shader");
             return false;
         }
-        if (ir.outputs.size() != 1u || ir.outputs[0].sem != gpu::shader::Sem::kColor ||
-            ir.outputs[0].index != 0u || ir.outputs[0].mask != 0xfu) {
-            fail("fragment output must be kColor0 vec4");
+        if (ir.outputs.empty() || ir.outputs.size() > kMaxColorTargets) {
+            fail("unsupported fragment output count");
+            return false;
+        }
+        num_targets = 0;
+        for (const auto& o : ir.outputs) {
+            if (o.sem != gpu::shader::Sem::kColor || o.index >= kMaxColorTargets || o.mask != 0xfu) {
+                fail("fragment output must be kColor0..3 vec4");
+                return false;
+            }
+            if (o.index + 1u > num_targets) num_targets = o.index + 1u;
+        }
+        out.num_targets = num_targets;
+        next_temp = 4u * num_targets;
+        if (num_targets > 1u && blend.active()) {
+            fail("MRT blending not supported");
             return false;
         }
         if (ir.inputs.size() > 4u) {
@@ -1222,7 +1328,8 @@ struct Compiler {
             return false;
         }
         out.input_index = 0u;
-        for (const auto& ins : ir.code) {
+        for (uint32_t pc = 0; pc < ir.code.size(); ++pc) {
+            const auto& ins = ir.code[pc];
             if (failed) break;
             switch (ins.op) {
             case gpu::shader::Op::kNop:
@@ -1262,27 +1369,65 @@ struct Compiler {
             case gpu::shader::Op::kFract:
                 if (!emit_sngl_unary(ins.op, ins.dst, ins.src[0])) return false;
                 break;
+            case gpu::shader::Op::kCeil: {
+                gpu::shader::Src neg_src = ins.src[0];
+                neg_src.neg = !neg_src.neg;
+                if (!emit_sngl_unary(gpu::shader::Op::kFloor, ins.dst, neg_src)) return false;
+                if (!const_temp(0x3f800000u, one_tmp) || !const_temp(0u, zero_tmp)) return false;
+                for (uint32_t c = 0; c < 4u; ++c) {
+                    if (!(ins.dst.mask & (1u << c))) continue;
+                    Reg dreg{};
+                    bool to_int = false;
+                    if (!resolve_dst(ins.dst, c, false, dreg, to_int)) return false;
+                    uint8_t buf[16];
+                    const uint32_t n = enc_fma(buf, dreg, dreg, temp(one_tmp), temp(zero_tmp),
+                                               ins.dst.sat, true, false);
+                    if (!emit(buf, n)) return false;
+                }
+                break;
+            }
+            case gpu::shader::Op::kKill: {
+                out.uses_discard = true;
+                uint8_t buf[16];
+                if (ins.src[0].file == gpu::shader::File::kNone) {
+                    const uint32_t n = enc_atst(buf, 0u, const_reg(kConstZero), const_reg(kConstZero), 0u);
+                    if (!emit(buf, n)) return false;
+                } else {
+                    Reg cond{};
+                    if (!resolve_src(ins.src[0], 0u, cond) || !to_temp(cond, cond)) return false;
+                    const uint32_t n = enc_atst(buf, 0u, cond, const_reg(kConstZero), 2u);
+                    if (!emit(buf, n)) return false;
+                }
+                if (!emit(buf, enc_wdf(buf, 0u))) return false;
+                if (!emit(buf, enc_depthf(buf))) return false;
+                break;
+            }
             default:
                 fail("unsupported shader op");
                 return false;
             }
+            reclaim_dead_temps(pc);
         }
         if (failed) return false;
-        if (out_written != 0xfu) {
-            fail("fragment output components not all written");
-            return false;
+        out.target_mask = 0u;
+        for (uint32_t t = 0; t < num_targets; ++t) {
+            if (out_written[t] != 0xfu) {
+                fail("fragment output components not all written");
+                return false;
+            }
+            out.target_mask |= 1u << t;
         }
         if (!emit_blend()) return false;
-        // Output components live in the consecutive scalar temps r0..r3;
-        // pack.u8888 packs four consecutive scalar registers (repeat 4).
         const uint8_t pack_t = alloc_temp();
         if (pack_t == 0xffu) return false;
         uint8_t ins[16];
-        uint32_t n = enc_pack_u8888(ins, temp(pack_t), temp(0u));
-        if (!emit(ins, n)) return false;
-        n = enc_mov(ins, pixout(0u), temp(pack_t), true);
-        if (!emit(ins, n)) return false;
-        n = enc_end_frag(ins);
+        for (uint32_t t = 0; t < num_targets; ++t) {
+            uint32_t n = enc_pack_u8888(ins, temp(pack_t), temp(static_cast<uint16_t>(4u * t)));
+            if (!emit(ins, n)) return false;
+            n = enc_mov(ins, pixout(static_cast<uint16_t>(t)), temp(pack_t), t + 1u == num_targets);
+            if (!emit(ins, n)) return false;
+        }
+        uint32_t n = enc_end_frag(ins);
         if (!emit(ins, n)) return false;
         // Pad to a 16-byte boundary with 0xff.
         while (out.bytes & 15u) {
@@ -1306,6 +1451,178 @@ bool compile_fragment(const gpu::shader::Module& ir, FragProgram& out, bool pers
     Compiler c{ir, out, blend, consts};
     c.init();
     return c.run();
+}
+
+bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out) {
+    out = {};
+    if (ir.stage != gpu::shader::Stage::kCompute) {
+        out.why = "not a compute shader";
+        return false;
+    }
+    if (ir.temps > kMaxIrTemps) {
+        out.why = "too many compute temps";
+        return false;
+    }
+    out.local_size[0] = ir.local_size[0] ? ir.local_size[0] : 1u;
+    out.local_size[1] = ir.local_size[1] ? ir.local_size[1] : 1u;
+    out.local_size[2] = ir.local_size[2] ? ir.local_size[2] : 1u;
+    if (out.local_size[0] * out.local_size[1] * out.local_size[2] > 512u) {
+        out.why = "workgroup invocations exceed 512";
+        return false;
+    }
+
+    auto emit = [&](const uint8_t* bytes, uint32_t n) -> bool {
+        if (!n || out.bytes + n > ComputeProgram::kMaxBytes) {
+            out.why = "compute code too large";
+            return false;
+        }
+        for (uint32_t i = 0; i < n; ++i) out.code[out.bytes + i] = bytes[i];
+        out.bytes += n;
+        return true;
+    };
+
+    uint32_t next_temp = 4u;
+    uint8_t tmap[kMaxIrTemps][4]{};
+    for (uint32_t i = 0; i < kMaxIrTemps; ++i)
+        for (uint32_t c = 0; c < 4u; ++c) tmap[i][c] = 0xffu;
+
+    auto alloc_t = [&]() -> uint8_t {
+        if (next_temp >= kMaxTempRegs) {
+            out.why = "too many compute temps";
+            return 0xffu;
+        }
+        return static_cast<uint8_t>(next_temp++);
+    };
+
+    auto get_temp = [&](uint32_t idx, uint32_t comp) -> uint8_t {
+        if (idx >= kMaxIrTemps || comp >= 4u) return 0xffu;
+        if (tmap[idx][comp] == 0xffu) tmap[idx][comp] = alloc_t();
+        return tmap[idx][comp];
+    };
+
+    auto resolve_src = [&](const gpu::shader::Src& s, uint32_t comp, Reg& r) -> bool {
+        const uint32_t lane = gpu::shader::swz_comp(s.swizzle, static_cast<uint8_t>(comp));
+        if (s.file == gpu::shader::File::kTemp) {
+            const uint8_t t = get_temp(s.index, lane);
+            if (t == 0xffu) return false;
+            r = temp(t);
+            return true;
+        }
+        if (s.file == gpu::shader::File::kImm) {
+            const uint32_t idx = s.index * 4u + lane;
+            if (idx >= ir.imm.size()) return false;
+            const uint32_t bits = ir.imm[idx];
+            if (bits == 0u) { r = const_reg(kConstZero); return true; }
+            if (bits == 0x3f800000u) { r = const_reg(kConstOne); return true; }
+            const uint8_t t = alloc_t();
+            if (t == 0xffu) return false;
+            uint8_t ins[16];
+            if (!emit(ins, enc_mov_imm(ins, temp(t), bits))) return false;
+            r = temp(t);
+            return true;
+        }
+        if (s.file == gpu::shader::File::kInput) {
+            r = temp(static_cast<uint16_t>(lane < 3u ? lane : 0u));
+            return true;
+        }
+        out.why = "unsupported compute source";
+        return false;
+    };
+
+    for (const auto& ins : ir.code) {
+        uint8_t buf[16]{};
+        switch (ins.op) {
+        case gpu::shader::Op::kNop:
+        case gpu::shader::Op::kRet:
+            break;
+        case gpu::shader::Op::kMov:
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (!(ins.dst.mask & (1u << c))) continue;
+                Reg s{};
+                if (!resolve_src(ins.src[0], c, s)) return false;
+                const uint8_t d = get_temp(ins.dst.index, c);
+                if (d == 0xffu || !emit(buf, enc_mov(buf, temp(d), s))) return false;
+            }
+            break;
+        case gpu::shader::Op::kAdd:
+        case gpu::shader::Op::kMul:
+        case gpu::shader::Op::kMin:
+        case gpu::shader::Op::kMax:
+        case gpu::shader::Op::kMad:
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (!(ins.dst.mask & (1u << c))) continue;
+                Reg s0{}, s1{}, s2{};
+                if (!resolve_src(ins.src[0], c, s0) || !resolve_src(ins.src[1], c, s1)) return false;
+                if (ins.op == gpu::shader::Op::kMad && !resolve_src(ins.src[2], c, s2)) return false;
+                const uint8_t d = get_temp(ins.dst.index, c);
+                if (d == 0xffu) return false;
+                uint32_t n = 0;
+                if (ins.op == gpu::shader::Op::kMul) n = enc_mul(buf, temp(d), s0, s1, ins.dst.sat);
+                else if (ins.op == gpu::shader::Op::kAdd) n = enc_fma(buf, temp(d), s0, const_reg(kConstOne), s1, ins.dst.sat);
+                else if (ins.op == gpu::shader::Op::kMad) n = enc_fma(buf, temp(d), s0, s1, s2, ins.dst.sat);
+                else if (ins.op == gpu::shader::Op::kMin) n = enc_min(buf, temp(d), s0, s1);
+                else n = enc_max(buf, temp(d), s0, s1);
+                if (!emit(buf, n)) return false;
+            }
+            break;
+        case gpu::shader::Op::kRcp:
+        case gpu::shader::Op::kRsq:
+        case gpu::shader::Op::kLog2:
+        case gpu::shader::Op::kExp2:
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (!(ins.dst.mask & (1u << c))) continue;
+                Reg s0{};
+                if (!resolve_src(ins.src[0], c, s0)) return false;
+                const uint8_t d = get_temp(ins.dst.index, c);
+                if (d == 0xffu) return false;
+                const SnglOp sop = ins.op == gpu::shader::Op::kRcp ? SnglOp::kRcp
+                                 : ins.op == gpu::shader::Op::kRsq ? SnglOp::kRsq
+                                 : ins.op == gpu::shader::Op::kLog2 ? SnglOp::kLog2
+                                 : SnglOp::kExp2;
+                if (!emit(buf, enc_sngl(buf, temp(d), s0, sop))) return false;
+            }
+            break;
+        case gpu::shader::Op::kLdG: {
+            const uint32_t unit = ins.unit;
+            if (unit >= 8u) { out.why = "compute sbuf unit out of range"; return false; }
+            out.sbuf_mask |= 1u << unit;
+            if (out.shared_dwords < (unit + 1u) * 2u) out.shared_dwords = (unit + 1u) * 2u;
+            const uint8_t d0 = get_temp(ins.dst.index, 0u);
+            if (d0 == 0xffu) return false;
+            if (!emit(buf, enc_ld(buf, 0u, temp(d0), shared(static_cast<uint16_t>(unit * 2u)), 1u))) return false;
+            if (!emit(buf, enc_wdf(buf, 0u))) return false;
+            break;
+        }
+        case gpu::shader::Op::kStG: {
+            const uint32_t unit = ins.unit;
+            if (unit >= 8u) { out.why = "compute sbuf unit out of range"; return false; }
+            out.sbuf_mask |= 1u << unit;
+            if (out.shared_dwords < (unit + 1u) * 2u) out.shared_dwords = (unit + 1u) * 2u;
+            Reg val{};
+            if (!resolve_src(ins.src[1], 0u, val)) return false;
+            if (!emit(buf, enc_st(buf, 0u, val, shared(static_cast<uint16_t>(unit * 2u)), 1u))) return false;
+            if (!emit(buf, enc_wdf(buf, 0u))) return false;
+            break;
+        }
+        case gpu::shader::Op::kBarrier:
+        case gpu::shader::Op::kMemBar:
+            out.uses_barrier = true;
+            if (!emit(buf, enc_barrier(buf))) return false;
+            break;
+        default:
+            out.why = "unsupported compute op";
+            return false;
+        }
+    }
+
+    uint8_t end_ins[16]{};
+    if (!emit(end_ins, enc_end_compute(end_ins))) return false;
+    while (out.bytes & 15u) {
+        if (out.bytes >= ComputeProgram::kMaxBytes) { out.why = "compute code too large"; return false; }
+        out.code[out.bytes++] = 0xffu;
+    }
+    out.temps = next_temp;
+    return true;
 }
 
 } // namespace pvr::rogue::usc

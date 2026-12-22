@@ -212,6 +212,61 @@ int main() {
         assert(((f16 >> 27u) & 0x7fu) == kTexFmtF16F16F16F16);
     }
 
+    // 3D, Cube, and layered texture descriptors; anisotropy; depth bias;
+    // occlusion queries; MRT PBE state; stream-out; and RTA terminate layer.
+    {
+        const uint64_t w0_3d = tex_image_word0_typed(
+            kTexType3D, 32u, 16u, kTexFmtU8U8U8U8,
+            kTexSwizSrc0, kTexSwizSrc1, kTexSwizSrc2, kTexSwizSrc3);
+        assert((w0_3d & 7u) == kTexType3D);
+        assert(((w0_3d >> 34u) & 0x3fffu) == 31u);
+        assert(((w0_3d >> 48u) & 0x3fffu) == 15u);
+
+        const uint64_t w0_cube = tex_image_word0_typed(
+            kTexTypeCube, 64u, 64u, kTexFmtF16F16F16F16,
+            kTexSwizSrc0, kTexSwizSrc1, kTexSwizSrc2, kTexSwizSrc3);
+        assert((w0_cube & 7u) == kTexTypeCube);
+
+        const uint64_t w1_3d = tex_image_word1_layered(0x200040000ULL, 8u, 4u, 1u, true, true, false);
+        assert((w1_3d & 0xfu) == 4u);               // num_mip_levels
+        assert(((w1_3d >> 4u) & 0x7ffu) == 7u);     // depth - 1
+        assert(((w1_3d >> 15u) & 1u) == 1u);        // mipmaps_present
+        assert(((w1_3d >> 16u) & 0x3fffffffffull) == (0x200040000ULL >> 2u));
+        assert(((w1_3d >> 59u) & 1u) == 1u);        // alpha_msb
+        assert(((w1_3d >> 60u) & 0xfu) == 1u);      // base_level
+
+        // Sampler anisotropy and depth compare fields.
+        const uint64_t sa = tex_sampler_word0(
+            kTexSamplerZeroBias, 0u, 0u, kTexFilterLinear, kTexFilterLinear, 1u,
+            kTexWrapRepeat, kTexWrapRepeat, kTexWrapClampToEdge, 0u, 3u,
+            false, false, false, kTexAniso8x);
+        assert(((sa >> 33u) & 7u) == kTexAniso8x);
+        assert(((sa >> 56u) & 7u) == kTexWrapClampToEdge);
+        assert(((sa >> 59u) & 7u) == 3u);
+
+        // MRT PBE state word1: mrt_index bits 16..18, source_pos bits 14..15.
+        const uint32_t m1 = pbe_state_word1_mrt(0x4000000000ULL, 2u, 2u, false);
+        assert(((m1 >> 16u) & 7u) == 2u);
+        assert(((m1 >> 14u) & 3u) == 2u);
+        assert((m1 & 0x3fu) == 0x10u);
+
+        // ISP depth-bias table entry, DBSC index, and occlusion query bits.
+        const DepthBiasEntry db = depth_bias_entry(1.0f, 2.0f, 0.5f);
+        assert(db.units == 0x3f800000u && db.factor == 0x40000000u && db.clamp == 0x3f000000u);
+        assert(isp_dbsc_word(3u, 5u) == ((5u << 16u) | 3u));
+        assert(isp_ocquery_bits(12u, true) == (kIspCtlVisTest | kIspCtlVisBool | 12u));
+        assert(isp_ocquery_bits(7u, false) == (kIspCtlVisTest | 7u));
+
+        // VCE stream-out descriptors.
+        assert(stream_out_size_word(4u, 8u, 0u, 0u) == 0x00000804u);
+        assert(stream_out_prog_word1(2u, 1u, true) == ((1u << 10u) | (2u << 4u) | 1u));
+        assert(stream_out_prog_word2(0x12340u) == 0x12340u);
+
+        // RTA terminate layer in word1 bits 0..10.
+        const auto trta = ppp_terminate(64u, 64u, 0u, 0u, 5u);
+        assert((trta.word1 & 0x7ffu) == 5u);
+    }
+
     std::puts("pvr-rogue target geometry: ok");
     return 0;
 }
