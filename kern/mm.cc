@@ -51,6 +51,32 @@ void tlb_shootdown_broadcast(uint32_t aspace) {
 #endif
 }
 
+// After cache_clean where the HAL reached only this CPU's caches: the others write theirs back before the pages are
+// used, so lines that tasks there wrote through cached mappings cannot write back over device data.
+void cache_wb_other_cpus() {
+    if (!g_hal->cache_wb_cpu || g_online_cpu_count <= 1u || !g_hal->ipi_send) return;
+    const hal::CpuId me = current_cpu();
+    g_online_cpus.for_each([&](uint32_t c) {
+        if (c == me) return;
+        __atomic_fetch_add(&g_per_cpu[c].cache_req, 1u, __ATOMIC_ACQ_REL);
+        g_hal->ipi_send(c);
+    });
+    constexpr uint32_t kResendSpins = 500000u;
+    g_online_cpus.for_each([&](uint32_t c) {
+        if (c == me) return;
+        PerCpu& pc = g_per_cpu[c];
+        const uint32_t want = __atomic_load_n(&pc.cache_req, __ATOMIC_ACQUIRE);
+        uint32_t spins = 0;
+        while (static_cast<int32_t>(__atomic_load_n(&pc.cache_ack, __ATOMIC_ACQUIRE) - want) < 0) {
+            service_pending_tlb_shootdown(me);
+            kern::cpu_relax();
+            if (++spins < kResendSpins) continue;
+            spins = 0;
+            g_hal->ipi_send(c);
+        }
+    });
+}
+
 void dev_maps_forget(hal::AspaceId aspace) {
     kern::SpinLockGuard guard(g_dev_map_lock);
     for (size_t i = g_dev_maps.size(); i > 0; --i) {
@@ -859,6 +885,7 @@ int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
     // do not snoop (i810 GTT) would also read stale data.
     if (want_wc && g_hal->cache_clean) {
         g_hal->cache_clean(pa, num_pages * static_cast<size_t>(page_sz));
+        cache_wb_other_cpus();
     }
     for (size_t i = 0; i < num_pages; ++i) {
         owned.push(g_pmm,
@@ -1135,6 +1162,7 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
             if (base) g_hal->cache_clean(base, n * page_sz);
             p += n;
         }
+        cache_wb_other_cpus();
     }
     kern::ShmRef* r = vm.shm(sid);
     r->va = va;
@@ -2017,6 +2045,7 @@ int32_t handle_advise(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             }
             page = next;
         }
+        cache_wb_other_cpus();
         return abi::kErrOk;
     }
     if (sqe.len == 0 || (sqe.addr & (page_sz - 1u)) != 0) return abi::kErrInval;

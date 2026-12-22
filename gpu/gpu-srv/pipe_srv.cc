@@ -551,6 +551,19 @@ uint64_t zs_layout_bytes(const fb::FbDev* dev, PipeFmt fmt, uint32_t w, uint32_t
     return dev->pipe_zs_size(const_cast<fb::FbDev*>(dev), fmt, w, h, pitch);
 }
 
+uint64_t layout_align(const fb::FbDev* dev, const pipe::Texture& t) {
+    auto* d = const_cast<fb::FbDev*>(dev);
+    uint64_t a = 0;
+    if (t.driver_layout && dev->pipe_tex_align) a = dev->pipe_tex_align(d, t);
+    else if (t.driver_zs && dev->pipe_zs_align) a = dev->pipe_zs_align(d, t.fmt, t.width, t.height, t.width * pipe::fmt_info(t.fmt).bytes);
+    return a & (a - 1u) ? 0u : a > 4096u ? a : 4096u;
+}
+
+uint64_t zs_layout_align(const fb::FbDev* dev, PipeFmt fmt, uint32_t w, uint32_t h, uint32_t pitch) {
+    const uint64_t a = dev->pipe_zs_align ? dev->pipe_zs_align(const_cast<fb::FbDev*>(dev), fmt, w, h, pitch) : 0u;
+    return a & (a - 1u) ? 0u : a > 4096u ? a : 4096u;
+}
+
 bool bo_driver_zs(const fb::FbDev* dev, const BoView& v, const PipeClient* pc) {
     if (!hw_mode(dev) && !pipe_is_fixed(pc)) return false;
     if (v.tex.fmt != PipeFmt::kNone) return v.tex.driver_zs;

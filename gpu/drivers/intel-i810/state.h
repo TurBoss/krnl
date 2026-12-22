@@ -55,7 +55,8 @@ constexpr uint32_t kDestAddrMask = 0x03fff000u;
 
 // Maps
 constexpr uint32_t kMi1Fmt16 = 0x2u << 24, kMi1Pf565 = 0x0u << 21, kMi1Pf1555 = 0x1u << 21, kMi1Pf4444 = 0x2u << 21, kMi1PfAy88 = 0x3u << 21;
-constexpr uint32_t kMi1FenceRegs = 1u << 10, kMi2Log2 = 1u << 31;
+// MI1 bit 9 (Mesa MI1_TILED_SURFACE, X walk) for maps behind X-major fences, as the i810 XvMC client samples them
+constexpr uint32_t kMi1Tiled = 1u << 9, kMi2Log2 = 1u << 31;
 constexpr uint32_t kMcsUpdateNorm = 1u << 15, kMcsNorm = 1u << 14, kMcsUpdateV = 1u << 7, kMcsUpdateU = 1u << 3;
 constexpr uint32_t kWrapRepeat = 0, kWrapMirror = 1, kWrapClamp = 2;
 constexpr uint32_t kMfUpdateAniso = 1u << 12, kMfUpdateMip = 1u << 9, kMfUpdateMag = 1u << 5, kMfUpdateMin = 1u << 2;
@@ -103,9 +104,12 @@ inline bool sampled_only(uint32_t use) {
 }
 struct Layout {
     uint32_t width, height, levels, pitch;
+    bool tiled = false; // all levels in X tiles behind one fence: Z16 and the textures that are drawn to
     explicit Layout(const pipe::Texture& t) : width(t.width), height(t.height), levels(t.levels) {
         pitch = pow2_ceil(width * 2u < 32u ? 32u : width * 2u);
         if (!sampled_only(t.use) || t.fmt == PipeFmt::kZ16Unorm) pitch = pitch < 512u ? 512u : pitch;
+        tiled = (t.fmt == PipeFmt::kZ16Unorm || (t.use & (abi::kTexUseTarget | abi::kTexUseDepth))) && pitch <= 4096u &&
+                tiled_bytes(pitch, rows());
     }
     Layout(uint32_t w, uint32_t h, uint32_t l, uint32_t p) : width(w), height(h), levels(l), pitch(p) {}
     static uint32_t dim(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1u; }
@@ -114,6 +118,8 @@ struct Layout {
         for (uint32_t i = 0; i < l; ++i) o += uint64_t{pitch} * dim(height, i);
         return o;
     }
+    uint32_t rows() const { return static_cast<uint32_t>(offset(levels) / pitch); }
+    uint64_t bytes() const { return tiled ? tiled_bytes(pitch, rows()) : offset(levels); }
 };
 
 inline Layout layout_of(const pipe::Surface& s) {

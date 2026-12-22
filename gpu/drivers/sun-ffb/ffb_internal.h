@@ -27,6 +27,8 @@ constexpr uint32_t kCapAccel = 1u << 6;    // the FBC may draw (not an Elite3D o
 
 // VRAM offsets of gpu-srv: plane A of the screen from 0 (DFB24), plane B from kVramB (DFB24B)
 constexpr uint64_t kVramB = kOffDfb24B - kOffDfb24;
+// GPU-only offsets of plane C (Z and Y): rows of kPitch as in A and B, no CPU view
+constexpr uint64_t kVramC = 2 * kVramB;
 
 // Pixel values of the screen format kRgbx8888 (little-endian word 0xRRGGBBXX) as the engine's word 0xXXBBGGRR
 inline uint32_t engine_px(uint32_t v) { return __builtin_bswap32(v) & 0x00ffffffu; }
@@ -41,6 +43,7 @@ struct FfbDev {
     uint32_t dac_pnum = 0, dac_rev = 0, dac_mrev = 0, num_wids = 32;
     uint32_t wid = 0, wlut = 0; // the screen's window ID and its lookup entry
     bool shows_b = false;
+    bool placed_b = false; // a BO of gpu-srv is in plane B
     uint32_t fifo = 0; // FIFO entries known to be free
     uint32_t shadow[kRegs / 4]{};
     uint8_t known[kRegs / 4]{}; // shadow holds the register's value

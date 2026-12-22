@@ -260,7 +260,9 @@ struct FbDev {
     uint64_t sys_max_addr = 0; // set by the driver: highest end address of a page for hw_sys_map, 0 = any
     uint64_t sys_reach = 0;    // set by the driver: most bytes for sys_limit, what the GPU can address of them, 0 = any
     bool pipe_tex_vram = false; // textures and targets in memory of the server cannot be drawn with: creating one fails instead
-    bool pipe_tex_sys = false; // host-addressed raster driver: textures need hw_sys_take GPU mappings (may become attachments later)
+    // Host-addressed raster driver: textures need hw_sys_take GPU mappings (may become attachments later). draw_tris driver:
+    // sampled-only textures get hw_sys_take memory before video memory (render-only cards build theirs from the CPU copy)
+    bool pipe_tex_sys = false;
     // Brings rectangle (x, y, w, h) of the surface at vram_off up to date for a CPU read; GPU copies stay valid.
     bool (*hw_sync_read)(FbDev* self, uint64_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
     // Copies rectangle (x, y, w, h) of 32-bit texels to dst, tightly packed and in video memory byte order, after all
@@ -431,6 +433,8 @@ struct FbDev {
     uint64_t (*pipe_timestamp)(FbDev* self) = nullptr;
     // Driver texture layout, chosen per texture: 0 (or nullptr) keeps the gpu::pipe linear layout written by gpu-srv.
     uint64_t (*pipe_tex_size)(FbDev* self, const gpu::pipe::Texture& tex) = nullptr;
+    // Optional: alignment of such a texture in GPU memory, a power of two; 0 (or nullptr): 4 KiB
+    uint64_t (*pipe_tex_align)(FbDev* self, const gpu::pipe::Texture& tex) = nullptr;
     bool (*pipe_tex_write)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, uint32_t layer,
                            uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* data) = nullptr;
     // Optional zero-copy SHM DMA upload: returns false to fall back to pipe_tex_write().
@@ -447,6 +451,8 @@ struct FbDev {
     // Driver depth/stencil layout of single-level 2D depth BOs (pitch: their linear row bytes): bytes, 0 (or nullptr)
     // keeps linear rows. Such surfaces and textures carry driver_zs; only the driver (pipe_tex_write/read) touches them.
     uint64_t (*pipe_zs_size)(FbDev* self, abi::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch) = nullptr;
+    // Optional: alignment of such a depth BO in GPU memory, a power of two; 0 (or nullptr): 4 KiB
+    uint64_t (*pipe_zs_align)(FbDev* self, abi::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch) = nullptr;
     bool linear_tex = false;   // the driver takes single-sampled textures in linear rows, too (`set tile_tex 0`)
     bool tile_scanout = false; // whether BOs for the display get the layout of color_layout() before `set tile_scanout`
     // Optional, all four or none: driver layout of plain colour BOs, see docs/gpu-3d-interface.md. Chosen once from the usage

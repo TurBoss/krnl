@@ -96,7 +96,7 @@ struct Ctx {
     uint32_t zoff = 0, zpitch = 0; // hardware Z and CPU Z in video memory: bytes
     ZStore* store = nullptr;
     PipeCompare zfunc = PipeCompare::kAlways;
-    bool none = false, zwrite = false, stipple = false, colors = true, dither = false, spec = false, fog = false;
+    bool none = false, zwrite = false, stipple = false, colors = true, dither = false, spec = false, fog = false, z16 = false;
     Door door = Door::kOpaque;
     PipeCompare afunc = PipeCompare::kAlways;
     uint32_t aref = 0;
@@ -125,7 +125,7 @@ bool build_context(TgaDev* d, const pipe::State& st, bool fill, Ctx& c) {
         if (zs.driver_zs) {
             c.store = zstore(d, zs.mem.vram, zs.width, zs.height, true);
             if (!c.store) return pipe_decline(*dev, "tga: depth store");
-            c.z = ZPath::kStore;
+            c.z = ZPath::kStore, c.z16 = zs.fmt == PipeFmt::kZ16Unorm;
         } else if (hw_z(d) && zs.fmt == PipeFmt::kZ24UnormS8Uint && surface_at(d, zs, 4, c.zoff, c.zpitch)) {
             c.z = ZPath::kHw;
         } else {
@@ -277,7 +277,12 @@ uint32_t span_masks(Draw& dr, int32_t& x, int32_t y, uint32_t n, const Plane& pz
         if (!(dr.in[k / 32] >> k % 32 & 1u)) continue;
         if (c.cpu_z()) {
             const uint32_t px = static_cast<uint32_t>(x) + k, zb = zword_r(dr, px, static_cast<uint32_t>(y));
-            const uint32_t zv = static_cast<uint32_t>((z < 0 ? 0 : z > kZMax ? kZMax : z) >> 12);
+            const int64_t zc = z < 0 ? 0 : z > kZMax ? kZMax : z;
+            uint32_t zv = static_cast<uint32_t>(zc >> 12);
+            if (c.z16) { // the 16 bits of the depth buffer, rounded as GL converts, in the 24 bit value that reads back as them
+                const uint32_t q = fm::d2u(fm::i64d(zc) * (65535.0 / fm::i64d(kZMax)) + 0.5);
+                zv = q << 8 | q >> 8;
+            }
             if (!compare(c.zfunc, zv, zb & kZFar)) continue;
             if (c.zwrite) zword_w(dr, px, static_cast<uint32_t>(y), (zb & ~kZFar) | zv);
         }

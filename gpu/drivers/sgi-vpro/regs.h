@@ -119,13 +119,27 @@ constexpr uint32_t kXimgFmt8 = 0x8222305a, kXimgToBoard = 0x3201004c, kXimgToHos
 constexpr uint32_t kPbufDrawFmt = 0x02223000, kPbufReadFmt = 0x12220000;
 constexpr uint32_t kRdRgba = 0x3042, kRdBgra = 0x3022, kRdAbgr = 0x305a;
 constexpr uint32_t kDrRgba = 0x7201004b, kDrBgra = 0x72010051, kDrAbgr = 0x7201004c, kRdDir = 0x73010000;
-// EyeZ24 depth and STENCIL8 of a pbuffer
-constexpr uint32_t kDepthReadFmt = 0x10023012, kStencilReadFmt = 0x10021000, kStencilReadDir = 0x73050000;
+// EyeZ24 depth and STENCIL8 of the single-buffered 8-byte element (3D reference 12n, T): reads to host words 00EEEEEE
+// and bytes, rmw draws of 00EEEEEE and index << 16 words
+constexpr uint32_t kDepthReadFmt = 0x90023012, kDepthReadDir = 0x73010000, kStencilReadFmt = 0x90021000, kStencilReadDir = 0x73050000;
+constexpr uint32_t kDepthDrawFmt = 0x80023000, kStencilDrawFmt = 0x80021000, kZsDrawDir = 0x7a010080;
 // GL buffer codes of the descriptor word 0
 constexpr uint32_t kGlDrawBuf = 0x30000010, kGlReadBuf = 0x30000019;
 // Texture DMA: RGBA8 storage from host RGBA, BGRA, ABGR bytes; readback
 constexpr uint32_t kTexFmt = 0x80013000, kTexReadFmt = 0x80013042, kTexReadDir = 0x33010000;
 constexpr uint32_t kTexDirRgba = 0x3201004b, kTexDirBgra = 0x32010051, kTexDirAbgr = 0x3201004c;
+// Texture memory: RGBA8 texels in 16x16 tiles, at least two tile columns; the level table format and upload drawable
+constexpr uint32_t kTexLevelFmt = 0x4110, kTexBufFmt = 0x080024d0, kTexLevels = 64;
+constexpr uint32_t tex_cols(uint32_t w) { return w / kTilePx < 2 ? 2 : w / kTilePx; }
+
+// Pixel path (Mesa ody_emit_pixel_state, T): image mode, format of the data words, its GE section
+constexpr uint32_t kCmdPixMode = 0x00011453, kCmdPixFmt = 0x000004b0, kCmdR51 = 0x00010451, kCmdR18 = 0x00010018;
+constexpr uint32_t kCmdR3e = 0x00010c3e, kCmdR3b = 0x0001203b, kCmdR38 = 0x00013c38, kCmdR06 = 0x00010406, kCmdTex1c = 0x00010c1c;
+constexpr uint32_t kCmdTexLut = 0x00013e40; // + i, 16 words
+constexpr uint32_t kPixFmtWords = 0x00013c10, kPixFmtTex = 0x00013c11, kSectionPixel = 0x2900812f;
+// Geometry engine: matrix selects, the matrix and 1DF vector packets
+constexpr uint32_t kGeSelComb = 0x34008000, kGeSel1df = 0x34008010, kGeSelTexMat = 0x34008014;
+constexpr uint32_t kGeMatrix = 0x9080bdc8, kGeVec1df = 0x908091df;
 
 // Host write region slots of the fences
 constexpr uint32_t kHwrBytes = 0x10000, kSlotKernel = 2;

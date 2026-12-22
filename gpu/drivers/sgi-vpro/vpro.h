@@ -47,16 +47,28 @@ struct Obj {
     uint32_t base = 0, units = 0;           // board units
     uint32_t pitch16 = 0, w = 0, h = 0;     // tile columns, pixels it holds
     Cache color, zs;
+    bool z_ok = false, s_ok = false; // the board holds the depth, the stencil of zs
     uint64_t used_at = 0;
 };
 
-// A texture image on the board: RGBA8 texels in 16x16 tiles
+// A texture on the board: the levels from the base level on as RGBA8 texels in 16x16 tiles
 struct TexObj {
-    bool live = false;
+    bool live = false, loaded = false;
     uint64_t off = 0, bytes = 0; // host backing of the gpu-srv texture
+    PipeFmt fmt = PipeFmt::kNone;
+    uint32_t w = 0, h = 0, levels = 0, first = 0, count = 0; // the texture, its levels on the board
     uint32_t base = 0, units = 0;
-    bool loaded = false;
+    uint32_t level_at[kTexLevels] = {}; // board units of each level from base, one level table entry each
     uint64_t used_at = 0;
+};
+
+// The 3D words the board holds (valid: all of them)
+struct Hw3d {
+    bool valid = false, tables = false;
+    int32_t ge = -1; // GE program: 0 untextured, 1 textured
+    uint32_t enables = 0, enables2 = 0, depthfunc = 0, stencil = 0, alpha = 0, logicop = 0, blend[3] = {}, masks = 0;
+    uint32_t scissor[2] = {}, height = 0, stipple[32] = {}, texenv[5] = {}, texsetup[7] = {}, tex13[4] = {};
+    uint32_t level[kTexLevels][3] = {};
 };
 
 // A free run of board units
@@ -114,6 +126,8 @@ struct VproDev {
     bool sel_clip = false;
     uint32_t cur_buf[4] = {~0u, 0, 0, 0};
     bool state_3d = false;
+    Hw3d hw;
+    uint32_t max_tex = 512;
     // Display
     Vtg vtg;
     bool vtg_valid = false, keep_prom = true, blanked = false, dac_valid = false;
@@ -156,7 +170,7 @@ void hw_wait_idle_hook(FbDev* self);
 void hw_flush_hook(FbDev* self);
 
 // vpro_dma.cc: pixel DMA
-bool dma(VproDev* d, const Xfer& x, const HostRows& h); // waits for completion
+bool dma(VproDev* d, const Xfer& x, const HostRows& h); // waits for completion; rmw directions in column strips
 // Colour rows of an object to and from a host surface, converted through the staging buffer where needed
 bool put_color(VproDev* d, const Obj& o, const uint8_t* src, uint32_t pitch, PipeFmt fmt, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 bool get_color(VproDev* d, const Obj& o, uint8_t* dst, uint32_t pitch, PipeFmt fmt, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
@@ -187,6 +201,8 @@ bool flush_obj(VproDev* d, uint32_t i);
 void flush_all(VproDev* d);
 void forget(VproDev* d, uint64_t off, uint64_t bytes, bool flush);
 void cpu_wrote(VproDev* d, uint64_t off, uint64_t bytes);
+void x_restore(VproDev* d);
+bool evict_one(VproDev* d, uint64_t keep_from);
 bool fill(VproDev* d, uint32_t i, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t word);
 bool copy(VproDev* d, uint32_t si, uint32_t sx, uint32_t sy, uint32_t di, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
 bool mono(VproDev* d, uint32_t i, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t fg, uint32_t bg, const uint8_t* bits, uint32_t stride);
@@ -198,5 +214,6 @@ void init_2d(FbDev& b);
 void init_pipe(FbDev& b);
 bool flush_zs(VproDev* d, uint32_t i);
 void leave_3d(VproDev* d);
+void tex_free(VproDev* d, uint32_t i);
 
 } // namespace fb::vpro

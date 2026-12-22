@@ -513,8 +513,9 @@ struct Card {
         const double bias = static_cast<int32_t>((t.ss2 >> 5 & 0x1ff) << 23) / static_cast<double>(1 << 23) / 16;
         const double lo = (t.ss3 >> 24) / 16.0, hi = t.max_lod / 4.0;
         const double lod = std::min(std::max(std::log2(std::max(rho, 1e-9)) + bias, lo), hi);
-        // Where magnification ends is the rule of GL; no document has that of the hardware
-        const bool minify = lod > (mag && !min && mip ? 0.5 : 0);
+        // Magnified at a level of detail of 0 at most for all filters, as Intel documents its sampler (DG1 PRM vol 9,
+        // "Min/Mag Determination"), not GL 1.x's 0.5 for a linear magnification with nearest mipmaps
+        const bool minify = lod > 0;
         const bool lin = minify ? min : mag;
         if (!minify || !mip) return plane(t, 0, face, p[0], lin);
         if (mip == 1) return plane(t, static_cast<uint32_t>(std::ceil(lod + 0.5) - 1), face, p[0], lin);
