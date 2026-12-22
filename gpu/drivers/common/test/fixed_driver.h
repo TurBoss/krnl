@@ -59,6 +59,7 @@ struct Rig {
     float texel_slack = 0; // texels (below 1) texture coordinates may be off: a neighbouring texel's colour is accepted
     bool color_start = false; // colour starts of whole steps: logic ops (which turn one step into any) on exact colours,
                               // alpha tests undecided within a step of the reference
+    bool sum_steps = false; // colour and secondary colour each in whole steps before their sum: logic ops on exact colours
     bool in_range = false;      // vertices within FbDev::tnl_coord_min/max, as tnl keeps them, for setups that take no others
     bool tiled_color = false; // colour windows in the driver's layout (color_layout), read through color_read or a CPU view
     std::function<void(P::Surface&)> place; // moves a window's buffer where the card draws, as its hw_bo_place does
@@ -696,7 +697,7 @@ void test_pictures(uint32_t rounds) {
         }
         Triangles tri;
         const bool sum = f->frag_flags & abi::kPipeFragColorSum;
-        random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), units, *st, logic && (c565 || g_rig.color_start), sum, false);
+        random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), units, *st, logic && (c565 || g_rig.color_start || (sum && g_rig.sum_steps)), sum, false);
         tri.b.fill = stipple || rnd(2);
         // the software has no stipple in this path: what it leaves out comes back from a copy
         const std::vector<uint32_t> before[2] = {pixels(st->color[0], false), pixels(st->zs, false)};

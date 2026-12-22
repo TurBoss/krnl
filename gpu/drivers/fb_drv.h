@@ -75,9 +75,12 @@ struct ColorSurf {
 };
 
 // A BO that gpu-srv would put into VRAM, for FbDev::hw_bo_place
-enum class BoKind : uint8_t { kColor, kDepth, kTexture, kLinear }; // kLinear: buffers and 2D surfaces
+// kLinear: buffers and 2D surfaces; kTexLayout: a texture in the driver's layout (pipe_tex_size), described by tex
+enum class BoKind : uint8_t { kColor, kDepth, kTexture, kLinear, kTexLayout };
+constexpr uint32_t kBoPlaceAll = 0xfu; // FbDev::bo_place_kinds of a driver that places everything; kTexLayout is opt-in
 struct BoPlace {
     BoKind kind = BoKind::kLinear;
+    const gpu::pipe::Texture* tex = nullptr; // kTexLayout
     uint32_t width = 0, height = 0;
     uint32_t pitch = 0;   // bytes of a row, 0 if it has none
     uint64_t bytes = 0;   // multiple of 4 KiB
@@ -234,8 +237,12 @@ struct FbDev {
     // Optional pair: the driver places BOs in VRAM itself, for hardware that renders only to fixed places. Asked before
     // gpu-srv allocates a BO from its VRAM heap. True: the BO is at off, gpu-srv never gives the range to its heap and
     // calls hw_bo_unplace once the GPU is done with it. False: not in VRAM, the BO gets system memory as when VRAM is full.
+    // kTexLayout: off is a key, unique among the placed textures, a multiple of BoPlace::align up to 0xfffff000; gpu-srv
+    // never addresses [off, off + bytes) and refuses such BOs everywhere but the hooks that take the texture (draws,
+    // targets, pipe_tex_write/read/copy, pipe_blit). The texture comes back cleared: reads give zeros until written.
     bool (*hw_bo_place)(FbDev* self, const BoPlace& bo, uint64_t& off) = nullptr;
     void (*hw_bo_unplace)(FbDev* self, uint64_t off, uint64_t bytes) = nullptr;
+    uint32_t bo_place_kinds = kBoPlaceAll; // 1 << BoKind that hw_bo_place is asked for; the others come from gpu-srv's heap
     // GPU-only VRAM, in offsets from pixels. No CPU mapping exists for this range. With high_write and high_read it holds
     // sampled textures: those of pipe_draw drivers, and the driver-layout textures of draw_tris drivers.
     uint64_t high_start = 0, high_end = 0;

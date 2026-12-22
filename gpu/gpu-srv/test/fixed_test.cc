@@ -165,6 +165,32 @@ static bool card_high_read(fb::FbDev*, uint64_t off, void* dst, uint32_t n) {
     return true;
 }
 
+// FIXED_KEYED=1: the card places the driver-layout textures in its upper third; gpu-srv sees only keys outside VRAM
+static const bool g_keyed = getenv("FIXED_KEYED") != nullptr;
+static constexpr uint64_t kKeyBase = 0x80000000u;
+static uint64_t g_next_key = kKeyBase;
+static uint32_t g_placed_n, g_unplaced_n, g_key_freed; // g_key_freed: keys that reached hw_vram_free, must stay 0
+
+static bool keyed_place(fb::FbDev*, const fb::BoPlace& q, uint64_t& off) {
+    if (q.kind != fb::BoKind::kTexLayout || !q.tex) return false;
+    uint64_t at = kHighStart;
+    for (bool moved = true; moved;) { // first fit
+        moved = false;
+        for (const soft::Keyed& k : soft::g_keyed)
+            if (at < k.at + k.bytes && k.at < at + q.bytes) at = (k.at + k.bytes + 4095u) & ~uint64_t{4095}, moved = true;
+    }
+    if (at + q.bytes > kVram) return false;
+    memset(reinterpret_cast<uint8_t*>(g_vram.data()) + at, 0, q.bytes); // the placed texture comes back cleared
+    off = g_next_key, g_next_key += (q.bytes + q.align - 1) / q.align * q.align;
+    soft::g_keyed.push_back({off, at, q.bytes}), ++g_placed_n;
+    return true;
+}
+static void keyed_unplace(fb::FbDev*, uint64_t off, uint64_t) {
+    for (size_t i = 0; i < soft::g_keyed.size(); ++i)
+        if (soft::g_keyed[i].key == off) soft::g_keyed.erase(soft::g_keyed.begin() + static_cast<ptrdiff_t>(i)), ++g_unplaced_n;
+}
+static void keyed_vram_free(fb::FbDev*, uint64_t off, uint64_t) { g_key_freed += off >= kKeyBase; }
+
 fb::FbDev* fb::probe_fb(abi::IoRing&) {
     g_card.name = "mock", g_card.pixels = g_vram.data(), g_card.hw_present = true;
     g_card.width = 320, g_card.height = 200, g_card.pitch = 1280, g_card.bpp = 32;
@@ -172,6 +198,10 @@ fb::FbDev* fb::probe_fb(abi::IoRing&) {
     if (g_high_heap) {
         g_card.high_start = kHighStart, g_card.high_end = kVram, g_card.high_write = card_high_write, g_card.high_read = card_high_read;
         g_card.zs_high = true;
+    }
+    if (g_keyed) {
+        g_card.vram_bytes = kHighStart, g_card.hw_vram_free = keyed_vram_free;
+        g_card.hw_bo_place = keyed_place, g_card.hw_bo_unplace = keyed_unplace, g_card.bo_place_kinds = 1u << static_cast<uint32_t>(fb::BoKind::kTexLayout);
     }
     soft::g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), soft::g_mem_size = kVram + kScratch, soft::g_batch_hook = card_batch;
     soft::card_hooks(g_card);
@@ -279,7 +309,8 @@ struct Client {
         }
     }
     const uint8_t* peek(uint32_t h, gpusrv::BoView& v) { // the server is idle
-        if (!gpusrv::bo_view(&g_card, h, {mock::g_kernel.files[pid]}, v)) abort();
+        if (!gpusrv::bo_view(&g_card, h, {mock::g_kernel.files[pid]}, v, gpusrv::BoUse::kGeneral, true)) abort();
+        if (v.keyed) return reinterpret_cast<const uint8_t*>(g_vram.data()) + soft::texels_at(v.vram);
         return v.cpu ? v.cpu : v.high ? reinterpret_cast<const uint8_t*>(g_vram.data()) + v.vram : nullptr;
     }
 };
@@ -1173,8 +1204,8 @@ static void test_validation(const Objects& o, uint32_t rounds) {
 
 static void test_copies(const Objects& o) {
     Client& c = g_fix;
-    const uint32_t a = c.create(abi::kGemFlagTexture, 64, 48, PipeFmt::kB8G8R8A8Unorm), b = c.create(abi::kGemFlagTexture, 64, 48, PipeFmt::kB5G6R5Unorm);
-    const uint32_t buf = c.create(abi::kGemFlagBuffer, 64 * 48 * 4);
+    uint32_t a = c.create(abi::kGemFlagTexture, 64, 48, PipeFmt::kB8G8R8A8Unorm);
+    const uint32_t b = c.create(abi::kGemFlagTexture, 64, 48, PipeFmt::kB5G6R5Unorm), buf = c.create(abi::kGemFlagBuffer, 64 * 48 * 4);
     std::vector<uint32_t> px(64 * 48);
     for (uint32_t& p : px) p = rnd(0x7fffffff) | 0xff000000;
     {
@@ -1189,6 +1220,32 @@ static void test_copies(const Objects& o) {
     check(!v.in_vram, "buffers of a fixed-function client are in system memory");
     c.peek(a, v);
     check(v.high == g_high_heap, "driver-layout texture %s the GPU-only heap", g_high_heap ? "in" : "outside");
+    check(v.keyed == g_keyed && (!g_keyed || v.vram >= kKeyBase), "driver-layout texture %s by the card", g_keyed ? "placed" : "not placed");
+    if (g_keyed) { // a key is no address: the paths for bytes of a BO refuse it, the texture hooks take it
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kBufRead), r.handle = a, r.width = 256, r.cs_shm_id = c.shm, r.cs_shm_off = 4096;
+        int32_t got = c.call(r);
+        if (got >= 0) got = c.read_resp().status;
+        check(got == abi::kErrInval, "bytes of a placed texture: %d", got);
+        c.cmd(GpuCmdOp::kPipeCopyBuffer).u(buf).u(0).u(a).u(0).u(256);
+        check(c.submit() == abi::kErrInval, "a placed texture as the source of a buffer copy");
+        const uint32_t n = c.create(abi::kGemFlagTexture, 64, 48, PipeFmt::kB8G8R8A8Unorm);
+        check(n && !c.resp.vram_off, "a placed texture has no VRAM offset for the client");
+        c.close(a);
+        const uint32_t again = c.create(abi::kGemFlagTexture, 64, 48, PipeFmt::kB8G8R8A8Unorm);
+        c.cmd(GpuCmdOp::kPipeCopyTexBuffer).u(abi::kPipeCopyToBuffer).u(again).u(0).u(0).u(0).u(0).u(64).u(48).u(1).u(buf).u(0).u(256).u(0);
+        const uint8_t* q = (check(!c.submit(), "a new placed texture to a buffer"), c.peek(buf, v));
+        check(std::all_of(q, q + 64 * 48 * 4, [](uint8_t b) { return !b; }), "a new placed texture reads zeros, not the texels of the last one");
+        const uint32_t unplaced = g_unplaced_n;
+        c.close(n), c.close(again);
+        check(g_unplaced_n == unplaced + 2 && !g_key_freed, "closed placed textures go back to the card, never to hw_vram_free");
+        const uint32_t a3 = c.create(abi::kGemFlagTexture, 64, 48, PipeFmt::kB8G8R8A8Unorm);
+        Client::Cmd w = c.cmd(GpuCmdOp::kTexWrite);
+        w.u(a3).u(0).u(0).u(0).u(0).u(64).u(48);
+        for (uint32_t p : px) w.u(p);
+        check(!c.submit(), "texels of a placed texture");
+        a = a3;
+    }
     // depth/stencil: upload and read back through high_write and high_read with zs_high
     c.peek(o.zs, v);
     check(v.high == g_high_heap, "depth buffer %s the GPU-only heap", g_high_heap ? "in" : "outside");
@@ -1492,6 +1549,7 @@ int main(int argc, char** argv) {
         g_card.tnl_coord_min = -1e30f, g_card.tnl_coord_max = 1e30f;
     }
     if (out) printf("%s", mock::g_kernel.log.c_str());
+    if (g_keyed) printf("placed textures: %u, back: %u\n", g_placed_n, g_unplaced_n);
     printf("FIXED TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

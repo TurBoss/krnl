@@ -1244,7 +1244,7 @@ int32_t serve_mount(abi::IoRing& ring, const char* path) {
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(g_smb.mount_path),
         static_cast<uint32_t>(usr::cstr_len(g_smb.mount_path)),
         abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 261);
-    sq.aux[0] = static_cast<uint32_t>(abi::FsType::kSmb);
+    usr::set_serve_fstype(sq, "smb3");
     return usr::ring_call(ring, sq);
 }
 

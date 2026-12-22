@@ -1007,7 +1007,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
         static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
         abi::kServeFsSpace | (args.rw ? 0u : abi::kServeReadOnly), 103);
-    serve.aux[0] = static_cast<uint32_t>(fs.ex.fat ? abi::FsType::kExFat : abi::FsType::kFat32);
+    usr::set_serve_fstype(serve, fs.ex.fat ? "exfat" : "vfat");
     const int32_t ep_root = usr::ring_call(ring, serve);
 
     abi::IpcMsg msg;

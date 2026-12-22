@@ -1151,10 +1151,10 @@ int32_t exec_drm_cs(fb::FbDev* dev, DrmClientCtx& cctx, const uint8_t* cs, size_
 }
 
 
-void gpu_release(fb::FbDev* dev, uint64_t off, uint64_t bytes, bool sys, uint32_t shared) {
+void gpu_release(fb::FbDev* dev, uint64_t off, uint64_t bytes, bool sys, uint32_t shared, bool keyed) {
     if (shared) return g_shared.release(*g_ring, dev, shared);
     for (size_t i = 0; !sys && i < g_placed.size(); ++i)
-        if (g_placed[i].off == off) {
+        if (g_placed[i].off == off && g_placed[i].keyed == keyed) {
             g_placed[i] = g_placed[g_placed.size() - 1], g_placed.pop();
             if (dev->hw_bo_unplace) dev->hw_bo_unplace(dev, off, bytes);
             return;

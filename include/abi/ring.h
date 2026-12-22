@@ -187,7 +187,7 @@ enum ServeFlags : uint32_t {
     kServePoll = 32u, // tells when its files are ready: gets one kPoll message without reply for a file that is polled
                       // (fid, file_offset) and calls kReady at once and on every change, before a reply that causes
                       // one; requests may have kIpcFlagNonBlock
-    kServeFsSpace = 128u, // serves a binary FsSpace record at /.fsinfo relative to the mount, aux[0] = FsType
+    kServeFsSpace = 128u, // serves a binary FsSpace record at /.fsinfo relative to the mount; aux[0]/aux[1] = optional fstype string
     kServeFileControl = 512u, // accepts kFileControl and releases process locks on kClose and kDropLocks
     kServeMap = 1024u, // kMap: fid, len in bytes, file_offset = offset | write bit, page size in high half.
                        // Reply addr points to len (reply count) single-page SHM ids. kAdvise syncs, kUnmap drops idle pages.
@@ -410,8 +410,6 @@ struct StatInfo {
     uint32_t size;   // byte size
     uint32_t blocks; // 512-byte sectors allocated
 };
-
-enum class FsType : uint32_t { kUnknown, kExt2, kFat32, kExFat, kIso9660, kHfsPlus, kTmpfs, kUdf, kSquashfs, kBtrfs, kSmb };
 
 struct FsSpace {
     uint64_t blocks = 0, free_blocks = 0, available_blocks = 0;

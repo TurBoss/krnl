@@ -70,6 +70,8 @@ void open_card() {
     fb::init_2d(d.base), fb::init_pipe(d.base);
     g_rig.name = "Revolution IV", g_rig.dev = &d.base, g_rig.vram = &g_emu.vram, g_rig.units = 1;
     g_rig.lod_clamps = g_rig.lod_bias = g_rig.mixed_clamps = g_rig.stipple4 = g_rig.persp_mip = false;
+    // the colour and the specular colour are 8 bit each when added (GPLGPU de3d_texel_pipe.v, the model): the sum rounds twice
+    g_rig.sum_steps = true;
     g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal;
     g_rig.depth_for = [](PipeFmt c) { return P::fmt_info(c).bytes == 4 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm; };
     // trilinear filtering takes the blender: not with blending, alpha test or fog
