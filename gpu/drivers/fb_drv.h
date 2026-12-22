@@ -150,6 +150,7 @@ struct FbDev {
     volatile uint32_t* pixels = nullptr;
     size_t fb_bytes = 0;   // active scanout size
     uint64_t fb_dma = 0;   // platform GPU address of the boot scanout, if available
+    uint64_t vram_bus = 0; // bus address of pixels[0] for peer bus masters (0 = unknown)
     uint64_t scanout_dma = 0; // nonzero reserves offscreen VRAM for full frames, beginning at offset fb_bytes
     uint32_t scanout_count = 0;
     uint64_t scanout_extra[2]{}; // independently backed slots after the fixed frames
@@ -232,6 +233,8 @@ struct FbDev {
     // Null source clears the range before first use.
     bool (*high_write)(FbDev*, uint64_t off, const void* src, uint32_t bytes) = nullptr;
     bool (*high_read)(FbDev*, uint64_t off, void* dst, uint32_t bytes) = nullptr;
+    // Depth/stencil surfaces from that heap too, after hw_bo_place: the depth buffer of the MX is local buffer memory.
+    bool zs_high = false;
     // Optional pair: zeroed system memory for BOs that video memory has no room for. The GPU reaches it at off, an offset
     // like vram_off past the end of video memory; cpu is the mapping for the CPU. Given back once no GPU work uses it.
     bool (*hw_sys_take)(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) = nullptr;
@@ -518,6 +521,7 @@ FbDev* probe_amd_juniper_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_rdna_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_nv_riva_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_nv_fermi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_nv_tesla_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

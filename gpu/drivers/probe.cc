@@ -228,8 +228,17 @@ uint16_t parse_hex_n(const char* s, int digs) {
 // Map the display BARs of the device on this /dev/pci line and hand them to a driver probe.
 // NVIDIA display controllers: each driver checks the PMC_BOOT_0 chipset itself.
 FbDev* probe_nv_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    if (FbDev* d = probe_nv_riva_pci(ring, pinfo)) return d;
     if (FbDev* d = probe_nv_tesla_pci(ring, pinfo)) return d;
     return probe_nv_fermi_pci(ring, pinfo);
+}
+
+// Bus address of a CPU address inside a mapped memory BAR, 0 outside of them
+uint64_t bar_bus_address(const abi::PciDevInfo& p, uintptr_t va) {
+    for (uint32_t n = 0; n < abi::kPciNumBars; ++n)
+        if (abi::pci_bar_is_mem(p, n) && abi::pci_bar_va(p, n) && va >= p.bar[n].va && va - p.bar[n].va < p.bar[n].map_size)
+            return p.bar[n].addr + (va - p.bar[n].va);
+    return 0;
 }
 
 FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoRing&, const abi::PciDevInfo&)) {
@@ -254,6 +263,7 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     if (usr::pci_bind(ring, ln, "gpu-srv", pid) < 0) return nullptr;
     FbDev* const d = usr::ring_call(ring, q) == 0 && pinfo.present ? probe(ring, pinfo) : nullptr;
     if (!d) (void)usr::pci_unbind(ring, ln);
+    else if (!d->vram_bus) d->vram_bus = bar_bus_address(pinfo, reinterpret_cast<uintptr_t>(d->pixels));
     return d;
 }
 
