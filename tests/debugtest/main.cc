@@ -742,6 +742,8 @@ void breaks_and_fork() {
             "break 0"
 #elif defined(__alpha__)
             "call_pal 0x80"
+#elif defined(__hppa__)
+            "break 0, 0"
 #else
             "ta 1"
 #endif
