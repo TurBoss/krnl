@@ -49,6 +49,8 @@ struct Rig {
     std::function<void(PipeFmt color)> color_target; // before the clears of a scene, the format it draws to (e.g. the CPU view)
     bool persp_mip = true; // perspective triangles sample mipmaps exactly (else they are drawn with a perspective of 1)
     uint32_t z24_tolerance = 8; // unorm24 steps a Z24 depth may differ from the reference (float depth formats: more)
+    uint32_t alpha_bits = 8;    // precision in which the card compares alpha with the alpha test reference
+    uint32_t vertex_color_bits = 0; // of the vertex colours the card interpolates, e.g. of clipped vertices; 0: exact
     // where the windows' depth, the textures and a second surface of copies go, within the memory the card addresses
     uint32_t depth_at = kDepthAt, tex_at = kTexAt, second_at = 12 << 20;
     float subpixel = 8;         // steps of a pixel in vertex positions
@@ -57,6 +59,7 @@ struct Rig {
     std::function<void(P::Surface&)> place; // moves a window's buffer where the card draws, as its hw_bo_place does
     uint32_t color_pitch = 0; // bytes from row to row of linear colour windows, for cards with one pitch for all; 0: tight
     bool target_alpha = true; // draws write the alpha of 8888 targets; false: the hardware's is unknown, it is not compared
+    bool depth_readable = true; // false: the card keeps no depth buffer in memory, depth is not compared, colour shows its tests
     std::function<void()> open;   // a new card
     std::function<void()> finish; // what the CPU reads after this is what was drawn
     // What the state makes of the colours of the triangle and the textures
@@ -393,6 +396,16 @@ void random_triangles(Triangles& t, uint32_t n, uint32_t units, const P::State& 
 }
 
 // The software pipe addresses its depth buffer in rows
+// The software pipe's bytes of a surface, to draw a scene again from the same start
+std::vector<uint8_t> ref_save(const P::Surface& s) {
+    if (!s.valid()) return {};
+    const P::Surface l = tight(s);
+    return {ref_bytes() + l.mem.vram, ref_bytes() + l.mem.vram + size_t{l.pitch} * s.height};
+}
+void ref_load(const P::Surface& s, const std::vector<uint8_t>& v) {
+    if (!v.empty()) memcpy(g_mem + tight(s).mem.vram, v.data(), v.size());
+}
+
 void on_reference(P::State& st, const P::Clear* c, const fb::tnl::Batch* b) {
     const bool tiled = st.zs.driver_zs;
     const uint32_t tiling = st.color[0].tiling;
@@ -650,6 +663,11 @@ void test_pictures(uint32_t rounds) {
         }
 
         if (g_rig.scene) g_rig.scene(*st, *f);
+        if (inexact) { // the scene may have replaced the operations the card has not
+            auto has = [&](abi::PipeStencilOp o) { return caps.stencil_ops >> static_cast<uint32_t>(o) & 1; };
+            inexact = false;
+            for (const P::Stencil* s : {&st->ds.front, &st->ds.back}) inexact |= !has(s->fail) || !has(s->zfail) || !has(s->zpass);
+        }
         Triangles tri;
         const bool sum = f->frag_flags & abi::kPipeFragColorSum;
         random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), units, *st, logic && c565, sum, false);
@@ -666,30 +684,52 @@ void test_pictures(uint32_t rounds) {
         if (caps.stencil_ops != 0xff && st->ds.stencil) check(g_notes.count("stencil operation") == inexact, "%s: note of the stencil operation", g_where.c_str());
         g_notes.erase("stencil operation");
         for (const std::string& n : g_notes) check(false, "%s: %s reported missing", g_where.c_str(), n.c_str());
-        // the card compares alpha in 8 bits: thresholds between two steps make the software do the same
+        // the card compares alpha in alpha_bits: thresholds between two steps make the software do the same
         if (f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
             if (f->alpha_func == PipeCompare::kEqual) f->alpha_func = ref ? PipeCompare::kGreaterEqual : PipeCompare::kLessEqual;
             if (f->alpha_func == PipeCompare::kNotEqual) f->alpha_func = ref ? PipeCompare::kLess : PipeCompare::kGreater;
             const bool below = f->alpha_func == PipeCompare::kLess || f->alpha_func == PipeCompare::kGreaterEqual;
-            f->alpha_ref = (static_cast<float>(ref) + (below ? -0.5f : 0.5f)) / 255;
+            const uint32_t top = (1u << g_rig.alpha_bits) - 1, step = (ref * top + 127) / 255;
+            f->alpha_ref = (static_cast<float>(step) + (below ? -0.5f : 0.5f)) / static_cast<float>(top);
         }
-        if (twice) st->ds.depth_func = PipeCompare::kAlways;
-        on_reference(*st, nullptr, &tri.b);
-        if (twice) st->ds.depth_func = PipeCompare::kEqual, on_reference(*st, nullptr, &tri.b);
+        auto reference = [&] {
+            if (twice) st->ds.depth_func = PipeCompare::kAlways;
+            on_reference(*st, nullptr, &tri.b);
+            if (twice) st->ds.depth_func = PipeCompare::kEqual, on_reference(*st, nullptr, &tri.b);
+        };
+        // alpha within half a step of the vertex colours around the reference: the card's rounding decides the test
+        std::vector<bool> undecided;
+        if (g_rig.vertex_color_bits && f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
+            const float ref0 = f->alpha_ref, half = 0.5f / static_cast<float>((1u << g_rig.vertex_color_bits) - 1);
+            const std::vector<uint8_t> start[2] = {ref_save(st->color[0]), ref_save(st->zs)};
+            std::vector<uint32_t> edge[2][2];
+            for (int k = 0; k < 2; ++k) {
+                f->alpha_ref = ref0 + (k ? half : -half);
+                reference();
+                edge[k][0] = pixels(st->color[0], false), edge[k][1] = st->zs.valid() ? pixels(st->zs, false) : std::vector<uint32_t>();
+                ref_load(st->color[0], start[0]), ref_load(st->zs, start[1]);
+            }
+            f->alpha_ref = ref0;
+            undecided.resize(size_t{kW} * kH);
+            for (uint32_t i = 0; i < kW * kH; ++i) undecided[i] = edge[0][0][i] != edge[1][0][i] || (!edge[0][1].empty() && edge[0][1][i] != edge[1][1][i]);
+        }
+        reference();
         g_rig.finish();
 
         const P::Surface& col = st->color[0];
-        const std::vector<uint32_t> hw = pixels(col, true), hz = pixels(st->zs, true);
+        const std::vector<uint32_t> hw = pixels(col, true), hz_card = g_rig.depth_readable ? pixels(st->zs, true) : std::vector<uint32_t>();
         std::vector<uint32_t> sw = pixels(col, false), sz = pixels(st->zs, false);
+        const std::vector<uint32_t>& hz = g_rig.depth_readable ? hz_card : sz;
         uint64_t differ = 0, drawn = 0;
         uint32_t worst = 0, at = 0;
         const uint32_t tol = static_cast<uint32_t>((c16 ? 18 : 3) * (logic ? 1 : scale) + (units ? 2 : 0)) * (b.enable && tri.b.verts > 40 ? 3 : b.enable ? 2 : 1);
         for (uint32_t i = 0; i < kW * kH; ++i) {
             const uint32_t y = i / kW, row = st->rs.flags & abi::kPipeRsFragCoordLowerLeft ? kH - 1 - y : y;
             if (stipple && !(st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1)) sw[i] = before[0][i], sz[i] = before[1][i];
-            drawn += sw[i] != before[0][i] || sz[i] != before[1][i];
+            drawn += sw[i] != before[0][i] || (g_rig.depth_readable && sz[i] != before[1][i]);
+            if (!undecided.empty() && undecided[i]) continue;
             const uint32_t d = distance(col.fmt, hw[i], sw[i]);
-            if (d > tol || (!inexact && distance(st->zs.fmt, hz[i], sz[i]) > (zf == PipeFmt::kZ16Unorm ? 2u : g_rig.z24_tolerance))) ++differ, worst = std::max(worst, d), at = i;
+            if (d > tol || (g_rig.depth_readable && !inexact && distance(st->zs.fmt, hz[i], sz[i]) > (zf == PipeFmt::kZ16Unorm ? 2u : g_rig.z24_tolerance))) ++differ, worst = std::max(worst, d), at = i;
         }
         ++t.scenes;
         if (inexact && twice) continue; // the first drawing left another stencil value for the second

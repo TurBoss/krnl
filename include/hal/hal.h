@@ -337,6 +337,9 @@ struct HalOps {
     void (*icache_sync)(PhysAddr pa, size_t len) = nullptr;
     // Writes back CPU data cache lines covering a physical range before a non-coherent device reads it.
     void (*cache_clean)(PhysAddr pa, size_t len) = nullptr;
+    // Set where cache_clean reaches only the calling CPU's caches (x86 WBINVD): writes all of them back. The kernel runs
+    // it on the other online CPUs after cache_clean (cache_wb_other_cpus).
+    void (*cache_wb_cpu)() = nullptr;
     bool (*copy_from_user)(void* dst, VirtAddr src_user, size_t len);
     bool (*copy_to_user)(VirtAddr dst_user, const void* src, size_t len);
 

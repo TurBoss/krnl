@@ -249,12 +249,34 @@ void test_upload_queued() {
 }
 
 // Drawn to a level of a 565 texture and sampled by the next draw without a wait
-void test_rtt565(uint32_t rounds) {
+// A texture hinted as a target: X tiles behind a fence of its size, on a boundary of it, for the 3D engine and the sampler
+P::Texture tiled_texture(uint32_t w, uint32_t h, uint32_t levels, uint32_t at) {
+    P::Texture t;
+    t.fmt = PipeFmt::kB5G6R5Unorm, t.target = PipeTexTarget::k2D, t.width = w, t.height = h, t.levels = levels, t.driver_layout = true;
+    t.use = abi::kTexUseTarget | abi::kTexUseSampled;
+    const uint64_t size = dev()->pipe_tex_size(dev(), t), align = dev()->pipe_tex_align(dev(), t);
+    check(size >= (512u << 10) && !(size & (size - 1)) && align == size && !(at % align), "%s: tiled texture %lu bytes, aligned to %lu",
+          g_rig.name.c_str(), static_cast<unsigned long>(size), static_cast<unsigned long>(align));
+    t.mem = {at, size};
+    return t;
+}
+
+// Rows written through the driver land in 128 x 16 byte tiles of the pages: row 1 starts 128 bytes in
+void check_tiled(const P::Texture& t, const char* what) {
+    uint16_t rows[2][64];
+    for (uint32_t i = 0; i < 128; ++i) rows[i / 64][i % 64] = static_cast<uint16_t>(0x1000 * (i / 64) + i % 64 + 1);
+    I::fence_drop(&g_i810, t.mem.vram, t.mem.size); // as if another buffer took the fence
+    bool ok = dev()->pipe_tex_write(dev(), t, 0, 0, 0, 0, 64, 2, rows);
+    for (uint32_t i = 0; i < 128; ++i) ok &= g_emu.physical(t.mem.vram + (i / 64) * 128 + (i % 64) * 2, 2) == rows[i / 64][i % 64];
+    check(ok, "%s: %s not in tiles", g_where.c_str(), what);
+}
+
+void test_rtt565(uint32_t rounds, bool tiled) {
     g_rig.open();
-    const P::Texture t = make_texture(PipeTexTarget::k2D, 128, 64, PipeFmt::kB5G6R5Unorm, 8, kTexAt);
+    const P::Texture t = tiled ? tiled_texture(128, 64, 8, kTexAt) : make_texture(PipeTexTarget::k2D, 128, 64, PipeFmt::kB5G6R5Unorm, 8, kTexAt);
     auto f = std::make_unique<P::Fixed>();
     for (uint32_t round = 0; round < rounds; ++round) {
-        g_where = g_rig.name + ", render to a 565 texture " + std::to_string(round);
+        g_where = g_rig.name + ", render to a " + (tiled ? "tiled " : "") + "565 texture " + std::to_string(round);
         std::unique_ptr<P::State> st(new_state(*f));
         *f = {};
         const uint32_t level = rnd(3);
@@ -294,6 +316,7 @@ void test_rtt565(uint32_t rounds) {
         for (uint32_t y = 0; y < static_cast<uint32_t>(h); ++y)
             for (uint32_t x = 0; x < static_cast<uint32_t>(w); ++x) bad += px[y * kW + x] != to565(want[x >= static_cast<uint32_t>(w) / 2]);
         check(ok && !bad, "%s: level %u, %u wrong pixels", g_where.c_str(), level, bad);
+        if (tiled) check_tiled(t, "texture");
     }
 }
 
@@ -319,6 +342,12 @@ void test_clear565(uint32_t rounds) {
             if (distance(PipeFmt::kB5G6R5Unorm, hw[i], sw[i]) > 8 || distance(PipeFmt::kZ16Unorm, hz[i], sz[i]) > 1) ++bad, at = static_cast<uint32_t>(i);
         check(ok && !bad && g_notes.empty(), "%s: %u pixels differ, colour %04x %04x depth %04x %04x at %u, %u", g_where.c_str(), bad, hw[at], sw[at], hz[at], sz[at], at % kW, at / kW);
     }
+    const uint64_t zb = st->zs.mem.size;
+    check(st->zs.driver_zs && zb >= (512u << 10) && !(zb & (zb - 1)) && dev()->pipe_zs_align(dev(), PipeFmt::kZ16Unorm, kW, kH, kW * 2) == zb,
+          "%s: depth in tiles, %lu bytes", g_rig.name.c_str(), static_cast<unsigned long>(zb));
+    P::Texture z;
+    z.fmt = PipeFmt::kZ16Unorm, z.width = kW, z.height = kH, z.driver_zs = true, z.mem = st->zs.mem;
+    check_tiled(z, "depth");
 }
 
 // --- what the hardware has not is named ---
@@ -731,7 +760,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < kCards; ++i) {
         const auto k = static_cast<CardKind>(i);
         test_display(k), test_notes(k), test_combine(k, 2000);
-        open_card(k), test_upload565(), test_upload_queued(), test_color_sum(), test_rtt565(rounds / 4 + 1), test_clear565(rounds / 4 + 1);
+        open_card(k), test_upload565(), test_upload_queued(), test_color_sum(), test_rtt565(rounds / 4 + 1, false), test_rtt565(rounds / 4 + 1, true), test_clear565(rounds / 4 + 1);
         test_2d_depths(rounds), test_tiles(rounds), test_fences(), test_show(), test_sys_take();
         test_pictures(rounds);
     }

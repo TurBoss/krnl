@@ -128,6 +128,9 @@ FbDev* probe_bochs_vbe_pci(abi::IoRing& /*ring*/, const abi::PciDevInfo& pinfo) 
     b.hw_set_mode = set_mode;
     if (!set_mode(&b, 320, 200, 32)) return nullptr;
     b.pixels = reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 0));
+    // All of the video memory the device reports (vgamem_mb), as far as BAR 0 is mapped, holds BOs, too
+    const uint64_t vram = uint64_t{g_bochs.vbe_read(kVbeIdxVideoMem64k)} << 16, mapped = pinfo.bar[0].map_size;
+    b.vram_bytes = static_cast<size_t>(mapped && mapped < vram ? mapped : vram);
     return &b;
 }
 

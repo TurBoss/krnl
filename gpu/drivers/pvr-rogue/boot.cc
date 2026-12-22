@@ -84,6 +84,8 @@ struct BootRam {
     uint32_t fwccb_drained = 0;
     uint32_t stack_off = 0;
     uint32_t fw_reset_count = 0;
+    FwProcessor fw_proc = FwProcessor::kMips;
+    const DeviceInfo* dev_info = nullptr;
     bool booted = false;
 };
 
@@ -417,6 +419,49 @@ void start_riscv_gpu(abi::IoRing& ring, const Mmio& mmio, const DeviceInfo& dev,
     usr::sleep_ms(ring, 1u);
 }
 
+bool poll_cr32(abi::IoRing& ring, const Mmio& mmio, uint32_t reg, uint32_t mask,
+               uint32_t want, uint32_t timeout_ms) {
+    for (uint32_t ms = 0; ms <= timeout_ms; ++ms) {
+        if ((mmio.rd32(reg) & mask) == want) return true;
+        if (ms < timeout_ms) usr::sleep_ms(ring, 1u);
+    }
+    return false;
+}
+
+bool stop_gpu_hw(abi::IoRing& ring, const Mmio& mmio, const DeviceInfo* dev) {
+    const uint32_t sidekick_non_garten =
+        fw::kSidekickIdleMask & ~(fw::kSidekickIdleGarten | fw::kSidekickIdleSocif | fw::kSidekickIdleHostif);
+    if (!poll_cr32(ring, mmio, fw::kRegSidekickIdle, sidekick_non_garten, sidekick_non_garten, 200u))
+        return false;
+    mmio.wr32(fw::kRegMtsIntctxThread0DmAssoc, 0u);
+    mmio.wr32(fw::kRegMtsBgctxThread0DmAssoc, 0u);
+    mmio.wr32(fw::kRegMtsIntctxThread1DmAssoc, 0u);
+    mmio.wr32(fw::kRegMtsBgctxThread1DmAssoc, 0u);
+    (void)poll_cr32(ring, mmio, fw::kRegBifStatusMmu, 0xFFFFFFFFu, 0u, 100u);
+    (void)poll_cr32(ring, mmio, fw::kRegBifpmStatusMmu, 0xFFFFFFFFu, 0u, 100u);
+    (void)poll_cr32(ring, mmio, fw::kRegBifReadsExtStatus, 0x0FFFFFFFu, 0u, 100u);
+    (void)poll_cr32(ring, mmio, fw::kRegBifpmReadsExtStatus, 0xFFFFu, 0u, 100u);
+    (void)poll_cr32(ring, mmio, fw::kRegSlcIdle, fw::kSlcIdleMask, fw::kSlcIdleMask, 100u);
+    (void)poll_cr32(ring, mmio, fw::kRegSidekickIdle, fw::kSidekickIdleGarten, fw::kSidekickIdleGarten, 100u);
+    const uint64_t reset_mask = (!dev || dev->has_pbe2_in_xe) ? fw::kSoftResetMask : fw::kSoftResetMaskStandard;
+    mmio.wr64(fw::kRegSoftReset, reset_mask);
+    (void)mmio.rd64(fw::kRegSoftReset);
+    return true;
+}
+
+bool fw_irq_pending(const Mmio& mmio) {
+    if (g_ram.fw_proc == FwProcessor::kRiscv)
+        return (mmio.rd32(fw::kRegIrqOs0EventStatus) & fw::kIrqOs0EventSourceEn) != 0u;
+    return (mmio.rd32(fw::kRegMipsIrqStatus) & 1u) != 0u;
+}
+
+void fw_irq_clear(const Mmio& mmio) {
+    if (g_ram.fw_proc == FwProcessor::kRiscv)
+        mmio.wr32(fw::kRegIrqOs0EventClear, fw::kIrqOs0EventSourceEn);
+    else
+        mmio.wr32(fw::kRegMipsIrqClear, 1u);
+}
+
 bool wait_sysinit_flag(abi::IoRing& ring, const uint8_t* sysinit, uint32_t off,
                        uint32_t want, uint32_t timeout_ms, uint32_t step_ms,
                        uint32_t& last_value) {
@@ -435,8 +480,8 @@ bool wait_sysinit_flag(abi::IoRing& ring, const uint8_t* sysinit, uint32_t off,
 }
 
 bool clear_mips_irq(const Mmio& mmio) {
-    if ((mmio.rd32(fw::kRegMipsIrqStatus) & 1u) == 0u) return false;
-    mmio.wr32(fw::kRegMipsIrqClear, 1u);
+    if (!fw_irq_pending(mmio)) return false;
+    fw_irq_clear(mmio);
     return true;
 }
 
@@ -562,7 +607,7 @@ KccbResult kccb_submit(abi::IoRing& ring, const uint8_t* cmd_data, uint32_t cmd_
         (void)flush_range(ring, g_ram.kccb_ctl, fw::kCcbCtlSize);
         out.rd = volatile_get32(g_ram.kccb_ctl, fw::kCcbCtlReadOffset);
         const bool done = (out.rtn & fw::kKccbRtnCmdExecuted) || out.rd == next;
-        if ((mmio.rd32(fw::kRegMipsIrqStatus) & 1u) != 0u) {
+        if (fw_irq_pending(mmio)) {
             // Leave the level asserted briefly so the PLIC can deliver it,
             // then consume the claim and clear the wrapper event.
             if (!irq_checked) {
@@ -1940,6 +1985,8 @@ void fill_rogue_device() {
     g_dev.mmio_va = g_ram.mmio_va;
     g_dev.mmio_size = g_ram.mmio_size;
     g_dev.irq = g_ram.irq;
+    g_dev.fw_proc = g_ram.fw_proc;
+    g_dev.dev_info = g_ram.dev_info;
     g_dev.aux = g_ram.aux.va;
     g_dev.aux_pa = g_ram.aux.pa;
     g_dev.aux_bytes = g_ram.aux.bytes;
@@ -2142,35 +2189,158 @@ void boot_firmware(abi::IoRing& ring, uintptr_t mmio_va, uint32_t mmio_size,
         }
         const uint32_t code_pages = (image.code_size + fw::kBlockSize - 1u) / fw::kBlockSize;
         const uint32_t data_pages = (image.data_size + fw::kBlockSize - 1u) / fw::kBlockSize;
-        DmaBlock code{}, data{}, pc{};
+        const uint32_t config_pages = fw::kFwConfigHeapSize / fw::kBlockSize;
+        const uint32_t core_code_pages = (image.coremem_code_size + fw::kBlockSize - 1u) / fw::kBlockSize;
+        const uint32_t core_data_pages = (image.coremem_data_size + fw::kBlockSize - 1u) / fw::kBlockSize;
+
+        // Allocate FW code, data, aux, config, optional coremem, and 3-level MMU tables
+        // (1 PC page + 1 PD page + 2 PT pages covering low 2 MiB + high config 2 MiB of the 32 MiB FW heap).
+        DmaBlock code{}, data{}, aux{}, config{}, core_code{}, core_data{};
+        DmaBlock pc{}, pd{}, pt_lo{}, pt_hi{};
         if (!alloc_dma(ring, code, code_pages, 0x7111) ||
             !alloc_dma(ring, data, data_pages, 0x7112) ||
-            !alloc_dma(ring, pc, 1u, 0x7113)) {
+            !alloc_dma(ring, aux, fw::kAuxBlockPages, 0x7113) ||
+            !alloc_dma(ring, config, config_pages, 0x7114) ||
+            !alloc_dma(ring, pc, 1u, 0x7115) ||
+            !alloc_dma(ring, pd, 1u, 0x7116) ||
+            !alloc_dma(ring, pt_lo, 1u, 0x7117) ||
+            !alloc_dma(ring, pt_hi, 1u, 0x7118) ||
+            (core_code_pages && !alloc_dma(ring, core_code, core_code_pages, 0x7119)) ||
+            (core_data_pages && !alloc_dma(ring, core_data, core_data_pages, 0x711A))) {
             st.phase = BootPhase::kNoMemory;
             return;
         }
-        if (!fw::load_elf(fw_data, fw_bytes, image, code.va, code.bytes, data.va, data.bytes, &why)) {
+        if (!fw::load_elf(fw_data, fw_bytes, image, code.va, code.bytes, data.va, data.bytes, &why,
+                          core_code.va, core_code.bytes, core_data.va, core_data.bytes)) {
             st.phase = BootPhase::kBadFirmware;
             usr::KlogLine(ring).s("[pvr-rogue] boot: RISC-V ELF load failed: ").s(why ? why : "error");
             return;
         }
+
+        // Map code (offset 0), data (data_heap_offset), aux (kAuxHeapOffset) into pt_lo (0..2 MiB),
+        // and config (kFwConfigHeapOffset) into pt_hi (30..32 MiB) of the 32 MiB FW heap at kRiscvFwHeapGpuVa.
+        const uint64_t heap_gva = fw::kRiscvFwHeapGpuVa;
+        const uint32_t pc_i = mmu::pc_index(heap_gva);
+        const uint32_t pd_lo_i = mmu::pd_index(heap_gva);
+        const uint32_t pd_hi_i = mmu::pd_index(heap_gva + fw::kFwConfigHeapOffset);
+        put32(pc.va, pc_i * 4u, mmu::pc_entry(pd.pa));
+        put64(pd.va, pd_lo_i * 8u, mmu::pd_entry(pt_lo.pa));
+        put64(pd.va, pd_hi_i * 8u, mmu::pd_entry(pt_hi.pa));
+
+        auto map_pt = [](uint8_t* pt, uint32_t base_off, uint64_t pa, uint32_t pages, uint64_t pte_flags) {
+            for (uint32_t p = 0; p < pages; ++p) {
+                const uint32_t idx = ((base_off >> 12u) + p) & (mmu::kPtEntries - 1u);
+                put64(pt, idx * 8u, mmu::pte_entry(pa + uint64_t{p} * mmu::kPageSize, pte_flags));
+            }
+        };
+        map_pt(pt_lo.va, 0u, code.pa, code_pages, 0u);
+        map_pt(pt_lo.va, image.data_heap_offset, data.pa, data_pages, 0u);
+        map_pt(pt_lo.va, fw::kAuxHeapOffset, aux.pa, fw::kAuxBlockPages, mmu::kPteSlcBypass);
+        map_pt(pt_hi.va, fw::kFwConfigHeapOffset, config.pa, config_pages, mmu::kPteSlcBypass);
+
+        // Populate rogue_riscv_fw_boot_data at the start of the RISC-V private data allocation.
+        if (core_code_pages) {
+            const uint32_t cc_off = fw::kAuxHeapOffset + fw::kAuxBlockBytes;
+            map_pt(pt_lo.va, cc_off, core_code.pa, core_code_pages, 0u);
+            put64(data.va, fw::kRiscvBootDataCoreCodeDevVa, heap_gva + cc_off);
+            put32(data.va, fw::kRiscvBootDataCoreCodeFwAddr, fw::riscv_fw_addr(cc_off, false));
+            put32(data.va, fw::kRiscvBootDataCoreCodeSize, core_code.bytes);
+        }
+        if (core_data_pages) {
+            const uint32_t cd_off = fw::kAuxHeapOffset + fw::kAuxBlockBytes + core_code.bytes;
+            map_pt(pt_lo.va, cd_off, core_data.pa, core_data_pages, 0u);
+            put64(data.va, fw::kRiscvBootDataCoreDataDevVa, heap_gva + cd_off);
+            put32(data.va, fw::kRiscvBootDataCoreDataFwAddr, fw::riscv_fw_addr(cd_off, false));
+            put32(data.va, fw::kRiscvBootDataCoreDataSize, core_data.bytes);
+        }
+
+        // Populate CONNECTION_CTL, SYSINIT, RUNTIME_CFG, KCCB, FWCCB using RISC-V uncached FW addresses.
+        auto aux_fw = [](uint32_t off) -> uint32_t {
+            return fw::riscv_fw_addr(fw::kAuxHeapOffset + off, true);
+        };
+        uint8_t* const conn = config.va + fw::kConfigConnectionCtlOffset;
+        uint8_t* const sysinit = config.va + fw::kConfigSysInitOffset;
+        uint8_t* const aux_va = aux.va;
+        put32(conn, fw::kConnOsState, fw::kConnOsOffline);
+        put32(conn, fw::kConnFwState, fw::kConnFwOffline);
+        uint8_t* const runtime = aux_va + fw::kAuxRuntimeCfg;
+        put32(runtime, fw::kRuntimeCoreClockSpeed, fw::kDefaultCoreClockHz);
+        put32(runtime, fw::kRuntimeActivePmLatency, fw::kDefaultActivePmLatencyMs);
+        put32(runtime, fw::kRuntimeDefaultDusts, dev_info->num_clusters ? dev_info->num_clusters : 1u);
+        put32(runtime, fw::kRuntimeHcsDeadline, fw::kDefaultHcsDeadlineMs);
+        uint8_t* const kccb_ctl = aux_va + fw::kAuxKccbCtl;
+        put32(kccb_ctl, fw::kCcbCtlWrapMask, fw::kKccbNumCmds - 1u);
+        put32(kccb_ctl, fw::kCcbCtlCmdSize, fw::kKccbCmdSize);
+        uint8_t* const fwccb_ctl = aux_va + fw::kAuxFwccbCtl;
+        put32(fwccb_ctl, fw::kCcbCtlWrapMask, fw::kFwccbNumCmds - 1u);
+        put32(fwccb_ctl, fw::kCcbCtlCmdSize, fw::kFwccbCmdSize);
+
+        put64(sysinit, fw::kSysInitFaultPhys, aux.pa + fw::kAuxFaultPage);
+        put64(sysinit, fw::kSysInitPdsExecBase, fw::kPdsExecHeapBase);
+        put64(sysinit, fw::kSysInitUscExecBase, fw::kUscExecHeapBase);
+        put64(sysinit, fw::kSysInitFbcdcBase, fw::kFbcdcHeapBase);
+        put64(sysinit, fw::kSysInitFbcdcLargeBase, fw::kFbcdcLargeHeapBase);
+        put64(sysinit, fw::kSysInitTextureHeapBase, fw::kTextureHeapBase);
+        put32(sysinit, fw::kSysInitRuntimeCfg, aux_fw(fw::kAuxRuntimeCfg));
+        put32(sysinit, fw::kSysInitTraceBufCtl, aux_fw(fw::kAuxTraceBuf));
+        put32(sysinit, fw::kSysInitFwSysData, aux_fw(fw::kAuxSysData));
+        put32(sysinit, fw::kSysInitGpuUtilCb, aux_fw(fw::kAuxGpuUtil));
+        put32(sysinit, fw::kSysInitInitialCoreClockSpeed, fw::kDefaultCoreClockHz);
+        put32(sysinit, fw::kSysInitInitialActivePmLatency, fw::kDefaultActivePmLatencyMs);
+        put32(sysinit, fw::kSysInitMarkerVal, 1u);
+
         flush_range(ring, code.va, code.bytes);
         flush_range(ring, data.va, data.bytes);
+        flush_range(ring, aux.va, aux.bytes);
+        flush_range(ring, config.va, config.bytes);
         flush_range(ring, pc.va, pc.bytes);
-        const Mmio mmio{mmio_va};
-        usr::KlogLine(ring).s("[pvr-rogue] boot: starting RISC-V fw (").s(dev_info->name).s(")")
-            .s(" code_pa=0x").x(static_cast<uint32_t>(code.pa >> 32)).x(static_cast<uint32_t>(code.pa))
-            .s(" data_pa=0x").x(static_cast<uint32_t>(data.pa >> 32)).x(static_cast<uint32_t>(data.pa));
-        start_riscv_gpu(ring, mmio, *dev_info, code.pa, data.pa, pc.pa);
+        flush_range(ring, pd.va, pd.bytes);
+        flush_range(ring, pt_lo.va, pt_lo.bytes);
+        flush_range(ring, pt_hi.va, pt_hi.bytes);
+        if (core_code.va) flush_range(ring, core_code.va, core_code.bytes);
+        if (core_data.va) flush_range(ring, core_data.va, core_data.bytes);
+
         g_ram.code = code;
         g_ram.data = data;
+        g_ram.aux = aux;
+        g_ram.config = config;
         g_ram.mmu_pc = pc;
+        g_ram.mmu_pd = pd;
+        g_ram.mmu_pt = pt_lo;
+        g_ram.kccb_ctl = kccb_ctl;
+        g_ram.kccb = aux_va + fw::kAuxKccb;
+        g_ram.kccb_rtn = aux_va + fw::kAuxKccbRtn;
+        g_ram.fwccb_ctl = fwccb_ctl;
+        g_ram.fwccb = aux_va + fw::kAuxFwccb;
         g_ram.mmio_va = mmio_va;
         g_ram.mmio_size = mmio_size;
         g_ram.irq = irq;
-        st.phase = BootPhase::kBootTimeout;
+        g_ram.fw_proc = FwProcessor::kRiscv;
+        g_ram.dev_info = dev_info;
+
+        const Mmio mmio{mmio_va};
+        usr::KlogLine(ring).s("[pvr-rogue] boot: starting RISC-V fw (").s(dev_info->name).s(")")
+            .s(" code_gva=0x").x(static_cast<uint32_t>(heap_gva >> 32)).x(static_cast<uint32_t>(heap_gva))
+            .s(" pc_pa=0x").x(static_cast<uint32_t>(pc.pa >> 32)).x(static_cast<uint32_t>(pc.pa));
+        start_riscv_gpu(ring, mmio, *dev_info, heap_gva, heap_gva + image.data_heap_offset, pc.pa);
+
+        uint32_t flag = 0;
+        const bool started = wait_sysinit_flag(ring, sysinit, fw::kSysInitFirmwareStarted, 1u, 3000u, 5u, flag);
+        st.firmware_started = flag;
+        if (!started) {
+            st.phase = BootPhase::kBootTimeout;
+            usr::KlogLine(ring).s("[pvr-rogue] RISC-V firmware boot timeout");
+            return;
+        }
+        put32(conn, fw::kConnOsState, fw::kConnOsActive);
+        flush_range(ring, conn, fw::kConnSize);
+        st.phase = BootPhase::kBooted;
+        g_ram.booted = true;
+        fill_rogue_device();
         return;
     }
+    g_ram.fw_proc = image.fw_proc;
+    g_ram.dev_info = dev_info;
 
     // Shader firmware is not required for the boot handshake, but validate it
     // when present so bring-up catches a mismatched upload early.
@@ -2529,6 +2699,14 @@ bool rogue_kccb_submit(abi::IoRing& ring, const uint8_t* cmd, uint32_t len,
 }
 
 void rogue_fwccb_drain(abi::IoRing& ring) { fwccb_drain(ring); }
+
+bool rogue_stop(abi::IoRing& ring) {
+    if (!g_ram.booted || !g_ram.mmio_va) return false;
+    const Mmio mmio{g_ram.mmio_va};
+    const bool ok = stop_gpu_hw(ring, mmio, g_ram.dev_info);
+    g_ram.booted = false;
+    return ok;
+}
 
 uint32_t rogue_reset_count() { return g_ram.fw_reset_count; }
 uint32_t boot_fw_data32(uint32_t mips_va) {

@@ -24,6 +24,7 @@ std::vector<uint32_t> g_vram(kVram / 4);
 uint8_t* vram() { return reinterpret_cast<uint8_t*>(g_vram.data()); }
 fb::FbDev g_card;
 bool g_own_layout;            // the driver keeps textures inverted
+constexpr uint64_t kOwnAlign = 64 * 1024;
 uint64_t g_read;              // bytes by hw_read_rect
 int g_linear, g_rows, g_own, g_refuse; // refuse: calls of the copy hooks that succeed before one fails, -1: none fails
 
@@ -96,6 +97,13 @@ bool check_bo(const abi::DrmResp& b) {
     const bool ok = b.handle && b.vram_off;
     if (!ok) check(false, "buffer object in VRAM");
     return ok;
+}
+
+// Textures and depth in the driver's layout start at its alignment (FbDev::pipe_tex_align, pipe_zs_align)
+bool check_layout_bo(const abi::DrmResp& b) {
+    if (!check_bo(b)) return false;
+    if (g_own_layout) check(b.vram_off % kOwnAlign == 0, "driver layout BO at its alignment");
+    return true;
 }
 
 enum Mode { kDriver, kRefusing, kCpu, kPadded, kPaddedCpu, kOwnLayout, kOwnCopy, kOwnRefusing };
@@ -237,7 +245,7 @@ void pixels(Client& c, std::mt19937& rng, bool inverted) {
     constexpr PipeFmt kFmts[] = {PipeFmt::kR16Float, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR32G32Uint, PipeFmt::kR32G32B32A32Float, PipeFmt::kZ24UnormS8Uint};
     const PipeFmt f = kFmts[rng() % std::size(kFmts)];
     const Image img = image(c, f, 40 + static_cast<uint32_t>(rng() % 90), 40 + static_cast<uint32_t>(rng() % 90), 1, 3);
-    if (!check_bo(img.bo)) return;
+    if (!check_layout_bo(img.bo)) return;
     for (uint64_t i = 0; i < img.size; ++i) vram()[img.bo.vram_off + i] = static_cast<uint8_t>(rng());
     const uint32_t level = inverted ? static_cast<uint32_t>(rng() % 3) : 0, bytes = P::fmt_info(f).bytes, out = bytes < 4 ? 4 : bytes;
     const uint32_t lw = img.t.width >> level;
@@ -263,7 +271,7 @@ void depth_buffer(Client& c, std::mt19937& rng) {
     abi::DrmReq q{};
     q.flags = (z16 ? abi::kGemFlagDepth : abi::kGemFlagDepth24S8) | abi::kGemFlagVram, q.width = w, q.height = h;
     const abi::DrmResp zs = c.create(q), buf = buffer(c, w * h * bytes);
-    if (!check_bo(zs) || !check_bo(buf)) return;
+    if (!check_layout_bo(zs) || !check_bo(buf)) return;
     uint8_t *z = vram() + zs.vram_off, *b = vram() + buf.vram_off;
     for (uint32_t i = 0; i < w * h * bytes; ++i) z[i] = static_cast<uint8_t>(rng()), b[i] = static_cast<uint8_t>(rng());
     const P::Rect r = part(rng, w, h);
@@ -431,6 +439,8 @@ fb::FbDev* fb::probe_fb(abi::IoRing&) {
         return g_own_layout ? P::linear_size(t.fmt, t.target, t.width, t.height, t.depth, t.levels) : 0;
     };
     d.pipe_zs_size = [](fb::FbDev*, PipeFmt, uint32_t, uint32_t h, uint32_t pitch) { return g_own_layout ? uint64_t{pitch} * h : 0; };
+    d.pipe_tex_align = [](fb::FbDev*, const P::Texture&) { return kOwnAlign; };
+    d.pipe_zs_align = [](fb::FbDev*, PipeFmt, uint32_t, uint32_t, uint32_t) { return kOwnAlign; };
     d.pipe_tex_write = [](fb::FbDev*, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* p) {
         return own_rows(t, level, layer, x, y, w, h, [&](uint8_t& v, size_t i) { v = ~static_cast<const uint8_t*>(p)[i]; });
     };

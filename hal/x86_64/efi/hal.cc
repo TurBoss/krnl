@@ -27,6 +27,7 @@
 #include "../../common/x86_msi.h"
 #include "../../common/x86_vtd.h"
 #include "../../common/x86_iommu.h"
+#include "../../common/x86_cache.h"
 #include "../../common/x86_svm.h"
 #include "../../common/x86_vmx.h"
 #include "../../common/amd_df.h"
@@ -874,6 +875,8 @@ void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
 void phys_zero(hal::PhysAddr pa, size_t len) {
     fast_zero(reinterpret_cast<void*>(phys_ptr(pa)), len);
 }
+
+void cache_clean(hal::PhysAddr pa, size_t len) { hal::x86::cache_clean_va(phys_ptr(pa), len); }
 
 struct [[gnu::packed]] IdtEntry64 {
     uint16_t offset_low, selector;
@@ -2633,6 +2636,8 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .aspace_switch = aspace_switch,
         .phys_write = phys_write,
         .phys_zero = phys_zero,
+        .cache_clean = cache_clean,
+        .cache_wb_cpu = hal::x86::clflush_line() ? nullptr : hal::x86::wb_cpu,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,

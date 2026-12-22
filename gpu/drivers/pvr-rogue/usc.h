@@ -63,6 +63,13 @@ uint32_t enc_mul(uint8_t* out, Reg dst, Reg src0, Reg src1, bool sat = false,
 // otherwise the extended PCO form (even byte length, word padded with 0xff).
 enum class SnglOp : uint32_t { kRcp = 0, kRsq = 1, kLog2 = 2, kExp2 = 3 };
 uint32_t enc_sngl(uint8_t* out, Reg dst, Reg src, SnglOp op);
+// Hardware fragment discard / depth feedback (ATST + DEPTHF) and compute memory/sync ops.
+uint32_t enc_atst(uint8_t* out, uint32_t drc, Reg src, Reg ref, uint32_t cmp_mode);
+uint32_t enc_depthf(uint8_t* out);
+uint32_t enc_ld(uint8_t* out, uint32_t drc, Reg dst, Reg addr_lo, uint32_t burst_len = 1u);
+uint32_t enc_st(uint8_t* out, uint32_t drc, Reg src, Reg addr_lo, uint32_t burst_len = 1u);
+uint32_t enc_barrier(uint8_t* out);
+uint32_t enc_end_compute(uint8_t* out);
 
 // Constant register aliases for common float values.
 constexpr uint16_t kConstZero = 0u; // 0.0f
@@ -78,7 +85,8 @@ struct FragBlend {
     bool active() const { return enable || color_mask != 0xfu; }
 };
 
-constexpr uint32_t kMaxTextureUnits = 2u;
+constexpr uint32_t kMaxTextureUnits = 8u;
+constexpr uint32_t kMaxColorTargets = 4u;
 
 // Fragment constant-buffer bytes supplied to compile_fragment for kConst
 // sources (inline GLSL/fixed-function constants, binding 0..15).  Buffers
@@ -90,7 +98,7 @@ struct FragConsts {
 };
 
 struct FragProgram {
-    static constexpr uint32_t kMaxBytes = 2048u;
+    static constexpr uint32_t kMaxBytes = 4096u;
     uint8_t code[kMaxBytes]{};
     uint32_t bytes = 0;
     uint32_t temps = 0; // scalar temp registers required (r0..temps-1)
@@ -98,22 +106,32 @@ struct FragProgram {
     bool uses_varying = false;
     bool perspective = false;
     uint32_t input_count = 1u; // number of vec4 inputs (1..4)
+    uint32_t num_targets = 1u; // number of MRT color targets (1..4)
+    uint32_t target_mask = 1u; // bitmask of written color targets
+    bool uses_discard = false; // fragment shader executes kKill
     bool uses_texture = false; // at least one 2D float sampler/kTex present
     uint32_t texture_unit = 0; // last sampled unit (compatibility/diagnostics)
     uint32_t texture_mask = 0; // bit per unit sampled by the fragment shader
     const char* why = nullptr;
 };
 
-// Compile the supported fragment shader subset: one kColor0 output, zero to
-// four vec4 varying inputs, up to two 2D float samplers, scalar float ops
-// Mov/Max/Min/Mul/Mad/Add/Fma/Dp2/Dp3/Dp4, Rcp/Rsq/Sqrt/Log2/Exp2/Floor/
-// Fract/Div/Pow and Tex/Txp with swizzles, immediates, kConst sources from
-// the supplied FragConsts buffers and saturate.  Optional fixed-function
-// blending/colour mask reads the destination from PIXOUT and is lowered into
-// the fragment program (no vendor PFO link needed). Everything else is
-// declined.
+struct ComputeProgram {
+    static constexpr uint32_t kMaxBytes = 4096u;
+    uint8_t code[kMaxBytes]{};
+    uint32_t bytes = 0;
+    uint32_t temps = 0;
+    uint32_t coeffs = 0;
+    uint32_t shared_dwords = 0;
+    uint32_t local_size[3] = {1u, 1u, 1u};
+    bool uses_barrier = false;
+    uint32_t sbuf_mask = 0;
+    const char* why = nullptr;
+};
+
 bool compile_fragment(const gpu::shader::Module& ir, FragProgram& out,
                       bool perspective = false, const FragBlend& blend = {},
                       const FragConsts* consts = nullptr);
+
+bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out);
 
 } // namespace pvr::rogue::usc
