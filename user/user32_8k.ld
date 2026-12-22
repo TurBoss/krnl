@@ -15,6 +15,9 @@ SECTIONS
 
     .rodata : ALIGN(8192) {
         *(.rodata .rodata.* .srodata .srodata.*)
+    }
+
+    .data : ALIGN(8192) {
         . = ALIGN(4);
         PROVIDE(__init_array_start = .);
         KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
@@ -24,9 +27,6 @@ SECTIONS
         KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*)))
         KEEP(*(.fini_array))
         PROVIDE(__fini_array_end = .);
-    }
-
-    .data : ALIGN(8192) {
         *(.data .data.* .sdata .sdata.*)
     }
 
