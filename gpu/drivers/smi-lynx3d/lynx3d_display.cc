@@ -40,7 +40,7 @@ void load_palette(LxDev* d, uint32_t depth) {
     d->vga.sr(kSr3d, static_cast<uint8_t>((sr66 & ~0x30u) | 0x20u));
     d->vga.wr(vga::kPelMask, 0xff);
     for (uint32_t i = 0; i < 256; ++i) {
-        const uint32_t c = depth == 8 ? rgb332_palette(i) : i * 0x010101u;
+        const uint32_t c = dac_ramp(depth, i);
         const uint8_t rgb[3] = {static_cast<uint8_t>(c >> 16), static_cast<uint8_t>(c >> 8), static_cast<uint8_t>(c)};
         d->vga.dac(static_cast<uint8_t>(i), rgb, 1);
     }

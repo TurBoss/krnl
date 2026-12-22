@@ -169,7 +169,7 @@ void test_display() {
                       (g_emu.misc & 0x0c) == 0x0c && (g_emu.sr[fb::kSrDisplay] & 0x87) == 0x02 && !(g_emu.sr[fb::kSrDisable] & 0x8b),
                   "%s depth %u: VCLK1 and outputs", g_where.c_str(), depth);
             uint32_t pal_bad = 0;
-            for (uint32_t i = 0; i < 256; ++i) pal_bad += g_emu.palette[i] != (depth == 8 ? fb::rgb332_palette(i) : i * 0x010101u);
+            for (uint32_t i = 0; i < 256; ++i) pal_bad += g_emu.palette[i] != fb::dac_ramp(depth, i);
             check(!pal_bad, "%s depth %u: %u palette entries", g_where.c_str(), depth, pal_bad);
             // the 2D hooks take the screen's pixel size
             const uint32_t px = depth == 8 ? 0x5a : depth == 24 ? 0x776655 : cpp == 4 ? 0x123456 : 0x7bcd;
