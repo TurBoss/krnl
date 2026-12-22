@@ -36,6 +36,10 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVend3dfx,   abi::kPciDev3dfxVoodoo4,     probe_3dfx_voodoo_pci},
     {abi::kPciVend3dfx,   abi::kPciDev3dfxVoodoo5,     probe_3dfx_voodoo_pci},
     {abi::kPciVendRendition, abi::kPciDevRenditionV2x00, probe_rendition_verite_pci},
+    {abi::kPciVendNvidia, abi::kPciDevNv1_0008, probe_nv_nv1_pci},
+    {abi::kPciVendNvidia, abi::kPciDevNv1_0009, probe_nv_nv1_pci},
+    {abi::kPciVendSgs, abi::kPciDevNv1_0008, probe_nv_nv1_pci},
+    {abi::kPciVendSgs, abi::kPciDevNv1_0009, probe_nv_nv1_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxParhelia512, probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxParhelia8x,  probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxParheliaLx,  probe_matrox_parhelia_pci},
@@ -204,6 +208,8 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {0x1023u, 0x9750u, probe_trident_3dimage_pci}, {0x1023u, 0x9850u, probe_trident_3dimage_pci},
     {abi::kPciVendHp,     abi::kPciDevHpVisfx,     probe_hp_visfx_pci},
     {abi::kPciVendDec, abi::kPciDevDecTga, probe_dec_tga_pci}, {abi::kPciVendDec, abi::kPciDevDecTga2, probe_dec_tga_pci},
+    // Cirrus Logic CL-GD5465 (Laguna3D)
+    {0x1013u, 0x00d6u, probe_cirrus_laguna_pci},
 };
 
 constexpr PciFbDriverEntry kPciFbDrivers[] = {
@@ -228,6 +234,7 @@ uint16_t parse_hex_n(const char* s, int digs) {
 // Map the display BARs of the device on this /dev/pci line and hand them to a driver probe.
 // NVIDIA display controllers: each driver checks the PMC_BOOT_0 chipset itself.
 FbDev* probe_nv_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    if (pinfo.device == abi::kPciDevNv1_0008 || pinfo.device == abi::kPciDevNv1_0009) return nullptr; // NV1 has its own driver
     if (FbDev* d = probe_nv_riva_pci(ring, pinfo)) return d;
     if (FbDev* d = probe_nv_tesla_pci(ring, pinfo)) return d;
     return probe_nv_fermi_pci(ring, pinfo);
@@ -258,6 +265,7 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     if (parse_hex_n(ln + 8, 4) == 0x8086 && (pnv_dev == 0xa001 || pnv_dev == 0xa011)) q.aux[1] = 1u << 2;
     if (probe == probe_amd_juniper_pci) q.aux[1] = 1u; // BAR0 VRAM only. BAR2 holds device registers.
     if (probe == probe_3dfx_voodoo_pci) q.aux[1] = 1u << 1; // BAR0 registers, BAR1 the frame buffer with the ring
+    if (probe == probe_nv_nv1_pci) q.aux[1] = 0u; // NV1 BAR0: registers, channel FIFO and VRAM in one, uncached
     const auto pid = static_cast<uint32_t>(usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 108)));
     // Fails when another process drives the function. Its owner keeps bus mastering when an earlier driver ends late.
     if (usr::pci_bind(ring, ln, "gpu-srv", pid) < 0) return nullptr;
