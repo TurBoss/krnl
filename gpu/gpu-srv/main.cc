@@ -106,7 +106,7 @@ gpusrv::BoView screen_view(fb::FbDev* dev) {
     v.cpu = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(dev->pixels));
     v.in_vram = dev->hw_present, v.size = dev->fb_bytes;
     v.width = dev->width, v.height = dev->height, v.pitch = dev->pitch, v.bpp = dev->bpp;
-    v.flags = abi::kGemFlagScanout, v.fmt = dev->fmt;
+    v.flags = abi::kGemFlagScanout, v.fmt = dev->fmt, v.tex_fmt = legacy_tex_fmt(dev->fmt);
     return v;
 }
 
@@ -370,7 +370,7 @@ bool has_color_layout(const fb::FbDev* dev) {
 bool color_layout(fb::FbDev* dev, abi::Fmt2d fmt, uint32_t w, uint32_t h, uint32_t use, fb::ColorSurf& s) {
     s = {};
     if (!(use & abi::kTexUseTarget) || !(use & abi::kTexUseScanout ? g_tile_scanout : g_tile_rt) || !has_color_layout(dev)) return false;
-    s.fmt = gpu::fmt2d(fmt).pipe, s.width = w, s.height = h, s.use = use;
+    s.fmt = gpu::fmt2d_color(fmt), s.width = w, s.height = h, s.use = use;
     const bool ok = dev->color_layout(dev, s) && s.tiling && s.pitch && s.bytes && s.bytes <= kMaxBoBytes && !(s.align & (s.align - 1));
     if (!ok) s = {};
     return ok;
@@ -402,9 +402,14 @@ bool set_scanout(fb::FbDev* dev, uint64_t at, bool vsync) {
     return ok;
 }
 
-// The display reads rows of the screen's pitch
+bool screen_format(const fb::FbDev* dev, const SurfaceView& s) {
+    return s.fmt == abi::Fmt2d::kNative ? s.bpp == dev->bpp : gpu::fmt2d_same_layout(s.fmt, dev->fmt);
+}
+
+// The display reads rows of the screen's pitch and format
 bool flippable(const fb::FbDev* dev, const SurfaceView& s) {
-    return s.is_vram && dev->hw_set_scanout && s.stride * (s.bpp / 8u) == dev->pitch && s.height >= dev->height;
+    return s.is_vram && dev->hw_set_scanout && s.stride * (s.bpp / 8u) == dev->pitch && s.height >= dev->height &&
+           screen_format(dev, s);
 }
 
 bool valid_surface_bounds(const fb::FbDev* dev, const SurfaceView& s) {
@@ -482,7 +487,8 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::
         out->bpp      = dev->bpp;
         out->size     = static_cast<uint32_t>(dev->fb_bytes);
         out->vram_off = 0u;
-        out->tex_fmt  = 0u;
+        out->tex_fmt  = legacy_tex_fmt(dev->fmt);
+        out->fmt      = dev->fmt;
         out->mip_levels = 1u;
         out->is_vram  = dev->hw_present;
         return true;
@@ -499,8 +505,8 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::
     // need conversion or may be shown directly by a display engine.
     // A flippable VRAM scanout BO will be flushed directly by hw_set_scanout (with dead Z/S discard).
     const bool flip_defer = for_present && dev->pipe_raster_present && dev->hw_set_scanout &&
-                            bo->in_vram && dev->hw_present && !bo->color.tiling && bo->bpp == 32 &&
-                            bo->pitch == dev->pitch && bo->height >= dev->height;
+                            bo->in_vram && dev->hw_present && !bo->color.tiling &&
+                            (dev->bpp == 32 ? bo->bpp == 32 : gpu::fmt2d_same_layout(bo->fmt, dev->fmt)) && bo->pitch == dev->pitch && bo->height >= dev->height;
     out->raster_present = for_present && dev->pipe_raster_present && !flip_defer &&
                           !g_scanout &&
                           bo->pixels && !bo->color.tiling && bo->bpp == 32 &&
@@ -517,6 +523,7 @@ bool resolve_surface(fb::FbDev* dev, uint32_t handle, SurfaceView* out, gpusrv::
     out->size     = bo->size;
     out->vram_off = bo->vram_off;
     out->tex_fmt  = bo->tex_fmt;
+    out->fmt      = bo->fmt;
     out->mip_levels = bo->mip_levels;
     for (uint32_t k = 0; k + 1u < out->mip_levels; ++k) out->mip_rel[k] = bo->mip_rel[k];
     out->is_vram  = bo->in_vram && dev->hw_present;
@@ -734,7 +741,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     app_u(dev->width), app_s("x"), app_u(dev->height), app_s("x"), app_u(dev->bpp);
                     app_s(" pitch="), app_u(dev->pitch);
                     static const char* const kDepthFmts[] = {"rgb332", "xrgb1555", "rgb565", "rgb888", "xrgb8888"};
-                    app_s(" fmt="), app_s(kDepthFmts[__builtin_ctz(fb::depth_bit(dev->depth()))]);
+                    app_s(" fmt="), app_s(dev->fmt == abi::Fmt2d::kXbgr8888 ? "xbgr8888" : dev->fmt == abi::Fmt2d::kRgbx8888 ? "rgbx8888" : kDepthFmts[__builtin_ctz(fb::depth_bit(dev->depth()))]);
                     app_s(" depth="), app_u(dev->depth()), app_s(" depths=");
                     const char* sep = "";
                     for (uint32_t d : gpu::kDepths)

@@ -152,9 +152,14 @@ struct FbDev {
     uint32_t bpp = 32;  // bits per pixel of the screen, with fmt set by set_depth
     abi::Fmt2d fmt = abi::Fmt2d::kXrgb8888;
     uint32_t depths = kDepth32; // depths hw_set_mode takes (kDepth*)
-    bool set_depth(uint32_t depth) {
+    bool set_depth(uint32_t depth) { // keeps a format of set_format at its depth
         if (!depth_bit(depth)) return false;
-        fmt = gpu::depth_fmt(depth), bpp = depth_bpp(depth);
+        fmt = gpu::fmt_depth(fmt) == depth ? fmt : gpu::depth_fmt(depth), bpp = depth_bpp(depth);
+        return true;
+    }
+    bool set_format(abi::Fmt2d f) { // a screen format of another channel order: kXbgr8888
+        if (!gpu::fmt_depth(f)) return false;
+        fmt = f, bpp = gpu::fmt2d(f).bpp;
         return true;
     }
     uint32_t depth() const { return gpu::fmt_depth(fmt); }
