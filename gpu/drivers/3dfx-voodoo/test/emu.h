@@ -4,7 +4,8 @@
 //
 // From the specifications: command FIFO 0 in video memory, packets 0 to 3, the 2D fill and copy, the triangle setup with
 // 12.4 vertices, two texture units with their combine units and texel cache, the FBI colour path, fog table, alpha test,
-// depth, stencil and blending. It stands for the documented behaviour: interpolation and the level of detail are ideal.
+// depth, stencil and blending, colour, aux, 2D and desktop surfaces in tiled space. It stands for the documented
+// behaviour: interpolation and the level of detail are ideal.
 
 #pragma once
 
@@ -37,7 +38,8 @@ struct Card {
     uint32_t r3d[3][256] = {}; // FBI, TMU0, TMU1
     bool toggled[2] = {};           // texBaseAddr changed since the last nopCMD: the next one flushes the texel cache
     std::map<uint32_t, uint8_t> cache[2]; // bytes in the texel cache of each TMU
-    uint64_t triangles = 0, pixels = 0, fills = 0, blits = 0, fastfills = 0, bumps = 0, flushes = 0;
+    uint64_t triangles = 0, pixels = 0, fills = 0, blits = 0, fastfills = 0, bumps = 0, flushes = 0, tiled_px = 0;
+    uint32_t vid_cfg = 0, vid_start = 0, vid_stride = 0; // vidProcCfg, vidDesktopStartAddr, vidDesktopOverlayStride
 
     // combineMode of the VSA-100 as a Glide program may leave it: the extended combine on
     void reset() {
@@ -55,6 +57,9 @@ struct Card {
         if (off == 0x000) return 0x3f; // idle, the FIFO free
         if (off == 0x010) return misc0;
         if (off == 0x014) return misc1;
+        if (off == 0x05c) return vid_cfg;
+        if (off == 0x0e4) return vid_start;
+        if (off == 0x0e8) return vid_stride;
         if (off == 0x078) { // SCL and SDA in: the lines as the card and the monitor drive them
             const bool on = serial >> 18 & 1, scl = !on || serial >> 19 & 1, sda = (!on || serial >> 20 & 1) && ddc.line_sda();
             return (serial & ~(3u << 21)) | uint32_t{scl} << 21 | uint32_t{sda} << 22;
@@ -70,6 +75,9 @@ struct Card {
     void write(uint32_t off, uint32_t v) {
         if (off == 0x010) return (void)(misc0 = v);
         if (off == 0x014) return (void)(misc1 = v);
+        if (off == 0x05c) return (void)(vid_cfg = v);
+        if (off == 0x0e4) return (void)(vid_start = v);
+        if (off == 0x0e8) return (void)(vid_stride = v);
         if (off == 0x078) {
             serial = v;
             const bool on = v >> 18 & 1;
@@ -105,6 +113,41 @@ struct Card {
     void store(uint64_t at, uint32_t v, uint32_t n) {
         if (!inside(at, n)) return fail("write to %x outside of the memory", static_cast<uint32_t>(at));
         for (uint32_t i = 0; i < n; ++i) vram[at + i] = static_cast<uint8_t>(v >> 8 * i);
+    }
+
+    // --- tiled space (spec 17.3): rectilinear memory of 128 byte x 32 line tiles, each one 4 KiB page. The page of
+    // byte X of line Y is X / 128 + basepage + (Y / 32) * tilestride, inside it the line and the byte concatenate. ---
+    uint64_t tiled(const char* what, uint32_t base, uint32_t stride, uint64_t x, uint32_t y) {
+        char t[160];
+        if (base & 0xfff) snprintf(t, sizeof(t), "%s in tiles at %x: not on a page", what, base), error(t);
+        if (x >= uint64_t{stride} * 128) snprintf(t, sizeof(t), "%s: byte %u of a line beyond %u tiles", what, static_cast<uint32_t>(x), stride), error(t);
+        ++tiled_px;
+        return (uint64_t{base >> 12} + x / 128 + uint64_t{y / 32} * stride) << 12 | (y % 32) << 7 | x % 128;
+    }
+    // colBufferAddr / Stride (0x7b, 0x7c), auxBufferAddr / Stride (0x7d, 0x7e): [15] tiled, then [6:0] in tiles
+    void buffer_check(uint32_t reg, const char* what) {
+        const uint32_t a = F(reg), st = F(reg + 1), tiles = st & 0x8000;
+        char t[160];
+        if ((a & 15) || (!tiles && (st & 15)) || (tiles && (st & 0x7f80)) || (st & 0xffff4000))
+            snprintf(t, sizeof(t), "%s %x stride %x", what, a, st), error(t);
+    }
+    uint64_t buffer_at(uint32_t reg, uint32_t x, uint32_t y, uint32_t cpp, const char* what) {
+        const uint32_t base = F(reg) & 0x3fffff0, st = F(reg + 1);
+        if (st & 0x8000) return tiled(what, base, st & 0x7f, uint64_t{x} * cpp, y);
+        return base + uint64_t{y} * (st & 0x3fff) + uint64_t{x} * cpp;
+    }
+    // 2D srcBaseAddr / dstBaseAddr [31] tiled, then the stride of srcFormat / dstFormat [6:0] in tiles
+    uint64_t at2d(uint32_t base, uint32_t fmt, uint32_t x, uint32_t y, uint32_t cpp, const char* what) {
+        if (base >> 31) {
+            if ((base & 0x7f000000) || (fmt & 0x3f80)) fail("2D surface in tiles at %x format %x", base, fmt);
+            return tiled(what, base & 0xffffff, fmt & 0x7f, uint64_t{x} * cpp, y);
+        }
+        return base + uint64_t{y} * (fmt & 0x3fff) + uint64_t{x} * cpp;
+    }
+    // The pixel of the desktop the display shows: vidProcCfg [24] desktop in tiles, stride [14:0] in bytes or tiles
+    uint32_t shown(uint32_t x, uint32_t y, uint32_t cpp) {
+        const uint32_t st = vid_stride & 0x7fff;
+        return load(vid_cfg >> 24 & 1 ? tiled("desktop", vid_start, st, uint64_t{x} * cpp, y) : vid_start + uint64_t{y} * st + uint64_t{x} * cpp, cpp);
     }
 
     // --- command FIFO: packets of whole batches ---
@@ -195,8 +238,8 @@ struct Card {
         const uint32_t op = cmd & 15;
         if (op == 0) return;
         if ((cmd >> 24) != 0xcc) fail("ROP %x", cmd >> 24);
-        const uint32_t dfmt = r2d[5], dbase = r2d[4], cpp = cpp_of(dfmt), pitch = dfmt & 0x3fff;
-        if (!cpp || (dbase & 15)) return fail("destination %x format %x", dbase, dfmt);
+        const uint32_t dfmt = r2d[5], dbase = r2d[4], cpp = cpp_of(dfmt);
+        if (!cpp || (!(dbase >> 31) && (dbase & 15))) return fail("destination %x format %x", dbase, dfmt);
         const uint32_t w = r2d[0x1a] & 0x1fff, h = r2d[0x1a] >> 16 & 0x1fff, dx = r2d[0x1b] & 0x1fff, dy = r2d[0x1b] >> 16 & 0x1fff;
         const uint32_t cx0 = r2d[2] & 0xfff, cy0 = r2d[2] >> 16 & 0xfff, cx1 = r2d[3] & 0xfff, cy1 = r2d[3] >> 16 & 0xfff;
         auto clipped = [&](uint32_t x, uint32_t y) { return x < cx0 || x >= cx1 || y < cy0 || y >= cy1; };
@@ -204,13 +247,13 @@ struct Card {
             ++fills;
             for (uint32_t y = dy; y < dy + h; ++y)
                 for (uint32_t x = dx; x < dx + w; ++x)
-                    if (!clipped(x, y)) store(dbase + uint64_t{y} * pitch + uint64_t{x} * cpp, r2d[0x19], cpp);
+                    if (!clipped(x, y)) store(at2d(dbase, dfmt, x, y, cpp, "2D destination"), r2d[0x19], cpp);
             return;
         }
         if (op != 1) return fail("2D command %u", op);
         ++blits;
-        const uint32_t sfmt = r2d[0x15], sbase = r2d[13], spitch = sfmt & 0x3fff;
-        if (cpp_of(sfmt) != cpp || (sbase & 15)) return fail("source %x format %x", sbase, sfmt);
+        const uint32_t sfmt = r2d[0x15], sbase = r2d[13];
+        if (cpp_of(sfmt) != cpp || (!(sbase >> 31) && (sbase & 15))) return fail("source %x format %x", sbase, sfmt);
         const bool xrl = cmd & 1u << 14, ybt = cmd & 1u << 15;
         const uint32_t s0x = r2d[0x17] & 0x1fff, s0y = r2d[0x17] >> 16 & 0x1fff; // srcXY
         // pixel by pixel in the order of the directions: a wrong one shows on overlapping copies
@@ -219,14 +262,14 @@ struct Card {
                 const uint32_t ox = xrl ? -i : i, oy = ybt ? -j : j;
                 const uint32_t x = dx + ox, y = dy + oy, a = s0x + ox, b = s0y + oy;
                 if (x > 0x1fff || y > 0x1fff || a > 0x1fff || b > 0x1fff) return fail("copy beyond the coordinates");
-                if (!clipped(x, y)) store(dbase + uint64_t{y} * pitch + uint64_t{x} * cpp, load(sbase + uint64_t{b} * spitch + uint64_t{a} * cpp, cpp), cpp);
+                if (!clipped(x, y)) store(at2d(dbase, dfmt, x, y, cpp, "2D destination"), load(at2d(sbase, sfmt, a, b, cpp, "2D source"), cpp), cpp);
             }
     }
 
     // --- 3D: fastfillCMD ---
     uint32_t color_cpp() const { return vsa() && (r3d[0][0x78] & 3) == 2 ? 4 : 2; }
     void target_check() {
-        if ((F(0x7b) & 15) || (F(0x7c) & 15) || (F(0x7c) & 0x8000)) fail("colour buffer %x stride %x", F(0x7b), F(0x7c));
+        buffer_check(0x7b, "colour buffer");
         if (vsa() && (F(0x78) & ~(3u | 0x1e0000u))) fail("renderMode %x", F(0x78));
         if (vsa() && (F(0x80) || F(0x81))) fail("secondary clip rectangle %x %x", F(0x80), F(0x81));
     }
@@ -248,7 +291,7 @@ struct Card {
             for (uint32_t x = x0; x < x1; ++x) put_color(x, y, v, cpp);
     }
     void put_color(uint32_t x, uint32_t y, uint32_t v, uint32_t cpp) {
-        const uint64_t at = (F(0x7b) & 0x3fffff0) + uint64_t{y} * (F(0x7c) & 0x3fff) + uint64_t{x} * cpp;
+        const uint64_t at = buffer_at(0x7b, x, y, cpp, "colour buffer");
         // the channel write enables of renderMode, assumed to work at 16 bpp too (Glide sets them alike)
         const uint32_t m = channel_masks();
         const uint32_t keep = cpp == 4 ? (m & 1 ? 0 : 0xff0000u) | (m & 2 ? 0 : 0xff00u) | (m & 4 ? 0 : 0xffu) | (m & 8 ? 0 : 0xff000000u)
@@ -371,6 +414,7 @@ struct Card {
         else for (uint32_t i = 9; i <= l; ++i) off -= static_cast<int64_t>(texels(i));
         if (fmt == 15 && !vsa()) fail("ARGB8888 textures on this chip");
         if (big && !vsa()) fail("tBig on this chip");
+        if (R[0xc3] & 1) fail("texture in tiles: the spec leaves the packing of its levels open");
         const uint64_t base = (R[0xc3] & 0xfffff0) | (vsa() && (R[0xc3] & 2) ? 0x1000000u : 0u);
         const int64_t at = static_cast<int64_t>(base) + (off + int64_t{y} * w + x) * cpp;
         if (at < 0 || !inside(static_cast<uint64_t>(at), cpp)) return fail("texel at %x outside of the memory", static_cast<uint32_t>(at)), Color{};
@@ -539,8 +583,8 @@ struct Card {
         const bool depth = fbz & 16, z24 = cpp == 4, stencil = vsa() && (F(0x79) & 1u << 24);
         if (depth || stencil) {
             if (stencil && (!z24 || !depth)) fail("stencil without the aux buffer");
-            if ((F(0x7d) & 15) || (F(0x7e) & 15) || (F(0x7e) & 0x8000)) fail("aux buffer %x stride %x", F(0x7d), F(0x7e));
-            const uint64_t at = (F(0x7d) & 0x3fffff0) + uint64_t{static_cast<uint32_t>(y)} * (F(0x7e) & 0x3fff) + uint64_t{static_cast<uint32_t>(x)} * cpp;
+            buffer_check(0x7d, "aux buffer");
+            const uint64_t at = buffer_at(0x7d, static_cast<uint32_t>(x), static_cast<uint32_t>(y), cpp, "aux buffer");
             const uint32_t old = load(at, cpp), max = z24 ? 0xffffff : 0xffff, oz = old & max, os = z24 ? old >> 24 : 0;
             const double zc = std::clamp(z, 0.0, static_cast<double>(max));
             const auto nz = static_cast<uint32_t>(zc);
@@ -555,7 +599,7 @@ struct Card {
         }
 
         if (!(fbz & 1u << 9)) return;
-        const uint64_t cat = (F(0x7b) & 0x3fffff0) + uint64_t{static_cast<uint32_t>(y)} * (F(0x7c) & 0x3fff) + uint64_t{static_cast<uint32_t>(x)} * cpp;
+        const uint64_t cat = buffer_at(0x7b, static_cast<uint32_t>(x), static_cast<uint32_t>(y), cpp, "colour buffer");
         const uint32_t dv = load(cat, cpp);
         const Color d = cpp == 4 ? unpack(dv) : Color{{(dv >> 11) / 31.0, (dv >> 5 & 63) / 63.0, (dv & 31) / 31.0, 1}};
         if (am & 16) {

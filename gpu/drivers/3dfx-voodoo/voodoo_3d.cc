@@ -1,4 +1,5 @@
-// 3dfx Voodoo Banshee, Voodoo3 and VSA-100 3D engine: triangles of the shared T&L layer, clears, textures and blits
+// 3dfx Voodoo Banshee, Voodoo3 and VSA-100 3D engine: triangles of the shared T&L layer, clears, textures and blits;
+// colour and depth buffers in tiles by default
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -19,20 +20,41 @@ constexpr uint32_t kMaxWritten = 64;
 // Room for every register of a draw: two dwords each, the fog table and the texel cache flush
 constexpr uint32_t kStateDw = 2 * (25 + 2 * 6 + kFogTableRegs) + 2 * 6 * 2 + 2;
 
-// A linear surface: pixel (0, 0) and the row pitch in bytes
+// A surface: pixel (0, 0) and the bytes of a row, in tiles the first page and a multiple of 128
 struct Surf {
     uint64_t off = 0;
     uint32_t stride = 0, cpp = 0, width = 0, height = 0;
+    bool tiled = false;
+    uint64_t bytes() const { return tiled ? tile_bytes(stride / kTileX, height) : uint64_t{height - 1u} * stride + uint64_t{width} * cpp; }
+    uint32_t reg_stride() const { return tiled ? kBufferTiled | stride / kTileX : stride; } // colBufferStride, auxBufferStride
+    Plane plane() const { return {off, stride, tiled}; }
 };
 
 uint32_t addr_limit(const VoodooDev* d) { return is_vsa(d) ? kBufferAddrMask : 0xffffffu; }
 
-bool surface_of(const VoodooDev* d, const pipe::Surface& s, Surf& o) {
-    if (!s.valid() || s.tiling || s.samples > 1 || s.driver_zs) return false;
+// Depth in tiles of a texture or buffer at vram of size bytes
+bool zs_surf(const VoodooDev* d, PipeFmt f, uint32_t w, uint32_t h, uint64_t vram, uint64_t size, Surf& o) {
+    const uint64_t need = zs_bytes(f, is_vsa(d), w, h);
+    if (!need || size < need) return false;
+    o.cpp = pipe::fmt_info(f).bytes, o.width = w, o.height = h, o.tiled = true;
+    o.off = zs_base(vram), o.stride = tile_stride(w, o.cpp) * kTileX;
+    return true;
+}
+
+// tiles: also depth in tiles, which only the 3D engine and the CPU address
+bool surface_of(const VoodooDev* d, const pipe::Surface& s, Surf& o, bool tiles = true) {
+    if (!s.valid() || s.samples > 1) return false;
     o.cpp = pipe::fmt_info(s.fmt).bytes, o.width = s.width, o.height = s.height;
-    if (s.pitch) {
+    if (s.tiling) { // a colour buffer of color_layout
+        if (s.tiling != kTiling || s.pitch % kTileX || s.pitch / kTileX > kMaxTileStride || (s.mem.vram & (kTilePage - 1u))) return false;
+        o.off = s.mem.vram, o.stride = s.pitch, o.tiled = true;
+        if (o.bytes() > s.mem.size) return false;
+    } else if (s.driver_zs || (!s.pitch && pipe::fmt_info(s.fmt).kind == pipe::kDepth)) {
+        const uint32_t w = s.driver_zs ? s.width : s.tex_width, h = s.driver_zs ? s.height : s.tex_height;
+        if (!tiles || s.level || s.layer || !zs_surf(d, s.fmt, w, h, s.mem.vram, s.mem.size, o)) return false;
+    } else if (s.pitch) {
         o.off = s.mem.vram, o.stride = s.pitch;
-    } else { // a level of a texture in our layout
+    } else { // a level of a texture in the layout of the TMUs
         pipe::Texture t;
         t.target = s.target, t.fmt = s.fmt, t.width = s.tex_width, t.height = s.tex_height, t.levels = s.levels, t.depth = 1;
         LevelGeom g;
@@ -42,22 +64,22 @@ bool surface_of(const VoodooDev* d, const pipe::Surface& s, Surf& o) {
         if (g.rep_x != 1 || g.rep_y != 1) return false; // stretched levels: only the texture uploads replicate texels
         o.off = s.mem.vram + g.off, o.stride = g.width * o.cpp;
     }
-    return o.width && o.height && o.off + uint64_t{o.height - 1u} * o.stride + uint64_t{o.width} * o.cpp <= d->base.vram_bytes;
+    return o.width && o.height && o.off + o.bytes() <= d->base.vram_bytes;
 }
 
-// Colour and aux buffers of the 3D engine: 16 byte aligned base and stride
+// Colour and aux buffers of the 3D engine: 16 byte aligned base and stride, in tiles a page
 bool target_of(const VoodooDev* d, const pipe::Surface& s, Surf& o) {
-    return surface_of(d, s, o) && !(o.off & 15u) && !(o.stride & 15u) && o.stride <= kBufferStrideMask && o.off <= addr_limit(d) &&
+    return surface_of(d, s, o) && !(o.off & 15u) && !(o.stride & 15u) && (o.tiled || o.stride <= kBufferStrideMask) && o.off <= addr_limit(d) &&
            o.width <= 2048 && o.height <= 2048;
 }
 
 bool render_fmt(const VoodooDev* d, PipeFmt f) { return f == PipeFmt::kB5G6R5Unorm || (is_vsa(d) && f == PipeFmt::kB8G8R8A8Unorm); }
-bool depth_fmt(const VoodooDev* d, PipeFmt f) { return f == PipeFmt::kZ16Unorm || (is_vsa(d) && f == PipeFmt::kZ24UnormS8Uint); }
+bool depth_fmt(const VoodooDev* d, PipeFmt f) { return zs_fmt(f, is_vsa(d)); }
 
 // Sampled textures: the layout and a format of the TMUs
 bool sampled(const VoodooDev* d, const pipe::Texture& t) {
     TexLayout l;
-    return t.driver_layout && tex_layout(t, is_vsa(d), l) && t.mem.size >= l.size;
+    return t.driver_layout && !t.tiling && tex_layout(t, is_vsa(d), l) && t.mem.size >= l.size;
 }
 
 // --- register writes through the shadow of the last values sent ---
@@ -131,10 +153,10 @@ bool prepare_uncached(VoodooDev* d, const pipe::State& st, bool fill, Draw3d& p,
     pipe::Rect r;
     if (!clip_rect(st, w, h, r)) return false;
     p.clip_lr = r.x << 16 | (r.x + r.w), p.clip_bt = r.y << 16 | (r.y + r.h);
-    p.col_addr = static_cast<uint32_t>(main.off), p.col_stride = main.stride;
-    p.aux_addr = static_cast<uint32_t>(has_z ? zs.off : main.off), p.aux_stride = has_z ? zs.stride : main.stride;
-    if (has_color) p.target_off = cs.off, p.target_bytes = uint64_t{cs.height} * cs.stride;
-    if (has_z) p.aux_off = zs.off, p.aux_bytes = uint64_t{zs.height} * zs.stride;
+    p.col_addr = static_cast<uint32_t>(main.off), p.col_stride = main.reg_stride();
+    p.aux_addr = static_cast<uint32_t>(has_z ? zs.off : main.off), p.aux_stride = has_z ? zs.reg_stride() : main.reg_stride();
+    if (has_color) p.target_off = cs.off, p.target_bytes = cs.bytes();
+    if (has_z) p.aux_off = zs.off, p.aux_bytes = zs.bytes();
 
     uint32_t units = tnl::tex_units(st);
     for (uint32_t n = units; n; n &= n - 1) {
@@ -305,7 +327,7 @@ bool drawable(const tnl::Batch& b, uint32_t i) {
 bool fastfill(VoodooDev* d, const Surf& s, const pipe::Rect& r, uint32_t color1, uint32_t rm_masks) {
     Regs g{d, {}, 0};
     g.put(kFbi, kColBufferAddr, static_cast<uint32_t>(s.off));
-    g.put(kFbi, kColBufferStride, s.stride);
+    g.put(kFbi, kColBufferStride, s.reg_stride());
     g.put(kFbi, kFbzMode, kFbzClip | kFbzRgbMask);
     g.put(kFbi, kClipLeftRight, r.x << 16 | (r.x + r.w));
     g.put(kFbi, kClipBottomTop, r.y << 16 | (r.y + r.h));
@@ -318,7 +340,7 @@ bool fastfill(VoodooDev* d, const Surf& s, const pipe::Rect& r, uint32_t color1,
     }
     g.raw(pkt1(kFastfillCmd, 1), kFastfillNoDither);
     if (!g.send()) return false;
-    note_written(d, s.off, uint64_t{s.height} * s.stride);
+    note_written(d, s.off, s.bytes());
     return true;
 }
 
@@ -447,15 +469,21 @@ bool vd_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
 namespace {
 
 uint64_t vd_pipe_tex_size(FbDev* self, const pipe::Texture& t) {
+    const bool vsa = is_vsa(dev_of(self));
     LevelGeom g;
     uint32_t cpp;
     uint64_t size;
-    return tex_geom(t, is_vsa(dev_of(self)), 0, g, cpp, size) ? size : 0;
+    return tex_geom(t, vsa, 0, g, cpp, size) ? size : zs_texture(t, vsa);
 }
 
-// Rows of a level through the aperture: stretched levels repeat each texel rep_x times and each row rep_y times
+// Rows of a level through the aperture: stretched levels repeat each texel rep_x times and each row rep_y times; depth in tiles
 bool tex_rows(VoodooDev* d, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t* data,
               bool write) {
+    if (t.driver_zs || (t.driver_layout && pipe::fmt_info(t.fmt).kind == pipe::kDepth)) {
+        Surf z;
+        if (level || layer || x + w > t.width || y + h > t.height || !zs_surf(d, t.fmt, t.width, t.height, t.mem.vram, t.mem.size, z)) return false;
+        return tiled_rows(d, z.off, z.stride / kTileX, z.cpp, {x, y, w, h}, data, w * z.cpp, write);
+    }
     LevelGeom g;
     uint32_t cpp;
     uint64_t size;
@@ -468,29 +496,7 @@ bool tex_rows(VoodooDev* d, const pipe::Texture& t, uint32_t level, uint32_t lay
         for (uint32_t ry = 0; ry < (write ? g.rep_y : 1u); ++ry) {
             volatile uint8_t* dst = base + size_t{(y + row) * g.rep_y + ry} * stride + size_t{x} * g.rep_x * cpp;
             for (uint32_t i = 0; i < w; ++i)
-                for (uint32_t rx = 0; rx < (write ? g.rep_x : 1u); ++rx) {
-                    volatile uint8_t* px = dst + (size_t{i} * g.rep_x + rx) * cpp;
-                    const uint8_t* src = line + size_t{i} * cpp;
-                    if (cpp == 2) {
-                        uint16_t v;
-                        if (write) {
-                            __builtin_memcpy(&v, src, 2);
-                            *reinterpret_cast<volatile uint16_t*>(px) = v;
-                        } else {
-                            v = *reinterpret_cast<volatile uint16_t*>(px);
-                            __builtin_memcpy(line + size_t{i} * cpp, &v, 2);
-                        }
-                    } else {
-                        uint32_t v;
-                        if (write) {
-                            __builtin_memcpy(&v, src, 4);
-                            *reinterpret_cast<volatile uint32_t*>(px) = v;
-                        } else {
-                            v = *reinterpret_cast<volatile uint32_t*>(px);
-                            __builtin_memcpy(line + size_t{i} * cpp, &v, 4);
-                        }
-                    }
-                }
+                for (uint32_t rx = 0; rx < (write ? g.rep_x : 1u); ++rx) px_io(dst + (size_t{i} * g.rep_x + rx) * cpp, line + size_t{i} * cpp, cpp, write);
         }
     }
     return true;
@@ -516,11 +522,13 @@ bool vd_pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, co
                   bool mirror_x, bool mirror_y) {
     VoodooDev* d = dev_of(self);
     Surf dst, src;
-    if (!surface_of(d, ds, dst) || !surface_of(d, ss, src)) return pipe_decline(*self, "blit: surface");
+    // depth in tiles: gpu-srv copies it through pipe_tex_read and pipe_tex_write
+    if (!surface_of(d, ds, dst, false) || !surface_of(d, ss, src, false)) return pipe_decline(*self, "blit: surface");
     if (!mirror_x && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h && dst.cpp <= 4 && dst.cpp != 3) {
-        if (copy_2d(d, dst.off, dst.stride, dr.x, dr.y, src.off, src.stride, sr.x, sr.y, sr.w, sr.h, dst.cpp, mirror_y)) return true;
+        if (copy_2d(d, dst.plane(), dr.x, dr.y, src.plane(), sr.x, sr.y, sr.w, sr.h, dst.cpp, mirror_y)) return true;
         return pipe_decline(*self, "blit: 2D engine limits");
     }
+    if (src.tiled) return pipe_decline(*self, "blit: scaled from tiles"); // the TMUs read textures of their own layout
     const uint32_t tw = src.stride / src.cpp, max = is_vsa(d) ? 2048u : 256u;
     uint32_t th = tw >> kMaxAspect ? tw >> kMaxAspect : 1u;
     while (th < src.height) th <<= 1;
@@ -600,6 +608,7 @@ void init_pipe(VoodooDev* d) {
     b.pipe_caps = vd_pipe_caps, b.pipe_fmt_caps = vd_pipe_fmt_caps;
     b.pipe_tex_size = vd_pipe_tex_size, b.pipe_tex_write = vd_pipe_tex_write, b.pipe_tex_read = vd_pipe_tex_read;
     b.pipe_clear = vd_pipe_clear, b.pipe_blit = vd_pipe_blit, b.draw_tris = vd_draw_tris;
+    init_tiles(d);
     // vertices are 12.4 fixed point: within -2048 and 2048 with a margin for the setup rounding
     b.tnl_coord_min = -2047.0f, b.tnl_coord_max = 2047.0f;
 }

@@ -111,6 +111,8 @@ void dac_write(ImpactDev*, uint8_t idx, uint8_t v) { g.dac.push_back({idx, v}); 
 void rss_init(ImpactDev*) { ++g.rss_inits, g.ops.push_back("rss_init"); }
 void slots_sync(ImpactDev*) { g.ops.push_back("slots_sync"); }
 bool slots_reset(ImpactDev*) { return g.ops.push_back("slots_reset"), true; }
+bool ge_screenres(ImpactDev*) { return true; } // a board without the GE
+bool ge_x_ctx(ImpactDev*) { return true; }
 void did_layout(ImpactDev* d, uint32_t h) {
     g.did_layouts.push_back(h);
     d->did_frame[0] = 0x111, d->did_frame[1] = 0x222;

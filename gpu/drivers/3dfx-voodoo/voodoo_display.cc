@@ -119,7 +119,7 @@ bool vd_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) {
     w32(d->mmio, kVgaInit0, kVgaInit0Ext | kVgaInit0Wake3c3 | kVgaInit0Clut8 | kVgaInit0NoFetch);
     io.screen_off(false);
 
-    d->doubled = twice, d->scanout_off = 0;
+    d->doubled = twice, d->scanout_off = 0, d->shown_tiled = false;
     d->base.width = width, d->base.height = height, d->base.pitch = pitch;
     (void)self->set_depth(depth);
     d->base.fb_bytes = size_t{pitch} * height;
@@ -131,20 +131,32 @@ bool vd_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) {
     return true;
 }
 
-// The start address is taken at the next frame; with vsync the write waits for the retrace
-bool vd_set_scanout(FbDev* self, uint32_t off, bool vsync) {
-    VoodooDev* d = dev_of(self);
-    if (off >= d->base.vram_bytes || off > 0xffffffu) return false;
+namespace {
+
+// The start address is taken at the next frame; with vsync the write waits for the retrace. tiles: 0 for linear rows of
+// the screen's pitch, else the tile stride of a page aligned buffer in tiles.
+bool scanout(VoodooDev* d, uint32_t off, uint32_t tiles, bool vsync) {
+    if (off >= d->base.vram_bytes || off > 0xffffffu || tiles > 0x7fffu || (tiles && (off & (kTilePage - 1u)))) return false;
     if (vsync) {
-        vd_wait_idle(self);
+        vd_wait_idle(&d->base);
         if (d->vga.ok()) d->vga.wait_vretrace();
     } else {
-        vd_flush(self);
+        vd_flush(&d->base);
+    }
+    if (tiles || d->shown_tiled) {
+        w32(d->mmio, kVidDesktopOverlayStride, (r32(d->mmio, kVidDesktopOverlayStride) & ~0x7fffu) | (tiles ? tiles : d->base.pitch));
+        d->vidproc = tiles ? d->vidproc | kVidProcDeskTiled : d->vidproc & ~kVidProcDeskTiled;
+        w32(d->mmio, kVidProcCfg, d->vidproc);
     }
     w32(d->mmio, kVidDesktopStartAddr, off);
-    d->scanout_off = off;
+    d->scanout_off = off, d->shown_tiled = tiles != 0;
     return true;
 }
+
+} // namespace
+
+bool vd_set_scanout(FbDev* self, uint32_t off, bool vsync) { return scanout(dev_of(self), off, 0, vsync); }
+bool show_tiled(VoodooDev* d, uint32_t off, uint32_t tiles, bool vsync) { return tiles && scanout(d, off, tiles, vsync); }
 
 // X11 cursor mode: per 64 pixels 8 bytes of mask, then 8 of the colour select, leftmost pixel in bit 7
 bool vd_cursor_set(FbDev* self, const uint32_t* argb, uint32_t hot_x, uint32_t hot_y) {

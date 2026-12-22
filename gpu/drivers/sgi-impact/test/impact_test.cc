@@ -1,5 +1,5 @@
 // Host test of the IMPACT driver: what it sends to a model of the board gives the pictures and memory the 2D hooks,
-// transfers, slots, cursor and scanout promise
+// transfers, slots, cursor and scanout promise; with the geometry engine: its bring-up, contexts and 3D pictures
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -14,6 +14,8 @@
 #include "drivers/sgi-impact/impact_mode.cc"
 #include "drivers/sgi-impact/impact_vfc.cc"
 #include "drivers/sgi-impact/impact_ddc.cc"
+#include "drivers/sgi-impact/impact_ge.cc"
+#include "drivers/sgi-impact/impact_3d.cc"
 #include "drivers/sgi-impact/test/emu.h"
 #include "drivers/sgi-impact/test/pcf8584.h"
 #include "drivers/common/test/fixed_driver.h"
@@ -31,6 +33,11 @@ static std::vector<uint8_t> g_host;           // FbDev::pixels
 static std::deque<std::vector<uint8_t>> g_dma; // contiguous DMA memory
 static uint64_t g_clock, g_next_pa;
 static std::vector<std::string> g_faults;
+// Microcode of the GE board: the IRIX files when found (IMPACT_UCODE, else the IRIX tree under ~/src/sgi), else synthetic
+static std::vector<uint8_t> g_uc_hq, g_uc_ge, g_uc_u;
+static std::string g_ucode_from;
+static std::vector<std::string> g_ge_log;
+static uint32_t g_credit;
 
 namespace fb::impact {
 uint32_t r32(uintptr_t, uint32_t off) { return g_emu.r32(off); }
@@ -55,6 +62,11 @@ void fault(ImpactDev* d, const char* what) {
     d->hung = true;
     g_faults.push_back(what);
 }
+bool ge_files_load(ImpactDev*, const char*, GeFiles& f) {
+    if (g_uc_hq.empty()) return false;
+    return f.hq.append(g_uc_hq.data(), g_uc_hq.size()) && f.ge.append(g_uc_ge.data(), g_uc_ge.size()) && f.u.append(g_uc_u.data(), g_uc_u.size());
+}
+void ge_log(ImpactDev*, const char* what, uint32_t v) { g_ge_log.push_back(std::string(what) + " " + std::to_string(v)); }
 } // namespace fb::impact
 
 namespace {
@@ -64,7 +76,46 @@ namespace im = fb::impact;
 
 constexpr uint32_t kHost = 16u << 20;
 
-void open_board(uint8_t cfg = 0x62, uint8_t clk = 0x00) {
+// The platform side of the Octane bring-up: the link reset resets the GE part of the model
+const im::GeHost g_ge_host = [] {
+    im::GeHost h;
+    h.link_reset = [](void*) { return g_emu.ge.link_reset(), true; };
+    h.flow_setup = [](void*) { g_credit = 0x80; };
+    h.flow_attach = [](void*, uint32_t c) { g_credit = c; };
+    h.flow_detach = [](void*) { return g_credit; };
+    h.vec[0] = 0x31, h.vec[1] = 0x32, h.vec[2] = 0x33, h.vec[3] = 0x34;
+    return h;
+}();
+
+bool read_file(const std::string& path, std::vector<uint8_t>& out) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    out.clear();
+    uint8_t b[65536];
+    for (size_t n; (n = fread(b, 1, sizeof(b), f)) > 0;) out.insert(out.end(), b, b + n);
+    fclose(f);
+    return true;
+}
+
+// The _revB_HQ4 set of board class 3 (Maximum Impact): IRIX files or random words with the .u fields the driver reads
+void load_ucode() {
+    const char* env = getenv("IMPACT_UCODE");
+    const char* home = getenv("HOME");
+    const std::string dir = env ? env : std::string(home ? home : "") + "/src/sgi/irix6.5.22instToolsOverlays1of3Nov2003/OUT2/usr/gfx/ucode";
+    if (read_file(dir + "/hq3_revB_HQ4.bin", g_uc_hq) && read_file(dir + "/ge11_revB_HQ4.bin", g_uc_ge) && read_file(dir + "/MGRAS/hq3_revB_HQ4.u", g_uc_u)) {
+        g_ucode_from = dir;
+        return;
+    }
+    g_uc_hq.resize(im::kHq3Bytes), g_uc_ge.resize(im::kGe11Bytes), g_uc_u.resize(0xe000);
+    for (auto* v : {&g_uc_hq, &g_uc_ge, &g_uc_u})
+        for (uint8_t& b : *v) b = static_cast<uint8_t>(rnd(256));
+    auto put = [](uint32_t off, uint32_t val) { emu::Impact::put_be32(&g_uc_u[off], val); };
+    put(0x380, 0xb27), put(0x384, 0x1853), put(0x49c, 0xb26), put(0x100, 0x284);
+    g_ucode_from = "synthetic";
+}
+
+bool g_with_ge = false; // the default board of the tests: with the geometry engine
+void open_board(uint8_t cfg = 0x62, uint8_t clk = 0x00, bool ge = g_with_ge) {
     g_emu = emu::Impact{};
     g_emu.cfg = cfg, g_emu.clk = clk, g_emu.monitor = 0x10;
     g_emu.rss_count = (cfg & 3) == 2 ? 2 : 1;
@@ -81,9 +132,18 @@ void open_board(uint8_t cfg = 0x62, uint8_t clk = 0x00) {
     d.cfifo = d.chip->cfifo, d.cfifo_hw = d.chip->fifo_val[0], d.dma_flag_ok = true;
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_host.data()), d.base.vram_bytes = kHost;
     d.base.mode_missing = on_missing;
+    if (ge) {
+        d.ge_host = &g_ge_host;
+        g_emu.ge.hq_img = g_uc_hq, g_emu.ge.ge_img = g_uc_ge, g_emu.ge.u_img = g_uc_u, g_emu.ge.num_ge = cfg & 3;
+    }
     check(im::dma_alloc(&d, abi::kDmaAllocMaxPages * 4096u, d.pool) && im::board_start(&d), "board start");
-    g_rig.name = "IMPACT", g_rig.dev = &d.base, g_rig.vram = &g_host;
+    g_rig.name = ge ? "IMPACT GE" : "IMPACT", g_rig.dev = &d.base, g_rig.vram = &g_host;
     g_rig.open = [] { open_board(); };
+    g_rig.tiled_color = ge, g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm};
+    g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ24UnormS8Uint; };
+    // the GE's single-precision viewport transform moves vertices by up to 1e-4 pixels: steep depth slopes then differ
+    g_rig.z24_tolerance = ge ? 64 : 8;
+    if (d.base.pipe_caps) d.base.pipe_caps(&d.base, g_rig.caps);
     g_rig.finish = [] {
         g_impact.base.hw_wait_idle(&g_impact.base);
         check(!g_impact.hung && g_faults.empty(), "%s: board hung (%s)", g_where.c_str(), g_faults.empty() ? "" : g_faults[0].c_str());
@@ -240,14 +300,165 @@ void test_color(uint32_t rounds) {
     }
 }
 
+// The Octane bring-up of the IRIX microcode: both GEs run, the idle context and then the X context are in, the X
+// role's texmode1 list went out, the staging pool's table is installed again; 2D on the board as before
+void test_ge_start() {
+    open_board(0x62, 0x00, true);
+    g_where = "GE start (" + g_ucode_from + ")";
+    const im::Ge* g = im::ge_of(&g_impact);
+    check(g && g->up && g_emu.ge.running() && g_emu.ge.started, "%s: GE up", g_where.c_str());
+    check(g && g->cur == &g->x && g_emu.ge.cur == g->ctx_base + g->ctx_size && !g_emu.ge.texmode_due, "%s: X context in", g_where.c_str());
+    check(g_impact.flow_active && g_impact.cfifo == 0x120400 && g_emu.tbl[0].max == abi::kDmaAllocMaxPages, "%s: user port and pool table", g_where.c_str());
+    check(g_impact.base.draw_tris && g_impact.base.pipe_clear && g_impact.base.pipe_zs_size, "%s: 3D hooks", g_where.c_str());
+    // without the platform's services or the microcode: the PROM-booted board, 2D only
+    open_board(0x62, 0x00, false);
+    check(!g_impact.base.draw_tris && !g_emu.ge.running(), "no GE without the platform services");
+    std::vector<uint8_t> keep;
+    keep.swap(g_uc_hq);
+    open_board(0x62, 0x00, true);
+    check(!g_impact.base.draw_tris && !g_emu.ge.running(), "no GE without microcode");
+    keep.swap(g_uc_hq);
+}
+
+// A mode set on the GE board: the X role, the GE screen height (em_screenres) per GE
+void test_ge_mode() {
+    open_board(0x62, 0x00, true);
+    g_where = "GE mode set";
+    fb::FbDev& b = g_impact.base;
+    check(b.hw_set_mode(&b, 1024, 768, 32) && g_emu.ge.screenres == 767, "%s: screen height %u", g_where.c_str(), g_emu.ge.screenres);
+}
+
+// Random untextured scenes through draw_tris and pipe_clear against the software pipe. The driver has no depth readback
+// yet (GE pixel path): depth and stencil come from the model's Z buffer under the target.
+void test_ge_pictures(uint32_t rounds) {
+    g_rig.open();
+    if (!check(dev()->draw_tris && dev()->pipe_clear, "%s: 3D hooks", g_rig.name.c_str())) return;
+    const abi::PipeCaps& caps = g_rig.caps;
+    Totals t;
+    auto f = std::make_unique<P::Fixed>();
+    for (uint32_t round = 0; round < rounds; ++round) {
+        g_where = g_rig.name + ", scene " + std::to_string(round);
+        std::unique_ptr<P::State> st(new_state(*f));
+        *f = {};
+        st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, kDepthAt);
+        check(st->zs.driver_zs, "%s: depth in the board Z buffer", g_where.c_str());
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks;
+        rand4(c.color, 0, 1), c.depth = frnd(0.4f, 1), c.stencil = static_cast<uint8_t>(rnd(256));
+        bool ok = clear_both(*st, c);
+        if (one_in(3)) {
+            c.mask &= ~abi::kPipeClearNoMasks, c.color[0] = frnd(0, 1), c.depth = frnd(0.4f, 1), c.stencil = static_cast<uint8_t>(rnd(256));
+            st->scissor_en = true, st->scissor = {rnd(kW - 20), rnd(kH - 20), 20 + rnd(200), 20 + rnd(150)};
+            st->blend[0].color_mask = static_cast<uint8_t>(rnd(16)), st->ds.depth_write = rnd(2), st->ds.front.writemask = static_cast<uint8_t>(rnd(256));
+            ok &= clear_both(*st, c);
+            st->blend[0].color_mask = 15, st->ds.front.writemask = 255, st->scissor_en = false;
+        }
+        const bool sum = false; // the screen-space path adds the secondary colour per vertex (noted)
+        if (one_in(3)) f->alpha_func = static_cast<PipeCompare>(rnd(8));
+        const uint32_t ref = f->alpha_func == PipeCompare::kEqual || f->alpha_func == PipeCompare::kNotEqual ? rnd(2) * 255 : rnd(256);
+        f->alpha_ref = static_cast<float>(ref) / 255;
+        P::Blend& b = st->blend[0];
+        const bool logic = one_in(4);
+        if (logic) {
+            b.logic = true, b.logic_op = static_cast<abi::PipeLogicOp>(rnd(16));
+        } else if (rnd(2)) {
+            using F = abi::PipeBlendFactor;
+            b.enable = true, b.src_rgb = b.src_a = pick<F>(caps.blend_src), b.dst_rgb = b.dst_a = pick<F>(caps.blend_dst);
+            if (one_in(3)) b.eq_rgb = b.eq_a = pick<abi::PipeBlendEq>(caps.blend_eqs);
+            rand_reg(st->blend_color);
+        }
+        if (one_in(4)) b.color_mask = static_cast<uint8_t>(rnd(16));
+        st->ds.depth_test = rnd(4), st->ds.depth_write = rnd(3), st->ds.depth_func = rnd(2) ? PipeCompare::kLessEqual : static_cast<PipeCompare>(rnd(8));
+        bool inexact = false;
+        if (rnd(2) && st->ds.depth_func != PipeCompare::kNever) {
+            auto op = [&] {
+                const auto o = static_cast<abi::PipeStencilOp>(rnd(8));
+                inexact |= !(caps.stencil_ops >> static_cast<uint32_t>(o) & 1);
+                return o;
+            };
+            P::Stencil& s = st->ds.front;
+            s.func = static_cast<PipeCompare>(rnd(8)), s.fail = op(), s.zfail = op(), s.zpass = op();
+            s.ref = static_cast<uint8_t>(rnd(256)), s.mask = static_cast<uint8_t>(rnd(256)), s.writemask = static_cast<uint8_t>(rnd(256));
+            st->ds.stencil = true, st->ds.back = s;
+        }
+        if (one_in(3)) st->scissor_en = true, st->scissor = {rnd(kW), rnd(kH), 1 + rnd(kW), 1 + rnd(kH)};
+        const bool stipple = one_in(4);
+        if (stipple) {
+            st->rs.flags |= abi::kPipeRsPolyStipple | (rnd(2) ? abi::kPipeRsFragCoordLowerLeft : 0u);
+            for (uint32_t& r : st->rs.poly_stipple) r = rnd(0x10000) | rnd(0x10000) << 16;
+        }
+        Triangles tri;
+        random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), 0, *st, false, sum, false);
+        tri.b.fill = stipple || rnd(2);
+        const std::vector<uint32_t> before[2] = {pixels(st->color[0], false), pixels(st->zs, false)};
+        g_notes.clear();
+        const bool twice = st->ds.depth_func == PipeCompare::kEqual;
+        if (twice) st->ds.depth_func = PipeCompare::kAlways;
+        ok &= dev()->draw_tris(dev(), *st, tri.b);
+        if (twice) st->ds.depth_func = PipeCompare::kEqual, ok &= dev()->draw_tris(dev(), *st, tri.b);
+        check(ok, "%s: draw: %s", g_where.c_str(), dev()->pipe_reason ? dev()->pipe_reason : "");
+        if (st->ds.stencil) check(g_notes.count("stencil operation") == inexact, "%s: note of the stencil operation", g_where.c_str());
+        g_notes.erase("stencil operation");
+        for (const std::string& n : g_notes) check(false, "%s: %s reported missing", g_where.c_str(), n.c_str());
+        if (f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
+            if (f->alpha_func == PipeCompare::kEqual) f->alpha_func = ref ? PipeCompare::kGreaterEqual : PipeCompare::kLessEqual;
+            if (f->alpha_func == PipeCompare::kNotEqual) f->alpha_func = ref ? PipeCompare::kLess : PipeCompare::kGreater;
+            const bool below = f->alpha_func == PipeCompare::kLess || f->alpha_func == PipeCompare::kGreaterEqual;
+            f->alpha_ref = (static_cast<float>(ref) + (below ? -0.5f : 0.5f)) / 255;
+        }
+        if (twice) st->ds.depth_func = PipeCompare::kAlways;
+        on_reference(*st, nullptr, &tri.b);
+        if (twice) st->ds.depth_func = PipeCompare::kEqual, on_reference(*st, nullptr, &tri.b);
+        g_rig.finish();
+        const P::Surface& col = st->color[0];
+        const std::vector<uint32_t> hw = pixels(col, true);
+        std::vector<uint32_t> sw = pixels(col, false), sz = pixels(st->zs, false), hz(size_t{kW} * kH);
+        for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x) hz[size_t{y} * kW + x] = g_emu.ge.z[size_t{y} * g_emu.W + x];
+        uint64_t differ = 0, drawn = 0;
+        uint32_t worst = 0, at = 0;
+        const uint32_t tol = (logic ? 1u : 3u) * (b.enable && tri.b.verts > 40 ? 3 : b.enable ? 2 : 1);
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            const uint32_t y = i / kW, row = st->rs.flags & abi::kPipeRsFragCoordLowerLeft ? kH - 1 - y : y;
+            if (stipple && !(st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1)) sw[i] = before[0][i], sz[i] = before[1][i];
+            drawn += sw[i] != before[0][i] || sz[i] != before[1][i];
+            const uint32_t dz = static_cast<uint32_t>(std::abs(static_cast<int64_t>(hz[i] & 0xffffff) - static_cast<int64_t>(sz[i] & 0xffffff)));
+            const uint32_t d = distance(col.fmt, hw[i] | 0xff000000u, sw[i] | 0xff000000u); // the frame buffer stores no alpha
+            if (d > tol || dz > g_rig.z24_tolerance || (!inexact && (hz[i] >> 24) != (sz[i] >> 24))) ++differ, worst = std::max(worst, d), at = i;
+        }
+        ++t.scenes, t.drawn += drawn, t.differ += differ;
+        if (!check(differ <= 12 + drawn / 200, "%s: %lu of %lu pixels differ, by up to %u (%u, %u), tolerance %u", g_where.c_str(), static_cast<unsigned long>(differ),
+                   static_cast<unsigned long>(drawn), worst, at % kW, at / kW, tol) && g_fail < 12)
+            printf("  card %08x software %08x, depth %08x %08x; sum %u alpha %u blend %d %u %u %u logic %d %u mask %x depth %d %d %u stencil %d stipple %d tris %u\n",
+                   hw[at], sw[at], hz[at], sz[at], f->frag_flags, static_cast<uint32_t>(f->alpha_func), b.enable, static_cast<uint32_t>(b.src_rgb),
+                   static_cast<uint32_t>(b.dst_rgb), static_cast<uint32_t>(b.eq_rgb), b.logic, static_cast<uint32_t>(b.logic_op), b.color_mask,
+                   st->ds.depth_test, st->ds.depth_write, static_cast<uint32_t>(st->ds.depth_func), st->ds.stencil, stipple, tri.b.verts / 3);
+        // 2D between the scenes: the X role and back
+        if (one_in(4)) check(dev()->hw_fill_rect(dev(), 0, 1280, 400 + rnd(100), 300 + rnd(100), 10, 10, rnd(~0u) & 0xffffff), "%s: 2D fill", g_where.c_str());
+    }
+    printf("%-18s %lu scenes, %lu pixels drawn, %lu differ; %llu triangles, %llu clears, %llu context switches\n", g_rig.name.c_str(),
+           static_cast<unsigned long>(t.scenes), static_cast<unsigned long>(t.drawn), static_cast<unsigned long>(t.differ),
+           static_cast<unsigned long long>(g_emu.ge.tris), static_cast<unsigned long long>(g_emu.ge.clears), static_cast<unsigned long long>(g_emu.ge.switches));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]); // the software pipe of the pictures
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 200;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     test_board(), test_start(), test_transfers(rounds / 4), test_cursor(), test_scanout(), test_color(rounds);
     open_board();
     test_2d(rounds);
+    load_ucode();
+    printf("  GE microcode: %s\n", g_ucode_from.c_str());
+    test_ge_start(), test_ge_mode();
+    g_with_ge = true;
+    test_color(rounds / 4), test_scanout();
+    test_ge_pictures(rounds);
+    open_board();
+    test_2d(rounds / 4);
     printf("  board: %llu fills, %llu strips, %llu uploads, %llu reads, %llu FIFO words\n", static_cast<unsigned long long>(g_emu.fills),
            static_cast<unsigned long long>(g_emu.monos), static_cast<unsigned long long>(g_emu.uploads), static_cast<unsigned long long>(g_emu.readbacks),
            static_cast<unsigned long long>(g_emu.words));
