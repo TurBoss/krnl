@@ -212,10 +212,8 @@ void unserve(int32_t ep) {
 struct Path {
     char text[48]{};
     explicit Path(uint32_t number, const char* suffix = "", uint32_t n = 0) {
-        size_t at = usr::append_uint(text, usr::append_str(text, 0, "/dev/blk"), number);
-        at = usr::append_str(text, at, suffix);
-        if (n) at = usr::append_uint(text, at, n);
-        text[at] = '\0';
+        if (n) (void)usr::fmt_buf(text, "/dev/blk%u%s%u", number, suffix, n);
+        else (void)usr::fmt_buf(text, "/dev/blk%u%s", number, suffix);
     }
 };
 

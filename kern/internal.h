@@ -245,27 +245,18 @@ struct KlogBuf {
     void puts(const char* s) {
         while (*s != '\0' && len < sizeof(data)) data[len++] = *s++;
     }
-    void put_uint(uint64_t value) {
-        if (value == 0) { putc('0'); return; }
-        char rev[21];
-        size_t r = 0;
-        while (value > 0) {
-            rev[r++] = static_cast<char>('0' + (value % 10u));
-            value /= 10u;
-        }
-        while (r > 0) putc(rev[--r]);
+    void vfmt(const char* pattern, va_list ap) {
+        kern::vformat([this](const char* s, size_t n) {
+            const size_t space = sizeof(data) - len;
+            const size_t take = n < space ? n : space;
+            for (size_t i = 0; i < take; ++i) data[len++] = s[i];
+        }, pattern, ap);
     }
-    void put_hex(uint64_t value) {
-        static constexpr char kHex[] = "0123456789abcdef";
-        puts("0x");
-        bool started = false;
-        for (int shift = 60; shift >= 0; shift -= 4) {
-            uint8_t nibble = static_cast<uint8_t>((value >> shift) & 0xf);
-            if (nibble != 0 || started || shift == 0) {
-                putc(kHex[nibble]);
-                started = true;
-            }
-        }
+    [[gnu::format(printf, 2, 3)]] void fmt(const char* pattern, ...) {
+        va_list ap;
+        va_start(ap, pattern);
+        vfmt(pattern, ap);
+        va_end(ap);
     }
 };
 
@@ -1609,6 +1600,15 @@ inline void klog_emit_unlocked_kern(const KlogBuf& buf) {
     kcons_kick_locked();
 }
 
+[[gnu::format(printf, 1, 2)]] inline void klog_fmt_unlocked_kern(const char* pattern, ...) {
+    KlogBuf log;
+    va_list ap;
+    va_start(ap, pattern);
+    log.vfmt(pattern, ap);
+    va_end(ap);
+    klog_emit_unlocked_kern(log);
+}
+
 inline size_t& current_idx_ref() {
     return g_per_cpu[current_cpu()].current_idx;
 }
@@ -1726,31 +1726,32 @@ struct FaultDetail {
         for (uint32_t i = 0; g_hal->ctx_reg(&t.ctx, i, r); ++i) {
             if (r.role == hal::RegRole::kSp) sp = r.value;
             b = &room(*b, "[kern]   regs:", 6 + 2 * sizeof(hal::Word) + 4);
-            b->putc(' '), b->puts(r.name), b->putc('='), b->put_hex(r.value);
+            b->fmt(" %s=0x%llx", r.name, static_cast<unsigned long long>(r.value));
         }
         b->putc('\n');
         if (!sp) return;
         b = &open("[kern]   stack sp=");
-        b->put_hex(sp), b->putc(':');
+        b->fmt("0x%llx:", static_cast<unsigned long long>(sp));
         for (uint32_t i = 0; i < kStackWords; ++i) {
             hal::Word w = 0;
             if (!g_hal->copy_from_user(&w, sp + i * sizeof(w), sizeof(w))) break; // only resident pages
             b = &room(*b, "[kern]   stack:", 2 * sizeof(hal::Word) + 4);
-            b->putc(' '), b->put_hex(w);
+            b->fmt(" 0x%llx", static_cast<unsigned long long>(w));
         }
         b->putc('\n');
         // Words in the code span above sp are likely return addresses: an unwinder-free backtrace
         const Task& img = process_of(&t); // threads run their leader's image
         if (img.code_hi <= img.code_lo) return;
         b = &open("[kern]   trace (code ");
-        b->put_hex(img.code_lo), b->putc('-'), b->put_hex(img.code_hi), b->puts("):");
+        b->fmt("0x%llx-0x%llx):", static_cast<unsigned long long>(img.code_lo),
+               static_cast<unsigned long long>(img.code_hi));
         uint32_t found = 0;
         for (uint32_t i = 0; i < kScanWords && found < kTraceMax; ++i) {
             hal::Word w = 0;
             if (!g_hal->copy_from_user(&w, sp + i * sizeof(w), sizeof(w))) break;
             if (w < img.code_lo || w >= img.code_hi) continue;
             b = &room(*b, "[kern]   trace:", 2 * sizeof(hal::Word) + 4);
-            b->putc(' '), b->put_hex(w);
+            b->fmt(" 0x%llx", static_cast<unsigned long long>(w));
             ++found;
         }
         b->putc('\n');

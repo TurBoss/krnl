@@ -43,6 +43,9 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformStarFiveGmac = 46,
     kPlatformEspScsi = 47,
     kPlatformJh7110I2c = 48,
+    kPlatformSunFfb = 49, // Sun Creator/Creator3D (SUNW,ffb) and Elite3D (SUNW,afb) on UPA
+    kPlatformSgiImpact = 50,  // XIO widget part 0xc003, mmio_va: its small window
+    kPlatformSgiOdyssey = 51, // XIO widget part 0xc013
 };
 
 struct PlatformDevInfo {

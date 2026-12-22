@@ -402,12 +402,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (!dst) {
                     rc = abi::kErrInval;
                 } else if (g_fids[fid - 1].is_ctl) {
-                    char info[96]{};
-                    size_t p = usr::append_str(info, 0, "hfs+ bsz=");
-                    p = usr::append_uint(info, p, g_hfs.block_size);
-                    p = usr::append_str(info, p, " blocks=");
-                    p = usr::append_uint(info, p, g_hfs.total_blocks);
-                    info[p++] = '\n';
+                    char info[96];
+                    const size_t p = usr::fmt_buf(info, "hfs+ bsz=%u blocks=%u\n",
+                                                  g_hfs.block_size, g_hfs.total_blocks);
                     size_t n = (msg.file_offset < p) ? (p - msg.file_offset) : 0u;
                     if (n > msg.len) n = msg.len;
                     for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = info[msg.file_offset + i];

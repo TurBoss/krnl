@@ -53,20 +53,6 @@ bool eq_str(const char* s, size_t len, const char* lit) {
     return i == len;
 }
 
-size_t append_signed(char* out, size_t pos, int32_t v) {
-    if (v < 0) {
-        out[pos++] = '-';
-        return usr::append_uint(out, pos, static_cast<uint32_t>(-v));
-    }
-    return usr::append_uint(out, pos, static_cast<uint32_t>(v));
-}
-
-void append_hex2(char* out, size_t& pos, uint8_t v) {
-    static constexpr char kHex[] = "0123456789abcdef";
-    out[pos++] = kHex[v >> 4];
-    out[pos++] = kHex[v & 0xFu];
-}
-
 // Minimal USB HID Usage Page 0x07 -> PS/2 Set-1 scancode mapping for /dev/hidctl injection
 uint8_t hid_to_ps2_set1(uint8_t usage, bool* extended) {
     *extended = false;
@@ -358,14 +344,10 @@ struct BtService {
             bool ext = false;
             const uint8_t sc = hid_to_ps2_set1(ev.keycode, &ext);
             if (sc == 0) return;
-            char cmd[32]{};
-            size_t p = usr::append_str(cmd, 0, "sc ");
-            if (ext) {
-                append_hex2(cmd, p, 0xE0u);
-                cmd[p++] = ' ';
-            }
-            append_hex2(cmd, p, ev.pressed ? sc : static_cast<uint8_t>(sc | 0x80u));
-            cmd[p++] = '\n';
+            char cmd[32];
+            const uint8_t code = ev.pressed ? sc : static_cast<uint8_t>(sc | 0x80u);
+            const size_t p = ext ? usr::fmt_buf(cmd, "sc e0 %02x\n", static_cast<unsigned>(code))
+                                 : usr::fmt_buf(cmd, "sc %02x\n", static_cast<unsigned>(code));
             inject_hidctl(cmd, p);
         } else if (ev.kind == bt::HidEventKind::kMouse) {
             // Convert relative dx, dy (HID: +Y is down; PS/2: +Y is up) into 3-byte PS/2 mouse packet
@@ -376,14 +358,9 @@ struct BtService {
             if (dy < 0) b0 |= 0x20u;
             const uint8_t b1 = static_cast<uint8_t>(dx & 0xFF);
             const uint8_t b2 = static_cast<uint8_t>(dy & 0xFF);
-            char cmd[32]{};
-            size_t p = usr::append_str(cmd, 0, "ms ");
-            append_hex2(cmd, p, b0);
-            cmd[p++] = ' ';
-            append_hex2(cmd, p, b1);
-            cmd[p++] = ' ';
-            append_hex2(cmd, p, b2);
-            cmd[p++] = '\n';
+            char cmd[32];
+            const size_t p = usr::fmt_buf(cmd, "ms %02x %02x %02x\n",
+                                          static_cast<unsigned>(b0), static_cast<unsigned>(b1), static_cast<unsigned>(b2));
             inject_hidctl(cmd, p);
         }
     }
@@ -547,44 +524,20 @@ struct BtService {
     // --- VFS Handlers ---
 
     size_t format_status(char* out, size_t cap) const {
-        (void)cap;
-        size_t p = 0;
-        p = usr::append_str(out, p, "adapter=hci0 driver=");
-        p = usr::append_str(out, p, transport.driver_name());
-        p = usr::append_str(out, p, " state=");
-        if (!transport.is_up()) {
-            p = usr::append_str(out, p, "no_device");
-        } else if (hci.is_ready()) {
-            p = usr::append_str(out, p, "ready");
-        } else {
-            p = usr::append_str(out, p, "init");
-        }
+        const char* state = !transport.is_up() ? "no_device" : hci.is_ready() ? "ready" : "init";
         char addr_str[18]{};
         bt::format_bdaddr(hci.local_addr(), addr_str);
-        p = usr::append_str(out, p, " addr=");
-        p = usr::append_str(out, p, addr_str);
-        p = usr::append_str(out, p, " acl_mtu=");
-        p = usr::append_uint(out, p, hci.acl_mtu());
-        p = usr::append_str(out, p, " le=");
-        p = usr::append_uint(out, p, hci.le_supported() ? 1u : 0u);
-        p = usr::append_str(out, p, " bonds=");
-        p = usr::append_uint(out, p, static_cast<uint32_t>(smp.bond_count()));
         uint32_t active_conns = 0;
         for (size_t i = 0; i < bt::Hci::kMaxConns; ++i) {
             if (hci.connections()[i].active) ++active_conns;
         }
-        p = usr::append_str(out, p, " conns=");
-        p = usr::append_uint(out, p, active_conns);
-        p = usr::append_str(out, p, " a2dp=");
-        p = usr::append_str(out, p, a2dp_state_name(a2dp.state()));
-        p = usr::append_str(out, p, " a2dp_codec=");
-        p = usr::append_str(out, p, bt::codec_name(a2dp.active_codec()));
-        p = usr::append_str(out, p, " hid=");
-        p = usr::append_str(out, p, hid_active ? "active" : "idle");
-        p = usr::append_str(out, p, " hid_events=");
-        p = usr::append_uint(out, p, hid_events);
-        out[p++] = '\n';
-        return p;
+        return usr::fmt_buf(
+            out, cap,
+            "adapter=hci0 driver=%s state=%s addr=%s acl_mtu=%u le=%u bonds=%u conns=%u a2dp=%s a2dp_codec=%s hid=%s hid_events=%u\n",
+            transport.driver_name(), state, addr_str, static_cast<unsigned>(hci.acl_mtu()),
+            hci.le_supported() ? 1u : 0u, static_cast<unsigned>(smp.bond_count()),
+            active_conns, a2dp_state_name(a2dp.state()), bt::codec_name(a2dp.active_codec()),
+            hid_active ? "active" : "idle", hid_events);
     }
 
     size_t format_scan(char* out, size_t cap) const {
@@ -595,19 +548,10 @@ struct BtService {
             if (p + 160u > cap) break;
             char addr_str[18]{};
             bt::format_bdaddr(devs[i].addr, addr_str);
-            p = usr::append_str(out, p, "addr=");
-            p = usr::append_str(out, p, addr_str);
-            p = usr::append_str(out, p, " type=");
-            p = usr::append_str(out, p, devs[i].link_type == bt::LinkType::kLe ? "le" : "classic");
-            p = usr::append_str(out, p, " rssi=");
-            p = append_signed(out, p, devs[i].rssi);
-            p = usr::append_str(out, p, " hid=");
-            p = usr::append_uint(out, p, devs[i].has_hid ? 1u : 0u);
-            p = usr::append_str(out, p, " a2dp=");
-            p = usr::append_uint(out, p, devs[i].has_a2dp_sink ? 1u : 0u);
-            p = usr::append_str(out, p, " name=");
-            p = usr::append_str(out, p, devs[i].name[0] ? devs[i].name : "-");
-            out[p++] = '\n';
+            p = usr::fmt_append(out, cap, p, "addr=%s type=%s rssi=%d hid=%u a2dp=%u name=%s\n",
+                                addr_str, devs[i].link_type == bt::LinkType::kLe ? "le" : "classic",
+                                static_cast<int>(devs[i].rssi), devs[i].has_hid ? 1u : 0u,
+                                devs[i].has_a2dp_sink ? 1u : 0u, devs[i].name[0] ? devs[i].name : "-");
         }
         return p;
     }
@@ -620,15 +564,10 @@ struct BtService {
             if (p + 128u > cap) break;
             char addr_str[18]{};
             bt::format_bdaddr(conns[i].peer, addr_str);
-            p = usr::append_str(out, p, "conn handle=");
-            p = usr::append_uint(out, p, conns[i].handle);
-            p = usr::append_str(out, p, " addr=");
-            p = usr::append_str(out, p, addr_str);
-            p = usr::append_str(out, p, " type=");
-            p = usr::append_str(out, p, conns[i].link_type == bt::LinkType::kLe ? "le" : "classic");
-            p = usr::append_str(out, p, " enc=");
-            p = usr::append_uint(out, p, conns[i].encrypted ? 1u : 0u);
-            out[p++] = '\n';
+            p = usr::fmt_append(out, cap, p, "conn handle=%u addr=%s type=%s enc=%u\n",
+                                static_cast<unsigned>(conns[i].handle), addr_str,
+                                conns[i].link_type == bt::LinkType::kLe ? "le" : "classic",
+                                conns[i].encrypted ? 1u : 0u);
         }
         const bt::SmpManager::Bond* bonds = smp.bonds();
         for (size_t i = 0; i < bt::SmpManager::kMaxBonds; ++i) {
@@ -636,11 +575,8 @@ struct BtService {
             if (p + 96u > cap) break;
             char addr_str[18]{};
             bt::format_bdaddr(bonds[i].addr, addr_str);
-            p = usr::append_str(out, p, "bond addr=");
-            p = usr::append_str(out, p, addr_str);
-            p = usr::append_str(out, p, " type=");
-            p = usr::append_str(out, p, bonds[i].is_le ? "le" : "classic");
-            out[p++] = '\n';
+            p = usr::fmt_append(out, cap, p, "bond addr=%s type=%s\n",
+                                addr_str, bonds[i].is_le ? "le" : "classic");
         }
         return p;
     }

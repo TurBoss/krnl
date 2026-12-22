@@ -190,8 +190,13 @@ else ifeq ($(ARCH),mips64)
   USER_LD     := user/user64.ld
   RIVR_TARGET := mips64-krnl
   GXEMUL      := gxemul
-  # RM5200 supports WAIT. A host timer keeps IP7 running while the guest sleeps.
-  GXEMULFLAGS := -E sgi -e ip32 -C RM5200 -I 50000000 -M 64 -q
+  ifeq ($(PLATFORM),sgi-ip30)
+    # SGI Octane (IP30): R10000/R12000, XKPHYS kernel at 0xa800000020100000.
+    GXEMULFLAGS := -E sgi -e ip30 -C R10000 -I 125000000 -M 256 -q
+  else
+    # RM5200 supports WAIT. A host timer keeps IP7 running while the guest sleeps.
+    GXEMULFLAGS := -E sgi -e ip32 -C RM5200 -I 50000000 -M 64 -q
+  endif
 else ifeq ($(ARCH),x86_64)
   PLATFORM    ?= efi
   TRIPLE      := x86_64-unknown-windows
@@ -562,6 +567,13 @@ EXT2_DRV_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf)
 USER_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf) # as above
 endif
 
+# Optional ISA peripheral drivers (spawned by devmgr from /ext2/drv only when matching HW is present)
+ISA_DRVS :=
+ifneq ($(filter x86 x86_64,$(ARCH)),)
+ISA_DRVS := parport-drv
+EXT2_DRV_ELFS += $(ISA_DRVS:%=$(USER_DIR)/%.elf)
+endif
+
 # Keep the disk and boot versions of each command identical.
 SYSINFO_TOOLS := mounts svc lsdrv ticks id whoami
 ifneq ($(INTERACTIVE)$(GUI),00)
@@ -585,15 +597,23 @@ KRNL_RIVR_TOOLS := httpget nslookup ping tftp httpsget aplay poweroff reboot lsu
 ifneq ($(filter x86_64 aarch64,$(ARCH)),)
 KRNL_RIVR_TOOLS += kexec
 endif
-TESTS_RIVR_TOOLS := cryptotest vmmtest
+ALL_TESTS_RIVR_TOOLS := cryptotest vmmtest udptest
 RIVR_TEST_DISK := build/$(ARCH)/test-rivr.img
+TEST_DISK_IMGS := $(RIVR_TEST_DISK) build/test-disk.img build/$(ARCH)/test-disk.img
+ifneq ($(filter $(TEST_DISK_IMGS),$(DISK_IMG)),)
+TEST_IMAGE ?= 1
+else
+TEST_IMAGE ?= 0
+endif
 EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) arecord df top dmesg env fetch httpd ifconfig tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2
 
-ifeq ($(DISK_IMG),$(RIVR_TEST_DISK))
-TESTS_RIVR_TOOLS += udptest
+ifeq ($(TEST_IMAGE),1)
+TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS)
 RIVR_POSIX_CASES := $(wildcard rivr/tests/posix/cases.sh)
-$(RIVR_TEST_DISK): $(RIVR_POSIX_CASES)
+$(DISK_IMG): $(RIVR_POSIX_CASES)
 EXT2_CXX_TOOLS += capturetest
+else
+TESTS_RIVR_TOOLS :=
 endif
 
 ifneq ($(filter x86 x86_64,$(ARCH)),)
@@ -605,7 +625,7 @@ ifneq ($(RIVR_SHELL),)
 USER_ELFS += $(USER_DIR)/ext2_stat.elf
 endif
 
-EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/hello_rivr.elf
+EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(if $(filter 1,$(TEST_IMAGE)),$(USER_DIR)/hello_rivr.elf)
 
 BENCH_NAMES := bench_ipc bench_timer bench_vm bench_smp bench_stress bench_fs bench_disk
 ifeq ($(ARCH),riscv64)
@@ -865,8 +885,13 @@ endif
 IMAGE_DIR := build/$(ARCH)/image
 EXT2_SIZE_MIB := 32
 ifneq ($(ARCH),sparc64)
-EXT2_SHARED_LIBS := build/$(ARCH)/libc.so build/$(ARCH)/libGL.so build/$(ARCH)/libSDL.so build/$(ARCH)/libfoo.so build/$(ARCH)/libbar.so
+EXT2_SHARED_LIBS := build/$(ARCH)/libc.so build/$(ARCH)/libGL.so build/$(ARCH)/libSDL.so
+ifeq ($(TEST_IMAGE),1)
+EXT2_SHARED_LIBS += build/$(ARCH)/libfoo.so build/$(ARCH)/libbar.so
 EXT2_DYN_BINS := $(USER_DIR)/dltest.elf
+else
+EXT2_DYN_BINS :=
+endif
 else
 EXT2_SHARED_LIBS :=
 EXT2_DYN_BINS :=
@@ -876,11 +901,13 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHA
 	@mkdir -p $(dir $@) $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv $(IMAGE_DIR)/ext2root/lib $(IMAGE_DIR)/ext2root/var/log $(IMAGE_DIR)/ext2root/dev $(IMAGE_DIR)/ext2root/proc $(IMAGE_DIR)/ext2root/boot $(IMAGE_DIR)/ext2root/srv $(IMAGE_DIR)/ext2root/mnt
 	@truncate -s $$((1 + $(EXT2_SIZE_MIB)))M $@
 	@printf 'Welcome to krnl planB ext2!\n' > $(IMAGE_DIR)/ext2root/etc/motd
-	@printf 'hello from real Linux ext2!' > $(IMAGE_DIR)/ext2root/etc/hello.txt
 	@printf 'krnl\n' > $(IMAGE_DIR)/ext2root/etc/hostname
+ifeq ($(TEST_IMAGE),1)
+	@printf 'hello from real Linux ext2!' > $(IMAGE_DIR)/ext2root/etc/hello.txt
 	@seq 1 100000 > $(IMAGE_DIR)/ext2root/etc/seq.txt
 ifneq ($(RIVR_POSIX_CASES),)
 	@cp $(RIVR_POSIX_CASES) $(IMAGE_DIR)/ext2root/etc/posix.sh
+endif
 endif
 	@printf '# krnl ext2 rc (httpd_port=8082)\nexport HOSTNAME=krnl\nexport HTTPD_PORT=8082\n' > $(IMAGE_DIR)/ext2root/etc/rc
 	@set -e; for tool in $(EXT2_TOOLS); do \
@@ -891,7 +918,9 @@ ifeq ($(DISK_IMG),$(TCPDUMP_DISK))
 	@mv $(IMAGE_DIR)/ext2root/bin/tcpdump $(IMAGE_DIR)/ext2root/bin/tcpdump-lite
 	@cp $(TCPDUMP_PORT) $(IMAGE_DIR)/ext2root/bin/tcpdump
 endif
+ifeq ($(TEST_IMAGE),1)
 	@cp $(USER_DIR)/hello_rivr.elf $(IMAGE_DIR)/ext2root/bin/hello_rivr
+endif
 	@if [ -n "$(RIVR_JIT_BACKEND)" ] && [ -f $(USER_DIR)/rivr_native.elf ]; then \
 		$(BOOT_STRIP) -o $(IMAGE_DIR)/ext2root/bin/rivr $(USER_DIR)/rivr_native.elf; \
 		chmod 755 $(IMAGE_DIR)/ext2root/bin/rivr; \
@@ -921,7 +950,7 @@ endif
 	@cp $(USER_DIR)/virtio-input-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-input-drv
 	@cp $(USER_DIR)/bochs-vbe-drv.elf $(IMAGE_DIR)/ext2root/drv/bochs-vbe-drv
 	@cp $(USER_DIR)/virtio-gpu-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-gpu-drv
-	@set -e; for d in $(HWMON_CPU_DRVS) $(ACPI_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
+	@set -e; for d in $(HWMON_CPU_DRVS) $(ACPI_DRVS) $(ISA_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
 	@cp assets/font8x16.psf $(IMAGE_DIR)/ext2root/etc/font8x16.psf
 	@cp assets/font8x8.psf $(IMAGE_DIR)/ext2root/etc/font8x8.psf
 	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
@@ -1151,6 +1180,11 @@ $(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc include/abi/tty.h user/common/mem
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c srv/cons-srv/main.cc -o $(USER_DIR)/cons-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o $(USER_LIB)
+
+$(USER_DIR)/parport-drv.elf: srv/parport-drv/main.cc srv/parport-drv/parport.h include/abi/modinfo.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c srv/parport-drv/main.cc -o $(USER_DIR)/parport-drv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/parport-drv.o $(USER_LIB)
 
 # Class drivers reach their devices through the USB service
 USB_CLIENT_OBJS := $(USER_DIR)/usb_client.o $(USER_DIR)/usb_desc.o $(USER_DIR)/usb_pipe.o
@@ -1391,6 +1425,10 @@ $(USER_DIR)/.interactive_mode: FORCE
 	@mkdir -p $(dir $@)
 	@prev=$$(cat $@ 2>/dev/null || true); \
 	if [ "$$prev" != "$(INTERACTIVE):$(GUI):$(RIVR_SHELL)" ]; then echo "$(INTERACTIVE):$(GUI):$(RIVR_SHELL)" > $@; fi
+
+.PHONY: test-disk
+test-disk:
+	$(MAKE) --no-print-directory ARCH=$(ARCH) TEST_IMAGE=1 DISK_IMG=build/$(ARCH)/test-disk.img build/$(ARCH)/test-disk.img
 
 ifneq ($(ARCH),mips64)
 .PHONY: test-rivr
@@ -1763,7 +1801,7 @@ $(KRNL_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: user/rivr/%
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
 
-$(TESTS_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: tests/rivr/%.rv $(RIVR_RUNTIME_DEPS)
+$(ALL_TESTS_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: tests/rivr/%.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
 
@@ -2389,10 +2427,37 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_matrox_mga_display.o \
 	$(USER_DIR)/fb_matrox_mga_2d.o \
 	$(USER_DIR)/fb_matrox_mga_3d.o \
+	$(USER_DIR)/fb_s3_savage.o \
+	$(USER_DIR)/fb_s3_savage_savage_display.o \
+	$(USER_DIR)/fb_s3_savage_savage_2d.o \
+	$(USER_DIR)/fb_s3_savage_savage_3d.o \
+	$(USER_DIR)/fb_parhelia.o \
+	$(USER_DIR)/fb_parhelia_parhelia_display.o \
+	$(USER_DIR)/fb_parhelia_parhelia_2d.o \
+	$(USER_DIR)/fb_parhelia_parhelia_3d.o \
+	$(USER_DIR)/fb_parhelia_parhelia_shader.o \
+	$(USER_DIR)/fb_m9x.o \
+	$(USER_DIR)/fb_m9x_m9x_display.o \
+	$(USER_DIR)/fb_m9x_m9x_2d.o \
+	$(USER_DIR)/fb_m9x_m9x_3d.o \
+	$(USER_DIR)/fb_m9x_m9x_shader.o \
+	$(USER_DIR)/fb_i128.o \
+	$(USER_DIR)/fb_i128_i128_display.o \
+	$(USER_DIR)/fb_i128_i128_2d.o \
+	$(USER_DIR)/fb_i128_i128_3d.o \
+	$(USER_DIR)/fb_3dlabs_glint.o \
+	$(USER_DIR)/fb_permedia.o \
+	$(USER_DIR)/fb_permedia_pm_display.o \
+	$(USER_DIR)/fb_permedia_pm_2d.o \
+	$(USER_DIR)/fb_permedia_pm_3d.o \
 	$(USER_DIR)/fb_radeon.o \
 	$(USER_DIR)/fb_radeon_radeon_display.o \
 	$(USER_DIR)/fb_radeon_radeon_2d.o \
 	$(USER_DIR)/fb_radeon_radeon_3d.o \
+	$(USER_DIR)/fb_verite.o \
+	$(USER_DIR)/fb_verite_verite_display.o \
+	$(USER_DIR)/fb_verite_verite_2d.o \
+	$(USER_DIR)/fb_verite_verite_3d.o \
 	$(USER_DIR)/fb_r300.o \
 	$(USER_DIR)/fb_r300_r300_display.o \
 	$(USER_DIR)/fb_r300_r300_2d.o \
@@ -2420,6 +2485,18 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_gcn_tiling.o \
 	$(USER_DIR)/fb_gcn_ring.o \
 	$(USER_DIR)/fb_common_mode.o \
+	$(USER_DIR)/fb_sis_common.o \
+	$(USER_DIR)/fb_sis300.o \
+	$(USER_DIR)/fb_sis300_sis300_state.o \
+	$(USER_DIR)/fb_sis300_sis300_display.o \
+	$(USER_DIR)/fb_sis300_sis300_2d.o \
+	$(USER_DIR)/fb_sis300_sis300_3d.o \
+	$(USER_DIR)/fb_sis300_sis6326_3d.o \
+	$(USER_DIR)/fb_sis315.o \
+	$(USER_DIR)/fb_sis315_sis315_3d.o \
+	$(USER_DIR)/fb_trident.o \
+	$(USER_DIR)/fb_trident_trident_display.o \
+	$(USER_DIR)/fb_trident_trident_2d.o \
 	$(USER_DIR)/fb_common_agp.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -2590,11 +2667,56 @@ $(USER_DIR)/fb_visfx_%.o: gpu/drivers/hp-visfx/%.cc $(VISFX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-MATROX_HDRS := $(wildcard gpu/drivers/matrox-mga/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+MATROX_HDRS := $(wildcard gpu/drivers/matrox-mga/*.h) gpu/drivers/common/firmware.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc $(MATROX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_matrox_%.o: gpu/drivers/matrox-mga/%.cc $(MATROX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+GLINT_HDRS := $(wildcard gpu/drivers/3dlabs-common/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_3dlabs_glint.o: gpu/drivers/3dlabs-common/glint.cc $(GLINT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+PERMEDIA_HDRS := $(wildcard gpu/drivers/3dlabs-permedia/*.h) $(GLINT_HDRS) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h user/common/klog.h
+$(USER_DIR)/fb_permedia.o: gpu/drivers/3dlabs-permedia/driver.cc $(PERMEDIA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_permedia_%.o: gpu/drivers/3dlabs-permedia/%.cc $(PERMEDIA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+SAVAGE_HDRS := $(wildcard gpu/drivers/s3-savage/*.h gpu/drivers/s3-common/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/mode.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_s3_savage.o: gpu/drivers/s3-savage/driver.cc $(SAVAGE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_s3_savage_%.o: gpu/drivers/s3-savage/%.cc $(SAVAGE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+PARHELIA_HDRS := $(wildcard gpu/drivers/matrox-parhelia/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_parhelia.o: gpu/drivers/matrox-parhelia/driver.cc $(PARHELIA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_parhelia_%.o: gpu/drivers/matrox-parhelia/%.cc $(PARHELIA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+M9X_HDRS := $(wildcard gpu/drivers/matrox-m9x/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_m9x.o: gpu/drivers/matrox-m9x/driver.cc $(M9X_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_m9x_%.o: gpu/drivers/matrox-m9x/%.cc $(M9X_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+I128_HDRS := $(wildcard gpu/drivers/number9-i128/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_i128.o: gpu/drivers/number9-i128/driver.cc $(I128_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_i128_%.o: gpu/drivers/number9-i128/%.cc $(I128_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
@@ -2603,6 +2725,14 @@ $(USER_DIR)/fb_radeon.o: gpu/drivers/ati-radeon/driver.cc $(RADEON_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_radeon_%.o: gpu/drivers/ati-radeon/%.cc $(RADEON_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+VERITE_HDRS := $(wildcard gpu/drivers/rendition-verite/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/firmware.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_verite.o: gpu/drivers/rendition-verite/driver.cc $(VERITE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_verite_%.o: gpu/drivers/rendition-verite/%.cc $(VERITE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
@@ -2698,6 +2828,34 @@ $(USER_DIR)/fb_common_tnl.o: gpu/drivers/common/tnl.cc gpu/drivers/common/tnl.h 
 $(USER_DIR)/fb_common_mode.o: gpu/drivers/common/mode.cc gpu/drivers/common/mode.h gpu/drivers/common/dmt_data.h gpu/core/vec.h user/common/vec.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_sis_common.o: gpu/drivers/sis-common/sis.cc gpu/drivers/sis-common/sis.h gpu/core/fmt2d.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/mode.h $(I2C_CORE_HDRS) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+SIS300_HDRS := $(wildcard gpu/drivers/sis-300/*.h) gpu/drivers/sis-common/sis.h gpu/drivers/common/vga_io.h gpu/drivers/common/fixed_util.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h gpu/drivers/common/mode.h $(ABI_HDRS) user/common/ring_client.h user/common/pci_client.h
+$(USER_DIR)/fb_sis300.o: gpu/drivers/sis-300/driver.cc $(SIS300_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_sis300_%.o: gpu/drivers/sis-300/%.cc $(SIS300_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+SIS315_HDRS := $(wildcard gpu/drivers/sis-315/*.h) gpu/drivers/sis-common/sis.h gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/vga_io.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_sis315.o: gpu/drivers/sis-315/driver.cc $(SIS315_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_sis315_%.o: gpu/drivers/sis-315/%.cc $(SIS315_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+TRIDENT_HDRS := $(wildcard gpu/drivers/trident-3dimage/*.h) gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/fixed_util.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h gpu/drivers/common/mode.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_trident.o: gpu/drivers/trident-3dimage/driver.cc $(TRIDENT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_trident_%.o: gpu/drivers/trident-3dimage/%.cc $(TRIDENT_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 $(USER_DIR)/fb_common_agp.o: gpu/drivers/common/agp.cc gpu/drivers/common/agp.h user/common/read_all.h user/common/ring_client.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
