@@ -556,7 +556,7 @@ int32_t Service::open_bus(const abi::IpcMsg& msg) {
     if (!n || (n == 1 && p[0] == '.')) {
         kind = Kind::kBusDir;
         each_device(aml, aml.root(), [&](Node* node, uint32_t) {
-            if (out.size()) out.push(' ');
+            if (out.size()) out.push('\0');
             dev_slug(out, node);
             out.push('/');
         });
@@ -583,7 +583,11 @@ int32_t Service::open_bus(const abi::IpcMsg& msg) {
 
         if (!aname || alen == 0) {
             kind = Kind::kBusDir;
-            add_text(out, "path type hid cid uid adr status");
+            static constexpr const char* kAttrs[] = {"path", "type", "hid", "cid", "uid", "adr", "status"};
+            for (size_t i = 0; i < sizeof(kAttrs) / sizeof(kAttrs[0]); ++i) {
+                if (i) out.push('\0');
+                add_text(out, kAttrs[i]);
+            }
         } else {
             auto attr_is = [&](const char* s) { return alen == usr::cstr_len(s) && !__builtin_memcmp(aname, s, alen); };
             auto eval_id_list = [&](const char* obj_name) {

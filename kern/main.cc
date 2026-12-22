@@ -583,20 +583,13 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     const char* norm_path = norm_str.c_str();
     const size_t resolved_len = norm_str.size();
 
-    int32_t best_svc = -1;
-    size_t best_len = 0;
-    for (size_t i = 0; i < g_services.size(); ++i) {
-        if (g_services[i].active && g_services[i].is_prefix && g_services[i].supports_batch &&
-            g_services[i].remote_cpu == 0 && g_services[i].path.size() > best_len &&
-            (prefix_matches(norm_path, resolved_len, g_services[i].path.data(), g_services[i].path.size()) ||
-             str_eq(norm_path, resolved_len, g_services[i].path.data()))) {
-            best_svc = static_cast<int32_t>(i);
-            best_len = g_services[i].path.size();
-        }
-    }
+    // Match the true longest-prefix service first (respecting kernel mount
+    // precedence for /dev, /proc, /boot, /srv), then check if it supports batching.
+    const int32_t best_svc = prefix_service(norm_path, resolved_len);
     if (best_svc < 0) return false;
-
     ServiceEndpoint& svc = g_services[best_svc];
+    if (svc.path.size() == 1u && is_kernel_mount_path(norm_path, resolved_len)) return false;
+    if (!svc.supports_batch || svc.remote_cpu != 0) return false;
     if (!svc.room(n)) {
         *should_resched = true;
         *retry_in_place = true;
