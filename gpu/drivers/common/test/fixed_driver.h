@@ -41,6 +41,7 @@ struct Rig {
     bool mixed_clamps = true; // one axis to the edge, the other to the border
     uint32_t classics = ~0u; // texture environments of glTexEnv the pictures use, one bit per Classic
     std::function<PipeFmt(PipeFmt color)> depth_for; // the one depth format of a colour format, if the card ties them
+    std::function<bool(PipeFmt color)> color_ok;      // colour formats the card draws to, if not all
     std::function<void(P::State&, P::Fixed&)> scene; // makes a random scene one the card draws without notes
     bool persp_mip = true; // perspective triangles sample mipmaps exactly (else they are drawn with a perspective of 1)
     uint32_t z24_tolerance = 8; // unorm24 steps a Z24 depth may differ from the reference (float depth formats: more)
@@ -518,8 +519,10 @@ void test_pictures(uint32_t rounds) {
         g_where = g_rig.name + ", scene " + std::to_string(round);
         std::unique_ptr<P::State> st(new_state(*f));
         *f = {};
-        const bool c565 = one_in(3);
-        const PipeFmt cf = c565 ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm, zr = rnd(2) ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm;
+        PipeFmt cf = one_in(3) ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm;
+        if (g_rig.color_ok && !g_rig.color_ok(cf)) cf = cf == PipeFmt::kB5G6R5Unorm ? PipeFmt::kB8G8R8A8Unorm : PipeFmt::kB5G6R5Unorm;
+        const bool c565 = cf == PipeFmt::kB5G6R5Unorm;
+        const PipeFmt zr = rnd(2) ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm;
         const PipeFmt zf = g_rig.depth_for ? g_rig.depth_for(cf) : zr;
         st->ncolor = 1, st->color[0] = window(cf, kColorAt), st->zs = window(zf, kDepthAt);
 
@@ -534,6 +537,7 @@ void test_pictures(uint32_t rounds) {
             if (!caps.stencil_ops) c.stencil = 0;
             st->scissor_en = true, st->scissor = {rnd(kW - 20), rnd(kH - 20), 20 + rnd(200), 20 + rnd(150)};
             st->blend[0].color_mask = static_cast<uint8_t>(rnd(16)), st->ds.depth_write = rnd(2), st->ds.front.writemask = static_cast<uint8_t>(rnd(256));
+            if (!(caps.fixed_flags & abi::kPipeFixedColorMask)) st->blend[0].color_mask = 15;
             ok &= clear_both(*st, c);
             st->blend[0].color_mask = 15, st->ds.front.writemask = 255, st->scissor_en = false;
         }
