@@ -735,6 +735,21 @@ void format_dev_cpu_info(uint32_t cpu, kern::String& out) {
             g_per_cpu[cpu].ipi_count, g_per_cpu[cpu].tlb_flushes);
 }
 
+void format_isa_dev_name(size_t idx, kern::String& out) {
+    const abi::IsaDevice& d = g_isa_devs[idx];
+    if (d.pnp_id[0] != '\0') {
+        size_t plen = 0;
+        while (d.pnp_id[plen] != '\0') ++plen;
+        uint32_t inst = 0;
+        for (size_t j = 0; j < idx; ++j) {
+            if (str_eq(d.pnp_id, plen, g_isa_devs[j].pnp_id)) ++inst;
+        }
+        out.fmt("%s:%02u", d.pnp_id, inst);
+    } else {
+        out.fmt("isa%zu", idx);
+    }
+}
+
 void format_dev_bus_attr(uint32_t bus, uint32_t idx, uint32_t aid, kern::String& out) {
     if (bus == 1 && idx < g_pci_devs.size()) {
         const PciDevice& d = g_pci_devs[idx];
@@ -969,11 +984,16 @@ int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len,
         if (str_eq(bus_name, bus_len, "isa")) {
             if (g_isa_dev_count == 0) return abi::kErrNoEnt;
             if (!dev_name || dev_len == 0) return found(FdKind::kDevBusDir, 0, (2u << 24) | 0xFFFFFFu);
-            uint32_t idx = 0;
-            if (dev_len <= 3 || !str_starts_with(dev_name, dev_len, "isa") ||
-                !parse_u32_span(dev_name + 3, dev_len - 3, idx) || idx >= g_isa_dev_count) {
-                return abi::kErrNoEnt;
+            uint32_t idx = 0xFFFFFFu;
+            for (size_t i = 0; i < g_isa_dev_count; ++i) {
+                kern::String cand;
+                format_isa_dev_name(i, cand);
+                if (str_eq(dev_name, dev_len, cand.c_str())) {
+                    idx = static_cast<uint32_t>(i);
+                    break;
+                }
             }
+            if (idx == 0xFFFFFFu) return abi::kErrNoEnt;
             const uint32_t key = (2u << 24) | idx;
             if (!attr_name || attr_len == 0) return found(FdKind::kDevBusDir, 0, key);
             uint32_t aid = 0;
@@ -2412,11 +2432,12 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             } else if (idx < g_pci_devs.size()) {
                 add_words("vendor device class subclass irq enabled bus_master driver name bars");
             }
-        } else if (bus == 2) { // /dev/bus/isa or /dev/bus/isa/isa<N>
+        } else if (bus == 2) { // /dev/bus/isa or /dev/bus/isa/<pnp_id>:<nn>
             if (idx == 0xFFFFFFu) {
                 for (size_t i = 0; i < g_isa_dev_count; ++i) {
                     if (i > 0) out += '\0';
-                    out.fmt("isa%zu/", i);
+                    format_isa_dev_name(i, out);
+                    out += '/';
                 }
             } else if (idx < g_isa_dev_count) {
                 add_words("id name csn io mem irq dma");
