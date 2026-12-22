@@ -32,7 +32,7 @@ namespace {
 
 inline void mb() { blk::blk_mb(); }
 
-constexpr size_t kMaxShmPages = 16; // pinned pages per client SHM: one 64 KiB scatter/gather request
+constexpr size_t kMaxShmPages = 64; // pinned pages per client SHM: up to 256 KiB scatter/gather request
 
 struct ShmPins {
     uint64_t pa[kMaxShmPages];
@@ -155,7 +155,7 @@ private:
 // --- Disks ---
 
 constexpr uint32_t kPageBytes = 4096;
-constexpr uint32_t kRequestBytes = 65536;             // largest read or write
+constexpr uint32_t kRequestBytes = 262144;            // largest read or write (256 KiB)
 constexpr uint32_t kKeyShift = 48;                    // a cache key is the number of the disk, then that of the page
 
 struct Disk {
@@ -192,7 +192,7 @@ uint32_t g_ra_pages = 0;
 uint32_t g_flush_merges = 0;
 uint32_t g_batch_ios = 0;
 uint8_t* g_ra_buf = nullptr;
-constexpr uint32_t kMaxRaPages = 16u; // up to 64 KiB per sequential read-ahead or coalesced flush burst
+constexpr uint32_t kMaxRaPages = 32u; // up to 128 KiB per sequential read-ahead or coalesced flush burst
 constexpr size_t   kMaxIpcBatch = 8u; // drain up to 8 queued IPC requests per turn for higher queue depth
 
 blk::DmaMem g_dma; // buffer for drivers that only do DMA
@@ -226,7 +226,8 @@ struct Path {
 // The buffer grows with the disks; no transfer is going on.
 void setup_dma(const blk::BlkDev* dev) {
     if (!dev || !dev->io_direct_batch) return;
-    const uint32_t want = dev->max_dma_bytes >= kRequestBytes ? kRequestBytes : kPageBytes;
+    constexpr uint32_t kBounceMax = 65536u;
+    const uint32_t want = dev->max_dma_bytes >= kBounceMax ? kBounceMax : kPageBytes;
     for (uint32_t bytes = want; bytes > g_dma.bytes; bytes = bytes > kPageBytes ? kPageBytes : 0u) {
         blk::DmaMem mem;
         if (!mem.alloc(g_ring, bytes, blk::kDma32)) continue;
@@ -980,7 +981,8 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
 }
 
 bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
-                              const Disk*& out_disk, blk::DirectReq& out_req, uint32_t& out_len) {
+                              const Disk*& out_disk, blk::SgSeg* seg_buf, size_t max_segs,
+                              blk::SgBatchReq& out_sg, uint32_t& out_len) {
     const auto ep = static_cast<int32_t>(msg.reserved);
     if (ep == ep_ctl) return false;
     const auto op = static_cast<abi::OpCode>(msg.op);
@@ -1004,7 +1006,7 @@ bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
         if (!found) continue;
 
         blk::BlkDev* dev = d->dev;
-        if (!dev || !dev->io_direct_batch) return false;
+        if (!dev || (!dev->io_direct_sg_batch && !dev->io_direct_batch)) return false;
         if (write && !dev->write_sector) return false;
         if (dev->media_changed && dev->media_changed(dev)) return false;
         if (first >= capacity || count > capacity - first) return false;
@@ -1028,26 +1030,23 @@ bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
         const ShmPins* pins = resolve_client_shm_pages(g_ring, msg.shm_id, (msg.shm_offset + len + kPageBytes - 1u) / kPageBytes);
         if (!pins) return false;
 
-        // Require a single physically contiguous run for DirectReq.
-        uint64_t phys_start = 0;
-        uint32_t phys_len = 0;
+        size_t n = 0;
         for (uint32_t off = msg.shm_offset, rem = len, take; rem; off += take, rem -= take) {
             const uint32_t in_page = off % kPageBytes;
             take = (kPageBytes - in_page < rem) ? (kPageBytes - in_page) : rem;
             const uint64_t pa = pins->pa[off / kPageBytes] + in_page;
             if (dev->dma32 && pa + take > blk::kDma32) return false;
-            if (phys_len == 0) {
-                phys_start = pa;
-                phys_len = take;
-            } else if (phys_start + phys_len == pa) {
-                phys_len += take;
+            if (n && seg_buf[n - 1u].phys_addr + seg_buf[n - 1u].byte_len == pa) {
+                seg_buf[n - 1u].byte_len += take;
             } else {
-                return false;
+                if (n >= max_segs) return false;
+                seg_buf[n++] = blk::SgSeg{pa, take};
             }
         }
+        if (n == 0 || (!dev->io_direct_sg_batch && n != 1u)) return false;
         if (!flush_range(*d, byte_off, len, write)) return false;
         out_disk = d;
-        out_req = blk::DirectReq{write, byte_off / ss, phys_start, len, msg.req_id};
+        out_sg = blk::SgBatchReq{write, byte_off / ss, seg_buf, n, msg.req_id};
         out_len = len;
         return true;
     }
@@ -1148,37 +1147,49 @@ bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
         size_t idx = 0;
         while (idx < nmsgs) {
             if (nmsgs - idx >= 2u) {
+                static blk::SgSeg bsegs[kMaxIpcBatch][kMaxShmPages];
                 const Disk* bdisk = nullptr;
-                blk::DirectReq breqs[kMaxIpcBatch]{};
+                blk::SgBatchReq sg_reqs[kMaxIpcBatch]{};
                 uint32_t blens[kMaxIpcBatch]{};
                 size_t bcount = 0;
                 for (size_t j = idx; j < nmsgs; ++j) {
                     const Disk* d = nullptr;
-                    blk::DirectReq rq{};
+                    blk::SgBatchReq rq{};
                     uint32_t rlen = 0;
-                    if (!prepare_direct_batch_req(msgs[j], ep_ctl, d, rq, rlen)) break;
+                    if (!prepare_direct_batch_req(msgs[j], ep_ctl, d, bsegs[bcount], kMaxShmPages, rq, rlen)) break;
                     if (bdisk && d != bdisk) break;
                     const uint32_t ss = d->sector_size();
-                    const uint64_t nsec = rq.byte_len / ss;
+                    const uint64_t nsec = rlen / ss;
                     bool conflict = false;
                     for (size_t k = 0; k < bcount; ++k) {
-                        if (!rq.is_write && !breqs[k].is_write) continue;
-                        const uint64_t knsec = breqs[k].byte_len / ss;
-                        if (rq.sector < breqs[k].sector + knsec && breqs[k].sector < rq.sector + nsec) {
+                        if (!rq.is_write && !sg_reqs[k].is_write) continue;
+                        const uint64_t knsec = blens[k] / ss;
+                        if (rq.sector < sg_reqs[k].sector + knsec && sg_reqs[k].sector < rq.sector + nsec) {
                             conflict = true;
                             break;
                         }
                     }
                     if (conflict) break;
                     bdisk = d;
-                    breqs[bcount] = rq;
+                    sg_reqs[bcount] = rq;
                     blens[bcount] = rlen;
                     ++bcount;
                 }
                 if (bcount >= 2u && bdisk && bdisk->dev) {
-                    for (size_t k = 0; k < bcount; ++k) bdisk->written |= breqs[k].is_write;
+                    for (size_t k = 0; k < bcount; ++k) bdisk->written |= sg_reqs[k].is_write;
                     mb();
-                    const bool ok = bdisk->dev->io_direct_batch(bdisk->dev, g_ring, breqs, bcount);
+                    bool ok = false;
+                    if (bdisk->dev->io_direct_sg_batch) {
+                        ok = bdisk->dev->io_direct_sg_batch(bdisk->dev, g_ring, sg_reqs, bcount);
+                    } else if (bdisk->dev->io_direct_batch) {
+                        blk::DirectReq flat[kMaxIpcBatch]{};
+                        for (size_t k = 0; k < bcount; ++k) {
+                            flat[k] = blk::DirectReq{sg_reqs[k].is_write, sg_reqs[k].sector,
+                                                     sg_reqs[k].segs[0].phys_addr, sg_reqs[k].segs[0].byte_len,
+                                                     sg_reqs[k].req_id};
+                        }
+                        ok = bdisk->dev->io_direct_batch(bdisk->dev, g_ring, flat, bcount);
+                    }
                     mb();
                     if (ok) {
                         g_batch_ios += static_cast<uint32_t>(bcount);

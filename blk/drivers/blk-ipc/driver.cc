@@ -7,7 +7,8 @@
 namespace blk {
 namespace {
 
-constexpr uint32_t kIpcShmBytes = 65536u; // 64 KiB bounce buffer for cached/unaligned transfers
+constexpr uint32_t kIpcShmBytes = 65536u;   // 64 KiB bounce buffer for cached/unaligned transfers
+constexpr uint32_t kIpcDirectMax = 262144u; // up to 256 KiB zero-copy client SHM passthrough
 
 struct BlkIpcDev {
     BlkDev base;
@@ -21,7 +22,7 @@ BlkIpcDev g_blk_ipc{};
 bool ipc_io_direct_shm(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector,
                        uint32_t shm_id, uint32_t shm_offset, uint32_t byte_len) {
     auto* d = reinterpret_cast<BlkIpcDev*>(self);
-    if (d->fd < 0 || shm_id == 0 || byte_len == 0 || byte_len > kIpcShmBytes) return false;
+    if (d->fd < 0 || shm_id == 0 || byte_len == 0 || byte_len > kIpcDirectMax) return false;
     abi::Sqe q = usr::make_sqe(is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
                                static_cast<uint32_t>(d->fd), 0, byte_len, 0, is_write ? 148u : 147u);
     q.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;

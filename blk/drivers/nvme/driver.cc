@@ -39,10 +39,11 @@ static_assert(sizeof(NvmeCqe) == 16, "NVMe CQE must be 16 bytes");
 
 constexpr uint32_t kQDepth = 16;
 constexpr uint32_t kMaxBatch = kQDepth - 1u;
-constexpr uint32_t kMaxDmaBytes = 65536u;
-constexpr uint32_t kPrpEntriesPerSlot = 16u;
-constexpr uint32_t kPrpSlotStride = kPrpEntriesPerSlot * sizeof(uint64_t);
-static_assert(kQDepth * kPrpSlotStride <= 4096u, "Per-slot PRP lists must fit in one 4 KiB page");
+constexpr uint32_t kMaxDmaBytes = 262144u; // 256 KiB per NVMe command
+constexpr uint32_t kPrpEntriesPerSlot = 64u;
+constexpr uint32_t kPrpSlotStride = kPrpEntriesPerSlot * sizeof(uint64_t); // 512 B (never crosses a 4 KiB page)
+constexpr uint32_t kPrpBytes = kQDepth * kPrpSlotStride;
+static_assert(kPrpBytes == 8192u, "Per-slot PRP lists fit cleanly in two 4 KiB pages");
 
 constexpr uintptr_t kRegCap = 0x00, kRegIntmc = 0x10, kRegCc = 0x14, kRegCsts = 0x1C, kRegAqa = 0x24, kRegAsq = 0x28, kRegAcq = 0x30;
 constexpr uint32_t kCcEnable = 1u, kCstsReady = 1u, kCstsFatal = 2u;
@@ -343,6 +344,34 @@ bool nvme_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t 
     return nvme_execute_io(d, ring);
 }
 
+bool nvme_io_direct_sg_batch(BlkDev* self, abi::IoRing& ring, const SgBatchReq* reqs, size_t count) {
+    auto* d = reinterpret_cast<NvmeDev*>(self);
+    if (!d->running || !reqs || count == 0) return false;
+    const uint32_t ss_mask = d->base.sector_size - 1u;
+    uint64_t pa[kMaxPages];
+    for (size_t at = 0; at < count;) {
+        if (!d->running) return false;
+        uint32_t posted = 0;
+        for (; posted < kMaxBatch && at < count; ++posted, ++at) {
+            const SgBatchReq& r = reqs[at];
+            if (!r.segs || r.seg_count == 0) return false;
+            size_t pages = 0;
+            uint32_t total = 0;
+            for (size_t i = 0; i < r.seg_count; ++i) {
+                if (r.segs[i].phys_addr == 0 || r.segs[i].byte_len == 0 || r.segs[i].byte_len > kMaxDmaBytes - total) return false;
+                if (i + 1u < r.seg_count && ((r.segs[i].phys_addr + r.segs[i].byte_len) & 0xFFFu) != 0) return false;
+                pages = nvme_add_pages(pa, pages, r.segs[i].phys_addr, r.segs[i].byte_len);
+                if (!pages) return false;
+                total += r.segs[i].byte_len;
+            }
+            if (total == 0 || (total & ss_mask) != 0) return false;
+            nvme_post_io(d, r.is_write, r.sector, pa, pages, total);
+        }
+        if (!nvme_execute_io(d, ring)) return false;
+    }
+    return true;
+}
+
 bool nvme_io_direct_batch(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) {
     auto* d = reinterpret_cast<NvmeDev*>(self);
     const uint32_t ss_mask = d->base.sector_size - 1u;
@@ -440,7 +469,7 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     uintptr_t* const vas[] = {&d.admin.sq_va, &d.admin.cq_va, &d.io.sq_va, &d.io.cq_va, &d.data_va, &d.prp_va};
     uint64_t* const pas[] = {&d.admin.sq_pa, &d.admin.cq_pa, &d.io.sq_pa, &d.io.cq_pa, &d.data_pa, &d.prp_pa};
     constexpr uint32_t kPages = sizeof(vas) / sizeof(vas[0]);
-    const bool mem = d.mem.alloc(ring, kPages * 4096u);
+    const bool mem = d.mem.alloc(ring, (kPages - 1u) * 4096u + kPrpBytes);
     for (uint32_t i = 0; i < kPages; ++i) *vas[i] = d.mem.va + i * 4096u, *pas[i] = d.mem.pa + i * 4096u;
     if (!mem || !nvme_start(&d, ring)) {
         nvme_release(&d.base, ring);
@@ -488,6 +517,7 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.write_sector = nvme_write_sector;
     d.base.io_direct_batch = nvme_io_direct_batch;
     d.base.io_direct_sg = nvme_io_direct_sg;
+    d.base.io_direct_sg_batch = nvme_io_direct_sg_batch;
     d.base.sync = nvme_sync;
     if (has_dsm) d.base.discard = nvme_discard;
     d.base.release = nvme_release;

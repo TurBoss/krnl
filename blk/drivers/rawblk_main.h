@@ -18,7 +18,7 @@ using PciBlkProbeFn = BlkDev* (*)(abi::IoRing&, const abi::PciDevInfo&);
 namespace detail {
 
 constexpr uint32_t kRawPageBytes  = 4096u;
-constexpr size_t   kRawMaxPages   = 16u;   // up to 64 KiB per scatter/gather request
+constexpr size_t   kRawMaxPages   = 64u;   // up to 256 KiB per scatter/gather request
 constexpr uint32_t kRawMaxBytes   = kRawPageBytes * static_cast<uint32_t>(kRawMaxPages);
 constexpr size_t   kRawMaxBatch   = 8u;
 
