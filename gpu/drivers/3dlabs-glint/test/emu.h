@@ -36,7 +36,8 @@ struct Card {
     std::vector<uint8_t> vram;
     size_t fb_bytes = 0;
     std::vector<uint32_t> gctl = std::vector<uint32_t>(0x1000 / 4);
-    std::vector<uint32_t> gtag = std::vector<uint32_t>(0x800); // the Gamma's Delta unit
+    std::vector<uint32_t> gtag = std::vector<uint32_t>(0x800); // the Gamma's Delta unit and modes
+    uint64_t gmode_set = 0; // Gamma mode registers written so far (undefined after reset)
     uint8_t* bus = nullptr; // host memory behind bus address bus_pa
     uint32_t bus_pa = 0;
     size_t bus_bytes = 0;
@@ -128,6 +129,10 @@ struct Card {
             return;
         }
         if (t == R::kCommandInterrupt) return (void)++interrupts;
+        if (t >= R::kPointMode && t <= R::kMaterialMode) {
+            gtag[t] = v, gmode_set |= 1ull << (t - R::kPointMode);
+            return;
+        }
         if (t >= G::kV0Float && t <= G::kDrawTriangle) {
             gtag[t] = v;
             if (t == G::kDrawTriangle)
@@ -453,7 +458,10 @@ struct Card {
         auto& t = mx[k].tag;
         const uint32_t dm = gtag[G::kDeltaMode];
         if ((cmd & (3u << 6)) != G::kRenderTrapezoid || !(cmd & G::kRenderSubPixel)) fail("DrawTriangle render %x", cmd);
-        if (!(dm & R::kDeltaTargetMx) || !(dm & G::kDeltaSubPixel) || !(dm & G::kDeltaSmooth) || (dm & (3u << 14))) fail("DeltaMode %x", dm);
+        if (!(dm & R::kDeltaTargetMx) || !(dm & G::kDeltaSubPixel) || !(dm & G::kDeltaSmooth) || (dm & (3u << 14)) || (dm & (1u << 12)) || (dm >> 16))
+            fail("DeltaMode %x", dm);
+        for (uint32_t m : R::kGammaModes)
+            if (!(gmode_set >> (m - R::kPointMode) & 1) || gtag[m]) fail("Gamma mode register %x not zero for Delta triangles", m);
         if (!!(cmd & G::kRenderTexture) != !!(dm & G::kDeltaTexture) || !!(cmd & G::kRenderFog) != !!(dm & G::kDeltaFog)) fail("Render %x and DeltaMode %x", cmd, dm);
         if (!!(t[G::kRasterizerMode] & R::kRmMultiGlint) != (nmx == 2)) fail("RasterizerMode %x with %u MX", t[G::kRasterizerMode], nmx);
         if ((t[G::kColorDdaMode] & 3) != 3) fail("ColorDDAMode %x", t[G::kColorDdaMode]);

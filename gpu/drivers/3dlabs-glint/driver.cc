@@ -189,7 +189,9 @@ void emit_reset(GlDev* d) {
         {kFbHardwareWriteMask, ~0u}, {kFbSoftwareWriteMask, ~0u}, {kDeltaMode, kDeltaTargetMx},
     };
     constexpr uint32_t n = sizeof(kState) / sizeof(Pair);
-    if (!room(d, 2 * (n + 6 + kTxBaseAddrs))) return;
+    constexpr uint32_t nm = sizeof(gl::kGammaModes) / sizeof(gl::kGammaModes[0]);
+    if (!room(d, 2 * (n + nm + 6 + kTxBaseAddrs))) return;
+    for (uint32_t t : gl::kGammaModes) reg(d, t, 0);
     if (dual(d)) {
         reg(d, gl::kBroadcastMask, 1), reg(d, gl::kScanlineOwnership, 1);
         reg(d, gl::kBroadcastMask, 2), reg(d, gl::kScanlineOwnership, 5);

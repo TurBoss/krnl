@@ -58,6 +58,15 @@ enum MxTag : uint32_t {
     kKdStart = 0x0dc, kLbWindowOffset = 0x11f, kPatternRamMode = 0x15f, kChromaTestMode = 0x1e3, kBroadcastMask = 0x26f,
     kCommandInterrupt = 0x532,
 };
+// Mode registers of the Gamma's own pipeline: zero for the Delta compatible use (Gamma PRM chapter 11)
+enum GammaTag : uint32_t {
+    kPointMode = 0x292, kLineMode = 0x295, kTriangleMode = 0x299, kRectangleMode = 0x29a, kRectangle2DMode = 0x29d,
+    kRectangle2DControl = 0x29e, kVertexMachineMode = 0x2a0, kTransformMode = 0x2a1, kGeometryMode = 0x2a2,
+    kNormalizeMode = 0x2a3, kLightingMode = 0x2a4, kColorMaterialMode = 0x2a5, kMaterialMode = 0x2a6,
+};
+constexpr uint32_t kGammaModes[] = {kPointMode, kLineMode, kTriangleMode, kRectangleMode, kRectangle2DMode,
+                                    kRectangle2DControl, kVertexMachineMode, kTransformMode, kGeometryMode,
+                                    kNormalizeMode, kLightingMode, kColorMaterialMode, kMaterialMode};
 constexpr uint32_t kTxBaseAddrs = 13, kLbPixelBytes = 8, kTxBaseShift = 5;
 constexpr uint32_t kFilterSyncTag = 0x400; // FilterMode: only the Sync tag reaches the output FIFOs
 constexpr uint32_t kDeltaTargetMx = 1u << 0;
