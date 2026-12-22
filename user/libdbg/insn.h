@@ -49,6 +49,8 @@ inline constexpr uint8_t kBreak[] = {0x91, 0xD0, 0x20, 1}; // ta 1
 inline constexpr uint8_t kBreak[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; // break.m 0 bundle
 #elif defined(__alpha__)
 inline constexpr uint8_t kBreak[] = {0x80, 0x00, 0x00, 0x00}; // call_pal 0x80 (bpt)
+#elif defined(__hppa__)
+inline constexpr uint8_t kBreak[] = {0x00, 0x00, 0x00, 0x00}; // break 0, 0
 #endif
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -122,6 +124,8 @@ inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
     return w == 0u ? 16u : 0u;
 #elif defined(__alpha__)
     return w == 0x00000080u ? 4u : 0u;
+#elif defined(__hppa__)
+    return w == 0x00000000u ? 4u : 0u;
 #else
     return w == 0x91D02001u ? 4u : 0u;
 #endif

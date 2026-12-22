@@ -17,7 +17,7 @@ struct Chan2d {
 struct Fmt2dInfo {
     uint8_t bpp;         // bits per pixel
     Chan2d r, g, b, a;
-    abi::PipeFmt pipe;   // sampled and rendered as; kR8Unorm stands for the bytes of kRgb888, kBgr888 and kA1
+    abi::PipeFmt pipe;   // sampled and rendered as; kR8Unorm stands for the bytes of kRgb888, kBgr888 and kA1; kNone: CPU only
     bool swap_rb;        // pipe format holds red and blue exchanged
     uint32_t bytes() const { return bpp >= 8 ? bpp / 8u : 1u; }
     uint64_t row_bytes(uint32_t w) const { return (uint64_t{w} * bpp + 7) / 8; }
@@ -43,6 +43,7 @@ inline constexpr Fmt2dInfo kFmt2d[static_cast<uint32_t>(abi::Fmt2d::kCount)] = {
     {8, {0, 0}, {0, 0}, {0, 0}, {0, 8}, abi::PipeFmt::kR8Unorm, false},
     {1, {0, 0}, {0, 0}, {0, 0}, {0, 1}, abi::PipeFmt::kR8Unorm, false},
     {8, {5, 3}, {2, 3}, {0, 2}, {0, 0}, abi::PipeFmt::kB2G3R3Unorm, false},
+    {32, {24, 8}, {16, 8}, {8, 8}, {0, 0}, abi::PipeFmt::kNone, false},
 };
 constexpr const Fmt2dInfo& fmt2d(abi::Fmt2d f) { return kFmt2d[static_cast<uint32_t>(f)]; }
 
@@ -54,9 +55,16 @@ constexpr abi::Fmt2d depth_fmt(uint32_t depth) {
 }
 constexpr uint32_t kDepths[] = {8, 15, 16, 24, 32};
 constexpr uint32_t fmt_depth(abi::Fmt2d f) {
+    if (f == abi::Fmt2d::kXbgr8888 || f == abi::Fmt2d::kRgbx8888) return 32; // displays of other channel orders
     for (uint32_t d : kDepths)
         if (depth_fmt(d) == f) return d;
     return 0;
+}
+
+// Pipe format a colour buffer of format f renders and samples as; kNone for formats only 2D commands draw
+constexpr abi::PipeFmt fmt2d_color(abi::Fmt2d f) {
+    if (!fmt2d_valid(f) || !fmt2d(f).r.bits || fmt2d(f).swap_rb || fmt2d(f).pipe == abi::PipeFmt::kNone) return abi::PipeFmt::kNone;
+    return fmt2d(f).bpp == 24 ? abi::PipeFmt::kB8G8R8Unorm : fmt2d(f).pipe;
 }
 
 // Same colour bits: a copy keeps every component both formats have.
