@@ -70,7 +70,11 @@ size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
             q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
             if (usr::pci_bind(ring, ln, "snd-srv", pid) < 0) continue; // another process drives it
             SndDev* d = nullptr;
-            if (usr::ring_call(ring, q) == 0 && pinfo.present) d = pass == 0 ? probe_hda_pci(ring, pinfo) : probe_ac97_pci(ring, pinfo);
+            if (usr::ring_call(ring, q) == 0 && pinfo.present) {
+                if (pass == 0) d = probe_hda_pci(ring, pinfo);
+                else if (pinfo.vendor == abi::kPciVendSgi && pinfo.device == abi::kPciDevSgiRad1) d = probe_rad1_pci(ring, pinfo);
+                else d = probe_ac97_pci(ring, pinfo);
+            }
             for (size_t i = 0; i < found; ++i) {
                 if (out[i] == d) d = nullptr; // the AC'97 driver has one state
             }

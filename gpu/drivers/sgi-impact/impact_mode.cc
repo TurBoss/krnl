@@ -6,6 +6,7 @@
 
 #include "drivers/common/mode.h"
 #include "drivers/sgi-impact/impact.h"
+#include "drivers/sgi-impact/impact_ge.h"
 
 namespace fb::impact {
 
@@ -186,8 +187,8 @@ bool mode_set_timing(ImpactDev* d, const ModeTables& t, bool full) {
         vc3_dctl_write(d);
         if (!full) {
             d->height = t.height;
-            // Hook: the GE screen height goes here, before the XMAP timing (impact_ge_screenres, IRIX 640x480_60
-            // trace [T]); false fails the mode set.
+            // the GE screen height before the XMAP timing (impact_ge_screenres, IRIX 640x480_60 trace [T])
+            if (!ge_screenres(d)) return false;
         }
     }
 
@@ -264,7 +265,8 @@ bool mode_prepare(const ImpactDev* d, const abi::DrmModeInfo& m, ModeTables& t) 
 
 bool mode_commit(ImpactDev* d, ModeTables& t) {
     d->vc3_ctl = kVc3DctlNormal;
-    // Hook: Linux recovers a hung board and switches the GE to the X context here (impact_hw_recover, impact_ge_x_ctx)
+    // Linux recovers a hung board here (impact_hw_recover, not ported); the mode set runs in the X context
+    if (!ge_x_ctx(d)) return false;
     slots_sync(d); // the new layout loses the buffers' pixels
     if (!mode_set_timing(d, t, false)) return false;
     mode_adopt(d, t);

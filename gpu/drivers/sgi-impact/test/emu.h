@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include "drivers/sgi-impact/test/ge_emu.h"
+
 namespace emu {
 
 struct Impact {
@@ -58,12 +60,16 @@ struct Impact {
     uint8_t dispen = 0;
     std::function<uint8_t(bool)> ddc_read;
     std::function<void(bool, uint8_t)> ddc_write;
+    // Geometry engine
+    Ge ge;
     // Counters
     uint64_t fills = 0, monos = 0, uploads = 0, readbacks = 0, words = 0, pixels_in = 0, pixels_out = 0;
 
     void reset(uint32_t w, uint32_t h) {
         W = w, H = h;
         for (auto& b : fb) b.assign(size_t{w} * h, 0);
+        ge.reset(w, h, fb, rss);
+        ge.error = [this](const std::string& m) { fail(m); };
     }
     void fail(const std::string& s) {
         if (error) error(s);
@@ -88,7 +94,8 @@ struct Impact {
     uint8_t* xlate(uint32_t s, uint64_t a, bool write) {
         const Table& t = tbl[s];
         if (t.base <= 9 || !t.max) return fail("DMA through selector " + std::to_string(s) + " without a table"), nullptr;
-        if (!write != (t.base & 1)) return fail("DMA direction against table bit 0 of selector " + std::to_string(s)), nullptr;
+        // under the IRIX microcode bit 0 of a table base marks the command pool (selector 4), not the direction [S]
+        if (!ge.hq_written && !write != (t.base & 1)) return fail("DMA direction against table bit 0 of selector " + std::to_string(s)), nullptr;
         const uint64_t page = a >> 12;
         if (page >= t.max || page >= (uint64_t{1} << t.pgbits)) return fail("DMA past the table of selector " + std::to_string(s) + " at " + hex(a)), nullptr;
         const uint8_t* e = phys((t.base & ~uint64_t{7}) + page * 4, 4);
@@ -237,6 +244,9 @@ struct Impact {
             st.pay.push_back(word);
             if (--st.need) return;
         } else {
+            // the GE's words: context restore, its tokens and their payloads, raw blocks, vertex attributes (prefix)
+            if (!kernel && (ge.busy() || (word & 0x80000000u && ge.raw_ok()) || (!(word & 0x80000000u) && (word >> 24 || !(word >> 16)))))
+                return ge.word(word);
             st.hdr = word, st.pay.clear();
             if (word & 0x80000000u) return fail("raw block in the FIFO");
             st.need = (word & 0xff) / 4;
@@ -244,6 +254,7 @@ struct Impact {
         }
         const uint32_t h = st.hdr, unit = h >> 17 & 0x7f, op = h >> 8 & 0x1ff;
         if (kernel) return ktable(unit, op, st.pay);
+        if ((unit == 0x0c || unit == 0x0e) && ge.texmode_due) return fail("RSS write after the manager's first switch-in before its texmode1 list [S]");
         if (unit == 0x0c || unit == 0x0e) return exec_rss(op, st.pay.empty() ? 0 : st.pay[0], unit == 0x0e);
         if (unit >= 4 && unit <= 7) return unit_hq(unit, op, st.pay);
         fail("FIFO header " + hex(h));
@@ -270,11 +281,21 @@ struct Impact {
         case 0x020000: return 3; // RE sync, RSS idle
         case 0x020008: case 0x020100: case 0x020200: return 0;
         case 0x020010: return flags;
+        case 0x011020: return ge.intr;
+        case 0x011008: return other.count(off) ? other[off] & 0xffff : 0; // the companion reads back 0x0000900f [T]
         }
+        if (off >= 0x050000 && off < 0x050000 + 5120 * 4) return ge.hq[(off - 0x050000) / 4] & 0xffffff;
         return other.count(off) ? other[off] : 0;
     }
     void w32(uint32_t off, uint32_t v) {
-        if (off == 0x020400 || off == 0x020404) return command(user, v, false);
+        if (off == 0x020400 || off == 0x020404 || off == 0x120400 || off == 0x120404) return command(user, v, false);
+        if (off == 0x020010 && v == 0x00100000) ge.flush_write();
+        if (off == 0x130500) return ge.save_request(v);
+        if (off == 0x011028) return void(ge.intr &= ~v);
+        if (off == 0x011070) ge.vectors = v != 0;
+        if (off == 0x011000) ge.cfg0 = v;
+        if (off >= 0x050000 && off < 0x050000 + 5120 * 4) return ge.hq_write((off - 0x050000) / 4, v);
+        if (off >= 0x058040 && off < 0x058050) return ge.ge_port((off - 0x058040) / 8, off & 4, v);
         if (off == 0x130400 || off == 0x130404) return command(kern, v, true);
         if (off == 0x020018) return void(flags &= ~v);
         if (off == 0x072000 + 0x038) {

@@ -54,6 +54,7 @@ struct Rig {
     float subpixel = 8;         // steps of a pixel in vertex positions
     bool in_range = false;      // vertices within FbDev::tnl_coord_min/max, as tnl keeps them, for setups that take no others
     bool tiled_color = false; // colour windows in the driver's layout (color_layout), read through color_read or a CPU view
+    std::function<void(P::Surface&)> place; // moves a window's buffer where the card draws, as its hw_bo_place does
     std::function<void()> open;   // a new card
     std::function<void()> finish; // what the CPU reads after this is what was drawn
     // What the state makes of the colours of the triangle and the textures
@@ -289,6 +290,7 @@ P::Surface window(PipeFmt fmt, uint32_t at) {
         check(ok, "colour layout of format %u", static_cast<uint32_t>(fmt));
         if (ok) s.tiling = c.tiling, s.pitch = c.pitch, s.mem = {at, c.bytes};
     }
+    if (g_rig.place) g_rig.place(s);
     return s;
 }
 // A level of a texture, as gpu-srv describes it to a driver with a layout of its own
@@ -430,7 +432,7 @@ bool same_memory(const std::vector<uint8_t>& want) { // what follows the memory 
 }
 // A copy in one surface, overlapping or not, or to another one: every byte of the card's memory
 void test_blit(const P::Surface& from) {
-    if (from.tiling) return; // copies of the driver's layout: color_2d, not the bytes of linear rows
+    if (from.tiling || !dev()->pipe_blit) return; // copies of the driver's layout: color_2d, not the bytes of linear rows
     P::Surface to = from;
     if (rnd(2)) to.mem.vram = g_rig.second_at;
     const uint32_t n = P::fmt_info(from.fmt).bytes, w = 1 + rnd(200), h = 1 + rnd(120);

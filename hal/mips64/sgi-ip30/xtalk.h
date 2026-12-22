@@ -374,11 +374,12 @@ inline void xbow_probe() {
     for (uint8_t wid = 0x9u; wid <= 0xEu; ++wid) probe_wid(wid);
 }
 
-// Locate the BaseIO IOC3 UARTA via whichever Bridge DevIO window currently decodes the IOC3 BAR
+// Locate a register offset inside the BaseIO IOC3 BAR0 via whichever Bridge DevIO window decodes it
 // (implements Linux hotfix-mips64-ip30-console-devio.patch).
-constexpr uint32_t kIoc3UartAOff = 0x20178u; // offsetof(struct ioc3, sregs.uarta)
+constexpr uint32_t kIoc3UartAOff   = 0x20178u; // offsetof(struct ioc3, sregs.uarta)
+constexpr uint32_t kIoc3M48t35Off  = 0x80000u; // BaseIO IOC3 ByteBus M48T35 Timekeeper NVRAM/RTC
 
-inline uintptr_t ioc3_uarta_virt() {
+inline uintptr_t ioc3_virt(uint32_t ioc3_off) {
     const uintptr_t bridge = swin_virt(kBaseIoWidget);
     if (g_xbow.ioc3_pci_base == 0u) {
         const uintptr_t cfg = bridge + kBridgeType0CfgBase +
@@ -388,7 +389,7 @@ inline uintptr_t ioc3_uarta_virt() {
     }
     if (g_xbow.ioc3_pci_base == 0u) return 0u;
 
-    const uint32_t pci = g_xbow.ioc3_pci_base + kIoc3UartAOff;
+    const uint32_t pci = g_xbow.ioc3_pci_base + ioc3_off;
     for (uint32_t x = 0; x < kBridgeDevCnt; ++x) {
         const uint32_t reg = xtalk_r32(bridge + kBridgeDeviceBase + x * 8u);
         if ((reg & kBridgeDevIoMem) == 0u) continue;
@@ -400,6 +401,8 @@ inline uintptr_t ioc3_uarta_virt() {
     }
     return 0u;
 }
+
+inline uintptr_t ioc3_uarta_virt() { return ioc3_virt(kIoc3UartAOff); }
 
 inline uint64_t ioc3_uarta_phys() {
     const uintptr_t v = ioc3_uarta_virt();
