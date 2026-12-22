@@ -770,7 +770,7 @@ $(DISK_IMG): $(TCPDUMP_PORT)
 endif
 
 IMAGE_DIR := build/$(ARCH)/image
-EXT2_SIZE_MIB := 24
+EXT2_SIZE_MIB := 32
 ifneq ($(ARCH),sparc64)
 EXT2_SHARED_LIBS := build/$(ARCH)/libc.so build/$(ARCH)/libGL.so build/$(ARCH)/libSDL.so build/$(ARCH)/libfoo.so build/$(ARCH)/libbar.so
 EXT2_DYN_BINS := $(USER_DIR)/dltest.elf
@@ -1420,7 +1420,7 @@ endif
 PIC_DIR := $(USER_DIR)/pic
 LIBC_PIC_SRCS := libc fltconv stdlib_ext math math_c99 fenv softquad scanf posix_ext calendar socket posix_std pthread
 LIBC_PIC_OBJS := $(patsubst %,$(PIC_DIR)/libc_%.o,$(LIBC_PIC_SRCS)) $(PIC_DIR)/libusr_alloc.o $(PIC_DIR)/libusr_context.o
-ifneq ($(filter x86 ppc arm sparc,$(ARCH)),)
+ifneq ($(filter x86 ppc arm sparc ia64,$(ARCH)),)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_div64.o
 endif
 ifeq ($(ARCH),arm)
