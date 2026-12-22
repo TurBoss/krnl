@@ -2816,7 +2816,7 @@ $(USER_DIR)/fb_m9x_%.o: gpu/drivers/matrox-m9x/%.cc $(M9X_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-CHROME9_HDRS := $(wildcard gpu/drivers/via-chrome9/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+CHROME9_HDRS := $(wildcard gpu/drivers/via-chrome9/*.h) $(wildcard gpu/drivers/via-common/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
 $(USER_DIR)/fb_chrome9.o: gpu/drivers/via-chrome9/driver.cc $(CHROME9_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
