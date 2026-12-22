@@ -109,6 +109,7 @@ void Task::set_state(TaskState s) {
     if (ready_level != 0) g_ready[ready_level - 1u].clear(slot);
     ready_level = 0;
     if (s == TaskState::kRunnable) enqueue_ready();
+    update_rt_reservation(*this);
 }
 
 void Task::set_stop(uint8_t why, bool on) {
@@ -132,10 +133,18 @@ void Task::set_nice(int8_t value) {
 }
 
 void Task::set_rt_prio(uint8_t value) {
-    rt_prio = value;
-    if (ready_level == 0) return;
-    g_ready[ready_level - 1u].clear(slot);
-    enqueue_ready();
+    if constexpr (!kRtClass) {
+        (void)value;
+        rt_prio = 0;
+        return;
+    } else {
+        rt_prio = value;
+        if (ready_level != 0) {
+            g_ready[ready_level - 1u].clear(slot);
+            enqueue_ready();
+        }
+        update_rt_reservation(*this);
+    }
 }
 
 void Task::wait_on(WaitOn kind, uint64_t id) {

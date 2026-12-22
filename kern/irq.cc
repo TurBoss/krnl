@@ -287,18 +287,24 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kSetSched: {
             Task* target = (sqe.handle == 0 || sqe.handle == 0xFFFFFFFFu) ? t : find_task_by_id(sqe.handle);
             if (!target) return abi::kErrNoEnt;
-            if (sqe.op_flags == 0x7FFFFFFFu) {
-                return static_cast<int32_t>(target->rt_prio);
+            if constexpr (!kRtClass) {
+                if (sqe.op_flags == 0x7FFFFFFFu) return static_cast<int32_t>(target->rt_prio);
+                if (sqe.op_flags == 0) return abi::kErrOk;
+                return abi::kErrNotImpl;
+            } else {
+                if (sqe.op_flags == 0x7FFFFFFFu) {
+                    return static_cast<int32_t>(target->rt_prio);
+                }
+                if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
+                if (sqe.op_flags > static_cast<uint32_t>(kRtPriLevels)) return abi::kErrInval;
+                target->set_rt_prio(static_cast<uint8_t>(sqe.op_flags));
+                target->time_slice = slice_for(*target);
+                if (target->runnable() && target->running_on_cpu < 0) {
+                    g_to_place.set(target->slot);
+                    g_place_due = true;
+                }
+                return abi::kErrOk;
             }
-            if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
-            if (sqe.op_flags > static_cast<uint32_t>(kRtPriLevels)) return abi::kErrInval;
-            target->set_rt_prio(static_cast<uint8_t>(sqe.op_flags));
-            target->time_slice = slice_for(*target);
-            if (target->runnable() && target->running_on_cpu < 0) {
-                g_to_place.set(target->slot);
-                g_place_due = true;
-            }
-            return abi::kErrOk;
         }
         case abi::OpCode::kUnshare:
             return handle_unshare(t);

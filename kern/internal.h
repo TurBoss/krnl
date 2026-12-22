@@ -45,6 +45,19 @@ struct PciDevice;
 struct PerCpu;
 struct StrBlock;
 struct FaultDetail;
+
+#ifndef KRNL_RT_CLASS
+#define KRNL_RT_CLASS 1
+#endif
+#ifndef KRNL_RT_RESERVE
+#define KRNL_RT_RESERVE 1
+#endif
+#ifndef KRNL_RT_LOCAL_TIMER
+#define KRNL_RT_LOCAL_TIMER 1
+#endif
+constexpr bool kRtClass = KRNL_RT_CLASS != 0;
+constexpr bool kRtReserve = kRtClass && (KRNL_RT_RESERVE != 0);
+constexpr bool kRtLocalTimer = KRNL_RT_LOCAL_TIMER != 0;
 extern const hal::HalOps* g_hal;
 extern const hal::BootInfo* g_boot;
 extern kern::Pmm g_pmm;
@@ -642,7 +655,8 @@ struct Task {
     uint32_t syscalls;
     uint32_t switches;
     int8_t nice;
-    uint8_t rt_prio; // 0 = nice scheduling; 1..8 = RT FIFO priority, 8 highest
+    uint8_t rt_prio; // 0 = nice scheduling; 1..8 = RT FIFO priority, 8 highest (only 0 with RT_CLASS=0)
+    uint32_t rt_cpu1; // CPU + 1 reserved for this pinned RT task, 0 = none
     uint8_t time_slice;
     bool computes; // a timer tick has passed since it last waited
     bool woke;     // it has made another task ready since it last waited
@@ -698,7 +712,7 @@ public:
 
 // Runnable tasks by priority. A set bit in g_ready_levels may be stale, a clear one is not.
 // Levels 0..7 are real-time priorities 8..1 (RT preempts nice scheduling), followed by nice -20..19.
-constexpr int kRtPriLevels = 8;
+constexpr int kRtPriLevels = kRtClass ? 8 : 0;
 constexpr int kNiceMin = -20, kNiceLevels = 40;
 constexpr int kSchedLevels = kRtPriLevels + kNiceLevels;
 static_assert(kSchedLevels <= 64, "g_ready_levels has one bit per level");
@@ -734,6 +748,8 @@ struct alignas(64) PerCpu {
     volatile uint32_t tlb_ack = 0;
     uint64_t tick_deadline = 0;
     uint64_t timer_at = 0;         // what the timer is set for
+    uint64_t local_deadline = 0;   // earliest deadline of pinned RT tasks homed on this CPU, 0 = none
+    uint32_t rt_pinned = 0;        // pinned RT tasks that reserve this CPU from nice tasks
     size_t held = kNoTask;         // ready task kept for this CPU, whose task is about to wait
     uint64_t hold_at = 0;          // next look at it, 0 without one
     bool held_seen = false;        // the last look has found it already
@@ -1611,6 +1627,10 @@ inline Task* current_task() {
 inline bool same_package(uint32_t a, uint32_t b) { return g_per_cpu[a].topo.package == g_per_cpu[b].topo.package; }
 
 inline bool outranks(const Task& a, const Task& b); // defined below with the slice helpers
+uint32_t pinned_rt_cpu(const Task& t);
+void update_rt_reservation(Task& t);
+bool cpu_rt_reserved(uint32_t cpu);
+bool has_unreserved_cpu(const Task& t);
 
 inline bool task_eligible_for_cpu(size_t idx, hal::CpuId cpu) {
     if (idx >= g_task_count) return false;
@@ -1618,7 +1638,9 @@ inline bool task_eligible_for_cpu(size_t idx, hal::CpuId cpu) {
     if (!t.runnable()) return false;
     if (t.running_on_cpu != -1 && t.running_on_cpu != static_cast<int32_t>(cpu)) return false;
     if (t.held_by != 0 && t.held_by != cpu + 1u) return false;
-    return affinity(t).test(cpu);
+    if (!affinity(t).test(cpu)) return false;
+    if (kRtReserve && t.rt_prio == 0 && cpu_rt_reserved(cpu) && has_unreserved_cpu(t)) return false;
+    return true;
 }
 
 inline uint8_t slice_for_nice(int8_t nice) {
@@ -1627,16 +1649,26 @@ inline uint8_t slice_for_nice(int8_t nice) {
     return 1u;
 }
 
-inline uint8_t slice_for(const Task& t) { return t.rt_prio != 0 ? 255u : slice_for_nice(t.nice); }
+inline uint8_t slice_for(const Task& t) {
+    if constexpr (!kRtClass) {
+        return slice_for_nice(t.nice);
+    } else {
+        return t.rt_prio != 0 ? 255u : slice_for_nice(t.nice);
+    }
+}
 
 // Effective priority: RT beats nice scheduling, higher RT priority wins, equal RT does not.
 inline bool outranks(const Task& a, const Task& b) {
-    if (a.rt_prio != 0 || b.rt_prio != 0) {
-        if (a.rt_prio == 0) return false;
-        if (b.rt_prio == 0) return true;
-        return a.rt_prio > b.rt_prio;
+    if constexpr (!kRtClass) {
+        return a.nice < b.nice;
+    } else {
+        if (a.rt_prio != 0 || b.rt_prio != 0) {
+            if (a.rt_prio == 0) return false;
+            if (b.rt_prio == 0) return true;
+            return a.rt_prio > b.rt_prio;
+        }
+        return a.nice < b.nice;
     }
-    return a.nice < b.nice;
 }
 
 // Whether is(server) holds for the service that t waits for, or for one that this one waits for, and so on

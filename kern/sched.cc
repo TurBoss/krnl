@@ -142,15 +142,74 @@ bool core_idle(uint32_t c) {
     return true;
 }
 
+// CPU of a task pinned to one online CPU with RT priority; kNone if it is not such a task.
+uint32_t pinned_rt_cpu(const Task& t) {
+    if constexpr (!kRtClass) {
+        (void)t;
+        return kern::CpuSet::kNone;
+    } else {
+        if (t.rt_prio == 0) return kern::CpuSet::kNone;
+        const kern::CpuSet& a = affinity(t);
+        const uint32_t c = a.next(0);
+        if (c == kern::CpuSet::kNone || a.next(c + 1u) != kern::CpuSet::kNone ||
+            c >= g_cpu_limit || !g_online_cpus.test(c)) {
+            return kern::CpuSet::kNone;
+        }
+        return c;
+    }
+}
+
+// A single-CPU RT task reserves that CPU from nice scheduling. This keeps servers and
+// background work off the CPU an RT loop is pinned to while that loop sleeps.
+void update_rt_reservation(Task& t) {
+    if constexpr (!kRtReserve) {
+        (void)t;
+        return;
+    } else {
+        const bool active = t.state == TaskState::kRunnable || t.state == TaskState::kBlocked;
+        const uint32_t want = active ? pinned_rt_cpu(t) : kern::CpuSet::kNone;
+        const uint32_t had = t.rt_cpu1 != 0 ? t.rt_cpu1 - 1u : kern::CpuSet::kNone;
+        if (had == want) return;
+        if (had != kern::CpuSet::kNone && had < g_cpu_limit && g_per_cpu[had].rt_pinned > 0u) {
+            --g_per_cpu[had].rt_pinned;
+        }
+        if (want != kern::CpuSet::kNone && want < g_cpu_limit) {
+            ++g_per_cpu[want].rt_pinned;
+        }
+        t.rt_cpu1 = want == kern::CpuSet::kNone ? 0u : want + 1u;
+    }
+}
+
+bool cpu_rt_reserved(uint32_t cpu) {
+    if constexpr (!kRtReserve) {
+        (void)cpu;
+        return false;
+    } else {
+        return cpu < g_cpu_limit && g_per_cpu[cpu].rt_pinned != 0u;
+    }
+}
+
+// Whether a nice task has an allowed online CPU that no pinned RT task reserves.
+bool has_unreserved_cpu(const Task& t) {
+    const kern::CpuSet& allowed = affinity(t);
+    for (uint32_t c = allowed.next(0); c != kern::CpuSet::kNone; c = allowed.next(c + 1u)) {
+        if (g_online_cpus.test(c) && !cpu_rt_reserved(c)) return true;
+    }
+    return false;
+}
+
 // Idle CPU for a task: an idle core before the idle sibling of a busy thread, and the CPU it last ran on, then
 // its package, before others of the same kind. kNone when all allowed CPUs are busy.
 uint32_t pick_idle_cpu(const Task& t, bool whole_core_only) {
     const kern::CpuSet& allowed = affinity(t);
     const uint32_t last = t.last_cpu;
-    const bool last_ok = g_idle_cpus.test(last) && allowed.test(last);
+    const bool avoid_reserved = kRtReserve && t.rt_prio == 0 && has_unreserved_cpu(t);
+    const bool last_ok = g_idle_cpus.test(last) && allowed.test(last) &&
+                         (!avoid_reserved || !cpu_rt_reserved(last));
     if (last_ok && core_idle(last)) return last;
     uint32_t core = kern::CpuSet::kNone, near_thread = core, thread = core;
     kern::CpuSet::for_each_common(g_idle_cpus, allowed, [&](uint32_t c) {
+        if (avoid_reserved && cpu_rt_reserved(c)) return false;
         const bool near = same_package(c, last);
         if (core_idle(c)) {
             if (near || core == kern::CpuSet::kNone) core = c;
@@ -198,11 +257,19 @@ void wake_cpu_for(const Task& t) {
         }
         return;
     }
-    // If the task cannot run on our CPU (e.g. pinned to Core 1 via kSpawnCore1),
+    // If the task cannot or should not run on our CPU (affinity or RT reservation),
     // nudge an allowed online CPU even if it is currently busy.
-    if (!affinity(t).test(current_cpu())) {
-        const uint32_t busy = affinity(t).next(0);
-        if (busy != kern::CpuSet::kNone) kick_cpu(busy);
+    const uint32_t here = current_cpu();
+    const bool here_ok = affinity(t).test(here) &&
+                         (t.rt_prio != 0 || !cpu_rt_reserved(here) || !has_unreserved_cpu(t));
+    if (!here_ok) {
+        const bool avoid_reserved = kRtReserve && t.rt_prio == 0 && has_unreserved_cpu(t);
+        for (uint32_t c = affinity(t).next(0); c != kern::CpuSet::kNone; c = affinity(t).next(c + 1u)) {
+            if (!g_online_cpus.test(c)) continue;
+            if (avoid_reserved && cpu_rt_reserved(c)) continue;
+            kick_cpu(c);
+            break;
+        }
     }
 }
 
@@ -352,6 +419,15 @@ void set_timer(PerCpu& pc, uint64_t at) {
     g_hal->timer_set_next(at);
 }
 
+#if KRNL_RT_LOCAL_TIMER
+void note_local_deadline(PerCpu& pc, uint64_t at) {
+    uint64_t cur = __atomic_load_n(&pc.local_deadline, __ATOMIC_RELAXED);
+    while (cur == 0 || at < cur) {
+        if (__atomic_compare_exchange_n(&pc.local_deadline, &cur, at, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) break;
+    }
+}
+#endif
+
 // Takes the alarm for the next deadline unless another CPU wakes early enough for it. g_clock_lock held.
 bool take_alarm(uint32_t cpu) {
     const uint64_t at = g_next_deadline;
@@ -373,6 +449,10 @@ void arm_timer(uint32_t cpu, uint64_t at) {
             else if (g_alarm_at < at) at = g_alarm_at;
         }
     }
+    if constexpr (kRtLocalTimer) {
+        const uint64_t local = __atomic_load_n(&g_per_cpu[cpu].local_deadline, __ATOMIC_ACQUIRE);
+        if (local != 0 && local > now && local < at) at = local;
+    }
     if (const uint64_t look = g_per_cpu[cpu].hold_at; look != 0 && look < at) at = look;
     set_timer(g_per_cpu[cpu], at);
 }
@@ -381,11 +461,23 @@ void note_timer_deadline(uint64_t at) {
     if (at == 0) return;
     const uint32_t cpu = current_cpu();
     PerCpu& pc = g_per_cpu[cpu];
+    // Each CPU also tracks its own next deadline, so a task pinned there is woken by
+    // its local timer instead of waiting for another CPU's alarm and an IPI.
+#if KRNL_RT_LOCAL_TIMER
+    note_local_deadline(pc, at);
+#endif
     {
         kern::SpinLockGuard guard(g_clock_lock);
-        if (g_next_deadline != 0 && g_next_deadline <= at) return;
-        store_deadline(g_next_deadline, at);
-        if (!take_alarm(cpu)) return;
+        if constexpr (kRtLocalTimer) {
+            if (g_next_deadline == 0 || at < g_next_deadline) {
+                store_deadline(g_next_deadline, at);
+                (void)take_alarm(cpu);
+            }
+        } else {
+            if (g_next_deadline != 0 && g_next_deadline <= at) return;
+            store_deadline(g_next_deadline, at);
+            if (!take_alarm(cpu)) return;
+        }
     }
     if (at < pc.timer_at) set_timer(pc, at);
 }
@@ -737,13 +829,18 @@ bool held_too_long(PerCpu& pc) {
 
 // True when an RT task that may run on cpu is ready. Scans the sets because bits in g_ready_levels may be stale.
 bool any_rt_ready_for(hal::CpuId cpu) {
-    if ((g_ready_levels & ((1ULL << kRtPriLevels) - 1u)) == 0) return false;
-    for (int level = 0; level < kRtPriLevels; ++level) {
-        for (uint32_t i = g_ready[level].next(0); i != kern::TaskSet::kNone; i = g_ready[level].next(i + 1u)) {
-            if (task_eligible_for_cpu(i, cpu)) return true;
+    if constexpr (!kRtClass) {
+        (void)cpu;
+        return false;
+    } else {
+        if ((g_ready_levels & ((1ULL << kRtPriLevels) - 1u)) == 0) return false;
+        for (int level = 0; level < kRtPriLevels; ++level) {
+            for (uint32_t i = g_ready[level].next(0); i != kern::TaskSet::kNone; i = g_ready[level].next(i + 1u)) {
+                if (task_eligible_for_cpu(i, cpu)) return true;
+            }
         }
+        return false;
     }
-    return false;
 }
 
 void schedule_next() {
@@ -966,6 +1063,7 @@ int32_t handle_affinity(Task* t, Task& target, const abi::Sqe& sqe, bool* should
     }
     if (!any) return abi::kErrInval;
     set.assign(next);
+    update_rt_reservation(target);
     const int32_t on = target.running_on_cpu;
     if (on >= 0 && !set.test(static_cast<uint32_t>(on))) {
         if (static_cast<uint32_t>(on) == current_cpu()) *should_resched = true;
@@ -1414,6 +1512,7 @@ struct DynamicElfStage {
     t.parent_tid = parent ? parent->pid : 0;
     t.nice = parent ? parent->nice : 0;
     t.rt_prio = 0;
+    t.rt_cpu1 = 0;
     t.time_slice = slice_for(t);
     inherit_affinity(t, parent);
     t.running_on_cpu = -1;
@@ -1895,6 +1994,7 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.switches = 0;
     child.nice = caller->nice;
     child.rt_prio = 0;
+    child.rt_cpu1 = 0;
     child.time_slice = slice_for(child);
     child.code_lo = parent->code_lo, child.code_hi = parent->code_hi;
     inherit_affinity(child, parent);
@@ -2314,15 +2414,20 @@ void on_timer_tick() {
     PerCpu& pc = g_per_cpu[cpu];
     const bool looked = pc.hold_at != 0, release = held_too_long(pc);
     const bool tick = g_hal->timer_now() + (g_tick_interval >> 6) >= pc.tick_deadline;
+    // The per-CPU timer path also handles lazy deadlines; without local timers keep
+    // the original global-alarm behaviour.
+    const bool deadline_now = kRtLocalTimer
+        ? (deadline_due() || (!idle && deadline_due(g_next_lazy)))
+        : deadline_due();
     if (tick) {
         __atomic_fetch_add(&pc.ticks, 1u, __ATOMIC_RELAXED);
         (void)arm_next_tick(cpu);
-    } else {
+    } else if (!kRtLocalTimer || !deadline_now) {
         arm_timer(cpu, pc.tick_deadline);
     }
     advance_clock();
     service_pending_tlb_shootdown(cpu);
-    if (looked && !release && !tick && !deadline_due()) return;
+    if (looked && !release && !tick && !deadline_now) return;
 
     const size_t cur_idx = __atomic_load_n(&g_per_cpu[cpu].current_idx, __ATOMIC_ACQUIRE);
     constexpr bool ready_mask_lock_free = __atomic_always_lock_free(sizeof(g_ready_services), nullptr);

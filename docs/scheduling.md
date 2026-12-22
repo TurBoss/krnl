@@ -91,10 +91,12 @@ they are busy. They have to block to be woken.
 
 ## Real-time class
 
-An explicit RT class sits above the nice levels. `kSetSched` (opcode 62) sets a task's FIFO
-priority 1..8 (8 highest, 0 returns to nice scheduling); setting needs uid 0 or `kCapSuper`.
-The scheduler has 8 RT levels (`g_ready[0..7]`, priority 8..1) followed by the 40 nice
-levels (`g_ready[8..47]`). RT tasks keep a 255-tick slice that no tick decrements, so they
+An explicit RT class sits above the nice levels when enabled (`RT=1` or `RT_CLASS=1`).
+`kSetSched` (opcode 62) sets a task's FIFO priority 1..8 (8 highest, 0 returns to nice
+scheduling); setting needs uid 0 or `kCapSuper`. In an RT build the scheduler has 8 RT levels
+(`g_ready[0..7]`, priority 8..1) followed by the 40 nice levels (`g_ready[8..47]`); with the
+default `RT_CLASS=0` build the 8 RT levels are omitted and `kSetSched` reports priority 0 and
+refuses non-zero priorities with `kErrNotImpl`. RT tasks keep a 255-tick slice that no tick decrements, so they
 run until they block, yield or a higher RT priority wakes; only then equal priorities get
 their turn. When any RT
 task is ready on a CPU, the woken-service, IPC-handoff and service-queue shortcuts are
@@ -114,3 +116,40 @@ sets RT priority 8, and measures the lateness of a 1 kHz absolute-deadline loop 
 `rdtime`, reporting min/avg/p50/p99/max in ticks. Before that it checks that two equal RT
 tasks on one CPU run one after the other while another CPU wakes tasks there. It is built
 for riscv64 only, the one architecture where programs read the counter of `kSleepAbs`.
+`latency-histogram` is the long-running companion (also riscv64 only): it measures base
+(25 µs) and servo (1 ms) threads with configurable periods, bins and CPUs, keeps a
+LinuxCNC-style latency histogram, and plots the maximum latency per interval as a 2D
+history graph so spikes that happen minutes apart are obvious. Pass `--gui` to show the
+live dashboard full screen on the framebuffer (direct boot framebuffer mapping, PSF font
+from `/boot`, optional `/dev/kbd` for `q`/ESC), or `--once` for a static text report.
+The histogram is centered on zero with negative bins on the left and positive bins on the right.
+A single-CPU RT task reserves its CPU from nice scheduling while it is active, so servers and
+background work stay off that core while the RT task sleeps. Timer deadlines of pinned RT
+tasks are also tracked per CPU, so a pinned RT task on another core is woken by that core's
+own timer instead of the global earliest-deadline CPU and an IPI.
+
+### Build switches
+
+The kernel Makefile exposes each part as a separate build argument. Real-time
+scheduling is disabled by default (`RT=0`); `RT` supplies the default for the other
+three, so `RT=1` enables everything and each switch can override it independently.
+`RT_RESERVE` is inactive without `RT_CLASS`, and `RT_LOCAL_TIMER` only tracks pinned RT
+tasks, so it has no effect without `RT_CLASS`:
+
+- `RT_CLASS=0` (default with `RT=0`) removes the RT FIFO priority class; `kSetSched`
+  reports RT priority 0 and refuses non-zero priorities with `kErrNotImpl`, while nice
+  scheduling and `kSleepAbs` remain available.
+- `RT_RESERVE=0` disables CPU reservation for pinned single-CPU RT tasks, so nice tasks
+  may be scheduled on their core while they sleep.
+- `RT_LOCAL_TIMER=0` disables per-CPU next-deadline tracking for pinned RT tasks and
+  restores the shared earliest-deadline alarm only.
+- `RT=0` (default) disables all three (`RT_CLASS=0 RT_RESERVE=0 RT_LOCAL_TIMER=0`).
+- `RT=1` enables all three (`RT_CLASS=1 RT_RESERVE=1 RT_LOCAL_TIMER=1`).
+
+For example the default `make ARCH=riscv64 PLATFORM=visionfive2` builds a non-RT
+kernel, `make ARCH=riscv64 PLATFORM=visionfive2 RT=1` builds the full RT kernel,
+`RT_RESERVE=0` keeps RT scheduling but not the CPU reservation tweak, and
+`RT_LOCAL_TIMER=0` keeps RT scheduling and reservation but uses the shared alarm only.
+`bench_rt` and `latency-histogram` are still built for a non-RT kernel: `bench_rt` fails
+with `kErrNotImpl`, while `latency-histogram --no-rt` measures without RT scheduling.
+All kernel objects are rebuilt automatically when these settings change.
