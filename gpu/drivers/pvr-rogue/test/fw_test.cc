@@ -521,6 +521,89 @@ void test_kick_ccb() {
     assert(get(0x24) == fw::kKickUfoExpected);
 }
 
+void test_riscv_fw_v3() {
+    static_assert(fw::kRegFwcoreAddrRemapConfig0 == 0x3000u);
+    static_assert(fw::kRegFwcoreBoot == 0x3090u);
+    static_assert(fw::kRegFwcoreMemCatBase0 == 0x30F0u);
+    static_assert(fw::kRegBifCatBase0 == 0x1200u);
+    static_assert(fw::kRegIrqOs0EventStatus == 0x0BD8u);
+    static_assert(fw::kRegIrqOs0EventClear == 0x0BE8u);
+    static_assert(fw::riscv_region_base(fw::kRiscvRegionBootldrCode) == 0xC0000000u);
+    static_assert(fw::riscv_region_base(fw::kRiscvRegionBootldrData) == 0x50000000u);
+    static_assert(fw::riscv_region_remap_reg(fw::kRiscvRegionBootldrCode) == 0x3060u);
+    static_assert(fw::riscv_region_remap_reg(fw::kRiscvRegionBootldrData) == 0x3028u);
+
+    // Construct a minimal valid v3 RISC-V firmware image (32-bit LE EM_RISCV=243).
+    std::vector<uint8_t> blob(3u * fw::kBlockSize, 0);
+    blob[0] = 0x7f; blob[1] = 'E'; blob[2] = 'L'; blob[3] = 'F';
+    blob[4] = 1; blob[5] = 1; blob[6] = 1;
+    blob[16] = 2; blob[17] = 0; // ET_EXEC
+    blob[18] = 243; blob[19] = 0; // EM_RISCV
+    put32(blob, 28, 52u); // e_phoff
+    blob[42] = 32; blob[44] = 2; // phentsize=32, phnum=2
+
+    // PT_LOAD #0: RISC-V code at 0xC0000000
+    put32(blob, 52 + 0, 1u); // PT_LOAD
+    put32(blob, 52 + 4, 0x100u); // p_offset
+    put32(blob, 52 + 8, 0xC0000000u); // p_vaddr
+    put32(blob, 52 + 16, 4u); // p_filesz
+    put32(blob, 52 + 20, 4u); // p_memsz
+    put32(blob, 0x100u, 0x00000013u); // RISC-V nop (addi x0, x0, 0)
+
+    // PT_LOAD #1: RISC-V data at 0x50000000
+    put32(blob, 84 + 0, 1u);
+    put32(blob, 84 + 4, 0x110u);
+    put32(blob, 84 + 8, 0x50000000u);
+    put32(blob, 84 + 16, 4u);
+    put32(blob, 84 + 20, 8u);
+    put32(blob, 0x110u, 0xCAFEBABEu);
+
+    const size_t info = blob.size() - fw::kBlockSize;
+    put32(blob, info + 0, fw::kFwInfoVersion3);
+    put32(blob, info + 4, fw::kFwInfoHeaderSizeV3);
+    put32(blob, info + 8, 2u); // 2 layout entries
+    put32(blob, info + 12, fw::kLayoutEntrySize);
+    const uint64_t bxm_bvnc = pvr::rogue::kBvncBxm4_64V2; // 36.56.104.183
+    put32(blob, info + 16, static_cast<uint32_t>(bxm_bvnc));
+    put32(blob, info + 20, static_cast<uint32_t>(bxm_bvnc >> 32));
+    put32(blob, info + 24, fw::kExpectedPageSize);
+    put32(blob, info + 28, 1u); // open source flag
+    blob[info + 32] = 24; blob[info + 34] = 2; // major=24, minor=2
+    put32(blob, info + 36, 6643903u);
+    put32(blob, info + 40, 64u); // device_info_size
+
+    const size_t e0 = info + fw::kFwInfoHeaderSizeV3;
+    put32(blob, e0 + 0, fw::kRiscvUncachedCode);
+    put32(blob, e0 + 4, fw::kFwCode);
+    put32(blob, e0 + 8, 0xC0000000u);
+    put32(blob, e0 + 12, 0x10000u);
+    put32(blob, e0 + 16, 0x4000u);
+    put32(blob, e0 + 20, 0u);
+
+    const size_t e1 = e0 + fw::kLayoutEntrySize;
+    put32(blob, e1 + 0, fw::kRiscvPrivateData);
+    put32(blob, e1 + 4, fw::kFwData);
+    put32(blob, e1 + 8, 0x50000000u);
+    put32(blob, e1 + 12, 0x10000u);
+    put32(blob, e1 + 16, 0x4000u);
+    put32(blob, e1 + 20, 0u);
+
+    fw::Image img{};
+    const char* why = nullptr;
+    assert(fw::parse_fw(blob.data(), blob.size(), img, &why, bxm_bvnc));
+    assert(img.fw_info_version == fw::kFwInfoVersion3);
+    assert(img.fw_proc == pvr::rogue::FwProcessor::kRiscv);
+    assert(img.bvnc == bxm_bvnc);
+    assert(img.device_info_size == 64u);
+    assert(img.code_size == 0x4000u && img.data_size == 0x4000u);
+
+    std::vector<uint8_t> code(img.code_size, 0), data(img.data_size, 0);
+    assert(fw::load_elf(blob.data(), blob.size(), img, code.data(), img.code_size, data.data(), img.data_size, &why));
+    assert(fw::rd32(code.data()) == 0x00000013u);
+    assert(fw::rd32(data.data()) == 0xCAFEBABEu);
+    assert(fw::rd32(data.data() + 4) == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -529,6 +612,7 @@ int main() {
     test_shader();
     test_phase4();
     test_kick_ccb();
+    test_riscv_fw_v3();
     std::puts("pvr-rogue fw parser: ok");
     return 0;
 }
