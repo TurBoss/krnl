@@ -485,8 +485,9 @@ struct Card {
         const bool mag = t.filter & 1u << 18, min = t.filter & 1u << 15;
         const uint32_t mip = t.filter & 1u << 17 ? 2 : t.filter & 1u << 16 ? 1 : 0, last = t.levels - 1;
         const int32_t raw = static_cast<int32_t>(t.filter << 17) >> 22; // s4.5 in [14:5]
-        const double lod = std::log2(std::max(rho, 1e-9)) + (mip ? raw / 32.0 : 0), thres = mag && mip && !min ? 0.5 : 0.0;
-        if (lod <= thres) return plane(s, 0, c[0], c[1], mag);
+        // magnified at LOD <= 0 as in D3D, not GL 1.x's 0.5 for linear / nearest mipmap (open)
+        const double lod = std::log2(std::max(rho, 1e-9)) + (mip ? raw / 32.0 : 0);
+        if (lod <= 0) return plane(s, 0, c[0], c[1], mag);
         if (!mip || !last) return plane(s, 0, c[0], c[1], min);
         const double l = std::min(lod, double(last));
         if (mip == 1) return plane(s, static_cast<uint32_t>(std::min(std::ceil(l + 0.5) - 1, double(last))), c[0], c[1], min);
