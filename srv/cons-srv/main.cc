@@ -750,13 +750,9 @@ private:
 
     static int32_t ctl_read(const Pty& p, char* dst, uint32_t len, uint64_t offset) {
         char st[96];
-        size_t n = usr::append_str(st, 0, "pty=");
-        n = usr::append_uint(st, n, p.idx);
-        n = usr::append_str(st, n, " fg=");
-        n = usr::append_uint(st, n, p.fg_pid);
-        n = usr::append_str(st, n, p.m2s.raw() ? " raw=1" : " raw=0");
-        n = usr::append_str(st, n, p.tty.echo ? " echo=1" : " echo=0");
-        n = usr::append_str(st, n, p.hup ? " hup=1\n" : " hup=0\n");
+        size_t n = usr::fmt_buf(st, "pty=%u fg=%u raw=%u echo=%u hup=%u\n",
+                                p.idx, p.fg_pid, p.m2s.raw() ? 1u : 0u,
+                                p.tty.echo ? 1u : 0u, p.hup ? 1u : 0u);
         const size_t at = offset < n ? static_cast<size_t>(offset) : n;
         n = n - at < len ? n - at : len;
         for (size_t i = 0; i < n; ++i) dst[i] = st[at + i];
@@ -1245,23 +1241,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             reply_status = static_cast<uint32_t>(abi::kErrInval);
                         } else {
                             char st[96];
-                            size_t pos = 0;
-                            pos = usr::append_str(st, pos, u.rx.raw() ? "mode=raw fg=" : "mode=cooked fg=");
-                            pos = usr::append_uint(st, pos, u.fg_pid);
-                            pos = usr::append_str(st, pos, " baud=");
-                            pos = usr::append_uint(st, pos, u.baud);
-                            pos = usr::append_str(st, pos, " fmt=");
-                            st[pos++] = static_cast<char>('0' + u.data_bits);
-                            st[pos++] = u.parity;
-                            st[pos++] = static_cast<char>('0' + u.stop_bits);
+                            size_t pos = usr::fmt_buf(st, "mode=%s fg=%u baud=%u fmt=%u%c%u",
+                                                      u.rx.raw() ? "raw" : "cooked", u.fg_pid, u.baud,
+                                                      static_cast<unsigned>(u.data_bits), u.parity,
+                                                      static_cast<unsigned>(u.stop_bits));
                             if (u.dev.kind == abi::kConsoleCom1Io) {
-                                pos = usr::append_str(st, pos, " port=0x");
-                                static constexpr char kHex[] = "0123456789abcdef";
-                                const uint16_t p = static_cast<uint16_t>(u.dev.io_port);
-                                if (p >= 0x1000u) st[pos++] = kHex[(p >> 12) & 0xFu];
-                                st[pos++] = kHex[(p >> 8) & 0xFu];
-                                st[pos++] = kHex[(p >> 4) & 0xFu];
-                                st[pos++] = kHex[p & 0xFu];
+                                pos = usr::fmt_append(st, pos, " port=0x%03x", static_cast<unsigned>(static_cast<uint16_t>(u.dev.io_port)));
                             }
                             const size_t off = msg.file_offset < pos ? static_cast<size_t>(msg.file_offset) : pos;
                             const size_t n = pos - off < msg.len ? pos - off : msg.len;
