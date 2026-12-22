@@ -14,6 +14,7 @@
 #include "drivers/common/fixed_util.h"
 #include "drivers/common/tnl.h"
 #include "core/util/sw_fmt.h"
+#include "abi/endian.h"
 
 namespace fb::wildcat {
 
@@ -69,8 +70,8 @@ uint32_t cmp(abi::PipeCompare c) { return static_cast<uint32_t>(c) & 7u; }
 // Stencil operations KEEP .. INVERT (probe stencilfuncs); the wrapping ones saturate
 uint32_t stencil_op(const Dev& d, abi::PipeStencilOp op) {
     using Op = abi::PipeStencilOp;
-    if (op == Op::kIncrWrap) return note(&d.base, "wrapping stencil operation"), 3u;
-    if (op == Op::kDecrWrap) return note(&d.base, "wrapping stencil operation"), 4u;
+    if (op == Op::kIncrWrap) return note(&d.base, "stencil operation"), 3u;
+    if (op == Op::kDecrWrap) return note(&d.base, "stencil operation"), 4u;
     return static_cast<uint32_t>(op);
 }
 
@@ -163,13 +164,14 @@ uint32_t abgr(const float* c) {
     return v;
 }
 
-// Texture memory: bank 0 below 4 GiB, bank 1 from 4 GiB in the GPU-only heap, so no allocation crosses a bank
+// Texture memory as the GPU-only heap: bank 0 below the middle, bank 1 above it. gpu-srv splits its heap at 4 GiB, so
+// with the middle there no allocation crosses a bank.
 constexpr uint64_t kFourGiB = uint64_t{1} << 32;
 uint64_t bank_half(const Dev& d) { return d.hw.cfg.memsize / 2; }
 bool tex_addr(const Dev& d, uint64_t off, uint32_t& addr) {
-    const uint64_t half = bank_half(d);
-    if (off < kFourGiB - half || off >= kFourGiB + half) return false;
-    addr = off < kFourGiB ? static_cast<uint32_t>((off - (kFourGiB - half)) / 4) : 0x80000000u | static_cast<uint32_t>((off - kFourGiB) / 4);
+    const uint64_t start = d.base.high_start, mid = start + bank_half(d);
+    if (off < start || off >= d.base.high_end) return false;
+    addr = off < mid ? static_cast<uint32_t>((off - start) / 4) : 0x80000000u | static_cast<uint32_t>((off - mid) / 4);
     return true;
 }
 
@@ -239,6 +241,36 @@ TexRec* tex_rec(Dev& d, uint64_t off) {
     return nullptr;
 }
 
+// Records of textures in [off, off + bytes) dropped: their memory is new
+void tex_forget(Dev& d, uint64_t off, uint64_t bytes) {
+    for (size_t i = 0; i < d.texs.size();) {
+        if (d.texs[i].off < off + bytes && off < d.texs[i].off + d.texs[i].bytes) d.texs[i] = d.texs[d.texs.size() - 1], d.texs.pop();
+        else ++i;
+    }
+}
+
+// Depth window words: Z in bits 8..31, stencil in bits 0..7; kZ24UnormS8Uint has them the other way round
+uint32_t zs_from_card(uint32_t v) { return v >> 8 | v << 24; }
+uint32_t zs_to_card(uint32_t v) { return v << 8 | v >> 24; }
+
+// Rows of the depth buffer through the aperture
+bool zs_rows(Dev& d, const pipe::Texture& t, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t* data, bool write) {
+    if (t.fmt != PipeFmt::kZ24UnormS8Uint || t.mem.vram != 2 * uint64_t{d.window} || x + w > d.layout.width || y + h > d.layout.height)
+        return false;
+    if (d.ucode && !wait_idle(d)) return false;
+    cpu_refresh(d);
+    const uint64_t pitch = uint64_t{d.layout.pitch} * 4;
+    for (uint32_t j = 0; j < h; ++j) {
+        auto* row = reinterpret_cast<volatile uint32_t*>(d.vram + t.mem.vram + (y + j) * pitch) + x;
+        for (uint32_t i = 0; i < w; ++i) {
+            uint8_t* p = data + (size_t{j} * w + i) * 4;
+            if (write) row[i] = zs_to_card(abi::rd_le32(p));
+            else abi::wr_le32(p, zs_from_card(row[i]));
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 // After 3D, before other FIFO work: the end words of the ICD's command buffer
@@ -288,12 +320,18 @@ void target_regs(const Dev& d, uint32_t t, uint32_t w, uint32_t h, const pipe::R
     s.vp[4] = fu(0.5f * kDepthScale), s.vp[5] = fu(0.5f * kDepthScale);
 }
 
+uint32_t bit_reverse(uint32_t v) {
+    v = (v >> 1 & 0x55555555u) | (v & 0x55555555u) << 1, v = (v >> 2 & 0x33333333u) | (v & 0x33333333u) << 2;
+    v = (v >> 4 & 0x0f0f0f0fu) | (v & 0x0f0f0f0fu) << 4;
+    return __builtin_bswap32(v);
+}
+
 // Pattern rows by GL row k from the bottom of the screen (H rows), bit x = pixel x, for a target of th rows
 void stipple(const pipe::State& st, uint32_t H, uint32_t th, uint32_t* rows) {
     const pipe::CoordRows cr = pipe::coord_rows(st.rs.flags, st.rs.coord_row, th);
     for (uint32_t k = 0; k < 32; ++k) {
         const float y = static_cast<float>(H) - static_cast<float>(k) - 0.5f; // centre of the screen row of GL row k
-        rows[k] = __builtin_bitreverse32(st.rs.poly_stipple[static_cast<uint32_t>(fm::ifloor(cr.scale * y + cr.offset)) & 31u]);
+        rows[k] = bit_reverse(st.rs.poly_stipple[static_cast<uint32_t>(fm::ifloor(cr.scale * y + cr.offset)) & 31u]);
     }
 }
 
@@ -322,7 +360,10 @@ bool tex_state(Dev& d, const pipe::State& st, State3d& s, uint32_t& f) {
     const uint32_t dims = one_d ? 0u : 0x1000u;
     s.g2[0] = fixed::log2_floor(t.width) | (one_d ? 0u : fixed::log2_floor(t.height) << 4) | wrap_code(d, sp.wrap[0]) << 16 |
               wrap_code(d, sp.wrap[1]) << 19;
-    s.g2[1] = abgr(sp.border);
+    // the border has the components of the format and its swizzle, as the stored texels do
+    float bc[4] = {sp.border[0], sp.border[1], sp.border[2], sp.border[3]};
+    for (uint32_t c = pipe::fmt_info(t.fmt).comps; c < 4; ++c) bc[c] = c == 3 ? 1.0f : 0.0f;
+    s.g2[1] = texel_word(bc, t.swizzle);
     // absolute levels: the sampler's range from the base level
     const float fb = static_cast<float>(base);
     s.g2[2] = sp.min_lod > sp.max_lod ? 0x7c008400u : lod_word(fb + sp.max_lod) << 16 | lod_word(fb + sp.min_lod);
@@ -387,8 +428,11 @@ bool compute(Dev& d, const pipe::State& st, const pipe::Rect& clip, uint32_t t, 
     s.g3[16] = 0x00ff0000;
     if (ff.fog != abi::PipeFog::kOff) note(&d.base, "fog");
     uint32_t f = 0;
-    textured = bt.units && (tnl::tex_units(st) & 1u);
-    if (tnl::tex_units(st) >> 1) note(&d.base, "another texture unit");
+    uint32_t units = 0;
+    for (uint32_t u = 0; u < abi::kPipeFixedUnits; ++u)
+        if ((ff.unit[u].flags & abi::kPipeEnvEnable) && st.tex[1][u].bound()) units |= 1u << u;
+    textured = bt.units && (units & 1u);
+    if (units >> 1) note(&d.base, "another texture unit");
     if (textured && !tex_state(d, st, s, f)) textured = false;
 
     // routine selectors (gastate.py, wc2_compute) of filled, unlit, unculled, unfogged polygons
@@ -585,15 +629,17 @@ bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     const uint32_t w = want_c ? color.width : st.zs.width, h = want_c ? color.height : st.zs.height;
     pipe::Rect r;
     if (!fixed::clip_rect(st, w, h, r)) return true;
-    uint32_t g3_15 = 0, colour = 0, g3_7 = 0, depth = 0, g3_9 = 0;
+    // both values always, as wcgdd sends them; the masks select what is written
+    uint32_t g3_15 = 0, colour = 0, g3_7 = 0, g3_9 = 0;
+    const uint32_t depth = static_cast<uint32_t>(static_cast<double>(fm::clamp(c.depth, 0.0f, 1.0f)) * kDepthScale) & 0xffffff00u;
+    for (uint32_t i = 0; i < 4; ++i) colour |= fixed::unorm8(c.color[i]) << (8 * i);
     if (want_c) {
         const uint32_t m = all ? 15u : st.blend[0].color_mask;
         for (uint32_t i = 0; i < 4; ++i)
             if (m >> i & 1u) g3_15 |= 0xffu << (8 * i);
         if (d.hw.fb96) g3_15 |= 0xff000000u;
-        for (uint32_t i = 0; i < 4; ++i) colour |= fixed::unorm8(c.color[i]) << (8 * i);
     }
-    if (want_z) g3_7 = kG3DepthWrite, depth = static_cast<uint32_t>(static_cast<double>(fm::clamp(c.depth, 0.0f, 1.0f)) * kDepthScale) & 0xffffff00u;
+    if (want_z) g3_7 = kG3DepthWrite;
     if (want_s) g3_9 = c.stencil | (all ? 0xffu : st.ds.front.writemask) << 8;
     // after the end words of a buffer, as wcgdd's clear escape sends it
     if (!end_3d(d)) return false;
@@ -669,7 +715,10 @@ bool level_rows(Dev& d, const pipe::Texture& t, const TexRec& r, uint32_t level,
 bool pipe_tex_write(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
                     uint32_t h, const void* data) {
     Dev& d = dev_of(self);
+    if (t.driver_zs) return !layer && !level && zs_rows(d, t, x, y, w, h, const_cast<uint8_t*>(static_cast<const uint8_t*>(data)), true);
     TexRec* r = tex_rec(d, t.mem.vram);
+    // a texture gpu-srv placed without telling: nothing of it is written
+    if (!r && d.texs.push(TexRec{t.mem.vram, pipe_tex_size(self, t), 0, {}})) r = &d.texs[d.texs.size() - 1];
     if (!r || layer || !d.ucode) return false;
     if (!r->written) __builtin_memcpy(r->swz, t.swizzle, 4);
     if (__builtin_memcmp(r->swz, t.swizzle, 4) && !tex_reswizzle(d, t, *r)) return false;
@@ -681,6 +730,7 @@ bool pipe_tex_write(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_
 bool pipe_tex_read(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
                    uint32_t h, void* data) {
     Dev& d = dev_of(self);
+    if (t.driver_zs) return !layer && !level && zs_rows(d, t, x, y, w, h, static_cast<uint8_t*>(data), false);
     TexRec* r = tex_rec(d, t.mem.vram);
     if (!r || layer || !d.ucode) return false;
     if (!(r->written >> level & 1u)) {
@@ -696,22 +746,18 @@ bool pipe_tex_read(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t
 bool high_write(FbDev* self, uint64_t off, const void* src, uint32_t bytes) {
     Dev& d = dev_of(self);
     if (src) return false;
-    for (size_t i = 0; i < d.texs.size();) {
-        if (d.texs[i].off < off + bytes && off < d.texs[i].off + d.texs[i].bytes) d.texs[i] = d.texs[d.texs.size() - 1], d.texs.pop();
-        else ++i;
-    }
-    TexRec r;
-    r.off = off, r.bytes = bytes;
-    return d.texs.push(r);
+    tex_forget(d, off, bytes);
+    return d.texs.push(TexRec{off, bytes, 0, {}});
 }
 
 bool high_read(FbDev*, uint64_t, void*, uint32_t) { return false; }
 
 // --- Depth buffer: Z in bits 8..31, stencil in 0..7 (inf, MESA-NOTES) ---
 
+// The depth window: the screen's pitch, at most its size
 uint64_t pipe_zs_size(FbDev* self, PipeFmt fmt, uint32_t width, uint32_t height, uint32_t pitch) {
     const Dev& d = dev_of(self);
-    return fmt == PipeFmt::kZ24UnormS8Uint && width == d.layout.width && height == d.layout.height && pitch == d.layout.pitch * 4
+    return fmt == PipeFmt::kZ24UnormS8Uint && width <= d.layout.width && height <= d.layout.height && pitch == d.layout.pitch * 4
                ? uint64_t{pitch} * height
                : 0;
 }
