@@ -518,11 +518,17 @@ void test_quad() {
 }
 
 // A mesh of small triangles as applications draw it, depth tested, smooth colours or a mipmapped texture in perspective:
-// the setups per triangle (the vertex setup's case) and the picture against the software pipe
+// the setups per triangle (the vertex setup's case) and the picture against the software pipe; a 565 texture at 16 bpp
+// (what libGL stores with PipeCaps::fixed_tex_rgb) is sampled without a copy
 void test_mesh() {
     open_card();
-    for (const bool textured : {false, true}) {
-        g_where = g_rig.name + (textured ? ", textured mesh" : ", smooth mesh");
+    g_tr.base.bpp = 16;
+    abi::PipeCaps caps{};
+    g_tr.base.pipe_caps(&g_tr.base, caps);
+    check(caps.fixed_tex_rgb == static_cast<uint32_t>(PipeFmt::kB5G6R5Unorm), "%s: fixed_tex_rgb %u at 16 bpp", g_rig.name.c_str(), caps.fixed_tex_rgb);
+    for (const uint32_t kind : {0u, 1u, 2u}) {
+        const bool textured = kind != 0;
+        g_where = g_rig.name + (kind == 2 ? ", 565 textured mesh" : textured ? ", textured mesh" : ", smooth mesh");
         auto f = std::make_unique<P::Fixed>();
         std::unique_ptr<P::State> st(new_state(*f));
         st->ncolor = 1, st->color[0] = window(PipeFmt::kB5G6R5Unorm, kColorAt), st->zs = window(PipeFmt::kZ16Unorm, g_rig.depth_at);
@@ -534,7 +540,7 @@ void test_mesh() {
         if (textured) {
             f->unit[0].flags = abi::kPipeEnvEnable;
             plain_env(f->unit[0].env), f->unit[0].env.op_rgb = f->unit[0].env.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
-            tb.tex = make_texture(PipeTexTarget::k2D, 64, 64, PipeFmt::kB8G8R8A8Unorm, 7, kTexAt);
+            tb.tex = make_texture(PipeTexTarget::k2D, 64, 64, kind == 2 ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm, 7, kTexAt);
             tb.samp.mip = abi::PipeMipFilter::kNearest, tb.samp.mag = tb.samp.min = abi::PipeFilter::kNearest;
         }
         // a plane leaning back: 12 x 10 pixel cells, depth and 1/w smooth over it
@@ -553,7 +559,7 @@ void test_mesh() {
                 for (const uint32_t k : {0u, 1u, 2u, 2u, 1u, 3u}) vertex(i + (k & 1), j + (k >> 1));
         fb::tnl::Batch b;
         b.data = data.data(), b.verts = static_cast<uint32_t>(data.size() / stride), b.stride = stride, b.units = units;
-        const uint64_t tris = g_tr.triangles, edge = g_emu.triangles, vtx = g_emu.vtx_triangles;
+        const uint64_t tris = g_tr.triangles, edge = g_emu.triangles, vtx = g_emu.vtx_triangles, copies = g_tr.copies_.size();
         g_notes.clear();
         check(dev()->draw_tris(dev(), *st, b), "%s: draw", g_where.c_str());
         on_reference(*st, nullptr, &b);
@@ -568,6 +574,8 @@ void test_mesh() {
         printf("%s: %lu triangles, %lu edge and %lu vertex setups (%.2f per triangle), %u pixels differ\n", g_where.c_str(), static_cast<unsigned long>(n), static_cast<unsigned long>(ne),
                static_cast<unsigned long>(nv), n ? static_cast<double>(ne + nv) / static_cast<double>(n) : 0.0, bad);
         check(drawn > 12 * cols * 10 * rows * 9 / 10 && bad <= band && g_notes.empty(), "%s: %u of %u pixels differ", g_where.c_str(), bad, drawn);
+        if (kind == 2 && !g_exact) // exact_setup copies nearest textures enlarged
+            check(g_tr.copies_.size() == copies, "%s: %lu texture copies for a texture in the target format", g_where.c_str(), static_cast<unsigned long>(g_tr.copies_.size() - copies));
     }
 }
 
