@@ -15,10 +15,6 @@
 #include "drivers/hp-visfx/test/emu.h"
 #include "drivers/common/test/fixed_driver.h"
 
-extern "C" {
-char __user_image_end[16]; // for the probe, which is not part of this test
-}
-
 static visfxemu::Card g_emu;
 static bool g_wide = true;
 static uint64_t g_poll_us = 0; // the clock of hw_poll_display
