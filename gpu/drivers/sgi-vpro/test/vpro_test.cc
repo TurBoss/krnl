@@ -88,11 +88,18 @@ bool open_card(uint32_t prom_w = 1280, uint32_t prom_h = 1024) {
     g_rig.z24_tolerance = 48;
     // the board's level of detail of perspective triangles is not known (I)
     g_rig.persp_mip = false;
-    // no fog of the eye distance and no colour sum on the raster engine
-    g_rig.scene = [](P::State&, P::Fixed& f) {
+    // no fog of the eye distance, no colour sum and no wrapping stencil operations on the raster engine
+    g_rig.scene = [](P::State& st, P::Fixed& f) {
         f.fog = abi::PipeFog::kOff, f.frag_flags &= ~abi::kPipeFragColorSum;
         f.light_flags &= ~abi::kPipeLtSepSpecular;
+        auto sat = [](abi::PipeStencilOp& o) {
+            if (o == abi::PipeStencilOp::kIncrWrap) o = abi::PipeStencilOp::kIncrSat;
+            if (o == abi::PipeStencilOp::kDecrWrap) o = abi::PipeStencilOp::kDecrSat;
+        };
+        for (P::Stencil* s : {&st.ds.front, &st.ds.back}) sat(s->fail), sat(s->zfail), sat(s->zpass);
     };
+    // the alpha test reference has 12 bits (Mesa, libGLcore)
+    g_rig.alpha_bits = 12;
     g_rig.caps = {}, d.base.pipe_caps(dev(), g_rig.caps);
     g_rig.open = [] { open_card(); };
     g_rig.finish = [] {
