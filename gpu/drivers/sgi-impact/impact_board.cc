@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/sgi-impact/impact.h"
+#include "drivers/sgi-impact/impact_ge.h"
 
 namespace fb::impact {
 
@@ -120,11 +121,14 @@ bool board_start(ImpactDev* d) {
     b.hw_set_mode = hw_set_mode_hook;
     b.hw_get_modes = hw_get_modes_hook;
     init_2d(b);
-    if (!dma_reset(d) || !pool_table(d, false) || !display_init(d)) return false;
+    const GeStart ge = ge_bringup(d); // kUp: board reset, DMA and display set up again under the IRIX microcode
+    if (ge == GeStart::kFailed) return false;
+    if (ge == GeStart::kNone && (!dma_reset(d) || !pool_table(d, false) || !display_init(d))) return false;
     if (slot_of(d, 0, b.pitch, PipeFmt::kB8G8R8A8Unorm, true, false, d->width, d->height) != 0 ||
         !slot_need(d, 0, 0, 0, d->width, d->height, true) || !fill_rect(d, 0, 0, 0, d->width, d->height, 0))
         return false; // zero like the host memory behind it
     show_bank(d, 0);
+    init_3d(b);
     return !d->hung;
 }
 

@@ -260,7 +260,9 @@ inline void texture_state(const FbDev* dev, const pipe::TexBinding& b, uint32_t 
     map[2] = (layout.pitch / 4u - 1u) << 21 | kAllFaces | max_lod << 9 | (t.target == PipeTexTarget::k3D ? t.depth - 1u : 0u);
     sampler[0] = mip_filter << 20 | mag << 17 | min << 14 | bias << 5 | (aniso && s.max_aniso > 2u ? 1u << 3 : 0u);
     sampler[1] = min_lod << 24 | wrap_modes(dev, b) | (texel_coords(b) ? 0u : kNormalized) | unit << 1;
-    sampler[2] = pack_constant(s.border);
+    float border[4];
+    pipe::fmt_border(t.fmt, s.border, border);
+    sampler[2] = pack_constant(border);
 }
 
 // --- Pixel shader ---

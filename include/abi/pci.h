@@ -171,6 +171,7 @@ constexpr uint16_t kPciVendQemu     = 0x1B36u;
 constexpr uint16_t kPciVendBochs    = 0x1234u;
 constexpr uint16_t kPciVendRealtek  = 0x10ECu;
 constexpr uint16_t kPciVendMatrox   = 0x102Bu;
+constexpr uint16_t kPciVend3dfx     = 0x121Au;
 constexpr uint16_t kPciVendS3       = 0x5333u;
 constexpr uint16_t kPciVendNumber9  = 0x105Du;
 constexpr uint16_t kPciVendApple    = 0x106Bu;
@@ -199,6 +200,9 @@ constexpr uint16_t kPciVendProlan   = 0x8C4Au;
 constexpr uint16_t kPciVendRendition = 0x1163u;
 constexpr uint16_t kPciDevRenditionV2x00 = 0x2000u; // Verite V2000, V2100, V2200
 constexpr uint16_t kPciVend3dlabs   = 0x3D3Du;
+constexpr uint16_t kPciVendHp       = 0x103Cu;
+constexpr uint16_t kPciDevHpVisfx   = 0x1008u; // HP VISUALIZE-FX5/FX10
+constexpr uint16_t kPciVendDec      = 0x1011u; // Digital Equipment Corporation
 constexpr uint16_t kPciDevAliM5455  = 0x5455u; // ALi / ULi M5455 AC'97 Audio Controller
 
 // IEEE 1394 OHCI FireWire Controller PCI Device IDs
@@ -286,9 +290,24 @@ constexpr uint16_t kPciDevMatroxParhelia512 = 0x0527u; // Matrox Parhelia-512
 constexpr uint16_t kPciDevMatroxParhelia8x  = 0x0528u; // Matrox Parhelia8x / P750
 constexpr uint16_t kPciDevMatroxM9x         = 0x0540u; // Matrox M9120 / M9128 / M9140 / M9148 / M9188
 constexpr uint16_t kPciDevMatroxG550       = 0x2527u; // Matrox Millennium G550
+constexpr uint16_t kPciDev3dfxVoodoo2      = 0x0002u; // 3dfx Voodoo2 (CVG)
+constexpr uint16_t kPciDev3dfxBanshee      = 0x0003u; // 3dfx Voodoo Banshee
+constexpr uint16_t kPciDev3dfxVelocity     = 0x0004u; // 3dfx Velocity 100/200 (Voodoo3 core)
+constexpr uint16_t kPciDev3dfxVoodoo3      = 0x0005u; // 3dfx Voodoo3
+constexpr uint16_t kPciDev3dfxVoodoo4      = 0x0007u; // 3dfx Voodoo4 (VSA-100)
+constexpr uint16_t kPciDev3dfxVoodoo5      = 0x0009u; // 3dfx Voodoo5 (VSA-100)
 constexpr uint16_t kPciDevMatroxParheliaLx  = 0x2537u; // Matrox Parhelia-LX / P650
 constexpr uint16_t kPciDevMatroxParheliaLx2 = 0x2538u; // Matrox Parhelia-LX2 / APVe
 constexpr uint16_t kPciDevMatroxP690        = 0x2539u; // Matrox Millennium P690
+constexpr uint16_t kPciDevS3Virge          = 0x5631u; // S3 ViRGE
+constexpr uint16_t kPciDevS3VirgeVx        = 0x883Du; // S3 ViRGE/VX
+constexpr uint16_t kPciDevS3VirgeDxGx      = 0x8A01u; // S3 ViRGE/DX, ViRGE/GX
+constexpr uint16_t kPciDevS3VirgeGx2       = 0x8A10u; // S3 ViRGE/GX2
+constexpr uint16_t kPciDevS3VirgeMx        = 0x8C01u; // S3 ViRGE/MX
+constexpr uint16_t kPciDevS3VirgeMxPlus    = 0x8C02u; // S3 ViRGE/MX+
+constexpr uint16_t kPciDevS3VirgeMxPlusMv  = 0x8C03u; // S3 ViRGE/MX+MV
+constexpr uint16_t kPciDevS3Trio3d         = 0x8904u; // S3 Trio3D
+constexpr uint16_t kPciDevS3Trio3d2x       = 0x8A13u; // S3 Trio3D/2X
 constexpr uint16_t kPciDevS3Savage3D       = 0x8A20u; // S3 Savage3D
 constexpr uint16_t kPciDevS3Savage3DMv     = 0x8A21u; // S3 Savage3D/MV
 constexpr uint16_t kPciDevS3Savage4        = 0x8A22u; // S3 Savage4
@@ -318,6 +337,8 @@ constexpr uint16_t kPciDev3dlabsGamma      = 0x0008u; // 3Dlabs GLINT Gamma
 constexpr uint16_t kPciDev3dlabsPermedia2v = 0x0009u; // 3Dlabs Permedia 2v
 constexpr uint16_t kPciDev3dlabsPermedia3  = 0x000Au; // 3Dlabs Permedia 3 (GLINT R3)
 constexpr uint16_t kPciDevTiPermedia2      = 0x3D07u; // TI TVP4020 Permedia 2
+constexpr uint16_t kPciDevDecTga           = 0x0004u; // DEC 21030 TGA (ZLXp-E1/E2/E3)
+constexpr uint16_t kPciDevDecTga2          = 0x000Du; // DEC 21130 TGA2 (PowerStorm 3D30/4D20)
 constexpr uint16_t kPciDevRealtek8168      = 0x8168u;
 constexpr uint16_t kPciDevRtl8111          = 0x8168u; // RTL8111/8168/8411 PCIe GbE
 constexpr uint16_t kPciDevRtl8161          = 0x8161u; // RTL8111/8168 variant
@@ -558,6 +579,8 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             default: break;
         }
     }
+    if (vendor == kPciVendHp && device == kPciDevHpVisfx) return "hp-visfx";
+    if (vendor == kPciVendDec && (device == kPciDevDecTga || device == kPciDevDecTga2)) return "dec-tga";
     if (vendor == kPciVendMatrox) {
         switch (device) {
             case kPciDevMatrox1064SG:
@@ -575,6 +598,17 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevMatroxP690:        return "matrox-p690";
             case kPciDevMatroxM9x:         return "matrox-m9x";
             default: return "matrox-mga";
+        }
+    }
+    if (vendor == kPciVend3dfx) {
+        switch (device) {
+            case kPciDev3dfxVoodoo2: return "3dfx-voodoo2";
+            case kPciDev3dfxBanshee: return "3dfx-banshee";
+            case kPciDev3dfxVelocity: return "3dfx-velocity";
+            case kPciDev3dfxVoodoo3: return "3dfx-voodoo3";
+            case kPciDev3dfxVoodoo4: return "3dfx-voodoo4";
+            case kPciDev3dfxVoodoo5: return "3dfx-voodoo5";
+            default: return "3dfx";
         }
     }
     if (vendor == kPciVendRealtek) {

@@ -11,6 +11,7 @@
     .text
     .set noat
     .hidden __divqu, __remqu, __divq, __remq, __divlu, __remlu, __divl, __reml
+    .hidden __clzdi2, __ctzdi2, __popcountdi2
 
 /* Macro: save $0..$5 on stack, compute unsigned 64-bit divmod:
  *   $24 = dividend, $25 = divisor
@@ -203,3 +204,98 @@ __reml:
     ldq     $23, 16($sp)
     lda     $sp, 24($sp)
     ret     $31, ($23), 1
+
+/* EV56-compatible bit-count helpers (standard Alpha ABI: $16 -> $0, return via $26). */
+    .align 4
+    .globl __clzdi2
+    .type __clzdi2, @function
+__clzdi2:
+    clr     $0
+    bne     $16, 1f
+    lda     $0, 64($31)
+    ret     $31, ($26), 1
+1:
+    srl     $16, 32, $1
+    bne     $1, 2f
+    addq    $0, 32, $0
+    sll     $16, 32, $16
+2:
+    srl     $16, 48, $1
+    bne     $1, 3f
+    addq    $0, 16, $0
+    sll     $16, 16, $16
+3:
+    srl     $16, 56, $1
+    bne     $1, 4f
+    addq    $0, 8, $0
+    sll     $16, 8, $16
+4:
+    srl     $16, 60, $1
+    bne     $1, 5f
+    addq    $0, 4, $0
+    sll     $16, 4, $16
+5:
+    srl     $16, 62, $1
+    bne     $1, 6f
+    addq    $0, 2, $0
+    sll     $16, 2, $16
+6:
+    srl     $16, 63, $1
+    bne     $1, 7f
+    addq    $0, 1, $0
+7:
+    ret     $31, ($26), 1
+
+    .align 4
+    .globl __ctzdi2
+    .type __ctzdi2, @function
+__ctzdi2:
+    clr     $0
+    bne     $16, 1f
+    lda     $0, 64($31)
+    ret     $31, ($26), 1
+1:
+    sll     $16, 32, $1
+    bne     $1, 2f
+    addq    $0, 32, $0
+    srl     $16, 32, $16
+2:
+    sll     $16, 48, $1
+    bne     $1, 3f
+    addq    $0, 16, $0
+    srl     $16, 16, $16
+3:
+    sll     $16, 56, $1
+    bne     $1, 4f
+    addq    $0, 8, $0
+    srl     $16, 8, $16
+4:
+    sll     $16, 60, $1
+    bne     $1, 5f
+    addq    $0, 4, $0
+    srl     $16, 4, $16
+5:
+    sll     $16, 62, $1
+    bne     $1, 6f
+    addq    $0, 2, $0
+    srl     $16, 2, $16
+6:
+    sll     $16, 63, $1
+    bne     $1, 7f
+    addq    $0, 1, $0
+7:
+    ret     $31, ($26), 1
+
+    .align 4
+    .globl __popcountdi2
+    .type __popcountdi2, @function
+__popcountdi2:
+    clr     $0
+    beq     $16, 2f
+1:
+    subq    $16, 1, $1
+    and     $16, $1, $16
+    addq    $0, 1, $0
+    bne     $16, 1b
+2:
+    ret     $31, ($26), 1
