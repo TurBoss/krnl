@@ -14,6 +14,8 @@ namespace fb::impact {
 
 namespace pipe = gpu::pipe;
 using abi::PipeFmt;
+struct Ge;
+struct GeHost;
 
 // Register offsets of one board generation
 struct Chip {
@@ -132,6 +134,9 @@ struct ImpactDev {
     uint64_t clock = 0; // LRU of the slots
     // Counters
     uint64_t fills = 0, monos = 0, copies = 0, uploads = 0, readbacks = 0, up_bytes = 0, rb_bytes = 0, triangles = 0;
+    // Geometry engine (impact_ge.h): the platform's services for its bring-up, nullptr: none; its state when up
+    const GeHost* ge_host = nullptr;
+    Ge* ge = nullptr;
 };
 
 extern ImpactDev g_impact;
