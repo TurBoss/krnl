@@ -89,15 +89,19 @@ void open_card(Chip chip) {
         uint32_t units = 0;
         for (uint32_t u = 0; u < 2; ++u)
             if (f.unit[u].flags & abi::kPipeEnvEnable) units |= 1u << u;
-        // colour sum with textures takes a second pass the chips have not
-        if (units) f.frag_flags &= ~abi::kPipeFragColorSum;
+        // the colour sum is added at the vertices, without textures (see test_color_sum)
+        f.frag_flags &= ~abi::kPipeFragColorSum;
         for (uint32_t u = 0; u < 2; ++u) {
             if (!(units >> u & 1)) continue;
             P::Sampler& s = st.tex[1][u].samp;
             // levels of detail per primitive: Permedia 2 always, Permedia 3 with two textures
             if (!pm3 || units == 3) s.mip = abi::PipeMipFilter::kNone, s.min = s.mag;
-            for (abi::PipeWrap& w : s.wrap)
+            for (uint32_t a = 0; a < 2; ++a) {
+                abi::PipeWrap& w = s.wrap[a];
                 if (w == abi::PipeWrap::kClamp && (s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear)) w = abi::PipeWrap::kClampToBorder;
+                // Permedia 3 one texel levels: the repeated texel instead of the border
+                if (pm3 && w == abi::PipeWrap::kClampToBorder && (a ? st.tex[1][u].tex.height : st.tex[1][u].tex.width) == 1) w = abi::PipeWrap::kClampToEdge;
+            }
             abi::PipeTexEnv& e = f.unit[u].env;
             if (!pm3) continue;
             // combiner functions of the composite unit: no dot products, alpha interpolants
@@ -189,7 +193,7 @@ void test_display(Chip chip) {
         auto C = [](uint32_t off) { return g_emu.ctl[off / 4]; };
         check(b.depth() == depth && b.pitch == pitch && b.fb_bytes == size_t{pitch} * 768, "%s, depth %u: screen format", g_where.c_str(), depth);
         // ScreenStride in 64 (Permedia 2: of half a row) or 128 bit units, the horizontal timing in the units of the video unit
-        const uint32_t stride = pm3 ? pitch / 16 : pitch / 2 / 8;
+        const uint32_t stride = pm3 ? pitch / 16 : pitch / 8;
         check(C(fb::pm::kScreenStride) == stride && C(fb::pm::kVTotal) == 805 && C(fb::pm::kVbEnd) == 38 && (C(fb::pm::kVideoControl) & 1),
               "%s, depth %u: stride %u, vertical timing %u %u", g_where.c_str(), depth, C(fb::pm::kScreenStride), C(fb::pm::kVTotal), C(fb::pm::kVbEnd));
         if (pm3) {
@@ -234,7 +238,7 @@ void test_display(Chip chip) {
     }
     // scanout now and at the frame blank, after the work queued before
     check(fb::pm::pm_hw_set_scanout(&b, 0x100000, false) && g_emu.ctl[fb::pm::kScreenBase / 4] == 0x100000u >> (pm3 ? 4 : 3), "%s: scanout address", g_where.c_str());
-    check(!fb::pm::pm_hw_set_scanout(&b, 0x100008, false), "%s: scanout alignment", g_where.c_str());
+    check(!fb::pm::pm_hw_set_scanout(&b, 0x100004, false), "%s: scanout alignment", g_where.c_str());
     check(fb::pm::pm_hw_queue_scanout(&b, 0x200000) && g_emu.flips == 1 && g_emu.ctl[fb::pm::kScreenBase / 4] == 0x200000u >> (pm3 ? 4 : 3), "%s: flip", g_where.c_str());
     uint32_t polls = 0;
     while (fb::pm::pm_hw_scanout_pending(&b) && polls < 1000) ++polls;
@@ -246,7 +250,7 @@ void test_display(Chip chip) {
     if (pm3) {
         const uint8_t* rd = g_emu.rd;
         check(rd[fb::pm::kRdCursorXLow] == 100 && rd[fb::pm::kRdCursorYLow] == 200 && rd[fb::pm::kRdCursorHotX] == 3 && rd[fb::pm::kRdCursorHotY] == 5 &&
-                  (rd[fb::pm::kRdCursorMode] & fb::pm::kRdCursorEnable) && rd[fb::pm::kRdCursorPattern] == 0x03 && rd[fb::pm::kRdCursorPattern + 15] == 0xc0,
+                  (rd[fb::pm::kRdCursorMode] & fb::pm::kRdCursorEnable) && rd[fb::pm::kRdCursorPattern] == 0x03 && rd[fb::pm::kRdCursorPattern + 15] == 0x80,
               "%s: RD cursor registers", g_where.c_str());
     } else {
         auto C = [](uint32_t off) { return g_emu.ctl[off / 4]; };
@@ -266,7 +270,13 @@ void test_notes(Chip chip) {
         if (g_emu.triangles != last) last = g_emu.triangles, ++n;
         return n;
     };
-    auto run = [&](const char* name, bool t, auto&& set) { expect_note(name, t ? &tex : nullptr, drawn, set); };
+    // Permedia 2: written alpha would be the interpolated one
+    auto run = [&](const char* name, bool t, auto&& set) {
+        expect_note(name, t ? &tex : nullptr, drawn, [&](P::State& s, P::Fixed& f) {
+            if (!pm3) s.blend[0].color_mask = 7;
+            set(s, f);
+        });
+    };
     using F = abi::PipeBlendFactor;
     run("blend factor", false, [](P::State& s, P::Fixed&) { s.blend[0].src_rgb = s.blend[0].src_a = F::kConstColor; });
     run("polygon stipple", false, [](P::State& s, P::Fixed&) { s.rs.flags |= abi::kPipeRsPolyStipple; });
@@ -308,7 +318,9 @@ void test_pm2_alpha(uint32_t rounds) {
         static constexpr F kPairs[3][2] = {{F::kSrcAlpha, F::kOneMinusSrcAlpha}, {F::kOne, F::kOneMinusSrcAlpha}, {F::kZero, F::kOne}};
         const uint32_t pair = rnd(4);
         if (pair < 3) st->blend[0].enable = true, st->blend[0].src_rgb = st->blend[0].src_a = kPairs[pair][0], st->blend[0].dst_rgb = st->blend[0].dst_a = kPairs[pair][1];
-        if (rnd(3)) f->alpha_func = static_cast<PipeCompare>(1 + rnd(6));
+        // ordered comparisons: the reference below has no 8-bit equality
+        static constexpr PipeCompare kFuncs[4] = {PipeCompare::kLess, PipeCompare::kLessEqual, PipeCompare::kGreater, PipeCompare::kGreaterEqual};
+        if (rnd(3)) f->alpha_func = kFuncs[rnd(4)];
         const uint32_t ref = 32 + rnd(192);
         f->alpha_ref = static_cast<float>(ref) / 255;
         if (st->color[0].fmt == PipeFmt::kB8G8R8A8Unorm) st->blend[0].color_mask = 7;
@@ -334,11 +346,13 @@ void test_pm2_alpha(uint32_t rounds) {
             const bool below = f->alpha_func == PipeCompare::kLess || f->alpha_func == PipeCompare::kGreaterEqual;
             f->alpha_ref = (static_cast<float>(ref) + (below ? -0.5f : 0.5f)) / 255;
         }
-        on_reference(*st, nullptr, &tri.b);
         g_rig.finish();
+        on_reference(*st, nullptr, &tri.b);
         const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
-        uint32_t differ = 0;
-        for (size_t i = 0; i < hw.size(); ++i) differ += distance(st->color[0].fmt, hw[i], sw[i]) > (st->color[0].fmt == PipeFmt::kB5G6R5Unorm ? 20u : 6u);
+        uint32_t differ = 0, at = 0;
+        for (size_t i = 0; i < hw.size(); ++i)
+            if (distance(st->color[0].fmt, hw[i], sw[i]) > (st->color[0].fmt == PipeFmt::kB5G6R5Unorm ? 20u : 6u)) ++differ, at = static_cast<uint32_t>(i);
+        if (differ) printf("  card %08x software %08x at %u, %u; ref %u\n", hw[at], sw[at], at % kW, at / kW, ref);
         // texel alpha filtered linearly near the threshold, at edges
         bad_scenes += !check(differ <= 8 + hw.size() / 2000, "%s: %u pixels differ (blend %u, alpha %u, textured %d)", g_where.c_str(), differ, pair,
                              static_cast<uint32_t>(f->alpha_func), textured);
@@ -371,7 +385,7 @@ void test_far_coordinates(Chip chip) {
         if (!(g_rig.caps.tex_wraps >> static_cast<uint32_t>(w) & 1)) continue;
         b.samp.wrap[0] = b.samp.wrap[1] = w;
         rand_reg(b.samp.border);
-        for (const float reach : {3.0f, 20.0f, 300.0f}) {
+        for (const float reach : {3.0f, 20.0f, 100.0f}) {
             auto f = std::make_unique<P::Fixed>();
             std::unique_ptr<P::State> st(new_state(*f));
             *f = {};

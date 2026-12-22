@@ -399,6 +399,8 @@ bool tex_unit(const PmDev* d, const pipe::TexBinding& tb, uint32_t unit, TexUnit
             // Permedia 3 clamps sample the border colour; the Permedia 2 has none
             if (!is_pm3(d)) note(dev, "wrap mode");
             u.wrap[a] = kTrmClamp;
+            // one texel levels are read as two: the repeated texel instead of the border
+            if (is_pm3(d) && dim(a ? t.height : t.width, first) == 1) note(dev, "border of a one texel level"), u.wrap[a] = 3u;
             break;
         default: note(dev, "wrap mode"), u.wrap[a] = is_pm3(d) ? 3u : kTrmClamp; break;
         }
@@ -615,21 +617,24 @@ bool prepare_uncached(PmDev* d, const pipe::State& st, const tnl::Batch& b, Draw
     o = Draw{};
     failed = true;
     o.color = st.ncolor && cs.valid();
+    // the local buffer only for depth and stencil tests: a buffer of another format is no reason to decline
+    const bool zuse = zs.valid() && (st.ds.depth_test || st.ds.stencil);
     if (o.color && render_fmt(d, cs.fmt) == ~0u) return pipe_decline(*dev, "draw: colour format", static_cast<uint32_t>(cs.fmt));
     if (o.color && !target_of(d, cs, o.fb, why)) return pipe_decline(*dev, why, cs.width);
-    if (zs.valid() && !depth_fmt(d, zs.fmt)) return pipe_decline(*dev, "draw: depth format", static_cast<uint32_t>(zs.fmt));
-    if (zs.valid() && !target_of(d, zs, o.lb, why)) return pipe_decline(*dev, why, zs.width);
+    if (zuse && !depth_fmt(d, zs.fmt)) return pipe_decline(*dev, "draw: depth format", static_cast<uint32_t>(zs.fmt));
+    if (zuse && !target_of(d, zs, o.lb, why)) return pipe_decline(*dev, why, zs.width);
     if (!o.color && !zs.valid()) return pipe_decline(*dev, "draw: no target");
     failed = false;
+    if (!o.color && !zuse) return false;
     uint32_t w = o.color ? cs.width : zs.width, h = o.color ? cs.height : zs.height;
-    if (o.color && zs.valid()) w = w < zs.width ? w : zs.width, h = h < zs.height ? h : zs.height;
+    if (o.color && zuse) w = w < zs.width ? w : zs.width, h = h < zs.height ? h : zs.height;
     const uint32_t lim = (is_pm3(d) ? kPm3MaxCoord : kPm2MaxCoord) + 1;
     if (w > lim || h > lim) note(dev, "target larger than the rasterizer"), w = w < lim ? w : lim, h = h < lim ? h : lim;
     if (!clip_rect(st, w, h, o.clip)) return false;
     if (!o.color) o.fb = o.lb;
 
     // depth and stencil
-    const bool z = zs.valid(), z24 = z && zs.fmt == PipeFmt::kZ24UnormS8Uint, dtest = z && st.ds.depth_test;
+    const bool z = zuse, z24 = z && zs.fmt == PipeFmt::kZ24UnormS8Uint, dtest = z && st.ds.depth_test;
     const bool stencil = z24 && st.ds.stencil, dwrite = dtest && st.ds.depth_write;
     const pipe::Stencil& sf = st.ds.front;
     const bool swrite = stencil && sf.writemask &&
@@ -674,7 +679,7 @@ bool prepare_uncached(PmDev* d, const pipe::State& st, const tnl::Batch& b, Draw
         o.fb_mask = plane_mask(cs.fmt, bl.color_mask);
         if (bl.logic && bl.logic_op != abi::PipeLogicOp::kCopy) o.logic = kLogicOpEnable | static_cast<uint32_t>(bl.logic_op) << 1;
         else if (is_pm3(d)) pm3_blend(dev, bl, fmt, fmt_alpha(cs.fmt), o);
-        else o.blend = pm2_blend(d, bl, cs.fmt, fmt_alpha(cs.fmt));
+        else o.blend = pm2_blend(d, bl, cs.fmt, dst_alpha);
         const bool reads = o.blend || o.logic;
         o.dither = kDitherUnit | kDitherRgb | dither_format(fmt);
         if (is_pm3(d)) {
@@ -911,19 +916,21 @@ bool alpha_pass(PipeCompare f, uint32_t a, uint32_t ref) {
     }
 }
 
-// Permedia 2 chroma test bounds on the texel alpha for fragment alpha = texel alpha * va / 255 (Mesa pm2UpdateAlphaTest)
+// Permedia 2 chroma test bounds on the texel alpha t for the fragment alpha round(t * va / 255) (Mesa pm2UpdateAlphaTest)
 void pm2_chroma(PmDev* d, const Draw& o, uint32_t va) {
-    float r = o.alpha_ref;
-    if (o.alpha_modulate && va) r = r * 255.0f / static_cast<float>(va);
+    const float scale = o.alpha_modulate && va ? 255.0f / static_cast<float>(va) : 1.0f;
+    // texels from ceil(rl) round to ref or more, those from ceil(rh) to more than ref
+    const int32_t rl = static_cast<int32_t>(fm::ceil((o.alpha_ref - 0.5f) * scale)), rh = static_cast<int32_t>(fm::ceil((o.alpha_ref + 0.5f) * scale));
     int32_t lo = 0, hi = 255;
     uint32_t yuv = kYuvTestAccept;
-    switch (o.alpha_func) {
-    case PipeCompare::kLess: hi = static_cast<int32_t>(fm::ceil(r)) - 1; break;
-    case PipeCompare::kLessEqual: hi = static_cast<int32_t>(fm::floor(r)); break;
-    case PipeCompare::kGreater: lo = static_cast<int32_t>(fm::floor(r)) + 1; break;
-    case PipeCompare::kGreaterEqual: lo = static_cast<int32_t>(fm::ceil(r)); break;
-    case PipeCompare::kEqual: lo = hi = static_cast<int32_t>(r + 0.5f); break;
-    case PipeCompare::kNotEqual: lo = hi = static_cast<int32_t>(r + 0.5f), yuv = kYuvTestReject; break;
+    // zero alpha after modulation: the primitive passes as a whole or was skipped
+    switch (o.alpha_modulate && !va ? PipeCompare::kAlways : o.alpha_func) {
+    case PipeCompare::kLess: hi = rl - 1; break;
+    case PipeCompare::kLessEqual: hi = rh - 1; break;
+    case PipeCompare::kGreater: lo = rh; break;
+    case PipeCompare::kGreaterEqual: lo = rl; break;
+    case PipeCompare::kEqual: lo = rl, hi = rh - 1; break;
+    case PipeCompare::kNotEqual: lo = rl, hi = rh - 1, yuv = kYuvTestReject; break;
     default: break;
     }
     if (lo > 255 || hi < 0 || lo > hi) lo = 255, hi = 0; // an empty range fails every texel
@@ -971,6 +978,7 @@ struct Corner {
 };
 constexpr uint32_t kMaxCorners = 3 + 2 * 4; // a triangle cut by two lines per unit and axis
 constexpr uint32_t kMaxStrips = 64;          // pieces of a periodic axis before its coordinates are left as they are
+constexpr uint32_t kMaxCuts = 2 * 4 + 4 * 6; // two clamp cuts per unit and axis, kMaxStrips halved on each periodic one
 
 float hw_coord(const Corner& c, uint32_t k, uint32_t a, float unit) {
     const float q = c.h[k][2];
@@ -1096,7 +1104,8 @@ bool find_cut(const PmDev* d, const Draw& o, const Corner* p, uint32_t n, Cut& c
                 note(&d->base, "texture coordinates beyond the sampled range");
                 continue;
             }
-            return cut.at = fm::floor((lo + hi) * 0.5f / period) * period, cut.clamp = 0, true;
+            cut.at = fm::floor((lo + hi) * 0.5f / period + 0.5f) * period, cut.clamp = 0;
+            if (cut.at > lo + period * 0.5f && cut.at < hi - period * 0.5f) return true;
         }
     }
     return false;
@@ -1111,10 +1120,10 @@ void clip_lerp(const Corner& a, const Corner& b, float t, Corner& o) {
 }
 
 // Draws a convex polygon, cut where its texture coordinates leave what the units sample
-void draw_piece(PmDev* d, const Draw& o, const Corner* p, uint32_t n) {
+void draw_piece(PmDev* d, const Draw& o, const Corner* p, uint32_t n, uint32_t depth) {
     Cut cut;
     if (n < 3) return;
-    if (n + 1 > kMaxCorners || !find_cut(d, o, p, n, cut)) {
+    if (n + 1 > kMaxCorners || depth > kMaxCuts || !find_cut(d, o, p, n, cut)) {
         for (uint32_t i = 1; i + 1 < n; ++i) {
             const Corner t[3] = {p[0], p[i], p[i + 1]};
             emit_triangle(d, o, t);
@@ -1124,7 +1133,7 @@ void draw_piece(PmDev* d, const Draw& o, const Corner* p, uint32_t n) {
     Corner part[kMaxCorners];
     for (int side = -1; side <= 1; side += 2) {
         uint32_t m = 0;
-        auto f = [&](const Corner& c) { return (c.h[cut.k][cut.a] * cut.unit - cut.at * c.h[cut.k][2]) * static_cast<float>(side); };
+        auto f = [&](const Corner& c) { return (c.h[cut.k][cut.a] * cut.unit - cut.at * c.h[cut.k][2]) * static_cast<float>(-side); };
         for (uint32_t i = 0; i < n; ++i) {
             const Corner &a = p[i], &b = p[(i + 1) % n];
             const float fa = f(a), fb = f(b);
@@ -1133,7 +1142,7 @@ void draw_piece(PmDev* d, const Draw& o, const Corner* p, uint32_t n) {
         }
         if (cut.clamp == side)
             for (uint32_t i = 0; i < m; ++i) part[i].h[cut.k][cut.a] = cut.at * part[i].h[cut.k][2] / cut.unit;
-        draw_piece(d, o, part, m);
+        draw_piece(d, o, part, m, depth + 1);
     }
 }
 
@@ -1144,6 +1153,16 @@ void triangle(PmDev* d, const Draw& o, const tnl::Batch& b, uint32_t i) {
     if (o.alpha_flat && (alpha[0] != alpha[1] || alpha[0] != alpha[2])) {
         note(dev, "interpolated alpha");
         alpha[0] = alpha[1] = alpha[2] = (alpha[0] + alpha[1] + alpha[2] + 1) / 3;
+    }
+    // the secondary colour added at the vertices: exact unless a sum saturates there
+    for (uint32_t k = 0; o.sum && k < 3; ++k) {
+        const tnl::Vertex& v = b.vertex(i + k);
+        for (uint32_t sh = 0; sh < 24; sh += 8)
+            if ((v.argb >> sh & 255) + (v.spec >> sh & 255) > 255) {
+                note(dev, "saturated colour sum");
+                k = 3;
+                break;
+            }
     }
     if (!room(d, kTriWords)) return;
     if (!is_pm3(d)) {
@@ -1193,7 +1212,7 @@ void triangle(PmDev* d, const Draw& o, const tnl::Batch& b, uint32_t i) {
             for (uint32_t a = 0; a < 3; ++a) p.h[u][a] = t ? t[a == 2 ? 3 : a] * v.rhw : 0.0f;
         }
     }
-    draw_piece(d, o, c, 3);
+    draw_piece(d, o, c, 3, 0);
 }
 
 bool pm_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
@@ -1222,6 +1241,7 @@ bool pm_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, const p
     PmDev* d = dev_of(self);
     Target dt, st_;
     const char* why;
+    if (ds.driver_zs || ss.driver_zs) return pipe_decline(*self, "blit: depth buffer layout", ds.width);
     if (!target_of(d, ds, dt, why)) return pipe_decline(*self, "blit: destination", ds.width);
     const bool src_target = target_of(d, ss, st_, why);
     if (src_target && !mirror_x && !mirror_y && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h && self->hw_copy_area) {

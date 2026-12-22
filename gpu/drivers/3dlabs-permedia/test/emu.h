@@ -153,20 +153,24 @@ struct Card {
         if (pm3) return tag[R::kFbWriteBufferAddr0] + (uint64_t{y} * tag[R::kFbWriteBufferWidth0] + x) * n;
         return (uint64_t{tag[G::kFbWindowBase]} + uint64_t{y} * pp_pitch(tag[G::kFbReadMode]) + x) * n;
     }
+    // FBBlockColor and the write masks are 32 bit patterns over memory: each byte takes the byte of its address
+    static uint32_t pattern(uint32_t v, uint64_t at) {
+        const uint32_t r = 8 * static_cast<uint32_t>(at & 3);
+        return r ? v >> r | v << (32 - r) : v;
+    }
     void put(uint32_t x, uint32_t y, uint32_t px, uint32_t n, uint32_t mask) {
         const uint64_t at = fb_at(x, y, n);
-        const uint32_t old = load(at, n), m = mask & tag[G::kFbSoftwareWriteMask];
+        px = pattern(px, at), mask = pattern(mask, at);
+        const uint32_t old = load(at, n), m = mask & pattern(tag[G::kFbSoftwareWriteMask], at);
         store(at, (old & ~m) | (px & m), n);
         ++pixels;
     }
-    // GL logic operation op on source and destination bits
+    // GL logic operation op on source and destination bits (GLINT LogicalOpMode codes are in GL order)
     static uint32_t rop(uint32_t op, uint32_t s, uint32_t d) {
-        static const uint8_t kTable[16] = {0x0, 0x8, 0x4, 0xc, 0x2, 0xa, 0x6, 0xe, 0x1, 0x9, 0x5, 0xd, 0x3, 0xb, 0x7, 0xf};
+        static const uint8_t kTable[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15}; // bit 2 s + d
         uint32_t r = 0;
-        for (uint32_t k = 0; k < 4; ++k) { // k = 2 s + d over the bit pairs, table bit 3 - k
-            const uint32_t ms = k & 2 ? s : ~s, md = k & 1 ? d : ~d;
-            if (kTable[op & 15] >> (3 - k) & 1) r |= ms & md;
-        }
+        for (uint32_t k = 0; k < 4; ++k)
+            if (kTable[op & 15] >> k & 1) r |= (k & 2 ? s : ~s) & (k & 1 ? d : ~d);
         return r;
     }
 
@@ -377,7 +381,7 @@ struct Card {
         const uint32_t is = tim >> R::kPm3TimSWrapShift & 3, it = tim >> R::kPm3TimTWrapShift & 3;
         // TextureCoordMode mirrors, TextureIndexMode repeats then (a mirror there too shifts linear filtering, measured)
         if ((cs == 2 && is != 1) || (ct == 2 && it != 1)) fail("mirrored repeat with index mode wraps %x", tim);
-        if ((cs == 1) != (is == 1) || (ct == 1) != (it == 1)) fail("coordinate and index mode wraps differ: %x %x", tcm, tim);
+        if ((cs == 1 && is != 1) || (is == 1 && cs != 1 && cs != 2) || (ct == 1 && it != 1) || (it == 1 && ct != 1 && ct != 2)) fail("coordinate and index mode wraps differ: %x %x", tcm, tim);
         u.swrap = cs == 2 ? 2 : is, u.twrap = ct == 2 ? 2 : it;
         u.mag_linear = tim & R::kPm3TimMagLinear, u.min = tim >> R::kPm3TimMinShift & 7;
         u.border = tag[i ? R::kTextureBorderColor1 : R::kTextureBorderColor0];
@@ -442,7 +446,7 @@ struct Card {
     }
 
     void fragment(int x, int y, const Vtx& p, const double* lambda, const Unit* units, uint32_t nunits) {
-        const uint32_t render = tag[G::kRender];
+        const uint32_t render = tag[R::kDrawTriangle];
         double c[4] = {p.c[0], p.c[1], p.c[2], p.c[3]};
         if (render & G::kRenderTexture) {
             Rgba t[2] = {};
@@ -509,7 +513,6 @@ struct Card {
         const uint32_t nz = static_cast<uint32_t>(std::clamp(z, 0.0, 1.0) * zmask + 0.5);
         const bool zpass = !(dm & 1) || compare(dm >> R::kDepthFuncShift, nz, old & zmask);
         uint32_t nv = old;
-        if ((dm & 1) && zpass && (dm & R::kDepthWrite)) nv = (nv & ~zmask) | nz;
         bool spass = true;
         if (sm & 1) {
             if (n != 4) fail("stencil with 16 bit depth");
@@ -528,6 +531,8 @@ struct Card {
             }
             nv = (nv & 0xffffffu) | ((s & ~wmask) | (ns & wmask)) << 24;
         }
+        // depth written where both tests pass (GL order: stencil, then depth)
+        if ((dm & 1) && zpass && spass && (dm & R::kDepthWrite)) nv = (nv & ~zmask) | nz;
         if (writes && nv != old) store(at, nv, n);
         return zpass && spass;
     }
