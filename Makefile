@@ -2324,6 +2324,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_matrox_mga_display.o \
 	$(USER_DIR)/fb_matrox_mga_2d.o \
 	$(USER_DIR)/fb_matrox_mga_3d.o \
+	$(USER_DIR)/fb_i128.o \
+	$(USER_DIR)/fb_i128_i128_display.o \
+	$(USER_DIR)/fb_i128_i128_2d.o \
+	$(USER_DIR)/fb_i128_i128_3d.o \
 	$(USER_DIR)/fb_radeon.o \
 	$(USER_DIR)/fb_radeon_radeon_display.o \
 	$(USER_DIR)/fb_radeon_radeon_2d.o \
@@ -2522,6 +2526,14 @@ $(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc $(MATROX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_matrox_%.o: gpu/drivers/matrox-mga/%.cc $(MATROX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+I128_HDRS := $(wildcard gpu/drivers/number9-i128/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_i128.o: gpu/drivers/number9-i128/driver.cc $(I128_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_i128_%.o: gpu/drivers/number9-i128/%.cc $(I128_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 

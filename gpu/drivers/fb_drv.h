@@ -486,6 +486,7 @@ FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sunxi_de2(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_rk_vop(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_number9_i128_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_juniper_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
