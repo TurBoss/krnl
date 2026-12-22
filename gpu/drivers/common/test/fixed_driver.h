@@ -44,6 +44,7 @@ struct Rig {
     std::function<PipeFmt(PipeFmt color)> depth_for; // the one depth format of a colour format, if the card ties them
     std::vector<PipeFmt> color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm}; // of the pictures, the first one most often
     std::function<void(P::State&, P::Fixed&)> scene; // makes a random scene one the card draws without notes
+    std::function<void(PipeFmt color)> color_target; // before the clears of a scene, the format it draws to (e.g. the CPU view)
     bool persp_mip = true; // perspective triangles sample mipmaps exactly (else they are drawn with a perspective of 1)
     uint32_t z24_tolerance = 8; // unorm24 steps a Z24 depth may differ from the reference (float depth formats: more)
     bool tiled_color = false; // colour windows in the driver's layout (color_layout), read through color_read or a CPU view
@@ -555,6 +556,7 @@ void test_pictures(uint32_t rounds) {
         const bool c565 = cf == PipeFmt::kB5G6R5Unorm, c16 = P::fmt_info(cf).bytes == 2; // 16 bpp: 5-bit channels
         const PipeFmt zr = rnd(2) ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm;
         const PipeFmt zf = g_rig.depth_for ? g_rig.depth_for(cf) : zr;
+        if (g_rig.color_target) g_rig.color_target(cf);
         st->ncolor = 1, st->color[0] = window(cf, kColorAt), st->zs = window(zf, kDepthAt);
 
         // clears, with the masks they honour
