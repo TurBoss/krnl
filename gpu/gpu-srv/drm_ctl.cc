@@ -355,6 +355,9 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         !(req.flags & (abi::kGemFlagBuffer | abi::kGemFlagScanout | abi::kGemFlag2d | abi::kGemFlagShm)) &&
         !(req.x & (abi::kTexUseDepth | abi::kTexUseScanout)) && tex.samples == 1 &&
         gpu::pipe::fmt_info(tex.fmt).kind != gpu::pipe::kDepth && (!tex.driver_layout || (fixed && dev->draw_tris));
+    // A render-only fixed-function card builds what it samples from system memory: those textures go there first
+    const bool sys_texture = high_texture && fixed && dev->draw_tris && dev->pipe_tex_sys && !(req.x & abi::kTexUseTarget);
+    uint64_t sys_off = 0;
     // A shader or blit can fall back to software even for sampled-only
     // textures. Prefer CPU-visible VRAM on hybrid drivers, then spill to
     // the high heap if the aperture cannot hold the allocation.
@@ -369,6 +372,10 @@ void gem_create(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const abi
         bo.shared = true, bo.shm_id = s.shm_id, bo.alloc = bo.vram_off = s.off, bo.alloc_sz = s.bytes;
         bo.in_vram = bo.sys = s.off != 0;
         bo.pixels = reinterpret_cast<volatile uint32_t*>(s.cpu);
+    } else if (uint8_t* cpu = nullptr; sys_texture && sys_take(ring, dev, aligned, sys_off, cpu) &&
+                                       (!(sys_off & (layout_align - 1u)) || (dev->hw_sys_give(dev, sys_off), false))) {
+        bo.in_vram = bo.sys = true, bo.alloc = bo.vram_off = sys_off, bo.alloc_sz = aligned;
+        bo.pixels = reinterpret_cast<volatile uint32_t*>(cpu);
     } else if (high_texture && hybrid && !dev->scanout_dma && gpusrv::vram_alloc(dev, aligned, visible, layout_align)) {
         bo.in_vram = true, bo.alloc = bo.vram_off = visible, bo.alloc_sz = aligned;
         bo.pixels = dev->pixels + visible / 4u;
