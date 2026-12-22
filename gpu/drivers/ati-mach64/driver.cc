@@ -215,32 +215,7 @@ void hw_status(FbDev* self, gpu::Vec<char>& out) {
 
 // Bytes through the aperture in its swap unit
 void vram_bytes(Mach64Dev* m, uint32_t at, uint8_t* data, uint32_t n, bool write) {
-    auto* base = reinterpret_cast<volatile uint8_t*>(m->base.pixels);
-    if (!m->aper_swap) {
-        for (uint32_t i = 0; i < n; ++i) {
-            if (write) base[at + i] = data[i];
-            else data[i] = base[at + i];
-        }
-        return;
-    }
-    const uint32_t u = m->aper_swap;
-    while (n) {
-        const uint32_t k = at & (u - 1u), part = n < u - k ? n : u - k;
-        uint8_t b[4] = {};
-        auto* p = base + (at - k);
-        if (u == 4u) {
-            volatile uint32_t& w = *reinterpret_cast<volatile uint32_t*>(p);
-            if (!write || part < 4u) abi::wr_le32(b, w);
-            __builtin_memcpy(write ? b + k : data, write ? data : b + k, part);
-            if (write) w = abi::rd_le32(b);
-        } else {
-            volatile uint16_t& w = *reinterpret_cast<volatile uint16_t*>(p);
-            if (!write || part < 2u) abi::wr_le16(b, w);
-            __builtin_memcpy(write ? b + k : data, write ? data : b + k, part);
-            if (write) w = abi::rd_le16(b);
-        }
-        at += part, data += part, n -= part;
-    }
+    aperture_bytes(reinterpret_cast<volatile uint8_t*>(m->base.pixels), m->aper_swap, at, data, n, write);
     m64_mb();
 }
 
