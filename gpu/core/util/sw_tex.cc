@@ -739,7 +739,9 @@ void tex_sample(void* stage, const TexReq& q) {
                 const float r2 = fm::max(dux * dux + dvx * dvx, duy * duy + dvy * dvy);
                 lod = (r2 > 0.0f ? 0.5f * fm::log2(r2) : -128.0f) + u.samp.lod_bias;
             }
-            const bool lin = (lod <= 0.0f ? u.samp.mag : u.samp.min) == PipeFilter::kLinear;
+            // The level of detail clamps pick the filter too (GL 2.1 3.8.8)
+            const float cl = fm::clamp(lod, u.samp.min_lod, u.samp.max_lod);
+            const bool lin = (cl <= 0.0f ? u.samp.mag : u.samp.min) == PipeFilter::kLinear;
             if (auto tfn = reinterpret_cast<detail::jit_rop::Tex2dFn>(u.jit_tex[rect][lin])) {
                 if (u.samp.mip == PipeMipFilter::kNone || u.base_level == u.last_level) {
                     alignas(16) float out4[16];
@@ -748,7 +750,6 @@ void tex_sample(void* stage, const TexReq& q) {
                     __builtin_memcpy(o.v, out4, 64);
                     return;
                 }
-                const float cl = fm::clamp(lod, u.samp.min_lod, u.samp.max_lod);
                 const float max_d = static_cast<float>(u.last_level - u.base_level);
                 if (u.samp.mip == PipeMipFilter::kNearest) {
                     const uint32_t lv_i = u.base_level + static_cast<uint32_t>(fm::clamp(fm::floor(cl + 0.5f), 0.0f, max_d));
