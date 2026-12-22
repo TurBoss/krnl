@@ -8,6 +8,7 @@
 #pragma once
 
 #include "core/algo_bit.h"
+#include "core/fmt2d.h"
 #include "drivers/common/mode.h"
 #include "drivers/common/vga_io.h"
 #include <stdint.h>
@@ -55,16 +56,18 @@ struct Crt1 {
     uint8_t sr0a = 0, sr0b = 0, sr0c = 0, sr0e = 0, sr10 = 0, sr12 = 0;
     uint16_t offset = 0; // 8 byte units
 };
-// SR06 colour mode per depth, 0 if the generation cannot scan it out (the 6326 has no 32 bpp, the others no 24)
-uint8_t sr06_depth(Gen g, uint32_t bpp);
-bool crt1_compute(Gen g, const modes::ModeTiming& m, uint32_t bpp, uint32_t pitch, Crt1& out);
+// Screen depths 8, 15, 16, 24, 32 (fb_drv.h kDepth*). SR06 colour mode per depth, 0 if the generation cannot scan
+// it out (the 6326 has no 32 bpp, the others no 24)
+uint8_t sr06_depth(Gen g, uint32_t depth);
+bool crt1_compute(Gen g, const modes::ModeTiming& m, uint32_t depth, uint32_t pitch, Crt1& out);
 // Full CRT1 mode set of the 300 and 315 engines (init.c SiS_SetCRT1Group with a custom mode); the caller has
 // unlocked and idled the engines. The 540/630/730 FIFO lives in the host bridge and is not programmed here.
-bool crt1_set_mode(const vga::Io& v, Gen g, const modes::ModeTiming& m, uint32_t bpp, uint32_t pitch);
+bool crt1_set_mode(const vga::Io& v, Gen g, const modes::ModeTiming& m, uint32_t depth, uint32_t pitch);
 // Scanout start in bytes, 4 byte units (sis_driver.c SISSetStartAddressCRT1, SISAdjustFrame)
 void crt1_set_start(const vga::Io& v, Gen g, uint32_t offset);
-// 256 entry DAC ramp: grey palette for 8 bpp, gamma identity for direct colour, 6 bit DAC
-void dac_ramp(const vga::Io& v);
+// DAC for the screen depth: the RGB332 TrueColor palette at 8 bpp (6 bit data), the LUT bypassed (300/315, SR07 D2
+// clear after crt1_set_mode) or an 8 bit identity LUT (6326, SR07 D2 clear) for direct colour
+void dac_load(const vga::Io& v, Gen g, uint32_t depth);
 
 // Encodings shared by the 6326, 300 and 315 3D engines
 inline constexpr uint8_t kRopCopy = 0x0c;

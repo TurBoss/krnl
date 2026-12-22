@@ -161,7 +161,10 @@ void test_mode_set() {
         sis::vclk_compute(m.clock, v);
         check(p.sr[0x2b] == sis::vclk_num(v) && p.sr[0x2c] == sis::vclk_den(v, true), "mode set VCLK", p.sr[0x2c]);
         check(p.sr[0x2d] == (g == sis::Gen::k315 ? 0x01 : 0x80), "mode set SR2D", p.sr[0x2d]);
-        check(p.dac[255 * 3] == 63 && p.dac[128 * 3 + 1] == 32, "DAC ramp", p.dac[255 * 3], 63);
+        check(!(p.sr[0x07] & 0x04) && p.dac[255 * 3] == 0, "direct colour bypasses the LUT", p.sr[0x07]);
+        check(sis::crt1_set_mode(io, g, m, 8, 1024), "crt1_set_mode 8 bpp");
+        check(p.dac[0xe0 * 3] == 63 && p.dac[0xe0 * 3 + 1] == 0 && p.dac[0x1c * 3 + 1] == 63 && p.dac[0x03 * 3 + 2] == 63 &&
+                  p.dac[0x24 * 3] == 9, "RGB332 palette, 6 bit", p.dac[0x24 * 3], 9);
         if (g == sis::Gen::k315) check(p.sr[0x08] == 0x34 && (p.sr[0x3d] & 1) && p.cr[0x52] == 0x2c, "315 FIFO and CR52");
         else check((p.sr[0x08] & 0x0f) == 0x0f && p.sr[0x3b] == 0x09 && (p.sr[0x0f] & 0x40), "300 FIFO", p.sr[0x08]);
         sis::crt1_set_start(io, g, 0x123450);
@@ -174,6 +177,11 @@ void test_mode_set() {
     sis::crt1_set_start(io, sis::Gen::k6326, 0x123450);
     check(p.sr[0x27] == 0xc4, "6326 scanout start bits 19:16 in SR27", p.sr[0x27], 0xc4);
     check(!sis::crt1_set_mode(io, sis::Gen::k6326, dmt(640, 480, 60), 16, 1280), "6326 not set by the 300/315 path");
+    p.sr[0x07] = 0x04;
+    sis::dac_load(io, sis::Gen::k6326, 16);
+    check(!(p.sr[0x07] & 0x04) && p.dac[200 * 3 + 1] == 200, "6326 direct colour: 8 bit identity LUT", p.dac[200 * 3 + 1], 200);
+    sis::dac_load(io, sis::Gen::k6326, 8);
+    check((p.sr[0x07] & 0x04) && p.dac[0xff * 3] == 63, "6326 8 bpp: 6 bit palette", p.sr[0x07]);
 }
 
 void test_ddc() {
