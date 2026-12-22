@@ -2580,6 +2580,8 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_trident.o \
 	$(USER_DIR)/fb_trident_trident_display.o \
 	$(USER_DIR)/fb_trident_trident_2d.o \
+	$(USER_DIR)/fb_trident_trident_setup.o \
+	$(USER_DIR)/fb_trident_trident_3d.o \
 	$(USER_DIR)/fb_laguna.o \
 	$(USER_DIR)/fb_laguna_laguna_display.o \
 	$(USER_DIR)/fb_laguna_laguna_2d.o \

@@ -120,6 +120,20 @@ bool hw_set(FbDev* self, const char* key, size_t len, uint32_t value) {
     return false;
 }
 
+// Plane B for a colour buffer of the screen's pitch that fits it, one at a time; depth comes from plane C (zs_high), the
+// rest gets system memory: the engine renders only into A, B and C
+bool bo_place(FbDev* self, const BoPlace& q, uint64_t& off) {
+    FfbDev& d = dev_of(self);
+    const bool fits = !q.color && q.pitch == kPitch && q.width <= d.base.width && q.height <= d.base.height &&
+                      q.bytes <= d.base.fb_bytes;
+    if (q.kind != BoKind::kColor || !fits || !accel(d) || !(d.caps & kCapDouble) || d.placed_b) return false;
+    return off = kVramB, d.placed_b = true;
+}
+
+void bo_unplace(FbDev* self, uint64_t off, uint64_t) {
+    if (off == kVramB) dev_of(self).placed_b = false;
+}
+
 const char* board_name(Board b) {
     switch (b) {
     case Board::kFfb1: return "Sun Creator FFB1";
@@ -163,7 +177,8 @@ FbDev* attach(abi::IoRing& ring, uintptr_t board, bool afb_node, uint32_t width,
     b.tnl_coord_min = -30000.0f, b.tnl_coord_max = 30000.0f; // 16.16 vertex registers, targets up to 2048 pixels in
     b.pixels = reinterpret_cast<volatile uint32_t*>(d->board + kOffDfb24);
     b.fb_bytes = size_t{kPitch} * height;
-    b.vram_bytes = b.fb_bytes; // plane B and C are placed by the driver once gpu-srv asks it (docs/FFB.md)
+    b.vram_bytes = d->caps & kCapDouble ? kVramB + b.fb_bytes : b.fb_bytes; // the offsets of A and B, bo_place decides
+    b.hw_bo_place = bo_place, b.hw_bo_unplace = bo_unplace;
     b.hw_set = hw_set;
     init_display(b);
     if (accel(*d)) {

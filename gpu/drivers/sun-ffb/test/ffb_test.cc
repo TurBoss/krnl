@@ -537,6 +537,63 @@ void test_stipple(const Model& m, uint32_t rounds) {
 }
 
 // What the boards lack is noted once and drawn by the nearest mode
+// gpu-srv's BOs: plane B for one screen-pitch colour buffer, depth from the GPU-only range of plane C, the rest refused
+void test_place(const Model& m) {
+    g_where = std::string(m.name) + ", placement";
+    fb::FbDev* d = open_card(m);
+    const ffb::FfbDev& f = g_ffb;
+    const bool dbl = (f.caps & ffb::kCapDouble) && ffb::accel(f);
+    check(d->hw_bo_place && d->hw_bo_unplace && d->vram_bytes == ((f.caps & ffb::kCapDouble) ? ffb::kVramB : 0u) + d->fb_bytes &&
+              ffb::kOffDfb24 + d->vram_bytes <= ffb::kApertureBytes, "%s: placement hooks, vram_bytes %#llx", m.name,
+          static_cast<unsigned long long>(d->vram_bytes));
+    fb::BoPlace q;
+    q.kind = fb::BoKind::kColor, q.width = kScrW, q.height = kScrH, q.pitch = ffb::kPitch, q.bytes = d->fb_bytes, q.scanout = true;
+    uint64_t off = 0, off2 = 0;
+    const bool placed = d->hw_bo_place(d, q, off);
+    check(placed == dbl && (!placed || off == ffb::kVramB), "%s: a screen-size colour buffer in plane B: %d", m.name, placed);
+    check(!d->hw_bo_place(d, q, off2), "%s: a second one goes to system memory", m.name);
+    if (placed) {
+        d->hw_bo_unplace(d, off, q.bytes);
+        fb::BoPlace small = q;
+        small.width = 64, small.height = 64, small.bytes = uint64_t{ffb::kPitch} * 64, small.scanout = false;
+        check(d->hw_bo_place(d, small, off2) && off2 == ffb::kVramB, "%s: plane B again after the release, for a smaller window", m.name);
+        d->hw_bo_unplace(d, off2, small.bytes);
+    }
+    fb::BoPlace other = q;
+    other.pitch = kScrW * 4;
+    check(!d->hw_bo_place(d, other, off2), "%s: another pitch refused", m.name);
+    other = q, other.width = kScrW + 1;
+    check(!d->hw_bo_place(d, other, off2), "%s: wider than the screen refused", m.name);
+    for (const fb::BoKind k : {fb::BoKind::kDepth, fb::BoKind::kTexture, fb::BoKind::kLinear}) {
+        other = q, other.kind = k;
+        check(!d->hw_bo_place(d, other, off2), "%s: kind %u refused", m.name, static_cast<uint32_t>(k));
+    }
+    if (placed) check(d->hw_bo_place(d, q, off) && off == ffb::kVramB, "%s: free after the refusals", m.name), d->hw_bo_unplace(d, off, q.bytes);
+
+    const bool zs = ffb::accel(f) && (f.caps & ffb::kCapZ);
+    check(d->zs_high == zs && (!zs || (d->high_start == ffb::kVramC && d->high_end == ffb::kVramC + d->fb_bytes &&
+                                       d->high_start >= d->vram_bytes && d->high_write && d->high_read)),
+          "%s: depth from plane C %d", m.name, d->zs_high);
+    if (!zs) return;
+    const bool afb = m.kind == emu::Ffb::kAfb;
+    const uint32_t zmask = afb ? ~0u : 0x0fffffffu; // Y only with the stencil planes
+    std::fill(g_emu.c.begin(), g_emu.c.end(), 0xa5a5a5a5u);
+    check(d->high_write(d, ffb::kVramC + uint64_t{ffb::kPitch} * 10, nullptr, ffb::kPitch * 5), "%s: rows 10..14 cleared", m.name);
+    bool rows = true;
+    for (uint32_t y = 0; y < kScrH; ++y)
+        for (uint32_t x = 0; x < kScrW; x += 5) rows &= (g_emu.c[y * 2048 + x] & zmask) == (y >= 10 && y < 15 ? 0u : 0xa5a5a5a5u & zmask);
+    check(rows, "%s: only those rows of plane C", m.name);
+    check(d->high_write(d, ffb::kVramC, nullptr, static_cast<uint32_t>(d->fb_bytes)), "%s: a screen-size depth buffer cleared", m.name);
+    bool all = true;
+    for (uint32_t y = 0; y < kScrH; ++y)
+        for (uint32_t x = 0; x < kScrW; ++x) all &= (g_emu.c[y * 2048 + x] & zmask) == 0;
+    check(all, "%s: Z%s zero", m.name, afb ? " and Y" : "");
+    uint32_t data[4]{};
+    check(!d->high_write(d, ffb::kVramC, data, sizeof(data)) && !d->high_read(d, ffb::kVramC, data, sizeof(data)),
+          "%s: no CPU view of plane C", m.name);
+    check(!d->high_write(d, ffb::kVramC + d->fb_bytes - 4096, nullptr, 8192), "%s: past the plane refused", m.name);
+}
+
 void test_notes(const Model& m) {
     g_where = std::string(m.name) + ", notes";
     fb::FbDev* d = open_card(m);
@@ -610,6 +667,7 @@ int main(int argc, char** argv) {
         if (m.kind == emu::Ffb::kAfb && m.ucode) test_ucode(m);
         test_display(m);
         test_notes(m);
+        test_place(m);
         test_2d(m, rounds);
         test_stipple(m, 16);
         test_pictures(m, rounds);
