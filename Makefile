@@ -190,8 +190,13 @@ else ifeq ($(ARCH),mips64)
   USER_LD     := user/user64.ld
   RIVR_TARGET := mips64-krnl
   GXEMUL      := gxemul
-  # RM5200 supports WAIT. A host timer keeps IP7 running while the guest sleeps.
-  GXEMULFLAGS := -E sgi -e ip32 -C RM5200 -I 50000000 -M 64 -q
+  ifeq ($(PLATFORM),sgi-ip30)
+    # SGI Octane (IP30): R10000/R12000, XKPHYS kernel at 0xa800000020100000.
+    GXEMULFLAGS := -E sgi -e ip30 -C R10000 -I 125000000 -M 256 -q
+  else
+    # RM5200 supports WAIT. A host timer keeps IP7 running while the guest sleeps.
+    GXEMULFLAGS := -E sgi -e ip32 -C RM5200 -I 50000000 -M 64 -q
+  endif
 else ifeq ($(ARCH),x86_64)
   PLATFORM    ?= efi
   TRIPLE      := x86_64-unknown-windows
@@ -249,8 +254,28 @@ else ifeq ($(ARCH),alpha)
   QEMUFLAGS   := -machine clipper -nographic -m 256M \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 -device virtio-blk-pci,drive=hd0,disable-modern=on \
                  -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-modern=on
+else ifeq ($(ARCH),hppa)
+  PLATFORM    ?= b160l
+  HPPA_PREFIX ?= /srv/t2/build/hppa-desktop-26.11-desktop-hppa-linux/TOOLCHAIN/cross/bin/hppa-t2-linux-gnu-
+  HPPA_LIBGCC ?= $(dir $(HPPA_PREFIX))../lib/gcc/hppa-t2-linux-gnu/16.2.0/libgcc.a
+  CXX         := $(HPPA_PREFIX)g++
+  AS          := $(HPPA_PREFIX)gcc
+  LD          := $(HPPA_PREFIX)ld
+  AR          := $(HPPA_PREFIX)ar
+  OBJCOPY     := $(HPPA_PREFIX)objcopy
+  BOOT_STRIP  := $(HPPA_PREFIX)strip
+  TRIPLE      := hppa-unknown-none-elf
+  USER_TRIPLE := hppa-unknown-none-elf
+  ARCHFLAGS       := -march=1.1 -mdisable-fpregs -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_AFLAGS     := -march=1.1 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_PIE_AFLAGS := -march=1.1 -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_LD     := user/user_hppa.ld
+  RIVR_TARGET := hppa-krnl
+  QEMU        := qemu-system-hppa
+  QEMUFLAGS   := -machine B160L -nographic -m 256M \
+                 -drive file=$(DISK_IMG),if=scsi,format=raw
 else
-  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc, sparc64, ia64, alpha)
+  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc, sparc64, ia64, alpha, hppa)
 endif
 
 KERN_DIR := build/$(ARCH)/kern
@@ -326,7 +351,7 @@ KRNL_GIT_REV := $(shell git rev-parse --short=8 HEAD 2>/dev/null || echo unknown
 CXXFLAGS := \
 	$(COMMON_FLAGS) \
 	-std=c++20 \
-	-O2 \
+	$(if $(filter hppa,$(ARCH)),-O1,-O2) \
 	-fno-exceptions \
 	-fno-rtti \
 	-fno-threadsafe-statics \
@@ -351,7 +376,7 @@ USER_CXXFLAGS := \
 	-Iuser \
 	-Wall -Wextra -Werror \
 	-std=c++20 \
-	-O2 \
+	$(if $(filter hppa,$(ARCH)),-O1,-O2) \
 	-fno-exceptions \
 	-fno-rtti \
 	-fno-threadsafe-statics \
@@ -370,7 +395,7 @@ USER_PIE_CXXFLAGS := \
 	-Iuser \
 	-Wall -Wextra -Werror \
 	-std=c++20 \
-	-O2 \
+	$(if $(filter hppa,$(ARCH)),-O1,-O2) \
 	-fno-exceptions \
 	-fno-rtti \
 	-fno-threadsafe-statics \
@@ -390,7 +415,7 @@ USER_PIC_CXXFLAGS := \
 	-Iuser \
 	-Wall -Wextra -Werror \
 	-std=c++20 \
-	-O2 \
+	$(if $(filter hppa,$(ARCH)),-O1,-O2) \
 	-fno-exceptions \
 	-fno-rtti \
 	-fno-threadsafe-statics \
@@ -400,7 +425,7 @@ USER_PIC_CXXFLAGS := \
 	-ffunction-sections \
 	-fdata-sections
 
-ifneq ($(filter ia64 alpha,$(ARCH)),)
+ifneq ($(filter ia64 alpha hppa,$(ARCH)),)
 # GCC cross-compiler does not accept Clang's --target or -fno-c++-static-destructors.
 COMMON_FLAGS      := $(filter-out --target=%,$(COMMON_FLAGS))
 CXXFLAGS          := $(filter-out --target=% -fno-c++-static-destructors,$(CXXFLAGS)) -Wno-error
@@ -435,7 +460,7 @@ KERN_OBJS := \
 	$(KERN_DIR)/sched.o \
 	$(KERN_DIR)/main.o
 
-ifneq ($(filter x86 ppc arm sparc ia64,$(ARCH)),)
+ifneq ($(filter x86 ppc arm sparc ia64 hppa,$(ARCH)),)
 KERN_OBJS += $(KERN_DIR)/div64.o
 endif
 
@@ -542,6 +567,13 @@ EXT2_DRV_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf)
 USER_ELFS += $(ACPI_DRVS:%=$(USER_DIR)/%.elf) # as above
 endif
 
+# Optional ISA peripheral drivers (spawned by devmgr from /ext2/drv only when matching HW is present)
+ISA_DRVS :=
+ifneq ($(filter x86 x86_64,$(ARCH)),)
+ISA_DRVS := parport-drv
+EXT2_DRV_ELFS += $(ISA_DRVS:%=$(USER_DIR)/%.elf)
+endif
+
 # Keep the disk and boot versions of each command identical.
 SYSINFO_TOOLS := mounts svc lsdrv ticks id whoami
 ifneq ($(INTERACTIVE)$(GUI),00)
@@ -565,15 +597,23 @@ KRNL_RIVR_TOOLS := httpget nslookup ping tftp httpsget aplay poweroff reboot lsu
 ifneq ($(filter x86_64 aarch64,$(ARCH)),)
 KRNL_RIVR_TOOLS += kexec
 endif
-TESTS_RIVR_TOOLS := cryptotest vmmtest
+ALL_TESTS_RIVR_TOOLS := cryptotest vmmtest udptest
 RIVR_TEST_DISK := build/$(ARCH)/test-rivr.img
+TEST_DISK_IMGS := $(RIVR_TEST_DISK) build/test-disk.img build/$(ARCH)/test-disk.img
+ifneq ($(filter $(TEST_DISK_IMGS),$(DISK_IMG)),)
+TEST_IMAGE ?= 1
+else
+TEST_IMAGE ?= 0
+endif
 EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) arecord df top dmesg env fetch httpd ifconfig tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2
 
-ifeq ($(DISK_IMG),$(RIVR_TEST_DISK))
-TESTS_RIVR_TOOLS += udptest
+ifeq ($(TEST_IMAGE),1)
+TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS)
 RIVR_POSIX_CASES := $(wildcard rivr/tests/posix/cases.sh)
-$(RIVR_TEST_DISK): $(RIVR_POSIX_CASES)
+$(DISK_IMG): $(RIVR_POSIX_CASES)
 EXT2_CXX_TOOLS += capturetest
+else
+TESTS_RIVR_TOOLS :=
 endif
 
 ifneq ($(filter x86 x86_64,$(ARCH)),)
@@ -585,7 +625,7 @@ ifneq ($(RIVR_SHELL),)
 USER_ELFS += $(USER_DIR)/ext2_stat.elf
 endif
 
-EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(USER_DIR)/hello_rivr.elf
+EXT2_BIN_ELFS := $(EXT2_TOOLS:%=$(USER_DIR)/ext2_%.elf) $(if $(filter 1,$(TEST_IMAGE)),$(USER_DIR)/hello_rivr.elf)
 
 BENCH_NAMES := bench_ipc bench_timer bench_vm bench_smp bench_stress bench_fs bench_disk
 ifeq ($(ARCH),riscv64)
@@ -845,8 +885,13 @@ endif
 IMAGE_DIR := build/$(ARCH)/image
 EXT2_SIZE_MIB := 32
 ifneq ($(ARCH),sparc64)
-EXT2_SHARED_LIBS := build/$(ARCH)/libc.so build/$(ARCH)/libGL.so build/$(ARCH)/libSDL.so build/$(ARCH)/libfoo.so build/$(ARCH)/libbar.so
+EXT2_SHARED_LIBS := build/$(ARCH)/libc.so build/$(ARCH)/libGL.so build/$(ARCH)/libSDL.so
+ifeq ($(TEST_IMAGE),1)
+EXT2_SHARED_LIBS += build/$(ARCH)/libfoo.so build/$(ARCH)/libbar.so
 EXT2_DYN_BINS := $(USER_DIR)/dltest.elf
+else
+EXT2_DYN_BINS :=
+endif
 else
 EXT2_SHARED_LIBS :=
 EXT2_DYN_BINS :=
@@ -856,11 +901,13 @@ $(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHA
 	@mkdir -p $(dir $@) $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv $(IMAGE_DIR)/ext2root/lib $(IMAGE_DIR)/ext2root/var/log $(IMAGE_DIR)/ext2root/dev $(IMAGE_DIR)/ext2root/proc $(IMAGE_DIR)/ext2root/boot $(IMAGE_DIR)/ext2root/srv $(IMAGE_DIR)/ext2root/mnt
 	@truncate -s $$((1 + $(EXT2_SIZE_MIB)))M $@
 	@printf 'Welcome to krnl planB ext2!\n' > $(IMAGE_DIR)/ext2root/etc/motd
-	@printf 'hello from real Linux ext2!' > $(IMAGE_DIR)/ext2root/etc/hello.txt
 	@printf 'krnl\n' > $(IMAGE_DIR)/ext2root/etc/hostname
+ifeq ($(TEST_IMAGE),1)
+	@printf 'hello from real Linux ext2!' > $(IMAGE_DIR)/ext2root/etc/hello.txt
 	@seq 1 100000 > $(IMAGE_DIR)/ext2root/etc/seq.txt
 ifneq ($(RIVR_POSIX_CASES),)
 	@cp $(RIVR_POSIX_CASES) $(IMAGE_DIR)/ext2root/etc/posix.sh
+endif
 endif
 	@printf '# krnl ext2 rc (httpd_port=8082)\nexport HOSTNAME=krnl\nexport HTTPD_PORT=8082\n' > $(IMAGE_DIR)/ext2root/etc/rc
 	@set -e; for tool in $(EXT2_TOOLS); do \
@@ -871,7 +918,9 @@ ifeq ($(DISK_IMG),$(TCPDUMP_DISK))
 	@mv $(IMAGE_DIR)/ext2root/bin/tcpdump $(IMAGE_DIR)/ext2root/bin/tcpdump-lite
 	@cp $(TCPDUMP_PORT) $(IMAGE_DIR)/ext2root/bin/tcpdump
 endif
+ifeq ($(TEST_IMAGE),1)
 	@cp $(USER_DIR)/hello_rivr.elf $(IMAGE_DIR)/ext2root/bin/hello_rivr
+endif
 	@if [ -n "$(RIVR_JIT_BACKEND)" ] && [ -f $(USER_DIR)/rivr_native.elf ]; then \
 		$(BOOT_STRIP) -o $(IMAGE_DIR)/ext2root/bin/rivr $(USER_DIR)/rivr_native.elf; \
 		chmod 755 $(IMAGE_DIR)/ext2root/bin/rivr; \
@@ -901,7 +950,7 @@ endif
 	@cp $(USER_DIR)/virtio-input-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-input-drv
 	@cp $(USER_DIR)/bochs-vbe-drv.elf $(IMAGE_DIR)/ext2root/drv/bochs-vbe-drv
 	@cp $(USER_DIR)/virtio-gpu-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-gpu-drv
-	@set -e; for d in $(HWMON_CPU_DRVS) $(ACPI_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
+	@set -e; for d in $(HWMON_CPU_DRVS) $(ACPI_DRVS) $(ISA_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
 	@cp assets/font8x16.psf $(IMAGE_DIR)/ext2root/etc/font8x16.psf
 	@cp assets/font8x8.psf $(IMAGE_DIR)/ext2root/etc/font8x8.psf
 	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
@@ -917,7 +966,7 @@ $(LIBC_LIB): $(USER_DIR)/libusr_context.o
 
 $(USER_DIR)/libusr_context.o: user/libusr/context.S
 	@mkdir -p $(dir $@)
-	$(CXX) $(if $(filter ia64 alpha,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_AFLAGS) -c $< -o $@
+	$(CXX) $(if $(filter ia64 alpha hppa,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_AFLAGS) -c $< -o $@
 
 ifeq ($(ARCH),alpha)
 LIBUSR_OBJS += $(USER_DIR)/libusr_div_alpha.o
@@ -933,7 +982,29 @@ $(KERN_DIR)/div_alpha.o: user/libusr/div_alpha.S
 	$(AS) $(ASFLAGS) -c $< -o $@
 endif
 
-ifneq ($(filter x86 ppc arm sparc ia64,$(ARCH)),)
+ifeq ($(ARCH),hppa)
+LIBUSR_OBJS += $(USER_DIR)/libusr_milli_hppa.o $(USER_DIR)/libusr_hppa_atomic.o
+$(LIBC_LIB): $(USER_DIR)/libusr_milli_hppa.o $(USER_DIR)/libusr_hppa_atomic.o
+KERN_OBJS += $(KERN_DIR)/milli_hppa.o $(KERN_DIR)/hppa_atomic.o
+
+$(USER_DIR)/libusr_milli_hppa.o:
+	@mkdir -p $(dir $@) $(USER_DIR)/milli_tmp
+	cd $(USER_DIR)/milli_tmp && $(AR) x $(HPPA_LIBGCC) _divI.o _divU.o _remI.o _remU.o _div_const.o _mulI.o _dyncall.o && $(LD) -r -o ../libusr_milli_hppa.o _divI.o _divU.o _remI.o _remU.o _div_const.o _mulI.o _dyncall.o
+
+$(KERN_DIR)/milli_hppa.o: $(USER_DIR)/libusr_milli_hppa.o
+	@mkdir -p $(dir $@)
+	cp $< $@
+
+$(USER_DIR)/libusr_hppa_atomic.o: user/libusr/hppa_atomic.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+
+$(KERN_DIR)/hppa_atomic.o: user/libusr/hppa_atomic.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+endif
+
+ifneq ($(filter x86 ppc arm sparc ia64 hppa,$(ARCH)),)
 LIBUSR_OBJS += $(USER_DIR)/libusr_div64.o
 $(LIBC_LIB): $(USER_DIR)/libusr_div64.o
 
@@ -962,6 +1033,12 @@ endif
 
 ifeq ($(ARCH),alpha)
 LIBC_PIC_OBJS += $(USER_DIR)/libusr_div_alpha.o
+endif
+ifeq ($(ARCH),hppa)
+LIBC_PIC_OBJS += $(USER_DIR)/libusr_milli_hppa.o $(PIC_DIR)/libusr_hppa_atomic.o
+$(PIC_DIR)/libusr_hppa_atomic.o: user/libusr/hppa_atomic.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 endif
 ifeq ($(ARCH),sparc64)
 LIBUSR_OBJS += $(USER_DIR)/libusr_sparc64_bits.o
@@ -1103,6 +1180,11 @@ $(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc include/abi/tty.h user/common/mem
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c srv/cons-srv/main.cc -o $(USER_DIR)/cons-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o $(USER_LIB)
+
+$(USER_DIR)/parport-drv.elf: srv/parport-drv/main.cc srv/parport-drv/parport.h include/abi/modinfo.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c srv/parport-drv/main.cc -o $(USER_DIR)/parport-drv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/parport-drv.o $(USER_LIB)
 
 # Class drivers reach their devices through the USB service
 USB_CLIENT_OBJS := $(USER_DIR)/usb_client.o $(USER_DIR)/usb_desc.o $(USER_DIR)/usb_pipe.o
@@ -1344,6 +1426,10 @@ $(USER_DIR)/.interactive_mode: FORCE
 	@prev=$$(cat $@ 2>/dev/null || true); \
 	if [ "$$prev" != "$(INTERACTIVE):$(GUI):$(RIVR_SHELL)" ]; then echo "$(INTERACTIVE):$(GUI):$(RIVR_SHELL)" > $@; fi
 
+.PHONY: test-disk
+test-disk:
+	$(MAKE) --no-print-directory ARCH=$(ARCH) TEST_IMAGE=1 DISK_IMG=build/$(ARCH)/test-disk.img build/$(ARCH)/test-disk.img
+
 ifneq ($(ARCH),mips64)
 .PHONY: test-rivr
 comma := ,
@@ -1480,9 +1566,9 @@ $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 
 $(USER_DIR)/pietest.elf: tests/pietest/main.cc user/common/file_position.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld $(USER_LD) $(USER_LIB)
 	@mkdir -p $(dir $@)
-ifneq ($(filter sparc sparc64 alpha,$(ARCH)),)
+ifneq ($(filter sparc sparc64 alpha hppa,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
-	$(LD) -T $(USER_LD) -z max-page-size=8192 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc alpha,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=$(if $(filter sparc64 alpha,$(ARCH)),8192,4096) --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc alpha hppa,$(ARCH)),$(USER_LIB))
 else ifeq ($(ARCH),ia64)
 	$(CXX) $(USER_PIE_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
 	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(USER_LIB)
@@ -1498,12 +1584,15 @@ endif
 ifeq ($(ARCH),alpha)
 LDSO_EXTRA := $(USER_DIR)/libusr_div_alpha.o
 endif
+ifeq ($(ARCH),hppa)
+LDSO_EXTRA := $(USER_DIR)/libusr_milli_hppa.o $(USER_DIR)/libusr_hppa_atomic.o
+endif
 
 $(USER_DIR)/ld.so.elf: user/ldso/main.cc include/abi/dyn.h user/common/ring_client.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld $(USER_LD) $(LDSO_EXTRA) $(USER_LIB)
 	@mkdir -p $(dir $@)
-ifneq ($(filter sparc sparc64 alpha,$(ARCH)),)
+ifneq ($(filter sparc sparc64 alpha hppa,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
-	$(LD) -T $(USER_LD) -z max-page-size=8192 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc alpha,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=$(if $(filter sparc64 alpha,$(ARCH)),8192,4096) --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc alpha hppa,$(ARCH)),$(USER_LIB))
 else ifeq ($(ARCH),ia64)
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
 	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(USER_LIB)
@@ -1516,7 +1605,7 @@ endif
 PIC_DIR := $(USER_DIR)/pic
 LIBC_PIC_SRCS := libc fltconv stdlib_ext math math_c99 fenv softquad scanf posix_ext calendar socket posix_std pthread
 LIBC_PIC_OBJS := $(patsubst %,$(PIC_DIR)/libc_%.o,$(LIBC_PIC_SRCS)) $(PIC_DIR)/libusr_alloc.o $(PIC_DIR)/libusr_context.o
-ifneq ($(filter x86 ppc arm sparc ia64,$(ARCH)),)
+ifneq ($(filter x86 ppc arm sparc ia64 hppa,$(ARCH)),)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_div64.o
 endif
 ifeq ($(ARCH),arm)
@@ -1527,6 +1616,12 @@ LIBC_PIC_OBJS += $(PIC_DIR)/libusr_ppc_float.o
 endif
 ifeq ($(ARCH),alpha)
 LIBC_PIC_OBJS += $(USER_DIR)/libusr_div_alpha.o
+endif
+ifeq ($(ARCH),hppa)
+LIBC_PIC_OBJS += $(USER_DIR)/libusr_milli_hppa.o $(PIC_DIR)/libusr_hppa_atomic.o
+$(PIC_DIR)/libusr_hppa_atomic.o: user/libusr/hppa_atomic.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 endif
 ifeq ($(ARCH),sparc64)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_sparc64_bits.o
@@ -1550,7 +1645,7 @@ $(PIC_DIR)/libusr_alloc.o: user/libusr/alloc.cc
 
 $(PIC_DIR)/libusr_context.o: user/libusr/context.S
 	@mkdir -p $(dir $@)
-	$(CXX) $(if $(filter ia64 alpha,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
+	$(CXX) $(if $(filter ia64 alpha hppa,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
 
 $(PIC_DIR)/libusr_div64.o: user/libusr/div64.cc
 	@mkdir -p $(dir $@)
@@ -1558,7 +1653,7 @@ $(PIC_DIR)/libusr_div64.o: user/libusr/div64.cc
 
 $(PIC_DIR)/libusr_arm_aeabi.o: user/libusr/arm_aeabi.S
 	@mkdir -p $(dir $@)
-	$(CXX) $(if $(filter ia64 alpha,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
+	$(CXX) $(if $(filter ia64 alpha hppa,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
 
 $(PIC_DIR)/libusr_ppc_float.o: user/libusr/ppc_float.cc
 	@mkdir -p $(dir $@)
@@ -1646,7 +1741,7 @@ build/$(ARCH)/libbar.so: tests/dltest/libbar.cc
 $(USER_DIR)/dltest.elf: tests/dltest/main.cc $(PIC_DIR)/crt1.o build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIE_CXXFLAGS) -Iinclude/libc -c tests/dltest/main.cc -o $(PIC_DIR)/dltest.o
-	$(LD) -pie -z now -z max-page-size=4096 --dynamic-linker=/boot/ld.so -nostdlib -o $@ $(PIC_DIR)/crt1.o $(PIC_DIR)/dltest.o build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
+	$(LD) -pie -z now -z max-page-size=4096 --dynamic-linker=/boot/ld.so -nostdlib -o $@ $(PIC_DIR)/crt1.o $(PIC_DIR)/dltest.o $(if $(filter hppa,$(ARCH)),$(USER_DIR)/libusr_milli_hppa.o) build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
 
 $(USER_DIR)/libctest.elf: tests/libctest/main.cc tests/libctest/jump.cc tests/libctest/serve.cc user/common/ring_client.h user/common/shm_map.h include/libc/math.h include/libc/setjmp.h include/libc/time.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -1706,7 +1801,7 @@ $(KRNL_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: user/rivr/%
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
 
-$(TESTS_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: tests/rivr/%.rv $(RIVR_RUNTIME_DEPS)
+$(ALL_TESTS_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: tests/rivr/%.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
 	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
 
@@ -2160,6 +2255,9 @@ else ifeq ($(ARCH),ia64)
 else ifeq ($(ARCH),alpha)
   RIVR_JIT_BACKEND := alpha
   RIVR_JIT_DEFINE  := RIVR_BACKEND_ALPHA
+else ifeq ($(ARCH),hppa)
+  RIVR_JIT_BACKEND := hppa
+  RIVR_JIT_DEFINE  := RIVR_BACKEND_HPPA
 endif
 
 ifneq ($(RIVR_JIT_BACKEND),)
@@ -2171,7 +2269,7 @@ RIVR_JIT_SRCS := $(filter-out rivr/comp/main.cc rivr/comp/compile.cc rivr/comp/p
 RIVR_JIT_OBJS := $(RIVR_JIT_SRCS:rivr/%.cc=$(RIVR_JIT_DIR)/%.o) $(RIVR_JIT_DIR)/comp/compile.o
 RIVR_JIT_CXXFLAGS := $(filter-out -std=c++20 -Werror,$(USER_CXXFLAGS)) -std=c++17 \
                      -Iinclude/c++ -Iinclude/libc -Irivr -Irivr/comp -D$(RIVR_JIT_DEFINE) -DRIVR_NO_FRONT -DRIVR_NO_DLOPEN \
-                     -Wno-unused-parameter -Wno-error
+                     -Wno-unused-parameter -Wno-error $(if $(filter hppa,$(ARCH)),-O1)
 GPU_JIT_FLAGS := -DGPU_HAVE_RIVR_JIT=1 -Iinclude/c++ -Iinclude/libc -isystem rivr -isystem rivr/comp
 # The JIT links libc, so gpu-srv needs CRT startup to initialize TLS before probing.
 $(USER_DIR)/gpu-srv.elf: private USER_CXXFLAGS += -DGPU_LIBC_ENTRY
@@ -2330,6 +2428,10 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_matrox_mga_display.o \
 	$(USER_DIR)/fb_matrox_mga_2d.o \
 	$(USER_DIR)/fb_matrox_mga_3d.o \
+	$(USER_DIR)/fb_i128.o \
+	$(USER_DIR)/fb_i128_i128_display.o \
+	$(USER_DIR)/fb_i128_i128_2d.o \
+	$(USER_DIR)/fb_i128_i128_3d.o \
 	$(USER_DIR)/fb_radeon.o \
 	$(USER_DIR)/fb_radeon_radeon_display.o \
 	$(USER_DIR)/fb_radeon_radeon_2d.o \
@@ -2361,6 +2463,15 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_gcn_tiling.o \
 	$(USER_DIR)/fb_gcn_ring.o \
 	$(USER_DIR)/fb_common_mode.o \
+	$(USER_DIR)/fb_sis_common.o \
+	$(USER_DIR)/fb_sis300.o \
+	$(USER_DIR)/fb_sis300_sis300_state.o \
+	$(USER_DIR)/fb_sis300_sis300_display.o \
+	$(USER_DIR)/fb_sis300_sis300_2d.o \
+	$(USER_DIR)/fb_sis300_sis300_3d.o \
+	$(USER_DIR)/fb_sis300_sis6326_3d.o \
+	$(USER_DIR)/fb_sis315.o \
+	$(USER_DIR)/fb_sis315_sis315_3d.o \
 	$(USER_DIR)/fb_common_agp.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -2523,7 +2634,7 @@ $(USER_DIR)/fb_pvr_rogue_usc.o: gpu/drivers/pvr-rogue/usc.cc gpu/drivers/pvr-rog
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-MATROX_HDRS := $(wildcard gpu/drivers/matrox-mga/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+MATROX_HDRS := $(wildcard gpu/drivers/matrox-mga/*.h) gpu/drivers/common/firmware.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc $(MATROX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
@@ -2538,6 +2649,13 @@ $(USER_DIR)/fb_sgi_vpro.o: gpu/drivers/sgi-vpro/driver.cc $(VPRO_HDRS)
 $(USER_DIR)/fb_sgi_vpro_%.o: gpu/drivers/sgi-vpro/%.cc $(VPRO_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+I128_HDRS := $(wildcard gpu/drivers/number9-i128/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/fb_i128.o: gpu/drivers/number9-i128/driver.cc $(I128_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_i128_%.o: gpu/drivers/number9-i128/%.cc $(I128_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 RADEON_HDRS := $(wildcard gpu/drivers/ati-radeon/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_radeon.o: gpu/drivers/ati-radeon/driver.cc $(RADEON_HDRS)
@@ -2639,6 +2757,26 @@ $(USER_DIR)/fb_common_tnl.o: gpu/drivers/common/tnl.cc gpu/drivers/common/tnl.h 
 $(USER_DIR)/fb_common_mode.o: gpu/drivers/common/mode.cc gpu/drivers/common/mode.h gpu/drivers/common/dmt_data.h gpu/core/vec.h user/common/vec.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_sis_common.o: gpu/drivers/sis-common/sis.cc gpu/drivers/sis-common/sis.h gpu/core/fmt2d.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/mode.h $(I2C_CORE_HDRS) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+SIS300_HDRS := $(wildcard gpu/drivers/sis-300/*.h) gpu/drivers/sis-common/sis.h gpu/drivers/common/vga_io.h gpu/drivers/common/fixed_util.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h gpu/drivers/common/mode.h $(ABI_HDRS) user/common/ring_client.h user/common/pci_client.h
+$(USER_DIR)/fb_sis300.o: gpu/drivers/sis-300/driver.cc $(SIS300_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_sis300_%.o: gpu/drivers/sis-300/%.cc $(SIS300_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+SIS315_HDRS := $(wildcard gpu/drivers/sis-315/*.h) gpu/drivers/sis-common/sis.h gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/vga_io.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_sis315.o: gpu/drivers/sis-315/driver.cc $(SIS315_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_sis315_%.o: gpu/drivers/sis-315/%.cc $(SIS315_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 $(USER_DIR)/fb_common_agp.o: gpu/drivers/common/agp.cc gpu/drivers/common/agp.h user/common/read_all.h user/common/ring_client.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)

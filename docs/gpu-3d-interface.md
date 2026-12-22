@@ -510,6 +510,7 @@ are needed for geometry caching.
 | [amd-rdna](amd-rdna.md#continuing-the-driver) | Navi 23 uses the host-addressed pipe with native compute and selected graphics draws |
 | [mali-400](pine-a64-plus.md#scope-of-acceleration) | Utgard compiles selected shared IR vertex programs, bins triangles, interpolates color, tests depth and presents by GPU copy or direct writeback to a flippable frame |
 | intel-xe, intel-gen6 | none |
+| number9-i128 | new: Revolution IV (T2R4), display lists, one texture unit, `draw_tris` |
 
 amd-r300, amd-r600 and intel-i965 have programmable hardware and get the pipe like the other cards with shaders. None of
 them compiles the shader IR today. Their drivers translate fragment programs line by line from TGSI text, without flow
@@ -544,7 +545,7 @@ The screen can have 8, 15, 16, 24 or 32 bits per pixel. A driver declares and se
 | 15 | `kXrgb1555` | 16 | 2 |
 | 16 | `kRgb565` | 16 | 2 |
 | 24 | `kRgb888`, packed bytes B, G, R | 24 | 3 |
-| 32 | `kXrgb8888` (default) | 32 | 4 |
+| 32 | `kXrgb8888` (default), or by `set_format`: `kXbgr8888` (the bytes R, G, B, X) or `kRgbx8888` (X, B, G, R) | 32 | 4 |
 
 - **`depths`:** the depths `hw_set_mode` takes, as `kDepth8 | kDepth15 | kDepth16 | kDepth24 | kDepth32`. The default is
   `kDepth32` only.
@@ -554,9 +555,19 @@ The screen can have 8, 15, 16, 24 or 32 bits per pixel. A driver declares and se
 - **Probe:** the driver chooses the depth of its first mode itself, for example the largest one whose front buffer,
   back buffer and depth buffer fit into its VRAM, and calls `set_depth` for it. gpu-srv derives `fmt` from `bpp`
   (16 as `kRgb565`) for a driver that only sets `bpp`, and adds the depth to `depths`.
+- **Other channel orders:** a display that reads 32-bit pixels in another order calls `set_format` after `set_depth`
+  (`set_depth` keeps it at 32 bpp). `kRgbx8888` is the big-endian word 0xXXBBGGRR of Sun FFB/AFB; its X byte (their
+  window ID plane) is never alpha, gpu-srv writes it as 0 and a driver that keeps window IDs maps an aperture that
+  leaves it alone. No GPU renders `kRgbx8888`: windows stay 32-bit and gpu-srv converts them at present; with
+  `kXbgr8888` they render in it (`kR8G8B8A8Unorm`) and flip.
 - **8 bpp:** the screen is TrueColor. The driver loads its DAC with `fb::rgb332_palette(i)` for the 256 entries, the
   ramps of X11 TrueColor with the masks 0xe0, 0x1c and 0x03 (as the xf86-video-tga 8-plane visual of mesa-remeber
   used: `docs/tga/NOTES.md`). Colour index modes are not offered.
+- **Byte order:** the formats are little-endian pixel words in memory on every CPU (`kXrgb8888` is the bytes B, G, R,
+  X; 16 bpp has the low byte first), and gpu-srv, the software pipe and the CPU paths write them so on big-endian hosts
+  too. A display that reads other byte orders is set to this one by its driver (bochs-vbe: the QEMU framebuffer
+  endianness register, which QEMU starts big-endian on ppc and sparc64). Of big-endian pixel words only `kRgbx8888` is
+  defined.
 - **Direct colour at 15, 16, 24 and 32 bpp:** the driver loads its gamma table as an identity ramp, at the index the
   DAC uses at that depth.
 - **2D hooks:** `hw_fill_rect` and `hw_blit_2d` get surfaces of the screen's pixel size, `hw_blit_mono1bpp` surfaces of
@@ -568,6 +579,16 @@ Clients choose a depth with `DrmOp::kModeSetCrtc` (`DrmReq::bpp` holds the depth
 `mode <width> <height> [depth]` written to `/dev/fb0/ctl`. Mode lists count the frame at the smallest depth the driver
 has. `kGetResources` and `kModeSetCrtc` return the screen's `Fmt2d` in `DrmResp::shm_id` (`Drm2d::fmt`), `/dev/fb0/ctl`
 shows `fmt=`, `depth=` and `depths=`. bochs-vbe implements all five depths (8 bpp with the VGA DAC of the std VGA).
+
+Colour buffers take the format of a screen depth in `DrmReq::fmt` (see `include/abi/drm.h`) and render as
+`gpu::fmt2d_color()` of it: `kB8G8R8Unorm` at 24 bpp, `kB2G3R3Unorm` at 8 bpp (the software pipe renders both; drivers
+list what they render in `kFormatCaps`). One in the screen's format flips; any other is converted when it is presented.
+libGL creates its window buffers in the screen's format when the pipe renders it, like a GLX visual of the screen's
+depth, and reports their channel sizes in `GL_RED_BITS` and the others; else they are 32-bit and converted at present.
+`KRNL_GL_BPP=32` keeps 32 bits. `GL_DITHER` changes nothing: no depth is dithered. Vulkan swapchains keep
+`VK_FORMAT_B8G8R8A8` images on every screen and are converted when presented at other depths: the GPUs Vulkan runs on
+drive 32 bpp screens, where they flip. wm-srv composes into scanout buffers of the screen's format, the text console
+draws into one, and both flip them.
 
 ## Colour buffers in the driver's layout
 
@@ -808,6 +829,10 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   `spirv_*` run modules from `tests/glsuite/shaders`, which `tests/vksuite/gen_shaders.sh glsuite opengl` puts into `shaders.h`.
   `wide_*` and `tall_stencil` copy depth and stencil that take more than one surface of 16384 texels on Intel GPUs.
 - `gpu/core/util/test/run_tess.sh`: points and triangles of the software tessellator against Mesa's.
+- `gpu/core/util/test/run_tex.sh`: threads that sample one texture stage at once, as the raster and compute workers do,
+  under ThreadSanitizer.
+- `gpu/core/util/test/run_sw2d.sh`: software composition of every operator into every 2D format, more JIT spans than
+  any fixed cache holds.
 - `gpu/gpu-srv/test/run_work_log.sh`: who is told what after a reset, when there is one, and who is refused.
 - `gpu/gpu-srv/test/run_lost.sh`: a driver that loses its ring mid-work, also withdrawing its hooks: what is refused,
   what goes on, and opens before and after the new ring.
@@ -831,6 +856,9 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   model also reports work that does not wait for what is in a cache: 2D operations, texture reads and CPU reads.
 - `gpu/drivers/intel-i915/test/run_i915.sh`: the same for Intel Gen3. The model runs the pixel shaders and has the texture
   layouts of Mesa.
+- `gpu/drivers/number9-i128/test/run_i128.sh`: the same for the Revolution IV. The model runs the display lists and reports
+  lists that end in a triangle, CPU access to video memory while a list runs, texels that TEX_INV did not fetch, and
+  2D commands with the blender on; mode set, PLL and DDC with an EDID on the model's lines.
 - `gpu/drivers/intel-gen6/test/run_sysmem.sh`: GTT entries, flushes and pages of BOs in system memory, with the addresses, the
   pages or the budget used up.
 

@@ -17,7 +17,7 @@ Fixed-function colour buffers can be used as surfaces as well.
 |---|---|
 | 16 | `kRgb565` `kBgr565` `kXrgb1555` `kArgb1555` `kArgb4444` |
 | 24 | `kRgb888` `kBgr888` (packed) |
-| 32 | `kXrgb8888` `kArgb8888` `kXbgr8888` `kAbgr8888` `kXrgb2101010` `kArgb2101010` |
+| 32 | `kXrgb8888` `kArgb8888` `kXbgr8888` `kAbgr8888` `kXrgb2101010` `kArgb2101010` `kRgbx8888` (CPU only) |
 | 8 | `kA8`, `kRgb332` |
 | 1 | `kA1` (leftmost pixel in bit 7; only masks and glyph atlases) |
 
@@ -93,6 +93,7 @@ Messages carry up to `kDrmShmMaxBytes` (64 KiB; 4 KiB on sparc, mips and 32-bit 
 | nv-tesla | hooks for 32 bpp, else 3D engine | 3D engine for 8888 targets, else CPU | as composite |
 | virtio-gpu (virgl) | host GPU on the screen, else CPU | host GPU on the screen, else CPU | as composite |
 | matrox-mga, ati-radeon, amd-r300, amd-r600, intel-i915, intel-i965 | hooks for 32 bpp, else CPU | CPU; unscaled `kSrc` through the hooks | opaque 1 bpp through the mono hook, else CPU |
+| number9-i128 | BITBLT at 1, 2 and 4 bytes per pixel | CPU; unscaled `kSrc` through the hooks | CPU |
 | boot-fb, bochs-vbe | CPU | CPU | CPU |
 
 Details and limits:

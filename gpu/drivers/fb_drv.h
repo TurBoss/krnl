@@ -139,9 +139,14 @@ struct FbDev {
     uint32_t bpp = 32;  // bits per pixel of the screen, with fmt set by set_depth
     abi::Fmt2d fmt = abi::Fmt2d::kXrgb8888;
     uint32_t depths = kDepth32; // depths hw_set_mode takes (kDepth*)
-    bool set_depth(uint32_t depth) {
+    bool set_depth(uint32_t depth) { // keeps a format of set_format at its depth
         if (!depth_bit(depth)) return false;
-        fmt = gpu::depth_fmt(depth), bpp = depth_bpp(depth);
+        fmt = gpu::fmt_depth(fmt) == depth ? fmt : gpu::depth_fmt(depth), bpp = depth_bpp(depth);
+        return true;
+    }
+    bool set_format(abi::Fmt2d f) { // a screen format of another channel order: kXbgr8888
+        if (!gpu::fmt_depth(f)) return false;
+        fmt = f, bpp = gpu::fmt2d(f).bpp;
         return true;
     }
     uint32_t depth() const { return gpu::fmt_depth(fmt); }
@@ -453,6 +458,9 @@ struct FbDev {
     bool (*draw_fixed)(FbDev*, const gpu::pipe::State&, const gpu::pipe::Draw&) = nullptr;
     bool (*fixed_fragment_ok)(const gpu::shader::Module&, const float (*)[4], uint32_t) = nullptr;
     bool (*draw_tris)(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch) = nullptr;
+    // Screen coordinates the rasterizer takes, in pixels of the target (e.g. 12.4 fixed point): tnl cuts triangles,
+    // lines and points to them, within its guard band. Points and lines whose centre lies beyond are dropped: keep a margin.
+    float tnl_coord_min = -1e30f, tnl_coord_max = 1e30f;
     // Optional direct vertex DMA streaming for filled triangles (bypasses intermediate Batch buffer).
     // Returns true if direct mode is active; sets `nothing` if draw is culled/empty, `failed` if HW cannot draw it.
     bool (*draw_begin)(FbDev* self, const gpu::pipe::State& st, bool fill, tnl::DirectSink& sink, bool& nothing, bool& failed) = nullptr;
@@ -487,7 +495,9 @@ FbDev* probe_sunxi_de2(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_rk_vop(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sgi_vpro(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_number9_i128_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_sis_315_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_juniper_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
@@ -501,6 +511,7 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_sis_300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_bochs_vbe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_fb(abi::IoRing& ring);
 

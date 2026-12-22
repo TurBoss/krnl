@@ -620,17 +620,13 @@ void shutdown_if_finished() {
         }
         started = true;
         KlogBuf log;
-        log.puts("[kern] all client tasks exited (switches=");
-        log.put_uint(g_context_switches);
-        log.puts(", ipc_replies=");
-        log.put_uint(g_ipc_replies);
-        log.puts(", zero_copy=");
-        log.put_uint(g_zero_copy_writes);
-        log.puts(", timer_ticks=");
-        log.put_uint(g_timer_ticks);
+        log.fmt("[kern] all client tasks exited (switches=%llu, ipc_replies=%llu, zero_copy=%llu, timer_ticks=%llu",
+                static_cast<unsigned long long>(g_context_switches),
+                static_cast<unsigned long long>(g_ipc_replies),
+                static_cast<unsigned long long>(g_zero_copy_writes),
+                static_cast<unsigned long long>(g_timer_ticks));
         if (g_xcore_ipc_replies > 0) {
-            log.puts(", xcore_ipc=");
-            log.put_uint(g_xcore_ipc_replies);
+            log.fmt(", xcore_ipc=%llu", static_cast<unsigned long long>(g_xcore_ipc_replies));
         }
         log.puts("). Shutting down.\n");
         kern_lock_release();
@@ -1211,6 +1207,18 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     const size_t argc = argv.count();
     const size_t words = argc + envp.count() + 3u;
     const hal::VirtAddr top = g_boot->user_vbase + g_boot->user_vsize - (g_vdso_va != 0 ? page : 0u);
+#ifdef __hppa__
+    // PA-RISC stacks grow upward: place startup frame at the bottom of the stack reservation
+    // and set initial sp 64-byte aligned right above it, with [sp-8]=argc, [sp-4]=argv.
+    const hal::VirtAddr low = user_stack_low();
+    const hal::VirtAddr arr_va = low;
+    const hal::VirtAddr dyn_va = (arr_va + words * sizeof(hal::Word) + 15u) & ~static_cast<hal::VirtAddr>(15u);
+    const hal::VirtAddr str_va = dyn_va + dyn_bytes;
+    const hal::VirtAddr env_va = str_va + argv.bytes();
+    const hal::VirtAddr sp = (env_va + envp.bytes() + 16u + 63u) & ~static_cast<hal::VirtAddr>(63u);
+    const hal::VirtAddr mapped_end = (sp + 4u * page + page - 1u) & ~static_cast<hal::VirtAddr>(page - 1u);
+    const size_t npages = static_cast<size_t>(mapped_end - low) / page;
+#else
     const hal::VirtAddr str_va =
         (top - argv.bytes() - envp.bytes()) & ~static_cast<hal::VirtAddr>(sizeof(hal::Word) - 1u);
     const hal::VirtAddr env_va = str_va + argv.bytes();
@@ -1226,6 +1234,7 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
 #endif
     const hal::VirtAddr low = (sp - headroom) & ~static_cast<hal::VirtAddr>(page - 1u);
     const size_t npages = static_cast<size_t>(top - low) / page;
+#endif
     if (!pages.reserve(g_pmm, pages.size() + npages)) return abi::kErrNoMem;
     const size_t first = pages.size();
     for (size_t i = 0; i < npages; ++i) {
@@ -1268,7 +1277,11 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     put_strings(envp, env_va);
     hal::Word wbuf[32];
     size_t wn = 0;
+#ifdef __hppa__
+    hal::VirtAddr wva = arr_va;
+#else
     hal::VirtAddr wva = sp;
+#endif
     auto push_word = [&](hal::Word w) {
         wbuf[wn++] = w;
         if (wn == sizeof(wbuf) / sizeof(wbuf[0])) {
@@ -1287,6 +1300,13 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
     }
     push_word(0);
     if (wn > 0) put(wva, wbuf, wn * sizeof(hal::Word));
+#ifdef __hppa__
+    {
+        const hal::Word hp_args[2] = {static_cast<hal::Word>(argc),
+                                      static_cast<hal::Word>(arr_va + sizeof(hal::Word))};
+        put(sp - 2u * sizeof(hal::Word), hp_args, sizeof(hp_args));
+    }
+#endif
     if (dyn_info != nullptr) {
         abi::DynStartInfo copy = *dyn_info;
         copy.user_sp = static_cast<uint64_t>(sp);
@@ -1296,7 +1316,11 @@ int32_t build_user_stack(hal::AspaceId aspace, kern::PageArray& pages, const Str
         *dyn_info_va_out = 0;
     }
     *sp_out = sp;
+#ifdef __hppa__
+    *lazy_end = mapped_end;
+#else
     *lazy_end = low;
+#endif
     return abi::kErrOk;
 }
 
@@ -1375,8 +1399,13 @@ bool init_task_vm(Task& t, hal::VirtAddr bss_start, hal::VirtAddr bss_end, hal::
     if (min_mmap > t.vm.mmap_base) t.vm.mmap_base = min_mmap;
     if (!t.vm.vmas.reserve(2)) return false;
     if (bss_end > bss_start && !t.vm.insert(lazy_anon_vma(bss_start, bss_end), page_sz)) return false;
+#ifdef __hppa__
+    const hal::VirtAddr top = g_boot->user_vbase + g_boot->user_vsize - (g_vdso_va != 0 ? page_sz : 0u);
+    return stack_lazy_end >= top || t.vm.insert(lazy_anon_vma(stack_lazy_end, top), page_sz);
+#else
     const hal::VirtAddr low = user_stack_low();
     return stack_lazy_end <= low || t.vm.insert(lazy_anon_vma(low, stack_lazy_end), page_sz);
+#endif
 }
 
 struct DynamicElfStage {
@@ -1558,19 +1587,9 @@ struct DynamicElfStage {
     g_hal->task_init_context(&t.ctx, elf.entry, init_sp, arg);
     if (task_id >= g_next_task_id) g_next_task_id = task_id + 1;
 
-    {
-        KlogBuf log;
-        log.puts("[kern] spawned task #");
-        log.put_uint(task_id);
-        log.puts(" (");
-        log.puts(name);
-        log.puts(") aspace=");
-        log.put_uint(aspace);
-        log.puts(" entry=");
-        log.put_hex(elf.entry);
-        log.putc('\n');
-        klog_emit_unlocked_kern(log);
-    }
+    klog_fmt_unlocked_kern("[kern] spawned task #%u (%s) aspace=%u entry=0x%llx\n",
+                           static_cast<unsigned>(task_id), name, static_cast<unsigned>(aspace),
+                           static_cast<unsigned long long>(elf.entry));
     t.set_state(TaskState::kRunnable);
     return true;
 }
@@ -1935,12 +1954,10 @@ int32_t handle_wait(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 
 // The child has one thread, a copy of the caller.
 int32_t fork_failed(const char* what, const Task& p) {
-    KlogBuf log;
-    log.puts("[kern] fork of task #"), log.put_uint(p.id), log.puts(" ("), log.puts(p.name);
-    log.puts(") failed at: "), log.puts(what);
-    log.puts(", pages="), log.put_uint(static_cast<uint32_t>(p.owned.size()));
-    log.puts(" free="), log.put_uint(static_cast<uint32_t>(g_pmm.free_pages())), log.puts("\n");
-    klog_emit_unlocked_kern(log);
+    klog_fmt_unlocked_kern("[kern] fork of task #%u (%s) failed at: %s, pages=%u free=%u\n",
+                           static_cast<unsigned>(p.id), p.name, what,
+                           static_cast<unsigned>(p.owned.size()),
+                           static_cast<unsigned>(g_pmm.free_pages()));
     return abi::kErrNoMem;
 }
 
@@ -2368,11 +2385,7 @@ void log_clock_source() {
     const char* const source = g_hal->clock_source ? g_hal->clock_source() : nullptr;
     if (!source || source == logged) return;
     logged = source;
-    KlogBuf log;
-    log.puts("[kern] clock: ");
-    log.puts(source);
-    log.puts("\n");
-    klog_emit_unlocked_kern(log);
+    klog_fmt_unlocked_kern("[kern] clock: %s\n", source);
 }
 
 void sample_load() {

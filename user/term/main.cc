@@ -639,7 +639,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             watch_modes = (r.caps & abi::kDrmCapModeset) != 0u;
             width = r.width;
             height = r.height;
-            pitch = (r.pitch >= width * 4u) ? r.pitch : (width * 4u);
+            const uint32_t px = r.bpp >= 8u ? r.bpp / 8u : 4u; // bytes of a screen pixel
+            pitch = (r.pitch >= width * px) ? r.pitch : (width * px);
             // On small fixed displays, use the implicit scanout for text.
             // Leave the front BO available for a fullscreen GL page flip.
             if (!watch_modes && (r.caps & abi::kDrmCapHwScanout) &&
@@ -653,6 +654,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             gc.width = width;
             gc.height = height;
             gc.bpp = 32;
+            if (r.shm_id != static_cast<uint32_t>(abi::Fmt2d::kXrgb8888)) gc.fmt = r.shm_id; // the screen's format, to be shown
             abi::DrmResp gr{};
             if (drm_call(ring, static_cast<uint32_t>(shm_id), shm_buf, gc, &gr) && gr.handle != 0) {
                 g_scanout_handle = gr.handle;
@@ -1191,7 +1193,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         abi::DrmResp r{};
                         if (drm_call(ring, static_cast<uint32_t>(shm_id), shm_buf, q, &r) &&
                             r.handle == abi::kDrmHandleScanout && r.width && r.height) {
-                            const uint32_t eff_pitch = (r.pitch >= r.width * 4u) ? r.pitch : (r.width * 4u);
+                            const uint32_t px = r.bpp >= 8u ? r.bpp / 8u : 4u;
+                            const uint32_t eff_pitch = (r.pitch >= r.width * px) ? r.pitch : (r.width * px);
                             if (width != r.width || height != r.height || pitch != eff_pitch) {
                                 close_fd(ring, gpu_status);
                                 gpu_status = -1;
