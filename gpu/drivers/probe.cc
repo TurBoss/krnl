@@ -42,6 +42,7 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendMatrox, abi::kPciDevMatroxParheliaLx2, probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxP690,        probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxM9x,         probe_matrox_m9x_pci},
+    {abi::kPciVendVia,    abi::kPciDevViaChrome9Vx900,   probe_via_chrome9_pci},
     {abi::kPciVendS3, abi::kPciDevS3Virge, probe_s3_virge_pci},
     {abi::kPciVendS3, abi::kPciDevS3VirgeVx, probe_s3_virge_pci},
     {abi::kPciVendS3, abi::kPciDevS3VirgeDxGx, probe_s3_virge_pci},

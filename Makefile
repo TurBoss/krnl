@@ -1220,6 +1220,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/scsi_esp.o \
 	$(USER_DIR)/scsi_lsi.o \
 	$(USER_DIR)/scsi_aic7xxx.o \
+	$(USER_DIR)/scsi_qla1040.o \
 	$(USER_DIR)/blk_usb_msc.o \
 	$(USER_DIR)/blk_usb_uas.o \
 	$(USB_CLIENT_OBJS) \
@@ -1311,6 +1312,10 @@ $(USER_DIR)/scsi_aic7xxx.o: blk/scsi/aic7xxx.cc blk/scsi/scsi.h $(BLK_DRV_H) $(A
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
+$(USER_DIR)/scsi_qla1040.o: blk/scsi/qla1040.cc blk/scsi/scsi.h $(BLK_DRV_H) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
 $(USER_DIR)/nvme-drv.elf: blk/drivers/nvme/main.cc blk/drivers/rawblk_main.h $(USER_DIR)/blk_nvme.o $(BLK_DRV_H) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c blk/drivers/nvme/main.cc -o $(USER_DIR)/nvme-drv.o
@@ -1332,7 +1337,7 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h blk/blk-srv/part
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(BLK_DRV_OBJS) $(USER_LIB)
 
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem tg3 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac dwmac-starfive $(USB_NET_DRVS)
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem ioc3-eth tg3 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac dwmac-starfive $(USB_NET_DRVS)
 NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_WIFI_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
@@ -2029,6 +2034,7 @@ HID_DRV_OBJS := \
 	$(USER_DIR)/hid_probe.o \
 	$(USER_DIR)/hid_ipc.o \
 	$(USER_DIR)/hid_ps2.o \
+	$(USER_DIR)/hid_ioc3_ps2.o \
 	$(USER_DIR)/hid_rk_gamepad.o \
 	$(USER_DIR)/hid_gameport.o \
 	$(USER_DIR)/hid_virtio.o \
@@ -2077,6 +2083,10 @@ $(USER_DIR)/hid_ps2.o: hid/drivers/ps2/driver.cc $(HID_DRV_H) $(ABI_HDRS) user/c
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
+$(USER_DIR)/hid_ioc3_ps2.o: hid/drivers/ioc3-ps2/driver.cc $(HID_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
+
 $(USER_DIR)/hid_virtio.o: hid/drivers/virtio-input/driver.cc $(HID_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
@@ -2108,6 +2118,7 @@ SND_DRV_OBJS := \
 	$(USER_DIR)/snd_rk817.o \
 	$(USER_DIR)/snd_hda.o \
 	$(USER_DIR)/snd_ac97.o \
+	$(USER_DIR)/snd_rad1.o \
 	$(USER_DIR)/snd_usb_audio.o \
 	$(USER_DIR)/snd_sb16.o \
 	$(USER_DIR)/snd_opl3.o \
@@ -2135,6 +2146,10 @@ $(USER_DIR)/snd_hda.o: snd/drivers/hda/driver.cc user/common/read_all.h $(SND_DR
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
 $(USER_DIR)/snd_ac97.o: snd/drivers/ac97/driver.cc $(SND_DRV_H) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(USER_DIR)/snd_rad1.o: snd/drivers/sgi-rad1/driver.cc $(SND_DRV_H) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
@@ -2461,6 +2476,11 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_m9x_m9x_2d.o \
 	$(USER_DIR)/fb_m9x_m9x_3d.o \
 	$(USER_DIR)/fb_m9x_m9x_shader.o \
+	$(USER_DIR)/fb_chrome9.o \
+	$(USER_DIR)/fb_chrome9_chrome9_display.o \
+	$(USER_DIR)/fb_chrome9_chrome9_2d.o \
+	$(USER_DIR)/fb_chrome9_chrome9_3d.o \
+	$(USER_DIR)/fb_chrome9_chrome9_shader.o \
 	$(USER_DIR)/fb_i128.o \
 	$(USER_DIR)/fb_i128_i128_display.o \
 	$(USER_DIR)/fb_i128_i128_2d.o \
@@ -2770,6 +2790,14 @@ $(USER_DIR)/fb_m9x.o: gpu/drivers/matrox-m9x/driver.cc $(M9X_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_m9x_%.o: gpu/drivers/matrox-m9x/%.cc $(M9X_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+CHROME9_HDRS := $(wildcard gpu/drivers/via-chrome9/*.h) gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_chrome9.o: gpu/drivers/via-chrome9/driver.cc $(CHROME9_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_chrome9_%.o: gpu/drivers/via-chrome9/%.cc $(CHROME9_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
