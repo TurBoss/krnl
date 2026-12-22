@@ -360,7 +360,7 @@ FbDev* probe_ati_mach64_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         pixels = lin + (8u << 20);
     }
     m.base.pixels = reinterpret_cast<volatile uint32_t*>(pixels);
-    m.base.vram_bytes = vram;
+    m.base.vram_bytes = vram - 4096u; // the cursor image above
     m.panel = m.chip == Chip::kRageLtPro || m.chip == Chip::kRageMobility;
     usr::KlogLine(ring).s("[mach64] ").s(m.base.name).s(" [1002:").x(pinfo.device).s("], video memory ").u(static_cast<uint32_t>(vram >> 10)).s(" KiB");
 
@@ -372,7 +372,7 @@ FbDev* probe_ati_mach64_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     engine_init(&m);
 
     init_hooks(m);
-    m.cursor_off = static_cast<uint32_t>(vram - 4096u);
+    m.cursor_off = static_cast<uint32_t>(m.base.vram_bytes);
     if (read_edid(&m)) m.base.edid_data = m.edid.data(), m.base.edid_len = m.edid.size();
     if (adopt_boot_mode(&m)) return &m.base;
     if (m.panel) usr::KlogLine(ring).s("[mach64] the panel timing is unknown without a boot mode, trying the CRT path");
@@ -385,7 +385,7 @@ FbDev* probe_ati_mach64_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     for (;;) {
         for (const uint32_t depth : kFirstDepths) {
             const uint64_t frame = uint64_t{(w + 7u) & ~7u} * h;
-            if (frame * (2u * depth / 8u + 2u) <= vram - 4096u && hw_set_mode(&m.base, w, h, depth)) return &m.base;
+            if (frame * (2u * depth / 8u + 2u) <= m.base.vram_bytes && hw_set_mode(&m.base, w, h, depth)) return &m.base;
         }
         if (w <= 640u) break;
         w = w > 1024u ? 1024u : w > 800u ? 800u : 640u, h = w * 3u / 4u;

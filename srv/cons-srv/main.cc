@@ -586,7 +586,7 @@ private:
         return got;
     }
 
-    static constexpr uint32_t kReserved = 2; // pts 0 and 1 are fixed for term and the self-tests
+    static constexpr uint32_t kReserved = 2; // pts 0 and 1 are fixed for the self-tests
     static constexpr uint32_t kMaster = 0, kSlave = 1, kCtl = 2;
     static constexpr uint32_t kInputLimit = 64u * 1024u, kOutputLimit = 1024u * 1024u;
 

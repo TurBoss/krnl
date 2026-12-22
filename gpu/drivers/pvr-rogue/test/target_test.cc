@@ -198,6 +198,20 @@ int main() {
         assert(rebuilt == (va2 & ~uint64_t{3}));
     }
 
+    // Extended Rogue texture formats and sRGB gamma (Mesa csbgen rogue/texstate.xml).
+    {
+        static_assert(kTexFmtU8 == 0u && kTexFmtU8U8 == 7u && kTexFmtF16 == 11u);
+        static_assert(kTexFmtF32 == 18u && kTexFmtF16F16F16F16 == 28u && kTexFmtF32F32F32F32 == 61u);
+        const uint64_t srgb = tex_image_word0(64u, 32u, kTexFmtU8U8U8U8,
+                                              kTexSwizSrc0, kTexSwizSrc1, kTexSwizSrc2, kTexSwizSrc3,
+                                              0u, 0u, kTexGammaSrgb);
+        assert(((srgb >> 3u) & 3u) == kTexGammaSrgb);
+        assert(((srgb >> 27u) & 0x7fu) == kTexFmtU8U8U8U8);
+        const uint64_t f16 = tex_image_word0(16u, 16u, kTexFmtF16F16F16F16,
+                                             kTexSwizSrc0, kTexSwizSrc1, kTexSwizSrc2, kTexSwizSrc3);
+        assert(((f16 >> 27u) & 0x7fu) == kTexFmtF16F16F16F16);
+    }
+
     std::puts("pvr-rogue target geometry: ok");
     return 0;
 }

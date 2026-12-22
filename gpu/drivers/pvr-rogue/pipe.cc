@@ -116,29 +116,99 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
         return false;
     }
     uint32_t hw_fmt = 0;
+    uint32_t gamma = pvr::rogue::kTexGammaNone;
     bool alpha_msb = false;
     // Logical R,G,B,A -> hardware source channel (low memory field first),
-    // or constant one for an absent alpha channel.
+    // or constant zero/one for absent channels.
     uint32_t phys[4] = {0u, 1u, 2u, 3u};
-    if (t.fmt == abi::PipeFmt::kB8G8R8A8Unorm) {
+    switch (t.fmt) {
+    case abi::PipeFmt::kB8G8R8A8Unorm:
         hw_fmt = pvr::rogue::kTexFmtU8U8U8U8;
         alpha_msb = true;
         phys[0] = 2u; phys[2] = 0u; // B,G,R,A memory bytes
-    } else if (t.fmt == abi::PipeFmt::kR8G8B8A8Unorm) {
+        break;
+    case abi::PipeFmt::kR8G8B8A8Unorm:
         hw_fmt = pvr::rogue::kTexFmtU8U8U8U8;
         alpha_msb = true;
-    } else if (t.fmt == abi::PipeFmt::kB5G6R5Unorm) {
+        break;
+    case abi::PipeFmt::kB8G8R8A8Srgb:
+        hw_fmt = pvr::rogue::kTexFmtU8U8U8U8;
+        gamma = pvr::rogue::kTexGammaSrgb;
+        alpha_msb = true;
+        phys[0] = 2u; phys[2] = 0u;
+        break;
+    case abi::PipeFmt::kR8G8B8A8Srgb:
+        hw_fmt = pvr::rogue::kTexFmtU8U8U8U8;
+        gamma = pvr::rogue::kTexGammaSrgb;
+        alpha_msb = true;
+        break;
+    case abi::PipeFmt::kB5G6R5Unorm:
         hw_fmt = pvr::rogue::kTexFmtR5G6B5;
         phys[0] = 2u; phys[2] = 0u; phys[3] = pvr::rogue::kTexSwizOne;
-    } else if (t.fmt == abi::PipeFmt::kB4G4R4A4Unorm) {
+        break;
+    case abi::PipeFmt::kB4G4R4A4Unorm:
         hw_fmt = pvr::rogue::kTexFmtA4R4G4B4;
         alpha_msb = true;
         phys[0] = 2u; phys[2] = 0u;
-    } else if (t.fmt == abi::PipeFmt::kB5G5R5A1Unorm) {
+        break;
+    case abi::PipeFmt::kB5G5R5A1Unorm:
         hw_fmt = pvr::rogue::kTexFmtA1R5G5B5;
         alpha_msb = true;
         phys[0] = 2u; phys[2] = 0u;
-    } else {
+        break;
+    case abi::PipeFmt::kR8Unorm:
+        hw_fmt = pvr::rogue::kTexFmtU8;
+        phys[1] = pvr::rogue::kTexSwizZero; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR8G8Unorm:
+        hw_fmt = pvr::rogue::kTexFmtU8U8;
+        phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR16Unorm:
+        hw_fmt = pvr::rogue::kTexFmtU16;
+        phys[1] = pvr::rogue::kTexSwizZero; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR16Float:
+        hw_fmt = pvr::rogue::kTexFmtF16;
+        phys[1] = pvr::rogue::kTexSwizZero; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR16G16Unorm:
+        hw_fmt = pvr::rogue::kTexFmtU16U16;
+        phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR16G16Float:
+        hw_fmt = pvr::rogue::kTexFmtF16F16;
+        phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR32Float:
+        hw_fmt = pvr::rogue::kTexFmtF32;
+        phys[1] = pvr::rogue::kTexSwizZero; phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR32G32Float:
+        hw_fmt = pvr::rogue::kTexFmtF32F32;
+        phys[2] = pvr::rogue::kTexSwizZero; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR9G9B9E5Float:
+        hw_fmt = pvr::rogue::kTexFmtSE9995;
+        phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR11G11B10Float:
+        hw_fmt = pvr::rogue::kTexFmtF11F11F10;
+        phys[3] = pvr::rogue::kTexSwizOne;
+        break;
+    case abi::PipeFmt::kR16G16B16A16Float:
+        hw_fmt = pvr::rogue::kTexFmtF16F16F16F16;
+        alpha_msb = true;
+        break;
+    case abi::PipeFmt::kR16G16B16A16Unorm:
+        hw_fmt = pvr::rogue::kTexFmtU16U16U16U16;
+        alpha_msb = true;
+        break;
+    case abi::PipeFmt::kR32G32B32A32Float:
+        hw_fmt = pvr::rogue::kTexFmtF32F32F32F32;
+        alpha_msb = true;
+        break;
+    default:
         why = "texture layout or format";
         return false;
     }
@@ -223,7 +293,8 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
     ts = {};
     ts.enabled = true;
     ts.image_word0 = pvr::rogue::tex_image_word0(base_w, base_h, hw_fmt,
-                                                 swiz[0], swiz[1], swiz[2], swiz[3]);
+                                                 swiz[0], swiz[1], swiz[2], swiz[3],
+                                                 0u, 0u, gamma);
     ts.image_word1 = pvr::rogue::tex_image_word1(stride_px, base_gva, alpha_msb,
                                                  mip_levels, t.levels > 1u);
     ts.sampler_word0 = pvr::rogue::tex_sampler_word0(
