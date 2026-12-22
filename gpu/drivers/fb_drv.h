@@ -13,27 +13,11 @@
 #include "core/pipe.h"
 #include "core/vec.h"
 
-extern "C" char __user_image_end[]; // provided by the user linker scripts
-
 namespace fb {
 
 namespace tnl {
 struct Batch;
 struct DirectSink;
-}
-
-// Driver DMA windows sit at fixed offsets just above the user image (+0x1A0000 ...). Slide them
-// up together once the image grows into that range; fixed maps over the image are refused.
-inline uintptr_t driver_fixed_va(uintptr_t va) {
-#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-    constexpr uintptr_t kUserBase = 0x0000001000000000ULL;
-#else
-    constexpr uintptr_t kUserBase = 0x10000000U;
-#endif
-    constexpr uintptr_t kWindowLo = kUserBase + 0x1A0000u;
-    const uintptr_t end = (reinterpret_cast<uintptr_t>(__user_image_end) + 0xFFFFu) & ~static_cast<uintptr_t>(0xFFFFu);
-    if (va < kWindowLo || va >= kUserBase + 0x400000u || end <= kWindowLo) return va;
-    return va + (end - kWindowLo);
 }
 
 // Screen depths a driver can set (FbDev::depths), by the depth argument of hw_set_mode: 8 (kRgb332 TrueColor through
@@ -514,18 +498,24 @@ FbDev* probe_boot_fb(abi::IoRing& ring);
 FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sunxi_de2(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_rk_vop(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_sun_ffb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_sgi_vpro(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sgi_impact(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_3dfx_voodoo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_s3_savage_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_matrox_parhelia_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_matrox_m9x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_via_chrome9_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_number9_i128_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_3dlabs_wildcat_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_rendition_verite_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_s3_virge_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_sis_315_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_3dlabs_permedia_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_3dlabs_glint_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_ati_mach64_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_juniper_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
@@ -542,6 +532,8 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_sis_300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_trident_3dimage_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_bochs_vbe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_hp_visfx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_dec_tga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_fb(abi::IoRing& ring);
 
 } // namespace fb

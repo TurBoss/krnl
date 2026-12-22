@@ -75,7 +75,7 @@ uint32_t buffers(const Dev& d, uint32_t w, uint32_t r) {
 
 // The 2D context with the buffer select of g4_9
 bool begin_2d(Dev& d, uint32_t g4_9) {
-    if (!d.ucode || d.displayed < 0) return false;
+    if (!d.ucode || d.displayed < 0 || !end_3d(d)) return false;
     if (!d.open2d) {
         if (!context_2d(d, true)) return false;
         d.open2d = true, d.g4_9 = kCtx2dG4_9;
@@ -184,7 +184,7 @@ bool fifo_write(Dev& d, const uint32_t* w, uint32_t n) {
 
 // FIFO drained (0x100 free), idle (bit 15) and the unit ready (0x4010 bit 2, read as a byte)
 bool wait_idle(Dev& d, uint32_t timeout_us) {
-    const bool ok = poll(d, timeout_us, [&] { return (r32(d.regs, kFifoStatus) & 0x3ff) == 0x100; }) &&
+    const bool ok = end_3d(d) && poll(d, timeout_us, [&] { return (r32(d.regs, kFifoStatus) & 0x3ff) == 0x100; }) &&
                     poll(d, timeout_us, [&] { return (r32(d.regs, kFifoStatus) & 0x8000) != 0; }) &&
                     poll(d, timeout_us, [&] { return (r8(d.regs, kStatus4010) & 4) != 0; });
     if (!ok) {
@@ -307,6 +307,7 @@ bool engine_surface(Dev& d, uint32_t w, uint32_t h) {
 bool select_screen(Dev& d, int32_t screen) {
     if (d.displayed == screen) return true;
     if (!d.ucode) return screen == 0;
+    if (!end_3d(d)) return false;
     const uint32_t w[] = {
         0x00400011, 0x51000008, 0, 0, 0, 0, 0, 0, 0, 0, 0x54ff00ff, 0x64000200, 0, 0x54ff0101,
         0x13010000u | static_cast<uint32_t>(screen) << 8, 0, d.layout.height << 16 | d.layout.width, 0x5b000003,

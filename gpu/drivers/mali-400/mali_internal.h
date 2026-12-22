@@ -56,9 +56,9 @@ using abi::cpu_to_le32;
 // A linear attachment window fits one contiguous DMA allocation. Positions
 // remain in pixel units, so adjacent windows share exactly the same edges.
 constexpr uint32_t kWindow = 256, kBlocks = (kWindow / kTileSize) * (kWindow / kTileSize);
-constexpr uint32_t kDmaSize = abi::kDmaAllocMaxPages * kPageBytes;
+constexpr uint32_t kDmaSize = 64u * kPageBytes;
 constexpr uint32_t kHeap = kGpuVa + kDmaSize, kColor = kHeap + kDmaSize, kDepth = kColor + kDmaSize;
-static_assert(kWindow * kWindow * 4 <= kDmaSize && 4 * kDmaSize <= 1u << 22);
+static_assert(kWindow * kWindow * 4 <= kDmaSize && kDmaSize <= abi::kDmaAllocMaxPages * kPageBytes && 4 * kDmaSize <= 1u << 22);
 // Leave room for two 256-wide windows in the PP streams. Host
 // triangles use separate position, color and 16-bit index storage.
 constexpr unsigned kMaxVertices = 3060;

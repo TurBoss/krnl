@@ -396,7 +396,6 @@ struct EuProg {
 extern I965Dev g_i965;
 extern const i2c::BitBangOps kI965GpioI2cOps;
 
-uintptr_t i965_dma_va_base();
 void i965_gpio_set_lines(void* ctx, bool sda_hi, bool scl_hi);
 bool i965_gpio_get_sda(void* ctx);
 bool i965_gpio_get_scl(void* ctx);

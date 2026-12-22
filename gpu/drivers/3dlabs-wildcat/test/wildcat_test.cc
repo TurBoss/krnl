@@ -6,6 +6,7 @@
 
 #include "drivers/3dlabs-wildcat/wildcat_hw.cc"
 #include "drivers/3dlabs-wildcat/wildcat_engine.cc"
+#include "drivers/3dlabs-wildcat/wildcat_3d.cc"
 #include "drivers/3dlabs-wildcat/driver.cc"
 #include "drivers/3dlabs-wildcat/test/emu.h"
 #include <cstdarg>

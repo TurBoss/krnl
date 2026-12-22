@@ -399,7 +399,6 @@ constexpr uint32_t kStateDwords = (kStateRegs + 33u + 3u) * 2u;
 extern RadeonDev g_radeon;
 extern const i2c::BitBangOps kRadeonDdcOps;
 
-uintptr_t radeon_dma_va_base();
 void radeon_invalidate_cache(RadeonDev* r);
 RadeonChipset radeon_classify(uint16_t dev_id);
 const char* radeon_chip_name(RadeonChipset c);

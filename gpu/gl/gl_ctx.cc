@@ -1929,7 +1929,8 @@ void glStencilFuncSeparate(GLenum face, GLenum func, GLint ref, GLuint mask) {
     flush_tris();
     ensure_z24s8();
     GlContext& g = ctx();
-    const uint8_t r = static_cast<uint8_t>(ref < 0 ? 0 : (ref > 255 ? 255 : ref)), m = static_cast<uint8_t>(mask & 0xFFu);
+    const GLint top = (1 << stencil_bits(g)) - 1;
+    const uint8_t r = static_cast<uint8_t>(ref < 0 ? 0 : (ref > top ? top : ref)), m = static_cast<uint8_t>(mask & 0xFFu);
     if (face != GL_BACK) g.stencil_func = func, g.stencil_ref = r, g.stencil_mask = m;
     if (face != GL_FRONT) g.stencil_back_func = func, g.stencil_back_ref = r, g.stencil_back_mask = m;
     g.stencil_dirty = true;

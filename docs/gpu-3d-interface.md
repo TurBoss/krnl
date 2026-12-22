@@ -16,6 +16,9 @@ libGL, Vulkan --> pipe commands --> gpu-srv --> cards with shaders:    driver
 `PipeCaps::level` is `PipeLevel::kFixed` for a card without shaders. libGL then offers the GL 1.x version and the
 extensions whose features the card reports, and no GLSL. The caps have masks for it: texture environment modes, blend
 factors and equations, stencil operations, wrap modes and `kPipeFixed*` flags; formats are in `DrmOp::kFormatCaps`.
+`PipeCaps::stencil_bits` is for hardware with fewer stencil planes than its depth/stencil formats have (the Elite3D
+has 4 under `kZ24UnormS8Uint`): libGL reports them as `GL_STENCIL_BITS` and in the stencil size queries, and clamps
+stencil references to them.
 A client gets this level only when it asks with `kPipeCapsFixed` in `DrmOp::kPipeCaps`. For all others such a card has
 `PipeLevel::kNone`, and gpu-srv refuses their pipe commands.
 
@@ -415,6 +418,8 @@ with 1/w, the render state, the fragment state and the bound textures. A driver 
 - its caps.
 
 Filled triangles end within 1024 pixels of the target (`tnl::kGuard`), so that the coordinates fit the hardware. A
+rasterizer with a smaller range sets `FbDev::tnl_coord_min` and `tnl_coord_max` (screen pixels, e.g. -2047 and 2047 for
+12.4 fixed point): tnl cuts filled triangles, lines and points to it as well. A
 batch says whether it has filled polygons: the polygon stipple applies to these only. The secondary colour is a separate
 vertex colour; `tnl::color_with_spec()` adds it for cards that cannot do so after texturing.
 
@@ -505,6 +510,7 @@ are needed for geometry caching.
 | Drivers | Change |
 |---|---|
 | matrox-mga, ati-radeon, intel-i915 | old hooks become the one draw function |
+| 3dfx-voodoo | new, the one draw function only: Banshee and Voodoo3 at 16 bpp, VSA-100 at 16 and 32 bpp; colour (`color_layout`) and depth (`pipe_zs_size`, depth textures) in tiles, depth on an odd page, `set tile_zs 0` for linear depth |
 | amd-r300, amd-r600, intel-i965 | old hooks are replaced by the pipe |
 | nv-tesla, nv-fermi, amd-gcn, virtio-gpu | old hooks are removed, they have the pipe |
 | [amd-rdna](amd-rdna.md#continuing-the-driver) | Navi 23 uses the host-addressed pipe with native compute and selected graphics draws |
@@ -557,9 +563,12 @@ The screen can have 8, 15, 16, 24 or 32 bits per pixel. A driver declares and se
   (16 as `kRgb565`) for a driver that only sets `bpp`, and adds the depth to `depths`.
 - **Other channel orders:** a display that reads 32-bit pixels in another order calls `set_format` after `set_depth`
   (`set_depth` keeps it at 32 bpp). `kRgbx8888` is the big-endian word 0xXXBBGGRR of Sun FFB/AFB; its X byte (their
-  window ID plane) is never alpha, gpu-srv writes it as 0 and a driver that keeps window IDs maps an aperture that
-  leaves it alone. No GPU renders `kRgbx8888`: windows stay 32-bit and gpu-srv converts them at present; with
-  `kXbgr8888` they render in it (`kR8G8B8A8Unorm`) and flip.
+  window ID plane) is never alpha: 2D writes it as 0, the software pipe leaves it alone, and a driver that keeps window
+  IDs maps an aperture that leaves it alone. Its pipe format is `kX8B8G8R8Unorm` (bytes X, B, G, R, alpha reads 1), the
+  layout the FFB engine writes whatever target format is set: a driver reporting `kFmtCapRender` for it gets windows
+  in `kRgbx8888` that it renders and flips, and gpu-srv reads them back; otherwise windows stay 32-bit and gpu-srv
+  converts them at present. 2D on `kRgbx8888` stays on the CPU. With `kXbgr8888` windows render in it
+  (`kR8G8B8A8Unorm`) and flip.
 - **8 bpp:** the screen is TrueColor. The driver loads its DAC with `fb::rgb332_palette(i)` for the 256 entries, the
   ramps of X11 TrueColor with the masks 0xe0, 0x1c and 0x03 (as the xf86-video-tga 8-plane visual of mesa-remeber
   used: `docs/tga/NOTES.md`). Colour index modes are not offered.
@@ -890,6 +899,10 @@ without them returns `QueryState::kLost` for a query; its clients then see "unkn
   model also reports work that does not wait for what is in a cache: 2D operations, texture reads and CPU reads.
 - `gpu/drivers/intel-i915/test/run_i915.sh`: the same for Intel Gen3. The model runs the pixel shaders and has the texture
   layouts of Mesa.
+- `gpu/drivers/3dfx-voodoo/test/run_voodoo.sh`: the same for Banshee, Voodoo3 and VSA-100. The model reads the command
+  FIFO from video memory and reports stale texel cache data, unset VSA-100 combine modes and vertices beyond 12.4. It
+  addresses colour, aux, 2D and desktop surfaces in tiled space as the spec describes it (17.3), and fails tiled bases
+  off a page.
 - `gpu/drivers/number9-i128/test/run_i128.sh`: the same for the Revolution IV. The model runs the display lists and reports
   lists that end in a triangle, CPU access to video memory while a list runs, texels that TEX_INV did not fetch, and
   2D commands with the blender on; mode set, PLL and DDC with an EDID on the model's lines.

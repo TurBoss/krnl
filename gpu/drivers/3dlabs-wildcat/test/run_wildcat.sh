@@ -7,7 +7,7 @@ cd "$(dirname "$0")/../../../.." || exit 1
 mkdir -p objs/wildcat-test
 flags="-std=c++20 -O1 -g -Wall -Wextra -fno-rtti -Igpu/drivers/3dlabs-wildcat/test/shadow -Iinclude -Iuser -Igpu -Ii2c -I. -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
 objs=""
-for f in gpu/drivers/common/mode.cc i2c/core/algo_bit.cc i2c/core/core.cc gpu/drivers/3dlabs-wildcat/test/wildcat_test.cc; do
+for f in gpu/drivers/common/mode.cc gpu/core/pipe.cc i2c/core/algo_bit.cc i2c/core/core.cc gpu/drivers/3dlabs-wildcat/test/wildcat_test.cc; do
     o=objs/wildcat-test/$(echo "$f" | tr / _).o
     objs="$objs $o"
     ${CXX:-g++} $flags -c "$f" -o "$o" || exit 1
