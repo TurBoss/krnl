@@ -438,7 +438,9 @@ bool build_300(SisDev* d, const pipe::State& st, Draw300& c, bool& none) {
         else if (lin) mip |= kTmLinear;
         const int32_t bias = static_cast<int32_t>(fm::clamp(sm.lod_bias * 32.0f, -128.0f, 127.0f));
         x.mip = mip | (static_cast<uint32_t>(bias) << 4 & kTmBias);
-        x.border = pack_constant(sm.border) | (t.fmt == PipeFmt::kB5G6R5Unorm ? 0xff000000u : 0u); // RGB: alpha 1
+        float bc[4];
+        pipe::fmt_border(t.fmt, sm.border, bc);
+        x.border = pack_constant(bc);
         for (uint32_t i = 0; i < kTexLevels; ++i) {
             const uint32_t lvl = lv.base + (i < lv.count ? i : lv.count - 1);
             x.addr[i] = static_cast<uint32_t>(t.mem.vram) + l.off[lvl];
