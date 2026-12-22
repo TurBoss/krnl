@@ -143,8 +143,10 @@ pipe::Shader* program(fb::FbDev* dev, Context& c, bool vertex, uint32_t key, con
 // ---- surfaces as the pipe sees them ----
 
 bool is_bytes24(const Surf& s) { return s.info().bpp == 24; }
-// no GPU samples or renders it
-bool cpu_only(const Surf& s) { return (s.info().bpp == 8 && s.info().r.bits) || s.info().pipe == PipeFmt::kNone; }
+// no GPU samples or renders it for 2D (X8B8G8R8: the 3D targets of Sun FFB/AFB, whose 2D has hooks of its own)
+bool cpu_only(const Surf& s) {
+    return (s.info().bpp == 8 && s.info().r.bits) || s.info().pipe == PipeFmt::kNone || s.info().pipe == PipeFmt::kX8B8G8R8Unorm;
+}
 // Texels of the pipe format per row: packed 24-bit pixels and 1 bpp rows are addressed as bytes.
 uint32_t texels(const Fmt2dInfo& f, uint32_t w) { return f.bpp == 24 ? w * 3 : f.bpp == 1 ? (w + 7) / 8 : w; }
 

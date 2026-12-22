@@ -1017,6 +1017,7 @@ extern uint8_t g_gl_storage[];
 inline GlContext& ctx() { return *reinterpret_cast<GlContext*>(g_gl_storage); }
 
 // Cards without shaders take the fixed-function state itself (gl_fixed.cc)
+inline GLint stencil_bits(const GlContext& g) { return g.pipe_caps.stencil_bits ? static_cast<GLint>(g.pipe_caps.stencil_bits) : 8; }
 inline bool hw_fixed(const GlContext& g) { return g.glsl && g.pipe_caps.level == static_cast<uint32_t>(abi::PipeLevel::kFixed); }
 inline bool has_glsl(const GlContext& g) { return g.glsl && !hw_fixed(g); }
 // No GPU draws here: the software pipe does

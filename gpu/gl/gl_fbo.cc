@@ -972,7 +972,7 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
             const bool has = attachment == GL_DEPTH ? g.z_bo != 0u : g.z_bo && (g.z_is_24s8 || has_glsl(g));
             type = has ? GL_FRAMEBUFFER_DEFAULT : GL_NONE;
             depth = attachment == GL_DEPTH && has ? (g.z_is_24s8 || has_glsl(g) ? 24 : 16) : 0;
-            stencil = attachment == GL_STENCIL && has ? 8 : 0;
+            stencil = attachment == GL_STENCIL && has ? stencil_bits(g) : 0;
         } else {
             return set_err(GL_INVALID_ENUM);
         }
@@ -992,7 +992,7 @@ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLe
             if (base != GL_NONE) cfmt = im.fmt;
             if (i >= kAttDepth) {
                 depth = im.base == GL_DEPTH_COMPONENT || im.base == GL_DEPTH_STENCIL ? ds_depth_bits(im.fmt) : 0;
-                stencil = im.base == GL_STENCIL_INDEX || im.base == GL_DEPTH_STENCIL ? 8 : 0;
+                stencil = im.base == GL_STENCIL_INDEX || im.base == GL_DEPTH_STENCIL ? stencil_bits(g) : 0;
             }
         }
     }
@@ -1145,7 +1145,7 @@ void glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint* params) {
     case GL_RENDERBUFFER_BLUE_SIZE: *params = bits[2]; break;
     case GL_RENDERBUFFER_ALPHA_SIZE: *params = bits[3]; break;
     case GL_RENDERBUFFER_DEPTH_SIZE: *params = depth ? ds_depth_bits(r->fmt) : 0; break;
-    case GL_RENDERBUFFER_STENCIL_SIZE: *params = stencil ? 8 : 0; break;
+    case GL_RENDERBUFFER_STENCIL_SIZE: *params = stencil ? stencil_bits(ctx()) : 0; break;
     case GL_RENDERBUFFER_SAMPLES: *params = static_cast<GLint>(r->samples); break;
     default: set_err(GL_INVALID_ENUM); break;
     }
