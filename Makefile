@@ -1647,11 +1647,11 @@ $(PIC_DIR)/libc_%.o: user/libc/%.cc $(LIBC_HDRS) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
-$(PIC_DIR)/libusr_mem.o: user/libusr/mem.cc
+$(PIC_DIR)/libusr_mem.o: user/libusr/mem.cc user/common/memops.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 
-$(PIC_DIR)/libusr_alloc.o: user/libusr/alloc.cc
+$(PIC_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h user/common/session.h include/libc/setjmp.h include/usr/usr.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 
@@ -2301,7 +2301,10 @@ GPU_JIT_FLAGS := -DGPU_HAVE_RIVR_JIT=1 -Iinclude/c++ -Iinclude/libc -isystem riv
 # The JIT links libc, so gpu-srv needs CRT startup to initialize TLS before probing.
 $(USER_DIR)/gpu-srv.elf: private USER_CXXFLAGS += -DGPU_LIBC_ENTRY
 
-$(RIVR_JIT_DIR)/%.o: rivr/%.cc
+# A rivr pin change has to rebuild what includes its headers
+RIVR_HDRS := $(wildcard rivr/comp/*.h rivr/codegen/*.h rivr/codegen/*/*.h rivr/front/*.h rivr/front/c/*.h) $(LIBC_HDRS) $(LIBCXX_HEADERS)
+
+$(RIVR_JIT_DIR)/%.o: rivr/%.cc $(RIVR_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(RIVR_JIT_CXXFLAGS) -c $< -o $@
 
@@ -2318,13 +2321,15 @@ RIVR_NATIVE_SRCS     := rivr/comp/main.cc rivr/comp/compile.cc rivr/comp/prelude
 RIVR_NATIVE_OBJS     := $(RIVR_NATIVE_SRCS:rivr/%.cc=$(RIVR_NATIVE_DIR)/%.o)
 RIVR_NATIVE_CXXFLAGS := $(filter-out -DRIVR_NO_FRONT,$(RIVR_JIT_CXXFLAGS)) -DRIVR_HOST_TARGET=\"$(RIVR_TARGET)\"
 
-$(RIVR_NATIVE_DIR)/%.o: rivr/%.cc
+$(RIVR_NATIVE_DIR)/%.o: rivr/%.cc $(RIVR_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(RIVR_NATIVE_CXXFLAGS) -c $< -o $@
 
 $(USER_DIR)/rivr_native.elf: $(RIVR_NATIVE_OBJS) $(filter-out %/comp/compile.o %/codegen/jit.o,$(RIVR_JIT_OBJS)) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(RIVR_NATIVE_OBJS) $(filter-out %/comp/compile.o %/codegen/jit.o,$(RIVR_JIT_OBJS)) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)
+# The objects built with GPU_JIT_FLAGS include the rivr headers, too
+$(USER_DIR)/gpu_shader_jit.o $(USER_DIR)/gpu_sw_pipe_rast_jit.o $(USER_DIR)/gpu_sw_2d_jit.o $(USER_DIR)/fb_common_tnl.o: $(RIVR_HDRS)
 else
 RIVR_JIT_LIB  :=
 GPU_JIT_FLAGS :=
