@@ -17,7 +17,7 @@ Fixed-function colour buffers can be used as surfaces as well.
 |---|---|
 | 16 | `kRgb565` `kBgr565` `kXrgb1555` `kArgb1555` `kArgb4444` |
 | 24 | `kRgb888` `kBgr888` (packed) |
-| 32 | `kXrgb8888` `kArgb8888` `kXbgr8888` `kAbgr8888` `kXrgb2101010` `kArgb2101010` `kRgbx8888` (CPU only) |
+| 32 | `kXrgb8888` `kArgb8888` `kXbgr8888` `kAbgr8888` `kXrgb2101010` `kArgb2101010` `kRgbx8888` (2D on the CPU, 3D as `kX8B8G8R8Unorm`) |
 | 8 | `kA8`, `kRgb332` |
 | 1 | `kA1` (leftmost pixel in bit 7; only masks and glyph atlases) |
 

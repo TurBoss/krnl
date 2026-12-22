@@ -16,6 +16,9 @@ libGL, Vulkan --> pipe commands --> gpu-srv --> cards with shaders:    driver
 `PipeCaps::level` is `PipeLevel::kFixed` for a card without shaders. libGL then offers the GL 1.x version and the
 extensions whose features the card reports, and no GLSL. The caps have masks for it: texture environment modes, blend
 factors and equations, stencil operations, wrap modes and `kPipeFixed*` flags; formats are in `DrmOp::kFormatCaps`.
+`PipeCaps::stencil_bits` is for hardware with fewer stencil planes than its depth/stencil formats have (the Elite3D
+has 4 under `kZ24UnormS8Uint`): libGL reports them as `GL_STENCIL_BITS` and in the stencil size queries, and clamps
+stencil references to them.
 A client gets this level only when it asks with `kPipeCapsFixed` in `DrmOp::kPipeCaps`. For all others such a card has
 `PipeLevel::kNone`, and gpu-srv refuses their pipe commands.
 
@@ -560,9 +563,12 @@ The screen can have 8, 15, 16, 24 or 32 bits per pixel. A driver declares and se
   (16 as `kRgb565`) for a driver that only sets `bpp`, and adds the depth to `depths`.
 - **Other channel orders:** a display that reads 32-bit pixels in another order calls `set_format` after `set_depth`
   (`set_depth` keeps it at 32 bpp). `kRgbx8888` is the big-endian word 0xXXBBGGRR of Sun FFB/AFB; its X byte (their
-  window ID plane) is never alpha, gpu-srv writes it as 0 and a driver that keeps window IDs maps an aperture that
-  leaves it alone. No GPU renders `kRgbx8888`: windows stay 32-bit and gpu-srv converts them at present; with
-  `kXbgr8888` they render in it (`kR8G8B8A8Unorm`) and flip.
+  window ID plane) is never alpha: 2D writes it as 0, the software pipe leaves it alone, and a driver that keeps window
+  IDs maps an aperture that leaves it alone. Its pipe format is `kX8B8G8R8Unorm` (bytes X, B, G, R, alpha reads 1), the
+  layout the FFB engine writes whatever target format is set: a driver reporting `kFmtCapRender` for it gets windows
+  in `kRgbx8888` that it renders and flips, and gpu-srv reads them back; otherwise windows stay 32-bit and gpu-srv
+  converts them at present. 2D on `kRgbx8888` stays on the CPU. With `kXbgr8888` windows render in it
+  (`kR8G8B8A8Unorm`) and flip.
 - **8 bpp:** the screen is TrueColor. The driver loads its DAC with `fb::rgb332_palette(i)` for the 256 entries, the
   ramps of X11 TrueColor with the masks 0xe0, 0x1c and 0x03 (as the xf86-video-tga 8-plane visual of mesa-remeber
   used: `docs/tga/NOTES.md`). Colour index modes are not offered.
@@ -721,6 +727,40 @@ screen. Draws with programs of a client, sampling by them, queued work and real 
 Open: libGL creates the first of its two buffers with `kGemFlagScanout`. One of two frames would stay linear, and the
 display would change its tiling with every flip. Proposal: libGL sets the flag only for windows with a single buffer. Then
 both are tiled, for one screen more of video memory (4 MB at 1366x768, 12 MB at 2160x1440).
+
+## Video memory the driver places
+
+Some cards render only to fixed places: the Wildcat II draws into its two screen windows and the depth window behind them,
+the FFB into its frame buffer planes. Such a driver sets `FbDev::hw_bo_place` (with `hw_bo_unplace`), and gpu-srv asks it
+for every BO that would go into video memory: colour, depth, textures and linear BOs (buffers, 2D surfaces), with kind,
+size, pitch, usage hints and the layout `color_layout` chose. The handle 0 alias of the firmware's framebuffer and textures
+in the GPU-only heap (`high_start`) are not asked.
+
+- True places the BO at the offset the driver returns, aligned like a heap allocation. gpu-srv never gives that range to its
+  heap. Once the GPU is done with the BO (the same fences and waits as for heap ranges), it calls `hw_bo_unplace`, and the
+  driver can place the next one there.
+- False means "not in video memory": the BO gets system memory, as when video memory is full. A flippable buffer with
+  `kGemFlagScanout` has no such fallback and its creation fails.
+- A driver without the hook keeps the heap. With it, gpu-srv has no heap at all, also not for the staging memory of the 2D
+  paths and `vram_take`, which then fail as when video memory is full; drivers that render anywhere have no reason to set it.
+  `vram_bytes` stays the size of the aperture, which bounds the offsets of placed BOs and the mode list.
+- The driver decides with its own knowledge of the mode: the Wildcat places a screen-size colour buffer with the layout pitch
+  in the second screen window and a screen-size depth buffer in the depth window, one client at a time, and refuses the rest.
+  The FFB refuses linear BOs.
+
+Fixed-function drivers whose textures live in memory the CPU does not reach (the Wildcat's texture memory) set `high_start`,
+`high_end`, `high_write` and `high_read`: their driver-layout textures then come from that GPU-only heap, as the textures of
+`pipe_draw` drivers do. Uploads and reads go through `pipe_tex_write` and `pipe_tex_read`.
+A driver whose depth buffer lives in such memory (the local buffer of the GLINT MX) also sets `zs_high`: depth/stencil
+surfaces then come from the GPU-only heap, after `hw_bo_place` was asked and before the VRAM heap and system memory. Every
+allocation is announced with `high_write(off, nullptr, bytes)` as for textures. The CPU has no view of them: uploads, reads
+and copies go through `pipe_tex_write`/`pipe_tex_read` for a `driver_zs` layout, else through `high_write`/`high_read`. Either
+may decline, which fails only that CPU access.
+
+`sh gpu/gpu-srv/test/run_place.sh` checks placement with a mock card of two screen windows and a depth window: the first client
+gets both, a second one system memory, a linear buffer is refused, released windows go back to the driver and not into the
+heap, and a client that leaves releases what it held. `FIXED_HIGH=1 objs/fixed-test/fixed_test` runs the fixed-function test
+with the textures and the depth buffer in a GPU-only heap.
 
 ## Clients
 

@@ -149,10 +149,30 @@ static std::string vertex_glsl(const P::Fixed& f, const P::Raster& rs, uint32_t 
     return s + "}\n";
 }
 
+// FIXED_HIGH=1: the upper third of the memory is GPU-only, for the driver-layout textures
+static const bool g_high_heap = getenv("FIXED_HIGH") != nullptr;
+static constexpr uint64_t kHighStart = kVram / 3 * 2;
+
+static bool card_high_write(fb::FbDev*, uint64_t off, const void* src, uint32_t n) {
+    if (off < kHighStart || off > kVram || n > kVram - off) return false;
+    auto* p = reinterpret_cast<uint8_t*>(g_vram.data()) + off;
+    src ? (void)memcpy(p, src, n) : (void)memset(p, 0, n);
+    return true;
+}
+static bool card_high_read(fb::FbDev*, uint64_t off, void* dst, uint32_t n) {
+    if (off < kHighStart || off > kVram || n > kVram - off) return false;
+    memcpy(dst, reinterpret_cast<const uint8_t*>(g_vram.data()) + off, n);
+    return true;
+}
+
 fb::FbDev* fb::probe_fb(abi::IoRing&) {
     g_card.name = "mock", g_card.pixels = g_vram.data(), g_card.hw_present = true;
     g_card.width = 320, g_card.height = 200, g_card.pitch = 1280, g_card.bpp = 32;
-    g_card.fb_bytes = 1280 * 200, g_card.vram_bytes = kVram;
+    g_card.fb_bytes = 1280 * 200, g_card.vram_bytes = g_high_heap ? kHighStart : kVram;
+    if (g_high_heap) {
+        g_card.high_start = kHighStart, g_card.high_end = kVram, g_card.high_write = card_high_write, g_card.high_read = card_high_read;
+        g_card.zs_high = true;
+    }
     soft::g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), soft::g_mem_size = kVram + kScratch, soft::g_batch_hook = card_batch;
     soft::card_hooks(g_card);
     return &g_card;
@@ -260,7 +280,7 @@ struct Client {
     }
     const uint8_t* peek(uint32_t h, gpusrv::BoView& v) { // the server is idle
         if (!gpusrv::bo_view(&g_card, h, {mock::g_kernel.files[pid]}, v)) abort();
-        return v.cpu;
+        return v.cpu ? v.cpu : v.high ? reinterpret_cast<const uint8_t*>(g_vram.data()) + v.vram : nullptr;
     }
 };
 
@@ -1167,6 +1187,23 @@ static void test_copies(const Objects& o) {
     gpusrv::BoView v;
     check(!memcmp(c.peek(buf, v), px.data(), px.size() * 4), "texture read back");
     check(!v.in_vram, "buffers of a fixed-function client are in system memory");
+    c.peek(a, v);
+    check(v.high == g_high_heap, "driver-layout texture %s the GPU-only heap", g_high_heap ? "in" : "outside");
+    // depth/stencil: upload and read back through high_write and high_read with zs_high
+    c.peek(o.zs, v);
+    check(v.high == g_high_heap, "depth buffer %s the GPU-only heap", g_high_heap ? "in" : "outside");
+    {
+        std::vector<uint32_t> z(kW * kH);
+        for (size_t i = 0; i < z.size(); ++i) z[i] = static_cast<uint32_t>(i * 0x9e3779b9u); // leaves the scene seeds alone
+        Client::Cmd w = c.cmd(GpuCmdOp::kTexWrite);
+        w.u(o.zs).u(0).u(0).u(0).u(0).u(kW).u(kH);
+        for (uint32_t p : z) w.u(p);
+        const uint32_t zbuf = c.create(abi::kGemFlagBuffer, kW * kH * 4);
+        c.cmd(GpuCmdOp::kPipeCopyTexBuffer).u(abi::kPipeCopyToBuffer).u(o.zs).u(0).u(0).u(0).u(0).u(kW).u(kH).u(1).u(zbuf).u(0).u(kW * 4).u(0);
+        check(!c.submit(), "depth buffer to buffer");
+        check(!memcmp(c.peek(zbuf, v), z.data(), z.size() * 4), "depth buffer read back");
+        c.close(zbuf);
+    }
     // mirrored in y with a clip: the driver does rows
     auto region = [&](uint32_t dst, uint32_t src, int dx0, int dy0, int dx1, int dy1, int sx0, int sy0, int sx1, int sy1, uint32_t filter) {
         Client::Cmd r = c.cmd(GpuCmdOp::kPipeBlitRegion);

@@ -449,7 +449,7 @@ bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, con
             if (!surface_extent(s, vram_size, bpp, w, h)) continue;
             uint8_t px[16], wm[16], all[16];
             chan_mask(cl, nomask ? 0xf : st.blend[i].color_mask & 0xf, wm);
-            chan_mask(cl, 0xf, all);
+            for (uint32_t k = 0; k < 16; ++k) all[k] = k < bpp ? 0xff : 0; // bits of no channel (X) are kept
             bool full = true, any = false;
             for (int k = 0; k < 16; ++k) full &= wm[k] == all[k], any |= wm[k] != 0;
             const bool ints = pipe::fmt_is_integer(s.fmt);
