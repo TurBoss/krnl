@@ -329,7 +329,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
         static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
         abi::kServeFsSpace | abi::kServeReadOnly, 20);
-    serve.aux[0] = static_cast<uint32_t>(abi::FsType::kHfsPlus);
+    usr::set_serve_fstype(serve, "hfsplus");
     const int32_t ep = usr::ring_call(ring, serve);
     (void)ep;
 

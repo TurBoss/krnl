@@ -261,7 +261,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                reinterpret_cast<uintptr_t>(mount_at),
                                static_cast<uint32_t>(usr::cstr_len(mount_at)),
                                abi::kServePrefix | abi::kServeFiles | abi::kServeFsSpace, 101);
-    serve.aux[0] = static_cast<uint32_t>(abi::FsType::kTmpfs);
+    usr::set_serve_fstype(serve, "tmpfs");
     const int32_t ep = usr::ring_call(ring, serve);
     if (ep < 0) usr::exit(ring, 1);
 

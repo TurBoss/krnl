@@ -1450,9 +1450,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 260));
-    const int32_t ep_mnt = usr::ring_call(ring, usr::make_sqe(
+    abi::Sqe mnt_sq = usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMntPath), sizeof(kMntPath) - 1,
-        abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 261));
+        abi::kServePrefix | abi::kServeBatch | abi::kServeFiles, 261);
+    usr::set_serve_fstype(mnt_sq, "nfs4");
+    const int32_t ep_mnt = usr::ring_call(ring, mnt_sq);
 
     mount_at_boot(ring);
     abi::IpcMsg msg{};

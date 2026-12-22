@@ -572,7 +572,16 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     svc.files = (sqe.op_flags & abi::kServeFiles) != 0;
     svc.fs_space = (sqe.op_flags & abi::kServeFsSpace) != 0;
     svc.read_only = (sqe.op_flags & abi::kServeReadOnly) != 0;
-    svc.fs_type = svc.fs_space ? static_cast<abi::FsType>(sqe.aux[0]) : abi::FsType::kUnknown;
+    svc.fs_type[0] = '\0';
+    if (sqe.aux[0] != 0 && sqe.aux[1] > 0) {
+        size_t flen = static_cast<size_t>(sqe.aux[1]);
+        if (flen >= sizeof(svc.fs_type)) flen = sizeof(svc.fs_type) - 1;
+        if (g_hal->copy_from_user(svc.fs_type, static_cast<hal::VirtAddr>(sqe.aux[0]), flen)) {
+            svc.fs_type[flen] = '\0';
+        } else {
+            svc.fs_type[0] = '\0';
+        }
+    }
     svc.active = true;
     return static_cast<int32_t>(i);
 }
