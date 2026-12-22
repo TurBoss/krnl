@@ -2503,6 +2503,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_riva_riva_display.o \
 	$(USER_DIR)/fb_riva_riva_2d.o \
 	$(USER_DIR)/fb_riva_riva_3d.o \
+	$(USER_DIR)/fb_riva_riva_kelvin.o \
 	$(USER_DIR)/fb_riva_riva_tile.o \
 	$(USER_DIR)/fb_riva_riva_nv3.o \
 	$(USER_DIR)/fb_riva_riva_nv3_3d.o \

@@ -1,6 +1,6 @@
 // Host test of the RIVA 128 to GeForce4 driver: the push buffer or PIO methods it writes run on a model of the card
-// (RIVA 128ZX, TNT2 and GeForce2 MX) and give the picture the software pipe draws from the same state and triangles; mode
-// setting, PLL and DDC against the registers; the vertex slot results of nv03-3dtest
+// (RIVA 128ZX, TNT2, GeForce2 MX, GeForce3 and GeForce4 Ti) and give the picture the software pipe draws from the same
+// state and triangles; mode setting, PLL and DDC against the registers; the vertex slot results of nv03-3dtest
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -11,11 +11,13 @@
 #include "drivers/nv-riva/riva_display.cc"
 #include "drivers/nv-riva/riva_2d.cc"
 #include "drivers/nv-riva/riva_3d.cc"
+#include "drivers/nv-riva/riva_kelvin.cc"
 #include "drivers/nv-riva/riva_tile.cc"
 #include "drivers/nv-riva/test/emu.h"
 #include "drivers/nv-riva/riva_nv3.cc"
 #include "drivers/nv-riva/riva_nv3_3d.cc"
 #include "drivers/nv-riva/test/emu_nv3.h"
+#include "drivers/nv-riva/test/emu_kelvin.h"
 #include "drivers/common/test/fixed_driver.h"
 
 extern "C" {
@@ -26,6 +28,7 @@ static emu::Card g_emu;
 static emu::Nv3Card g_emu3;
 static bool g_nv03 = false; // the registers are g_emu3's
 static emu::DdcSlave g_ddc; // the monitor on the DDC lines
+static emu::Kelvin g_kelvin;
 
 namespace fb::riva {
 constexpr uintptr_t kRegs = 0x10000000;
@@ -52,10 +55,13 @@ namespace {
 using fb::riva::g_riva;
 namespace R = fb::riva;
 
-constexpr uint32_t kVram = 16u << 20;
 uint32_t g_chipset = 0x05;
+bool kelvin() { return g_chipset >= 0x20; }
+uint32_t vram_size() { return (kelvin() ? 64u : 16u) << 20; } // the hierarchical depth buffer of NV25 below the cursor
 
-const char* card_name() { return g_chipset == 0x03 ? "RIVA 128ZX" : g_chipset < 0x10 ? "TNT2" : g_chipset == 0x10 ? "GeForce 256" : "GeForce2 MX"; }
+const char* card_name() {
+    return g_chipset == 0x03 ? "RIVA 128ZX" : g_chipset < 0x10 ? "TNT2" : g_chipset == 0x10 ? "GeForce 256" : g_chipset < 0x20 ? "GeForce2 MX" : g_chipset == 0x20 ? "GeForce3" : "GeForce4 Ti";
+}
 void open_nv3();
 
 void open_card() {
@@ -63,7 +69,9 @@ void open_card() {
     if (g_nv03) return open_nv3();
     g_emu = emu::Card{};
     g_emu.chipset = g_chipset, g_emu.ddc = &g_ddc;
+    const uint32_t kVram = vram_size();
     g_emu.vram.assign(kVram, 0), std::fill(g_vram.begin(), g_vram.end(), 0);
+    g_kelvin = emu::Kelvin{}, g_kelvin.attach(g_emu);
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
     if (const char* e = getenv("RIVA_DBG")) { // scene,x,y
         static std::string scene;
@@ -74,11 +82,14 @@ void open_card() {
     }
     // 13.5 MHz crystal, 64 bit SDRAM at 150 MHz, core at 125 MHz
     g_emu.reg[R::kPextdevBoot0 / 4] = 0, g_emu.reg[R::kPfbCfg1 / 4] = 0x00000032, g_emu.reg[R::kPfbCfg0 / 4] = 0;
+    if (kelvin()) g_emu.reg[R::kPfbZcompTags / 4] = 0x7fff; // tags of Z compression: a guess of the model
     g_emu.reg[R::kPramdacMpll / 4] = 1u << 16 | 200u << 8 | 9, g_emu.reg[R::kPramdacNvpll / 4] = 1u << 16 | 250u << 8 | 13;
     R::RivaDev& d = g_riva;
     d = R::RivaDev{};
     d.regs = R::kRegs, d.chipset = g_chipset, d.vram = kVram, d.crystal = 13500, d.has_3d = true;
     d.push_off = kVram - R::kRaminReserve - R::kPushBytes, d.scratch_off = d.push_off - R::kScratchBytes, d.cursor_off = d.scratch_off - R::kCursorBytes;
+    d.bar1 = kVram;
+    if (const uint32_t hz = R::kelvin_hierz_bytes(&d)) d.hierz_off = (d.cursor_off - hz) & ~4095u;
     d.base.name = "nv-riva", d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data());
     d.base.mode_missing = on_missing;
     R::init_card(&d, 0);
@@ -104,6 +115,18 @@ void open_card() {
                 if (w == abi::PipeWrap::kClamp && linear) w = abi::PipeWrap::kClampToEdge;
         }
     };
+    g_rig.place = nullptr;
+    if (kelvin()) { // four units with register combiners, every environment, a colour each, the polygon stipple
+        g_rig.units = 4, g_rig.one_env_color = false, g_rig.classics = ~0u, g_rig.bias_below = g_rig.bias_above = 16;
+        // the model sums the colours after the interpolators rounded them to 8 bits: a logic operation turns that step into other bits
+        g_rig.scene = [](P::State& st, P::Fixed& f) {
+            if (st.blend[0].logic) f.frag_flags &= ~abi::kPipeFragColorSum;
+        };
+        // a depth buffer keeps its format, as gpu-srv allocates them: Z16 apart from the compressed Z24S8 one
+        g_rig.place = [](P::Surface& s) {
+            if (s.fmt == PipeFmt::kZ16Unorm && s.mem.vram == g_rig.depth_at) s.mem.vram += 1u << 20;
+        };
+    }
     g_rig.caps = {}, d.base.pipe_caps(dev(), g_rig.caps);
     g_rig.open = [] { open_card(); };
     g_rig.finish = [] {
@@ -113,8 +136,8 @@ void open_card() {
     g_rig.counts = [] {
         char s[200];
         auto n = [](uint64_t v) { return static_cast<unsigned long>(v); };
-        snprintf(s, sizeof(s), "%lu triangles, %lu kicks, %lu push words, %lu fills, %lu blits, %lu 3D clears", n(g_emu.triangles), n(g_emu.kicks), n(g_emu.words),
-                 n(g_emu.fills), n(g_emu.blits), n(g_riva.clears_3d));
+        snprintf(s, sizeof(s), "%lu triangles, %lu kicks, %lu push words, %lu fills, %lu blits, %lu 3D clears, %lu compressed depth regions", n(g_emu.triangles),
+                 n(g_emu.kicks), n(g_emu.words), n(g_emu.fills), n(g_emu.blits), n(g_riva.clears_3d), n(g_emu.zcomp_on));
         return std::string(s);
     };
 }
@@ -198,6 +221,13 @@ void test_notes() {
     open_card();
     const P::Texture tex = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt);
     auto run = [&](const char* name, bool t, auto&& set) { expect_note(name, t ? &tex : nullptr, [] { return g_emu.triangles; }, set); };
+    if (kelvin()) {
+        run("blend factor", false, [](P::State& s, P::Fixed&) { s.blend[0].dst_rgb = s.blend[0].dst_a = abi::PipeBlendFactor::kSrcAlphaSaturate; });
+        run("separate alpha blending", false, [](P::State& s, P::Fixed&) { s.blend[0].eq_a = abi::PipeBlendEq::kMax; });
+        run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kBump); });
+        run("depth buffer of another size than the colour pixels", false, [](P::State& s, P::Fixed&) { s.zs = window(PipeFmt::kZ16Unorm, kDepthAt), s.ds.depth_test = true; });
+        return;
+    }
     run("blend factor", false, [](P::State& s, P::Fixed&) { s.blend[0].src_rgb = s.blend[0].src_a = abi::PipeBlendFactor::kConstColor; });
     run("blend equation", false, [](P::State& s, P::Fixed&) { s.blend[0].eq_rgb = s.blend[0].eq_a = abi::PipeBlendEq::kSubtract; });
     run("separate alpha blending", false, [](P::State& s, P::Fixed&) { s.blend[0].src_a = abi::PipeBlendFactor::kZero; });
@@ -290,6 +320,27 @@ void test_tiles() {
 }
 #include "drivers/nv-riva/test/nv3_test.h"
 
+// NV2x: depth buffers take tags of Z compression with their region; without tags left, a region without compression
+void test_zcomp() {
+    if (!kelvin()) return;
+    open_card();
+    g_where = std::string(card_name()) + ", Z compression";
+    const uint32_t pitch = R::tile_pitch(&g_riva, 512 * 4), bytes = static_cast<uint32_t>(R::tile_bytes(&g_riva, pitch, 256)), tags = bytes / 64;
+    const bool nv25 = g_chipset >= 0x25;
+    auto at = [&](uint32_t i) { return 0x400000 + i * fb::fixed::align_to(bytes, 16384); };
+    auto word = [](uint32_t r) { return g_emu.reg[(R::kPfbTile + 16 * r) / 4]; };
+    auto zc = [](uint32_t r) { return g_emu.reg[(R::kPfbZcomp + 4 * r) / 4]; };
+    const uint32_t z24 = nv25 ? R::kZcompZ24s8_25 : R::kZcompEnable20 | R::kZcompZ24s8_20, z16 = nv25 ? R::kZcompZ16_25 : R::kZcompEnable20;
+    for (uint32_t i = 0; i < 5; ++i) R::tile_touch(&g_riva, at(i), bytes, pitch, R::kZetaZ24s8);
+    bool ok = g_emu.zcomp_on == 4;
+    for (uint32_t r = 0; r < 4; ++r) ok &= (word(r) & 3) == 3 && zc(r) == (z24 | r * tags);
+    check(ok && (word(4) & 3) == 1 && !zc(4), "four of five depth buffers compressed: %x %x", word(4), zc(4));
+    g_riva.base.hw_vram_free(&g_riva.base, at(1), bytes);
+    R::tile_touch(&g_riva, at(5), bytes, pitch, R::kZetaZ16);
+    check(zc(1) == (z16 | tags) && (word(1) & 3) == 3 && g_emu.zcomp_on == 5, "tags of a freed buffer again: %x", zc(1));
+    g_rig.finish();
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -298,7 +349,7 @@ int main(int argc, char** argv) {
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
     const char* only = getenv("RIVA_ONLY"); // chipset of the pictures alone
     test_pll(), test_pll_nv3();
-    for (const uint32_t chipset : {0x03u, 0x05u, 0x11u}) {
+    for (const uint32_t chipset : {0x03u, 0x05u, 0x11u, 0x20u, 0x25u}) {
         g_chipset = chipset;
         if (only) {
             if (strtoul(only, nullptr, 16) == chipset) open_card(), test_pictures(rounds);
@@ -309,7 +360,7 @@ int main(int argc, char** argv) {
             test_upload_nv3(), test_levels_nv3(), test_2d(rounds), test_pictures(rounds), test_max_lod_nv3();
             continue;
         }
-        test_display(), test_notes(), test_wrap(), test_tiles();
+        test_display(), test_notes(), test_wrap(), test_tiles(), test_zcomp();
         open_card();
         test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
     }

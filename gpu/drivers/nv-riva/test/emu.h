@@ -1,5 +1,6 @@
-// Model of the RIVA TNT/TNT2 and GeForce 256/2 MX (NV04, NV05, NV1x) for the host test: instance memory and RAMHT, the
-// DMA pusher of channel 0, the 2D objects the driver uses, the 3D surfaces and the DX6 multitexture triangle, VGA and DDC
+// Model of the RIVA TNT/TNT2, GeForce 256/2 MX and GeForce3/4 Ti (NV04, NV05, NV1x, NV2x) for the host test: instance
+// memory and RAMHT, the DMA pusher of channel 0, the 2D objects the driver uses, the 3D surfaces and the DX6
+// multitexture triangle, VGA and DDC; kelvin in emu_kelvin.h
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -24,6 +25,9 @@ struct Card {
     uint32_t chipset = 0x05;
     std::function<void(const std::string&)> error;
     std::function<bool(int, int)> dbg;
+    // the kelvin class of NV2x (emu_kelvin.h): its methods, object methods with the instance, the first bind
+    std::function<void(uint32_t, uint32_t)> kelvin_method, kelvin_dma;
+    std::function<void()> kelvin_bind;
     DdcSlave* ddc = nullptr;
     // VGA
     uint8_t sr[256] = {}, gr[256] = {}, cr[256] = {}, ar[32] = {}, misc = 0, sr_i = 0, gr_i = 0, cr_i = 0, ar_i = 0, pel_mask = 0;
@@ -45,7 +49,7 @@ struct Card {
     bool s3_dma[2] = {}, tri_dma[2] = {}, tri_surf = false;
     uint32_t t_off[2] = {}, t_fmt[2] = {}, t_filter[2] = {}, cb_a[2] = {}, cb_c[2] = {}, factor = 0, blend = 0, ctrl[3] = {}, fogc = 0;
     uint32_t slot[R::kTriSlots][R::kTriVertexWords] = {};
-    uint64_t triangles = 0, kicks = 0, words = 0, fills = 0, blits = 0, tiles_on = 0;
+    uint64_t triangles = 0, kicks = 0, words = 0, fills = 0, blits = 0, tiles_on = 0, zcomp_on = 0;
 
     void fail(const char* f, uint32_t a = 0, uint32_t b = 0) {
         char s[200];
@@ -99,12 +103,49 @@ struct Card {
         tile_move(addr, limit, pitch);
         ++tiles_on;
     }
+    // NV2x Z compression of a region: the format and the tags it takes, within those of PFB and apart from the others
+    uint32_t zcomp_tags(uint32_t i) const {
+        const uint32_t* t = &reg[(R::kPfbTile + 16 * i) / 4];
+        const uint32_t parts = (reg[R::kPfbCfg0 / 4] & 3) + 1, size = t[1] + 1 - (t[0] & 0x7fffc000u);
+        return ((size + 63) / 64 / parts + 63) & ~63u;
+    }
+    uint32_t zcomp_tag(uint32_t v) const { return v & (chipset >= 0x25 ? 0x000fffffu : 0x03ffffffu); }
+    void zcomp(uint32_t off, uint32_t v) {
+        const uint32_t i = (off - R::kPfbZcomp) / 4, addr = reg[(R::kPfbTile + 16 * i) / 4];
+        if (busy) fail("Z compression %u changed while the engine runs", i);
+        if (!v) return;
+        const bool nv25 = chipset >= 0x25;
+        const uint32_t fmt = v & ~zcomp_tag(v);
+        const bool fmt_ok = nv25 ? fmt == R::kZcompZ16_25 || fmt == R::kZcompZ24s8_25 : fmt == R::kZcompEnable20 || fmt == (R::kZcompEnable20 | R::kZcompZ24s8_20);
+        const uint32_t tag = zcomp_tag(v), n = zcomp_tags(i), last = reg[R::kPfbZcompTags / 4];
+        if (!fmt_ok || !(addr & R::kTileValid20) || !(addr & R::kTileComp20) || uint64_t{tag} + n > uint64_t{last} + 1) return fail("Z compression %u: %x", i, v);
+        for (uint32_t j = 0; j < R::kTileRegions; ++j) {
+            const uint32_t o = reg[(R::kPfbZcomp + 4 * j) / 4];
+            if (j != i && o && (reg[(R::kPfbTile + 16 * j) / 4] & R::kTileComp20) && zcomp_tag(o) < tag + n && tag < zcomp_tag(o) + zcomp_tags(j))
+                fail("Z compression %u and %u share tags", i, j);
+        }
+        ++zcomp_on;
+    }
+    // The compressed region of a depth buffer at off: true without one; false for another format or a colour buffer in it
+    bool zcomp_fits(uint32_t off, bool zeta, bool z24) const {
+        if (chipset < 0x20) return true;
+        for (uint32_t i = 0; i < R::kTileRegions; ++i) {
+            const uint32_t* t = &reg[(R::kPfbTile + 16 * i) / 4];
+            if (!(t[0] & R::kTileValid20) || off < (t[0] & 0x7fffc000u) || off > t[1]) continue;
+            if (!(t[0] & R::kTileComp20)) return true;
+            const uint32_t v = reg[(R::kPfbZcomp + 4 * i) / 4];
+            return zeta && z24 == (chipset >= 0x25 ? (v & R::kZcompZ24s8_25) != 0 : (v & R::kZcompZ24s8_20) != 0);
+        }
+        return true;
+    }
     // PGRAPH keeps a copy that has to match when the engine runs
     void tile_check() {
         if (chipset < 0x10) return;
         const uint32_t gr = chipset >= 0x20 ? R::kGrTile20 : R::kGrTile10;
         for (uint32_t i = 0; i < R::kTileRegions * 4; ++i)
             if ((i & 3) != 3 && reg[(R::kPfbTile + 4 * i) / 4] != reg[(gr + 4 * i) / 4]) return fail("PGRAPH tile region word %u differs from PFB", i);
+        for (uint32_t i = 0; chipset >= 0x20 && i < R::kTileRegions; ++i)
+            if (reg[(R::kPfbZcomp + 4 * i) / 4] != reg[(R::kGrZcomp20 + 4 * i) / 4]) return fail("PGRAPH Z compression %u differs from PFB", i);
     }
 
     // --- host side ---
@@ -139,6 +180,7 @@ struct Card {
         }
         if (off >= 0x400000 && off < 0x402000 && busy) fail("PGRAPH register %x written while the engine runs", off);
         if (chipset >= 0x10 && off >= R::kPfbTile && off < R::kPfbTile + 16 * R::kTileRegions && !(off & 15)) tile(off, v);
+        if (chipset >= 0x20 && off >= R::kPfbZcomp && off < R::kPfbZcomp + 4 * R::kTileRegions) zcomp(off, v);
         if (off >= R::kGrClipMinX && off <= R::kGrClipMaxY) uclip[(off - R::kGrClipMinX) / 4] = v;
         if (off == R::kCache1DmaPut || off == R::kCache1DmaGet) get = put = v;
         if (off == R::kUser + R::kUserPut) return kick(v);
@@ -251,22 +293,30 @@ struct Card {
         switch (c) {
         case R::kClsClip: case R::kClsRop: case R::kClsPattern: case R::kClsGdi: return true;
         case R::kClsSurf2d04: case R::kClsSurf3d04: case R::kClsTri04: return !nv10;
-        case R::kClsSurf2d10: case R::kClsSurf3d10: case R::kClsTri10: return nv10;
+        case R::kClsSurf2d10: return nv10;
+        case R::kClsSurf3d10: case R::kClsTri10: return nv10 && chipset < 0x20;
+        case 0x0097: return chipset == 0x20;
+        case 0x0597: return chipset >= 0x25 && chipset < 0x30;
         case R::kClsBlit04: return chipset < 0x11;
         case R::kClsBlit10: return chipset >= 0x11;
         default: return false;
         }
     }
-    uint32_t cls(uint32_t subc) { return sub_inst[subc] == ~0u ? 0 : inst(sub_inst[subc]) & 0xff; }
+    uint32_t cls(uint32_t subc) { return sub_inst[subc] == ~0u ? 0 : inst(sub_inst[subc]) & 0xfff; }
+    static bool is_kelvin(uint32_t c) { return c == 0x0097 || c == 0x0597; }
 
     void method(uint32_t subc, uint32_t m, uint32_t v) {
         if (m == R::kMthdObject) {
             const uint32_t ctx = lookup(v);
             if ((ctx >> 16 & 3) != 1) return fail("object %x is not of PGRAPH", v);
-            const uint32_t at = (ctx & 0xffff) * 16, c = inst(at) & 0xff;
+            const uint32_t at = (ctx & 0xffff) * 16, c = inst(at) & 0xfff;
             if (!class_ok(c)) return fail("class %x on this chipset", c);
-            if (c != R::kClsSurf3d04 && c != R::kClsSurf3d10 && c != R::kClsTri04 && c != R::kClsTri10 && (inst(at) & 0x01ff0000u) != 0x01000000u)
+            if (is_kelvin(c)) {
+                if (inst(at) != c || inst(at + 4) || inst(at + 8) || inst(at + 12)) fail("kelvin object %x: %x", v, inst(at));
+                if (kelvin_bind) kelvin_bind();
+            } else if (c != R::kClsSurf3d04 && c != R::kClsSurf3d10 && c != R::kClsTri04 && c != R::kClsTri10 && (inst(at) & 0x01ff0000u) != 0x01000000u) {
                 fail("object %x: context %x", v, inst(at));
+            }
             sub_inst[subc] = at;
             return;
         }
@@ -274,7 +324,7 @@ struct Card {
         if (!c) return fail("method %x on an empty subchannel %u", m, subc);
         // methods of objects and operations that NV04 traps to software
         if (m >= 0x180 && m < 0x200) return dma_method(c, m, v);
-        if (m == 0x2f8 || m == 0x2fc) return fail("software method %x of class %x", m, c);
+        if ((m == 0x2f8 || m == 0x2fc) && !is_kelvin(c)) return fail("software method %x of class %x", m, c);
         switch (c) {
         case R::kClsSurf2d04: case R::kClsSurf2d10:
             if (m == R::kS2Format) s2_fmt = v;
@@ -325,11 +375,15 @@ struct Card {
             return;
         case R::kClsTri04: case R::kClsTri10:
             return tri_method(m, v);
+        case 0x0097: case 0x0597:
+            if (!kelvin_method) return fail("kelvin method %x without a model", m);
+            return kelvin_method(m, v);
         default: return fail("class %x", c);
         }
     }
     void dma_method(uint32_t c, uint32_t m, uint32_t v) {
         const uint32_t ctx = lookup(v), at = (ctx & 0xffff) * 16;
+        if (is_kelvin(c)) return kelvin_dma ? kelvin_dma(m, at) : fail("kelvin object method %x without a model", m);
         const bool vram_dma = (inst(at) & 0x00033fffu) == 0x3000 && inst(at + 4) + 1 == vram.size();
         if ((c == R::kClsSurf3d04 || c == R::kClsSurf3d10) && (m == R::kS3DmaColor || m == R::kS3DmaZeta)) {
             if (!vram_dma) fail("3D surface DMA object %x", v);

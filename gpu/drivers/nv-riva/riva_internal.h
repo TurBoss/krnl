@@ -23,6 +23,7 @@ using abi::PipeFmt;
 struct TiledRange {
     uint32_t off, bytes;
     int region;
+    uint32_t tag = 0, tags = 0; // NV2x depth buffers: the tags of Z compression
 };
 
 struct RivaDev {
@@ -35,7 +36,9 @@ struct RivaDev {
     uint32_t push_off = 0; // push buffer in video memory, below the instance memory
     uint32_t scratch_off = 0; // texture levels the 3D engine finds 128 byte aligned there
     uint32_t cursor_off = 0;  // 64x64 ARGB, unused; the usable memory ends here
-    bool has_3d = false;   // the DX6 triangle classes (NV04 to NV1x)
+    uint32_t bar1 = 0;     // bytes of the framebuffer aperture
+    uint32_t hierz_off = 0; // NV25 and later: the hierarchical depth buffer of the driver
+    bool has_3d = false;   // the DX6 triangle classes (NV04 to NV1x) or kelvin (NV2x)
     // Push buffer state as the X driver keeps it, in words
     uint32_t put = 0, cur = 0, free = 0;
     bool dead = false;     // the engine locked up and did not recover
@@ -58,6 +61,7 @@ inline RivaDev* dev_of(FbDev* self) { return reinterpret_cast<RivaDev*>(self); }
 inline uint32_t rd(const RivaDev* d, uint32_t off) { return r32(d->regs, off); }
 inline void wr(RivaDev* d, uint32_t off, uint32_t v) { w32(d->regs, off, v); }
 inline bool is_nv10(const RivaDev* d) { return d->chipset >= 0x10; }
+inline bool is_kelvin(const RivaDev* d) { return d->chipset >= 0x20; }
 inline uint32_t cls_surf2d(const RivaDev* d) { return is_nv10(d) ? kClsSurf2d10 : kClsSurf2d04; }
 void sleep_ms(RivaDev* d, uint32_t ms);
 uint64_t now_us(RivaDev* d);
@@ -115,11 +119,17 @@ void init_2d(FbDev& b);
 // Tile regions (riva_tile.cc): row bytes of colour and depth buffers, their size, and the region on first use
 uint32_t tile_pitch(const RivaDev* d, uint32_t row_bytes);
 uint64_t tile_bytes(const RivaDev* d, uint32_t pitch, uint32_t height);
-void tile_touch(RivaDev* d, uint64_t off, uint64_t bytes, uint32_t pitch);
+void tile_touch(RivaDev* d, uint64_t off, uint64_t bytes, uint32_t pitch, uint32_t zeta = 0); // zeta: kZetaZ16 or kZetaZ24s8
 void tile_free(FbDev* self, uint64_t off, uint64_t bytes);
 void init_tiles(RivaDev* d);
 
 // 3D (riva_3d.cc)
 void init_pipe(FbDev& b);
+
+// Kelvin 3D of NV2x (riva_kelvin.cc): PGRAPH with the context of channel 0, the 3D state of the channel, the hooks
+void kelvin_pgraph(RivaDev* d);
+void kelvin_channel(RivaDev* d);
+void kelvin_pipe(FbDev& b);
+uint32_t kelvin_hierz_bytes(const RivaDev* d);
 
 } // namespace fb::riva

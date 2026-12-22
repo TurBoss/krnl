@@ -5,7 +5,7 @@
 // The memory controller interleaves the banks of a region; every client, the CPU through the aperture included, still
 // sees linear rows (nouveau maps such buffers without detiling). Turning a region on or off over live pixels moves them,
 // so a buffer gets a region on its first use, while it is still zero, keeps it until it is freed, and stays linear for
-// good if all eight are taken then.
+// good if all eight are taken then. Depth buffers of NV2x take tags of Z compression with their region.
 
 #include "drivers/nv-riva/riva_internal.h"
 
@@ -34,6 +34,26 @@ void program(RivaDev* d, uint32_t i, uint32_t addr, uint32_t limit, uint32_t pit
     const uint32_t rdi[4][2] = {{kRdiTileLimit, limit}, {kRdiTileSize, pitch}, {kRdiTile, addr}, {kRdiZcomp, zcomp}};
     for (const auto& r : rdi) wr(d, kGrRdiIndex, r[0] + 4 * i), wr(d, kGrRdiData, r[1]);
     wr(d, kGrZcomp20 + i * 4, zcomp);
+}
+
+// Z compression of a depth buffer as nouveau's nv20/nv25 fb tile_comp: one tag per 64 bytes and memory partition,
+// first fit in the tags of PFB; the card stays little-endian, so without nouveau's big-endian bit
+uint32_t zcomp_word(RivaDev* d, TiledRange& t, uint32_t zeta) {
+    const uint32_t last = rd(d, kPfbZcompTags), parts = (rd(d, kPfbCfg0) & 3u) + 1;
+    const uint32_t n = fixed::align_to((t.bytes + 63) / 64 / parts, 64);
+    uint32_t at = 0;
+    for (bool moved = true; moved;) {
+        moved = false;
+        for (size_t i = 0; i < d->tiled.size(); ++i) {
+            const TiledRange& o = d->tiled[i];
+            if (o.tags && at < o.tag + o.tags && o.tag < at + n) at = o.tag + o.tags, moved = true;
+        }
+    }
+    if (!last || uint64_t{at} + n > uint64_t{last} + 1) return 0;
+    t.tag = at, t.tags = n;
+    const bool z24 = zeta == kZetaZ24s8;
+    if (d->chipset >= 0x25) return (z24 ? kZcompZ24s8_25 : kZcompZ16_25) | at;
+    return kZcompEnable20 | (z24 ? kZcompZ24s8_20 : 0u) | at;
 }
 
 bool color_layout(FbDev* self, ColorSurf& s) {
@@ -82,7 +102,7 @@ uint64_t tile_bytes(const RivaDev* d, uint32_t pitch, uint32_t height) {
     return fixed::align_to(bands * band, 4096);
 }
 
-void tile_touch(RivaDev* d, uint64_t off, uint64_t bytes, uint32_t pitch) {
+void tile_touch(RivaDev* d, uint64_t off, uint64_t bytes, uint32_t pitch, uint32_t zeta) {
     if (!tiles(d) || !bytes) return;
     for (size_t i = 0; i < d->tiled.size(); ++i)
         if (off < uint64_t{d->tiled[i].off} + d->tiled[i].bytes && d->tiled[i].off < off + bytes) return;
@@ -90,10 +110,12 @@ void tile_touch(RivaDev* d, uint64_t off, uint64_t bytes, uint32_t pitch) {
     const bool fits = !(off % kTileAlign) && !(bytes % (uint64_t{pitch} * (nv20(d) ? 64 : 32))) && off + bytes <= d->vram && pitch == tile_pitch(d, pitch);
     for (int i = 0; fits && i < static_cast<int>(kTileRegions) && t.region < 0; ++i)
         if (!(d->tile_used >> i & 1u)) t.region = i;
+    const uint32_t zcomp = t.region >= 0 && zeta && nv20(d) ? zcomp_word(d, t, zeta) : 0u;
     if (!d->tiled.push(t)) return; // untracked stays linear and never gets a region
     if (t.region < 0) return;
     d->tile_used |= 1u << t.region, ++d->tile_regions;
-    program(d, static_cast<uint32_t>(t.region), t.off | (nv20(d) ? kTileValid20 : kTileValid10), t.off + t.bytes - 1, pitch, 0);
+    const uint32_t addr = t.off | (nv20(d) ? kTileValid20 | (t.tags ? kTileComp20 : 0u) : kTileValid10);
+    program(d, static_cast<uint32_t>(t.region), addr, t.off + t.bytes - 1, pitch, zcomp);
 }
 
 void tile_free(FbDev* self, uint64_t off, uint64_t bytes) {
