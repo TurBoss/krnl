@@ -55,7 +55,8 @@ constexpr uint32_t kDestAddrMask = 0x03fff000u;
 
 // Maps
 constexpr uint32_t kMi1Fmt16 = 0x2u << 24, kMi1Pf565 = 0x0u << 21, kMi1Pf1555 = 0x1u << 21, kMi1Pf4444 = 0x2u << 21, kMi1PfAy88 = 0x3u << 21;
-constexpr uint32_t kMi1FenceRegs = 1u << 10, kMi2Log2 = 1u << 31;
+// MI1 bit 9 (Mesa MI1_TILED_SURFACE, X walk) for maps behind X-major fences, as the i810 XvMC client samples them
+constexpr uint32_t kMi1Tiled = 1u << 9, kMi2Log2 = 1u << 31;
 constexpr uint32_t kMcsUpdateNorm = 1u << 15, kMcsNorm = 1u << 14, kMcsUpdateV = 1u << 7, kMcsUpdateU = 1u << 3;
 constexpr uint32_t kWrapRepeat = 0, kWrapMirror = 1, kWrapClamp = 2;
 constexpr uint32_t kMfUpdateAniso = 1u << 12, kMfUpdateMip = 1u << 9, kMfUpdateMag = 1u << 5, kMfUpdateMin = 1u << 2;
