@@ -25,6 +25,7 @@
 #include "../../common/usercopy.h"
 #include "../../common/x86_lapic.h"
 #include "../../common/x86_msi.h"
+#include "../../common/x86_cache.h"
 
 extern "C" {
 extern char _kernel_end[];
@@ -762,6 +763,9 @@ void phys_write(hal::PhysAddr pa, const void* src, size_t len) {
 void phys_zero(hal::PhysAddr pa, size_t len) {
     fast_zero(reinterpret_cast<void*>(phys_ptr(pa)), len);
 }
+
+// Beyond the direct map phys_ptr is 0: WBINVD then
+void cache_clean(hal::PhysAddr pa, size_t len) { hal::x86::cache_clean_va(phys_ptr(pa), len); }
 
 struct [[gnu::packed]] IdtEntry {
     uint16_t offset_low;
@@ -2142,6 +2146,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .aspace_switch = aspace_switch,
         .phys_write = phys_write,
         .phys_zero = phys_zero,
+        .cache_clean = cache_clean,
         .copy_from_user = copy_from_user,
         .copy_to_user = copy_to_user,
         .task_init_context = task_init_context,

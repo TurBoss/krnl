@@ -10,6 +10,7 @@
 #include "drivers/trident-3dimage/trident_regs.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -35,34 +36,76 @@ struct Card {
     uint32_t fifo_n = 0;      // writes since the driver last saw room
     bool busy = false;        // work since the CPU last saw the engine idle
     uint32_t busy_reads = 0;  // status reads that still report busy
-    std::vector<uint8_t> after; // memory when the work ended
+    // pages the engine used since it was last seen idle, as it left them: CPU writes to them meanwhile are races
+    static constexpr uint32_t kPage = 4096;
+    std::vector<uint8_t> snap;
+    std::vector<uint32_t> snap_gen, touched;
+    uint32_t gen = 1;
     uint32_t bpp_sel = 0, dither = 0, dst_px = 0, src_px = 0, rop = R::kRopCopy, pixel = R::kOpPixelPlain, zstate = R::kOpZState | 7u;
     uint32_t clip_x0 = 0, clip_y0 = 0, clip_x1 = R::kMaxCoord, clip_y1 = R::kMaxCoord;
     bool tex_key = false, extent_tex = false;
     uint32_t start = 0, flip_reads = 0; // display start, status reads until the retrace latches a flip
-    uint64_t writes = 0, fills = 0, copies = 0, flips = 0;
+    uint64_t writes = 0, fills = 0, copies = 0, flips = 0, triangles = 0, pixels = 0;
+    // 3D
+    uint32_t texmode = 0, texfmt = 0, fire_word = 0;
+    uint32_t need = 0, got = 0, blk[32] = {}; // setup block being written
+    uint32_t hdr = 0, kind = 0;
+    bool in_tri = false;
+    struct Edge {
+        int32_t x0 = 0, y0 = 0, sigma = 1;
+        int64_t S = 0, E = 0;
+        int32_t X(int32_t row) const {
+            const int64_t q = E + int64_t{row - y0} * S - (S >> 1);
+            return x0 + sigma * static_cast<int32_t>(q >= 0 ? q / 2048 : -((-q + 2047) / 2048));
+        }
+    };
+    struct Tri {
+        uint32_t flags = 0, fire = 0, last = 0;
+        bool right = false;
+        Edge major;
+        int32_t z0 = 0, dz[2] = {};          // start in 2^24 units, per row of the major edge and per pixel
+        int32_t u0 = 0, v0 = 0, du[2] = {}, dv[2] = {}; // 1/256 texels
+        int32_t w0 = 0, dw[2] = {}, lod = 0; // 2^15 units
+        int32_t c0[4] = {}, dc[4][2] = {};   // R G B A in 8.8
+    } tri;
+    std::function<bool(int, int)> dbg;
 
-    void fail(const char* f, uint32_t a = 0, uint32_t b = 0) {
+    __attribute__((format(printf, 2, 3))) void fail(const char* f, ...) {
         char s[200];
-        snprintf(s, sizeof(s), f, a, b);
+        va_list ap;
+        va_start(ap, f);
+        vsnprintf(s, sizeof(s), f, ap);
+        va_end(ap);
         if (error) error(s);
     }
     uint32_t& D(uint32_t reg) { return data[(reg - R::kEngineFirst) / 4]; }
     uint32_t cpp() const { return bpp_sel == 0 ? 1 : bpp_sel == 1 ? 2 : 4; }
 
+    void touch(uint64_t at, uint32_t n) {
+        if (snap.size() != vram.size()) snap.assign(vram.size(), 0), snap_gen.assign(vram.size() / kPage + 1, 0);
+        for (uint64_t p = at / kPage; p <= (at + n - 1) / kPage; ++p)
+            if (snap_gen[p] != gen) {
+                snap_gen[p] = gen, touched.push_back(static_cast<uint32_t>(p));
+                const uint64_t o = p * kPage, len = std::min<uint64_t>(kPage, vram.size() - o);
+                memcpy(&snap[o], &vram[o], len);
+            }
+    }
     uint32_t load(uint64_t at, uint32_t n) {
         if (at + n > vram.size()) return fail("read beyond memory at %x", static_cast<uint32_t>(at)), 0;
+        work(), touch(at, n);
         uint32_t v = 0;
         for (uint32_t i = 0; i < n; ++i) v |= uint32_t{vram[at + i]} << 8 * i;
         return v;
     }
+    // Engine writes, kept in the snapshot too
     void store(uint64_t at, uint32_t v, uint32_t n) {
         if (at + n > vram.size()) return fail("write beyond memory at %x", static_cast<uint32_t>(at));
-        for (uint32_t i = 0; i < n; ++i) vram[at + i] = static_cast<uint8_t>(v >> 8 * i);
+        work(), touch(at, n);
+        for (uint32_t i = 0; i < n; ++i) vram[at + i] = snap[at + i] = static_cast<uint8_t>(v >> 8 * i);
     }
     void work() {
+        if (!busy) ++gen, touched.clear();
         busy = true, busy_reads = 2;
-        after = vram;
     }
 
     // --- VGA through the register BAR ---
@@ -135,10 +178,16 @@ struct Card {
         if (device == R::kDev9750) s |= R::kStatusFifo; // room on the 9750, never full on the 9850
         if (busy_reads) --busy_reads, s |= 0x30000000u;
         else if (busy) {
-            if (vram != after) fail("video memory written by the CPU while the engine ran");
+            for (const uint32_t p : touched) {
+                const uint64_t o = uint64_t{p} * kPage, len = std::min<uint64_t>(kPage, vram.size() - o);
+                if (memcmp(&vram[o], &snap[o], len)) {
+                    fail("video memory at %lx written by the CPU while the engine ran", static_cast<unsigned long>(o));
+                    break;
+                }
+            }
             busy = false;
         }
-        if (!busy_reads) fifo_n = 0;
+        fifo_n = 0; // room reported
         if (flip_reads) --flip_reads, s |= R::kStatusFlip;
         return s;
     }
@@ -146,6 +195,15 @@ struct Card {
         if (off & 3 || off < R::kEngineFirst || off >= R::kEngineEnd) return fail("write of %x", off);
         if (++fifo_n > 8) fail("engine write %x without a FIFO room check in the last 8", off);
         ++writes;
+        if (need) { // data words of a setup block, from 0x2100 on; they overwrite the colour latches
+            if (off != R::kSetupData + 4 * got) return fail("setup data at %x, expected %x", off, R::kSetupData + 4 * got);
+            if (off == R::kColorFg || off == R::kColorBg) D(off) = v;
+            blk[got++] = v;
+            if (got == need) block_done();
+            return;
+        }
+        if (off == R::kSetup) return header(v);
+        if (in_tri) fail("register %x written inside a triangle's setup", off);
         switch (off) {
         case R::kCmd: return command(v);
         case R::kFire: return fire(v);
@@ -181,9 +239,19 @@ struct Card {
         default: command3d(v); break;
         }
     }
-    virtual void command3d(uint32_t) {}
-    virtual void fire3d(uint32_t v) { fail("fire %x", v); }
-    virtual ~Card() = default;
+    void command3d(uint32_t v) {
+        switch (v >> 28) {
+        case 0x2: texmode = v; break;
+        case 0x5: break;
+        case 0xd: texfmt = v; break;
+        default: fail("command %x", v);
+        }
+    }
+    void fire3d(uint32_t v) {
+        constexpr uint32_t known = R::kFireTri | R::kFireTex | R::kFireModulate | R::kFireBilinear | R::kFireZ | R::kFireRop;
+        if (v != R::kFire3dInit && ((v & R::kFireTri) != R::kFireTri || (v & ~known))) return fail("fire %x", v);
+        fire_word = v;
+    }
 
     static uint32_t rop3(uint32_t rop, uint32_t s, uint32_t d) {
         uint32_t r = 0;
@@ -237,6 +305,247 @@ struct Card {
             }
         ++copies;
         work();
+    }
+
+    // --- edge setup: blocks of a triangle and the walk of their edges ---
+    static uint32_t attr_words(uint32_t h) {
+        return (h & R::kHdrZ ? 3u : 0u) + (h & R::kHdrTex ? 3u : 0u) + ((h & R::kHdrW) == R::kHdrW ? 2u : 0u) +
+               ((h & R::kHdrColor) == R::kHdrColor ? 5u : h & R::kHdrColorRgb ? 4u : 0u);
+    }
+    void header(uint32_t v) {
+        hdr = v, kind = v & R::kHdrKindMask, got = 0;
+        if (v == R::kSetupPrelude) { // the one pixel line of the 3D state's start
+            if (in_tri) fail("prelude inside a triangle");
+            need = 3;
+            return;
+        }
+        if (kind == (R::kHdrFirst & R::kHdrKindMask)) {
+            constexpr uint32_t known = R::kHdrKindMask | R::kHdrAttrs | R::kHdrAlways | R::kHdrRight | R::kHdrMinor | R::kHdrLastRow;
+            if (in_tri || (v & ~known) || !(v & R::kHdrAlways) || !(v & R::kHdrMinor)) return fail("setup header %x", v);
+            if ((fire_word & R::kFireTri) != R::kFireTri) return fail("triangle after fire %x", fire_word);
+            need = 3 + attr_words(v) + 3, in_tri = true;
+            return;
+        }
+        if (kind == (R::kHdrNext & R::kHdrKindMask)) {
+            if (!in_tri || (v & (R::kHdrAttrs | R::kHdrMinor)) || (v & R::kHdrRight) != (tri.right ? R::kHdrRight : 0u)) return fail("second block %x", v);
+            need = 3;
+            return;
+        }
+        if (v == R::kSetupClose && in_tri) {
+            in_tri = false, ++triangles;
+            work();
+            return;
+        }
+        fail("setup word %x", v);
+    }
+    Edge edge(const uint32_t* w) {
+        Edge e;
+        const uint32_t b = w[1] & 0x7ff;
+        if ((w[0] & 0xf000f000u) || (w[1] & ~R::kEdgeDec) != (R::kEdgeBase | b << 16 | b)) fail("edge %x %x", w[0], w[1]);
+        e.x0 = static_cast<int32_t>(w[0] & 0xfff), e.y0 = static_cast<int32_t>(w[0] >> 16 & 0xfff), e.sigma = w[1] & R::kEdgeDec ? -1 : 1;
+        e.S = int64_t{w[2] & 0xffff} * 2048 + b, e.E = static_cast<int16_t>(w[2] >> 16);
+        return e;
+    }
+    static int32_t hi(uint32_t w) { return static_cast<int16_t>(w >> 16); }
+    static int32_t lo(uint32_t w) { return static_cast<int16_t>(w & 0xffff); }
+    void block_done() {
+        need = 0;
+        if (hdr == R::kSetupPrelude) {
+            if (blk[0] != R::kSetupPreludeXy || blk[1] || blk[2]) fail("prelude %x %x", blk[0], blk[1]);
+            return;
+        }
+        if (kind == (R::kHdrFirst & R::kHdrKindMask)) {
+            Tri& t = tri;
+            t = Tri{};
+            t.flags = hdr & R::kHdrAttrs, t.fire = fire_word, t.right = hdr & R::kHdrRight, t.last = hdr & R::kHdrLastRow;
+            t.major = edge(blk);
+            const uint32_t* a = blk + 3;
+            if (t.flags & R::kHdrZ) t.z0 = static_cast<int32_t>(a[0] * 2), t.dz[0] = static_cast<int32_t>(a[1]), t.dz[1] = static_cast<int32_t>(a[2]), a += 3;
+            if (t.flags & R::kHdrTex) t.u0 = lo(a[0]) * 16, t.v0 = hi(a[0]) * 16, t.du[0] = hi(a[1]), t.du[1] = lo(a[1]), t.dv[0] = hi(a[2]), t.dv[1] = lo(a[2]), a += 3;
+            if ((t.flags & R::kHdrW) == R::kHdrW) t.w0 = static_cast<int32_t>(a[0] & 0xffff) * 2, t.lod = static_cast<int32_t>(a[0] >> 28), t.dw[0] = hi(a[1]), t.dw[1] = lo(a[1]), a += 2;
+            if (t.flags & (R::kHdrColor | R::kHdrColorRgb)) {
+                const bool rgb = (t.flags & R::kHdrColor) != R::kHdrColor;
+                static constexpr uint32_t kShift[4] = {16, 8, 0, 24};
+                for (uint32_t i = 0; i < 4; ++i) t.c0[i] = static_cast<int32_t>(a[0] >> kShift[i] & 255) * 256;
+                for (uint32_t i = 0; i < (rgb ? 3u : 4u); ++i) t.dc[i][0] = hi(a[1 + i]), t.dc[i][1] = lo(a[1 + i]);
+                a += rgb ? 4 : 5;
+            }
+            const Edge minor = edge(a);
+            if (minor.y0 != t.major.y0 || t.last < static_cast<uint32_t>(minor.y0)) return fail("first block rows %x %x", blk[0], hdr);
+            rows(minor, minor.y0, static_cast<int32_t>(t.last));
+            return;
+        }
+        const Edge minor = edge(blk);
+        const uint32_t last = hdr & R::kHdrLastRow;
+        if (static_cast<uint32_t>(minor.y0) != tri.last + 1 || last < tri.last + 1) return fail("second block rows %x %x", blk[0], hdr);
+        rows(minor, minor.y0, static_cast<int32_t>(last));
+        tri.last = last;
+    }
+    void rows(const Edge& minor, int32_t y0, int32_t y1) {
+        const Tri& t = tri;
+        if (bpp_sel == 0 || D(R::kDstBase) & 7 || dst_px & 7) return fail("3D target base %x pitch %x", D(R::kDstBase), dst_px);
+        const int32_t sdir = t.right ? -1 : 1, I = static_cast<int32_t>(t.major.S >> 11), xm0 = t.major.X(t.major.y0);
+        for (int32_t y = y0; y <= y1; ++y) {
+            const int32_t xm = t.major.X(y), xn = minor.X(y), k = y - t.major.y0;
+            const int64_t cm = int64_t{xm - xm0} - int64_t{t.major.sigma} * k * I; // carries of the major edge
+            const int32_t from = t.right ? xn : xm, to = t.right ? xm : xn, ref = t.right ? xm - 1 : xm;
+            auto at = [&](int32_t base, const int32_t* d, int32_t x) {
+                const int64_t j = t.right ? ref - x : x - ref;
+                return static_cast<int64_t>(base) + k * int64_t{d[0]} + cm * sdir * d[1] + j * d[1];
+            };
+            for (int32_t x = from; x < to; ++x) {
+                if (!in_clip(static_cast<uint32_t>(x), static_cast<uint32_t>(y)) || x < 0) continue;
+                Frag f;
+                f.z = at(t.z0, t.dz, x);
+                f.u = at(t.u0, t.du, x), f.v = at(t.v0, t.dv, x), f.w = at(t.w0, t.dw, x);
+                for (uint32_t i = 0; i < 4; ++i) f.c[i] = at(t.c0[i], t.dc[i], x);
+                shade(f, static_cast<uint32_t>(x), static_cast<uint32_t>(y));
+            }
+        }
+    }
+
+    // --- pixels ---
+    struct Frag {
+        int64_t z = 0, u = 0, v = 0, w = 0, c[4] = {};
+    };
+    static uint32_t c8(int64_t acc) { return static_cast<uint32_t>(std::clamp<int64_t>(acc >> 8, 0, 255)); }
+    uint32_t to_argb(uint32_t px) const {
+        if (cpp() == 4) return px;
+        const uint32_t r = px >> 11 & 31, g = px >> 5 & 63, b = px & 31;
+        return 0xff000000u | (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
+    }
+    uint32_t from_argb(uint32_t c) const {
+        if (cpp() == 4) return c;
+        return (c >> 19 & 31) << 11 | (c >> 10 & 63) << 5 | (c >> 3 & 31);
+    }
+    // A texel of the level, the key reported
+    uint32_t texel(uint32_t level, int32_t x, int32_t y, bool& keyed) {
+        const uint32_t lw = std::max(1u << (texfmt & 15), 1u) >> level, lh = (1u << (texfmt >> 4 & 15)) >> level;
+        const uint32_t w = std::max(lw, 1u), h = std::max(lh, 1u);
+        if (texfmt & 0x01000000u && !(texfmt & 0x02000000u)) x &= static_cast<int32_t>(w - 1), y &= static_cast<int32_t>(h - 1); // wrap
+        else x = std::clamp<int32_t>(x, 0, static_cast<int32_t>(w) - 1), y = std::clamp<int32_t>(y, 0, static_cast<int32_t>(h) - 1);
+        const uint32_t raw = load(D(R::kTexBase + 4 * level) + (uint64_t{static_cast<uint32_t>(y)} * w + static_cast<uint32_t>(x)) * cpp(), cpp());
+        keyed |= tex_key && cpp() == 2 && raw == (D(R::kColorFg) & 0xffff);
+        return to_argb(raw);
+    }
+    uint32_t sample(const Frag& f, bool bilinear, bool& keyed) {
+        const uint32_t levels = (texfmt >> 8 & 15) + 1;
+        if ((texfmt & 0xf0000000u) != R::kOpTexFmt || (texfmt & 15) > R::kMaxTexLog2 || (texfmt >> 4 & 15) > R::kMaxTexLog2) fail("texture format %x", texfmt);
+        const uint32_t level = texmode & R::kTexModeMipmap ? std::min<uint32_t>({static_cast<uint32_t>(tri.lod), levels - 1, 7}) : 0;
+        double u = static_cast<double>(f.u) / 256.0, v = static_cast<double>(f.v) / 256.0;
+        if (texmode & R::kTexModePerspective) {
+            if ((tri.flags & R::kHdrW) != R::kHdrW || f.w <= 0) fail("perspective texture without W: %lld at start %d, steps %d %d", static_cast<long long>(f.w), tri.w0, tri.dw[0], tri.dw[1]);
+            const double w = static_cast<double>(f.w) / 32768.0;
+            if (w > 0) u /= w, v /= w;
+        }
+        u = std::ldexp(u, -static_cast<int>(level)), v = std::ldexp(v, -static_cast<int>(level));
+        if (!bilinear || tex_key) return texel(level, static_cast<int32_t>(std::floor(u)), static_cast<int32_t>(std::floor(v)), keyed);
+        const double fu = u - 0.5, fv = v - 0.5, iu = std::floor(fu), iv = std::floor(fv), a = fu - iu, b = fv - iv;
+        uint32_t t[4];
+        for (uint32_t i = 0; i < 4; ++i) t[i] = texel(level, static_cast<int32_t>(iu) + static_cast<int32_t>(i & 1), static_cast<int32_t>(iv) + static_cast<int32_t>(i >> 1), keyed);
+        uint32_t r = 0;
+        for (uint32_t s = 0; s < 32; s += 8) {
+            const double c = (1 - b) * ((1 - a) * (t[0] >> s & 255) + a * (t[1] >> s & 255)) + b * ((1 - a) * (t[2] >> s & 255) + a * (t[3] >> s & 255));
+            r |= static_cast<uint32_t>(c + 0.5) << s;
+        }
+        return r;
+    }
+    static uint32_t factor(uint32_t code, uint32_t s, uint32_t d, uint32_t as, uint32_t ad, uint32_t k) {
+        switch (code) {
+        case 0: return 0;
+        case 1: return 255;
+        case 2: return s;
+        case 3: return 255 - s;
+        case 4: return as;
+        case 5: return 255 - as;
+        case 6: return ad;
+        case 7: return 255 - ad;
+        case 8: return d;
+        case 9: return 255 - d;
+        case 10: return k == 24 ? 255 : std::min(as, 255 - ad);
+        default: return 0;
+        }
+    }
+    static bool compare(uint32_t f, uint32_t a, uint32_t b) {
+        switch (f & 7) {
+        case 0: return false;
+        case 1: return a < b;
+        case 2: return a == b;
+        case 3: return a <= b;
+        case 4: return a > b;
+        case 5: return a != b;
+        case 6: return a >= b;
+        default: return true;
+        }
+    }
+    void shade(const Frag& f, uint32_t x, uint32_t y) {
+        const Tri& t = tri;
+        const bool color = t.flags & (R::kHdrColor | R::kHdrColorRgb);
+        uint32_t c = 0xffffffffu;
+        if (color) c = c8(f.c[3]) << 24 | c8(f.c[0]) << 16 | c8(f.c[1]) << 8 | c8(f.c[2]);
+        uint32_t texa = 255;
+        if (t.fire & R::kFireTex) {
+            if (!(t.flags & R::kHdrTex)) return fail("textured triangle without coordinates");
+            bool keyed = false;
+            const uint32_t tx = sample(f, t.fire & R::kFireBilinear, keyed);
+            if (keyed) return;
+            texa = tx >> 24;
+            if (t.fire & R::kFireModulate) {
+                if (!color || pixel != R::kOpPixelModulate) return fail("modulate without colour or its pixel word %x", pixel);
+                uint32_t m = 0;
+                for (uint32_t s = 0; s < 32; s += 8) m |= ((c >> s & 255) * (tx >> s & 255) + 127) / 255 << s;
+                c = m;
+            } else {
+                c = tx;
+            }
+        } else if (!color) {
+            return fail("untextured triangle without colour");
+        }
+        if (dbg && dbg(static_cast<int>(x), static_cast<int>(y)))
+            printf("  pixel %u,%u: colour %08x z %lld u %lld v %lld w %lld\n", x, y, c, static_cast<long long>(f.z), static_cast<long long>(f.u), static_cast<long long>(f.v), static_cast<long long>(f.w));
+        const bool fog = pixel == R::kOpPixelFog, plain = pixel == R::kOpPixelModulate || pixel == R::kOpPixelPlain;
+        if (!fog && !plain && (pixel & 0xfc800000u) != R::kOpPixel) return fail("pixel word %x", pixel);
+        if (fog) {
+            const uint32_t k = c >> 24, fc = D(R::kColorBg);
+            uint32_t m = c & 0xff000000u;
+            for (uint32_t s = 0; s < 24; s += 8) m |= (((c >> s & 255) * k + (fc >> s & 255) * (255 - k) + 127) / 255) << s;
+            c = m;
+        }
+        // the source alpha: texels at 32 bpp, the vertex alpha only without a texture, the constant one per triangle
+        const bool textured = t.fire & R::kFireTex;
+        const uint32_t src_a = textured ? (cpp() == 4 ? texa : 255u) : c >> 24;
+        if (!plain && !fog && (pixel & R::kPixelAlphaTest)) {
+            if (!compare(pixel >> 16, src_a, pixel >> 8 & 255)) return;
+        }
+        const uint64_t za = D(R::kZBase) + (uint64_t{y} * dst_px + x) * 2;
+        if (t.fire & R::kFireZ) {
+            if (!(t.flags & R::kHdrZ)) return fail("depth test without Z");
+            const uint32_t z = static_cast<uint32_t>(std::clamp<int64_t>(f.z >> 8, 0, 0xffff));
+            if (!compare(zstate, z, load(za, 2))) return;
+            if (!(zstate & R::kZWriteOff)) store(za, z, 2);
+        }
+        const uint64_t at = D(R::kDstBase) + (uint64_t{y} * dst_px + x) * cpp();
+        const uint32_t dpx = load(at, cpp()), d = to_argb(dpx);
+        if (!plain && !fog && (pixel & R::kPixelBlend)) {
+            const uint32_t sf = pixel & 15, df = pixel >> 4 & 15;
+            const bool reads = sf == 4 || sf == 5 || sf == 10 || df == 4 || df == 5 || df == 10;
+            uint32_t as = src_a;
+            if (pixel & R::kPixelConstAlpha) as = D(R::kConstAlpha) >> 8 & 255;
+            else if (reads && (!textured || cpp() == 2)) return fail("blending reads a source alpha the engine has not (%x)", pixel);
+            if (cpp() == 2 && (sf == 6 || sf == 7 || df == 6 || df == 7)) return fail("destination alpha at 16 bpp (%x)", pixel);
+            const uint32_t ad = d >> 24;
+            uint32_t r = 0;
+            for (uint32_t s = 0; s < 32; s += 8) {
+                const uint32_t sc = s == 24 ? as : c >> s & 255, dc = d >> s & 255;
+                const uint32_t v = (sc * factor(sf, sc, dc, as, ad, s) + dc * factor(df, sc, dc, as, ad, s) + 127) / 255;
+                r |= std::min(v, 255u) << s;
+            }
+            c = r;
+        }
+        uint32_t px = from_argb(c);
+        if (t.fire & R::kFireRop) px = rop3(rop, px, dpx);
+        store(at, px, cpp());
+        ++pixels;
     }
 };
 
