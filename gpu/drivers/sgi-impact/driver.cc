@@ -19,7 +19,7 @@ bool host_memory(ImpactDev* d) {
     if (usr::ring_call(*d->ring, mp) != 0 || !va) return false;
     d->base.pixels = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(va));
     d->base.vram_bytes = kHostBytes;
-    return dma_alloc(d, abi::kDmaAllocMaxPages * 4096u, d->pool); // the staging pool (Linux kpool 256 KiB)
+    return dma_alloc(d, abi::kDmaAllocMaxPages * 4096u, d->pool); // the staging pool (the largest kDmaAlloc)
 }
 
 } // namespace
