@@ -134,7 +134,7 @@ void map_words(I810Dev* d, const pipe::TexBinding& b, uint32_t map, Draw& w) {
     const uint32_t lw = Layout::dim(t.width, first), lh = Layout::dim(t.height, first);
     Ctx& c = w.ctx;
     c.put(kOpMapInfo);
-    c.put(map << 28 | tex_format(t.fmt) | (fenced ? kMi1FenceRegs : 0u) | map_pitch_code(pitch));
+    c.put(map << 28 | tex_format(t.fmt) | (fenced ? kMi1Tiled : 0u) | map_pitch_code(pitch));
     c.put(rect ? (lh - 1u) << 16 | (lw - 1u) : kMi2Log2 | log2_floor(lh) << 16 | log2_floor(lw));
     c.put(static_cast<uint32_t>(base));
     const bool one_d = t.target == PipeTexTarget::k1D;
