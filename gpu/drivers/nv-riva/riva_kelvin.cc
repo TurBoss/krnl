@@ -1,0 +1,689 @@
+// NVIDIA GeForce3 and GeForce4 Ti (NV20, NV25, NV28): PGRAPH and the graphics context of channel 0 as nouveau sets
+// them up, and the fixed-function triangles of the shared T&L layer on kelvin (as nouveau_vieux nv20 draws), with
+// register combiners for four texture units, swizzled textures and render targets, hardware clears
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/nv-riva/riva_kelvin_regs.h"
+#include "drivers/nv-riva/riva_layout.h"
+
+namespace fb::riva {
+
+namespace fm = gpu::fmath;
+
+namespace kelvin {
+namespace {
+
+using abi::PipeBlendFactor;
+using abi::PipeCompare;
+using abi::PipeEnvOp;
+using abi::PipeEnvSrc;
+using abi::PipeTexTarget;
+using abi::PipeWrap;
+using fixed::note;
+
+constexpr uint32_t bit(auto e) { return 1u << static_cast<uint32_t>(e); }
+constexpr uint32_t kTexAlign = 128, kTailBytes = 256; // texture bases; levels below one that is not aligned
+
+void inst_w(RivaDev* d, uint32_t at, uint32_t v) { wr(d, kPramin + at, v); }
+void rdi(RivaDev* d, uint32_t index, uint32_t v) { wr(d, kGrRdiIndex, index), wr(d, kGrRdiData, v); }
+void k1(RivaDev* d, uint32_t m, uint32_t v) { push1(d, kScKelvin, m, v); }
+void kn(RivaDev* d, uint32_t m, const uint32_t* v, uint32_t n) { push(d, kScKelvin, m, v, n); }
+uint32_t fbits(float f) { return fm::bits(f); }
+
+// The graphics context nouveau's nv20_gr_chan_new and nv25_gr_chan_new give a new channel, for channel 0
+void write_context(RivaDev* d, uint32_t at) {
+    const bool nv25 = d->chipset >= 0x25;
+    const uint32_t bytes = nv25 ? kv::kGrCtxBytes25 : kv::kGrCtxBytes20;
+    for (uint32_t i = 0; i < bytes; i += 4) inst_w(d, at + i, 0);
+    auto w = [&](uint32_t off, uint32_t v) { inst_w(d, at + off, v); };
+    auto fill = [&](uint32_t from, uint32_t to, uint32_t v) {
+        for (uint32_t i = from; i <= to; i += 4) w(i, v);
+    };
+    auto kelvin_tex = [&](uint32_t from, uint32_t to) {
+        for (uint32_t i = from; i <= to; i += 16) w(i, 0x10700ff9), w(i + 4, 0x0436086c), w(i + 8, 0x000c001b);
+    };
+    if (!nv25) {
+        w(0x0000, 0x00000001), w(0x033c, 0xffff0000), w(0x03a0, 0x0fff0000), w(0x03a4, 0x0fff0000);
+        w(0x047c, 0x00000101), w(0x0490, 0x00000111), w(0x04a8, 0x44400000);
+        fill(0x04d4, 0x04e0, 0x00030303), fill(0x04f4, 0x0500, 0x00080000), fill(0x050c, 0x0518, 0x01012000);
+        fill(0x051c, 0x0528, 0x000105b8), fill(0x052c, 0x0538, 0x00080008), fill(0x055c, 0x0598, 0x07ff0000);
+        w(0x05a4, 0x4b7fffff), w(0x05fc, 0x00000001), w(0x0604, 0x00004000), w(0x0610, 0x00000001);
+        w(0x0618, 0x00040000), w(0x061c, 0x00010000);
+        kelvin_tex(0x1c1c, 0x248c);
+        w(0x281c, 0x3f800000), w(0x2830, 0x3f800000), w(0x285c, 0x40000000), w(0x2860, 0x3f800000);
+        w(0x2864, 0x3f000000), w(0x286c, 0x40000000), w(0x2870, 0x3f800000), w(0x2878, 0xbf800000);
+        w(0x2880, 0xbf800000), w(0x34a4, 0x000fe000), w(0x3530, 0x000003f8), w(0x3540, 0x002fe000);
+        fill(0x355c, 0x3578, 0x001c527c);
+    } else {
+        w(0x0028, 0x00000001), w(0x035c, 0xffff0000), w(0x03c0, 0x0fff0000), w(0x03c4, 0x0fff0000);
+        w(0x049c, 0x00000101), w(0x04b0, 0x00000111), w(0x04c8, 0x00000080), w(0x04cc, 0xffff0000);
+        w(0x04d0, 0x00000001), w(0x04e4, 0x44400000), w(0x04fc, 0x4b800000);
+        fill(0x0510, 0x051c, 0x00030303), fill(0x0530, 0x053c, 0x00080000), fill(0x0548, 0x0554, 0x01012000);
+        fill(0x0558, 0x0564, 0x000105b8), fill(0x0568, 0x0574, 0x00080008), fill(0x0598, 0x05d4, 0x07ff0000);
+        w(0x05e0, 0x4b7fffff), w(0x0620, 0x00000080), w(0x0624, 0x30201000), w(0x0628, 0x70605040);
+        w(0x062c, 0xb0a09080), w(0x0630, 0xf0e0d0c0), w(0x0664, 0x00000001), w(0x066c, 0x00004000);
+        w(0x0678, 0x00000001), w(0x0680, 0x00040000), w(0x0684, 0x00010000);
+        kelvin_tex(0x1b04, 0x2374);
+        w(0x2704, 0x3f800000), w(0x2718, 0x3f800000), w(0x2744, 0x40000000), w(0x2748, 0x3f800000);
+        w(0x274c, 0x3f000000), w(0x2754, 0x40000000), w(0x2758, 0x3f800000), w(0x2760, 0xbf800000);
+        w(0x2768, 0xbf800000), w(0x308c, 0x000fe000), w(0x3108, 0x000003f8), w(0x3468, 0x002fe000);
+        fill(0x3484, 0x34a0, 0x001c527c);
+    }
+}
+
+// --- state of a draw ---
+
+uint32_t tex_code(PipeFmt f) {
+    switch (f) {
+    case PipeFmt::kB8G8R8A8Unorm: return kv::kTfA8R8G8B8;
+    case PipeFmt::kB5G6R5Unorm: return kv::kTfR5G6B5;
+    case PipeFmt::kB4G4R4A4Unorm: return kv::kTfA4R4G4B4;
+    case PipeFmt::kB5G5R5A1Unorm: return kv::kTfA1R5G5B5;
+    default: return 0;
+    }
+}
+uint32_t rt_code(PipeFmt f) { return f == PipeFmt::kB8G8R8A8Unorm ? kv::kRtA8R8G8B8 : f == PipeFmt::kB5G6R5Unorm ? kv::kRtR5G6B5 : 0; }
+
+uint32_t blend_code(PipeBlendFactor f) {
+    switch (f) {
+    case PipeBlendFactor::kZero: return 0;
+    case PipeBlendFactor::kOne: return 1;
+    case PipeBlendFactor::kSrcColor: return 0x300;
+    case PipeBlendFactor::kOneMinusSrcColor: return 0x301;
+    case PipeBlendFactor::kSrcAlpha: return 0x302;
+    case PipeBlendFactor::kOneMinusSrcAlpha: return 0x303;
+    case PipeBlendFactor::kDstAlpha: return 0x304;
+    case PipeBlendFactor::kOneMinusDstAlpha: return 0x305;
+    case PipeBlendFactor::kDstColor: return 0x306;
+    case PipeBlendFactor::kOneMinusDstColor: return 0x307;
+    case PipeBlendFactor::kSrcAlphaSaturate: return 0x308;
+    case PipeBlendFactor::kConstColor: return 0x8001;
+    case PipeBlendFactor::kOneMinusConstColor: return 0x8002;
+    case PipeBlendFactor::kConstAlpha: return 0x8003;
+    case PipeBlendFactor::kOneMinusConstAlpha: return 0x8004;
+    default: return ~0u;
+    }
+}
+constexpr uint32_t kBlendFactors = (1u << 14) - 1; // kZero to kOneMinusConstAlpha
+constexpr uint32_t kSrcFactors = kBlendFactors | bit(PipeBlendFactor::kSrcAlphaSaturate);
+constexpr uint32_t kBlendEqs[5] = {0x8006, 0x800a, 0x800b, 0x8007, 0x8008}; // PipeBlendEq order
+constexpr uint32_t kStencilOps[8] = {0x1e00, 0, 0x1e01, 0x1e02, 0x1e03, 0x150a, 0x8507, 0x8508};
+
+struct Unit {
+    uint32_t offset = 0, format = 0, wrap = 0, enable = 0, filter = 0, border = 0;
+    uint32_t tail_src = 0, tail_len = 0;
+};
+
+struct Ctx {
+    Place color, zeta;
+    uint32_t rt[6] = {}; // RT_HORIZ to ZETA_OFFSET
+    uint32_t clip_h = 0, clip_v = 0, hierz_pitch = 0;
+    float zmax = 16777215.0f;
+    uint32_t enables[5] = {};  // alpha function, blend, cull, depth test, dither
+    uint32_t raster[16] = {};  // ALPHA_FUNC_FUNC to STENCIL_OP_ZPASS
+    uint32_t stencil_en = 0, logic[2] = {}, fog[4] = {}, stipple_en = 0, stipple[32] = {};
+    float fog_k[3] = {};
+    uint32_t rc_in_a[kv::kMaxCombiners] = {}, rc_in_rgb[kv::kMaxCombiners] = {}, rc_out_a[kv::kMaxCombiners] = {}, rc_out_rgb[kv::kMaxCombiners] = {};
+    uint32_t rc_const[kv::kMaxCombiners] = {}, rc_final[2] = {}, rc_enable = 0, shader_op = 0;
+    Unit unit[kv::kUnits];
+    uint32_t units = 0; // with coordinates and a texture
+    bool fog_on = false, none = false;
+};
+
+// --- register combiners: the texture environments as nouveau_vieux sets them up, one stage per unit ---
+
+struct Combiner {
+    uint32_t stage;
+    bool ok = true;
+    uint32_t source(uint32_t src) {
+        switch (static_cast<PipeEnvSrc>(src)) {
+        case PipeEnvSrc::kTexture: return kv::kRcTexture0 + stage;
+        case PipeEnvSrc::kConstant: return kv::kRcConst0;
+        case PipeEnvSrc::kPrimary: return kv::kRcPrimary;
+        case PipeEnvSrc::kPrevious: return stage ? kv::kRcSpare0 : kv::kRcPrimary;
+        default:
+            if (src >= static_cast<uint32_t>(PipeEnvSrc::kTexture0) && src < static_cast<uint32_t>(PipeEnvSrc::kTexture0) + kv::kUnits)
+                return kv::kRcTexture0 + src - static_cast<uint32_t>(PipeEnvSrc::kTexture0);
+            return ok = false, kv::kRcZero;
+        }
+    }
+    // An argument: inverted for 1 - x (invert), or expanded to [-1, 1] (normalize)
+    uint32_t arg(const uint32_t* src, const uint32_t* opnd, uint32_t i, bool alpha, bool invert, bool normalize) {
+        const uint32_t o = opnd[i] & 3u;
+        const bool neg = (o & 1u) != invert;
+        const uint32_t map = normalize ? (neg ? kv::kRcExpandNegate : kv::kRcExpand) : (neg ? kv::kRcInvert : kv::kRcIdentity);
+        return source(src[i]) | (alpha || o >= 2 ? kv::kRcAlpha : 0u) | map;
+    }
+    static constexpr uint32_t one(bool negative) { return kv::kRcZero | (negative ? kv::kRcExpand : kv::kRcInvert); }
+    // Inputs and output of one portion; false for an operation the stage has not
+    void build(uint32_t op, const uint32_t* src, const uint32_t* opnd, uint32_t shift, bool alpha, uint32_t& in, uint32_t& out) {
+        uint32_t a = arg(src, opnd, 0, alpha, false, false), b = one(false), c = kv::kRcZero, dd = kv::kRcZero;
+        out = kv::kRcSpare0 << kv::kRcOutAbShift;
+        switch (static_cast<PipeEnvOp>(op)) {
+        case PipeEnvOp::kReplace: break;
+        case PipeEnvOp::kModulate: b = arg(src, opnd, 1, alpha, false, false); break;
+        case PipeEnvOp::kAdd:
+        case PipeEnvOp::kAddSigned:
+            c = arg(src, opnd, 1, alpha, false, false), dd = one(false);
+            out = kv::kRcSpare0 << kv::kRcOutSumShift | (static_cast<PipeEnvOp>(op) == PipeEnvOp::kAddSigned ? kv::kRcBias : 0u);
+            break;
+        case PipeEnvOp::kInterpolate:
+            b = arg(src, opnd, 2, alpha, false, false), c = arg(src, opnd, 1, alpha, false, false), dd = arg(src, opnd, 2, alpha, true, false);
+            out = kv::kRcSpare0 << kv::kRcOutSumShift;
+            break;
+        case PipeEnvOp::kSubtract:
+            c = arg(src, opnd, 1, alpha, false, false), dd = one(true);
+            out = kv::kRcSpare0 << kv::kRcOutSumShift;
+            break;
+        case PipeEnvOp::kDot3Rgb:
+        case PipeEnvOp::kDot3Rgba:
+            if (alpha) ok = false;
+            a = arg(src, opnd, 0, false, false, true), b = arg(src, opnd, 1, false, false, true);
+            out |= kv::kRcAbDot | (static_cast<PipeEnvOp>(op) == PipeEnvOp::kDot3Rgba ? kv::kRcAbBlueToAlpha : 0u);
+            break;
+        default: ok = false; break;
+        }
+        if (shift > 2) ok = false;
+        out |= shift == 2 ? kv::kRcScale4 : shift == 1 ? kv::kRcScale2 : 0u;
+        in = a << kv::kRcShiftA | b << kv::kRcShiftB | c << kv::kRcShiftC | dd << kv::kRcShiftD;
+    }
+};
+
+void combiners(const FbDev* dev, const pipe::Fixed& f, uint32_t units, bool sum, Ctx& c) {
+    const uint32_t n = units ? 32u - static_cast<uint32_t>(__builtin_clz(units)) : 1u;
+    for (uint32_t s = 0; s < n; ++s) {
+        if (!(units >> s & 1u)) { // previous to spare0
+            const uint32_t prev = s ? kv::kRcSpare0 : kv::kRcPrimary;
+            c.rc_in_rgb[s] = prev << kv::kRcShiftA | Combiner::one(false) << kv::kRcShiftB;
+            c.rc_in_a[s] = (prev | kv::kRcAlpha) << kv::kRcShiftA | Combiner::one(false) << kv::kRcShiftB;
+            c.rc_out_rgb[s] = c.rc_out_a[s] = kv::kRcSpare0 << kv::kRcOutAbShift;
+            continue;
+        }
+        const abi::PipeTexEnv& e = f.unit[s].env;
+        Combiner cb{s};
+        cb.build(e.op_rgb, e.src_rgb, e.operand_rgb, e.shift_rgb, false, c.rc_in_rgb[s], c.rc_out_rgb[s]);
+        if (static_cast<PipeEnvOp>(e.op_rgb) == PipeEnvOp::kDot3Rgba) c.rc_in_a[s] = c.rc_out_a[s] = 0; // alpha comes from the dot product
+        else cb.build(e.op_a, e.src_a, e.operand_a, e.shift_a, true, c.rc_in_a[s], c.rc_out_a[s]);
+        if (!cb.ok) note(dev, "texture environment");
+        c.rc_const[s] = fixed::pack_constant(e.constant);
+    }
+    // x = A * B + (1 - A) * C + D, alpha G: fog between the colour (with the secondary one) and the fog colour
+    const uint32_t a = c.fog_on ? kv::kRcFog | kv::kRcAlpha : Combiner::one(false), cc = c.fog_on ? kv::kRcFog : kv::kRcZero;
+    const uint32_t b = sum ? kv::kRcSpare0PlusSecondary : kv::kRcSpare0, g = kv::kRcSpare0 | kv::kRcAlpha;
+    c.rc_final[0] = a << kv::kRcShiftA | b << kv::kRcShiftB | cc << kv::kRcShiftC;
+    c.rc_final[1] = g << kv::kRcShiftC | (sum ? kv::kRcFinalClampSum : 0u);
+    c.rc_enable = n | kv::kRcUniqueC0;
+}
+
+uint32_t wrap_code(PipeWrap w) {
+    switch (w) {
+    case PipeWrap::kRepeat: return kv::kWrapRepeat;
+    case PipeWrap::kMirroredRepeat: return kv::kWrapMirror;
+    case PipeWrap::kClampToEdge: return kv::kWrapEdge;
+    case PipeWrap::kClampToBorder: return kv::kWrapBorder;
+    case PipeWrap::kClamp: return kv::kWrapClampGl;
+    default: return 0;
+    }
+}
+uint32_t lod_fixed(float v) { return static_cast<uint32_t>(fm::iround(fm::clamp(v, 0.0f, 15.0f) * 256.0f)) & kv::kTeLodMask; }
+
+// Texture of a unit: the base level by the offset, its levels with the clamps of the level of detail
+bool texture(RivaDev* d, Ctx& c, uint32_t u, const pipe::TexBinding& tb) {
+    const FbDev* dev = &d->base;
+    const pipe::Texture& t = tb.tex;
+    const pipe::Sampler& sm = tb.samp;
+    Layout l;
+    const uint32_t fmt = tex_code(t.fmt);
+    if (!fmt || (t.target != PipeTexTarget::k2D && t.target != PipeTexTarget::k1D) || !t.driver_layout || !l.init(t.fmt, t.width, t.height, t.levels) ||
+        t.mem.vram > UINT32_MAX)
+        return pipe_decline(*dev, "riva kelvin: texture", static_cast<uint32_t>(t.fmt));
+    uint32_t base = fm::min(t.base_level, t.levels - 1u), last = fm::min(t.max_level, t.levels - 1u);
+    if (last < base) last = base;
+    // the clamped level of detail picks the filter for magnification or minification, with mipmaps or without
+    const bool mip = sm.mip != abi::PipeMipFilter::kNone && last > base;
+    const float shift = mip ? fm::clamp(fm::floor(sm.min_lod), 0.0f, static_cast<float>(last - base)) : 0.0f; // moves the base
+    base += static_cast<uint32_t>(shift);
+    const uint32_t levels = last - base + 1;
+    const float top = static_cast<float>(levels - 1);
+    const float min_lod = fm::clamp(sm.min_lod - shift, 0.0f, top), max_lod = fm::clamp(sm.max_lod - shift, 0.0f, top);
+    const uint32_t w = fm::max(t.width >> base, 1u), h = fm::max(t.height >> base, 1u);
+    uint32_t at = static_cast<uint32_t>(t.mem.vram) + l.off[base];
+    if (at & (kTexAlign - 1)) { // the levels from the base on in the tail area of the unit
+        const uint32_t len = l.off[base + levels] - l.off[base];
+        if (len > kTailBytes) return pipe_decline(*dev, "riva kelvin: texture base level alignment");
+        c.unit[u].tail_src = at, c.unit[u].tail_len = len;
+        at = d->scratch_off + u * kTailBytes;
+    }
+    const uint32_t ws = wrap_code(sm.wrap[0]), wt = t.target == PipeTexTarget::k1D ? kv::kWrapEdge : wrap_code(sm.wrap[1]);
+    if (!ws || !wt) return pipe_decline(*dev, "riva kelvin: wrap mode");
+    Unit& o = c.unit[u];
+    o.offset = at;
+    o.format = kv::kTfDma0 | kv::kTfBorderColor | kv::kTf2d | fmt << kv::kTfFmtShift | levels << kv::kTfLevelsShift |
+               fixed::log2_floor(w) << kv::kTfLog2UShift | fixed::log2_floor(h) << kv::kTfLog2VShift;
+    o.wrap = ws | wt << 8 | kv::kWrapEdge << 16;
+    o.enable = kv::kTeEnable | lod_fixed(max_lod) << kv::kTeMaxLodShift | lod_fixed(min_lod) << kv::kTeMinLodShift;
+    uint32_t minf = tnl::min_filter(sm) == abi::PipeFilter::kLinear ? kv::kFilterLinear : kv::kFilterNearest;
+    if (mip) minf += sm.mip == abi::PipeMipFilter::kNearest ? 2 : 4;
+    const uint32_t magf = sm.mag == abi::PipeFilter::kLinear ? kv::kFilterLinear : kv::kFilterNearest;
+    const int32_t bias = fm::iround(fm::clamp(sm.lod_bias, -16.0f, 15.99f) * 256.0f);
+    o.filter = (static_cast<uint32_t>(bias) & kv::kTfiBiasMask) | kv::kTfiKernel | minf << kv::kTfiMinShift | magf << kv::kTfiMagShift;
+    const float* bc = sm.border;
+    const float border[4] = {bc[0], bc[1], bc[2], t.fmt == PipeFmt::kB5G6R5Unorm ? 1.0f : bc[3]};
+    o.border = fixed::pack_constant(border);
+    c.shader_op |= kv::kShaderTexture2d << 5 * u;
+    return true;
+}
+
+bool target(RivaDev* d, const pipe::Surface& cs, const pipe::State& st, bool want_z, Ctx& c) {
+    const FbDev* dev = &d->base;
+    const uint32_t cfmt = rt_code(cs.fmt);
+    if (!cfmt || !place_of(d, cs, c.color) || cs.width > kMaxCoord || cs.height > kMaxCoord)
+        return pipe_decline(*dev, "riva kelvin: colour target", static_cast<uint32_t>(cs.fmt));
+    const uint32_t cpp = pipe::fmt_info(cs.fmt).bytes;
+    const PipeFmt zf = cpp == 4 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm;
+    c.zeta = c.color;
+    c.zmax = zf == PipeFmt::kZ16Unorm ? 65535.0f : 16777215.0f;
+    bool zs = false;
+    if (want_z) {
+        if (st.zs.fmt != zf) {
+            note(dev, "depth buffer of another size than the colour pixels");
+        } else if (!place_of(d, st.zs, c.zeta) || c.zeta.swz != c.color.swz || st.zs.width < cs.width || st.zs.height < cs.height ||
+                   (c.zeta.swz && (c.zeta.log2w != c.color.log2w || c.zeta.log2h != c.color.log2h))) {
+            return pipe_decline(*dev, "riva kelvin: depth target");
+        } else if (d->hierz_off && (cs.width > kv::kHierzMaxW || cs.height > kv::kHierzMaxH)) {
+            return pipe_decline(*dev, "riva kelvin: depth target beyond the hierarchical depth buffer");
+        } else {
+            zs = true;
+            c.hierz_pitch = fixed::align_to(cs.width, 128);
+        }
+    }
+    if (!zs) c.zeta = c.color;
+    c.rt[2] = (c.color.swz ? kv::kRtSwizzled | c.color.log2w << kv::kRtLog2WShift | c.color.log2h << kv::kRtLog2HShift : kv::kRtLinear) | cfmt |
+              (zf == PipeFmt::kZ16Unorm ? kv::kRtZ16 : kv::kRtZ24S8);
+    c.rt[3] = c.zeta.pitch << 16 | c.color.pitch, c.rt[4] = c.color.off, c.rt[5] = c.zeta.off;
+    c.clip_h = (cs.width - 1) << 16, c.clip_v = (cs.height - 1) << 16;
+    pipe::Rect r;
+    if (!fixed::clip_rect(st, cs.width, cs.height, r)) c.none = true;
+    c.rt[0] = r.w << 16 | r.x, c.rt[1] = r.h << 16 | r.y;
+    return true;
+}
+
+bool build(RivaDev* d, const pipe::State& st, Ctx& c) {
+    const FbDev* dev = &d->base;
+    c = {};
+    if (!st.ncolor || !st.color[0].valid()) return pipe_decline(*dev, "riva kelvin: no colour target");
+    const pipe::Surface& cs = st.color[0];
+    const pipe::Fixed& f = *st.ff;
+    const bool want_z = st.zs.valid() && (st.ds.depth_test || st.ds.stencil);
+    if (!target(d, cs, st, want_z, c)) return false;
+    const bool zs = want_z && st.zs.fmt == (pipe::fmt_info(cs.fmt).bytes == 4 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm);
+
+    // Alpha test, blending, depth and stencil in GL terms
+    const pipe::Blend& b = st.blend[0];
+    const bool test_z = zs && st.ds.depth_test;
+    c.enables[0] = f.alpha_func != PipeCompare::kAlways;
+    c.raster[0] = kv::kGlNever + static_cast<uint32_t>(f.alpha_func), c.raster[1] = fixed::unorm8(f.alpha_ref);
+    c.raster[2] = 1, c.raster[3] = 0, c.raster[5] = kv::kBlendAdd;
+    if (b.logic) {
+        c.logic[0] = 1, c.logic[1] = 0x1500 + static_cast<uint32_t>(b.logic_op);
+    } else if (b.enable) {
+        if (b.src_a != b.src_rgb || b.dst_a != b.dst_rgb || b.eq_a != b.eq_rgb) note(dev, "separate alpha blending");
+        const bool src_ok = kSrcFactors & bit(b.src_rgb), dst_ok = kBlendFactors & bit(b.dst_rgb);
+        if (!src_ok || !dst_ok) note(dev, "blend factor");
+        c.enables[1] = 1;
+        c.raster[2] = src_ok ? blend_code(b.src_rgb) : 1u, c.raster[3] = dst_ok ? blend_code(b.dst_rgb) : 0u;
+        c.raster[4] = fixed::pack_constant(st.blend_color);
+        c.raster[5] = static_cast<uint32_t>(b.eq_rgb) < 5 ? kBlendEqs[static_cast<uint32_t>(b.eq_rgb)] : kv::kBlendAdd;
+    }
+    if (!b.logic) c.logic[1] = kv::kLogicCopy;
+    c.enables[3] = test_z;
+    c.raster[6] = kv::kGlNever + static_cast<uint32_t>(test_z ? st.ds.depth_func : PipeCompare::kAlways);
+    const uint32_t m = b.color_mask;
+    c.raster[7] = (m & 1u ? 1u << 16 : 0u) | (m & 2u ? 1u << 8 : 0u) | (m & 4u ? 1u : 0u) | (m & 8u ? 1u << 24 : 0u);
+    c.raster[8] = test_z && st.ds.depth_write;
+    c.raster[9] = 0xff, c.raster[10] = kv::kGlNever + static_cast<uint32_t>(PipeCompare::kAlways), c.raster[12] = 0xff;
+    c.raster[13] = c.raster[14] = c.raster[15] = kv::kStencilKeep;
+    if (zs && st.ds.stencil) {
+        if (st.zs.fmt != PipeFmt::kZ24UnormS8Uint) {
+            note(dev, "stencil");
+        } else {
+            const pipe::Stencil& s = st.ds.front;
+            c.stencil_en = 1;
+            c.raster[9] = s.writemask & 0xffu, c.raster[10] = kv::kGlNever + static_cast<uint32_t>(s.func), c.raster[11] = s.ref & 0xffu, c.raster[12] = s.mask & 0xffu;
+            c.raster[13] = kStencilOps[static_cast<uint32_t>(s.fail) & 7u], c.raster[14] = kStencilOps[static_cast<uint32_t>(s.zfail) & 7u];
+            c.raster[15] = kStencilOps[static_cast<uint32_t>(s.zpass) & 7u];
+        }
+    }
+    if (st.rs.flags & abi::kPipeRsPolyStipple) { // rows of the pattern by memory row
+        c.stipple_en = 1;
+        const bool flip = st.rs.flags & abi::kPipeRsFragCoordLowerLeft;
+        for (uint32_t r = 0; r < 32; ++r) c.stipple[r] = st.rs.poly_stipple[(flip ? cs.height - 1 - r : r) & 31u];
+    }
+
+    // Fog by the factor the T&L layer computed: the coordinate 1 - f with the linear coefficients {2, -1}
+    c.fog_on = f.fog != abi::PipeFog::kOff;
+    const float fc[4] = {f.fog_color[2], f.fog_color[1], f.fog_color[0], 1.0f}; // R in the low byte
+    c.fog[0] = kv::kFogLinearSigned, c.fog[1] = kv::kFogCoordFog, c.fog[2] = c.fog_on, c.fog[3] = fixed::pack_constant(fc);
+    c.fog_k[0] = 2.0f, c.fog_k[1] = -1.0f;
+
+    // Units with a texture: one combiner stage each, a stage that passes the colour on for those between
+    const uint32_t units = tnl::tex_units(st);
+    if (units & ~((1u << kv::kUnits) - 1u)) note(dev, "texture units");
+    c.units = units & ((1u << kv::kUnits) - 1u);
+    for (uint32_t u = 0; u < kv::kUnits; ++u)
+        if ((c.units >> u & 1u) && !texture(d, c, u, st.tex[1][u])) return false;
+    combiners(dev, f, c.units, pipe::color_sum(f), c);
+    return true;
+}
+
+void emit_target(RivaDev* d, const Ctx& c) {
+    kn(d, kv::kRtHoriz, c.rt, 6);
+    k1(d, kv::kClipHoriz, c.clip_h), k1(d, kv::kClipVert, c.clip_v);
+    if (d->hierz_off) {
+        const uint32_t hz[2] = {c.hierz_pitch ? c.hierz_pitch : fixed::align_to(kv::kHierzMaxW, 128), d->hierz_off};
+        kn(d, kv::kHierzPitch, hz, 2);
+    }
+}
+
+void emit(RivaDev* d, const Ctx& c) {
+    for (uint32_t u = 0; u < kv::kUnits; ++u)
+        if (c.unit[u].tail_len) { // the engine is idle before the CPU touches what a draw may still sample
+            riva_wait_idle(&d->base);
+            uint8_t buf[kTailBytes];
+            vram_bytes(d, c.unit[u].tail_src, buf, c.unit[u].tail_len, false);
+            vram_bytes(d, c.unit[u].offset, buf, c.unit[u].tail_len, true);
+        }
+    emit_target(d, c);
+    kn(d, kv::kAlphaFuncEnable, c.enables, 5);
+    k1(d, kv::kStencilEnable, c.stencil_en);
+    kn(d, kv::kAlphaFunc, c.raster, 16);
+    kn(d, kv::kLogicOpEnable, c.logic, 2);
+    k1(d, kv::kPolyStippleEnable, c.stipple_en);
+    if (c.stipple_en) kn(d, kv::kPolyStipple, c.stipple, 32);
+    kn(d, kv::kFogMode, c.fog, 4);
+    const uint32_t k[3] = {fbits(c.fog_k[0]), fbits(c.fog_k[1]), fbits(c.fog_k[2])};
+    kn(d, kv::kFogCoeff, k, 3);
+    for (uint32_t u = 0; u < kv::kUnits; ++u) {
+        const Unit& o = c.unit[u];
+        if (!(c.units >> u & 1u)) {
+            k1(d, kv::tex_enable(u), 0);
+            continue;
+        }
+        const uint32_t w[4] = {o.offset, o.format, o.wrap, o.enable};
+        kn(d, kv::tex_offset(u), w, 4);
+        k1(d, kv::tex_filter(u), o.filter), k1(d, kv::tex_border(u), o.border);
+    }
+    k1(d, kv::kTexShaderOp, c.shader_op);
+    kn(d, kv::kRcInAlpha, c.rc_in_a, kv::kMaxCombiners);
+    kn(d, kv::kRcFinal0, c.rc_final, 2);
+    kn(d, kv::kRcConstColor0, c.rc_const, kv::kMaxCombiners);
+    kn(d, kv::kRcOutAlpha, c.rc_out_a, kv::kMaxCombiners);
+    kn(d, kv::kRcInRgb, c.rc_in_rgb, kv::kMaxCombiners);
+    kn(d, kv::kRcOutRgb, c.rc_out_rgb, kv::kMaxCombiners);
+    k1(d, kv::kRcEnable, c.rc_enable);
+}
+
+// Window positions times w through the identity: the engine divides and interpolates with w
+void draw(RivaDev* d, const Ctx& c, const tnl::Batch& b) {
+    k1(d, kv::kBeginEnd, kv::kBeginTriangles);
+    const uint32_t tris = b.verts / 3;
+    for (uint32_t i = 0; i < 3 * tris; ++i) {
+        const tnl::Vertex& v = b.vertex(i);
+        const uint32_t a = v.argb, s = v.spec;
+        k1(d, kv::kVtxCol4i, (a & 0xff00ff00u) | (a >> 16 & 0xffu) | (a & 0xffu) << 16);
+        k1(d, kv::kVtxCol23i, (s >> 16 & 0xffu) | (s & 0xff00u) | (s & 0xffu) << 16);
+        for (uint32_t u = 0; u < kv::kUnits; ++u)
+            if (c.units >> u & 1u) {
+                uint32_t q[4] = {0, 0, 0, fbits(1.0f)};
+                if (u < b.units) {
+                    const float* t = b.tex(i, u);
+                    for (uint32_t k = 0; k < 4; ++k) q[k] = fbits(t[k]);
+                }
+                kn(d, kv::vtx_tex4f(u), q, 4);
+            }
+        if (c.fog_on) k1(d, kv::kVtxFog1f, fbits(1.0f - static_cast<float>(s >> 24) / 255.0f));
+        const float w = v.rhw > 0.0f ? 1.0f / v.rhw : 65536.0f;
+        const uint32_t p[4] = {fbits(v.x * w), fbits(v.y * w), fbits(fm::clamp(v.z, 0.0f, 1.0f) * c.zmax * w), fbits(w)};
+        kn(d, kv::kVtxPos4f, p, 4);
+    }
+    k1(d, kv::kBeginEnd, kv::kBeginStop);
+    d->triangles += tris;
+}
+
+bool kelvin_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+    RivaDev* d = dev_of(self);
+    if (d->dead) return pipe_decline(*self, "riva: engine locked up");
+    Ctx c;
+    if (!build(d, st, c)) return false;
+    if (c.none || b.verts < 3) return true;
+    emit(d, c);
+    draw(d, c, b);
+    push_kick(d);
+    return true;
+}
+
+// Stencil under a write mask by two triangles that replace it; colour and depth stay
+bool masked_stencil(RivaDev* d, const pipe::State& st, const pipe::Clear& clr) {
+    pipe::Fixed f{};
+    pipe::State s = st;
+    s.ff = &f, s.ds = {}, s.blend[0] = {}, s.blend[0].color_mask = 0, s.rs.flags = 0;
+    s.ds.stencil = true, s.ds.front.func = PipeCompare::kAlways, s.ds.front.ref = clr.stencil, s.ds.front.mask = 0xff;
+    s.ds.front.fail = s.ds.front.zfail = s.ds.front.zpass = abi::PipeStencilOp::kReplace, s.ds.front.writemask = st.ds.front.writemask;
+    for (auto& u : s.tex[1]) u = {};
+    Ctx c;
+    if (!build(d, s, c)) return false;
+    if (c.none) return true;
+    const float w = static_cast<float>(st.color[0].width), h = static_cast<float>(st.color[0].height);
+    float data[6 * 6];
+    static constexpr uint8_t kCorner[6] = {0, 1, 2, 2, 1, 3};
+    for (uint32_t i = 0; i < 6; ++i) {
+        const tnl::Vertex vx = {kCorner[i] & 1 ? w : 0.0f, kCorner[i] & 2 ? h : 0.0f, 0.0f, 1.0f, 0xff000000u, 0xff000000u};
+        __builtin_memcpy(&data[i * 6], &vx, sizeof(vx));
+    }
+    tnl::Batch b;
+    b.data = data, b.verts = 6, b.stride = 6;
+    emit(d, c);
+    draw(d, c, b);
+    return true;
+}
+
+// CLEAR_BUFFERS within the scissor rectangle: colour channels by the mask, depth, stencil
+bool kelvin_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
+    RivaDev* d = dev_of(self);
+    if (d->dead) return pipe_decline(*self, "riva: engine locked up");
+    const bool all = clr.mask & abi::kPipeClearNoMasks;
+    const bool want_c = (clr.mask & abi::kPipeClearColor) && st.ncolor && st.color[0].valid();
+    const bool want_z = (clr.mask & abi::kPipeClearDepth) && st.zs.valid() && (all || st.ds.depth_write);
+    const uint32_t smask = all ? 0xffu : st.ds.front.writemask & 0xffu;
+    const bool want_s = (clr.mask & abi::kPipeClearStencil) && st.zs.valid() && st.zs.fmt == PipeFmt::kZ24UnormS8Uint && smask;
+    if (!want_c && !want_z && !want_s) return true;
+    // without a colour target, the depth buffer stands in for it and its channels stay
+    pipe::Surface cs = want_c || (st.ncolor && st.color[0].valid()) ? st.color[0] : st.zs;
+    if (!st.ncolor || !st.color[0].valid()) cs.fmt = st.zs.fmt == PipeFmt::kZ16Unorm ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm;
+    Ctx c;
+    if (!target(d, cs, st, want_z || want_s, c)) return false;
+    if (c.none) return true;
+    uint32_t bits = 0;
+    if (want_c) {
+        const uint32_t m = all ? 15u : st.blend[0].color_mask;
+        bits |= (m & 1u ? kv::kClearR : 0u) | (m & 2u ? kv::kClearG : 0u) | (m & 4u ? kv::kClearB : 0u) | (m & 8u ? kv::kClearA : 0u);
+    }
+    uint32_t px = fixed::pack_constant(clr.color);
+    if (cs.fmt == PipeFmt::kB5G6R5Unorm) {
+        auto q = [](float v, float m) { return static_cast<uint32_t>(fm::iround(fm::clamp(v, 0.0f, 1.0f) * m)); };
+        px = q(clr.color[0], 31) << 11 | q(clr.color[1], 63) << 5 | q(clr.color[2], 31);
+    }
+    const bool z16 = st.zs.fmt == PipeFmt::kZ16Unorm;
+    const double z = static_cast<double>(fm::clamp(clr.depth, 0.0f, 1.0f));
+    const uint32_t zv = static_cast<uint32_t>(static_cast<int32_t>(z * (z16 ? 65535.0 : 16777215.0) + 0.5));
+    if (want_z) bits |= kv::kClearZ;
+    if (want_s && smask == 0xff) bits |= kv::kClearStencil;
+    emit_target(d, c);
+    if (bits) {
+        k1(d, kv::kClearValue, px), k1(d, kv::kClearDepthValue, z16 ? zv : zv << 8 | clr.stencil);
+        k1(d, kv::kClearBuffers, bits);
+        ++d->clears_3d;
+    }
+    if (want_s && smask != 0xff) {
+        if (!st.ncolor || !st.color[0].valid()) return pipe_decline(*self, "riva kelvin: masked stencil clear without colour");
+        if (!masked_stencil(d, st, clr)) return false;
+    }
+    push_kick(d);
+    return true;
+}
+
+void kelvin_pipe_caps(FbDev*, abi::PipeCaps& c) {
+    c.level = static_cast<uint32_t>(abi::PipeLevel::kFixed);
+    c.features = abi::kPipeFeatHw;
+    c.max_tex_size = 1u << kMaxTexLog2, c.max_fs_units = kv::kUnits, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
+    c.max_point_size = c.max_line_width = fm::bits(64.0f);
+    c.env_ops = bit(PipeEnvOp::kReplace) | bit(PipeEnvOp::kModulate) | bit(PipeEnvOp::kAdd) | bit(PipeEnvOp::kAddSigned) | bit(PipeEnvOp::kInterpolate) |
+                bit(PipeEnvOp::kSubtract) | bit(PipeEnvOp::kDot3Rgb) | bit(PipeEnvOp::kDot3Rgba);
+    c.blend_src = kSrcFactors, c.blend_dst = kBlendFactors;
+    c.blend_eqs = 0x1f;
+    c.stencil_ops = 0xff;
+    c.tex_wraps = bit(PipeWrap::kRepeat) | bit(PipeWrap::kMirroredRepeat) | bit(PipeWrap::kClampToEdge) | bit(PipeWrap::kClampToBorder) | bit(PipeWrap::kClamp);
+    c.fixed_flags = abi::kPipeFixedColorMask | abi::kPipeFixedCrossbar | abi::kPipeFixedLogicOp | abi::kPipeFixedPolyStipple;
+}
+
+} // namespace
+} // namespace kelvin
+
+uint32_t kelvin_hierz_bytes(const RivaDev* d) {
+    return d->chipset >= 0x25 ? fixed::align_to(kv::kHierzMaxW, 128) * fixed::align_to(kv::kHierzMaxH, 2) : 0u;
+}
+
+// nouveau's nv20_gr_init with the table of contexts and the context of channel 0 its channel setup writes, then the
+// tile regions of PGRAPH as PFB has them (nv20_gr_tile)
+void kelvin_pgraph(RivaDev* d) {
+    using namespace kv;
+    for (uint32_t i = 0; i < kCtxTableBytes; i += 4) kelvin::inst_w(d, kCtxTable + i, 0);
+    kelvin::write_context(d, kGrCtx);
+    kelvin::inst_w(d, kCtxTable, kGrCtx >> 4);
+    wr(d, kGrCtxTable, kCtxTable >> 4);
+    const bool nv20 = d->chipset == 0x20;
+    wr(d, kGrRdiIndex, nv20 ? 0x003d0000 : 0x02c80000);
+    for (uint32_t i = 0; i < (nv20 ? 15u : 32u); ++i) wr(d, kGrRdiData, 0);
+    for (uint32_t i = 0; i < 2000 && rd(d, kGrStatus); ++i) sleep_ms(d, 1);
+    wr(d, kGrIntr, ~0u), wr(d, kGrIntrEn, ~0u);
+    wr(d, kGrDebug0, ~0u), wr(d, kGrDebug0, 0);
+    wr(d, kGrDebug1, 0x00118700), wr(d, kGrDebug3, kDebug3AutoCtx), wr(d, kGrDebug4, 0), wr(d, 0x40009c, 0x40);
+    if (d->chipset >= 0x25) {
+        wr(d, 0x400890, 0x00a8cfff), wr(d, 0x400610, 0x304b1fb6), wr(d, 0x400b80, 0x1cbd3883);
+        wr(d, 0x400b84, 0x44000000), wr(d, 0x400098, 0x40000080), wr(d, 0x400b88, 0xff);
+    } else {
+        wr(d, 0x400880, 0x0008c7df), wr(d, 0x400094, 5), wr(d, 0x400b80, 0x45eae20e), wr(d, 0x400b84, 0x24000000);
+        wr(d, 0x400098, 0x40), kelvin::rdi(d, 0x00e00038, 0x30), kelvin::rdi(d, 0x00e10038, 0x30);
+    }
+    wr(d, 0x4009a0, rd(d, kPfbUnk324)), kelvin::rdi(d, 0x00ea000c, rd(d, kPfbUnk324));
+    wr(d, kGrCtxControl, 0x10000100), wr(d, kGrState, ~0u);
+    wr(d, kGrSurface, rd(d, kGrSurface) & 0x0007ff00u), wr(d, kGrSurface, rd(d, kGrSurface) | 0x00020100u);
+    const uint32_t vramsz = (d->bar1 ? d->bar1 : d->vram) - 1;
+    wr(d, 0x4009a4, rd(d, kPfbCfg0)), wr(d, 0x4009a8, rd(d, kPfbCfg1));
+    kelvin::rdi(d, 0x00ea0000, rd(d, kPfbCfg0)), kelvin::rdi(d, 0x00ea0004, rd(d, kPfbCfg1));
+    wr(d, 0x400820, 0), wr(d, 0x400824, 0), wr(d, 0x400864, vramsz - 1), wr(d, 0x400868, vramsz - 1);
+    wr(d, 0x400b20, 0), wr(d, 0x400b04, ~0u);
+    wr(d, kGrClipMinX, 0), wr(d, kGrClipMinY, 0), wr(d, kGrClipMaxX, 0x7fff), wr(d, kGrClipMaxY, 0x7fff);
+    for (uint32_t i = 0; i < kTileRegions; ++i) {
+        const uint32_t addr = rd(d, kPfbTile + 16 * i), limit = rd(d, kPfbTileLimit + 16 * i), pitch = rd(d, kPfbTileSize + 16 * i);
+        const uint32_t zcomp = rd(d, kPfbZcomp + 4 * i);
+        wr(d, kGrTileLimit20 + 16 * i, limit), wr(d, kGrTileSize20 + 16 * i, pitch), wr(d, kGrTile20 + 16 * i, addr);
+        kelvin::rdi(d, kRdiTileLimit + 4 * i, limit), kelvin::rdi(d, kRdiTileSize + 4 * i, pitch), kelvin::rdi(d, kRdiTile + 4 * i, addr);
+        wr(d, kGrZcomp20 + 4 * i, zcomp), kelvin::rdi(d, kRdiZcomp + 4 * i, zcomp);
+    }
+}
+
+// The 3D state of the channel as nouveau_vieux's nv20_hwctx_init sends it; objects for notifies, fences, queries
+// and vertex buffers the driver has not stay unbound
+void kelvin_channel(RivaDev* d) {
+    using namespace kelvin;
+    const bool nv25 = d->chipset >= 0x25;
+    const uint32_t vram = kHandle + kObjVram;
+    const uint32_t dma[2] = {vram, vram};
+    kn(d, kv::kDmaTex0, dma, 2), kn(d, kv::kDmaColor, dma, 2);
+    const uint32_t zero2[2] = {};
+    kn(d, kv::kRtHoriz, zero2, 2);
+    k1(d, kv::kClipHoriz, 0xfffu << 16), k1(d, kv::kClipVert, 0xfffu << 16);
+    for (uint32_t i = 1; i < kv::kClipWindows; ++i) k1(d, kv::kClipHoriz + 4 * i, 0), k1(d, kv::kClipVert + 4 * i, 0);
+    k1(d, kv::kClipMode, 0);
+    const uint32_t u17e0[3] = {0, 0, fbits(1.0f)};
+    kn(d, kv::kUnk17e0, u17e0, 3);
+    if (nv25) {
+        k1(d, kv::kTexRcomp, kv::kRcompLequal | 0xdb0);
+    } else {
+        k1(d, kv::kUnk1e68, 0x4b800000), k1(d, kv::kTexRcomp, kv::kRcompLequal);
+    }
+    k1(d, kv::kUnk290, 0x10 << 16 | 1), k1(d, kv::kUnk9fc, 0), k1(d, kv::kUnk1d80, 1), k1(d, kv::kUnk9f8, 4);
+    const uint32_t u17ec[3] = {0, fbits(1.0f), 0};
+    kn(d, kv::kUnk17ec, u17ec, 3);
+    if (nv25) k1(d, kv::kUnk1d88, 3), k1(d, kv::kDmaHierz, vram), k1(d, kv::kUnk1ac, vram);
+    k1(d, kv::kUnk1e98, 0), k1(d, kv::kNotify, 0);
+    const uint32_t flip[3] = {0, 1, 2};
+    kn(d, kv::kFlipSetRead, flip, 3);
+    if (nv25) k1(d, kv::kUnk1da4, 0);
+    kn(d, kv::kRtHoriz, zero2, 2);
+    k1(d, kv::kAlphaFuncEnable, 0);
+    const uint32_t alpha[2] = {kv::kGlNever + 7, 0};
+    kn(d, kv::kAlphaFunc, alpha, 2);
+    for (uint32_t u = 0; u < kv::kUnits; ++u) k1(d, kv::tex_enable(u), 0);
+    k1(d, kv::kTexShaderOp, 0), k1(d, kv::kTexShaderCull, 0);
+    const uint32_t rc_in_a[4] = {0x30d410d0, 0, 0, 0}, rc_out[4] = {0x00000c00, 0, 0, 0}, rc_in_rgb[4] = {0x20c400c0, 0, 0, 0};
+    const uint32_t rc_final[2] = {0x130e0300, 0x0c091c80}, rc_const[4] = {0x035125a0, 0, 0x40002000, 0};
+    kn(d, kv::kRcInAlpha, rc_in_a, 4), kn(d, kv::kRcOutRgb, rc_out, 4), k1(d, kv::kRcEnable, 0x00011101);
+    kn(d, kv::kRcFinal0, rc_final, 2), kn(d, kv::kRcOutAlpha, rc_out, 4), kn(d, kv::kRcInRgb, rc_in_rgb, 4);
+    kn(d, kv::kRcColor0, zero2, 2), kn(d, kv::kRcConstColor0, rc_const, 4);
+    k1(d, kv::kMultisample, 0xffff0000), k1(d, kv::kBlendEnable, 0), k1(d, kv::kDitherEnable, 0), k1(d, kv::kStencilEnable, 0);
+    const uint32_t blend[4] = {1, 0, 0, kv::kBlendAdd};
+    kn(d, kv::kBlendSrc, blend, 4);
+    const uint32_t stencil[7] = {0xff, kv::kGlNever + 7, 0, 0xff, kv::kStencilKeep, kv::kStencilKeep, kv::kStencilKeep};
+    kn(d, kv::kStencilMask, stencil, 7);
+    const uint32_t logic[2] = {0, kv::kLogicCopy};
+    kn(d, kv::kLogicOpEnable, logic, 2);
+    k1(d, kv::kUnk17cc, 0);
+    if (nv25) k1(d, kv::kUnk1d84, 1);
+    k1(d, kv::kLightingEnable, 0), k1(d, kv::kLightModel, kv::kLightViewerNonlocal), k1(d, kv::kSeparateSpecular, 0);
+    k1(d, kv::kLightTwoSide, 0), k1(d, kv::kEnabledLights, 0), k1(d, kv::kNormalizeEnable, 0);
+    uint32_t ones[32];
+    for (uint32_t& o : ones) o = ~0u;
+    kn(d, kv::kPolyStipple, ones, 32);
+    const uint32_t zero4[16] = {};
+    kn(d, kv::kPolyOffsetPointEnable, zero4, 3);
+    k1(d, kv::kDepthFunc, kv::kGlNever + 1), k1(d, kv::kDepthWrite, 0), k1(d, kv::kDepthTestEnable, 0);
+    kn(d, kv::kPolyOffsetFactor, zero4, 2);
+    k1(d, kv::kDepthClamp, 1);
+    if (!nv25) k1(d, kv::kUnk1d84, 3);
+    k1(d, kv::kPointSize, nv25 ? fbits(1.0f) : 8);
+    if (nv25) k1(d, kv::kPointParamsEnable, 0), k1(d, kv::kUnka1c, 0x800);
+    else kn(d, kv::kPointParamsEnable, zero4, 2);
+    k1(d, kv::kLineWidth, 8), k1(d, kv::kLineSmoothEnable, 0);
+    const uint32_t poly[2] = {kv::kPolyFill, kv::kPolyFill}, cull[2] = {kv::kCullBack, kv::kFrontCcw};
+    kn(d, kv::kPolyModeFront, poly, 2), kn(d, kv::kCullFace, cull, 2);
+    k1(d, kv::kPolySmoothEnable, 0), k1(d, kv::kCullEnable, 0), k1(d, kv::kShadeModel, kv::kShadeSmooth), k1(d, kv::kPolyStippleEnable, 0);
+    kn(d, kv::kTexGenMode, zero4, 16);
+    const uint32_t fog_k[3] = {fbits(1.5f), fbits(-0.090168f), 0}, fog[2] = {kv::kFogExpSigned, kv::kFogCoordFog};
+    kn(d, kv::kFogCoeff, fog_k, 3), kn(d, kv::kFogMode, fog, 2), kn(d, kv::kFogEnable, zero2, 2);
+    k1(d, kv::kEngine, kv::kEngineFixed);
+    for (uint32_t u = 0; u < kv::kUnits; ++u) k1(d, kv::kTexMatrixEnable + 4 * u, 0);
+    uint32_t attr[4 * 15];
+    const float first[12] = {1, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1, 1};
+    for (uint32_t i = 0; i < 4 * 15; ++i) attr[i] = fbits(i < 12 ? first[i] : i % 4 == 3 ? 1.0f : 0.0f);
+    kn(d, kv::kVtxAttr4f + 16, attr, 4 * 15);
+    k1(d, kv::kEdgeflagEnable, 1), k1(d, kv::kColorMask, 0x00010101), k1(d, kv::kClearValue, 0);
+    const uint32_t range[2] = {0, fbits(16777216.0f)};
+    kn(d, kv::kDepthRangeNear, range, 2);
+    const uint32_t translate[4] = {0, 0, 0, fbits(16777215.0f)}, scale[4] = {0, 0, fbits(16777215.0f * 0.5f), fbits(65535.0f)};
+    kn(d, kv::kViewportTranslate, translate, 4), kn(d, kv::kViewportScale, scale, 4);
+    // the transform of the draws: window positions in, as nouveau_vieux's viewport translation has no w
+    uint32_t identity[16];
+    for (uint32_t i = 0; i < 16; ++i) identity[i] = fbits(i % 5 ? 0.0f : 1.0f);
+    kn(d, kv::kProjection, identity, 16);
+    kn(d, kv::kViewportTranslate, zero4, 4);
+}
+
+void kelvin_pipe(FbDev& b) {
+    b.pipe_caps = kelvin::kelvin_pipe_caps;
+    b.pipe_clear = kelvin::kelvin_pipe_clear, b.draw_tris = kelvin::kelvin_draw_tris;
+}
+
+} // namespace fb::riva
