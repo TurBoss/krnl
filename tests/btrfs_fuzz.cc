@@ -1,7 +1,7 @@
 // Random changes to a real btrfs volume, compared with a model and judged by "btrfs check"; see scripts/test-btrfs.sh
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
-// usage: btrfs_fuzz <image> <directory with the files of the image> <seed> <operations> <largest write> [fill]
+// usage: btrfs_fuzz <image> <directory with the files of the image> <seed> <operations> <largest write> [fill | flood]
 
 #include <algorithm>
 #include <cstdio>
@@ -73,7 +73,7 @@ struct Fuzz {
     };
     std::vector<Open> nameless; // open, but removed
     std::mt19937 random;
-    size_t done = 0, refused = 0, copies = 0;
+    size_t done = 0, refused = 0, copies = 0, groups = 0;
 
     void mount() {
         fs = std::make_unique<btrfs::BtrfsFs>();
@@ -143,6 +143,8 @@ struct Fuzz {
         for (uint8_t& b : data) b = static_cast<uint8_t>(random());
         size_t wrote = 0;
         if (!worked(fs->write_file(n, from, data.data(), data.size(), &wrote))) return;
+        CHECK(wrote > 0 && wrote <= data.size());
+        data.resize(wrote); // less if free space is in small pieces
         if (content.size() < from + data.size()) content.resize(from + data.size());
         std::memcpy(content.data() + from, data.data(), data.size());
     }
@@ -237,6 +239,27 @@ struct Fuzz {
         std::printf("filled with %zu files\n", made.size());
     }
 
+    // One file as large as it can get, also with the small pieces of free space, and the space back again
+    void flood() {
+        for (size_t before = 0, round = 0; round < 2; ++round) {
+            Bytes content, data(3000000);
+            btrfs::BtrfsInode n{};
+            CHECK(fs->create_entry(fs->root_inode.ino, "flood", 5, 0100644, 0, 0, &n));
+            size_t wrote = 0, less = 0;
+            for (;; content.insert(content.end(), data.begin(), data.begin() + static_cast<long>(wrote)), less += wrote < data.size()) {
+                for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i * 7 + content.size() / 4096);
+                if (!worked(fs->write_file(n, content.size(), data.data(), data.size(), &wrote))) break;
+            }
+            compare(n, content);
+            CHECK(less > 0 && content.size() > disk.data.size() / 8 && (round == 0 || content.size() > before / 10 * 9));
+            before = content.size();
+            judge();
+            CHECK(fs->unlink_entry("flood", 5) && fs->commit_transaction());
+            judge();
+            std::printf("flooded with %zu bytes, %zu short writes\n", before, less);
+        }
+    }
+
     void run(size_t count, size_t largest) {
         const size_t judged = count / 8 + 1;
         for (done = 1; done <= count; ++done) {
@@ -280,9 +303,12 @@ int main(int argc, char** argv) {
     }
     f.random.seed(static_cast<unsigned>(std::atoi(argv[3])));
     f.mount();
+    f.groups = f.fs->chunks.size();
     f.compare_all();
-    if (argc > 6) f.fill();
+    const std::string extra = argc > 6 ? argv[6] : "";
+    if (extra == "fill") f.fill();
     f.run(static_cast<size_t>(std::atoi(argv[4])), static_cast<size_t>(std::atoi(argv[5])));
+    if (extra == "flood") f.flood();
 
     // The files as they should be, for the comparison with what "btrfs restore" finds
     stdfs::remove_all(tree);
@@ -291,6 +317,9 @@ int main(int argc, char** argv) {
     for (const auto& [path, content] : f.files) {
         std::ofstream(tree / path, std::ios::binary).write(reinterpret_cast<const char*>(content.data()), static_cast<std::streamsize>(content.size()));
     }
-    std::printf("%zu operations, %zu refused, %zu files, %zu superblocks spared, levels %u %u %u, generation %llu\n", f.done - 1, f.refused, f.files.size(), f.copies,
-                f.fs->fs_root.level, f.fs->extent_root.level, f.fs->csum_root.level, static_cast<unsigned long long>(f.fs->generation));
+    size_t maps = 0;
+    for (const auto& c : f.fs->chunks) maps += c.free_bitmaps;
+    std::printf("%zu operations, %zu refused, %zu files, %zu superblocks spared, levels %u %u %u, generation %llu, %zu of %zu block groups new, %zu with bitmaps\n",
+                f.done - 1, f.refused, f.files.size(), f.copies, f.fs->fs_root.level, f.fs->extent_root.level, f.fs->csum_root.level,
+                static_cast<unsigned long long>(f.fs->generation), f.fs->chunks.size() - f.groups, f.fs->chunks.size(), maps);
 }

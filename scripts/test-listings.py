@@ -18,7 +18,7 @@ from pathlib import Path
 
 users = importlib.import_module("test-users")
 links = importlib.import_module("test-readonly-links")
-PROGRAMS = ["find", "test", "wc", "sensors", "sleep", "cmp", "sync", "cp", "rmdir", "dd", "grep"]
+PROGRAMS = ["find", "test", "wc", "sensors", "sleep", "cmp", "sync", "cp", "rmdir", "dd", "grep", "du"]
 
 
 # Names beyond ASCII, whose case Linux and the server have to see the same way. The line editor of the shell takes ASCII only.
@@ -79,8 +79,8 @@ def main():
         subprocess.run([users.tool("mkfs.exfat"), exfat], check=True, capture_output=True)
         btrfs = work / "btrfs.img"
         btrfs.touch()
-        os.truncate(btrfs, 128 << 20)
-        subprocess.run([users.tool("mkfs.btrfs"), "-q", "-O", "^free-space-tree,^block-group-tree", btrfs], check=True, capture_output=True)
+        os.truncate(btrfs, 20 << 30)  # sparse: as large as for block groups of the usual size
+        subprocess.run([users.tool("mkfs.btrfs"), "-q", btrfs], check=True, capture_output=True)
         links.fill_with_linux(work, [("exfat", exfat), ("btrfs", btrfs)])
         (tree / "names.sh").write_text(NAMES)
         g = users.Guest(users.make_disk(work / "users", {"root": "secret-root"}), users.free_port(), [fat, iso, exfat, btrfs],
@@ -117,6 +117,10 @@ def main():
             g.check("cp /boot/sh /btrfs/sh && cp /btrfs/sh /btrfs/copy && rm /btrfs/sh && cmp /boot/sh /btrfs/copy", True)
             g.check("echo x | dd of=/btrfs/copy bs=4096 seek=2 conv=notrunc 2> /dev/null; rm /btrfs/many/*17; mv /btrfs/copy /btrfs/many/moved && ls /btrfs/many | wc -l",
                     True, "8")
+            # More data than the block group of a new volume has
+            g.check("mkdir /btrfs/big && cat /boot/sh /boot/sh /boot/sh /boot/sh > /tmp/four && cat /tmp/four /tmp/four > /tmp/big && "
+                    "for i in 0 1 2 3 4 5 6 7 8 9; do cp /tmp/big /btrfs/big/$i || exit 1; done; cmp /tmp/big /btrfs/big/9 && du -s /btrfs/big", True)
+            g.check("cat /btrfs/.ctl", True, "chunks=")
             g.check("sync; for i in fat exfat btrfs; do echo umount /$i > /proc/svc; done", True)
             # 255 bytes: the longest name
             g.check(f"mkdir /tmp/{'d' * 255} && ls -l /tmp | wc -l && test -d /tmp/{'d' * 255} && find /tmp -type d | wc -l", True, "2")
@@ -145,7 +149,7 @@ def main():
             if r.returncode:
                 print(f"FAIL: {program}:\n{r.stdout[-1500:]}{r.stderr[-500:]}")
         found = set(re.findall(r"^look: (.+)$", links.fill_with_linux(work, [("exfat", exfat), ("btrfs", btrfs)], "look"), re.M))
-        missing = {"Grüße €/", "ñandú", "ПРИВЕТ", "d/grün €", "a longer name than before", "other/moved/", "many/zz-directory/", "many/moved", "clones/10"} - found
+        missing = {"Grüße €/", "ñandú", "ПРИВЕТ", "d/grün €", "a longer name than before", "other/moved/", "many/zz-directory/", "many/moved", "clones/10", "big/9", "by-linux"} - found
         ok = not missing and "ÉTÉ" not in found and len(found) > users.MANY
         g.passed, g.failed = g.passed + ok, g.failed + (not ok)
         if not ok:

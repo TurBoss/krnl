@@ -24,23 +24,28 @@ one() {
     seq 1 9000 > "$dir/files/sub/fewer"
     echo small > "$dir/files/sub/deeper/small"
     i=0; while [ $i -lt 40 ]; do seq $i 77 $((i * 900)) > "$dir/files/sub/f$i"; i=$((i + 1)); done
-    truncate -s 160M "$dir/img"
+    truncate -s "$size" "$dir/img"
     mkfs.btrfs -q -r "$dir/files" "$@" "$dir/img" > "$dir/log" 2>&1 || { cat "$dir/log"; return 1; }
-    "$work/fuzz" "$dir/img" "$dir/files" "$seed" "$ops" "$largest" $fill > "$dir/log" 2>&1 &&
+    "$work/fuzz" "$dir/img" "$dir/files" "$seed" "$ops" "$largest" $extra > "$dir/log" 2>&1 &&
     btrfs restore "$dir/img" "$dir/got" > "$dir/restore" 2>&1 && diff -r "$dir/files" "$dir/got" > "$dir/diff" ||
         { echo "FAIL: $name"; tail -n 5 "$dir/log"; grep -hvE "^\[|^Opening|^Checking|bytes|^UUID|^file data|referenced" "$dir"/img.log "$dir"/restore "$dir"/diff 2>/dev/null | head -n 20; return 1; }
-    echo "$name: $(tail -n 1 "$dir/log")"
+    echo "$name: $(tail -n 1 "$dir/log") $(grep -h "^fl\|^fill" "$dir/log" | tr "\n" ";")"
 }
 
-old=^free-space-tree,^block-group-tree
-fill=fill
-one mixed "$count" 20000 -M -O $old & pids=$!
-fill=
-one default "$count" 60000 -O $old & pids="$pids $!"
-one compressed "$count" 60000 -O $old --compress zstd & pids="$pids $!"
-one small-nodes "$count" 9000 -n 4096 -O $old --csum xxhash & pids="$pids $!"
-one old-format "$count" 30000 -O "$old,^no-holes,^skinny-metadata" --compress zlib & pids="$pids $!"
-one full "$count" 1000000 -O $old & pids="$pids $!"
+plain=^free-space-tree,^block-group-tree
+pids=
+extra=fill size=40M
+one mixed "$count" 20000 -M & pids="$pids $!"
+size=120M
+one metadata $((count / 4)) 60000 & pids="$pids $!"
+extra= size=160M
+one default "$count" 60000 & pids="$pids $!"
+one plain "$count" 60000 -O $plain & pids="$pids $!"
+one compressed "$count" 60000 -O ^block-group-tree --compress zstd & pids="$pids $!"
+one small-nodes "$count" 9000 -n 4096 --csum xxhash & pids="$pids $!"
+one old-format "$count" 30000 -O "$plain,^no-holes,^skinny-metadata" --compress zlib & pids="$pids $!"
+extra=flood
+one full $((count / 4)) 2000000 & pids="$pids $!"
 failed=0
 for p in $pids; do wait "$p" || failed=1; done
 [ $failed = 0 ] && echo "test-btrfs: passed" || { echo "test-btrfs: FAILED"; exit 1; }

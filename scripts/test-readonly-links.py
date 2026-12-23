@@ -10,6 +10,7 @@ mkfs.hfsplus, mkfs.btrfs, xorriso, a static C library and the kernel of the host
 import importlib
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -48,7 +49,7 @@ def fill_with_linux(work, volumes, action="fill"):
         subprocess.run(["cpio", "-o", "-H", "newc", "--quiet"], input=names.encode(), stdout=out, cwd=root, check=True)
     args = ["qemu-system-x86_64", "-nodefaults", "-display", "none", "-serial", "stdio", "-no-reboot", "-m", "256M", "-smp", "2",
             "-kernel", f"/boot/vmlinuz-{platform.release()}", "-initrd", work / "initramfs.cpio"]
-    line = "console=ttyS0 quiet panic=-1"
+    line = "console=ttyS0 loglevel=5 panic=-1"
     for i, (fstype, image) in enumerate(volumes):
         args += ["-drive", f"file={image},format=raw,if=none,id=v{i}", "-device", f"virtio-blk-pci,drive=v{i}"]
         line += f" {action}=/dev/vd{'abcdef'[i]}:{fstype}"
@@ -57,6 +58,9 @@ def fill_with_linux(work, volumes, action="fill"):
     out = subprocess.run(args + ["-append", line], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60).stdout
     if "fill: done" not in out:
         sys.exit(f"Linux did not {action} the volumes:\n{out[-3000:]}")
+    complaints = re.findall(r"BTRFS (?:warning|error|critical).*", out)
+    if complaints:
+        sys.exit("Linux complains:\n" + "\n".join(complaints[:20]))
     return out
 
 

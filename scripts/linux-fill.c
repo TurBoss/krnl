@@ -46,6 +46,21 @@ static void clone_files(void) {
         else need(ioctl(fd, FICLONE, first) == 0 && close(fd) == 0, name);
     }
     close(first);
+
+    // Free space in many small pieces, for which Linux uses bitmaps
+    char text[4096];
+    memset(text, 'x', sizeof(text));
+    need(mkdir("pieces", 0755) == 0, "pieces");
+    for (int i = 0; i < 400; ++i) {
+        snprintf(name, sizeof(name), "pieces/%03d", i);
+        const int fd = open(name, O_WRONLY | O_CREAT, 0644);
+        need(fd >= 0 && write(fd, text, sizeof(text)) == sizeof(text) && fsync(fd) == 0 && close(fd) == 0, name);
+    }
+    sync();
+    for (int i = 0; i < 400; i += 2) {
+        snprintf(name, sizeof(name), "pieces/%03d", i);
+        need(unlink(name) == 0, name);
+    }
 }
 
 static void fill(const char* type) {
@@ -111,7 +126,10 @@ int main(void) {
             need(chdir("/v") == 0, "chdir");
             char at[PATH_MAX] = ".";
             if (fills) fill(type + 1);
-            else look(at, 1);
+            else {
+                if (strcmp(type + 1, "btrfs") == 0) put("by-linux", "Linux can write, too\n");
+                look(at, 1);
+            }
             need(chdir("/") == 0 && umount("/v") == 0, "umount");
         }
     }

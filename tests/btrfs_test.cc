@@ -345,7 +345,7 @@ void verify_all_trees(btrfs::BtrfsFs& fs, const RamDisk& disk, bool check_dup) {
     size_t nodes = 0;
     verify_tree_recursive(fs, disk, fs.root_tree.bytenr, fs.root_tree.level, check_dup,
                           0x200000ULL, 0x200000ULL, 0x600000ULL, 0x400000ULL, nodes);
-    verify_tree_recursive(fs, disk, fs.chunk_tree_logical, 0, check_dup,
+    verify_tree_recursive(fs, disk, fs.chunk_tree.bytenr, 0, check_dup,
                           0x200000ULL, 0x200000ULL, 0x600000ULL, 0x400000ULL, nodes);
     verify_tree_recursive(fs, disk, fs.fs_root.bytenr, fs.fs_root.level, check_dup,
                           0x200000ULL, 0x200000ULL, 0x600000ULL, 0x400000ULL, nodes);

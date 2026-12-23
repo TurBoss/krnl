@@ -112,14 +112,15 @@ Tests: `scripts/test-luks.sh` (headers and keys on the host, against `cryptsetup
 `mount /dev/blk0p1 /btrfs rw` changes files and directories in the top level tree of a volume on one device. Reading knows zlib and zstd;
 new data is not compressed. A volume is mounted read only, with the reason in the kernel log, if it has
 
-- a free space or block group tree, as `mkfs.btrfs` makes by default: use `mkfs.btrfs -O ^free-space-tree,^block-group-tree`,
-- a snapshot of the top level tree, a log tree to replay, or a feature newer than `no-holes`,
+- a snapshot of the top level tree, or a log tree to replay,
+- a feature newer than `no-holes`, `free-space-tree` and `block-group-tree`, or a free space tree that is marked as not valid,
 - an extent tree without the blocks of the trees. Versions until 2026-12-23 left it so after any change: copy the files from such a volume
   and make a new one.
 
 Each operation ends with a commit. A power cut leaves the volume as of the last commit, and so does an error in a transaction, which also makes
-the mount read only. The service uses the block groups that exist and does not add any: a new volume from `mkfs.btrfs` has 8 MiB for data
-until Linux has written more to it.
+the mount read only. When a block group is full, the service adds another one with the same profile, of up to 1 GiB for data and 256 MiB for
+metadata (1 GiB on more than 50 GiB), but not more than a tenth of the device. It does not remove empty ones; Linux does. Some metadata stays
+reserved, so that files can be removed from a full volume.
 
 `scripts/test-btrfs.sh` changes volumes of several formats at random, for `btrfs check` and `btrfs restore` to judge.
 

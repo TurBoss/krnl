@@ -64,13 +64,23 @@ constexpr uint8_t  kKeyExtentDataRef     = 178u;
 constexpr uint8_t  kKeySharedBlockRef    = 182u;
 constexpr uint8_t  kKeySharedDataRef     = 184u;
 constexpr uint8_t  kKeyBlockGroupItem    = 192u;
+constexpr uint8_t  kKeyFreeSpaceInfo     = 198u;
+constexpr uint8_t  kKeyFreeSpaceExtent   = 199u;
+constexpr uint8_t  kKeyFreeSpaceBitmap   = 200u;
+constexpr uint8_t  kKeyDevExtent         = 204u;
+constexpr uint8_t  kKeyDevItem           = 216u;
 constexpr uint8_t  kKeyChunkItem         = 228u;
 
 constexpr uint64_t kRootTreeObjectId     = 1ULL;
 constexpr uint64_t kExtentTreeObjectId   = 2ULL;
 constexpr uint64_t kChunkTreeObjectId    = 3ULL;
+constexpr uint64_t kDevTreeObjectId      = 4ULL;
 constexpr uint64_t kFsTreeObjectId       = 5ULL;
 constexpr uint64_t kCsumTreeObjectId     = 7ULL;
+constexpr uint64_t kFreeSpaceTreeObjectId = 10ULL;
+constexpr uint64_t kBlockGroupTreeObjectId = 11ULL;
+constexpr uint64_t kDevItemsObjectId     = 1ULL;
+constexpr uint64_t kChunkObjectId        = 256ULL;
 constexpr uint64_t kOrphanObjectId       = 0xFFFFFFFFFFFFFFFBULL; // -5ULL
 constexpr uint64_t kExtentCsumObjectId   = 0xFFFFFFFFFFFFFFF6ULL; // -10ULL
 constexpr uint64_t kFirstFreeObjectId    = 256ULL;
@@ -92,6 +102,8 @@ constexpr uint64_t kExtentFlagTreeBlock  = 1ULL << 1;
 constexpr uint64_t kExtentFlagFullBackref = 1ULL << 8;
 
 constexpr uint64_t kCompatRoFreeSpaceTree  = 1ULL << 0;
+constexpr uint64_t kCompatRoFreeSpaceValid = 1ULL << 1;
+constexpr uint64_t kCompatRoBlockGroupTree = 1ULL << 3;
 constexpr uint64_t kIncompatSkinnyMetadata = 1ULL << 8;
 constexpr uint64_t kIncompatNoHoles        = 1ULL << 9;
 constexpr uint64_t kIncompatWritable       = (1ULL << 10) - 1u; // these and the older ones
@@ -108,7 +120,15 @@ constexpr uint8_t  kFtRegFile            = 1u;
 constexpr uint8_t  kFtDir                = 2u;
 constexpr uint8_t  kFtSymlink            = 7u;
 
+constexpr size_t   kSuperDevItem         = 0xC9u;
+constexpr size_t   kDevItemSize          = 98u;
+constexpr size_t   kDevExtentSize        = 48u;
+constexpr size_t   kFreeBitmapSize       = 256u;
+constexpr uint32_t kFreeSpaceBitmaps     = 1u << 0; // flag of a FREE_SPACE_INFO item
+constexpr uint32_t kStripeLen            = 65536u;
+constexpr uint64_t kChunkUnit            = 1ULL << 20; // block groups are multiples of this, behind the first one of the device
 constexpr size_t   kNodeCacheSlots       = 32u;
+constexpr uint64_t kMostReserved         = 512ULL << 20; // bytes of metadata for a commit, as in Linux
 constexpr uint64_t kSpareNodes           = 128u;  // of metadata, that removing files can still use
 
 // --- Checksums (CRC32C Castagnoli & XXH64) ---
@@ -245,6 +265,10 @@ struct ChunkEntry {
     uint16_t sub_stripes;
     uint32_t first_stripe;
     int64_t  used_change = 0; // in this transaction, not in the extent tree yet
+    uint32_t free_extents = 0; // in the free space tree
+    bool     free_bitmaps = false;
+    bool     free_known = false;
+    bool     free_changed = false; // the item with these is out of date
 };
 
 struct AllocRange {
@@ -310,7 +334,6 @@ struct BtrfsFs {
     uint8_t  fsid[16]{};
     uint8_t  chunk_tree_uuid[16]{};
     uint64_t generation = 0;
-    uint64_t chunk_tree_logical = 0;
     uint64_t total_bytes = 0;
     uint64_t bytes_used = 0;
     uint64_t root_dir_objectid = 0;
@@ -326,6 +349,11 @@ struct BtrfsFs {
     TreeRoot fs_root{};
     TreeRoot extent_root{};
     TreeRoot csum_root{};
+    TreeRoot chunk_tree{}; // the superblock has its root
+    TreeRoot dev_root{};
+    TreeRoot block_group_root{}; // none: in the extent tree
+    TreeRoot free_space_root{};
+    uint64_t full_types = 0; // for which the device has no space for another block group
     BtrfsInode root_inode{};
     uint64_t next_ino = kFirstFreeObjectId + 1ULL;
 
@@ -384,7 +412,7 @@ struct BtrfsFs {
             const uint8_t* sp = data + kChunkHeaderSize + static_cast<size_t>(i) * kStripeSize;
             if (!stripes.push(ChunkStripe{rd_le64(sp), rd_le64(sp + 8)})) return false;
         }
-        return chunks.push(ChunkEntry{logical, length, stripe_len, type, num_stripes, sub_stripes, first, 0});
+        return chunks.push(ChunkEntry{logical, length, stripe_len, type, num_stripes, sub_stripes, first});
     }
 
     ChunkEntry* find_chunk(uint64_t logical) { return const_cast<ChunkEntry*>(static_cast<const BtrfsFs*>(this)->find_chunk(logical)); }
@@ -542,7 +570,7 @@ struct BtrfsFs {
     bool reserve_superblocks() {
         for (size_t ci = 0; ci < chunks.size(); ++ci) {
             const ChunkEntry& c = chunks[ci];
-            if (!can_allocate(c, kBgData | kBgMetadata)) continue;
+            if (!can_allocate(c, kBgData | kBgMetadata | kBgSystem)) continue;
             for (uint16_t i = 0; i < c.num_stripes; ++i) {
                 const uint64_t phys = stripes[c.first_stripe + i].offset;
                 for (const uint64_t super : kSuperblocks) {
@@ -556,8 +584,12 @@ struct BtrfsFs {
     }
 
     // Whether a change can start: one that runs out of space halfway loses the transaction.
+    // A commit can copy all of the trees that describe the space. Without spare nodes, as to remove files, twice that is not needed.
     bool has_room(uint64_t spare = kSpareNodes) const {
-        return !read_only && metadata_free / nodesize >= spare + block_changes.size() + 32u;
+        uint64_t space_trees = extent_root.bytes_used + block_group_root.bytes_used + free_space_root.bytes_used;
+        if (space_trees > kMostReserved) space_trees = kMostReserved;
+        if (spare != 0) space_trees *= 2u;
+        return !read_only && metadata_free / nodesize >= spare + 32u + space_trees / nodesize;
     }
 
     // Reserve a free aligned range inside a chunk matching type_mask (kBgData or kBgMetadata).
@@ -732,7 +764,8 @@ struct BtrfsFs {
     }
 
     bool add_node(TreeRoot& tree, const BtrfsKey& first, uint8_t level, uint64_t* logical) {
-        return alloc_logical(nodesize, nodesize, kBgMetadata, logical) && account_node(tree, *logical, first, level, true);
+        const uint64_t type = tree.objectid == kChunkTreeObjectId ? kBgSystem : kBgMetadata;
+        return alloc_logical(nodesize, nodesize, type, logical) && account_node(tree, *logical, first, level, true);
     }
 
     // Nothing takes the place of a node before the next commit.
@@ -921,12 +954,261 @@ struct BtrfsFs {
 
     // Before a change: what the transaction frees is only available after a commit.
     bool make_room(uint64_t spare = kSpareNodes) {
-        return has_room(spare) || (!read_only && dirty && commit_transaction() && has_room(spare));
+        if (has_room(spare)) return true;
+        if (read_only || (dirty && !commit_transaction())) return false;
+        return has_room(spare) || (add_block_group(kBgMetadata) && has_room(spare));
     }
 
     bool alloc_data(uint64_t len, uint64_t* logical) {
+        if (alloc_logical(len, sectorsize, kBgData, logical)) return true;
+        if (!deferred_frees.empty() && !commit_transaction()) return false;
         return alloc_logical(len, sectorsize, kBgData, logical) ||
-               (!deferred_frees.empty() && commit_transaction() && alloc_logical(len, sectorsize, kBgData, logical));
+               (add_block_group(kBgData) && alloc_logical(len, sectorsize, kBgData, logical));
+    }
+
+    // --- Free Space Tree ---
+
+    // The last item that does not come after a key.
+    bool find_last(const TreeRoot& tree, const BtrfsKey& key, BtrfsKey* out) {
+        uint8_t* const node = node_buf.data();
+        uint64_t at = tree.bytenr;
+        for (uint32_t level = tree.level;; --level) {
+            if (!read_node(at, node) || node[0x64] != level) return false;
+            const size_t entry = level ? kKeyPtrSize : kItemSize;
+            uint32_t lo = 0, hi = rd_le32(node + 0x60);
+            if (hi > (nodesize - kHeaderSize) / entry) return false;
+            while (lo < hi) {
+                const uint32_t mid = (lo + hi) / 2u;
+                if (cmp_key(read_key(node + kHeaderSize + mid * entry), key) <= 0) lo = mid + 1u;
+                else hi = mid;
+            }
+            if (lo == 0) return false;
+            const uint8_t* const found = node + kHeaderSize + (lo - 1u) * entry;
+            if (level == 0) {
+                *out = read_key(found);
+                return true;
+            }
+            at = rd_le64(found + 17);
+        }
+    }
+
+    static constexpr uint8_t kNoData = 0; // for items that are only a key
+
+    bool put_free_extent(uint64_t from, uint64_t to) {
+        return from == to || change_item(free_space_root, BtrfsKey{from, kKeyFreeSpaceExtent, to - from}, &kNoData, 0);
+    }
+
+    uint64_t bitmap_range() const { return uint64_t{kFreeBitmapSize} * 8u * sectorsize; }
+
+    BtrfsKey bitmap_key(const ChunkEntry& c, uint64_t at) const {
+        const uint64_t from = c.logical + (at - c.logical) / bitmap_range() * bitmap_range(), end = c.logical + c.length;
+        return BtrfsKey{from, kKeyFreeSpaceBitmap, end - from < bitmap_range() ? end - from : bitmap_range()};
+    }
+
+    // Whether the sector is free; without an answer the tree is damaged.
+    bool read_free_bit(const ChunkEntry& c, uint64_t at, bool* is_free) {
+        usr::Vec<uint8_t> map;
+        const BtrfsKey key = bitmap_key(c, at);
+        const uint64_t bit = (at - key.objectid) / sectorsize;
+        if (!read_item(free_space_root, key, map) || map.size() <= bit / 8u) return false;
+        *is_free = (map[static_cast<size_t>(bit / 8u)] >> (bit % 8u) & 1u) != 0;
+        return true;
+    }
+
+    bool change_free_bits(const ChunkEntry& c, uint64_t start, uint64_t end, bool freed) {
+        usr::Vec<uint8_t> map;
+        while (start < end) {
+            const BtrfsKey key = bitmap_key(c, start);
+            const uint64_t to = end < key.objectid + key.offset ? end : key.objectid + key.offset;
+            if (!read_item(free_space_root, key, map) || map.size() != (key.offset / sectorsize + 7u) / 8u) return false;
+            for (; start < to; start += sectorsize) {
+                const auto bit = static_cast<size_t>((start - key.objectid) / sectorsize);
+                if (((map[bit / 8u] >> (bit % 8u) & 1u) != 0) == freed) return false;
+                map[bit / 8u] ^= static_cast<uint8_t>(1u << (bit % 8u));
+            }
+            if (!change_item(free_space_root, key, map.data(), static_cast<uint32_t>(map.size()))) return false;
+        }
+        return true;
+    }
+
+    // Bitmaps take less space than many extents. Linux changes the format at the same number.
+    bool use_free_bitmaps(ChunkEntry& c) {
+        const uint64_t end = c.logical + c.length;
+        const uint64_t maps = (c.length + bitmap_range() - 1u) / bitmap_range();
+        if (c.free_bitmaps || c.free_extents <= maps * (kItemSize + kFreeBitmapSize) / kItemSize) return true;
+        usr::Vec<BtrfsKey> free;
+        usr::Vec<uint8_t> map;
+        if (!btree_scan(free_space_root.bytenr, BtrfsKey{c.logical, kKeyFreeSpaceExtent, 0}, BtrfsKey{end - 1u, 255u, ~0ULL},
+                        [&](const BtrfsKey& k, const uint8_t*, size_t) {
+                            if (k.type == kKeyFreeSpaceExtent) (void)free.push(k);
+                            return true;
+                        }) || free.failed()) return false;
+        for (const BtrfsKey& k : free) {
+            if (!remove_item(free_space_root, k)) return false;
+        }
+        for (uint64_t at = c.logical; at < end; at += bitmap_range()) {
+            const BtrfsKey key = bitmap_key(c, at);
+            map.clear();
+            if (!map.resize(static_cast<size_t>((key.offset / sectorsize + 7u) / 8u)) ||
+                !change_item(free_space_root, key, map.data(), static_cast<uint32_t>(map.size()))) return false;
+        }
+        for (const BtrfsKey& k : free) {
+            if (!change_free_bits(c, k.objectid, k.objectid + k.offset, true)) return false;
+        }
+        c.free_bitmaps = c.free_changed = true;
+        return true;
+    }
+
+    // Follows what happens to the extent tree. False if the free space tree does not match it.
+    bool change_free_space(uint64_t start, uint64_t len, bool freed) {
+        if (free_space_root.bytenr == 0) return true;
+        ChunkEntry* const c = find_chunk(start);
+        if (!c || !c->free_known) return false;
+        const uint64_t end = start + len, c_end = c->logical + c->length;
+        bool before = false, after = false; // free space next to it
+        if (end > c_end) return false;
+        if (c->free_bitmaps) {
+            if ((start > c->logical && !read_free_bit(*c, start - sectorsize, &before)) || (end < c_end && !read_free_bit(*c, end, &after)) ||
+                !change_free_bits(*c, start, end, freed)) return false;
+        } else {
+            BtrfsKey left{}, right{};
+            if (!find_last(free_space_root, BtrfsKey{start, kKeyFreeSpaceExtent, ~0ULL}, &left)) return false;
+            const bool is_left = left.type == kKeyFreeSpaceExtent && left.objectid >= c->logical;
+            const uint64_t left_end = left.objectid + left.offset;
+            if (freed) {
+                if (is_left && left_end > start) return false;
+                before = is_left && left_end == start;
+                after = end < c_end && find_last(free_space_root, BtrfsKey{end, kKeyFreeSpaceExtent, ~0ULL}, &right) &&
+                        right.type == kKeyFreeSpaceExtent && right.objectid == end;
+                if ((before && !remove_item(free_space_root, left)) || (after && !remove_item(free_space_root, right)) ||
+                    !put_free_extent(before ? left.objectid : start, after ? right.objectid + right.offset : end)) return false;
+            } else {
+                if (!is_left || left_end < end) return false;
+                before = left.objectid < start;
+                after = left_end > end;
+                if (!remove_item(free_space_root, left) || !put_free_extent(left.objectid, start) || !put_free_extent(end, left_end)) return false;
+            }
+        }
+        const uint32_t beside = uint32_t{before} + uint32_t{after};
+        c->free_extents += freed ? 1u - beside : beside - 1u;
+        c->free_changed = true;
+        return use_free_bitmaps(*c);
+    }
+
+    bool write_free_space_info(ChunkEntry& c) {
+        uint8_t info[8];
+        wr_le32(info, c.free_extents);
+        wr_le32(info + 4, c.free_bitmaps ? kFreeSpaceBitmaps : 0u);
+        c.free_changed = false;
+        return change_item(free_space_root, BtrfsKey{c.logical, kKeyFreeSpaceInfo, c.length}, info, sizeof(info));
+    }
+
+    // --- New Block Groups ---
+
+    // Places of the device for the stripes of a block group, which is smaller if there is no more space.
+    bool find_device_space(uint64_t devid, uint64_t size, uint16_t count, uint64_t* length, usr::Vec<uint64_t>& places) {
+        usr::Vec<AllocRange> holes;
+        uint64_t from = kChunkUnit;
+        auto add_hole = [&](uint64_t to) {
+            if (to >= from + kChunkUnit) (void)holes.push(AllocRange{from, (to - from) & ~(kChunkUnit - 1u)});
+        };
+        bool valid = true;
+        if (!btree_scan(dev_root.bytenr, BtrfsKey{devid, kKeyDevExtent, 0}, BtrfsKey{devid, kKeyDevExtent, ~0ULL},
+                        [&](const BtrfsKey& k, const uint8_t* data, size_t len) {
+                            valid = valid && len >= kDevExtentSize;
+                            if (!valid) return false;
+                            add_hole(k.offset);
+                            const uint64_t end = (k.offset + rd_le64(data + 0x18) + kChunkUnit - 1u) & ~(kChunkUnit - 1u);
+                            if (end > from) from = end;
+                            return true;
+                        }) || !valid) return false;
+        add_hole(size);
+        if (holes.failed()) return false;
+        for (; *length >= kChunkUnit; *length = *length / 2u & ~(kChunkUnit - 1u)) {
+            places.clear();
+            for (const AllocRange& h : holes) {
+                for (uint64_t at = h.start; places.size() < count && at + *length <= h.start + h.len; at += *length) (void)places.push(at);
+            }
+            if (places.size() == count) return true;
+        }
+        return false;
+    }
+
+    // Another block group with the profile of those that exist. It is part of the transaction.
+    bool add_block_group(uint64_t type) {
+        if (read_only || dev_root.bytenr == 0 || (full_types & type) != 0 || !has_room(0)) return false;
+        const ChunkEntry* like = nullptr;
+        uint64_t logical = 0;
+        for (const ChunkEntry& c : chunks) {
+            if (can_allocate(c, type)) like = &c;
+            if (c.logical + c.length > logical) logical = c.logical + c.length;
+        }
+        const uint8_t* const super_dev = sb_raw + kSuperDevItem;
+        const uint64_t devid = rd_le64(super_dev), size = rd_le64(super_dev + 0x08);
+        // As Linux: 1 GiB, 256 MiB of metadata for up to 50 GiB, but not more than a tenth of the device
+        uint64_t length = type == kBgMetadata && size <= (50ULL << 30) ? 256ULL << 20 : 1ULL << 30;
+        if (length > size / 10u) length = size / 10u & ~(kChunkUnit - 1u);
+        if (length < kChunkUnit) length = kChunkUnit;
+        usr::Vec<uint64_t> places;
+        if (!like || !find_device_space(devid, size, like->num_stripes, &length, places)) {
+            full_types |= type;
+            return false;
+        }
+        const uint64_t flags = like->type;
+        const auto count = static_cast<uint16_t>(places.size());
+
+        usr::Vec<uint8_t> chunk;
+        if (!chunk.resize(kChunkHeaderSize + count * kStripeSize)) return false;
+        wr_le64(chunk.data() + 0x00, length);
+        wr_le64(chunk.data() + 0x08, kExtentTreeObjectId);
+        wr_le64(chunk.data() + 0x10, kStripeLen);
+        wr_le64(chunk.data() + 0x18, flags);
+        wr_le32(chunk.data() + 0x20, kStripeLen);
+        wr_le32(chunk.data() + 0x24, kStripeLen);
+        wr_le32(chunk.data() + 0x28, sectorsize);
+        wr_le16(chunk.data() + 0x2C, count);
+        wr_le16(chunk.data() + 0x2E, 1u);
+        uint8_t extent[kDevExtentSize]{};
+        wr_le64(extent + 0x00, kChunkTreeObjectId);
+        wr_le64(extent + 0x08, kChunkObjectId);
+        wr_le64(extent + 0x10, logical);
+        wr_le64(extent + 0x18, length);
+        __builtin_memcpy(extent + 0x20, chunk_tree_uuid, 16);
+        for (uint16_t i = 0; i < count; ++i) {
+            uint8_t* const stripe = chunk.data() + kChunkHeaderSize + i * kStripeSize;
+            wr_le64(stripe, devid);
+            wr_le64(stripe + 0x08, places[i]);
+            __builtin_memcpy(stripe + 0x10, super_dev + 66, 16);
+            if (!change_item(dev_root, BtrfsKey{devid, kKeyDevExtent, places[i]}, extent, sizeof(extent))) return false;
+        }
+
+        const BtrfsKey dev_key{kDevItemsObjectId, kKeyDevItem, devid};
+        usr::Vec<uint8_t> dev;
+        if (!read_item(chunk_tree, dev_key, dev) || dev.size() != kDevItemSize) return abort_changes("no item of the device");
+        wr_le64(dev.data() + 0x10, rd_le64(dev.data() + 0x10) + length * count);
+        __builtin_memcpy(sb_raw + kSuperDevItem, dev.data(), kDevItemSize);
+
+        uint8_t group[kBlockGroupItemSize]{};
+        wr_le64(group + 0x08, kChunkObjectId);
+        wr_le64(group + 0x10, flags);
+        if (!change_item(chunk_tree, dev_key, dev.data(), kDevItemSize) ||
+            !change_item(chunk_tree, BtrfsKey{kChunkObjectId, kKeyChunkItem, logical}, chunk.data(), static_cast<uint32_t>(chunk.size())) ||
+            !change_item(block_group_tree(), BtrfsKey{logical, kKeyBlockGroupItem, length}, group, sizeof(group))) return false;
+        if (!add_chunk(logical, chunk.data(), chunk.size()) || !reserve_superblocks()) return abort_changes("no memory");
+        ChunkEntry& c = chunks.back();
+        if ((flags & kBgMetadata) != 0) metadata_free += free_length(c);
+        if (free_space_root.bytenr != 0) {
+            c.free_known = true;
+            c.free_extents = 1;
+            if (!write_free_space_info(c) || !put_free_extent(logical, logical + length)) return false;
+        }
+        return true;
+    }
+
+    uint64_t free_length(const ChunkEntry& c) const {
+        uint64_t len = c.length;
+        for (size_t i = used_from(c.logical); i < used_extents.size() && used_extents[i].start < c.logical + c.length; ++i) len -= used_extents[i].len;
+        return len;
     }
 
     // --- Extent Data & CSUM Helpers ---
@@ -952,6 +1234,7 @@ struct BtrfsFs {
         wr_le32(item + 0x31, 1u);
         if (!account_data(logical, static_cast<int64_t>(len)) ||
             !change_item(extent_root, BtrfsKey{logical, kKeyExtentItem, len}, item, sizeof(item))) return false;
+        if (!change_free_space(logical, len, false)) return abort_changes("wrong free space tree");
         if (csum_root.bytenr == 0 || data == nullptr) return true;
 
         const uint32_t cs = csum_bytes_for(csum_type);
@@ -1042,6 +1325,7 @@ struct BtrfsFs {
         wr_le64(item.data(), refs);
         if (refs != 0) return change_item(extent_root, key, item.data(), static_cast<uint32_t>(item.size()));
         if (!deferred_frees.push(AllocRange{logical, len}) || !account_data(logical, -static_cast<int64_t>(len))) return abort_changes("cannot free an extent");
+        if (!change_free_space(logical, len, true)) return abort_changes("wrong free space tree");
         return remove_item(extent_root, key) && remove_csums(logical, len);
     }
 
@@ -1067,6 +1351,7 @@ struct BtrfsFs {
 
     bool apply_block_change(const BlockChange& c) {
         const BtrfsKey key = skinny_metadata ? BtrfsKey{c.logical, kKeyMetadataItem, c.level} : BtrfsKey{c.logical, kKeyExtentItem, nodesize};
+        if (!change_free_space(c.logical, nodesize, !c.added)) return false;
         if (!c.added) return remove_item(extent_root, key);
         uint8_t item[kExtentItemHeaderSize + kKeySize + 1u + 9u]{};
         uint32_t size = kExtentItemHeaderSize;
@@ -1083,13 +1368,15 @@ struct BtrfsFs {
         return change_item(extent_root, key, item, size + 9u);
     }
 
+    TreeRoot& block_group_tree() { return block_group_root.bytenr != 0 ? block_group_root : extent_root; }
+
     bool update_block_group(ChunkEntry& c) {
         const BtrfsKey key{c.logical, kKeyBlockGroupItem, c.length};
         usr::Vec<uint8_t> raw;
-        if (!read_item(extent_root, key, raw) || raw.size() < kBlockGroupItemSize) return false;
+        if (!read_item(block_group_tree(), key, raw) || raw.size() < kBlockGroupItemSize) return false;
         wr_le64(raw.data(), rd_le64(raw.data()) + static_cast<uint64_t>(c.used_change));
         c.used_change = 0;
-        return change_item(extent_root, key, raw.data(), static_cast<uint32_t>(raw.size()));
+        return change_item(block_group_tree(), key, raw.data(), static_cast<uint32_t>(raw.size()));
     }
 
     // Each step may change more blocks, but one that is new in this transaction changes in place: this comes to an end.
@@ -1102,11 +1389,16 @@ struct BtrfsFs {
             }
             block_changes.clear();
             for (size_t i = 0; i < chunks.size(); ++i) {
-                if (chunks[i].used_change == 0) continue;
-                if (!update_block_group(chunks[i])) return false;
-                more = true;
+                if (chunks[i].used_change != 0) {
+                    if (!update_block_group(chunks[i])) return false;
+                    more = true;
+                }
+                if (chunks[i].free_changed) {
+                    if (!write_free_space_info(chunks[i])) return false;
+                    more = true;
+                }
             }
-            TreeRoot* const trees[] = {&fs_root, &csum_root, &extent_root};
+            TreeRoot* const trees[] = {&fs_root, &csum_root, &extent_root, &dev_root, &block_group_root, &free_space_root};
             for (TreeRoot* tree : trees) {
                 if (!tree->dirty) continue;
                 if (!write_root_item(*tree)) return false;
@@ -1128,6 +1420,12 @@ struct BtrfsFs {
         wr_le64(sb_raw + 0x50, root_tree.bytenr);
         wr_le64(sb_raw + 0x78, bytes_used);
         sb_raw[0xC6] = root_tree.level;
+        if (chunk_tree.dirty) {
+            wr_le64(sb_raw + 0x58, chunk_tree.bytenr);
+            wr_le64(sb_raw + 0xA4, generation);
+            sb_raw[0xC7] = chunk_tree.level;
+            chunk_tree.dirty = false;
+        }
         for (const uint64_t super : kSuperblocks) {
             if (super + kSuperblockSize > total_bytes) break;
             wr_le64(sb_raw + 0x30, super);
@@ -1870,7 +2168,9 @@ struct BtrfsFs {
             !write_logical(new_logical, wbuf.data(), static_cast<size_t>(ext_len))) {
             if (new_logical != 0) remove_used_range(new_logical);
             if (page_logical != 0) remove_used_range(page_logical);
-            return false;
+            // Free space can be in smaller pieces: write less.
+            const uint64_t half = aligned_start + ((ext_len / 2u + mask) & ~mask);
+            return !read_only && new_logical == 0 && ext_len > sectorsize && write_file(ino, file_off, src, static_cast<size_t>(half - file_off), written_out);
         }
 
         const bool sums = (ino.flags & kInodeNoDataSum) == 0;
@@ -1993,7 +2293,6 @@ struct BtrfsFs {
         --child.nlink;
         child.ctime_sec = now_sec();
         ++child.sequence;
-        static constexpr uint8_t kNoData = 0;
         return write_inode_item(child) &&
                (child.nlink > 0u || fs_put(BtrfsKey{kOrphanObjectId, kKeyOrphanItem, child.ino}, &kNoData, 0));
     }
@@ -2068,7 +2367,7 @@ struct BtrfsFs {
 
     // Collects the space in use. Returns why the volume cannot be written.
     const char* index_extents() {
-        const TreeRoot* const roots[] = {&root_tree, &fs_root, &extent_root, &csum_root};
+        const TreeRoot* const roots[] = {&root_tree, &fs_root, &extent_root, &csum_root, &chunk_tree, &dev_root, &block_group_root, &free_space_root};
         size_t known = 0, expected = 0;
         for (const TreeRoot* t : roots) {
             if (t->bytenr != 0) ++expected;
@@ -2094,12 +2393,22 @@ struct BtrfsFs {
         if (known != expected) return "btrfs: tree blocks missing in the extent tree, see btrfs check; mounting read-only";
         if (shared) return "btrfs: snapshot shares the tree of files; mounting read-only";
         if (!stored || !reserve_superblocks()) return "btrfs: no memory; mounting read-only";
+        if (free_space_root.bytenr != 0) {
+            const bool scanned = btree_scan(free_space_root.bytenr, BtrfsKey{0, 0, 0}, BtrfsKey{~0ULL, 255u, ~0ULL}, [&](const BtrfsKey& k, const uint8_t* data, size_t size) {
+                ChunkEntry* const c = k.type == kKeyFreeSpaceInfo && size >= 8u ? find_chunk(k.objectid) : nullptr;
+                if (!c || c->logical != k.objectid || c->length != k.offset) return true;
+                c->free_extents = rd_le32(data);
+                c->free_bitmaps = (rd_le32(data + 4) & kFreeSpaceBitmaps) != 0;
+                c->free_known = true;
+                return true;
+            });
+            for (const ChunkEntry& c : chunks) {
+                if (!scanned || !c.free_known) return "btrfs: incomplete free space tree; mounting read-only";
+            }
+        }
         for (const ChunkEntry& c : chunks) {
             if (!can_allocate(c, kBgMetadata)) continue;
-            metadata_free += c.length;
-            for (size_t i = used_from(c.logical); i < used_extents.size() && used_extents[i].start < c.logical + c.length; ++i) {
-                metadata_free -= used_extents[i].len;
-            }
+            metadata_free += free_length(c);
         }
         return nullptr;
     }
@@ -2112,7 +2421,8 @@ struct BtrfsFs {
         deferred_frees.clear();
         block_changes.clear();
         metadata_free = 0;
-        root_tree = fs_root = extent_root = csum_root = TreeRoot{};
+        root_tree = fs_root = extent_root = csum_root = chunk_tree = dev_root = block_group_root = free_space_root = TreeRoot{};
+        full_types = 0;
         mounted = false;
         aborted = false;
         read_only = true;
@@ -2124,7 +2434,7 @@ struct BtrfsFs {
         __builtin_memcpy(fsid, sb_raw + 0x20, 16);
         generation = rd_le64(sb_raw + 0x48);
         root_tree.bytenr = rd_le64(sb_raw + 0x50);
-        chunk_tree_logical = rd_le64(sb_raw + 0x58);
+        chunk_tree.bytenr = rd_le64(sb_raw + 0x58);
         total_bytes = rd_le64(sb_raw + 0x70);
         bytes_used = rd_le64(sb_raw + 0x78);
         root_dir_objectid = rd_le64(sb_raw + 0x80);
@@ -2141,6 +2451,8 @@ struct BtrfsFs {
         csum_type = rd_le16(sb_raw + 0xC4);
         root_tree.objectid = kRootTreeObjectId;
         root_tree.level = sb_raw[0xC6];
+        chunk_tree.objectid = kChunkTreeObjectId;
+        chunk_tree.level = sb_raw[0xC7];
         skinny_metadata = (incompat_flags & kIncompatSkinnyMetadata) != 0;
 
         if (sectorsize < 512u || sectorsize > 65536u || (sectorsize & (sectorsize - 1u)) != 0u) return false;
@@ -2170,12 +2482,12 @@ struct BtrfsFs {
         // Read chunk tree header to capture chunk_tree_uuid for CoW node headers.
         {
             uint8_t* croot = level_buf.data();
-            if (!read_node(chunk_tree_logical, croot)) return false;
+            if (!read_node(chunk_tree.bytenr, croot)) return false;
             __builtin_memcpy(chunk_tree_uuid, croot + 0x40, 16);
         }
 
         // Walk Chunk Tree to load all CHUNK_ITEMs.
-        if (!btree_scan(chunk_tree_logical, BtrfsKey{0, 0, 0}, BtrfsKey{~0ULL, 255u, ~0ULL},
+        if (!btree_scan(chunk_tree.bytenr, BtrfsKey{0, 0, 0}, BtrfsKey{~0ULL, 255u, ~0ULL},
                         [&](const BtrfsKey& k, const uint8_t* data, size_t sz) -> bool {
                             if (k.type == kKeyChunkItem) (void)add_chunk(k.offset, data, sz);
                             return true;
@@ -2189,6 +2501,9 @@ struct BtrfsFs {
         fs_root_dirid = dirid ? dirid : kFirstFreeObjectId;
         (void)load_tree_root(kExtentTreeObjectId, extent_root);
         (void)load_tree_root(kCsumTreeObjectId, csum_root);
+        (void)load_tree_root(kDevTreeObjectId, dev_root);
+        if ((compat_ro_flags & kCompatRoBlockGroupTree) != 0) (void)load_tree_root(kBlockGroupTreeObjectId, block_group_root);
+        if ((compat_ro_flags & kCompatRoFreeSpaceTree) != 0) (void)load_tree_root(kFreeSpaceTreeObjectId, free_space_root);
 
         if (!read_inode(fs_root_dirid, &root_inode)) {
             root_inode = BtrfsInode{};
@@ -2207,8 +2522,13 @@ struct BtrfsFs {
             } else if (!verify_csum(csum_type, sb_raw, kSuperblockSize)) {
                 log_msg("btrfs: superblock checksum mismatch; mounting read-only");
                 can_rw = false;
-            } else if (compat_ro_flags != 0) {
-                log_msg("btrfs: compat_ro free-space/block-group tree present; mounting read-only");
+            } else if ((compat_ro_flags & ~(kCompatRoFreeSpaceTree | kCompatRoFreeSpaceValid | kCompatRoBlockGroupTree)) != 0) {
+                log_msg("btrfs: compat_ro feature that is only read; mounting read-only");
+                can_rw = false;
+            } else if (((compat_ro_flags & kCompatRoFreeSpaceTree) != 0) != (free_space_root.bytenr != 0) ||
+                       ((compat_ro_flags & kCompatRoFreeSpaceTree) != 0) != ((compat_ro_flags & kCompatRoFreeSpaceValid) != 0) ||
+                       ((compat_ro_flags & kCompatRoBlockGroupTree) != 0) != (block_group_root.bytenr != 0)) {
+                log_msg("btrfs: free space tree or block group tree not valid; mounting read-only");
                 can_rw = false;
             } else if ((incompat_flags & ~kIncompatWritable) != 0) {
                 log_msg("btrfs: feature that is only read; mounting read-only");
