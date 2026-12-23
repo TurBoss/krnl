@@ -63,6 +63,13 @@ bool dp_pick(Display& s, const modes::ModeTiming& m, uint32_t start_rate) {
     return false;
 }
 
+// The driver's request of the display power well, left on (enable sequence step 1, vol 11 p.102: 20 us)
+bool power_well_on(const Device& d) {
+    if ((d.rd(reg::kPwrWellCtl2) & (reg::kPwrWellReq | reg::kPwrWellState)) == (reg::kPwrWellReq | reg::kPwrWellState)) return true;
+    d.rmw(reg::kPwrWellCtl2, 0, reg::kPwrWellReq);
+    return d.wait(reg::kPwrWellCtl2, reg::kPwrWellState, reg::kPwrWellState, 20);
+}
+
 bool clock_used(const Device& d, uint32_t clk) {
     for (uint32_t p = 0; p < 5; ++p)
         if (p != d.disp.port && (d.rd(ddi::port_clk_sel(p)) & ddi::kClkNone) == clk) return true;
@@ -209,6 +216,7 @@ bool bdw_modeset(Device& d, const modes::ModeTiming& m) {
         return d.fail("modeset: primary watermark above the WM_PIPE maximum");
     if (!s.plane_ctl) s.plane_ctl = d.rd(reg::kPlaneCtl + s.pipe);
     const uint32_t buf_keep = d.rd(ddi::buf_ctl(s.port)) & 1u << 16; // port reversal as the firmware set it
+    if (!power_well_on(d)) return d.fail("modeset: display power well did not enable");
     lp_off(d);
     disable(d);
     bool ok = false;

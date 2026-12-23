@@ -118,6 +118,9 @@ inline constexpr uint32_t kTransInterlaceMask = 3u << 21;
 // time 24:16, line time 8:0, 0.125 us), WM_MISC data buffer partitioning 0; SSKPD the memory latencies (vol 11 p.191)
 inline constexpr uint32_t kWmPipe = 0x45100, kWmLp1 = 0x45108, kWmLpSpr1 = 0x45120, kWmLinetime = 0x45270;
 inline constexpr uint32_t kWmMisc = 0x45260, kWmLpEnable = 1u << 31, kSskpd = 0x145d10;
+// HSW/BDW PWR_WELL_CTL2, the driver's request of the display power well (BDW vol 2c p.1198). Registers with Power
+// "off/on" in vol 2c are in it: transcoders A-C, pipes B and C, DP_TP_CTL and AUX of DDI B-E.
+inline constexpr uint32_t kPwrWellCtl2 = 0x45404, kPwrWellReq = 1u << 31, kPwrWellState = 1u << 30;
 
 // BDW panel fitter, one per pipe (vol 2c PF_CTRL): enable, pipe 30:29, medium filter 0
 inline constexpr uint32_t kPfWinPos = 0x68070, kPfWinSize = 0x68074, kPfCtl = 0x68080, kPfPipeStride = 0x800;

@@ -653,6 +653,7 @@ void check_pipe(BdwFw& f, const modes::ModeTiming& t) {
     CHECK(Model::at(reg::kWmPipe) == wm.pipe && Model::at(reg::kWmLinetime) == wm.linetime && wm.lp[0]);
     for (uint32_t i = 0; i < 3; ++i) CHECK(Model::at(reg::kWmLp1 + i * 4) == wm.lp[i]);
     const size_t lp_off = f.at(reg::kWmLp1, ~0u, 0), plane_off = f.at(reg::kPlaneCtl, ~0u, 0);
+    CHECK(Model::at(reg::kPwrWellCtl2) & reg::kPwrWellState);
     const size_t trans_off = f.at(reg::kPipeConf, reg::kTransEnable, 0), func_off = f.at(reg::kDdiFuncCtl, ~0u, 0);
     const size_t buf_off = f.at(ddi::buf_ctl(f.d.disp.port), ddi::kBufEnable, 0);
     const size_t clk_off = f.at(ddi::port_clk_sel(f.d.disp.port), ~0u, ddi::kClkNone);
@@ -713,6 +714,7 @@ void test_modeset_dp() {
     CHECK(Model::at(reg::kDataM1) == ((mn.tu - 1) << 25 | mn.data_m) && Model::at(reg::kDataN1) == mn.data_n);
     CHECK(Model::at(reg::kLinkM1) == mn.link_m && Model::at(reg::kLinkN1) == mn.link_n);
     CHECK((Model::at(ddi::dp_tp_ctl(2)) & ddi::kTpPatMask) == ddi::kTpNormal && (Model::at(ddi::buf_ctl(2)) & (1u << 16 | ddi::kBufEnable)));
+    CHECK(f.at(reg::kPwrWellCtl2, reg::kPwrWellReq, reg::kPwrWellReq) < f.at(reg::kWmLp1, ~0u, 0)); // the power well first
     // the port trains before TRANS_CLK_SEL and the transcoder (vol 11 p.102 step 4 before 5)
     const size_t buf_on = f.at(ddi::buf_ctl(2), ddi::kBufEnable, ddi::kBufEnable);
     CHECK(f.at(ddi::port_clk_sel(2), ~0u, ddi::kClkLcpll810) < buf_on && buf_on < f.at(ddi::trans_clk_sel(0), ~0u, ddi::trans_clk(2)));

@@ -92,6 +92,7 @@ struct Model {
         if (r == reg::kPipeConf || r == reg::kPipeConf + reg::kPipeStride || r == reg::kPipeConf + 2 * reg::kPipeStride ||
             r == reg::kPipeConf + reg::kTransEdp)
             at(r) = (v & ~reg::kTransState) | (v & reg::kTransEnable ? reg::kTransState : 0);
+        if (r == reg::kPwrWellCtl2) at(r) = (v & ~reg::kPwrWellState) | (v & reg::kPwrWellReq ? reg::kPwrWellState : 0);
         if (r >= 0x64000 && r < 0x64500 && (r & 0xff) == 0) at(r) = (v & ~(1u << 7)) | (v & 1u << 31 ? 0 : 1u << 7);
         if (r == reg::kFwMt || r == reg::kFwRender || r == reg::kFwChvRender || r == reg::kFwChvMedia) {
             const uint32_t ack = r == reg::kFwMt ? reg::kFwMtAck : r == reg::kFwRender ? reg::kFwRenderAck : r + 4;
