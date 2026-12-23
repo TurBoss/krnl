@@ -119,6 +119,16 @@ void bl_side(Pb& pb, uint32_t mthd, const CeSurf& s) {
           s.y << 16 | s.x);
 }
 
+// ORIGIN X holds 16 bits: a block-linear origin further right moves the base by whole blocks instead (one GOB wide
+// since GF100, envytools g80-surface.rst), which leaves every texel address as it was.
+CeSurf bl_origin(CeSurf s) {
+    if (s.pitch || s.x <= 0xffff) return s;
+    const uint32_t k = s.x / 64;
+    s.va += uint64_t{k} * (512ull << (s.bh + s.bd));
+    s.x -= k * 64;
+    return s;
+}
+
 } // namespace
 
 bool ce_surf_ok(const CeSurf& s, uint32_t w_bytes, uint32_t h) {
@@ -128,7 +138,8 @@ bool ce_surf_ok(const CeSurf& s, uint32_t w_bytes, uint32_t h) {
            uint64_t{s.y} + h <= s.height && s.z < s.depth;
 }
 
-bool ce_copy(Device& d, const CeSurf& dst, const CeSurf& src, uint32_t w_bytes, uint32_t h) {
+bool ce_copy(Device& d, const CeSurf& dst_in, const CeSurf& src_in, uint32_t w_bytes, uint32_t h) {
+    const CeSurf dst = bl_origin(dst_in), src = bl_origin(src_in);
     if (d.ce_chan < 0 || !ce_surf_ok(dst, w_bytes, h) || !ce_surf_ok(src, w_bytes, h)) return false;
     auto start = [](const CeSurf& s) { return s.pitch ? s.va + uint64_t{s.y} * s.pitch + s.x : s.va; };
     const uint64_t sva = start(src), dva = start(dst);

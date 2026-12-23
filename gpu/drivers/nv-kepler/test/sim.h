@@ -170,6 +170,29 @@ public:
     uint32_t ppc_nr() const { return cfg.chipset == 0xf0 || cfg.chipset == 0xf1 ? 2 : 1; }
     bool gr_class(uint32_t c) const;
 
+    // GR object model (gr_pipe_sim.h)
+    ClassHdr cls3d, clscp, clsi2m, cls2d;
+    QmdHdr qmd;
+    bool gr_hdrs = false;
+    struct I2m {
+        uint64_t va = 0;
+        uint32_t left = 0; // bytes the launch still expects
+    };
+    std::map<uint32_t, I2m> i2m; // per channel
+    uint64_t i2m_bytes = 0;
+    uint32_t i2m_launches = 0, reports = 0, zpass_count = 0;
+    bool zpass = false;
+    std::vector<std::map<uint32_t, uint32_t>> draws; // 3D method state at every END
+    struct Grid {
+        std::vector<uint32_t> qmd;
+        uint64_t va;
+        std::map<uint32_t, std::vector<uint8_t>> cbs; // valid constant buffers as launched
+    };
+    std::vector<Grid> grids;
+    void load_gr_hdrs();
+    void gr_method(uint32_t chid, uint64_t inst, uint32_t cls, std::map<uint32_t, uint32_t>& m, uint32_t mthd, uint32_t data);
+    uint32_t state(uint32_t chid, uint32_t subc, uint32_t mthd) { return chan_state[chid].subc[subc].m[mthd]; } // last written
+
 private:
     struct Subc {
         uint32_t cls = 0;
@@ -351,7 +374,7 @@ inline void Gpu::run_chan(uint32_t chid) {
 inline bool Gpu::method(uint32_t chid, uint64_t inst, uint32_t subc, uint32_t mthd, uint32_t data) {
     Subc& s = chan_state[chid].subc[subc];
     if (mthd < 0x100) return host_method(chid, inst, s, mthd, data);
-    if (gr_class(s.cls)) return error("no model of GR method " + hex(mthd)), true;
+    if (gr_class(s.cls)) return gr_method(chid, inst, s.cls, s.m, mthd, data), true;
     if (s.cls != 0xa0b5) return error("method " + hex(mthd) + " on subchannel without object"), true;
     const ClassMethod* cm = copy.find(mthd);
     if (!cm) return error("cla0b5 has no method " + hex(mthd)), true;
@@ -490,3 +513,4 @@ inline void Gpu::ce_launch(uint64_t inst, Subc& s, uint32_t f) {
 } // namespace sim
 
 #include "gr_sim.h"
+#include "gr_pipe_sim.h"

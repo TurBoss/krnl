@@ -79,6 +79,8 @@ struct Gr {
     int32_t chan = -1; // channel of the GR engine
 };
 
+struct PipeCtx;
+
 struct Device : nv::Gpu {
     const Chip* chip = nullptr;
     Mem vm_pd, bar_inst, bar_pd, userd;
@@ -92,6 +94,7 @@ struct Device : nv::Gpu {
     // Cross-channel order (fifo.cc push_reserve): [t * chans + s] is Chan::work_count of channel s when channel t
     // last waited for it
     gpu::Vec<uint32_t> synced;
+    PipeCtx* pipe = nullptr; // programmable pipeline (pipe.h), after gr_init
 };
 
 inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<nv::Gpu*>(self)); }

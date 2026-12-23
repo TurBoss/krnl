@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "kep.h"
+#include "pipe.h"
+#include "core/mem.h"
 #include "drivers/nv-common/disp_gf119.h"
 #include "drivers/nv-common/pll.h"
 
@@ -102,6 +104,7 @@ FbDev* probe_nv_kepler_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.cpu_heap.reset();
     d.gpu_heap.reset();
     d.engines.clear();
+    if (d.pipe) gpu::destroy(d.pipe), d.pipe = nullptr; // a probe before left its context
     d.chans.clear();
     d.synced.clear();
     d.ce_chan = -1;
@@ -135,7 +138,7 @@ FbDev* probe_nv_kepler_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         ce_hook(d);
         d.status = b.hw_info = "ok";
         // 3D needs the run-time ctxsw microcode and tables; 2D on the copy engine works without them.
-        const bool gr = gr_init_files(d, ring);
+        const bool gr = gr_init_files(d, ring) && pipe_init(d);
         const char* gr_why = d.status;
         // Display takeover is optional: on failure the VBIOS framebuffer stays as adopted.
         const char* disp = nullptr;

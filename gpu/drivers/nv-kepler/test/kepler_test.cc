@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "sim.h"
+#include "check.h"
 #include "drivers/nv-kepler/kep.h"
 #include "drivers/nv-common/vm_gf100.h"
 
@@ -16,22 +17,13 @@
 namespace fb {
 FbDev* probe_nv_kepler_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 }
+void check_pipe(sim::Gpu& g, fb::FbDev* fb, const char* name); // pipe_test.cc
 
 namespace {
 
 sim::Gpu* g_sim = nullptr;
-int g_fail = 0, g_checks = 0;
-
-#define CHECK(c, ...)                                                                                                  \
-    do {                                                                                                               \
-        ++g_checks;                                                                                                    \
-        if (!(c)) {                                                                                                    \
-            ++g_fail;                                                                                                  \
-            std::printf("FAIL %s:%d: %s: ", __FILE__, __LINE__, #c);                                                   \
-            std::printf(__VA_ARGS__);                                                                                  \
-            std::printf("\n");                                                                                         \
-        }                                                                                                              \
-    } while (0)
+using kep_test::g_checks;
+using kep_test::g_fail;
 
 // Device info table words as nouveau gk104_top_parse reads them: ENGINE_TYPE, DATA, ENUM, chained by bit 31.
 struct TopEngine {
@@ -412,6 +404,7 @@ void run_case(const Case& c, uint32_t seed) {
     if (c.fw == Fw::kFiles || c.fw == Fw::kLegacy) check_gr(g, d, c, files);
     check_2d(g, fb, c, seed);
     check_bl(g, fb, c, seed);
+    if (c.fw == Fw::kFiles || c.fw == Fw::kLegacy) check_pipe(g, fb, c.cfg.name);
     for (const auto& e : g.errors) CHECK(false, "%s sim: %s", c.cfg.name, e.c_str());
     g.errors.clear();
     check_lost(g, fb, c);

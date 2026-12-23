@@ -11,7 +11,10 @@ objs="" pids=""
 N=gpu/drivers/nv-common
 for f in $(ls gpu/drivers/nv-kepler/*.cc | grep -v grload.cc) $N/vm_gf100.cc $N/gr_gf100.cc $N/bios.cc $N/init.cc \
     $N/pll.cc $N/ddc.cc $N/disp.cc $N/dpaux.cc $N/disp_gf119.cc $N/disp_gf119_dp.cc gpu/drivers/common/mode.cc \
-    i2c/core/core.cc i2c/core/algo_bit.cc gpu/drivers/nv-kepler/test/host_i2c.cc gpu/drivers/nv-kepler/test/kepler_test.cc; do
+    i2c/core/core.cc i2c/core/algo_bit.cc gpu/drivers/nv-kepler/cg/kep_cg.cc gpu/drivers/nv-kepler/cg/sm35.cc \
+    $(ls gpu/drivers/nv-fermi/cg/*.cc) gpu/core/pipe.cc gpu/core/shader/ir.cc \
+    gpu/drivers/nv-kepler/test/host_i2c.cc gpu/drivers/nv-kepler/test/pipe_test.cc \
+    gpu/drivers/nv-kepler/test/kepler_test.cc; do
     o=$O/$(echo "$f" | tr / _).o
     objs="$objs $o"
     host_stale "$o" || continue

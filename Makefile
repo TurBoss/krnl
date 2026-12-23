@@ -2437,9 +2437,9 @@ NVF_OBJS := $(patsubst %,$(USER_DIR)/fb_nvf_%.o,$(NVF_SRCS)) $(patsubst %,$(USER
 NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-kepler/cg/sm30.h gpu/drivers/nv-kepler/cg/kep_cg.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/pipe_int.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h gpu/drivers/nv-fermi/layout.h \
 	$(NVC_HDRS) user/common/ring_client.h user/common/shm_map.h
 
-NVK_SRCS := driver vm fifo ce gr grfw grload
+NVK_SRCS := driver vm fifo ce gr grfw grload prog pipe compute
 NVK_OBJS := $(patsubst %,$(USER_DIR)/fb_nvk_%.o,$(NVK_SRCS))
-NVK_HDRS := gpu/drivers/nv-kepler/kep.h gpu/drivers/nv-kepler/grfw.h gpu/drivers/nv-common/pushbuf.h gpu/drivers/nv-common/fifo_fence.h $(NVC_HDRS) \
+NVK_HDRS := gpu/drivers/nv-kepler/kep.h gpu/drivers/nv-kepler/grfw.h gpu/drivers/nv-kepler/pipe.h gpu/drivers/nv-kepler/cg/kep_cg.h gpu/drivers/nv-common/pipe_query.h gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-common/pushbuf.h gpu/drivers/nv-common/fifo_fence.h $(NVC_HDRS) \
 	user/common/ring_client.h
 NVK_CG_SRCS := kep_cg sm35
 NVK_OBJS += $(patsubst %,$(USER_DIR)/fb_nvk_cg_%.o,$(NVK_CG_SRCS))
