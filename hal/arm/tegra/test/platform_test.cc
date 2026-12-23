@@ -35,7 +35,6 @@ struct Dev {
     uint64_t phys;
     uint32_t size, irq, node;
     uint32_t clock_khz;
-    uint8_t mac[6];
 };
 
 std::vector<Dev> parse(const std::vector<uint8_t>& blob, Config& cfg, bool& ok) {
@@ -49,9 +48,10 @@ std::vector<Dev> parse(const std::vector<uint8_t>& blob, Config& cfg, bool& ok) 
     for (size_t i = 0; i < n; ++i) {
         expect("device kind", devs[i].kind, abi::kPlatformTegra);
         expect("device has its node", devs[i].fdt_node != 0, 1);
-        out.push_back({devs[i].compat, devs[i].phys, devs[i].size, devs[i].irq, devs[i].fdt_node - 1u, devs[i].clock_khz,
-                       {devs[i].mac[0], devs[i].mac[1], devs[i].mac[2], devs[i].mac[3], devs[i].mac[4], devs[i].mac[5]}});
-        expect("phys tag", uint64_t{devs[i].mac[0]} | uint64_t{devs[i].mac[1]} << 8 | uint64_t{devs[i].mac[2]} << 16 | uint64_t{devs[i].mac[3]} << 24, devs[i].phys);
+        out.push_back({devs[i].compat, devs[i].phys, devs[i].size, devs[i].irq, devs[i].fdt_node - 1u, devs[i].clock_khz});
+        bool mac = false;
+        for (uint8_t b : devs[i].mac) mac |= b != 0;
+        expect("no board data in mac", mac, 0);
     }
     return out;
 }
@@ -85,9 +85,13 @@ void test_ouya_props(const hal::fdt::FdtView& fdt, const std::vector<Dev>& devs)
     expect("ouya hdmi ddc bus", hal::fdt::node_phandle(fdt, hdmi->node, "nvidia,ddc-i2c-bus", nullptr, 0, t) ==
            hal::fdt::Lookup::kOk, 1);
     expect("ouya hdmi ddc bus address", t.reg_phys, 0x7000c700u);
+    const Dev* ddc = find(devs, "nvidia,tegra30-i2c", 0x7000c700u);
+    expect("ouya ddc bus is the exported i2c", ddc && t.node == ddc->node, 1);
     expect("ouya hdmi hpd gpio", hal::fdt::node_phandle(fdt, hdmi->node, "nvidia,hpd-gpio", "#gpio-cells", 0, t) ==
            hal::fdt::Lookup::kOk, 1);
     expect("ouya hdmi hpd gpio controller", t.reg_phys, 0x6000d000u);
+    const Dev* gpio = find(devs, "nvidia,tegra30-gpio", 0x6000d000u);
+    expect("ouya hpd controller is the exported gpio", gpio && t.node == gpio->node, 1);
     expect("ouya hdmi hpd gpio N7, active high", t.cell_count == 2 ? (abi::rd_be32(t.cells) << 8) | abi::rd_be32(t.cells + 4) : 0,
            (13u * 8u + 7u) << 8);
 }
@@ -132,7 +136,6 @@ void test_ouya(const char* path) {
     expect("ouya only the ddc i2c", find(devs, "nvidia,tegra30-i2c", 0x7000d000u) == nullptr, 1);
     const Dev* gpio = find(devs, "nvidia,tegra30-gpio", 0x6000d000u);
     expect("ouya hpd gpio", gpio != nullptr, 1);
-    if (gpio) expect("ouya hpd pin", gpio->mac[4], 13 * 8 + 7), expect("ouya hpd active high, valid", gpio->mac[5], 2);
     for (const Dev& d : devs) expect("ouya device in a 32-bit window", d.phys + d.size <= 0x100000000ull, 1);
     hal::fdt::FdtView fdt;
     (void)hal::fdt::FdtView::parse(reinterpret_cast<uintptr_t>(blob.data()), fdt, blob.size());
@@ -168,7 +171,16 @@ void test_tegra20(const char* path) {
     if (ddc) expect("t20 ddc clock", ddc->clock_khz, 100);
     const Dev* gpio = find(devs, "nvidia,tegra20-gpio", 0x6000d000u);
     expect("t20 hpd gpio", gpio != nullptr, 1);
-    if (gpio) expect("t20 hpd pin", gpio->mac[4], 13 * 8 + 7);
+    const Dev* hdmi = find(devs, "nvidia,tegra20-hdmi", 0x54280000u);
+    expect("t20 hdmi", hdmi != nullptr, 1);
+    if (!hdmi || !gpio) return;
+    hal::fdt::FdtView fdt;
+    (void)hal::fdt::FdtView::parse(reinterpret_cast<uintptr_t>(blob.data()), fdt, blob.size());
+    hal::fdt::PhandleTarget t{};
+    expect("t20 hdmi hpd gpio", hal::fdt::node_phandle(fdt, hdmi->node, "nvidia,hpd-gpio", "#gpio-cells", 0, t) ==
+           hal::fdt::Lookup::kOk, 1);
+    expect("t20 hpd controller is the exported gpio", t.node, gpio->node);
+    expect("t20 hpd pin N7", t.cell_count == 2 ? abi::rd_be32(t.cells) : 0, 13u * 8u + 7u);
 }
 
 // Register model: plain memory plus the side effects the HAL relies on
