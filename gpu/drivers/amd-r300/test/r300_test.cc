@@ -1,6 +1,6 @@
 // Host test of the R300 to R500 driver's fixed-function hooks: the packets and registers it sends to an emulated card
 // give the picture the software pipe draws from the same state and triangles.
-// r300_test [scenes [seed [env rounds [card [card of the environments]]]]]
+// r300_test [scenes [seed [env rounds [card]]]]
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -125,6 +125,9 @@ void open_card(CardKind k) {
     g_rig.bias_below = g_rig.bias_above = 32, g_rig.stipple4 = false, g_rig.subpixel = fb::r300::kSubpixels, g_rig.tiled_color = true;
     g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kB5G5R5A1Unorm, PipeFmt::kB4G4R4A4Unorm};
     g_rig.fragment = fragment;
+    // float24 constants of the R300/R400 (r3xx US_ALU_CONST_R, 16 bits of mantissa) are off by up to 2^-17 below 1, plus
+    // 2^-25 of the float; GL_DOT3 of a constant with itself scales that by up to 4 * 3 * (1/2 + 1/2) = 12
+    g_rig.env_error = g_emu.r500() ? 1e-6 : 12 * (0x1p-17 + 0x1p-25);
     g_rig.scene = [](P::State& st, P::Fixed&) { // borders of 16-bit textures on the steps of their format
         for (P::TexBinding& b : st.tex[1]) {
             const auto f = b.tex.fmt;
@@ -225,7 +228,7 @@ int main(int argc, char** argv) {
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
     test_probe();
-    open_card(argc > 5 ? static_cast<CardKind>(atoi(argv[5])) : kR520), test_env(argc > 3 ? static_cast<uint32_t>(atoi(argv[3])) : 4);
+    for (const CardKind k : {kR300, kR420, kR520}) open_card(k), test_env(argc > 3 ? static_cast<uint32_t>(atoi(argv[3])) : 4);
     test_notes();
     const int only = argc > 4 ? atoi(argv[4]) : -1;
     for (int i = 0; i < kCards; ++i) {
