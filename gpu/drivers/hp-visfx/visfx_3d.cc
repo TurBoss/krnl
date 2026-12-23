@@ -305,8 +305,8 @@ uint32_t stencil_op(PipeStencilOp op, const FbDev* dev) {
     case PipeStencilOp::kIncrSat: return 3;
     case PipeStencilOp::kDecrSat: return 4;
     case PipeStencilOp::kInvert: return 5;
-    case PipeStencilOp::kIncrWrap: fixed::note(dev, "stencil wrap"); return 3;
-    case PipeStencilOp::kDecrWrap: fixed::note(dev, "stencil wrap"); return 4;
+    case PipeStencilOp::kIncrWrap: fixed::note(dev, "stencil operation"); return 3;
+    case PipeStencilOp::kDecrWrap: fixed::note(dev, "stencil operation"); return 4;
     default: return 1;
     }
 }
@@ -382,7 +382,7 @@ bool make_state(VisfxDev* d, const pipe::State& st, Draw& w) {
         if (s.func != k.func || s.fail != k.fail || s.zfail != k.zfail || s.zpass != k.zpass || s.ref != k.ref || s.mask != k.mask || s.writemask != k.writemask)
             fixed::note(dev, "two-sided stencil");
         w.stencil = stencil_op(s.fail, dev) << 28 | stencil_op(s.zfail, dev) << 24 | stencil_op(s.zpass, dev) << 20 |
-                    (static_cast<uint32_t>(s.func) & 7) << 16 | (s.mask & 15u) << 8 | (s.ref & 15u);
+                    (static_cast<uint32_t>(s.func) & 7) << 16 | (s.mask & 15u) << 8 | (s.ref < 15u ? s.ref : 15u); // GL clamps the reference to the planes
     } else {
         w.stencil = 1u << 28 | 1u << 24 | 1u << 20 | 7u << 16 | 15u << 8;
     }
@@ -690,6 +690,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
                   bit(PipeBlendFactor::kDstAlpha) | bit(PipeBlendFactor::kOneMinusDstAlpha) | bit(PipeBlendFactor::kSrcColor) |
                   bit(PipeBlendFactor::kOneMinusSrcColor);
     c.blend_eqs = bit(abi::PipeBlendEq::kAdd);
+    c.stencil_bits = 4; // planes 3..0 of the Z words
     c.stencil_ops = bit(PipeStencilOp::kKeep) | bit(PipeStencilOp::kZero) | bit(PipeStencilOp::kReplace) | bit(PipeStencilOp::kIncrSat) |
                     bit(PipeStencilOp::kDecrSat) | bit(PipeStencilOp::kInvert);
     c.tex_wraps = bit(PipeWrap::kRepeat) | bit(PipeWrap::kClampToEdge) | bit(PipeWrap::kClampToBorder) | bit(PipeWrap::kClamp);
