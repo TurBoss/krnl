@@ -1,0 +1,511 @@
+// Host test of the Devicetree property and phandle lookup of kDevMapDtProp/kDevMapDtPhandle and its user helper,
+// on generated trees, malformed ones and random corruptions of them
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "fake-kernel.h"
+
+#include <map>
+#include <memory>
+#include <random>
+#include <vector>
+
+#include "hal/fdt_lookup.h"
+#include "common/fdt_prop.h"
+
+using hal::fdt::Lookup;
+
+namespace {
+
+// Builds an FDT v17 blob
+struct Builder {
+    std::vector<uint8_t> st;
+    std::string strings;
+    std::map<std::string, uint32_t> names;
+
+    void be32(uint32_t v) {
+        for (int s = 24; s >= 0; s -= 8) st.push_back(static_cast<uint8_t>(v >> s));
+    }
+    void pad() {
+        while (st.size() % 4) st.push_back(0);
+    }
+    uint32_t begin(const std::string& name) {
+        const uint32_t off = static_cast<uint32_t>(st.size());
+        be32(hal::fdt::kTokBeginNode);
+        st.insert(st.end(), name.begin(), name.end());
+        st.push_back(0);
+        pad();
+        return off;
+    }
+    void end() { be32(hal::fdt::kTokEndNode); }
+    uint32_t name_off(const std::string& n) {
+        auto it = names.find(n);
+        if (it != names.end()) return it->second;
+        const uint32_t off = static_cast<uint32_t>(strings.size());
+        strings += n;
+        strings += '\0';
+        return names[n] = off;
+    }
+    void prop(const std::string& name, const std::vector<uint8_t>& v) { prop_raw(name_off(name), v, static_cast<uint32_t>(v.size())); }
+    void prop_raw(uint32_t nameoff, const std::vector<uint8_t>& v, uint32_t len) {
+        be32(hal::fdt::kTokProp);
+        be32(len);
+        be32(nameoff);
+        st.insert(st.end(), v.begin(), v.end());
+        pad();
+    }
+    void cells(const std::string& name, std::initializer_list<uint32_t> c) {
+        std::vector<uint8_t> v;
+        for (uint32_t x : c)
+            for (int s = 24; s >= 0; s -= 8) v.push_back(static_cast<uint8_t>(x >> s));
+        prop(name, v);
+    }
+    void str(const std::string& name, const std::string& s) {
+        std::vector<uint8_t> v(s.begin(), s.end());
+        v.push_back(0);
+        prop(name, v);
+    }
+    std::vector<uint8_t> finish() {
+        be32(hal::fdt::kTokEnd);
+        const uint32_t off_rsv = 40, off_struct = 56, size_struct = static_cast<uint32_t>(st.size());
+        const uint32_t off_strings = off_struct + size_struct, total = off_strings + static_cast<uint32_t>(strings.size());
+        std::vector<uint8_t> b(total);
+        const uint32_t hdr[10] = {hal::fdt::kMagic, total, off_struct, off_strings, off_rsv, 17, 16, 0,
+                                  static_cast<uint32_t>(strings.size()), size_struct};
+        for (int i = 0; i < 10; ++i) abi::wr_be32(b.data() + i * 4, hdr[i]);
+        std::copy(st.begin(), st.end(), b.begin() + off_struct);
+        std::copy(strings.begin(), strings.end(), b.begin() + off_strings);
+        return b;
+    }
+};
+
+// Exact-size heap copy: ASan reports any read past the blob
+struct Blob {
+    std::unique_ptr<uint8_t[]> p;
+    size_t n = 0;
+    explicit Blob(const std::vector<uint8_t>& v) : p(new uint8_t[v.size()]), n(v.size()) { std::copy(v.begin(), v.end(), p.get()); }
+    bool parse(hal::fdt::FdtView& fdt) const { return hal::fdt::FdtView::parse(reinterpret_cast<uintptr_t>(p.get()), fdt, n); }
+};
+
+struct Tree {
+    std::vector<uint8_t> blob;
+    uint32_t root, soc, dc, i2c, gpio, car, a, b, self, nocells, huge;
+};
+
+// A display controller with an I2C bus, a GPIO, clocks and the usual malformations of phandle lists
+Tree make_tree() {
+    Tree t{};
+    Builder f;
+    t.root = f.begin("");
+    f.cells("#address-cells", {1});
+    f.cells("#size-cells", {1});
+    t.soc = f.begin("soc");
+    f.str("compatible", "simple-bus");
+    f.cells("#address-cells", {1});
+    f.cells("#size-cells", {1});
+    f.cells("ranges", {0, 0x50000000, 0x30000000});
+    t.dc = f.begin("dc@4200000");
+    f.str("compatible", "vendor,dc");
+    f.cells("reg", {0x4200000, 0x40000});
+    f.cells("vendor,head", {1});
+    f.prop("vendor,enabled", {});
+    f.cells("vendor,ddc-i2c-bus", {2});
+    f.cells("vendor,hpd-gpio", {3, 111, 0});
+    f.cells("clocks", {4, 27, 4, 179});
+    f.cells("x-gpios", {0, 3, 5, 1});
+    f.cells("missing", {99});
+    f.cells("odd", {3, 1});
+    f.prop("short", {0, 0, 0, 3, 0});
+    f.cells("nocells", {7, 1});
+    f.cells("huge", {8, 1});
+    f.cells("zero", {0});
+    f.end();
+    t.i2c = f.begin("i2c@7000c700");
+    f.cells("reg", {0x2000c700, 0x100});
+    f.cells("phandle", {2});
+    f.end();
+    t.gpio = f.begin("gpio@6000d000");
+    f.cells("reg", {0x1000d000, 0x1000});
+    f.cells("#gpio-cells", {2});
+    f.cells("phandle", {3});
+    f.end();
+    f.end();
+    t.car = f.begin("car@60006000");
+    f.cells("reg", {0x60006000, 0x1000});
+    f.cells("#clock-cells", {1});
+    f.cells("phandle", {4});
+    f.end();
+    // Cycles: a and b refer to each other, self to itself
+    t.a = f.begin("a");
+    f.cells("phandle", {5});
+    f.cells("link", {6});
+    f.end();
+    t.b = f.begin("b");
+    f.cells("phandle", {6});
+    f.cells("link", {5});
+    f.end();
+    t.self = f.begin("self");
+    f.cells("linux,phandle", {9});
+    f.cells("link", {9});
+    f.cells("#link-cells", {0});
+    f.end();
+    t.nocells = f.begin("nocells");
+    f.cells("phandle", {7});
+    f.end();
+    t.huge = f.begin("huge");
+    f.cells("phandle", {8});
+    f.cells("#gpio-cells", {0xFFFFFFFFu});
+    f.end();
+    f.end();
+    t.blob = f.finish();
+    return t;
+}
+
+void expect(bool ok, const char* what, int line) { fake::check(ok, what, line); }
+#define EXPECT(x) expect((x), #x, __LINE__)
+
+std::string prop_str(const hal::fdt::FdtView& fdt, uint32_t node, const char* name, Lookup& rc) {
+    const uint8_t* d = nullptr;
+    uint32_t n = 0;
+    rc = hal::fdt::node_prop(fdt, node, name, d, n);
+    return rc == Lookup::kOk ? std::string(reinterpret_cast<const char*>(d), n) : std::string();
+}
+
+void test_walk_offsets(const Tree& t, const hal::fdt::FdtView& fdt) {
+    std::map<std::string, uint32_t> got;
+    EXPECT(fdt.walk([&](const hal::fdt::Node& n) { got[n.path] = n.offset; }));
+    EXPECT(got["/"] == t.root);
+    EXPECT(got["/soc"] == t.soc);
+    EXPECT(got["/soc/dc@4200000"] == t.dc);
+    EXPECT(got["/car@60006000"] == t.car);
+    EXPECT(got["/huge"] == t.huge);
+}
+
+void test_node_prop(const Tree& t, const hal::fdt::FdtView& fdt) {
+    Lookup rc;
+    EXPECT(prop_str(fdt, t.dc, "compatible", rc) == std::string("vendor,dc\0", 10) && rc == Lookup::kOk);
+    const uint8_t* d = nullptr;
+    uint32_t n = 0;
+    EXPECT(hal::fdt::node_prop(fdt, t.dc, "vendor,head", d, n) == Lookup::kOk && n == 4 && abi::rd_be32(d) == 1);
+    EXPECT(hal::fdt::node_prop(fdt, t.dc, "vendor,enabled", d, n) == Lookup::kOk && n == 0);
+    EXPECT(hal::fdt::node_prop(fdt, t.dc, "vendor,absent", d, n) == Lookup::kNoProp);
+    // A property of a child or a sibling is not one of the node
+    EXPECT(hal::fdt::node_prop(fdt, t.soc, "reg", d, n) == Lookup::kNoProp);
+    EXPECT(hal::fdt::node_prop(fdt, t.dc, "phandle", d, n) == Lookup::kNoProp);
+    // Prefixes and extensions of a name do not match
+    EXPECT(hal::fdt::node_prop(fdt, t.dc, "vendor,hea", d, n) == Lookup::kNoProp);
+    EXPECT(hal::fdt::node_prop(fdt, t.dc, "vendor,headx", d, n) == Lookup::kNoProp);
+    EXPECT(hal::fdt::node_prop(fdt, t.dc, "", d, n) == Lookup::kNoProp);
+    // Node offsets that are no FDT_BEGIN_NODE
+    EXPECT(hal::fdt::node_prop(fdt, t.dc + 4, "reg", d, n) == Lookup::kNoNode);
+    EXPECT(hal::fdt::node_prop(fdt, t.dc + 1, "reg", d, n) == Lookup::kNoNode);
+    EXPECT(hal::fdt::node_prop(fdt, fdt.struct_size(), "reg", d, n) == Lookup::kNoNode);
+    EXPECT(hal::fdt::node_prop(fdt, fdt.struct_size() - 2, "reg", d, n) == Lookup::kNoNode);
+    EXPECT(hal::fdt::node_prop(fdt, 0xFFFFFFFCu, "reg", d, n) == Lookup::kNoNode);
+}
+
+void test_phandle(const Tree& t, const hal::fdt::FdtView& fdt) {
+    hal::fdt::PhandleTarget tg{};
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "vendor,ddc-i2c-bus", nullptr, 0, tg) == Lookup::kOk);
+    EXPECT(tg.node == t.i2c && tg.phandle == 2 && tg.reg_phys == 0x7000c700u && tg.cell_count == 0);
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "vendor,ddc-i2c-bus", nullptr, 1, tg) == Lookup::kNoEntry);
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "vendor,hpd-gpio", "#gpio-cells", 0, tg) == Lookup::kOk);
+    EXPECT(tg.node == t.gpio && tg.reg_phys == 0x6000d000u && tg.cell_count == 2 && abi::rd_be32(tg.cells) == 111 &&
+           abi::rd_be32(tg.cells + 4) == 0);
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "vendor,hpd-gpio", "#gpio-cells", 1, tg) == Lookup::kNoEntry);
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "clocks", "#clock-cells", 1, tg) == Lookup::kOk);
+    EXPECT(tg.node == t.car && tg.reg_phys == 0x60006000u && tg.cell_count == 1 && abi::rd_be32(tg.cells) == 179);
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "clocks", "#clock-cells", 2, tg) == Lookup::kNoEntry);
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "clocks", "#clock-cells", 0xFFFFFFFFu, tg) == Lookup::kNoEntry);
+    // Without the cells name every cell is taken for a phandle: 27 has no node
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "clocks", nullptr, 1, tg) == Lookup::kNoTarget);
+    // A zero phandle is an empty entry of one cell
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "x-gpios", "#gpio-cells", 0, tg) == Lookup::kNoEntry);
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "x-gpios", "#gpio-cells", 1, tg) == Lookup::kOk && tg.node == t.gpio &&
+           abi::rd_be32(tg.cells) == 5 && abi::rd_be32(tg.cells + 4) == 1);
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "zero", nullptr, 0, tg) == Lookup::kNoEntry);
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "missing", nullptr, 0, tg) == Lookup::kNoTarget);
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "absent", nullptr, 0, tg) == Lookup::kNoProp);
+    // Specifier running past the property, length no multiple of a cell, target without or with absurd #cells
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "odd", "#gpio-cells", 0, tg) == Lookup::kMalformed);
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "short", nullptr, 0, tg) == Lookup::kMalformed);
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "nocells", "#gpio-cells", 0, tg) == Lookup::kMalformed);
+    EXPECT(hal::fdt::node_phandle(fdt, t.dc, "huge", "#gpio-cells", 0, tg) == Lookup::kMalformed);
+    // Cycles are only looked up, never followed
+    EXPECT(hal::fdt::node_phandle(fdt, t.a, "link", nullptr, 0, tg) == Lookup::kOk && tg.node == t.b && tg.reg_phys == 0);
+    EXPECT(hal::fdt::node_phandle(fdt, t.b, "link", nullptr, 0, tg) == Lookup::kOk && tg.node == t.a);
+    EXPECT(hal::fdt::node_phandle(fdt, t.self, "link", "#link-cells", 0, tg) == Lookup::kOk && tg.node == t.self);
+}
+
+// The kernel op on top: names, size query, short buffers and the output layout
+struct Out {
+    std::vector<uint8_t> buf;
+    int32_t rc = 0;
+};
+
+Out request(const hal::fdt::FdtView& fdt, uint32_t node, bool phandle, const std::string& names, uint64_t entry,
+            uint32_t len, const std::map<uint32_t, std::pair<uint32_t, uint32_t>>& devs = {}) {
+    Out o;
+    o.buf.assign(len, 0xEE);
+    std::vector<char> n(names.begin(), names.end());
+    n.push_back('\0');
+    o.rc = hal::fdt::dt_request(fdt, node, phandle, n.data(), names.size(), entry, len,
+        [&](size_t at, const void* src, size_t bytes) {
+            if (at > o.buf.size() || bytes > o.buf.size() - at) return false;
+            std::memcpy(o.buf.data() + at, src, bytes);
+            return true;
+        },
+        [&](uint32_t target, abi::DtPhandleTarget& info) {
+            auto it = devs.find(target);
+            if (it != devs.end()) info.dev_index = it->second.first, info.kind = it->second.second;
+        });
+    return o;
+}
+
+void test_request(const Tree& t, const hal::fdt::FdtView& fdt) {
+    using namespace std::string_literals;
+    EXPECT(request(fdt, t.dc, false, "vendor,head", 0, 0).rc == 4);
+    EXPECT(request(fdt, t.dc, false, "vendor,head", 0, 3).rc == abi::kErrTooBig);
+    Out o = request(fdt, t.dc, false, "vendor,head", 0, 8);
+    EXPECT(o.rc == 4 && abi::rd_be32(o.buf.data()) == 1 && o.buf[4] == 0xEE);
+    EXPECT(request(fdt, t.dc, false, "vendor,enabled", 0, 0).rc == 0);
+    EXPECT(request(fdt, t.dc, false, "vendor,absent", 0, 0).rc == abi::kErrNoEnt);
+    EXPECT(request(fdt, t.dc + 4, false, "reg", 0, 0).rc == abi::kErrNotImpl);
+    EXPECT(request(fdt, t.dc, false, "vendor,head\0x"s, 0, 0).rc == abi::kErrInval);
+    EXPECT(request(fdt, t.dc, false, "\0vendor,head"s, 0, 0).rc == abi::kErrInval);
+    EXPECT(request(fdt, t.dc, true, "clocks\0"s, 0, 0).rc == abi::kErrInval);
+    EXPECT(request(fdt, t.dc, true, "clocks\0#clock-cells\0"s, 0, 0).rc == abi::kErrInval);
+    EXPECT(request(fdt, t.dc, true, "clocks\0#clock\0-cells"s, 0, 0).rc == abi::kErrInval);
+    EXPECT(request(fdt, t.dc, true, "clocks\0#clock-cells"s, 1ull << 32, 0).rc == abi::kErrNoEnt);
+    EXPECT(request(fdt, t.dc, true, "odd\0#gpio-cells"s, 0, 0).rc == abi::kErrInval);
+    const uint32_t need = sizeof(abi::DtPhandleTarget) + 4;
+    EXPECT(request(fdt, t.dc, true, "clocks\0#clock-cells"s, 1, 0).rc == static_cast<int32_t>(need));
+    EXPECT(request(fdt, t.dc, true, "clocks\0#clock-cells"s, 1, need - 1).rc == abi::kErrTooBig);
+    o = request(fdt, t.dc, true, "clocks\0#clock-cells"s, 1, need, {{t.car, {3, abi::kPlatformTegra}}});
+    abi::DtPhandleTarget info{};
+    std::memcpy(&info, o.buf.data(), sizeof(info));
+    EXPECT(o.rc == static_cast<int32_t>(need) && info.mmio_phys == 0x60006000u && info.dev_index == 3 &&
+           info.kind == abi::kPlatformTegra && info.phandle == 4 && info.cell_count == 1);
+    uint32_t cell = 0;
+    std::memcpy(&cell, o.buf.data() + sizeof(info), 4);
+    EXPECT(cell == 179);
+    o = request(fdt, t.dc, true, "vendor,ddc-i2c-bus", 0, sizeof(info));
+    std::memcpy(&info, o.buf.data(), sizeof(info));
+    EXPECT(o.rc == static_cast<int32_t>(sizeof(info)) && info.mmio_phys == 0x7000c700u &&
+           info.dev_index == abi::kDtNotPlatform && info.kind == 0 && info.cell_count == 0);
+}
+
+// Malformed trees: no read leaves the blob (ASan), every answer is a status
+void test_malformed() {
+    // Property length near 2^32: the alignment wraps to 0 and the value would pass for the FDT_END_NODE after it
+    for (uint32_t len : {0xFFFFFFFFu, 0xFFFFFFFDu, 0x7FFFFFFFu, 0x1000u}) {
+        Builder f;
+        const uint32_t root = f.begin("");
+        f.cells("first", {1});
+        f.prop_raw(f.name_off("reg"), {0, 0, 0, 2}, len);
+        f.end();
+        Blob b(f.finish());
+        hal::fdt::FdtView fdt;
+        EXPECT(b.parse(fdt));
+        bool reg_seen = false;
+        EXPECT(!fdt.walk([&](const hal::fdt::Node& n) {
+            uint64_t a = 0, sz = 0;
+            reg_seen |= n.reg_data != nullptr;
+            for (size_t i = 0; i < n.reg_count(); ++i) (void)n.get_reg(i, a, sz);
+        }));
+        EXPECT(!reg_seen);
+        const uint8_t* d = nullptr;
+        uint32_t n = 0;
+        EXPECT(hal::fdt::node_prop(fdt, root, "reg", d, n) == Lookup::kMalformed);
+        EXPECT(hal::fdt::node_prop(fdt, root, "first", d, n) == Lookup::kOk);
+    }
+    // Name offset past the strings block, and a name that runs to the end of the block without NUL
+    {
+        Builder f;
+        const uint32_t root = f.begin("");
+        f.prop_raw(0x7FFFFFF0u, {0, 0, 0, 1}, 4);
+        f.end();
+        Blob b(f.finish());
+        hal::fdt::FdtView fdt;
+        EXPECT(b.parse(fdt));
+        const uint8_t* d = nullptr;
+        uint32_t n = 0;
+        EXPECT(hal::fdt::node_prop(fdt, root, "reg", d, n) == Lookup::kMalformed);
+    }
+    {
+        Builder f;
+        const uint32_t root = f.begin("");
+        f.cells("abc", {1});
+        f.end();
+        auto v = f.finish();
+        v.back() = 'x'; // "abc" loses its NUL at the end of the strings block
+        Blob b(v);
+        hal::fdt::FdtView fdt;
+        EXPECT(b.parse(fdt));
+        const uint8_t* d = nullptr;
+        uint32_t n = 0;
+        EXPECT(hal::fdt::node_prop(fdt, root, "abcx", d, n) == Lookup::kNoProp);
+        EXPECT(hal::fdt::node_prop(fdt, root, "abc", d, n) == Lookup::kNoProp);
+    }
+    // Truncated structure block: the header claims less than the tree has
+    {
+        Tree t = make_tree();
+        for (uint32_t cut : {t.dc + 4, t.dc + 20, t.dc + 64, t.i2c}) {
+            auto v = t.blob;
+            abi::wr_be32(v.data() + 36, cut);
+            Blob b(v);
+            hal::fdt::FdtView fdt;
+            if (!b.parse(fdt)) continue;
+            hal::fdt::PhandleTarget tg{};
+            const uint8_t* d = nullptr;
+            uint32_t n = 0;
+            const Lookup rc = hal::fdt::node_prop(fdt, t.dc, "zero", d, n);
+            EXPECT(rc == Lookup::kMalformed || rc == Lookup::kNoNode || (cut >= t.i2c && rc == Lookup::kOk));
+            EXPECT(hal::fdt::node_phandle(fdt, t.dc, "vendor,ddc-i2c-bus", nullptr, 0, tg) != Lookup::kOk || cut >= t.i2c);
+        }
+    }
+    // Strings block overlapping the structure block, unterminated node name at the end of the block
+    {
+        Tree t = make_tree();
+        auto v = t.blob;
+        abi::wr_be32(v.data() + 12, 56 + t.dc);
+        Blob b(v);
+        hal::fdt::FdtView fdt;
+        if (b.parse(fdt)) {
+            const uint8_t* d = nullptr;
+            uint32_t n = 0;
+            (void)hal::fdt::node_prop(fdt, t.dc, "reg", d, n);
+            hal::fdt::PhandleTarget tg{};
+            (void)hal::fdt::node_phandle(fdt, t.dc, "clocks", "#clock-cells", 1, tg);
+        }
+        EXPECT(true);
+    }
+    {
+        Builder f;
+        f.be32(hal::fdt::kTokBeginNode);
+        f.st.insert(f.st.end(), {'a', 'b', 'c', 'd'});
+        auto v = f.finish();
+        v.resize(v.size() - 4); // drop FDT_END
+        abi::wr_be32(v.data() + 4, static_cast<uint32_t>(v.size()));
+        abi::wr_be32(v.data() + 12, static_cast<uint32_t>(v.size()));
+        abi::wr_be32(v.data() + 36, 8);
+        Blob b(v);
+        hal::fdt::FdtView fdt;
+        EXPECT(b.parse(fdt));
+        const uint8_t* d = nullptr;
+        uint32_t n = 0;
+        EXPECT(hal::fdt::node_prop(fdt, 0, "reg", d, n) == Lookup::kMalformed);
+    }
+}
+
+// Random corruption of the tree: every lookup on every node offset must stay inside the blob
+void test_random(uint32_t rounds) {
+    const Tree t = make_tree();
+    const uint32_t nodes[] = {t.root, t.soc, t.dc, t.i2c, t.gpio, t.car, t.a, t.b, t.self, t.nocells, t.huge};
+    const char* props[][2] = {{"clocks", "#clock-cells"}, {"vendor,hpd-gpio", "#gpio-cells"}, {"x-gpios", "#gpio-cells"},
+                              {"link", nullptr}, {"vendor,ddc-i2c-bus", nullptr}, {"huge", "#gpio-cells"}};
+    std::mt19937 rng(12345);
+    uint32_t ok = 0;
+    for (uint32_t r = 0; r < rounds; ++r) {
+        auto v = t.blob;
+        const uint32_t flips = 1 + rng() % 8;
+        for (uint32_t i = 0; i < flips; ++i) {
+            const size_t at = 40 + rng() % (v.size() - 40);
+            switch (rng() % 3) {
+            case 0: v[at] ^= static_cast<uint8_t>(1u << (rng() % 8)); break;
+            case 1: v[at] = static_cast<uint8_t>(rng()); break;
+            default:
+                if (at + 4 <= v.size()) abi::wr_be32(v.data() + (at & ~size_t{3}), rng() % 3 ? rng() : 0xFFFFFFFFu);
+            }
+        }
+        Blob b(v);
+        hal::fdt::FdtView fdt;
+        if (!b.parse(fdt)) continue;
+        (void)fdt.walk([](const hal::fdt::Node& n) {
+            uint64_t a = 0, s = 0;
+            (void)n.get_reg_phys(0, a, s);
+        });
+        for (uint32_t node : nodes) {
+            for (auto& p : props) {
+                hal::fdt::PhandleTarget tg{};
+                for (uint32_t e = 0; e < 3; ++e)
+                    if (hal::fdt::node_phandle(fdt, node, p[0], p[1], e, tg) == Lookup::kOk) ++ok;
+            }
+        }
+    }
+    std::printf("random: %u rounds, %u lookups found a target\n", rounds, ok);
+    EXPECT(ok > 0);
+}
+
+// User helper over the fake kernel, which answers through dt_request like the kernel does
+const hal::fdt::FdtView* g_fdt = nullptr;
+std::vector<std::pair<uint32_t, uint32_t>> g_devs; // fdt node + 1, kind
+uint32_t g_size_queries = 0;
+
+void test_user(const Tree& t, const hal::fdt::FdtView& fdt) {
+    g_fdt = &fdt;
+    g_devs = {{t.dc + 1, abi::kPlatformTegra}, {0, abi::kPlatformTegra}, {t.car + 1, abi::kPlatformTegra}};
+    fake::handler = [](const abi::Sqe& q, int32_t& r) {
+        if (q.opcode != uint8_t(abi::OpCode::kDevMap) ||
+            (q.op_flags != abi::kDevMapDtProp && q.op_flags != abi::kDevMapDtPhandle)) return false;
+        if (q.aux[0] >= g_devs.size()) return r = abi::kErrNoEnt, true;
+        if (q.aux[2] == 0 || q.aux[2] >= abi::kDtNamesMax) return r = abi::kErrInval, true;
+        if (!g_devs[q.aux[0]].first) return r = abi::kErrNotImpl, true;
+        std::vector<char> names(reinterpret_cast<const char*>(q.aux[1]), reinterpret_cast<const char*>(q.aux[1]) + q.aux[2]);
+        names.push_back('\0');
+        g_size_queries += q.len == 0;
+        auto* out = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(q.addr));
+        r = hal::fdt::dt_request(*g_fdt, g_devs[q.aux[0]].first - 1, q.op_flags == abi::kDevMapDtPhandle, names.data(),
+            q.aux[2], q.offset, q.len,
+            [&](size_t at, const void* src, size_t n) { return std::memcpy(out + at, src, n), true; },
+            [](uint32_t node, abi::DtPhandleTarget& info) {
+                for (uint32_t i = 0; i < g_devs.size(); ++i)
+                    if (g_devs[i].first == node + 1) return void(info.dev_index = i), void(info.kind = g_devs[i].second);
+            });
+        return true;
+    };
+    static abi::IoRing ring_store{};
+    usr::ring_init(ring_store);
+    abi::IoRing* ring = &ring_store;
+    usr::Vec<uint8_t> v;
+    EXPECT(usr::dt_prop(*ring, 0, "compatible", v) == 10 && v.size() == 10 && std::memcmp(v.data(), "vendor,dc", 10) == 0);
+    EXPECT(usr::dt_prop(*ring, 0, "vendor,enabled", v) == 0 && v.empty());
+    EXPECT(usr::dt_prop(*ring, 0, "vendor,absent", v) == abi::kErrNoEnt);
+    EXPECT(usr::dt_prop(*ring, 1, "compatible", v) == abi::kErrNotImpl);
+    EXPECT(usr::dt_prop(*ring, 9, "compatible", v) == abi::kErrNoEnt);
+    uint32_t head = 0;
+    EXPECT(usr::dt_prop_u32(*ring, 0, "vendor,head", head) && head == 1);
+    EXPECT(!usr::dt_prop_u32(*ring, 0, "vendor,enabled", head));
+    abi::DtPhandleTarget tg{};
+    usr::Vec<uint32_t> cells;
+    EXPECT(usr::dt_phandle(*ring, 0, "vendor,hpd-gpio", "#gpio-cells", 0, tg, cells) > 0);
+    EXPECT(tg.mmio_phys == 0x6000d000u && tg.dev_index == abi::kDtNotPlatform && cells.size() == 2 && cells[0] == 111);
+    EXPECT(usr::dt_phandle(*ring, 0, "clocks", "#clock-cells", 0, tg, cells) > 0);
+    EXPECT(tg.dev_index == 2 && tg.kind == abi::kPlatformTegra && tg.mmio_phys == 0x60006000u && cells.size() == 1 &&
+           cells[0] == 27);
+    EXPECT(usr::dt_phandle(*ring, 0, "vendor,ddc-i2c-bus", nullptr, 0, tg, cells) > 0);
+    EXPECT(tg.mmio_phys == 0x7000c700u && cells.empty());
+    EXPECT(usr::dt_phandle(*ring, 0, "clocks", "#clock-cells", 5, tg, cells) == abi::kErrNoEnt);
+    // A long property: the helper sizes its buffer from the kernel's answer
+    std::string long_name(abi::kDtNamesMax, 'x');
+    EXPECT(usr::dt_prop(*ring, 0, long_name.c_str(), v) == abi::kErrInval);
+    EXPECT(g_size_queries > 0);
+    fake::handler = nullptr;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const Tree t = make_tree();
+    Blob b(t.blob);
+    hal::fdt::FdtView fdt;
+    EXPECT(b.parse(fdt));
+    test_walk_offsets(t, fdt);
+    test_node_prop(t, fdt);
+    test_phandle(t, fdt);
+    test_request(t, fdt);
+    test_malformed();
+    test_user(t, fdt);
+    test_random(argc > 1 ? static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 0)) : 20000u);
+    return fake::result("fdt_lookup_test");
+}
