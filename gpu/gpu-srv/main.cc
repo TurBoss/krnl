@@ -194,7 +194,6 @@ bool shm_used_by_gem_bo(uint32_t shm_id) {
 }
 uint32_t     g_next_gem_handle = 1u, g_active_crtc_handle = abi::kDrmHandleScanout,
              g_drm_fence_seq = 0u, g_drm_master_pid = 0u;
-gpusrv::FileId g_last_3d_file; // whose k3d state the registers hold
 // Heap bytes of open BOs (VRAM, system memory) and their highest values since the start, for /dev/fb0/ctl
 uint64_t g_bo_bytes[2], g_bo_peak[2];
 
@@ -267,11 +266,6 @@ void allow_client_shm(DrmClientCtx& cctx, uint32_t shm_id) {
     }
 }
 
-uint32_t ns_shader_id(const DrmClientCtx& cctx, uint32_t client_sid) {
-    if (client_sid == 0u) return 0u;
-    return ((cctx.slot_idx + 1u) << 16) | (client_sid & 0xFFFFu);
-}
-
 size_t vram_total(const fb::FbDev* dev) {
     size_t v = dev->vram_bytes ? dev->vram_bytes : dev->fb_bytes;
     if (dev->hw_cursor && v > 16384u) v -= 16384u;
@@ -312,22 +306,12 @@ bool file_lost(const fb::FbDev* dev, const DrmClientCtx& c) { return dev->hw_los
 
 // kOpen: a new file, answered with its fid (> 0) or an error
 int32_t open_drm_file(uint32_t pid, uint16_t uid) {
-    static uint32_t next_slot = 0;
-    if (g_drm_clients.size() >= 0xffffu) return abi::kErrNoMem; // ns_shader_id() has 16 bits for the slot
-    auto taken = [](uint32_t slot) {
-        for (const DrmClientCtx* c : g_drm_clients)
-            if (c->slot_idx == slot) return true;
-        return false;
-    };
-    uint32_t slot = next_slot;
-    while (taken(slot)) slot = (slot + 1u) % 0xffffu;
-    next_slot = (slot + 1u) % 0xffffu;
     uint32_t fid = g_next_fid;
     while (fid == 0u || fid > 0x7fffffffu || find_drm_file({fid})) fid = fid > 0x7fffffffu ? 1u : fid + 1u;
     DrmClientCtx* c = usr::make<DrmClientCtx>();
     if (!c || !g_drm_clients.push(c)) return usr::destroy(c), abi::kErrNoMem;
     g_next_fid = fid + 1u;
-    c->file = {fid}, c->slot_idx = slot, c->client_pid = pid, c->client_uid = uid, c->epoch = g_epoch;
+    c->file = {fid}, c->client_pid = pid, c->client_uid = uid, c->epoch = g_epoch;
     if (g_drm_master_pid == 0u && pid != 0u) g_drm_master_pid = pid;
     return static_cast<int32_t>(fid);
 }
@@ -421,50 +405,6 @@ bool valid_surface_bounds(const fb::FbDev* dev, const SurfaceView& s) {
         const uint64_t vt = vram_total(dev);
         if (s.vram_off > vt || needed > vt - s.vram_off) return false;
     }
-    return true;
-}
-
-bool valid_zbuf_for_dst(const fb::FbDev* dev, const SurfaceView& dst, const SurfaceView& zbuf) {
-    if (!valid_surface_bounds(dev, zbuf)) return false;
-    if (zbuf.bpp != 16u && zbuf.bpp != 32u) return false;
-    if (zbuf.width < dst.width || zbuf.height < dst.height) return false;
-    const uint64_t z_need = static_cast<uint64_t>(dst.stride) * static_cast<uint64_t>(dst.height) * (zbuf.bpp / 8u);
-    if (z_need > zbuf.size) return false;
-    if (zbuf.is_vram) {
-        const uint64_t vt = vram_total(dev);
-        if (zbuf.vram_off > vt || z_need > vt - zbuf.vram_off) return false;
-    }
-    return true;
-}
-
-bool clamp_scissor_to_bounds(bool scissor_en, uint32_t sc_x, uint32_t sc_y, uint32_t sc_w, uint32_t sc_h,
-                             uint32_t max_w, uint32_t max_h,
-                             uint32_t& out_x, uint32_t& out_y, uint32_t& out_w, uint32_t& out_h) {
-    if (max_w == 0u || max_h == 0u) {
-        out_x = out_y = out_w = out_h = 0u;
-        return false;
-    }
-    if (!scissor_en) {
-        out_x = 0u;
-        out_y = 0u;
-        out_w = max_w;
-        out_h = max_h;
-        return true;
-    }
-    const uint64_t x0 = sc_x, y0 = sc_y;
-    const uint64_t x1 = x0 + sc_w, y1 = y0 + sc_h;
-    const uint64_t cx0 = (x0 < max_w) ? x0 : max_w;
-    const uint64_t cy0 = (y0 < max_h) ? y0 : max_h;
-    const uint64_t cx1 = (x1 < max_w) ? x1 : max_w;
-    const uint64_t cy1 = (y1 < max_h) ? y1 : max_h;
-    if (cx0 >= cx1 || cy0 >= cy1) {
-        out_x = out_y = out_w = out_h = 0u;
-        return false;
-    }
-    out_x = static_cast<uint32_t>(cx0);
-    out_y = static_cast<uint32_t>(cy0);
-    out_w = static_cast<uint32_t>(cx1 - cx0);
-    out_h = static_cast<uint32_t>(cy1 - cy0);
     return true;
 }
 
@@ -584,11 +524,6 @@ bool gpusrv::bo_view(fb::FbDev* dev, uint32_t handle, FileId file, BoView& out, 
     return true;
 }
 namespace gpusrv_int {
-
-
-
-
-bool g_hw3d_enabled = true;
 
 gpu::Vec<uint8_t> g_cmd; // the command that runs, out of reach of the client
 
@@ -752,11 +687,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     app_s(" hw="), app_u(dev->hw_present ? 1u : 0u);
                     app_s(" hw_cursor="), app_u(dev->hw_cursor ? 1u : 0u);
                     app_s(" pid="), app_u(static_cast<uint32_t>(own_pid));
-                    if (dev->hw_warp1 || dev->hw_dual_tex) {
-                        app_s(" warp=1");
-                    } else if (dev->hw_warp_info != 0u) {
-                        app_s(" warp_err="), app_u(dev->hw_warp_info);
-                    }
                     if (dev->hw_info) {
                         app_s(" info=");
                         for (const char* c = dev->hw_info; *c; ++c) (void)out.push(*c == ' ' ? '_' : *c);
@@ -1047,12 +977,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         pnvtime::s.armed = msg.len > 11 && (buf[11] == '1' || buf[11] == '3');
                         reply_code = static_cast<int32_t>(msg.len);
                     }
-                } else if (starts_with(buf, msg.len, "hw3d ")) {
-                    size_t pos = 5;
-                    const uint32_t v = parse_dec(buf, msg.len, &pos);
-                    gpusrv::gpu_wait_idle(dev);
-                    g_hw3d_enabled = (v != 0u);
-                    reply_code = static_cast<int32_t>(msg.len);
                 } else if (starts_with(buf, msg.len, "set ")) {
                     size_t end = 4;
                     while (end < msg.len && buf[end] > ' ') ++end;

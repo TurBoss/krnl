@@ -120,12 +120,8 @@ struct FbDev {
     bool hw_lost = false;
     bool hw_2d_accel = false;
     bool hw_3d_accel = false;
-    bool hw_dual_tex = false;
-    bool hw_warp1 = false;
-    bool hw_tex16 = false;
     bool hw_stencil = false;
     bool hw_depth24 = false; // hardware depth buffers are Z24S8 only (kDrmCapDepth24)
-    bool hw_tex_any = false; // textured draws take any size and mirrored repeat (kDrmCapTexAny)
     uint32_t scanout_align = 4096u; // VRAM offset alignment hw_set_scanout needs (power of two, at least 4096)
     uint32_t tex_pitch_align = 0u; // required VRAM texture level-0 row pitch alignment in bytes (0 = tight)
     uint32_t target_row_align = 1; // allocation height in rows for linear colour targets, power of two
@@ -134,7 +130,6 @@ struct FbDev {
     bool (*venus_info)(FbDev* self, abi::VenusInfo& out) = nullptr;
     bool (*venus_exec)(FbDev* self, const uint8_t* cmd, uint32_t cmd_bytes,
                        uint8_t* reply, uint32_t reply_cap, uint32_t* out_reply_bytes) = nullptr;
-    uint32_t hw_warp_info = 0;
     const char* hw_info = nullptr; // Driver bring-up status reported via /dev/fb0/ctl
     // Optional: appends " key=value" pairs of the current state (clocks, limits) to that line.
     void (*hw_status)(FbDev* self, gpu::Vec<char>& out) = nullptr;
@@ -279,77 +274,6 @@ struct FbDev {
                          uint32_t w, uint32_t h, uint32_t* dst) = nullptr;
     // Refresh the CPU view of a host-only primary/back surface before a pixel read or SW draw.
     bool (*hw_sync_front)(FbDev* self, uint32_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) = nullptr;
-    // Hardware 16-bit depth (Z) and 24-bit Z + 8-bit stencil buffer clears.
-    bool (*hw_clear_z16)(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                         uint32_t w, uint32_t h, uint16_t z16) = nullptr;
-    bool (*hw_clear_z24s8)(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                           uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask) = nullptr;
-    // Hardware 3D Gouraud-shaded triangle rasterizer (Matrox G400 DR0..DR15 + DWG_TRAP, optional 16-bit Z).
-    bool (*hw_draw_gouraud_tri)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                uint32_t z_vram_off, bool z_write,
-                                int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0,
-                                int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1,
-                                int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2) = nullptr;
-    // Hardware 3D perspective-correct textured + Gouraud-modulated triangle rasterizer (Matrox G400 TMU + Z).
-    bool (*hw_draw_tex_tri)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                            uint32_t z_vram_off, bool z_write,
-                            uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                            int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
-                            int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
-                            int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2) = nullptr;
-    // Optional hardware batched 3D WARP triangle rasterizers (Matrox G400/G450/G550 WARP + Dual-TMU).
-    bool (*hw_draw_tex_tris)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                             uint32_t z_vram_off, bool z_write,
-                             uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                             const abi::GpuTexVertex3dZ* verts, uint32_t tri_count) = nullptr;
-    bool (*hw_draw_dual_tex_tris)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                  uint32_t z_vram_off, bool z_write,
-                                  uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
-                                  uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
-                                  uint32_t tex1_flags,
-                                  const abi::GpuDualTexVertex3dZ* verts, uint32_t tri_count) = nullptr;
-    bool (*hw_draw_tex_tris_f)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                               uint32_t z_vram_off, bool z_write,
-                               uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                               const abi::GpuWarpVtx1F* verts, uint32_t tri_count) = nullptr;
-    bool (*hw_draw_dual_tex_tris_f)(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                    uint32_t z_vram_off, bool z_write,
-                                    uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
-                                    uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
-                                    uint32_t tex1_flags,
-                                    const abi::GpuWarpVtx2F* verts, uint32_t tri_count) = nullptr;
-    // Optional hardware texture upload hook (used by VirtIO-GPU VirGL host textures).
-    bool (*hw_upload_tex)(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                          uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                          const uint32_t* pixels) = nullptr;
-    // 16-bit texels (RGB565/ARGB4444/ARGB1555) copied unconverted, ordered with the queued draws.
-    bool (*hw_upload_tex16)(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                            uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                            const uint16_t* pixels) = nullptr;
-    // Copies a 32-bit colour rect into a texture level of format tex_fmt (0 ARGB8888, 1 RGB565, 2 ARGB4444,
-    // 3 ARGB1555), ordered with the queued draws; flip_y reverses the rows. False leaves it to software.
-    bool (*hw_tex_copy)(FbDev* self, uint32_t dst_off, uint32_t dst_pitch_px, uint32_t dst_h, uint8_t tex_fmt,
-                        uint32_t dx, uint32_t dy, uint32_t src_off, uint32_t src_pitch_px, uint32_t src_h,
-                        uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, bool flip_y) = nullptr;
-    // Writes the 2x2 box-filtered half-size level (dw x dh) of a w x h texture level of format tex_fmt.
-    bool (*hw_tex_downsample)(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t w, uint32_t h,
-                              uint8_t tex_fmt) = nullptr;
-    // Optional 3D pipeline state (blend/scissor/alpha/fog/tex-meta) and programmable shader hooks.
-    void (*hw_set_3d_state)(FbDev* self, uint32_t state_flags,
-                            uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) = nullptr;
-    void (*hw_set_alpha_func)(FbDev* self, uint32_t func, uint8_t ref8) = nullptr;
-    void (*hw_set_fog)(FbDev* self, bool enabled, uint32_t rgb) = nullptr;
-    void (*hw_set_stencil)(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t writemask,
-                           uint32_t sfail, uint32_t zfail, uint32_t zpass) = nullptr;
-    void (*hw_set_z_format)(FbDev* self, bool z24s8) = nullptr;
-    // mip_off: VRAM offsets of levels 1 .. mip_levels - 1 (at most abi::kMaxTexLevels levels)
-    void (*hw_set_tex_meta)(FbDev* self, uint32_t unit, uint8_t fmt,
-                            uint8_t mip_levels, const uint32_t* mip_off) = nullptr;
-    bool (*hw_create_shader)(FbDev* self, uint32_t shader_id, uint32_t stage,
-                             const char* tgsi, size_t len) = nullptr;
-    bool (*hw_bind_shader)(FbDev* self, uint32_t stage, uint32_t shader_id) = nullptr;
-    // Reserved for future full WARP / VirGL 3D command stream submission.
-    bool (*hw_submit_3d)(FbDev* self, const uint8_t* cs, size_t cs_bytes) = nullptr;
     // Programmable pipeline (gpu::pipe; nullptr = gpu-srv software fallback). Memory offsets are
     // relative to `pixels` like all other hooks; gpu-srv has validated every range in the state.
     // Hardware capabilities; size/level are filled by gpu-srv. pipe_shader_create returns nullptr for a

@@ -648,10 +648,6 @@ void close_drm_file(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file) {
     for (size_t i = 0; i < g_gem_bos.size(); ++i)
         if (g_gem_bos[i].used && bo_accessible(g_gem_bos[i], file)) gem_close(ring, dev, file, g_gem_bos[i].handle);
     if (c->pipe) gpusrv::pipe_client_destroy(dev, c->pipe);
-    if (g_last_3d_file == file) {
-        if (dev && dev->hw_bind_shader) dev->hw_bind_shader(dev, 0u, 0u), dev->hw_bind_shader(dev, 1u, 0u);
-        g_last_3d_file = {};
-    }
     const bool shows = c->shown_turn != 0u && c->shown_turn == g_shown_turn;
     g_work.forget(c->losses), g_pace.forget(c->pace);
     if (c->cs_busy) reply(ring, c->cs_req, abi::kErrInval); // its process may live on
@@ -694,12 +690,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
                 (mailbox_supported(dev) ? abi::kDrmCapMailbox : 0u) |
                 ((dev->hw_flip_fenced || dev->hw_queue_scanout) ? abi::kDrmCapBufferedFlip : 0u) |
                 (dev->hw_3d_accel ? abi::kDrmCap3dAccel : 0u) |
-                (dev->hw_dual_tex ? abi::kDrmCapDualTex : 0u) |
-                (dev->hw_warp1    ? abi::kDrmCapWarp1   : 0u) |
-                (dev->hw_tex16    ? abi::kDrmCapTex16   : 0u) |
                 (dev->hw_stencil  ? abi::kDrmCapStencil : 0u) |
                 (dev->hw_depth24  ? abi::kDrmCapDepth24 : 0u) |
-                (dev->hw_tex_any  ? abi::kDrmCapTexAny  : 0u) |
                 ((dev->pipe_draw || gpusrv::g_sw_backend.draw) ? abi::kDrmCapPipe : 0u) |
                 ((dev->pipe_draw || dev->pipe_raster) ? abi::kDrmCapPipeHw : 0u) | abi::kDrmCapComposite |
                 (dev->pipe_draw && dev->pipe_2d_pitch ? abi::kDrmCapCompositeHw : 0u) |
