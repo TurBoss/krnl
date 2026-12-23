@@ -7,7 +7,7 @@
 #include "common/mem.h"
 #include "core/util/sw_fmt.h"
 
-namespace fb::tegra::fallback {
+namespace fb::fallback {
 
 namespace P = gpu::pipe;
 namespace S = gpu::shader;
@@ -580,4 +580,4 @@ bool run(const P::State& st, const P::Draw& d, const ip::Program* vs, const Para
     return ok;
 }
 
-} // namespace fb::tegra::fallback
+} // namespace fb::fallback

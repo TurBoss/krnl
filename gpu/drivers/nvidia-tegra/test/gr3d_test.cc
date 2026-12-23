@@ -1126,7 +1126,7 @@ void test_fallback_polygons() {
     s2.st.rs.flags |= abi::kPipeRsTwoSide;
     s2.st.rs.poly_back = abi::PipePolyMode::kLine;
     gpu::Vec<uint32_t> outs;
-    CHECK(fallback::carried(t.p->vs, outs));
+    CHECK(fb::fallback::carried(t.p->vs, outs));
     uint32_t front = ~0u;
     for (uint32_t i = 0; i < outs.size(); ++i)
         if (t.p->vs.outputs[outs[i]].sem == S::Sem::kColor) front = i;
@@ -1246,7 +1246,7 @@ void test_fallback_lines() {
     Scene s;
     scene(r, p, s);
     gpu::Vec<uint32_t> outs;
-    CHECK(fallback::carried(p.p->vs, outs));
+    CHECK(fb::fallback::carried(p.p->vs, outs));
     CHECK_EQ(outs.size(), 2u);
     uint32_t col = 4;
     for (uint32_t i = 0; i < outs.size(); ++i)

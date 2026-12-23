@@ -11,7 +11,7 @@
 // The stages of Mesa's draw module that grate_draw_fallback.c uses, with its order: clip, flat shading, cull, two-sided
 // colour, offset, polygon mode, stipple. The vertices come out in clip space again, with the window space changes
 // (offset, stipple, quads) taken back through the viewport, for a pass-through vertex program on the hardware.
-namespace fb::tegra::fallback {
+namespace fb::fallback {
 
 using prim::line_prim;
 using prim::outlines;
@@ -47,4 +47,4 @@ bool carried(const gpu::shader::Module& vs, gpu::Vec<uint32_t>& out);
 bool run(const gpu::pipe::State& st, const gpu::pipe::Draw& d, const gpu::shader::interp::Program* vs, const Params& p,
          Output& out);
 
-} // namespace fb::tegra::fallback
+} // namespace fb::fallback
