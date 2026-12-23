@@ -8,13 +8,13 @@ namespace fb::mga {
 
 
 bool mga_ddc_get_sda(void* ctx) {
-    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
-    return (r_dac(mmio, kDacXGenIoData) & kMgaDdcSdaBit) != 0u;
+    const auto* m = static_cast<const MgaDev*>(ctx);
+    return (r_dac(m->mmio, kDacXGenIoData) & m->ddc_sda) != 0u;
 }
 
 bool mga_ddc_get_scl(void* ctx) {
-    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
-    return (r_dac(mmio, kDacXGenIoData) & kMgaDdcSclBit) != 0u;
+    const auto* m = static_cast<const MgaDev*>(ctx);
+    return (r_dac(m->mmio, kDacXGenIoData) & m->ddc_scl) != 0u;
 }
 
 // --- Hardware KMS Modesetting (CRTC + CRTCEXT + MGA1064 Pixel PLL C) ---

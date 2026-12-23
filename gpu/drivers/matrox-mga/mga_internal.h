@@ -188,10 +188,9 @@ constexpr uint8_t   kDacXZoomCtrl   = 0x38;
 constexpr uint8_t   kDacXSyncCtrl   = 0x8B; // G450 and G550
 constexpr uint8_t   kDacXDispCtrl   = 0x8A; // G450/G550 DualHead DAC2 routing (bits 3:2)
 constexpr uint8_t   kDacXGenIoCtrl  = 0x2A; // GPIO direction control (1=output, 0=input/high-Z)
-constexpr uint8_t   kDacXGenIoData  = 0x2B; // GPIO data register (bit 1=DDC1 SCL, bit 3=DDC1 SDA)
-constexpr uint8_t   kMgaDdcSclBit   = 1u << 1;
-constexpr uint8_t   kMgaDdcSdaBit   = 1u << 3;
-constexpr uint8_t   kMgaDdcMask     = kMgaDdcSclBit | kMgaDdcSdaBit;
+constexpr uint8_t   kDacXGenIoData  = 0x2B; // GPIO data register (G200-G550: bit 1 DDC data, bit 3 DDC clock)
+constexpr uint8_t   kMgaDdcSdaBit   = 1u << 1; // Linux mgag200, matroxfb and the X driver agree
+constexpr uint8_t   kMgaDdcSclBit   = 1u << 3;
 constexpr uint8_t   kDacXPixPllCM   = 0x4C;
 constexpr uint8_t   kDacXPixPllCN   = 0x4D;
 constexpr uint8_t   kDacXPixPllCP   = 0x4E;
@@ -342,6 +341,8 @@ struct MgaDev {
     const pipe::State* prep_st = nullptr;
     uint32_t  prep_gen = 0;
     bool      prep_fill = false, prep_warp = false, prep_ok = false, prep_failed = false;
+
+    uint8_t   ddc_sda = kMgaDdcSdaBit, ddc_scl = kMgaDdcSclBit;
 };
 
 constexpr uint32_t kMgaOrgSystem = 1u;       // SRCORG and DSTORG: system memory over PCI

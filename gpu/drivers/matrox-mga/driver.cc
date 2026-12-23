@@ -365,13 +365,15 @@ void mga_init_2d(MgaDev* m) {
 
 // --- I2C Bit-Banged DDC2B / VESA EDID Probing (MGA1064 XGENIOCTRL/XGENIODATA) ---
 void mga_ddc_set(void* ctx, bool sda_hi, bool scl_hi) {
-    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
-    // Open-drain I2C: keep XGENIODATA DDC bits 0; XGENIOCTRL=1 drives low, 0 releases high.
-    const uint8_t data = static_cast<uint8_t>(r_dac(mmio, kDacXGenIoData) & ~kMgaDdcMask);
+    const auto* m = static_cast<const MgaDev*>(ctx);
+    const uintptr_t mmio = m->mmio;
+    const uint8_t mask = m->ddc_sda | m->ddc_scl;
+    // Open-drain I2C: keep XGENIODATA DDC bits 0; XGENIOCTRL=1 drives low, 0 releases high. The other pins stay as they are.
+    const uint8_t data = static_cast<uint8_t>(r_dac(mmio, kDacXGenIoData) & ~mask);
     w_dac(mmio, kDacXGenIoData, data);
-    uint8_t ctrl = static_cast<uint8_t>(r_dac(mmio, kDacXGenIoCtrl) & ~kMgaDdcMask);
-    if (!sda_hi) ctrl |= kMgaDdcSdaBit;
-    if (!scl_hi) ctrl |= kMgaDdcSclBit;
+    uint8_t ctrl = static_cast<uint8_t>(r_dac(mmio, kDacXGenIoCtrl) & ~mask);
+    if (!sda_hi) ctrl |= m->ddc_sda;
+    if (!scl_hi) ctrl |= m->ddc_scl;
     w_dac(mmio, kDacXGenIoCtrl, ctrl);
 }
 
@@ -692,7 +694,7 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     uint32_t pref_w = 1024u, pref_h = 768u;
     if (!mga_is_storm(&m)) {
         i2c::BitBang ddc;
-        edid_ddc_init(ddc, &kMgaDdcOps, reinterpret_cast<void*>(m.mmio), "mga DDC");
+        edid_ddc_init(ddc, &kMgaDdcOps, &m, "mga DDC");
         static EdidModeInfo s_mga_edid{};
         s_mga_edid = EdidModeInfo{};
         if (edid_read(ddc.ad, &s_mga_edid)) {
