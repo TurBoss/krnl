@@ -632,7 +632,7 @@ endif
 ifeq ($(ARCH),i860)
 # Too large for the boot image, which ends below the firmware at 0xfffae000: init starts it from /bin
 EXT2_SRV_ELFS := $(USER_DIR)/gpu-srv.elf
-$(USER_DIR)/fb_probe.o: private USER_CXXFLAGS += '-DFB_PLATFORM_DRIVERS(X)=X(kPlatformMagicst2Fb,probe_samsung_magicst2)'
+$(USER_DIR)/fb_probe.o: private USER_CXXFLAGS += '-DFB_PLATFORM_DRIVERS(X)=X(kPlatformMagicst2Fb,probe_samsung_magic2_fb)'
 endif
 
 # USB network functions: one shared engine (net/drivers/usb-net.cc), one framing each
@@ -2876,7 +2876,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_nubus_fb.o \
 	$(USER_DIR)/fb_next_fb.o \
 	$(USER_DIR)/fb_x68k_fb.o \
-	$(USER_DIR)/fb_samsung_magicst2.o \
+	$(USER_DIR)/fb_samsung_magic2_fb.o \
 	$(USER_DIR)/fb_sunxi_de2.o \
 	$(USER_DIR)/fb_rk_vop.o \
 	$(USER_DIR)/fb_mali400.o \
@@ -3180,7 +3180,7 @@ $(USER_DIR)/fb_x68k_fb.o: gpu/drivers/x68k-fb/driver.cc $(FB_DRV_H) user/common/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_samsung_magicst2.o: gpu/drivers/samsung-magicst2/driver.cc $(FB_DRV_H) user/common/klog.h user/common/pci_client.h $(ABI_HDRS)
+$(USER_DIR)/fb_samsung_magic2_fb.o: gpu/drivers/samsung-magic2-fb/driver.cc $(FB_DRV_H) user/common/klog.h user/common/pci_client.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

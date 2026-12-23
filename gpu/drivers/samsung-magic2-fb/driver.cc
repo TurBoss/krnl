@@ -52,7 +52,7 @@ void write_identity_palette(uintptr_t dac) {
 
 } // namespace
 
-FbDev* probe_samsung_magicst2(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
+FbDev* probe_samsung_magic2_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     if (dev.kind != abi::kPlatformMagicst2Fb || !usr::dt_compat_is(dev, kCompatFb) || !dev.mmio_va) return nullptr;
     if (dev.mmio_size < kStride * kHeight) return nullptr;
 
@@ -70,7 +70,7 @@ FbDev* probe_samsung_magicst2(abi::IoRing& ring, const abi::PlatformDevInfo& dev
     write_identity_palette(g_ms2.dac);
 
     FbDev& b = g_ms2.base;
-    b.name = "samsung-magicst2";
+    b.name = "samsung-magic2-fb";
     b.hw_present = true;
     b.hw_info = "Samsung MAGIC Station II 1280x1024 XBGR8888";
     b.width = kWidth;
@@ -83,7 +83,7 @@ FbDev* probe_samsung_magicst2(abi::IoRing& ring, const abi::PlatformDevInfo& dev
     b.fb_bytes = static_cast<size_t>(kStride) * kHeight;
     b.vram_bytes = dev.mmio_size;
 
-    usr::KlogLine(ring).s("samsung-magicst2: 1280x1024x32 pitch=").u(kStride).s(" vram=").u(dev.mmio_size >> 10).s(" KiB");
+    usr::KlogLine(ring).s("samsung-magic2-fb: 1280x1024x32 pitch=").u(kStride).s(" vram=").u(dev.mmio_size >> 10).s(" KiB");
     return &b;
 }
 
