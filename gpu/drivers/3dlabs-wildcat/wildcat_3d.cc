@@ -190,6 +190,7 @@ bool tex_fmt_ok(PipeFmt f) {
     switch (f) {
     case PipeFmt::kB8G8R8A8Unorm: case PipeFmt::kR8G8B8A8Unorm: case PipeFmt::kB5G6R5Unorm: case PipeFmt::kB4G4R4A4Unorm:
     case PipeFmt::kB5G5R5A1Unorm: case PipeFmt::kR8Unorm: case PipeFmt::kR8G8Unorm: case PipeFmt::kB8G8R8Unorm:
+    case PipeFmt::kB2G3R3Unorm:
         return true;
     default:
         return false;
@@ -202,7 +203,7 @@ void unpack(PipeFmt f, const uint8_t* p, float o[4]) {
     switch (f) {
 #define WC_FMT(F) case PipeFmt::F: Px<PipeFmt::F>::unpack(p, o); return;
     WC_FMT(kB8G8R8A8Unorm) WC_FMT(kR8G8B8A8Unorm) WC_FMT(kB5G6R5Unorm) WC_FMT(kB4G4R4A4Unorm) WC_FMT(kB5G5R5A1Unorm)
-    WC_FMT(kR8Unorm) WC_FMT(kR8G8Unorm) WC_FMT(kB8G8R8Unorm)
+    WC_FMT(kR8Unorm) WC_FMT(kR8G8Unorm) WC_FMT(kB8G8R8Unorm) WC_FMT(kB2G3R3Unorm)
 #undef WC_FMT
     default: o[0] = o[1] = o[2] = 0, o[3] = 1;
     }
@@ -212,7 +213,7 @@ void pack(PipeFmt f, const float c[4], uint8_t* p) {
     switch (f) {
 #define WC_FMT(F) case PipeFmt::F: Px<PipeFmt::F>::pack(c, p); return;
     WC_FMT(kB8G8R8A8Unorm) WC_FMT(kR8G8B8A8Unorm) WC_FMT(kB5G6R5Unorm) WC_FMT(kB4G4R4A4Unorm) WC_FMT(kB5G5R5A1Unorm)
-    WC_FMT(kR8Unorm) WC_FMT(kR8G8Unorm) WC_FMT(kB8G8R8Unorm)
+    WC_FMT(kR8Unorm) WC_FMT(kR8G8Unorm) WC_FMT(kB8G8R8Unorm) WC_FMT(kB2G3R3Unorm)
 #undef WC_FMT
     default: break;
     }
@@ -780,7 +781,7 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
 
 uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
-    // all formats are stored as RGBA8 words, the screen format B8G8R8 too
+    // all formats are stored as RGBA8 words, the screen formats B8G8R8 and B2G3R3 too
     if (tex_fmt_ok(f)) c |= abi::kFmtCapFilter | (pipe::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
     if (f == PipeFmt::kB8G8R8A8Unorm) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
     return f == PipeFmt::kZ24UnormS8Uint ? c | abi::kFmtCapRender : c;

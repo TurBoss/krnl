@@ -326,6 +326,15 @@ void test_textures() {
     check(b.high_write(&b, t24.mem.vram, nullptr, 8192) && b.pipe_tex_write(&b, t24, 0, 0, 0, 0, 2, 1, c888) &&
               b.pipe_tex_read(&b, t24, 0, 0, 0, 0, 2, 1, r888) && !std::memcmp(c888, r888, 6),
           "B8G8R8 texels");
+    // 3-3-2 bytes the same way: every value reads back unchanged
+    check((b.pipe_fmt_caps(&b, PipeFmt::kB2G3R3Unorm) & kTexCaps) == kTexCaps, "B2G3R3 sampled");
+    P::Texture t8 = t16;
+    t8.fmt = PipeFmt::kB2G3R3Unorm;
+    uint8_t c332[256], r332[256] = {};
+    for (uint32_t i = 0; i < 256; ++i) c332[i] = static_cast<uint8_t>(i);
+    check(b.high_write(&b, t8.mem.vram, nullptr, 8192) && b.pipe_tex_write(&b, t8, 0, 0, 0, 0, 64, 4, c332) &&
+              b.pipe_tex_read(&b, t8, 0, 0, 0, 0, 64, 4, r332) && !std::memcmp(c332, r332, 256),
+          "B2G3R3 texels");
     // new memory: no level written
     check(b.high_write(&b, t.mem.vram, nullptr, static_cast<uint32_t>(size)) && b.pipe_tex_read(&b, t, 0, 0, 0, 0, 64, 16, back.data()) && back[5] == 0,
           "memory allocated again is unwritten");
