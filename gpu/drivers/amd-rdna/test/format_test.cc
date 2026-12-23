@@ -214,12 +214,39 @@ void blending() {
            rop3(abi::PipeLogicOp::kCopyInverted) == 0x33 && rop3(abi::PipeLogicOp::kSet) == 0xff);
 }
 
+// Border colours pass BC_SWIZZLE (image channel X..W takes border channel n) and then DST_SEL, like texels
+void border_swizzle() {
+    static constexpr uint8_t kBc[6][4] = {{0, 1, 2, 3}, {0, 3, 1, 2}, {3, 2, 1, 0}, {3, 0, 1, 2}, {2, 1, 0, 3}, {1, 0, 3, 2}};
+    const float border[4] = {0.125f, 0.25f, 0.5f, 1.0f};
+    int bad = 0;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(F::kCount); ++i) {
+        P::Texture t;
+        t.fmt = static_cast<F>(i), t.width = t.height = 64, t.levels = 1, t.row_align = 256;
+        t.mem = {0, 64ull * 64 * 16};
+        const FormatInfo* f = format_info(t.fmt);
+        ImageView v;
+        const char* why = nullptr;
+        if (!f || P::fmt_info(t.fmt).compressed) continue;
+        assert(image_descriptor(Isa::kGfx103, t, kMc, v, why));
+        const uint32_t bc = v.words[3] >> 25 & 7;
+        if (bc > 5) { ++bad; continue; }
+        for (uint32_t l = 0; l < 4; ++l) {
+            const uint32_t s = f->sel >> (3 * l) & 7;
+            const float got = s >= 4 ? border[kBc[bc][s - 4]] : s == 1 ? 1.0f : 0.0f;
+            const float want = s >= 4 ? border[l] : s == 1 ? 1.0f : 0.0f;
+            if (got != want) ++bad, std::fprintf(stderr, "format %u channel %u: border %g, want %g (BC_SWIZZLE %u)\n", i, l, got, want, bc);
+        }
+    }
+    assert(!bad);
+}
+
 } // namespace
 
 int main() {
     formats();
     images();
     vertices();
+    border_swizzle();
     samplers();
     blending();
     std::puts("format tests passed");

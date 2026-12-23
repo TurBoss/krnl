@@ -87,6 +87,21 @@ constexpr FormatInfo kFormats[] = {
     {F::kR16G16B16A16Sscaled, 68, 54, 0, 3, 0, 0xfac}, // 16_16_16_16_SSCALED
 };
 
+// BC_SWIZZLE: which border channel (R, G, B, A) each image channel X..W takes, so that
+// DST_SEL maps border colours like texels (Mesa ac_border_color_swizzle; X8B8G8R8 needs WZYX)
+uint32_t bc_swizzle(uint32_t sel) {
+    static constexpr uint8_t kBc[6][4] = {{0, 1, 2, 3}, {0, 3, 1, 2}, {3, 2, 1, 0}, {3, 0, 1, 2}, {2, 1, 0, 3}, {1, 0, 3, 2}};
+    for (uint32_t b = 0; b < 6; ++b) {
+        bool ok = true;
+        for (uint32_t l = 0; l < 4 && ok; ++l) {
+            const uint32_t s = sel >> (3 * l) & 7;
+            ok = s < 4 || kBc[b][s - 4] == l;
+        }
+        if (ok) return b;
+    }
+    return 0;
+}
+
 uint32_t mip(uint32_t v, uint32_t l) { return l < 32 && (v >> l) ? v >> l : 1; }
 
 // SQ_RSRC_IMG_TYPE of the sampled view
@@ -284,7 +299,7 @@ bool image_descriptor(Isa isa, const P::Texture& t, uint64_t mc, ImageView& out,
         d[1] = static_cast<uint32_t>(va >> 40) | (gfx11 ? (log2_s << 16) : 0u) |
                (img_format(isa, *f) << 20) | ((t.width - 1) << 30);
         d[2] = ((t.width - 1) >> 2) | ((t.height - 1) << 14) | (gfx11 ? 0 : 1u << 31);
-        d[3] = sel | (log2_s << 16) | (ml.sw_mode << 20) | (type << 28);
+        d[3] = sel | (log2_s << 16) | (ml.sw_mode << 20) | (bc_swizzle(f->sel) << 25) | (type << 28);
         d[4] = (is_arr || t.first_layer) ? (((t.first_layer + layers - 1) & 0x1fff) | ((t.first_layer & 0x1fff) << 16)) : 0;
         // MSAA encodes log2(samples) in LAST_LEVEL and MAX_MIP.
         // MAX_MIP moved from word 5 to word 1 on GFX11.
@@ -324,7 +339,7 @@ bool image_descriptor(Isa isa, const P::Texture& t, uint64_t mc, ImageView& out,
     d[0] = static_cast<uint32_t>(va >> 8);
     d[1] = static_cast<uint32_t>(va >> 40) | (img_format(isa, f) << 20) | ((w - 1) << 30);
     d[2] = ((w - 1) >> 2) | ((h - 1) << 14) | (gfx11 ? 0 : 1u << 31); // RESOURCE_LEVEL on GFX10
-    d[3] = sel | (0u << 20) | (type << 28); // BASE_LEVEL = LAST_LEVEL = 0, SW_LINEAR
+    d[3] = sel | (0u << 20) | (bc_swizzle(base_sel) << 25) | (type << 28); // BASE_LEVEL = LAST_LEVEL = 0, SW_LINEAR
     // 2D linear: DEPTH carries the custom pitch (GFX10.3 and GFX11). Arrays: the last layer.
     const bool array = type == 11 || type == 12 || type == 13;
     const uint32_t depth = flat2d ? pitch - 1 : is3d ? layers - 1 : array ? t.first_layer + layers - 1 : 0;
