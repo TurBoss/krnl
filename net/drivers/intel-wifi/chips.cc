@@ -261,4 +261,276 @@ bool claims_pci(uint16_t vendor_id, uint16_t device_id) {
     return find_chip(vendor_id, device_id) != nullptr;
 }
 
+// =========================================================================
+// CNVi / Silicon-Step Firmware & PNVM Filename Resolution
+// Matches Linux 7.4 iwl-csr.h, iwl-config.h, pcie/trans.c, and iwl-drv.c.
+// =========================================================================
+namespace {
+
+// CSR_HW_REV bitfields (Linux iwl-csr.h + pcie/trans.c)
+// Bits 15:4 = MAC type; bits 3:0 = silicon step on 8000+ (9000 / Gen 2..4).
+constexpr uint32_t kCsrHwRevTypeMask   = 0x000FFF0u;
+constexpr uint32_t kCsrHwRevTypeShift  = 4u;
+constexpr uint32_t kCsrHwRevStepMask   = 0x000000Fu;
+
+// CSR_HW_RF_ID bitfields (Linux iwl-csr.h)
+// Bits 23:12 = RF type; bits 11:8 = RF step; bit 28 = CDB (4-stream / dual-band).
+constexpr uint32_t kCsrHwRfIdTypeMask  = 0x0FFF000u;
+constexpr uint32_t kCsrHwRfIdTypeShift = 12u;
+constexpr uint32_t kCsrHwRfIdStepMask  = 0x0000F00u;
+constexpr uint32_t kCsrHwRfIdStepShift = 8u;
+constexpr uint32_t kCsrHwRfIdIsCdbBit  = 1u << 28;
+
+// Silicon step enum values (Linux iwl-csr.h)
+constexpr uint32_t kSiliconAStep       = 0x0u;
+constexpr uint32_t kSiliconTcStep      = 0xEu;
+constexpr uint32_t kSiliconZStep       = 0xFu;
+
+// MAC types: CSR_HW_REV_TYPE(hw_rev) (Linux iwl-config.h IWL_CFG_MAC_TYPE_*)
+constexpr uint32_t kMacTypePu          = 0x31u; // 9000 / 9560 CNVi
+constexpr uint32_t kMacTypeTh          = 0x32u; // 9260 discrete
+constexpr uint32_t kMacTypeQu          = 0x33u; // Qu (ICL/JSL AX201)
+constexpr uint32_t kMacTypeCc          = 0x34u; // Cc (AX200 discrete)
+constexpr uint32_t kMacTypeQuz         = 0x35u; // QuZ (CML/TGL AX201)
+constexpr uint32_t kMacTypeSo          = 0x37u; // So (ADL/RPL AX211)
+constexpr uint32_t kMacTypeTy          = 0x42u; // Ty (AX210 discrete)
+constexpr uint32_t kMacTypeSof         = 0x43u; // SoF
+constexpr uint32_t kMacTypeMa          = 0x44u; // Ma (MTL AX211)
+constexpr uint32_t kMacTypeBz          = 0x46u; // Bz (LNL/ARL BE201)
+constexpr uint32_t kMacTypeGl          = 0x47u; // Gl (BE200 discrete)
+constexpr uint32_t kMacTypeSc          = 0x48u; // Sc (PTL BE211)
+constexpr uint32_t kMacTypeSc2         = 0x49u; // Sc2 (BE211)
+constexpr uint32_t kMacTypeSc2f        = 0x4Au; // Sc2F (BE211)
+constexpr uint32_t kMacTypeBzW         = 0x4Bu; // Bz-W
+constexpr uint32_t kMacTypeBr          = 0x4Cu; // Br
+constexpr uint32_t kMacTypeDr          = 0x4Du; // Dr
+
+// RF types: CSR_HW_RFID_TYPE(hw_rf_id) (Linux iwl-config.h IWL_CFG_RF_TYPE_* & iwl-csr.h)
+constexpr uint32_t kRfTypeJf2          = 0x105u; // CSR_HW_RF_ID_TYPE_JF
+constexpr uint32_t kRfTypeJf1          = 0x108u; // IWL_CFG_RF_TYPE_JF1
+constexpr uint32_t kRfTypeHrCdb        = 0x109u; // CSR_HW_RF_ID_TYPE_HRCDB
+constexpr uint32_t kRfTypeHr2          = 0x10Au; // CSR_HW_RF_ID_TYPE_HR
+constexpr uint32_t kRfTypeHr1          = 0x10Cu; // CSR_HW_RF_ID_TYPE_HR1
+constexpr uint32_t kRfTypeGf           = 0x10Du; // CSR_HW_RF_ID_TYPE_GF
+constexpr uint32_t kRfTypeGf4          = 0x10Eu; // CSR_HW_RF_ID_TYPE_GF4 (legacy CDB ID)
+constexpr uint32_t kRfTypeFm           = 0x112u; // CSR_HW_RF_ID_TYPE_FM
+constexpr uint32_t kRfTypeWh           = 0x113u; // CSR_HW_RF_ID_TYPE_WP / IWL_CFG_RF_TYPE_WH
+constexpr uint32_t kRfTypePe           = 0x114u; // CSR_HW_RF_ID_TYPE_PE
+
+constexpr char silicon_step_char(uint32_t step) {
+    step &= 0xFu;
+    if (step == kSiliconZStep) return 'z';
+    if (step == kSiliconTcStep) return 'a';
+    return static_cast<char>('a' + step);
+}
+
+bool buf_append_str(char* dst, size_t cap, size_t& pos, const char* src) {
+    while (*src != '\0') {
+        if (pos + 1u >= cap) return false;
+        dst[pos++] = *src++;
+    }
+    dst[pos] = '\0';
+    return true;
+}
+
+bool buf_append_ch(char* dst, size_t cap, size_t& pos, char ch) {
+    if (pos + 1u >= cap) return false;
+    dst[pos++] = ch;
+    dst[pos] = '\0';
+    return true;
+}
+
+} // namespace
+
+bool resolve_fw_prefix(const ChipInfo& chip, uint32_t hw_rev, uint32_t hw_rf_id,
+                       char* fw_prefix_out, size_t fw_max,
+                       char* pnvm_prefix_out, size_t pnvm_max) {
+    if (fw_prefix_out && fw_max > 0u) fw_prefix_out[0] = '\0';
+    if (pnvm_prefix_out && pnvm_max > 0u) pnvm_prefix_out[0] = '\0';
+
+    if (!fw_prefix_out || fw_max == 0u) return false;
+    if (hw_rev == 0u || hw_rev == 0xFFFFFFFFu) return false;
+    if (chip.trans == TransGen::kIpw || chip.family <= Family::kDvm) return false;
+
+    const uint32_t mac_type = (hw_rev & kCsrHwRevTypeMask) >> kCsrHwRevTypeShift;
+    const uint32_t mac_step_val = hw_rev & kCsrHwRevStepMask;
+
+    // Discrete AX200 (CC) uses a fixed prefix with no RF suffix or PNVM.
+    if (mac_type == kMacTypeCc) {
+        size_t pos = 0u;
+        if (!buf_append_str(fw_prefix_out, fw_max, pos, "iwlwifi-cc-a0-")) {
+            fw_prefix_out[0] = '\0';
+            return false;
+        }
+        return true;
+    }
+
+    const char* mac = nullptr;
+    char mac_step = silicon_step_char(mac_step_val);
+    bool mac_has_pnvm = false;
+
+    switch (mac_type) {
+    case kMacTypePu:
+        mac = "9000-pu";
+        mac_step = (mac_step_val == kSiliconAStep) ? 'a' : 'b';
+        break;
+    case kMacTypeTh:
+        mac = "9260-th";
+        mac_step = 'b';
+        break;
+    case kMacTypeQu:
+        mac = "Qu";
+        break;
+    case kMacTypeQuz:
+        mac = "QuZ";
+        mac_step = 'a';
+        break;
+    case kMacTypeSo:
+    case kMacTypeSof:
+        mac = "so";
+        mac_step = 'a';
+        mac_has_pnvm = true;
+        break;
+    case kMacTypeTy:
+        mac = "ty";
+        mac_step = 'a';
+        mac_has_pnvm = true;
+        break;
+    case kMacTypeMa:
+        mac = "ma";
+        mac_has_pnvm = true;
+        break;
+    case kMacTypeBz:
+        mac = "bz";
+        // Raw CSR_HW_REV step on Bz reads 0 on B0 silicon (true step is in CNVI_AUX_MISC_CHIP).
+        mac_step = (mac_step_val == kSiliconAStep) ? 'b' : silicon_step_char(mac_step_val);
+        mac_has_pnvm = true;
+        break;
+    case kMacTypeBzW:
+        mac = "bz";
+        mac_step = 'b';
+        mac_has_pnvm = true;
+        break;
+    case kMacTypeGl:
+        mac = "gl";
+        mac_has_pnvm = true;
+        break;
+    case kMacTypeSc:
+        mac = "sc";
+        mac_has_pnvm = true;
+        break;
+    case kMacTypeSc2:
+        mac = "sc2";
+        mac_has_pnvm = true;
+        break;
+    case kMacTypeSc2f:
+        mac = "sc2f";
+        mac_has_pnvm = true;
+        break;
+    case kMacTypeBr:
+        mac = "br";
+        mac_has_pnvm = true;
+        break;
+    case kMacTypeDr:
+        mac = "dr";
+        mac_has_pnvm = true;
+        break;
+    default:
+        return false;
+    }
+
+    if (hw_rf_id == 0u || hw_rf_id == 0xFFFFFFFFu) return false;
+
+    const uint32_t rf_type = (hw_rf_id & kCsrHwRfIdTypeMask) >> kCsrHwRfIdTypeShift;
+    const uint32_t rf_step_val = (hw_rf_id & kCsrHwRfIdStepMask) >> kCsrHwRfIdStepShift;
+    bool is_cdb = (hw_rf_id & kCsrHwRfIdIsCdbBit) != 0u;
+
+    const char* rf = nullptr;
+    char rf_step = silicon_step_char(rf_step_val);
+    bool rf_has_pnvm = false;
+
+    switch (rf_type) {
+    case kRfTypeJf1:
+    case kRfTypeJf2:
+        rf = "jf";
+        rf_step = 'b';
+        break;
+    case kRfTypeHr1:
+    case kRfTypeHr2:
+    case kRfTypeHrCdb:
+        rf = "hr";
+        // Gen 2 Qu/QuZ distinguishes early hr-a0 vs production hr-b0; Gen 3/4 always uses hr-b0.
+        if ((mac_type == kMacTypeQu || mac_type == kMacTypeQuz) && rf_step_val == kSiliconAStep) {
+            rf_step = 'a';
+        } else {
+            rf_step = 'b';
+        }
+        break;
+    case kRfTypeGf:
+        rf = "gf";
+        rf_step = 'a';
+        rf_has_pnvm = true;
+        break;
+    case kRfTypeGf4:
+        rf = "gf";
+        rf_step = 'a';
+        is_cdb = true;
+        rf_has_pnvm = true;
+        break;
+    case kRfTypeFm:
+        rf = "fm";
+        rf_has_pnvm = true;
+        break;
+    case kRfTypeWh:
+        rf = "wh";
+        rf_has_pnvm = true;
+        break;
+    case kRfTypePe:
+        rf = "pe";
+        rf_has_pnvm = true;
+        break;
+    default:
+        return false;
+    }
+
+    // Build base prefix: "iwlwifi-<mac>-<mac_step>0-<rf>[4]-<rf_step>0"
+    char base[64];
+    size_t pos = 0u;
+    base[0] = '\0';
+    if (!buf_append_str(base, sizeof(base), pos, "iwlwifi-") ||
+        !buf_append_str(base, sizeof(base), pos, mac) ||
+        !buf_append_ch(base, sizeof(base), pos, '-') ||
+        !buf_append_ch(base, sizeof(base), pos, mac_step) ||
+        !buf_append_str(base, sizeof(base), pos, "0-") ||
+        !buf_append_str(base, sizeof(base), pos, rf) ||
+        (is_cdb && !buf_append_ch(base, sizeof(base), pos, '4')) ||
+        !buf_append_ch(base, sizeof(base), pos, '-') ||
+        !buf_append_ch(base, sizeof(base), pos, rf_step) ||
+        !buf_append_ch(base, sizeof(base), pos, '0')) {
+        return false;
+    }
+
+    // fw_prefix_out gets base + "-"
+    size_t fw_pos = 0u;
+    if (!buf_append_str(fw_prefix_out, fw_max, fw_pos, base) ||
+        !buf_append_ch(fw_prefix_out, fw_max, fw_pos, '-')) {
+        fw_prefix_out[0] = '\0';
+        return false;
+    }
+
+    // pnvm_prefix_out gets base (without trailing "-") when MAC & RF use PNVM
+    if (pnvm_prefix_out && pnvm_max > 0u) {
+        if (mac_has_pnvm && rf_has_pnvm) {
+            size_t pnvm_pos = 0u;
+            if (!buf_append_str(pnvm_prefix_out, pnvm_max, pnvm_pos, base)) {
+                pnvm_prefix_out[0] = '\0';
+            }
+        } else {
+            pnvm_prefix_out[0] = '\0';
+        }
+    }
+
+    return true;
+}
+
 } // namespace net::iwl

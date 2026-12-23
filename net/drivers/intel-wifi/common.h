@@ -59,9 +59,12 @@ struct ChipInfo {
     uint8_t     pad      : 4;
 };
 
-// Chip lookup (implemented in chips.cc)
+// Chip lookup & CNVi/RF-ID firmware resolution (implemented in chips.cc)
 const ChipInfo* find_chip(uint16_t vendor_id, uint16_t device_id);
 bool            claims_pci(uint16_t vendor_id, uint16_t device_id);
+bool            resolve_fw_prefix(const ChipInfo& chip, uint32_t hw_rev, uint32_t hw_rf_id,
+                                  char* fw_prefix_out, size_t fw_max,
+                                  char* pnvm_prefix_out, size_t pnvm_max);
 
 // Shared frequency tables (implemented in chips.cc)
 extern const uint16_t kFreqs2Ghz[13];
@@ -295,7 +298,8 @@ struct FwImage {
 
 // Firmware loader & parser (implemented in fw.cc)
 bool load_fw_file(abi::IoRing& ring, const char* filename, usr::Vec<char>& out);
-bool load_iwl_firmware(abi::IoRing& ring, const ChipInfo& chip, FwImage& out);
+bool load_iwl_firmware(abi::IoRing& ring, const ChipInfo& chip, FwImage& out,
+                       uint32_t hw_rev = 0u, uint32_t hw_rf_id = 0u);
 bool parse_iwl_firmware(FwImage& img);
 
 // =========================================================================
@@ -355,7 +359,7 @@ struct IwlTrans {
     uint32_t        rx_read = 0;
     uint32_t        rx_write = 0;
 
-    // Two TX queues: [0] = command queue, [1] = data/mgmt queue
+    // Three TX queues: [0] = command queue, [1] = bcast/mgmt TX queue, [2] = AP data TX queue (Gen 2+)
     struct TxQueue {
         uint8_t* tfd_va = nullptr;
         uint64_t tfd_pa = 0;
@@ -366,9 +370,11 @@ struct IwlTrans {
         uint32_t read_ptr = 0;
         uint16_t seq = 0;
     };
-    TxQueue         txq[2]{};
+    TxQueue         txq[3]{};
     uint8_t*        bc_tbl_va = nullptr;
     uint64_t        bc_tbl_pa = 0;
+    uint8_t*        bc_tbl2_va = nullptr; // Gen 2+ per-queue byte-count table for txq[2]
+    uint64_t        bc_tbl2_pa = 0;
     uint8_t*        ctxt_va = nullptr;   // Gen 2/3/4 Context Info / PRPH scratch
     uint64_t        ctxt_pa = 0;
     uint8_t*        fw_dma_va = nullptr; // Contiguous DMA staging for firmware sections
@@ -408,7 +414,9 @@ struct IwlTrans {
                       uint8_t* resp_out = nullptr, uint32_t* resp_len_out = nullptr,
                       uint32_t timeout_ms = 500u);
     bool     send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
-                           const uint8_t* frame80211, uint32_t frame_len);
+                           const uint8_t* frame80211, uint32_t frame_len,
+                           uint32_t txq_idx = 1u);
+    void     reclaim_tx(uint32_t txq_idx, uint16_t seq_or_idx);
     bool     rx_has_pending();
     bool     pop_rx(RxPacket& out);
     void     repost_rx(uint32_t slot);

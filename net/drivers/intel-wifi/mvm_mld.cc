@@ -24,11 +24,15 @@ constexpr uint8_t kCmdReplyError         = 0x02u; // REPLY_ERROR
 constexpr uint8_t kCmdInitComplete       = 0x04u; // INIT_COMPLETE_NOTIF
 constexpr uint8_t kCmdPhyContext         = 0x08u; // PHY_CONTEXT_CMD
 constexpr uint8_t kCmdAddSta             = 0x18u; // ADD_STA
+constexpr uint8_t kCmdRemoveSta          = 0x19u; // REMOVE_STA
 constexpr uint8_t kCmdTx                 = 0x1Cu; // TX_CMD
 constexpr uint8_t kCmdScdQueueCfg        = 0x1Du; // SCD_QUEUE_CFG (Gen 1 & Gen 2 v2)
 constexpr uint8_t kCmdMacContext         = 0x28u; // MAC_CONTEXT_CMD
+constexpr uint8_t kCmdTimeEvent          = 0x29u; // TIME_EVENT_CMD
+constexpr uint8_t kCmdTimeEventNotif     = 0x2Au; // TIME_EVENT_NOTIFICATION
 constexpr uint8_t kCmdBindingContext     = 0x2Bu; // BINDING_CONTEXT_CMD
 constexpr uint8_t kCmdTimeQuota          = 0x2Cu; // TIME_QUOTA_CMD
+constexpr uint8_t kCmdLq                 = 0x4Eu; // LQ_CMD
 constexpr uint8_t kCmdPhyConfig          = 0x6Au; // PHY_CONFIGURATION_CMD
 constexpr uint8_t kCmdCalibResPhyDb      = 0x6Bu; // CALIB_RES_NOTIF_PHY_DB
 constexpr uint8_t kCmdNvmAccess          = 0x88u; // NVM_ACCESS_CMD
@@ -44,13 +48,17 @@ constexpr uint8_t kCmdBaNotif            = 0xC5u; // BA_NOTIF
 // SYSTEM_GROUP (0x02) opcodes
 constexpr uint8_t kSysInitExtendedCfg    = 0x03u; // INIT_EXTENDED_CFG_CMD
 
-// MAC_CONF_GROUP (0x03) opcodes (MLD API)
-constexpr uint8_t kMacCfgMacConfig       = 0x08u; // MAC_CONFIG_CMD
-constexpr uint8_t kMacCfgLinkConfig      = 0x09u; // LINK_CONFIG_CMD
-constexpr uint8_t kMacCfgStaConfig       = 0x0Au; // STA_CONFIG_CMD
+// MAC_CONF_GROUP (0x03) opcodes (MVM/MLD API)
+constexpr uint8_t kMacCfgSessionProt      = 0x05u; // SESSION_PROTECTION_CMD
+constexpr uint8_t kMacCfgMacConfig        = 0x08u; // MAC_CONFIG_CMD
+constexpr uint8_t kMacCfgLinkConfig       = 0x09u; // LINK_CONFIG_CMD
+constexpr uint8_t kMacCfgStaConfig        = 0x0Au; // STA_CONFIG_CMD
+constexpr uint8_t kMacCfgStaRemove        = 0x0Cu; // STA_REMOVE_CMD
+constexpr uint8_t kMacCfgSessionProtNotif = 0xFBu; // SESSION_PROTECTION_NOTIF
 
 // DATA_PATH_GROUP (0x05) opcodes
 constexpr uint8_t kDpDqaEnable           = 0x00u; // DQA_ENABLE_CMD
+constexpr uint8_t kDpTlcMngConfig        = 0x0Fu; // TLC_MNG_CONFIG_CMD
 constexpr uint8_t kDpScdQueueConfig      = 0x17u; // SCD_QUEUE_CONFIG_CMD
 
 // REGULATORY_AND_NVM_GROUP (0x0C) opcodes
@@ -124,24 +132,53 @@ constexpr uint8_t  kScdCfgEnableQueue    = 1u;
 constexpr uint8_t  kMvmTxFifoBe          = 1u;
 constexpr uint16_t kTxqCfgEnableQueue    = 1u << 0;
 constexpr uint32_t kScdQueueOpAdd        = 0u;
+constexpr uint32_t kScdQueueOpRemove     = 1u;
 constexpr uint8_t  kTidNonQos            = 0u;
 constexpr uint8_t  kTidMgmt              = 8u; // IWL_MAX_TID_COUNT
 
+// Time Event & Session Protection constants (fw/api/time-event.h)
+constexpr uint32_t kTeBssStaAggressiveAssoc = 0u;
+constexpr uint8_t  kTeV2FragNone            = 0u;
+constexpr uint16_t kTeV2NotifHostEventStart = 1u << 0;
+constexpr uint16_t kTeV2NotifHostEventEnd   = 1u << 1;
+constexpr uint16_t kTeV2StartImmediately    = 1u << 11;
+constexpr uint32_t kSessionProtConfAssoc    = 0u;
+
 // TX command flags & rates (fw/api/tx.h, fw/api/rs.h)
 constexpr uint32_t kTxCmdFlgAck          = 1u << 3;
+constexpr uint32_t kTxCmdFlgStaRate      = 1u << 4; // TX_CMD_FLG_STA_RATE
 constexpr uint32_t kTxCmdLifeTimeInf     = 0xFFFFFFFFu;
 constexpr uint16_t kTxCmdFlagsCmdRate    = 1u << 0; // IWL_TX_FLAGS_CMD_RATE
 constexpr uint16_t kTxCmdFlagsEncDis     = 1u << 1; // IWL_TX_FLAGS_ENCRYPT_DIS
 constexpr uint16_t kTxCmdFlagsHighPri    = 1u << 2; // IWL_TX_FLAGS_HIGH_PRI
 constexpr uint32_t kTxOffldMhSizeShift   = 8u;
 
-// Rate encoding v1 (Gen 1/2) & v2/v3 (Gen 3/4)
+// Rate encoding v1 (Gen 1/2) & v2/v3 (Gen 3/4) (fw/api/rs.h)
 constexpr uint32_t kRate1MPlcp           = 10u;
+constexpr uint32_t kRate2MPlcp           = 20u;
+constexpr uint32_t kRate5MPlcp           = 55u;
+constexpr uint32_t kRate11MPlcp          = 110u;
 constexpr uint32_t kRate6MPlcp           = 13u;
+constexpr uint32_t kRate9MPlcp           = 15u;
+constexpr uint32_t kRate12MPlcp          = 5u;
+constexpr uint32_t kRate18MPlcp          = 7u;
+constexpr uint32_t kRate24MPlcp          = 9u;
+constexpr uint32_t kRate36MPlcp          = 11u;
+constexpr uint32_t kRate48MPlcp          = 1u;
+constexpr uint32_t kRate54MPlcp          = 3u;
 constexpr uint32_t kRateMcsCckV1         = 1u << 9;
 constexpr uint32_t kRateMcsAntA          = 1u << 14;
+constexpr uint32_t kRateMcsAntB          = 2u << 14;
 constexpr uint32_t kRateMcsModCckV2      = 0u << 8;
 constexpr uint32_t kRateMcsModOfdmV2     = 1u << 8;
+constexpr uint32_t kRate24MOfdmIdxV2     = 4u; // 0=6M,1=9M,2=12M,3=18M,4=24M,5=36M,6=48M,7=54M
+
+// LQ & TLC rate scaling constants (fw/api/rs.h)
+constexpr uint32_t kLqSsParamsValid      = 1u << 31;
+constexpr uint8_t  kTlcChWidth20Mhz      = 0u;
+constexpr uint8_t  kTlcModeNonHt         = 0u;
+constexpr uint16_t kTlcNonHtRates2G      = 0x0FFFu; // CCK 1..11 + OFDM 6..54 Mbps
+constexpr uint16_t kTlcNonHtRates5G      = 0x0FF0u; // OFDM 6..54 Mbps
 
 // RX MPDU flags & status (fw/api/rx.h)
 constexpr uint32_t kRxStatusCrcOk        = 1u << 0;
@@ -339,6 +376,120 @@ struct [[gnu::packed]] TimeQuotaCmdV1 {
 };
 static_assert(sizeof(TimeQuotaCmdV1) == 48);
 
+// TIME_EVENT_CMD (0x29) & response / notification (fw/api/time-event.h)
+struct [[gnu::packed]] TimeEventCmd {
+    uint32_t id_and_color;
+    uint32_t action;
+    uint32_t id;
+    uint32_t apply_time;
+    uint32_t max_delay;
+    uint32_t depends_on;
+    uint32_t interval;
+    uint32_t duration;
+    uint8_t  repeat;
+    uint8_t  max_frags;
+    uint16_t policy;
+};
+static_assert(sizeof(TimeEventCmd) == 36);
+
+struct [[gnu::packed]] TimeEventResp {
+    uint32_t status;
+    uint32_t id;
+    uint32_t unique_id;
+    uint32_t id_and_color;
+};
+static_assert(sizeof(TimeEventResp) == 16);
+
+struct [[gnu::packed]] TimeEventNotif {
+    uint32_t timestamp;
+    uint32_t session_id;
+    uint32_t unique_id;
+    uint32_t id_and_color;
+    uint32_t action;
+    uint32_t status;
+};
+static_assert(sizeof(TimeEventNotif) == 24);
+
+// MAC_CONF_GROUP (0x03) SESSION_PROTECTION_CMD (0x05) & NOTIF (0xFB)
+struct [[gnu::packed]] SessionProtCmd {
+    uint32_t id_and_color;
+    uint32_t action;
+    uint32_t conf_id;
+    uint32_t duration_tu;
+    uint32_t repetition_count;
+    uint32_t interval;
+};
+static_assert(sizeof(SessionProtCmd) == 24);
+
+struct [[gnu::packed]] SessionProtNotif {
+    uint32_t mac_link_id;
+    uint32_t status;
+    uint32_t start;
+    uint32_t conf_id;
+};
+static_assert(sizeof(SessionProtNotif) == 16);
+
+// LQ_CMD (0x4E) (Gen 1) & DATA_PATH_GROUP (0x05) TLC_MNG_CONFIG_CMD (0x0F) (Gen 2/3/4)
+struct [[gnu::packed]] LqCmd {
+    uint8_t  sta_id;
+    uint8_t  reduced_tpc;
+    uint16_t control;
+    uint8_t  flags;
+    uint8_t  mimo_delim;
+    uint8_t  single_stream_ant_msk;
+    uint8_t  dual_stream_ant_msk;
+    uint8_t  initial_rate_index[4];
+    uint16_t agg_time_limit;
+    uint8_t  agg_disable_start_th;
+    uint8_t  agg_frame_cnt_limit;
+    uint32_t reserved2;
+    uint32_t rs_table[16];
+    uint32_t ss_params;
+};
+static_assert(sizeof(LqCmd) == 88);
+
+// Binary-compatible with iwl_tlc_config_cmd_v3 for NON_HT mode (all trailing fields zero)
+struct [[gnu::packed]] TlcConfigCmdV4 {
+    uint8_t  sta_id;
+    uint8_t  reserved1[3];
+    uint8_t  max_ch_width;
+    uint8_t  mode;
+    uint8_t  chains;
+    uint8_t  sgi_ch_width_supp;
+    uint16_t flags;
+    uint16_t non_ht_rates;
+    uint16_t ht_rates[2][3];
+    uint16_t max_mpdu_len;
+    uint16_t max_tx_op;
+};
+static_assert(sizeof(TlcConfigCmdV4) == 28);
+
+struct [[gnu::packed]] TlcConfigCmdV6 {
+    uint32_t sta_mask;
+    uint32_t phy_id;
+    uint8_t  max_ch_width;
+    uint8_t  mode;
+    uint8_t  chains;
+    uint8_t  sgi_ch_width_supp;
+    uint16_t flags;
+    uint16_t non_ht_rates;
+    uint32_t ht_rates[2][3];
+    uint16_t max_mpdu_len;
+    uint16_t max_tx_op;
+};
+static_assert(sizeof(TlcConfigCmdV6) == 44);
+
+struct [[gnu::packed]] RemoveStaCmd {
+    uint8_t sta_id;
+    uint8_t reserved[3];
+};
+static_assert(sizeof(RemoveStaCmd) == 4);
+
+struct [[gnu::packed]] MldRemoveStaCmd {
+    uint32_t sta_id;
+};
+static_assert(sizeof(MldRemoveStaCmd) == 4);
+
 // ADD_STA (0x18) v7 (44B) & v10 (48B)
 struct [[gnu::packed]] AddStaCmdV7 {
     uint8_t  add_modify;
@@ -415,7 +566,7 @@ struct [[gnu::packed]] TxQueueCfgCmd {
 };
 static_assert(sizeof(TxQueueCfgCmd) == 24);
 
-// DATA_PATH_GROUP (0x05) SCD_QUEUE_CONFIG_CMD (0x17) ADD (36B)
+// DATA_PATH_GROUP (0x05) SCD_QUEUE_CONFIG_CMD (0x17) ADD & REMOVE (both 36B union size)
 struct [[gnu::packed]] ScdQueueCfgAddCmd {
     uint32_t operation;
     uint32_t sta_mask;
@@ -427,6 +578,14 @@ struct [[gnu::packed]] ScdQueueCfgAddCmd {
     uint64_t tfdq_dram_addr;
 };
 static_assert(sizeof(ScdQueueCfgAddCmd) == 36);
+
+struct [[gnu::packed]] ScdQueueCfgRemoveCmd {
+    uint32_t operation;
+    uint32_t sta_mask;
+    uint32_t tid;
+    uint8_t  pad[24];
+};
+static_assert(sizeof(ScdQueueCfgRemoveCmd) == 36);
 
 struct [[gnu::packed]] TxQueueCfgRsp {
     uint16_t queue_number;
@@ -747,6 +906,7 @@ struct MvmMldDev {
     bool            is_mld = false;
     bool            promisc_mgmt = true;
     bool            radio_on = true;
+    bool            associated = false;
     bool            phy_added = false;
     bool            mac_added = false;
     bool            link_added = false;
@@ -754,6 +914,13 @@ struct MvmMldDev {
     bool            binding_added = false;
     bool            bcast_sta_added = false;
     bool            ap_sta_added = false;
+    bool            ap_txq_ready = false;
+    bool            rate_scale_ready = false;
+    bool            use_scd_cfg_v3 = false;
+    bool            te_active = false;
+    uint32_t        te_uid = 0;
+    bool            session_prot_active = false;
+    uint8_t         lq_color = 0;
     bool            mld_mac_v4 = false;
     bool            mld_sta_v3 = true;
 
@@ -802,14 +969,18 @@ inline int16_t decode_rssi_dbm(uint8_t energy_a, uint8_t energy_b) {
     return rssi;
 }
 
-inline uint32_t make_tx_rate_n_flags(const ChipInfo& chip, uint16_t freq_mhz, uint8_t tx_ant) {
+inline uint32_t make_tx_rate_n_flags(const ChipInfo& chip, uint16_t freq_mhz,
+                                     uint8_t tx_ant, bool fast_data = false) {
     const bool is_2g = (freq_mhz < 4800u);
-    const uint32_t ant = ((tx_ant & 1u) ? kRateMcsAntA : (tx_ant & 2u ? (2u << 14) : kRateMcsAntA));
+    const uint32_t ant = (tx_ant & 1u) ? kRateMcsAntA : ((tx_ant & 2u) ? kRateMcsAntB : kRateMcsAntA);
     if (chip.trans >= TransGen::kGen3) {
-        // Rate format v2/v3 (AX210 / BE200): CCK idx 0 = 1 Mbps, Legacy OFDM idx 0 = 6 Mbps
+        // Rate format v2/v3 (AX210 / BE200):
+        //   CCK idx 0 = 1 Mbps, Legacy OFDM idx 0 = 6 Mbps, idx 4 = 24 Mbps
+        if (fast_data) return kRateMcsModOfdmV2 | kRate24MOfdmIdxV2 | ant;
         return (is_2g ? kRateMcsModCckV2 : kRateMcsModOfdmV2) | ant;
     }
     // Rate format v1 (7000/8000/9000 / AX200): PLCP code in bits 7:0
+    if (fast_data) return kRate24MPlcp | ant;
     if (is_2g) return kRate1MPlcp | kRateMcsCckV1 | ant;
     return kRate6MPlcp | ant;
 }
@@ -860,9 +1031,39 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
         case kCmdInitComplete:
             d->got_init_complete = true;
             break;
-        case kCmdTx:
+        case kCmdTx: {
+            ++d->tx_done;
+            uint32_t txq_idx = 1u;
+            if (d->chip && d->chip->trans >= TransGen::kGen2 && d->ap_txq_ready) {
+                // Gen 2/3/4 iwl_tx_resp carries tx_queue (le16) at payload offset 36
+                if (pkt.payload && pkt.payload_len >= 40u) {
+                    const uint16_t hw_qid = abi::rd_le16(pkt.payload + 36u);
+                    if (hw_qid == d->trans.txq[2].hw_qid) {
+                        txq_idx = 2u;
+                    } else if (hw_qid != d->trans.txq[1].hw_qid &&
+                               ((pkt.seq >> 8) & 0x1Fu) == d->trans.txq[2].hw_qid) {
+                        txq_idx = 2u;
+                    }
+                } else if (((pkt.seq >> 8) & 0x1Fu) == d->trans.txq[2].hw_qid) {
+                    txq_idx = 2u;
+                }
+            }
+            d->trans.reclaim_tx(txq_idx, pkt.seq);
+            break;
+        }
         case kCmdBaNotif:
             ++d->tx_done;
+            break;
+        case kCmdTimeEventNotif:
+            if (pkt.payload && pkt.payload_len >= sizeof(TimeEventNotif)) {
+                const uint32_t uid    = abi::rd_le32(pkt.payload + 8u);
+                const uint32_t action = abi::rd_le32(pkt.payload + 16u);
+                const uint32_t status = abi::rd_le32(pkt.payload + 20u);
+                if (d->te_active && uid == d->te_uid &&
+                    ((action & kTeV2NotifHostEventEnd) != 0u || status == 0u)) {
+                    d->te_active = false;
+                }
+            }
             break;
         case kCmdCardStateNotif:
             if (pkt.payload && pkt.payload_len >= 4u) {
@@ -885,6 +1086,17 @@ void handle_notif(MvmMldDev* d, const RxPacket& pkt) {
         case kCmdMfuartLoadNotif:
         default:
             break;
+        }
+        return;
+    }
+
+    if (pkt.group_id == kGrpMacConf && pkt.cmd_id == kMacCfgSessionProtNotif) {
+        if (pkt.payload && pkt.payload_len >= sizeof(SessionProtNotif)) {
+            const uint32_t status = abi::rd_le32(pkt.payload + 4u);
+            const uint32_t start  = abi::rd_le32(pkt.payload + 8u);
+            if (status == 0u || start == 0u) {
+                d->session_prot_active = false;
+            }
         }
         return;
     }
@@ -1156,11 +1368,218 @@ bool mvm_send_mac_ctx(MvmMldDev* d, uint32_t action) {
     cmd.qos_flags = abi::cpu_to_le32(kMacQosFlgUpdateEdca);
     fill_default_edca(cmd.ac, false, d->chip->trans);
 
-    cmd.sta.is_assoc = abi::cpu_to_le32(0u);
-    cmd.sta.bi       = abi::cpu_to_le32(100u);
+    cmd.sta.is_assoc      = abi::cpu_to_le32(d->associated ? 1u : 0u);
+    cmd.sta.bi            = abi::cpu_to_le32(100u);
+    cmd.sta.dtim_interval = abi::cpu_to_le32(d->associated ? 100u : 0u);
     cmd.sta.listen_interval = abi::cpu_to_le32(1u);
+    cmd.sta.assoc_id      = abi::cpu_to_le32(d->associated ? 1u : 0u);
 
     return d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdMacContext), &cmd, sizeof(cmd));
+}
+
+// =========================================================================
+// Time Event (MVM: TIME_EVENT_CMD 0x29) & Session Protection (MLD/Gen2+:
+// MAC_CONF_GROUP 0x03 / SESSION_PROTECTION_CMD 0x05)
+// =========================================================================
+bool mld_start_session_prot(MvmMldDev* d, uint32_t duration_tu) {
+    SessionProtCmd cmd{};
+    cmd.id_and_color = abi::cpu_to_le32(0u);
+    cmd.action       = abi::cpu_to_le32(kCtxtActionAdd);
+    cmd.conf_id      = abi::cpu_to_le32(kSessionProtConfAssoc);
+    cmd.duration_tu  = abi::cpu_to_le32(duration_tu);
+    if (d->trans.send_cmd(make_cmd_id(kGrpMacConf, kMacCfgSessionProt), &cmd, sizeof(cmd))) {
+        d->session_prot_active = true;
+        return true;
+    }
+    return false;
+}
+
+void mld_stop_session_prot(MvmMldDev* d) {
+    if (!d->session_prot_active) return;
+    SessionProtCmd cmd{};
+    cmd.id_and_color = abi::cpu_to_le32(0u);
+    cmd.action       = abi::cpu_to_le32(kCtxtActionRemove);
+    cmd.conf_id      = abi::cpu_to_le32(kSessionProtConfAssoc);
+    (void)d->trans.send_cmd(make_cmd_id(kGrpMacConf, kMacCfgSessionProt), &cmd, sizeof(cmd));
+    d->session_prot_active = false;
+}
+
+void mvm_stop_time_event(MvmMldDev* d) {
+    if (d->session_prot_active) {
+        mld_stop_session_prot(d);
+    }
+    if (!d->te_active) return;
+    TimeEventCmd cmd{};
+    cmd.id_and_color = abi::cpu_to_le32(0u);
+    cmd.action       = abi::cpu_to_le32(kCtxtActionRemove);
+    cmd.id           = abi::cpu_to_le32(d->te_uid);
+    (void)d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdTimeEvent), &cmd, sizeof(cmd));
+    d->te_active = false;
+    d->te_uid = 0u;
+}
+
+bool mvm_start_time_event(MvmMldDev* d, uint32_t duration_tu, uint32_t id = kTeBssStaAggressiveAssoc) {
+    // Newer Gen 2/3 MVM firmwares (AX200 API>=46, AX210) use SESSION_PROTECTION_CMD
+    if (d->chip->trans >= TransGen::kGen3 ||
+        (d->chip->trans == TransGen::kGen2 && d->fw_api_ver >= 46u)) {
+        if (mld_start_session_prot(d, duration_tu)) {
+            return true;
+        }
+    }
+
+    if (d->te_active) {
+        mvm_stop_time_event(d);
+    }
+
+    TimeEventCmd cmd{};
+    cmd.id_and_color = abi::cpu_to_le32(0u);
+    cmd.action       = abi::cpu_to_le32(kCtxtActionAdd);
+    cmd.id           = abi::cpu_to_le32(id);
+    cmd.apply_time   = abi::cpu_to_le32(0u);
+    cmd.max_delay    = abi::cpu_to_le32(duration_tu < 500u ? 100u : 500u);
+    cmd.depends_on   = abi::cpu_to_le32(0u);
+    cmd.interval     = abi::cpu_to_le32(1u);
+    cmd.duration     = abi::cpu_to_le32(duration_tu);
+    cmd.repeat       = 1u;
+    cmd.max_frags    = kTeV2FragNone;
+    cmd.policy       = abi::cpu_to_le16(static_cast<uint16_t>(
+        kTeV2NotifHostEventStart | kTeV2NotifHostEventEnd | kTeV2StartImmediately));
+
+    uint8_t resp[32]{};
+    uint32_t resp_len = sizeof(resp);
+    if (!d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdTimeEvent), &cmd, sizeof(cmd), resp, &resp_len)) {
+        // Fallback to SESSION_PROTECTION_CMD on Gen 2 firmware that removed TIME_EVENT_CMD
+        if (d->chip->trans >= TransGen::kGen2) {
+            return mld_start_session_prot(d, duration_tu);
+        }
+        return false;
+    }
+    if (resp_len >= sizeof(TimeEventResp)) {
+        const uint32_t status = abi::rd_le32(resp + 0u);
+        const uint32_t uid    = abi::rd_le32(resp + 8u);
+        if (status == 0u || (status & 1u) != 0u) {
+            d->te_uid = uid;
+            d->te_active = true;
+            return true;
+        }
+        return false;
+    }
+    d->te_active = true;
+    return true;
+}
+
+void start_channel_protection(MvmMldDev* d, uint32_t duration_tu) {
+    if (!d || !d->radio_on || !d->mac_added) return;
+    if (d->is_mld) {
+        (void)mld_start_session_prot(d, duration_tu);
+    } else {
+        (void)mvm_start_time_event(d, duration_tu, kTeBssStaAggressiveAssoc);
+    }
+}
+
+void stop_channel_protection(MvmMldDev* d) {
+    if (!d) return;
+    if (d->is_mld) {
+        mld_stop_session_prot(d);
+    } else {
+        mvm_stop_time_event(d);
+    }
+}
+
+// =========================================================================
+// Rate Scaling Configuration: LQ_CMD (Gen 1) & TLC_MNG_CONFIG_CMD (Gen 2/3/4)
+// =========================================================================
+bool mvm_send_lq_cmd(MvmMldDev* d, uint8_t sta_id) {
+    LqCmd cmd{};
+    cmd.sta_id = sta_id;
+    d->lq_color = static_cast<uint8_t>((d->lq_color + 1u) & 0x07u);
+    cmd.flags = static_cast<uint8_t>(d->lq_color << 1);
+    cmd.mimo_delim = 0u;
+
+    const uint8_t ant_s = (d->valid_tx_ant & 1u) ? 1u : ((d->valid_tx_ant & 2u) ? 2u : 1u);
+    const uint8_t ant_d = (d->valid_tx_ant & 3u) ? static_cast<uint8_t>(d->valid_tx_ant & 3u) : 1u;
+    cmd.single_stream_ant_msk = ant_s;
+    cmd.dual_stream_ant_msk   = ant_d;
+    for (int i = 0; i < 4; ++i) cmd.initial_rate_index[i] = 0u;
+    cmd.agg_time_limit       = abi::cpu_to_le16(4000u);
+    cmd.agg_disable_start_th = 3u;
+    cmd.agg_frame_cnt_limit  = 1u; // No A-MPDU aggregation without ADDBA
+    cmd.ss_params            = abi::cpu_to_le32(kLqSsParamsValid);
+
+    const uint32_t ant1 = (ant_s == 2u) ? kRateMcsAntB : kRateMcsAntA;
+    const uint32_t ant2 = (ant_d == 3u) ? ((ant1 == kRateMcsAntA) ? kRateMcsAntB : kRateMcsAntA) : ant1;
+    const bool is_2g = (d->cur_freq_mhz < 4800u);
+
+    // Multi-rate retry chain: 54 -> 48 -> 36 -> 24 -> 18 -> 12 -> 11 -> 5.5 -> 2 -> 1 Mbps (2.4 GHz)
+    //                         54 -> 48 -> 36 -> 24 -> 18 -> 12 -> 9 -> 6 Mbps (5 GHz)
+    static constexpr uint32_t kRates2G[16] = {
+        kRate54MPlcp,
+        kRate48MPlcp,
+        kRate36MPlcp,
+        kRate24MPlcp,
+        kRate18MPlcp,
+        kRate12MPlcp,
+        kRate11MPlcp | kRateMcsCckV1,
+        kRate5MPlcp  | kRateMcsCckV1,
+        kRate2MPlcp  | kRateMcsCckV1,
+        kRate1MPlcp  | kRateMcsCckV1,
+        kRate1MPlcp  | kRateMcsCckV1,
+        kRate1MPlcp  | kRateMcsCckV1,
+        kRate1MPlcp  | kRateMcsCckV1,
+        kRate1MPlcp  | kRateMcsCckV1,
+        kRate1MPlcp  | kRateMcsCckV1,
+        kRate1MPlcp  | kRateMcsCckV1,
+    };
+    static constexpr uint32_t kRates5G[16] = {
+        kRate54MPlcp, kRate48MPlcp, kRate36MPlcp, kRate24MPlcp,
+        kRate18MPlcp, kRate12MPlcp, kRate9MPlcp,  kRate6MPlcp,
+        kRate6MPlcp,  kRate6MPlcp,  kRate6MPlcp,  kRate6MPlcp,
+        kRate6MPlcp,  kRate6MPlcp,  kRate6MPlcp,  kRate6MPlcp,
+    };
+
+    const uint32_t* tbl = is_2g ? kRates2G : kRates5G;
+    for (int i = 0; i < 16; ++i) {
+        const uint32_t ant = (i & 1) ? ant2 : ant1;
+        cmd.rs_table[i] = abi::cpu_to_le32(tbl[i] | ant);
+    }
+
+    return d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdLq), &cmd, sizeof(cmd));
+}
+
+bool send_tlc_config(MvmMldDev* d, uint8_t sta_id) {
+    const uint8_t chains = (d->valid_tx_ant & 0x03u) ? static_cast<uint8_t>(d->valid_tx_ant & 0x03u) : 0x01u;
+    const uint16_t non_ht = (d->cur_freq_mhz < 4800u) ? kTlcNonHtRates2G : kTlcNonHtRates5G;
+    const uint16_t cid = make_cmd_id(kGrpDataPath, kDpTlcMngConfig);
+
+    if (d->is_mld) {
+        // MLD (BE200): TLC_MNG_CONFIG_CMD v6 (44B)
+        TlcConfigCmdV6 cmd6{};
+        cmd6.sta_mask     = abi::cpu_to_le32(1u << sta_id);
+        cmd6.phy_id       = abi::cpu_to_le32(0u);
+        cmd6.max_ch_width = kTlcChWidth20Mhz;
+        cmd6.mode         = kTlcModeNonHt;
+        cmd6.chains       = chains;
+        cmd6.non_ht_rates = abi::cpu_to_le16(non_ht);
+        if (d->trans.send_cmd(cid, &cmd6, sizeof(cmd6))) {
+            return true;
+        }
+    }
+
+    // Gen 2/3 MVM (AX200/AX210): TLC_MNG_CONFIG_CMD v3/v4 (28B)
+    TlcConfigCmdV4 cmd4{};
+    cmd4.sta_id       = sta_id;
+    cmd4.max_ch_width = kTlcChWidth20Mhz;
+    cmd4.mode         = kTlcModeNonHt;
+    cmd4.chains       = chains;
+    cmd4.non_ht_rates = abi::cpu_to_le16(non_ht);
+    if (d->trans.send_cmd(cid, &cmd4, sizeof(cmd4))) {
+        return true;
+    }
+    // Very early Gen 2 v2 API is 4 bytes shorter (24B)
+    if (d->chip->trans == TransGen::kGen2) {
+        return d->trans.send_cmd(cid, &cmd4, sizeof(cmd4) - 4u);
+    }
+    return false;
 }
 
 bool mvm_send_binding(MvmMldDev* d, uint32_t action) {
@@ -1222,35 +1641,52 @@ bool mvm_add_sta(MvmMldDev* d, uint8_t sta_id, const uint8_t addr[6], uint8_t st
     return d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdAddSta), &cmd7, sizeof(cmd7));
 }
 
-bool configure_tx_queue_gen2_plus(MvmMldDev* d, uint32_t sta_mask, uint8_t tid) {
+void mvm_remove_sta(MvmMldDev* d, uint8_t sta_id) {
+    RemoveStaCmd cmd{};
+    cmd.sta_id = sta_id;
+    (void)d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdRemoveSta), &cmd, sizeof(cmd));
+}
+
+bool configure_tx_queue_gen2_plus(MvmMldDev* d, uint32_t txq_idx, uint32_t sta_mask, uint8_t tid) {
+    if (txq_idx != 1u && txq_idx != 2u) return false;
+    const uint64_t tfd_pa = d->trans.txq[txq_idx].tfd_pa;
+    const uint64_t bc_pa  = (txq_idx == 2u) ? d->trans.bc_tbl2_pa : d->trans.bc_tbl_pa;
+    if (tfd_pa == 0u || bc_pa == 0u) return false;
+
     // cb_size = log2(kTxRingCount) - 3; for 64 TFDs -> 6 - 3 = 3
     uint32_t cb_exp = 0;
     for (uint32_t n = kTxRingCount; n > 8u; n >>= 1) ++cb_exp;
 
+    auto apply_rsp = [&](const uint8_t* resp, uint32_t resp_len) -> bool {
+        if (resp_len >= sizeof(TxQueueCfgRsp)) {
+            const uint16_t qnum  = abi::rd_le16(resp);
+            const uint16_t flags = abi::rd_le16(resp + 2u);
+            const uint16_t wptr  = abi::rd_le16(resp + 4u);
+            if (flags != 0u || qnum >= 512u) return false;
+            d->trans.txq[txq_idx].hw_qid    = qnum;
+            d->trans.txq[txq_idx].write_ptr = wptr & (kTxRingCount - 1u);
+            d->trans.txq[txq_idx].read_ptr  = d->trans.txq[txq_idx].write_ptr;
+            return true;
+        }
+        return true;
+    };
+
     uint8_t resp[64]{};
     uint32_t resp_len = sizeof(resp);
 
-    // Gen 3/4 (and newer Gen 2): DATA_PATH_GROUP (0x05) / SCD_QUEUE_CONFIG_CMD (0x17)
-    if (d->chip->trans >= TransGen::kGen3 || d->is_mld) {
+    // Gen 3/4 (and Gen 2 firmwares using v3+): DATA_PATH_GROUP (0x05) / SCD_QUEUE_CONFIG_CMD (0x17)
+    if (d->chip->trans >= TransGen::kGen3 || d->is_mld || d->use_scd_cfg_v3) {
         ScdQueueCfgAddCmd cmd{};
         cmd.operation      = abi::cpu_to_le32(kScdQueueOpAdd);
         cmd.sta_mask       = abi::cpu_to_le32(sta_mask);
         cmd.tid            = tid;
         cmd.flags          = abi::cpu_to_le32(0u);
         cmd.cb_size        = abi::cpu_to_le32(cb_exp);
-        cmd.bc_dram_addr   = abi::cpu_to_le64(d->trans.bc_tbl_pa);
-        cmd.tfdq_dram_addr = abi::cpu_to_le64(d->trans.txq[1].tfd_pa);
-        if (d->trans.send_cmd(make_cmd_id(kGrpDataPath, kDpScdQueueConfig), &cmd, sizeof(cmd), resp, &resp_len)) {
-            if (resp_len >= sizeof(TxQueueCfgRsp)) {
-                const uint16_t qnum  = abi::rd_le16(resp);
-                const uint16_t flags = abi::rd_le16(resp + 2u);
-                const uint16_t wptr  = abi::rd_le16(resp + 4u);
-                if (flags == 0u && qnum < 512u) {
-                    d->trans.txq[1].hw_qid    = qnum;
-                    d->trans.txq[1].write_ptr = wptr & (kTxRingCount - 1u);
-                    d->trans.txq[1].read_ptr  = d->trans.txq[1].write_ptr;
-                }
-            }
+        cmd.bc_dram_addr   = abi::cpu_to_le64(bc_pa);
+        cmd.tfdq_dram_addr = abi::cpu_to_le64(tfd_pa);
+        if (d->trans.send_cmd(make_cmd_id(kGrpDataPath, kDpScdQueueConfig), &cmd, sizeof(cmd), resp, &resp_len) &&
+            apply_rsp(resp, resp_len)) {
+            d->use_scd_cfg_v3 = true;
             return true;
         }
     }
@@ -1261,49 +1697,53 @@ bool configure_tx_queue_gen2_plus(MvmMldDev* d, uint32_t sta_mask, uint8_t tid) 
     cmd2.tid           = tid;
     cmd2.flags         = abi::cpu_to_le16(kTxqCfgEnableQueue);
     cmd2.cb_size       = abi::cpu_to_le32(cb_exp);
-    cmd2.byte_cnt_addr = abi::cpu_to_le64(d->trans.bc_tbl_pa);
-    cmd2.tfdq_addr     = abi::cpu_to_le64(d->trans.txq[1].tfd_pa);
+    cmd2.byte_cnt_addr = abi::cpu_to_le64(bc_pa);
+    cmd2.tfdq_addr     = abi::cpu_to_le64(tfd_pa);
     resp_len = sizeof(resp);
-    if (d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdScdQueueCfg), &cmd2, sizeof(cmd2), resp, &resp_len)) {
-        if (resp_len >= sizeof(TxQueueCfgRsp)) {
-            const uint16_t qnum  = abi::rd_le16(resp);
-            const uint16_t flags = abi::rd_le16(resp + 2u);
-            const uint16_t wptr  = abi::rd_le16(resp + 4u);
-            if (flags == 0u && qnum < 512u) {
-                d->trans.txq[1].hw_qid    = qnum;
-                d->trans.txq[1].write_ptr = wptr & (kTxRingCount - 1u);
-                d->trans.txq[1].read_ptr  = d->trans.txq[1].write_ptr;
-            }
-        }
+    if (d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdScdQueueCfg), &cmd2, sizeof(cmd2), resp, &resp_len) &&
+        apply_rsp(resp, resp_len)) {
         return true;
     }
 
     // Fallback: try wide DATA_PATH_GROUP / SCD_QUEUE_CONFIG_CMD on Gen 2 firmware that uses v3
-    if (d->chip->trans == TransGen::kGen2) {
+    if (d->chip->trans == TransGen::kGen2 && !d->use_scd_cfg_v3) {
         ScdQueueCfgAddCmd cmd3{};
         cmd3.operation      = abi::cpu_to_le32(kScdQueueOpAdd);
         cmd3.sta_mask       = abi::cpu_to_le32(sta_mask);
         cmd3.tid            = tid;
         cmd3.flags          = abi::cpu_to_le32(0u);
         cmd3.cb_size        = abi::cpu_to_le32(cb_exp);
-        cmd3.bc_dram_addr   = abi::cpu_to_le64(d->trans.bc_tbl_pa);
-        cmd3.tfdq_dram_addr = abi::cpu_to_le64(d->trans.txq[1].tfd_pa);
+        cmd3.bc_dram_addr   = abi::cpu_to_le64(bc_pa);
+        cmd3.tfdq_dram_addr = abi::cpu_to_le64(tfd_pa);
         resp_len = sizeof(resp);
-        if (d->trans.send_cmd(make_cmd_id(kGrpDataPath, kDpScdQueueConfig), &cmd3, sizeof(cmd3), resp, &resp_len)) {
-            if (resp_len >= sizeof(TxQueueCfgRsp)) {
-                const uint16_t qnum  = abi::rd_le16(resp);
-                const uint16_t flags = abi::rd_le16(resp + 2u);
-                const uint16_t wptr  = abi::rd_le16(resp + 4u);
-                if (flags == 0u && qnum < 512u) {
-                    d->trans.txq[1].hw_qid    = qnum;
-                    d->trans.txq[1].write_ptr = wptr & (kTxRingCount - 1u);
-                    d->trans.txq[1].read_ptr  = d->trans.txq[1].write_ptr;
-                }
-            }
+        if (d->trans.send_cmd(make_cmd_id(kGrpDataPath, kDpScdQueueConfig), &cmd3, sizeof(cmd3), resp, &resp_len) &&
+            apply_rsp(resp, resp_len)) {
+            d->use_scd_cfg_v3 = true;
             return true;
         }
     }
     return false;
+}
+
+void remove_tx_queue_gen2_plus(MvmMldDev* d, uint32_t sta_mask, uint8_t tid) {
+    if (d->chip->trans < TransGen::kGen2) return;
+
+    if (d->use_scd_cfg_v3 || d->chip->trans >= TransGen::kGen3 || d->is_mld) {
+        ScdQueueCfgRemoveCmd cmd{};
+        cmd.operation = abi::cpu_to_le32(kScdQueueOpRemove);
+        cmd.sta_mask  = abi::cpu_to_le32(sta_mask);
+        cmd.tid       = abi::cpu_to_le32(tid);
+        if (d->trans.send_cmd(make_cmd_id(kGrpDataPath, kDpScdQueueConfig), &cmd, sizeof(cmd))) {
+            return;
+        }
+        if (d->is_mld) return;
+    }
+
+    TxQueueCfgCmd cmd2{};
+    cmd2.sta_id = (sta_mask & (1u << kStaIdBcast)) ? kStaIdBcast : kStaIdAp;
+    cmd2.tid    = tid;
+    cmd2.flags  = abi::cpu_to_le16(0u);
+    (void)d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdScdQueueCfg), &cmd2, sizeof(cmd2));
 }
 
 bool mvm_configure_tx_queue(MvmMldDev* d) {
@@ -1320,7 +1760,11 @@ bool mvm_configure_tx_queue(MvmMldDev* d) {
         cmd.ssn       = 0u;
         return d->trans.send_cmd(make_cmd_id(kGrpLegacy, kCmdScdQueueCfg), &cmd, sizeof(cmd));
     }
-    return configure_tx_queue_gen2_plus(d, (1u << kStaIdAp) | (1u << kStaIdBcast), kTidNonQos);
+    // Gen 2/3: allocate txq[1] exclusively for broadcast/management STA
+    if (configure_tx_queue_gen2_plus(d, 1u, 1u << kStaIdBcast, kTidMgmt)) {
+        return true;
+    }
+    return configure_tx_queue_gen2_plus(d, 1u, 1u << kStaIdBcast, kTidNonQos);
 }
 
 // =========================================================================
@@ -1339,9 +1783,10 @@ bool mld_send_mac_cfg(MvmMldDev* d, uint32_t action) {
     if (!d->radio_on) f = 0u;
     cmd.v3.filter_flags = abi::cpu_to_le32(f);
 
-    cmd.v3.he_support  = 1u;
-    cmd.v3.eht_support = 1u;
-    cmd.v3.client.is_assoc = 0u;
+    cmd.v3.he_support      = 1u;
+    cmd.v3.eht_support     = 1u;
+    cmd.v3.client.is_assoc = d->associated ? 1u : 0u;
+    cmd.v3.client.assoc_id = abi::cpu_to_le16(d->associated ? 1u : 0u);
 
     const uint16_t cid = make_cmd_id(kGrpMacConf, kMacCfgMacConfig);
     if (d->mld_mac_v4) {
@@ -1366,12 +1811,15 @@ bool mld_send_link_cfg(MvmMldDev* d, uint32_t action, bool active, uint32_t modi
     __builtin_memcpy(cmd.local_link_addr, d->mac, 6);
     cmd.modify_mask = abi::cpu_to_le32(modify_mask);
     cmd.active      = abi::cpu_to_le32(active ? 1u : 0u);
+    // Keep block_tx = 0 (since LINK_CONFIG_CMD v5+, byte 0 of the old v1 listen_lmac slot is block_tx)
+    cmd.block_tx    = 0u;
 
     cmd.cck_rates  = abi::cpu_to_le32(0x0Fu);
     cmd.ofdm_rates = abi::cpu_to_le32(0x15u);
     cmd.qos_flags  = abi::cpu_to_le32(kMacQosFlgUpdateEdca);
     fill_default_edca(cmd.ac, true, d->chip->trans);
-    cmd.bi = abi::cpu_to_le32(100u);
+    cmd.bi            = abi::cpu_to_le32(100u);
+    cmd.dtim_interval = abi::cpu_to_le32(d->associated ? 100u : 0u);
 
     if (nic_mac_valid(d->cur_bssid)) {
         __builtin_memcpy(cmd.ref_bssid_addr, d->cur_bssid, 6);
@@ -1423,6 +1871,12 @@ bool mld_send_sta_cfg(MvmMldDev* d, uint32_t sta_id, const uint8_t addr[6], uint
     return d->trans.send_cmd(cid, &cmd2, sizeof(cmd2));
 }
 
+void mld_remove_sta(MvmMldDev* d, uint32_t sta_id) {
+    MldRemoveStaCmd cmd{};
+    cmd.sta_id = abi::cpu_to_le32(sta_id);
+    (void)d->trans.send_cmd(make_cmd_id(kGrpMacConf, kMacCfgStaRemove), &cmd, sizeof(cmd));
+}
+
 // =========================================================================
 // Unified Radio Context Bringup (MVM + MLD)
 // =========================================================================
@@ -1446,10 +1900,10 @@ bool bringup_radio_contexts(MvmMldDev* d) {
         if (mld_send_sta_cfg(d, kStaIdBcast, kBcastMac, kMldStaTypeBcastMgmt)) {
             d->bcast_sta_added = true;
         }
-        if (mld_send_sta_cfg(d, kStaIdAp, kBcastMac, kMldStaTypePeer)) {
-            d->ap_sta_added = true;
+        // Allocate txq[1] exclusively for broadcast/management STA; txq[2] is added per-AP in set_bssid()
+        if (!configure_tx_queue_gen2_plus(d, 1u, 1u << kStaIdBcast, kTidMgmt)) {
+            (void)configure_tx_queue_gen2_plus(d, 1u, 1u << kStaIdBcast, kTidNonQos);
         }
-        (void)configure_tx_queue_gen2_plus(d, (1u << kStaIdAp) | (1u << kStaIdBcast), kTidNonQos);
         return d->phy_added || d->mac_added;
     }
 
@@ -1463,9 +1917,6 @@ bool bringup_radio_contexts(MvmMldDev* d) {
     mvm_send_time_quota(d);
     if (mvm_add_sta(d, kStaIdBcast, kBcastMac, kMvmStaTypeGenPurpose, false)) {
         d->bcast_sta_added = true;
-    }
-    if (mvm_add_sta(d, kStaIdAp, kBcastMac, kMvmStaTypeLink, false)) {
-        d->ap_sta_added = true;
     }
     (void)mvm_configure_tx_queue(d);
     return d->phy_added || d->mac_added;
@@ -1481,7 +1932,15 @@ bool mvm_mld_set_freq(void* ctx, uint16_t freq_mhz) {
     if (ch == 0u) return false;
     if (freq_mhz >= 5925u && !d->chip->has_6ghz) return false;
     if (freq_mhz >= 4800u && freq_mhz < 5925u && !d->chip->has_5ghz) return false;
-    if (freq_mhz == d->cur_freq_mhz && d->phy_added) return true;
+
+    const bool unassoc_scan = (!d->associated && !nic_mac_valid(d->cur_bssid));
+    if (freq_mhz == d->cur_freq_mhz && d->phy_added) {
+        // Still start/refresh scan dwell Time Event when WifiSta starts scanning on the current channel
+        if (unassoc_scan && d->radio_on && d->mac_added) {
+            start_channel_protection(d, 180u);
+        }
+        return true;
+    }
 
     const bool band_changed = (freq_to_fw_band(freq_mhz) != freq_to_fw_band(d->cur_freq_mhz));
     const uint32_t action = d->phy_added ? kCtxtActionModify : kCtxtActionAdd;
@@ -1500,34 +1959,138 @@ bool mvm_mld_set_freq(void* ctx, uint16_t freq_mhz) {
     if (d->is_mld && d->link_added && band_changed) {
         (void)mld_send_link_cfg(d, kCtxtActionModify, d->radio_on, kLinkModifyRatesInfo);
     }
+
+    if (unassoc_scan && d->radio_on && d->mac_added) {
+        // Keep radio awake ~180 TU on newly tuned channel so firmware receives Beacons & Probe Responses
+        start_channel_protection(d, 180u);
+    } else if (d->associated && band_changed && d->ap_sta_added) {
+        // Refresh rate table when switching bands (e.g. CCK is disallowed on 5/6 GHz)
+        d->rate_scale_ready = (d->chip->trans == TransGen::kGen1)
+                                  ? mvm_send_lq_cmd(d, kStaIdAp)
+                                  : send_tlc_config(d, kStaIdAp);
+    }
     return true;
 }
 
 void mvm_mld_set_bssid(void* ctx, const uint8_t bssid[6]) {
     auto* d = static_cast<MvmMldDev*>(ctx);
     if (!d || !bssid) return;
+
+    const bool valid = nic_mac_valid(bssid);
+    if (!valid) {
+        // Teardown AP STA & per-STA TXQ (entering disconnect or scan)
+        d->associated = false;
+        d->rate_scale_ready = false;
+        stop_channel_protection(d);
+        __builtin_memset(d->cur_bssid, 0, 6);
+
+        if (d->chip->trans >= TransGen::kGen2 && d->ap_txq_ready) {
+            remove_tx_queue_gen2_plus(d, 1u << kStaIdAp, kTidNonQos);
+            d->ap_txq_ready = false;
+        }
+        if (d->ap_sta_added) {
+            if (d->is_mld) {
+                mld_remove_sta(d, kStaIdAp);
+            } else {
+                mvm_remove_sta(d, kStaIdAp);
+            }
+            d->ap_sta_added = false;
+        }
+
+        if (d->is_mld) {
+            if (d->mac_added) (void)mld_send_mac_cfg(d, kCtxtActionModify);
+            if (d->link_added) {
+                (void)mld_send_link_cfg(d, kCtxtActionModify, d->radio_on, kLinkModifyRatesInfo);
+            }
+        } else {
+            if (d->mac_added) (void)mvm_send_mac_ctx(d, kCtxtActionModify);
+        }
+        return;
+    }
+
+    // Reconnecting/roaming to a different AP: cleanly remove previous AP TXQ & STA first
+    const bool bssid_changed = (__builtin_memcmp(d->cur_bssid, bssid, 6) != 0);
+    if (bssid_changed && d->ap_txq_ready && d->chip->trans >= TransGen::kGen2) {
+        remove_tx_queue_gen2_plus(d, 1u << kStaIdAp, kTidNonQos);
+        d->ap_txq_ready = false;
+    }
+    if (bssid_changed && d->ap_sta_added) {
+        if (d->is_mld) {
+            mld_remove_sta(d, kStaIdAp);
+        } else {
+            mvm_remove_sta(d, kStaIdAp);
+        }
+        d->ap_sta_added = false;
+    }
+
     __builtin_memcpy(d->cur_bssid, bssid, 6);
-    const uint8_t* peer_addr = nic_mac_valid(bssid) ? bssid : kBcastMac;
+    d->associated = false;
+    d->rate_scale_ready = false;
 
     if (d->is_mld) {
         if (d->mac_added) (void)mld_send_mac_cfg(d, kCtxtActionModify);
         if (d->link_added) {
-            (void)mld_send_link_cfg(d, kCtxtActionModify, d->radio_on, kLinkModifyRatesInfo);
+            d->link_active = d->radio_on;
+            (void)mld_send_link_cfg(d, kCtxtActionModify, d->radio_on,
+                                    kLinkModifyActive | kLinkModifyRatesInfo | kLinkModifyQosParams);
         }
-        (void)mld_send_sta_cfg(d, kStaIdAp, peer_addr, kMldStaTypePeer);
-        d->ap_sta_added = true;
-        return;
+        if (mld_send_sta_cfg(d, kStaIdAp, bssid, kMldStaTypePeer)) {
+            d->ap_sta_added = true;
+        }
+    } else {
+        if (d->mac_added) (void)mvm_send_mac_ctx(d, kCtxtActionModify);
+        if (mvm_add_sta(d, kStaIdAp, bssid, kMvmStaTypeLink, d->ap_sta_added)) {
+            d->ap_sta_added = true;
+        }
     }
 
-    if (d->mac_added) (void)mvm_send_mac_ctx(d, kCtxtActionModify);
-    (void)mvm_add_sta(d, kStaIdAp, peer_addr, kMvmStaTypeLink, d->ap_sta_added);
-    d->ap_sta_added = true;
+    // On Gen 2/3/4, dynamically allocate per-STA AP queue on txq[2]
+    if (d->chip->trans >= TransGen::kGen2 && d->ap_sta_added && !d->ap_txq_ready) {
+        d->ap_txq_ready = configure_tx_queue_gen2_plus(d, 2u, 1u << kStaIdAp, kTidNonQos);
+    }
+
+    // Protect Auth / Assoc / 4-way handshake for ~2.5s so firmware stays awake on-channel
+    start_channel_protection(d, 2500u);
 }
 
 void mvm_mld_set_filter(void* ctx, bool promisc_mgmt) {
     auto* d = static_cast<MvmMldDev*>(ctx);
     if (!d) return;
     d->promisc_mgmt = promisc_mgmt;
+
+    const bool have_bssid = nic_mac_valid(d->cur_bssid);
+    if (!promisc_mgmt && have_bssid) {
+        // Transition into associated state with full multi-rate scaling
+        d->associated = true;
+        if (d->is_mld) {
+            if (d->mac_added) (void)mld_send_mac_cfg(d, kCtxtActionModify);
+            if (d->link_added) {
+                d->link_active = d->radio_on;
+                (void)mld_send_link_cfg(d, kCtxtActionModify, d->radio_on,
+                                        kLinkModifyActive | kLinkModifyRatesInfo | kLinkModifyQosParams);
+            }
+            if (d->ap_sta_added) {
+                d->rate_scale_ready = send_tlc_config(d, kStaIdAp);
+            }
+        } else {
+            if (d->mac_added) (void)mvm_send_mac_ctx(d, kCtxtActionModify);
+            mvm_send_time_quota(d);
+            if (d->ap_sta_added) {
+                d->rate_scale_ready = (d->chip->trans == TransGen::kGen1)
+                                          ? mvm_send_lq_cmd(d, kStaIdAp)
+                                          : send_tlc_config(d, kStaIdAp);
+            }
+        }
+        // MAC/Link is now associated & scheduled via quota/active link; stop temporary assoc TE
+        stop_channel_protection(d);
+        return;
+    }
+
+    if (promisc_mgmt && !have_bssid) {
+        d->associated = false;
+        d->rate_scale_ready = false;
+    }
+
     if (!d->mac_added) return;
     if (d->is_mld) {
         (void)mld_send_mac_cfg(d, kCtxtActionModify);
@@ -1561,7 +2124,19 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt)
     if (len < mac_hdr_len) return false;
 
     const bool is_bcast = (frame[4] & 1u) != 0u;
-    const uint32_t rate_n_flags = make_tx_rate_n_flags(*d->chip, d->cur_freq_mhz, d->valid_tx_ant);
+    const bool have_bssid = nic_mac_valid(d->cur_bssid);
+    const bool is_ap_unicast = (!is_bcast && have_bssid);
+    const bool use_data_rate = (!is_mgmt && is_ap_unicast && d->associated);
+    const bool use_fw_rs     = (use_data_rate && d->rate_scale_ready);
+
+    // Route Gen 2/3/4 unicast AP traffic to per-STA txq[2]; bcast/mgmt & Gen 1 use txq[1]
+    const uint32_t txq_idx = (d->chip->trans >= TransGen::kGen2 && is_ap_unicast && d->ap_txq_ready)
+                                 ? 2u
+                                 : 1u;
+    const uint32_t rate_n_flags = use_fw_rs
+                                      ? 0u
+                                      : make_tx_rate_n_flags(*d->chip, d->cur_freq_mhz,
+                                                             d->valid_tx_ant, use_data_rate);
     const uint32_t offload_assist = static_cast<uint32_t>((mac_hdr_len / 2u) << kTxOffldMhSizeShift);
 
     bool ok = false;
@@ -1571,36 +2146,40 @@ bool mvm_mld_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt)
         hdr.len            = abi::cpu_to_le16(static_cast<uint16_t>(len));
         hdr.offload_assist = abi::cpu_to_le16(static_cast<uint16_t>(offload_assist));
         uint32_t tx_flags  = is_bcast ? 0u : kTxCmdFlgAck;
-        hdr.tx_flags       = abi::cpu_to_le32(tx_flags);
-        hdr.rate_n_flags   = abi::cpu_to_le32(rate_n_flags);
-        hdr.sta_id         = (is_bcast || !nic_mac_valid(d->cur_bssid)) ? kStaIdBcast : kStaIdAp;
-        hdr.sec_ctl        = 0u; // Software crypto in WifiSta
-        hdr.life_time      = abi::cpu_to_le32(kTxCmdLifeTimeInf);
-        hdr.rts_retry_limit  = 60u;
-        hdr.data_retry_limit = is_mgmt ? 7u : 15u;
-        hdr.tid_tspec        = is_mgmt ? kTidMgmt : kTidNonQos;
-        hdr.pm_frame_timeout = abi::cpu_to_le16(is_mgmt ? 2u : 0u);
-        ok = d->trans.send_tx_frame(&hdr, sizeof(hdr), frame, static_cast<uint32_t>(len));
+        if (use_fw_rs) tx_flags |= kTxCmdFlgStaRate;
+        hdr.tx_flags           = abi::cpu_to_le32(tx_flags);
+        hdr.rate_n_flags       = abi::cpu_to_le32(rate_n_flags);
+        hdr.sta_id             = (is_ap_unicast && d->ap_sta_added) ? kStaIdAp : kStaIdBcast;
+        hdr.sec_ctl            = 0u; // Software crypto in WifiSta
+        hdr.initial_rate_index = 0u;
+        hdr.life_time          = abi::cpu_to_le32(kTxCmdLifeTimeInf);
+        hdr.rts_retry_limit    = 60u;
+        hdr.data_retry_limit   = is_mgmt ? 7u : 15u;
+        hdr.tid_tspec          = is_mgmt ? kTidMgmt : kTidNonQos;
+        hdr.pm_frame_timeout   = abi::cpu_to_le16(is_mgmt ? 2u : 0u);
+        ok = d->trans.send_tx_frame(&hdr, sizeof(hdr), frame, static_cast<uint32_t>(len), txq_idx);
     } else if (d->chip->trans == TransGen::kGen2) {
         // Gen 2 (22000/AX200): iwl_tx_cmd_v9
         TxCmdGen2 hdr{};
         hdr.len            = abi::cpu_to_le16(static_cast<uint16_t>(len));
         hdr.offload_assist = abi::cpu_to_le16(static_cast<uint16_t>(offload_assist));
-        uint32_t flags     = static_cast<uint32_t>(kTxCmdFlagsCmdRate | kTxCmdFlagsEncDis);
+        uint32_t flags     = static_cast<uint32_t>(kTxCmdFlagsEncDis);
+        if (!use_fw_rs) flags |= kTxCmdFlagsCmdRate;
         if (is_mgmt) flags |= kTxCmdFlagsHighPri;
         hdr.flags          = abi::cpu_to_le32(flags);
         hdr.rate_n_flags   = abi::cpu_to_le32(rate_n_flags);
-        ok = d->trans.send_tx_frame(&hdr, sizeof(hdr), frame, static_cast<uint32_t>(len));
+        ok = d->trans.send_tx_frame(&hdr, sizeof(hdr), frame, static_cast<uint32_t>(len), txq_idx);
     } else {
         // Gen 3 (AX210/AX211/AX411) & Gen 4 (BE200/BE201/BE202): iwl_tx_cmd
         TxCmdGen3 hdr{};
         hdr.len            = abi::cpu_to_le16(static_cast<uint16_t>(len));
-        uint16_t flags     = kTxCmdFlagsCmdRate | kTxCmdFlagsEncDis;
+        uint16_t flags     = kTxCmdFlagsEncDis;
+        if (!use_fw_rs) flags |= kTxCmdFlagsCmdRate;
         if (is_mgmt) flags |= kTxCmdFlagsHighPri;
         hdr.flags          = abi::cpu_to_le16(flags);
         hdr.offload_assist = abi::cpu_to_le32(offload_assist);
         hdr.rate_n_flags   = abi::cpu_to_le32(rate_n_flags);
-        ok = d->trans.send_tx_frame(&hdr, sizeof(hdr), frame, static_cast<uint32_t>(len));
+        ok = d->trans.send_tx_frame(&hdr, sizeof(hdr), frame, static_cast<uint32_t>(len), txq_idx);
     }
 
     if (ok) ++d->tx_sub;
@@ -1748,6 +2327,9 @@ void mvm_mld_diag(void* ctx, char* buf, size_t max_len) {
     app_s(" cmd="); app_u(d->trans.cmd_ok); app_s("/"); app_u(d->trans.cmd_err);
     app_s(" irq="); app_u(d->trans.irq_count);
     app_s(" ch="); app_u(freq_to_channel(d->cur_freq_mhz));
+    if (d->associated) app_s(" assoc");
+    if (d->rate_scale_ready) app_s(" rs");
+    if (d->ap_txq_ready) { app_s(" q2="); app_u(d->trans.txq[2].hw_qid); }
     if (d->trans.rf_killed) app_s(" rfkill");
     buf[n] = '\0';
 }
@@ -1755,6 +2337,11 @@ void mvm_mld_diag(void* ctx, char* buf, size_t max_len) {
 void mvm_mld_stop(void* ctx) {
     auto* d = static_cast<MvmMldDev*>(ctx);
     if (!d) return;
+    stop_channel_protection(d);
+    if (d->chip && d->chip->trans >= TransGen::kGen2 && d->ap_txq_ready) {
+        remove_tx_queue_gen2_plus(d, 1u << kStaIdAp, kTidNonQos);
+        d->ap_txq_ready = false;
+    }
     if (d->is_mld && d->link_active) {
         (void)mld_send_link_cfg(d, kCtxtActionModify, false, kLinkModifyActive);
         d->link_active = false;
@@ -1784,13 +2371,6 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     usr::pci_dma_on(ring, bdf);
     (void)usr::pci_clear_no_snoop(ring, bdf);
 
-    // Load Linux .ucode (and optional .pnvm on Gen 3/4) before allocating device DMA
-    FwImage fw{};
-    if (!load_iwl_firmware(ring, chip, fw)) {
-        usr::KlogLine(ring).s("iwlwifi: firmware load failed for ").s(chip.name);
-        return nullptr;
-    }
-
     auto* d = static_cast<MvmMldDev*>(usr::malloc(sizeof(MvmMldDev)));
     if (!d) return nullptr;
     new (d) MvmMldDev{};
@@ -1813,11 +2393,8 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
         return nullptr;
     };
 
-    d->chip         = &chip;
-    d->is_mld       = (chip.family == Family::kMld);
-    d->fw_ucode_ver = fw.ucode_ver;
-    d->fw_api_ver   = fw.api_ver;
-    d->fw_phy_cfg   = fw.phy_cfg;
+    d->chip   = &chip;
+    d->is_mld = (chip.family == Family::kMld);
 
     d->trans.ring         = &ring;
     d->trans.nic          = tmp_nic;
@@ -1825,15 +2402,27 @@ NicDev* probe_mvm_mld(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const Chi
     d->trans.mmio         = mmio;
     d->trans.bdf          = bdf;
     d->trans.irq          = pinfo.irq;
-    d->trans.wide_cmd     = (chip.trans >= TransGen::kGen2 || chip.family == Family::kMld || fw.uses_wide_cmd);
+    d->trans.wide_cmd     = (chip.trans >= TransGen::kGen2 || chip.family == Family::kMld);
     d->trans.on_notif     = mvm_on_notif;
     d->trans.on_notif_ctx = d;
 
+    // Power up NIC first so CSR_HW_REV & CSR_HW_RF_ID are populated for CNVi firmware selection
     if (!d->trans.apm_init()) {
         usr::KlogLine(ring).s("iwlwifi: apm_init failed for ").s(chip.name);
         return fail_cleanup();
     }
     apm_started = true;
+
+    // Load exact .ucode (and optional .pnvm on Gen 3/4) for this silicon step + CNVi RF module
+    FwImage fw{};
+    if (!load_iwl_firmware(ring, chip, fw, d->trans.hw_rev, d->trans.hw_rf_id)) {
+        usr::KlogLine(ring).s("iwlwifi: firmware load failed for ").s(chip.name);
+        return fail_cleanup();
+    }
+    d->fw_ucode_ver   = fw.ucode_ver;
+    d->fw_api_ver     = fw.api_ver;
+    d->fw_phy_cfg     = fw.phy_cfg;
+    d->trans.wide_cmd = (chip.trans >= TransGen::kGen2 || chip.family == Family::kMld || fw.uses_wide_cmd);
 
     // Initial PRPH/OTP MAC attempt (may succeed immediately on Gen 2/3/4)
     (void)d->trans.read_eeprom_mac(d->mac);

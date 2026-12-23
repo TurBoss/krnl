@@ -125,9 +125,11 @@ constexpr uint32_t kPrphScratchMtrFormat256B   = 0xC0000u;
 // Gen 1 fixed HW TFD ring size vs Gen 2+ programmable TFD ring size
 constexpr uint32_t kGen1HwTfdCount             = 256u;
 constexpr uint32_t kGen1BcEntriesPerQueue      = 320u; // 256 + 64 dup
+constexpr uint32_t kIwlFirstTbSize             = 20u;  // IWL_FIRST_TB_SIZE (4B cmd_hdr + 16B through dram_info/scratch)
 constexpr uint32_t kMaxDramEntries             = 64u;
 constexpr uint32_t kCtxtAllocSize              = 16384u;
 constexpr uint8_t  kAliveCmdId                 = 0x01u;
+constexpr uint8_t  kTxCmdOpcode                = 0x1Cu; // TX_CMD / REPLY_TX
 
 // =========================================================================
 // Wire-Format DMA Descriptors & Context Info Structures (Little-Endian)
@@ -842,6 +844,7 @@ bool IwlTrans::alloc_rings() {
 
     txq[0].hw_qid = gen2 ? kCmdQueueGen2 : kCmdQueueGen1;
     txq[1].hw_qid = gen2 ? kDataQueueGen2 : kDataQueueGen1;
+    txq[2].hw_qid = gen2 ? (kDataQueueGen2 + 1u) : 0u;
     wide_cmd = gen2;
 
     // RX BD ring (4 KiB covers Gen 1 4B*64, Gen 2 8B*64, Gen 3/4 16B*64)
@@ -860,11 +863,12 @@ bool IwlTrans::alloc_rings() {
         return false;
     }
 
-    // TX queues: [0] command queue, [1] data/mgmt queue
+    // TX queues: [0] command queue, [1] bcast/mgmt TX queue, [2] Gen 2+ AP data TX queue
     // Gen 1 HW expects 256 * 128B = 32 KiB TFD ring; Gen 2+ TFH uses kTxRingCount * 256B = 16 KiB
     const uint32_t tfd_ring_bytes = tfh ? (kTxRingCount * static_cast<uint32_t>(sizeof(TfhTfd)))
                                         : (kGen1HwTfdCount * static_cast<uint32_t>(sizeof(Gen1Tfd)));
-    for (uint32_t q = 0u; q < 2u; ++q) {
+    const uint32_t num_txq = gen2 ? 3u : 2u;
+    for (uint32_t q = 0u; q < num_txq; ++q) {
         if (!alloc_or_zero_dma(nic, *ring, txq[q].tfd_va, txq[q].tfd_pa, tfd_ring_bytes)) {
             return false;
         }
@@ -875,9 +879,23 @@ bool IwlTrans::alloc_rings() {
         txq[q].read_ptr = 0u;
         txq[q].seq = 0u;
     }
+    if (!gen2) {
+        txq[2].tfd_va = nullptr;
+        txq[2].tfd_pa = 0u;
+        txq[2].bufs_va = nullptr;
+        txq[2].bufs_pa = 0u;
+        txq[2].write_ptr = 0u;
+        txq[2].read_ptr = 0u;
+        txq[2].seq = 0u;
+    }
 
-    // SCD byte-count table (8 KiB covers Gen 1 queues 0..12 and Gen 2/3/4 BC tables)
+    // SCD byte-count table (8 KiB covers Gen 1 queues 0..12 and Gen 2/3/4 txq[1] BC table)
     if (!alloc_or_zero_dma(nic, *ring, bc_tbl_va, bc_tbl_pa, 8192u)) return false;
+
+    // Gen 2/3/4 per-queue byte-count table for txq[2] (AP data TX queue)
+    if (gen2) {
+        if (!alloc_or_zero_dma(nic, *ring, bc_tbl2_va, bc_tbl2_pa, 4096u)) return false;
+    }
 
     // Gen 2/3/4 Context Info + PRPH scratch + PRPH info page
     if (gen2) {
@@ -967,11 +985,12 @@ void IwlTrans::free_rings() {
     rx_read = 0u;
     rx_write = 0u;
 
-    for (uint32_t q = 0u; q < 2u; ++q) {
+    for (uint32_t q = 0u; q < 3u; ++q) {
         txq[q].tfd_va = nullptr;
         txq[q].tfd_pa = 0u;
         txq[q].bufs_va = nullptr;
         txq[q].bufs_pa = 0u;
+        txq[q].hw_qid = 0u;
         txq[q].write_ptr = 0u;
         txq[q].read_ptr = 0u;
         txq[q].seq = 0u;
@@ -979,6 +998,8 @@ void IwlTrans::free_rings() {
 
     bc_tbl_va = nullptr;
     bc_tbl_pa = 0u;
+    bc_tbl2_va = nullptr;
+    bc_tbl2_pa = 0u;
     ctxt_va = nullptr;
     ctxt_pa = 0u;
     fw_dma_va = nullptr;
@@ -1443,66 +1464,194 @@ bool IwlTrans::send_cmd(uint16_t cmd_id, const void* data, uint32_t len,
 }
 
 // =========================================================================
-// Data / Management TX Frame Submission
+// Data / Management TX Frame Submission & Reclaim
 // =========================================================================
 
-bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
-                             const uint8_t* frame80211, uint32_t frame_len) {
-    if (!mmio || !txq[1].tfd_va || !txq[1].bufs_va) return false;
-    if (!tx_hdr || hdr_len == 0u || !frame80211 || frame_len == 0u) return false;
-    if (hdr_len + frame_len > kTxBufSize) return false;
+void IwlTrans::reclaim_tx(uint32_t txq_idx, uint16_t seq_or_idx) {
+    if (txq_idx == 0xFFFFFFFFu) {
+        const uint32_t qid = (static_cast<uint32_t>(seq_or_idx) >> 8) & 0x1Fu;
+        if (txq[2].tfd_va && (txq[2].hw_qid & 0x1Fu) == qid) {
+            txq_idx = 2u;
+        } else if (txq[1].tfd_va && (txq[1].hw_qid & 0x1Fu) == qid) {
+            txq_idx = 1u;
+        } else {
+            return;
+        }
+    }
+    if (txq_idx < 1u || txq_idx >= 3u) return;
 
-    TxQueue& q = txq[1];
+    TxQueue& q = txq[txq_idx];
+    if (!q.tfd_va) return;
+
+    const uint32_t hw_ring_size = uses_tfh(chip) ? kTxRingCount : kGen1HwTfdCount;
+    const uint32_t ring_mask = hw_ring_size - 1u;
+    const uint32_t pending = (q.write_ptr - q.read_ptr) & ring_mask;
+    if (pending == 0u) return;
+
+    const uint32_t completed_idx = static_cast<uint32_t>(seq_or_idx & 0xFFu) & ring_mask;
+    const uint32_t dist = (completed_idx - q.read_ptr) & ring_mask;
+    if (dist < pending) {
+        q.read_ptr = (completed_idx + 1u) & ring_mask;
+    }
+}
+
+bool IwlTrans::send_tx_frame(const void* tx_hdr, uint32_t hdr_len,
+                             const uint8_t* frame80211, uint32_t frame_len,
+                             uint32_t txq_idx) {
+    if (!mmio || !tx_hdr || hdr_len == 0u || !frame80211 || frame_len == 0u) return false;
+    if (hdr_len > kTxBufSize - 4u || frame_len > kTxBufSize - 4u - hdr_len) return false;
+
+    if (txq_idx != 1u && txq_idx != 2u) {
+        txq_idx = 1u;
+    }
+    if (txq_idx == 2u && (!txq[2].tfd_va || !txq[2].bufs_va)) {
+        txq_idx = 1u;
+    }
+
+    TxQueue& q = txq[txq_idx];
+    if (!q.tfd_va || !q.bufs_va) return false;
+
     const bool tfh = uses_tfh(chip);
     const uint32_t hw_ring_size = tfh ? kTxRingCount : kGen1HwTfdCount;
-    const uint32_t hw_idx = q.write_ptr & (hw_ring_size - 1u);
+    const uint32_t ring_mask = hw_ring_size - 1u;
+    constexpr uint32_t kMaxInFlight = kTxRingCount - 4u;
+
+    auto ring_full = [&]() -> bool {
+        return ((q.write_ptr - q.read_ptr) & ring_mask) >= kMaxInFlight;
+    };
+
+    if (ring_full()) {
+        // Sync Gen 1 HW read_ptr and drain pending RX notifications (TX_CMD completions)
+        // for up to 2ms before dropping cleanly instead of overwriting an in-flight TFD.
+        for (uint32_t tries = 0u; tries < 20u && ring_full(); ++tries) {
+            tx_poll();
+            for (uint32_t drained = 0u; drained < 16u && rx_has_pending(); ++drained) {
+                RxPacket pkt{};
+                if (!pop_rx(pkt)) break;
+                if (on_notif) on_notif(on_notif_ctx, pkt);
+                repost_rx(pkt.slot);
+            }
+            if (!ring_full()) break;
+            delay_us(100u);
+        }
+        if (ring_full()) return false;
+    }
+
+    const uint32_t hw_idx = q.write_ptr & ring_mask;
     const uint32_t buf_idx = hw_idx & (kTxRingCount - 1u);
 
     uint8_t* buf = q.bufs_va + buf_idx * kTxBufSize;
     const uint64_t buf_pa = q.bufs_pa + static_cast<uint64_t>(buf_idx) * kTxBufSize;
 
-    nic_fast_copy(buf, tx_hdr, hdr_len);
-    nic_fast_copy(buf + hdr_len, frame80211, frame_len);
-    const uint32_t total_len = hdr_len + frame_len;
+    // Prepend 4-byte iwl_cmd_header: cmd=TX_CMD (0x1C), flags/group=0, le16 sequence
+    // Matches Linux QUEUE_TO_SEQ(txq->id) | INDEX_TO_SEQ(idx) in fw/api/cmdhdr.h
+    const uint16_t seq = static_cast<uint16_t>(((q.hw_qid & 0x1Fu) << 8) | (hw_idx & 0xFFu));
+    buf[0] = kTxCmdOpcode;
+    buf[1] = 0x00u;
+    abi::wr_le16(buf + 2, seq);
+
+    nic_fast_copy(buf + 4u, tx_hdr, hdr_len);
+    nic_fast_copy(buf + 4u + hdr_len, frame80211, frame_len);
+    const uint32_t total_len = 4u + hdr_len + frame_len;
+
+    // On 4965 / DVM / Gen 1 MVM (7000/8000/9000), set tx_cmd dram_lsb_ptr/dram_msb_ptr
+    // to point to the 4-byte scratch field at offsetof(tx_cmd, scratch) = 8 inside TB0.
+    if (!tfh && chip && chip->family != Family::kIwl3945 && hdr_len == 56u) {
+        const uint64_t scratch_pa = buf_pa + 4u + 8u;
+        abi::wr_le32(buf + 4u + 44u, static_cast<uint32_t>(scratch_pa & 0xFFFFFFFFULL));
+        buf[4u + 48u] = static_cast<uint8_t>((scratch_pa >> 32) & 0x0Fu);
+    }
 
     if (tfh) {
+        // Gen 2/3/4 TFH: TB0 = IWL_FIRST_TB_SIZE (20B: 4B cmd_hdr + 16B through dram_info),
+        // TB1 = remainder of tx_cmd + 802.11 MAC header + payload (Linux pcie/tx-gen2.c).
         auto* tfd = reinterpret_cast<TfhTfd*>(q.tfd_va + hw_idx * sizeof(TfhTfd));
         __builtin_memset(tfd, 0, sizeof(*tfd));
-        abi::wr_le16(tfd->tbs[0].tb_len, static_cast<uint16_t>(total_len));
-        abi::wr_le64(tfd->tbs[0].addr, buf_pa);
-        tfd->num_tbs = abi::cpu_to_le16(1u);
+        if (total_len > kIwlFirstTbSize) {
+            abi::wr_le16(tfd->tbs[0].tb_len, static_cast<uint16_t>(kIwlFirstTbSize));
+            abi::wr_le64(tfd->tbs[0].addr, buf_pa);
+            abi::wr_le16(tfd->tbs[1].tb_len, static_cast<uint16_t>(total_len - kIwlFirstTbSize));
+            abi::wr_le64(tfd->tbs[1].addr, buf_pa + kIwlFirstTbSize);
+            tfd->num_tbs = abi::cpu_to_le16(2u);
+        } else {
+            abi::wr_le16(tfd->tbs[0].tb_len, static_cast<uint16_t>(total_len));
+            abi::wr_le64(tfd->tbs[0].addr, buf_pa);
+            tfd->num_tbs = abi::cpu_to_le16(1u);
+        }
     } else {
         auto* tfd = reinterpret_cast<Gen1Tfd*>(q.tfd_va + hw_idx * sizeof(Gen1Tfd));
         __builtin_memset(tfd, 0, sizeof(*tfd));
-        abi::wr_le32(tfd->tbs[0].lo, static_cast<uint32_t>(buf_pa & 0xFFFFFFFFULL));
-        const uint16_t hi_n_len = static_cast<uint16_t>(
-            ((total_len & 0xFFFu) << 4) | static_cast<uint32_t>((buf_pa >> 32) & 0xFu));
-        abi::wr_le16(tfd->tbs[0].hi_n_len, hi_n_len);
-        tfd->num_tbs = 1u;
+
+        auto set_gen1_tb = [&](uint8_t tb_idx, uint64_t addr, uint32_t len) {
+            abi::wr_le32(tfd->tbs[tb_idx].lo, static_cast<uint32_t>(addr & 0xFFFFFFFFULL));
+            const uint16_t hi_n_len = static_cast<uint16_t>(
+                ((len & 0x0FFFu) << 4) | static_cast<uint32_t>((addr >> 32) & 0x0Fu));
+            abi::wr_le16(tfd->tbs[tb_idx].hi_n_len, hi_n_len);
+        };
+
+        if (chip && chip->family == Family::kIwl3945) {
+            // 3945: TB0 = 4B cmd_hdr + il3945_tx_cmd + dword-aligned MAC header, TB1 = payload
+            // (Linux iwlegacy/3945-mac.c il3945_tx_skb).
+            uint32_t first_len = total_len;
+            if (frame_len >= 2u) {
+                const uint32_t mac_hdr = static_cast<uint32_t>(
+                    wifi::ieee80211_hdr_len(abi::rd_le16(frame80211)));
+                const uint32_t aligned_hdr = (mac_hdr + 3u) & ~3u;
+                if (4u + hdr_len + aligned_hdr < total_len) {
+                    first_len = 4u + hdr_len + aligned_hdr;
+                }
+            }
+            if (first_len < total_len) {
+                set_gen1_tb(0u, buf_pa, first_len);
+                set_gen1_tb(1u, buf_pa + first_len, total_len - first_len);
+                tfd->num_tbs = 2u;
+            } else {
+                set_gen1_tb(0u, buf_pa, total_len);
+                tfd->num_tbs = 1u;
+            }
+        } else if (total_len > kIwlFirstTbSize) {
+            // 4965 / DVM / Gen 1 MVM: TB0 = IWL_FIRST_TB_SIZE (20B), TB1 = rest (Linux pcie/tx.c).
+            set_gen1_tb(0u, buf_pa, kIwlFirstTbSize);
+            set_gen1_tb(1u, buf_pa + kIwlFirstTbSize, total_len - kIwlFirstTbSize);
+            tfd->num_tbs = 2u;
+        } else {
+            set_gen1_tb(0u, buf_pa, total_len);
+            tfd->num_tbs = 1u;
+        }
     }
 
-    // Update SCD byte-count table (802.11 frame length + 4-byte FCS)
-    if (bc_tbl_va) {
+    // Update SCD byte-count table (select bc_tbl2_va for Gen 2+ txq[2], else bc_tbl_va)
+    uint8_t* bc_va = (txq_idx == 2u && bc_tbl2_va) ? bc_tbl2_va : bc_tbl_va;
+    if (bc_va) {
         const uint32_t bc = frame_len + 4u;
         if (is_gen3_plus(chip)) {
             const uint16_t ent = static_cast<uint16_t>(bc & 0x3FFFu);
-            abi::wr_le16(bc_tbl_va + hw_idx * 2u, ent);
+            abi::wr_le16(bc_va + hw_idx * 2u, ent);
         } else if (is_gen2_plus(chip)) {
             const uint16_t dwords = static_cast<uint16_t>(((bc + 3u) >> 2) & 0x0FFFu);
-            abi::wr_le16(bc_tbl_va + hw_idx * 2u, dwords);
+            abi::wr_le16(bc_va + hw_idx * 2u, dwords);
         } else {
             const uint32_t q_base = q.hw_qid * kGen1BcEntriesPerQueue;
-            const uint16_t ent = static_cast<uint16_t>(bc & 0x0FFFu);
-            abi::wr_le16(bc_tbl_va + (q_base + hw_idx) * 2u, ent);
+            uint32_t gen1_bc = frame_len + 8u; // 4B FCS + 4B delimiter
+            if (chip && chip->family == Family::kMvm) {
+                gen1_bc = (gen1_bc + 3u) >> 2; // 7000/8000/9000 use dwords
+            }
+            uint16_t ent = static_cast<uint16_t>(gen1_bc & 0x0FFFu);
+            if (chip && (chip->family == Family::kMvm || chip->family == Family::kDvm) &&
+                hdr_len == 56u) {
+                const uint8_t sta_id = buf[4u + 16u];
+                ent = static_cast<uint16_t>(ent | ((static_cast<uint16_t>(sta_id) & 0x0Fu) << 12));
+            }
+            abi::wr_le16(bc_va + (q_base + hw_idx) * 2u, ent);
             if (hw_idx < 64u) {
-                abi::wr_le16(bc_tbl_va + (q_base + kGen1HwTfdCount + hw_idx) * 2u, ent);
+                abi::wr_le16(bc_va + (q_base + kGen1HwTfdCount + hw_idx) * 2u, ent);
             }
         }
     }
 
     nic_dma_wmb();
-    q.write_ptr = (hw_idx + 1u) & (hw_ring_size - 1u);
-    ++q.seq;
+    q.write_ptr = (hw_idx + 1u) & ring_mask;
+    q.seq = seq;
     write_tx_wptr_hw(mmio, chip, q.hw_qid, q.write_ptr);
     ++tx_pkts;
     return true;
