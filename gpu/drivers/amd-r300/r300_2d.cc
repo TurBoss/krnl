@@ -15,7 +15,6 @@ void r300_init_2d(R300Dev* d) {
     w32(d, kRegDpWriteMask, 0xFFFFFFFFu);
     w32(d, kRegIsyncCntl, 0x0000001Fu); // Hardware 2D<->3D auto-sync
     r300_flush_caches_mmio(d);
-    r300_invalidate_cache(d);
 }
 
 bool r300_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
@@ -137,57 +136,4 @@ bool r300_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
     return true;
 }
 
-bool r300_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                       uint32_t w, uint32_t h, uint16_t z16) {
-    if (w == 0u || h == 0u) return true;
-    auto* d = reinterpret_cast<R300Dev*>(self);
-    if (pitch_px == 0u || pitch_px > 4096u || ((pitch_px * 2u) & 63u) != 0u || w > pitch_px || h > 4095u) return false;
-    const uint64_t hw_pitch = r300_hw_pitch_bytes(pitch_px, 2u);
-    if (static_cast<uint64_t>(z_vram_off) + static_cast<uint64_t>(h) * hw_pitch > d->base.vram_bytes) {
-        return false;
-    }
-    r300_sync_3d_to_2d(d);
-    r300_emit_reg(d, kRegDpGuiMasterCntl,
-        kGmcDstPitchOffCntl | kGmcDst16Bpp | kGmcBrushSolidColor |
-        kGmcRop3PatCopy | kGmcClrCmpCntlDis | kGmcAuxClipDis);
-    r300_emit_reg(d, kRegDstPitchOffset, r300_pitch_offset_bpp(d->mc_fb_base, z_vram_off, pitch_px, 2u));
-    r300_emit_reg(d, kRegDpWriteMask, 0xFFFFFFFFu);
-    r300_emit_reg(d, kRegDpBrushFrgdClr, static_cast<uint32_t>(z16));
-    r300_emit_reg(d, kRegDpCntl, 3u);
-    r300_emit_reg(d, kRegDstYX, 0u);
-    r300_emit_reg(d, kRegDstHeightWidth, (h << 16) | (w & 0xFFFFu));
-    d->cp_2d_dirty = true;
-    if (!d->cp_enabled) r300_hw_wait_idle(self);
-    return true;
-}
-
-bool r300_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                         uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask) {
-    if (w == 0u || h == 0u) return true;
-    auto* d = reinterpret_cast<R300Dev*>(self);
-    if (pitch_px == 0u || pitch_px > 4096u || ((pitch_px * 4u) & 63u) != 0u || w > pitch_px || h > 4095u) return false;
-    const uint64_t hw_pitch = r300_hw_pitch_bytes(pitch_px, 4u);
-    if (static_cast<uint64_t>(z_vram_off) + static_cast<uint64_t>(h) * hw_pitch > d->base.vram_bytes) {
-        return false;
-    }
-    const uint32_t wmask = ((clear_mask & 1u) ? 0x00FFFFFFu : 0u) |
-                           ((clear_mask & 2u) ? 0xFF000000u : 0u);
-    if (wmask == 0u) return true;
-    r300_sync_3d_to_2d(d);
-    r300_emit_reg(d, kRegDpGuiMasterCntl,
-        kGmcDstPitchOffCntl | kGmcDst32Bpp | kGmcBrushSolidColor |
-        kGmcRop3PatCopy | kGmcClrCmpCntlDis | kGmcAuxClipDis);
-    r300_emit_reg(d, kRegDstPitchOffset, r300_pitch_offset_bpp(d->mc_fb_base, z_vram_off, pitch_px, 4u));
-    r300_emit_reg(d, kRegDpWriteMask, wmask);
-    r300_emit_reg(d, kRegDpBrushFrgdClr, z24_s8);
-    r300_emit_reg(d, kRegDpCntl, 3u);
-    r300_emit_reg(d, kRegDstYX, 0u);
-    r300_emit_reg(d, kRegDstHeightWidth, (h << 16) | (w & 0xFFFFu));
-    r300_emit_reg(d, kRegDpWriteMask, 0xFFFFFFFFu);
-    d->cp_2d_dirty = true;
-    if (!d->cp_enabled) r300_hw_wait_idle(self);
-    return true;
-}
-
-// --- 3D State Setters ---
 } // namespace fb::r300

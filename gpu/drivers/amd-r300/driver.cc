@@ -3,41 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "r300_internal.h"
-#include "drivers/amd-common/legacy_3d_draw.h"
-#include "drivers/common/legacy_3d.h"
 
 namespace fb::r300 {
 
 R300Dev g_r300{};
-
-void r300_invalidate_cache(R300Dev* d) {
-    d->state_dirty     = true;
-    d->last_dst_off    = 0xFFFFFFFFu;
-    d->last_dst_pitch  = 0xFFFFFFFFu;
-    d->last_z_off      = 0xFFFFFFFFu;
-    d->last_z_pitch    = 0xFFFFFFFFu;
-    d->last_z_fmt      = 0xFFFFFFFFu;
-    d->last_zb_cntl    = 0xFFFFFFFFu;
-    d->last_zstencil   = 0xFFFFFFFFu;
-    d->last_stencilref = 0xFFFFFFFFu;
-    d->last_blend      = 0xFFFFFFFFu;
-    d->last_ablend     = 0xFFFFFFFFu;
-    d->last_sc0        = 0xFFFFFFFFu;
-    d->last_sc1        = 0xFFFFFFFFu;
-    d->last_alpha      = 0xFFFFFFFFu;
-    d->last_fog_blend  = 0xFFFFFFFFu;
-    d->last_fog_rgb    = 0xFFFFFFFFu;
-    d->last_tx_enable  = 0xFFFFFFFFu;
-    d->last_shader_key = 0xFFFFFFFFu;
-    d->last_vtx_key    = 0xFFFFFFFFu;
-    for (uint32_t i = 0; i < 2u; ++i) {
-        d->last_tx_filter0[i] = 0xFFFFFFFFu;
-        d->last_tx_format0[i] = 0xFFFFFFFFu;
-        d->last_tx_format1[i] = 0xFFFFFFFFu;
-        d->last_tx_format2[i] = 0xFFFFFFFFu;
-        d->last_tx_offset[i]  = 0xFFFFFFFFu;
-    }
-}
 
 // --- Chipset Classification ---
 const char* r300_classify(uint16_t dev_id, R300Gen* out_gen) {
@@ -251,8 +220,6 @@ void r300_engine_reset(R300Dev* d) {
     d->cp_pending = 0u;
     d->cp_3d_dirty = false;
     d->cp_2d_dirty = false;
-    d->static_inited = false;
-    r300_invalidate_cache(d);
 
     ++d->cp_reset_count;
     if (d->cp_reset_count > 3u || !d->cp_ucode_loaded) {
@@ -350,11 +317,7 @@ FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.name        = name;
     d.base.hw_present  = true;
     d.base.hw_2d_accel = true;
-    d.base.hw_3d_accel = true;
-    d.base.hw_warp1    = true;
-    d.base.hw_dual_tex = true;
-    d.base.hw_tex16    = true;
-    d.base.hw_stencil  = true;
+    d.base.hw_3d_accel = false; // no pipe or draw_tris path yet
     d.base.hw_cursor   = true;
     d.base.pixels      = reinterpret_cast<volatile uint32_t*>(vram_va);
     d.base.vram_bytes  = tail_base;
@@ -371,20 +334,6 @@ FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_set_mode             = r300_hw_set_mode;
     d.base.hw_set_scanout          = r300_hw_set_scanout;
     d.base.hw_wait_idle            = r300_hw_wait_idle;
-    d.base.hw_clear_z16            = r300_hw_clear_z16;
-    d.base.hw_clear_z24s8          = r300_hw_clear_z24s8;
-    d.base.hw_draw_gouraud_tri     = r300_hw_draw_gouraud_tri;
-    d.base.hw_draw_tex_tri         = r300_hw_draw_tex_tri;
-    d.base.hw_draw_tex_tris        = r300_hw_draw_tex_tris;
-    d.base.hw_draw_dual_tex_tris   = r300_hw_draw_dual_tex_tris;
-    d.base.hw_draw_tex_tris_f      = r300_hw_draw_tex_tris_f;
-    d.base.hw_draw_dual_tex_tris_f = r300_hw_draw_dual_tex_tris_f;
-    d.base.hw_upload_tex           = r300_hw_upload_tex;
-    d.base.hw_set_3d_state         = amd_common::amd_set_3d_state<R300Dev>;
-    legacy_3d_bind_hooks<R300Dev>(d.base);
-    d.base.hw_set_tex_meta         = r300_hw_set_tex_meta;
-    d.base.hw_create_shader        = r300_hw_create_shader;
-    d.base.hw_bind_shader          = r300_hw_bind_shader;
     d.base.hw_cursor_set           = r300_hw_cursor_set;
     d.base.hw_cursor_move          = r300_hw_cursor_move;
 

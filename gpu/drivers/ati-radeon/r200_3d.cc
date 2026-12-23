@@ -11,7 +11,6 @@ namespace R = r200;
 
 // Sends what the card does not have yet; the caller has reserved kR200StateDwords
 void r200_pipe_state(RadeonDev* r, const R200Draw& d) {
-    if (r->reg_cache_valid) radeon_invalidate_cache(r);
     const R::Regs& to = d.regs;
     R::Regs& has = r->r200_regs;
     // a new target: the old one may be a texture now

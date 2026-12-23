@@ -67,7 +67,6 @@ void gcn_ring_disable(GcnDev* d, char where) {
     d->base.hw_lost = true;
     d->base.hw_2d_accel = false;
     d->base.hw_3d_accel = false;
-    d->base.hw_warp1    = false;
     // The ring stays down: everything queued is lost and its fences count as reached
     auto* wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
     if (!wb) return;

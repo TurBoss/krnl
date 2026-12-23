@@ -4,8 +4,6 @@
 
 #include "gcn_drv_internal.h"
 #include "drivers/amd-common/cp_ring.h"
-#include "drivers/amd-common/legacy_3d_draw.h"
-#include "drivers/common/legacy_3d.h"
 
 namespace fb::gcn {
 
@@ -52,215 +50,6 @@ void gcn_clear_vram(GcnDev* d, uint32_t vram_off, uint32_t pitch_px, uint32_t wi
         for (uint32_t x = 0; x < width; ++x) row[x] = 0u;
     }
     gcn_hdp_flush(d);
-}
-
-// Build GCN Vertex Shader (fetches POS, COLOR, SPEC, optional UV0/UV1 via MUBUF, exports POS0 + PARAM0..3).
-// SGPR0..3 = VB float V# (POS/UVs), SGPR4..7 = VB 8_8_8_8_UNORM BGRA V# (COLOR/SPEC), VGPR0 = VertexID.
-void gcn_build_vs(GcnDev* d, uint32_t pool_off, uint32_t tex_count) {
-    GcnShaderProg p{};
-    p.gen = d->gen;
-    // Fetch POS (offset 0, float4), COLOR (offset 16, BGRA8->RGBA), SPEC (offset 20, BGRA8->RGBA)
-    p.mubuf_load(3u, 4u, 0u, 0u, 0u, true, false);  // v4..v7   = POS (x, y, z, rhw)
-    p.mubuf_load(3u, 8u, 0u, 4u, 16u, true, false); // v8..v11  = COLOR (r, g, b, a)
-    p.mubuf_load(3u, 12u, 0u, 4u, 20u, true, false);// v12..v15 = SPEC/FOG
-    if (tex_count >= 1u) {
-        p.mubuf_load(1u, 16u, 0u, 0u, 24u, true, false); // v16..v17 = UV0
-    } else {
-        p.v_mov_b32(16u, 128u);
-        p.v_mov_b32(17u, 128u);
-    }
-    if (tex_count >= 2u) {
-        p.mubuf_load(1u, 18u, 0u, 0u, 32u, true, false); // v18..v19 = UV1
-    } else {
-        p.v_mov_b32(18u, 128u);
-        p.v_mov_b32(19u, 128u);
-    }
-    p.s_waitcnt(0u, 7u, 15u);
-    // Export PARAM0..3 first, then POS0 LAST with DONE=1 (required by GCN/CIK SX/PA)
-    p.exp_out(32u, 8u, 9u, 10u, 11u, false, false);   // PARAM0 = COLOR
-    p.exp_out(33u, 12u, 13u, 14u, 15u, false, false); // PARAM1 = SPEC/FOG
-    p.exp_out(34u, 16u, 17u, 16u, 17u, false, false); // PARAM2 = UV0
-    p.exp_out(35u, 18u, 19u, 18u, 19u, false, false); // PARAM3 = UV1
-    p.exp_out(12u, 4u, 5u, 6u, 7u, true, false);      // POS0 + DONE
-    p.s_endpgm();
-    p.upload(d, pool_off, 0x400u);
-}
-
-// Solid-fill PS: reads RGBA from SGPR0..3 -> V4..V7 -> EXP MRT0.
-void gcn_build_solid_ps(GcnDev* d, uint32_t pool_off) {
-    GcnShaderProg p{};
-    p.gen = d->gen;
-    p.v_mov_b32(4u, 0u);
-    p.v_mov_b32(5u, 1u);
-    p.v_mov_b32(6u, 2u);
-    p.v_mov_b32(7u, 3u);
-    p.exp_mrt0_fp16(4u, 5u, 6u, 7u);
-    p.s_endpgm();
-    p.upload(d, pool_off, 0x400u);
-}
-
-// 2D-blit PS: interpolates UV0 (PARAM2) -> samples TEX0 (T# at S4..S11, S# at S12..S15) -> EXP MRT0.
-void gcn_build_blit2d_ps(GcnDev* d, uint32_t pool_off) {
-    GcnShaderProg p{};
-    p.gen = d->gen;
-    p.s_mov_b32(124u, 16u); // M0 = s16 (SPI prim_mask)
-    p.s_wqm_b64(126u, 126u); // EXEC = WQM(EXEC)
-    p.v_interp(0u, 4u, 0u, 2u, 0u);
-    p.v_interp(1u, 4u, 1u, 2u, 0u);
-    p.v_interp(0u, 5u, 0u, 2u, 1u);
-    p.v_interp(1u, 5u, 1u, 2u, 1u);
-    p.mimg_sample(8u, 4u, 4u, 12u, 0xFu);
-    p.s_waitcnt(0u, 7u, 15u);
-    p.exp_mrt0_fp16(8u, 9u, 10u, 11u);
-    p.s_endpgm();
-    p.upload(d, pool_off, 0x400u);
-}
-
-void gcn_init_base_shaders(GcnDev* d) {
-    if (d->shaders_inited || d->shader_va == 0) return;
-    gcn_build_vs(d, kShVsGouraud, 0u);
-    gcn_build_vs(d, kShVsTex1,    1u);
-    gcn_build_vs(d, kShVsTex2,    2u);
-    gcn_build_solid_ps(d, kShPsSolid);
-    gcn_build_blit2d_ps(d, kShPsBlit2d);
-    d->shaders_inited = true;
-}
-
-uint32_t gcn_compile_dyn_ps(GcnDev* d, uint32_t tex_count, uint32_t tex1_flags, bool* out_uploaded) {
-    if (out_uploaded) *out_uploaded = false;
-    const uint32_t st = d->state_flags;
-    const bool t0_add     = (st & abi::k3dStateTexAdd) != 0u;
-    const bool t0_mod2x   = !t0_add && ((st & abi::k3dStateTexMod2x) != 0u);
-    const bool t1_decal   = (tex_count >= 2u) && ((tex1_flags & abi::kDualTex1Decal) != 0u);
-    const bool t1_add     = (tex_count >= 2u) && !t1_decal && ((tex1_flags & abi::kDualTex1Add) != 0u);
-    const bool t1_mod2x   = (tex_count >= 2u) && !t1_decal && !t1_add && ((tex1_flags & abi::kDualTex1Mod2x) != 0u);
-    const bool color_sum  = (st & abi::k3dStateColorSum) != 0u;
-    const bool fog        = d->fog_enabled;
-    const bool alpha_test = (st & abi::k3dStateAlphaTest) != 0u;
-    const uint32_t afunc  = alpha_test ? (d->alpha_func & 7u) : 7u;
-
-    const uint32_t key = (tex_count & 3u) |
-                         (t0_add ? (1u << 2) : 0u) |
-                         (t0_mod2x ? (1u << 3) : 0u) |
-                         (t1_decal ? (1u << 4) : 0u) |
-                         (t1_add ? (1u << 5) : 0u) |
-                         (t1_mod2x ? (1u << 6) : 0u) |
-                         (color_sum ? (1u << 7) : 0u) |
-                         (fog ? (1u << 8) : 0u) |
-                         (afunc << 9);
-    if (d->last_ps_key == key) return d->last_ps_off;
-    for (size_t i = 0; i < kMaxDynPsCache; ++i) {
-        if (d->dyn_ps_valid[i] && d->dyn_ps_keys[i] == key) {
-            d->last_ps_key = key;
-            d->last_ps_off = kShPsDynBase + static_cast<uint32_t>(i) * kShPsDynStride;
-            return d->last_ps_off;
-        }
-    }
-
-    GcnShaderProg p{};
-    p.gen = d->gen;
-    p.s_mov_b32(124u, 6u);                 // M0 = s6 (SPI prim_mask)
-    p.v_interp_attr4(4u, 0u, 0u, 1u);      // V4..V7 = COLOR
-    if (color_sum || fog) p.v_interp_attr4(8u, 1u, 0u, 1u); // V8..V11 = SPEC/FOG
-
-    if (tex_count >= 1u) {
-        p.s_load_dwords(3u, 8u, 0u, 0u);   // s[8:15]  = T#0
-        p.s_load_dwords(2u, 16u, 0u, 8u);  // s[16:19] = S#0
-        p.s_mov_b64(20u, 126u);            // save EXEC -> s[20:21]
-        p.s_wqm_b64(126u, 126u);           // EXEC = WQM(EXEC) for UV derivatives
-        p.v_interp(0u, 12u, 0u, 2u, 0u);
-        p.v_interp(1u, 12u, 1u, 2u, 0u);
-        p.v_interp(0u, 13u, 0u, 2u, 1u);
-        p.v_interp(1u, 13u, 1u, 2u, 1u);
-        p.s_waitcnt(15u, 7u, 0u);          // wait lgkmcnt(0) for T#0/S#0
-        p.mimg_sample(16u, 12u, 8u, 16u, 0xFu); // TEX0 -> V16..V19
-        p.s_waitcnt(0u, 7u, 15u);          // wait vmcnt(0)
-        p.s_mov_b64(126u, 20u);            // restore EXEC
-        if (t0_add) {
-            for (uint8_t c = 0; c < 3u; ++c) p.v_add_f32(4u + c, 256u + 4u + c, 16u + c);
-            p.v_mul_f32(7u, 256u + 7u, 19u);
-        } else if (t0_mod2x) {
-            for (uint8_t c = 0; c < 4u; ++c) p.v_mul_f32(4u + c, 256u + 4u + c, 16u + c);
-            for (uint8_t c = 0; c < 3u; ++c) p.v_add_f32(4u + c, 256u + 4u + c, 4u + c);
-        } else {
-            for (uint8_t c = 0; c < 4u; ++c) p.v_mul_f32(4u + c, 256u + 4u + c, 16u + c);
-        }
-    }
-
-    if (tex_count >= 2u) {
-        p.s_load_dwords(3u, 8u, 0u, 12u);  // s[8:15]  = T#1
-        p.s_load_dwords(2u, 16u, 0u, 20u); // s[16:19] = S#1
-        p.s_mov_b64(20u, 126u);            // save EXEC
-        p.s_wqm_b64(126u, 126u);           // EXEC = WQM(EXEC)
-        p.v_interp(0u, 14u, 0u, 3u, 0u);
-        p.v_interp(1u, 14u, 1u, 3u, 0u);
-        p.v_interp(0u, 15u, 0u, 3u, 1u);
-        p.v_interp(1u, 15u, 1u, 3u, 1u);
-        p.s_waitcnt(15u, 7u, 0u);          // wait lgkmcnt(0) for T#1/S#1
-        p.mimg_sample(20u, 14u, 8u, 16u, 0xFu); // TEX1 -> V20..V23
-        p.s_waitcnt(0u, 7u, 15u);          // wait vmcnt(0)
-        p.s_mov_b64(126u, 20u);            // restore EXEC
-        if (t1_decal) {
-            for (uint8_t c = 0; c < 3u; ++c) {
-                p.v_sub_f32(24u + c, 256u + 20u + c, 4u + c);
-                p.v_mac_f32(4u + c, 256u + 24u + c, 23u);
-            }
-        } else if (t1_add) {
-            for (uint8_t c = 0; c < 3u; ++c) p.v_add_f32(4u + c, 256u + 4u + c, 20u + c);
-            p.v_mul_f32(7u, 256u + 7u, 23u);
-        } else if (t1_mod2x) {
-            for (uint8_t c = 0; c < 4u; ++c) p.v_mul_f32(4u + c, 256u + 4u + c, 20u + c);
-            for (uint8_t c = 0; c < 3u; ++c) p.v_add_f32(4u + c, 256u + 4u + c, 4u + c);
-        } else {
-            for (uint8_t c = 0; c < 4u; ++c) p.v_mul_f32(4u + c, 256u + 4u + c, 20u + c);
-        }
-    }
-
-    if (color_sum) {
-        for (uint8_t c = 0; c < 3u; ++c) p.v_add_f32(4u + c, 256u + 4u + c, 8u + c);
-    }
-
-    if (fog) {
-        for (uint8_t c = 0; c < 3u; ++c) {
-            p.v_mov_b32(28u + c, 3u + c);                  // V28 = FogRGB[c]
-            p.v_sub_f32(24u + c, 256u + 4u + c, 28u + c);  // V24 = Color - FogRGB
-            p.v_mov_b32(4u + c, 3u + c);                   // V4  = FogRGB
-            p.v_mac_f32(4u + c, 256u + 24u + c, 11u);      // V4  = FogRGB + f * (Color - FogRGB)
-        }
-    }
-
-    if (alpha_test && afunc != 7u) {
-        // v_cmp_OP_f32 vcc, s2 (ref), v7 (alpha) -> pass condition for (alpha OP ref)
-        static constexpr uint8_t kVopcForAlpha[8] = {
-            0u,  // 0: NEVER   (F)
-            4u,  // 1: LESS    (ref > alpha)
-            2u,  // 2: EQUAL   (ref == alpha)
-            6u,  // 3: LEQUAL  (ref >= alpha)
-            1u,  // 4: GREATER (ref < alpha)
-            13u, // 5: NOTEQUAL(ref != alpha)
-            3u,  // 6: GEQUAL  (ref <= alpha)
-            7u,  // 7: ALWAYS
-        };
-        p.v_cmp_f32(kVopcForAlpha[afunc], 2u, 7u);
-        p.s_and_b64(126u, 126u, 106u); // EXEC &= VCC
-    }
-
-    p.exp_mrt0_fp16(4u, 5u, 6u, 7u);
-    p.s_endpgm();
-    const uint32_t slot = d->dyn_ps_next;
-    d->dyn_ps_next = (slot + 1u) & static_cast<uint32_t>(kMaxDynPsCache - 1u);
-    if (d->dyn_ps_valid[slot]) {
-        // Never overwrite a VRAM shader slot that an earlier in-flight draw may still execute.
-        gcn_wait_idle(&d->base);
-    }
-    const uint32_t slot_off = kShPsDynBase + slot * kShPsDynStride;
-    if (!p.upload(d, slot_off, kShPsDynStride)) return kShPsSolid;
-    d->dyn_ps_valid[slot] = true;
-    d->dyn_ps_keys[slot] = key;
-    d->last_ps_key = key;
-    d->last_ps_off = slot_off;
-    if (out_uploaded) *out_uploaded = true;
-    return slot_off;
 }
 
 // --- CP PM4 Ring Buffer Management (Safe Probe & Bounded Waits) ---
@@ -340,22 +129,7 @@ void gcn_hw_flush(FbDev* self) {
 }
 
 void gcn_invalidate_cache(GcnDev* d) {
-    d->state_dirty         = true;
-    d->tc_dirty            = true;
-    d->last_ps_key         = 0xFFFFFFFFu;
-    d->last_dst_off        = 0xFFFFFFFFu;
-    d->last_z_off          = 0xFFFFFFFFu;
-    d->last_pitch          = 0xFFFFFFFFu;
-    d->last_tex_count      = 0xFFFFFFFFu;
-    d->last_tex0_off       = 0xFFFFFFFFu;
-    d->last_tex1_off       = 0xFFFFFFFFu;
-    d->last_desc_valid     = false;
-    d->last_fog_rgb        = 0xFFFFFFFFu;
-    d->last_vs_off         = 0xFFFFFFFFu;
-    d->last_ps_bound_off   = 0xFFFFFFFFu;
-    d->last_ps_vgprs       = 0xFFFFFFFFu;
-    d->last_prim_type      = 0xFFFFFFFFu;
-    d->last_ps_sgprs_valid = false;
+    d->tc_dirty = true;
 }
 
 void gcn_emit_cache_sync(GcnDev* d, uint32_t coher_cntl, uint32_t size_256b,
@@ -688,7 +462,7 @@ bool gcn_vi_smu_load_ucode(abi::IoRing& ring, GcnDev* d, const char* chip,
             if (!smc_ok) smc_ok = gcn_load_fw_blob(reader, chip, "smc", &smc, false);
         }
         if (!smc_ok || smc.count * 4u > 0x20000u) {
-            d->base.hw_warp_info = !smc_ok ? 111u : 112u;
+            d->init_err = !smc_ok ? 111u : 112u;
             smc.release();
             return false;
         }
@@ -726,7 +500,7 @@ bool gcn_vi_smu_load_ucode(abi::IoRing& ring, GcnDev* d, const char* chip,
                 if ((st & 1u) != 0u) break; // SMU_DONE
                 asm volatile("" ::: "memory");
             }
-            if ((st & 2u) == 0u) { d->base.hw_warp_info = 12u; return false; } // SMU_PASS
+            if ((st & 2u) == 0u) { d->init_err = 12u; return false; } // SMU_PASS
             smc_w32(kIxFirmwareFlags, 0u);
             smc_w32(kIxSmcResetCntl, smc_r32(kIxSmcResetCntl) | 1u);
             smc_w32(kIxSmcResetCntl, smc_r32(kIxSmcResetCntl) & ~1u);
@@ -740,7 +514,7 @@ bool gcn_vi_smu_load_ucode(abi::IoRing& ring, GcnDev* d, const char* chip,
             if ((smc_r32(kIxFirmwareFlags) & 1u) != 0u) { fw_rdy = true; break; }
             asm volatile("" ::: "memory");
         }
-        if (!fw_rdy) { d->base.hw_warp_info = 13u; return false; }
+        if (!fw_rdy) { d->init_err = 13u; return false; }
     }
 
     // Read SoftRegisters base from SMU74_Firmware_Header (offset 0x30) and clear UcodeLoadStatus (+0x6C).
@@ -749,13 +523,13 @@ bool gcn_vi_smu_load_ucode(abi::IoRing& ring, GcnDev* d, const char* chip,
 
     // Reserve top 800 KiB of vb_pool for SMU DRAM scratch, and stage TOC + ucodes at start of vb_pool.
     constexpr uint32_t kSmuScratchBytes = 200u * 4096u;
-    if (d->vb_pool_bytes < kSmuScratchBytes + 1024u * 1024u) { d->base.hw_warp_info = 14u; return false; }
+    if (d->vb_pool_bytes < kSmuScratchBytes + 1024u * 1024u) { d->init_err = 14u; return false; }
     const uint32_t smu_buf_off = d->vb_pool_bytes - kSmuScratchBytes;
     const uint64_t smu_buf_mc = d->vram_mc_base + d->vb_vram_off + smu_buf_off;
     d->vb_pool_bytes = smu_buf_off;
 
     const uint32_t r252 = smc_send(0x252u, static_cast<uint32_t>(smu_buf_mc >> 32), true);        // PPSMC_MSG_SMU_DRAM_ADDR_HI
-    if (r252 != 1u) { d->base.hw_warp_info = 1450u + (r252 & 0xFFu); return false; }
+    if (r252 != 1u) { d->init_err = 1450u + (r252 & 0xFFu); return false; }
     (void)smc_send(0x253u, static_cast<uint32_t>(smu_buf_mc & 0xFFFFFFFFu), true); // PPSMC_MSG_SMU_DRAM_ADDR_LO
 
     struct [[gnu::packed]] SmuEntry {
@@ -815,7 +589,7 @@ bool gcn_vi_smu_load_ucode(abi::IoRing& ring, GcnDev* d, const char* chip,
     (void)smc_send(0x250u, static_cast<uint32_t>(toc_mc >> 32), true);        // PPSMC_MSG_DRV_DRAM_ADDR_HI
     (void)smc_send(0x251u, static_cast<uint32_t>(toc_mc & 0xFFFFFFFFu), true); // PPSMC_MSG_DRV_DRAM_ADDR_LO
     const uint32_t lresp = smc_send(0x254u, fw_mask, true);                    // PPSMC_MSG_LoadUcodes
-    if (lresp != 1u) { d->base.hw_warp_info = 1500u + (lresp & 0xFFu); return false; }
+    if (lresp != 1u) { d->init_err = 1500u + (lresp & 0xFFu); return false; }
 
     if (soft_regs != 0u) {
         bool loaded = false;
@@ -823,7 +597,7 @@ bool gcn_vi_smu_load_ucode(abi::IoRing& ring, GcnDev* d, const char* chip,
             if ((smc_r32(soft_regs + 0x6Cu) & fw_mask) == fw_mask) { loaded = true; break; }
             usr::sleep_ms(ring, 1u);
         }
-        if (!loaded) { d->base.hw_warp_info = 16u; return false; }
+        if (!loaded) { d->init_err = 16u; return false; }
     }
     return true;
 }
@@ -945,7 +719,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
     const uint32_t me_cntl = r32(d, me_cntl_reg);
     const uint32_t grbm_st = r32(d, kRegGrbmStatus);
     if (me_cntl == 0xFFFFFFFFu || grbm_st == 0xFFFFFFFFu) {
-        d->base.hw_warp_info = 1u;
+        d->init_err = 1u;
         return false;
     }
 
@@ -994,7 +768,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
         }
         msg[p++] = '\n';
         gcn_log_cons(ring, msg, p);
-        d->base.hw_warp_info = 2u;
+        d->init_err = 2u;
         return false;
     }
     if ((me_cntl & kCpHaltMask) != 0u) {
@@ -1009,7 +783,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
             p = usr::append_str(msg, p, " ucode=FAIL\n");
             gcn_log_cons(ring, msg, p);
             d->ring_ready = false;
-            if (d->base.hw_warp_info == 0u) d->base.hw_warp_info = 3u;
+            if (d->init_err == 0u) d->init_err = 3u;
             return false;
         }
         loaded_ucode = true;
@@ -1148,7 +922,7 @@ bool gcn_ring_probe_init(abi::IoRing& ring, GcnDev* d, uint16_t dev_id, uint8_t 
     // CP did not respond — re-halt if we unhalted it and fall back cleanly.
     if (loaded_ucode) w32(d, me_cntl_reg, kCpHaltMask);
     d->ring_ready = false;
-    d->base.hw_warp_info = adopt_live_ring ? 4u : 5u;
+    d->init_err = adopt_live_ring ? 4u : 5u;
     return false;
 }
 
@@ -1183,6 +957,7 @@ void gcn_hw_status(FbDev* self, gpu::Vec<char>& out) {
         hex(" cursor=", cur - d->vram_mc_base), hex(":", r32(d, kRegCurControl + o));
         hex(":", r32(d, kRegCurPosition + o)), hex(":", r32(d, kRegCurSize + o));
     }
+    if (d->init_err) p = usr::append_str(buf, p, " init_err="), p = usr::append_uint(buf, p, d->init_err);
     if (d->lost.where) buf[p++] = ' ', p = gcn_lost_str(d, buf, p);
     for (size_t i = 0; i < p; ++i) (void)out.push(buf[i]);
     p = usr::append_str(buf, 0, " cpu_waits=");
@@ -1353,7 +1128,6 @@ void gcn_wait_idle(FbDev* self) {
         })) {
         if (d->ih_enabled) gcn_ih_drain(d);
         if (!d->vb_hold) d->vb_write_off = 0u;
-        d->last_desc_valid = false;
         d->tc_dirty = true;
         d->pipe_cb_dirty = false;
         d->busy.clear(), d->untracked = false, d->tracked_work = d->ring_work, ++d->idles;
@@ -1442,17 +1216,7 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_fence_passed         = gcn_fence_passed;
     d.base.hw_work                 = gcn_hw_work;
     d.base.hw_status               = gcn_hw_status;
-    d.base.hw_clear_z16            = gcn_hw_clear_z16;
-    d.base.hw_clear_z24s8          = gcn_hw_clear_z24s8;
-    gcn_bind_3d_draw_hooks(d.base);
-    d.base.hw_upload_tex           = gcn_hw_upload_tex;
-    d.base.hw_upload_tex16         = gcn_hw_upload_tex16;
     d.base.tex_pitch_align         = 256u;
-    d.base.hw_set_3d_state         = amd_common::amd_set_3d_state<GcnDev>;
-    legacy_3d_bind_hooks<GcnDev>(d.base);
-    d.base.hw_set_tex_meta         = gcn_hw_set_tex_meta;
-    d.base.hw_create_shader        = gcn_hw_create_shader;
-    d.base.hw_bind_shader          = gcn_hw_bind_shader;
     d.base.hw_cursor_set           = gcn_hw_cursor_set;
     d.base.hw_cursor_move          = gcn_hw_cursor_move;
 
@@ -1474,9 +1238,6 @@ FbDev* probe_amd_gcn_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         gcn_ih_init(&d);
         d.base.hw_2d_accel = true;
         d.base.hw_3d_accel = true;
-        d.base.hw_warp1    = true;
-        d.base.hw_dual_tex = true;
-        d.base.hw_tex16    = true;
         d.base.hw_stencil  = true;
         gcn_pipe_attach(&d);
         // GPU-reachable system memory for BOs once VRAM is full, sized like gpu-srv's sys_limit

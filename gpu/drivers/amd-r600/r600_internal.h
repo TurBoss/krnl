@@ -1,4 +1,4 @@
-// AMD Radeon R600 / R700 (HD 2000 / 3000 / 4000 TeraScale 1) 2D/3D GPU & AVIVO KMS driver
+// AMD Radeon R600 / R700 (HD 2000 / 3000 / 4000 TeraScale 1) 2D GPU & AVIVO KMS driver
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -12,9 +12,8 @@
 // RV770, RV730, RV710, RV740) driver:
 // - AVIVO Display / KMS (D1CRTC / D1GRPH / D1CUR / P1PLL) + 64x64 ARGB8888 HW Cursor
 // - CP PM4 Ring Buffer (32 KiB) + DMA WB/EOP Fence + SURFACE_SYNC + GRBM_SOFT_RESET
-// - R600 / R700 VLIW5 Shader ISA Encoder (CF, ALU, VTX, TEX) + TGSI Fragment Compiler
-// - 2D Acceleration via 3D-blitter quads (fill, blit, 1bpp mono blit, Z16/Z24S8 clears)
-// - Full 3D Pipeline (CB, DB, PA/SC, SPI, SQ, Texture/Sampler constants, dirty-state cache)
+// - R600 / R700 VLIW5 Shader ISA Encoder (CF, ALU, VTX, TEX)
+// - 2D Acceleration via 3D-blitter quads (fill, blit, 1bpp mono blit)
 //
 // BAR0 = linear VRAM aperture (mapped write-combining, driver uses up to 32 MiB).
 // BAR2 = 64 KiB MMIO register aperture (0x0000..0xFFFF).
@@ -262,14 +261,9 @@ constexpr uint32_t kWbFallbackRel    = 0x6C000u;
 // Shader Pool Internal Offsets (all 256-byte aligned for SQ_PGM_START_*)
 constexpr uint32_t kShFsGouraud      = 0x0000u;
 constexpr uint32_t kShFsTex1         = 0x0200u;
-constexpr uint32_t kShFsTex2         = 0x0400u;
 constexpr uint32_t kShVsPass         = 0x0600u;
 constexpr uint32_t kShPsSolid        = 0x0800u;
 constexpr uint32_t kShPsBlit2d       = 0x0A00u;
-constexpr uint32_t kShPsDyn3d        = 0x0C00u; // 2 KiB dynamic 3D PS
-constexpr uint32_t kShPsTgsiBase     = 0x2000u; // 16 x 2 KiB compiled TGSI PS
-constexpr uint32_t kShPsTgsiStride   = 0x0800u;
-constexpr size_t   kMaxR600Shaders   = 16u;
 
 // DMA allocation for CP writeback & EOP fence (16 KiB contiguous < 4 GiB)
 constexpr uint32_t kDmaWbBytes       = 16384u;
@@ -321,36 +315,10 @@ struct R600Dev {
     uint32_t     cur_hot_y = 0;
     bool         cur_visible = false;
 
-    // 3D pipeline state
-    uint32_t     state_flags = 0;
-    uint32_t     sc_x = 0, sc_y = 0, sc_w = 0, sc_h = 0;
-    uint32_t     alpha_func = 4u; // GL_GREATER
-    uint8_t      alpha_ref = 128u;
-    bool         fog_enabled = false;
-    uint32_t     fog_rgb = 0;
-    uint32_t     stencil_func = 7u; // GL_ALWAYS
-    uint8_t      stencil_ref = 0, stencil_mask = 0xFFu, stencil_writemask = 0xFFu;
-    uint32_t     stencil_sfail = 0, stencil_zfail = 0, stencil_zpass = 0;
-    bool         z24s8 = false;
+    // texture unit state of r600_emit_tex_unit
     uint8_t      tex_fmt[2] = {0, 0};
     uint8_t      tex_mips[2] = {1, 1};
     uint32_t     tex_mip_off[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
-
-    // Dirty-state cache
-    bool         state_dirty = true;
-    uint32_t     last_ps_key = 0xFFFFFFFFu;
-    uint32_t     last_dst_off = 0xFFFFFFFFu;
-    uint32_t     last_z_off = 0xFFFFFFFFu;
-    uint32_t     last_pitch = 0xFFFFFFFFu;
-    uint32_t     last_tex_count = 0xFFFFFFFFu;
-    uint32_t     last_tex0_off = 0xFFFFFFFFu;
-    uint32_t     last_tex1_off = 0xFFFFFFFFu;
-    uint32_t     last_fog_rgb = 0xFFFFFFFFu;
-
-    // Custom TGSI fragment shaders
-    uint32_t     shader_ids[kMaxR600Shaders]{};
-    bool         shader_valid[kMaxR600Shaders]{};
-    uint32_t     bound_fs_id = 0u;
 };
 
 // --- R600 / R700 VLIW5 Shader ISA Encoder ---
@@ -509,8 +477,6 @@ void r600_build_pass_vs(R600Dev* d, uint32_t pool_off);
 void r600_build_solid_ps(R600Dev* d, uint32_t pool_off);
 void r600_build_blit2d_ps(R600Dev* d, uint32_t pool_off);
 void r600_init_base_shaders(R600Dev* d);
-void r600_compile_dyn_ps(R600Dev* d, uint32_t tex_count, uint32_t tex1_flags);
-void r600_invalidate_cache(R600Dev* d);
 bool r600_ring_init(R600Dev* d);
 void r600_ring_reset(R600Dev* d);
 bool r600_ring_wait_space(R600Dev* d, uint32_t dwords);
@@ -521,8 +487,6 @@ bool r600_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
 bool r600_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y);
 bool r600_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible);
 uint64_t r600_alloc_vb(R600Dev* d, uint32_t bytes, volatile uint32_t** out_cpu);
-uint32_t r600_map_cmp(uint32_t f);
-uint32_t r600_map_stencil_op(uint32_t op);
 uint32_t r600_map_tex_fmt(uint8_t fmt);
 void r600_emit_static_init(R600Dev* d);
 void r600_emit_cb_surface(R600Dev* d, uint32_t dst_vram_off, uint32_t pitch_px, uint32_t height_px);
@@ -530,12 +494,6 @@ void r600_emit_tex_unit(R600Dev* d, uint32_t unit, uint32_t tex_vram_off,
                         uint32_t tex_w, uint32_t tex_h, bool linear,
                         bool clamp_u, bool clamp_v, bool mirror_u, bool mirror_v, bool mipmap);
 void r600_emit_vb_resource(R600Dev* d, uint64_t vb_mc, uint32_t vb_bytes, uint32_t stride);
-void r600_emit_3d_state(R600Dev* d, uint32_t dst_vram_off, uint32_t pitch_px,
-                        uint32_t z_vram_off, bool z_write,
-                        uint32_t tex_count,
-                        uint32_t tex0_off, uint32_t tex0_w, uint32_t tex0_h,
-                        uint32_t tex1_off, uint32_t tex1_w, uint32_t tex1_h,
-                        uint32_t tex1_flags, uint64_t vb_mc, uint32_t vb_bytes, uint32_t stride);
 void r600_emit_draw(R600Dev* d, uint32_t prim_type, uint32_t num_verts);
 bool r600_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                        uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb);
@@ -545,23 +503,6 @@ bool r600_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
                            uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                            uint32_t fg_rgb, uint32_t bg_rgb,
                            const uint8_t* bits, size_t bits_len);
-bool r600_clear_depth_common(R600Dev* d, uint32_t z_vram_off, uint32_t pitch_px,
-                             uint32_t w, uint32_t h, float z_val, uint8_t s_val,
-                             bool is_z24s8, uint32_t clear_mask);
-bool r600_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                       uint32_t w, uint32_t h, uint16_t z16);
-bool r600_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                         uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask);
-void r600_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
-                          uint8_t mip_levels, const uint32_t* mip_off);
-void r600_bind_3d_draw_hooks(FbDev& base);
-bool r600_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                        uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                        const uint32_t* pixels);
-bool r600_map_tgsi_reg(const TgsiReg& reg, uint32_t* out_sel);
-bool r600_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
-                           const char* tgsi, size_t len);
-bool r600_hw_bind_shader(FbDev* self, uint32_t stage, uint32_t shader_id);
 const char* r600_chip_name(uint16_t dev_id, R600Gen* out_gen);
 
 

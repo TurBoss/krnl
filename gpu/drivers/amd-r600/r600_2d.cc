@@ -73,7 +73,6 @@ bool r600_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, 
                      static_cast<uint32_t>((static_cast<uint64_t>(pitch_px) * dst_h * 4u + 255u) >> 8),
                      static_cast<uint32_t>((d->vram_mc_base + dst_vram_off) >> 8));
     r600_ring_commit(d);
-    r600_invalidate_cache(d);
     return true;
 }
 
@@ -151,98 +150,7 @@ bool r600_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
                      static_cast<uint32_t>((static_cast<uint64_t>(pitch_px) * dst_h * 4u + 255u) >> 8),
                      static_cast<uint32_t>((d->vram_mc_base + dst_vram_off) >> 8));
     r600_ring_commit(d);
-    r600_invalidate_cache(d);
     return true;
 }
 
-bool r600_clear_depth_common(R600Dev* d, uint32_t z_vram_off, uint32_t pitch_px,
-                             uint32_t w, uint32_t h, float z_val, uint8_t s_val,
-                             bool is_z24s8, uint32_t clear_mask) {
-    if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u) return false;
-    if (z_vram_off >= d->base.vram_bytes) return false;
-
-    volatile uint32_t* vb = nullptr;
-    const uint64_t vb_mc = r600_alloc_vb(d, 3u * 24u, &vb);
-    const float px[3] = {0.0f, static_cast<float>(w), 0.0f};
-    const float py[3] = {0.0f, 0.0f, static_cast<float>(h)};
-    for (uint32_t i = 0; i < 3u; ++i) {
-        vb[i * 6u + 0u] = abi::cpu_to_le32(f2u(px[i]));
-        vb[i * 6u + 1u] = abi::cpu_to_le32(f2u(py[i]));
-        vb[i * 6u + 2u] = abi::cpu_to_le32(f2u(z_val));
-        vb[i * 6u + 3u] = abi::cpu_to_le32(f2u(1.0f));
-        vb[i * 6u + 4u] = 0u;
-        vb[i * 6u + 5u] = 0u;
-    }
-
-    if (!r600_ring_wait_space(d, 256u)) return false;
-    r600_emit_static_init(d);
-    auto emit = [d](uint32_t dw) { r600_ring_emit(d, dw); };
-
-    const uint64_t db_mc = d->vram_mc_base + z_vram_off;
-    const uint32_t pitch_tile = ((pitch_px + 7u) >> 3);
-    const uint32_t slice_tile = pitch_tile * ((h + 7u) >> 3);
-    const uint32_t db_size = ((pitch_tile > 0u ? pitch_tile - 1u : 0u) & 0x3FFu) |
-                             (((slice_tile > 0u ? slice_tile - 1u : 0u) & 0xFFFFFu) << 10);
-
-    pm4_set_context_reg(emit, kCtxDbDepthBase, static_cast<uint32_t>(db_mc >> 8));
-    pm4_set_context_reg(emit, kCtxDbDepthSize, db_size);
-    pm4_set_context_reg(emit, kCtxDbDepthView, 0u);
-    pm4_set_context_reg(emit, kCtxDbDepthInfo, is_z24s8 ? kDepthFmt8_24 : kDepthFmt16);
-    pm4_set_context_reg(emit, kCtxDbDepthClear, f2u(z_val));
-    pm4_set_context_reg(emit, kCtxDbStencilClear, s_val);
-
-    pm4_set_context_reg(emit, kCtxCbTargetMask, 0u); // Disable color writes
-    pm4_set_context_reg(emit, kCtxSxAlphaTestControl, 0u);
-
-    const bool clr_z = (clear_mask & 1u) != 0u;
-    const bool clr_s = is_z24s8 && ((clear_mask & 2u) != 0u);
-    const uint32_t db_cntl = (clr_s ? (1u << 0) : 0u) |
-                             (clr_z ? ((1u << 1) | (1u << 2)) : 0u) |
-                             (kR600CmpAlways << 4) |
-                             (kR600CmpAlways << 8) |
-                             (kR600StencilReplace << 14);
-    pm4_set_context_reg(emit, kCtxDbDepthControl, db_cntl);
-    pm4_set_context_reg(emit, kCtxDbStencilRefMask,
-                        static_cast<uint32_t>(s_val) | (0xFFu << 8) | (0xFFu << 16));
-
-    const uint32_t tl = (1u << 31);
-    const uint32_t br = (w & 0x3FFFu) | ((h & 0x3FFFu) << 16);
-    pm4_set_context_reg(emit, kCtxPaScWindowScissorTl, tl);
-    pm4_set_context_reg(emit, kCtxPaScWindowScissorBr, br);
-    pm4_set_context_reg(emit, kCtxPaScGenericScissorTl, tl);
-    pm4_set_context_reg(emit, kCtxPaScGenericScissorBr, br);
-    pm4_set_context_reg(emit, kCtxPaScVportScissor0Tl, tl);
-    pm4_set_context_reg(emit, kCtxPaScVportScissor0Br, br);
-
-    const uint64_t fs_mc = d->vram_mc_base + d->shader_vram_off + kShFsGouraud;
-    const uint64_t ps_mc = d->vram_mc_base + d->shader_vram_off + kShPsSolid;
-    pm4_set_context_reg(emit, kCtxSqPgmStartFs, static_cast<uint32_t>(fs_mc >> 8));
-    pm4_set_context_reg(emit, kCtxSqPgmStartPs, static_cast<uint32_t>(ps_mc >> 8));
-    r600_emit_vb_resource(d, vb_mc, 3u * 24u, 24u);
-
-    r600_emit_draw(d, kVgtPrimRectList, 3u);
-    pm4_surface_sync(emit, kCoherDbActionEna | kCoherDbDestBaseEna,
-                     static_cast<uint32_t>((static_cast<uint64_t>(pitch_px) * h * (is_z24s8 ? 4u : 2u) + 255u) >> 8),
-                     static_cast<uint32_t>(db_mc >> 8));
-    r600_ring_commit(d);
-    r600_invalidate_cache(d);
-    return true;
-}
-
-bool r600_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                       uint32_t w, uint32_t h, uint16_t z16) {
-    auto* d = reinterpret_cast<R600Dev*>(self);
-    return r600_clear_depth_common(d, z_vram_off, pitch_px, w, h,
-                                   static_cast<float>(z16) / 65535.0f, 0u, false, 1u);
-}
-
-bool r600_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                         uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask) {
-    auto* d = reinterpret_cast<R600Dev*>(self);
-    const float zf = static_cast<float>(z24_s8 & 0x00FFFFFFu) / 16777215.0f;
-    const uint8_t sv = static_cast<uint8_t>((z24_s8 >> 24) & 0xFFu);
-    return r600_clear_depth_common(d, z_vram_off, pitch_px, w, h, zf, sv, true, clear_mask);
-}
-
-// --- 3D State Setters ---
 } // namespace fb::r600

@@ -301,12 +301,6 @@ enum class RadeonChipset : uint8_t {
 };
 inline bool radeon_is_r200(RadeonChipset c) { return c >= RadeonChipset::kR200; }
 
-struct RadeonTexMeta {
-    uint8_t  fmt = 0;        // 0=ARGB8888, 1=RGB565, 2=ARGB4444, 3=ARGB1555
-    uint8_t  mip_levels = 1; // 1..5
-    uint32_t mip_off[4]{};   // VRAM offsets for mip levels 1..4
-};
-
 struct RadeonPllParams {
     uint32_t dotclk_khz;
     // R100/RV100 27.00 MHz XTAL PLL parameters: pclk = (27000 * fb_div) / (ref_div * post_div)
@@ -334,22 +328,6 @@ struct RadeonDev {
     uint32_t      cursor_hot_x = 0, cursor_hot_y = 0;
     bool          cursor_ready = false;
     bool          cursor_visible = false;
-    // 3D pipeline state (blend / scissor / depth / alpha / fog / stencil / textures)
-    uint32_t      state_flags = 0u;
-    uint32_t      sc_x = 0u, sc_y = 0u, sc_w = 0u, sc_h = 0u;
-    uint32_t      alpha_func = 4u; // GL_GREATER
-    uint8_t       alpha_ref = 128u;
-    bool          fog_enabled = false;
-    uint32_t      fog_rgb = 0u;
-    bool          z_is_24s8 = false;
-    uint32_t      stencil_func = 7u; // GL_ALWAYS
-    uint8_t       stencil_ref = 0u;
-    uint8_t       stencil_mask = 0xFFu;
-    uint8_t       stencil_writemask = 0xFFu;
-    uint32_t      stencil_sfail = 0u;
-    uint32_t      stencil_zfail = 0u;
-    uint32_t      stencil_zpass = 0u;
-    RadeonTexMeta tex_meta[2]{};
     // Bus-mastering CP ring buffer (8 KiB ring + 4B RPTR writeback in 16 KiB DMA)
     bool          cp_enabled = false;
     bool          cp_3d_dirty = false;
@@ -361,29 +339,6 @@ struct RadeonDev {
     uint32_t      cp_reset_count = 0;
     // EDID preferred mode (0 if no DDC monitor responded)
     uint32_t      edid_w = 0, edid_h = 0;
-    // Dirty-register cache (avoids re-emitting unchanged 3D registers)
-    bool          reg_cache_valid = false;
-    uint32_t      last_rb3d_cntl = 0xFFFFFFFFu;
-    uint32_t      last_blendcntl = 0xFFFFFFFFu;
-    uint32_t      last_zstencil = 0xFFFFFFFFu;
-    uint32_t      last_stencilref = 0xFFFFFFFFu;
-    uint32_t      last_pp_cntl = 0xFFFFFFFFu;
-    uint32_t      last_pp_misc = 0xFFFFFFFFu;
-    uint32_t      last_pp_fog = 0xFFFFFFFFu;
-    uint32_t      last_se_cntl = 0xFFFFFFFFu;
-    uint32_t      last_dst_off = 0xFFFFFFFFu;
-    uint32_t      last_dst_pitch = 0xFFFFFFFFu;
-    uint32_t      last_z_off = 0xFFFFFFFFu;
-    uint32_t      last_z_pitch = 0xFFFFFFFFu;
-    uint32_t      last_re_tl = 0xFFFFFFFFu;
-    uint32_t      last_re_wh = 0xFFFFFFFFu;
-    uint32_t      last_txfilter[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    uint32_t      last_txformat[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    uint32_t      last_txoffset[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    uint32_t      last_txsize[2]   = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    uint32_t      last_txpitch[2]  = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    uint32_t      last_txcblend[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    uint32_t      last_txablend[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
     // 3D registers the pipe commands sent last
     bool          pipe_valid = false, pipe_stipple_valid = false;
     Regs          pipe_regs;
@@ -438,63 +393,10 @@ bool radeon_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
                              uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                              uint32_t fg_rgb, uint32_t bg_rgb,
                              const uint8_t* bits, size_t bits_len);
-bool radeon_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                         uint32_t w, uint32_t h, uint16_t z16);
-bool radeon_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                           uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask);
 bool radeon_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
 bool radeon_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp);
 bool radeon_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y);
 bool radeon_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible);
-void radeon_hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref8);
-void radeon_hw_set_fog(FbDev* self, bool enabled, uint32_t rgb);
-void radeon_hw_set_stencil(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t writemask,
-                           uint32_t sfail, uint32_t zfail, uint32_t zpass);
-void radeon_hw_set_z_format(FbDev* self, bool z24s8);
-void radeon_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
-                            uint8_t mip_levels, const uint32_t* mip_off);
-void radeon_setup_tmu(RadeonDev* r, uint32_t unit,
-                      uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                      bool filter_lin, bool clamp_u, bool clamp_v,
-                      bool mirror_u, bool mirror_v, bool mip_en);
-void radeon_setup_3d_target(RadeonDev* r, uint32_t dst_vram_off, uint32_t pitch_px,
-                            uint32_t z_vram_off, bool z_write, uint32_t num_tmus);
-void radeon_setup_stage0_blend(RadeonDev* r);
-void radeon_setup_stage1_blend(RadeonDev* r, uint32_t tex1_flags);
-void radeon_emit_immd_tris(RadeonDev* r, uint32_t vtx_fmt, uint32_t num_verts,
-                           const uint32_t* dwords, uint32_t total_dwords);
-void radeon_finish_3d_draw(RadeonDev* r);
-bool radeon_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                uint32_t z_vram_off, bool z_write,
-                                int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0,
-                                int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1,
-                                int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2);
-bool radeon_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                            uint32_t z_vram_off, bool z_write,
-                            uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                            int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
-                            int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
-                            int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2);
-bool radeon_hw_draw_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                             uint32_t z_vram_off, bool z_write,
-                             uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                             const abi::GpuTexVertex3dZ* verts, uint32_t tri_count);
-bool radeon_hw_draw_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                               uint32_t z_vram_off, bool z_write,
-                               uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                               const abi::GpuWarpVtx1F* verts, uint32_t tri_count);
-bool radeon_hw_draw_dual_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                  uint32_t z_vram_off, bool z_write,
-                                  uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
-                                  uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
-                                  uint32_t tex1_flags,
-                                  const abi::GpuDualTexVertex3dZ* verts, uint32_t tri_count);
-bool radeon_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                    uint32_t z_vram_off, bool z_write,
-                                    uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
-                                    uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
-                                    uint32_t tex1_flags,
-                                    const abi::GpuWarpVtx2F* verts, uint32_t tri_count);
 bool radeon_tiled_depth(const RadeonDev* r);
 Layout radeon_layout(const RadeonDev* r, const pipe::Texture& t);
 // Rows of a tiled depth buffer: whole tiles of 64 bytes, of 128 on the R200 family
@@ -531,12 +433,6 @@ inline void radeon_cp_push_raw(RadeonDev* r, uint32_t dword) {
     ++r->cp_pending;
 }
 
-inline void radeon_set_reg(RadeonDev* r, uint32_t& cached, uintptr_t reg, uint32_t val) {
-    if (r->reg_cache_valid && cached == val) return;
-    cached = val;
-    radeon_emit_reg(r, reg, val);
-}
-
 inline uint32_t r_pll(uintptr_t mmio, uint8_t idx) {
     w32(mmio, kRegClockCntlIndex, (r32(mmio, kRegClockCntlIndex) & ~0xBFu) | static_cast<uint32_t>(idx & 0x3Fu));
     return r32(mmio, kRegClockCntlData);
@@ -553,30 +449,6 @@ inline uint32_t radeon_pitch_offset(const RadeonDev* r, uint32_t off, uint32_t p
     const uint32_t at = r->mc_fb_base + off;
     x += (at & 1023u) / cpp;
     return (pitch >> 6) << 22 | (at >> 10 & 0x3FFFFFu);
-}
-
-// --- 3D Pipeline Helpers & State Hooks ---
-inline uint32_t rad_log2(uint32_t v) {
-    uint32_t l = 0;
-    while (v > 1u) { v >>= 1; ++l; }
-    return l;
-}
-
-// Map ABI compare function (0=NEVER, 1=LESS, 2=EQUAL, 3=LEQUAL, 4=GREATER, 5=NOTEQUAL, 6=GEQUAL, 7=ALWAYS)
-// to R100 hardware test code (0=NEVER, 1=LESS, 2=LEQUAL, 3=EQUAL, 4=GEQUAL, 5=GREATER, 6=NEQUAL, 7=ALWAYS).
-inline uint32_t rad_map_cmp_func(uint32_t abi_func) {
-    static constexpr uint32_t kMap[8] = { 0u, 1u, 3u, 2u, 5u, 6u, 4u, 7u };
-    return kMap[abi_func & 7u];
-}
-
-inline uint32_t rad_depth_func(uint32_t sf) {
-    if ((sf & abi::k3dStateDepthAlways) != 0u) return 7u; // ALWAYS
-    if ((sf & abi::k3dStateDepthGeq) != 0u)    return 4u; // GEQUAL
-    if ((sf & abi::k3dStateDepthGt) != 0u)     return 5u; // GREATER
-    if ((sf & abi::k3dStateDepthEq) != 0u)     return 3u; // EQUAL
-    if ((sf & abi::k3dStateDepthNeq) != 0u)    return 6u; // NEQUAL
-    if ((sf & abi::k3dStateDepthLeq) != 0u)    return 2u; // LEQUAL
-    return 1u;                                            // LESS
 }
 
 // Triangles of verts vertices. vertex(i, put) puts the dwords of one.

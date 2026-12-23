@@ -1,4 +1,4 @@
-// AMD Radeon R300 / R400 / R500 (9500-9800, X300-X850, X1300-X1950) KMS, 2D/3D, US Shader & CP PM4 driver
+// AMD Radeon R300 / R400 / R500 (9500-9800, X300-X850, X1300-X1950) KMS, 2D & CP PM4 driver
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -13,10 +13,7 @@
 // - Display / KMS: Legacy CRTC1 + PPLL + DDC2B (R300/R400) & AVIVO D1CRTC/D1GRPH/D1CUR + P1PLL + DDC1 (R500)
 // - 64x64 ARGB8888 Hardware Cursor (Legacy CRTC1 24+8 alpha on R300/R400, AVIVO D1CUR on R500)
 // - 32 KiB CP PM4 Ring Buffer in reserved VRAM tail + GEN_INT SW IRQ fence + RBBM_SOFT_RESET recovery
-// - Hardware 2D Blitter (fill, blit, 1bpp mono HOST_DATA expansion, Z16 & Z24S8 clears)
-// - Full 3D Pipeline (VAP TCL bypass, SC, RB3D, ZB, TX, RS, FG alpha/fog, 3D_DRAW_IMMD_2)
-// - Programmable Fragment Shaders: R300/R400 US (0x4600..0x49FF) & R500 Unified US (GA_US_VECTOR_INDEX/DATA)
-//   plus TGSI fragment shader compiler via tgsi_parse_line
+// - Hardware 2D Blitter (fill, blit, 1bpp mono HOST_DATA expansion)
 //
 // BAR0 = linear VRAM aperture (mapped write-combining, driver uses up to 32 MiB).
 // BAR2 = 64 KiB MMIO register aperture (0x0000..0xFFFF).
@@ -334,43 +331,6 @@ constexpr uint32_t kCursorOffRel            = 0x8000u;
 constexpr uint32_t kWbFallbackRel           = 0xC000u;
 
 constexpr uint32_t kDmaWbBytes              = 4096u;
-constexpr size_t   kMaxCustomShaders        = 16u;
-
-// --- Compiled Fragment Shader Representation ---
-struct R300UsProgram {
-    uint32_t tex_count = 0;
-    uint32_t alu_count = 0;
-    uint32_t max_temp = 0;
-    uint32_t tex_inst[16]{};
-    uint32_t alu_rgb_inst[32]{};
-    uint32_t alu_rgb_addr[32]{};
-    uint32_t alu_alpha_inst[32]{};
-    uint32_t alu_alpha_addr[32]{};
-};
-
-struct R500UsInst {
-    uint32_t w[6]{};
-};
-
-struct R500UsProgram {
-    uint32_t   count = 0;
-    uint32_t   max_temp = 0;
-    R500UsInst inst[48]{};
-};
-
-struct R300ShaderSlot {
-    uint32_t      id = 0;
-    bool          valid = false;
-    bool          is_r500 = false;
-    R300UsProgram r300{};
-    R500UsProgram r500{};
-};
-
-struct R300TexMeta {
-    uint8_t  fmt = 0;        // 0=ARGB8888, 1=RGB565, 2=ARGB4444, 3=ARGB1555
-    uint8_t  mip_levels = 1; // 1..5
-    uint32_t mip_off[4]{};
-};
 
 struct R300Dev {
     FbDev          base{};
@@ -411,59 +371,10 @@ struct R300Dev {
 
     // EDID preferred mode
     EdidModeInfo   edid{};
-
-    // 3D pipeline state
-    uint32_t       state_flags = 0u;
-    uint32_t       sc_x = 0u, sc_y = 0u, sc_w = 0u, sc_h = 0u;
-    uint32_t       alpha_func = 4u; // GL_GREATER
-    uint8_t        alpha_ref = 128u;
-    bool           fog_enabled = false;
-    uint32_t       fog_rgb = 0u;
-    bool           z_is_24s8 = false;
-    uint32_t       stencil_func = 7u; // GL_ALWAYS
-    uint8_t        stencil_ref = 0u;
-    uint8_t        stencil_mask = 0xFFu;
-    uint8_t        stencil_writemask = 0xFFu;
-    uint32_t       stencil_sfail = 0u;
-    uint32_t       stencil_zfail = 0u;
-    uint32_t       stencil_zpass = 0u;
-    R300TexMeta    tex_meta[2]{};
-
-    // Custom TGSI fragment shaders
-    R300ShaderSlot shaders[kMaxCustomShaders]{};
-    uint32_t       bound_fs_id = 0u;
-
-    // Dirty-state cache
-    bool           state_dirty = true;
-    bool           static_inited = false;
-    uint32_t       last_dst_off = 0xFFFFFFFFu;
-    uint32_t       last_dst_pitch = 0xFFFFFFFFu;
-    uint32_t       last_z_off = 0xFFFFFFFFu;
-    uint32_t       last_z_pitch = 0xFFFFFFFFu;
-    uint32_t       last_z_fmt = 0xFFFFFFFFu;
-    uint32_t       last_zb_cntl = 0xFFFFFFFFu;
-    uint32_t       last_zstencil = 0xFFFFFFFFu;
-    uint32_t       last_stencilref = 0xFFFFFFFFu;
-    uint32_t       last_blend = 0xFFFFFFFFu;
-    uint32_t       last_ablend = 0xFFFFFFFFu;
-    uint32_t       last_sc0 = 0xFFFFFFFFu;
-    uint32_t       last_sc1 = 0xFFFFFFFFu;
-    uint32_t       last_alpha = 0xFFFFFFFFu;
-    uint32_t       last_fog_blend = 0xFFFFFFFFu;
-    uint32_t       last_fog_rgb = 0xFFFFFFFFu;
-    uint32_t       last_tx_enable = 0xFFFFFFFFu;
-    uint32_t       last_shader_key = 0xFFFFFFFFu;
-    uint32_t       last_vtx_key = 0xFFFFFFFFu;
-    uint32_t       last_tx_filter0[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    uint32_t       last_tx_format0[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    uint32_t       last_tx_format1[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    uint32_t       last_tx_format2[2] = {0xFFFFFFFFu, 0xFFFFFFFFu};
-    uint32_t       last_tx_offset[2]  = {0xFFFFFFFFu, 0xFFFFFFFFu};
 };
 
 extern R300Dev g_r300;
 
-void r300_invalidate_cache(R300Dev* d);
 const char* r300_classify(uint16_t dev_id, R300Gen* out_gen);
 bool r300_probe_edid(R300Dev* d);
 void r300_wait_fifo(R300Dev* d, uint32_t entries);
@@ -493,72 +404,6 @@ bool r300_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
                            uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                            uint32_t fg_rgb, uint32_t bg_rgb,
                            const uint8_t* bits, size_t bits_len);
-bool r300_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                       uint32_t w, uint32_t h, uint16_t z16);
-bool r300_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                         uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask);
-void r300_hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref8);
-void r300_hw_set_fog(FbDev* self, bool enabled, uint32_t rgb);
-void r300_hw_set_stencil(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t writemask,
-                         uint32_t sfail, uint32_t zfail, uint32_t zpass);
-void r300_hw_set_z_format(FbDev* self, bool z24s8);
-void r300_hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt,
-                          uint8_t mip_levels, const uint32_t* mip_off);
-bool r300_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                        uint32_t x, uint32_t y, uint32_t w, uint32_t h,
-                        const uint32_t* pixels);
-uint32_t r300_map_tgsi_reg(const TgsiReg& reg);
-uint32_t r300_rgb_swiz_from_tgsi(const TgsiReg& r);
-bool r300_compile_tgsi(bool is_r500, const char* tgsi, size_t len, R300ShaderSlot* slot);
-bool r300_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
-                           const char* tgsi, size_t len);
-bool r300_hw_bind_shader(FbDev* self, uint32_t stage, uint32_t shader_id);
-void r300_emit_r300_us(R300Dev* d, const R300UsProgram& p);
-void r300_emit_r500_us(R300Dev* d, const R500UsProgram& p);
-void r300_emit_static_3d(R300Dev* d);
-void r300_emit_tex_unit(R300Dev* d, uint32_t unit, uint32_t tex_vram_off,
-                        uint32_t tex_w, uint32_t tex_h,
-                        bool linear, bool clamp_u, bool clamp_v,
-                        bool mirror_u, bool mirror_v, bool mipmap);
-void r300_emit_rs_and_vap(R300Dev* d, uint32_t tex_count, bool has_color1);
-void r300_emit_3d_state(R300Dev* d, uint32_t dst_vram_off, uint32_t pitch_px,
-                        uint32_t z_vram_off, bool z_write,
-                        uint32_t tex_count,
-                        uint32_t tex0_off, uint32_t tex0_w, uint32_t tex0_h,
-                        uint32_t tex1_off, uint32_t tex1_w, uint32_t tex1_h,
-                        uint32_t tex1_flags, bool has_color1);
-void r300_begin_draw_immd2(R300Dev* d, uint32_t vcount, uint32_t vtx_dwords);
-bool r300_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                              uint32_t z_vram_off, bool z_write,
-                              int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0,
-                              int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1,
-                              int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2);
-bool r300_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                          uint32_t z_vram_off, bool z_write,
-                          uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                          int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
-                          int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
-                          int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2);
-bool r300_hw_draw_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                           uint32_t z_vram_off, bool z_write,
-                           uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                           const abi::GpuTexVertex3dZ* verts, uint32_t tri_count);
-bool r300_hw_draw_dual_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                uint32_t z_vram_off, bool z_write,
-                                uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
-                                uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
-                                uint32_t tex1_flags,
-                                const abi::GpuDualTexVertex3dZ* verts, uint32_t tri_count);
-bool r300_hw_draw_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                             uint32_t z_vram_off, bool z_write,
-                             uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                             const abi::GpuWarpVtx1F* verts, uint32_t tri_count);
-bool r300_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                  uint32_t z_vram_off, bool z_write,
-                                  uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
-                                  uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
-                                  uint32_t tex1_flags,
-                                  const abi::GpuWarpVtx2F* verts, uint32_t tri_count);
 
 
 inline void r300_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
@@ -571,12 +416,6 @@ inline void r300_cp_push(R300Dev* d, uint32_t dw) {
     rb[d->cp_wptr] = abi::cpu_to_le32(dw);
     d->cp_wptr = (d->cp_wptr + 1u) & kRingMaskDw;
     ++d->cp_pending;
-}
-
-inline void r300_set_cached(R300Dev* d, uint32_t& slot, uintptr_t reg, uint32_t val) {
-    if (!d->state_dirty && slot == val) return;
-    slot = val;
-    r300_emit_reg(d, reg, val);
 }
 
 // --- Legacy Indirect PLL (R300 / R400) ---
@@ -600,41 +439,6 @@ inline uint32_t r300_pitch_offset_bpp(uint32_t mc_base, uint32_t vram_off, uint3
     const uint32_t pitch_64b = ((pitch_px * bpp_bytes) + 63u) >> 6;
     const uint32_t off_1k    = (mc_base + vram_off) >> 10;
     return (pitch_64b << 22) | (off_1k & 0x3FFFFFu);
-}
-
-// --- 3D Pipeline Helpers & State Emission ---
-inline uint32_t r300_map_cmp(uint32_t abi_func) {
-    // ABI: 0=NEVER, 1=LESS, 2=EQUAL, 3=LEQUAL, 4=GREATER, 5=NOTEQUAL, 6=GEQUAL, 7=ALWAYS
-    // R300/R500: 0=NEVER, 1=LESS, 2=LEQUAL, 3=EQUAL, 4=GEQUAL, 5=GREATER, 6=NEQUAL, 7=ALWAYS
-    static constexpr uint32_t kMap[8] = {0u, 1u, 3u, 2u, 5u, 6u, 4u, 7u};
-    return kMap[abi_func & 7u];
-}
-
-inline uint32_t r300_depth_func(uint32_t sf) {
-    if (sf & abi::k3dStateDepthAlways) return 7u;
-    if (sf & abi::k3dStateDepthGeq)    return 4u;
-    if (sf & abi::k3dStateDepthGt)     return 5u;
-    if (sf & abi::k3dStateDepthEq)     return 3u;
-    if (sf & abi::k3dStateDepthNeq)    return 6u;
-    if (sf & abi::k3dStateDepthLeq)    return 2u;
-    return 1u; // LESS
-}
-
-inline void r300_push_vtx_dw(R300Dev* d, uint32_t dw) {
-    if (d->cp_enabled) {
-        r300_cp_push(d, dw);
-    } else {
-        // Direct MMIO fallback via VAP_VF_CNTL / port data (0x2000)
-        r300_wait_fifo(d, 1u);
-        w32(d, 0x2000u, dw);
-    }
-}
-
-namespace r300_us {
-void build_fixed_func(R300UsProgram& p, uint32_t tex_count, uint32_t state_flags, uint32_t tex1_flags);
-}
-namespace r500_us {
-void build_fixed_func(R500UsProgram& p, uint32_t tex_count, uint32_t state_flags, uint32_t tex1_flags);
 }
 
 } // namespace fb::r300

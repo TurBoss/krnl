@@ -97,7 +97,6 @@ void scene_r200(P::State& st, P::Fixed& f) {
                 if (src[i] >= static_cast<uint32_t>(PipeEnvSrc::kTexture0)) src[i] = static_cast<uint32_t>(PipeEnvSrc::kTexture);
 }
 
-uint64_t old_hooks();
 void open_card(CardKind k) {
     g_emu = emu::Card{};
     g_emu.chip = kCard[k].chip;
@@ -113,8 +112,6 @@ void open_card(CardKind k) {
     r.cp_dma_va = reinterpret_cast<uintptr_t>(g_ring_mem), r.cp_dma_pa = g_emu.ring_pa, r.cp_enabled = has_ring(k);
     // of the probe, which is not part of this test
     r.base.hw_fill_rect = fb::radeon_hw_fill_rect, r.base.hw_blit_2d = fb::radeon_hw_blit_2d, r.base.hw_blit_mono1bpp = fb::radeon_hw_blit_mono1bpp;
-    r.base.hw_clear_z16 = fb::radeon_hw_clear_z16, r.base.hw_clear_z24s8 = fb::radeon_hw_clear_z24s8;
-    r.base.hw_set_3d_state = fb::amd_common::amd_set_3d_state<fb::RadeonDev>;
     fb::radeon_init_2d(&r);
     const bool r200 = fb::radeon_is_r200(r.chipset);
     r200 ? fb::r200_init_pipe(r.base) : fb::radeon_init_pipe(r.base);
@@ -123,10 +120,10 @@ void open_card(CardKind k) {
     r.base.pipe_caps(dev(), g_rig.caps);
     g_rig.open = [k] { open_card(k); };
     if (r200) {
-        g_rig.units = 6, g_rig.bias_below = g_rig.bias_above = 256, g_rig.cube_levels = true, g_rig.fragment = fragment_r200, g_rig.old_hooks = nullptr;
+        g_rig.units = 6, g_rig.bias_below = g_rig.bias_above = 256, g_rig.cube_levels = true, g_rig.fragment = fragment_r200;
         g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kB5G5R5A1Unorm, PipeFmt::kB4G4R4A4Unorm}, g_rig.scene = scene_r200;
     } else {
-        g_rig.units = 3, g_rig.bias_below = 127.5f, g_rig.bias_above = 31.875f, g_rig.cube_levels = false, g_rig.fragment = fragment, g_rig.old_hooks = old_hooks;
+        g_rig.units = 3, g_rig.bias_below = 127.5f, g_rig.bias_above = 31.875f, g_rig.cube_levels = false, g_rig.fragment = fragment;
         g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm}, g_rig.scene = nullptr;
     }
     g_rig.finish = [] {
@@ -139,60 +136,6 @@ void open_card(CardKind k) {
         snprintf(s, sizeof(s), "%lu triangles, %lu packets, %lu ring writes, %lu fills, %lu blits", n(g_emu.triangles), n(g_emu.packets), n(g_emu.kicks), n(g_emu.fills), n(g_emu.blits));
         return std::string(s);
     };
-}
-
-// Draws with the hooks of today's libGL in between, which have to work from any state
-uint64_t old_hooks() {
-    uint32_t tex[32 * 32];
-    for (uint32_t i = 0; i < 1024; ++i) tex[i] = 0xff000000u | i * 0x3779b1u;
-    constexpr uint32_t kAt = 12 << 20, kZ = 13 << 20, kT = 14 << 20;
-    memcpy(&g_emu.vram[kT], tex, sizeof(tex));
-    dev()->hw_set_3d_state(dev(), 0, 0, 0, 0, 0), fb::radeon_hw_set_tex_meta(dev(), 0, 0, 1, nullptr);
-    fb::radeon_hw_fill_rect(dev(), kAt, kW, 0, 0, kW, kH, 0x102030), fb::radeon_hw_clear_z16(dev(), kZ, kW, kW, kH, 0xffff);
-    fb::radeon_hw_draw_gouraud_tri(dev(), kAt, kW, kZ, true, 10, 10, 20000, 0xffff0000, 300, 50, 30000, 0xff00ff00, 120, 190, 10000, 0xff0000ff);
-    abi::GpuWarpVtx1F v[3] = {};
-    for (int i = 0; i < 3; ++i) {
-        const float f[4] = {i == 1 ? 310.0f : 20.0f, i == 2 ? 180.0f : 5.0f, 0.3f, 1.0f}, uv[2] = {i == 1 ? 3.0f : 0.0f, i == 2 ? 3.0f : 0.0f};
-        const uint32_t c[2] = {0xff80c0ff, 0xff000000};
-        auto* o = reinterpret_cast<uint8_t*>(&v[i]);
-        memcpy(o, f, 16), memcpy(o + 16, c, 8), memcpy(o + 24, uv, 8);
-    }
-    static_assert(sizeof(abi::GpuWarpVtx1F) == 32);
-    const uint64_t before = g_emu.triangles;
-    fb::radeon_hw_draw_tex_tris_f(dev(), kAt, kW, kZ, true, kT, 32, 32, v, 1), fb::radeon_wait_idle(dev());
-    check(g_emu.triangles > before, "the old hooks draw");
-    uint64_t h = 1469598103934665603ull;
-    for (const uint32_t at : {kAt, kZ})
-        for (uint32_t i = 0; i < kW * kH * (at == kAt ? 4 : 2); ++i) h = (h ^ g_emu.vram[at + i]) * 1099511628211ull;
-    return h;
-}
-
-// Old and new draws in turn with nothing in between, against the same ones with all registers sent again
-void test_mixed(CardKind kind) {
-    std::vector<uint8_t> seen[2];
-    const uint64_t seed = g_seed;
-    for (const bool apart : {true, false}) {
-        g_seed = seed, open_card(kind);
-        g_where = std::string(kName[kind]) + ", old and new draws";
-        auto f = std::make_unique<P::Fixed>();
-        std::unique_ptr<P::State> st(new_state(*f));
-        st->ncolor = 1, st->color[0] = window(PipeFmt::kB5G6R5Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, kDepthAt);
-        st->ds.depth_test = st->ds.depth_write = true, st->ds.depth_func = PipeCompare::kGreaterEqual, st->blend[0].color_mask = 5;
-        f->fog = abi::PipeFog::kLinear, f->fog_color[0] = 1, f->alpha_func = PipeCompare::kGreater, f->alpha_ref = 0.25f;
-        dev()->hw_set_3d_state(dev(), abi::k3dStateAlphaTest, 0, 0, 0, 0), fb::radeon_hw_set_tex_meta(dev(), 0, 0, 1, nullptr);
-        for (uint32_t i = 0; i < 6; ++i) {
-            auto at = [] { return static_cast<int32_t>(rnd(kH)); };
-            fb::radeon_hw_draw_gouraud_tri(dev(), 12 << 20, kW, 13 << 20, true, at(), at(), 20000, 0xffff0000, at(), at(), 30000, 0xff00ff00, at(), at(), 10000, 0xff0000ff);
-            if (apart) fb::radeon_invalidate_cache(&g_radeon);
-            Triangles tri;
-            random_triangles(tri, 2, 0, *st, false, false, false);
-            fb::radeon_draw_tris(dev(), *st, tri.b);
-            if (apart) fb::radeon_invalidate_cache(&g_radeon);
-        }
-        g_rig.finish();
-        seen[apart] = g_emu.vram;
-    }
-    check(seen[0] == seen[1], "%s: registers of one are left for the other", g_where.c_str());
 }
 
 // The depth buffer of a window: gpu-srv sizes it and reads it back through the driver
@@ -315,7 +258,6 @@ int main(int argc, char** argv) {
         const auto k = static_cast<CardKind>(i);
         if (r200_card(k)) test_probe(k);
         test_window_depth(k), test_upload(), test_levels();
-        if (!r200_card(k)) test_mixed(k);
         test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
     }
     test_notes_r200();

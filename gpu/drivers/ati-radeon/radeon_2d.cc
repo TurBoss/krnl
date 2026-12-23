@@ -111,24 +111,6 @@ bool radeon_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_
     return true;
 }
 
-bool radeon_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                         uint32_t w, uint32_t h, uint16_t z16) {
-    if (w == 0u || h == 0u) return true;
-    auto* r = reinterpret_cast<RadeonDev*>(self);
-    if (!radeon_rect_ok(r, z_vram_off, pitch_px, 2u, 0, 0, w, h)) return false;
-    radeon_fill(r, z_vram_off, pitch_px * 2u, 2u, {0, 0, w, h}, z16, ~0u);
-    return true;
-}
-
-bool radeon_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                           uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask) {
-    if (w == 0u || h == 0u) return true;
-    auto* r = reinterpret_cast<RadeonDev*>(self);
-    if (!radeon_rect_ok(r, z_vram_off, pitch_px, 4u, 0, 0, w, h)) return false;
-    radeon_fill(r, z_vram_off, pitch_px * 4u, 4u, {0, 0, w, h}, z24_s8, (clear_mask & 1u ? 0x00FFFFFFu : 0u) | (clear_mask & 2u ? 0xFF000000u : 0u));
-    return true;
-}
-
 // --- KMS Modesetting & Scanout ---
 bool radeon_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     auto* r = reinterpret_cast<RadeonDev*>(self);

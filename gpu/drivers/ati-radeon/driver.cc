@@ -3,39 +3,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "radeon_internal.h"
-#include "drivers/amd-common/legacy_3d_draw.h"
-#include "drivers/common/legacy_3d.h"
 
 namespace fb::radeon {
 
 RadeonDev g_radeon{};
 
 void radeon_invalidate_cache(RadeonDev* r) {
-    r->reg_cache_valid = false;
     r->pipe_valid = r->pipe_stipple_valid = false;
-    r->last_rb3d_cntl  = 0xFFFFFFFFu;
-    r->last_blendcntl  = 0xFFFFFFFFu;
-    r->last_zstencil   = 0xFFFFFFFFu;
-    r->last_stencilref = 0xFFFFFFFFu;
-    r->last_pp_cntl    = 0xFFFFFFFFu;
-    r->last_pp_misc    = 0xFFFFFFFFu;
-    r->last_pp_fog     = 0xFFFFFFFFu;
-    r->last_se_cntl    = 0xFFFFFFFFu;
-    r->last_dst_off    = 0xFFFFFFFFu;
-    r->last_dst_pitch  = 0xFFFFFFFFu;
-    r->last_z_off      = 0xFFFFFFFFu;
-    r->last_z_pitch    = 0xFFFFFFFFu;
-    r->last_re_tl      = 0xFFFFFFFFu;
-    r->last_re_wh      = 0xFFFFFFFFu;
-    for (uint32_t i = 0; i < 2u; ++i) {
-        r->last_txfilter[i] = 0xFFFFFFFFu;
-        r->last_txformat[i] = 0xFFFFFFFFu;
-        r->last_txoffset[i] = 0xFFFFFFFFu;
-        r->last_txsize[i]   = 0xFFFFFFFFu;
-        r->last_txpitch[i]  = 0xFFFFFFFFu;
-        r->last_txcblend[i] = 0xFFFFFFFFu;
-        r->last_txablend[i] = 0xFFFFFFFFu;
-    }
 }
 
 RadeonChipset radeon_classify(uint16_t dev_id) {
@@ -353,9 +327,6 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     r.base.hw_present  = true;
     r.base.hw_2d_accel = true;
     r.base.hw_3d_accel = true;
-    r.base.hw_warp1    = true;
-    r.base.hw_dual_tex = true;
-    r.base.hw_tex16    = true;
     r.base.hw_stencil  = true;
     r.base.hw_cursor   = true;
     r.base.pixels      = reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 0));
@@ -367,25 +338,10 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     r.base.hw_set_mode           = radeon_hw_set_mode;
     r.base.hw_set_scanout        = radeon_hw_set_scanout;
     r.base.hw_wait_idle          = radeon_wait_idle;
-    r.base.hw_clear_z16          = radeon_hw_clear_z16;
-    r.base.hw_clear_z24s8        = radeon_hw_clear_z24s8;
     r.base.hw_cursor_set         = radeon_hw_cursor_set;
     r.base.hw_cursor_move        = radeon_hw_cursor_move;
-    if (radeon_is_r200(r.chipset)) { // the pipe only: the R100 3D registers are not those of this engine
-        r.base.hw_warp1 = r.base.hw_dual_tex = false;
-        r200_init_pipe(r.base);
-    } else { // the R100 3D registers: the old hooks and the pipe
-        r.base.hw_draw_gouraud_tri   = radeon_hw_draw_gouraud_tri;
-        r.base.hw_draw_tex_tri       = radeon_hw_draw_tex_tri;
-        r.base.hw_draw_tex_tris      = radeon_hw_draw_tex_tris;
-        r.base.hw_draw_tex_tris_f    = radeon_hw_draw_tex_tris_f;
-        r.base.hw_draw_dual_tex_tris = radeon_hw_draw_dual_tex_tris;
-        r.base.hw_draw_dual_tex_tris_f = radeon_hw_draw_dual_tex_tris_f;
-        r.base.hw_set_3d_state       = amd_common::amd_set_3d_state<RadeonDev>;
-        legacy_3d_bind_hooks<RadeonDev>(r.base);
-        r.base.hw_set_tex_meta       = radeon_hw_set_tex_meta;
-        radeon_init_pipe(r.base);
-    }
+    if (radeon_is_r200(r.chipset)) r200_init_pipe(r.base);
+    else radeon_init_pipe(r.base);
 
     // Claim PCI IRQ for CP software-interrupt fence completion.
     if (pinfo.irq != 0u) {

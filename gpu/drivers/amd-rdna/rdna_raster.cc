@@ -538,14 +538,6 @@ void attach_raster(Device& d) {
     };
     d.base.pipe_raster = raster;
     d.base.pipe_raster_clear = clear;
-    d.base.hw_clear_z24s8 = [](FbDev* self, uint32_t off, uint32_t pitch, uint32_t w, uint32_t h,
-                                uint32_t value, uint32_t planes) {
-        P::Surface z;
-        z.width = w, z.height = h, z.pitch = pitch * 4, z.fmt = Format::kZ24UnormS8Uint;
-        z.mem = {reinterpret_cast<uintptr_t>(self->pixels) + off, uint64_t{z.pitch} * h};
-        const uint32_t mask = (planes & 1 ? 0xffffffu : 0) | (planes & 2 ? 0xff000000u : 0);
-        return !mask || depth_fill(*reinterpret_cast<Device*>(self), z, value, mask);
-    };
     d.base.hw_3d_accel = true;
     d.base.hw_depth24 = true;
 }

@@ -291,7 +291,7 @@ void init_hooks(Mach64Dev& m) {
     b.hw_present = b.hw_2d_accel = b.hw_3d_accel = b.hw_cursor = true;
     b.depths = kDepth8 | kDepth15 | kDepth16 | kDepth24 | kDepth32;
     b.hw_fill_rect = hw_fill_rect, b.hw_blit_2d = hw_blit_2d, b.hw_blit_mono1bpp = hw_blit_mono1bpp;
-    b.hw_fill_area = hw_fill_area, b.hw_copy_area = hw_copy_area, b.hw_clear_z16 = hw_clear_z16;
+    b.hw_fill_area = hw_fill_area, b.hw_copy_area = hw_copy_area;
     b.hw_set_mode = hw_set_mode, b.hw_set_scanout = hw_set_scanout;
     b.hw_wait_idle = hw_wait_idle, b.hw_flush = hw_flush, b.hw_stop = hw_stop;
     b.hw_fence = hw_fence, b.hw_fence_passed = hw_fence_passed, b.hw_status = hw_status;

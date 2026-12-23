@@ -215,11 +215,4 @@ bool hw_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w, uin
     return true;
 }
 
-bool hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px, uint32_t w, uint32_t h, uint16_t z16) {
-    auto* m = reinterpret_cast<Mach64Dev*>(self);
-    if (m->base.hw_lost || !surface_ok(m, z_vram_off, pitch_px, kPix565, 0, 0, w, h)) return false;
-    fill(m, z_vram_off, pitch_px, kPix565, 0, 0, w, h, z16, 0xffffffffu);
-    return true;
-}
-
 } // namespace fb::mach64

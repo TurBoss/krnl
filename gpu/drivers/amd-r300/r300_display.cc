@@ -156,7 +156,6 @@ bool r300_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp
     d->base.bpp         = 32u;
     d->base.fb_bytes    = fb_bytes;
     d->scanout_vram_off = 0u;
-    r300_invalidate_cache(d);
     r300_init_2d(d);
     return true;
 }

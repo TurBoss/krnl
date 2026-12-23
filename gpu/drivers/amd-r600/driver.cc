@@ -3,24 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "r600_internal.h"
-#include "drivers/amd-common/legacy_3d_draw.h"
-#include "drivers/common/legacy_3d.h"
 
 namespace fb::r600 {
 
 R600Dev g_r600{};
-
-void r600_invalidate_cache(R600Dev* d) {
-    d->state_dirty    = true;
-    d->last_ps_key    = 0xFFFFFFFFu;
-    d->last_dst_off   = 0xFFFFFFFFu;
-    d->last_z_off     = 0xFFFFFFFFu;
-    d->last_pitch     = 0xFFFFFFFFu;
-    d->last_tex_count = 0xFFFFFFFFu;
-    d->last_tex0_off  = 0xFFFFFFFFu;
-    d->last_tex1_off  = 0xFFFFFFFFu;
-    d->last_fog_rgb   = 0xFFFFFFFFu;
-}
 
 bool r600_ring_init(R600Dev* d) {
     if (!d->cp_ucode_loaded || d->ring_va == 0 || d->wb_va == 0) {
@@ -59,7 +45,6 @@ bool r600_ring_init(R600Dev* d) {
     d->fence_seq = 0u;
     d->ring_ready = true;
     d->pipeline_inited = false;
-    r600_invalidate_cache(d);
     return true;
 }
 
@@ -185,11 +170,7 @@ FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.name        = name;
     d.base.hw_present  = true;
     d.base.hw_2d_accel = true;
-    d.base.hw_3d_accel = true;
-    d.base.hw_warp1    = true;
-    d.base.hw_dual_tex = true;
-    d.base.hw_tex16    = true;
-    d.base.hw_stencil  = true;
+    d.base.hw_3d_accel = false; // no pipe or draw_tris path yet
     d.base.hw_cursor   = true;
     d.base.pixels      = reinterpret_cast<volatile uint32_t*>(vram_va);
     d.base.vram_bytes  = tail_base;
@@ -211,15 +192,6 @@ FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_set_mode             = r600_hw_set_mode;
     d.base.hw_set_scanout          = r600_hw_set_scanout;
     d.base.hw_wait_idle            = r600_wait_idle;
-    d.base.hw_clear_z16            = r600_hw_clear_z16;
-    d.base.hw_clear_z24s8          = r600_hw_clear_z24s8;
-    r600_bind_3d_draw_hooks(d.base);
-    d.base.hw_upload_tex           = r600_hw_upload_tex;
-    d.base.hw_set_3d_state         = amd_common::amd_set_3d_state<R600Dev>;
-    legacy_3d_bind_hooks<R600Dev>(d.base);
-    d.base.hw_set_tex_meta         = r600_hw_set_tex_meta;
-    d.base.hw_create_shader        = r600_hw_create_shader;
-    d.base.hw_bind_shader          = r600_hw_bind_shader;
     d.base.hw_cursor_set           = r600_hw_cursor_set;
     d.base.hw_cursor_move          = r600_hw_cursor_move;
 
@@ -244,7 +216,6 @@ FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     (void)r600_ring_init(&d);
     d.base.hw_2d_accel = d.ring_ready;
-    d.base.hw_3d_accel = d.ring_ready;
 
     // Adopt active BIOS VBE / UEFI GOP 32bpp mode if already configured
     abi::FbBootInfo binfo{};

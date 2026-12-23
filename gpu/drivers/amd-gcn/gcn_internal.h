@@ -723,19 +723,6 @@ constexpr uint32_t  kIhRingRel                  = 0x5E000u;
 constexpr uint32_t  kIhRingBytes                = 8192u; // 512 x 16-byte IV entries (log2(8192/4) = 11)
 constexpr uint32_t  kIhRingMask                 = kIhRingBytes - 1u;
 
-// Shader Pool Offsets (256-byte aligned for SPI_SHADER_PGM_LO_*)
-constexpr uint32_t  kShVsGouraud                = 0x0000u;
-constexpr uint32_t  kShVsTex1                   = 0x0400u;
-constexpr uint32_t  kShVsTex2                   = 0x0800u;
-constexpr uint32_t  kShPsSolid                  = 0x0C00u;
-constexpr uint32_t  kShPsBlit2d                 = 0x1000u;
-constexpr uint32_t  kShPsTgsiBase               = 0x2000u;
-constexpr uint32_t  kShPsTgsiStride             = 0x0800u;
-constexpr size_t    kMaxGcnShaders              = 16u;
-constexpr uint32_t  kShPsDynBase                = 0xA000u;
-constexpr uint32_t  kShPsDynStride              = 0x0400u;
-constexpr size_t    kMaxDynPsCache              = 64u;
-
 constexpr uint32_t  kWbRptrIdx                  = 0u;
 constexpr uint32_t  kWbFenceIdx                 = 16u;
 constexpr uint32_t  kWbIhWptrIdx                = 32u;
@@ -878,8 +865,6 @@ struct GcnDev {
 
     uint32_t     vb_vram_off = 0;
     uint32_t     vb_pool_bytes = 128u * 1024u;
-    uint32_t     last_z_clear_off = 0xFFFFFFFFu;
-    uint32_t     last_z_clear_h = 0u;
     uintptr_t    vb_va = 0;
     uint32_t     vb_write_off = 0;
     uint32_t     vb_hold = 0;      // draws being built: gcn_wait_idle keeps their pool allocations
@@ -934,7 +919,7 @@ struct GcnDev {
         uint32_t nops = 0;
     } lost;
     bool         ring_ready = false;
-    bool         shaders_inited = false;
+    uint32_t     init_err = 0; // why the CP bring-up failed, for hw_status
     bool         pipeline_inited = false;
     bool         pipe_active = false;
     bool         pipe_cb_dirty = false;
@@ -961,51 +946,7 @@ struct GcnDev {
     uint32_t     cur_hot_y = 0;
     bool         cur_visible = false;
 
-    uint32_t     state_flags = 0;
-    uint32_t     sc_x = 0, sc_y = 0, sc_w = 0, sc_h = 0;
-    uint32_t     alpha_func = 4u;
-    uint8_t      alpha_ref = 128u;
-    bool         fog_enabled = false;
-    uint32_t     fog_rgb = 0;
-    uint32_t     stencil_func = 7u;
-    uint8_t      stencil_ref = 0, stencil_mask = 0xFFu, stencil_writemask = 0xFFu;
-    uint32_t     stencil_sfail = 0, stencil_zfail = 0, stencil_zpass = 0;
-    bool         z24s8 = false;
-    uint8_t      tex_fmt[2] = {0, 0};
-    uint8_t      tex_mips[2] = {1, 1};
-    uint32_t     tex_mip_off[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
-
-    bool         state_dirty = true;
     bool         tc_dirty = true;
-    uint32_t     last_ps_key = 0xFFFFFFFFu;
-    uint32_t     last_ps_off = kShPsDynBase;
-    uint32_t     dyn_ps_keys[kMaxDynPsCache]{};
-    bool         dyn_ps_valid[kMaxDynPsCache]{};
-    uint32_t     dyn_ps_next = 0u;
-    uint32_t     last_dst_off = 0xFFFFFFFFu;
-    uint32_t     last_z_off = 0xFFFFFFFFu;
-    uint32_t     last_pitch = 0xFFFFFFFFu;
-    uint32_t     last_tex_count = 0xFFFFFFFFu;
-    uint32_t     last_tex0_off = 0xFFFFFFFFu;
-    uint32_t     last_tex1_off = 0xFFFFFFFFu;
-    uint32_t     last_desc_tex_count = 0u;
-    uint32_t     last_desc_t0_off = 0xFFFFFFFFu, last_desc_t0_w = 0u, last_desc_t0_h = 0u;
-    uint32_t     last_desc_t1_off = 0xFFFFFFFFu, last_desc_t1_w = 0u, last_desc_t1_h = 0u;
-    uint32_t     last_desc_t1_flags = 0u, last_desc_st = 0u;
-    uint8_t      last_desc_fmt0 = 0u, last_desc_fmt1 = 0u;
-    uint64_t     last_desc_mc = 0u;
-    bool         last_desc_valid = false;
-    uint32_t     last_fog_rgb = 0xFFFFFFFFu;
-    uint32_t     last_vs_off = 0xFFFFFFFFu;
-    uint32_t     last_ps_bound_off = 0xFFFFFFFFu;
-    uint32_t     last_ps_vgprs = 0xFFFFFFFFu;
-    uint32_t     last_prim_type = 0xFFFFFFFFu;
-    uint32_t     last_ps_sgprs[6]{};
-    bool         last_ps_sgprs_valid = false;
-
-    uint32_t     shader_ids[kMaxGcnShaders]{};
-    bool         shader_valid[kMaxGcnShaders]{};
-    uint32_t     bound_fs_id = 0u;
 
     // gpu::pipe shader code: the 64 KiB tail pool at kShPipeBase first, then video memory from gpu-srv (vram_take)
     gpu::RangeHeap* pipe_heap = nullptr;
