@@ -6,7 +6,7 @@
 
 #include "xe.h"
 #include "regs.h"
-#include "drivers/intel-common/dp_aux.h"
+#include "drivers/intel-common/dp_link.h"
 #include "drivers/common/mode.h"
 
 namespace fb::xe {
@@ -36,13 +36,10 @@ struct PllState {
     uint32_t cfgcr0 = 0, cfgcr1 = 0;
 };
 
-struct DpLink {
-    uint8_t dpcd[16]{};      // DPCD receiver capabilities 0x000-0x00f
-    uint32_t rate = 0;        // link symbol clock kHz (162000, 270000, 540000, 810000)
-    uint32_t lanes = 0;
-    uint8_t vswing[4]{}, preemph[4]{};
-    bool enhanced = false;
-};
+using intel::DpLink;
+using intel::DpMn;
+using intel::dp_m_n;
+using intel::dp_required_rate;
 
 struct Output {
     const PortInfo* port = nullptr;
@@ -50,10 +47,6 @@ struct Output {
     modes::EdidInfo edid;
     DpLink dp;
     uint32_t max_clock = 0; // kHz: TMDS limit for HDMI/DVI, max link rate x lanes data rate for DP
-};
-
-struct DpMn {
-    uint32_t data_m = 0, data_n = 0, link_m = 0, link_n = 0, tu = 0;
 };
 
 struct Plane {
@@ -113,9 +106,6 @@ void combo_phy_init(Device& d);
 void combo_phy_set_levels(Device& d, const PortInfo& p, OutType t, uint32_t port_clock, uint32_t lanes,
                           const uint32_t* levels);
 void combo_phy_power_up_lanes(Device& d, const PortInfo& p, uint32_t lanes);
-bool dp_sink_power_on(Device& d, const PortInfo& p);
-uint32_t dp_required_rate(uint32_t pixel_khz, uint32_t hdisplay, uint32_t lanes, uint32_t bpp);
-void dp_m_n(uint32_t pixel_khz, uint32_t bpp, uint32_t lanes, uint32_t rate, DpMn& out);
 bool hpd_connected(Device& d, const PortInfo& p);
 void hpd_init(Device& d);
 inline intel::AuxCh aux_ch(const PortInfo& p) { return {intel::dp_aux_ctl(p.port), reg::kAuxSendSkl}; }
