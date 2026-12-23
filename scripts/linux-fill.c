@@ -30,6 +30,7 @@ static void put(const char* path, const char* text) {
 
 static void fill(const char* type) {
     char text[64], far[700] = "";
+    const int links_too = strcmp(type, "exfat") != 0;
     snprintf(text, sizeof(text), "in %s\n", type);
     need(mkdir("d", 0755) == 0, "mkdir");
     put("d/f", text);
@@ -41,8 +42,14 @@ static void fill(const char* type) {
         {"d/f", "rel"}, {"d", "dir"}, {"/home/ann/public", "abs"}, {"../home/ann/public", "up"}, {"/tmp", "tmp"}, {"/", "root"},
         {"loop", "loop"}, {"nothing", "nowhere"}, {"private", "secret"}, {"dir/../rel", "twice"}, {far, "far"}, {"d/gr\xc3\xbcn \xe2\x82\xac", "utf8"},
     };
-    for (size_t i = 0; i < sizeof(links) / sizeof(links[0]); ++i) need(symlink(links[i][0], links[i][1]) == 0, links[i][1]);
-    need(chown("private", 1000, 100) == 0 && chmod("private", 0600) == 0, "owner");
+    for (size_t i = 0; i < sizeof(links) / sizeof(links[0]) && links_too; ++i) need(symlink(links[i][0], links[i][1]) == 0, links[i][1]);
+    need(mkdir("many", 0755) == 0, "many");
+    for (int i = 0; i < 700; ++i) {
+        snprintf(text, sizeof(text), "many/a-long-file-name-that-fills-the-listing-%03d", i);
+        put(text, "");
+    }
+    need(mkdir("many/zz-directory", 0755) == 0, "many");
+    need(!links_too || (chown("private", 1000, 100) == 0 && chmod("private", 0600) == 0), "owner");
     const struct timespec times[2] = {{1700000000, 0}, {1700000000, 0}};
     need(utimensat(AT_FDCWD, "d/f", times, 0) == 0, "time");
 }

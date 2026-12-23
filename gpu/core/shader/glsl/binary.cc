@@ -202,12 +202,12 @@ template <class A, Is<SamplerUnit> T> void fields(A& a, T& v) {
 }
 // All but ok, no_memory and the log
 template <class A, Is<Program> T> void fields(A& a, T& v) {
-    auto& [ok, no_memory, compute, vs, fs, gs, tc, te, has_gs, has_tc, has_te, strings, uniforms, active_uniforms, locations, blocks, storage,
+    auto& [ok, no_memory, compute, vs, fs, gs, tc, te, vs_full, has_gs, has_tc, has_te, strings, uniforms, active_uniforms, locations, blocks, storage,
            counters, buffer_vars, samplers, images, attribs, attrib_halves, frag_outputs, captured, capture_decls, capture_stride,
            capture_separate, defaults, uniform_vec4s, spare, sampler_lod, sbuf_size, image_size, tex_samples, varying_vec4s, color_outputs,
            int_outputs, clip_distances, cull_distances, color_qualified, flags, separable, io_in, io_out, inputs, outputs, subroutines,
            sub_uniforms, sub_compat, log] = v;
-    all(a, compute, vs, fs, gs, tc, te, has_gs, has_tc, has_te, strings, uniforms, active_uniforms, locations, blocks, storage, counters,
+    all(a, compute, vs, fs, gs, tc, te, vs_full, has_gs, has_tc, has_te, strings, uniforms, active_uniforms, locations, blocks, storage, counters,
         buffer_vars, samplers, images, attribs, attrib_halves, frag_outputs, captured, capture_decls, capture_stride, capture_separate, defaults,
         uniform_vec4s, spare, sampler_lod, sbuf_size, image_size, tex_samples, varying_vec4s, color_outputs, int_outputs, clip_distances,
         cull_distances, color_qualified, flags, separable, io_in, io_out, inputs, outputs, subroutines, sub_uniforms, sub_compat);
@@ -237,7 +237,8 @@ struct Check {
 
     bool modules() const {
         constexpr Stage kStage[kLinkStages] = {Stage::kVertex, Stage::kFragment, Stage::kGeometry, Stage::kTessCtrl, Stage::kTessEval};
-        if (p.compute) return p.vs.stage == Stage::kCompute && !p.has_gs && !p.has_tc && !p.has_te;
+        if (p.compute) return p.vs.stage == Stage::kCompute && !p.has_gs && !p.has_tc && !p.has_te && p.vs_full.code.empty();
+        if (!p.vs_full.code.empty() && (p.vs_full.stage != Stage::kVertex || p.last() != kLinkVertex)) return false;
         for (uint32_t s = 0; s < kLinkStages; ++s)
             if (p.has(s) && p.stage(s).stage != kStage[s]) return false;
         for (const Io& i : p.vs.inputs)

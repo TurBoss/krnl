@@ -3823,6 +3823,38 @@ static void test_pipe(const Case& c) {
               s.st3[0x16ac], s.why);
         if (h3v) b->pipe_shader_destroy(b, h3v);
     }
+    // Fixed-function outputs the fragment shader does not read leave the link: 7 varyings and every compat output
+    // fit the 64 VP results only without them
+    {
+        static const char vmany[] =
+            "#version 130\nin vec4 pos;\nout vec4 v0, v1, v2, v3, v4, v5, v6;\nout vec4 gl_TexCoord[8];\nout float gl_ClipDistance[8];\n"
+            "void main() { gl_Position = pos; v0 = pos; v1 = pos * 2.0; v2 = pos * 3.0; v3 = pos * 4.0; v4 = pos * 5.0;\n"
+            "  v5 = pos * 6.0; v6 = pos * 7.0; gl_FrontColor = pos; gl_BackColor = pos.yxzw; gl_FrontSecondaryColor = pos.zyxw;\n"
+            "  gl_BackSecondaryColor = pos.wzyx; for (int i = 0; i < 8; ++i) gl_TexCoord[i] = pos + float(i);\n"
+            "  gl_FogFragCoord = pos.x; gl_PointSize = pos.y; for (int i = 0; i < 8; ++i) gl_ClipDistance[i] = pos.z - float(i); }\n";
+        static const char fmany[] = "#version 130\nin vec4 v0, v1, v2, v3, v4, v5, v6;\nin vec4 gl_TexCoord[8];\n"
+                                    "void main() { gl_FragColor = v0 + v1 + v2 + v3 + v4 + v5 + v6 + gl_TexCoord[7] + gl_Color; }\n";
+        G::Options go;
+        go.max_version = 130, go.max_varying_vec4s = 15;
+        auto* v5 = gpu::make<G::Shader>();
+        auto* f5 = gpu::make<G::Shader>();
+        auto* p5 = gpu::make<G::Program>();
+        bool okm = G::compile(gpu::shader::Stage::kVertex, vmany, sizeof(vmany) - 1, go, *v5) &&
+                   G::compile(gpu::shader::Stage::kFragment, fmany, sizeof(fmany) - 1, go, *f5) && G::link(*v5, *f5, nullptr, 0, *p5);
+        P::Shader* h5v = okm ? b->pipe_shader_create(b, p5->vs) : nullptr;
+        P::Shader* h5f = okm ? b->pipe_shader_create(b, p5->fs) : nullptr;
+        P::State s5 = s2;
+        s5.vs = h5v, s5.fs = h5f, s5.rs.flags |= abi::kPipeRsTwoSide | abi::kPipeRsProgPointSize, s5.rs.clip_mask = 0xff;
+        okm = okm && h5v && h5f && b->pipe_draw_supported(b, s5, dr) && b->pipe_draw(b, s5, dr);
+        b->hw_wait_idle(b);
+        uint32_t high = 0;
+        for (uint32_t i = 0; okm && i < s.st3[0x16ac]; ++i) high += map_at(i) >= 0x40;
+        // position, 7 varyings, gl_TexCoord[7], front and back colour, 8 clip distances and the point size
+        CHECK(okm && high == 0 && s.st3[0x16ac] == 4 + 28 + 4 + 8 + 8 + 1 && s.bad == 0, "many outputs: %u map entries, %u at or above 0x40, %s%s",
+              s.st3[0x16ac], high, okm ? "" : (b->pipe_reason ? b->pipe_reason : "build failed "), s.why);
+        for (P::Shader* h : {h5v, h5f})
+            if (h) b->pipe_shader_destroy(b, h);
+    }
     // Smooth points: POINT_SMOOTH_ENABLE with the sprite off (nv50 never has both); sprites again without it
     {
         P::State s4 = s2;

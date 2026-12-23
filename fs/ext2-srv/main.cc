@@ -1690,6 +1690,27 @@ struct Ext2Fs {
         return true;
     }
 
+    bool list_dir(const uint8_t* ino_raw, usr::DirText& out) {
+        const uint32_t dsize = rd_le32(ino_raw + ext2::kInoSize);
+        static uint8_t dbuf[4096];
+        for (uint32_t b = 0; b < (dsize + block_size - 1) / block_size; ++b) {
+            uint32_t phys;
+            if (!get_inode_block(ino_raw, b, phys) || (phys && !read_block(phys, dbuf))) return false;
+            if (!phys) continue;
+            for (uint32_t off = 0; off + ext2::kDeName <= block_size;) {
+                const uint8_t* const e = dbuf + off;
+                const uint16_t rec_len = rd_le16(e + ext2::kDeRecLen);
+                const uint8_t nlen = e[ext2::kDeNameLen];
+                if (rec_len < 8 || off + rec_len > block_size || ext2::kDeName + nlen > rec_len) return false;
+                const char* const name = reinterpret_cast<const char*>(e + ext2::kDeName);
+                const bool dots = (nlen == 1 && name[0] == '.') || (nlen == 2 && name[0] == '.' && name[1] == '.');
+                if (rd_le32(e) != 0 && nlen > 0 && !dots) out.add(name, nlen, e[ext2::kDeFileType] == ext2::kFtDir);
+                off += rec_len;
+            }
+        }
+        return true;
+    }
+
     void adjust_parent_links(uint32_t parent_ino, int delta) {
         uint8_t raw[128];
         if (!read_inode(parent_ino, raw)) return;
@@ -2817,42 +2838,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const uint16_t mode = rd_le16(ino_raw + ext2::kInoMode);
                     char* dst = client_page;
                     if ((mode & ext2::kSIfmt) == ext2::kSIfdir) {
-                        // Directory listing (NUL-delimited entries; trailing '/' marks directories).
-                        static char lbuf[8192];
-                        size_t lpos = 0;
-                        const uint32_t dsize = rd_le32(ino_raw + ext2::kInoSize);
-                        const uint32_t nblks = (dsize + fs.block_size - 1) / fs.block_size;
-                        static uint8_t dbuf[4096];
-                        for (uint32_t b = 0; b < nblks; ++b) {
-                            uint32_t phys;
-                            if (!fs.get_inode_block(ino_raw, b, phys) || (phys && !fs.read_block(phys, dbuf))) {
-                                reply_status = abi::kErrIo;
-                                break;
-                            }
-                            if (!phys) continue;
-                            uint32_t off = 0;
-                            while (off + ext2::kDeName <= fs.block_size) {
-                                const uint32_t e_ino = rd_le32(dbuf + off);
-                                const uint16_t rec_len = rd_le16(dbuf + off + ext2::kDeRecLen);
-                                const uint8_t e_nlen = dbuf[off + ext2::kDeNameLen];
-                                const uint8_t ftype = dbuf[off + ext2::kDeFileType];
-                                if (rec_len < 8 || off + rec_len > fs.block_size) break;
-                                if (e_ino != 0 && e_nlen > 0 &&
-                                    !(e_nlen == 1 && dbuf[off + ext2::kDeName] == '.') &&
-                                    !(e_nlen == 2 && dbuf[off + ext2::kDeName] == '.' && dbuf[off + ext2::kDeName + 1] == '.')) {
-                                    if (lpos > 0 && lpos + 1 < sizeof(lbuf)) lbuf[lpos++] = '\0';
-                                    for (uint8_t k = 0; k < e_nlen && lpos + 2 < sizeof(lbuf); ++k) {
-                                        lbuf[lpos++] = static_cast<char>(dbuf[off + ext2::kDeName + k]);
-                                    }
-                                    if (ftype == ext2::kFtDir && lpos + 1 < sizeof(lbuf)) lbuf[lpos++] = '/';
-                                }
-                                off += rec_len;
-                            }
-                        }
-                        if (reply_status == abi::kErrOk) {
-                            reply_status = static_cast<int32_t>(usr::read_slice(lbuf, lpos, msg.file_offset,
-                                                                                dst + msg.shm_offset, msg.len));
-                        }
+                        reply_status = g_fids.read_dir(fid, msg.file_offset, dst + msg.shm_offset, msg.len, [&](usr::DirText& out) {
+                            return fs.list_dir(ino_raw, out) ? abi::kErrOk : abi::kErrIo;
+                        });
                     } else {
                         reply_status = fs.read_file(ino_raw, msg.file_offset, dst + msg.shm_offset, msg.len,
                                                     g_fids[fid - 1].next_off);

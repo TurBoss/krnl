@@ -5,6 +5,7 @@
 #include "abi/i2c.h"
 #include "abi/modinfo.h"
 #include "busses/busses.h"
+#include "common/vec.h"
 #include "common/ring_client.h"
 #include "sensors/sensors.h"
 #include "../../gpu/core/mem.h"
@@ -57,7 +58,7 @@ struct Pending {
     uint32_t fid;
 };
 
-enum class FidKind : uint8_t { kFree, kList, kSpd, kAdapter };
+enum class FidKind : uint8_t { kFree, kDir, kList, kSpd, kAdapter };
 
 struct Fid {
     FidKind      kind = FidKind::kFree;
@@ -552,20 +553,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             continue;
         }
 
-        if (op == abi::OpCode::kOpen) {
+        if (op == abi::OpCode::kOpen || (op == abi::OpCode::kStat && msg.fid == 0)) {
             const size_t n = msg.len < sizeof(msg.data) ? msg.len : sizeof(msg.data) - 1;
             uint32_t idx = 0;
-            if ((n == 1 && msg.data[0] == '.') || (n == 3 && msg.data[0] == 'c' && msg.data[1] == 't' && msg.data[2] == 'l')) {
-                status = fid_alloc(FidKind::kList, 0, msg);
-            } else if (n == 3 && msg.data[0] == 's' && msg.data[1] == 'p' && msg.data[2] == 'd') {
-                status = fid_alloc(FidKind::kSpd, 0, msg);
-            } else if (parse_index(msg.data, n, &idx) && idx < g->buses.size()) {
-                status = fid_alloc(FidKind::kAdapter, idx, msg);
-            } else {
-                status = abi::kErrNoEnt;
-            }
+            FidKind kind = FidKind::kFree;
+            if (n == 0 || (n == 1 && msg.data[0] == '.')) kind = FidKind::kDir;
+            else if (n == 3 && msg.data[0] == 'c' && msg.data[1] == 't' && msg.data[2] == 'l') kind = FidKind::kList;
+            else if (n == 3 && msg.data[0] == 's' && msg.data[1] == 'p' && msg.data[2] == 'd') kind = FidKind::kSpd;
+            else if (parse_index(msg.data, n, &idx) && idx < g->buses.size()) kind = FidKind::kAdapter;
+            if (kind == FidKind::kFree) status = abi::kErrNoEnt;
+            else if (op == abi::OpCode::kStat) status = (kind == FidKind::kDir ? 2 : 4) << 28;
+            else status = fid_alloc(kind, idx, msg);
         } else if (op == abi::OpCode::kStat) {
-            status = 0;
+            const Fid* const f = fid_get(msg.fid);
+            status = !f ? static_cast<int32_t>(abi::kErrBadFd) : (f->kind == FidKind::kDir ? 2 : 4) << 28;
         } else {
             Fid* f = fid_get(msg.fid);
             if (!f) {
@@ -581,6 +582,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else if (op == abi::OpCode::kRead) {
                 if (!shm_buf) {
                     status = abi::kErrInval;
+                } else if (f->kind == FidKind::kDir) {
+                    usr::Vec<char> names;
+                    bool ok = names.append("ctl\0spd", 7);
+                    for (size_t i = 0; i < g->buses.size(); ++i) ok = names.push('\0') && names.fmt("%u", static_cast<unsigned>(i)) && ok;
+                    status = ok ? static_cast<int32_t>(usr::read_slice(names.data(), names.size(), msg.file_offset, shm_buf, msg.len))
+                                : static_cast<int32_t>(abi::kErrNoMem);
                 } else if (f->kind == FidKind::kList) {
                     if (msg.file_offset == 0) build_list();
                     status = copy_text(g->list_snapshot, msg, shm_buf);

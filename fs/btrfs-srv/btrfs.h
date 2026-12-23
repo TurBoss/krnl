@@ -1361,34 +1361,28 @@ struct BtrfsFs {
         return *leaf_len_out > 0;
     }
 
-    bool list_dir(uint64_t dir_ino, usr::Vec<char>& out) {
-        out.clear();
+    // Calls add(name, length, is a directory)
+    template <class Add> bool list_dir(uint64_t dir_ino, Add&& add) {
+        bool any = false;
         auto scan_type = [&](uint8_t key_type) {
-            const BtrfsKey min_k{dir_ino, key_type, 0};
-            const BtrfsKey max_k{dir_ino, key_type, ~0ULL};
-            (void)btree_scan(fs_root.bytenr, min_k, max_k,
-                             [&](const BtrfsKey&, const uint8_t* data, size_t sz) -> bool {
-                                 size_t off = 0;
-                                 while (off + kDirItemHeaderSize <= sz) {
-                                     const uint16_t data_len = rd_le16(data + off + 0x19);
-                                     const uint16_t name_len = rd_le16(data + off + 0x1B);
-                                     const uint8_t ft = data[off + 0x1D];
-                                     const size_t entry_sz = kDirItemHeaderSize + name_len + data_len;
-                                     if (off + entry_sz > sz) break;
-                                     if (name_len > 0) {
-                                         const char* nm = reinterpret_cast<const char*>(data + off + kDirItemHeaderSize);
-                                         if (!out.append(nm, name_len)) return false;
-                                         if (ft == kFtDir && !out.push('/')) return false;
-                                         if (!out.push('\0')) return false;
-                                     }
-                                     off += entry_sz;
-                                 }
-                                 return true;
-                             });
+            return btree_scan(fs_root.bytenr, BtrfsKey{dir_ino, key_type, 0}, BtrfsKey{dir_ino, key_type, ~0ULL},
+                              [&](const BtrfsKey&, const uint8_t* data, size_t sz) -> bool {
+                                  size_t off = 0;
+                                  while (off + kDirItemHeaderSize <= sz) {
+                                      const uint16_t data_len = rd_le16(data + off + 0x19);
+                                      const uint16_t name_len = rd_le16(data + off + 0x1B);
+                                      const size_t entry_sz = kDirItemHeaderSize + name_len + data_len;
+                                      if (off + entry_sz > sz) break;
+                                      if (name_len > 0) {
+                                          add(reinterpret_cast<const char*>(data + off + kDirItemHeaderSize), name_len, data[off + 0x1D] == kFtDir);
+                                          any = true;
+                                      }
+                                      off += entry_sz;
+                                  }
+                                  return true;
+                              });
         };
-        scan_type(kKeyDirIndex);
-        if (out.empty()) scan_type(kKeyDirItem);
-        return !out.failed();
+        return scan_type(kKeyDirIndex) && (any || scan_type(kKeyDirItem));
     }
 
     bool dir_is_empty(uint64_t dir_ino) {

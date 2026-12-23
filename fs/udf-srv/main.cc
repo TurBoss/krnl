@@ -171,6 +171,8 @@ void append_utf8(char* out, size_t cap, size_t& pos, uint16_t cp) {
     }
 }
 
+constexpr size_t kNameBytes = 3u * 255u + 1u; // an identifier of 255 bytes in UTF-8
+
 // Decode OSTA Compressed Unicode (CS0: comp_id 8 or 16) into UTF-8.
 size_t decode_cs0(const uint8_t* src, size_t slen, char* out, size_t cap) {
     size_t pos = 0;
@@ -1036,7 +1038,7 @@ struct UdfFs {
         for (size_t off = 0; off < raw.size();) {
             if (raw.size() - off < 4u || raw.size() - off - 4u < raw[off + 1u]) return false;
             const uint8_t type = raw[off], len = raw[off + 1u];
-            char name[3u * 255u + 1u];
+            char name[kNameBytes];
             size_t n = 0;
             if (type == 1u && len > 0) { // a place that writer and reader agreed upon
                 off += 4u + len;
@@ -1060,7 +1062,7 @@ struct UdfFs {
         uint64_t off = 0;
         uint8_t hdr[38];
         uint8_t fi_buf[256];
-        char decoded[384];
+        char decoded[kNameBytes];
         while (off + 38u <= dir.info_len) {
             if (read_file_data(dir, off, hdr, 38u) < 38u) break;
             if (!valid_tag(hdr, kTagFid)) break;
@@ -1107,34 +1109,27 @@ struct UdfFs {
     }
     static uint32_t inode_of(const UdfEntry& n) { return n.unique_id ? n.unique_id : n.icb_lbn; }
 
-    size_t list_dir(const UdfEntry& dir, char* out, size_t cap) {
-        size_t pos = 0;
+    bool list_dir(const UdfEntry& dir, usr::DirText& out) {
         uint64_t off = 0;
         uint8_t hdr[38];
         uint8_t fi_buf[256];
-        char decoded[384];
+        char decoded[kNameBytes];
         while (off + 38u <= dir.info_len) {
-            if (read_file_data(dir, off, hdr, 38u) < 38u) break;
-            if (!valid_tag(hdr, kTagFid)) break;
+            if (read_file_data(dir, off, hdr, 38u) < 38u || !valid_tag(hdr, kTagFid)) return false;
             const uint8_t chars = hdr[18];
             const uint8_t l_fi  = hdr[19];
             const uint16_t l_iu = rd_le16(hdr + 36u);
             const uint64_t rec_len = (static_cast<uint64_t>(38u) + l_iu + l_fi + 3u) & ~3ULL;
-            if (rec_len == 0 || off + 38u + l_iu + l_fi > dir.info_len) break;
+            if (off + 38u + l_iu + l_fi > dir.info_len) return false;
 
             if ((chars & (kFidDeleted | kFidParent)) == 0 && l_fi > 0) {
-                if (read_file_data(dir, off + 38u + l_iu, fi_buf, l_fi) == l_fi) {
-                    const size_t dlen = decode_cs0(fi_buf, l_fi, decoded, sizeof(decoded));
-                    if (dlen > 0) {
-                        if (pos > 0 && pos + 1u < cap) out[pos++] = '\0';
-                        for (size_t k = 0; k < dlen && pos + 2u < cap; ++k) out[pos++] = decoded[k];
-                        if ((chars & 0x02u) != 0 && pos + 1u < cap) out[pos++] = '/';
-                    }
-                }
+                if (read_file_data(dir, off + 38u + l_iu, fi_buf, l_fi) != l_fi) return false;
+                const size_t dlen = decode_cs0(fi_buf, l_fi, decoded, sizeof(decoded));
+                if (dlen > 0) out.add(decoded, dlen, (chars & 0x02u) != 0);
             }
             off += rec_len;
         }
-        return pos;
+        return true;
     }
 };
 
@@ -1262,13 +1257,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     const UdfEntry& e = g_fids[fid - 1u].ent;
                     if (e.is_dir()) {
-                        static char lbuf[4096];
-                        const size_t lpos = fs.list_dir(e, lbuf, sizeof(lbuf));
-                        size_t start = 0;
-                        const size_t n = usr::read_window(lpos, msg.file_offset, msg.len, &start);
-                        for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = lbuf[start + i];
-                        if (n < msg.len) dst[msg.shm_offset + n] = '\0';
-                        reply_status = static_cast<int32_t>(n);
+                        reply_status = g_fids.read_dir(fid, msg.file_offset, dst + msg.shm_offset, msg.len, [&](usr::DirText& out) {
+                            return fs.list_dir(e, out) ? abi::kErrOk : abi::kErrIo;
+                        });
                     } else {
                         const size_t got = fs.read_file_data(
                             e, msg.file_offset,

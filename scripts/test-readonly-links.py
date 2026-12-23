@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
-"""Symbolic links on squashfs, UDF, HFS+ and btrfs mounted read only: Linux and the tools write the volumes, an x86_64 guest
-follows the links.
+"""Symbolic links and large directories on squashfs, UDF, HFS+, btrfs and ISO 9660 mounted read only: Linux and the tools write
+the volumes, an x86_64 guest reads them.
 
 Needs make INTERACTIVE=1, the ext2_* programs of test-users.py and those in PROGRAMS below, mksquashfs, mkudffs,
-mkfs.hfsplus, mkfs.btrfs, a static C library and the kernel of the host with its modules. usage: test-readonly-links.py
+mkfs.hfsplus, mkfs.btrfs, xorriso, a static C library and the kernel of the host with its modules. usage: test-readonly-links.py
 """
 import importlib
 import os
@@ -18,18 +18,18 @@ from pathlib import Path
 
 users = importlib.import_module("test-users")
 PROGRAMS = ["find", "test", "wc"]
-MODULES = ["udf", "nls_utf8", "hfsplus", "virtio_blk", "virtio_pci"]
+MODULES = ["udf", "nls_utf8", "hfsplus", "exfat", "virtio_blk", "virtio_pci"]
 
 
-def modules_in_order():
-    """The files of MODULES, each one behind those that it needs"""
+def modules_in_order(modules):
+    """The files of modules, each one behind those that it needs"""
     base = Path("/lib/modules") / platform.release()
     needs = {}
     for line in (base / "modules.dep").read_text().splitlines():
         name, _, rest = line.partition(":")
         needs[Path(name).name.split(".")[0].replace("-", "_")] = [base / name] + [base / n for n in rest.split()]
     order = []
-    for module in MODULES:
+    for module in modules:
         for path in reversed(needs.get(module, [])):  # none: it is built in
             if path not in order:
                 order.append(path)
@@ -40,7 +40,7 @@ def fill_with_linux(work, volumes):
     root = work / "initramfs"
     root.mkdir()
     subprocess.run(["cc", "-O1", "-static", "-o", root / "init", "scripts/linux-fill.c"], check=True)
-    for i, module in enumerate(modules_in_order()):
+    for i, module in enumerate(modules_in_order(MODULES)):
         shutil.copy(module, root / f"{i}.ko")
     names = "\n".join(p.name for p in root.iterdir())
     with open(work / "initramfs.cpio", "wb") as out:
@@ -73,6 +73,7 @@ def make_volumes(work):
     os.utime(tree / "d/f", (1700000000, 1700000000))
     (tree / "d/grün €").write_text("not ASCII\n")
     (tree / "private").write_text("of ann\n")
+    users.make_many(tree / "many")
     links = {"rel": "d/f", "dir": "d", "abs": "/home/ann/public", "up": "../home/ann/public", "tmp": "/tmp", "root": "/", "loop": "loop",
              "nowhere": "nothing", "secret": "private", "twice": "dir/../rel", "far": "./" * 300 + "d/f", "utf8": "d/grün €"}
     for name, target in links.items():
@@ -85,7 +86,12 @@ def make_volumes(work):
     btrfs.touch()
     os.truncate(btrfs, 128 << 20)
     subprocess.run([users.tool("mkfs.btrfs"), "-q", "-r", tree, btrfs], check=True, capture_output=True)
-    return [("squashfs", squash), ("udf", udf), ("hfsplus", hfs), ("btrfs", btrfs)], links
+    (tree / "d/f").write_text("in iso9660\n")
+    os.utime(tree / "d/f", (1700000000, 1700000000))
+    iso = work / "iso.img"
+    subprocess.run([users.tool("xorriso"), "-outdev", iso, "-map", tree, "/", "-chmod", "0600", "/private", "--",
+                    "-chown", "1000", "/private", "--", "-chgrp", "100", "/private", "--"], check=True, capture_output=True)
+    return [("squashfs", squash), ("udf", udf), ("hfsplus", hfs), ("btrfs", btrfs), ("iso9660", iso)], links
 
 
 def test_volume(g, fstype, links):
@@ -102,6 +108,7 @@ def test_volume(g, fstype, links):
     g.check(f"stat -L {at}/rel", True, "2023-11-14")
     if fstype != "hfsplus":  # hfs-srv finds only ASCII names
         g.check(f"cat {at}/utf8", True, "not ASCII")
+    g.check_many(f"{at}/many")
     # Into other mounts and back
     g.check(f"cat {at}/abs", True, "for all")
     g.check(f"cat {at}/up", True, "for all")

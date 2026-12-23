@@ -126,8 +126,6 @@ struct ThreadTestState {
     volatile uint32_t exited[2]{};
 };
 
-constexpr size_t kListingBytes = 2048;
-
 using ShEnv = usr::Vec<char>; // as in common/env_text.h
 #if defined(__i386__)
 #define SH_ARCH "x86"
@@ -256,8 +254,6 @@ uint32_t read_cow_faults(abi::IoRing& ring);
 void run_cowtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf);
 void run_sigtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf);
 void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* s);
-int32_t read_listing(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* path,
-                     char* out, size_t capacity);
 int32_t list_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path);
 bool cat_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path);
 int32_t write_text(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, int32_t fd,

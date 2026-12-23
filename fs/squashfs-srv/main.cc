@@ -478,8 +478,7 @@ struct SquashFs {
              .links = n.links, .uid = 0, .gid = 0, .atime = n.mtime, .mtime = n.mtime, .ctime = n.mtime};
     }
 
-    bool list_dir(const SqfsInode& dir, usr::Vec<char>& out) {
-        out.clear();
+    bool list_dir(const SqfsInode& dir, usr::DirText& out) {
         if (!dir.is_dir() || dir.size < 3u) return true;
         const size_t dir_bytes = static_cast<size_t>(dir.size - 3u);
         uint64_t blk_off = dir.dir_block_index;
@@ -487,17 +486,17 @@ struct SquashFs {
         size_t consumed = 0u;
 
         while (consumed < dir_bytes) {
-            if (consumed + 12u > dir_bytes) break;
+            if (consumed + 12u > dir_bytes) return false;
             uint8_t dh[12];
             if (!read_meta_stream(sb.directory_table_start, &blk_off, &byte_off, dh, sizeof(dh))) {
                 return false;
             }
             consumed += 12u;
             const uint32_t count = rd_le32(dh + 0) + 1u;
-            if (count > 256u) break;
+            if (count > 256u) return false;
 
             for (uint32_t i = 0u; i < count && consumed < dir_bytes; ++i) {
-                if (consumed + 8u > dir_bytes) return true;
+                if (consumed + 8u > dir_bytes) return false;
                 uint8_t de[8];
                 if (!read_meta_stream(sb.directory_table_start, &blk_off, &byte_off, de, sizeof(de))) {
                     return false;
@@ -505,16 +504,14 @@ struct SquashFs {
                 consumed += 8u;
                 const uint16_t etype = rd_le16(de + 4);
                 const size_t elen = static_cast<size_t>(rd_le16(de + 6)) + 1u;
-                if (elen > 256u || consumed + elen > dir_bytes) return true;
+                if (elen > 256u || consumed + elen > dir_bytes) return false;
                 char ename[256];
                 if (!read_meta_stream(sb.directory_table_start, &blk_off, &byte_off,
                                       reinterpret_cast<uint8_t*>(ename), elen)) {
                     return false;
                 }
                 consumed += elen;
-                if (!out.empty() && !out.push('\0')) return false;
-                if (!out.append(ename, elen)) return false;
-                if ((etype == kInodeBasicDir || etype == kInodeExtDir) && !out.push('/')) return false;
+                out.add(ename, elen, etype == kInodeBasicDir || etype == kInodeExtDir);
             }
         }
         return true;
@@ -762,16 +759,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     const SqfsInode& ino = g_fids[fid - 1].ino;
                     if (ino.is_dir()) {
-                        usr::Vec<char> lbuf;
-                        if (!fs.list_dir(ino, lbuf)) {
-                            reply_status = abi::kErrIo;
-                        } else {
-                            size_t start = 0u;
-                            const size_t n = usr::read_window(lbuf.size(), msg.file_offset, msg.len, &start);
-                            for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = lbuf[start + i];
-                            if (n < msg.len) dst[msg.shm_offset + n] = '\0';
-                            reply_status = static_cast<int32_t>(n);
-                        }
+                        reply_status = g_fids.read_dir(fid, msg.file_offset, dst + msg.shm_offset, msg.len, [&](usr::DirText& out) {
+                            return fs.list_dir(ino, out) ? abi::kErrOk : abi::kErrIo;
+                        });
                     } else {
                         size_t got = 0u;
                         if (!fs.read_file(ino, msg.file_offset,

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/hwmon.h"
+#include "libc/dirent.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -84,28 +85,16 @@ extern "C" int main(int argc, char** argv) {
         fprintf(stderr, "usage: sensors [-u]\n  -u  raw provider lines\n");
         return 2;
     }
-    size_t len = 0;
-    char* list = slurp("/dev", &len);
-    if (!list) {
-        fprintf(stderr, "sensors: cannot list /dev\n");
-        return 1;
-    }
-    constexpr size_t kPrefixLen = sizeof(hwmon::kNodeDir) - sizeof("/dev");  // "hwmon/"
     char last[96] = "";
     int nodes = 0;
-    for (size_t i = 0; i < len;) {
-        while (i < len && (list[i] == ' ' || list[i] == '\n')) ++i;
-        size_t e = i;
-        while (e < len && list[e] != ' ' && list[e] != '\n') ++e;
-        if (e - i > kPrefixLen && strncmp(list + i, hwmon::kNodeDir + 5, kPrefixLen - 1) == 0 && list[i + kPrefixLen - 1] == '/') {
-            char path[96];
-            snprintf(path, sizeof(path), "/dev/%.*s", static_cast<int>(e - i), list + i);
-            print_node(path, raw, last, sizeof(last));
-            ++nodes;
-        }
-        i = e;
+    DIR* const dir = opendir(hwmon::kNodeDir);
+    while (const dirent* e = dir ? readdir(dir) : nullptr) {
+        char path[sizeof(hwmon::kNodeDir) + sizeof(e->d_name) + 1];
+        snprintf(path, sizeof(path), "%s/%s", hwmon::kNodeDir, e->d_name);
+        print_node(path, raw, last, sizeof(last));
+        ++nodes;
     }
-    free(list);
+    if (dir) closedir(dir);
     if (!nodes) {
         fprintf(stderr, "sensors: no hardware-monitoring providers (/dev/hwmon/*)\n");
         return 1;

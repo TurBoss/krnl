@@ -7376,6 +7376,90 @@ void test_raster_texture() {
     g.caps = caps; state_changed(kSgAll);
 }
 
+// glRasterPos takes colour, texture coordinates and distance from the vertex shader (GL 2.1 section 2.13) also
+// where the fragment shader reads none of them and the link drops them; on the CPU and through the device probe
+void test_raster_unread() {
+    GlContext& g = ctx();
+    const uint32_t caps = g.caps;
+    g.caps |= abi::kDrmCapPipeHw; state_changed(kSgAll);
+    const char* vsrc[2] = {
+        "void main() {\n gl_Position = gl_Vertex; gl_FrontColor = vec4(0.25, 0.5, 0.75, 1.0);\n"
+        " gl_TexCoord[1] = vec4(0.5, 2.0, 3.0, 4.0); gl_FogFragCoord = 5.0;\n}\n",
+        "uniform sampler2D t;\nvoid main() {\n vec4 c = texture2DLod(t, vec2(0.25), 0.0);\n gl_Position = gl_Vertex;\n"
+        " gl_FrontColor = vec4(0.25, 0.5, 0.75, 1.0) * c.r; gl_TexCoord[1] = vec4(0.5, 2.0, 3.0, 4.0) * c.r; gl_FogFragCoord = 5.0 * c.r;\n}\n"};
+    const GLubyte red[4] = {255, 0, 0, 0};
+    GLuint tex;
+    glGenTextures(1, &tex), glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, red);
+    glViewport(0, 0, kW, kH);
+    for (const char* src : vsrc) {
+        const GLuint p = program(src, "void main() { gl_FragColor = vec4(1.0); }\n");
+        glUseProgram(p);
+        glRasterPos2f(0.0f, 0.0f);
+        GLfloat v[4] = {};
+        glGetFloatv(GL_CURRENT_RASTER_COLOR, v);
+        CHECK(v[0] == 0.25f && v[1] == 0.5f && v[2] == 0.75f && v[3] == 1.0f);
+        glActiveTexture(GL_TEXTURE1);
+        glGetFloatv(GL_CURRENT_RASTER_TEXTURE_COORDS, v);
+        CHECK(v[0] == 0.5f && v[1] == 2.0f && v[2] == 3.0f && v[3] == 4.0f);
+        glActiveTexture(GL_TEXTURE0);
+        glGetFloatv(GL_CURRENT_RASTER_DISTANCE, v);
+        CHECK(v[0] == 5.0f);
+        glUseProgram(0), glDeleteProgram(p);
+    }
+    glDeleteTextures(1, &tex);
+    CHECK(take_err() == GL_NO_ERROR);
+    flush_cs();
+    g.caps = caps; state_changed(kSgAll);
+}
+
+// Outputs the fragment shader does not read leave the link, but two-sided colour selection and transform feedback
+// keep what they need: the back colour of a colour that is read, captured outputs
+void test_unread_outputs() {
+    GlContext& g = ctx();
+    const uint32_t caps = g.caps;
+    g.caps |= abi::kDrmCapPipeHw; state_changed(kSgAll);
+    glViewport(0, 0, kW, kH);
+    const char* vs = "attribute vec4 pos;\nvoid main() {\n gl_Position = pos; gl_FrontColor = vec4(1.0, 0.0, 0.0, 1.0); gl_BackColor = vec4(0.0, 1.0, 0.0, 1.0);\n"
+                     " gl_FrontSecondaryColor = vec4(0.5); gl_TexCoord[1] = vec4(0.25, 0.5, 0.75, 1.0); gl_TexCoord[3] = pos; gl_FogFragCoord = 6.0;\n}\n";
+    const char* fs = "void main() { gl_FragColor = gl_Color; }\n";
+    const GLuint p = program(vs, fs, "pos");
+    glUseProgram(p);
+    glEnable(GL_VERTEX_PROGRAM_TWO_SIDE);
+    clear(0, 0, 0, 1);
+    glRectf(-1, -1, 0, 1); // front facing
+    glRectf(1, -1, 0, 1);  // back facing
+    CHECK_PX(kW / 4, kH / 2, 0xffff0000u);
+    CHECK_PX(kW * 3 / 4, kH / 2, 0xff00ff00u);
+    glDisable(GL_VERTEX_PROGRAM_TWO_SIDE);
+    clear(0, 0, 0, 1);
+    glRectf(1, -1, 0, 1);
+    CHECK_PX(kW * 3 / 4, kH / 2, 0xffff0000u);
+    glUseProgram(0), glDeleteProgram(p);
+    const GLuint x = xfb_program(vs, fs, {"gl_TexCoord[1]", "gl_FogFragCoord"}, GL_INTERLEAVED_ATTRIBS);
+    GLuint buf;
+    glGenBuffers(1, &buf);
+    const float init[5] = {-9, -9, -9, -9, -9}, pos[2] = {0.5f, 0.5f};
+    glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, buf);
+    glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, sizeof(init), init, GL_STREAM_READ);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, buf);
+    glUseProgram(x);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, pos), glEnableVertexAttribArray(0);
+    glBeginTransformFeedback(GL_POINTS);
+    glDrawArrays(GL_POINTS, 0, 1);
+    glEndTransformFeedback();
+    glDisableVertexAttribArray(0), glVertexAttribPointer(0, 4, GL_FLOAT, GL_FALSE, 0, nullptr);
+    float got[5] = {};
+    glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, sizeof(got), got);
+    CHECK(got[0] == 0.25f && got[1] == 0.5f && got[2] == 0.75f && got[3] == 1.0f && got[4] == 6.0f);
+    glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 0), glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, 0);
+    glUseProgram(0), glDeleteProgram(x), glDeleteBuffers(1, &buf);
+    CHECK(take_err() == GL_NO_ERROR);
+    flush_cs();
+    g.caps = caps; state_changed(kSgAll);
+}
+
 // A window at the bottom left of larger buffers: clears and draws stay inside, scissors intersect with it
 void test_window_clip() {
     GlContext& g = ctx();
@@ -11245,6 +11329,8 @@ int main(int argc, char** argv) {
     test_timer_query();
     test_restart_capture();
     test_raster_texture();
+    test_raster_unread();
+    test_unread_outputs();
     test_window_clip();
     test_timestamp();
     test_buffer_names();

@@ -86,6 +86,7 @@ struct ProgObj {
     // Variants of the last stage before rasterization, created on demand
     uint32_t vs_clip_id[2] = {}; // clipping gl_Position against user planes, raw and colour clamped
     uint32_t vs_raw_id = 0;      // without the colour clamp
+    uint32_t vs_full_id = 0, vs_full_raw_id = 0, vs_full_clip_id[2] = {}; // the same of prg.vs_full (raster position)
     bool user_fs = false;  // the fragment stage is an application program (alpha test lowered into it)
     const ArbProg* arb[2] = {}; // ARB programs of the stages, parameters at slot arb_base[stage] of their buffer
     uint32_t arb_base[2] = {};
@@ -567,7 +568,7 @@ bool copy_module(const gpu::shader::Module& in, gpu::shader::Module& out);
 bool lower_color_clamp(gpu::shader::Module& m, uint32_t ints = 0);
 uint32_t create_vertex_shader(const gpu::shader::Module& vs, bool clamp);
 bool lower_position_clip(gpu::shader::Module& m, uint32_t slot);
-uint32_t vs_variant_id(ProgObj& p);
+uint32_t vs_variant_id(ProgObj& p, bool full = false);
 bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t ref, bool clamp);
 bool lower_point_coords(gpu::shader::Module& m, uint32_t sets, uint32_t faces);
 bool compile_ff(gpu::shader::Stage stage, sl::Shader& out);
@@ -749,7 +750,7 @@ void sb_add(Vec<char>& b, const char* s);
 void sb_add_u(Vec<char>& b, uint32_t v);
 void ff_tex_env(Vec<char>& fs, const FfKey& key, uint32_t u);
 void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs);
-bool ff_link(const FfKey& key, uint32_t pix, uint32_t pvm, ProgObj& p, uint32_t& alpha_off);
+bool ff_link(const FfKey& key, uint32_t pix, uint32_t pvm, ProgObj& p, uint32_t& alpha_off, bool fs_replaced = false);
 FfKey ff_fixed_key(uint32_t pvm);
 void ff_fixed_prog(const FfKey& key, ProgObj& p);
 void set_alpha_ref(ProgObj& p, uint32_t alpha_off);
@@ -825,6 +826,8 @@ void glsl_maps_sync();
 void glsl_buffer_changed(uint32_t id, size_t at, size_t n);
 bool buf_read(uint32_t handle, uint8_t* out, size_t size);
 bool raster_vertex_gpu(ProgObj& p, const float pos[4], RasterVertex& out);
+// The vertex stage with every output, which the raster position takes
+inline const gpu::shader::Module& raster_vs(const sl::Program& p) { return p.vs_full.code.empty() ? p.vs : p.vs_full; }
 void glsl_buffer_sync(uint32_t id);
 const sl::Program* glsl_program(GLuint name, Vec<uint32_t>** block_bind, bool* linked);
 void glsl_programs_used(GLuint (&prog)[kGlStages]);

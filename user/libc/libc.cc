@@ -1281,7 +1281,7 @@ int rename(const char* oldpath, const char* newpath) {
 }
 
 struct krnl_dir {
-    char buf[4096];
+    char* buf; // the whole listing
     size_t len;
     size_t pos;
     struct dirent ent;
@@ -1297,12 +1297,25 @@ DIR* opendir(const char* path) {
         return nullptr;
     }
     auto* d = static_cast<krnl_dir*>(calloc(1, sizeof(krnl_dir)));
-    if (!d) { close(fd); return nullptr; }
-    const ssize_t n = read(fd, d->buf, sizeof(d->buf) - 1);
+    ssize_t n = d ? 1 : -1;
+    for (size_t cap = 0; n > 0; d->len += n > 0 ? static_cast<size_t>(n) : 0u) {
+        if (d->len == cap) {
+            cap = cap ? cap * 2 : 4096;
+            char* const grown = static_cast<char*>(realloc(d->buf, cap));
+            if (!grown) {
+                n = -1;
+                break;
+            }
+            d->buf = grown;
+        }
+        n = read(fd, d->buf + d->len, cap - d->len);
+    }
+    const int error = errno;
     close(fd);
-    if (n > 0) {
-        d->len = static_cast<size_t>(n);
-        d->buf[d->len] = '\0';
+    if (n < 0) {
+        (void)closedir(d);
+        errno = error;
+        return nullptr;
     }
     return d;
 }
@@ -1333,6 +1346,7 @@ void rewinddir(DIR* d) {
 
 int closedir(DIR* d) {
     if (!d) return -1;
+    free(d->buf);
     free(d);
     return 0;
 }

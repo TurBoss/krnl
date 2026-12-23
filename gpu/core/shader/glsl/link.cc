@@ -162,6 +162,7 @@ struct Linker {
     void assign_locations();
     void block_uniforms(Vec<Uniform>& to, const Shader& sh, const Type& t, Str& name, uint32_t off, bool rowm, bool tight, uint32_t block, uint8_t stages);
     void varyings();
+    void drop_unread_outputs();
     void connect(uint32_t a, uint32_t b, bool patch);
     uint32_t pack_components(uint32_t a, uint32_t b, Qual from, Qual to);
     void match_stages(uint32_t a, uint32_t b);
@@ -1924,6 +1925,76 @@ bool Linker::lower(uint32_t s, Module& m) {
     return true;
 }
 
+// Fixed-function outputs of the stage before rasterization that no consumer reads take interpolants and vertex
+// results: dropped unless the fragment code reads them or transform feedback captures them
+void Linker::drop_unread_outputs() {
+    // A fixed-function or ARB fragment stage, or that of another separable program, may read any
+    if (separable || (fs.flags & (kShFixedFunction | kShReplaced))) return;
+    Module& m = p.stage(last());
+    for (const Inst& in : m.code) {
+        if (in.dst.file == File::kOutput && in.dst.rel != kNoRel) return;
+        for (const Src& x : in.src)
+            if (x.file == File::kOutput && x.rel != kNoRel) return;
+    }
+    // An indexed read may reach any input
+    Vec<uint8_t> fs_read;
+    if (!fs_read.resize(p.fs.inputs.size())) return error("out of memory");
+    for (const Inst& in : p.fs.code)
+        for (const Src& x : in.src)
+            if (x.file == File::kInput && x.rel != kNoRel)
+                for (uint8_t& r : fs_read) r = 1;
+            else if (x.file == File::kInput && x.index < fs_read.size())
+                fs_read[x.index] = 1;
+    auto reads = [&](Sem sem, uint8_t index) {
+        for (uint32_t i = 0; i < p.fs.inputs.size(); ++i)
+            if (fs_read[i] && p.fs.inputs[i].sem == sem && p.fs.inputs[i].index == index) return true;
+        return false;
+    };
+    auto captured = [&](Sem sem, uint8_t index) {
+        for (const CaptureDecl& c : p.capture_decls)
+            if (c.sem == sem && c.index == index) return true;
+        return false;
+    };
+    const uint32_t n = static_cast<uint32_t>(m.outputs.size());
+    Vec<uint32_t> map;
+    if (!map.resize(n)) return error("out of memory");
+    uint32_t kept = 0, dropped = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const Io& o = m.outputs[i];
+        bool keep = true;
+        switch (o.sem) {
+        case Sem::kColor:
+        case Sem::kBackColor: keep = reads(Sem::kColor, o.index); break; // two-sided lighting selects either face
+        case Sem::kTexCoord:
+        case Sem::kFog: keep = reads(o.sem, o.index); break;
+        default: break;
+        }
+        keep = keep || captured(o.sem, o.index);
+        map[i] = keep ? kept++ : kNone - ++dropped;
+    }
+    if (!dropped) return;
+    // glRasterPos takes the raster values from every vertex output (GL 2.1 section 2.13)
+    if (last() == kLinkVertex && !(p.vs_full.copy_header(m) && p.vs_full.code.append(m.code.data(), m.code.size())))
+        return error("out of memory");
+    // Writes of a dropped output go to a temporary that dead code elimination removes
+    const uint32_t t = m.temp(dropped);
+    auto fix = [&](File& f, uint32_t& index) {
+        if (f != File::kOutput) return;
+        if (map[index] < kept) index = map[index];
+        else f = File::kTemp, index = t + (kNone - map[index]) - 1;
+    };
+    for (Inst& in : m.code) {
+        fix(in.dst.file, in.dst.index);
+        for (Src& x : in.src) fix(x.file, x.index);
+    }
+    for (uint32_t i = 0; i < n; ++i)
+        if (map[i] < kept) m.outputs[map[i]] = m.outputs[i];
+    m.outputs.resize(kept);
+    optimize(m);
+    const char* err = nullptr;
+    if (!validate(m, &err)) error("internal error: IR without unread outputs does not validate: ", err ? err : "?");
+}
+
 // Uniforms, blocks, atomic counters and images of all stages
 bool Linker::shared_resources() {
     gather_uniforms();
@@ -2067,6 +2138,7 @@ bool Linker::run(const AttribBinding* binds, size_t nb, const AttribBinding* fra
     uint32_t comps = 0;
     for (const Io& o : p.gs.outputs) comps += static_cast<uint32_t>(__builtin_popcount(o.mask));
     if (gs && comps * gs->gs_max_vertices > gs->opt.max_geometry_components) error("geometry shader exceeds gl_MaxGeometryTotalOutputComponents");
+    if (ok) drop_unread_outputs();
     for (const Io& o : p.fs.outputs)
         if (o.sem == Sem::kColor) p.color_outputs |= 1u << o.index;
     unname();
