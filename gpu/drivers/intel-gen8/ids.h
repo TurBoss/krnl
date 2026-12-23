@@ -50,6 +50,7 @@ inline constexpr intel::IdRange<Id> kIds[] = {
     {0x3e00, 0x3eff, {Platform::kCfl}}, {0x9b00, 0x9bff, {Platform::kCfl}}, {0x8a00, 0x8aff, {Platform::kIcl}},
 };
 
+static_assert(intel::ids_ok(kIds));
 inline constexpr Id id_for(uint16_t device) { return intel::match_id(kIds, device, Id{}); }
 
 // Per platform, from the PRMs

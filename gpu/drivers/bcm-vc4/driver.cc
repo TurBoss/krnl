@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "abi/acpi.h"
 #include "abi/platform.h"
 #include "hal/bcm_mbox.h"
 #include "common/hwio.h"
@@ -84,6 +85,19 @@ void probe_edid(BcmVc4Dev& d) {
     }
 }
 
+// pixels[0] at the frame's memory after the firmware placed it at bus address phys
+bool follow_buffer(BcmVc4Dev& d, uint64_t phys) {
+    uint64_t va = 0;
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&va), sizeof(va), abi::kDevMapPhys, 112);
+    q.aux[0] = phys, q.aux[1] = d.base.vram_bytes;
+    if (usr::ring_call(*d.ring, q) != 0 || !va) {
+        usr::KlogLine(*d.ring).s("bcm-vc4: cannot map the frame at ").x(phys);
+        return false;
+    }
+    d.base.pixels = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(va));
+    return true;
+}
+
 bool vc4_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) { // depth 16 or 32
     BcmVc4Dev& d = dev_of(self);
     if (width < 320u || height < 200u || width > 4096u || height > 2160u) return false;
@@ -100,6 +114,9 @@ bool vc4_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) { 
     }
     if (d.fb_phys && got.phys != d.fb_phys) return false;
     if (static_cast<uint64_t>(got.pitch) * got.height > self->vram_bytes) return false;
+    // The firmware may put the frame elsewhere: the CPU mapping follows it, peers read vram_bus at each use
+    if (got.phys != self->vram_bus && !follow_buffer(d, got.phys)) return false;
+    self->vram_bus = got.phys;
 
     self->width    = got.width;
     self->height   = got.height;
@@ -266,6 +283,7 @@ FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     fb.pixels         = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(info.fb_va));
     fb.fb_bytes       = static_cast<size_t>(info.pitch) * info.height;
     fb.fb_dma         = info.fb_dma;
+    fb.vram_bus       = info.fb_dma; // else known after the first mode set
     fb.vram_bytes     = info.mapped_bytes;
     fb.scanout_align  = 4096u;
     fb.hw_set_mode    = vc4_set_mode;

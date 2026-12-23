@@ -10,7 +10,9 @@
 namespace fb {
 void attach_mali400(abi::IoRing& ring, FbDev& display);
 void attach_mali_bifrost(abi::IoRing& ring, FbDev& display);
+void attach_mali_valhall(abi::IoRing& ring, FbDev& display);
 void attach_pvr_rogue(abi::IoRing& ring, FbDev& display);
+void attach_powervr_pcx(abi::IoRing& ring, FbDev& display);
 
 namespace {
 
@@ -19,6 +21,16 @@ struct PciFbDriverEntry {
     uint16_t device;
     FbDev* (*probe)(abi::IoRing&, const abi::PciDevInfo&);
 };
+
+using PciProbe = FbDev* (*)(abi::IoRing&, const abi::PciDevInfo&);
+
+// The Intel driver for a device ID without an exact table entry: xe, gen8, gen6, else none
+PciProbe intel_probe_for(uint16_t device) {
+    if (intel_xe_claims(device)) return probe_intel_xe_pci;
+    if (intel_gen8_claims(device)) return probe_intel_gen8_pci;
+    if (intel_gen6_claims(device)) return probe_intel_gen6_pci;
+    return nullptr;
+}
 
 constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendMatrox, abi::kPciDevMatroxG400,      probe_matrox_mga_pci},
@@ -286,12 +298,6 @@ FbDev* probe_nv_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     return probe_nv_kepler_pci(ring, pinfo);
 }
 
-// Intel display controllers by generation: each driver declines the IDs of the others without touching the device.
-FbDev* probe_intel_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
-    if (FbDev* d = probe_intel_gen8_pci(ring, pinfo)) return d;
-    return probe_intel_gen6_pci(ring, pinfo);
-}
-
 // Bus address of a CPU address inside a mapped memory BAR, 0 outside of them
 uint64_t bar_bus_address(const abi::PciDevInfo& p, uintptr_t va) {
     for (uint32_t n = 0; n < abi::kPciNumBars; ++n)
@@ -341,10 +347,11 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
         if (ll < 17 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
         const uint16_t vend = parse_hex_n(ln + 8, 4);
         const uint16_t did  = parse_hex_n(ln + 13, 4);
-        bool bmg = false;
+        bool bmg = false, listed = false;
         for (size_t i = 0; i < count; ++i) {
             const auto& drv = table[i];
             if (drv.vendor == vend && drv.device == did) {
+                listed = true;
                 if (FbDev* d = map_and_probe(ring, ln, drv.probe)) return d;
                 // Battlemage must never fall through to the legacy integrated Intel display driver.
                 if (vend == abi::kPciVendIntel && (did == 0xE212u || did == 0xE223u)) bmg = true;
@@ -356,14 +363,21 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
         }
         const bool display = ll >= 24 && ln[18] == 'c' && ln[21] == '=' && parse_hex_n(ln + 22, 2) == abi::kPciClassDisplay;
         const bool nv = vend == abi::kPciVendNvidia || vend == abi::kPciVendNvidiaSgs;
-        if (table == kNativeGpuDrivers && display && (nv || vend == abi::kPciVendIntel)) {
-            if (FbDev* d = map_and_probe(ring, ln, nv ? probe_nv_pci : probe_intel_pci)) return d;
+        if (table == kNativeGpuDrivers && display && nv) {
+            if (FbDev* d = map_and_probe(ring, ln, probe_nv_pci)) return d;
+        }
+        // Intel: one driver by device ID, so only its BARs get mapped, with its write-combining mask
+        if (table == kNativeGpuDrivers && display && vend == abi::kPciVendIntel && !listed) {
+            if (const PciProbe probe = intel_probe_for(did))
+                if (FbDev* d = map_and_probe(ring, ln, probe)) return d;
         }
     }
     return nullptr;
 }
 
-FbDev* probe_fb(abi::IoRing& ring) {
+namespace {
+
+FbDev* probe_display(abi::IoRing& ring) {
     // 0. Prefer native hardware GPU drivers (e.g., Matrox MGA G400 KMS + 2D/3D accel).
     if (FbDev* d = probe_pci_table(ring, kNativeGpuDrivers,
                                    sizeof(kNativeGpuDrivers) / sizeof(kNativeGpuDrivers[0]))) {
@@ -384,6 +398,7 @@ FbDev* probe_fb(abi::IoRing& ring) {
         });
         if (plat) {
             attach_mali_bifrost(ring, *plat);
+            attach_mali_valhall(ring, *plat);
             return plat;
         }
     }
@@ -392,6 +407,7 @@ FbDev* probe_fb(abi::IoRing& ring) {
     if (FbDev* d = probe_boot_fb(ring)) {
         attach_mali400(ring, *d);
         attach_mali_bifrost(ring, *d);
+        attach_mali_valhall(ring, *d);
         attach_pvr_rogue(ring, *d);
         return d;
     }
@@ -423,6 +439,15 @@ FbDev* probe_fb(abi::IoRing& ring) {
         return &g_mem_fb;
     }
     return nullptr;
+}
+
+} // namespace
+
+// The display, then a render-only card for it
+FbDev* probe_fb(abi::IoRing& ring) {
+    FbDev* d = probe_display(ring);
+    if (d && d->hw_present) attach_powervr_pcx(ring, *d);
+    return d;
 }
 
 } // namespace fb

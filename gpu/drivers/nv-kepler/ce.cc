@@ -14,6 +14,8 @@ constexpr uint32_t kSetObject = 0x0000, kLaunchDma = 0x0300, kOffsetInUpper = 0x
 constexpr uint32_t kSetRemapConstA = 0x0700, kSetRemapComponents = 0x0708;
 constexpr uint32_t kLaunchPipelined = 1, kLaunchNonPipelined = 2, kLaunchFlush = 1u << 2, kLaunchSrcPitch = 1u << 7,
                    kLaunchDstPitch = 1u << 8, kLaunchMultiLine = 1u << 9, kLaunchRemap = 1u << 10;
+constexpr uint32_t kSetDstBlockSize = 0x070c, kSetSrcBlockSize = 0x0728;
+constexpr uint32_t kGobFermi8 = 1u << 12; // BLOCK_SIZE GOB_HEIGHT_FERMI_8
 constexpr uint32_t kRemapConstA = 4; // DST_X source selector CONST_A
 constexpr uint32_t kMaxLine = 1u << 15, kMaxRows = 1u << 15;
 
@@ -103,13 +105,6 @@ bool blit_2d(FbDev* self, uint32_t dst, uint32_t src, uint32_t pitch_px, uint32_
     return copy_area(self, Area{dst, pitch_px * 4, dx, dy}, Area{src, pitch_px * 4, sx, sy}, w, h, 4);
 }
 
-void wait_idle(FbDev* self) {
-    Device& d = dev(self);
-    if (d.ce_chan < 0) return;
-    Ring r = ring(d);
-    (void)fence_wait(r, fence_emit(r));
-}
-
 // Engine n is channel n.
 bool work(FbDev* self, uint32_t n, GpuWork& w) {
     Device& d = dev(self);
@@ -118,7 +113,47 @@ bool work(FbDev* self, uint32_t n, GpuWork& w) {
     return nv::hw_work_query(r.chan, 0, r.chan.lost ? r.chan.seq : fence_value(r), w);
 }
 
+// BLOCK_SIZE, WIDTH, HEIGHT, DEPTH, LAYER, ORIGIN of one side (0x70c or 0x728); x and width in bytes without remap.
+void bl_side(Pb& pb, uint32_t mthd, const CeSurf& s) {
+    pb.sq(0, mthd, kGobFermi8 | uint32_t{s.bd} << 8 | uint32_t{s.bh} << 4, s.width, s.height, s.depth, s.z,
+          s.y << 16 | s.x);
+}
+
+// ORIGIN X holds 16 bits: a block-linear origin further right moves the base by whole blocks instead (one GOB wide
+// since GF100, envytools g80-surface.rst), which leaves every texel address as it was.
+CeSurf bl_origin(CeSurf s) {
+    if (s.pitch || s.x <= 0xffff) return s;
+    const uint32_t k = s.x / 64;
+    s.va += uint64_t{k} * (512ull << (s.bh + s.bd));
+    s.x -= k * 64;
+    return s;
+}
+
 } // namespace
+
+bool ce_surf_ok(const CeSurf& s, uint32_t w_bytes, uint32_t h) {
+    if (!s.va || !w_bytes || !h || w_bytes > kMaxLine || h > kMaxRows) return false;
+    if (s.pitch) return uint64_t{s.x} + w_bytes <= s.pitch;
+    return s.bh <= 5 && s.bd <= 5 && s.x <= 0xffff && s.y <= 0xffff && uint64_t{s.x} + w_bytes <= s.width &&
+           uint64_t{s.y} + h <= s.height && s.z < s.depth;
+}
+
+bool ce_copy(Device& d, const CeSurf& dst_in, const CeSurf& src_in, uint32_t w_bytes, uint32_t h) {
+    const CeSurf dst = bl_origin(dst_in), src = bl_origin(src_in);
+    if (d.ce_chan < 0 || !ce_surf_ok(dst, w_bytes, h) || !ce_surf_ok(src, w_bytes, h)) return false;
+    auto start = [](const CeSurf& s) { return s.pitch ? s.va + uint64_t{s.y} * s.pitch + s.x : s.va; };
+    const uint64_t sva = start(src), dva = start(dst);
+    Ring r = ring(d);
+    Pb pb(r, 26);
+    if (!pb.ok()) return false;
+    if (!src.pitch) bl_side(pb, kSetSrcBlockSize, src);
+    if (!dst.pitch) bl_side(pb, kSetDstBlockSize, dst);
+    pb.sq(0, kOffsetInUpper, static_cast<uint32_t>(sva >> 32), static_cast<uint32_t>(sva),
+          static_cast<uint32_t>(dva >> 32), static_cast<uint32_t>(dva), src.pitch, dst.pitch, w_bytes, h);
+    pb.sq(0, kLaunchDma, kLaunchPipelined | kLaunchFlush | (src.pitch ? kLaunchSrcPitch : 0) |
+                             (dst.pitch ? kLaunchDstPitch : 0) | (h > 1 ? kLaunchMultiLine : 0));
+    return true;
+}
 
 // A copy engine with a runlist of its own; channels on the GR runlist need the context switch firmware.
 bool ce_init(Device& d) {
@@ -163,7 +198,7 @@ void ce_hook(Device& d) {
     b.hw_blit_2d = blit_2d;
     b.hw_fill_area = fill_area;
     b.hw_copy_area = copy_area;
-    b.hw_wait_idle = wait_idle;
+    b.hw_wait_idle = [](FbDev* self) { chans_idle(dev(self)); };
     b.hw_work = work;
 }
 
@@ -175,7 +210,6 @@ void ce_lost(Device& d) {
     b.hw_blit_2d = nullptr;
     b.hw_fill_area = nullptr;
     b.hw_copy_area = nullptr;
-    b.hw_wait_idle = nullptr;
     d.log("ce: channel lost, 2D acceleration disabled");
 }
 

@@ -542,91 +542,12 @@ bool init_classes(Device& d) {
         pb.sq(k3d, 0x0000, 0x9097);
         pb.sq(kM2mf, 0x0000, 0x9039);
         pb.sq(k2d, 0x0000, 0x902d);
-        pb.sq(k2d, 0x0260, 0);
-        pb.sq(k2d, 0x02ac, 3);
-        pb.sq(k2d, 0x0290, 0);
-        pb.sq(k2d, 0x029c, 0);
-        pb.sq(k2d, 0x0884, 0x3f);
-        pb.sq(k2d, 0x0888, 1);
-        pb.sq(k2d, 0x026c, 1);
-        pb.sq(k2d, 0x02b8, 0);
+        nv::gf100::emit_2d_defaults(pb);
     }
     {
-        Pb pb(d, 400);
+        Pb pb(d, nv::gf100::kDefaultsWords);
         if (!pb.ok()) return false;
-        pb.sq(k3d, 0x1558, 1);
-        pb.sq(k3d, 0x0de4, 0x17);
-        pb.sq(k3d, 0x19cc, 0);
-        pb.sq(k3d, 0x19e0, 0, 0, 0, 0, 0, 0, 0, 0);
-        pb.sq(k3d, 0x121c, 1);
-        pb.sq(k3d, 0x15b4, 0);
-        pb.sq(k3d, 0x1534, 0);
-        pb.sq(k3d, 0x15d0, 0);
-        pb.sq(k3d, 0x153c, 0);
-        pb.sq(k3d, 0x020c, 1);
-        pb.sq(k3d, 0x0de8, 1);
-        pb.sq(k3d, 0x133c, 1);
-        pb.sq(k3d, 0x135c, 0);
-        pb.sq(k3d, 0x12d4, 0x1d01);
-        pb.sq(k3d, 0x1664, 0);
-        pb.sq(k3d, 0x0d64, 8);
-        pb.sq(k3d, 0x151c, 1);
-        pb.sq(k3d, 0x10cc, 0xff);
-        pb.sq(k3d, 0x10e0, 0xff, 0xff);
-        pb.sq(k3d, 0x10ec, 0xff, 0xff);
-        pb.sq(k3d, 0x074c, 0x3f);
-        pb.sq(k3d, 0x16a8, 0x00030003);
-        pb.sq(k3d, 0x1794, 0x00020002);
-        pb.sq(k3d, 0x12ac, 0);
-        pb.sq(k3d, 0x0218, 0x10);
-        pb.sq(k3d, 0x10fc, 0x10);
-        pb.sq(k3d, 0x1290, 0x10);
-        pb.sq(k3d, 0x12d8, 0x10, 0x10);
-        pb.sq(k3d, 0x1140, 0x10);
-        pb.sq(k3d, 0x1610, 0x0e);
-        pb.sq(k3d, 0x164c, 0x1000);
-        pb.sq(k3d, 0x030c, 0);
-        pb.sq(k3d, 0x0300, 3);
-        pb.sq(k3d, 0x02d0, 0x3fffff);
-        pb.sq(k3d, 0x0fdc, 1);
-        pb.sq(k3d, 0x19c0, 1);
-        pb.sq(k3d, 0x075c, 3);
-        pb.sq(k3d, 0x1608, hi(code), lo(code));
-        pb.sq(k3d, 0x0f84, hi(runout), lo(runout));
-        pb.sq(k3d, 0x0790, hi(tls), lo(tls), static_cast<uint32_t>(a.tls.size >> 32), static_cast<uint32_t>(a.tls.size));
-        pb.sq(k3d, 0x07a0, 0);
-        pb.sq(k3d, 0x077c, 0xff000000);
-        pb.sq(k3d, 0x17bc, hi(vab), lo(vab), 3);
-        pb.sq(k3d, 0x1574, hi(tic), lo(tic), kTexEntries - 1);
-        pb.sq(k3d, 0x155c, hi(tsc), lo(tsc), kTexEntries - 1);
-        pb.sq(k3d, 0x13ac, 0);
-        pb.sq(k3d, 0x0df8, 0, 0);
-        pb.sq(k3d, 0x1590, 0x3f);
-        pb.sq(k3d, 0x1950, 0);
-        pb.sq(k3d, 0x0d00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-        pb.sq(k3d, 0x194c, 0);
-        pb.sq(k3d, 0x197c, 0);
-        pb.sq(k3d, 0x10f8, 0);
-        pb.sq(k3d, 0x192c, 1);
-        for (uint32_t i = 0; i < 16; ++i) pb.sq(k3d, 0x0c08 + i * 16, fu(0.0f), fu(1.0f));
-        pb.sq(k3d, 0x193c, 0x2);
-        for (uint32_t i = 0; i < 16; ++i) pb.sq(k3d, 0x0e00 + i * 16, 1, 0x40000000, 0x40000000);
-        pb.sq(k3d, 0x0dac, 0x1b02);
-        pb.sq(k3d, 0x0db0, 0x1b02);
-        pb.sq(k3d, 0x037c, 1);
-        pb.sq(k3d, 0x0fac, 1);
-        pb.sq(k3d, 0x2100, 0x40);
-        pb.sq(k3d, 0x15cc, 0);
-        pb.sq(k3d, 0x20c0, 0x30);
-        pb.sq(k3d, 0x02ec, 0x60);
-        pb.sq(k3d, 0x0dcc, 3);
-        pb.sq(k3d, 0x2080, 0x20);
-        pb.sq(k3d, 0x2000, 0x00);
-        pb.sq(k3d, 0x1604, 0);
-        pb.sq(k3d, 0x165c, 0);
-        pb.imm(k3d, 0x15e4, 1);
-        for (uint32_t s = 0; s < 5; ++s) pb.sq(k3d, 0x2200 + s * 0x10, 0x54);
-        pb.sq(k3d, 0x1234, 0);
+        nv::gf100::emit_3d_defaults(pb, {code, runout, tls, a.tls.size, vab, tic, tsc, kTexEntries}, false);
     }
     {
         Pb pb(d, kCpSetupWords);
@@ -647,40 +568,10 @@ bool init_classes(Device& d) {
 
 } // namespace
 
-// Rasterizer, vertex fetch and clip state the fixed-function draws rely on (also restored by pipe_leave).
-void emit_fixed_defaults(Pb& pb) {
-        pb.sq(k3d, 0x1684, 1);
-        pb.sq(k3d, 0x1688, 0);
-        pb.sq(k3d, 0x2600, 0);
-        pb.sq(k3d, 0x13a8, 0);
-        pb.sq(k3d, 0x1570, 0);
-        pb.sq(k3d, 0x13b4, fu(1.0f));
-        pb.sq(k3d, 0x166c, 0);
-        pb.sq(k3d, 0x1910, 0);
-        pb.sq(k3d, 0x1520, 0);
-        pb.sq(k3d, 0x1658, 0);
-        pb.sq(k3d, 0x0db4, 0);
-        pb.sq(k3d, 0x1918, 0, 0x0901, 0x0405);
-        pb.sq(k3d, 0x168c, 0);
-        pb.sq(k3d, 0x0dc0, 0, 0, 0);
-        pb.sq(k3d, 0x0d7c, 0);
-        pb.sq(k3d, 0x1924, 0);
-        pb.sq(k3d, 0x0fbc, 0xffff, 0xffff, 0xffff, 0xffff);
-        pb.sq(k3d, 0x0744, 0);
-        pb.sq(k3d, 0x1644, 0);
-        pb.sq(k3d, 0x1434, 0);
-        pb.sq(k3d, 0x1118, 0);
-        pb.sq(k3d, 0x1438, 0);
-        pb.sq(k3d, 0x1880, 0, 0, 0, 0, 0);
-        pb.sq(k3d, 0x1c00, 0, 0, 0, 0);
-}
+void emit_fixed_defaults(Pb& pb) { nv::gf100::emit_fixed_defaults(pb); }
 
-// Mesa nvc0_screen_resize_tls_area: l[] of 32 threads plus a 0x200 call stack per warp, 48 warps per MP
 namespace {
-uint64_t tls_bytes(const Device& d, uint32_t thread) {
-    const uint64_t per_mp = ((thread * 32ull + 0x200) * 48 + 0x7fff) & ~0x7fffull;
-    return (per_mp * d.gr.topo.tpc_total + 0x1ffff) & ~0x1ffffull;
-}
+uint64_t tls_bytes(const Device& d, uint32_t thread) { return nv::gf100::tls_bytes(thread, 48, d.gr.topo.tpc_total); }
 } // namespace
 
 // Draws in flight use the old area: it is released once the GPU is idle, TEMP_ADDRESS / TEMP_SIZE follow.

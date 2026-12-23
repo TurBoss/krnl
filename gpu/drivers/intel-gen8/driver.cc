@@ -102,6 +102,8 @@ void stop_hook(FbDev* self) {
 
 } // namespace gen8
 
+bool intel_gen8_claims(uint16_t device) { return gen8::id_for(device).platform != gen8::Platform::kNone; }
+
 FbDev* probe_intel_gen8_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     using namespace gen8;
     const Id id = pinfo.vendor == abi::kPciVendIntel ? id_for(pinfo.device) : Id{};
