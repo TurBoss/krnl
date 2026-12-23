@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <format>
 #include <fstream>
 #include <functional>
@@ -532,6 +533,7 @@ uint64_t fieldOr0(const Init& list, const std::string& name, const std::map<std:
 }
 
 std::string hex(uint64_t v, int w = 0) { return w ? std::format("0x{:0{}x}", v, w) : std::format("0x{:x}", v); }
+int lineAt(const std::string& s, size_t at) { return 1 + static_cast<int>(std::count(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(at), '\n')); }
 
 // ---- tables ----
 
@@ -601,6 +603,58 @@ std::string genMocs(Linux& lx) {
         idx.expr = tokenize(e.designator.substr(1, e.designator.size() - 2));
         o += std::format("    {{{}, {}, {}}},\n", ev(idx), hex(ev(field(e, "control_value")), 8), hex(ev(field(e, "l3cc_value")), 4));
     }
+    return o + "};\n\n";
+}
+
+// MTL: mtl_mocs_table with the settings get_mocs_settings() picks for 12.70-12.74, and xelpg_setup_private_ppat().
+std::string genMtl(Linux& lx) {
+    const std::string mf = kI915 + "gt/intel_mocs.c";
+    const Table t = lx.table(mf, "mtl_mocs_table", {});
+    std::string o = "// MTL MOCS entries {index, GLOBAL_MOCS, LNCFCMOCS half} (mtl_mocs_table).\n"
+                    "inline constexpr MocsEntry kMtlMocs[] = {\n";
+    for (const auto& e : t.root.list) {
+        if (e.designator.empty()) fail("MTL MOCS entry without index");
+        Init idx;
+        idx.expr = tokenize(e.designator.substr(1, e.designator.size() - 2));
+        o += std::format("    {{{}, {}, {}}},\n", ev(idx), hex(ev(field(e, "control_value")), 8), hex(ev(field(e, "l3cc_value")), 4));
+    }
+    o += "};\n";
+    const Source& s = lx.src(mf);
+    const size_t at = s.text.find("IP_VER(12, 70), IP_VER(12, 74)");
+    const size_t end = s.text.find("} else", at);
+    if (at == std::string::npos || end == std::string::npos) fail("get_mocs_settings MTL branch not found");
+    const std::string_view br = std::string_view(s.text).substr(at, end - at);
+    auto num = [&](const char* key) {
+        const size_t k = br.find(key);
+        if (k == std::string_view::npos) fail(std::string("get_mocs_settings MTL ") + key);
+        const size_t v = k + std::strlen(key), semi = br.find(';', v);
+        return lx.value({mf}, std::string(trim(br.substr(v, semi - v))));
+    };
+    if (br.find("table->table = mtl_mocs_table;") == std::string_view::npos) fail("get_mocs_settings MTL table changed");
+    lx.note(std::format("{}:{} get_mocs_settings", mf, lineAt(s.text, at)));
+    o += std::format("inline constexpr uint32_t kMtlMocsEntries = {}, kMtlMocsUc = {}, kMtlMocsUnused = {};\n\n",
+                     num("table->n_entries ="), num("table->uc_index ="), num("table->unused_entries_index ="));
+
+    // intel_gt_mcr_multicast_write(gt, XEHP_PAT_INDEX(n), value) calls
+    const std::string gf = kI915 + "gt/intel_gtt.c";
+    const Source& g = lx.src(gf);
+    const size_t fn = g.text.find("void xelpg_setup_private_ppat(");
+    const size_t open = g.text.find('{', fn), close = g.text.find("\n}", open);
+    if (fn == std::string::npos || open == std::string::npos || close == std::string::npos) fail("xelpg_setup_private_ppat not found");
+    const std::string_view body = std::string_view(g.text).substr(open, close - open);
+    std::map<uint64_t, uint64_t> pat;
+    constexpr std::string_view kCall = "intel_gt_mcr_multicast_write(gt, XEHP_PAT_INDEX(";
+    for (size_t c = 0; (c = body.find(kCall, c)) != std::string_view::npos; c += kCall.size()) {
+        const size_t i0 = c + kCall.size(), i1 = body.find(')', i0), comma = body.find(',', i1), semi = body.find(");", comma);
+        if (i1 == std::string_view::npos || comma == std::string_view::npos || semi == std::string_view::npos) fail("PAT call syntax");
+        const uint64_t idx = lx.value({gf}, std::string(trim(body.substr(i0, i1 - i0))));
+        pat[idx] = lx.value({kI915 + "gt/intel_gtt.h"}, std::string(trim(body.substr(comma + 1, semi - comma - 1))));
+    }
+    if (pat.empty() || pat.rbegin()->first + 1 != pat.size()) fail("xelpg PAT indices not contiguous");
+    lx.note(std::format("{}:{} xelpg_setup_private_ppat", gf, lineAt(g.text, fn)));
+    o += "// MTL PAT entries 0.. (xelpg_setup_private_ppat); the rest stay at the hardware default.\n"
+         "inline constexpr uint32_t kMtlPat[] = {";
+    for (const auto& [i, v] : pat) o += std::format("{}{}", i ? ", " : "", hex(v, 2));
     return o + "};\n\n";
 }
 
@@ -686,16 +740,28 @@ std::string genProcmon(Linux& lx) {
 }
 
 std::string genLrcOffsets(Linux& lx) {
+    struct Lrc {
+        std::string file;
+        const char *arr, *out, *what;
+    };
+    const std::string kXe = "drivers/gpu/drm/xe/";
+    const Lrc kLrcs[] = {
+        {kI915 + "gt/intel_lrc.c", "gen12_xcs_offsets", "kGen12XcsOffsets", "Gen12 xCS"},
+        {kI915 + "gt/intel_lrc.c", "gen12_rcs_offsets", "kGen12RcsOffsets", "Gen12 RCS"},
+        {kI915 + "gt/intel_lrc.c", "dg2_xcs_offsets", "kDg2XcsOffsets", "Gfx12.55 and later xCS"},
+        {kXe + "xe_lrc.c", "xe2_rcs_offsets", "kXe2RcsOffsets", "Xe2 RCS"},
+        {kXe + "xe_lrc.c", "xe2_bcs_offsets", "kXe2BcsOffsets", "Xe2 BCS"},
+        {kXe + "xe_lrc.c", "xe2_xcs_offsets", "kXe2XcsOffsets", "Xe2 xCS"},
+    };
     std::string o;
-    for (const auto& [arr, out, what] : {std::tuple{"gen12_xcs_offsets", "kGen12XcsOffsets", "xCS"},
-                                         std::tuple{"gen12_rcs_offsets", "kGen12RcsOffsets", "RCS"}}) {
-        const Table t = lx.table(kI915 + "gt/intel_lrc.c", arr, {});
-        o += std::format("// Gen12 {} context image layout bytes for set_offsets() ({}).\n"
+    for (const Lrc& l : kLrcs) {
+        const Table t = lx.table(l.file, l.arr, {});
+        o += std::format("// {} context image layout bytes for set_offsets() ({}).\n"
                          "inline constexpr uint8_t {}[] = {{",
-                         what, arr, out);
+                         l.what, l.arr, l.out);
         size_t n = 0;
         for (const auto& e : t.root.list) o += std::format("{}{}", n++ % 12 ? " " : "\n    ", hex(ev(e), 2) + ",");
-        if (t.root.list.empty() || ev(t.root.list.back()) != 0) fail(std::string(arr) + " must end with END");
+        if (t.root.list.empty() || ev(t.root.list.back()) != 0) fail(std::string(l.arr) + " must end with END");
         o += "\n};\n\n";
     }
     return o;
@@ -795,6 +861,7 @@ int main(int argc, char** argv) {
         std::string body;
         body += genForcewake(lx);
         body += genMocs(lx);
+        body += genMtl(lx);
         body += genBufTrans(lx);
         body += genCdclk(lx);
         body += genComboPll(lx);

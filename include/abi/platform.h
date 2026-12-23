@@ -47,6 +47,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformSgiImpact = 50,  // XIO widget part 0xc003, mmio_va: its small window
     kPlatformSgiOdyssey = 51, // XIO widget part 0xc013
     kPlatformQcomAdreno = 54, // Adreno GPU node, compat: its compatible (qcom,adreno-*)
+    kPlatformMaliValhall = 55, // Arm Mali CSF (arm,mali-valhall-csf), first irq: job
 };
 
 struct PlatformDevInfo {

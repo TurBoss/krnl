@@ -182,9 +182,52 @@ int32_t chan_new(Device& d, const Engine& e) {
     return static_cast<int32_t>(added.id);
 }
 
-volatile uint32_t* push_reserve(Ring& r, uint32_t words) {
+namespace {
+
+// NVA06F_SEMAPHORED: ACQ_GEQ, with ACQUIRE_SWITCH the PBDMA may serve another channel while it waits
+constexpr uint32_t kSemAcqGeq = 4, kSemAcquireSwitch = 1u << 12;
+constexpr uint32_t kOrderWords = 5;
+
+volatile uint32_t* ring_reserve(Ring& r, uint32_t words) {
     return nv::push_ring_reserve(
         r, words, kFenceWords, fence_emit, [](Ring& rr, uint32_t seq) { return fence_wait(rr, seq); });
+}
+
+// Work queued on another channel since channel t last waited for it runs first: t acquires that channel's fence
+// on the GPU. The acquire goes straight into the ring, without push_reserve.
+bool chan_order(Ring& r) {
+    Device& d = r.dev;
+    const size_t n = d.chans.size(), t = static_cast<size_t>(&r.chan - d.chans.data());
+    if (n < 2 || t >= n) return true;
+    if (d.synced.size() != n * n && (d.synced.clear(), !d.synced.resize(n * n))) return false;
+    for (size_t s = 0; s < n; ++s) {
+        Chan& sc = d.chans[s];
+        uint32_t& seen = d.synced[t * n + s];
+        if (s == t || sc.lost || seen == sc.work_count) continue;
+        seen = sc.work_count;
+        Ring rs(d, sc);
+        const uint32_t seq = sc.work ? fence_emit(rs) : sc.seq;
+        if (fence_done(rs, seq)) continue;
+        volatile uint32_t* p = ring_reserve(r, kOrderWords);
+        if (!p) return false;
+        const uint64_t va = sc.fence.va();
+        const uint32_t w[kOrderWords] = {nv::pb_hdr(nv::kPbIncr, 0, 0x0010, 4), static_cast<uint32_t>(va >> 32) & 0xff,
+                                         static_cast<uint32_t>(va), seq, kSemAcqGeq | kSemAcquireSwitch};
+        for (uint32_t i = 0; i < kOrderWords; ++i) p[i] = abi::cpu_to_le32(w[i]);
+        nv::push_ring_commit(r, p + kOrderWords);
+    }
+    return true;
+}
+
+} // namespace
+
+volatile uint32_t* push_reserve(Ring& r, uint32_t words) { return chan_order(r) ? ring_reserve(r, words) : nullptr; }
+
+void chans_idle(Device& d) {
+    for (Chan& c : d.chans) {
+        Ring r(d, c);
+        if (!c.lost && (c.work || !fence_done(r, c.seq))) (void)fence_wait(r, fence_emit(r));
+    }
 }
 
 void push_commit(Ring& r, volatile uint32_t* end) { nv::push_ring_commit(r, end); }
@@ -246,7 +289,7 @@ void chan_lost(Ring& r) {
     if (c.work) ++c.seq, c.work = false;
     const bool named = static_cast<int32_t>(c.seq - hung) >= 0;
     if (d.base.gpu_reset) d.base.gpu_reset(&d.base, {false, named, c.id, hung, c.seq});
-    ce_lost(d);
+    if (d.ce_chan >= 0 && &d.chans[static_cast<size_t>(d.ce_chan)] == &c) ce_lost(d);
 }
 
 // nouveau gk104_fifo_intr, polled; true when nothing was pending.

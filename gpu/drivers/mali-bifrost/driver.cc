@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "bifrost_regs.h"
+#include "drivers/mali-common/mmu.h"
+#include "drivers/mali-common/power.h"
 #include "abi/drm.h"
 #include "abi/endian.h"
 #include "abi/platform.h"
@@ -21,31 +23,31 @@ inline void dma_barrier() {
 #endif
 }
 
-// 4-level AArch64 4K LPAE page table entries for Mali Bifrost MMU (AS0).
-constexpr uint64_t kPteTable     = 0x3ULL;
-constexpr uint64_t kPtePage      = 0x3ULL;
-constexpr uint64_t kPteAccess    = 1ULL << 10; // AF
-constexpr uint64_t kPteShInner   = 3ULL << 8;  // Inner Shareable
-constexpr uint64_t kPteApRw      = 1ULL << 6;  // EL0/GPU Read-Write (AP[2:1]=01)
-constexpr uint64_t kPteAttrIdx0  = 0ULL << 2;  // MEMATTR index 0 = Normal WB/WA
+// Leaf attributes of the GPU mappings (AS0): normal memory in MEMATTR slot 0, inner shareable, read-write.
+constexpr uint64_t kPteRw = kPteAccess | kPteShInner | kPteUnpriv | pte_attr_index(0);
 
 // DMA workspace layout (single contiguous 256 KiB DMA allocation):
-//   0x00000..0x03FFF: 4 pages for AArch64 LPAE page tables (PGD, PUD, PMD, PTE0..PTE3)
-//   0x04000..0x04FFF: Job descriptors & scratchpad (WriteValueJob, FragmentJob, MFBD, RTD)
-//   0x05000..0x05FFF: Bifrost shader clauses
-//   0x06000..0x3FFFF: Tiler heap / staging tile memory
+//   0x00000..0x06FFF: first page table pages, further ones are DMA pages of their own
+//   0x07000..0x07FFF: job descriptors and scratch (WriteValueJob, FragmentJob, MFBD, RTD)
+//   0x08000..0x3FFFF: free for the tiler heap and staging
 constexpr uint32_t kDmaPoolBytes   = 256u * 1024u;
-constexpr uint32_t kOffPgd         = 0x0000u;
-constexpr uint32_t kOffPud         = 0x1000u;
-constexpr uint32_t kOffPmd         = 0x2000u;
-constexpr uint32_t kOffPteBase     = 0x3000u; // up to 4 PTE pages (covers up to 8 MiB)
-constexpr uint32_t kNumPtePages    = 4u;
 constexpr uint32_t kOffJobs        = 0x7000u;
 constexpr uint32_t kOffScratch     = 0x7F00u;
 
+bool dma_alloc_pool(abi::IoRing& ring, uint32_t bytes, uint64_t& pa, uint8_t*& va) {
+    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, bytes, 0, 151);
+    uint64_t v = 0;
+    pa = 0;
+    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
+    sqe.aux[1] = reinterpret_cast<uintptr_t>(&v);
+    if (usr::ring_call(ring, sqe) != 0 || !pa || !v) return false;
+    va = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(v));
+    return true;
+}
+
 struct MaliBifrost {
     abi::IoRing* ring = nullptr;
-    volatile uint32_t* mmio = nullptr;
+    Mmio mmio{};
     uint8_t* dma_va = nullptr;
     uint64_t dma_pa = 0;
     uint32_t gpu_id = 0;
@@ -56,10 +58,11 @@ struct MaliBifrost {
     uint64_t clears_done = 0;
     uint32_t fb_mapped_pages = 0;
     uint64_t fb_pa = 0;
+    uint32_t table_next = 0;
     bool ready = false;
 
-    uint32_t rd32(uint32_t off) const { return mmio[off >> 2]; }
-    void wr32(uint32_t off, uint32_t val) const { mmio[off >> 2] = val; }
+    uint32_t rd32(uint32_t off) const { return mmio.rd(off); }
+    void wr32(uint32_t off, uint32_t val) const { mmio.wr(off, val); }
 
     void yield_brief() const {
         if (ring) (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 150));
@@ -74,31 +77,14 @@ struct MaliBifrost {
         wr32(kMmuIrqMask, 0u);
 
         wr32(kGpuCommand, kGpuCmdSoftReset);
-        for (uint32_t i = 0; i < 20000u; ++i) {
-            if ((rd32(kGpuIrqRawstat) & kGpuIrqResetCompleted) != 0) {
-                wr32(kGpuIrqClear, kGpuIrqResetCompleted);
-                return true;
-            }
-            if ((i & 255u) == 255u) yield_brief();
-        }
-        return false;
-    }
-
-    bool power_on_domain(uint32_t present_reg, uint32_t pwron_reg, uint32_t ready_reg) const {
-        const uint32_t mask = rd32(present_reg);
-        if (!mask) return true;
-        wr32(pwron_reg, mask);
-        for (uint32_t i = 0; i < 20000u; ++i) {
-            if ((rd32(ready_reg) & mask) == mask) return true;
-            if ((i & 255u) == 255u) yield_brief();
-        }
-        return false;
+        return wait_gpu_irq(mmio, kGpuIrqResetCompleted, 20000u, [this] { yield_brief(); });
     }
 
     bool power_on_cores() {
-        if (!power_on_domain(kL2PresentLo, kL2PwronLo, kL2ReadyLo)) return false;
-        if (!power_on_domain(kTilerPresentLo, kTilerPwronLo, kTilerReadyLo)) return false;
-        if (!power_on_domain(kShaderPresentLo, kShaderPwronLo, kShaderReadyLo)) return false;
+        const auto yield = [this] { yield_brief(); };
+        if (!power_on(mmio, kL2Domain, 20000u, yield)) return false;
+        if (!power_on(mmio, kTilerDomain, 20000u, yield)) return false;
+        if (!power_on(mmio, kShaderDomain, 20000u, yield)) return false;
         wr32(kGpuIrqClear, kGpuIrqPowerChanged);
         shader_mask = rd32(kShaderPresentLo);
         shader_cores = 0;
@@ -109,77 +95,44 @@ struct MaliBifrost {
         return shader_mask != 0;
     }
 
-    void wait_as0_idle() const {
-        const uint32_t as0 = kAsBase;
-        for (uint32_t i = 0; i < 10000u; ++i) {
-            if ((rd32(as0 + kAsStatus) & kAsStatusActive) == 0) return;
+    // Table pages come from the start of the pool, then from DMA pages of their own.
+    static bool table_page(void* ctx, TablePage& out) {
+        auto& g = *static_cast<MaliBifrost*>(ctx);
+        uint8_t* va = nullptr;
+        uint64_t pa = 0;
+        if (g.table_next + 4096u <= kOffJobs) {
+            va = g.dma_va + g.table_next, pa = g.dma_pa + g.table_next;
+            g.table_next += 4096u;
+        } else if (!dma_alloc_pool(*g.ring, 4096u, pa, va)) {
+            return false;
         }
+        for (uint32_t i = 0; i < 4096u; ++i) va[i] = 0;
+        out = {reinterpret_cast<uint64_t*>(va), pa};
+        return true;
     }
 
-    // Map physical range [pa, pa + pages * 4096) at identical GPU VA in AS0.
-    // Supports contiguous ranges within the first 8 MiB of any 2 MiB-aligned region.
-    bool init_mmu_as0(uint64_t display_fb_pa, size_t display_fb_bytes) {
+    // Map the DMA pool and the display at GPU VA = PA in AS0.
+    bool init_mmu_as0(PageTable& pt, uint64_t display_fb_pa, size_t display_fb_bytes) {
         if (!dma_va || !dma_pa) return false;
         for (uint32_t i = 0; i < kOffJobs; ++i) dma_va[i] = 0;
-
-        auto* pgd = reinterpret_cast<uint64_t*>(dma_va + kOffPgd);
-        auto* pud = reinterpret_cast<uint64_t*>(dma_va + kOffPud);
-        auto* pmd = reinterpret_cast<uint64_t*>(dma_va + kOffPmd);
-
-        const uint64_t pgd_pa = dma_pa + kOffPgd;
-        const uint64_t pud_pa = dma_pa + kOffPud;
-        const uint64_t pmd_pa = dma_pa + kOffPmd;
-
-        // Wire PGD -> PUD -> PMD for the 1 GiB region containing dma_pa (all RK3326 DRAM < 4 GiB).
-        const uint32_t pgd_idx = static_cast<uint32_t>((dma_pa >> 39) & 0x1FFu);
-        const uint32_t pud_idx = static_cast<uint32_t>((dma_pa >> 30) & 0x1FFu);
-        pgd[pgd_idx] = pud_pa | kPteTable;
-        pud[pud_idx] = pmd_pa | kPteTable;
-
-        // Identity-map the DMA pool (256 KiB) using PTE page 0.
-        uint32_t next_pte_page = 0;
-        auto map_pages = [&](uint64_t base_pa, uint32_t num_pages) {
-            for (uint32_t p = 0; p < num_pages; ++p) {
-                const uint64_t pa = (base_pa & ~0xFFFULL) + static_cast<uint64_t>(p) * 4096ULL;
-                const uint32_t p_pud = static_cast<uint32_t>((pa >> 30) & 0x1FFu);
-                if (p_pud != pud_idx) continue;
-                const uint32_t pmd_idx = static_cast<uint32_t>((pa >> 21) & 0x1FFu);
-                uint64_t pte_pa = pmd[pmd_idx] & ~0xFFFULL;
-                if (!pte_pa) {
-                    if (next_pte_page >= kNumPtePages) break;
-                    pte_pa = dma_pa + kOffPteBase + static_cast<uint64_t>(next_pte_page++) * 4096ULL;
-                    pmd[pmd_idx] = pte_pa | kPteTable;
-                }
-                const uint32_t pte_off = static_cast<uint32_t>(pte_pa - dma_pa);
-                auto* pte = reinterpret_cast<uint64_t*>(dma_va + pte_off);
-                const uint32_t pte_idx = static_cast<uint32_t>((pa >> 12) & 0x1FFu);
-                pte[pte_idx] = pa | kPtePage | kPteAccess | kPteShInner | kPteApRw | kPteAttrIdx0;
-            }
-        };
-
-        map_pages(dma_pa, kDmaPoolBytes / 4096u);
+        table_next = 0;
+        if (!pt.init(table_page, nullptr, this)) return false;
+        if (!pt.map(dma_pa, dma_pa, kDmaPoolBytes, kPteRw)) return false;
         if (display_fb_pa && display_fb_bytes) {
             const uint32_t fb_pages = static_cast<uint32_t>((display_fb_bytes + 4095u) / 4096u);
             fb_pa = display_fb_pa;
             fb_mapped_pages = fb_pages;
-            map_pages(display_fb_pa, fb_pages);
+            const uint64_t base = display_fb_pa & ~0xFFFULL;
+            if (!pt.map(base, base, uint64_t(fb_pages) * 4096u, kPteRw)) return false;
         }
 
         dma_barrier();
 
-        const uint32_t as0 = kAsBase;
         // Normal Write-Back/Write-Allocate (0xFF) in slot 0, Non-Cacheable (0x44) in slot 1.
-        wr32(as0 + kAsMemattrLo, 0x000044FFu);
-        wr32(as0 + kAsMemattrHi, 0x00000000u);
-        wr32(as0 + kAsTranstabLo, static_cast<uint32_t>(pgd_pa & 0xFFFFFFFFULL));
-        wr32(as0 + kAsTranstabHi, static_cast<uint32_t>(pgd_pa >> 32));
-        wr32(as0 + kAsTranscfgLo, kAsTranscfgAdrModeAarch64 | kAsTranscfgPtAccessReadWrite);
-        wr32(as0 + kAsTranscfgHi, 0u);
-        wr32(as0 + kAsCommand, kAsCmdUpdate);
-        wait_as0_idle();
-        wr32(as0 + kAsCommand, kAsCmdFlushMem);
-        wait_as0_idle();
-        return rd32(as0 + kAsFaultStatus) == 0u;
+        as_setup(mmio, 0, pt.root_bus(), 0x000044FFu, kTranscfgAarch64_4k | kAsTranscfgPtAccessReadWrite);
+        as_command(mmio, 0, kAsCmdUpdate, 10000u);
+        as_command(mmio, 0, kAsCmdFlushMem, 10000u);
+        return rd32(kAsBase + kAsFaultStatus) == 0u;
     }
 
     bool submit_job_sync(uint32_t slot, uint64_t job_va) {
@@ -234,16 +187,12 @@ struct MaliBifrost {
     void flush_caches() const {
         wr32(kGpuIrqClear, kGpuIrqCleanCachesDone);
         wr32(kGpuCommand, kGpuCmdCleanInvCaches);
-        for (uint32_t i = 0; i < 10000u; ++i) {
-            if ((rd32(kGpuIrqRawstat) & kGpuIrqCleanCachesDone) != 0) {
-                wr32(kGpuIrqClear, kGpuIrqCleanCachesDone);
-                return;
-            }
-        }
+        (void)wait_gpu_irq(mmio, kGpuIrqCleanCachesDone, 10000u, [] {});
     }
 };
 
 MaliBifrost g_gpu{};
+PageTable g_tables;
 
 void append_str(gpu::Vec<char>& out, const char* s) {
     while (s && *s) (void)out.push(*s++);
@@ -267,7 +216,7 @@ void append_hex32(gpu::Vec<char>& out, uint32_t v) {
 }
 
 void bifrost_wait_idle(FbDev*) {
-    if (!g_gpu.ready || !g_gpu.mmio) return;
+    if (!g_gpu.ready || !g_gpu.mmio.base) return;
     g_gpu.flush_caches();
 }
 
@@ -346,17 +295,6 @@ FbDev::RasterResult bifrost_raster_clear(FbDev*, const gpu::pipe::State& st, con
     return FbDev::RasterResult::kSubmitted;
 }
 
-bool dma_alloc_pool(abi::IoRing& ring, uint32_t bytes, uint64_t& pa, uint8_t*& va) {
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, bytes, 0, 151);
-    uint64_t v = 0;
-    pa = 0;
-    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    sqe.aux[1] = reinterpret_cast<uintptr_t>(&v);
-    if (usr::ring_call(ring, sqe) != 0 || !pa || !v) return false;
-    va = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(v));
-    return true;
-}
-
 } // namespace
 } // namespace fb::bifrost
 
@@ -376,12 +314,12 @@ void attach_mali_bifrost(abi::IoRing& ring, FbDev& display) {
 
         g_gpu = MaliBifrost{};
         g_gpu.ring = &ring;
-        g_gpu.mmio = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(info.mmio_va));
+        g_gpu.mmio.base = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(info.mmio_va));
 
         const uint32_t gpu_id = g_gpu.rd32(kGpuId);
-        const uint32_t arch_major = (gpu_id >> 28) & 0xFu;
-        const uint32_t arch_minor = (gpu_id >> 24) & 0xFu;
-        const uint32_t arch_rev   = (gpu_id >> 20) & 0xFu;
+        const uint32_t arch_major = gpu_arch_major(gpu_id);
+        const uint32_t arch_minor = gpu_arch_minor(gpu_id);
+        const uint32_t arch_rev   = gpu_arch_rev(gpu_id);
         g_gpu.gpu_id = gpu_id;
 
         if (arch_major < 6u || gpu_id == 0xFFFFFFFFu) {
@@ -405,7 +343,7 @@ void attach_mali_bifrost(abi::IoRing& ring, FbDev& display) {
             usr::KlogLine(ring).s("[mali-bifrost] DMA pool alloc failed");
             return;
         }
-        if (!g_gpu.init_mmu_as0(display.fb_dma, display.vram_bytes)) {
+        if (!g_gpu.init_mmu_as0(g_tables, display.fb_dma, display.vram_bytes)) {
             usr::KlogLine(ring).s("[mali-bifrost] MMU AS0 setup failed");
             return;
         }
