@@ -75,13 +75,13 @@ bool target(abi::PipeFmt f, Target& t) {
     return true;
 }
 
-void setup(pm4::Writer& o, const Target& t, bool solid, uint32_t pixel) {
-    const uint32_t cntl = (solid ? kA2dSolidColor : 0) | t.fmt << kA2dFormatShift | 0xfu << kA2dMaskShift |
-                          t.ifmt << kA2dIfmtShift;
+void setup(pm4::Writer& o, const Target& t, bool solid, uint32_t pixel, uint32_t extra = 0xfu << kA2dMaskShift,
+           bool half = false) {
+    const uint32_t cntl = (solid ? kA2dSolidColor : 0) | t.fmt << kA2dFormatShift | extra | t.ifmt << kA2dIfmtShift;
     o.reg(kRbA2dBltCntl, cntl), o.reg(kGrasA2dBltCntl, cntl);
     o.reg(kTpl1A2dBltCntl, kA2dTex2d);
-    o.reg(kSpA2dOutputInfo, t.out_type << kA2dOutIfmtTypeShift | t.out_fmt << kA2dOutFormatShift |
-                                (t.srgb ? kA2dOutSrgb : 0) | 0xfu << kA2dOutMaskShift);
+    o.reg(kSpA2dOutputInfo, (half ? kA2dOutHalf : 0) | t.out_type << kA2dOutIfmtTypeShift |
+                                t.out_fmt << kA2dOutFormatShift | (t.srgb ? kA2dOutSrgb : 0) | 0xfu << kA2dOutMaskShift);
     o.reg(kRbA2dPixelCntl, pixel);
 }
 
@@ -136,6 +136,40 @@ void clear_color(abi::PipeFmt f, const Target& t, const uint32_t v[4], uint32_t 
     }
 }
 
+bool dest(pm4::Writer& o, const rt::Surface& s, const Target& t, uint32_t layer) {
+    const layout::Layout& l = *s.layout;
+    const layout::Level& lv = l.levels[s.level];
+    const bool tiled = lv.tile == layout::Tile::kTiled;
+    const uint32_t swap = uint32_t(tiled ? fmt::Swap::kWzyx : fmt::info(s.format).swap);
+    const uint64_t base = s.iova + l.surface_offset(s.level, layer);
+    if (base % 64) return false;
+    o.put(pm4::type4(kRbA2dDestBufferInfo, 4));
+    o.put(t.dst_fmt | uint32_t(lv.tile) << kA2dBufTileShift | swap << kA2dBufSwapShift | (lv.ubwc ? kA2dBufFlags : 0) |
+          (t.srgb ? kA2dBufSrgb : 0));
+    o.put(static_cast<uint32_t>(base)), o.put(static_cast<uint32_t>(base >> 32));
+    o.put(lv.pitch >> 6);
+    if (lv.ubwc) {
+        const uint64_t flags = s.iova + l.meta_offset(s.level, layer);
+        o.put(pm4::type4(kRbA2dDestFlagBufferBase, 3));
+        o.put(static_cast<uint32_t>(flags)), o.put(static_cast<uint32_t>(flags >> 32));
+        o.put(lv.meta_pitch >> 6 | uint32_t(l.meta_layer_stride >> 9) << kFlagArrayPitchShift);
+    }
+    return true;
+}
+
+// Level, layer range and pitch checks of a blit surface
+bool surface_ok(const rt::Surface& s, uint32_t cpp) {
+    if (!s.layout || s.level >= s.layout->levels.size() || !s.layers) return false;
+    const layout::Layout& l = *s.layout;
+    const layout::Level& lv = l.levels[s.level];
+    if (l.cpp != cpp * l.samples || lv.pitch % 64 || lv.pitch >> 6 > 0xffff) return false;
+    const uint64_t last = s.layer + uint64_t(s.layers) - 1;
+    return l.surface_offset(s.level, uint32_t(last)) + lv.size0 <= l.size;
+}
+
+uint32_t level_w(const rt::Surface& s) { return s.layout->width >> s.level ? s.layout->width >> s.level : 1; }
+uint32_t level_h(const rt::Surface& s) { return s.layout->height >> s.level ? s.layout->height >> s.level : 1; }
+
 } // namespace
 
 void begin(pm4::Writer& o, const ChipInfo& chip) {
@@ -152,18 +186,12 @@ void end(pm4::Writer& o) {
 }
 
 bool clear(pm4::Writer& o, const rt::Surface& s, const Rect& r, const uint32_t value[4], uint32_t aspects) {
-    if (!s.layout || s.level >= s.layout->levels.size() || !s.layers || !r.w || !r.h) return false;
-    const layout::Layout& l = *s.layout;
-    const layout::Level& lv = l.levels[s.level];
     Target t;
-    if (!target(s.format, t)) return false;
-    const uint32_t cpp = s.format == abi::PipeFmt::kS8Uint ? 1 : fmt::info(s.format).cpp;
-    const uint32_t w = l.width >> s.level ? l.width >> s.level : 1, h = l.height >> s.level ? l.height >> s.level : 1;
-    if (l.cpp != cpp * l.samples || uint64_t(r.x) + r.w > w || uint64_t(r.y) + r.h > h) return false;
+    if (!r.w || !r.h || !target(s.format, t)) return false;
+    if (!surface_ok(s, s.format == abi::PipeFmt::kS8Uint ? 1 : fmt::info(s.format).cpp)) return false;
+    const layout::Layout& l = *s.layout;
+    if (uint64_t(r.x) + r.w > level_w(s) || uint64_t(r.y) + r.h > level_h(s)) return false;
     if ((uint64_t(r.x) + r.w) * l.samples > kMaxWidth || uint64_t(r.y) + r.h > kMaxWidth) return false;
-    if (lv.pitch % 64 || lv.pitch >> 6 > 0xffff) return false;
-    const uint64_t last = s.layer + uint64_t(s.layers) - 1;
-    if (l.surface_offset(s.level, uint32_t(last)) + lv.size0 > l.size) return false;
     uint32_t pixel = 0;
     if (t.fmt == kFmtZ24S8) {
         aspects &= kAspectDepth | kAspectStencil;
@@ -180,22 +208,81 @@ bool clear(pm4::Writer& o, const rt::Surface& s, const Rect& r, const uint32_t v
     o.put(pm4::type4(kRbA2dClearColor, 4));
     for (uint32_t c = 0; c < 4; ++c) o.put(color[c]);
     setup(o, t, true, pixel);
-    const bool tiled = lv.tile == layout::Tile::kTiled;
-    const uint32_t swap = uint32_t(tiled ? fmt::Swap::kWzyx : fmt::info(s.format).swap);
     for (uint32_t i = 0; i < s.layers; ++i) {
-        const uint64_t base = s.iova + l.surface_offset(s.level, s.layer + i);
-        if (base % 64) return false;
-        o.put(pm4::type4(kRbA2dDestBufferInfo, 4));
-        o.put(t.dst_fmt | uint32_t(lv.tile) << kA2dBufTileShift | swap << kA2dBufSwapShift | (lv.ubwc ? kA2dBufFlags : 0) |
-              (t.srgb ? kA2dBufSrgb : 0));
-        o.put(static_cast<uint32_t>(base)), o.put(static_cast<uint32_t>(base >> 32));
-        o.put(lv.pitch >> 6);
-        if (lv.ubwc) {
-            const uint64_t flags = s.iova + l.meta_offset(s.level, s.layer + i);
-            o.put(pm4::type4(kRbA2dDestFlagBufferBase, 3));
-            o.put(static_cast<uint32_t>(flags)), o.put(static_cast<uint32_t>(flags >> 32));
-            o.put(lv.meta_pitch >> 6 | uint32_t(l.meta_layer_stride >> 9) << kFlagArrayPitchShift);
-        }
+        if (!dest(o, s, t, s.layer + i)) return false;
+        run(o);
+    }
+    return o.ok;
+}
+
+bool blit(pm4::Writer& o, const rt::Surface& dst, const rt::Surface& src, const Blit& b) {
+    const bool depth = gpu::pipe::fmt_info(dst.format).kind == gpu::pipe::kDepth;
+    if (depth && (dst.format != src.format || b.linear || dst.format == abi::PipeFmt::kZ24UnormS8Uint)) return false;
+    Target t;
+    if (!target(dst.format, t) || dst.layers != src.layers) return false;
+    const fmt::Info si = fmt::info(src.format);
+    uint32_t sfmt = si.tex;
+    if (src.format == abi::PipeFmt::kZ16Unorm || src.format == abi::PipeFmt::kZ32Float) sfmt = t.fmt;
+    if (!si.cpp || sfmt == fmt::kFmtNone || si.block_w != 1) return false;
+    if (!surface_ok(dst, fmt::info(dst.format).cpp) || !surface_ok(src, si.cpp)) return false;
+    const layout::Layout& dl = *dst.layout;
+    const layout::Layout& sl = *src.layout;
+    const layout::Level& sv = sl.levels[src.level];
+    if (dl.samples > 1 && dl.samples != sl.samples) return false;
+    if (sv.pitch % kA2dSrcPitchAlign || sv.pitch >= 1u << 21) return false;
+    const uint8_t skind = gpu::pipe::fmt_info(src.format).kind, dkind = gpu::pipe::fmt_info(dst.format).kind;
+    const bool sint = skind == gpu::pipe::kUint || skind == gpu::pipe::kSint, dint = dkind == gpu::pipe::kUint || dkind == gpu::pipe::kSint;
+    if (sint != dint || (sint && b.linear)) return false;
+
+    // Edges in samples of the destination's sample count, as freedreno scales them
+    const int64_t n = dl.samples;
+    const int64_t sx0 = b.src[0] * n, sx1 = b.src[2] * n, sy0 = b.src[1], sy1 = b.src[3];
+    const int64_t dx0 = b.dst[0] * n, dx1 = b.dst[2] * n, dy0 = b.dst[1], dy1 = b.dst[3];
+    if (sx0 == sx1 || sy0 == sy1 || dx0 == dx1 || dy0 == dy1) return true;
+    auto lo = [](int64_t a, int64_t c) { return a < c ? a : c; };
+    auto hi = [](int64_t a, int64_t c) { return a > c ? a : c; };
+    if (lo(dx0, dx1) < 0 || lo(dy0, dy1) < 0 || hi(dx0, dx1) > int64_t(level_w(dst)) * n || hi(dy0, dy1) > level_h(dst))
+        return false;
+    if (lo(sx0, sx1) < 0 || lo(sy0, sy1) < 0 || hi(sx0, sx1) > int64_t(level_w(src)) * n || hi(sy0, sy1) > level_h(src))
+        return false;
+    if (hi(dx0, dx1) > kMaxWidth || hi(dy0, dy1) > kMaxWidth || hi(sx0, sx1) > kMaxWidth || hi(sy0, sy1) > kMaxWidth)
+        return false;
+    const bool mx = (sx1 < sx0) != (dx1 < dx0), my = (sy1 < sy0) != (dy1 < dy0);
+    const uint32_t rotate = mx && my ? kA2dRotate180 : mx ? kA2dHflip : my ? kA2dVflip : kA2dRotate0;
+
+    o.put(pm4::type4(kGrasA2dSrcXmin, 4));
+    o.put(uint32_t(lo(sx0, sx1)) << 8), o.put(uint32_t(hi(sx0, sx1) - 1) << 8);
+    o.put(uint32_t(lo(sy0, sy1)) << 8), o.put(uint32_t(hi(sy0, sy1) - 1) << 8);
+    o.reg(kGrasA2dDestTl, xy(uint32_t(lo(dx0, dx1)), uint32_t(lo(dy0, dy1))));
+    o.reg(kGrasA2dDestBr, xy(uint32_t(hi(dx0, dx1) - 1), uint32_t(hi(dy0, dy1) - 1)));
+    if (b.scissor) {
+        if (!b.scissor->w || !b.scissor->h) return true;
+        o.reg(kGrasA2dScissorTl, xy(b.scissor->x * uint32_t(n), b.scissor->y));
+        o.reg(kGrasA2dScissorBr, xy((b.scissor->x + b.scissor->w) * uint32_t(n) - 1, b.scissor->y + b.scissor->h - 1));
+    }
+    const bool half = src.format == abi::PipeFmt::kR16Float || src.format == abi::PipeFmt::kR16G16Float ||
+                      src.format == abi::PipeFmt::kR16G16B16A16Float || src.format == abi::PipeFmt::kR11G11B10Float;
+    setup(o, t, false, 0, rotate | (b.scissor ? kA2dScissor : 0) | (b.mask & 0xfu) << kA2dMaskShift, half);
+
+    const bool stiled = sv.tile == layout::Tile::kTiled;
+    const uint32_t sswap = uint32_t(stiled ? fmt::Swap::kWzyx : si.swap);
+    const uint32_t ssamples = 31 - __builtin_clz(sl.samples);
+    const bool average = sl.samples > 1 && dl.samples == 1 && !sint && !depth;
+    const uint32_t sinfo = sfmt | uint32_t(sv.tile) << kA2dBufTileShift | sswap << kA2dBufSwapShift |
+                           (sv.ubwc ? kA2dBufFlags : 0) | (si.flags & fmt::kSrgb ? kA2dBufSrgb : 0) |
+                           ssamples << kA2dSrcSamplesShift | (b.linear ? kA2dSrcFilter : 0) |
+                           (average ? kA2dSrcSamplesAverage : 0) | kA2dSrcUnk20 | kA2dSrcUnk22;
+    for (uint32_t i = 0; i < dst.layers; ++i) {
+        const uint64_t sb = src.iova + sl.surface_offset(src.level, src.layer + i);
+        if (sb % 64) return false;
+        o.reg(kTpl1A2dSrcTextureInfo, sinfo);
+        o.reg(kTpl1A2dSrcTextureSize, level_w(src) * uint32_t(n) | level_h(src) << 15);
+        o.reg64(kTpl1A2dSrcTextureBase, sb);
+        o.reg(kTpl1A2dSrcTexturePitch, sv.pitch << kA2dSrcPitchShift);
+        const uint64_t sf = sv.ubwc ? src.iova + sl.meta_offset(src.level, src.layer + i) : 0;
+        o.reg64(kTpl1A2dSrcTextureFlagBase, sf);
+        o.reg(kTpl1A2dSrcTextureFlagPitch, sv.ubwc ? sv.meta_pitch >> 6 : 0);
+        if (!dest(o, dst, t, dst.layer + i)) return false;
         run(o);
     }
     return o.ok;

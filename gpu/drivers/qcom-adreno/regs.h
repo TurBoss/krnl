@@ -455,6 +455,8 @@ constexpr uint32_t kTpl1A2dSrcTextureInfo = 0xb2c0;
 constexpr uint32_t kTpl1A2dSrcTextureSize = 0xb2c1;
 constexpr uint32_t kTpl1A2dSrcTextureBase = 0xb2c2; // 64 bit
 constexpr uint32_t kTpl1A2dSrcTexturePitch = 0xb2c4;
+constexpr uint32_t kTpl1A2dSrcTextureFlagBase = 0xb2ca; // 64 bit
+constexpr uint32_t kTpl1A2dSrcTextureFlagPitch = 0xb2cc;
 constexpr uint32_t kTpl1A2dBltCntl = 0xb2d2;
 // RB/GRAS_A2D_BLT_CNTL
 constexpr uint32_t kA2dSolidColor = 1u << 7, kA2dFormatShift = 8, kA2dMaskShift = 20, kA2dIfmtShift = 24;
@@ -468,7 +470,13 @@ constexpr uint32_t kA2dOutFloat = 0, kA2dOutSint = 1, kA2dOutUint = 2;
 constexpr uint32_t kA2dTex2d = 1u << 29;
 // A2D source and destination buffer info
 constexpr uint32_t kA2dBufTileShift = 8, kA2dBufSwapShift = 10, kA2dBufFlags = 1u << 12, kA2dBufSrgb = 1u << 13;
-constexpr uint32_t kA2dSrcUnk20 = 1u << 20, kA2dSrcUnk22 = 1u << 22;
+constexpr uint32_t kA2dSrcUnk20 = 1u << 20, kA2dSrcUnk22 = 1u << 22, kA2dSrcSamplesShift = 14, kA2dSrcFilter = 1u << 16,
+                   kA2dSrcSamplesAverage = 1u << 18;
+// TPL1_A2D_SRC_TEXTURE_PITCH: bytes in bits 3..23; bits 3..9 must be zero for 2D sources (a6xx.xml)
+constexpr uint32_t kA2dSrcPitchShift = 3, kA2dSrcPitchAlign = 128;
+// RB/GRAS_A2D_BLT_CNTL ROTATE (a6xx_rotation) and SCISSOR
+constexpr uint32_t kA2dRotate0 = 0, kA2dRotate180 = 2, kA2dHflip = 4, kA2dVflip = 5, kA2dScissor = 1u << 16;
+constexpr uint32_t kA2dOutHalf = 1u << 0;
 // RB_A2D_PIXEL_CNTL
 constexpr uint32_t kA2dPixelBlend = 1, kA2dColorSrcShift = 6, kA2dColorDstShift = 14, kA2dAlphaSrcShift = 19,
                    kA2dAlphaDstShift = 27;

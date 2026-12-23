@@ -2239,6 +2239,70 @@ static void test_blit() {
     CHECK_EQ(r6.at(kRbA2dBltCntl) >> 8 & 0xffu, 0x03u);
     CHECK_EQ(r6.at(kGrasA2dDestBr), 100u);
     CHECK_EQ(r6.at(kTpl1A2dSrcTextureSize), 100u | 1u << 15);
+
+    // Scaled blits: mirroring, filter, MSAA resolve, sRGB sources
+    layout::Layout bs, bd, bm;
+    ld = layout::Desc{};
+    ld.width = 64, ld.height = 32;
+    CHECK(layout::compute(ld, bs));
+    ld.width = 128, ld.height = 64;
+    CHECK(layout::compute(ld, bd));
+    ld.width = 64, ld.height = 32, ld.samples = 4;
+    CHECK(layout::compute(ld, bm));
+    blit::Blit bb;
+    bb.src[0] = 64, bb.src[1] = 0, bb.src[2] = 0, bb.src[3] = 32; // x mirrored
+    bb.dst[0] = 0, bb.dst[1] = 0, bb.dst[2] = 128, bb.dst[3] = 64;
+    bb.linear = true;
+    usr::Vec<uint32_t> v7;
+    pm4::Writer o7{v7};
+    CHECK(blit::blit(o7, {&bd, 0x60000000, P::kR8G8B8A8Unorm, 0, 0, 1}, {&bs, 0x70000000, P::kR8G8B8A8Srgb, 0, 0, 1}, bb));
+    Regs r7;
+    CHECK(r7.parse(v7));
+    CHECK_EQ(r7.at(kRbA2dBltCntl) & 7u, kA2dHflip);
+    CHECK_EQ(r7.at(kRbA2dBltCntl) & kA2dSolidColor, 0u);
+    CHECK_EQ(r7.at(kGrasA2dSrcXmin), 0u);
+    CHECK_EQ(r7.at(kGrasA2dSrcXmin + 1), 63u << 8);
+    CHECK_EQ(r7.at(kGrasA2dSrcXmin + 3), 31u << 8);
+    CHECK_EQ(r7.at(kGrasA2dDestBr), 127u | 63u << 16);
+    const uint32_t si7 = r7.at(kTpl1A2dSrcTextureInfo);
+    CHECK(si7 & kA2dSrcFilter);
+    CHECK(si7 & kA2dBufSrgb);
+    CHECK(si7 & kA2dBufFlags);
+    CHECK_EQ(si7 >> 8 & 3u, 3u);
+    CHECK_EQ(r7.at(kTpl1A2dSrcTextureSize), 64u | 32u << 15);
+    CHECK_EQ(r7.at(kTpl1A2dSrcTexturePitch), bs.levels[0].pitch << 3);
+    CHECK_EQ(r7.at(kTpl1A2dSrcTextureFlagBase), uint32_t(0x70000000 + bs.meta_offset(0, 0)));
+    CHECK_EQ(r7.at(kRbA2dDestBufferBase), 0x60000000u + uint32_t(bd.surface_offset(0, 0)));
+    // Resolve: averaging for colour, sample count of the source
+    bb = blit::Blit{};
+    bb.src[2] = bb.dst[2] = 64, bb.src[3] = bb.dst[3] = 32;
+    usr::Vec<uint32_t> v8;
+    pm4::Writer o8{v8};
+    CHECK(blit::blit(o8, {&bs, 0x60000000, P::kR8G8B8A8Unorm, 0, 0, 1}, {&bm, 0x70000000, P::kR8G8B8A8Unorm, 0, 0, 1}, bb));
+    Regs r8;
+    CHECK(r8.parse(v8));
+    CHECK_EQ(r8.at(kTpl1A2dSrcTextureInfo) >> kA2dSrcSamplesShift & 3u, 2u);
+    CHECK(r8.at(kTpl1A2dSrcTextureInfo) & kA2dSrcSamplesAverage);
+    CHECK_EQ(r8.at(kRbA2dBltCntl) & 7u, kA2dRotate0);
+    // Rejected: integer to normalized, linear integer filtering, out of bounds, layer count mismatch
+    CHECK(!blit::blit(o8, {&bs, 0x60000000, P::kR8G8B8A8Unorm, 0, 0, 1}, {&bs, 0x70000000, P::kR8G8B8A8Uint, 0, 0, 1}, bb));
+    bb.linear = true;
+    CHECK(!blit::blit(o8, {&bs, 0x60000000, P::kR8G8B8A8Uint, 0, 0, 1}, {&bs, 0x70000000, P::kR8G8B8A8Uint, 0, 0, 1}, bb));
+    bb.linear = false, bb.src[2] = 65;
+    CHECK(!blit::blit(o8, {&bs, 0x60000000, P::kR8G8B8A8Unorm, 0, 0, 1}, {&bs, 0x70000000, P::kR8G8B8A8Unorm, 0, 0, 1}, bb));
+    bb.src[2] = 64;
+    CHECK(!blit::blit(o8, {&bs, 0x60000000, P::kR8G8B8A8Unorm, 0, 0, 1}, {&bs, 0x70000000, P::kR8G8B8A8Unorm, 0, 0, 2}, bb));
+    // Scissor and channel mask
+    const blit::Rect sc{4, 4, 8, 8};
+    bb.scissor = &sc, bb.mask = 0x7;
+    usr::Vec<uint32_t> v9;
+    pm4::Writer o9{v9};
+    CHECK(blit::blit(o9, {&bs, 0x60000000, P::kR8G8B8A8Unorm, 0, 0, 1}, {&bs, 0x70000000, P::kR8G8B8A8Unorm, 0, 0, 1}, bb));
+    Regs r9;
+    CHECK(r9.parse(v9));
+    CHECK_EQ(r9.at(kGrasA2dScissorTl), 4u | 4u << 16);
+    CHECK_EQ(r9.at(kGrasA2dScissorBr), 11u | 11u << 16);
+    CHECK_EQ(r9.at(kRbA2dBltCntl) & (kA2dScissor | 0xfu << kA2dMaskShift), kA2dScissor | 0x7u << kA2dMaskShift);
 }
 
 static void test_tex() {
