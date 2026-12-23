@@ -93,6 +93,7 @@ constexpr uint32_t kNoUserAddr = I860_TRAP_PAGE;
 
 struct AspaceRec {
     uint32_t pgd_pa = 0;
+    uint32_t frames_pa = 0; // cached mappings by frame: 1024 tables of 1024 entries, see frame_entry()
 };
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
@@ -446,12 +447,60 @@ void aspace_destroy(hal::AspaceId id) {
         for (uint32_t i = kUserPdeFirst; i < kUserPdeEnd; ++i)
             if (pgd[i] & PTE_P) g_callbacks->free_pt_page(pgd[i] & ~(kPageSize - 1u));
         g_callbacks->free_pt_page(rec->pgd_pa);
+        if (auto* frames = reinterpret_cast<uint32_t*>(rec->frames_pa)) {
+            for (uint32_t i = 0; i < 1024u; ++i)
+                if (frames[i]) g_callbacks->free_pt_page(frames[i]);
+            g_callbacks->free_pt_page(rec->frames_pa);
+        }
     }
-    rec->pgd_pa = 0;
+    rec->pgd_pa = rec->frames_pa = 0;
     g_aspaces.release(id);
 }
 
 bool user_va(uint32_t v) { return v >= kUserVirtBase && v - kUserVirtBase < kUserVirtSize; }
+
+// The data cache has virtual tags: a frame mapped at two addresses of one address space would be cached twice.
+// Per frame: the page of its first mapping and the number of mappings (kFrameCount saturates and then stays).
+constexpr uint32_t kFrameCount = kPageSize - 1u;
+
+uint32_t* frame_entry(AspaceRec& rec, uint32_t pa, bool create) {
+    if (!rec.frames_pa && (!create || !(rec.frames_pa = alloc_table()))) return nullptr;
+    uint32_t& leaf = reinterpret_cast<uint32_t*>(rec.frames_pa)[pa >> 22];
+    if (!leaf && (!create || !(leaf = alloc_table()))) return nullptr;
+    return &reinterpret_cast<uint32_t*>(leaf)[(pa >> 12) & 0x3ffu];
+}
+
+uint32_t* pte_of(const AspaceRec& rec, uint32_t va) {
+    const uint32_t pde = reinterpret_cast<const uint32_t*>(rec.pgd_pa)[va >> 22];
+    return (pde & PTE_P) ? &table_of(pde)[(va >> 12) & 0x3ffu] : nullptr;
+}
+
+bool tracked(uint32_t pte) { return (pte & PTE_P) && (!(pte & PTE_CD) || (pte & PTE_ALIAS)); }
+
+void frame_unmapped(AspaceRec& rec, uint32_t pa) {
+    uint32_t* e = frame_entry(rec, pa, false);
+    if (!e || !(*e & kFrameCount) || (*e & kFrameCount) == kFrameCount) return;
+    *e = (*e & kFrameCount) == 1u ? 0u : *e - 1u;
+}
+
+// Returns the PTE bits of the new mapping at va; the first mapping loses its cached state with the second one.
+bool frame_mapped(AspaceRec& rec, uint32_t pa, uint32_t va, uint32_t* bits) {
+    uint32_t* e = frame_entry(rec, pa, true);
+    if (!e) return false;
+    if (!(*e & kFrameCount)) {
+        *e = (va & ~kFrameCount) | 1u;
+        *bits = 0;
+        return true;
+    }
+    if ((*e & kFrameCount) != kFrameCount) ++*e;
+    uint32_t* first = pte_of(rec, *e & ~kFrameCount);
+    if (first && tracked(*first) && !(*first & PTE_CD) && ((*first ^ pa) & ~(kPageSize - 1u)) == 0u) {
+        i860_flush_dcache_all();
+        *first |= PTE_CD | PTE_ALIAS;
+    }
+    *bits = PTE_CD | PTE_ALIAS;
+    return true;
+}
 
 bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags) {
     AspaceRec* rec = g_aspaces.get(id);
@@ -465,14 +514,18 @@ bool aspace_map_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr pa, uint3
         pde = table | PTE_P | PTE_W | PTE_U | PTE_A | PTE_D;
     }
     uint32_t& pte = table_of(pde)[(va >> 12) & 0x3ffu];
+    if (tracked(pte)) frame_unmapped(*rec, pte);
     if (flags == 0u) {
         pte = 0;
     } else {
         // A and D are preset: the CPU traps to have D set
         uint32_t e = (static_cast<uint32_t>(pa) & ~(kPageSize - 1u)) | PTE_P | PTE_U | PTE_A;
         if (flags & hal::kMapWrite) e |= PTE_W | PTE_D;
+        uint32_t alias = 0;
+        pte = 0;
         if (flags & hal::kMapDevice) e |= PTE_CD;
-        pte = e;
+        else if (!frame_mapped(*rec, static_cast<uint32_t>(pa), static_cast<uint32_t>(va), &alias)) return false;
+        pte = e | alias;
     }
     g_tlb_stale = true;
     return true;
@@ -489,7 +542,7 @@ bool aspace_query_page(hal::AspaceId id, hal::VirtAddr va, hal::PhysAddr* out_pa
     if (out_flags) {
         uint32_t fl = hal::kMapRead | hal::kMapExec;
         if (pte & PTE_W) fl |= hal::kMapWrite;
-        if (pte & PTE_CD) fl |= hal::kMapDevice;
+        if ((pte & PTE_CD) && !(pte & PTE_ALIAS)) fl |= hal::kMapDevice;
         *out_flags = fl;
     }
     return true;

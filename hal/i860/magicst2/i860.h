@@ -67,6 +67,7 @@
 #define PTE_CD		0x010
 #define PTE_A		0x020
 #define PTE_D		0x040
+#define PTE_ALIAS	0x200	/* software: uncached, as the frame is mapped more than once in the address space */
 
 /*
  * The CPU enters every trap at virtual 0xffffff00 with no free register.
