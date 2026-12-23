@@ -393,7 +393,7 @@ void run_case(const Case& cs, uint32_t seed) {
                         g.consts = &cw, g.constlen = c.prog.constlen, g.full_regs = c.prog.full_regs;
                         g.branchstack = c.prog.branchstack;
                         for (uint32_t k = 0; k < 3; ++k) g.local[k] = l[k], g.id[k] = g3[k];
-                        g.local_id_reg = c.prog.local_id_reg, g.wg_id_reg = c.prog.wg_id_const;
+                        g.local_id_reg = c.prog.local_id_reg, g.wg_id_reg = c.prog.wg_id_reg;
                         g.buffers = ebufs, g.shared = &shared;
                         g.seed = rng();
                         run_ok = emu.run(g, st, err);

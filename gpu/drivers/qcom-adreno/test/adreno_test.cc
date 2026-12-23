@@ -1466,7 +1466,7 @@ static void test_cs() {
     using namespace reg;
     cs::Program p;
     p.iova = 0x1000040, p.instrlen = 3, p.full_regs = 10, p.half_regs = 4, p.branchstack = 3, p.constlen = 260;
-    p.local_id_reg = 0, p.wg_id_const = 0x20, p.shared_bytes = 4096, p.nuav = 2, p.bindless = kXsConfigBindlessUav;
+    p.local_id_reg = 0, p.wg_id_reg = 0x20, p.shared_bytes = 4096, p.nuav = 2, p.bindless = kXsConfigBindlessUav;
     p.pvt_per_fiber = 1024, p.pvt_per_sp = 1u << 20, p.pvt_iova = 0x2000000;
     cs::Dispatch d;
     d.local[0] = 8, d.local[1] = 12, d.local[2] = 2;

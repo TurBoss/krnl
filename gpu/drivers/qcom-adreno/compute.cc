@@ -29,7 +29,9 @@ gpu::pipe::Shader* Driver::shader_create(const gpu::shader::Module& m) {
     if (!s) return fail("no memory"), nullptr;
     const char* err = nullptr;
     uint8_t* cpu = nullptr;
-    if (!ir3::compile(m, ir3::Gen::kA7xx, s->code, &err) || !s->code.words.size() ||
+    if (ir3::compile(m, ir3::Gen::kA7xx, s->code, &err) && s->code.prog.constlen > cs_max_const_vec4(*chip_))
+        err = "too many constants", s->code.words.clear();
+    if (!s->code.words.size() ||
         !space_.take(uint64_t(s->code.words.size()) * 4, s->off, cpu, s->size, true)) {
         usr::destroy(s);
         return fail(err ? err : "no shader memory"), nullptr;

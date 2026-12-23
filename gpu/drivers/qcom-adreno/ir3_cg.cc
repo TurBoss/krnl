@@ -488,7 +488,7 @@ bool Lower::entry() {
     }
     for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
         const S::Io& io = m_.inputs[i];
-        if (io.sem == S::Sem::kGroupId || io.sem == S::Sem::kGlobalId) out_.prog.wg_id_const = kWorkGroupIdReg;
+        if (io.sem == S::Sem::kGroupId || io.sem == S::Sem::kGlobalId) out_.prog.wg_id_reg = kWorkGroupIdReg;
         if (io.sem == S::Sem::kGlobalId) {
             for (uint32_t c = 0; c < 3; ++c) {
                 Opnd v = tmp();

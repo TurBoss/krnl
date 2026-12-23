@@ -29,7 +29,7 @@ struct Program {
     bool early_preamble = false;
     uint32_t constlen = 0; // vec4, multiple of 4
     uint32_t local_id_reg = 0xfc; // register id of gl_LocalInvocationID, 0xfc: none
-    uint32_t wg_id_const = 0xfc;  // const register id of gl_WorkGroupID, 0xfc: none
+    uint32_t wg_id_reg = 0xfc;    // register id of gl_WorkGroupID (a shared register), 0xfc: none
     uint32_t shared_bytes = 0;
     uint32_t ntex = 0, nsamp = 0, nuav = 0;
     uint32_t bindless = 0; // reg::kXsConfigBindless* bits

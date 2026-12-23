@@ -59,7 +59,7 @@ bool emit(usr::Vec<uint32_t>& ib, const Program& p, const Dispatch& d) {
     o.reg(kSpCsConfig, (p.bindless & 0xfu) | kXsConfigEnabled | p.ntex << kXsConfigNtexShift |
                            p.nsamp << kXsConfigNsampShift | p.nuav << kXsConfigNuavShift);
     o.reg(kSpPsWaveCntl, 0);
-    o.reg(kSpCsWieCntl0, p.wg_id_const | kInvalidRegId << 8 | kInvalidRegId << 16 | p.local_id_reg << 24);
+    o.reg(kSpCsWieCntl0, p.wg_id_reg | kInvalidRegId << 8 | kInvalidRegId << 16 | p.local_id_reg << 24);
     o.reg(kSpCsWieCntl1,
           kInvalidRegId | (thread ? kWieCntl1Thread128 : 0) | (p.linear_dispatch ? 0 : kWieCntl1RastOrderTiled));
     o.reg(kSpCsHysteresis, 0);

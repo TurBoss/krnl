@@ -39,5 +39,8 @@ uint32_t gmu_chip_id(const ChipInfo& c);
 
 inline bool a740_family(const ChipInfo& c) { return c.family != Family::kGen1; }
 inline bool a750_family(const ChipInfo& c) { return c.family == Family::kGen3; }
+// Compute const file in vec4: doubled on a7xx, "although this doesn't work on X1-85" (Mesa ir3_compiler.c, which
+// still uses 512 there); 256 on X1-85 until hardware shows otherwise
+inline uint32_t cs_max_const_vec4(const ChipInfo& c) { return c.chip_id == 0x43050c01 ? 256 : 512; }
 
 } // namespace fb::adreno
