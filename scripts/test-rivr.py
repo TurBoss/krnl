@@ -3,9 +3,11 @@
 
 import os
 import re
+import shutil
 import signal
 import socket
 import struct
+import tempfile
 import threading
 import subprocess
 import sys
@@ -54,6 +56,52 @@ def check_ntp(check):
         finally:
             done.set()
             worker.join()
+
+
+def check_rsync(check):
+    # A second rsync in the guest, started as by a remote shell.
+    check(r"""printf 'shift\nexec sh -c "$*"\n' > /ext2/tmp/rsh""")
+    check("seq 1 20000 > /ext2/tmp/seq")
+    check("mkdir -p /ext2/tmp/rs/d")
+    check("cp /ext2/tmp/seq /ext2/tmp/rs/d/seq")
+    remote = "-e 'sh /ext2/tmp/rsh' --rsync-path=/ext2/bin/rsync"
+    for flags in ("-r", "-rz", "-rc"):
+        check(f"rsync {flags} {remote} /ext2/tmp/rs/ host:/ext2/tmp/up")
+        check(f"rsync {flags} {remote} host:/ext2/tmp/up/ /ext2/tmp/down")
+        check("cmp /ext2/tmp/seq /ext2/tmp/down/d/seq")
+        check("rm -r /ext2/tmp/up /ext2/tmp/down")
+
+    # Both directions with the host's rsync, if there is one.
+    if not (rsync := shutil.which("rsync")):
+        print("no rsync on the host: the daemon test is skipped")
+        return
+    with tempfile.TemporaryDirectory(dir="build") as root, socket.socket() as probe:
+        root = os.path.abspath(root)
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        data = os.urandom(200000) + b"text\n" * 50000
+        os.mkdir(f"{root}/files")
+        with open(f"{root}/files/data", "wb") as file:
+            file.write(data)
+        with open(f"{root}/conf", "w") as file:
+            file.write(f"use chroot = no\nlog file = {root}/log\n[files]\npath = {root}/files\nread only = no\n")
+        daemon = subprocess.Popen([rsync, "--daemon", "--no-detach", "--address=127.0.0.1",
+                                   f"--port={port}", f"--config={root}/conf"])
+        try:
+            url = f"rsync://10.0.2.2:{port}/files"
+            check(f"rsync {url}/data /ext2/tmp/data")
+            check(f"rsync -z --stats /ext2/tmp/data {url}/back", rb"files transferred: 1\n")
+            with open(f"{root}/files/back", "rb") as file:
+                if file.read() != data:
+                    raise RuntimeError("rsync: the file sent back differs")
+            with open(f"{root}/files/data", "ab") as file:
+                file.write(b"more\n")
+            check(f"rsync --stats {url}/data /ext2/tmp/data", rb"literal bytes: \d{1,4}\n")
+            check("tail -n 1 /ext2/tmp/data", rb"\nmore\n")
+        finally:
+            daemon.terminate()
+            daemon.wait()
 
 
 def test_guest(command):
@@ -362,6 +410,7 @@ def test_guest(command):
             check("shuf -i 1-3 | sort", rb"1\n2\n3\n")
             check("rsync /ext2/etc/hello.txt /ext2/tmp/copy")
             check("cmp /ext2/etc/hello.txt /ext2/tmp/copy")
+            check_rsync(check)
             check("shred -n 1 -z /ext2/tmp/copy")
             check("xxd -p /ext2/tmp/copy", rb"\n0{54}\n")
             check("strip -o /ext2/tmp/bin /ext2/bin/true")
