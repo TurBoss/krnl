@@ -257,7 +257,7 @@ struct Card {
         if (fmt == (pm3 ? R::kPm3Tex565 : R::kFmt565)) return {{f(11, 5), f(5, 6), f(0, 5), 1.0}};
         if (fmt == (pm3 ? R::kPm3Tex4444 : R::kFmt4444)) return {{f(8, 4), f(4, 4), f(0, 4), f(12, 4)}};
         if (fmt == (pm3 ? R::kPm3Tex5551 : R::kFmt5551)) return {{f(10, 5), f(5, 5), f(0, 5), f(15, 1)}};
-        if (pm3 && fmt == R::kPm3TexB2G3R3) return {{f(5, 3), f(2, 3), f(0, 2), 1.0}};
+        if (fmt == (pm3 ? R::kPm3TexB2G3R3 : R::kFmt332)) return {{f(5, 3), f(2, 3), f(0, 2), 1.0}};
         return {{0, 0, 0, 0}};
     }
     // Texel index on one axis: 0 clamp to the border, 1 repeat, 2 mirrored repeat, 3 clamp to the edge
@@ -327,7 +327,9 @@ struct Card {
         if (!pm3) {
             const uint32_t trm = tag[R::kTextureReadMode], tdf = tag[R::kTextureDataFormat], tmf = tag[R::kTextureMapFormat];
             u.fmt = (tdf & 0xf) | (tdf >> 6 & 1) << 4, u.no_alpha = tdf & R::kTdfNoAlpha;
-            u.cpp = (tmf >> R::kTmfTexelShift & 3) == R::kTexel32 ? 4 : 2;
+            const uint32_t ts = tmf >> R::kTmfTexelShift & 3; // TexelSize: 8, 16, 32 bits
+            if (ts == 3) fail("texel size %u", ts);
+            u.cpp = 1u << ts;
             u.wl = trm >> R::kTrmWidthShift & 15, u.hl = trm >> R::kTrmHeightShift & 15, u.mag_linear = trm & R::kTrmBilinear;
             // the Permedia 2 clamp is to the edge
             const uint32_t sw = trm >> R::kTrmSWrapShift & 3, tw = trm >> R::kTrmTWrapShift & 3;

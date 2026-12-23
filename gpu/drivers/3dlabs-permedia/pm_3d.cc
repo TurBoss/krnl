@@ -44,7 +44,7 @@ constexpr TexFmt kTexFmts[] = {
     {PipeFmt::kB5G6R5Unorm, 2, kFmt565, kPm3Tex565, false},
     {PipeFmt::kB4G4R4A4Unorm, 2, kFmt4444, kPm3Tex4444, true},
     {PipeFmt::kB5G5R5A1Unorm, 2, kFmt5551, kPm3Tex5551, true},
-    {PipeFmt::kB2G3R3Unorm, 1, 0xff, kPm3TexB2G3R3, false},
+    {PipeFmt::kB2G3R3Unorm, 1, kFmt332, kPm3TexB2G3R3, false},
 };
 const TexFmt* tex_fmt(const PmDev* d, PipeFmt f) {
     for (const TexFmt& t : kTexFmts)
@@ -1356,6 +1356,7 @@ uint32_t pm_fmt_caps(FbDev* self, PipeFmt f) {
     const PmDev* d = dev_of(self);
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u; // the CPU reads vertices
     if (tex_fmt(d, f)) c |= abi::kFmtCapFilter;
+    if (tex_fmt(d, f) && pipe::fmt_texture_by_caps(f) && !is_pm3(d)) c |= abi::kFmtCapTexture; // PM2 PRM: RGB 3:3:2 Front; PM3 undocumented
     if (render_fmt(d, f) != ~0u) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
     return depth_fmt(d, f) ? c | abi::kFmtCapRender : c;
 }

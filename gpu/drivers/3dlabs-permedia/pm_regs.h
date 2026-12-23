@@ -90,7 +90,7 @@ constexpr uint32_t kTrmEnable = 1u << 0, kTrmSWrapShift = 1, kTrmTWrapShift = 3,
 constexpr uint32_t kTmfSubpatch = 1u << 17, kTmfTexelShift = 19, kTexel16 = 1, kTexel32 = 2;
 constexpr uint32_t kTdfNoAlpha = 1u << 4, kTdfRgb = 1u << 5;
 constexpr uint32_t tdf_format(uint32_t f) { return (f & 0xfu) | (f & 0x10u) << 2; }
-constexpr uint32_t kFmt8888 = 0, kFmt5551 = 1, kFmt4444 = 2, kFmt565 = 16;
+constexpr uint32_t kFmt8888 = 0, kFmt5551 = 1, kFmt4444 = 2, kFmt332 = 5, kFmt565 = 16; // PM2 PRM table 4.1, RGB order
 constexpr uint32_t kYuvTestAccept = 1u << 1, kYuvTestReject = 2u << 1;
 constexpr uint32_t kAbmEnable = 1u << 0, kAbmOpShift = 1, kAbmNoAlpha = 1u << 12, kAbmRgb = 1u << 13, kAbmRamp = 1u << 14;
 constexpr uint32_t abm_format(uint32_t f) { return (f & 0xfu) << 8 | (f & 0x10u) << 12; }
