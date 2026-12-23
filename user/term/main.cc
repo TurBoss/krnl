@@ -1024,6 +1024,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         // Self-test ANSI/VT100 cursor positioning + SGR green color at row 3, col 1 (y=2*g_font_h, x=0).
         term_write(ring, cfd, dfd, static_cast<uint32_t>(shm_id), shm_buf, width, height, pitch, ts,
                    "\x1b[3;1H\x1b[32mA\x1b[0m");
+        // 0x00RRGGBB of a 32 bpp pixel read from the screen
+        auto screen_rgb = [&](uint32_t px) -> uint32_t {
+            if (screen_fmt == static_cast<uint32_t>(abi::Fmt2d::kXbgr8888)) return (px & 0xff00u) | (px >> 16 & 0xffu) | (px & 0xffu) << 16;
+            if (screen_fmt == static_cast<uint32_t>(abi::Fmt2d::kRgbx8888)) return px >> 8;
+            return px & 0xffffffu;
+        };
         auto cell_has_color = [&](uint32_t y_base, uint32_t want_rgb) -> bool {
             for (uint32_t r = 0; r < g_font_h; ++r) {
                 abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(dfd), 0, 32, 0, 22);
@@ -1034,7 +1040,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
                 if (n >= 32) {
                     for (int i = 0; i < 8; ++i) {
-                        if ((abi::rd_le32(reinterpret_cast<const uint8_t*>(shm_buf + i * 4)) & 0xffffffu) == want_rgb) {
+                        if (screen_rgb(abi::rd_le32(reinterpret_cast<const uint8_t*>(shm_buf + i * 4))) == want_rgb) {
                             return true;
                         }
                     }
@@ -1088,7 +1094,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     int32_t bn = abi::kErrAgain;
                     while (bn == abi::kErrAgain) bn = usr::ring_call(ring, brd);
                     if (flip_ok && bn >= 4 &&
-                        (abi::rd_le32(reinterpret_cast<const uint8_t*>(shm_buf)) & 0xffffffu) == 0x00AABBCCu) {
+                        screen_rgb(abi::rd_le32(reinterpret_cast<const uint8_t*>(shm_buf))) == 0x00AABBCCu) {
                         gem_blit_ok = true;
                     }
                     usr::shm_unmap(ring, gr.shm_id);

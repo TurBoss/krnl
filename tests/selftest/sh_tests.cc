@@ -2059,9 +2059,10 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
 }
 
 // A yield can immediately return on SMP while the new server is still
-// probing hardware on another CPU. Wait for its endpoint to appear.
+// probing hardware on another CPU. Wait for its endpoint to appear: up to a minute, as a slow
+// machine loads the server from its disk first.
 int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t flags) {
-    for (unsigned i = 0; i < 1000; ++i) {
+    for (unsigned i = 0; i < 6000; ++i) {
         const int32_t fd = open_retry(ring, path, flags);
         if (fd != abi::kErrNoEnt) return fd;
         (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 10, 87));
@@ -2134,6 +2135,15 @@ int32_t open_device_when_ready(abi::IoRing& ring, const char* path, uint32_t fla
             usr::close(ring, dfd);
             if (dn >= 4) {
                 px_val = abi::rd_le32(reinterpret_cast<const uint8_t*>(scratch + 64));
+                // the data file holds the pixels of the screen: other channel orders become 0x00RRGGBB
+                auto has = [&](const char* word) {
+                    const size_t n = usr::cstr_len(word);
+                    for (size_t i = 0; i + n <= ctl_len; ++i)
+                        if (!__builtin_memcmp(ctl_info + i, word, n)) return true;
+                    return false;
+                };
+                if (has(" fmt=xbgr8888")) px_val = (px_val & 0xff00u) | (px_val >> 16 & 0xffu) | (px_val & 0xffu) << 16;
+                else if (has(" fmt=rgbx8888")) px_val >>= 8;
                 ok = ((px_val & 0xffffffu) == 0x00112233u && ctl_len > 0 && ctl_info[0] >= '1' && ctl_info[0] <= '9');
             }
         }
