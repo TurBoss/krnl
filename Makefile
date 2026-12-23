@@ -3009,6 +3009,8 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_r300.o \
 	$(USER_DIR)/fb_r300_r300_display.o \
 	$(USER_DIR)/fb_r300_r300_2d.o \
+	$(USER_DIR)/fb_r300_r300_3d.o \
+	$(USER_DIR)/fb_r300_r300_us.o \
 	$(USER_DIR)/fb_juniper.o \
 	$(USER_DIR)/fb_r600.o \
 	$(USER_DIR)/fb_r600_r600_display.o \
@@ -3458,7 +3460,7 @@ $(USER_DIR)/fb_nv1_%.o: gpu/drivers/nv-nv1/%.cc $(NV1_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-R300_HDRS := $(wildcard gpu/drivers/amd-r300/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+R300_HDRS := $(wildcard gpu/drivers/amd-r300/*.h) $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/drivers/common/pm4.h gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/drivers/common/amd_fw.h gpu/drivers/common/firmware.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_r300.o: gpu/drivers/amd-r300/driver.cc $(R300_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@

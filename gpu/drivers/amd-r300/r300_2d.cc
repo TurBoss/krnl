@@ -30,7 +30,7 @@ bool r300_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     r300_emit_reg(d, kRegDpGuiMasterCntl,
         kGmcDstPitchOffCntl | kGmcDst32Bpp | kGmcBrushSolidColor |
         kGmcRop3PatCopy | kGmcClrCmpCntlDis | kGmcAuxClipDis);
-    r300_emit_reg(d, kRegDstPitchOffset, r300_pitch_offset_bpp(d->mc_fb_base, dst_vram_off, pitch_px, 4u));
+    r300_emit_reg(d, kRegDstPitchOffset, r300_pitch_offset_bpp(d->mc_fb_base, dst_vram_off, pitch_px, 4u, x));
     r300_emit_reg(d, kRegDpBrushFrgdClr, rgb & 0x00FFFFFFu);
     r300_emit_reg(d, kRegDpCntl, 3u);
     r300_emit_reg(d, kRegDstYX, (y << 16) | (x & 0xFFFFu));
@@ -64,8 +64,8 @@ bool r300_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, 
         kGmcSrcPitchOffCntl | kGmcDstPitchOffCntl | kGmcDst32Bpp |
         kGmcSrcDatatypeColor | kGmcRop3SrcCopy | kGmcDpSrcSourceMem |
         kGmcClrCmpCntlDis | kGmcAuxClipDis);
-    r300_emit_reg(d, kRegSrcPitchOffset, r300_pitch_offset_bpp(d->mc_fb_base, src_vram_off, pitch_px, 4u));
-    r300_emit_reg(d, kRegDstPitchOffset, r300_pitch_offset_bpp(d->mc_fb_base, dst_vram_off, pitch_px, 4u));
+    r300_emit_reg(d, kRegSrcPitchOffset, r300_pitch_offset_bpp(d->mc_fb_base, src_vram_off, pitch_px, 4u, sx_e));
+    r300_emit_reg(d, kRegDstPitchOffset, r300_pitch_offset_bpp(d->mc_fb_base, dst_vram_off, pitch_px, 4u, dx_e));
     r300_emit_reg(d, kRegDpCntl, dir);
     r300_emit_reg(d, kRegSrcYX, (sy_e << 16) | (sx_e & 0xFFFFu));
     r300_emit_reg(d, kRegDstYX, (dy_e << 16) | (dx_e & 0xFFFFu));
@@ -100,7 +100,7 @@ bool r300_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
         kGmcSrcDatatypeMonoFgBg | kGmcRop3SrcCopy | kGmcDpSrcSourceHost |
         kGmcClrCmpCntlDis | kGmcAuxClipDis);
     w32(d, kRegDpDatatype, r32(d, kRegDpDatatype) | kDpBytePixOrder);
-    w32(d, kRegDstPitchOffset, r300_pitch_offset_bpp(d->mc_fb_base, dst_vram_off, pitch_px, 4u));
+    w32(d, kRegDstPitchOffset, r300_pitch_offset_bpp(d->mc_fb_base, dst_vram_off, pitch_px, 4u, x));
     w32(d, kRegDpSrcFrgdClr, fg_rgb & 0x00FFFFFFu);
     w32(d, kRegDpSrcBkgdClr, bg_rgb & 0x00FFFFFFu);
     w32(d, kRegDpWriteMask, 0xFFFFFFFFu);

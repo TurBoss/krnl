@@ -3,59 +3,61 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "r300_internal.h"
+#include "drivers/common/amd_fw.h"
 
 namespace fb::r300 {
 
 R300Dev g_r300{};
 
 // --- Chipset Classification ---
-const char* r300_classify(uint16_t dev_id, R300Gen* out_gen) {
+// Families (Linux include/drm/drm_pciids.h), vertex shader engines (Mesa r300_chipset.c:44-130), CP microcode
+// (Linux r100.c:1042-1078)
+namespace {
+constexpr R300Chip kChips[] = {
+    {"amd-r300", R300Family::kR300, R300Gen::kR300, 4, "R300"},   {"amd-r350", R300Family::kR350, R300Gen::kR300, 4, "R300"},
+    {"amd-rv350", R300Family::kRV350, R300Gen::kR300, 2, "R300"}, {"amd-rv380", R300Family::kRV380, R300Gen::kR300, 2, "R300"},
+    {"amd-rs480", R300Family::kRS480, R300Gen::kR300, 0, "R300"}, {"amd-r420", R300Family::kR420, R300Gen::kR400, 6, "R420"},
+    {"amd-r423", R300Family::kR423, R300Gen::kR400, 6, "R420"},   {"amd-rv410", R300Family::kRV410, R300Gen::kR400, 6, "R420"},
+    {"amd-rv515", R300Family::kRV515, R300Gen::kR500, 2, "R520"}, {"amd-r520", R300Family::kR520, R300Gen::kR500, 8, "R520"},
+    {"amd-rv530", R300Family::kRV530, R300Gen::kR500, 5, "R520"}, {"amd-rv560", R300Family::kRV560, R300Gen::kR500, 8, "R520"},
+    {"amd-rv570", R300Family::kRV570, R300Gen::kR500, 8, "R520"}, {"amd-r580", R300Family::kR580, R300Gen::kR500, 8, "R520"},
+};
+} // namespace
+
+const R300Chip& r300_chip_of(R300Family f) { return kChips[static_cast<uint32_t>(f)]; }
+
+const R300Chip& r300_chip(uint16_t dev_id) {
     switch (dev_id) {
-        // R300 (Radeon 9500 / 9700)
-        case 0x4144u: case 0x4145u: case 0x4146u: case 0x4147u:
-        case 0x4E44u: case 0x4E45u: case 0x4E46u: case 0x4E47u:
-            *out_gen = R300Gen::kR300; return "amd-r300";
-        // R350 / R360 (Radeon 9800 / 9800 Pro / 9800 XT)
-        case 0x4148u: case 0x4E48u: case 0x4E49u: case 0x4E4Au: case 0x4E4Bu:
-            *out_gen = R300Gen::kR300; return "amd-r350";
-        // RV350 / RV360 (Radeon 9550 / 9600 / Mobility 9600/9700)
-        case 0x4150u: case 0x4151u: case 0x4152u: case 0x4153u:
-        case 0x4E50u: case 0x4E54u:
-            *out_gen = R300Gen::kR300; return "amd-rv350";
-        // RV370 / RV380 (Radeon X300 / X550 / X600)
-        case 0x3E50u: case 0x5460u: case 0x5B60u: case 0x5B62u: case 0x5B63u:
-            *out_gen = R300Gen::kR300; return "amd-rv370";
-
-        // R420 / R423 / R430 / R480 (Radeon X800 / X850)
-        case 0x4A48u: case 0x4A49u: case 0x4A4Au: case 0x4A4Bu: case 0x4A4Cu: case 0x4A50u:
-        case 0x5548u: case 0x5549u: case 0x554Au: case 0x554Bu: case 0x554Du: case 0x554Fu:
-        case 0x5D4Du: case 0x5D4Fu: case 0x5D52u:
-            *out_gen = R300Gen::kR400; return "amd-r420";
-        // RV410 (Radeon X700)
-        case 0x5653u: case 0x5E4Bu: case 0x5E4Cu: case 0x5E4Du:
-            *out_gen = R300Gen::kR400; return "amd-rv410";
-        // RS480 / RS482 (Radeon Xpress 200)
-        case 0x5954u: case 0x5974u:
-            *out_gen = R300Gen::kR400; return "amd-rs480";
-
-        // RV515 / RV516 (Radeon X1300 / X1550)
-        case 0x7142u: case 0x7146u: case 0x7147u: case 0x7149u: case 0x7183u:
-            *out_gen = R300Gen::kR500; return "amd-rv515";
-        // R520 (Radeon X1800)
-        case 0x7100u: case 0x7109u: case 0x710Au:
-            *out_gen = R300Gen::kR500; return "amd-r520";
-        // RV530 (Radeon X1600 / X1650)
-        case 0x71C0u: case 0x71C2u: case 0x71C5u: case 0x71C6u:
-            *out_gen = R300Gen::kR500; return "amd-rv530";
-        // RV560 / RV570 (Radeon X1650 XT / X1950 Pro / GT)
-        case 0x7280u: case 0x7288u: case 0x7291u:
-            *out_gen = R300Gen::kR500; return "amd-rv570";
-        // R580 (Radeon X1900 / X1950 XT / XTX)
-        case 0x7240u: case 0x7244u: case 0x7249u: case 0x724Bu:
-            *out_gen = R300Gen::kR500; return "amd-r580";
-
-        default:
-            *out_gen = R300Gen::kR300; return "amd-r300";
+    case 0x4144u: case 0x4145u: case 0x4146u: case 0x4147u: case 0x4E44u: case 0x4E45u: case 0x4E46u: case 0x4E47u:
+        return r300_chip_of(R300Family::kR300);
+    case 0x4148u: case 0x4E48u: case 0x4E49u: case 0x4E4Au: case 0x4E4Bu:
+        return r300_chip_of(R300Family::kR350);
+    case 0x4150u: case 0x4151u: case 0x4152u: case 0x4153u: case 0x4E50u: case 0x4E54u:
+        return r300_chip_of(R300Family::kRV350);
+    case 0x3E50u: case 0x5460u: case 0x5B60u: case 0x5B62u: case 0x5B63u:
+        return r300_chip_of(R300Family::kRV380);
+    case 0x4A48u: case 0x4A49u: case 0x4A4Au: case 0x4A4Bu: case 0x4A4Cu: case 0x4A50u:
+        return r300_chip_of(R300Family::kR420);
+    case 0x5548u: case 0x5549u: case 0x554Au: case 0x554Bu: case 0x554Du: case 0x554Fu: case 0x5D4Du: case 0x5D4Fu: case 0x5D52u:
+        return r300_chip_of(R300Family::kR423);
+    case 0x5653u: case 0x5E4Bu: case 0x5E4Cu: case 0x5E4Du:
+        return r300_chip_of(R300Family::kRV410);
+    case 0x5954u: case 0x5974u:
+        return r300_chip_of(R300Family::kRS480);
+    case 0x7142u: case 0x7146u: case 0x7147u: case 0x7149u: case 0x7183u:
+        return r300_chip_of(R300Family::kRV515);
+    case 0x7100u: case 0x7109u: case 0x710Au:
+        return r300_chip_of(R300Family::kR520);
+    case 0x71C0u: case 0x71C2u: case 0x71C5u: case 0x71C6u:
+        return r300_chip_of(R300Family::kRV530);
+    case 0x7291u:
+        return r300_chip_of(R300Family::kRV560);
+    case 0x7280u: case 0x7288u:
+        return r300_chip_of(R300Family::kRV570);
+    case 0x7240u: case 0x7244u: case 0x7249u: case 0x724Bu:
+        return r300_chip_of(R300Family::kR580);
+    default:
+        return r300_chip_of(R300Family::kR300);
     }
 }
 
@@ -71,13 +73,14 @@ void r300_flush_caches_mmio(R300Dev* d) {
     for (uint32_t spin = 0; spin < 10000u; ++spin) {
         if ((r32(d, kRegRb2dDstCacheCtl) & kDstCacheBusy) == 0u) break;
     }
-    w32(d, kRegRb3dDstCacheCtl, kDstCacheFlushAll);
+    w32(d, kRegRb3dDstCacheCtlstat, kDstCacheFlushAll);
     for (uint32_t spin = 0; spin < 10000u; ++spin) {
-        if ((r32(d, kRegRb3dDstCacheCtl) & kDstCacheBusy) == 0u) break;
+        if ((r32(d, kRegRb3dDstCacheCtlstat) & kDstCacheBusy) == 0u) break;
     }
-    w32(d, kRegZbZCacheCtl, kZCacheFlushAll);
+    w32(d, kRegZbZcacheCtlstat, kZCacheFlushAll);
 }
 
+// The read pointer comes from the register: RB_NO_UPDATE keeps the CP from writing memory without a GART mapping
 bool r300_cp_flush(R300Dev* d) {
     if (!d->cp_enabled || d->cp_pending == 0u) return true;
     const bool use_irq = (d->irq_claimed && d->ring != nullptr);
@@ -90,12 +93,9 @@ bool r300_cp_flush(R300Dev* d) {
     r300_mb();
     w32(d, kRegCpRbWptr, d->cp_wptr);
 
-    auto* rptr_wb = reinterpret_cast<volatile uint32_t*>(d->wb_va);
     const uint32_t fast_spins = use_irq ? 64u : 200000u;
     for (uint32_t spin = 0; spin < fast_spins; ++spin) {
-        r300_mb();
-        const uint32_t wb_cur = abi::le32_to_cpu(*rptr_wb) & kRingMaskDw;
-        if (wb_cur == d->cp_wptr || (r32(d, kRegCpRbRptr) & kRingMaskDw) == d->cp_wptr) {
+        if ((r32(d, kRegCpRbRptr) & kRingMaskDw) == d->cp_wptr) {
             if (use_irq && (r32(d, kRegGenIntStatus) & kGenIntSwTest) != 0u) {
                 w32(d, kRegGenIntStatus, kGenIntSwTest);
             }
@@ -110,9 +110,7 @@ bool r300_cp_flush(R300Dev* d) {
             if ((r32(d, kRegGenIntStatus) & kGenIntSwTest) != 0u) {
                 w32(d, kRegGenIntStatus, kGenIntSwTest);
             }
-            r300_mb();
-            const uint32_t wb_cur = abi::le32_to_cpu(*rptr_wb) & kRingMaskDw;
-            if (wb_cur == d->cp_wptr || (r32(d, kRegCpRbRptr) & kRingMaskDw) == d->cp_wptr) {
+            if ((r32(d, kRegCpRbRptr) & kRingMaskDw) == d->cp_wptr) {
                 d->cp_pending = 0u;
                 return true;
             }
@@ -167,39 +165,97 @@ void r300_emit_reg_seq(R300Dev* d, uintptr_t reg, const uint32_t* vals, uint32_t
     for (uint32_t i = 0; i < count; ++i) r300_cp_push(d, vals[i]);
 }
 
+// Microcode pairs of big-endian words (Linux r100.c:1124-1144)
+bool r300_cp_load(R300Dev* d, const uint8_t* fw, size_t len) {
+    if (!fw || len < 8u || (len & 7u)) return false;
+    r300_wait_idle_mmio(d);
+    w32(d, kRegCpMeRamAddr, 0u);
+    for (size_t i = 0; i < len; i += 8u) {
+        w32(d, kRegCpMeRamDataH, abi::rd_be32(fw + i));
+        w32(d, kRegCpMeRamDataL, abi::rd_be32(fw + i + 4u));
+    }
+    d->cp_ucode_loaded = true;
+    return true;
+}
+
+// Ring in the reserved VRAM tail (Linux r100.c:1146-1245)
 void r300_cp_init(R300Dev* d) {
-    if (!d->cp_ucode_loaded || d->ring_va == 0 || d->wb_va == 0) {
+    if (!d->cp_ucode_loaded || d->ring_va == 0) {
         d->cp_enabled = false;
         return;
     }
     auto* rb = reinterpret_cast<volatile uint32_t*>(d->ring_va);
     for (uint32_t i = 0; i < kRingDwords; ++i) rb[i] = abi::cpu_to_le32(pm4_type2());
-    *reinterpret_cast<volatile uint32_t*>(d->wb_va) = 0u;
     r300_mb();
 
     d->cp_wptr = 0u;
     d->cp_pending = 0u;
 
-    const uint32_t rb_mc = d->mc_fb_base + d->ring_vram_off;
-    w32(d, kRegCpRbBase, rb_mc);
-    // CP_RB_CNTL: RB_BUFSZ = log2(8192 dwords) - 1 = 12 (32 KiB)
-    w32(d, kRegCpRbCntl, 12u);
-    w32(d, kRegCpRbRptrAddr, d->wb_mc);
+    const uint32_t cntl = kRbBufSz | kRbBlkSz | kRbMaxFetch | kRbNoUpdate;
+    w32(d, kRegCpRbWptrDelay, 64u);
+    w32(d, kRegCpRbCntl, cntl);
+    w32(d, kRegCpRbBase, d->mc_fb_base + d->ring_vram_off);
+    w32(d, kRegCpRbCntl, cntl | kRbRptrWrEna);
+    w32(d, kRegCpRbRptrWr, 0u);
     w32(d, kRegCpRbWptr, 0u);
-
-    const uint32_t csq = r32(d, kRegCpCsqCntl);
-    if (csq != 0u && csq != 0xFFFFFFFFu) {
-        d->cp_csq_cntl = csq;
-    } else {
-        d->cp_csq_cntl = (1u << 28); // CSQ_PRIBM_INDBM
-        w32(d, kRegCpCsqCntl, d->cp_csq_cntl);
-    }
+    w32(d, kRegCpRbCntl, cntl);
+    w32(d, kRegCpCsqMode, 80u | 16u << 8);
+    w32(d, kRegCpRbWptrDelay, 0u);
+    w32(d, kRegCpCsqMode, 0x4d4du);
+    d->cp_csq_cntl = kCsqPribmIndbm;
+    w32(d, kRegCpCsqCntl, d->cp_csq_cntl);
 
     if (d->irq_claimed) {
         w32(d, kRegGenIntStatus, kGenIntSwTest);
         w32(d, kRegGenIntCntl, kGenIntSwEn);
     }
     d->cp_enabled = true;
+}
+
+// Raster pipes and their tiles (Linux r300.c:362-400, r420.c:90-160)
+void r300_gpu_init(R300Dev* d) {
+    const R300Family f = d->chip->family;
+    if (d->gen == R300Gen::kR300) {
+        d->gb_pipes = (f == R300Family::kR300 && d->device_id != 0x4144u) || (f == R300Family::kR350 && d->device_id != 0x4148u) ? 2u : 1u;
+    } else {
+        w32(d, kRegGaEnhance, 0xfu);
+        r300_wait_idle_mmio(d);
+        d->gb_pipes = ((r32(d, kRegGbPipeSelect) >> 12) & 3u) + 1u;
+        if (d->device_id == 0x5e4cu || d->device_id == 0x5e4fu) d->gb_pipes = 1u;
+        w32(d, kRegSuRegDest, (1u << d->gb_pipes) - 1u);
+    }
+    constexpr uint32_t kPipeField[5] = {0, 0, 3, 6, 7};
+    d->tile_config = kTileEnable | kTileSize16 | kTileSubpixel16 | kPipeField[d->gb_pipes < 5u ? d->gb_pipes : 4u] << 1;
+    w32(d, kRegGbTileConfig, d->tile_config);
+    r300_wait_idle_mmio(d);
+    w32(d, kRegDstPipeConfig, r32(d, kRegDstPipeConfig) | kPipeAutoConfig);
+    w32(d, kRegRb2dDstCacheMode, r32(d, kRegRb2dDstCacheMode) | kDcAutoflush | kDcDisableIgnorePe);
+}
+
+// Engine state before the first 3D work (Linux r300.c:246-338)
+void r300_ring_start(R300Dev* d) {
+    r300_emit_reg(d, kRegIsyncCntl, kIsyncAnyIdle2d | kIsyncAnyIdle3d | kIsyncWaitIdleGui | kIsyncCpscratchIdleGui);
+    r300_emit_reg(d, kRegGbTileConfig, d->tile_config);
+    r300_emit_reg(d, kRegWaitUntil, kWaitUntil2dIdleClean | kWaitUntil3dIdleClean);
+    r300_emit_reg(d, kRegDstPipeConfig, kPipeAutoConfig);
+    r300_emit_reg(d, kRegGbSelect, 0u);
+    r300_emit_reg(d, kRegGbEnable, 0u);
+    if (d->is_r500) {
+        r300_emit_reg(d, kRegSuRegDest, (1u << d->gb_pipes) - 1u);
+        r300_emit_reg(d, kRegVapIndexOffset, 0u);
+    }
+    r300_emit_reg(d, kRegRb3dDstCacheCtlstat, kDcFlushFree);
+    r300_emit_reg(d, kRegZbZcacheCtlstat, kZcFlushFree);
+    r300_emit_reg(d, kRegWaitUntil, kWaitUntil2dIdleClean | kWaitUntil3dIdleClean);
+    r300_emit_reg(d, kRegGbAaConfig, 0u);
+    r300_emit_reg(d, kRegRb3dDstCacheCtlstat, kDcFlushFree);
+    r300_emit_reg(d, kRegZbZcacheCtlstat, kZcFlushFree);
+    r300_emit_reg(d, kRegGbMsPos0, kMsPosCentre0);
+    r300_emit_reg(d, kRegGbMsPos1, kMsPosCentre1);
+    r300_emit_reg(d, kRegGaEnhance, kGaDeadlockCntl | kGaFastsync);
+    r300_emit_reg(d, kRegGaPolyMode, 0u);
+    r300_emit_reg(d, kRegGaRoundMode, kGaRoundNearest);
+    (void)r300_cp_flush(d);
 }
 
 void r300_engine_reset(R300Dev* d) {
@@ -250,8 +306,8 @@ void r300_sync_3d_to_2d(R300Dev* d) {
     if (d->cp_3d_dirty) {
         d->cp_3d_dirty = false;
         r300_emit_reg(d, kRegWaitUntil, 1u << 17); // WAIT_3D_IDLECLEAN
-        r300_emit_reg(d, kRegRb3dDstCacheCtl, kDstCacheFlushAll);
-        r300_emit_reg(d, kRegZbZCacheCtl, kZCacheFlushAll);
+        r300_emit_reg(d, kRegRb3dDstCacheCtlstat, kDstCacheFlushAll);
+        r300_emit_reg(d, kRegZbZcacheCtlstat, kZCacheFlushAll);
     }
 }
 
@@ -263,6 +319,7 @@ void r300_sync_2d_to_3d(R300Dev* d) {
     }
 }
 
+// Idle engines, caches written back and no old data in the read buffer of the host data path (Linux r100.c:858-865)
 void r300_hw_wait_idle(FbDev* self) {
     auto* d = reinterpret_cast<R300Dev*>(self);
     r300_sync_3d_to_2d(d);
@@ -270,6 +327,9 @@ void r300_hw_wait_idle(FbDev* self) {
         (void)r300_cp_flush(d);
     }
     r300_wait_idle_mmio(d);
+    const uint32_t hdp = r32(d, kRegHostPathCntl);
+    w32(d, kRegHostPathCntl, hdp | kHdpReadInvalidate);
+    w32(d, kRegHostPathCntl, hdp & ~kHdpReadInvalidate);
 }
 
 } // namespace fb::r300
@@ -288,8 +348,10 @@ FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.device_id = pinfo.device;
     d.irq       = pinfo.irq;
 
-    const char* name = r300_classify(pinfo.device, &d.gen);
+    d.chip    = &r300_chip(pinfo.device);
+    d.gen     = d.chip->gen;
     d.is_r500 = (d.gen == R300Gen::kR500);
+    const char* name = d.chip->name;
 
     // Read GPU MC VRAM base address (fallback to BAR0)
     uint32_t fb_loc = 0u;
@@ -317,7 +379,7 @@ FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.name        = name;
     d.base.hw_present  = true;
     d.base.hw_2d_accel = true;
-    d.base.hw_3d_accel = false; // no pipe or draw_tris path yet
+    d.base.hw_3d_accel = false; // set once the CP runs
     d.base.hw_cursor   = true;
     d.base.pixels      = reinterpret_cast<volatile uint32_t*>(vram_va);
     d.base.vram_bytes  = tail_base;
@@ -343,21 +405,23 @@ FbDev* probe_amd_r300_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
 
-    // Allocate DMA page for CP RPTR writeback (fallback to VRAM tail scratch)
-    uint64_t dma_pa = 0, dma_va = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, kDmaWbBytes, 0, 143);
-    dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-    dma_sqe.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
-    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_va != 0 && dma_pa + kDmaWbBytes <= 0x100000000ULL) {
-        d.wb_va = static_cast<uintptr_t>(dma_va);
-        d.wb_mc = static_cast<uint32_t>(dma_pa);
-    } else {
-        d.wb_va = vram_va + tail_base + kWbFallbackRel;
-        d.wb_mc = d.mc_fb_base + tail_base + kWbFallbackRel;
-    }
-
     r300_init_2d(&d);
+    {
+        amd::FirmwareReader reader(ring);
+        uint8_t* fw = nullptr;
+        size_t fw_len = 0;
+        bool legacy = false;
+        if (reader.load(d.chip->fw, "cp", &fw, &fw_len, &legacy)) {
+            (void)r300_cp_load(&d, fw, fw_len);
+            usr::free(fw);
+        }
+    }
+    r300_gpu_init(&d);
     r300_cp_init(&d);
+    if (d.cp_enabled) {
+        r300_ring_start(&d);
+        d.base.hw_3d_accel = r300_init_pipe(&d);
+    }
     (void)r300_probe_edid(&d);
 
     // Adopt active BIOS VBE / UEFI GOP 32bpp mode if already configured

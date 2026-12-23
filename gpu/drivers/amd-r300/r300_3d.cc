@@ -1,0 +1,627 @@
+// amd-r300: PipeLevel::kFixed: triangles of the shared T&L layer, clears, textures, blits and tiled colour buffers
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "r300_internal.h"
+#include "drivers/amd-r300/r300_state.h"
+
+namespace fb::r300 {
+
+// What the card has of the draw state and the fragment program
+struct R300Pipe {
+    Regs has;
+    bool valid = false;
+    us::Program prog;
+    us::R300Code r300_code;
+    gpu::Vec<uint32_t> words, upload, loaded; // R500 instruction words; packets of the program, those the card has
+};
+
+namespace {
+
+R300Pipe g_pipe;
+constexpr uint32_t kCpuSurface = 0; // HDP surface of the CPU's views
+constexpr uint32_t kChunkDwords = 4096;
+
+uint32_t max_dim(const R300Dev* d) { return d->is_r500 ? 4096u : 2048u; }
+bool rv350_mode(const R300Dev* d) { return d->chip->family != R300Family::kR300; }
+bool r400_up(const R300Dev* d) { return d->gen != R300Gen::kR300; }
+Layout layout_of(const R300Dev* d, const pipe::Texture& t) { return Layout(t, rv350_mode(d)); }
+
+// --- Targets ---
+
+struct Target {
+    uint32_t off = 0, pitch = 0; // bytes into video memory, of a row
+    bool macro = false, micro = false;
+};
+
+pipe::Texture texture_of(const pipe::Surface& s) {
+    pipe::Texture t;
+    t.fmt = s.fmt, t.target = s.target, t.width = s.tex_width, t.height = s.tex_height, t.depth = s.depth, t.levels = s.levels;
+    t.driver_layout = true;
+    return t;
+}
+
+bool target_of(const R300Dev* d, const pipe::Surface& s, Target& t) {
+    const uint32_t cpp = pipe::fmt_info(s.fmt).bytes;
+    t = {};
+    t.off = static_cast<uint32_t>(s.mem.vram);
+    if (s.driver_zs || s.tiling) {
+        if (s.tiling && s.tiling != kTilingMacroMicro) return false;
+        t.pitch = s.pitch, t.macro = t.micro = true;
+    } else if (s.pitch) {
+        t.pitch = s.pitch;
+    } else {
+        const pipe::Texture tex = texture_of(s);
+        const Layout l = layout_of(d, tex);
+        t.off += l.offset(s.level) + s.layer * l.face_size(s.level), t.pitch = l.pitch(s.level);
+        t.macro = l.macro(s.level), t.micro = l.tiled_micro(s.level);
+    }
+    const bool depth = depth_fmt(s.fmt);
+    return !(t.off & 31u) && !(t.pitch % cpp) && !(t.pitch / cpp % (depth ? 4u : 2u)) && s.width <= max_dim(d) && s.height <= max_dim(d) &&
+           uint64_t{t.off} + uint64_t{t.pitch} * s.height <= d->base.vram_bytes;
+}
+
+// Colour and depth targets; without a colour buffer the depth buffer is in its place with no channels written
+bool target_regs(const R300Dev* d, const pipe::Surface& color, const pipe::Surface& zs, Regs& r) {
+    Target t;
+    if (zs.valid()) {
+        if (!target_of(d, zs, t)) return pipe_decline(d->base, "draw: depth buffer", zs.width);
+        r[kDepthOffset] = d->mc_fb_base + t.off;
+        r[kDepthPitch] = t.pitch / pipe::fmt_info(zs.fmt).bytes | (t.macro ? kZbMacro : 0u) | (t.micro ? kZbMicro : 0u);
+        r[kZbFormat] = zs.fmt == PipeFmt::kZ24UnormS8Uint ? kZbZ24S8 : kZbZ16;
+    }
+    uint32_t format = zs.fmt == PipeFmt::kZ16Unorm ? kCb565 : kCb8888, cpp = pipe::fmt_info(zs.fmt).bytes;
+    if (color.valid()) {
+        format = cb_format(color.fmt), cpp = pipe::fmt_info(color.fmt).bytes;
+        if (!format) return pipe_decline(d->base, "draw: colour format", static_cast<uint32_t>(color.fmt));
+        if (!target_of(d, color, t)) return pipe_decline(d->base, "draw: colour buffer", color.width);
+    }
+    r[kColorOffset] = d->mc_fb_base + t.off;
+    r[kColorPitch] = t.pitch / cpp | (t.macro ? kColorTile : 0u) | (t.micro ? kColorMicroTile : 0u) | format << 21;
+    return true;
+}
+
+void scissor_regs(const R300Dev* d, const pipe::Rect& c, Regs& r) {
+    const uint32_t o = d->is_r500 ? 0u : kScOffsetR300;
+    r[kScissor0] = (c.x + o) | (c.y + o) << 13;
+    r[kScissor1] = (c.x + c.w - 1u + o) | (c.y + c.h - 1u + o) << 13;
+}
+
+// --- Vertices, rasterizer and fragment program ---
+
+// The vertex: position and 1/w, colour, the secondary colour with the fog factor if `spec`, then s, t, r, q per unit
+uint32_t vertex_regs(const R300Dev* d, uint32_t ntex, bool spec, Regs& r) {
+    uint32_t elems[2 + 1 + kUnits], locs[2 + 1 + kUnits], n = 0;
+    elems[n] = kPscFloat4, locs[n++] = kGaPos;
+    elems[n] = kPscD3dColor, locs[n++] = kGaColor0;
+    if (spec) elems[n] = kPscD3dColor, locs[n++] = kGaColor0 + 1u;
+    for (uint32_t k = 0; k < ntex; ++k) elems[n] = kPscFloat4, locs[n++] = kGaTex0 + k;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t w = psc(elems[i], locs[i], i + 1u == n);
+        r[kPsc0 + i / 2u] |= w << (i & 1u ? 16 : 0);
+        r[kPscExt0 + i / 2u] |= kPscExtXyzw << (i & 1u ? 16 : 0);
+    }
+    r[kVtxStateCntl] = 0x5555u; // user colour 0 for all colours, UNVERIFIED: Mesa r300_state_derived.c:328-331
+    r[kVsmVtxAssm] = 1u | 4u | ((1u << ntex) - 1u) << 10;
+    r[kOutVtxFmt0] = kOutPos | kOutColor0 | (spec ? kOutColor0 << 1 : 0u);
+    for (uint32_t k = 0; k < ntex; ++k) r[kOutVtxFmt1] |= 4u << 3 * k;
+    const uint32_t dwords = 4u + 1u + (spec ? 1u : 0u) + 4u * ntex;
+    r[kVtxSize] = dwords;
+    // rasterizer: colours to t0 and t1, the coordinates of unit u to t2 + u
+    const uint32_t ncol = spec ? 2u : 1u, count = ntex > ncol ? ntex : ncol;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t ip = 0;
+        if (d->is_r500) {
+            if (i < ntex) ip |= 4u * i | (4u * i + 1u) << 6 | (4u * i + 2u) << 12 | (4u * i + 3u) << 18;
+            if (i < ncol) ip |= i << 24;
+        } else {
+            if (i < ntex) ip |= 4u * i | 0u << 13 | 1u << 16 | 2u << 19 | 3u << 22;
+            if (i < ncol) ip |= i << 6;
+        }
+        r[kRsIp0 + i] = ip;
+    }
+    r[kRsCount] = rs_count(4u * ntex, ncol);
+    r[kRsInstCount] = count - 1u;
+    return dwords;
+}
+
+// RS_INST of the rasterizer slots: texture slot k to register `tex_reg[k]`, colour i to register i
+void rs_inst(const R300Dev* d, uint32_t ntex, const uint32_t* tex_reg, bool spec, Regs& r) {
+    const uint32_t ncol = spec ? 2u : 1u, count = ntex > ncol ? ntex : ncol;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t inst = 0;
+        if (d->is_r500) {
+            if (i < ntex) inst |= i | 1u << 4 | tex_reg[i] << 5;
+            if (i < ncol) inst |= i << 12 | 1u << 16 | i << 18;
+        } else {
+            if (i < ntex) inst |= i | 1u << 3 | tex_reg[i] << 6;
+            if (i < ncol) inst |= i << 11 | 1u << 14 | i << 17;
+        }
+        r[kRsInst0 + i] = inst;
+    }
+}
+
+// Program registers and the packets of its code and constants
+bool program_regs(R300Dev* d, const us::Program& p, Regs& r) {
+    R300Pipe& g = *d->pipe;
+    gpu::Vec<uint32_t>& u = g.upload;
+    u.clear();
+    bool ok = true;
+    auto put = [&](uint32_t v) { ok &= u.push(v); };
+    const uint32_t nconst = static_cast<uint32_t>(p.consts.size() / 4u), ntex = static_cast<uint32_t>(p.tex.size());
+    r[kUsPixsize] = p.temps ? p.temps - 1u : 0u;
+    r[kUsOutFmt0] = us_out_fmt(PipeFmt::kB8G8R8A8Unorm);
+    for (uint32_t i = 1; i < 4; ++i) r[kUsOutFmt0 + i] = 15u;
+    if (d->is_r500) {
+        if (!us::encode_r500(p, g.words)) return pipe_decline(d->base, "draw: fragment program", static_cast<uint32_t>(p.alu.size()));
+        const uint32_t n = static_cast<uint32_t>(g.words.size() / 6u);
+        r[kUsConfig] = 0, r[kR500CodeAddr] = (n - 1u) << 16, r[kR500CodeRange] = (n - 1u) << 16, r[kR500CodeOffset] = 0, r[kR500FcCtrl] = 0;
+        put(pm4_type0(kRegGaUsVectorIndex, 1u)), put(0u);
+        put(pm4_type0(kRegGaUsVectorData, n * 6u) | 1u << 15);
+        for (size_t i = 0; i < g.words.size(); ++i) put(g.words[i]);
+        if (nconst) {
+            put(pm4_type0(kRegGaUsVectorIndex, 1u)), put(kUsVectorConst);
+            put(pm4_type0(kRegGaUsVectorData, nconst * 4u) | 1u << 15);
+            for (size_t i = 0; i < p.consts.size(); ++i) put(fm::bits(p.consts[i]));
+        }
+        return ok || pipe_decline(d->base, "draw: out of memory");
+    }
+    us::R300Code& c = g.r300_code;
+    if (!us::encode_r300(p, c)) return pipe_decline(d->base, "draw: fragment program", static_cast<uint32_t>(p.alu.size()));
+    r[kUsConfig] = ntex ? 1u << 3 : 0u;
+    r[kUsCodeOffset] = (c.nalu - 1u) << 6 | (ntex ? ntex - 1u : 0u) << 18;
+    r[kUsCodeAddr0] = r[kUsCodeAddr0 + 1] = r[kUsCodeAddr0 + 2] = 0;
+    r[kUsCodeAddr0 + 3] = (c.nalu - 1u) << 6 | (ntex ? ntex - 1u : 0u) << 17 | 1u << 22;
+    auto burst = [&](uintptr_t reg, const uint32_t* v, uint32_t n) {
+        if (!n) return;
+        put(pm4_type0(static_cast<uint32_t>(reg), n));
+        for (uint32_t i = 0; i < n; ++i) put(v[i]);
+    };
+    burst(kRegR300UsTexInst0, c.tex, c.ntex);
+    burst(kRegR300UsRgbAddr0, c.rgb_addr, c.nalu), burst(kRegR300UsAlphaAddr0, c.alpha_addr, c.nalu);
+    burst(kRegR300UsRgbInst0, c.rgb_inst, c.nalu), burst(kRegR300UsAlphaInst0, c.alpha_inst, c.nalu);
+    if (nconst) {
+        put(pm4_type0(kRegR300UsConst0, nconst * 4u));
+        for (size_t i = 0; i < p.consts.size(); ++i) put(us::float24(p.consts[i]));
+    }
+    return ok || pipe_decline(d->base, "draw: out of memory");
+}
+
+// --- Fragments ---
+
+void fragment_regs(const R300Dev* d, const pipe::State& st, bool color, Regs& r) {
+    const pipe::Blend& b = st.blend[0];
+    const PipeFmt cf = color ? st.color[0].fmt : PipeFmt::kNone;
+    const bool dst_alpha = cf == PipeFmt::kB8G8R8A8Unorm || cf == PipeFmt::kB5G5R5A1Unorm || cf == PipeFmt::kB4G4R4A4Unorm;
+    if (color && b.logic) {
+        r[kRopCntl] = kRopEnable | logic_rop(b.logic_op) << 8;
+    } else if (color && b.enable) {
+        const bool sep = b.src_a != b.src_rgb || b.dst_a != b.dst_rgb || b.eq_a != b.eq_rgb;
+        r[kBlendCntl] = kBlendEnable | kBlendReadEnable | (sep ? kBlendSepAlpha : 0u) | blend_word(b.src_rgb, b.dst_rgb, b.eq_rgb, dst_alpha);
+        r[kAblendCntl] = blend_word(b.src_a, b.dst_a, b.eq_a, dst_alpha);
+    }
+    const uint32_t m = color ? b.color_mask : 0u;
+    r[kChannelMask] = (m & 1u) << 2 | (m & 2u) | (m & 4u) >> 2 | (m & 8u);
+    const float* k = st.blend_color;
+    r[kConstColor] = pack_constant(k);
+    auto fix10 = [](float v) { return static_cast<uint32_t>(fm::iround(fm::clamp(v, 0.0f, 1.0f) * 1023.0f)); };
+    r[kConstAr] = fix10(k[0]) | fix10(k[3]) << 16, r[kConstGb] = fix10(k[2]) | fix10(k[1]) << 16;
+    // depth and stencil
+    const bool z24 = st.zs.fmt == PipeFmt::kZ24UnormS8Uint;
+    r[kZsCntl] = 7u | 7u << 3;
+    if (st.zs.valid() && st.ds.depth_test)
+        r[kZbCntl] = kZbZ | (st.ds.depth_write ? kZbZWrite : 0u), r[kZsCntl] = compare_zs(st.ds.depth_func) | 7u << 3;
+    if (z24 && st.ds.stencil) {
+        const pipe::Stencil &s = st.ds.front, &bk = st.ds.back;
+        if (s.func != bk.func || s.fail != bk.fail || s.zfail != bk.zfail || s.zpass != bk.zpass || s.ref != bk.ref || s.mask != bk.mask ||
+            s.writemask != bk.writemask)
+            note(&d->base, "two-sided stencil");
+        auto op = [](abi::PipeStencilOp o) { return static_cast<uint32_t>(o) & 7u; };
+        r[kZbCntl] |= kZbStencil;
+        r[kZsCntl] = (r[kZsCntl] & 7u) | compare_zs(s.func) << 3 | op(s.fail) << 6 | op(s.zpass) << 9 | op(s.zfail) << 12;
+        r[kStencilRef] = s.ref | uint32_t{s.mask} << 8 | uint32_t{s.writemask} << 16;
+    }
+    const pipe::Fixed& ff = *st.ff;
+    if (ff.alpha_func != abi::PipeCompare::kAlways)
+        r[kFgAlphaFunc] = unorm8(ff.alpha_ref) | static_cast<uint32_t>(ff.alpha_func) << 8 | kAlphaTestEn | kAlphaTest8Bit;
+}
+
+// --- Emission ---
+
+// Sends what the card does not have yet: the targets with idle caches, the program if it changed
+void send_state(R300Dev* d, const Regs& to) {
+    R300Pipe& g = *d->pipe;
+    Regs& has = g.has;
+    bool target = !g.valid;
+    for (uint32_t i = 0; i < kTargetRegs && !target; ++i) target = has[i] != to[i];
+    r300_sync_2d_to_3d(d);
+    if (target) {
+        r300_emit_reg(d, kRegRb3dDstCacheCtlstat, kDcFlushFree);
+        r300_emit_reg(d, kRegZbZcacheCtlstat, kZcFlushFree);
+        r300_emit_reg(d, kRegWaitUntil, kWaitUntil3dIdleClean);
+    }
+    bool tex = target;
+    const bool us_format = d->chip->family == R300Family::kR520;
+    for (uint32_t i = 0; i < kStateRegs; ++i) {
+        const uint32_t a = reg_addr(i, d->is_r500, us_format);
+        if (!a || (g.valid && !target && has[i] == to[i])) continue;
+        if (i >= kUnit0 || i == kTxEnable) tex = true;
+        r300_emit_reg(d, a, to[i]);
+    }
+    if (tex) r300_emit_reg(d, kRegTxInvalTags, 0u);
+    has = to, g.valid = true;
+    const bool same = g.loaded.size() == g.upload.size() &&
+                      !__builtin_memcmp(g.loaded.data(), g.upload.data(), g.upload.size() * sizeof(uint32_t));
+    if (same) return;
+    r300_cp_reserve(d, static_cast<uint32_t>(g.upload.size()));
+    for (size_t i = 0; i < g.upload.size(); ++i) r300_cp_push(d, g.upload[i]);
+    if (!g.loaded.copy_from(g.upload)) g.loaded.clear();
+}
+
+// Triangles of n vertices from put(i, word), in packets of whole triangles
+template <typename Put> void send_tris(R300Dev* d, uint32_t vsize, uint32_t n, Put&& put) {
+    const uint32_t per = (kChunkDwords - 1u) / vsize / 3u * 3u;
+    for (uint32_t at = 0; at < n; at += per) {
+        const uint32_t k = n - at < per ? n - at : per;
+        r300_cp_reserve(d, 2u + k * vsize);
+        r300_cp_push(d, pm4_type3(kPm4DrawImmd2, 1u + k * vsize));
+        r300_cp_push(d, kVfTriList | kVfWalkData | k << 16);
+        auto word = [d](uint32_t v) { r300_cp_push(d, v); };
+        for (uint32_t i = 0; i < k; ++i) put(at + i, word);
+    }
+    d->cp_3d_dirty = true;
+}
+
+void base_regs(const R300Dev* d, const pipe::Rect& clip, Regs& r) { scissor_regs(d, clip, r); }
+
+// --- Draws ---
+
+struct Draw {
+    Regs regs;
+    uint32_t units = 0, ntex = 0, vsize = 0;
+    uint8_t slot[kUnits] = {}; // the units in vertex order
+    float scale[kUnits][2] = {};
+    bool spec = false;
+};
+
+bool prepare(R300Dev* d, const pipe::State& st, const tnl::Batch& b, Draw& dr, bool& failed) {
+    const pipe::Surface &zs = st.zs, none{}, &color = st.ncolor ? st.color[0] : none;
+    failed = true;
+    if (!color.valid() && !zs.valid()) return pipe_decline(d->base, "draw: no target");
+    uint32_t w = max_dim(d), h = w;
+    if (color.valid()) w = color.width, h = color.height;
+    if (zs.valid()) w = w < zs.width ? w : zs.width, h = h < zs.height ? h : zs.height;
+    pipe::Rect clip;
+    if (!clip_rect(st, w, h, clip)) return failed = false;
+    Regs& r = dr.regs;
+    base_regs(d, clip, r);
+    if (!target_regs(d, color, zs, r)) return false;
+    failed = false;
+
+    uint32_t units = tnl::tex_units(st);
+    if (units >> kUnits) note(&d->base, "another texture unit"), units &= (1u << kUnits) - 1u;
+    uint32_t proj = 0, tex_reg[kUnits];
+    for (uint32_t u = 0; u < kUnits; ++u) {
+        if (!(units >> u & 1u)) continue;
+        const pipe::TexBinding& tb = st.tex[1][u];
+        if (!texture_ok(tb.tex, max_dim(d))) {
+            note(&d->base, "texture of this size or format"), units &= ~(1u << u);
+            continue;
+        }
+        const TexRegs t = texture_regs(tb, u, d->mc_fb_base, rv350_mode(d), r400_up(d));
+        r.unit(u, kTxFilter0) = t.filter0, r.unit(u, kTxFilter1) = t.filter1, r.unit(u, kTxFormat0) = t.format0;
+        r.unit(u, kTxFormat1) = t.format1, r.unit(u, kTxFormat2) = t.format2, r.unit(u, kTxOffsetReg) = t.offset;
+        r.unit(u, kTxBorder) = t.border, r.unit(u, kUsFormat) = t.us_format;
+        const bool cube = tb.tex.target == PipeTexTarget::kCube, rect = tb.tex.target == PipeTexTarget::kRect;
+        const pipe::Sampler& sm = tb.samp;
+        if (cube && !sm.cube_faces && (sm.min == abi::PipeFilter::kLinear || sm.mag == abi::PipeFilter::kLinear)) note(&d->base, "filter across cube map edges");
+        if (!border_exact(tb)) note(&d->base, "border colour finer than the texture format");
+        if (!cube) proj |= 1u << u;
+        dr.scale[dr.ntex][0] = rect ? 1.0f / static_cast<float>(tb.tex.width) : 1.0f;
+        dr.scale[dr.ntex][1] = rect ? 1.0f / static_cast<float>(tb.tex.height) : 1.0f;
+        tex_reg[dr.ntex] = us::kCoord0 + u, dr.slot[dr.ntex++] = static_cast<uint8_t>(u);
+    }
+    dr.units = units;
+    r[kTxEnable] = units;
+    const pipe::Fixed& ff = *st.ff;
+    const bool sum = pipe::color_sum(ff), fog = ff.fog != abi::PipeFog::kOff;
+    dr.spec = sum || fog;
+    dr.vsize = vertex_regs(d, dr.ntex, dr.spec, r);
+    rs_inst(d, dr.ntex, tex_reg, dr.spec, r);
+    us::fixed_program({&ff, units, proj, sum, fog, ff.fog_color, d->is_r500}, d->pipe->prog);
+    if (!program_regs(d, d->pipe->prog, r)) return failed = true, false;
+    fragment_regs(d, st, color.valid(), r);
+    if (b.fill && (st.rs.flags & abi::kPipeRsPolyStipple)) note(&d->base, "polygon stipple");
+    return true;
+}
+
+bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+    auto* d = reinterpret_cast<R300Dev*>(self);
+    Draw dr;
+    bool failed;
+    if (!prepare(d, st, b, dr, failed)) return !failed;
+    send_state(d, dr.regs);
+    send_tris(d, dr.vsize, b.verts, [&](uint32_t i, auto& put) {
+        const tnl::Vertex& v = b.vertex(i);
+        put(fm::bits(v.x)), put(fm::bits(v.y)), put(fm::bits(v.z)), put(fm::bits(v.rhw)), put(v.argb);
+        if (dr.spec) put(v.spec);
+        for (uint32_t k = 0; k < dr.ntex; ++k) {
+            const float* t = b.tex(i, dr.slot[k]);
+            put(fm::bits(t[0] * dr.scale[k][0])), put(fm::bits(t[1] * dr.scale[k][1])), put(fm::bits(t[2])), put(fm::bits(t[3]));
+        }
+    });
+    return true;
+}
+
+// A rectangle of the 3D engine: two triangles with the colour of the program
+template <typename Corner> void send_rect(R300Dev* d, const pipe::Rect& to, float z, uint32_t vsize, Corner&& corner) {
+    const float x[2] = {static_cast<float>(to.x), static_cast<float>(to.x + to.w)}, y[2] = {static_cast<float>(to.y), static_cast<float>(to.y + to.h)};
+    send_tris(d, vsize, 6, [&](uint32_t i, auto& put) {
+        const uint32_t c = i < 3u ? i : i - 2u; // 0 1 2, 1 2 3
+        put(fm::bits(x[c & 1u])), put(fm::bits(y[c >> 1])), put(fm::bits(z)), put(fm::bits(1.0f)), put(0xffffffffu);
+        corner(c, put);
+    });
+}
+
+// One instruction: colour and alpha of a in the output
+void copy_program(us::Program& p, const us::Arg& a) {
+    p.clear();
+    us::Alu i;
+    i.rgb.a = a, i.rgb.b = us::inl(us::kOne), i.rgb.c = us::inl(us::kZero), i.rgb.out = true;
+    i.alpha = i.rgb, i.alpha.a.swz = us::kAaa;
+    p.ok &= p.alu.push(i);
+}
+
+bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
+    auto* d = reinterpret_cast<R300Dev*>(self);
+    const bool all = c.mask & abi::kPipeClearNoMasks;
+    const pipe::Surface &zs = st.zs, none{}, &cs = st.ncolor ? st.color[0] : none;
+    const bool color = (c.mask & abi::kPipeClearColor) && cs.valid() && cb_format(cs.fmt);
+    const bool z = (c.mask & abi::kPipeClearDepth) && zs.valid() && (all || st.ds.depth_write);
+    const uint32_t planes = zs.fmt == PipeFmt::kZ24UnormS8Uint && (c.mask & abi::kPipeClearStencil) ? (all ? 255u : st.ds.front.writemask) : 0u;
+    if ((c.mask & abi::kPipeClearColor) && cs.valid() && !color) return pipe_decline(*self, "clear: colour format", static_cast<uint32_t>(cs.fmt));
+    if (!color && !z && !planes) return true;
+    uint32_t w = max_dim(d), h = w;
+    if (color) w = cs.width, h = cs.height;
+    if (z || planes) w = w < zs.width ? w : zs.width, h = h < zs.height ? h : zs.height;
+    pipe::Rect to;
+    if (!clip_rect(st, w, h, to)) return true;
+    Draw dr;
+    Regs& r = dr.regs;
+    base_regs(d, to, r);
+    if (!target_regs(d, color ? cs : none, z || planes ? zs : none, r)) return false;
+    dr.vsize = vertex_regs(d, 0, false, r);
+    rs_inst(d, 0, nullptr, false, r);
+    us::Program& p = d->pipe->prog;
+    copy_program(p, us::cnst(0));
+    float k[4];
+    for (uint32_t i = 0; i < 4; ++i) k[i] = fm::clamp(c.color[i], 0.0f, 1.0f);
+    (void)p.add_const(k);
+    if (!program_regs(d, p, r)) return false;
+    const uint32_t m = color ? (all ? 15u : st.blend[0].color_mask) : 0u;
+    r[kChannelMask] = (m & 1u) << 2 | (m & 2u) | (m & 4u) >> 2 | (m & 8u);
+    r[kZsCntl] = 7u | 7u << 3 | 2u << 9; // always pass, replace the stencil
+    r[kZbCntl] = (z ? kZbZ | kZbZWrite : 0u) | (planes ? kZbStencil : 0u);
+    r[kStencilRef] = c.stencil | 255u << 8 | planes << 16;
+    send_state(d, r);
+    send_rect(d, to, fm::clamp(c.depth, 0.0f, 1.0f), dr.vsize, [](uint32_t, auto&) {});
+    return true;
+}
+
+// Copies of one format and size by the texture unit
+bool pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& drr, const pipe::Surface& ss, const pipe::Rect& sr,
+               abi::PipeFilter, bool mirror_x, bool mirror_y) {
+    auto* d = reinterpret_cast<R300Dev*>(self);
+    if (ds.fmt != ss.fmt || drr.w != sr.w || drr.h != sr.h || !cb_format(ds.fmt) || !sampled_fmt(ss.fmt))
+        return pipe_decline(*self, "blit: scaled or converting");
+    Target src;
+    const uint32_t cpp = pipe::fmt_info(ss.fmt).bytes;
+    // stride addressing of macro tiles: an even number of them in a row (Mesa r300_texture_desc.c:137-143)
+    if (!target_of(d, ss, src) || (src.macro && src.pitch % (2u * (src.micro ? 128u : 256u))))
+        return pipe_decline(*self, "blit: source layout");
+    if (ds.mem.vram == ss.mem.vram && ds.level == ss.level && ds.layer == ss.layer) return pipe_decline(*self, "blit: overlap");
+    Draw dr;
+    Regs& r = dr.regs;
+    base_regs(d, {0, 0, ds.width, ds.height}, r);
+    if (!target_regs(d, ds, {}, r)) return false;
+    r.unit(0, kTxFilter0) = 2u | 2u << 3 | 2u << 6 | 1u << 9 | 1u << 11;
+    r.unit(0, kTxFormat0) = ((ss.width - 1u) & 0x7ffu) | ((ss.height - 1u) & 0x7ffu) << 11 | kTxPitchEn;
+    r.unit(0, kTxFormat1) = tx_format(ss.fmt) | tx_selects(ss.fmt, r400_up(d));
+    r.unit(0, kTxFormat2) = (src.pitch / cpp - 1u) | ((ss.width - 1u) >> 11 & 1u) << 15 | ((ss.height - 1u) >> 11 & 1u) << 16;
+    r.unit(0, kTxOffsetReg) = (d->mc_fb_base + src.off) | (src.macro ? kTxOffsetMacro : 0u) | (src.micro ? kTxOffsetMicro : 0u);
+    r.unit(0, kUsFormat) = ((ss.width - 1u) & 0x7ffu) | ((ss.height - 1u) & 0x7ffu) << 11;
+    r[kTxEnable] = 1;
+    dr.vsize = vertex_regs(d, 1, false, r);
+    const uint32_t reg = us::kCoord0;
+    rs_inst(d, 1, &reg, false, r);
+    us::Program& p = d->pipe->prog;
+    copy_program(p, us::temp(reg));
+    p.ok &= p.tex.push({us::kTexLd, 0, static_cast<uint8_t>(reg), static_cast<uint8_t>(reg)});
+    p.temps = reg + 1u;
+    if (!program_regs(d, p, r)) return false;
+    r[kChannelMask] = 15u, r[kZsCntl] = 7u | 7u << 3;
+    send_state(d, r);
+    const float sw = static_cast<float>(ss.width), sh = static_cast<float>(ss.height);
+    const float s0 = static_cast<float>(mirror_x ? sr.x + sr.w : sr.x) / sw, s1 = static_cast<float>(mirror_x ? sr.x : sr.x + sr.w) / sw;
+    const float t0 = static_cast<float>(mirror_y ? sr.y + sr.h : sr.y) / sh, t1 = static_cast<float>(mirror_y ? sr.y : sr.y + sr.h) / sh;
+    send_rect(d, drr, 0.0f, dr.vsize, [&](uint32_t c, auto& put) {
+        put(fm::bits(c & 1u ? s1 : s0)), put(fm::bits(c >> 1 ? t1 : t0)), put(fm::bits(0.0f)), put(fm::bits(1.0f));
+    });
+    return true;
+}
+
+// --- Textures and the CPU's views (HDP surfaces, Linux r100.c:3117-3163) ---
+
+void hdp_map(R300Dev* d, uint32_t off, uint32_t bytes, uint32_t pitch, bool micro) {
+    const uintptr_t s = kSurfStride * kCpuSurface;
+    w32(d, kRegSurfaceLower0 + s, off);
+    w32(d, kRegSurfaceUpper0 + s, off + bytes - 1u);
+    w32(d, kRegSurfaceInfo0 + s, kSurfMacro | (micro ? kSurfMicro : 0u) | pitch / 8u);
+}
+void hdp_unmap(R300Dev* d) {
+    r300_mb();
+    (void)r32(d, kRegSurfaceInfo0 + kSurfStride * kCpuSurface); // the writes are through
+    w32(d, kRegSurfaceInfo0 + kSurfStride * kCpuSurface, 0u);
+}
+
+// Bytes through the aperture in words, which it may swap
+void vram_bytes(R300Dev* d, uint32_t at, uint8_t* data, uint32_t n, bool write) {
+    while (n) {
+        const uint32_t k = at & 3u, part = n < 4u - k ? n : 4u - k;
+        volatile uint32_t& word = d->base.pixels[at >> 2];
+        uint8_t b[4] = {};
+        if (!write || part < 4u) abi::wr_le32(b, word);
+        __builtin_memcpy(write ? b + k : data, write ? data : b + k, part);
+        if (write) word = abi::rd_le32(b);
+        at += part, data += part, n -= part;
+    }
+}
+
+uint64_t pipe_tex_size(FbDev* self, const pipe::Texture& t) {
+    const auto* d = reinterpret_cast<const R300Dev*>(self);
+    const bool cube = t.target == PipeTexTarget::kCube, depth = depth_fmt(t.fmt);
+    const bool flat = t.target == PipeTexTarget::k2D || t.target == PipeTexTarget::k1D || t.target == PipeTexTarget::kRect;
+    if (!(flat && t.depth == 1) && !(cube && t.depth == 6 && !depth)) return 0;
+    if (t.samples > 1 || t.width > max_dim(d) || t.height > max_dim(d) || !(sampled_fmt(t.fmt) || (depth && t.levels == 1u))) return 0;
+    if ((!pow2(t.width) || !pow2(t.height)) && (t.levels > 1 || cube || pipe::fmt_info(t.fmt).compressed)) return 0;
+    return layout_of(d, t).size();
+}
+
+uint64_t pipe_zs_size(FbDev*, PipeFmt f, uint32_t, uint32_t h, uint32_t pitch) { return zs_bytes(f, h, pitch); }
+
+// Region of a level through the CPU's linear view of its tiles
+bool tex_rows(R300Dev* d, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t* data,
+              bool write) {
+    const Layout l = layout_of(d, t);
+    const uint32_t block = l.block, cpp = l.cpp, pitch = l.pitch(level);
+    const uint32_t row = (w + block - 1u) / block * cpp, rows = (h + block - 1u) / block;
+    const uint32_t start = static_cast<uint32_t>(t.mem.vram) + (l.zs_pitch ? 0u : l.offset(level)), span = l.face_size(level) * l.faces;
+    if (uint64_t{start} + span > d->base.vram_bytes || layer >= l.faces || (y + h + block - 1u) / block > l.rows(level)) return false;
+    const bool tiled = l.macro(level);
+    if (tiled) hdp_map(d, start, span, pitch, l.tiled_micro(level));
+    const uint32_t base = start + layer * l.face_size(level);
+    x /= block, y /= block;
+    for (uint32_t j = 0; j < rows; ++j, data += row) vram_bytes(d, base + (y + j) * pitch + x * cpp, data, row, write);
+    if (tiled) hdp_unmap(d);
+    r300_mb();
+    return true;
+}
+
+bool pipe_tex_write(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                    const void* data) {
+    auto* d = reinterpret_cast<R300Dev*>(self);
+    r300_hw_wait_idle(self);
+    d->pipe->valid = false; // the texture cache forgets it
+    return tex_rows(d, t, level, layer, x, y, w, h, const_cast<uint8_t*>(static_cast<const uint8_t*>(data)), true);
+}
+
+bool pipe_tex_read(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                   void* data) {
+    auto* d = reinterpret_cast<R300Dev*>(self);
+    r300_hw_wait_idle(self);
+    return tex_rows(d, t, level, layer, x, y, w, h, static_cast<uint8_t*>(data), false);
+}
+
+// Colour buffers in macro tiles of micro tiles when the texture unit takes them so, too
+bool color_layout(FbDev* self, ColorSurf& c) {
+    const auto* d = reinterpret_cast<const R300Dev*>(self);
+    if (!cb_format(c.fmt) || !c.width || !c.height || c.width > max_dim(d) || c.height > max_dim(d)) return false;
+    pipe::Texture t;
+    t.fmt = c.fmt, t.width = c.width, t.height = c.height, t.target = PipeTexTarget::kRect;
+    const Layout l = layout_of(d, t);
+    if (!l.macro(0) || !l.micro) return false;
+    c.tiling = kTilingMacroMicro, c.pitch = l.pitch(0), c.align = 4096;
+    c.bytes = align_to(uint64_t{l.size()}, 4096u);
+    c.shows = false;
+    return true;
+}
+
+bool color_show(FbDev*, const ColorSurf&, bool) { return false; }
+
+bool color_cpu_begin(FbDev* self, const ColorSurf& s, const pipe::Rect& r, bool, CpuRows& out) {
+    auto* d = reinterpret_cast<R300Dev*>(self);
+    if (s.tiling != kTilingMacroMicro || s.vram_off + s.bytes > d->base.vram_bytes) return false;
+    r300_hw_wait_idle(self);
+    hdp_map(d, static_cast<uint32_t>(s.vram_off), static_cast<uint32_t>(s.bytes), s.pitch, true);
+    out.at = const_cast<uint8_t*>(reinterpret_cast<volatile uint8_t*>(d->base.pixels)) + s.vram_off + uint64_t{r.y} * s.pitch +
+             r.x * pipe::fmt_info(s.fmt).bytes;
+    out.pitch = s.pitch;
+    return true;
+}
+
+void color_cpu_end(FbDev* self, const ColorSurf&, const pipe::Rect&, bool written) {
+    auto* d = reinterpret_cast<R300Dev*>(self);
+    hdp_unmap(d);
+    if (written) d->pipe->valid = false;
+}
+
+void pipe_caps(FbDev* self, abi::PipeCaps& c) {
+    const auto* d = reinterpret_cast<const R300Dev*>(self);
+    c.level = static_cast<uint32_t>(abi::PipeLevel::kFixed);
+    c.features = abi::kPipeFeatHw | abi::kPipeFeatTexCube | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexCompressed;
+    c.max_tex_size = c.max_cube_size = max_dim(d), c.max_fs_units = kUnits, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
+    c.max_point_size = c.max_line_width = fm::bits(64.0f);
+    c.env_ops = 0xff;
+    c.blend_src = 0x7fff, c.blend_dst = 0x3fff, c.blend_eqs = 0x1f;
+    c.stencil_ops = 0xff;
+    c.tex_wraps = 0x3f;
+    c.fixed_flags = abi::kPipeFixedCrossbar | abi::kPipeFixedSepAlpha | abi::kPipeFixedLogicOp | abi::kPipeFixedColorMask | abi::kPipeFixedRect;
+}
+
+uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
+    uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
+    if (sampled_fmt(f)) c |= abi::kFmtCapFilter | (pipe::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
+    if (cb_format(f)) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
+    return depth_fmt(f) ? c | abi::kFmtCapRender : c;
+}
+
+} // namespace
+
+// The 3D hooks, once the CP runs: the engine takes no 3D work from the registers (r5xx 10.1.14)
+bool r300_init_pipe(R300Dev* d) {
+    if (!d->cp_enabled) return false;
+    g_pipe = R300Pipe{};
+    d->pipe = &g_pipe;
+    // state no draw changes (Mesa r300_context.c:317-375)
+    r300_emit_reg(d, kRegVapPvsVtxTimeout, 0xffffu);
+    const uint32_t one = fm::bits(1.0f);
+    for (uint32_t i = 0; i < 4; ++i) r300_emit_reg(d, kRegVapGbVertClipAdj + i * 4u, one);
+    r300_emit_reg(d, kRegVapPscSgnNormCntl, 0xaaaaaaaau);
+    if (d->is_r500) r300_emit_reg(d, kRegVapTexToColorCntl, 0u);
+    const uint32_t fpus = d->chip->vert_fpus ? d->chip->vert_fpus : 2u;
+    r300_emit_reg(d, kRegVapCntl, vap_cntl(10, 5, fpus, 5)); // UNVERIFIED for TCL bypass: Mesa r300_context.c:334-337
+    r300_emit_reg(d, kRegVapCntlStatus, kVapPvsBypass);
+    r300_emit_reg(d, kRegVapVteCntl, kVteXyFmt | kVteZFmt);
+    r300_emit_reg(d, kRegVapClipCntl, kVapClipDisable);
+    r300_emit_reg(d, kRegGbSelect, 0u);
+    r300_emit_reg(d, kRegFgFogBlend, 0u);
+    r300_emit_reg(d, kRegFgDepthSrc, 0u);
+    r300_emit_reg(d, kRegGaOffset, 0u);
+    r300_emit_reg(d, kRegGaColorControl, kGouraud);
+    r300_emit_reg(d, kRegSuTexWrap, 0u);
+    r300_emit_reg(d, kRegSuDepthScale, 0x4b7fffffu); // 16777215.0f
+    r300_emit_reg(d, kRegSuDepthOffset, 0u);
+    r300_emit_reg(d, kRegSuCullMode, 0u);
+    r300_emit_reg(d, kRegSuPolyOffsetEnable, 0u);
+    r300_emit_reg(d, kRegScEdgeRule, 0x2da49525u); // top-left for triangles
+    r300_emit_reg(d, kRegScHyperzEn, 0u);
+    r300_emit_reg(d, kRegScClipRule, 0xffffu);
+    r300_emit_reg(d, kRegScScreenDoor, 0xffffffu);
+    r300_emit_reg(d, kRegRb3dCctl, 0u);
+    r300_emit_reg(d, kRegRb3dDitherCtl, kDitherRound);
+    r300_emit_reg(d, kRegRb3dAaresolveCtl, 0u);
+    r300_emit_reg(d, kRegZbBwCntl, 0u);
+    r300_emit_reg(d, kRegZbZtop, 0u);
+    r300_emit_reg(d, kRegUsWFmt, 0u);
+    (void)r300_cp_flush(d);
+    FbDev& b = d->base;
+    b.pipe_caps = pipe_caps, b.pipe_fmt_caps = pipe_fmt_caps;
+    b.pipe_tex_size = pipe_tex_size, b.pipe_tex_write = pipe_tex_write, b.pipe_tex_read = pipe_tex_read;
+    b.pipe_zs_size = pipe_zs_size;
+    b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.draw_tris = draw_tris;
+    b.color_layout = color_layout, b.color_show = color_show, b.color_cpu_begin = color_cpu_begin, b.color_cpu_end = color_cpu_end;
+    b.tnl_coord_min = -1024.0f, b.tnl_coord_max = 4096.0f; // UNVERIFIED: the SC range around its offset of 1440
+    return true;
+}
+
+} // namespace fb::r300
