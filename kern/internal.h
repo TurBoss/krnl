@@ -1029,7 +1029,17 @@ extern uint32_t g_req_sender_mask;
 extern uint32_t g_ipc_replies;
 extern size_t g_handoff_target;
 extern kern::Vec<LostOpen> g_lost_opens;
-extern uint32_t g_vm_refs[16];
+template <typename T, size_t N> constexpr size_t countof(const T (&)[N]) { return N; }
+
+// A virtual machine of the HAL, by its id (kern lock held)
+struct VmObject {
+    uint32_t refs;             // descriptors, and the task that runs it
+    bool running;              // a CPU is in vm_run without the kernel lock
+    kern::Vec<uint32_t> shms;  // memory mapped into the guest
+};
+extern VmObject g_vms[16];
+void vm_release(uint32_t vm_id);
+void limit_timer(uint64_t at);
 extern IdleChoice* g_idle_choices;
 extern IdleUse* g_idle_use;
 extern uint32_t g_idle_count;

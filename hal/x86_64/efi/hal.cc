@@ -7,7 +7,9 @@
 #include "hw/i8042.h"
 #include "hw/i8254.h"
 #include "hw/i8259.h"
+#include "hw/linux_boot.h"
 #include "hw/mc146818.h"
+#include "hw/multiboot.h"
 #include "hw/pci_config.h"
 #include "hw/uart16550.h"
 #include "../../common/acpi.h"
@@ -1216,7 +1218,8 @@ alignas(4096) uint8_t  g_iommu_devtab[hal::x86::AmdIommu::kDevTabBytes];
 alignas(4096) uint8_t  g_iommu_cmd[4096];
 alignas(4096) uint8_t  g_iommu_evt[4096];
 alignas(64)   uint64_t g_iommu_comp = 0;
-alignas(4096) uint8_t  g_svm_iopm[12288];
+alignas(4096) uint8_t  g_svm_iopm[hal::x86::AmdSvm::kIopmBytes];
+alignas(4096) uint8_t  g_svm_msrpm[hal::x86::AmdSvm::kMsrpmBytes];
 hal::x86::AmdIommu     g_amd_iommu;
 hal::x86::AmdSvm       g_amd_svm;
 hal::x86::IntelVmx     g_intel_vmx;
@@ -1263,7 +1266,7 @@ bool vm_query_op(abi::VmCaps* out) {
     if (g_amd_svm.available) {
         out->backend = abi::kVmBackendAmdSvm;
         out->caps = abi::kVmCapRealMode | abi::kVmCapProtected32 | abi::kVmCapLong64 |
-                    abi::kVmCapCpuid | abi::kVmCapMsr;
+                    abi::kVmCapCpuid | abi::kVmCapMsr | abi::kVmCapIrqInject;
         if (g_amd_svm.npt_available) out->caps |= abi::kVmCapNestedPaging;
         out->revision = g_amd_svm.svm_rev;
         out->max_vcpus = g_amd_svm.max_asid;
@@ -1272,7 +1275,7 @@ bool vm_query_op(abi::VmCaps* out) {
         out->backend = abi::kVmBackendIntelVtx;
         // Real mode is native with Unrestricted Guest, or transparently via guest-VM86 on pre-Westmere VT-x.
         out->caps = abi::kVmCapRealMode | abi::kVmCapProtected32 | abi::kVmCapLong64 |
-                    abi::kVmCapCpuid | abi::kVmCapMsr;
+                    abi::kVmCapCpuid | abi::kVmCapMsr | abi::kVmCapIrqInject;
         if (g_intel_vmx.ept_available) out->caps |= abi::kVmCapNestedPaging;
         out->revision = g_intel_vmx.vmcs_rev;
         out->max_vcpus = static_cast<uint32_t>(hal::x86::IntelVmx::kMaxVms);
@@ -1284,10 +1287,20 @@ bool vm_query_op(abi::VmCaps* out) {
     return true;
 }
 
+void ctx_store(hal::TaskContext* ctx);
+void ctx_load(const hal::TaskContext* ctx);
+void fpu_save(uint8_t* area);
+void fpu_restore(const uint8_t* area);
+extern uint8_t g_zero_fxsave[];
+
 int32_t vm_create_op() {
-    if (g_amd_svm.available) return g_amd_svm.create_vm();
-    if (g_intel_vmx.available) return g_intel_vmx.create_vm();
-    return -1;
+    const int32_t id = g_amd_svm.available ? g_amd_svm.create_vm() : g_intel_vmx.available ? g_intel_vmx.create_vm() : -1;
+    if (id < 1) return id;
+    const uint64_t fpu = g_amd_svm.available ? g_amd_svm.vms[id - 1].fpu_pa : g_intel_vmx.vms[id - 1].fpu_pa;
+    static_assert(sizeof(hal::TaskContext::fpu) <= 4096);
+    memset(reinterpret_cast<void*>(fpu), 0, 4096);
+    memcpy(reinterpret_cast<void*>(fpu), g_zero_fxsave, 512);
+    return id;
 }
 
 void vm_destroy_op(int32_t vm_id) {
@@ -1341,15 +1354,19 @@ bool vm_set_regs_op(int32_t vm_id, const abi::VmRegs& in) {
     return false;
 }
 
-bool vm_run_op(int32_t vm_id, abi::VmExit* out) {
-    if (g_amd_svm.available) {
-        Cpu& me = this_cpu();
-        return g_amd_svm.run(vm_id, reinterpret_cast<uint64_t>(&me.svm_host_vmcb[0]), out);
-    }
-    if (g_intel_vmx.available) {
-        return g_intel_vmx.run(vm_id, out);
-    }
-    return false;
+bool vm_run_op(int32_t vm_id, abi::VmRun* run) {
+    const size_t i = static_cast<size_t>(vm_id - 1);
+    Cpu& me = this_cpu();
+    uint64_t fpu = 0;
+    if (g_amd_svm.available && i < g_amd_svm.kMaxVms) fpu = g_amd_svm.vms[i].fpu_pa;
+    else if (g_intel_vmx.available && i < g_intel_vmx.kMaxVms) fpu = g_intel_vmx.vms[i].fpu_pa;
+    if (fpu == 0) return false;
+    ctx_store(me.ctx);
+    fpu_restore(reinterpret_cast<const uint8_t*>(fpu));
+    const bool ok = g_amd_svm.available ? g_amd_svm.run(vm_id, me.id, reinterpret_cast<uint64_t>(&me.svm_host_vmcb[0]), run) : g_intel_vmx.run(vm_id, me.id, run);
+    fpu_save(reinterpret_cast<uint8_t*>(fpu));
+    ctx_load(me.ctx);
+    return ok;
 }
 
 bool vm_attach_pci_op(int32_t vm_id, uint16_t bdf) {
@@ -1373,7 +1390,7 @@ void register_callbacks(const hal::KernelCallbacks* callbacks) {
                          g_iommu_devtab, g_iommu_cmd, g_iommu_evt, &g_iommu_comp,
                          callbacks->alloc_pt_page, callbacks->free_pt_page);
     }
-    g_amd_svm.init(g_svm_iopm, reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]),
+    g_amd_svm.init(g_svm_iopm, g_svm_msrpm, reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]),
                    callbacks->alloc_pt_page, callbacks->free_pt_page);
     if (!g_amd_svm.available) {
         g_intel_vmx.init(reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]),
@@ -1491,31 +1508,34 @@ void task_grant_io(hal::TaskContext* /*ctx*/) {
     }
 }
 
+void fpu_save(uint8_t* area) {
+    if (g_xsave_mask) {
+        asm volatile("xsave64 %0" : "=m"(*area) : "a"(static_cast<uint32_t>(g_xsave_mask)), "d"(static_cast<uint32_t>(g_xsave_mask >> 32)) : "memory");
+    } else {
+        asm volatile("fxsave64 %0" : "=m"(*area) :: "memory");
+    }
+}
+
+void fpu_restore(const uint8_t* area) {
+    if (g_xsave_mask) {
+        asm volatile("xrstor64 %0" : : "m"(*area), "a"(static_cast<uint32_t>(g_xsave_mask)), "d"(static_cast<uint32_t>(g_xsave_mask >> 32)) : "memory");
+    } else {
+        asm volatile("fxrstor64 %0" : : "m"(*area) : "memory");
+    }
+}
+
 void ctx_store(hal::TaskContext* ctx) {
     if (!ctx || this_cpu().ctx != ctx) return;
-    if (g_xsave_mask) {
-        if (!ctx->fpu_valid) {
-            for (size_t i = 512; i < 576; ++i) ctx->fpu[i] = 0;
-        }
-        const uint32_t lo = static_cast<uint32_t>(g_xsave_mask);
-        const uint32_t hi = static_cast<uint32_t>(g_xsave_mask >> 32);
-        asm volatile("xsave64 %0" : "=m"(*ctx->fpu) : "a"(lo), "d"(hi) : "memory");
-    } else {
-        asm volatile("fxsave64 %0" : "=m"(*ctx->fpu) :: "memory");
+    if (g_xsave_mask && !ctx->fpu_valid) {
+        for (size_t i = 512; i < 576; ++i) ctx->fpu[i] = 0;
     }
+    fpu_save(ctx->fpu);
     ctx->fpu_valid = 1;
 }
 
 void ctx_load(const hal::TaskContext* ctx) {
     if (!ctx || this_cpu().ctx != ctx) return;
-    const uint8_t* src = ctx->fpu_valid ? ctx->fpu : g_zero_fxsave;
-    if (g_xsave_mask) {
-        const uint32_t lo = static_cast<uint32_t>(g_xsave_mask);
-        const uint32_t hi = static_cast<uint32_t>(g_xsave_mask >> 32);
-        asm volatile("xrstor64 %0" : : "m"(*src), "a"(lo), "d"(hi) : "memory");
-    } else {
-        asm volatile("fxrstor64 %0" : : "m"(*src) : "memory");
-    }
+    fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fxsave);
     wrmsr(0xC0000100u, ctx->tls); // IA32_FS_BASE
 }
 
@@ -2054,11 +2074,7 @@ void take_boot_services_memory() {
 
 // Save usable ranges before HAL and kernel allocations, including the range occupied by
 // a bzImage. Reusing the allocator's remaining ranges would leak RAM on every reboot.
-struct [[gnu::packed]] RamEntry {
-    uint64_t base, size;
-    uint32_t type;
-};
-RamEntry g_boot_ram[128];
+hw::E820Entry g_boot_ram[hw::kBpE820Max];
 uint32_t g_boot_ram_count = 0;
 bool g_boot_ram_full = false;
 
@@ -2076,8 +2092,8 @@ void remember_ram(uint64_t base, uint64_t end) {
         g_boot_ram[i] = g_boot_ram[--g_boot_ram_count];
         i = 0;
     }
-    if (g_boot_ram_count == 128) g_boot_ram_full = true;
-    else g_boot_ram[g_boot_ram_count++] = {base, end - base, 1u};
+    if (g_boot_ram_count == hw::kBpE820Max) g_boot_ram_full = true;
+    else g_boot_ram[g_boot_ram_count++] = {base, end - base, hw::kE820Ram};
 }
 
 void remember_efi_ram() {
@@ -2130,23 +2146,23 @@ bool kexec(uint32_t entry, hal::PhysAddr scratch, bool execute) {
     auto* trampoline = reinterpret_cast<uint8_t*>(scratch);
     auto* bp = trampoline + 4096u;
     memcpy(trampoline, hal_reboot_start, length);
-    memset(bp, 0, 4096);
+    memset(bp, 0, hw::kBootParamsSize);
     auto store = [bp](size_t offset, auto value) { memcpy(bp + offset, &value, sizeof(value)); };
-    store(0x70, g_acpi.rsdp);
-    store(0x228, static_cast<uint32_t>(scratch + 8192u));
+    store(hw::kBpRsdp, g_acpi.rsdp);
+    store(hw::kHdrCmdline, static_cast<uint32_t>(scratch + 8192u));
     memcpy(bp + 4096, g_cmdline, sizeof(g_cmdline));
-    bp[0x1e8] = static_cast<uint8_t>(g_boot_ram_count);
-    memcpy(bp + 0x2d0, g_boot_ram, g_boot_ram_count * sizeof(RamEntry));
+    bp[hw::kBpE820Count] = static_cast<uint8_t>(g_boot_ram_count);
+    memcpy(bp + hw::kBpE820, g_boot_ram, g_boot_ram_count * sizeof(hw::E820Entry));
     if (g_gop_fb_phys && g_gop_fb_bpp == 32u && g_gop_fb_pitch <= 65535u &&
         g_gop_fb_w <= 65535u && g_gop_fb_h <= 65535u) {
-        bp[0x0f] = 0x70;
-        store(0x12, static_cast<uint16_t>(g_gop_fb_w));
-        store(0x14, static_cast<uint16_t>(g_gop_fb_h));
-        store(0x16, uint16_t{32});
-        store(0x18, static_cast<uint32_t>(g_gop_fb_phys));
-        store(0x24, static_cast<uint16_t>(g_gop_fb_pitch));
-        store(0x36, uint32_t{2});
-        store(0x3a, static_cast<uint32_t>(g_gop_fb_phys >> 32));
+        bp[hw::kBpVideoType] = hw::kVideoEfi;
+        store(hw::kBpLfbWidth, static_cast<uint16_t>(g_gop_fb_w));
+        store(hw::kBpLfbHeight, static_cast<uint16_t>(g_gop_fb_h));
+        store(hw::kBpLfbDepth, uint16_t{32});
+        store(hw::kBpLfbBase, static_cast<uint32_t>(g_gop_fb_phys));
+        store(hw::kBpLfbPitch, static_cast<uint16_t>(g_gop_fb_pitch));
+        store(hw::kBpLfbCaps, hw::kLfbCap64Bit);
+        store(hw::kBpLfbBaseHigh, static_cast<uint32_t>(g_gop_fb_phys >> 32));
     }
 
     asm volatile("cli" ::: "memory");
@@ -2931,7 +2947,7 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
     g_mem.clear();
     uint64_t rsdp_pa = 0ULL;
 
-    if (mb_magic == 0x2BADB002u && mb_info_pa != 0u) {
+    if (mb_magic == hw::kMultibootEax && mb_info_pa != 0u) {
         // Real-mode bzimage_setup.S handoff: Multiboot1 info at mb_info_pa
         const auto* mb = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(mb_info_pa));
         auto rd16 = [](const uint8_t* p, size_t off) -> uint16_t {
@@ -2942,12 +2958,12 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
                    (static_cast<uint32_t>(p[off + 2]) << 16) | (static_cast<uint32_t>(p[off + 3]) << 24);
         };
         const uint32_t flags = rd32(mb, 0x00);
-        if ((flags & (1u << 2)) != 0u && rd32(mb, 0x10) != 0u) {
-            (void)set_cmdline(reinterpret_cast<const char*>(static_cast<uintptr_t>(rd32(mb, 0x10))), sizeof(g_cmdline));
+        if ((flags & hw::kMultibootCmdline) != 0u && rd32(mb, offsetof(hw::MultibootInfo, cmdline)) != 0u) {
+            (void)set_cmdline(reinterpret_cast<const char*>(static_cast<uintptr_t>(rd32(mb, offsetof(hw::MultibootInfo, cmdline)))), sizeof(g_cmdline));
         }
-        if ((flags & (1u << 6)) != 0u) {
-            const uint32_t mmap_len  = rd32(mb, 0x2C);
-            const uint32_t mmap_addr = rd32(mb, 0x30);
+        if ((flags & hw::kMultibootMmap) != 0u) {
+            const uint32_t mmap_len  = rd32(mb, offsetof(hw::MultibootInfo, mmap_length));
+            const uint32_t mmap_addr = rd32(mb, offsetof(hw::MultibootInfo, mmap_addr));
             uint32_t off = 0;
             while (off + 24u <= mmap_len) {
                 const auto* e = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(mmap_addr + off));
@@ -2955,12 +2971,12 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
                 const uint64_t base = static_cast<uint64_t>(rd32(e, 4)) | (static_cast<uint64_t>(rd32(e, 8)) << 32);
                 const uint64_t size = static_cast<uint64_t>(rd32(e, 12)) | (static_cast<uint64_t>(rd32(e, 16)) << 32);
                 const uint32_t type = rd32(e, 20);
-                if (type == 1u) add_usable(base, size);
+                if (type == hw::kE820Ram) add_usable(base, size);
                 off += (esz >= 20u) ? (esz + 4u) : 24u;
             }
         }
-        if ((flags & (1u << 11)) != 0u) {
-            const uint32_t vbe_pa = rd32(mb, 0x4C);
+        if ((flags & hw::kMultibootVbe) != 0u) {
+            const uint32_t vbe_pa = rd32(mb, offsetof(hw::MultibootInfo, vbe_mode_info));
             if (vbe_pa != 0u) {
                 const auto* vbe = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(vbe_pa));
                 const uint32_t pitch = rd16(vbe, 0x10);
@@ -2992,20 +3008,20 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
             return static_cast<uint64_t>(rd32(off)) | (static_cast<uint64_t>(rd32(off + 4)) << 32);
         };
 
-        // setup_header cmd_line_ptr (0x228) with the 64-bit ext_cmd_line_ptr high half (0x0C8).
-        const uint64_t cmd_pa = rd32(0x228) | (static_cast<uint64_t>(rd32(0x0C8)) << 32);
+        // setup_header cmd_line_ptr with the high half in ext_cmd_line_ptr.
+        const uint64_t cmd_pa = rd32(hw::kHdrCmdline) | (static_cast<uint64_t>(rd32(hw::kBpExtCmdline)) << 32);
         if (cmd_pa != 0u) {
             (void)set_cmdline(reinterpret_cast<const char*>(static_cast<uintptr_t>(cmd_pa)), sizeof(g_cmdline));
         }
 
-        const uint8_t is_vga = bp[0x0F];
-        if (is_vga == 0x23u || is_vga == 0x70u) {
-            const uint32_t w = rd16(0x12);
-            const uint32_t h = rd16(0x14);
-            const uint32_t bpp = rd16(0x16);
-            const uint32_t pitch = rd16(0x24);
-            const uint64_t fb_lo = rd32(0x18);
-            const uint64_t fb_hi = (rd32(0x36) & 2u) ? static_cast<uint64_t>(rd32(0x3A)) : 0ULL;
+        const uint8_t is_vga = bp[hw::kBpVideoType];
+        if (is_vga == hw::kVideoVesa || is_vga == hw::kVideoEfi) {
+            const uint32_t w = rd16(hw::kBpLfbWidth);
+            const uint32_t h = rd16(hw::kBpLfbHeight);
+            const uint32_t bpp = rd16(hw::kBpLfbDepth);
+            const uint32_t pitch = rd16(hw::kBpLfbPitch);
+            const uint64_t fb_lo = rd32(hw::kBpLfbBase);
+            const uint64_t fb_hi = (rd32(hw::kBpLfbCaps) & hw::kLfbCap64Bit) ? static_cast<uint64_t>(rd32(hw::kBpLfbBaseHigh)) : 0ULL;
             const uint64_t fb_pa = fb_lo | (fb_hi << 32);
             if (fb_pa != 0ULL && w > 0u && h > 0u && bpp == 32u && pitch >= w * 4u) {
                 g_gop_fb_phys  = fb_pa;
@@ -3016,14 +3032,14 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
             }
         }
 
-        const uint32_t e820_n = bp[0x1E8];
-        const uint32_t max_n = (e820_n < 128u) ? e820_n : 128u;
-        rsdp_pa = rd64(0x070);
+        const uint32_t e820_n = bp[hw::kBpE820Count];
+        const uint32_t max_n = (e820_n < hw::kBpE820Max) ? e820_n : hw::kBpE820Max;
+        rsdp_pa = rd64(hw::kBpRsdp);
         // MemMap can grow into the former scratch area. Read the whole table first.
-        RamEntry ranges[128];
-        memcpy(ranges, bp + 0x2d0, max_n * sizeof(RamEntry));
+        hw::E820Entry ranges[hw::kBpE820Max];
+        memcpy(ranges, bp + hw::kBpE820, max_n * sizeof(hw::E820Entry));
         for (uint32_t i = 0; i < max_n; ++i)
-            if (ranges[i].type == 1u) add_usable(ranges[i].base, ranges[i].size);
+            if (ranges[i].type == hw::kE820Ram) add_usable(ranges[i].base, ranges[i].size);
     }
 
     if (rsdp_pa == 0ULL) rsdp_pa = hal::acpi_find_rsdp_bios();
@@ -3034,5 +3050,5 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
         add_usable(kern_end, (0x08000000ULL > kern_end) ? (0x08000000ULL - kern_end) : 0x04000000ULL);
     }
 
-    boot_common("bzimage", static_cast<hal::PhysAddr>(mb_magic == 0x2BADB002u ? mb_info_pa : boot_params_pa));
+    boot_common("bzimage", static_cast<hal::PhysAddr>(mb_magic == hw::kMultibootEax ? mb_info_pa : boot_params_pa));
 }
