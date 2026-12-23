@@ -155,7 +155,11 @@ private:
 
 // One live client mapping at a kernel-chosen VA, replaced when another id is requested.
 // Holding one mapping per client would pin every short-lived command's SHM object indefinitely.
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)
+constexpr uint32_t kClientShmWindow = 262144u;
+#else
 constexpr uint32_t kClientShmWindow = 65536u;
+#endif
 
 struct ClientShmWindow {
     uint32_t window = kClientShmWindow; // bytes mapped at most, 0 = whole object
