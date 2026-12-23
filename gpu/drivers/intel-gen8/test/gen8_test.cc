@@ -176,6 +176,10 @@ struct Gpu {
         Model::at(reg::kPlaneStride) = gen9 ? kPitch / 64 : kPitch;
         Model::at(reg::kPipeSrc) = (kW - 1) << 16 | (kH - 1);
         Model::at(reg::kHtotal) = (kW + 160 - 1) << 16 | (kW - 1), Model::at(reg::kVtotal) = (kH + 45 - 1) << 16 | (kH - 1);
+        if (d.icl()) { // a panel on transcoder EDP at twice the size, the firmware scaling up
+            Model::at(reg::kDdiFuncCtlEdp) = reg::kDdiFuncEnable;
+            Model::at(reg::kHtotal + reg::kTransEdp) = 2 * kW - 1, Model::at(reg::kVtotal + reg::kTransEdp) = 2 * kH - 1;
+        }
         Model::at(reg::kPlaneCtl + reg::kPipeStride) = reg::kPlaneEnable; // another pipe shows memory at 24 MiB
         Model::at(reg::kPlaneSurf + reg::kPipeStride) = 24u << 20;
         d.mmio.wr64(d.pte_base + (24u << 20) / kPage * 8, pte(bus[0], false));
@@ -208,12 +212,15 @@ void test_modes(Gpu& g) {
     CHECK(Model::at(reg::kPipeSrc) == (319u << 16 | 199) && Model::at(reg::kPlaneSurfLive) == d.pool);
     const uint32_t ctl = Model::at(gen9 ? reg::kPsCtrl : reg::kPfCtl), pos = Model::at(gen9 ? reg::kPsWinPos : reg::kPfWinPos);
     const uint32_t size = Model::at(gen9 ? reg::kPsWinSize : reg::kPfWinSize);
-    CHECK(ctl == reg::kScalerEnable && pos == 40 && size == (640u << 16 | 400)); // 16:10 on 4:3
+    const uint32_t k = d.icl() ? 2 : 1;
+    CHECK(d.disp.trans == (d.icl() ? reg::kTransEdp : 0u) && d.disp.active_w == k * Gpu::kW);
+    CHECK(ctl == reg::kScalerEnable && pos == 40 * k && size == (640u * k << 16 | 400 * k)); // 16:10 on 4:3
     CHECK(Model::at(reg::kPlaneStride) == (gen9 ? 1280u / 64 : 1280u));
     CHECK(!gen9 || Model::at(reg::kPlaneSize) == (199u << 16 | 319));
     CHECK(d.hw_fill_rect(&d, 0, d.width, 310, 190, 10, 10, 0x77) && g.idle() && g.px((199 * 320 + 319) * 4) == 0x77);
     CHECK(d.hw_set_mode(&d, Gpu::kW, Gpu::kH, 32));
-    CHECK(Model::at(gen9 ? reg::kPsCtrl : reg::kPfCtl) == 0 && Model::at(gen9 ? reg::kPsWinSize : reg::kPfWinSize) == 0);
+    CHECK((Model::at(gen9 ? reg::kPsCtrl : reg::kPfCtl) == 0) == (k == 1)); // the panel still scales the firmware size
+    CHECK(Model::at(gen9 ? reg::kPsWinSize : reg::kPfWinSize) == (k == 1 ? 0 : 1280u << 16 | 960));
     CHECK(d.pitch == Gpu::kPitch && g.px((10 * Gpu::kW + 10) * 4) == 0 && g.model.mixed == 0); // cleared
     g_card.step = 0;
 }
