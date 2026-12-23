@@ -926,7 +926,8 @@ and writes `xe_tables.h`, which records its source file:line and the Intel MIT n
   state with its own file:line;
 - display 14: `mtl_cdclk_table` (ratio and squash waveform), the C10/C20 buffer translations
   (`_mtl_c10_trans_dp14`, `_mtl_c20_trans_dp14`, `_mtl_c20_trans_hdmi` with their HDMI default entries),
-  `tgl_buddy_page_masks` and the `enum intel_dram_type` values it uses.
+  `tgl_buddy_page_masks` and the `enum intel_dram_type` values it uses, and the C10 HDMI charge pump curves
+  of `intel_snps_hdmi_pll_compute_c10pll()`.
 
 Rebuild it with:
 
@@ -1119,6 +1120,20 @@ the notes say.
   - Ports: A and B have C10 PHYs, TC1..TC4 C20 PHYs (`kMtlPorts`). The AUX channels of the Type-C ports are at
     `0x16f210 + 0x200 * n`. AUX power is the request bit 19 in `AUX_CH_CTL`; it stays set in every transfer, and
     its status cannot be polled, so the driver waits 600 us.
+  - CX0 PHYs (`cx0.cc`, from `intel_cx0_phy.c`): PHY registers are reached through the per-lane message bus
+    (`PORT_M2P_MSGBUS_CTL`, response in `PORT_P2M_MSGBUS_STATUS`, timer 0xa000, three tries, a bus reset after
+    every transaction). C10 register writes need the message bus access bit in `C10_VDR_CONTROL1`; the PLL
+    registers go to the master lane and an update with the master lane bit loads them. C20 states go into the
+    SRAM context that is not in use (A or B), then the context toggle in `SERDES_RATE` selects it.
+  - PLL states come from the tables; HDMI rates the tables lack are computed (`intel_snps_hdmi_pll` for C10,
+    `intel_c20_compute_hdmi_tmds_pll` for C20). Both are bit-exact with Linux, including two quirks of the C10
+    computation: `do_div()` leaves `vco_clk` holding the integer VCO/refclk ratio, so the curve segment is always
+    the first, and `interp()` divides unsigned, so the falling curve 1 segments wrap. C20 HDMI uses TX misc 3
+    on MTL-U and 7 otherwise; Linux's ARL-S host bridge check never matches, so ARL-S gets 7 there too. These
+    await a hardware check. Without VBT the SSC stays off.
+  - Enable: port clock mux, lane reset, P2 ready, PLL programming, TX lane disables, `DDI_CLK_VALFREQ`, PLL
+    request and ack; C10 HDMI toggles P0/P2 (Wa_13013502646). Disable goes to P2PG (C10) or P4PG (C20).
+    Signal levels use the C10 or C20 buffer translations through the per-lane override registers.
 - **EU (Xe-LPG).** No PRM covers it. Mesa (`MTL_CONFIG`, `arl_h`) has Xe-LPG as Gfx12.5 with doubles
   (`has_64bit_float_via_math_pipe`), without BF16 and DPAS. Arrow Lake H (12.74, Xe-LPG+) adds BF16 and DPAS
   back.

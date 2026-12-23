@@ -55,7 +55,9 @@ struct PllState {
 
 // Display 14 port PLL: C10 register bytes or C20 SRAM words plus the vendor rate fields (intel_cx0_phy.c)
 struct Cx0Pll {
-    bool c10 = true, dp = true;
+    bool c10 = true, dp = true, edp = false, ssc = false;
+    bool reversal = false, dp_alt = false, tc_legacy = false; // port state: lane reversal, Type-C mode
+    uint8_t owned = 3;                                        // PHY lanes owned by display (bit 0 lane 0, bit 1 lane 1)
     uint32_t port_clock = 0, lanes = 0;
     uint8_t c10_pll[20]{}, c10_cmn = 0, c10_tx = 0;
     uint16_t c20_tx[3]{}, c20_cmn[4]{}, c20_mpll[11]{};
@@ -182,6 +184,14 @@ Pmdemand pmdemand_for(Device& d, uint32_t pipes, uint32_t port_clock, bool dedic
 bool pmdemand_program(Device& d, const Pmdemand& next, bool pre);
 void aux_power_14(Device& d, const PortInfo& p, bool on);
 void wm_read_latency_14(Device& d);
+
+// cx0.cc: display version 14 C10/C20 PHYs
+bool cx0_pll_compute(Device& d, const PortInfo& p, OutType t, bool edp, uint32_t port_clock, uint32_t lanes, Cx0Pll& s);
+uint32_t cx0_pll_clock(const Cx0Pll& s);
+void cx0_pll_enable(Device& d, const PortInfo& p, const Cx0Pll& s);
+void cx0_pll_disable(Device& d, const PortInfo& p);
+uint32_t cx0_hdmi_level(const PortInfo& p);
+void cx0_set_levels(Device& d, const PortInfo& p, const Cx0Pll& s, const uint32_t* levels);
 
 // ddi.cc
 void combo_phy_set_levels(Device& d, const PortInfo& p, OutType t, uint32_t port_clock, uint32_t lanes,

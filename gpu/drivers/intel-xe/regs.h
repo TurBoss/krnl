@@ -107,6 +107,51 @@ constexpr uint32_t bw_buddy_page_mask(uint32_t abox) { return 0x45134 + abox * 0
 inline constexpr uint32_t kMemSsInfoGlobal = 0x45700;                             // :3230-3234
 inline constexpr uint32_t kMtlLatency[] = {0x45780, 0x45784, 0x45788}, kMtlLatencySagv = 0x4578c; // skl_watermark_regs.h:74-81
 
+// ---- Display 14 CX0 PHY port registers (intel_cx0_phy_regs.h:11-224): ports A/B at 0x100, TC1.. at 0x200 stride ----
+constexpr uint32_t xelpdp_port(uint32_t port, uint32_t a, uint32_t usbc1) {
+    return port < 3 ? a + port * 0x100 : usbc1 + (port - 3) * 0x200;
+}
+constexpr uint32_t ddi_clk_valfreq(uint32_t port) { return 0x64030 + port * 0x100; }
+constexpr uint32_t m2p_msgbus_ctl(uint32_t port, uint32_t lane) { return xelpdp_port(port, 0x64040, 0x16f240) + lane * 4; }
+constexpr uint32_t p2m_msgbus_status(uint32_t port, uint32_t lane) { return m2p_msgbus_ctl(port, lane) + 8; }
+inline constexpr uint32_t kM2pPending = bit(31), kM2pWriteUncommitted = 1u << 27, kM2pWriteCommitted = 2u << 27;
+inline constexpr uint32_t kM2pRead = 3u << 27, kM2pReset = bit(15), kM2pAddrMask = 0xfff;
+inline constexpr uint32_t kP2mReady = bit(31), kP2mReadAck = 4, kP2mWriteAck = 5, kP2mError = bit(15);
+constexpr uint32_t port_buf_ctl1(uint32_t port) { return xelpdp_port(port, 0x64004, 0x16f200); }
+constexpr uint32_t port_buf_ctl2(uint32_t port) { return port_buf_ctl1(port) + 4; }
+constexpr uint32_t port_buf_ctl3(uint32_t port) { return port_buf_ctl1(port) + 8; }
+inline constexpr uint32_t kSocPhyReady = bit(24), kPortReversal = bit(16), kTcPhyOwnership = bit(6);
+inline constexpr uint32_t kTcssPowerRequest = bit(5), kTcssPowerState = bit(4);
+constexpr uint32_t lane_pipe_reset(uint32_t lane) { return bit(31 - lane); }
+constexpr uint32_t lane_phy_status(uint32_t lane) { return bit(29 - lane); }
+constexpr uint32_t lane_pd_update(uint32_t lane) { return bit(25 - lane); }
+constexpr uint32_t lane_pd_state(uint32_t lane, uint32_t v) { return v << (20 - 4 * lane); }
+inline constexpr uint32_t kPowerStateReadyMask = 0xf0, kPowerStateActiveMask = 0xf, kLaneStaggerMask = 0xff00;
+inline constexpr uint32_t kP0Active = 0, kP2Ready = 2, kP2Reset = 2, kP2pgDisable = 9, kP4pgDisable = 0xc;
+constexpr uint32_t msgbus_timer(uint32_t port, uint32_t lane) { return xelpdp_port(port, 0x640d8, 0x16f258) + lane * 4; }
+inline constexpr uint32_t kMsgbusTimerMask = 0xffffff, kMsgbusTimerVal = 0xa000;
+constexpr uint32_t port_clock_ctl(uint32_t port) { return xelpdp_port(port, 0x640e0, 0x16f260); }
+constexpr uint32_t pclk_pll_req(uint32_t lane) { return bit(31 - 4 * lane); }
+constexpr uint32_t pclk_pll_ack(uint32_t lane) { return bit(30 - 4 * lane); }
+constexpr uint32_t pclk_refclk_req(uint32_t lane) { return bit(29 - 4 * lane); }
+constexpr uint32_t pclk_refclk_ack(uint32_t lane) { return bit(28 - 4 * lane); }
+inline constexpr uint32_t kDdiClockSelMask = 0xfu << 12, kDdiClockSelMaxPclk = 8u << 12, kDdiClockSelDiv18 = 9u << 12;
+inline constexpr uint32_t kForwardClockUngate = bit(10), kLane1PhyClockSel = bit(8), kSscPllA = bit(1), kSscPllB = bit(0);
+// PHY registers behind the message bus (intel_cx0_phy_regs.h:231-379)
+inline constexpr uint16_t kC10Pll0 = 0xc00, kC10Cmn0 = 0xc20, kC10Cmn3 = 0xc23, kC10Tx0 = 0xc30, kC10Tx1 = 0xc31;
+inline constexpr uint16_t kC10VdrControl1 = 0xc70, kCx0CustomWidth = 0xd02, kC10VdrOvrd = 0xd71, kCx0VdrOvrd = 0xd80;
+inline constexpr uint8_t kC10MsgbusAccess = 4, kC10MasterLane = 2, kC10UpdateCfg = 1, kC10OvrdTx1 = 1, kC10OvrdTx2 = 4;
+inline constexpr uint8_t kC10Pll0FracEn = 0x10, kOvrdLevelMask = 0x3f, kTxvboostMask = 0xe0, kTermctlMask = 0xe0;
+constexpr uint16_t cx0_tx_control(uint32_t tx, uint32_t control) { return static_cast<uint16_t>(0x400 + (tx - 1) * 0x200 + control); }
+inline constexpr uint8_t kDisableSingleTx = 0x40;
+inline constexpr uint16_t kC20WrAddrL = 0xc02, kC20WrAddrH = 0xc03, kC20WrDataL = 0xc04, kC20WrDataH = 0xc05;
+inline constexpr uint16_t kC20RdAddrL = 0xc06, kC20RdAddrH = 0xc07, kC20RdDataL = 0xc08, kC20RdDataH = 0xc09;
+inline constexpr uint16_t kC20SerdesRate = 0xd00, kC20HdmiRate = 0xd01;
+inline constexpr uint8_t kC20IsHdmiFrl = 0x80, kC20IsDp = 0x40, kC20DpRateMask = 0x1e, kC20ContextToggle = 1;
+inline constexpr uint16_t kC20TxCntx[2] = {0xcf2e, 0xcf2a}, kC20CmnCntx[2] = {0xcdaa, 0xcda5}; // context A, B; - index
+inline constexpr uint16_t kC20MpllaCntx[2] = {0xccf0, 0xcce5}, kC20MpllbCntx[2] = {0xcb5a, 0xcb4e};
+inline constexpr uint16_t kC20UseMpllb = 0x80;
+
 // ---- Combo PHY (intel_combo_phy_regs.h:11-155, intel_display_regs.h:3173-3180) ----
 constexpr uint32_t combo_phy_base(uint32_t phy) {
     return phy == 0 ? 0x162000 : phy == 1 ? 0x6c000 : phy == 2 ? 0x160000 : 0x161000;
