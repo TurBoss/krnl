@@ -3,12 +3,30 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "kep.h"
+#include "drivers/nv-common/disp_gf119.h"
+#include "drivers/nv-common/pll.h"
 
 namespace fb {
 namespace kep {
 namespace {
 
 constinit Device g_dev;
+char g_info[192];
+
+// "ok, gr, display", or the reasons of the parts that stay off.
+const char* info_line(const char* gr_why, const char* disp_why) {
+    size_t p = 0;
+    auto add = [&](const char* t) {
+        for (; *t && p + 1 < sizeof g_info; ++t) g_info[p++] = *t;
+    };
+    add("ok");
+    add(gr_why ? "; " : ", gr");
+    if (gr_why) add(gr_why);
+    add(disp_why ? "; " : ", display");
+    if (disp_why) add(disp_why);
+    g_info[p] = '\0';
+    return g_info;
+}
 
 // PMC_BOOT_0 chipsets and classes (open-gpu-doc classes/*/README.txt); GK20A (0xea) is a Tegra part.
 constexpr Chip kChips[] = {
@@ -21,14 +39,14 @@ constexpr Chip kChips[] = {
     {0x108, "gk208", 0xa197, 0xa1c0, 0xa140, 0x927d, 35, 0x000f4240},
 };
 
-// Shared-code hooks: g84 BAR flush, gf100 VBIOS shadow rules; display PLLs follow with the display code.
+// Shared-code hooks: g84 BAR flush, gf100 VBIOS shadow rules, g94 I2C/AUX pads and gf100 PLLs.
 constexpr nv::ChipOps kOpsGk104 = {
     .name = "gk104",
     .bar_flush = 0x070000,
     .pll_map = nv::PllMap::kNone,
     .rom_disp_check = true,
-    .i2c_pad = false,
-    .pll_prog = nullptr,
+    .i2c_pad = true,
+    .pll_prog = nv::pll_prog_gf100,
     .init_mmio = nullptr,
 };
 
@@ -116,8 +134,19 @@ FbDev* probe_nv_kepler_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         ce_hook(d);
         d.status = b.hw_info = "ok";
         // 3D needs the run-time ctxsw microcode and tables; 2D on the copy engine works without them.
-        if (gr_init_files(d, ring)) d.status = b.hw_info = "ok, gr";
-        else b.hw_info = d.status;
+        const bool gr = gr_init_files(d, ring);
+        const char* gr_why = d.status;
+        // Display takeover is optional: on failure the VBIOS framebuffer stays as adopted.
+        const char* disp = nullptr;
+        if (nv::gf119_disp_init(d, chip->disp_core == 0x927d ? nv::kDispGk110 : nv::kDispGk104)) {
+            nv::gf119_disp_hook(d);
+            b.hw_status = [](FbDev* self, gpu::Vec<char>& out) {
+                nv::gf119_disp_scanout_status(*reinterpret_cast<Device*>(self), out, nullptr);
+            };
+        } else {
+            disp = nv::gf119_disp_status(d);
+        }
+        d.status = b.hw_info = info_line(gr ? nullptr : gr_why, disp);
     } else {
         b.hw_info = d.status;
     }

@@ -396,8 +396,9 @@ void run_case(const Case& c, uint32_t seed) {
     fb::FbDev* fb = fb::probe_nv_kepler_pci(ring, p);
     const char* want = c.fw == Fw::kNone      ? "gr: no ctxsw microcode (nvidia/<chip>/gr/fecs_inst.bin ...)"
                        : c.fw == Fw::kTooBig ? "gr: ctxsw microcode larger than the falcon memory"
-                                             : "ok, gr";
-    CHECK(fb && fb->hw_info && !std::strcmp(fb->hw_info, want), "%s probe: %s", c.cfg.name,
+                                             : ", gr";
+    CHECK(fb && fb->hw_info && !std::strncmp(fb->hw_info, "ok", 2) && std::strstr(fb->hw_info, want), "%s probe: %s",
+          c.cfg.name,
           fb && fb->hw_info ? fb->hw_info : "none");
     if (!fb || !fb->hw_fill_area) return;
     auto& d = fb::kep::dev(fb);

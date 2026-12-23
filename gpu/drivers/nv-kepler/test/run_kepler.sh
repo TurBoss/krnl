@@ -6,9 +6,12 @@ cd "$(dirname "$0")/../../../.." || exit 1
 O=objs/kepler-test
 mkdir -p $O
 . scripts/host-objs.sh
-flags="-std=c++20 -O1 -g -Wall -Wextra -Werror -fno-rtti -Igpu/drivers/nv-kepler/test/shadow -Iinclude -Iuser -Igpu -I. -fsanitize=undefined,bounds -fsanitize-trap=all -fno-omit-frame-pointer -MD"
+flags="-std=c++20 -O1 -g -Wall -Wextra -Werror -fno-rtti -Igpu/drivers/nv-kepler/test/shadow -Iinclude -Iuser -Igpu -Ii2c -I. -fsanitize=undefined,bounds -fsanitize-trap=all -fno-omit-frame-pointer -MD"
 objs="" pids=""
-for f in $(ls gpu/drivers/nv-kepler/*.cc | grep -v grload.cc) gpu/drivers/nv-common/vm_gf100.cc gpu/drivers/nv-common/gr_gf100.cc gpu/drivers/nv-kepler/test/kepler_test.cc; do
+N=gpu/drivers/nv-common
+for f in $(ls gpu/drivers/nv-kepler/*.cc | grep -v grload.cc) $N/vm_gf100.cc $N/gr_gf100.cc $N/bios.cc $N/init.cc \
+    $N/pll.cc $N/ddc.cc $N/disp.cc $N/dpaux.cc $N/disp_gf119.cc $N/disp_gf119_dp.cc gpu/drivers/common/mode.cc \
+    i2c/core/core.cc i2c/core/algo_bit.cc gpu/drivers/nv-kepler/test/host_i2c.cc gpu/drivers/nv-kepler/test/kepler_test.cc; do
     o=$O/$(echo "$f" | tr / _).o
     objs="$objs $o"
     host_stale "$o" || continue
