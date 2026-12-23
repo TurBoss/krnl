@@ -331,10 +331,51 @@ bool supported(const P::State& st, const P::Draw& dr, uint32_t ver) {
     if (dr.indexed) {
         const uint32_t ib = st.ib.index_bytes;
         if (ib != 1 && ib != 2 && ib != 4) return false;
-        // The hardware restarts on the all-ones index of the index size only (Mesa v3d_draw_vbo)
-        const uint32_t ones = ib == 4 ? 0xffffffffu : (1u << (8 * ib)) - 1u;
-        if (st.ib.restart && st.ib.restart_index != ones) return false;
     }
+    return true;
+}
+
+uint32_t all_ones(uint32_t bytes) { return bytes == 4 ? 0xffffffffu : (1u << (8 * bytes)) - 1u; }
+
+uint32_t index_at(const uint8_t* p, uint32_t bytes, uint32_t i) {
+    if (bytes == 1) return p[i];
+    uint32_t v = 0;
+    __builtin_memcpy(&v, p + i * bytes, bytes); // little endian, as the GPU reads them
+    return v;
+}
+
+// The hardware restarts on the all-ones index of the index size only (Mesa v3d_draw_vbo): other restart indices
+// become all-ones in a copy, of the next wider size when all-ones is a vertex of the draw
+struct Indices {
+    uint32_t addr = 0, size = 0, first = 0, bytes = 0;
+    bool restart = false;
+};
+
+bool indices(FbDev* self, Arena& a, const P::IndexBuffer& ib, const P::Draw& dr, Indices& out) {
+    const uint32_t n = ib.index_bytes;
+    out = {gpu_addr(ib.mem.vram), static_cast<uint32_t>(ib.mem.size), dr.first * n, n, ib.restart};
+    const uint32_t ones = all_ones(n);
+    if (!ib.restart || ib.restart_index == ones) return true;
+    out.restart = ib.restart_index < ones;
+    if (!out.restart) return true; // no index matches
+    if (uint64_t{dr.first + dr.count} * n > ib.mem.size) return false;
+    // The GPU writes no buffers in the draws it takes: the indices are those of the client
+    const uint8_t* src = self->hw_sys_cpu(self, ib.mem.vram + uint64_t{dr.first} * n, uint64_t{dr.count} * n);
+    if (!src) return false;
+    uint32_t w = n;
+    for (uint32_t i = 0; i < dr.count && w == n; ++i)
+        if (index_at(src, n, i) == ones) w = n * 2;
+    if (w > 4) return false; // vertex 0xffffffff next to another restart index: no wider type
+    const uint32_t wide = all_ones(w);
+    uint8_t* cpu = nullptr;
+    uint32_t gpu = 0;
+    if (!a.alloc(*g_pipe.dev, dr.count * w, 4, cpu, gpu)) return false;
+    for (uint32_t i = 0; i < dr.count; ++i) {
+        const uint32_t v = index_at(src, n, i);
+        const uint32_t o = v == ib.restart_index ? wide : v;
+        __builtin_memcpy(cpu + i * w, &o, w);
+    }
+    out = {gpu, dr.count * w, 0, w, true};
     return true;
 }
 
@@ -348,6 +389,8 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     Batch& b = g_pipe.batch;
     Arena& a = g_pipe.arena;
     if (!batch_use(d, g_pipe.queue, a, b, st)) return false;
+    Indices ix;
+    if (dr.indexed && !indices(self, a, st.ib, dr, ix)) return false;
 
     FsKey fk;
     __builtin_memset(static_cast<void*>(&fk), 0, sizeof fk); // memcmp keys: padding zeroed too
@@ -425,13 +468,12 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     if ((dr.indexed && dr.base_vertex) || dr.base_instance)
         cl::base_vertex_base_instance(s.w(), ver, dr.indexed ? static_cast<uint32_t>(dr.base_vertex) : 0u, dr.base_instance);
     if (dr.indexed) {
-        const uint32_t ib = st.ib.index_bytes;
-        cl::index_buffer_setup(s.w(), ver, gpu_addr(st.ib.mem.vram), static_cast<uint32_t>(st.ib.mem.size));
+        cl::index_buffer_setup(s.w(), ver, ix.addr, ix.size);
         batch_uses(st.ib.mem.vram, st.ib.mem.size);
         if (dr.instances > 1)
-            cl::indexed_instanced(s.w(), ver, prim, index_type(ib), dr.count, st.ib.restart, dr.instances, dr.first * ib);
+            cl::indexed_instanced(s.w(), ver, prim, index_type(ix.bytes), dr.count, ix.restart, dr.instances, ix.first);
         else
-            cl::indexed_prims(s.w(), ver, prim, index_type(ib), dr.count, st.ib.restart, dr.first * ib);
+            cl::indexed_prims(s.w(), ver, prim, index_type(ix.bytes), dr.count, ix.restart, ix.first);
     } else if (dr.instances > 1) {
         cl::vertex_array_instanced(s.w(), ver, prim, dr.count, dr.instances, dr.first);
     } else {

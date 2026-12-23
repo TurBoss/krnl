@@ -205,8 +205,9 @@ static void test_draw(uint32_t ver) {
     st.ib.mem = {ib - kVaBase, 6 * 2}, st.ib.index_bytes = 2, st.ib.restart = true, st.ib.restart_index = 0xffff;
     dr = {}, dr.indexed = true, dr.count = 6, dr.base_vertex = -1;
     CHECK(fb.pipe_draw(&fb, st, dr));
-    st.ib.restart_index = 7; // no hardware restart index other than all ones
-    CHECK(!fb.pipe_draw_supported(&fb, st, dr));
+    st.ib.restart_index = 7; // converted to all ones in a copy
+    CHECK(fb.pipe_draw_supported(&fb, st, dr));
+    st.ib.restart_index = 0xffff;
     // A scissored clear is drawn: one more shader state, a triangle strip
     st.scissor_en = true, st.scissor = {8, 8, 16, 16};
     P::Clear cc;
@@ -222,6 +223,39 @@ static void test_draw(uint32_t ver) {
     CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kIndexedPrimList) == 1);
     CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kBaseVertexBaseInstance) == 2);
     CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kFlatShadeFlags) == 4);
+    // Restart index 7: the draw reads a copy with 7 as all ones, 32-bit once 0xffff is a vertex
+    {
+        uint16_t* idx = reinterpret_cast<uint16_t*>(sys_cpu(&fb, st.ib.mem.vram, 12));
+        const uint16_t src[6] = {0, 1, 7, 2, 3, 4};
+        __builtin_memcpy(idx, src, sizeof src);
+        st.ib.restart_index = 7;
+        dr = {}, dr.indexed = true, dr.count = 6;
+        CHECK(fb.pipe_draw(&fb, st, dr));
+        idx[5] = 0xffff;
+        CHECK(fb.pipe_draw(&fb, st, dr));
+        st.ib.index_bytes = 4, st.ib.mem.size = 24;
+        uint32_t* idx32 = reinterpret_cast<uint32_t*>(idx);
+        const uint32_t src32[6] = {0, 1, 7, 2, 3, 0xffffffffu};
+        __builtin_memcpy(idx32, src32, sizeof src32);
+        CHECK(!fb.pipe_draw(&fb, st, dr)); // no wider type
+        st.ib.index_bytes = 2, st.ib.mem.size = 12, st.ib.restart_index = 0xffff;
+        CHECK(batch_flush(d, g_pipe.queue, g_pipe.arena, g_pipe.batch));
+        validate_last(ver);
+        const Job& rj = g_jobs.back();
+        CHECK(count_op(ver, rj.bin_start, rj.bin_end, cl::kIndexedPrimList) == 2);
+        CHECK(count_op(ver, rj.bin_start, rj.bin_end, cl::kIndexBufferSetup) == 2);
+        // The copies: 16-bit with 0xffff for 7, then 32-bit
+        const uint16_t want16[6] = {0, 1, 0xffff, 2, 3, 4};
+        const uint32_t want32[6] = {0, 1, 0xffffffffu, 2, 3, 0xffff};
+        bool found16 = false, found32 = false;
+        for (const Region& r : g_mem) {
+            for (uint32_t o = 0; o + sizeof want32 <= r.bytes; o += 4) {
+                found16 |= !__builtin_memcmp(r.cpu + o, want16, sizeof want16) && r.cpu + o != reinterpret_cast<uint8_t*>(idx);
+                found32 |= !__builtin_memcmp(r.cpu + o, want32, sizeof want32);
+            }
+        }
+        CHECK(found16 && found32);
+    }
     // An occlusion query around one draw: the binning list counts into its slot, then stops
     P::Query* q = fb.pipe_query_create(&fb, abi::PipeQueryType::kSamplesPassed, 0);
     CHECK(q && fb.pipe_query_begin(&fb, q));
