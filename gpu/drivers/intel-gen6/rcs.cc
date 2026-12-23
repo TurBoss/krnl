@@ -1,8 +1,10 @@
-// Intel Gen6 to Gen7.5 render engine (Sandy Bridge and Haswell): workarounds, L3 partitions, 3D pipeline selection and self-test
+// Intel Gen6 to Gen7.5 render engine (Sandy Bridge, Ivy Bridge and Haswell): workarounds, L3 partitions, 3D pipeline selection
+// and self-test
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "render_cmd75.h"
+#include "render_cmd7.h"
+#include "gen70_genxml.h"
 #include "regs.h"
 #include "core/mem.h"
 
@@ -23,6 +25,29 @@ void hsw_workarounds(Device& d) {
     d.rmw(reg::kFfThreadMode, reg::kFfVsRefCnt, 0); // WaVSRefCountFullforceMissDisable
     d.wr(reg::kHalfSliceChicken3, intel::masked_en(1u << 9)); // WaSampleCChickenBitEnable
     d.wr(reg::kCacheMode0, intel::masked_dis(1u << 2));
+    d.wr(reg::kRcsMode, intel::masked_en(reg::kGfxTlbExplicit | reg::kGfxReplay) | intel::masked_dis(reg::kGfxPpgtt));
+    d.wr(reg::kGtMode, (1u << 9 | 1u << 7) << 16 | 1u << 9); // 16x4 pixel hashing
+    d.wr(reg::kRcsMiMode, intel::masked_en(1u << 14)); // WaDisableAsyncFlipPerfMode
+}
+
+// i915 of Linux 7.2: intel_clock_gating.c:255 ivb_init_clock_gating(), gt/intel_workarounds.c:1098 ivb_gt_workarounds_init(),
+// :347 gen7_ctx_workarounds_init() and :2235 rcs_engine_wa_init()
+void ivb_workarounds(Device& d) {
+    d.wr(reg::kRowChicken2, intel::masked_en(1u << 0)); // DOP clock gating off, GT2 has the register twice
+    if (d.chip->gt > 1) d.wr(reg::kRowChicken2Gt2, intel::masked_en(1u << 0));
+    d.wr(reg::kUcgCtl2, 1u << 13);                // WaDisableRCZUnitClockGating
+    d.rmw(reg::kSqChickenMbc, 0, 1u << 11);       // WaCatErrorRejectionIssue
+    d.rmw(reg::kMbcSnpcr, 3u << 21, 1u << 21);    // medium snoop of the last level cache
+    d.wr(reg::kCommonSliceChicken1, intel::masked_dis(1u << 10)); // WaDisableRHWOOptimizationForRenderHang
+    d.wr(reg::kL3CntlReg1, 0x3c47ff8c);           // WaApplyL3ControlAndL3ChickenMode
+    d.wr(reg::kL3ChickenMode, 0x20000000);
+    d.rmw(reg::kL3SqcReg4, 1u << 27, 0);          // WaForceL3Serialization
+    d.wr(reg::kRcsBase + reg::kInstpm, intel::masked_en(1u << 7)); // ordered constant buffers
+    d.wr(reg::kCacheMode0, intel::masked_dis(1u << 0)); // WaDisable_RenderCache_OperationalFlush
+    d.wr(reg::kCacheMode1, intel::masked_en(1u << 6));  // WaDisable4x2SubspanOptimization
+    d.wr(reg::kChicken3d3, intel::masked_en(1u << 10)); // WaDisableEarlyCull
+    d.rmw(reg::kFfThreadMode, 0x77070, 0);        // WaVSThreadDispatchOverride: the hardware schedules
+    if (d.chip->gt == 1) d.wr(reg::kHalfSliceChicken1, intel::masked_en(1u << 3)); // WaDisablePSDDualDispatchEnable
     d.wr(reg::kRcsMode, intel::masked_en(reg::kGfxTlbExplicit | reg::kGfxReplay) | intel::masked_dis(reg::kGfxPpgtt));
     d.wr(reg::kGtMode, (1u << 9 | 1u << 7) << 16 | 1u << 9); // 16x4 pixel hashing
     d.wr(reg::kRcsMiMode, intel::masked_en(1u << 14)); // WaDisableAsyncFlipPerfMode
@@ -54,14 +79,24 @@ void emit_l3(Engine& e) {
         l.RegisterOffset = reg, l.DataDWord = v;
         emit(e, l);
     };
-    l3_partitions(false, [&] { pipe_control(e, kDcFlush | reg::kPcCsStall); },
-                  [&] { pipe_control(e, kReadOnly | reg::kPcCsStall | reg::kPcScoreboardStall); }, load);
+    const auto dc = [&] { pipe_control(e, kDcFlush | reg::kPcCsStall); };
+    const auto invalidate = [&] { pipe_control(e, kReadOnly | reg::kPcCsStall | reg::kPcScoreboardStall); };
+    if (e.d->hsw()) l3_partitions<L3SQCREG1, L3CNTLREG2, L3CNTLREG3>(false, dc, invalidate, load);
+    else l3_partitions<gx70::L3SQCREG1, gx70::L3CNTLREG2, gx70::L3CNTLREG3>(false, dc, invalidate, load);
 }
 
 enum : uint32_t { kDraws, kRest, kContexts };
 constexpr uint32_t kHswContext = 17 * kPage, kContextDwords = 48; // HSW_CXT_TOTAL_SIZE of i915
 
-// The other engines send no sleep messages meanwhile, and the store at the end gives the switch time (mi_set_context() of i915).
+// Ivy Bridge reports the size in 64 bytes: extended and vertex fetch state (i915 gt/intel_engine_cs.c:299)
+uint32_t context_bytes(Device& d) {
+    if (d.hsw()) return kHswContext;
+    const uint32_t v = d.rd(reg::kCxtSizeGen7), size = ((v >> 9 & 0x7f) + (v & 0x3f)) * 64;
+    return (size + kPage - 1) & ~(kPage - 1);
+}
+
+// On Haswell the other engines send no sleep messages meanwhile, and the store at the end gives the switch time
+// (mi_set_context() of i915).
 void emit_context(Engine& e, uint32_t index, uint32_t flags) {
     static constexpr uint32_t kOthers[] = {reg::kBcsBase, reg::kVcsBase, reg::kVecsBase};
     const auto sleep_messages = [&](bool on) {
@@ -72,15 +107,18 @@ void emit_context(Engine& e, uint32_t index, uint32_t flags) {
             emit(e, l);
         }
     };
+    const bool hsw = e.d->hsw();
     ring_emit(e, reg::kMiArbOnOff);
-    sleep_messages(false);
+    if (hsw) sleep_messages(false);
     ring_emit(e, reg::kMiNoop);
     ring_emit(e, reg::kMiSetContext);
-    ring_emit(e, static_cast<uint32_t>(e.contexts.gtt) + index * kHswContext | reg::kCtxGtt | reg::kCtxSaveExt | flags);
+    const uint32_t at = static_cast<uint32_t>(e.contexts.gtt + index * (e.contexts.size / kContexts));
+    ring_emit(e, at | reg::kCtxGtt | reg::kCtxSaveExt | flags);
     ring_emit(e, reg::kMiNoop);
-    sleep_messages(true);
+    if (hsw) sleep_messages(true);
     MI_STORE_REGISTER_MEM m;
-    m.UseGlobalGTT = true, m.RegisterAddress = reg::kVecsBase + reg::kPsmiCtl, m.MemoryAddress = e.hws.gtt + kHwsScratch;
+    m.UseGlobalGTT = true, m.RegisterAddress = (hsw ? reg::kVecsBase : reg::kRcsBase) + reg::kPsmiCtl;
+    m.MemoryAddress = e.hws.gtt + kHwsScratch;
     emit(e, m);
     ring_emit(e, reg::kMiArbOnOff | 1u);
 }
@@ -95,7 +133,8 @@ void emit_basics(Engine& e) {
 bool setup(Device& d) {
     Engine& e = *d.rcs;
     if (d.snb()) snb_workarounds(d);
-    else hsw_workarounds(d);
+    else if (d.hsw()) hsw_workarounds(d);
+    else ivb_workarounds(d);
     if (!ring_begin(e, 96 + (e.contexts ? 2 * kContextDwords + 64 : 0))) return false;
     pipe_control(e, reg::kPcFlush | reg::kPcCsStall);
     pipe_control(e, reg::kPcInvalidate | reg::kPcCsStall | reg::kPcScoreboardStall);
@@ -174,13 +213,14 @@ bool clock_read(Device& d, uint64_t& ticks) {
 }
 
 bool rcs_init(Device& d) {
-    if (!d.snb() && !d.hsw()) return d.fail("rcs: unsupported generation");
     auto* e = gpu::make<Engine>();
     if (!e) return d.fail("rcs: out of memory");
     d.rcs = e;
     e->name = "rcs", e->base = reg::kRcsBase, e->reset = reg::kResetRender, e->render = true;
     e->hws_pga = d.gen7() ? reg::kRcsHwsPgaGen7 : reg::kRcsBase + reg::kHwsPgaGen6, e->setup = setup;
-    if (d.hsw() && !sysmem_alloc(d, e->contexts, kContexts * kHswContext)) return d.fail("rcs: out of memory");
+    const uint32_t context = d.gen7() ? context_bytes(d) : 0;
+    if (d.gen7() && !context) return d.fail("rcs: no context size");
+    if (context && !sysmem_alloc(d, e->contexts, kContexts * context)) return d.fail("rcs: out of memory");
     if (engine_start(d, *e) && self_test(d)) return true;
     e->ok = false;
     return false;

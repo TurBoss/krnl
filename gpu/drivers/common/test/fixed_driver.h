@@ -612,6 +612,38 @@ void random_sampler(P::Sampler& s, P::Texture& t) {
     }
 }
 
+// Alpha within this of the reference leaves the alpha test to the card's rounding: half a step of the vertex colours, a
+// step of whole colour starts, the texture slack (in 255ths); exact half steps on the threshold from linear filters
+// (GL_CLAMP's border and edge texel) or GL_ADD_SIGNED, within the float rounding of the reference (scale: of the shifts)
+float alpha_half(const P::State& st, uint32_t units, uint32_t slack, double scale) {
+    bool ties = false;
+    for (uint32_t u = 0; u < g_rig.units; ++u) {
+        const P::Sampler& s = st.tex[1][u].samp;
+        ties |= (units >> u & 1) && (s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear || s.mip == abi::PipeMipFilter::kLinear ||
+                                     st.ff->unit[u].env.op_a == static_cast<uint32_t>(PipeEnvOp::kAddSigned));
+    }
+    return std::max({g_rig.vertex_color_bits ? 0.5f / static_cast<float>((1u << g_rig.vertex_color_bits) - 1) : 0.0f, g_rig.color_start ? 1.0f / 255 : 0.0f,
+                     static_cast<float>(slack) / 255, ties ? static_cast<float>(scale) * 0x1p-18f : 0.0f});
+}
+// Pixels whose colour or depth differ with the alpha reference half above and below it; reference() draws the scene
+// in the software pipe, which is back at its start after this
+std::vector<bool> undecided_alpha(P::State& st, P::Fixed& f, float half, const std::function<void()>& reference) {
+    if (half <= 0 || f.alpha_func == PipeCompare::kAlways || f.alpha_func == PipeCompare::kNever) return {};
+    const float ref0 = f.alpha_ref;
+    const std::vector<uint8_t> start[2] = {ref_save(st.color[0]), ref_save(st.zs)};
+    std::vector<uint32_t> edge[2][2];
+    for (int k = 0; k < 2; ++k) {
+        f.alpha_ref = ref0 + (k ? half : -half);
+        reference();
+        edge[k][0] = pixels(st.color[0], false), edge[k][1] = st.zs.valid() ? pixels(st.zs, false) : std::vector<uint32_t>();
+        ref_load(st.color[0], start[0]), ref_load(st.zs, start[1]);
+    }
+    f.alpha_ref = ref0;
+    std::vector<bool> undecided(size_t{kW} * kH);
+    for (uint32_t i = 0; i < kW * kH; ++i) undecided[i] = edge[0][0][i] != edge[1][0][i] || (!edge[0][1].empty() && edge[0][1][i] != edge[1][1][i]);
+    return undecided;
+}
+
 void test_pictures(uint32_t rounds) {
     g_rig.open();
     g_where = g_rig.name + ", old hooks";
@@ -792,25 +824,7 @@ void test_pictures(uint32_t rounds) {
             const bool nearest = tb.samp.mag == abi::PipeFilter::kNearest || tb.samp.min == abi::PipeFilter::kNearest;
             slack = std::max(slack, nearest ? step : static_cast<uint32_t>(std::ceil(step * g_rig.texel_slack)));
         }
-        // alpha within half a step of the vertex colours, a step of whole colour starts or the texture slack around the
-        // reference: the card's rounding decides the test
-        std::vector<bool> undecided;
-        const float half = std::max({g_rig.vertex_color_bits ? 0.5f / static_cast<float>((1u << g_rig.vertex_color_bits) - 1) : 0.0f, g_rig.color_start ? 1.0f / 255 : 0.0f,
-                                     static_cast<float>(slack) / 255});
-        if (half > 0 && f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
-            const float ref0 = f->alpha_ref;
-            const std::vector<uint8_t> start[2] = {ref_save(st->color[0]), ref_save(st->zs)};
-            std::vector<uint32_t> edge[2][2];
-            for (int k = 0; k < 2; ++k) {
-                f->alpha_ref = ref0 + (k ? half : -half);
-                reference();
-                edge[k][0] = pixels(st->color[0], false), edge[k][1] = st->zs.valid() ? pixels(st->zs, false) : std::vector<uint32_t>();
-                ref_load(st->color[0], start[0]), ref_load(st->zs, start[1]);
-            }
-            f->alpha_ref = ref0;
-            undecided.resize(size_t{kW} * kH);
-            for (uint32_t i = 0; i < kW * kH; ++i) undecided[i] = edge[0][0][i] != edge[1][0][i] || (!edge[0][1].empty() && edge[0][1][i] != edge[1][1][i]);
-        }
+        const std::vector<bool> undecided = undecided_alpha(*st, *f, alpha_half(*st, units, slack, scale), reference);
         reference();
         g_rig.finish();
 
@@ -894,6 +908,67 @@ void corners(const P::Texture& t, uint32_t level, uint32_t face, float (*tc)[3])
     for (int k = 0; k < 4; ++k)
         for (int i = 0; i < 3; ++i)
             tc[k][i] = cube ? kMajor[face][i] + kS[face][i] * (k & 1 ? 1.0f : -1.0f) + kT[face][i] * (k >> 1 ? 1.0f : -1.0f) : i == 0 ? (k & 1 ? (rect ? w : 1) : 0) : i == 1 ? (k >> 1 ? (rect ? h : 1) : 0) : volume ? (static_cast<float>(face) + 0.5f) / static_cast<float>(slices) : 0;
+}
+
+// Linear filters of GL_CLAMP average the border and an edge texel: an alpha on the threshold of the alpha test, which
+// only pixels of undecided_alpha may differ on
+void test_alpha_tie() {
+    if (!(g_rig.caps.tex_wraps >> static_cast<uint32_t>(abi::PipeWrap::kClamp) & 1)) return;
+    g_rig.open();
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt);
+    f->unit[0].flags = abi::kPipeEnvEnable;
+    abi::PipeTexEnv& e = f->unit[0].env; // GL_REPLACE
+    e.op_rgb = e.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
+    for (uint32_t& o : e.operand_a) o = static_cast<uint32_t>(PipeEnvOperand::kAlpha);
+    P::TexBinding& b = st->tex[1][0];
+    P::Texture& t = b.tex;
+    t.fmt = PipeFmt::kB8G8R8A8Unorm, t.target = PipeTexTarget::k2D, t.width = t.height = 32, t.depth = t.levels = 1, t.driver_layout = true;
+    place_texture(t, g_rig.tex_at, std::max(dev()->pipe_tex_size(dev(), t), P::linear_size(t.fmt, t.target, 32, 32, 1, 1, 1)));
+    b.samp.min = b.samp.mag = abi::PipeFilter::kLinear, b.samp.mip = abi::PipeMipFilter::kNone;
+    b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kClamp;
+    // one texel a pixel, centres on texel centres: the 32 pixels around the texture clamp to its edge
+    const float tc[4][3] = {{-1, -1, 0}, {2, -1, 0}, {-1, 2, 0}, {2, 2, 0}};
+    std::vector<float> d;
+    quad(d, 1, 0, 96, 96, 0.5f, 0xff808080u, tc);
+    fb::tnl::Batch tri;
+    tri.data = d.data(), tri.verts = 6, tri.stride = 10, tri.units = 1;
+    uint32_t ties = 0;
+    for (const uint32_t pair : {15u | 198u << 8, 0u | 213u << 8, 254u | 1u << 8, 100u | 101u << 8})
+        for (const PipeCompare func : {PipeCompare::kGreater, PipeCompare::kGreaterEqual, PipeCompare::kLess, PipeCompare::kLessEqual}) {
+            const uint32_t border = pair & 255, texel = pair >> 8, mid = (border + texel) / 2;
+            g_where = g_rig.name + ", alpha tie " + std::to_string(border) + "/" + std::to_string(texel) + " func " + std::to_string(static_cast<uint32_t>(func));
+            const std::vector<uint32_t> px(32 * 32, texel << 24 | 0x4080c0u);
+            bool ok = dev()->pipe_tex_write(dev(), t, 0, 0, 0, 0, 32, 32, px.data());
+            memcpy(g_mem + soft::texels_at(t.mem.vram) + P::linear_offset(t, 0, 0), px.data(), px.size() * 4);
+            for (int k = 0; k < 4; ++k) b.samp.border[k] = k == 3 ? static_cast<float>(border) / 255 : 0.25f;
+            P::Clear c;
+            c.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+            ok &= clear_both(*st, c);
+            // as test_pictures: the card's reference a step, the software's between the two steps around the average
+            const bool below = func == PipeCompare::kLess || func == PipeCompare::kGreaterEqual;
+            f->alpha_func = func, f->alpha_ref = static_cast<float>(below ? mid + 1 : mid) / 255;
+            g_notes.clear();
+            ok &= dev()->draw_tris(dev(), *st, tri);
+            g_rig.finish();
+            check(ok && g_notes.empty(), "%s: draw", g_where.c_str());
+            f->alpha_ref = (static_cast<float>(mid) + 0.5f) / 255;
+            const auto reference = [&] { on_reference(*st, nullptr, &tri); };
+            const std::vector<bool> undecided = undecided_alpha(*st, *f, alpha_half(*st, 1, 0, 1), reference);
+            reference();
+            const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
+            uint32_t differ = 0, open = 0;
+            for (uint32_t i = 0; i < kW * kH; ++i) {
+                const bool apart = distance(st->color[0].fmt, hw[i], sw[i]) > 3;
+                ties += apart;
+                if (!undecided.empty() && undecided[i]) ++open;
+                else differ += apart;
+            }
+            // the four strips of 32 x 32 pixels along the edges, not the inside or the corners
+            check(differ == 0 && open <= 4 * 32 * 32, "%s: %u pixels differ, %u undecided", g_where.c_str(), differ, open);
+        }
+    printf("%-18s alpha ties: %u pixels the card's rounding decides\n", g_rig.name.c_str(), ties);
 }
 
 // Draws b to w x h pixels with a level and face at the corners of the quad; the pixels that differ from the software pipe

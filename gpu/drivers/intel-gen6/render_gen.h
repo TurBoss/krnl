@@ -16,16 +16,23 @@ struct StateGen {
     void (*timestamp)(Batch& b, uint64_t addr);
     void (*threads)(const Device& d, uint32_t* n); // of the stages in the order of Render::scratch
 };
-extern const StateGen kState60, kState75;
+extern const StateGen kState60;
 
 void power_up60(Device& d); // prepares what request_batch() runs ahead of the first batch
 
-// emit_compute() of the generations
+// emit_compute() and emit_hiz() of the generations; render_state.cc and render_compute.cc build hsw and ivb
 bool compute60(Device& d, Batch& b, const ComputeSetup& s);
-bool compute75(Device& d, Batch& b, const ComputeSetup& s);
-
 bool emit_hiz60(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* stencil, uint8_t value);
-bool emit_hiz75(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* stencil, uint8_t value);
+namespace hsw {
+extern const StateGen kState7;
+bool compute7(Device& d, Batch& b, const ComputeSetup& s);
+bool emit_hiz7(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* stencil, uint8_t value);
+} // namespace hsw
+namespace ivb {
+extern const StateGen kState7;
+bool compute7(Device& d, Batch& b, const ComputeSetup& s);
+bool emit_hiz7(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* stencil, uint8_t value);
+} // namespace ivb
 
 // In the format of the buffer
 template <class DepthBuffer> uint32_t clear_value(const HwSurf& z) {
@@ -36,6 +43,6 @@ template <class DepthBuffer> uint32_t clear_value(const HwSurf& z) {
     return v;
 }
 
-inline uint32_t subslices(const Device& d) { return 1u << (d.chip->gt - 1); } // of Haswell
+inline uint32_t subslices(const Device& d) { return d.hsw() ? 1u << (d.chip->gt - 1) : 1u; }
 
 } // namespace fb::gen6
