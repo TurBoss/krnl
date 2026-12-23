@@ -35,7 +35,7 @@ uint32_t Isel::patch_slot(const S::Io& io) const {
 
 // g0 header, g1 URB handles of the patches, the primitive ids, a GRF of URB handles per input vertex, push constants
 const char* Isel::hs_prologue() {
-    if (g.verx10 != 120 && g.verx10 != 75) return "tessellation on this hardware generation";
+    if (g.verx10 != 125 && g.verx10 != 120 && g.verx10 != 75) return "tessellation on this hardware generation";
     if (!o.prev_vue || !o.patch_vertices || o.patch_vertices > S::kMaxPatchVertices) return "control shader without a vertex layout";
     if (g.vec4_dispatch) return hs_vec4_prologue();
     p.patch.vertices = m.patch_vertices, p.gs_invocations = m.patch_vertices;
@@ -186,7 +186,7 @@ void Isel::hs_end() {
 
 // g0 header with the URB handle of the patch and the primitive id, the coordinate, g4 URB handles, push constants
 const char* Isel::ds_prologue() {
-    if (g.verx10 != 120 && g.verx10 != 75) return "tessellation on this hardware generation";
+    if (g.verx10 != 125 && g.verx10 != 120 && g.verx10 != 75) return "tessellation on this hardware generation";
     if (!o.prev_patch) return "evaluation shader without a patch layout";
     if (g.vec4_dispatch) return ds_vec4_prologue();
     tess.layout = o.prev_patch, tess.flip = m.domain == S::Domain::kIsolines, tess.patch = Opnd{scalar(grf(0, Type::kUD)), kNoV};

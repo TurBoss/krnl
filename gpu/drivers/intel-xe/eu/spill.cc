@@ -2,9 +2,9 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Spilled registers move with OWORD block messages (Mesa brw_fs_reg_allocate.cpp emit_spill).
-// Block writes store the dwords of enabled channels only, reads fill the whole register. The messages are built in the last
-// message registers where the generation has them.
+// Spilled registers move with OWORD block messages (Mesa brw_fs_reg_allocate.cpp emit_spill), on Gfx12.5 with per-lane LSC
+// dword messages of up to 16 lanes. Writes store the dwords of enabled channels only, reads fill the whole register. The
+// messages are built in the last message registers where the generation has them.
 
 #include "drivers/intel-xe/eu/cg_int.h"
 #include "drivers/intel-xe/eu/msg.h"
@@ -46,7 +46,44 @@ struct Spiller {
         v.i = i;
         out.push(v);
     }
+    Reg lanes() const { return grf(sp.first + (Spill::kEntries + 1) * sp.unit, Type::kUD); }
+    // a0 descriptors as isel.cc plan_scratch, and the byte offsets of the lanes
+    void start_lsc() {
+        Inst i;
+        i.op = Op::kAnd, i.exec = 1, i.nomask = true, i.dst = msg(0);
+        i.src[0] = scalar(grf(0, Type::kUD, 20)), i.src[1] = imm_ud(0xfffffc00u);
+        push(i);
+        for (uint32_t n = 0; n < kScratchA0Lens; ++n) {
+            i.op = Op::kOr, i.dst = scalar(arf(kArfAddr, Type::kUD, scratch_a0(n)));
+            i.src[0] = scalar(msg(0)), i.src[1] = imm_ud(kSfidUgm | msg_ex_desc(n));
+            push(i);
+        }
+        i.op = Op::kMov, i.exec = 8, i.dst = retype(msg(0), Type::kUW), i.src[0] = retype(imm_ud(0x76543210u), Type::kUV);
+        push(i);
+        i.op = Op::kShl, i.dst = lanes(), i.src[0] = retype(msg(0), Type::kUW), i.src[1] = imm_ud(2);
+        push(i);
+        i.op = Op::kAdd, i.dst = offset(lanes(), kGrfBytes), i.src[0] = lanes(), i.src[1] = imm_ud(32);
+        push(i);
+    }
+    void transfer_lsc(bool write, uint32_t k, bool nomask) {
+        const uint32_t n = regs[e[k].v].size, at = sp.base + sp.slot[e[k].v];
+        for (uint32_t j = 0; j < n; j += 2) {
+            const uint32_t c = n - j < 2 ? n - j : 2;
+            Inst a;
+            a.op = Op::kAdd, a.exec = static_cast<uint8_t>(8 * c), a.nomask = true;
+            a.dst = msg(0), a.src[0] = lanes(), a.src[1] = imm_ud(at + j * kGrfBytes);
+            push(a);
+            Inst s;
+            s.op = Op::kSend, s.exec = static_cast<uint8_t>(8 * c), s.nomask = nomask;
+            s.src[0] = msg(0), s.src[1] = write ? grf(reg(k) + j, Type::kUD) : null_reg();
+            s.dst = write ? null_reg() : grf(reg(k) + j, Type::kUD);
+            if (!set_msg(s, scratch_lsc(write, g), c, write ? c : 0, write ? 0 : c, false, g)) err = "spill message";
+            use_scratch_a0(s, write ? c : 0);
+            push(s);
+        }
+    }
     void start() {
+        if (g.scratch_lsc) return start_lsc();
         Inst z;
         z.op = Op::kMov, z.nomask = true, z.dst = msg(0), z.src[0] = g.mrfs ? grf(0, Type::kUD) : imm_ud(0);
         push(z);
@@ -67,6 +104,7 @@ struct Spiller {
         }
     }
     void transfer(bool write, uint32_t k, bool nomask) {
+        if (g.scratch_lsc) return transfer_lsc(write, k, nomask);
         const uint32_t n = regs[e[k].v].size, at = sp.base + sp.slot[e[k].v];
         if (header_at != at) {
             Inst a;

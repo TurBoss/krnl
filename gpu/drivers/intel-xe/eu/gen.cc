@@ -340,6 +340,7 @@ constexpr Gen gen(const char* name, uint16_t verx10, const Layout* l, const OpTa
     g.vec4_dispatch = verx10 < 80, g.split_send = verx10 >= 90;
     g.scratch_surface = verx10 >= 70 && verx10 < 80;
     g.scratch_bti = g.scratch_surface ? kBtScratch : verx10 >= 80 ? 253 : 255;
+    g.scratch_lsc = verx10 >= 125 && !xe2;
     return g;
 }
 

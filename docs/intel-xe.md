@@ -1178,9 +1178,18 @@ the notes say.
     distance always names its pipe.
   - The RegDist + SBID pair form of such instructions sets the SBID (`swsb_decode(..., unordered)`).
   - tmp/eu-isa checks encodings and descriptors against Mesa 27 for MTL-U and ARL-H, and scoreboards against
-    its pipe model.
-  - The 3D path still compiles for verx10 120: `verx10()` in xe.h. Selecting Xe-LPG there is part of the RCS
-    work.
+    its pipe model. `mtl_cg_test` decodes and validates whole compiled programs with Mesa 27 (`gen_validate`).
+  - The device headers give `gfx_ip()` (graphics IP x100); intel-common render.cc picks
+    `eu::gen_for_ip(gfx_ip(d))`.
+  - Code generation covers Gfx12.5 as Gfx12, apart from scratch memory. On Gfx12.5, g0.5[31:10] holds the offset
+    of the stage's `SURFTYPE_SCRATCH` surface state instead of a scratch base (ACM vol 2a "Scratch Space Buffer").
+    Accesses are LSC UGM dword messages with surface state addressing (`Gen::scratch_lsc`), per lane at byte
+    offsets in the thread's slot. The extended descriptor comes from a0, as Mesa `build_ex_desc` builds it:
+    g0.5 & ~0x3ff, the SFID and the data length. It sits at a0 byte 16 for reads, 20 / 24 for writes of one or
+    two registers (`scratch_a0()`). The prologue writes these once.
+    - temp arrays (`isel.cc`) use them directly;
+    - spills (`spill.cc`) add the byte offsets of 16 lanes, kept in two more GRFs behind the cache, to the slot
+      offset and move at most two registers per message.
 - **RCS.** RCS0 runs the DG1 bring-up with these changes:
   - the `mtl_rcs_offsets` context image (14 pages, as `GEN11_LR_CONTEXT_RENDER_SIZE`);
   - no `GEN8_MCR_SELECTOR` steering: every MCR access is steered explicitly;
