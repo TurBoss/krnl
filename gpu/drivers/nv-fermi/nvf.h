@@ -5,6 +5,7 @@
 #pragma once
 
 #include "drivers/nv-common/gpu.h"
+#include "drivers/nv-common/pushbuf.h"
 
 namespace fb::nvf {
 
@@ -101,38 +102,6 @@ void accel_hook(Device& d);
 // their work while hw_lost
 void accel_lost(Device& d);
 
-// Push buffer writer: method headers per cl906f, data written straight into the BAR1 ring.
-class Pb {
-public:
-    Pb(Device& d, uint32_t words) : d_(d), p_(push_reserve(d, words)), end_(p_ ? p_ + words : nullptr) {}
-    ~Pb() {
-        if (p_) push_commit(d_, p_);
-    }
-    Pb(const Pb&) = delete;
-    Pb& operator=(const Pb&) = delete;
-
-    [[nodiscard]] bool ok() const { return p_ != nullptr; }
-    void word(uint32_t v) {
-        if (p_ && p_ < end_) *p_++ = abi::cpu_to_le32(v);
-        else if (p_) d_.fail("push: reservation overflow");
-    }
-    void hdr(uint32_t op, uint32_t subc, uint32_t mthd, uint32_t n) { word(op | n << 16 | subc << 13 | mthd >> 2); }
-    template <class... V> void sq(uint32_t subc, uint32_t mthd, V... v) {
-        hdr(0x20000000, subc, mthd, sizeof...(v));
-        (word(static_cast<uint32_t>(v)), ...);
-    }
-    void ni(uint32_t subc, uint32_t mthd, uint32_t n) { hdr(0x60000000, subc, mthd, n); }
-    void one_inc(uint32_t subc, uint32_t mthd, uint32_t n) { hdr(0xa0000000, subc, mthd, n); }
-    // Immediate form carries 13 data bits; wider values use a one-word method packet.
-    void imm(uint32_t subc, uint32_t mthd, uint32_t v) {
-        if (v <= 0x1fff) hdr(0x80000000, subc, mthd, v);
-        else sq(subc, mthd, v);
-    }
-
-private:
-    Device& d_;
-    volatile uint32_t* p_;
-    volatile uint32_t* end_;
-};
+using Pb = nv::Pb<Device>;
 
 } // namespace fb::nvf

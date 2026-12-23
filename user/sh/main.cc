@@ -1066,9 +1066,9 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
             usr::close(ring, fd);
             return n == static_cast<int32_t>(wr.len);
         };
-        const bool ext2_ok = sync_ctl("/ext2/.ctl"), fat_ok = sync_ctl("/fat/.ctl");
+        const bool root_ok = sync_ctl("/.ctl"), ext2_ok = sync_ctl("/ext2/.ctl"), fat_ok = sync_ctl("/fat/.ctl");
         const bool disk_ok = sync_ctl("/dev/blk0.ctl");
-        g_last_status = ext2_ok && fat_ok && disk_ok ? 0 : 1;
+        g_last_status = root_ok && ext2_ok && fat_ok && disk_ok ? 0 : 1;
         sh_print(ring, cons_fd, shm_id, shm_buf, g_last_status ? "[sh] sync FAIL\n" : "[sh] sync OK\n");
     } else if (starts_with(cmd, "nice ") && cmd[5] != '\0') {
         bool neg = (cmd[5] == '-');
