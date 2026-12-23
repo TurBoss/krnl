@@ -1871,14 +1871,17 @@ $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 	$(CXX) $(USER_CXXFLAGS) -c user/nc/main.cc -o $(USER_DIR)/nc.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/nc.o $(LIBC_LIB)
 
-$(USER_DIR)/pietest.elf: tests/pietest/main.cc user/common/file_position.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld $(USER_LD) $(USER_LIB)
+$(USER_DIR)/pietest.elf: tests/pietest/main.cc user/common/file_position.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld user/user_pie_i860.ld $(USER_LD) $(USER_LIB) $(if $(filter i860,$(ARCH)),$(USER_DIR)/pic/libusr_mem.o)
 	@mkdir -p $(dir $@)
-ifneq ($(filter sparc sparc64 alpha hppa m68k i860,$(ARCH)),)
+ifneq ($(filter sparc sparc64 alpha hppa m68k,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
-	$(LD) -T $(USER_LD) -z max-page-size=$(if $(filter sparc64 alpha,$(ARCH)),8192,4096) --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc alpha hppa m68k i860,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=$(if $(filter sparc64 alpha,$(ARCH)),8192,4096) --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc alpha hppa m68k,$(ARCH)),$(USER_LIB))
 else ifeq ($(ARCH),ia64)
 	$(CXX) $(USER_PIE_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
 	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(USER_LIB)
+else ifeq ($(ARCH),i860)
+	$(CXX) $(USER_PIE_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
+	$(LD) -pie --no-dynamic-linker -T user/user_pie_i860.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(PIC_DIR)/libusr_mem.o $(I860_GCC_OBJS)
 else
 	$(CXX) $(USER_PIE_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o
@@ -1897,15 +1900,21 @@ endif
 ifeq ($(ARCH),m68k)
 LDSO_EXTRA := $(USER_DIR)/libusr_m68k_atomic.o $(USER_DIR)/libusr_m68k_fp.o
 endif
+ifeq ($(ARCH),i860)
+LDSO_EXTRA := $(I860_GCC_OBJS)
+endif
 
-$(USER_DIR)/ld.so.elf: user/ldso/main.cc include/abi/dyn.h user/common/ring_client.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld $(USER_LD) $(LDSO_EXTRA) $(USER_LIB)
+$(USER_DIR)/ld.so.elf: user/ldso/main.cc include/abi/dyn.h user/common/ring_client.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld user/user_pie_i860.ld $(USER_LD) $(LDSO_EXTRA) $(USER_LIB)
 	@mkdir -p $(dir $@)
-ifneq ($(filter sparc sparc64 alpha hppa m68k i860,$(ARCH)),)
+ifneq ($(filter sparc sparc64 alpha hppa m68k,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
-	$(LD) -T $(USER_LD) -z max-page-size=$(if $(filter sparc64 alpha,$(ARCH)),8192,4096) --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc alpha hppa m68k i860,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=$(if $(filter sparc64 alpha,$(ARCH)),8192,4096) --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc alpha hppa m68k,$(ARCH)),$(USER_LIB))
 else ifeq ($(ARCH),ia64)
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
 	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(USER_LIB)
+else ifeq ($(ARCH),i860)
+	$(CXX) $(USER_PIE_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
+	$(LD) -pie --no-dynamic-linker -T user/user_pie_i860.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(LDSO_EXTRA)
 else
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
 	$(LD) -pie -T user/user_pie.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(LDSO_EXTRA)
@@ -1936,6 +1945,12 @@ endif
 ifeq ($(ARCH),m68k)
 LIBC_PIC_OBJS += $(USER_DIR)/libusr_m68k_fp.o $(PIC_DIR)/libusr_m68k_atomic.o
 $(PIC_DIR)/libusr_m68k_atomic.o: user/libusr/m68k_atomic.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
+endif
+ifeq ($(ARCH),i860)
+LIBC_PIC_OBJS += $(PIC_DIR)/libusr_i860_atomic.o $(I860_GCC_OBJS)
+$(PIC_DIR)/libusr_i860_atomic.o: user/libusr/i860_atomic.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 endif
@@ -2044,10 +2059,18 @@ build/$(ARCH)/libSDL.so: $(PIC_DIR)/sdl.o $(PIC_DIR)/sdl_render.o build/$(ARCH)/
 	@mkdir -p $(dir $@)
 	$(LD) -shared -z now -z max-page-size=4096 --soname=libSDL.so -nostdlib -o $@ $(PIC_DIR)/sdl.o $(PIC_DIR)/sdl_render.o build/$(ARCH)/libGL.so build/$(ARCH)/libc.so
 
-build/$(ARCH)/libfoo.so: tests/dltest/libfoo.cc
+LIBFOO_GD :=
+ifeq ($(ARCH),i860)
+LIBFOO_GD := $(PIC_DIR)/libfoo_gd.o
+$(LIBFOO_GD): tests/dltest/libfoo_gd.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(filter-out -ftls-model=%,$(USER_PIC_CXXFLAGS)) -c $< -o $@
+endif
+
+build/$(ARCH)/libfoo.so: tests/dltest/libfoo.cc $(LIBFOO_GD)
 	@mkdir -p $(dir $@) $(PIC_DIR)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $(PIC_DIR)/libfoo.o
-	$(LD) -shared -z now -z max-page-size=4096 --soname=libfoo.so -nostdlib -o $@ $(PIC_DIR)/libfoo.o
+	$(LD) -shared -z now -z max-page-size=4096 --soname=libfoo.so -nostdlib -o $@ $(PIC_DIR)/libfoo.o $(LIBFOO_GD)
 
 build/$(ARCH)/libbar.so: tests/dltest/libbar.cc
 	@mkdir -p $(dir $@) $(PIC_DIR)

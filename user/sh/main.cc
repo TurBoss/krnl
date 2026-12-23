@@ -2727,11 +2727,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "socktest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "pietest");
     {
-        const int32_t dlfd = open_retry(ring, "/ext2/bin/dltest", abi::kOpenRead);
+        // root= mounts the disk at /
+        const char* dl_cmd = "exec /ext2/bin/dltest";
+        int32_t dlfd = open_retry(ring, dl_cmd + 5, abi::kOpenRead);
+        if (dlfd < 0) {
+            dl_cmd = "exec /bin/dltest";
+            dlfd = open_retry(ring, dl_cmd + 5, abi::kOpenRead);
+        }
         if (dlfd >= 0) {
             usr::close(ring, dlfd);
-            run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "exec /ext2/bin/dltest");
-            run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "exec /ext2/bin/dltest");
+            run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, dl_cmd);
+            run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, dl_cmd);
         } else {
             sh_print(ring, cons_fd, static_cast<uint32_t>(shm_id), shm_buf, "[sh] dltest SKIP\n");
         }

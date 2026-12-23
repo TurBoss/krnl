@@ -35,6 +35,7 @@ struct DlRuntimeOps {
     const char* (*dlerror)();
     size_t      (*tls_size)();
     uintptr_t   (*tls_init)(uintptr_t block);
+    intptr_t    (*tls_offset)(uintptr_t module); // of a module's block from the thread pointer, for __tls_get_addr
 };
 
 } // namespace abi

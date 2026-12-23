@@ -627,6 +627,16 @@ uintptr_t make_tls(uintptr_t at) {
 
 } // namespace krnl_libc
 
+#if defined(__i860__)
+// General dynamic TLS model: { module, offset } in the GOT; ld.so knows the module's block.
+extern "C" void* __tls_get_addr(const uintptr_t* index) {
+    uintptr_t tp;
+    asm("mov %%r30,%0" : "=r"(tp));
+    const intptr_t block = krnl_libc::__krnl_dl_ops ? krnl_libc::__krnl_dl_ops->tls_offset(index[0]) : 0;
+    return reinterpret_cast<void*>(tp + static_cast<uintptr_t>(block) + index[1]);
+}
+#endif
+
 // Programs with a library that uses the heap of libusr have that heap, too. It takes ring and session of the thread from here.
 namespace usr {
 [[gnu::weak]] void heap_fork_begin();

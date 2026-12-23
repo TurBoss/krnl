@@ -1117,10 +1117,38 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             return true;
         case 1u:   // R_860_32
         case 3u:   // R_860_GLOB_DAT
-        case 4u: { // R_860_JUMP_SLOT
+        case 4u: { // R_860_JUMP_SLOT (the PLT has no resolver entry: every slot is bound here)
             uintptr_t s = 0;
             if (!resolve(false, &s, nullptr, nullptr)) return false;
             *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        case 2u: { // R_860_COPY
+            uintptr_t s = 0;
+            const ElfSym* sym = nullptr;
+            if (!resolve(true, &s, nullptr, &sym)) return false;
+            if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
+            return true;
+        }
+        case 6u:   // R_860_TLS_DTPMOD32
+        case 7u:   // R_860_TLS_DTPOFF32
+        case 8u: { // R_860_TLS_TPOFF32
+            uintptr_t s = 0;
+            const Module* sm = nullptr;
+            const ElfSym* sym = nullptr;
+            if (!resolve(false, &s, &sm, &sym)) return false;
+            const intptr_t sv = sym ? static_cast<intptr_t>(sym->st_value) : 0;
+            if (!sm) { // undefined weak
+                *where = 0;
+                return true;
+            }
+            if (r_type != 7u && sm->tls_offset == 0) {
+                set_err("no static TLS block", sm->name);
+                return false;
+            }
+            if (r_type == 6u) *where = static_cast<uintptr_t>(sm - g_mods) + 1u;
+            else if (r_type == 7u) *where = static_cast<uintptr_t>(sv + A);
+            else *where = static_cast<uintptr_t>(sm->tls_offset + sv + A);
             return true;
         }
         default: break;
@@ -1510,6 +1538,11 @@ static const char* ld_dlerror() {
     return g_last_err;
 }
 
+// Module ids of the general dynamic TLS model are g_mods indices + 1; all blocks are in the static layout.
+static intptr_t ld_tls_offset(uintptr_t module) {
+    return (module - 1u < g_mod_count) ? g_mods[module - 1u].tls_offset : 0;
+}
+
 static abi::DlRuntimeOps g_dl_ops = {
     &ld_dlopen,
     &ld_dlsym,
@@ -1517,6 +1550,7 @@ static abi::DlRuntimeOps g_dl_ops = {
     &ld_dlerror,
     &ld_tls_size,
     &ld_tls_init,
+    &ld_tls_offset,
 };
 
 } // namespace

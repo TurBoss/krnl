@@ -16,6 +16,7 @@ constexpr uint16_t kEtExec = 2;
 constexpr uint16_t kEtDyn  = 3;
 
 constexpr uint16_t kEm386     = 3;
+constexpr uint16_t kEm860     = 7;
 constexpr uint16_t kEmMips    = 8;
 constexpr uint16_t kEmPpc     = 20;
 constexpr uint16_t kEmPpc64   = 21;
@@ -51,6 +52,7 @@ bool is_relative_reloc(uint16_t machine, uint64_t r_info, bool is64) {
         case kEmArm:     return r_type == 23u; // R_ARM_RELATIVE
         case kEmX86_64:  return r_type == 8u;
         case kEm386:     return r_type == 8u;
+        case kEm860:     return r_type == 5u; // R_860_RELATIVE
         case kEmPpc:
         case kEmPpc64:
         case kEmSparcV9: return r_type == 22u;
