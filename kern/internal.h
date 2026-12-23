@@ -1053,13 +1053,22 @@ extern size_t g_handoff_target;
 extern kern::Vec<LostOpen> g_lost_opens;
 template <typename T, size_t N> constexpr size_t countof(const T (&)[N]) { return N; }
 
-// A virtual machine of the HAL, by its id (kern lock held)
-struct VmObject {
-    uint32_t refs;             // descriptors, and the task that runs it
-    bool running;              // a CPU is in vm_run without the kernel lock
-    kern::Vec<uint32_t> shms;  // memory mapped into the guest
+// Virtual machines of the HAL (kern lock held)
+struct VcpuObject {
+    hal::Vcpu* hal;
+    bool running;     // a task is in kVmRun
+    bool kicked;
+    uint32_t cpu;     // + 1, that is in vcpu_run without the kernel lock; it clears this without the lock too
+    uint32_t entries; // of such a CPU
 };
-extern VmObject g_vms[16];
+struct VmObject {
+    uint32_t refs;                // descriptors, and the tasks that run its vCPUs
+    hal::Vm* hal;
+    uint32_t vcpu_count;
+    kern::Table<VcpuObject> vcpus;
+    kern::Vec<uint32_t> shms;     // memory mapped into the guest
+};
+extern kern::Table<VmObject> g_vms; // the first is not used
 void vm_release(uint32_t vm_id);
 void limit_timer(uint64_t at);
 extern IdleChoice* g_idle_choices;

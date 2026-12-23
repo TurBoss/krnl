@@ -1556,8 +1556,8 @@ extern "C" Vm86TrapFrame* hal_vm86_enter(const Vm86EntryRegs* regs, uint32_t vm_
 extern "C" [[noreturn]] void hal_vm86_return(uint32_t host_esp, Vm86TrapFrame* frame);
 
 constexpr size_t kMaxVm86Vms = 4u;
-struct Vm86Vm {
-    bool      used = false;
+struct Vm86Vm : hal::Vm, hal::Vcpu { // with one CPU
+    bool      used = false, has_vcpu = false;
     uint32_t* pd = nullptr;
     bool      vif = false;
     uint32_t  kept = 0;               // IOPL and NT, which real mode can set without an effect: programs detect a 386 by them
@@ -1567,6 +1567,12 @@ struct Vm86Vm {
     alignas(64) uint8_t fpu[sizeof(hal::TaskContext::fpu)]{};
 };
 Vm86Vm g_vm86_vms[kMaxVm86Vms]{};
+
+// The VM that this is, or nullptr for one of VT-x
+template <class T> Vm86Vm* vm86_of(T& handle) {
+    auto* vm = static_cast<Vm86Vm*>(&handle);
+    return vm >= g_vm86_vms && vm < g_vm86_vms + kMaxVm86Vms ? vm : nullptr;
+}
 
 // The LDT of a VM lies in the last page table of its half, for the kernel only.
 constexpr uint32_t kPteP = 1u, kPteW = 2u, kPteU = 4u, kVmLdt = kPhysMapBase - 0x400000u, kDescriptorsPerPage = 4096u / 8u;
@@ -1589,9 +1595,8 @@ uint64_t* vm_descriptor(const Vm86Vm& vm, uint32_t index) {
     return reinterpret_cast<uint64_t*>(phys_ptr(*vm_pte(vm, kVmLdt + index * 8u) & ~0xFFFu)) + index % kDescriptorsPerPage;
 }
 
-bool vm86_set_descriptor_op(int32_t vm_id, uint32_t index, uint64_t d) {
-    if (vm_id < 1 || static_cast<size_t>(vm_id) > kMaxVm86Vms || index >= 8192u) return false;
-    Vm86Vm& vm = g_vm86_vms[static_cast<size_t>(vm_id - 1)];
+bool vm86_set_descriptor_op(Vm86Vm& vm, uint32_t index, uint64_t d) {
+    if (index >= 8192u) return false;
     constexpr uint32_t kUserSegment = 0x7000u; // S and DPL 3
     if (!vm.used || (d != 0 && (static_cast<uint32_t>(d >> 32) & kUserSegment) != kUserSegment)) return false;
     while (index >= vm.descriptors) {
@@ -1674,12 +1679,12 @@ template <class F> bool vm86_monitor(Vm86Vm& vm, F f) {
     return ok;
 }
 
-int32_t vm86_create_op() {
-    if (!g_callbacks || !g_callbacks->alloc_pt_page || !g_callbacks->free_pt_page) return -1;
+Vm86Vm* vm86_create_op() {
+    if (!g_callbacks || !g_callbacks->alloc_pt_page || !g_callbacks->free_pt_page) return nullptr;
     for (size_t i = 0; i < kMaxVm86Vms; ++i) {
         if (g_vm86_vms[i].used) continue;
         const hal::PhysAddr pd_pa = g_callbacks->alloc_pt_page();
-        if (!pd_pa) return -1;
+        if (!pd_pa) return nullptr;
         auto* pd = reinterpret_cast<uint32_t*>(phys_ptr(pd_pa));
         for (size_t j = 0; j < 768; ++j) pd[j] = 0;
         for (size_t j = 768; j < 1024; ++j) pd[j] = g_kern_pd[j];
@@ -1696,15 +1701,12 @@ int32_t vm86_create_op() {
         fpu_restore(nullptr);
         fpu_save(vm.fpu);
         ctx_load(this_cpu().ctx);
-        return static_cast<int32_t>(i + 1u);
+        return &vm;
     }
-    return -1;
+    return nullptr;
 }
 
-void vm86_destroy_op(int32_t vm_id) {
-    if (vm_id < 1 || static_cast<size_t>(vm_id) > kMaxVm86Vms) return;
-    Vm86Vm& vm = g_vm86_vms[static_cast<size_t>(vm_id - 1)];
-    if (!vm.used) return;
+void vm86_destroy_op(Vm86Vm& vm) {
     if (g_callbacks && g_callbacks->free_pt_page) {
         for (uint32_t i = 0; i < vm.descriptors; i += kDescriptorsPerPage) g_callbacks->free_pt_page(*vm_pte(vm, kVmLdt + i * 8u) & ~0xFFFu);
         for (size_t j = 0; j < 768; ++j)
@@ -1714,10 +1716,7 @@ void vm86_destroy_op(int32_t vm_id) {
     vm = Vm86Vm{};
 }
 
-bool vm86_map_page_op(int32_t vm_id, uint64_t gpa, hal::PhysAddr hpa, bool writable) {
-    if (vm_id < 1 || static_cast<size_t>(vm_id) > kMaxVm86Vms) return false;
-    Vm86Vm& vm = g_vm86_vms[static_cast<size_t>(vm_id - 1)];
-    if (!vm.used || !vm.pd) return false;
+bool vm86_map_page_op(Vm86Vm& vm, uint64_t gpa, hal::PhysAddr hpa, bool writable) {
     if ((gpa & 0xFFFu) != 0 || (hpa & 0xFFFu) != 0 || gpa >= kVmLdt || hpa >= 0x100000000ULL) return false;
     uint32_t* pte = vm_pte(vm, static_cast<uint32_t>(gpa), hpa != 0);
     if (!pte) return hpa == 0;
@@ -1725,10 +1724,7 @@ bool vm86_map_page_op(int32_t vm_id, uint64_t gpa, hal::PhysAddr hpa, bool writa
     return true;
 }
 
-bool vm86_get_regs_op(int32_t vm_id, abi::VmRegs* out) {
-    if (!out || vm_id < 1 || static_cast<size_t>(vm_id) > kMaxVm86Vms) return false;
-    const Vm86Vm& vm = g_vm86_vms[static_cast<size_t>(vm_id - 1)];
-    if (!vm.used) return false;
+bool vm86_get_regs_op(const Vm86Vm& vm, abi::VmRegs* out) {
     *out = abi::VmRegs{};
     out->rax = vm.regs.eax; out->rbx = vm.regs.ebx; out->rcx = vm.regs.ecx; out->rdx = vm.regs.edx;
     out->rsi = vm.regs.esi; out->rdi = vm.regs.edi; out->rbp = vm.regs.ebp; out->rsp = vm.regs.esp;
@@ -1751,10 +1747,7 @@ bool vm86_get_regs_op(int32_t vm_id, abi::VmRegs* out) {
     return true;
 }
 
-bool vm86_set_regs_op(int32_t vm_id, const abi::VmRegs& in) {
-    if (vm_id < 1 || static_cast<size_t>(vm_id) > kMaxVm86Vms) return false;
-    Vm86Vm& vm = g_vm86_vms[static_cast<size_t>(vm_id - 1)];
-    if (!vm.used) return false;
+bool vm86_set_regs_op(Vm86Vm& vm, const abi::VmRegs& in) {
     vm.protected_mode = (in.cr0 & hw::kCr0Pe) != 0;
     if (!vm.protected_mode) vm.kept = static_cast<uint32_t>(in.rflags) & hal::x86::kVm86Kept;
     const uint32_t reach = vm.protected_mode ? ~0u : 0xFFFFu;
@@ -1871,10 +1864,7 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
     }
 }
 
-bool vm86_run_op(int32_t vm_id, abi::VmRun* run) {
-    if (!run || vm_id < 1 || static_cast<size_t>(vm_id) > kMaxVm86Vms) return false;
-    Vm86Vm& vm = g_vm86_vms[static_cast<size_t>(vm_id - 1)];
-    if (!vm.used || !vm.pd) return false;
+bool vm86_run_op(Vm86Vm& vm, abi::VmRun* run) {
     if (run->flags & abi::kVmRunGprs) {
         vm.regs.eax = static_cast<uint32_t>(run->rax);
         vm.regs.ebx = static_cast<uint32_t>(run->rbx);
@@ -1907,7 +1897,7 @@ bool vm86_run_op(int32_t vm_id, abi::VmRun* run) {
 }
 
 hal::x86::IntelVmx g_vmx;
-constexpr int32_t kVmxVms = static_cast<int32_t>(hal::x86::IntelVmx::kMaxVms); // the numbers behind them are those of VM86
+using hal::x86::IntelVmx;
 
 // VMX operation around a call only: outside of it the CPU may leave paging (kexec) and take INIT.
 struct VmxSession {
@@ -1939,67 +1929,75 @@ bool vm_query_op(abi::VmCaps* out) {
     out->backend = abi::kVmBackendVm86;
     out->caps = abi::kVmCapRealMode | abi::kVmCapUser32 | abi::kVmCapIrqInject;
     out->revision = 0x86u;
-    out->max_vcpus = static_cast<uint32_t>(kMaxVm86Vms);
+    out->max_vcpus = 1;
     out->max_gpa = kVmLdt; // real mode reaches 0x110000 of it
     if (vmx_available()) {
         out->backend = abi::kVmBackendIntelVtx;
         out->caps |= abi::kVmCapProtected32 | abi::kVmCapCpuid | abi::kVmCapMsr | (g_vmx.ept_available ? abi::kVmCapNestedPaging : 0u);
         out->revision = g_vmx.vmcs_rev;
-        out->max_vcpus = static_cast<uint32_t>(kVmxVms);
+        out->max_vcpus = ~0u;
         out->max_gpa = 1ull << 32;
     }
     return true;
 }
 
-int32_t vm_create_op(uint32_t flags) {
-    if (!vmx_available() || (flags & abi::kVmCreateUser32)) {
-        const int32_t id = vm86_create_op();
-        return id < 1 ? id : id + kVmxVms;
-    }
+hal::Vm* vm_create_op(uint32_t flags) {
+    if (!vmx_available() || (flags & abi::kVmCreateUser32)) return vm86_create_op();
+    return g_vmx.create_vm();
+}
+
+void vm_destroy_op(hal::Vm& vm) {
+    if (Vm86Vm* vm86 = vm86_of(vm)) vm86_destroy_op(*vm86);
+    else g_vmx.destroy_vm(static_cast<IntelVmx::Vm&>(vm));
+}
+
+bool vm_map_op(hal::Vm& vm, uint64_t gpa, hal::PhysAddr hpa, size_t pages, bool writable) {
+    Vm86Vm* vm86 = vm86_of(vm);
+    if (!vm86) return (hpa == 0 || hpa + pages * 4096ull <= kPhysMapSize) && g_vmx.map(static_cast<IntelVmx::Vm&>(vm), gpa, hpa, pages, writable);
+    for (uint64_t at = 0; at < pages * 4096ull; at += 4096u)
+        if (!vm86_map_page_op(*vm86, gpa + at, hpa ? hpa + at : 0, writable)) return false;
+    return true;
+}
+
+bool vm_set_descriptor_op(hal::Vm& vm, uint32_t index, uint64_t d) {
+    Vm86Vm* vm86 = vm86_of(vm);
+    return vm86 && vm86_set_descriptor_op(*vm86, index, d);
+}
+
+hal::Vcpu* vcpu_create_op(hal::Vm& vm) {
+    if (Vm86Vm* vm86 = vm86_of(vm)) return vm86->has_vcpu ? nullptr : (vm86->has_vcpu = true, vm86);
     const VmxSession session;
-    const int32_t id = session.on ? g_vmx.create_vm() : -1;
-    if (id < 1) return id;
+    IntelVmx::Vcpu* v = session.on ? g_vmx.create_vcpu(static_cast<IntelVmx::Vm&>(vm)) : nullptr;
+    if (!v) return nullptr;
     ctx_store(this_cpu().ctx);
     fpu_restore(nullptr);
-    fpu_save(g_vmx.at<uint8_t>(g_vmx.vms[id - 1].fpu_pa));
+    fpu_save(g_vmx.at<uint8_t>(v->fpu_pa));
     ctx_load(this_cpu().ctx);
-    return id;
+    return v;
 }
 
-void vm_destroy_op(int32_t vm_id) {
-    if (vm_id > kVmxVms) vm86_destroy_op(vm_id - kVmxVms);
-    else g_vmx.destroy_vm(vm_id);
-}
-
-bool vm_map_page_op(int32_t vm_id, uint64_t gpa, hal::PhysAddr hpa, bool writable) {
-    if (vm_id > kVmxVms) return vm86_map_page_op(vm_id - kVmxVms, gpa, hpa, writable);
-    return hpa < kPhysMapSize && g_vmx.map_ept_page(vm_id, gpa, hpa, writable);
-}
-
-bool vm_get_regs_op(int32_t vm_id, abi::VmRegs* out) {
-    if (vm_id > kVmxVms) return vm86_get_regs_op(vm_id - kVmxVms, out);
+bool vcpu_get_regs_op(hal::Vcpu& v, abi::VmRegs* out) {
+    if (const Vm86Vm* vm86 = vm86_of(v)) return vm86_get_regs_op(*vm86, out);
     const VmxSession session;
-    return session.on && g_vmx.get_regs(vm_id, out);
+    return session.on && g_vmx.get_regs(static_cast<IntelVmx::Vcpu&>(v), out);
 }
 
-bool vm_set_regs_op(int32_t vm_id, const abi::VmRegs& in) {
-    if (vm_id > kVmxVms) return vm86_set_regs_op(vm_id - kVmxVms, in);
+bool vcpu_set_regs_op(hal::Vcpu& v, const abi::VmRegs& in) {
+    if (Vm86Vm* vm86 = vm86_of(v)) return vm86_set_regs_op(*vm86, in);
     const VmxSession session;
-    return session.on && g_vmx.set_regs(vm_id, in);
+    return session.on && g_vmx.set_regs(static_cast<IntelVmx::Vcpu&>(v), in);
 }
 
-bool vm_set_descriptor_op(int32_t vm_id, uint32_t index, uint64_t d) { return vm_id > kVmxVms && vm86_set_descriptor_op(vm_id - kVmxVms, index, d); }
-
-bool vm_run_op(int32_t vm_id, abi::VmRun* run) {
-    if (vm_id > kVmxVms) return vm86_run_op(vm_id - kVmxVms, run);
-    if (vm_id < 1 || !g_vmx.vms[vm_id - 1].used) return false;
+bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
+    if (Vm86Vm* vm86 = vm86_of(v)) return vm86_run_op(*vm86, run);
     Cpu& me = this_cpu();
     const VmxSession session;
     if (!session.on) return false;
-    auto* fpu = g_vmx.at<uint8_t>(g_vmx.vms[vm_id - 1].fpu_pa);
+    auto& vcpu = static_cast<IntelVmx::Vcpu&>(v);
+    auto* fpu = g_vmx.at<uint8_t>(vcpu.fpu_pa);
     ctx_store(me.ctx);
     fpu_restore(fpu);
-    const bool ok = g_vmx.run(vm_id, me.id, run);
+    const bool ok = g_vmx.run(vcpu, me.id, run);
     fpu_save(fpu);
     ctx_load(me.ctx);
     return ok;
@@ -2292,11 +2290,12 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .vm_query = vm_query_op,
         .vm_create = vm_create_op,
         .vm_destroy = vm_destroy_op,
-        .vm_map_page = vm_map_page_op,
-        .vm_get_regs = vm_get_regs_op,
-        .vm_set_regs = vm_set_regs_op,
+        .vm_map = vm_map_op,
         .vm_set_descriptor = vm_set_descriptor_op,
-        .vm_run = vm_run_op,
+        .vcpu_create = vcpu_create_op,
+        .vcpu_get_regs = vcpu_get_regs_op,
+        .vcpu_set_regs = vcpu_set_regs_op,
+        .vcpu_run = vcpu_run_op,
         .random = hal::x86::random_op,
     };
 

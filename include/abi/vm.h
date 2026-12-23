@@ -10,14 +10,16 @@ namespace abi {
 
 enum VmOp : uint32_t {
     kVmQuery     = 0, // addr = VmCaps* -> 0
-    kVmCreate    = 1, // addr = kVmCreate* flags -> vm fd (requires kCapSuper / uid 0)
+    kVmCreate    = 1, // addr = kVmCreate* flags -> vm fd, with vCPU 0 (requires kCapSuper / uid 0)
     kVmMapMem    = 2, // handle = vm fd, addr = const VmMapReq* -> 0
-    kVmGetRegs   = 3, // handle = vm fd, addr = VmRegs* -> 0
-    kVmSetRegs   = 4, // handle = vm fd, addr = const VmRegs* -> 0
-    kVmRun       = 5, // handle = vm fd, addr = VmRun* (in and out) -> 0, kErrInval for an event the guest cannot take
+    kVmGetRegs   = 3, // handle = vm fd, addr = VmRegs*, aux[0] = vCPU -> 0
+    kVmSetRegs   = 4, // handle = vm fd, addr = const VmRegs*, aux[0] = vCPU -> 0
+    kVmRun       = 5, // handle = vm fd, addr = VmRun* (in and out), aux[0] = vCPU -> 0, kErrInval for an event the guest cannot take
     kVmSetLdt    = 7, // handle = vm fd, addr = const VmLdtReq* -> 0, kErrInval for a descriptor that is no code or data of ring 3
     kVmAttachPci = 6, // handle = vm fd, aux[0] = PCI bdf -> 0 (binds IOMMU domain)
-    // kErrBusy while another thread runs the VM
+    kVmCreateVcpu = 8, // handle = vm fd -> number of the new vCPU, in real mode as after a reset
+    kVmKick      = 9, // handle = vm fd, aux[0] = vCPU: its kVmRun, or the next one if there is none, exits with kVmExitIntr
+    // kErrBusy for the registers of a vCPU that another thread runs; memory may change while they run
 };
 
 enum VmBackend : uint32_t {
@@ -71,7 +73,7 @@ struct VmCaps {
     uint32_t backend;      // VmBackend
     uint32_t caps;         // kVmCap* bitmask
     uint32_t revision;     // Backend hardware revision (SVM rev, VMCS rev, or 0x86)
-    uint32_t max_vcpus;    // Max vCPUs / ASIDs
+    uint32_t max_vcpus;    // of a VM; ~0 = as many as there is memory for
     uint64_t max_gpa;      // Maximum guest physical address (e.g. 1 MiB for VM86, 256 TiB for SVM/VT-x)
     uint32_t iommu_units;  // Active IOMMU hardware units
     uint32_t iommu_faults; // Recorded IOMMU fault count

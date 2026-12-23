@@ -245,6 +245,10 @@ enum HwRegStatus : int32_t {
     kHwRegAbsent = -3, // the register space does not exist on this machine
 };
 
+// A virtual machine and one of its CPUs, as the HAL knows them
+struct Vm {};
+struct Vcpu {};
+
 // Microkernel callbacks invoked by the HAL on interrupts/syscalls/faults.
 enum class DebugTrap : uint8_t { kBreakpoint, kStep };
 
@@ -440,15 +444,17 @@ struct HalOps {
     bool (*iommu_detach_device)(uint16_t bdf) = nullptr;
 
     bool (*vm_query)(abi::VmCaps* out) = nullptr;
-    int32_t (*vm_create)(uint32_t flags) = nullptr; // abi::kVmCreate*
-    void (*vm_destroy)(int32_t vm_id) = nullptr;
-    bool (*vm_map_page)(int32_t vm_id, uint64_t gpa, PhysAddr hpa, bool writable) = nullptr; // hpa 0 unmaps
-    bool (*vm_get_regs)(int32_t vm_id, abi::VmRegs* out) = nullptr;
-    bool (*vm_set_regs)(int32_t vm_id, const abi::VmRegs& in) = nullptr;
-    bool (*vm_set_descriptor)(int32_t vm_id, uint32_t index, uint64_t descriptor) = nullptr; // of the LDT
+    Vm* (*vm_create)(uint32_t flags) = nullptr; // abi::kVmCreate*
+    void (*vm_destroy)(Vm& vm) = nullptr; // and its vCPUs
+    // Contiguous pages of the host, or with hpa 0 none. vCPUs that run meanwhile see the change after their next exit.
+    bool (*vm_map)(Vm& vm, uint64_t gpa, PhysAddr hpa, size_t pages, bool writable) = nullptr;
+    bool (*vm_set_descriptor)(Vm& vm, uint32_t index, uint64_t descriptor) = nullptr; // of the LDT
+    bool (*vm_attach_pci)(Vm& vm, uint16_t bdf) = nullptr;
+    Vcpu* (*vcpu_create)(Vm& vm) = nullptr;
+    bool (*vcpu_get_regs)(Vcpu& vcpu, abi::VmRegs* out) = nullptr;
+    bool (*vcpu_set_regs)(Vcpu& vcpu, const abi::VmRegs& in) = nullptr;
     // Called without the kernel lock and with interrupts off; false for an event the guest cannot take
-    bool (*vm_run)(int32_t vm_id, abi::VmRun* run) = nullptr;
-    bool (*vm_attach_pci)(int32_t vm_id, uint16_t bdf) = nullptr;
+    bool (*vcpu_run)(Vcpu& vcpu, abi::VmRun* run) = nullptr;
 
     // 64 bits of the CPU's true random number generator; false when it has none or it fails.
     bool (*random)(uint64_t* out) = nullptr;

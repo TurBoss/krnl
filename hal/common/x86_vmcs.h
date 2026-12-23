@@ -138,6 +138,7 @@ struct Vmcs {
     static constexpr uint64_t kEptW                  = 1ULL << 1;
     static constexpr uint64_t kEptX                  = 1ULL << 2;
     static constexpr uint64_t kEptMemWb              = 6ULL << 3;
+    static constexpr uint64_t kEptLarge              = 1ULL << 7;
     static constexpr uint64_t kEptAddrMask           = 0x000FFFFFFFFFF000ULL;
     static constexpr uint64_t kIdentityPdGpa         = 0xFFFFF000ULL; // page directory of guests that run unpaged
 

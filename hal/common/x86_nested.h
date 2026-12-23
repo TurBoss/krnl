@@ -1,0 +1,63 @@
+// Nested page tables: the four levels that AMD's NPT and Intel's EPT share
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace hal::x86 {
+
+struct NestedBits {
+    uint64_t table, leaf; // of entries for tables and pages
+    uint64_t large;       // marks a 2 MiB page; 0 if the CPU has none
+    uint64_t address;
+};
+
+// Maps contiguous pages of the host at gpa, or with hpa 0 none, in 2 MiB pages where it can. CPUs may be walking the
+// tables, so entries change at once and tables stay. Memory: T* at<T>(uint64_t hpa), uint64_t alloc_page() (0 = none)
+template <class Memory>
+bool map_nested(Memory& m, uint64_t root, const NestedBits& bits, uint64_t gpa, uint64_t hpa, size_t pages) {
+    constexpr uint64_t kPage = 4096, kEntries = 512, kLarge = kPage * kEntries;
+    auto set = [](uint64_t& entry, uint64_t v) {
+        if constexpr (sizeof(uintptr_t) == 8) {
+            __atomic_store_n(&entry, v, __ATOMIC_RELEASE);
+        } else { // not present while its halves differ
+            auto* half = reinterpret_cast<uint32_t*>(&entry);
+            __atomic_store_n(&half[0], 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&half[1], static_cast<uint32_t>(v >> 32), __ATOMIC_RELEASE);
+            __atomic_store_n(&half[0], static_cast<uint32_t>(v), __ATOMIC_RELEASE);
+        }
+    };
+    for (uint64_t step = 0; pages != 0; pages -= step, gpa += step * kPage, hpa += hpa ? step * kPage : 0) {
+        uint64_t* entry = m.template at<uint64_t>(root) + (gpa >> 39 & 511u);
+        step = 1;
+        uint32_t shift = 39;
+        for (; shift > 12; shift -= 9) {
+            if (shift == 21 && pages >= kEntries && ((gpa | hpa) & (kLarge - 1u)) == 0 && (*entry == 0 || (*entry & bits.large))) {
+                if (hpa == 0 || bits.large) {
+                    set(*entry, hpa ? hpa | bits.leaf | bits.large : 0);
+                    step = kEntries;
+                    break;
+                }
+            }
+            if (*entry == 0 && hpa == 0) {
+                step = (1ULL << (shift - 12u)) - (gpa >> 12 & ((1ULL << (shift - 12u)) - 1u));
+                if (step > pages) step = pages;
+                break;
+            }
+            if (*entry == 0 || (shift == 21 && (*entry & bits.large))) {
+                const uint64_t table = m.alloc_page(), old = *entry;
+                if (table == 0) return false;
+                for (uint64_t i = 0; i < kEntries; ++i) m.template at<uint64_t>(table)[i] = old ? (old & ~bits.large) + i * kPage : 0;
+                set(*entry, table | bits.table);
+            }
+            entry = m.template at<uint64_t>(*entry & bits.address) + (gpa >> (shift - 9u) & 511u);
+        }
+        if (shift == 12) set(*entry, hpa ? hpa | bits.leaf : 0);
+    }
+    return true;
+}
+
+} // namespace hal::x86
