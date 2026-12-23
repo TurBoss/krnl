@@ -114,6 +114,8 @@ void stop_hook(FbDev* self) {
 } // namespace
 } // namespace gen6
 
+bool intel_gen6_claims(uint16_t device) { return gen6::chip_for(device) != nullptr; }
+
 FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     using namespace gen6;
     const Chip* chip = pinfo.vendor == abi::kPciVendIntel ? chip_for(pinfo.device) : nullptr;

@@ -40,7 +40,7 @@ bool mtl_device(uint16_t device) { return intel::match_id(kIds, device); }
 // GMD_ID of both GTs and of the display (xe_pci.c read_gmdid); readable before forcewake.
 bool mtl_identify(Device& d) {
     const uint32_t gmd = d.rd(kGmdId);
-    d.gfx = ip_of(gmd);
+    d.gfx = ip_of(gmd), d.gfx_step = gmd & 0x3f;
     if (d.gfx < 1270 || d.gfx > 1274) {
         d.log("mtl: GMD_ID ", gmd, " is not Xe-LPG");
         return d.fail("mtl: unknown graphics IP");

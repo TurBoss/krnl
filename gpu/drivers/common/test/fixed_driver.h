@@ -71,6 +71,7 @@ struct Rig {
     bool depth_readable = true; // false: the card keeps no depth buffer in memory, depth is not compared, colour shows its tests
     bool edge_neighbours = false; // a differing pixel passes with the card's colour at one of its 8 neighbours in the reference: rasterizers without exact edges
     bool flat_hue = false; // random triangles of one hue and alpha with an intensity per vertex: cards that shade a base colour by one intensity
+    std::function<std::vector<uint32_t>(const P::Surface&)> zs_pixels; // the card's depth for drivers with no readback of it
     std::function<void()> open;   // a new card
     std::function<void()> finish; // what the CPU reads after this is what was drawn
     // What the state makes of the colours of the triangle and the textures
@@ -345,6 +346,7 @@ P::Surface level_of(const P::Texture& t, uint32_t level, uint32_t layer) {
 // All pixels of a surface: of the card through the driver's hook for reading, of the software linear
 std::vector<uint32_t> pixels(const P::Surface& s, bool card) {
     if (!s.valid()) return std::vector<uint32_t>(size_t{kW} * kH); // no depth buffer
+    if (card && s.driver_zs && g_rig.zs_pixels) return g_rig.zs_pixels(s);
     const uint32_t n = P::fmt_info(s.fmt).bytes;
     std::vector<uint8_t> raw(size_t{s.width} * s.height * n);
     if (card && s.tiling) { // as gpu-srv reads a colour BO in the driver's layout

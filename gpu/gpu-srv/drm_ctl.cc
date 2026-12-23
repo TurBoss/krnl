@@ -57,11 +57,23 @@ uint64_t mode_bytes(const fb::FbDev* dev, uint32_t w, uint32_t h) {
     return uint64_t{w} * h * (bpp / 8u);
 }
 
+// A mode set may give video memory a new CPU mapping: BOs in it follow, their contents count as lost
+void vram_rebase(fb::FbDev* dev, volatile uint32_t* old) {
+    const uintptr_t from = reinterpret_cast<uintptr_t>(old), bytes = static_cast<uintptr_t>(dev->vram_bytes);
+    for (GemBo& bo : g_gem_bos) {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(bo.pixels);
+        if (bo.used && bo.pixels && !bo.sys && !bo.high && at >= from && at - from < bytes)
+            bo.pixels = dev->pixels + (at - from) / 4u;
+    }
+}
+
 bool set_mode(fb::FbDev* dev, uint32_t w, uint32_t h, uint32_t depth) {
     if (!depth) depth = dev->depth();
+    volatile uint32_t* const old = dev->pixels;
     if (!dev->hw_set_mode || !(dev->depths & fb::depth_bit(depth)) || !vram_mode_fits(dev, w, h, depth) ||
         !dev->hw_set_mode(dev, w, h, depth))
         return false;
+    if (dev->pixels != old) vram_rebase(dev, old);
     vram_mode_commit(dev);
     return true;
 }
