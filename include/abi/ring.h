@@ -204,6 +204,7 @@ enum ServeFlags : uint32_t {
     kServeReadOnly = 256u, // the mounted filesystem is read-only
     kServeFiles = 64u, // a file system: its files have a size and a position. kStat with a fid asks for the open file,
                        // writes with kIpcFlagAppend go to its end
+    kServeBlock = 2048u, // exact path: a block device
 };
 
 // kServe offset: kServeMode | permissions (rw for owner, group, others) | gid << 16. The owner is root, and kOpen

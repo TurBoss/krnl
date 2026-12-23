@@ -41,6 +41,8 @@ The kernel leaves the bits of the umask of the process (`kUmask`, 022 at first) 
 Paths in `/dev` are for root alone unless the server says otherwise ([device-model.md](device-model.md)). The groups are those of T2: `video` 16,
 `audio` 17, `input` 31.
 
+`chown` and `chmod` change a device until its server ends.
+
 A pseudo-terminal belongs to the user who opened `/dev/pts/ptmx`; `login` passes it on to the user who logs in.
 
 ## Accounts
@@ -62,3 +64,4 @@ with a shell of root.
 
     make test-access                    # the check itself, on the host
     python3 scripts/test-users.py       # several users on an ext4 disk in QEMU
+    python3 scripts/test-dev.py         # types, permissions and errors in /dev and /proc

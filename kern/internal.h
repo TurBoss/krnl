@@ -287,7 +287,7 @@ enum class FdKind : uint8_t {
     kBootElf    = 9, // Virtual /boot/hello (read-only raw ELF image for dynamic exec)
     kDevTime    = 11,// Virtual /dev/time (monotonic uptime in ms + timer ticks)
     kProcStatus = 12,// Virtual /proc/<pid>/status (per-process state, core, pages, caps)
-    kVfsDir      = 13,// Virtual directory listing (/proc, /proc/<pid>, /dev, /net, /tmp, /etc, /boot)
+    kVfsDir      = 13,// Directory of the kernel (kernfs.cc): server_fid = its number, or service_idx = pid of /proc/<pid>
     kProcCwd     = 14,// Virtual /proc/cwd (per-process working directory)
     kProcMeminfo = 15,// Virtual /proc/meminfo (PMM, SHM, Core 1 cache, active task counts)
     kProcFds     = 16,// Virtual /proc/<pid>/fds (open file descriptor table)
@@ -305,7 +305,6 @@ enum class FdKind : uint8_t {
     kDevPower    = 29,// Virtual /dev/power (write "poweroff" or "reboot")
     kProcCmdline = 31,// Virtual /proc/cmdline (bootloader kernel command line)
     kProcPerf    = 32,// Virtual /proc/perf (kernel & per-task syscall/IPC/IRQ/PC profiler)
-    kDevDtDir    = 33,// Virtual /dev/dt/... (hierarchical Flattened Device Tree node directory)
     kDevIsa      = 34,// Virtual /dev/isa (ISA & ISAPnP 1.0a bus enumeration)
     kProcLoadAvg = 36,// Virtual /proc/loadavg (one-, five- and fifteen-minute averages)
     kProcArgv    = 37,// Virtual /proc/argv (exact NUL-separated argv block)
@@ -318,7 +317,6 @@ enum class FdKind : uint8_t {
     kCap           = 44, // Kernel-enforced opaque capability descriptor (CapObj)
     kDevIommu      = 45, // Virtual /dev/iommu (IOMMU and hardware virtualization status)
     kVm            = 46, // Hardware VM descriptor (AMD SVM)
-    kDevBusDir     = 47, // Virtual /dev/bus/... directory (bus list, device list, or per-device dir)
     kDevBusAttr    = 48, // Virtual /dev/bus/<bus>/<dev>/<attr> sysfs attribute file
     kDevDtProp     = 49, // Virtual /dev/dt/.../<prop> raw FDT property file
     kProcSwaps     = 50, // Virtual /proc/swaps (active swap area stats)
@@ -514,7 +512,9 @@ struct ServiceEndpoint {
     bool files;       // kServeFiles
     bool fs_space;    // kServeFsSpace
     bool read_only;   // kServeReadOnly
-    uint16_t mode, gid; // who may open an exact path, see kServeMode
+    bool block;       // kServeBlock
+    uint16_t mode, uid, gid; // who may open an exact path, see kServeMode
+    uint64_t since;   // when it was registered, unless that was changed: the time of its file
     char fs_type[16]; // optional registered filesystem type name (from kServe aux[0]/aux[1])
     Readiness ready;  // of all files of an exact path, which share fid 0
     uint32_t remote_cpu;
@@ -1299,14 +1299,27 @@ bool fill_ipc_rename_paths(Task* t, const ServiceEndpoint& svc, abi::IpcMsg& msg
 bool resolve_cwd_path(const Task* t, const char* raw, size_t raw_len, kern::String& out);
 int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len, const abi::Sqe& sqe,
                      bool* should_resched, const ControllingTty* tty = nullptr);
+// A file of the kernel (kernfs.cc) or one that a server registered: kind, fid and service are those of its descriptors.
 struct BuiltinEntry {
     FdKind kind = FdKind::kNone;
     uint32_t fid = 0;
     uint32_t service = 0;
-    uint32_t stat_kind = 0; // 1=file, 2=dir, 4=device
+    uint32_t mode = 0; // type and permissions like st_mode
+    uint32_t uid = 0, gid = 0;
+    bool is_dir() const { return (mode & 0170000u) == 0040000u; }
 };
-int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len, bool for_open, BuiltinEntry& out);
-int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t resolved_len, bool stat);
+int32_t find_kernel_path(const char* path, size_t len, BuiltinEntry& out);
+int32_t exact_service(const char* path, size_t len); // the server that registered this path as a file, or -1
+BuiltinEntry service_entry(uint32_t i);
+int32_t open_kernel_path(Task* t, const abi::Sqe& sqe, const char* path, size_t len);
+// kStat, kFileControl, kMkdir and kUnlink for a path of the kernel, or of the file that server svc >= 0 registered
+int32_t kernel_path_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, const char* path, size_t len, int32_t svc);
+int32_t kernel_fd_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, const FdEntry& fd); // kStat and kFileControl
+// Attributes for kFileControl from the status of a kStat that a server of devices below its path replied
+int32_t device_server_reply(Task* t, const abi::Sqe& sqe, uint32_t svc, int32_t st, const char* path, size_t len);
+void list_kernel_dir(const FdEntry& fd, kern::String& out);
+void format_dev_bus_attr(uint32_t bus, uint32_t idx, uint32_t aid, kern::String& out);
+bool in_group(Task& t, uint32_t gid);
 int32_t prefix_service(const char* resolved, size_t resolved_len);
 bool is_kernel_mount_path(const char* p, size_t len);
 void prefix_subpath(const char* path, size_t plen, size_t best_len, const char*& sub, size_t& sub_len);
@@ -1315,7 +1328,6 @@ int32_t handle_groups(Task* t, const abi::Sqe& sqe);
 uint32_t masked_mode(const Task* t, uint32_t flags, abi::OpCode op);
 bool may_open_service(Task& t, const ServiceEndpoint& svc, uint32_t flags);
 int32_t put_synthetic_stat(const abi::Sqe& sqe, const abi::StatInfo& info);
-int32_t stat_boot_module(const abi::Sqe& sqe, uint32_t i);
 int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flags, const char* sub, size_t sub_len, uint32_t fid,
                      bool* should_resched, uint32_t payload = 0);
 int32_t stat_open_file(Task* t, const abi::Sqe& sqe, bool* should_resched);

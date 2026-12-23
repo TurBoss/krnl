@@ -445,7 +445,7 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 - **N-Core SMP & TLB Shootdown IPIs (`kern/main.cc`)**:
   - Added `tlb_shootdown_broadcast()` (`InterCoreMsg::kind = 9`) invoked on `handle_unmap` and `handle_advise(kAdvDontNeed)`, handled on Core 1 and all worker CPUs `2..N-1`, round-robin worker CPU dispatch (`g_worker_rr`), and `tlb_shootdowns=` + per-CPU `tlb=` counters in `/proc/cpuinfo`.
 - **Live `-smp 4` `x86_64` QEMU Verification**:
-  - `/ext2/bin/mount` → lists all mounted services (`ext2-srv on /ext2 type ext2 (rw)`, `blk-srv on /dev/blk0.ctl type devfs (rw)`, `proc on /proc type procfs (ro)`, `exit=0`) — **PASS**.
+  - `/ext2/bin/mount` → lists all mounted services (`ext2-srv on /ext2 type ext2 (rw)`, `dev on /dev type devfs (rw)`, `proc on /proc type procfs (ro)`, `exit=0`) — **PASS**.
   - `/ext2/bin/ssh ssh --help` → runs shared OpenSSH-compatible `rivr` SSH-2 client (`bytes=101496, exit=0`) — **PASS**.
   - `/dev/blk0.ctl` → `hits=8 misses=431 dirty=17 flushes=4 evictions=367 slots=64` — **PASS**.
   - `/ext2/bin/vmmtest` + `/proc/cpuinfo` (`-smp 4`) → `vmmtest OK`, `cpus=4 online=4 ... tlb_shootdowns=7`, `cpu1: tlb=7` — **PASS**.

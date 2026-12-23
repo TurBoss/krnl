@@ -545,6 +545,7 @@ KERN_OBJS := \
 	$(KERN_DIR)/swap.o \
 	$(KERN_DIR)/ipc.o \
 	$(KERN_DIR)/vfs.o \
+	$(KERN_DIR)/kernfs.o \
 	$(KERN_DIR)/sched.o \
 	$(KERN_DIR)/main.o
 
@@ -3955,7 +3956,11 @@ $(KERN_DIR)/main.o: kern/main.cc $(KERN_HDRS) $(KRNL_REV_STAMP)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(KERN_DIR)/vfs.o: private CXXFLAGS += -DKRNL_BUILD_EPOCH=$(or $(SOURCE_DATE_EPOCH),$(shell date +%s))ULL
+$(KERN_DIR)/kernfs.o: private CXXFLAGS += -DKRNL_BUILD_EPOCH=$(or $(SOURCE_DATE_EPOCH),$(shell date +%s))ULL
+$(KERN_DIR)/kernfs.o: kern/kernfs.cc $(KERN_HDRS) $(KRNL_REV_STAMP)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(KERN_DIR)/vfs.o: kern/vfs.cc $(KERN_HDRS) $(KRNL_REV_STAMP)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@

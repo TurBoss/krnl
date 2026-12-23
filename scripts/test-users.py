@@ -92,7 +92,13 @@ class Guest:
 
     def ready(self):
         self.console = RivrConsole(self.vm)
-        self.console.command("export PATH=/bin:/boot")
+        for left in reversed(range(3)):  # a driver that starts late may write into the echo
+            try:
+                self.console.command("export PATH=/bin:/boot")
+                return
+            except RuntimeError:
+                if left == 0:
+                    raise
 
     def run(self, line, timeout=20):
         out, _ = self.console.command(line, timeout)

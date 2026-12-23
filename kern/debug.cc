@@ -351,14 +351,8 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     };
     if (st != abi::kErrLink) return (static_cast<uint32_t>(st) >> 28 & 0xFu) == 2u ? commit_cwd() : static_cast<int32_t>(abi::kErrInval);
 
-    // 1. Exact non-prefix services are device/file endpoints, never directories.
-    for (size_t i = 0; i < g_services.size(); ++i) {
-        if (g_services[i].active && !g_services[i].is_prefix &&
-            str_eq(cand, cand_len, g_services[i].path.data())) {
-            return abi::kErrInval;
-        }
-    }
-    // 2. Prefix-mounted servers (e.g. /, /ext2, /dev/net, /dev/acpi, /dev/bus/acpi, /dev/bus/usb):
+    if (exact_service(cand, cand_len) >= 0) return abi::kErrInval;
+    // 1. Prefix-mounted servers (e.g. /, /ext2, /dev/net, /dev/acpi, /dev/bus/acpi, /dev/bus/usb):
     //    exact mountpoint is a directory; subpaths are validated via kStat IPC.
     int32_t best_svc = prefix_service(cand, cand_len);
     if (best_svc >= 0 && g_services[best_svc].path.size() == 1u && is_kernel_mount_path(cand, cand_len)) {
@@ -401,16 +395,16 @@ int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         *should_resched = true;
         return abi::kErrAgain;
     }
-    // 3. Namespace bind aliases.
+    // 2. Namespace bind aliases.
     if (g_namespaces.size() != 0 && (g_namespaces[process_of(t).ns].find(cand, cand_len) ||
                                      (!g_namespaces[process_of(t).ns].isolated && g_namespaces[0].find(cand, cand_len)))) {
         return commit_cwd();
     }
-    // 4. Built-in VFS hierarchy (/, /proc, /proc/<pid>, /dev, /dev/bus/..., /tmp, /etc, /boot, /srv).
+    // 3. Directories of the kernel
     BuiltinEntry entry;
-    const int32_t br = resolve_builtin_path(t, cand, cand_len, false, entry);
+    const int32_t br = find_kernel_path(cand, cand_len, entry);
     if (br < 0) return br;
-    if (entry.stat_kind != 2u) return abi::kErrInval;
+    if (!entry.is_dir()) return abi::kErrInval;
     return commit_cwd();
 }
 

@@ -573,14 +573,14 @@ void add_disk(blk::BlkDev* dev, uint8_t* ram, uint32_t number) {
     d->number = number;
     d->dev = dev;
     d->ram = ram;
-    d->ep = serve(Path(number).text, abi::kServeOpenNotify);
+    d->ep = serve(Path(number).text, abi::kServeOpenNotify | abi::kServeBlock);
     if (const char* name = mapped_name(dev)) {
         usr::Vec<char> path;
-        if (path.fmt("/dev/mapper/%s", name) && path.push('\0')) d->ep_name = serve(path.data(), abi::kServeOpenNotify);
+        if (path.fmt("/dev/mapper/%s", name) && path.push('\0')) d->ep_name = serve(path.data(), abi::kServeOpenNotify | abi::kServeBlock);
     }
     if (dev) {
         d->scheme = blk::read_partitions(dev, g_ring, &d->parts);
-        for (blk::Partition& p : d->parts) p.ep = serve(Path(number, "p", p.number).text, abi::kServeOpenNotify);
+        for (blk::Partition& p : d->parts) p.ep = serve(Path(number, "p", p.number).text, abi::kServeOpenNotify | abi::kServeBlock);
     }
     d->ep_parts = serve(Path(number, ".parts").text, 0); // last: tells that the partitions are there
     if (dev && dev->read_cdda) d->ep_cdda = serve(Path(number, ".cdda").text, 0);

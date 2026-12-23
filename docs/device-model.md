@@ -18,6 +18,26 @@ In `krnl`, the kernel + HAL layer only **enumerates buses** and **enforces least
 - **Platform / Non-PCI Buses (`/dev/bus`):** Exports non-PCI hardware (e.g., VirtIO-MMIO on `riscv64`/`aarch64`, console UARTs, SGI MACE/IOC3) using the same uniform discovery model.
 - **Platform devices (`kDevMapPlatform`, `include/abi/platform.h`):** the HAL's boot table, by index. `abi::PlatformDevInfo` maps the first reg entry and gives its physical address in `mmio_phys`, so a driver tells instances of one block apart (Tegra display controller A at 0x54200000 from B at 0x54240000). A device found in the Devicetree keeps its node: `kDevMapDtProp` reads any property of it raw, `kDevMapDtPhandle` resolves an entry of a phandle list such as `clocks` or `nvidia,hpd-gpio` to the first reg address, kind and platform index of the target plus the specifier cells. Both need the capability that maps the device and return no mapping of a target. Devices of static tables and boots without a Devicetree answer `kErrNotImpl`. `user/common/fdt_prop.h` wraps them with dynamically sized buffers.
 
+### The files of `/dev`
+
+`/dev`, `/proc`, `/boot` and `/srv` are directories of the kernel (`kern/kernfs.cc`). One table per directory names its files with their type and
+permissions, and lookup, listing and attributes all use it. The paths that servers register with `kServe` appear in between, with every directory
+on the way to them: `/dev/snd` exists because `snd-srv` serves `/dev/snd/seq`.
+
+| File | Type |
+|------|------|
+| `null`, `zero`, `random`, `klog`, `rtc` and others that are no text | character device |
+| exact path of a server | character device; block device with `kServeBlock` |
+| path below a prefix that a server registered | directory or file as the server answers `kStat`, otherwise character device |
+| text of the kernel: `pci`, `ticks`, `bus/*/*/*`, `cpu/*/*`, `dt/**` | regular file |
+
+- Only servers add names: `mkdir`, `rm`, `mv` and `ln` fail with `kErrPerm`, and opening a missing name with `kOpenCreate` does too.
+- `chmod`, `chown` and `touch` work on the exact paths of servers, for root and the owner, until the server ends. The files of the kernel keep
+  their permissions.
+- `/proc/mounts` lists the servers of directories, not each device.
+
+`scripts/test-dev.py` tests this in QEMU.
+
 ### Who may open a device
 
 Only uid 0 may open a path in `/dev`, unless its server passes other permissions to `kServe` (`usr::with_mode()`): sensors, battery and `/dev/drivers` are readable for all, screens and cameras belong to the group `video`, sound to `audio`, and keyboard, mouse and joystick to `input`. The kernel checks this when the file is opened. A new driver is therefore closed to normal users until somebody decides otherwise. See [users.md](users.md).

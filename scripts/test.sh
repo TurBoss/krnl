@@ -86,7 +86,7 @@ test_arch() {
         '\[sh\] \$ ls' \
         '\[sh\] boot/ dev/ etc/ ext2/ net/ proc/ srv/ tmp/' \
         '\[sh\] \$ mounts' \
-        'cons-srv /dev/cons devfs rw 0 0' \
+        'dev /dev devfs rw 0 0' \
         'proc /proc procfs ro 0 0' \
         '\[sh\] \$ cat /dev/bus' \
         '\[sh\] cons\(kind=' \
@@ -574,7 +574,6 @@ usb_out="$(timeout 60 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M
     -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
 for pat in \
     '\[kern\] spawned task #5 \(usb-srv\)' \
-    'blk-srv /dev/blk1 devfs' \
     'eth0 wired mac 52:54:00:12:34:56 driver usb-ecm usb [0-9]+ .*up link' \
     '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 time=[0-9]+\.[0-9]+ ms ok' \
     "\[sh\] usb [0-9.-]+ id=[0-9]+ 46f4:000[13] ${speed} cfg=1/1 if=0:blk-srv" \

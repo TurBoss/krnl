@@ -431,9 +431,8 @@ bool resolve_cwd_path(const Task* t, const char* raw, size_t raw_len, kern::Stri
         if (clen == 2 && tdata[start] == '.' && tdata[start + 1] == '.') {
             size_t olen = out.size();
             if (olen > 1) {
-                --olen;
                 while (olen > 1 && out[olen - 1] != '/') --olen;
-                out.set_size(olen);
+                out.set_size(olen > 1 ? olen - 1 : 1);
             }
             continue;
         }
@@ -844,21 +843,6 @@ void format_dev_cpu_info(uint32_t cpu, kern::String& out) {
             g_per_cpu[cpu].ipi_count, g_per_cpu[cpu].tlb_flushes);
 }
 
-void format_isa_dev_name(size_t idx, kern::String& out) {
-    const abi::IsaDevice& d = g_isa_devs[idx];
-    if (d.pnp_id[0] != '\0') {
-        size_t plen = 0;
-        while (d.pnp_id[plen] != '\0') ++plen;
-        uint32_t inst = 0;
-        for (size_t j = 0; j < idx; ++j) {
-            if (str_eq(d.pnp_id, plen, g_isa_devs[j].pnp_id)) ++inst;
-        }
-        out.fmt("%s:%02u", d.pnp_id, inst);
-    } else {
-        out.fmt("isa%zu", idx);
-    }
-}
-
 void format_dev_bus_attr(uint32_t bus, uint32_t idx, uint32_t aid, kern::String& out) {
     if (bus == 1 && idx < g_pci_devs.size()) {
         const PciDevice& d = g_pci_devs[idx];
@@ -936,546 +920,6 @@ bool open_boot_fdt(hal::fdt::FdtView& fdt) {
         g_boot->phys_map_base + static_cast<uintptr_t>(g_boot->platform_blob), fdt);
 }
 
-bool dt_resolve_path(const hal::fdt::FdtView& fdt, const char* rel, size_t rel_len,
-                     bool& is_dir, uint32_t& struct_off, uint32_t& prop_len) {
-    const uint8_t* const sbase = fdt.struct_data();
-    const uint32_t ssize = fdt.struct_size();
-    const char* const strs = fdt.strings_data();
-    const uint32_t strsz = fdt.strings_size();
-    if (!sbase || !strs) return false;
-
-    const char* seg_ptr[hal::fdt::kMaxDepth]{};
-    size_t seg_len[hal::fdt::kMaxDepth]{};
-    int32_t nsegs = 0;
-    size_t pos = 0;
-    while (pos < rel_len) {
-        while (pos < rel_len && rel[pos] == '/') ++pos;
-        if (pos >= rel_len) break;
-        const size_t start = pos;
-        while (pos < rel_len && rel[pos] != '/') ++pos;
-        if (nsegs >= static_cast<int32_t>(hal::fdt::kMaxDepth)) return false;
-        seg_ptr[nsegs] = rel + start;
-        seg_len[nsegs] = pos - start;
-        ++nsegs;
-    }
-
-    int32_t depth = -1;
-    int32_t matched = 0;
-    uint32_t off = 0;
-    while (off + 4u <= ssize) {
-        const uint32_t tok = abi::rd_be32(sbase + off);
-        if (tok == hal::fdt::kTokNop) {
-            off += 4u;
-            continue;
-        }
-        if (tok == hal::fdt::kTokBeginNode) {
-            const uint32_t node_off = off;
-            off += 4u;
-            const char* name = reinterpret_cast<const char*>(sbase + off);
-            uint32_t nlen = 0;
-            while (off + nlen < ssize && sbase[off + nlen] != 0) ++nlen;
-            if (off + nlen >= ssize) return false;
-            off = (off + nlen + 1u + 3u) & ~3u;
-            ++depth;
-            if (depth == 0) {
-                if (nsegs == 0) {
-                    is_dir = true;
-                    struct_off = node_off;
-                    prop_len = 0;
-                    return true;
-                }
-            } else if (depth == matched + 1 && matched < nsegs) {
-                if (nlen == seg_len[matched] && str_eq(seg_ptr[matched], seg_len[matched], name)) {
-                    ++matched;
-                    if (matched == nsegs) {
-                        is_dir = true;
-                        struct_off = node_off;
-                        prop_len = 0;
-                        return true;
-                    }
-                }
-            }
-            continue;
-        }
-        if (tok == hal::fdt::kTokEndNode) {
-            if (depth == matched) return false;
-            --depth;
-            off += 4u;
-            continue;
-        }
-        if (tok == hal::fdt::kTokProp) {
-            const uint32_t prop_off = off;
-            if (off + 12u > ssize) return false;
-            const uint32_t plen = abi::rd_be32(sbase + off + 4u);
-            const uint32_t noff = abi::rd_be32(sbase + off + 8u);
-            const uint32_t aligned = (plen + 3u) & ~3u;
-            if (aligned > ssize - (off + 12u)) return false;
-            if (depth == matched && matched + 1 == nsegs && noff < strsz) {
-                const char* pname = strs + noff;
-                if (str_eq(seg_ptr[matched], seg_len[matched], pname)) {
-                    is_dir = false;
-                    struct_off = prop_off;
-                    prop_len = plen;
-                    return true;
-                }
-            }
-            off += 12u + aligned;
-            continue;
-        }
-        break;
-    }
-    return false;
-}
-
-void dt_list_dir(const hal::fdt::FdtView& fdt, uint32_t node_off, kern::String& out) {
-    const uint8_t* const sbase = fdt.struct_data();
-    const uint32_t ssize = fdt.struct_size();
-    const char* const strs = fdt.strings_data();
-    const uint32_t strsz = fdt.strings_size();
-    if (!sbase || !strs || node_off + 4u > ssize) return;
-    if (abi::rd_be32(sbase + node_off) != hal::fdt::kTokBeginNode) return;
-
-    uint32_t off = node_off + 4u;
-    while (off < ssize && sbase[off] != 0) ++off;
-    if (off >= ssize) return;
-    off = (off + 1u + 3u) & ~3u;
-
-    int32_t depth = 0;
-    while (off + 4u <= ssize) {
-        const uint32_t tok = abi::rd_be32(sbase + off);
-        if (tok == hal::fdt::kTokNop) {
-            off += 4u;
-            continue;
-        }
-        if (tok == hal::fdt::kTokBeginNode) {
-            off += 4u;
-            const char* name = reinterpret_cast<const char*>(sbase + off);
-            uint32_t nlen = 0;
-            while (off + nlen < ssize && sbase[off + nlen] != 0) ++nlen;
-            if (off + nlen >= ssize) break;
-            if (depth == 0 && nlen > 0) {
-                if (!out.empty()) out += '\0';
-                out.append(name, nlen);
-                out += '/';
-            }
-            off = (off + nlen + 1u + 3u) & ~3u;
-            ++depth;
-            continue;
-        }
-        if (tok == hal::fdt::kTokEndNode) {
-            off += 4u;
-            if (depth == 0) break;
-            --depth;
-            continue;
-        }
-        if (tok == hal::fdt::kTokProp) {
-            if (off + 12u > ssize) break;
-            const uint32_t plen = abi::rd_be32(sbase + off + 4u);
-            const uint32_t noff = abi::rd_be32(sbase + off + 8u);
-            const uint32_t aligned = (plen + 3u) & ~3u;
-            if (aligned > ssize - (off + 12u)) break;
-            if (depth == 0 && noff < strsz) {
-                const char* pname = strs + noff;
-                size_t pnlen = 0;
-                while (noff + pnlen < strsz && pname[pnlen] != '\0') ++pnlen;
-                if (pnlen > 0) {
-                    if (!out.empty()) out += '\0';
-                    out.append(pname, pnlen);
-                }
-            }
-            off += 12u + aligned;
-            continue;
-        }
-        break;
-    }
-}
-
-bool has_iommu() {
-    if (!g_hal || !g_hal->iommu_status) return false;
-    hal::IommuStatus st{};
-    return g_hal->iommu_status(&st) && st.units > 0;
-}
-
-int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len, bool for_open, BuiltinEntry& out) {
-    auto found = [&](FdKind kind, uint32_t fid = 0, uint32_t service = 0) -> int32_t {
-        out.kind = kind;
-        out.fid = fid;
-        out.service = service;
-        out.stat_kind = (kind == FdKind::kVfsDir || kind == FdKind::kDevBusDir || kind == FdKind::kDevDtDir) ? 2u
-                      : (kind == FdKind::kDevBusAttr || kind == FdKind::kDevDtProp || kind == FdKind::kBootElf) ? 1u : 4u;
-        return abi::kErrOk;
-    };
-    if (str_eq(resolved, resolved_len, "/dev/ticks")) {
-        return found(FdKind::kTicks);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/ps")) {
-        return found(FdKind::kProcPs);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/args")) {
-        return found(FdKind::kProcArgs);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/argv")) {
-        return found(FdKind::kProcArgv);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/env")) {
-        return found(FdKind::kProcEnv);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/cwd")) {
-        return found(FdKind::kProcCwd);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/meminfo")) {
-        return found(FdKind::kProcMeminfo);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/swaps")) {
-        return found(FdKind::kProcSwaps);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/shm")) {
-        return found(FdKind::kProcShm);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/taskstats")) return found(FdKind::kProcTaskStats);
-    if (str_eq(resolved, resolved_len, "/proc/top")) {
-        return found(FdKind::kProcTop);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/mounts")) {
-        return found(FdKind::kProcMounts);
-    }
-    if (resolved_len > 6 && prefix_matches(resolved, resolved_len, "/boot", 5)) {
-        const char* mname = resolved + 6;
-        const size_t mlen = resolved_len - 6;
-        for (uint32_t i = 0; i < g_boot->module_count; ++i) {
-            if (str_eq(mname, mlen, g_boot->modules[i].name)) {
-                return found(FdKind::kBootElf, i);
-            }
-        }
-        return abi::kErrNoEnt;
-    }
-    auto has_acpi = []() -> bool {
-        return g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0 ||
-               g_boot->acpi_pm1a_cnt != 0 || g_boot->acpi_hpet_base != 0 ||
-               g_boot->acpi_rsdp != 0;
-    };
-    auto parse_u32_span = [](const char* s, size_t n, uint32_t& out) -> bool {
-        if (n == 0) return false;
-        uint32_t v = 0;
-        for (size_t i = 0; i < n; ++i) {
-            if (s[i] < '0' || s[i] > '9') return false;
-            v = v * 10u + static_cast<uint32_t>(s[i] - '0');
-        }
-        out = v;
-        return true;
-    };
-    auto parse_hex2 = [](const char* s, uint8_t& out) -> bool {
-        uint8_t v = 0;
-        for (int i = 0; i < 2; ++i) {
-            const char c = s[i];
-            uint8_t d = 0;
-            if (c >= '0' && c <= '9') d = static_cast<uint8_t>(c - '0');
-            else if (c >= 'a' && c <= 'f') d = static_cast<uint8_t>(10 + c - 'a');
-            else if (c >= 'A' && c <= 'F') d = static_cast<uint8_t>(10 + c - 'A');
-            else return false;
-            v = static_cast<uint8_t>((v << 4) | d);
-        }
-        out = v;
-        return true;
-    };
-    // Dynamic sysfs-like /dev/bus/{pci,isa,platform,cpu}/<device>/<attr> hierarchy.
-    if (str_eq(resolved, resolved_len, "/dev/bus") || str_eq(resolved, resolved_len, "/dev/bus/")) {
-        return found(FdKind::kDevBusDir, 0, 0x00FFFFFFu);
-    }
-    if (resolved_len > 9 && prefix_matches(resolved, resolved_len, "/dev/bus", 8)) {
-        const char* sub = resolved + 9;
-        size_t slen = resolved_len - 9;
-        while (slen > 0 && sub[slen - 1] == '/') --slen;
-        size_t s1 = 0;
-        while (s1 < slen && sub[s1] != '/') ++s1;
-        const char* bus_name = sub;
-        const size_t bus_len = s1;
-        const char* rest = (s1 < slen) ? (sub + s1 + 1) : nullptr;
-        const size_t rlen = (s1 < slen) ? (slen - s1 - 1) : 0;
-        size_t s2 = 0;
-        while (rest && s2 < rlen && rest[s2] != '/') ++s2;
-        const char* dev_name = rest;
-        const size_t dev_len = s2;
-        const char* attr_name = (rest && s2 < rlen) ? (rest + s2 + 1) : nullptr;
-        const size_t attr_len = (rest && s2 < rlen) ? (rlen - s2 - 1) : 0;
-
-        if (str_eq(bus_name, bus_len, "pci")) {
-            if (g_pci_devs.empty()) return abi::kErrNoEnt;
-            if (!dev_name || dev_len == 0) return found(FdKind::kDevBusDir, 0, (1u << 24) | 0xFFFFFFu);
-            if (dev_len != 7 || dev_name[2] != ':' || dev_name[5] != '.' ||
-                dev_name[6] < '0' || dev_name[6] > '7') return abi::kErrNoEnt;
-            uint8_t b = 0, s = 0;
-            if (!parse_hex2(dev_name, b) || !parse_hex2(dev_name + 3, s)) return abi::kErrNoEnt;
-            const uint8_t f = static_cast<uint8_t>(dev_name[6] - '0');
-            uint32_t idx = 0xFFFFFFu;
-            for (size_t i = 0; i < g_pci_devs.size(); ++i) {
-                if (g_pci_devs[i].bus == b && g_pci_devs[i].slot == s && g_pci_devs[i].func == f) {
-                    idx = static_cast<uint32_t>(i);
-                    break;
-                }
-            }
-            if (idx == 0xFFFFFFu) return abi::kErrNoEnt;
-            const uint32_t key = (1u << 24) | idx;
-            if (!attr_name || attr_len == 0) return found(FdKind::kDevBusDir, 0, key);
-            uint32_t aid = 0;
-            if (str_eq(attr_name, attr_len, "vendor")) aid = 1;
-            else if (str_eq(attr_name, attr_len, "device")) aid = 2;
-            else if (str_eq(attr_name, attr_len, "class")) aid = 3;
-            else if (str_eq(attr_name, attr_len, "subclass")) aid = 4;
-            else if (str_eq(attr_name, attr_len, "irq")) aid = 5;
-            else if (str_eq(attr_name, attr_len, "enabled")) aid = 6;
-            else if (str_eq(attr_name, attr_len, "bus_master")) aid = 7;
-            else if (str_eq(attr_name, attr_len, "driver")) aid = 8;
-            else if (str_eq(attr_name, attr_len, "name")) aid = 9;
-            else if (str_eq(attr_name, attr_len, "bars")) aid = 10;
-            else return abi::kErrNoEnt;
-            return found(FdKind::kDevBusAttr, aid, key);
-        }
-        if (str_eq(bus_name, bus_len, "isa")) {
-            if (g_isa_dev_count == 0) return abi::kErrNoEnt;
-            if (!dev_name || dev_len == 0) return found(FdKind::kDevBusDir, 0, (2u << 24) | 0xFFFFFFu);
-            uint32_t idx = 0xFFFFFFu;
-            for (size_t i = 0; i < g_isa_dev_count; ++i) {
-                kern::String cand;
-                format_isa_dev_name(i, cand);
-                if (str_eq(dev_name, dev_len, cand.c_str())) {
-                    idx = static_cast<uint32_t>(i);
-                    break;
-                }
-            }
-            if (idx == 0xFFFFFFu) return abi::kErrNoEnt;
-            const uint32_t key = (2u << 24) | idx;
-            if (!attr_name || attr_len == 0) return found(FdKind::kDevBusDir, 0, key);
-            uint32_t aid = 0;
-            if (str_eq(attr_name, attr_len, "id")) aid = 1;
-            else if (str_eq(attr_name, attr_len, "name")) aid = 2;
-            else if (str_eq(attr_name, attr_len, "csn")) aid = 3;
-            else if (str_eq(attr_name, attr_len, "io")) aid = 4;
-            else if (str_eq(attr_name, attr_len, "mem")) aid = 5;
-            else if (str_eq(attr_name, attr_len, "irq")) aid = 6;
-            else if (str_eq(attr_name, attr_len, "dma")) aid = 7;
-            else return abi::kErrNoEnt;
-            return found(FdKind::kDevBusAttr, aid, key);
-        }
-        if (str_eq(bus_name, bus_len, "platform")) {
-            if (g_dt_bus_devs.empty()) return abi::kErrNoEnt;
-            if (!dev_name || dev_len == 0) return found(FdKind::kDevBusDir, 0, (3u << 24) | 0xFFFFFFu);
-            uint32_t idx = 0xFFFFFFu;
-            for (size_t i = 0; i < g_dt_bus_devs.size(); ++i) {
-                if (str_eq(dev_name, dev_len, g_dt_bus_devs[i].name)) {
-                    idx = static_cast<uint32_t>(i);
-                    break;
-                }
-            }
-            if (idx == 0xFFFFFFu) return abi::kErrNoEnt;
-            const uint32_t key = (3u << 24) | idx;
-            if (!attr_name || attr_len == 0) return found(FdKind::kDevBusDir, 0, key);
-            uint32_t aid = 0;
-            if (str_eq(attr_name, attr_len, "compatible")) aid = 1;
-            else if (str_eq(attr_name, attr_len, "mmio")) aid = 2;
-            else if (str_eq(attr_name, attr_len, "size")) aid = 3;
-            else if (str_eq(attr_name, attr_len, "irq")) aid = 4;
-            else if (str_eq(attr_name, attr_len, "dt_path") && g_dt_bus_devs[idx].dt_path[0] != '\0') aid = 5;
-            else return abi::kErrNoEnt;
-            return found(FdKind::kDevBusAttr, aid, key);
-        }
-        // Unknown bus name under /dev/bus: fall through so dynamically
-        // registered /dev/bus/<bus>/<item> services expose intermediate dirs.
-    }
-    if (str_eq(resolved, resolved_len, "/dev/cpu") || str_eq(resolved, resolved_len, "/dev/cpu/")) {
-        return found(FdKind::kDevBusDir, 0, (4u << 24) | 0xFFFFFFu);
-    }
-    if (resolved_len > 9 && prefix_matches(resolved, resolved_len, "/dev/cpu", 8)) {
-        const char* p = resolved + 9;
-        size_t rem = resolved_len - 9;
-        if (rem > 0 && p[rem - 1] == '/') --rem;
-        size_t sep = 0;
-        while (sep < rem && p[sep] != '/') ++sep;
-        const char* dev_name = p;
-        const size_t dev_len = sep;
-        const char* attr_name = (sep < rem) ? (p + sep + 1) : nullptr;
-        const size_t attr_len = (sep < rem) ? (rem - sep - 1) : 0;
-        uint32_t idx = 0;
-        if (dev_len <= 3 || !str_starts_with(dev_name, dev_len, "cpu") ||
-            !parse_u32_span(dev_name + 3, dev_len - 3, idx) || idx >= g_boot->cpu_count) {
-            return abi::kErrNoEnt;
-        }
-        const uint32_t key = (4u << 24) | idx;
-        if (!attr_name || attr_len == 0) return found(FdKind::kDevBusDir, 0, key);
-        uint32_t aid = 0;
-        if (str_eq(attr_name, attr_len, "arch")) aid = 1;
-        else if (str_eq(attr_name, attr_len, "platform")) aid = 2;
-        else if (str_eq(attr_name, attr_len, "vendor")) aid = 3;
-        else if (str_eq(attr_name, attr_len, "online")) aid = 4;
-        else if (str_eq(attr_name, attr_len, "info")) aid = 5;
-        else if (str_eq(attr_name, attr_len, "topology")) aid = 6;
-        else return abi::kErrNoEnt;
-        return found(FdKind::kDevBusAttr, aid, key);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/iommu")) {
-        return has_iommu() ? found(FdKind::kDevIommu) : abi::kErrNoEnt;
-    }
-    if (str_eq(resolved, resolved_len, "/dev/time")) {
-        return found(FdKind::kDevTime);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/kcons")) {
-        if ((t->caps & (kCapSuper | kCapConsole)) == 0 && t->uid != 0) return abi::kErrPerm;
-        if (for_open) {
-            kern::SpinLockGuard guard(g_klog_lock);
-            const int32_t cur = g_kcons_owner_id;
-            if (cur >= 0 && cur != static_cast<int32_t>(t->pid)) {
-                const Task* o = find_task_by_id(static_cast<uint32_t>(cur));
-                if (o && o->state != TaskState::kExited && o->state != TaskState::kUnused) return abi::kErrExists;
-            }
-            // Everything logged so far went to the hardware directly.
-            g_kcons_cursor = g_klog_seq;
-            __atomic_store_n(&g_kcons_pending, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&g_kcons_owner_id, static_cast<int32_t>(t->pid), __ATOMIC_RELEASE);
-        }
-        return found(FdKind::kDevKcons);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/klog")) {
-        if ((t->caps & (kCapSuper | kCapConsole)) == 0 && t->uid != 0) return abi::kErrPerm;
-        return found(FdKind::kDevKlog);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/rtc")) {
-        return found(FdKind::kDevRtc);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/urandom")) {
-        return found(FdKind::kDevUrandom);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/random")) {
-        return found(FdKind::kDevRandom);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/pci")) {
-        return !g_pci_devs.empty() ? found(FdKind::kDevPci) : abi::kErrNoEnt;
-    }
-    if (str_eq(resolved, resolved_len, "/dev/acpi")) {
-        return has_acpi() ? found(FdKind::kDevAcpi) : abi::kErrNoEnt;
-    }
-    if (str_eq(resolved, resolved_len, "/dev/dt") || str_eq(resolved, resolved_len, "/dev/dt/") ||
-        (resolved_len > 8 && prefix_matches(resolved, resolved_len, "/dev/dt", 7))) {
-        hal::fdt::FdtView fdt;
-        if (!open_boot_fdt(fdt)) return abi::kErrNoEnt;
-        const char* rel = (resolved_len > 8) ? (resolved + 8) : "";
-        const size_t rel_len = (resolved_len > 8) ? (resolved_len - 8) : 0;
-        bool is_dir = false;
-        uint32_t soff = 0, plen = 0;
-        if (!dt_resolve_path(fdt, rel, rel_len, is_dir, soff, plen)) return abi::kErrNoEnt;
-        return is_dir ? found(FdKind::kDevDtDir, 0, soff)
-                      : found(FdKind::kDevDtProp, plen, soff);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/isa")) {
-        return g_isa_dev_count > 0 ? found(FdKind::kDevIsa) : abi::kErrNoEnt;
-    }
-    if (str_eq(resolved, resolved_len, "/dev/null")) {
-        return found(FdKind::kDevNull);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/zero")) {
-        return found(FdKind::kDevZero);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/limits")) {
-        return found(FdKind::kProcLimits);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/cpuidle")) {
-        return found(FdKind::kProcCpuidle);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/loadavg")) {
-        return found(FdKind::kProcLoadAvg);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/uptime")) {
-        return found(FdKind::kProcUptime);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/cmdline")) {
-        if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm; // may hold passwords
-        return found(FdKind::kProcCmdline);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/version")) {
-        return found(FdKind::kProcVersion);
-    }
-    if (str_eq(resolved, resolved_len, "/proc/perf")) {
-        return found(FdKind::kProcPerf);
-    }
-    if (str_eq(resolved, resolved_len, "/dev/power")) {
-        return found(FdKind::kDevPower);
-    }
-    // Strip a single trailing '/' for directory opens (e.g. "/proc/" -> "/proc").
-    size_t dir_len = resolved_len;
-    if (dir_len > 1 && resolved[dir_len - 1] == '/') --dir_len;
-    if (str_eq(resolved, dir_len, "/"))     return found(FdKind::kVfsDir, 7);
-    if (str_eq(resolved, dir_len, "/proc")) return found(FdKind::kVfsDir, 0);
-    if (str_eq(resolved, dir_len, "/dev"))  return found(FdKind::kVfsDir, 2);
-    if (str_eq(resolved, dir_len, "/tmp"))  return found(FdKind::kVfsDir, 4);
-    if (str_eq(resolved, dir_len, "/etc"))  return found(FdKind::kVfsDir, 5);
-    if (str_eq(resolved, dir_len, "/boot")) return found(FdKind::kVfsDir, 6);
-    if (str_eq(resolved, dir_len, "/srv"))  return found(FdKind::kVfsDir, 8);
-    if (dir_len > 5 && prefix_matches(resolved, dir_len, "/dev", 4)) {
-        for (size_t i = 0; i < g_services.size(); ++i) {
-            if (!g_services[i].active) continue;
-            if (prefix_matches(g_services[i].path.data(), g_services[i].path.size(), resolved, dir_len)) {
-                return found(FdKind::kDevBusDir, static_cast<uint32_t>(dir_len), (5u << 24) | static_cast<uint32_t>(i));
-            }
-        }
-    }
-    if (dir_len > 6 && prefix_matches(resolved, dir_len, "/proc", 5)) {
-        // Parse "/proc/<pid>" or "/proc/<pid>/status"
-        size_t p = 6;
-        uint32_t pid = 0;
-        bool any = false;
-        while (p < dir_len && resolved[p] >= '0' && resolved[p] <= '9') {
-            pid = pid * 10u + static_cast<uint32_t>(resolved[p++] - '0');
-            any = true;
-        }
-        if (any && p == dir_len) {
-            if (!find_task_by_id(pid)) return abi::kErrNoEnt;
-            return found(FdKind::kVfsDir, 1);
-        }
-        if (any && str_eq(resolved + p, dir_len - p, "/status")) {
-            Task* target = find_task_by_id(pid);
-            if (!target) return abi::kErrNoEnt;
-            if ((t->caps & kCapSuper) == 0 && target->pid != t->pid && target->uid != t->uid) {
-                return abi::kErrPerm;
-            }
-            return found(FdKind::kProcStatus, pid, target->id_round);
-        }
-        if (any && str_eq(resolved + p, dir_len - p, "/fds")) {
-            Task* target = find_task_by_id(pid);
-            if (!target) return abi::kErrNoEnt;
-            if ((t->caps & kCapSuper) == 0 && target->pid != t->pid && target->uid != t->uid) {
-                return abi::kErrPerm;
-            }
-            return found(FdKind::kProcFds, pid);
-        }
-    }
-    if (str_eq(resolved, resolved_len, "/dev/remote") && abi::atomic_load_acq(&g_core1_online) != 0) {
-        return found(FdKind::kRemote);
-    }
-    return abi::kErrNoEnt;
-}
-
-int32_t builtin_path(Task* t, const abi::Sqe& sqe, const char* resolved, size_t resolved_len, bool stat) {
-    BuiltinEntry entry;
-    const int32_t r = resolve_builtin_path(t, resolved, resolved_len, !stat, entry);
-    if (r < 0) return r;
-    if (!stat) return alloc_fd(t, entry.kind, entry.service, sqe.op_flags, entry.fid);
-    if (entry.kind == FdKind::kBootElf) return stat_boot_module(sqe, entry.fid);
-    if (entry.kind == FdKind::kDevDtProp) {
-        const uint32_t sz = entry.fid;
-        return put_synthetic_stat(sqe, {.inode = 0, .kind = 1u, .size = sz, .blocks = sz / 512u + (sz % 512u != 0)});
-    }
-    if (entry.kind == FdKind::kDevBusAttr) {
-        const uint32_t bus = entry.service >> 24;
-        if (bus == 4 && (entry.fid == 3 || entry.fid == 5 || entry.fid == 6)) {
-            return put_synthetic_stat(sqe, {.inode = 0, .kind = 1u, .size = 0, .blocks = 0});
-        }
-        kern::String out;
-        format_dev_bus_attr(bus, entry.service & 0xFFFFFFu, entry.fid, out);
-        const uint32_t sz = static_cast<uint32_t>(out.size());
-        return put_synthetic_stat(sqe, {.inode = 0, .kind = 1u, .size = sz, .blocks = sz / 512u + (sz % 512u != 0)});
-    }
-    return put_synthetic_stat(sqe, {.inode = 0, .kind = entry.stat_kind, .size = 0, .blocks = 0});
-}
-
 int32_t prefix_service(const char* resolved, size_t resolved_len) {
     int32_t best_svc = -1;
     size_t best_len = 0;
@@ -1549,7 +993,7 @@ uint32_t masked_mode(const Task* t, uint32_t flags, abi::OpCode op) {
 
 bool may_open_service(Task& t, const ServiceEndpoint& svc, uint32_t flags) {
     if (t.uid == 0 || (t.caps & kCapSuper) != 0) return true;
-    const uint32_t bits = in_group(t, svc.gid) ? svc.mode >> 3 : svc.mode;
+    const uint32_t bits = t.uid == svc.uid ? svc.mode >> 6 : in_group(t, svc.gid) ? svc.mode >> 3 : svc.mode;
     if ((flags & (abi::kOpenRead | abi::kOpenWrite)) == 0) flags |= abi::kOpenRead; // it could still be mapped or controlled
     return ((flags & abi::kOpenRead) == 0 || (bits & 4u) != 0) && ((flags & abi::kOpenWrite) == 0 || (bits & 2u) != 0);
 }
@@ -1586,15 +1030,13 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return alloc_fd(t, FdKind::kService, tty.service, sqe.op_flags, 0, tty.epoch);
     }
 
-    // 1. Exact-match registered user-space Plan 9 servers first (e.g., /dev/cons, /tmp/note).
-    for (size_t i = 0; i < g_services.size(); ++i) {
-        if (g_services[i].active && !g_services[i].is_prefix &&
-            str_eq(resolved, resolved_len, g_services[i].path.data())) {
-            if (abi::must_create(sqe.op_flags)) return abi::kErrExists;
-            if (!may_open_service(*t, g_services[i], sqe.op_flags)) return abi::kErrPerm;
-            if (g_services[i].open_notify) return forward_open(t, static_cast<uint32_t>(i), ".", 1, sqe, should_resched);
-            return alloc_fd(t, FdKind::kService, static_cast<uint32_t>(i), sqe.op_flags, 0, g_services[i].epoch);
-        }
+    // 1. Files that servers registered (e.g., /dev/cons).
+    if (const int32_t i = exact_service(resolved, resolved_len); i >= 0) {
+        const auto idx = static_cast<uint32_t>(i);
+        if (abi::must_create(sqe.op_flags)) return abi::kErrExists;
+        if (!may_open_service(*t, g_services[idx], sqe.op_flags)) return abi::kErrPerm;
+        if (g_services[idx].open_notify) return forward_open(t, idx, ".", 1, sqe, should_resched);
+        return alloc_fd(t, FdKind::kService, idx, sqe.op_flags, 0, g_services[idx].epoch);
     }
 
     // 2. Longest-prefix match for mounted Plan 9 filesystem servers (e.g., /ext2 -> /ext2/etc/hostname, / -> /etc/motd).
@@ -1602,7 +1044,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (best_svc >= 0) {
         const size_t best_len = g_services[best_svc].path.size();
         if (best_len == 1u && is_kernel_mount_path(resolved, resolved_len)) {
-            return builtin_path(t, sqe, resolved, resolved_len, false);
+            return open_kernel_path(t, sqe, resolved, resolved_len);
         }
         if (!may_open_service(*t, g_services[best_svc], sqe.op_flags)) return abi::kErrPerm;
         const char* sub = nullptr;
@@ -1611,7 +1053,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return forward_open(t, static_cast<uint32_t>(best_svc), sub, sub_len, sqe, should_resched);
     }
 
-    return builtin_path(t, sqe, resolved, resolved_len, false);
+    return open_kernel_path(t, sqe, resolved, resolved_len);
 }
 
 static bool put_mtime(const abi::Sqe& sqe, const abi::ClockTime& mtime) {
@@ -1627,12 +1069,6 @@ static int32_t put_stat(const abi::Sqe& sqe, const abi::StatInfo& info) {
 int32_t put_synthetic_stat(const abi::Sqe& sqe, const abi::StatInfo& info) {
     if (!put_mtime(sqe, {g_boot_epoch, 0, 0})) return abi::kErrPerm;
     return put_stat(sqe, info);
-}
-
-int32_t stat_boot_module(const abi::Sqe& sqe, uint32_t i) {
-    const auto size = static_cast<uint32_t>(g_boot->modules[i].size);
-    if (!put_mtime(sqe, {KRNL_BUILD_EPOCH, 0, 0})) return abi::kErrPerm;
-    return put_stat(sqe, {.inode = i + 1u, .kind = 1, .size = size, .blocks = size / 512u + (size % 512u != 0)});
 }
 
 // Asks a server about a path below it, or about its open file fid; the call waits for the reply.
@@ -1683,28 +1119,14 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
 int32_t stat_open_file(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
     const FdEntry& fd = process_of(t).fds[sqe.handle];
-    if (fd.kind == FdKind::kVfsDir || fd.kind == FdKind::kDevBusDir || fd.kind == FdKind::kDevDtDir) {
-        return put_synthetic_stat(sqe, {.inode = 0, .kind = 2, .size = 0, .blocks = 0});
-    }
-    if (fd.kind == FdKind::kDevDtProp) {
-        const uint32_t sz = fd.server_fid;
-        return put_synthetic_stat(sqe, {.inode = 0, .kind = 1, .size = sz, .blocks = sz / 512u + (sz % 512u != 0)});
-    }
-    if (fd.kind == FdKind::kDevBusAttr) {
-        const uint32_t bus = fd.service_idx >> 24;
-        if (bus == 4 && (fd.server_fid == 3 || fd.server_fid == 5 || fd.server_fid == 6)) {
-            return put_synthetic_stat(sqe, {.inode = 0, .kind = 1, .size = 0, .blocks = 0});
-        }
-        kern::String out;
-        format_dev_bus_attr(bus, fd.service_idx & 0xFFFFFFu, fd.server_fid, out);
-        const uint32_t sz = static_cast<uint32_t>(out.size());
-        return put_synthetic_stat(sqe, {.inode = 0, .kind = 1, .size = sz, .blocks = sz / 512u + (sz % 512u != 0)});
-    }
-    if (fd.kind == FdKind::kBootElf && fd.server_fid < g_boot->module_count) return stat_boot_module(sqe, fd.server_fid);
+    if (const int32_t st = kernel_fd_op(t, sqe, abi::OpCode::kStat, fd); st != abi::kErrNotImpl) return st;
     const ServiceEndpoint* svc = service_of(fd);
     if (!svc || fd.server_fid == 0 || !svc->files) return put_synthetic_stat(sqe, {.inode = 0, .kind = 4, .size = 0, .blocks = 0});
     return send_meta_op(t, fd.service_idx, abi::OpCode::kStat, 0, nullptr, 0, fd.server_fid, should_resched);
 }
+
+// A server of devices that knows no attributes but kStat
+static bool serves_devices(const ServiceEndpoint& svc) { return svc.is_prefix && !svc.files && !svc.file_control && svc.remote_cpu == 0; }
 
 int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(op)) {
@@ -1713,6 +1135,12 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
         t->pending_ipc_op = 0;
         const int32_t st = t->pending_ipc_status == abi::kErrLink ? follow_link(t, sqe) : t->pending_ipc_status;
         if (t->pending_ipc_status == abi::kErrLink && st == abi::kErrOk) return handle_prefix_meta_op(t, sqe, op, should_resched);
+        if (op == abi::OpCode::kFileControl && serves_devices(g_services[t->pending_ipc_svc])) {
+            kern::String path;
+            const int32_t status = call_path(t, sqe.addr, sqe.len, path);
+            if (status != abi::kErrOk) return status;
+            return device_server_reply(t, sqe, t->pending_ipc_svc, st, path.c_str(), path.size());
+        }
         if (op == abi::OpCode::kFileControl && st == 0 &&
             sqe.op_flags <= static_cast<uint32_t>(abi::FileControl::kLstat))
             return static_cast<int32_t>(t->pending_ipc_svc + 1); // device identity within this boot
@@ -1729,7 +1157,8 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     if (op == abi::OpCode::kFileControl && sqe.addr == 0) {
         if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
         const FdEntry& fd = process_of(t).fds[sqe.handle];
-        if (!service_of(fd) || !fd.server_fid) return abi::kErrNotImpl;
+        const ServiceEndpoint* const svc = service_of(fd);
+        if (!svc || !fd.server_fid || !svc->is_prefix) return kernel_fd_op(t, sqe, op, fd);
         return send_meta_op(t, fd.service_idx, op, sqe.op_flags, nullptr, 0, fd.server_fid, should_resched,
                             static_cast<uint32_t>(sqe.aux[0]));
     }
@@ -1740,13 +1169,7 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     if (!apply_binds(t, path_str)) return abi::kErrNoEnt;
     const char* path = path_str.c_str();
     const size_t plen = path_str.size();
-    if (op == abi::OpCode::kStat) {
-        for (size_t i = 0; i < g_services.size(); ++i) {
-            const ServiceEndpoint& svc = g_services[i];
-            if (svc.active && !svc.is_prefix && str_eq(path, plen, svc.path.data()))
-                return (sqe.op_flags & abi::kStatMount) ? abi::kErrNotImpl : put_synthetic_stat(sqe, {.inode = 0, .kind = 4, .size = 0, .blocks = 0});
-        }
-    }
+    if (const int32_t svc = exact_service(path, plen); svc >= 0) return kernel_path_op(t, sqe, op, path, plen, svc);
     int32_t best_svc = prefix_service(path, plen);
     if (best_svc >= 0 && g_services[best_svc].path.size() == 1u && is_kernel_mount_path(path, plen)) {
         best_svc = -1;
@@ -1758,9 +1181,7 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
         const auto out = static_cast<hal::VirtAddr>(sqe.aux[0]);
         return copy_to_user(out, mount.data(), mount.size() + 1) ? abi::kErrOk : abi::kErrPerm;
     }
-    if (best_svc < 0 && op == abi::OpCode::kFileControl) return abi::kErrNotImpl;
-    if (best_svc < 0)
-        return op == abi::OpCode::kStat ? builtin_path(t, sqe, path, plen, true) : abi::kErrNoEnt;
+    if (best_svc < 0) return kernel_path_op(t, sqe, op, path, plen, -1);
     const ServiceEndpoint& svc = g_services[best_svc];
     const size_t best_len = svc.path.size();
     const bool is_root = (plen == best_len);
@@ -1768,6 +1189,15 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
     const char* sub = nullptr;
     size_t sub_len = 0u;
     prefix_subpath(path, plen, best_len, sub, sub_len);
+    if (op == abi::OpCode::kFileControl && serves_devices(svc)) {
+        if (is_root) return device_server_reply(t, sqe, static_cast<uint32_t>(best_svc), 2 << 28, path, plen);
+        const int32_t status = send_meta_op(t, static_cast<uint32_t>(best_svc), abi::OpCode::kStat, 0, sub, sub_len, 0, should_resched);
+        if (status == abi::kErrAgain && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kStat)) {
+            t->pending_ipc_op = static_cast<uint8_t>(op);
+            t->pending_ipc_svc = static_cast<uint32_t>(best_svc);
+        }
+        return status;
+    }
     return send_meta_op(t, static_cast<uint32_t>(best_svc), op, sqe.op_flags, sub, sub_len,
                         0, should_resched, static_cast<uint32_t>(sqe.aux[0]));
 }
@@ -1805,7 +1235,9 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     const size_t dlen = dst_str.size();
 
     const int32_t best_svc = prefix_service(src, slen), dst_svc = prefix_service(dst, dlen);
-    if (best_svc < 0 || dst_svc < 0) return abi::kErrNoEnt;
+    const bool kernel_src = exact_service(src, slen) >= 0 || best_svc < 0 || (g_services[best_svc].path.size() == 1u && is_kernel_mount_path(src, slen));
+    if (kernel_src) return kernel_path_op(t, sqe, abi::OpCode::kUnlink, src, slen, exact_service(src, slen));
+    if (dst_svc < 0) return abi::kErrPerm;
     const size_t best_len = g_services[best_svc].path.size();
     if (slen == best_len || dlen == g_services[dst_svc].path.size()) return abi::kErrBusy; // a mount point
     if (best_svc != dst_svc) {
@@ -2757,105 +2189,6 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (off >= mod->size) return 0;
         return emit_read_span(sqe, mod->data + off, mod->size - off, false);
     }
-    if (fd.kind == FdKind::kDevBusDir) {
-        kern::String out;
-        const uint32_t bus = fd.service_idx >> 24;
-        const uint32_t idx = fd.service_idx & 0xFFFFFFu;
-        auto add_entry = [&](const char* name, size_t nlen, bool is_dir) {
-            const char* p = out.data();
-            const size_t ol = out.size();
-            size_t pos = 0;
-            while (pos < ol) {
-                size_t end = pos;
-                while (end < ol && p[end] != '\0') ++end;
-                size_t el = end - pos;
-                if (el > 0 && p[pos + el - 1] == '/') --el;
-                if (el == nlen && memcmp(p + pos, name, nlen) == 0) return;
-                pos = (end < ol) ? (end + 1) : ol;
-            }
-            if (!out.empty()) out += '\0';
-            out.append(name, nlen);
-            if (is_dir) out += '/';
-        };
-        auto add_words = [&](const char* s) {
-            while (*s) {
-                const char* start = s;
-                while (*s && *s != ' ') ++s;
-                if (s > start) {
-                    if (!out.empty()) out += '\0';
-                    out.append(start, static_cast<size_t>(s - start));
-                }
-                while (*s == ' ') ++s;
-            }
-        };
-        if (bus == 0) { // /dev/bus
-            for (size_t i = 0; i < g_services.size(); ++i) {
-                if (!g_services[i].active) continue;
-                if (!prefix_matches(g_services[i].path.data(), g_services[i].path.size(), "/dev/bus", 8)) continue;
-                const char* sub = g_services[i].path.data() + 9;
-                size_t sl = 0;
-                while (sub[sl] != '\0' && sub[sl] != '/') ++sl;
-                if (sl > 0) add_entry(sub, sl, g_services[i].is_prefix || sub[sl] == '/');
-            }
-            if (!g_pci_devs.empty()) add_entry("pci", 3, true);
-            if (g_isa_dev_count > 0) add_entry("isa", 3, true);
-            if (!g_dt_bus_devs.empty()) add_entry("platform", 8, true);
-        } else if (bus == 1) { // /dev/bus/pci or /dev/bus/pci/<bdf>
-            if (idx == 0xFFFFFFu) {
-                for (size_t i = 0; i < g_pci_devs.size(); ++i) {
-                    const PciDevice& d = g_pci_devs[i];
-                    if (i > 0) out += '\0';
-                    out.fmt("%02x:%02x.%u/", d.bus, d.slot, d.func);
-                }
-            } else if (idx < g_pci_devs.size()) {
-                add_words("vendor device class subclass irq enabled bus_master driver name bars");
-            }
-        } else if (bus == 2) { // /dev/bus/isa or /dev/bus/isa/<pnp_id>:<nn>
-            if (idx == 0xFFFFFFu) {
-                for (size_t i = 0; i < g_isa_dev_count; ++i) {
-                    if (i > 0) out += '\0';
-                    format_isa_dev_name(i, out);
-                    out += '/';
-                }
-            } else if (idx < g_isa_dev_count) {
-                add_words("id name csn io mem irq dma");
-            }
-        } else if (bus == 3) { // /dev/bus/platform or /dev/bus/platform/<addr>.<name>
-            if (idx == 0xFFFFFFu) {
-                for (size_t i = 0; i < g_dt_bus_devs.size(); ++i) {
-                    if (!out.empty()) out += '\0';
-                    out += g_dt_bus_devs[i].name;
-                    out += '/';
-                }
-            } else if (idx < g_dt_bus_devs.size()) {
-                add_words(g_dt_bus_devs[idx].dt_path[0] != '\0'
-                              ? "compatible mmio size irq dt_path"
-                              : "compatible mmio size irq");
-            }
-        } else if (bus == 4) { // /dev/cpu or /dev/cpu/cpu<N>
-            if (idx == 0xFFFFFFu) {
-                for (uint32_t i = 0; i < g_boot->cpu_count; ++i) {
-                    if (!out.empty()) out += '\0';
-                    out.fmt("cpu%u/", i);
-                }
-            } else if (idx < g_boot->cpu_count) {
-                add_words("info topology arch platform vendor online");
-            }
-        } else if (bus == 5 && idx < g_services.size() && g_services[idx].active) {
-            // Dynamic intermediate directory under /dev (e.g. /dev/hwmon, /dev/snd).
-            const char* full = g_services[idx].path.data();
-            const size_t pfx_len = fd.server_fid;
-            for (size_t i = 0; i < g_services.size(); ++i) {
-                if (!g_services[i].active) continue;
-                if (!prefix_matches(g_services[i].path.data(), g_services[i].path.size(), full, pfx_len)) continue;
-                const char* sub = g_services[i].path.data() + pfx_len + 1;
-                size_t sl = 0;
-                while (sub[sl] != '\0' && sub[sl] != '/') ++sl;
-                if (sl > 0) add_entry(sub, sl, g_services[i].is_prefix || sub[sl] == '/');
-            }
-        }
-        return emit_read_result(sqe, out.c_str(), out.size());
-    }
     if (fd.kind == FdKind::kDevBusAttr) {
         const uint32_t bus = fd.service_idx >> 24;
         const uint32_t idx = fd.service_idx & 0xFFFFFFu;
@@ -3082,13 +2415,6 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
-    if (fd.kind == FdKind::kDevDtDir) {
-        hal::fdt::FdtView fdt;
-        if (!open_boot_fdt(fdt)) return 0;
-        kern::String out;
-        dt_list_dir(fdt, fd.service_idx, out);
-        return emit_read_result(sqe, out.c_str(), out.size());
-    }
     if (fd.kind == FdKind::kDevDtProp) {
         hal::fdt::FdtView fdt;
         if (!open_boot_fdt(fdt)) return 0;
@@ -3247,149 +2573,18 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     }
     if (fd.kind == FdKind::kVfsDir) {
         kern::String out;
-        auto add_unique = [&](const char* name, size_t nlen, bool is_dir) {
-            const char* p = out.data();
-            const size_t ol = out.size();
-            size_t pos = 0;
-            while (pos < ol) {
-                size_t end = pos;
-                while (end < ol && p[end] != '\0') ++end;
-                size_t el = end - pos;
-                if (el > 0 && p[pos + el - 1] == '/') --el;
-                if (el == nlen && memcmp(p + pos, name, nlen) == 0) return;
-                pos = (end < ol) ? (end + 1) : ol;
-            }
-            if (!out.empty()) out += '\0';
-            out.append(name, nlen);
-            if (is_dir) out += '/';
-        };
-        auto add_words = [&](const char* s) {
-            while (*s) {
-                const char* start = s;
-                while (*s && *s != ' ') ++s;
-                if (s > start) {
-                    if (!out.empty()) out += '\0';
-                    out.append(start, static_cast<size_t>(s - start));
-                }
-                while (*s == ' ') ++s;
-            }
-        };
-        auto list_svc_prefix = [&](const char* pfx, size_t pfx_len) {
-            for (size_t i = 0; i < g_services.size(); ++i) {
-                if (!g_services[i].active) continue;
-                if (!prefix_matches(g_services[i].path.data(), g_services[i].path.size(), pfx, pfx_len)) continue;
-                const char* sub = g_services[i].path.data() + pfx_len + 1;
-                size_t sl = 0;
-                while (sub[sl] != '\0' && sub[sl] != '/') ++sl;
-                if (sl > 0) add_unique(sub, sl, g_services[i].is_prefix || sub[sl] == '/');
-            }
-        };
-        if (fd.server_fid == 0) { // /proc
-            add_words("ps mounts args argv env cwd meminfo swaps shm top uptime cmdline version perf loadavg limits taskstats");
-            list_svc_prefix("/proc", 5);
-            for (size_t i = 0; i < g_task_count; ++i) {
-                if (g_tasks[i].state != TaskState::kUnused) {
-                    if (!out.empty()) out += '\0';
-                    out.fmt("%u/", g_tasks[i].id);
-                }
-            }
-        } else if (fd.server_fid == 1) { // /proc/<pid>
-            add_words("status fds");
-        } else if (fd.server_fid == 2) { // /dev
-            list_svc_prefix("/dev", 4);
-            add_unique("bus", 3, true);
-            add_unique("cpu", 3, true);
-            if (has_iommu()) add_unique("iommu", 5, false);
-            add_unique("ticks", 5, false);
-            add_unique("time", 4, false);
-            add_unique("klog", 4, false);
-            add_unique("rtc", 3, false);
-            if (!g_pci_devs.empty()) add_unique("pci", 3, false);
-            if (g_boot->acpi_lapic_base != 0 || g_boot->acpi_ecam_base != 0 ||
-                g_boot->acpi_pm1a_cnt != 0 || g_boot->acpi_hpet_base != 0 ||
-                g_boot->acpi_rsdp != 0) add_unique("acpi", 4, false);
-            if (g_dt_node_count > 0) add_unique("dt", 2, true);
-            if (g_isa_dev_count > 0) add_unique("isa", 3, false);
-            add_unique("null", 4, false);
-            add_unique("zero", 4, false);
-            add_unique("random", 6, false);
-            add_unique("urandom", 7, false);
-            add_unique("power", 5, false);
-            if (abi::atomic_load_acq(&g_core1_online) != 0) add_unique("remote", 6, false);
-        } else if (fd.server_fid == 4) { // /tmp
-            list_svc_prefix("/tmp", 4);
-        } else if (fd.server_fid == 5) { // /etc
-            list_svc_prefix("/etc", 4);
-        } else if (fd.server_fid == 6) { // /boot
-            for (uint32_t i = 0; i < g_boot->module_count; ++i) {
-                if (i > 0) out += '\0';
-                out += g_boot->modules[i].name;
-            }
-        } else if (fd.server_fid == 7) { // /
-            static constexpr const char* kRootDirs[] = {"boot", "dev", "etc", "proc", "srv", "tmp"};
-            struct RootEntry {
-                const char* data;
-                size_t len;
-            };
-            kern::Vec<RootEntry> dirs;
-            auto add_dir = [&](const char* name, size_t len) {
-                size_t at = 0;
-                int order = -1;
-                for (; at < dirs.size(); ++at) {
-                    const RootEntry& e = dirs[at];
-                    order = memcmp(name, e.data, len < e.len ? len : e.len);
-                    if (order == 0) order = len < e.len ? -1 : len > e.len;
-                    if (order <= 0) break;
-                }
-                if (at == dirs.size() || order != 0) dirs.insert(at, {name, len});
-            };
-            for (const char* name : kRootDirs) {
-                size_t len = 0;
-                while (name[len] != '\0') ++len;
-                add_dir(name, len);
-            }
-            for (size_t i = 0; i < g_services.size(); ++i) {
-                const ServiceEndpoint& svc = g_services[i];
-                if (!svc.active || !svc.is_prefix || svc.path.size() <= 1) continue;
-                const char* name = svc.path.data() + 1;
-                const size_t len = svc.path.size() - 1;
-                size_t pos = 0;
-                while (pos < len && name[pos] != '/') ++pos;
-                if (pos != len) continue;
-                add_dir(name, len);
-            }
-            for (size_t i = 0; i < dirs.size(); ++i) {
-                if (i > 0) out += '\0';
-                out.append(dirs[i].data, dirs[i].len);
-                out += '/';
-            }
-            dirs.release();
-        } else if (fd.server_fid == 8) { // /srv
-            static constexpr const char* kSrvNames[] = {"cons", "blk", "ext2", "net", "tmpfs", "svc"};
-            bool first = true;
-            for (const char* sn : kSrvNames) {
-                kern::String full("/srv/");
-                full += sn;
-                const char* tgt = nullptr;
-                size_t tlen = 0;
-                if (resolve_srv_target(full.c_str(), full.size(), &tgt, &tlen)) {
-                    if (!first) out += '\0';
-                    out += sn;
-                    first = false;
-                }
-            }
-        }
+        list_kernel_dir(fd, out);
         return emit_read_result(sqe, out.c_str(), out.size());
     }
     if (fd.kind == FdKind::kProcMounts) {
         kern::String out;
         for (size_t i = 0; i < g_services.size(); ++i) {
             const ServiceEndpoint& svc = g_services[i];
-            if (!svc.active) continue;
+            if (!svc.active || !svc.is_prefix) continue;
             const char* src = "srv";
             if (svc.owner_task_idx < g_task_count && g_tasks[svc.owner_task_idx].name[0] != '\0')
                 src = g_tasks[svc.owner_task_idx].name;
-            const char* fstype = svc.fs_type[0] ? svc.fs_type : (svc.is_prefix ? "p9fs" : "devfs");
+            const char* fstype = svc.fs_type[0] ? svc.fs_type : "p9fs";
             out.fmt("%s %s %s %s 0 0\n", src, svc.path.data(), fstype,
                     svc.remote_cpu != 0 ? "rw,c1" : svc.read_only ? "ro" : "rw");
         }
