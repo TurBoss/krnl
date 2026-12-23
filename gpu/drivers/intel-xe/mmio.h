@@ -9,6 +9,7 @@
 #include "abi/ring.h"
 #include "common/ring_client.h"
 #include "common/stop.h"
+#include "common/lru_cache.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -85,6 +86,7 @@ public:
         if (handle) *handle = static_cast<uint32_t>(id);
         return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
     }
+    uint64_t ram_bytes() const { return ring_ ? usr::query_system_ram_bytes(*ring_) : 0; }
     void dma_free(uint32_t handle) const {
         if (ring_) usr::ring_call(*ring_, usr::make_sqe(abi::OpCode::kShmUnmap, handle, 0, 0, 0, 0));
     }
