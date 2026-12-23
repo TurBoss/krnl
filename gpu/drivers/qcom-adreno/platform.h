@@ -41,14 +41,12 @@ struct Bcm {
     bool present = false;
 };
 
-// UBWC parameters of the SoC (Linux soc/qcom/ubwc_config.c, highest bank bit possibly from SMEM)
+// UBWC parameters of the SoC (Linux soc/qcom/ubwc_config.c; the highest bank bit possibly from SMEM)
 struct Ubwc {
-    uint32_t version = 0;          // 0x40000000 = UBWC 4.0
-    uint32_t highest_bank_bit = 0; // 13..
-    bool macrotile_8ch = false;
+    uint32_t version = 0;          // 0x40000000 = UBWC 4.0 on SM8450, SM8550, SM8650 and X1E80100
+    uint32_t highest_bank_bit = 0; // 16 on those
     bool level2_swizzle = true;
     bool level3_swizzle = true;
-    bool amsbc = false;
 };
 
 struct DmaBuf {

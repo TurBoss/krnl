@@ -5,10 +5,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <string>
 #include <vector>
 
 #include "drivers/qcom-adreno/chip.h"
 #include "drivers/qcom-adreno/gmu.h"
+#include "drivers/qcom-adreno/gpu.h"
 #include "drivers/qcom-adreno/hfi.h"
 #include "drivers/qcom-adreno/mmu.h"
 #include "drivers/qcom-adreno/pm4.h"
@@ -148,6 +151,21 @@ struct Model {
     std::vector<Msg> msgs;
     bool gx_on = false;
 
+    // Command processor model
+    SmmuTables gpu_tables{};
+    bool gpu_attached = false;
+    uint64_t cur_ttbr0 = 0;
+    uint32_t cur_asid = 0, pt_switches = 0;
+    uint32_t cp_rptr = 0;
+    uint32_t thread = 3;
+    bool cp_stalled = false, cp_bad = false;
+    std::vector<uint32_t> me_init;
+    std::vector<uint32_t> ops; // type 7 opcodes in ring order
+    uint32_t ibs_run = 0, secure_off = 0, fence_irqs = 0;
+    bool smmu_fault_pending = false;
+    uint64_t fault_iova = 0;
+    std::string cp_error;
+
     Model() {
         gpu.assign(0x40000 / 4, 0);
         gmu.assign(0x35000 / 4, 0);
@@ -183,11 +201,25 @@ struct Model {
         };
         p.smmu_attach = [](void* c, SmmuContext ctx, const SmmuTables& t, uint32_t& cb) {
             Model* m = static_cast<Model*>(c);
-            if (ctx != SmmuContext::kGmu) return false;
+            if (ctx == SmmuContext::kGpu) {
+                m->gpu_tables = t, m->gpu_attached = true, cb = 0;
+                m->cur_ttbr0 = t.ttbr0, m->cur_asid = t.asid;
+                return true;
+            }
             m->gmu_tables = t, m->gmu_attached = true, cb = 5;
             return true;
         };
-        p.smmu_detach = [](void* c, SmmuContext) { static_cast<Model*>(c)->gmu_attached = false; };
+        p.smmu_detach = [](void* c, SmmuContext ctx) {
+            Model* m = static_cast<Model*>(c);
+            (ctx == SmmuContext::kGpu ? m->gpu_attached : m->gmu_attached) = false;
+        };
+        p.smmu_fault = [](void* c, SmmuFault& f) {
+            Model* m = static_cast<Model*>(c);
+            if (!m->smmu_fault_pending) return false;
+            f.iova = m->fault_iova;
+            return true;
+        };
+        p.smmu_resume = [](void* c, bool) { static_cast<Model*>(c)->smmu_fault_pending = false; };
     }
 
     uint8_t* gmu_va(uint32_t iova) const {
@@ -300,9 +332,15 @@ struct Model {
             return;
         }
         if (uint32_t i = in(gpu); i != ~0u) {
+            if (i == reg::kRbbmIntClearCmd) {
+                gpu[reg::kRbbmInt0Status] &= ~v;
+                return;
+            }
             gpu[i] = v;
             if (i == reg::kGbifHalt) gpu[reg::kGbifHaltAck] = v;
             if (i == reg::kRbbmGbifHalt) gpu[reg::kRbbmGbifHaltAck] = v;
+            if (i == reg::kCpSqeCntl && v == 1) cp_start();
+            if (i == reg::kCpRbWptr) cp_run();
             return;
         }
         for (auto* vec : {&rscc, &pdc, &cx})
@@ -312,6 +350,172 @@ struct Model {
             }
         std::printf("FAIL: write outside the model at %p\n", static_cast<volatile void*>(a));
         ++g_fail;
+    }
+
+    // GPU access through the SMMU: bit 48 selects TTBR1; unprivileged accesses need the EL0 permission
+    uint8_t* gpu_va(uint64_t va, bool write, bool priv) {
+        const bool upper = va & mmu::kUpperHalf;
+        uint64_t d = 0;
+        const uint64_t pa = walk(phys, upper ? gpu_tables.ttbr1 : cur_ttbr0, 48, va & mmu::kVaMask, &d);
+        if (pa == ~0ull || (write && (d & mmu::kDescApReadOnly)) || (!priv && !(d & mmu::kDescApUnpriv))) {
+            if (!smmu_fault_pending) fault_iova = va;
+            smmu_fault_pending = true;
+            return nullptr;
+        }
+        return phys.cpu(pa);
+    }
+    bool gpu_ld(uint64_t va, uint32_t& v, bool priv) {
+        uint8_t* b = gpu_va(va, false, priv);
+        if (b) std::memcpy(&v, b, 4);
+        return b;
+    }
+    bool gpu_st(uint64_t va, uint32_t v, bool priv) {
+        uint8_t* b = gpu_va(va, true, priv);
+        if (b) std::memcpy(b, &v, 4);
+        return b;
+    }
+    uint64_t reg64(uint32_t r) const { return gpu[r] | static_cast<uint64_t>(gpu[r + 1]) << 32; }
+
+    void cp_start() {
+        cp_rptr = 0, cp_stalled = false;
+        // The SQE runs the firmware at SQE_INSTR_BASE
+        uint32_t w = 0;
+        if (!gpu_ld(reg64(reg::kCpSqeInstrBase), w, true) || w != 0x5ce00001u) cp_fail("SQE image");
+    }
+    void cp_fail(const char* why) {
+        if (cp_error.empty()) cp_error = why;
+        cp_bad = true;
+    }
+    static bool parity_ok(uint32_t v, uint32_t bit) { return ((__builtin_popcount(v) & 1) ^ 1) == bit; }
+
+    // Runs one packet stream; ring words come from fetch(i). Returns false when the CP stops in it.
+    bool cp_exec(const std::function<uint32_t(uint32_t)>& fetch, uint32_t dwords, bool ring, uint32_t& pos) {
+        while (pos < dwords) {
+            const uint32_t h = fetch(pos);
+            const uint32_t t = h >> 28;
+            uint32_t n = 0;
+            if (t == 4) {
+                n = h & 0x7f;
+                const uint32_t r = (h >> 8) & 0x3ffff;
+                if (!parity_ok(n, (h >> 7) & 1) || !parity_ok(r, (h >> 27) & 1)) return cp_fail("type 4 parity"), false;
+                if (!ring && r < 0x1000) return cp_fail("protected register from an IB"), false;
+                for (uint32_t i = 0; i < n; ++i) {
+                    gpu[r + i] = fetch(pos + 1 + i);
+                    if (r + i == reg::kRbbmPerfctrSramInitCmd) gpu[reg::kRbbmPerfctrSramInitStatus] = 1;
+                }
+            } else if (t == 7) {
+                n = h & 0x3fff;
+                const uint32_t op = (h >> 16) & 0x7f;
+                if (!parity_ok(n, (h >> 15) & 1) || !parity_ok(op, (h >> 23) & 1) || (h & 0x0f004000u))
+                    return cp_fail("type 7 header"), false;
+                auto a = [&](uint32_t i) { return fetch(pos + 1 + i); };
+                auto a64 = [&](uint32_t i) { return a(i) | static_cast<uint64_t>(a(i + 1)) << 32; };
+                if (ring) ops.push_back(op);
+                switch (op) {
+                    case pm4::kNop:
+                        if (n == 1 && a(0) == 0xdeadbeefu) return cp_stalled = true, false;
+                        break;
+                    case pm4::kThreadControl:
+                        if (n != 1) return cp_fail("THREAD_CONTROL size"), false;
+                        thread = a(0) & 3;
+                        break;
+                    case pm4::kMeInit:
+                        if (n != 7) return cp_fail("ME_INIT size"), false;
+                        me_init.clear();
+                        for (uint32_t i = 0; i < 7; ++i) me_init.push_back(a(i));
+                        break;
+                    case pm4::kSmmuTableUpdate:
+                        if (!ring || n != 4 || thread != pm4::kThreadBr) return cp_fail("SMMU_TABLE_UPDATE"), false;
+                        cur_ttbr0 = a(0) | static_cast<uint64_t>(a(1) & 0xffff) << 32, cur_asid = a(1) >> 16;
+                        if (!phys.cpu(cur_ttbr0)) return cp_fail("TTBR0 not a table"), false;
+                        ++pt_switches;
+                        break;
+                    case pm4::kMemWrite:
+                        for (uint32_t i = 2; i < n; ++i)
+                            if (!gpu_st(a64(0) + 4 * (i - 2), a(i), ring)) return false;
+                        break;
+                    case pm4::kEventWrite7:
+                        if (n == 4 && (a(0) & pm4::kEvWriteEnabled)) {
+                            if (!gpu_st(a64(1), a(3), ring)) return false;
+                            if (a(0) & pm4::kEvIrq) gpu[reg::kRbbmInt0Status] |= reg::kIntCpCacheFlushTs, ++fence_irqs;
+                        } else if (n != 1) {
+                            return cp_fail("EVENT_WRITE size"), false;
+                        }
+                        break;
+                    case pm4::kWaitTimestamp: {
+                        uint32_t v = 0;
+                        if (n != 4 || !gpu_ld(a64(1), v, ring)) return cp_fail("WAIT_TIMESTAMP"), false;
+                        if (static_cast<int32_t>(v - a(3)) < 0) return cp_stalled = true, false;
+                        break;
+                    }
+                    case pm4::kWaitRegMem:
+                        if (n != 6 || (a(0) & 7) != pm4::kWaitEq) return cp_fail("WAIT_REG_MEM"), false;
+                        if ((gpu[a(1)] & a(4)) != a(3)) return cp_stalled = true, false;
+                        break;
+                    case pm4::kIndirectBuffer: {
+                        if (!ring || n != 3) return cp_fail("IB"), false;
+                        const uint64_t ib = a64(0);
+                        const uint32_t sz = a(2);
+                        uint32_t ipos = 0;
+                        bool fault = false;
+                        auto ifetch = [&](uint32_t i) {
+                            uint32_t v = 0;
+                            if (!gpu_ld(ib + 4ull * i, v, false)) fault = true;
+                            return fault ? 0x70108000u : v; // NOPs after a fault
+                        };
+                        const bool ok = cp_exec(ifetch, sz, false, ipos);
+                        if (fault) return false;
+                        if (!ok) return false;
+                        ++ibs_run;
+                        break;
+                    }
+                    case pm4::kSetSecureMode:
+                        if (n == 1 && a(0) == 0) ++secure_off;
+                        break;
+                    case pm4::kSetMarker:
+                    case pm4::kResetContextState:
+                        break;
+                    default:
+                        return cp_fail("unknown opcode"), false;
+                }
+            } else {
+                std::printf("CP: bad header 0x%08x at rptr %u + %u, ring %d:", h, cp_rptr, pos, ring);
+                for (uint32_t i = 0; i < 4 && i <= pos; ++i) std::printf(" %08x", fetch(i));
+                std::printf("\n");
+                return cp_fail("bad packet type"), false;
+            }
+            pos += 1 + n;
+        }
+        return true;
+    }
+
+    void cp_run() {
+        if (gpu[reg::kCpSqeCntl] != 1 || cp_bad) return;
+        const uint64_t base = reg64(reg::kCpRbBase);
+        const uint32_t size = 2u << (gpu[reg::kCpRbCntl] & 0x3f); // 8 byte units to dwords
+        const uint32_t wptr = gpu[reg::kCpRbWptr];
+        auto fetch = [&](uint32_t i) {
+            uint32_t v = 0;
+            (void)gpu_ld(base + 4ull * ((cp_rptr + i) % size), v, true);
+            return v;
+        };
+        // Packets in order from rptr; a stalled packet is retried on the next doorbell
+        const uint32_t todo = (wptr + size - cp_rptr) % size;
+        uint32_t pos = 0;
+        cp_stalled = false;
+        while (pos < todo && !cp_stalled && !cp_bad && !smmu_fault_pending) {
+            const uint32_t start = pos;
+            const uint32_t h = fetch(pos);
+            const uint32_t n = (h >> 28) == 4 ? (h & 0x7f) : (h & 0x3fff);
+            uint32_t one = 0;
+            auto f1 = [&](uint32_t i) { return fetch(start + i); };
+            if (!cp_exec(f1, 1 + n, true, one)) break;
+            pos = start + 1 + n;
+        }
+        cp_rptr = (cp_rptr + pos) % size;
+        gpu[reg::kCpRbRptr] = cp_rptr;
+        (void)gpu_st(reg64(reg::kCpRbRptrAddr), cp_rptr, true);
+        if (smmu_fault_pending) gpu[reg::kRbbmInt0Status] |= reg::kIntUcheOobAccess;
     }
 
     size_t count(uint32_t id) const {
@@ -804,6 +1008,226 @@ static void test_gmu_failures() {
     }
 }
 
+// ---- GPU core against the CP model ----
+
+struct GpuRig : Rig {
+    std::vector<uint32_t> sqe{0x01020304u, 0x5ce00001u, 0x5ce00002u, 0x5ce00003u};
+    int zap = 0;
+    uint32_t fw_loads = 0, fw_frees = 0;
+    GpuRig() {
+        m.p.ctx = this;
+        static_assert(sizeof(GpuRig*) == sizeof(void*));
+        rewire();
+        m.p.ubwc = {0x40000000u, 16, true, true};
+        m.p.dma_coherent = true;
+    }
+    // The model callbacks take the Model, the firmware and zap ones the rig
+    void rewire() {
+        Platform& p = m.p;
+        Model* mm = &m;
+        static GpuRig* self;
+        self = this;
+        p.ctx = mm;
+        p.fw_load = [](void*, const char* name, uint8_t** data, size_t* bytes) {
+            const bool is_sqe = std::strstr(name, "sqe") != nullptr;
+            const size_t n = is_sqe ? self->sqe.size() * 4 : self->fw.size();
+            uint8_t* b = static_cast<uint8_t*>(std::malloc(n));
+            std::memcpy(b, is_sqe ? static_cast<const void*>(self->sqe.data()) : self->fw.data(), n);
+            *data = b, *bytes = n, ++self->fw_loads;
+            return true;
+        };
+        p.fw_free = [](void*, uint8_t* d) { std::free(d), ++self->fw_frees; };
+        p.zap_load = [](void*) { return self->zap; };
+    }
+};
+
+static uint32_t pwrup_find(const Gpu& g, uint32_t r, uint32_t* value) {
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(g.pwrup().mem.cpu);
+    const uint32_t plain = (w[3] >> 8) & 0xff;
+    for (uint32_t i = 0; i < plain; ++i)
+        if (w[4 + 2 * i] == r) return *value = w[5 + 2 * i], 1;
+    return 0;
+}
+
+static void test_gpu(uint32_t chip_id, int zap) {
+    GpuRig rig;
+    rig.zap = zap;
+    Model& m = rig.m;
+    const ChipInfo& chip = *find_chip(chip_id);
+    m.gpu[reg::kRbbmSecvidTrustCntl] = 0xffffffffu;
+    {
+        Gpu g(chip, m.p);
+        CHECK(g.init());
+        CHECK(m.gpu_attached && m.gpu_tables.ttbr1 == g.global().root_pa() && m.gpu_tables.va_bits == 48);
+        CHECK(g.ring().iova >= kGlobalVaBase && (g.ring().iova & mmu::kUpperHalf));
+        CHECK(g.start());
+        CHECK(g.status().phase == GpuPhase::kReady);
+        CHECK_EQ(m.cp_bad, false);
+        if (!m.cp_error.empty()) std::printf("CP error: %s\n", m.cp_error.c_str());
+        CHECK_EQ(rig.fw_loads, 2u);
+
+        // Init state
+        CHECK_EQ(m.gpu[reg::kCpProtect0], reg::protect_entry(0, 0x4ff, false));
+        CHECK_EQ(m.gpu[reg::kCpProtect0 + 2], 0x8000050eu);
+        CHECK_EQ(m.gpu[reg::kCpProtect0 + 45], 0u);
+        CHECK_EQ(m.gpu[reg::kCpProtect0 + 47], 0x8001f8c0u);
+        CHECK_EQ(m.gpu[reg::kCpProtectCntl], 0xbu);
+        CHECK_EQ(m.gpu[reg::kRbNcModeCntl], 0x816u);
+        CHECK_EQ(m.gpu[reg::kTpl1NcModeCntl], 0x6u);
+        CHECK_EQ(m.gpu[reg::kSpNcModeCntl], 0x26u);
+        CHECK_EQ(m.gpu[reg::kGrasNcModeCntl], 0x60u);
+        CHECK_EQ(m.gpu[reg::kUcheModeCntl], 0x600000u);
+        CHECK_EQ(m.gpu[reg::kRbbmNcModeCntl], 1u);
+        CHECK_EQ(m.gpu[reg::kCpApertureCntlHost], 0u);
+        CHECK_EQ(m.gpu[reg::kCpRbCntl], 12u | 2u << 8);
+        CHECK_EQ(m.reg64(reg::kUcheTrapBase), 0x1fffffffff000ull);
+        CHECK_EQ(m.reg64(reg::kUcheGmemRangeMin), a740_family(chip) ? 16u << 20 : 0u);
+        CHECK_EQ(m.reg64(reg::kUcheGmemRangeMax), a740_family(chip) ? (16u << 20) + (3u << 20) - 1 : 0u);
+        CHECK_EQ(m.gpu[reg::kCpAprivCntl], 0x6fu);
+        CHECK_EQ(m.gpu[reg::kCpBvAprivCntl], 0xfu);
+        CHECK_EQ(m.gpu[reg::kRbbmInt0Mask], 0x33d283c2u);
+        CHECK_EQ(m.gpu[reg::kTpl1DbgEcoCntl1], a750_family(chip) ? 0xc0700u : 0u);
+        CHECK_EQ(m.gpu[reg::kRbCmpDbgEcoCntl], a750_family(chip) ? 1u << 19 : 1u << 11);
+        CHECK(m.me_init.size() == 7);
+        if (m.me_init.size() == 7) {
+            CHECK_EQ(m.me_init[0], 0x14bu);
+            CHECK_EQ(m.me_init[4] | static_cast<uint64_t>(m.me_init[5]) << 32, g.pwrup().iova);
+            CHECK_EQ(m.me_init[6], 0x80000000u);
+        }
+        CHECK(m.ops.size() >= 2 && m.ops[0] == pm4::kThreadControl && m.ops[1] == pm4::kMeInit);
+        uint32_t v = 0;
+        CHECK(pwrup_find(g, reg::kUcheTrapBase + 1, &v) && v == 0x1ffffu);
+        CHECK(pwrup_find(g, reg::kCpProtect0 + 47, &v) && v == 0x8001f8c0u);
+        CHECK(!pwrup_find(g, reg::kCpRbBase, &v));
+        const uint32_t* pw = reinterpret_cast<const uint32_t*>(g.pwrup().mem.cpu);
+        CHECK_EQ(pw[3] >> 16, 2u); // GRAS_NC_MODE_CNTL on BR and BV
+        CHECK_EQ(g.status().restore_regs, ((pw[3] >> 8) & 0xff) + 2);
+        CHECK_EQ(m.secure_off, zap > 0 ? 1u : 0u);
+        CHECK_EQ(m.gpu[reg::kRbbmSecvidTrustCntl], zap > 0 ? 0xffffffffu : 0u);
+
+        // A user context with an IB in its own address space
+        Context ctx;
+        CHECK(g.create_context(ctx));
+        CHECK(ctx.asid != 0);
+        DmaBuf ib{};
+        CHECK(m.phys.alloc(4096, ib));
+        CHECK(ctx.pt.map(kUserVaBase, ib.pa, 4096, mmu::kRead | mmu::kWrite));
+        uint32_t* ibw = reinterpret_cast<uint32_t*>(ib.cpu);
+        ibw[0] = pm4::type4(0x8e00, 1), ibw[1] = 0x1234;
+        ibw[2] = pm4::type7(pm4::kNop, 1), ibw[3] = 7;
+        Ib one{kUserVaBase, 4};
+        uint32_t seq = 0;
+        CHECK(g.submit(ctx, &one, 1, seq));
+        CHECK_EQ(seq, 1u);
+        CHECK_EQ(m.cur_ttbr0, ctx.pt.root_pa());
+        CHECK_EQ(m.cur_asid, ctx.asid);
+        CHECK_EQ(m.gpu[0x8e00], 0x1234u);
+        CHECK_EQ(m.ibs_run, 1u);
+        CHECK(g.irq());
+        CHECK_EQ(g.retired(), 1u);
+        CHECK_EQ(m.gpu[reg::kRbbmInt0Status], 0u);
+        CHECK_EQ(m.gpu[reg::kCpScratch0 + 2], 1u);
+        CHECK(g.wait(1, 10));
+        // Same context: no second table switch; many submissions wrap the ring
+        for (uint32_t i = 0; i < 400; ++i) CHECK(g.submit(ctx, &one, 1, seq));
+        CHECK_EQ(m.pt_switches, 1u);
+        CHECK_EQ(g.retired(), 401u);
+        CHECK(g.wptr() < kRingDwords);
+        CHECK(!m.cp_bad);
+        // A second context switches tables again, the first one back
+        Context ctx2;
+        CHECK(g.create_context(ctx2));
+        CHECK(ctx2.pt.map(kUserVaBase, ib.pa, 4096, mmu::kRead));
+        CHECK(g.submit(ctx2, &one, 1, seq));
+        CHECK_EQ(m.cur_asid, ctx2.asid);
+        CHECK(g.submit(ctx, &one, 1, seq));
+        CHECK_EQ(m.pt_switches, 3u);
+        CHECK_EQ(g.retired(), seq);
+        CHECK(!g.hang_check());
+
+        // A user IB may not write the driver's memory: SMMU fault, recovery, the ring works again
+        ibw[0] = pm4::type7(pm4::kMemWrite, 3);
+        const uint64_t ms_va = g.memstore().iova + kMsFence;
+        ibw[1] = static_cast<uint32_t>(ms_va), ibw[2] = static_cast<uint32_t>(ms_va >> 32), ibw[3] = 0x7777;
+        CHECK(g.submit(ctx, &one, 1, seq));
+        CHECK(g.retired() != seq);
+        g.irq();
+        CHECK(g.status().phase == GpuPhase::kHung);
+        CHECK_EQ(g.status().fault_iova, ms_va);
+        CHECK_EQ(g.status().hung_seqno, seq);
+        m.cp_bad = false, m.smmu_fault_pending = false;
+        CHECK(g.recover());
+        CHECK(g.status().phase == GpuPhase::kReady);
+        CHECK_EQ(g.retired(), seq);
+        CHECK_EQ(m.gx_collapses, 1u);
+        ibw[0] = pm4::type7(pm4::kNop, 3);
+        CHECK(g.submit(ctx, &one, 1, seq));
+        CHECK_EQ(g.retired(), seq);
+
+        // A CP that stops: found by two hang checks without progress
+        ibw[0] = pm4::type7(pm4::kNop, 1), ibw[1] = 0xdeadbeefu;
+        ibw[2] = ibw[3] = pm4::type7(pm4::kNop, 0);
+        CHECK(g.submit(ctx, &one, 1, seq));
+        CHECK(!g.hang_check());
+        CHECK(g.hang_check());
+        CHECK_EQ(g.status().hangs, 1u);
+        ibw[1] = 0;
+        CHECK(g.recover());
+        CHECK_EQ(g.status().recoveries, 2u);
+        CHECK(g.submit(ctx, &one, 1, seq));
+        CHECK_EQ(g.retired(), seq);
+        CHECK(!m.cp_bad);
+        if (!m.cp_error.empty()) std::printf("CP error: %s\n", m.cp_error.c_str());
+
+        // Invalid IB sizes are refused before anything reaches the ring
+        Ib bad{kUserVaBase, 0};
+        const uint32_t w = g.wptr();
+        CHECK(!g.submit(ctx, &bad, 1, seq));
+        CHECK_EQ(g.wptr(), w);
+
+        g.destroy_context(ctx2);
+        g.destroy_context(ctx);
+        m.phys.free(ib);
+    }
+    CHECK(!m.gpu_attached && !m.gmu_attached);
+    CHECK_EQ(rig.fw_frees, 2u);
+    CHECK_EQ(m.phys.live, 0u);
+}
+
+static void test_gpu_failures() {
+    {
+        GpuRig rig;
+        rig.sqe.resize(1);
+        Gpu g(*find_chip(0x43050a01), rig.m.p);
+        CHECK(!g.init());
+        CHECK(g.status().phase == GpuPhase::kBadFirmware);
+    }
+    {
+        GpuRig rig;
+        rig.zap = -1;
+        Gpu g(*find_chip(0x43050a01), rig.m.p);
+        CHECK(g.init());
+        CHECK(!g.start());
+        CHECK(g.status().phase == GpuPhase::kZapFailed);
+    }
+    {
+        // SQE base without the firmware: the CP model refuses to run
+        GpuRig rig;
+        rig.sqe[1] = 0;
+        Gpu g(*find_chip(0x43050a01), rig.m.p);
+        CHECK(g.init());
+        CHECK(!g.start());
+        CHECK(g.status().phase == GpuPhase::kCpFailed);
+    }
+    {
+        GpuRig rig;
+        rig.m.p.ubwc.highest_bank_bit = 12;
+        Gpu g(*find_chip(0x43050a01), rig.m.p);
+        CHECK(g.init());
+        CHECK(!g.start());
+    }
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -812,6 +1236,8 @@ int main() {
     test_hfi_queues();
     for (uint32_t id : {0x07030001u, 0x43050a01u, 0x43050c01u, 0x43051401u}) test_gmu_boot(id);
     test_gmu_failures();
+    for (uint32_t id : {0x07030001u, 0x43050a01u, 0x43050c01u, 0x43051401u}) test_gpu(id, id == 0x43050c01u ? 1 : 0);
+    test_gpu_failures();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
