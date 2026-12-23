@@ -534,6 +534,17 @@ answered nobody for 26 to 28 s. It now limits the unfinished work of each client
 `tmp/gen6-test/ivb_test.cc` (host, Mesa 21.3.9 decoder for `8086:0162`) draws and dispatches on GT2 and GT1 and checks the
 points above; `ivb_mutate.sh` breaks each of them. Not yet run on an Ivy Bridge: everything in this section.
 
+To check on an Ivy Bridge, first those no PRM table settles:
+
+- The render engine comes up: the context size read from `GEN7_CXT_SIZE`, the self-test, the context switches.
+- The L3 credits of `L3SQCREG1` (`0xb010`): high priority 3 at bits 19:16 and general priority 7 at bits 23:20, the
+  defaults of Mesa's `gen7.xml` and `IVB_L3SQCREG1_SQGHPCI_DEFAULT` 0x00730000 in `crocus_state.c:1058` (Haswell: 4 and
+  12). Then `L3CNTLREG2` with and without shared memory.
+- Draws, primitive restart with 2 and 4 byte indices, constants in GPU memory (the copies through `3DPRIM_BASE_VERTEX`).
+- Gathers of green from R32G32 Float and Uint, with and without view swizzles.
+- Compute: the per-thread constants with 8, 64 and 200 invocations, shared memory, scratch memory up to 12 KiB.
+- The program side: split CMP (WaCMPInstFlagDepClearedEarly), untyped messages on DC0.
+
 ## 3D on Sandy Bridge (`render_state60.cc`)
 
 `render_gen.cc` holds the limits of each generation (`HwCaps`) and calls the state packets through a `StateGen` table.

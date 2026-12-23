@@ -30,7 +30,8 @@ void hsw_workarounds(Device& d) {
     d.wr(reg::kRcsMiMode, intel::masked_en(1u << 14)); // WaDisableAsyncFlipPerfMode
 }
 
-// ivb_init_clock_gating(), ivb_gt_workarounds_init(), gen7_ctx_workarounds_init() and rcs_engine_wa_init() of i915
+// i915 of Linux 7.2: intel_clock_gating.c:255 ivb_init_clock_gating(), gt/intel_workarounds.c:1098 ivb_gt_workarounds_init(),
+// :347 gen7_ctx_workarounds_init() and :2235 rcs_engine_wa_init()
 void ivb_workarounds(Device& d) {
     d.wr(reg::kRowChicken2, intel::masked_en(1u << 0)); // DOP clock gating off, GT2 has the register twice
     if (d.chip->gt > 1) d.wr(reg::kRowChicken2Gt2, intel::masked_en(1u << 0));
@@ -87,7 +88,7 @@ void emit_l3(Engine& e) {
 enum : uint32_t { kDraws, kRest, kContexts };
 constexpr uint32_t kHswContext = 17 * kPage, kContextDwords = 48; // HSW_CXT_TOTAL_SIZE of i915
 
-// Ivy Bridge reports the size in 64 bytes: extended and vertex fetch state (intel_engine_context_size() of i915)
+// Ivy Bridge reports the size in 64 bytes: extended and vertex fetch state (i915 gt/intel_engine_cs.c:299)
 uint32_t context_bytes(Device& d) {
     if (d.hsw()) return kHswContext;
     const uint32_t v = d.rd(reg::kCxtSizeGen7), size = ((v >> 9 & 0x7f) + (v & 0x3f)) * 64;
