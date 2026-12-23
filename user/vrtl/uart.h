@@ -15,8 +15,8 @@ namespace vrtl {
 class Uart {
 public:
     void io(uint32_t reg, bool in, uint8_t& v);
-    bool irq() const { return (mcr_ & hw::kUartMcrOut2) != 0 && iir() != hw::kUartIirNone; }
-    size_t room() const { return sizeof(rx_) - rx_count_; }
+    bool irq() const { return (_mcr & hw::kUartMcrOut2) != 0 && iir() != hw::kUartIirNone; }
+    size_t room() const { return sizeof(_rx) - _rx_count; }
     void receive(uint8_t c);
     void flush(int fd);
 
@@ -24,14 +24,14 @@ private:
     uint8_t iir() const;
     uint8_t msr() const;
 
-    uint8_t ier_ = 0, lcr_ = 0, mcr_ = 0, scr_ = 0, fcr_ = 0;
-    uint16_t divisor_ = 1;
-    bool thre_irq_ = false;
-    uint8_t rx_[16]{}; // the FIFO of the chip
-    size_t rx_head_ = 0, rx_count_ = 0;
-    uint8_t tx_[256]{};
-    size_t tx_count_ = 0;
-    int tx_fd_ = 1;
+    uint8_t _ier = 0, _lcr = 0, _mcr = 0, _scr = 0, _fcr = 0;
+    uint16_t _divisor = 1;
+    bool _thre_irq = false;
+    uint8_t _rx[16]{}; // the FIFO of the chip
+    size_t _rx_head = 0, _rx_count = 0;
+    uint8_t _tx[256]{};
+    size_t _tx_count = 0;
+    int _tx_fd = 1;
 };
 
 } // namespace vrtl

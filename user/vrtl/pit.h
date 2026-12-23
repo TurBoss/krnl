@@ -14,7 +14,7 @@ namespace vrtl {
 class Pit {
 public:
     bool io(uint16_t port, bool in, uint8_t& v, uint64_t now);
-    uint64_t next_irq() const { return channels_[0].due; }
+    uint64_t next_irq() const { return _channels[0].due; }
     bool irq_due(uint64_t now); // takes one interrupt of channel 0
 
 private:
@@ -35,8 +35,8 @@ private:
         uint8_t read(uint64_t now);
         void write(uint8_t v, uint64_t now);
     };
-    Channel channels_[3];
-    uint8_t port61_ = 0;
+    Channel _channels[3];
+    uint8_t _port61 = 0;
 };
 
 } // namespace vrtl

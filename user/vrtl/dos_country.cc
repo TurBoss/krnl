@@ -21,34 +21,34 @@ uint8_t capital(uint8_t c) { return c >= 'a' && c <= 'z' ? static_cast<uint8_t>(
 void Dos::install_country() {
     // United States: date order, currency, separators of thousands, decimals, date and time
     const uint8_t country[kCountryBytes] = {0, 0, '$', 0, 0, 0, 0, ',', 0, '.', 0, '-', 0, ':', 0, 0, 2, 0, 0, 0, 0, 0, ',', 0};
-    vm_.put(linear(kDosData, kCountry), country);
+    _vm.put(linear(kDosData, kCountry), country);
     // The tables of INT 21h, AX=65xxh, each behind its length
-    vm_.put(linear(kDosData, kUpper), static_cast<uint16_t>(128));
-    vm_.put(linear(kDosData, kCollate), static_cast<uint16_t>(256));
+    _vm.put(linear(kDosData, kUpper), static_cast<uint16_t>(128));
+    _vm.put(linear(kDosData, kCollate), static_cast<uint16_t>(256));
     for (uint32_t c = 0; c < 256; ++c) {
-        if (c >= 128) vm_.put(linear(kDosData, kUpper + 2u + c - 128u), capital(static_cast<uint8_t>(c)));
-        vm_.put(linear(kDosData, kCollate + 2u + c), capital(static_cast<uint8_t>(c)));
+        if (c >= 128) _vm.put(linear(kDosData, kUpper + 2u + c - 128u), capital(static_cast<uint8_t>(c)));
+        _vm.put(linear(kDosData, kCollate + 2u + c), capital(static_cast<uint8_t>(c)));
     }
     const uint8_t name_chars[] = {22, 0, 1, 0, 0xFF, 0, 0, ' ', 2, 14, '.', '"', '/', '\\', '[', ']', ':', '|', '<', '>', '+', '=', ';', ','};
-    vm_.put(linear(kDosData, kNameChars), name_chars);
-    vm_.put(linear(kDosData, kNoLeadBytes), static_cast<uint32_t>(0));
+    _vm.put(linear(kDosData, kNameChars), name_chars);
+    _vm.put(linear(kDosData, kNoLeadBytes), static_cast<uint32_t>(0));
 }
 
 // INT 21h, AH=65h
 void Dos::national() {
-    const uint32_t ds_dx = linear(g_->ds.selector, g_->rdx), to = linear(g_->es.selector, g_->rdi), room = static_cast<uint16_t>(g_->rcx);
+    const uint32_t ds_dx = linear(_g->ds.selector, _g->rdx), to = linear(_g->es.selector, _g->rdi), room = static_cast<uint16_t>(_g->rcx);
     const uint8_t what = al();
-    if (what == 0x20) return set_low(g_->rdx, capital(static_cast<uint8_t>(g_->rdx))), set_flag(kEflagsCf, false);
+    if (what == 0x20) return set_low(_g->rdx, capital(static_cast<uint8_t>(_g->rdx))), set_flag(kEflagsCf, false);
     if (what == 0x21 || what == 0x22) {
         const uint32_t n = what == 0x21 ? room : static_cast<uint32_t>(text(ds_dx).size());
-        for (uint32_t i = 0; i < n; ++i) vm_.put(ds_dx + i, capital(vm_.get<uint8_t>(ds_dx + i)));
+        for (uint32_t i = 0; i < n; ++i) _vm.put(ds_dx + i, capital(_vm.get<uint8_t>(ds_dx + i)));
         return set_flag(kEflagsCf, false);
     }
     if (what == 0x23) {
-        const uint8_t c = capital(static_cast<uint8_t>(g_->rdx));
+        const uint8_t c = capital(static_cast<uint8_t>(_g->rdx));
         return result(c == 'Y' ? 1 : c == 'N' ? 0 : 2);
     }
-    vm_.put(to, what);
+    _vm.put(to, what);
     if (what == 1) { // the country with its number and code page
         constexpr uint16_t kHead[] = {kCountryBytes + 4u, 1, 437};
         const uint32_t n = sizeof(kHead) + 1u + kCountryBytes;
@@ -56,16 +56,16 @@ void Dos::national() {
         uint8_t all[n];
         all[0] = what;
         memcpy(all + 1, kHead, sizeof(kHead));
-        memcpy(all + 1 + sizeof(kHead), vm_.at(linear(kDosData, kCountry), kCountryBytes), kCountryBytes);
-        memcpy(vm_.at(to, n), all, room < n ? room : n);
-        set16(g_->rcx, room < n ? room : n);
+        memcpy(all + 1 + sizeof(kHead), _vm.at(linear(kDosData, kCountry), kCountryBytes), kCountryBytes);
+        memcpy(_vm.at(to, n), all, room < n ? room : n);
+        set16(_g->rcx, room < n ? room : n);
         return set_flag(kEflagsCf, false);
     }
     const uint32_t table = what == 2 || what == 4 ? kUpper : what == 5 ? kNameChars : what == 6 ? kCollate : what == 7 ? kNoLeadBytes : 0;
     if (!table || room < 5) return fail(kBadFunction);
     const uint16_t at[2] = {static_cast<uint16_t>(table), kDosData};
-    vm_.put(to + 1u, at);
-    set16(g_->rcx, 5);
+    _vm.put(to + 1u, at);
+    set16(_g->rcx, 5);
     set_flag(kEflagsCf, false);
 }
 

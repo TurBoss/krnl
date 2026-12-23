@@ -18,7 +18,7 @@ constexpr uint32_t linear(uint16_t seg, uint64_t off) { return (static_cast<uint
 // The BIOS: each vector points to a stub in ROM whose OUT comes to service().
 class Bios : public Firmware {
 public:
-    Bios(Vm& vm, Console& console) : vm_(vm), console_(console) {}
+    Bios(Vm& vm, Console& console) : _vm(vm), _console(console) {}
 
     // Puts the ROM, the vectors and the data area into the memory.
     void install(Machine& machine);
@@ -30,8 +30,8 @@ protected:
     virtual void dos(uint32_t /*vector*/) {}
     virtual void dpmi(uint32_t /*stub*/) {}
 
-    uint8_t al() const { return static_cast<uint8_t>(g_->rax); }
-    uint8_t ah() const { return static_cast<uint8_t>(g_->rax >> 8); }
+    uint8_t al() const { return static_cast<uint8_t>(_g->rax); }
+    uint8_t ah() const { return static_cast<uint8_t>(_g->rax >> 8); }
     static void set16(uint64_t& r, uint32_t v) { r = (r & ~0xFFFFull) | (v & 0xFFFFu); }
     static void set_low(uint64_t& r, uint32_t v) { r = (r & ~0xFFull) | (v & 0xFFu); }
     static void set_high(uint64_t& r, uint32_t v) { r = (r & ~0xFF00ull) | (v & 0xFFu) << 8; }
@@ -39,18 +39,18 @@ protected:
     void set_flag(uint64_t flag, bool on); // of the caller, on its stack
 
     // Lets the caller wait for an interrupt and then call again.
-    void again() { g_->rip = (g_->rip & ~7ull) | 3u; }
+    void again() { _g->rip = (_g->rip & ~7ull) | 3u; }
     bool key(bool take, uint16_t& code); // scan code and character
     void put_char(uint8_t c, uint8_t color = 15); // on the screen, or to the terminal if that shows the text
 
-    template <class T> T bda(uint32_t at) const { return vm_.get<T>(0x400u + at); }
-    template <class T> void set_bda(uint32_t at, T v) { vm_.put(0x400u + at, v); }
+    template <class T> T bda(uint32_t at) const { return _vm.get<T>(0x400u + at); }
+    template <class T> void set_bda(uint32_t at, T v) { _vm.put(0x400u + at, v); }
 
-    Vm& vm_;
-    Console& console_;
-    Machine* machine_ = nullptr;
-    abi::VmRegs* g_ = nullptr;
-    bool extended_ = true; // memory above the first megabyte is for the programs
+    Vm& _vm;
+    Console& _console;
+    Machine* _machine = nullptr;
+    abi::VmRegs* _g = nullptr;
+    bool _extended = true; // memory above the first megabyte is for the programs
 
 private:
     void video();
@@ -74,8 +74,8 @@ private:
     void clock();
     void move_block();
 
-    uint64_t wait_until_ = 0;
-    std::vector<uint8_t> escape_;
+    uint64_t _wait_until = 0;
+    std::vector<uint8_t> _escape;
 };
 
 class Dos : public Bios {
@@ -85,18 +85,18 @@ public:
 
     // Loads the first program; the registers are set for its entry.
     bool start(Machine& machine, const char* path, int argc, char** argv);
-    int exit_code() const { return exit_code_; }
+    int exit_code() const { return _exit_code; }
 
-    bool protected_mode() const override { return dpmi_.protected_mode(); }
-    bool takes(uint32_t vector) const override { return dpmi_.takes(vector); }
-    void interrupt(abi::VmRegs& regs, uint32_t vector) override { dpmi_.interrupt(regs, vector); }
-    void fault(abi::VmRegs& regs, uint32_t vector, uint32_t error) override { dpmi_.fault(regs, vector, error); }
+    bool protected_mode() const override { return _dpmi.protected_mode(); }
+    bool takes(uint32_t vector) const override { return _dpmi.takes(vector); }
+    void interrupt(abi::VmRegs& regs, uint32_t vector) override { _dpmi.interrupt(regs, vector); }
+    void fault(abi::VmRegs& regs, uint32_t vector, uint32_t error) override { _dpmi.fault(regs, vector, error); }
 
     // Memory blocks; allocate() returns 0 and the others an error if they cannot.
     uint16_t allocate(uint32_t paragraphs, uint16_t owner, uint16_t& largest);
     uint16_t release(uint16_t segment);
     uint16_t resize(uint16_t segment, uint32_t paragraphs, uint16_t& largest);
-    uint16_t psp() const { return psp_; }
+    uint16_t psp() const { return _psp; }
 
 private:
     enum Error : uint16_t {
@@ -121,12 +121,12 @@ private:
     };
 
     void dos(uint32_t vector) override;
-    void dpmi(uint32_t stub) override { dpmi_.stub(*g_, stub); }
+    void dpmi(uint32_t stub) override { _dpmi.stub(*_g, stub); }
     void int21();
     void install_country();
     void national();
     void parse_name();
-    void result(uint16_t ax) { set16(g_->rax, ax), set_flag(hw::kEflagsCf, false); }
+    void result(uint16_t ax) { set16(_g->rax, ax), set_flag(hw::kEflagsCf, false); }
     void fail(uint16_t error);
     void answer(uint16_t error) { error ? fail(error) : set_flag(hw::kEflagsCf, false); }
     std::string text(uint32_t at, char end = 0) const;
@@ -163,17 +163,17 @@ private:
     void device_control();
     void file_time();
 
-    Dpmi dpmi_{vm_, *this};
-    std::vector<File> files_;
-    std::vector<Frame> frames_;
-    std::vector<std::string> searched_; // directories, whose number a search keeps in the program's memory
-    std::vector<Entry> listing_;        // of the last one
-    size_t listed_ = ~size_t{0};
-    std::string directory_ = "\\";
-    std::string line_, input_; // being typed; typed and not yet read
-    size_t input_at_ = 0;
-    uint16_t psp_ = 0, dta_[2] = {}, last_error_ = 0, child_code_ = 0, strategy_ = 0;
-    int exit_code_ = -1;
+    Dpmi _dpmi{_vm, *this};
+    std::vector<File> _files;
+    std::vector<Frame> _frames;
+    std::vector<std::string> _searched; // directories, whose number a search keeps in the program's memory
+    std::vector<Entry> _listing;        // of the last one
+    size_t _listed = ~size_t{0};
+    std::string _directory = "\\";
+    std::string _line, _input; // being typed; typed and not yet read
+    size_t _input_at = 0;
+    uint16_t _psp = 0, _dta[2] = {}, _last_error = 0, _child_code = 0, _strategy = 0;
+    int _exit_code = -1;
 };
 
 } // namespace vrtl

@@ -15,12 +15,12 @@ namespace vrtl {
 using namespace hw;
 
 VirtioBlk::VirtioBlk(Vm& vm, int fd, uint64_t bytes, bool read_only)
-    : VirtioDevice(vm, {kVirtioPciVendor, kVirtioPciBlk, kVirtioIdBlk, 0x01, 0x00}, kVirtioBlkFSegMax | kVirtioBlkFFlush | (read_only ? kVirtioBlkFReadOnly : 0u), 1), fd_(fd), read_only_(read_only) {
-    config_.capacity = bytes / kVirtioBlkSector;
-    config_.seg_max = Virtqueue::kSize - 2u; // header and status
+    : VirtioDevice(vm, {kVirtioPciVendor, kVirtioPciBlk, kVirtioIdBlk, 0x01, 0x00}, kVirtioBlkFSegMax | kVirtioBlkFFlush | (read_only ? kVirtioBlkFReadOnly : 0u), 1), _fd(fd), _read_only(read_only) {
+    _config.capacity = bytes / kVirtioBlkSector;
+    _config.seg_max = Virtqueue::kSize - 2u; // header and status
 }
 
-VirtioBlk::~VirtioBlk() { close(fd_); }
+VirtioBlk::~VirtioBlk() { close(_fd); }
 
 VirtioBlk* VirtioBlk::open(Vm& vm, const char* path, bool read_only) {
     const int fd = ::open(path, read_only ? O_RDONLY : O_RDWR);
@@ -37,11 +37,11 @@ uint8_t VirtioBlk::request(Chain& chain, size_t& written) {
     const bool in = h.type == kVirtioBlkTIn;
     if (in || h.type == kVirtioBlkTOut) {
         const size_t n = in ? chain.writable() - 1u : chain.readable() - sizeof(h);
-        if (n % kVirtioBlkSector || h.sector > config_.capacity || n / kVirtioBlkSector > config_.capacity - h.sector || (!in && read_only_)) return kVirtioBlkIoError;
+        if (n % kVirtioBlkSector || h.sector > _config.capacity || n / kVirtioBlkSector > _config.capacity - h.sector || (!in && _read_only)) return kVirtioBlkIoError;
         off_t at = static_cast<off_t>(h.sector * kVirtioBlkSector);
         const bool ok = chain.each(in, in ? 0 : sizeof(h), n, [&](uint8_t* data, size_t part) {
             for (ssize_t done = 0; part; data += done, part -= static_cast<size_t>(done), at += done) {
-                done = in ? pread(fd_, data, part, at) : pwrite(fd_, data, part, at);
+                done = in ? pread(_fd, data, part, at) : pwrite(_fd, data, part, at);
                 if (done <= 0) return false;
             }
             return true;
@@ -49,7 +49,7 @@ uint8_t VirtioBlk::request(Chain& chain, size_t& written) {
         if (in && ok) written = n;
         return ok ? kVirtioBlkOk : kVirtioBlkIoError;
     }
-    if (h.type == kVirtioBlkTFlush) return fsync(fd_) == 0 ? kVirtioBlkOk : kVirtioBlkIoError;
+    if (h.type == kVirtioBlkTFlush) return fsync(_fd) == 0 ? kVirtioBlkOk : kVirtioBlkIoError;
     if (h.type == kVirtioBlkTGetId) {
         const char id[kVirtioBlkIdBytes] = "vrtl";
         written = chain.write(0, id, chain.writable() - 1u < sizeof(id) ? chain.writable() - 1u : sizeof(id));
@@ -60,14 +60,14 @@ uint8_t VirtioBlk::request(Chain& chain, size_t& written) {
 
 void VirtioBlk::notify(uint32_t) {
     bool any = false;
-    while (running() && queue(0).pop(vm_, chain_)) {
+    while (running() && queue(0).pop(_vm, _chain)) {
         size_t written = 0;
-        if (chain_.writable()) { // the last byte takes the status
-            const uint8_t status = request(chain_, written);
-            chain_.write(chain_.writable() - 1u, &status, sizeof(status));
+        if (_chain.writable()) { // the last byte takes the status
+            const uint8_t status = request(_chain, written);
+            _chain.write(_chain.writable() - 1u, &status, sizeof(status));
             ++written;
         }
-        complete(0, chain_, written);
+        complete(0, _chain, written);
         any = true;
     }
     if (any) interrupt(0);

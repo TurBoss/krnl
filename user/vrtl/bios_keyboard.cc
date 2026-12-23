@@ -37,7 +37,7 @@ bool Bios::key(bool take, uint16_t& code) {
 
 void Bios::keyboard_irq() {
     uint8_t scan = 0;
-    machine_->ps2().io(kPs2Data, true, scan);
+    _machine->ps2().io(kPs2Data, true, scan);
     if (scan == kExtended) return; // the keys behind it have the codes of the number pad
     const uint8_t make = scan & 0x7Fu;
     uint8_t shift = bda<uint8_t>(kShift);
@@ -73,7 +73,7 @@ void Bios::keyboard_irq() {
 // A person sees a full buffer, a paste does not. Programs with their own handler do not fill it.
 bool Bios::room(Machine& machine) const {
     const uint32_t handler = static_cast<uint32_t>(kRom) << 16 | (kHandlers + kKeyboard * kHandler);
-    const uint32_t bytes = bda<uint16_t>(kKeysStop) - bda<uint16_t>(kKeysStart), used = vm_.get<uint32_t>(0x09 * 4u) == handler ? (bda<uint16_t>(kTail) + bytes - bda<uint16_t>(kHead)) % bytes / 2u : 0u;
+    const uint32_t bytes = bda<uint16_t>(kKeysStop) - bda<uint16_t>(kKeysStart), used = _vm.get<uint32_t>(0x09 * 4u) == handler ? (bda<uint16_t>(kTail) + bytes - bda<uint16_t>(kHead)) % bytes / 2u : 0u;
     return (machine.ps2().keys() + 1u) / 2u + used + 1u < bytes / 2u; // make and release
 }
 
@@ -84,12 +84,12 @@ void Bios::type(Machine& machine, uint8_t c) {
         ps2.key(scan), ps2.key(scan | 0x80u);
         if (with) ps2.key(with | 0x80u);
     };
-    if (escape_.size() == 1 && c != '[' && c != 'O') escape_.clear(), stroke(1);
-    if (!escape_.empty()) {
-        escape_.push_back(c);
-        if (escape_.size() == 2 || (c >= '0' && c <= '9') || c == ';') return;
-        const std::string s(reinterpret_cast<const char*>(escape_.data()) + 2, escape_.size() - 2);
-        escape_.clear();
+    if (_escape.size() == 1 && c != '[' && c != 'O') _escape.clear(), stroke(1);
+    if (!_escape.empty()) {
+        _escape.push_back(c);
+        if (_escape.size() == 2 || (c >= '0' && c <= '9') || c == ';') return;
+        const std::string s(reinterpret_cast<const char*>(_escape.data()) + 2, _escape.size() - 2);
+        _escape.clear();
         constexpr struct { const char* text; uint8_t scan; } kSequences[] = {
             {"A", 0x48}, {"B", 0x50}, {"C", 0x4D}, {"D", 0x4B}, {"H", 0x47}, {"F", 0x4F}, {"1~", 0x47}, {"2~", 0x52}, {"3~", 0x53}, {"4~", 0x4F}, {"5~", 0x49}, {"6~", 0x51},
             {"P", 0x3B}, {"Q", 0x3C}, {"R", 0x3D}, {"S", 0x3E}, {"11~", 0x3B}, {"12~", 0x3C}, {"13~", 0x3D}, {"14~", 0x3E}, {"15~", 0x3F}, {"17~", 0x40}, {"18~", 0x41}, {"19~", 0x42},
@@ -99,9 +99,9 @@ void Bios::type(Machine& machine, uint8_t c) {
         return;
     }
     if (c == 0x1B) {
-        escape_.push_back(c);
-        if (console_.waits(20)) return; // a sequence follows
-        escape_.clear();
+        _escape.push_back(c);
+        if (_console.waits(20)) return; // a sequence follows
+        _escape.clear();
     }
     if (c == 0x7F) c = '\b';
     if (c == '\n') c = '\r';

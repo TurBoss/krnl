@@ -13,13 +13,13 @@
 namespace vrtl {
 
 void ByteQueue::consume(size_t n) {
-    head_ += n;
-    if (head_ == bytes_.size()) return clear();
-    if (head_ < bytes_.size() / 2) return;
+    _head += n;
+    if (_head == _bytes.size()) return clear();
+    if (_head < _bytes.size() / 2) return;
     const size_t left = size();
-    memmove(bytes_.data(), data(), left);
-    bytes_.resize(left);
-    head_ = 0;
+    memmove(_bytes.data(), data(), left);
+    _bytes.resize(left);
+    _head = 0;
 }
 
 void Nat::tcp_segment(Tcp& c, uint32_t seq, uint8_t flags, const uint8_t* data, size_t n) {
@@ -40,7 +40,7 @@ void Nat::tcp_segment(Tcp& c, uint32_t seq, uint8_t flags, const uint8_t* data, 
         wr_be16(h + 22, kMtu - kIpBytes - kTcpBytes);
         h[24] = 1, h[25] = c.scaled ? 3 : 1, h[26] = c.scaled ? 3 : 1, h[27] = c.scaled ? kWindowShift : 1; // or padding
     }
-    if (!link_.trusts_checksums()) wr_be16(h + 16, fold(sum(data, n, sum(h, head, pseudo(c.remote, kGuest, kTcpProto, head + n)))));
+    if (!_link.trusts_checksums()) wr_be16(h + 16, fold(sum(data, n, sum(h, head, pseudo(c.remote, kGuest, kTcpProto, head + n)))));
     send_ip(c.remote, kTcpProto, h, head, data, n);
 }
 
@@ -66,12 +66,12 @@ bool Nat::open_tcp(const Packet& p) {
         return false;
     }
     Tcp* c = new Tcp{.remote = p.dst, .port = rd_be16(p.data), .remote_port = dport, .fd = fd};
-    if (!c || !tcp_.push(c)) {
+    if (!c || !_tcp.push(c)) {
         close(fd);
         delete c;
         return false;
     }
-    c->una = c->nxt = c->top = static_cast<uint32_t>(now_ >> 8) * 2654435761u;
+    c->una = c->nxt = c->top = static_cast<uint32_t>(_now >> 8) * 2654435761u;
     c->rcv = rd_be32(p.data + 4) + 1u;
     c->window = rd_be16(p.data + 14);
     const size_t head = (p.data[12] >> 4) * 4u;
@@ -97,7 +97,7 @@ void Nat::tcp(const Packet& p) {
     const uint16_t sport = rd_be16(p.data), dport = rd_be16(p.data + 2);
     const uint8_t flags = p.data[13];
     Tcp* c = nullptr;
-    for (Tcp* each : tcp_)
+    for (Tcp* each : _tcp)
         if (each->port == sport && each->remote_port == dport && each->remote == p.dst && each->state != Tcp::kDead) c = each;
     if (c && c->state == Tcp::kLinger && (flags & (kSyn | kAck)) == kSyn) c->state = Tcp::kDead, c = nullptr; // the port is used again
     if (!c) {
@@ -128,11 +128,11 @@ void Nat::tcp_input(Tcp& c, uint32_t seq, uint32_t ack, uint8_t flags, uint32_t 
         c.una = ack;
         if (before(c.nxt, ack)) c.nxt = ack;
         c.tries = c.repeats = 0;
-        c.timer = c.una == c.top ? kNoTime : now_ + kRto;
+        c.timer = c.una == c.top ? kNoTime : _now + kRto;
     } else if (ack == c.una && c.top != c.una && !n && !(flags & kFin) && window == c.window && ++c.repeats == 3) {
         c.nxt = c.una; // a segment was lost
     }
-    if (window && !c.window) c.timer = c.una == c.top ? kNoTime : now_ + kRto, c.nxt = c.una;
+    if (window && !c.window) c.timer = c.una == c.top ? kNoTime : _now + kRto, c.nxt = c.una;
     c.window = window;
 
     if (n || (flags & kFin)) {
@@ -147,17 +147,17 @@ void Nat::tcp_input(Tcp& c, uint32_t seq, uint32_t ack, uint8_t flags, uint32_t 
 
 void Nat::tcp_output(Tcp& c) {
     if (c.state == Tcp::kSynSent) {
-        if (c.nxt != c.una || !link_.room()) return;
+        if (c.nxt != c.una || !_link.room()) return;
         tcp_segment(c, c.una, kSyn | kAck, nullptr, 0);
         c.nxt = c.top = c.una + 1u;
-        c.timer = now_ + (kRto << c.tries);
+        c.timer = _now + (kRto << c.tries);
         return;
     }
     if (c.state != Tcp::kOpen) {
         if (c.state == Tcp::kLinger && c.ack_due) tcp_segment(c, c.nxt, kAck, nullptr, 0);
         return;
     }
-    while (link_.room()) {
+    while (_link.room()) {
         const uint32_t sent = c.nxt - c.una;
         const size_t left = sent < c.to_guest.size() ? c.to_guest.size() - sent : 0;
         size_t n = left < c.mss ? left : c.mss;
@@ -170,9 +170,9 @@ void Nat::tcp_output(Tcp& c) {
         c.nxt += static_cast<uint32_t>(n) + fin;
         if (fin) c.fin_sent = true;
         if (before(c.top, c.nxt)) c.top = c.nxt;
-        if (c.timer == kNoTime) c.timer = now_ + kRto;
+        if (c.timer == kNoTime) c.timer = _now + kRto;
     }
-    if (c.timer == kNoTime && c.to_guest.size() && c.window == 0) c.timer = now_ + kRto;
+    if (c.timer == kNoTime && c.to_guest.size() && c.window == 0) c.timer = _now + kRto;
     // The guest hears of a window that has opened by a good part.
     const uint32_t known = c.told - c.rcv;
     if (c.ack_due || (!c.guest_fin && known < kTcpBuffer / 4 && c.space() >= known + kTcpBuffer / 4)) tcp_segment(c, c.nxt, kAck, nullptr, 0);
@@ -204,7 +204,7 @@ void Nat::tcp_timer(Tcp& c) {
     if (c.window && ++c.tries > kMaxTries) return tcp_fail(c); // a closed window may stay so
     c.nxt = c.una;
     c.retry = true;
-    c.timer = now_ + (kRto << (c.tries < 5 ? c.tries : 5));
+    c.timer = _now + (kRto << (c.tries < 5 ? c.tries : 5));
 }
 
 } // namespace vrtl

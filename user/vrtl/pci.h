@@ -35,37 +35,37 @@ public:
 
     // What the firmware of a PC would do
     void assign(uint16_t port, uint8_t irq);
-    uint8_t irq_line() const { return irq_line_; }
+    uint8_t irq_line() const { return _irq_line; }
 
     uint32_t config_read(uint32_t reg) const;
     void config_write(uint32_t reg, uint32_t v, uint32_t mask);
     bool decodes(uint16_t port) const;
-    uint32_t bar_at(uint16_t port) const { return port - (bar_ & ~3u); }
+    uint32_t bar_at(uint16_t port) const { return port - (_bar & ~3u); }
 
 private:
-    PciId id_;
-    uint32_t bar_size_, bar_;
-    uint16_t command_ = 0;
-    uint8_t irq_line_ = 0, guest_line_ = 0; // the wire, and the register that tells of it
+    PciId _id;
+    uint32_t _bar_size, _bar;
+    uint16_t _command = 0;
+    uint8_t _irq_line = 0, _guest_line = 0; // the wire, and the register that tells of it
 };
 
 class PciBus {
 public:
     // The bus does not own its devices. Each gets a slot, ports and an interrupt; false if none are left.
     bool add(PciDevice& device);
-    size_t size() const { return devices_.size(); }
-    PciDevice& operator[](size_t i) const { return *devices_[i]; }
+    size_t size() const { return _devices.size(); }
+    PciDevice& operator[](size_t i) const { return *_devices[i]; }
 
     // The configuration ports and those of the devices; false if the port is neither
     bool io(uint16_t port, bool in, uint32_t size, uint32_t& v);
-    uint16_t level_irqs() const { return level_irqs_; }
+    uint16_t level_irqs() const { return _level_irqs; }
 
 private:
     void config(uint32_t at, bool in, uint32_t size, uint32_t& v);
 
-    usr::Vec<PciDevice*> devices_; // slot 1 and up
-    uint32_t address_ = 0;
-    uint16_t level_irqs_ = 0;
+    usr::Vec<PciDevice*> _devices; // slot 1 and up
+    uint32_t _address = 0;
+    uint16_t _level_irqs = 0;
 };
 
 } // namespace vrtl

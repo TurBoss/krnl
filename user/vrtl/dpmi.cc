@@ -21,17 +21,17 @@ static void low(uint64_t& r, uint32_t v) { r = (r & ~0xFFFFull) | (v & 0xFFFFu);
 static abi::VmSeg segment(uint32_t selector) { return {static_cast<uint16_t>(selector), 0, 0, 0}; }
 
 void Dpmi::install(Machine& machine) {
-    machine_ = &machine;
+    _machine = &machine;
     for (uint32_t i = 0; i < kFirstCallback + kDpmiCallbacks; ++i) {
         const uint8_t code[kDpmiStub] = {0xE6, kFirmwarePort, 0xCB, 0x90}; // OUT; RETF
-        vm_.put(linear(kRom, kDpmiStubs + i * kDpmiStub), code);
+        _vm.put(linear(kRom, kDpmiStubs + i * kDpmiStub), code);
     }
     constexpr uint8_t kHlt = 0xF4;
-    memset(vm_.at(linear(kRom, kDpmiHalts), kDefaultException + 32u), kHlt, kDefaultException + 32u);
+    memset(_vm.at(linear(kRom, kDpmiHalts), kDefaultException + 32u), kHlt, kDefaultException + 32u);
 }
 
 void Dpmi::describe(abi::VmRegs& g) {
-    if (active_) return; // one client at a time
+    if (_active) return; // one client at a time
     low(g.rax, 0), low(g.rbx, 1), g.rcx = (g.rcx & ~0xFFull) | 4u, low(g.rdx, kDpmiVersion); // 32-bit programs, a 486, version 0.9
     low(g.rsi, (kSlices + 1u) * kRealSlice / 16u);                                     // paragraphs that the client gives us
     g.es = segment(kRom), g.es.base = kRom << 4;
@@ -40,33 +40,33 @@ void Dpmi::describe(abi::VmRegs& g) {
 
 void Dpmi::enter(abi::VmRegs& g) {
     const uint32_t stack = linear(g.ss.selector, g.rsp);
-    const uint16_t ip = vm_.get<uint16_t>(stack), cs = vm_.get<uint16_t>(stack + 2u);
-    wide_ = g.rax & 1u;
-    real_stack_ = g.es.selector, psp_ = dos_.psp();
-    table_.assign(kFirstSelector, 0), used_.assign(kFirstSelector, 0);
-    blocks_.clear(), saved_.clear();
-    for (Callback& c : callbacks_) c = {};
-    for (uint32_t i = 0; i < std::size(vectors_); ++i) vectors_[i] = {kHostSelector, kDpmiHalts + i};
-    for (uint32_t i = 0; i < std::size(exceptions_); ++i) exceptions_[i] = {kHostSelector, kDpmiHalts + kDefaultException + i};
+    const uint16_t ip = _vm.get<uint16_t>(stack), cs = _vm.get<uint16_t>(stack + 2u);
+    _wide = g.rax & 1u;
+    _real_stack = g.es.selector, _psp = _dos.psp();
+    _table.assign(kFirstSelector, 0), _used.assign(kFirstSelector, 0);
+    _blocks.clear(), _saved.clear();
+    for (Callback& c : _callbacks) c = {};
+    for (uint32_t i = 0; i < std::size(_vectors); ++i) _vectors[i] = {kHostSelector, kDpmiHalts + i};
+    for (uint32_t i = 0; i < std::size(_exceptions); ++i) _exceptions[i] = {kHostSelector, kDpmiHalts + kDefaultException + i};
 
-    used_[kHostSelector >> 3] = 1;
-    table_[kHostSelector >> 3] = make(linear(kRom, 0), 0xFFFF, kSegCode16);
+    _used[kHostSelector >> 3] = 1;
+    _table[kHostSelector >> 3] = make(linear(kRom, 0), 0xFFFF, kSegCode16);
     update(kHostSelector);
     constexpr uint32_t kLocked = (kSlices + 1u) * kLockedSlice;
-    locked_base_ = allocate_memory(kLocked);
-    locked_ = locked_base_ ? selector_for(locked_base_, kLocked - 1u, wide_ ? kSegData32 : kSegData16) : 0;
-    const uint32_t environment = linear(psp_, kPspEnv);
-    environment_ = vm_.get<uint16_t>(environment);
+    _locked_base = allocate_memory(kLocked);
+    _locked = _locked_base ? selector_for(_locked_base, kLocked - 1u, _wide ? kSegData32 : kSegData16) : 0;
+    const uint32_t environment = linear(_psp, kPspEnv);
+    _environment = _vm.get<uint16_t>(environment);
     const uint16_t code = selector_for(static_cast<uint32_t>(cs) << 4, 0xFFFF, kSegCode16), data = selector_for(static_cast<uint32_t>(g.ds.selector) << 4, 0xFFFF, kSegData16);
     const uint16_t ss = g.ss.selector == g.ds.selector ? data : selector_for(static_cast<uint32_t>(g.ss.selector) << 4, 0xFFFF, kSegData16);
-    const uint16_t psp = selector_for(linear(psp_, 0), kPspBytes - 1u, kSegData16);
-    const uint16_t env = environment_ ? selector_for(linear(environment_, 0), 0xFFFF, kSegData16) : 0;
-    if (!locked_ || !psp || (environment_ && !env)) {
+    const uint16_t psp = selector_for(linear(_psp, 0), kPspBytes - 1u, kSegData16);
+    const uint16_t env = _environment ? selector_for(linear(_environment, 0), 0xFFFF, kSegData16) : 0;
+    if (!_locked || !psp || (_environment && !env)) {
         g.rflags |= kEflagsCf, low(g.rax, 0x8011);
         return;
     }
-    vm_.put(environment, env);
-    active_ = true;
+    _vm.put(environment, env);
+    _active = true;
     set(g, true);
     g.cs = segment(code), g.rip = ip;
     g.ss = segment(ss), g.rsp = static_cast<uint16_t>(g.rsp + 4u);
@@ -76,7 +76,7 @@ void Dpmi::enter(abi::VmRegs& g) {
 
 void Dpmi::stub(abi::VmRegs& g, uint32_t index) {
     if (index == kEnter) return enter(g);
-    if (!active_) return;
+    if (!_active) return;
     if (index == kToProtected) return switch_mode(g, true);
     if (index == kRealReturn) return real_return(g);
     if (index >= kFirstCallback && index < kFirstCallback + kDpmiCallbacks) callback(g, index - kFirstCallback);
@@ -92,10 +92,10 @@ void Dpmi::switch_mode(abi::VmRegs& g, bool to_protected) {
 
 // The client ends as a DOS program does: with INT 21h, AH=4Ch in real mode.
 void Dpmi::end(abi::VmRegs& g, uint8_t code) {
-    vm_.put(linear(psp_, kPspEnv), environment_);
-    active_ = false;
-    saved_.clear();
-    g.ds = g.es = g.fs = g.gs = segment(psp_);
+    _vm.put(linear(_psp, kPspEnv), _environment);
+    _active = false;
+    _saved.clear();
+    g.ds = g.es = g.fs = g.gs = segment(_psp);
     g.rflags = kEflagsFixed;
     enter_real(g, kRom, 0x21 * kStub, true);
     low(g.rax, 0x4C00u | code);

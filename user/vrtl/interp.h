@@ -15,7 +15,7 @@ class Machine;
 
 class Interpreter {
 public:
-    explicit Interpreter(Machine& machine) : machine_(machine) {}
+    explicit Interpreter(Machine& machine) : _machine(machine) {}
 
     // Carries out the guest's instruction, and those after it as long as they keep using devices, which saves
     // an exit for each. Leaves the others to the CPU, as those it does not know or that fault.
@@ -45,13 +45,13 @@ private:
         uint64_t va = 0;
     };
 
-    // Memory; these clear ok_ where the CPU would fault.
+    // Memory; these clear _ok where the CPU would fault.
     bool translate(uint64_t va, bool write, uint64_t& gpa);
     const Page* page(uint64_t va, bool write);
     uint64_t linear(Seg seg, uint64_t offset, uint32_t bytes, bool write);
     uint64_t load(uint64_t va, uint32_t bytes);
     void store(uint64_t va, uint32_t bytes, uint64_t v);
-    void flush() { pages_.assign(kPages, Page{}); }
+    void flush() { _pages.assign(kPages, Page{}); }
     const Insn* fetch();
 
     bool step(const Insn& in);
@@ -72,12 +72,12 @@ private:
     uint64_t pop(uint32_t bytes);
     void jump(uint64_t to, uint32_t bytes);
 
-    Machine& machine_;
-    abi::VmRegs g_{};
-    uint8_t mode_ = 0, stack_ = 0; // bytes of addresses in the code and stack segments
-    bool ok_ = true, device_ = false, last_ = false;
-    std::vector<Page> pages_{};
-    std::vector<Cached> insns_{};
+    Machine& _machine;
+    abi::VmRegs _g{};
+    uint8_t _mode = 0, _stack = 0; // bytes of addresses in the code and stack segments
+    bool _ok = true, _device = false, _last = false;
+    std::vector<Page> _pages{};
+    std::vector<Cached> _insns{};
 };
 
 } // namespace vrtl

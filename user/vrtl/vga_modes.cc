@@ -64,38 +64,38 @@ bool Vga::set_mode(uint8_t mode) {
     for (const Mode& k : kModes)
         if (k.number == number) m = &k;
     if (!m) return false;
-    misc_ = m->misc;
-    memcpy(seq_, m->seq, sizeof(seq_)), memcpy(crtc_, m->crtc, sizeof(crtc_)), memcpy(gc_, m->gc, sizeof(gc_)), memcpy(attr_, m->attr, sizeof(attr_));
-    attr_index_ = kVgaAttrOn, attr_data_ = false;
-    dac_mask_ = 0xFF, dac_part_ = 0;
+    _misc = m->misc;
+    memcpy(_seq, m->seq, sizeof(_seq)), memcpy(_crtc, m->crtc, sizeof(_crtc)), memcpy(_gc, m->gc, sizeof(_gc)), memcpy(_attr, m->attr, sizeof(_attr));
+    _attr_index = kVgaAttrOn, _attr_data = false;
+    _dac_mask = 0xFF, _dac_part = 0;
 
     // Bits rgbRGB of the EGA, a third and two thirds of the intensity; of the CGA modes bit 4 brightens all
     const bool cga = number == 4 || number == 6;
-    memset(dac_, 0, sizeof(dac_));
+    memset(_dac, 0, sizeof(_dac));
     for (uint32_t i = 0; i < 64; ++i) {
         const uint32_t dim = cga ? (i & 0x10u ? 7u : 0u) : i >> 3;
-        for (uint32_t c = 0; c < 3; ++c) dac_[i][c] = static_cast<uint8_t>((i >> (2u - c) & 1u) * 42u + (dim >> (2u - c) & 1u) * 21u);
-        if (cga && (i & 0x17u) == 6u) dac_[i][1] = 21; // brown
+        for (uint32_t c = 0; c < 3; ++c) _dac[i][c] = static_cast<uint8_t>((i >> (2u - c) & 1u) * 42u + (dim >> (2u - c) & 1u) * 21u);
+        if (cga && (i & 0x17u) == 6u) _dac[i][1] = 21; // brown
     }
     if (number == 0x13) {
         for (uint32_t i = 0; i < 16; ++i)
             for (uint32_t c = 0; c < 3; ++c) {
-                dac_[i][c] = static_cast<uint8_t>((i >> (2u - c) & 1u) * 42u + (i >> 3) * 21u);
-                dac_[16 + i][c] = kGrays[i];
+                _dac[i][c] = static_cast<uint8_t>((i >> (2u - c) & 1u) * 42u + (i >> 3) * 21u);
+                _dac[16 + i][c] = kGrays[i];
             }
-        dac_[6][1] = 21;
+        _dac[6][1] = 21;
         uint32_t at = 32;
         for (const auto& s : kSteps) // blue, magenta, red, yellow, green, cyan and back
             for (uint32_t hue = 0; hue < 24; ++hue, ++at) {
                 const uint32_t step = hue & 3u;
                 const uint8_t lo = s[0], hi = s[4], up = s[step], down = s[4 - step];
                 const uint8_t rgb[6][3] = {{up, lo, hi}, {hi, lo, down}, {hi, up, lo}, {down, hi, lo}, {lo, hi, up}, {lo, down, hi}};
-                memcpy(dac_[at], rgb[hue >> 2], 3);
+                memcpy(_dac[at], rgb[hue >> 2], 3);
             }
-        memset(dac_[at], 0, (256 - at) * 3u);
+        memset(_dac[at], 0, (256 - at) * 3u);
     }
-    memset(font_, 0, sizeof(font_));
-    for (uint32_t c = 0; c < 256; ++c) memcpy(font_[c], g_font16 + c * 16u, 16);
+    memset(_font, 0, sizeof(_font));
+    for (uint32_t c = 0; c < 256; ++c) memcpy(_font[c], g_font16 + c * 16u, 16);
     return true;
 }
 

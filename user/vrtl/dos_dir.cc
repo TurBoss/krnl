@@ -44,40 +44,40 @@ void pad(const std::string& s, char (&out)[kName + kExtension]) {
 // INT 21h, AH=29h: a file name at DS:SI into the control block at ES:DI
 void Dos::parse_name() {
     const uint8_t how = al();
-    const uint32_t from = linear(g_->ds.selector, g_->rsi), to = linear(g_->es.selector, g_->rdi);
+    const uint32_t from = linear(_g->ds.selector, _g->rsi), to = linear(_g->es.selector, _g->rdi);
     uint32_t at = 0;
-    auto c = [&] { return vm_.get<char>(from + at); };
+    auto c = [&] { return _vm.get<char>(from + at); };
     auto is = [](char x, const char* set) { return x && strchr(set, x); };
     if (how & 1u) while (is(c(), ":;,=+ \t")) ++at;
     else while (is(c(), " \t")) ++at;
-    uint8_t drive = 0, answer_ = 0;
-    if (c() && vm_.get<char>(from + at + 1u) == ':') {
+    uint8_t drive = 0, _answer = 0;
+    if (c() && _vm.get<char>(from + at + 1u) == ':') {
         drive = static_cast<uint8_t>(capital(static_cast<uint8_t>(c())) - '@');
-        if (drive != 3) answer_ = 0xFF;
+        if (drive != 3) _answer = 0xFF;
         at += 2;
     }
-    if (drive || !(how & 2u)) vm_.put(to, drive);
+    if (drive || !(how & 2u)) _vm.put(to, drive);
     auto part = [&](uint32_t where, uint32_t size, bool keep) {
         uint32_t n = 0;
         for (; static_cast<uint8_t>(c()) > ' ' && !is(c(), ".\"/\\[]:|<>+=;,"); ++at) {
             const bool star = c() == '*';
-            if ((star || c() == '?') && !answer_) answer_ = 1;
-            for (bool more = true; more && n < size; more = star) vm_.put(to + where + n++, star ? '?' : static_cast<char>(capital(static_cast<uint8_t>(c()))));
+            if ((star || c() == '?') && !_answer) _answer = 1;
+            for (bool more = true; more && n < size; more = star) _vm.put(to + where + n++, star ? '?' : static_cast<char>(capital(static_cast<uint8_t>(c()))));
         }
-        for (const bool any = n; n < size && (any || !keep); ++n) vm_.put(to + where + n, ' ');
+        for (const bool any = n; n < size && (any || !keep); ++n) _vm.put(to + where + n, ' ');
     };
     part(1, 8, how & 4u);
     const bool dot = c() == '.';
     at += dot;
     if (dot) part(9, 3, false);
-    else if (!(how & 8u)) memset(vm_.at(to + 9u, 3), ' ', 3);
-    set16(g_->rsi, static_cast<uint32_t>(g_->rsi) + at);
-    set_low(g_->rax, answer_);
+    else if (!(how & 8u)) memset(_vm.at(to + 9u, 3), ' ', 3);
+    set16(_g->rsi, static_cast<uint32_t>(_g->rsi) + at);
+    set_low(_g->rax, _answer);
 }
 
 bool Dos::list(const std::string& directory) {
     std::string path;
-    listing_.clear();
+    _listing.clear();
     if (host_path(directory, path) != kOk) return false;
     DIR* d = opendir(path.c_str());
     if (!d) return false;
@@ -91,7 +91,7 @@ bool Dos::list(const std::string& directory) {
         x.attribute = static_cast<uint8_t>((S_ISDIR(st.st_mode) ? kDirectory : kArchive) | (st.st_mode & 0200u ? 0 : kReadOnly));
         dos_time(st.st_mtime, x.time, x.date);
         x.size = S_ISDIR(st.st_mode) ? 0 : st.st_size > 0xFFFFFFFFll ? 0xFFFFFFFFu : static_cast<uint32_t>(st.st_size);
-        listing_.push_back(x);
+        _listing.push_back(x);
     }
     closedir(d);
     return true;
@@ -111,34 +111,34 @@ uint16_t Dos::find(bool first) {
         char name[13];
     };
     static_assert(sizeof(Search) == 43);
-    const uint32_t at = linear(dta_[0], dta_[1]);
-    Search s = vm_.get<Search>(at);
+    const uint32_t at = linear(_dta[0], _dta[1]);
+    Search s = _vm.get<Search>(at);
     if (first) {
-        const std::string name = text(linear(g_->ds.selector, g_->rdx));
+        const std::string name = text(linear(_g->ds.selector, _g->rdx));
         const size_t cut = name.find_last_of("\\/:");
         std::string directory;
         if (!canonical(cut == std::string::npos ? "" : name.substr(0, cut + 1), directory)) return kNoPath;
         const std::string pattern = cut == std::string::npos ? name : name.substr(cut + 1);
         s = Search{};
         s.drive = 3;
-        s.attribute = static_cast<uint8_t>(g_->rcx);
+        s.attribute = static_cast<uint8_t>(_g->rcx);
         pad(pattern, s.pattern);
         size_t i = 0;
-        while (i < searched_.size() && searched_[i] != directory) ++i;
+        while (i < _searched.size() && _searched[i] != directory) ++i;
         if (i > 0xFFFF) return kNoHandles;
-        if (i == searched_.size()) searched_.push_back(directory);
+        if (i == _searched.size()) _searched.push_back(directory);
         s.directory = static_cast<uint16_t>(i);
-        listed_ = i;
+        _listed = i;
         if (!list(directory)) return kNoPath;
         if (s.attribute == kLabel) return kNoMoreFiles; // the drive has none
-    } else if (s.directory >= searched_.size()) {
+    } else if (s.directory >= _searched.size()) {
         return kNoMoreFiles;
-    } else if (listed_ != s.directory) {
-        listed_ = s.directory;
-        if (!list(searched_[listed_])) return kNoMoreFiles;
+    } else if (_listed != s.directory) {
+        _listed = s.directory;
+        if (!list(_searched[_listed])) return kNoMoreFiles;
     }
-    for (; s.next < listing_.size(); ++s.next) {
-        const Entry& e = listing_[s.next];
+    for (; s.next < _listing.size(); ++s.next) {
+        const Entry& e = _listing[s.next];
         if (e.attribute & (kHidden | kSystemFile | kDirectory) & ~s.attribute) continue;
         char name[kName + kExtension];
         if (e.name[0] == '.') memset(name, ' ', sizeof(name)), memcpy(name, e.name, strlen(e.name));
@@ -149,11 +149,11 @@ uint16_t Dos::find(bool first) {
         ++s.next;
         s.found = e.attribute, s.time = e.time, s.date = e.date, s.size = e.size;
         memcpy(s.name, e.name, sizeof(s.name));
-        vm_.put(at, s);
-        set16(g_->rax, 0);
+        _vm.put(at, s);
+        set16(_g->rax, 0);
         return kOk;
     }
-    vm_.put(at, s);
+    _vm.put(at, s);
     return first ? kNoFile : kNoMoreFiles;
 }
 

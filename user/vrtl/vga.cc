@@ -20,7 +20,7 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     if (in) v = 0xFF;
     const bool mono = port < kVgaAttrIndex;
     if (mono || port >= kVgaColorFirst) { // these move with misc output bit 0
-        if (mono == ((misc_ & kVgaMiscColor) != 0)) return;
+        if (mono == ((_misc & kVgaMiscColor) != 0)) return;
         if (mono) port += kVgaColorFirst - kVgaFirst;
     }
     auto reg = [&](uint8_t* regs, uint32_t count, uint8_t index) {
@@ -31,53 +31,53 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     switch (port) {
     case kVgaAttrIndex:
         if (in) {
-            v = attr_index_;
-        } else if (attr_data_) {
-            reg(attr_, kVgaAttrRegs, attr_index_ & 0x1Fu);
-            attr_data_ = false;
+            v = _attr_index;
+        } else if (_attr_data) {
+            reg(_attr, kVgaAttrRegs, _attr_index & 0x1Fu);
+            _attr_data = false;
         } else {
-            attr_index_ = v & 0x3Fu, attr_data_ = true;
+            _attr_index = v & 0x3Fu, _attr_data = true;
         }
         return;
     case kVgaAttrRead:
-        if (in) reg(attr_, kVgaAttrRegs, attr_index_ & 0x1Fu);
+        if (in) reg(_attr, kVgaAttrRegs, _attr_index & 0x1Fu);
         return;
     case kVgaMiscWrite:
         if (in) v = 0x10; // a color monitor
-        else misc_ = v;
+        else _misc = v;
         return;
     case kVgaMiscRead:
-        if (in) v = misc_;
+        if (in) v = _misc;
         return;
-    case kVgaSeqIndex: return in ? void(v = seq_index_) : void(seq_index_ = v);
-    case kVgaSeqData: return reg(seq_, kVgaSeqRegs, seq_index_);
-    case kVgaGcIndex: return in ? void(v = gc_index_) : void(gc_index_ = v);
-    case kVgaGcData: return reg(gc_, kVgaGcRegs, gc_index_);
-    case kVgaCrtcIndex: return in ? void(v = crtc_index_) : void(crtc_index_ = v);
+    case kVgaSeqIndex: return in ? void(v = _seq_index) : void(_seq_index = v);
+    case kVgaSeqData: return reg(_seq, kVgaSeqRegs, _seq_index);
+    case kVgaGcIndex: return in ? void(v = _gc_index) : void(_gc_index = v);
+    case kVgaGcData: return reg(_gc, kVgaGcRegs, _gc_index);
+    case kVgaCrtcIndex: return in ? void(v = _crtc_index) : void(_crtc_index = v);
     case kVgaCrtcData:
-        if (!in && crtc_index_ <= kVgaCrtcOverflow && (crtc_[kVgaCrtcRetraceEnd] & kVgaCrtcProtect)) {
-            if (crtc_index_ == kVgaCrtcOverflow) crtc_[kVgaCrtcOverflow] = static_cast<uint8_t>((crtc_[kVgaCrtcOverflow] & ~0x10u) | (v & 0x10u));
+        if (!in && _crtc_index <= kVgaCrtcOverflow && (_crtc[kVgaCrtcRetraceEnd] & kVgaCrtcProtect)) {
+            if (_crtc_index == kVgaCrtcOverflow) _crtc[kVgaCrtcOverflow] = static_cast<uint8_t>((_crtc[kVgaCrtcOverflow] & ~0x10u) | (v & 0x10u));
             return;
         }
-        return reg(crtc_, kVgaCrtcRegs, crtc_index_);
+        return reg(_crtc, kVgaCrtcRegs, _crtc_index);
     case kVgaStatus:
-        if (in) v = beam(now), attr_data_ = false;
+        if (in) v = beam(now), _attr_data = false;
         return;
-    case kVgaDacMask: return in ? void(v = dac_mask_) : void(dac_mask_ = v);
+    case kVgaDacMask: return in ? void(v = _dac_mask) : void(_dac_mask = v);
     case kVgaDacRead:
-        if (!in) dac_read_ = v, dac_part_ = 0;
+        if (!in) _dac_read = v, _dac_part = 0;
         else v = 0;
         return;
     case kVgaDacWrite:
-        if (in) v = dac_write_;
-        else dac_write_ = v, dac_part_ = 0;
+        if (in) v = _dac_write;
+        else _dac_write = v, _dac_part = 0;
         return;
     case kVgaDacData: {
-        uint8_t& index = in ? dac_read_ : dac_write_;
-        uint8_t& part = dac_[index][dac_part_];
+        uint8_t& index = in ? _dac_read : _dac_write;
+        uint8_t& part = _dac[index][_dac_part];
         if (in) v = part;
         else part = v & 0x3Fu;
-        if (++dac_part_ == 3) dac_part_ = 0, ++index;
+        if (++_dac_part == 3) _dac_part = 0, ++index;
         return;
     }
     default: return;

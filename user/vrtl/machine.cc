@@ -26,49 +26,49 @@ static uint64_t min(uint64_t a, uint64_t b) { return a < b ? a : b; }
 
 bool Machine::take_input(int ms) {
     // The guest may not have read what came before; DOS reads a file or pipe itself.
-    const bool input = !console_.at_end() && (!firmware_ || console_.is_terminal());
-    auto room = [this] { return firmware_ ? firmware_->room(*this) : uart_.room() != 0; };
+    const bool input = !_console.at_end() && (!_firmware || _console.is_terminal());
+    auto room = [this] { return _firmware ? _firmware->room(*this) : _uart.room() != 0; };
     const bool typing = input && room();
-    fds_.clear();
-    if (typing) fds_.push({0, POLLIN, 0});
-    for (size_t i = 0; i < pci_.size(); ++i) pci_[i].add_fds(fds_);
+    _fds.clear();
+    if (typing) _fds.push({0, POLLIN, 0});
+    for (size_t i = 0; i < _pci.size(); ++i) _pci[i].add_fds(_fds);
     if (!typing && input && (ms < 0 || ms > kFullMs)) ms = kFullMs;
-    if (fds_.size() || ms) poll(fds_.data(), static_cast<nfds_t>(fds_.size()), ms);
-    if (typing && fds_[0].revents) {
-        for (int c = 0; room() && (c = console_.read(0)) >= 0;) {
-            if (firmware_) firmware_->type(*this, static_cast<uint8_t>(c));
-            else uart_.receive(static_cast<uint8_t>(c));
+    if (_fds.size() || ms) poll(_fds.data(), static_cast<nfds_t>(_fds.size()), ms);
+    if (typing && _fds[0].revents) {
+        for (int c = 0; room() && (c = _console.read(0)) >= 0;) {
+            if (_firmware) _firmware->type(*this, static_cast<uint8_t>(c));
+            else _uart.receive(static_cast<uint8_t>(c));
         }
-        if (console_.quit()) stop_ = Stop::kQuit;
+        if (_console.quit()) _stop = Stop::kQuit;
     }
     bool any = false;
-    const pollfd* fds = fds_.data() + typing;
+    const pollfd* fds = _fds.data() + typing;
     const uint64_t now = now_ns();
-    for (size_t i = 0; i < pci_.size(); ++i) any |= pci_[i].service(fds, now);
+    for (size_t i = 0; i < _pci.size(); ++i) any |= _pci[i].service(fds, now);
     return any;
 }
 
 void Machine::update_irqs(uint64_t now) {
-    if (pit_.irq_due(now)) {
-        pics_.set_irq(kIrqTimer, false);
-        pics_.set_irq(kIrqTimer, true);
+    if (_pit.irq_due(now)) {
+        _pics.set_irq(kIrqTimer, false);
+        _pics.set_irq(kIrqTimer, true);
     }
-    if (!pics_.in_service(kIrqKbd)) ps2_.next_key();
-    pics_.set_irq(kIrqKbd, ps2_.irq());
-    pics_.set_irq(kIrqUart, uart_.irq());
-    pics_.set_irq(kIrqAux, ps2_.aux_irq());
+    if (!_pics.in_service(kIrqKbd)) _ps2.next_key();
+    _pics.set_irq(kIrqKbd, _ps2.irq());
+    _pics.set_irq(kIrqUart, _uart.irq());
+    _pics.set_irq(kIrqAux, _ps2.aux_irq());
     uint32_t pci = 0;
-    for (size_t i = 0; i < pci_.size(); ++i) pci |= static_cast<uint32_t>(pci_[i].irq()) << pci_[i].irq_line();
-    for (uint32_t lines = pci_.level_irqs(); lines; lines &= lines - 1u) {
+    for (size_t i = 0; i < _pci.size(); ++i) pci |= static_cast<uint32_t>(_pci[i].irq()) << _pci[i].irq_line();
+    for (uint32_t lines = _pci.level_irqs(); lines; lines &= lines - 1u) {
         const uint32_t irq = static_cast<uint32_t>(__builtin_ctz(lines));
-        pics_.set_irq(irq, pci >> irq & 1u);
+        _pics.set_irq(irq, pci >> irq & 1u);
     }
 }
 
 uint64_t Machine::devices_due() const {
     uint64_t t = kNever;
-    for (size_t i = 0; i < pci_.size(); ++i)
-        if (pci_[i].deadline() < t) t = pci_[i].deadline();
+    for (size_t i = 0; i < _pci.size(); ++i)
+        if (_pci[i].deadline() < t) t = _pci[i].deadline();
     return t;
 }
 
@@ -79,70 +79,70 @@ void Machine::start_devices() {
     out(kPic2Cmd, kPicIcw1 | kPicIcw1Icw4), out(kPic2Data, kSlaveBase), out(kPic2Data, kPicCascadeIrq), out(kPic2Data, 1);
     out(kPic1Data, static_cast<uint8_t>(~(1u << kIrqTimer | 1u << kIrqKbd | 1u << kPicCascadeIrq)));
     out(kPitCmd, 0x36), out(kPitCh0, 0), out(kPitCh0, 0); // 18.2 Hz
-    ps2_.enable();
+    _ps2.enable();
 }
 
 // HLT: until an interrupt comes.
 void Machine::show_frame(uint64_t now) {
-    if (now < next_frame_) return;
-    screen_->frame(*this, now);
-    next_frame_ = now_ns() + kFrameNs;
+    if (now < _next_frame) return;
+    _screen->frame(*this, now);
+    _next_frame = now_ns() + kFrameNs;
 }
 
 void Machine::wait() {
-    uart_.flush(1);
-    console_.flush();
-    for (uint64_t now = now_ns(); stop_ == Stop::kNone; now = now_ns()) {
+    _uart.flush(1);
+    _console.flush();
+    for (uint64_t now = now_ns(); _stop == Stop::kNone; now = now_ns()) {
         show_frame(now);
         update_irqs(now);
-        if (pics_.pending()) return;
-        const uint64_t due = min(min(pit_.next_irq(), devices_due()), next_frame_);
-        const int ms = due == kNever ? (console_.at_end() ? 1000 : -1) : due <= now ? 0 : static_cast<int>((due - now + 999'999u) / 1'000'000u);
+        if (_pics.pending()) return;
+        const uint64_t due = min(min(_pit.next_irq(), devices_due()), _next_frame);
+        const int ms = due == kNever ? (_console.at_end() ? 1000 : -1) : due <= now ? 0 : static_cast<int>((due - now + 999'999u) / 1'000'000u);
         take_input(ms);
     }
 }
 
 Machine::Stop Machine::run() {
-    tsc_khz_ = measure_tsc_khz();
-    pics_.set_level(pci_.level_irqs());
-    if (screen_) next_frame_ = 0;
+    _tsc_khz = measure_tsc_khz();
+    _pics.set_level(_pci.level_irqs());
+    if (_screen) _next_frame = 0;
     abi::VmRun r{};
-    while (stop_ == Stop::kNone) {
+    while (_stop == Stop::kNone) {
         const uint64_t now = now_ns();
-        if (now >= next_input_ || now >= devices_due()) {
-            uart_.flush(1);
-            console_.flush();
-            input_ns_ = take_input(0) ? kBusyInputNs : input_ns_ < kInputNs / 2u ? input_ns_ * 2u : kInputNs;
-            next_input_ = now + input_ns_;
+        if (now >= _next_input || now >= devices_due()) {
+            _uart.flush(1);
+            _console.flush();
+            _input_ns = take_input(0) ? kBusyInputNs : _input_ns < kInputNs / 2u ? _input_ns * 2u : kInputNs;
+            _next_input = now + _input_ns;
         }
         show_frame(now);
         update_irqs(now);
-        if (pics_.pending()) {
+        if (_pics.pending()) {
             if (r.exit.irq_ready && !(r.event & abi::kVmEventValid)) {
-                const uint32_t vector = pics_.ack();
+                const uint32_t vector = _pics.ack();
                 if (!interrupt(r, vector)) r.event = abi::kVmEventIrq | vector;
             }
             else r.flags |= abi::kVmRunIrqWindow;
         }
-        until_ = min(min(pit_.next_irq(), devices_due()), min(next_input_, next_frame_));
+        _until = min(min(_pit.next_irq(), devices_due()), min(_next_input, _next_frame));
         // With interrupts off the CPU would not tell about a POPF that opens them.
-        if (firmware_ && firmware_->protected_mode() && !r.exit.irq_ready && interpreter_.run(until_, true)) continue;
-        r.limit_us = until_ > now ? static_cast<uint32_t>((until_ - now) / 1000u + 1u) : 1u;
-        if (!vm_.run(r)) {
+        if (_firmware && _firmware->protected_mode() && !r.exit.irq_ready && _interpreter.run(_until, true)) continue;
+        r.limit_us = _until > now ? static_cast<uint32_t>((_until - now) / 1000u + 1u) : 1u;
+        if (!_vm.run(r)) {
             fprintf(stderr, "vrtl: the kernel cannot run the VM\n");
-            stop_ = Stop::kError;
+            _stop = Stop::kError;
             break;
         }
         r.flags = 0;
         r.event = 0;
         if (!handle(r)) {
             report(r);
-            stop_ = Stop::kError;
+            _stop = Stop::kError;
         }
     }
-    uart_.flush(1);
-    console_.flush();
-    return stop_;
+    _uart.flush(1);
+    _console.flush();
+    return _stop;
 }
 
 bool Machine::handle(abi::VmRun& r) {
@@ -156,12 +156,12 @@ bool Machine::handle(abi::VmRun& r) {
         r.event = abi::kVmEventSoftInt | static_cast<uint32_t>(ex.mmio_gpa & 0xFFu);
         return true;
     case abi::kVmExitIo: {
-        if (firmware_ && ex.io_port == kFirmwarePort && !ex.io_is_in) {
+        if (_firmware && ex.io_port == kFirmwarePort && !ex.io_is_in) {
             abi::VmRegs regs{};
-            if (!vm_.get_regs(regs)) return false;
-            firmware_->service(*this, regs);
+            if (!_vm.get_regs(regs)) return false;
+            _firmware->service(*this, regs);
             r.exit.irq_ready = 0;
-            return vm_.set_regs(regs);
+            return _vm.set_regs(regs);
         }
         uint32_t v = ex.io_data;
         port_io(static_cast<uint16_t>(ex.io_port), ex.io_is_in, ex.io_size, v);
@@ -173,13 +173,13 @@ bool Machine::handle(abi::VmRun& r) {
     }
     case abi::kVmExitHlt:
         if (r.rflags & kEflagsIf) wait();
-        else stop_ = Stop::kHalted;
+        else _stop = Stop::kHalted;
         return true;
     case abi::kVmExitFpu:
-        pics_.set_irq(kIrqFpu, true);
+        _pics.set_irq(kIrqFpu, true);
         if (r.rflags & kEflagsIf) return true;
         report(r);
-        stop_ = Stop::kHalted; // the CPU would wait for ever
+        _stop = Stop::kHalted; // the CPU would wait for ever
         return true;
     case abi::kVmExitCpuid:
         cpuid(r);
@@ -200,15 +200,15 @@ bool Machine::handle(abi::VmRun& r) {
     }
     case abi::kVmExitMmio:
         r.exit.irq_ready = 0; // the kernel tells after the instructions done here
-        if (device(ex.mmio_gpa) && interpreter_.run(until_)) return true;
+        if (device(ex.mmio_gpa) && _interpreter.run(_until)) return true;
         return fault(r, kVecPf, static_cast<uint32_t>(ex.vendor_info1));
     case abi::kVmExitFault:
         r.exit.irq_ready = 0;
         // Ports and flags
-        if (ex.mmio_gpa == kVecGp && ex.vendor_info1 == 0 && interpreter_.run(until_)) return true;
+        if (ex.mmio_gpa == kVecGp && ex.vendor_info1 == 0 && _interpreter.run(_until)) return true;
         return fault(r, static_cast<uint32_t>(ex.mmio_gpa), static_cast<uint32_t>(ex.vendor_info1));
     case abi::kVmExitShutdown: // a triple fault is how some guests reset
-        stop_ = Stop::kReset;
+        _stop = Stop::kReset;
         return true;
     default:
         return false;
@@ -216,21 +216,21 @@ bool Machine::handle(abi::VmRun& r) {
 }
 
 bool Machine::update_window() {
-    if (vga_.planar() == window_) return false;
-    window_ = !window_;
-    uint8_t* const ram = vm_.at(Vga::kWindow, Vga::kPlane);
-    window_ ? vga_.unchain(ram) : vga_.chain(ram);
-    if (!vm_.map(Vga::kWindow, Vga::kPlane, !window_)) {
+    if (_vga.planar() == _window) return false;
+    _window = !_window;
+    uint8_t* const ram = _vm.at(Vga::kWindow, Vga::kPlane);
+    _window ? _vga.unchain(ram) : _vga.chain(ram);
+    if (!_vm.map(Vga::kWindow, Vga::kPlane, !_window)) {
         fprintf(stderr, "vrtl: the kernel cannot map the VGA's memory\n");
-        stop_ = Stop::kError;
+        _stop = Stop::kError;
     }
     return true;
 }
 
 bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
     if (in) v = 0xFFFFFFFFu; // nothing there
-    if (pci_.io(port, in, size, v)) return false;
-    if (port == kAcpiPm1a && !in && (v & kAcpiSleep)) stop_ = Stop::kPowerOff;
+    if (_pci.io(port, in, size, v)) return false;
+    if (port == kAcpiPm1a && !in && (v & kAcpiSleep)) _stop = Stop::kPowerOff;
     for (uint32_t i = 0; i < size; ++i) {
         uint8_t b = static_cast<uint8_t>(v >> i * 8u);
         if (port_byte(static_cast<uint16_t>(port + i), in, b) && in) v = (v & ~(0xFFu << i * 8u)) | static_cast<uint32_t>(b) << i * 8u;
@@ -240,65 +240,65 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
 
 bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
     if (port >= kCom1 && port < kCom1 + kUartRegs) {
-        uart_.io(port - kCom1, in, v);
+        _uart.io(port - kCom1, in, v);
         return true;
     }
     if (port == kCmosIndex || port == kCmosData) {
-        rtc_.io(port, in, v);
+        _rtc.io(port, in, v);
         return true;
     }
     if (Vga::has(port)) {
-        vga_.io(port, in, v, now_ns());
+        _vga.io(port, in, v, now_ns());
         return true;
     }
     if (port == kPort92) {
-        if (in) v = port92_;
-        else port92_ = v;
-        if (!in && (v & 1u)) stop_ = Stop::kReset;
+        if (in) v = _port92;
+        else _port92 = v;
+        if (!in && (v & 1u)) _stop = Stop::kReset;
         return true;
     }
     if (port == kPs2Data || port == kPs2Stat) {
-        ps2_.io(port, in, v);
-        if (ps2_.reset()) stop_ = Stop::kReset;
+        _ps2.io(port, in, v);
+        if (_ps2.reset()) _stop = Stop::kReset;
         return true;
     }
     if (port == kFpuBusy) {
-        if (!in) pics_.set_irq(kIrqFpu, false);
+        if (!in) _pics.set_irq(kIrqFpu, false);
         return true;
     }
-    if (!in && port == kResetPort && (v & 4u)) stop_ = Stop::kReset;
-    return pics_.io(port, in, v) || pit_.io(port, in, v, now_ns());
+    if (!in && port == kResetPort && (v & 4u)) _stop = Stop::kReset;
+    return _pics.io(port, in, v) || _pit.io(port, in, v, now_ns());
 }
 
 // To the firmware, if that delivers this vector
 bool Machine::interrupt(abi::VmRun& r, uint32_t vector) {
-    if (!firmware_ || !firmware_->takes(vector)) return false;
+    if (!_firmware || !_firmware->takes(vector)) return false;
     abi::VmRegs regs{};
-    if (!vm_.get_regs(regs)) return false;
-    firmware_->interrupt(regs, vector);
+    if (!_vm.get_regs(regs)) return false;
+    _firmware->interrupt(regs, vector);
     r.exit.irq_ready = 0;
-    return vm_.set_regs(regs);
+    return _vm.set_regs(regs);
 }
 
 bool Machine::fault(abi::VmRun& r, uint32_t vector, uint32_t error) {
     abi::VmRegs regs{};
-    if (!firmware_ || !firmware_->protected_mode() || !vm_.get_regs(regs)) return false;
-    firmware_->fault(regs, vector, error);
+    if (!_firmware || !_firmware->protected_mode() || !_vm.get_regs(regs)) return false;
+    _firmware->fault(regs, vector, error);
     r.exit.irq_ready = 0;
-    return vm_.set_regs(regs);
+    return _vm.set_regs(regs);
 }
 
 void Machine::report(const abi::VmRun& r) {
-    uart_.flush(1);
-    console_.flush();
+    _uart.flush(1);
+    _console.flush();
     const abi::VmExit& ex = r.exit;
     auto x = [](uint64_t v) { return static_cast<unsigned long long>(v); };
     if (ex.reason == abi::kVmExitMmio) fprintf(stderr, "\r\nvrtl: cannot emulate the guest's %s 0x%llx", ex.io_is_in ? "read of" : "write to", x(ex.mmio_gpa));
     else if (ex.reason == abi::kVmExitFpu) fprintf(stderr, "\r\nvrtl: x87 error with interrupts off");
     else fprintf(stderr, "\r\nvrtl: unhandled exit %u", ex.reason);
-    fprintf(stderr, " (%s code 0x%llx info 0x%llx 0x%llx)\r\n", abi::vm_backend_name(vm_.caps().backend), x(ex.vendor_code), x(ex.vendor_info1), x(ex.vendor_info2));
+    fprintf(stderr, " (%s code 0x%llx info 0x%llx 0x%llx)\r\n", abi::vm_backend_name(_vm.caps().backend), x(ex.vendor_code), x(ex.vendor_info1), x(ex.vendor_info2));
     abi::VmRegs g{};
-    if (!vm_.get_regs(g)) return;
+    if (!_vm.get_regs(g)) return;
     fprintf(stderr, "rip %04x:%016llx rflags %llx rsp %04x:%016llx\r\ncr0 %llx cr3 %llx cr4 %llx efer %llx\r\n", g.cs.selector, x(g.rip), x(g.rflags), g.ss.selector, x(g.rsp),
             x(g.cr0), x(g.cr3), x(g.cr4), x(g.efer));
     fprintf(stderr, "rax %016llx rbx %016llx rcx %016llx rdx %016llx\r\nrsi %016llx rdi %016llx rbp %016llx\r\n", x(g.rax), x(g.rbx), x(g.rcx), x(g.rdx), x(g.rsi), x(g.rdi), x(g.rbp));

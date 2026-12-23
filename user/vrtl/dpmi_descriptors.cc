@@ -15,12 +15,12 @@ enum : uint16_t { kNoDescriptor = 0x8011, kBadValue = 0x8021, kBadSelector = 0x8
 
 uint64_t* Dpmi::descriptor(uint32_t selector) {
     const uint32_t i = (selector & 0xFFFFu) >> 3;
-    return (selector & 4u) && i < used_.size() && used_[i] ? &table_[i] : nullptr;
+    return (selector & 4u) && i < _used.size() && _used[i] ? &_table[i] : nullptr;
 }
 
 void Dpmi::update(uint32_t selector) {
     const uint32_t i = (selector & 0xFFFFu) >> 3;
-    vm_.set_ldt(i, 1, &table_[i]);
+    _vm.set_ldt(i, 1, &_table[i]);
 }
 
 uint64_t Dpmi::make(uint32_t base, uint32_t limit, uint16_t attributes) {
@@ -42,13 +42,13 @@ bool Dpmi::set_limit(uint64_t& d, uint32_t limit) {
 uint16_t Dpmi::allocate_selectors(uint32_t n) {
     uint32_t first = kFirstSelector, free = 0;
     for (; free < n && first + free < kSelectors;) {
-        if (first + free < used_.size() && used_[first + free]) first += free + 1u, free = 0;
+        if (first + free < _used.size() && _used[first + free]) first += free + 1u, free = 0;
         else ++free;
     }
     if (n == 0 || free < n) return 0;
-    if (first + n > used_.size()) used_.resize(first + n), table_.resize(first + n);
-    for (uint32_t i = first; i < first + n; ++i) used_[i] = 1, table_[i] = make(0, 0, kSegData16 | (wide_ ? kSegDefault32 : 0));
-    vm_.set_ldt(first, n, &table_[first]);
+    if (first + n > _used.size()) _used.resize(first + n), _table.resize(first + n);
+    for (uint32_t i = first; i < first + n; ++i) _used[i] = 1, _table[i] = make(0, 0, kSegData16 | (_wide ? kSegDefault32 : 0));
+    _vm.set_ldt(first, n, &_table[first]);
     return static_cast<uint16_t>(first << 3 | 7u);
 }
 
@@ -81,20 +81,20 @@ uint16_t Dpmi::descriptors(abi::VmRegs& g) {
         return 0;
     }
     if (function == 0x02) {
-        for (uint32_t i = kFirstSelector; i < table_.size(); ++i)
-            if (used_[i] == 2 && base(table_[i]) == bx << 4) return low(g.rax, i << 3 | 7u), uint16_t{0};
+        for (uint32_t i = kFirstSelector; i < _table.size(); ++i)
+            if (_used[i] == 2 && base(_table[i]) == bx << 4) return low(g.rax, i << 3 | 7u), uint16_t{0};
         const uint16_t s = selector_for(bx << 4, 0xFFFF, kSegData16);
         if (!s) return kNoDescriptor;
-        used_[s >> 3] = 2; // never freed or changed
+        _used[s >> 3] = 2; // never freed or changed
         low(g.rax, s);
         return 0;
     }
     if (function == 0x03) return low(g.rax, 8), uint16_t{0};
     if (function == 0x0D) {
         const uint32_t i = bx >> 3;
-        if ((bx & 4u) == 0 || i <= kHostSelector >> 3 || (i < used_.size() && used_[i])) return kNoDescriptor;
-        if (i >= used_.size()) used_.resize(i + 1u), table_.resize(i + 1u);
-        used_[i] = 1, table_[i] = make(0, 0, kSegData16);
+        if ((bx & 4u) == 0 || i <= kHostSelector >> 3 || (i < _used.size() && _used[i])) return kNoDescriptor;
+        if (i >= _used.size()) _used.resize(i + 1u), _table.resize(i + 1u);
+        _used[i] = 1, _table[i] = make(0, 0, kSegData16);
         update(bx);
         return 0;
     }
@@ -103,7 +103,7 @@ uint16_t Dpmi::descriptors(abi::VmRegs& g) {
     const uint32_t buffer = address(g.es.selector, reach(g.rdi));
     switch (function) {
     case 0x01:
-        *d = 0, used_[bx >> 3] = 0;
+        *d = 0, _used[bx >> 3] = 0;
         update(bx);
         for (abi::VmSeg* s : {&g.ds, &g.es, &g.fs, &g.gs})
             if ((s->selector ^ bx) < 4u) *s = {};
@@ -127,9 +127,9 @@ uint16_t Dpmi::descriptors(abi::VmRegs& g) {
         update(s);
         return low(g.rax, s), uint16_t{0};
     }
-    case 0x0B: return vm_.put(buffer, *d) ? 0 : kBadValue;
+    case 0x0B: return _vm.put(buffer, *d) ? 0 : kBadValue;
     case 0x0C: {
-        const uint64_t v = vm_.get<uint64_t>(buffer);
+        const uint64_t v = _vm.get<uint64_t>(buffer);
         if ((attributes(v) & (kRing3 | 0x10u)) != (kRing3 | 0x10u)) return kBadValue;
         *d = v;
         break;

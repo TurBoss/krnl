@@ -22,20 +22,20 @@ constexpr uint32_t kDpmiStub = 4, kDpmiCallbacks = 16;
 
 class Dpmi {
 public:
-    Dpmi(Vm& vm, Dos& dos) : vm_(vm), dos_(dos) {}
+    Dpmi(Vm& vm, Dos& dos) : _vm(vm), _dos(dos) {}
 
     static bool wanted(const abi::VmCaps& caps) { return (caps.caps & abi::kVmCapUser32) && !(caps.caps & abi::kVmCapProtected32); }
     void install(Machine& machine);
-    bool installed() const { return machine_ != nullptr; }
-    bool active() const { return active_; }
-    bool protected_mode() const { return protected_; }
+    bool installed() const { return _machine != nullptr; }
+    bool active() const { return _active; }
+    bool protected_mode() const { return _protected; }
 
     void describe(abi::VmRegs& g);             // INT 2Fh, AX=1687h
     void stub(abi::VmRegs& g, uint32_t index); // from real mode
     void fault(abi::VmRegs& g, uint32_t vector, uint32_t error);
     void interrupt(abi::VmRegs& g, uint32_t vector); // of a device, or INT n in protected mode
     // Whether interrupt() has to deliver a vector
-    bool takes(uint32_t vector) const { return protected_ || (active_ && vectors_[vector].selector != kHostSelector); }
+    bool takes(uint32_t vector) const { return _protected || (_active && _vectors[vector].selector != kHostSelector); }
 
 private:
     enum Stub : uint32_t { kEnter, kToProtected, kRealReturn, kSaveState, kFirstCallback };
@@ -79,7 +79,7 @@ private:
     bool set_limit(uint64_t& d, uint32_t limit);
     uint32_t address(uint16_t selector, uint64_t offset); // linear
     bool wide(uint16_t selector);                         // the D bit
-    uint32_t reach(uint64_t r) const { return static_cast<uint32_t>(wide_ ? r : r & 0xFFFFu); }
+    uint32_t reach(uint64_t r) const { return static_cast<uint32_t>(_wide ? r : r & 0xFFFFu); }
 
     // Memory above the first megabyte
     uint32_t allocate_memory(uint32_t bytes);
@@ -116,19 +116,19 @@ private:
     void end(abi::VmRegs& g, uint8_t code);
     void broken(abi::VmRegs& g, const char* why);
 
-    Vm& vm_;
-    Dos& dos_;
-    Machine* machine_ = nullptr;
-    bool active_ = false, protected_ = false, wide_ = false;
-    std::vector<uint64_t> table_;
-    std::vector<uint8_t> used_;
-    std::vector<Block> blocks_; // sorted
-    std::vector<Saved> saved_;
-    Address vectors_[256], exceptions_[32];
-    Callback callbacks_[kDpmiCallbacks];
-    uint16_t real_stack_ = 0, locked_ = 0; // segment and selector
-    uint32_t locked_base_ = 0;
-    uint16_t environment_ = 0, psp_ = 0;
+    Vm& _vm;
+    Dos& _dos;
+    Machine* _machine = nullptr;
+    bool _active = false, _protected = false, _wide = false;
+    std::vector<uint64_t> _table;
+    std::vector<uint8_t> _used;
+    std::vector<Block> _blocks; // sorted
+    std::vector<Saved> _saved;
+    Address _vectors[256], _exceptions[32];
+    Callback _callbacks[kDpmiCallbacks];
+    uint16_t _real_stack = 0, _locked = 0; // segment and selector
+    uint32_t _locked_base = 0;
+    uint16_t _environment = 0, _psp = 0;
 };
 
 } // namespace vrtl

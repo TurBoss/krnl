@@ -25,7 +25,7 @@ void Machine::cpuid(abi::VmRun& r) const {
             memcpy(&b, "vrtl", 4);
             c = d = b;
         } else if (leaf == kTscLeaf) {
-            a = tsc_khz_;
+            a = _tsc_khz;
         }
     } else if (leaf > kMaxExtended || (leaf > kMaxLeaf && leaf < kExtended)) {
         a = b = c = d = 0;
@@ -77,8 +77,8 @@ void Machine::cpuid(abi::VmRun& r) const {
     default:
         break;
     }
-    if (leaf == 0x80000001 && !(vm_.caps().caps & abi::kVmCapNestedPaging)) d &= ~bits(20); // NX: the kernel's shadow tables have none
-    if (leaf == 0x80000001 && !(vm_.caps().caps & abi::kVmCapLong64)) d &= ~bits(11, 29);  // SYSCALL LM
+    if (leaf == 0x80000001 && !(_vm.caps().caps & abi::kVmCapNestedPaging)) d &= ~bits(20); // NX: the kernel's shadow tables have none
+    if (leaf == 0x80000001 && !(_vm.caps().caps & abi::kVmCapLong64)) d &= ~bits(11, 29);  // SYSCALL LM
     r.rax = a, r.rbx = b, r.rcx = c, r.rdx = d;
 }
 
@@ -86,25 +86,25 @@ bool Machine::msr(uint32_t index, bool read, uint64_t& v) {
     switch (index) {
     case kMsrEfer: {
         abi::VmRegs regs{};
-        if (!vm_.get_regs(regs)) return false;
+        if (!_vm.get_regs(regs)) return false;
         if (read) {
             v = regs.efer;
             return true;
         }
-        if (v & ~(kEferSce | kEferLma | (vm_.caps().caps & abi::kVmCapLong64 ? kEferLme : 0u) | (vm_.caps().caps & abi::kVmCapNestedPaging ? kEferNxe : 0u))) return false;
+        if (v & ~(kEferSce | kEferLma | (_vm.caps().caps & abi::kVmCapLong64 ? kEferLme : 0u) | (_vm.caps().caps & abi::kVmCapNestedPaging ? kEferNxe : 0u))) return false;
         regs.efer = (v & ~kEferLma) | (regs.efer & kEferLma);
-        return vm_.set_regs(regs);
+        return _vm.set_regs(regs);
     }
     case kMsrTsc:
         if (read) v = rdtsc();
         return true;
     case kMsrApicBase: // no local APIC
-        if (read) v = apic_base_;
-        else apic_base_ = 0;
+        if (read) v = _apic_base;
+        else _apic_base = 0;
         return true;
     case kMsrMiscEnable:
-        if (read) v = misc_enable_;
-        else misc_enable_ = v;
+        if (read) v = _misc_enable;
+        else _misc_enable = v;
         return true;
     default:
         return false;

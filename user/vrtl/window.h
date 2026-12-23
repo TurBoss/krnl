@@ -16,10 +16,10 @@ namespace vrtl {
 class Window : public Screen {
 public:
     // With text also the text modes are shown.
-    Window(abi::IoRing& ring, const char* title, bool text) : ring_(ring), drm_(ring), page_(ring), title_(title), text_(text) {}
+    Window(abi::IoRing& ring, const char* title, bool text) : _ring(ring), _drm(ring), _page(ring), _title(title), _text(text) {}
     ~Window();
 
-    bool shows(const Vga& vga) const override { return !failed_ && (text_ || vga.graphics()); }
+    bool shows(const Vga& vga) const override { return !_failed && (_text || vga.graphics()); }
     void frame(Machine& machine, uint64_t now) override;
 
 private:
@@ -32,15 +32,15 @@ private:
     void keys(Machine& machine);
     int32_t request(abi::WmOp op, int32_t pass_fd = -1);
 
-    abi::IoRing& ring_;
-    usr::Drm2d drm_;
-    usr::SharedPage page_; // for events
-    const char* title_;
-    bool text_, failed_ = false, fresh_ = false;
-    int32_t session_ = -1;
-    uint32_t window_ = 0, surface_ = 0, width_ = 0, height_ = 0;
-    Picture picture_{};
-    std::vector<uint32_t> shown_{}, scaled_{};
+    abi::IoRing& _ring;
+    usr::Drm2d _drm;
+    usr::SharedPage _page; // for events
+    const char* _title;
+    bool _text, _failed = false, _fresh = false;
+    int32_t _session = -1;
+    uint32_t _window = 0, _surface = 0, _width = 0, _height = 0;
+    Picture _picture{};
+    std::vector<uint32_t> _shown{}, _scaled{};
 };
 
 } // namespace vrtl

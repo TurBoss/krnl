@@ -16,23 +16,23 @@ namespace vrtl {
 class Ps2 {
 public:
     void io(uint16_t port, bool in, uint8_t& v);
-    bool irq() const { return (status_ & (hw::kPs2StatOutFull | hw::kPs2StatAux)) == hw::kPs2StatOutFull && (config_ & hw::kPs2ConfigKbdIrq); }
-    bool aux_irq() const { return (status_ & hw::kPs2StatOutFull) && (status_ & hw::kPs2StatAux) && (config_ & hw::kPs2ConfigAuxIrq); }
-    bool reset() const { return reset_; }
-    void enable() { config_ = hw::kPs2ConfigKbdIrq | hw::kPs2ConfigTranslate; } // as a BIOS does
+    bool irq() const { return (_status & (hw::kPs2StatOutFull | hw::kPs2StatAux)) == hw::kPs2StatOutFull && (_config & hw::kPs2ConfigKbdIrq); }
+    bool aux_irq() const { return (_status & hw::kPs2StatOutFull) && (_status & hw::kPs2StatAux) && (_config & hw::kPs2ConfigAuxIrq); }
+    bool reset() const { return _reset; }
+    void enable() { _config = hw::kPs2ConfigKbdIrq | hw::kPs2ConfigTranslate; } // as a BIOS does
 
-    void key(uint8_t scan) { keys_.push(scan); } // of set 1, with bit 7 for the release
-    size_t keys() const { return keys_.size() - next_; } // not yet moved
+    void key(uint8_t scan) { _keys.push(scan); } // of set 1, with bit 7 for the release
+    size_t keys() const { return _keys.size() - _next; } // not yet moved
     void next_key(); // moves one to the output, if it is free
 
 private:
     void answer(uint8_t v, uint8_t status = 0);
 
     static constexpr uint8_t kIdle = hw::kPs2StatSystem | hw::kPs2StatUnlocked;
-    uint8_t status_ = kIdle, config_ = 0, data_ = 0, command_ = 0; // command_ waits for its data byte
-    bool reset_ = false;
-    usr::Vec<uint8_t> keys_;
-    size_t next_ = 0;
+    uint8_t _status = kIdle, _config = 0, _data = 0, _command = 0; // _command waits for its data byte
+    bool _reset = false;
+    usr::Vec<uint8_t> _keys;
+    size_t _next = 0;
 };
 
 } // namespace vrtl

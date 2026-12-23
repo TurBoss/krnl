@@ -43,6 +43,7 @@ Every component (kernel, HAL, servers, libraries and all drivers, including GPU 
   uint64_t bytes = 0;
   ```
 - **American English in API names** (maintainer, 2026-12-23): types, functions, constants, fields and options are spelled `color`, `gray`, `center`, `initialize`, not `colour`, `grey`, `centre`, `initialise`.
+- **Private members** (maintainer, 2026-12-23): where a data member needs a mark to tell it from locals, parameters and its accessor, it is a leading `_` and a lower-case letter: `_caps` with `caps()`, not `caps_`. Public fields of plain structs have none. The C++ standard reserves such names only in the global namespace, so globals and macros never start with `_`. Older code with a trailing `_` (`kern/`, `hal/`, drivers) changes when its owner works on it.
 - **Indentation**: 4 spaces, no tabs (except Makefiles).
 - **Braces & control flow**: K&R opening braces on the same line; single-line `if (...) return ...;` / `break;` / `continue;` allowed for concise guards.
 - **Kernel command line**: read it with `usr::cmdline_has()` (`user/common/cmdline.h`), not a private `/proc/cmdline` parser. Still open-coded, for their owners to move: `blk/drivers/nvme/driver.cc` (`cmdline_has_token`), `net/drivers/atl1c/driver.cc`, `net/drivers/probe.cc`.

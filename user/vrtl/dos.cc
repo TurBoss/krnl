@@ -20,38 +20,38 @@ using namespace hw;
 
 bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
     install(machine);
-    if (Dpmi::wanted(vm_.caps())) dpmi_.install(machine), extended_ = false;
-    vm_.put(linear(kFirstBlock, 0), Mcb{'M', kSystem, static_cast<uint16_t>(kProgramArea - kFirstBlock - 1u), {}, {}});
-    vm_.put(linear(kProgramArea, 0), Mcb{'Z', 0, static_cast<uint16_t>(kMemoryTop - kProgramArea - 1u), {}, {}});
-    vm_.put(linear(kDosData, kLists - 2u), kFirstBlock);
+    if (Dpmi::wanted(_vm.caps())) _dpmi.install(machine), _extended = false;
+    _vm.put(linear(kFirstBlock, 0), Mcb{'M', kSystem, static_cast<uint16_t>(kProgramArea - kFirstBlock - 1u), {}, {}});
+    _vm.put(linear(kProgramArea, 0), Mcb{'Z', 0, static_cast<uint16_t>(kMemoryTop - kProgramArea - 1u), {}, {}});
+    _vm.put(linear(kDosData, kLists - 2u), kFirstBlock);
     install_country();
 
-    files_.resize(3);
-    files_[0] = {File::kConsole, -1, 2, {}};
-    files_[1] = {File::kNull, -1, 2, {}};
-    files_[2] = {File::kConsole, 2, 1, {}};
+    _files.resize(3);
+    _files[0] = {File::kConsole, -1, 2, {}};
+    _files[1] = {File::kNull, -1, 2, {}};
+    _files[2] = {File::kConsole, 2, 1, {}};
     std::string tail;
     for (int i = 0; i < argc; ++i) tail += ' ', tail += argv[i];
     abi::VmRegs regs{};
-    if (!vm_.get_regs(regs)) return false;
-    machine_ = &machine, g_ = &regs;
+    if (!_vm.get_regs(regs)) return false;
+    _machine = &machine, _g = &regs;
     const uint16_t error = execute(path, 0, tail, true, 0);
     if (error) {
         fprintf(stderr, "vrtl: cannot start %s: %s\n", path, error == kNoMemory ? "it needs more memory" : error == kBadFormat ? "it is no DOS program" : "no such file");
         return false;
     }
-    return vm_.set_regs(regs);
+    return _vm.set_regs(regs);
 }
 
 std::string Dos::text(uint32_t at, char end) const {
     std::string s;
-    for (char c; vm_.at(at, 1) && (c = vm_.get<char>(at)) != end && s.size() < 0x10000u; ++at) s += c;
+    for (char c; _vm.at(at, 1) && (c = _vm.get<char>(at)) != end && s.size() < 0x10000u; ++at) s += c;
     return s;
 }
 
 void Dos::fail(uint16_t error) {
-    last_error_ = error;
-    set16(g_->rax, error);
+    _last_error = error;
+    set16(_g->rax, error);
     set_flag(kEflagsCf, true);
 }
 
@@ -62,27 +62,27 @@ void Dos::dos(uint32_t vector) {
     case 0x00:
     case 0x02:
     case 0x06: {
-        const uint32_t sp = linear(g_->ss.selector, g_->rsp);
-        console_.flush();
-        fprintf(stderr, "\r\nvrtl: %s at %04X:%04X\r\n", vector == 6 ? "invalid instruction" : vector ? "floating-point error" : "division error", vm_.get<uint16_t>(sp + 2u), vm_.get<uint16_t>(sp));
+        const uint32_t sp = linear(_g->ss.selector, _g->rsp);
+        _console.flush();
+        fprintf(stderr, "\r\nvrtl: %s at %04X:%04X\r\n", vector == 6 ? "invalid instruction" : vector ? "floating-point error" : "division error", _vm.get<uint16_t>(sp + 2u), _vm.get<uint16_t>(sp));
         return end(255, 2);
     }
     case 0x20: return end(0, 0);
     case 0x21: return remember(), int21();
     case 0x23: return end(0, 1);
-    case 0x24: return set_low(g_->rax, 3); // fail
-    case 0x27: return end(0, 3, static_cast<uint32_t>((g_->rdx & 0xFFFFu) + 15u) / 16u);
+    case 0x24: return set_low(_g->rax, 3); // fail
+    case 0x27: return end(0, 3, static_cast<uint32_t>((_g->rdx & 0xFFFFu) + 15u) / 16u);
     case 0x29: return put_char(al());
     case 0x2F:
-        if ((g_->rax & 0xFFFFu) == 0x1687 && dpmi_.installed()) dpmi_.describe(*g_);
+        if ((_g->rax & 0xFFFFu) == 0x1687 && _dpmi.installed()) _dpmi.describe(*_g);
         return;
     default: return;
     }
 }
 
 void Dos::int21() {
-    const uint32_t ds_dx = linear(g_->ds.selector, g_->rdx);
-    const uint16_t bx = static_cast<uint16_t>(g_->rbx), cx = static_cast<uint16_t>(g_->rcx), dx = static_cast<uint16_t>(g_->rdx);
+    const uint32_t ds_dx = linear(_g->ds.selector, _g->rdx);
+    const uint16_t bx = static_cast<uint16_t>(_g->rbx), cx = static_cast<uint16_t>(_g->rcx), dx = static_cast<uint16_t>(_g->rdx);
     uint16_t largest = 0, handle = 0;
     switch (ah()) {
     case 0x00: return end(0, 0);
@@ -92,47 +92,47 @@ void Dos::int21() {
         uint8_t c = 0;
         if (!read_char(c)) return;
         if (ah() == 0x01) echo(c);
-        return set_low(g_->rax, c);
+        return set_low(_g->rax, c);
     }
-    case 0x02: return put_char(static_cast<uint8_t>(dx)), set_low(g_->rax, dx);
+    case 0x02: return put_char(static_cast<uint8_t>(dx)), set_low(_g->rax, dx);
     case 0x06: {
-        if (static_cast<uint8_t>(dx) != 0xFF) return put_char(static_cast<uint8_t>(dx)), set_low(g_->rax, dx);
+        if (static_cast<uint8_t>(dx) != 0xFF) return put_char(static_cast<uint8_t>(dx)), set_low(_g->rax, dx);
         uint16_t code = 0;
-        const bool any = !console_.is_terminal() || input_at_ < input_.size() || key(false, code);
+        const bool any = !_console.is_terminal() || _input_at < _input.size() || key(false, code);
         uint8_t c = 0;
         if (any && !read_char(c)) return;
-        set_low(g_->rax, c);
+        set_low(_g->rax, c);
         return set_flag(kEflagsZf, !any);
     }
     case 0x09:
         for (const char c : text(ds_dx, '$')) put_char(static_cast<uint8_t>(c));
-        return set_low(g_->rax, '$');
+        return set_low(_g->rax, '$');
     case 0x0A: return read_line();
     case 0x0B: {
         uint16_t code = 0;
-        return set_low(g_->rax, !console_.is_terminal() || input_at_ < input_.size() || key(false, code) ? 0xFF : 0);
+        return set_low(_g->rax, !_console.is_terminal() || _input_at < _input.size() || key(false, code) ? 0xFF : 0);
     }
     case 0x0C: { // empties the buffer, then one of the inputs
         const uint8_t next = al();
         uint16_t code = 0;
-        while (console_.is_terminal() && key(true, code)) {}
-        input_.clear(), input_at_ = 0;
+        while (_console.is_terminal() && key(true, code)) {}
+        _input.clear(), _input_at = 0;
         if (next != 0x01 && next != 0x06 && next != 0x07 && next != 0x08 && next != 0x0A) return;
-        set_high(g_->rax, next); // waiting comes back as this function
+        set_high(_g->rax, next); // waiting comes back as this function
         return int21();
     }
     case 0x0D: return;
-    case 0x0E: return set_low(g_->rax, 3); // drives
-    case 0x19: return set_low(g_->rax, 2); // C
+    case 0x0E: return set_low(_g->rax, 3); // drives
+    case 0x19: return set_low(_g->rax, 2); // C
     case 0x1A:
-        dta_[0] = g_->ds.selector, dta_[1] = dx;
+        _dta[0] = _g->ds.selector, _dta[1] = dx;
         return;
     case 0x25: {
-        const uint16_t to[2] = {dx, g_->ds.selector};
-        vm_.put(al() * 4u, to);
+        const uint16_t to[2] = {dx, _g->ds.selector};
+        _vm.put(al() * 4u, to);
         return;
     }
-    case 0x26: return make_psp(dx, psp_, vm_.get<uint16_t>(linear(psp_, kPspTop)));
+    case 0x26: return make_psp(dx, _psp, _vm.get<uint16_t>(linear(_psp, kPspTop)));
     case 0x29: return parse_name();
     case 0x2A:
     case 0x2C: {
@@ -141,78 +141,78 @@ void Dos::int21() {
         tm t{};
         localtime_r(&now.tv_sec, &t);
         if (ah() == 0x2A) {
-            set16(g_->rcx, static_cast<uint32_t>(t.tm_year + 1900));
-            set16(g_->rdx, static_cast<uint32_t>((t.tm_mon + 1) << 8 | t.tm_mday));
-            return set_low(g_->rax, static_cast<uint32_t>(t.tm_wday));
+            set16(_g->rcx, static_cast<uint32_t>(t.tm_year + 1900));
+            set16(_g->rdx, static_cast<uint32_t>((t.tm_mon + 1) << 8 | t.tm_mday));
+            return set_low(_g->rax, static_cast<uint32_t>(t.tm_wday));
         }
-        set16(g_->rcx, static_cast<uint32_t>(t.tm_hour << 8 | t.tm_min));
-        return set16(g_->rdx, static_cast<uint32_t>(t.tm_sec << 8 | now.tv_nsec / 10'000'000));
+        set16(_g->rcx, static_cast<uint32_t>(t.tm_hour << 8 | t.tm_min));
+        return set16(_g->rdx, static_cast<uint32_t>(t.tm_sec << 8 | now.tv_nsec / 10'000'000));
     }
     case 0x2B:
-    case 0x2D: return set_low(g_->rax, 0xFF); // the clock is the host's
+    case 0x2D: return set_low(_g->rax, 0xFF); // the clock is the host's
     case 0x2E: return;
-    case 0x2F: return set_seg(g_->es, dta_[0]), set16(g_->rbx, dta_[1]);
-    case 0x30: return set16(g_->rax, 0x0005), set16(g_->rbx, 0), set16(g_->rcx, 0); // DOS 5.0
+    case 0x2F: return set_seg(_g->es, _dta[0]), set16(_g->rbx, _dta[1]);
+    case 0x30: return set16(_g->rax, 0x0005), set16(_g->rbx, 0), set16(_g->rcx, 0); // DOS 5.0
     case 0x31: return end(al(), 3, dx > 6u ? dx : 6u);
     case 0x33:
-        if (al() == 0x00) set_low(g_->rdx, 0);
-        if (al() == 0x05) set_low(g_->rdx, 3); // boot drive
-        if (al() == 0x06) set16(g_->rbx, 0x0005), set16(g_->rdx, 0);
+        if (al() == 0x00) set_low(_g->rdx, 0);
+        if (al() == 0x05) set_low(_g->rdx, 3); // boot drive
+        if (al() == 0x06) set16(_g->rbx, 0x0005), set16(_g->rdx, 0);
         return;
-    case 0x34: return set_seg(g_->es, kDosData), set16(g_->rbx, kInDos);
-    case 0x35: return set_seg(g_->es, vm_.get<uint16_t>(al() * 4u + 2u)), set16(g_->rbx, vm_.get<uint16_t>(al() * 4u));
+    case 0x34: return set_seg(_g->es, kDosData), set16(_g->rbx, kInDos);
+    case 0x35: return set_seg(_g->es, _vm.get<uint16_t>(al() * 4u + 2u)), set16(_g->rbx, _vm.get<uint16_t>(al() * 4u));
     case 0x36: // 32 KiB clusters, 1 GiB free of 2 GiB: what DOS can tell
-        return set16(g_->rax, 64), set16(g_->rbx, 0x7FFF), set16(g_->rcx, 512), set16(g_->rdx, 0xFFFE);
+        return set16(_g->rax, 64), set16(_g->rbx, 0x7FFF), set16(_g->rcx, 512), set16(_g->rdx, 0xFFFE);
     case 0x37:
-        if (al() == 0) set_low(g_->rdx, '/');
-        return set_low(g_->rax, 0);
+        if (al() == 0) set_low(_g->rdx, '/');
+        return set_low(_g->rax, 0);
     case 0x38:
         if (dx == 0xFFFF) return set_flag(kEflagsCf, false);
-        memcpy(vm_.at(ds_dx, kCountryBytes), vm_.at(linear(kDosData, kCountry), kCountryBytes), kCountryBytes);
-        set16(g_->rbx, 1);
+        memcpy(_vm.at(ds_dx, kCountryBytes), _vm.at(linear(kDosData, kCountry), kCountryBytes), kCountryBytes);
+        set16(_g->rbx, 1);
         return result(1);
     case 0x48: {
-        const uint16_t segment = allocate(bx, psp_, largest);
+        const uint16_t segment = allocate(bx, _psp, largest);
         if (segment) return result(segment);
-        set16(g_->rbx, largest);
+        set16(_g->rbx, largest);
         return fail(kNoMemory);
     }
-    case 0x49: return answer(release(g_->es.selector));
+    case 0x49: return answer(release(_g->es.selector));
     case 0x4A: {
-        const uint16_t error = resize(g_->es.selector, bx, largest);
-        if (error) set16(g_->rbx, largest);
+        const uint16_t error = resize(_g->es.selector, bx, largest);
+        if (error) set16(_g->rbx, largest);
         return answer(error);
     }
     case 0x4B: {
-        const uint32_t block = linear(g_->es.selector, bx);
+        const uint32_t block = linear(_g->es.selector, bx);
         const std::string path = text(ds_dx);
-        if (al() == 3) return answer(overlay(path, vm_.get<uint16_t>(block), vm_.get<uint16_t>(block + 2u)));
+        if (al() == 3) return answer(overlay(path, _vm.get<uint16_t>(block), _vm.get<uint16_t>(block + 2u)));
         if (al() > 1) return fail(kBadFunction);
-        const uint32_t tail = linear(vm_.get<uint16_t>(block + 4u), vm_.get<uint16_t>(block + 2u));
+        const uint32_t tail = linear(_vm.get<uint16_t>(block + 4u), _vm.get<uint16_t>(block + 2u));
         std::string arguments;
-        for (uint32_t i = 0, n = vm_.get<uint8_t>(tail); i < n; ++i) arguments += vm_.get<char>(tail + 1u + i);
-        const uint32_t names[2] = {vm_.get<uint32_t>(block + 6u), vm_.get<uint32_t>(block + 10u)};
-        if (const uint16_t error = execute(path, vm_.get<uint16_t>(block), arguments, al() == 0, block)) return fail(error);
+        for (uint32_t i = 0, n = _vm.get<uint8_t>(tail); i < n; ++i) arguments += _vm.get<char>(tail + 1u + i);
+        const uint32_t names[2] = {_vm.get<uint32_t>(block + 6u), _vm.get<uint32_t>(block + 10u)};
+        if (const uint16_t error = execute(path, _vm.get<uint16_t>(block), arguments, al() == 0, block)) return fail(error);
         for (uint32_t i = 0; i < 2; ++i) { // the file names of its first arguments
-            const uint8_t* from = vm_.at(linear(static_cast<uint16_t>(names[i] >> 16), names[i]), 16);
-            if (from) memcpy(vm_.at(linear(psp_, 0x5Cu + i * 16u), 16), from, 16);
+            const uint8_t* from = _vm.at(linear(static_cast<uint16_t>(names[i] >> 16), names[i]), 16);
+            if (from) memcpy(_vm.at(linear(_psp, 0x5Cu + i * 16u), 16), from, 16);
         }
         return al() == 1 ? set_flag(kEflagsCf, false) : void();
     }
     case 0x4C: return end(al(), 0);
-    case 0x4D: return result(child_code_), void(child_code_ = 0);
-    case 0x50: psp_ = bx; return;
+    case 0x4D: return result(_child_code), void(_child_code = 0);
+    case 0x50: _psp = bx; return;
     case 0x51:
-    case 0x62: return set16(g_->rbx, psp_);
-    case 0x52: return set_seg(g_->es, kDosData), set16(g_->rbx, kLists);
+    case 0x62: return set16(_g->rbx, _psp);
+    case 0x52: return set_seg(_g->es, kDosData), set16(_g->rbx, kLists);
     case 0x58:
-        if (al() == 0) return result(strategy_);
-        if (al() == 1) return strategy_ = bx, set_flag(kEflagsCf, false);
+        if (al() == 0) return result(_strategy);
+        if (al() == 1) return _strategy = bx, set_flag(kEflagsCf, false);
         return al() == 2 ? result(0) : fail(kBadFunction); // no upper memory
     case 0x59:
-        set16(g_->rax, last_error_);
-        set16(g_->rbx, last_error_ == kNoFile || last_error_ == kNoPath ? 0x0803 : 0x0D04); // not found: ask again; unknown: give up
-        return set16(g_->rcx, 0x0200);
+        set16(_g->rax, _last_error);
+        set16(_g->rbx, _last_error == kNoFile || _last_error == kNoPath ? 0x0803 : 0x0D04); // not found: ask again; unknown: give up
+        return set16(_g->rcx, 0x0200);
     case 0x39:
     case 0x3A:
     case 0x3B:
@@ -224,7 +224,7 @@ void Dos::int21() {
             if (const uint16_t error = host_path(name, path)) return fail(error == kNoFile ? kNoPath : error);
             struct stat st{};
             if (stat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return fail(kNoPath);
-            canonical(name, directory_);
+            canonical(name, _directory);
             return set_flag(kEflagsCf, false);
         }
         if (const uint16_t error = host_path(name, path, ah() == 0x39)) return fail(error);
@@ -232,12 +232,12 @@ void Dos::int21() {
             struct stat st{};
             if (stat(path.c_str(), &st) != 0) return fail(dos_error());
             const uint16_t attributes = static_cast<uint16_t>((S_ISDIR(st.st_mode) ? 0x10u : 0x20u) | (st.st_mode & 0200u ? 0u : 1u));
-            if (al() == 0) return set16(g_->rcx, attributes), result(attributes);
+            if (al() == 0) return set16(_g->rcx, attributes), result(attributes);
             const mode_t mode = cx & 1u ? st.st_mode & ~0222u : st.st_mode | 0200u;
             return answer(mode == st.st_mode || chmod(path.c_str(), mode & 07777u) == 0 ? kOk : dos_error());
         }
         if (ah() == 0x56) {
-            if (const uint16_t error = host_path(text(linear(g_->es.selector, g_->rdi)), to, true)) return fail(error);
+            if (const uint16_t error = host_path(text(linear(_g->es.selector, _g->rdi)), to, true)) return fail(error);
             if (access(to.c_str(), F_OK) == 0) return fail(kDenied);
             return answer(rename(path.c_str(), to.c_str()) == 0 ? kOk : dos_error());
         }
@@ -264,7 +264,7 @@ void Dos::int21() {
             error = open_file(name, 2, O_CREAT | O_EXCL, handle);
         }
         if (error) return fail(error);
-        memcpy(vm_.at(ds_dx, name.size() + 1u), name.c_str(), name.size() + 1u);
+        memcpy(_vm.at(ds_dx, name.size() + 1u), name.c_str(), name.size() + 1u);
         return result(handle);
     }
     case 0x3D: {
@@ -285,33 +285,33 @@ void Dos::int21() {
             at = lseek(f->fd, al() ? static_cast<off_t>(static_cast<int32_t>(offset)) : static_cast<off_t>(offset), al() == 0 ? SEEK_SET : al() == 1 ? SEEK_CUR : SEEK_END);
             if (at < 0) return fail(kBadFunction);
         }
-        set16(g_->rdx, static_cast<uint32_t>(at) >> 16);
+        set16(_g->rdx, static_cast<uint32_t>(at) >> 16);
         return result(static_cast<uint16_t>(at));
     }
     case 0x44: return device_control();
     case 0x45: {
         uint32_t at = 0;
         if (!file(bx)) return fail(kBadHandle);
-        jft(psp_, at);
-        const uint8_t index = vm_.get<uint8_t>(at + bx);
+        jft(_psp, at);
+        const uint8_t index = _vm.get<uint8_t>(at + bx);
         const uint16_t error = new_handle(index, handle);
         if (error) return fail(error);
-        ++files_[index].refs;
+        ++_files[index].refs;
         return result(handle);
     }
     case 0x46: {
         uint32_t at = 0;
-        if (!file(bx) || cx >= jft(psp_, at)) return fail(kBadHandle);
-        const uint8_t index = vm_.get<uint8_t>(at + bx);
+        if (!file(bx) || cx >= jft(_psp, at)) return fail(kBadHandle);
+        const uint8_t index = _vm.get<uint8_t>(at + bx);
         if (cx == bx) return set_flag(kEflagsCf, false);
-        ++files_[index].refs;
+        ++_files[index].refs;
         close_handle(cx);
-        vm_.put(at + cx, index);
+        _vm.put(at + cx, index);
         return set_flag(kEflagsCf, false);
     }
     case 0x47:
         if (static_cast<uint8_t>(dx) != 0 && static_cast<uint8_t>(dx) != 3) return fail(kBadDrive);
-        memcpy(vm_.at(linear(g_->ds.selector, g_->rsi), directory_.size()), directory_.c_str() + 1, directory_.size());
+        memcpy(_vm.at(linear(_g->ds.selector, _g->rsi), _directory.size()), _directory.c_str() + 1, _directory.size());
         return result(0x0100);
     case 0x4E: return answer(find(true));
     case 0x4F: return answer(find(false));
@@ -319,18 +319,18 @@ void Dos::int21() {
     case 0x5C: return set_flag(kEflagsCf, false); // nobody else is here to lock out
     case 0x60: {
         std::string name;
-        if (!canonical(text(linear(g_->ds.selector, g_->rsi)), name)) return fail(kNoPath);
+        if (!canonical(text(linear(_g->ds.selector, _g->rsi)), name)) return fail(kNoPath);
         name = "C:" + name;
-        memcpy(vm_.at(linear(g_->es.selector, g_->rdi), name.size() + 1u), name.c_str(), name.size() + 1u);
+        memcpy(_vm.at(linear(_g->es.selector, _g->rdi), name.size() + 1u), name.c_str(), name.size() + 1u);
         return set_flag(kEflagsCf, false);
     }
     case 0x55:
-        make_psp(dx, psp_, static_cast<uint16_t>(g_->rsi));
-        psp_ = dx;
+        make_psp(dx, _psp, static_cast<uint16_t>(_g->rsi));
+        _psp = dx;
         return;
     case 0x63:
-        if (al() == 0) set_seg(g_->ds, kDosData), set16(g_->rsi, kNoLeadBytes + 2u);
-        return set_low(g_->rax, 0);
+        if (al() == 0) set_seg(_g->ds, kDosData), set16(_g->rsi, kNoLeadBytes + 2u);
+        return set_low(_g->rax, 0);
     case 0x65: return national();
     case 0x69: { // the serial number of a drive
         struct [[gnu::packed]] {
@@ -338,28 +338,28 @@ void Dos::int21() {
             uint32_t serial;
             char label[11], type[8];
         } constexpr kInfo{0, 0, {'N', 'O', ' ', 'N', 'A', 'M', 'E', ' ', ' ', ' ', ' '}, {'F', 'A', 'T', '1', '6', ' ', ' ', ' '}};
-        if (al() != 0 || !vm_.at(ds_dx, sizeof(kInfo))) return fail(kBadFunction);
-        vm_.put(ds_dx, kInfo);
+        if (al() != 0 || !_vm.at(ds_dx, sizeof(kInfo))) return fail(kBadFunction);
+        _vm.put(ds_dx, kInfo);
         return set_flag(kEflagsCf, false);
     }
     case 0x71: return fail(0x7100); // no long file names
     case 0x67: { // a larger table of handles
         uint32_t at = 0;
-        const uint16_t n = jft(psp_, at);
+        const uint16_t n = jft(_psp, at);
         if (bx <= n) return set_flag(kEflagsCf, false);
-        const uint16_t segment = allocate((bx + 15u) / 16u, psp_, largest);
+        const uint16_t segment = allocate((bx + 15u) / 16u, _psp, largest);
         if (!segment) return fail(kNoMemory);
         const uint32_t to = linear(segment, 0);
-        for (uint32_t i = 0; i < bx; ++i) vm_.put(to + i, i < n ? vm_.get<uint8_t>(at + i) : static_cast<uint8_t>(0xFF));
+        for (uint32_t i = 0; i < bx; ++i) _vm.put(to + i, i < n ? _vm.get<uint8_t>(at + i) : static_cast<uint8_t>(0xFF));
         const uint16_t table[2] = {0, segment};
-        vm_.put(linear(psp_, kPspCount), bx), vm_.put(linear(psp_, kPspTable), table);
+        _vm.put(linear(_psp, kPspCount), bx), _vm.put(linear(_psp, kPspTable), table);
         return set_flag(kEflagsCf, false);
     }
     case 0x68: return answer(file(bx) ? kOk : kBadHandle);
     default:
-        console_.flush();
+        _console.flush();
         fprintf(stderr, "\r\nvrtl: DOS function %02Xh is not implemented\r\n", ah());
-        set_low(g_->rax, 0);
+        set_low(_g->rax, 0);
         return fail(kBadFunction);
     }
 }

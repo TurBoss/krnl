@@ -41,24 +41,24 @@ class Machine {
 public:
     enum class Stop { kNone, kPowerOff, kReset, kHalted, kQuit, kError };
 
-    Machine(Vm& vm, Console& console, PciBus& pci, Firmware* firmware = nullptr, Screen* screen = nullptr) : vm_(vm), console_(console), pci_(pci), firmware_(firmware), screen_(screen) {}
+    Machine(Vm& vm, Console& console, PciBus& pci, Firmware* firmware = nullptr, Screen* screen = nullptr) : _vm(vm), _console(console), _pci(pci), _firmware(firmware), _screen(screen) {}
 
     // Runs the guest until it stops; the registers have been set.
     Stop run();
-    void stop(Stop why) { stop_ = why; }
+    void stop(Stop why) { _stop = why; }
 
-    Vm& vm() { return vm_; }
-    Ps2& ps2() { return ps2_; }
-    Vga& vga() { return vga_; }
-    bool screen_shown() const { return screen_ && screen_->shows(vga_); }
+    Vm& vm() { return _vm; }
+    Ps2& ps2() { return _ps2; }
+    Vga& vga() { return _vga; }
+    bool screen_shown() const { return _screen && _screen->shows(_vga); }
     void wait(); // HLT
-    bool stopped() const { return stop_ != Stop::kNone; }
+    bool stopped() const { return _stop != Stop::kNone; }
 
     // For the interpreter: memory of a device, or of nothing, and the ports; true if the devices' memory has changed its place
-    bool device(uint64_t gpa) const { return (window_ && gpa - Vga::kWindow < Vga::kPlane) || gpa >= vm_.ram_size(); }
-    uint8_t device_load(uint64_t gpa) { return window_ && gpa - Vga::kWindow < Vga::kPlane ? vga_.load(static_cast<uint32_t>(gpa - Vga::kWindow)) : 0xFF; }
+    bool device(uint64_t gpa) const { return (_window && gpa - Vga::kWindow < Vga::kPlane) || gpa >= _vm.ram_size(); }
+    uint8_t device_load(uint64_t gpa) { return _window && gpa - Vga::kWindow < Vga::kPlane ? _vga.load(static_cast<uint32_t>(gpa - Vga::kWindow)) : 0xFF; }
     void device_store(uint64_t gpa, uint8_t v) {
-        if (window_ && gpa - Vga::kWindow < Vga::kPlane) vga_.store(static_cast<uint32_t>(gpa - Vga::kWindow), v);
+        if (_window && gpa - Vga::kWindow < Vga::kPlane) _vga.store(static_cast<uint32_t>(gpa - Vga::kWindow), v);
     }
     bool port_io(uint16_t port, bool in, uint32_t size, uint32_t& v);
     void update_irqs(uint64_t now);
@@ -83,27 +83,27 @@ private:
     bool fault(abi::VmRun& r, uint32_t vector, uint32_t error);
     void report(const abi::VmRun& r);
 
-    Vm& vm_;
-    Console& console_;
-    PciBus& pci_;
-    Firmware* firmware_;
-    Screen* screen_;
-    Pics pics_;
-    Pit pit_;
-    Uart uart_;
-    Ps2 ps2_;
-    Rtc rtc_;
-    Vga vga_;
-    bool window_ = false; // the VGA has the memory at Vga::kWindow
-    Interpreter interpreter_{*this};
-    uint64_t until_ = 0;
-    uint8_t port92_ = 2; // A20 is open
-    usr::Vec<pollfd> fds_;
-    uint64_t next_frame_ = kNever;
-    uint64_t next_input_ = 0, input_ns_ = kInputNs;
-    uint64_t apic_base_ = 0, misc_enable_ = 0;
-    uint32_t tsc_khz_ = 0;
-    Stop stop_ = Stop::kNone;
+    Vm& _vm;
+    Console& _console;
+    PciBus& _pci;
+    Firmware* _firmware;
+    Screen* _screen;
+    Pics _pics;
+    Pit _pit;
+    Uart _uart;
+    Ps2 _ps2;
+    Rtc _rtc;
+    Vga _vga;
+    bool _window = false; // the VGA has the memory at Vga::kWindow
+    Interpreter _interpreter{*this};
+    uint64_t _until = 0;
+    uint8_t _port92 = 2; // A20 is open
+    usr::Vec<pollfd> _fds;
+    uint64_t _next_frame = kNever;
+    uint64_t _next_input = 0, _input_ns = kInputNs;
+    uint64_t _apic_base = 0, _misc_enable = 0;
+    uint32_t _tsc_khz = 0;
+    Stop _stop = Stop::kNone;
 };
 
 // Load a guest and set the registers for its entry; print why they cannot.

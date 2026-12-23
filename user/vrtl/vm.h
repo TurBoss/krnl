@@ -20,12 +20,12 @@ public:
     // Creates the VM with bytes of RAM from address 0; prints why it cannot.
     bool create(uint64_t bytes, bool user = false); // user: for a DOS program, by VM86 if the kernel has it
 
-    abi::IoRing& ring() { return ring_; } // of the process
-    const abi::VmCaps& caps() const { return caps_; }
-    uint64_t ram_size() const { return ram_size_; }
+    abi::IoRing& ring() { return _ring; } // of the process
+    const abi::VmCaps& caps() const { return _caps; }
+    uint64_t ram_size() const { return _ram_size; }
 
     // Guest memory at gpa, or nullptr if not all of it is RAM
-    uint8_t* at(uint64_t gpa, uint64_t bytes) { return bytes <= ram_size_ && gpa <= ram_size_ - bytes ? ram_ + gpa : nullptr; }
+    uint8_t* at(uint64_t gpa, uint64_t bytes) { return bytes <= _ram_size && gpa <= _ram_size - bytes ? _ram + gpa : nullptr; }
     template <class T> bool put(uint64_t gpa, const T& v) {
         uint8_t* p = at(gpa, sizeof(v));
         if (p) __builtin_memcpy(p, &v, sizeof(v));
@@ -48,12 +48,12 @@ public:
 private:
     int32_t op(abi::VmOp op, void* arg);
 
-    abi::IoRing ring_{};
-    abi::VmCaps caps_{};
-    int32_t fd_ = -1;
-    uint32_t shm_ = 0;
-    uint8_t* ram_ = nullptr;
-    uint64_t ram_size_ = 0;
+    abi::IoRing _ring{};
+    abi::VmCaps _caps{};
+    int32_t _fd = -1;
+    uint32_t _shm = 0;
+    uint8_t* _ram = nullptr;
+    uint64_t _ram_size = 0;
 };
 
 } // namespace vrtl

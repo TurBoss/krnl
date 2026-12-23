@@ -15,31 +15,31 @@ VirtioNet::VirtioNet(Vm& vm)
 void VirtioNet::notify(uint32_t which) {
     if (which == kSend) {
         bool any = false;
-        while (running() && queue(kSend).pop(vm_, chain_)) {
-            if (chain_.readable() > sizeof(VirtioNetHdr) && frame_.resize(chain_.readable() - sizeof(VirtioNetHdr))) {
-                chain_.read(sizeof(VirtioNetHdr), frame_.data(), frame_.size());
-                nat_.input(frame_.data(), frame_.size());
+        while (running() && queue(kSend).pop(_vm, _chain)) {
+            if (_chain.readable() > sizeof(VirtioNetHdr) && _frame.resize(_chain.readable() - sizeof(VirtioNetHdr))) {
+                _chain.read(sizeof(VirtioNetHdr), _frame.data(), _frame.size());
+                _nat.input(_frame.data(), _frame.size());
             }
-            complete(kSend, chain_, 0);
+            complete(kSend, _chain, 0);
             any = true;
         }
         if (any) interrupt(kSend);
     }
-    nat_.flush();
+    _nat.flush();
 }
 
 void VirtioNet::send(const uint8_t* head, size_t head_bytes, const uint8_t* data, size_t bytes) {
-    if (!running() || !queue(kReceive).pop(vm_, received_)) return;
+    if (!running() || !queue(kReceive).pop(_vm, _received)) return;
     VirtioNetHdr h{};
     if (trusts_checksums()) h.flags = kVirtioNetHdrDataValid;
     const size_t all = sizeof(h) + head_bytes + bytes;
-    const bool fits = all <= received_.writable();
+    const bool fits = all <= _received.writable();
     if (fits) {
-        received_.write(0, &h, sizeof(h));
-        received_.write(sizeof(h), head, head_bytes);
-        if (bytes) received_.write(sizeof(h) + head_bytes, data, bytes);
+        _received.write(0, &h, sizeof(h));
+        _received.write(sizeof(h), head, head_bytes);
+        if (bytes) _received.write(sizeof(h) + head_bytes, data, bytes);
     }
-    complete(kReceive, received_, fits ? all : 0);
+    complete(kReceive, _received, fits ? all : 0);
     interrupt(kReceive);
 }
 

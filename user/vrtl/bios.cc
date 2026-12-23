@@ -16,14 +16,14 @@ using namespace hw;
 static uint8_t bcd(int n) { return static_cast<uint8_t>(n / 10 << 4 | n % 10); }
 
 void Bios::install(Machine& machine) {
-    machine_ = &machine;
+    _machine = &machine;
     for (uint32_t v = 0; v < kVectors; ++v) {
         const uint8_t stub[kStub] = {0xE6, kFirmwarePort, 0xCF, 0xFB, 0xF4, 0xEB, 0xF9, 0x90}; // OUT; IRET; and to wait: STI; HLT; JMP to the OUT
-        vm_.put(linear(kRom, v * kStub), stub);
+        _vm.put(linear(kRom, v * kStub), stub);
         const bool master = v >= 0x08 && v < 0x10, slave = v >= 0x70 && v < 0x78;
         const uint32_t handler = v == 0x08 ? kTimer : v == 0x09 ? kKeyboard : v == 0x75 ? kFpu : master ? kMasterEoi : kSlaveEoi;
         const uint16_t to[2] = {static_cast<uint16_t>(master || slave ? kHandlers + handler * kHandler : v * kStub), kRom};
-        vm_.put(v * 4u, to);
+        _vm.put(v * 4u, to);
     }
     const uint8_t handlers[][kHandler] = {
         {0xE6, kFirmwarePort, 0xCD, 0x1C, 0x50, 0xB0, 0x20, 0xE6, 0x20, 0x58, 0xCF}, // OUT; INT 1Ch; PUSH AX; MOV AL,20h; OUT 20h,AL; POP AX; IRET
@@ -32,13 +32,13 @@ void Bios::install(Machine& machine) {
         {0x50, 0xB0, 0x20, 0xE6, 0xA0, 0xE6, 0x20, 0x58, 0xCF},
         {0x50, 0xB0, 0x20, 0xE6, 0xF0, 0xE6, 0xA0, 0xE6, 0x20, 0x58, 0xCD, 0x02, 0xCF}, // as an NMI
     };
-    vm_.put(linear(kRom, kHandlers), handlers);
-    memcpy(vm_.at(linear(kRom, kRomFont16), kFont16), g_font16, kFont16);
-    memcpy(vm_.at(linear(kRom, kRomFont8), kFont8), g_font8, kFont8);
+    _vm.put(linear(kRom, kHandlers), handlers);
+    memcpy(_vm.at(linear(kRom, kRomFont16), kFont16), g_font16, kFont16);
+    memcpy(_vm.at(linear(kRom, kRomFont8), kFont8), g_font8, kFont8);
     const uint16_t upper[2] = {kRomFont8 + kFont8 / 2u, kRom};
-    vm_.put(0x1F * 4u, upper);
-    vm_.put(linear(kRom, 0xFFF5), "01/01/92"); // its zero falls onto the byte before the model
-    vm_.put(linear(kRom, 0xFFFE), static_cast<uint8_t>(0xFC)); // AT
+    _vm.put(0x1F * 4u, upper);
+    _vm.put(linear(kRom, 0xFFF5), "01/01/92"); // its zero falls onto the byte before the model
+    _vm.put(linear(kRom, 0xFFFE), static_cast<uint8_t>(0xFC)); // AT
 
     set_bda(kEquipment, static_cast<uint16_t>(0x0022)); // 80 columns, a coprocessor
     set_bda(kMemory, static_cast<uint16_t>(640));
@@ -50,14 +50,14 @@ void Bios::install(Machine& machine) {
 }
 
 void Bios::set_flag(uint64_t flag, bool on) {
-    const uint32_t at = linear(g_->ss.selector, g_->rsp + 4u); // behind the return address
-    const uint16_t f = vm_.get<uint16_t>(at);
-    vm_.put(at, static_cast<uint16_t>(on ? f | flag : f & ~flag));
+    const uint32_t at = linear(_g->ss.selector, _g->rsp + 4u); // behind the return address
+    const uint16_t f = _vm.get<uint16_t>(at);
+    _vm.put(at, static_cast<uint16_t>(on ? f | flag : f & ~flag));
 }
 
 void Bios::service(Machine& machine, abi::VmRegs& regs) {
     if (regs.cs.selector != kRom) return;
-    machine_ = &machine, g_ = &regs;
+    _machine = &machine, _g = &regs;
     const uint32_t at = static_cast<uint16_t>(regs.rip);
     if (at >= kDpmiStubs) return dpmi((at - kDpmiStubs) / kDpmiStub);
     if (at >= kHandlers) {
@@ -107,53 +107,53 @@ void Bios::clock() {
     switch (ah()) {
     case 0x00: {
         const uint32_t ticks = bda<uint32_t>(kTicks);
-        set16(g_->rcx, ticks >> 16), set16(g_->rdx, ticks);
-        return set_low(g_->rax, 0);
+        set16(_g->rcx, ticks >> 16), set16(_g->rdx, ticks);
+        return set_low(_g->rax, 0);
     }
-    case 0x01: return set_bda(kTicks, static_cast<uint32_t>(g_->rcx << 16) | static_cast<uint16_t>(g_->rdx));
-    case 0x02: return set16(g_->rcx, static_cast<uint32_t>(bcd(t.tm_hour) << 8 | bcd(t.tm_min))), set16(g_->rdx, static_cast<uint32_t>(bcd(t.tm_sec) << 8));
-    case 0x04: return set16(g_->rcx, static_cast<uint32_t>(bcd(19 + t.tm_year / 100) << 8 | bcd(t.tm_year % 100))), set16(g_->rdx, static_cast<uint32_t>(bcd(t.tm_mon + 1) << 8 | bcd(t.tm_mday)));
+    case 0x01: return set_bda(kTicks, static_cast<uint32_t>(_g->rcx << 16) | static_cast<uint16_t>(_g->rdx));
+    case 0x02: return set16(_g->rcx, static_cast<uint32_t>(bcd(t.tm_hour) << 8 | bcd(t.tm_min))), set16(_g->rdx, static_cast<uint32_t>(bcd(t.tm_sec) << 8));
+    case 0x04: return set16(_g->rcx, static_cast<uint32_t>(bcd(19 + t.tm_year / 100) << 8 | bcd(t.tm_year % 100))), set16(_g->rdx, static_cast<uint32_t>(bcd(t.tm_mon + 1) << 8 | bcd(t.tm_mday)));
     default: return set_flag(kEflagsCf, true);
     }
 }
 
 // INT 15h, AH=87h: words between any addresses, by the descriptors at ES:SI
 void Bios::move_block() {
-    const uint32_t gdt = linear(g_->es.selector, g_->rsi), n = static_cast<uint16_t>(g_->rcx) * 2u;
-    auto base = [&](uint32_t at) { return (vm_.get<uint32_t>(at + 2u) & 0xFFFFFFu) | static_cast<uint32_t>(vm_.get<uint8_t>(at + 7u)) << 24; };
-    const uint8_t* from = vm_.at(base(gdt + 0x10u), n);
-    uint8_t* to = vm_.at(base(gdt + 0x18u), n);
+    const uint32_t gdt = linear(_g->es.selector, _g->rsi), n = static_cast<uint16_t>(_g->rcx) * 2u;
+    auto base = [&](uint32_t at) { return (_vm.get<uint32_t>(at + 2u) & 0xFFFFFFu) | static_cast<uint32_t>(_vm.get<uint8_t>(at + 7u)) << 24; };
+    const uint8_t* from = _vm.at(base(gdt + 0x10u), n);
+    uint8_t* to = _vm.at(base(gdt + 0x18u), n);
     if (from && to) memmove(to, from, n);
-    set_high(g_->rax, from && to ? 0 : 1);
+    set_high(_g->rax, from && to ? 0 : 1);
     set_flag(kEflagsCf, !from || !to);
 }
 
 void Bios::system() {
-    const uint64_t above = extended_ && vm_.ram_size() > 0x100000u ? (vm_.ram_size() - 0x100000u) >> 10 : 0; // KiB
+    const uint64_t above = _extended && _vm.ram_size() > 0x100000u ? (_vm.ram_size() - 0x100000u) >> 10 : 0; // KiB
     switch (ah()) {
     case 0x24: // A20 is always open
-        if (al() == 2) set_low(g_->rax, 1);
-        if (al() == 3) set16(g_->rbx, 3);
-        set_high(g_->rax, 0);
+        if (al() == 2) set_low(_g->rax, 1);
+        if (al() == 3) set16(_g->rbx, 3);
+        set_high(_g->rax, 0);
         return set_flag(kEflagsCf, false);
     case 0x86: {
         const uint64_t now = now_ns();
-        if (!wait_until_) wait_until_ = now + ((g_->rcx & 0xFFFFu) << 16 | (g_->rdx & 0xFFFFu)) * 1000u;
-        if (now < wait_until_) return again();
-        wait_until_ = 0;
+        if (!_wait_until) _wait_until = now + ((_g->rcx & 0xFFFFu) << 16 | (_g->rdx & 0xFFFFu)) * 1000u;
+        if (now < _wait_until) return again();
+        _wait_until = 0;
         return set_flag(kEflagsCf, false);
     }
     case 0x87: return move_block();
-    case 0x88: return set16(g_->rax, static_cast<uint32_t>(above < 0xFC00u ? above : 0xFC00u)), set_flag(kEflagsCf, false);
+    case 0x88: return set16(_g->rax, static_cast<uint32_t>(above < 0xFC00u ? above : 0xFC00u)), set_flag(kEflagsCf, false);
     case 0xE8:
         if (al() == 0x01) {
             const uint32_t low = static_cast<uint32_t>(above < 0x3C00u ? above : 0x3C00u), high = static_cast<uint32_t>((above - low) >> 6); // up to 16 MiB in KiB, the rest in 64 KiB
-            set16(g_->rax, low), set16(g_->rcx, low), set16(g_->rbx, high), set16(g_->rdx, high);
+            set16(_g->rax, low), set16(_g->rcx, low), set16(_g->rbx, high), set16(_g->rdx, high);
             return set_flag(kEflagsCf, false);
         }
         [[fallthrough]];
     default:
-        set_high(g_->rax, 0x86); // no such function
+        set_high(_g->rax, 0x86); // no such function
         return set_flag(kEflagsCf, true);
     }
 }

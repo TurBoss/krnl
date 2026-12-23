@@ -67,16 +67,16 @@ bool Pit::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     if (port == kPort61) {
         if (in) {
             const bool refresh = now / 15'000u % 2u;
-            v = static_cast<uint8_t>((port61_ & (kPort61Gate2 | kPort61Speaker)) | (refresh ? kPort61Refresh : 0u) | (channels_[2].out(now) ? kPort61Out2 : 0u));
+            v = static_cast<uint8_t>((_port61 & (kPort61Gate2 | kPort61Speaker)) | (refresh ? kPort61Refresh : 0u) | (_channels[2].out(now) ? kPort61Out2 : 0u));
         } else {
-            port61_ = v;
-            channels_[2].set_gate(v & kPort61Gate2, now);
+            _port61 = v;
+            _channels[2].set_gate(v & kPort61Gate2, now);
         }
         return true;
     }
     if (port < kPitCh0 || port > kPitCmd) return false;
     if (port != kPitCmd) {
-        Channel& c = channels_[port - kPitCh0];
+        Channel& c = _channels[port - kPitCh0];
         if (in) v = c.read(now);
         else c.write(v, now);
         return true;
@@ -87,12 +87,12 @@ bool Pit::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     }
     if ((v & kPitReadBack) == kPitReadBack) {
         for (uint32_t i = 0; i < 3; ++i) {
-            Channel& c = channels_[i];
+            Channel& c = _channels[i];
             if ((v & (2u << i)) && !(v & 0x20u) && !c.latched) c.latch = c.count(now), c.latched = true;
         }
         return true;
     }
-    Channel& c = channels_[v >> 6];
+    Channel& c = _channels[v >> 6];
     if ((v & kPitLowHigh) == kPitLatch) {
         if (!c.latched) c.latch = c.count(now), c.latched = true;
         return true;
@@ -106,7 +106,7 @@ bool Pit::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
 }
 
 bool Pit::irq_due(uint64_t now) {
-    Channel& c = channels_[0];
+    Channel& c = _channels[0];
     if (now < c.due) return false;
     if (c.mode != 2 && c.mode != 3) {
         c.due = kNever;

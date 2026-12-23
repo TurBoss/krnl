@@ -61,21 +61,21 @@ void Dpmi::int31(abi::VmRegs& g) {
 uint16_t Dpmi::vectors(abi::VmRegs& g) {
     const uint32_t which = g.rbx & 0xFFu, function = g.rax & 0xFFu;
     if (function < 2) {
-        uint16_t v[2] = {vm_.get<uint16_t>(which * 4u), vm_.get<uint16_t>(which * 4u + 2u)};
+        uint16_t v[2] = {_vm.get<uint16_t>(which * 4u), _vm.get<uint16_t>(which * 4u + 2u)};
         if (function == 0) return low(g.rcx, v[1]), low(g.rdx, v[0]), uint16_t{0};
         v[0] = static_cast<uint16_t>(g.rdx), v[1] = static_cast<uint16_t>(g.rcx);
-        vm_.put(which * 4u, v);
+        _vm.put(which * 4u, v);
         return 0;
     }
-    if (function > 5 || (function < 4 && which >= std::size(exceptions_))) return function > 5 ? kUnsupported : kBadValue;
-    Address& a = function < 4 ? exceptions_[which] : vectors_[which];
+    if (function > 5 || (function < 4 && which >= std::size(_exceptions))) return function > 5 ? kUnsupported : kBadValue;
+    Address& a = function < 4 ? _exceptions[which] : _vectors[which];
     if (function & 1u) {
         if (!descriptor(static_cast<uint32_t>(g.rcx))) return 0x8022;
         a = {static_cast<uint16_t>(g.rcx), reach(g.rdx)};
         return 0;
     }
     low(g.rcx, a.selector);
-    if (wide_) g.rdx = a.offset;
+    if (_wide) g.rdx = a.offset;
     else low(g.rdx, a.offset);
     return 0;
 }
@@ -83,11 +83,11 @@ uint16_t Dpmi::vectors(abi::VmRegs& g) {
 // Functions 0303h to 0306h
 uint16_t Dpmi::translate(abi::VmRegs& g) {
     auto real = [](uint32_t index) { return static_cast<uint16_t>(kDpmiStubs + index * kDpmiStub); };
-    auto index_register = [&](uint64_t& r, uint32_t v) { wide_ ? void(r = v) : low(r, v); };
+    auto index_register = [&](uint64_t& r, uint32_t v) { _wide ? void(r = v) : low(r, v); };
     switch (g.rax & 0xFFu) {
     case 0x03:
         for (uint32_t i = 0; i < kDpmiCallbacks; ++i) {
-            Callback& c = callbacks_[i];
+            Callback& c = _callbacks[i];
             if (c.code.selector) continue;
             if (!c.stack && !(c.stack = selector_for(0, 0xFFFF, kSegData16))) return 0x8011;
             c.code = {g.ds.selector, reach(g.rsi)}, c.block = {g.es.selector, reach(g.rdi)};
@@ -97,8 +97,8 @@ uint16_t Dpmi::translate(abi::VmRegs& g) {
         return kNoCallback;
     case 0x04: {
         const uint32_t i = ((g.rdx & 0xFFFFu) - real(kFirstCallback)) / kDpmiStub;
-        if ((g.rcx & 0xFFFFu) != kRom || i >= kDpmiCallbacks || !callbacks_[i].code.selector) return kBadAddress;
-        callbacks_[i].code = {};
+        if ((g.rcx & 0xFFFFu) != kRom || i >= kDpmiCallbacks || !_callbacks[i].code.selector) return kBadAddress;
+        _callbacks[i].code = {};
         return 0;
     }
     case 0x05: // there is no state to save

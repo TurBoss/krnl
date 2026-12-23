@@ -39,16 +39,16 @@ uint32_t find_dns() {
 Nat::~Nat() { reset(); }
 
 void Nat::reset() {
-    for (Udp* u : udp_) close(u->fd), delete u;
-    for (Tcp* c : tcp_) c->close_socket(), delete c;
-    udp_.clear(), tcp_.clear(), fragments_.clear();
+    for (Udp* u : _udp) close(u->fd), delete u;
+    for (Tcp* c : _tcp) c->close_socket(), delete c;
+    _udp.clear(), _tcp.clear(), _fragments.clear();
 }
 
 uint32_t Nat::host_address(uint32_t ip) {
     if (ip == kRouter) return kLoopback;
     if (ip != kDns) return ip;
-    if (!host_dns_) host_dns_ = find_dns();
-    return host_dns_;
+    if (!_host_dns) _host_dns = find_dns();
+    return _host_dns;
 }
 
 // --- Frames ---
@@ -66,16 +66,16 @@ void Nat::arp(const uint8_t* p, size_t n) {
     if (n < kArpBytes || rd_be16(p + 6) != 1) return;
     const uint32_t from = rd_be32(p + 14), to = rd_be32(p + 24);
     if ((to & ~0xFFu) != kNet || to == kGuest || to == from) return;
-    memcpy(guest_mac_, p + 8, sizeof(guest_mac_));
+    memcpy(_guest_mac, p + 8, sizeof(_guest_mac));
     uint8_t out[kEthBytes + kArpBytes];
-    memcpy(out, guest_mac_, 6), memcpy(out + 6, kRouterMac, 6);
+    memcpy(out, _guest_mac, 6), memcpy(out + 6, kRouterMac, 6);
     wr_be16(out + 12, kEthArp);
     uint8_t* a = out + kEthBytes;
     memcpy(a, p, 6);
     wr_be16(a + 6, 2);
     memcpy(a + 8, kRouterMac, 6), wr_be32(a + 14, to);
-    memcpy(a + 18, guest_mac_, 6), wr_be32(a + 24, from);
-    link_.send(out, sizeof(out), nullptr, 0);
+    memcpy(a + 18, _guest_mac, 6), wr_be32(a + 24, from);
+    _link.send(out, sizeof(out), nullptr, 0);
 }
 
 void Nat::ip(const uint8_t* p, size_t n) {
@@ -89,11 +89,11 @@ void Nat::ip(const uint8_t* p, size_t n) {
     const bool more = rd_be16(p + 6) & 0x2000u;
     if (offset || more) { // the link keeps their order
         const uint32_t id = static_cast<uint32_t>(rd_be16(p + 4)) << 8 | q.proto;
-        if (!offset) fragments_.clear(), fragment_id_ = id;
-        if (id != fragment_id_ || offset != fragments_.size() || offset + q.size > 0xFFFFu) return fragments_.clear();
-        fragments_.append(q.data, q.size);
+        if (!offset) _fragments.clear(), _fragment_id = id;
+        if (id != _fragment_id || offset != _fragments.size() || offset + q.size > 0xFFFFu) return _fragments.clear();
+        _fragments.append(q.data, q.size);
         if (more) return;
-        q.data = fragments_.data(), q.size = fragments_.size();
+        q.data = _fragments.data(), q.size = _fragments.size();
     }
     deliver(q);
 }
@@ -105,26 +105,26 @@ void Nat::deliver(const Packet& p) {
 }
 
 void Nat::send_ip(uint32_t src, uint8_t proto, const uint8_t* head, size_t head_bytes, const uint8_t* data, size_t n, uint32_t dst) {
-    ++ip_id_;
+    ++_ip_id;
     constexpr size_t kPart = (kMtu - kIpBytes) & ~7u;
     const size_t all = head_bytes + n;
     for (size_t at = 0; at < all;) {
         const bool whole = all <= kMtu - kIpBytes, last = whole || all - at <= kPart;
         const size_t part = last ? all - at : kPart, from_head = at ? 0 : head_bytes;
         uint8_t out[kEthBytes + kIpBytes + 60];
-        memcpy(out, guest_mac_, 6), memcpy(out + 6, kRouterMac, 6);
+        memcpy(out, _guest_mac, 6), memcpy(out + 6, kRouterMac, 6);
         wr_be16(out + 12, kEthIp);
         uint8_t* h = out + kEthBytes;
         h[0] = 0x45, h[1] = 0;
         wr_be16(h + 2, static_cast<uint16_t>(kIpBytes + part));
-        wr_be16(h + 4, ip_id_);
+        wr_be16(h + 4, _ip_id);
         wr_be16(h + 6, static_cast<uint16_t>(at / 8u | (last ? 0u : 0x2000u)));
         h[8] = 64, h[9] = proto;
         wr_be16(h + 10, 0);
         wr_be32(h + 12, src), wr_be32(h + 16, dst);
         wr_be16(h + 10, fold(sum(h, kIpBytes)));
         if (from_head) memcpy(h + kIpBytes, head, head_bytes);
-        link_.send(out, kEthBytes + kIpBytes + from_head, data ? data + (at ? at - head_bytes : 0) : nullptr, part - from_head);
+        _link.send(out, kEthBytes + kIpBytes + from_head, data ? data + (at ? at - head_bytes : 0) : nullptr, part - from_head);
         at += part;
     }
 }
@@ -141,65 +141,65 @@ void Nat::icmp(const Packet& p) {
 
 void Nat::remove_dead() {
     size_t kept = 0;
-    for (size_t i = 0; i < tcp_.size(); ++i) {
-        if (tcp_[i]->state != Tcp::kDead) {
-            tcp_[kept++] = tcp_[i];
+    for (size_t i = 0; i < _tcp.size(); ++i) {
+        if (_tcp[i]->state != Tcp::kDead) {
+            _tcp[kept++] = _tcp[i];
             continue;
         }
-        tcp_[i]->close_socket();
-        delete tcp_[i];
+        _tcp[i]->close_socket();
+        delete _tcp[i];
     }
-    tcp_.resize(kept);
+    _tcp.resize(kept);
 }
 
 void Nat::flush() {
-    for (Tcp* c : tcp_) {
+    for (Tcp* c : _tcp) {
         if (c->state == Tcp::kOpen && (c->to_host.size() || (c->guest_fin && !c->shut))) tcp_drain(*c);
         if (c->state != Tcp::kDead) tcp_output(*c);
         if (c->state == Tcp::kOpen && c->guest_fin && c->shut && c->fin_acked) {
             c->close_socket();
             c->state = Tcp::kLinger;
-            c->timer = now_ + kLinger;
+            c->timer = _now + kLinger;
         }
     }
     remove_dead();
 }
 
 void Nat::add_fds(usr::Vec<pollfd>& fds) {
-    for (const Udp* u : udp_) fds.push({u->fd, POLLIN, 0});
-    for (const Tcp* c : tcp_)
+    for (const Udp* u : _udp) fds.push({u->fd, POLLIN, 0});
+    for (const Tcp* c : _tcp)
         if (c->events()) fds.push({c->fd, c->events(), 0});
 }
 
 uint64_t Nat::deadline() const {
     uint64_t t = kNoTime;
-    for (const Tcp* c : tcp_)
+    for (const Tcp* c : _tcp)
         if (c->timer < t) t = c->timer;
     return t;
 }
 
 bool Nat::service(const pollfd*& fds, uint64_t now) {
-    now_ = now;
+    _now = now;
     bool any = false;
-    buffer_.resize(0x10000);
+    _buffer.resize(0x10000);
     size_t kept = 0;
-    for (size_t i = 0; i < udp_.size(); ++i) {
-        Udp* u = udp_[i];
-        for (bool more = fds++->revents != 0; more && link_.room();) {
+    for (size_t i = 0; i < _udp.size(); ++i) {
+        Udp* u = _udp[i];
+        for (bool more = fds++->revents != 0; more && _link.room();) {
             sockaddr_in from{};
             socklen_t size = sizeof(from);
-            const ssize_t n = recvfrom(u->fd, buffer_.data(), buffer_.size(), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&from), &size);
+            const ssize_t n = recvfrom(u->fd, _buffer.data(), _buffer.size(), MSG_DONTWAIT, reinterpret_cast<sockaddr*>(&from), &size);
             more = n >= 0;
             if (!more) break;
-            send_udp(u->alias ? u->alias : be32_to_cpu(from.sin_addr.s_addr), be16_to_cpu(from.sin_port), u->port, buffer_.data(), static_cast<size_t>(n));
+            send_udp(u->alias ? u->alias : be32_to_cpu(from.sin_addr.s_addr), be16_to_cpu(from.sin_port), u->port, _buffer.data(), static_cast<size_t>(n));
             u->used = now;
             any = true;
         }
         if (now - u->used > kUdpIdle) close(u->fd), delete u;
-        else udp_[kept++] = u;
+        else _udp[kept++] = u;
     }
-    udp_.resize(kept);
-    for (Tcp* c : tcp_) {
+    _udp.resize(kept);
+    for (Tcp* c : _tcp) {
         const short events = c->events(), ready = events ? fds++->revents : static_cast<short>(0);
         any |= ready != 0;
         if (c->state == Tcp::kConnecting && ready) {
@@ -211,8 +211,8 @@ bool Nat::service(const pollfd*& fds, uint64_t now) {
         }
         if (events & ready & POLLIN || (events & POLLIN && ready & POLLHUP)) {
             while (c->to_guest.size() < kTcpBuffer) {
-                const ssize_t n = recv(c->fd, buffer_.data(), buffer_.size(), MSG_DONTWAIT);
-                if (n > 0) c->to_guest.append(buffer_.data(), static_cast<size_t>(n));
+                const ssize_t n = recv(c->fd, _buffer.data(), _buffer.size(), MSG_DONTWAIT);
+                if (n > 0) c->to_guest.append(_buffer.data(), static_cast<size_t>(n));
                 else if (n == 0) c->host_eof = true;
                 if (n <= 0) break;
             }

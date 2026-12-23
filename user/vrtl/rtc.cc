@@ -14,18 +14,18 @@ using namespace hw;
 void Rtc::io(uint16_t port, bool in, uint8_t& v) {
     if (port == kCmosIndex) {
         if (in) v = 0xFF;
-        else index_ = v & 0x7Fu;
+        else _index = v & 0x7Fu;
         return;
     }
     if (!in) {
-        ram_[index_] = v;
+        _ram[_index] = v;
         return;
     }
     const time_t now = time(nullptr);
     tm t{};
     gmtime_r(&now, &t);
     auto bcd = [](int n) { return static_cast<uint8_t>(n / 10 << 4 | n % 10); };
-    switch (index_) {
+    switch (_index) {
     case kRtcSeconds: v = bcd(t.tm_sec); return;
     case kRtcMinutes: v = bcd(t.tm_min); return;
     case kRtcHours: v = bcd(t.tm_hour); return;
@@ -36,7 +36,7 @@ void Rtc::io(uint16_t port, bool in, uint8_t& v) {
     case kRtcRegB: v = kRtcB24h; return;
     case kRtcRegC: v = 0; return;
     case kRtcRegD: v = kRtcDValid; return;
-    default: v = ram_[index_]; return;
+    default: v = _ram[_index]; return;
     }
 }
 

@@ -13,7 +13,7 @@ public:
     void io(uint16_t port, bool in, uint8_t& v);
 
 private:
-    uint8_t index_ = 0, ram_[128]{};
+    uint8_t _index = 0, _ram[128]{};
 };
 
 } // namespace vrtl

@@ -29,15 +29,15 @@ protected:
 // Bytes in order: more at the end, consumed from the front
 class ByteQueue {
 public:
-    size_t size() const { return bytes_.size() - head_; }
-    const uint8_t* data() const { return bytes_.data() + head_; }
-    bool append(const uint8_t* p, size_t n) { return bytes_.append(p, n); }
+    size_t size() const { return _bytes.size() - _head; }
+    const uint8_t* data() const { return _bytes.data() + _head; }
+    bool append(const uint8_t* p, size_t n) { return _bytes.append(p, n); }
     void consume(size_t n);
-    void clear() { bytes_.clear(), head_ = 0; }
+    void clear() { _bytes.clear(), _head = 0; }
 
 private:
-    usr::Vec<uint8_t> bytes_;
-    size_t head_ = 0;
+    usr::Vec<uint8_t> _bytes;
+    size_t _head = 0;
 };
 
 // The network 10.0.3.0/24 of one guest: a router with DHCP that carries TCP and UDP to the network of the host. The guest
@@ -46,7 +46,7 @@ class Nat {
 public:
     static constexpr uint32_t kNet = 10u << 24 | 3u << 8, kRouter = kNet | 2u, kDns = kNet | 3u, kGuest = kNet | 15u;
 
-    explicit Nat(Link& link) : link_(link) {}
+    explicit Nat(Link& link) : _link(link) {}
     ~Nat();
 
     // A frame from the guest; flush() after the last one of a batch
@@ -91,15 +91,15 @@ private:
     void send_udp(uint32_t src, uint16_t sport, uint16_t dport, const uint8_t* data, size_t n, uint32_t dst = kGuest);
     uint32_t host_address(uint32_t ip);
 
-    Link& link_;
-    uint8_t guest_mac_[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x57};
-    uint16_t ip_id_ = 0;
-    uint64_t now_ = 0;
-    uint32_t host_dns_ = 0;
-    usr::Vec<Udp*> udp_;
-    usr::Vec<Tcp*> tcp_;
-    usr::Vec<uint8_t> fragments_, buffer_;
-    uint32_t fragment_id_ = 0;
+    Link& _link;
+    uint8_t _guest_mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x57};
+    uint16_t _ip_id = 0;
+    uint64_t _now = 0;
+    uint32_t _host_dns = 0;
+    usr::Vec<Udp*> _udp;
+    usr::Vec<Tcp*> _tcp;
+    usr::Vec<uint8_t> _fragments, _buffer;
+    uint32_t _fragment_id = 0;
 };
 
 } // namespace vrtl

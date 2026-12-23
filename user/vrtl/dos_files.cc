@@ -43,7 +43,7 @@ void dos_time(time_t when, uint16_t& time, uint16_t& date) {
 }
 
 Dos::~Dos() {
-    for (File& f : files_)
+    for (File& f : _files)
         if (f.kind == File::kHost) close(f.fd);
 }
 
@@ -64,7 +64,7 @@ bool Dos::canonical(const std::string& name, std::string& out) const {
         at = 2;
     }
     const bool absolute = at < name.size() && (name[at] == '\\' || name[at] == '/');
-    std::string path = absolute || directory_ == "\\" ? std::string() : directory_;
+    std::string path = absolute || _directory == "\\" ? std::string() : _directory;
     while (at < name.size()) {
         size_t end = name.find_first_of("\\/", at);
         if (end == std::string::npos) end = name.size();
@@ -112,44 +112,44 @@ uint16_t Dos::host_path(const std::string& name, std::string& out, bool create) 
     return kOk;
 }
 
-// --- Handles: a byte of the program's table is an index into files_. ---
+// --- Handles: a byte of the program's table is an index into _files. ---
 
 uint16_t Dos::jft(uint16_t psp, uint32_t& at) const {
-    const uint32_t table = vm_.get<uint32_t>(linear(psp, 0x34));
+    const uint32_t table = _vm.get<uint32_t>(linear(psp, 0x34));
     at = linear(static_cast<uint16_t>(table >> 16), table);
-    return vm_.get<uint16_t>(linear(psp, 0x32));
+    return _vm.get<uint16_t>(linear(psp, 0x32));
 }
 
 Dos::File* Dos::file(uint16_t handle) {
     uint32_t at = 0;
-    if (handle >= jft(psp_, at)) return nullptr;
-    const uint8_t index = vm_.get<uint8_t>(at + handle);
-    return index < files_.size() && files_[index].kind != File::kFree ? &files_[index] : nullptr;
+    if (handle >= jft(_psp, at)) return nullptr;
+    const uint8_t index = _vm.get<uint8_t>(at + handle);
+    return index < _files.size() && _files[index].kind != File::kFree ? &_files[index] : nullptr;
 }
 
 uint16_t Dos::new_handle(uint8_t index, uint16_t& handle) {
     uint32_t at = 0;
-    const uint16_t n = jft(psp_, at);
+    const uint16_t n = jft(_psp, at);
     for (handle = 0; handle < n; ++handle) {
-        if (vm_.get<uint8_t>(at + handle) != 0xFF) continue;
-        vm_.put(at + handle, index);
+        if (_vm.get<uint8_t>(at + handle) != 0xFF) continue;
+        _vm.put(at + handle, index);
         return kOk;
     }
     return kNoHandles;
 }
 
 void Dos::close_index(uint8_t index) {
-    if (index >= files_.size() || files_[index].kind == File::kFree || --files_[index].refs) return;
-    if (files_[index].kind == File::kHost) close(files_[index].fd);
-    files_[index] = File{};
+    if (index >= _files.size() || _files[index].kind == File::kFree || --_files[index].refs) return;
+    if (_files[index].kind == File::kHost) close(_files[index].fd);
+    _files[index] = File{};
 }
 
 uint16_t Dos::close_handle(uint16_t handle) {
     uint32_t at = 0;
     if (!file(handle)) return kBadHandle;
-    jft(psp_, at);
-    close_index(vm_.get<uint8_t>(at + handle));
-    vm_.put(at + handle, static_cast<uint8_t>(0xFF));
+    jft(_psp, at);
+    close_index(_vm.get<uint8_t>(at + handle));
+    _vm.put(at + handle, static_cast<uint8_t>(0xFF));
     return kOk;
 }
 
@@ -165,33 +165,33 @@ uint16_t Dos::open_file(const std::string& name, uint8_t mode, int flags, uint16
         if (f.fd < 0) return dos_error();
     }
     size_t index = 0;
-    while (index < files_.size() && files_[index].kind != File::kFree) ++index;
+    while (index < _files.size() && _files[index].kind != File::kFree) ++index;
     const uint16_t error = index < 0xFF ? new_handle(static_cast<uint8_t>(index), handle) : kNoHandles;
     if (error) {
         if (f.fd >= 0) close(f.fd);
         return error;
     }
-    if (index == files_.size()) files_.push_back(f);
-    else files_[index] = f;
+    if (index == _files.size()) _files.push_back(f);
+    else _files[index] = f;
     return kOk;
 }
 
 void Dos::extended_open() {
-    const uint16_t action = static_cast<uint16_t>(g_->rdx);
-    const std::string name = text(linear(g_->ds.selector, g_->rsi));
+    const uint16_t action = static_cast<uint16_t>(_g->rdx);
+    const std::string name = text(linear(_g->ds.selector, _g->rsi));
     std::string path;
     const bool exists = host_path(name, path) == kOk;
     if (exists ? !(action & 3u) : !(action & 0x10u)) return fail(exists ? kExists : kNoFile);
     uint16_t handle = 0;
-    if (const uint16_t error = open_file(name, static_cast<uint8_t>(g_->rbx & 7u), !exists ? O_CREAT : action & 2u ? O_TRUNC : 0, handle)) return fail(error);
-    set16(g_->rcx, !exists ? 2 : action & 2u ? 3 : 1);
+    if (const uint16_t error = open_file(name, static_cast<uint8_t>(_g->rbx & 7u), !exists ? O_CREAT : action & 2u ? O_TRUNC : 0, handle)) return fail(error);
+    set16(_g->rcx, !exists ? 2 : action & 2u ? 3 : 1);
     result(handle);
 }
 
 void Dos::read_file() {
-    const File* f = file(static_cast<uint16_t>(g_->rbx));
-    const uint32_t at = linear(g_->ds.selector, g_->rdx), want = static_cast<uint16_t>(g_->rcx);
-    uint8_t* to = vm_.at(at, want);
+    const File* f = file(static_cast<uint16_t>(_g->rbx));
+    const uint32_t at = linear(_g->ds.selector, _g->rdx), want = static_cast<uint16_t>(_g->rcx);
+    uint8_t* to = _vm.at(at, want);
     if (!f) return fail(kBadHandle);
     if (!to) return fail(kDenied);
     if (f->kind == File::kNull || !want) return result(0);
@@ -201,48 +201,48 @@ void Dos::read_file() {
             if (r < 0) return fail(kDenied);
         return result(static_cast<uint16_t>(n));
     }
-    if (!console_.is_terminal()) {
+    if (!_console.is_terminal()) {
         uint32_t n = 0;
-        for (int c = 0; n < want && (c = console_.read(-1)) >= 0;) {
+        for (int c = 0; n < want && (c = _console.read(-1)) >= 0;) {
             to[n++] = static_cast<uint8_t>(c);
             if (c == '\n') break;
         }
         return result(static_cast<uint16_t>(n));
     }
     // A line of the keyboard; what does not fit is for the next call.
-    while (input_.empty()) {
+    while (_input.empty()) {
         uint16_t code = 0;
         if (!key(true, code)) return again();
         const uint8_t c = static_cast<uint8_t>(code);
         if (c == 3) return echo(c), put_char('\r'), put_char('\n'), end(0, 1);
         if (c == '\b') {
-            if (!line_.empty()) line_.pop_back(), put_char('\b'), put_char(' '), put_char('\b');
+            if (!_line.empty()) _line.pop_back(), put_char('\b'), put_char(' '), put_char('\b');
         } else if (c == '\r') {
             put_char('\r'), put_char('\n');
-            input_ = line_[0] == 0x1A && !line_.empty() ? std::string() : line_ + "\r\n";
-            input_at_ = 0;
-            line_.clear();
-            if (input_.empty()) return result(0); // Ctrl-Z ends the input
+            _input = _line[0] == 0x1A && !_line.empty() ? std::string() : _line + "\r\n";
+            _input_at = 0;
+            _line.clear();
+            if (_input.empty()) return result(0); // Ctrl-Z ends the input
         } else if (c) {
-            line_ += static_cast<char>(c);
+            _line += static_cast<char>(c);
             echo(c);
         }
     }
-    const size_t left = input_.size() - input_at_, n = left < want ? left : want;
-    memcpy(to, input_.data() + input_at_, n);
-    input_at_ += n;
-    if (input_at_ == input_.size()) input_.clear(), input_at_ = 0;
+    const size_t left = _input.size() - _input_at, n = left < want ? left : want;
+    memcpy(to, _input.data() + _input_at, n);
+    _input_at += n;
+    if (_input_at == _input.size()) _input.clear(), _input_at = 0;
     result(static_cast<uint16_t>(n));
 }
 
 void Dos::write_file() {
-    const File* f = file(static_cast<uint16_t>(g_->rbx));
-    const uint32_t n = static_cast<uint16_t>(g_->rcx);
-    const uint8_t* from = vm_.at(linear(g_->ds.selector, g_->rdx), n);
+    const File* f = file(static_cast<uint16_t>(_g->rbx));
+    const uint32_t n = static_cast<uint16_t>(_g->rcx);
+    const uint8_t* from = _vm.at(linear(_g->ds.selector, _g->rdx), n);
     if (!f) return fail(kBadHandle);
     if (!from) return fail(kDenied);
     if (f->kind == File::kHost) {
-        if (!n) return answer(ftruncate(f->fd, lseek(f->fd, 0, SEEK_CUR)) == 0 ? kOk : kDenied), set16(g_->rax, 0);
+        if (!n) return answer(ftruncate(f->fd, lseek(f->fd, 0, SEEK_CUR)) == 0 ? kOk : kDenied), set16(_g->rax, 0);
         uint32_t done = 0;
         for (ssize_t w = 0; done < n; done += static_cast<uint32_t>(w))
             if ((w = write(f->fd, from + done, n - done)) <= 0) {
@@ -251,8 +251,8 @@ void Dos::write_file() {
             }
         return result(static_cast<uint16_t>(done));
     }
-    if (f->kind == File::kConsole && f->fd == 2 && !console_.shares_errors()) {
-        console_.flush();
+    if (f->kind == File::kConsole && f->fd == 2 && !_console.shares_errors()) {
+        _console.flush();
         if (write(2, from, n) < 0) return fail(kDenied);
     } else if (f->kind == File::kConsole) {
         for (uint32_t i = 0; i < n; ++i) put_char(from[i]);
@@ -265,19 +265,19 @@ void Dos::write_file() {
 void Dos::device_control() {
     const uint8_t function = al();
     if (function == 0x08) return result(1); // a fixed disk
-    if (function == 0x09 || function == 0x0E) return set16(g_->rdx, 0), result(0);
-    const File* f = file(static_cast<uint16_t>(g_->rbx));
+    if (function == 0x09 || function == 0x0E) return set16(_g->rdx, 0), result(0);
+    const File* f = file(static_cast<uint16_t>(_g->rbx));
     if (!f) return fail(kBadHandle);
     switch (function) {
     case 0x00: {
-        const bool terminal = f->fd == 2 ? isatty(2) : console_.is_terminal();
+        const bool terminal = f->fd == 2 ? isatty(2) : _console.is_terminal();
         const uint16_t info = f->kind == File::kHost || (f->kind == File::kConsole && !terminal) ? 0x0002 : f->kind == File::kNull ? 0x8084 : 0x80D3;
-        return set16(g_->rdx, info), result(info);
+        return set16(_g->rdx, info), result(info);
     }
     case 0x01: return set_flag(kEflagsCf, false);
     case 0x06: {
         uint16_t code = 0;
-        bool ready = f->kind != File::kConsole || !console_.is_terminal() || !input_.empty() || key(false, code);
+        bool ready = f->kind != File::kConsole || !_console.is_terminal() || !_input.empty() || key(false, code);
         if (f->kind == File::kHost) {
             const off_t now = lseek(f->fd, 0, SEEK_CUR);
             struct stat st{};
@@ -286,22 +286,22 @@ void Dos::device_control() {
         return result(ready ? 0xFF : 0);
     }
     case 0x07: return result(0xFF);
-    case 0x0A: return set16(g_->rdx, 0), result(0);
+    case 0x0A: return set16(_g->rdx, 0), result(0);
     default: return fail(kBadFunction);
     }
 }
 
 void Dos::file_time() {
-    const File* f = file(static_cast<uint16_t>(g_->rbx));
+    const File* f = file(static_cast<uint16_t>(_g->rbx));
     if (!f) return fail(kBadHandle);
     uint16_t time = 0, date = 0;
     if (al() == 0) {
         struct stat st{};
         if (f->kind == File::kHost && fstat(f->fd, &st) == 0) dos_time(st.st_mtime, time, date);
-        return set16(g_->rcx, time), set16(g_->rdx, date), set_flag(kEflagsCf, false);
+        return set16(_g->rcx, time), set16(_g->rdx, date), set_flag(kEflagsCf, false);
     }
     if (al() != 1) return fail(kBadFunction);
-    time = static_cast<uint16_t>(g_->rcx), date = static_cast<uint16_t>(g_->rdx);
+    time = static_cast<uint16_t>(_g->rcx), date = static_cast<uint16_t>(_g->rdx);
     tm t{};
     t.tm_year = 80 + (date >> 9), t.tm_mon = (date >> 5 & 15) - 1, t.tm_mday = date & 31;
     t.tm_hour = time >> 11, t.tm_min = time >> 5 & 63, t.tm_sec = (time & 31) * 2, t.tm_isdst = -1;

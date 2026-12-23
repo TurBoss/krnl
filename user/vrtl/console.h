@@ -20,19 +20,19 @@ public:
     // Next typed byte, waiting up to ms (-1: until there is one), or -1. quit() tells of Ctrl-A x.
     int read(int ms);
     bool waits(int ms); // whether read() has a byte within that time
-    bool quit() const { return quit_; }
-    bool at_end() const { return eof_; }
-    bool is_terminal() const { return raw_; } // the input is typed
+    bool quit() const { return _quit; }
+    bool at_end() const { return _eof; }
+    bool is_terminal() const { return _raw; } // the input is typed
 
     // Output goes out with flush().
     void write(uint8_t c);
     void flush();
-    bool shares_errors() const { return shared_; } // output and errors go to the same terminal
+    bool shares_errors() const { return _shared; } // output and errors go to the same terminal
 
 private:
-    termios saved_{};
-    bool raw_ = false, eof_ = false, quit_ = false, escape_ = false, shared_ = false;
-    usr::Vec<uint8_t> output_;
+    termios _saved{};
+    bool _raw = false, _eof = false, _quit = false, _escape = false, _shared = false;
+    usr::Vec<uint8_t> _output;
 };
 
 } // namespace vrtl

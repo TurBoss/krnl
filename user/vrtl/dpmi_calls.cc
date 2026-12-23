@@ -18,7 +18,7 @@ static void low(uint64_t& r, uint32_t v) { r = (r & ~0xFFFFull) | (v & 0xFFFFu);
 static abi::VmSeg segment(uint32_t selector) { return {static_cast<uint16_t>(selector), 0, 0, 0}; } // the kernel takes the rest from the LDT
 
 void Dpmi::set(abi::VmRegs& g, bool protected_mode) {
-    protected_ = protected_mode;
+    _protected = protected_mode;
     g.cr0 = protected_mode ? kCr0Pe : 0;
 }
 
@@ -26,33 +26,33 @@ void Dpmi::set(abi::VmRegs& g, bool protected_mode) {
 void Dpmi::push(abi::VmRegs& g, std::initializer_list<uint32_t> values) {
     const bool big = wide(g.ss.selector);
     for (const uint32_t v : values) {
-        const uint32_t sp = static_cast<uint32_t>(g.rsp) - (wide_ ? 4u : 2u);
+        const uint32_t sp = static_cast<uint32_t>(g.rsp) - (_wide ? 4u : 2u);
         big ? void(g.rsp = sp) : low(g.rsp, sp);
         const uint32_t at = address(g.ss.selector, big ? sp : sp & 0xFFFFu);
-        wide_ ? vm_.put(at, v) : vm_.put(at, static_cast<uint16_t>(v));
+        _wide ? _vm.put(at, v) : _vm.put(at, static_cast<uint16_t>(v));
     }
 }
 
 uint32_t Dpmi::pop(abi::VmRegs& g) {
     const bool big = wide(g.ss.selector);
     const uint32_t sp = static_cast<uint32_t>(g.rsp), at = address(g.ss.selector, big ? sp : sp & 0xFFFFu);
-    big ? void(g.rsp = sp + (wide_ ? 4u : 2u)) : low(g.rsp, sp + (wide_ ? 4u : 2u));
-    return wide_ ? vm_.get<uint32_t>(at) : vm_.get<uint16_t>(at);
+    big ? void(g.rsp = sp + (_wide ? 4u : 2u)) : low(g.rsp, sp + (_wide ? 4u : 2u));
+    return _wide ? _vm.get<uint32_t>(at) : _vm.get<uint16_t>(at);
 }
 
 bool Dpmi::save(const abi::VmRegs& g, Kind kind, uint32_t block) {
-    if (saved_.size() == kSlices) return false;
-    saved_.push_back({kind, protected_, g, block});
+    if (_saved.size() == kSlices) return false;
+    _saved.push_back({kind, _protected, g, block});
     return true;
 }
 
 // On the next part of the host's real mode stack; g has the other registers.
 void Dpmi::enter_real(abi::VmRegs& g, uint16_t cs, uint16_t ip, bool interrupt) {
-    const uint32_t sp = (kSlices + 1u - saved_.size()) * kRealSlice - (interrupt ? 6u : 4u);
+    const uint32_t sp = (kSlices + 1u - _saved.size()) * kRealSlice - (interrupt ? 6u : 4u);
     set(g, false);
-    g.ss = segment(real_stack_), g.rsp = sp;
+    g.ss = segment(_real_stack), g.rsp = sp;
     const uint16_t frame[3] = {static_cast<uint16_t>(kDpmiStubs + kRealReturn * kDpmiStub), kRom, static_cast<uint16_t>(g.rflags)};
-    for (uint32_t i = 0; i < (interrupt ? 3u : 2u); ++i) vm_.put(linear(real_stack_, sp + i * 2u), frame[i]);
+    for (uint32_t i = 0; i < (interrupt ? 3u : 2u); ++i) _vm.put(linear(_real_stack, sp + i * 2u), frame[i]);
     g.cs = segment(cs), g.rip = ip;
     if (interrupt) g.rflags &= ~(kEflagsIf | kEflagsTf);
 }
@@ -60,23 +60,23 @@ void Dpmi::enter_real(abi::VmRegs& g, uint16_t cs, uint16_t ip, bool interrupt) 
 // On the next part of the locked stack, with interrupts off
 void Dpmi::enter_protected(abi::VmRegs& g, const Address& to) {
     set(g, true);
-    g.ss = segment(locked_), g.rsp = (kSlices + 1u - saved_.size()) * kLockedSlice;
+    g.ss = segment(_locked), g.rsp = (kSlices + 1u - _saved.size()) * kLockedSlice;
     g.cs = segment(to.selector), g.rip = to.offset;
     g.rflags &= ~(kEflagsIf | kEflagsTf);
 }
 
 void Dpmi::reflect(abi::VmRegs& g, uint32_t vector, Kind kind) {
     if (!save(g, kind)) return broken(g, "too many nested interrupts");
-    g.ds = g.es = g.fs = g.gs = segment(real_stack_);
-    enter_real(g, vm_.get<uint16_t>(vector * 4u + 2u), vm_.get<uint16_t>(vector * 4u), true);
+    g.ds = g.es = g.fs = g.gs = segment(_real_stack);
+    enter_real(g, _vm.get<uint16_t>(vector * 4u + 2u), _vm.get<uint16_t>(vector * 4u), true);
 }
 
 void Dpmi::interrupt(abi::VmRegs& g, uint32_t vector) {
-    const Address& to = vectors_[vector];
+    const Address& to = _vectors[vector];
     if (to.selector == kHostSelector) return reflect(g, vector, Kind::kRealInterrupt);
     if (!save(g, Kind::kInterrupt)) return broken(g, "too many nested interrupts");
     const uint32_t flags = static_cast<uint32_t>(g.rflags & ~kEflagsIopl);
-    if (!protected_) g.ds = g.es = g.fs = g.gs = {};
+    if (!_protected) g.ds = g.es = g.fs = g.gs = {};
     enter_protected(g, to);
     push(g, {flags, kHostSelector, kDpmiHalts + kReturn});
 }
@@ -108,29 +108,29 @@ void Dpmi::store(const abi::VmRegs& g, RealCall& c) {
 void Dpmi::call_real(abi::VmRegs& g, bool interrupt, bool vector) {
     const uint32_t block = address(g.es.selector, reach(g.rdi)), words = g.rcx & 0xFFFFu, which = g.rbx & 0xFFu;
     const uint32_t from = address(g.ss.selector, wide(g.ss.selector) ? g.rsp : g.rsp & 0xFFFFu);
-    if (!vm_.at(block, sizeof(RealCall)) || !vm_.at(from, words * 2u) || words * 2u > kRealSlice / 2u || !save(g, Kind::kCalled, block)) {
+    if (!_vm.at(block, sizeof(RealCall)) || !_vm.at(from, words * 2u) || words * 2u > kRealSlice / 2u || !save(g, Kind::kCalled, block)) {
         low(g.rax, 0x8021), g.rflags |= kEflagsCf;
         return;
     }
-    const RealCall c = vm_.get<RealCall>(block);
+    const RealCall c = _vm.get<RealCall>(block);
     load(g, c);
-    const uint16_t cs = vector ? vm_.get<uint16_t>(which * 4u + 2u) : c.cs, ip = vector ? vm_.get<uint16_t>(which * 4u) : c.ip;
+    const uint16_t cs = vector ? _vm.get<uint16_t>(which * 4u + 2u) : c.cs, ip = vector ? _vm.get<uint16_t>(which * 4u) : c.ip;
     if (interrupt) g.rflags &= ~kEflagsIf;
     enter_real(g, cs, ip, interrupt);
-    const uint32_t frame = interrupt ? 6 : 4, top = c.ss || c.sp ? linear(c.ss, c.sp) : linear(real_stack_, g.rsp + frame);
+    const uint32_t frame = interrupt ? 6 : 4, top = c.ss || c.sp ? linear(c.ss, c.sp) : linear(_real_stack, g.rsp + frame);
     const uint32_t down = words * 2u + frame;
     uint16_t returns[3];
-    for (uint32_t i = 0; i < 3; ++i) returns[i] = vm_.get<uint16_t>(linear(real_stack_, g.rsp + i * 2u));
-    for (uint32_t i = 0; i < words; ++i) vm_.put(top - words * 2u + i * 2u, vm_.get<uint16_t>(from + i * 2u));
-    for (uint32_t i = 0; i < frame / 2u; ++i) vm_.put(top - down + i * 2u, returns[i]);
+    for (uint32_t i = 0; i < 3; ++i) returns[i] = _vm.get<uint16_t>(linear(_real_stack, g.rsp + i * 2u));
+    for (uint32_t i = 0; i < words; ++i) _vm.put(top - words * 2u + i * 2u, _vm.get<uint16_t>(from + i * 2u));
+    for (uint32_t i = 0; i < frame / 2u; ++i) _vm.put(top - down + i * 2u, returns[i]);
     if (c.ss || c.sp) g.ss = segment(c.ss), g.rsp = static_cast<uint16_t>(c.sp - down);
     else g.rsp = static_cast<uint16_t>(g.rsp + frame - down);
 }
 
 void Dpmi::real_return(abi::VmRegs& g) {
-    if (saved_.empty()) return broken(g, "a return without a call");
-    const Saved s = saved_.back();
-    saved_.pop_back();
+    if (_saved.empty()) return broken(g, "a return without a call");
+    const Saved s = _saved.back();
+    _saved.pop_back();
     const abi::VmRegs real = g;
     g = s.regs;
     set(g, s.protected_mode);
@@ -141,17 +141,17 @@ void Dpmi::real_return(abi::VmRegs& g) {
         return;
     }
     if (s.kind != Kind::kCalled) return broken(g, "a return from the wrong mode");
-    RealCall c = vm_.get<RealCall>(s.block);
+    RealCall c = _vm.get<RealCall>(s.block);
     store(real, c);
-    vm_.put(s.block, c);
+    _vm.put(s.block, c);
     g.rflags &= ~kEflagsCf;
 }
 
 // The client's handler has ended: by IRET, or RETF for an exception.
 void Dpmi::protected_return(abi::VmRegs& g, bool exception) {
-    if (saved_.empty()) return broken(g, "a return without a call");
-    const Saved s = saved_.back();
-    saved_.pop_back();
+    if (_saved.empty()) return broken(g, "a return without a call");
+    const Saved s = _saved.back();
+    _saved.pop_back();
     if (exception) {
         if (s.kind != Kind::kException) return broken(g, "a return from no exception");
         pop(g); // the error code
@@ -161,7 +161,7 @@ void Dpmi::protected_return(abi::VmRegs& g, bool exception) {
         return;
     }
     if (s.kind == Kind::kCallback) {
-        const RealCall c = vm_.get<RealCall>(address(g.es.selector, reach(g.rdi)));
+        const RealCall c = _vm.get<RealCall>(address(g.es.selector, reach(g.rdi)));
         load(g, c);
         g.cs = segment(c.cs), g.rip = c.ip, g.ss = segment(c.ss), g.rsp = c.sp;
         return set(g, false);
@@ -173,13 +173,13 @@ void Dpmi::protected_return(abi::VmRegs& g, bool exception) {
 
 // Real mode called the address of a callback.
 void Dpmi::callback(abi::VmRegs& g, uint32_t index) {
-    const Callback& c = callbacks_[index];
+    const Callback& c = _callbacks[index];
     if (!c.code.selector) return broken(g, "a call of a freed callback");
     const uint32_t block = address(c.block.selector, c.block.offset);
     RealCall r{};
     store(g, r);
     r.cs = kRom, r.ip = static_cast<uint16_t>(kDpmiStubs + (kFirstCallback + index) * kDpmiStub), r.ss = g.ss.selector, r.sp = static_cast<uint16_t>(g.rsp);
-    vm_.put(block, r);
+    _vm.put(block, r);
     if (!save(g, Kind::kCallback, block)) return broken(g, "too many nested interrupts");
     set_base(*descriptor(c.stack), static_cast<uint32_t>(r.ss) << 4);
     update(c.stack);
@@ -194,7 +194,7 @@ void Dpmi::callback(abi::VmRegs& g, uint32_t index) {
 // --- Exceptions ---
 
 void Dpmi::exception(abi::VmRegs& g, uint32_t vector, uint32_t error) {
-    const Address& to = exceptions_[vector];
+    const Address& to = _exceptions[vector];
     if (to.selector == kHostSelector) {
         if (vector < 8 && vector != 6) return interrupt(g, vector);
         fprintf(stderr, "\r\nvrtl: exception %u, error code %x at %04x:%08x, stack %04x:%08x\r\n", vector, error, g.cs.selector, static_cast<unsigned>(g.rip), g.ss.selector,
@@ -225,17 +225,17 @@ void Dpmi::fault(abi::VmRegs& g, uint32_t vector, uint32_t error) {
     }
     if (vector == kVecGp && (error & 7u) == kInt) {
         const uint32_t at = address(g.cs.selector, g.rip);
-        for (uint32_t i = 0; i < kMaxInsn && vm_.get<uint8_t>(at + i) != 0xCD; ++i) ++g.rip; // behind prefixes
+        for (uint32_t i = 0; i < kMaxInsn && _vm.get<uint8_t>(at + i) != 0xCD; ++i) ++g.rip; // behind prefixes
         g.rip += 2u;
         vector = error >> 3 & 0xFFu;
-    } else if (vector == kVecGp && error == 0 && (g.rflags & kEflagsIf) && vm_.get<uint8_t>(address(g.cs.selector, g.rip)) == 0xF4) { // HLT
+    } else if (vector == kVecGp && error == 0 && (g.rflags & kEflagsIf) && _vm.get<uint8_t>(address(g.cs.selector, g.rip)) == 0xF4) { // HLT
         ++g.rip;
-        return machine_->wait();
+        return _machine->wait();
     } else if (vector != 3) {
         return exception(g, vector, error);
     }
     // INT n
-    const Address& to = vectors_[vector];
+    const Address& to = _vectors[vector];
     if (to.selector == kHostSelector) return default_handler(g, vector);
     push(g, {static_cast<uint32_t>(g.rflags & ~kEflagsIopl), g.cs.selector, static_cast<uint32_t>(g.rip)});
     g.cs = segment(to.selector), g.rip = to.offset;
