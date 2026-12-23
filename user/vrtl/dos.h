@@ -98,6 +98,7 @@ private:
 
     void dos(uint32_t vector) override;
     void int21();
+    void install_country();
     void national();
     void parse_name();
     void result(uint16_t ax) { set16(g_->rax, ax), set_flag(hw::kEflagsCf, false); }

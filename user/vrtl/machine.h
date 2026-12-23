@@ -5,13 +5,16 @@
 #pragma once
 
 #include "console.h"
-#include "devices.h"
+#include "clock.h"
 #include "pci.h"
+#include "pic.h"
+#include "pit.h"
+#include "ps2.h"
+#include "rtc.h"
+#include "uart.h"
 #include "vm.h"
 
 namespace vrtl {
-
-uint64_t now_ns();
 
 // Services of a BIOS in the host: an OUT to this port calls it.
 class Machine;

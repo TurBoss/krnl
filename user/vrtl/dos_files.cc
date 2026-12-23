@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "dos.h"
+#include "dos_data.h"
 
 #include "libc/dirent.h"
 #include "libc/errno.h"
@@ -20,40 +21,6 @@ using namespace hw;
 
 namespace {
 
-constexpr uint8_t kReadOnly = 1, kHidden = 2, kSystemFile = 4, kLabel = 8, kDirectory = 0x10, kArchive = 0x20;
-constexpr size_t kName = 8, kExtension = 3;
-
-char upper(char c) { return c >= 'a' && c <= 'z' ? static_cast<char>(c - 32) : c; }
-
-// Whether a host's name is one DOS can have
-bool is_dos_name(const char* s) {
-    const char* dot = strchr(s, '.');
-    const size_t base = dot ? static_cast<size_t>(dot - s) : strlen(s), extension = dot ? strlen(dot + 1) : 0;
-    if (base == 0 || base > kName || extension > kExtension || (dot && (extension == 0 || strchr(dot + 1, '.')))) return false;
-    for (; *s; ++s)
-        if (static_cast<uint8_t>(*s) <= ' ' || strchr("\"*+,/:;<=>?[\\]|", *s)) return false;
-    return true;
-}
-
-// To the 11 characters of a directory entry; '*' becomes '?' up to the end of its part.
-void pad(const std::string& s, char (&out)[kName + kExtension]) {
-    memset(out, ' ', sizeof(out));
-    size_t at = 0, end = kName;
-    for (const char c : s) {
-        if (c == '.' && end == kName) at = kName, end = sizeof(out);
-        else if (c == '*') while (at < end) out[at++] = '?';
-        else if (at < end) out[at++] = upper(c);
-    }
-}
-
-void dos_time(time_t when, uint16_t& time, uint16_t& date) {
-    tm t{};
-    localtime_r(&when, &t);
-    if (t.tm_year < 80) t = tm{}, t.tm_year = 80, t.tm_mday = 1;
-    time = static_cast<uint16_t>(t.tm_hour << 11 | t.tm_min << 5 | t.tm_sec / 2);
-    date = static_cast<uint16_t>((t.tm_year - 80) << 9 | (t.tm_mon + 1) << 5 | t.tm_mday);
-}
-
 enum Device { kNoDevice, kCon, kNul };
 Device device(const std::string& name) {
     size_t at = name.find_last_of("\\/:");
@@ -66,6 +33,14 @@ Device device(const std::string& name) {
 }
 
 } // namespace
+
+void dos_time(time_t when, uint16_t& time, uint16_t& date) {
+    tm t{};
+    localtime_r(&when, &t);
+    if (t.tm_year < 80) t = tm{}, t.tm_year = 80, t.tm_mday = 1;
+    time = static_cast<uint16_t>(t.tm_hour << 11 | t.tm_min << 5 | t.tm_sec / 2);
+    date = static_cast<uint16_t>((t.tm_year - 80) << 9 | (t.tm_mon + 1) << 5 | t.tm_mday);
+}
 
 Dos::~Dos() {
     for (File& f : files_)
@@ -283,90 +258,6 @@ void Dos::write_file() {
         for (uint32_t i = 0; i < n; ++i) put_char(from[i]);
     }
     result(static_cast<uint16_t>(n));
-}
-
-// --- Directories ---
-
-bool Dos::list(const std::string& directory) {
-    std::string path;
-    listing_.clear();
-    if (host_path(directory, path) != kOk) return false;
-    DIR* d = opendir(path.c_str());
-    if (!d) return false;
-    while (const dirent* e = readdir(d)) {
-        const bool dots = !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..");
-        if (dots ? directory == "\\" : !is_dos_name(e->d_name)) continue;
-        struct stat st{};
-        if (stat((path + '/' + e->d_name).c_str(), &st) != 0) continue;
-        Entry x{};
-        for (size_t i = 0; e->d_name[i]; ++i) x.name[i] = upper(e->d_name[i]);
-        x.attribute = static_cast<uint8_t>((S_ISDIR(st.st_mode) ? kDirectory : kArchive) | (st.st_mode & 0200u ? 0 : kReadOnly));
-        dos_time(st.st_mtime, x.time, x.date);
-        x.size = S_ISDIR(st.st_mode) ? 0 : st.st_size > 0xFFFFFFFFll ? 0xFFFFFFFFu : static_cast<uint32_t>(st.st_size);
-        listing_.push_back(x);
-    }
-    closedir(d);
-    return true;
-}
-
-// The state of a search is in the first 21 bytes of the program's transfer area.
-uint16_t Dos::find(bool first) {
-    struct [[gnu::packed]] Search {
-        uint8_t drive;
-        char pattern[kName + kExtension];
-        uint8_t attribute;
-        uint16_t next, directory;
-        uint32_t unused;
-        uint8_t found;
-        uint16_t time, date;
-        uint32_t size;
-        char name[13];
-    };
-    static_assert(sizeof(Search) == 43);
-    const uint32_t at = linear(dta_[0], dta_[1]);
-    Search s = vm_.get<Search>(at);
-    if (first) {
-        const std::string name = text(linear(g_->ds.selector, g_->rdx));
-        const size_t cut = name.find_last_of("\\/:");
-        std::string directory;
-        if (!canonical(cut == std::string::npos ? "" : name.substr(0, cut + 1), directory)) return kNoPath;
-        const std::string pattern = cut == std::string::npos ? name : name.substr(cut + 1);
-        s = Search{};
-        s.drive = 3;
-        s.attribute = static_cast<uint8_t>(g_->rcx);
-        pad(pattern, s.pattern);
-        size_t i = 0;
-        while (i < searched_.size() && searched_[i] != directory) ++i;
-        if (i > 0xFFFF) return kNoHandles;
-        if (i == searched_.size()) searched_.push_back(directory);
-        s.directory = static_cast<uint16_t>(i);
-        listed_ = i;
-        if (!list(directory)) return kNoPath;
-        if (s.attribute == kLabel) return kNoMoreFiles; // the drive has none
-    } else if (s.directory >= searched_.size()) {
-        return kNoMoreFiles;
-    } else if (listed_ != s.directory) {
-        listed_ = s.directory;
-        if (!list(searched_[listed_])) return kNoMoreFiles;
-    }
-    for (; s.next < listing_.size(); ++s.next) {
-        const Entry& e = listing_[s.next];
-        if (e.attribute & (kHidden | kSystemFile | kDirectory) & ~s.attribute) continue;
-        char name[kName + kExtension];
-        if (e.name[0] == '.') memset(name, ' ', sizeof(name)), memcpy(name, e.name, strlen(e.name));
-        else pad(e.name, name);
-        bool same = true;
-        for (size_t i = 0; i < sizeof(name); ++i) same = same && (s.pattern[i] == '?' || s.pattern[i] == name[i]);
-        if (!same) continue;
-        ++s.next;
-        s.found = e.attribute, s.time = e.time, s.date = e.date, s.size = e.size;
-        memcpy(s.name, e.name, sizeof(s.name));
-        vm_.put(at, s);
-        set16(g_->rax, 0);
-        return kOk;
-    }
-    vm_.put(at, s);
-    return first ? kNoFile : kNoMoreFiles;
 }
 
 // --- INT 21h, AH=44h and 57h ---

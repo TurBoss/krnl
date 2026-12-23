@@ -1,37 +1,19 @@
-// vrtl: the BIOS of real-mode programs
+// vrtl: the BIOS of real-mode programs: start, services, clock and memory
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "bios_data.h"
 #include "dos.h"
 
+#include "hw/x86_regs.h"
 #include "libc/string.h"
 #include "libc/time.h"
-#include "libc/unistd.h"
 
 namespace vrtl {
 
 using namespace hw;
 
-namespace {
-
-constexpr uint16_t kRom = 0xF000;
-constexpr uint32_t kStub = 8, kVectors = 256, kHandlers = 0x900, kHandler = 16, kTimer = 0, kKeyboard = 1, kMasterEoi = 2, kSlaveEoi = 3, kFpu = 4;
-constexpr uint32_t kText = 0xB8000, kColumns = 80, kRows = 25, kGraphics = 0xA0000;
-
-// Data area
-constexpr uint32_t kEquipment = 0x10, kMemory = 0x13, kShift = 0x17, kHead = 0x1A, kTail = 0x1C, kKeys = 0x1E, kKeysEnd = 0x3E, kMode = 0x49, kWidth = 0x4A, kPageBytes = 0x4C,
-                   kCursor = 0x50, kCursorShape = 0x60, kPage = 0x62, kCrtc = 0x63, kTicks = 0x6C, kKeysStart = 0x80, kKeysStop = 0x82, kLastRow = 0x84, kCharHeight = 0x85;
-constexpr uint8_t kRight = 1, kLeft = 2, kCtrl = 4, kAlt = 8, kCaps = 0x40;
-constexpr uint64_t kTicksPerDay = 0x1800B0;
-
-// Characters of the keys with and without shift, by scan code
-constexpr char kPlain[] = "\0\0331234567890-=\b\tqwertyuiop[]\r\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
-constexpr char kShifted[] = "\0\033!@#$%^&*()_+\b\0QWERTYUIOP{}\r\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 ";
-constexpr uint8_t kScanCtrl = 0x1D, kScanShift = 0x2A, kScanRight = 0x36, kScanAlt = 0x38, kScanCaps = 0x3A, kScanF1 = 0x3B, kExtended = 0xE0;
-
-uint8_t bcd(int n) { return static_cast<uint8_t>(n / 10 << 4 | n % 10); }
-
-} // namespace
+static uint8_t bcd(int n) { return static_cast<uint8_t>(n / 10 << 4 | n % 10); }
 
 void Bios::install(Machine& machine) {
     for (uint32_t v = 0; v < kVectors; ++v) {
@@ -106,215 +88,6 @@ void Bios::service(Machine& machine, abi::VmRegs& regs) {
     case 0x19: return machine.stop(Machine::Stop::kReset);
     case 0x1A: return clock();
     default: return dos(vector);
-    }
-}
-
-// --- Keyboard ---
-
-void Bios::push_key(uint16_t code) {
-    const uint16_t tail = bda<uint16_t>(kTail);
-    uint16_t next = static_cast<uint16_t>(tail + 2u);
-    if (next >= bda<uint16_t>(kKeysStop)) next = bda<uint16_t>(kKeysStart);
-    if (next == bda<uint16_t>(kHead)) return; // full
-    set_bda(tail, code);
-    set_bda(kTail, next);
-}
-
-bool Bios::key(bool take, uint16_t& code) {
-    const uint16_t head = bda<uint16_t>(kHead);
-    if (head == bda<uint16_t>(kTail)) return false;
-    code = bda<uint16_t>(head);
-    if (take) set_bda(kHead, static_cast<uint16_t>(head + 2u < bda<uint16_t>(kKeysStop) ? head + 2u : bda<uint16_t>(kKeysStart)));
-    return true;
-}
-
-void Bios::keyboard_irq() {
-    uint8_t scan = 0;
-    machine_->ps2().io(kPs2Data, true, scan);
-    if (scan == kExtended) return; // the keys behind it have the codes of the number pad
-    const uint8_t make = scan & 0x7Fu;
-    uint8_t shift = bda<uint8_t>(kShift);
-    const uint8_t bit = make == kScanShift ? kLeft : make == kScanRight ? kRight : make == kScanCtrl ? kCtrl : make == kScanAlt ? kAlt : 0;
-    if (bit) shift = static_cast<uint8_t>(scan & 0x80u ? shift & ~bit : shift | bit);
-    if (scan == kScanCaps) shift ^= kCaps;
-    set_bda(kShift, shift);
-    if (bit || scan & 0x80u || make == kScanCaps) return;
-    uint8_t code = make, c = 0;
-    const bool shifted = shift & (kLeft | kRight);
-    if (make >= kScanF1 && make < kScanF1 + 10) {
-        code = static_cast<uint8_t>(shift & kAlt ? make + 0x2D : shift & kCtrl ? make + 0x23 : shifted ? make + 0x19 : make);
-    } else if (make < sizeof(kPlain) - 1u) {
-        c = static_cast<uint8_t>((shifted ? kShifted : kPlain)[make]);
-        if (shift & kCaps && ((c | 0x20) >= 'a' && (c | 0x20) <= 'z')) c ^= 0x20;
-        if (make == 0x0F && shifted) c = 0; // back tab
-        if (shift & kAlt) {
-            if (make >= 0x02 && make <= 0x0D) code = static_cast<uint8_t>(make + 0x76);
-            c = 0;
-        } else if (shift & kCtrl) {
-            const uint8_t letter = c | 0x20;
-            if (letter >= 'a' && letter <= 'z') c = letter & 0x1F;
-            else if (c == '[' || c == '\\' || c == ']') c &= 0x1F;
-            else if (c == '\b') c = 0x7F;
-            else if (c == '\r') c = '\n';
-            else if (c != ' ' && c != 0x1B) return;
-        }
-    }
-    push_key(static_cast<uint16_t>(code << 8 | c));
-}
-
-// A byte of the terminal becomes keys pressed and released.
-// A person sees a full buffer, a paste does not. Programs with their own handler do not fill it.
-bool Bios::room(Machine& machine) const {
-    const uint32_t handler = static_cast<uint32_t>(kRom) << 16 | (kHandlers + kKeyboard * kHandler);
-    const uint32_t bytes = bda<uint16_t>(kKeysStop) - bda<uint16_t>(kKeysStart), used = vm_.get<uint32_t>(0x09 * 4u) == handler ? (bda<uint16_t>(kTail) + bytes - bda<uint16_t>(kHead)) % bytes / 2u : 0u;
-    return (machine.ps2().keys() + 1u) / 2u + used + 1u < bytes / 2u; // make and release
-}
-
-void Bios::type(Machine& machine, uint8_t c) {
-    Ps2& ps2 = machine.ps2();
-    auto stroke = [&ps2](uint8_t scan, uint8_t with = 0) {
-        if (with) ps2.key(with);
-        ps2.key(scan), ps2.key(scan | 0x80u);
-        if (with) ps2.key(with | 0x80u);
-    };
-    if (escape_.size() == 1 && c != '[' && c != 'O') escape_.clear(), stroke(1);
-    if (!escape_.empty()) {
-        escape_.push_back(c);
-        if (escape_.size() == 2 || (c >= '0' && c <= '9') || c == ';') return;
-        const std::string s(reinterpret_cast<const char*>(escape_.data()) + 2, escape_.size() - 2);
-        escape_.clear();
-        constexpr struct { const char* text; uint8_t scan; } kSequences[] = {
-            {"A", 0x48}, {"B", 0x50}, {"C", 0x4D}, {"D", 0x4B}, {"H", 0x47}, {"F", 0x4F}, {"1~", 0x47}, {"2~", 0x52}, {"3~", 0x53}, {"4~", 0x4F}, {"5~", 0x49}, {"6~", 0x51},
-            {"P", 0x3B}, {"Q", 0x3C}, {"R", 0x3D}, {"S", 0x3E}, {"11~", 0x3B}, {"12~", 0x3C}, {"13~", 0x3D}, {"14~", 0x3E}, {"15~", 0x3F}, {"17~", 0x40}, {"18~", 0x41}, {"19~", 0x42},
-            {"20~", 0x43}, {"21~", 0x44}};
-        for (const auto& k : kSequences)
-            if (s == k.text) stroke(k.scan);
-        return;
-    }
-    if (c == 0x1B) {
-        escape_.push_back(c);
-        if (console_.waits(20)) return; // a sequence follows
-        escape_.clear();
-    }
-    if (c == 0x7F) c = '\b';
-    if (c == '\n') c = '\r';
-    for (uint8_t scan = 1; scan < sizeof(kPlain) - 1u; ++scan) {
-        if (kPlain[scan] && static_cast<uint8_t>(kPlain[scan]) == c) return stroke(scan);
-        if (kShifted[scan] && static_cast<uint8_t>(kShifted[scan]) == c) return stroke(scan, kScanShift);
-    }
-    if (c >= 0x20) return; // not on this keyboard
-    for (uint8_t scan = 1; scan < sizeof(kPlain) - 1u; ++scan)
-        if (kPlain[scan] >= '[' && (kPlain[scan] & 0x1F) == c) return stroke(scan, kScanCtrl);
-}
-
-// --- Screen ---
-
-uint32_t Bios::cell(uint8_t page, uint8_t row, uint8_t column) const { return kText + page * bda<uint16_t>(kPageBytes) + (row * kColumns + column) * 2u; }
-
-void Bios::set_mode(uint8_t mode) {
-    const bool keep = mode & 0x80u;
-    mode &= 0x7Fu;
-    set_bda(kMode, mode);
-    set_bda(kWidth, static_cast<uint16_t>(mode == 0x13 ? 40 : kColumns));
-    set_bda(kPageBytes, static_cast<uint16_t>(0x1000));
-    for (uint32_t page = 0; page < 8; ++page) set_bda(kCursor + page * 2u, static_cast<uint16_t>(0));
-    set_bda(kCursorShape, static_cast<uint16_t>(0x0607));
-    set_bda(kPage, static_cast<uint8_t>(0));
-    set_bda(kCrtc, static_cast<uint16_t>(0x3D4));
-    set_bda(kLastRow, static_cast<uint8_t>(kRows - 1u));
-    set_bda(kCharHeight, static_cast<uint16_t>(mode == 0x13 ? 8 : 16));
-    if (keep) return;
-    if (mode == 0x13) memset(vm_.at(kGraphics, 0x10000), 0, 0x10000);
-    else
-        for (uint32_t i = 0; i < 0x4000; ++i) vm_.put(kText + i * 2u, static_cast<uint16_t>(0x0720));
-}
-
-void Bios::scroll(uint8_t lines, uint8_t attribute, uint8_t top, uint8_t left, uint8_t bottom, uint8_t right, bool down) {
-    const uint8_t page = bda<uint8_t>(kPage);
-    if (bottom >= kRows) bottom = kRows - 1u;
-    if (right >= kColumns) right = kColumns - 1u;
-    if (top > bottom || left > right) return;
-    const int height = bottom - top + 1;
-    if (lines == 0 || lines > height) lines = static_cast<uint8_t>(height);
-    for (int i = 0; i < height; ++i) {
-        const int to = down ? bottom - i : top + i, from = down ? to - lines : to + lines;
-        const bool blank = from < top || from > bottom;
-        for (uint32_t x = left; x <= right; ++x)
-            vm_.put(cell(page, static_cast<uint8_t>(to), static_cast<uint8_t>(x)),
-                    blank ? static_cast<uint16_t>(attribute << 8 | ' ') : vm_.get<uint16_t>(cell(page, static_cast<uint8_t>(from), static_cast<uint8_t>(x))));
-    }
-}
-
-void Bios::teletype(uint8_t c) {
-    const uint8_t page = bda<uint8_t>(kPage);
-    const uint16_t at = bda<uint16_t>(kCursor + page * 2u);
-    uint8_t column = static_cast<uint8_t>(at), row = static_cast<uint8_t>(at >> 8);
-    if (c == '\b') column = column ? static_cast<uint8_t>(column - 1u) : 0;
-    else if (c == '\r') column = 0;
-    else if (c == '\n') ++row;
-    else if (c != 7) {
-        if (bda<uint8_t>(kMode) <= 3) vm_.put(cell(page, row, column), c);
-        if (++column >= kColumns) column = 0, ++row;
-    }
-    if (row >= kRows) {
-        row = kRows - 1u;
-        if (bda<uint8_t>(kMode) <= 3) scroll(1, vm_.get<uint8_t>(cell(page, row, column) + 1u), 0, 0, kRows - 1u, kColumns - 1u, false);
-    }
-    set_bda(kCursor + page * 2u, static_cast<uint16_t>(row << 8 | column));
-}
-
-void Bios::put_char(uint8_t c) {
-    teletype(c);
-    console_.write(c);
-}
-
-void Bios::video() {
-    const uint8_t page = static_cast<uint8_t>(g_->rbx >> 8) & 7u;
-    const uint32_t cursor = kCursor + page * 2u;
-    const uint16_t at = bda<uint16_t>(cursor), cx = static_cast<uint16_t>(g_->rcx), dx = static_cast<uint16_t>(g_->rdx);
-    const uint8_t row = static_cast<uint8_t>(at >> 8), column = static_cast<uint8_t>(at);
-    switch (ah()) {
-    case 0x00: return set_mode(al());
-    case 0x01: return set_bda(kCursorShape, cx);
-    case 0x02: return set_bda(cursor, dx);
-    case 0x03: return set16(g_->rcx, bda<uint16_t>(kCursorShape)), set16(g_->rdx, at);
-    case 0x05: return set_bda(kPage, static_cast<uint8_t>(al() & 7u));
-    case 0x06:
-    case 0x07:
-        return scroll(al(), static_cast<uint8_t>(g_->rbx >> 8), static_cast<uint8_t>(cx >> 8), static_cast<uint8_t>(cx), static_cast<uint8_t>(dx >> 8), static_cast<uint8_t>(dx), ah() == 0x07);
-    case 0x08: return set16(g_->rax, vm_.get<uint16_t>(cell(page, row, column)));
-    case 0x09:
-    case 0x0A:
-        for (uint32_t i = 0; i < cx && row * kColumns + column + i < kRows * kColumns; ++i) {
-            const uint32_t to = cell(page, row, column) + i * 2u;
-            vm_.put(to, al());
-            if (ah() == 0x09) vm_.put(to + 1u, static_cast<uint8_t>(g_->rbx));
-        }
-        return;
-    case 0x0E: return put_char(al());
-    case 0x0F:
-        set16(g_->rax, bda<uint16_t>(kWidth) << 8 | bda<uint8_t>(kMode));
-        return set_high(g_->rbx, bda<uint8_t>(kPage));
-    case 0x12:
-        if (static_cast<uint8_t>(g_->rbx) == 0x10) set16(g_->rbx, 3), set16(g_->rcx, 9); // colour, 256 KiB
-        return;
-    case 0x13: {
-        const bool attributes = al() & 2u;
-        uint32_t from = linear(g_->es.selector, g_->rbp);
-        set_bda(cursor, dx);
-        for (uint32_t i = 0; i < cx; ++i) {
-            const uint8_t c = vm_.get<uint8_t>(from++), a = attributes ? vm_.get<uint8_t>(from++) : static_cast<uint8_t>(g_->rbx);
-            const uint16_t to = bda<uint16_t>(cursor);
-            if (c >= ' ') vm_.put(cell(page, static_cast<uint8_t>(to >> 8), static_cast<uint8_t>(to)) + 1u, a);
-            put_char(c);
-        }
-        if (!(al() & 1u)) set_bda(cursor, at);
-        return;
-    }
-    case 0x1A:
-        if (al() == 0) set_low(g_->rax, 0x1A), set16(g_->rbx, 0x0008); // VGA with a colour monitor
-        return;
-    default: return;
     }
 }
 
