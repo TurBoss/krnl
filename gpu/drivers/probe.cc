@@ -346,17 +346,14 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
         if (ll < 17 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
         const uint16_t vend = parse_hex_n(ln + 8, 4);
         const uint16_t did  = parse_hex_n(ln + 13, 4);
-        bool bmg = false, listed = false;
+        bool listed = false;
         for (size_t i = 0; i < count; ++i) {
             const auto& drv = table[i];
             if (drv.vendor == vend && drv.device == did) {
                 listed = true;
                 if (FbDev* d = map_and_probe(ring, ln, drv.probe)) return d;
-                // Battlemage must never fall through to the legacy integrated Intel display driver.
-                if (vend == abi::kPciVendIntel && (did == 0xE212u || did == 0xE223u)) bmg = true;
             }
         }
-        if (bmg) continue;
         if (table == kNativeGpuDrivers && vend == abi::kPciVendAti && abi::pci_is_amd_gcn(did)) {
             if (FbDev* d = map_and_probe(ring, ln, probe_amd_gcn_pci)) return d;
         }
