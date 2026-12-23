@@ -143,7 +143,9 @@ of the client. The order of the first and the last does not matter.
   between two submits of which the first read shared memory, and keeps no copy of the contents of a shared buffer across submits.
 - A reset of the GPU keeps the mappings. After one that failed, `hw_sys_unmap` is not called any more.
 - gpu-srv sets `kDrmCapShmBuffer` when the driver has the pair and `hw_fence`, or when the pipe runs in software, which reads the
-  pages directly. A driver with neither keeps the paths of today.
+  pages directly. A driver with neither keeps the paths of today. A fixed-function driver (`draw_tris`) with `hw_sys_map`
+  gets its shared buffers mapped like a `pipe_draw` driver; one without it shares them with the CPU, as tnl reads the
+  vertices there.
 
 **Not part of this step**
 - A flag for memory that the GPU only reads: nothing would use it yet.
