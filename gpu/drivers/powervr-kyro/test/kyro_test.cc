@@ -10,7 +10,9 @@
 #include "drivers/powervr-kyro/kyro_display.cc"
 #include "drivers/powervr-kyro/kyro_3d.cc"
 #include "drivers/powervr-kyro/kyro_render.cc"
+#include "drivers/powervr-kyro/kyro_ucode.cc"
 #include "drivers/powervr-kyro/test/emu.h"
+#include "drivers/powervr-kyro/test/pmx2.h"
 #include "drivers/common/test/fixed_driver.h"
 #include <algorithm>
 #include <array>
@@ -42,9 +44,11 @@ void w32(uintptr_t regs, uint32_t off, uint32_t v) {
 uint16_t r16(uintptr_t, uint32_t off) { return g_emu.read16(off); }
 void w16(uintptr_t, uint32_t off, uint16_t v) { g_emu.write16(off, v); }
 void cfg_w16(abi::IoRing*, uint32_t, uint16_t off, uint16_t v) { g_emu.cfg_write16(off, v); }
-uint64_t now_us(abi::IoRing*) { return g_clock += 3; }
-void sleep_ms(abi::IoRing*, uint32_t ms) { g_clock += uint64_t{ms} * 1000; }
-void delay_us(abi::IoRing*, uint32_t us) { g_clock += us; }
+void tick();
+uint64_t now_us(abi::IoRing*) { return g_clock += 3, tick(), g_clock; }
+void sleep_ms(abi::IoRing*, uint32_t ms) { g_clock += uint64_t{ms} * 1000, tick(); }
+void delay_us(abi::IoRing*, uint32_t us) { g_clock += us, tick(); }
+void tick() { g_emu.pcore.tick(g_clock); }
 } // namespace fb::kyro
 
 namespace {
@@ -75,6 +79,22 @@ std::vector<uint8_t> edid_1024x768() { return make_edid(6500, 1024, 320, 24, 136
 // 1280x1024@60, VSync positive, HSync negative
 std::vector<uint8_t> edid_1280x1024() { return make_edid(10800, 1280, 408, 48, 112, 1024, 42, 1, 3, 0x1c); }
 
+constexpr uint32_t kFbPhys = 0xe0000000u, kRegPhys = 0xe8000000u; // the BARs' bus addresses
+bool g_ccb = false; // 3D cards open with the firmware running
+
+// The synthetic firmware started, or the images given
+bool start_firmware(std::vector<std::vector<uint8_t>>* replace = nullptr, const char** why_out = nullptr) {
+    std::vector<std::vector<uint8_t>> bytes;
+    for (const pmx2::Image& i : pmx2::images()) bytes.push_back(i.bytes());
+    if (replace) bytes = *replace;
+    K::UcFile f[K::kUcFiles];
+    for (uint32_t i = 0; i < K::kUcFiles; ++i) f[i] = {bytes[i].data(), bytes[i].size()};
+    const char* why = nullptr;
+    const bool ok = K::ucode_start(&g_kyro, f, why);
+    if (why_out) *why_out = why;
+    return ok;
+}
+
 struct CardCfg {
     uint8_t rev = 0x0f;
     uint16_t subsys = 0x0110, subsys_vendor = 0x104a; // memory type 1, speed 2
@@ -97,6 +117,7 @@ bool open_card(const CardCfg& c = {}) {
     d.regs = kRegsToken, d.rev = c.rev, d.subsys = c.subsys, d.subsys_vendor = c.subsys_vendor;
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data());
     d.base.mode_missing = on_missing;
+    d.uc.fb_phys = g_emu.pcore.fb_phys = kFbPhys, d.uc.reg_phys = g_emu.pcore.reg_phys = kRegPhys;
     if (!K::core_init(&d)) return false;
     d.vram = K::vram_detect(&d, c.vram);
     return K::attach(&d);
@@ -189,13 +210,14 @@ void test_init() {
     c = {};
     c.subsys = 0x0050;
     check(!open_card(c), "%s: attach refused", g_where.c_str());
-    // 16 MiB that alias at 32: the detection stops at the first alias
+    // 16 MiB that alias at 32: the detection stops at the first alias; firmware, cursor slots and scene at the top
     g_where = "init, 16 MiB";
     c = {};
     c.vram = 16u << 20;
     const bool opened = open_card(c);
     const uint32_t scene = K::scene_bytes(16u << 20);
-    check(opened && g_kyro.vram == 16u << 20 && g_kyro.scene_off == ((16u << 20) - K::kCursorSlot * 2 - scene) / 0x10000 * 0x10000 &&
+    check(opened && g_kyro.vram == 16u << 20 && g_kyro.scene_off == (K::kUcodeBase - K::kCursorSlot * 2 - scene) / 0x10000 * 0x10000 &&
+              g_kyro.cursor_off == K::kUcodeBase - K::kCursorSlot * 2 && g_kyro.reserved == (16u << 20) - g_kyro.scene_off &&
               g_kyro.base.vram_low_end == g_kyro.scene_off && g_kyro.pb_dwords * 4 + KYRO_SCENE_PB_OFFSET >= scene,
           "%s: open %d, %u MB, heap below %zx", g_where.c_str(), opened, g_kyro.vram >> 20, g_kyro.base.vram_low_end);
 }
@@ -370,6 +392,7 @@ bool open_3d(uint32_t vram = kVram) {
     const bool ok = open_card(c);
     g_rig.caps = {};
     if (ok) g_kyro.base.pipe_caps(&g_kyro.base, g_rig.caps);
+    if (ok && g_ccb) check(start_firmware() && g_kyro.uc.on, "%s: firmware started", g_where.c_str());
     return check(ok && g_kyro.base.draw_tris, "3D card open");
 }
 
@@ -805,6 +828,94 @@ void test_order() {
     check(ok && std::count(hidden.begin(), hidden.end(), 0xff000080u) == 64 * 64, "%s: %08x", g_where.c_str(), hidden[0]);
 }
 
+// A texture coordinate 0.8 of a 16-bit code above a code (kyro_uv_half truncates): nearest texels along a row, the
+// vertex placed so the pixel centres sit 0.1 texel into theirs; truncated, they fall 0.1 texel into the one before
+void test_uv_round() {
+    open_3d();
+    g_where = "texture coordinates rounded to 16 bits";
+    constexpr uint32_t kTw = 512, kTh = 8, kRow = 20;
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt);
+    const P::Texture tex = make_texture(PipeTexTarget::k2D, kTw, kTh, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt);
+    auto texel = [](uint32_t i) { return 0xff000000u | ((i * 37u) & 255) << 16 | ((i * 91u) & 255) << 8 | (i & 255); };
+    std::vector<uint32_t> px(kTw * kTh);
+    for (uint32_t i = 0; i < px.size(); ++i) px[i] = texel(i % kTw);
+    bool ok = dev()->pipe_tex_write(dev(), tex, 0, 0, 0, 0, kTw, kTh, px.data());
+    f->unit[0].flags = abi::kPipeEnvEnable;
+    plain_env(f->unit[0].env), f->unit[0].env.op_rgb = f->unit[0].env.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
+    P::TexBinding& tb = st->tex[1][0];
+    tb.tex = tex, tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.mag = tb.samp.min = abi::PipeFilter::kNearest;
+    tb.samp.wrap[0] = tb.samp.wrap[1] = abi::PipeWrap::kRepeat;
+    const float x0 = 10.6f, x1 = x0 + 256, u0 = 2048.8f / 2048, u1 = u0 + 0.5f, v = 0.5f / kTh;
+    std::vector<float> d;
+    for (const int k : {0, 1, 2, 2, 1, 3}) {
+        const fb::tnl::Vertex vx = {k & 1 ? x1 : x0, static_cast<float>(kRow + (k >> 1 ? 4 : 0)), 0.5f, 1.0f, ~0u, 0xff000000u};
+        const size_t at = d.size();
+        d.resize(at + 10), memcpy(&d[at], &vx, sizeof(vx));
+        d[at + 6] = k & 1 ? u1 : u0, d[at + 7] = v, d[at + 8] = 0, d[at + 9] = 1;
+    }
+    fb::tnl::Batch b;
+    b.data = d.data(), b.verts = 6, b.stride = 10, b.units = 1;
+    ok &= dev()->draw_tris(dev(), *st, b);
+    g_rig.finish();
+    const std::vector<uint32_t> out = pixels(st->color[0], true);
+    uint32_t bad = 0;
+    for (uint32_t x = 11; x < 266; ++x) {
+        const double u = u0 + (x + 0.5 - static_cast<double>(x0)) / 512;
+        bad += ((out[(kRow + 1) * kW + x] ^ texel(static_cast<uint32_t>(std::floor(u * kTw)) % kTw)) & 0xffffffu) != 0;
+    }
+    check(ok && !bad, "%s: %u wrong pixels", g_where.c_str(), bad);
+}
+
+// The synthetic PMX2 images link, boot both threads and render through BG3D packets; broken images leave the direct start
+void test_firmware() {
+    g_where = "firmware";
+    open_3d();
+    const char* why = nullptr;
+    check(start_firmware(nullptr, &why) && g_kyro.uc.on && g_emu.pcore.booted, "%s: started (%s)", g_where.c_str(), why ? why : "");
+    check(g_kyro.uc.event_mask == ~0x800u && g_emu.pcore.event_mask == ~0x800u && g_emu.pcore.comif_calls == 1 && g_emu.pcore.dumps == 1,
+          "%s: event mask %x", g_where.c_str(), g_kyro.uc.event_mask);
+    check(g_kyro.uc.bg3d_api[0] && g_kyro.uc.rt3d_api[3] && g_kyro.uc.t0_entry >= kFbPhys + K::kUcodeBase, "%s: entry points", g_where.c_str());
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt);
+    std::vector<float> data;
+    quad(data, 0, 0, 64, 64, 0.5f, 0xff336699u, nullptr);
+    fb::tnl::Batch b;
+    b.data = data.data(), b.verts = 6, b.stride = 6;
+    for (uint32_t i = 0; i < 3; ++i) check(dev()->draw_tris(dev(), *st, b), "%s: draw %u", g_where.c_str(), i), dev()->hw_flush(dev());
+    g_rig.finish();
+    const std::vector<uint32_t> px = pixels(st->color[0], true);
+    check(g_emu.pcore.renders == 3 && g_emu.isp.renders == 3 && (px[10 * kW + 10] & 0xffffff) == 0x336699 && !g_kyro.rstats.timeouts,
+          "%s: %lu BG3D renders, pixel %08x", g_where.c_str(), static_cast<unsigned long>(g_emu.pcore.renders), px[10 * kW + 10]);
+    check(dev()->hw_set(dev(), "ccb", 3, 0) && !g_kyro.uc.on && g_emu.vram[K::kUcodeBase] == 0, "%s: stopped", g_where.c_str());
+    const bool again = dev()->draw_tris(dev(), *st, b);
+    g_rig.finish();
+    check(again && g_emu.isp.renders == 4 && g_emu.pcore.renders == 3, "%s: direct start again", g_where.c_str());
+
+    std::vector<std::vector<uint8_t>> good;
+    for (const pmx2::Image& i : pmx2::images()) good.push_back(i.bytes());
+    auto refused = [&](const char* name, auto&& change) {
+        open_3d();
+        std::vector<std::vector<uint8_t>> bad = good;
+        std::vector<pmx2::Image> img = pmx2::images();
+        change(bad, img);
+        const bool ok = start_firmware(&bad);
+        check(!ok && !g_kyro.uc.on && g_emu.vram[K::kUcodeBase + 4] == 0 && !g_emu.pcore.booted, "%s: %s refused", g_where.c_str(), name);
+    };
+    refused("images out of order", [](auto& b, auto&) { std::swap(b[0], b[1]); });
+    refused("a truncated image", [](auto& b, auto&) { b[2].resize(b[2].size() - 4); });
+    refused("a trailing word", [](auto& b, auto&) { b[3].push_back(0), b[3].push_back(0), b[3].push_back(0), b[3].push_back(0); });
+    refused("an import without its export", [](auto& b, auto& i) { i[0].exports.pop_back(), b[0] = i[0].bytes(); });
+    refused("a register import without its export", [](auto& b, auto& i) { i[0].regexp.clear(), b[0] = i[0].bytes(); });
+    refused("a section kind 4", [](auto& b, auto& i) { i[2].sec[0].kind = 4, b[2] = i[2].bytes(); });
+    refused("an RT3D of three entries", [](auto& b, auto& i) { i[2].apis.pop_back(), b[2] = i[2].bytes(); });
+    refused("a pool beyond the heaps", [](auto& b, auto& i) { i[3].sec[0].pool = 4, b[3] = i[3].bytes(); });
+    refused("more registers than a bank holds", [](auto& b, auto& i) { i[0].banks[0].shared = 30, b[0] = i[0].bytes(); });
+    refused("a fixup outside its section", [](auto& b, auto& i) { i[1].fixgroups[0].fix[0].dword = 1000, b[1] = i[1].bytes(); });
+}
+
 // Clears of a depth buffer without a colour target: the CPU writes D28S4 within the scissor and masks
 void test_zs_alone() {
     open_3d();
@@ -824,7 +935,8 @@ void test_zs_alone() {
     c.mask = abi::kPipeClearDepth | abi::kPipeClearStencil, c.depth = 0.25f, c.stencil = 0xa;
     ok &= dev()->pipe_clear(dev(), *st, c);
     g_rig.finish();
-    const uint32_t pitch = K::zs_pitch(kZw) / 4, outer = K::kyro_depth_pack(std::bit_cast<uint32_t>(0.75f), 3), inner = K::kyro_depth_pack(std::bit_cast<uint32_t>(0.75f), 3 & ~5u | (0xa & 5u));
+    const uint32_t pitch = K::zs_pitch(kZw) / 4, outer = K::kyro_depth_pack(std::bit_cast<uint32_t>(0.75f), 3);
+    const uint32_t inner = K::kyro_depth_pack(std::bit_cast<uint32_t>(0.75f), (3 & ~5u) | (0xa & 5u));
     uint32_t bad = 0;
     for (uint32_t y = 0; y < kZh; ++y)
         for (uint32_t x = 0; x < kZw; ++x) {
@@ -833,6 +945,35 @@ void test_zs_alone() {
             bad += v != (x >= 10 && x < 40 && y >= 20 && y < 25 ? inner : outer);
         }
     check(ok && !bad, "%s: %u wrong words", g_where.c_str(), bad);
+}
+
+// Quads over a 1600x1200 target, 3750 tiles each: one triangle's list entries outgrow the merge window's slack
+void test_full_big() {
+    open_3d();
+    g_where = "full parameter block, 1600x1200";
+    constexpr uint32_t kBw = 1600, kBh = 1200, kAt = 4u << 20, kQuads = 100;
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    P::Surface s;
+    s.fmt = PipeFmt::kB8G8R8A8Unorm, s.width = s.tex_width = kBw, s.height = s.tex_height = kBh, s.pitch = kBw * 4, s.mem = {kAt, uint64_t{kBw} * kBh * 4};
+    st->ncolor = 1, st->color[0] = s;
+    bool ok = true;
+    const uint64_t full = g_kyro.rstats.full;
+    for (uint32_t i = 0; i < kQuads; ++i) {
+        std::vector<float> data;
+        quad(data, 0, 0, kBw, kBh, 0.5f, 0xff000000u | i * 0x020301u, nullptr);
+        fb::tnl::Batch b;
+        b.data = data.data(), b.verts = 6, b.stride = 6;
+        ok &= dev()->draw_tris(dev(), *st, b);
+    }
+    g_rig.finish();
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < kBw * kBh; ++i) {
+        uint32_t v;
+        memcpy(&v, &g_emu.vram[kAt + size_t{i} * 4], 4);
+        bad += (v & 0xffffffu) != ((kQuads - 1) * 0x020301u & 0xffffffu);
+    }
+    check(ok && !bad && g_kyro.rstats.full > full, "%s: %u wrong pixels, %lu full scenes", g_where.c_str(), bad, static_cast<unsigned long>(g_kyro.rstats.full - full));
 }
 
 // What the hardware has not is named
@@ -855,6 +996,11 @@ void test_notes() {
         s.tex[1][0].samp.mip = abi::PipeMipFilter::kLinear, s.tex[1][0].samp.lod_bias = 5, s.tex[1][0].samp.max_lod = 10;
     });
     run("fog of this texture environment", true, [](P::State&, P::Fixed& f) { f.fog = abi::PipeFog::kLinear, f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kAdd); });
+    run("fog of this texture environment", true, [](P::State&, P::Fixed& f) { // the primary colour squared: no scale folds into it
+        f.fog = abi::PipeFog::kLinear, f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kModulate);
+        f.unit[0].env.src_rgb[0] = f.unit[0].env.src_rgb[1] = static_cast<uint32_t>(abi::PipeEnvSrc::kPrimary);
+        f.unit[0].env.operand_rgb[0] = f.unit[0].env.operand_rgb[1] = static_cast<uint32_t>(abi::PipeEnvOperand::kColor);
+    });
 }
 
 } // namespace
@@ -880,10 +1026,19 @@ int main(int argc, char** argv) {
     if (want("maxlod")) test_max_lod();
     if (want("full"))
         for (const uint32_t cell : {8u, 0u}) test_full_scene(16u << 20, cell), test_full_scene(32u << 20, cell);
-    if (want("big")) test_big_target();
+    if (want("big")) test_big_target(), test_full_big();
     if (want("zs")) test_zs_alone();
     if (want("order")) test_order();
+    if (want("uv")) test_uv_round();
     if (want("pictures")) test_pictures(rounds);
+    if (want("firmware")) test_firmware();
+    if (want("ccb")) { // the picture, order and full-block tests again, each scene through the BG3D firmware
+        g_ccb = true;
+        test_order(), test_full_scene(16u << 20, 0), test_render_to_texture_kyro(rounds / 20 + 1), test_pictures(rounds / 4 + 1);
+        check(g_emu.pcore.renders && g_emu.pcore.renders == g_emu.isp.renders, "ccb: %lu of %lu renders through BG3D",
+              static_cast<unsigned long>(g_emu.pcore.renders), static_cast<unsigned long>(g_emu.isp.renders));
+        g_ccb = false;
+    }
     printf("KYRO TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);
