@@ -66,27 +66,33 @@ uint8_t* sys_cpu(const FbDev* self, uint64_t off, uint64_t bytes) {
     return b ? b->bo.cpu + (gpu_addr(off) - b->bo.gpu) : nullptr;
 }
 
-// CPU access to a range in order with queued GPU work: the jobs that use it finish first
-bool sys_ready(Device& d, SysBo& b) {
-    if (b.in_batch && !flush(d)) return false;
-    return !b.seq || wait(d, g_pipe.queue, b.seq, kIdleUs);
+void wait_idle(FbDev*) {
+    Device& d = *g_pipe.dev;
+    flush(d);
+    if (!wait(d, g_pipe.queue, last_seq(g_pipe.queue), kIdleUs) && !g_pipe.queue.lost) stop_all(d, g_pipe.queue);
+    reclaim(d);
+}
+
+// CPU access to [off, off + bytes) in order with queued GPU work: the jobs that use it finish first. Display memory
+// has no use tracking, all work finishes.
+bool ready(FbDev* self, uint64_t off, uint64_t bytes) {
+    Device& d = *g_pipe.dev;
+    SysBo* b = off + bytes > self->vram_bytes ? sys_find(gpu_addr(off), bytes) : nullptr;
+    if (!b) return wait_idle(self), !self->hw_lost;
+    if (b->in_batch && !flush(d)) return false;
+    return !b->seq || wait(d, g_pipe.queue, b->seq, kIdleUs);
 }
 
 bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     uint8_t* cpu = sys_cpu(self, dst, bytes);
-    if (!cpu) return false;
-    // Display memory is outside the GPU's reach: nothing orders against it
-    if (dst + bytes > self->vram_bytes && !sys_ready(*g_pipe.dev, *sys_find(gpu_addr(dst), bytes))) return false;
+    if (!cpu || !ready(self, dst, bytes)) return false;
     __builtin_memcpy(cpu, data, bytes);
     return true;
 }
 
 bool pipe_copy(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
     uint8_t *to = sys_cpu(self, dst, bytes), *from = sys_cpu(self, src, bytes);
-    if (!to || !from) return false;
-    Device& d = *g_pipe.dev;
-    if (dst + bytes > self->vram_bytes && !sys_ready(d, *sys_find(gpu_addr(dst), bytes))) return false;
-    if (src + bytes > self->vram_bytes && !sys_ready(d, *sys_find(gpu_addr(src), bytes))) return false;
+    if (!to || !from || !ready(self, dst, bytes) || !ready(self, src, bytes)) return false;
     __builtin_memmove(to, from, bytes);
     return true;
 }
@@ -101,13 +107,6 @@ bool fence_passed(FbDev*, uint64_t token) {
     progress(d, g_pipe.queue);
     reclaim(d);
     return passed(g_pipe.queue, token);
-}
-
-void wait_idle(FbDev*) {
-    Device& d = *g_pipe.dev;
-    flush(d);
-    if (!wait(d, g_pipe.queue, last_seq(g_pipe.queue), kIdleUs) && !g_pipe.queue.lost) stop_all(d, g_pipe.queue);
-    reclaim(d);
 }
 
 void hw_flush(FbDev*) { flush(*g_pipe.dev); }
@@ -142,8 +141,7 @@ bool tex_access(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer
     Layout l;
     if (!tex_layout(g_pipe.dev->ver(), t, l) || t.mem.size < l.size) return false;
     uint8_t* cpu = sys_cpu(self, t.mem.vram, l.size);
-    if (!cpu) return false;
-    wait_idle(self);
+    if (!cpu || !ready(self, t.mem.vram, l.size)) return false;
     if (t.fmt != abi::PipeFmt::kZ24UnormS8Uint || t.stencil) return tex_copy(l, cpu, level, layer, x, y, w, h, rows, write);
     gpu::Vec<uint32_t> tmp;
     const uint64_t n = uint64_t{w} * h;
@@ -208,7 +206,7 @@ bool color_rows(FbDev* self, const ColorSurf& c, const P::Rect& r, uint8_t* rows
 bool color_cpu_begin(FbDev* self, const ColorSurf& c, const P::Rect& r, bool keep, CpuRows& out) {
     const uint32_t cpp = P::fmt_info(c.fmt).bytes;
     if (c.tiling != kColorTiling || !r.w || !r.h || !g_pipe.view.resize(size_t{r.w} * r.h * cpp)) return false;
-    wait_idle(self);
+    if (!ready(self, c.vram_off, 1)) return false;
     if (keep && !color_rows(self, c, r, g_pipe.view.data(), false)) return false;
     out.at = g_pipe.view.data(), out.pitch = r.w * cpp;
     return true;
@@ -221,8 +219,7 @@ void color_cpu_end(FbDev* self, const ColorSurf& c, const P::Rect& r, bool writt
 
 bool color_read(FbDev* self, const ColorSurf& c, const P::Rect& r, uint8_t* out, uint32_t pitch) {
     const uint32_t cpp = P::fmt_info(c.fmt).bytes;
-    if (c.tiling != kColorTiling || pitch != r.w * cpp) return false;
-    wait_idle(self);
+    if (c.tiling != kColorTiling || pitch != r.w * cpp || !ready(self, c.vram_off, 1)) return false;
     return color_rows(self, c, r, out, false);
 }
 
