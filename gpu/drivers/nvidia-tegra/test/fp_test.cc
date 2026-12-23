@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -1394,6 +1395,81 @@ TEST_F(grate_fp, blend_textured_multiply) {
     expect_color(sim, {expected[0], expected[1], expected[2], expected[3]}, 4 * fx10_tol);
 }
 
+// all equations with factors of source, destination, constant and SRC_ALPHA_SATURATE (nir_lower_blend)
+TEST_F(grate_fp, blend_equations) {
+    using BF = PipeBlendFactor;
+    uint32_t slot;
+    output(varying(4, &slot));
+    const float src[4] = {0.75f, 0.25f, 0.5f, 0.375f}, dst[4] = {0.5f, 0.625f, 0.25f, 0.75f};
+    const float bc[4] = {0.25f, 0.5f, 0.75f, 0.5f};
+    const BF factors[][2] = {
+        {BF::kSrcAlpha, BF::kOneMinusSrcAlpha}, {BF::kSrcAlphaSaturate, BF::kOne}, {BF::kOneMinusConstAlpha, BF::kDstAlpha},
+        {BF::kDstColor, BF::kSrcColor}, {BF::kConstColor, BF::kOneMinusDstColor},
+    };
+    auto factor = [&](BF f, uint32_t c) {
+        switch (f) {
+        case BF::kOne: return 1.0f;
+        case BF::kSrcAlpha: return src[3];
+        case BF::kOneMinusSrcAlpha: return 1.0f - src[3];
+        case BF::kSrcAlphaSaturate: return c < 3 ? std::fmin(src[3], 1.0f - dst[3]) : 1.0f;
+        case BF::kOneMinusConstAlpha: return 1.0f - bc[3];
+        case BF::kDstAlpha: return dst[3];
+        case BF::kDstColor: return dst[c];
+        case BF::kSrcColor: return src[c];
+        case BF::kConstColor: return bc[c];
+        case BF::kOneMinusDstColor: return 1.0f - dst[c];
+        default: return 0.0f;
+        }
+    };
+    const PipeBlendEq eqs[] = {PipeBlendEq::kAdd, PipeBlendEq::kSubtract, PipeBlendEq::kReverseSubtract, PipeBlendEq::kMin,
+                               PipeBlendEq::kMax};
+    for (PipeBlendEq eq : eqs)
+        for (const auto& f : factors) {
+            set_blend(PipeFmt::kR8G8B8A8Unorm, {0, 1, 2, 3}, eq, f[0], f[1]);
+            compile();
+            float e[4];
+            for (uint32_t c = 0; c < 4; ++c) {
+                const float s = src[c] * factor(f[0], c), d = dst[c] * factor(f[1], c);
+                float r = eq == PipeBlendEq::kAdd ? s + d : eq == PipeBlendEq::kSubtract ? s - d
+                        : eq == PipeBlendEq::kReverseSubtract ? d - s : eq == PipeBlendEq::kMin ? std::fmin(src[c], dst[c])
+                                                                                                : std::fmax(src[c], dst[c]);
+                e[c] = std::fmin(std::fmax(r, 0.0f), 1.0f);
+            }
+            FpSim sim(prog);
+            sim.inputs = {{slot, {src[0], src[1], src[2], src[3]}}};
+            std::memcpy(sim.blend_color, bc, sizeof(bc));
+            set_dest(sim, dst);
+            const int before = failures;
+            // the unorm store saturates the fx10 lanes (UNVERIFIED on hardware)
+            sim.run();
+            ASSERT_TRUE(sim.stored);
+            for (uint32_t c = 0; c < 4; ++c) EXPECT_NEAR(std::fmin(std::fmax(sim.out[c], 0.0f), 1.0f), e[c], 3 * fx10_tol) << "channel " << c;
+            if (failures != before) std::printf("  equation %u factors %u %u\n", unsigned(eq), unsigned(f[0]), unsigned(f[1]));
+        }
+}
+
+bool glsl_fs(const std::string& src, sh::Module& fs, std::string& err);
+
+// sin/cos lowering (nir lowered_sincos) against libm over [-6, 6], the error amplified 32 times past the fx10 store
+TEST_F(grate_fp, sincos_accuracy) {
+    sh::Module fs;
+    std::string err;
+    ASSERT_TRUE(glsl_fs("varying vec4 a;\nvoid main() { gl_FragColor = vec4((sin(a.x) - a.y) * 32.0, (cos(a.x) - a.z) * 32.0, 0.0, 1.0)"
+                        " + 0.5; }\n", fs, err)) << err;
+    Program p;
+    const char* why = nullptr;
+    ASSERT_TRUE(fb::tegra::fp::compile(fs, key, p, &why, search)) << (why ? why : "?");
+    for (int i = 0; i <= 48; ++i) {
+        const float x = -6.0f + 0.25f * float(i);
+        FpSim sim(p);
+        sim.inputs = {{semantic(fs.inputs[0].sem, fs.inputs[0].index), {x, std::sin(x), std::cos(x), 0.0f}}};
+        sim.run();
+        ASSERT_TRUE(sim.stored);
+        EXPECT_NEAR(sim.out[0], 0.5f, 0.06f) << "sin " << x;
+        EXPECT_NEAR(sim.out[1], 0.5f, 0.06f) << "cos " << x;
+    }
+}
+
 // The reference side of the cross-checks: interpreter inputs, texel model, kill and fragment coordinates
 TEST_F(grate_fp, interpreter_reference) {
     uint32_t ts, cs;
@@ -1535,7 +1611,8 @@ struct Rng {
 // fs on the model and the interpreter for one quad with random inputs: varyings in [0.05, 0.95], uniforms in
 // [0.1, 0.9]; tolerance 6 fx10 steps for the colour store and the fp20 rounding of the steps before it, plus
 // 2^-10 of the value
-void glsl_cross(const std::string& name, const sh::Module& fs, const Program& prog, uint32_t seed) {
+// returns the number of killed pixels
+uint32_t glsl_cross(const std::string& name, const sh::Module& fs, const Program& prog, uint32_t seed) {
     Rng rng{seed};
     std::vector<FpSim> px(4, FpSim(prog));
     float quad[4] = {};
@@ -1570,18 +1647,34 @@ void glsl_cross(const std::string& name, const sh::Module& fs, const Program& pr
     FpSim::run_pixels(ptrs);
     const uint8_t id[4] = {0, 1, 2, 3};
     cross_check(fs, cptrs, id, 6 * fx10_tol, name.c_str());
+    uint32_t killed = 0;
+    for (const FpSim& x : px) killed += x.killed;
+    return killed;
 }
 
 const char* const kCrossShaders[][2] = {
     {"if_else", "varying vec4 a;\nvoid main() { vec4 c = a; if (a.x > 0.5) c = a.yzwx * 0.5; else c.y = 1.0 - a.y; gl_FragColor = c; }\n"},
     {"const_loop", "varying vec4 a;\nvoid main() { vec4 s = vec4(0.0); for (int i = 0; i < 4; i++) s += a * float(i) * 0.1; gl_FragColor = s; }\n"},
     {"builtins", "varying vec4 a;\nvoid main() { gl_FragColor = vec4(smoothstep(0.2, 0.8, a.x), clamp(a.y * 2.0, 0.0, 1.0), mix(a.z, a.w, 0.3), step(0.5, a.w)); }\n"},
-    {"tex_discard", "uniform sampler2D s;\nvarying vec4 a;\nvoid main() { vec4 t = texture2D(s, a.xy); if (t.x < 0.3) discard;\n"
+    {"tex_discard", "uniform sampler2D s;\nvarying vec4 a;\nvoid main() { vec4 t = texture2D(s, a.xy); if (t.x < 0.5) discard;\n"
                     "  gl_FragColor = vec4(floor(a.z * 3.0) / 3.0, sign(a.w - 0.5) * 0.5 + 0.5, abs(a.x - a.y), t.y); }\n"},
     {"matrix", "uniform mat2 m;\nvarying vec4 a;\nvoid main() { gl_FragColor = vec4(m * a.xy, length(a.zw), dot(a, a) * 0.25); }\n"},
     {"derivs", "#extension GL_OES_standard_derivatives : enable\nprecision mediump float;\nvarying vec4 a;\n"
                "void main() { gl_FragColor = vec4(dFdx(a.x) * 10.0, dFdy(a.y) * 10.0, fwidth(a.z) * 5.0, 1.0); }\n"},
     {"sincos", "varying vec4 a;\nvoid main() { gl_FragColor = vec4(sin(a.x * 3.0), cos(a.y * 3.0), sin(a.z) * 0.5, 1.0) * 0.5 + 0.5; }\n"},
+    {"nested_discard", "varying vec4 a;\nvoid main() { vec4 c; if (a.x > 0.5) { if (a.y < 0.5) discard; c = a.yxzw; }\n"
+                       "  else { c = a * 0.5; if (a.z > 0.6) discard; } gl_FragColor = c; }\n"},
+    {"loop_break", "varying vec4 a;\nvoid main() { vec4 s = vec4(0.0); for (int i = 0; i < 8; i++) { s += a * 0.1; if (s.x > 0.3) break; }\n"
+                   "  if (s.y > 0.25) discard; gl_FragColor = s; }\n"},
+    {"early_return", "varying vec4 a;\nvoid main() { if (a.x < 0.4) { gl_FragColor = vec4(1.0, 0.0, a.y, 1.0); return; }\n"
+                     "  gl_FragColor = a * 0.75; }\n"},
+    {"alpha_test_chain", "uniform float mode;\nvarying vec4 a;\nvoid main() { float m = floor(mode * 3.0);\n"
+                         "  if (m == 0.0) { if (a.w < 0.3) discard; } else if (m == 1.0) { if (a.w >= 0.6) discard; }\n"
+                         "  else if (m == 2.0) { if (a.w < 0.5) discard; } gl_FragColor = a; }\n"},
+    {"loop_continue", "varying vec4 a;\nvoid main() { vec4 s = vec4(0.0); for (int i = 0; i < 6; i++) { if (float(i) * 0.15 > a.x) continue;\n"
+                      "  s += a * 0.1; if (s.y > 0.2) break; } gl_FragColor = s; }\n"},
+    {"loop_return", "varying vec4 a;\nvoid main() { for (int i = 0; i < 4; i++) { if (a.x < float(i) * 0.25) {\n"
+                    "  gl_FragColor = vec4(float(i) * 0.25, a.y, 0.0, 1.0); return; } } gl_FragColor = a; }\n"},
     {"divide", "uniform vec4 u;\nvarying vec4 a;\nvoid main() { gl_FragColor = vec4(a.x / (a.y + 0.5), inversesqrt(a.z + 0.25) * 0.5, u.x / u.y * 0.25, exp2(a.w) * 0.4); }\n"},
 };
 
@@ -1599,8 +1692,35 @@ TEST_F(grate_fp, glsl_vs_interpreter) {
         EXPECT_TRUE(done) << c[0] << ": " << (why ? why : "?");
         if (!done) continue;
         check_words(p);
-        for (uint32_t k = 0; k < 3; ++k) glsl_cross(c[0], fs, p, seed++ * 7919u);
+        uint32_t killed = 0;
+        for (uint32_t k = 0; k < 8; ++k) killed += glsl_cross(c[0], fs, p, seed++ * 7919u);
+        // the random inputs reach both sides of the discards
+        if (std::strstr(c[1], "discard")) {
+            EXPECT_GT(killed, 0u) << c[0] << ": no pixel killed";
+            EXPECT_LT(killed, 32u) << c[0] << ": all pixels killed";
+        }
     }
+}
+
+// FP_TEST_GLSL=file: the random cross-check of one fragment shader, FP_TEST_DUMP prints its program
+TEST_F(grate_fp, glsl_file) {
+    const char* path = std::getenv("FP_TEST_GLSL");
+    if (!path) return;
+    std::ifstream in(path);
+    ASSERT_TRUE(in.good()) << path;
+    const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    sh::Module fs;
+    std::string err;
+    ASSERT_TRUE(glsl_fs(src, fs, err)) << err;
+    Program p;
+    const char* why = nullptr;
+    ASSERT_TRUE(fb::tegra::fp::compile(fs, key, p, &why, search)) << (why ? why : "?");
+    if (std::getenv("FP_TEST_DUMP")) {
+        gpu::Vec<char> t;
+        disassemble(p, t);
+        std::printf("%.*s\n", int(t.size()), t.data());
+    }
+    for (uint32_t k = 0; k < 8; ++k) glsl_cross(path, fs, p, 1 + k * 7919u);
 }
 
 // NVIDIA cgc output: EXEC slots (PSEQ lines) and ALU instructions (ALU lines but nop)
