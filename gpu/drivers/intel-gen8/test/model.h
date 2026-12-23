@@ -98,6 +98,7 @@ struct Model {
         for (uint32_t n = 0; n < 4; ++n) // SKL DPLL lock follows its enable
             if (r == intel::ddi::kSklPllCtl[n])
                 at(intel::ddi::kDpllStatus) = (at(intel::ddi::kDpllStatus) & ~intel::ddi::dpll_lock(n)) | (v >> 31 ? intel::ddi::dpll_lock(n) : 0);
+        if (r == reg::kPcodeData1) CHECK(v == 0), data1_set = true; // the high operand, never a command
         if (r == reg::kPcodeMailbox && (v & reg::kPcodeBusy)) pcode(v & 0xff);
         if (r >= 0x64000 && r < 0x64500 && (r & 0xff) == 0) at(r) = (v & ~(1u << 7)) | (v & 1u << 31 ? 0 : 1u << 7);
         if (r == reg::kFwMt || r == reg::kFwRender || r == reg::kFwChvRender || r == reg::kFwChvMedia) {
@@ -126,7 +127,10 @@ struct Model {
     // GT driver mailbox: memory latencies (SKL vol 12 p.199) and SAGV control (p.198)
     uint32_t lat_sets[2]{};
     int sagv = -1;            // last SAGV request: 0 off, 3 on
+    bool data1_set = false;   // since the last command
     void pcode(uint32_t cmd) {
+        CHECK(data1_set);
+        data1_set = false;
         uint32_t& data0 = at(reg::kPcodeData0);
         if (cmd == reg::kPcodeReadLatency && data0 < 2) data0 = lat_sets[data0];
         else if (cmd == reg::kPcodeSagv) sagv = static_cast<int>(data0), data0 = 1;

@@ -134,8 +134,9 @@ inline constexpr uint32_t kCdclkCtl = 0x46000;
 // lines 18:14, blocks 9:0), PLANE_WM_TRANS, PLANE_BUF_CFG and CUR_BUF_CFG (end 25:16 and start 9:0 in blocks)
 inline constexpr uint32_t kPlaneWm = 0x70240, kPlaneWmTrans = 0x70268, kPlaneBufCfg = 0x7027c, kCurBufCfg = 0x7017c;
 inline constexpr uint32_t kSklWmEnable = 1u << 31, kSklWmLinesShift = 14;
-// GT driver mailbox (SKL vol 12 p.135: interface 0x138124, data0 0x138128, data1 0x13812c; p.198 prints 0x13812c for
-// the interface): run/busy 31, the command 7:0, which reads back 0 on success
+// GT driver mailbox: interface 0x138124 (run/busy 31, command 7:0, which reads back 0 on success), data0 0x138128 the
+// operand and result, data1 0x13812c the high operand, written 0 (SKL vol 12 p.135 cdclk and p.199 latency sequences;
+// the SAGV sequence on p.198 names 0x13812c as the interface, which p.135 gives to data1)
 inline constexpr uint32_t kPcodeMailbox = 0x138124, kPcodeData0 = 0x138128, kPcodeData1 = 0x13812c, kPcodeBusy = 1u << 31;
 inline constexpr uint32_t kPcodeReadLatency = 0x06, kPcodeSagv = 0x21;
 
