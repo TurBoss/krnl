@@ -89,4 +89,10 @@ bool tex_desc(const gpu::pipe::TexBinding& b, const TexLayout& l, bool npot_draw
 // Wrap the program does for an axis, the sampler clamps then (grate_tex_wrap_emulated)
 fp::Wrap tex_wrap(const gpu::pipe::TexBinding& b, uint32_t axis);
 
+// glLogicOp result byte of src and dst; the table on fp::kLogicOpUnit holds it at (x = src, y = dst)
+uint8_t logic_op(abi::PipeLogicOp op, uint8_t s, uint8_t d);
+constexpr uint32_t kLogicTableSize = 256;
+// The R8 texture binding of that table: nearest, clamped, one level
+gpu::pipe::TexBinding logic_table_binding();
+
 } // namespace fb::tegra::gr3d

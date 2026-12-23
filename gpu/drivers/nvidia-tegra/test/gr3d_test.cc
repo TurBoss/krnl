@@ -943,7 +943,10 @@ void test_declines() {
     CHECK(!r.fb.pipe_draw_supported(&r.fb, s.st, d));
     s.st.rs.flags &= ~abi::kPipeRsLineStipple;
     s.st.blend[0].logic = true, s.st.blend[0].logic_op = abi::PipeLogicOp::kXor;
+    CHECK(r.fb.pipe_draw_supported(&r.fb, s.st, d));
+    s.st.color[0].fmt = PipeFmt::kB5G6R5Unorm;
     CHECK(!r.fb.pipe_draw_supported(&r.fb, s.st, d));
+    s.st.color[0].fmt = PipeFmt::kB8G8R8A8Unorm;
     s.st.blend[0].logic = false;
     s.st.rs.clip_mask = 1;
     CHECK(!r.fb.pipe_draw_supported(&r.fb, s.st, d));
@@ -958,6 +961,70 @@ void test_declines() {
     CHECK(r.fb.pipe_fmt_caps(&r.fb, PipeFmt::kR32G32B32A32Float) & abi::kFmtCapVertex);
     CHECK(!(r.fb.pipe_fmt_caps(&r.fb, PipeFmt::kR10G10B10A2Unorm) & abi::kFmtCapVertex));
     CHECK(!(r.fb.pipe_fmt_caps(&r.fb, PipeFmt::kZ16Unorm) & abi::kFmtCapFilter));
+}
+
+// glLogicOp: the table on the last unit holds f(x = src, y = dst) in the sampler layout
+void test_logic_op() {
+    using L = abi::PipeLogicOp;
+    auto gl = [](L op, uint32_t s, uint32_t d) -> uint32_t {
+        constexpr L order[16] = {L::kClear, L::kAnd, L::kAndReverse, L::kCopy, L::kAndInverted, L::kNoop, L::kXor, L::kOr,
+                                 L::kNor, L::kEquiv, L::kInvert, L::kOrReverse, L::kCopyInverted, L::kOrInverted, L::kNand, L::kSet};
+        // GL_CLEAR..GL_SET are 0x1500 + the index here: bit 3 - (2 s + d) of the index is the result of a bit pair
+        uint32_t i = 0;
+        while (order[i] != op) ++i;
+        uint32_t r = 0;
+        for (uint32_t b = 0; b < 8; ++b) r |= (i >> (3u - ((s >> b & 1u) << 1 | (d >> b & 1u))) & 1u) << b;
+        return r;
+    };
+    bool all = true;
+    for (uint32_t op = 0; op < 16; ++op)
+        for (uint32_t s = 0; s < 256; ++s)
+            for (uint32_t d = 0; d < 256; ++d) all &= logic_op(L(op), uint8_t(s), uint8_t(d)) == gl(L(op), s, d);
+    CHECK(all);
+
+    Rig r;
+    Prog p;
+    CHECK(build(r, kVs, kFs, p));
+    if (!p.ok) return;
+    Scene s;
+    scene(r, p, s);
+    s.st.blend[0].logic = true, s.st.blend[0].logic_op = L::kAndReverse;
+    s.st.blend[0].enable = true;
+    s.st.blend[0].src_rgb = s.st.blend[0].src_a = abi::PipeBlendFactor::kSrcAlpha;
+    P::Draw d;
+    d.prim = PipePrim::kTriangles, d.count = 3;
+    CHECK(run(r, s, d));
+    if (r.g3.draws.empty()) return;
+    const auto g = r.g3.draws[0].regs;
+    const Bo& t = g_gr3d.logic_table[uint32_t(L::kAndReverse)];
+    CHECK(t.valid());
+    const P::TexBinding tb = logic_table_binding();
+    TexLayout l;
+    TexDesc td;
+    CHECK(tex_layout(tb.tex, l) && tex_desc(tb, l, false, td));
+    CHECK(l.layout == Layout::kBlocked);
+    CHECK_EQ(g[texture_pointer(fp::kLogicOpUnit)], t.iova + uint32_t(td.offset));
+    CHECK_EQ(g[texture_desc1(fp::kLogicOpUnit)], td.desc1);
+    CHECK_EQ(g[texture_desc1(fp::kLogicOpUnit)] >> 8 & 0xffu, uint32_t{kFmtL8});
+    CHECK_EQ(g[texture_desc1(fp::kLogicOpUnit) + 1u], td.desc2);
+    const std::vector<uint8_t> bytes = read_iova(r, t.iova, static_cast<uint32_t>(l.bytes));
+    bool table = true;
+    for (uint32_t y = 0; y < 256; ++y)
+        for (uint32_t x = 0; x < 256; ++x) table &= bytes[texel_offset(l, 0, x, y)] == gl(L::kAndReverse, x, y);
+    CHECK(table);
+    // the logic op disables blending, kCopy included; another function gets its own table
+    const char* why = nullptr;
+    const Variant* v = fs_variant(g_gr3d, s.st, *obj(s.st.fs), d.prim, &why);
+    CHECK(v && v->key.logicop && !v->key.rt[0].blend && v->key.logicop_func == uint8_t(L::kAndReverse));
+    s.st.blend[0].logic_op = L::kCopy;
+    v = fs_variant(g_gr3d, s.st, *obj(s.st.fs), d.prim, &why);
+    CHECK(v && !v->key.logicop && !v->key.rt[0].blend);
+    s.st.blend[0].logic_op = L::kNand;
+    CHECK(run(r, s, d));
+    CHECK(g_gr3d.logic_table[uint32_t(L::kNand)].valid());
+    CHECK(r.g3.draws.size() == 2);
+    if (r.g3.draws.size() == 2)
+        CHECK_EQ(r.g3.draws[1].regs[texture_pointer(fp::kLogicOpUnit)], g_gr3d.logic_table[uint32_t(L::kNand)].iova + uint32_t(td.offset));
 }
 
 } // namespace
@@ -976,6 +1043,7 @@ int main() {
     test_clear_and_layout();
     test_fences_and_2d();
     test_declines();
+    test_logic_op();
     std::printf("gr3d: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -321,4 +321,38 @@ bool tex_desc(const P::TexBinding& b, const TexLayout& l, bool npot_draw, TexDes
     return true;
 }
 
+uint8_t logic_op(abi::PipeLogicOp op, uint8_t s, uint8_t d) {
+    using L = abi::PipeLogicOp;
+    uint32_t r = s;
+    switch (op) {
+    case L::kClear: r = 0; break;
+    case L::kAnd: r = s & d; break;
+    case L::kAndReverse: r = s & ~d; break;
+    case L::kCopy: r = s; break;
+    case L::kAndInverted: r = ~s & d; break;
+    case L::kNoop: r = d; break;
+    case L::kXor: r = s ^ d; break;
+    case L::kOr: r = s | d; break;
+    case L::kNor: r = ~(s | d); break;
+    case L::kEquiv: r = ~(s ^ d); break;
+    case L::kInvert: r = ~d; break;
+    case L::kOrReverse: r = s | ~d; break;
+    case L::kCopyInverted: r = ~s; break;
+    case L::kOrInverted: r = ~s | d; break;
+    case L::kNand: r = ~(s & d); break;
+    case L::kSet: r = 0xff; break;
+    }
+    return static_cast<uint8_t>(r);
+}
+
+P::TexBinding logic_table_binding() {
+    P::TexBinding b;
+    b.tex.fmt = PipeFmt::kR8Unorm, b.tex.target = PipeTexTarget::k2D;
+    b.tex.width = b.tex.height = kLogicTableSize, b.tex.levels = 1;
+    b.tex.use = abi::kTexUseSampled, b.tex.driver_layout = true;
+    b.samp.min = b.samp.mag = abi::PipeFilter::kNearest, b.samp.mip = abi::PipeMipFilter::kNone;
+    b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kClampToEdge;
+    return b;
+}
+
 } // namespace fb::tegra::gr3d

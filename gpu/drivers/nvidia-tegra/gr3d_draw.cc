@@ -235,6 +235,14 @@ template <class F> bool split(uint32_t prim, uint32_t count, F&& f) {
     return true;
 }
 
+// Targets the fragment program applies logic ops to as GL does
+bool logic_target(PipeFmt f) {
+    switch (f) {
+    case PipeFmt::kB8G8R8A8Unorm: case PipeFmt::kR8G8B8A8Unorm: case PipeFmt::kR8Unorm: case PipeFmt::kR8G8Unorm: return true;
+    default: return P::fmt_info(f).kind == P::kFloat;
+    }
+}
+
 uint32_t hw_prim(PipePrim p) {
     switch (p) {
     case PipePrim::kPoints: return kPrimPoints;
@@ -525,6 +533,22 @@ bool rt_changed(const Job& j, const DrawCtx& c) {
     return (c.has_depth && differs(kRtDepth, c.depth)) || (c.has_stencil && differs(kRtStencil, c.stencil));
 }
 
+// The table of a logic op function in the sampler layout, made once
+const Bo* logic_table(Gr3d& g, abi::PipeLogicOp op, const TexLayout& l) {
+    Bo& t = g.logic_table[static_cast<uint32_t>(op) & 15u];
+    if (t.valid()) return &t;
+    gpu::Vec<uint8_t> rows;
+    if (!rows.resize(size_t{kLogicTableSize} * kLogicTableSize)) return nullptr;
+    for (uint32_t y = 0; y < kLogicTableSize; ++y)
+        for (uint32_t x = 0; x < kLogicTableSize; ++x)
+            rows[size_t{y} * kLogicTableSize + x] = logic_op(op, static_cast<uint8_t>(x), static_cast<uint8_t>(y));
+    Bo bo;
+    if (l.bytes > UINT32_MAX || !bo_alloc(g.drv->dev, static_cast<uint32_t>(l.bytes), bo)) return nullptr;
+    tex_rows(l, bo.cpu, 0, 0, 0, 0, kLogicTableSize, kLogicTableSize, rows.data(), kLogicTableSize, false);
+    t = bo;
+    return &t;
+}
+
 bool texture_setup(Gr3d& g, const P::State& st, DrawCtx& c, const char** why) {
     const uint32_t used = c.fs->prog.samplers_used;
     TexLayout l[fp::kNumSamplers];
@@ -539,6 +563,16 @@ bool texture_setup(Gr3d& g, const P::State& st, DrawCtx& c, const char** why) {
     c.units = used;
     for (uint32_t u = 0; u < fp::kNumSamplers; ++u) {
         if (!(used >> u & 1u)) continue;
+        if (u == fp::kLogicOpUnit && c.fs->key.logicop) {
+            const P::TexBinding tb = logic_table_binding();
+            TexLayout tl;
+            const Bo* t = tex_layout(tb.tex, tl) ? logic_table(g, abi::PipeLogicOp(c.fs->key.logicop_func), tl) : nullptr;
+            if (!t || !tex_desc(tb, tl, npot_draw, c.tex[u])) return *why = "logic op table", false;
+            c.tex_iova[u] = t->iova + static_cast<uint32_t>(c.tex[u].offset);
+            c.consts.tex_size[u][0] = c.consts.tex_size[u][1] = static_cast<float>(kLogicTableSize);
+            c.consts.tex_desc_size[u][0] = c.consts.tex_desc_size[u][1] = static_cast<float>(kLogicTableSize);
+            continue;
+        }
         const P::TexBinding& b = st.tex[1][u];
         if (!b.bound()) {
             c.tex[u] = {};
@@ -679,7 +713,7 @@ void build_key(const P::State& st, const ShaderObj& vs, const ShaderObj& fs, Pip
         rt.fmt = st.color[i].fmt;
         const P::Blend& b = st.blend[i];
         rt.colormask = b.color_mask;
-        rt.blend = b.enable;
+        rt.blend = b.enable && !b.logic; // an enabled logic op disables blending
         if (b.enable) {
             rt.eq_rgb = static_cast<uint8_t>(b.eq_rgb), rt.src_rgb = static_cast<uint8_t>(b.src_rgb);
             rt.dst_rgb = static_cast<uint8_t>(b.dst_rgb), rt.eq_a = static_cast<uint8_t>(b.eq_a);
@@ -709,6 +743,8 @@ void build_key(const P::State& st, const ShaderObj& vs, const ShaderObj& fs, Pip
         }
     }
     key.clamped_colors = vs.colors_clamped;
+    if (st.blend[0].logic && st.blend[0].logic_op != abi::PipeLogicOp::kCopy)
+        key.logicop = true, key.logicop_func = static_cast<uint8_t>(st.blend[0].logic_op);
     key.flat_colors = (st.rs.flags & abi::kPipeRsFlatShade) != 0;
     key.two_side = (st.rs.flags & abi::kPipeRsTwoSide) != 0;
     key.point_smooth = (st.rs.flags & abi::kPipeRsPointSmooth) && prim == PipePrim::kPoints;
@@ -797,9 +833,11 @@ bool draw_supported(Gr3d& g, const P::State& st, const P::Draw& d, const char** 
         for (size_t e = 0; e < vs->vp.exports.size(); ++e) exported |= vs->vp.exports[e].sem == S::Sem::kClipDist;
         if (!exported || st.rs.clip_mask > 0xffu) return *why = "clip planes", false;
     }
+    // the program applies logic ops to 8 bit unorm targets; float targets ignore them (GL 4.6 "Logical Operation")
+    const bool logic = st.blend[0].logic && st.blend[0].logic_op != abi::PipeLogicOp::kCopy;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         const P::Blend& b = st.blend[i];
-        if (b.logic && b.logic_op != abi::PipeLogicOp::kCopy) return *why = "logic op", false;
+        if (logic && st.color[i].valid() && !logic_target(st.color[i].fmt)) return *why = "logic op format", false;
         if (b.dual_source()) return *why = "dual source blend", false;
     }
     if (tri_prim(d.prim)) {

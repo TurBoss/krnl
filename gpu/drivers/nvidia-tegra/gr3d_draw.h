@@ -57,6 +57,7 @@ struct Gr3d {
     Job job;
     uint64_t next_id = 0;
     Bo spill[2], pixel_spill[2], dummy;
+    Bo logic_table[16]; // per abi::PipeLogicOp, made on first use
     bool pending3d = false; // 3D work the 2D engine has not waited for
     bool pending2d = false; // 2D work the 3D engine has not waited for
     // the hooks of attach_2d the 3D part wraps
