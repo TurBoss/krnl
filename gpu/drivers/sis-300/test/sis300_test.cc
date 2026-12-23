@@ -97,7 +97,7 @@ void test_classic_env(CardKind k) {
     uint32_t n = 0;
     for (uint32_t round = 0; round < 400; ++round) {
         abi::PipeTexEnv env[2];
-        Classic kind[2];
+        Classic kind[2] = {kModulateEnv, kModulateEnv};
         const bool alpha[2] = {rnd(2) != 0, rnd(2) != 0};
         const uint32_t stages = 1 + rnd(units);
         for (uint32_t s = 0; s < stages; ++s) {
