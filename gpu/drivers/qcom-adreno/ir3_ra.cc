@@ -164,10 +164,66 @@ bool allocate(Prog& p, uint32_t max_scalars, uint32_t& scalars, const char** err
     for (uint32_t pass = 0; pass < 2; ++pass)
         for (uint32_t r = 0; r < nv; ++r)
             if (end[r] >= 0 && (p.vregs[r].fixed != kNoV) == (pass == 0)) order[bucket[static_cast<uint32_t>(start[r] + 1)]++] = r;
+    // Copy hints: a register whose elements are each set once, by a plain mov from a scalar that dies there, may take
+    // the scalars of those sources, so the copies become moves to themselves
+    struct Hint {
+        uint32_t src, dst, elem;
+        int32_t pos; // the use of src by the mov
+    };
+    gpu::Vec<uint32_t> hfirst, defs; // defs: two bits per element, 1 = set once by a copy
+    gpu::Vec<Hint> hints;
+    gpu::Vec<uint32_t> as_src; // the hint whose source a scalar is
+    if (!hfirst.resize(nv + 1) || !defs.resize(nv) || !as_src.resize(nv)) return fail("ir3: out of memory");
+    for (uint32_t& x : as_src) x = kNoV;
+    for (uint32_t r = 0; r <= nv; ++r) hfirst[r] = 0;
+    for (uint32_t r = 0; r < nv; ++r) defs[r] = 0;
+    // Wide IR variables have partial defs that keep the rest
+    auto hintable = [&](uint32_t r) { return p.vregs[r].fixed == kNoV && (p.vregs[r].width == 1 || !p.vregs[r].var); };
+    auto copy = [&](const VInst& v) {
+        const Opnd& d = v.d;
+        const Opnd& a = v.s[0];
+        return v.kind == VInst::kOp && v.in.op == Op::kMov && d.k == K::kV && a.k == K::kV && !d.half && !a.half &&
+               !a.neg && !a.abs && v.in.src_type == v.in.type && !v.in.round && !v.in.sat && !v.in.repeat &&
+               p.vregs[a.n].width == 1 && d.off < 16;
+    };
+    for (uint32_t i = 0; i < n; ++i) {
+        const VInst& v = p.code[i];
+        if (v.d.k != K::kV) continue;
+        if (!hintable(v.d.n)) continue;
+        // every element written once, by a copy
+        for (uint32_t e = 0; e < 8 && v.d.off + e < 16; ++e)
+            if (v.dmask >> e & 1) {
+                const uint32_t sh = 2 * (v.d.off + e), now = (defs[v.d.n] >> sh & 3) == 0 && copy(v) ? 1 : 3;
+                defs[v.d.n] = (defs[v.d.n] & ~(3u << sh)) | now << sh;
+            }
+        if (copy(v)) ++hfirst[v.d.n + 1];
+    }
+    for (uint32_t r = 0; r < nv; ++r) hfirst[r + 1] += hfirst[r];
+    if (!hints.resize(hfirst[nv])) return fail("ir3: out of memory");
+    {
+        gpu::Vec<uint32_t> fill;
+        if (!fill.resize(nv)) return fail("ir3: out of memory");
+        for (uint32_t r = 0; r < nv; ++r) fill[r] = hfirst[r];
+        for (uint32_t i = 0; i < n; ++i) {
+            const VInst& v = p.code[i];
+            if (v.d.k != K::kV || !hintable(v.d.n) || !copy(v)) continue;
+            if (as_src[v.s[0].n] == kNoV) as_src[v.s[0].n] = fill[v.d.n];
+            hints[fill[v.d.n]++] = {v.s[0].n, v.d.n, v.d.off, static_cast<int32_t>(2 * i)};
+        }
+    }
     // Fixed registers first within equal starts: the first pass filled them in before the others
     gpu::Vec<int32_t> busy;
-    if (!busy.resize(kFullScalars)) return fail("ir3: out of memory");
+    gpu::Vec<uint32_t> owner;
+    if (!busy.resize(kFullScalars) || !owner.resize(kFullScalars)) return fail("ir3: out of memory");
     for (int32_t& x : busy) x = -2;
+    for (uint32_t& x : owner) x = kNoV;
+    // Element e of r may share scalar s with the hinted source that dies at its copy
+    auto shared = [&](uint32_t r, uint32_t e, uint32_t s) {
+        if ((defs[r] >> (2 * e) & 3) != 1) return false;
+        for (uint32_t h = hfirst[r]; h < hfirst[r + 1]; ++h)
+            if (hints[h].elem == e && hints[h].src == owner[s] && end[owner[s]] == hints[h].pos) return true;
+        return false;
+    };
     uint32_t top = 0;
     for (uint32_t k = 0; k < live; ++k) {
         const uint32_t r = order[k];
@@ -175,11 +231,33 @@ bool allocate(Prog& p, uint32_t max_scalars, uint32_t& scalars, const char** err
         const uint32_t limit = vr.limit < max_scalars ? vr.limit : max_scalars;
         uint32_t base = kNoV;
         if (vr.fixed != kNoV) {
-            if (vr.fixed >= max_scalars) return fail("ir3: out of registers");
-            if (busy[vr.fixed] >= start[r]) return fail("ir3: internal error: precoloured register taken");
+            if (vr.fixed + vr.width > max_scalars) return fail("ir3: out of registers");
+            for (uint32_t e = 0; e < vr.width; ++e)
+                if (busy[vr.fixed + e] >= start[r]) return fail("ir3: internal error: precoloured register taken");
             base = vr.fixed;
         } else {
-            for (uint32_t s = 0; s + vr.width <= limit; s += vr.align) {
+            uint32_t best = 0;
+            for (uint32_t h = hfirst[r]; h < hfirst[r + 1] && vr.width <= 16; ++h) {
+                const uint32_t e = hints[h].elem, ps = p.vregs[hints[h].src].phys;
+                if (ps == kNoV || ps < e || (ps - e) % vr.align || ps - e + vr.width > limit) continue;
+                const uint32_t b = ps - e;
+                uint32_t got = 0;
+                bool ok = true;
+                for (uint32_t k = 0; k < vr.width && ok; ++k) {
+                    if (shared(r, k, b + k)) ++got;
+                    else ok = busy[b + k] < start[r];
+                }
+                if (ok && got > best) best = got, base = b;
+            }
+            // A copy source goes next to the sources of the other elements placed before it
+            const uint32_t hs = as_src[r];
+            for (uint32_t h = hs == kNoV ? 0 : hfirst[hints[hs].dst]; hs != kNoV && base == kNoV && h < hfirst[hints[hs].dst + 1]; ++h) {
+                const uint32_t ps = p.vregs[hints[h].src].phys, e = hints[hs].elem, f = hints[h].elem;
+                if (ps == kNoV || hints[h].src == r || ps + e < f) continue;
+                const uint32_t want = ps + e - f;
+                if (want < limit && want % vr.align == 0 && busy[want] < start[r]) base = want;
+            }
+            for (uint32_t s = 0; base == kNoV && s + vr.width <= limit; s += vr.align) {
                 bool ok = true;
                 for (uint32_t e = 0; e < vr.width && ok; ++e) ok = busy[s + e] < start[r];
                 if (ok) {
@@ -190,7 +268,7 @@ bool allocate(Prog& p, uint32_t max_scalars, uint32_t& scalars, const char** err
         }
         if (base == kNoV) return fail("ir3: out of registers");
         vr.phys = base;
-        for (uint32_t e = 0; e < vr.width; ++e) busy[base + e] = end[r];
+        for (uint32_t e = 0; e < vr.width; ++e) busy[base + e] = end[r], owner[base + e] = r;
         if (base + vr.width > top) top = base + vr.width;
     }
     scalars = top;

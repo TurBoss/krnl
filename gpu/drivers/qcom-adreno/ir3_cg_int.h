@@ -29,11 +29,15 @@ inline Opnd R(uint32_t num) { Opnd o; o.k = K::kR, o.n = num; return o; }
 inline Opnd C(uint32_t num) { Opnd o; o.k = K::kC, o.n = num; return o; }
 inline Opnd I(int32_t v) { Opnd o; o.k = K::kI, o.imm = v; return o; }
 
+// kKeep: no instruction, keeps s[0] alive up to its position (outputs read by end)
 struct VInst {
-    enum Kind : uint8_t { kOp, kLabel, kBr, kJump, kEnd };
+    enum Kind : uint8_t { kOp, kLabel, kBr, kJump, kEnd, kKeep };
     Kind kind = kOp;
     Instr in;     // opcode and fields; operands are taken from d and s
     Opnd d, s[4]; // in Instr order: dst[0], src[0..3]
+    uint8_t sn[4] = {1, 1, 1, 1}; // consecutive scalars each GPR source reads (cat5 vectors, bary.f ij)
+    uint8_t dmask = 1;            // scalars written from d on: bit c is d + c
+    bool glue = false;            // second half of a pair that is synchronized as one instruction
     uint32_t label = 0;
 };
 

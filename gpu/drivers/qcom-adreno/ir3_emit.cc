@@ -113,7 +113,7 @@ private:
     void nops(uint32_t delay);
     void sync_nop(bool ss, bool sy);
     void apply(bool ss, bool sy);
-    void place(Instr in, const Access& acc, const Snap* back = nullptr);
+    void place(Instr in, const Access& acc, const Snap* back = nullptr, bool glue = false);
     bool branchstack(uint32_t& out, const char** err) const;
     // A point fibers can be parked at: reached by every pending forward edge, as the wave resumes there
     void join(uint32_t label) {
@@ -174,11 +174,13 @@ Instr Emit::lower(const VInst& v, Access& acc) const {
     for (uint32_t k = 0; k < 4; ++k) {
         const Reg& s = in.src[k];
         if (s.kind != Kind::kGpr) continue;
-        acc.read(scalar_of(s), mad && k == 2 ? d_.cat3_src2 : 0);
+        for (uint32_t i = 0; i < v.sn[k]; ++i) acc.read(scalar_of(s) + i, mad && k == 2 ? d_.cat3_src2 : 0);
         // a7xx ldg.a/stg.a: a 64-bit base pair
         if ((in.op == Op::kLdg || in.op == Op::kStg) && k == 0) acc.read(scalar_of(s) + 1);
     }
-    if (in.dst[0].kind == Kind::kGpr) acc.write(scalar_of(in.dst[0]));
+    if (in.dst[0].kind == Kind::kGpr)
+        for (uint32_t c = 0; c < 8; ++c)
+            if (v.dmask >> c & 1) acc.write(scalar_of(in.dst[0]) + c);
     return in;
 }
 
@@ -235,10 +237,15 @@ void Emit::sync_nop(bool ss, bool sy) {
     mergeable_ = false;
 }
 
-void Emit::place(Instr in, const Access& acc, const Snap* back) {
+void Emit::place(Instr in, const Access& acc, const Snap* back, bool glue) {
     const Op op = in.op;
     const uint32_t cat = category(op);
     bool ss = force_ss_, sy = force_sy_;
+    // The second half of a pair waits for nothing (Mesa applies such macros after legalization)
+    if (glue) {
+        ss = sy = false;
+        in.jp = false;
+    }
     auto touched = [&](uint32_t r, bool write) {
         if (ss_.get(r)) ss = true;
         if (sy_.get(r)) sy = true;
@@ -247,9 +254,11 @@ void Emit::place(Instr in, const Access& acc, const Snap* back) {
             if (war_any_.get(r) && !sy) ss = true;
         }
     };
-    for (uint32_t i = 0; i < acc.nrd; ++i) touched(acc.rd[i], false);
-    for (uint32_t i = 0; i < acc.nwr; ++i) touched(acc.wr[i], true);
-    for (uint32_t i = 0; i < acc.rel_n; ++i) touched(acc.rel_lo + i, acc.rel_write);
+    if (!glue) {
+        for (uint32_t i = 0; i < acc.nrd; ++i) touched(acc.rd[i], false);
+        for (uint32_t i = 0; i < acc.nwr; ++i) touched(acc.wr[i], true);
+        for (uint32_t i = 0; i < acc.rel_n; ++i) touched(acc.rel_lo + i, acc.rel_write);
+    }
     // cat5 and cat6 have no (ss) bit (Mesa supports_ss())
     if (ss && (cat == 5 || cat == 6)) {
         sync_nop(true, false);
@@ -265,7 +274,7 @@ void Emit::place(Instr in, const Access& acc, const Snap* back) {
         ss |= ess, sy |= esy;
     }
     in.ss |= ss, in.sy |= sy;
-    if (op != Op::kEnd && op != Op::kChmask) {
+    if (op != Op::kEnd && op != Op::kChmask && !glue) {
         const bool alu = alu_op(op);
         uint32_t delay = 0;
         auto need = [&](uint32_t r, uint32_t rd) {
@@ -284,7 +293,7 @@ void Emit::place(Instr in, const Access& acc, const Snap* back) {
             }
         nops(delay);
     }
-    in.jp |= jp_, jp_ = false;
+    if (!glue) in.jp |= jp_, jp_ = false;
     const bool barrier = cat == 7 && op != Op::kAlias;
     force_ss_ = force_sy_ = barrier;
     if (ss_producer(op))
@@ -356,9 +365,16 @@ bool Emit::run(const char** err) {
         }
         case VInst::kOp: {
             Instr in = lower(v, acc);
-            place(in, acc);
+            // Copies the allocator coalesced
+            const Reg& d = in.dst[0];
+            const Reg& a = in.src[0];
+            if (in.op == Op::kMov && in.type == in.src_type && !in.round && !in.sat && !in.repeat && d.kind == Kind::kGpr &&
+                a.kind == Kind::kGpr && d.half == a.half && d.num == a.num && !a.neg && !a.abs)
+                break;
+            place(in, acc, nullptr, v.glue);
             break;
         }
+        case VInst::kKeep: break;
         }
         if (oom_) break;
     }

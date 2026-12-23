@@ -1,4 +1,4 @@
-// Host emulator of ir3 compute waves for the code generator tests
+// Host emulator of ir3 compute, vertex and fragment waves for the code generator tests
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -102,6 +102,7 @@ struct Wave {
     bool half_w[kRegs] = {};
     std::bitset<kRegs> ss, sy, war_ss, war_any;
     bool after_barrier = false, at_bar = false, done = false;
+    bool released = false; // (ei) executed: the varyings are gone
     uint32_t& reg(uint32_t n, uint32_t l) { return r[n * kLanes + l]; }
 };
 
@@ -148,6 +149,9 @@ private:
     bool step(Wave& w);
     bool exec(Wave& w, const Instr& in, const std::vector<uint32_t>& lanes);
     bool mem(Wave& w, const Instr& in, uint32_t l);
+    bool tex(Wave& w, const Instr& in, uint32_t l);
+    bool deriv(Wave& w, const Instr& in, uint32_t l);
+    bool glued(const Instr& in) const;
     uint8_t* gptr(uint64_t addr, uint32_t bytes) {
         for (const Buffer& b : g_.buffers)
             if (addr >= b.iova && addr + bytes <= b.iova + b.data->size()) return b.data->data() + (addr - b.iova);
@@ -231,6 +235,9 @@ bool Run::hazards(Wave& w, const Instr& in) {
         if (w.ss.test(a.reg) || w.sy.test(a.reg)) return fail("write over a pending (ss)/(sy) result");
         if (w.war_ss.test(a.reg) || w.war_any.test(a.reg)) return fail("write over a source not yet consumed (needs (ss)/(sy))");
     }
+    if (in.op == Op::kEnd)
+        for (uint32_t r : g_.end_regs)
+            if (w.ss.test(r) || w.sy.test(r)) return fail("output r" + std::to_string(r / 4) + "." + "xyzw"[r % 4] + " pending at end");
     return true;
 }
 
@@ -324,6 +331,62 @@ uint32_t sfu_err(uint64_t seed, uint32_t in, float r) {
     return as_u(r) + static_cast<uint32_t>(e);
 }
 
+bool Run::tex(Wave& w, const Instr& in, uint32_t l) {
+    if (!g_.tex) return fail("texture instruction without a texture model");
+    if (in.desc) return fail("bindless or s2en texture access not emulated");
+    TexCall c;
+    c.op = in.op, c.type = in.type, c.wrmask = in.wrmask, c.samp = in.samp, c.tex = in.tex;
+    c.is3d = in.is3d, c.a = in.a, c.o = in.o, c.p = in.p;
+    c.quad = g_.stage == Stage::kFragment, c.lane = l & 3;
+    const uint32_t base = l & ~3u;
+    bool bad = false;
+    const TexRead rd = [&](uint32_t k, uint32_t i, uint32_t q) -> uint32_t {
+        const Reg& sr = in.src[k];
+        if (k > 1 || sr.kind != Kind::kGpr || sr.half) {
+            bad = true;
+            return 0;
+        }
+        Reg x = sr;
+        x.num = static_cast<uint16_t>(sr.num + i);
+        return read(w, x, c.quad ? base + (q & 3) : l);
+    };
+    uint32_t out[4] = {};
+    std::string e;
+    if (!g_.tex(c, rd, out, e)) return fail(std::string("texture model: ") + op_name(in.op) + ": " + e);
+    if (bad) return fail(std::string(op_name(in.op)) + ": source is no full GPR");
+    for (uint32_t k = 0; k < 4; ++k) {
+        if (!(in.wrmask >> k & 1)) continue;
+        Reg x = in.dst[0];
+        x.num = static_cast<uint16_t>(x.num + k);
+        write(w, x, l, out[k]);
+    }
+    return !bad_;
+}
+
+// Quad differences: fine ones (dsxpp.1 with its .p half) within the row or column, coarse ones of lane 0
+bool Run::deriv(Wave& w, const Instr& in, uint32_t l) {
+    if (g_.stage != Stage::kFragment) return fail("derivative outside of a fragment shader");
+    const uint32_t base = l & ~3u, q = l & 3;
+    float v[4];
+    for (uint32_t k = 0; k < 4; ++k) v[k] = fsrc(read(w, in.src[0], base + k), in.src[0]);
+    float r;
+    switch (in.op) {
+    case Op::kDsx: r = v[1] - v[0]; break;
+    case Op::kDsy: r = v[2] - v[0]; break;
+    case Op::kDsxpp1: r = q < 2 ? v[1] - v[0] : v[3] - v[2]; break;
+    default: r = q & 1 ? v[3] - v[1] : v[2] - v[0]; break;
+    }
+    write(w, in.dst[0], l, fdst(r, false));
+    return !bad_;
+}
+
+// The .p half of a fine derivative pair: same registers as the instruction before
+bool Run::glued(const Instr& in) const {
+    if ((in.op != Op::kDsxpp1 && in.op != Op::kDsypp1) || !in.p || pc_ == 0) return false;
+    const Instr& a = code_[pc_ - 1];
+    return a.op == in.op && !a.p && a.dst[0].num == in.dst[0].num && a.src[0].num == in.src[0].num;
+}
+
 bool Run::exec(Wave& w, const Instr& in, const std::vector<uint32_t>& lanes) {
     const Reg* s = in.src;
     if (in.repeat && in.op != Op::kNop) return fail("(rptN) not emulated");
@@ -333,7 +396,43 @@ bool Run::exec(Wave& w, const Instr& in, const std::vector<uint32_t>& lanes) {
         const Reg& d = in.dst[0];
         switch (in.op) {
         case Op::kNop: case Op::kFence: break;
-        case Op::kEnd: w.live[l] = false; break;
+        case Op::kEnd:
+            w.live[l] = false;
+            if (g_.out_regs)
+                for (uint32_t r = 0; r < kScalars; ++r) (*g_.out_regs)[size_t{w.inv[l]} * kScalars + r] = w.reg(r, l);
+            break;
+        case Op::kKill:
+            if (g_.stage != Stage::kFragment) return fail("kill outside of a fragment shader");
+            // Killed fibers keep running as helpers here: the shader has to leave loops itself
+            if (rs(0) != 0 && g_.killed) (*g_.killed)[w.inv[l]] = 1;
+            break;
+        case Op::kBaryF: case Op::kFlatB: {
+            if (g_.stage != Stage::kFragment || !g_.varying) return fail("varying input outside of a fragment shader");
+            if (w.released) return fail("varying read after (ei)");
+            if (s[0].kind != Kind::kImm) return fail("bary.f/flat.b without an immediate location");
+            uint32_t abc[3];
+            g_.varying(w.inv[l], static_cast<uint32_t>(s[0].val), abc);
+            uint32_t v = abc[0];
+            if (in.op == Op::kBaryF) {
+                Reg j = s[1];
+                j.num = static_cast<uint16_t>(j.num + 1);
+                const float fi = fsrc(rs(1), s[1]), fj = fsrc(read(w, j, l), j);
+                v = fdst((as_f(abc[0]) + fi * as_f(abc[1])) + fj * as_f(abc[2]), in.sat);
+            } else if (s[1].kind != Kind::kImm || s[1].val != s[0].val) {
+                return fail("flat.b sources differ");
+            }
+            // r63.x takes the result of the bary.f that only carries (ei)
+            if (!(d.kind == Kind::kGpr && !d.half && d.num == 63 * 4)) write(w, d, l, v);
+            break;
+        }
+        case Op::kIsam: case Op::kIsaml: case Op::kIsamm: case Op::kSam: case Op::kSamb: case Op::kSaml:
+        case Op::kSamgq: case Op::kGetlod: case Op::kGetsize: case Op::kGetbuf: case Op::kGetinfo:
+        case Op::kGather4r: case Op::kGather4g: case Op::kGather4b: case Op::kGather4a:
+            if (!tex(w, in, l)) return false;
+            break;
+        case Op::kDsx: case Op::kDsy: case Op::kDsxpp1: case Op::kDsypp1:
+            if (!glued(in) && !deriv(w, in, l)) return false;
+            break;
         case Op::kJump: w.pc[l] = pc_ + static_cast<uint32_t>(in.imm); continue;
         case Op::kBr: {
             const bool p = rs(0) != 0;
@@ -366,6 +465,9 @@ bool Run::exec(Wave& w, const Instr& in, const std::vector<uint32_t>& lanes) {
                 o = ok ? static_cast<uint32_t>(x) & 0xffffu : poison(g_.seed, v) & 0xffffu;
             } else if (st == Type::kS16 && dt == Type::kS16) {
                 o = static_cast<uint32_t>(sgn16(v));
+            } else if ((st == Type::kS16 || st == Type::kU16) && (dt == Type::kS32 || dt == Type::kU32)) {
+                if (!s[0].half) return fail("16-bit source type on a full register");
+                o = st == Type::kS16 ? static_cast<uint32_t>(sgn16(v)) : v & 0xffffu;
             } else {
                 return fail("cov types not emulated");
             }
@@ -489,9 +591,16 @@ bool Run::step(Wave& w) {
     if (lanes.size() != live) ++st_.divergent;
     if (in.op == Op::kBar && lanes.size() != live) return fail("barrier in divergent control flow");
     rd_.clear(), wr_.clear();
+    if (in.op == Op::kDsxpp1 || in.op == Op::kDsypp1) {
+        if (in.p && !glued(in)) return fail("dsxpp.1.p without its first half");
+        if (!in.p && (pc + 1 >= code_.size() || code_[pc + 1].op != in.op || !code_[pc + 1].p))
+            return fail("dsxpp.1 without its .p half");
+    }
     if (!exec(w, in, lanes)) return false;
-    if (!hazards(w, in)) return false;
+    if (glued(in)) rd_.clear(), wr_.clear();
+    else if (!hazards(w, in)) return false;
     retire(w, in);
+    if (in.ei) w.released = true;
     ++st_.instrs;
     uint32_t next = UINT32_MAX;
     for (uint32_t l = 0; l < kLanes; ++l)
@@ -510,6 +619,34 @@ bool Run::step(Wave& w) {
 }
 
 bool Run::go() {
+    if (g_.stage != Stage::kCompute) {
+        if (g_.stage == Stage::kFragment && g_.count % 4) return fail("fragment invocations not in quads");
+        if ((g_.out_regs && g_.out_regs->size() < size_t{g_.count} * kScalars) || (g_.killed && g_.killed->size() < g_.count))
+            return fail("result arrays too small");
+        const uint32_t nw = (g_.count + kLanes - 1) / kLanes;
+        waves_.resize(nw);
+        std::vector<uint32_t> regs(kScalars);
+        for (uint32_t i = 0; i < nw; ++i) {
+            Wave& w = waves_[i];
+            for (uint32_t& v : w.r) v = static_cast<uint32_t>(rng_());
+            for (uint32_t& v : w.shared) v = static_cast<uint32_t>(rng_());
+            for (uint32_t l = 0; l < kLanes && i * kLanes + l < g_.count; ++l) {
+                w.live[l] = true, w.inv[l] = i * kLanes + l;
+                for (uint32_t r = 0; r < kScalars; ++r) regs[r] = w.reg(r, l);
+                if (g_.init) g_.init(w.inv[l], regs.data());
+                for (uint32_t r = 0; r < kScalars; ++r) w.reg(r, l) = regs[r];
+            }
+        }
+        st_.waves += nw, st_.fibers += g_.count;
+        uint64_t budget = kBudget;
+        for (Wave& w : waves_)
+            while (!w.done) {
+                if (!step(w)) return false;
+                if (w.at_bar) return fail("barrier in a graphics shader");
+                if (!budget--) return fail("instruction budget exceeded");
+            }
+        return true;
+    }
     const uint32_t n = g_.local[0] * g_.local[1] * g_.local[2];
     const uint32_t nw = (n + kLanes - 1) / kLanes;
     waves_.resize(nw);

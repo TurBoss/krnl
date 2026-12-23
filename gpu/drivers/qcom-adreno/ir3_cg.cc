@@ -1,10 +1,12 @@
-// Adreno a6xx/a7xx ir3 code generator for compute shaders: lowering of the shader IR
+// Adreno a6xx/a7xx ir3 code generator for vertex, fragment and compute shaders: lowering of the shader IR
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 // Each IR component becomes a scalar virtual register. Operations the ISA lacks (integer division, the
 // saturating float to integer conversions, bounds checked memory accesses) expand to sequences whose
-// results do not depend on hardware behaviour outside of the documented ranges.
+// results do not depend on hardware behaviour outside of the documented ranges. Hardware inputs (vertex
+// attributes, barycentrics, system values) are precoloured from r0 on; outputs are copied into vectors
+// at the end whose allocated registers the program state names.
 
 #include "drivers/qcom-adreno/ir3_cg_int.h"
 
@@ -23,6 +25,7 @@ using cg::VInst;
 namespace {
 
 constexpr uint32_t kMaxConstA7 = 512, kMaxConstA6 = 256; // compute const file in vec4 (Mesa ir3_compiler.c)
+constexpr uint32_t kMaxConstGfx = 512;                   // vertex and fragment const files
 constexpr uint32_t kGprConstBase = 256;                  // ldg.a/stg.a const base: scalar number below this
 
 bool int_cat2(Op op) {
@@ -45,10 +48,50 @@ struct Group { // temps of overlapping arrays, kept in one wide virtual register
     uint32_t first, len, vreg;
 };
 
+// An output vector copied from the IR output components at the end
+struct OutRef {
+    enum Kind : uint8_t { kVarying, kPosition, kPointSize, kLayer, kViewport, kClip0, kClip1, kColor, kDepth, kSampleMask };
+    Kind kind;
+    uint8_t slot, mask, index;
+    uint32_t vreg;
+};
+
+// Coordinate layout of an IR texture target (ir.h): coordinates, array layer and shadow reference
+struct TexShape {
+    uint8_t dims;
+    bool array, shadow, cube, ms, buffer;
+};
+TexShape tex_shape(S::TexTarget t) {
+    using T = S::TexTarget;
+    switch (t) {
+    case T::k1D: return {1, false, false, false, false, false};
+    case T::k2D: case T::kRect: return {2, false, false, false, false, false};
+    case T::k3D: return {3, false, false, false, false, false};
+    case T::kCube: return {3, false, false, true, false, false};
+    case T::k1DArray: return {1, true, false, false, false, false};
+    case T::k2DArray: return {2, true, false, false, false, false};
+    case T::kCubeArray: return {3, true, false, true, false, false};
+    case T::kShadow1D: return {1, false, true, false, false, false};
+    case T::kShadow2D: case T::kShadowRect: return {2, false, true, false, false, false};
+    case T::kShadowCube: return {3, false, true, true, false, false};
+    case T::kShadow2DArray: return {2, true, true, false, false, false};
+    case T::kShadow1DArray: return {1, true, true, false, false, false};
+    case T::kShadowCubeArray: return {3, true, true, true, false, false};
+    case T::k2DMS: return {2, false, false, false, true, false};
+    case T::k2DMSArray: return {2, true, false, false, true, false};
+    case T::kBuffer: return {1, false, false, false, false, true};
+    }
+    return {2, false, false, false, false, false};
+}
+
+uint32_t top_bit(uint8_t mask) { return mask ? 32 - static_cast<uint32_t>(__builtin_clz(mask)) : 0; }
+
 class Lower {
 public:
     Lower(const S::Module& m, Gen gen, cg::Prog& p, Compiled& out) : m_(m), gen_(gen), p_(p), out_(out) {}
     bool run();
+    void finish(); // after allocation: output registers into the program state
+    bool oom() const { return oom_; }
     const char* err = nullptr;
 
 private:
@@ -58,8 +101,14 @@ private:
     Compiled& out_;
     gpu::Vec<uint32_t> temp_v_;   // IR temp component -> scalar vreg, kNoV until first use
     gpu::Vec<Group> groups_;
-    gpu::Vec<uint32_t> in_v_;     // IR input component -> vreg of computed inputs
+    gpu::Vec<Opnd> in_o_;         // IR input component -> its value, I(0) when none
+    gpu::Vec<uint32_t> out_v_;    // IR output component -> scalar variable, kNoV until written
+    gpu::Vec<OutRef> outs_;
     uint32_t lid_v_[3] = {kNoV, kNoV, kNoV};
+    uint32_t ij_v_[6] = {kNoV, kNoV, kNoV, kNoV, kNoV, kNoV}; // prog::Fs ij_* order: persp/linear x pixel/centroid/sample
+    gpu::Vec<uint32_t> loc_;       // fragment shader input -> first component location, kNoV for none
+    uint32_t cursor_ = 0;          // next precoloured scalar
+    bool interp_ops_ = false;
     uint32_t end_label_ = kNoV;
     bool oom_ = false;
     VInst sink_; // target of instructions that did not fit
@@ -269,6 +318,23 @@ private:
         if (v == kNoV) v = vnew(1, 1, true);
         return V(v);
     }
+    Opnd ovar(uint32_t o, uint32_t c) {
+        uint32_t& v = out_v_[o * 4 + c];
+        if (v == kNoV) v = vnew(1, 1, true);
+        return V(v);
+    }
+    Opnd dvar(const S::Dst& d, uint32_t c) { return d.file == S::File::kOutput ? ovar(d.index, c) : var(d.index, c); }
+    static bool dst_ok(const S::Dst& d) {
+        return d.file == S::File::kTemp || (d.file == S::File::kOutput && d.rel == S::kNoRel);
+    }
+    // A precoloured vector at the next scalars aligned to align
+    uint32_t fixed(uint16_t width, uint32_t align = 1) {
+        cursor_ = (cursor_ + align - 1) / align * align;
+        const uint32_t v = vnew(width, 1);
+        p_.vregs[v].fixed = cursor_;
+        cursor_ += width;
+        return v;
+    }
     uint32_t cbuf_slot(uint16_t binding) const {
         for (const CbufRange& c : out_.cbufs)
             if (c.binding == binding) return c.slot;
@@ -300,8 +366,8 @@ private:
         case S::Sem::kGroupId: return c < 3 ? R(kWorkGroupIdReg + c) : I(0);
         case S::Sem::kNumGroups: return C(out_.groups_slot * 4 + c);
         default: {
-            const uint32_t v = in_v_[i * 4 + c];
-            return v == kNoV ? I(0) : V(v);
+            const Opnd& o = in_o_[i * 4 + c];
+            return o.k == K::kNone ? I(0) : o;
         }
         }
     }
@@ -333,6 +399,13 @@ private:
             }
             break;
         case S::File::kInput: o = input(s.index, sc); break;
+        case S::File::kOutput:
+            if (s.rel != S::kNoRel) {
+                fail("relative output read");
+                return I(0);
+            }
+            o = ovar(s.index, sc);
+            break;
         case S::File::kConst: {
             const uint32_t slot = cbuf_slot(s.buf);
             if (slot == kNoSlot) {
@@ -392,7 +465,8 @@ private:
     }
     void store_dst(const S::Dst& d, uint32_t c, Opnd v) {
         if (d.rel == S::kNoRel) {
-            mov(var(d.index, c), v);
+            if (v.neg || v.abs) alu1(Op::kAbsnegF, dvar(d, c), v);
+            else mov(dvar(d, c), v);
             return;
         }
         const Group* g;
@@ -414,15 +488,30 @@ private:
 
     bool setup();
     bool entry();
+    bool entry_vs();
+    bool entry_fs();
     bool body();
+    bool outputs();
+    bool texture(const S::Inst& in);
+    bool kill(const S::Inst& in);
+    uint32_t out_index(S::Sem sem, uint8_t index) const;
+    bool tex_size(const S::Inst& in);
+    Opnd vec(const Opnd* e, uint32_t n);
+    uint32_t bary(uint32_t loc, uint32_t ij, bool ei);
     bool alu(const S::Inst& in);
     bool component(const S::Inst& in, uint32_t c, Opnd d, bool sat);
     bool memory(const S::Inst& in);
     bool flow(const S::Inst& in, size_t& pc);
 };
 
+bool fs_sysval(S::Sem s) {
+    return s == S::Sem::kFragCoord || s == S::Sem::kFrontFace || s == S::Sem::kSampleId || s == S::Sem::kSampleMask;
+}
+
 bool Lower::setup() {
-    if (m_.stage != S::Stage::kCompute) return fail("ir3: only compute shaders");
+    const S::Stage st = m_.stage;
+    if (st != S::Stage::kCompute && st != S::Stage::kVertex && st != S::Stage::kFragment)
+        return fail("ir3: only vertex, fragment and compute shaders");
     uint32_t slot = 0;
     for (const S::StorageBuf& b : m_.sbufs) {
         SbufBinding sb;
@@ -430,6 +519,17 @@ bool Lower::setup() {
         oom_ |= !out_.sbufs.push(sb);
     }
     for (const S::Io& io : m_.inputs) {
+        if (st == S::Stage::kVertex) {
+            if (io.sem != S::Sem::kGeneric && io.sem != S::Sem::kVertexId && io.sem != S::Sem::kInstanceId)
+                return fail("ir3: input not available to vertex shaders");
+            continue;
+        }
+        if (st == S::Stage::kFragment) {
+            if (!fs_sysval(io.sem) && varying_slot(io.sem, io.index) == kNoVarying)
+                return fail("ir3: fragment shader input not supported");
+            if (io.sem == S::Sem::kPrimitiveId) return fail("ir3: gl_PrimitiveID in fragment shaders is not supported yet");
+            continue;
+        }
         if (io.index != 0) return fail("ir3: input sets of lower_cs_sets() are not supported");
         if (io.sem == S::Sem::kNumGroups && out_.groups_slot == kNoSlot) out_.groups_slot = slot++;
         else if (io.sem != S::Sem::kNumGroups && io.sem != S::Sem::kLocalId && io.sem != S::Sem::kGroupId &&
@@ -443,12 +543,31 @@ bool Lower::setup() {
         oom_ |= !out_.cbufs.push(r);
     }
     out_.imm_slot = slot;
-    if (!m_.outputs.empty()) return fail("ir3: compute shaders have no outputs");
-    if (!m_.samplers.empty() || !m_.images.empty()) return fail("ir3: textures and images are not supported yet");
+    for (const S::Io& io : m_.outputs) {
+        const S::Sem s = io.sem;
+        if (st == S::Stage::kCompute) return fail("ir3: compute shaders have no outputs");
+        if (st == S::Stage::kVertex) {
+            if (s != S::Sem::kPosition && s != S::Sem::kPointSize && varying_slot(s, io.index) == kNoVarying)
+                return fail("ir3: vertex shader output not supported");
+            if (s == S::Sem::kPrimitiveId || s == S::Sem::kPointCoord) return fail("ir3: not a vertex shader output");
+        } else if (!((s == S::Sem::kColor && io.index < 8) || (s == S::Sem::kColor1 && io.index == 0) ||
+                     (s == S::Sem::kDepth && io.index == 0) || (s == S::Sem::kSampleMask && io.index == 0))) {
+            return fail("ir3: fragment shader output not supported");
+        }
+    }
+    if (!m_.images.empty()) return fail("ir3: images are not supported yet");
+    for (const S::Sampler& sm : m_.samplers) {
+        // Immediate texture and sampler numbers (Mesa get_tex_samp_tex_src() without s2en)
+        if (sm.unit > 15) return fail("ir3: sampler units above 15 are not supported");
+        if (sm.unit + 1u > out_.prog.ntex) out_.prog.ntex = out_.prog.nsamp = sm.unit + 1u;
+    }
     for (uint32_t k = 0; k < 3; ++k) out_.local_size[k] = m_.local_size[k];
-    if (!temp_v_.resize(size_t{m_.temps} * 4) || !in_v_.resize(m_.inputs.size() * 4)) return fail("ir3: out of memory");
+    if (!temp_v_.resize(size_t{m_.temps} * 4) || !in_o_.resize(m_.inputs.size() * 4) ||
+        !out_v_.resize(m_.outputs.size() * 4))
+        return fail("ir3: out of memory");
     for (uint32_t& v : temp_v_) v = kNoV;
-    for (uint32_t& v : in_v_) v = kNoV;
+    for (Opnd& o : in_o_) o = Opnd{};
+    for (uint32_t& v : out_v_) v = kNoV;
     // Overlapping arrays share one group
     for (const S::TempArray& a : m_.arrays) {
         uint32_t lo = a.first, hi = a.first + a.len;
@@ -477,6 +596,8 @@ bool Lower::setup() {
 }
 
 bool Lower::entry() {
+    if (m_.stage == S::Stage::kVertex) return entry_vs();
+    if (m_.stage == S::Stage::kFragment) return entry_fs();
     bool lid = false;
     for (const S::Io& io : m_.inputs) lid |= io.sem == S::Sem::kLocalId || io.sem == S::Sem::kGlobalId || io.sem == S::Sem::kLocalIndex;
     if (lid) {
@@ -492,7 +613,7 @@ bool Lower::entry() {
         if (io.sem == S::Sem::kGlobalId) {
             for (uint32_t c = 0; c < 3; ++c) {
                 Opnd v = tmp();
-                in_v_[i * 4 + c] = v.n;
+                in_o_[i * 4 + c] = v;
                 Opnd g = to_gpr(R(kWorkGroupIdReg + c));
                 Opnd t = tmp();
                 imul(t, g, I(static_cast<int32_t>(m_.local_size[c])));
@@ -501,11 +622,178 @@ bool Lower::entry() {
         } else if (io.sem == S::Sem::kLocalIndex) {
             // local ids and sizes stay below 2^24
             Opnd v = tmp();
-            in_v_[i * 4] = v.n;
+            in_o_[i * 4] = v;
             Opnd t = tmp();
             alu3(Op::kMadU24, t, I(static_cast<int32_t>(m_.local_size[1])), V(lid_v_[2]), V(lid_v_[1]));
             alu3(Op::kMadU24, v, I(static_cast<int32_t>(m_.local_size[0])), t, V(lid_v_[0]));
         }
+    }
+    p_.inits = static_cast<uint32_t>(p_.code.size());
+    return !oom_ || fail("ir3: out of memory");
+}
+
+// The VFD loads each attribute into consecutive registers, components outside its mask stay unwritten
+bool Lower::entry_vs() {
+    prog::Vs& vs = out_.vs;
+    for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+        const S::Io& io = m_.inputs[i];
+        if (io.sem == S::Sem::kVertexId || io.sem == S::Sem::kInstanceId) {
+            const uint32_t v = fixed(1);
+            (io.sem == S::Sem::kVertexId ? vs.vertex_id : vs.instance_id) = static_cast<uint8_t>(p_.vregs[v].fixed);
+            in_o_[i * 4] = V(v);
+            continue;
+        }
+        const uint8_t mask = io.mask & 0xf;
+        if (!mask) continue;
+        const uint32_t n = top_bit(mask);
+        const uint32_t v = fixed(static_cast<uint16_t>(n));
+        vfd::Input a;
+        a.location = io.index, a.regid = static_cast<uint8_t>(p_.vregs[v].fixed), a.mask = mask;
+        oom_ |= !out_.attribs.push(a);
+        for (uint32_t c = 0; c < n; ++c)
+            if (mask >> c & 1) in_o_[i * 4 + c] = V(v, c);
+    }
+    p_.inits = static_cast<uint32_t>(p_.code.size());
+    return !oom_ || fail("ir3: out of memory");
+}
+
+// bary.f of component location loc with the barycentrics in vector ij (Mesa create_frag_input())
+uint32_t Lower::bary(uint32_t loc, uint32_t ij, bool ei) {
+    const uint32_t d = vnew();
+    VInst& b = add(Op::kBaryF);
+    b.d = V(d), b.s[0] = I(static_cast<int32_t>(loc)), b.s[1] = V(ij), b.sn[1] = 2;
+    b.in.ei = ei;
+    return d;
+}
+
+uint32_t ij_index(const S::Io& io, bool per_sample) {
+    const uint32_t at = per_sample || io.sample ? 2 : io.centroid ? 1 : 0;
+    return 2 * at + (io.interp == S::Interp::kNoPerspective ? 1 : 0);
+}
+
+bool Lower::entry_fs() {
+    prog::Fs& fs = out_.fs;
+    const bool per_sample = S::per_sample(m_);
+    fs.sample_shading = per_sample;
+    for (const S::Inst& in : m_.code) {
+        interp_ops_ |= S::is_interp(in.op);
+        if (in.op == S::Op::kInterpS || in.op == S::Op::kInterpO)
+            return fail("ir3: interpolation at a sample or offset is not supported yet");
+    }
+    // Half register system values first: half registers reach r0-r31 only
+    for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+        const S::Io& io = m_.inputs[i];
+        if (io.sem != S::Sem::kFrontFace && io.sem != S::Sem::kSampleId) continue;
+        const uint32_t v = fixed(1);
+        Opnd h = V(v);
+        h.half = true;
+        Opnd t = tmp();
+        if (io.sem == S::Sem::kFrontFace) {
+            // 0 for front and -1 for back faces in a half register (Mesa load_front_face)
+            fs.front_face = static_cast<uint8_t>(2 * p_.vregs[v].fixed);
+            mov(t, h, Type::kS16, Type::kS32);
+            Opnd b = tmp();
+            alu1(Op::kNotB, b, t);
+            in_o_[i * 4] = b;
+        } else {
+            fs.sample_id = static_cast<uint8_t>(2 * p_.vregs[v].fixed);
+            mov(t, h, Type::kU16, Type::kU32);
+            in_o_[i * 4] = t;
+        }
+    }
+    for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+        const S::Io& io = m_.inputs[i];
+        if (io.sem == S::Sem::kSampleMask) {
+            const uint32_t v = fixed(1);
+            fs.sample_mask_in = static_cast<uint8_t>(p_.vregs[v].fixed);
+            in_o_[i * 4] = V(v);
+        } else if (io.sem == S::Sem::kFragCoord && (io.mask & 0xf)) {
+            // x and y in 1/16 pixels as integers, z and 1/w as floats (Mesa get_frag_coord())
+            const uint32_t v = fixed(4, 4);
+            fs.frag_coord = static_cast<uint8_t>(p_.vregs[v].fixed);
+            fs.coord_mask = io.mask & 0xf;
+            for (uint32_t c = 0; c < 4; ++c) {
+                if (!(io.mask >> c & 1)) continue;
+                if (c >= 2) {
+                    in_o_[i * 4 + c] = V(v, c);
+                    continue;
+                }
+                Opnd t = tmp(), r = tmp();
+                mov(t, V(v, c), Type::kU32, Type::kF32);
+                alu2(Op::kMulF, r, t, cf(1.0f / 16.0f));
+                in_o_[i * 4 + c] = r;
+            }
+        }
+    }
+    // Component locations: each varying takes its components up to the highest one read
+    uint32_t loc = 0;
+    gpu::Vec<uint32_t>& locs = loc_;
+    if (!locs.resize(m_.inputs.size())) return fail("ir3: out of memory");
+    for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+        const S::Io& io = m_.inputs[i];
+        locs[i] = kNoV;
+        if (fs_sysval(io.sem) || !(io.mask & 0xf)) continue;
+        const uint32_t n = top_bit(io.mask & 0xf);
+        prog::FsInput f;
+        f.slot = varying_slot(io.sem, io.index), f.loc = static_cast<uint8_t>(loc), f.mask = static_cast<uint8_t>((1u << n) - 1);
+        f.flat = io.interp == S::Interp::kFlat;
+        f.point_coord = io.sem == S::Sem::kPointCoord;
+        if (loc + n > prog::kMaxLocations) return fail("ir3: too many varying components");
+        oom_ |= !out_.inputs.push(f);
+        locs[i] = loc;
+        loc += n;
+        if (!f.flat) {
+            const uint32_t k = ij_index(io, per_sample);
+            if (ij_v_[k] == kNoV) ij_v_[k] = fixed(2, 2);
+        }
+    }
+    out_.fs.total_in = loc;
+    for (const S::Inst& in : m_.code)
+        if (in.op == S::Op::kInterpC && in.src[0].file == S::File::kInput) {
+            const S::Io& io = m_.inputs[in.src[0].index];
+            if (io.interp == S::Interp::kFlat) continue;
+            S::Io c = io;
+            c.centroid = true;
+            const uint32_t k = ij_index(c, per_sample);
+            if (ij_v_[k] == kNoV) ij_v_[k] = fixed(2, 2);
+        }
+    uint8_t* const ijr[6] = {&fs.ij_persp_pixel, &fs.ij_linear_pixel, &fs.ij_persp_centroid,
+                             &fs.ij_linear_centroid, &fs.ij_persp_sample, &fs.ij_linear_sample};
+    for (uint32_t k = 0; k < 6; ++k)
+        if (ij_v_[k] != kNoV) *ijr[k] = static_cast<uint8_t>(p_.vregs[ij_v_[k]].fixed);
+    // Flat inputs first, so that (ei) can go on the last bary.f (Mesa ir3_legalize.c, QCTDD10204462_flat_ei)
+    uint32_t nbary = 0, nflat = 0;
+    for (uint32_t i = 0; i < m_.inputs.size(); ++i)
+        if (locs[i] != kNoV) {
+            const uint32_t n = top_bit(m_.inputs[i].mask & 0xf);
+            for (uint32_t c = 0; c < n; ++c)
+                if (m_.inputs[i].mask >> c & 1) ++(m_.inputs[i].interp == S::Interp::kFlat ? nflat : nbary);
+        }
+    const bool release = !interp_ops_;
+    for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+        const S::Io& io = m_.inputs[i];
+        if (locs[i] == kNoV || io.interp != S::Interp::kFlat) continue;
+        for (uint32_t c = 0; c < top_bit(io.mask & 0xf); ++c) {
+            if (!(io.mask >> c & 1)) continue;
+            const uint32_t d = vnew();
+            VInst& f = add(Op::kFlatB);
+            f.d = V(d), f.s[0] = I(static_cast<int32_t>(locs[i] + c)), f.s[1] = f.s[0];
+            in_o_[i * 4 + c] = V(d);
+        }
+    }
+    uint32_t left = nbary;
+    for (uint32_t i = 0; i < m_.inputs.size(); ++i) {
+        const S::Io& io = m_.inputs[i];
+        if (locs[i] == kNoV || io.interp == S::Interp::kFlat) continue;
+        const uint32_t ij = ij_v_[ij_index(io, per_sample)];
+        for (uint32_t c = 0; c < top_bit(io.mask & 0xf); ++c)
+            if (io.mask >> c & 1) in_o_[i * 4 + c] = V(bary(locs[i] + c, ij, release && --left == 0));
+    }
+    if (release && nflat && !nbary) {
+        // (ei) on a bary.f to r63.x after flat inputs (Mesa ir3_legalize.c need_fake_bary_f)
+        VInst& b = add(Op::kBaryF);
+        b.d = R(63 * 4), b.s[0] = I(0), b.s[1] = R(0), b.sn[1] = 2;
+        b.in.ei = true;
     }
     p_.inits = static_cast<uint32_t>(p_.code.size());
     return !oom_ || fail("ir3: out of memory");
@@ -669,20 +957,54 @@ bool Lower::component(const S::Inst& in, uint32_t c, Opnd d, bool sat) {
         sel_to(d, cu(0xffffffffu), hi, t1);
         return true;
     }
+    case S::Op::kDdx: case S::Op::kDdy: {
+        if (m_.stage != S::Stage::kFragment) return fail("ir3: derivatives outside of fragment shaders");
+        // Fine derivatives: dsxpp.1 and dsxpp.1.p as one instruction (Mesa apply_fine_deriv_macro()),
+        // into a register apart from the source
+        const Op op = in.op == S::Op::kDdx ? Op::kDsxpp1 : Op::kDsypp1;
+        Opnd a = to_gpr(f(0)), t = tmp();
+        VInst& x = add(op);
+        x.d = t, x.s[0] = a;
+        VInst& y = add(op);
+        y.d = t, y.s[0] = a, y.in.p = true, y.glue = true;
+        if (sat) alu2(Op::kMaxF, d, t, t, Cond::kLt, true);
+        else mov(d, t);
+        out_.fs.pixlod = out_.fs.full_quad = true;
+        return true;
+    }
+    case S::Op::kInterpC: {
+        const S::Src& s = in.src[0];
+        if (s.file != S::File::kInput || m_.stage != S::Stage::kFragment) return fail("ir3: interpolation of a non-input");
+        const S::Io& io = m_.inputs[s.index];
+        const uint32_t sc = S::swz_comp(s.swizzle, static_cast<uint8_t>(c));
+        Opnd v;
+        if (io.interp == S::Interp::kFlat || loc_[s.index] == kNoV || !(io.mask >> sc & 1)) {
+            v = input(s.index, sc);
+        } else {
+            S::Io ce = io;
+            ce.centroid = true;
+            v = V(bary(loc_[s.index] + sc, ij_v_[ij_index(ce, out_.fs.sample_shading)], false));
+        }
+        v.abs = s.abs, v.neg = s.neg;
+        if (sat) alu2(Op::kMaxF, d, v, v, Cond::kLt, true);
+        else if (v.neg || v.abs) alu1(Op::kAbsnegF, d, v);
+        else mov(d, v);
+        return true;
+    }
     default: return fail("ir3: unsupported operation");
     }
 }
 
 bool Lower::alu(const S::Inst& in) {
     const S::Dst& d = in.dst;
-    if (d.file != S::File::kTemp) return fail("ir3: destination must be a temp");
+    if (!dst_ok(d)) return fail("ir3: destination must be a temp or an output");
     const S::OpClass cls = S::op_info(in.op).cls;
     const bool float_result = (cls == S::OpClass::kF && !(in.op >= S::Op::kSlt && in.op <= S::Op::kSgt)) || cls == S::OpClass::kAny;
     const bool sat = d.sat && float_result;
     const bool via = overlaps(in);
     Opnd res[4];
     for (uint32_t c = 0; c < 4; ++c)
-        if (d.mask >> c & 1) res[c] = via ? tmp() : var(d.index, c);
+        if (d.mask >> c & 1) res[c] = via ? tmp() : dvar(d, c);
     if (in.op == S::Op::kDp2 || in.op == S::Op::kDp3 || in.op == S::Op::kDp4) {
         const uint32_t n = in.op == S::Op::kDp2 ? 2 : in.op == S::Op::kDp3 ? 3 : 4;
         Opnd acc = tmp();
@@ -716,12 +1038,12 @@ bool Lower::memory(const S::Inst& in) {
             if (b.binding == in.unit) slot = b.slot;
         if (slot == kNoSlot) return fail("ir3: storage buffer not declared");
     }
-    if (!store && in.dst.file != S::File::kTemp) return fail("ir3: destination must be a temp");
+    if (!store && !dst_ok(in.dst)) return fail("ir3: destination must be a temp or an output");
     const uint8_t mask = in.dst.mask; // stores: the components to store
     const bool via = !store && overlaps(in);
     Opnd res[4];
     for (uint32_t c = 0; c < 4; ++c)
-        if (!store && (mask >> c & 1)) res[c] = via ? tmp() : var(in.dst.index, c);
+        if (!store && (mask >> c & 1)) res[c] = via ? tmp() : dvar(in.dst, c);
     Opnd a = to_gpr(src(in.src[0], 0, false));
     // Dword index, or 2^30 for unaligned addresses: never below the dword count
     Opnd r = op2(Op::kShrB, a, I(2));
@@ -773,6 +1095,178 @@ bool Lower::memory(const S::Inst& in) {
         for (uint32_t c = 0; c < 4; ++c)
             if (mask >> c & 1) store_dst(in.dst, c, res[c]);
     return !err;
+}
+
+// Consecutive registers holding e[0..n); float modifiers are applied
+Opnd Lower::vec(const Opnd* e, uint32_t n) {
+    const uint32_t w = vnew(static_cast<uint16_t>(n));
+    for (uint32_t k = 0; k < n; ++k) {
+        if (e[k].neg || e[k].abs) alu1(Op::kAbsnegF, V(w, k), e[k]);
+        else mov(V(w, k), e[k]);
+    }
+    return V(w);
+}
+
+// Operand layout of Mesa emit_tex(): src1 = coordinates, 1D padding, shadow reference, array layer
+// (+0.5 for float coordinates, ir3_nir_lower_array_sampler), txd gradients from component 4 on, sample
+// index; src2 = texel offsets, then lod or bias. Projection is divided out (Mesa lowers all txp).
+bool Lower::texture(const S::Inst& in) {
+    if (in.op == S::Op::kTxs) return tex_size(in);
+    const S::Sampler* sd = nullptr;
+    for (const S::Sampler& sm : m_.samplers)
+        if (sm.unit == in.unit) sd = &sm;
+    if (!sd) return fail("ir3: sampler not declared");
+    if (!dst_ok(in.dst)) return fail("ir3: destination must be a temp or an output");
+    const bool fs = m_.stage == S::Stage::kFragment;
+    const TexShape sh = tex_shape(in.target);
+    const S::Op op = in.op;
+    const bool fetch = op == S::Op::kTxf, lodq = op == S::Op::kLodq;
+    if (lodq && !fs) return fail("ir3: LOD queries outside of fragment shaders");
+    if ((sh.ms || sh.buffer) && !fetch) return fail("ir3: multisampled and buffer textures take only texel fetches");
+    const bool cube_ref_s1 = in.target == S::TexTarget::kShadowCubeArray;
+    const S::Src& s0 = in.src[0];
+    auto fsrc = [&](const S::Src& s, uint32_t c) { return src(s, c, true); };
+    auto isrc = [&](const S::Src& s, uint32_t c) { return src(s, c, false); };
+    Opnd rq;
+    if (op == S::Op::kTxp) {
+        rq = tmp();
+        sfu(Op::kRcp, rq, fsrc(s0, 3));
+    }
+    auto proj = [&](Opnd o) {
+        if (op != S::Op::kTxp) return o;
+        Opnd t = tmp();
+        alu2(Op::kMulF, t, o, rq);
+        return t;
+    };
+    Opnd e0[12], e1[6];
+    uint32_t n0 = 0, n1 = 0;
+    for (uint32_t k = 0; k < sh.dims; ++k) e0[n0++] = fetch ? isrc(s0, k) : proj(fsrc(s0, k));
+    // 1D is 2D with a height of 1 (Mesa emit_tex())
+    if (sh.dims == 1) e0[n0++] = fetch ? I(0) : cf(0.5f);
+    const uint32_t layer_c = sh.dims, ref_c = sh.dims + (sh.array ? 1 : 0);
+    if (sh.shadow && !lodq) {
+        if (cube_ref_s1) e0[n0++] = fsrc(in.src[1], 1);
+        else e0[n0++] = ref_c == 3 ? fsrc(s0, ref_c) : proj(fsrc(s0, ref_c));
+    }
+    if (sh.array && !lodq) {
+        if (fetch) {
+            e0[n0++] = isrc(s0, layer_c);
+        } else {
+            Opnd t = tmp();
+            alu2(Op::kAddF, t, fsrc(s0, layer_c), cf(0.5f));
+            e0[n0++] = t;
+        }
+    }
+    if (op == S::Op::kTxd) {
+        while (n0 < 4) e0[n0++] = I(0);
+        for (uint32_t g = 1; g <= 2; ++g) {
+            for (uint32_t k = 0; k < sh.dims; ++k) e0[n0++] = fsrc(in.src[g], k);
+            if (sh.dims < 2) e0[n0++] = I(0);
+        }
+    }
+    if (fetch && sh.ms) e0[n0++] = isrc(in.src[1], 0);
+    const bool offs = S::has_tex_offset(in) && S::offset_axes(in.target) > 0;
+    if (offs) {
+        const uint32_t axes = S::offset_axes(in.target);
+        for (uint32_t k = 0; k < axes; ++k) e1[n1++] = I(in.offset[k]);
+        if (axes < 2) e1[n1++] = I(0);
+    }
+    Op hw;
+    Type type = sd->ret == S::TexRet::kInt ? Type::kS32 : sd->ret == S::TexRet::kUint ? Type::kU32 : Type::kF32;
+    switch (op) {
+    case S::Op::kTex: case S::Op::kTxp:
+        // Implicit derivatives exist in fragment shaders only (Mesa lower_invalid_implicit_lod: lod 0)
+        hw = fs ? Op::kSam : Op::kSaml;
+        if (!fs) e1[n1++] = I(0);
+        break;
+    case S::Op::kTxb:
+        hw = fs ? Op::kSamb : Op::kSaml;
+        e1[n1++] = fsrc(in.src[1], 0);
+        break;
+    case S::Op::kTxl: hw = Op::kSaml, e1[n1++] = fsrc(in.src[1], 0); break;
+    case S::Op::kTxd: hw = Op::kSamgq; break;
+    case S::Op::kTxf: {
+        if (sh.ms) {
+            hw = Op::kIsamm;
+            break;
+        }
+        const S::Src& l = in.src[1];
+        const bool lod0 = l.file == S::File::kImm && m_.imm[l.index * 4 + S::swz_comp(l.swizzle, 0)] == 0;
+        hw = lod0 ? Op::kIsam : Op::kIsaml;
+        if (!lod0) e1[n1++] = isrc(l, 0);
+        break;
+    }
+    case S::Op::kTg4: {
+        uint32_t comp = 0;
+        if (!cube_ref_s1) {
+            const S::Src& cs = in.src[1];
+            if (cs.file != S::File::kImm) return fail("ir3: gather component must be an immediate");
+            comp = m_.imm[cs.index * 4 + S::swz_comp(cs.swizzle, 0)];
+            if (comp > 3) return fail("ir3: gather component out of range");
+        }
+        hw = static_cast<Op>(static_cast<uint32_t>(Op::kGather4r) + comp);
+        break;
+    }
+    case S::Op::kLodq: hw = Op::kGetlod, type = Type::kS32; break;
+    default: return fail("ir3: unsupported texture operation");
+    }
+    const Opnd a0 = vec(e0, n0);
+    const Opnd a1 = n1 ? vec(e1, n1) : Opnd{};
+    uint8_t wrmask = lodq ? 0x3 : static_cast<uint8_t>(in.dst.mask & 0xf);
+    if (!wrmask) return true;
+    const uint32_t dv = vnew(4);
+    VInst& t = add(hw);
+    t.in.type = type, t.in.wrmask = wrmask, t.in.samp = t.in.tex = in.unit;
+    t.in.is3d = sh.dims == 3, t.in.a = sh.array && !lodq, t.in.o = offs;
+    t.d = V(dv), t.dmask = wrmask;
+    t.s[0] = a0, t.sn[0] = static_cast<uint8_t>(n0);
+    if (n1) t.s[1] = a1, t.sn[1] = static_cast<uint8_t>(n1);
+    for (uint32_t c = 0; c < 4; ++c) {
+        if (!(in.dst.mask >> c & 1)) continue;
+        if (!lodq) {
+            store_dst(in.dst, c, V(dv, c));
+        } else if (c < 2) {
+            // 4.8 fixed point (Mesa emit_tex())
+            Opnd f = cvt(V(dv, c), Type::kS32, Type::kF32), r = tmp();
+            alu2(Op::kMulF, r, f, cf(1.0f / 256.0f));
+            store_dst(in.dst, c, r);
+        } else {
+            store_dst(in.dst, c, I(0));
+        }
+    }
+    return !oom_ || fail("ir3: out of memory");
+}
+
+// getsize gives the minified size and the array layers in w, getinfo the levels in z (Mesa emit_tex_txs(),
+// emit_tex_info()); texel buffers take getbuf
+bool Lower::tex_size(const S::Inst& in) {
+    if (!dst_ok(in.dst)) return fail("ir3: destination must be a temp or an output");
+    const TexShape sh = tex_shape(in.target);
+    const uint8_t m = in.dst.mask & 0xf;
+    if (!m) return true;
+    const uint32_t gs = vnew(4);
+    const Opnd lod = sh.buffer ? Opnd{} : to_gpr(src(in.src[0], 0, false));
+    VInst& g = add(sh.buffer ? Op::kGetbuf : Op::kGetsize);
+    g.in.type = Type::kU32, g.in.wrmask = 0xf, g.in.tex = in.unit;
+    if (!sh.buffer) g.in.is3d = sh.dims == 3, g.in.a = sh.array, g.s[0] = lod;
+    g.d = V(gs), g.dmask = 0xf;
+    Opnd levels = I(1);
+    if ((m & 8) && !sh.buffer) {
+        const uint32_t gi = vnew(4);
+        VInst& i = add(Op::kGetinfo);
+        i.in.type = Type::kU32, i.in.wrmask = 0x4, i.in.tex = in.unit;
+        i.d = V(gi), i.dmask = 0x4;
+        levels = V(gi, 2);
+    }
+    const bool y = sh.dims >= 2 || sh.cube;
+    Opnd r[4] = {V(gs, 0), y ? V(gs, 1) : I(0), I(0), levels};
+    if (in.target == S::TexTarget::k1DArray || in.target == S::TexTarget::kShadow1DArray) r[1] = V(gs, 3);
+    else if (in.target == S::TexTarget::k3D) r[2] = V(gs, 2);
+    else if (sh.array) r[2] = V(gs, 3);
+    if (sh.buffer) r[1] = I(0);
+    for (uint32_t c = 0; c < 4; ++c)
+        if (m >> c & 1) store_dst(in.dst, c, r[c]);
+    return !oom_ || fail("ir3: out of memory");
 }
 
 bool Lower::flow(const S::Inst& in, size_t& pc) {
@@ -871,10 +1365,18 @@ bool Lower::body() {
         case S::Op::kBreak: case S::Op::kCont: case S::Op::kRet: case S::Op::kBarrier: case S::Op::kMemBar:
             if (!flow(in, pc)) return false;
             break;
+        case S::Op::kKill:
+            if (!kill(in)) return false;
+            break;
         default:
-            if (oi.cls == S::OpClass::kTex || oi.cls == S::OpClass::kMem) return fail("ir3: texture, image and atomic operations are not supported yet");
-            if (oi.cls == S::OpClass::kCtl) return fail("ir3: operation not available to compute shaders");
-            if (in.op == S::Op::kDdx || in.op == S::Op::kDdy || S::is_interp(in.op)) return fail("ir3: operation not available to compute shaders");
+            if (oi.cls == S::OpClass::kTex) {
+                if (!texture(in)) return false;
+                break;
+            }
+            if (oi.cls == S::OpClass::kMem) return fail("ir3: image and atomic operations are not supported yet");
+            if (oi.cls == S::OpClass::kCtl) return fail("ir3: operation not supported in this stage");
+            if ((in.op == S::Op::kDdx || in.op == S::Op::kDdy || S::is_interp(in.op)) && m_.stage != S::Stage::kFragment)
+                return fail("ir3: operation only available to fragment shaders");
             if (in.op == S::Op::kVoteAny) return fail("ir3: subgroup votes are not supported yet");
             if (!alu(in)) return false;
             break;
@@ -884,9 +1386,121 @@ bool Lower::body() {
     if (err) return false;
     if (!cf_.empty()) return fail("ir3: unterminated control flow");
     if (end_label_ != kNoV) bind(end_label_);
+    if (!outputs()) return false;
     VInst& e = add(Op::kEnd);
     e.kind = VInst::kEnd;
     return !oom_ || fail("ir3: out of memory");
+}
+
+// kill does not end the fiber in every case: inside loops the killed fibers branch to the end
+// (Mesa ir3_legalize.c kill_sched())
+bool Lower::kill(const S::Inst& in) {
+    if (m_.stage != S::Stage::kFragment) return fail("ir3: discard outside of fragment shaders");
+    if (in.src[0].file == S::File::kNone) alu2(Op::kCmpsU, R(kRegP0), I(0), cu(0), Cond::kEq);
+    else alu2(Op::kCmpsU, R(kRegP0), src_bits(in.src[0], 0), I(0), Cond::kNe);
+    VInst& k = add(Op::kKill);
+    k.s[0] = R(kRegP0);
+    out_.kills = true;
+    bool loop = false;
+    for (const Cf& f : cf_) loop |= f.loop;
+    if (loop) {
+        if (end_label_ == kNoV) end_label_ = label();
+        br(end_label_, false);
+    }
+    return !oom_ || fail("ir3: out of memory");
+}
+
+uint32_t Lower::out_index(S::Sem sem, uint8_t index) const {
+    for (uint32_t o = 0; o < m_.outputs.size(); ++o)
+        if (m_.outputs[o].sem == sem && m_.outputs[o].index == index) return o;
+    return kNoV;
+}
+
+// Copies the IR outputs into the vectors the program state names; unwritten components are 0
+bool Lower::outputs() {
+    if (m_.stage == S::Stage::kCompute) return true;
+    auto comp = [&](uint32_t o, uint32_t c) {
+        const uint32_t v = o == kNoV ? kNoV : out_v_[o * 4 + c];
+        return v == kNoV ? I(0) : V(v);
+    };
+    auto make = [&](OutRef::Kind k, uint8_t slot, uint8_t mask, uint8_t index, uint16_t width, auto&& value) {
+        const uint32_t v = vnew(width);
+        for (uint32_t c = 0; c < width; ++c) mov(V(v, c), value(c));
+        oom_ |= !outs_.push({k, slot, mask, index, v});
+    };
+    if (m_.stage == S::Stage::kVertex) {
+        uint32_t nclip = 0, ncull = 0;
+        for (const S::Io& io : m_.outputs) {
+            const uint32_t n = 4 * io.index + top_bit(io.mask & 0xf);
+            if (io.sem == S::Sem::kClipDist && n > nclip) nclip = n;
+            if (io.sem == S::Sem::kCullDist && n > ncull) ncull = n;
+        }
+        if (nclip + ncull > 8) return fail("ir3: more than 8 clip and cull distances");
+        for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+            const S::Io& io = m_.outputs[o];
+            auto one = [&](uint32_t c) { return comp(o, c); };
+            if (io.sem == S::Sem::kPosition) make(OutRef::kPosition, 0, 0xf, 0, 4, one);
+            else if (io.sem == S::Sem::kPointSize) make(OutRef::kPointSize, 0, 1, 0, 1, one);
+            else if (io.sem == S::Sem::kLayer) make(OutRef::kLayer, 0, 1, 0, 1, one);
+            else if (io.sem == S::Sem::kViewport) make(OutRef::kViewport, 0, 1, 0, 1, one);
+            const uint8_t slot = varying_slot(io.sem, io.index);
+            if (slot != kNoVarying) make(OutRef::kVarying, slot, io.mask & 0xf, 0, 4, one);
+        }
+        // Clip distances first, cull distances after them (Mesa ir3 clip/cull packing into CLIP_DIST0/1)
+        auto dist = [&](uint32_t k) {
+            if (k < nclip) return comp(out_index(S::Sem::kClipDist, static_cast<uint8_t>(k / 4)), k % 4);
+            k -= nclip;
+            return comp(out_index(S::Sem::kCullDist, static_cast<uint8_t>(k / 4)), k % 4);
+        };
+        if (nclip + ncull) make(OutRef::kClip0, 0, 0xf, 0, 4, [&](uint32_t c) { return dist(c); });
+        if (nclip + ncull > 4) make(OutRef::kClip1, 0, 0xf, 0, 4, [&](uint32_t c) { return dist(4 + c); });
+        out_.vs.clip_mask = static_cast<uint8_t>((1u << nclip) - 1);
+        out_.vs.cull_mask = static_cast<uint8_t>(((1u << ncull) - 1) << nclip);
+    } else {
+        for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
+            const S::Io& io = m_.outputs[o];
+            auto one = [&](uint32_t c) { return comp(o, c); };
+            switch (io.sem) {
+            case S::Sem::kColor: make(OutRef::kColor, 0, 0xf, io.index, 4, one); break;
+            case S::Sem::kColor1:
+                // The second source of dual source blending is the output of target 1
+                if (out_index(S::Sem::kColor, 1) != kNoV) return fail("ir3: second colour source and render target 1 both written");
+                make(OutRef::kColor, 0, 0xf, 1, 4, one);
+                out_.fs.dual_src = true;
+                break;
+            case S::Sem::kDepth: make(OutRef::kDepth, 0, 1, 0, 1, one); break;
+            default: make(OutRef::kSampleMask, 0, 1, 0, 1, one); break;
+            }
+        }
+    }
+    for (const OutRef& r : outs_) {
+        VInst& k = add(Op::kNop);
+        k.kind = VInst::kKeep, k.s[0] = V(r.vreg);
+    }
+    return !oom_ || fail("ir3: out of memory");
+}
+
+void Lower::finish() {
+    prog::Vs& vs = out_.vs;
+    prog::Fs& fs = out_.fs;
+    for (const OutRef& r : outs_) {
+        const uint8_t reg = static_cast<uint8_t>(p_.vregs[r.vreg].phys);
+        switch (r.kind) {
+        case OutRef::kVarying: oom_ |= !out_.outputs.push({r.slot, reg, r.mask}); break;
+        case OutRef::kPosition: vs.position = reg; break;
+        case OutRef::kPointSize: vs.point_size = reg; break;
+        case OutRef::kLayer: vs.layer = reg; break;
+        case OutRef::kViewport: vs.viewport = reg; break;
+        case OutRef::kClip0: vs.clip0 = reg; break;
+        case OutRef::kClip1: vs.clip1 = reg; break;
+        case OutRef::kColor: fs.color[r.index] = reg; break;
+        case OutRef::kDepth: fs.depth = reg; break;
+        case OutRef::kSampleMask: fs.sample_mask = reg; break;
+        }
+    }
+    // gl_FragColor goes to every render target
+    if (m_.color0_all && m_.stage == S::Stage::kFragment)
+        for (uint32_t i = 1; i < 8; ++i) fs.color[i] = fs.color[0];
 }
 
 bool Lower::run() { return setup() && entry() && body(); }
@@ -901,10 +1515,43 @@ Limits default_limits(Gen gen) {
 
 bool compile(const S::Module& m, Gen gen, Compiled& out, const char** err) { return compile(m, gen, default_limits(gen), out, err); }
 
+uint8_t varying_slot(S::Sem sem, uint8_t index) {
+    switch (sem) {
+    case S::Sem::kGeneric: return index < 128 ? index : kNoVarying;
+    case S::Sem::kColor: return index < 2 ? static_cast<uint8_t>(128 + index) : kNoVarying;
+    case S::Sem::kBackColor: return index < 2 ? static_cast<uint8_t>(130 + index) : kNoVarying;
+    case S::Sem::kTexCoord: return index < 8 ? static_cast<uint8_t>(132 + index) : kNoVarying;
+    case S::Sem::kFog: return index == 0 ? 140 : kNoVarying;
+    case S::Sem::kClipDist: return index < 2 ? static_cast<uint8_t>(141 + index) : kNoVarying;
+    case S::Sem::kCullDist: return index < 2 ? static_cast<uint8_t>(143 + index) : kNoVarying;
+    case S::Sem::kPointCoord: return index == 0 ? 145 : kNoVarying;
+    case S::Sem::kLayer: return index == 0 ? 146 : kNoVarying;
+    case S::Sem::kViewport: return index == 0 ? 147 : kNoVarying;
+    case S::Sem::kPrimitiveId: return index == 0 ? 148 : kNoVarying;
+    default: return kNoVarying;
+    }
+}
+
+prog::Vs vs_program(const Compiled& c) {
+    prog::Vs v = c.vs;
+    v.prog = c.prog;
+    v.outputs = c.outputs.data(), v.noutputs = static_cast<uint32_t>(c.outputs.size());
+    return v;
+}
+
+prog::Fs fs_program(const Compiled& c) {
+    prog::Fs f = c.fs;
+    f.prog = c.prog;
+    f.inputs = c.inputs.data(), f.ninputs = static_cast<uint32_t>(c.inputs.size());
+    return f;
+}
+
 bool compile(const S::Module& m, Gen gen, const Limits& lim, Compiled& out, const char** err) {
     out.words.clear(), out.cbufs.clear(), out.sbufs.clear(), out.imm.clear();
+    out.attribs.clear(), out.outputs.clear(), out.inputs.clear();
     out.prog = cs::Program{};
-    out.instrs = out.const_vec4 = 0, out.groups_slot = kNoSlot, out.barrier = false;
+    out.vs = prog::Vs{}, out.fs = prog::Fs{};
+    out.instrs = out.const_vec4 = 0, out.groups_slot = kNoSlot, out.barrier = out.kills = false;
     auto fail = [&](const char* e) {
         if (err) *err = e;
         out.words.clear();
@@ -931,10 +1578,18 @@ bool compile(const S::Module& m, Gen gen, const Limits& lim, Compiled& out, cons
     uint32_t scalars = 0;
     if (!lo.run()) return fail(lo.err ? lo.err : "ir3: lowering failed");
     if (!cg::allocate(p, max_scalars, scalars, &e) || !cg::emit(p, out, &e)) return fail(e);
+    lo.finish();
+    if (lo.oom()) return fail("ir3: out of memory");
     const uint32_t consts = out.imm_slot * 4 + static_cast<uint32_t>(out.imm.size());
     out.const_vec4 = (consts + 3) / 4;
     out.prog.constlen = (out.const_vec4 + 3) & ~3u;
-    if (out.prog.constlen > (gen >= Gen::kA7xx ? kMaxConstA7 : kMaxConstA6)) return fail("ir3: constants exceed the const file");
+    const bool compute = m.stage == S::Stage::kCompute;
+    // Mesa ir3_compiler.c: max_const_compute, max_const_geom and max_const_frag
+    const uint32_t max_const = !compute ? kMaxConstGfx : gen >= Gen::kA7xx ? kMaxConstA7 : kMaxConstA6;
+    if (out.prog.constlen > max_const) return fail("ir3: constants exceed the const file");
+    // Mesa ir3_compiler_nir.c: at least 8 vec4 for vertex shaders, 4 for fragment shaders (QCTDD08517960)
+    const uint32_t min_const = m.stage == S::Stage::kVertex ? 8 : m.stage == S::Stage::kFragment ? 4 : 0;
+    if (out.prog.constlen < min_const) out.prog.constlen = min_const;
     out.prog.full_regs = scalars ? (scalars + 3) / 4 : 1;
     out.prog.half_regs = 0;
     out.prog.shared_bytes = m.shared_bytes;

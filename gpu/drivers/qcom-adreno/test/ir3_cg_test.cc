@@ -12,6 +12,7 @@
 #include "drivers/qcom-adreno/cs.h"
 #include "drivers/qcom-adreno/ir3_cg.h"
 #include "drivers/qcom-adreno/test/ir3_emu.h"
+#include "drivers/qcom-adreno/test/ir3_test_util.h"
 
 #include <cmath>
 #include <cstdio>
@@ -39,24 +40,7 @@ using S::Stage;
 
 namespace {
 
-int fails = 0;
-uint64_t checks = 0, shaders = 0, invocations = 0, emu_instrs = 0, divergent = 0;
-uint32_t max_parked = 0;
-
-void check(bool ok, const std::string& what) {
-    ++checks;
-    if (!ok) {
-        ++fails;
-        if (fails < 40) std::printf("FAIL %s\n", what.c_str());
-    }
-}
-
-// Comparison of an output buffer
-struct Tol {
-    bool floats = false;
-    uint32_t ulps = 0;
-    float abs = 0, rel = 0;
-};
+using namespace ir3test;
 
 struct Buf {
     uint8_t binding = 0;
@@ -85,22 +69,6 @@ struct Case {
     // inside a loop (its loop state lives in the native frame)
     std::function<void(const uint32_t* local, std::vector<std::vector<uint8_t>>&)> host;
 };
-
-// Random floats of moderate magnitude, with some exact specials, never denormal or NaN
-uint32_t rfloat(std::mt19937& r, float range) {
-    const uint32_t k = r() % 16;
-    if (k == 0) return 0;
-    if (k == 1) return 0x80000000u;
-    if (k == 2) return std::bit_cast<uint32_t>(r() & 1 ? 1.0f : -1.0f);
-    if (k == 3) return std::bit_cast<uint32_t>(static_cast<float>(static_cast<int32_t>(r() % 41) - 20) * 0.5f);
-    const float f = std::ldexp(static_cast<float>(r() & 0xffffff) / 16777216.0f + 0.5f, static_cast<int>(r() % 24) - 12);
-    const float v = (r() & 1 ? f : -f) * range / 2048.0f;
-    return std::bit_cast<uint32_t>(std::fpclassify(v) == FP_SUBNORMAL ? 0.0f : v);
-}
-uint32_t rint_special(std::mt19937& r) {
-    static const uint32_t sp[] = {0, 1, 2, 3, 0xffffffffu, 0xfffffffeu, 0x80000000u, 0x7fffffffu, 0x80000001u, 31, 32, 33, 0x10000, 0xffff, 0x1000000};
-    return r() % 3 == 0 ? sp[r() % (sizeof(sp) / sizeof(sp[0]))] : r() % 5 == 0 ? r() % 64 : static_cast<uint32_t>(r());
-}
 
 std::string with_local(const std::string& src, const std::array<uint32_t, 3>& l) {
     std::string lay = "layout(local_size_x = " + std::to_string(l[0]) + ", local_size_y = " + std::to_string(l[1]) +
@@ -255,32 +223,6 @@ bool reference(const Module& m, const Case& cs, std::vector<std::vector<uint8_t>
     ip::destroy(prog);
     if (!ok) err = "interp did not complete";
     return ok;
-}
-
-uint32_t ulp_dist(uint32_t a, uint32_t b) {
-    auto key = [](uint32_t x) { return x & 0x80000000u ? 0x80000000u - (x & 0x7fffffffu) : 0x80000000u + x; };
-    const uint32_t ka = key(a), kb = key(b);
-    return ka > kb ? ka - kb : kb - ka;
-}
-
-bool same(uint32_t got, uint32_t want, const Tol& t) {
-    if (got == want) return true;
-    if (!t.floats) return false;
-    const float g = std::bit_cast<float>(got), w = std::bit_cast<float>(want);
-    if (std::isnan(g) && std::isnan(w)) return true;
-    // flushed denormals
-    const bool gz = g == 0 || std::fpclassify(g) == FP_SUBNORMAL, wz = w == 0 || std::fpclassify(w) == FP_SUBNORMAL;
-    if (gz && wz) return true;
-    if (std::isinf(g) || std::isinf(w)) return false;
-    if (ulp_dist(got, want) <= t.ulps) return true;
-    const float d = std::fabs(g - w);
-    return d <= t.abs || d <= t.rel * std::fabs(w);
-}
-
-std::string disasm(const ir3::Compiled& c, ir3::Gen gen) {
-    gpu::Vec<char> t;
-    ir3::disasm_words(c.words.data(), c.instrs, gen, t);
-    return std::string(t.data(), t.size());
 }
 
 void run_case(const Case& cs, uint32_t seed) {
@@ -857,18 +799,18 @@ void rejects() {
     };
     {
         Module m;
-        m.stage = Stage::kFragment;
-        const uint32_t o = m.output(Sem::kColor);
-        m.emit(Op::kMov, S::odst(o), S::msrc(m.imm_f(1, 0, 0, 1)));
-        expect("fragment", m, "only compute");
+        m.stage = Stage::kGeometry;
+        m.gs_max_vertices = 1;
+        m.emit(Op::kEmit);
+        expect("geometry", m, "only vertex, fragment and compute");
     }
     {
         Module m;
         m.stage = Stage::kCompute;
-        m.sampler(0, S::TexTarget::k2D);
+        m.image(0, S::TexTarget::k2D, S::TexRet::kFloat, false);
         const uint32_t t = m.temp();
-        m.emit(Op::kTex, S::rdst(t), S::msrc(m.imm_f(0, 0, 0, 0)));
-        expect("texture", m, "not supported");
+        m.emit(Op::kLdImg, S::rdst(t), S::msrc(m.imm_u(0, 0, 0, 0))).unit = 0;
+        expect("image", m, "images are not supported");
     }
     {
         Module m;
