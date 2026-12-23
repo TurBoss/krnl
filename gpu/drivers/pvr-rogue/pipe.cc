@@ -141,6 +141,11 @@ bool make_texture_state(const P::TexBinding& tb, pvr::rogue::raster::TextureStat
         hw_fmt = pvr::rogue::kTexFmtU8U8U8U8;
         alpha_msb = true;
         break;
+    case abi::PipeFmt::kX8B8G8R8Unorm: // X, B, G, R memory bytes; alpha one
+        hw_fmt = pvr::rogue::kTexFmtU8U8U8U8;
+        alpha_msb = true;
+        phys[0] = 3u; phys[1] = 2u; phys[2] = 1u; phys[3] = pvr::rogue::kTexSwizOne;
+        break;
     case abi::PipeFmt::kB8G8R8A8Srgb:
         hw_fmt = pvr::rogue::kTexFmtU8U8U8U8;
         gamma = pvr::rogue::kTexGammaSrgb;
@@ -1347,6 +1352,8 @@ void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
 
 uint32_t hook_fmt_caps(fb::FbDev*, abi::PipeFmt fmt) {
     switch (fmt) {
+    case abi::PipeFmt::kX8B8G8R8Unorm: // sampled only (make_texture_state)
+        return abi::kFmtCapFilter | abi::kFmtCapTexture;
     case abi::PipeFmt::kB8G8R8A8Unorm:
     case abi::PipeFmt::kR8G8B8A8Unorm:
         return abi::kFmtCapRender | abi::kFmtCapBlend | abi::kFmtCapFilter | abi::kFmtCapTexture;
