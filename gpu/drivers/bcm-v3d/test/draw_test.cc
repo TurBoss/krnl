@@ -1,0 +1,225 @@
+// Host test of the bcm-v3d draw path: draws into a batch, the job's lists pass the control list validator
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#include "drivers/bcm-v3d/cl_decode.h"
+#include "drivers/bcm-v3d/draw.h"
+#include "drivers/bcm-v3d/pipe.h"
+
+namespace usr {
+void* malloc(size_t n) { return ::malloc(n); }
+void free(void* p) { ::free(p); }
+void* realloc(void* p, size_t n) { return ::realloc(p, n); }
+} // namespace usr
+
+using namespace fb::v3d;
+using fb::FbDev;
+namespace P = gpu::pipe;
+namespace S = gpu::shader;
+
+static int g_fail = 0;
+#define CHECK(c) \
+    do { \
+        if (!(c)) std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c), ++g_fail; \
+    } while (0)
+
+// GPU memory of the test: every allocation at its own range from 0x200000 on
+struct Region {
+    uint32_t gpu, bytes;
+    uint8_t* cpu;
+};
+static std::vector<Region> g_mem;
+static uint32_t g_next = 0x200000;
+static std::vector<Job> g_jobs;
+
+static Region* region_at(uint32_t gpu, uint32_t bytes) {
+    for (Region& r : g_mem)
+        if (gpu >= r.gpu && gpu - r.gpu <= r.bytes && bytes <= r.bytes - (gpu - r.gpu)) return &r;
+    return nullptr;
+}
+static uint32_t host_alloc(uint32_t bytes, uint8_t*& cpu) {
+    bytes = (bytes + 4095u) & ~4095u;
+    cpu = static_cast<uint8_t*>(std::aligned_alloc(4096, bytes));
+    std::memset(cpu, 0xa5, bytes); // not zeroed: the driver writes what it uses
+    const uint32_t gpu = g_next;
+    g_next += bytes + 4096u; // a gap: overruns land in unmapped space
+    g_mem.push_back({gpu, bytes, cpu});
+    return gpu;
+}
+
+namespace fb::v3d {
+Pipe g_pipe;
+
+bool bo_alloc(Device&, uint32_t bytes, Bo& out, uint32_t) {
+    out.bytes = (bytes + 4095u) & ~4095u;
+    out.gpu = host_alloc(bytes, out.cpu);
+    return true;
+}
+void bo_free(Device&, Bo& bo) {
+    for (size_t i = 0; i < g_mem.size(); ++i)
+        if (g_mem[i].gpu == bo.gpu) std::free(g_mem[i].cpu), g_mem.erase(g_mem.begin() + static_cast<long>(i));
+    bo = {};
+}
+uint64_t submit(Device&, Queue& q, const Job& j) {
+    g_jobs.push_back(j);
+    return q.next_seq++;
+}
+
+#ifdef DRAW_TEST_STUB_COMPILER
+// Programs of the shape the compiler produces; the code is QPU nops
+static void nops(Program& p) {
+    for (int i = 0; i < 8; ++i) p.code.push(0x3c003186bb800000ull);
+}
+bool compile_fs(uint32_t, const S::Module&, const FsKey&, Program& p, const char**) {
+    nops(p);
+    p.uniforms.push({UniformKind::kConstant, 0, 0, 0x3f800000u});
+    p.uniforms.push({UniformKind::kTexConfigP0, 0, 0, 0xfu});
+    p.uniforms.push({UniformKind::kTexConfigP1, 0, 0, 0x1u});
+    p.uniforms.push({UniformKind::kFragCoordYScale, 0, 0, 0});
+    VaryingSlot v;
+    v.sem = S::Sem::kGeneric;
+    p.fs_inputs.push(v), v.comp = 1, v.interp = S::Interp::kFlat, p.fs_inputs.push(v);
+    p.rt_written = 1;
+    return true;
+}
+bool compile_vs(uint32_t, const S::Module&, const VsKey& k, bool coord, Program& p, const char**) {
+    nops(p);
+    p.uniforms.push({UniformKind::kViewportXScale, 0, 0, 0});
+    p.uniforms.push({UniformKind::kCbufWord, 0, 4, 0});
+    p.vattr_sizes[0] = 2, p.vattr_sizes[2] = coord ? 0 : 4;
+    p.vpm_input_size = 1, p.vpm_output_size = coord ? 1 : 1 + (4 + k.num_varyings + 7) / 8;
+    p.separate_segments = true;
+    p.uses_vid = coord;
+    return true;
+}
+#endif
+} // namespace fb::v3d
+
+static uint8_t* sys_cpu(const FbDev*, uint64_t off, uint64_t bytes) {
+    Region* r = region_at(gpu_addr(off), static_cast<uint32_t>(bytes));
+    return r ? r->cpu + (gpu_addr(off) - r->gpu) : nullptr;
+}
+
+static bool mapped(void*, uint32_t addr, uint32_t bytes, bool) { return region_at(addr, bytes) != nullptr; }
+static const uint8_t* readable(void*, uint32_t addr, uint32_t* avail) {
+    Region* r = region_at(addr, 1);
+    if (!r) return nullptr;
+    *avail = r->bytes - (addr - r->gpu);
+    return r->cpu + (addr - r->gpu);
+}
+
+// Validates the last job and returns the shader state packets of its binning list
+static void validate_last(uint32_t ver) {
+    CHECK(!g_jobs.empty());
+    if (g_jobs.empty()) return;
+    const Job& j = g_jobs.back();
+    uint32_t avail = 0;
+    const uint8_t* bin = readable(nullptr, j.bin_start, &avail);
+    const uint8_t* ren = readable(nullptr, j.render_start, &avail);
+    CHECK(bin && ren);
+    if (!bin || !ren) return;
+    cl::Memory m{nullptr, mapped, readable};
+    cl::Report r;
+    const cl::List b{bin, j.bin_start, 0, j.bin_end}, rl{ren, j.render_start, 0, j.render_end};
+    // segments run to the end address across branches
+    const bool ok = cl::validate_job(ver, b, rl, m, r);
+    for (uint32_t i = 0; i < r.issues.size(); ++i) {
+        char line[256];
+        cl::format(r.issues[i], line, sizeof(line));
+        std::fprintf(stderr, "  v%u: %s\n", ver, line);
+    }
+    CHECK(ok && r.errors == 0);
+}
+
+static uint32_t count_op(uint32_t ver, uint32_t start, uint32_t end, uint8_t op) {
+    uint32_t n = 0, at = start;
+    while (at < end) {
+        uint32_t avail = 0;
+        const uint8_t* p = readable(nullptr, at, &avail);
+        if (!p) break;
+        const uint32_t len = cl::length(ver, p[0]);
+        if (!len) break;
+        if (p[0] == op) ++n;
+        if (p[0] == cl::kBranch) {
+            cl::Bits bits{const_cast<uint8_t*>(p + 1)};
+            at = bits.get(0, 32);
+            continue;
+        }
+        at += len;
+    }
+    return n;
+}
+
+static void test_draw(uint32_t ver) {
+    g_jobs.clear();
+    Device d;
+    d.id.ver = ver, d.id.vpm_bytes = 16384, d.id.rev = 0;
+    abi::IoRing ring{};
+    d.ring = &ring;
+    g_pipe.dev = &d;
+    FbDev fb{};
+    fb.hw_sys_cpu = sys_cpu;
+    attach_draw(fb);
+    CHECK(fb.pipe_draw && fb.pipe_shader_create);
+
+    S::Module vs_ir, fs_ir;
+    vs_ir.stage = S::Stage::kVertex, fs_ir.stage = S::Stage::kFragment;
+    P::State st;
+    st.vs = fb.pipe_shader_create(&fb, vs_ir), st.fs = fb.pipe_shader_create(&fb, fs_ir);
+    st.vs_ir = &vs_ir, st.fs_ir = &fs_ir;
+    uint8_t* cpu = nullptr;
+    const uint32_t rt = host_alloc(64 * 256, cpu);
+    st.color[0].mem = {rt - kVaBase, 64 * 256}, st.color[0].fmt = abi::PipeFmt::kR8G8B8A8Unorm;
+    st.color[0].width = st.color[0].height = 64, st.color[0].pitch = 256;
+    st.ncolor = 1;
+    st.vp = {0, 0, 64, 64, 0, 1};
+    const uint32_t vb = host_alloc(4096, cpu);
+    st.vb[0].mem = {vb - kVaBase, 3 * 8}, st.vb[0].stride = 8;
+    st.attrib[0].location = 0, st.attrib[0].fmt = abi::PipeFmt::kR32G32Float, st.nattrib = 1;
+    static const uint8_t consts[16] = {1, 2, 3, 4, 5, 6, 7, 8};
+    st.cb[0][0].cpu = consts, st.cb[0][0].bytes = sizeof consts;
+    // A 16x16 RGBA8 texture in the driver's layout
+    P::Texture& t = st.tex[1][0].tex;
+    t.fmt = abi::PipeFmt::kR8G8B8A8Unorm, t.width = t.height = 16, t.driver_layout = true;
+    const uint32_t tx = host_alloc(16 * 16 * 4 * 2, cpu);
+    t.mem = {tx - kVaBase, 16 * 16 * 4 * 2};
+
+    P::Draw dr;
+    dr.count = 3;
+    CHECK(fb.pipe_draw(&fb, st, dr));
+    dr.instances = 4, dr.base_instance = 1;
+    CHECK(fb.pipe_draw(&fb, st, dr));
+    const uint32_t ib = host_alloc(4096, cpu);
+    st.ib.mem = {ib - kVaBase, 6 * 2}, st.ib.index_bytes = 2, st.ib.restart = true, st.ib.restart_index = 0xffff;
+    dr = {}, dr.indexed = true, dr.count = 6, dr.base_vertex = -1;
+    CHECK(fb.pipe_draw(&fb, st, dr));
+    st.ib.restart_index = 7; // no hardware restart index other than all ones
+    CHECK(!fb.pipe_draw_supported(&fb, st, dr));
+    CHECK(batch_flush(d, g_pipe.queue, g_pipe.arena, g_pipe.batch));
+    validate_last(ver);
+    const Job& j = g_jobs.back();
+    CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kGlShaderState) == 3);
+    CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kVertexArrayPrims) == 1);
+    CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kVertexArrayInstancedPrims) == 1);
+    CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kIndexedPrimList) == 1);
+    CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kBaseVertexBaseInstance) == 2);
+    CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kFlatShadeFlags) == 3);
+    fb.pipe_shader_destroy(&fb, st.vs), fb.pipe_shader_destroy(&fb, st.fs);
+    g_pipe.arena.release(d);
+    g_pipe.queue = Queue{};
+    for (Region& r : g_mem) std::free(r.cpu);
+    g_mem.clear();
+}
+
+int main() {
+    test_draw(42);
+    test_draw(71);
+    if (g_fail) return std::printf("draw_test: %d failures\n", g_fail), 1;
+    std::printf("draw_test: all passed\n");
+    return 0;
+}

@@ -51,7 +51,7 @@ Variant* fs_variant(Device& d, ShaderObj& o, const S::Module& ir, const FsKey& k
         if (!v->coord && !__builtin_memcmp(&v->fs, &k, sizeof k)) return v;
     Variant* v = gpu::make<Variant>();
     if (!v) return nullptr;
-    __builtin_memcpy(&v->fs, &k, sizeof k);
+    __builtin_memcpy(static_cast<void*>(&v->fs), &k, sizeof k);
     const char* why = nullptr;
     if (!compile_fs(d.ver(), ir, k, v->prog, &why) || !upload(d, *v) || !o.variants.push(v)) {
         log_fail(d, "fragment shader", why);
@@ -346,7 +346,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!batch_use(d, g_pipe.queue, a, b, st)) return false;
 
     FsKey fk;
-    __builtin_memset(&fk, 0, sizeof fk);
+    __builtin_memset(static_cast<void*>(&fk), 0, sizeof fk); // memcmp keys: padding zeroed too
     for (uint32_t i = 0; i < b.rts; ++i)
         if (b.color_key[i].addr) fk.rt[i] = rt_write(b.color_key[i].fmt);
     fk.tex16 = tex16_units(st, kStageFs);
