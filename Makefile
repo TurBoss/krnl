@@ -2684,7 +2684,8 @@ QCOM_ADRENO_SRCS := driver chip hfi rpmh mmu gmu gpu layout cs fmt desc border i
 QCOM_ADRENO_OBJS := $(patsubst %,$(USER_DIR)/fb_qcom_adreno_%.o,$(QCOM_ADRENO_SRCS))
 BCM_V3D_OBJS := $(patsubst %,$(USER_DIR)/fb_bcm_v3d_%.o,driver device mem job selftest arena batch pipe texture state cl_decode qpu tiling \
 	draw clear blit query cg_isel cg_ra cg_sched)
-NVIDIA_TEGRA_SRCS := driver core_krnl mem_krnl accel2d soc mmu host1x device gr2d dc hdmi ddc disp_clk
+NVIDIA_TEGRA_SRCS := driver core_krnl mem_krnl accel2d soc mmu host1x device gr2d dc hdmi ddc disp_clk \
+	gr3d_tex gr3d_job gr3d_prog gr3d_draw gr3d_pipe fp/gfp_emit fp/gfp_front fp/gfp_opt fp/gfp_sched vp/compile vp/emit vp/ra
 NVIDIA_TEGRA_OBJS := $(patsubst %,$(USER_DIR)/fb_nvidia_tegra_%.o,$(NVIDIA_TEGRA_SRCS))
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
@@ -3310,7 +3311,7 @@ $(USER_DIR)/fb_gcn_%.o: gpu/drivers/amd-gcn/gcn_%.cc $(GCN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-NVIDIA_TEGRA_HDRS := $(wildcard gpu/drivers/nvidia-tegra/*.h) gpu/drivers/common/mode.h gpu/drivers/common/edid.h \
+NVIDIA_TEGRA_HDRS := $(wildcard gpu/drivers/nvidia-tegra/*.h gpu/drivers/nvidia-tegra/fp/*.h gpu/drivers/nvidia-tegra/vp/*.h) gpu/drivers/common/mode.h gpu/drivers/common/edid.h \
 	gpu/core/util/range_heap.h $(I2C_CORE_HDRS) $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h user/common/pci_client.h \
 	user/common/ring_client.h
 $(USER_DIR)/fb_nvidia_tegra_%.o: gpu/drivers/nvidia-tegra/%.cc $(NVIDIA_TEGRA_HDRS)
