@@ -245,18 +245,6 @@ bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp) {
     return r.status == 0;
 }
 
-// Fills a legacy BO (k3dClear, k3dClearDepthStencil) like gpu-srv's software surfaces
-void fill_bo(uint32_t h, uint32_t v, uint32_t keep) {
-    Bo* b = find_bo(h);
-    if (!b || b->bpp != 32) { ++g_pipe_errors; return; }
-    for (size_t i = 0; i + 4 <= b->mem.size(); i += 4) {
-        uint32_t o;
-        std::memcpy(&o, b->mem.data() + i, 4);
-        o = (o & keep) | (v & ~keep);
-        std::memcpy(b->mem.data() + i, &o, 4);
-    }
-}
-
 uint64_t g_written; // bytes of buffer writes
 
 void exec_cs(const uint8_t* p, size_t n) {
@@ -273,10 +261,6 @@ void exec_cs(const uint8_t* p, size_t n) {
                 ++g_pipe_errors;
                 std::printf("pipe op 0x%04x (%u words) failed: %d\n", op, words, rc);
             }
-        } else if (op == static_cast<uint32_t>(abi::GpuCmdOp::k3dClear)) {
-            fill_bo(arg(1), arg(2), 0);
-        } else if (op == static_cast<uint32_t>(abi::GpuCmdOp::k3dClearDepthStencil)) {
-            fill_bo(arg(1), arg(2), (arg(3) & 1 ? 0u : 0xffffffu) | (arg(3) & 2 ? 0u : 0xff000000u));
         } else {
             ++g_legacy_cmds;
         }
@@ -466,7 +450,7 @@ void clear(float r, float g_, float b, float a) {
     const bool sc = g.scissor_en;
     g.scissor_en = true; state_changed(kSgAll); // forces the pipe clear path even without a program
     g.sc_x = 0, g.sc_y = 0, g.sc_w = kW, g.sc_h = kH; state_changed(kSgAll);
-    CHECK(glsl_clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT, false));
+    CHECK(glsl_clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT));
     g.scissor_en = sc; state_changed(kSgAll);
 }
 
@@ -782,7 +766,7 @@ void test_depth_scissor_ff_stage() {
     // Scissored clear and color mask
     g.scissor_en = true, g.sc_x = 0, g.sc_y = 0, g.sc_w = 16, g.sc_h = 16; state_changed(kSgAll); // top-left 16x16 in fb coords
     g.clear_color[0] = 0, g.clear_color[1] = 0, g.clear_color[2] = 1, g.clear_color[3] = 1; state_changed(kSgAll);
-    CHECK(glsl_clear(GL_COLOR_BUFFER_BIT, false));
+    CHECK(glsl_clear(GL_COLOR_BUFFER_BIT));
     g.scissor_en = false; state_changed(kSgAll);
     CHECK_PX(4, 60, 0xff0000ffu);
     CHECK_PX(32, 20, 0xff00ff00u);
@@ -1150,10 +1134,9 @@ void test_zs_layout() {
         g_zs_clears = 0;
         glClear(GL_DEPTH_BUFFER_BIT);
         flush_cs();
-        CHECK(g_zs_clears == 1 && g_zs_seen.fmt == abi::PipeFmt::kZ24UnormS8Uint && g_zs_seen.driver_zs == (hook != 0 && !(g_hw || g_sw)));
-        // GPUs render into the mip chain itself
-        CHECK(g_zs_seen.pitch == (g_hw || g_sw ? gpu::pipe::linear_pitch(tb->tex, 0) : 160u) && (g_hw || g_sw ||
-              g_zs_seen.mem.size == (hook ? fake_zs_size(nullptr, abi::PipeFmt::kZ24UnormS8Uint, 40, 20, 160) : 3200u)));
+        CHECK(g_zs_clears == 1 && g_zs_seen.fmt == abi::PipeFmt::kZ24UnormS8Uint && !g_zs_seen.driver_zs);
+        // The pipe renders into the mip chain itself
+        CHECK(g_zs_seen.pitch == gpu::pipe::linear_pitch(tb->tex, 0));
         CHECK(take_err() == GL_NO_ERROR);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glDeleteFramebuffers(1, &fb);
@@ -6093,9 +6076,6 @@ void test_default_texture() {
     CHECK(take_err() == GL_NO_ERROR);
     // The default object lives as long as the context; release it for the BO count at the end
     glsl_tex_delete(g.def_tex[kTgt2D]);
-    abi::DrmReq cl{};
-    cl.op = static_cast<uint32_t>(abi::DrmOp::kGemClose), cl.handle = g.def_tex[kTgt2D].gem_handle;
-    drm_call(cl, nullptr);
     g.def_tex[kTgt2D] = {}; state_changed(kSgAll);
     for (uint32_t k = 0; k < kTgtCount; ++k) g.tex_units[0].bound[k] = 0;
 }
@@ -7167,7 +7147,7 @@ void test_accum() {
     GlContext& g = ctx();
     auto clr = [](float r_, float g_, float b_) {
         glClearColor(r_, g_, b_, 1);
-        CHECK(glsl_clear(GL_COLOR_BUFFER_BIT, true));
+        CHECK(glsl_clear(GL_COLOR_BUFFER_BIT));
     };
     GLint bits = 0;
     glGetIntegerv(GL_ACCUM_RED_BITS, &bits);
@@ -7200,7 +7180,7 @@ void test_accum() {
     glAccum(GL_RETURN, 1.0f);
     glEnd();
     CHECK(take_err() == GL_INVALID_OPERATION);
-    g.state_dirty = true; state_changed(kSgAll);
+    state_changed(kSgAll);
     CHECK(take_err() == GL_NO_ERROR);
 }
 
@@ -7771,7 +7751,7 @@ void test_evaluators() {
     CHECK(iv[0] == 4 && iv[1] == 4);
     glViewport(0, 0, kW, kH);
     glClearColor(0, 0, 0, 1);
-    CHECK(glsl_clear(GL_COLOR_BUFFER_BIT, true));
+    CHECK(glsl_clear(GL_COLOR_BUFFER_BIT));
     glColor4f(0, 1, 0, 1);
     glEvalMesh2(GL_FILL, 0, 4, 0, 4);
     CHECK(near(read_px(kW / 4, kH / 2), 0xffbf0040u, 3) && near(read_px(3 * kW / 4, kH / 3), 0xff4000bfu, 3));
@@ -7830,7 +7810,7 @@ void test_evaluators() {
     glEnd();
     CHECK(take_err() == GL_INVALID_OPERATION);
     glColor4f(1, 1, 1, 1);
-    g.state_dirty = true; state_changed(kSgAll);
+    state_changed(kSgAll);
     g.caps = caps; state_changed(kSgAll);
     CHECK(take_err() == GL_NO_ERROR);
 }
@@ -10306,7 +10286,7 @@ void test_window_buffers() {
     // Clears through the pipe: the fixed-function clear of this harness is not executed
     auto clr = [](float r_, float g_, float b_) {
         glClearColor(r_, g_, b_, 1);
-        CHECK(glsl_clear(GL_COLOR_BUFFER_BIT, true));
+        CHECK(glsl_clear(GL_COLOR_BUFFER_BIT));
     };
     auto rd = [](GLenum buf) {
         glReadBuffer(buf);
@@ -10343,7 +10323,7 @@ void test_window_buffers() {
     abi::DrmReq cl{};
     cl.op = static_cast<uint32_t>(abi::DrmOp::kGemClose), cl.handle = resp.handle;
     drm_call(cl, &resp);
-    g.state_dirty = true; state_changed(kSgAll);
+    state_changed(kSgAll);
     CHECK(take_err() == GL_NO_ERROR);
 }
 
@@ -10944,7 +10924,7 @@ int scenes_main(uint32_t from, uint32_t n, const char* dir) {
     glsl_shutdown(), flush_cs();
     g_dev = plain, g_hw = true;
     setup();
-    CHECK(!hw_fixed(ctx()) && !old_3d(ctx()));
+    CHECK(!hw_fixed(ctx()));
     scenes(from, n, img[1]);
     glsl_shutdown(), flush_cs();
     uint32_t bad = 0, sum = 0;
@@ -11133,7 +11113,7 @@ int fixed_main(const char* only) {
     soft::card_hooks(g_dev);
     g_z24 = true;
     setup();
-    CHECK(hw_fixed(ctx()) && !old_3d(ctx()));
+    CHECK(hw_fixed(ctx()));
     std::printf("version %s\n%s\n", reinterpret_cast<const char*>(glGetString(GL_VERSION)), reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS)));
 #define T(f) {#f, f}
     const struct { const char* name; void (*run)(); } tests[] = {
@@ -11453,10 +11433,8 @@ int main(int argc, char** argv) {
     test_raw_samples();
     flush_cs();
     CHECK(g_pipe_errors == 0);
-    // Only the framebuffer, depth buffer and default texture objects remain after shutdown
-    size_t live = 2;
-    for (const GlTexture& t : ctx().def_tex) live += t.gem_handle != 0u; state_changed(kSgAll);
-    CHECK(g_bos.size() == live);
+    // Only the framebuffer and depth buffer remain after shutdown
+    CHECK(g_bos.size() == 2u);
     std::printf("commands: draw %u indexed %u bufwrite %u texwrite %u consts %u shaders %u\n", g_ops[0x212],
                 g_ops[0x213], g_ops[0x215], g_ops[0x216], g_ops[0x20e], g_ops[0x200]);
     std::printf("%s (%d checks, %d failed)\n", g_fail ? "GL GLSL TEST FAIL" : "GL GLSL TEST PASS", g_checks, g_fail);
