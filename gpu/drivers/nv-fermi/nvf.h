@@ -5,6 +5,7 @@
 #pragma once
 
 #include "drivers/nv-common/gpu.h"
+#include "drivers/nv-common/gr_gf100.h"
 #include "drivers/nv-common/pushbuf.h"
 
 namespace fb::nvf {
@@ -17,8 +18,9 @@ using nv::Mmio;
 using nv::Pramin;
 using nv::VramHeap;
 
-inline constexpr uint32_t kGpcMax = 32;
-inline constexpr uint32_t kTpcMax = 64;
+using nv::gf100::GrTopo;
+using nv::gf100::kGpcMax;
+using nv::gf100::kTpcMax;
 
 // One shared GPU VM: VRAM is mapped linearly (kind 0) at kVmBase and, for the BAR1-visible part, again through
 // the block-linear color and depth kinds so gpu-srv BOs can be used as textures, render targets and zeta.
@@ -32,14 +34,6 @@ inline constexpr uint32_t kKindPitch = 0x00, kKindZ16 = 0x01, kKindZ24S8 = 0x11,
                           kKindBlColor = 0xfe;
 
 inline constexpr uint64_t kUserdSize = 128 * 0x1000;
-
-struct GrTopo {
-    uint32_t gpc_nr = 0, rop_nr = 0, tpc_total = 0, tpc_max = 0, sm_nr = 0;
-    uint32_t screen_tile_row_offset = 0;
-    uint8_t tpc_nr[kGpcMax]{};
-    uint8_t tile[kTpcMax]{};
-    struct { uint8_t gpc, tpc; } sm[kTpcMax]{};
-};
 
 struct Gr {
     GrTopo topo;

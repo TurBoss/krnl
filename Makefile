@@ -2422,9 +2422,9 @@ GPU_CORE_OBJS := \
 	$(USER_DIR)/gpu_prim_aa.o
 
 # Code shared by the NVIDIA Tesla, Fermi and Kepler drivers: VBIOS, init scripts, PLLs, DDC, the EVO display and GF100 VM.
-NVC_SRCS := bios init pll ddc disp vm_gf100
+NVC_SRCS := bios init pll ddc disp vm_gf100 gr_gf100
 NVC_OBJS := $(patsubst %,$(USER_DIR)/fb_nvc_%.o,$(NVC_SRCS))
-NVC_HDRS := gpu/drivers/nv-common/nv_mmio.h gpu/drivers/nv-common/gpu.h gpu/drivers/nv-common/bios.h gpu/drivers/nv-common/vm_gf100.h \
+NVC_HDRS := gpu/drivers/nv-common/nv_mmio.h gpu/drivers/nv-common/gpu.h gpu/drivers/nv-common/bios.h gpu/drivers/nv-common/vm_gf100.h gpu/drivers/nv-common/gr_gf100.h \
 	gpu/drivers/nv-common/g80_state.h gpu/drivers/nv-common/img_fmt.h \
 	gpu/drivers/nv-common/init.h gpu/drivers/nv-common/pll.h gpu/drivers/nv-common/ddc.h \
 	gpu/drivers/nv-common/disp.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) \
