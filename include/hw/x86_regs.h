@@ -9,7 +9,7 @@
 namespace hw {
 
 inline constexpr uint64_t kCr0Pe = 1u << 0, kCr0Et = 1u << 4, kCr0Ne = 1u << 5, kCr0Pg = 1u << 31;
-inline constexpr uint64_t kCr4Pse = 1u << 4, kCr4Pae = 1u << 5, kCr4Vmxe = 1u << 13;
+inline constexpr uint64_t kCr4Pse = 1u << 4, kCr4Pae = 1u << 5, kCr4Vmxe = 1u << 13, kCr4Pcide = 1u << 17, kCr4Smep = 1u << 20, kCr4Smap = 1u << 21;
 inline constexpr uint64_t kEflagsFixed = 1u << 1, kEflagsCf = 1u << 0, kEflagsZf = 1u << 6, kEflagsIf = 1u << 9, kEflagsVm = 1u << 17;
 inline constexpr uint64_t kEferSce = 1u << 0, kEferLme = 1u << 8, kEferLma = 1u << 10, kEferNxe = 1u << 11, kEferSvme = 1u << 12;
 
