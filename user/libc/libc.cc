@@ -446,7 +446,7 @@ bool grow_heap(size_t n) {
     for (;;) {
         uint64_t va = 0;
         abi::Sqe mp = usr::make_sqe(abi::OpCode::kMap, 0, 0, static_cast<uint32_t>(total),
-                                    abi::kProtRead | abi::kProtWrite, 1);
+                                    abi::kProtRead | abi::kProtWrite | abi::kMapLazy, 1);
         mp.aux[0] = reinterpret_cast<uintptr_t>(&va);
         if (usr::ring_call(libc_ring(), mp) == 0 && va != 0) {
             if (!g_heap.add_pool(reinterpret_cast<void*>(static_cast<uintptr_t>(va)), total)) return false;
@@ -1485,8 +1485,22 @@ void* calloc(size_t nmemb, size_t size) {
     if (nmemb > 0x7FFF0000u || size > 0x7FFF0000u) return nullptr;
     if (nmemb > 0x7FFF0000u / size) return nullptr;
     const size_t total = nmemb * size;
-    void* p = malloc(total);
-    if (p) memset(p, 0, total);
+    auto* const p = static_cast<uint8_t*>(malloc(total));
+    if (!p) return nullptr;
+    // Whole pages of large blocks become absent ones, which are zero at their first use.
+    constexpr size_t kLarge = 128u << 10;
+    if (total >= kLarge) {
+        const uintptr_t mask = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE)) - 1u;
+        uint8_t* const lo = reinterpret_cast<uint8_t*>((reinterpret_cast<uintptr_t>(p) + mask) & ~mask);
+        uint8_t* const hi = reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(p + total) & ~mask);
+        const abi::Sqe drop = usr::make_sqe(abi::OpCode::kAdvise, 0, reinterpret_cast<uintptr_t>(lo), static_cast<uint32_t>(hi - lo), abi::kAdvDontNeed, 1);
+        if (usr::ring_call(libc_ring(), drop) == 0) {
+            memset(p, 0, static_cast<size_t>(lo - p));
+            memset(hi, 0, static_cast<size_t>(p + total - hi));
+            return p;
+        }
+    }
+    memset(p, 0, total);
     return p;
 }
 

@@ -475,7 +475,8 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
         detail.reset();
         detail.collect(*t);
         Task& p = process_of(t);
-        (void)begin_exit(p, 128u + static_cast<uint32_t>(cause & 0x7Fu), abi::kSigSegv);
+        if (res == PageFault::kNoPage) (void)begin_exit(p, kExitNoMemory, abi::kSigKill);
+        else (void)begin_exit(p, 128u + static_cast<uint32_t>(cause & 0x7Fu), abi::kSigSegv);
         klog_emit_unlocked_kern(log);
         for (uint32_t i = 0; i < detail.n; ++i) klog_emit_unlocked_kern(detail.line[i]);
         finish_exit(p);

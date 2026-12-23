@@ -145,10 +145,14 @@ buffers.
 
 libc `mmap()` maps private anonymous memory with `kMapLazy` (demand-zero)
 and `MAP_SHARED` anonymous memory with `kMapShared` (eager, survives fork
-without CoW). Like BSS, the stack and every other `kMapLazy` user, a lazy
-mapping is not charged against free memory when it is created. Running out
-of memory surfaces at the first touch (the task is killed), not as
-`MAP_FAILED`.
+without CoW). The heap of libc grows with `kMapLazy` too, and `calloc()` of
+128 KiB or more asks for absent pages (`kAdvDontNeed`) instead of writing
+zeroes. Like BSS and the stack, a lazy mapping is not charged against free
+memory when it is created: the kernel overcommits. Running out of memory
+surfaces at the first touch, not as `MAP_FAILED` or a null pointer, and ends
+the process that touches, with SIGKILL and `no free page: killing task` in the
+log. That is so as well when the kernel touches for it, as `read()` does for a
+new buffer (`fault_user_range`). No other process is chosen.
 
 Requests that can return an error (eager `kMap`, SHM, DMA) therefore leave the
 last pages alone: `Pmm::can_spare()` keeps 1/16 of the memory, 16 MiB at most,
@@ -157,8 +161,10 @@ the last free page and the program was killed at its next stack or BSS page.
 Processes below 1 MiB (own pages and SHM) and the path buffers of the kernel
 may use the margin (`may_take()`), so that a shell still opens files, starts
 programs and ends the one that took the memory.
-This is a margin, not accounting: a program that touches more lazy memory than
-the margin for the first time can still be killed.
+First touches stop at half of the margin (`Pmm::can_touch()`) unless a server
+or a process below 1 MiB makes them, or there is swap space: so the program
+that uses up the memory is the one that ends, not a server that needs its next
+page then. `tests/oomtest.cc` checks this. It is a margin, not accounting.
 
 ## Physical memory (`kern::Pmm`)
 
@@ -236,9 +242,9 @@ GRUB passes the option on: `chainloader /BOOTX64.EFI efi=take`.
 3. **Range unmap in the HAL** (`aspace_unmap_range`) that skips absent
    page-table levels and frees empty PT pages, instead of one
    `aspace_query_page` per page.
-4. **Commit accounting** for lazy private writable mappings, so a
-   demand-zero `mmap` can fail with `ENOMEM` up front instead of the task
-   being killed on first touch (policy decision: strict or overcommit).
+4. **Copies by the kernel from and to swapped-out pages**: they cannot wait
+   for the disk, so `write()` from such a buffer fails with `EPERM`. The pages
+   have to come in before the call starts.
 5. **PMM**: a free-run summary (one bit per bitmap word) or a buddy allocator
    for contiguous requests once DMA and metadata pressure grows. Kernel
    metadata arrays should not need physically contiguous memory: a

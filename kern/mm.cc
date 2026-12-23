@@ -845,22 +845,32 @@ int32_t dma_pin_shm(Task* t, const abi::Sqe& sqe) {
     return abi::kErrOk;
 }
 
+// Whether a process has less than 1 MiB, also with this many pages more
+static bool is_small(const Task* t, size_t pages) {
+    constexpr size_t kSmall = (1u << 20) / kern::Pmm::kPageSize, kMostLooks = 32u * kSmall;
+    const Task& p = process_of(t);
+    size_t n = p.owned.size(), looks = 0;
+    if (pages > kSmall) return false;
+    for (const Vma& v : p.vm.vmas) {
+        if ((v.flags & kPageFlagLazy) == 0) n += static_cast<size_t>(v.end - v.start) / kern::Pmm::kPageSize;
+        else for (hal::VirtAddr va = v.start; va < v.end; va += kern::Pmm::kPageSize) {
+            if (n > kSmall - pages || ++looks > kMostLooks) return false;
+            n += g_hal->aspace_query_page(p.aspace, va, nullptr, nullptr);
+        }
+    }
+    kern::SpinLockGuard sg(g_shm_lock);
+    for (size_t i = 0; i < g_shm.size(); ++i)
+        if (g_shm[i].npages != 0 && g_shm[i].owner == t->pid) n += g_shm[i].resident();
+    return n <= kSmall - pages;
+}
+
 // Whether a request of t may have this many pages. Pmm's margin is for first touches, and for processes below 1 MiB:
 // with little memory a shell still has to start the program that ends the one using it.
 bool may_take(const Task* t, size_t pages) {
     if (g_pmm.can_spare(pages)) return true;
     const size_t sw_free = swap_free_slots();
     if (sw_free != 0 && pages <= g_pmm.free_pages() + sw_free) return true;
-    constexpr size_t kSmall = (1u << 20) / kern::Pmm::kPageSize;
-    const Task& p = process_of(t);
-    size_t n = p.owned.size();
-    if (pages > kSmall || n > kSmall - pages) return false;
-    for (const Vma& v : p.vm.vmas)
-        if ((v.flags & kPageFlagLazy) == 0) n += static_cast<size_t>(v.end - v.start) / kern::Pmm::kPageSize;
-    kern::SpinLockGuard sg(g_shm_lock);
-    for (size_t i = 0; i < g_shm.size(); ++i)
-        if (g_shm[i].npages != 0 && g_shm[i].owner == t->pid) n += g_shm[i].resident();
-    return n <= kSmall - pages;
+    return is_small(t, pages);
 }
 
 int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe) {
@@ -1017,7 +1027,7 @@ hal::PhysAddr shm_fill(uint32_t shm_id, size_t page) {
     }
     hal::PhysAddr pa = whole && g_pmm.can_spare(kShmBlock) ? g_pmm.alloc_aligned(kShmBlock, kern::PageUse::kShm) : 0;
     const size_t first = pa ? block : page, count = pa ? kShmBlock : 1u;
-    if (pa == 0) pa = g_pmm.alloc_page(kern::PageUse::kShm);
+    if (pa == 0 && g_pmm.can_touch()) pa = g_pmm.alloc_page(kern::PageUse::kShm);
     if (pa == 0 && swap_try_reclaim_one()) pa = g_pmm.alloc_page(kern::PageUse::kShm);
     if (pa == 0) return 0;
     const size_t page_sz = g_boot->page_size;
@@ -2340,7 +2350,16 @@ static PageFault fault_shm_page(Task* t, const kern::ShmRef& r, hal::VirtAddr pa
     return PageFault::kResolved;
 }
 
-PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
+// A page for memory that a program has already. The program that uses up the memory ends, not a server that runs next.
+static hal::PhysAddr touch_page(const Task* t) {
+    const Task& p = process_of(t);
+    if (!g_pmm.can_touch() && swap_free_slots() == 0 && !p.is_server && (p.caps & kCapServer) == 0 && !is_small(t, 1)) return 0;
+    const hal::PhysAddr pa = g_pmm.alloc_page(kern::PageUse::kUser);
+    return pa == 0 && swap_try_reclaim_one() ? g_pmm.alloc_page(kern::PageUse::kUser) : pa;
+}
+
+// A copy by the kernel cannot wait for swapping: it takes from the reserve for that.
+PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write, bool can_wait) {
     const uint32_t page_sz = g_boot->page_size;
     Task& vt = process_of(t);
     // 1. VMA-backed demand paging (lazy anon, lazy stack, demand-paged file) & VMA CoW write faults.
@@ -2361,10 +2380,9 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
                     ++g_cow_faults;
                     return PageFault::kResolved;
                 }
-                if (swap_should_throttle(t) && !swap_try_reclaim_one()) return PageFault::kSwapReclaim;
-                hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
-                if (new_pa == 0 && swap_try_reclaim_one()) new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
-                if (new_pa == 0) return swap_should_throttle(t) ? PageFault::kSwapReclaim : PageFault::kNoPage;
+                if (can_wait && swap_should_throttle(t) && !swap_try_reclaim_one()) return PageFault::kSwapReclaim;
+                const hal::PhysAddr new_pa = touch_page(t);
+                if (new_pa == 0) return can_wait && swap_should_throttle(t) ? PageFault::kSwapReclaim : PageFault::kNoPage;
                 if (g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
                     g_hal->phys_write(new_pa, g_fork_page_buf, page_sz);
                     if (g_hal->aspace_map_page(t->aspace, page_va, new_pa, orig_flags)) {
@@ -2381,11 +2399,10 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
         }
         // Swapped-out anonymous page: must be faulted in asynchronously from swap storage.
         if (vt.vm.swap_find(page_va) != 0) return PageFault::kSwapIn;
-        if (swap_should_throttle(t) && !swap_try_reclaim_one()) return PageFault::kSwapReclaim;
+        if (can_wait && swap_should_throttle(t) && !swap_try_reclaim_one()) return PageFault::kSwapReclaim;
         // Non-resident page inside VMA: demand-zero or demand-paged file fill
-        hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
-        if (new_pa == 0 && swap_try_reclaim_one()) new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
-        if (new_pa == 0) return swap_should_throttle(t) ? PageFault::kSwapReclaim : PageFault::kNoPage;
+        const hal::PhysAddr new_pa = touch_page(t);
+        if (new_pa == 0) return can_wait && swap_should_throttle(t) ? PageFault::kSwapReclaim : PageFault::kNoPage;
         g_hal->phys_zero(new_pa, page_sz);
         if (v.kind == VmaKind::kFile && v.mod_idx < g_boot->module_count) {
             const hal::BootModule& m = g_boot->modules[v.mod_idx];
@@ -2420,7 +2437,7 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
                 ++g_cow_faults;
                 return PageFault::kResolved;
             }
-            const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
+            const hal::PhysAddr new_pa = touch_page(t);
             if (new_pa == 0) return PageFault::kNoPage;
             if (g_hal->copy_from_user(g_fork_page_buf, page_va, page_sz)) {
                 g_hal->phys_write(new_pa, g_fork_page_buf, page_sz);
@@ -2441,7 +2458,7 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
             (vt.owned[i].flags & kPageFlagLazy) != 0) {
             const uint32_t orig_flags = static_cast<uint32_t>(vt.owned[i].flags & ~kPageFlagLazy);
             if (for_write && (orig_flags & hal::kMapWrite) == 0) return PageFault::kRefused;
-            const hal::PhysAddr new_pa = g_pmm.alloc_page(kern::PageUse::kUser);
+            const hal::PhysAddr new_pa = touch_page(t);
             if (new_pa == 0) return PageFault::kNoPage;
             g_hal->phys_zero(new_pa, page_sz);
             if (map_filled_page(t->aspace, page_va, new_pa, orig_flags)) {
@@ -2490,7 +2507,9 @@ bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write) {
             }
         }
         if (!resident) {
-            if (fault_user_page(t, page_va, for_write) != PageFault::kResolved) return false;
+            const PageFault res = fault_user_page(t, page_va, for_write, false);
+            if (res == PageFault::kNoPage && begin_exit(process_of(t), kExitNoMemory, abi::kSigKill)) log_process("no free page: killing task #", 0, *t);
+            if (res != PageFault::kResolved) return false;
             ++process_of(t).page_changes;
         }
         const hal::VirtAddr next = page_va + page_sz;

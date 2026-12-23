@@ -713,7 +713,7 @@ DOS_FILES := $(if $(filter x86 x86_64,$(ARCH)),$(wildcard $(DOS_DIR)/*))
 $(DISK_IMG): $(DOS_FILES)
 RIVR_POSIX_CASES := $(wildcard rivr/tests/posix/cases.sh)
 $(DISK_IMG): $(RIVR_POSIX_CASES)
-EXT2_CXX_TOOLS += capturetest swaptest nettest usertest
+EXT2_CXX_TOOLS += capturetest swaptest oomtest nettest usertest
 else
 TESTS_RIVR_TOOLS :=
 endif
@@ -2306,6 +2306,11 @@ $(USER_DIR)/ext2_swaptest.elf: tests/swaptest.cc $(ABI_HDRS) $(LIBC_LIB) $(USER_
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_swaptest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_swaptest.o $(LIBC_LIB)
+
+$(USER_DIR)/ext2_oomtest.elf: tests/oomtest.cc user/common/proc_value.h $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_oomtest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_oomtest.o $(LIBC_LIB)
 
 # FP traps of the i860: results against exact values, as the Linux port tests them
 $(USER_DIR)/ext2_fptest.elf: tests/fptest/fpt.cc tests/fptest/gen-fpt.py $(LIBC_LIB) $(USER_LD)

@@ -47,11 +47,13 @@ public:
 
     uint64_t total_usable_bytes() const { return total_usable_bytes_; }
     // Whether a program may have this many pages at once: the last ones are for first touches of memory it has already
-    // (stack, BSS, lazy mappings), which cannot return an error.
+    // (stack, BSS, heap, lazy mappings), which cannot return an error.
     bool can_spare(size_t num_pages) const {
         const size_t free = free_pages();
         return free >= touch_reserve_ && num_pages <= free - touch_reserve_;
     }
+    // Whether any program may still touch new memory: the last pages are for servers and small processes.
+    bool can_touch() const { return free_pages() > touch_reserve_ / 2u; }
     size_t free_pages() const { return __atomic_load_n(&free_pages_, __ATOMIC_RELAXED); }
     size_t used_pages(PageUse use) const { return __atomic_load_n(&used_[static_cast<size_t>(use)], __ATOMIC_RELAXED); }
     size_t managed_pages() const { return managed_pages_; }
