@@ -6,6 +6,7 @@
 
 #include "abi/i2c.h"
 #include "abi/ring.h"
+#include "common/parse_num.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -48,17 +49,9 @@ inline bool cat_text(const char* path) {
     return true;
 }
 
-inline bool parse_num(const char* s, long lo, long hi, long* out) {
-    char* end = nullptr;
-    const long v = static_cast<long>(strtoul(s, &end, 0));
-    if (!end || *end || end == s || v < lo || v > hi) return false;
-    *out = v;
-    return true;
-}
-
 inline int open_bus(const char* arg) {
     long bus = 0;
-    if (!parse_num(arg, 0, 9999, &bus)) {
+    if (!usr::parse_num(arg, 0, 9999, &bus)) {
         fprintf(stderr, "invalid bus number '%s'\n", arg);
         return -1;
     }

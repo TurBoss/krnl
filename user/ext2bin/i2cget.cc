@@ -22,7 +22,7 @@ extern "C" int main(int argc, char** argv) {
         return 2;
     }
     long addr = 0, cmd = -1, len = 32;
-    if (!i2ctool::parse_num(argv[i + 1], 0x03, 0x77, &addr) || (argc - i > 2 && !i2ctool::parse_num(argv[i + 2], 0, 0xff, &cmd))) {
+    if (!usr::parse_num(argv[i + 1], 0x03, 0x77, &addr) || (argc - i > 2 && !usr::parse_num(argv[i + 2], 0, 0xff, &cmd))) {
         usage();
         return 2;
     }
@@ -32,7 +32,7 @@ extern "C" int main(int argc, char** argv) {
         mode = argv[i + 3][0];
         pec = argv[i + 3][1] == 'p';
     }
-    if (argc - i > 4 && !i2ctool::parse_num(argv[i + 4], 1, 32, &len)) {
+    if (argc - i > 4 && !usr::parse_num(argv[i + 4], 1, 32, &len)) {
         usage();
         return 2;
     }

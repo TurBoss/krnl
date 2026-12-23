@@ -77,7 +77,7 @@ struct Nat::Tcp {
     uint32_t rcv = 0, told = 0;                     // from the guest: next byte, end of the window it knows
     uint32_t tries = 0, repeats = 0;
     uint64_t timer = kNoTime;
-    ByteQueue to_guest{}, to_host{}; // to_guest begins at una
+    usr::ByteQueue to_guest{}, to_host{}; // to_guest begins at una
 
     size_t space() const { return to_host.size() < kTcpBuffer ? kTcpBuffer - to_host.size() : 0; }
     short events() const {

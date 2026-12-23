@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/disk_size.h"
+#include "common/parse_num.h"
 #include "common/ring_client.h"
 #include "libc/fcntl.h"
 #include "libc/getopt.h"
@@ -58,14 +59,6 @@ bool map_shm(Dev& d) {
     return d.shm != nullptr;
 }
 
-bool parse_u32(const char* s, uint32_t lo, uint32_t hi, uint32_t* out) {
-    char* end = nullptr;
-    const unsigned long long v = strtoull(s, &end, 0);
-    if (!end || end == s || *end || v < lo || v > hi) return false;
-    *out = static_cast<uint32_t>(v);
-    return true;
-}
-
 // A plain number counts blocks, a K/M/G/T suffix gives the size in bytes.
 bool parse_blocks(const char* s, uint32_t block_size, uint64_t* out) {
     char* end = nullptr;
@@ -111,16 +104,16 @@ extern "C" int main(int argc, char** argv) {
         uint32_t v = 0;
         switch (c) {
         case 'b':
-            if (!parse_u32(optarg, 1024, 4096, &p.block_size)) { usage(); return 1; }
+            if (!usr::parse_num(optarg, 1024, 4096, &p.block_size)) { usage(); return 1; }
             break;
         case 'N':
-            if (!parse_u32(optarg, 1, 0xFFFFFFFFu, &p.inodes)) { usage(); return 1; }
+            if (!usr::parse_num(optarg, 1, 0xFFFFFFFFu, &p.inodes)) { usage(); return 1; }
             break;
         case 'i':
-            if (!parse_u32(optarg, 1024, 67108864, &p.bytes_per_inode)) { usage(); return 1; }
+            if (!usr::parse_num(optarg, 1024, 67108864, &p.bytes_per_inode)) { usage(); return 1; }
             break;
         case 'I':
-            if (!parse_u32(optarg, 128, 256, &v)) { usage(); return 1; }
+            if (!usr::parse_num(optarg, 128, 256, &v)) { usage(); return 1; }
             p.inode_size = static_cast<uint16_t>(v);
             break;
         case 'L':
@@ -131,7 +124,7 @@ extern "C" int main(int argc, char** argv) {
             p.label = optarg;
             break;
         case 'm':
-            if (!parse_u32(optarg, 0, 50, &p.reserved_pct)) { usage(); return 1; }
+            if (!usr::parse_num(optarg, 0, 50, &p.reserved_pct)) { usage(); return 1; }
             break;
         case 'O':
             if (strcmp(optarg, "sparse_super") == 0) p.sparse_super = true;

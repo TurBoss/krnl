@@ -6,9 +6,9 @@
 #include "virtio_blk.h"
 #include "virtio_net.h"
 
+#include "common/parse_num.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
-#include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/unistd.h"
 
@@ -17,9 +17,7 @@
 namespace vrtl {
 
 bool parse_number(const char* option, const char* value, unsigned long min, unsigned long max, unsigned long& v) {
-    char* end = nullptr;
-    v = strtoul(value, &end, 10);
-    if (end != value && !*end && v >= min && v <= max) return true;
+    if (usr::parse_num(value, min, max, &v)) return true;
     fprintf(stderr, "vrtl: %s takes %lu to %lu\n", option, min, max);
     return false;
 }

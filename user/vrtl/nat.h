@@ -4,9 +4,10 @@
 
 #pragma once
 
-#include "byte_queue.h"
 #include "clock.h"
 #include "net.h"
+
+#include "common/byte_queue.h"
 
 namespace vrtl {
 

@@ -23,7 +23,7 @@ extern "C" int main(int argc, char** argv) {
         return 2;
     }
     long addr = 0, cmd = 0;
-    if (!i2ctool::parse_num(argv[i + 1], 0x03, 0x77, &addr) || !i2ctool::parse_num(argv[i + 2], 0, 0xff, &cmd)) {
+    if (!usr::parse_num(argv[i + 1], 0x03, 0x77, &addr) || !usr::parse_num(argv[i + 2], 0, 0xff, &cmd)) {
         usage();
         return 2;
     }
@@ -44,7 +44,7 @@ extern "C" int main(int argc, char** argv) {
     if (!vals) return 1;
     for (int k = 0; k < nvals; ++k) {
         long v = 0;
-        if (!i2ctool::parse_num(argv[i + 3 + k], 0, vmax, &v)) {
+        if (!usr::parse_num(argv[i + 3 + k], 0, vmax, &v)) {
             fprintf(stderr, "i2cset: invalid value '%s'\n", argv[i + 3 + k]);
             free(vals);
             return 2;

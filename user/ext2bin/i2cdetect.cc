@@ -90,7 +90,7 @@ extern "C" int main(int argc, char** argv) {
         return rc;
     }
     long first = all ? 0x00 : 0x08, last = all ? 0x7f : 0x77;
-    if (i + 2 < argc + 0 && (!i2ctool::parse_num(argv[i + 1], 0, 0x7f, &first) || !i2ctool::parse_num(argv[i + 2], first, 0x7f, &last))) {
+    if (i + 2 < argc + 0 && (!usr::parse_num(argv[i + 1], 0, 0x7f, &first) || !usr::parse_num(argv[i + 2], first, 0x7f, &last))) {
         usage();
         close(fd);
         return 2;

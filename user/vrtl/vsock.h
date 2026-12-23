@@ -4,9 +4,10 @@
 
 #pragma once
 
-#include "byte_queue.h"
 #include "publish.h"
 #include "virtio.h"
+
+#include "common/byte_queue.h"
 
 #include <memory>
 #include <vector>
@@ -55,7 +56,7 @@ private:
         bool shuts = false, tells = false; // so does the end of the host's data, and the state of the buffer
         uint32_t peer_buffer = 0, peer_forwarded = 0, sent = 0;
         uint32_t forwarded = 0, told = 0;
-        ByteQueue data = {}; // for the host
+        usr::ByteQueue data = {}; // for the host
     };
 
     Connection* find(uint32_t guest_port, uint32_t host_port);

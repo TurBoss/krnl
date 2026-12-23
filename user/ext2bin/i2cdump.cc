@@ -18,7 +18,7 @@ extern "C" int main(int argc, char** argv) {
     bool force = false;
     const int i = i2ctool::options(argc, argv, &force);
     long addr = 0;
-    if (i < 0 || argc - i < 2 || argc - i > 3 || !i2ctool::parse_num(argv[i + 1], 0x03, 0x77, &addr)) {
+    if (i < 0 || argc - i < 2 || argc - i > 3 || !usr::parse_num(argv[i + 1], 0x03, 0x77, &addr)) {
         usage();
         return 2;
     }

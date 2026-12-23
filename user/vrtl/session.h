@@ -4,9 +4,10 @@
 
 #pragma once
 
-#include "byte_queue.h"
 #include "guest/agent.h"
 #include "sync.h"
+
+#include "common/byte_queue.h"
 
 #include <string>
 #include <vector>
@@ -47,7 +48,7 @@ private:
     Thread _thread;
     Waker _waker; // for signals
     int _from = -1, _to = -1;
-    ByteQueue _messages, _output; // from the guest, to it
+    usr::ByteQueue _messages, _output; // from the guest, to it
     bool _terminal = false, _input = true;
     AgentWindow _window{};
     int _code = -1;

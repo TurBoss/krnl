@@ -1,14 +1,14 @@
-// vrtl: a queue of bytes
+// A queue of bytes
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
-#include "common/vec.h"
+#include "vec.h"
 
 #include <stdint.h>
 
-namespace vrtl {
+namespace usr {
 
 // Bytes in order: more at the end, consumed from the front
 class ByteQueue {
@@ -28,8 +28,8 @@ public:
     void clear() { _bytes.clear(), _head = 0; }
 
 private:
-    usr::Vec<uint8_t> _bytes;
+    Vec<uint8_t> _bytes;
     size_t _head = 0;
 };
 
-} // namespace vrtl
+} // namespace usr
