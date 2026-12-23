@@ -315,7 +315,6 @@ bool prepare(R300Dev* d, const pipe::State& st, const tnl::Batch& b, Draw& dr, b
         const bool cube = tb.tex.target == PipeTexTarget::kCube, rect = tb.tex.target == PipeTexTarget::kRect;
         const pipe::Sampler& sm = tb.samp;
         if (cube && !sm.cube_faces && (sm.min == abi::PipeFilter::kLinear || sm.mag == abi::PipeFilter::kLinear)) note(&d->base, "filter across cube map edges");
-        if (!border_exact(tb)) note(&d->base, "border colour finer than the texture format");
         if (!cube) proj |= 1u << u;
         dr.scale[dr.ntex][0] = rect ? 1.0f / static_cast<float>(tb.tex.width) : 1.0f;
         dr.scale[dr.ntex][1] = rect ? 1.0f / static_cast<float>(tb.tex.height) : 1.0f;

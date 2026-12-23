@@ -199,8 +199,9 @@ inline uint32_t tx_selects(PipeFmt f, bool dxt_swizzle) {
     }
 }
 
-// TX_BORDER_COLOR: the colour in the texture's format (Mesa r300_state_derived.c:640-760); DXT in the order of its
-// decoded components, RGBA without the swizzle of the R400 (UNVERIFIED)
+// TX_BORDER_COLOR in the texture's format (r5xx 11.9), as GL 4.6 8.14.2 (GL 2.1 3.8.8) asks: "the values of
+// TEXTURE_BORDER_COLOR are interpreted as an RGBA color to match the texture's internal format"; DXT in the order
+// of its decoded components, RGBA without the swizzle of the R400 (UNVERIFIED)
 inline uint32_t tx_border(PipeFmt f, const float* rgba, bool dxt_swizzle) {
     float c[4];
     pipe::fmt_border(f, rgba, c);
@@ -241,31 +242,6 @@ inline void tx_levels(const pipe::TexBinding& b, uint32_t& first, uint32_t& last
     first = first < end ? first : end;
     last = t.base_level + static_cast<uint32_t>(fm::ifloor(fm::clamp(s.max_lod, 0.0f, 16.0f) + 0.5f));
     last = last < end ? last : end, last = last > first ? last : first;
-}
-
-// The border colour the texels of the format hold within half a step of 8 bits: TX_BORDER_COLOR has the format of the
-// texture (r5xx 11.9)
-inline bool border_exact(const pipe::TexBinding& b) {
-    const pipe::Sampler& s = b.samp;
-    const bool linear = s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear;
-    bool seen = false;
-    for (uint32_t i = 0; i < (b.tex.target == PipeTexTarget::k1D ? 1u : 2u); ++i)
-        seen |= s.wrap[i] == abi::PipeWrap::kClampToBorder || (linear && s.wrap[i] == abi::PipeWrap::kClamp);
-    uint32_t bits[4];
-    switch (b.tex.fmt) {
-    case PipeFmt::kB5G6R5Unorm: bits[0] = 5, bits[1] = 6, bits[2] = 5, bits[3] = 8; break;
-    case PipeFmt::kB5G5R5A1Unorm: bits[0] = bits[1] = bits[2] = 5, bits[3] = 1; break;
-    case PipeFmt::kB4G4R4A4Unorm: bits[0] = bits[1] = bits[2] = bits[3] = 4; break;
-    default: return true;
-    }
-    if (!seen) return true;
-    float c[4];
-    pipe::fmt_border(b.tex.fmt, s.border, c);
-    for (uint32_t i = 0; i < 4; ++i) {
-        const float top = static_cast<float>((1u << bits[i]) - 1u), v = fm::clamp(c[i], 0.0f, 1.0f);
-        if (fm::fabs(static_cast<float>(fm::iround(v * top)) / top - v) > 0.5f / 255.0f + 1e-6f) return false;
-    }
-    return true;
 }
 
 inline bool texture_ok(const pipe::Texture& t, uint32_t max_dim) {

@@ -125,21 +125,10 @@ void open_card(CardKind k) {
     g_rig.bias_below = g_rig.bias_above = 32, g_rig.stipple4 = false, g_rig.subpixel = fb::r300::kSubpixels, g_rig.tiled_color = true;
     g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kB5G5R5A1Unorm, PipeFmt::kB4G4R4A4Unorm};
     g_rig.fragment = fragment;
+    g_rig.border_in_format = true;
     // float24 constants of the R300/R400 (r3xx US_ALU_CONST_R, 16 bits of mantissa) are off by up to 2^-17 below 1, plus
     // 2^-25 of the float; GL_DOT3 of a constant with itself scales that by up to 4 * 3 * (1/2 + 1/2) = 12
     g_rig.env_error = g_emu.r500() ? 1e-6 : 12 * (0x1p-17 + 0x1p-25);
-    g_rig.scene = [](P::State& st, P::Fixed&) { // borders of 16-bit textures on the steps of their format
-        for (P::TexBinding& b : st.tex[1]) {
-            const auto f = b.tex.fmt;
-            const uint32_t bits[4] = {f == PipeFmt::kB4G4R4A4Unorm ? 4u : 5u, f == PipeFmt::kB5G6R5Unorm ? 6u : f == PipeFmt::kB4G4R4A4Unorm ? 4u : 5u,
-                                      f == PipeFmt::kB4G4R4A4Unorm ? 4u : 5u, f == PipeFmt::kB5G5R5A1Unorm ? 1u : f == PipeFmt::kB4G4R4A4Unorm ? 4u : 8u};
-            if (f != PipeFmt::kB5G6R5Unorm && f != PipeFmt::kB5G5R5A1Unorm && f != PipeFmt::kB4G4R4A4Unorm) continue;
-            for (int k = 0; k < 4; ++k) {
-                const float top = static_cast<float>((1u << bits[k]) - 1);
-                b.samp.border[k] = std::round(b.samp.border[k] * top) / top;
-            }
-        }
-    };
     g_rig.finish = [] {
         fb::r300_hw_wait_idle(dev());
         check(g_emu.clean(), "%s: caches not written back", g_where.c_str());
@@ -213,11 +202,6 @@ void test_notes() {
     const P::Texture cube = make_texture(PipeTexTarget::kCube, 32, 32, PipeFmt::kB8G8R8A8Unorm, 6, kTexAt);
     auto run = [&](const char* name, bool tex, auto&& set) { expect_note(name, tex ? &cube : nullptr, [] { return g_emu.triangles; }, set); };
     run("two-sided stencil", false, [](P::State& s, P::Fixed&) { s.ds.stencil = true, s.ds.back.ref = 3; });
-    const P::Texture tex565 = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB5G6R5Unorm, 1, kTexAt);
-    expect_note("border colour finer than the texture format", &tex565, [] { return g_emu.triangles; }, [](P::State& s, P::Fixed&) {
-        P::Sampler& m = s.tex[1][0].samp;
-        m.wrap[0] = abi::PipeWrap::kClampToBorder, m.border[0] = 0.5f;
-    });
     run("filter across cube map edges", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.cube_faces = false, s.tex[1][0].samp.mag = s.tex[1][0].samp.min = abi::PipeFilter::kLinear; });
 }
 
