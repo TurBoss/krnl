@@ -41,6 +41,7 @@ constexpr uint32_t kUserPdeEnd   = (kUserVirtBase + kUserVirtSize) >> 22;
 constexpr uint32_t kKernPdeFirst = I860_IO_VIRT >> 22;
 
 constexpr uint32_t kNvramMemSize = 0x1f000000u; // reset code: 1/2/4/8 = 8/16/32/64 MB
+constexpr uint32_t kNvramMac     = 0x1f008000u; // one byte per 8-byte location
 constexpr uint32_t kIspBase      = 0x1c000000u; // 82380
 constexpr uint32_t kIspInta      = 0x800u;
 constexpr uint32_t kRtcBase      = 0x1e000000u; // MSM6242-type, one nibble register per 8 bytes
@@ -851,8 +852,8 @@ const char* cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return "unsupported"; 
 void ipi_send(hal::CpuId) {}
 void cpu_idle() {}
 
-void add_pdev(uint32_t phys, uint32_t size, hal::IrqId irq, uint32_t kind, const char* compat) {
-    if (g_platform_dev_count >= sizeof(g_platform_devs) / sizeof(g_platform_devs[0])) return;
+hal::PlatformDevice* add_pdev(uint32_t phys, uint32_t size, hal::IrqId irq, uint32_t kind, const char* compat) {
+    if (g_platform_dev_count >= sizeof(g_platform_devs) / sizeof(g_platform_devs[0])) return nullptr;
     hal::PlatformDevice& dev = g_platform_devs[g_platform_dev_count++];
     dev = hal::PlatformDevice{};
     dev.phys = phys;
@@ -860,6 +861,7 @@ void add_pdev(uint32_t phys, uint32_t size, hal::IrqId irq, uint32_t kind, const
     dev.irq = irq;
     dev.kind = kind;
     for (size_t i = 0; compat[i] && i + 1u < sizeof(dev.compat); ++i) dev.compat[i] = compat[i];
+    return &dev;
 }
 
 } // namespace
@@ -904,6 +906,8 @@ I860Frame* i860_trap_dispatch(I860Frame* f) {
 
     add_pdev(kRtcBase, 0x80u, 0u, 0u, "oki,msm6242");
     add_pdev(0x1c000a00u, 0x10u, 13u, abi::kPlatformMagicst2Scsi, "wdc,wd33c93");
+    if (hal::PlatformDevice* lan = add_pdev(0x1c000e00u, 0x20u, 14u, abi::kPlatformMagicst2Lan, "intel,82596"))
+        for (uint32_t i = 0; i < sizeof(lan->mac); ++i) lan->mac[i] = io_r8(kNvramMac + i * 8u);
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 

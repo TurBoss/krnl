@@ -888,7 +888,7 @@ int32_t set_pci_routes(const abi::Sqe& sqe) {
 
 uint32_t platform_cap(uint32_t kind) {
     if (kind == abi::kPlatformSun8iEmac || kind == abi::kPlatformBcmGenet || kind == abi::kPlatformBcmSdioWifi ||
-        kind == abi::kPlatformStarFiveGmac)
+        kind == abi::kPlatformStarFiveGmac || kind == abi::kPlatformMagicst2Lan)
         return kCapNet;
     if (kind == abi::kPlatformSunxiMmc || kind == abi::kPlatformSdhci || kind == abi::kPlatformDwMmc ||
         kind == abi::kPlatformEspScsi || kind == abi::kPlatformMagicst2Scsi)

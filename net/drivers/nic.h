@@ -292,6 +292,7 @@ NicDev* probe_tulip_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_amic_mace(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 NicDev* probe_next_mb8795(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 NicDev* probe_x68k_neptune(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+NicDev* probe_intel_82596(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 NicDev* probe_ioc3_eth_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 bool bnx2_firmware_ready(abi::IoRing& ring);
 NicDev* probe_bnx2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
