@@ -101,7 +101,7 @@ bool apply_mode(Device& d, Output* o, const ModeTiming& m) {
 
 bool set_mode_hook(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
     Device& d = dev(self);
-    if (d.bmg) { // no Xe2 display modeset yet: firmware framebuffer resolution is fixed, otherwise headless
+    if (d.bmg || d.mtl) { // no Xe2 or display 14 modeset yet: the firmware framebuffer resolution is fixed, else headless
         if (bpp != 32) return false;
         if (d.gop_fb) return width == self->width && height == self->height;
         if (!width || !height || width > kMaxHeadless || height > kMaxHeadless) return false;
@@ -151,7 +151,7 @@ bool cursor_move_hook(FbDev* self, int32_t x, int32_t y, bool visible) {
 
 // Cold display init. Without a monitor the GPU works on a framebuffer nobody sees; setting a mode looks for one again.
 bool display_init(Device& d) {
-    if (d.bmg) { // Xe2 LPD display core differs from DG1; use the firmware framebuffer or stay headless
+    if (d.bmg || d.mtl) { // Xe2 and display 14 differ from DG1; use the firmware framebuffer or stay headless
         d.disp = gpu::make<Display>();
         if (!d.disp) return d.fail("display: out of memory");
         if (d.gop_fb) {
@@ -161,7 +161,7 @@ bool display_init(Device& d) {
             auto* px = reinterpret_cast<volatile uint64_t*>(cpu_ptr(d, d.scanout.lmem));
             for (size_t i = 0, n = b.fb_bytes / 8; i < n; ++i) px[i] = 0;
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            d.wr(reg::kVfCap, 0); // flush write-combining writes before the display fetches the framebuffer
+            if (d.bmg) d.wr(reg::kVfCap, 0); // flush write-combining writes before the display fetches the framebuffer
             d.log("display: firmware framebuffer ", b.width, " x ", b.height);
             return true;
         }

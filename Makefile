@@ -2460,7 +2460,7 @@ GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/dri
 	gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h $(FB_DRV_H) $(ABI_HDRS) \
 	include/abi/pci.h user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
-XE_SRCS := driver uncore mem disp_core dpll ddi gmbus modeset display engine blt tiles rcs render_state render_depth render_compute layout $(INTEL_RENDER)
+XE_SRCS := driver uncore mem mtl disp_core dpll ddi gmbus modeset display engine blt tiles rcs render_state render_depth render_compute layout $(INTEL_RENDER)
 XE_EU_SRCS := gen encode flow msg swsb isel fp64 stage geom geom60 tess tess75 compute compute60 opt sched ra spill legalize cg
 XE_OBJS := $(patsubst %,$(USER_DIR)/fb_xe_%.o,$(XE_SRCS)) $(patsubst %,$(USER_DIR)/fb_xe_eu_%.o,$(XE_EU_SRCS))
 XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-xe/gt.h $(INTEL_RENDER_HDRS) \
@@ -2474,6 +2474,7 @@ RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
 SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display impact_2d impact_mode impact_vfc impact_ddc impact_ge impact_ge_fw impact_3d impact_tex
 SGI_IMPACT_OBJS := $(patsubst %,$(USER_DIR)/fb_sgi_impact_%.o,$(SGI_IMPACT_SRCS))
 
+MALI_VALHALL_OBJS := $(patsubst %,$(USER_DIR)/fb_mali_valhall_%.o,driver device)
 SUN_FFB_OBJS := $(patsubst %,$(USER_DIR)/fb_sun_ffb_%.o,driver ffb_2d ffb_display ffb_3d ffb_fog afb)
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
@@ -2485,6 +2486,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_mali400.o \
 	$(USER_DIR)/fb_mali400_mali_render.o \
 	$(USER_DIR)/fb_mali_bifrost.o \
+	$(MALI_VALHALL_OBJS) \
 	$(USER_DIR)/fb_pvr_rogue.o \
 	$(USER_DIR)/fb_pvr_rogue_boot.o \
 	$(USER_DIR)/fb_pvr_rogue_rt.o \
@@ -2651,6 +2653,15 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_lynx3d_lynx3d_display.o \
 	$(USER_DIR)/fb_lynx3d_lynx3d_2d.o \
 	$(USER_DIR)/fb_lynx3d_lynx3d_3d.o \
+	$(USER_DIR)/fb_pcx.o \
+	$(USER_DIR)/fb_pcx_pcx_hw.o \
+	$(USER_DIR)/fb_pcx_pcx_render.o \
+	$(USER_DIR)/fb_pcx_pcx_scene.o \
+	$(USER_DIR)/fb_pcx_pcx_tsp.o \
+	$(USER_DIR)/fb_pcx_pcx_tex.o \
+	$(USER_DIR)/fb_pcx_pcx_texfmt.o \
+	$(USER_DIR)/fb_pcx_pcx_tables.o \
+	$(USER_DIR)/fb_pcx_pcx_3d.o \
 	$(USER_DIR)/fb_common_agp.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -2776,7 +2787,11 @@ $(USER_DIR)/fb_mali400_%.o: gpu/drivers/mali-400/%.cc $(MALI400_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_mali_bifrost.o: gpu/drivers/mali-bifrost/driver.cc gpu/drivers/mali-bifrost/bifrost_regs.h gpu/drivers/common/raster.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
+$(USER_DIR)/fb_mali_bifrost.o: gpu/drivers/mali-bifrost/driver.cc gpu/drivers/mali-bifrost/bifrost_regs.h $(wildcard gpu/drivers/mali-common/*.h) gpu/drivers/common/raster.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_mali_valhall_%.o: gpu/drivers/mali-valhall/%.cc $(wildcard gpu/drivers/mali-valhall/*.h) $(wildcard gpu/drivers/mali-common/*.h) gpu/drivers/common/firmware.h gpu/core/util/range_heap.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -3151,6 +3166,14 @@ $(USER_DIR)/fb_lynx3d.o: gpu/drivers/smi-lynx3d/driver.cc $(LYNX3D_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_lynx3d_%.o: gpu/drivers/smi-lynx3d/%.cc $(LYNX3D_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+PCX_HDRS := $(wildcard gpu/drivers/powervr-pcx/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/core/util/range_heap.h $(ABI_HDRS) user/common/ring_client.h user/common/pci_client.h user/common/klog.h
+$(USER_DIR)/fb_pcx.o: gpu/drivers/powervr-pcx/driver.cc $(PCX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_pcx_%.o: gpu/drivers/powervr-pcx/%.cc $(PCX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 

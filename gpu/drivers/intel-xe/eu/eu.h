@@ -129,7 +129,8 @@ struct Gen; // gen.h
 const Gen& gfx12();
 
 uint32_t swsb_encode(const Swsb& s, Op op = Op::kMov, const Gen& g = gfx12());
-Swsb swsb_decode(uint32_t code, Op op, const Gen& g = gfx12());
+// unordered: out of order beyond what the opcode says (Xe-LPG doubles)
+Swsb swsb_decode(uint32_t code, Op op, const Gen& g = gfx12(), bool unordered = false);
 
 struct Inst {
     Op op = Op::kNop;
@@ -172,7 +173,7 @@ bool is_3src(Op op);
 bool is_flow(Op op);
 bool is_jump(Op op);                // unstructured branches whose targets are labels
 bool is_pseudo(Op op, const Gen& g = gfx12());
-bool is_unordered(const Inst& i, const Gen& g = gfx12()); // SBID tracked: sends, extended math, systolic
+bool is_unordered(const Inst& i, const Gen& g = gfx12()); // SBID tracked: sends, extended math, systolic, Xe-LPG doubles
 
 // One native 128-bit instruction as two little-endian qwords in host order; false if not encodable.
 bool encode(const Inst& i, uint64_t out[2], const char** err, const Gen& g = gfx12());

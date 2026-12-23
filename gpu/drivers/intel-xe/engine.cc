@@ -40,13 +40,17 @@ constexpr uint32_t kStopRing = 1u << 8, kDisableLegacyMode = 1u << 3, kElCtrlLoa
 // GT-level registers (L/gt/intel_gt_regs.h:365, 961, 1052; L/i915_perf_oa_regs.h:93).
 constexpr uint32_t kGdrst = 0x941c, kMsgIdleRcs = 0x8000, kMsgIdleBcs = 0x800c, kPwrgtDomainStatus = 0xa2a0;
 constexpr uint32_t kPatIndex = 0x4800, kLncfMocs = 0xb020, kOaTlbInv = 0xceec;
-constexpr uint32_t kCsbIdle = 0x7ff;
+constexpr uint32_t kCsbIdle = 0x7ff, kCsbIdleXehp = 0xffff; // ACM vol 2d "Context Status"
 using intel::kHangLookUs;
 // Engine class in the context descriptor (L/gt/intel_engine_types.h).
 constexpr uint32_t kRenderClass = 0, kCopyClass = 3;
 
 // gen12_pte_encode() with PAT index 3 (uncached), gen8_pde_encode() (L/gt/gen8_ppgtt.c:19-86).
 constexpr uint64_t kPteP = 1, kPteRw = 2, kPtePat3 = 1u << 3 | 1u << 4, kPteLm = 1u << 11;
+// 12.70: PAT index 2 is uncached, 3 write-back and coherent with the CPU caches (xe_pat.c, XE_CACHE_NONE / WB).
+constexpr uint64_t kPtePat2 = 1u << 4;
+uint64_t lm_pat(const Device& d) { return d.mtl ? kPtePat2 : kPtePat3; }
+uint64_t sys_pat(const Device& d) { return d.mtl ? kPtePat3 : 0; }
 constexpr uint64_t kPdePs2M = 1u << 7; // GEN8_PDE_PS_2M
 constexpr uint64_t kAddrMask = 0x0000fffffffff000ull;
 
@@ -76,8 +80,8 @@ bool set_pte(Device& d, uint64_t va, uint64_t pte, bool big) {
     Ppgtt& g = *d.ppgtt;
     const uint32_t i5 = va >> 48 & 511, i4 = va >> 39 & 511, i3 = va >> 30 & 511, i2 = va >> 21 & 511,
                    i1 = va >> 12 & 511;
-    // Xe2 non-leaf PDE/PDP entries carry PAT index 3 (XE_CACHE_NONE) in the PDE PAT0/1 bits (xe_vm.c:1433-1441).
-    const uint64_t pde_flags = kPteRw | kPteP | (d.bmg ? kPtePat3 : 0);
+    // From 12.70 on non-leaf entries carry the PAT index XE_CACHE_NONE in the PDE PAT0/1 bits (xe_vm.c:1409-1445).
+    const uint64_t pde_flags = kPteRw | kPteP | (d.gmd() ? lm_pat(d) : 0);
     // Xe2 (Battlemage, vm_max_level = 4) has a fifth top level indexed by VA bits 56:48.
     PpgttPml4* pml4 = nullptr;
     if (d.bmg) {
@@ -128,7 +132,7 @@ uint64_t page_at(const Mem& m, uint64_t off) {
 bool ppgtt_map(Device& d, const Mem& m) {
     for (uint64_t off = 0, n; off < m.size; off += n) {
         n = page_at(m, off);
-        const uint64_t pte = ((m.lmem + off) & kAddrMask) | kPteLm | kPtePat3 | kPteRw | kPteP;
+        const uint64_t pte = ((m.lmem + off) & kAddrMask) | kPteLm | lm_pat(d) | kPteRw | kPteP;
         if (!set_pte(d, m.gtt + off, pte, n == kBigPage)) return false;
     }
     tlb_invalidate_all(d);
@@ -178,6 +182,12 @@ void csb_process(Engine& e) {
         }
         p[0] = ~0u;
         p[1] = ~0u;
+        if (e.d->mtl) { // Xe-HP: SW context IDs in bits 25:10, switch to the new queue in bit 1 of the upper dword
+            const bool to_valid = (lo >> 10 & 0xffff) != kCsbIdleXehp, away_valid = (hi >> 10 & 0xffff) != kCsbIdleXehp;
+            if (!away_valid || (hi & 2)) e.pending = false;
+            e.active = to_valid;
+            continue;
+        }
         const bool to_valid = (lo >> 15 & 0x7ff) != kCsbIdle, away_valid = (hi >> 15 & 0x7ff) != kCsbIdle;
         if (!away_valid || (lo & 1)) e.pending = false; // promote of the ELSQ contents
         e.active = to_valid;
@@ -223,6 +233,8 @@ bool submit(Engine& e) {
                (static_cast<uint64_t>(e.ctx_id + 1) << 39); // xe_execlist.c: first ctx id is 2
         wr(e, kHwsPga, static_cast<uint32_t>(e.hwsp.gtt));
         (void)rd(e, kHwsPga);
+    } else if (d.mtl) { // Xe-HP: SW context ID in bits 54:39, no engine class (ACM vol 8 "Context Descriptor Format")
+        desc = (e.lrc.gtt & 0xfffff000u) | 0x18 | 0x100 | 1 | (e.first ? 4u : 0u) | static_cast<uint64_t>(e.ctx_id) << 39;
     } else {
         desc = (e.lrc.gtt & 0xfffff000u) | 0x18 | 0x100 | 1 | (e.first ? 4u : 0u) |
                static_cast<uint64_t>(e.ctx_id << 5 | 0u << 16 | cls << 29) << 32;
@@ -296,8 +308,8 @@ void lrc_init(Engine& e) {
 // execlists engine resume (L/gt/intel_execlists_submission.c:2854-2963) and engine_fake_wa_init CMD_CCTL.
 void engine_hw_init(Engine& e) {
     Device& d = *e.d;
-    // default MOCS index: DG1 UC is 1, Xe2 UC is 3
-    wr(e, kCmdCctl, reg::masked_field(0x3fff, d.bmg ? (3u << 8 | 3u << 1) : (1u << 1 << 7 | 1u << 1)));
+    // default MOCS index: the uncached entry
+    wr(e, kCmdCctl, reg::masked_field(0x3fff, d.uc_mocs << 1 << 7 | d.uc_mocs << 1));
     if (d.bmg) wr(e, e.base + 0xd4, reg::masked_en(1u << 7)); // CSFE_CHICKEN1 Priority_Mem_Read
     csb_reset(e);
     wr(e, kHwstam, ~0u);
@@ -318,6 +330,8 @@ void mcr_lock(Device& d) {
 }
 void mcr_unlock(Device& d) { d.wr(0xfd0, 1); }
 
+} // namespace
+
 void mcr_multicast_write(Device& d, uint32_t reg, uint32_t v) {
     mcr_lock(d);
     d.wr(reg, v);
@@ -331,8 +345,11 @@ uint32_t mcr_multicast_read(Device& d, uint32_t reg) {
     return v;
 }
 
+namespace {
+
 // LNCFCMOCS, which the render domain reset clears (intel_mocs.c:615-684)
 bool l3_mocs(Device& d) {
+    if (d.mtl) return mtl_mocs(d);
     if (d.bmg) { // Xe2: GLOB_MOCS (MCR), 16 entries; UC is index 3, unused entries take index 4 (xe_mocs.c)
         static constexpr uint32_t kMocs[] = {0x00C, 0x10C, 0x130, 0x13C, 0x100};
         uint32_t bad = ~0u, got = 0;
@@ -471,7 +488,7 @@ void engine_tlb_invalidate(Engine& e) {
     if (!d.wait(e.tlb_inv, 1, 0, 4000)) d.log(e.name, ~0ull, ": TLB invalidation timeout");
 }
 
-// Scattered pages at consecutive PPGTT addresses, snooped (write-back PAT entry 0 without the LMEM bit)
+// Scattered pages at consecutive PPGTT addresses, snooped (write-back PAT entry without the LMEM bit)
 bool sysmem_alloc(Device& d, SysMem& m, uint64_t size, gpu::RangeHeap& space) {
     const uint32_t pages = static_cast<uint32_t>((size + kPage - 1) / kPage);
     gpu::Vec<uint64_t> bus;
@@ -481,7 +498,7 @@ bool sysmem_alloc(Device& d, SysMem& m, uint64_t size, gpu::RangeHeap& space) {
     if (m.gtt) m.cpu = d.sys.dma_alloc(pages, bus.data(), &m.handle);
     bool ok = m.cpu != nullptr;
     for (uint32_t i = 0; ok && i < pages; ++i)
-        ok = !(bus[i] & ~kAddrMask) && set_pte(d, m.gtt + i * kPage, bus[i] | kPteRw | kPteP, false);
+        ok = !(bus[i] & ~kAddrMask) && set_pte(d, m.gtt + i * kPage, bus[i] | sys_pat(d) | kPteRw | kPteP, false);
     tlb_invalidate_all(d);
     if (!ok) sysmem_free(d, m, space);
     return ok;
@@ -726,6 +743,7 @@ void gt_status(FbDev* self, gpu::Vec<char>& out) {
 // current clock in thirds of it (__gen6_rps_get_freq_caps(), gen6_rps_set(), intel_rps_get_cagf()).
 void gt_set_max_clock(Device& d) {
     constexpr uint32_t kRpnSwReq = 0xa008, kRpStat1 = 0x1381b4, kRpStateCap = 0x145998, kUnitsPerCap = 3;
+    if (d.mtl) return d.log("gt: MTL clock control not implemented, firmware default"); // RP registers moved on 12.70
     const uint32_t cap = d.rd(kRpStateCap), max = cap & 0xff, min = cap >> 16 & 0xff;
     auto mhz = [](uint32_t units) { return units * 50 / kUnitsPerCap; };
     auto current = [&] { return d.rd(kRpStat1) >> 11 & 0x1ff; };
@@ -776,12 +794,14 @@ bool gt_init(Device& d) {
         if (bad != ~0u) d.log("gt: PAT readback mismatch at ", bad, " read ", got);
         if (pta != 0x00C) d.log("gt: PAT_PTA readback mismatch read ", pta);
         pat_mocs_ok = bad == ~0u && pta == 0x00C;
+    } else if (d.mtl) {
+        pat_mocs_ok = mtl_pat(d);
     } else {
         static constexpr uint32_t kPat[] = {3, 1, 2, 0, 3, 3, 3, 3}; // WB, WC, WT, UC (L/gt/intel_gtt.c:540-551)
         for (uint32_t i = 0; i < 8; ++i) d.wr(kPatIndex + 4 * i, kPat[i]);
     }
     if (!l3_mocs(d)) pat_mocs_ok = false;
-    if (d.bmg && pat_mocs_ok) d.log("gt: PAT/MOCS readback ok");
+    if (d.gmd() && pat_mocs_ok) d.log("gt: PAT/MOCS readback ok");
     if (!(d.ppgtt = gpu::make<Ppgtt>()) || !(d.ppgtt->root = table_page(d))) return d.fail("gt: PPGTT allocation failed");
     for (const Mem& m : d.maps)
         if (!ppgtt_map(d, m)) return d.fail("gt: PPGTT mapping failed");
