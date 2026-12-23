@@ -109,8 +109,15 @@ inline const char* gpu_block(const hal::fdt::Node& n) {
     return hit;
 }
 
+// kPlatformTegra board data in PlatformDevice::mac (no other field reaches user space): mac[0..3] the block's
+// physical address, little endian (names the instance: DC head, I2C bus); GPIO block of the HDMI hotplug line:
+// mac[4] pin, mac[5] bit 0 active low, bit 1 valid
+inline void tag_phys(hal::PlatformDevice& d) {
+    for (uint32_t i = 0; i < 4; ++i) d.mac[i] = static_cast<uint8_t>(uint64_t{d.phys} >> (8 * i));
+}
+
 // HDMI wiring for the GPU driver: the I2C controller of nvidia,ddc-i2c-bus (clock_khz = bus clock) and the GPIO
-// controller of nvidia,hpd-gpio, which carries the line in mac[0] (pin), mac[1] (bit 0: active low), mac[2] = 1
+// controller of nvidia,hpd-gpio
 inline void hdmi_wiring(const hal::fdt::FdtView& fdt, bool t30, hal::PlatformDevice* devs, size_t max_devs, size_t& count) {
     uint32_t ddc = 0, gpio = 0, pin = 0, flags = 0;
     fdt.walk([&](const hal::fdt::Node& n) {
@@ -142,9 +149,10 @@ inline void hdmi_wiring(const hal::fdt::FdtView& fdt, bool t30, hal::PlatformDev
             d.clock_khz = static_cast<uint16_t>(n.prop_u32("clock-frequency", 100000u) / 1000u);
             hal::fdt::copy_compat_str(d.compat, i2c_compat);
         } else {
-            d.mac[0] = static_cast<uint8_t>(pin), d.mac[1] = static_cast<uint8_t>(flags & 1u), d.mac[2] = 1;
+            d.mac[4] = static_cast<uint8_t>(pin), d.mac[5] = static_cast<uint8_t>((flags & 1u) | 2u);
             hal::fdt::copy_compat_str(d.compat, gpio_compat);
         }
+        tag_phys(d);
         devs[count++] = d;
     });
 }
@@ -175,6 +183,7 @@ inline bool parse_fdt(const hal::fdt::FdtView& fdt, Config& cfg, hal::PlatformDe
             (void)n.first_irq(d.irq);
             d.kind = abi::kPlatformTegra;
             hal::fdt::copy_compat_str(d.compat, block);
+            tag_phys(d);
             devs[count++] = d;
         } else if (block) {
             ++hal::fdt::g_platform_dropped;

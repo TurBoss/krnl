@@ -34,7 +34,7 @@ struct Dev {
     uint64_t phys;
     uint32_t size, irq;
     uint32_t clock_khz;
-    uint8_t mac[3];
+    uint8_t mac[6];
 };
 
 std::vector<Dev> parse(const std::vector<uint8_t>& blob, Config& cfg, bool& ok) {
@@ -48,7 +48,8 @@ std::vector<Dev> parse(const std::vector<uint8_t>& blob, Config& cfg, bool& ok) 
     for (size_t i = 0; i < n; ++i) {
         expect("device kind", devs[i].kind, abi::kPlatformTegra);
         out.push_back({devs[i].compat, devs[i].phys, devs[i].size, devs[i].irq, devs[i].clock_khz,
-                       {devs[i].mac[0], devs[i].mac[1], devs[i].mac[2]}});
+                       {devs[i].mac[0], devs[i].mac[1], devs[i].mac[2], devs[i].mac[3], devs[i].mac[4], devs[i].mac[5]}});
+        expect("phys tag", uint64_t{devs[i].mac[0]} | uint64_t{devs[i].mac[1]} << 8 | uint64_t{devs[i].mac[2]} << 16 | uint64_t{devs[i].mac[3]} << 24, devs[i].phys);
     }
     return out;
 }
@@ -99,8 +100,7 @@ void test_ouya(const char* path) {
     expect("ouya only the ddc i2c", find(devs, "nvidia,tegra30-i2c", 0x7000d000u) == nullptr, 1);
     const Dev* gpio = find(devs, "nvidia,tegra30-gpio", 0x6000d000u);
     expect("ouya hpd gpio", gpio != nullptr, 1);
-    if (gpio) expect("ouya hpd pin", gpio->mac[0], 13 * 8 + 7), expect("ouya hpd active high", gpio->mac[1], 0),
-        expect("ouya hpd valid", gpio->mac[2], 1);
+    if (gpio) expect("ouya hpd pin", gpio->mac[4], 13 * 8 + 7), expect("ouya hpd active high, valid", gpio->mac[5], 2);
     for (const Dev& d : devs) expect("ouya device in a 32-bit window", d.phys + d.size <= 0x100000000ull, 1);
     hal::fdt::FdtView fdt;
     (void)hal::fdt::FdtView::parse(reinterpret_cast<uintptr_t>(blob.data()), fdt, blob.size());
@@ -135,7 +135,7 @@ void test_tegra20(const char* path) {
     if (ddc) expect("t20 ddc clock", ddc->clock_khz, 100);
     const Dev* gpio = find(devs, "nvidia,tegra20-gpio", 0x6000d000u);
     expect("t20 hpd gpio", gpio != nullptr, 1);
-    if (gpio) expect("t20 hpd pin", gpio->mac[0], 13 * 8 + 7);
+    if (gpio) expect("t20 hpd pin", gpio->mac[4], 13 * 8 + 7);
 }
 
 // Register model: plain memory plus the side effects the HAL relies on
