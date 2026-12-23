@@ -4,28 +4,12 @@
 #pragma once
 
 #include "core/vec.h"
+#include "common/cmdline.h"
 #include "common/pci_client.h"
 
 namespace fb::i915 {
 
 #if defined(__x86_64__)
-template<size_t N> static bool pineview_requested(abi::IoRing& ring, const char (&key)[N]) {
-    constexpr size_t len = N - 1;
-    char buf[1024];
-    const int fd = usr::p9_open(ring, "/proc/cmdline", abi::kOpenRead);
-    if (fd < 0) return false;
-    const int n = usr::p9_read(ring, fd, buf, sizeof(buf));
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, fd, 0, 0, 0, 108));
-    if (n >= int(sizeof(buf))) return false;
-    for (int i = 0; i < n;) {
-        while (i < n && buf[i] <= ' ') ++i;
-        const int from = i;
-        while (i < n && buf[i] > ' ') ++i;
-        if (size_t(i - from) == len && !__builtin_memcmp(buf + from, key, len)) return true;
-    }
-    return false;
-}
-
 namespace pnv {
 constexpr uint32_t page = 4096, first = 2048, limit = 8192, extended = 16384;
 constexpr uint64_t top = 1ull << 32;

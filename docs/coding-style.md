@@ -44,6 +44,7 @@ Every component (kernel, HAL, servers, libraries and all drivers, including GPU 
   ```
 - **Indentation**: 4 spaces, no tabs (except Makefiles).
 - **Braces & control flow**: K&R opening braces on the same line; single-line `if (...) return ...;` / `break;` / `continue;` allowed for concise guards.
+- **Kernel command line**: read it with `usr::cmdline_has()` (`user/common/cmdline.h`), not a private `/proc/cmdline` parser. Still open-coded, for their owners to move: `blk/drivers/nvme/driver.cc` (`cmdline_has_token`), `net/drivers/atl1c/driver.cc`, `net/drivers/probe.cc`.
 - **Constants & namespaces**: Prefer `constexpr` over `#define` in C++ code; keep file-local helpers in anonymous `namespace { ... }`.
 - **Zero warnings**: All 8 architectures (`riscv64`, `aarch64`, `x86`, `x86_64`, `ppc`, `ppc64`, `mips64`, `sparc64`) must compile cleanly with `-Wall -Wextra -Werror`.
 

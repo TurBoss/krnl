@@ -170,7 +170,7 @@ inline bool graphics_control(FbDev* fb, const char* key, size_t len, uint32_t va
 
 inline void attach_graphics(Device& d, const abi::PciBar& bar) {
     constexpr uint32_t end = 256u << 20;
-    if (bar.map_size < end || bar.va > UINTPTR_MAX - end || !requested(*d.io, "juniper.gfx=1")) return;
+    if (bar.map_size < end || bar.va > UINTPTR_MAX - end || !usr::cmdline_has(*d.io, "juniper.gfx=1")) return;
     const auto loc = mmio_r32(d.mmio, 0x2024);
     if (loc == UINT32_MAX || d.mc + end > (uint64_t{(loc >> 16) + 1} << 24)) return;
     d.vram_heap_start = kScratch + kHeap - d.boot_offset;
