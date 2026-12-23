@@ -7,6 +7,7 @@
 #include "abi/platform.h"
 #include "abi/ring.h"
 #include "i860.h"
+#include "frame.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/usercopy.h"
 #include "../../common/boot_mods.h"
@@ -14,32 +15,6 @@
 
 extern "C" {
 
-// The FP pipelines of the interrupted code; 8-byte values aligned to 8.
-struct FpPipe {
-    uint32_t m[3][2], a[3][2], l[3][2]; // last stage first
-    uint32_t g[2], kr[2], ki[2], t[2], merge[2];
-    uint32_t fsr[3];                    // the status of each round
-    uint32_t used;
-};
-
-// Register state as saved on a trap: the head of hal::TaskContext for a user task, on the stack for the kernel.
-struct I860Frame {
-    uint32_t gpr[32]; // r0 slot is unused
-    uint32_t psr, epsr;
-    uint32_t fir;     // resume address
-    uint32_t fsr;
-    uint32_t orig_fir, orig_psr; // the trap instruction and mode of a system call
-    uint8_t pad[FR_FPR - 152];
-    uint32_t fpr[32]; // f0/f1 read as zero
-    FpPipe pipe;
-};
-static_assert(sizeof(I860Frame) == FR_SIZE && sizeof(FpPipe) == 128);
-static_assert(offsetof(I860Frame, psr) == FR_PSR && offsetof(I860Frame, fir) == FR_FIR);
-static_assert(offsetof(I860Frame, fpr) == FR_FPR && offsetof(I860Frame, pipe) == FR_PIPE);
-static_assert(offsetof(FpPipe, g) == PIPE_G && offsetof(FpPipe, merge) == PIPE_MERGE);
-static_assert(offsetof(FpPipe, fsr) == PIPE_FSR && offsetof(FpPipe, used) == PIPE_USED);
-static_assert(offsetof(hal::TaskContext, fpu) == FR_FPR);
-static_assert(sizeof(hal::TaskContext::fpu) >= FR_SIZE - FR_FPR);
 
 extern char _kernel_start[], _kernel_end[], _trap_stack_top[];
 extern char i860_trap_vector[], i860_trap_vector_end[];
@@ -540,6 +515,8 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     f->fir = entry;
     // the state the trap return sets: user mode, interrupts on
     f->psr = PSR_PU | PSR_PIM;
+    // FP traps on: the cases the hardware leaves to software get their IEEE result in fpemu.cc
+    f->fsr = FSR_FTE;
     ctx->fpu_valid = 0;
     ctx->step = false;
     ctx->tls = 0;
@@ -787,6 +764,35 @@ void trap_insn(I860Frame* f) {
     if (g_current_task == f) f->gpr[16] = static_cast<uint32_t>(res);
 }
 
+// A source exception, or only a result exception that is already handled. A compare in the delay slot of bc.t
+// or bnc.t would change the CC that the branch tests when rerun: it was taken, so go to its target.
+void fp_trap(I860Frame* f) {
+    const uint32_t fir = f->fir;
+    uint32_t insn, prev = 0;
+
+    if (!user_mode(f)) die("kernel floating point trap", f, f->fsr);
+    if (!(f->fsr & FSR_SE)) {
+        // the result exception was handled on entry, the trap may be in a slot
+        (void)fixup_delay_slot(f);
+        return;
+    }
+    if (!get_insn(f, fir, &insn)) return user_fault(f, kCauseFp, kNoUserAddr);
+    if (insn >> 26 != 0x12u) {
+        f->fsr &= ~FSR_SE; // stale
+        return;
+    }
+    if (i860_fp_source(f, insn)) return user_fault(f, kCauseFp, kNoUserAddr);
+    const uint32_t op = insn & 0x7fu;
+    f->fsr &= ~FSR_SE;
+    (void)get_insn(f, fir - 4u, &prev);
+    if ((op == 0x34u || op == 0x35u) && (prev >> 26 == 0x1du || prev >> 26 == 0x1fu)) {
+        f->fir = fir + static_cast<uint32_t>((static_cast<int32_t>(prev << 6) >> 6) << 2);
+    } else {
+        f->psr |= PSR_KNF;
+        fixup_delay_slot(f);
+    }
+}
+
 void access_trap(I860Frame* f, bool fetch) {
     const uint32_t fault_pc_fir = f->fir;
     uint32_t fault_pc = fault_pc_fir, addr = fault_pc_fir, size = 4, insn;
@@ -873,14 +879,13 @@ I860Frame* i860_trap_dispatch(I860Frame* f) {
     // what the task wrote reaches memory before the kernel reads its pages through its own mapping
     if (user) i860_flush_dcache_all();
 
+    // before any other cause: it stays pending and its status is popped
+    if (user && i860_fp_result_pending(f->fsr)) i860_fp_result(f);
+
     if (psr & PSR_IT) trap_insn(f);
     else if (psr & PSR_IAT) access_trap(f, true);
     else if (psr & PSR_DAT) access_trap(f, false);
-    else if (psr & PSR_FT) {
-        if (!user) die("kernel floating point trap", f, f->fsr);
-        fixup_delay_slot(f);
-        user_fault(f, kCauseFp, kNoUserAddr);
-    } else if (psr & PSR_IN) interrupt(f);
+    else if (psr & PSR_FT) fp_trap(f); else if (psr & PSR_IN) interrupt(f);
     else die("trap without cause", f, psr);
 
     return user ? user_return() : f;

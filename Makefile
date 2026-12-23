@@ -712,6 +712,9 @@ endif
 ifneq ($(filter x86 x86_64,$(ARCH)),)
 EXT2_CXX_TOOLS += acpi cpupower powerstat vrtl
 endif
+ifeq ($(ARCH),i860)
+EXT2_CXX_TOOLS += fptest
+endif
 
 EXT2_TOOLS := $(if $(RIVR_TARGET),$(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(TESTS_RIVR_TOOLS)) $(EXT2_CXX_TOOLS)
 ifneq ($(RIVR_SHELL),)
@@ -785,6 +788,10 @@ HAL_OBJS := \
 
 ifeq ($(ARCH),riscv32)
 LDFLAGS  += --defsym=KRNL_BASE=$(KRNL_BASE)
+endif
+
+ifeq ($(ARCH),i860)
+HAL_OBJS += $(BUILD_DIR)/hal/fpemu.o
 endif
 
 ifeq ($(ARCH),riscv64)
@@ -1208,6 +1215,9 @@ I860_GCC_OBJS := $(addprefix $(USER_DIR)/i860_gcc/,$(filter-out unwind-% emutls.
 LIBUSR_OBJS += $(USER_DIR)/libusr_i860_atomic.o $(I860_GCC_OBJS)
 $(LIBC_LIB): $(USER_DIR)/libusr_i860_atomic.o $(I860_GCC_OBJS)
 KERN_OBJS += $(KERN_DIR)/i860_atomic.o $(I860_GCC_OBJS)
+$(BUILD_DIR)/hal/fpemu.o: $(HAL_DIR)/fpemu.cc $(HAL_DIR)/frame.h $(HAL_DIR)/i860.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 $(I860_GCC_OBJS) &: $(I860_LIBGCC)
 	@mkdir -p $(USER_DIR)/i860_gcc
@@ -2260,6 +2270,13 @@ $(USER_DIR)/ext2_swaptest.elf: tests/swaptest.cc $(ABI_HDRS) $(LIBC_LIB) $(USER_
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_swaptest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_swaptest.o $(LIBC_LIB)
+
+# FP traps of the i860: results against exact values, as the Linux port tests them
+$(USER_DIR)/ext2_fptest.elf: tests/fptest/fpt.cc tests/fptest/gen-fpt.py $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(USER_DIR)/fptest
+	python3 tests/fptest/gen-fpt.py $(USER_DIR)/fptest/fpt-vec.h
+	$(CXX) $(filter-out -O2,$(USER_CXXFLAGS)) -O1 -Iinclude/libc -I$(USER_DIR)/fptest -c $< -o $(USER_DIR)/ext2_fptest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_fptest.o $(LIBC_LIB)
 
 $(USER_DIR)/ext2_rvvtest.elf: tests/rvvtest.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

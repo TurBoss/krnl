@@ -1,0 +1,41 @@
+From: René Rebe <rene@exactco.de>
+Subject: [PATCH] i860: a quad load to f0 loads f2 and f3
+
+fld.q with f0 as destination was dropped as a whole, so a trap return
+that reloads the FP registers with
+
+  fld.q FPR(0)(%r2),%f0
+
+left f2 and f3 of the previous context in place, and the resumed task
+continued with foreign values in them (seen as wrong integer arguments
+after a context switch, as the compiler moves data through f2).
+
+Only f0 and f1 are read-only: load the upper half of the quad.
+
+Signed-off-by: René Rebe <rene@exactco.de>
+---
+ src/devices/cpu/i860/i860dec.hxx | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/src/devices/cpu/i860/i860dec.hxx b/src/devices/cpu/i860/i860dec.hxx
+index 7459481d..615049a3 100644
+--- a/src/devices/cpu/i860/i860dec.hxx
++++ b/src/devices/cpu/i860/i860dec.hxx
+@@ -1712,8 +1712,15 @@ void i860_cpu_device::insn_fldy (uint32_t insn)
+ 	{
+ 		/* Scalar version writes the current result to fdest.  */
+ 		/* Read data at 'eff' into freg 'fdest' (reads to f0 or f1 are
+-		   thrown away).  */
+-		if (fdest > 1)
++		   thrown away).  A quad load to f0 still loads f2 and f3.  */
++		if (fdest == 0 && size == 16)
++		{
++			uint8_t quad[16];
++			fp_readmem_emu (eff, size, quad);
++			if (!m_pending_trap)
++				memcpy (&m_frg[4 * (31 - 3)], quad, 8);
++		}
++		else if (fdest > 1)
+ 		{
+ 			if (size == 4)
+ 				fp_readmem_emu (eff, size, (uint8_t *)&(m_frg[4 * (31 - fdest)]));

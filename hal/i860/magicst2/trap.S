@@ -147,8 +147,7 @@ i860_enter_frame:
 	ld.l	PT_FSR(%r2),%r4
 	/* U would load the first stages, whose status the restore has set */
 	andnot	FSR_U,%r4,%r4
-	/* not as a quad with f0: MAME drops a load to f0 as a whole, and no kernel stack unwinds back to f2/f3 */
-	fld.d	FPR(2)(%r2),%f2
+	fld.q	FPR(0)(%r2),%f0
 	fld.q	FPR(4)(%r2),%f4
 	fld.q	FPR(8)(%r2),%f8
 	fld.q	FPR(12)(%r2),%f12
