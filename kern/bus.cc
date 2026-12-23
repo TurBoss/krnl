@@ -631,6 +631,8 @@ void enumerate_device_tree() {
                            : p.kind == abi::kPlatformBcmSpi      ? "bcm-spi"
                            : p.kind == abi::kPlatformBcmThermal  ? "bcm-thermal"
                            : p.kind == abi::kPlatformBcmVc4Disp  ? "bcm-vc4-disp"
+                           : p.kind == abi::kPlatformBcmV3d      ? "bcm-v3d"
+                           : p.kind == abi::kPlatformBcmPm       ? "bcm-pm"
                            : p.kind == abi::kPlatformSunxiDe2    ? "sunxi-de2"
                            : p.kind == abi::kPlatformSunxiTwi    ? "sunxi-twi"
                            : p.kind == abi::kPlatformEspScsi     ? "sunw,esp"

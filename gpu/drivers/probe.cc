@@ -11,6 +11,7 @@ namespace fb {
 void attach_mali400(abi::IoRing& ring, FbDev& display);
 void attach_mali_bifrost(abi::IoRing& ring, FbDev& display);
 void attach_pvr_rogue(abi::IoRing& ring, FbDev& display);
+void attach_bcm_v3d(abi::IoRing& ring, FbDev& display);
 
 namespace {
 
@@ -377,6 +378,7 @@ FbDev* probe_fb(abi::IoRing& ring) {
         });
         if (plat) {
             attach_mali_bifrost(ring, *plat);
+            attach_bcm_v3d(ring, *plat);
             return plat;
         }
     }
