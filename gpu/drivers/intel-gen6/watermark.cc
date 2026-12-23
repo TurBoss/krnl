@@ -88,6 +88,17 @@ bool underrun_seen(Device& d) {
     return d.disp.underrun;
 }
 
+// Level 0 of a new timing: plane by rate, cursor by lines at the WM0 latency (0.1 us), as ilk_compute_wm_level() has
+// it, clamped to the register fields: plane 127, cursor 31 on Sandy Bridge, 63 later
+void wm0_set(Device& d, uint32_t pipe, const modes::ModeTiming& m) {
+    const uint32_t latency = d.rd(reg::kMemLatency) & 0x3f, cursor_max = d.snb() ? 31 : 63;
+    const Timing t{m.clock, m.htotal, m.hdisplay};
+    uint32_t plane = div_up(static_cast<uint32_t>((uint64_t{t.khz} * kCpp * latency + 9999) / 10000), 64) + 2;
+    uint32_t cursor = line_entries(t, kCursor, latency);
+    plane = plane < 127 ? plane : 127, cursor = cursor < cursor_max ? cursor : cursor_max;
+    d.wr(pipe == 0 ? reg::kWm0A : pipe == 1 ? reg::kWm0B : reg::kWm0C, plane << 16 | cursor);
+}
+
 void watermarks(Device& d, bool on) {
     constexpr uint32_t kMaxFbc = 15;
     if (!d.snb() && !d.hsw()) return d.log("display: no self refresh for this GPU");
