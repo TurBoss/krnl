@@ -34,8 +34,8 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
            backend, caps.caps, caps.revision, caps.max_vcpus,
            static_cast<unsigned long long>(caps.max_gpa), caps.iommu_units);
     if (caps.backend == abi::kVmBackendNone || (caps.caps & abi::kVmCapRealMode) == 0u) {
-        printf("[vmtest] real-mode hardware virtualization not available\n");
-        return 1;
+        printf("[vmtest] SKIP: no hardware virtualization for real mode\n");
+        return 0;
     }
 
     const int32_t vm_fd = vm_op(ring, -1, abi::kVmCreate);
