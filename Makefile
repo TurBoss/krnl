@@ -811,6 +811,16 @@ $(BUILD_DIR)/krnl.bin: $(TARGET) scripts/mk-arm64-image.py
 	rm -f $@.tmp
 endif
 
+ifeq ($(ARCH)-$(PLATFORM),arm-tegra)
+# zImage-compatible raw image (header in start.S); TEGRA_DTB appends a device tree as CONFIG_ARM_APPENDED_DTB does
+TEGRA_DTB ?=
+all: $(BUILD_DIR)/krnl.zImage $(if $(TEGRA_DTB),$(BUILD_DIR)/krnl-dtb.zImage)
+$(BUILD_DIR)/krnl.zImage: $(TARGET)
+	llvm-objcopy -O binary $< $@
+$(BUILD_DIR)/krnl-dtb.zImage: $(BUILD_DIR)/krnl.zImage $(TEGRA_DTB)
+	cat $^ > $@
+endif
+
 ifeq ($(ARCH):$(PLATFORM),aarch64:pine-a64-plus)
 PINE_UBOOT ?= build/pine-firmware/u-boot
 PINE_DTB ?= $(PINE_UBOOT)/arch/arm/dts/sun50i-a64-pine64-plus.dtb
