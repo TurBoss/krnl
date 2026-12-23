@@ -100,7 +100,9 @@ BlkDev* probe_virtio_scsi_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_esp_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_esp_platform(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 BlkDev* probe_lsi53c8xx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+BlkDev* probe_mptsas_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_aic7xxx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_qla1040_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+BlkDev* probe_qla2xxx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 
 } // namespace blk::scsi

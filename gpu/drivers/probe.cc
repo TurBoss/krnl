@@ -22,6 +22,15 @@ struct PciFbDriverEntry {
     FbDev* (*probe)(abi::IoRing&, const abi::PciDevInfo&);
 };
 
+using PciProbe = FbDev* (*)(abi::IoRing&, const abi::PciDevInfo&);
+
+// The Intel driver for a device ID without an exact table entry: xe, (gen8 once it lands), gen6, else none
+PciProbe intel_probe_for(uint16_t device) {
+    if (intel_xe_claims(device)) return probe_intel_xe_pci;
+    if (intel_gen6_claims(device)) return probe_intel_gen6_pci;
+    return nullptr;
+}
+
 constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendMatrox, abi::kPciDevMatroxG400,      probe_matrox_mga_pci},
     {abi::kPciVendNumber9, abi::kPciDevNumber9I128T2r4, probe_number9_i128_pci},
@@ -357,10 +366,11 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
         if (ll < 17 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
         const uint16_t vend = parse_hex_n(ln + 8, 4);
         const uint16_t did  = parse_hex_n(ln + 13, 4);
-        bool bmg = false;
+        bool bmg = false, listed = false;
         for (size_t i = 0; i < count; ++i) {
             const auto& drv = table[i];
             if (drv.vendor == vend && drv.device == did) {
+                listed = true;
                 if (FbDev* d = map_and_probe(ring, ln, drv.probe)) return d;
                 // Battlemage must never fall through to the legacy integrated Intel display driver.
                 if (vend == abi::kPciVendIntel && (did == 0xE212u || did == 0xE223u)) bmg = true;
@@ -372,8 +382,13 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
         }
         const bool display = ll >= 24 && ln[18] == 'c' && ln[21] == '=' && parse_hex_n(ln + 22, 2) == abi::kPciClassDisplay;
         const bool nv = vend == abi::kPciVendNvidia || vend == abi::kPciVendNvidiaSgs;
-        if (table == kNativeGpuDrivers && display && (nv || vend == abi::kPciVendIntel)) {
-            if (FbDev* d = map_and_probe(ring, ln, nv ? probe_nv_pci : probe_intel_gen6_pci)) return d;
+        if (table == kNativeGpuDrivers && display && nv) {
+            if (FbDev* d = map_and_probe(ring, ln, probe_nv_pci)) return d;
+        }
+        // Intel: one driver by device ID, so only its BARs get mapped, with its write-combining mask
+        if (table == kNativeGpuDrivers && display && vend == abi::kPciVendIntel && !listed) {
+            if (const PciProbe probe = intel_probe_for(did))
+                if (FbDev* d = map_and_probe(ring, ln, probe)) return d;
         }
     }
     return nullptr;

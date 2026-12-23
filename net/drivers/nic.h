@@ -77,12 +77,37 @@ struct WifiOps {
 
 enum class NicBus : uint8_t { kPlatform, kPci, kIsolated, kUsb };
 
+// Hardware offload capability flags on NicDev::offloads.
+constexpr uint32_t kNicOffloadTxCsum4 = 1u << 0; // IPv4 TCP/UDP TX checksum offload
+constexpr uint32_t kNicOffloadTxCsum6 = 1u << 1; // IPv6 TCP/UDP TX checksum offload
+constexpr uint32_t kNicOffloadRxCsum  = 1u << 2; // Hardware-verified L4 RX checksum
+constexpr uint32_t kNicOffloadTso4    = 1u << 3; // IPv4 TCP Segmentation Offload (GSO/TSO)
+constexpr uint32_t kNicOffloadTso6    = 1u << 4; // IPv6 TCP Segmentation Offload (GSO/TSO)
+
+// Per-packet TX offload metadata passed to NicDev::tx_frame_iov.
+struct TxOffload {
+    static constexpr uint8_t kCsumL4 = 1u << 0; // L4 checksum field pre-filled with non-inverted pseudo-header sum
+    static constexpr uint8_t kTso    = 1u << 1; // TCP Segmentation Offload (gso_size = MSS)
+    static constexpr uint8_t kIpv6   = 1u << 2; // IPv6 packet (otherwise IPv4)
+    static constexpr uint8_t kUdp    = 1u << 3; // UDP packet (otherwise TCP)
+
+    uint8_t  flags = 0;
+    uint8_t  l2_len = 14;
+    uint16_t l3_len = 20;
+    uint16_t l4_len = 20;
+    uint16_t gso_size = 0;
+    uint16_t csum_start = 0;  // byte offset of L4 header (l2_len + l3_len)
+    uint16_t csum_offset = 0; // offset of checksum field from csum_start (16 TCP, 6 UDP)
+};
+
 struct NicDev {
     const char* name = nullptr;
     NicBus bus = NicBus::kPlatform;
     uint32_t unit = 0; // PCI address (pci_encode_bdf), number of the isolated /dev/etherN or id of the USB device
     uint8_t mac[6]{};
     uint16_t mtu = 1500;
+    uint32_t offloads = 0;         // kNicOffload* capability bitmask
+    uint32_t max_tso = 0;          // max TCP payload per TSO superframe (0 = TSO unsupported)
     NicDma* dma = nullptr;         // memory released with the device
     const WifiOps* wifi = nullptr; // null for wired NICs
     uint32_t irq_id = 0;
@@ -94,9 +119,19 @@ struct NicDev {
     uint32_t rx_ring_size = 16;
     bool needs_rx_poll_sleep = false;
     bool irq_wait_broken = false;
+    bool rx_csum_ok = false;       // set by rx_pop() when hardware verified L4 checksum of current frame
 
     void (*tx_frame)(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t len) = nullptr;
+    // Optional zero-copy scatter-gather TX with hardware CSUM/TSO offload: hdr + p1 + p2 copied directly to DMA.
+    bool (*tx_frame_iov)(NicDev* self, abi::IoRing& ring,
+                         const uint8_t* hdr, size_t hdr_len,
+                         const uint8_t* p1, size_t len1,
+                         const uint8_t* p2, size_t len2,
+                         const TxOffload* offload) = nullptr;
     bool (*tx_frame_direct)(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t len) = nullptr;
+    // Optional batched doorbells: called once after a burst of tx_frame* / rx_repost calls.
+    void (*tx_kick)(NicDev* self) = nullptr;
+    void (*rx_kick)(NicDev* self) = nullptr;
     bool (*rx_has_pending)(const NicDev* self) = nullptr;
     bool (*rx_pop)(NicDev* self, const volatile uint8_t** frame_out, uint32_t* len_out, uint32_t* token_out) = nullptr;
     void (*rx_repost)(NicDev* self, uint32_t token) = nullptr;
@@ -141,6 +176,9 @@ template <class T> struct NicProbe {
 };
 
 inline void nic_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+// Lightweight DMA descriptor ordering: free on x86_64 TSO, proper barriers on weakly-ordered CPUs.
+inline void nic_dma_wmb() { __atomic_thread_fence(__ATOMIC_RELEASE); }
+inline void nic_dma_rmb() { __atomic_thread_fence(__ATOMIC_ACQUIRE); }
 
 inline void nic_fast_copy(void* dst, const void* src, size_t n) {
 #if defined(__i386__) || defined(__x86_64__)
@@ -249,6 +287,7 @@ NicDev* probe_ne2k_isa(abi::IoRing& ring);
 NicDev* probe_3c90x_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_via_rhine_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_sunhme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_ioc3_eth_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

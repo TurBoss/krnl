@@ -675,12 +675,14 @@ bool request_end(Engine& e) {
     const uint32_t hwsp = static_cast<uint32_t>(e.hwsp.gtt) + kHwsSeqno * 4;
     ++e.seqno;
     if (e.kind == EngineKind::kRender) {
-        // Wa_1409600907: depth stall on gen12 before 12.55; FLUSH_L3 before 12.70.
+        // Wa_1409600907: depth stall on gen12 before 12.55; FLUSH_L3 before 12.70. 12.70: Wa_14016712196 dummy depth flush.
+        const bool mtl = e.d->mtl;
+        if (mtl) emit_pipe_control(e, 0, T::PIPE_CONTROL_DEPTH_CACHE_FLUSH, 0);
         emit_pipe_control(e, T::PIPE_CONTROL0_HDC_PIPELINE_FLUSH,
                           T::PIPE_CONTROL_CS_STALL | T::PIPE_CONTROL_TLB_INVALIDATE | T::PIPE_CONTROL_TILE_CACHE_FLUSH |
                               T::PIPE_CONTROL_RENDER_TARGET_CACHE_FLUSH | T::PIPE_CONTROL_DEPTH_CACHE_FLUSH |
                               T::PIPE_CONTROL_DC_FLUSH_ENABLE | T::PIPE_CONTROL_FLUSH_ENABLE |
-                              T::PIPE_CONTROL_FLUSH_L3 | T::PIPE_CONTROL_DEPTH_STALL,
+                              (mtl ? 0 : T::PIPE_CONTROL_FLUSH_L3 | T::PIPE_CONTROL_DEPTH_STALL),
                           0);
         emit_pipe_control(e, 0,
                           T::PIPE_CONTROL_FLUSH_ENABLE | T::PIPE_CONTROL_CS_STALL | T::PIPE_CONTROL_GLOBAL_GTT_IVB |
@@ -724,7 +726,7 @@ bool request_batch(Engine& e, uint64_t va) {
     return ++e.open < kMaxBatches || request_flush(e);
 }
 
-uint32_t request_overhead(const Engine& e) { return e.kind == EngineKind::kRender ? 6 + 6 + 4 + 12 + 4 : 6 + 4 + 8 + 4; }
+uint32_t request_overhead(const Engine& e) { return e.kind == EngineKind::kRender ? 6 + 6 + 4 + 18 + 4 : 6 + 4 + 8 + 4; }
 
 // Current clock in MHz (GEN12_RPSTAT1) and what holds it below the request (GT0_PERF_LIMIT_REASONS: 0-1 thermal,
 // 5 average thermal limit, 6-7 voltage regulator, 8, 10, 11 power limits).

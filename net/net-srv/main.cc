@@ -59,6 +59,7 @@ void run_timers() {
         tcp_flush();
         files_retry();
         tcp_flush();
+        tx_kick_all();
         abi::IpcMsg msg;
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 0);
         const uint32_t wait = due(g_timers_at) ? 0 : g_timers_at - g_now;
@@ -69,6 +70,12 @@ void run_timers() {
         const int32_t r = usr::ipc_recv(g_ring, recv);
         if (r > 0) {
             files_message(msg);
+            abi::Sqe drain = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), abi::kIpcRecvNoWait, 0);
+            for (uint32_t i = 0; i < 15u && usr::ipc_recv(g_ring, drain) > 0; ++i) {
+                files_message(msg);
+            }
+            tcp_flush();
+            tx_kick_all();
         } else if (blocking) {
             note_wakeup(r == abi::kErrAgain, static_cast<uint32_t>(recv.aux[1]));
         }
