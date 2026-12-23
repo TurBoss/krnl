@@ -1789,14 +1789,6 @@ struct Front {
         return !ctx.error;
     }
 
-    // user clip planes: discard on a negative interpolated clip distance (nir_lower_clip_fs)
-    void clip_planes() {
-        SVal cond = cstb(false);
-        for (uint32_t p = 0; p < 8; ++p)
-            if (key.ucp_enables >> p & 1) cond = bor(cond, slt(input(semantic(sh::Sem::kClipDist, p / 4), p % 4, false), cstf(0.0f)));
-        if (!is_c(cond)) kill(cond);
-    }
-
     // smooth points: alpha times the coverage from the point coordinate (nir_lower_point_smooth)
     void point_smooth(SVal* color) {
         SVal x = input(semantic(sh::Sem::kPointCoord, 0), 0, false), y = input(semantic(sh::Sem::kPointCoord, 0), 1, false);
@@ -1807,6 +1799,17 @@ struct Front {
         SVal coverage = fsat(fsub(radius, dist));
         kill(seq(coverage, cstf(0.0f)));
         color[3] = fmul(color[3], coverage);
+    }
+
+    // smooth lines as quads (grate_draw_fallback.c aaline_quad): the varying holds (across, half width, along,
+    // half length) of the quad's pixel, the coverage is sat(hw - |across|) min(sat(hl - |along|), 2 hl - 1)
+    void aaline(SVal* color) {
+        const uint32_t s = semantic(sh::Sem::kGeneric, uint32_t(key.aaline));
+        SVal g[4];
+        for (uint32_t k = 0; k < 4; ++k) g[k] = input(s, k, false);
+        SVal across = fsat(fsub(g[1], fabs(g[0]))), along = fsat(fsub(g[3], fabs(g[2])));
+        SVal len = fsub(fmul(g[3], cstf(2.0f)), cstf(1.0f));
+        color[3] = fmul(color[3], fmul(across, fminmax(false, along, len)));
     }
 
     bool outputs() {
@@ -1833,6 +1836,11 @@ struct Front {
                 if (!(mask & 8)) v[3] = cstf(1.0f);
                 mask |= 8;
                 point_smooth(v);
+            }
+            if (key.aaline >= 0) {
+                if (!(mask & 8)) v[3] = cstf(1.0f);
+                mask |= 8;
+                aaline(v);
             }
             store_color(c, v, mask);
         }
@@ -1906,7 +1914,6 @@ bool from_ir(Ctx& ctx, const gpu::shader::Module& m) {
 
     Front f(ctx, m);
     if (!f.prepare()) return false;
-    if (ctx.key->ucp_enables) f.clip_planes();
     if (!f.run() || !f.outputs()) return false;
     dce(ctx);
     if (ctx.error) return false;

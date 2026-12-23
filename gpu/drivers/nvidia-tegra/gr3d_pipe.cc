@@ -5,6 +5,7 @@
 #include "common/mem.h"
 #include "drivers/nvidia-tegra/accel2d.h"
 #include "drivers/nvidia-tegra/gr3d_draw.h"
+#include "drivers/nvidia-tegra/gr3d_fallback.h"
 #include "drivers/nvidia-tegra/layout.h"
 
 namespace fb::tegra {
@@ -97,6 +98,7 @@ P::Shader* shader_create(FbDev* fb, const S::Module& ir) {
 void shader_destroy(FbDev*, P::Shader* sh) {
     ShaderObj* o = obj(sh);
     if (!o) return;
+    fallback_release(*o);
     for (size_t i = 0; i < o->variants.size(); ++i) usr::destroy(o->variants[i]);
     usr::destroy(o);
 }
