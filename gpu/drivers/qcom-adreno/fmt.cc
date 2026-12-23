@@ -46,7 +46,8 @@ Info info(abi::PipeFmt f) {
         case P::kR16Float: return make(0x17, 2, kTRV);
         case P::kR16Uint: return make(0x18, 2, kTRV);
         case P::kR16Sint: return make(0x19, 2, kTRV);
-        case P::kB8G8R8Unorm: return make(0x21, 3, kTV | kAlphaOne, Swap::kWxyz);
+        // vertex only: no source has 8_8_8 sampled (freedreno fd6_format_table.c:132 V__)
+        case P::kB8G8R8Unorm: return make(0x21, 3, kVtx | kAlphaOne, Swap::kWxyz);
         case P::kR8G8B8A8Unorm: return make(0x30, 4, kTRV);
         case P::kR8G8B8A8Srgb: return make(0x30, 4, kTR | kSrgb);
         case P::kB8G8R8A8Unorm: return make(0x30, 4, kTRV, Swap::kWxyz);
@@ -158,7 +159,7 @@ uint32_t caps(abi::PipeFmt f) {
     if (i.flags & kTex && i.block_w == 1 && !zs) c |= abi::kFmtCapTexBuffer;
     if (i.flags & kVtx) c |= abi::kFmtCapVertex;
     if (f == abi::PipeFmt::kS8Uint) c |= abi::kFmtCapTexture; // the S8 plane and the stencil view of Z24S8
-    // UNVERIFIED: freedreno fd6_format_table.c:190 X8B8G8R8_UNORM _TC 8_8_8_8 XYZW; its R8G8B8_UNORM (:132) is vertex only
+    // UNVERIFIED: freedreno fd6_format_table.c:190 X8B8G8R8_UNORM _TC 8_8_8_8 XYZW
     if (f == abi::PipeFmt::kX8B8G8R8Unorm) c |= abi::kFmtCapTexture;
     return c;
 }
