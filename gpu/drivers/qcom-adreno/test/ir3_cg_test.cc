@@ -65,9 +65,6 @@ struct Case {
     std::vector<std::array<uint32_t, 3>> locals;
     uint32_t groups[3] = {2, 1, 1};
     const char* expect_fail = nullptr; // compile error text expected on both generations
-    // Expected buffers computed on the host instead of by the interpreter, whose JIT cannot resume at a barrier
-    // inside a loop (its loop state lives in the native frame)
-    std::function<void(const uint32_t* local, std::vector<std::vector<uint8_t>>&)> host;
 };
 
 std::string with_local(const std::string& src, const std::array<uint32_t, 3>& l) {
@@ -106,7 +103,7 @@ bool glsl_module(const std::string& src, Module& out, std::string& err) {
     return true;
 }
 
-// The reference: the IR interpreter, 4 invocations per run as in sw_compute.cc, all of a workgroup up to each barrier
+// The reference: the IR interpreter, ip::kRunLanes invocations per run, all of a workgroup up to each barrier
 struct RefMem {
     std::vector<std::vector<uint8_t>>* bufs; // by binding
     std::vector<uint8_t>* shared;
@@ -152,7 +149,7 @@ bool reference(const Module& m, const Case& cs, std::vector<std::vector<uint8_t>
         else if (s == Sem::kLocalIndex) in_index = v;
     }
     const uint32_t* ls = m.local_size;
-    const uint32_t n = ls[0] * ls[1] * ls[2], chunks = (n + ip::kLanes - 1) / ip::kLanes;
+    const uint32_t n = ls[0] * ls[1] * ls[2], chunks = (n + ip::kRunLanes - 1) / ip::kRunLanes;
     std::vector<uint8_t> shared(m.shared_bytes);
     RefMem rm{&bufs, &shared};
     ip::Machine mach;
@@ -173,9 +170,9 @@ bool reference(const Module& m, const Case& cs, std::vector<std::vector<uint8_t>
                 std::fill(shared.begin(), shared.end(), 0x5a);
                 auto inputs = [&](uint32_t chunk) {
                     uint32_t mask = 0;
-                    for (uint32_t g = 0; g < 1; ++g)
+                    for (uint32_t g = 0; g < ip::kGroups; ++g)
                         for (uint32_t l = 0; l < ip::kLanes; ++l) {
-                            const uint32_t k = chunk * ip::kLanes + l;
+                            const uint32_t k = chunk * ip::kRunLanes + g * ip::kLanes + l;
                             if (k < n) mask |= 1u << (g * ip::kLanes + l);
                             const uint32_t i = k < n ? k : n - 1;
                             const uint32_t id[3] = {i % ls[0], i / ls[0] % ls[1], i / (ls[0] * ls[1])};
@@ -261,9 +258,7 @@ void run_case(const Case& cs, uint32_t seed) {
             }
         }
         std::vector<std::vector<uint8_t>> ref = init;
-        if (cs.host) {
-            cs.host(l.data(), ref);
-        } else if (!cs.expect_fail) {
+        if (!cs.expect_fail) {
             const bool ok = reference(m, cs, ref, err);
             check(ok, tag + ": reference: " + err);
             if (!ok) continue;
@@ -570,22 +565,6 @@ std::vector<Case> corpus() {
                  "  o.v[gid()] = s[0] + s[n - 1u - l] * 3u; }\n";
         c.bufs = {in_buf(0, 4, [](std::mt19937& r, uint32_t) { return static_cast<uint32_t>(r()); }), out_buf(1, 4)};
         c.locals = {{1, 1, 1}, {64, 1, 1}, {100, 1, 1}, {256, 1, 1}, {8, 8, 4}, {1024, 1, 1}};
-        // s[j] ends as the sum of the inputs j .. j + 2^ctz(j) - 1 of its workgroup, s[0] as the sum of all
-        c.host = [](const uint32_t* l, std::vector<std::vector<uint8_t>>& b) {
-            const uint32_t n = l[0] * l[1] * l[2];
-            auto in = [&](uint32_t i) { uint32_t v; std::memcpy(&v, b[0].data() + 4 * i, 4); return v; };
-            for (uint32_t g = 0; g < 2; ++g) {
-                std::vector<uint32_t> s(n);
-                for (uint32_t j = 0; j < n; ++j) {
-                    const uint32_t span = j ? 1u << __builtin_ctz(j) : n;
-                    for (uint32_t k = j; k < j + span && k < n; ++k) s[j] += in(g * n + k);
-                }
-                for (uint32_t li = 0; li < n; ++li) {
-                    const uint32_t v = s[0] + s[n - 1 - li] * 3u;
-                    std::memcpy(b[1].data() + 4 * (g * n + li), &v, 4);
-                }
-            }
-        };
         v.push_back(std::move(c));
     }
     {
