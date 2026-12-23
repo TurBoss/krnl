@@ -141,6 +141,18 @@ into one ISP scene and starts it directly, or through the firmware. Level: `kFix
   of one-stage scenes: the primary colour scaled by the factor (REPLACE becomes MODULATE by it), the offset colour
   spec x f + (1 - f) x fog colour. Exact with one factor per triangle and colour sums below one; other cases are
   noted, as is RGB_SCALE above one (GL fogs the clamped scaled result, the fold would scale the fog factor too).
+- Why not the fog unit (control bits 25:24, LUT 0x400-0x5fc, scale 0x640): its blend works, but not for GL fog:
+  - Fog colour: there is no register; the vendor latches it with a class-01 object, which the card accepts and
+    ignores in every form tried, so fog blends toward black only (René's HANDOVER item 20, FEATURES "Hardware fog",
+    notes 20.13.16, 60.4).
+  - Factor: table fog indexes 128 byte pairs by 1/w on minifloat breakpoints (notes 3.3.2), not by GL's fog
+    coordinate. For per-vertex mode 01, HANDOVER item 12 reads the offset colour as the factor, but notes 20.13.20
+    measure a saturating add of it (0x808080: 0x30c0ff to 0xb0ffff), so the factor source is not established.
+  - Order: no measurement places the fog blend after the scaled, clamped combiner result or relative to the offset
+    colour add.
+  To check on hardware: the fog colour latch through the TA; mode 01's factor source; fog of a scaled environment
+  (REPLACE x2 of 0xc0 texels with factor 0x80: 0x80 when fogged after the clamp, 0xc1 inside the scale) and of fog
+  with an offset colour. With these, a black fog colour would already cover scaled environments.
 - Offset colour (control bit 22): secondary colour, saturating add; not with two stages.
 - Geometry: triangles are clipped to scissor and target in software, positions 16.16, 1/w scaled to at most 1,
   texture coordinates shifted by whole periods and rounded to the 16-bit format (kyro_uv_half).
