@@ -146,4 +146,19 @@ bool ubwc_ok(abi::PipeFmt f) {
     }
 }
 
+uint32_t caps(abi::PipeFmt f) {
+    const bool split = f == abi::PipeFmt::kZ32FloatS8X24Uint;
+    const Info i = info(split ? abi::PipeFmt::kZ32Float : f);
+    if (!i.cpp) return 0;
+    const bool integer = int_info(f).bits != 0, zs = i.flags & (kDepth | kStencil);
+    uint32_t c = 0;
+    if (i.flags & kRt || zs || split) c |= abi::kFmtCapRender | abi::kFmtCapMultisample;
+    if (i.flags & kRt && !integer && !zs) c |= abi::kFmtCapBlend;
+    if (i.flags & kTex && !integer) c |= abi::kFmtCapFilter;
+    if (i.flags & kTex && i.block_w == 1 && !zs) c |= abi::kFmtCapTexBuffer;
+    if (i.flags & kVtx) c |= abi::kFmtCapVertex;
+    if (f == abi::PipeFmt::kS8Uint) c |= abi::kFmtCapTexture; // the S8 plane and the stencil view of Z24S8
+    return c;
+}
+
 } // namespace fb::adreno::fmt

@@ -2659,6 +2659,17 @@ static void test_surf() {
     CHECK(surf::view(t, v, sp));
     CHECK(v.swiz[0] == fmt::kZ && v.swiz[3] == fmt::kOne);
 
+    // Format capabilities
+    CHECK_EQ(fmt::caps(P::kR8G8B8A8Unorm), abi::kFmtCapRender | abi::kFmtCapBlend | abi::kFmtCapFilter |
+                                              abi::kFmtCapMultisample | abi::kFmtCapTexBuffer | abi::kFmtCapVertex);
+    CHECK_EQ(fmt::caps(P::kR32G32B32A32Uint) & (abi::kFmtCapBlend | abi::kFmtCapFilter), 0u);
+    CHECK(fmt::caps(P::kR32G32B32A32Uint) & abi::kFmtCapRender);
+    CHECK_EQ(fmt::caps(P::kBc1Unorm), uint32_t(abi::kFmtCapFilter));
+    CHECK_EQ(fmt::caps(P::kZ32FloatS8X24Uint), abi::kFmtCapRender | abi::kFmtCapFilter | abi::kFmtCapMultisample);
+    CHECK(fmt::caps(P::kZ24UnormS8Uint) & abi::kFmtCapFilter);
+    CHECK(fmt::caps(P::kS8Uint) & abi::kFmtCapTexture);
+    CHECK_EQ(fmt::caps(P::kR32G32B32Float) & abi::kFmtCapRender, 0u);
+
     // Formats UBWC cannot compress stay uncompressed in the tiled layout
     for (P f : {P::kR8Unorm, P::kR32Float, P::kR32Uint, P::kR8G8B8A8Snorm, P::kZ16Unorm, P::kZ32Float, P::kR9G9B9E5Float}) {
         gpu::pipe::Texture u;

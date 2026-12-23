@@ -36,6 +36,10 @@ Info info(abi::PipeFmt f);
 // channel and depth formats other than Z24S8 are not compressed)
 bool ubwc_ok(abi::PipeFmt f);
 
+// abi::kFmtCap* of the format (render, blend, filter, multisample, texel buffer, vertex, stencil views), as turnip
+// derives its format features: blending and filtering for all but integer formats
+uint32_t caps(abi::PipeFmt f);
+
 // Pure integer formats: bits per channel (alpha separately) and signedness; bits 0 for all other formats
 struct IntInfo {
     uint8_t bits = 0;
