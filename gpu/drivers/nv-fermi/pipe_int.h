@@ -16,12 +16,8 @@ namespace fb::nvf {
 namespace P = gpu::pipe;
 using nv::HwQuery;
 using nv::QSlot;
-// Query types the 3D counters report, per draw
-inline constexpr abi::PipeQueryType kCounterType[] = {
-    abi::PipeQueryType::kPrimsGenerated, abi::PipeQueryType::kIaVertices, abi::PipeQueryType::kIaPrims,
-    abi::PipeQueryType::kVsInvocations,  abi::PipeQueryType::kGsInvocations, abi::PipeQueryType::kGsPrims,
-    abi::PipeQueryType::kClipInvocations, abi::PipeQueryType::kClipPrims,  abi::PipeQueryType::kFsInvocations};
-inline constexpr uint32_t kCounters = sizeof(kCounterType) / sizeof(kCounterType[0]);
+using nv::gf100::kCounters;
+using nv::gf100::kCounterType;
 
 inline constexpr uint32_t kStageCs = 2, kCbStages = P::kGfxStages + 1; // gpu::pipe stage of compute
 // c[0] of every stage: driver words, storage buffer table and image info (Sm20 contract)
@@ -79,12 +75,10 @@ struct PipeCtx {
 };
 
 inline PipeCtx& ctx(Device& d) { return *d.accel->pipe; }
-inline uint64_t gpu_va(const Device& d, uint64_t base, const P::Mem& m) { return base + d.scanout_vram + m.vram; }
-inline bool in_fb(const Device& d, const P::Mem& m, uint64_t bytes) {
-    return bytes && m.vram <= d.base.vram_bytes && bytes <= d.base.vram_bytes - m.vram;
-}
-// Texel buffer elements (Mesa nvc0_screen max_texel_buffer_elements; TIC 4 WIDTH has 30 bits)
-inline constexpr uint32_t kTexelBufferMax = 1u << 27;
+using nv::gf100::gpu_va;
+using nv::gf100::in_fb;
+using nv::gf100::kTexelBufferMax;
+using nv::gf100::overlaps;
 
 // pipe.cc
 // Pipe-owned TIC/TSC pair for (stage, unit); rewritten only when its contents change. May wait.
@@ -100,20 +94,17 @@ bool seam_plan(Device& d, const P::TexBinding* const* tex, const Program** progs
 const P::TexBinding& unit_binding(const P::TexBinding* tex, const Program& p, uint32_t u, P::TexBinding& tmp);
 // Uploads the seam parameters of p (if any) for stage s into its buffer: va and size to bind at slot p.lodq_cb
 void seam_params(Device& d, uint32_t s, const Program& p, const P::TexBinding* tex, uint64_t& va, uint32_t& size);
-// CB_POS/CB_DATA upload on subchannel subc into the buffer at va
-void cb_data(Device& d, uint32_t subc, uint64_t va, uint32_t size, uint32_t off, const uint32_t* w, uint32_t n);
+using nv::gf100::cb_data; // CB_POS/CB_DATA upload on subchannel subc into the buffer at va
 // Address and bound size of IR constant buffer b of stage s; user constants are uploaded first. May fail.
 bool cb_source(Device& d, uint32_t s, uint32_t b, const P::CBuf& cb, uint64_t& va, uint32_t& size);
 void serialize_if_busy(Device& d);
-bool overlaps(const P::Mem& a, const P::Mem& b);
 void pipe_cs_invocations(Device& d, uint64_t n);
 
 uint32_t pipe_fmt_caps(FbDev*, abi::PipeFmt f);
 
 // compute.cc
 bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp);
-// VM address of a storage image's memory for img_slot: textures block-linear, buffers linear
-uint64_t img_va(const Device& d, const P::Image& im);
+using nv::gf100::img_va; // VM address of a storage image's memory for img_slot: textures block-linear, buffers linear
 // c[0] words a program with nimg images reads
 uint32_t storage_aux_words(uint32_t nimg);
 // c[0] storage buffer table of p from nsbuf bindings and the image info; false: refused

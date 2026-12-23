@@ -5,6 +5,7 @@
 #pragma once
 
 #include "nvf.h"
+#include "drivers/nv-common/gf100_3d.h"
 
 #include "usr/usr.h"
 
@@ -20,16 +21,12 @@ inline constexpr uint64_t kCodePad = 0x800;
 inline constexpr uint32_t kTlsThreadMin = 2048; // initial l[] per thread (Mesa: 128 temps); tls_reserve() grows it
 inline constexpr uint32_t kM2mfChunk = 2047;
 
-constexpr uint32_t fu(float f) { return __builtin_bit_cast(uint32_t, f); }
-constexpr uint32_t hi(uint64_t va) { return static_cast<uint32_t>(va >> 32) & 0xff; }
-constexpr uint32_t lo(uint64_t va) { return static_cast<uint32_t>(va); }
-
-// ABI comparison 0..7 (GL order) and stencil ops to the OGL method enums.
-constexpr uint32_t nv_cmp(uint32_t f) { return 0x200 + (f > 7 ? 7 : f); }
-constexpr uint32_t nv_stencil_op(uint32_t op) {
-    constexpr uint32_t kOps[] = {0x1e00, 0x0000, 0x1e01, 0x1e02, 0x1e03, 0x150a, 0x8507, 0x8508};
-    return op < 8 ? kOps[op] : kOps[0];
-}
+static_assert(k3d == nv::gf100::k3d && k2d == nv::gf100::k2d);
+using nv::gf100::fu;
+using nv::gf100::hi;
+using nv::gf100::lo;
+using nv::gf100::nv_cmp;
+using nv::gf100::nv_stencil_op;
 
 inline uint32_t next_seq(const Device& d) { return d.chan.seq + 1; }
 inline void wait_seq(Device& d, uint32_t seq) {
