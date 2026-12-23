@@ -137,10 +137,11 @@ void Isel::fence() {
     }
     bool need[2] = {!m.sbufs.empty() || !m.images.empty() || outputs, shared && p.many_threads};
     if (one) need[0] |= need[1], need[1] = false;
-    else sync(kSyncAllWr);
+    else if (g.verx10 >= 120) sync(kSyncAllWr); // Gfx11 has no SYNC: its fences wait for the writes (ICL vol 9 Memory Fence)
     for (uint32_t slm = 0; slm < 2; ++slm) {
         if (!need[slm]) continue;
-        const Opnd r = send(hdc_fence(true, slm ? kBtiSlm : 0, g), one ? Opnd{scalar(grf(0, Type::kUD)), kNoV} : phys(0, Type::kUD), 1, 1, true);
+        // before Gfx12 a SEND of one channel obeys the region rules (ExecSize >= Width): Gfx11 has two fences
+        const Opnd r = send(hdc_fence(true, slm ? kBtiSlm : 0, g), g.verx10 < 120 ? Opnd{scalar(grf(0, Type::kUD)), kNoV} : phys(0, Type::kUD), 1, 1, true);
         once(code.back()).order = kOrderWrite;
         once(emit(Op::kMov, Opnd{null_reg(), kNoV}, Opnd{scalar(r.r), r.v})).order = kOrderWrite; // waits for it
     }
