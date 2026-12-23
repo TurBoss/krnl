@@ -103,6 +103,7 @@ struct GameportDev {
 };
 
 HidDev* probe_ps2(abi::IoRing& ring);
+HidDev* probe_i2c_hid(abi::IoRing& ring);
 HidDev* probe_rk_gamepad(abi::IoRing& ring);
 GameportDev* probe_gameport_isa(abi::IoRing& ring);
 HidDev* probe_hid_ipc(abi::IoRing& ring);

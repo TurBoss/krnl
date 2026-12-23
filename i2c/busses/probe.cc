@@ -63,6 +63,15 @@ bool known(const Vec<SmbusHost*>& hosts, uint32_t bdf) {
     return false;
 }
 
+bool is_pci_dw_i2c_row(const usr::PciRow& row) {
+    if (row.vendor != kPciVendorIntel && row.vendor != 0x1022u) return false;
+    constexpr char kClsTag[] = "cls=0c:80";
+    for (size_t k = 17; k + sizeof(kClsTag) - 1u <= row.len; ++k) {
+        if (__builtin_memcmp(row.line + k, kClsTag, sizeof(kClsTag) - 1u) == 0) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 size_t probe_pci_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out) {
@@ -70,7 +79,8 @@ size_t probe_pci_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out) {
     if (!usr::read_all(ring, "/dev/pci", list)) return 0;
     size_t added = 0;
     usr::for_each_pci_row(list.data(), [&](const usr::PciRow& row) {
-        if (!smbus_supported(row.vendor, row.device)) return true;
+        const bool is_dw = is_pci_dw_i2c_row(row);
+        if (!smbus_supported(row.vendor, row.device) && !is_dw) return true;
         PciFn fn;
         fn.ring = &ring;
         fn.bdf = row.bdf;
@@ -79,7 +89,8 @@ size_t probe_pci_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out) {
             if (r != abi::kErrPerm) Line().s("[i2c] ").hex(row.bdf >> 8, 2).s(":").hex((row.bdf >> 3) & 0x1Fu, 2).s(".").hex(row.bdf & 7u, 1).s(" cannot be used").log();
             return true;
         }
-        added += i801_lookup(fn.info.vendor, fn.info.device) ? i801_probe(fn, out)
+        added += is_dw ? probe_dw_i2c_pci(fn, out)
+               : i801_lookup(fn.info.vendor, fn.info.device) ? i801_probe(fn, out)
                : ali15x3_lookup(fn.info.vendor, fn.info.device) ? ali15x3_probe(fn, out)
                : piix4_probe(fn, out);
         return true;

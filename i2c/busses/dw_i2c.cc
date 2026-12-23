@@ -6,6 +6,7 @@
 #include "busses/busses.h"
 #include "common/hwio.h"
 #include "common/mem.h"
+#include "common/pci_client.h"
 
 namespace i2c {
 namespace {
@@ -419,6 +420,93 @@ size_t probe_dw_i2c(abi::IoRing& /*ring*/, const abi::PlatformDevInfo& dev, Vec<
 
     Line().s("[i2c] ").s(ad.name).s(" (clk=").u(dw->clk_hz / 1000u)
           .s(" kHz, hcnt=").u(dw->ss_hcnt).s(" lcnt=").u(dw->ss_lcnt)
+          .s(", fifo=").u(dw->tx_fifo).s("/").u(dw->rx_fifo).s(")").log();
+    return 1;
+}
+
+size_t probe_dw_i2c_pci(PciFn& fn, Vec<SmbusHost*>& out) {
+    if (fn.info.cls != 0x0Cu || fn.info.sub != 0x80u) return 0;
+    const uintptr_t va = abi::pci_bar_va(fn.info, 0);
+    if (!va || fn.info.bar[0].size < kRegCompType + 4u) return 0;
+    if (already_registered(out, va)) return 0;
+
+    // Enable PCI Memory Space + Bus Master (safe even if already enabled by firmware).
+    if (fn.ring) usr::pci_dma_on(*fn.ring, fn.bdf);
+
+    // Intel LPSS PCI DesignWare I2C controllers hold the core in reset at private register +0x204.
+    constexpr uint32_t kLpssPrivResets = 0x204u;
+    constexpr uint32_t kLpssResetRelease = 0x7u; // Host controller + DMA reset release
+    uint32_t comp = usr::mmio_le_r32(va + kRegCompType);
+    if (comp != kCompTypeValue && fn.info.vendor == kPciVendorIntel && fn.info.bar[0].size >= kLpssPrivResets + 4u) {
+        usr::mmio_le_w32(va + kLpssPrivResets, kLpssResetRelease);
+        udelay(100);
+        comp = usr::mmio_le_r32(va + kRegCompType);
+    }
+    if (comp != kCompTypeValue) return 0;
+
+    auto* dw = static_cast<DwI2c*>(usr::malloc(sizeof(DwI2c)));
+    if (!dw) return 0;
+    *dw = DwI2c{};
+    dw->base = va;
+    // Intel LPSS typical input clock is 133 MHz (120-216 MHz across SKL..MTL); preserve BIOS timing if valid.
+    dw->clk_hz = (fn.info.vendor == kPciVendorIntel) ? 133'000'000u : 100'000'000u;
+
+    const uint32_t param = dw->rd(kRegCompParam1);
+    dw->tx_fifo = ((param >> 16) & 0xFFu) + 1u;
+    dw->rx_fifo = ((param >> 8) & 0xFFu) + 1u;
+    if (dw->tx_fifo < 2u) dw->tx_fifo = 2u;
+    if (dw->rx_fifo < 2u) dw->rx_fifo = 2u;
+
+    const uint32_t cur_ss_h = dw->rd(kRegSsHcnt) & 0xFFFFu;
+    const uint32_t cur_ss_l = dw->rd(kRegSsLcnt) & 0xFFFFu;
+    const uint32_t cur_fs_h = dw->rd(kRegFsHcnt) & 0xFFFFu;
+    const uint32_t cur_fs_l = dw->rd(kRegFsLcnt) & 0xFFFFu;
+    dw->ss_hcnt = (cur_ss_h >= 6u && cur_ss_h < 0x8000u) ? cur_ss_h : DwI2c::scl_hcnt(dw->clk_hz, 4000u);
+    dw->ss_lcnt = (cur_ss_l >= 8u && cur_ss_l < 0x8000u) ? cur_ss_l : DwI2c::scl_lcnt(dw->clk_hz, 4700u);
+    dw->fs_hcnt = (cur_fs_h >= 6u && cur_fs_h < 0x8000u) ? cur_fs_h : DwI2c::scl_hcnt(dw->clk_hz, 600u);
+    dw->fs_lcnt = (cur_fs_l >= 8u && cur_fs_l < 0x8000u) ? cur_fs_l : DwI2c::scl_lcnt(dw->clk_hz, 1300u);
+
+    const uint32_t version = dw->rd(kRegCompVersion);
+    if (version >= kSdaHoldMinVersion) {
+        const uint32_t cur_hold = dw->rd(kRegSdaHold);
+        if (cur_hold & 0xFFFFu) {
+            dw->sda_hold = cur_hold;
+        } else {
+            const uint32_t tx_cycles = static_cast<uint32_t>(
+                (static_cast<uint64_t>(dw->clk_hz) * kSdaHoldNs + 500'000'000ULL) / 1'000'000'000ULL);
+            dw->sda_hold = (1u << 16) | (tx_cycles ? tx_cycles : 1u);
+        }
+    }
+
+    // Modern I2C-HID touchpads run at 400 kHz Fast Mode.
+    dw->master_cfg = kConMaster | kConSlaveDisable | kConRestartEn | kConSpeedFast;
+
+    dw->host.mmio = reinterpret_cast<volatile uint8_t*>(va);
+    Adapter& ad = dw->host.ad;
+    ad.ops = &kDwI2cOps;
+    ad.priv = dw;
+    ad.pci_bdf = fn.bdf;
+    ad.hw_func = abi::kI2cFuncI2c | (abi::kI2cFuncSmbusEmul & ~abi::kI2cFuncQuick);
+    ad.no_zero_len = true;
+    ad.timeout_us = 100'000u;
+    ad.retries = 2;
+    ad.driver = "dw-i2c";
+    set_name(ad, fn.info.vendor == kPciVendorIntel ? "Intel LPSS DesignWare I2C" : "AMD DesignWare I2C",
+             nullptr, static_cast<uint32_t>(out.size()));
+
+    if (!dw->write_config()) {
+        Line().s("[i2c] ").s(ad.name).s(" at ").bdf(fn.info).s(" is stuck disabled").log();
+        usr::free(dw);
+        return 0;
+    }
+
+    if (!out.push(&dw->host)) {
+        usr::free(dw);
+        return 0;
+    }
+
+    Line().s("[i2c] ").s(ad.name).s(" at ").bdf(fn.info)
+          .s(" (fs=").u(dw->fs_hcnt).s("/").u(dw->fs_lcnt)
           .s(", fifo=").u(dw->tx_fifo).s("/").u(dw->rx_fifo).s(")").log();
     return 1;
 }
