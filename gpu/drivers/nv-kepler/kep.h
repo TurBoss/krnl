@@ -7,6 +7,7 @@
 #include "drivers/nv-common/gpu.h"
 #include "drivers/nv-common/gr_gf100.h"
 #include "drivers/nv-common/pushbuf.h"
+#include "drivers/nv-common/vm_gf100.h"
 #include "drivers/nv-kepler/grfw.h"
 #include "core/vec.h"
 
@@ -19,15 +20,17 @@ using nv::Mem;
 using nv::Mmio;
 using nv::Pramin;
 
-// GPU VM views of the BAR1-visible VRAM, as on Fermi: kind aliases for block-linear colour and depth surfaces.
-inline constexpr uint64_t kVmBlBase = 0x2000000000ull;
-inline constexpr uint64_t kVmZ16Base = 0x4000000000ull;
-inline constexpr uint64_t kVmZ24Base = 0x6000000000ull;
-inline constexpr uint64_t kVmZ32FBase = 0x8000000000ull;
-inline constexpr uint64_t kVmZ32S8Base = 0xa000000000ull;
-// storage kinds of envytools gf100_vm.xml (uncompressed), shared by GF100 and GK104
-inline constexpr uint32_t kKindPitch = 0x00, kKindZ16 = 0x01, kKindZ24S8 = 0x11, kKindZ32F = 0x7b, kKindZ32S8 = 0xc3,
-                          kKindBlColor = 0xfe;
+using nv::gf100::kKindBlColor;
+using nv::gf100::kKindPitch;
+using nv::gf100::kKindZ16;
+using nv::gf100::kKindZ24S8;
+using nv::gf100::kKindZ32F;
+using nv::gf100::kKindZ32S8;
+using nv::gf100::kVmBlBase;
+using nv::gf100::kVmZ16Base;
+using nv::gf100::kVmZ24Base;
+using nv::gf100::kVmZ32FBase;
+using nv::gf100::kVmZ32S8Base;
 
 // Classes of NVIDIA's class headers (open-gpu-doc classes/*/README.txt).
 inline constexpr uint32_t kClassChannel = 0xa06f; // KEPLER_CHANNEL_GPFIFO_A

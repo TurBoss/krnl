@@ -7,6 +7,7 @@
 #include "drivers/nv-common/gpu.h"
 #include "drivers/nv-common/gr_gf100.h"
 #include "drivers/nv-common/pushbuf.h"
+#include "drivers/nv-common/vm_gf100.h"
 
 namespace fb::nvf {
 
@@ -22,16 +23,17 @@ using nv::gf100::GrTopo;
 using nv::gf100::kGpcMax;
 using nv::gf100::kTpcMax;
 
-// One shared GPU VM: VRAM is mapped linearly (kind 0) at kVmBase and, for the BAR1-visible part, again through
-// the block-linear color and depth kinds so gpu-srv BOs can be used as textures, render targets and zeta.
-inline constexpr uint64_t kVmBlBase = 0x2000000000ull; // block-linear color alias (kind 0xfe) of BAR1
-inline constexpr uint64_t kVmZ16Base = 0x4000000000ull;
-inline constexpr uint64_t kVmZ24Base = 0x6000000000ull;
-inline constexpr uint64_t kVmZ32FBase = 0x8000000000ull;
-inline constexpr uint64_t kVmZ32S8Base = 0xa000000000ull;
-// storage kinds of envytools gf100_vm.xml (uncompressed)
-inline constexpr uint32_t kKindPitch = 0x00, kKindZ16 = 0x01, kKindZ24S8 = 0x11, kKindZ32F = 0x7b, kKindZ32S8 = 0xc3,
-                          kKindBlColor = 0xfe;
+using nv::gf100::kKindBlColor;
+using nv::gf100::kKindPitch;
+using nv::gf100::kKindZ16;
+using nv::gf100::kKindZ24S8;
+using nv::gf100::kKindZ32F;
+using nv::gf100::kKindZ32S8;
+using nv::gf100::kVmBlBase;
+using nv::gf100::kVmZ16Base;
+using nv::gf100::kVmZ24Base;
+using nv::gf100::kVmZ32FBase;
+using nv::gf100::kVmZ32S8Base;
 
 inline constexpr uint64_t kUserdSize = 128 * 0x1000;
 
