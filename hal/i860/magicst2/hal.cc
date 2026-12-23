@@ -119,6 +119,8 @@ struct PdevDesc {
 constexpr PdevDesc kPdevs[] = {
     {kRtcBase, 0x80u, 0u, 0u, "oki,msm6242"},
     {0x1c000a00u, 0x10u, 13u, abi::kPlatformMagicst2Scsi, "wdc,wd33c93"},
+    {0x1c000000u, 0x800u, 0u, abi::kPlatformMagicst2Dma, "intel,82380-dma"},
+    {0x18000000u, 0x80000u, 0u, abi::kPlatformMagicst2Dma, "samsung,magicst2-dma-sram"},
     {0x1c000e00u, 0x20u, 14u, abi::kPlatformMagicst2Lan, "intel,82596"},
     {0x00000000u, 0x00800000u, 17u, abi::kPlatformMagicst2Fb, "samsung,magicst2-fb"},
     {0x04000000u, 0x40u, 0u, abi::kPlatformMagicst2Fb, "brooktree,bt459"},

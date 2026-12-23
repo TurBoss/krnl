@@ -79,6 +79,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformMagicst2Lan = 71,  // Samsung MAGIC Station II Intel 82596 Ethernet, mac: from the NVRAM
     kPlatformMagicst2Fb = 72,   // Samsung MAGIC Station II frame memory, Bt459 RAMDAC and TMS34020: compat names the part
     kPlatformMagicst2Kbd = 73,  // Samsung MAGIC Station II i8042: data at +0, status and command at +8, keyboard port only
+    kPlatformMagicst2Dma = 74,  // Samsung MAGIC Station II 82380 DMA registers and DMA buffer SRAM: compat names the part
 };
 
 struct PlatformDevInfo {

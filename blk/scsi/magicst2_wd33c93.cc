@@ -3,11 +3,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/klog.h"
+#include "drivers/magicst2_dma.h"
 #include "scsi/scsi.h"
 #include "usr/usr.h"
 
 // The WD33C93 runs each command as one Select-with-ATN-and-Transfer: selection, IDENTIFY, CDB, data, status
-// and the final message. The data bytes go through the data register in polled mode, without the 82380 DMA.
+// and the final message. The data phase runs by DMA: 82380 channel 1 moves the bytes between the chip and the DMA
+// buffer SRAM, as in the firmware and the Linux driver. Without the controller they go through the data register.
 
 namespace blk::scsi {
 
@@ -30,6 +32,7 @@ constexpr uint8_t kRegCommand = 0x18u;
 constexpr uint8_t kRegData = 0x19u;
 
 constexpr uint8_t kControlPolled = 0x08u; // no DMA, ending disconnect interrupt
+constexpr uint8_t kControlBurst = 0x28u;  // demand mode DMA, ending disconnect interrupt
 constexpr uint8_t kTimeoutPeriod = 0x20u; // selection timeout, as the firmware
 constexpr uint8_t kDestDataIn = 0x40u;
 
@@ -45,11 +48,14 @@ constexpr uint8_t kPhaseStatusReceived = 0x50u;
 
 constexpr uint8_t  kHostId = 7u;
 constexpr uint32_t kCmdTimeoutMs = 10000u;
-constexpr uint32_t kMaxCmdBytes = 65536u;
+constexpr uint32_t kPolledCmdBytes = 65536u;
 
 struct Wd33c93Hba {
     ScsiHba           base;
     volatile uint8_t* mmio = nullptr;
+    magicst2::Dma     dma;
+    uint32_t          dma_bytes = 0; // largest data phase by DMA, 0: polled
+    IrqLine           irq;
 };
 
 inline uint8_t aux(const Wd33c93Hba& d) { return d.mmio[kPortAddr]; }
@@ -111,6 +117,7 @@ bool wd_exec_cdb(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
     if (target >= 8u || target == kHostId || lun > 7u) return false;
     if (buf_len > 0xFFFFFFu || (buf_len > 0u && !buf)) return false;
 
+    const bool dma = buf_len > 0u && buf_len <= d->dma_bytes;
     Deadline limit(ring, kCmdTimeoutMs);
     uint32_t idle = 0;
     while (aux(*d) & kAuxBsy) {
@@ -119,9 +126,13 @@ bool wd_exec_cdb(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
     }
     while (aux(*d) & kAuxInt) (void)reg_rd(*d, kRegStatus);
 
+    if (dma) {
+        if (dir == ScsiDir::kOut) d->dma.to_sram(magicst2::kSramScsi, buf, buf_len);
+        d->dma.start(magicst2::kSramScsi, buf_len, dir == ScsiDir::kOut);
+    }
     reg_wr(*d, kRegOwnId, cdb_len);
     d->mmio[kPortAddr] = kRegControl;
-    d->mmio[kPortData] = kControlPolled;
+    d->mmio[kPortData] = dma ? kControlBurst : kControlPolled;
     d->mmio[kPortData] = kTimeoutPeriod;
     for (uint8_t i = 0; i < cdb_len; ++i) d->mmio[kPortData] = cdb[i];
     reg_wr(*d, kRegTargetLun, lun);
@@ -139,6 +150,11 @@ bool wd_exec_cdb(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
     bool early_status = false, resumed = false, failed = false;
     idle = 0;
     for (;;) {
+        // the chip moves the data by itself; its next interrupt ends the command or reports another phase
+        if (dma && !early_status && !wait_done(ring, &d->irq, kCmdTimeoutMs, [&] { return (aux(*d) & kAuxInt) != 0u; })) {
+            failed = true;
+            break;
+        }
         const uint8_t a = aux(*d);
         if (a & kAuxInt) {
             st = reg_rd(*d, kRegStatus);
@@ -146,6 +162,10 @@ bool wd_exec_cdb(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
             // the target went to the status phase before the count ran out: take the byte, then let the chip finish
             if (!early_status && (st & kStPhaseMask) == kStPhaseStatus) {
                 early_status = true;
+                if (dma) {
+                    d->dma.stop();
+                    reg_wr(*d, kRegControl, kControlPolled);
+                }
                 d->mmio[kPortAddr] = kRegCount;
                 for (int i = 0; i < 3; ++i) d->mmio[kPortData] = 0u;
                 command(*d, kCmdXferInfoByte);
@@ -186,14 +206,27 @@ bool wd_exec_cdb(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun,
         }
     }
 
+    uint32_t left = 0;
+    if (dma) {
+        d->dma.stop();
+        left = d->dma.residue();
+        if (left > buf_len) left = buf_len;
+    }
     if (failed) {
         // nobody answers the selection of an empty ID
         if (st != kStTimeout) {
             usr::KlogLine(ring).s("wd33c93: target ").u(target).s(" status=0x").x(st, 2).s(" left=").u(count_left(*d)).s(", reset");
             (void)wd_reset(ring, *d);
+            // a data phase the controller moved nothing of: the next commands run polled
+            if (dma && st == 0u && left == buf_len) {
+                d->dma_bytes = 0u;
+                d->base.max_cmd_bytes = kPolledCmdBytes;
+                usr::KlogLine(ring).s("wd33c93: no DMA transfer, polled from now on");
+            }
         }
         return false;
     }
+    if (dma && dir == ScsiDir::kIn) d->dma.from_sram(buf, magicst2::kSramScsi, buf_len - left);
     if (!early_status) scsi_status = reg_rd(*d, kRegTargetLun);
     if (out_status) *out_status = scsi_status;
     return scsi_status == kScsiStatusGood;
@@ -222,7 +255,13 @@ BlkDev* probe_magicst2_wd33c93(abi::IoRing& ring, const abi::PlatformDevInfo& de
     d.base.name          = "wd33c93";
     d.base.max_targets   = 8u;
     d.base.host_id       = kHostId;
-    d.base.max_cmd_bytes = kMaxCmdBytes;
+    d.base.max_cmd_bytes = kPolledCmdBytes;
+    if (d.dma.attach(ring, magicst2::kDmaScsi) && d.dma.self_test(magicst2::kSramScsi)) {
+        d.dma_bytes = d.dma.sram_bytes() < magicst2::kSramScsiBytes ? d.dma.sram_bytes() : magicst2::kSramScsiBytes;
+        d.base.max_cmd_bytes = d.dma_bytes;
+        d.irq.claim(ring, dev.irq);
+    }
+    usr::KlogLine(ring).s("wd33c93: ").s(d.dma_bytes ? "DMA through the buffer SRAM" : "polled transfers, no 82380 DMA");
     d.base.exec_cdb      = wd_exec_cdb;
     d.base.release       = wd_release;
     return attach_scsi_adapter(&d.base, ring);
