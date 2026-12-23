@@ -109,6 +109,8 @@ struct Display {
     uint32_t plane_ctl = 0; // the firmware's plane control, restored after a mode set
     uint16_t lat10[8]{};    // SKL memory latencies in 0.1 us, read once
     bool lat_read = false;
+    uint32_t edp_input = 0; // TRANS_DDI_FUNC_CTL_EDP input select of the pipe
+    bool pp_read = false, backlight = false; // the firmware's eDP backlight enable
 };
 
 // BDW watermarks of one primary plane (BDW vol 11 p.183-191)

@@ -149,22 +149,25 @@ bool skl_io_power_on(Device& d, uint32_t port) {
     return true;
 }
 
-// A DPLL for `port` (vol 12 p.130-131): one another DDI runs with the same setup, else a free one, in the order
-// DPLL1, 3, 2; never DPLL0, which clocks cdclk. cfgcr1/2 only for HDMI mode.
+// A DPLL for `port` (vol 12 p.127-131): DPLL0 for eDP at its link rate, else one another DDI runs with the same
+// setup, else a free one, in the order DPLL1, 3, 2. DPLL0 clocks cdclk and is never reprogrammed. cfgcr1/2 only for
+// HDMI mode.
 bool skl_dpll_on(Device& d, uint32_t port, uint32_t ctrl1, uint32_t cfgcr1, uint32_t cfgcr2) {
     const bool hdmi = ctrl1 & ddi::kCtrl1Hdmi;
     uint32_t n = 0;
-    for (uint32_t i = 0; i < 3 && !n; ++i) {
+    const uint32_t dpll0 = d.rd(ddi::kDpllCtrl1) >> ddi::ctrl1_shift(0) & 0x3f;
+    const bool on0 = port == 0 && !hdmi && (dpll0 & 0x3e) == (ctrl1 & 0x3e) && (d.rd(ddi::kSklPllCtl[0]) & ddi::kSklPllEnable);
+    for (uint32_t i = 0; i < 3 && !n && !on0; ++i) {
         const uint32_t c = ddi::kSklDpOrder[i];
         if (!dpll_used(d, c, port)) continue;
         const bool same = (d.rd(ddi::kDpllCtrl1) >> ddi::ctrl1_shift(c) & 0x3f) == ctrl1 &&
                           (!hdmi || (d.rd(ddi::dpll_cfgcr1(c)) == cfgcr1 && d.rd(ddi::dpll_cfgcr2(c)) == cfgcr2));
         if (same && (d.rd(ddi::kSklPllCtl[c]) & ddi::kSklPllEnable)) n = c;
     }
-    for (uint32_t i = 0; i < 3 && !n; ++i)
+    for (uint32_t i = 0; i < 3 && !n && !on0; ++i)
         if (!dpll_used(d, ddi::kSklDpOrder[i], port)) n = ddi::kSklDpOrder[i];
-    if (!n) return d.fail("modeset: no free DPLL");
-    if (!(d.rd(ddi::kSklPllCtl[n]) & ddi::kSklPllEnable) || !dpll_used(d, n, port)) {
+    if (!n && !on0) return d.fail("modeset: no free DPLL");
+    if (n && (!(d.rd(ddi::kSklPllCtl[n]) & ddi::kSklPllEnable) || !dpll_used(d, n, port))) {
         d.rmw(ddi::kSklPllCtl[n], ddi::kSklPllEnable, 0); // reprogrammed only while off
         d.rmw(ddi::kDpllCtrl1, 0x3fu << ddi::ctrl1_shift(n), ctrl1 << ddi::ctrl1_shift(n));
         (void)d.rd(ddi::kDpllCtrl1);

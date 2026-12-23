@@ -623,8 +623,8 @@ struct BdwFw {
         m.logging = true;
     }
     // index of the first logged write of v & mask to r, or the log size
-    size_t at(uint32_t r, uint32_t mask, uint32_t v) const {
-        for (size_t i = 0; i < m.log.size(); ++i)
+    size_t at(uint32_t r, uint32_t mask, uint32_t v, size_t from = 0) const {
+        for (size_t i = from; i < m.log.size(); ++i)
             if (m.log[i].first == r && (m.log[i].second & mask) == v) return i;
         return m.log.size();
     }
@@ -779,8 +779,8 @@ struct SklFw {
         CHECK(modes::edid_parse(d.disp.edid.data(), d.disp.edid.size(), d.disp.info));
         m.logging = true;
     }
-    size_t at(uint32_t r, uint32_t mask, uint32_t v) const {
-        for (size_t i = 0; i < m.log.size(); ++i)
+    size_t at(uint32_t r, uint32_t mask, uint32_t v, size_t from = 0) const {
+        for (size_t i = from; i < m.log.size(); ++i)
             if (m.log[i].first == r && (m.log[i].second & mask) == v) return i;
         return m.log.size();
     }
@@ -877,6 +877,93 @@ void test_skl_dp() {
     if (g_card.errors != errors) printf("modeset: KBL DP failed\n");
 }
 
+// The firmware's eDP panel: on with the backlight, its delays T3 21 ms, T8 and T9 5 ms, T10 50 ms, T12 500 ms
+void edp_panel() {
+    Model::at(reg::kPpControl) = reg::kPpOn | 1u << 1 | reg::kPpBacklight, Model::at(reg::kPpStatus) = reg::kPpStatusOn;
+    Model::at(reg::kPpOnDelays) = 210u << 16 | 50, Model::at(reg::kPpOffDelays) = 500u << 16 | 50;
+    Model::at(reg::kPpDivisor) = 0x4af00u << 8 | 6;
+}
+
+// Panel power and backlight around the mode set (BDW vol 11 p.102-105, SKL vol 12 p.111-113), given the log
+template <class F> void check_edp_panel(F& f) {
+    const size_t bl_off = f.at(reg::kPpControl, reg::kPpBacklight, 0), plane_off = f.at(reg::kPlaneCtl, ~0u, 0);
+    const size_t buf_off = f.at(intel::ddi::buf_ctl(0), intel::ddi::kBufEnable, 0), pp_off = f.at(reg::kPpControl, reg::kPpOn, 0);
+    const size_t pp_on = f.at(reg::kPpControl, reg::kPpOn, reg::kPpOn, pp_off), buf_on = f.at(intel::ddi::buf_ctl(0), intel::ddi::kBufEnable, intel::ddi::kBufEnable);
+    const size_t trans_on = f.at(reg::kPipeConf + reg::kTransEdp, reg::kTransEnable, reg::kTransEnable);
+    const size_t bl_on = f.at(reg::kPpControl, reg::kPpBacklight, reg::kPpBacklight, pp_on);
+    CHECK(bl_off < plane_off && plane_off < buf_off && buf_off < pp_off && pp_off < pp_on && pp_on < buf_on);
+    CHECK(buf_on < trans_on && trans_on < bl_on && bl_on < f.m.log.size());
+    CHECK((Model::at(reg::kPpControl) & (reg::kPpOn | 1u << 1 | reg::kPpBacklight)) == (reg::kPpOn | 1u << 1 | reg::kPpBacklight));
+    for (uint32_t t = 0; t < 16; ++t) CHECK(f.at(intel::ddi::trans_clk_sel(t), 0, 0) == f.m.log.size()); // EDP takes DDI A
+    CHECK((Model::at(reg::kPipeConf + reg::kTransEdp) & reg::kTransState) && f.d.disp.timing.clock);
+}
+
+// BDW eDP on DDI A, transcoder EDP from pipe A: x2 without the lane capability, no EQ at 1.62 GHz, so 2 lanes at
+// 2.7 GHz; DP_TP_CTL stays in pattern 1 until TRANS_CONF (vol 11 p.103 step 5k)
+void test_bdw_edp() {
+    namespace ddi = intel::ddi;
+    const uint32_t errors = g_card.errors;
+    BdwFw f(0, reg::kDdiModeDpSst, make_edid_modes({k1080, k720}, false));
+    Model::at(reg::kDdiFuncCtl) = 0, Model::at(reg::kPipeConf) = 0;
+    Model::at(reg::kDdiFuncCtlEdp) = reg::kDdiFuncEnable | reg::kDdiModeDpSst << reg::kDdiModeShift | ddi::port_width(4);
+    Model::at(reg::kPipeConf + reg::kTransEdp) = reg::kTransEnable | reg::kTransState;
+    Model::at(ddi::buf_ctl(0)) = ddi::kBufEnable;
+    edp_panel();
+    DpSink& s = f.m.sinks.dp[0x64010] = dp_sink(0x12, 0x0a, 4, {});
+    s.want_vs = 1, s.fail_rate = 162000;
+    f.d.disp.trans = reg::kTransEdp, f.d.disp.aux = {0x64010, ddi::aux_send(450000)};
+    for (const auto& [a, v] : s.dpcd) f.d.disp.dpcd[a] = v;
+    CHECK(ddi_max_clock(f.d) == 270000 * 2 / 3);
+    const modes::ModeTiming t = timing(k1080);
+    g_card.step = 10;
+    CHECK(ddi_modeset(f.d, t));
+    g_card.step = 0;
+    check_edp_panel(f);
+    CHECK(s.trained && f.d.disp.link.rate == 270000 && f.d.disp.link.lanes == 2 && Model::at(ddi::port_clk_sel(0)) == ddi::kClkLcpll1350);
+    CHECK(Model::at(reg::kDdiFuncCtlEdp) == (ddi::kFuncEnable | ddi::kModeDpSst << 24 | 3u << 16 | ddi::port_width(2)));
+    CHECK(Model::at(reg::kHtotal + reg::kTransEdp) == (uint32_t(t.htotal - 1) << 16 | (t.hdisplay - 1)));
+    const size_t trans_on = f.at(reg::kPipeConf + reg::kTransEdp, reg::kTransEnable, reg::kTransEnable);
+    CHECK(trans_on < f.at(ddi::dp_tp_ctl(0), ddi::kTpPatMask, ddi::kTpNormal) && (Model::at(ddi::dp_tp_ctl(0)) & ddi::kTpPatMask) == ddi::kTpNormal);
+    if (g_card.errors != errors) printf("modeset: BDW eDP failed\n");
+}
+
+// SKL eDP on DDI A from pipe A: power well 1 only; 1.62 GHz fails on DPLL3 (DPLL1 runs DDI D), then DPLL0 at its
+// 2.7 GHz link rate, unchanged
+void test_skl_edp() {
+    namespace ddi = intel::ddi;
+    const uint32_t errors = g_card.errors;
+    SklFw f(Platform::kSkl, 0x1916, 0, reg::kDdiModeDpSst, make_edid_modes({k1080, k720}, false), 675 * 2);
+    Model::at(reg::kDdiFuncCtl) = 0, Model::at(reg::kPipeConf) = 0;
+    Model::at(reg::kDdiFuncCtlEdp) = reg::kDdiFuncEnable | reg::kDdiModeDpSst << reg::kDdiModeShift | ddi::port_width(4);
+    Model::at(reg::kPipeConf + reg::kTransEdp) = reg::kTransEnable | reg::kTransState;
+    Model::at(ddi::kDpllCtrl1) |= (ddi::kCtrl1Override | 1u << 1) << ddi::ctrl1_shift(0);
+    Model::at(ddi::kDpllCtrl2) = (Model::at(ddi::kDpllCtrl2) & ~ddi::ctrl2_mask(0)) | ddi::ctrl2_map(0, 0);
+    Model::at(ddi::kSklPllCtl[0]) = ddi::kSklPllEnable;
+    Model::at(ddi::kSklPllCtl[2]) = 0; // the fixture's DPLL2 belongs to no port here
+    Model::at(ddi::buf_ctl(0)) = ddi::kBufEnable | ddi::kBufLaneCapA;
+    edp_panel();
+    DpSink& s = f.m.sinks.dp[0x64010] = dp_sink(0x12, 0x0a, 4, {});
+    s.want_vs = 1, s.fail_rate = 162000;
+    f.d.disp.trans = reg::kTransEdp, f.d.disp.aux = {0x64010, reg::kAuxSendGen9};
+    for (const auto& [a, v] : s.dpcd) f.d.disp.dpcd[a] = v;
+    CHECK(ddi_max_clock(f.d) == 360000);
+    const modes::ModeTiming t = timing(k1080);
+    g_card.step = 10;
+    CHECK(ddi_modeset(f.d, t));
+    g_card.step = 0;
+    check_edp_panel(f);
+    CHECK(s.trained && f.d.disp.link.rate == 270000 && f.d.disp.link.lanes == 2);
+    CHECK((Model::at(ddi::kDpllCtrl2) & (ddi::ctrl2_mask(0) | ddi::ctrl2_off(0))) == ddi::ctrl2_map(0, 0));
+    CHECK(f.at(ddi::kSklPllCtl[0], 0, 0) == f.m.log.size() && (Model::at(ddi::kSklPllCtl[0]) >> 31)); // DPLL0 untouched
+    CHECK(f.at(ddi::kSklPllCtl[3], ddi::kSklPllEnable, ddi::kSklPllEnable) < f.m.log.size() && !(Model::at(ddi::kSklPllCtl[3]) >> 31));
+    CHECK(f.at(reg::kPwrWellCtl2, reg::kPw2Req, reg::kPw2Req) == f.m.log.size() && (Model::at(reg::kPwrWellCtl2) & reg::io_power_req(0)));
+    CHECK((Model::at(ddi::buf_ctl(0)) & ddi::kBufLaneCapA) && Model::at(reg::kDdiFuncCtlEdp) == (ddi::kFuncEnable | ddi::kModeDpSst << 24 | 3u << 16 | ddi::port_width(2)));
+    // SKL: normal before the transcoder (vol 12 p.112 step 5g)
+    CHECK(f.at(ddi::dp_tp_ctl(0), ddi::kTpPatMask, ddi::kTpNormal) < f.at(reg::kPipeConf + reg::kTransEdp, reg::kTransEnable, reg::kTransEnable));
+    CHECK(Model::at(ddi::buf_trans(0, 0)) == ddi::kSklDpU.e[0].dw0); // SKL U
+    if (g_card.errors != errors) printf("modeset: SKL eDP failed\n");
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     test_ids();
@@ -895,6 +982,8 @@ int main() {
     test_skl_tmds(true);
     test_skl_tmds(false);
     test_skl_dp();
+    test_bdw_edp();
+    test_skl_edp();
     test_gpu(Platform::kBdw, 0x1616);
     test_gpu(Platform::kChv, 0x22b0);
     test_gpu(Platform::kSkl, 0x1912);

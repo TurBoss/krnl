@@ -31,6 +31,13 @@ uint32_t wm_method2(const modes::ModeTiming& m, uint32_t lat10) {
 }
 
 bool is_dp(const Display& s) { return s.mode == reg::kDdiModeDpSst; }
+bool is_edp(const Display& s) { return s.trans == reg::kTransEdp; }
+
+// DDI A runs x4 only with DDI_BUF_CTL DDIA Lane Capability Control set, else x2 beside DDI E (BDW vol 11 p.97)
+uint32_t max_lanes(const Device& d) {
+    const uint32_t sink = d.disp.dpcd[2] & 0x1f, port = d.disp.port || (d.rd(ddi::buf_ctl(0)) & ddi::kBufLaneCapA) ? 4 : 2;
+    return sink < port ? sink : port;
+}
 
 // Watermarks of either generation, and the SKL display buffer of the plane
 struct ModeWm {
@@ -44,8 +51,9 @@ uint32_t cdclk_khz(const Device& d) {
     return d.gen9() ? ddi::skl_cdclk_khz(d.rd(reg::kCdclkCtl)) : ddi::bdw_cdclk_khz(d.rd(ddi::kLcpllCtl));
 }
 
-uint32_t port_limit(const Display& s) {
-    if (is_dp(s)) return (s.dpcd[1] * 27000u < 540000 ? s.dpcd[1] * 27000u : 540000) * (s.dpcd[2] & 0x1f) / 3; // 24 bpp
+uint32_t port_limit(const Device& d) {
+    const Display& s = d.disp;
+    if (is_dp(s)) return (s.dpcd[1] * 27000u < 540000 ? s.dpcd[1] * 27000u : 540000) * max_lanes(d) / 3; // 24 bpp
     return s.info.hdmi ? kHdmiMaxKhz : kDviMaxKhz;
 }
 
@@ -53,7 +61,7 @@ uint32_t port_limit(const Display& s) {
 bool other_pipes(const Device& d) {
     for (uint32_t t = 0; t < 3; ++t)
         if (t * reg::kPipeStride != d.disp.trans && (d.rd(reg::kPipeConf + t * reg::kPipeStride) & reg::kTransEnable)) return true;
-    return d.rd(reg::kPipeConf + reg::kTransEdp) & reg::kTransEnable;
+    return d.disp.trans != reg::kTransEdp && (d.rd(reg::kPipeConf + reg::kTransEdp) & reg::kTransEnable);
 }
 
 void lp_off(const Device& d) {
@@ -61,9 +69,9 @@ void lp_off(const Device& d) {
 }
 
 // The lowest DP link rate and lane count with the bandwidth, from start_rate up (DPCD max rate and lanes)
-bool dp_pick(Display& s, const modes::ModeTiming& m, uint32_t start_rate) {
+bool dp_pick(Display& s, const modes::ModeTiming& m, uint32_t start_rate, uint32_t sink_lanes) {
     static constexpr uint32_t kRates[] = {162000, 270000, 540000};
-    const uint32_t sink_max = s.dpcd[1] * 27000u, sink_lanes = s.dpcd[2] & 0x1f;
+    const uint32_t sink_max = s.dpcd[1] * 27000u;
     for (uint32_t rate : kRates) {
         if (rate < start_rate || rate > sink_max) continue;
         for (uint32_t lanes = 1; lanes <= sink_lanes && lanes <= 4; lanes <<= 1)
@@ -84,6 +92,35 @@ bool power_well_on(const Device& d) {
     return d.wait(reg::kPwrWellCtl2, reg::kPwrWellState, reg::kPwrWellState, 20);
 }
 
+// eDP panel power (BDW vol 11 p.102 step 2, SKL vol 12 p.111 step 2) by the PCH sequencer with the firmware's delays;
+// the wait allows the power cycle delay T12 and T3 plus 100 ms
+bool panel_on(const Device& d) {
+    if ((d.rd(reg::kPpControl) & reg::kPpOn) && (d.rd(reg::kPpStatus) & (reg::kPpStatusOn | reg::kPpSeqMask)) == reg::kPpStatusOn)
+        return true;
+    const uint32_t us = (d.rd(reg::kPpDivisor) & 0x1f) * 100000 + (d.rd(reg::kPpOnDelays) >> 16 & 0x1fff) * 100 + 100000;
+    d.rmw(reg::kPpControl, 0, reg::kPpOn);
+    return d.wait(reg::kPpStatus, reg::kPpStatusOn | reg::kPpSeqMask, reg::kPpStatusOn, us);
+}
+
+// Backlight off, T9, then panel power off; the sequencer holds the next power up for T12
+void panel_off(const Device& d) {
+    if (d.rd(reg::kPpControl) & reg::kPpBacklight) {
+        d.rmw(reg::kPpControl, reg::kPpBacklight, 0);
+        d.delay_us((d.rd(reg::kPpOffDelays) & 0x1fff) * 100);
+    }
+    const uint32_t us = (d.rd(reg::kPpOffDelays) >> 16 & 0x1fff) * 100 + 100000;
+    d.rmw(reg::kPpControl, reg::kPpOn, 0);
+    if (!d.wait_for([&] { const uint32_t st = d.rd(reg::kPpStatus); return !(st & reg::kPpStatusOn) && (st & reg::kPpSeqMask) != reg::kPpSeqDown; }, us))
+        d.log("modeset: panel power did not go off");
+}
+
+// Backlight after T8 of valid video (BDW step 5l, SKL step 6k), if the firmware had it on
+void backlight_on(const Device& d) {
+    if (!d.disp.backlight) return;
+    d.delay_us((d.rd(reg::kPpOnDelays) & 0x1fff) * 100);
+    d.rmw(reg::kPpControl, 0, reg::kPpBacklight);
+}
+
 bool clock_used(const Device& d, uint32_t clk) {
     for (uint32_t p = 0; p < 5; ++p)
         if (p != d.disp.port && (d.rd(ddi::port_clk_sel(p)) & ddi::kClkNone) == clk) return true;
@@ -94,6 +131,7 @@ bool clock_used(const Device& d, uint32_t clk) {
 // off unless another port uses it. The power wells stay on.
 void disable(Device& d) {
     const Display& s = d.disp;
+    if (is_edp(s) && (d.rd(reg::kPpControl) & reg::kPpBacklight)) d.rmw(reg::kPpControl, reg::kPpBacklight, 0);
     d.wr(reg::kPlaneCtl + s.pipe, 0);
     d.wr(reg::kPlaneSurf + s.pipe, d.rd(reg::kPlaneSurf + s.pipe));
     d.rmw(reg::kPipeConf + s.trans, reg::kTransEnable, 0);
@@ -108,11 +146,12 @@ void disable(Device& d) {
         d.wr(reg::kPfCtl + pf, 0);
         d.wr(reg::kPfWinSize + pf, 0);
     }
-    d.wr(ddi::trans_clk_sel(s.trans / reg::kPipeStride), ddi::kTransClkNone);
+    if (!is_edp(s)) d.wr(ddi::trans_clk_sel(s.trans / reg::kPipeStride), ddi::kTransClkNone); // EDP always takes DDI A
     const uint32_t buf = d.rd(ddi::buf_ctl(s.port));
     d.wr(ddi::buf_ctl(s.port), buf & ~ddi::kBufEnable);
     d.rmw(ddi::dp_tp_ctl(s.port), ddi::kTpEnable, 0);
     if (buf & ddi::kBufEnable) (void)d.wait(ddi::buf_ctl(s.port), ddi::kBufIdle, ddi::kBufIdle, 100);
+    if (is_edp(s)) panel_off(d);
     if (d.gen9()) return skl_dpll_off(d, s.port);
     const uint32_t clk = d.rd(ddi::port_clk_sel(s.port)) & ddi::kClkNone;
     d.wr(ddi::port_clk_sel(s.port), ddi::kClkNone);
@@ -139,7 +178,7 @@ void timings(Device& d, const modes::ModeTiming& m, const ModeWm& wm) {
 }
 
 uint32_t func_ctl(const Display& s, const modes::ModeTiming& m, uint32_t mode) {
-    uint32_t v = ddi::kFuncEnable | s.port << ddi::kFuncPortShift | mode << ddi::kFuncModeShift | ddi::kFuncBpc8;
+    uint32_t v = ddi::kFuncEnable | s.port << ddi::kFuncPortShift | mode << ddi::kFuncModeShift | ddi::kFuncBpc8 | s.edp_input;
     if (m.flags & modes::kModePVSync) v |= ddi::kFuncVsyncHigh;
     if (m.flags & modes::kModePHSync) v |= ddi::kFuncHsyncHigh;
     return mode == ddi::kModeDpSst ? v | ddi::port_width(s.link.lanes) : v;
@@ -207,12 +246,13 @@ bool dp_clock(Device& d, uint32_t rate) {
 // DP enable sequence (BDW vol 11 p.102-103, SKL vol 12 p.111-112): port clock, training, then the transcoder
 bool enable_dp(Device& d, const modes::ModeTiming& m, const ModeWm& wm, uint32_t buf_keep) {
     Display& s = d.disp;
+    if (is_edp(s) && !panel_on(d)) return d.fail("modeset: eDP panel power did not come on");
     if (!dp_clock(d, s.link.rate)) return false;
     load_trans(d, false);
     ddi::DpPort<Device> port{d, s.port, buf_keep};
     port.edp_late_normal = !d.gen9();
     if (!intel::dp_link_train(d, s.aux, s.link, port)) return false;
-    d.wr(ddi::trans_clk_sel(s.trans / reg::kPipeStride), ddi::trans_clk(s.port));
+    if (!is_edp(s)) d.wr(ddi::trans_clk_sel(s.trans / reg::kPipeStride), ddi::trans_clk(s.port));
     timings(d, m, wm);
     intel::DpMn mn;
     intel::dp_m_n(m.clock, 24, s.link.lanes, s.link.rate, mn);
@@ -222,6 +262,8 @@ bool enable_dp(Device& d, const modes::ModeTiming& m, const ModeWm& wm, uint32_t
     d.wr(reg::kLinkN1 + s.trans, mn.link_n);
     d.wr(ddi::kFuncCtl + s.trans, func_ctl(s, m, ddi::kModeDpSst));
     trans_on(d);
+    if (is_edp(s) && port.edp_late_normal) d.rmw(ddi::dp_tp_ctl(0), ddi::kTpPatMask, ddi::kTpNormal); // BDW step 5k
+    if (is_edp(s)) backlight_on(d);
     return true;
 }
 
@@ -257,9 +299,9 @@ uint32_t ddi_max_clock(const Device& d) {
     const Display& s = d.disp;
     const Platform p = d.chip.platform;
     if (p != Platform::kBdw && p != Platform::kSkl && p != Platform::kKbl && p != Platform::kCfl) return 0;
-    if (!s.port || s.port > 3 || s.trans == reg::kTransEdp || !s.info.valid) return 0;
+    if (!s.info.valid || (is_edp(s) ? s.port != 0 : !s.port || s.port > 3)) return 0;
     if (is_dp(s) ? !s.aux.ctl : !s.info.digital) return 0;
-    const uint32_t cdclk = cdclk_khz(d), port = port_limit(s); // pipe ratio 1 (BDW vol 11 p.110, SKL vol 12 p.121)
+    const uint32_t cdclk = cdclk_khz(d), port = port_limit(d); // pipe ratio 1 (BDW vol 11 p.110, SKL vol 12 p.121)
     return port < cdclk ? port : cdclk;
 }
 
@@ -292,13 +334,17 @@ bool ddi_modeset(Device& d, const modes::ModeTiming& m) {
             return d.fail("modeset: primary watermark above the WM_PIPE maximum");
     }
     if (!s.plane_ctl) s.plane_ctl = d.rd(reg::kPlaneCtl + s.pipe);
-    const uint32_t buf_keep = d.rd(ddi::buf_ctl(s.port)) & 1u << 16; // port reversal as the firmware set it
-    if (d.gen9() ? !skl_power_on(d) : !power_well_on(d)) return d.fail("modeset: display power well did not enable");
+    // port reversal and the DDI A lane capability as the firmware set them; EDP input and backlight once
+    const uint32_t buf_keep = d.rd(ddi::buf_ctl(s.port)) & (1u << 16 | (s.port ? 0 : ddi::kBufLaneCapA));
+    if (is_edp(s) && !s.pp_read) s.backlight = d.rd(reg::kPpControl) & reg::kPpBacklight, s.pp_read = true;
+    s.edp_input = is_edp(s) ? d.rd(reg::kDdiFuncCtlEdp) & 7u << 12 : 0;
+    const bool pw2 = !is_edp(s) || s.pipe; // SKL pipe A, transcoder EDP and DDI A are in power well 1
+    if (d.gen9() ? pw2 && !skl_power_on(d) : !power_well_on(d)) return d.fail("modeset: display power well did not enable");
     if (!d.gen9()) lp_off(d);
     disable(d);
     bool ok = false;
     if (is_dp(s)) {
-        for (uint32_t start = 0; !ok && dp_pick(s, m, start); start = s.link.rate + 1)
+        for (uint32_t start = 0; !ok && dp_pick(s, m, start, max_lanes(d)); start = s.link.rate + 1)
             if (!(ok = enable_dp(d, m, wm, buf_keep))) disable(d);
     } else if (!(ok = enable_tmds(d, m, wm, buf_keep))) {
         disable(d);

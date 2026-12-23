@@ -98,6 +98,7 @@ struct Model {
         for (uint32_t n = 0; n < 4; ++n) // SKL DPLL lock follows its enable
             if (r == intel::ddi::kSklPllCtl[n])
                 at(intel::ddi::kDpllStatus) = (at(intel::ddi::kDpllStatus) & ~intel::ddi::dpll_lock(n)) | (v >> 31 ? intel::ddi::dpll_lock(n) : 0);
+        if (r == reg::kPpControl) at(reg::kPpStatus) = v & reg::kPpOn ? reg::kPpStatusOn : 0; // the sequencer at once
         if (r == reg::kPcodeData1) CHECK(v == 0), data1_set = true; // the high operand, never a command
         if (r == reg::kPcodeMailbox && (v & reg::kPcodeBusy)) pcode(v & 0xff);
         if (r >= 0x64000 && r < 0x64500 && (r & 0xff) == 0) at(r) = (v & ~(1u << 7)) | (v & 1u << 31 ? 0 : 1u << 7);
