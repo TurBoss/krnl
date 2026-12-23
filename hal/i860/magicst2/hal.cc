@@ -110,7 +110,21 @@ hal::BootClock g_boot_clock;
 hal::MemRegion g_mem_regions[8];
 uint32_t g_mem_region_count = 0;
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
-hal::PlatformDevice g_platform_devs[8];
+struct PdevDesc {
+    uint32_t phys, size;
+    hal::IrqId irq;
+    uint32_t kind;
+    const char* compat;
+};
+constexpr PdevDesc kPdevs[] = {
+    {kRtcBase, 0x80u, 0u, 0u, "oki,msm6242"},
+    {0x1c000a00u, 0x10u, 13u, abi::kPlatformMagicst2Scsi, "wdc,wd33c93"},
+    {0x1c000e00u, 0x20u, 14u, abi::kPlatformMagicst2Lan, "intel,82596"},
+    {0x00000000u, 0x00800000u, 17u, abi::kPlatformMagicst2Fb, "samsung,magicst2-fb"},
+    {0x04000000u, 0x40u, 0u, abi::kPlatformMagicst2Fb, "brooktree,bt459"},
+    {0x08000000u, 0x80u, 0u, abi::kPlatformMagicst2Fb, "ti,tms34020"},
+};
+hal::PlatformDevice g_platform_devs[sizeof(kPdevs) / sizeof(kPdevs[0])];
 uint32_t g_platform_dev_count = 0;
 uint32_t g_early_bump = 0;
 
@@ -852,16 +866,18 @@ const char* cpu_start(hal::CpuId, void (*)(hal::CpuId)) { return "unsupported"; 
 void ipi_send(hal::CpuId) {}
 void cpu_idle() {}
 
-hal::PlatformDevice* add_pdev(uint32_t phys, uint32_t size, hal::IrqId irq, uint32_t kind, const char* compat) {
-    if (g_platform_dev_count >= sizeof(g_platform_devs) / sizeof(g_platform_devs[0])) return nullptr;
-    hal::PlatformDevice& dev = g_platform_devs[g_platform_dev_count++];
-    dev = hal::PlatformDevice{};
-    dev.phys = phys;
-    dev.size = size;
-    dev.irq = irq;
-    dev.kind = kind;
-    for (size_t i = 0; compat[i] && i + 1u < sizeof(dev.compat); ++i) dev.compat[i] = compat[i];
-    return &dev;
+void add_platform_devs() {
+    for (const PdevDesc& d : kPdevs) {
+        hal::PlatformDevice& dev = g_platform_devs[g_platform_dev_count++];
+        dev = hal::PlatformDevice{};
+        dev.phys = d.phys;
+        dev.size = d.size;
+        dev.irq = d.irq;
+        dev.kind = d.kind;
+        for (size_t i = 0; d.compat[i] && i + 1u < sizeof(dev.compat); ++i) dev.compat[i] = d.compat[i];
+        if (d.kind == abi::kPlatformMagicst2Lan)
+            for (uint32_t i = 0; i < sizeof(dev.mac); ++i) dev.mac[i] = io_r8(kNvramMac + i * 8u);
+    }
 }
 
 } // namespace
@@ -904,13 +920,7 @@ I860Frame* i860_trap_dispatch(I860Frame* f) {
     pic_init();
     timer_init();
 
-    add_pdev(kRtcBase, 0x80u, 0u, 0u, "oki,msm6242");
-    add_pdev(0x1c000a00u, 0x10u, 13u, abi::kPlatformMagicst2Scsi, "wdc,wd33c93");
-    if (hal::PlatformDevice* lan = add_pdev(0x1c000e00u, 0x20u, 14u, abi::kPlatformMagicst2Lan, "intel,82596"))
-        for (uint32_t i = 0; i < sizeof(lan->mac); ++i) lan->mac[i] = io_r8(kNvramMac + i * 8u);
-    add_pdev(0x00000000u, 0x00800000u, 17u, abi::kPlatformMagicst2Fb, "samsung,magicst2-fb");
-    add_pdev(0x04000000u, 0x40u, 0u, abi::kPlatformMagicst2Fb, "brooktree,bt459");
-    add_pdev(0x08000000u, 0x80u, 0u, abi::kPlatformMagicst2Fb, "ti,tms34020");
+    add_platform_devs();
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
