@@ -1077,7 +1077,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (!buf) {
                     reply_code = abi::kErrInval;
                 } else if (msg.fid == kNodeRootDir) {
-                    static constexpr char kList[] = "session\nstatus\n";
+                    static constexpr char kList[] = "session\0status";
                     reply_code = static_cast<int32_t>(usr::read_slice(kList, sizeof(kList) - 1, msg.file_offset, buf + msg.shm_offset, msg.len));
                 } else if (msg.fid == kNodeStatus) {
                     const size_t n = wm.format_status(status_buf, sizeof(status_buf));

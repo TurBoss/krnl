@@ -935,11 +935,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (msg.shm_id == 0 || !shm || !buf) {
                 reply_code = abi::kErrInval;
             } else if (node == kNodeRootDir) {
-                static constexpr char kRootList[] = "hci0/\n";
+                static constexpr char kRootList[] = "hci0/";
                 reply_code = static_cast<int32_t>(
                     usr::read_slice(kRootList, sizeof(kRootList) - 1, msg.file_offset, buf, msg.len));
             } else if (node == kNodeHciDir) {
-                static constexpr char kHciList[] = "audio\nctl\ndevices\nscan\nstatus\n";
+                static constexpr char kHciList[] = "audio\0ctl\0devices\0scan\0status";
                 reply_code = static_cast<int32_t>(
                     usr::read_slice(kHciList, sizeof(kHciList) - 1, msg.file_offset, buf, msg.len));
             } else if (node == kNodeStatus) {

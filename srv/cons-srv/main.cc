@@ -7,6 +7,7 @@
 #include "abi/tty.h"
 #include "common/memops.h"
 #include "common/ring_client.h"
+#include "common/open_files.h"
 #include "common/terminal_input.h"
 #include "usr/usr.h"
 #include "hw/uart16550.h"
@@ -546,7 +547,8 @@ int32_t tty_control(Terminal& tty, LineQueue& input, const abi::IpcMsg& msg, cha
     }
 }
 
-// Pseudo-terminals at /dev/pts/N/{master,slave,ctl}; "ptmx" allocates one and returns its ctl.
+// Pseudo-terminals at /dev/pts/N/{master,slave,ctl}; "ptmx" allocates one and returns its ctl. Fids above kDirFid
+// are open directories.
 class PtyTable {
 public:
     void init(abi::IoRing& ring) {
@@ -583,7 +585,7 @@ public:
         report();
         if (!parked) {
             auto reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, status, 103);
-            if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen) && static_cast<int32_t>(status) > 0 &&
+            if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen) && static_cast<int32_t>(status) > 0 && status <= kDirFid &&
                 (status - 1u) % 3u == kSlave) {
                 reply.aux[0] = abi::kReplyTerminal;
                 reply.aux[1] = ptys_[(status - 1u) / 3u]->generation;
@@ -598,13 +600,15 @@ private:
 
     uint32_t handle(const abi::IpcMsg& msg, char* client_page, bool& parked, uint32_t& resize_pid) {
         const uint32_t status = answer(msg, client_page, parked, resize_pid);
-        if (!usr::msg_nonblock(msg) || msg.len == 0) return status;
+        if (!usr::msg_nonblock(msg) || msg.len == 0 || msg.fid > kDirFid) return status;
         const bool nothing = status == 0 && msg.op == static_cast<uint32_t>(abi::OpCode::kRead) && (msg.fid - 1u) % 3u == kMaster;
         return nothing || status == static_cast<uint32_t>(abi::kErrAgain) ? static_cast<uint32_t>(abi::kErrWouldBlock) : status;
     }
 
     uint32_t answer(const abi::IpcMsg& msg, char* client_page, bool& parked, uint32_t& resize_pid) {
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kOpen)) return open(msg);
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) return stat(msg);
+        if (msg.fid > kDirFid) return directory(msg, client_page);
         if (msg.fid == 0) return static_cast<uint32_t>(abi::kErrBadFd);
         const uint32_t idx = (msg.fid - 1u) / 3u, role = (msg.fid - 1u) % 3u;
         if (idx >= ptys_.size() || !ptys_[idx]->used) return static_cast<uint32_t>(abi::kErrBadFd);
@@ -657,9 +661,18 @@ private:
         return got;
     }
 
+    static constexpr uint32_t kDirFid = 0x40000000u;
     static constexpr uint32_t kReserved = 2; // pts 0 and 1 are fixed for the self-tests
     static constexpr uint32_t kMaster = 0, kSlave = 1, kCtl = 2;
     static constexpr uint32_t kInputLimit = 64u * 1024u, kOutputLimit = 1024u * 1024u;
+
+    static constexpr uint32_t kAll = UINT32_MAX;
+    struct OpenDir {
+        bool used = false;
+        uint32_t idx = kAll;
+        uint32_t at = 0; // read up to here
+    };
+    usr::OpenFiles<OpenDir> dirs_;
 
     struct Pty {
         LineQueue m2s{kInputLimit};
@@ -708,6 +721,72 @@ private:
         signal(p.fg_pid, abi::kSigHup);
     }
 
+    // Whether a request names /dev/pts (idx is kAll) or the directory of a terminal
+    bool find_directory(const abi::IpcMsg& msg, uint32_t& idx) const {
+        const char* const path = msg.data;
+        size_t len = msg.len < sizeof(msg.data) ? msg.len : sizeof(msg.data), pos = 0;
+        while (len > 0 && (path[len - 1] == '/' || path[len - 1] == '\0')) --len;
+        idx = kAll;
+        if (len == 0 || (len == 1 && path[0] == '.')) return true;
+        idx = 0;
+        while (pos < len && path[pos] >= '0' && path[pos] <= '9' && idx < 0x1000000u) idx = idx * 10u + static_cast<uint32_t>(path[pos++] - '0');
+        return pos == len && idx < ptys_.size() && ptys_[idx]->used;
+    }
+
+    // Reads and closes an open directory. As with a terminal, the kernel passes no position.
+    uint32_t directory(const abi::IpcMsg& msg, char* client_page) {
+        const uint32_t fid = msg.fid - kDirFid;
+        if (!dirs_.open(fid)) return static_cast<uint32_t>(abi::kErrBadFd);
+        if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
+            dirs_.close(fid);
+            return abi::kErrOk;
+        }
+        if (msg.op != static_cast<uint32_t>(abi::OpCode::kRead)) return static_cast<uint32_t>(abi::kErrNotImpl);
+        if (!client_page) return static_cast<uint32_t>(abi::kErrInval);
+        OpenDir& dir = dirs_[fid - 1u];
+        const int32_t n = dirs_.read_dir(fid, dir.at, client_page + msg.shm_offset, msg.len, [&](usr::DirText& out) {
+            if (dir.idx != kAll) {
+                static constexpr const char* kNames[] = {"master", "slave", "ctl"};
+                for (const char* name : kNames) out.add(name, usr::cstr_len(name), false);
+                return abi::kErrOk;
+            }
+            out.add("ptmx", 4, false);
+            for (size_t i = 0; i < ptys_.size(); ++i) {
+                char name[12];
+                if (ptys_[i]->used) out.add(name, usr::fmt_buf(name, "%u", static_cast<unsigned>(i)), true);
+            }
+            return abi::kErrOk;
+        });
+        if (n > 0) dir.at += static_cast<uint32_t>(n);
+        return static_cast<uint32_t>(n);
+    }
+
+    uint32_t stat(const abi::IpcMsg& msg) const {
+        uint32_t idx, role;
+        if (msg.fid > kDirFid || (msg.fid == 0 && find_directory(msg, idx))) return 2u << 28;
+        if (msg.fid) return (msg.fid - 1u) / 3u < ptys_.size() ? 4u << 28 : static_cast<uint32_t>(abi::kErrBadFd);
+        return is_name(msg, 0, "ptmx") || find(msg, idx, role) ? 4u << 28 : static_cast<uint32_t>(abi::kErrNoEnt);
+    }
+
+    static bool is_name(const abi::IpcMsg& msg, size_t off, const char* w) {
+        const size_t len = msg.len < sizeof(msg.data) ? msg.len : sizeof(msg.data);
+        size_t i = 0;
+        while (w[i] && off + i < len && msg.data[off + i] == w[i]) ++i;
+        return !w[i] && off + i == len;
+    }
+
+    // The terminal and side that the path N/{master,slave,ctl} names
+    bool find(const abi::IpcMsg& msg, uint32_t& idx, uint32_t& role) const {
+        const size_t len = msg.len < sizeof(msg.data) ? msg.len : sizeof(msg.data);
+        size_t pos = 0;
+        idx = 0;
+        while (pos < len && msg.data[pos] >= '0' && msg.data[pos] <= '9' && idx < 0x1000000u) idx = idx * 10u + static_cast<uint32_t>(msg.data[pos++] - '0');
+        if (pos == 0 || pos >= len || msg.data[pos] != '/' || idx >= ptys_.size() || !ptys_[idx]->used) return false;
+        ++pos;
+        role = is_name(msg, pos, "master") ? kMaster : is_name(msg, pos, "slave") ? kSlave : kCtl;
+        return role != kCtl || is_name(msg, pos, "ctl");
+    }
+
     uint32_t open(const abi::IpcMsg& msg) {
         // A controlling terminal is a weak reference. Validate and acquire
         // the slave in one operation, before its slot can be reused.
@@ -719,14 +798,7 @@ private:
             ++p.opens[kSlave];
             return msg.fid;
         }
-        const char* path = msg.data;
-        const size_t len = (msg.len < sizeof(msg.data)) ? msg.len : sizeof(msg.data);
-        auto is = [&](size_t off, const char* w) {
-            size_t i = 0;
-            while (w[i] && off + i < len && path[off + i] == w[i]) ++i;
-            return !w[i] && off + i == len;
-        };
-        if (is(0, "ptmx")) {
+        if (is_name(msg, 0, "ptmx")) {
             uint32_t idx = kReserved;
             while (idx < ptys_.size() && ptys_[idx]->used) ++idx;
             Pty* p = (idx < ptys_.size()) ? ptys_[idx] : add(false);
@@ -738,15 +810,14 @@ private:
             p->opens[kCtl] = 1;
             return fid(idx, kCtl);
         }
-        uint32_t idx = 0;
-        size_t pos = 0;
-        while (pos < len && path[pos] >= '0' && path[pos] <= '9' && idx < 0x10000000u)
-            idx = idx * 10u + static_cast<uint32_t>(path[pos++] - '0');
-        if (pos == 0 || pos >= len || path[pos] != '/' || idx >= ptys_.size() || !ptys_[idx]->used)
-            return static_cast<uint32_t>(abi::kErrNoEnt);
-        ++pos;
-        const uint32_t role = is(pos, "master") ? kMaster : is(pos, "slave") ? kSlave : is(pos, "ctl") ? kCtl : 3u;
-        if (role > kCtl) return static_cast<uint32_t>(abi::kErrNoEnt);
+        uint32_t idx, role;
+        if (find_directory(msg, idx)) {
+            const int32_t slot = dirs_.free_slot();
+            if (slot < 0) return static_cast<uint32_t>(abi::kErrNoMem);
+            dirs_[static_cast<size_t>(slot)] = OpenDir{true, idx, 0};
+            return kDirFid + 1u + static_cast<uint32_t>(slot);
+        }
+        if (!find(msg, idx, role)) return static_cast<uint32_t>(abi::kErrNoEnt);
         Pty& p = *ptys_[idx];
         if (msg.client_uid != 0 && msg.client_uid != p.uid) return static_cast<uint32_t>(abi::kErrPerm);
         // Only the allocating task may drive an allocated PTY's master side.

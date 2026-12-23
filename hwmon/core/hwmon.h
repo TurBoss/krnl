@@ -10,7 +10,7 @@
 namespace hwmon {
 
 // Every provider process serves one text node /dev/hwmon/<source> (e.g. i2c, intel-temp);
-// the sensors command enumerates /dev and reads all of them.
+// the sensors command lists that directory and reads all of them.
 inline constexpr char kNodeDir[] = "/dev/hwmon";
 
 // Channel types and base units as in Linux hwmon sysfs.

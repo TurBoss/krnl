@@ -970,10 +970,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (msg.shm_id == 0 || !shm || !buf) {
                 reply_code = abi::kErrInval;
             } else if (node == kNodeRootDir) {
-                const char* lst = g_uvc.present ? "0/\n" : "";
+                const char* lst = g_uvc.present ? "0/" : "";
                 reply_code = static_cast<int32_t>(usr::read_slice(lst, usr::cstr_len(lst), msg.file_offset, buf, msg.len));
             } else if (node == kNodeCamDir) {
-                static constexpr char kList[] = "ctl\nframe\ninfo\nppm\n";
+                static constexpr char kList[] = "ctl\0frame\0info\0ppm";
                 reply_code = static_cast<int32_t>(usr::read_slice(kList, sizeof(kList) - 1, msg.file_offset, buf, msg.len));
             } else if (node == kNodeInfo) {
                 const size_t n = g_uvc.format_info(g_uvc.text_buf, sizeof(g_uvc.text_buf));
