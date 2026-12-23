@@ -74,6 +74,8 @@ void open_card() {
     g_rig.sum_steps = true;
     // the blender in the memory controller: (Cs Fs + Cd Fd) >> 8, no rounding (GPLGPU mc_dat16.v; mesa-remeber: ONE is 255/256)
     g_rig.blend_shift8 = true;
+    // modulated alpha is (At Af + 128) >> 8 of the 8-bit filtered texel and colour (GPLGPU de3d_texel_pipe.v, the model)
+    g_rig.modulate_shift8 = true;
     g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal;
     g_rig.depth_for = [](PipeFmt c) { return P::fmt_info(c).bytes == 4 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm; };
     // trilinear filtering takes the blender: not with blending, alpha test or fog

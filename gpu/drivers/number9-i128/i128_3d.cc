@@ -88,6 +88,13 @@ bool texenv(const abi::PipeTexEnv& e, uint32_t& tex, uint32_t& ctrl, uint32_t& a
     return ok;
 }
 
+// Modulated alpha is (At Af + 128) >> 8 (GPLGPU de3d_texel_pipe.v): the reference whose threshold in the product, 256 k
+// + or - 128, is nearest GL's for alpha rounded to 8 bits, 255 ref + or - 127.5 (GL 2.1 section 4.1.4)
+uint32_t modulated_ref(PipeCompare func, uint32_t ref) {
+    const bool below = func == PipeCompare::kLess || func == PipeCompare::kGreaterEqual || func == PipeCompare::kEqual || func == PipeCompare::kNotEqual;
+    return (255 * ref + (below ? 128 : 127)) / 256;
+}
+
 uint32_t field(float v, uint32_t max) { return static_cast<uint32_t>(fm::iround(fm::clamp(v, 0.0f, 1.0f) * static_cast<float>(max))); }
 
 } // namespace
@@ -215,6 +222,7 @@ bool build_context(const FbDev* dev, const pipe::State& st, Ctx3d& c) {
     const pipe::Sampler& sm = tb.samp;
     uint32_t tex = kTxTm | kTxPm | kTxUvs | kTxTct;
     if (!texenv(f.unit[0].env, tex, c.ctrl, c.acntrl)) note(dev, "texture environment");
+    if ((c.acntrl & kAcAen) && (c.acntrl & kAcAmd)) c.alpha = (c.alpha & ~(0xffu << 16)) | modulated_ref(f.alpha_func, c.alpha >> 16 & 0xff) << 16;
     if ((c.ctrl & kTcRsl) && (c.acntrl & kAcAsl)) return true; // the texel is not seen
     Layout l;
     const uint32_t fmt = texel_format(t.fmt);
