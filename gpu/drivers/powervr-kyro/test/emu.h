@@ -1,11 +1,12 @@
 // Model of the STMicro KYRO II for the host test: registers, video memory, core clock and SDRAM, the display's timing
-// generator, PLL, LUT and cursor, two I2C buses with a monitor EEPROM and a CH7009 encoder
+// generator, PLL, LUT and cursor, two I2C buses with a monitor EEPROM and a CH7009 encoder; renders through isp.h
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
 #include "drivers/common/test/ddc_eeprom.h"
+#include "drivers/powervr-kyro/test/isp.h"
 #include "drivers/powervr-kyro/kyro_regs.h"
 #include <cstdint>
 #include <functional>
@@ -96,6 +97,8 @@ struct Kyro {
     uint32_t lut[256]{};
     bool lut_index_fresh = false; // the index was written since the last data word
     uint32_t lut_stale = 0;       // data words without an index before them
+    Isp isp;
+    bool rendering = false; // started, rendered once the driver looks at the progress counters
 
     Kyro() {
         reg[K::kI2cDdc / 4] = reg[K::kI2cEncoder / 4] = kI2cOther | 3;
@@ -115,6 +118,7 @@ struct Kyro {
             return line;
         }
         if (off == K::kSdramPower) return reg[K::kSdramConf2 / 4] & K::kSdramClockStop || (fast_clock_fails && core_pll == K::kCorePll175) ? 0u : 1u;
+        if (rendering && off >= 0xcc0 && off <= K::kRenderSig0) finish_render();
         return reg[off / 4];
     }
     void write(uint32_t off, uint32_t v) {
@@ -124,8 +128,27 @@ struct Kyro {
             lut_stale += !lut_index_fresh, lut_index_fresh = false;
             lut[reg[K::kLutIndex / 4] & 255] = v & 0xffffff;
         }
+        if (off == K::kStartRender) start_render(v);
+        if (off == K::kSoftReset && !(v & K::kRst3d)) {
+            if (rendering) error("3D unit reset during a render");
+            reg[K::kRenderSig0 / 4] = 0;
+        }
+        if ((off >= 0x600 && off < 0x700) || (off >= 0xbfc && off < K::kSdramArb)) return void(reg[off / 4] = v); // render registers stay out of the log
         log.push_back({off, v, in_vblank()});
         reg[off / 4] = v;
+    }
+    void start_render(uint32_t v) {
+        if (v != 1) return error("0x680 write of " + std::to_string(v));
+        if (!(reg[K::kSoftReset / 4] & K::kRst3d)) return error("render started with the 3D unit in reset");
+        if (rendering) return error("render started during a render");
+        rendering = true;
+    }
+    void finish_render() {
+        rendering = false;
+        isp.vram = vram.data(), isp.vram_bytes = vram.size();
+        isp.render(reg);
+        if (!isp.err.empty()) error("ISP: " + isp.err), isp.err.clear();
+        reg[K::kRenderSig0 / 4] = static_cast<uint32_t>(isp.renders);
     }
     I2cWires* bus(uint32_t off) { return off == K::kI2cDdc ? &ddc : off == K::kI2cEncoder ? &encbus : nullptr; }
     uint16_t read16(uint32_t off) {

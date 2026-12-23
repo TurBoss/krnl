@@ -9,6 +9,7 @@
 #include "drivers/common/mode.h"
 #include "drivers/fb_drv.h"
 #include "drivers/powervr-kyro/kyro_regs.h"
+#include "drivers/powervr-kyro/kyro_state.h"
 #include "drivers/powervr-kyro/mmio.h"
 
 namespace fb::kyro {
@@ -40,6 +41,59 @@ struct CursorState {
     bool loaded = false, on = false;
 };
 
+// The colour rows a scene renders into
+struct Target {
+    uint64_t vram = 0;
+    uint32_t pitch = 0, width = 0, height = 0;
+    abi::PipeFmt fmt = abi::PipeFmt::kNone;
+    bool valid() const { return fmt != abi::PipeFmt::kNone; }
+    bool same(const Target& o) const { return vram == o.vram && pitch == o.pitch && width == o.width && height == o.height && fmt == o.fmt; }
+};
+// D28S4 depth and stencil of a scene: rows of the target's tile count times 32 words (§20.2)
+struct ZsTarget {
+    uint64_t vram = 0;
+    uint32_t width = 0, height = 0;
+    abi::PipeFmt fmt = abi::PipeFmt::kNone;
+    bool valid() const { return fmt != abi::PipeFmt::kNone; }
+};
+
+// Triangles of one state: a chain scene of the merged ISP scene, its textures by VRAM address
+struct SceneItem {
+    drm_kyro_chain_scene scene{};
+    uint32_t first = 0;
+    uint32_t tex[2] = {};
+    uint32_t tex_format[2] = {}, tex_w[2] = {}, tex_h[2] = {}; // of the stages, for the scene's texture table
+    uint32_t cursor = 0;         // the state block of its last records
+};
+
+// The open ISP scene: everything drawn into the target since its last render
+struct Scene {
+    Target target;
+    ZsTarget zs;
+    gpu::Vec<drm_kyro_triangle_state> tris;
+    gpu::Vec<drm_kyro_triangle_uv> uv; // the second stage's coordinates of each triangle
+    gpu::Vec<drm_kyro_triangle_specular> spec;
+    gpu::Vec<SceneItem> items;
+    gpu::Vec<drm_kyro_chain_texture> table; // two per item
+    gpu::Vec<kyro_merge_item> merge;
+    gpu::Vec<uint32_t> lists;   // list entries of each tile so far, at most as many as the build makes
+    gpu::Vec<uint32_t> scratch; // KYRO_MERGE_SCRATCH words per tile for the build
+    gpu::Vec<uint32_t> build;   // region array and parameter block before the upload
+    uint32_t cols = 0, rows = 0;
+    uint64_t list_dw = 0;   // parameter DWORDs of the tile lists
+    uint32_t cursor = KYRO_MERGE_STATE_DWORD; // bound of the object DWORDs
+    bool clear = false;     // the background clears the colour to clear_argb
+    uint32_t clear_argb = 0;
+    bool zclear = false;    // the depth / stencil clear is to be written
+    uint32_t zclear_depth = 0, zclear_stencil = 0;
+    bool ds = false;        // an item tests or writes depth or stencil
+    bool empty() const { return items.empty(); }
+};
+
+struct RenderStats {
+    uint64_t scenes = 0, input = 0, tris = 0, items = 0, full = 0, waits = 0, timeouts = 0, upload_kib = 0, clipped = 0;
+};
+
 struct KyroDev {
     FbDev base;
     abi::IoRing* ring = nullptr;
@@ -58,6 +112,13 @@ struct KyroDev {
     gpu::Vec<uint8_t> edid;
     modes::EdidInfo edid_info;
     CursorState cursor;
+    // Rendering: region array and parameter block below the cursor slots
+    uint32_t scene_off = 0, pb_dwords = 0;
+    Scene scene;
+    bool running = false; // a render was started and not waited for
+    bool dead = false;    // a render did not finish
+    uint32_t reset_bits = 0;
+    RenderStats rstats;
     // Counters
     uint64_t modesets = 0, flips = 0;
 };
@@ -89,5 +150,27 @@ void set_dpms(KyroDev* d, uint32_t state);
 bool display_init(KyroDev* d);
 bool ch7009_write(KyroDev* d, uint8_t reg, uint8_t v);
 bool ch7009_read(KyroDev* d, uint8_t reg, uint8_t& v);
+
+// kyro_render.cc
+constexpr uint32_t kBlock = 1024;      // largest side of the texture a background loads the target through
+constexpr uint32_t kMaxRender = 2016;  // 63 tiles across, as the region array's six bits of x hold them
+uint32_t scene_bytes(uint32_t vram);
+void scene_reset(KyroDev* d);
+bool scene_target(KyroDev* d, const Target& t, const ZsTarget& zs);
+bool scene_room(KyroDev* d, const drm_kyro_chain_scene& s, bool open, uint32_t span_tiles);
+bool scene_open_item(KyroDev* d, const SceneItem& it);
+bool scene_add_tri(KyroDev* d, const drm_kyro_triangle_state& t, const drm_kyro_triangle_uv& uv, const drm_kyro_triangle_specular& sp);
+bool render_scene(KyroDev* d, bool wait);
+bool render_wait(KyroDev* d);
+uint32_t pack_mode(abi::PipeFmt f);
+void zs_fill(KyroDev* d, const ZsTarget& z, uint32_t word);
+
+// kyro_3d.cc
+uint32_t zs_pitch(uint32_t width);
+uint32_t zs_rows(uint32_t height);
+// The texture environments of the units in use as combiners of the stages; false: a note names what is missing
+bool env_combiners(const gpu::pipe::Fixed& f, const uint32_t* unit, uint32_t stages, drm_kyro_combiner* out, uint32_t& constant,
+                   const char*& why);
+void init_pipe(KyroDev* d);
 
 } // namespace fb::kyro
