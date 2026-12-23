@@ -59,6 +59,7 @@ void Bios::service(Machine& machine, abi::VmRegs& regs) {
     if (regs.cs.selector != kRom) return;
     machine_ = &machine, g_ = &regs;
     const uint32_t at = static_cast<uint16_t>(regs.rip);
+    if (at >= kDpmiStubs) return dpmi((at - kDpmiStubs) / kDpmiStub);
     if (at >= kHandlers) {
         if ((at - kHandlers) / kHandler == kKeyboard) return keyboard_irq();
         const uint32_t ticks = bda<uint32_t>(kTicks) + 1u;
@@ -128,7 +129,7 @@ void Bios::move_block() {
 }
 
 void Bios::system() {
-    const uint64_t above = vm_.ram_size() > 0x100000u ? (vm_.ram_size() - 0x100000u) >> 10 : 0; // KiB
+    const uint64_t above = extended_ && vm_.ram_size() > 0x100000u ? (vm_.ram_size() - 0x100000u) >> 10 : 0; // KiB
     switch (ah()) {
     case 0x24: // A20 is always open
         if (al() == 2) set_low(g_->rax, 1);

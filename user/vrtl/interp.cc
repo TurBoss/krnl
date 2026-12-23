@@ -81,6 +81,7 @@ bool Interpreter::port(const Insn& in, uint16_t port, bool input) {
     if (machine_.port_io(port, input, in.size, v)) flush();
     if (input) set_reg(kAx, in.size, true, v);
     device_ = Vga::has(port);
+    if (!device_) machine_.update_irqs(now_ns()); // the lines go low and high again within one run
     return true;
 }
 
@@ -312,6 +313,18 @@ bool Interpreter::step(const Insn& in) {
     }
     case 0x98: set_reg(kAx, n, true, static_cast<uint64_t>(extend(reg(kAx, n / 2u, true), n / 2u))); break;
     case 0x99: set_reg(kDx, n, true, alu.top(reg(kAx, n, true)) ? ~0ull : 0); break;
+    case 0x9C:
+        if (!ports_allowed()) return false;
+        push(n, g_.rflags & ~kEflagsVm);
+        break;
+    case 0x9D: {
+        if (!ports_allowed()) return false;
+        const bool ring0 = !(g_.cr0 & kCr0Pe) || (g_.ss.attrib >> 5 & 3u) == 0;
+        const uint64_t may = Alu::kAll | kEflagsTf | kEflagsIf | kEflagsDf | kEflagsNt | (ring0 ? kEflagsIopl : 0u), v = pop(n);
+        g_.rflags = (g_.rflags & ~may) | (v & may);
+        last_ = v & kEflagsIf;
+        break;
+    }
     case 0xA0: case 0xA1: case 0xA2: case 0xA3: {
         const uint64_t at = linear(in.seg, static_cast<uint64_t>(in.disp) & low(in.address), n, op & 2u);
         if (op & 2u) store(at, n, reg(kAx, n, true));
@@ -396,9 +409,11 @@ bool Interpreter::step(const Insn& in) {
     return ok_;
 }
 
-bool Interpreter::run(uint64_t until) {
+bool Interpreter::run(uint64_t until, bool masked) {
     Vm& vm = machine_.vm();
-    if (!vm.get_regs(g_)) return false;
+    if (!vm.get_regs(g_) || (masked && (g_.rflags & kEflagsIf))) return false;
+    // The CPU would not tell of a POPF in ring 3 that lets interrupts in again.
+    const bool ring3 = (g_.cr0 & kCr0Pe) && (g_.ss.attrib >> 5 & 3u) == 3 && ports_allowed();
     insns_.resize(kInsns);
     flush();
     mode_ = (g_.efer & kEferLma) && (g_.cs.attrib & kSegLong) ? 8 : g_.cs.attrib & kSegDefault32 ? 4 : 2;
@@ -421,7 +436,7 @@ bool Interpreter::run(uint64_t until) {
             break;
         }
         any = true;
-        if (device_) left = kLinger;
+        if (device_ || (ring3 && !(g_.rflags & kEflagsIf))) left = kLinger;
         if (g_.rflags & kEflagsTf || (count % kClock == 0 && now_ns() >= until)) break;
     }
     return any && vm.set_regs(g_);

@@ -1147,6 +1147,19 @@ int32_t handle_vm(Task* t, const abi::Sqe& sqe) {
         }
         return g_hal->vm_set_regs(vm_id, regs) ? abi::kErrOk : abi::kErrInval;
     }
+    if (sqe.op_flags == abi::kVmSetLdt) {
+        if (!g_hal->vm_set_descriptor) return abi::kErrNotImpl;
+        abi::VmLdtReq req{};
+        if (sqe.addr == 0 || !copy_from_user(&req, static_cast<hal::VirtAddr>(sqe.addr), sizeof(req))) return abi::kErrPerm;
+        constexpr uint32_t kEntries = 8192;
+        if (req.first >= kEntries || req.count > kEntries - req.first) return abi::kErrInval;
+        for (uint32_t i = 0; i < req.count; ++i) {
+            uint64_t d = 0;
+            if (!copy_from_user(&d, static_cast<hal::VirtAddr>(req.descriptors + i * sizeof(d)), sizeof(d))) return abi::kErrPerm;
+            if (!g_hal->vm_set_descriptor(vm_id, req.first + i, d)) return abi::kErrInval;
+        }
+        return abi::kErrOk;
+    }
     if (sqe.op_flags == abi::kVmRun) {
         if (!g_hal->vm_run) return abi::kErrNotImpl;
         abi::VmRun run{};

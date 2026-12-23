@@ -27,6 +27,11 @@ public:
     virtual void service(Machine& machine, abi::VmRegs& regs) = 0;
     virtual void type(Machine& machine, uint8_t c) = 0; // a byte of the terminal, which is the keyboard
     virtual bool room(Machine& machine) const = 0;      // for such a byte
+    // Protected mode in ring 3 (kVmCapUser32), where the CPU leaves all interrupts and exceptions to the firmware
+    virtual bool protected_mode() const { return false; }
+    virtual bool takes(uint32_t /*vector*/) const { return false; }
+    virtual void interrupt(abi::VmRegs& /*regs*/, uint32_t /*vector*/) {}
+    virtual void fault(abi::VmRegs& /*regs*/, uint32_t /*vector*/, uint32_t /*error*/) {}
 
 protected:
     ~Firmware() = default;
@@ -46,6 +51,7 @@ public:
     Ps2& ps2() { return ps2_; }
     Vga& vga() { return vga_; }
     bool screen_shown() const { return screen_ && screen_->shows(vga_); }
+    void wait(); // HLT
     bool stopped() const { return stop_ != Stop::kNone; }
 
     // For the interpreter: memory of a device, or of nothing, and the ports; true if the devices' memory has changed its place
@@ -55,6 +61,7 @@ public:
         if (window_ && gpa - Vga::kWindow < Vga::kPlane) vga_.store(static_cast<uint32_t>(gpa - Vga::kWindow), v);
     }
     bool port_io(uint16_t port, bool in, uint32_t size, uint32_t& v);
+    void update_irqs(uint64_t now);
     bool update_window(); // after a change of the VGA's registers
 
     void start_devices(); // sets them up as a BIOS does
@@ -64,16 +71,16 @@ private:
     static constexpr uint64_t kInputNs = 10'000'000, kBusyInputNs = 200'000;
     static constexpr uint64_t kFrameNs = 1'000'000'000 / 60;
 
-    void wait();
     // Input for the UART and the devices, waiting for it up to ms (-1: until there is some); true if there was any
     bool take_input(int ms);
-    void update_irqs(uint64_t now);
     void show_frame(uint64_t now);
     uint64_t devices_due() const;
     bool handle(abi::VmRun& r);
     bool port_byte(uint16_t port, bool in, uint8_t& v);
     void cpuid(abi::VmRun& r) const;
     bool msr(uint32_t index, bool read, uint64_t& v);
+    bool interrupt(abi::VmRun& r, uint32_t vector);
+    bool fault(abi::VmRun& r, uint32_t vector, uint32_t error);
     void report(const abi::VmRun& r);
 
     Vm& vm_;

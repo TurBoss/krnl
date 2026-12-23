@@ -20,6 +20,7 @@ using namespace hw;
 
 bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
     install(machine);
+    if (Dpmi::wanted(vm_.caps())) dpmi_.install(machine), extended_ = false;
     vm_.put(linear(kFirstBlock, 0), Mcb{'M', kSystem, static_cast<uint16_t>(kProgramArea - kFirstBlock - 1u), {}, {}});
     vm_.put(linear(kProgramArea, 0), Mcb{'Z', 0, static_cast<uint16_t>(kMemoryTop - kProgramArea - 1u), {}, {}});
     vm_.put(linear(kDosData, kLists - 2u), kFirstBlock);
@@ -72,6 +73,9 @@ void Dos::dos(uint32_t vector) {
     case 0x24: return set_low(g_->rax, 3); // fail
     case 0x27: return end(0, 3, static_cast<uint32_t>((g_->rdx & 0xFFFFu) + 15u) / 16u);
     case 0x29: return put_char(al());
+    case 0x2F:
+        if ((g_->rax & 0xFFFFu) == 0x1687 && dpmi_.installed()) dpmi_.describe(*g_);
+        return;
     default: return;
     }
 }

@@ -90,7 +90,7 @@ extern "C" int main(int argc, char** argv) {
     Console console;
     if (!kernel) {
         abi::VmCaps caps{};
-        const bool extended = Vm::query(caps) && (caps.caps & abi::kVmCapProtected32);
+        const bool extended = Vm::query(caps) && (caps.caps & (abi::kVmCapProtected32 | abi::kVmCapUser32));
         if (!vm.create(extended ? static_cast<uint64_t>(mib) << 20 : kRealMemory)) return 1;
         PciBus none;
         Dos dos(vm, console);

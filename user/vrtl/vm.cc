@@ -28,6 +28,11 @@ bool Vm::map(uint64_t gpa, uint64_t bytes, bool present) {
     return op(abi::kVmMapMem, &req) == 0;
 }
 
+bool Vm::set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors) {
+    abi::VmLdtReq req{.first = first, .count = count, .descriptors = reinterpret_cast<uintptr_t>(descriptors)};
+    return op(abi::kVmSetLdt, &req) == 0;
+}
+
 bool Vm::create(uint64_t bytes) {
     usr::ring_init(ring_);
     if (op(abi::kVmQuery, &caps_) != 0 || caps_.backend == abi::kVmBackendNone) {

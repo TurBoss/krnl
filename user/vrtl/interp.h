@@ -20,7 +20,8 @@ public:
     // Carries out the guest's instruction, and those after it as long as they keep using devices, which saves
     // an exit for each. Leaves the others to the CPU, as those it does not know or that fault.
     // False if that is already the first one.
-    bool run(uint64_t until);
+    // With masked only while interrupts are off.
+    bool run(uint64_t until, bool masked = false);
 
 private:
     // About as many instructions as an exit costs time

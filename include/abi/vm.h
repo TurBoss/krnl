@@ -15,6 +15,7 @@ enum VmOp : uint32_t {
     kVmGetRegs   = 3, // handle = vm fd, addr = VmRegs* -> 0
     kVmSetRegs   = 4, // handle = vm fd, addr = const VmRegs* -> 0
     kVmRun       = 5, // handle = vm fd, addr = VmRun* (in and out) -> 0, kErrInval for an event the guest cannot take
+    kVmSetLdt    = 7, // handle = vm fd, addr = const VmLdtReq* -> 0, kErrInval for a descriptor that is no code or data of ring 3
     kVmAttachPci = 6, // handle = vm fd, aux[0] = PCI bdf -> 0 (binds IOMMU domain)
     // kErrBusy while another thread runs the VM
 };
@@ -30,6 +31,7 @@ enum VmBackend : uint32_t {
 constexpr uint32_t kVmCapRealMode     = 1u << 0; // Native 16-bit real-mode execution
 constexpr uint32_t kVmCapProtected32  = 1u << 1; // 32-bit protected mode
 constexpr uint32_t kVmCapLong64       = 1u << 2; // 64-bit long mode
+constexpr uint32_t kVmCapUser32       = 1u << 8; // Protected mode only in ring 3, with an LDT (kVmSetLdt) and physical addresses as the linear ones: for a DPMI host
 constexpr uint32_t kVmCapNestedPaging = 1u << 3; // Hardware 2D paging (NPT / EPT)
 constexpr uint32_t kVmCapIrqInject    = 1u << 4; // Event / IRQ injection
 constexpr uint32_t kVmCapCpuid        = 1u << 5; // CPUID intercept
@@ -50,6 +52,7 @@ enum VmExitReason : uint32_t {
     kVmExitVmmcall  = 9, // Hypercall (VMMCALL / VMCALL)
     kVmExitVendor   = 10, // Unabstracted backend-specific exit (see vendor_code/vendor_info*)
     kVmExitFpu      = 11, // An x87 instruction waits with an error pending and CR0.NE = 0: a PC raises IRQ 13
+    kVmExitFault    = 12, // kVmCapUser32: an exception at rip: mmio_gpa = vector, vendor_info1 = error code
 };
 
 inline const char* vm_backend_name(uint32_t backend) {
@@ -131,6 +134,11 @@ struct VmMapReq {
     uint32_t shm_id;       // Backing SHM object id
     uint32_t flags;        // kVmMap*
     uint64_t offset;       // of the first byte in the SHM (4 KiB aligned)
+};
+
+struct VmLdtReq {
+    uint32_t first, count; // entries
+    uint64_t descriptors;  // uint64_t[count], 0 = none
 };
 
 // VmMapReq::flags

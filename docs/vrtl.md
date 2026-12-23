@@ -80,8 +80,14 @@ With planes the window at A0000h is taken out of the guest's memory (`kVmMapNone
 they keep using the VGA, which saves an exit for each pixel. Instructions that it does not know, or that fault, stay
 with the CPU.
 
-DOOM (DOS/4GW, `vrtl -m 16 DOOM.EXE`) runs this way with SVM. VM86 has only real mode, so programs with a DOS extender
-need a DPMI host there, which is not written yet. There is no sound card.
+- **DPMI**: on VM86, where the CPU has protected mode only in ring 3 (`kVmCapUser32`), `vrtl` is a DPMI 0.9 host for 16
+  and 32-bit programs. Real mode stays in VM86. The kernel runs the client's code in ring 3 with an LDT of its own
+  (`kVmSetLdt` checks each descriptor), linear addresses are the guest's physical ones, and every fault comes to `vrtl`
+  (`kVmExitFault`): INT n, the host's entry points, exceptions, and ports and CLI, which the interpreter carries out. As
+  the CPU ignores IF in POPF there, the interpreter also runs the code between CLI and STI or POPF. One client at a time.
+
+DOOM (DOS/4GW) runs with SVM, where DOS/4GW switches to protected mode by itself, and on VM86 as a DPMI client:
+`vrtl -m 16 DOOM.EXE`. There is no sound card.
 
 The files of `DOS/` (`DOS_DIR=`) at the top of the source tree, which git does not have, come into `/dos` of the test image.
 

@@ -320,6 +320,9 @@ hal_vm86_enter:
     mov %esp, (%edx)      /* save host_esp for hal_vm86_return */
     mov %ecx, %cr3        /* switch to VM page directory */
 
+    testl $0x20000, 36(%eax)
+    jz .Lvm_ring3
+
     /* Push 9-dword hardware VM86 iret frame */
     pushl 60(%eax)        /* gs */
     pushl 56(%eax)        /* fs */
@@ -338,6 +341,26 @@ hal_vm86_enter:
     mov 20(%eax), %edi
     mov 24(%eax), %ebp
     mov 0(%eax), %eax
+    iret
+
+.Lvm_ring3:               /* protected mode: vm_can_enter() has checked the selectors */
+    pushl 44(%eax)        /* ss */
+    pushl 40(%eax)        /* esp */
+    pushl 36(%eax)        /* eflags */
+    pushl 32(%eax)        /* cs */
+    pushl 28(%eax)        /* eip */
+    mov 48(%eax), %es
+    mov 56(%eax), %fs
+    mov 60(%eax), %gs
+    mov 4(%eax), %ebx
+    mov 8(%eax), %ecx
+    mov 12(%eax), %edx
+    mov 16(%eax), %esi
+    mov 20(%eax), %edi
+    mov 24(%eax), %ebp
+    pushl 52(%eax)        /* ds */
+    mov 0(%eax), %eax
+    pop %ds
     iret
 
 /* [[noreturn]] void hal_vm86_return(uint32_t host_esp, Vm86TrapFrame* frame) */

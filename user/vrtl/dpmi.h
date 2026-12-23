@@ -1,0 +1,134 @@
+// vrtl: a DPMI 0.9 host: DOS programs in protected mode, where the VM has that only in ring 3
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "hw/x86_regs.h"
+#include "machine.h"
+
+#include <initializer_list>
+#include <vector>
+
+namespace vrtl {
+
+class Dos;
+
+constexpr uint16_t kDpmiVersion = 0x005A; // 0.90
+
+// Code of the host in the ROM: an OUT and a far return for real mode, and HLTs, which fault in ring 3.
+constexpr uint16_t kDpmiStubs = 0xE00, kDpmiHalts = 0x1000;
+constexpr uint32_t kDpmiStub = 4, kDpmiCallbacks = 16;
+
+class Dpmi {
+public:
+    Dpmi(Vm& vm, Dos& dos) : vm_(vm), dos_(dos) {}
+
+    static bool wanted(const abi::VmCaps& caps) { return (caps.caps & abi::kVmCapUser32) && !(caps.caps & abi::kVmCapProtected32); }
+    void install(Machine& machine);
+    bool installed() const { return machine_ != nullptr; }
+    bool active() const { return active_; }
+    bool protected_mode() const { return protected_; }
+
+    void describe(abi::VmRegs& g);             // INT 2Fh, AX=1687h
+    void stub(abi::VmRegs& g, uint32_t index); // from real mode
+    void fault(abi::VmRegs& g, uint32_t vector, uint32_t error);
+    void interrupt(abi::VmRegs& g, uint32_t vector); // of a device, or INT n in protected mode
+    // Whether interrupt() has to deliver a vector
+    bool takes(uint32_t vector) const { return protected_ || (active_ && vectors_[vector].selector != kHostSelector); }
+
+private:
+    enum Stub : uint32_t { kEnter, kToProtected, kRealReturn, kSaveState, kFirstCallback };
+    enum Halt : uint32_t { kDefault, kReturn = 256, kExceptionReturn, kToReal, kSaveProtected, kDefaultException };
+    enum class Kind : uint8_t { kReflected, kCalled, kRealInterrupt, kInterrupt, kException, kCallback };
+    static constexpr uint16_t kHostSelector = 1 << 3 | 7;
+    static constexpr uint32_t kFirstSelector = 16, kSelectors = 8192;
+    static constexpr uint32_t kSlices = 12, kRealSlice = 0x400, kLockedSlice = 0x1000; // stacks for calls into the other mode
+
+    struct Address {
+        uint16_t selector = 0;
+        uint32_t offset = 0;
+    };
+    struct Saved { // what goes on after a call into the other mode
+        Kind kind;
+        bool protected_mode;
+        abi::VmRegs regs;
+        uint32_t block; // real mode call structure
+    };
+    struct Block {
+        uint32_t base, size;
+    };
+    struct [[gnu::packed]] RealCall {
+        uint32_t edi, esi, ebp, reserved, ebx, edx, ecx, eax;
+        uint16_t flags, es, ds, fs, gs, ip, cs, sp, ss;
+    };
+    struct Callback {
+        Address code, block;
+        uint16_t stack = 0; // selector of the real mode stack
+    };
+
+    // Descriptors
+    uint64_t* descriptor(uint32_t selector);
+    void update(uint32_t selector);
+    uint16_t allocate_selectors(uint32_t n);
+    uint16_t selector_for(uint32_t base, uint32_t limit, uint16_t attributes);
+    static uint64_t make(uint32_t base, uint32_t limit, uint16_t attributes);
+    static uint32_t base(uint64_t d) { return static_cast<uint32_t>((d >> 16 & 0xFFFFFFu) | (d >> 32 & 0xFF000000u)); }
+    static uint16_t attributes(uint64_t d) { return static_cast<uint16_t>((d >> 40 & 0xFFu) | (d >> 44 & 0xF00u)); }
+    void set_base(uint64_t& d, uint32_t base);
+    bool set_limit(uint64_t& d, uint32_t limit);
+    uint32_t address(uint16_t selector, uint64_t offset); // linear
+    bool wide(uint16_t selector);                         // the D bit
+    uint32_t reach(uint64_t r) const { return static_cast<uint32_t>(wide_ ? r : r & 0xFFFFu); }
+
+    // Memory above the first megabyte
+    uint32_t allocate_memory(uint32_t bytes);
+    bool free_memory(uint32_t base);
+    uint32_t largest_memory() const;
+
+    // INT 31h
+    void int31(abi::VmRegs& g);
+    uint16_t descriptors(abi::VmRegs& g); // these return an error or 0
+    uint16_t dos_memory(abi::VmRegs& g);
+    uint16_t vectors(abi::VmRegs& g);
+    uint16_t translate(abi::VmRegs& g);
+    uint16_t memory(abi::VmRegs& g);
+
+    // Calls into the other mode
+    void push(abi::VmRegs& g, std::initializer_list<uint32_t> values);
+    uint32_t pop(abi::VmRegs& g);
+    void set(abi::VmRegs& g, bool protected_mode);
+    bool save(const abi::VmRegs& g, Kind kind, uint32_t block = 0);
+    void enter_real(abi::VmRegs& g, uint16_t cs, uint16_t ip, bool interrupt);
+    void enter_protected(abi::VmRegs& g, const Address& to);
+    void reflect(abi::VmRegs& g, uint32_t vector, Kind kind);
+    void call_real(abi::VmRegs& g, bool interrupt, bool vector);
+    void load(abi::VmRegs& g, const RealCall& c);
+    void store(const abi::VmRegs& g, RealCall& c);
+    void real_return(abi::VmRegs& g);
+    void protected_return(abi::VmRegs& g, bool exception);
+    void callback(abi::VmRegs& g, uint32_t index);
+    void default_handler(abi::VmRegs& g, uint32_t vector);
+    void exception(abi::VmRegs& g, uint32_t vector, uint32_t error);
+    void switch_mode(abi::VmRegs& g, bool to_protected);
+
+    void enter(abi::VmRegs& g);
+    void end(abi::VmRegs& g, uint8_t code);
+    void broken(abi::VmRegs& g, const char* why);
+
+    Vm& vm_;
+    Dos& dos_;
+    Machine* machine_ = nullptr;
+    bool active_ = false, protected_ = false, wide_ = false;
+    std::vector<uint64_t> table_;
+    std::vector<uint8_t> used_;
+    std::vector<Block> blocks_; // sorted
+    std::vector<Saved> saved_;
+    Address vectors_[256], exceptions_[32];
+    Callback callbacks_[kDpmiCallbacks];
+    uint16_t real_stack_ = 0, locked_ = 0; // segment and selector
+    uint32_t locked_base_ = 0;
+    uint16_t environment_ = 0, psp_ = 0;
+};
+
+} // namespace vrtl

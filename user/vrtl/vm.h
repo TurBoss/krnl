@@ -40,6 +40,7 @@ public:
     // Maps RAM where it was, or takes it away: accesses exit then.
     bool map(uint64_t gpa, uint64_t bytes, bool present);
 
+    bool set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors);
     bool get_regs(abi::VmRegs& r) { return op(abi::kVmGetRegs, &r) == 0; }
     bool set_regs(abi::VmRegs& r) { return op(abi::kVmSetRegs, &r) == 0; }
     bool run(abi::VmRun& r) { return op(abi::kVmRun, &r) == 0; }

@@ -1,0 +1,143 @@
+// vrtl: DPMI: the client's descriptors
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "dpmi.h"
+
+#include "libc/string.h"
+
+namespace vrtl {
+
+using namespace hw;
+
+constexpr uint16_t kRing3 = 0x60, kGranular = 1u << 11;
+enum : uint16_t { kNoDescriptor = 0x8011, kBadValue = 0x8021, kBadSelector = 0x8022 };
+
+uint64_t* Dpmi::descriptor(uint32_t selector) {
+    const uint32_t i = (selector & 0xFFFFu) >> 3;
+    return (selector & 4u) && i < used_.size() && used_[i] ? &table_[i] : nullptr;
+}
+
+void Dpmi::update(uint32_t selector) {
+    const uint32_t i = (selector & 0xFFFFu) >> 3;
+    vm_.set_ldt(i, 1, &table_[i]);
+}
+
+uint64_t Dpmi::make(uint32_t base, uint32_t limit, uint16_t attributes) {
+    attributes = static_cast<uint16_t>((attributes & ~kGranular) | kRing3);
+    if (limit > 0xFFFFFu) limit >>= 12, attributes |= kGranular;
+    return (limit & 0xFFFFu) | static_cast<uint64_t>(base & 0xFFFFFFu) << 16 | static_cast<uint64_t>(attributes & 0xFFu) << 40 | static_cast<uint64_t>(limit >> 16) << 48 |
+           static_cast<uint64_t>(attributes >> 8) << 52 | static_cast<uint64_t>(base >> 24) << 56;
+}
+
+void Dpmi::set_base(uint64_t& d, uint32_t base) { d = (d & 0x00FFFF000000FFFFull) | static_cast<uint64_t>(base & 0xFFFFFFu) << 16 | static_cast<uint64_t>(base >> 24) << 56; }
+
+bool Dpmi::set_limit(uint64_t& d, uint32_t limit) {
+    if (limit > 0xFFFFFu && (limit & 0xFFFu) != 0xFFFu) return false;
+    d = make(base(d), limit, attributes(d));
+    return true;
+}
+
+// Entries that follow each other, as data of 0 bytes; 0 if there are none
+uint16_t Dpmi::allocate_selectors(uint32_t n) {
+    uint32_t first = kFirstSelector, free = 0;
+    for (; free < n && first + free < kSelectors;) {
+        if (first + free < used_.size() && used_[first + free]) first += free + 1u, free = 0;
+        else ++free;
+    }
+    if (n == 0 || free < n) return 0;
+    if (first + n > used_.size()) used_.resize(first + n), table_.resize(first + n);
+    for (uint32_t i = first; i < first + n; ++i) used_[i] = 1, table_[i] = make(0, 0, kSegData16 | (wide_ ? kSegDefault32 : 0));
+    vm_.set_ldt(first, n, &table_[first]);
+    return static_cast<uint16_t>(first << 3 | 7u);
+}
+
+uint16_t Dpmi::selector_for(uint32_t base, uint32_t limit, uint16_t attributes) {
+    const uint16_t s = allocate_selectors(1);
+    if (!s) return 0;
+    *descriptor(s) = make(base, limit, attributes);
+    update(s);
+    return s;
+}
+
+uint32_t Dpmi::address(uint16_t selector, uint64_t offset) {
+    const uint64_t* d = descriptor(selector);
+    return d ? base(*d) + static_cast<uint32_t>(offset) : ~0u;
+}
+
+bool Dpmi::wide(uint16_t selector) {
+    const uint64_t* d = descriptor(selector);
+    return d && (attributes(*d) & kSegDefault32);
+}
+
+// Functions 00xxh
+uint16_t Dpmi::descriptors(abi::VmRegs& g) {
+    const uint32_t bx = g.rbx & 0xFFFFu, cx = g.rcx & 0xFFFFu, dx = g.rdx & 0xFFFFu, function = g.rax & 0xFFu;
+    auto low = [](uint64_t& r, uint32_t v) { r = (r & ~0xFFFFull) | (v & 0xFFFFu); };
+    if (function == 0x00) {
+        const uint16_t s = allocate_selectors(cx);
+        if (!s) return kNoDescriptor;
+        low(g.rax, s);
+        return 0;
+    }
+    if (function == 0x02) {
+        for (uint32_t i = kFirstSelector; i < table_.size(); ++i)
+            if (used_[i] == 2 && base(table_[i]) == bx << 4) return low(g.rax, i << 3 | 7u), uint16_t{0};
+        const uint16_t s = selector_for(bx << 4, 0xFFFF, kSegData16);
+        if (!s) return kNoDescriptor;
+        used_[s >> 3] = 2; // never freed or changed
+        low(g.rax, s);
+        return 0;
+    }
+    if (function == 0x03) return low(g.rax, 8), uint16_t{0};
+    if (function == 0x0D) {
+        const uint32_t i = bx >> 3;
+        if ((bx & 4u) == 0 || i <= kHostSelector >> 3 || (i < used_.size() && used_[i])) return kNoDescriptor;
+        if (i >= used_.size()) used_.resize(i + 1u), table_.resize(i + 1u);
+        used_[i] = 1, table_[i] = make(0, 0, kSegData16);
+        update(bx);
+        return 0;
+    }
+    uint64_t* d = descriptor(bx);
+    if (!d || bx >> 3 == kHostSelector >> 3) return kBadSelector;
+    const uint32_t buffer = address(g.es.selector, reach(g.rdi));
+    switch (function) {
+    case 0x01:
+        *d = 0, used_[bx >> 3] = 0;
+        update(bx);
+        for (abi::VmSeg* s : {&g.ds, &g.es, &g.fs, &g.gs})
+            if ((s->selector ^ bx) < 4u) *s = {};
+        return 0;
+    case 0x06: return low(g.rcx, base(*d) >> 16), low(g.rdx, base(*d)), uint16_t{0};
+    case 0x07: set_base(*d, cx << 16 | dx); break;
+    case 0x08:
+        if (!set_limit(*d, cx << 16 | dx)) return kBadValue;
+        break;
+    case 0x09: {
+        const uint16_t a = static_cast<uint16_t>((cx & 0xFFu) | (cx >> 4 & 0xF00u));
+        if ((a & (kRing3 | 0x10u)) != (kRing3 | 0x10u)) return kBadValue;
+        *d = (*d & ~(0xF0FFull << 40)) | static_cast<uint64_t>(a & 0xFFu) << 40 | static_cast<uint64_t>(a >> 8) << 52;
+        break;
+    }
+    case 0x0A: { // the same memory as data
+        const uint64_t alias = (*d & ~(0xFFull << 40)) | static_cast<uint64_t>((kSegData16 & 0xFFu) | kRing3) << 40;
+        const uint16_t s = allocate_selectors(1);
+        if (!s) return kNoDescriptor;
+        *descriptor(s) = alias;
+        update(s);
+        return low(g.rax, s), uint16_t{0};
+    }
+    case 0x0B: return vm_.put(buffer, *d) ? 0 : kBadValue;
+    case 0x0C: {
+        const uint64_t v = vm_.get<uint64_t>(buffer);
+        if ((attributes(v) & (kRing3 | 0x10u)) != (kRing3 | 0x10u)) return kBadValue;
+        *d = v;
+        break;
+    }
+    default: return 0x8001;
+    }
+    update(bx);
+    return 0;
+}
+
+} // namespace vrtl

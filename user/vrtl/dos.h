@@ -5,6 +5,7 @@
 #pragma once
 
 #include "hw/x86_regs.h"
+#include "dpmi.h"
 #include "machine.h"
 
 #include <string>
@@ -27,6 +28,7 @@ public:
 
 protected:
     virtual void dos(uint32_t /*vector*/) {}
+    virtual void dpmi(uint32_t /*stub*/) {}
 
     uint8_t al() const { return static_cast<uint8_t>(g_->rax); }
     uint8_t ah() const { return static_cast<uint8_t>(g_->rax >> 8); }
@@ -48,6 +50,7 @@ protected:
     Console& console_;
     Machine* machine_ = nullptr;
     abi::VmRegs* g_ = nullptr;
+    bool extended_ = true; // memory above the first megabyte is for the programs
 
 private:
     void video();
@@ -84,6 +87,17 @@ public:
     bool start(Machine& machine, const char* path, int argc, char** argv);
     int exit_code() const { return exit_code_; }
 
+    bool protected_mode() const override { return dpmi_.protected_mode(); }
+    bool takes(uint32_t vector) const override { return dpmi_.takes(vector); }
+    void interrupt(abi::VmRegs& regs, uint32_t vector) override { dpmi_.interrupt(regs, vector); }
+    void fault(abi::VmRegs& regs, uint32_t vector, uint32_t error) override { dpmi_.fault(regs, vector, error); }
+
+    // Memory blocks; allocate() returns 0 and the others an error if they cannot.
+    uint16_t allocate(uint32_t paragraphs, uint16_t owner, uint16_t& largest);
+    uint16_t release(uint16_t segment);
+    uint16_t resize(uint16_t segment, uint32_t paragraphs, uint16_t& largest);
+    uint16_t psp() const { return psp_; }
+
 private:
     enum Error : uint16_t {
         kOk = 0, kBadFunction = 1, kNoFile = 2, kNoPath = 3, kNoHandles = 4, kDenied = 5, kBadHandle = 6, kNoMemory = 8, kBadBlock = 9, kBadFormat = 11, kBadDrive = 15,
@@ -107,6 +121,7 @@ private:
     };
 
     void dos(uint32_t vector) override;
+    void dpmi(uint32_t stub) override { dpmi_.stub(*g_, stub); }
     void int21();
     void install_country();
     void national();
@@ -121,10 +136,6 @@ private:
     void read_line();
     void echo(uint8_t c);
 
-    // Memory
-    uint16_t allocate(uint32_t paragraphs, uint16_t owner, uint16_t& largest);
-    uint16_t release(uint16_t segment);
-    uint16_t resize(uint16_t segment, uint32_t paragraphs, uint16_t& largest);
     void merge_free();
 
     // Programs
@@ -152,6 +163,7 @@ private:
     void device_control();
     void file_time();
 
+    Dpmi dpmi_{vm_, *this};
     std::vector<File> files_;
     std::vector<Frame> frames_;
     std::vector<std::string> searched_; // directories, whose number a search keeps in the program's memory

@@ -118,11 +118,16 @@ Machine::Stop Machine::run() {
         show_frame(now);
         update_irqs(now);
         if (pics_.pending()) {
-            if (r.exit.irq_ready && !(r.event & abi::kVmEventValid)) r.event = abi::kVmEventIrq | pics_.ack();
+            if (r.exit.irq_ready && !(r.event & abi::kVmEventValid)) {
+                const uint32_t vector = pics_.ack();
+                if (!interrupt(r, vector)) r.event = abi::kVmEventIrq | vector;
+            }
             else r.flags |= abi::kVmRunIrqWindow;
         }
-        const uint64_t until = until_ = min(min(pit_.next_irq(), devices_due()), min(next_input_, next_frame_));
-        r.limit_us = until > now ? static_cast<uint32_t>((until - now) / 1000u + 1u) : 1u;
+        until_ = min(min(pit_.next_irq(), devices_due()), min(next_input_, next_frame_));
+        // With interrupts off the CPU would not tell about a POPF that opens them.
+        if (firmware_ && firmware_->protected_mode() && !r.exit.irq_ready && interpreter_.run(until_, true)) continue;
+        r.limit_us = until_ > now ? static_cast<uint32_t>((until_ - now) / 1000u + 1u) : 1u;
         if (!vm_.run(r)) {
             fprintf(stderr, "vrtl: the kernel cannot run the VM\n");
             stop_ = Stop::kError;
@@ -146,6 +151,8 @@ bool Machine::handle(abi::VmRun& r) {
     case abi::kVmExitIntr:
         return true;
     case abi::kVmExitInt: // VM86: the CPU leaves INT n to us
+        // Those of the timer, Ctrl-C and critical errors go to protected mode as the devices' do.
+        if ((ex.mmio_gpa == 0x1C || ex.mmio_gpa == 0x23 || ex.mmio_gpa == 0x24) && interrupt(r, static_cast<uint32_t>(ex.mmio_gpa))) return true;
         r.event = abi::kVmEventSoftInt | static_cast<uint32_t>(ex.mmio_gpa & 0xFFu);
         return true;
     case abi::kVmExitIo: {
@@ -153,6 +160,7 @@ bool Machine::handle(abi::VmRun& r) {
             abi::VmRegs regs{};
             if (!vm_.get_regs(regs)) return false;
             firmware_->service(*this, regs);
+            r.exit.irq_ready = 0;
             return vm_.set_regs(regs);
         }
         uint32_t v = ex.io_data;
@@ -192,7 +200,13 @@ bool Machine::handle(abi::VmRun& r) {
     }
     case abi::kVmExitMmio:
         r.exit.irq_ready = 0; // the kernel tells after the instructions done here
-        return device(ex.mmio_gpa) && interpreter_.run(until_);
+        if (device(ex.mmio_gpa) && interpreter_.run(until_)) return true;
+        return fault(r, kVecPf, static_cast<uint32_t>(ex.vendor_info1));
+    case abi::kVmExitFault:
+        r.exit.irq_ready = 0;
+        // Ports and flags
+        if (ex.mmio_gpa == kVecGp && ex.vendor_info1 == 0 && interpreter_.run(until_)) return true;
+        return fault(r, static_cast<uint32_t>(ex.mmio_gpa), static_cast<uint32_t>(ex.vendor_info1));
     case abi::kVmExitShutdown: // a triple fault is how some guests reset
         stop_ = Stop::kReset;
         return true;
@@ -254,6 +268,24 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
     }
     if (!in && port == kResetPort && (v & 4u)) stop_ = Stop::kReset;
     return pics_.io(port, in, v) || pit_.io(port, in, v, now_ns());
+}
+
+// To the firmware, if that delivers this vector
+bool Machine::interrupt(abi::VmRun& r, uint32_t vector) {
+    if (!firmware_ || !firmware_->takes(vector)) return false;
+    abi::VmRegs regs{};
+    if (!vm_.get_regs(regs)) return false;
+    firmware_->interrupt(regs, vector);
+    r.exit.irq_ready = 0;
+    return vm_.set_regs(regs);
+}
+
+bool Machine::fault(abi::VmRun& r, uint32_t vector, uint32_t error) {
+    abi::VmRegs regs{};
+    if (!firmware_ || !firmware_->protected_mode() || !vm_.get_regs(regs)) return false;
+    firmware_->fault(regs, vector, error);
+    r.exit.irq_ready = 0;
+    return vm_.set_regs(regs);
 }
 
 void Machine::report(const abi::VmRun& r) {
