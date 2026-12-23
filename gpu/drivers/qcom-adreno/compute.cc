@@ -90,6 +90,7 @@ bool Driver::dispatch(const gpu::pipe::State& st, const gpu::pipe::Dispatch& d) 
     for (uint32_t i = 0; i < 3; ++i) dd.local[i] = c.local_size[i], dd.groups[i] = d.groups[i];
     dd.consts = consts.data(), dd.const_vec4 = c.const_vec4;
     if (!d.groups[0] || !d.groups[1] || !d.groups[2]) return true;
+    end_pass();
     const size_t mk = q_.mark();
     pm4::Writer& o = q_.cmd();
     // Earlier writes of the 2D engine and the CPU reach the shader through UCHE

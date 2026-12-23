@@ -13,6 +13,7 @@ enum class Stage : uint8_t { kVs, kHs, kDs, kGs, kFs, kCs };
 
 constexpr uint32_t kMaxTextures = 0xff; // SP_xS_TSIZE
 constexpr uint32_t kMaxSamplers = 0x3ff; // CP_LOAD_STATE6 units
+constexpr uint32_t kSamplerAlign = 16, kTextureAlign = 64;
 
 // Points the stage at its descriptor tables (desc::image/buffer entries of 64 bytes, desc::sampler entries of 16
 // bytes) and preloads them. With textures there must be a sampler table of at least one entry.

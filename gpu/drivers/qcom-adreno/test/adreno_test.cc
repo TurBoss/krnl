@@ -27,6 +27,7 @@
 #include "drivers/qcom-adreno/queue.h"
 #include "drivers/qcom-adreno/hooks.h"
 #include "drivers/qcom-adreno/draw.h"
+#include "drivers/qcom-adreno/border.h"
 #include "drivers/qcom-adreno/desc.h"
 #include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/hfi.h"
@@ -512,6 +513,11 @@ struct Model {
                         break;
                     case pm4::kSetMarker:
                     case pm4::kResetContextState:
+                        break;
+                    case pm4::kSkipIb2EnableGlobal:
+                    case pm4::kSkipIb2EnableLocal:
+                    case pm4::kSetVisibilityOverride:
+                        if (n != 1 || ring) return cp_fail("render pass packet"), false;
                         break;
                     case pm4::kBlit:
                         if (n != 1 || ring || a(0) != pm4::kBlitOpScale) return cp_fail("BLIT"), false;
@@ -3096,6 +3102,79 @@ static void test_compute() {
     CHECK_EQ(m.phys.live, 0u);
 }
 
+// Render passes across draws and the texture state of a stage
+static void test_render() {
+    using P = abi::PipeFmt;
+    GpuRig rig;
+    Model& m = rig.m;
+    const ChipInfo& chip = *find_chip(0x43050a01);
+    DmaBuf vram{};
+    CHECK(m.phys.alloc(8u << 20, vram));
+    {
+        Gpu g(chip, m.p);
+        CHECK(g.init() && g.start());
+        Driver drv;
+        CHECK(drv.init(g, chip, m.p, vram.pa, 8u << 20, 16u << 20));
+        fb::FbDev d;
+        d.pixels = reinterpret_cast<volatile uint32_t*>(vram.cpu);
+        d.vram_bytes = 8u << 20;
+        drv.hook(d);
+        auto surface = [&](P f, uint64_t off, uint32_t w, uint32_t h) {
+            gpu::pipe::Texture t;
+            t.fmt = f, t.width = w, t.height = h, t.mem = {off, 0};
+            t.mem.size = d.pipe_tex_size(&d, t);
+            gpu::pipe::Surface s;
+            s.fmt = f, s.mem = t.mem, s.tex_width = w, s.tex_height = h, s.width = w, s.height = h;
+            return s;
+        };
+        static gpu::pipe::State st;
+        st = gpu::pipe::State{};
+        st.ncolor = 1;
+        st.color[0] = surface(P::kR8G8B8A8Unorm, 0x100000, 64, 48);
+        st.zs = surface(P::kZ32FloatS8X24Uint, 0x200000, 64, 64);
+        gfx::Targets t;
+        CHECK(drv.begin_pass(st, t) && drv.pass_open());
+        CHECK(t.width == 64 && t.height == 48 && t.depth && t.stencil && t.color[0] == P::kR8G8B8A8Unorm);
+        const size_t n = drv.queue().words().size();
+        CHECK(drv.begin_pass(st, t)); // same targets: the pass goes on
+        CHECK_EQ(drv.queue().words().size(), n);
+        st.color[0] = surface(P::kR8G8B8A8Unorm, 0x300000, 64, 48);
+        CHECK(drv.begin_pass(st, t) && drv.queue().words().size() > n);
+        // Other operations and fences end the pass first
+        const uint32_t data[4] = {1, 2, 3, 4};
+        CHECK(d.pipe_write(&d, 0x10000, data, sizeof data));
+        CHECK(!drv.pass_open());
+        CHECK(drv.begin_pass(st, t));
+        CHECK(d.hw_fence(&d) != 0 && !drv.pass_open());
+        d.hw_wait_idle(&d);
+        CHECK(!m.cp_bad);
+        if (m.cp_bad) std::printf("cp: %s\n", m.cp_error.c_str());
+        // Without targets there is no render area
+        static gpu::pipe::State none;
+        none = gpu::pipe::State{};
+        CHECK(!drv.begin_pass(none, t));
+
+        // Textures: descriptors of the declared units, border colours, unbound units null
+        gpu::pipe::Texture tx;
+        tx.fmt = P::kR8G8B8A8Unorm, tx.width = tx.height = 32, tx.mem = {0x400000, 0}, tx.driver_layout = true;
+        tx.mem.size = d.pipe_tex_size(&d, tx);
+        st.tex[1][0].tex = tx;
+        st.tex[1][0].samp.border[0] = 1.0f;
+        st.tex[1][2].tex = tx;
+        draw::Stage fs;
+        usr::Vec<uint8_t> border;
+        CHECK(drv.stage_textures(st, 1, 3, fs, border));
+        CHECK(fs.ntex == 3 && fs.nsamp == 3 && fs.textures % 64 == 0 && fs.samplers % 16 == 0);
+        CHECK_EQ(border.size(), 2u * border::kEntryBytes);
+        st.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClamp;
+        CHECK(!drv.stage_textures(st, 1, 3, fs, border));
+        CHECK(drv.reason && std::strstr(drv.reason, "GL_CLAMP"));
+        drv.release();
+    }
+    m.phys.free(vram);
+    CHECK_EQ(m.phys.live, 0u);
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -3123,6 +3202,7 @@ int main() {
     test_hooks();
     test_draw();
     test_compute();
+    test_render();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

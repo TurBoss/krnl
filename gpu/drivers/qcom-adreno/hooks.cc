@@ -19,30 +19,6 @@ Driver* g_driver;
 constexpr uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 uint32_t bits(float f) { return __builtin_bit_cast(uint32_t, f); }
 
-// A surface of gpu-srv as a 2D engine target: driver layouts through surf, linear rows as they are
-struct Target {
-    surf::Planes planes;
-    layout::Layout linear;
-    rt::Surface rt;
-};
-
-bool target_of(const gpu::pipe::Surface& s, bool stencil_plane, Target& t) {
-    if (!s.valid() || !s.layers) return false;
-    if (!s.pitch) {
-        return surf::planes(surf::shape(s), t.planes) &&
-               surf::target(s, t.planes, mem::Space::iova(s.mem.vram), stencil_plane, t.rt);
-    }
-    // Linear surfaces of gpu-srv: one image at mem
-    const fmt::Info fi = fmt::info(s.fmt);
-    if (stencil_plane || s.layers > 1 || s.samples > 1 || !fi.cpp || fi.block_w != 1) return false;
-    layout::Desc d;
-    d.width = s.width, d.height = s.height, d.cpp = fi.cpp, d.tile = layout::Tile::kLinear, d.ubwc = false;
-    d.pitch = s.pitch;
-    if (!layout::compute(d, t.linear)) return false;
-    t.rt = rt::Surface{&t.linear, mem::Space::iova(s.mem.vram), s.fmt, 0, 0, 1};
-    return true;
-}
-
 // Format of texel copies: bits pass unchanged (SNORM would clamp -128, sRGB would round trip through linear), with
 // the same UBWC compatibility as the texture format (turnip copy_format)
 P copy_format(P f) {
@@ -66,6 +42,24 @@ bool integer(P f) {
 
 } // namespace
 
+bool target_of(const gpu::pipe::Surface& s, bool stencil_plane, Target& t) {
+    if (!s.valid() || !s.layers) return false;
+    if (!s.pitch) {
+        return surf::planes(surf::shape(s), t.planes) &&
+               surf::target(s, t.planes, mem::Space::iova(s.mem.vram), stencil_plane, t.rt);
+    }
+    // Linear surfaces of gpu-srv: one image at mem
+    const fmt::Info fi = fmt::info(s.fmt);
+    if (stencil_plane || s.layers > 1 || s.samples > 1 || !fi.cpp || fi.block_w != 1) return false;
+    layout::Desc d;
+    d.width = s.width, d.height = s.height, d.cpp = fi.cpp, d.tile = layout::Tile::kLinear, d.ubwc = false;
+    d.pitch = s.pitch;
+    if (!layout::compute(d, t.linear)) return false;
+    t.rt = rt::Surface{&t.linear, mem::Space::iova(s.mem.vram), s.fmt, 0, 0, 1};
+    return true;
+}
+
+
 bool Driver::init(Gpu& g, const ChipInfo& chip, const Platform& p, uint64_t vram_pa, uint64_t vram_bytes,
                   uint64_t reach) {
     release();
@@ -86,10 +80,11 @@ void Driver::release() {
     space_.release();
     gpu_->destroy_context(ctx_);
     if (g_driver == this) g_driver = nullptr;
-    gpu_ = nullptr, ready_ = false;
+    gpu_ = nullptr, ready_ = false, pass_open_ = false;
 }
 
 bool Driver::wait_idle() {
+    end_pass();
     if (q_.wait_idle(kIdleTimeoutUs)) return true;
     // A hung GPU: reset it and tell gpu-srv, which drops the work
     const bool ok = gpu_->recover();
@@ -121,6 +116,7 @@ bool Driver::copy(uint64_t dst, uint64_t src, uint64_t bytes) {
 }
 
 bool Driver::copy_from(uint64_t dst_iova, uint64_t src_iova, uint64_t bytes) {
+    end_pass();
     const size_t mk = q_.mark();
     pm4::Writer& o = q_.cmd();
     blit::begin(o, *chip_);
@@ -168,6 +164,7 @@ bool Driver::texel_copy(const gpu::pipe::Texture& t, uint32_t level, uint32_t la
     b.mask = rows.mask;
     const int32_t img[4] = {int32_t(x), int32_t(y), int32_t(x + w), int32_t(y + h)}, row[4] = {0, 0, int32_t(w), int32_t(h)};
     for (uint32_t i = 0; i < 4; ++i) b.dst[i] = to_tex ? img[i] : row[i], b.src[i] = to_tex ? row[i] : img[i];
+    end_pass();
     const size_t mk = q_.mark();
     pm4::Writer& o = q_.cmd();
     blit::begin(o, *chip_);
@@ -288,6 +285,7 @@ bool Driver::clear(const gpu::pipe::State& st, const gpu::pipe::Clear& c) {
         r = {st.scissor.x, st.scissor.y, x1 - st.scissor.x, y1 - st.scissor.y};
         return true;
     };
+    end_pass();
     const size_t mk = q_.mark();
     pm4::Writer& o = q_.cmd();
     bool begun = false;
@@ -356,6 +354,7 @@ bool Driver::blit(const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src, 
     if (dst.fmt == P::kZ24UnormS8Uint) bb.mask = (depth ? 0x7u : 0) | (stencil ? 0x8u : 0);
     const blit::Rect clip{b.clip.x, b.clip.y, b.clip.w, b.clip.h};
     bb.scissor = &clip;
+    end_pass();
     const size_t mk = q_.mark();
     pm4::Writer& o = q_.cmd();
     blit::begin(o, *chip_);
@@ -375,8 +374,8 @@ bool Driver::blit(const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src, 
 void Driver::hook(FbDev& d) {
     g_driver = this;
     dev_ = &d;
-    d.hw_flush = [](FbDev*) { (void)g_driver->q_.flush(); };
-    d.hw_fence = [](FbDev*) { return g_driver->q_.fence(); };
+    d.hw_flush = [](FbDev*) { g_driver->end_pass(), (void)g_driver->q_.flush(); };
+    d.hw_fence = [](FbDev*) { return g_driver->end_pass(), g_driver->q_.fence(); };
     d.hw_fence_passed = [](FbDev*, uint64_t t) { return g_driver->q_.passed(t); };
     d.hw_wait_idle = [](FbDev*) { (void)g_driver->wait_idle(); };
     d.hw_stop = [](FbDev*) { (void)g_driver->wait_idle(); };

@@ -10,9 +10,20 @@
 #include "drivers/qcom-adreno/gpu.h"
 #include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/mem.h"
+#include "drivers/qcom-adreno/draw.h"
 #include "drivers/qcom-adreno/queue.h"
+#include "drivers/qcom-adreno/rt.h"
+#include "drivers/qcom-adreno/surf.h"
 
 namespace fb::adreno {
+
+// A surface of gpu-srv as a render or 2D engine target: driver layouts through surf, linear rows as they are
+struct Target {
+    surf::Planes planes;
+    layout::Layout linear;
+    rt::Surface rt;
+};
+bool target_of(const gpu::pipe::Surface& s, bool stencil_plane, Target& t);
 
 class Driver {
 public:
@@ -41,6 +52,15 @@ public:
     void shader_destroy(gpu::pipe::Shader* s);
     bool dispatch_supported(const gpu::pipe::State& st, const gpu::pipe::Dispatch& d);
     bool dispatch(const gpu::pipe::State& st, const gpu::pipe::Dispatch& d);
+
+    // Rendering (render.cc): the direct pass of the bound targets stays open across draws until another operation
+    bool begin_pass(const gpu::pipe::State& st, gfx::Targets& t);
+    void end_pass();
+    bool pass_open() const { return pass_open_; }
+    // Texture and sampler descriptors of units [0, units) of a stage into scratch memory, border colours appended
+    // to border (entries of border::kEntryBytes)
+    bool stage_textures(const gpu::pipe::State& st, uint32_t stage, uint32_t units, draw::Stage& out,
+                        usr::Vec<uint8_t>& border);
     bool blit(const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src, const gpu::pipe::Blit& b);
     bool wait_idle();
 
@@ -74,6 +94,16 @@ private:
     mem::Space space_;
     Queue q_;
     bool ready_ = false;
+    // Targets of the open pass
+    struct PassKey {
+        abi::PipeFmt fmt = abi::PipeFmt::kNone;
+        uint64_t vram = 0;
+        uint32_t level = 0, layer = 0, layers = 0;
+        bool operator==(const PassKey&) const = default;
+    };
+    PassKey pass_[rt::kMaxColor + 2];
+    uint32_t pass_samples_ = 0;
+    bool pass_open_ = false;
 };
 
 } // namespace fb::adreno

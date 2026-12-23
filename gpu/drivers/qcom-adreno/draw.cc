@@ -5,6 +5,7 @@
 #include "drivers/qcom-adreno/draw.h"
 
 #include "drivers/qcom-adreno/cs.h"
+#include "drivers/qcom-adreno/regs.h"
 #include "drivers/qcom-adreno/tex.h"
 
 namespace fb::adreno::draw {
@@ -36,6 +37,7 @@ bool emit(usr::Vec<uint32_t>& ib, const ChipInfo& chip, const gpu::pipe::State& 
                               in.vs_stage.nsamp) &&
                     tex::emit(o, tex::Stage::kFs, in.fs_stage.textures, in.fs_stage.ntex, in.fs_stage.samplers,
                               in.fs_stage.nsamp);
+    if (ok && in.border) o.reg64(reg::kTpl1GfxBorderColorBase, in.border);
     if (ok) vfd::draw_params(o, in.index_offset, in.first_instance, in.restart, in.restart_index);
     if (!ok || !prim::emit(o, in.draw) || !o.ok) {
         (void)ib.resize(start);

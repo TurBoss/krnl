@@ -31,6 +31,7 @@ struct Inputs {
     uint32_t nattribs = 0;
     vfd::Memory mem;
     Stage vs_stage, fs_stage;
+    uint64_t border = 0; // border colour table of both stages (border::kTableAlign), 0: none
     gfx::Targets targets;
     bool polygons = true;
     prim::Draw draw;
