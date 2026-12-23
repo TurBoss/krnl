@@ -83,6 +83,14 @@ volatile uint32_t* hws(Engine& e);
 // Per-request overhead in dwords of emit_request_start() + request_end().
 uint32_t request_overhead(const Engine& e);
 
+// MCR registers from 12.70 on: multicast write, read of instance 0
+void mcr_multicast_write(Device& d, uint32_t reg, uint32_t v);
+uint32_t mcr_multicast_read(Device& d, uint32_t reg);
+
+// mtl.cc: PAT and MOCS of 12.70
+bool mtl_pat(Device& d);
+bool mtl_mocs(Device& d);
+
 // LRC state page dword indices (L/gt/intel_lrc_reg.h:14-28, 0x42 + 1 for RCS RPCS).
 inline constexpr uint32_t kCtxContextControl = 0x02, kCtxRingHead = 0x04, kCtxRingTail = 0x06, kCtxRingStart = 0x08;
 inline constexpr uint32_t kCtxRingCtl = 0x0a, kCtxTimestamp = 0x22, kCtxPdp0Udw = 0x30, kCtxPdp0Ldw = 0x32;

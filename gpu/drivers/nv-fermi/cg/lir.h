@@ -98,5 +98,14 @@ const char* allocate(Lir& L, uint32_t max_gprs, Vec<uint8_t>& phys, uint32_t& gp
 // emit.cc: final instruction words and the 20 word program header
 const char* encode(const Lir& L, const Vec<uint8_t>& phys, Vec<uint32_t>& out, uint32_t& insns);
 void build_sph(const SphDesc& d, uint32_t (&h)[kSphWords]);
+// Selection, allocation and the program header (appended to p.code), shared by the SM20 and Kepler encoders
+const char* lower(const gpu::shader::Module& m, const Sm20Options& o, Lir& L, Vec<uint8_t>& phys, Sm20Program& p);
+// Instruction word with the allocated registers; kBadInsn when one is out of range
+Insn with_regs(const LInst& in, const Vec<uint8_t>& phys);
+[[nodiscard]] constexpr bool has_target(Kind k) { return k == Kind::kBra || k == Kind::kSsy || k == Kind::kPbk || k == Kind::kPcnt; }
+// Relative branch target in bytes from the next instruction (emitFlow)
+[[nodiscard]] constexpr Insn with_rel(Insn w, int32_t rel) {
+    return (w & ~(Insn{0xffffff} << 26)) | Insn{uint32_t(rel) & 0xffffffu} << 26;
+}
 
 } // namespace fb::nvf::cg

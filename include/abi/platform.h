@@ -48,6 +48,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformSgiOdyssey = 51, // XIO widget part 0xc013
     kPlatformBcmV3d = 52,     // Broadcom V3D: hub, core 0 and its AXI bridge or power sequencer, compat names the SoC
     kPlatformBcmPm = 53,      // BCM2711/2712 power manager, for the V3D power domain
+    kPlatformMaliValhall = 55, // Arm Mali CSF (arm,mali-valhall-csf), first irq: job
 };
 
 struct PlatformDevInfo {
