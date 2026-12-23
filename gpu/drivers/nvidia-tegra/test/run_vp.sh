@@ -5,7 +5,7 @@
 cd "$(dirname "$0")/../../../.." || exit 1
 out=objs/nvidia-tegra-vp
 d=gpu/drivers/nvidia-tegra
-vp="$d/vp/compile.cc $d/vp/ra.cc $d/vp/emit.cc"
+vp="$d/vp/compile.cc $d/vp/ra.cc $d/vp/emit.cc gpu/core/shader/webs.cc"
 mkdir -p $out/tmp || exit 1
 export TMPDIR=$PWD/$out/tmp
 freestanding="-std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -Wall -Wextra -Werror -Iinclude -Iuser -Igpu"
