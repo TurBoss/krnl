@@ -46,6 +46,38 @@ The order of the disks may change between boots, so prefer an ID to `/dev/blkN`.
 
 `mount <service> <directory>` with any other first argument binds the path of a service, as before.
 
+## Encrypted volumes (LUKS)
+
+    luks dump /dev/blk1p2                      # what the header says; nothing secret
+    luks open /dev/blk1p2 secret               # asks for the passphrase
+    luks open -k /ext2/etc/disk.key /dev/blk1p2 secret
+    mount /dev/mapper/secret /secret rw
+    umount /secret
+    luks close secret                          # stores all changes and erases the key
+
+- LUKS1 and LUKS2 with `aes-xts-plain64` and keys of 256 or 512 bits, as `cryptsetup luksFormat` makes them; key slots with PBKDF2 (SHA-1,
+  SHA-256, SHA-512), Argon2i or Argon2id; sectors of 512 to 4096 bytes. `luks` refuses other ciphers, integrity protection, detached headers and
+  volumes whose re-encryption has not ended, and tells why. If one of the two headers of LUKS2 is damaged, the other one is used.
+- The volume is a disk like any other: `/dev/mapper/<name>`, which is also the next free `/dev/blkN`. Partitions and LVM volumes on it are found.
+  `mount` takes device paths of up to 31 characters.
+- Only uid 0 can open and close volumes. The disk or partition below is held exclusively while the volume is open, and a volume in use cannot be
+  closed. If the disk is unplugged, the volume and its key go with it.
+- A key file is used as it is, with a newline at its end if it has one; `-k -` reads it from the standard input.
+- `luks` derives the key in its own process, on up to as many CPUs as the key slot has lanes, and hands only the key of the volume to `blk-srv`.
+  The memory that Argon2 needs (up to 1 GiB with the defaults of `cryptsetup`) has to be free. Programs have 1 GiB of addresses on
+  aarch64, riscv64 and ppc64, and less on 32-bit machines: a slot of 1 GiB cannot be opened there. Use `--pbkdf-memory` with `cryptsetup`.
+- The passphrase and derived keys are erased after use, but there is no way yet to keep the memory of `luks` out of the swap area.
+- Discards go to the disk only if the header has the flag `allow-discards`, as they show which blocks are unused.
+
+`luks format /dev/blk1p2` makes a LUKS2 volume (AES-256-XTS, Argon2id) and erases what was in its first 16 MiB. `-s` sets the sector size (4096),
+`-m` the memory in MiB (256) and `-t` the passes (4) for Argon2id. Key slots are added, changed and removed with `cryptsetup` on Linux.
+
+`root=` cannot name an encrypted volume. That needs `luks` in the boot image, and a step in init before it mounts the root that asks for the
+passphrase on the console and then mounts `/dev/mapper/<name>`; `blk-srv` needs no change for it.
+
+Tests: `scripts/test-luks.sh` (headers and keys on the host, against `cryptsetup`), `scripts/test-luks-guest.py` (volumes in a QEMU guest) and
+`scripts/test-crypto.cc`.
+
 ## exFAT
 
 The FAT service recognizes exFAT 1.x on a partition or a whole disk. Use
