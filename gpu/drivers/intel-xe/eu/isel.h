@@ -48,6 +48,7 @@ public:
     Vec<VInst> code;
     Vec<VReg> regs;
     uint32_t payload_end = 0; // first GRF after the thread payload
+    bool halves = false;      // HF operands: their denormals need cr0.0 bit 10
 
 private:
     const gpu::shader::Module& m;

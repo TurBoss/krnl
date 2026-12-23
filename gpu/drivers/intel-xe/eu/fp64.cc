@@ -51,11 +51,10 @@ uint32_t native_doubles(const Gen& g) {
 // Below 2^-23 on Haswell for all mantissas, the PRM states none (docs/intel-gen6.md)
 float start_error(const Gen& g) { return g.verx10 == 75 ? 0x1p-22f : 0x1p-14f; }
 
-Inst keep_denormals() {
-    constexpr uint32_t kDoubleDenormals = 1u << 6;
+Inst keep_denormals(uint32_t bits) {
     Inst i;
     i.op = Op::kOr, i.exec = 1, i.nomask = true, i.thread_ctrl = kThreadSwitch;
-    i.dst = arf(kArfControl, Type::kUD), i.src[0] = scalar(i.dst), i.src[1] = imm_ud(kDoubleDenormals);
+    i.dst = arf(kArfControl, Type::kUD), i.src[0] = scalar(i.dst), i.src[1] = imm_ud(bits);
     return i;
 }
 
