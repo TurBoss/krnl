@@ -1,4 +1,4 @@
-// NVIDIA Tesla/Fermi DDC/I2C: NV50-style GPIO buses on the generic I2C core, G94+ pad mode switching
+// NVIDIA Tesla to Kepler DDC/I2C: NV50 and GF119 GPIO buses on the generic I2C core, G94+ pad mode switching
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -17,6 +17,7 @@ struct I2cPort {
     const Mmio* mmio = nullptr;
     uint32_t reg = 0, data = 0x7;
     uint32_t pad = 0; // 0xe500 + share * 0x50, 0 without a pad mux
+    uint8_t sense = 0; // shift of the sensed SCL/SDA bits: 0 before GF119, 4 from GF119 on
 };
 
 bool i2c_port_init(I2cPort& p, const Gpu& g, const CcbEntry& e);

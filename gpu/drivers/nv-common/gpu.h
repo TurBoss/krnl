@@ -30,6 +30,7 @@ struct Gpu;
 struct Bios;
 struct PllLimits;
 struct Disp;
+struct DispGf119;
 
 // PLL limit table versions 0x20/0x21 address PLLs through a per-chipset register map (nouveau bios/pll.c).
 enum class PllMap : uint8_t { kNone, kNv50, kG84 };
@@ -62,6 +63,7 @@ struct Gpu {
     VramHeap gpu_heap;    // VRAM beyond BAR1, reached through PRAMIN
     uint64_t scanout_vram = 0;
     Disp* disp = nullptr;
+    DispGf119* disp_gf119 = nullptr; // GF119+ EVO display
     const char* status = "probe";
     Sys sys;
 

@@ -343,6 +343,11 @@ constexpr Gen gen(const char* name, uint16_t verx10, const Layout* l, const OpTa
     return g;
 }
 
+constexpr Gen lpg(Gen g, bool systolic) {
+    g.df_math = true, g.has_systolic = systolic;
+    return g;
+}
+
 constexpr Gen kGens[] = {
     gen("gfx4", 40, &kGfx4Layout, &kOps40, &kGfx4Codes, kBaseTypes),
     gen("gfx4.5", 45, &kGfx45Layout, &kOps45, &kGfx4Codes, kBaseTypes),
@@ -355,6 +360,10 @@ constexpr Gen kGens[] = {
     gen("gfx11", 110, &kGfx11Layout, &kOps110, &kGfx11Codes, kGfx12Types),
     gen("gfx12", 120, &kXeLayout, &kOps120, &kXeCodes, kGfx12Types),
     gen("gfx12.5", 125, &kXeLayout, &kOps125, &kXeCodes, kGfx12Types | bit(Type::kBF)),
+    // Xe-LPG (Meteor Lake, Arrow Lake U/S) and Xe-LPG+ (Arrow Lake H): Gfx12.5 with doubles in the math pipe; no BF16
+    // or DPAS on Xe-LPG (Mesa MTL_CONFIG, arl_h; no PRM). gen_for(125) finds gfx12.5, gen_for_ip() these.
+    lpg(gen("xe-lpg", 125, &kXeLayout, &kOps125, &kXeCodes, kGfx12Types | bit(Type::kDF)), false),
+    lpg(gen("xe-lpg+", 125, &kXeLayout, &kOps125, &kXeCodes, kGfx12Types | bit(Type::kDF) | bit(Type::kBF)), true),
     gen("xe2", 200, &kXe2Layout, &kOps200, &kXeCodes, kGfx12Types | bit(Type::kBF) | bit(Type::kDF) | kInt64),
 };
 
@@ -368,6 +377,12 @@ const Gen* gen_for(uint32_t verx10) {
         if (g.verx10 == verx10) return &g;
     return nullptr;
 }
+const Gen* gen_for_ip(uint32_t ip) {
+    if (ip >= 1270 && ip <= 1274) return &kGens[ip == 1274 ? 12 : 11];
+    return gen_for(ip >= 2000 ? 200 : ip >= 1250 ? 125 : ip >= 1200 ? 120 : ip / 10);
+}
+static_assert(kGens[11].df_math && !kGens[11].has_systolic && kGens[12].df_math && kGens[12].has_systolic);
+
 const Gen* gen_at(uint32_t index) { return index < sizeof(kGens) / sizeof(kGens[0]) ? &kGens[index] : nullptr; }
 
 const char* op_name(Op op) {
