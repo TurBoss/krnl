@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "abi/endian.h"
+#include "common/crc32c.h"
 #include "common/decompress.h"
 #include "common/vec.h"
 
@@ -102,25 +103,14 @@ constexpr size_t   kNodeCacheSlots       = 32u;
 
 // --- Checksums (CRC32C Castagnoli & XXH64) ---
 
-inline uint32_t crc32c_raw(uint32_t seed, const uint8_t* data, size_t len) {
-    uint32_t crc = seed;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; ++b) {
-            crc = (crc >> 1) ^ (0x82F63B78u & (0u - (crc & 1u)));
-        }
-    }
-    return crc;
-}
-
 // Btrfs CRC32C: ~crc32c(~0u, data, len)
 inline uint32_t btrfs_crc32c(const uint8_t* data, size_t len) {
-    return ~crc32c_raw(0xFFFFFFFFu, data, len);
+    return ~usr::crc32c(0xFFFFFFFFu, data, len);
 }
 
 // Btrfs DIR_ITEM name hash: crc32c(~1u, name, len) without final invert (Linux fs/btrfs/hash.h).
 inline uint64_t btrfs_name_hash(const char* name, size_t len) {
-    return static_cast<uint64_t>(crc32c_raw(0xFFFFFFFEu, reinterpret_cast<const uint8_t*>(name), len));
+    return static_cast<uint64_t>(usr::crc32c(0xFFFFFFFEu, reinterpret_cast<const uint8_t*>(name), len));
 }
 
 // Btrfs XXH64 (seed = 0).
