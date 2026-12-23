@@ -98,6 +98,9 @@ inline constexpr uint32_t kPfWinPos = 0x68070, kPfWinSize = 0x68074, kPfCtl = 0x
 inline constexpr uint32_t kPsWinPos = 0x68170, kPsWinSize = 0x68174, kPsCtrl = 0x68180, kPsStride = 0x100;
 inline constexpr uint32_t kPsPipeStride = 0x800, kScalerEnable = 1u << 31;
 
+// BCS_SWCTRL (vol 2c), masked: Y tiles for the tiled sources and destinations of the legacy blits
+inline constexpr uint32_t kBcsSwctrl = 0x22200, kSwctrlTileYSrc = 1u << 0, kSwctrlTileYDst = 1u << 1;
+
 // ---- VLV/CHV display (Gen8 LP): the public CHV PRM has no display volume, values from Linux 7.3 i915 ----
 
 // Display MMIO base and the pipe, transcoder and cursor blocks of pipes A-C (intel_display_device.c:79-109, 158, 181)

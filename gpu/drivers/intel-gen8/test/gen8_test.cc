@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "model.h"
+#include "drivers/intel-common/render.h"
 #include "drivers/intel-gen8/pll.h"
 
 #include <stdlib.h>
@@ -12,6 +13,18 @@ void* malloc(size_t n) { return ::malloc(n); }
 void free(void* p) { ::free(p); }
 }
 bool fb::xe::Sys::getenv_log() { return ::getenv("GEN8_LOG") != nullptr; }
+
+// What render.cc and render_shadow.cc give the blitter, for a device without 3D state
+namespace fb::gen8 {
+bool engine_order(Device& d, Engine& next) {
+    Engine* other = &next == d.rcs ? d.bcs : d.rcs;
+    return !other || !other->ok || engine_idle(*other);
+}
+bool gpu_idle(Device& d) { return (!d.bcs || !d.bcs->ok || engine_idle(*d.bcs)) && (!d.rcs || !d.rcs->ok || engine_idle(*d.rcs)); }
+bool before_gpu_read(Device&, const gpu::pipe::Mem&) { return true; }
+bool before_gpu_write(Device&, const gpu::pipe::Mem&) { return true; }
+void shadows_gpu_wrote(Device&, const gpu::pipe::Mem&) {}
+} // namespace fb::gen8
 
 namespace {
 
@@ -152,6 +165,7 @@ struct Gpu {
         CHECK(engines_stop(d));
         d.width = kW, d.height = kH, d.pitch = kPitch, d.fb_bytes = kPitch * kH;
         CHECK(pool_init(d, kFb, kPitch * kH, kAperture, 8ull << 30));
+        aperture();
         pat_init(d);
         CHECK(ppgtt_init(d));
         CHECK(blt_init(d));
@@ -162,6 +176,15 @@ struct Gpu {
         fence_hooks(d), sys_hooks(d), display_hooks(d);
         d.sys_limit = 64u << 20;
         d.gpu_reset = [](FbDev*, const GpuReset&) { ++self->told; };
+    }
+
+    // The CPU's view of the pool behind the framebuffer: pool_init() takes these pages in one piece
+    void aperture() {
+        const uint64_t fb_end = (kPitch * kH + kPage - 1) & ~uint64_t{kPage - 1};
+        uint8_t* first = Model::ggtt(d.pool + fb_end);
+        CHECK(first != nullptr);
+        d.aperture = reinterpret_cast<volatile uint8_t*>(reinterpret_cast<uintptr_t>(first) - fb_end);
+        for (uint64_t off = fb_end; off < d.vram_bytes; off += kPage) CHECK(Model::ggtt(d.pool + off) == first + (off - fb_end));
     }
 
     // What the firmware left: pages in the GGTT and one plane showing them
@@ -225,6 +248,132 @@ void test_modes(Gpu& g) {
     g_card.step = 0;
 }
 
+// The blitter between linear rows and Y tiles (BCS_SWCTRL), as the shared render code uses it
+void test_blt_tiled(Gpu& g) {
+    Device& d = g.d;
+    CHECK(d.blt_tiled); // the self-test passed
+    constexpr uint64_t kT = 4096 * 600, kL = 4096 * 620, kM = 4096 * 640, kS = 4096 * 700, kS2 = 4096 * 720;
+    constexpr uint32_t kTp = 512, kTh = 64, kLp = 768, kMp = 836, kRows = 48;
+    const auto set = [&](uint64_t off, uint8_t v) { uint8_t* p = Model::ggtt(d.pool + off); CHECK(p != nullptr); if (p) *p = v; };
+    const auto pat = [](uint64_t i) { return static_cast<uint8_t>(i * 13 + i / 251 * 7 + 3); };
+    const auto tbyte = [&](uint32_t x, uint32_t y) { return g.byte(kT + Model::tile_y(kTp, x, y)); };
+    const auto snap = [&] {
+        std::vector<uint8_t> s(kTp * kTh);
+        for (uint32_t y = 0; y < kTh; ++y) for (uint32_t x = 0; x < kTp; ++x) s[y * kTp + x] = tbyte(x, y);
+        return s;
+    };
+    const BltSurf t{d.pool + kT, kTp, true}, l{d.pool + kL, kLp}, m{d.pool + kM, kMp};
+    for (uint32_t i = 0; i < kLp * kRows; ++i) set(kL + i, pat(i));
+
+    // to the tiles and back at odd positions, across tile columns and rows; elements of 3 bytes go as bytes
+    for (const uint32_t b : {16u, 1u, 3u, 8u, 2u}) {
+        const uint32_t w = 336 / b;
+        for (uint32_t i = 0; i < kTp * kTh; ++i) set(kT + i, 0x55);
+        for (uint32_t i = 0; i < kMp * kRows; ++i) set(kM + i, 0x66);
+        CHECK(blt_copy(d, b, t, 5, 7, l, 1, 2, w, 40) && blt_copy(d, b, m, 3, 1, t, 5, 7, w, 40) && g.idle());
+        uint32_t bad = 0;
+        for (uint32_t y = 0; y < kTh; ++y)
+            for (uint32_t x = 0; x < kTp; ++x) {
+                const bool in = x >= 5 * b && x < 5 * b + 336 && y >= 7 && y < 47;
+                bad += tbyte(x, y) != (in ? pat((y - 5) * kLp + x - 4 * b) : 0x55);
+            }
+        for (uint32_t y = 0; y < kRows; ++y)
+            for (uint32_t x = 0; x < kMp; ++x) {
+                const bool in = x >= 3 * b && x < 3 * b + 336 && y >= 1 && y < 41;
+                bad += g.byte(kM + y * kMp + x) != (in ? pat((y + 1) * kLp + x - 2 * b) : 0x66);
+            }
+        if (bad) printf("tiled copy, %u bytes: %u wrong\n", b, bad);
+        CHECK(bad == 0);
+    }
+    // from the third tile column and second tile row on, where the base moves by whole tiles
+    for (uint32_t i = 0; i < kMp * kRows; ++i) set(kM + i, 0x66);
+    std::vector<uint8_t> before = snap();
+    CHECK(blt_copy(d, 4, t, 70, 33, l, 1, 2, 40, 20) && blt_copy(d, 4, m, 3, 1, t, 70, 33, 40, 20) && g.idle());
+    std::vector<uint8_t> after = snap();
+    uint32_t bad = 0;
+    for (uint32_t y = 0; y < kTh; ++y)
+        for (uint32_t x = 0; x < kTp; ++x) {
+            const bool in = x >= 280 && x < 440 && y >= 33 && y < 53;
+            bad += after[y * kTp + x] != (in ? pat((y - 31) * kLp + x - 276) : before[y * kTp + x]);
+        }
+    for (uint32_t y = 0; y < kRows; ++y)
+        for (uint32_t x = 0; x < kMp; ++x) {
+            const bool in = x >= 12 && x < 172 && y >= 1 && y < 21;
+            bad += g.byte(kM + y * kMp + x) != (in ? pat((y + 1) * kLp + x - 8) : 0x66);
+        }
+    CHECK(bad == 0);
+    CHECK(g.model.eng[1].swctrl == 0); // linear blits find the Y tile bits off
+
+    // a fill of tiles; 8-byte ones have no colour
+    before = snap();
+    CHECK(blt_fill(d, 2, t, 9, 30, 70, 5, 0x1234beef) && g.idle());
+    CHECK(!blt_fill(d, 8, t, 0, 0, 1, 1, 0));
+    after = snap();
+    bad = 0;
+    for (uint32_t y = 0; y < kTh; ++y)
+        for (uint32_t x = 0; x < kTp; ++x) {
+            const bool in = x >= 18 && x < 158 && y >= 30 && y < 35;
+            bad += after[y * kTp + x] != (in ? (x % 2 ? 0xbe : 0xef) : before[y * kTp + x]);
+        }
+    CHECK(bad == 0);
+
+    // overlaps: rows of tiles in bands down and up, refused within the same rows, between unlike surfaces, and for
+    // linear pitches of partial cache lines
+    struct Move { uint32_t b, sx, sy, dx, dy, w, h; };
+    for (const Move& v : {Move{4, 4, 9, 6, 12, 20, 30}, Move{16, 2, 7, 1, 2, 10, 20}, Move{1, 100, 3, 3, 4, 300, 50}}) {
+        before = snap();
+        CHECK(blt_copy(d, v.b, t, v.dx, v.dy, t, v.sx, v.sy, v.w, v.h) && g.idle());
+        after = snap();
+        bad = 0;
+        for (uint32_t y = 0; y < kTh; ++y)
+            for (uint32_t x = 0; x < kTp; ++x) {
+                const bool in = x >= v.dx * v.b && x < (v.dx + v.w) * v.b && y >= v.dy && y < v.dy + v.h;
+                bad += after[y * kTp + x] != (in ? before[(y - v.dy + v.sy) * kTp + x - v.dx * v.b + v.sx * v.b] : before[y * kTp + x]);
+            }
+        if (bad) printf("overlapping tiled copy, %u bytes: %u wrong\n", v.b, bad);
+        CHECK(bad == 0);
+    }
+    const uint32_t blits = g.model.eng[1].blits;
+    CHECK(!blt_copy(d, 4, t, 10, 4, t, 12, 4, 8, 3));
+    CHECK(!blt_copy(d, 4, m, 5, 2, m, 2, 1, 10, 4));
+    CHECK(!blt_copy(d, 4, {t.addr, kTp}, 0, 0, t, 0, 0, 4, 4));
+    CHECK(!blt_copy(d, 4, {t.addr + 64, kTp, true}, 0, 0, l, 0, 0, 4, 4)); // tiled bases are whole pages
+    CHECK(g.model.eng[1].blits == blits);
+
+    // linear copies of the pool: rows of the blitter, or the CPU for unaligned ones
+    for (uint32_t i = 0; i < 70004; ++i) set(kS + i, pat(i)), set(kS2 + i, 0);
+    CHECK(blt_copy_linear(d, kS2, kS, 70000) && g.idle() && g.model.eng[1].blits > blits);
+    bad = 0;
+    for (uint32_t i = 0; i < 70004; ++i) bad += g.byte(kS2 + i) != (i < 70000 ? pat(i) : 0);
+    CHECK(bad == 0);
+    CHECK(blt_copy_linear(d, kS2 + 1, kS + 2, 1001));
+    bad = 0;
+    for (uint32_t i = 0; i < 1001; ++i) bad += g.byte(kS2 + 1 + i) != pat(i + 2);
+    CHECK(bad == 0 && !blt_copy_linear(d, d.vram_bytes - 8, kS, 16));
+
+    // blits of 16-byte texels from linear rows into tiles; none scaled or from X tiles
+    gpu::pipe::Surface ss, ds;
+    ss.fmt = ds.fmt = abi::PipeFmt::kR32G32B32A32Float;
+    ss.mem = {kL, uint64_t{kLp} * kRows}, ss.pitch = kLp, ss.width = kLp / 16, ss.height = kRows;
+    ds.mem = {kT, uint64_t{kTp} * kTh}, ds.pitch = kTp, ds.width = kTp / 16, ds.height = kTh, ds.tiling = kTilesY;
+    before = snap();
+    CHECK(blt_blit(d, ds, {4, 30, 10, 12}, ss, {2, 3, 10, 12}) && g.idle());
+    after = snap();
+    bad = 0;
+    for (uint32_t y = 0; y < kTh; ++y)
+        for (uint32_t x = 0; x < kTp; ++x) {
+            const bool in = x >= 64 && x < 224 && y >= 30 && y < 42;
+            bad += after[y * kTp + x] != (in ? pat((y - 27) * kLp + x - 32) : before[y * kTp + x]);
+        }
+    CHECK(bad == 0);
+    CHECK(!blt_blit(d, ds, {4, 30, 10, 12}, ss, {2, 3, 10, 11}));
+    ds.tiling = kTilesX;
+    CHECK(!blt_blit(d, ds, {4, 30, 10, 12}, ss, {2, 3, 10, 12}));
+    ds.tiling = kTilesY, ds.mem.size = uint64_t{kTp} * 32; // the rectangle leaves the BO
+    CHECK(!blt_blit(d, ds, {4, 30, 10, 12}, ss, {2, 3, 10, 12}));
+    CHECK(g.model.eng[1].swctrl == 0);
+}
+
 void test_gpu(Platform p, uint16_t device) {
     const uint32_t errors = g_card.errors;
     Gpu g(p, device);
@@ -254,6 +403,8 @@ void test_gpu(Platform p, uint16_t device) {
     CHECK(d.hw_copy_area(&d, b, a, 12, 6, 1));
     CHECK(g.idle());
     CHECK(g.byte(b.off) == 0xab && g.byte(b.off + 2 * 1000 + 6) == 0xab && g.byte(b.off + 7) == 0);
+
+    test_blt_tiled(g);
 
     // text
     const uint8_t glyph[] = {0x80, 0x01, 0xff, 0x3c, 0x00, 0x81}; // 10 pixels wide, 3 rows

@@ -30,6 +30,8 @@ struct ModelEngine {
     bool hung = false;       // executes nothing until a reset
     uint32_t csb_w = 0;      // last CSB entry written
     uint32_t submits = 0, lite = 0, inhibited = 0, commands = 0, blits = 0;
+    uint32_t swctrl = 0;     // BCS_SWCTRL, saved with the context
+    bool unflushed = false;  // blits since the last MI_FLUSH_DW
 };
 
 // Decodes MI, PIPE_CONTROL and blitter commands; anything else counts as an error
@@ -109,7 +111,7 @@ struct Model {
         for (ModelEngine& e : eng)
             if (v & e.domain) {
                 CHECK(at(e.base + reg::kResetCtl) & reg::kResetReady); // vol 2c RESET_CTL handshake first
-                e.hung = e.active = e.queued = false, e.lrca = 0;
+                e.hung = e.active = e.queued = false, e.lrca = 0, e.swctrl = 0;
                 at(e.base + reg::kResetCtl) = 0;
                 e.csb_w = (e.icl ? reg::kCsbEntriesIcl : reg::kCsbEntries) - 1;
             }
@@ -165,7 +167,7 @@ struct Model {
         CHECK(img != nullptr);
         if (!img) return;
         const uint32_t ctl = rd32(img + kCtxControl * 4);
-        if (!same && ctl & reg::kCtxRestoreInhibit) ++e.inhibited;
+        if (!same && ctl & reg::kCtxRestoreInhibit) ++e.inhibited, e.swctrl = 0;
         if (same) ++e.lite;
         e.lrca = lrca;
         csb(e, same ? reg::kCsPreempted | reg::kCsLiteRestore : reg::kCsIdleToActive, static_cast<uint32_t>(desc >> 32));
@@ -220,6 +222,7 @@ struct Model {
             if (op == 0) return 1;
             if (op == 0x26) { // MI_FLUSH_DW, 4 dwords with 32-bit data
                 CHECK((h & 0x3f) == 2);
+                e.unflushed = false;
                 if ((h >> 14 & 3) == 1) store(dw(1) & 4, pml4, (dw(1) & ~7u) | uint64_t{dw(2) & 0xffff} << 32, dw(3));
                 return 4;
             }
@@ -229,6 +232,7 @@ struct Model {
                 return 3;
             }
             if (op == 0x0a) return CHECK(batch), 1;
+            if (op == 0x22) return lri(e, dw);
             return CHECK(!"MI command"), 0;
         }
         if (type == 3 && (h >> 16) == (reg::kPipeControl >> 16)) {
@@ -241,53 +245,92 @@ struct Model {
         return CHECK(!"command type"), 0;
     }
 
+    // MI_LOAD_REGISTER_IMM; BCS_SWCTRL is masked and may change its Y tile bits only after a flush (vol 2c)
+    template <class Dw> uint32_t lri(ModelEngine& e, Dw&& dw) {
+        const uint32_t h = dw(0), len = (h & 0xff) + 2;
+        CHECK(len % 2 == 1 && !(h & 0xf00));
+        for (uint32_t i = 1; i + 1 < len; i += 2) {
+            const uint32_t r = dw(i) & 0x7ffffc, v = dw(i + 1);
+            CHECK(!(dw(i) >> 18)); // bits 22:18 of the offset (vol 2b MI_LOAD_REGISTER_IMM)
+            if (r != reg::kBcsSwctrl) { at(r) = v; continue; }
+            CHECK(e.base == reg::kBcsBase);
+            const uint32_t now = (e.swctrl & ~(v >> 16)) | (v & v >> 16 & 0xffff);
+            CHECK(!((now ^ e.swctrl) & 3) || !e.unflushed);
+            e.swctrl = now;
+        }
+        return len;
+    }
+
     struct Rect { uint32_t x1, y1, x2, y2; };
     static Rect rect(uint32_t a, uint32_t b) { return {a & 0xffff, a >> 16, b & 0xffff, b >> 16}; }
     static uint32_t bpp(uint32_t br13) { const uint32_t d = br13 >> 24 & 3; return d == 3 ? 4 : d ? 2 : 1; }
 
+    // Y-major tiles of 128 bytes by 32 rows in columns of 16 bytes (vol 5 Tiling Algorithm, TiledOffsetY)
+    static uint64_t tile_y(uint64_t pitch, uint32_t x, uint32_t y) {
+        return y / 32 * pitch * 32 + x / 128 * 4096 + x % 128 / 16 * 512 + y % 32 * 16 + x % 16;
+    }
+
+    // A blit operand: linear with a signed pitch in bytes, or with the tiling bit Y tiles by BCS_SWCTRL and a pitch in
+    // dwords; X tiles are not modelled, and the driver never has the Y bit on for a linear operand.
+    struct Operand {
+        uint64_t base;
+        int64_t pitch;
+        bool tiled;
+    };
+    static Operand operand(const ModelEngine& e, uint64_t base, uint32_t pitch, bool tiled, uint32_t y_bit) {
+        CHECK(!tiled == !(e.swctrl & y_bit));
+        if (!tiled) return CHECK(base % 64 == 0), Operand{base, static_cast<int16_t>(pitch & 0xffff), false};
+        const uint32_t bytes = (pitch & 0xffff) * 4;
+        CHECK(base % 4096 == 0 && bytes % 128 == 0 && !(pitch & 0x8000)); // vol 2b XY_SRC_COPY_BLT
+        return {base, bytes, true};
+    }
+
     template <class Dw> uint32_t blit(ModelEngine& e, Dw&& dw, uint64_t pml4) {
         const uint32_t h = dw(0), op = h >> 22 & 0x7f, len = (h & 0xff) + 2, br13 = dw(1), bytes = bpp(br13);
-        const int32_t pitch = static_cast<int16_t>(br13 & 0xffff);
         const Rect r = rect(dw(2), dw(3));
-        const uint64_t dst = dw(4) | uint64_t{dw(5) & 0xffff} << 32;
-        CHECK(dst % 64 == 0);                                     // linear bases (vol 2b XY_COLOR_BLT)
-        CHECK(r.x2 > r.x1 && r.y2 > r.y1);
+        const Operand to = operand(e, dw(4) | uint64_t{dw(5) & 0xffff} << 32, br13, h & reg::kBltDstTiled, reg::kSwctrlTileYDst);
+        CHECK(r.x2 > r.x1 && r.y2 > r.y1 && r.x2 <= 0x7fff && r.y2 <= 0x7fff);
         CHECK(bytes != 4 || (h >> 20 & 3) == 3);                  // all channels at 32 bpp
         ++e.blits;
-        const auto px = [&](uint64_t base, int32_t p, uint32_t x, uint32_t y) { return ppgtt(pml4, base + int64_t{p} * y + uint64_t{x} * bytes); };
+        e.unflushed = true;
+        const auto px = [&](const Operand& s, uint32_t x, uint32_t y) {
+            return ppgtt(pml4, s.base + (s.tiled ? tile_y(s.pitch, x * bytes, y) : s.pitch * y + uint64_t{x} * bytes));
+        };
         const auto put = [&](uint8_t* q, uint32_t v) { CHECK(q != nullptr); if (q) memcpy(q, &v, bytes); };
         if (op == 0x50) { // XY_COLOR_BLT
             CHECK(len == 7 && (br13 >> 16 & 0xff) == 0xf0);
             for (uint32_t y = r.y1; y < r.y2; ++y)
-                for (uint32_t x = r.x1; x < r.x2; ++x) put(px(dst, pitch, x, y), dw(6));
+                for (uint32_t x = r.x1; x < r.x2; ++x) put(px(to, x, y), dw(6));
             return len;
         }
         if (op == 0x53) { // XY_SRC_COPY_BLT: whole source first, as overlapping copies come out
             CHECK(len == 10 && (br13 >> 16 & 0xff) == 0xcc);
-            const uint32_t sx = dw(6) & 0xffff, sy = dw(6) >> 16;
-            const int32_t spitch = static_cast<int16_t>(dw(7) & 0xffff);
-            const uint64_t src = dw(8) | uint64_t{dw(9) & 0xffff} << 32;
-            CHECK(src % 64 == 0);
+            const uint32_t sx = dw(6) & 0xffff, sy = dw(6) >> 16, w = r.x2 - r.x1, ht = r.y2 - r.y1;
+            const Operand from = operand(e, dw(8) | uint64_t{dw(9) & 0xffff} << 32, dw(7), h & reg::kBltSrcTiled, reg::kSwctrlTileYSrc);
+            CHECK(sx + w <= 0x7fff && sy + ht <= 0x7fff);
+            if (from.base == to.base && (to.tiled || from.tiled)) // the driver keeps rectangles in Y tiles apart
+                CHECK(sx + w <= r.x1 || r.x2 <= sx || sy + ht <= r.y1 || r.y2 <= sy);
+            if (from.base == to.base && !to.tiled) CHECK(to.pitch % 64 == 0); // vol 10 BLT Programming Restrictions
             std::vector<uint32_t> tmp;
-            for (uint32_t y = 0; y < r.y2 - r.y1; ++y)
-                for (uint32_t x = 0; x < r.x2 - r.x1; ++x) {
+            for (uint32_t y = 0; y < ht; ++y)
+                for (uint32_t x = 0; x < w; ++x) {
                     uint32_t v = 0;
-                    if (uint8_t* q = px(src, spitch, sx + x, sy + y)) memcpy(&v, q, bytes);
+                    if (uint8_t* q = px(from, sx + x, sy + y)) memcpy(&v, q, bytes);
                     else CHECK(!"source page");
                     tmp.push_back(v);
                 }
             size_t i = 0;
             for (uint32_t y = r.y1; y < r.y2; ++y)
-                for (uint32_t x = r.x1; x < r.x2; ++x) put(px(dst, pitch, x, y), tmp[i++]);
+                for (uint32_t x = r.x1; x < r.x2; ++x) put(px(to, x, y), tmp[i++]);
             return len;
         }
         if (op == 0x71) { // XY_MONO_SRC_COPY_IMMEDIATE_BLT: rows padded to 16 bits, leftmost pixel in bit 7
             const uint32_t dwl = len - 8, w = r.x2 - r.x1, row = ((w + 7) / 8 + 1) & ~1u;
-            CHECK(dwl % 2 == 0 && dwl * 4 >= row * (r.y2 - r.y1));
+            CHECK(dwl % 2 == 0 && dwl * 4 >= row * (r.y2 - r.y1) && !to.tiled);
             for (uint32_t y = 0; y < r.y2 - r.y1; ++y)
                 for (uint32_t x = 0; x < w; ++x) {
                     const uint32_t b = y * row + x / 8, byte = dw(8 + b / 4) >> 8 * (b % 4) & 0xff;
-                    put(px(dst, pitch, r.x1 + x, r.y1 + y), byte >> (7 - x % 8) & 1 ? dw(7) : dw(6));
+                    put(px(to, r.x1 + x, r.y1 + y), byte >> (7 - x % 8) & 1 ? dw(7) : dw(6));
                 }
             return len;
         }

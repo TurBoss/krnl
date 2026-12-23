@@ -2461,8 +2461,9 @@ GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/dri
 	include/abi/pci.h user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
 # fb_intel_io.o comes with GEN6_OBJS
-GEN8_OBJS := $(patsubst %,$(USER_DIR)/fb_gen8_%.o,driver uncore topology gtt ppgtt lrc engine blt display display_chv dpio_chv pll)
-GEN8_HDRS := $(wildcard gpu/drivers/intel-gen8/*.h) gpu/drivers/intel-common/io.h gpu/drivers/intel-common/hang.h gpu/drivers/intel-common/devid.h \
+GEN8_OBJS := $(patsubst %,$(USER_DIR)/fb_gen8_%.o,driver uncore topology gtt ppgtt lrc engine blt display display_chv dpio_chv pll \
+	layout rcs render_state render_depth render_compute $(INTEL_RENDER))
+GEN8_HDRS := $(wildcard gpu/drivers/intel-gen8/*.h) $(INTEL_RENDER_HDRS) gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-common/io.h gpu/drivers/intel-common/hang.h gpu/drivers/intel-common/devid.h \
 	gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h \
 	$(FB_DRV_H) $(ABI_HDRS) include/abi/pci.h user/common/ring_client.h
 
@@ -3105,7 +3106,11 @@ $(USER_DIR)/fb_gen6_%.o: gpu/drivers/intel-common/%.cc $(GEN6_HDRS)
 
 $(USER_DIR)/fb_gen8_%.o: gpu/drivers/intel-gen8/%.cc $(GEN8_HDRS)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) -DINTEL_GEN8 -Igpu -Ii2c -c $< -o $@
+
+$(USER_DIR)/fb_gen8_%.o: gpu/drivers/intel-common/%.cc $(GEN8_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -DINTEL_GEN8 -Igpu -Ii2c -c $< -o $@
 
 $(USER_DIR)/fb_intel_%.o: gpu/drivers/intel-common/%.cc $(GEN6_HDRS)
 	@mkdir -p $(dir $@)

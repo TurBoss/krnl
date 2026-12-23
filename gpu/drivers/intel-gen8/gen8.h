@@ -188,6 +188,9 @@ void fence_hooks(Device& d);
 // blt.cc
 bool blt_init(Device& d);
 
+// rcs.cc
+bool rcs_init(Device& d); // creates the render engine, its setup runs in each new context
+
 // display.cc
 bool display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used);
 void display_hooks(Device& d);

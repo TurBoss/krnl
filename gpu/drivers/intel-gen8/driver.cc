@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gen8.h"
+#include "drivers/intel-common/render.h"
 #include "regs.h"
 #include "common/lru_cache.h"
 
@@ -49,12 +50,21 @@ uint32_t lrc_pages(const Device& d) {
     return pages;
 }
 
-bool rcs_init(Device& d) {
-    auto* e = gpu::make<Engine>();
-    if (!e) return d.fail("rcs: out of memory");
-    e->name = "rcs", e->cls = EngineClass::kRender, e->base = reg::kRcsBase, e->reset = reg::kGdrstRender;
-    d.rcs = e;
-    return engine_start(d, *e);
+// The render engine with the 3D pipeline and compute behind the pipe hooks
+void render_start(Device& d) {
+    if (!rcs_init(d)) {
+        add(d, " rcs failed: ");
+        return add(d, d.status);
+    }
+    if (!render_init(d) || !rect_init(d)) {
+        add(d, " rcs 3d failed: ");
+        return add(d, d.status);
+    }
+    const auto text = d.hw_blit_mono1bpp; // the blitter needs no change of engines for text
+    render_hook(d);
+    if (text) d.hw_blit_mono1bpp = text;
+    fence_hook(d); // submits queued draws before the fence
+    add(d, " rcs 3d");
 }
 
 bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
@@ -127,9 +137,8 @@ FbDev* probe_intel_gen8_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!d.bcs || !d.bcs->ok) add(d, d.status);
     d.lrc_pages = lrc_pages(d);
     if (d.lrc_pages != d.info_hw->lrc_pages) d.log("rcs: context pages ", d.lrc_pages);
-    add(d, rcs_init(d) ? " rcs ok" : " rcs failed: ");
-    if (!d.rcs || !d.rcs->ok) add(d, d.status);
     fence_hooks(d), sys_hooks(d), status_hooks(d), display_hooks(d);
+    render_start(d);
     d.hw_info = d.info;
     d.hw_stop = stop_hook;
     return dp;
