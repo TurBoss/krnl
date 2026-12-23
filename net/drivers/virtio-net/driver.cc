@@ -13,12 +13,9 @@ using usr::VirtqUsedElem;
 using usr::kVringDescFNext;
 using usr::kVringDescFWrite;
 
-constexpr uint32_t kCsum = 1u << 0;
-constexpr uint32_t kGuestCsum = 1u << 1;
-constexpr uint32_t kMac = 1u << 5;
-constexpr uint32_t kHostTso4 = 1u << 11;
-constexpr uint32_t kHostTso6 = 1u << 12;
-constexpr uint32_t kRxControl = (1u << 17) | (1u << 18); // CTRL_VQ and CTRL_RX
+constexpr uint32_t kCsum = hw::kVirtioNetFCsum, kGuestCsum = hw::kVirtioNetFGuestCsum, kMac = hw::kVirtioNetFMac;
+constexpr uint32_t kHostTso4 = hw::kVirtioNetFHostTso4, kHostTso6 = hw::kVirtioNetFHostTso6;
+constexpr uint32_t kRxControl = hw::kVirtioNetFCtrlVq | hw::kVirtioNetFCtrlRx;
 constexpr uint8_t kPromisc = 0, kAllMulti = 1; // VIRTIO_NET_CTRL_RX commands
 constexpr uint32_t kBufStride       = 1536u;
 constexpr uint32_t kTsoBufStride    = 65536u;
@@ -197,7 +194,7 @@ bool vnet_wait_tx(VirtioNetDev* d, NicDev* self, abi::IoRing& ring, bool drain_a
 void vnet_write_hdr(uint8_t* hdr, size_t hdr_len, const TxOffload* off) {
     for (size_t i = 0; i < hdr_len; ++i) hdr[i] = 0;
     if (!off || (off->flags & TxOffload::kCsumL4) == 0u) return;
-    hdr[0] = 1u; // VIRTIO_NET_HDR_F_NEEDS_CSUM
+    hdr[0] = hw::kVirtioNetHdrNeedsCsum;
     if ((off->flags & TxOffload::kTso) != 0u) {
         hdr[1] = (off->flags & TxOffload::kIpv6) ? 4u : 1u; // VIRTIO_NET_HDR_GSO_TCPV6 / TCPV4
         abi::wr_le16(hdr + 2, static_cast<uint16_t>(off->l2_len + off->l3_len + off->l4_len));

@@ -4,7 +4,7 @@
 `include/abi/vm.h`). Only root may create virtual machines.
 
 ```
-vrtl [-m MiB] -kernel FILE [-append ARGS] [-initrd FILE]
+vrtl [-m MiB] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]...
 vrtl FILE.com [ARGS]
 ```
 
@@ -13,8 +13,10 @@ is too, or a 32-bit Multiboot ELF file. The guest's first serial port is the ter
 
 ```
 vrtl -m 64 -kernel bzImage -append 'console=ttyS0'
-vrtl -m 128 -kernel krnl.bzImage
+vrtl -m 128 -kernel krnl.bzImage -disk root.img -append root=/dev/blk0
 ```
+
+`-disk` takes an image or a block device of the host, with `,ro` read-only.
 
 Ctrl-A x ends the guest, Ctrl-A Ctrl-A sends a Ctrl-A. `vrtl` returns the exit code of a DOS program.
 
@@ -32,8 +34,9 @@ backend for hosts without such a CPU mode has to translate the code: it shall lo
 ## The machine
 
 One CPU, RAM from address 0, two 8259A, the 8254 with port 0x61, a 16550 at COM1, the CMOS clock and an 8042 without a
-keyboard. The register definitions are those of krnl's drivers (`include/hw/`). There is no local APIC, ACPI, PCI or disk,
-and CPUID tells so. Ports and addresses without a device read as ones. CPUID leaf 0x40000010 has the TSC frequency in
+keyboard. The register definitions are those of krnl's drivers (`include/hw/`). There is no local APIC or ACPI, and
+CPUID tells so. Each disk is a legacy VirtIO device on the PCI bus (configuration mechanism #1, I/O ports from 0xC000,
+level-triggered interrupts 11, 10, 9 and 5). A request is carried out while the guest waits at its notification. Ports and addresses without a device read as ones. CPUID leaf 0x40000010 has the TSC frequency in
 kHz. A guest ends the VM by a reset (8042, port 0xCF9 or 0x92, triple fault), by HLT with interrupts off, or by a write of
 0x2000 to port 0x604.
 

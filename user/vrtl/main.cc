@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "machine.h"
+#include "virtio.h"
 
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -13,12 +14,34 @@ using namespace vrtl;
 namespace {
 
 int usage() {
-    fputs("usage: vrtl [-m MiB] -kernel FILE [-append ARGS] [-initrd FILE]\n"
+    fputs("usage: vrtl [-m MiB] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]...\n"
           "       vrtl FILE.com [ARGS]\n"
           "Runs a Linux bzImage or a Multiboot kernel with a serial console, or a DOS program.\n"
           "Ctrl-A x ends it.\n",
           stderr);
     return 2;
+}
+
+struct Devices {
+    PciBus pci;
+    usr::Vec<PciDevice*> all;
+    ~Devices() {
+        for (PciDevice* d : all) delete d;
+    }
+    bool add(PciDevice* d) {
+        if (!d || !all.push(d)) return false;
+        if (!pci.add(*d)) fputs("vrtl: too many devices\n", stderr);
+        return pci.size() == all.size();
+    }
+};
+
+// FILE or FILE,ro
+bool add_disk(Vm& vm, Devices& devices, char* spec) {
+    constexpr char kReadOnly[] = ",ro";
+    const size_t n = strlen(spec), suffix = sizeof(kReadOnly) - 1u;
+    const bool read_only = n > suffix && !strcmp(spec + n - suffix, kReadOnly);
+    if (read_only) spec[n - suffix] = 0;
+    return devices.add(VirtioBlk::open(vm, spec, read_only));
 }
 
 const char* stop_name(Machine::Stop s) {
@@ -35,15 +58,17 @@ const char* stop_name(Machine::Stop s) {
 
 extern "C" int main(int argc, char** argv) {
     const char *kernel = nullptr, *append = "", *initrd = nullptr;
+    usr::Vec<char*> disks;
     unsigned long mib = 128;
     constexpr unsigned long kMinMib = 2, kMaxMib = 3072; // below the PCI hole
     int i = 1;
     for (; i < argc && argv[i][0] == '-'; i += 2) {
         if (i + 1 >= argc) return usage();
-        const char* value = argv[i + 1];
+        char* value = argv[i + 1];
         if (!strcmp(argv[i], "-kernel")) kernel = value;
         else if (!strcmp(argv[i], "-append")) append = value;
         else if (!strcmp(argv[i], "-initrd")) initrd = value;
+        else if (!strcmp(argv[i], "-disk")) disks.push(value);
         else if (!strcmp(argv[i], "-m")) {
             char* end = nullptr;
             mib = strtoul(value, &end, 10);
@@ -64,15 +89,18 @@ extern "C" int main(int argc, char** argv) {
         const int code = run_dos(vm, console, program, argc - i - 1, argv + i + 1);
         return code < 0 ? 1 : code;
     }
-    Image image, disk;
-    if (!image.read(kernel) || (initrd && !disk.read(initrd)) || !vm.create(static_cast<uint64_t>(mib) << 20)) return 1;
+    Image image, ramdisk;
+    if (!image.read(kernel) || (initrd && !ramdisk.read(initrd)) || !vm.create(static_cast<uint64_t>(mib) << 20)) return 1;
     if (!(vm.caps().caps & abi::kVmCapProtected32)) {
         fprintf(stderr, "vrtl: %s cannot run protected mode, only DOS programs\n", abi::vm_backend_name(vm.caps().backend));
         return 1;
     }
-    if (!load_kernel(vm, image, disk, append)) return 1;
+    if (!load_kernel(vm, image, ramdisk, append)) return 1;
+    Devices devices;
+    for (char* spec : disks)
+        if (!add_disk(vm, devices, spec)) return 1;
     console.open();
-    const Machine::Stop stop = Machine(vm, console).run();
+    const Machine::Stop stop = Machine(vm, console, devices.pci).run();
     fprintf(stderr, "\r\nvrtl: guest %s\r\n", stop_name(stop));
     return stop == Machine::Stop::kError ? 1 : 0;
 }

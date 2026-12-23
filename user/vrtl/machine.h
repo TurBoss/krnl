@@ -6,6 +6,7 @@
 
 #include "console.h"
 #include "devices.h"
+#include "pci.h"
 #include "vm.h"
 
 namespace vrtl {
@@ -16,7 +17,7 @@ class Machine {
 public:
     enum class Stop { kNone, kPowerOff, kReset, kHalted, kQuit, kError };
 
-    explicit Machine(Vm& vm, Console& console) : vm_(vm), console_(console) {}
+    Machine(Vm& vm, Console& console, PciBus& pci) : vm_(vm), console_(console), pci_(pci) {}
 
     // Runs the guest until it stops; the registers have been set.
     Stop run();
@@ -34,12 +35,12 @@ private:
 
     Vm& vm_;
     Console& console_;
+    PciBus& pci_;
     Pics pics_;
     Pit pit_;
     Uart uart_;
     Ps2 ps2_;
     Rtc rtc_;
-    uint32_t pci_address_ = 0;
     uint8_t port92_ = 2; // A20 is open
     uint64_t next_input_ = 0;
     uint64_t apic_base_ = 0, misc_enable_ = 0;

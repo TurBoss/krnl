@@ -4,7 +4,6 @@
 
 #include "machine.h"
 
-#include "hw/pci_config.h"
 #include "hw/x86_regs.h"
 #include "libc/poll.h"
 #include "libc/stdio.h"
@@ -58,6 +57,12 @@ void Machine::update_irqs(uint64_t now) {
     pics_.set_irq(kIrqKbd, ps2_.irq());
     pics_.set_irq(kIrqUart, uart_.irq());
     pics_.set_irq(kIrqAux, ps2_.aux_irq());
+    uint32_t pci = 0;
+    for (size_t i = 0; i < pci_.size(); ++i) pci |= static_cast<uint32_t>(pci_[i].irq()) << pci_[i].irq_line();
+    for (uint32_t lines = pci_.level_irqs(); lines; lines &= lines - 1u) {
+        const uint32_t irq = static_cast<uint32_t>(__builtin_ctz(lines));
+        pics_.set_irq(irq, pci >> irq & 1u);
+    }
 }
 
 // HLT: until an interrupt comes.
@@ -74,6 +79,7 @@ void Machine::wait() {
 
 Machine::Stop Machine::run() {
     tsc_khz_ = measure_tsc_khz();
+    pics_.set_level(pci_.level_irqs());
     abi::VmRun r{};
     while (stop_ == Stop::kNone) {
         const uint64_t now = now_ns();
@@ -152,13 +158,7 @@ bool Machine::handle(abi::VmRun& r) {
 
 void Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
     if (in) v = 0xFFFFFFFFu; // nothing there
-    if (port >= kPciConfigAddr && port <= kPciConfigEnd && port != kResetPort) {
-        if (port == kPciConfigAddr && size == 4) {
-            if (in) v = pci_address_;
-            else pci_address_ = v;
-        }
-        return;
-    }
+    if (pci_.io(port, in, size, v)) return;
     if (port == kAcpiPm1a && !in && (v & kAcpiSleep)) stop_ = Stop::kPowerOff;
     for (uint32_t i = 0; i < size; ++i) {
         uint8_t b = static_cast<uint8_t>(v >> i * 8u);

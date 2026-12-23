@@ -22,6 +22,7 @@ HELLO_COM = b"\xb4\x09\xba\x0c\x01\xcd\x21\xb8\x07\x4c\xcd\x21" + HELLO
 TAIL_COM = b"\xa0\x80\x00\xb4\x4c\xcd\x21"
 # QEMU may hide that the TSC is invariant, and reading the HPET instead leaves the VM.
 CMDLINE = "root=/dev/blk0 tsc"
+DISK_TEXT = b"hello from the guest's disk"
 CYLINDER = 16 * 63 * 512  # Bochs wants whole ones
 
 
@@ -56,22 +57,27 @@ def test_dos(console):
 
 
 def test_linux(console):
-    console.send(b"vrtl -m 64 -kernel /linux -append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k'\r")
+    console.send(b"vrtl -m 64 -kernel /linux -disk /guest.img -append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k'\r")
     boot = console.expect(b"init: ready")
     if b"init: slept 200 ms" not in boot:
         raise RuntimeError("The timer of the Linux guest is wrong")
     console.send(b"typed\r")
     console.expect(b"init: echo typed")
+    console.send(b"disk\r")
+    if DISK_TEXT not in console.expect(b"init: disk OK"):
+        raise RuntimeError("The Linux guest read the wrong file")
     console.send(b"reset\r")
     console.expect(b"vrtl: guest reset")
     console.receive()
 
 
 def test_krnl(console):
-    console.send(b"vrtl -m 128 -kernel /krnl -append guest=1\r")
+    console.send(b"vrtl -m 128 -kernel /krnl -disk /guest.img,ro -append 'guest=1 root=/dev/blk0'\r")
     console.expect(b"\r$ \x1b[K", 60)
     console.send(b"/boot/sh -c 'echo inner; cat /proc/cmdline'\r")
     console.expect(b"guest=1")
+    console.send(b"/boot/sh -c 'cat /hello.txt; ls -l /'\r")
+    console.expect(DISK_TEXT)
     console.send(b"\x01x")
     console.expect(b"vrtl: guest ended")
     console.receive()
@@ -131,6 +137,12 @@ clock: sync=none
                 vm.kill()
 
 
+def make_disk(path, contents, size):
+    with path.open("wb") as image:
+        image.truncate(size)
+    subprocess.run([shutil.which("mke2fs") or "/sbin/mke2fs", "-q", "-t", "ext2", "-F", "-d", contents, path], check=True)
+
+
 def test(options, directory):
     arch = options.arch
     protected = arch == "x86_64"
@@ -149,10 +161,12 @@ def test(options, directory):
             tests.append(test_linux)
         shutil.copyfile(kernel, root / "krnl")
         tests.append(test_krnl)
+        guest = directory / "guest"
+        guest.mkdir()
+        (guest / "hello.txt").write_bytes(DISK_TEXT + b"\n")
+        make_disk(root / "guest.img", guest, 16 << 20)
     disk = directory / "disk.img"
-    with disk.open("wb") as image:
-        image.truncate(200 * CYLINDER)
-    subprocess.run([shutil.which("mke2fs") or "/sbin/mke2fs", "-q", "-t", "ext2", "-F", "-d", root, disk], check=True)
+    make_disk(disk, root, 200 * CYLINDER)
     with (bochs if options.bochs else qemu)(kernel, disk, options) as vm:
         console = Console(vm)
         for run in tests:

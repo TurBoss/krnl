@@ -12,14 +12,7 @@ using usr::VirtqDesc;
 using usr::kVringDescFNext;
 using usr::kVringDescFWrite;
 
-constexpr uint32_t kVirtioBlkFDiscard = 1u << 13;
-constexpr uint32_t kVirtioBlkTDiscard = 11u;
-
-struct VirtioBlkReqHdr {
-    uint32_t type;
-    uint32_t reserved;
-    uint64_t sector;
-};
+using hw::kVirtioBlkFDiscard, hw::kVirtioBlkTDiscard, hw::VirtioBlkReqHdr;
 
 struct VirtioBlkDiscard {
     uint64_t sector;

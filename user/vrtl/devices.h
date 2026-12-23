@@ -40,6 +40,7 @@ private:
 class Pics {
 public:
     void set_irq(uint32_t irq, bool high);
+    void set_level(uint16_t irqs) { master_.level = static_cast<uint8_t>(irqs), slave_.level = static_cast<uint8_t>(irqs >> 8); }
     bool pending() const { return master_.pending() >= 0; }
     uint8_t ack();
     bool io(uint16_t port, bool in, uint8_t& v);

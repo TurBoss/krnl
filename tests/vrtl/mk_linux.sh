@@ -14,6 +14,7 @@ nolibc=$src/tools/include/nolibc
     -include "$nolibc/nolibc.h" -I"$nolibc" -I"$src/usr/include" -o "$obj/guest-init" "$here/init.c" -lgcc
 cat > "$obj/initramfs.list" <<EOF
 dir /dev 755 0 0
+dir /mnt 755 0 0
 nod /dev/console 600 0 0 c 5 1
 file /init $obj/guest-init 755 0 0
 EOF
@@ -25,6 +26,23 @@ CONFIG_EARLY_PRINTK=y
 CONFIG_TTY=y
 CONFIG_SERIAL_8250=y
 CONFIG_SERIAL_8250_CONSOLE=y
+CONFIG_PCI=y
+CONFIG_PCI_GODIRECT=y
+CONFIG_VIRTIO_MENU=y
+CONFIG_VIRTIO_PCI=y
+CONFIG_VIRTIO_PCI_LEGACY=y
+CONFIG_BLOCK=y
+CONFIG_BLK_DEV=y
+CONFIG_VIRTIO_BLK=y
+CONFIG_DEVTMPFS=y
+CONFIG_EXT2_FS=y
+CONFIG_NET=y
+CONFIG_PACKET=y
+CONFIG_INET=y
+CONFIG_IP_PNP=y
+CONFIG_IP_PNP_DHCP=y
+CONFIG_NETDEVICES=y
+CONFIG_VIRTIO_NET=y
 CONFIG_BLK_DEV_INITRD=y
 CONFIG_INITRAMFS_SOURCE="$obj/initramfs.list"
 CONFIG_BINFMT_ELF=y
