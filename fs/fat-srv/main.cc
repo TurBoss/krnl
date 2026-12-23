@@ -158,7 +158,11 @@ struct Fat32Fs {
 
     // Whole sectors of file data can bypass both sector caches. The extra
     // SHM window never aliases the metadata slots above.
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)
+    static constexpr uint32_t kBulk = 262144;
+#else
     static constexpr uint32_t kBulk = 65536;
+#endif
     static constexpr uint32_t kShmSize = kCacheSlots * 512 + kBulk;
 
     bool transfer(bool write, uint32_t sec, char* dst, const char* src, uint32_t len) {
@@ -245,7 +249,7 @@ struct Fat32Fs {
     bool sec_read(uint32_t sec, uint8_t out[512]) {
         const uint8_t* p = sec_get(sec);
         if (!p) return false;
-        for (size_t i = 0; i < 512; ++i) out[i] = p[i];
+        __builtin_memcpy(out, p, 512);
         return true;
     }
 
@@ -254,7 +258,7 @@ struct Fat32Fs {
         const size_t s = cache_pick(sec, &hit);
         uint8_t* dst = reinterpret_cast<uint8_t*>(shm_buf) + s * 512u;
         if (in != dst) {
-            for (size_t i = 0; i < 512; ++i) dst[i] = in[i];
+            __builtin_memcpy(dst, in, 512);
         }
         cache_valid[s] = true;
         cache_dirty[s] = true;
@@ -266,10 +270,26 @@ struct Fat32Fs {
     bool fsync_all() {
         bool ok = !write_lost;
         write_lost = false;
+        usr::BlkBatchReq breqs[kCacheSlots]{};
+        size_t dirty_slots[kCacheSlots]{};
+        size_t n = 0;
         for (size_t i = 0; i < kCacheSlots; ++i) {
             if (!cache_valid[i] || !cache_dirty[i]) continue;
-            if (sec_io_slot(true, cache_sec[i], i)) cache_dirty[i] = false;
-            else ok = false;
+            dirty_slots[n] = i;
+            breqs[n] = usr::BlkBatchReq{true, static_cast<uint32_t>(i) * 512u,
+                                        static_cast<uint64_t>(cache_sec[i]) << 9, 512u};
+            ++n;
+        }
+        if (n > 0) {
+            if (usr::blk_batch_io(*ring, blk_fd, shm_id, breqs, n)) {
+                for (size_t k = 0; k < n; ++k) cache_dirty[dirty_slots[k]] = false;
+            } else {
+                for (size_t k = 0; k < n; ++k) {
+                    const size_t s = dirty_slots[k];
+                    if (sec_io_slot(true, cache_sec[s], s)) cache_dirty[s] = false;
+                    else ok = false;
+                }
+            }
         }
         abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
         sync.flags = abi::kSqeFlagShm;
