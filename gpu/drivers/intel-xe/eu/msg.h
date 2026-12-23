@@ -104,6 +104,12 @@ struct LscMsg {
     int32_t offset = 0, offset_y = 0; // Xe2 address offset; offset_y for 2D blocks
 };
 Msg lsc(const LscMsg& m, const Gen& g);
+// Gfx12.5 scratch: per-lane dwords at byte offsets in the thread's scratch space. The extended descriptor is g0.5[31:10]
+// with the SFID and the data length in a0, at byte scratch_a0(ex_mlen) (Mesa brw_lower_fill_spill.cpp build_ex_desc).
+Msg scratch_lsc(bool write, const Gen& g);
+inline constexpr uint32_t kScratchA0Lens = 3; // reads and writes of one or two GRFs
+inline constexpr uint8_t scratch_a0(uint32_t ex_mlen) { return static_cast<uint8_t>(16 + 4 * ex_mlen); }
+void use_scratch_a0(Inst& i, uint32_t ex_mlen); // after set_msg()
 Msg lsc_fence(uint8_t sfid, LscFenceScope scope, LscFlush flush, bool route_to_lsc, const Gen& g);
 
 // --- render target ---

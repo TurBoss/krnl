@@ -44,7 +44,8 @@ The RAM-backed `tmpfs-srv` exposes only `/tmp/note` for mount, cross-core I/O an
 | `less`, `more`, `reset` | Page through a named file or piped output on the serial console with Space and quit with `q`. Use `reset` to restore terminal settings. |
 | `hostname`, `pgrep`, `pkill` | Read the fixed host name and match or signal tasks by their names in `/proc/ps`. Changing the host name needs a setter. The runtime supplies placeholder UID and start time values and lacks full command lines. |
 | `jq`, `shuf`, `make` | Filter JSON, shuffle input and run makefile recipes through the krnl shell. |
-| `rsync`, `shred`, `strip`, `zip` | Copy local files, overwrite file contents, strip ELF files and create ZIP archives. The runtime cannot preserve arbitrary timestamps with `rsync -t`. |
+| `rsync` | Synchronize files locally, through a remote shell (`rsync -e ssh SRC host:DEST`, also as its server) and with an rsync daemon (`rsync://host/module/path`), protocols 30 and 31. The runtime cannot preserve arbitrary timestamps with `-t`, so add `-c` to skip unchanged files on a later run. |
+| `shred`, `strip`, `zip` | Overwrite file contents, strip ELF files and create ZIP archives. |
 | `mkswap` | Write a swap header to a file. Activating swap requires VM support. |
 | `truncate` | Resize regular files on ext2. Growth reads as zeros. The stat format limits sizes to 268,435,455 bytes and filesystem limits can be lower. Partial shrink of ext4 extents is unsupported. |
 | `ntpdate` | Query an IPv4 NTP server or set the guest clock. Use `-q` or `-d` for read-only queries, `-p` for a custom UDP port and `-t` for the timeout in seconds. The guest real-time clock has whole-second resolution. |

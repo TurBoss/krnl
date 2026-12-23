@@ -295,7 +295,7 @@ enum class FdKind : uint8_t {
     kDevKlog     = 19,// Virtual /dev/klog (kernel ring buffer log)
     kDevRtc      = 20,// Virtual /dev/rtc (platform wall-clock RTC, read/write epoch)
     kSocket      = 21,// Bidirectional local stream socket (service_idx=in_pipe, server_fid=out_pipe)
-    kDevUrandom  = 22,// Virtual /dev/urandom (kernel xoshiro256** CSPRNG)
+    kDevUrandom  = 22,// Virtual /dev/urandom (kernel ChaCha20 CSPRNG, never waits)
     kDevPci      = 23,// Virtual /dev/pci (platform-independent PCI bus enumeration)
     kDevAcpi     = 24,// Virtual /dev/acpi (ACPI MADT/IOAPIC/MCFG ECAM hardware summary)
     kDevNull     = 25,// Virtual /dev/null (discards writes, EOF on read)
@@ -321,6 +321,7 @@ enum class FdKind : uint8_t {
     kDevBusAttr    = 48, // Virtual /dev/bus/<bus>/<dev>/<attr> sysfs attribute file
     kDevDtProp     = 49, // Virtual /dev/dt/.../<prop> raw FDT property file
     kProcSwaps     = 50, // Virtual /proc/swaps (active swap area stats)
+    kDevRandom     = 51, // Virtual /dev/random (like /dev/urandom, but waits for a seed that cannot be guessed)
 };
 
 struct PciDevice {
@@ -1508,6 +1509,9 @@ void msi_check_storm(uint32_t irq, IrqLine& line);
 void msi_log_storm(uint32_t irq, IrqLine& line);
 bool irq_wake_claims(uint32_t irq, hal::CpuId cpu);
 void on_irq(hal::IrqId irq);
+void random_event(uint32_t source);
+bool random_ready();
+void random_bytes(uint8_t* out, size_t n);
 hal::PhysAddr pmm_alloc_pt_page();
 void pmm_free_pt_page(hal::PhysAddr pa);
 const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name);

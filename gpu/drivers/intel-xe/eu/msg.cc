@@ -338,6 +338,15 @@ Msg lsc(const LscMsg& m, const Gen& g) {
     return r;
 }
 
+Msg scratch_lsc(bool write, const Gen& g) {
+    if (!g.scratch_lsc) return fail(kNoMsg);
+    LscMsg m;
+    m.op = write ? Lsc::kStore : Lsc::kLoad, m.addr = LscAddr::kSurfaceState;
+    return lsc(m, g);
+}
+
+void use_scratch_a0(Inst& i, uint32_t ex_mlen) { i.ex_desc_reg = true, i.ex_desc_sub = scratch_a0(ex_mlen); }
+
 Msg lsc_fence(uint8_t sfid, LscFenceScope scope, LscFlush flush, bool route_to_lsc, const Gen& g) {
     if (!g.has_lsc) return fail(kNoMsg);
     Msg m;

@@ -92,6 +92,7 @@ struct Gen {
     bool split_send;           // messages take a second payload
     uint8_t scratch_bti;       // surface index of the scratch space
     bool scratch_surface;      // it is a buffer in the binding table, at g0.5 of the thread
+    bool scratch_lsc;          // Gfx12.5: LSC messages through the SURFTYPE_SCRATCH state at g0.5, extended descriptor in a0
 
     bool has(Op op) const { return ops->hw[static_cast<uint8_t>(op)] != 0xff; }
     bool has(Type t) const { return type_mask >> static_cast<uint32_t>(t) & 1; }

@@ -238,6 +238,7 @@ private:
     void msg_header(Opnd msg, Opnd v);
     // Sends mlen GRFs of msg and returns the response of rlen GRFs
     Opnd send(const Msg& d, Opnd msg, uint32_t mlen, uint32_t rlen, bool header = false);
+    void send_data(const Msg& d, Opnd msg, uint32_t mlen, Opnd data, uint32_t ex_mlen); // a write with a second payload
     Opnd resp(Opnd r, uint32_t comp, Type t) const; // component comp of a response
     void sample(const SamplerMsg& s, const Vec<Opnd>& arg, Opnd res[4], uint32_t mask, bool sat, uint32_t dw2 = 0);
     void plan_distances();

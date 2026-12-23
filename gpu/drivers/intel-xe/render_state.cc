@@ -1,4 +1,4 @@
-// Intel Xe (DG1) 3D pipeline state: one complete Gen12 state set and 3DPRIMITIVE per batch
+// Intel Xe (DG1, Meteor Lake) 3D pipeline state: one complete Gen12 or Gfx12.5 state set and 3DPRIMITIVE per batch
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -8,15 +8,36 @@
 #include "render_cmd.h"
 #include "regs.h"
 
-namespace fb::xe {
+namespace fb::xe::XE_GEN {
 
 namespace {
 
 using namespace gx;
 
-// DG1 (Mesa intel_device_info.c): 768 KB URB in 8 L3 banks, 32 KB push constants
-constexpr uint32_t kVsThreads = 546, kPsThreadsPerPsd = 63, kGsThreads = 336, kHsThreads = 336, kDsThreads = 546, kUrbKb = 768, kL3Banks = 8, kPushKb = 32;
-constexpr UrbLimits kUrb = {kUrbKb - 4 * kL3Banks, kPushKb, 64, 3576, 16, 1548, 1, 1548, 34, 3576};
+// Thread counts, URB and the scratch space thread IDs of the device
+struct Limits {
+    uint32_t vs, gs, hs, ds, ps_per_psd; // ps_per_psd as programmed
+    UrbLimits urb;
+    uint32_t scratch_ids[kScratchStages];
+};
+
+#if XE_VERX10 >= 125
+// gfx125_limits(); scratch is indexed by the thread ID of all stages (Mesa intel_device_info.c init_max_scratch_ids)
+Limits limits(const Device& d) {
+    const Gfx125Limits& l = gfx125_limits(d);
+    Limits r = {l.vs, l.gs, l.hs, l.ds, l.ps_per_psd - 1, {l.urb_kb, l.push_kb, 64, 3576, 16, 1548, 1, 1548, 34, 3576}, {}};
+    for (uint32_t& n : r.scratch_ids) n = d.dss_ids * 16 * 8;
+    return r;
+}
+#else
+// DG1 (Mesa intel_device_info.c): 768 KB URB in 8 L3 banks, 32 KB push constants; scratch IDs: max_vs_threads, 128 per PSD
+// for 8 subslices, 128 per dual subslice for compute
+Limits limits(const Device&) {
+    constexpr uint32_t kUrbKb = 768, kL3Banks = 8, kPushKb = 32, kHs = 336;
+    static_assert(kHs / 2 > S::kMaxPatchVertices); // Wa_1604578095
+    return {546, 336, kHs, 546, 63, {kUrbKb - 4 * kL3Banks, kPushKb, 64, 3576, 16, 1548, 1, 1548, 34, 3576}, {546, 128 * 8, 336, 336, 546, 128 * 6, 0}};
+}
+#endif
 
 } // namespace
 
@@ -32,7 +53,8 @@ void end_of_pipe(Batch& b, uint32_t scratch, bool depth) {
     PIPE_CONTROL pc;
     pc.RenderTargetCacheFlushEnable = true, pc.DCFlushEnable = true, pc.CommandStreamerStallEnable = true;
     pc.HDCPipelineFlushEnable = pc.TileCacheFlushEnable = true; // batches of one request see each other's results
-    pc.DepthCacheFlushEnable = depth, pc.DepthStallEnable = depth; // Wa_1409600907
+    // Wa_1409600907 on Gfx12.0; Gfx12.5 wants the stall after depth clears (ACM vol 9 Depth Buffer Clear) and keeps it too
+    pc.DepthCacheFlushEnable = depth, pc.DepthStallEnable = depth;
     pc.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
     pipe_control(b, pc, scratch);
 }
@@ -47,6 +69,9 @@ void base_addresses(Batch& b, uint32_t scratch) {
     sba.GeneralStateMOCS = sba.StatelessDataPortAccessMOCS = sba.SurfaceStateMOCS = sba.DynamicStateMOCS = kMocs;
     sba.IndirectObjectMOCS = sba.InstructionMOCS = sba.BindlessSurfaceStateMOCS = kMocs;
     sba.BindlessSamplerStateMOCS = kMocs;
+#if XE_VERX10 >= 125
+    sba.L1CacheControl = L1CC_WB; // as Mesa (isl_device L1 cache control)
+#endif
     sba.InstructionBaseAddress = 0; // kernels are anywhere in the 4 GiB of the GGTT
     sba.GeneralStateBufferSizeModifyEnable = sba.DynamicStateBufferSizeModifyEnable = true;
     sba.IndirectObjectBufferSizeModifyEnable = sba.InstructionBuffersizeModifyEnable = true;
@@ -114,12 +139,29 @@ void lri(Batch& b, uint32_t reg, uint32_t v) {
 }
 
 // RENDER_SURFACE_STATE (isl_genX(surf_fill_state) for the subset the driver uses).
+#if XE_VERX10 >= 125
+constexpr uint32_t kTiled = RENDER_SURFACE_STATE::TILE4, kHalignBuffer = RENDER_SURFACE_STATE::HALIGN_128;
+
+// In bytes, texels for 24, 48 and 96 bit elements (ACM vol 2d RENDER_SURFACE_STATE Surface Horizontal Alignment): from the
+// layout's elements where it has levels, otherwise the least the rules allow for the tiling and element size
+uint32_t halign_code(const HwSurf& h) {
+    const uint32_t e = fmt_tex_bytes(h.format), odd = e & (e - 1);
+    uint32_t bytes = !h.tiled_y ? 128 : odd ? 16 : h.native ? h.halign * e : e >= 8 ? 64 : 32;
+    if (bytes < 16) bytes = 16;
+    if (bytes > 128) bytes = 128;
+    return static_cast<uint32_t>(__builtin_ctz(bytes)) - 4; // HALIGN_16 is 0
+}
+#else
+constexpr uint32_t kTiled = RENDER_SURFACE_STATE::YMAJOR, kHalignBuffer = RENDER_SURFACE_STATE::HALIGN_4;
+uint32_t halign_code(const HwSurf& h) { return static_cast<uint32_t>(__builtin_ctz(h.halign)) - 1; } // HALIGN_4 is 1, 8 and 16 follow
+#endif
+
 void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
     RENDER_SURFACE_STATE r;
     r.SurfaceType = h.type;
     if (h.type == kSurftypeNull) {
         r.SurfaceFormat = 215; // R32_UINT (isl_null_fill_state)
-        r.TileMode = RENDER_SURFACE_STATE::YMAJOR;
+        r.TileMode = kTiled;
         r.Width = h.width - 1, r.Height = h.height - 1;
         r.Depth = r.RenderTargetViewExtent = h.depth - 1, r.SurfaceArray = h.depth > 1;
         r.pack(p);
@@ -128,7 +170,7 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
     r.SurfaceFormat = h.format;
     if (h.type == kSurftypeBuffer) { // elements of pitch bytes (isl_buffer_fill_state)
         const uint32_t n = h.width - 1;
-        r.SurfaceVerticalAlignment = RENDER_SURFACE_STATE::VALIGN_4, r.SurfaceHorizontalAlignment = RENDER_SURFACE_STATE::HALIGN_4;
+        r.SurfaceVerticalAlignment = RENDER_SURFACE_STATE::VALIGN_4, r.SurfaceHorizontalAlignment = kHalignBuffer;
         r.Width = n & 0x7f, r.Height = (n >> 7) & 0x3fff, r.Depth = n >> 21;
         r.SurfacePitch = h.pitch - 1, r.MOCS = kMocs;
         r.ShaderChannelSelectRed = h.swizzle[0], r.ShaderChannelSelectGreen = h.swizzle[1];
@@ -137,8 +179,8 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
         r.pack(p);
         return;
     }
-    r.TileMode = h.tiled_y ? RENDER_SURFACE_STATE::YMAJOR : RENDER_SURFACE_STATE::LINEAR;
-    r.SurfaceHorizontalAlignment = static_cast<uint32_t>(__builtin_ctz(h.halign)) - 1; // HALIGN_4 is 1, 8 and 16 follow
+    r.TileMode = h.tiled_y ? kTiled : RENDER_SURFACE_STATE::LINEAR;
+    r.SurfaceHorizontalAlignment = halign_code(h);
     r.SurfaceVerticalAlignment = static_cast<uint32_t>(__builtin_ctz(h.valign)) - 1;
     r.Width = h.width - 1, r.Height = h.height - 1;
     r.SurfacePitch = h.type == kSurftype1D && !h.tiled_y ? 0 : h.pitch - 1; // ignored for linear 1D
@@ -146,7 +188,11 @@ void fill_rss(uint32_t* p, const HwSurf& h, bool rt) {
     r.NumberofMultisamples = static_cast<uint32_t>(__builtin_ctz(h.samples)); // MSFMT_MSS: a slice per sample
     if (h.interleaved) r.MultisampledSurfaceStorageFormat = RENDER_SURFACE_STATE::MSFMT_DEPTH_STENCIL;
     r.MOCS = kMocs;
+#if XE_VERX10 >= 125
+    r.L1CacheControl = L1CC_WB;
+#else
     r.EnableUnormPathInColorPipe = !h.integer;
+#endif
     r.CubeFaceEnablePositiveZ = r.CubeFaceEnableNegativeZ = r.CubeFaceEnablePositiveY = true;
     r.CubeFaceEnableNegativeY = r.CubeFaceEnablePositiveX = r.CubeFaceEnableNegativeX = true;
     r.MipTailStartLOD = 15;
@@ -171,10 +217,10 @@ void fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes) {
     RENDER_SURFACE_STATE r;
     const uint32_t a = (bytes + 3) & ~3u;
     const uint32_t n = a + (a - bytes) - 1;
-    r.SurfaceType = RENDER_SURFACE_STATE::SURFTYPE_BUFFER;
+    r.SurfaceType = kSurftypeBuffer;
     r.SurfaceFormat = 511; // RAW
     r.SurfaceVerticalAlignment = RENDER_SURFACE_STATE::VALIGN_4;
-    r.SurfaceHorizontalAlignment = RENDER_SURFACE_STATE::HALIGN_4;
+    r.SurfaceHorizontalAlignment = kHalignBuffer;
     r.Width = n & 0x7f, r.Height = (n >> 7) & 0x3fff, r.Depth = n >> 21;
     r.MOCS = kMocs;
     r.ShaderChannelSelectRed = 4, r.ShaderChannelSelectGreen = 5, r.ShaderChannelSelectBlue = 6;
@@ -221,6 +267,34 @@ void copy_dword(Batch& b, uint32_t to, uint64_t from) {
 }
 
 namespace {
+
+#if XE_VERX10 >= 125
+// SURFTYPE_SCRATCH state for Scratch Space Buffer: per-thread pitch, one element per thread ID (ACM vol 2d 3DSTATE_VS_BODY,
+// RENDER_SURFACE_STATE Surface Type; isl_buffer_fill_state is_scratch)
+uint32_t scratch_buffer(Batch& b, const Render& r, ScratchStage k, uint32_t ids) {
+    uint32_t* p = nullptr;
+    const uint32_t off = b.alloc(64, 128, &p); // g0.5 bit 10 clear: the a0 descriptors of eu/msg.h scratch_a0() put lengths there
+    if (!p) return 0;
+    RENDER_SURFACE_STATE x;
+    const uint32_t n = ids - 1;
+    x.SurfaceType = SURFTYPE_SCRATCH, x.SurfaceFormat = 511; // RAW
+    x.SurfaceVerticalAlignment = RENDER_SURFACE_STATE::VALIGN_4, x.SurfaceHorizontalAlignment = kHalignBuffer;
+    x.Width = n & 0x7f, x.Height = (n >> 7) & 0x3fff, x.Depth = n >> 21;
+    x.SurfacePitch = r.scratch_thread[k] - 1, x.MOCS = kMocs, x.SurfaceBaseAddress = r.scratch[k].gtt;
+    x.pack(p);
+    return off >> 6;
+}
+#endif
+
+// Scratch space of a stage's program
+template <class T> void set_scratch(T& x, Batch& b, const Render& r, ScratchStage k, const Limits& lim) {
+#if XE_VERX10 >= 125
+    x.ScratchSpaceBuffer = scratch_buffer(b, r, k, lim.scratch_ids[k]);
+#else
+    (void)b, (void)lim;
+    x.PerThreadScratchSpace = scratch_code(r.scratch_thread[k]), x.ScratchSpaceBasePointer = r.scratch[k].gtt;
+#endif
+}
 
 // Stream output stage. Off, it would pass the points of all vertex streams on to the rasterizer.
 bool emit_streamout(Batch& b, const DrawSetup& s, const eu::Program& vs) {
@@ -413,21 +487,21 @@ void emit_vertex_fetch(Batch& b, const DrawSetup& s, const eu::Program& vs) {
 }
 
 // Hull shader, tessellator and domain shader, sent with every draw (Wa_16011107343 wants that of the first before each)
-void emit_tessellation(Batch& b, const Render& r, const DrawSetup& s, const StageState& hst, const StageState& dst, uint32_t clip_mask) {
+void emit_tessellation(Batch& b, const Render& r, const Limits& lim, const DrawSetup& s, const StageState& hst, const StageState& dst,
+                       uint32_t clip_mask) {
     T3DSTATE_HS h;
     T3DSTATE_TE t;
     T3DSTATE_DS d;
     if (s.tes) {
         const eu::Program &hs = s.tcs->prog, &ds = s.tes->prog;
         const uint32_t n = s.patch_vertices;
-        static_assert(kHsThreads / 2 > S::kMaxPatchVertices); // Wa_1604578095
         h.Enable = h.IncludeVertexHandles = true, h.StatisticsEnable = s.statistics, h.IncludePrimitiveID = hs.gs_prim_id;
         h.KernelStartPointer = s.tcs->ksp, h.BindingTableEntryCount = hst.nbt, h.SamplerCount = sampler_count(hst.nsamp);
-        h.DispatchMode = T3DSTATE_HS::DISPATCH_MODE_8_PATCH, h.MaximumNumberofThreads = kHsThreads - 1;
+        h.DispatchMode = T3DSTATE_HS::DISPATCH_MODE_8_PATCH, h.MaximumNumberofThreads = lim.hs - 1;
         h.InstanceCount = hs.gs_invocations - 1;
         h.DispatchGRFStartRegisterForURBData = hs.grf_start & 31, h.DispatchGRFStartRegisterForURBData5 = hs.grf_start >> 5;
         h.PatchCountThreshold = n <= 4 ? 0 : n <= 6 ? 5 : n <= 8 ? 4 : n <= 10 ? 3 : n <= 14 ? 2 : 1; // brw get_patch_count_threshold
-        if (hs.scratch) h.PerThreadScratchSpace = scratch_code(r.scratch_thread[kScratchHs]), h.ScratchSpaceBasePointer = r.scratch[kScratchHs].gtt;
+        if (hs.scratch) set_scratch(h, b, r, kScratchHs, lim);
 
         const bool tri = s.domain == S::Domain::kTriangles, lines = s.domain == S::Domain::kIsolines;
         t.TEEnable = true, t.MaximumTessellationFactorOdd = 63.0f, t.MaximumTessellationFactorNotOdd = 64.0f;
@@ -439,13 +513,18 @@ void emit_tessellation(Batch& b, const Render& r, const DrawSetup& s, const Stag
         // the hardware names the winding with v down
         t.OutputTopology = s.point_mode ? T3DSTATE_TE::OUTPUT_POINT : lines ? T3DSTATE_TE::OUTPUT_LINE
                            : s.ccw ? T3DSTATE_TE::OUTPUT_TRI_CW : T3DSTATE_TE::OUTPUT_TRI_CCW;
+#if XE_VERX10 >= 125
+        // distribution stays off with one geometry pipe (3DSTATE_VF); the thresholds of iris (iris_state.c iris_create_te_state)
+        t.TessellationDistributionLevel = T3DSTATE_TE::TEDLEVEL_PATCH, t.SmallPatchThreshold = 3, t.TargetBlockSize = 8;
+        t.LocalBOPAccumulatorThreshold = 1;
+#endif
 
         d.Enable = true, d.StatisticsEnable = s.statistics, d.ComputeWCoordinateEnable = tri, d.PrimitiveIDNotRequired = !ds.gs_prim_id;
         d.KernelStartPointer = s.tes->ksp, d.BindingTableEntryCount = dst.nbt, d.SamplerCount = sampler_count(dst.nsamp);
-        d.DispatchMode = T3DSTATE_DS::DISPATCH_MODE_SIMD8_SINGLE_PATCH, d.MaximumNumberofThreads = kDsThreads - 1;
+        d.DispatchMode = T3DSTATE_DS::DISPATCH_MODE_SIMD8_SINGLE_PATCH, d.MaximumNumberofThreads = lim.ds - 1;
         d.DispatchGRFStartRegisterForURBData = ds.grf_start;
         if (!s.gs) d.UserClipDistanceClipTestEnableBitmask = clip_mask, d.UserClipDistanceCullTestEnableBitmask = ds.cull_mask;
-        if (ds.scratch) d.PerThreadScratchSpace = scratch_code(r.scratch_thread[kScratchDs]), d.ScratchSpaceBasePointer = r.scratch[kScratchDs].gtt;
+        if (ds.scratch) set_scratch(d, b, r, kScratchDs, lim);
     }
     put_cmd(b, h);
     put_cmd(b, t);
@@ -459,28 +538,22 @@ void emit_tessellation(Batch& b, const Render& r, const DrawSetup& s, const Stag
 // Wa_16011448509 and the gen12 A0 buffer workaround.
 
 // Grows a stage's scratch memory to what a program needs; runs before its batch is built. The hardware indexes it by thread
-// ID: max_vs_threads, 128 per PSD for 8 subslices, 128 per dual subslice for compute (intel_device_info.c).
+// ID (Limits::scratch_ids). Gfx12.5 takes at most 256 KB per thread (ACM vol 2d RENDER_SURFACE_STATE Surface Pitch).
 bool scratch_grow(Device& d, ScratchStage k, uint32_t need) {
-    constexpr uint32_t kIds[kScratchStages] = {kVsThreads, 128 * 8, kGsThreads, kHsThreads, kDsThreads, 128 * 6};
     Render& r = *d.r3d;
     if (need <= r.scratch_thread[k]) return true;
     uint32_t bytes = 1024;
     while (bytes < need) bytes *= 2;
+    if (XE_VERX10 >= 125 && bytes > 256 * 1024) return false;
     if (r.scratch[k]) {
         if (!gpu_idle(d)) return false;
         lmem_free(d, r.scratch[k]);
         r.scratch_thread[k] = 0;
     }
-    r.scratch[k] = driver_alloc(d, uint64_t{bytes} * kIds[k]);
+    r.scratch[k] = driver_alloc(d, uint64_t{bytes} * limits(d).scratch_ids[k]);
     if (!r.scratch[k]) return false;
     r.scratch_thread[k] = bytes;
     return true;
-}
-
-bool scratch_ready(Device& d, const DrawSetup& s) {
-    return scratch_grow(d, kScratchVs, s.vs->prog.scratch) && scratch_grow(d, kScratchFs, s.fs->prog.scratch) &&
-           (!s.gs || scratch_grow(d, kScratchGs, s.gs->prog.scratch)) &&
-           (!s.tes || (scratch_grow(d, kScratchHs, s.tcs->prog.scratch) && scratch_grow(d, kScratchDs, s.tes->prog.scratch)));
 }
 
 bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) {
@@ -494,7 +567,8 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     const eu::Program* gs = s.gs ? &s.gs->prog : nullptr;
     const eu::Program *hs = s.tes ? &s.tcs->prog : nullptr, *ds = s.tes ? &s.tes->prog : nullptr;
     const eu::Program& last = s.last()->prog;
-    const UrbSplit urb = urb_split(kUrb, rows);
+    const Limits lim = limits(d);
+    const UrbSplit urb = urb_split(lim.urb, rows);
     StageState st[5]; // VS, PS, GS, HS, DS
 
     // binding tables first: their pointers are 64 KB offsets from the surface state base
@@ -532,7 +606,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         put_cmd(b, T3DSTATE_WM_CHROMAKEY{});
         put_cmd(b, T3DSTATE_WM_HZ_OP{});
         put_cmd(b, T3DSTATE_POLY_STIPPLE_OFFSET{});
-        // push constant split of iris_init_render_context: VS 0/6, HS 6/6, DS 12/6, GS 18/6, PS 24/8 KB
+        // push constant split of iris_init_render_context: VS 0/6, HS 6/6, DS 12/6, GS 18/6, PS 24/8 KB (none on Gfx12.5)
         {
             T3DSTATE_PUSH_CONSTANT_ALLOC_VS a0;
             a0.ConstantBufferOffset = 0, a0.ConstantBufferSize = 6;
@@ -546,9 +620,16 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
             T3DSTATE_PUSH_CONSTANT_ALLOC_GS a3;
             a3.ConstantBufferOffset = 18, a3.ConstantBufferSize = 6;
             put_cmd(b, a3);
+#if XE_VERX10 >= 125
+            // no PS allocation: SBE fetches its constants (Intel HSD 1209977789 in Mesa 696163d0e2f, gen125.xml excludes it)
+            T3DSTATE_CONSTANT_ALL ca; // Wa_18022330953: zero-length constants of all stages before anything commits
+            ca.ShaderUpdateEnable = 0x1f, ca.MOCS = kMocs;
+            put_cmd(b, ca);
+#else
             T3DSTATE_PUSH_CONSTANT_ALLOC_PS a4;
             a4.ConstantBufferOffset = 24, a4.ConstantBufferSize = 8;
             put_cmd(b, a4);
+#endif
         }
     }
 
@@ -572,6 +653,31 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
     put_cmd(b, vpp);
 
     if (!next) {
+#if XE_VERX10 >= 125
+        // all stages, task and mesh too (ACM vol 2a 3DSTATE_URB_ALLOC_VS); slice N as slice 0 like iris
+        T3DSTATE_URB_ALLOC_VS u;
+        u.VSURBEntryAllocationSize = rows.vs - 1;
+        u.VSURBStartingAddressSlice0 = u.VSURBStartingAddressSliceN = urb.vs_start;
+        u.VSNumberofURBEntriesSlice0 = u.VSNumberofURBEntriesSliceN = urb.vs;
+        put_cmd(b, u);
+        T3DSTATE_URB_ALLOC_HS h;
+        h.HSURBEntryAllocationSize = rows.hs ? rows.hs - 1 : 0;
+        h.HSURBStartingAddressSlice0 = h.HSURBStartingAddressSliceN = urb.hs_start;
+        h.HSNumberofURBEntriesSlice0 = h.HSNumberofURBEntriesSliceN = urb.hs;
+        put_cmd(b, h);
+        T3DSTATE_URB_ALLOC_DS e;
+        e.DSURBEntryAllocationSize = rows.ds ? rows.ds - 1 : 0;
+        e.DSURBStartingAddressSlice0 = e.DSURBStartingAddressSliceN = urb.ds_start;
+        e.DSNumberofURBEntriesSlice0 = e.DSNumberofURBEntriesSliceN = urb.ds;
+        put_cmd(b, e);
+        T3DSTATE_URB_ALLOC_GS g;
+        g.GSURBEntryAllocationSize = rows.gs ? rows.gs - 1 : 0;
+        g.GSURBStartingAddressSlice0 = g.GSURBStartingAddressSliceN = urb.gs_start;
+        g.GSNumberofURBEntriesSlice0 = g.GSNumberofURBEntriesSliceN = urb.gs;
+        put_cmd(b, g);
+        put_cmd(b, T3DSTATE_URB_ALLOC_TASK{});
+        put_cmd(b, T3DSTATE_URB_ALLOC_MESH{});
+#else
         T3DSTATE_URB_VS u;
         u.VSNumberofURBEntries = urb.vs, u.VSURBEntryAllocationSize = rows.vs - 1;
         u.VSURBStartingAddress = urb.vs_start;
@@ -586,6 +692,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         g.GSNumberofURBEntries = urb.gs, g.GSURBEntryAllocationSize = rows.gs ? rows.gs - 1 : 0;
         g.GSURBStartingAddress = urb.gs_start;
         put_cmd(b, g);
+#endif
     }
 
     const bool multisample = s.samples > 1 && (s.rs.flags & abi::kPipeRsMultisample);
@@ -735,20 +842,17 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         x.DispatchGRFStartRegisterForURBData = vs.grf_start;
         x.VertexURBEntryReadLength = vs.urb_read_regs, x.VertexURBEntryReadOffset = 0;
         x.Enable = x.SIMD8DispatchEnable = true, x.StatisticsEnable = s.statistics;
-        x.MaximumNumberofThreads = kVsThreads - 1;
-        if (vs.scratch) {
-            x.PerThreadScratchSpace = scratch_code(r.scratch_thread[kScratchVs]);
-            x.ScratchSpaceBasePointer = r.scratch[kScratchVs].gtt;
-        }
+        x.MaximumNumberofThreads = lim.vs - 1;
+        if (vs.scratch) set_scratch(x, b, r, kScratchVs, lim);
         if (&last == &vs) x.UserClipDistanceClipTestEnableBitmask = clip_mask, x.UserClipDistanceCullTestEnableBitmask = vs.cull_mask;
         put_cmd(b, x);
-        emit_tessellation(b, r, s, st[3], st[4], ds == &last ? clip_mask : 0);
+        emit_tessellation(b, r, lim, s, st[3], st[4], ds == &last ? clip_mask : 0);
         T3DSTATE_GS g;
         if (gs) {
             g.KernelStartPointer = s.gs->ksp;
             g.BindingTableEntryCount = st[2].nbt, g.SamplerCount = sampler_count(st[2].nsamp);
             g.Enable = g.IncludeVertexHandles = true, g.StatisticsEnable = s.statistics, g.IncludePrimitiveID = gs->gs_prim_id;
-            g.DispatchMode = T3DSTATE_GS::DISPATCH_MODE_SIMD8, g.MaximumNumberofThreads = kGsThreads - 1;
+            g.DispatchMode = T3DSTATE_GS::DISPATCH_MODE_SIMD8, g.MaximumNumberofThreads = lim.gs - 1;
             g.DispatchGRFStartRegisterForURBData = gs->grf_start & 15, g.DispatchGRFStartRegisterForURBData54 = gs->grf_start >> 4;
             g.ExpectedVertexCount = S::gs_prim_vertices(s.gs_in), g.InstanceControl = gs->gs_invocations - 1;
             g.OutputTopology = s.gs_out == S::GsPrim::kPoints ? 1 : s.gs_out == S::GsPrim::kLines ? 3 : 5; // list or strips
@@ -760,10 +864,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
             const uint32_t out = (gs->vue_slots + 1) / 2 - 1;
             g.VertexURBEntryOutputReadOffset = 1, g.VertexURBEntryOutputLength = out ? out : 1;
             g.UserClipDistanceClipTestEnableBitmask = clip_mask, g.UserClipDistanceCullTestEnableBitmask = gs->cull_mask;
-            if (gs->scratch) {
-                g.PerThreadScratchSpace = scratch_code(r.scratch_thread[kScratchGs]);
-                g.ScratchSpaceBasePointer = r.scratch[kScratchGs].gtt;
-            }
+            if (gs->scratch) set_scratch(g, b, r, kScratchGs, lim);
         }
         put_cmd(b, g);
         if (!emit_streamout(b, s, last)) return false;
@@ -841,11 +942,8 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
         x.KernelStartPointer0 = s.fs->ksp;
         x.VectorMaskEnable = true;
         x.BindingTableEntryCount = st[1].nbt, x.SamplerCount = sampler_count(st[1].nsamp);
-        x.MaximumNumberofThreadsPerPSD = kPsThreadsPerPsd;
-        if (fs.scratch) {
-            x.PerThreadScratchSpace = scratch_code(r.scratch_thread[kScratchFs]);
-            x.ScratchSpaceBasePointer = r.scratch[kScratchFs].gtt;
-        }
+        x.MaximumNumberofThreadsPerPSD = lim.ps_per_psd;
+        if (fs.scratch) set_scratch(x, b, r, kScratchFs, lim);
         x.PushConstantEnable = fs.push_regs > 0;
         x._8PixelDispatchEnable = true;
         x.DispatchGRFStartRegisterForConstantSetupData0 = fs.grf_start;
@@ -1006,4 +1104,6 @@ void timestamp(Device&, Batch& b, uint64_t addr) {
     put_cmd(b, pc);
 }
 
-} // namespace fb::xe
+const StateGen kState = {emit_draw, emit_finish, scratch_grow, emit_store, timestamp, emit_compute, hiz_size, hiz_place, emit_hiz};
+
+} // namespace fb::xe::XE_GEN

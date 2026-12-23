@@ -25,7 +25,7 @@ namespace {
 
 constexpr uint32_t kIdleMs = 1000;
 uint32_t g_timers_at = 0;
-int32_t g_random_fd = -1;
+int32_t g_random_fd = -1, g_secure_fd = -1;
 
 // Milliseconds since boot via lock-free vDSO TSC (with kClock fallback).
 inline void read_clock() {
@@ -40,6 +40,7 @@ void run_timers() {
     routes_timers();
     ip_timers();
     tcp_timers();
+    wg_timers();
     queries_timers();
     files_timers();
 }
@@ -49,8 +50,7 @@ void run_timers() {
     bool more = true;
     for (;;) {
         if (usr::stop_requested()) {
-            for (size_t i = g_ifaces.size(); i-- > 0;)
-                if (g_ifaces[i]->nic) (void)iface_remove(g_ifaces[i]);
+            for (size_t i = g_ifaces.size(); i-- > 0;) (void)iface_remove(g_ifaces[i]);
             usr::exit(g_ring, 0);
         }
         read_clock();
@@ -93,6 +93,21 @@ uint32_t random32() {
     if (g_random_fd < 0) g_random_fd = usr::p9_open(g_ring, "/dev/urandom", abi::kOpenRead);
     (void)usr::p9_read(g_ring, g_random_fd, &v, sizeof(v));
     return v;
+}
+
+bool secure_random(void* p, size_t n) {
+    if (g_secure_fd < 0) g_secure_fd = usr::p9_open(g_ring, "/dev/random", abi::kOpenRead);
+    if (g_secure_fd < 0) return false;
+    abi::Sqe read = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(g_secure_fd), reinterpret_cast<uintptr_t>(p), static_cast<uint32_t>(n), 0, 2);
+    read.flags |= abi::kSqeFlagNonBlock;
+    return usr::ring_call(g_ring, read) == static_cast<int32_t>(n);
+}
+
+bool utc_time(uint64_t* sec, uint32_t* nsec) {
+    abi::ClockTime t{};
+    if (usr::ring_call(g_ring, usr::make_sqe(abi::OpCode::kClock, 0, reinterpret_cast<uintptr_t>(&t), sizeof(t), abi::kClockRealtime, 0)) != abi::kErrOk) return false;
+    *sec = t.sec, *nsec = t.nsec;
+    return true;
 }
 
 } // namespace net

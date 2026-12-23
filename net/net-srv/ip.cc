@@ -240,12 +240,12 @@ void deliver(const Rx& rx, const uint8_t* d, size_t len) {
 // --- Forwarding ---
 
 void forward(const Rx& rx) {
-    if (!g_forward || rx.group || !rx.ifc->nic) return;
+    if (!g_forward || rx.group || rx.ifc->loopback()) return;
     if (rx.src.any() || rx.src.loopback() || rx.dst.loopback() || rx.src.multicast() || rx.dst.multicast() ||
         rx.dst.broadcast() || rx.src.link_local() || rx.dst.link_local()) return;
     if (rx.ttl <= 1) return icmp_error(rx, IcmpErr::kExpired);
     Hop hop;
-    if (!route_find(rx.dst, Ip{}, nullptr, &hop) || !hop.ifc->nic) {
+    if (!route_find(rx.dst, Ip{}, nullptr, &hop) || hop.ifc->loopback()) {
         ++g_stats.no_route;
         return icmp_error(rx, IcmpErr::kNoRoute);
     }
@@ -266,7 +266,7 @@ void forward(const Rx& rx) {
 }
 
 bool for_us(const Iface* ifc, const Ip& dst) {
-    if (!ifc->nic) return true;
+    if (ifc->loopback()) return true;
     if (dst.loopback()) return false;
     return dst.multicast() || iface_of(dst) || link_broadcast(ifc, dst);
 }
@@ -279,7 +279,7 @@ void input4(Iface* ifc, const uint8_t* p, size_t len, bool group, bool csum_ok) 
         return;
     }
     Rx rx{ifc, ip_from(p + 12, true), ip_from(p + 16, true), p[9], p[8], group, p, total, csum_ok};
-    if (ifc->nic && (rx.src.loopback() || rx.src.multicast() || rx.src.broadcast())) return;
+    if (!ifc->loopback() && (rx.src.loopback() || rx.src.multicast() || rx.src.broadcast())) return;
     const uint8_t* d = p + hl;
     const size_t n = total - hl;
     const uint16_t frag = rd_be16(p + 6);
@@ -301,9 +301,9 @@ void input6(Iface* ifc, const uint8_t* p, size_t len, bool group, bool csum_ok) 
         ++g_stats.malformed;
         return;
     }
-    if (ifc->nic) ++ifc->rx6;
+    if (!ifc->loopback()) ++ifc->rx6;
     Rx rx{ifc, ip_from(p + 8, false), ip_from(p + 24, false), p[6], p[7], group, p, kHdr6 + payload, csum_ok};
-    if (rx.src.v4() || rx.dst.v4() || rx.src.multicast() || (ifc->nic && rx.src.loopback())) return;
+    if (rx.src.v4() || rx.dst.v4() || rx.src.multicast() || (!ifc->loopback() && rx.src.loopback())) return;
     if (!for_us(ifc, rx.dst)) return forward(rx);
     rx.group = rx.dst.multicast();
     const uint8_t* d = p + kHdr6;
@@ -333,8 +333,12 @@ void input6(Iface* ifc, const uint8_t* p, size_t len, bool group, bool csum_ok) 
 uint8_t* tx_l4(bool v4) { return g_tx + kEthHdr + (v4 ? kHdr4 : kHdr6); }
 
 bool ip_output(const Hop& hop, const Ip& dst, uint8_t proto, size_t len, uint8_t ttl, bool dont_fragment) {
+    return ip_output_at(hop, dst, proto, tx_l4(dst.v4()), len, ttl, dont_fragment);
+}
+
+bool ip_output_at(const Hop& hop, const Ip& dst, uint8_t proto, uint8_t* l4, size_t len, uint8_t ttl, bool dont_fragment) {
     const bool v4 = dst.v4();
-    uint8_t* p = g_tx + kEthHdr;
+    uint8_t* p = l4 - (v4 ? kHdr4 : kHdr6);
     const size_t total = (v4 ? kHdr4 : kHdr6) + len;
     if (total > 65535u) return false;
     if (v4) header4(p, hop.src, dst, proto, total, ttl, dont_fragment ? 0 : ++g_ident, dont_fragment ? 0x4000 : 0);

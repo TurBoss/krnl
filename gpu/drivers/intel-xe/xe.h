@@ -72,6 +72,7 @@ struct Device {
     uint16_t disp_ip = 0; // display IP version x100 where GMD_ID reports it
     uint8_t disp_step = 0; // display GMD_ID stepping, encoded as gfx_step
     uint32_t dss = 0, eus = 0; // enabled DSS (Xe cores) and EUs per DSS from the fuses
+    uint32_t dss_ids = 0;      // highest enabled DSS + 1: thread IDs of scratch space span them all
     uint32_t vdbox = 0, vebox = 0; // enabled media engines of the media GT
     uint32_t uc_mocs = 1;          // MOCS index of the uncached entry, for commands and the CCTL defaults
     bool vf = false;  // SR-IOV VF: no pcode/forcewake access (Linux IS_SRIOV_VF)
