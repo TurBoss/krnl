@@ -508,6 +508,14 @@ private:
             size_t j = at + name.size();
             while (j < text.size() && text[j] == ' ') ++j;
             if (text.compare(j, 2, "[]") == 0 || text.compare(j, 1, "=") == 0) return at;
+            // sized arrays only as const declarations: `const u64 name[2][8] = {`
+            const size_t bol = text.rfind('\n', at);
+            if (text.compare(j, 1, "[") || text.substr(bol + 1, at - bol - 1).find("const ") == std::string::npos) continue;
+            while (j < text.size() && text[j] == '[') {
+                j = text.find(']', j) + 1;
+                while (j < text.size() && text[j] == ' ') ++j;
+            }
+            if (text.compare(j, 1, "=") == 0) return at;
         }
         fail("table not found: " + name);
     }
@@ -760,6 +768,85 @@ std::string genBufTrans(Linux& lx) {
     return o;
 }
 
+// Display 14 (MTL): CDCLK squash table, C10/C20 PHY levels and the ABOX buddy page masks.
+std::string genDisp14(Linux& lx) {
+    std::string o;
+    const Table c = lx.table(kI915 + "display/intel_cdclk.c", "mtl_cdclk_table", {});
+    o += "// CDCLK PLL ratio and squash waveform per frequency (mtl_cdclk_table, display version 14).\n"
+         "inline constexpr CdclkSquash kMtlCdclkTable[] = {\n";
+    for (const auto& e : c.root.list) {
+        if (e.list.empty()) continue;
+        o += std::format("    {{{}, {}, {}, {}}},\n", fieldOr0(e, "refclk"), fieldOr0(e, "cdclk"), fieldOr0(e, "ratio"),
+                         hex(fieldOr0(e, "waveform"), 4));
+    }
+    o += "};\n\n";
+
+    const std::string f = kI915 + "display/intel_ddi_buf_trans.c";
+    const Source& s = lx.src(f);
+    auto emit = [&](const char* arr, const char* out, const char* what, const char* deflt) {
+        const Table t = lx.table(f, arr, {});
+        o += std::format("// {} {{vswing, pre_cursor, post_cursor}} ({}).\ninline constexpr SnpsBufTrans {}[] = {{\n", what, arr, out);
+        for (const auto& e : t.root.list) {
+            const Init& v = field(e, "snps");
+            if (v.list.size() != 3) fail("snps buf trans entry size");
+            o += std::format("    {{{}, {}, {}}},\n", ev(v.list[0]), ev(v.list[1]), ev(v.list[2]));
+        }
+        o += "};\n";
+        // hdmi_default_entry of the wrapping struct
+        const std::string name = std::string(arr).substr(1);
+        const size_t at = s.text.find(name + " = {");
+        const size_t de = s.text.find(".hdmi_default_entry", at);
+        const size_t eol = s.text.find(',', de);
+        if (at == std::string::npos || de == std::string::npos ||
+            trim(std::string_view(s.text).substr(de, eol - de)) != std::string(".hdmi_default_entry = ") + deflt)
+            fail(name + " default entry changed");
+        const size_t d = std::string_view(deflt) == "0" ? 0 : t.root.list.size() - 1;
+        o += std::format("inline constexpr uint32_t {}HdmiDefault = {}; // hdmi_default_entry\n\n", out, d);
+    };
+    emit("_mtl_c10_trans_dp14", "kMtlC10Trans", "C10 PHY DP 1.4 and HDMI levels", "ARRAY_SIZE(_mtl_c10_trans_dp14) - 1");
+    emit("_mtl_c20_trans_dp14", "kMtlC20TransDp", "C20 PHY DP 1.4 levels", "ARRAY_SIZE(_mtl_c20_trans_dp14) - 1");
+    emit("_mtl_c20_trans_hdmi", "kMtlC20TransHdmi", "C20 PHY HDMI 2.0 levels", "0");
+
+    const std::string dh = kI915 + "display/intel_dram.h";
+    const auto en = lx.enums(dh);
+    o += "// DRAM types (enum intel_dram_type, intel_dram.h).\n";
+    for (const char* n : {"INTEL_DRAM_DDR3", "INTEL_DRAM_DDR4", "INTEL_DRAM_LPDDR3", "INTEL_DRAM_LPDDR4", "INTEL_DRAM_DDR5",
+                          "INTEL_DRAM_LPDDR5"}) {
+        const auto it = en.find(n);
+        if (it == en.end()) fail(std::string("missing ") + n);
+        std::string k = "kDram";
+        for (const char* p = n + 11; *p; ++p) k += p == n + 11 ? *p : static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
+        o += std::format("inline constexpr uint8_t {} = {};\n", k, it->second);
+    }
+    lx.note(dh + " enum intel_dram_type");
+    const Table b = lx.table(kI915 + "display/intel_display_power.c", "tgl_buddy_page_masks", {});
+    o += "\n// BW_BUDDY page masks by DRAM type and populated channels (tgl_buddy_page_masks).\n"
+         "inline constexpr BuddyPageMask kBuddyPageMasks[] = {\n";
+    for (const auto& e : b.root.list) {
+        if (e.list.empty()) continue;
+        o += std::format("    {{{}, {}, {}}},\n", hex(fieldOr0(e, "page_mask", en)), fieldOr0(e, "type", en),
+                         fieldOr0(e, "num_channels", en));
+    }
+    o += "};\n\n";
+
+    // C10 HDMI TMDS PLL charge pump curves of intel_snps_hdmi_pll_compute_c10pll(), one row per V2I point
+    const std::string sf = kI915 + "display/intel_snps_hdmi_pll.c";
+    for (const auto& [arr, out] : {std::pair{"c10_curve_freq_hz", "kC10CurveFreqHz"}, {"c10_curve_0", "kC10Curve0"},
+                                   {"c10_curve_1", "kC10Curve1"}, {"c10_curve_2", "kC10Curve2"}}) {
+        const Table t = lx.table(sf, arr, {});
+        if (t.root.list.size() != 2) fail(std::string(arr) + " rows");
+        o += std::format("inline constexpr uint64_t {}[2][8] = {{\n", out);
+        for (const auto& row : t.root.list) {
+            if (row.list.size() != 8) fail(std::string(arr) + " columns");
+            o += "    {";
+            for (size_t i = 0; i < 8; ++i) o += std::format("{}{}ull", i ? ", " : "", ev(row.list[i]));
+            o += "},\n";
+        }
+        o += "};\n";
+    }
+    return o + "\n";
+}
+
 std::string genCdclk(Linux& lx) {
     const Table t = lx.table(kI915 + "display/intel_cdclk.c", "icl_cdclk_table", {});
     std::string o = "// CDCLK PLL ratios per reference clock (icl_cdclk_table, used for display version 12).\n"
@@ -975,6 +1062,7 @@ int main(int argc, char** argv) {
         body += genBufTrans(lx);
         body += genCx0(lx);
         body += genCdclk(lx);
+        body += genDisp14(lx);
         body += genComboPll(lx);
         body += genProcmon(lx);
         body += genLrcOffsets(lx);
@@ -997,7 +1085,10 @@ int main(int argc, char** argv) {
              "struct ComboPll { uint32_t clock, dco_integer, dco_fraction, pdiv, kdiv, qdiv_mode, qdiv_ratio; };\n"
              "struct Procmon { uint32_t dw1, dw9, dw10; };\n"
              "struct C10Pll { uint32_t clock; uint8_t tx, cmn, pll[20]; };\n"
-             "struct C20Pll { uint32_t clock; uint16_t tx[3], cmn[4]; bool mpllb; uint16_t mpll[11]; };\n\n";
+             "struct C20Pll { uint32_t clock; uint16_t tx[3], cmn[4]; bool mpllb; uint16_t mpll[11]; };\n"
+             "struct CdclkSquash { uint32_t refclk, cdclk, ratio; uint16_t waveform; };\n"
+             "struct SnpsBufTrans { uint8_t vswing, pre_cursor, post_cursor; };\n"
+             "struct BuddyPageMask { uint32_t page_mask; uint8_t type, channels; };\n\n";
         o += body;
         o += "} // namespace fb::xe::tables\n";
         std::ofstream out(argv[2], std::ios::binary);

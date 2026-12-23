@@ -23,12 +23,13 @@ bool parse_edid(Output& o, gpu::Vec<uint8_t>& raw) {
     return raw.size() >= 128 && modes::edid_parse(raw.data(), raw.size(), o.edid) && o.edid.valid;
 }
 
-// DPCD receiver capabilities answer on the AUX channel: DisplayPort sink (or active DP-to-x adapter).
+// DPCD receiver capabilities answer on the AUX channel: DisplayPort sink (or active DP-to-x adapter). Display 14
+// requests AUX power with every transfer instead of a power well.
 bool detect_dp(Device& d, Output& o) {
     const PortInfo& p = *o.port;
-    if (!power_well_enable(d, kPwrWellCtlAux, p.port, 0)) return false;
-    if (!intel::dpcd_read(d, aux_ch(p), 0x000, o.dp.dpcd, sizeof(o.dp.dpcd)) || !o.dp.dpcd[0] || !o.dp.dpcd[1]) {
-        power_well_disable(d, kPwrWellCtlAux, p.port);
+    if (!d.mtl && !power_well_enable(d, kPwrWellCtlAux, p.port, 0)) return false;
+    if (!intel::dpcd_read(d, aux_ch(d, p), 0x000, o.dp.dpcd, sizeof(o.dp.dpcd)) || !o.dp.dpcd[0] || !o.dp.dpcd[1]) {
+        if (!d.mtl) power_well_disable(d, kPwrWellCtlAux, p.port);
         return false;
     }
     o.type = OutType::kDp;
@@ -38,7 +39,7 @@ bool detect_dp(Device& d, Output& o) {
     if (lanes > 4) lanes = 4;
     o.max_clock = rate * lanes / 3; // 24 bpp payload of an 8b/10b link, kB/s per pixel kHz
     gpu::Vec<uint8_t> raw;
-    if (intel::aux_edid(d, aux_ch(p), raw)) (void)parse_edid(o, raw);
+    if (intel::aux_edid(d, aux_ch(d, p), raw)) (void)parse_edid(o, raw);
     d.log("display: DP sink on port ", p.port, " DPCD rev ", o.dp.dpcd[0]);
     return true;
 }
@@ -65,17 +66,22 @@ bool pick_mode(const Output& o, uint32_t w, uint32_t h, ModeTiming& m) {
 Output* detect_output(Device& d) {
     Display& ds = disp(d);
     Output* use = nullptr;
-    for (uint32_t i = 0; i < kNumPorts; ++i) {
+    for (uint32_t i = 0; i < ds.outputs.size(); ++i) {
         Output& o = ds.outputs[i];
         o = {};
-        o.port = &kPorts[i];
-        const bool hpd = hpd_connected(d, kPorts[i]);
+        o.port = &ds.ports[i];
+        const bool tc = ds.ports[i].tc != 0xff;
+        const bool hpd = hpd_connected(d, ds.ports[i]);
+        if (tc && (!hpd || !tc_connect(d, ds.ports[i], 1))) continue; // AUX and DDC need the PHY (intel_tc_port_lock())
         if (!detect_dp(d, o) && !detect_tmds(d, o)) {
-            if (hpd) d.log("display: HPD set but no DDC/AUX answer on port ", kPorts[i].port);
+            if (hpd) d.log("display: HPD set but no DDC/AUX answer on port ", ds.ports[i].port);
+            if (tc) tc_disconnect(d, ds.ports[i]);
             continue;
         }
         if (!use || (!use->edid.valid && o.edid.valid)) use = &o;
     }
+    for (uint32_t i = 0; i < ds.outputs.size(); ++i) // only the chosen Type-C port keeps its PHY
+        if (ds.ports[i].tc != 0xff && &ds.outputs[i] != use) tc_disconnect(d, ds.ports[i]);
     const bool edid = use && use->edid.valid && !use->edid.raw.empty();
     d.base.edid_data = edid ? use->edid.raw.data() : nullptr, d.base.edid_len = edid ? use->edid.raw.size() : 0;
     return use;
@@ -102,7 +108,7 @@ bool apply_mode(Device& d, Output* o, const ModeTiming& m) {
 
 bool set_mode_hook(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
     Device& d = dev(self);
-    if (d.bmg || d.mtl) { // no Xe2 or display 14 modeset yet: the firmware framebuffer resolution is fixed, else headless
+    if (d.bmg || d.gop_fb) { // no Xe2 modeset yet: the firmware framebuffer resolution is fixed, else headless
         if (bpp != 32) return false;
         if (d.gop_fb) return width == self->width && height == self->height;
         if (!width || !height || width > kMaxHeadless || height > kMaxHeadless) return false;
@@ -153,9 +159,11 @@ bool cursor_move_hook(FbDev* self, int32_t x, int32_t y, bool visible) {
 // Cold display init. Without a monitor the GPU works on a framebuffer nobody sees; setting a mode looks for one again.
 bool display_init(Device& d) {
     if (d.igpu) return fw_display_init(d);
-    if (d.bmg || d.mtl) { // Xe2 and display 14 differ from DG1; use the firmware framebuffer or stay headless
+    if (d.bmg || d.gop_fb) { // Xe2 differs from DG1; use the firmware framebuffer or stay headless
         d.disp = gpu::make<Display>();
         if (!d.disp) return d.fail("display: out of memory");
+        Display& ds = disp(d);
+        if (!ds.outputs.init(ds.nports)) return d.fail("display: out of memory");
         if (d.gop_fb) {
             FbDev& b = d.base;
             b.width = d.gop_w, b.height = d.gop_h, b.pitch = d.gop_pitch, b.bpp = 32;
@@ -174,8 +182,17 @@ bool display_init(Device& d) {
     d.disp = gpu::make<Display>();
     if (!d.disp) return d.fail("display: out of memory");
     Display& ds = disp(d);
-    if (!display_core_init(d)) return false;
-    wm_read_latency(d);
+    if (d.mtl) ds.ports = kMtlPorts, ds.nports = sizeof(kMtlPorts) / sizeof(kMtlPorts[0]);
+    if (!ds.outputs.init(ds.nports)) return d.fail("display: out of memory");
+    if (d.mtl) {
+        if (!display_core_init_14(d)) return false;
+        if (!tc_init(d)) return d.fail("display: out of memory");
+        wm_read_latency_14(d);
+        modeset_takeover(d);
+    } else {
+        if (!display_core_init(d)) return false;
+        wm_read_latency(d);
+    }
     hpd_init(d);
 
     ds.cursor.mem = lmem_alloc(d, kCursorBytes, kPage, true);

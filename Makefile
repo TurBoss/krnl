@@ -2477,7 +2477,7 @@ GEN8_HDRS := $(wildcard gpu/drivers/intel-gen8/*.h) $(INTEL_RENDER_HDRS) gpu/dri
 	gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h \
 	$(FB_DRV_H) $(ABI_HDRS) include/abi/pci.h user/common/ring_client.h
 
-XE_SRCS := driver uncore mem mtl disp_core dpll ddi modeset display display_fw platform engine blt tiles rcs render_state render_depth render_compute layout $(INTEL_RENDER)
+XE_SRCS := driver uncore mem mtl disp_core disp14 cx0 tc14 dpll ddi modeset display display_fw platform engine blt tiles rcs render_state render_depth render_compute layout $(INTEL_RENDER)
 XE_EU_SRCS := gen encode flow msg swsb isel fp64 stage geom geom60 tess tess75 compute compute60 opt sched ra spill legalize cg
 XE_OBJS := $(patsubst %,$(USER_DIR)/fb_xe_%.o,$(XE_SRCS)) $(patsubst %,$(USER_DIR)/fb_xe_eu_%.o,$(XE_EU_SRCS))
 XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-xe/gt.h $(INTEL_RENDER_HDRS) \

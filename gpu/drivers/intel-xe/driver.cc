@@ -207,7 +207,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.log("probe: engines do not stop");
     }
     if (d.mtl ? !mtl_mem_init(d) : d.igpu ? !igpu_mem_init(d, pinfo, d.sys.ram_bytes()) : !lmem_init(d)) return nullptr;
-    if (d.mtl) adopt_gop_fb(d, pinfo);
+    if (d.mtl && cmdline_has(ring, "intel_xe_gop=1")) adopt_gop_fb(d, pinfo); // keep the firmware plane instead of a modeset
     if (d.bmg) {
         adopt_gop_fb(d, pinfo);
         // Keeping the firmware console takes priority while the Xe2 display engine is not implemented: if the
