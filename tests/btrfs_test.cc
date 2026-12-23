@@ -16,6 +16,7 @@ void* malloc(size_t n) { return std::malloc(n); }
 void  free(void* p) { std::free(p); }
 } // namespace usr
 
+#define KRNL_LRU_CACHE_HOST_TEST
 #include "btrfs.h"
 
 using abi::rd_le32;

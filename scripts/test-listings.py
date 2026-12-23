@@ -14,11 +14,12 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 users = importlib.import_module("test-users")
 links = importlib.import_module("test-readonly-links")
-PROGRAMS = ["find", "test", "wc", "sensors", "sleep", "cmp", "sync", "cp", "rmdir", "dd", "grep", "du"]
+PROGRAMS = ["find", "test", "wc", "sensors", "sleep", "cmp", "sync", "cp", "rmdir", "dd", "grep", "du", "poweroff"]
 
 
 # Names beyond ASCII, whose case Linux and the server have to see the same way. The line editor of the shell takes ASCII only.
@@ -121,6 +122,15 @@ def main():
             g.check("mkdir /btrfs/big && cat /boot/sh /boot/sh /boot/sh /boot/sh > /tmp/four && cat /tmp/four /tmp/four > /tmp/big && "
                     "for i in 0 1 2 3 4 5 6 7 8 9; do cp /tmp/big /btrfs/big/$i || exit 1; done; cmp /tmp/big /btrfs/big/9 && du -s /btrfs/big", True)
             g.check("cat /btrfs/.ctl", True, "chunks=")
+            # Small files share a transaction, "sync" ends it, and so does "poweroff" below
+            g.check("date=$(stat /btrfs/big/9); echo \"$date\"", True, time.strftime("%Y-"))
+            out = g.check("sync; cat /btrfs/.ctl > /tmp/before; mkdir /btrfs/small && for i in 0 1 2 3 4 5 6 7 8 9; do for j in 0 1 2 3 4 5 6 7 8 9; do "
+                    "echo $i$j > /btrfs/small/$i$j || exit 1; done; done; cat /tmp/before /btrfs/.ctl", True, "gen=")
+            first, last = map(int, re.findall(r" gen=(\d+)", out)[-2:])
+            ok = last - first <= 5
+            g.passed, g.failed = g.passed + ok, g.failed + (not ok)
+            if not ok:
+                print(f"FAIL: {last - first} transactions for 100 small files")
             g.check("sync; for i in fat exfat btrfs; do echo umount /$i > /proc/svc; done", True)
             # 255 bytes: the longest name
             g.check(f"mkdir /tmp/{'d' * 255} && ls -l /tmp | wc -l && test -d /tmp/{'d' * 255} && find /tmp -type d | wc -l", True, "2")
@@ -140,6 +150,20 @@ def main():
             g.check("ls /dev/hwmon", True, "i2c")
             g.check("sensors -u", True)
             g.check("echo start gpu-srv > /proc/svc; sleep 1; echo start wm-srv > /proc/svc; sleep 1; ls /wm | wc -l", True, "2")
+            out = g.check("echo mount /dev/blk4 /btrfs rw > /proc/svc; cat /btrfs/.ctl; echo x > /btrfs/by-timer; sleep 6; cat /btrfs/.ctl", True, "gen=")
+            first, last = map(int, re.findall(r" gen=(\d+)", out)[-2:])
+            ok = last == first + 1
+            g.passed, g.failed = g.passed + ok, g.failed + (not ok)
+            if not ok:
+                print(f"FAIL: {last - first} transactions in 6 s")
+            g.vm.stdin.write(b"echo last > /btrfs/by-poweroff; poweroff\n")
+            g.vm.stdin.flush()
+            try:
+                g.vm.communicate(timeout=20)
+                g.passed += 1
+            except subprocess.TimeoutExpired:
+                g.failed += 1
+                print("FAIL: poweroff")
         finally:
             g.vm.kill()
             g.vm.wait()
@@ -149,7 +173,7 @@ def main():
             if r.returncode:
                 print(f"FAIL: {program}:\n{r.stdout[-1500:]}{r.stderr[-500:]}")
         found = set(re.findall(r"^look: (.+)$", links.fill_with_linux(work, [("exfat", exfat), ("btrfs", btrfs)], "look"), re.M))
-        missing = {"Grüße €/", "ñandú", "ПРИВЕТ", "d/grün €", "a longer name than before", "other/moved/", "many/zz-directory/", "many/moved", "clones/10", "big/9", "by-linux"} - found
+        missing = {"Grüße €/", "ñandú", "ПРИВЕТ", "d/grün €", "a longer name than before", "other/moved/", "many/zz-directory/", "many/moved", "clones/10", "big/9", "small/99", "by-timer", "by-poweroff", "by-linux"} - found
         ok = not missing and "ÉTÉ" not in found and len(found) > users.MANY
         g.passed, g.failed = g.passed + ok, g.failed + (not ok)
         if not ok:

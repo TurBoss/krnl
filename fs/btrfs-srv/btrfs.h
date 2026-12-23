@@ -11,6 +11,8 @@
 #include "abi/endian.h"
 #include "common/crc32c.h"
 #include "common/decompress.h"
+#include "common/lru_cache.h"
+#include "common/sort.h"
 #include "common/vec.h"
 
 namespace btrfs {
@@ -127,8 +129,10 @@ constexpr size_t   kFreeBitmapSize       = 256u;
 constexpr uint32_t kFreeSpaceBitmaps     = 1u << 0; // flag of a FREE_SPACE_INFO item
 constexpr uint32_t kStripeLen            = 65536u;
 constexpr uint64_t kChunkUnit            = 1ULL << 20; // block groups are multiples of this, behind the first one of the device
-constexpr size_t   kNodeCacheSlots       = 32u;
+constexpr uint32_t kFewestCached         = 32u; // nodes
+constexpr size_t   kWriteRun             = 256u << 10; // bytes of neighbouring nodes that are written together
 constexpr uint64_t kMostReserved         = 512ULL << 20; // bytes of metadata for a commit, as in Linux
+constexpr uint64_t kChangeSpace          = 256u; // bytes in half full leaves for the items of a node, in the extent and free space tree
 constexpr uint64_t kSpareNodes           = 128u;  // of metadata, that removing files can still use
 
 // --- Checksums (CRC32C Castagnoli & XXH64) ---
@@ -363,14 +367,14 @@ struct BtrfsFs {
     uint64_t metadata_free = 0;
     usr::Vec<BlockChange> block_changes{};
 
-    usr::Vec<uint8_t> node_cache_buf{};
+    size_t cache_bytes = 1u << 20; // for nodes, set before the volume is mounted
+    usr::LruCacheCore nodes{}; // a changed one stays here until the commit, or until most of them are changed
+    usr::Vec<uint8_t> nodes_buf{};
+    usr::Vec<uint32_t> changed{};
+    usr::Vec<uint8_t> run_buf{};
     usr::Vec<uint8_t> level_buf{};
     usr::Vec<uint8_t> path_buf{}; // the nodes that change_item() came by
     usr::Vec<uint8_t> node_buf{};
-    uint64_t cache_logical[kNodeCacheSlots]{};
-    uint32_t cache_age[kNodeCacheSlots]{};
-    bool     cache_valid[kNodeCacheSlots]{};
-    uint32_t cache_clock = 0;
 
     // Pending frees deferred until after commit_transaction writes the new superblock
     // so CoW never overwrites blocks referenced by the previous committed generation!
@@ -483,47 +487,55 @@ struct BtrfsFs {
 
     // --- Node Cache ---
 
-    void cache_put(uint64_t logical, const uint8_t* src) {
-        for (size_t i = 0; i < kNodeCacheSlots; ++i) {
-            if (cache_valid[i] && cache_logical[i] == logical) {
-                cache_age[i] = ++cache_clock;
-                __builtin_memcpy(node_cache_buf.data() + i * nodesize, src, nodesize);
-                return;
-            }
+    bool init_cache() {
+        uint32_t slots = usr::cache_floor_pow2(static_cast<uint32_t>(cache_bytes / nodesize));
+        if (slots < kFewestCached) slots = kFewestCached;
+        while (!nodes_buf.resize(usr::LruCacheCore::required_bytes(slots, nodesize))) {
+            if (slots == kFewestCached) return false;
+            slots /= 2u;
         }
-        size_t victim = 0;
-        uint32_t oldest = 0xFFFFFFFFu;
-        for (size_t i = 0; i < kNodeCacheSlots; ++i) {
-            if (!cache_valid[i]) { victim = i; break; }
-            if (cache_age[i] < oldest) { oldest = cache_age[i]; victim = i; }
-        }
-        cache_valid[victim] = true;
-        cache_logical[victim] = logical;
-        cache_age[victim] = ++cache_clock;
-        __builtin_memcpy(node_cache_buf.data() + victim * nodesize, src, nodesize);
+        return nodes.init_buffer(nodes_buf.data(), nodes_buf.size(), slots, nodesize);
+    }
+
+    uint8_t* cache_slot(uint64_t logical, uint32_t* slot, bool* there) {
+        *slot = nodes.insert_or_acquire(logical, [this](uint64_t at, uint8_t* node) {
+            stamp_csum(csum_type, node, nodesize);
+            return write_logical(at, node, nodesize);
+        }, there);
+        return *slot == usr::kCacheNil ? nullptr : nodes.slot_data(*slot);
     }
 
     bool read_node(uint64_t logical, uint8_t* dst) {
-        for (size_t i = 0; i < kNodeCacheSlots; ++i) {
-            if (cache_valid[i] && cache_logical[i] == logical) {
-                cache_age[i] = ++cache_clock;
-                __builtin_memcpy(dst, node_cache_buf.data() + i * nodesize, nodesize);
-                return true;
+        uint32_t slot = 0;
+        bool there = false;
+        uint8_t* const node = cache_slot(logical, &slot, &there);
+        if (!node) return false;
+        if (!there && (!read_logical(logical, node, nodesize) || rd_le64(node + 0x30) != logical)) {
+            (void)nodes.invalidate(logical);
+            return false;
+        }
+        __builtin_memcpy(dst, node, nodesize);
+        return true;
+    }
+
+    // Nothing on the volume refers to the changed nodes before the superblock does: they can be written at any time.
+    bool write_nodes() {
+        changed.clear();
+        for (uint32_t i = 0; i < nodes.slot_count(); ++i) {
+            if (nodes.is_dirty(i) && !changed.push(i)) return false;
+        }
+        usr::sort(changed, [this](uint32_t a, uint32_t b) { return nodes.slot_key(a) < nodes.slot_key(b); });
+        for (size_t i = 0, n = 0; i < changed.size(); i += n) {
+            const uint64_t at = nodes.slot_key(changed[i]);
+            run_buf.clear();
+            for (n = 0; i + n < changed.size() && nodes.slot_key(changed[i + n]) == at + n * nodesize && (n + 1u) * nodesize <= kWriteRun; ++n) {
+                uint8_t* const node = nodes.slot_data(changed[i + n]);
+                stamp_csum(csum_type, node, nodesize);
+                if (!run_buf.append(node, nodesize)) return false;
             }
+            if (!write_logical(at, run_buf.data(), run_buf.size())) return false;
+            for (size_t k = i; k < i + n; ++k) nodes.mark_flushed(changed[k]);
         }
-        size_t victim = 0;
-        uint32_t oldest = 0xFFFFFFFFu;
-        for (size_t i = 0; i < kNodeCacheSlots; ++i) {
-            if (!cache_valid[i]) { victim = i; break; }
-            if (cache_age[i] < oldest) { oldest = cache_age[i]; victim = i; }
-        }
-        uint8_t* slot = node_cache_buf.data() + victim * nodesize;
-        if (!read_logical(logical, slot, nodesize)) return false;
-        if (rd_le64(slot + 0x30) != logical) return false;
-        cache_valid[victim] = true;
-        cache_logical[victim] = logical;
-        cache_age[victim] = ++cache_clock;
-        __builtin_memcpy(dst, slot, nodesize);
         return true;
     }
 
@@ -584,11 +596,13 @@ struct BtrfsFs {
     }
 
     // Whether a change can start: one that runs out of space halfway loses the transaction.
-    // A commit can copy all of the trees that describe the space. Without spare nodes, as to remove files, twice that is not needed.
+    // A commit can copy all of the trees that describe the space, and adds an item there for each node that changed.
+    // Without spare nodes, as to remove files, twice that is not needed.
     bool has_room(uint64_t spare = kSpareNodes) const {
         uint64_t space_trees = extent_root.bytes_used + block_group_root.bytes_used + free_space_root.bytes_used;
         if (space_trees > kMostReserved) space_trees = kMostReserved;
         if (spare != 0) space_trees *= 2u;
+        space_trees += block_changes.size() * kChangeSpace;
         return !read_only && metadata_free / nodesize >= spare + 32u + space_trees / nodesize;
     }
 
@@ -700,9 +714,12 @@ struct BtrfsFs {
         wr_le64(buf + 0x58, owner);
         wr_le32(buf + 0x60, nritems);
         buf[0x64] = level;
-        stamp_csum(csum_type, buf, nodesize);
-        if (!write_logical(new_logical, buf, nodesize)) return false;
-        cache_put(new_logical, buf);
+        if (nodes.stats().dirty_slots >= nodes.slot_count() / 4u * 3u && !write_nodes()) return false;
+        uint32_t slot = 0;
+        uint8_t* const node = cache_slot(new_logical, &slot, nullptr);
+        if (!node) return false;
+        __builtin_memcpy(node, buf, nodesize);
+        nodes.mark_dirty(slot);
         return true;
     }
 
@@ -736,12 +753,6 @@ struct BtrfsFs {
         return true;
     }
 
-    void cache_invalidate(uint64_t logical) {
-        for (size_t i = 0; i < kNodeCacheSlots; ++i) {
-            if (cache_valid[i] && cache_logical[i] == logical) cache_valid[i] = false;
-        }
-    }
-
     // The volume stays as the last commit left it. Always false.
     bool abort_changes(const char* why) {
         log_msg("btrfs: changes since the last commit are lost, now read only:");
@@ -770,7 +781,7 @@ struct BtrfsFs {
 
     // Nothing takes the place of a node before the next commit.
     bool free_node(TreeRoot& tree, uint64_t logical, uint8_t level) {
-        cache_invalidate(logical);
+        (void)nodes.invalidate(logical);
         return deferred_frees.push(AllocRange{logical, nodesize}) && account_node(tree, logical, BtrfsKey{}, level, false);
     }
 
@@ -1414,6 +1425,7 @@ struct BtrfsFs {
         if (!settle_trees()) return aborted ? false : abort_changes("the extent tree does not match the volume");
 
         // Sync all data extents and CoW B-tree nodes before updating the superblock!
+        if (!write_nodes()) return abort_changes("cannot write the trees");
         if (io.sync && !io.sync(io.ctx)) return abort_changes("cannot flush the drive");
 
         wr_le64(sb_raw + 0x48, generation);
@@ -2414,7 +2426,7 @@ struct BtrfsFs {
     }
 
     bool probe_and_mount(bool want_rw) {
-        for (size_t i = 0; i < kNodeCacheSlots; ++i) cache_valid[i] = false;
+        nodes.invalidate_all();
         chunks.clear();
         stripes.clear();
         used_extents.clear();
@@ -2459,7 +2471,7 @@ struct BtrfsFs {
         if (nodesize < 4096u || nodesize > 65536u || (nodesize & (nodesize - 1u)) != 0u) return false;
         if (sys_chunk_array_size == 0 || sys_chunk_array_size > kSysChunkArrayMax) return false;
 
-        if (!node_cache_buf.resize(kNodeCacheSlots * nodesize)) return false;
+        if (!init_cache()) return false;
         if (!level_buf.resize(kMaxTreeLevel * nodesize)) return false;
         if (want_rw && (!path_buf.resize(kMaxTreeLevel * nodesize) || !node_buf.resize(nodesize))) return false;
 

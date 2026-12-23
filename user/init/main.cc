@@ -408,7 +408,7 @@ int32_t unmount_volume(abi::IoRing& ring, usr::Vec<MountedVolume>& volumes, cons
     while (i < volumes.size() && !str_eq(volumes[i].at, at)) ++i;
     if (i == volumes.size()) return abi::kErrNoEnt;
     const MountedVolume& v = volumes[i];
-    if (str_eq(v.service, "ext2-srv") || str_eq(v.service, "fat-srv")) {
+    if (str_eq(v.service, "ext2-srv") || str_eq(v.service, "fat-srv") || str_eq(v.service, "btrfs-srv")) {
         char ctl[sizeof(v.at) + 8]{};
         (void)usr::append_str(ctl, usr::append_str(ctl, 0, at), "/.ctl");
         const int32_t fd = usr::p9_open(ring, ctl, abi::kOpenWrite);

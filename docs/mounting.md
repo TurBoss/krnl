@@ -117,12 +117,14 @@ new data is not compressed. A volume is mounted read only, with the reason in th
 - an extent tree without the blocks of the trees. Versions until 2026-12-23 left it so after any change: copy the files from such a volume
   and make a new one.
 
-Each operation ends with a commit. A power cut leaves the volume as of the last commit, and so does an error in a transaction, which also makes
-the mount read only. When a block group is full, the service adds another one with the same profile, of up to 1 GiB for data and 256 MiB for
+Operations are collected in a transaction, which is committed 5 s after its first change at the latest, as the journal of ext4. `sync`, `fsync`,
+`umount`, `poweroff` and `reboot` commit at once, and so does a volume that runs out of space, as freed blocks can only be used after a commit.
+A power cut leaves the volume as of the last commit, and so does an error in a transaction, which also makes the mount read only. When a block group is full, the service adds another one with the same profile, of up to 1 GiB for data and 256 MiB for
 metadata (1 GiB on more than 50 GiB), but not more than a tenth of the device. It does not remove empty ones; Linux does. Some metadata stays
 reserved, so that files can be removed from a full volume.
 
-`scripts/test-btrfs.sh` changes volumes of several formats at random, for `btrfs check` and `btrfs restore` to judge.
+`scripts/test-btrfs.sh` changes volumes of several formats at random, with power cuts that lose any of the blocks written since the last flush,
+for `btrfs check` and `btrfs restore` to judge.
 
 ## exFAT
 

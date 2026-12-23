@@ -7,6 +7,7 @@
 #include "abi/ring.h"
 #include "common/fs_space.h"
 #include "common/klog.h"
+#include "common/lru_cache.h"
 #include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/path_walk.h"
@@ -20,6 +21,9 @@ constexpr size_t kBlkShmSize = 262144u;
 #else
 constexpr size_t kBlkShmSize = 65536u;
 #endif
+
+constexpr size_t kMostCache = 8u << 20;
+constexpr uint64_t kCommitUs = 5000000; // as the journal of ext2-srv
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
     static usr::ClientShmWindow w{};
@@ -146,6 +150,7 @@ struct OpenFid {
     bool              used = false;
     bool              is_ctl = false;
     bool              writable = false;
+    bool              lost = false; // with the transaction that made it
     btrfs::BtrfsInode inode{};
 };
 
@@ -157,6 +162,14 @@ void refresh_open_inodes(const btrfs::BtrfsInode& updated) {
         if (g_fids[i].used && !g_fids[i].is_ctl && g_fids[i].inode.ino == updated.ino) {
             g_fids[i].inode = updated;
         }
+    }
+}
+
+// After a failed transaction the volume is as the last commit left it.
+void reload_open_inodes(btrfs::BtrfsFs& fs) {
+    for (size_t i = 0; i < g_fids.size(); ++i) {
+        OpenFid& f = g_fids[i];
+        if (f.used && !f.is_ctl) f.lost = !fs.read_inode(f.inode.ino, &f.inode);
     }
 }
 
@@ -172,9 +185,7 @@ void close_fid(btrfs::BtrfsFs& fs, uint32_t fid) {
     const OpenFid f = g_fids[fid - 1u];
     g_fids.close(fid);
     if (f.is_ctl) return;
-    const bool was_dirty = fs.dirty;
     if (!is_open(nullptr, f.inode.ino)) (void)fs.closed(f.inode.ino);
-    if (fs.dirty && (f.writable || !was_dirty)) (void)fs.commit_transaction();
 }
 
 int32_t file_control(Tree& tree, abi::IoRing& ring, const abi::IpcMsg& msg, abi::FileControl op) {
@@ -224,7 +235,7 @@ int32_t file_control(Tree& tree, abi::IoRing& ring, const abi::IpcMsg& msg, abi:
     if (op == Op::kSetTimes) n.mtime_sec = a.mtime, n.mtime_nsec = 0;
     n.ctime_sec = tree.fs.now_sec();
     ++n.sequence;
-    if (!tree.fs.write_inode_item(n) || !tree.fs.commit_transaction()) return abi::kErrIo;
+    if (!tree.fs.write_inode_item(n)) return abi::kErrIo;
     refresh_open_inodes(n);
     return abi::kErrOk;
 }
@@ -264,6 +275,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         is_open,
     };
 
+    const uint64_t ram = usr::query_system_ram_bytes(ring);
+    fs.cache_bytes = static_cast<size_t>(ram / 32u < kMostCache ? ram / 32u : kMostCache);
     if (!fs.probe_and_mount(args.rw)) usr::exit(ring, 1);
 
     const uint32_t serve_flags = abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
@@ -275,7 +288,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     Tree tree{fs, at};
     abi::IpcMsg msg{};
-    bool ending = false;
+    bool ending = false, was_aborted = false;
+    uint64_t commit_at = 0; // the end of the running transaction, if there is one
 
     for (;;) {
         if (usr::stop_requested()) {
@@ -283,10 +297,21 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             usr::exit(ring, 0);
         }
 
-        abi::Sqe recv_sq = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
-                                         reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
+        uint32_t wait_ms = 0;
+        if (fs.dirty) {
+            const uint64_t now = usr::clock_us(ring);
+            if (commit_at == 0) commit_at = now + kCommitUs;
+            if (now >= commit_at) (void)fs.commit_transaction();
+            else wait_ms = static_cast<uint32_t>((commit_at - now) / 1000u) + 1u;
+        }
+        if (!fs.dirty) commit_at = 0;
+        if (fs.aborted && !was_aborted) reload_open_inodes(fs), was_aborted = true;
+
+        abi::Sqe recv_sq = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg),
+                                         wait_ms ? abi::kIpcRecvTimeout : 0u, 104);
+        recv_sq.aux[1] = wait_ms;
         usr::stop_ends_wait(recv_sq);
-        const int32_t r = usr::ring_call(ring, recv_sq);
+        const int32_t r = usr::ipc_recv(ring, recv_sq);
         if (r <= 0) continue;
 
         int32_t reply_status = abi::kErrOk;
@@ -321,7 +346,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (slot < 0) {
                         reply_status = abi::kErrNoMem;
                     } else {
-                        g_fids[slot] = OpenFid{true, true, (msg.file_offset & abi::kOpenWrite) != 0, btrfs::BtrfsInode{}};
+                        g_fids[slot] = OpenFid{true, true, (msg.file_offset & abi::kOpenWrite) != 0, false, btrfs::BtrfsInode{}};
                         reply_status = slot + 1;
                     }
                 } else {
@@ -341,19 +366,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         reply_status = usr::may_open(tree, who, found, w, flags);
                         if (reply_status == abi::kErrOk && found < 0) {
                             const usr::Owner f = who.creates(Tree::owner(w.dir), abi::creation_mode(flags, 0644u), false);
-                            if (!fs.create_entry(w.dir.ino, w.name, w.len, 0100000u | f.mode, f.uid, f.gid, &ent) ||
-                                !fs.commit_transaction()) reply_status = abi::kErrIo;
+                            if (!fs.create_entry(w.dir.ino, w.name, w.len, 0100000u | f.mode, f.uid, f.gid, &ent)) reply_status = abi::kErrIo;
                         } else if (reply_status == abi::kErrOk && ent.is_dir && want_write) {
                             reply_status = abi::kErrPerm;
                         } else if (reply_status == abi::kErrOk && !ent.is_dir && want_trunc) {
-                            if (!fs.truncate_file(ent, 0) || !fs.commit_transaction()) reply_status = abi::kErrIo;
+                            if (!fs.truncate_file(ent, 0)) reply_status = abi::kErrIo;
                             else refresh_open_inodes(ent);
                         }
                         const int32_t slot = reply_status == abi::kErrOk ? g_fids.free_slot() : 0;
                         if (slot < 0) {
                             reply_status = abi::kErrNoMem;
                         } else if (reply_status == abi::kErrOk) {
-                            g_fids[slot] = OpenFid{true, false, want_write, ent};
+                            g_fids[slot] = OpenFid{true, false, want_write, false, ent};
                             reply_status = slot + 1;
                         }
                     }
@@ -390,6 +414,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         static_cast<unsigned long long>(fs.bytes_used));
                     const size_t n = usr::read_slice(info, p, msg.file_offset, dst + msg.shm_offset, msg.len);
                     reply_status = static_cast<int32_t>(n);
+                } else if (g_fids[fid - 1u].lost) {
+                    reply_status = abi::kErrIo;
                 } else if (g_fids[fid - 1u].inode.is_dir) {
                     reply_status = g_fids.read_dir(fid, msg.file_offset, dst + msg.shm_offset, msg.len, [&](usr::DirText& out) {
                         auto add = [&](const char* name, size_t len, bool is_dir) { out.add(name, len, is_dir); };
@@ -436,7 +462,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             reply_status = abi::kErrPerm;
                         } else if (in_use) {
                             reply_status = abi::kErrBusy;
-                        } else if (!fs.commit_transaction()) {
+                        } else if (!fs.read_only && !fs.commit_transaction()) {
                             reply_status = abi::kErrIo;
                         } else {
                             ending = true;
@@ -468,7 +494,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_status = abi::kErrInval;
             } else {
                 OpenFid& f = g_fids[msg.fid - 1u];
-                if (!fs.truncate_file(f.inode, msg.file_offset) || !fs.commit_transaction()) {
+                if (!fs.truncate_file(f.inode, msg.file_offset)) {
                     reply_status = abi::kErrIo;
                 } else {
                     refresh_open_inodes(f.inode);
@@ -491,8 +517,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = usr::may_create(tree, who, usr::walk(tree, who, sub, slen, false, w), w);
                     if (reply_status == abi::kErrOk) {
                         const usr::Owner f = who.creates(Tree::owner(w.dir), abi::creation_mode(static_cast<uint32_t>(msg.file_offset), 0755u), true);
-                        if (!fs.create_entry(w.dir.ino, w.name, w.len, 0040000u | f.mode, f.uid, f.gid, nullptr) ||
-                            !fs.commit_transaction()) reply_status = abi::kErrIo;
+                        if (!fs.create_entry(w.dir.ino, w.name, w.len, 0040000u | f.mode, f.uid, f.gid, nullptr)) reply_status = abi::kErrIo;
                     }
                 }
             }
@@ -514,7 +539,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         // not there, or not for this client
                     } else if (w.node.is_dir && !fs.dir_is_empty(w.node.ino)) {
                         reply_status = abi::kErrNotEmpty;
-                    } else if (!fs.unlink_in(w.dir, w.name, w.len) || !fs.commit_transaction()) {
+                    } else if (!fs.unlink_in(w.dir, w.name, w.len)) {
                         reply_status = abi::kErrIo;
                     } else if (fs.read_inode(w.node.ino, &w.node)) {
                         refresh_open_inodes(w.node); // one link less
@@ -547,7 +572,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         else if (replaces && to.node.is_dir && !fs.dir_is_empty(to.node.ino)) reply_status = abi::kErrNotEmpty;
                     }
                     if (reply_status == abi::kErrOk &&
-                        (!fs.rename_in(from.dir, from.name, from.len, to.dir, to.name, to.len) || !fs.commit_transaction()))
+                        !fs.rename_in(from.dir, from.name, from.len, to.dir, to.name, to.len))
                         reply_status = abi::kErrIo;
                     else if (reply_status == abi::kErrOk && to_found == abi::kErrOk && fs.read_inode(to.node.ino, &to.node))
                         refresh_open_inodes(to.node);

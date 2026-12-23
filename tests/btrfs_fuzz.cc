@@ -24,6 +24,7 @@ void* malloc(size_t n) { return std::malloc(n); }
 void free(void* p) { std::free(p); }
 } // namespace usr
 
+#define KRNL_LRU_CACHE_HOST_TEST
 #include "btrfs.h"
 
 namespace {
@@ -43,6 +44,41 @@ struct Disk {
     Bytes data;
     std::set<uint64_t> open;
     uint64_t clock = 1700000000;
+    struct Write {
+        uint64_t off;
+        Bytes before;
+    };
+    std::vector<Write> unsafe; // since the last flush
+    size_t writes = 0, flushes = 0;
+    size_t left = SIZE_MAX; // writes until the power fails
+
+    bool write(uint64_t off, const uint8_t* in, size_t len) {
+        if (off + len > data.size()) return false;
+        for (size_t n = 0; len > 0; off += n, in += n, len -= n) { // a drive stores each block on its own
+            n = std::min<size_t>(len, 4096 - off % 4096);
+            if (left == 0) return true;
+            if (left != SIZE_MAX) --left;
+            unsafe.push_back({off, Bytes(data.begin() + static_cast<long>(off), data.begin() + static_cast<long>(off + n))});
+            std::memcpy(data.data() + off, in, n);
+        }
+        ++writes;
+        return true;
+    }
+    bool flush() {
+        if (left == 0) return false;
+        unsafe.clear();
+        ++flushes;
+        return true;
+    }
+    // Any of the blocks since the last flush may be lost.
+    void power_cut(std::mt19937& random) {
+        const unsigned kept = random() % 5;
+        for (; !unsafe.empty(); unsafe.pop_back()) {
+            const Write& w = unsafe.back();
+            if (random() % 4 >= kept) std::copy(w.before.begin(), w.before.end(), data.begin() + static_cast<long>(w.off));
+        }
+        left = SIZE_MAX;
+    }
 };
 
 btrfs::BtrfsBlockIo io_of(Disk& d) {
@@ -52,10 +88,9 @@ btrfs::BtrfsBlockIo io_of(Disk& d) {
                 return off + len <= b.size() && (len == 0 || std::memcpy(out, b.data() + off, len));
             },
             [](void* c, uint64_t off, const uint8_t* in, size_t len) {
-                Bytes& b = static_cast<Disk*>(c)->data;
-                return off + len <= b.size() && std::memcpy(b.data() + off, in, len);
+                return static_cast<Disk*>(c)->write(off, in, len);
             },
-            [](void*) { return true; },
+            [](void* c) { return static_cast<Disk*>(c)->flush(); },
             [](void* c) { return ++static_cast<Disk*>(c)->clock; },
             [](void*, const char* text) { std::fprintf(stderr, "%s\n", text); },
             [](void* c, uint64_t ino) { return static_cast<Disk*>(c)->open.count(ino) != 0; }};
@@ -73,7 +108,41 @@ struct Fuzz {
     };
     std::vector<Open> nameless; // open, but removed
     std::mt19937 random;
-    size_t done = 0, refused = 0, copies = 0, groups = 0;
+    size_t done = 0, refused = 0, copies = 0, groups = 0, cuts = 0;
+    struct {
+        uint64_t generation;
+        std::map<std::string, Bytes> files;
+        std::set<std::string> dirs;
+    } committed; // what a power cut leaves
+
+    // Before the model has a change: an operation commits only before it changes anything.
+    void note_commit() {
+        if (fs->generation != committed.generation) committed = {fs->generation, files, dirs};
+    }
+
+    void commit() {
+        CHECK(fs->commit_transaction());
+        note_commit();
+    }
+
+    // Between two operations or anywhere in a commit
+    void power_cut() {
+        if (random() % 2) {
+            disk.left = random() % 200;
+            (void)fs->commit_transaction();
+        }
+        disk.power_cut(random);
+        disk.open.clear();
+        nameless.clear();
+        const uint64_t before = committed.generation;
+        mount();
+        CHECK(fs->generation == before || fs->generation == before + 1);
+        if (fs->generation == before) files = committed.files, dirs = committed.dirs;
+        note_commit();
+        compare_all();
+        judge();
+        ++cuts;
+    }
 
     void mount() {
         fs = std::make_unique<btrfs::BtrfsFs>();
@@ -133,6 +202,7 @@ struct Fuzz {
     // An operation that fails must have changed nothing, and may only fail for want of space.
     bool worked(bool ok) {
         CHECK(!fs->aborted);
+        note_commit();
         if (!ok) ++refused;
         return ok;
     }
@@ -189,7 +259,7 @@ struct Fuzz {
             for (const auto& f : files) empty = empty && !below(f.first);
             for (const auto& d : dirs) empty = empty && !below(d);
             if (empty && worked(fs->unlink_entry(dir.data(), dir.size()))) dirs.erase(dir);
-            else CHECK(empty || !fs->unlink_entry(dir.data(), dir.size()));
+            else CHECK(empty || !worked(fs->unlink_entry(dir.data(), dir.size())));
         } else if (what < 94 && !files.empty()) {
             const std::string from = pick(files)->first, to = random() % 3 ? new_name() : pick(files)->first;
             if (from == to || dirs.count(to) || !worked(fs->rename_entry(from.data(), from.size(), to.data(), to.size()))) return;
@@ -200,6 +270,7 @@ struct Fuzz {
             if (random() % 2) return write(it->inode, it->content, largest);
             disk.open.erase(it->inode.ino);
             CHECK(fs->closed(it->inode.ino) && !fs->aborted);
+            note_commit();
             nameless.erase(it);
         }
     }
@@ -261,15 +332,18 @@ struct Fuzz {
     }
 
     void run(size_t count, size_t largest) {
-        const size_t judged = count / 8 + 1;
+        const size_t judged = count / 8 + 1, often = random() % 2 ? 8 : 200;
+        commit();
+        committed = {fs->generation, files, dirs};
         for (done = 1; done <= count; ++done) {
             step(largest);
             if (done % judged == 0) judge(); // like a power cut in a transaction
-            if (random() % 8 == 0) CHECK(fs->commit_transaction());
+            if (random() % often == 0) commit();
+            if (random() % (count / 12 + 1) == 0) power_cut();
             if (random() % 400 == 0) {
                 if (random() % 2) disk.open.clear(), nameless.clear(); // left behind as orphans
                 if (nameless.empty()) {
-                    CHECK(fs->commit_transaction());
+                    commit();
                     mount();
                 }
                 compare_all();
@@ -278,10 +352,10 @@ struct Fuzz {
         compare_all();
         disk.open.clear();
         nameless.clear();
-        CHECK(fs->commit_transaction());
+        commit();
         mount();
         compare_all();
-        CHECK(fs->commit_transaction());
+        commit();
         judge();
     }
 };
@@ -319,7 +393,7 @@ int main(int argc, char** argv) {
     }
     size_t maps = 0;
     for (const auto& c : f.fs->chunks) maps += c.free_bitmaps;
-    std::printf("%zu operations, %zu refused, %zu files, %zu superblocks spared, levels %u %u %u, generation %llu, %zu of %zu block groups new, %zu with bitmaps\n",
+    std::printf("%zu operations, %zu refused, %zu files, %zu superblocks spared, levels %u %u %u, generation %llu, %zu of %zu block groups new, %zu with bitmaps, %zu power cuts, %zu writes, %zu flushes\n",
                 f.done - 1, f.refused, f.files.size(), f.copies, f.fs->fs_root.level, f.fs->extent_root.level, f.fs->csum_root.level,
-                static_cast<unsigned long long>(f.fs->generation), f.fs->chunks.size() - f.groups, f.fs->chunks.size(), maps);
+                static_cast<unsigned long long>(f.fs->generation), f.fs->chunks.size() - f.groups, f.fs->chunks.size(), maps, f.cuts, f.disk.writes, f.disk.flushes);
 }
