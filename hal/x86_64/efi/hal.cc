@@ -1294,7 +1294,8 @@ void fpu_save(uint8_t* area);
 void fpu_restore(const uint8_t* area);
 extern uint8_t g_zero_fxsave[];
 
-int32_t vm_create_op() {
+int32_t vm_create_op(uint32_t flags) {
+    if (flags != 0) return -1;
     const int32_t id = g_amd_svm.available ? g_amd_svm.create_vm() : g_intel_vmx.available ? g_intel_vmx.create_vm() : -1;
     if (id < 1) return id;
     const uint64_t fpu = g_amd_svm.available ? g_amd_svm.vms[id - 1].fpu_pa : g_intel_vmx.vms[id - 1].fpu_pa;

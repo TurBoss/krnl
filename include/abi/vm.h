@@ -10,7 +10,7 @@ namespace abi {
 
 enum VmOp : uint32_t {
     kVmQuery     = 0, // addr = VmCaps* -> 0
-    kVmCreate    = 1, // -> vm fd (requires kCapSuper / uid 0)
+    kVmCreate    = 1, // addr = kVmCreate* flags -> vm fd (requires kCapSuper / uid 0)
     kVmMapMem    = 2, // handle = vm fd, addr = const VmMapReq* -> 0
     kVmGetRegs   = 3, // handle = vm fd, addr = VmRegs* -> 0
     kVmSetRegs   = 4, // handle = vm fd, addr = const VmRegs* -> 0
@@ -24,19 +24,22 @@ enum VmBackend : uint32_t {
     kVmBackendNone     = 0,
     kVmBackendVm86     = 1, // x86-32 hardware Virtual-8086 mode
     kVmBackendAmdSvm   = 2, // x86-64 AMD SVM (AMD-V) + NPT
-    kVmBackendIntelVtx = 3, // x86-64 Intel VT-x (VMX) + EPT
+    kVmBackendIntelVtx = 3, // Intel VT-x (VMX) + EPT, on x86-32 also with shadow page tables
 };
 
 // Capability bitmask in VmCaps::caps
 constexpr uint32_t kVmCapRealMode     = 1u << 0; // Native 16-bit real-mode execution
 constexpr uint32_t kVmCapProtected32  = 1u << 1; // 32-bit protected mode
 constexpr uint32_t kVmCapLong64       = 1u << 2; // 64-bit long mode
-constexpr uint32_t kVmCapUser32       = 1u << 8; // Protected mode only in ring 3, with an LDT (kVmSetLdt) and physical addresses as the linear ones: for a DPMI host
+constexpr uint32_t kVmCapUser32       = 1u << 8; // VMs of kVmCreateUser32 (without kVmCapProtected32 all): real mode, and protected mode in ring 3, with an LDT (kVmSetLdt) and physical addresses as the linear ones: for a DPMI host
 constexpr uint32_t kVmCapNestedPaging = 1u << 3; // Hardware 2D paging (NPT / EPT)
 constexpr uint32_t kVmCapIrqInject    = 1u << 4; // Event / IRQ injection
 constexpr uint32_t kVmCapCpuid        = 1u << 5; // CPUID intercept
 constexpr uint32_t kVmCapMsr          = 1u << 6; // MSR intercept
 constexpr uint32_t kVmCapIommu        = 1u << 7; // IOMMU PCI passthrough (AMD-Vi / VT-d)
+
+// kVmCreate flags
+constexpr uint32_t kVmCreateUser32 = 1u << 0; // needs kVmCapUser32
 
 // Backend-normalized VM exit reasons
 enum VmExitReason : uint32_t {

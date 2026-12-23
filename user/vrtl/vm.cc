@@ -33,17 +33,23 @@ bool Vm::set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors) {
     return op(abi::kVmSetLdt, &req) == 0;
 }
 
-bool Vm::create(uint64_t bytes) {
+bool Vm::create(uint64_t bytes, bool user) {
     usr::ring_init(ring_);
     if (op(abi::kVmQuery, &caps_) != 0 || caps_.backend == abi::kVmBackendNone) {
         fprintf(stderr, "vrtl: this CPU or kernel has no virtualization\n");
         return false;
     }
+    // The CPU's own real mode needs Unrestricted Guest: where the kernel has VM86, DOS programs run on that.
+    user = user && (caps_.caps & abi::kVmCapUser32);
+    if (user) {
+        caps_.backend = abi::kVmBackendVm86;
+        caps_.caps = abi::kVmCapRealMode | abi::kVmCapUser32 | abi::kVmCapIrqInject;
+    }
     if (bytes > caps_.max_gpa) {
         fprintf(stderr, "vrtl: %s is limited to %llu KiB of memory\n", abi::vm_backend_name(caps_.backend), static_cast<unsigned long long>(caps_.max_gpa >> 10));
         return false;
     }
-    const int32_t fd = op(abi::kVmCreate, nullptr);
+    const int32_t fd = op(abi::kVmCreate, reinterpret_cast<void*>(user ? uintptr_t{abi::kVmCreateUser32} : 0));
     if (fd < 0) {
         fprintf(stderr, "vrtl: cannot create a VM: error %d%s\n", fd, fd == abi::kErrPerm ? " (only root may)" : "");
         return false;

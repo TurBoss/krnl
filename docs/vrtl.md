@@ -25,9 +25,19 @@ Ctrl-A x ends the guest, Ctrl-A Ctrl-A sends a Ctrl-A. `vrtl` returns the exit c
 
 | Backend | Kernel | Guests |
 |---------|--------|--------|
-| VM86 | `x86` | DOS programs: real mode, up to 1 MiB + 64 KiB |
+| VM86 | `x86` | DOS programs: real mode, up to 1 MiB + 64 KiB, and 16 and 32-bit DPMI clients |
 | AMD SVM + NPT | `x86_64` | all, 64-bit krnl included |
 | Intel VT-x + EPT | `x86_64` | all; without unrestricted guest (before Westmere) real mode runs as VM86, and unpaged protected mode on an identity map |
+| Intel VT-x | `x86` | Linux, 32-bit krnl; with EPT, or on shadow page tables (Core Duo, Atom Z5xx) |
+
+A 32-bit kernel has VM86 and VT-x at once. `vrtl` runs DOS programs on VM86 there (`kVmCreateUser32`), and kernels on
+VT-x. The kernel enters VMX operation for each call of the interface and leaves it again, so `kexec` and the start of
+CPUs need no care for it.
+
+Without EPT the kernel follows the guest's paging with shadow page tables (`hal/common/x86_shadow.h`), the "virtual TLB"
+of Intel's manual: they start empty, page faults fill them from the guest's tables, and CR3, INVLPG and changes of the
+paging mode drop entries again, except those of global pages at a load of CR3. They have 32-bit entries, for guests
+with and without PAE; so there is no NX, which CPUID does not report then. A 64-bit kernel needs EPT.
 
 The CPU runs all guest code; `vrtl` decodes only the `MOV` instructions that access addresses without a device. A
 backend for hosts without such a CPU mode has to translate the code: it shall lower it to RIR and use rivr's native JIT.
@@ -91,7 +101,7 @@ DOOM (DOS/4GW) runs with SVM, where DOS/4GW switches to protected mode by itself
 
 The files of `DOS/` (`DOS_DIR=`) at the top of the source tree, which git does not have, come into `/dos` of the test image.
 
-There are no file control blocks (functions 0Fh to 24h), long names, extended memory manager, DPMI or access to disks by
+There are no file control blocks (functions 0Fh to 24h), long names, extended memory manager or access to disks by
 INT 13h. A function that is missing is reported.
 
 ## Network
@@ -124,10 +134,12 @@ scripts/test-vrtl.py --linux bzImage --bochs .../bin/bochs   # VT-x emulated by 
 scripts/test-vrtl.py --linux bzImage --bochs .../bin/bochs --bochs-cpu corei5_lynnfield_750   # no unrestricted guest
 make ARCH=x86 INTERACTIVE=1 build/x86-pc-bios/krnl.elf build/x86/user/ext2_{vrtl,cat}.elf
 scripts/test-vrtl.py --arch x86                          # VM86
+scripts/test-vrtl.py --arch x86 --linux bzImage --bochs .../bin/bochs   # a Core Duo: VM86, and VT-x without EPT
 ```
 
 Bochs has to be configured with `--enable-x86-64 --enable-cpu-level=6 --enable-pci --enable-avx --enable-vmx=2
---with-nogui`. VT-x has not run on a real Intel CPU yet.
+--with-nogui`. VT-x has not run on a real Intel CPU yet. The Bochs of a
+distribution may lack VT-x (T2's does): the kernel then reports only VM86.
 
 `tests/vrtl/mk_linux.sh LINUX-SOURCE OBJECT-DIR` builds the Linux guest: a small i386 kernel with
 `tests/vrtl/init.c` as its only program.

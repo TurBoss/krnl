@@ -1074,7 +1074,7 @@ int32_t handle_vm(Task* t, const abi::Sqe& sqe) {
     if ((t->caps & kCapSuper) == 0 && t->uid != 0) return abi::kErrPerm;
     if (sqe.op_flags == abi::kVmCreate) {
         if (!g_hal->vm_create) return abi::kErrNotImpl;
-        const int32_t vm_id = g_hal->vm_create();
+        const int32_t vm_id = g_hal->vm_create(static_cast<uint32_t>(sqe.addr));
         if (vm_id <= 0 || static_cast<size_t>(vm_id) >= countof(g_vms)) return abi::kErrNoMem;
         const int32_t fd = alloc_fd(t, FdKind::kVm, static_cast<uint32_t>(vm_id), abi::kOpenCloseOnExec);
         if (fd < 0) {

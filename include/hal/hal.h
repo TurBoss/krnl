@@ -434,7 +434,7 @@ struct HalOps {
     bool (*iommu_detach_device)(uint16_t bdf) = nullptr;
 
     bool (*vm_query)(abi::VmCaps* out) = nullptr;
-    int32_t (*vm_create)() = nullptr;
+    int32_t (*vm_create)(uint32_t flags) = nullptr; // abi::kVmCreate*
     void (*vm_destroy)(int32_t vm_id) = nullptr;
     bool (*vm_map_page)(int32_t vm_id, uint64_t gpa, PhysAddr hpa, bool writable) = nullptr; // hpa 0 unmaps
     bool (*vm_get_regs)(int32_t vm_id, abi::VmRegs* out) = nullptr;

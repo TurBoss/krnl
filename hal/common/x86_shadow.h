@@ -1,0 +1,136 @@
+// Shadow page tables for the guests of a 32-bit host whose CPU has no nested paging
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// The "virtual TLB" of Intel's SDM 3C (Virtualization of System Resources): the CPU runs on tables that start empty, page
+// faults fill them from the guest's, and what flushes a TLB on real hardware drops entries.
+
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "hw/x86_regs.h"
+
+namespace hal::x86 {
+
+struct GuestPaging {
+    uint64_t cr0, cr3, cr4;
+};
+
+// Memory: uint64_t translate(uint64_t gpa) (0 = not mapped), bool writable(uint64_t gpa),
+// T* at<T>(uint64_t hpa), uint64_t alloc() (0 = none), void free(uint64_t hpa)
+struct ShadowTables {
+    enum class Fill { kDone, kGuestFault, kMmio, kNoMemory };
+    static constexpr uint32_t kPresent = 1u << 0, kWrite = 1u << 1, kUser = 1u << 2, kAccessed = 1u << 5, kDirty = 1u << 6, kLarge = 1u << 7, kGlobal = 1u << 8;
+    static constexpr uint32_t kHasLocal = 1u << 9, kHasLarge = 1u << 10; // in a directory entry: its table has parts of such pages
+    static constexpr uint32_t kFrame = 0xFFFFF000u;
+
+    uint64_t root = 0; // page directory
+
+    // Handles the fault of an access (kWrite, kUser) to va. For kGuestFault error is the code to deliver, for kMmio gpa the address.
+    template <class Memory> Fill fill(Memory& m, const GuestPaging& g, uint32_t va, uint32_t access, uint32_t& error, uint64_t& gpa) {
+        Page page{va, kWrite | kUser | kDirty | kGlobal, false};
+        if (g.cr0 & hw::kCr0Pg) {
+            const Fill walked = walk(m, g, va, access, page, error);
+            gpa = page.gpa;
+            if (walked != Fill::kDone) return walked;
+        }
+        gpa = page.gpa;
+        const uint64_t hpa = m.translate(gpa);
+        const bool writable = hpa != 0 && m.writable(gpa);
+        if (hpa == 0 || ((access & kWrite) && !writable)) return Fill::kMmio;
+
+        uint32_t& pde = m.template at<uint32_t>(root)[va >> 22];
+        if (!(pde & kPresent)) {
+            const uint64_t table = m.alloc();
+            if (table == 0) return Fill::kNoMemory;
+            memset(m.template at<void>(table), 0, 4096u);
+            pde = static_cast<uint32_t>(table) | kPresent | kWrite | kUser | kAccessed;
+        }
+        pde |= (page.rights & kGlobal ? 0u : kHasLocal) | (page.large ? kHasLarge : 0u);
+        // A clean page stays read-only, so that its first write comes here and sets the guest's dirty bit.
+        const uint32_t rights = (page.rights & kUser) | (writable && (page.rights & kDirty) ? page.rights & kWrite : 0u);
+        m.template at<uint32_t>(pde & kFrame)[va >> 12 & 1023u] = (static_cast<uint32_t>(hpa) & kFrame) | rights | kPresent | kAccessed | kDirty;
+        return Fill::kDone;
+    }
+
+    template <class Memory> void flush(Memory& m, bool global) {
+        if (root == 0) return;
+        auto* directory = m.template at<uint32_t>(root);
+        for (uint32_t i = 0; i < 1024u; ++i)
+            if ((directory[i] & kPresent) && (global || (directory[i] & kHasLocal))) drop(m, directory[i]);
+    }
+
+    template <class Memory> void invalidate(Memory& m, uint32_t va) {
+        uint32_t& pde = m.template at<uint32_t>(root)[va >> 22];
+        if (!(pde & kPresent)) return;
+        if (pde & kHasLarge) drop(m, pde);
+        else m.template at<uint32_t>(pde & kFrame)[va >> 12 & 1023u] = 0;
+    }
+
+private:
+    struct Page {
+        uint64_t gpa;
+        uint32_t rights; // kWrite, kUser, kDirty, kGlobal
+        bool     large;
+    };
+
+    template <class Memory> static void drop(Memory& m, uint32_t& pde) {
+        m.free(pde & kFrame);
+        pde = 0;
+    }
+
+    // Walks the guest's tables of 32-bit or PAE paging as the CPU does, with their accessed and dirty bits.
+    template <class Memory> static Fill walk(Memory& m, const GuestPaging& g, uint32_t va, uint32_t access, Page& page, uint32_t& error) {
+        const bool pae = (g.cr4 & hw::kCr4Pae) != 0;
+        const uint32_t index_mask = pae ? 511u : 1023u;
+        constexpr uint64_t kPaeFrame = 0x000FFFFFFFFFF000ull;
+        uint32_t rights = kWrite | kUser, shift = pae ? 21u : 22u;
+        uint64_t table = g.cr3 & kFrame, entry = 0;
+        error = access;
+        if (pae) {
+            page.gpa = (g.cr3 & 0xFFFFFFE0u) + (va >> 30) * 8u;
+            const uint64_t at = m.translate(page.gpa);
+            if (at == 0) return Fill::kMmio;
+            entry = *m.template at<uint64_t>(at);
+            if (!(entry & kPresent)) return Fill::kGuestFault;
+            table = entry & kPaeFrame;
+        }
+        uint32_t* used[2]{}; // the low words, with all flags
+        for (uint32_t level = 0;; ++level, shift = 12u) {
+            page.gpa = table + (va >> shift & index_mask) * (pae ? 8u : 4u);
+            const uint64_t at = m.translate(page.gpa);
+            if (at == 0) return Fill::kMmio;
+            used[level] = m.template at<uint32_t>(at);
+            entry = pae ? *m.template at<uint64_t>(at) : *used[level];
+            if (!(entry & kPresent)) return Fill::kGuestFault;
+            rights &= static_cast<uint32_t>(entry);
+            page.large = level == 0 && (entry & kLarge) && (pae || (g.cr4 & hw::kCr4Pse));
+            if (page.large || level == 1u) break;
+            table = entry & (pae ? kPaeFrame : kFrame);
+        }
+
+        const bool open = !(access & kUser) && !(g.cr0 & hw::kCr0Wp); // the kernel may write to read-only pages
+        if (((access & kUser) && !(rights & kUser)) || ((access & kWrite) && !(rights & kWrite) && !open)) {
+            error |= kPresent;
+            return Fill::kGuestFault;
+        }
+        if ((access & kWrite) && !(rights & kWrite)) rights = kWrite; // until user code faults on it
+        for (uint32_t* word : used) {
+            if (!word) continue;
+            const bool leaf = page.large || word == used[1];
+            const uint32_t flags = kAccessed | (leaf && (access & kWrite) ? kDirty : 0u);
+            if ((*word & flags) != flags) *word |= flags;
+        }
+        const uint32_t low = static_cast<uint32_t>(entry) | (access & kWrite ? kDirty : 0u);
+        page.rights = rights | (low & kDirty) | (g.cr4 & hw::kCr4Pge ? low & kGlobal : 0u);
+        const uint64_t offset = va & ((1u << shift) - 1u);
+        if (pae) page.gpa = (entry & kPaeFrame & ~static_cast<uint64_t>((1u << shift) - 1u)) | offset;
+        else if (page.large) page.gpa = (entry & 0xFFC00000u) | (entry >> 13 & 0xFFu) << 32 | offset; // PSE-36
+        else page.gpa = (entry & kFrame) | offset;
+        return Fill::kDone;
+    }
+};
+
+} // namespace hal::x86

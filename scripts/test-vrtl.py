@@ -2,7 +2,7 @@
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 """Run guests with vrtl on an INTERACTIVE=1 krnl in QEMU: a DOS program, and with SVM or VT-x also Linux and krnl.
-Bochs (--bochs) emulates VT-x if configured with --enable-x86-64 --enable-avx --enable-vmx=2 --with-nogui; this needs GRUB's tools."""
+Bochs (--bochs) emulates VT-x if configured with --enable-x86-64 --enable-avx --enable-vmx=2; this needs GRUB's tools."""
 import argparse
 from contextlib import contextmanager
 from pathlib import Path
@@ -167,7 +167,7 @@ def bochs(kernel, disk, options):
     boot = work / "iso/boot"
     (boot / "grub").mkdir(parents=True)
     shutil.copyfile(kernel, boot / "krnl")
-    (boot / "grub/grub.cfg").write_text(f"set timeout=0\nmenuentry krnl {{\n linux /boot/krnl {CMDLINE}\n}}\n")
+    (boot / "grub/grub.cfg").write_text(f"set timeout=0\nmenuentry krnl {{\n {"linux" if options.arch == "x86_64" else "multiboot"} /boot/krnl {CMDLINE}\n}}\n")
     subprocess.run(["grub-mkrescue", "-d", options.grub, "-o", work / "boot.iso", work / "iso"], check=True, capture_output=True)
     with socket.create_server(("127.0.0.1", 0)) as server:
         (work / "bochsrc").write_text(f"""cpu: model={options.bochs_cpu}, count=1, ips=200000000, reset_on_triple_fault=0, ignore_bad_msrs=0
@@ -178,7 +178,7 @@ floppya: type=none
 ata0-master: type=disk, path={disk}, mode=flat
 ata1-master: type=cdrom, path={work}/boot.iso, status=inserted
 boot: cdrom
-display_library: nogui
+display_library: {options.bochs_display}
 com1: enabled=1, mode=socket-client, dev=127.0.0.1:{server.getsockname()[1]}
 log: {work}/bochs.log
 panic: action=fatal, floppy=report
@@ -209,8 +209,8 @@ def make_disk(path, contents, size):
 
 def test(options, directory):
     arch = options.arch
-    protected = arch == "x86_64"
-    build = Path("build") / ("x86_64-efi" if protected else "x86-pc-bios")
+    protected = arch == "x86_64" or options.bochs
+    build = Path("build") / ("x86_64-efi" if arch == "x86_64" else "x86-pc-bios")
     root = directory / "root"
     (root / "bin").mkdir(parents=True)
     for tool in ("vrtl", "cat"):
@@ -221,7 +221,7 @@ def test(options, directory):
     (root / "dos").mkdir()
     for name, define in (("DOSTEST.EXE", []), ("child.com", ["-DCHILD"])):
         subprocess.run(["nasm", "-f", "bin", *define, "-o", root / "dos" / name, "tests/vrtl/dostest.asm"], check=True)
-    kernel = build / ("krnl.bzImage" if protected else "krnl.elf")
+    kernel = build / ("krnl.bzImage" if arch == "x86_64" else "krnl.elf")
     tests = [test_interface, test_dos]
     if protected:
         if options.linux:
@@ -242,6 +242,8 @@ def test(options, directory):
         console = Console(vm)
         peer = None if options.bochs else Peer()  # Bochs has no network here
         for run in tests:
+            if options.only and run.__name__ != f"test_{options.only}":
+                continue
             start = time.monotonic()
             run(console, peer)
             print(f"PASS {run.__name__} {time.monotonic() - start:.1f} s", flush=True)
@@ -249,14 +251,17 @@ def test(options, directory):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arch", choices=("x86", "x86_64"), default="x86_64", help="x86 tests the VM86 backend")
+    parser.add_argument("--arch", choices=("x86", "x86_64"), default="x86_64", help="x86 tests the VM86 backend, with --bochs also VT-x")
     parser.add_argument("--linux", help="also start this 32-bit Linux bzImage, built with tests/vrtl/init.c as its /init")
+    parser.add_argument("--only", choices=("interface", "dos", "linux", "krnl"), help="run one of the tests")
     parser.add_argument("--accel", default="kvm")
     parser.add_argument("--cpu", default="host")
     parser.add_argument("--bochs", metavar="PROGRAM", help="run this Bochs instead of QEMU")
-    parser.add_argument("--bochs-cpu", default="corei7_sandy_bridge_2600k", help="its CPU model")
+    parser.add_argument("--bochs-cpu", help="its CPU model: one with EPT, for x86 one without")
+    parser.add_argument("--bochs-display", default="nogui", help="its display library")
     parser.add_argument("--grub", default="/usr/lib64/grub/i386-pc", help="GRUB's modules for --bochs")
     options = parser.parse_args()
+    options.bochs_cpu = options.bochs_cpu or ("corei7_sandy_bridge_2600k" if options.arch == "x86_64" else "core_duo_t2400_yonah")
     with tempfile.TemporaryDirectory(dir="tmp") as work:
         test(options, Path(work).resolve())
     print("PASS vrtl")

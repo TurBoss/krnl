@@ -25,6 +25,8 @@
 .global hal_wrmsr_insn
 .global hal_vm86_enter
 .global hal_vm86_return
+.global hal_vmx_vmenter
+.global hal_vmx_vmexit_entry
 
 /* void hal_gdt_flush(uint32_t gdt_ptr_addr) */
 hal_gdt_flush:
@@ -297,6 +299,55 @@ hal_wrmsr_safe:
 hal_wrmsr_insn:
     wrmsr
     xor %eax, %eax
+    ret
+
+/*
+ * bool hal_vmx_vmenter(VmxGuestRegs* regs, uint32_t launched), as on x86_64: the registers are the low halves of
+ * 8-byte slots. False if the entry fails.
+ */
+hal_vmx_vmenter:
+    push %ebp
+    push %ebx
+    push %esi
+    push %edi
+    pushl 20(%esp)        /* 0(%esp): regs */
+    mov $0x6C14, %eax     /* VMCS_HOST_RSP */
+    vmwrite %esp, %eax
+
+    mov (%esp), %ecx
+    cmpl $0, 28(%esp)     /* launched; the MOVs keep the flags */
+    mov 0x00(%ecx), %eax
+    mov 0x08(%ecx), %ebx
+    mov 0x18(%ecx), %edx
+    mov 0x20(%ecx), %esi
+    mov 0x28(%ecx), %edi
+    mov 0x30(%ecx), %ebp
+    mov 0x10(%ecx), %ecx
+    jz .Lvmx_launch
+    vmresume
+    jmp .Lvmx_fail
+.Lvmx_launch:
+    vmlaunch
+.Lvmx_fail:
+    pop %ecx
+    xor %eax, %eax
+    jmp .Lvmx_return
+
+hal_vmx_vmexit_entry:
+    xchg %ecx, (%esp)     /* ecx = regs, 0(%esp) = guest ecx */
+    mov %eax, 0x00(%ecx)
+    mov %ebx, 0x08(%ecx)
+    mov %edx, 0x18(%ecx)
+    mov %esi, 0x20(%ecx)
+    mov %edi, 0x28(%ecx)
+    mov %ebp, 0x30(%ecx)
+    popl 0x10(%ecx)
+    mov $1, %eax
+.Lvmx_return:
+    pop %edi
+    pop %esi
+    pop %ebx
+    pop %ebp
     ret
 
 /*

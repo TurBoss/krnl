@@ -1,4 +1,4 @@
-// Intel VT-x (VMX) + EPT + Unrestricted Guest hardware virtualization helper
+// Intel VT-x (VMX) for 32 and 64-bit hosts, with EPT and Unrestricted Guest where the CPU has them
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -10,6 +10,9 @@
 #include "abi/vm.h"
 #include "hal/hal.h"
 #include "hw/x86_regs.h"
+#include "x86_shadow.h"
+#include "x86_vm86.h"
+#include "x86_vmcs.h"
 
 namespace hal::x86 {
 
@@ -26,170 +29,31 @@ struct alignas(16) VmxMsr {
 extern "C" bool hal_vmx_vmenter(VmxGuestRegs* regs, uint32_t launched);
 extern "C" void hal_vmx_vmexit_entry();
 
-struct IntelVmx {
-    static constexpr size_t   kMaxVms                = 8u;
-    static constexpr uint32_t kMsrVmxBasic           = 0x00000480u;
-    static constexpr uint32_t kMsrVmxPinCtls         = 0x00000481u;
-    static constexpr uint32_t kMsrVmxProcCtls        = 0x00000482u;
-    static constexpr uint32_t kMsrVmxExitCtls        = 0x00000483u;
-    static constexpr uint32_t kMsrVmxEntryCtls       = 0x00000484u;
-    static constexpr uint32_t kMsrVmxCr0Fixed0       = 0x00000486u;
-    static constexpr uint32_t kMsrVmxCr0Fixed1       = 0x00000487u;
-    static constexpr uint32_t kMsrVmxCr4Fixed0       = 0x00000488u;
-    static constexpr uint32_t kMsrVmxCr4Fixed1       = 0x00000489u;
-    static constexpr uint32_t kMsrVmxProcCtls2       = 0x0000048Bu;
-    static constexpr uint32_t kMsrVmxEptCap          = 0x0000048Cu;
-    static constexpr uint32_t kMsrVmxTruePinCtls     = 0x0000048Du;
-    static constexpr uint32_t kMsrVmxTrueProcCtls    = 0x0000048Eu;
-    static constexpr uint32_t kMsrVmxTrueExitCtls    = 0x0000048Fu;
-    static constexpr uint32_t kMsrVmxTrueEntryCtls   = 0x00000490u;
-
-    // VMCS field encodings
-    static constexpr uint64_t kVmcsGuestEsSel        = 0x0800u;
-    static constexpr uint64_t kVmcsGuestCsSel        = 0x0802u;
-    static constexpr uint64_t kVmcsGuestSsSel        = 0x0804u;
-    static constexpr uint64_t kVmcsGuestDsSel        = 0x0806u;
-    static constexpr uint64_t kVmcsGuestFsSel        = 0x0808u;
-    static constexpr uint64_t kVmcsGuestGsSel        = 0x080Au;
-    static constexpr uint64_t kVmcsGuestLdtrSel      = 0x080Cu;
-    static constexpr uint64_t kVmcsGuestTrSel        = 0x080Eu;
-    static constexpr uint64_t kVmcsHostEsSel         = 0x0C00u;
-    static constexpr uint64_t kVmcsHostCsSel         = 0x0C02u;
-    static constexpr uint64_t kVmcsHostSsSel         = 0x0C04u;
-    static constexpr uint64_t kVmcsHostDsSel         = 0x0C06u;
-    static constexpr uint64_t kVmcsHostFsSel         = 0x0C08u;
-    static constexpr uint64_t kVmcsHostGsSel         = 0x0C0Au;
-    static constexpr uint64_t kVmcsHostTrSel         = 0x0C0Cu;
-    static constexpr uint64_t kVmcsMsrBitmap         = 0x2004u;
-    static constexpr uint64_t kVmcsExitMsrStore      = 0x2006u;
-    static constexpr uint64_t kVmcsExitMsrLoad       = 0x2008u;
-    static constexpr uint64_t kVmcsEntryMsrLoad      = 0x200Au;
-    static constexpr uint64_t kVmcsEptp              = 0x201Au;
-    static constexpr uint64_t kVmcsGuestPhysAddr     = 0x2400u;
-    static constexpr uint64_t kVmcsLinkPtr           = 0x2800u;
-    static constexpr uint64_t kVmcsGuestPat          = 0x2804u;
-    static constexpr uint64_t kVmcsGuestPdpte0       = 0x280Au;
-    static constexpr uint64_t kVmcsGuestEfer         = 0x2806u;
-    static constexpr uint64_t kVmcsHostPat           = 0x2C00u;
-    static constexpr uint64_t kVmcsHostEfer          = 0x2C02u;
-    static constexpr uint64_t kVmcsPinCtls           = 0x4000u;
-    static constexpr uint64_t kVmcsProcCtls          = 0x4002u;
-    static constexpr uint64_t kVmcsExcBitmap         = 0x4004u;
-    static constexpr uint64_t kVmcsExitCtls          = 0x400Cu;
-    static constexpr uint64_t kVmcsExitMsrStoreCount = 0x400Eu;
-    static constexpr uint64_t kVmcsExitMsrLoadCount  = 0x4010u;
-    static constexpr uint64_t kVmcsEntryCtls         = 0x4012u;
-    static constexpr uint64_t kVmcsEntryMsrLoadCount = 0x4014u;
-    static constexpr uint64_t kVmcsEntryIntInfo      = 0x4016u;
-    static constexpr uint64_t kVmcsEntryIntError     = 0x4018u;
-    static constexpr uint64_t kVmcsEntryInstrLen     = 0x401Au;
-    static constexpr uint64_t kVmcsProcCtls2         = 0x401Eu;
-    static constexpr uint64_t kVmcsInstrErr          = 0x4400u;
-    static constexpr uint64_t kVmcsExitReason        = 0x4402u;
-    static constexpr uint64_t kVmcsExitIntInfo       = 0x4404u;
-    static constexpr uint64_t kVmcsExitIntError      = 0x4406u;
-    static constexpr uint64_t kVmcsIdtVecInfo        = 0x4408u;
-    static constexpr uint64_t kVmcsIdtVecError       = 0x440Au;
-    static constexpr uint64_t kVmcsExitInstrLen      = 0x440Cu;
-    static constexpr uint64_t kVmcsGuestEsLim        = 0x4800u;
-    static constexpr uint64_t kVmcsGuestCsLim        = 0x4802u;
-    static constexpr uint64_t kVmcsGuestSsLim        = 0x4804u;
-    static constexpr uint64_t kVmcsGuestDsLim        = 0x4806u;
-    static constexpr uint64_t kVmcsGuestFsLim        = 0x4808u;
-    static constexpr uint64_t kVmcsGuestGsLim        = 0x480Au;
-    static constexpr uint64_t kVmcsGuestLdtrLim      = 0x480Cu;
-    static constexpr uint64_t kVmcsGuestTrLim        = 0x480Eu;
-    static constexpr uint64_t kVmcsGuestGdtrLim      = 0x4810u;
-    static constexpr uint64_t kVmcsGuestIdtrLim      = 0x4812u;
-    static constexpr uint64_t kVmcsGuestEsAr         = 0x4814u;
-    static constexpr uint64_t kVmcsGuestCsAr         = 0x4816u;
-    static constexpr uint64_t kVmcsGuestSsAr         = 0x4818u;
-    static constexpr uint64_t kVmcsGuestDsAr         = 0x481Au;
-    static constexpr uint64_t kVmcsGuestFsAr         = 0x481Cu;
-    static constexpr uint64_t kVmcsGuestGsAr         = 0x481Eu;
-    static constexpr uint64_t kVmcsGuestLdtrAr       = 0x4820u;
-    static constexpr uint64_t kVmcsGuestTrAr         = 0x4822u;
-    static constexpr uint64_t kVmcsGuestIntState     = 0x4824u;
-    static constexpr uint64_t kVmcsGuestActState     = 0x4826u;
-    static constexpr uint64_t kVmcsGuestSysenterCs   = 0x482Au;
-    static constexpr uint64_t kVmcsHostSysenterCs    = 0x4C00u;
-    static constexpr uint64_t kVmcsCr0Mask           = 0x6000u;
-    static constexpr uint64_t kVmcsCr4Mask           = 0x6002u;
-    static constexpr uint64_t kVmcsCr0Shadow         = 0x6004u;
-    static constexpr uint64_t kVmcsCr4Shadow         = 0x6006u;
-    static constexpr uint64_t kVmcsExitQual          = 0x6400u;
-    static constexpr uint64_t kVmcsGuestCr0          = 0x6800u;
-    static constexpr uint64_t kVmcsGuestCr3          = 0x6802u;
-    static constexpr uint64_t kVmcsGuestCr4          = 0x6804u;
-    static constexpr uint64_t kVmcsGuestEsBase       = 0x6806u;
-    static constexpr uint64_t kVmcsGuestCsBase       = 0x6808u;
-    static constexpr uint64_t kVmcsGuestSsBase       = 0x680Au;
-    static constexpr uint64_t kVmcsGuestDsBase       = 0x680Cu;
-    static constexpr uint64_t kVmcsGuestFsBase       = 0x680Eu;
-    static constexpr uint64_t kVmcsGuestGsBase       = 0x6810u;
-    static constexpr uint64_t kVmcsGuestLdtrBase     = 0x6812u;
-    static constexpr uint64_t kVmcsGuestTrBase       = 0x6814u;
-    static constexpr uint64_t kVmcsGuestGdtrBase     = 0x6816u;
-    static constexpr uint64_t kVmcsGuestIdtrBase     = 0x6818u;
-    static constexpr uint64_t kVmcsGuestDr7          = 0x681Au;
-    static constexpr uint64_t kVmcsGuestRsp          = 0x681Cu;
-    static constexpr uint64_t kVmcsGuestRip          = 0x681Eu;
-    static constexpr uint64_t kVmcsGuestRflags       = 0x6820u;
-    static constexpr uint64_t kVmcsGuestSysenterEsp  = 0x6824u;
-    static constexpr uint64_t kVmcsGuestSysenterEip  = 0x6826u;
-    static constexpr uint64_t kVmcsHostCr0           = 0x6C00u;
-    static constexpr uint64_t kVmcsHostCr3           = 0x6C02u;
-    static constexpr uint64_t kVmcsHostCr4           = 0x6C04u;
-    static constexpr uint64_t kVmcsHostFsBase        = 0x6C06u;
-    static constexpr uint64_t kVmcsHostGsBase        = 0x6C08u;
-    static constexpr uint64_t kVmcsHostTrBase        = 0x6C0Au;
-    static constexpr uint64_t kVmcsHostGdtrBase      = 0x6C0Cu;
-    static constexpr uint64_t kVmcsHostIdtrBase      = 0x6C0Eu;
-    static constexpr uint64_t kVmcsHostSysenterEsp   = 0x6C10u;
-    static constexpr uint64_t kVmcsHostSysenterEip   = 0x6C12u;
-    static constexpr uint64_t kVmcsHostRsp           = 0x6C14u;
-    static constexpr uint64_t kVmcsHostRip           = 0x6C16u;
-
-    // EPT page table bits
-    static constexpr uint64_t kEptR                  = 1ULL << 0;
-    static constexpr uint64_t kEptW                  = 1ULL << 1;
-    static constexpr uint64_t kEptX                  = 1ULL << 2;
-    static constexpr uint64_t kEptMemWb              = 6ULL << 3;
-    static constexpr uint64_t kEptAddrMask           = 0x000FFFFFFFFFF000ULL;
-    static constexpr uint64_t kIdentityPdGpa         = 0xFFFFF000ULL; // page directory of guests that run unpaged
-
-    // Control bits
-    static constexpr uint32_t kPinIntr = 1u << 0, kPinNmi = 1u << 3;
-    static constexpr uint32_t kProcIntrWindow = 1u << 2, kProcHlt = 1u << 7, kProcMwait = 1u << 10, kProcRdpmc = 1u << 11, kProcCr3 = 3u << 15, kProcCr8 = 3u << 19,
-                              kProcMovDr = 1u << 23, kProcIo = 1u << 24, kProcMsrBitmap = 1u << 28, kProcMonitor = 1u << 29, kProcSecondary = 1u << 31;
-    static constexpr uint32_t kProc2Ept = 1u << 1, kProc2Unrestricted = 1u << 7;
-    static constexpr uint32_t kExitDebug = 1u << 2, kExitHost64 = 1u << 9, kExitSavePat = 1u << 18, kExitLoadPat = 1u << 19, kExitSaveEfer = 1u << 20,
-                              kExitLoadEfer = 1u << 21;
-    static constexpr uint32_t kEntryDebug = 1u << 2, kEntryGuest64 = 1u << 9, kEntryLoadPat = 1u << 14, kEntryLoadEfer = 1u << 15;
-    static constexpr uint64_t kShadow = 3u; // kVmcsGuestIntState: after STI and MOV SS
-    static constexpr uint32_t kExcBitmap = (1u << hw::kVecDb) | (1u << hw::kVecAc) | (1u << hw::kVecMc); // as in AmdSvm
-    static constexpr uint64_t kEventMask = 0x80000FFFu;
-
-    enum ExitReason : uint32_t {
-        kExitException = 0, kExitExtInt = 1, kExitTripleFault = 2, kExitIntrWindow = 7, kExitCpuid = 10, kExitGetsec = 11, kExitHlt = 12,
-        kExitInvd = 13, kExitRdpmc = 15, kExitVmcall = 18, kExitVmxFirst = 19, kExitVmxLast = 27, kExitCr = 28, kExitDr = 29, kExitIo = 30,
-        kExitRdmsr = 31, kExitWrmsr = 32, kExitMwaitInsn = 36, kExitMonitorInsn = 39, kExitEpt = 48, kExitInvept = 50, kExitInvvpid = 53,
-        kExitXsetbv = 55,
-    };
-
-    // MSRs of SYSCALL and SWAPGS: switched by the VMCS lists, first the guest's, then from kHostMsrs the host's
+struct IntelVmx : Vmcs {
+    static constexpr size_t kMaxVms = 8u;
+    static constexpr bool   kHost64 = sizeof(uintptr_t) == 8;
+    // MSRs of SYSCALL and SWAPGS: switched by the VMCS lists, first the guest's, then the host's
     static constexpr uint32_t kSwitched[] = {hw::kMsrStar, hw::kMsrLstar, hw::kMsrCstar, hw::kMsrSfmask, hw::kMsrKernelGsBase};
-    static constexpr size_t   kSwitchedCount = sizeof(kSwitched) / sizeof(kSwitched[0]);
+    static constexpr size_t   kSwitchedCount = kHost64 ? sizeof(kSwitched) / sizeof(kSwitched[0]) : 0;
+
+    struct [[gnu::packed]] TablePtr {
+        uint16_t  limit;
+        uintptr_t base;
+    };
+    static constexpr uint64_t kPatReset = 0x0007040600070406ull;
 
     struct Vm {
         bool         used = false;
         bool         vm86_emul = false; // Pre-Westmere VT-x: running real-mode via guest VM86
         bool         unpaged = false;   // so is a guest without paging: it runs on an identity map
         bool         vif = false;       // Virtual IF while vm86_emul is active
+        uint32_t     kept = 0;          // and kVm86Kept
         uint64_t     vmcs_pa = 0;
-        uint64_t     ept_root_pa = 0;
+        uint64_t     ept_root_pa = 0;      // without EPT only the kernel's map from guest to host pages
+        ShadowTables shadow{};             // without EPT: what the CPU runs on
         uint64_t     identity_pd_pa = 0;
-        uint64_t     cr3 = 0, efer = 0;    // of the guest, while unpaged
+        uint64_t     cr3 = 0, efer = 0;    // of the guest, while the CPU has others
+        uint64_t     pat = kPatReset;      // of the guest, if the CPU does not switch it
         int32_t      iommu_dom = -1;
         uint64_t     fpu_pa = 0;           // guest FPU state, as in TaskContext
         uint64_t     msrs_pa = 0;          // VmxMsr[2][kSwitchedCount]
@@ -198,7 +62,7 @@ struct IntelVmx {
         uint32_t     last_cpu = ~0u;       // it may cache translations of this guest
         bool         uses_dr = false;      // the guest has touched the debug registers
         uint64_t     pending = 0;          // event whose delivery an exit interrupted: info, error code in the upper half
-        uint64_t     dr[4]{};
+        uintptr_t    dr[4]{};
         VmxGuestRegs regs{};
     };
 
@@ -209,56 +73,13 @@ struct IntelVmx {
     uint32_t vmcs_rev = 0;
     Vm       vms[kMaxVms]{};
 
+    uintptr_t phys_base = 0; // where the host maps physical memory
     PhysAddr (*alloc_page)() = nullptr;
     void (*free_page)(PhysAddr) = nullptr;
 
-    static inline uint64_t rdmsr(uint32_t msr) {
-        uint32_t lo = 0, hi = 0;
-        asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
-        return (static_cast<uint64_t>(hi) << 32) | lo;
-    }
-    static inline void wrmsr(uint32_t msr, uint64_t v) {
-        asm volatile("wrmsr" : : "c"(msr), "a"(static_cast<uint32_t>(v)), "d"(static_cast<uint32_t>(v >> 32)));
-    }
-    static inline void cpuid(uint32_t leaf, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
-        asm volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf), "c"(0u));
-    }
-    static inline bool vmxon(uint64_t pa) {
-        uint8_t err = 0;
-        asm volatile("vmxon %1; setna %0" : "=rm"(err) : "m"(pa) : "cc", "memory");
-        return err == 0;
-    }
-    static void leave_cpu() {
-        uint64_t cr4;
-        asm volatile("vmxoff; mov %%cr4, %0" : "=r"(cr4) : : "cc", "memory");
-        asm volatile("mov %0, %%cr4" : : "r"(cr4 & ~(1ULL << 13)) : "memory");
-    }
-    static inline bool vmclear(uint64_t pa) {
-        uint8_t err = 0;
-        asm volatile("vmclear %1; setna %0" : "=rm"(err) : "m"(pa) : "cc", "memory");
-        return err == 0;
-    }
-    static inline bool vmptrld(uint64_t pa) {
-        uint8_t err = 0;
-        asm volatile("vmptrld %1; setna %0" : "=rm"(err) : "m"(pa) : "cc", "memory");
-        return err == 0;
-    }
-    static inline bool vmwrite(uint64_t field, uint64_t val) {
-        uint8_t err = 0;
-        asm volatile("vmwrite %2, %1; setna %0" : "=rm"(err) : "r"(field), "r"(val) : "cc");
-        return err == 0;
-    }
-    static inline uint64_t vmread(uint64_t field) {
-        uint64_t val = 0;
-        asm volatile("vmread %1, %0" : "=r"(val) : "r"(field) : "cc");
-        return val;
-    }
-    static inline uint32_t adjust_ctl(uint32_t desired, uint32_t msr) {
-        const uint64_t v = rdmsr(msr);
-        const uint32_t lo = static_cast<uint32_t>(v);
-        const uint32_t hi = static_cast<uint32_t>(v >> 32);
-        return (desired | lo) & hi;
-    }
+    template <class T> T* at(uint64_t pa) const { return reinterpret_cast<T*>(phys_base + static_cast<uintptr_t>(pa)); }
+
+    static uintptr_t word(uint64_t v) { return static_cast<uintptr_t>(v); } // a 32-bit guest has no upper halves
 
     static void invept_all() {
         const uint64_t desc[2] = {0, 0};
@@ -284,19 +105,20 @@ struct IntelVmx {
         }
         if ((fc & 4ULL) == 0ULL) return false;
 
-        uint64_t cr0 = 0, cr4 = 0;
+        uintptr_t cr0 = 0, cr4 = 0;
         asm volatile("mov %%cr0, %0; mov %%cr4, %1" : "=r"(cr0), "=r"(cr4));
-        cr0 = (cr0 | rdmsr(kMsrVmxCr0Fixed0)) & rdmsr(kMsrVmxCr0Fixed1);
-        cr4 = ((cr4 | (1ULL << 13)) | rdmsr(kMsrVmxCr4Fixed0)) & rdmsr(kMsrVmxCr4Fixed1);
+        cr0 = static_cast<uintptr_t>((cr0 | rdmsr(kMsrVmxCr0Fixed0)) & rdmsr(kMsrVmxCr0Fixed1));
+        cr4 = static_cast<uintptr_t>((cr4 | hw::kCr4Vmxe | rdmsr(kMsrVmxCr4Fixed0)) & rdmsr(kMsrVmxCr4Fixed1));
         asm volatile("mov %0, %%cr0; mov %1, %%cr4" : : "r"(cr0), "r"(cr4) : "memory");
 
-        auto* region = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(vmxon_pa));
+        auto* region = at<uint8_t>(vmxon_pa);
         memset(region, 0, 4096u);
         *reinterpret_cast<uint32_t*>(region) = vmcs_rev;
         return vmxon(vmxon_pa);
     }
 
-    void init(uint64_t bsp_vmxon_pa, PhysAddr (*alloc_fn)(), void (*free_fn)(PhysAddr)) {
+    void init(uint64_t bsp_vmxon_pa, PhysAddr (*alloc_fn)(), void (*free_fn)(PhysAddr), uintptr_t phys_map = 0) {
+        phys_base = phys_map;
         alloc_page = alloc_fn;
         free_page = free_fn;
         available = false;
@@ -320,7 +142,7 @@ struct IntelVmx {
             ept_available = (allowed1 & (1u << 1)) != 0u;
             unrestricted_guest = (allowed1 & (1u << 7)) != 0u;
         }
-        if (!ept_available) return;
+        if (!ept_available && kHost64) return; // the shadow tables reach 4 GiB of host memory
 
         available = true;
         if (!init_cpu(bsp_vmxon_pa)) {
@@ -331,23 +153,22 @@ struct IntelVmx {
     }
 
     void write_host_state() {
-        uint64_t cr0 = 0, cr3 = 0, cr4 = 0;
+        uintptr_t cr0 = 0, cr3 = 0, cr4 = 0;
         asm volatile("mov %%cr0, %0; mov %%cr3, %1; mov %%cr4, %2" : "=r"(cr0), "=r"(cr3), "=r"(cr4));
-        struct __attribute__((packed)) DescPtr { uint16_t limit; uint64_t base; };
-        DescPtr gdtr{}, idtr{};
+        TablePtr gdtr{}, idtr{};
         asm volatile("sgdt %0; sidt %1" : "=m"(gdtr), "=m"(idtr));
         uint16_t cs = 0, ss = 0, ds = 0, es = 0, fs = 0, gs = 0, tr = 0;
         asm volatile("mov %%cs, %0; mov %%ss, %1; mov %%ds, %2; mov %%es, %3; mov %%fs, %4; mov %%gs, %5; str %6"
-                     : "=r"(cs), "=r"(ss), "=r"(ds), "=r"(es), "=r"(fs), "=r"(gs), "=r"(tr));
+                     : "=rm"(cs), "=rm"(ss), "=rm"(ds), "=rm"(es), "=rm"(fs), "=rm"(gs), "=rm"(tr));
 
-        // Decode 64-bit TSS base from GDT entry for TR
+        // The base of the TSS from its descriptor, which has 16 bytes in long mode
         uint64_t tr_base = 0;
         const uint16_t tr_idx = static_cast<uint16_t>(tr & ~7u);
-        if (tr_idx + 15u <= gdtr.limit) {
+        if (tr_idx + (kHost64 ? 15u : 7u) <= gdtr.limit) {
             const auto* desc = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(gdtr.base + tr_idx));
             const uint64_t b0 = static_cast<uint64_t>(desc[2]) | (static_cast<uint64_t>(desc[3]) << 8) |
                                 (static_cast<uint64_t>(desc[4]) << 16) | (static_cast<uint64_t>(desc[7]) << 24);
-            const uint64_t b1 = *reinterpret_cast<const uint32_t*>(desc + 8);
+            const uint64_t b1 = kHost64 ? *reinterpret_cast<const uint32_t*>(desc + 8) : 0u;
             tr_base = b0 | (b1 << 32);
         }
 
@@ -361,8 +182,8 @@ struct IntelVmx {
         vmwrite(kVmcsHostFsSel, fs & 0xF8u);
         vmwrite(kVmcsHostGsSel, gs & 0xF8u);
         vmwrite(kVmcsHostTrSel, tr & 0xF8u);
-        vmwrite(kVmcsHostFsBase, rdmsr(hw::kMsrFsBase));
-        vmwrite(kVmcsHostGsBase, rdmsr(hw::kMsrGsBase));
+        vmwrite(kVmcsHostFsBase, kHost64 ? rdmsr(hw::kMsrFsBase) : 0u); // a 32-bit kernel runs on flat segments
+        vmwrite(kVmcsHostGsBase, kHost64 ? rdmsr(hw::kMsrGsBase) : 0u);
         vmwrite(kVmcsHostTrBase, tr_base);
         vmwrite(kVmcsHostGdtrBase, gdtr.base);
         vmwrite(kVmcsHostIdtrBase, idtr.base);
@@ -371,42 +192,73 @@ struct IntelVmx {
         vmwrite(kVmcsHostSysenterEip, rdmsr(hw::kMsrSysenterEip));
         vmwrite(kVmcsHostEfer, rdmsr(hw::kMsrEfer));
         vmwrite(kVmcsHostPat, rdmsr(hw::kMsrPat));
-        vmwrite(kVmcsHostRip, reinterpret_cast<uint64_t>(&hal_vmx_vmexit_entry));
+        vmwrite(kVmcsHostRip, reinterpret_cast<uintptr_t>(&hal_vmx_vmexit_entry));
+    }
+
+    const uint64_t* ept_leaf(const Vm& vm, uint64_t gpa) const {
+        if (!vm.ept_root_pa || gpa >> 48 != 0) return nullptr;
+        uint64_t tbl = vm.ept_root_pa;
+        for (int level = 3;; --level) {
+            const uint64_t* entry = at<const uint64_t>(tbl) + ((gpa >> (12 + level * 9)) & 511u);
+            if ((*entry & kEptR) == 0ULL) return nullptr;
+            if (level == 0) return entry;
+            tbl = *entry & kEptAddrMask;
+        }
     }
 
     bool ept_translate(const Vm& vm, uint64_t gpa, uint64_t* out_hpa) const {
-        if (!vm.ept_root_pa) return false;
-        uint64_t tbl = vm.ept_root_pa;
-        for (int level = 3; level >= 0; --level) {
-            const uint32_t idx = static_cast<uint32_t>((gpa >> (12 + level * 9)) & 511u);
-            const auto* entries = reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(tbl));
-            if ((entries[idx] & kEptR) == 0ULL) return false;
-            tbl = entries[idx] & kEptAddrMask;
+        const uint64_t* leaf = ept_leaf(vm, gpa);
+        if (leaf) *out_hpa = (*leaf & kEptAddrMask) | (gpa & 0xFFFu);
+        return leaf != nullptr;
+    }
+
+    struct ShadowMemory { // for ShadowTables
+        const IntelVmx& vmx;
+        const Vm&       vm;
+        uint64_t translate(uint64_t gpa) const {
+            uint64_t hpa = 0;
+            return vmx.ept_translate(vm, gpa, &hpa) ? hpa : 0;
         }
-        *out_hpa = tbl | (gpa & 0xFFFu);
-        return true;
+        bool writable(uint64_t gpa) const { return (*vmx.ept_leaf(vm, gpa) & kEptW) != 0; }
+        template <class T> T* at(uint64_t hpa) const { return vmx.at<T>(hpa); }
+        uint64_t alloc() const { return vmx.alloc_page(); }
+        void free(uint64_t hpa) const { vmx.free_page(hpa); }
+    };
+
+    void flush_shadow(Vm& vm, bool global) {
+        ShadowMemory memory{*this, vm};
+        vm.shadow.flush(memory, global);
     }
 
-    bool ept_read_u8(const Vm& vm, uint64_t gpa, uint8_t* out) const {
-        uint64_t hpa = 0;
-        if (!ept_translate(vm, gpa, &hpa)) return false;
-        *out = *reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(hpa));
-        return true;
+    struct Vm86Memory { // for Vm86Monitor
+        const IntelVmx& vmx;
+        const Vm&       vm;
+        bool read(uint32_t gpa, uint8_t& v) const {
+            uint64_t hpa = 0;
+            if (!vmx.ept_translate(vm, gpa, &hpa)) return false;
+            v = *vmx.at<const uint8_t>(hpa);
+            return true;
+        }
+        bool write(uint32_t gpa, uint8_t v) const {
+            const uint64_t* leaf = vmx.ept_leaf(vm, gpa);
+            if (!leaf || !(*leaf & kEptW)) return false;
+            vmx.at<uint8_t>(*leaf & kEptAddrMask)[gpa & 0xFFFu] = v;
+            return true;
+        }
+    };
+    static uint32_t low(uint32_t field) { return static_cast<uint32_t>(vmread(field) & 0xFFFFu); }
+    Vm86Monitor<Vm86Memory> monitor(const Vm& vm, const Vm86Memory& memory) const {
+        return {memory, low(kVmcsGuestRip), low(kVmcsGuestCsSel), low(kVmcsGuestSsSel), low(kVmcsGuestRsp), static_cast<uint32_t>(vmread(kVmcsGuestRflags)) & kVm86Flags,
+                vm.kept, vm.vif, static_cast<uint32_t>(vm.regs.rax), static_cast<uint32_t>(vm.regs.rdx)};
     }
-
-    bool ept_read_u16(const Vm& vm, uint64_t gpa, uint16_t* out) const {
-        uint8_t lo = 0, hi = 0;
-        if (!ept_read_u8(vm, gpa, &lo) || !ept_read_u8(vm, gpa + 1u, &hi)) return false;
-        *out = static_cast<uint16_t>(lo) | (static_cast<uint16_t>(hi) << 8);
-        return true;
-    }
-
-    bool ept_write_u16(const Vm& vm, uint64_t gpa, uint16_t val) const {
-        uint64_t hpa0 = 0, hpa1 = 0;
-        if (!ept_translate(vm, gpa, &hpa0) || !ept_translate(vm, gpa + 1u, &hpa1)) return false;
-        *reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(hpa0)) = static_cast<uint8_t>(val & 0xFFu);
-        *reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(hpa1)) = static_cast<uint8_t>(val >> 8);
-        return true;
+    static void put_back(Vm& vm, const Vm86Monitor<Vm86Memory>& m) {
+        vm.kept = m.kept;
+        vm.vif = m.vif;
+        vmwrite(kVmcsGuestRip, m.ip);
+        vmwrite(kVmcsGuestCsSel, m.cs);
+        vmwrite(kVmcsGuestCsBase, m.cs << 4);
+        vmwrite(kVmcsGuestRsp, m.sp);
+        vmwrite(kVmcsGuestRflags, m.flags | hw::kEflagsVm | hw::kEflagsIf | hw::kEflagsFixed);
     }
 
     // The registers as the guest sees them
@@ -414,54 +266,63 @@ struct IntelVmx {
         const uint64_t mask = vmread(kVmcsCr0Mask);
         return (vmread(kVmcsGuestCr0) & ~mask) | (vmread(kVmcsCr0Shadow) & mask);
     }
-    uint64_t guest_cr3(const Vm& vm) const { return vm.unpaged ? vm.cr3 : vmread(kVmcsGuestCr3); }
+    uint64_t guest_cr3(const Vm& vm) const { return vm.unpaged || vm.shadow.root ? vm.cr3 : vmread(kVmcsGuestCr3); }
     uint64_t guest_cr4(const Vm&) const {
         const uint64_t mask = vmread(kVmcsCr4Mask);
         return (vmread(kVmcsGuestCr4) & ~mask) | (vmread(kVmcsCr4Shadow) & mask);
     }
-    uint64_t guest_efer(const Vm& vm) const { return vm.unpaged ? vm.efer : vmread(kVmcsGuestEfer); }
+    uint64_t guest_efer(const Vm& vm) const { return vm.unpaged || vm.shadow.root ? vm.efer : vmread(kVmcsGuestEfer); }
     uint64_t guest_rflags(const Vm& vm) const {
         const uint64_t v = vmread(kVmcsGuestRflags);
-        return vm.vm86_emul ? (v & ~(hw::kEflagsIf | hw::kEflagsVm)) | (vm.vif ? hw::kEflagsIf : 0u) : v;
+        return vm.vm86_emul ? (v & ~(hw::kEflagsIf | hw::kEflagsVm)) | (vm.vif ? hw::kEflagsIf : 0u) | vm.kept : v;
     }
 
     // Puts the guest into the mode of these registers. Without unrestricted guest the CPU keeps PE and PG set: real mode
-    // is VM86 mode then, and without paging the guest runs on an identity map.
+    // is VM86 mode then, and without paging the guest runs on an identity map. Without EPT the CPU pages by the shadow tables.
     void set_mode(Vm& vm, uint64_t cr0, uint64_t cr3, uint64_t cr4, uint64_t efer, uint64_t rflags) {
         const uint64_t f0 = rdmsr(kMsrVmxCr0Fixed0), f4 = rdmsr(kMsrVmxCr4Fixed0);
         constexpr uint64_t kModeBits = hw::kCr0Pe | hw::kCr0Pg;
-        const bool paged = (cr0 & hw::kCr0Pg) != 0;
+        constexpr uint64_t kPagingCr4 = hw::kCr4Pse | hw::kCr4Pae | hw::kCr4Pge;
+        const bool paged = (cr0 & hw::kCr0Pg) != 0, shadowed = vm.shadow.root != 0;
+        if (shadowed) {
+            const bool same = ((cr0 ^ guest_cr0(vm)) & (hw::kCr0Pg | hw::kCr0Wp)) == 0 && ((cr4 ^ guest_cr4(vm)) & kPagingCr4) == 0;
+            if (!same || cr3 != vm.cr3) flush_shadow(vm, !same);
+        }
+        if (!kHost64) efer &= ~hw::kEferLme;
         vm.vm86_emul = !unrestricted_guest && (cr0 & hw::kCr0Pe) == 0;
         vm.unpaged = !unrestricted_guest && !paged;
         vm.cr3 = cr3;
         efer = paged && (efer & hw::kEferLme) ? efer | hw::kEferLma : efer & ~hw::kEferLma;
         vm.efer = efer;
 
-        const uint64_t mask = unrestricted_guest ? f0 & ~kModeBits : f0 | kModeBits;
+        const uint64_t mask = unrestricted_guest ? f0 & ~kModeBits : f0 | kModeBits | (shadowed ? hw::kCr0Wp : 0u);
         vmwrite(kVmcsCr0Mask, mask);
         vmwrite(kVmcsCr0Shadow, cr0);
         vmwrite(kVmcsGuestCr0, (cr0 | mask) & rdmsr(kMsrVmxCr0Fixed1));
-        vmwrite(kVmcsCr4Mask, vm.unpaged ? ~0ULL : f4);
+        vmwrite(kVmcsCr4Mask, vm.unpaged ? ~0ULL : shadowed ? f4 | kPagingCr4 : f4);
         vmwrite(kVmcsCr4Shadow, cr4);
-        if (vm.unpaged) {
+        if (shadowed) {
+            cr4 &= ~(kPagingCr4 | hw::kCr4Pcide);
+        } else if (vm.unpaged) {
             cr4 = (cr4 & ~(hw::kCr4Pae | hw::kCr4Pcide | hw::kCr4Smep | hw::kCr4Smap)) | hw::kCr4Pse;
             efer &= ~hw::kEferLme;
         }
         vmwrite(kVmcsGuestCr4, (cr4 | f4) & rdmsr(kMsrVmxCr4Fixed1));
-        vmwrite(kVmcsGuestCr3, vm.unpaged ? kIdentityPdGpa : cr3);
+        vmwrite(kVmcsGuestCr3, shadowed ? vm.shadow.root : vm.unpaged ? kIdentityPdGpa : cr3);
         vmwrite(kVmcsGuestEfer, efer);
         vmwrite(kVmcsEntryCtls, entry_ctls(efer));
         const uint32_t proc = static_cast<uint32_t>(vmread(kVmcsProcCtls)) & ~kProcCr3;
-        vmwrite(kVmcsProcCtls, adjust_ctl(proc | (vm.unpaged ? kProcCr3 : 0u), true_ctls ? kMsrVmxTrueProcCtls : kMsrVmxProcCtls));
-        if (paged && (cr4 & hw::kCr4Pae) && !(efer & hw::kEferLma)) load_pdptes(vm, cr3);
+        vmwrite(kVmcsProcCtls, adjust_ctl(proc | (vm.unpaged || shadowed ? kProcCr3 : 0u), true_ctls ? kMsrVmxTrueProcCtls : kMsrVmxProcCtls));
+        if (!shadowed && paged && (cr4 & hw::kCr4Pae) && !(efer & hw::kEferLma)) load_pdptes(vm, cr3);
 
-        vmwrite(kVmcsExcBitmap, kExcBitmap | (vm.vm86_emul ? 1u << hw::kVecGp : 0u) | (cr0 & hw::kCr0Ne ? 0u : 1u << hw::kVecMf));
+        vmwrite(kVmcsExcBitmap, kExcBitmap | (shadowed ? 1u << hw::kVecPf : 0u) | (vm.vm86_emul ? 1u << hw::kVecGp : 0u) | (cr0 & hw::kCr0Ne ? 0u : 1u << hw::kVecMf));
         if (!vm.vm86_emul) {
             vmwrite(kVmcsGuestRflags, (rflags & ~hw::kEflagsVm) | hw::kEflagsFixed);
             return;
         }
         vm.vif = (rflags & hw::kEflagsIf) != 0;
-        vmwrite(kVmcsGuestRflags, (rflags & 0xCD5u) | hw::kEflagsVm | hw::kEflagsIf | hw::kEflagsFixed); // IOPL 0
+        vm.kept = static_cast<uint32_t>(rflags) & kVm86Kept;
+        vmwrite(kVmcsGuestRflags, (rflags & kVm86Flags) | hw::kEflagsVm | hw::kEflagsIf | hw::kEflagsFixed); // IOPL 0
         set_seg_attribs(0xF3u, 0xF3u); // what VM entry wants for VM86
     }
     static void set_seg_attribs(uint32_t code, uint32_t data) {
@@ -475,7 +336,7 @@ struct IntelVmx {
         for (uint32_t i = 0; i < 4u; ++i) {
             uint64_t pa = 0;
             const bool ok = ept_translate(vm, (cr3 & 0xFFFFFFE0u) + i * 8u, &pa);
-            vmwrite(kVmcsGuestPdpte0 + i * 2u, ok ? *reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(pa)) : 0u);
+            vmwrite(kVmcsGuestPdpte0 + i * 2u, ok ? *at<const uint64_t>(pa) : 0u);
         }
     }
 
@@ -484,26 +345,27 @@ struct IntelVmx {
         for (size_t i = 0; i < kMaxVms; ++i) {
             if (vms[i].used) continue;
             const uint64_t vmcs_pa = alloc_page();
-            const uint64_t ept_pa  = alloc_page();
+            const uint64_t ept_pa = alloc_page();
             const uint64_t fpu_pa = alloc_page(), msrs_pa = alloc_page(), bitmap_pa = alloc_page();
-            const uint64_t identity_pd = unrestricted_guest ? 0ULL : alloc_page();
+            const uint64_t shadow_pd = ept_available ? 0ULL : alloc_page(), identity_pd = unrestricted_guest || !ept_available ? 0ULL : alloc_page();
             auto discard = [&] {
-                const uint64_t pas[] = {vmcs_pa, ept_pa, fpu_pa, msrs_pa, bitmap_pa, identity_pd};
+                const uint64_t pas[] = {vmcs_pa, ept_pa, fpu_pa, msrs_pa, bitmap_pa, shadow_pd, identity_pd};
                 for (const uint64_t pa : pas) if (pa && free_page) free_page(pa);
                 return -1;
             };
-            if (!vmcs_pa || !ept_pa || !fpu_pa || !msrs_pa || !bitmap_pa || (!unrestricted_guest && !identity_pd)) return discard();
-            memset(reinterpret_cast<void*>(static_cast<uintptr_t>(vmcs_pa)), 0, 4096u);
-            memset(reinterpret_cast<void*>(static_cast<uintptr_t>(ept_pa)), 0, 4096u);
+            if (!vmcs_pa || !ept_pa || !fpu_pa || !msrs_pa || !bitmap_pa || (ept_available ? !unrestricted_guest && !identity_pd : !shadow_pd)) return discard();
+            memset(at<void>(vmcs_pa), 0, 4096u);
+            memset(at<void>(ept_pa), 0, 4096u);
+            if (shadow_pd) memset(at<void>(shadow_pd), 0, 4096u);
             if (identity_pd) {
-                auto* pd = reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(identity_pd));
+                auto* pd = at<uint32_t>(identity_pd);
                 for (uint32_t e = 0; e < 1024u; ++e) pd[e] = e << 22 | 0xE7u; // 4 MiB page: present, writable, user, accessed, dirty
             }
-            *reinterpret_cast<uint32_t*>(static_cast<uintptr_t>(vmcs_pa)) = vmcs_rev;
+            *at<uint32_t>(vmcs_pa) = vmcs_rev;
 
-            auto* bitmap = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(bitmap_pa));
+            auto* bitmap = at<uint8_t>(bitmap_pa);
             memset(bitmap, 0xFF, 4096u);
-            auto* msrs = reinterpret_cast<VmxMsr*>(static_cast<uintptr_t>(msrs_pa));
+            auto* msrs = at<VmxMsr>(msrs_pa);
             for (size_t m = 0; m < kSwitchedCount; ++m) {
                 pass_msr(bitmap, kSwitched[m]);
                 msrs[m] = {kSwitched[m], 0, 0};
@@ -515,11 +377,10 @@ struct IntelVmx {
             if (!vmclear(vmcs_pa) || !vmptrld(vmcs_pa)) return discard();
 
             const uint32_t pin = adjust_ctl(kPinIntr | kPinNmi, true_ctls ? kMsrVmxTruePinCtls : kMsrVmxPinCtls);
-            const uint32_t proc = adjust_ctl(kProcHlt | kProcMwait | kProcRdpmc | kProcCr8 | kProcMovDr | kProcIo | kProcMsrBitmap | kProcMonitor | kProcSecondary,
+            const uint32_t proc = adjust_ctl(kProcHlt | kProcMwait | kProcRdpmc | kProcCr8 | kProcMovDr | kProcIo | kProcMsrBitmap | kProcMonitor | kProcSecondary | (ept_available ? 0u : kProcInvlpg),
                                              true_ctls ? kMsrVmxTrueProcCtls : kMsrVmxProcCtls);
-            const uint32_t proc2 = adjust_ctl(kProc2Ept | (unrestricted_guest ? kProc2Unrestricted : 0u),
-                                              kMsrVmxProcCtls2);
-            const uint32_t exitc = adjust_ctl(kExitDebug | kExitHost64 | kExitSavePat | kExitLoadPat | kExitSaveEfer | kExitLoadEfer,
+            const uint32_t proc2 = !(proc & kProcSecondary) ? 0u : adjust_ctl((ept_available ? kProc2Ept : 0u) | (unrestricted_guest ? kProc2Unrestricted : 0u), kMsrVmxProcCtls2);
+            const uint32_t exitc = adjust_ctl(kExitDebug | (kHost64 ? kExitHost64 : 0u) | kExitSavePat | kExitLoadPat | kExitSaveEfer | kExitLoadEfer,
                                               true_ctls ? kMsrVmxTrueExitCtls : kMsrVmxExitCtls);
             const uint32_t entryc = entry_ctls(0);
             if ((exitc & kExitSavePat) && (exitc & kExitLoadPat) && (entryc & kEntryLoadPat)) pass_msr(bitmap, hw::kMsrPat);
@@ -536,7 +397,7 @@ struct IntelVmx {
             vmwrite(kVmcsEntryMsrLoadCount, kSwitchedCount);
             vmwrite(kVmcsExitMsrLoad, msrs_pa + kSwitchedCount * sizeof(VmxMsr));
             vmwrite(kVmcsExitMsrLoadCount, kSwitchedCount);
-            vmwrite(kVmcsGuestPat, 0x0007040600070406ULL);
+            vmwrite(kVmcsGuestPat, kPatReset);
             // EPTP: WB (6) | 4-level walk ((4-1) << 3 = 0x18)
             vmwrite(kVmcsEptp, (ept_pa & kEptAddrMask) | 0x1Eu);
             vmwrite(kVmcsLinkPtr, 0xFFFFFFFFFFFFFFFFULL);
@@ -572,6 +433,7 @@ struct IntelVmx {
             vms[i].vmcs_pa = vmcs_pa;
             vms[i].ept_root_pa = ept_pa;
             vms[i].identity_pd_pa = identity_pd;
+            vms[i].shadow.root = shadow_pd;
             vms[i].iommu_dom = -1;
             if (identity_pd) (void)map_ept_page(static_cast<int32_t>(i + 1u), kIdentityPdGpa, identity_pd, false);
             set_mode(vms[i], hw::kCr0Et, 0, 0, 0, hw::kEflagsFixed);
@@ -594,7 +456,7 @@ struct IntelVmx {
     }
 
     void free_ept(uint64_t table, int level) {
-        const auto* entries = reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(table));
+        const auto* entries = at<const uint64_t>(table);
         for (size_t i = 0; level > 0 && i < 512u; ++i) if (entries[i] & kEptR) free_ept(entries[i] & kEptAddrMask, level - 1);
         free_page(table);
     }
@@ -604,8 +466,9 @@ struct IntelVmx {
         Vm& vm = vms[static_cast<size_t>(vm_id - 1)];
         if (!vm.used) return;
         if (free_page) {
+            flush_shadow(vm, true);
             free_ept(vm.ept_root_pa, 3);
-            const uint64_t pas[] = {vm.vmcs_pa, vm.fpu_pa, vm.msrs_pa, vm.bitmap_pa, vm.identity_pd_pa};
+            const uint64_t pas[] = {vm.vmcs_pa, vm.fpu_pa, vm.msrs_pa, vm.bitmap_pa, vm.identity_pd_pa, vm.shadow.root};
             for (const uint64_t pa : pas) if (pa) free_page(pa);
         }
         vm = Vm{};
@@ -618,17 +481,18 @@ struct IntelVmx {
         uint64_t tbl = vm.ept_root_pa;
         for (int level = 3; level >= 1; --level) {
             const uint32_t idx = static_cast<uint32_t>((gpa >> (12 + level * 9)) & 511u);
-            auto* entries = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(tbl));
+            auto* entries = at<uint64_t>(tbl);
             if ((entries[idx] & kEptR) == 0ULL) {
                 const uint64_t next = alloc_page();
                 if (!next) return false;
-                memset(reinterpret_cast<void*>(static_cast<uintptr_t>(next)), 0, 4096u);
+                memset(at<void>(next), 0, 4096u);
                 entries[idx] = (next & kEptAddrMask) | kEptR | kEptW | kEptX;
             }
             tbl = entries[idx] & kEptAddrMask;
         }
         const uint32_t idx = static_cast<uint32_t>((gpa >> 12) & 511u);
-        auto* leaf = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(tbl));
+        auto* leaf = at<uint64_t>(tbl);
+        if (leaf[idx] != 0) flush_shadow(vm, true);
         leaf[idx] = hpa ? (hpa & kEptAddrMask) | kEptR | (writable ? kEptW : 0ULL) | kEptX | kEptMemWb : 0ULL;
         vm.last_cpu = ~0u;
         return true;
@@ -668,10 +532,10 @@ struct IntelVmx {
         if (vm_id < 1 || static_cast<size_t>(vm_id) > kMaxVms) return false;
         Vm& vm = vms[static_cast<size_t>(vm_id - 1)];
         if (!vm.used || !vmptrld(vm.vmcs_pa)) return false;
-        vm.regs.rax = in.rax; vm.regs.rbx = in.rbx; vm.regs.rcx = in.rcx; vm.regs.rdx = in.rdx;
-        vm.regs.rsi = in.rsi; vm.regs.rdi = in.rdi; vm.regs.rbp = in.rbp; vmwrite(kVmcsGuestRsp, in.rsp);
-        vm.regs.r8  = in.r8;  vm.regs.r9  = in.r9;  vm.regs.r10 = in.r10; vm.regs.r11 = in.r11;
-        vm.regs.r12 = in.r12; vm.regs.r13 = in.r13; vm.regs.r14 = in.r14; vm.regs.r15 = in.r15;
+        vm.regs.rax = word(in.rax); vm.regs.rbx = word(in.rbx); vm.regs.rcx = word(in.rcx); vm.regs.rdx = word(in.rdx);
+        vm.regs.rsi = word(in.rsi); vm.regs.rdi = word(in.rdi); vm.regs.rbp = word(in.rbp); vmwrite(kVmcsGuestRsp, in.rsp);
+        vm.regs.r8  = word(in.r8);  vm.regs.r9  = word(in.r9);  vm.regs.r10 = word(in.r10); vm.regs.r11 = word(in.r11);
+        vm.regs.r12 = word(in.r12); vm.regs.r13 = word(in.r13); vm.regs.r14 = word(in.r14); vm.regs.r15 = word(in.r15);
         vmwrite(kVmcsGuestRip, in.rip);
         vmwrite(kVmcsGuestIntState, 0);
         for_segs(in, [](uint32_t i, const abi::VmSeg& seg) {
@@ -727,10 +591,6 @@ struct IntelVmx {
     }
 
 private:
-    struct [[gnu::packed]] TablePtr {
-        uint16_t limit;
-        uint64_t base;
-    };
     // A VM exit sets fixed limits; that of TR cuts off the I/O permission bitmap (SDM 3C, 28.5.2).
     static void restore_tables(const TablePtr& gdt, const TablePtr& idt) {
         asm volatile("lgdt %0; lidt %1" : : "m"(gdt), "m"(idt));
@@ -742,17 +602,17 @@ private:
 
     bool run_current(Vm& vm, uint32_t cpu, abi::VmRun* io) {
         if (io->flags & abi::kVmRunGprs) {
-            vm.regs.rax = io->rax; vm.regs.rbx = io->rbx; vm.regs.rcx = io->rcx; vm.regs.rdx = io->rdx;
+            vm.regs.rax = word(io->rax); vm.regs.rbx = word(io->rbx); vm.regs.rcx = word(io->rcx); vm.regs.rdx = word(io->rdx);
             vmwrite(kVmcsGuestRip, io->rip);
         }
         if (io->event & abi::kVmEventValid) {
             if (vm.pending != 0 || ((io->event & 0x700u) == 0 && !irq_ready(vm))) return false;
             vm.pending = io->event | (static_cast<uint64_t>(io->event_error) << 32);
         }
-        if (vm.last_cpu != cpu) invept_all();
+        if (vm.last_cpu != cpu && ept_available) invept_all();
         vm.last_cpu = cpu;
         write_host_state();
-        auto* host = reinterpret_cast<VmxMsr*>(static_cast<uintptr_t>(vm.msrs_pa)) + kSwitchedCount;
+        auto* host = at<VmxMsr>(vm.msrs_pa) + kSwitchedCount;
         for (size_t m = 0; m < kSwitchedCount; ++m) host[m].value = rdmsr(host[m].index);
         const bool window = (io->flags & abi::kVmRunIrqWindow) != 0;
         bool launched = false;
@@ -765,10 +625,10 @@ private:
             vmwrite(kVmcsEntryIntInfo, vm.pending & kEventMask);
             vmwrite(kVmcsEntryIntError, vm.pending >> 32);
             vm.pending = 0;
-            asm volatile("mov %0, %%cr2" : : "r"(vm.cr2));
+            asm volatile("mov %0, %%cr2" : : "r"(word(vm.cr2)));
             if (vm.uses_dr) asm volatile("mov %0, %%dr0; mov %1, %%dr1; mov %2, %%dr2; mov %3, %%dr3" : : "r"(vm.dr[0]), "r"(vm.dr[1]), "r"(vm.dr[2]), "r"(vm.dr[3]));
             const bool ok = hal_vmx_vmenter(&vm.regs, launched ? 1u : 0u);
-            asm volatile("mov %%cr2, %0" : "=r"(vm.cr2));
+            vm.cr2 = read_cr2();
             if (vm.uses_dr) asm volatile("mov %%dr0, %0; mov %%dr1, %1; mov %%dr2, %2; mov %%dr3, %3" : "=r"(vm.dr[0]), "=r"(vm.dr[1]), "=r"(vm.dr[2]), "=r"(vm.dr[3]));
             if (!ok) {
                 io->exit = abi::VmExit{};
@@ -791,21 +651,76 @@ private:
         return true;
     }
 
+    static uintptr_t read_cr2() {
+        uintptr_t v = 0;
+        asm volatile("mov %%cr2, %0" : "=r"(v));
+        return v;
+    }
+
+    // Raises a page fault; one during the delivery of another becomes a double fault, then a triple fault (SDM 3A, 6.15).
+    static bool raise_page_fault(Vm& vm, uint64_t va, uint32_t error) {
+        constexpr uint32_t kFault = static_cast<uint32_t>(abi::kVmEventFault);
+        const uint32_t during = static_cast<uint32_t>(vm.pending) & ~abi::kVmEventError;
+        if (during == (kFault | hw::kVecDf)) return false;
+        const bool twice = during == (kFault | hw::kVecPf);
+        vm.cr2 = va;
+        vm.pending = abi::kVmEventFault | abi::kVmEventError | (twice ? hw::kVecDf : hw::kVecPf) | static_cast<uint64_t>(twice ? 0u : error) << 32;
+        return true;
+    }
+
+    // A page fault on the shadow tables; true if it needs nothing from the caller
+    bool page_fault(Vm& vm, uint32_t va, uint32_t code, abi::VmExit* out) {
+        ShadowMemory memory{*this, vm};
+        const GuestPaging paging{guest_cr0(vm), vm.cr3, guest_cr4(vm)};
+        const uint32_t access = code & (ShadowTables::kWrite | ShadowTables::kUser);
+        uint32_t error = 0;
+        uint64_t gpa = 0;
+        ShadowTables::Fill fill = vm.shadow.fill(memory, paging, va, access, error, gpa);
+        if (fill == ShadowTables::Fill::kNoMemory) {
+            flush_shadow(vm, true);
+            fill = vm.shadow.fill(memory, paging, va, access, error, gpa);
+        }
+        switch (fill) {
+        case ShadowTables::Fill::kDone:
+            return true;
+        case ShadowTables::Fill::kGuestFault:
+            if (raise_page_fault(vm, va, error)) return true;
+            out->reason = abi::kVmExitShutdown;
+            return false;
+        case ShadowTables::Fill::kMmio:
+            out->reason = abi::kVmExitMmio;
+            out->mmio_gpa = gpa;
+            out->io_is_in = access & ShadowTables::kWrite ? 0u : 1u;
+            return false;
+        case ShadowTables::Fill::kNoMemory:
+            break;
+        }
+        out->reason = abi::kVmExitVendor;
+        return false;
+    }
+
+    // MSRs that the CPU has in the VMCS or switches by itself, on one without the controls for that
+    bool msr_access(Vm& vm, bool read) {
+        const uint32_t msr = static_cast<uint32_t>(vm.regs.rcx);
+        const uint32_t field = msr == hw::kMsrSysenterCs ? kVmcsGuestSysenterCs : msr == hw::kMsrSysenterEsp ? kVmcsGuestSysenterEsp : msr == hw::kMsrSysenterEip ? kVmcsGuestSysenterEip : 0u;
+        if (field == 0 && msr != hw::kMsrPat) return false;
+        const uint64_t in = (vm.regs.rax & 0xFFFFFFFFu) | vm.regs.rdx << 32;
+        if (read) {
+            const uint64_t v = field ? vmread(field) : vm.pat;
+            vm.regs.rax = v & 0xFFFFFFFFu;
+            vm.regs.rdx = v >> 32;
+        } else if (field) vmwrite(field, in);
+        else vm.pat = in;
+        return true;
+    }
+
     // Guest-VM86: enters the guest's real-mode handler of the pending event.
     bool reflect(Vm& vm) {
-        const uint32_t vector = static_cast<uint32_t>(vm.pending & 0xFFu);
+        const Vm86Memory memory{*this, vm};
+        auto m = monitor(vm, memory);
+        if (!m.interrupt(static_cast<uint32_t>(vm.pending & 0xFFu))) return false;
         vm.pending = 0;
-        uint16_t ip = 0, cs = 0;
-        const uint32_t ss = static_cast<uint32_t>(vmread(kVmcsGuestSsSel)) << 4;
-        const uint16_t sp = static_cast<uint16_t>(vmread(kVmcsGuestRsp) - 6u);
-        const uint16_t flags = static_cast<uint16_t>((vmread(kVmcsGuestRflags) & 0x0DD5u) | (vm.vif ? 0x200u : 0u) | 2u);
-        if (!ept_read_u16(vm, vector * 4u, &ip) || !ept_read_u16(vm, vector * 4u + 2u, &cs) || !ept_write_u16(vm, ss + sp, static_cast<uint16_t>(vmread(kVmcsGuestRip))) ||
-            !ept_write_u16(vm, ss + ((sp + 2u) & 0xFFFFu), static_cast<uint16_t>(vmread(kVmcsGuestCsSel))) || !ept_write_u16(vm, ss + ((sp + 4u) & 0xFFFFu), flags)) return false;
-        vmwrite(kVmcsGuestRsp, sp);
-        vmwrite(kVmcsGuestRip, ip);
-        vmwrite(kVmcsGuestCsSel, cs);
-        vmwrite(kVmcsGuestCsBase, static_cast<uint64_t>(cs) << 4);
-        vm.vif = false;
+        put_back(vm, m);
         return true;
     }
 
@@ -821,76 +736,11 @@ private:
         // Pre-Westmere VT-x: handle #GP in guest-VM86 real-mode emulation
         if (raw_reason == kExitException && vm.vm86_emul && (vmread(kVmcsExitIntInfo) & 0xFFu) == hw::kVecGp) {
             vm.pending = 0; // at most the INT n emulated here, all others go through reflect()
-            const uint32_t ip = static_cast<uint32_t>(vmread(kVmcsGuestRip) & 0xFFFFu);
-            const uint32_t cs_base = static_cast<uint32_t>(vmread(kVmcsGuestCsSel) & 0xFFFFu) << 4;
-            uint8_t op = 0;
-            if (!ept_read_u8(vm, cs_base + ip, &op)) {
-                out->reason = abi::kVmExitMmio;
-                out->mmio_gpa = cs_base + ip;
-                return false;
-            }
-            if (op == 0xFAu) { vm.vif = false; vmwrite(kVmcsGuestRip, (ip + 1u) & 0xFFFFu); return true; } // CLI
-            if (op == 0xFBu) { vm.vif = true;  vmwrite(kVmcsGuestRip, (ip + 1u) & 0xFFFFu); return true; } // STI
-            if (op == 0xF4u) { // HLT
-                vmwrite(kVmcsGuestRip, (ip + 1u) & 0xFFFFu);
-                out->reason = abi::kVmExitHlt;
-                out->insn_len = 1;
-                return false;
-            }
-            if (op == 0x9Cu) { // PUSHF
-                const uint16_t sp = static_cast<uint16_t>((vmread(kVmcsGuestRsp) - 2u) & 0xFFFFu);
-                const uint16_t fl = static_cast<uint16_t>((vmread(kVmcsGuestRflags) & 0x0DD5u) | (vm.vif ? 0x200u : 0u) | 2u);
-                const uint32_t ss_base = static_cast<uint32_t>(vmread(kVmcsGuestSsSel) & 0xFFFFu) << 4;
-                if (!ept_write_u16(vm, ss_base + sp, fl)) { out->reason = abi::kVmExitMmio; return false; }
-                vmwrite(kVmcsGuestRsp, sp);
-                vmwrite(kVmcsGuestRip, (ip + 1u) & 0xFFFFu);
-                return true;
-            }
-            if (op == 0x9Du) { // POPF
-                const uint16_t sp = static_cast<uint16_t>(vmread(kVmcsGuestRsp) & 0xFFFFu);
-                const uint32_t ss_base = static_cast<uint32_t>(vmread(kVmcsGuestSsSel) & 0xFFFFu) << 4;
-                uint16_t fl = 0;
-                if (!ept_read_u16(vm, ss_base + sp, &fl)) { out->reason = abi::kVmExitMmio; return false; }
-                vmwrite(kVmcsGuestRsp, (sp + 2u) & 0xFFFFu);
-                vm.vif = (fl & 0x200u) != 0u;
-                vmwrite(kVmcsGuestRflags, (static_cast<uint64_t>(fl) & 0x00000CD5ULL) | 0x00020202ULL);
-                vmwrite(kVmcsGuestRip, (ip + 1u) & 0xFFFFu);
-                return true;
-            }
-            if (op == 0xCFu) { // IRET
-                const uint16_t sp = static_cast<uint16_t>(vmread(kVmcsGuestRsp) & 0xFFFFu);
-                const uint32_t ss_base = static_cast<uint32_t>(vmread(kVmcsGuestSsSel) & 0xFFFFu) << 4;
-                uint16_t nip = 0, ncs = 0, nfl = 0;
-                if (!ept_read_u16(vm, ss_base + sp, &nip) ||
-                    !ept_read_u16(vm, ss_base + ((sp + 2u) & 0xFFFFu), &ncs) ||
-                    !ept_read_u16(vm, ss_base + ((sp + 4u) & 0xFFFFu), &nfl)) {
-                    out->reason = abi::kVmExitMmio;
-                    return false;
-                }
-                vmwrite(kVmcsGuestRsp, (sp + 6u) & 0xFFFFu);
-                vmwrite(kVmcsGuestRip, nip);
-                vmwrite(kVmcsGuestCsSel, ncs);
-                vmwrite(kVmcsGuestCsBase, static_cast<uint64_t>(ncs) << 4);
-                vm.vif = (nfl & 0x200u) != 0u;
-                vmwrite(kVmcsGuestRflags, (static_cast<uint64_t>(nfl) & 0x00000CD5ULL) | 0x00020202ULL);
-                return true;
-            }
-            if (op == 0xCDu) { // INT imm8
-                uint8_t vec = 0;
-                if (!ept_read_u8(vm, cs_base + ((ip + 1u) & 0xFFFFu), &vec)) {
-                    out->reason = abi::kVmExitMmio;
-                    return false;
-                }
-                vmwrite(kVmcsGuestRip, (ip + 2u) & 0xFFFFu);
-                out->reason = abi::kVmExitInt;
-                out->mmio_gpa = vec;
-                out->insn_len = 2;
-                return false;
-            }
-            out->reason = abi::kVmExitVendor;
-            out->vendor_info1 = op;
-            out->vendor_info2 = cs_base + ip;
-            return false;
+            const Vm86Memory memory{*this, vm};
+            auto m = monitor(vm, memory);
+            const bool done = m.emulate(out);
+            put_back(vm, m);
+            return done;
         }
 
         if (vmread(kVmcsExitReason) & (1u << 31)) { // failed VM entry
@@ -904,6 +754,7 @@ private:
                 out->reason = abi::kVmExitFpu;
                 return false;
             }
+            if (vector == hw::kVecPf) return page_fault(vm, static_cast<uint32_t>(qual), static_cast<uint32_t>(vmread(kVmcsExitIntError)), out);
             if (vector == hw::kVecNmi) asm volatile("int $2");
             else if (vector == hw::kVecMc) asm volatile("int $18");
             else vm.pending = (info & kEventMask) | ((info & abi::kVmEventError) ? vmread(kVmcsExitIntError) << 32 : 0u);
@@ -938,6 +789,12 @@ private:
             if (!cr_access(vm, qual)) break;
             (void)finish_insn();
             return true;
+        case kExitInvlpg: {
+            ShadowMemory memory{*this, vm};
+            vm.shadow.invalidate(memory, static_cast<uint32_t>(qual));
+            (void)finish_insn();
+            return true;
+        }
         case kExitDr:
             vm.uses_dr = true;
             return true;
@@ -952,6 +809,10 @@ private:
             return false;
         case kExitRdmsr:
         case kExitWrmsr:
+            if (msr_access(vm, raw_reason == kExitRdmsr)) {
+                (void)finish_insn();
+                return true;
+            }
             out->reason = abi::kVmExitMsr;
             out->io_is_in = raw_reason == kExitRdmsr ? 1u : 0u;
             out->mmio_gpa = vm.regs.rcx & 0xFFFFFFFFu;
@@ -992,6 +853,11 @@ private:
         else if (cr == 3u) cr3 = v & ~(1ULL << 63);
         else if (cr == 4u) cr4 = v;
         else return false;
+        if (cr == 3u && vm.shadow.root) {
+            vm.cr3 = cr3;
+            flush_shadow(vm, false);
+            return true;
+        }
         const bool was_vm86 = vm.vm86_emul;
         set_mode(vm, cr0, cr3, cr4, guest_efer(vm), guest_rflags(vm));
         if (was_vm86 && !vm.vm86_emul) set_seg_attribs(0x9Bu, 0x93u); // the segments of real mode stay loaded

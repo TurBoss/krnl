@@ -2424,7 +2424,7 @@ hal::PhysAddr pmm_alloc_pt_page() {
 
 void pmm_free_pt_page(hal::PhysAddr pa) {
     if (pa != 0) {
-        if (g_pt_pages_alloc > 0) --g_pt_pages_alloc;
+        __atomic_fetch_sub(&g_pt_pages_alloc, 1u, __ATOMIC_RELAXED);
         g_pmm.free_page(pa);
     }
 }

@@ -77,6 +77,8 @@ void Machine::cpuid(abi::VmRun& r) const {
     default:
         break;
     }
+    if (leaf == 0x80000001 && !(vm_.caps().caps & abi::kVmCapNestedPaging)) d &= ~bits(20); // NX: the kernel's shadow tables have none
+    if (leaf == 0x80000001 && !(vm_.caps().caps & abi::kVmCapLong64)) d &= ~bits(11, 29);  // SYSCALL LM
     r.rax = a, r.rbx = b, r.rcx = c, r.rdx = d;
 }
 
@@ -89,7 +91,7 @@ bool Machine::msr(uint32_t index, bool read, uint64_t& v) {
             v = regs.efer;
             return true;
         }
-        if (v & ~(kEferSce | kEferLme | kEferLma | kEferNxe)) return false;
+        if (v & ~(kEferSce | kEferLma | (vm_.caps().caps & abi::kVmCapLong64 ? kEferLme : 0u) | (vm_.caps().caps & abi::kVmCapNestedPaging ? kEferNxe : 0u))) return false;
         regs.efer = (v & ~kEferLma) | (regs.efer & kEferLma);
         return vm_.set_regs(regs);
     }

@@ -18,7 +18,7 @@ public:
 
     static bool query(abi::VmCaps& caps);
     // Creates the VM with bytes of RAM from address 0; prints why it cannot.
-    bool create(uint64_t bytes);
+    bool create(uint64_t bytes, bool user = false); // user: for a DOS program, by VM86 if the kernel has it
 
     abi::IoRing& ring() { return ring_; } // of the process
     const abi::VmCaps& caps() const { return caps_; }
