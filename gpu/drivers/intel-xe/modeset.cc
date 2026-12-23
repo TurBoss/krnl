@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "display.h"
-#include "xe_tables.h"
 
 namespace fb::xe {
 
@@ -337,7 +336,7 @@ bool enable_output(Device& d, Output& o, const ModeTiming& m) {
 
     if (o.type != OutType::kDp) { // intel_ddi_enable_hdmi()
         uint32_t levels[4];
-        for (uint32_t& l : levels) l = d.mtl ? cx0_hdmi_level(p) : tables::kHdmiTransDefault; // no VBT HDMI level override
+        for (uint32_t& l : levels) l = d.mtl ? cx0_hdmi_level(p) : intel::combo::kHdmiDefault; // no VBT HDMI level override
         if (d.mtl) {
             mtl_buf_enable(d, p, 4, levels, false);
         } else {

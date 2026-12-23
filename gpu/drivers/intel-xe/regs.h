@@ -52,10 +52,7 @@ inline constexpr uint32_t kDssm = 0x51004, kDssmRefShift = 29, kDssmRefMask = 7u
 constexpr uint32_t dg1_dpll_enable(uint32_t pll) { return pll < 2 ? 0x46010 + pll * 4 : 0x46030 + (pll - 2) * 4; }
 constexpr uint32_t dg1_dpll_cfgcr0(uint32_t pll) { return pll < 2 ? 0x164284 + pll * 8 : 0x16c284 + (pll - 2) * 8; }
 constexpr uint32_t dg1_dpll_cfgcr1(uint32_t pll) { return pll < 2 ? 0x164288 + pll * 8 : 0x16c288 + (pll - 2) * 8; }
-inline constexpr uint32_t kPllEnable = bit(31), kPllLock = bit(30), kPllPowerEnable = bit(27), kPllPowerState = bit(26);
-inline constexpr uint32_t kCfgcr0DcoFracShift = 10, kCfgcr0DcoFracMask = 0x7fffu << 10, kCfgcr0DcoIntMask = 0x3ff;
-inline constexpr uint32_t kCfgcr1QdivRatioShift = 10, kCfgcr1QdivRatioMask = 0xffu << 10, kCfgcr1QdivMode = bit(9);
-inline constexpr uint32_t kCfgcr1KdivShift = 6, kCfgcr1KdivMask = 7u << 6, kCfgcr1PdivShift = 2, kCfgcr1PdivMask = 0xfu << 2;
+// DPLL_ENABLE and CFGCR fields: drivers/intel-common/combo_phy.h
 // DG1_DPCLKA_CFGCR0: PHY A/B at 0x164280, C/D at 0x16c280; select (phy % 2) * 2, clock off bit (phy % 2) + 10.
 constexpr uint32_t dg1_dpclka_cfgcr0(uint32_t phy) { return phy < 2 ? 0x164280 : 0x16c280; }
 constexpr uint32_t dg1_dpclka_sel_shift(uint32_t phy) { return (phy % 2) * 2; }
@@ -163,26 +160,7 @@ inline constexpr uint16_t kC20TxCntx[2] = {0xcf2e, 0xcf2a}, kC20CmnCntx[2] = {0x
 inline constexpr uint16_t kC20MpllaCntx[2] = {0xccf0, 0xcce5}, kC20MpllbCntx[2] = {0xcb5a, 0xcb4e};
 inline constexpr uint16_t kC20UseMpllb = 0x80;
 
-// ---- Combo PHY (intel_combo_phy_regs.h:11-155, intel_display_regs.h:3173-3180) ----
-constexpr uint32_t combo_phy_base(uint32_t phy) {
-    return phy == 0 ? 0x162000 : phy == 1 ? 0x6c000 : phy == 2 ? 0x160000 : 0x161000;
-}
-inline constexpr uint32_t kPhyClDw5 = 0x14, kPhyClDw10 = 0x28, kPhyCompDw0 = 0x100, kPhyCompDw1 = 0x104;
-inline constexpr uint32_t kPhyCompDw3 = 0x10c, kPhyCompDw8 = 0x120, kPhyCompDw9 = 0x124, kPhyCompDw10 = 0x128;
-inline constexpr uint32_t kPhyPcsDw1Grp = 0x604, kPhyPcsDw1Ln0 = 0x804;
-inline constexpr uint32_t kPhyTxGrp = 0x680; // TX_DWn group: + 4n
-constexpr uint32_t phy_tx_ln(uint32_t ln) { return 0x880 + ln * 0x100; }
-inline constexpr uint32_t kClPowerDownEnable = bit(4), kSusClockConfig = 3, kCompInit = bit(31), kIrefgen = bit(24);
-inline constexpr uint32_t kProcessVoltageMask = 0x1f000000;
-inline constexpr uint32_t kDccModeSelectMask = 3u << 20, kCommonKeeperEn = bit(26);
-inline constexpr uint32_t kOdccClkSel = bit(31), kOdccDivSelMask = 3u << 29, kOdccDivSel2 = 1u << 29;
-constexpr uint32_t phy_misc(uint32_t phy) { return 0x64c00 + phy * 4; }
-inline constexpr uint32_t kDeIoCompPwrDown = bit(23);
-inline constexpr uint32_t kTxLoadgenSelect = bit(31), kTxPostCursor1Shift = 12, kTxPostCursor2Shift = 6;
-inline constexpr uint32_t kTxTrainingEn = bit(31), kTxTap2Dis = bit(30), kTxTap3Dis = bit(29), kTxCursorProgram = bit(26);
-inline constexpr uint32_t kTxCoeffPolarity = bit(25), kTxScalingModeShift = 18, kTxRtermShift = 3;
-inline constexpr uint32_t kTxSwingUpper = bit(15), kTxSwingLowerShift = 11, kTxRcompScalarMask = 0xff;
-inline constexpr uint32_t kTxNScalarShift = 24, kTxNScalarMask = 0x7fu << 24;
+// ---- Combo PHY: drivers/intel-common/combo_phy.h ----
 
 // ---- DDI, transcoder DDI function, DP transport (intel_display_regs.h:2479-2627, 2719-2726) ----
 constexpr uint32_t ddi_buf_ctl(uint32_t port) { return 0x64000 + port * 0x100; }
