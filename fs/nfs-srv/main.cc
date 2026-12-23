@@ -183,6 +183,7 @@ constexpr uint32_t kNfs4ErrPerm   = 1u;
 constexpr uint32_t kNfs4ErrAccess = 13u;
 constexpr uint32_t kNfs4ErrExist  = 17u;
 constexpr uint32_t kNfs4ErrDelay  = 10008u;
+constexpr uint32_t kNfs4ErrGrace  = 10013u;
 
 constexpr uint32_t kOpClose           = 4u;
 constexpr uint32_t kOpCommit          = 5u;
@@ -209,6 +210,7 @@ constexpr uint32_t kNf4Reg            = 1u;
 constexpr uint32_t kNf4Dir            = 2u;
 constexpr uint32_t kFattrTypeBit      = 1u << 1; // FATTR4_TYPE (1)
 constexpr uint32_t kFattrSizeBit      = 1u << 4; // FATTR4_SIZE (4)
+constexpr uint32_t kFattrRdattrErrorBit = 1u << 11; // FATTR4_RDATTR_ERROR (11): no failure of the whole READDIR
 constexpr uint32_t kFattrMtimeBit     = 1u << 21; // FATTR4_TIME_MODIFY (53)
 constexpr uint32_t kFattrModeBit      = 1u << 1; // word1 bit 1 = FATTR4_MODE (33)
 
@@ -710,10 +712,12 @@ struct NfsClient {
             else if (seq_st == kNfs4Ok) ++slot_seq;
         }
         if (cstatus != kNfs4Ok) last_err = "status", last_status = cstatus;
-        if (cstatus == kNfs4ErrDelay && delay_tries < 12) {
-            // Server busy (e.g. expiring this client's state from before a reboot): resend after 0.1 s .. 3.2 s.
+        if ((cstatus == kNfs4ErrDelay || cstatus == kNfs4ErrGrace) && delay_tries < 12) {
+            // Server busy (e.g. expiring this client's state from before a reboot) or restarted, when it opens
+            // no files at first: resend after 0.1 s .. 3.2 s.
             const uint32_t ms = 100u << (delay_tries < 5 ? delay_tries : 5u);
             ++delay_tries, ++delays;
+            usr::still_working(ring);
             usr::sleep_ms(ring, ms);
             restamp(enc, had_seq ? call_seq : kNoSeq);
             seq_pending = had_seq, seq_off = call_seq;
@@ -1262,14 +1266,11 @@ struct NfsClient {
         return dec.ok ? static_cast<int32_t>(wrote) : abi::kErrInval;
     }
 
-    size_t readdir_list(abi::IoRing& ring, const NfsFh& dir_fh, char* out, size_t cap) {
-        if (!mounted || cap == 0) return 0;
+    bool readdir_list(abi::IoRing& ring, const NfsFh& dir_fh, usr::DirText& out) {
+        if (!mounted) return false;
         uint64_t cookie = 0u;
         uint8_t cookieverf[8]{};
-        size_t pos = 0;
-        bool eof = false;
-
-        for (uint32_t page = 0; page < 16u && !eof && pos + 1 < cap; ++page) {
+        for (bool eof = false; !eof;) {
             XdrEnc enc = begin_compound(3u);
             put_sequence(enc);
             enc.put_u32(kOpPutFh);
@@ -1279,37 +1280,37 @@ struct NfsClient {
             enc.put_fixed(cookieverf, 8);
             enc.put_u32(1024u);         // dircount
             enc.put_u32(2048u);         // maxcount
-            enc.put_u32(0u);            // attr_request bitmap len = 0
+            enc.put_u32(1u);            // attr_request: one word
+            enc.put_u32(kFattrTypeBit | kFattrRdattrErrorBit);
 
             XdrDec dec(nullptr, 0);
             uint32_t cst = 1, nres = 0;
-            if (!call_compound(ring, enc, dec, &cst, &nres)) break;
-            if (!parse_sequence(dec) || cst != kNfs4Ok) break;
-            if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) break;
-            if (dec.get_u32() != kOpReadDir || dec.get_u32() != kNfs4Ok) break;
+            if (!call_compound(ring, enc, dec, &cst, &nres)) return false;
+            if (!parse_sequence(dec) || cst != kNfs4Ok) return false;
+            if (dec.get_u32() != kOpPutFh || dec.get_u32() != kNfs4Ok) return false;
+            if (dec.get_u32() != kOpReadDir || dec.get_u32() != kNfs4Ok) return false;
             dec.get_fixed(cookieverf, 8);
 
             bool got_entry = false;
             while (dec.ok && dec.get_u32() != 0u) {
                 cookie = dec.get_u64();
-                char name[128]{};
-                const uint32_t nlen = dec.get_opaque(name, sizeof(name) - 1);
-                // skip fattr4 (bitmap + opaque vals)
+                char name[abi::kNameMax];
+                const uint32_t nlen = dec.get_opaque(name, sizeof(name));
                 const uint32_t bmlen = dec.get_u32();
-                if (!dec.ok || bmlen > 16u) break;
-                for (uint32_t i = 0; i < bmlen && dec.ok; ++i) (void)dec.get_u32();
-                dec.get_opaque(nullptr, 0);
-                if (!dec.ok) break;
+                if (!dec.ok || bmlen > 16u) return false;
+                uint32_t attrs = 0;
+                for (uint32_t i = 0; i < bmlen && dec.ok; ++i) attrs |= dec.get_u32() & (i ? 0u : ~0u);
+                uint8_t type[4]{};
+                dec.get_opaque(type, sizeof(type));
+                const bool is_dir = (attrs & kFattrTypeBit) != 0 && abi::rd_be32(type) == kNf4Dir;
+                if (!dec.ok) return false;
                 got_entry = true;
-                const uint32_t copy_len = (nlen < sizeof(name) - 1) ? nlen : static_cast<uint32_t>(sizeof(name) - 1);
-                if (pos > 0 && pos + 1 < cap) out[pos++] = '\0';
-                for (uint32_t i = 0; i < copy_len && pos + 1 < cap; ++i) out[pos++] = name[i];
+                if (nlen <= sizeof(name)) out.add(name, nlen, is_dir); // no path can name a longer one
             }
-            if (!dec.ok) break;
-            eof = (dec.get_u32() != 0u) || !got_entry;
+            eof = dec.get_u32() != 0u;
+            if (!dec.ok || (!eof && !got_entry)) return false;
         }
-        out[pos] = '\0';
-        return pos;
+        return true;
     }
 
     bool mkdir_at(abi::IoRing& ring, const NfsFh& dir_fh, const char* name, size_t nlen) {
@@ -1601,7 +1602,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         !g_nfs.open_file(ring, dir_fh, leaf, leafl, msg.file_offset, fid, &f.fh, &f.sid)) {
                         f.used = false;
                         reply_status = g_nfs.last_status == kNfs4ErrExist ? abi::kErrExists
-                                     : g_nfs.last_status == kNfs4ErrPerm || g_nfs.last_status == kNfs4ErrAccess ? abi::kErrPerm : abi::kErrNoEnt;
+                                     : g_nfs.last_status == kNfs4ErrPerm || g_nfs.last_status == kNfs4ErrAccess ? abi::kErrPerm
+                                     : g_nfs.last_status == kNfs4ErrDelay || g_nfs.last_status == kNfs4ErrGrace ? abi::kErrBusy : abi::kErrNoEnt;
                     } else {
                         f.is_dir = false;
                         reply_status = static_cast<int32_t>(fid);
@@ -1619,15 +1621,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     const OpenFid& f = g_fids[fid - 1];
                     if (f.is_dir) {
-                        static char lbuf[2048];
-                        const size_t lpos = g_nfs.readdir_list(ring, f.fh, lbuf, sizeof(lbuf));
-                        size_t start = 0;
-                        const size_t n = usr::read_window(lpos, msg.file_offset, msg.len, &start);
-                        if (dst) {
-                            for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = lbuf[start + i];
-                            if (n < msg.len) dst[msg.shm_offset + n] = '\0';
-                        }
-                        reply_status = static_cast<int32_t>(n);
+                        reply_status = g_fids.read_dir(fid, msg.file_offset, dst + msg.shm_offset, msg.len, [&](usr::DirText& out) {
+                            return g_nfs.readdir_list(ring, f.fh, out) ? abi::kErrOk : abi::kErrIo;
+                        });
                     } else {
                         int32_t n = 0;
                         char* out = dst + msg.shm_offset;
