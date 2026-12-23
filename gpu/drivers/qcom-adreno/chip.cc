@@ -8,16 +8,16 @@ namespace fb::adreno {
 namespace {
 
 // Chip IDs, firmware names, GMEM sizes and GMU parameters: Linux drm/msm adreno/a7xx_catalog.c;
-// firmware files as linux-firmware ships them under qcom/.
+// firmware files as linux-firmware ships them under qcom/; CCU counts: freedreno_devices.py num_ccu.
 constexpr ChipInfo kChips[] = {
     {0x07030001u, "a730", Family::kGen1, "qcom/a730_sqe.fw", "qcom/gmu_gen70000.bin", 2u << 20, 0, 0x00020000u, false,
-     false, 1u << 3, 16500000u},
+     false, 1u << 3, 16500000u, 4},
     {0x43050a01u, "a740", Family::kGen2, "qcom/a740_sqe.fw", "qcom/gmu_gen70200.bin", 3u << 20, 0x07020100u,
-     0x00020202u, false, false, 1u << 3, 16500000u},
+     0x00020202u, false, false, 1u << 3, 16500000u, 6},
     {0x43050c01u, "x1-85", Family::kGen2, "qcom/gen70500_sqe.fw", "qcom/gen70500_gmu.bin", 3u << 20, 0x07050001u,
-     0x00020202u, true, false, 1u << 3, 16500000u},
+     0x00020202u, true, false, 1u << 3, 16500000u, 6},
     {0x43051401u, "a750", Family::kGen3, "qcom/gen70900_sqe.fw", "qcom/gmu_gen70900.bin", 3u << 20, 0x07090100u,
-     0x00020202u, true, true, 1u << 2, 10687500u},
+     0x00020202u, true, true, 1u << 2, 10687500u, 6},
 };
 
 bool starts_with(const char* s, size_t len, const char* p, size_t& pos) {

@@ -120,4 +120,18 @@ Info info(abi::PipeFmt f) {
     }
 }
 
+IntInfo int_info(abi::PipeFmt f) {
+    using P = abi::PipeFmt;
+    switch (f) {
+        case P::kR8Uint: case P::kR8G8Uint: case P::kR8G8B8A8Uint: case P::kS8Uint: return {8, false, 8};
+        case P::kR8Sint: case P::kR8G8Sint: case P::kR8G8B8A8Sint: return {8, true, 8};
+        case P::kR16Uint: case P::kR16G16Uint: case P::kR16G16B16A16Uint: return {16, false, 16};
+        case P::kR16Sint: case P::kR16G16Sint: case P::kR16G16B16A16Sint: return {16, true, 16};
+        case P::kR32Uint: case P::kR32G32Uint: case P::kR32G32B32Uint: case P::kR32G32B32A32Uint: return {32, false, 32};
+        case P::kR32Sint: case P::kR32G32Sint: case P::kR32G32B32Sint: case P::kR32G32B32A32Sint: return {32, true, 32};
+        case P::kR10G10B10A2Uint: return {10, false, 2};
+        default: return {};
+    }
+}
+
 } // namespace fb::adreno::fmt

@@ -14,6 +14,7 @@
 #include "drivers/qcom-adreno/gpu.h"
 #include "drivers/qcom-adreno/border.h"
 #include "drivers/qcom-adreno/cs.h"
+#include "drivers/qcom-adreno/rt.h"
 #include "drivers/qcom-adreno/desc.h"
 #include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/hfi.h"
@@ -1693,6 +1694,155 @@ static void test_border() {
     CHECK(!border::entry(e, P::kB2G3R3Unorm, st));
 }
 
+// ---- render targets ----
+
+static void test_rt() {
+    using namespace reg;
+    using P = abi::PipeFmt;
+    const ChipInfo* a730 = find_chip(0x07030001);
+    const ChipInfo* a740 = find_chip(0x43050a01);
+    const ChipInfo* a750 = find_chip(0x43051401);
+    CHECK(a730 && a740 && a750);
+    if (!a730 || !a740 || !a750) return;
+
+    layout::Layout c0, c2, zs, s8;
+    layout::Desc ld;
+    ld.width = 256, ld.height = 128, ld.layers = 4;
+    CHECK(layout::compute(ld, c0));
+    ld = layout::Desc{};
+    ld.width = 300, ld.height = 128, ld.tile = layout::Tile::kLinear, ld.ubwc = false;
+    CHECK(layout::compute(ld, c2));
+    ld = layout::Desc{};
+    ld.width = 256, ld.height = 128, ld.layers = 2, ld.depth_stencil = true;
+    CHECK(layout::compute(ld, zs));
+    rt::Framebuffer fb;
+    fb.width = 256, fb.height = 128;
+    fb.color[0] = {&c0, 0x10000000, P::kR8G8B8A8Srgb, 0, 1, 3};
+    fb.color[2] = {&c2, 0x20000000, P::kR32Uint, 0, 0, 1};
+    fb.zs = {&zs, 0x30000000, P::kZ24UnormS8Uint, 0, 0, 2};
+    usr::Vec<uint32_t> ib;
+    CHECK(rt::begin_sysmem(ib, *a740, fb));
+    Regs r;
+    CHECK(r.parse(ib));
+    CHECK(!r.ops.empty() && r.ops.front() == pm4::kSetMarker);
+    CHECK_EQ(r.at(kGrasScWindowScissorBr), 255u | 127u << 16);
+    CHECK_EQ(r.at(kGrasA2dScissorBr), 255u | 127u << 16);
+    CHECK_EQ(r.at(kRbBufferCntl), 0x3ffu);
+    CHECK_EQ(r.at(kGrasScBinCntl), 0u);
+    const uint32_t m0 = kRbMrt, m2 = kRbMrt + 2 * kRbMrtStride;
+    CHECK_EQ(r.at(m0 + kRbMrtBufInfo), 0x30u | 3u << 8 | kMrtBufLossless);
+    CHECK_EQ(r.at(m0 + kRbMrtPitch), c0.levels[0].pitch >> 6);
+    CHECK_EQ(r.at(m0 + kRbMrtArrayPitch), uint32_t(c0.layer_stride >> 6));
+    CHECK_EQ(r.at(m0 + kRbMrtBase), uint32_t(0x10000000 + c0.surface_offset(0, 1)));
+    CHECK_EQ(r.at(kRbColorFlagBuffer), uint32_t(0x10000000 + c0.meta_offset(0, 1)));
+    CHECK_EQ(r.at(kRbColorFlagBuffer + 2), c0.levels[0].meta_pitch >> 6 | uint32_t(c0.meta_layer_stride >> 9) << 11);
+    CHECK_EQ(r.at(kSpPsMrt), 0x30u);
+    CHECK_EQ(r.at(m2 + kRbMrtBufInfo), 0x4bu | uint32_t(fmt::Swap::kWzyx) << 13);
+    CHECK_EQ(r.at(m2 + kRbMrtPitch), c2.levels[0].pitch >> 6);
+    CHECK_EQ(r.at(m2 + kRbMrtBase), 0x20000000u);
+    CHECK_EQ(r.at(kSpPsMrt + 2), 0x4bu | kPsMrtUint);
+    CHECK_EQ(r.at(kRbColorFlagBuffer + 2 * 3 + 2), 0u);
+    CHECK_EQ(r.at(kRbMrt + kRbMrtStride + kRbMrtBufInfo), 0xdeadbeefu); // unbound slots stay untouched
+    CHECK_EQ(r.at(kRbSrgbCntl), 1u);
+    CHECK_EQ(r.at(kSpSrgbCntl), 1u);
+    CHECK_EQ(r.at(kGrasLrzMrtBufferInfo0), 0x30u);
+    CHECK_EQ(r.at(kRbDepthBufferInfo), kDepth6_24_8 | 3u << 5 | kDepthBufLossless);
+    CHECK_EQ(r.at(kGrasSuDepthBufferInfo), kDepth6_24_8);
+    CHECK_EQ(r.at(kRbDepthBufferPitch), zs.levels[0].pitch >> 6);
+    CHECK_EQ(r.at(kRbDepthBufferBase), uint32_t(0x30000000 + zs.surface_offset(0, 0))); // flags first
+    CHECK_EQ(r.at(kRbDepthFlagBufferBase), uint32_t(0x30000000 + zs.meta_offset(0, 0)));
+    CHECK_EQ(r.at(kRbStencilBufferInfo), 0u);
+    CHECK_EQ(r.at(kGrasClArraySize), 0u); // the shortest: one layer of colour target 2
+    CHECK_EQ(r.at(kRbDestMsaaCntl), kMsaaDisable);
+    CHECK_EQ(r.at(kRbResolveGmemBufferInfo), 0u);
+    // Sysmem CCU split: depth caches first, then colour (6 CCUs: 1.5 MiB)
+    CHECK_EQ(r.at(kRbCcuCacheCntl), 0x180000u << 11);
+    CHECK_EQ(r.at(kVpcAttrBufGmemSize), 0xdeadbeefu);
+
+    // Layered: the smallest layer count of the bound targets
+    fb.color[2] = {};
+    ib = usr::Vec<uint32_t>{};
+    CHECK(rt::begin_sysmem(ib, *a740, fb));
+    Regs r2;
+    CHECK(r2.parse(ib));
+    CHECK_EQ(r2.at(kGrasClArraySize), 1u);
+
+    // a730: 4 CCUs; a750: the vertex attribute buffer behind the colour caches
+    ib = usr::Vec<uint32_t>{};
+    CHECK(rt::begin_sysmem(ib, *a730, fb));
+    Regs r3;
+    CHECK(r3.parse(ib));
+    CHECK_EQ(r3.at(kRbCcuCacheCntl), 0x100000u << 11);
+    const rt::Ccu cc = rt::sysmem_ccu(*a750);
+    CHECK_EQ(cc.color_offset, 0x180000u);
+    CHECK_EQ(cc.attr_offset, 0x1e0000u);
+    CHECK_EQ(cc.attr_size, 0x20000u);
+    ib = usr::Vec<uint32_t>{};
+    CHECK(rt::begin_sysmem(ib, *a750, fb));
+    Regs r4;
+    CHECK(r4.parse(ib));
+    CHECK_EQ(r4.at(kVpcAttrBufGmemBase), 0x1e0000u);
+    CHECK_EQ(r4.at(kPcAttrBufGmemSize), 0x20000u);
+
+    // Stencil only
+    ld = layout::Desc{};
+    ld.width = 256, ld.height = 128, ld.cpp = 1, ld.depth_stencil = true, ld.ubwc = false;
+    CHECK(layout::compute(ld, s8));
+    rt::Framebuffer sf;
+    sf.width = 200, sf.height = 100;
+    sf.zs = {&s8, 0x40000000, P::kS8Uint, 0, 0, 1};
+    ib = usr::Vec<uint32_t>{};
+    CHECK(rt::begin_sysmem(ib, *a740, sf));
+    Regs r5;
+    CHECK(r5.parse(ib));
+    CHECK_EQ(r5.at(kRbDepthBufferInfo), kDepth6_32 | 3u << 5);
+    CHECK_EQ(r5.at(kRbDepthBufferBase), 0u);
+    CHECK_EQ(r5.at(kRbStencilBufferInfo), kStencilBufSeparate | 3u << 2);
+    CHECK_EQ(r5.at(kRbStencilBufferPitch), s8.levels[0].pitch >> 6);
+    CHECK_EQ(r5.at(kRbStencilBufferBase), 0x40000000u);
+    CHECK_EQ(r5.at(kGrasLrzMrtBufferInfo0), 0u);
+    CHECK_EQ(r5.at(kGrasClArraySize), 0u);
+
+    // MSAA
+    layout::Layout ms;
+    ld = layout::Desc{};
+    ld.width = 64, ld.height = 64, ld.samples = 4;
+    CHECK(layout::compute(ld, ms));
+    rt::Framebuffer mf;
+    mf.width = mf.height = 64, mf.samples = 4;
+    mf.color[0] = {&ms, 0x50000000, P::kR8G8B8A8Unorm, 0, 0, 1};
+    ib = usr::Vec<uint32_t>{};
+    CHECK(rt::begin_sysmem(ib, *a740, mf));
+    Regs r6;
+    CHECK(r6.parse(ib));
+    CHECK_EQ(r6.at(kTpl1RasMsaaCntl), 2u);
+    CHECK_EQ(r6.at(kGrasScDestMsaaCntl), 2u);
+    CHECK_EQ(r6.at(kRbResolveGmemBufferInfo), 2u << 3);
+    CHECK_EQ(r6.at(kRbDepthBufferInfo), kDepth6None);
+
+    // Refused framebuffers leave the IB unchanged
+    auto refused = [&](auto change) {
+        rt::Framebuffer f = fb;
+        change(f);
+        usr::Vec<uint32_t> v;
+        CHECK(v.push(0x12345678u));
+        const bool ok = rt::begin_sysmem(v, *a740, f);
+        return !ok && v.size() == 1 && v[0] == 0x12345678u;
+    };
+    CHECK(refused([](rt::Framebuffer& f) { f.width = 0; }));
+    CHECK(refused([](rt::Framebuffer& f) { f.height = rt::kMaxSize + 1; }));
+    CHECK(refused([](rt::Framebuffer& f) { f.width = 257; }));                // larger than the targets
+    CHECK(refused([](rt::Framebuffer& f) { f.samples = 3; }));
+    CHECK(refused([](rt::Framebuffer& f) { f.samples = 4; }));                // targets are single sampled
+    CHECK(refused([](rt::Framebuffer& f) { f.color[0].format = P::kBc1Unorm; })); // no render target format
+    CHECK(refused([](rt::Framebuffer& f) { f.color[0].format = P::kR16Float; })); // other block size
+    CHECK(refused([](rt::Framebuffer& f) { f.color[0].layer = 3; }));            // past the last layer
+    CHECK(refused([](rt::Framebuffer& f) { f.color[0].level = 1; }));
+    CHECK(refused([](rt::Framebuffer& f) { f.color[0].iova += 32; }));
+    CHECK(refused([](rt::Framebuffer& f) { f.zs.format = P::kR8G8B8A8Unorm; }));
+    CHECK(refused([](rt::Framebuffer& f) { f.zs.format = P::kZ32Float; f.zs.layers = 0; }));
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -1707,6 +1857,7 @@ int main() {
     test_cs();
     test_desc();
     test_border();
+    test_rt();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -285,4 +285,83 @@ constexpr uint32_t kBindlessDesc64B = 3;
 // Register id fields that name no register (ir3 regid(63, 0))
 constexpr uint32_t kInvalidRegId = 0xfc;
 
+// Render targets and the sysmem pass (a6xx.xml, A7XX variants)
+constexpr uint32_t kGrasClArraySize = 0x8004;
+constexpr uint32_t kGrasLrzCbCntl = 0x8007;
+constexpr uint32_t kGrasSuDepthBufferInfo = 0x8098;
+constexpr uint32_t kGrasScBinCntl = 0x80a1;
+constexpr uint32_t kGrasScRasMsaaCntl = 0x80a2;
+constexpr uint32_t kGrasScDestMsaaCntl = 0x80a3;
+constexpr uint32_t kGrasScWindowScissorTl = 0x80f0;
+constexpr uint32_t kGrasScWindowScissorBr = 0x80f1;
+constexpr uint32_t kGrasLrzMrtBufferInfo0 = 0x8102;
+constexpr uint32_t kGrasModeCntl = 0x8110;
+constexpr uint32_t kGrasSuRenderCntl = 0x8116;
+constexpr uint32_t kGrasA2dScissorTl = 0x840a;
+constexpr uint32_t kGrasA2dScissorBr = 0x840b;
+constexpr uint32_t kRbCntl = 0x8800;
+constexpr uint32_t kRbRenderCntl = 0x8801;
+constexpr uint32_t kRbRasMsaaCntl = 0x8802;
+constexpr uint32_t kRbDestMsaaCntl = 0x8803;
+constexpr uint32_t kRbSrgbCntl = 0x880f;
+constexpr uint32_t kRbBufferCntl = 0x8812;
+constexpr uint32_t kRbMrt = 0x8820; // 8 targets, stride 8
+constexpr uint32_t kRbMrtStride = 8;
+constexpr uint32_t kRbMrtControl = 0, kRbMrtBlendControl = 1, kRbMrtBufInfo = 2, kRbMrtPitch = 3, kRbMrtArrayPitch = 4,
+                   kRbMrtBase = 5, kRbMrtBaseGmem = 7;
+constexpr uint32_t kRbDepthBufferInfo = 0x8872;
+constexpr uint32_t kRbDepthBufferPitch = 0x8873;
+constexpr uint32_t kRbDepthBufferArrayPitch = 0x8874;
+constexpr uint32_t kRbDepthBufferBase = 0x8875; // 64 bit
+constexpr uint32_t kRbDepthGmemBase = 0x8877;
+constexpr uint32_t kRbStencilBufferInfo = 0x8881;
+constexpr uint32_t kRbStencilBufferPitch = 0x8882;
+constexpr uint32_t kRbStencilBufferArrayPitch = 0x8883;
+constexpr uint32_t kRbStencilBufferBase = 0x8884; // 64 bit
+constexpr uint32_t kRbStencilGmemBase = 0x8886;
+constexpr uint32_t kRbWindowOffset = 0x8890;
+constexpr uint32_t kRbResolveCntl3 = 0x88d3;
+constexpr uint32_t kRbResolveWindowOffset = 0x88d4;
+constexpr uint32_t kRbResolveGmemBufferInfo = 0x88d5;
+constexpr uint32_t kRbClearTarget = 0x88e4;
+constexpr uint32_t kRbCcuCacheCntl = 0x88e5;
+constexpr uint32_t kRbDepthFlagBufferBase = 0x8900; // 64 bit
+constexpr uint32_t kRbDepthFlagBufferPitch = 0x8902;
+constexpr uint32_t kRbColorFlagBuffer = 0x8903; // 8 targets, stride 3: address (64 bit), pitch
+constexpr uint32_t kRbColorFlagBufferStride = 3;
+constexpr uint32_t kVpcSoOverride = 0x9306;
+constexpr uint32_t kVpcAttrBufGmemSize = 0x9308;
+constexpr uint32_t kVpcAttrBufGmemBase = 0x9309;
+constexpr uint32_t kPcAttrBufGmemSize = 0x9b09;
+constexpr uint32_t kVfdRenderMode = 0xa007;
+constexpr uint32_t kSpSrgbCntl = 0xa98a;
+constexpr uint32_t kSpPsMrt = 0xa996; // 8 targets
+constexpr uint32_t kSpWindowOffset = 0xab21;
+constexpr uint32_t kTpl1A2dWindowOffset = 0xb2d1;
+constexpr uint32_t kTpl1RasMsaaCntl = 0xb300;
+constexpr uint32_t kTpl1DestMsaaCntl = 0xb301;
+constexpr uint32_t kTpl1WindowOffset = 0xb307;
+// RB_MRT_BUF_INFO
+constexpr uint32_t kMrtBufTileShift = 8, kMrtBufLossless = 1u << 11, kMrtBufSwapShift = 13;
+// SP_PS_MRT_REG
+constexpr uint32_t kPsMrtSint = 1u << 8, kPsMrtUint = 1u << 9;
+// RB_DEPTH_BUFFER_INFO: DEPTH6 format in bits 0..2
+constexpr uint32_t kDepth6None = 0, kDepth6_16 = 1, kDepth6_24_8 = 2, kDepth6_32 = 4;
+constexpr uint32_t kDepthBufTileShift = 5, kDepthBufLossless = 1u << 7;
+// RB_STENCIL_BUFFER_INFO
+constexpr uint32_t kStencilBufSeparate = 1u << 0, kStencilBufTileShift = 2;
+// RB_*_FLAG_BUFFER_PITCH: pitch in 64 byte units, array pitch in bits 11 and up
+constexpr uint32_t kFlagArrayPitchShift = 11;
+// a3xx_msaa_samples in bits 0..1, *_DEST_MSAA_CNTL MSAA_DISABLE
+constexpr uint32_t kMsaaDisable = 1u << 2;
+constexpr uint32_t kResolveGmemSamplesShift = 3;
+// GRAS_SC_BIN_CNTL / RB_CNTL: LRZ_FEEDBACK_ZMODE_MASK
+constexpr uint32_t kBinCntlLrzFeedbackShift = 24;
+// RB_BUFFER_CNTL: depth, stencil and the 8 colour targets in system memory
+constexpr uint32_t kBufferCntlAllSysmem = 0x3ff;
+// RB_CCU_CACHE_CNTL: GMEM offset bits 12..20 of depth in bits 12..20 and of colour in 23..31, bit 21 in 0 and 2
+constexpr uint32_t kCcuDepthOffsetHiShift = 0, kCcuColorOffsetHiShift = 2, kCcuDepthSizeShift = 10,
+                   kCcuColorSizeShift = 21, kCcuColorOffsetShift = 11;
+constexpr uint32_t kCcuOffsetLowMask = 0x1ff000;
+
 } // namespace fb::adreno::reg

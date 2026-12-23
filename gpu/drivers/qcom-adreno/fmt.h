@@ -32,4 +32,12 @@ struct Info {
 // Unknown and unsupported formats return an Info with cpp 0
 Info info(abi::PipeFmt f);
 
+// Pure integer formats: bits per channel (alpha separately) and signedness; bits 0 for all other formats
+struct IntInfo {
+    uint8_t bits = 0;
+    bool sint = false;
+    uint8_t alpha_bits = 0;
+};
+IntInfo int_info(abi::PipeFmt f);
+
 } // namespace fb::adreno::fmt

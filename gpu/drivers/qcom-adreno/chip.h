@@ -25,6 +25,7 @@ struct ChipInfo {
     bool secure_init;     // needs the SCM GPU init call (or a writable fuse register) before the GMU boots
     uint32_t acv_perfmode;      // ACV BCM perf mode bit the GMU votes above acv_perfmode_kbps
     uint32_t acv_perfmode_kbps;
+    uint32_t num_ccu;           // colour/depth cache units, each with its share of GMEM in sysmem rendering
 };
 
 // Bus widths of the bandwidth BCMs the GMU votes on (a7xx_catalog.c .bcms: SH0 16, MC0 4, ACV fixed)

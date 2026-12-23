@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 
+#include "common/vec.h"
+
 // Packet layout after freedreno's adreno_pm4.xml and Linux adreno_gpu.h (PKT4/PKT7): both carry an odd parity bit
 // for the count and for the register or opcode field.
 namespace fb::adreno::pm4 {
@@ -56,6 +58,9 @@ enum Op : uint8_t {
     kWhereAmI = 0x62,
     kSetMode = 0x63,
     kSetMarker = 0x65,
+    kSkipIb2EnableGlobal = 0x1d,
+    kSkipIb2EnableLocal = 0x23,
+    kSetVisibilityOverride = 0x64,
     kSetSecureMode = 0x66,
     kContextSwitchYield = 0x6b,
 };
@@ -110,7 +115,21 @@ constexpr uint32_t load_state6(uint32_t dst_off, StateType t, StateSrc src, Stat
 }
 
 // CP_SET_MARKER render modes (a6xx_marker)
+constexpr uint32_t kRmDirectRender = 1;
 constexpr uint32_t kRmCompute = 8;
+
+// Appends packets to an IB; ok turns false at the first failed allocation
+struct Writer {
+    usr::Vec<uint32_t>& v;
+    bool ok = true;
+    void put(uint32_t w) { ok = ok && v.push(w); }
+    void reg(uint32_t r, uint32_t val) { put(type4(r, 1)), put(val); }
+    void reg64(uint32_t r, uint64_t val) {
+        put(type4(r, 2)), put(static_cast<uint32_t>(val)), put(static_cast<uint32_t>(val >> 32));
+    }
+    void pkt(uint32_t op, uint32_t n) { put(type7(op, n)); }
+    void event(uint32_t ev) { pkt(kEventWrite7, 1), put(ev); }
+};
 
 // Decoded header, for checks of command streams and hang reports
 struct Header {

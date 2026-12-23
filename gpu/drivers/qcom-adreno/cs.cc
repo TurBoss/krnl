@@ -13,18 +13,6 @@ namespace fb::adreno::cs {
 
 namespace {
 
-struct Out {
-    usr::Vec<uint32_t>& v;
-    bool ok = true;
-    void put(uint32_t w) { ok = ok && v.push(w); }
-    void reg(uint32_t r, uint32_t val) { put(pm4::type4(r, 1)), put(val); }
-    void reg64(uint32_t r, uint64_t val) {
-        put(pm4::type4(r, 2)), put(static_cast<uint32_t>(val)), put(static_cast<uint32_t>(val >> 32));
-    }
-    void pkt(uint32_t op, uint32_t n) { put(pm4::type7(op, n)); }
-    void event(uint32_t ev) { pkt(pm4::kEventWrite7, 1), put(ev); }
-};
-
 // Work group tiles: taller tiles for heights that are not multiples of 8
 uint32_t wg_tile_height(uint32_t ly) { return ly % 8 == 0 ? 3 : ly % 4 == 0 ? 5 : ly % 2 == 0 ? 9 : 17; }
 
@@ -56,7 +44,7 @@ bool valid(const Program& p, const Dispatch& d) {
 bool emit(usr::Vec<uint32_t>& ib, const Program& p, const Dispatch& d) {
     if (!valid(p, d)) return false;
     const size_t start = ib.size();
-    Out o{ib};
+    pm4::Writer o{ib};
     using namespace reg;
 
     o.pkt(pm4::kSetMarker, 1), o.put(pm4::kRmCompute);

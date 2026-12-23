@@ -23,26 +23,6 @@ uint32_t get32(const uint8_t* p, uint32_t off) {
 float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 int64_t clampi(int64_t v, int64_t lo, int64_t hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-// Integer formats: bits per channel and signedness, 0 for float and normalized formats
-struct IntInfo {
-    uint8_t bits = 0;
-    bool sint = false;
-    uint8_t alpha_bits = 0;
-};
-IntInfo int_info(abi::PipeFmt f) {
-    using P = abi::PipeFmt;
-    switch (f) {
-        case P::kR8Uint: case P::kR8G8Uint: case P::kR8G8B8A8Uint: case P::kS8Uint: return {8, false, 8};
-        case P::kR8Sint: case P::kR8G8Sint: case P::kR8G8B8A8Sint: return {8, true, 8};
-        case P::kR16Uint: case P::kR16G16Uint: case P::kR16G16B16A16Uint: return {16, false, 16};
-        case P::kR16Sint: case P::kR16G16Sint: case P::kR16G16B16A16Sint: return {16, true, 16};
-        case P::kR32Uint: case P::kR32G32Uint: case P::kR32G32B32Uint: case P::kR32G32B32A32Uint: return {32, false, 32};
-        case P::kR32Sint: case P::kR32G32Sint: case P::kR32G32B32Sint: case P::kR32G32B32A32Sint: return {32, true, 32};
-        case P::kR10G10B10A2Uint: return {10, false, 2};
-        default: return {};
-    }
-}
-
 } // namespace
 
 uint16_t float_to_half(float f) {
@@ -72,7 +52,7 @@ bool entry(uint8_t out[kEntryBytes], abi::PipeFmt format, const uint32_t color[4
     const fmt::Info fi = fmt::info(format);
     if (!fi.cpp) return false;
     for (uint32_t i = 0; i < kEntryBytes; ++i) out[i] = 0;
-    const IntInfo ii = int_info(format);
+    const fmt::IntInfo ii = fmt::int_info(format);
     // The stencil view samples X of an XYZW 8 bit format: its value goes there
     const bool stencil = format == abi::PipeFmt::kS8Uint;
     for (uint32_t j = 0; j < 4; ++j) {
