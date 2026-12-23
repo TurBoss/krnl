@@ -7,6 +7,7 @@
 
 #include "gt.h"
 #include "regs.h"
+#include "xe_tables.h"
 #include "drivers/intel-common/devid.h"
 
 namespace fb::xe {
@@ -47,7 +48,7 @@ bool mtl_identify(Device& d) {
     const uint32_t media = d.rd(kMediaGsi + kGmdId), disp = d.rd(kGmdIdDisplay);
     d.media = media && media != ~0u ? ip_of(media) : 0;
     d.disp_ip = disp && disp != ~0u ? ip_of(disp) : 0;
-    d.uc_mocs = 9;
+    d.uc_mocs = tables::kMtlMocsUc;
     d.log("mtl: graphics IP ", d.gfx, " media IP ", d.media);
     d.log("mtl: display IP ", d.disp_ip);
     return true;
@@ -96,47 +97,36 @@ bool mtl_mem_init(Device& d) {
     return true;
 }
 
-// PAT 0-4 (xelpg_setup_private_ppat(), intel_gtt.c:521-538): L4 policy in bits 3:2 (0 WB, 1 WT, 3 UC), coherency in
-// bits 1:0 (2 one way, 3 two way). The PTEs use 2 for LMEMBAR and 3 for snooped system pages; the others stay at their
-// hardware default. MCR registers of the render GT.
+// PAT (xelpg_setup_private_ppat()): the PTEs use 2 for LMEMBAR and 3 for snooped system pages. MCR registers.
 bool mtl_pat(Device& d) {
     constexpr uint32_t kPatIndex = 0x4800;
-    static constexpr uint32_t kPat[] = {0u << 2, 1u << 2, 3u << 2, 0u << 2 | 2, 0u << 2 | 3};
     bool ok = true;
-    for (uint32_t i = 0; i < sizeof(kPat) / sizeof(kPat[0]); ++i) {
-        mcr_multicast_write(d, kPatIndex + 4 * i, kPat[i]);
-        if (mcr_multicast_read(d, kPatIndex + 4 * i) != kPat[i]) ok = false;
+    for (uint32_t i = 0; i < sizeof(tables::kMtlPat) / sizeof(tables::kMtlPat[0]); ++i) {
+        mcr_multicast_write(d, kPatIndex + 4 * i, tables::kMtlPat[i]);
+        if (mcr_multicast_read(d, kPatIndex + 4 * i) != tables::kMtlPat[i]) ok = false;
     }
     if (!ok) d.log("gt: PAT readback mismatch");
     return ok;
 }
 
-// MOCS 0-9 (mtl_mocs_table, intel_mocs.c:382-422): GLOBAL_MOCS with IG_PAT (bit 8) and L4 uncached (bits 3:2 = 3),
-// LNCFCMOCS (MCR from 12.55 on) with L3 lookup (bit 7), global GO at memory (bit 6), L3 cacheability (bits 5:4,
-// 1 UC, 3 WB); unused entries take entry 1. Entry 9 is uncached with GO at memory, as the copy engine wants
-// (ACM vol 2a XY_FAST_COLOR_BLT "Destination MOCS value").
+// GLOBAL_MOCS and LNCFCMOCS (MCR from 12.55 on) from mtl_mocs_table; unused entries take the unused index.
 bool mtl_mocs(Device& d) {
-    constexpr uint32_t kGlobalMocs = 0x4000, kLncfMocs = 0xb020, kEntries = 16;
-    constexpr uint32_t kIgPat = 1u << 8, kL4Uc = 3u << 2, kLkup = 1u << 7, kGoMem = 1u << 6, kL3Uc = 1u << 4, kL3Wb = 3u << 4;
-    struct Mocs {
-        uint32_t global, l3;
+    constexpr uint32_t kGlobalMocs = 0x4000, kLncfMocs = 0xb020;
+    auto at = [](uint32_t i) {
+        const tables::MocsEntry* unused = nullptr;
+        for (const tables::MocsEntry& e : tables::kMtlMocs) {
+            if (e.index == i) return e;
+            if (e.index == tables::kMtlMocsUnused) unused = &e;
+        }
+        return *unused;
     };
-    static constexpr Mocs kMocs[] = {
-        {0, kLkup | kL3Wb},                   {kIgPat, kLkup | kL3Wb},
-        {kIgPat, kLkup | kL3Uc},              {kIgPat | kL4Uc, kLkup | kL3Uc},
-        {kIgPat, kLkup | kGoMem | kL3Uc},     {kIgPat | kL4Uc, kLkup | kGoMem | kL3Uc},
-        {kIgPat, kL3Uc},                      {kIgPat | kL4Uc, kL3Uc},
-        {kIgPat, kGoMem | kL3Uc},             {kIgPat | kL4Uc, kGoMem | kL3Uc},
-    };
-    constexpr uint32_t kN = sizeof(kMocs) / sizeof(kMocs[0]);
-    auto at = [](uint32_t i) { return kMocs[i < kN ? i : 1]; };
     bool ok = true;
-    for (uint32_t i = 0; i < kEntries; ++i) {
-        d.wr(kGlobalMocs + 4 * i, at(i).global);
-        ok = ok && d.rd(kGlobalMocs + 4 * i) == at(i).global;
+    for (uint32_t i = 0; i < tables::kMtlMocsEntries; ++i) {
+        d.wr(kGlobalMocs + 4 * i, at(i).control);
+        ok = ok && d.rd(kGlobalMocs + 4 * i) == at(i).control;
     }
-    for (uint32_t i = 0; i < kEntries / 2; ++i) {
-        const uint32_t v = at(2 * i + 1).l3 << 16 | at(2 * i).l3;
+    for (uint32_t i = 0; i < tables::kMtlMocsEntries / 2; ++i) {
+        const uint32_t v = at(2 * i + 1).l3cc << 16 | at(2 * i).l3cc;
         mcr_multicast_write(d, kLncfMocs + 4 * i, v);
         ok = ok && mcr_multicast_read(d, kLncfMocs + 4 * i) == v;
     }

@@ -913,7 +913,8 @@ and writes `xe_tables.h`, which records its source file:line and the Intel MIT n
 
 - forcewake ranges;
 - shadowed registers;
-- DG1 MOCS;
+- DG1 MOCS, MTL MOCS (`mtl_mocs_table` with the `get_mocs_settings` entry count, uncached and unused
+  indices) and MTL PAT (`xelpg_setup_private_ppat`);
 - combo PHY buffer translations;
 - CDCLK table;
 - DP combo PLL tables;
@@ -1054,11 +1055,12 @@ the notes say.
   index 3.
   Open: with a small BIOS DSM (64 MiB is common), the pool is a few tens of MiB. A pool of system pages
   (the Gen12 region model, with a cached CPU mapping instead of an aperture) is the follow-up.
-- **PAT.** Entries 0 to 4 follow Linux `xelpg_setup_private_ppat`: 0 WB, 1 WT, 2 UC, 3 WB 1-way coherent,
+- **PAT.** Entries 0 to 4 are generated from Linux `xelpg_setup_private_ppat`: 0 WB, 1 WT, 2 UC, 3 WB 1-way coherent,
   4 WB 2-way coherent. They are MCR registers at `0x4800`, written under `STEER_SEMAPHORE` (`0xfd0`) with
   multicast `0xfd4` bit 31. ACM names these registers differently, so this is unverified.
   Stolen pages use index 2 in the GGTT (bit 53) and in the PPGTT (bit 4). System pages use index 3 (bits 3 and 4).
-- **MOCS.** The table follows Linux `mtl_mocs_table`; unused entries take entry 1. `LNCFCMOCS` is MCR.
+- **MOCS.** The table is generated from Linux `mtl_mocs_table`. Unused entries (10 to 13) take entry 1,
+  14 is display (L4 WT) and 15 CCS. `LNCFCMOCS` is MCR.
   The uncached entry is 9 (`Device::uc_mocs`), used by `CMD_CCTL`, `BLIT_CCTL` and the blitter commands.
   The ACM blitter wants an uncached MOCS with GO at memory for destinations (vol 2a `XY_FAST_COLOR_BLT`).
 - **Execlists, no GuC.** ACM vol 8 documents execlist submission. The Xe-HP descriptor carries the SW context ID

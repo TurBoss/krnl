@@ -6,6 +6,9 @@
 //   drivers/gpu/drm/i915/intel_uncore.c:1361 __gen12_fw_ranges
 //   drivers/gpu/drm/i915/intel_uncore.c:1053 gen12_shadowed_regs
 //   drivers/gpu/drm/i915/gt/intel_mocs.c:318 dg1_mocs_table
+//   drivers/gpu/drm/i915/gt/intel_mocs.c:382 mtl_mocs_table
+//   drivers/gpu/drm/i915/gt/intel_mocs.c:462 get_mocs_settings
+//   drivers/gpu/drm/i915/gt/intel_gtt.c:521 xelpg_setup_private_ppat
 //   drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c:462 _icl_combo_phy_trans_hdmi
 //   drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c:555 _dg1_combo_phy_trans_dp_rbr_hbr
 //   drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c:574 _dg1_combo_phy_trans_dp_hbr2_hbr3
@@ -167,6 +170,26 @@ inline constexpr MocsEntry kDg1Mocs[] = {
     {62, 0x00000000, 0x0010},
     {63, 0x00000000, 0x0010},
 };
+
+// MTL MOCS entries {index, GLOBAL_MOCS, LNCFCMOCS half} (mtl_mocs_table).
+inline constexpr MocsEntry kMtlMocs[] = {
+    {0, 0x00000000, 0x00b0},
+    {1, 0x00000100, 0x00b0},
+    {2, 0x00000100, 0x0090},
+    {3, 0x0000010c, 0x0090},
+    {4, 0x00000100, 0x00d0},
+    {5, 0x0000010c, 0x00d0},
+    {6, 0x00000100, 0x0010},
+    {7, 0x0000010c, 0x0010},
+    {8, 0x00000100, 0x0050},
+    {9, 0x0000010c, 0x0050},
+    {14, 0x00000104, 0x00b0},
+    {15, 0x00000100, 0x0050},
+};
+inline constexpr uint32_t kMtlMocsEntries = 16, kMtlMocsUc = 9, kMtlMocsUnused = 1;
+
+// MTL PAT entries 0.. (xelpg_setup_private_ppat); the rest stay at the hardware default.
+inline constexpr uint32_t kMtlPat[] = {0x00, 0x04, 0x0c, 0x02, 0x03};
 
 // Combo PHY HDMI levels, used by DG1 (_icl_combo_phy_trans_hdmi).
 inline constexpr ComboBufTrans kHdmiTrans[] = {
