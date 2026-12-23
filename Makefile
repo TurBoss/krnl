@@ -2685,7 +2685,7 @@ QCOM_ADRENO_OBJS := $(patsubst %,$(USER_DIR)/fb_qcom_adreno_%.o,$(QCOM_ADRENO_SR
 BCM_V3D_OBJS := $(patsubst %,$(USER_DIR)/fb_bcm_v3d_%.o,driver device mem job selftest arena batch pipe texture state cl_decode qpu tiling \
 	draw clear blit query cg_isel cg_ra cg_sched)
 NVIDIA_TEGRA_SRCS := driver core_krnl mem_krnl accel2d soc mmu host1x device gr2d dc hdmi ddc disp_clk \
-	gr3d_tex gr3d_job gr3d_prog gr3d_draw gr3d_pipe fp/gfp_emit fp/gfp_front fp/gfp_opt fp/gfp_sched vp/compile vp/emit vp/ra
+	gr3d_tex gr3d_job gr3d_prog gr3d_draw gr3d_pipe gr3d_fallback fallback_geom fp/gfp_emit fp/gfp_front fp/gfp_opt fp/gfp_sched vp/compile vp/emit vp/ra
 NVIDIA_TEGRA_OBJS := $(patsubst %,$(USER_DIR)/fb_nvidia_tegra_%.o,$(NVIDIA_TEGRA_SRCS))
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
