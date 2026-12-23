@@ -935,6 +935,18 @@ inline constexpr uint32_t kQueryGetSamples = 0x0100f002u;
 
 // ---- object defaults ----
 
+// 2D engine defaults (Mesa nvc0_screen_create after binding FERMI_TWOD_A)
+template <class Pb> void emit_2d_defaults(Pb& pb) {
+    pb.sq(k2d, 0x0260, 0);
+    pb.sq(k2d, 0x02ac, 3);
+    pb.sq(k2d, 0x0290, 0);
+    pb.sq(k2d, 0x029c, 0);
+    pb.sq(k2d, 0x0884, 0x3f);
+    pb.sq(k2d, 0x0888, 1);
+    pb.sq(k2d, 0x026c, 1);
+    pb.sq(k2d, 0x02b8, 0);
+}
+
 // GPU addresses of the areas the 3D object needs (Mesa nvc0_screen_create)
 struct Areas {
     uint64_t code, runout, tls, tls_size, vab, tic, tsc;

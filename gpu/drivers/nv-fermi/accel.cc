@@ -542,14 +542,7 @@ bool init_classes(Device& d) {
         pb.sq(k3d, 0x0000, 0x9097);
         pb.sq(kM2mf, 0x0000, 0x9039);
         pb.sq(k2d, 0x0000, 0x902d);
-        pb.sq(k2d, 0x0260, 0);
-        pb.sq(k2d, 0x02ac, 3);
-        pb.sq(k2d, 0x0290, 0);
-        pb.sq(k2d, 0x029c, 0);
-        pb.sq(k2d, 0x0884, 0x3f);
-        pb.sq(k2d, 0x0888, 1);
-        pb.sq(k2d, 0x026c, 1);
-        pb.sq(k2d, 0x02b8, 0);
+        nv::gf100::emit_2d_defaults(pb);
     }
     {
         Pb pb(d, nv::gf100::kDefaultsWords);
