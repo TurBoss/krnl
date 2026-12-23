@@ -183,6 +183,8 @@ void open_board(uint8_t cfg = 0x62, uint8_t clk = 0x00, bool ge = g_with_ge) {
     g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ24UnormS8Uint; };
     // the GE's single-precision viewport transform moves vertices by up to 1e-4 pixels: steep depth slopes then differ
     g_rig.z24_tolerance = ge ? 64 : 8;
+    // the model rounds interpolated colours to 8 bits (the board's iterator precision is not known)
+    g_rig.vertex_color_bits = 8;
     if (d.base.pipe_caps) d.base.pipe_caps(&d.base, g_rig.caps);
     g_rig.scene = [](P::State& st, P::Fixed& f) { ge_scene(st, f); };
     // no GE depth pixel path: the model's Z buffer is the card's depth
@@ -463,6 +465,79 @@ uint32_t tex_quad(const P::TexBinding& b, float w, float h, float s1, float t1, 
             bad += distance(PipeFmt::kB8G8R8A8Unorm, hw[y * kW + x] | 0xff000000u, sw[y * kW + x] | 0xff000000u) > tolerance &&
                    !(nearest && (texel_edge(b.tex, x, w, s1, false) || texel_edge(b.tex, y, h, t1, true)));
     return bad;
+}
+
+// Alpha tested against a reference between two 8-bit steps, of interpolated colours times a texel (seed '50 12345'
+// scene 13): the card's rounded colours decide only within half a colour step of the reference, as in test_pictures
+void test_alpha_steps() {
+    open_board(0x62, 0x00, true);
+    g_where = "alpha steps";
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    *f = {};
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, g_rig.depth_at);
+    P::TexBinding& b = st->tex[1][0];
+    b.tex = tex_desc(PipeTexTarget::k1D, 64, 1, PipeFmt::kB8G8R8A8Unorm, 1);
+    b.tex.mem = {kTexAt, dev()->pipe_tex_size(dev(), b.tex)};
+    const std::vector<uint32_t> texels(64, 0x88c0a0ffu);
+    check(dev()->pipe_tex_write(dev(), b.tex, 0, 0, 0, 0, 64, 1, texels.data()), "%s: texture write", g_where.c_str());
+    memcpy(g_mem + kTexAt, texels.data(), texels.size() * 4);
+    b.samp.min = b.samp.mag = abi::PipeFilter::kLinear, b.samp.mip = abi::PipeMipFilter::kNone;
+    b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kClamp;
+    const float border[4] = {0.25f, 0.5f, 0.75f, 0.5f};
+    memcpy(b.samp.border, border, sizeof(border));
+    abi::PipeTexEnv& e = f->unit[0].env; // GL_MODULATE
+    e.op_rgb = e.op_a = static_cast<uint32_t>(PipeEnvOp::kModulate);
+    e.src_rgb[1] = e.src_a[1] = static_cast<uint32_t>(PipeEnvSrc::kPrevious);
+    for (uint32_t& o : e.operand_a) o = static_cast<uint32_t>(PipeEnvOperand::kAlpha);
+    f->unit[0].flags = abi::kPipeEnvEnable;
+    f->alpha_func = PipeCompare::kGreater, f->alpha_ref = 98.5f / 255;
+    st->blend[0].enable = true, st->blend[0].src_rgb = st->blend[0].src_a = abi::PipeBlendFactor::kDstColor, st->blend[0].dst_rgb = st->blend[0].dst_a = abi::PipeBlendFactor::kOne;
+    st->ds.depth_test = st->ds.depth_write = true, st->ds.depth_func = PipeCompare::kLessEqual, st->ds.stencil = true;
+    for (P::Stencil* sp : {&st->ds.front, &st->ds.back}) sp->zfail = sp->zpass = abi::PipeStencilOp::kInvert;
+    P::Clear c;
+    c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks;
+    c.color[0] = c.color[1] = c.color[2] = 0.5f, c.depth = 0.6f, c.stencil = 0x77;
+    check(clear_both(*st, c), "%s: clear", g_where.c_str());
+    // behind the clear (alpha decides the depth fail's invert) and in front, alpha across the threshold the other way
+    std::vector<float> d;
+    constexpr float kQw = 256, kQh = 64;
+    for (const float z : {0.8f, 0.4f})
+        for (const int k : {0, 1, 2, 2, 1, 3}) {
+            const bool right = k & 1, low = k >> 1, behind = z > 0.6f;
+            const uint32_t a = (right == behind ? 0xe0u : 0x60u) + (low ? 3u : 0u);
+            const fb::tnl::Vertex v = {right ? kQw : 0, low ? kQh : 0, z, 1.0f, a << 24 | 0x80c0e0u, 0xff000000u};
+            const float tc[4] = {right ? 1.5f : 0.25f, 0.5f, 0, 1};
+            const size_t at = d.size();
+            d.resize(at + 10), memcpy(&d[at], &v, sizeof(v)), memcpy(&d[at + 6], tc, sizeof(tc));
+        }
+    fb::tnl::Batch tri;
+    tri.data = d.data(), tri.verts = 12, tri.stride = 10, tri.units = 1;
+    g_notes.clear();
+    check(dev()->draw_tris(dev(), *st, tri), "%s: draw: %s", g_where.c_str(), dev()->pipe_reason ? dev()->pipe_reason : "");
+    g_rig.finish();
+    check(g_notes.empty(), "%s: %s reported missing", g_where.c_str(), g_notes.empty() ? "" : g_notes.begin()->c_str());
+    const std::vector<uint8_t> start[2] = {ref_save(st->color[0]), ref_save(st->zs)};
+    const float half = g_rig.vertex_color_bits ? 0.5f / static_cast<float>((1u << g_rig.vertex_color_bits) - 1) : 0.0f;
+    std::vector<uint32_t> edge[2][2];
+    for (int k = 0; k < 2; ++k) {
+        f->alpha_ref = 98.5f / 255 + (k ? half : -half);
+        on_reference(*st, nullptr, &tri);
+        edge[k][0] = pixels(st->color[0], false), edge[k][1] = pixels(st->zs, false);
+        ref_load(st->color[0], start[0]), ref_load(st->zs, start[1]);
+    }
+    f->alpha_ref = 98.5f / 255;
+    on_reference(*st, nullptr, &tri);
+    const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false), hz = pixels(st->zs, true), sz = pixels(st->zs, false);
+    uint32_t bad = 0, undecided = 0, apart = 0;
+    for (uint32_t y = 0; y < static_cast<uint32_t>(kQh); ++y)
+        for (uint32_t x = 0; x < static_cast<uint32_t>(kQw); ++x) {
+            const uint32_t i = y * kW + x;
+            const bool differ = distance(PipeFmt::kB8G8R8A8Unorm, hw[i], sw[i]) > 3 || distance(PipeFmt::kZ24UnormS8Uint, hz[i], sz[i]) > g_rig.z24_tolerance;
+            if (edge[0][0][i] != edge[1][0][i] || edge[0][1][i] != edge[1][1][i]) ++undecided, apart += differ;
+            else bad += differ;
+        }
+    check(!bad && undecided && apart, "%s: %u pixels differ outside half a colour step of the reference, %u within it of %u", g_where.c_str(), bad, apart, undecided);
 }
 
 // What the hardware takes: RGBA8 2D and 1D textures of power-of-two sides to 512 with full chains, one unit, only with
@@ -777,7 +852,7 @@ int main(int argc, char** argv) {
     test_color(rounds / 4), test_scanout();
     open_board();
     if (g_rig.caps.max_fs_units) {
-        test_tex_caps(), test_tex_transfers(rounds / 4), test_tex_loads(), test_tex_levels(), test_tex_tram(rounds / 4), test_tex_sys();
+        test_tex_caps(), test_tex_transfers(rounds / 4), test_tex_loads(), test_tex_levels(), test_tex_tram(rounds / 4), test_alpha_steps(), test_tex_sys();
         test_upload(), test_levels(), test_max_lod();
     } else {
         printf("  textures: none with the %s microcode (no pixel path tiles in its .u)\n", g_ucode_from.c_str());
