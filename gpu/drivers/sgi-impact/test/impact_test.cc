@@ -423,8 +423,21 @@ P::Texture tex_new(PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt fmt, ui
     return t;
 }
 
+// A column (or row) i of a quad n pixels long with coordinates 0 .. c1 whose texel under nearest filtering depends on
+// where the far vertex lies within the precision of the two rasterizers: the software pipe snaps vertices to 1/256 pixel
+// (up to 1/512 off), the GE's NDC viewport transform moves them by ~1e-4 pixel, and GL asks floating-point results to 1
+// part in 10^5. Near a texel edge the board model and the software pipe then take the texels on either side of it.
+bool texel_edge(const P::Texture& t, uint32_t i, float n, float c1, bool rows) {
+    constexpr double kMove = 1.0 / 512 + 1e-4, kRel = 1e-5;
+    for (uint32_t l = 0; l < t.levels; ++l) {
+        const double u = (i + 0.5) * c1 * std::max((rows ? t.height : t.width) >> l, 1u);
+        if (std::floor(u / (n + kMove) * (1 - kRel)) != std::floor(u / (n - kMove) * (1 + kRel))) return true;
+    }
+    return false;
+}
+
 // b drawn to the w x h pixels at the top left with (0, 0) .. (s1, t1) at the corners, GL_REPLACE; the pixels that differ from
-// the software pipe by more than tolerance
+// the software pipe by more than tolerance, those on a texel edge under a nearest filter not counted
 uint32_t tex_quad(const P::TexBinding& b, float w, float h, float s1, float t1, uint32_t tolerance) {
     auto f = std::make_unique<P::Fixed>();
     std::unique_ptr<P::State> st(new_state(*f));
@@ -443,9 +456,12 @@ uint32_t tex_quad(const P::TexBinding& b, float w, float h, float s1, float t1, 
     g_rig.finish();
     check(g_notes.empty(), "%s: %s reported missing", g_where.c_str(), g_notes.empty() ? "" : g_notes.begin()->c_str());
     const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
+    const bool nearest = b.samp.min == abi::PipeFilter::kNearest || b.samp.mag == abi::PipeFilter::kNearest;
     uint32_t bad = 0;
     for (uint32_t y = 0; y < static_cast<uint32_t>(h); ++y)
-        for (uint32_t x = 0; x < static_cast<uint32_t>(w); ++x) bad += distance(PipeFmt::kB8G8R8A8Unorm, hw[y * kW + x] | 0xff000000u, sw[y * kW + x] | 0xff000000u) > tolerance;
+        for (uint32_t x = 0; x < static_cast<uint32_t>(w); ++x)
+            bad += distance(PipeFmt::kB8G8R8A8Unorm, hw[y * kW + x] | 0xff000000u, sw[y * kW + x] | 0xff000000u) > tolerance &&
+                   !(nearest && (texel_edge(b.tex, x, w, s1, false) || texel_edge(b.tex, y, h, t1, true)));
     return bad;
 }
 
@@ -598,6 +614,27 @@ void test_tex_levels() {
         const uint32_t bad = tex_quad(b, w, std::min(w / 2, 199.0f), 1, 1, 3);
         check(bad <= w / 4, "%s %g to %g, mipmap %u filter %u: %u pixels differ", g_where.c_str(), b.samp.min_lod, b.samp.max_lod, static_cast<uint32_t>(b.samp.mip), static_cast<uint32_t>(b.samp.min), bad);
     }
+    // run_impact.sh 20: at w 235 the centre of column 117 samples s 0.5, the edge of texels 1 and 2 of level 4; the
+    // model's interpolation gave just below it, the software pipe 0.5 (115 pixels differed). run_impact.sh 50 12345:
+    // row 28 of 60.7994 samples t 15.00015 texels of level 0, the software pipe took texel 14 (240 pixels differed).
+    // run_impact.sh 30 99: row 6 of 11.5561 samples 8.9995 texels of level 1, the software pipe took texel 9 from the
+    // far vertex snapped to 11.5547 (23 pixels differed).
+    b.samp = {};
+    b.samp.mip = abi::PipeMipFilter::kNearest, b.samp.min_lod = 3.59375f, b.samp.max_lod = 5;
+    uint32_t edges = 0;
+    for (uint32_t x = 0; x < 235; ++x) edges += texel_edge(b.tex, x, 235, 1, false);
+    const uint32_t bad = tex_quad(b, 235, 117.5f, 1, 1, 0);
+    check(!bad && edges == 1 && texel_edge(b.tex, 117, 235, 1, false), "%s 3.59375 to 5 at 235 pixels: %u pixels differ, %u texel edges", g_where.c_str(), bad, edges);
+    b.samp.mip = abi::PipeMipFilter::kLinear, b.samp.min_lod = 0.296875f, b.samp.max_lod = 3;
+    const float w2 = 121.59882f, h2 = w2 / 2;
+    const uint32_t bad2 = tex_quad(b, w2, h2, 1, 1, 3);
+    check(bad2 <= w2 / 4 && texel_edge(b.tex, 28, h2, 1, true) && !texel_edge(b.tex, 27, h2, 1, true), "%s 0.296875 to 3 at %g pixels: %u pixels differ",
+          g_where.c_str(), w2, bad2);
+    b.samp.min_lod = 0, b.samp.max_lod = 1000;
+    const float w3 = 23.1122818f, h3 = w3 / 2;
+    const uint32_t bad3 = tex_quad(b, w3, h3, 1, 1, 3);
+    check(bad3 <= w3 / 4 && texel_edge(b.tex, 6, h3, 1, true) && !texel_edge(b.tex, 5, h3, 1, true), "%s 0 to 1000 at %g pixels: %u pixels differ",
+          g_where.c_str(), w3, bad3);
 }
 
 // Texels written between draws load again; a freed BO with a new texture at its place too; more textures than TRAM holds,
