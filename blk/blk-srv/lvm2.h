@@ -27,6 +27,9 @@ size_t discover_lvm2(abi::IoRing& ring, const PvSource* pvs, size_t pv_count,
 // Returns true if `dev` is a virtual LVM2 logical volume created by discover_lvm2().
 bool is_lvm_dev(const BlkDev* dev);
 
+// Whether `dev` is a logical volume with data on `pv`.
+bool lvm_uses(const BlkDev* dev, const BlkDev* pv);
+
 // Resynchronizes redundant LVM2 logical volumes:
 // - RAID1: copies each sector from the first readable leg to all other healthy legs.
 // - RAID5: recomputes parity across every stripe row (or reconstructs a single failed
