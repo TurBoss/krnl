@@ -467,10 +467,14 @@ void caps(FbDev*, abi::PipeCaps& c) {
 
 } // namespace
 
+bool draw_state(FbDev* self, P::State& st, const P::Draw& dr) { return draw(self, st, dr); }
+P::Shader* shader_new(FbDev* self, const S::Module& ir) { return shader_create(self, ir); }
+void shader_free(FbDev* self, P::Shader* sh) { shader_destroy(self, sh); }
+
 void attach_draw(FbDev& fb) {
     fb.pipe_caps = caps;
     fb.pipe_shader_create = shader_create, fb.pipe_shader_destroy = shader_destroy;
-    fb.pipe_draw = draw, fb.pipe_draw_supported = draw_supported;
+    fb.pipe_draw = draw, fb.pipe_draw_supported = draw_supported, fb.pipe_clear = clear_hook;
 }
 
 } // namespace fb::v3d

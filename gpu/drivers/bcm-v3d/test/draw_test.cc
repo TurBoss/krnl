@@ -76,11 +76,13 @@ uint64_t submit(Device&, Queue& q, const Job& j) {
 static void nops(Program& p) {
     for (int i = 0; i < 8; ++i) p.code.push(0x3c003186bb800000ull);
 }
-bool compile_fs(uint32_t, const S::Module&, const FsKey&, Program& p, const char**) {
+bool compile_fs(uint32_t, const S::Module& ir, const FsKey&, Program& p, const char**) {
     nops(p);
     p.uniforms.push({UniformKind::kConstant, 0, 0, 0x3f800000u});
-    p.uniforms.push({UniformKind::kTexConfigP0, 0, 0, 0xfu});
-    p.uniforms.push({UniformKind::kTexConfigP1, 0, 0, 0x1u});
+    if (!ir.samplers.empty()) {
+        p.uniforms.push({UniformKind::kTexConfigP0, 0, 0, 0xfu});
+        p.uniforms.push({UniformKind::kTexConfigP1, 0, 0, 0x1u});
+    }
     p.uniforms.push({UniformKind::kFragCoordYScale, 0, 0, 0});
     VaryingSlot v;
     v.sem = S::Sem::kGeneric;
@@ -170,6 +172,7 @@ static void test_draw(uint32_t ver) {
 
     S::Module vs_ir, fs_ir;
     vs_ir.stage = S::Stage::kVertex, fs_ir.stage = S::Stage::kFragment;
+    fs_ir.sampler(0, S::TexTarget::k2D);
     P::State st;
     st.vs = fb.pipe_shader_create(&fb, vs_ir), st.fs = fb.pipe_shader_create(&fb, fs_ir);
     st.vs_ir = &vs_ir, st.fs_ir = &fs_ir;
@@ -201,15 +204,21 @@ static void test_draw(uint32_t ver) {
     CHECK(fb.pipe_draw(&fb, st, dr));
     st.ib.restart_index = 7; // no hardware restart index other than all ones
     CHECK(!fb.pipe_draw_supported(&fb, st, dr));
+    // A scissored clear is drawn: one more shader state, a triangle strip
+    st.scissor_en = true, st.scissor = {8, 8, 16, 16};
+    P::Clear cc;
+    cc.mask = abi::kPipeClearColor, cc.color[0] = 1.0f;
+    CHECK(fb.pipe_clear(&fb, st, cc));
+    st.scissor_en = false;
     CHECK(batch_flush(d, g_pipe.queue, g_pipe.arena, g_pipe.batch));
     validate_last(ver);
     const Job& j = g_jobs.back();
-    CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kGlShaderState) == 3);
-    CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kVertexArrayPrims) == 1);
+    CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kGlShaderState) == 4);
+    CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kVertexArrayPrims) == 2);
     CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kVertexArrayInstancedPrims) == 1);
     CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kIndexedPrimList) == 1);
     CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kBaseVertexBaseInstance) == 2);
-    CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kFlatShadeFlags) == 3);
+    CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kFlatShadeFlags) == 4);
     // Render to level 1 of a mipmapped texture in the driver's layout: a UIF or UB-linear store
     P::Texture rt_tex;
     rt_tex.fmt = abi::PipeFmt::kR8G8B8A8Unorm, rt_tex.width = rt_tex.height = 256, rt_tex.levels = 3;
@@ -254,6 +263,7 @@ static void test_draw(uint32_t ver) {
     CHECK(g_pipe.batch.color_key[0].addr == cbo && g_pipe.batch.color_key[0].tiling != cl::kRaster);
     CHECK(g_pipe.batch.color[0].io.rb_swap);
     fb.pipe_shader_destroy(&fb, st.vs), fb.pipe_shader_destroy(&fb, st.fs);
+    clear_release(&fb);
     g_pipe.arena.release(d);
     g_pipe.queue = Queue{};
     for (Region& r : g_mem) std::free(r.cpu);

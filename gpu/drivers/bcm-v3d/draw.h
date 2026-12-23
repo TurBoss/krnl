@@ -40,5 +40,15 @@ inline uint32_t vcm_cache_size(uint32_t vpm_bytes, uint32_t in_sectors, uint32_t
 }
 
 void attach_draw(FbDev& fb);
+// pipe_draw and pipe_shader_create/destroy of the driver, for its own draws
+bool draw_state(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& dr);
+gpu::pipe::Shader* shader_new(FbDev* self, const gpu::shader::Module& ir);
+void shader_free(FbDev* self, gpu::pipe::Shader* sh);
+// Clears that the tile buffer cannot do (a part of the targets, write masks): a rectangle drawn with the values
+bool shader_clear(FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Clear& c);
+// Frees the clear shaders; the GPU must be done with them
+void clear_release(FbDev* self);
+// pipe_clear: the tile buffer clears whole targets, the rest is drawn
+bool clear_hook(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Clear& c);
 
 } // namespace fb::v3d
