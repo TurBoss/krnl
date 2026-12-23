@@ -80,6 +80,9 @@ inline constexpr uint32_t kFfVsRefCnt = 1u << 15, kGfxPpgtt = 1u << 9, kGfxTlbEx
 inline constexpr uint32_t kRcsTimestamp = 0x2358;
 inline constexpr uint32_t kChicken3d = 0x2084, kChicken3d3 = 0x2090, kGtModeGen6 = 0x20d0, kCacheMode0Gen6 = 0x2120, kRcsModeGen6 = 0x2520;
 inline constexpr uint32_t kUcgCtl1 = 0x9400, kUcgCtl2 = 0x9404;
+inline constexpr uint32_t kCxtSizeGen7 = 0x21a8, kCacheMode1 = 0x7004, kCommonSliceChicken1 = 0x7010, kMbcSnpcr = 0x900c;
+inline constexpr uint32_t kL3CntlReg1 = 0xb01c, kL3ChickenMode = 0xb030, kL3SqcReg4 = 0xb034;
+inline constexpr uint32_t kHalfSliceChicken1 = 0xe100, kRowChicken2 = 0xe4f4, kRowChicken2Gt2 = 0xf4f4;
 inline constexpr uint32_t kPcGttGen6 = 1u << 2; // in the address
 
 // Display pipes, 0x1000 apart
