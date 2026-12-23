@@ -88,6 +88,7 @@ bool set_msg(Inst& i, const Msg& m, uint32_t mlen, uint32_t ex_mlen, uint32_t rl
     if (m.err || mlen > 15 || rlen > (old ? 15u : 31u) || ex_mlen > (g.verx10 >= 120 ? 31u : 15u)) return false;
     if ((header && old) || (ex_mlen && g.verx10 < 90)) return false;
     i.sfid = m.sfid, i.ex_desc = m.ex_desc, i.ex_extra = m.ex_extra;
+    if (ex_mlen && g.verx10 < 120) i.op = i.op == Op::kSendc ? Op::kSendsc : Op::kSends; // Gfx9-11: a second payload is SENDS
     i.desc = m.desc | (old ? mlen << 20 | rlen << 16 : msg_desc(mlen, rlen, header));
     i.src1_len = 0;
     if (m.ex_desc & msg_ex_desc(31)) { // a surface state index fills the length field: the caller passes it in a0
