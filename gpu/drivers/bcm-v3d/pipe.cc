@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/bcm-v3d/pipe.h"
+#include "drivers/bcm-v3d/texture.h"
 #include "common/klog.h"
 #include "drivers/fb_drv.h"
 
@@ -88,6 +89,37 @@ bool work(FbDev*, uint32_t n, GpuWork& w) {
     return true;
 }
 
+uint64_t tex_size(FbDev*, const P::Texture& t) {
+    Layout l;
+    return tex_layout(g_pipe.dev->ver(), t, l) ? l.alloc_size : 0;
+}
+
+uint64_t tex_align(FbDev*, const P::Texture& t) {
+    Layout l;
+    return tex_layout(g_pipe.dev->ver(), t, l) ? l.align : 0;
+}
+
+// CPU access to a texture waits for the GPU work queued before
+bool tex_access(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
+                uint32_t h, void* rows, bool write) {
+    Layout l;
+    if (!tex_layout(g_pipe.dev->ver(), t, l) || t.mem.size < l.size) return false;
+    uint8_t* cpu = sys_cpu(self, t.mem.vram, l.size);
+    if (!cpu) return false;
+    wait_idle(self);
+    return tex_copy(l, cpu, level, layer, x, y, w, h, rows, write);
+}
+
+bool tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
+               uint32_t h, const void* data) {
+    return tex_access(self, t, level, layer, x, y, w, h, const_cast<void*>(data), true);
+}
+
+bool tex_read(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
+              uint32_t h, void* data) {
+    return tex_access(self, t, level, layer, x, y, w, h, data, false);
+}
+
 bool clear(FbDev*, P::State& st, const P::Clear& c) {
     Device& d = *g_pipe.dev;
     return batch_clear(d, g_pipe.queue, g_pipe.arena, g_pipe.batch, st, c);
@@ -111,6 +143,7 @@ void attach_memory(FbDev& fb, Device& d) {
     fb.hw_fence = fence, fb.hw_fence_passed = fence_passed;
     fb.hw_wait_idle = wait_idle, fb.hw_flush = hw_flush, fb.hw_work = work;
     fb.pipe_clear = clear;
+    fb.pipe_tex_size = tex_size, fb.pipe_tex_align = tex_align, fb.pipe_tex_write = tex_write, fb.pipe_tex_read = tex_read;
 }
 
 } // namespace fb::v3d
