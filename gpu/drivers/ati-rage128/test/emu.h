@@ -391,6 +391,7 @@ struct Card {
         case 3: return {{f(10, 5), f(5, 5), f(0, 5), f(15, 1)}};
         case 4: return {{f(11, 5), f(5, 6), f(0, 5), 1}};
         case 15: return {{f(8, 4), f(4, 4), f(0, 4), f(12, 4)}};
+        case 7: return {{f(5, 3), f(2, 3), f(0, 2), 1}};
         default: return unpack(v);
         }
     }
@@ -411,7 +412,7 @@ struct Card {
         if ((t.cntl & ~0xf1b9fu) || (!k && (t.cntl & 1)) || (t.cntl >> 1 & 7) > 5)
             return fail("texture %u TEX_CNTL %x", k, t.cntl), false;
         const uint32_t c = cpp_of(t.dt);
-        if (!c || c == 3 || t.dt == 2 || t.dt == 7 || t.lw > 10 || t.lh > 10 || t.ls != std::max(t.lw, t.lh) || t.lmin > t.ls)
+        if (!c || c == 3 || t.dt == 2 || t.lw > 10 || t.lh > 10 || t.ls != std::max(t.lw, t.lh) || t.lmin > t.ls)
             return fail("texture %u format %u, size %x", k, t.dt, sp), false;
         const uint32_t n = t.cntl & 0x80 ? 1 : t.ls - t.lmin + 1;
         for (uint32_t j = 0; j < n; ++j) {
