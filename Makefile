@@ -2433,13 +2433,16 @@ NVC_HDRS := gpu/drivers/nv-common/nv_mmio.h gpu/drivers/nv-common/gpu.h gpu/driv
 NVF_SRCS := driver vm fifo gr accel lost pipe compute prog sm20
 NVF_CG_SRCS := isel ra emit
 NVF_OBJS := $(patsubst %,$(USER_DIR)/fb_nvf_%.o,$(NVF_SRCS)) $(patsubst %,$(USER_DIR)/fb_nvf_cg_%.o,$(NVF_CG_SRCS))
-NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/pipe_int.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h gpu/drivers/nv-fermi/layout.h \
+NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-kepler/cg/sm30.h gpu/drivers/nv-kepler/cg/kep_cg.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/pipe_int.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h gpu/drivers/nv-fermi/layout.h \
 	$(NVC_HDRS) user/common/ring_client.h user/common/shm_map.h
 
 NVK_SRCS := driver vm fifo ce
 NVK_OBJS := $(patsubst %,$(USER_DIR)/fb_nvk_%.o,$(NVK_SRCS))
 NVK_HDRS := gpu/drivers/nv-kepler/kep.h gpu/drivers/nv-common/pushbuf.h gpu/drivers/nv-common/fifo_fence.h $(NVC_HDRS) \
 	user/common/ring_client.h
+NVK_CG_SRCS := kep_cg sm35
+NVK_OBJS += $(patsubst %,$(USER_DIR)/fb_nvk_cg_%.o,$(NVK_CG_SRCS))
+NVK_CG_HDRS := gpu/drivers/nv-kepler/cg/kep_cg.h gpu/drivers/nv-kepler/cg/sm35.h $(NVF_HDRS)
 
 NVT_SRCS := driver vm fifo gr grctx grctx_gene accel accel3d pipe pipe_state pipe_blit compute
 NVT_CG_SRCS := $(basename $(notdir $(wildcard gpu/drivers/nv-tesla/cg/*.cc)))
@@ -3058,6 +3061,10 @@ $(USER_DIR)/fb_nvt_%.o: gpu/drivers/nv-tesla/%.cc $(NVT_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 $(USER_DIR)/fb_nvf_cg_%.o: gpu/drivers/nv-fermi/cg/%.cc $(NVF_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_nvk_cg_%.o: gpu/drivers/nv-kepler/cg/%.cc $(NVK_CG_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

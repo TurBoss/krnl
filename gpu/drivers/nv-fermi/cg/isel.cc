@@ -4,6 +4,7 @@
 
 #include "drivers/nv-common/cg_isel.h"
 #include "drivers/nv-fermi/cg/lir.h"
+#include "drivers/nv-kepler/cg/kep_cg.h"
 #include "drivers/nv-kepler/cg/sm30.h"
 
 namespace fb::nvf::cg {
@@ -91,6 +92,8 @@ private:
     uint8_t gs_vtx_used_ = 0;
     uint8_t hw_unit(uint8_t u) const { return o_.unit_map && u < 32 ? o_.unit_map[u] : u; }
     bool kepler() const { return o_.sm >= 30; }
+    uint32_t buf_info() const { return kepler() ? kep::kKepBufInfo : kSm20BufInfo; }
+    uint32_t img_info() const { return kepler() ? kep::kKepImgInfo : kSm20ImgInfo; }
 
     Vec<uint32_t> tv_;       // IR temp component -> vreg
     nv_cg::LocalArrays loc_; // IR temp arrays promoted to local memory l[]
@@ -1491,7 +1494,7 @@ void Isel::cs_entry() {
 // u64 address of byte off in storage buffer b: the low word carries into the high one
 Val Isel::buf_addr(uint8_t b, const Val& off) {
     const uint32_t pr = L_.vreg(2);
-    const uint16_t info = static_cast<uint16_t>(kSm20BufInfo + 16 * b);
+    const uint16_t info = static_cast<uint16_t>(buf_info() + 16 * b);
     emit(iadd_cc(kPh, R(off), CBuf{0, info}), vr(pr, 0), off);
     emit(iadd_x(kPh, RZ, CBuf{0, static_cast<uint16_t>(info + 4)}), vr(pr, 1));
     p_.cbuf_mask |= 1;
@@ -1506,7 +1509,7 @@ Pred Isel::buf_check(uint8_t b, const Val& off, uint32_t add) {
         emit(iadd(kPh, R(off), IImm{add}), t, off);
     }
     const Pred p = pnew();
-    emit(isetp(p, Cmp::kLt, R(t), CBuf{0, static_cast<uint16_t>(kSm20BufInfo + 16 * b + 8)}, false), kZ, t, kZ, kZ, 0);
+    emit(isetp(p, Cmp::kLt, R(t), CBuf{0, static_cast<uint16_t>(buf_info() + 16 * b + 8)}, false), kZ, t, kZ, kZ, 0);
     return p;
 }
 
@@ -1782,7 +1785,7 @@ void Isel::image(const Inst& in) {
     default: y = operand(0, 1), z = operand(0, 2), has_y = has_z = true; break;
     }
     const uint32_t k = static_cast<uint32_t>(__builtin_popcount(p_.img_units & ((1u << in.unit) - 1)));
-    const uint16_t ib = static_cast<uint16_t>(kSm20ImgInfo + kSm20ImgInfoStride * k);
+    const uint16_t ib = static_cast<uint16_t>(img_info() + kSm20ImgInfoStride * k);
     const bool l3d = key.l3d || tt == TexTarget::k3D;
     p_.cbuf_mask |= 1;
 
