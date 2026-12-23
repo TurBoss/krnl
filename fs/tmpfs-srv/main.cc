@@ -280,7 +280,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         const bool is_path_shm = (msg.reserved & abi::kIpcFlagPathShm) != 0u;
         char* client_page = is_path_shm
             ? nullptr
-            : usr::map_client_shm<65536u>(ring, msg.shm_id, msg.shm_offset, msg.len);
+            : usr::map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
 
         if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             if (g_fids.open(msg.fid)) g_fids.close(msg.fid);
