@@ -44,6 +44,9 @@ constexpr size_t   kInodeItemSize        = 160u;
 constexpr size_t   kInodeRefHeaderSize   = 10u;
 constexpr size_t   kRootItemMinSize      = 0xEFu;
 constexpr size_t   kRootItemV2Size       = 0xF7u; // with generation_v2
+constexpr size_t   kRootItemSize         = 439u;
+constexpr size_t   kRootRefHeaderSize    = 18u;
+constexpr size_t   kInodeExtrefHeaderSize = 18u;
 constexpr size_t   kExtentInlineOffset   = 21u;
 constexpr size_t   kExtentRegSize        = 53u;
 constexpr size_t   kExtentItemHeaderSize = 24u;
@@ -53,12 +56,17 @@ constexpr size_t   kMaxInlineBytes       = 2048u;
 
 constexpr uint8_t  kKeyInodeItem         = 1u;
 constexpr uint8_t  kKeyInodeRef          = 12u;
+constexpr uint8_t  kKeyInodeExtref       = 13u;
+constexpr uint8_t  kKeyXattrItem         = 24u;
 constexpr uint8_t  kKeyOrphanItem        = 48u;
+constexpr uint8_t  kKeyDirLogIndex       = 72u;
 constexpr uint8_t  kKeyDirItem           = 84u;
 constexpr uint8_t  kKeyDirIndex          = 96u;
 constexpr uint8_t  kKeyExtentData        = 108u;
 constexpr uint8_t  kKeyExtentCsum        = 128u;
 constexpr uint8_t  kKeyRootItem          = 132u;
+constexpr uint8_t  kKeyRootBackref       = 144u;
+constexpr uint8_t  kKeyRootRef           = 156u;
 constexpr uint8_t  kKeyExtentItem        = 168u;
 constexpr uint8_t  kKeyMetadataItem      = 169u;
 constexpr uint8_t  kKeyTreeBlockRef      = 176u;
@@ -72,6 +80,7 @@ constexpr uint8_t  kKeyFreeSpaceBitmap   = 200u;
 constexpr uint8_t  kKeyDevExtent         = 204u;
 constexpr uint8_t  kKeyDevItem           = 216u;
 constexpr uint8_t  kKeyChunkItem         = 228u;
+constexpr uint8_t  kKeyUuidSubvol        = 251u;
 
 constexpr uint64_t kRootTreeObjectId     = 1ULL;
 constexpr uint64_t kExtentTreeObjectId   = 2ULL;
@@ -79,13 +88,17 @@ constexpr uint64_t kChunkTreeObjectId    = 3ULL;
 constexpr uint64_t kDevTreeObjectId      = 4ULL;
 constexpr uint64_t kFsTreeObjectId       = 5ULL;
 constexpr uint64_t kCsumTreeObjectId     = 7ULL;
+constexpr uint64_t kUuidTreeObjectId     = 9ULL;
 constexpr uint64_t kFreeSpaceTreeObjectId = 10ULL;
 constexpr uint64_t kBlockGroupTreeObjectId = 11ULL;
 constexpr uint64_t kDevItemsObjectId     = 1ULL;
 constexpr uint64_t kChunkObjectId        = 256ULL;
 constexpr uint64_t kOrphanObjectId       = 0xFFFFFFFFFFFFFFFBULL; // -5ULL
 constexpr uint64_t kExtentCsumObjectId   = 0xFFFFFFFFFFFFFFF6ULL; // -10ULL
+constexpr uint64_t kTreeLogObjectId      = 0xFFFFFFFFFFFFFFFAULL; // -6ULL
 constexpr uint64_t kFirstFreeObjectId    = 256ULL;
+constexpr uint64_t kLastFreeObjectId     = 0xFFFFFFFFFFFFFF00ULL; // -256ULL
+constexpr uint64_t kEmptySubvolIno       = 2ULL; // of the empty directory where a snapshot has a subvolume of its source
 
 constexpr uint64_t kBgData               = 1ULL << 0;
 constexpr uint64_t kBgSystem             = 1ULL << 1;
@@ -98,6 +111,7 @@ constexpr uint64_t kBgRaid5              = 1ULL << 7;
 constexpr uint64_t kBgRaid6              = 1ULL << 8;
 
 constexpr uint64_t kHeaderFlagWritten    = 1ULL << 0;
+constexpr uint64_t kHeaderFlagReloc      = 1ULL << 1;
 constexpr uint64_t kHeaderBackrefRev1    = 1ULL << 56;
 constexpr uint64_t kExtentFlagData       = 1ULL << 0;
 constexpr uint64_t kExtentFlagTreeBlock  = 1ULL << 1;
@@ -110,6 +124,7 @@ constexpr uint64_t kIncompatSkinnyMetadata = 1ULL << 8;
 constexpr uint64_t kIncompatNoHoles        = 1ULL << 9;
 constexpr uint64_t kIncompatWritable       = (1ULL << 10) - 1u; // these and the older ones
 constexpr uint64_t kInodeNoDataSum         = 1ULL << 0;
+constexpr uint64_t kSubvolReadOnly         = 1ULL << 0;
 
 constexpr uint16_t kCsumTypeCrc32c       = 0u;
 constexpr uint16_t kCsumTypeXxh64        = 1u;
@@ -282,6 +297,7 @@ struct AllocRange {
 
 struct BtrfsInode {
     uint64_t ino;
+    uint64_t root; // the subvolume
     uint64_t size;
     uint64_t nbytes;
     uint32_t nlink;
@@ -305,7 +321,8 @@ struct BtrfsBlockIo {
     bool (*sync)(void* ctx) = nullptr;
     uint64_t (*now_sec)(void* ctx) = nullptr;
     void (*log)(void* ctx, const char* msg) = nullptr;
-    bool (*is_open)(void* ctx, uint64_t ino) = nullptr;
+    bool (*is_open)(void* ctx, uint64_t root, uint64_t ino) = nullptr;
+    bool (*random)(void* ctx, uint8_t* out, size_t len) = nullptr;
 };
 
 struct TreeRoot {
@@ -315,6 +332,58 @@ struct TreeRoot {
     uint64_t generation = 0;
     uint64_t bytes_used = 0;
     bool     dirty = false; // its root item is out of date
+    uint64_t dirid = kFirstFreeObjectId;
+    uint64_t last_snapshot = 0; // nodes up to this generation can belong to other trees, too
+    uint64_t flags = 0;
+    uint32_t refs = 1; // none: it is being removed
+    BtrfsKey drop_progress{}; // Linux has removed what comes before it
+    uint8_t  drop_level = 0;
+    uint64_t next_ino = 0; // not known yet
+
+    static bool is_subvol(uint64_t id) { return id == kFsTreeObjectId || (id >= kFirstFreeObjectId && id <= kLastFreeObjectId); }
+    bool is_subvol() const { return is_subvol(objectid); }
+};
+
+struct DirEntry {
+    uint64_t id; // inode, or subvolume
+    uint64_t index;
+    uint8_t  type;
+    bool     is_subvol;
+};
+
+// Space in use, with an item in the extent tree
+struct Extent {
+    uint64_t start;
+    uint64_t len;
+    bool     is_node;
+    uint8_t  level;
+};
+
+// Who uses an extent: the nodes of a tree ("id"), or one node ("id") that several trees have
+struct ExtentRef {
+    uint8_t  type;
+    uint64_t id;
+    uint64_t ino = 0;
+    uint64_t offset = 0; // where the extent would start in the file
+
+    size_t size() const { return type == kKeyExtentDataRef ? 28u : type == kKeySharedDataRef ? 12u : 8u; }
+    size_t count_at() const { return type == kKeyExtentDataRef ? 24u : 8u; }
+    bool has_count() const { return type == kKeyExtentDataRef || type == kKeySharedDataRef; }
+    // Items of the extent tree have references in this order, the highest first.
+    uint64_t order() const {
+        if (type != kKeyExtentDataRef) return id;
+        uint8_t raw[24];
+        encode(raw);
+        return (uint64_t{usr::crc32c(~0u, raw, 8)} << 31) ^ usr::crc32c(~0u, raw + 8, 16);
+    }
+    void encode(uint8_t* p) const {
+        wr_le64(p, id);
+        if (type == kKeyExtentDataRef) wr_le64(p + 8, ino), wr_le64(p + 16, offset);
+    }
+    static ExtentRef decode(uint8_t type, const uint8_t* p) {
+        return type == kKeyExtentDataRef ? ExtentRef{type, rd_le64(p), rd_le64(p + 8), rd_le64(p + 16)} : ExtentRef{type, rd_le64(p)};
+    }
+    bool operator==(const ExtentRef& o) const { return type == o.type && id == o.id && ino == o.ino && offset == o.offset; }
 };
 
 // A tree block that this transaction adds to the extent tree or removes from it
@@ -341,7 +410,6 @@ struct BtrfsFs {
     uint64_t total_bytes = 0;
     uint64_t bytes_used = 0;
     uint64_t root_dir_objectid = 0;
-    uint64_t fs_root_dirid = kFirstFreeObjectId;
     uint32_t sectorsize = 4096u;
     uint32_t nodesize = 16384u;
     uint16_t csum_type = kCsumTypeCrc32c;
@@ -350,7 +418,9 @@ struct BtrfsFs {
     bool     skinny_metadata = false;
 
     TreeRoot root_tree{};
-    TreeRoot fs_root{};
+    usr::Vec<TreeRoot> subvols{}; // sorted by id, the top level is the first
+    TreeRoot no_subvol{};
+    TreeRoot uuid_root{};
     TreeRoot extent_root{};
     TreeRoot csum_root{};
     TreeRoot chunk_tree{}; // the superblock has its root
@@ -359,7 +429,9 @@ struct BtrfsFs {
     TreeRoot free_space_root{};
     uint64_t full_types = 0; // for which the device has no space for another block group
     BtrfsInode root_inode{};
-    uint64_t next_ino = kFirstFreeObjectId + 1ULL;
+    bool replaying = false; // the log tree, in one transaction
+    BtrfsKey convert_from{}; // of the subvolume that is being removed: the nodes before are done
+    uint64_t convert_id = 0; // of the subvolume that this key is for
 
     usr::Vec<ChunkEntry>  chunks{};
     usr::Vec<ChunkStripe> stripes{};
@@ -394,6 +466,29 @@ struct BtrfsFs {
 
     void log_msg(const char* s) const {
         if (io.log) io.log(io.ctx, s);
+    }
+
+    TreeRoot* find_subvol(uint64_t id) {
+        size_t lo = 0, hi = subvols.size();
+        while (lo < hi) {
+            const size_t mid = (lo + hi) / 2u;
+            if (subvols[mid].objectid < id) lo = mid + 1u;
+            else hi = mid;
+        }
+        return lo < subvols.size() && subvols[lo].objectid == id ? &subvols[lo] : nullptr;
+    }
+
+    // Without the subvolume the tree cannot be read.
+    TreeRoot& tree_of(uint64_t id) {
+        TreeRoot* const tree = find_subvol(id);
+        return tree ? *tree : no_subvol = TreeRoot{};
+    }
+    TreeRoot& tree_of(const BtrfsInode& n) { return tree_of(n.root); }
+    TreeRoot& top() { return tree_of(kFsTreeObjectId); }
+
+    bool can_change(const BtrfsInode& n) {
+        const TreeRoot& tree = tree_of(n);
+        return !read_only && n.ino != kEmptySubvolIno && tree.bytenr != 0 && tree.refs != 0 && (tree.flags & kSubvolReadOnly) == 0;
     }
 
     // --- Chunk mapping ---
@@ -762,16 +857,20 @@ struct BtrfsFs {
         return false;
     }
 
-    // The extent tree describes its own blocks, too: what changes in the trees is added there at commit.
-    bool account_node(TreeRoot& tree, uint64_t logical, const BtrfsKey& first, uint8_t level, bool added) {
+    bool account_space(uint64_t logical, int64_t change) {
         ChunkEntry* c = find_chunk(logical);
         if (!c) return false;
-        const uint64_t change = added ? uint64_t{nodesize} : 0ULL - nodesize;
-        bytes_used += change;
-        tree.bytes_used += change;
-        c->used_change += static_cast<int64_t>(change);
+        bytes_used += static_cast<uint64_t>(change);
+        c->used_change += change;
+        return true;
+    }
+
+    // The extent tree describes its own blocks, too: what changes in the trees is added there at commit.
+    bool account_node(TreeRoot& tree, uint64_t logical, const BtrfsKey& first, uint8_t level, bool added) {
+        const int64_t change = added ? int64_t{nodesize} : -int64_t{nodesize};
+        tree.bytes_used += static_cast<uint64_t>(change);
         tree.dirty = true;
-        return block_changes.push(BlockChange{logical, tree.objectid, first, level, added});
+        return account_space(logical, change) && block_changes.push(BlockChange{logical, tree.objectid, first, level, added});
     }
 
     bool add_node(TreeRoot& tree, const BtrfsKey& first, uint8_t level, uint64_t* logical) {
@@ -789,6 +888,219 @@ struct BtrfsFs {
     bool renew_node(TreeRoot& tree, const uint8_t* old, uint64_t at, const BtrfsKey& first, uint8_t level, uint64_t* logical) {
         *logical = at;
         return rd_le64(old + 0x50) == generation || (add_node(tree, first, level, logical) && free_node(tree, at, level));
+    }
+
+    // --- Nodes That Several Trees Have ---
+
+    // A snapshot copies only the root node. Nothing refers to a node of this transaction but the tree that made it.
+    bool may_be_shared(const TreeRoot& tree, const uint8_t* node) const {
+        const uint64_t made = rd_le64(node + 0x50);
+        return tree.is_subvol() && made != generation && (made <= tree.last_snapshot || (rd_le64(node + 0x38) & kHeaderFlagReloc) != 0);
+    }
+
+    // The item of an extent; that of a node can be in the format of before the "skinny metadata" feature.
+    bool find_extent(const Extent& e, BtrfsKey* key, usr::Vec<uint8_t>& item) {
+        *key = BtrfsKey{e.start, kKeyMetadataItem, e.level};
+        if (e.is_node && skinny_metadata && read_item(extent_root, *key, item)) return item.size() >= kExtentItemHeaderSize;
+        *key = BtrfsKey{e.start, kKeyExtentItem, e.len};
+        return read_item(extent_root, *key, item) && item.size() >= kExtentItemHeaderSize;
+    }
+
+    // Adds or removes a reference to an extent. Without any the extent is free.
+    bool change_ref(const Extent& e, const ExtentRef& ref, bool more) {
+        BtrfsKey key{};
+        usr::Vec<uint8_t> item, single;
+        if (!find_extent(e, &key, item)) return abort_changes("extent without an item");
+        const uint32_t change = more ? 1u : ~0u;
+        const uint64_t order = ref.order(), refs = rd_le64(item.data()) + (more ? 1ULL : ~0ULL);
+        const size_t size = 1u + ref.size();
+        size_t at = kExtentItemHeaderSize + (e.is_node && key.type == kKeyExtentItem ? kKeySize + 1u : 0u), place = 0;
+        bool found = false;
+        while (at < item.size() && !found) {
+            const uint8_t type = item[at];
+            const size_t len = 1u + ExtentRef{type, 0}.size();
+            if ((type != kKeyTreeBlockRef && type != kKeySharedBlockRef && type != kKeyExtentDataRef && type != kKeySharedDataRef) ||
+                at + len > item.size()) return abort_changes("unknown reference to an extent");
+            const ExtentRef other = ExtentRef::decode(type, item.data() + at + 1u);
+            if (place == 0 && (type > ref.type || (type == ref.type && other.order() < order))) place = at;
+            if (other == ref) found = true;
+            else at += len;
+        }
+        if (place == 0) place = item.size();
+        if (found) {
+            uint32_t count = change;
+            if (ref.has_count()) {
+                uint8_t* const p = item.data() + at + 1u + ref.count_at();
+                count += rd_le32(p);
+                wr_le32(p, count);
+            } else if (more) {
+                return abort_changes("second reference of a tree to a node");
+            } else {
+                count = 0;
+            }
+            if (count == 0) {
+                __builtin_memmove(item.data() + at, item.data() + at + size, item.size() - at - size);
+                (void)item.resize(item.size() - size);
+            }
+        } else {
+            BtrfsKey k{e.start, ref.type, order};
+            bool there = read_item(extent_root, k, single);
+            while (there && ref.type == kKeyExtentDataRef && single.size() == 28u && !(ExtentRef::decode(ref.type, single.data()) == ref)) {
+                ++k.offset;
+                there = read_item(extent_root, k, single);
+            }
+            const size_t count_at = ref.type == kKeyExtentDataRef ? 24u : 0u; // the key has the node
+            if (!there && !more) return abort_changes("extent without a reference");
+            if (there && (single.size() != (ref.has_count() ? count_at + 4u : 0u) || (more && !ref.has_count()))) return abort_changes("invalid reference to an extent");
+            if (!there && item.size() + size < (nodesize - kHeaderSize) / 16u - kItemSize) {
+                const size_t behind = item.size() - place;
+                if (!item.resize(item.size() + size)) return abort_changes("no memory");
+                __builtin_memmove(item.data() + place + size, item.data() + place, behind);
+                item[place] = ref.type;
+                ref.encode(item.data() + place + 1u);
+                if (ref.has_count()) wr_le32(item.data() + place + 1u + ref.count_at(), 1u);
+            } else {
+                uint8_t body[28]{};
+                uint32_t count = there ? 0u : 1u;
+                if (ref.type == kKeyExtentDataRef) ref.encode(body);
+                if (there && ref.has_count()) count = rd_le32(single.data() + count_at) + change;
+                if (ref.has_count()) wr_le32(body + count_at, count);
+                if (!(count ? change_item(extent_root, k, body, ref.has_count() ? static_cast<uint32_t>(count_at + 4u) : 0u) : remove_item(extent_root, k))) return false;
+            }
+        }
+        wr_le64(item.data(), refs);
+        if (refs != 0) return change_item(extent_root, key, item.data(), static_cast<uint32_t>(item.size()));
+        if (e.is_node) (void)nodes.invalidate(e.start);
+        if (!deferred_frees.push(AllocRange{e.start, e.len}) || !account_space(e.start, -static_cast<int64_t>(e.len))) return abort_changes("cannot free an extent");
+        if (!change_free_space(e.start, e.len, true)) return abort_changes("wrong free space tree");
+        return remove_item(extent_root, key) && (e.is_node || remove_csums(e.start, e.len));
+    }
+
+    // References from what a node has, but its first entries: to its children, or to the data of files
+    bool change_refs_in(const uint8_t* node, bool by_node, uint64_t id, bool more, uint32_t skip = 0) {
+        const uint32_t n = rd_le32(node + 0x60);
+        const uint8_t level = node[0x64];
+        if (kHeaderSize + uint64_t{n} * (level ? kKeyPtrSize : kItemSize) > nodesize) return abort_changes("invalid node");
+        for (uint32_t i = skip; i < n; ++i) {
+            if (level != 0) {
+                const uint64_t child = rd_le64(node + kHeaderSize + size_t{i} * kKeyPtrSize + 17u);
+                if (!change_ref(Extent{child, nodesize, true, static_cast<uint8_t>(level - 1u)}, ExtentRef{by_node ? kKeySharedBlockRef : kKeyTreeBlockRef, id}, more)) return false;
+                continue;
+            }
+            const uint8_t* const ip = node + kHeaderSize + size_t{i} * kItemSize;
+            const BtrfsKey k = read_key(ip);
+            const uint64_t off = rd_le32(ip + 17), size = rd_le32(ip + 21);
+            if (k.type != kKeyExtentData || size < kExtentRegSize || kHeaderSize + off + size > nodesize) continue;
+            const uint8_t* const data = node + kHeaderSize + off;
+            const Extent e{rd_le64(data + 0x15), rd_le64(data + 0x1D), false, 0};
+            if (data[0x14] == kExtentInline || e.start == 0) continue;
+            const ExtentRef ref = by_node ? ExtentRef{kKeySharedDataRef, id} : ExtentRef{kKeyExtentDataRef, id, k.objectid, k.offset - rd_le64(data + 0x25)};
+            if (!change_ref(e, ref, more)) return false;
+        }
+        return true;
+    }
+
+    // From now on the node itself refers to what it has, and not the tree that made it.
+    bool set_full_backref(uint64_t at, uint8_t level) {
+        BtrfsKey key{};
+        usr::Vec<uint8_t> item;
+        if (!find_extent(Extent{at, nodesize, true, level}, &key, item)) return abort_changes("node without an item");
+        wr_le64(item.data() + 0x10, rd_le64(item.data() + 0x10) | kExtentFlagFullBackref);
+        return change_item(extent_root, key, item.data(), static_cast<uint32_t>(item.size()));
+    }
+
+    bool read_sharing(const uint8_t* node, uint64_t* refs, bool* full) {
+        BtrfsKey key{};
+        usr::Vec<uint8_t> item;
+        if (!find_extent(Extent{rd_le64(node + 0x30), nodesize, true, node[0x64]}, &key, item)) return abort_changes("node without an item");
+        *refs = rd_le64(item.data());
+        *full = (rd_le64(item.data() + 0x10) & kExtentFlagFullBackref) != 0;
+        return *refs != 0 || abort_changes("node without a reference");
+    }
+
+    bool drop_node_ref(TreeRoot& tree, uint64_t at, uint8_t level) {
+        tree.bytes_used -= nodesize;
+        tree.dirty = true;
+        return change_ref(Extent{at, nodesize, true, level}, ExtentRef{kKeyTreeBlockRef, tree.objectid}, false);
+    }
+
+    // A copy for this transaction, without the first entries. Other trees go on with the old node.
+    bool copy_node(TreeRoot& tree, uint64_t at, uint8_t level, uint64_t* where, uint32_t skip = 0) {
+        usr::Vec<uint8_t> node;
+        if (!node.resize(nodesize)) return abort_changes("no memory");
+        if (!read_node(at, node.data()) || node[0x64] != level || rd_le32(node.data() + 0x60) < skip) return abort_changes("unreadable tree");
+        const size_t entry = level ? kKeyPtrSize : kItemSize;
+        const uint32_t n = rd_le32(node.data() + 0x60) - skip; // none in a tree that is empty
+        const BtrfsKey first = n ? read_key(node.data() + kHeaderSize + skip * entry) : BtrfsKey{};
+        if (!add_node(tree, first, level, where)) return abort_changes("no space for a node");
+        if (at == tree.bytenr || !may_be_shared(tree, node.data())) {
+            if (!free_node(tree, at, level)) return abort_changes("no memory");
+        } else {
+            uint64_t refs = 0;
+            bool full = false;
+            if (!read_sharing(node.data(), &refs, &full)) return false;
+            if (refs > 1u && !full && rd_le64(node.data() + 0x58) == tree.objectid) {
+                if (!change_refs_in(node.data(), true, at, true) || !set_full_backref(at, level)) return false;
+            } else if (refs > 1u || full) {
+                if (!change_refs_in(node.data(), false, tree.objectid, true, skip) ||
+                    (refs == 1u && !change_refs_in(node.data(), true, at, false, skip))) return false;
+            }
+            if (!drop_node_ref(tree, at, level)) return false;
+        }
+        if (skip) __builtin_memmove(node.data() + kHeaderSize, node.data() + kHeaderSize + skip * entry, n * entry);
+        return write_cow_node(node.data(), *where, tree.objectid, n, level) || abort_changes("cannot write a node");
+    }
+
+    static uint32_t child_slot(const uint8_t* node, const BtrfsKey& key) { // the last child that does not start after the key, or the first one
+        uint32_t lo = 0, hi = rd_le32(node + 0x60);
+        while (hi - lo > 1u) {
+            const uint32_t mid = (lo + hi) / 2u;
+            if (cmp_key(read_key(node + kHeaderSize + size_t{mid} * kKeyPtrSize), key) <= 0) lo = mid;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    // The nodes on the way to a key, down to a depth, are of this transaction then.
+    bool own_path(TreeRoot& tree, const BtrfsKey& key, uint32_t depth) {
+        usr::Vec<uint8_t> node, parent;
+        if (depth > tree.level || !node.resize(nodesize) || !parent.resize(nodesize)) return abort_changes("no memory");
+        uint64_t at = tree.bytenr;
+        for (uint32_t d = 0, slot = 0;; ++d) {
+            const auto level = static_cast<uint8_t>(tree.level - d);
+            if (!read_node(at, node.data()) || node[0x64] != level) return abort_changes("unreadable tree");
+            if (rd_le64(node.data() + 0x50) != generation) {
+                if (!copy_node(tree, at, level, &at) || !read_node(at, node.data())) return aborted ? false : abort_changes("unreadable tree");
+                if (d == 0) {
+                    tree.bytenr = at;
+                } else {
+                    uint8_t* const entry = parent.data() + kHeaderSize + size_t{slot} * kKeyPtrSize;
+                    wr_le64(entry + 17, at);
+                    wr_le64(entry + 25, generation);
+                    if (!write_cow_node(parent.data(), rd_le64(parent.data() + 0x30), tree.objectid, rd_le32(parent.data() + 0x60), static_cast<uint8_t>(level + 1u)))
+                        return abort_changes("cannot write a node");
+                }
+            }
+            if (d == depth) return true;
+            slot = child_slot(node.data(), key);
+            at = rd_le64(node.data() + kHeaderSize + size_t{slot} * kKeyPtrSize + 17u);
+            __builtin_memcpy(parent.data(), node.data(), nodesize);
+        }
+    }
+
+    // An only child takes the place of the root, which has the generation of the tree.
+    bool lower_root(TreeRoot& tree) {
+        while (tree.level > 0) {
+            if (!read_node(tree.bytenr, node_buf.data())) return abort_changes("unreadable tree");
+            if (rd_le32(node_buf.data() + 0x60) != 1u) break;
+            const uint64_t old = tree.bytenr, made = rd_le64(node_buf.data() + kHeaderSize + 25u);
+            uint64_t child = rd_le64(node_buf.data() + kHeaderSize + 17u);
+            const auto level = static_cast<uint8_t>(tree.level - 1u);
+            if ((made != generation && !copy_node(tree, child, level, &child)) || !free_node(tree, old, tree.level)) return aborted ? false : abort_changes("no memory");
+            tree.bytenr = child;
+            tree.level = level;
+        }
+        return true;
     }
 
     // Ends of the leaves that take the items: one if they fit, two of similar size, or as many as it needs.
@@ -850,25 +1162,20 @@ struct BtrfsFs {
 
         uint64_t at[kMaxTreeLevel]{};
         uint32_t slot[kMaxTreeLevel]{};
-        const uint32_t depth = tree.level;
         uint8_t* node = path_buf.data();
         at[0] = tree.bytenr;
+        const uint32_t depth = tree.level;
         for (uint32_t d = 0;; ++d) {
             if (!read_node(at[d], node) || node[0x64] != depth - d) return abort_changes("unreadable tree");
+            if (d > 0 && may_be_shared(tree, node)) return own_path(tree, key, d) && change_item(tree, key, payload, size);
             const uint32_t n = rd_le32(node + 0x60);
             if (d == depth) {
                 if (n > (nodesize - kHeaderSize) / kItemSize) return abort_changes("invalid leaf");
                 break;
             }
             if (n == 0 || n > (nodesize - kHeaderSize) / kKeyPtrSize) return abort_changes("invalid node");
-            uint32_t lo = 0, hi = n; // the last child that does not start after the key, or the first one
-            while (hi - lo > 1u) {
-                const uint32_t mid = (lo + hi) / 2u;
-                if (cmp_key(read_key(node + kHeaderSize + static_cast<size_t>(mid) * kKeyPtrSize), key) <= 0) lo = mid;
-                else hi = mid;
-            }
-            slot[d] = lo;
-            at[d + 1u] = rd_le64(node + kHeaderSize + static_cast<size_t>(lo) * kKeyPtrSize + 17u);
+            slot[d] = child_slot(node, key);
+            at[d + 1u] = rd_le64(node + kHeaderSize + static_cast<size_t>(slot[d]) * kKeyPtrSize + 17u);
             node += nodesize;
         }
 
@@ -920,23 +1227,14 @@ struct BtrfsFs {
             }
             made.clear();
             if (all.failed()) return abort_changes("no memory");
-            if (all.empty() || (d == 0 && all.size() == 1u)) {
+            if (all.empty()) {
                 if (!free_node(tree, at[d], level)) return abort_changes("no memory");
                 if (d > 0) continue;
-                // The root has the generation of the tree: an only child is copied, without any an empty leaf is made.
-                uint64_t where = 0;
-                level = all.empty() ? uint8_t{0} : static_cast<uint8_t>(level - 1u);
-                const Child child = all.empty() ? Child{} : all[0];
-                if (child.gen == generation) {
-                    where = child.ptr;
-                } else {
-                    if (all.empty()) __builtin_memset(node_buf.data(), 0, nodesize);
-                    else if (!read_node(child.ptr, node_buf.data()) || node_buf[0x64] != level) return abort_changes("unreadable tree");
-                    if (!add_node(tree, child.key, level, &where) || (!all.empty() && !free_node(tree, child.ptr, level)) ||
-                        !write_cow_node(node_buf.data(), where, tree.objectid, rd_le32(node_buf.data() + 0x60), level))
-                        return abort_changes("cannot write a node");
-                }
-                if (!made.push(Child{child.key, where, generation})) return abort_changes("no memory");
+                uint64_t where = 0; // of an empty leaf
+                level = 0;
+                __builtin_memset(node_buf.data(), 0, nodesize);
+                if (!add_node(tree, BtrfsKey{}, 0, &where) || !write_cow_node(node_buf.data(), where, tree.objectid, 0, 0) ||
+                    !made.push(Child{BtrfsKey{}, where, generation})) return abort_changes("cannot write a node");
                 break;
             }
             const size_t most = (nodesize - kHeaderSize) / kKeyPtrSize, parts = (all.size() + most - 1u) / most;
@@ -957,18 +1255,19 @@ struct BtrfsFs {
         }
         tree.bytenr = made[0].ptr;
         tree.level = level;
-        return true;
+        return made.size() > 1u || lower_root(tree);
     }
-
-    bool fs_put(const BtrfsKey& k, const uint8_t* data, uint32_t sz) { return change_item(fs_root, k, data, sz); }
-    bool fs_del(const BtrfsKey& k) { return remove_item(fs_root, k); }
 
     // Before a change: what the transaction frees is only available after a commit.
     bool make_room(uint64_t spare = kSpareNodes) {
         if (has_room(spare)) return true;
+        if (replaying) return add_block_group(kBgMetadata) && has_room(spare);
         if (read_only || (dirty && !commit_transaction())) return false;
         return has_room(spare) || (add_block_group(kBgMetadata) && has_room(spare));
     }
+
+    // Without spare nodes files can be removed, but not if that copies nodes of a snapshot.
+    bool make_room_to_remove(const TreeRoot& tree) { return make_room(tree.last_snapshot != 0 ? kSpareNodes : 0u); }
 
     bool alloc_data(uint64_t len, uint64_t* logical) {
         if (alloc_logical(len, sectorsize, kBgData, logical)) return true;
@@ -1224,28 +1523,22 @@ struct BtrfsFs {
 
     // --- Extent Data & CSUM Helpers ---
 
-    bool account_data(uint64_t logical, int64_t change) {
-        ChunkEntry* c = find_chunk(logical);
-        if (!c) return false;
-        bytes_used += static_cast<uint64_t>(change);
-        c->used_change += change;
-        return true;
-    }
-
-    bool record_data_extent_alloc(uint64_t logical, uint64_t len, uint64_t ino, uint64_t file_off,
-                                  const uint8_t* data) {
+    bool add_data_extent(uint64_t logical, uint64_t len, const ExtentRef& ref) {
         uint8_t item[kExtentItemHeaderSize + 29u]{};
         wr_le64(item + 0x00, 1ULL);
         wr_le64(item + 0x08, generation);
         wr_le64(item + 0x10, kExtentFlagData);
-        item[0x18] = kKeyExtentDataRef;
-        wr_le64(item + 0x19, kFsTreeObjectId);
-        wr_le64(item + 0x21, ino);
-        wr_le64(item + 0x29, file_off);
+        item[0x18] = ref.type;
+        ref.encode(item + 0x19);
         wr_le32(item + 0x31, 1u);
-        if (!account_data(logical, static_cast<int64_t>(len)) ||
+        if (!account_space(logical, static_cast<int64_t>(len)) ||
             !change_item(extent_root, BtrfsKey{logical, kKeyExtentItem, len}, item, sizeof(item))) return false;
-        if (!change_free_space(logical, len, false)) return abort_changes("wrong free space tree");
+        return change_free_space(logical, len, false) || abort_changes("wrong free space tree");
+    }
+
+    bool record_data_extent_alloc(const TreeRoot& tree, uint64_t logical, uint64_t len, uint64_t ino, uint64_t file_off,
+                                  const uint8_t* data) {
+        if (!add_data_extent(logical, len, ExtentRef{kKeyExtentDataRef, tree.objectid, ino, file_off})) return false;
         if (csum_root.bytenr == 0 || data == nullptr) return true;
 
         const uint32_t cs = csum_bytes_for(csum_type);
@@ -1293,53 +1586,6 @@ struct BtrfsFs {
         return true;
     }
 
-    static bool is_data_ref(const uint8_t* ref, uint64_t ino, uint64_t offset) {
-        return rd_le64(ref) == kFsTreeObjectId && rd_le64(ref + 8) == ino && rd_le64(ref + 16) == offset;
-    }
-
-    static uint64_t data_ref_hash(uint64_t ino, uint64_t offset) {
-        uint8_t raw[24];
-        wr_le64(raw, kFsTreeObjectId);
-        wr_le64(raw + 8, ino);
-        wr_le64(raw + 16, offset);
-        return (uint64_t{usr::crc32c(~0u, raw, 8)} << 31) ^ usr::crc32c(~0u, raw + 8, 16);
-    }
-
-    // One file extent item more or less refers to a data extent; "offset" is where the extent would start in the file.
-    // Without any reference the extent is free.
-    bool count_data_ref(uint64_t logical, uint64_t len, uint64_t ino, uint64_t offset, bool more) {
-        const BtrfsKey key{logical, kKeyExtentItem, len};
-        usr::Vec<uint8_t> item, single;
-        if (!read_item(extent_root, key, item) || item.size() < kExtentItemHeaderSize) return abort_changes("data extent without an item");
-        size_t at = kExtentItemHeaderSize;
-        for (; at < item.size(); at += item[at] == kKeyExtentDataRef ? 29u : 13u) {
-            if (item[at] != kKeyExtentDataRef && item[at] != kKeySharedDataRef) return abort_changes("unknown reference to a data extent");
-            if (item[at] == kKeyExtentDataRef && at + 29u <= item.size() && is_data_ref(item.data() + at + 1u, ino, offset)) break;
-        }
-        const uint64_t refs = rd_le64(item.data()) + (more ? 1ULL : ~0ULL);
-        const uint32_t change = more ? 1u : ~0u;
-        if (at < item.size()) {
-            const uint32_t count = rd_le32(item.data() + at + 25u) + change;
-            wr_le32(item.data() + at + 25u, count);
-            if (count == 0) {
-                __builtin_memmove(item.data() + at, item.data() + at + 29u, item.size() - at - 29u);
-                (void)item.resize(item.size() - 29u);
-            }
-        } else {
-            BtrfsKey k{logical, kKeyExtentDataRef, data_ref_hash(ino, offset)};
-            while (read_item(extent_root, k, single) && single.size() == 28u && !is_data_ref(single.data(), ino, offset)) ++k.offset;
-            if (single.size() != 28u) return abort_changes("data extent without a reference");
-            const uint32_t count = rd_le32(single.data() + 24) + change;
-            wr_le32(single.data() + 24, count);
-            if (!(count ? change_item(extent_root, k, single.data(), 28u) : remove_item(extent_root, k))) return false;
-        }
-        wr_le64(item.data(), refs);
-        if (refs != 0) return change_item(extent_root, key, item.data(), static_cast<uint32_t>(item.size()));
-        if (!deferred_frees.push(AllocRange{logical, len}) || !account_data(logical, -static_cast<int64_t>(len))) return abort_changes("cannot free an extent");
-        if (!change_free_space(logical, len, true)) return abort_changes("wrong free space tree");
-        return remove_item(extent_root, key) && remove_csums(logical, len);
-    }
-
     // --- Transaction Commit (Atomic CoW Superblock Update) ---
 
     bool write_root_item(TreeRoot& tree) {
@@ -1354,16 +1600,26 @@ struct BtrfsFs {
         wr_le64(raw.data() + 0xA0, generation);
         wr_le64(raw.data() + 0xB0, tree.bytenr);
         wr_le64(raw.data() + 0xC0, tree.bytes_used);
+        wr_le64(raw.data() + 0xC8, tree.last_snapshot);
+        wr_le32(raw.data() + 0xD8, tree.refs);
+        write_key(raw.data() + 0xDC, tree.drop_progress);
+        raw[0xED] = tree.drop_level;
         raw[0xEE] = tree.level;
         if (raw.size() >= kRootItemV2Size) wr_le64(raw.data() + 0xEF, generation);
+        if (raw.size() >= kRootItemSize && tree.is_subvol()) {
+            wr_le64(raw.data() + 0x127, generation);
+            wr_le64(raw.data() + 0x147, now_sec());
+            wr_le32(raw.data() + 0x14F, 0);
+        }
         tree.dirty = false;
         return change_item(root_tree, key, raw.data(), static_cast<uint32_t>(raw.size()));
     }
 
     bool apply_block_change(const BlockChange& c) {
-        const BtrfsKey key = skinny_metadata ? BtrfsKey{c.logical, kKeyMetadataItem, c.level} : BtrfsKey{c.logical, kKeyExtentItem, nodesize};
+        BtrfsKey key = skinny_metadata ? BtrfsKey{c.logical, kKeyMetadataItem, c.level} : BtrfsKey{c.logical, kKeyExtentItem, nodesize};
         if (!change_free_space(c.logical, nodesize, !c.added)) return false;
-        if (!c.added) return remove_item(extent_root, key);
+        usr::Vec<uint8_t> old;
+        if (!c.added) return find_extent(Extent{c.logical, nodesize, true, c.level}, &key, old) && remove_item(extent_root, key);
         uint8_t item[kExtentItemHeaderSize + kKeySize + 1u + 9u]{};
         uint32_t size = kExtentItemHeaderSize;
         wr_le64(item + 0x00, 1ULL);
@@ -1409,7 +1665,12 @@ struct BtrfsFs {
                     more = true;
                 }
             }
-            TreeRoot* const trees[] = {&fs_root, &csum_root, &extent_root, &dev_root, &block_group_root, &free_space_root};
+            for (TreeRoot& tree : subvols) {
+                if (!tree.dirty) continue;
+                if (!write_root_item(tree)) return false;
+                more = true;
+            }
+            TreeRoot* const trees[] = {&uuid_root, &csum_root, &extent_root, &dev_root, &block_group_root, &free_space_root};
             for (TreeRoot* tree : trees) {
                 if (!tree->dirty) continue;
                 if (!write_root_item(*tree)) return false;
@@ -1430,8 +1691,10 @@ struct BtrfsFs {
 
         wr_le64(sb_raw + 0x48, generation);
         wr_le64(sb_raw + 0x50, root_tree.bytenr);
+        wr_le64(sb_raw + 0x60, 0); // the log tree is replayed
         wr_le64(sb_raw + 0x78, bytes_used);
         sb_raw[0xC6] = root_tree.level;
+        sb_raw[0xC8] = 0;
         if (chunk_tree.dirty) {
             wr_le64(sb_raw + 0x58, chunk_tree.bytenr);
             wr_le64(sb_raw + 0xA4, generation);
@@ -1456,11 +1719,11 @@ struct BtrfsFs {
 
     // --- Inode & Directory Helpers ---
 
-    bool read_inode_raw(uint64_t ino, uint8_t out[kInodeItemSize]) {
+    bool read_inode_raw(const TreeRoot& tree, uint64_t ino, uint8_t out[kInodeItemSize]) {
         bool found = false;
         const BtrfsKey min_k{ino, kKeyInodeItem, 0};
         const BtrfsKey max_k{ino, kKeyInodeItem, ~0ULL};
-        if (!btree_scan(fs_root.bytenr, min_k, max_k,
+        if (!btree_scan(tree.bytenr, min_k, max_k,
                         [&](const BtrfsKey&, const uint8_t* data, size_t sz) -> bool {
                             if (sz < kInodeItemSize) return true;
                             __builtin_memcpy(out, data, kInodeItemSize);
@@ -1491,16 +1754,21 @@ struct BtrfsFs {
         out->is_symlink = (mode & 0170000u) == 0120000u;
     }
 
-    bool read_inode(uint64_t ino, BtrfsInode* out) {
+    bool read_inode(const TreeRoot& tree, uint64_t ino, BtrfsInode* out) {
         uint8_t raw[kInodeItemSize];
-        if (!read_inode_raw(ino, raw)) return false;
+        if (!read_inode_raw(tree, ino, raw)) return false;
         decode_inode(ino, raw, out);
+        out->root = tree.objectid;
         return true;
     }
 
+    bool read_again(BtrfsInode& n) { return n.ino == kEmptySubvolIno || read_inode(tree_of(n), n.ino, &n); }
+
     bool write_inode_item(const BtrfsInode& ino) {
         uint8_t raw[kInodeItemSize]{};
-        (void)read_inode_raw(ino.ino, raw);
+        TreeRoot& tree = tree_of(ino);
+        if (!can_change(ino)) return false;
+        (void)read_inode_raw(tree, ino.ino, raw);
         if (rd_le64(raw + 0x00) == 0) wr_le64(raw + 0x00, generation);
         wr_le64(raw + 0x08, generation);
         wr_le64(raw + 0x10, ino.size);
@@ -1515,45 +1783,73 @@ struct BtrfsFs {
         wr_le64(raw + 0x88, ino.mtime_sec);
         wr_le32(raw + 0x90, ino.mtime_nsec);
         if (rd_le64(raw + 0x94) == 0) wr_le64(raw + 0x94, ino.ctime_sec);
-        const bool ok = fs_put(BtrfsKey{ino.ino, kKeyInodeItem, 0}, raw, kInodeItemSize);
-        if (ok && ino.ino == root_inode.ino) root_inode = ino;
+        const bool ok = change_item(tree, BtrfsKey{ino.ino, kKeyInodeItem, 0}, raw, kInodeItemSize);
+        if (ok && ino.ino == root_inode.ino && ino.root == root_inode.root) root_inode = ino;
         return ok;
     }
 
-    bool dir_lookup_key_type(uint64_t dir_ino, uint8_t key_type,
-                             const char* name, size_t nlen, uint64_t* child_ino,
-                             uint64_t* dir_idx_out = nullptr) {
-        bool found = false;
-        const BtrfsKey min_k{dir_ino, key_type, 0};
-        const BtrfsKey max_k{dir_ino, key_type, ~0ULL};
-        (void)btree_scan(fs_root.bytenr, min_k, max_k,
-                         [&](const BtrfsKey& k, const uint8_t* data, size_t sz) -> bool {
-                             size_t off = 0;
-                             while (off + kDirItemHeaderSize <= sz) {
-                                 const BtrfsKey loc = read_key(data + off);
-                                 const uint16_t data_len = rd_le16(data + off + 0x19);
-                                 const uint16_t name_len = rd_le16(data + off + 0x1B);
-                                 const size_t entry_sz = kDirItemHeaderSize + name_len + data_len;
-                                 if (off + entry_sz > sz) break;
-                                 if (name_len == nlen &&
-                                     __builtin_memcmp(data + off + kDirItemHeaderSize, name, nlen) == 0 &&
-                                     loc.type == kKeyInodeItem) {
-                                     *child_ino = loc.objectid;
-                                     if (dir_idx_out) *dir_idx_out = k.offset;
-                                     found = true;
-                                     return false;
-                                 }
-                                 off += entry_sz;
-                             }
-                             return true;
-                         });
-        return found;
+    // Calls fn(place, entry, name, length) for the entries of a directory item until it returns false.
+    template <class Fn> static bool each_entry(const uint8_t* data, size_t size, Fn&& fn) {
+        for (size_t at = 0; at + kDirItemHeaderSize <= size;) {
+            const uint8_t* const p = data + at;
+            const size_t name_len = rd_le16(p + 0x1B), len = kDirItemHeaderSize + name_len + rd_le16(p + 0x19);
+            if (at + len > size) break;
+            if (!fn(p, len, p + kDirItemHeaderSize, name_len)) return false;
+            at += len;
+        }
+        return true;
     }
 
-    bool dir_lookup(uint64_t dir_ino, const char* name, size_t nlen,
-                    uint64_t* child_ino, uint64_t* dir_idx_out = nullptr) {
-        if (dir_lookup_key_type(dir_ino, kKeyDirIndex, name, nlen, child_ino, dir_idx_out)) return true;
-        return dir_lookup_key_type(dir_ino, kKeyDirItem, name, nlen, child_ino, nullptr);
+    static bool is_name(const uint8_t* name, size_t len, const char* want, size_t want_len) {
+        return len == want_len && __builtin_memcmp(name, want, len) == 0;
+    }
+
+    static DirEntry decode_entry(const uint8_t* p, uint64_t index) {
+        const BtrfsKey at = read_key(p);
+        return DirEntry{at.objectid, index, p[0x1D], at.type == kKeyRootItem};
+    }
+
+    // The place of the entry in the order of the directory is only looked up to change it.
+    bool dir_lookup(const TreeRoot& tree, uint64_t dir, const char* name, size_t nlen, DirEntry* out, bool with_index = false) {
+        usr::Vec<uint8_t> same_hash;
+        bool found = false;
+        if (!read_item(tree, BtrfsKey{dir, kKeyDirItem, btrfs_name_hash(name, nlen)}, same_hash)) return false;
+        (void)each_entry(same_hash.data(), same_hash.size(), [&](const uint8_t* entry, size_t, const uint8_t* n, size_t len) {
+            if (!is_name(n, len, name, nlen)) return true;
+            *out = decode_entry(entry, 0);
+            found = true;
+            return false;
+        });
+        if (!found || !with_index) return found;
+        return btree_scan(tree.bytenr, BtrfsKey{dir, kKeyDirIndex, 0}, BtrfsKey{dir, kKeyDirIndex, ~0ULL}, [&](const BtrfsKey& k, const uint8_t* data, size_t size) {
+            return each_entry(data, size, [&](const uint8_t*, size_t, const uint8_t* n, size_t len) {
+                if (is_name(n, len, name, nlen)) out->index = k.offset;
+                return out->index == 0;
+            });
+        });
+    }
+
+    // Whether a directory is where a subvolume is. A snapshot of the directory has the entry, too.
+    bool has_subvol(const BtrfsInode& dir, const DirEntry& e, const char* name, size_t nlen) {
+        usr::Vec<uint8_t> ref;
+        return read_item(root_tree, BtrfsKey{dir.root, kKeyRootRef, e.id}, ref) && ref.size() == kRootRefHeaderSize + nlen &&
+               rd_le64(ref.data()) == dir.ino && __builtin_memcmp(ref.data() + kRootRefHeaderSize, name, nlen) == 0;
+    }
+
+    bool lookup(const BtrfsInode& dir, const char* name, size_t nlen, BtrfsInode* out, DirEntry* entry = nullptr) {
+        DirEntry e{};
+        if (!dir_lookup(tree_of(dir), dir.ino, name, nlen, &e, entry != nullptr)) return false;
+        if (entry) *entry = e;
+        if (!e.is_subvol) return read_inode(tree_of(dir), e.id, out);
+        const TreeRoot& tree = tree_of(e.id);
+        if (tree.refs != 0 && has_subvol(dir, e, name, nlen)) return read_inode(tree, tree.dirid, out);
+        *out = BtrfsInode{};
+        out->ino = kEmptySubvolIno;
+        out->root = dir.root;
+        out->mode = 0040555u;
+        out->nlink = 1u;
+        out->is_dir = true;
+        return true;
     }
 
     bool resolve_path(const char* rel, size_t rlen, BtrfsInode* out) {
@@ -1573,9 +1869,9 @@ struct BtrfsFs {
             const size_t clen = p - start;
             if (clen == 1 && rel[start] == '.') continue;
             if (!cur.is_dir) return false;
-            uint64_t child_ino = 0;
-            if (!dir_lookup(cur.ino, rel + start, clen, &child_ino)) return false;
-            if (!read_inode(child_ino, &cur)) return false;
+            BtrfsInode next{};
+            if (!lookup(cur, rel + start, clen, &next)) return false;
+            cur = next;
         }
         *out = cur;
         return true;
@@ -1603,191 +1899,176 @@ struct BtrfsFs {
     }
 
     // Calls add(name, length, is a directory)
-    template <class Add> bool list_dir(uint64_t dir_ino, Add&& add) {
+    template <class Add> bool list_dir(const BtrfsInode& dir, Add&& add) {
+        const TreeRoot& tree = tree_of(dir);
         bool any = false;
-        auto scan_type = [&](uint8_t key_type) {
-            return btree_scan(fs_root.bytenr, BtrfsKey{dir_ino, key_type, 0}, BtrfsKey{dir_ino, key_type, ~0ULL},
-                              [&](const BtrfsKey&, const uint8_t* data, size_t sz) -> bool {
-                                  size_t off = 0;
-                                  while (off + kDirItemHeaderSize <= sz) {
-                                      const uint16_t data_len = rd_le16(data + off + 0x19);
-                                      const uint16_t name_len = rd_le16(data + off + 0x1B);
-                                      const size_t entry_sz = kDirItemHeaderSize + name_len + data_len;
-                                      if (off + entry_sz > sz) break;
-                                      if (name_len > 0) {
-                                          add(reinterpret_cast<const char*>(data + off + kDirItemHeaderSize), name_len, data[off + 0x1D] == kFtDir);
-                                          any = true;
-                                      }
-                                      off += entry_sz;
-                                  }
-                                  return true;
-                              });
+        auto scan_type = [&](uint8_t type) {
+            return btree_scan(tree.bytenr, BtrfsKey{dir.ino, type, 0}, BtrfsKey{dir.ino, type, ~0ULL}, [&](const BtrfsKey&, const uint8_t* data, size_t size) {
+                return each_entry(data, size, [&](const uint8_t* entry, size_t, const uint8_t* name, size_t len) {
+                    if (len > 0) add(reinterpret_cast<const char*>(name), len, entry[0x1D] == kFtDir), any = true;
+                    return true;
+                });
+            });
         };
         return scan_type(kKeyDirIndex) && (any || scan_type(kKeyDirItem));
     }
 
-    bool dir_is_empty(uint64_t dir_ino) {
-        bool has_entry = false;
-        (void)btree_scan(fs_root.bytenr,
-                         BtrfsKey{dir_ino, kKeyDirIndex, 0},
-                         BtrfsKey{dir_ino, kKeyDirIndex, ~0ULL},
-                         [&](const BtrfsKey&, const uint8_t*, size_t sz) -> bool {
-                             if (sz >= kDirItemHeaderSize) has_entry = true;
-                             return !has_entry;
-                         });
-        return !has_entry;
+    bool dir_is_empty(const BtrfsInode& dir) {
+        bool empty = true;
+        return list_dir(dir, [&](const char*, size_t, bool) { empty = false; }) && empty;
     }
 
     // Whether a directory is another one or anywhere below it.
-    bool is_within(uint64_t ino, uint64_t dir_ino) {
-        while (ino != dir_ino) {
+    bool is_within(const BtrfsInode& n, const BtrfsInode& dir) {
+        uint64_t root = n.root, ino = n.ino;
+        while (root != dir.root || ino != dir.ino) {
             uint64_t parent = ino; // the root is its own parent
-            (void)btree_scan(fs_root.bytenr, BtrfsKey{ino, kKeyInodeRef, 0}, BtrfsKey{ino, kKeyInodeRef, ~0ULL},
-                             [&](const BtrfsKey& k, const uint8_t*, size_t) -> bool {
-                                 parent = k.offset;
-                                 return false;
-                             });
-            if (parent == ino) return false;
+            const TreeRoot& tree = tree_of(root);
+            if (ino != tree.dirid) {
+                for (uint8_t type = kKeyInodeRef; type <= kKeyInodeExtref && parent == ino; ++type) {
+                    (void)btree_scan(tree.bytenr, BtrfsKey{ino, type, 0}, BtrfsKey{ino, type, ~0ULL}, [&](const BtrfsKey& k, const uint8_t* data, size_t size) {
+                        parent = type == kKeyInodeRef ? k.offset : size >= kInodeExtrefHeaderSize ? rd_le64(data) : ino;
+                        return false;
+                    });
+                }
+                if (parent == ino) return false;
+            } else {
+                uint64_t above = 0;
+                (void)btree_scan(root_tree.bytenr, BtrfsKey{root, kKeyRootBackref, 0}, BtrfsKey{root, kKeyRootBackref, ~0ULL}, [&](const BtrfsKey& k, const uint8_t* data, size_t size) {
+                    if (size >= kRootRefHeaderSize) above = k.offset, parent = rd_le64(data);
+                    return false;
+                });
+                if (above == 0) return false;
+                root = above;
+            }
             ino = parent;
         }
         return true;
     }
 
-    uint64_t next_dir_index(uint64_t dir_ino) {
-        uint64_t max_idx = 1ULL;
-        (void)btree_scan(fs_root.bytenr,
-                         BtrfsKey{dir_ino, kKeyDirIndex, 0},
-                         BtrfsKey{dir_ino, kKeyDirIndex, ~0ULL},
-                         [&](const BtrfsKey& k, const uint8_t*, size_t) -> bool {
-                             if (k.offset > max_idx) max_idx = k.offset;
-                             return true;
-                         });
-        return max_idx + 1ULL;
+    uint64_t next_dir_index(const TreeRoot& tree, uint64_t dir) {
+        BtrfsKey last{};
+        const bool any = find_last(tree, BtrfsKey{dir, kKeyDirIndex, ~0ULL}, &last) && last.objectid == dir && last.type == kKeyDirIndex;
+        return any && last.offset > 1u ? last.offset + 1u : 2u;
     }
 
-    bool add_dir_entry(uint64_t dir_ino, uint64_t child_ino, uint8_t ft,
-                       const char* name, size_t nlen) {
-        if (nlen == 0 || nlen > 255u) return false;
-        const uint64_t idx = next_dir_index(dir_ino);
-        const uint64_t hash = btrfs_name_hash(name, nlen);
+    // Names of an inode: INODE_REF items have those in one directory, INODE_EXTREF items those with the same hash that found no space there.
+    struct NameRef {
+        uint64_t dir;
+        uint64_t index;
+        const uint8_t* name;
+        size_t   len;
+        const uint8_t* raw;
+        size_t   size;
+    };
 
-        // 1. Build 30 + nlen DIR_ITEM / DIR_INDEX entry.
-        usr::Vec<uint8_t> entry;
-        if (!entry.resize(kDirItemHeaderSize + nlen)) return false;
-        __builtin_memset(entry.data(), 0, kDirItemHeaderSize);
-        write_key(entry.data(), BtrfsKey{child_ino, kKeyInodeItem, 0});
+    template <class Fn> static bool each_name(const BtrfsKey& k, const uint8_t* data, size_t size, Fn&& fn) {
+        const bool ext = k.type == kKeyInodeExtref;
+        const size_t header = ext ? kInodeExtrefHeaderSize : kInodeRefHeaderSize;
+        for (size_t at = 0; at + header <= size;) {
+            const uint8_t* const p = data + at;
+            const size_t len = rd_le16(p + header - 2u);
+            if (at + header + len > size) break;
+            if (!fn(NameRef{ext ? rd_le64(p) : k.offset, rd_le64(p + (ext ? 8 : 0)), p + header, len, p, header + len})) return false;
+            at += header + len;
+        }
+        return true;
+    }
+
+    static BtrfsKey extref_key(uint64_t ino, uint64_t dir, const char* name, size_t len) {
+        return BtrfsKey{ino, kKeyInodeExtref, usr::crc32c(static_cast<uint32_t>(dir), reinterpret_cast<const uint8_t*>(name), len)};
+    }
+
+    bool change_size_of_dir(TreeRoot& tree, uint64_t dir, size_t nlen, bool more) {
+        BtrfsInode p{};
+        if (!read_inode(tree, dir, &p)) return abort_changes("directory without an inode");
+        const uint64_t names = uint64_t{nlen} * 2u;
+        p.size = more ? p.size + names : p.size > names ? p.size - names : 0u;
+        p.mtime_sec = p.ctime_sec = now_sec();
+        p.mtime_nsec = p.ctime_nsec = 0;
+        ++p.sequence;
+        return write_inode_item(p);
+    }
+
+    // An entry for an inode or a subvolume ("location"), in both orders that a directory has
+    bool add_dir_items(TreeRoot& tree, uint64_t dir, const BtrfsKey& location, uint8_t type, const char* name, size_t nlen, uint64_t index) {
+        usr::Vec<uint8_t> entry, same_hash;
+        if (nlen == 0 || nlen > 255u || !entry.resize(kDirItemHeaderSize + nlen)) return false;
+        write_key(entry.data(), location);
         wr_le64(entry.data() + 0x11, generation);
-        wr_le16(entry.data() + 0x19, 0u);
         wr_le16(entry.data() + 0x1B, static_cast<uint16_t>(nlen));
-        entry[0x1D] = ft;
+        entry[0x1D] = type;
         __builtin_memcpy(entry.data() + kDirItemHeaderSize, name, nlen);
-
-        // 2. Insert DIR_INDEX.
-        if (!fs_put(BtrfsKey{dir_ino, kKeyDirIndex, idx}, entry.data(), static_cast<uint32_t>(entry.size()))) {
-            return false;
-        }
-
-        // 3. Insert or append to DIR_ITEM (handles CRC32C hash collisions cleanly).
-        const BtrfsKey dk{dir_ino, kKeyDirItem, hash};
-        usr::Vec<uint8_t> dpayload;
-        (void)btree_scan(fs_root.bytenr, dk, dk,
-                         [&](const BtrfsKey&, const uint8_t* data, size_t sz) -> bool {
-                             (void)dpayload.append(data, sz);
-                             return false;
-                         });
-        if (!dpayload.append(entry.data(), entry.size())) return false;
-        if (!fs_put(dk, dpayload.data(), static_cast<uint32_t>(dpayload.size()))) return false;
-
-        // 4. Insert/append INODE_REF (child_ino, INODE_REF, dir_ino).
-        const BtrfsKey rk{child_ino, kKeyInodeRef, dir_ino};
-        usr::Vec<uint8_t> rpayload;
-        (void)btree_scan(fs_root.bytenr, rk, rk,
-                         [&](const BtrfsKey&, const uint8_t* data, size_t sz) -> bool {
-                             (void)rpayload.append(data, sz);
-                             return false;
-                         });
-        const size_t roff = rpayload.size();
-        if (!rpayload.resize(roff + kInodeRefHeaderSize + nlen)) return false;
-        wr_le64(rpayload.data() + roff + 0x00, idx);
-        wr_le16(rpayload.data() + roff + 0x08, static_cast<uint16_t>(nlen));
-        __builtin_memcpy(rpayload.data() + roff + kInodeRefHeaderSize, name, nlen);
-        if (!fs_put(rk, rpayload.data(), static_cast<uint32_t>(rpayload.size()))) return false;
-
-        // 5. Update parent directory INODE_ITEM size & timestamps.
-        BtrfsInode p{};
-        if (read_inode(dir_ino, &p)) {
-            p.size += static_cast<uint64_t>(nlen) * 2ULL;
-            p.mtime_sec = p.ctime_sec = now_sec();
-            ++p.sequence;
-            if (!write_inode_item(p)) return false;
-        }
-        return true;
+        if (!change_item(tree, BtrfsKey{dir, kKeyDirIndex, index}, entry.data(), static_cast<uint32_t>(entry.size()))) return false;
+        const BtrfsKey key{dir, kKeyDirItem, btrfs_name_hash(name, nlen)};
+        (void)read_item(tree, key, same_hash);
+        return same_hash.append(entry.data(), entry.size()) && change_item(tree, key, same_hash.data(), static_cast<uint32_t>(same_hash.size())) &&
+               change_size_of_dir(tree, dir, nlen, true);
     }
 
-    bool remove_dir_entry(uint64_t dir_ino, uint64_t child_ino,
-                          const char* name, size_t nlen, uint64_t dir_idx) {
-        // 1. Delete DIR_INDEX.
-        if (dir_idx != 0) (void)fs_del(BtrfsKey{dir_ino, kKeyDirIndex, dir_idx});
-
-        // 2. Remove matching entry from DIR_ITEM (preserve other hash-colliding entries if any).
-        const BtrfsKey dk{dir_ino, kKeyDirItem, btrfs_name_hash(name, nlen)};
-        usr::Vec<uint8_t> kept;
-        bool had_dk = false;
-        (void)btree_scan(fs_root.bytenr, dk, dk,
-                         [&](const BtrfsKey&, const uint8_t* data, size_t sz) -> bool {
-                             had_dk = true;
-                             size_t off = 0;
-                             while (off + kDirItemHeaderSize <= sz) {
-                                 const uint16_t dlen = rd_le16(data + off + 0x19);
-                                 const uint16_t nml = rd_le16(data + off + 0x1B);
-                                 const size_t esz = kDirItemHeaderSize + nml + dlen;
-                                 if (off + esz > sz) break;
-                                 const bool match = (nml == nlen &&
-                                     __builtin_memcmp(data + off + kDirItemHeaderSize, name, nlen) == 0);
-                                 if (!match) (void)kept.append(data + off, esz);
-                                 off += esz;
-                             }
-                             return false;
-                         });
-        if (had_dk) {
-            if (kept.empty()) (void)fs_del(dk);
-            else (void)fs_put(dk, kept.data(), static_cast<uint32_t>(kept.size()));
+    bool remove_dir_items(TreeRoot& tree, uint64_t dir, const char* name, size_t nlen, uint64_t index) {
+        const BtrfsKey key{dir, kKeyDirItem, btrfs_name_hash(name, nlen)};
+        usr::Vec<uint8_t> old, kept;
+        if (index != 0 && !remove_item(tree, BtrfsKey{dir, kKeyDirIndex, index}) && aborted) return false;
+        if (read_item(tree, key, old)) {
+            (void)each_entry(old.data(), old.size(), [&](const uint8_t* entry, size_t len, const uint8_t* n, size_t n_len) {
+                if (!is_name(n, n_len, name, nlen)) (void)kept.append(entry, len);
+                return true;
+            });
+            if (kept.failed() || !change_item(tree, key, kept.empty() ? nullptr : kept.data(), static_cast<uint32_t>(kept.size()))) return false;
         }
+        return change_size_of_dir(tree, dir, nlen, false);
+    }
 
-        // 3. Remove matching entry from INODE_REF.
-        const BtrfsKey rk{child_ino, kKeyInodeRef, dir_ino};
-        usr::Vec<uint8_t> rkept;
-        bool had_rk = false;
-        (void)btree_scan(fs_root.bytenr, rk, rk,
-                         [&](const BtrfsKey&, const uint8_t* data, size_t sz) -> bool {
-                             had_rk = true;
-                             size_t off = 0;
-                             while (off + kInodeRefHeaderSize <= sz) {
-                                 const uint16_t nml = rd_le16(data + off + 0x08);
-                                 const size_t esz = kInodeRefHeaderSize + nml;
-                                 if (off + esz > sz) break;
-                                 const bool match = (nml == nlen &&
-                                     __builtin_memcmp(data + off + kInodeRefHeaderSize, name, nlen) == 0);
-                                 if (!match) (void)rkept.append(data + off, esz);
-                                 off += esz;
-                             }
-                             return false;
-                         });
-        if (had_rk) {
-            if (rkept.empty()) (void)fs_del(rk);
-            else (void)fs_put(rk, rkept.data(), static_cast<uint32_t>(rkept.size()));
+    bool add_inode_ref(TreeRoot& tree, uint64_t ino, uint64_t dir, const char* name, size_t nlen, uint64_t index) {
+        BtrfsKey key{ino, kKeyInodeRef, dir};
+        usr::Vec<uint8_t> refs;
+        (void)read_item(tree, key, refs);
+        size_t at = refs.size(), header = kInodeRefHeaderSize;
+        if (at + header + nlen > (nodesize - kHeaderSize) / 4u) {
+            key = extref_key(ino, dir, name, nlen);
+            (void)read_item(tree, key, refs);
+            at = refs.size(), header = kInodeExtrefHeaderSize;
         }
+        if (!refs.resize(at + header + nlen)) return false;
+        uint8_t* p = refs.data() + at;
+        if (header == kInodeExtrefHeaderSize) wr_le64(p, dir), p += 8;
+        wr_le64(p, index);
+        wr_le16(p + 8, static_cast<uint16_t>(nlen));
+        __builtin_memcpy(p + 10, name, nlen);
+        return change_item(tree, key, refs.data(), static_cast<uint32_t>(refs.size()));
+    }
 
-        // 4. Update parent directory INODE_ITEM.
-        BtrfsInode p{};
-        if (read_inode(dir_ino, &p)) {
-            const uint64_t dec = static_cast<uint64_t>(nlen) * 2ULL;
-            p.size = (p.size > dec) ? (p.size - dec) : 0ULL;
-            p.mtime_sec = p.ctime_sec = now_sec();
-            ++p.sequence;
-            (void)write_inode_item(p);
+    // The item that has a name of an inode, and the item without it
+    bool find_inode_ref(const TreeRoot& tree, uint64_t ino, uint64_t dir, const char* name, size_t nlen, BtrfsKey* key, usr::Vec<uint8_t>& rest) {
+        usr::Vec<uint8_t> refs;
+        const BtrfsKey keys[] = {BtrfsKey{ino, kKeyInodeRef, dir}, extref_key(ino, dir, name, nlen)};
+        for (const BtrfsKey& k : keys) {
+            bool found = false;
+            rest.clear();
+            if (!read_item(tree, k, refs)) continue;
+            (void)each_name(k, refs.data(), refs.size(), [&](const NameRef& n) {
+                if (n.dir == dir && is_name(n.name, n.len, name, nlen)) found = true;
+                else (void)rest.append(n.raw, n.size);
+                return true;
+            });
+            *key = k;
+            if (found) return !rest.failed();
         }
-        return true;
+        return false;
+    }
+
+    bool add_dir_entry(TreeRoot& tree, uint64_t dir, uint64_t ino, uint8_t type, const char* name, size_t nlen) {
+        const uint64_t index = next_dir_index(tree, dir);
+        return add_dir_items(tree, dir, BtrfsKey{ino, kKeyInodeItem, 0}, type, name, nlen, index) && add_inode_ref(tree, ino, dir, name, nlen, index);
+    }
+
+    bool remove_dir_entry(TreeRoot& tree, uint64_t dir, uint64_t ino, const char* name, size_t nlen, uint64_t index) {
+        BtrfsKey key{};
+        usr::Vec<uint8_t> rest;
+        if (find_inode_ref(tree, ino, dir, name, nlen, &key, rest) &&
+            !change_item(tree, key, rest.empty() ? nullptr : rest.data(), static_cast<uint32_t>(rest.size()))) return false;
+        return !aborted && remove_dir_items(tree, dir, name, nlen, index);
     }
 
     // --- File Read ---
@@ -1804,7 +2085,7 @@ struct BtrfsFs {
         const BtrfsKey max_k{ino.ino, kKeyExtentData, req_end - 1u};
         bool io_err = false;
 
-        if (!btree_scan(fs_root.bytenr, min_k, max_k,
+        if (!btree_scan(tree_of(ino).bytenr, min_k, max_k,
                         [&](const BtrfsKey& k, const uint8_t* data, size_t sz) -> bool {
                             if (sz < kExtentInlineOffset) return true;
                             const uint64_t ram_bytes = rd_le64(data + 0x08);
@@ -1906,16 +2187,26 @@ struct BtrfsFs {
 
     // --- File Create / Mkdir / Unlink / Rename / Truncate / Write ---
 
-    bool create_entry(uint64_t dir_ino, const char* name, size_t nlen, uint32_t mode,
-                      uint32_t uid, uint32_t gid, BtrfsInode* out) {
-        if (!make_room() || nlen == 0 || nlen > 255u) return false;
-        uint64_t existing = 0;
-        if (dir_lookup(dir_ino, name, nlen, &existing)) return false;
+    // Highest number in use + 1, of inodes or in the root tree of subvolumes
+    uint64_t next_id(const TreeRoot& tree) {
+        BtrfsKey last{};
+        const bool any = find_last(tree, BtrfsKey{kLastFreeObjectId, 255u, ~0ULL}, &last);
+        return any && last.objectid >= kFirstFreeObjectId ? last.objectid + 1u : kFirstFreeObjectId + 1u;
+    }
 
-        const uint64_t ino_num = next_ino++;
+    bool create_entry(const BtrfsInode& dir, const char* name, size_t nlen, uint32_t mode,
+                      uint32_t uid, uint32_t gid, BtrfsInode* out) {
+        TreeRoot& tree = tree_of(dir);
+        if (!can_change(dir) || !make_room() || nlen == 0 || nlen > 255u) return false;
+        DirEntry existing{};
+        if (dir_lookup(tree, dir.ino, name, nlen, &existing)) return false;
+
+        if (tree.next_ino == 0) tree.next_ino = next_id(tree);
+        const uint64_t ino_num = tree.next_ino++;
         const uint64_t now = now_sec();
         BtrfsInode ino{};
         ino.ino = ino_num;
+        ino.root = tree.objectid;
         ino.size = 0;
         ino.nbytes = 0;
         ino.nlink = 1u;
@@ -1929,7 +2220,7 @@ struct BtrfsFs {
 
         if (!write_inode_item(ino)) return false;
         const uint8_t ft = ino.is_dir ? kFtDir : (ino.is_symlink ? kFtSymlink : kFtRegFile);
-        if (!add_dir_entry(dir_ino, ino_num, ft, name, nlen)) return false;
+        if (!add_dir_entry(tree, dir.ino, ino_num, ft, name, nlen)) return false;
         if (out) *out = ino;
         return true;
     }
@@ -1947,11 +2238,12 @@ struct BtrfsFs {
 
         uint64_t end() const { return file_off + file_len; }
         uint64_t ref_offset() const { return file_off - disk_offset; }
+        bool has_space() const { return type != kExtentInline && disk_bytenr != 0; }
     };
 
-    void collect_extents(uint64_t ino, usr::Vec<OldExtent>& out) {
+    void collect_extents(const TreeRoot& tree, uint64_t ino, usr::Vec<OldExtent>& out) {
         out.clear();
-        (void)btree_scan(fs_root.bytenr,
+        (void)btree_scan(tree.bytenr,
                          BtrfsKey{ino, kKeyExtentData, 0},
                          BtrfsKey{ino, kKeyExtentData, ~0ULL},
                          [&](const BtrfsKey& k, const uint8_t* data, size_t sz) -> bool {
@@ -1976,7 +2268,7 @@ struct BtrfsFs {
                          });
     }
 
-    bool write_reg_extent_item(uint64_t ino, uint64_t file_off, uint64_t disk_bytenr,
+    bool write_reg_extent_item(TreeRoot& tree, uint64_t ino, uint64_t file_off, uint64_t disk_bytenr,
                                uint64_t disk_num_bytes, uint64_t disk_offset, uint64_t num_bytes) {
         uint8_t ext[kExtentRegSize]{};
         wr_le64(ext + 0x00, generation);
@@ -1989,41 +2281,70 @@ struct BtrfsFs {
         wr_le64(ext + 0x1D, disk_num_bytes);
         wr_le64(ext + 0x25, disk_offset);
         wr_le64(ext + 0x2D, num_bytes);
-        return fs_put(BtrfsKey{ino, kKeyExtentData, file_off}, ext, kExtentRegSize);
+        return change_item(tree, BtrfsKey{ino, kKeyExtentData, file_off}, ext, kExtentRegSize);
     }
 
     // Keeps a part of an extent, which stays compressed or preallocated.
-    bool write_extent_part(uint64_t ino, const OldExtent& e, uint64_t from, uint64_t to) {
+    bool write_extent_part(TreeRoot& tree, uint64_t ino, const OldExtent& e, uint64_t from, uint64_t to) {
         uint8_t ext[kExtentRegSize];
         __builtin_memcpy(ext, e.raw, kExtentRegSize);
         if (e.disk_bytenr != 0) wr_le64(ext + 0x25, e.disk_offset + (from - e.file_off));
         wr_le64(ext + 0x2D, to - from);
-        return fs_put(BtrfsKey{ino, kKeyExtentData, from}, ext, kExtentRegSize);
+        return change_item(tree, BtrfsKey{ino, kKeyExtentData, from}, ext, kExtentRegSize);
     }
 
-    bool drop_extent(uint64_t ino, const OldExtent& e) {
-        return fs_del(BtrfsKey{ino, kKeyExtentData, e.file_off}) &&
-               (e.type == kExtentInline || e.disk_bytenr == 0 || count_data_ref(e.disk_bytenr, e.disk_num_bytes, ino, e.ref_offset(), false));
+    bool count_extent(const TreeRoot& tree, uint64_t ino, const OldExtent& e, bool more) {
+        return !e.has_space() || change_ref(Extent{e.disk_bytenr, e.disk_num_bytes, false, 0}, ExtentRef{kKeyExtentDataRef, tree.objectid, ino, e.ref_offset()}, more);
+    }
+
+    // The item goes first: that copies a leaf that a snapshot has, and only then the tree refers to its extents.
+    bool drop_extent(TreeRoot& tree, uint64_t ino, const OldExtent& e) {
+        return remove_item(tree, BtrfsKey{ino, kKeyExtentData, e.file_off}) && count_extent(tree, ino, e, false);
+    }
+
+    // Removes what the extents have in a range of sectors.
+    bool punch_extents(TreeRoot& tree, uint64_t ino, const usr::Vec<OldExtent>& exts, uint64_t from, uint64_t to) {
+        for (const OldExtent& e : exts) {
+            if (e.end() <= from || e.file_off >= to) continue;
+            const bool keep_head = e.type != kExtentInline && e.file_off < from;
+            const bool keep_tail = e.type != kExtentInline && e.end() > to;
+            if (!keep_head && !keep_tail) {
+                if (!drop_extent(tree, ino, e)) return false;
+                continue;
+            }
+            if (keep_head ? !write_extent_part(tree, ino, e, e.file_off, from)
+                          : !remove_item(tree, BtrfsKey{ino, kKeyExtentData, e.file_off})) return false;
+            if (keep_tail && !write_extent_part(tree, ino, e, to, e.end())) return false;
+            if (keep_head && keep_tail && !count_extent(tree, ino, e, true)) return false;
+        }
+        return true;
+    }
+
+    static uint64_t bytes_of(const usr::Vec<OldExtent>& exts) { // holes have none
+        uint64_t bytes = 0;
+        for (const OldExtent& e : exts) bytes += e.type == kExtentInline || e.disk_bytenr != 0 ? e.file_len : 0u;
+        return bytes;
     }
 
     // Without the NO_HOLES feature an item describes each hole.
-    bool fill_hole(uint64_t ino, const usr::Vec<OldExtent>& exts, uint64_t from, uint64_t to) {
+    bool fill_hole(TreeRoot& tree, uint64_t ino, const usr::Vec<OldExtent>& exts, uint64_t from, uint64_t to) {
         if ((incompat_flags & kIncompatNoHoles) != 0) return true;
         for (const OldExtent& e : exts) {
             const uint64_t end = (e.end() + sectorsize - 1u) & ~static_cast<uint64_t>(sectorsize - 1u);
             if (end > from) from = end;
         }
-        return from >= to || write_reg_extent_item(ino, from, 0, 0, 0, to - from);
+        return from >= to || write_reg_extent_item(tree, ino, from, 0, 0, 0, to - from);
     }
 
     bool truncate_file(BtrfsInode& ino, uint64_t new_size) {
-        if (!make_room(new_size > ino.size ? kSpareNodes : 0u) || ino.is_dir) return false;
+        TreeRoot& tree = tree_of(ino);
+        if (!can_change(ino) || !(new_size > ino.size ? make_room() : make_room_to_remove(tree)) || ino.is_dir) return false;
         if (new_size == ino.size) return true;
 
         if (new_size < ino.size) {
             const uint64_t keep_aligned = (new_size + sectorsize - 1u) & ~static_cast<uint64_t>(sectorsize - 1u);
             usr::Vec<OldExtent> exts;
-            collect_extents(ino.ino, exts);
+            collect_extents(tree, ino.ino, exts);
 
             // If shrinking into the middle of a regular extent sector, CoW-zero [new_size, keep_aligned)
             // so subsequent extends read zeros and data CSUMs remain valid.
@@ -2043,7 +2364,7 @@ struct BtrfsFs {
                     if (!zeros.resize(zlen)) return false;
                     size_t w = 0;
                     if (!write_file(ino, new_size, zeros.data(), zlen, &w)) return false;
-                    collect_extents(ino.ino, exts);
+                    collect_extents(tree, ino.ino, exts);
                 }
             }
 
@@ -2053,7 +2374,7 @@ struct BtrfsFs {
                 const OldExtent& e = exts[i];
                 if (e.type == kExtentInline) {
                     if (new_size == 0) {
-                        if (!drop_extent(ino.ino, e)) return false;
+                        if (!drop_extent(tree, ino.ino, e)) return false;
                     } else if (new_size < e.file_len) {
                         usr::Vec<uint8_t> tmp;
                         size_t got = 0;
@@ -2068,7 +2389,7 @@ struct BtrfsFs {
                         wr_le64(item.data() + 0x08, new_size);
                         item[0x14] = kExtentInline;
                         __builtin_memcpy(item.data() + kExtentInlineOffset, tmp.data(), static_cast<size_t>(new_size));
-                        if (!fs_put(BtrfsKey{ino.ino, kKeyExtentData, 0}, item.data(), static_cast<uint32_t>(item.size()))) {
+                        if (!change_item(tree, BtrfsKey{ino.ino, kKeyExtentData, 0}, item.data(), static_cast<uint32_t>(item.size()))) {
                             return false;
                         }
                         new_nbytes += new_size;
@@ -2078,19 +2399,29 @@ struct BtrfsFs {
                     continue;
                 }
                 if (e.file_off >= keep_aligned) {
-                    if (!drop_extent(ino.ino, e)) return false;
+                    if (!drop_extent(tree, ino.ino, e)) return false;
                     continue;
                 }
                 const uint64_t end = e.end() < keep_aligned ? e.end() : keep_aligned;
-                if (end < e.end() && !write_extent_part(ino.ino, e, e.file_off, end)) return false;
+                if (end < e.end() && !write_extent_part(tree, ino.ino, e, e.file_off, end)) return false;
                 if (e.disk_bytenr != 0) new_nbytes += end - e.file_off;
             }
             ino.nbytes = new_nbytes;
         } else {
             const uint64_t mask = static_cast<uint64_t>(sectorsize - 1u);
             usr::Vec<OldExtent> exts;
-            collect_extents(ino.ino, exts);
-            if (!fill_hole(ino.ino, exts, (ino.size + mask) & ~mask, (new_size + mask) & ~mask)) return false;
+            collect_extents(tree, ino.ino, exts);
+            if (!exts.empty() && exts[0].type == kExtentInline) { // no other extent follows an inline one
+                uint8_t zeros[256]{};
+                while (ino.size < new_size && ino.size < sectorsize) {
+                    const uint64_t end = new_size < sectorsize ? new_size : sectorsize, left = end - ino.size;
+                    size_t wrote = 0;
+                    if (!write_file(ino, ino.size, zeros, left < sizeof(zeros) ? static_cast<size_t>(left) : sizeof(zeros), &wrote)) return false;
+                }
+                if (ino.size == new_size) return true;
+                collect_extents(tree, ino.ino, exts);
+            }
+            if (!fill_hole(tree, ino.ino, exts, (ino.size + mask) & ~mask, (new_size + mask) & ~mask)) return false;
         }
 
         ino.size = new_size;
@@ -2102,7 +2433,8 @@ struct BtrfsFs {
     // CoW file write supporting inline small files and sectorsize-aligned regular CoW extents.
     bool write_file(BtrfsInode& ino, uint64_t file_off, const uint8_t* src, size_t len, size_t* written_out) {
         *written_out = 0;
-        if (!make_room() || ino.is_dir) return false;
+        TreeRoot& tree = tree_of(ino);
+        if (!can_change(ino) || !make_room() || ino.is_dir) return false;
         if (len == 0) return true;
 
         const uint64_t end_off = file_off + len;
@@ -2111,7 +2443,7 @@ struct BtrfsFs {
         // Fast path: small file fitting cleanly in an inline extent (<= kMaxInlineBytes, no regular extents).
         if (new_size <= kMaxInlineBytes) {
             usr::Vec<OldExtent> exts;
-            collect_extents(ino.ino, exts);
+            collect_extents(tree, ino.ino, exts);
             bool has_reg = false;
             for (size_t i = 0; i < exts.size(); ++i) {
                 if (exts[i].type != kExtentInline) has_reg = true;
@@ -2130,7 +2462,7 @@ struct BtrfsFs {
                 wr_le64(item.data() + 0x00, generation);
                 wr_le64(item.data() + 0x08, new_size);
                 item[0x14] = kExtentInline;
-                if (!fs_put(BtrfsKey{ino.ino, kKeyExtentData, 0}, item.data(), static_cast<uint32_t>(item.size()))) {
+                if (!change_item(tree, BtrfsKey{ino.ino, kKeyExtentData, 0}, item.data(), static_cast<uint32_t>(item.size()))) {
                     return false;
                 }
                 ino.size = new_size;
@@ -2167,7 +2499,7 @@ struct BtrfsFs {
 
         // An inline extent becomes a regular one, if this write leaves some of it.
         usr::Vec<OldExtent> exts;
-        collect_extents(ino.ino, exts);
+        collect_extents(tree, ino.ino, exts);
         if (exts.failed()) return false;
         const bool was_inline = !exts.empty() && exts[0].type == kExtentInline;
         const bool keep_inline = was_inline && aligned_start > 0 && ino.size > 0;
@@ -2186,42 +2518,26 @@ struct BtrfsFs {
         }
 
         const bool sums = (ino.flags & kInodeNoDataSum) == 0;
-        if (was_inline && !drop_extent(ino.ino, exts[0])) return false;
-        if (keep_inline && (!record_data_extent_alloc(page_logical, sectorsize, ino.ino, 0, sums ? page.data() : nullptr) ||
-                            !write_reg_extent_item(ino.ino, 0, page_logical, sectorsize, 0, sectorsize))) return false;
-        if (!record_data_extent_alloc(new_logical, ext_len, ino.ino, aligned_start, sums ? wbuf.data() : nullptr)) return false;
+        if (was_inline && !drop_extent(tree, ino.ino, exts[0])) return false;
+        if (keep_inline && (!record_data_extent_alloc(tree, page_logical, sectorsize, ino.ino, 0, sums ? page.data() : nullptr) ||
+                            !write_reg_extent_item(tree, ino.ino, 0, page_logical, sectorsize, 0, sectorsize))) return false;
+        if (!record_data_extent_alloc(tree, new_logical, ext_len, ino.ino, aligned_start, sums ? wbuf.data() : nullptr)) return false;
 
-        // Trim/split/delete any overlapping old extents in [aligned_start, aligned_end).
-        for (const OldExtent& e : exts) {
-            if (e.type == kExtentInline || e.end() <= aligned_start || e.file_off >= aligned_end) continue;
-            const bool keep_head = e.file_off < aligned_start;
-            const bool keep_tail = e.end() > aligned_end;
-            if (!keep_head && !keep_tail) {
-                if (!drop_extent(ino.ino, e)) return false;
-                continue;
-            }
-            if (keep_head ? !write_extent_part(ino.ino, e, e.file_off, aligned_start)
-                          : !fs_del(BtrfsKey{ino.ino, kKeyExtentData, e.file_off})) return false;
-            if (keep_tail && !write_extent_part(ino.ino, e, aligned_end, e.end())) return false;
-            if (keep_head && keep_tail && e.disk_bytenr != 0 &&
-                !count_data_ref(e.disk_bytenr, e.disk_num_bytes, ino.ino, e.ref_offset(), true)) return false;
-        }
+        if (was_inline) exts[0].file_len = 0; // done
+        if (!punch_extents(tree, ino.ino, exts, aligned_start, aligned_end)) return false;
 
-        if (!write_reg_extent_item(ino.ino, aligned_start, new_logical, ext_len, 0, ext_len)) return false;
-        collect_extents(ino.ino, exts);
+        if (!write_reg_extent_item(tree, ino.ino, aligned_start, new_logical, ext_len, 0, ext_len)) return false;
+        collect_extents(tree, ino.ino, exts);
         if (aligned_start > ino.size) {
             usr::Vec<OldExtent> before;
             for (const OldExtent& e : exts) {
                 if (e.file_off < aligned_start) (void)before.push(e);
             }
-            if (!fill_hole(ino.ino, before, (ino.size + mask) & ~mask, aligned_start)) return false;
+            if (!fill_hole(tree, ino.ino, before, (ino.size + mask) & ~mask, aligned_start)) return false;
         }
 
-        // Recompute nbytes accurately from current extents; holes have none.
-        uint64_t nb = 0;
-        for (const OldExtent& e : exts) nb += e.disk_bytenr != 0 ? e.file_len : 0u;
         ino.size = new_size;
-        ino.nbytes = nb;
+        ino.nbytes = bytes_of(exts);
         ino.mtime_sec = ino.ctime_sec = now_sec();
         ++ino.sequence;
         if (!write_inode_item(ino)) return false;
@@ -2238,75 +2554,63 @@ struct BtrfsFs {
     }
 
     // Removes an inode with all it has: extents, attributes and its orphan item.
-    bool drop_inode(uint64_t ino) {
+    bool drop_inode(TreeRoot& tree, uint64_t ino) {
         usr::Vec<OldExtent> exts;
-        collect_extents(ino, exts);
+        collect_extents(tree, ino, exts);
         for (const OldExtent& e : exts) {
-            if (!drop_extent(ino, e)) return false;
+            if (!drop_extent(tree, ino, e)) return false;
         }
         usr::Vec<BtrfsKey> keys;
-        if (exts.failed() || !btree_scan(fs_root.bytenr, BtrfsKey{ino, 0, 0}, BtrfsKey{ino, 255u, ~0ULL}, [&](const BtrfsKey& k, const uint8_t*, size_t) {
+        if (exts.failed() || !btree_scan(tree.bytenr, BtrfsKey{ino, 0, 0}, BtrfsKey{ino, 255u, ~0ULL}, [&](const BtrfsKey& k, const uint8_t*, size_t) {
                 (void)keys.push(k);
                 return true;
             }) || keys.failed()) return abort_changes("unreadable inode");
         for (const BtrfsKey& k : keys) {
-            if (!fs_del(k)) return false;
+            if (!remove_item(tree, k)) return false;
         }
-        (void)fs_del(BtrfsKey{kOrphanObjectId, kKeyOrphanItem, ino});
+        (void)remove_item(tree, BtrfsKey{kOrphanObjectId, kKeyOrphanItem, ino});
         return !aborted;
     }
 
     // After the last close of a file: one without a name goes.
-    bool closed(uint64_t ino) {
-        BtrfsInode n{};
-        return read_only || !read_inode(ino, &n) || n.nlink != 0 || n.is_dir || drop_inode(ino);
+    bool closed(const BtrfsInode& file) {
+        BtrfsInode n = file;
+        return !can_change(n) || !read_again(n) || n.nlink != 0 || n.is_dir || drop_inode(tree_of(n), n.ino);
     }
 
     // Those that were open when the volume was unmounted
-    bool drop_orphans() {
+    bool drop_orphans(TreeRoot& tree) {
         usr::Vec<uint64_t> inodes;
-        if (!btree_scan(fs_root.bytenr, BtrfsKey{kOrphanObjectId, kKeyOrphanItem, 0}, BtrfsKey{kOrphanObjectId, kKeyOrphanItem, ~0ULL},
+        if (!btree_scan(tree.bytenr, BtrfsKey{kOrphanObjectId, kKeyOrphanItem, 0}, BtrfsKey{kOrphanObjectId, kKeyOrphanItem, ~0ULL},
                         [&](const BtrfsKey& k, const uint8_t*, size_t) {
                             (void)inodes.push(k.offset);
                             return true;
                         })) return false;
         for (const uint64_t ino : inodes) {
             BtrfsInode n{};
-            if (read_inode(ino, &n) && n.nlink != 0 ? !fs_del(BtrfsKey{kOrphanObjectId, kKeyOrphanItem, ino}) : !drop_inode(ino)) return false;
+            if (!make_room_to_remove(tree)) return true; // the next mount can have space
+            if (read_inode(tree, ino, &n) && n.nlink != 0 ? !remove_item(tree, BtrfsKey{kOrphanObjectId, kKeyOrphanItem, ino}) : !drop_inode(tree, ino)) return false;
         }
         return true;
     }
 
-    // With many links some names are in INODE_EXTREF items, which are only read here.
-    bool has_inode_ref(uint64_t ino, uint64_t dir, const char* name, size_t nlen) {
-        usr::Vec<uint8_t> refs;
-        if (!read_item(fs_root, BtrfsKey{ino, kKeyInodeRef, dir}, refs)) return false;
-        for (size_t at = 0; at + kInodeRefHeaderSize <= refs.size();) {
-            const size_t len = rd_le16(refs.data() + at + 0x08);
-            at += kInodeRefHeaderSize;
-            if (len == nlen && at + len <= refs.size() && __builtin_memcmp(refs.data() + at, name, len) == 0) return true;
-            at += len;
-        }
-        return false;
-    }
-
     bool unlink_in(const BtrfsInode& parent, const char* leaf, size_t llen) {
-        if (!make_room(0)) return false;
-        uint64_t child_ino = 0, dir_idx = 0;
-        if (!dir_lookup(parent.ino, leaf, llen, &child_ino, &dir_idx)) return false;
+        TreeRoot& tree = tree_of(parent);
+        if (!can_change(parent) || !make_room_to_remove(tree)) return false;
+        DirEntry entry{};
         BtrfsInode child{};
-        if (!read_inode(child_ino, &child)) return false;
-        if (child.is_dir && !dir_is_empty(child.ino)) return false;
-        if (!has_inode_ref(child.ino, parent.ino, leaf, llen)) return false;
+        if (!lookup(parent, leaf, llen, &child, &entry)) return false;
+        if (child.is_dir && !dir_is_empty(child)) return false;
+        if (entry.is_subvol) return child.ino == kEmptySubvolIno ? remove_dir_items(tree, parent.ino, leaf, llen, entry.index) : delete_subvol(parent, leaf, llen);
 
-        if (!remove_dir_entry(parent.ino, child.ino, leaf, llen, dir_idx)) return false;
-        const bool keep = child.nlink > 1u || (!child.is_dir && io.is_open && io.is_open(io.ctx, child.ino));
-        if (!keep) return drop_inode(child.ino);
+        if (!remove_dir_entry(tree, parent.ino, child.ino, leaf, llen, entry.index)) return false;
+        const bool keep = child.nlink > 1u || (!child.is_dir && io.is_open && io.is_open(io.ctx, child.root, child.ino));
+        if (!keep) return drop_inode(tree, child.ino);
         --child.nlink;
         child.ctime_sec = now_sec();
         ++child.sequence;
         return write_inode_item(child) &&
-               (child.nlink > 0u || fs_put(BtrfsKey{kOrphanObjectId, kKeyOrphanItem, child.ino}, &kNoData, 0));
+               (child.nlink > 0u || change_item(tree, BtrfsKey{kOrphanObjectId, kKeyOrphanItem, child.ino}, &kNoData, 0));
     }
 
     bool rename_entry(const char* src, size_t slen, const char* dst, size_t dlen) {
@@ -2318,92 +2622,115 @@ struct BtrfsFs {
     }
 
     bool rename_in(const BtrfsInode& sp, const char* sleaf, size_t sllen, const BtrfsInode& dp, const char* dleaf, size_t dllen) {
-        if (!make_room()) return false;
-        uint64_t sino = 0, sidx = 0;
-        if (!dir_lookup(sp.ino, sleaf, sllen, &sino, &sidx)) return false;
+        TreeRoot& tree = tree_of(sp);
+        if (!can_change(sp) || !can_change(dp) || !make_room()) return false;
+        DirEntry entry{}, there{};
         BtrfsInode sent{};
-        if (!read_inode(sino, &sent)) return false;
-
-        if (sp.ino == dp.ino && sllen == dllen && __builtin_memcmp(sleaf, dleaf, sllen) == 0) {
-            return true;
-        }
-
-        if (!has_inode_ref(sino, sp.ino, sleaf, sllen)) return false;
+        if (!lookup(sp, sleaf, sllen, &sent, &entry) || sent.ino == kEmptySubvolIno || (sp.root != dp.root && !entry.is_subvol)) return false;
+        const bool same_dir = sp.root == dp.root && sp.ino == dp.ino;
+        if (same_dir && sllen == dllen && __builtin_memcmp(sleaf, dleaf, sllen) == 0) return true;
 
         // If destination exists, remove it first (must be file or empty dir).
-        uint64_t dino = 0;
-        if (dir_lookup(dp.ino, dleaf, dllen, &dino)) {
-            if (dino == sino) return true;
+        if (dir_lookup(tree_of(dp), dp.ino, dleaf, dllen, &there)) {
+            if (sp.root == dp.root && there.id == entry.id && there.is_subvol == entry.is_subvol) return true;
             if (!unlink_in(dp, dleaf, dllen)) return false;
         }
+        if (entry.is_subvol) return unlink_subvol(sp, sleaf, sllen, entry) && link_subvol(dp, dleaf, dllen, entry.id);
 
         const uint8_t ft = sent.is_dir ? kFtDir : (sent.is_symlink ? kFtSymlink : kFtRegFile);
-        if (!remove_dir_entry(sp.ino, sino, sleaf, sllen, sidx)) return false;
-        if (!add_dir_entry(dp.ino, sino, ft, dleaf, dllen)) return false;
+        if (!remove_dir_entry(tree, sp.ino, sent.ino, sleaf, sllen, entry.index)) return false;
+        if (!add_dir_entry(tree, dp.ino, sent.ino, ft, dleaf, dllen)) return false;
         sent.ctime_sec = now_sec();
         ++sent.sequence;
         return write_inode_item(sent);
     }
 
+    // --- Subvolumes and Snapshots, in subvolume.h ---
+
+    bool link_subvol(const BtrfsInode& dir, const char* name, size_t nlen, uint64_t id);
+    bool unlink_subvol(const BtrfsInode& dir, const char* name, size_t nlen, const DirEntry& entry);
+    bool change_uuid(const uint8_t* uuid, uint8_t type, uint64_t id, bool more);
+    bool create_subvol(const BtrfsInode& dir, const char* name, size_t nlen, uint32_t mode, uint32_t uid, uint32_t gid);
+    bool create_snapshot(uint64_t source, const BtrfsInode& dir, const char* name, size_t nlen, bool is_read_only);
+    bool has_subvols(uint64_t id);
+    bool is_default_subvol(uint64_t id);
+    bool delete_subvol(const BtrfsInode& dir, const char* name, size_t nlen);
+    bool convert_nodes(const TreeRoot& tree, uint64_t at, uint8_t level, uint32_t& left);
+    TreeRoot* dead_subvol();
+    bool subvol_path(uint64_t id, usr::Vec<char>& out);
+    bool resume_drop(TreeRoot& tree);
+    bool drop_last(TreeRoot& tree, uint32_t& left);
+    bool drop_some(uint32_t left);
+
+    // --- Log Tree, in log_replay.h ---
+
+    bool reserve_log_nodes(uint64_t at, uint8_t level);
+    bool reserve_log();
+    bool replay_log();
+
     // --- Mount / Probe ---
 
-    bool load_tree_root(uint64_t objid, TreeRoot& out, uint64_t* dirid_out = nullptr) {
+    static bool decode_root(uint64_t id, const uint8_t* data, size_t size, TreeRoot* out) {
+        if (size < kRootItemMinSize || rd_le64(data + 0xB0) == 0) return false;
+        *out = TreeRoot{};
+        out->objectid = id;
+        out->bytenr = rd_le64(data + 0xB0);
+        out->level = data[0xEE];
+        out->generation = rd_le64(data + 0xA0);
+        out->bytes_used = rd_le64(data + 0xC0);
+        if (rd_le64(data + 0xA8) != 0) out->dirid = rd_le64(data + 0xA8);
+        out->last_snapshot = rd_le64(data + 0xC8);
+        out->flags = rd_le64(data + 0xD0);
+        out->refs = rd_le32(data + 0xD8);
+        out->drop_progress = read_key(data + 0xDC);
+        out->drop_level = data[0xED];
+        return true;
+    }
+
+    bool load_tree_root(uint64_t objid, TreeRoot& out) {
         bool found = false;
-        uint64_t best_gen = 0;
-        const BtrfsKey min_k{objid, kKeyRootItem, 0};
-        const BtrfsKey max_k{objid, kKeyRootItem, ~0ULL};
-        if (!btree_scan(root_tree.bytenr, min_k, max_k,
-                        [&](const BtrfsKey&, const uint8_t* data, size_t sz) -> bool {
-                            if (sz < 0xB8u) return true;
-                            const uint64_t gen = rd_le64(data + 0xA0);
-                            const uint64_t dirid = rd_le64(data + 0xA8);
-                            const uint64_t bytenr = rd_le64(data + 0xB0);
-                            const uint8_t lvl = (sz >= kRootItemMinSize) ? data[0xEE] : 0u;
-                            if (bytenr != 0 && (!found || gen >= best_gen)) {
-                                best_gen = gen;
-                                out.objectid = objid;
-                                out.bytenr = bytenr;
-                                out.level = lvl;
-                                out.generation = gen;
-                                out.bytes_used = sz >= kRootItemMinSize ? rd_le64(data + 0xC0) : 0u;
-                                out.dirty = false;
-                                if (dirid_out) *dirid_out = dirid;
-                                found = true;
-                            }
-                            return true;
-                        })) {
-            return false;
-        }
-        return found;
+        return btree_scan(root_tree.bytenr, BtrfsKey{objid, kKeyRootItem, 0}, BtrfsKey{objid, kKeyRootItem, ~0ULL}, [&](const BtrfsKey&, const uint8_t* data, size_t size) {
+            TreeRoot t{};
+            if (decode_root(objid, data, size, &t) && (!found || t.generation >= out.generation)) out = t, found = true;
+            return true;
+        }) && found;
+    }
+
+    bool load_subvols() {
+        return btree_scan(root_tree.bytenr, BtrfsKey{kFsTreeObjectId, kKeyRootItem, 0}, BtrfsKey{kLastFreeObjectId, kKeyRootItem, ~0ULL}, [&](const BtrfsKey& k, const uint8_t* data, size_t size) {
+            TreeRoot t{};
+            if (k.type != kKeyRootItem || !TreeRoot::is_subvol(k.objectid) || !decode_root(k.objectid, data, size, &t)) return true;
+            if (subvols.empty() || subvols.back().objectid != k.objectid) (void)subvols.push(t);
+            else if (t.generation >= subvols.back().generation) subvols.back() = t;
+            return true;
+        }) && !subvols.failed() && !subvols.empty() && subvols[0].objectid == kFsTreeObjectId;
     }
 
     // Collects the space in use. Returns why the volume cannot be written.
     const char* index_extents() {
-        const TreeRoot* const roots[] = {&root_tree, &fs_root, &extent_root, &csum_root, &chunk_tree, &dev_root, &block_group_root, &free_space_root};
-        size_t known = 0, expected = 0;
-        for (const TreeRoot* t : roots) {
-            if (t->bytenr != 0) ++expected;
-            if (t->level >= kMaxTreeLevel) return "btrfs: tree too high; mounting read-only";
-        }
-        bool shared = false, stored = true;
+        const TreeRoot* const fixed[] = {&root_tree, &extent_root, &csum_root, &chunk_tree, &dev_root, &block_group_root, &free_space_root, &uuid_root};
+        usr::Vec<uint64_t> roots; // their nodes, sorted
+        bool too_high = false;
+        auto add_root = [&](const TreeRoot& t) {
+            if (t.bytenr != 0) (void)roots.push(t.bytenr);
+            too_high = too_high || t.level >= kMaxTreeLevel;
+        };
+        for (const TreeRoot* t : fixed) add_root(*t);
+        for (const TreeRoot& t : subvols) add_root(t);
+        if (too_high) return "btrfs: tree too high; mounting read-only";
+        usr::sort(roots, [](uint64_t a, uint64_t b) { return a < b; });
+        size_t known = 0;
+        bool stored = !roots.failed();
         const bool read = extent_root.bytenr != 0 &&
             btree_scan(extent_root.bytenr, BtrfsKey{0, 0, 0}, BtrfsKey{~0ULL, 255u, ~0ULL}, [&](const BtrfsKey& k, const uint8_t* data, size_t size) {
-                if (k.type == kKeyTreeBlockRef && k.offset == kFsTreeObjectId) shared = true;
                 if ((k.type != kKeyExtentItem && k.type != kKeyMetadataItem) || size < kExtentItemHeaderSize) return true;
                 stored = stored && add_used_range(k.objectid, k.type == kKeyExtentItem ? k.offset : nodesize);
-                const uint64_t flags = rd_le64(data + 0x10);
-                if ((flags & kExtentFlagTreeBlock) == 0) return true;
-                for (const TreeRoot* t : roots) known += t->bytenr == k.objectid;
-                size_t at = kExtentItemHeaderSize + (k.type == kKeyExtentItem ? kKeySize + 1u : 0u);
-                for (; at + 9u <= size; at += 9u) {
-                    if (data[at] == kKeyTreeBlockRef && rd_le64(data + at + 1u) == kFsTreeObjectId &&
-                        (rd_le64(data) != 1u || (flags & kExtentFlagFullBackref) != 0)) shared = true;
-                }
+                if ((rd_le64(data + 0x10) & kExtentFlagTreeBlock) != 0 && known < roots.size() && roots[known] == k.objectid) ++known;
                 return true;
             });
         if (!read) return "btrfs: unreadable extent tree; mounting read-only";
-        if (known != expected) return "btrfs: tree blocks missing in the extent tree, see btrfs check; mounting read-only";
-        if (shared) return "btrfs: snapshot shares the tree of files; mounting read-only";
+        if (known != roots.size()) return "btrfs: tree blocks missing in the extent tree, see btrfs check; mounting read-only";
+        if (!reserve_log()) return "btrfs: unreadable log tree; mounting read-only";
         if (!stored || !reserve_superblocks()) return "btrfs: no memory; mounting read-only";
         if (free_space_root.bytenr != 0) {
             const bool scanned = btree_scan(free_space_root.bytenr, BtrfsKey{0, 0, 0}, BtrfsKey{~0ULL, 255u, ~0ULL}, [&](const BtrfsKey& k, const uint8_t* data, size_t size) {
@@ -2425,6 +2752,11 @@ struct BtrfsFs {
         return nullptr;
     }
 
+    bool mount_committed(const char* why) {
+        if (!aborted) (void)abort_changes(why);
+        return mounted;
+    }
+
     bool probe_and_mount(bool want_rw) {
         nodes.invalidate_all();
         chunks.clear();
@@ -2433,7 +2765,10 @@ struct BtrfsFs {
         deferred_frees.clear();
         block_changes.clear();
         metadata_free = 0;
-        root_tree = fs_root = extent_root = csum_root = chunk_tree = dev_root = block_group_root = free_space_root = TreeRoot{};
+        subvols.clear();
+        convert_from = BtrfsKey{};
+        replaying = false;
+        root_tree = uuid_root = extent_root = csum_root = chunk_tree = dev_root = block_group_root = free_space_root = TreeRoot{};
         full_types = 0;
         mounted = false;
         aborted = false;
@@ -2507,19 +2842,19 @@ struct BtrfsFs {
             return false;
         }
 
-        // Locate FS Tree (5), Extent Tree (2), and CSUM Tree (7).
-        uint64_t dirid = 0;
-        if (!load_tree_root(kFsTreeObjectId, fs_root, &dirid)) return false;
-        fs_root_dirid = dirid ? dirid : kFirstFreeObjectId;
+        if (!load_subvols()) return false;
         (void)load_tree_root(kExtentTreeObjectId, extent_root);
         (void)load_tree_root(kCsumTreeObjectId, csum_root);
         (void)load_tree_root(kDevTreeObjectId, dev_root);
         if ((compat_ro_flags & kCompatRoBlockGroupTree) != 0) (void)load_tree_root(kBlockGroupTreeObjectId, block_group_root);
         if ((compat_ro_flags & kCompatRoFreeSpaceTree) != 0) (void)load_tree_root(kFreeSpaceTreeObjectId, free_space_root);
 
-        if (!read_inode(fs_root_dirid, &root_inode)) {
+        (void)load_tree_root(kUuidTreeObjectId, uuid_root);
+
+        if (!read_inode(top(), top().dirid, &root_inode)) {
             root_inode = BtrfsInode{};
-            root_inode.ino = fs_root_dirid;
+            root_inode.ino = top().dirid;
+            root_inode.root = kFsTreeObjectId;
             root_inode.mode = 0040755u;
             root_inode.nlink = 1u;
             root_inode.is_dir = true;
@@ -2545,10 +2880,9 @@ struct BtrfsFs {
             } else if ((incompat_flags & ~kIncompatWritable) != 0) {
                 log_msg("btrfs: feature that is only read; mounting read-only");
                 can_rw = false;
-            } else if (rd_le64(sb_raw + 0x60) != 0) {
-                log_msg("btrfs: log tree to replay; mounting read-only");
-                can_rw = false;
             }
+        } else if (rd_le64(sb_raw + 0x60) != 0) {
+            log_msg("btrfs: mounted read-only without the changes in the log tree");
         }
 
         if (can_rw) {
@@ -2561,17 +2895,14 @@ struct BtrfsFs {
         }
 
         if (can_rw) {
-            // Find highest existing inode objectid in FS Tree.
-            uint64_t max_ino = fs_root_dirid;
-            (void)btree_scan(fs_root.bytenr, BtrfsKey{kFirstFreeObjectId, 0, 0}, BtrfsKey{~0ULL - 1024ULL, 255u, ~0ULL},
-                             [&](const BtrfsKey& k, const uint8_t*, size_t) -> bool {
-                                 if (k.type == kKeyInodeItem && k.objectid > max_ino) max_ino = k.objectid;
-                                 return true;
-                             });
-            next_ino = max_ino + 1ULL;
             ++generation; // next transaction generation
             read_only = false;
-            if (!drop_orphans() && !aborted) return abort_changes("cannot remove the orphans");
+            if (rd_le64(sb_raw + 0x60) != 0) return replay_log() ? probe_and_mount(true) : mount_committed("cannot replay the log tree");
+            for (size_t i = 0; i < subvols.size(); ++i) {
+                TreeRoot& tree = subvols[i];
+                if (tree.refs == 0 ? !resume_drop(tree) : !drop_orphans(tree))
+                    return mount_committed("cannot remove the orphans");
+            }
         }
 
         mounted = true;
@@ -2580,3 +2911,6 @@ struct BtrfsFs {
 };
 
 } // namespace btrfs
+
+#include "log_replay.h"
+#include "subvolume.h"

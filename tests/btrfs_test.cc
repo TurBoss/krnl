@@ -92,7 +92,6 @@ struct ImageCfg {
     bool     dup_metadata = false;
     uint64_t num_devices = 1ULL;
     uint64_t compat_ro = 0ULL;
-    uint64_t fs_tree_refs = 1ULL;      // 2: shared with a snapshot
     bool     fs_tree_known = true;     // in the extent tree
     uint64_t log_root = 0ULL;
 };
@@ -155,6 +154,7 @@ std::vector<uint8_t> make_root_item(uint64_t bytenr, uint64_t dirid, uint64_t ge
     wr_le64(out.data() + 0xA0, gen);
     wr_le64(out.data() + 0xA8, dirid);
     wr_le64(out.data() + 0xB0, bytenr);
+    wr_le32(out.data() + 0xD8, 1);
     out[0xEE] = level;
     return out;
 }
@@ -236,7 +236,6 @@ void format_btrfs(RamDisk& disk, const ImageCfg& cfg) {
 
     // 3. Extent Tree at extent_tree_log (keys sorted strictly!).
     auto fs_tree_extent = make_meta_extent(btrfs::kFsTreeObjectId, 1ULL);
-    wr_le64(fs_tree_extent.data(), cfg.fs_tree_refs);
     build_leaf(node.data(), cfg.nodesize, cfg.csum_type, fsid, cuuid,
                extent_tree_log, btrfs::kExtentTreeObjectId, 1ULL,
                {
@@ -348,7 +347,7 @@ void verify_all_trees(btrfs::BtrfsFs& fs, const RamDisk& disk, bool check_dup) {
                           0x200000ULL, 0x200000ULL, 0x600000ULL, 0x400000ULL, nodes);
     verify_tree_recursive(fs, disk, fs.chunk_tree.bytenr, 0, check_dup,
                           0x200000ULL, 0x200000ULL, 0x600000ULL, 0x400000ULL, nodes);
-    verify_tree_recursive(fs, disk, fs.fs_root.bytenr, fs.fs_root.level, check_dup,
+    verify_tree_recursive(fs, disk, fs.top().bytenr, fs.top().level, check_dup,
                           0x200000ULL, 0x200000ULL, 0x600000ULL, 0x400000ULL, nodes);
     verify_tree_recursive(fs, disk, fs.extent_root.bytenr, fs.extent_root.level, check_dup,
                           0x200000ULL, 0x200000ULL, 0x600000ULL, 0x400000ULL, nodes);
@@ -359,7 +358,7 @@ void verify_all_trees(btrfs::BtrfsFs& fs, const RamDisk& disk, bool check_dup) {
 
 void verify_file_data_csums(btrfs::BtrfsFs& fs, uint64_t ino) {
     usr::Vec<btrfs::BtrfsFs::OldExtent> exts;
-    fs.collect_extents(ino, exts);
+    fs.collect_extents(fs.top(), ino, exts);
     const uint32_t cs = btrfs::csum_bytes_for(fs.csum_type);
     std::vector<uint8_t> sec(fs.sectorsize);
     for (size_t i = 0; i < exts.size(); ++i) {
@@ -414,17 +413,16 @@ void test_compat_ro_fallback() {
     CHECK(fs.probe_and_mount(true));
     CHECK(fs.read_only);
     btrfs::BtrfsInode out{};
-    CHECK(!fs.create_entry(fs.root_inode.ino, "denied.txt", 10, 0100644u, 0, 0, &out));
+    CHECK(!fs.create_entry(fs.root_inode, "denied.txt", 10, 0100644u, 0, 0, &out));
     std::printf("[PASS] compat_ro read-only fallback\n");
 }
 
 // Volumes that a change would damage
 void test_refused_volumes() {
-    ImageCfg snapshot{}, damaged{}, log{};
-    snapshot.fs_tree_refs = 2;
+    ImageCfg damaged{}, log{};
     damaged.fs_tree_known = false;
     log.log_root = 0x300000;
-    const std::pair<const ImageCfg*, const char*> cases[] = {{&snapshot, "snapshot"}, {&damaged, "missing"}, {&log, "log tree"}};
+    const std::pair<const ImageCfg*, const char*> cases[] = {{&damaged, "missing"}, {&log, "log tree"}};
     for (const auto& [cfg, reason] : cases) {
         RamDisk disk;
         format_btrfs(disk, *cfg);
@@ -433,9 +431,9 @@ void test_refused_volumes() {
         fs.io = make_io(disk, true);
         CHECK(fs.probe_and_mount(true) && fs.read_only);
         CHECK(disk.last_log.find(reason) != std::string::npos);
-        CHECK(!fs.create_entry(fs.root_inode.ino, "denied", 6, 0100644u, 0, 0, nullptr) && disk.data == before);
+        CHECK(!fs.create_entry(fs.root_inode, "denied", 6, 0100644u, 0, 0, nullptr) && disk.data == before);
     }
-    std::printf("[PASS] read only with snapshots, a damaged extent tree or a log tree\n");
+    std::printf("[PASS] read only with a damaged extent tree or log tree\n");
 }
 
 // A drive that fails in a transaction: the volume is as before it.
@@ -444,8 +442,8 @@ void test_failed_transaction() {
     format_btrfs(disk, ImageCfg{});
     btrfs::BtrfsFs fs{};
     fs.io = make_io(disk, true);
-    CHECK(fs.probe_and_mount(true) && fs.create_entry(fs.root_inode.ino, "kept", 4, 0100644u, 0, 0, nullptr) && fs.commit_transaction());
-    CHECK(fs.create_entry(fs.root_inode.ino, "lost", 4, 0100644u, 0, 0, nullptr));
+    CHECK(fs.probe_and_mount(true) && fs.create_entry(fs.root_inode, "kept", 4, 0100644u, 0, 0, nullptr) && fs.commit_transaction());
+    CHECK(fs.create_entry(fs.root_inode, "lost", 4, 0100644u, 0, 0, nullptr));
     fs.io.sync = [](void*) { return false; };
     CHECK(!fs.commit_transaction() && fs.aborted && fs.read_only && !fs.commit_transaction());
     btrfs::BtrfsInode n{};
@@ -469,7 +467,7 @@ void test_full_rw_crc32c_and_splits() {
 
         // 1. Inline create, write, overwrite, read.
         btrfs::BtrfsInode hello{};
-        CHECK(fs.create_entry(fs.root_inode.ino, "hello.txt", 9, 0100644u, 0, 0, &hello));
+        CHECK(fs.create_entry(fs.root_inode, "hello.txt", 9, 0100644u, 0, 0, &hello));
         const char* msg1 = "hello, btrfs!";
         size_t w = 0, g = 0;
         CHECK(fs.write_file(hello, 0, reinterpret_cast<const uint8_t*>(msg1), 13, &w) && w == 13);
@@ -493,7 +491,7 @@ void test_full_rw_crc32c_and_splits() {
 
         // 3. Large 128 KiB file + unaligned mid-sector overwrite (tests RMW & extent splitting!).
         btrfs::BtrfsInode big{};
-        CHECK(fs.create_entry(fs.root_inode.ino, "big.bin", 7, 0100644u, 0, 0, &big));
+        CHECK(fs.create_entry(fs.root_inode, "big.bin", 7, 0100644u, 0, 0, &big));
         std::vector<uint8_t> expected(128u * 1024u);
         for (size_t i = 0; i < expected.size(); ++i) expected[i] = static_cast<uint8_t>((i * 37u + 13u) & 0xFFu);
         CHECK(fs.write_file(big, 0, expected.data(), expected.size(), &w) && w == expected.size());
@@ -509,7 +507,7 @@ void test_full_rw_crc32c_and_splits() {
 
         // 4. Truncate shrink & extend.
         btrfs::BtrfsInode tr{};
-        CHECK(fs.create_entry(fs.root_inode.ino, "trunc.bin", 9, 0100644u, 0, 0, &tr));
+        CHECK(fs.create_entry(fs.root_inode, "trunc.bin", 9, 0100644u, 0, 0, &tr));
         CHECK(fs.write_file(tr, 0, expected.data(), 24000, &w) && w == 24000);
         CHECK(fs.truncate_file(tr, 10000));
         CHECK(tr.size == 10000u);
@@ -522,9 +520,9 @@ void test_full_rw_crc32c_and_splits() {
 
         // 5. Mkdir, nested create, rename across dirs, rename-replace, unlink non-empty/empty dir.
         btrfs::BtrfsInode sub{}, deep{}, f{};
-        CHECK(fs.create_entry(fs.root_inode.ino, "sub", 3, 0040755u, 0, 0, &sub));
-        CHECK(fs.create_entry(sub.ino, "deep", 4, 0040755u, 0, 0, &deep));
-        CHECK(fs.create_entry(deep.ino, "orig.txt", 8, 0100644u, 0, 0, &f));
+        CHECK(fs.create_entry(fs.root_inode, "sub", 3, 0040755u, 0, 0, &sub));
+        CHECK(fs.create_entry(sub, "deep", 4, 0040755u, 0, 0, &deep));
+        CHECK(fs.create_entry(deep, "orig.txt", 8, 0100644u, 0, 0, &f));
         CHECK(fs.write_file(f, 0, reinterpret_cast<const uint8_t*>("moved-ok"), 8, &w) && w == 8);
 
         // Non-empty dir unlink must fail.
@@ -537,17 +535,17 @@ void test_full_rw_crc32c_and_splits() {
 
         // 6. Stress B-tree leaf & internal node splitting (90 files in /many).
         btrfs::BtrfsInode many{};
-        CHECK(fs.create_entry(fs.root_inode.ino, "many", 4, 0040755u, 0, 0, &many));
+        CHECK(fs.create_entry(fs.root_inode, "many", 4, 0040755u, 0, 0, &many));
         for (int i = 0; i < 90; ++i) {
             char name[32];
             int nlen = std::snprintf(name, sizeof(name), "file_%03d.dat", i);
             btrfs::BtrfsInode fi{};
-            CHECK(fs.create_entry(many.ino, name, static_cast<size_t>(nlen), 0100644u, 0, 0, &fi));
+            CHECK(fs.create_entry(many, name, static_cast<size_t>(nlen), 0100644u, 0, 0, &fi));
             char payload[64];
             int plen = std::snprintf(payload, sizeof(payload), "content-for-file-%03d-check", i);
             CHECK(fs.write_file(fi, 0, reinterpret_cast<const uint8_t*>(payload), static_cast<size_t>(plen), &w));
         }
-        CHECK(fs.fs_root.level >= 1u); // Verified real B-tree split & height growth!
+        CHECK(fs.top().level >= 1u); // Verified real B-tree split & height growth!
         CHECK(fs.commit_transaction());
         CHECK(disk.sync_count >= 2u);
 
@@ -635,7 +633,7 @@ void test_xxh64_dup_metadata() {
         CHECK(!fs.read_only);
 
         btrfs::BtrfsInode f{};
-        CHECK(fs.create_entry(fs.root_inode.ino, "xxh.bin", 7, 0100644u, 0, 0, &f));
+        CHECK(fs.create_entry(fs.root_inode, "xxh.bin", 7, 0100644u, 0, 0, &f));
         std::vector<uint8_t> data(32768);
         for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>((i * 19u + 7u) & 0xFFu);
         size_t w = 0;

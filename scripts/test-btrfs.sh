@@ -27,7 +27,7 @@ one() {
     truncate -s "$size" "$dir/img"
     mkfs.btrfs -q -r "$dir/files" "$@" "$dir/img" > "$dir/log" 2>&1 || { cat "$dir/log"; return 1; }
     "$work/fuzz" "$dir/img" "$dir/files" "$seed" "$ops" "$largest" $extra > "$dir/log" 2>&1 &&
-    btrfs restore "$dir/img" "$dir/got" > "$dir/restore" 2>&1 && diff -r "$dir/files" "$dir/got" > "$dir/diff" ||
+    btrfs restore "$dir/img" "$dir/got" > "$dir/restore" 2>&1 && (cd "$dir/got" && xargs -d '\n' rm -rf --) < "$dir/img.skip" && diff -r "$dir/files" "$dir/got" > "$dir/diff" ||
         { echo "FAIL: $name"; tail -n 5 "$dir/log"; grep -hvE "^\[|^Opening|^Checking|bytes|^UUID|^file data|referenced" "$dir"/img.log "$dir"/restore "$dir"/diff 2>/dev/null | head -n 20; return 1; }
     echo "$name: $(tail -n 1 "$dir/log") $(grep -h "^fl\|^fill" "$dir/log" | tr "\n" ";")"
 }
@@ -42,8 +42,9 @@ extra= size=160M
 one default "$count" 60000 & pids="$pids $!"
 one plain "$count" 60000 -O $plain & pids="$pids $!"
 one compressed "$count" 60000 -O ^block-group-tree --compress zstd & pids="$pids $!"
-one small-nodes "$count" 9000 -n 4096 --csum xxhash & pids="$pids $!"
 one old-format "$count" 30000 -O "$plain,^no-holes,^skinny-metadata" --compress zlib & pids="$pids $!"
+extra=deep
+one small-nodes "$count" 9000 -n 4096 --csum xxhash & pids="$pids $!"
 extra=flood
 one full $((count / 4)) 2000000 & pids="$pids $!"
 failed=0

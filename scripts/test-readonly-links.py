@@ -37,28 +37,27 @@ def modules_in_order(modules):
     return order
 
 
-def fill_with_linux(work, volumes, action="fill"):
-    """Fills the volumes, or with action "look" lists what Linux finds on them."""
-    root = work / f"initramfs-{action}"
-    root.mkdir()
+def fill_with_linux(work, volumes, action="fill", seed=1):
+    """Fills the volumes, or does with them what else linux-fill.c can do."""
+    root = Path(tempfile.mkdtemp(prefix=f"initramfs-{action}-", dir=work))
     subprocess.run(["cc", "-O1", "-static", "-o", root / "init", "scripts/linux-fill.c"], check=True)
     for i, module in enumerate(modules_in_order(MODULES)):
         shutil.copy(module, root / f"{i}.ko")
     names = "\n".join(p.name for p in root.iterdir())
-    with open(work / "initramfs.cpio", "wb") as out:
+    with open(root.with_suffix(".cpio"), "wb") as out:
         subprocess.run(["cpio", "-o", "-H", "newc", "--quiet"], input=names.encode(), stdout=out, cwd=root, check=True)
     args = ["qemu-system-x86_64", "-nodefaults", "-display", "none", "-serial", "stdio", "-no-reboot", "-m", "256M", "-smp", "2",
-            "-kernel", f"/boot/vmlinuz-{platform.release()}", "-initrd", work / "initramfs.cpio"]
-    line = "console=ttyS0 loglevel=5 panic=-1"
+            "-kernel", f"/boot/vmlinuz-{platform.release()}", "-initrd", root.with_suffix(".cpio")]
+    line = f"console=ttyS0 loglevel=5 panic=-1 seed={seed}"
     for i, (fstype, image) in enumerate(volumes):
         args += ["-drive", f"file={image},format=raw,if=none,id=v{i}", "-device", f"virtio-blk-pci,drive=v{i}"]
-        line += f" {action}=/dev/vd{'abcdef'[i]}:{fstype}"
+        line += f" {action}=/dev/vd{chr(ord('a') + i)}:{fstype}"
     if os.access("/dev/kvm", os.W_OK):
         args += ["-accel", "kvm", "-cpu", "host"]
     out = subprocess.run(args + ["-append", line], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60).stdout
     if "fill: done" not in out:
         sys.exit(f"Linux did not {action} the volumes:\n{out[-3000:]}")
-    complaints = re.findall(r"BTRFS (?:warning|error|critical).*", out)
+    complaints = [c for c in re.findall(r"BTRFS (?:warning|error|critical).*", out) if "space cache v1 is being deprecated" not in c]
     if complaints:
         sys.exit("Linux complains:\n" + "\n".join(complaints[:20]))
     return out

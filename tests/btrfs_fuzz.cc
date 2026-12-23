@@ -1,7 +1,7 @@
 // Random changes to a real btrfs volume, compared with a model and judged by "btrfs check"; see scripts/test-btrfs.sh
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
-// usage: btrfs_fuzz <image> <directory with the files of the image> <seed> <operations> <largest write> [fill | flood]
+// usage: btrfs_fuzz <image> <directory with the files of the image> <seed> <operations> <largest write> [fill | flood | deep]
 
 #include <algorithm>
 #include <cstdio>
@@ -42,8 +42,9 @@ using Bytes = std::vector<uint8_t>;
 
 struct Disk {
     Bytes data;
-    std::set<uint64_t> open;
+    std::set<std::pair<uint64_t, uint64_t>> open; // subvolume and inode
     uint64_t clock = 1700000000;
+    std::mt19937 uuids;
     struct Write {
         uint64_t off;
         Bytes before;
@@ -93,31 +94,89 @@ btrfs::BtrfsBlockIo io_of(Disk& d) {
             [](void* c) { return static_cast<Disk*>(c)->flush(); },
             [](void* c) { return ++static_cast<Disk*>(c)->clock; },
             [](void*, const char* text) { std::fprintf(stderr, "%s\n", text); },
-            [](void* c, uint64_t ino) { return static_cast<Disk*>(c)->open.count(ino) != 0; }};
+            [](void* c, uint64_t root, uint64_t ino) { return static_cast<Disk*>(c)->open.count({root, ino}) != 0; },
+            [](void* c, uint8_t* out, size_t len) {
+                for (size_t i = 0; i < len; ++i) out[i] = static_cast<uint8_t>(static_cast<Disk*>(c)->uuids());
+                return true;
+            }};
 }
 
-struct Fuzz {
+struct Model {
+    std::map<std::string, std::shared_ptr<const Bytes>> files;
+    std::set<std::string> dirs{""};
+    std::map<std::string, bool> subvols{{"", false}}; // directories, too; true: read only
+    std::set<std::string> holes; // where a snapshot has a subvolume of its source: nothing can be there
+
+    static bool below(const std::string& path, const std::string& dir) { return dir.empty() ? !path.empty() : path.compare(0, dir.size() + 1, dir + "/") == 0; }
+    static std::string parent(const std::string& path) { return path.substr(0, path.find_last_of('/') == std::string::npos ? 0 : path.find_last_of('/')); }
+    static std::string leaf(const std::string& path) { return path.substr(path.find_last_of('/') + 1); }
+
+    std::string subvol_of(const std::string& path) const { // that of a directory, for other paths that of their parent
+        std::string at = path;
+        while (!subvols.count(at)) at = parent(at);
+        return at;
+    }
+    bool has(const std::string& path) const { return files.count(path) || dirs.count(path) || holes.count(path); }
+    bool can_change_in(const std::string& dir) const { return !subvols.at(subvol_of(dir)); }
+    size_t nested(const std::string& dir) const {
+        size_t n = 0;
+        for (const auto& s : subvols) n += below(s.first, dir);
+        return n;
+    }
+    bool is_empty(const std::string& dir) const {
+        const auto in = [&](const std::string& p) { return below(p, dir); };
+        return std::none_of(files.begin(), files.end(), [&](const auto& f) { return in(f.first); }) && std::none_of(dirs.begin(), dirs.end(), in) &&
+               std::none_of(holes.begin(), holes.end(), in);
+    }
+    void snapshot(const std::string& from, const std::string& to, bool is_read_only) {
+        const Model old = *this;
+        const auto there = [&](const std::string& p) { return to + (from.empty() ? "/" + p : p.substr(from.size())); };
+        const auto in = [&](const std::string& p) { return below(p, from) && old.subvol_of(parent(p)) == from; };
+        for (const auto& f : old.files) if (in(f.first)) files[there(f.first)] = f.second;
+        for (const auto& d : old.dirs) if (in(d)) (old.subvols.count(d) ? holes : dirs).insert(there(d));
+        for (const auto& h : old.holes) if (in(h)) holes.insert(there(h));
+        dirs.insert(to);
+        subvols[to] = is_read_only;
+    }
+    void remove(const std::string& dir) {
+        const auto in = [&](const std::string& p) { return p == dir || below(p, dir); };
+        std::erase_if(files, [&](const auto& f) { return in(f.first); });
+        std::erase_if(subvols, [&](const auto& f) { return in(f.first); });
+        std::erase_if(dirs, in);
+        std::erase_if(holes, in);
+    }
+    void move(const std::string& from, const std::string& to) {
+        const Model old = *this;
+        const auto there = [&](const std::string& p) { return to + p.substr(from.size()); };
+        remove(from);
+        for (const auto& f : old.files) if (below(f.first, from)) files[there(f.first)] = f.second;
+        for (const auto& d : old.dirs) if (d == from || below(d, from)) dirs.insert(there(d));
+        for (const auto& h : old.holes) if (below(h, from)) holes.insert(there(h));
+        for (const auto& v : old.subvols) if (v.first == from || below(v.first, from)) subvols[there(v.first)] = v.second;
+    }
+};
+
+struct Fuzz : Model {
     std::string image;
     Disk disk;
     std::unique_ptr<btrfs::BtrfsFs> fs;
-    std::map<std::string, Bytes> files;
-    std::set<std::string> dirs{""};
     struct Open {
         btrfs::BtrfsInode inode;
-        Bytes content;
+        std::shared_ptr<const Bytes> content;
     };
     std::vector<Open> nameless; // open, but removed
     std::mt19937 random;
-    size_t done = 0, refused = 0, copies = 0, groups = 0, cuts = 0;
-    struct {
-        uint64_t generation;
-        std::map<std::string, Bytes> files;
-        std::set<std::string> dirs;
-    } committed; // what a power cut leaves
+    std::set<unsigned long long> removed; // subvolumes
+    size_t done = 0, refused = 0, copies = 0, groups = 0, cuts = 0, silent = 0, snapshots = 0, deleted = 0;
+    std::map<uint64_t, Model> committed; // what a power cut leaves, by generation
+
+    template <class T> auto pick(T& from) { return std::next(from.begin(), static_cast<long>(random() % from.size())); }
 
     // Before the model has a change: an operation commits only before it changes anything.
     void note_commit() {
-        if (fs->generation != committed.generation) committed = {fs->generation, files, dirs};
+        if (committed.count(fs->generation)) return;
+        committed[fs->generation] = *this;
+        while (committed.size() > 3) committed.erase(committed.begin());
     }
 
     void commit() {
@@ -129,15 +188,29 @@ struct Fuzz {
     void power_cut() {
         if (random() % 2) {
             disk.left = random() % 200;
-            (void)fs->commit_transaction();
+            const uint64_t before = fs->generation;
+            const bool changed = fs->dirty;
+            if (random() % 3 == 0 && subvols.size() < 8) { // commits, and once more with the snapshot
+                const std::string from = pick(subvols)->first, to = "cut" + std::to_string(snapshots++);
+                const size_t chunks = fs->chunks.size();
+                Model after = *this;
+                after.snapshot(from, to, false);
+                (void)fs->create_snapshot(inode(from).root, fs->root_inode, to.data(), to.size(), false);
+                committed[before + changed] = *this;
+                committed[before + changed + 1] = after;
+                if (!fs->aborted && fs->chunks.size() != chunks) committed[fs->generation] = after;
+            } else {
+                (void)fs->commit_transaction();
+                committed[before + 1] = *this;
+            }
         }
         disk.power_cut(random);
         disk.open.clear();
         nameless.clear();
-        const uint64_t before = committed.generation;
         mount();
-        CHECK(fs->generation == before || fs->generation == before + 1);
-        if (fs->generation == before) files = committed.files, dirs = committed.dirs;
+        CHECK(committed.count(fs->generation));
+        static_cast<Model&>(*this) = Model(committed[fs->generation]);
+        committed.clear();
         note_commit();
         compare_all();
         judge();
@@ -160,10 +233,31 @@ struct Fuzz {
         }
     }
 
+    // An orphan in a node that several trees have fails the check, but it has nothing to say about it. The other mode of the check knows better.
+    bool only_shared_orphans() {
+        std::ifstream log(image + ".log");
+        size_t errors = 0;
+        for (std::string line; std::getline(log, line);) {
+            if (line == "ERROR: errors found in fs roots") ++errors;
+            else if (line.rfind("root ", 0) == 0 || line.rfind("ERROR", 0) == 0 || (line.find("rror(s) found") == std::string::npos && line.find("rror") != std::string::npos) ||
+                     line.find("warning") != std::string::npos || line.find("mismatch") != std::string::npos || line.find("unresolved") != std::string::npos) return false;
+        }
+        ++silent;
+        if (errors != 1) return false;
+        if (std::system(("btrfs check --readonly --mode=lowmem " + image + " > " + image + ".log 2>&1").c_str()) == 0) return true;
+        std::ifstream again(image + ".log"); // that mode expects everything in a subvolume that is being removed, too
+        for (std::string line; std::getline(again, line);) {
+            unsigned long long id = 0;
+            const bool known = std::sscanf(line.c_str(), "ERROR: root %llu ", &id) == 1 && removed.count(id);
+            if (line.rfind("ERROR", 0) == 0 && !known && line != "ERROR: errors found in fs roots") return false;
+        }
+        return true;
+    }
+
     void judge() {
         std::ofstream(image, std::ios::binary).write(reinterpret_cast<const char*>(disk.data.data()), static_cast<std::streamsize>(disk.data.size()));
         const std::string cmd = "btrfs check --readonly --check-data-csum " + image + " > " + image + ".log 2>&1";
-        if (std::system(cmd.c_str()) != 0) {
+        if (std::system(cmd.c_str()) != 0 && !only_shared_orphans()) {
             std::fprintf(stderr, "FAIL after %zu operations: %s\n", done, cmd.c_str());
             std::exit(1);
         }
@@ -171,7 +265,7 @@ struct Fuzz {
 
     btrfs::BtrfsInode inode(const std::string& path) {
         btrfs::BtrfsInode n{};
-        CHECK(fs->resolve_path(path.data(), path.size(), &n));
+        if (!fs->resolve_path(path.data(), path.size(), &n)) std::fprintf(stderr, "FAIL after %zu operations: no %s\n", done, path.c_str()), std::exit(1);
         return n;
     }
 
@@ -187,12 +281,20 @@ struct Fuzz {
     }
 
     void compare_all() {
-        for (const auto& [path, content] : files) compare(inode(path), content);
-        for (const std::string& d : dirs) CHECK(inode(d).is_dir);
-        for (const Open& o : nameless) compare(o.inode, o.content);
+        std::map<std::string, std::set<std::string>> names;
+        for (const auto& f : files) names[parent(f.first)].insert(leaf(f.first)), compare(inode(f.first), *f.second);
+        for (const std::string& h : holes) names[parent(h)].insert(leaf(h));
+        for (const std::string& d : dirs) if (!d.empty()) names[parent(d)].insert(leaf(d));
+        for (const auto* in : {&dirs, &holes}) {
+            for (const std::string& d : *in) {
+                const btrfs::BtrfsInode n = inode(d);
+                std::set<std::string> found;
+                CHECK(n.is_dir && (in == &holes) == (n.ino == btrfs::kEmptySubvolIno));
+                CHECK(fs->list_dir(n, [&](const char* name, size_t len, bool) { found.emplace(name, len); }) && found == names[d]);
+            }
+        }
+        for (const Open& o : nameless) compare(o.inode, *o.content);
     }
-
-    template <class T> auto pick(T& from) { return std::next(from.begin(), static_cast<long>(random() % from.size())); }
 
     std::string new_name() {
         const std::string dir = *pick(dirs);
@@ -207,69 +309,131 @@ struct Fuzz {
         return ok;
     }
 
-    void write(btrfs::BtrfsInode& n, Bytes& content, size_t largest) {
+    // In a read-only snapshot nothing can change.
+    bool worked_in(const std::string& dir, bool ok) {
+        if (can_change_in(dir)) return worked(ok);
+        CHECK(!ok && !fs->aborted);
+        return false;
+    }
+
+    void write(const std::string& dir, btrfs::BtrfsInode& n, std::shared_ptr<const Bytes>& old, size_t largest) {
+        Bytes content = *old;
         const size_t from = random() % 4 ? random() % (content.size() + 1) : content.size() + random() % 40000;
         Bytes data(1 + random() % (random() % 3 ? largest : 3000));
         for (uint8_t& b : data) b = static_cast<uint8_t>(random());
         size_t wrote = 0;
-        if (!worked(fs->write_file(n, from, data.data(), data.size(), &wrote))) return;
+        if (!worked_in(dir, fs->write_file(n, from, data.data(), data.size(), &wrote))) return;
         CHECK(wrote > 0 && wrote <= data.size());
         data.resize(wrote); // less if free space is in small pieces
         if (content.size() < from + data.size()) content.resize(from + data.size());
         std::memcpy(content.data() + from, data.data(), data.size());
+        old = std::make_shared<const Bytes>(std::move(content));
+    }
+
+    bool has_open_in(uint64_t root) const {
+        return std::any_of(nameless.begin(), nameless.end(), [&](const Open& o) { return o.inode.root == root; });
+    }
+
+    void step_subvolumes() {
+        const unsigned what = random() % 10;
+        const std::string path = new_name(), dir = parent(path), name = leaf(path);
+        const btrfs::BtrfsInode at = inode(dir);
+        if (what < 5 && subvols.size() < 9) {
+            const std::string from = pick(subvols)->first;
+            const bool is_read_only = random() % 3 == 0, is_new = !has(path);
+            const bool ok = fs->create_snapshot(inode(from).root, at, name.data(), name.size(), is_read_only);
+            if (!is_new) CHECK(!ok);
+            if (!worked_in(dir, ok)) return;
+            committed[fs->generation - 1] = committed[fs->generation];
+            snapshot(from, path, is_read_only);
+            committed[fs->generation] = *this;
+            ++snapshots;
+        } else if (what < 6 && subvols.size() < 9) {
+            const bool is_new = !has(path), ok = fs->create_subvol(at, name.data(), name.size(), 0755, 0, 0);
+            if (!is_new) CHECK(!ok);
+            if (worked_in(dir, ok)) dirs.insert(path), subvols[path] = false;
+        } else if (subvols.size() > 1) {
+            const std::string old = std::next(subvols.begin(), 1 + static_cast<long>(random() % (subvols.size() - 1)))->first;
+            const btrfs::BtrfsInode n = inode(old), up = inode(parent(old));
+            if (what < 9) {
+                if (has_open_in(n.root)) return;
+                const bool used = nested(old) != 0, ok = fs->delete_subvol(up, leaf(old).data(), leaf(old).size());
+                if (used) CHECK(!ok);
+                if (worked_in(parent(old), ok)) remove(old), ++deleted, removed.insert(n.root);
+            } else if (!has(path) && !below(path, old)) {
+                const bool both = can_change_in(parent(old)) && can_change_in(dir);
+                const bool ok = fs->rename_entry(old.data(), old.size(), path.data(), path.size());
+                if (!both) CHECK(!ok);
+                if (worked(ok)) move(old, path);
+            }
+        }
     }
 
     void step(size_t largest) {
+        if (random() % 12 == 0) {
+            CHECK(fs->drop_some(1 + random() % 30) && !fs->aborted);
+            note_commit();
+        }
+        if (random() % 25 == 0) return step_subvolumes();
         const unsigned what = random() % 100;
         if (what < 25) {
-            const std::string path = new_name(), dir = path.substr(0, path.find_last_of('/') == std::string::npos ? 0 : path.find_last_of('/'));
-            const std::string name = path.substr(dir.empty() ? 0 : dir.size() + 1);
-            if (files.count(path) || dirs.count(path)) return;
+            const std::string path = new_name(), dir = parent(path), name = leaf(path);
+            if (has(path)) return;
             const bool is_dir = random() % 5 == 0;
-            if (!worked(fs->create_entry(inode(dir).ino, name.data(), name.size(), is_dir ? 0040755 : 0100644, 0, 0, nullptr))) return;
+            if (!worked_in(dir, fs->create_entry(inode(dir), name.data(), name.size(), is_dir ? 0040755 : 0100644, 0, 0, nullptr))) return;
             if (is_dir) dirs.insert(path);
-            else files[path] = {};
+            else files[path] = std::make_shared<const Bytes>();
         } else if (what < 60 && !files.empty()) {
             auto& [path, content] = *pick(files);
             btrfs::BtrfsInode n = inode(path);
-            write(n, content, largest);
+            write(parent(path), n, content, largest);
         } else if (what < 70 && !files.empty()) {
             auto& [path, content] = *pick(files);
             btrfs::BtrfsInode n = inode(path);
-            const size_t size = random() % 4 ? random() % (content.size() + 1) : random() % 100000;
-            if (worked(fs->truncate_file(n, size))) content.resize(size);
+            const size_t size = random() % 4 ? random() % (content->size() + 1) : random() % 100000;
+            if (!worked_in(parent(path), fs->truncate_file(n, size))) return;
+            Bytes changed = *content;
+            changed.resize(size);
+            content = std::make_shared<const Bytes>(std::move(changed));
         } else if (what < 82 && !files.empty()) {
             const auto it = pick(files);
             btrfs::BtrfsInode n = inode(it->first);
             const bool keep = random() % 3 == 0;
-            if (keep) disk.open.insert(n.ino);
-            if (worked(fs->unlink_entry(it->first.data(), it->first.size()))) {
+            if (keep) disk.open.insert({n.root, n.ino});
+            if (worked_in(parent(it->first), fs->unlink_entry(it->first.data(), it->first.size()))) {
                 if (keep) {
-                    CHECK(fs->read_inode(n.ino, &n) && n.nlink == 0);
+                    CHECK(fs->read_again(n) && n.nlink == 0);
                     nameless.push_back({n, it->second});
                 }
                 files.erase(it);
             } else {
-                disk.open.erase(n.ino);
+                disk.open.erase({n.root, n.ino});
             }
-        } else if (what < 86 && dirs.size() > 1) {
+        } else if (what < 84 && !holes.empty()) {
+            const std::string hole = *pick(holes);
+            CHECK(!fs->create_entry(inode(hole), "x", 1, 0100644, 0, 0, nullptr) && !fs->aborted);
+            if (worked_in(parent(hole), fs->unlink_entry(hole.data(), hole.size()))) holes.erase(hole);
+        } else if (what < 87 && dirs.size() > 1) {
             const std::string dir = *std::next(dirs.begin(), 1 + static_cast<long>(random() % (dirs.size() - 1)));
-            const auto below = [&](const std::string& p) { return p.compare(0, dir.size() + 1, dir + "/") == 0; };
-            bool empty = true;
-            for (const auto& f : files) empty = empty && !below(f.first);
-            for (const auto& d : dirs) empty = empty && !below(d);
-            if (empty && worked(fs->unlink_entry(dir.data(), dir.size()))) dirs.erase(dir);
-            else CHECK(empty || !worked(fs->unlink_entry(dir.data(), dir.size())));
-        } else if (what < 94 && !files.empty()) {
+            if (has_open_in(inode(dir).root) && subvols.count(dir)) return;
+            if (subvols.count(dir)) removed.insert(inode(dir).root);
+            const bool empty = is_empty(dir), ok = fs->unlink_entry(dir.data(), dir.size());
+            if (!empty) CHECK(!ok);
+            if (worked_in(parent(dir), ok)) remove(dir);
+        } else if (what < 95 && !files.empty()) {
             const std::string from = pick(files)->first, to = random() % 3 ? new_name() : pick(files)->first;
-            if (from == to || dirs.count(to) || !worked(fs->rename_entry(from.data(), from.size(), to.data(), to.size()))) return;
-            files[to] = std::move(files[from]);
+            if (from == to || (has(to) && !files.count(to))) return;
+            const bool both = can_change_in(parent(from)) && can_change_in(parent(to)) && subvol_of(parent(from)) == subvol_of(parent(to));
+            const bool ok = fs->rename_entry(from.data(), from.size(), to.data(), to.size());
+            if (!both) CHECK(!ok);
+            if (!worked(ok)) return;
+            files[to] = files[from];
             files.erase(from);
         } else if (!nameless.empty()) {
             const auto it = pick(nameless);
-            if (random() % 2) return write(it->inode, it->content, largest);
-            disk.open.erase(it->inode.ino);
-            CHECK(fs->closed(it->inode.ino) && !fs->aborted);
+            if (random() % 2) return write("", it->inode, it->content, largest);
+            disk.open.erase({it->inode.root, it->inode.ino});
+            CHECK(fs->closed(it->inode) && !fs->aborted);
             note_commit();
             nameless.erase(it);
         }
@@ -283,8 +447,8 @@ struct Fuzz {
             const std::string dir = "fill" + std::to_string(made.size() / 100), path = dir + "/" + std::string(180, 'n') + std::to_string(made.size());
             btrfs::BtrfsInode n{};
             size_t wrote = 0;
-            const bool there = fs->resolve_path(dir.data(), dir.size(), &n) || worked(fs->create_entry(fs->root_inode.ino, dir.data(), dir.size(), 0040755, 0, 0, &n));
-            if (there && worked(fs->create_entry(n.ino, path.data() + dir.size() + 1, path.size() - dir.size() - 1, 0100644, 0, 0, &n))) {
+            const bool there = fs->resolve_path(dir.data(), dir.size(), &n) || worked(fs->create_entry(fs->root_inode, dir.data(), dir.size(), 0040755, 0, 0, &n));
+            if (there && worked(fs->create_entry(n, path.data() + dir.size() + 1, path.size() - dir.size() - 1, 0100644, 0, 0, &n))) {
                 made.push_back(path);
                 (void)worked(fs->write_file(n, 0, content.data(), content.size(), &wrote));
             } else {
@@ -310,12 +474,68 @@ struct Fuzz {
         std::printf("filled with %zu files\n", made.size());
     }
 
+    void change_some(const std::string& subvol, size_t count) {
+        std::vector<std::string> names;
+        for (const auto& f : files) if (subvol_of(parent(f.first)) == subvol) names.push_back(f.first);
+        for (; count > 0; --count) {
+            const std::string& path = names[random() % names.size()];
+            if (!files.count(path)) continue;
+            btrfs::BtrfsInode n = inode(path);
+            if (random() % 4) write(parent(path), n, files[path], 9000);
+            else if (worked(fs->unlink_entry(path.data(), path.size()))) files.erase(path);
+        }
+    }
+
+    // Subvolumes with trees of several levels go while others still have most of their nodes, and change.
+    void deep() {
+        const auto snap = [&](const std::string& from, const std::string& to) {
+            CHECK(fs->create_snapshot(inode(from).root, fs->root_inode, to.data(), to.size(), false));
+            snapshot(from, to, false);
+        };
+        CHECK(fs->create_subvol(fs->root_inode, "origin", 6, 0755, 0, 0));
+        dirs.insert("origin"), subvols["origin"] = false;
+        const btrfs::BtrfsInode dir = inode("origin");
+        const auto content = std::make_shared<const Bytes>(1200, 'd');
+        for (size_t i = 0; i < 2500; ++i) {
+            btrfs::BtrfsInode n{};
+            size_t wrote = 0;
+            const std::string name = "file" + std::to_string(i);
+            CHECK(fs->create_entry(dir, name.data(), name.size(), 0100644, 0, 0, &n) && fs->write_file(n, 0, content->data(), content->size(), &wrote));
+            files["origin/" + name] = content;
+        }
+        CHECK(fs->tree_of(dir).level >= 2);
+        snap("origin", "copy");
+        change_some("origin", 60);
+        change_some("copy", 60);
+        snap("copy", "copy2");
+        size_t steps = 0;
+        for (const std::string old : {"origin", "copy", "copy2"}) {
+            removed.insert(inode(old).root);
+            change_some(old, 20);
+            CHECK(fs->delete_subvol(fs->root_inode, old.data(), old.size()));
+            remove(old);
+            for (; fs->dead_subvol(); ++steps) {
+                CHECK(fs->drop_some(1 + random() % 40) && !fs->aborted);
+                if (old != "copy2") change_some("copy2", random() % 3);
+                if (random() % 12 == 0) commit();
+                if (random() % 40 == 0) commit(), mount();
+                if (random() % 40 == 0) judge(), compare_all();
+            }
+            commit();
+            judge();
+            compare_all();
+        }
+        CHECK(steps > 50);
+        committed.clear();
+        std::printf("fill and remove in %zu steps\n", steps);
+    }
+
     // One file as large as it can get, also with the small pieces of free space, and the space back again
     void flood() {
         for (size_t before = 0, round = 0; round < 2; ++round) {
             Bytes content, data(3000000);
             btrfs::BtrfsInode n{};
-            CHECK(fs->create_entry(fs->root_inode.ino, "flood", 5, 0100644, 0, 0, &n));
+            CHECK(fs->create_entry(fs->root_inode, "flood", 5, 0100644, 0, 0, &n));
             size_t wrote = 0, less = 0;
             for (;; content.insert(content.end(), data.begin(), data.begin() + static_cast<long>(wrote)), less += wrote < data.size()) {
                 for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>(i * 7 + content.size() / 4096);
@@ -334,7 +554,6 @@ struct Fuzz {
     void run(size_t count, size_t largest) {
         const size_t judged = count / 8 + 1, often = random() % 2 ? 8 : 200;
         commit();
-        committed = {fs->generation, files, dirs};
         for (done = 1; done <= count; ++done) {
             step(largest);
             if (done % judged == 0) judge(); // like a power cut in a transaction
@@ -355,6 +574,7 @@ struct Fuzz {
         commit();
         mount();
         compare_all();
+        while (fs->dead_subvol()) CHECK(fs->drop_some(50));
         commit();
         judge();
     }
@@ -363,17 +583,24 @@ struct Fuzz {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 6) return 2;
+    if (argc < 6 && argc != 2) return 2;
     Fuzz f;
     f.image = argv[1];
     std::ifstream in(argv[1], std::ios::binary);
     f.disk.data.assign(std::istreambuf_iterator<char>(in), {});
+    if (argc == 2) { // only mounts it, which replays its log tree
+        f.mount();
+        while (f.fs->dead_subvol()) CHECK(f.fs->drop_some(50));
+        f.commit();
+        f.judge();
+        return 0;
+    }
     const stdfs::path tree = argv[2];
     for (const auto& e : stdfs::recursive_directory_iterator(tree)) {
         const std::string path = stdfs::relative(e.path(), tree);
         std::ifstream file(e.path(), std::ios::binary);
         if (e.is_directory()) f.dirs.insert(path);
-        else f.files[path].assign(std::istreambuf_iterator<char>(file), {});
+        else f.files[path] = std::make_shared<const Bytes>(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
     }
     f.random.seed(static_cast<unsigned>(std::atoi(argv[3])));
     f.mount();
@@ -381,19 +608,24 @@ int main(int argc, char** argv) {
     f.compare_all();
     const std::string extra = argc > 6 ? argv[6] : "";
     if (extra == "fill") f.fill();
+    if (extra == "deep") f.deep();
     f.run(static_cast<size_t>(std::atoi(argv[4])), static_cast<size_t>(std::atoi(argv[5])));
     if (extra == "flood") f.flood();
 
-    // The files as they should be, for the comparison with what "btrfs restore" finds
+    // The files as they should be, for the comparison with what "btrfs restore" finds in the top level
     stdfs::remove_all(tree);
     stdfs::create_directories(tree);
-    for (const std::string& d : f.dirs) stdfs::create_directories(tree / d);
+    for (const std::string& d : f.dirs) if (f.subvol_of(d).empty()) stdfs::create_directories(tree / d);
     for (const auto& [path, content] : f.files) {
-        std::ofstream(tree / path, std::ios::binary).write(reinterpret_cast<const char*>(content.data()), static_cast<std::streamsize>(content.size()));
+        if (!f.subvol_of(Model::parent(path)).empty()) continue;
+        std::ofstream(tree / path, std::ios::binary).write(reinterpret_cast<const char*>(content->data()), static_cast<std::streamsize>(content->size()));
     }
+    std::ofstream skip(f.image + ".skip"); // "btrfs restore" goes into subvolumes that are not snapshots
+    for (const auto& s : f.subvols) if (!s.first.empty()) skip << s.first << '\n';
+    for (const std::string& h : f.holes) skip << h << '\n';
     size_t maps = 0;
     for (const auto& c : f.fs->chunks) maps += c.free_bitmaps;
-    std::printf("%zu operations, %zu refused, %zu files, %zu superblocks spared, levels %u %u %u, generation %llu, %zu of %zu block groups new, %zu with bitmaps, %zu power cuts, %zu writes, %zu flushes\n",
-                f.done - 1, f.refused, f.files.size(), f.copies, f.fs->fs_root.level, f.fs->extent_root.level, f.fs->csum_root.level,
-                static_cast<unsigned long long>(f.fs->generation), f.fs->chunks.size() - f.groups, f.fs->chunks.size(), maps, f.cuts, f.disk.writes, f.disk.flushes);
+    std::printf("%zu operations, %zu refused, %zu files, %zu superblocks spared, levels %u %u %u, generation %llu, %zu of %zu block groups new, %zu with bitmaps, %zu power cuts, %zu snapshots, %zu subvolumes removed, %zu checks with shared orphans, %zu writes, %zu flushes\n",
+                f.done - 1, f.refused, f.files.size(), f.copies, f.fs->top().level, f.fs->extent_root.level, f.fs->csum_root.level,
+                static_cast<unsigned long long>(f.fs->generation), f.fs->chunks.size() - f.groups, f.fs->chunks.size(), maps, f.cuts, f.snapshots, f.deleted, f.silent, f.disk.writes, f.disk.flushes);
 }

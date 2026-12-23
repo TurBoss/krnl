@@ -109,10 +109,10 @@ Tests: `scripts/test-luks.sh` (headers and keys on the host, against `cryptsetup
 
 ## btrfs
 
-`mount /dev/blk0p1 /btrfs rw` changes files and directories in the top level tree of a volume on one device. Reading knows zlib and zstd;
+`mount /dev/blk0p1 /btrfs rw` changes files and directories of a volume on one device. Reading knows zlib and zstd;
 new data is not compressed. A volume is mounted read only, with the reason in the kernel log, if it has
 
-- a snapshot of the top level tree, or a log tree to replay,
+- a log tree that cannot be replayed,
 - a feature newer than `no-holes`, `free-space-tree` and `block-group-tree`, or a free space tree that is marked as not valid,
 - an extent tree without the blocks of the trees. Versions until 2026-12-23 left it so after any change: copy the files from such a volume
   and make a new one.
@@ -123,8 +123,28 @@ A power cut leaves the volume as of the last commit, and so does an error in a t
 metadata (1 GiB on more than 50 GiB), but not more than a tenth of the device. It does not remove empty ones; Linux does. Some metadata stays
 reserved, so that files can be removed from a full volume.
 
-`scripts/test-btrfs.sh` changes volumes of several formats at random, with power cuts that lose any of the blocks written since the last flush,
-for `btrfs check` and `btrfs restore` to judge.
+The top level tree is mounted, whatever the default subvolume is. Subvolumes and snapshots are directories in it. Files cannot be moved from
+one to another, only copied, and `rmdir` removes an empty one. The rest is up to a tool:
+
+```
+btrfs subvolume create /btrfs/work
+btrfs subvolume snapshot [-r] /btrfs/work /btrfs/before
+btrfs subvolume delete /btrfs/before
+btrfs subvolume list /btrfs
+```
+
+A snapshot can be made by the owner of its source, `-r` makes it read only. Only root can delete one that is not empty, and nobody one that has
+other subvolumes, open files or is the default one. The service frees the blocks in the background, and goes on after a crash, or with what
+Linux had begun to remove. The tool writes commands to `/btrfs/.ctl`, as `snapshot`, `snapshot-ro`, `subvolume` or `delete` and the paths, with
+a NUL between them. Quotas are not counted: Linux notices
+that by the generation in their tree, and `btrfs quota rescan` counts them again. Simple quotas make a volume read only.
+
+If Linux crashed after an `fsync`, the changes since the last commit are in the log tree. A mount with `rw` replays it in one transaction. A mount
+that is read only leaves it alone, and shows the files as of the last commit.
+
+`scripts/test-btrfs.sh` changes volumes of several formats at random, with snapshots and with power cuts that lose any of the blocks written
+since the last flush, for `btrfs check` and `btrfs restore` to judge. `scripts/test-btrfs-log.py` lets Linux crash while it changes files, and
+compares what its replay of the log makes of them with that of the service.
 
 ## FAT12, FAT16 and FAT32
 
