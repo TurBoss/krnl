@@ -72,6 +72,8 @@ void open_card() {
     g_rig.lod_clamps = g_rig.lod_bias = g_rig.mixed_clamps = g_rig.stipple4 = g_rig.persp_mip = false;
     // the colour and the specular colour are 8 bit each when added (GPLGPU de3d_texel_pipe.v, the model): the sum rounds twice
     g_rig.sum_steps = true;
+    // the blender in the memory controller: (Cs Fs + Cd Fd) >> 8, no rounding (GPLGPU mc_dat16.v; mesa-remeber: ONE is 255/256)
+    g_rig.blend_shift8 = true;
     g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal;
     g_rig.depth_for = [](PipeFmt c) { return P::fmt_info(c).bytes == 4 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm; };
     // trilinear filtering takes the blender: not with blending, alpha test or fog
