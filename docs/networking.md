@@ -28,7 +28,7 @@ with `net=usb` (or `net=usb-ncm`, `net=usb-ecm`, `net=usb-rndis`, `net=usb-ax881
 line. Adapters plugged in later get an interface within a second, and it goes away when they are unplugged.
 `echo scan > /net/ctl` looks for all kinds again, also for cards that were detached.
 
-Every interface starts with DHCP and SLAAC. `cat /net/interfaces` or `ifconfig` shows them all.
+Every interface starts with DHCP and SLAAC. `cat /dev/net/interfaces` or `ifconfig` shows them all.
 
 ```
 echo 'static' > /net/eth1/ctl              # stop DHCP
@@ -48,7 +48,7 @@ interface has a link. Routes from DHCP and router advertisements carry their ori
 static route exists beside them.
 
 ```
-cat /net/route
+cat /dev/net/route
 echo 'route add 10.9.0.0/16 via 10.1.0.254 metric 50' > /net/ctl
 echo 'route add default via 10.1.0.254' > /net/ctl       # "default6" for IPv6
 echo 'route del default via 10.1.0.254' > /net/ctl
@@ -309,7 +309,7 @@ untested**. A driver fills in `NicDev::wifi` (`WifiOps` in `net/drivers/nic.h`):
 `leave`. `link_up` reports the association, so DHCP, SLAAC and the routes follow it like a cable.
 
 ```
-echo 'scan' > /net/wlan0/ctl; cat /net/wlan0/scan
+echo 'scan' > /dev/net/wlan0/ctl; cat /dev/net/wlan0/scan
 echo 'join <ssid> <passphrase>' > /net/wlan0/ctl          # "leave"
 ```
 

@@ -31,7 +31,7 @@ characters. The UEFI, boot-protocol and Multiboot paths take up to 255.
 
 ## 2. Network
 
-- net-srv takes its address from DHCP (`cat /net/ip` shows it). The board must be
+- net-srv takes its address from DHCP (`cat /dev/net/ip` shows it). The board must be
   reachable from the client: same LAN, or a route through the gateway.
 - Accepted connections answer the peer's MAC directly, so clients on the local segment work without
   going through the router.
@@ -74,7 +74,7 @@ $ ls
   `[rshd] remote login on tcp port N`. `cannot announce tcp port` means another listener owns the port.
 - Banner but no prompt after the password: the system ran out of tasks (32) or of fds in rshd
   (16, about 6 sessions). The client gets `rshd: cannot start sh` or a refused connection.
-- A session that hangs on output: `cat /net/tcp/N/ctl` shows the peer's window (`wnd`) and the bytes
+- A session that hangs on output: `cat /dev/net/tcp/N/ctl` shows the peer's window (`wnd`) and the bytes
   waiting (`queued`).
 
 ## 6. Host test

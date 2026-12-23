@@ -94,12 +94,12 @@ test_arch() {
         '\[sh\] \$ cat /proc/version' \
         '\[sh\] \$ cat /tmp/note' \
         '\[sh\] hello from planB tmpfs!' \
-        '\[sh\] \$ cat /net/mac' \
-        '\[sh\] \$ cat /net/arp' \
+        '\[sh\] \$ cat /dev/net/mac' \
+        '\[sh\] \$ cat /dev/net/arp' \
         '\[sh\] \$ ping 10\.0\.2\.2' \
         '\[sh\] lo loopback mtu 65535 up link' \
         "$route_pattern" \
-        '\[sh\] \$ cat /net/dns' \
+        '\[sh\] \$ cat /dev/net/dns' \
         '\[sh\] \$ nettest' \
         '\[sh\] net_clone OK \(tcp=200 udp=hello-udp-clone' \
         '\[sh\] ip=' \
