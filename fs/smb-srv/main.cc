@@ -157,7 +157,7 @@ constexpr uint32_t kCapEncryption          = 0x00000040u;
 constexpr uint16_t kSessFlagIsGuest        = 0x0001u;
 constexpr uint16_t kSessFlagIsNull         = 0x0002u;
 constexpr uint16_t kSessFlagEncryptData    = 0x0004u;
-constexpr uint32_t kShareFlagEncryptData   = 0x00000800u;
+constexpr uint32_t kShareFlagEncryptData   = 0x00008000u;
 
 constexpr uint8_t  kInfoTypeFile       = 1u;
 constexpr uint8_t  kFileRenameInfo     = 0x0Au;
