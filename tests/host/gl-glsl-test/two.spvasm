@@ -1,0 +1,42 @@
+; Copyright (C) 2026 René Rebe <rene@exactco.de>
+; SPDX-License-Identifier: GPL-2.0-only
+; One module with the vertex stage and two fragment stages
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %vmain "vmain" %pos %out
+               OpEntryPoint Fragment %red "red" %c
+               OpEntryPoint Fragment %green "green" %c
+               OpExecutionMode %red OriginLowerLeft
+               OpExecutionMode %green OriginLowerLeft
+               OpDecorate %pos Location 0
+               OpDecorate %out BuiltIn Position
+               OpDecorate %c Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+         %v4 = OpTypeVector %float 4
+         %pi = OpTypePointer Input %v4
+         %po = OpTypePointer Output %v4
+        %pos = OpVariable %pi Input
+        %out = OpVariable %po Output
+          %c = OpVariable %po Output
+         %f0 = OpConstant %float 0
+         %f1 = OpConstant %float 1
+       %cred = OpConstantComposite %v4 %f1 %f0 %f0 %f1
+     %cgreen = OpConstantComposite %v4 %f0 %f1 %f0 %f1
+      %vmain = OpFunction %void None %fn
+         %l0 = OpLabel
+          %p = OpLoad %v4 %pos
+               OpStore %out %p
+               OpReturn
+               OpFunctionEnd
+        %red = OpFunction %void None %fn
+         %l1 = OpLabel
+               OpStore %c %cred
+               OpReturn
+               OpFunctionEnd
+      %green = OpFunction %void None %fn
+         %l2 = OpLabel
+               OpStore %c %cgreen
+               OpReturn
+               OpFunctionEnd

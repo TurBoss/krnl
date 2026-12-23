@@ -1,0 +1,185 @@
+device 0x4905: ver 12 verx10 120 is_dg1 1
+== native Gen12 program: 560 bytes
+-- brwcheck_disasm: 35 instructions
+mov(8)          g10<1>F         g2<8,8,1>F                      { align1 1Q };
+mov(8)          g11<1>F         0x3fc00000F      /* 1.5F */     { align1 1Q };
+mov(8)          g12<1>D         -3D                             { align1 1Q };
+mov(8)          g13<1>UD        0xdeadbeefUD                    { align1 1Q };
+mov(8)          g14<1>W         -2W                             { align1 1Q };
+mov(8)          g15<1>UW        0x76543210V                     { align1 1Q };
+mov(8)          g16<1>F         0x40302000VF    /* [0F, 0.5F, 1F, 2F]VF */ { align1 1Q };
+add(8)          g17<1>F         g10<8,8,1>F     g11<8,8,1>F     { align1 1Q @6 };
+add(8)          g18<1>D         g12<8,8,1>D     7D              { align1 1Q @6 };
+add.sat(8)      g19<1>F         -g17<8,8,1>F    (abs)g10<8,8,1>F { align1 1Q @2 };
+mul(8)          g27<1>F         g19<8,8,1>F     g3.2<0,1,0>F    { align1 1Q @1 };
+mad(8)          g20<1>F         g10<8,8,1>F     g11<8,8,1>F     g17<1,1,1>F { align1 1Q @4 };
+math inv(8)     g21<1>F         g20<8,8,1>F     null<8,8,1>F    { align1 1Q @1 $0 };
+math pow(8)     g22<1>F         g10<8,8,1>F     g11<8,8,1>F     { align1 1Q $1 };
+sync nop(8)                     null<0,1,0>UB                   { align1 1Q $1.dst };
+cmp.l.f0.0(8)   null<1>F        g21<8,8,1>F     g22<8,8,1>F     { align1 1Q $0.dst };
+(+f0.0) sel(8)  g23<1>F         g21<8,8,1>F     g22<8,8,1>F     { align1 1Q @1 };
+sel.ge(8)       g24<1>F         g10<8,8,1>F     0x0F  /* 0F */  { align1 1Q };
+cmp.ge.f0.0(8)  null<1>F        g10<8,8,1>F     g11<8,8,1>F     { align1 1Q };
+(+f0.0) if(8)   JIP:  LABEL1          UIP:  LABEL0              { align1 1Q @1 };
+mov(8)          g25<1>F         g10<8,8,1>F                     { align1 1Q };
+else(8)         JIP:  LABEL0          UIP:  LABEL0              { align1 1Q };
+
+LABEL1:
+mov(8)          g25<1>F         g11<8,8,1>F                     { align1 1Q };
+
+LABEL0:
+endif(8)        JIP:  LABEL2                                    { align1 1Q };
+
+LABEL2:
+mov(8)          g26<1>D         0D                              { align1 1Q };
+
+LABEL3:
+add(8)          g26<1>D         g26<8,8,1>D     1D              { align1 1Q @1 };
+cmp.l.f0.0(8)   null<1>D        g26<8,8,1>D     16D             { align1 1Q @1 };
+(+f0.0) while(8) JIP:  LABEL3                                   { align1 1Q @1 };
+send(8)         g30UD           g40UD           nullUD          0x02106e05                0x00000000
+                            dp data 1 MsgDesc: (untyped surface read, Surface = 5, SIMD8, Mask = 0xe) mlen 1 ex_mlen 0 rlen 1 { align1 1Q $2 };
+or(1)           a0<1>UD         g5<0,1,0>UD     0x02106e05UD    { align1 WE_all 1N };
+send(8)         g31UD           g41UD           nullUD          a0<0>UD         0x00000000
+                            dp data 1 MsgDesc: indirect ex_mlen 0           { align1 1Q @1 $3 };
+mov(16)         g50<1>F         g30<8,8,1>F                     { align1 1H $2.dst };
+mov(8)          g41<1>UD        0x00000000UD                    { align1 1Q $3.src };
+mov(8)          g127<1>UD       g0<8,8,1>UD                     { align1 WE_all 1Q };
+send(8)         nullUD          g127UD          nullUD          0x02000000                0x00000000
+                            thread_spawner MsgDesc: mlen 1 ex_mlen 0 rlen 0 { align1 WE_all 1Q @1 EOT };
+-- vectors: idx offset qword0 qword1 | disasm (compacted: one qword)
+VEC   0 0x0000 0x0a050aa000030061 0x0000000000460205 | mov(8)          g10<1>F         g2<8,8,1>F                      { align1 1Q };
+VEC   1 0x0010 0x0b054aa000030061 0x3fc0000000000000 | mov(8)          g11<1>F         0x3fc00000F      /* 1.5F */     { align1 1Q };
+VEC   2 0x0020 0x0c05466000030061 0xfffffffd00000000 | mov(8)          g12<1>D         -3D                             { align1 1Q };
+VEC   3 0x0030 0x0d05422000030061 0xdeadbeef00000000 | mov(8)          g13<1>UD        0xdeadbeefUD                    { align1 1Q };
+VEC   4 0x0040 0x0e05455000030061 0xfffefffe00000000 | mov(8)          g14<1>W         -2W                             { align1 1Q };
+VEC   5 0x0050 0x0f05441000030061 0x7654321000000000 | mov(8)          g15<1>UW        0x76543210V                     { align1 1Q };
+VEC   6 0x0060 0x100548a000030061 0x4030200000000000 | mov(8)          g16<1>F         0x40302000VF    /* [0F, 0.5F, 1F, 2F]VF */ { align1 1Q };
+VEC   7 0x0070 0x11050aa000030640 0x00460b050a460a05 | add(8)          g17<1>F         g10<8,8,1>F     g11<8,8,1>F     { align1 1Q @6 };
+VEC   8 0x0080 0x1205866000030640 0x0000000706460c05 | add(8)          g18<1>D         g12<8,8,1>D     7D              { align1 1Q @6 };
+VEC   9 0x0090 0x13052aa400030240 0x01460a050a461105 | add.sat(8)      g19<1>F         -g17<8,8,1>F    (abs)g10<8,8,1>F { align1 1Q @2 };
+VEC  10 0x00a0 0x1b050aa000030141 0x000003440a461305 | mul(8)          g27<1>F         g19<8,8,1>F     g3.2<0,1,0>F    { align1 1Q @1 };
+VEC  11 0x00b0 0x14040aa80003045b 0x11050b050a0a0a05 | mad(8)          g20<1>F         g10<8,8,1>F     g11<8,8,1>F     g17<1,1,1>F { align1 1Q @4 };
+VEC  12 0x00c0 0x15050aa000039038 0x004600011a461405 | math inv(8)     g21<1>F         g20<8,8,1>F     null<8,8,1>F    { align1 1Q @1 $0 };
+VEC  13 0x00d0 0x16050aa000034138 0x00460b05aa460a05 | math pow(8)     g22<1>F         g10<8,8,1>F     g11<8,8,1>F     { align1 1Q $1 };
+VEC  14 0x00e0 0x0000000000032101 0x0000000000000000 | sync nop(8)                     null<0,1,0>UB                   { align1 1Q $1.dst };
+VEC  15 0x00f0 0x00010aa000032070 0x004616055a461505 | cmp.l.f0.0(8)   null<1>F        g21<8,8,1>F     g22<8,8,1>F     { align1 1Q $0.dst };
+VEC  16 0x0100 0x17050aa001030162 0x004616050a461505 | (+f0.0) sel(8)  g23<1>F         g21<8,8,1>F     g22<8,8,1>F     { align1 1Q @1 };
+VEC  17 0x0110 0x18058aa000030062 0x000000004a460a05 | sel.ge(8)       g24<1>F         g10<8,8,1>F     0x0F  /* 0F */  { align1 1Q };
+VEC  18 0x0120 0x00010aa000030070 0x00460b054a460a05 | cmp.ge.f0.0(8)  null<1>F        g10<8,8,1>F     g11<8,8,1>F     { align1 1Q };
+VEC  19 0x0130 0x0001c06001030122 0x0000003000000040 | (+f0.0) if(8)   JIP:                  UIP:                      { align1 1Q @1 }; // JIP: 48 UIP: 64
+VEC  20 0x0140 0x19050aa000030061 0x0000000000460a05 | mov(8)          g25<1>F         g10<8,8,1>F                     { align1 1Q };
+VEC  21 0x0150 0x0001c06000030024 0x0000002000000020 | else(8)         JIP:                  UIP:                      { align1 1Q }; // JIP: 32 UIP: 32
+VEC  22 0x0160 0x19050aa000030061 0x0000000000460b05 | mov(8)          g25<1>F         g11<8,8,1>F                     { align1 1Q };
+VEC  23 0x0170 0x0000460000030025 0x0000001000000000 | endif(8)        JIP:                                            { align1 1Q }; // JIP: 16
+VEC  24 0x0180 0x1a05466000030061 0x0000000000000000 | mov(8)          g26<1>D         0D                              { align1 1Q };
+VEC  25 0x0190 0x1a05866000030140 0x0000000106461a05 | add(8)          g26<1>D         g26<8,8,1>D     1D              { align1 1Q @1 };
+VEC  26 0x01a0 0x0001866000030170 0x0000001056461a05 | cmp.l.f0.0(8)   null<1>D        g26<8,8,1>D     16D             { align1 1Q @1 };
+VEC  27 0x01b0 0x0001406001030127 0xffffffe000000000 | (+f0.0) while(8) JIP:                                           { align1 1Q @1 }; // JIP: -32
+VEC  28 0x01c0 0x1e0c000000034231 0x001a0000cc0a280c | send(8)         g30UD           g40UD           nullUD          0x02106e05                0x00000000 dp data 1 MsgDesc: (untyped surface read, Surface = 5, SIMD8, Mask = 0xe) mlen 1 ex_mlen 0 rlen 1 { align1 1Q $2 };
+VEC  29 0x01d0 0x1001822080000066 0x02106e0502000504 | or(1)           a0<1>UD         g5<0,1,0>UD     0x02106e05UD    { align1 WE_all 1N };
+VEC  30 0x01e0 0x1f05000000039331 0x00000000c0002904 | send(8)         g31UD           g41UD           nullUD          a0<0>UD         0x00000000 dp data 1 MsgDesc: indirect ex_mlen 0           { align1 1Q @1 $3 };
+VEC  31 0x01f0 0x32050aa000042261 0x0000000000461e05 | mov(16)         g50<1>F         g30<8,8,1>F                     { align1 1H $2.dst };
+VEC  32 0x0200 0x2905422000033361 0x0000000000000000 | mov(8)          g41<1>UD        0x00000000UD                    { align1 1Q $3.src };
+VEC  33 0x0210 0x7f05022080030061 0x0000000000460005 | mov(8)          g127<1>UD       g0<8,8,1>UD                     { align1 WE_all 1Q };
+VEC  34 0x0220 0x0000000480030131 0x0000000070007f0c | send(8)         nullUD          g127UD          nullUD          0x02000000                0x00000000 thread_spawner MsgDesc: mlen 1 ex_mlen 0 rlen 0 { align1 WE_all 1Q @1 EOT };
+-- brwcheck_validate: valid
+-- brwcheck_compact: 14 of 35 compactable, 14 exact round trips
+
+== compacted Gen12 program: 448 bytes
+-- brwcheck_disasm: 35 instructions
+mov(8)          g10<1>F         g2<8,8,1>F                      { align1 1Q compacted };
+mov(8)          g11<1>F         0x3fc00000F      /* 1.5F */     { align1 1Q compacted };
+mov(8)          g12<1>D         -3D                             { align1 1Q };
+mov(8)          g13<1>UD        0xdeadbeefUD                    { align1 1Q };
+mov(8)          g14<1>W         -2W                             { align1 1Q };
+mov(8)          g15<1>UW        0x76543210V                     { align1 1Q };
+mov(8)          g16<1>F         0x40302000VF    /* [0F, 0.5F, 1F, 2F]VF */ { align1 1Q };
+add(8)          g17<1>F         g10<8,8,1>F     g11<8,8,1>F     { align1 1Q @6 compacted };
+add(8)          g18<1>D         g12<8,8,1>D     7D              { align1 1Q @6 compacted };
+add.sat(8)      g19<1>F         -g17<8,8,1>F    (abs)g10<8,8,1>F { align1 1Q @2 compacted };
+mul(8)          g27<1>F         g19<8,8,1>F     g3.2<0,1,0>F    { align1 1Q @1 compacted };
+mad(8)          g20<1>F         g10<8,8,1>F     g11<8,8,1>F     g17<1,1,1>F { align1 1Q @4 compacted };
+math inv(8)     g21<1>F         g20<8,8,1>F     null<8,8,1>F    { align1 1Q @1 $0 };
+math pow(8)     g22<1>F         g10<8,8,1>F     g11<8,8,1>F     { align1 1Q $1 };
+sync nop(8)                     null<0,1,0>UB                   { align1 1Q $1.dst };
+cmp.l.f0.0(8)   null<1>F        g21<8,8,1>F     g22<8,8,1>F     { align1 1Q $0.dst compacted };
+(+f0.0) sel(8)  g23<1>F         g21<8,8,1>F     g22<8,8,1>F     { align1 1Q @1 };
+sel.ge(8)       g24<1>F         g10<8,8,1>F     0x0F  /* 0F */  { align1 1Q compacted };
+cmp.ge.f0.0(8)  null<1>F        g10<8,8,1>F     g11<8,8,1>F     { align1 1Q compacted };
+(+f0.0) if(8)   JIP:  LABEL1          UIP:  LABEL0              { align1 1Q @1 };
+mov(8)          g25<1>F         g10<8,8,1>F                     { align1 1Q compacted };
+else(8)         JIP:  LABEL0          UIP:  LABEL0              { align1 1Q };
+
+LABEL1:
+mov(8)          g25<1>F         g11<8,8,1>F                     { align1 1Q compacted };
+
+LABEL0:
+endif(8)        JIP:  LABEL2                                    { align1 1Q };
+
+LABEL2:
+mov(8)          g26<1>D         0D                              { align1 1Q };
+
+LABEL3:
+add(8)          g26<1>D         g26<8,8,1>D     1D              { align1 1Q @1 compacted };
+cmp.l.f0.0(8)   null<1>D        g26<8,8,1>D     16D             { align1 1Q @1 };
+(+f0.0) while(8) JIP:  LABEL3                                   { align1 1Q @1 };
+send(8)         g30UD           g40UD           nullUD          0x02106e05                0x00000000
+                            dp data 1 MsgDesc: (untyped surface read, Surface = 5, SIMD8, Mask = 0xe) mlen 1 ex_mlen 0 rlen 1 { align1 1Q $2 };
+or(1)           a0<1>UD         g5<0,1,0>UD     0x02106e05UD    { align1 WE_all 1N };
+send(8)         g31UD           g41UD           nullUD          a0<0>UD         0x00000000
+                            dp data 1 MsgDesc: indirect ex_mlen 0           { align1 1Q @1 $3 };
+mov(16)         g50<1>F         g30<8,8,1>F                     { align1 1H $2.dst compacted };
+mov(8)          g41<1>UD        0x00000000UD                    { align1 1Q $3.src };
+mov(8)          g127<1>UD       g0<8,8,1>UD                     { align1 WE_all 1Q };
+send(8)         nullUD          g127UD          nullUD          0x02000000                0x00000000
+                            thread_spawner MsgDesc: mlen 1 ex_mlen 0 rlen 0 { align1 WE_all 1Q @1 EOT };
+-- vectors: idx offset qword0 qword1 | disasm (compacted: one qword)
+CVEC   0 0x0000 0x00100200610a0061 | mov(8)          g10<1>F         g2<8,8,1>F                      { align1 1Q compacted };
+CVEC   1 0x0008 0x3fc10000a10b0061 | mov(8)          g11<1>F         0x3fc00000F      /* 1.5F */     { align1 1Q compacted };
+VEC   2 0x0010 0x0c05466000030061 0xfffffffd00000000 | mov(8)          g12<1>D         -3D                             { align1 1Q };
+VEC   3 0x0020 0x0d05422000030061 0xdeadbeef00000000 | mov(8)          g13<1>UD        0xdeadbeefUD                    { align1 1Q };
+VEC   4 0x0030 0x0e05455000030061 0xfffefffe00000000 | mov(8)          g14<1>W         -2W                             { align1 1Q };
+VEC   5 0x0040 0x0f05441000030061 0x7654321000000000 | mov(8)          g15<1>UW        0x76543210V                     { align1 1Q };
+VEC   6 0x0050 0x100548a000030061 0x4030200000000000 | mov(8)          g16<1>F         0x40302000VF    /* [0F, 0.5F, 1F, 2F]VF */ { align1 1Q };
+CVEC   7 0x0060 0x0b000a0021110640 | add(8)          g17<1>F         g10<8,8,1>F     g11<8,8,1>F     { align1 1Q @6 compacted };
+CVEC   8 0x0068 0x00700c03a1120640 | add(8)          g18<1>D         g12<8,8,1>D     7D              { align1 1Q @6 compacted };
+CVEC   9 0x0070 0x0a4211003b130240 | add.sat(8)      g19<1>F         -g17<8,8,1>F    (abs)g10<8,8,1>F { align1 1Q @2 compacted };
+CVEC  10 0x0078 0x03101328211b0141 | mul(8)          g27<1>F         g19<8,8,1>F     g3.2<0,1,0>F    { align1 1Q @1 compacted };
+CVEC  11 0x0080 0x0b110a00a114045b | mad(8)          g20<1>F         g10<8,8,1>F     g11<8,8,1>F     g17<1,1,1>F { align1 1Q @4 compacted };
+VEC  12 0x0088 0x15050aa000039038 0x004600011a461405 | math inv(8)     g21<1>F         g20<8,8,1>F     null<8,8,1>F    { align1 1Q @1 $0 };
+VEC  13 0x0098 0x16050aa000034138 0x00460b05aa460a05 | math pow(8)     g22<1>F         g10<8,8,1>F     g11<8,8,1>F     { align1 1Q $1 };
+VEC  14 0x00a8 0x0000000000032101 0x0000000000000000 | sync nop(8)                     null<0,1,0>UB                   { align1 1Q $1.dst };
+CVEC  15 0x00b8 0x1600150130002070 | cmp.l.f0.0(8)   null<1>F        g21<8,8,1>F     g22<8,8,1>F     { align1 1Q $0.dst compacted };
+VEC  16 0x00c0 0x17050aa001030162 0x004616050a461505 | (+f0.0) sel(8)  g23<1>F         g21<8,8,1>F     g22<8,8,1>F     { align1 1Q @1 };
+CVEC  17 0x00d0 0x00000a00f9180062 | sel.ge(8)       g24<1>F         g10<8,8,1>F     0x0F  /* 0F */  { align1 1Q compacted };
+CVEC  18 0x00d8 0x0b000a0139000070 | cmp.ge.f0.0(8)  null<1>F        g10<8,8,1>F     g11<8,8,1>F     { align1 1Q compacted };
+VEC  19 0x00e0 0x0001c06001030122 0x0000002800000030 | (+f0.0) if(8)   JIP:                  UIP:                      { align1 1Q @1 }; // JIP: 40 UIP: 48
+CVEC  20 0x00f0 0x00100a0061190061 | mov(8)          g25<1>F         g10<8,8,1>F                     { align1 1Q compacted };
+VEC  21 0x00f8 0x0001c06000030024 0x0000001800000018 | else(8)         JIP:                  UIP:                      { align1 1Q }; // JIP: 24 UIP: 24
+CVEC  22 0x0108 0x00100b0061190061 | mov(8)          g25<1>F         g11<8,8,1>F                     { align1 1Q compacted };
+VEC  23 0x0110 0x0000460000030025 0x0000001000000000 | endif(8)        JIP:                                            { align1 1Q }; // JIP: 16
+VEC  24 0x0120 0x1a05466000030061 0x0000000000000000 | mov(8)          g26<1>D         0D                              { align1 1Q };
+CVEC  25 0x0130 0x00101a03a11a0140 | add(8)          g26<1>D         g26<8,8,1>D     1D              { align1 1Q @1 compacted };
+VEC  26 0x0138 0x0001866000030170 0x0000001056461a05 | cmp.l.f0.0(8)   null<1>D        g26<8,8,1>D     16D             { align1 1Q @1 };
+VEC  27 0x0148 0x0001406001030127 0xffffffe800000000 | (+f0.0) while(8) JIP:                                           { align1 1Q @1 }; // JIP: -24
+VEC  28 0x0158 0x1e0c000000034231 0x001a0000cc0a280c | send(8)         g30UD           g40UD           nullUD          0x02106e05                0x00000000 dp data 1 MsgDesc: (untyped surface read, Surface = 5, SIMD8, Mask = 0xe) mlen 1 ex_mlen 0 rlen 1 { align1 1Q $2 };
+VEC  29 0x0168 0x1001822080000066 0x02106e0502000504 | or(1)           a0<1>UD         g5<0,1,0>UD     0x02106e05UD    { align1 WE_all 1N };
+VEC  30 0x0178 0x1f05000000039331 0x00000000c0002904 | send(8)         g31UD           g41UD           nullUD          a0<0>UD         0x00000000 dp data 1 MsgDesc: indirect ex_mlen 0           { align1 1Q @1 $3 };
+CVEC  31 0x0188 0x00101e0060322261 | mov(16)         g50<1>F         g30<8,8,1>F                     { align1 1H $2.dst compacted };
+VEC  32 0x0190 0x2905422000033361 0x0000000000000000 | mov(8)          g41<1>UD        0x00000000UD                    { align1 1Q $3.src };
+VEC  33 0x01a0 0x7f05022080030061 0x0000000000460005 | mov(8)          g127<1>UD       g0<8,8,1>UD                     { align1 WE_all 1Q };
+VEC  34 0x01b0 0x0000000480030131 0x0000000070007f0c | send(8)         nullUD          g127UD          nullUD          0x02000000                0x00000000 thread_spawner MsgDesc: mlen 1 ex_mlen 0 rlen 0 { align1 WE_all 1Q @1 EOT };
+-- brwcheck_validate: valid
+
+== negative (width > exec size): 16 bytes
+-- brwcheck_disasm: 1 instructions
+add(8)          g1<1>F          g2<16,16,1>F    g3<8,8,1>F      { align1 1Q };
+-- vectors: idx offset qword0 qword1 | disasm (compacted: one qword)
+VEC   0 0x0000 0x01050aa000030040 0x004603050a580205 | add(8)          g1<1>F          g2<16,16,1>F    g3<8,8,1>F      { align1 1Q };
+-- brwcheck_validate: INVALID
+add(8)          g1<1>F          g2<16,16,1>F    g3<8,8,1>F      { align1 1Q };
+	ERROR: ExecSize must be greater than or equal to Width
+	ERROR: A source cannot span more than 2 adjacent GRF registers
+
+smoke: PASS

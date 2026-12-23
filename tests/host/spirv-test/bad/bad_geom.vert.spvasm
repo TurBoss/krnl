@@ -1,0 +1,13 @@
+; Copyright (C) 2026 René Rebe <rene@exactco.de>
+; SPDX-License-Identifier: GPL-2.0-only
+OpCapability Shader
+OpCapability Geometry
+OpMemoryModel Logical GLSL450
+OpEntryPoint Geometry %main "main"
+OpExecutionMode %main Triangles
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%main = OpFunction %void None %fn
+%e = OpLabel
+OpReturn
+OpFunctionEnd
