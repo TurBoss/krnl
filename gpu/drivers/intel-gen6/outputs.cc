@@ -29,8 +29,6 @@ bool parse_edid(Output& o, gpu::Vec<uint8_t>& raw) {
 
 constexpr uint32_t bit(Port p) { return 1u << static_cast<uint32_t>(p); }
 
-uint32_t pch_dp(Port p) { return reg::kPchDpB + (static_cast<uint32_t>(p) - 1) * reg::kPchPortStride; }
-
 // Sandy and Ivy Bridge: the straps of the CPU eDP and the PCH ports, as intel_setup_outputs() reads them
 uint32_t cpt_connectors(const Device& d, uint32_t& dp) {
     uint32_t m = bit(Port::kCrt);
@@ -101,43 +99,52 @@ bool detect_gmbus(Device& d, Port p, Output& o) {
 
 // The port that feeds the pipe the firmware lit
 bool lit_port(const Device& d, Port& p) {
-    const uint32_t pipe = d.disp.pipe / reg::kPipeStride;
     if (d.hsw()) {
         if (d.disp.trans == reg::kTransEdp) return p = Port::kA, true;
         const uint32_t sel = d.rd(reg::kDdiFuncCtl + d.disp.trans) >> 28 & 7; // DDI E is the FDI to the PCH DAC
         return sel <= 4 ? (p = sel == 4 ? Port::kCrt : static_cast<Port>(sel), true) : false;
     }
-    const auto on_pipe = [&](uint32_t r) {
-        const uint32_t v = d.rd(r);
-        return v >> 31 && (v >> 29 & 3) == pipe;
-    };
-    if (d.rd(reg::kDpA) >> 31 && (d.rd(reg::kDpA) >> (d.snb() ? 30 : 29) & (d.snb() ? 1 : 3)) == pipe) return p = Port::kA, true;
-    const uint32_t tdp = d.rd(reg::kTransDpCtl + pipe * reg::kPipeStride);
-    if (tdp >> 31) return p = static_cast<Port>(1 + (tdp >> 29 & 3)), (tdp >> 29 & 3) < 3;
-    if (on_pipe(reg::kPchHdmiB)) return p = Port::kB, true;
-    if (on_pipe(reg::kPchHdmiC)) return p = Port::kC, true;
-    if (on_pipe(reg::kPchHdmiD)) return p = Port::kD, true;
-    if (on_pipe(reg::kPchLvds)) return p = Port::kLvds, true;
-    if (on_pipe(reg::kPchDac)) return p = Port::kCrt, true;
-    return false;
+    return pipe_port(d, d.disp.pipe / reg::kPipeStride, p);
 }
 
+abi::DrmModeInfo mode_info(const modes::ModeTiming& t) {
+    abi::DrmModeInfo m{};
+    m.width = t.hdisplay, m.height = t.vdisplay, m.refresh_hz = modes::mode_refresh(t), m.clock_khz = t.clock;
+    m.hsync_start = t.hsync_start, m.hsync_end = t.hsync_end, m.htotal = t.htotal;
+    m.vsync_start = t.vsync_start, m.vsync_end = t.vsync_end, m.vtotal = t.vtotal;
+    m.flags = (t.flags & modes::kModePHSync ? abi::kDrmModeFlagPHSync : 0) | (t.flags & modes::kModeNHSync ? abi::kDrmModeFlagNHSync : 0) |
+              (t.flags & modes::kModePVSync ? abi::kDrmModeFlagPVSync : 0) | (t.flags & modes::kModeNVSync ? abi::kDrmModeFlagNVSync : 0);
+    return m;
+}
+
+// Monitors: the EDID timings within the sink, the PLL and the pool; panels: the native timing and what the fitter shows
 void get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
     static constexpr uint16_t kSizes[][2] = {{1920, 1440}, {1920, 1200}, {1920, 1080}, {1600, 1200}, {1600, 900}, {1440, 960},
                                              {1280, 1024}, {1280, 960}, {1280, 800}, {1280, 720}, {1080, 720}, {1024, 768}, {800, 600}, {640, 480}};
+    constexpr uint32_t kDotMax = 350000;
     const Device& d = dev(self);
     const Display& s = d.disp;
     const auto has = [&](uint32_t w, uint32_t h) {
         for (const abi::DrmModeInfo& m : out) if (m.width == w && m.height == h) return true;
         return false;
     };
+    const Output* o = active_output(d);
     abi::DrmModeInfo m{};
     m.width = s.width, m.height = s.height, m.refresh_hz = s.refresh;
     m.flags = abi::kDrmModeFlagPreferred;
     (void)out.push(m);
+    if (o && modeset_wanted(d, 0, 0)) {
+        for (const modes::ModeTiming& t : o->edid.modes) {
+            const uint64_t bytes = uint64_t{(t.hdisplay * 4u + 63) & ~63u} * t.vdisplay;
+            if (t.clock > kDotMax || (o->max_clock && t.clock > o->max_clock) || t.flags & modes::kModeInterlace ||
+                bytes > d.vram_bytes || has(t.hdisplay, t.vdisplay)) continue;
+            (void)out.push(mode_info(t));
+        }
+        return;
+    }
     m.flags = 0;
     // EDID modes the fitter can show within the timing of the link
-    if (const Output* o = active_output(d))
+    if (o)
         for (const modes::ModeTiming& t : o->edid.modes) {
             if (!s.can_scale || t.hdisplay > s.width || t.vdisplay > s.height || has(t.hdisplay, t.vdisplay)) continue;
             m.width = t.hdisplay, m.height = t.vdisplay, m.refresh_hz = s.refresh;
@@ -151,6 +158,26 @@ void get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
 }
 
 } // namespace
+
+// Sandy and Ivy Bridge: DP A by its pipe select, the PCH ports by the transcoder of the pipe
+bool pipe_port(const Device& d, uint32_t pipe, Port& p) {
+    const auto on_pipe = [&](uint32_t r) {
+        const uint32_t v = d.rd(r);
+        return v >> 31 && (v >> reg::kPchPortSelShift & 3) == pipe;
+    };
+    const uint32_t a = d.rd(reg::kDpA);
+    if (a >> 31 && (a >> (d.snb() ? 30 : 29) & (d.snb() ? 1 : 3)) == pipe) return p = Port::kA, true;
+    const uint32_t tdp = d.rd(reg::kTransDpCtl + pipe * reg::kPipeStride);
+    if (tdp >> 31) return p = static_cast<Port>(1 + (tdp >> 29 & 3)), (tdp >> 29 & 3) < 3;
+    if (on_pipe(reg::kPchHdmiB)) return p = Port::kB, true;
+    if (on_pipe(reg::kPchHdmiC)) return p = Port::kC, true;
+    if (on_pipe(reg::kPchHdmiD)) return p = Port::kD, true;
+    if (on_pipe(reg::kPchLvds)) return p = Port::kLvds, true;
+    if (on_pipe(reg::kPchDac)) return p = Port::kCrt, true;
+    return false;
+}
+
+uint32_t pch_dp(Port p) { return reg::kPchDpB + (static_cast<uint32_t>(p) - 1) * reg::kPchPortStride; }
 
 const Output* active_output(const Device& d) {
     const Output* o = d.disp.out < Port::kCount ? &d.disp.outputs[static_cast<uint32_t>(d.disp.out)] : nullptr;

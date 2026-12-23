@@ -84,6 +84,9 @@ bool cursor_move_hook(FbDev* self, int32_t x, int32_t y, bool visible) {
 }
 
 // The link keeps its timing: the fitter scales any smaller image to the panel and keeps its shape.
+bool show_size(Device& d, uint32_t w, uint32_t h);
+bool mode_apply(Device& d, const modes::ModeTiming& t);
+
 bool show_size(Device& d, uint32_t w, uint32_t h) {
     Display& s = d.disp;
     const uint32_t pitch = (w * 4 + 63) & ~63u, fitter = s.pipe / reg::kPipeStride * reg::kPfStride;
@@ -96,14 +99,16 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
     else fw = (w * s.height / h) & ~1u;
 
     for (uint32_t i = 0; i < 3; ++i) d.rmw(reg::kWmLp1 + 4 * i, reg::kWmLpEnable, 0); // computed for the old size
-    d.rmw(reg::kIpsCtl, reg::kIpsEnable, 0); // only allowed with a plane on
-    (void)d.wait(reg::kIpsCtl, reg::kIpsEnable, 0, kFrameUs);
+    if (d.hsw()) {
+        d.rmw(reg::kIpsCtl, reg::kIpsEnable, 0); // only allowed with a plane on
+        (void)d.wait(reg::kIpsCtl, reg::kIpsEnable, 0, kFrameUs);
+    }
     const uint32_t frame = rd(d, reg::kFrameCount);
     wr(d, reg::kDspCntr, rd(d, reg::kDspCntr) & ~reg::kDspEnable);
     wr(d, reg::kDspSurf, d.pool);
     (void)d.wait_for([&] { return rd(d, reg::kFrameCount) - frame >= 2; }, kFrameUs);
     wr(d, reg::kPipeSrc, (w - 1) << 16 | (h - 1));
-    if (!native) d.wr(reg::kPfCtl + fitter, reg::kPfEnable | reg::kPfMedium | s.pipe / reg::kPipeStride << 29);
+    if (!native) d.wr(reg::kPfCtl + fitter, reg::kPfEnable | reg::kPfMedium | (d.snb() ? 0u : s.pipe / reg::kPipeStride << 29));
     else if (d.rd(reg::kPfCtl + fitter) & reg::kPfEnable) d.wr(reg::kPfCtl + fitter, 0);
     d.wr(reg::kPfWinPos + fitter, native ? 0 : (s.width - fw) / 2 << 16 | (s.height - fh) / 2);
     d.wr(reg::kPfWinSize + fitter, native ? 0 : fw << 16 | fh); // arms all three
@@ -118,7 +123,35 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
     return true;
 }
 
-bool set_mode_hook(FbDev* self, uint32_t w, uint32_t h, uint32_t bpp) { return bpp == 32 && show_size(dev(self), w, h); }
+// A new timing for monitors that have one of that size, else the fitter within the timing on the link
+bool set_mode_hook(FbDev* self, uint32_t w, uint32_t h, uint32_t bpp) {
+    Device& d = dev(self);
+    if (bpp != 32) return false;
+    const Output* o = active_output(d);
+    modes::ModeTiming t;
+    if (!modeset_wanted(d, w, h) || !modes::mode_pick(o->edid.valid ? &o->edid : nullptr, w, h, o->max_clock, t))
+        return show_size(d, w, h);
+    return mode_apply(d, t);
+}
+
+// After a mode set the plane shows the cleared start of the pool.
+bool mode_apply(Device& d, const modes::ModeTiming& t) {
+    Display& s = d.disp;
+    const bool self_refresh = s.self_refresh;
+    (void)gpu_idle(d);
+    if (!modeset(d, s.out, t)) {
+        modes::ModeTiming back;
+        const Output* o = active_output(d);
+        if (!o || !modes::mode_preferred(o->edid, o->max_clock, back) || !modeset(d, s.out, back)) return false;
+    }
+    const uint32_t pitch = s.stride;
+    for (uint64_t i = 0; i < uint64_t{pitch} / 4 * s.height; ++i) reinterpret_cast<volatile uint32_t*>(d.aperture)[i] = 0;
+    wmb();
+    d.width = s.width, d.height = s.height, d.pitch = pitch, d.shown = 0;
+    d.fb_bytes = size_t{pitch} * s.height;
+    if (self_refresh) watermarks(d, true);
+    return d.width == t.hdisplay && d.height == t.vdisplay;
+}
 
 // 0: not known. Sandy Bridge drives a panel on its own port or else the link to the PCH, which has one clock.
 uint32_t link_khz(const Device& d) {
@@ -231,6 +264,8 @@ bool display_make_linear(Device& d, uint32_t fb) {
     outputs_detect(d);
     outputs_hooks(d);
     flips_and_cursor(d);
+    d.disp.can_scale = true;
+    d.hw_set_mode = set_mode_hook;
     if (!tiled) return true;
     for (uint32_t i = 0; i < words; ++i) d.pixels[i] = image[i];
     wmb();

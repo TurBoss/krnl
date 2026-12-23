@@ -235,6 +235,62 @@ per command. Larger payloads corrupted terminal text on HD 3000. Wider rows use 
 - A start finds the cursor and the surface of an instance that was killed, and puts the firmware's framebuffer back.
 - Flips and cursor work on the MacBook Air: 60 frames per second over 900 flips, `glsuite --present`, the cursor looked right.
 
+### Connectors and EDID (`outputs.cc`)
+
+- Sandy and Ivy Bridge (CPT/PPT) find their ports by the PCH straps: LVDS bit 1 of `0xe1180`, "port detected" bit 2 of HDMI
+  B/C/D (`0xe1140`, `0xe1150`, `0xe1160`), of DP B/C/D (`0xe4100` + 0x100 n) and of DP A (`0x64000`). The DAC is always probed.
+  Haswell reads the Lynx Point fuse straps (`SFUSE_STRAP` `0xc2014`: DDI B bit 2, C bit 1, D bit 0, DAC off bit 6); DDI D and
+  the DAC exist on LPT-H only, the ULT parts (device IDs 0x0Axx) have LPT-LP.
+- GMBUS pin pairs (GMBUS0, SNB vol. 3 part 3, IVB vol. 3 part 4): 2 analog, 3 LVDS, 4 port C, 5 port B, 6 port D. The SNB text
+  lacks the 101b row (port B); IVB and i915 have it. The same numbers hold for LPT (2 is LPT-H only).
+- A digital EDID on the DAC (DVI-D behind DVI-I) and an analog one on a digital port are not taken.
+- DP and eDP answer over AUX first: DP A at `0x64010`, the PCH ports at `0xe4110` + 0x100 n, data at control + 4. Send bits:
+  400 us timeout, the PRM default precharge (DP A 3, PCH 5, in 2 us), a 2 MHz bit clock: cdclk / 2 = 200 for DP A (400 MHz on
+  SNB/IVB), raw clock / 2 for the PCH (`RAWCLK_FREQ` `0xc6204` in MHz, 125 → 63). Ports with both straps try AUX, then GMBUS,
+  so a DP++ port with an HDMI sink works. The link rate is capped at 2.7 GHz.
+- eDP is DP A, or DP C/D when `PP_ON_DELAYS` bits 31:30 select them. While the panel is off, AUX needs VDD: `PP_CONTROL` bit
+  3, every write with the key `0xabcd` in 31:16, then the power-up delay of `PP_ON_DELAYS` 28:16 (100 us units). After VDD
+  goes off the next VDD waits the power cycle delay of `PP_DIVISOR` 4:0 (100 ms units, programmed + 1).
+- gpu-srv gets the EDID of the lit port. Monitors list their EDID timings within the sink, 350 MHz and the pool; panels the
+  native timing and the sizes the fitter shows.
+
+### Mode setting on Sandy and Ivy Bridge (`modeset.cc`)
+
+Monitors get a timing of their own when gpu-srv asks for another size; panels keep their timing and the fitter scales.
+A failed mode set falls back to the EDID's preferred timing. The sequence is that of the PRM "Display Mode Set Sequence"
+(SNB vol. 3 part 2 section 1.1.2, IVB vol. 3 part 3 section 2.1):
+
+- Disable: backlight and panel power off (wait for the sequencer), planes, pipe (wait for its state bit), PCH DP port, fitter;
+  then either the eDP port, its PLL and the 120 MHz CPU reference, or FDI TX/RX (IVB clears auto-train in the same write), the
+  PCH port, the transcoder (wait, IVB clears the timing override of `TRANS_CHICKEN2` `0xf0064`), `TRANS_DP_CTL` with port none,
+  the `DPLL_SEL` enable, the PLL if no other transcoder uses it, PCDCLK, the FDI PLLs.
+- Enable: the non-spread reference (SSC only for a panel the firmware ran on SSC); for eDP the CPU output and its PLL
+  (`DP_A` 17:16 frequency, bit 14); else the FDI RX PLL, PCDCLK, the TX PLL. Then pipe timings and M/N, WM0, the pipe, the
+  plane; FDI training; the LVDS port (before its PLL, PRM LVDS register); the PCH PLL, `DPLL_SEL`, transcoder timings and DP
+  M/N, `TRANS_DP_CTL`, IVB timing override, the transcoder; the port (DP in pattern 1); panel power (after the power cycle
+  delay); DP link training (`dp_link_train` of intel-common); the eDP backlight bit.
+- PCH PLL: ref 120 MHz, dot = ref (5 (M1 + 2) + M2 + 2) / (N + 2) / (P1 P2); limits of i915 (`intel_dpll.c:201`, `:214`, `:227`)
+  within the PRM table; the closest dividers within 0.5 %. PCH DP uses the fixed dividers of `g4x_dp.c:39`. CB tune follows
+  the PRM rule M / N < 21 with the actual N divisor (example 1: N 4, M 83); i915 compares with the programmed N (`intel_dpll.c`
+  `ilk_needs_fb_cb_tune()`), which sets it far less often.
+- FDI: lanes for the clock with 5 % headroom at 2.7 GHz (`ilk_fdi_compute_config()`). Sandy Bridge trains pattern 1 until bit
+  lock and pattern 2 until symbol lock through the vswing entries 0x00, 0x3a, 0x39, 0x38 (no SNB FDI_TX_CTL in the PRM; entries
+  of i915 `intel_fdi_regs.h:56`, the same codes as the IVB PRM), pattern 2 going on from the entry of the bit lock. Ivy Bridge
+  trains by hand (each entry twice, links off between attempts, composite sync, FDI delay 0x90) for all steppings, as i915
+  does; the PRM auto-train is not used.
+- Ivy Bridge pipes B and C share FDI lanes (`SOUTH_CHICKEN1` `0xc2000` bit 12): B gets 4 lanes only with C off, C at most
+  2; the share is set for B with up to 2 lanes and for C, and changes only with FDI B and C off. A mode that does not fit is
+  refused before anything goes dark.
+- The CPU eDP port drives at most swing 2 and pre-emphasis 2 (i915 `g4x_dp.c:1374-1380`); the codes are those of the PRM
+  DP_A tables. SNB pairs swing 0/1 and 1/2 on one code ("400/600 mV"), IVB has no 0.6 V + 6 dB code.
+- WM0 for a new timing: plane by rate, cursor by lines at the WM0 latency (bits 5:0 of `0x145d10`), as `ilk_compute_wm_level()`;
+  clamped to 127 and 31 (SNB) or 63. The LP watermarks are off during the mode set.
+- Sandy Bridge now has `hw_set_mode` as Haswell: the panel of the MacBook Air goes through the fitter.
+- Host model and tests in `tmp/gen6-disp` (not committed).
+- Open: Ivy Bridge has no PCI IDs in the driver yet; interlaced modes; HDMI 12 bpc and audio; HDMI clocks below 25 MHz
+  (multiplier); the IVB "enable during vertical active with inverted VSYNC" HDMI workaround; backlight PWM (the firmware's is
+  kept); eDP on PCH port D without the VBT; boot without a firmware framebuffer.
+
 ### Haswell
 
 - The driver keeps the pipe, link and timing of the firmware. It shows the native size of the panel; smaller modes go

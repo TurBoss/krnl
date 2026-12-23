@@ -122,6 +122,36 @@ inline constexpr uint32_t kRawclkFreq = 0xc6204;                      // 9:0 MHz
 inline constexpr uint32_t kPpStatus = 0xc7200, kPpControl = 0xc7204, kPpOnDelays = 0xc7208, kPpOffDelays = 0xc720c, kPpDivisor = 0xc7210;
 inline constexpr uint32_t kPpOn = 1u << 31, kPpCycleDelay = 1u << 27, kPpUnlock = 0xabcdu << 16;
 inline constexpr uint32_t kPpVdd = 1u << 3, kPpBacklight = 1u << 2, kPpReset = 1u << 1, kPpPowerOn = 1u << 0;
+// Pipe timings (minus one) and M/N, also in the PCH transcoders at 0xe0000 + t * 0x1000
+inline constexpr uint32_t kHblank = 0x60004, kHsync = 0x60008, kVblank = 0x60010, kVsync = 0x60014, kVsyncShift = 0x60028;
+inline constexpr uint32_t kDataM1 = 0x60030, kDataN1 = 0x60034, kTuShift = 25;
+inline constexpr uint32_t kPipeEnable = 1u << 31, kPipeState = 1u << 30;
+inline constexpr uint32_t kTransBase = 0xe0000 - 0x60000; // PCH transcoder timing block minus the pipe one
+inline constexpr uint32_t kTransConf = 0xf0008, kTransChicken2 = 0xf0064, kTimingOverride = 1u << 31;
+inline constexpr uint32_t kTransDpOn = 1u << 31, kTransDpNone = 3u << 29, kTransDpEnhanced = 1u << 18;
+// FDI: CPU transmitter, PCH receiver
+inline constexpr uint32_t kFdiTxCtl = 0x60100, kFdiRxCtl = 0xf000c, kFdiRxMisc = 0xf0010, kFdiRxIir = 0xf0014, kFdiRxImr = 0xf0018;
+inline constexpr uint32_t kFdiRxTusize1 = 0xf0030;
+inline constexpr uint32_t kFdiEnable = 1u << 31, kFdiTxPll = 1u << 14, kFdiRxPll = 1u << 13, kFdiPcdclk = 1u << 4;
+inline constexpr uint32_t kFdiTxEnhanced = 1u << 18, kFdiRxEnhanced = 1u << 6, kFdiCompositeSync = 1u << 11, kFdiAutoTrain = 1u << 10;
+inline constexpr uint32_t kFdiRxFsErrc = 1u << 27, kFdiRxFeErrc = 1u << 26;
+inline constexpr uint32_t kFdiBitLock = 1u << 8, kFdiSymbolLock = 1u << 9;
+inline constexpr uint32_t kSouthChicken1 = 0xc2000, kFdiBcBifurcation = 1u << 12;
+inline constexpr uint32_t kSouthClockGate = 0xc2020; // bits 30 and 14: the second LVDS channel, 14 also PPS on DP D
+// PCH display PLLs and their reference
+inline constexpr uint32_t kPchDpll = 0xc6014, kPchFp0 = 0xc6040, kDpllSel = 0xc7000, kDrefCtl = 0xc6200;
+inline constexpr uint32_t kDpllVco = 1u << 31, kDpllHighSpeed = 1u << 30, kDpllModeDac = 1u << 26, kDpllModeLvds = 2u << 26;
+inline constexpr uint32_t kDpllP2Fast = 1u << 24, kDpllRefSsc = 3u << 13, kFpCbTune = 3u << 22;
+inline constexpr uint32_t kDrefCpuMask = 3u << 13, kDrefCpuDownspread = 2u << 13, kDrefCpuNonspread = 3u << 13;
+inline constexpr uint32_t kDrefSscMask = 3u << 11, kDrefSscOn = 2u << 11, kDrefNonspreadMask = 3u << 9, kDrefNonspreadOn = 2u << 9;
+inline constexpr uint32_t kDrefSsc1 = 1u << 1;
+// PCH and CPU port bits
+inline constexpr uint32_t kPortEnable = 1u << 31, kPchPortSelShift = 29;
+inline constexpr uint32_t kHdmiTmds = 2u << 10, kHdmiMode = 1u << 9, kPortVsHigh = 1u << 4, kPortHsHigh = 1u << 3;
+inline constexpr uint32_t kLvdsPowerA = 3u << 8, kLvdsPowerA3 = 3u << 6, kLvdsPowerClkB = 3u << 4, kLvdsPowerB = 3u << 2;
+inline constexpr uint32_t kLvdsVsLow = 1u << 21, kLvdsHsLow = 1u << 20;
+inline constexpr uint32_t kDpPllEnable = 1u << 14, kDpPll162 = 1u << 16, kDpEnhanced = 1u << 18, kDpWidthShift = 19;
+inline constexpr uint32_t kDpLevelsMask = 0x3fu << 22;
 // Lynx Point fuse straps of the DDIs and the analog port
 inline constexpr uint32_t kSfuseStrap = 0xc2014, kStrapCrtDisabled = 1u << 6, kStrapDdiB = 1u << 2, kStrapDdiC = 1u << 1, kStrapDdiD = 1u << 0;
 inline constexpr uint32_t kPowerWellBios = 0x45400, kPowerWellDriver = 0x45404, kPowerWellOn = 1u << 30;

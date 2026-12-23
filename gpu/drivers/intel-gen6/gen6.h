@@ -331,6 +331,13 @@ void outputs_detect(Device& d);       // sinks on all connectors, EDIDs, the one
 void outputs_hooks(Device& d);        // mode list and EDID for gpu-srv
 const Output* active_output(const Device& d);
 bool panel_vdd(Device& d, bool on);   // panel VDD for AUX without the panel on
+bool pipe_port(const Device& d, uint32_t pipe, Port& p); // Sandy and Ivy Bridge: the port a pipe feeds
+uint32_t pch_dp(Port p);              // DP control of PCH port B, C or D
+// modeset.cc
+bool modeset(Device& d, Port port, const modes::ModeTiming& t); // Sandy and Ivy Bridge: all off on the pipe, then on
+bool modeset_wanted(const Device& d, uint32_t w, uint32_t h);   // a new timing rather than the fitter
+// watermark.cc
+void wm0_set(Device& d, uint32_t pipe, const modes::ModeTiming& t);
 
 // display.cc
 bool snb_display_init(Device& d, uint32_t fb);
