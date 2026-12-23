@@ -5,7 +5,7 @@
 
 ```
 vrtl [-m MiB] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]... [-net user]
-vrtl [-m MiB] [-screen auto|window|none] FILE [ARGS]
+vrtl [-m MiB] [-screen auto|window|none] [-jit on|off] FILE [ARGS]
 ```
 
 `-kernel` takes a Linux bzImage (boot protocol 2.02 or later, entered in 32-bit protected mode), which krnl's own bzImage
@@ -39,8 +39,8 @@ of Intel's manual: they start empty, page faults fill them from the guest's tabl
 paging mode drop entries again, except those of global pages at a load of CR3. They have 32-bit entries, for guests
 with and without PAE; so there is no NX, which CPUID does not report then. A 64-bit kernel needs EPT.
 
-The CPU runs all guest code; `vrtl` decodes only the `MOV` instructions that access addresses without a device. A
-backend for hosts without such a CPU mode has to translate the code: it shall lower it to RIR and use rivr's native JIT.
+The CPU runs the guest's code, except where that would exit all the time: see the interpreter and the JIT below. A
+backend for hosts without such a CPU mode has to translate all of it, with the same JIT.
 
 ## The machine
 
@@ -89,6 +89,23 @@ With planes the window at A0000h is taken out of the guest's memory (`kVmMapNone
 (`interp.cc`, with the decoder in `x86_decode.cc`) then carries out that instruction and the ones after it as long as
 they keep using the VGA, which saves an exit for each pixel. Instructions that it does not know, or that fault, stay
 with the CPU.
+
+## The JIT
+
+Code that the interpreter has carried out often is translated: `Jit` (`jit.cc`) follows the direct branches from there,
+`Lowering` lowers that region to RIR, and rivr's JIT compiles it for the host. `-jit off` leaves all to the interpreter.
+
+- The registers are in `JitState` between blocks and in values within them. Flags are computed when something reads
+  them, from the last operation that set them (`FlagOp`).
+- Accesses to RAM go through a table of pages (`JitState::Line`) after the segment's limit; the VGA, page crossings and
+  whatever may fault are calls into the interpreter's own functions (`jit_calls.cc`). So are rare instructions: a new
+  one works with the interpreter's `step()` first, and gets its lowering in `jit_insns.cc` where it pays.
+- An access that fails returns to the interpreter before its instruction, with the exact state.
+- Before each run a region's code is compared with what was translated. An instruction whose immediate or displacement
+  the program changes, as DOOM does for its loops, reads them from the code. A write into the running region leaves it.
+- 64-bit code stays with the interpreter.
+
+`tests/host/vrtl-jit-test` compares the JIT with the interpreter on random programs.
 
 - **DPMI**: on VM86, where the CPU has protected mode only in ring 3 (`kVmCapUser32`), `vrtl` is a DPMI 0.9 host for 16
   and 32-bit programs. Real mode stays in VM86. The kernel runs the client's code in ring 3 with an LDT of its own

@@ -1,10 +1,12 @@
-// vrtl: interpreter for code that accesses memory of devices
+// vrtl: interpreter for code that accesses memory of devices; it leaves the hot parts to the JIT
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
 #include "abi/vm.h"
+#include "jit.h"
+#include "jit_state.h"
 #include "x86_decode.h"
 
 #include <vector>
@@ -15,15 +17,22 @@ class Machine;
 
 class Interpreter {
 public:
-    explicit Interpreter(Machine& machine) : _machine(machine) {}
+    static constexpr uint32_t kHot = 2048; // times until an instruction's region is translated
+
+    explicit Interpreter(Machine& machine, uint32_t hot = kHot) : _machine(machine), _hot(hot) { _state.interpreter = this; } // hot 0: never
 
     // Carries out the guest's instruction, and those after it as long as they keep using devices, which saves
     // an exit for each. Leaves the others to the CPU, as those it does not know or that fault.
     // False if that is already the first one.
     // With masked only while interrupts are off.
     bool run(uint64_t until, bool masked = false);
+    void translate(bool on) { _hot = on ? kHot : 0; }
+    const Jit& jit() const { return _jit; }
 
 private:
+    friend class Jit;
+    friend struct JitCalls;
+
     // About as many instructions as an exit costs time
     static constexpr uint32_t kLinger = 256, kClock = 1024;
     static constexpr size_t kPages = 64, kInsns = 1024;
@@ -38,6 +47,8 @@ private:
         uint8_t mode = 0;
         uint8_t bytes[kMaxInsn]{};
         Insn insn{};
+        uint32_t hits = 0;
+        Region* region = nullptr;
     };
     struct Operand {
         bool memory = false;
@@ -51,8 +62,18 @@ private:
     uint64_t linear(Seg seg, uint64_t offset, uint32_t bytes, bool write);
     uint64_t load(uint64_t va, uint32_t bytes);
     void store(uint64_t va, uint32_t bytes, uint64_t v);
-    void flush() { _pages.assign(kPages, Page{}); }
-    const Insn* fetch();
+    void flush() {
+        _pages.assign(kPages, Page{});
+        _state.flush();
+    }
+    void fill(uint64_t va); // the line of translated code
+    size_t code(uint64_t va, const uint8_t*& p, uint8_t (&joined)[kMaxInsn]); // bytes of code at p, or 0
+    Cached* fetch();
+    void set_shape();
+    Region* region(Cached& c);
+    bool run_region(Region& r, uint32_t& instructions);
+
+    bool attempt(const Insn& in); // changes nothing if it fails
 
     bool step(const Insn& in);
     bool step_0f(const Insn& in);
@@ -73,9 +94,14 @@ private:
     void jump(uint64_t to, uint32_t bytes);
 
     Machine& _machine;
-    abi::VmRegs _g{};
+    uint32_t _hot;
+    JitState _state{};
+    abi::VmRegs& _g = _state.g;
+    Jit _jit{*this};
+    JitShape _shape{};
     uint8_t _mode = 0, _stack = 0; // bytes of addresses in the code and stack segments
     bool _ok = true, _device = false, _last = false;
+    bool _region_changed = false; // by an instruction that the interpreter carries out for translated code
     std::vector<Page> _pages{};
     std::vector<Cached> _insns{};
 };

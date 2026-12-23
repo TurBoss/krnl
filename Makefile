@@ -2337,10 +2337,10 @@ $(USER_DIR)/ext2_luks.elf: user/common/luks.h user/common/json.h user/common/vec
 VRTL_OBJS := $(patsubst user/vrtl/%.cc,$(USER_DIR)/vrtl/%.o,$(wildcard user/vrtl/*.cc))
 $(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h) assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/vec.h $(LIBCXX_HEADERS)
 	@mkdir -p $(dir $@)
-	$(CXX) $(LIBCXX_CXXFLAGS) -c $< -o $@
+	$(CXX) $(LIBCXX_CXXFLAGS) $(GPU_JIT_FLAGS) -c $< -o $@
 
-$(USER_DIR)/ext2_vrtl.elf: $(VRTL_OBJS) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(VRTL_OBJS) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)
+$(USER_DIR)/ext2_vrtl.elf: $(VRTL_OBJS) $(RIVR_JIT_LIB) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(VRTL_OBJS) $(RIVR_JIT_LIB) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -2726,7 +2726,7 @@ $(USER_DIR)/rivr_native.elf: $(RIVR_NATIVE_OBJS) $(filter-out %/comp/compile.o %
 	@mkdir -p $(dir $@)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(RIVR_NATIVE_OBJS) $(filter-out %/comp/compile.o %/codegen/jit.o,$(RIVR_JIT_OBJS)) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)
 # The objects built with GPU_JIT_FLAGS include the rivr headers, too
-$(USER_DIR)/gpu_shader_jit.o $(USER_DIR)/gpu_sw_pipe_rast_jit.o $(USER_DIR)/gpu_sw_2d_jit.o $(USER_DIR)/fb_common_tnl.o: $(RIVR_HDRS)
+$(USER_DIR)/gpu_shader_jit.o $(USER_DIR)/gpu_sw_pipe_rast_jit.o $(USER_DIR)/gpu_sw_2d_jit.o $(USER_DIR)/fb_common_tnl.o $(filter %/jit_flags.o %/jit_insns.o %/jit_lower.o %/jit_memory.o,$(VRTL_OBJS)): $(RIVR_HDRS)
 else
 RIVR_JIT_LIB  :=
 GPU_JIT_FLAGS :=

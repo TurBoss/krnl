@@ -120,6 +120,7 @@ for t in nvdisp nvt; do built ${t}_test tests/host/$t-test/build.sh && check ${t
 # JIT barriers in loops and branches, run per group and in sw_compute; a hang shows as HANG
 built jit_barrier_test tests/host/jit-barrier-test/build.sh && check jit_barrier_test $B/jit_barrier_test
 built vote_jit_test tests/host/vote-jit-test/build.sh && check vote_jit_test $B/vote_jit_test
+built vrtl_jit_test tests/host/vrtl-jit-test/build.sh && check vrtl_jit_test $B/vrtl_jit_test 3000
 # Intel: device IDs, EU encoder and instruction layer against Mesa, shader compilers, the DG1 and Gen6/7.5 batch tests
 built intel_ids tests/host/intel-ids/build.sh && check intel_ids objs/host/intel-ids/ids_test
 built eu_test tests/host/eu-test/build.sh && check eu_test objs/host/eu-test/eu_test

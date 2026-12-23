@@ -1,0 +1,261 @@
+// vrtl: lowers the common instructions of the guest to RIR
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "jit_lower.h"
+
+#include <stddef.h>
+
+namespace vrtl {
+
+static constexpr uint8_t kAx = 0, kDx = 2, kSp = 4, kBp = 5;
+
+// Zero extended from the operand's size
+Value Lowering::immediate(const JitInsn& n, uint32_t bytes) {
+    if (n.patched && n.in.imm_bytes) return _b.zext(_b.load(4, _b.word(reinterpret_cast<intptr_t>(&n.in.imm))), bytes);
+    return _b.c(static_cast<uint32_t>(n.in.imm) & (bytes == 4 ? ~0u : (1u << bytes * 8u) - 1u));
+}
+
+// The operations of the opcodes 00h to 3Fh
+Value Lowering::arithmetic(uint32_t which, Value a, Value b, uint32_t bytes, Flags& flags) {
+    constexpr ::Op kOps[] = {::Op::Add, ::Op::Or, ::Op::Add, ::Op::Sub, ::Op::And, ::Op::Sub, ::Op::Xor, ::Op::Sub};
+    const bool adds = which == 0 || which == 2, logic = which == 1 || which == 4 || which == 6;
+    const Value c = which == 2 || which == 3 ? carry() : nullptr;
+    Value r = _b.op(kOps[which], a, b);
+    if (logic) {
+        flags = {FlagOp::kLogic, static_cast<uint8_t>(bytes), r, nullptr, nullptr, r};
+        return r;
+    }
+    if (c) r = _b.op(kOps[which], r, c);
+    r = _b.zext(r, bytes);
+    flags = {adds ? FlagOp::kAdd : FlagOp::kSub, static_cast<uint8_t>(bytes), a, b, c, r};
+    return r;
+}
+
+// INC and DEC, which keep the carry
+Value Lowering::count(Value a, uint32_t bytes, bool down, Flags& flags) {
+    const Value c = carry(), r = _b.zext(_b.op(down ? ::Op::Sub : ::Op::Add, a, _b.c(1)), bytes);
+    flags = {down ? FlagOp::kDec : FlagOp::kInc, static_cast<uint8_t>(bytes), a, c, nullptr, r};
+    return r;
+}
+
+// SHL, SHR and SAR by less than the operand's width
+void Lowering::shift(uint32_t which, const Place& p, uint32_t bytes, uint32_t n) {
+    const Value a = get(p, bytes), by = _b.c(n);
+    const bool left = which == 4 || which == 6;
+    const Value r = left ? _b.zext(_b.op(::Op::Shl, a, by), bytes) : which == 5 ? _b.op(::Op::ShrL, a, by) : _b.zext(_b.op(::Op::ShrA, _b.sext(a, bytes), by), bytes);
+    put(p, bytes, r);
+    set_flags({left ? FlagOp::kShl : which == 5 ? FlagOp::kShr : FlagOp::kSar, static_cast<uint8_t>(bytes), a, by, nullptr, r});
+}
+
+// SHLD and SHRD of 32 bits by less
+void Lowering::shift_double(const Insn& in) {
+    constexpr uint32_t kBytes = 4;
+    const uint32_t n = static_cast<uint32_t>(in.imm) & 31u, rest = 32u - n;
+    const bool right = in.op & 8u;
+    const Place p = place(in);
+    const Value a = get(p, kBytes), b = reg(in.reg, kBytes);
+    const Value kept = _b.op(right ? ::Op::ShrL : ::Op::Shl, a, _b.c(n)), moved = _b.op(right ? ::Op::Shl : ::Op::ShrL, b, _b.c(rest));
+    const Value r = _b.zext(_b.op(::Op::Or, kept, moved), kBytes);
+    put(p, kBytes, r);
+    set_flags({right ? FlagOp::kShrd : FlagOp::kShld, kBytes, a, b, _b.c(n), r});
+}
+
+// Two words of 32 bits
+void Lowering::multiply(Value a, Value b, bool sign, Value& low, Value& high) {
+    if (_b.wide) {
+        const Value r = sign ? _b.op(::Op::Mul, _b.sext(a, 4), _b.sext(b, 4)) : _b.op(::Op::Mul, a, b);
+        low = _b.zext(r, 4), high = _b.op(::Op::ShrL, r, _b.c(32));
+    } else {
+        low = _b.op(::Op::Mul, a, b), high = _b.op(sign ? ::Op::MulHS : ::Op::MulHU, a, b);
+    }
+}
+
+// IMUL with the result in a register
+void Lowering::multiply_low(const Insn& in, Value a, Value b) {
+    const uint32_t bytes = in.size;
+    Value low = nullptr, more = nullptr;
+    if (bytes == 4) {
+        Value high = nullptr;
+        multiply(a, b, true, low, high);
+        more = is(::Op::Ne, high, _b.zext(_b.op(::Op::ShrA, _b.sext(low, 4), _b.c(31)), 4));
+    } else {
+        const Value r = _b.op(::Op::Mul, _b.sext(a, bytes), _b.sext(b, bytes));
+        low = _b.zext(r, bytes);
+        more = is(::Op::Ne, r, _b.sext(r, bytes));
+    }
+    set_reg(in.reg, bytes, low);
+    set_flags({FlagOp::kProduct, static_cast<uint8_t>(bytes), more, nullptr, nullptr, nullptr});
+}
+
+bool Lowering::plain(const JitInsn& n) {
+    const Insn& in = n.in;
+    const uint32_t op = in.op, bytes = in.size, which = in.reg & 7u;
+    Flags flags{};
+    if (op < 0x40) {
+        const uint32_t kind = op >> 3;
+        const bool to_reg = op & 2u, keeps = kind == 7;
+        if (op & 4u) {
+            const Value r = arithmetic(kind, reg(kAx, bytes), immediate(n, bytes), bytes, flags);
+            if (!keeps) set_reg(kAx, bytes, r);
+        } else {
+            const Place p = place(in);
+            const Value m = get(p, bytes), v = reg(in.reg, bytes), r = to_reg ? arithmetic(kind, v, m, bytes, flags) : arithmetic(kind, m, v, bytes, flags);
+            if (!keeps) to_reg ? set_reg(in.reg, bytes, r) : put(p, bytes, r);
+        }
+        set_flags(flags);
+        return true;
+    }
+    switch (op) {
+    case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46: case 0x47:
+    case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F:
+        set_reg(in.rm, bytes, count(reg(in.rm, bytes), bytes, op & 8u, flags));
+        set_flags(flags);
+        return true;
+    case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57: push(bytes, reg(in.rm, bytes)); return true;
+    case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F: {
+        const Value sp = stack(0), v = load(kSs, sp, bytes);
+        set_reg(kSp, _shape.stack, stack(static_cast<int32_t>(bytes)));
+        set_reg(in.rm, bytes, v);
+        return true;
+    }
+    case 0x68: case 0x6A: push(bytes, immediate(n, bytes)); return true;
+    case 0x69: case 0x6B: multiply_low(in, get(place(in), bytes), immediate(n, bytes)); return true;
+    case 0x80: case 0x81: case 0x83: {
+        const Place p = place(in);
+        const Value r = arithmetic(which, get(p, bytes), immediate(n, bytes), bytes, flags);
+        if (which != 7) put(p, bytes, r);
+        set_flags(flags);
+        return true;
+    }
+    case 0x84: case 0x85:
+        arithmetic(4, get(place(in), bytes), reg(in.reg, bytes), bytes, flags);
+        set_flags(flags);
+        return true;
+    case 0x86: case 0x87: {
+        const Place p = place(in);
+        const Value v = get(p, bytes);
+        put(p, bytes, reg(in.reg, bytes));
+        set_reg(in.reg, bytes, v);
+        return true;
+    }
+    case 0x88: case 0x89: put(place(in), bytes, reg(in.reg, bytes)); return true;
+    case 0x8A: case 0x8B: set_reg(in.reg, bytes, get(place(in), bytes)); return true;
+    case 0x8D:
+        if (in.mod == 3) return false;
+        set_reg(in.reg, bytes, _b.zext(offset(in), bytes));
+        return true;
+    case 0x90: case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: {
+        if (in.rm == kAx) return true;
+        const Value v = reg(in.rm, bytes);
+        set_reg(in.rm, bytes, reg(kAx, bytes)), set_reg(kAx, bytes, v);
+        return true;
+    }
+    case 0x98: set_reg(kAx, bytes, _b.zext(_b.sext(reg(kAx, bytes / 2u), bytes / 2u), bytes)); return true;
+    case 0x99: set_reg(kDx, bytes, _b.zext(_b.op(::Op::ShrA, _b.sext(reg(kAx, bytes), bytes), _b.c(31)), bytes)); return true;
+    case 0xA0: case 0xA1: case 0xA2: case 0xA3: {
+        const Value at = offset(in);
+        if (op & 2u) store(in.seg, at, bytes, reg(kAx, bytes));
+        else set_reg(kAx, bytes, load(in.seg, at, bytes));
+        return true;
+    }
+    case 0xA8: case 0xA9:
+        arithmetic(4, reg(kAx, bytes), immediate(n, bytes), bytes, flags);
+        set_flags(flags);
+        return true;
+    case 0xB0: case 0xB1: case 0xB2: case 0xB3: case 0xB4: case 0xB5: case 0xB6: case 0xB7:
+    case 0xB8: case 0xB9: case 0xBA: case 0xBB: case 0xBC: case 0xBD: case 0xBE: case 0xBF: set_reg(in.rm, bytes, immediate(n, bytes)); return true;
+    case 0xC0: case 0xC1: case 0xD0: case 0xD1: {
+        const uint32_t by = op < 0xD0 ? static_cast<uint32_t>(in.imm) & 31u : 1u;
+        if (n.patched || which < 4 || by == 0 || by >= bytes * 8u) return false;
+        shift(which, place(in), bytes, by);
+        return true;
+    }
+    case 0xC6: case 0xC7:
+        if (which) return false;
+        put(place(in), bytes, immediate(n, bytes));
+        return true;
+    case 0xC9: {
+        const Value sp = _b.zext(gpr(kBp), _shape.stack), v = load(kSs, sp, bytes);
+        set_reg(kSp, _shape.stack, _b.zext(_b.op(::Op::Add, sp, _b.c(bytes)), _shape.stack));
+        set_reg(kBp, bytes, v);
+        return true;
+    }
+    case 0xF6: case 0xF7: {
+        if (which < 2) {
+            arithmetic(4, get(place(in), bytes), immediate(n, bytes), bytes, flags);
+            set_flags(flags);
+            return true;
+        }
+        if (which < 4) {
+            const Place p = place(in);
+            const Value v = get(p, bytes);
+            if (which == 2) {
+                put(p, bytes, _b.zext(_b.op(::Op::Not, v), bytes));
+                return true;
+            }
+            put(p, bytes, arithmetic(5, _b.c(0), v, bytes, flags));
+            set_flags(flags);
+            return true;
+        }
+        if (which > 5 || bytes != 4) return false;
+        Value low = nullptr, high = nullptr;
+        multiply(reg(kAx, 4), get(place(in), 4), which == 5, low, high);
+        const Value expected = which == 4 ? _b.c(0) : _b.zext(_b.op(::Op::ShrA, _b.sext(low, 4), _b.c(31)), 4);
+        set_reg(kAx, 4, low), set_reg(kDx, 4, high);
+        set_flags({FlagOp::kProduct, 4, is(::Op::Ne, high, expected), nullptr, nullptr, nullptr});
+        return true;
+    }
+    case 0xFE: case 0xFF: {
+        const Place p = place(in);
+        if (which < 2) {
+            put(p, bytes, count(get(p, bytes), bytes, which == 1, flags));
+            set_flags(flags);
+            return true;
+        }
+        if (which != 6 || op == 0xFE) return false;
+        push(bytes, get(p, bytes));
+        return true;
+    }
+    default: return false;
+    }
+}
+
+bool Lowering::plain_0f(const JitInsn& n) {
+    const Insn& in = n.in;
+    const uint32_t op = in.op & 0xFFu, bytes = in.size;
+    if ((op & 0xF0u) == 0x90) {
+        const Place p = place(in);
+        put(p, 1, condition(op & 15u));
+        return true;
+    }
+    if ((op & 0xF0u) == 0x40) {
+        const Value v = get(place(in), bytes);
+        set_reg(in.reg, bytes, _b.select(condition(op & 15u), v, reg(in.reg, bytes)));
+        return true;
+    }
+    if ((op & 0xF8u) == 0xC8 && bytes == 4) {
+        set_reg(in.rm, bytes, _b.op(::Op::Bswap, gpr(in.rm), 32));
+        return true;
+    }
+    switch (op) {
+    case 0xA4: case 0xAC:
+        if (n.patched || bytes != 4 || !(in.imm & 31)) return false;
+        shift_double(in);
+        return true;
+    case 0xAF: {
+        const Value m = get(place(in), bytes);
+        multiply_low(in, reg(in.reg, bytes), m);
+        return true;
+    }
+    case 0xB6: case 0xB7: case 0xBE: case 0xBF: {
+        const uint32_t from = op & 1u ? 2 : 1;
+        const Value v = get(place(in), from);
+        set_reg(in.reg, bytes, op & 8u ? _b.zext(_b.sext(v, from), bytes) : v);
+        return true;
+    }
+    default: return false;
+    }
+}
+
+} // namespace vrtl

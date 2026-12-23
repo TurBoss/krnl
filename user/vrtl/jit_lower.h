@@ -1,0 +1,111 @@
+// vrtl: lowers a region of the guest's code to RIR
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "jit.h"
+#include "rir_builder.h"
+
+#include <vector>
+
+namespace vrtl {
+
+class Lowering {
+public:
+    struct Calls { // functions of the module
+        uint32_t load, store, condition, step;
+    };
+    Lowering(IRFunc* f, bool wide, const Region& region, const Calls& calls) : _b{f, nullptr, wide}, _region(region), _shape(region.shape), _calls(calls) {}
+    void run();
+
+private:
+    static constexpr uint32_t kGprs = 8;
+
+    struct Flags {
+        FlagOp op = FlagOp::kNone; // none: they are as the state has them
+        uint8_t size = 0;
+        Value a = nullptr, b = nullptr, c = nullptr; // as in JitState
+        Value r = nullptr;                           // the result
+    };
+    // Values of the registers that differ from the state or that code has read
+    struct Env {
+        Value gpr[kGprs]{};
+        uint8_t dirty = 0;
+        Flags flags{};
+        bool flags_dirty = false;
+    };
+    struct Place { // of an operand
+        bool memory;
+        uint8_t reg;
+        Seg seg;
+        Value offset;
+    };
+    struct Todo {
+        uint32_t block;
+        Env env;
+    };
+
+    // State
+    void keep(uint32_t bytes, size_t offset, Value v) { _b.store(bytes, _b.at(_state, static_cast<uint32_t>(offset)), v); }
+    Value kept(uint32_t bytes, size_t offset) { return _b.load(bytes, _b.at(_state, static_cast<uint32_t>(offset))); }
+    void flush();
+    void flush_flags();
+    Block* leaving(Value rip, bool retry); // a block that returns from here
+    Block* retry() { return leaving(_b.c(_insn->rip), true); }
+    Value gpr(uint32_t n);
+    Value reg(uint32_t n, uint32_t bytes);
+    void set_reg(uint32_t n, uint32_t bytes, Value v);
+
+    // Memory (jit_memory.cc); it comes first in each instruction, which can be left there.
+    Value access(Seg seg, Value offset, uint32_t bytes, bool write, Block* slow); // the host's address
+    Value load(Seg seg, Value offset, uint32_t bytes);
+    void store(Seg seg, Value offset, uint32_t bytes, Value v);
+    Value offset(const Insn& in);
+    Place place(const Insn& in);
+    Value get(const Place& p, uint32_t bytes) { return p.memory ? load(p.seg, p.offset, bytes) : reg(p.reg, bytes); }
+    void put(const Place& p, uint32_t bytes, Value v) { p.memory ? store(p.seg, p.offset, bytes, v) : set_reg(p.reg, bytes, v); }
+    Value stack(int32_t offset);
+    void push(uint32_t bytes, Value v);
+
+    // Flags (jit_flags.cc)
+    void set_flags(const Flags& flags) { _env.flags = flags, _env.flags_dirty = true; }
+    Value top(Value v, uint32_t bytes) { return _b.op(::Op::And, _b.op(::Op::ShrL, v, _b.c(bytes * 8u - 1u)), _b.c(1)); }
+    Value is(::Op o, Value a, Value b) { return _b.op(o, a, b); }
+    Value carry();
+    Value overflow();
+    Value condition(uint32_t cc);
+
+    // Instructions
+    Value immediate(const JitInsn& n, uint32_t bytes);
+    Value arithmetic(uint32_t which, Value a, Value b, uint32_t bytes, Flags& flags);
+    Value count(Value a, uint32_t bytes, bool down, Flags& flags);
+    void shift(uint32_t which, const Place& p, uint32_t bytes, uint32_t n);
+    void shift_double(const Insn& in);
+    void multiply(Value a, Value b, bool sign, Value& low, Value& high);
+    void multiply_low(const Insn& in, Value a, Value b);
+    bool plain(const JitInsn& n); // false if the interpreter has to do it
+    bool plain_0f(const JitInsn& n);
+    void step(const JitInsn& n);
+
+    // Control flow
+    void block(uint32_t i);
+    void end(const JitBlock& b, const JitInsn& n);
+    bool joins(int32_t block) const { return block >= 0 && _region.blocks[static_cast<uint32_t>(block)].edges > 1; }
+    Block* target(int32_t block, uint32_t rip);
+    void leave(Value rip);
+    void leave_to(Value rip); // that is checked against the limit
+    Value checked(Value rip, uint32_t bytes);
+
+    RirBuilder _b;
+    const Region& _region;
+    const JitShape _shape;
+    const Calls _calls;
+    const JitInsn* _insn = nullptr;
+    Value _state = nullptr;
+    Env _env{};
+    std::vector<Block*> _blocks{};
+    std::vector<Todo> _todo{};
+};
+
+} // namespace vrtl

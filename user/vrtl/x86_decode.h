@@ -1,4 +1,4 @@
-// vrtl: x86 instructions, decoded for the interpreter
+// vrtl: x86 instructions, decoded for the interpreter and the JIT
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -29,7 +29,17 @@ struct Insn {
     bool rip = false; // relative to the next instruction
     int64_t disp = 0;
     int64_t imm = 0; // sign extended
+    uint8_t disp_bytes = 0, imm_bytes = 0; // in the code; the immediate is last, the displacement before it
+
+    bool same_form(const Insn& o) const { // all but the values of these
+        Insn n = o;
+        n.disp = disp, n.imm = imm;
+        return *this == n;
+    }
+    bool operator==(const Insn&) const = default;
 };
+
+constexpr int64_t extend(uint64_t v, uint32_t bytes) { return static_cast<int64_t>(v << (64u - bytes * 8u)) >> (64u - bytes * 8u); }
 
 // Decodes the instruction in the n bytes at p of code with addresses of mode (2, 4 or 8) bytes.
 // False if they are too few or it is none of those that the interpreter knows.

@@ -93,7 +93,10 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
         const Page* p = page(va + done, true);
         const uint64_t at = (va + done) % kPageBytes;
         const uint32_t n = kPageBytes - at < bytes - done ? static_cast<uint32_t>(kPageBytes - at) : bytes - done;
-        if (p->host) memcpy(p->host + at, reinterpret_cast<const uint8_t*>(&v) + done, n);
+        if (p->host) {
+            if (_state.region && Jit::overlaps(*_state.region, p->host + at, n)) _region_changed = true;
+            memcpy(p->host + at, reinterpret_cast<const uint8_t*>(&v) + done, n);
+        }
         else {
             _device = true;
             for (uint32_t i = 0; i < n; ++i) _machine.device_store(p->gpa + at + i, static_cast<uint8_t>(v >> (done + i) * 8u));
@@ -102,30 +105,53 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
     }
 }
 
+void Interpreter::fill(uint64_t va) {
+    const Page& p = _pages[va / kPageBytes % kPages];
+    if (p.va != (va & ~(kPageBytes - 1u)) || !p.host || _mode == 8) return;
+    const uint32_t tag = static_cast<uint32_t>(p.va);
+    JitState::Line& l = _state.lines[(tag >> JitState::kPageShift) % JitState::kLines];
+    l.load = tag;
+    l.store = p.write && !_jit.code_page(p.gpa) ? tag : JitState::kNoPage;
+    l.host = reinterpret_cast<uintptr_t>(p.host) - tag;
+}
+
+size_t Interpreter::code(uint64_t va, const uint8_t*& p, uint8_t (&joined)[kMaxInsn]) {
+    const uint64_t at = va % kPageBytes;
+    const Page* first = page(va, false);
+    const bool ok = first && first->host;
+    _ok = true;
+    if (!ok) return 0;
+    p = first->host + at;
+    const size_t n = kPageBytes - at;
+    if (n >= kMaxInsn) return n;
+    memcpy(joined, p, n);
+    p = joined;
+    const Page* next = page(va + n, false);
+    _ok = true; // it may be short enough
+    if (!next || !next->host) return n;
+    memcpy(joined + n, next->host, kMaxInsn - n);
+    return kMaxInsn;
+}
+
 // The instruction at RIP. A kept one counts only while its bytes are still the same, as programs change their code.
-const Insn* Interpreter::fetch() {
-    const uint64_t va = _mode == 8 ? _g.rip : (_g.cs.base + _g.rip) & 0xFFFFFFFFu, at = va % kPageBytes;
+Interpreter::Cached* Interpreter::fetch() {
+    const uint64_t va = _mode == 8 ? _g.rip : (_g.cs.base + _g.rip) & 0xFFFFFFFFu;
     if (_mode != 8 && _g.rip > _g.cs.limit) return nullptr;
-    const Page* p = page(va, false);
-    if (!p || !p->host) return nullptr;
-    const uint8_t* code = p->host + at;
-    size_t n = kPageBytes - at;
+    const uint8_t* code = nullptr;
     uint8_t joined[kMaxInsn];
-    if (n < kMaxInsn) {
-        memcpy(joined, code, n);
-        const Page* next = page(va + n, false);
-        _ok = true; // it may be short enough
-        if (next && next->host) memcpy(joined + n, next->host, kMaxInsn - n), n = kMaxInsn;
-        code = joined;
-    }
+    const size_t n = this->code(va, code, joined);
+    if (!n) return nullptr;
     Cached& c = _insns[va % kInsns];
     if (c.va != va || c.mode != _mode || c.insn.len > n || memcmp(c.bytes, code, c.insn.len)) {
-        c.va = ~0ull;
-        if (!decode(code, n, _mode, c.insn)) return nullptr;
-        c.va = va, c.mode = _mode;
-        memcpy(c.bytes, code, c.insn.len);
+        Insn in{};
+        const bool known = decode(code, n, _mode, in), patched = known && c.va == va && c.mode == _mode && in.same_form(c.insn);
+        if (!patched) c = Cached{};
+        else if (_mode != 8) _jit.patched(static_cast<uint32_t>(va));
+        if (!known) return nullptr;
+        c.va = va, c.mode = _mode, c.insn = in;
+        memcpy(c.bytes, code, in.len);
     }
-    return _mode == 8 || _g.rip + c.insn.len - 1u <= _g.cs.limit ? &c.insn : nullptr;
+    return _mode == 8 || _g.rip + c.insn.len - 1u <= _g.cs.limit ? &c : nullptr;
 }
 
 } // namespace vrtl

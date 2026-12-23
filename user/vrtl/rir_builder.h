@@ -1,0 +1,83 @@
+// vrtl: builds functions of RIR
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "codegen/target.h"
+#include "comp/ir.h"
+
+#include <initializer_list>
+#include <stdint.h>
+
+namespace vrtl {
+
+using Value = ::Inst*;
+
+// Values are words of the host; those of the guest are zero extended in them.
+struct RirBuilder {
+    IRFunc* f;
+    Block* bb = nullptr;
+    bool wide; // words of 64 bits
+
+    Value add(Value i) {
+        bb->insts.push(i);
+        return i;
+    }
+    Value word(intptr_t v) { return add(f->newConst(v, IT_W, bb)); }
+    Value c(uint32_t v) { return word(wide ? static_cast<intptr_t>(uint64_t{v}) : static_cast<intptr_t>(static_cast<int32_t>(v))); }
+    Value op(::Op o, Value a, int64_t imm = 0) {
+        const Value i = f->newInst(o, IT_W, bb, IRFunc::zeroLoc, a);
+        i->imm = imm;
+        return add(i);
+    }
+    Value op(::Op o, Value a, Value b) { return add(f->newInst(o, IT_W, bb, IRFunc::zeroLoc, a, b)); }
+    Value select(Value k, Value a, Value b) { return add(f->newInst(::Op::Select, IT_W, bb, IRFunc::zeroLoc, k, a, b)); }
+
+    // The low bytes of v, extended
+    Value zext(Value v, uint32_t bytes) { return bytes == 4 ? (wide ? op(::Op::ZExt, v, 32) : v) : op(::Op::And, v, c(bytes == 1 ? 0xFFu : 0xFFFFu)); }
+    Value sext(Value v, uint32_t bytes) { return bytes == 4 && !wide ? v : op(::Op::SExt, v, static_cast<int64_t>(bytes) * 8); }
+    Value sum(Value a, Value b) { return zext(op(::Op::Add, a, b), 4); }
+    Value flip(Value k) { return op(::Op::Xor, k, c(1)); }
+
+    Value at(Value base, uint32_t offset) { return offset ? op(::Op::Add, base, word(static_cast<intptr_t>(offset))) : base; }
+    Value load(uint32_t bytes, Value address) {
+        const Value i = f->newInst(::Op::Load, IT_W, bb, IRFunc::zeroLoc, address);
+        i->size = static_cast<u8>(bytes);
+        return add(i);
+    }
+    void store(uint32_t bytes, Value address, Value v) {
+        const Value i = f->newInst(::Op::Store, IT_VOID, bb, IRFunc::zeroLoc, address, v);
+        i->size = static_cast<u8>(bytes);
+        add(i);
+    }
+    Value call(uint32_t function, std::initializer_list<Value> args, bool result) {
+        const Value i = f->newInst(::Op::Call, result ? IT_W : IT_VOID, bb);
+        i->imm = function;
+        for (const Value a : args) addArg(i, a);
+        return add(i);
+    }
+
+    Block* block() { return f->newBlock(nullptr); }
+    void link(Block* to) {
+        bb->succs.push(to);
+        to->preds.push(bb);
+    }
+    void br(Block* to) {
+        const Value i = f->newInst(::Op::Br, IT_VOID, bb);
+        i->tgt[0] = to;
+        add(i);
+        link(to);
+    }
+    static constexpr uint32_t kUnknown = 0, kLikely = 1000; // aux of CondBr: 1 + the probability in 1/1000
+    void br(Value k, Block* yes, Block* no, uint32_t probability = kUnknown) {
+        const Value i = f->newInst(::Op::CondBr, IT_VOID, bb, IRFunc::zeroLoc, k);
+        i->tgt[0] = yes, i->tgt[1] = no;
+        i->aux = probability;
+        add(i);
+        link(yes), link(no);
+    }
+    void ret() { add(f->newInst(::Op::Ret, IT_VOID, bb)); }
+};
+
+} // namespace vrtl

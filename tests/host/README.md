@@ -36,6 +36,7 @@ and i915 reference sources. Rebuild a Mesa library by removing its directory.
 | `nvdisp_test`, `nvt_test` | nvdisp-test, nvt-test | nv-common display and nv-tesla against mock MMIO (nvt: ctxnv50.c from `LINUX`) |
 | `jit_barrier_test` | jit-barrier-test | JIT barriers in loops and branches, a hang shows as HANG (`JBT_ONLY=<substr>`) |
 | `vote_jit_test` | vote-jit-test | JIT votes over all lane groups (`build_ir_size.sh`: IR size tool) |
+| `vrtl_jit_test` | vrtl-jit-test | vrtl's x86 JIT against its interpreter on random programs (`M32=1 build.sh`: the i386 code generator) |
 | `intel_ids` | intel-ids | every Intel PCI ID claimed by at most one driver |
 | `eu_test` | eu-test | intel-xe EU encoder and SWSB against Mesa 21.3.9 |
 | `eu_isa` | eu-isa | EU instruction layer against Mesa's gen/elk (isa, msg, elk, swsb, mtl_cg, flow, msg_old) |

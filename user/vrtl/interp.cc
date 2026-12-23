@@ -9,6 +9,8 @@
 #include "machine.h"
 #include "x86_alu.h"
 
+#include <algorithm>
+
 namespace vrtl {
 
 using namespace hw;
@@ -18,7 +20,6 @@ namespace {
 constexpr uint32_t kAx = 0, kCx = 1, kDx = 2, kSp = 4, kBp = 5, kSi = 6, kDi = 7;
 
 uint64_t low(uint32_t bytes) { return bytes == 8 ? ~0ull : (1ull << bytes * 8u) - 1u; }
-int64_t extend(uint64_t v, uint32_t bytes) { return static_cast<int64_t>(v << (64u - bytes * 8u)) >> (64u - bytes * 8u); }
 
 } // namespace
 
@@ -136,7 +137,7 @@ bool Interpreter::multiply(const Insn& in, const Operand& o) {
         const uint64_t r = which == 4 ? a * v : static_cast<uint64_t>(extend(a, n) * extend(v, n)), upper = r >> width & low(n);
         const bool more = which == 4 ? upper != 0 : extend(r & low(n), n) != (n == 4 ? static_cast<int64_t>(r) : extend(r, n * 2u));
         set_pair(r, upper);
-        alu.carry_overflow(more, more);
+        alu.product(more);
         return true;
     }
     const uint64_t pair = n == 1 ? _g.rax & 0xFFFFu : reg(kDx, n, true) << width | a;
@@ -187,7 +188,7 @@ bool Interpreter::step_0f(const Insn& in) {
             const int64_t r = extend(reg(in.reg, n, in.rex), n) * extend(get(operand(in, n, false), n, in.rex), n);
             const bool more = r != extend(static_cast<uint64_t>(r), n);
             set_reg(in.reg, n, in.rex, static_cast<uint64_t>(r));
-            alu.carry_overflow(more, more);
+            alu.product(more);
             break;
         }
         case 0xB6: case 0xB7: case 0xBE: case 0xBF: {
@@ -266,7 +267,7 @@ bool Interpreter::step(const Insn& in) {
         const int64_t r = extend(get(operand(in, n, false), n, in.rex), n) * in.imm;
         const bool more = r != extend(static_cast<uint64_t>(r), n);
         set_reg(in.reg, n, in.rex, static_cast<uint64_t>(r));
-        alu.carry_overflow(more, more);
+        alu.product(more);
         break;
     }
     case 0x80: case 0x81: case 0x83: {
@@ -409,6 +410,62 @@ bool Interpreter::step(const Insn& in) {
     return _ok;
 }
 
+bool Interpreter::attempt(const Insn& in) {
+    struct Saved {
+        uint64_t gprs[16], rip, rflags;
+    } saved;
+    static_assert(offsetof(abi::VmRegs, rflags) == offsetof(Saved, rflags) && offsetof(abi::VmRegs, rip) == offsetof(Saved, rip));
+    memcpy(&saved, &_g, sizeof(saved));
+    if (step(in) && _ok) return true;
+    memcpy(&_g, &saved, sizeof(saved));
+    _ok = true;
+    return false;
+}
+
+// The segments as translated code uses them, which does not change them
+void Interpreter::set_shape() {
+    JitShape shape{_mode, _stack, 0};
+    const abi::VmSeg* const segments[] = {&_g.es, &_g.cs, &_g.ss, &_g.ds, &_g.fs, &_g.gs};
+    constexpr uint32_t kMost = 4;
+    for (uint32_t i = 0; i < 6; ++i) {
+        const uint64_t limit = segments[i]->limit;
+        auto end = [&](bool write) {
+            if (limit < kMost) return 0u;
+            linear(static_cast<Seg>(i), 0, 1, write); // the rights, and segments that grow down fail
+            const bool ok = _ok;
+            _ok = true;
+            return ok ? static_cast<uint32_t>(limit - (kMost - 2u)) : 0u;
+        };
+        JitState::Segment& s = _state.segments[i];
+        s = {static_cast<uint32_t>(segments[i]->base), end(false), end(true)};
+        if (s.base == 0 && limit == 0xFFFFFFFFu && s.load_end && s.store_end) shape.flat = static_cast<uint8_t>(shape.flat | 1u << i);
+    }
+    if (shape == _shape) return;
+    _shape = shape;
+    for (Cached& c : _insns) c.region = nullptr;
+}
+
+// The translated region at a decoded instruction, or nullptr
+Region* Interpreter::region(Cached& c) {
+    if (_mode == 8 || !_hot || (_g.rflags & kEflagsTf)) return nullptr;
+    const uint32_t va = static_cast<uint32_t>(c.va);
+    if (c.hits++ == 0) c.region = _jit.find(va);
+    if (!c.region && c.hits % _hot == 0) c.region = _jit.translate(va);
+    if (c.region && c.region->base != static_cast<uint32_t>(_g.cs.base)) c.region = _jit.find(va);
+    return c.region && _jit.enter(*c.region) ? c.region : (c.region = nullptr);
+}
+
+// False if it did nothing
+bool Interpreter::run_region(Region& r, uint32_t& instructions) {
+    const uint64_t rip = _g.rip;
+    r.code(&_state);
+    _state.settle();
+    _state.region = nullptr;
+    const uint32_t looped = static_cast<uint32_t>(Jit::kBudget - _state.budget);
+    instructions = looped + r.blocks[0].count;
+    return _g.rip != rip || looped > r.blocks[0].loop;
+}
+
 bool Interpreter::run(uint64_t until, bool masked) {
     Vm& vm = _machine.vm();
     if (!vm.get_regs(_g) || (masked && (_g.rflags & kEflagsIf))) return false;
@@ -419,25 +476,30 @@ bool Interpreter::run(uint64_t until, bool masked) {
     _mode = (_g.efer & kEferLma) && (_g.cs.attrib & kSegLong) ? 8 : _g.cs.attrib & kSegDefault32 ? 4 : 2;
     _stack = _mode == 8 ? 8 : _g.ss.attrib & kSegDefault32 ? 4 : 2;
     _last = false, _ok = true;
+    set_shape();
 
-    // What an instruction may change before it turns out that it faults
-    struct Saved {
-        uint64_t gprs[16], rip, rflags;
-    } saved;
-    static_assert(offsetof(abi::VmRegs, rflags) == offsetof(Saved, rflags) && offsetof(abi::VmRegs, rip) == offsetof(Saved, rip));
-    bool any = false;
-    for (uint32_t left = kLinger, count = 1; left && !_last && !_machine.stopped(); --left, ++count) {
-        const Insn* in = fetch();
-        if (!in) break;
-        memcpy(&saved, &_g, sizeof(saved));
+    bool any = false, alone = false; // alone: the next instruction is one that its region could not carry out
+    for (uint32_t left = kLinger, clock = 0; left && !_last && !_machine.stopped();) {
+        Cached* const c = fetch();
+        if (!c) break;
+        uint32_t n = 1;
         _device = false;
-        if (!step(*in) || !_ok) {
-            memcpy(&_g, &saved, sizeof(saved));
-            break;
+        Region* const r = alone ? nullptr : region(*c);
+        alone = false;
+        if (r) {
+            any |= run_region(*r, n);
+            alone = _state.retry;
+        } else {
+            if (!attempt(c->insn)) break;
+            any = true;
         }
-        any = true;
-        if (_device || (ring3 && !(_g.rflags & kEflagsIf))) left = kLinger;
-        if (_g.rflags & kEflagsTf || (count % kClock == 0 && now_ns() >= until)) break;
+        left = _device || (ring3 && !(_g.rflags & kEflagsIf)) ? kLinger : left - std::min(left, n);
+        clock += n;
+        if (_g.rflags & kEflagsTf) break;
+        if (clock >= kClock) {
+            if (now_ns() >= until) break;
+            clock = 0;
+        }
     }
     return any && vm.set_regs(_g);
 }

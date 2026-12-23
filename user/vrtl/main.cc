@@ -17,7 +17,7 @@ namespace {
 
 int usage() {
     fputs("usage: vrtl [-m MiB] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]... [-net user]\n"
-          "       vrtl [-m MiB] [-screen auto|window|none] FILE [ARGS]\n"
+          "       vrtl [-m MiB] [-screen auto|window|none] [-jit on|off] FILE [ARGS]\n"
           "Runs a Linux bzImage or a Multiboot kernel with a serial console, or a DOS program,\n"
           "whose drive C is the current directory.\n"
           "Ctrl-A x ends it.\n",
@@ -62,7 +62,7 @@ const char* stop_name(Machine::Stop s) {
 extern "C" int main(int argc, char** argv) {
     const char *kernel = nullptr, *append = "", *initrd = nullptr;
     usr::Vec<char*> disks;
-    bool net = false, window = true, window_text = false;
+    bool net = false, window = true, window_text = false, jit = true;
     unsigned long mib = 128;
     constexpr unsigned long kMinMib = 2, kMaxMib = 3072; // below the PCI hole
     int i = 1;
@@ -75,6 +75,7 @@ extern "C" int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "-disk")) disks.push(value);
         else if (!strcmp(argv[i], "-net") && !strcmp(value, "user")) net = true;
         else if (!strcmp(argv[i], "-screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w';
+        else if (!strcmp(argv[i], "-jit") && (!strcmp(value, "on") || !strcmp(value, "off"))) jit = !strcmp(value, "on");
         else if (!strcmp(argv[i], "-m")) {
             char* end = nullptr;
             mib = strtoul(value, &end, 10);
@@ -96,6 +97,7 @@ extern "C" int main(int argc, char** argv) {
         Dos dos(vm, console);
         Window screen(vm.ring(), argv[i], window_text);
         Machine machine(vm, console, none, &dos, window ? &screen : nullptr);
+        machine.translate(jit);
         console.open();
         if (!dos.start(machine, argv[i], argc - i - 1, argv + i + 1)) return 1;
         const Machine::Stop stop = machine.run();
@@ -116,7 +118,9 @@ extern "C" int main(int argc, char** argv) {
         if (!add_disk(vm, devices, spec)) return 1;
     if (net && !devices.add(new VirtioNet(vm))) return 1;
     console.open();
-    const Machine::Stop stop = Machine(vm, console, devices.pci).run();
+    Machine machine(vm, console, devices.pci);
+    machine.translate(jit);
+    const Machine::Stop stop = machine.run();
     fprintf(stderr, "\r\nvrtl: guest %s\r\n", stop_name(stop));
     return stop == Machine::Stop::kError ? 1 : 0;
 }

@@ -46,6 +46,7 @@ public:
     // Runs the guest until it stops; the registers have been set.
     Stop run();
     void stop(Stop why) { _stop = why; }
+    void translate(bool on) { _interpreter.translate(on); }
 
     Vm& vm() { return _vm; }
     Ps2& ps2() { return _ps2; }

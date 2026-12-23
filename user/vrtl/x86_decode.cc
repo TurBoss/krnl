@@ -1,4 +1,4 @@
-// vrtl: x86 instructions, decoded for the interpreter
+// vrtl: x86 instructions, decoded for the interpreter and the JIT
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -79,6 +79,7 @@ struct Bytes {
 
     uint8_t next() { return at < n ? p[at++] : (ok = false, uint8_t{0}); }
     int64_t number(uint32_t bytes) {
+        if (!bytes) return 0;
         uint64_t v = 0;
         for (uint32_t i = 0; i < bytes; ++i) v |= static_cast<uint64_t>(next()) << i * 8u;
         const uint32_t unused = 64u - bytes * 8u;
@@ -88,14 +89,15 @@ struct Bytes {
 
 void memory_operand(Bytes& b, Insn& in, uint8_t rex, bool code64) {
     constexpr uint8_t kBx = 3, kSp = 4, kBp = 5, kSi = 6, kDi = 7;
+    auto displace = [&](uint8_t bytes) { in.disp = b.number(bytes), in.disp_bytes = bytes; };
     if (in.address == 2) {
         constexpr uint8_t kBase[] = {kBx, kBx, kBp, kBp, kSi, kDi, kBp, kBx}, kIndex[] = {kSi, kDi, kSi, kDi, kNoReg, kNoReg, kNoReg, kNoReg};
         if (in.mod == 0 && in.rm == 6) {
-            in.disp = b.number(2);
+            displace(2);
             return;
         }
         in.base = kBase[in.rm], in.index = kIndex[in.rm];
-        in.disp = in.mod == 0 ? 0 : b.number(in.mod == 1 ? 1 : 2);
+        displace(in.mod == 0 ? 0 : in.mod == 1 ? 1 : 2);
         return;
     }
     in.base = in.rm;
@@ -106,11 +108,11 @@ void memory_operand(Bytes& b, Insn& in, uint8_t rex, bool code64) {
     }
     if (in.mod == 0 && in.base == kBp) {
         in.rip = code64 && in.rm == kBp, in.base = kNoReg;
-        in.disp = b.number(4);
+        displace(4);
         return;
     }
     in.base = static_cast<uint8_t>(in.base | (rex & 1u) << 3);
-    in.disp = in.mod == 0 ? 0 : b.number(in.mod == 1 ? 1 : 4);
+    displace(in.mod == 0 ? 0 : in.mod == 1 ? 1 : 4);
 }
 
 } // namespace
@@ -150,9 +152,9 @@ bool decode(const uint8_t* p, size_t n, uint8_t mode, Insn& in) {
         if (in.op == 0xFF && (m >> 3 & 7u) >= 2 && code64 && !other_size) in.size = 8;
     } else {
         in.rm = static_cast<uint8_t>((in.op & 7u) | (rex & 1u) << 3); // of the opcodes with a register
-        if ((in.op & ~3u) == 0xA0) in.disp = b.number(in.address);
+        if ((in.op & ~3u) == 0xA0) in.disp = b.number(in.address), in.disp_bytes = in.address;
     }
-    in.imm = b.number(immediate);
+    in.imm = b.number(immediate), in.imm_bytes = static_cast<uint8_t>(immediate);
     in.len = static_cast<uint8_t>(b.at);
     return b.ok;
 }

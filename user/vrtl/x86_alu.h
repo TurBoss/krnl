@@ -55,6 +55,12 @@ struct Alu {
         return r;
     }
     uint64_t neg(uint64_t a) { return sub(0, a); }
+    void product(bool more) { set(kAll, more ? hw::kEflagsCf | hw::kEflagsOf : 0u); } // the others are undefined
+
+    uint64_t shifted(uint64_t r) { // leaves AF undefined
+        set(hw::kEflagsAf, 0);
+        return result(r);
+    }
 
     // The operations of the opcodes 00h to 3Fh and 80h to 83h; the last, CMP, has no result
     uint64_t op(uint32_t which, uint64_t a, uint64_t b) {
@@ -97,17 +103,17 @@ struct Alu {
             return r;
         case 5:
             c = count <= w && (a >> (count - 1u) & 1u);
-            r = result(count < w ? a >> count : 0);
+            r = shifted(count < w ? a >> count : 0);
             carry_overflow(c, top(a));
             return r;
         case 7:
             c = extend(a) >> (count - 1u) & 1;
-            r = result(static_cast<uint64_t>(extend(a) >> count));
+            r = shifted(static_cast<uint64_t>(extend(a) >> count));
             carry_overflow(c, false);
             return r;
         default:
             c = count <= w && (a >> (w - count) & 1u);
-            r = result(count < w ? a << count : 0);
+            r = shifted(count < w ? a << count : 0);
             carry_overflow(c, top(r) != c);
             return r;
         }
@@ -117,7 +123,7 @@ struct Alu {
         const uint32_t rest = width() - count;
         const bool c = right ? a >> (count - 1u) & 1u : a >> rest & 1u;
         const uint64_t kept = rest == 0 ? 0 : right ? a >> count : a << count, in = right ? b << rest : b >> rest;
-        const uint64_t r = result(kept | in);
+        const uint64_t r = shifted(kept | in);
         carry_overflow(c, top(a ^ r));
         return r;
     }

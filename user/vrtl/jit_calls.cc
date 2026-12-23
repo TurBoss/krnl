@@ -1,0 +1,81 @@
+// vrtl: the calls of translated code: slow accesses, flags and rare instructions
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "interp.h"
+#include "jit.h"
+#include "libc/string.h"
+#include "machine.h"
+#include "x86_alu.h"
+
+namespace vrtl {
+
+void JitState::settle() {
+    const uint32_t bytes = flags >> 8;
+    const FlagOp op = static_cast<FlagOp>(flags & 0xFFu);
+    if (op == FlagOp::kNone) return;
+    flags = 0;
+    Alu alu{g.rflags, bytes};
+    switch (op) {
+    case FlagOp::kNone: break;
+    case FlagOp::kAdd: alu.add(a, b, c); break;
+    case FlagOp::kSub: alu.sub(a, b, c); break;
+    case FlagOp::kLogic: alu.logic(a); break;
+    case FlagOp::kInc:
+    case FlagOp::kDec:
+        alu.set(hw::kEflagsCf, b ? hw::kEflagsCf : 0);
+        alu.step(a, op == FlagOp::kDec);
+        break;
+    case FlagOp::kShl: alu.shift(4, a, b); break;
+    case FlagOp::kShr: alu.shift(5, a, b); break;
+    case FlagOp::kSar: alu.shift(7, a, b); break;
+    case FlagOp::kShld: alu.shift_double(false, a, b, c); break;
+    case FlagOp::kShrd: alu.shift_double(true, a, b, c); break;
+    case FlagOp::kProduct: alu.product(a); break;
+    }
+}
+
+uintptr_t JitCalls::load(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t bytes) {
+    Interpreter& i = *s->interpreter;
+    const uint32_t n = static_cast<uint32_t>(bytes);
+    const uint64_t va = i.linear(static_cast<Seg>(seg), offset, n, false), v = i.load(va, n);
+    s->failed = !i._ok;
+    if (i._ok) i.fill(va);
+    i._ok = true;
+    return static_cast<uintptr_t>(v);
+}
+
+void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t bytes, uintptr_t v) {
+    Interpreter& i = *s->interpreter;
+    const uint32_t n = static_cast<uint32_t>(bytes);
+    const uint64_t va = i.linear(static_cast<Seg>(seg), offset, n, true);
+    // The CPU would run the changed code from the next jump on.
+    for (const uint64_t at : {va, va + n - 1u}) {
+        const Interpreter::Page* const p = i._ok ? i.page(at, true) : nullptr;
+        if (p && p->host && Jit::overlaps(*s->region, p->host + at % (1u << JitState::kPageShift) - (at == va ? 0u : n - 1u), n)) i._ok = false;
+    }
+    if (i._ok) i.store(va, n, v);
+    s->failed = !i._ok;
+    if (i._ok) i.fill(va);
+    i._ok = true;
+}
+
+uintptr_t JitCalls::condition(JitState* s, uintptr_t cc) {
+    s->settle();
+    return Alu{s->g.rflags, 4}.condition(static_cast<uint32_t>(cc));
+}
+
+uintptr_t JitCalls::step(JitState* s, const void* insn) {
+    Interpreter& i = *s->interpreter;
+    const Insn& in = *static_cast<const Insn*>(insn);
+    const uint64_t next = s->g.rip + in.len;
+    s->settle();
+    i._region_changed = false;
+    if (!i.attempt(in)) {
+        s->retry = 1;
+        return 0;
+    }
+    return s->g.rip == next && !i._last && !i._region_changed && !i._machine.stopped();
+}
+
+} // namespace vrtl
