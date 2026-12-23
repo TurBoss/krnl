@@ -21,7 +21,7 @@ struct RunCtx {
     uint32_t quad;
     uint32_t in_base;
     uint32_t barriers;
-    uint32_t barrier_id; // in/out: 0 at start, then nonzero: 1..N waiting at barrier N, N + 1 completed
+    uint32_t barrier_id; // in/out: 0 at start, then nonzero: 1..N waiting at barrier N (barriers and votes counted), N + 1 completed
     uint32_t waiting;    // out: 1 if a group yielded at a barrier, 0 if all completed
     uint32_t loop_insts; // out: most instructions one group ran in loop iterations after the first, by the body sizes
     void* tex_user;
@@ -48,6 +48,7 @@ uint32_t state_regs(const Module& m);
 
 // Executes a compiled shader for `ctx->ng` 4-lane groups. With barriers every group runs up to the next barrier its
 // active lanes reach before the run returns; a resume continues each group with the state of its own barrier.
+// Op::kVoteAny counts the active lanes of all groups of the run, as a SIMD thread of up to kRunLanes channels.
 // Updates `ctx->killed`, `ctx->barrier_id`, and `ctx->waiting`.
 void run(const Compiled* c, RunCtx* ctx);
 
