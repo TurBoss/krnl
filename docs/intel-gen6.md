@@ -6,7 +6,7 @@ share the GTT format, ring buffer submission, the blitter and vec4 vertex shader
 | Chip | verx10 | State |
 |---|---|---|
 | Haswell GT1 to GT3, ULT, ULX | 75 | 2D, 3D and display, tested on `8086:0a26` (HD 5000) |
-| Ivy Bridge, Bay Trail | 70 | no PCI IDs yet: the display differs |
+| Ivy Bridge GT1, GT2 | 70 | 3D state, compute and mode setting written; no PCI IDs yet, nothing tested on hardware |
 | Sandy Bridge GT2, desktop and mobile | 60 | 2D on the firmware scanout, tested on `8086:0112` (HD 3000) at 800×600 and `8086:0116` (MacBook Air 2011) at 1366×768; 3D tested on `8086:0116` with `glsuite` and `gltest` |
 
 Facts come from Linux i915 (`gt/intel_ring_submission.c`, `gt/intel_ggtt.c`, `gt/gen6_engine_cs.c`, `display/`). What Sandy
@@ -504,6 +504,46 @@ pass while another client keeps the pool full.
 That client's blits of 2048×2048 RGBA32F take 13.2 ms each on the Surface and the ring holds about 2000 of them, so the server once
 answered nobody for 26 to 28 s. It now limits the unfinished work of each client, see "Unfinished work of a client" in
 `docs/gpu-3d-interface.md`: the next client after such a kill waits 0.1 s.
+
+## 3D on Ivy Bridge (`render_state70.cc`, `render_compute70.cc`)
+
+`render_state.cc` and `render_compute.cc` are built twice: `GEN6_VERX10` 75 gives namespace `gen6::hsw` with gen75 packets,
+70 gives `gen6::ivb` with gen70 (`render_cmd7.h`). The Ivy Bridge differences, after the IVB PRM and crocus:
+
+- Surfaces have no channel selects and no integer flag, samplers only float borders: `HwCaps::surface_swizzle` and
+  `int_borders` are false, as on Sandy Bridge, and the programs select channels and make integer borders.
+- No `3DSTATE_VF`: restart is `CutIndexEnable` of `3DSTATE_INDEX_BUFFER` with all ones only (volume 2 part 1), other
+  restart indices are rewritten (`any_restart`).
+- No general purpose registers, `MI_MATH` or `MI_LOAD_REGISTER_REG`. Constants in GPU memory are copied through
+  `3DPRIM_BASE_VERTEX` (`crocus_copy_mem_mem`); indirect dispatches are refused (`cs_indirect`). The end of pipe sync
+  has no read after the flush, which only Haswell needs.
+- No UAV bits in the stage packets, no `PSUAVonly`, sample mask only in `3DSTATE_SAMPLE_MASK`, the line stipple only in
+  `3DSTATE_WM`, no `StencilBufferEnable` (the address decides).
+- Compute: no constants for all threads. Each thread's CURBE part has the push constants in front of its local ids
+  (`ComputeThreads::copies`), `ConstantURBEntryReadLength` covers both. Scratch memory of compute counts in 1 KiB steps up
+  to 12 KiB a thread (`MEDIA_VFE_STATE`), larger programs are refused; it is indexed by thread up to `max_cs_threads`.
+- Threads and URB: Mesa `intel_device_info.c` (GT1 36 VS and 48 PS threads, GT2 128 and 172), 16 KB of push constants in
+  128 or 256 KB of URB (volume 2 part 1, 1.11). 16 samplers a stage. No tessellation, `ps_count_shift` 0.
+- Gathers of R32G32 surfaces use the FLOAT_LD format like Haswell; the programs ask for blue in place of green
+  (`CgOptions::kGatherBlue`) and make the ones of integer formats (`gather_ones()` in `render_pipe.cc`).
+- L3: the same partitions as Haswell with gen70's credit fields. `rcs.cc` sets the workarounds of `ivb_init_clock_gating()`,
+  `ivb_gt_workarounds_init()`, `gen7_ctx_workarounds_init()` and `rcs_engine_wa_init()`, and uses two hardware contexts
+  of the size `GEN7_CXT_SIZE` reports, switched without the sleep messages of Haswell's other engines.
+- Doubles are 32-bit code for now, see "Doubles of Haswell" and [intel-xe.md](intel-xe.md), "Gfx7.0 programs".
+
+`tmp/gen6-test/ivb_test.cc` (host, Mesa 21.3.9 decoder for `8086:0162`) draws and dispatches on GT2 and GT1 and checks the
+points above; `ivb_mutate.sh` breaks each of them. Not yet run on an Ivy Bridge: everything in this section.
+
+To check on an Ivy Bridge, first those no PRM table settles:
+
+- The render engine comes up: the context size read from `GEN7_CXT_SIZE`, the self-test, the context switches.
+- The L3 credits of `L3SQCREG1` (`0xb010`): high priority 3 at bits 19:16 and general priority 7 at bits 23:20, the
+  defaults of Mesa's `gen7.xml` and `IVB_L3SQCREG1_SQGHPCI_DEFAULT` 0x00730000 in `crocus_state.c:1058` (Haswell: 4 and
+  12). Then `L3CNTLREG2` with and without shared memory.
+- Draws, primitive restart with 2 and 4 byte indices, constants in GPU memory (the copies through `3DPRIM_BASE_VERTEX`).
+- Gathers of green from R32G32 Float and Uint, with and without view swizzles.
+- Compute: the per-thread constants with 8, 64 and 200 invocations, shared memory, scratch memory up to 12 KiB.
+- The program side: split CMP (WaCMPInstFlagDepClearedEarly), untyped messages on DC0.
 
 ## 3D on Sandy Bridge (`render_state60.cc`)
 

@@ -254,6 +254,7 @@ intel::AuxCh aux_ch(const Device& d, uint32_t port) {
 // Receiver capabilities and EDID of the DP sink on the transcoder's port
 void display_dp(Device& d) {
     Display& s = d.disp;
+    if (d.chip.platform == Platform::kIcl && s.port < 2 && !icl_aux_power_on(d, s.port)) return d.log("display: no AUX power on DDI ", s.port);
     intel::AuxCh ch = aux_ch(d, s.port);
     bool ok = intel::dpcd_read(d, ch, 0, s.dpcd, sizeof(s.dpcd));
     if (!ok && !d.gen9() && s.port && (ch.send & reg::kAuxDivMask) == (intel::ddi::aux_send(intel::ddi::kRawLptHKhz) & reg::kAuxDivMask)) {

@@ -315,16 +315,24 @@ uint64_t clamp_mask(const P::State& st, uint32_t stage) {
     return m;
 }
 
-// Gathers of integer textures whose constant one gather_surface() makes a float
-void gather_ones(const P::State& st, uint32_t stage, const eu::Program& prog, VarKey& k) {
+// Gathers of integer textures whose constant one gather_surface() makes a float. Ivy Bridge programs select the channels:
+// alpha and one become an integer one there, and gathers of green ask for blue (crocus_program.c, gather4 for RG32).
+void gather_ones(const Device& d, const P::State& st, uint32_t stage, const eu::Program& prog, VarKey& k) {
+    constexpr uint16_t kIdentity = 4 | 5 << 3 | 6 << 6 | 7 << 9;
+    const bool ivb = gfx_ip(d) == 700;
     for (uint32_t u = 0; u < eu::kMaxTexUnits; ++u) {
         const P::TexBinding& tb = st.tex[stage][u];
         if (!(prog.gather_mask >> u & 1) || !tb.bound()) continue;
-        if (tb.tex.fmt != abi::PipeFmt::kR32G32Uint && tb.tex.fmt != abi::PipeFmt::kR32G32Sint) continue;
+        const bool integer = tb.tex.fmt == abi::PipeFmt::kR32G32Uint || tb.tex.fmt == abi::PipeFmt::kR32G32Sint;
+        if (!integer && !(ivb && tb.tex.fmt == abi::PipeFmt::kR32G32Float)) continue;
+        uint16_t v = ivb && k.swizzle[u] ? k.swizzle[u] & 0xfff : kIdentity;
         for (uint32_t c = 0; c < 4; ++c) {
-            const uint8_t sel = channel_select(tb.tex.swizzle[c]);
-            if (sel == 1 || sel == 7) k.swizzle[u] |= static_cast<uint16_t>(0x1000u << c);
+            const uint8_t sel = ivb ? v >> 3 * c & 7 : channel_select(tb.tex.swizzle[c]);
+            if (!integer || (sel != 1 && sel != 7)) continue;
+            if (ivb) v = static_cast<uint16_t>((v & ~(7u << 3 * c)) | 1u << 3 * c);
+            else k.swizzle[u] |= static_cast<uint16_t>(0x1000u << c);
         }
+        if (ivb) k.swizzle[u] = (v == kIdentity ? 0 : v | eu::CgOptions::kTexSwizzle) | eu::CgOptions::kGatherBlue;
     }
 }
 
@@ -361,7 +369,7 @@ VarKey stage_key(const Device& d, const P::State& st, uint32_t stage, P::Shader*
     }
     for (uint32_t u = 0; !hw_caps(d).int_borders && u < eu::kMaxTexUnits; ++u)
         if (units >> u & 1 && st.tex[stage][u].bound() && int_border(st.tex[stage][u], k.border[u])) k.borders |= 1u << u;
-    gather_ones(st, stage, any, k);
+    gather_ones(d, st, stage, any, k);
     if (hw_caps(d).copy_consts) return k;
     const auto in_gpu = [&](uint32_t b) { return b < P::kMaxCbufs && !st.cb[stage][b].cpu && st.cb[stage][b].mem.size; };
     for (const eu::PushRef& r : any.push)

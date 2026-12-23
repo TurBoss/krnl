@@ -6,6 +6,7 @@
 
 #include "xe.h"
 #include "regs.h"
+#include "drivers/intel-common/combo_phy.h"
 #include "drivers/intel-common/dp_link.h"
 #include "drivers/common/mode.h"
 #include "core/mem.h"
@@ -50,9 +51,7 @@ inline constexpr PortInfo kMtlPorts[] = {
 
 enum class OutType : uint8_t { kNone, kHdmi, kDvi, kDp };
 
-struct PllState {
-    uint32_t cfgcr0 = 0, cfgcr1 = 0;
-};
+using PllState = intel::combo::PllState;
 
 // Display 14 port PLL: C10 register bytes or C20 SRAM words plus the vendor rate fields (intel_cx0_phy.c)
 struct Cx0Pll {

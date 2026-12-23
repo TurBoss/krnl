@@ -1,22 +1,23 @@
-// Intel Haswell 3D pipeline state: one complete Gen7.5 state set and 3DPRIMITIVE per draw
+// Intel Ivy Bridge and Haswell 3D pipeline state: one complete Gen7 or Gen7.5 state set and 3DPRIMITIVE per draw
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Field values follow Mesa crocus (crocus_state.c) and isl unless noted. All addresses are in the global GTT.
 
-#include "render_cmd75.h"
+#include "render_cmd7.h"
 #include "render_gen.h"
 #include "regs.h"
 #include "core/mem.h"
 #include "core/util/sw_fmt.h"
 
-namespace fb::gen6 {
+namespace fb::gen6::GEN6_GEN {
 
-using namespace gx75;
+using namespace gx;
 
 namespace {
 
-constexpr uint32_t kEndOfPipeReg = 0x243c, kGpr0 = 0x2600;
+// Ivy Bridge has no general purpose registers: copies go through 3DPRIM_BASE_VERTEX as in crocus_copy_mem_mem
+constexpr uint32_t kEndOfPipeReg = 0x243c, kCopyReg = GEN6_VERX10 == 75 ? 0x2600 : 0x2440;
 
 // Elements of pitch bytes (isl_buffer_fill_state)
 void buffer_size(RENDER_SURFACE_STATE& r, uint32_t elements) {
@@ -52,12 +53,12 @@ void end_of_pipe(Batch& b) {
     pc.RenderTargetCacheFlushEnable = pc.DepthCacheFlushEnable = pc.DCFlushEnable = pc.CommandStreamerStallEnable = true;
     pc.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
     flush(b, pc, scratch, true);
-    load_mem(b, kEndOfPipeReg, scratch, true);
+    if (GEN6_VERX10 == 75) load_mem(b, kEndOfPipeReg, scratch, true);
 }
 
 void copy_dword(Batch& b, uint32_t to, uint64_t from) {
-    load_mem(b, kGpr0, from);
-    store_reg(b, kGpr0, to, true);
+    load_mem(b, kCopyReg, from);
+    store_reg(b, kCopyReg, to, true);
 }
 
 // isl_surf_fill_state for the subset the driver uses
@@ -72,10 +73,13 @@ void fill_surface(uint32_t* p, const HwSurf& h, bool rt) {
         r.Depth = r.RenderTargetViewExtent = h.depth - 1, r.SurfaceArray = h.depth > 1;
         return r.pack(p);
     }
-    r.SurfaceFormat = h.format, r.IntegerSurfaceFormat = h.integer, r.SurfacePitch = h.pitch - 1;
+    r.SurfaceFormat = h.format, r.SurfacePitch = h.pitch - 1;
     r.SurfaceBaseAddress = h.addr;
+#if GEN6_VERX10 == 75 // Ivy Bridge programs select the channels (HwCaps::surface_swizzle)
+    r.IntegerSurfaceFormat = h.integer;
     r.ShaderChannelSelectRed = h.swizzle[0], r.ShaderChannelSelectGreen = h.swizzle[1];
     r.ShaderChannelSelectBlue = h.swizzle[2], r.ShaderChannelSelectAlpha = h.swizzle[3];
+#endif
     if (h.type == kSurftypeBuffer) {
         buffer_size(r, h.width);
         return r.pack(p);
@@ -105,7 +109,9 @@ void fill_raw(uint32_t* p, uint64_t addr, uint32_t bytes) {
     RENDER_SURFACE_STATE r;
     r.SurfaceType = kSurftypeBuffer, r.SurfaceFormat = kRaw, r.SurfaceBaseAddress = addr, r.MOCS = kMocs;
     r.SurfaceVerticalAlignment = RENDER_SURFACE_STATE::VALIGN_4, r.SurfaceHorizontalAlignment = RENDER_SURFACE_STATE::HALIGN_4;
+#if GEN6_VERX10 == 75
     r.ShaderChannelSelectRed = 4, r.ShaderChannelSelectGreen = 5, r.ShaderChannelSelectBlue = 6, r.ShaderChannelSelectAlpha = 7;
+#endif
     buffer_size(r, a + (a - bytes));
     r.pack(p);
 }
@@ -121,13 +127,15 @@ bool scratch_surface(const Render& r, Batch& b, const eu::Program& p, ScratchSta
 }
 
 // Integer formats have their border colour behind the float one, packed as the texels are (crocus_upload_border_color).
+// Ivy Bridge has float ones only, the programs have those of integer textures (HwCaps::int_borders).
 uint32_t border_color(Batch& b, const P::Sampler& s, const HwSurf& t) {
     SAMPLER_BORDER_COLOR_STATE bc;
-    if (!t.integer) {
+    if (GEN6_VERX10 == 70 || !t.integer) {
         bc.BorderColorFloatRed = s.border[0], bc.BorderColorFloatGreen = s.border[1];
         bc.BorderColorFloatBlue = s.border[2], bc.BorderColorFloatAlpha = s.border[3];
         return b.state_of(bc, 32);
     }
+#if GEN6_VERX10 == 75
     uint32_t bits = 0, comps = 0;
     for (uint32_t f = 1; f < pipe_ev(P::PipeFmt::kCount) && !comps; ++f) {
         const P::FmtInfo& i = P::fmt_info(static_cast<P::PipeFmt>(f));
@@ -147,6 +155,7 @@ uint32_t border_color(Batch& b, const P::Sampler& s, const HwSurf& t) {
         bc.BorderColor32bitRed = c[0], bc.BorderColor32bitGreen = two ? 0 : c[1];
         bc.BorderColor32bitBlue = two ? c[1] : c[2], bc.BorderColor32bitAlpha = c[3];
     }
+#endif
     return b.state_of(bc, 512);
 }
 
@@ -182,11 +191,18 @@ struct Limits {
     uint32_t vs_threads, gs_threads, wm_threads, hs_threads, ds_threads;
     UrbLimits urb;
 };
+#if GEN6_VERX10 == 75
 constexpr Limits kLimits[3] = {
     {70, 70, 102, 70, 70, {128, 16, 32, 640, 2, 256, 1, 64, 10, 384, kSemaphoreBytes}},
     {280, 256, 204, 256, 280, {256, 16, 64, 1664, 2, 640, 1, 128, 10, 960, kSemaphoreBytes}},
     {280, 256, 408, 256, 280, {512, 32, 64, 1664, 2, 640, 1, 128, 10, 960, kSemaphoreBytes}},
 };
+#else // 16 KB push constants in 128 or 256 KB of URB (IVB PRM volume 2 part 1, 1.11)
+constexpr Limits kLimits[2] = {
+    {36, 36, 48, 36, 36, {128, 16, 32, 512, 2, 192, 1, 32, 10, 288, kSemaphoreBytes}},
+    {128, 128, 172, 128, 128, {256, 16, 32, 704, 2, 320, 1, 64, 10, 448, kSemaphoreBytes}},
+};
+#endif
 const Limits& limits(const Device& d) { return kLimits[d.chip->gt - 1]; }
 
 void stall(Batch& b) {
@@ -302,8 +318,12 @@ void emit_depth(Batch& b, const DrawSetup& s) {
     put_cmd(b, hz);
     T3DSTATE_STENCIL_BUFFER sb;
     sb.MOCS = kMocs;
-    if (s.has_stencil)
-        sb.StencilBufferEnable = true, sb.SurfacePitch = s.stencil.pitch - 1, sb.SurfaceBaseAddress = s.stencil.addr;
+    if (s.has_stencil) {
+#if GEN6_VERX10 == 75 // Ivy Bridge goes by the address
+        sb.StencilBufferEnable = true;
+#endif
+        sb.SurfacePitch = s.stencil.pitch - 1, sb.SurfaceBaseAddress = s.stencil.addr;
+    }
     put_cmd(b, sb);
     put_cmd(b, clear);
 }
@@ -494,11 +514,13 @@ void save_stream_pos(Batch& b, const DrawSetup& s) {
         if (s.so_offset[i]) store_reg(b, kSoWriteOffset + 4 * i, s.so_offset[i]);
 }
 
+#if GEN6_VERX10 == 75
 bool stores(const StageBind& bind) {
     bool w = bind.buf_writes;
     for (const ImageSurf& i : bind.images) w |= i.writes;
     return w;
 }
+#endif
 
 // Hull shader, tessellator and domain shader, on or off together
 void emit_tessellation(Batch& b, const Render& r, const Limits& l, const DrawSetup& s, const StageState st[5],
@@ -509,7 +531,9 @@ void emit_tessellation(Batch& b, const Render& r, const Limits& l, const DrawSet
     if (s.tes) {
         const eu::Program &hs = s.tcs->prog, &ds = s.tes->prog;
         h.Enable = h.IncludeVertexHandles = true, h.StatisticsEnable = s.statistics;
+#if GEN6_VERX10 == 75
         h.HSaccessesUAV = stores(s.tess_stage->tcs);
+#endif
         h.KernelStartPointer = s.tcs->ksp, h.BindingTableEntryCount = st[3].nbt, h.SamplerCount = sampler_count(st[3].nsamp);
         h.MaximumNumberofThreads = l.hs_threads - 1, h.InstanceCount = hs.gs_invocations - 1;
         h.DispatchGRFStartRegisterForURBData = hs.grf_start, h.SemaphoreHandle = semaphores;
@@ -526,7 +550,9 @@ void emit_tessellation(Batch& b, const Render& r, const Limits& l, const DrawSet
                            : s.ccw ? T3DSTATE_TE::OUTPUT_TRI_CW : T3DSTATE_TE::OUTPUT_TRI_CCW;
 
         d.Enable = true, d.StatisticsEnable = s.statistics, d.ComputeWCoordinateEnable = tri;
+#if GEN6_VERX10 == 75
         d.AccessesUAV = stores(s.tess_stage->tes);
+#endif
         d.KernelStartPointer = s.tes->ksp, d.BindingTableEntryCount = st[4].nbt, d.SamplerCount = sampler_count(st[4].nsamp);
         d.MaximumNumberofThreads = l.ds_threads - 1;
         d.DispatchGRFStartRegisterForURBData = ds.grf_start, d.PatchURBEntryReadLength = ds.urb_read_regs;
@@ -544,7 +570,10 @@ void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageSt
     T3DSTATE_VS x;
     x.KernelStartPointer = s.vs->ksp, x.BindingTableEntryCount = st[0].nbt, x.SamplerCount = sampler_count(st[0].nsamp);
     x.DispatchGRFStartRegisterForURBData = vs.grf_start, x.VertexURBEntryReadLength = vs.urb_read_regs;
-    x.Enable = true, x.StatisticsEnable = s.statistics, x.VSaccessesUAV = stores(s.stage[0]), x.MaximumNumberofThreads = l.vs_threads - 1;
+    x.Enable = true, x.StatisticsEnable = s.statistics, x.MaximumNumberofThreads = l.vs_threads - 1;
+#if GEN6_VERX10 == 75 // the bits only serve coherency the driver does not use (crocus_state.c, WM)
+    x.VSaccessesUAV = stores(s.stage[0]);
+#endif
     if (vs.scratch) x.PerThreadScratchSpace = scratch_code(r.scratch_thread[0]);
     put_cmd(b, x);
     if (tess) emit_tessellation(b, r, l, s, st, semaphores);
@@ -557,7 +586,10 @@ void emit_geometry_stages(Device& d, Batch& b, const DrawSetup& s, const StageSt
     }
     const eu::Program& gs = s.gs->prog;
     g.KernelStartPointer = s.gs->ksp, g.BindingTableEntryCount = st[2].nbt, g.SamplerCount = sampler_count(st[2].nsamp);
-    g.Enable = true, g.GSaccessesUAV = stores(*s.gs_stage), g.IncludePrimitiveID = gs.gs_prim_id, g.MaximumNumberofThreads = l.gs_threads - 1;
+    g.Enable = true, g.IncludePrimitiveID = gs.gs_prim_id, g.MaximumNumberofThreads = l.gs_threads - 1;
+#if GEN6_VERX10 == 75
+    g.GSaccessesUAV = stores(*s.gs_stage);
+#endif
     g.DispatchMode = gs.gs_dual ? T3DSTATE_GS::DISPATCH_MODE_DUAL_OBJECT
                    : gs.gs_invocations > 1 ? T3DSTATE_GS::DISPATCH_MODE_DUAL_INSTANCE : T3DSTATE_GS::DISPATCH_MODE_SINGLE;
     g.InstanceControl = gs.gs_invocations - 1;
@@ -583,7 +615,9 @@ void emit_raster(Batch& b, const DrawSetup& s, const eu::Program& last) {
                    c.TriangleFanProvokingVertexSelect, c.LineStripListProvokingVertexSelect,
                    T3DSTATE_WM::MSRASTMODE_ON_PATTERN);
     f.DepthBufferSurfaceFormat = s.has_depth ? s.depth.format : uint32_t{T3DSTATE_SF::D16_UNORM}; // the unit of the offset
+#if GEN6_VERX10 == 75 // Ivy Bridge has it in 3DSTATE_WM only
     f.LineStippleEnable = s.rs.flags & abi::kPipeRsLineStipple;
+#endif
     put_cmd(b, f);
     if (s.rs.flags & abi::kPipeRsPolyStipple) emit_poly_stipple<T3DSTATE_POLY_STIPPLE_PATTERN>(b, s);
     if (s.rs.flags & abi::kPipeRsLineStipple) emit_line_stipple<T3DSTATE_LINE_STIPPLE>(b, s);
@@ -616,7 +650,9 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     wm.PixelShaderUsesInputCoverageMask = fs.sample_mask_in;
     if (fs.per_sample) wm.PositionZWInterpolationMode = T3DSTATE_WM::INTERP_SAMPLE;
     wm.ThreadDispatchEnable = writable || fs.writes_depth || wm.PixelShaderKillsPixel || fs.stores;
+#if GEN6_VERX10 == 75
     wm.PSUAVonly = fs.stores && !writable && !fs.writes_depth;
+#endif
     wm.EarlyDepthStencilControl = fs.early_tests ? T3DSTATE_WM::EDSC_PREPS : fs.stores ? T3DSTATE_WM::EDSC_PSEXEC : T3DSTATE_WM::EDSC_NORMAL;
     if (s.samples > 1) {
         if (s.rs.flags & abi::kPipeRsMultisample) wm.MultisampleRasterizationMode = T3DSTATE_WM::MSRASTMODE_ON_PATTERN;
@@ -629,8 +665,11 @@ bool emit_pixel(Device& d, Batch& b, const DrawSetup& s, const StageState& st, c
     put_cmd(b, sm);
     T3DSTATE_PS x;
     x.KernelStartPointer0 = s.fs->ksp, x.BindingTableEntryCount = st.nbt, x.SamplerCount = sampler_count(st.nsamp);
-    x.MaximumNumberofThreads = limits(d).wm_threads - 1, x.SampleMask = sm.SampleMask;
-    x.PushConstantEnable = fs.push_regs > 0, x.AttributeEnable = fs.fs_inputs.size() > 0, x.PSAccessesUAV = fs.stores;
+    x.MaximumNumberofThreads = limits(d).wm_threads - 1;
+    x.PushConstantEnable = fs.push_regs > 0, x.AttributeEnable = fs.fs_inputs.size() > 0;
+#if GEN6_VERX10 == 75
+    x.SampleMask = sm.SampleMask, x.PSAccessesUAV = fs.stores;
+#endif
     x.DualSourceBlendEnable = fs.dual_source && s.nrt && s.blend[0].enable && s.blend[0].dual_source();
     x._8PixelDispatchEnable = true, x.DispatchGRFStartRegisterForConstantSetupData0 = fs.grf_start;
     x.oMaskPresenttoRenderTarget = fs.sample_mask, x.DenormalMode = fs.denormals;
@@ -728,13 +767,18 @@ bool draw_or_op(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRow
     if (op) emit_hiz_state(b, s, *op);
     emit_vertex_fetch(b, s, s.vs->prog);
 
+#if GEN6_VERX10 == 75
     T3DSTATE_VF vf;
     vf.IndexedDrawCutIndexEnable = s.draw.indexed && s.ib_restart, vf.CutIndex = s.restart_index;
     put_cmd(b, vf);
+#endif
     if (s.draw.indexed) {
         if (!s.ib_size) return false;
         T3DSTATE_INDEX_BUFFER ib;
         ib.IndexFormat = s.ib_bytes / 2, ib.MOCS = kMocs;
+#if GEN6_VERX10 == 70 // all ones only (HwCaps::any_restart)
+        ib.CutIndexEnable = s.ib_restart;
+#endif
         ib.BufferStartingAddress = s.ib_addr, ib.BufferEndingAddress = s.ib_addr + s.ib_size - 1;
         put_cmd(b, ib);
     }
@@ -773,7 +817,7 @@ void threads(const Device& d, uint32_t* n) {
 } // namespace
 
 // emit_depth() has the flushes before the operation, flush and stall are commands of their own
-bool emit_hiz75(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* stencil, uint8_t value) {
+bool emit_hiz7(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* stencil, uint8_t value) {
     auto* s = gpu::make<DrawSetup>();
     if (!s) return false;
     const auto n = static_cast<uint32_t>(__builtin_ctz(depth.samples)); // the samples are part of the 8 x 4
@@ -797,6 +841,6 @@ bool emit_hiz75(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf
     return ok && !b.oom;
 }
 
-constexpr StateGen kState75 = {draw, end_of_pipe, timestamp, threads};
+constexpr StateGen kState7 = {draw, end_of_pipe, timestamp, threads};
 
-} // namespace fb::gen6
+} // namespace fb::gen6::GEN6_GEN

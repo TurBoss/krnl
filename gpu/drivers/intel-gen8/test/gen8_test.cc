@@ -982,6 +982,221 @@ void test_skl_edp() {
     if (g_card.errors != errors) printf("modeset: SKL eDP failed\n");
 }
 
+// ICL watermarks (vol 12 p.366-368), linear 1920 wide at 148.5 MHz, htotal 2200: 16 blocks per line; method 2 while
+// the allocation holds a line, else method 1 with its +1 block; 2, 6, 12 and 32 us, level 4 invalid
+void test_icl_wm() {
+    modes::ModeTiming m;
+    m.clock = 148500, m.htotal = 2200, m.hdisplay = 1920;
+    const uint16_t lat[8] = {20, 60, 120, 320, 0, 400, 400, 400};
+    const auto wm = [](uint32_t lines, uint32_t blocks) { return reg::kSklWmEnable | lines << 14 | blocks; };
+    SklWm w;
+    CHECK(icl_watermarks(lat, m, 992, w) && w.linetime == 119 && w.sagv);
+    CHECK(w.level[0] == wm(1, 17) && w.level[1] == wm(1, 17) && w.level[2] == wm(1, 17) && w.level[3] == wm(3, 49));
+    CHECK(!w.level[4] && !w.level[5] && !w.level[7]);
+    // 54 blocks with the 10 % margin exceed 50: level 3 ends, 12 us still cover SAGV's 10 us
+    CHECK(icl_watermarks(lat, m, 50, w) && w.level[2] == wm(1, 17) && !w.level[3] && w.sagv);
+    CHECK(!icl_watermarks(lat, m, 18, w)); // 17 blocks need 19 with the margin
+    // below one line: method 1, 2 us = 3.32 + 1 blocks, 5 with the extra block; 6 us needs 10
+    CHECK(icl_watermarks(lat, m, 10, w) && w.level[0] == wm(1, 5) && !w.level[1] && !w.sagv);
+}
+
+// What the firmware left on ICL: PG1-3 on, pipe A on DDI `port` from DPLL0, DDI A off; 652.8 MHz cdclk, 38.4 MHz
+// reference; memory latencies 0 (2 us), 4, 10 and 30 us
+struct IclFw {
+    Model m{true};
+    Device d;
+    IclFw(uint32_t port, uint32_t mode, std::vector<uint8_t> edid) {
+        namespace ddi = intel::ddi;
+        namespace combo = intel::combo;
+        g_card.regs.assign(g_card.regs.size(), 0);
+        d.chip = {0x8a52, Platform::kIcl, true, platform_info(Platform::kIcl).name};
+        d.info_hw = &platform_info(Platform::kIcl);
+        Model::at(reg::kPlaneCtl) = reg::kPlaneEnable | reg::kFmtXrgb8888Gen9;
+        Model::at(reg::kDdiFuncCtl) = reg::kDdiFuncEnable | port << reg::kDdiSelectShift | mode << reg::kDdiModeShift;
+        Model::at(reg::kPipeConf) = reg::kTransEnable | reg::kTransState;
+        Model::at(reg::kPwrWellCtl2) = 0x3f, Model::at(reg::kFuseStatus) = reg::icl_fuse_pg(1) | reg::icl_fuse_pg(2) | reg::icl_fuse_pg(3);
+        Model::at(reg::kPwrWellCtlDdi2) = 3u << 2 * port;
+        Model::at(reg::kDpclkaCfgcr0) = reg::dpclka_off(port ? 0 : 1);
+        Model::at(reg::icl_dpll_enable(0)) = combo::kPllEnable | combo::kPllLock | combo::kPllPowerEnable | combo::kPllPowerState;
+        Model::at(ddi::buf_ctl(port)) = ddi::kBufEnable | 1u << 16; // port reversal
+        for (uint32_t phy = 0; phy < 2; ++phy) Model::at(combo::phy_misc(phy)) = combo::kDeIoCompPwrDown;
+        Model::at(reg::kCdclkCtl) = 1304; // 652.8 MHz rounded to 653, less 1, in U10.1
+        Model::at(reg::kDssm) = 2u << 29;
+        m.lat_sets[0] = 4u << 8 | 10u << 16 | 30u << 24, m.lat_sets[1] = 0;
+        d.disp.port = port, d.disp.mode = mode, d.disp.edid.clear();
+        for (uint8_t b : edid) (void)d.disp.edid.push(b);
+        CHECK(modes::edid_parse(d.disp.edid.data(), d.disp.edid.size(), d.disp.info));
+        m.logging = true;
+    }
+    size_t at(uint32_t r, uint32_t mask, uint32_t v, size_t from = 0) const {
+        for (size_t i = from; i < m.log.size(); ++i)
+            if (m.log[i].first == r && (m.log[i].second & mask) == v) return i;
+        return m.log.size();
+    }
+};
+
+// ICL pipe A: the transcoder, data buffer, watermarks, combo PHY init and the port clock (vol 12 p.144-152)
+void check_icl_pipe(IclFw& f, const modes::ModeTiming& t, uint32_t trans, uint32_t dpll, const intel::combo::PllState& st) {
+    namespace ddi = intel::ddi;
+    namespace combo = intel::combo;
+    const uint32_t port = f.d.disp.port;
+    CHECK(Model::at(reg::kPipeSrc) == (uint32_t(t.hdisplay - 1) << 16 | (t.vdisplay - 1)));
+    CHECK(Model::at(reg::kHtotal + trans) == (uint32_t(t.htotal - 1) << 16 | (t.hdisplay - 1)));
+    CHECK((Model::at(reg::kPipeConf + trans) & (reg::kTransEnable | reg::kTransState)) == (reg::kTransEnable | reg::kTransState));
+    const uint16_t lat[8] = {20, 60, 120, 320, 0, 0, 0, 0};
+    SklWm wm;
+    CHECK(icl_watermarks(lat, t, 992, wm) && f.d.disp.lat_read && wm.level[3]);
+    for (uint32_t l = 0; l < 8; ++l) CHECK(Model::at(reg::kPlaneWm + l * 4) == wm.level[l]);
+    CHECK(Model::at(reg::kWmLinetime) == wm.linetime && !Model::at(reg::kPlaneWmTrans) && f.m.sagv == -1);
+    CHECK(Model::at(reg::kPlaneBufCfg) == 991u << 16 && Model::at(reg::kCurBufCfg) == (1023u << 16 | 992));
+    CHECK(f.at(reg::kDbufCtlS2, 0, 0) == f.m.log.size());
+    // PHY A, the comp master, then the port's PHY
+    for (uint32_t phy = 0; phy <= port; ++phy)
+        CHECK((Model::at(combo::base(phy) + combo::kCompDw0) & combo::kCompInit) && !(Model::at(combo::phy_misc(phy)) & combo::kDeIoCompPwrDown));
+    CHECK((Model::at(combo::base(0) + combo::kCompDw8) & combo::kIrefgen) && !(Model::at(combo::base(1) + combo::kCompDw8) & combo::kIrefgen));
+    CHECK(Model::at(reg::icl_dpll_cfgcr0(dpll)) == st.cfgcr0 && Model::at(reg::icl_dpll_cfgcr1(dpll)) == (st.cfgcr1 | combo::kCfgcr1Central8400));
+    CHECK((Model::at(reg::icl_dpll_enable(dpll)) & (combo::kPllEnable | combo::kPllPowerEnable)) == (combo::kPllEnable | combo::kPllPowerEnable));
+    const uint32_t clka = Model::at(reg::kDpclkaCfgcr0);
+    CHECK((clka >> 2 * port & 3) == dpll && !(clka & reg::dpclka_off(port)));
+    CHECK(Model::at(reg::kPwrWellCtlDdi2) >> 2 * port & 3);
+    // the clock select and the clock on in two writes, then IO power, before the transcoder
+    const size_t map = f.at(reg::kDpclkaCfgcr0, 3u << 2 * port | reg::dpclka_off(port), dpll << 2 * port | reg::dpclka_off(port));
+    const size_t clk_on = f.at(reg::kDpclkaCfgcr0, reg::dpclka_off(port), 0, map), io = f.at(reg::kPwrWellCtlDdi2, 2u << 2 * port, 2u << 2 * port);
+    const size_t func = f.at(ddi::kFuncCtl + trans, ddi::kFuncEnable, ddi::kFuncEnable);
+    CHECK(map < clk_on && clk_on < io && io < func && func < f.at(reg::kPipeConf + trans, reg::kTransEnable, reg::kTransEnable));
+    CHECK(f.d.disp.timing.clock == t.clock && f.d.disp.max_w == t.hdisplay);
+}
+
+// The levels of each lane of PHY `phy` from table row `e` (vol 12 p.335-339); 3 Tap Disable clear as in the tables
+void check_icl_levels(uint32_t phy, const intel::combo::BufTrans& e, uint32_t lanes_off) {
+    namespace combo = intel::combo;
+    const uint32_t b = combo::base(phy);
+    for (uint32_t ln = 0; ln < 4; ++ln) {
+        const uint32_t dw2 = Model::at(b + combo::tx_ln(ln) + 2 * 4), dw4 = Model::at(b + combo::tx_ln(ln) + 4 * 4);
+        CHECK((dw2 & (combo::kTxSwingUpper | 7u << combo::kTxSwingLowerShift | 0xff)) ==
+              ((e.dw2_swing_sel >> 3 ? combo::kTxSwingUpper : 0) | (e.dw2_swing_sel & 7u) << combo::kTxSwingLowerShift | 0x98));
+        CHECK((dw4 & 0x3ffff) == (uint32_t{e.dw4_post_cursor_1} << 12 | uint32_t{e.dw4_post_cursor_2} << 6 | e.dw4_cursor_coeff));
+        CHECK((Model::at(b + combo::tx_ln(ln) + 7 * 4) & combo::kTxNScalarMask) == uint32_t{e.dw7_n_scalar} << 24);
+    }
+    const uint32_t dw5 = Model::at(b + combo::kTxGrp + 5 * 4);
+    CHECK((dw5 & (combo::kTxTrainingEn | combo::kTxTap3Dis | 7u << combo::kTxScalingModeShift | 7u << combo::kTxRtermShift)) ==
+          (combo::kTxTrainingEn | 2u << combo::kTxScalingModeShift | 6u << combo::kTxRtermShift));
+    CHECK((Model::at(b + combo::kClDw10) >> 4 & 0xf) == lanes_off);
+}
+
+// ICL HDMI on DDI B: DPLL1 shared with DDI A when it runs the 148.5 MHz dividers, else the firmware's DPLL0 again,
+// reprogrammed; HDMI entry 6 (no VBT); then the buffer
+void test_icl_tmds(bool share) {
+    namespace ddi = intel::ddi;
+    namespace combo = intel::combo;
+    const uint32_t errors = g_card.errors;
+    IclFw f(1, reg::kDdiModeHdmi, make_edid_modes({k1080, k720, k1440}, true));
+    combo::PllState st;
+    CHECK(combo::wrpll(148500, 38400, false, st));
+    Model::at(reg::kDpclkaCfgcr0) = 1u << 0; // DDI A on DPLL1
+    Model::at(reg::icl_dpll_enable(1)) = Model::at(reg::icl_dpll_enable(0));
+    Model::at(reg::icl_dpll_cfgcr0(1)) = share ? st.cfgcr0 : st.cfgcr0 ^ 1, Model::at(reg::icl_dpll_cfgcr1(1)) = st.cfgcr1 | combo::kCfgcr1Central8400;
+    CHECK(ddi_max_clock(f.d) == 340000);
+    const modes::ModeTiming t = timing(k1080);
+    g_card.step = 10;
+    CHECK(ddi_modeset(f.d, t));
+    g_card.step = 0;
+    const uint32_t n = share ? 1 : 0;
+    check_icl_pipe(f, t, 0, n, st);
+    CHECK(f.at(reg::icl_dpll_cfgcr0(1), 0, 0) == f.m.log.size() && (Model::at(reg::icl_dpll_enable(1)) >> 31)); // DDI A's
+    CHECK(share == !(Model::at(reg::icl_dpll_enable(0)) & combo::kPllPowerEnable));                           // DPLL0 off
+    CHECK(f.at(reg::kPwrWellCtl2, 0, 0) == f.m.log.size()); // the wells were on
+    check_icl_levels(1, combo::kHdmi[combo::kHdmiDefault], 0);
+    CHECK(Model::at(ddi::kFuncCtl) == (ddi::kFuncEnable | 1u << 28 | ddi::kModeHdmi << 24 | 3u << 16));
+    const size_t trans_on = f.at(reg::kPipeConf, reg::kTransEnable, reg::kTransEnable);
+    const size_t swing = f.at(combo::base(1) + combo::tx_ln(0) + 2 * 4, 0, 0), lanes = f.at(combo::base(1) + combo::kClDw10, 0, 0);
+    const size_t buf_on = f.at(ddi::buf_ctl(1), ddi::kBufEnable, ddi::kBufEnable);
+    CHECK(trans_on < swing && swing < lanes && lanes < buf_on && buf_on < f.m.log.size());
+    CHECK((Model::at(ddi::buf_ctl(1)) & ~(1u << 7)) == (ddi::kBufEnable | 1u << 16));
+    if (g_card.errors != errors) printf("modeset: ICL HDMI %s failed\n", share ? "shared DPLL" : "own DPLL");
+}
+
+// ICL DP on DDI B: no EQ at 1.62 GHz, so 2 lanes at 2.7 GHz; the DP table by the sink's levels, lanes 2 and 3 down
+void test_icl_dp() {
+    namespace ddi = intel::ddi;
+    namespace combo = intel::combo;
+    const uint32_t errors = g_card.errors;
+    IclFw f(1, reg::kDdiModeDpSst, make_edid_modes({k1080, k720}, false));
+    DpSink& s = f.m.sinks.dp[0x64110] = dp_sink(0x12, 0x0a, 4, {});
+    s.want_vs = 1, s.fail_rate = 162000;
+    f.d.disp.aux = {0x64110, reg::kAuxSendGen9};
+    for (const auto& [a, v] : s.dpcd) f.d.disp.dpcd[a] = v;
+    CHECK(ddi_max_clock(f.d) == 270000 * 4 / 3);
+    const modes::ModeTiming t = timing(k1080);
+    g_card.step = 10;
+    CHECK(ddi_modeset(f.d, t));
+    g_card.step = 0;
+    combo::PllState st, low;
+    CHECK(combo::dp_pll(270000, 38400, false, st) && combo::dp_pll(162000, 38400, false, low));
+    check_icl_pipe(f, t, 0, 0, st);
+    CHECK(low.cfgcr1 != st.cfgcr1 && f.at(reg::icl_dpll_cfgcr1(0), 0x3fffc, low.cfgcr1) < f.at(reg::icl_dpll_cfgcr1(0), 0x3fffc, st.cfgcr1));
+    CHECK(s.trained && f.d.disp.link.rate == 270000 && f.d.disp.link.lanes == 2);
+    check_icl_levels(1, combo::kIclDp[combo::dp_level(1, 0)], 0xc);
+    CHECK(Model::at(ddi::kFuncCtl) == (ddi::kFuncEnable | 1u << 28 | ddi::kModeDpSst << 24 | 3u << 16 | ddi::port_width(2)));
+    CHECK((Model::at(ddi::buf_ctl(1)) & (ddi::kBufEnable | 1u << 16 | 7u << 1)) == (ddi::kBufEnable | 1u << 16 | ddi::port_width(2)));
+    // pattern 1, the levels and lanes, the buffer; normal before TRANS_CLK_SEL (vol 12 p.145-146 steps 7a-7k)
+    const size_t tp = f.at(ddi::dp_tp_ctl(1), ddi::kTpEnable | ddi::kTpPatMask, ddi::kTpEnable | ddi::kTpPat1);
+    const size_t swing = f.at(combo::base(1) + combo::tx_ln(0) + 2 * 4, 0, 0, tp), buf_on = f.at(ddi::buf_ctl(1), ddi::kBufEnable, ddi::kBufEnable, tp);
+    const size_t normal = f.at(ddi::dp_tp_ctl(1), ddi::kTpPatMask, ddi::kTpNormal);
+    CHECK(tp < swing && swing < buf_on && buf_on < normal && normal < f.at(ddi::trans_clk_sel(0), ~0u, ddi::trans_clk(1)));
+    CHECK((Model::at(ddi::dp_tp_ctl(1)) & ddi::kTpPatMask) == ddi::kTpNormal);
+    // AUX IO power with the PHY's AUX lane (vol 12 p.361)
+    CHECK(icl_aux_power_on(f.d, 1) && (Model::at(reg::kPwrWellCtlAux2) & 0xc) == 0xc && (Model::at(combo::base(1) + combo::kClDw12) & 1));
+    if (g_card.errors != errors) printf("modeset: ICL DP failed\n");
+}
+
+// ICL eDP on DDI A from pipe A and transcoder EDP: PG1 only, x4 without a lane capability bit (and none kept),
+// 1.62 GHz fails, so 2 lanes at 2.7 GHz from DPLL0; T12 from PP_CONTROL
+void test_icl_edp() {
+    namespace ddi = intel::ddi;
+    namespace combo = intel::combo;
+    const uint32_t errors = g_card.errors;
+    IclFw f(0, reg::kDdiModeDpSst, make_edid_modes({k1080, k720}, false));
+    Model::at(reg::kDdiFuncCtl) = 0, Model::at(reg::kPipeConf) = 0;
+    Model::at(reg::kDdiFuncCtlEdp) = reg::kDdiFuncEnable | reg::kDdiModeDpSst << reg::kDdiModeShift | ddi::port_width(4);
+    Model::at(reg::kPipeConf + reg::kTransEdp) = reg::kTransEnable | reg::kTransState;
+    Model::at(reg::kPwrWellCtl2) = 3, Model::at(reg::kFuseStatus) = reg::icl_fuse_pg(1);
+    Model::at(ddi::buf_ctl(0)) = ddi::kBufEnable | ddi::kBufLaneCapA;
+    edp_panel();
+    Model::at(reg::kPpDivisor) = 0, Model::at(reg::kPpControl) |= 6u << reg::kPpCycleShift;
+    DpSink& s = f.m.sinks.dp[0x64010] = dp_sink(0x12, 0x0a, 4, {});
+    s.want_vs = 1, s.fail_rate = 162000;
+    f.d.disp.trans = reg::kTransEdp, f.d.disp.aux = {0x64010, reg::kAuxSendGen9};
+    for (const auto& [a, v] : s.dpcd) f.d.disp.dpcd[a] = v;
+    CHECK(ddi_max_clock(f.d) == 270000 * 4 / 3);
+    const modes::ModeTiming t = timing(k1080);
+    g_card.step = 10;
+    CHECK(ddi_modeset(f.d, t));
+    g_card.step = 0;
+    combo::PllState st;
+    CHECK(combo::dp_pll(270000, 38400, false, st));
+    check_icl_pipe(f, t, reg::kTransEdp, 0, st);
+    check_edp_panel(f);
+    CHECK(s.trained && f.d.disp.link.rate == 270000 && f.d.disp.link.lanes == 2);
+    CHECK((Model::at(reg::kPwrWellCtl2) & (reg::icl_pw_req(2) | reg::icl_pw_req(3) | reg::icl_pw_req(4))) == 0);
+    CHECK(!(Model::at(ddi::buf_ctl(0)) & ddi::kBufLaneCapA) && (Model::at(reg::kPpControl) >> reg::kPpCycleShift & 0x1f) == 6);
+    CHECK(Model::at(reg::kDdiFuncCtlEdp) == (ddi::kFuncEnable | ddi::kModeDpSst << 24 | 3u << 16 | ddi::port_width(2)));
+    check_icl_levels(0, combo::kIclDp[combo::dp_level(1, 0)], 0xc);
+    CHECK(f.at(ddi::dp_tp_ctl(0), ddi::kTpPatMask, ddi::kTpNormal) < f.at(reg::kPipeConf + reg::kTransEdp, reg::kTransEnable, reg::kTransEnable));
+    if (g_card.errors != errors) printf("modeset: ICL eDP failed\n");
+}
+
+// ICL pipe C: PG4 and DBUF_S2, its plane in the second slice (vol 12 p.215-217, p.270-271)
+void test_icl_pipe_c() {
+    const uint32_t errors = g_card.errors;
+    IclFw f(1, reg::kDdiModeHdmi, make_edid_modes({k1080}, true));
+    f.d.disp.index = 2, f.d.disp.pipe = 2 * reg::kPipeStride;
+    uint32_t buf = 0, cur = 0, alloc = 0;
+    CHECK(icl_power_on(f.d) && (Model::at(reg::kPwrWellCtl2) & 0xc0) == 0xc0 && (Model::at(reg::kDbufCtlS2) & reg::kDbufState));
+    CHECK(icl_ddb(f.d, true, buf, cur, alloc) && alloc == 992 && buf == (2015u << 16 | 1024) && cur == (2047u << 16 | 2016));
+    if (g_card.errors != errors) printf("modeset: ICL pipe C failed\n");
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     test_ids();
@@ -1002,6 +1217,12 @@ int main() {
     test_skl_dp();
     test_bdw_edp();
     test_skl_edp();
+    test_icl_wm();
+    test_icl_tmds(true);
+    test_icl_tmds(false);
+    test_icl_dp();
+    test_icl_edp();
+    test_icl_pipe_c();
     test_gpu(Platform::kBdw, 0x1616);
     test_gpu(Platform::kChv, 0x22b0);
     test_gpu(Platform::kSkl, 0x1912);

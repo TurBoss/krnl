@@ -16,10 +16,12 @@ struct ComputeThreads {
     uint32_t items = 0, n = 0; // invocations and threads of a workgroup
     uint32_t ids = 0;          // GRFs of local ids per set of a thread, all of them
     uint32_t regs = 0;         // and of the whole payload
-    bool init(const ComputeSetup& s) {
+    uint32_t copies = 1;       // of the push constants: 1 for all threads, or one before the ids of each (Gfx7.0)
+    bool init(const ComputeSetup& s, bool cross_thread = true) {
         const eu::Program& p = s.cs->prog;
         items = s.local_size[0] * s.local_size[1] * s.local_size[2], n = (items + p.simd * p.sets - 1) / (p.simd * p.sets);
-        ids = static_cast<uint32_t>(__builtin_popcount(p.local_ids)) * p.sets, regs = p.push_regs + ids * n;
+        ids = static_cast<uint32_t>(__builtin_popcount(p.local_ids)) * p.sets, copies = cross_thread ? 1 : n;
+        regs = p.push_regs * copies + ids * n;
         return items && n <= eu::kMaxCsThreads;
     }
     uint32_t last_mask(uint32_t simd) const { return (1u << (items % simd ? items % simd : simd)) - 1; } // of the last thread
@@ -42,21 +44,27 @@ template <class Hw> bool compute_surfaces(Batch& b, const ComputeSetup& s, Stage
     return stage_surfaces<Hw>(b, nullptr, 0, s.stage, p, null_ss, st);
 }
 
-// Push constants of all threads, then the local invocation ids of each, set after set
+// Push constants of all threads, then the local invocation ids of each, set after set. With ComputeThreads::copies, each
+// thread has its push constants in front of its ids.
 template <class Copy>
 bool compute_payload(Batch& b, const ComputeSetup& s, const ComputeThreads& t, uint32_t& out, bool& copied, Copy&& copy) {
     const eu::Program& p = s.cs->prog;
     uint32_t* q = nullptr;
     if (t.regs) out = b.alloc((t.regs * 32 + kCurbeAlign - 1) & ~(kCurbeAlign - 1), kCurbeAlign, &q);
     if (b.oom) return false;
-    push_data(b, p, s.stage, {reinterpret_cast<const uint8_t*>(s.stage.driver), 0, sizeof(s.stage.driver)}, out, copied, copy);
-    if (s.indirect)
-        for (uint32_t k = 0; k < p.push.size(); ++k)
-            for (uint32_t c = 0; c < 3 && p.push[k].binding == eu::kDriverCb && !p.push[k].vec4; ++c)
-                copy(b, out + 16 * k + 4 * c, s.indirect + 4 * c), copied = true;
+    const uint32_t stride = t.copies > 1 ? (p.push_regs + t.ids) * 32 : 0; // bytes from one copy to the next
+    for (uint32_t c = 0; c < t.copies; ++c) {
+        const uint32_t at = out + c * stride;
+        push_data(b, p, s.stage, {reinterpret_cast<const uint8_t*>(s.stage.driver), 0, sizeof(s.stage.driver)}, at, copied, copy);
+        if (s.indirect)
+            for (uint32_t k = 0; k < p.push.size(); ++k)
+                for (uint32_t x = 0; x < 3 && p.push[k].binding == eu::kDriverCb && !p.push[k].vec4; ++x)
+                    copy(b, at + 16 * k + 4 * x, s.indirect + 4 * x), copied = true;
+    }
     const uint32_t* size = s.local_size;
     uint32_t at = out / 4 + p.push_regs * 8;
-    for (uint32_t i = 0; t.ids && i < t.n * p.sets; ++i)
+    for (uint32_t i = 0; t.ids && i < t.n * p.sets; ++i) {
+        if (stride && i && !(i % p.sets)) at += p.push_regs * 8; // the next thread's constants
         for (uint32_t k = 0; k < 3; ++k) {
             if (!(p.local_ids >> k & 1)) continue;
             for (uint32_t l = 0; l < p.simd; ++l) {
@@ -67,6 +75,7 @@ bool compute_payload(Batch& b, const ComputeSetup& s, const ComputeThreads& t, u
             }
             at += 8;
         }
+    }
     return !b.oom;
 }
 

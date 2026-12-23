@@ -9,7 +9,6 @@
 //   drivers/gpu/drm/i915/gt/intel_mocs.c:382 mtl_mocs_table
 //   drivers/gpu/drm/i915/gt/intel_mocs.c:462 get_mocs_settings
 //   drivers/gpu/drm/i915/gt/intel_gtt.c:521 xelpg_setup_private_ppat
-//   drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c:462 _icl_combo_phy_trans_hdmi
 //   drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c:555 _dg1_combo_phy_trans_dp_rbr_hbr
 //   drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c:574 _dg1_combo_phy_trans_dp_hbr2_hbr3
 //   drivers/gpu/drm/i915/display/intel_cx0_phy.c:812 mtl_c10_dp_tables
@@ -102,9 +101,6 @@
 //   drivers/gpu/drm/i915/display/intel_snps_hdmi_pll.c:302 c10_curve_0
 //   drivers/gpu/drm/i915/display/intel_snps_hdmi_pll.c:307 c10_curve_1
 //   drivers/gpu/drm/i915/display/intel_snps_hdmi_pll.c:315 c10_curve_2
-//   drivers/gpu/drm/i915/display/intel_dpll_mgr.c:2646 icl_dp_combo_pll_24MHz_values
-//   drivers/gpu/drm/i915/display/intel_dpll_mgr.c:2675 icl_dp_combo_pll_19_2MHz_values
-//   drivers/gpu/drm/i915/display/intel_combo_phy.c:34 icl_procmon_values
 //   drivers/gpu/drm/i915/gt/intel_lrc.c:227 gen12_xcs_offsets
 //   drivers/gpu/drm/i915/gt/intel_lrc.c:455 gen12_rcs_offsets
 //   drivers/gpu/drm/i915/gt/intel_lrc.c:259 dg2_xcs_offsets
@@ -115,12 +111,10 @@
 //   drivers/gpu/drm/i915/gt/intel_gt_regs.h, intel_engine_regs.h, intel_gpu_commands.h: register and command macros
 // Regenerate with gpu/drivers/intel-xe/gen/xegen.cc; do not edit.
 //
-// Copyright © 2006-2016 Intel Corporation
 // Copyright © 2006-2017 Intel Corporation
 // Copyright © 2013 Intel Corporation
 // Copyright © 2014 Intel Corporation
 // Copyright © 2015 Intel Corporation
-// Copyright © 2018 Intel Corporation
 // Copyright © 2020 Intel Corporation
 // Copyright © 2021 Intel Corporation
 // Copyright © 2023 Intel Corporation
@@ -149,6 +143,8 @@
 
 #include <stdint.h>
 
+#include "drivers/intel-common/combo_phy.h"
+
 namespace fb::xe::tables {
 
 inline constexpr uint32_t kFwRender = 1u << 0, kFwGt = 1u << 1, kFwVdbox0 = 1u << 2, kFwVdbox2 = 1u << 3,
@@ -157,10 +153,8 @@ inline constexpr uint32_t kFwRender = 1u << 0, kFwGt = 1u << 1, kFwVdbox0 = 1u <
 struct FwRange { uint32_t start, end, domains; };
 struct MmioRange { uint32_t start, end; };
 struct MocsEntry { uint32_t index, control, l3cc; };
-struct ComboBufTrans { uint8_t dw2_swing_sel, dw7_n_scalar, dw4_cursor_coeff, dw4_post_cursor_2, dw4_post_cursor_1; };
+using ComboBufTrans = intel::combo::BufTrans; // HDMI levels, procmon and DP PLL values: intel::combo
 struct CdclkVals { uint32_t refclk, cdclk; uint32_t divider, ratio; };
-struct ComboPll { uint32_t clock, dco_integer, dco_fraction, pdiv, kdiv, qdiv_mode, qdiv_ratio; };
-struct Procmon { uint32_t dw1, dw9, dw10; };
 struct C10Pll { uint32_t clock; uint8_t tx, cmn, pll[20]; };
 struct C20Pll { uint32_t clock; uint16_t tx[3], cmn[4]; bool mpllb; uint16_t mpll[11]; };
 struct CdclkSquash { uint32_t refclk, cdclk, ratio; uint16_t waveform; };
@@ -287,19 +281,6 @@ inline constexpr uint32_t kMtlMocsEntries = 16, kMtlMocsUc = 9, kMtlMocsUnused =
 
 // MTL PAT entries 0.. (xelpg_setup_private_ppat); the rest stay at the hardware default.
 inline constexpr uint32_t kMtlPat[] = {0x00, 0x04, 0x0c, 0x02, 0x03};
-
-// Combo PHY HDMI levels, used by DG1 (_icl_combo_phy_trans_hdmi).
-inline constexpr ComboBufTrans kHdmiTrans[] = {
-    {0x0a, 0x60, 0x3f, 0x00, 0x00},
-    {0x0b, 0x73, 0x36, 0x00, 0x09},
-    {0x06, 0x7f, 0x31, 0x00, 0x0e},
-    {0x0b, 0x73, 0x3f, 0x00, 0x00},
-    {0x06, 0x7f, 0x37, 0x00, 0x08},
-    {0x06, 0x7f, 0x3f, 0x00, 0x00},
-    {0x06, 0x7f, 0x35, 0x00, 0x0a},
-};
-
-inline constexpr uint32_t kHdmiTransDefault = 6; // hdmi_default_entry
 
 // DG1 DP levels up to HBR (_dg1_combo_phy_trans_dp_rbr_hbr).
 inline constexpr ComboBufTrans kDpTransRbrHbr[] = {
@@ -530,39 +511,6 @@ inline constexpr uint64_t kC10Curve1[2][8] = {
 inline constexpr uint64_t kC10Curve2[2][8] = {
     {2415790000ull, 3136460000ull, 2581990000ull, 3222670000ull, 2529330000ull, 3042020000ull, 2336970000ull, 3191460000ull},
     {4808390000ull, 5994250000ull, 4832730000ull, 6193730000ull, 4737700000ull, 6428750000ull, 4779200000ull, 6479340000ull},
-};
-
-// DP link rates for the combo PLL (icl_dp_combo_pll_24MHz_values), register field values.
-inline constexpr ComboPll kDpComboPll24[] = {
-    {540000, 0x151, 0x4000, 2, 1, 0, 0},
-    {270000, 0x151, 0x4000, 2, 2, 0, 0},
-    {162000, 0x151, 0x4000, 4, 2, 0, 0},
-    {324000, 0x151, 0x4000, 4, 1, 0, 0},
-    {216000, 0x168, 0x0, 1, 2, 1, 2},
-    {432000, 0x168, 0x0, 1, 2, 0, 0},
-    {648000, 0x195, 0x0, 2, 1, 0, 0},
-    {810000, 0x151, 0x4000, 1, 1, 0, 0},
-};
-
-// DP link rates for the combo PLL (icl_dp_combo_pll_19_2MHz_values), register field values.
-inline constexpr ComboPll kDpComboPll192[] = {
-    {540000, 0x1a5, 0x7000, 2, 1, 0, 0},
-    {270000, 0x1a5, 0x7000, 2, 2, 0, 0},
-    {162000, 0x1a5, 0x7000, 4, 2, 0, 0},
-    {324000, 0x1a5, 0x7000, 4, 1, 0, 0},
-    {216000, 0x1c2, 0x0, 1, 2, 1, 2},
-    {432000, 0x1c2, 0x0, 1, 2, 0, 0},
-    {648000, 0x1fa, 0x2000, 2, 1, 0, 0},
-    {810000, 0x1a5, 0x7000, 1, 1, 0, 0},
-};
-
-// Combo PHY procmon reference values {dw1, dw9, dw10} by PROCMON_* index (icl_procmon_values).
-inline constexpr Procmon kProcmon[] = {
-    {0x00000000, 0x62ab67bb, 0x51914f96}, // PROCMON_0_85V_DOT_0
-    {0x00000000, 0x86e172c7, 0x77ca5eab}, // PROCMON_0_95V_DOT_0
-    {0x00000000, 0x93f87fe1, 0x8ae871c5}, // PROCMON_0_95V_DOT_1
-    {0x00000000, 0x98fa82dd, 0x89e46dc1}, // PROCMON_1_05V_DOT_0
-    {0x00440000, 0x9a00ab25, 0x8ae38ff1}, // PROCMON_1_05V_DOT_1
 };
 
 // Gen12 xCS context image layout bytes for set_offsets() (gen12_xcs_offsets).

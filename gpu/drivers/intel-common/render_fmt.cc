@@ -136,7 +136,7 @@ const FmtMap& map(PipeFmt f) { return kMap[f < PipeFmt::kCount ? static_cast<uin
 uint32_t fmt_tex(PipeFmt f) { return map(f).tex; }
 
 // gather4 of 32 bit RG formats cannot select green: the format for ld messages has it in blue (crocus_state.c), and in alpha.
-// Its ones are floats.
+// Its ones are floats. Ivy Bridge surfaces have no channel selects, there the programs ask for blue (CgOptions::kGatherBlue).
 bool gather_surface(HwSurf& s) {
     if (s.format != kR32G32Float && s.format != kR32G32Sint && s.format != kR32G32Uint) return false;
     s.format = kR32G32FloatLd;
