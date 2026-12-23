@@ -2508,6 +2508,7 @@ bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write) {
         }
         if (!resident) {
             const PageFault res = fault_user_page(t, page_va, for_write, false);
+            if (swap_copy_missed(t, page_va, res)) return false;
             if (res == PageFault::kNoPage && begin_exit(process_of(t), kExitNoMemory, abi::kSigKill)) log_process("no free page: killing task #", 0, *t);
             if (res != PageFault::kResolved) return false;
             ++process_of(t).page_changes;

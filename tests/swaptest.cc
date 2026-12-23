@@ -6,6 +6,7 @@
 #include "common/ring_client.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"
+#include "libc/poll.h"
 #include <stdint.h>
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -55,6 +56,77 @@ bool create_swapfile(const char* path, size_t bytes) {
     }
     close(fd);
     return true;
+}
+
+uint64_t swapped_in() {
+    char info[1024];
+    return read_proc("/proc/meminfo", info, sizeof(info)) ? parse_kv(info, "swap_in=") : 0;
+}
+
+// The kernel copies from and to pages that may be on the disk: buffers, paths, structures and ranges of many pages.
+bool kernel_copies(uint32_t* buf, size_t pages, const char* path) {
+    int ends[2];
+    if (pipe(ends) != 0) return false;
+    const auto refill = [&](size_t p) {
+        uint32_t* const pg = buf + p * 1024u;
+        memset(pg, 0, 4096);
+        pg[0] = static_cast<uint32_t>(p ^ 0xA5A55A5Au);
+        pg[511] = static_cast<uint32_t>((p * 2654435761u) ^ 0x13579BDFu);
+        pg[1023] = static_cast<uint32_t>(~p);
+    };
+    static uint32_t page[1024];
+    const auto write_page = [&](size_t p) {
+        return write(ends[1], buf + p * 1024u, 4096) == 4096 && read(ends[0], page, 4096) == 4096 && page[0] == static_cast<uint32_t>(p ^ 0xA5A55A5Au);
+    };
+    const auto read_page = [&](size_t p) {
+        for (uint32_t i = 0; i < 1024u; ++i) page[i] = static_cast<uint32_t>(p) + i;
+        const bool ok = write(ends[1], page, 4096) == 4096 && read(ends[0], buf + p * 1024u, 4096) == 4096 && memcmp(buf + p * 1024u, page, 4096) == 0;
+        refill(p);
+        return ok;
+    };
+    const auto poll_page = [&](size_t p) {
+        auto* const fds = reinterpret_cast<pollfd*>(buf + p * 1024u + 1020u);
+        const uint32_t next = buf[(p + 1u) * 1024u];
+        fds[0] = {ends[1], POLLOUT, 0};
+        const int n = poll(fds, 1, 0);
+        const bool ok = n == 1 && fds[0].revents == POLLOUT && buf[(p + 1u) * 1024u] == next;
+        refill(p);
+        return ok;
+    };
+    const auto zero_range = [&](size_t p) {
+        constexpr size_t kPages = 40;
+        if (p + kPages > pages) return true;
+        const int fd = open("/dev/zero", O_RDONLY);
+        const bool ok = fd >= 0 && read(fd, buf + p * 1024u, kPages * 4096u) == static_cast<ssize_t>(kPages * 4096u);
+        close(fd);
+        bool zero = true;
+        for (size_t i = 0; i < kPages; ++i) {
+            for (size_t w = 0; w < 1024u; ++w) zero = zero && buf[(p + i) * 1024u + w] == 0;
+            refill(p + i);
+        }
+        return ok && zero;
+    };
+    const auto path_page = [&](size_t p) { // the names were written before the page went out
+        const int fd = open(reinterpret_cast<const char*>(buf + p * 1024u + 600u), O_RDONLY);
+        close(fd);
+        return fd >= 0;
+    };
+    const auto run = [&](const char* what, size_t step, auto fn) {
+        const uint64_t before = swapped_in();
+        for (size_t p = 0; p + 1u < pages; p += step) {
+            errno = 0;
+            if (fn(p)) continue;
+            fprintf(stderr, "swaptest: FAIL %s, page %zu (errno=%d)\n", what, p, errno);
+            return false;
+        }
+        printf("swaptest: %s: %llu pages came in\n", what, static_cast<unsigned long long>(swapped_in() - before));
+        return true;
+    };
+    for (size_t p = 0; p < pages; p += 7u) strncpy(reinterpret_cast<char*>(buf + p * 1024u + 600u), path, 1600);
+    const bool ok = run("path", 7, path_page) && run("write()", 5, write_page) && run("read()", 5, [&](size_t p) { return p + 2u >= pages || read_page(p + 2u); }) && run("poll()", 11, poll_page) &&
+                    run("read() of 40 pages", 97, zero_range);
+    close(ends[0]), close(ends[1]);
+    return ok;
 }
 
 } // namespace
@@ -162,6 +234,8 @@ extern "C" int main(int argc, char** argv) {
                static_cast<unsigned long long>(parse_kv(info, "swap_out=")),
                static_cast<unsigned long long>(parse_kv(info, "swap_in=")));
     }
+
+    if (!kernel_copies(buf, target_pages, path)) return 1;
 
     // Fork test with potentially swapped pages.
     const pid_t pid = fork();

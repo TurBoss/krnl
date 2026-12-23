@@ -166,6 +166,20 @@ or a process below 1 MiB makes them, or there is swap space: so the program
 that uses up the memory is the one that ends, not a server that needs its next
 page then. `tests/oomtest.cc` checks this. It is a margin, not accounting.
 
+**Calls and swapping.** The kernel holds its lock in a copy from or to a
+program and cannot wait for the disk there. `swap_await_operands()` brings in
+the pages of a call before it starts, or makes room for new ones: the task
+waits with the call still in its ring and makes it again (`kSigReturn` never
+waits). Exact are the buffer (`addr`, `len`) and the arguments of a spawn; any
+other operand may be the address of a structure or a path, so a swapped-out
+page it points to comes in as well. Until the next call these pages and the
+ring are not swapped out. A copy that still finds a page missing, through a
+pointer in a structure, fails the call and `swap_repeat_call()` repeats it. If
+the page cannot be read, the call ends with `kErrIo`. While there is swap space
+one `read()` or `write()` moves at most 256 KiB, and `fork()` waits for pages
+instead of failing. `tests/swaptest.cc` checks this; it needs a machine with
+little memory (56 MiB) to swap at all.
+
 ## Physical memory (`kern::Pmm`)
 
 - Order-0: one magazine (32 pages) per CPU in front of a bitmap. The magazines
@@ -242,17 +256,14 @@ GRUB passes the option on: `chainloader /BOOTX64.EFI efi=take`.
 3. **Range unmap in the HAL** (`aspace_unmap_range`) that skips absent
    page-table levels and frees empty PT pages, instead of one
    `aspace_query_page` per page.
-4. **Copies by the kernel from and to swapped-out pages**: they cannot wait
-   for the disk, so `write()` from such a buffer fails with `EPERM`. The pages
-   have to come in before the call starts.
-5. **PMM**: a free-run summary (one bit per bitmap word) or a buddy allocator
+4. **PMM**: a free-run summary (one bit per bitmap word) or a buddy allocator
    for contiguous requests once DMA and metadata pressure grows. Kernel
    metadata arrays should not need physically contiguous memory: a
    page-vector or a small slab for `Vma`/`ShmObject`-sized records.
-6. **SHM mappings in the VA index**: keep mapped SHM ranges sorted by VA (or
+5. **SHM mappings in the VA index**: keep mapped SHM ranges sorted by VA (or
    as a VMA kind), so the free-range search skips them by bisection instead
    of a linear scan over the process's SHM references.
-7. **Server cache eviction**: release cached client SHM mappings when the
+6. **Server cache eviction**: release cached client SHM mappings when the
    client closes or exits (as gpu-srv does by pid), so long-running servers
    do not pin every object a client ever passed.
 

@@ -511,6 +511,10 @@ int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, 
     } else {
         res = dispatch_sqe(t, sqe, should_resched);
     }
+    if (swap_repeat_call(t, res)) {
+        *should_resched = *retry_in_place = true;
+        return abi::kErrAgain;
+    }
     // The call is over; others may come between its repetitions.
     if ((t->links.count | t->links.asked) != 0 && res != abi::kErrAgain && takes_path(sqe.opcode)) t->links.release();
 
@@ -893,6 +897,11 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         while (k_ring->sq_head != sq_tail_snap && processed < abi::kRingCapacity && !should_resched &&
                static_cast<uint32_t>(k_ring->cq_tail - k_ring->cq_head) < abi::kRingCapacity) {
             const uint32_t avail = static_cast<uint32_t>(sq_tail_snap - k_ring->sq_head);
+            abi::Sqe sqe = k_ring->sq[k_ring->sq_head & abi::kRingMask];
+            if (swap_await_operands(t, ring_user_addr, sqe)) {
+                should_resched = true;
+                break;
+            }
             // Skip speculative copies for Reply+Recv and other unlinked SQEs.
             // The batch parser still validates the private snapshot below.
             if (t->batch_ready ||
@@ -937,7 +946,6 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 }
                 if (t->pinned_ring_ptr != k_ring) break;
             }
-            const abi::Sqe sqe = k_ring->sq[k_ring->sq_head & abi::kRingMask];
             ++k_ring->sq_head;
             const uint32_t sq_head_after = k_ring->sq_head;
             const uint32_t cq_tail_before = k_ring->cq_tail;
@@ -957,9 +965,15 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
 
             if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kExec) {
                 hal::Word exec_arg = 0;
-                const int32_t eres = handle_exec(t, sqe, &exec_arg);
+                int32_t eres = handle_exec(t, sqe, &exec_arg);
                 if (eres == abi::kErrOk) {
                     return static_cast<intptr_t>(exec_arg);
+                }
+                if (swap_repeat_call(t, eres)) {
+                    const uint32_t prev_sq_head = sq_head_after - 1u;
+                    copy_to_user(ring_user_addr + offsetof(abi::IoRing, sq_head), &prev_sq_head, sizeof(prev_sq_head));
+                    should_resched = true;
+                    break;
                 }
                 if (t->pinned_ring_ptr != k_ring) {
                     const abi::Cqe cqe{.user_data = sqe.user_data, .result = eres, .flags = 0};
@@ -982,6 +996,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
             if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kFork) {
                 res = handle_fork(t, ring_user_addr, &forked_child);
                 fork_cq_idx = cq_tail_before & abi::kRingMask;
+                if (res == abi::kErrNoMem && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
             } else {
                 res = dispatch_linked_sqe(t, sqe, &should_resched, &retry_in_place);
             }
@@ -1053,6 +1068,11 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
 
     for (uint32_t i = 0; i < pending && !should_resched &&
          static_cast<uint32_t>(ring.cq_tail - ring.cq_head) + processed < abi::kRingCapacity; ++i) {
+        abi::Sqe& sqe = ring.sq[i];
+        if (swap_await_operands(t, ring_user_addr, sqe)) {
+            should_resched = true;
+            break;
+        }
         if (pending - i >= 2u || t->batch_ready) {
             uint32_t bn = 0;
             int32_t bres[Task::kMaxIpcBatch];
@@ -1068,7 +1088,6 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 continue;
             }
         }
-        const abi::Sqe& sqe = ring.sq[i];
 
         if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kSigReturn) {
             if (!t->in_signal) {
@@ -1086,9 +1105,13 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
 
         if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kExec) {
             hal::Word exec_arg = 0;
-            const int32_t eres = handle_exec(t, sqe, &exec_arg);
+            int32_t eres = handle_exec(t, sqe, &exec_arg);
             if (eres == abi::kErrOk) {
                 return static_cast<intptr_t>(exec_arg);
+            }
+            if (swap_repeat_call(t, eres)) {
+                should_resched = true;
+                break;
             }
             ring.cq[processed++] = abi::Cqe{.user_data = sqe.user_data, .result = eres, .flags = 0};
             continue;
@@ -1099,6 +1122,7 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
         if (static_cast<abi::OpCode>(sqe.opcode) == abi::OpCode::kFork) {
             res = handle_fork(t, ring_user_addr, &forked_child);
             fork_local_idx = processed;
+            if (res == abi::kErrNoMem && swap_wait_for_memory(t)) retry_in_place = should_resched = true;
         } else {
             res = dispatch_linked_sqe(t, sqe, &should_resched, &retry_in_place);
         }

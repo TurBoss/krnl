@@ -571,6 +571,10 @@ struct PathLinks {
     }
 };
 
+// Why a copy between the kernel and a program failed while there is swap space: the page is on the disk, there was no
+// free page, or the page could not be read.
+enum class CopyMiss : uint8_t { kNone, kSwappedOut, kNoPage, kLost };
+
 struct Task {
     hal::TaskContext ctx;
     uint32_t slot;           // index in g_tasks
@@ -655,6 +659,7 @@ struct Task {
     hal::VirtAddr raced_page;
     hal::VirtAddr swap_wait_va;
     bool swap_wait_err;
+    CopyMiss copy_miss;    // of the current call, at swap_wait_va
     bool exiting;          // leader of a process that ends once no CPU runs one of its threads
     bool ending;           // never runs user code again
     uint32_t id_next; // slot + 1 of the next task in the id hash
@@ -1561,6 +1566,11 @@ bool fault_user_range(Task* t, hal::VirtAddr va, size_t len, bool for_write);
 int32_t handle_swap(Task* t, const abi::Sqe& sqe, bool* should_resched);
 bool swap_begin_fault_in(Task* t, hal::VirtAddr page_va);
 bool swap_wait_reclaim(Task* t);
+bool swap_await_operands(Task* t, hal::VirtAddr ring, abi::Sqe& sqe);
+bool swap_copy_missed(Task* t, hal::VirtAddr page_va, PageFault why);
+bool swap_repeat_call(Task* t, int32_t& result);
+void swap_leave_call();
+bool swap_wait_for_memory(Task* t);
 bool swap_should_throttle(const Task* t);
 bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner);
 void swap_on_service_close(uint32_t svc_idx);

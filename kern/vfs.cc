@@ -341,7 +341,7 @@ int32_t copy_user_path(hal::VirtAddr uaddr, uint32_t ulen, kern::String& out) {
     if (!out.reserve(ulen)) {
         return abi::kErrNoMem;
     }
-    if (!g_hal->copy_from_user(out.data(), uaddr, ulen)) {
+    if (!copy_from_user(out.data(), uaddr, ulen)) {
         return abi::kErrPerm;
     }
     out.set_size(ulen);

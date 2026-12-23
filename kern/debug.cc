@@ -433,6 +433,7 @@ void on_user_fault(hal::Word cause, hal::VirtAddr pc, hal::VirtAddr fault_addr) 
         schedule_next();
         return;
     }
+    swap_leave_call();
     const uint32_t page_sz = g_boot->page_size;
     const hal::VirtAddr page_va = fault_addr & ~static_cast<hal::VirtAddr>(page_sz - 1);
     const bool prev_swap_err = t->swap_wait_err;

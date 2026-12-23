@@ -12,6 +12,7 @@ constexpr uint64_t kSwapWaitFault   = 1u;
 constexpr uint64_t kSwapWaitOff     = 2u;
 constexpr uint64_t kSwapWaitReclaim = 3u;
 constexpr size_t   kSwapEmergencyReserve = 32u;
+constexpr uint32_t kMaxCopy = 1u << 18; // of one read or write while there is swap space
 constexpr uint32_t kMaxSwapSlots  = 1u << 20; // up to 4 GiB (4 KiB pages) or 8 GiB (8 KiB pages)
 
 struct SwapArea {
@@ -53,6 +54,11 @@ struct SwapArea {
     size_t scan_vma = 0;
     hal::VirtAddr scan_va = 0;
 
+    // The call that runs: its process, ring and operands stay in memory.
+    uint32_t call_slot = kNoTask;
+    hal::VirtAddr call_ring = 0;
+    abi::Sqe call{};
+
     // swapoff waiter completion state.
     uint32_t swapoff_waiter_slot = kNoTask;
     bool swapoff_done = false;
@@ -69,6 +75,29 @@ SwapArea g_swap;
 void phys_copy_page(hal::PhysAddr dst_pa, hal::PhysAddr src_pa, uint32_t page_sz) {
     const void* src = reinterpret_cast<const void*>(g_boot->phys_map_base + static_cast<uintptr_t>(src_pa));
     g_hal->phys_write(dst_pa, src, page_sz);
+}
+
+// Calls fn(start, end, exact) for the memory a call may copy from or to, until it returns true. What an operand means
+// depends on the call: any may be the address of a structure or a path (not exact), or a number, which does no harm.
+template <typename Fn>
+bool any_operand(const abi::Sqe& sqe, Fn fn) {
+    const uint64_t page_sz = g_boot->page_size;
+    const auto op = static_cast<abi::OpCode>(sqe.opcode);
+    const auto range = [&](uint64_t at, uint64_t len, bool exact) {
+        const uint64_t most = g_pmm.managed_pages() / 4u * page_sz;
+        const uint64_t start = at & ~(page_sz - 1u), end = at + (len < most ? len : most);
+        return at != 0 && end > at && end <= ~hal::VirtAddr{0} && fn(static_cast<hal::VirtAddr>(start), static_cast<hal::VirtAddr>(end), exact);
+    };
+    if ((sqe.flags & abi::kSqeFlagShm) == 0 && range(sqe.addr, op == abi::OpCode::kPoll ? sqe.len * uint64_t{sizeof(abi::PollFd)} : sqe.len, true)) return true;
+    if ((op == abi::OpCode::kSpawn || op == abi::OpCode::kExec) && range(sqe.aux[0], sqe.aux[1], true)) return true;
+    return range(sqe.addr, page_sz, false) || range(sqe.offset, page_sz, false) || range(sqe.aux[0], page_sz, false) ||
+           range(sqe.aux[1], page_sz, false) || range(sqe.aux[2], page_sz, false);
+}
+
+bool page_of_call(const Task& p, hal::VirtAddr va, uint32_t page_sz) {
+    if (p.slot != g_swap.call_slot) return false;
+    if (va < g_swap.call_ring + sizeof(abi::IoRing) && g_swap.call_ring < va + page_sz) return true;
+    return any_operand(g_swap.call, [&](hal::VirtAddr start, hal::VirtAddr end, bool) { return va >= start && va < end; });
 }
 
 ServiceEndpoint* swap_service() {
@@ -393,7 +422,7 @@ bool swap_try_reclaim_one() {
                                    : v.start;
             for (; va < v.end; va += page_sz) {
                 if (g_swap.in_busy && g_swap.in_vm_slot == p.slot && g_swap.in_va == va) continue;
-                if (page_is_ring_pinned(p, va, page_sz)) continue;
+                if (page_is_ring_pinned(p, va, page_sz) || page_of_call(p, va, page_sz)) continue;
 
                 hal::PhysAddr pa = 0;
                 uint32_t hw_flags = 0;
@@ -470,6 +499,72 @@ bool swap_wait_reclaim(Task* t) {
     t->wait_on(WaitOn::kSwap, kSwapWaitReclaim);
     wake_service_waiters(g_swap.svc_idx);
     return true;
+}
+
+void swap_leave_call() { g_swap.call_slot = kNoTask; }
+
+// Before a call: brings in the pages it copies from or to, as the kernel cannot wait for them in a copy. True if the
+// task waits for one, the call is made again then.
+bool swap_await_operands(Task* t, hal::VirtAddr ring, abi::Sqe& sqe) {
+    t->copy_miss = t->swap_wait_err ? CopyMiss::kLost : CopyMiss::kNone;
+    t->swap_wait_err = false;
+    if (!g_swap.active || !g_hal->aspace_query_page) return false;
+    swap_leave_call();
+    const auto op = static_cast<abi::OpCode>(sqe.opcode);
+    if ((op == abi::OpCode::kRead || op == abi::OpCode::kWrite) && (sqe.flags & abi::kSqeFlagShm) == 0 && sqe.len > kMaxCopy) sqe.len = kMaxCopy;
+    const kern::VmMap& vm = process_of(t).vm;
+    const uint32_t page_sz = g_boot->page_size;
+    // Nobody makes a kSigReturn again.
+    const bool waits = op != abi::OpCode::kSigReturn && t->copy_miss != CopyMiss::kLost;
+    if (waits && g_pmm.free_pages() < swap_low_watermark() && any_operand(sqe, [&](hal::VirtAddr start, hal::VirtAddr end, bool exact) {
+            for (hal::VirtAddr va = start; exact && va < end; va += page_sz) {
+                hal::PhysAddr pa = 0;
+                uint32_t flags = 0;
+                const bool there = g_hal->aspace_query_page(t->aspace, va, &pa, &flags) && pa != 0;
+                if (vm.swap_find(va) != 0 || (there && (op != abi::OpCode::kRead || (flags & hal::kMapWrite) != 0))) continue;
+                const PageFault res = fault_user_page(t, va, op == abi::OpCode::kRead);
+                if (res == PageFault::kResolved) ++process_of(t).page_changes;
+                if (res == PageFault::kSwapReclaim && swap_wait_reclaim(t)) return true;
+            }
+            return false;
+        })) return true;
+    if (waits && !vm.swaps.empty() && any_operand(sqe, [&](hal::VirtAddr start, hal::VirtAddr end, bool) {
+            const size_t i = vm.swap_index(start);
+            return i < vm.swaps.size() && vm.swaps[i].va < end && swap_begin_fault_in(t, vm.swaps[i].va);
+        })) return true;
+    g_swap.call_slot = process_of(t).slot;
+    g_swap.call_ring = ring;
+    g_swap.call = sqe;
+    return false;
+}
+
+// A copy found a page missing that swap_await_operands() does not know of, or no memory. True if the call can wait.
+bool swap_copy_missed(Task* t, hal::VirtAddr page_va, PageFault why) {
+    if (t->copy_miss == CopyMiss::kLost || (why != PageFault::kSwapIn && !(why == PageFault::kNoPage && swap_should_throttle(t)))) return false;
+    t->copy_miss = why == PageFault::kSwapIn ? CopyMiss::kSwappedOut : CopyMiss::kNoPage;
+    t->swap_wait_va = page_va;
+    return true;
+}
+
+// After a call that failed: true if it has to be made again, once its page is there.
+bool swap_repeat_call(Task* t, int32_t& result) {
+    const CopyMiss miss = t->copy_miss;
+    t->copy_miss = CopyMiss::kNone;
+    if (miss == CopyMiss::kNone || result >= 0 || result == abi::kErrAgain) return false;
+    if (miss == CopyMiss::kLost) {
+        if (result == abi::kErrPerm) result = abi::kErrIo;
+        return false;
+    }
+    swap_leave_call();
+    if (miss == CopyMiss::kSwappedOut) return swap_begin_fault_in(t, t->swap_wait_va);
+    return swap_wait_reclaim(t) || g_pmm.free_pages() != 0;
+}
+
+// For a call that failed for want of free pages: true if swapping frees one, now or once the task has waited.
+bool swap_wait_for_memory(Task* t) {
+    const uint64_t before = g_swap.pages_out;
+    swap_leave_call();
+    return swap_wait_reclaim(t) || g_swap.pages_out != before;
 }
 
 bool swap_handle_reply(uint32_t req_id, int32_t status, uint32_t caller_owner) {
