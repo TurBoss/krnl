@@ -12,6 +12,7 @@
 #include "drivers/nv-common/gf100_layout.h"
 #include "drivers/nv-common/gpu.h"
 #include "drivers/nv-common/img_fmt.h"
+#include "drivers/nv-common/pushbuf.h"
 #include "core/shader/ir.h"
 #include "core/vec.h"
 
@@ -931,6 +932,96 @@ inline constexpr uint32_t kQueryGetCounter[kCounters] = {
     0x0980a002u,              // ROP pixels (Mesa's ps_invocations; whether it counts invocations exactly is unverified)
 };
 inline constexpr uint32_t kQueryGetSamples = 0x0100f002u;
+
+// ---- object defaults ----
+
+// GPU addresses of the areas the 3D object needs (Mesa nvc0_screen_create)
+struct Areas {
+    uint64_t code, runout, tls, tls_size, vab, tic, tsc;
+    uint32_t tex_entries;
+};
+
+// 3D defaults in the order of Mesa nvc0_screen_create (its macros replaced by direct methods); kepler: KEPLER_A/B
+// without the GF100-only methods (CSAA, TEX_MISC, TEX_LIMITS: not in cla097.h) and with the NVE4 additions
+inline constexpr uint32_t kDefaultsWords = 400;
+template <class Pb> void emit_3d_defaults(Pb& pb, const Areas& a, bool kepler) {
+    pb.sq(k3d, 0x1558, 1);
+    pb.sq(k3d, 0x0de4, 0x17);
+    pb.sq(k3d, 0x19cc, 0);
+    pb.sq(k3d, 0x19e0, 0, 0, 0, 0, 0, 0, 0, 0);
+    pb.sq(k3d, 0x121c, 1);
+    if (!kepler) pb.sq(k3d, 0x15b4, 0); // CSAA_ENABLE, not in cla097.h
+    pb.sq(k3d, 0x1534, 0);
+    pb.sq(k3d, 0x15d0, 0);
+    pb.sq(k3d, 0x153c, 0);
+    pb.sq(k3d, 0x020c, 1);
+    pb.sq(k3d, 0x0de8, 1);
+    pb.sq(k3d, 0x133c, 1);
+    pb.sq(k3d, 0x135c, 0);
+    pb.sq(k3d, 0x12d4, 0x1d01);
+    if (!kepler) pb.sq(k3d, 0x1664, 0); // TEX_MISC
+    else pb.sq(k3d, 0x2608, 0); // SET_BINDLESS_TEXTURE: texture handles in c[0] (nv-kepler/cg/kep_cg.h)
+    pb.sq(k3d, 0x0d64, 8);
+    pb.sq(k3d, 0x151c, 1);
+    if (kepler) pb.sq(k3d, 0x0308, 3); // SET_L1_CONFIGURATION 48 KiB shared (Mesa NVC1+ CACHE_SPLIT)
+    pb.sq(k3d, 0x10cc, 0xff);
+    pb.sq(k3d, 0x10e0, 0xff, 0xff);
+    pb.sq(k3d, 0x10ec, 0xff, 0xff);
+    pb.sq(k3d, 0x074c, 0x3f);
+    pb.sq(k3d, 0x16a8, 0x00030003);
+    pb.sq(k3d, 0x1794, 0x00020002);
+    pb.sq(k3d, 0x12ac, 0);
+    pb.sq(k3d, 0x0218, 0x10);
+    pb.sq(k3d, 0x10fc, 0x10);
+    pb.sq(k3d, 0x1290, 0x10);
+    pb.sq(k3d, 0x12d8, 0x10, 0x10);
+    pb.sq(k3d, 0x1140, 0x10);
+    pb.sq(k3d, 0x1610, 0x0e);
+    pb.sq(k3d, 0x164c, 0x1000);
+    pb.sq(k3d, 0x030c, 0);
+    pb.sq(k3d, 0x0300, 3);
+    pb.sq(k3d, 0x02d0, 0x3fffff);
+    pb.sq(k3d, 0x0fdc, 1);
+    pb.sq(k3d, 0x19c0, 1);
+    pb.sq(k3d, 0x075c, 3);
+    if (kepler) pb.sq(k3d, 0x07fc, 1); // SET_TEXTURE_INSTRUCTION_OPERAND (Mesa nvc0_magic_3d_init, NVE4)
+    pb.sq(k3d, 0x1608, hi(a.code), lo(a.code));
+    pb.sq(k3d, 0x0f84, hi(a.runout), lo(a.runout));
+    pb.sq(k3d, 0x0790, hi(a.tls), lo(a.tls), static_cast<uint32_t>(a.tls_size >> 32), static_cast<uint32_t>(a.tls_size));
+    pb.sq(k3d, 0x07a0, 0);
+    pb.sq(k3d, 0x077c, 0xff000000);
+    pb.sq(k3d, 0x17bc, hi(a.vab), lo(a.vab), 3);
+    pb.sq(k3d, 0x1574, hi(a.tic), lo(a.tic), a.tex_entries - 1);
+    pb.sq(k3d, 0x155c, hi(a.tsc), lo(a.tsc), a.tex_entries - 1);
+    pb.sq(k3d, 0x13ac, 0);
+    pb.sq(k3d, 0x0df8, 0, 0);
+    pb.sq(k3d, 0x1590, 0x3f);
+    pb.sq(k3d, 0x1950, 0);
+    pb.sq(k3d, 0x0d00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    pb.sq(k3d, 0x194c, 0);
+    pb.sq(k3d, 0x197c, 0);
+    pb.sq(k3d, 0x10f8, 0);
+    pb.sq(k3d, 0x192c, 1);
+    for (uint32_t i = 0; i < 16; ++i) pb.sq(k3d, 0x0c08 + i * 16, fu(0.0f), fu(1.0f));
+    pb.sq(k3d, 0x193c, 0x2);
+    for (uint32_t i = 0; i < 16; ++i) pb.sq(k3d, 0x0e00 + i * 16, 1, 0x40000000, 0x40000000);
+    pb.sq(k3d, 0x0dac, 0x1b02);
+    pb.sq(k3d, 0x0db0, 0x1b02);
+    pb.sq(k3d, 0x037c, 1);
+    pb.sq(k3d, 0x0fac, 1);
+    pb.sq(k3d, 0x2100, 0x40);
+    pb.sq(k3d, 0x15cc, 0);
+    pb.sq(k3d, 0x20c0, 0x30);
+    pb.sq(k3d, 0x02ec, 0x60);
+    pb.sq(k3d, 0x0dcc, 3);
+    pb.sq(k3d, 0x2080, 0x20);
+    pb.sq(k3d, 0x2000, 0x00);
+    pb.sq(k3d, 0x1604, 0);
+    pb.sq(k3d, 0x165c, 0);
+    pb.imm(k3d, 0x15e4, 1);
+    for (uint32_t s = 0; s < 5 && !kepler; ++s) pb.sq(k3d, 0x2200 + s * 0x10, 0x54); // TEX_LIMITS
+    pb.sq(k3d, 0x1234, 0);
+}
 
 // ---- capabilities ----
 
