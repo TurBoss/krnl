@@ -479,7 +479,8 @@ static void images() {
         eu::ImageAccess ia;
         uint32_t surf;
         if (!fb::xe::fmt_image(f, false, ia, surf)) {
-            CHECK(f == PipeFmt::kR9G9B9E5Float, "format %u has no access", unsigned(f));
+            // the screen formats have no SURFACE_FORMAT, so no texture cap either (fmt_image, fmt_caps)
+            CHECK(f == PipeFmt::kR9G9B9E5Float || pipe::fmt_texture_by_caps(f), "format %u has no access", unsigned(f));
             continue;
         }
         ++nf;
