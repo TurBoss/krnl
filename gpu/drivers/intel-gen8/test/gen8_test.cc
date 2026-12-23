@@ -199,6 +199,14 @@ struct Gpu {
         Model::at(reg::kPlaneStride) = gen9 ? kPitch / 64 : kPitch;
         Model::at(reg::kPipeSrc) = (kW - 1) << 16 | (kH - 1);
         Model::at(reg::kHtotal) = (kW + 160 - 1) << 16 | (kW - 1), Model::at(reg::kVtotal) = (kH + 45 - 1) << 16 | (kH - 1);
+        // BDW: an HDMI monitor with one extension block on DDI B, SKL: a DVI monitor on DDI C
+        if (d.chip.platform == Platform::kBdw) {
+            Model::at(reg::kDdiFuncCtl) = reg::kDdiFuncEnable | 1u << reg::kDdiSelectShift | reg::kDdiModeHdmi << reg::kDdiModeShift;
+            model.sinks.ddc[5] = make_edid(1, 0x10);
+        } else if (d.chip.platform == Platform::kSkl) {
+            Model::at(reg::kDdiFuncCtl) = reg::kDdiFuncEnable | 2u << reg::kDdiSelectShift | reg::kDdiModeDvi << reg::kDdiModeShift;
+            model.sinks.ddc[4] = make_edid(0, 0x20);
+        }
         if (d.icl()) { // a panel on transcoder EDP at twice the size, the firmware scaling up
             Model::at(reg::kDdiFuncCtlEdp) = reg::kDdiFuncEnable;
             Model::at(reg::kHtotal + reg::kTransEdp) = 2 * kW - 1, Model::at(reg::kVtotal + reg::kTransEdp) = 2 * kH - 1;
@@ -383,6 +391,15 @@ void test_gpu(Platform p, uint16_t device) {
     CHECK(d.vram_bytes > Gpu::kPitch * Gpu::kH && d.vram_bytes <= 24u << 20); // ends where the other plane reads
     CHECK(d.bcs->ok && d.rcs->ok);
     if (!d.bcs->ok || !d.rcs->ok) return;
+
+    // the EDID of the sink on the transcoder's port; none for the ICL panel on DDI A
+    const auto& want = p == Platform::kBdw ? g.model.sinks.ddc[5] : g.model.sinks.ddc[4];
+    if (p == Platform::kBdw || p == Platform::kSkl) {
+        CHECK(d.disp.port == (p == Platform::kBdw ? 1u : 2u) && d.edid_len == want.size() && want.size() == (p == Platform::kBdw ? 256u : 128u));
+        CHECK(d.edid_data && memcmp(d.edid_data, want.data(), want.size()) == 0 && g.model.sinks.reads == want.size() / 128);
+    } else {
+        CHECK(d.edid_len == 0 && d.edid_data == nullptr && g.model.sinks.reads == 0);
+    }
 
     // fills and copies of the screen
     CHECK(d.hw_fill_rect(&d, 0, Gpu::kW, 10, 20, 30, 5, 0x123456));

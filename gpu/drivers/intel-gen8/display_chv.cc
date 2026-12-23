@@ -6,6 +6,7 @@
 
 #include "dpio_chv.h"
 #include "regs.h"
+#include "drivers/intel-common/gmbus.h"
 
 namespace fb::gen8 {
 
@@ -136,10 +137,20 @@ bool chv_display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used, bool& fo
     return true;
 }
 
+// GMBUS pin of the enabled HDMI port that the pipe feeds, 0 for none
+uint32_t chv_ddc_pin(const Device& d) {
+    for (uint32_t i = 0; i < 3; ++i) {
+        const uint32_t v = d.rd(reg::kVlvBase + reg::kChvHdmi[i]);
+        if ((v & reg::kChvPortEnable) && (v >> reg::kChvPipeSelShift & 3) == d.disp.index) return reg::kChvHdmiPin[i];
+    }
+    return 0;
+}
+
 // Flips only: the GMCH panel fitter changes only with the pipe off (intel_pfit.c:686), so no smaller sources
 void chv_display_hooks(Device& d) {
     const Display& s = d.disp;
     if (!s.max_w) return d.log("display: CHV keeps the firmware's scanout");
+    display_edid(d, intel::kGmbusVlv, chv_ddc_pin(d));
     d.scanout_align = kSurfAlign;
     d.hw_set_scanout = set_scanout_hook;
     if (d.pool % kSurfAlign) d.log("display: pool start below the surface alignment, flips only to offsets it allows ", d.pool);

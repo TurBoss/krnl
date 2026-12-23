@@ -7,6 +7,7 @@
 #include "drivers/intel-gen8/gen8.h"
 #include "drivers/intel-gen8/lrc.h"
 #include "drivers/intel-gen8/regs.h"
+#include "sinks.h"
 
 #include <stdio.h>
 #include <vector>
@@ -42,6 +43,7 @@ struct Model {
     bool defer = false;       // the engine takes submissions on the next tick only
     uint32_t failing = 0;     // resets that time out
     uint32_t resets = 0, stray = 0;
+    Sinks sinks;
 
     explicit Model(bool icl_) : icl(icl_) {
         self = this;
@@ -50,8 +52,9 @@ struct Model {
         for (ModelEngine& e : eng) e.icl = icl;
         g_card.written = [](uint32_t r, uint32_t v) { self->written(r, v); };
         g_card.tick = [] { self->run_queued(), self->frame(); };
+        g_card.read = [](uint32_t r, uint32_t& v) { return self->sinks.read(r, v); };
     }
-    ~Model() { g_card.written = nullptr, g_card.tick = nullptr; }
+    ~Model() { g_card.written = nullptr, g_card.tick = nullptr, g_card.read = nullptr; }
 
     static uint32_t& at(uint32_t r) { return g_card.regs[r / 4]; }
 
@@ -82,6 +85,7 @@ struct Model {
     }
 
     void written(uint32_t r, uint32_t v) {
+        sinks.written(r, v);
         if (r == reg::kFwMt || r == reg::kFwRender || r == reg::kFwChvRender || r == reg::kFwChvMedia) {
             const uint32_t ack = r == reg::kFwMt ? reg::kFwMtAck : r == reg::kFwRender ? reg::kFwRenderAck : r + 4;
             at(ack) = (at(ack) & ~(v >> 16)) | (v & v >> 16 & 0xffff);

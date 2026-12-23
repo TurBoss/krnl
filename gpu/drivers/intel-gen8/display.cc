@@ -4,6 +4,7 @@
 
 #include "gen8.h"
 #include "regs.h"
+#include "drivers/intel-common/gmbus.h"
 
 namespace fb::gen8 {
 
@@ -57,6 +58,8 @@ void find_transcoder(Device& d) {
     const uint32_t edp = d.rd(reg::kDdiFuncCtlEdp), in = edp >> 12 & 7, pipe = s.pipe / reg::kPipeStride;
     const bool ours = (edp & reg::kDdiFuncEnable) && (in == 0 ? pipe == 0 : in == 5 ? pipe == 1 : in == 6 && pipe == 2);
     s.trans = ours ? reg::kTransEdp : s.pipe;
+    const uint32_t func = ours ? edp : d.rd(reg::kDdiFuncCtl + s.trans);
+    s.port = ours ? 0 : func >> reg::kDdiSelectShift & 7, s.mode = ours ? reg::kDdiModeDpSst : func >> reg::kDdiModeShift & 7;
     s.active_w = (d.rd(reg::kHtotal + s.trans) & 0x3fff) + 1, s.active_h = (d.rd(reg::kVtotal + s.trans) & 0x3fff) + 1;
     d.log("display: transcoder ", s.trans, " active size ", uint64_t{s.active_w} << 16 | s.active_h);
 }
@@ -113,6 +116,19 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
     s.width = w, s.height = h, s.stride = pitch, d.shown = 0;
     (void)d.wait_for([&] { return rd(d, reg::kPlaneSurfLive) == d.pool; }, 2 * kFrameUs);
     return true;
+}
+
+// GMBUS pin of a DDI port by the platform's PCH, 0 for none
+uint32_t ddc_pin(const Device& d, uint32_t port) {
+    if (port > 3 && d.chip.platform != Platform::kIcl) return 0;
+    switch (d.chip.platform) {
+    case Platform::kBdw: case Platform::kSkl: case Platform::kKbl: return reg::kGmbusPinLpt[port];
+    case Platform::kCfl: return reg::kGmbusPinCnp[port];
+    case Platform::kBxt: case Platform::kGlk: return reg::kGmbusPinBxt[port];
+    case Platform::kIcl: return port < 2 ? reg::kGmbusPinCombo + port : port < 6 ? reg::kGmbusPinTc + port - 2 : 0; // TC C-F
+    case Platform::kEhl: return port < 3 ? reg::kGmbusPinCombo + port : 0;                         // combo A-C
+    default: return 0;
+    }
 }
 
 bool set_mode_hook(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) { return depth == 32 && show_size(dev(self), w, h); }
@@ -176,8 +192,19 @@ bool display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used) {
     return true;
 }
 
+void display_edid(Device& d, uint32_t gmbus0, uint32_t pin) {
+    Display& s = d.disp;
+    if (!pin || !intel::gmbus_edid(d, gmbus0, pin, s.edid)) {
+        s.edid.clear();
+        return d.log("display: no EDID, GMBUS pin ", pin);
+    }
+    d.edid_data = s.edid.data(), d.edid_len = s.edid.size();
+    d.log("display: EDID bytes ", s.edid.size(), " GMBUS pin ", pin);
+}
+
 void display_hooks(Device& d) {
     if (d.chip.platform == Platform::kChv) return chv_display_hooks(d);
+    if (d.disp.mode == reg::kDdiModeHdmi || d.disp.mode == reg::kDdiModeDvi) display_edid(d, intel::kGmbusPch, ddc_pin(d, d.disp.port));
     d.scanout_align = d.gen9() ? kSurfAlignGen9 : kPage;
     d.hw_set_scanout = set_scanout_hook;
     const Display& s = d.disp;

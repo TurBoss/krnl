@@ -4,6 +4,8 @@
 
 #include "drivers/intel-gen8/dpio_chv.h"
 #include "drivers/intel-gen8/regs.h"
+#include "sinks.h"
+#include "drivers/intel-common/gmbus.h"
 
 #include <map>
 #include <stdio.h>
@@ -42,14 +44,17 @@ struct Model {
     uint32_t bad = 0;       // malformed sideband messages or DPLL_MD writes
     bool stuck = false;     // the doorbell never finishes
     bool vco_before_dclkp = false;
+    gen8_test::Sinks sinks;
 
     Model() {
         self = this;
         g_card.regs.assign(g_card.regs.size(), 0);
         g_card.written = [](uint32_t r, uint32_t v) { self->written(r, v); };
         g_card.tick = [] { self->vblank(); };
+        g_card.read = [](uint32_t r, uint32_t& v) { return self->sinks.read(r, v); };
+        sinks.gm0 = intel::kGmbusVlv;
     }
-    ~Model() { g_card.written = nullptr, g_card.tick = nullptr; }
+    ~Model() { g_card.written = nullptr, g_card.tick = nullptr, g_card.read = nullptr; }
 
     static uint32_t phy_of_port(uint32_t port) { return port == reg::kIosfPortDpio2 ? 0 : 1; }
 
@@ -78,6 +83,7 @@ struct Model {
     }
 
     void written(uint32_t r, uint32_t v) {
+        sinks.written(r, v);
         if (r == reg::kFwChvRender || r == reg::kFwChvMedia) {
             const uint32_t mask = v >> 16;
             at(r + 4) = (at(r + 4) & ~mask) | (v & mask);
@@ -208,11 +214,18 @@ void test_pool_and_flips() {
     firmware_plane(2, 0, kW, kH, kPitch);
     other_planes(d);
     map_pages(d, 12 * kMiB, 1); // mapped, read by no plane: becomes pool
+    // HDMI D feeds pipe C, HDMI B pipe A: the EDID of pipe C's monitor, with a segment pointer for block 2
+    at(B + reg::kChvHdmi[2]) = reg::kChvPortEnable | 2u << reg::kChvPipeSelShift;
+    at(B + reg::kChvHdmi[0]) = reg::kChvPortEnable;
+    m.sinks.ddc[3] = gen8_test::make_edid(2, 0x30), m.sinks.ddc[5] = gen8_test::make_edid(0, 0x50);
     d.width = kW, d.height = kH, d.pitch = kPitch, d.fb_bytes = kPitch * kH;
     CHECK(pool_init(d, 0, kPitch * kH, 32 * kMiB, 8ull << 30));
     CHECK(d.vram_bytes == 16 * kMiB && d.disp.max_w == kW);
+    g_card.step = 10; // GMBUS timeouts run out
     display_hooks(d);
+    g_card.step = 0;
     CHECK(d.hw_set_scanout && !d.hw_set_mode && !d.hw_get_modes && d.scanout_align == 256 * 1024);
+    CHECK(d.edid_len == 384 && d.edid_data && memcmp(d.edid_data, m.sinks.ddc[3].data(), 384) == 0 && m.sinks.reads == 3);
     if (!d.hw_set_scanout) return;
     CHECK(d.hw_set_scanout(&d, 256 * 1024, false) && at(pipe_reg(2, reg::kPlaneSurf)) == 256 * 1024 && d.shown == 256 * 1024);
     CHECK(at(pipe_reg(0, reg::kPlaneSurf)) == 24 * kMiB); // other pipes untouched

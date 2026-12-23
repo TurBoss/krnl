@@ -95,6 +95,9 @@ struct Display {
     uint32_t active_w = 0, active_h = 0; // timing of the transcoder
     uint32_t max_w = 0, max_h = 0;       // source sizes the firmware's watermarks hold
     uint32_t refresh = 0;   // Hz, 0 until measured
+    uint32_t port = 0;      // DDI A-E driving the transcoder
+    uint32_t mode = 0;      // TRANS_DDI_FUNC_CTL mode select
+    gpu::Vec<uint8_t> edid; // of the sink, empty if none answered
 };
 
 struct Device : FbDev, intel::Io {
@@ -194,6 +197,8 @@ bool rcs_init(Device& d); // creates the render engine, its setup runs in each n
 // display.cc
 bool display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used);
 void display_hooks(Device& d);
+void display_edid(Device& d, uint32_t gmbus0, uint32_t pin);
+uint32_t chv_ddc_pin(const Device& d);
 
 // display_chv.cc
 bool chv_display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used, bool& found);
