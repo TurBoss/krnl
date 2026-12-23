@@ -161,6 +161,16 @@ def test_files(g):
     g.user("ann", "chgrp audio /var/tmp/tree/sub/f", False)
     g.user("ann", "chgrp users /var/tmp/tree/sub/f", True)
     g.user("ann", "usertest umask 077 /var/tmp/closed", True)
+    # The commands of rivr, on disk and in memory
+    for d in ("/var/tmp", "/tmp"):
+        g.user("ann", f"echo a > {d}/m && chmod 640 {d}/m && stat {d}/m", True, "0640")
+        g.user("bob", f"chmod 666 {d}/m", False)
+        g.user("ann", f"umask 077; echo a > {d}/u; stat {d}/u", True, "0600")
+        g.check(f"chown bob:audio {d}/m && stat {d}/m", True, "1001")
+        g.user("ann", f"cat {d}/m", False)
+        g.user("bob", f"cat {d}/m", True, "a")
+    g.user("bob", "ln -s /var/tmp/m /var/tmp/l && readlink /var/tmp/l", True, "/var/tmp/m")
+    g.user("bob", "ln -s /tmp/m /tmp/l 2>&1", False, "not permitted") # tmpfs has no links
     # Devices and the system
     g.user("ann", "usertest /var/tmp/drop /etc/motd", True, "usertest: OK")
     g.user("ann", "cat /dev/blk0", False)
