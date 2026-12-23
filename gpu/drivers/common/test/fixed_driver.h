@@ -67,6 +67,8 @@ struct Rig {
     bool sum_steps = false; // colour and secondary colour each in whole steps before their sum: logic ops on exact colours
     bool blend_shift8 = false; // the blender shifts its 8 bit products by 8 without rounding (ONE is 255/256): blended pixels may
                                // also be near a reference that takes each blend's result by 255/256, truncated
+    bool modulate_shift8 = false; // modulated alpha is (a b + 128) >> 8 of 8-bit factors: alpha tests of it undecided between the
+                                  // reference and the card's nearest threshold, (256 k + 128) / 255, and the factors' half steps
     bool in_range = false;      // vertices within FbDev::tnl_coord_min/max, as tnl keeps them, for setups that take no others
     bool tiled_color = false; // colour windows in the driver's layout (color_layout), read through color_read or a CPU view
     std::function<void(P::Surface&)> place; // moves a window's buffer where the card draws, as its hw_bo_place does
@@ -649,9 +651,17 @@ void random_sampler(P::Sampler& s, P::Texture& t) {
     }
 }
 
+// modulate_shift8: the threshold of the card nearest the reference; false without modulated alpha
+bool shift8_threshold(const P::State& st, uint32_t units, float& grid) {
+    bool mod = false;
+    for (uint32_t u = 0; u < g_rig.units; ++u) mod |= (units >> u & 1) && st.ff->unit[u].env.op_a == static_cast<uint32_t>(PipeEnvOp::kModulate);
+    grid = static_cast<float>((256 * std::round((st.ff->alpha_ref * 255.0 * 255 - 128) / 256) + 128) / (255.0 * 255));
+    return g_rig.modulate_shift8 && mod;
+}
 // Alpha within this of the reference leaves the alpha test to the card's rounding: half a step of the vertex colours, a
 // step of whole colour starts, the texture slack (in 255ths); exact half steps on the threshold from linear filters
 // (GL_CLAMP's border and edge texel) or GL_ADD_SIGNED, within the float rounding of the reference (scale: of the shifts)
+// (modulate_shift8: from the reference to the card's threshold, around their middle)
 float alpha_half(const P::State& st, uint32_t units, uint32_t slack, double scale) {
     bool ties = false;
     for (uint32_t u = 0; u < g_rig.units; ++u) {
@@ -659,18 +669,23 @@ float alpha_half(const P::State& st, uint32_t units, uint32_t slack, double scal
         ties |= (units >> u & 1) && (s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear || s.mip == abi::PipeMipFilter::kLinear ||
                                      st.ff->unit[u].env.op_a == static_cast<uint32_t>(PipeEnvOp::kAddSigned));
     }
-    return std::max({g_rig.vertex_color_bits ? 0.5f / static_cast<float>((1u << g_rig.vertex_color_bits) - 1) : 0.0f, g_rig.color_start ? 1.0f / 255 : 0.0f,
-                     static_cast<float>(slack) / 255, ties ? static_cast<float>(scale) * 0x1p-18f : 0.0f});
+    const float half = std::max({g_rig.vertex_color_bits ? 0.5f / static_cast<float>((1u << g_rig.vertex_color_bits) - 1) : 0.0f, g_rig.color_start ? 1.0f / 255 : 0.0f,
+                                 static_cast<float>(slack) / 255, ties ? static_cast<float>(scale) * 0x1p-18f : 0.0f});
+    float grid;
+    if (!shift8_threshold(st, units, grid)) return half;
+    // a product near the threshold has factors of a sum up to 255 + the threshold, each off by half a step
+    const float factors = (127.75f + std::max(grid, st.ff->alpha_ref) * 127.5f) / (255.0f * 255);
+    return std::fabs(grid - st.ff->alpha_ref) / 2 + std::max(half, factors);
 }
-// Pixels whose colour or depth differ with the alpha reference half above and below it; reference() draws the scene
-// in the software pipe, which is back at its start after this
-std::vector<bool> undecided_alpha(P::State& st, P::Fixed& f, float half, const std::function<void()>& reference) {
+// Pixels whose colour or depth differ with the alpha reference, moved by center, half above and below it; reference()
+// draws the scene in the software pipe, which is back at its start after this
+std::vector<bool> undecided_alpha(P::State& st, P::Fixed& f, float half, const std::function<void()>& reference, float center = 0) {
     if (half <= 0 || f.alpha_func == PipeCompare::kAlways || f.alpha_func == PipeCompare::kNever) return {};
     const float ref0 = f.alpha_ref;
     const std::vector<uint8_t> start[2] = {ref_save(st.color[0]), ref_save(st.zs)};
     std::vector<uint32_t> edge[2][2];
     for (int k = 0; k < 2; ++k) {
-        f.alpha_ref = ref0 + (k ? half : -half);
+        f.alpha_ref = ref0 + center + (k ? half : -half);
         reference();
         edge[k][0] = pixels(st.color[0], false), edge[k][1] = st.zs.valid() ? pixels(st.zs, false) : std::vector<uint32_t>();
         ref_load(st.color[0], start[0]), ref_load(st.zs, start[1]);
@@ -874,7 +889,9 @@ void test_pictures(uint32_t rounds) {
             const bool nearest = tb.samp.mag == abi::PipeFilter::kNearest || tb.samp.min == abi::PipeFilter::kNearest;
             slack = std::max(slack, nearest ? step : static_cast<uint32_t>(std::ceil(step * g_rig.texel_slack)));
         }
-        const std::vector<bool> undecided = undecided_alpha(*st, *f, alpha_half(*st, units, slack, scale), [&] { reference(); });
+        float grid;
+        const float center = shift8_threshold(*st, units, grid) ? (grid - f->alpha_ref) / 2 : 0.0f;
+        const std::vector<bool> undecided = undecided_alpha(*st, *f, alpha_half(*st, units, slack, scale), [&] { reference(); }, center);
         // the reference with the truncation of the blender; a pixel a blend leaves unchanged in GL is not seen there
         const bool shift8 = g_rig.blend_shift8 && b.enable && b.color_mask == 15 &&
                             (b.src_rgb != abi::PipeBlendFactor::kOne || b.dst_rgb != abi::PipeBlendFactor::kZero || b.src_a != b.src_rgb || b.dst_a != b.dst_rgb);
