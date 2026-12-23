@@ -481,6 +481,7 @@ void attach_draw(FbDev& fb) {
     fb.pipe_shader_create = shader_create, fb.pipe_shader_destroy = shader_destroy;
     fb.pipe_draw = draw, fb.pipe_draw_supported = draw_supported, fb.pipe_clear = clear_hook;
     attach_queries(fb);
+    fb.pipe_blit = blit_hook;
 }
 
 } // namespace fb::v3d

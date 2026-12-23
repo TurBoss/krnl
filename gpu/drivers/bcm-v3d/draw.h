@@ -46,6 +46,10 @@ gpu::pipe::Shader* shader_new(FbDev* self, const gpu::shader::Module& ir);
 void shader_free(FbDev* self, gpu::pipe::Shader* sh);
 // Clears that the tile buffer cannot do (a part of the targets, write masks): a rectangle drawn with the values
 bool shader_clear(FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Clear& c);
+// pipe_blit: a textured rectangle from a tiled source; blit_release frees its shaders
+bool blit_hook(FbDev* self, const gpu::pipe::Surface& dst, const gpu::pipe::Rect& dr, const gpu::pipe::Surface& src,
+               const gpu::pipe::Rect& sr, abi::PipeFilter filter, bool mirror_x, bool mirror_y);
+void blit_release(FbDev* self);
 // Frees the clear shaders; the GPU must be done with them
 void clear_release(FbDev* self);
 // pipe_clear: the tile buffer clears whole targets, the rest is drawn

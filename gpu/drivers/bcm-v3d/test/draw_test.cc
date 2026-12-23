@@ -286,8 +286,17 @@ static void test_draw(uint32_t ver) {
     validate_last(ver);
     CHECK(g_pipe.batch.color_key[0].addr == cbo && g_pipe.batch.color_key[0].tiling != cl::kRaster);
     CHECK(g_pipe.batch.color[0].io.rb_swap);
+    // Blit of the tiled window BO to the linear target, scaled and mirrored
+    P::Surface lin;
+    lin.mem = {rt - kVaBase, 64 * 256}, lin.fmt = abi::PipeFmt::kR8G8B8A8Unorm, lin.width = lin.height = 64, lin.pitch = 256;
+    CHECK(fb.pipe_blit(&fb, lin, {0, 0, 64, 32}, c0, {10, 10, 128, 128}, abi::PipeFilter::kLinear, true, false));
+    P::Surface lin_src = lin;
+    CHECK(!fb.pipe_blit(&fb, c0, {0, 0, 8, 8}, lin_src, {0, 0, 8, 8}, abi::PipeFilter::kNearest, false, false));
+    CHECK(batch_flush(d, g_pipe.queue, g_pipe.arena, g_pipe.batch));
+    validate_last(ver);
+    CHECK(g_pipe.batch.color_key[0].addr == rt);
     fb.pipe_shader_destroy(&fb, st.vs), fb.pipe_shader_destroy(&fb, st.fs);
-    clear_release(&fb);
+    clear_release(&fb), blit_release(&fb);
     g_pipe.arena.release(d);
     g_pipe.queue = Queue{};
     for (Bo& b : g_pipe.oq_pages) bo_free(d, b);
