@@ -805,6 +805,46 @@ void test_order() {
     check(ok && std::count(hidden.begin(), hidden.end(), 0xff000080u) == 64 * 64, "%s: %08x", g_where.c_str(), hidden[0]);
 }
 
+// A texture coordinate 0.8 of a 16-bit code above a code (kyro_uv_half truncates): nearest texels along a row, the
+// vertex placed so the pixel centres sit 0.1 texel into theirs; truncated, they fall 0.1 texel into the one before
+void test_uv_round() {
+    open_3d();
+    g_where = "texture coordinates rounded to 16 bits";
+    constexpr uint32_t kTw = 512, kTh = 8, kRow = 20;
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt);
+    const P::Texture tex = make_texture(PipeTexTarget::k2D, kTw, kTh, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt);
+    auto texel = [](uint32_t i) { return 0xff000000u | ((i * 37u) & 255) << 16 | ((i * 91u) & 255) << 8 | (i & 255); };
+    std::vector<uint32_t> px(kTw * kTh);
+    for (uint32_t i = 0; i < px.size(); ++i) px[i] = texel(i % kTw);
+    bool ok = dev()->pipe_tex_write(dev(), tex, 0, 0, 0, 0, kTw, kTh, px.data());
+    f->unit[0].flags = abi::kPipeEnvEnable;
+    plain_env(f->unit[0].env), f->unit[0].env.op_rgb = f->unit[0].env.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
+    P::TexBinding& tb = st->tex[1][0];
+    tb.tex = tex, tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.mag = tb.samp.min = abi::PipeFilter::kNearest;
+    tb.samp.wrap[0] = tb.samp.wrap[1] = abi::PipeWrap::kRepeat;
+    const float x0 = 10.6f, x1 = x0 + 256, u0 = 2048.8f / 2048, u1 = u0 + 0.5f, v = 0.5f / kTh;
+    std::vector<float> d;
+    for (const int k : {0, 1, 2, 2, 1, 3}) {
+        const fb::tnl::Vertex vx = {k & 1 ? x1 : x0, static_cast<float>(kRow + (k >> 1 ? 4 : 0)), 0.5f, 1.0f, ~0u, 0xff000000u};
+        const size_t at = d.size();
+        d.resize(at + 10), memcpy(&d[at], &vx, sizeof(vx));
+        d[at + 6] = k & 1 ? u1 : u0, d[at + 7] = v, d[at + 8] = 0, d[at + 9] = 1;
+    }
+    fb::tnl::Batch b;
+    b.data = d.data(), b.verts = 6, b.stride = 10, b.units = 1;
+    ok &= dev()->draw_tris(dev(), *st, b);
+    g_rig.finish();
+    const std::vector<uint32_t> out = pixels(st->color[0], true);
+    uint32_t bad = 0;
+    for (uint32_t x = 11; x < 266; ++x) {
+        const double u = u0 + (x + 0.5 - static_cast<double>(x0)) / 512;
+        bad += ((out[(kRow + 1) * kW + x] ^ texel(static_cast<uint32_t>(std::floor(u * kTw)) % kTw)) & 0xffffffu) != 0;
+    }
+    check(ok && !bad, "%s: %u wrong pixels", g_where.c_str(), bad);
+}
+
 // Clears of a depth buffer without a colour target: the CPU writes D28S4 within the scissor and masks
 void test_zs_alone() {
     open_3d();
@@ -824,7 +864,8 @@ void test_zs_alone() {
     c.mask = abi::kPipeClearDepth | abi::kPipeClearStencil, c.depth = 0.25f, c.stencil = 0xa;
     ok &= dev()->pipe_clear(dev(), *st, c);
     g_rig.finish();
-    const uint32_t pitch = K::zs_pitch(kZw) / 4, outer = K::kyro_depth_pack(std::bit_cast<uint32_t>(0.75f), 3), inner = K::kyro_depth_pack(std::bit_cast<uint32_t>(0.75f), 3 & ~5u | (0xa & 5u));
+    const uint32_t pitch = K::zs_pitch(kZw) / 4, outer = K::kyro_depth_pack(std::bit_cast<uint32_t>(0.75f), 3);
+    const uint32_t inner = K::kyro_depth_pack(std::bit_cast<uint32_t>(0.75f), (3 & ~5u) | (0xa & 5u));
     uint32_t bad = 0;
     for (uint32_t y = 0; y < kZh; ++y)
         for (uint32_t x = 0; x < kZw; ++x) {
@@ -833,6 +874,35 @@ void test_zs_alone() {
             bad += v != (x >= 10 && x < 40 && y >= 20 && y < 25 ? inner : outer);
         }
     check(ok && !bad, "%s: %u wrong words", g_where.c_str(), bad);
+}
+
+// Quads over a 1600x1200 target, 3750 tiles each: one triangle's list entries outgrow the merge window's slack
+void test_full_big() {
+    open_3d();
+    g_where = "full parameter block, 1600x1200";
+    constexpr uint32_t kBw = 1600, kBh = 1200, kAt = 4u << 20, kQuads = 100;
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    P::Surface s;
+    s.fmt = PipeFmt::kB8G8R8A8Unorm, s.width = s.tex_width = kBw, s.height = s.tex_height = kBh, s.pitch = kBw * 4, s.mem = {kAt, uint64_t{kBw} * kBh * 4};
+    st->ncolor = 1, st->color[0] = s;
+    bool ok = true;
+    const uint64_t full = g_kyro.rstats.full;
+    for (uint32_t i = 0; i < kQuads; ++i) {
+        std::vector<float> data;
+        quad(data, 0, 0, kBw, kBh, 0.5f, 0xff000000u | i * 0x020301u, nullptr);
+        fb::tnl::Batch b;
+        b.data = data.data(), b.verts = 6, b.stride = 6;
+        ok &= dev()->draw_tris(dev(), *st, b);
+    }
+    g_rig.finish();
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < kBw * kBh; ++i) {
+        uint32_t v;
+        memcpy(&v, &g_emu.vram[kAt + size_t{i} * 4], 4);
+        bad += (v & 0xffffffu) != ((kQuads - 1) * 0x020301u & 0xffffffu);
+    }
+    check(ok && !bad && g_kyro.rstats.full > full, "%s: %u wrong pixels, %lu full scenes", g_where.c_str(), bad, static_cast<unsigned long>(g_kyro.rstats.full - full));
 }
 
 // What the hardware has not is named
@@ -855,6 +925,11 @@ void test_notes() {
         s.tex[1][0].samp.mip = abi::PipeMipFilter::kLinear, s.tex[1][0].samp.lod_bias = 5, s.tex[1][0].samp.max_lod = 10;
     });
     run("fog of this texture environment", true, [](P::State&, P::Fixed& f) { f.fog = abi::PipeFog::kLinear, f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kAdd); });
+    run("fog of this texture environment", true, [](P::State&, P::Fixed& f) { // the primary colour squared: no scale folds into it
+        f.fog = abi::PipeFog::kLinear, f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kModulate);
+        f.unit[0].env.src_rgb[0] = f.unit[0].env.src_rgb[1] = static_cast<uint32_t>(abi::PipeEnvSrc::kPrimary);
+        f.unit[0].env.operand_rgb[0] = f.unit[0].env.operand_rgb[1] = static_cast<uint32_t>(abi::PipeEnvOperand::kColor);
+    });
 }
 
 } // namespace
@@ -880,9 +955,10 @@ int main(int argc, char** argv) {
     if (want("maxlod")) test_max_lod();
     if (want("full"))
         for (const uint32_t cell : {8u, 0u}) test_full_scene(16u << 20, cell), test_full_scene(32u << 20, cell);
-    if (want("big")) test_big_target();
+    if (want("big")) test_big_target(), test_full_big();
     if (want("zs")) test_zs_alone();
     if (want("order")) test_order();
+    if (want("uv")) test_uv_round();
     if (want("pictures")) test_pictures(rounds);
     printf("KYRO TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
