@@ -78,6 +78,13 @@ Decided by the maintainer on 2026-12-17, for GPU drivers and all others.
 - **Measure first**: Before a larger emulation, a small probe on the real hardware shows that the idea works and what it costs. Normal paths must not get slower; only the cases that need the emulation pay for it.
 - **Offer it only when it works**: An extension or capability is reported when all of its functions and limits work. Where it goes beyond the version that a specification asks for, the driver's document says so.
 
+## Standards Conformance
+Decided by the maintainer on 2026-12-23, for libGL, libvk, the shader compilers, gpu-srv, the drivers and every other implementation of a published specification (POSIX, network protocols, file systems, buses).
+- **Follow the specification wherever that performs well**: Results should be what the specification defines, including the rarely used paths (feedback, selection, raster position, edge cases of formats and rounding). Cite the section in the code where the behaviour is not obvious.
+- **Performance is the only reason to deviate**: A deviation is acceptable only where the conformant way would cost noticeably on a common path, and only within what the specification leaves open or what real applications do not observe. Write down each deviation, its reason and what it costs to fix, in the component's document.
+- **Rare paths have no excuse**: Paths that are not performance critical (state queries, feedback, error checks) are always conformant; there is no "close enough" there.
+- **Tests check the specification, not the implementation**: Expected values come from the specification or a reference, not from what the code happens to produce.
+
 ## Git Workflow
 - **Always develop in an isolated `git worktree`**: Create a dedicated worktree and branch (`git worktree add -b <topic> ../krnl-<topic> main`) for every task so the primary checkout (`main`) stays clean and concurrent peer agents never collide.
 - **Verify, rebase onto `main`, fast-forward, and clean up**: Build and test inside the worktree, commit cleanly on the topic branch, rebase onto `main` once verified, fast-forward `main` (`git merge --ff-only <topic>`), and remove the temporary worktree and merged branch (`git worktree remove` / `git branch -d`) so stale build trees do not accumulate on disk.

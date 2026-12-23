@@ -402,6 +402,8 @@ On fixed-function cards:
 - `PipeCaps::target_align` is the granularity of the width of render targets. Renderbuffers get columns beside the image, a
   texture of another width is rendered through a copy.
 
+Raster position and feedback vertices run the same vertex stage as drawing (the program in use, or the generated fixed-function one on the CPU); their colours are taken before colour sum and fog, which apply per fragment (GL 2.1 sections 2.13, 3.9, 3.10, 5.3). `glBitmap` and `glDrawPixels` fragments are fogged once, at the raster distance.
+
 ## Software pipe
 
 `raster()` walks rows of 2x2 quads between the edges of a triangle. `quad()` does the early tests and collects quads of the
