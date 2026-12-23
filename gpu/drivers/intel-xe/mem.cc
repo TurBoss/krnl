@@ -10,17 +10,18 @@ namespace fb::xe {
 namespace {
 
 // gen8_ggtt_pte_encode(): LMEM pages carry GEN12_GGTT_PTE_LM (intel_ggtt.c:281-291, intel_gtt.h:97-100).
-// Xe2 GGTT PTEs select PAT0/PAT1 at bits 52/53 (xe_gtt_defs.h:9-10); BOs in VRAM use XE_CACHE_WB = index 2.
+// From 12.70 on GGTT PTEs select PAT0/PAT1 at bits 52/53 (xe_gtt_defs.h:9-10). Index 2 is XE_CACHE_WB on Xe2 for BOs in
+// VRAM, and XE_CACHE_NONE on 12.70 for stolen memory (mtl_ggtt_pte_encode(), xe_pat.c).
 constexpr uint64_t kGgttPresent = 1, kGgttLm = 2, kGgttAddrMask = 0x00003ffffffff000ull;
 constexpr uint64_t kGgttPat1 = 1ull << 53;
 
-uint64_t ggtt_pte(uint64_t lmem, bool bmg) {
-    return (lmem & kGgttAddrMask) | kGgttLm | kGgttPresent | (bmg ? kGgttPat1 : 0);
+uint64_t ggtt_pte(uint64_t lmem, const Device& d) {
+    return (lmem & kGgttAddrMask) | kGgttLm | kGgttPresent | (d.gmd() ? kGgttPat1 : 0);
 }
 
 void write_ptes(Device& d, uint64_t gtt, uint64_t lmem, uint64_t size) {
     for (uint64_t off = 0; off < size; off += kPage)
-        d.mmio.wr64(static_cast<uint32_t>(kGsmOffset + ((gtt + off) >> 12) * 8), ggtt_pte(lmem + off, d.bmg));
+        d.mmio.wr64(static_cast<uint32_t>(kGsmOffset + ((gtt + off) >> 12) * 8), ggtt_pte(lmem + off, d));
 }
 
 // Large allocations start on a large page, so that the PPGTT can map them with few entries.
@@ -57,7 +58,7 @@ bool ggtt_init(Device& d, uint64_t gsm_bytes) {
     d.scratch = lmem_alloc(d, kPage, kPage, true);
     if (!d.scratch) return d.fail("ggtt: no scratch page");
     for (uint64_t i = 0; i < kPage; i += 4) *reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, d.scratch.lmem) + i) = 0;
-    const uint64_t pte = ggtt_pte(d.scratch.lmem, d.bmg);
+    const uint64_t pte = ggtt_pte(d.scratch.lmem, d);
     for (uint64_t e = 0; e < d.ggtt_size / kPage; ++e) d.mmio.wr64(static_cast<uint32_t>(kGsmOffset + e * 8), pte);
     ggtt_flush(d);
     // DGFX WOPCM occupies the first 4 MiB of the GGTT (xe_ggtt_init_early sets ggtt_start = wopcm).
@@ -93,7 +94,7 @@ void lmem_free(Device& d, Mem& m) {
     }
     if (m.gtt) {
         for (uint64_t off = 0; off < m.size; off += kPage)
-            d.mmio.wr64(static_cast<uint32_t>(kGsmOffset + ((m.gtt + off) >> 12) * 8), ggtt_pte(d.scratch.lmem, d.bmg));
+            d.mmio.wr64(static_cast<uint32_t>(kGsmOffset + ((m.gtt + off) >> 12) * 8), ggtt_pte(d.scratch.lmem, d));
         ggtt_flush(d);
         d.ggtt_heap.release(m.gtt, m.size);
         for (size_t i = 0; i < d.maps.size(); ++i)
@@ -128,9 +129,16 @@ bool ggtt_map(Device& d, Mem& m, uint64_t align) {
 }
 
 // The GSM is mapped uncached, no GFX_FLSH_CNTL write on DG1 (intel_ggtt.c:217-230); a read posts the PTE writes.
-// Xe2 uses the GuC TLB invalidation descriptor registers when GuC isn't running (xe_guc_tlb_inval.c:92-97).
+// Xe2 uses the GuC TLB invalidation descriptor registers when GuC isn't running (xe_guc_tlb_inval.c:92-97), 12.70
+// GUC_TLB_INV_CR of both GTs (guc_ggtt_invalidate(), intel_ggtt.c:241-259).
 void ggtt_flush(Device& d) {
     (void)d.mmio.rd(kGsmOffset);
+    if (d.mtl) {
+        constexpr uint32_t kGucTlbInvCr = 0xcee8;
+        const FwGuard fw(d, kFwGt | kFwMediaGt);
+        d.wr(kGucTlbInvCr, 1);
+        if (d.media) d.wr(kMediaGsi + kGucTlbInvCr, 1);
+    }
     if (d.bmg) {
         const FwGuard fw(d, kFwGt);
         d.wr(0xcf80, 1u << 6); // PVC_GUC_TLB_INV_DESC1_INVALIDATE

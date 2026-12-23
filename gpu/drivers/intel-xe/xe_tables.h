@@ -6,6 +6,9 @@
 //   drivers/gpu/drm/i915/intel_uncore.c:1361 __gen12_fw_ranges
 //   drivers/gpu/drm/i915/intel_uncore.c:1053 gen12_shadowed_regs
 //   drivers/gpu/drm/i915/gt/intel_mocs.c:318 dg1_mocs_table
+//   drivers/gpu/drm/i915/gt/intel_mocs.c:382 mtl_mocs_table
+//   drivers/gpu/drm/i915/gt/intel_mocs.c:462 get_mocs_settings
+//   drivers/gpu/drm/i915/gt/intel_gtt.c:521 xelpg_setup_private_ppat
 //   drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c:462 _icl_combo_phy_trans_hdmi
 //   drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c:555 _dg1_combo_phy_trans_dp_rbr_hbr
 //   drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c:574 _dg1_combo_phy_trans_dp_hbr2_hbr3
@@ -15,6 +18,10 @@
 //   drivers/gpu/drm/i915/display/intel_combo_phy.c:34 icl_procmon_values
 //   drivers/gpu/drm/i915/gt/intel_lrc.c:227 gen12_xcs_offsets
 //   drivers/gpu/drm/i915/gt/intel_lrc.c:455 gen12_rcs_offsets
+//   drivers/gpu/drm/i915/gt/intel_lrc.c:259 dg2_xcs_offsets
+//   drivers/gpu/drm/xe/xe_lrc.c:558 xe2_rcs_offsets
+//   drivers/gpu/drm/xe/xe_lrc.c:573 xe2_bcs_offsets
+//   drivers/gpu/drm/xe/xe_lrc.c:584 xe2_xcs_offsets
 //   drivers/gpu/drm/i915/gt/intel_gt_regs.h, intel_engine_regs.h, intel_gpu_commands.h: register and command macros
 // Regenerate with gpu/drivers/intel-xe/gen/xegen.cc; do not edit.
 //
@@ -25,6 +32,7 @@
 // Copyright © 2015 Intel Corporation
 // Copyright © 2018 Intel Corporation
 // Copyright © 2020 Intel Corporation
+// Copyright © 2021 Intel Corporation
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
 // copy of this software and associated documentation files (the "Software"),
@@ -163,6 +171,26 @@ inline constexpr MocsEntry kDg1Mocs[] = {
     {63, 0x00000000, 0x0010},
 };
 
+// MTL MOCS entries {index, GLOBAL_MOCS, LNCFCMOCS half} (mtl_mocs_table).
+inline constexpr MocsEntry kMtlMocs[] = {
+    {0, 0x00000000, 0x00b0},
+    {1, 0x00000100, 0x00b0},
+    {2, 0x00000100, 0x0090},
+    {3, 0x0000010c, 0x0090},
+    {4, 0x00000100, 0x00d0},
+    {5, 0x0000010c, 0x00d0},
+    {6, 0x00000100, 0x0010},
+    {7, 0x0000010c, 0x0010},
+    {8, 0x00000100, 0x0050},
+    {9, 0x0000010c, 0x0050},
+    {14, 0x00000104, 0x00b0},
+    {15, 0x00000100, 0x0050},
+};
+inline constexpr uint32_t kMtlMocsEntries = 16, kMtlMocsUc = 9, kMtlMocsUnused = 1;
+
+// MTL PAT entries 0.. (xelpg_setup_private_ppat); the rest stay at the hardware default.
+inline constexpr uint32_t kMtlPat[] = {0x00, 0x04, 0x0c, 0x02, 0x03};
+
 // Combo PHY HDMI levels, used by DG1 (_icl_combo_phy_trans_hdmi).
 inline constexpr ComboBufTrans kHdmiTrans[] = {
     {0x0a, 0x60, 0x3f, 0x00, 0x00},
@@ -283,19 +311,31 @@ inline constexpr uint8_t kGen12RcsOffsets[] = {
     0x1d, 0x83, 0x1e, 0x83, 0x1f, 0x1a, 0x21, 0x81, 0x00,
 };
 
-// Xe2 (Battlemage) context image layouts (Linux xe_lrc.c xe2_{rcs,bcs,xcs}_offsets).
+// Gfx12.55 and later xCS context image layout bytes for set_offsets() (dg2_xcs_offsets).
+inline constexpr uint8_t kDg2XcsOffsets[] = {
+    0x81, 0x4f, 0x81, 0x11, 0x0d, 0x0c, 0x0e, 0x0f, 0x5a, 0x50, 0x44, 0x70,
+    0x71, 0x72, 0x60, 0x81, 0x2d, 0x48, 0x49, 0x81, 0x49, 0x81, 0x6a, 0x81,
+    0x23, 0x81, 0x22, 0x81, 0x21, 0x81, 0x20, 0x81, 0x1f, 0x81, 0x1e, 0x81,
+    0x1d, 0x81, 0x1c, 0x00,
+};
+
+// Xe2 RCS context image layout bytes for set_offsets() (xe2_rcs_offsets).
 inline constexpr uint8_t kXe2RcsOffsets[] = {
     0x81, 0x4f, 0x81, 0x11, 0x0d, 0x0c, 0x0e, 0x0f, 0x5a, 0x50, 0x44, 0x70,
     0x71, 0x72, 0x60, 0x81, 0x2d, 0x48, 0x49, 0x81, 0x49, 0x81, 0x6a, 0x81,
     0x6b, 0x42, 0x81, 0x21, 0x81, 0x20, 0x81, 0x1f, 0x81, 0x1e, 0x81, 0x1d,
     0x81, 0x1c, 0x82, 0x42, 0x82, 0x6a, 0x82, 0x6b, 0x86, 0x01, 0x32, 0x00,
 };
+
+// Xe2 BCS context image layout bytes for set_offsets() (xe2_bcs_offsets).
 inline constexpr uint8_t kXe2BcsOffsets[] = {
     0x81, 0x4f, 0x81, 0x11, 0x0d, 0x0c, 0x0e, 0x0f, 0x5a, 0x50, 0x44, 0x70,
     0x71, 0x72, 0x60, 0x81, 0x2d, 0x48, 0x49, 0x81, 0x49, 0x81, 0x6a, 0x81,
     0x6b, 0x42, 0x81, 0x21, 0x81, 0x20, 0x81, 0x1f, 0x81, 0x1e, 0x81, 0x1d,
     0x81, 0x1c, 0x8d, 0x42, 0x81, 0x00, 0x81, 0x01, 0x00,
 };
+
+// Xe2 xCS context image layout bytes for set_offsets() (xe2_xcs_offsets).
 inline constexpr uint8_t kXe2XcsOffsets[] = {
     0x81, 0x4f, 0x81, 0x11, 0x0d, 0x0c, 0x0e, 0x0f, 0x5a, 0x50, 0x44, 0x70,
     0x71, 0x72, 0x60, 0x81, 0x2d, 0x48, 0x49, 0x81, 0x49, 0x81, 0x6a, 0x81,

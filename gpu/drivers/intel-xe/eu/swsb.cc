@@ -54,6 +54,7 @@ Pipe sync_pipe(const Inst& i, const Gen& g) {
         if (r.file == File::kArf && r.nr == kArfNull) continue;
         wide |= type_size(r.type) >= 8, integer |= !is_float(r.type);
     }
+    if (wide && g.df_math) return kPipeNone; // not documented: such instructions are out of order there anyway
     return wide ? kPipeLong : integer ? kPipeInt : kPipeFloat;
 }
 
