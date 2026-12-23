@@ -920,7 +920,8 @@ void positions(const char* dir) {
     check(ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0, "start again", errno);
     g_handled = static_cast<volatile int*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
     if (g_handled == MAP_FAILED) return check(false, "shared memory", errno);
-    g_handled[0] = g_handled[1] = 0;
+    g_handled[0] = 0;
+    g_handled[1] = 0;
     const pid_t writer = fork();
     if (writer == 0) {
         char record[kRecord];
