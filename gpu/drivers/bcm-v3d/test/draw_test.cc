@@ -70,6 +70,11 @@ uint64_t submit(Device&, Queue& q, const Job& j) {
     g_jobs.push_back(j);
     return q.next_seq++;
 }
+// The test's GPU finishes jobs once asked
+void progress(Device&, Queue& q) { q.done_seq = q.next_seq - 1; }
+bool wait(Device& d, Queue& q, uint64_t seq, uint64_t) { return progress(d, q), q.done_seq >= seq; }
+bool flush(Device& d) { return batch_flush(d, g_pipe.queue, g_pipe.arena, g_pipe.batch); }
+void wait_idle_hook(FbDev*) { flush(*g_pipe.dev), g_pipe.queue.done_seq = g_pipe.queue.next_seq - 1; }
 
 #ifdef DRAW_TEST_STUB_COMPILER
 // Programs of the shape the compiler produces; the code is QPU nops
@@ -219,6 +224,23 @@ static void test_draw(uint32_t ver) {
     CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kIndexedPrimList) == 1);
     CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kBaseVertexBaseInstance) == 2);
     CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kFlatShadeFlags) == 4);
+    // An occlusion query around one draw: the binning list counts into its slot, then stops
+    P::Query* q = fb.pipe_query_create(&fb, abi::PipeQueryType::kSamplesPassed, 0);
+    CHECK(q && fb.pipe_query_begin(&fb, q));
+    const uint32_t oq = g_pipe.oq_addr;
+    st.count_samples = true;
+    dr = {}, dr.count = 3;
+    CHECK(oq && fb.pipe_draw(&fb, st, dr));
+    CHECK(fb.pipe_query_end(&fb, q));
+    st.count_samples = false;
+    CHECK(fb.pipe_draw(&fb, st, dr) && g_pipe.batch.oq == 0);
+    *reinterpret_cast<uint32_t*>(sys_cpu(&fb, oq - kVaBase, 4)) = 42; // what the TLB would have counted
+    uint64_t passed_samples = 0;
+    CHECK(fb.pipe_query_result(&fb, q, true, passed_samples) == fb::QueryState::kReady && passed_samples == 42);
+    CHECK(!g_pipe.batch.open); // the result flushed the batch
+    validate_last(ver);
+    CHECK(count_op(ver, g_jobs.back().bin_start, g_jobs.back().bin_end, cl::kOcclusionQueryCounter) == 3);
+    fb.pipe_query_destroy(&fb, q);
     // Render to level 1 of a mipmapped texture in the driver's layout: a UIF or UB-linear store
     P::Texture rt_tex;
     rt_tex.fmt = abi::PipeFmt::kR8G8B8A8Unorm, rt_tex.width = rt_tex.height = 256, rt_tex.levels = 3;
@@ -266,6 +288,8 @@ static void test_draw(uint32_t ver) {
     clear_release(&fb);
     g_pipe.arena.release(d);
     g_pipe.queue = Queue{};
+    for (Bo& b : g_pipe.oq_pages) bo_free(d, b);
+    g_pipe.oq_pages.clear(), g_pipe.oq_free.clear();
     for (Region& r : g_mem) std::free(r.cpu);
     g_mem.clear();
 }

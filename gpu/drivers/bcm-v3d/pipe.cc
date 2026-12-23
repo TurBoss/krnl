@@ -201,6 +201,8 @@ bool clear(FbDev*, P::State& st, const P::Clear& c) {
 
 } // namespace
 
+void wait_idle_hook(FbDev* self) { wait_idle(self); }
+
 void reclaim(Device& d) { g_pipe.arena.reclaim(d, g_pipe.queue); }
 
 bool flush(Device& d) {

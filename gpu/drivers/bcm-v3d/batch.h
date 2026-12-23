@@ -34,6 +34,7 @@ struct Batch {
     FrameLayout layout;
     ClStream bcl;
     uint32_t draws = 0;
+    uint32_t oq = 0; // occlusion counter the binning list counts into, 0: none
     bool cleared_color[kMaxRts] = {}, cleared_zs = false;
 };
 

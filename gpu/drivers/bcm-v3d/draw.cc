@@ -7,6 +7,7 @@
 #include "core/mem.h"
 #include "drivers/bcm-v3d/pipe.h"
 #include "drivers/bcm-v3d/qpu.h"
+#include "drivers/bcm-v3d/query.h"
 #include "drivers/bcm-v3d/records.h"
 #include "drivers/bcm-v3d/state.h"
 #include "drivers/bcm-v3d/texture.h"
@@ -323,7 +324,7 @@ bool supported(const P::State& st, const P::Draw& dr, uint32_t ver) {
     uint32_t prim = 0;
     if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir || st.gs || st.tcs || st.ff) return false;
     if (!prim_of(dr.prim, prim) || !state_supported(ver, st)) return false;
-    if (st.so.nbuf || st.count_samples || st.count_prims || st.count_stats || st.gfx_stores) return false;
+    if (st.so.nbuf || st.count_prims || st.count_stats || st.gfx_stores) return false;
     if (P::target_samples(st) != 1) return false;
     if (dr.indexed) {
         const uint32_t ib = st.ib.index_bytes;
@@ -410,6 +411,8 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     DrawBounds bounds;
     if (!emit_state(s, ver, st, b, lines_or_points(dr.prim), fp.writes_z || fp.disable_ez, bounds)) return false;
     varying_flags(s, ver, st, fp);
+    const uint32_t oq = st.count_samples ? g_pipe.oq_addr : 0;
+    if (oq != b.oq) cl::occlusion_query_counter(s.w(), ver, oq), b.oq = oq;
     cl::vcm_cache_size(s.w(), ver, vcm_bin, vcm);
     cl::gl_shader_state(s.w(), ver, rec_gpu, nattr);
 
@@ -463,6 +466,7 @@ void caps(FbDev*, abi::PipeCaps& c) {
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;
     c.max_point_size = fbits(512.0f), c.max_line_width = fbits(32.0f); // Mesa V3D_MAX_POINT_SIZE, V3D_MAX_LINE_WIDTH
     c.sample_counts = 1;
+    c.samples_bits = 32;
 }
 
 } // namespace
@@ -475,6 +479,7 @@ void attach_draw(FbDev& fb) {
     fb.pipe_caps = caps;
     fb.pipe_shader_create = shader_create, fb.pipe_shader_destroy = shader_destroy;
     fb.pipe_draw = draw, fb.pipe_draw_supported = draw_supported, fb.pipe_clear = clear_hook;
+    attach_queries(fb);
 }
 
 } // namespace fb::v3d
