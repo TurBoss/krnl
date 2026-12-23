@@ -1,0 +1,39 @@
+#!/bin/sh
+# Builds and runs the host test of the Tegra vertex program compiler against the VP model: run_vp.sh [-v] [seed]
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# SPDX-License-Identifier: GPL-2.0-only
+cd "$(dirname "$0")/../../../.." || exit 1
+out=objs/nvidia-tegra-vp
+d=gpu/drivers/nvidia-tegra
+vp="$d/vp/compile.cc $d/vp/ra.cc $d/vp/emit.cc"
+mkdir -p $out/tmp || exit 1
+export TMPDIR=$PWD/$out/tmp
+freestanding="-std=c++20 -ffreestanding -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -Wall -Wextra -Werror -Iinclude -Iuser -Igpu"
+for f in $vp; do
+    ${CXX:-g++} $freestanding -nostdinc++ -O2 -c $f -o $out/$(basename $f .cc)_freestanding.o || exit 1
+done
+# The krnl user flags of ARCH=arm (Tegra 2/3) and ARCH=x86_64
+if command -v clang++ >/dev/null 2>&1; then
+    for f in $vp; do
+        clang++ --target=arm-unknown-none-eabi -march=armv6k -marm -mfpu=vfp -mfloat-abi=softfp -mtp=cp15 -nostdinc++ \
+            -fno-pic -fno-pie -ftls-model=local-exec -O2 -fno-c++-static-destructors -ffunction-sections -fdata-sections \
+            $freestanding -c $f -o $out/$(basename $f .cc)_arm.o || exit 1
+        clang++ --target=x86_64-unknown-none-elf -mno-red-zone -mcmodel=large -nostdinc++ -fno-pic -fno-pie -O2 \
+            -fno-c++-static-destructors $freestanding -c $f -o $out/$(basename $f .cc)_x86_64.o || exit 1
+    done
+fi
+. scripts/host-objs.sh
+. scripts/host-rivr.sh
+export VP_FLAGS="-std=c++20 -O1 -g -Wall -Wextra -Werror -Wno-missing-field-initializers -ffp-contract=off -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined -Iinclude -Iuser -Igpu -I. -isystem rivr -isystem rivr/comp"
+common="gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/shader/spirv.cc $(ls gpu/core/shader/glsl/*.cc | tr '\n' ' ')"
+srcs="$common $vp $d/test/vp_test.cc"
+obj() { echo "$out/$(echo "$1" | tr / _).o"; }
+for f in $srcs; do host_stale "$(obj "$f")" && echo "$f"; done | xargs -r -P "${JOBS:-6}" -I{} sh -c '
+    ${CXX:-g++} $VP_FLAGS -MD -c "{}" -o '"$out"'/$(echo "{}" | tr / _).o' || exit 1
+objs=""
+for f in $srcs; do objs="$objs $(obj "$f")"; done
+rm -f $out/vp_test
+${CXX:-g++} -fsanitize=address,undefined $objs rivr/build/librivr.a -lpthread -o $out/vp_test || exit 1
+# rivr targets and the glsl prelude cache live as long as the process
+export ASAN_OPTIONS="detect_leaks=0 ${ASAN_OPTIONS}"
+exec $out/vp_test "$@"
