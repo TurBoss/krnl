@@ -38,6 +38,11 @@ static_assert(sizeof(TrapFrame32) == 80, "TrapFrame32 must be 80 bytes");
 static_assert(sizeof(TrapFrame32) <= sizeof(hal::TaskContext::storage), "TaskContext too small for ARM32");
 
 // Portable ARMv6 + ARMv7 CP15 barriers & cache/TLB maintenance.
+#if __ARM_ARCH >= 7
+inline void dsb() { asm volatile("dsb" ::: "memory"); }
+inline void dmb() { asm volatile("dmb" ::: "memory"); }
+inline void isb() { asm volatile("isb" ::: "memory"); }
+#else
 inline void dsb() {
     uint32_t zero = 0;
     asm volatile("mcr p15, 0, %0, c7, c10, 4" : : "r"(zero) : "memory");
@@ -52,6 +57,7 @@ inline void isb() {
     uint32_t zero = 0;
     asm volatile("mcr p15, 0, %0, c7, c5, 4" : : "r"(zero) : "memory");
 }
+#endif
 
 inline void dccmvac(uintptr_t va) {
     asm volatile("mcr p15, 0, %0, c7, c10, 1" : : "r"(va) : "memory");
@@ -399,19 +405,22 @@ inline void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
                             g_state.current_task->r[0], g_state.current_task->cpsr);
 }
 
+// ARMv7 defines only the WFI instruction, ARMv6 the CP15 operation
+#if __ARM_ARCH >= 7
+#define KRNL_ARM_WFI "dsb\n wfi\n"
+#else
+#define KRNL_ARM_WFI "mcr p15, 0, %0, c7, c0, 4\n"
+#endif
+
 inline void wait_for_interrupt() {
     uint32_t zero = 0;
-    asm volatile(
-        "cpsie i\n"
-        "mcr p15, 0, %0, c7, c0, 4\n" // ARMv6/v7 WFI
-        "cpsid i\n"
-        : : "r"(zero) : "memory");
+    asm volatile("cpsie i\n" KRNL_ARM_WFI "cpsid i\n" : : "r"(zero) : "memory");
 }
 
 [[noreturn]] inline void halt() {
     uint32_t zero = 0;
     asm volatile("cpsid if" ::: "memory");
-    for (;;) asm volatile("mcr p15, 0, %0, c7, c0, 4" : : "r"(zero) : "memory");
+    for (;;) asm volatile(KRNL_ARM_WFI : : "r"(zero) : "memory");
 }
 
 inline hal::CpuId cpu_id() { return 0; }
