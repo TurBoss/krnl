@@ -123,6 +123,7 @@ constexpr PdevDesc kPdevs[] = {
     {0x00000000u, 0x00800000u, 17u, abi::kPlatformMagicst2Fb, "samsung,magicst2-fb"},
     {0x04000000u, 0x40u, 0u, abi::kPlatformMagicst2Fb, "brooktree,bt459"},
     {0x08000000u, 0x80u, 0u, abi::kPlatformMagicst2Fb, "ti,tms34020"},
+    {0x1e000a00u, 0x10u, 18u, abi::kPlatformMagicst2Kbd, "intel,8042"},
 };
 hal::PlatformDevice g_platform_devs[sizeof(kPdevs) / sizeof(kPdevs[0])];
 uint32_t g_platform_dev_count = 0;

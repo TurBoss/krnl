@@ -16,6 +16,7 @@ inline constexpr uint8_t kPs2CmdEnableAux = 0xA8, kPs2CmdEnableKbd = 0xAE, kPs2C
 inline constexpr uint8_t kPs2CmdTest = 0xAA, kPs2TestOk = 0x55, kPs2CmdTestKbd = 0xAB, kPs2CmdWriteOutput = 0xD1;
 inline constexpr uint8_t kPs2Resend = 0xFE; // a device's answer, or the controller's for a missing one
 inline constexpr uint8_t kPs2CmdReset = 0xFE; // pulses the CPU's reset line
-inline constexpr uint8_t kPs2ConfigKbdIrq = 0x01, kPs2ConfigAuxIrq = 0x02, kPs2ConfigTranslate = 0x40;
+inline constexpr uint8_t kPs2ConfigKbdIrq = 0x01, kPs2ConfigAuxIrq = 0x02, kPs2ConfigKbdOff = 0x10, kPs2ConfigAuxOff = 0x20,
+                         kPs2ConfigTranslate = 0x40;
 
 } // namespace hw

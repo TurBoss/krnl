@@ -326,11 +326,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else if (ep == ep_ctl && buf) {
                 char out[640];
                 size_t p = usr::fmt_buf(
-                    out, "drv=%s hw=%u kbd_q=%u mouse_q=%u",
+                    out, "drv=%s hw=%u kbd_q=%u mouse_q=%u kbd_irq=%u mouse_irq=%u poll_ms=%u",
                     (drv && drv->name) ? drv->name : "none",
                     (drv && drv->hw_present) ? 1u : 0u,
                     static_cast<unsigned>(state.kbd.count()),
-                    static_cast<unsigned>(state.mouse.count()));
+                    static_cast<unsigned>(state.mouse.count()),
+                    drv ? drv->kbd_irq : 0u, drv ? drv->mouse_irq : 0u, drv ? drv->poll_ms : 0u);
                 if (drv && drv->ps2_aux) {
                     p = usr::fmt_append(
                         out, p, " aux_ack=%u aux_packets=%u aux_stream_ack=%u aux_bytes=%u aux_errors=%u aux_unsynced=%u aux_moves=%u",
