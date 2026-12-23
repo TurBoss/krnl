@@ -304,7 +304,7 @@ uint32_t sis_pipe_fmt_caps(FbDev* self, PipeFmt f) {
     const SisDev* d = sis(self);
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u; // the CPU reads vertices
     uint32_t dfmt, cpp;
-    if (texel_format(d->gen, f)) c |= abi::kFmtCapFilter;
+    if (texel_format(d->gen, f)) c |= abi::kFmtCapFilter | (pipe::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
     if (target_format(f, dfmt, cpp)) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
     return f == PipeFmt::kZ16Unorm || (f == PipeFmt::kZ24UnormS8Uint && !is6326(d)) ? c | abi::kFmtCapRender : c;
 }
