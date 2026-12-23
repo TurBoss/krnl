@@ -10,7 +10,9 @@
 namespace fb {
 void attach_mali400(abi::IoRing& ring, FbDev& display);
 void attach_mali_bifrost(abi::IoRing& ring, FbDev& display);
+void attach_mali_valhall(abi::IoRing& ring, FbDev& display);
 void attach_pvr_rogue(abi::IoRing& ring, FbDev& display);
+void attach_powervr_pcx(abi::IoRing& ring, FbDev& display);
 
 namespace {
 
@@ -357,7 +359,9 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
     return nullptr;
 }
 
-FbDev* probe_fb(abi::IoRing& ring) {
+namespace {
+
+FbDev* probe_display(abi::IoRing& ring) {
     // 0. Prefer native hardware GPU drivers (e.g., Matrox MGA G400 KMS + 2D/3D accel).
     if (FbDev* d = probe_pci_table(ring, kNativeGpuDrivers,
                                    sizeof(kNativeGpuDrivers) / sizeof(kNativeGpuDrivers[0]))) {
@@ -378,6 +382,7 @@ FbDev* probe_fb(abi::IoRing& ring) {
         });
         if (plat) {
             attach_mali_bifrost(ring, *plat);
+            attach_mali_valhall(ring, *plat);
             return plat;
         }
     }
@@ -386,6 +391,7 @@ FbDev* probe_fb(abi::IoRing& ring) {
     if (FbDev* d = probe_boot_fb(ring)) {
         attach_mali400(ring, *d);
         attach_mali_bifrost(ring, *d);
+        attach_mali_valhall(ring, *d);
         attach_pvr_rogue(ring, *d);
         return d;
     }
@@ -417,6 +423,15 @@ FbDev* probe_fb(abi::IoRing& ring) {
         return &g_mem_fb;
     }
     return nullptr;
+}
+
+} // namespace
+
+// The display, then a render-only card for it
+FbDev* probe_fb(abi::IoRing& ring) {
+    FbDev* d = probe_display(ring);
+    if (d && d->hw_present) attach_powervr_pcx(ring, *d);
+    return d;
 }
 
 } // namespace fb

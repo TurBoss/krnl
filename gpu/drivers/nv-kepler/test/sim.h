@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,8 @@ struct Config {
     uint64_t bar1;
     std::vector<uint32_t> top;      // device info table words
     uint32_t pbdmas;                // PBDMA enable bits that stick
+    std::vector<uint8_t> tpcs = {2}; // TPCs per GPC
+    uint32_t rops = 2;
 };
 
 // envytools gf100_vm.xml: PDE LPT in the low word (aperture 1:0, address >> 12 in 31:4), SPT in the high word
@@ -50,6 +53,8 @@ public:
     std::map<uint32_t, std::vector<uint32_t>> runlists; // runlist id -> channel ids
     std::map<std::string, uint32_t> mthd_count;         // method writes by class header name
     uint32_t launches = 0;
+    uint32_t acquires = 0, acquire_waits = 0; // host semaphore acquires passed, and polls that had to wait
+    std::set<uint32_t> held; // channels pump() leaves alone
 
     explicit Gpu(Config c) : cfg(std::move(c)) {
         uint64_t lcomm = ~0ull, total = 0;
@@ -143,6 +148,51 @@ public:
     void mmio_wr(uint32_t r, uint32_t v);
     void pump();
 
+    // PGRAPH model (gr_sim.h)
+    struct Falcon {
+        std::vector<uint32_t> imem, dmem;
+        uint32_t ipos = 0, dpos = 0, tag = 0;
+        bool started = false;
+    };
+    struct GrWrite {
+        uint32_t reg, val, phase;
+    };
+    Falcon fecs, gpccs;
+    uint32_t gr_phase = 0; // 0 init, 1 ctxsw running, 2 context bound, 3 golden saved
+    uint32_t ctx_size = 0x30000, fecs_status = 0;
+    uint32_t uc_caps = 0x60 | 0x40 << 9;
+    uint64_t bound_inst = 0;
+    std::vector<GrWrite> gr_log;                     // PGRAPH register writes
+    std::vector<std::pair<uint32_t, uint32_t>> bundles, methods;
+    std::vector<uint32_t> fecs_cmds;
+    bool gr_rd(uint32_t r, uint32_t& v);
+    bool gr_wr(uint32_t r, uint32_t v);
+    uint32_t ppc_nr() const { return cfg.chipset == 0xf0 || cfg.chipset == 0xf1 ? 2 : 1; }
+    bool gr_class(uint32_t c) const;
+
+    // GR object model (gr_pipe_sim.h)
+    ClassHdr cls3d, clscp, clsi2m, cls2d;
+    QmdHdr qmd;
+    bool gr_hdrs = false;
+    struct I2m {
+        uint64_t va = 0;
+        uint32_t left = 0; // bytes the launch still expects
+    };
+    std::map<uint32_t, I2m> i2m; // per channel
+    uint64_t i2m_bytes = 0;
+    uint32_t i2m_launches = 0, reports = 0, zpass_count = 0;
+    bool zpass = false;
+    std::vector<std::map<uint32_t, uint32_t>> draws; // 3D method state at every END
+    struct Grid {
+        std::vector<uint32_t> qmd;
+        uint64_t va;
+        std::map<uint32_t, std::vector<uint8_t>> cbs; // valid constant buffers as launched
+    };
+    std::vector<Grid> grids;
+    void load_gr_hdrs();
+    void gr_method(uint32_t chid, uint64_t inst, uint32_t cls, std::map<uint32_t, uint32_t>& m, uint32_t mthd, uint32_t data);
+    uint32_t state(uint32_t chid, uint32_t subc, uint32_t mthd) { return chan_state[chid].subc[subc].m[mthd]; } // last written
+
 private:
     struct Subc {
         uint32_t cls = 0;
@@ -150,14 +200,16 @@ private:
     };
     struct ChanState {
         Subc subc[8];
+        uint32_t at = 0, k = 0; // packet header word and method of the current GPFIFO entry, while an acquire waits
+        bool waiting = false;
     };
     std::map<uint32_t, ChanState> chan_state;
 
     void check_bar1();
     void runlist_submit(uint32_t base, uint32_t ctl);
     void run_chan(uint32_t chid);
-    void method(uint32_t chid, uint64_t inst, uint32_t subc, uint32_t mthd, uint32_t data);
-    void host_method(uint32_t chid, uint64_t inst, Subc& s, uint32_t mthd, uint32_t data);
+    bool method(uint32_t chid, uint64_t inst, uint32_t subc, uint32_t mthd, uint32_t data);
+    bool host_method(uint32_t chid, uint64_t inst, Subc& s, uint32_t mthd, uint32_t data);
     void ce_launch(uint64_t inst, Subc& s, uint32_t flags);
     bool vwrite(uint64_t inst, uint64_t va, const uint8_t* p, uint32_t n, uint32_t want_kind);
     bool vread(uint64_t inst, uint64_t va, uint8_t* p, uint32_t n, uint32_t want_kind);
@@ -179,6 +231,7 @@ inline uint64_t bl_offset(uint64_t x, uint64_t y, uint64_t z, uint32_t width_byt
 }
 
 inline uint32_t Gpu::mmio_rd(uint32_t r) {
+    if (uint32_t v; gr_rd(r, v)) return v;
     if (r >= 0x700000 && r < 0x800000) return rd32((uint64_t(pramin_base) << 16) + (r - 0x700000));
     switch (r) {
     case 0x000000: return cfg.chipset << 20 | 0x000000a1;
@@ -214,6 +267,7 @@ inline uint32_t Gpu::mmio_rd(uint32_t r) {
 }
 
 inline void Gpu::mmio_wr(uint32_t r, uint32_t v) {
+    if (gr_wr(r, v)) return;
     if (r >= 0x700000 && r < 0x800000) return wr32((uint64_t(pramin_base) << 16) + (r - 0x700000), v);
     switch (r) {
     case 0x001700: pramin_base = v; return;
@@ -265,7 +319,7 @@ inline void Gpu::pump() {
     for (const auto& [id, list] : runlists)
         for (uint32_t chid : list) {
             const uint32_t ctrl = reg(0x800004 + chid * 8);
-            if ((ctrl & 0x400) && !(ctrl & 0x800)) run_chan(chid);
+            if ((ctrl & 0x400) && !(ctrl & 0x800) && !held.count(chid)) run_chan(chid);
         }
 }
 
@@ -291,58 +345,78 @@ inline void Gpu::run_chan(uint32_t chid) {
         auto word = [&](uint32_t i) {
             return uint32_t(pb[i * 4]) | pb[i * 4 + 1] << 8 | pb[i * 4 + 2] << 16 | uint32_t(pb[i * 4 + 3]) << 24;
         };
-        for (uint32_t i = 0; i < len;) {
-            const uint32_t h = word(i++);
+        ChanState& cs = chan_state[chid];
+        for (uint32_t i = cs.waiting ? cs.at : 0; i < len;) {
+            const uint32_t at = i, h = word(i++);
             const uint32_t op = h >> 29, subc = h >> 13 & 7, mthd = (h & 0xfff) << 2, n = h >> 16 & 0x1fff;
             if (op == 4) {
-                method(chid, inst, subc, mthd, n);
+                if (!method(chid, inst, subc, mthd, n)) return (void)(cs.waiting = true, cs.at = at, cs.k = 0);
+                cs.waiting = false;
                 continue;
             }
             if (op != 1 && op != 3 && op != 5) return error("push header " + hex(h));
+            const uint32_t k0 = cs.waiting ? cs.k : 0;
+            cs.waiting = false;
             for (uint32_t k = 0; k < n; ++k) {
                 if (i >= len) return error("push packet runs past the gpfifo entry");
                 const uint32_t m = op == 1 ? mthd + k * 4 : op == 5 && k ? mthd + 4 : mthd;
-                method(chid, inst, subc, m, word(i++));
+                if (k >= k0 && !method(chid, inst, subc, m, word(i))) return (void)(cs.waiting = true, cs.at = at, cs.k = k);
+                ++i;
             }
         }
+        cs.waiting = false;
         get = (get + 1) & (entries - 1);
         wr32(userd + 0x88, get);
     }
 }
 
-inline void Gpu::method(uint32_t chid, uint64_t inst, uint32_t subc, uint32_t mthd, uint32_t data) {
+// false: an acquire waits, the method runs again on the next pump
+inline bool Gpu::method(uint32_t chid, uint64_t inst, uint32_t subc, uint32_t mthd, uint32_t data) {
     Subc& s = chan_state[chid].subc[subc];
     if (mthd < 0x100) return host_method(chid, inst, s, mthd, data);
-    if (s.cls != 0xa0b5) return error("method " + hex(mthd) + " on subchannel without object");
+    if (gr_class(s.cls)) return gr_method(chid, inst, s.cls, s.m, mthd, data), true;
+    if (s.cls != 0xa0b5) return error("method " + hex(mthd) + " on subchannel without object"), true;
     const ClassMethod* cm = copy.find(mthd);
-    if (!cm) return error("cla0b5 has no method " + hex(mthd));
+    if (!cm) return error("cla0b5 has no method " + hex(mthd)), true;
     if (data & ~cm->fields) error(cm->name + ": bits " + hex(data & ~cm->fields) + " outside its fields");
     ++mthd_count[cm->name];
     s.m[mthd] = data;
     if (mthd == copy.value("NVA0B5_LAUNCH_DMA")) ce_launch(inst, s, data);
+    return true;
 }
 
-inline void Gpu::host_method(uint32_t, uint64_t inst, Subc& s, uint32_t mthd, uint32_t data) {
+inline bool Gpu::host_method(uint32_t chid, uint64_t inst, Subc& s, uint32_t mthd, uint32_t data) {
     const ClassMethod* cm = host.find(mthd);
-    if (!cm) return error("cla06f has no method " + hex(mthd));
+    if (!cm) return error("cla06f has no method " + hex(mthd)), true;
     if (data & ~cm->fields) error(cm->name + ": bits " + hex(data & ~cm->fields) + " outside its fields");
     ++mthd_count[cm->name];
     s.m[mthd] = data;
     if (mthd == host.value("NVA06F_SET_OBJECT")) {
         s.cls = data & 0xffff;
-        if (s.cls != 0xa0b5) error("unexpected class " + hex(s.cls));
+        const bool gr_chan = (reg(0x800004 + chid * 8) >> 16 & 0xf) == 0;
+        if (gr_chan ? !gr_class(s.cls) : s.cls != 0xa0b5) error("unexpected class " + hex(s.cls));
         if (data >> 16 & 0x1f) error("SET_OBJECT engine not 0");
-        return;
+        return true;
     }
-    if (mthd != host.value("NVA06F_SEMAPHORED")) return;
+    if (mthd != host.value("NVA06F_SEMAPHORED")) return true;
     const uint64_t va = (uint64_t(s.m[host.value("NVA06F_SEMAPHOREA")]) & 0xff) << 32 | s.m[host.value("NVA06F_SEMAPHOREB")];
     const uint32_t payload = s.m[host.value("NVA06F_SEMAPHOREC")];
-    if ((data & 0xf) != host.value("NVA06F_SEMAPHORED_OPERATION_RELEASE")) return error("semaphore op " + hex(data));
+    const uint32_t op = data & 0xf;
+    if (op == host.value("NVA06F_SEMAPHORED_OPERATION_ACQ_GEQ")) {
+        uint8_t v[4];
+        if (!vread(inst, va, v, 4, 0)) return true;
+        const uint32_t cur = uint32_t(v[0]) | v[1] << 8 | v[2] << 16 | uint32_t(v[3]) << 24;
+        if (cur >= payload) return ++acquires, true;
+        ++acquire_waits;
+        return false;
+    }
+    if (op != host.value("NVA06F_SEMAPHORED_OPERATION_RELEASE")) return error("semaphore op " + hex(data)), true;
     const bool four = data >> 24 & 1;
     uint8_t rep[16] = {};
     for (int i = 0; i < 4; ++i) rep[i] = uint8_t(payload >> (i * 8));
     for (int i = 0; i < 8 && !four; ++i) rep[8 + i] = uint8_t(now >> (i * 8));
     (void)vwrite(inst, va, rep, four ? 4 : 16, 0);
+    return true;
 }
 
 inline bool Gpu::vread(uint64_t inst, uint64_t va, uint8_t* p, uint32_t n, uint32_t want_kind) {
@@ -437,3 +511,6 @@ inline void Gpu::ce_launch(uint64_t inst, Subc& s, uint32_t f) {
 }
 
 } // namespace sim
+
+#include "gr_sim.h"
+#include "gr_pipe_sim.h"
