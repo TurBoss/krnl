@@ -369,8 +369,8 @@ void tiling_log(const Device& d);
 uint32_t tiled_planes(const Device& d);
 bool display_take(Device& d, uint32_t fb);
 bool display_used(const Device& d, gpu::Vec<GttRange>& used);
-bool display_make_linear(Device& d, uint32_t fb);
-bool display_init(Device& d);
+bool display_make_linear(Device& d, uint32_t fb, bool full); // full: a mode set rather than the firmware's timing
+bool display_init(Device& d, bool full);
 bool show_untiled(Device& d); // shows tiles as if they were rows, to test the checksums
 bool color_show_hook(FbDev* self, const ColorSurf& s, bool vsync);
 

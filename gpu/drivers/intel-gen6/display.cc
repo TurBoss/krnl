@@ -249,8 +249,20 @@ bool snb_display_init(Device& d, uint32_t fb) {
     return d.fail("display: no matching Sandy Bridge plane");
 }
 
+// The preferred timing of the lit port's sink, or of the first port with one when the firmware lit none we know
+static bool boot_modeset(Device& d) {
+    Display& s = d.disp;
+    for (uint32_t p = 0; p < static_cast<uint32_t>(Port::kCount) && !active_output(d); ++p)
+        if (s.outputs[p].sink != Sink::kNone) s.out = static_cast<Port>(p), s.pipe = s.trans = 0;
+    const Output* o = active_output(d);
+    modes::ModeTiming t;
+    if (!o || !modes::mode_preferred(o->edid, o->max_clock, t)) return d.fail("display: no sink with a timing for a mode set");
+    d.log("display: full mode set at boot on port ", static_cast<uint32_t>(s.out));
+    return mode_apply(d, t);
+}
+
 // Apple's firmware shows an X-tiled surface behind a fence; the kernel writes linear rows there.
-bool display_make_linear(Device& d, uint32_t fb) {
+bool display_make_linear(Device& d, uint32_t fb, bool full) {
     const uint32_t ctl = rd(d, reg::kDspCntr), words = d.pitch / 4 * d.height;
     const bool tiled = ctl & reg::kDspTiled;
     gpu::Vec<uint32_t> image;
@@ -266,6 +278,7 @@ bool display_make_linear(Device& d, uint32_t fb) {
     flips_and_cursor(d);
     d.disp.can_scale = true;
     d.hw_set_mode = set_mode_hook;
+    if (full) return boot_modeset(d);
     if (!tiled) return true;
     for (uint32_t i = 0; i < words; ++i) d.pixels[i] = image[i];
     wmb();
@@ -348,21 +361,24 @@ bool display_used(const Device& d, gpu::Vec<GttRange>& used) {
     return ok;
 }
 
-bool display_init(Device& d) {
+// Fastset: the firmware's timing stays when its plane is linear and a size fits, else (or with full) a mode set
+bool display_init(Device& d, bool full) {
     Display& s = d.disp;
     read_timing(d);
     const uint32_t cntr = rd(d, reg::kDspCntr), surf = rd(d, reg::kDspSurf), src = rd(d, reg::kPipeSrc);
     d.log("display: plane ", cntr, " stride ", rd(d, reg::kDspStride));
     d.log("display: surface ", surf, " source size ", src);
     d.log("display: fitter ", d.rd(reg::kPfCtl + d.disp.pipe / reg::kPipeStride * reg::kPfStride), " watermark ", d.rd(reg::kWm0A));
-    if (cntr & reg::kDspTiled) return d.fail("display: the plane shows a tiled surface");
     fences_clear(d);
     flips_and_cursor(d);
-    if (!show_size(d, s.width, s.height) && !show_size(d, d.width, d.height)) return d.fail("display: no mode fits");
+    const bool tiled = cntr & reg::kDspTiled;
+    const bool kept = !full && !tiled && (show_size(d, s.width, s.height) || show_size(d, d.width, d.height));
     outputs_detect(d);
     outputs_hooks(d);
     d.hw_set_mode = set_mode_hook;
-    return true;
+    if (kept) return true;
+    if (!full) d.log(tiled ? "display: the plane shows a tiled surface" : "display: no size fits the firmware's timing");
+    return boot_modeset(d);
 }
 
 bool show_untiled(Device& d) {

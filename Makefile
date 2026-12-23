@@ -1086,7 +1086,7 @@ $(USER_DIR)/libusr_mem.o: user/libusr/mem.cc user/common/memops.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
-ABI_HDRS := $(wildcard include/abi/*.h include/usr/*.h) user/common/read_all.h
+ABI_HDRS := $(wildcard include/abi/*.h include/usr/*.h) user/common/read_all.h user/common/cmdline.h
 LIBC_HDRS := $(wildcard include/libc/*.h include/libc/*/*.h)
 
 $(USER_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h user/common/session.h include/libc/setjmp.h include/usr/usr.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)

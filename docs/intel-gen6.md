@@ -326,6 +326,23 @@ A failed mode set falls back to the EDID's preferred timing. The sequence is tha
 - DDI C trains at pre-emphasis 0 only: vol. 2c p.614 `DDI_BUF_CTL` "Only the 0dB selections can be used for DDI C" (no
   project tag; not in the BDW PRM, i915 does not limit it).
 
+### Boot policy and hardware tests
+
+- Fastset is the default: the firmware's pipe, port and timing stay when its plane is linear and its size fits; gpu-srv's
+  size requests then get a timing of their own (monitors) or the fitter (panels).
+- `intel_gen6_modeset=1` on the kernel command line (`usr::cmdline_has()`, `user/common/cmdline.h`) sets the preferred EDID
+  timing of the lit port's sink at boot (Sandy Bridge and Haswell); without a known lit port the first port with a sink.
+  Haswell does the same when the firmware's plane shows X tiles or no size fits. A DDI the firmware left on without a
+  transcoder goes off before it is enabled.
+- After a mode set WM0 and the line time are those of the new timing; the LP watermarks of self refresh are computed again
+  when self refresh was on.
+- Order on hardware (TWO, desktop Haswell with LPT-H; Surface Pro 3 for eDP on DDI A):
+  1. Fastset: boot unchanged, the firmware's picture stays, `/dev/fb0/ctl` lists the modes of the sink.
+  2. `intel_gen6_modeset=1`: full mode set at boot ("full mode set at boot on port" in the log), picture at the preferred
+     timing, DP links trained ("dp: link trained").
+  3. Mode changes through gpu-srv on the same port (HDMI on a WRPLL, DP at HBR2, VGA over FDI).
+  4. Port switches: HDMI, DP and VGA in turn on pipe A and next to each other; a DP sink on DDI C trains at pre-emphasis 0.
+
 ## 3D on Haswell (`rcs.cc`, `render_state.cc`, `layout.cc`)
 
 `drivers/intel-common` holds the pipe hooks, batches, surface copies and internal draws, shared with `intel-xe`.

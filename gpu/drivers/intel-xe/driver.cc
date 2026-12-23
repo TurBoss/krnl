@@ -6,7 +6,7 @@
 #include "drivers/intel-common/render.h"
 #include "regs.h"
 #include "core/mem.h"
-#include "common/read_all.h"
+#include "common/cmdline.h"
 
 namespace fb {
 
@@ -58,18 +58,6 @@ bool lmem_ready(Device& d) {
     d.log("lmem: GSC HECI2 FWSTS1 ", d.rd(reg::kDg1GscHeci2Base + reg::kHeciFwsts1), " FWSTS2 ",
           d.rd(reg::kDg1GscHeci2Base + reg::kHeciFwsts2));
     return d.fail("LMEM not initialized (GU_CNTL LMEM_INIT clear)");
-}
-
-bool cmdline_has(abi::IoRing& ring, const char* tag) {
-    usr::Vec<char> text;
-    if (!usr::read_all(ring, "/proc/cmdline", text)) return false;
-    const size_t len = usr::cstr_len(tag);
-    for (size_t i = 0; i + len < text.size(); ++i) {
-        if (__builtin_memcmp(text.data() + i, tag, len) != 0) continue;
-        const char prev = i ? text[i - 1] : ' ', next = text[i + len];
-        if ((prev == ' ' || prev == '\n') && (next == ' ' || next == '\n' || next == '\0')) return true;
-    }
-    return false;
 }
 
 // Adopt a UEFI GOP framebuffer placed in BAR2: find the GGTT mapping the firmware display plane scans out
@@ -207,12 +195,12 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.log("probe: engines do not stop");
     }
     if (d.mtl ? !mtl_mem_init(d) : d.igpu ? !igpu_mem_init(d, pinfo, d.sys.ram_bytes()) : !lmem_init(d)) return nullptr;
-    if (d.mtl && cmdline_has(ring, "intel_xe_gop=1")) adopt_gop_fb(d, pinfo); // keep the firmware plane instead of a modeset
+    if (d.mtl && usr::cmdline_has(ring, "intel_xe_gop=1")) adopt_gop_fb(d, pinfo); // keep the firmware plane instead of a modeset
     if (d.bmg) {
         adopt_gop_fb(d, pinfo);
         // Keeping the firmware console takes priority while the Xe2 display engine is not implemented: if the
         // boot framebuffer is on this device but could not be adopted, let gpu-srv keep its boot-fb instead.
-        if (!d.gop_fb && pinfo.fb_boot_off != ~0ull && !cmdline_has(ring, "intel_xe_bmg=1")) {
+        if (!d.gop_fb && pinfo.fb_boot_off != ~0ull && !usr::cmdline_has(ring, "intel_xe_bmg=1")) {
             d.log("probe: keeping the firmware framebuffer (use intel_xe_bmg=1 to force headless)");
             return nullptr;
         }
