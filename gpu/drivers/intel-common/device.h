@@ -5,7 +5,7 @@
 //
 // The render_*.cc files here are compiled once per driver. Besides its engines (request_batch() and friends) a device
 // header provides the memory accessors they use: fbdev(), pool_gtt(), pool_cpu(), mem_cpu(), mem_alloc(), sys_alloc() and
-// mem_free(), pool_has(), verx10() and what all its hardware has in common (kStencilW ..); HwCaps in render.h has the rest.
+// mem_free(), pool_has(), gfx_ip() and what all its hardware has in common (kStencilW ..); HwCaps in render.h has the rest.
 
 #pragma once
 

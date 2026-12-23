@@ -35,7 +35,7 @@ bool Device::wake() const { return true; }
 
 // The shader compiler of render.cc, which only the Batch functions are linked for
 namespace fb::xe::eu {
-const Gen* gen_for(uint32_t) { return nullptr; }
+const Gen* gen_for_ip(uint32_t) { return nullptr; }
 bool compile(const gpu::shader::Module&, const CgOptions&, Program&, const char** err) { return *err = "host test", false; }
 }
 namespace gpu::shader {
