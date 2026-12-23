@@ -180,12 +180,13 @@ bool ctx_workarounds(Device& d, usr::Vec<Wa>& out) {
            (d.igpu || out.push({T::HIZ_CHICKEN, 0, reg::masked_en(T::DG1_HZ_READ_SUPPRESSION_OPTIMIZATION_DISABLE), true})); // Wa_22010493298
 }
 
-// Integrated parts: a depth flush needs the depth stall (TGL vol 14, "PIPE_CONTROL with Depth stall").
+// Gfx12.0: a depth flush needs the depth stall (DG1 and TGL vol 14, "PipeControl with Depth Flush enable can result in
+// hang"); ACM vol 14 has no such entry for Gfx12.5
 void emit_barrier(Engine& e) {
     ring_emit(e, T::GFX_OP_PIPE_CONTROL);
     ring_emit(e, T::PIPE_CONTROL_CS_STALL | T::PIPE_CONTROL_RENDER_TARGET_CACHE_FLUSH | T::PIPE_CONTROL_DEPTH_CACHE_FLUSH |
                      T::PIPE_CONTROL_DC_FLUSH_ENABLE | T::PIPE_CONTROL_FLUSH_ENABLE |
-                     (e.d->igpu ? T::PIPE_CONTROL_DEPTH_STALL : 0));
+                     (e.d->mtl ? 0 : T::PIPE_CONTROL_DEPTH_STALL));
     for (uint32_t i = 0; i < 4; ++i) ring_emit(e, 0);
 }
 
