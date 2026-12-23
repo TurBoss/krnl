@@ -222,6 +222,7 @@ bool Machine::resume() {
                     s_.barriers ? 1u : 0u,
                     s_.pc,
                     0u,
+                    0u,
                     tex_user_,
                     tex_,
                     mem_user_,
@@ -237,7 +238,7 @@ bool Machine::resume() {
     jit::run(p_->jit, &ctx);
     s_.killed = ctx.killed;
     s_.pc = ctx.barrier_id;
-    executed_ = p_->code_len;
+    executed_ = p_->code_len + ctx.loop_insts;
     return ctx.waiting == 0;
 }
 
