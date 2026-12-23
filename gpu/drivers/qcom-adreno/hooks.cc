@@ -416,6 +416,18 @@ void Driver::hook(FbDev& d) {
                           uint32_t y, uint32_t w, uint32_t h, const void* data) {
         return g_driver->tex_write(t, level, layer, x, y, w, h, data) || (self->pipe_reason = g_driver->reason, false);
     };
+    d.pipe_shader_create = [](FbDev* self, const gpu::shader::Module& m) {
+        gpu::pipe::Shader* sh = g_driver->shader_create(m);
+        if (!sh) self->pipe_reason = g_driver->reason;
+        return sh;
+    };
+    d.pipe_shader_destroy = [](FbDev*, gpu::pipe::Shader* sh) { g_driver->shader_destroy(sh); };
+    d.pipe_dispatch_supported = [](FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Dispatch& dp) {
+        return g_driver->dispatch_supported(st, dp) || (self->pipe_reason = g_driver->reason, false);
+    };
+    d.pipe_dispatch = [](FbDev* self, gpu::pipe::State& st, const gpu::pipe::Dispatch& dp) {
+        return g_driver->dispatch(st, dp) || (self->pipe_reason = g_driver->reason, false);
+    };
     d.pipe_tex_copy = [](FbDev*, const gpu::pipe::Texture& t, uint32_t level, uint32_t layer, const gpu::pipe::Rect& r,
                          uint32_t aspect, uint64_t off, uint32_t pitch, bool to_mem) {
         return g_driver->tex_copy(t, level, layer, r, aspect, off, pitch, to_mem);

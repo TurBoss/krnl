@@ -3005,6 +3005,76 @@ static void test_draw() {
     CHECK_EQ(ib.size(), n);
 }
 
+// Compute through the gpu-srv hooks: a module of the shared IR compiled into executable memory and dispatched
+static void test_compute() {
+    namespace S = gpu::shader;
+    GpuRig rig;
+    Model& m = rig.m;
+    const ChipInfo& chip = *find_chip(0x43051401);
+    DmaBuf vram{};
+    CHECK(m.phys.alloc(1u << 20, vram));
+    {
+        Gpu g(chip, m.p);
+        CHECK(g.init() && g.start());
+        Driver drv;
+        CHECK(drv.init(g, chip, m.p, vram.pa, 1u << 20, 16u << 20));
+        fb::FbDev d;
+        d.pixels = reinterpret_cast<volatile uint32_t*>(vram.cpu);
+        d.vram_bytes = 1u << 20;
+        drv.hook(d);
+        CHECK(d.pipe_shader_create && d.pipe_dispatch && d.pipe_dispatch_supported);
+
+        // out[global index] = cb0.x + global index
+        S::Module mod;
+        mod.stage = S::Stage::kCompute;
+        mod.local_size[0] = 8;
+        mod.sbuf(0, true), mod.cbuf(0, 1);
+        const uint32_t li = mod.input(S::Sem::kLocalIndex), gi = mod.input(S::Sem::kGroupId);
+        const uint32_t t = mod.temp(2), k = mod.imm_u(8, 4, 0, 0);
+        mod.emit(S::Op::kIMul, S::rdst(t, 1), S::isrc(gi, S::swz_rep(0)), S::msrc(k, S::swz_rep(0)));
+        mod.emit(S::Op::kIAdd, S::rdst(t, 1), S::rsrc(t, S::swz_rep(0)), S::isrc(li, S::swz_rep(0)));
+        mod.emit(S::Op::kIAdd, S::rdst(t + 1, 1), S::rsrc(t, S::swz_rep(0)), S::csrc(0, 0, S::swz_rep(0)));
+        mod.emit(S::Op::kIMul, S::rdst(t, 2), S::rsrc(t, S::swz_rep(0)), S::msrc(k, S::swz_rep(1)));
+        mod.emit(S::Op::kStG, S::Dst{S::File::kNone, 0x1, false, 0, 0, S::kNoRel}, S::rsrc(t, S::swz_rep(1)),
+                 S::rsrc(t + 1)).unit = 0;
+        const uint32_t maps = drv.space().mappings();
+        gpu::pipe::Shader* sh = d.pipe_shader_create(&d, mod);
+        CHECK(sh);
+        if (!sh && d.pipe_reason) std::printf("compute: %s\n", d.pipe_reason);
+        CHECK_EQ(drv.space().mappings(), maps + 1);
+
+        static gpu::pipe::State st;
+        st = gpu::pipe::State{};
+        st.cs = sh;
+        const uint32_t cb[4] = {0x1000, 0, 0, 0};
+        st.cb[2][0].cpu = reinterpret_cast<const uint8_t*>(cb), st.cb[2][0].bytes = 16;
+        st.sbuf[0] = {0x8000, 256};
+        gpu::pipe::Dispatch dp;
+        dp.groups[0] = 8;
+        CHECK(d.pipe_dispatch_supported(&d, st, dp));
+        CHECK(d.pipe_dispatch(&d, st, dp));
+        d.hw_wait_idle(&d);
+        CHECK(!m.cp_bad);
+        CHECK(m.execs.size() == 1 && m.execs[0].groups[0] == 8 && m.execs[0].groups[1] == 1);
+        CHECK(m.execs.size() == 1 && m.execs[0].base > mem::kBase + (1u << 20) && m.execs[0].consts_vec4 > 0);
+        if (m.cp_bad) std::printf("cp: %s\n", m.cp_error.c_str());
+
+        // Refused before anything is recorded: indirect dispatches, graphics stages
+        dp.indirect = {0x100, 12};
+        CHECK(!d.pipe_dispatch_supported(&d, st, dp));
+        CHECK(d.pipe_reason && std::strstr(d.pipe_reason, "indirect"));
+        S::Module fsm;
+        fsm.stage = S::Stage::kFragment;
+        CHECK(!d.pipe_shader_create(&d, fsm));
+        CHECK(d.pipe_reason != nullptr);
+        d.pipe_shader_destroy(&d, sh);
+        CHECK_EQ(drv.space().mappings(), maps);
+        drv.release();
+    }
+    m.phys.free(vram);
+    CHECK_EQ(m.phys.live, 0u);
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -3031,6 +3101,7 @@ int main() {
     test_queue();
     test_hooks();
     test_draw();
+    test_compute();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
