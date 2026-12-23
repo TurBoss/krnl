@@ -558,4 +558,23 @@ constexpr uint32_t kPcVsCntlPsize = 1u << 8, kPcVsCntlLayer = 1u << 9, kPcVsCntl
 constexpr uint32_t kInterpFlat = 1, kInterpZero = 2, kInterpOne = 3;
 constexpr uint32_t kReplS = 1, kReplT = 2, kReplOneMinusT = 3;
 
+// Static non-context registers of static_regs.cc (offsets: freedreno a6xx.xml; most are undocumented)
+constexpr uint32_t kSpUnknown0ce2 = 0x0ce2; // three 64 bit registers up to 0x0ce7
+constexpr uint32_t kUcheUnknown0e10 = 0x0e10, kUcheUnknown0e11 = 0x0e11, kUcheUnknown0e12 = 0x0e12;
+constexpr uint32_t kGrasRotationCntl = 0x80a7, kGrasDbgEcoCntl = 0x8600;
+constexpr uint32_t kRbLrzCntl2 = 0x8899, kRbRbpCntl = 0x8e01, kRbDbgEcoCntl = 0x8e04, kRbCcuDbgEcoCntl = 0x8e06;
+constexpr uint32_t kRbUnknown8e79 = 0x8e79;
+constexpr uint32_t kVpcDbgEcoCntl = 0x9600, kVpcFlatshadeModeCntl = 0x960a;
+constexpr uint32_t kPcModeCntl = 0x9804, kPcDbgEcoCntl = 0x9e00, kPcUnknown9e24 = 0x9e24;
+constexpr uint32_t kVfdDbgEcoCntl = 0xa600;
+constexpr uint32_t kSpUnknownAb01 = 0xab01, kSpHlsqModeCntl = 0xab02, kSpUnknownAb22 = 0xab22;
+constexpr uint32_t kSpDbgEcoCntl = 0xae00, kSpChickenBits = 0xae03, kSpIsdbCntl = 0xae06;
+constexpr uint32_t kSpChickenBits1 = 0xae08, kSpChickenBits2 = 0xae09, kSpChickenBits3 = 0xae0a;
+constexpr uint32_t kSpUnknownAe6a = 0xae6a, kSpHlsqTimeoutThresholdDp = 0xae6b, kSpHlsqDbgEcoCntl = 0xae6c;
+constexpr uint32_t kSpHlsqDbgEcoCntl1 = 0xae73;
+constexpr uint32_t kSpUnknownB310 = 0xb310, kTpl1DbgEcoCntl = 0xb600;
+constexpr uint32_t kSpChickenEolmEnable = 1u << 1;           // waves unlock local memory at (eolm)
+constexpr uint32_t kTpl1LinearMipFallbackInBlocks = 1u << 25; // TPL1_DBG_ECO_CNTL: the linear level threshold counts blocks
+constexpr uint32_t kTpl1UbwcFlagHint = 1u << 18;             // TPL1_DBG_ECO_CNTL1
+
 } // namespace fb::adreno::reg

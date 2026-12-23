@@ -18,7 +18,7 @@ void Queue::release() {
     if (gpu_)
         for (size_t i = 0; i < chunks_.size(); ++i) gpu_->free_global(chunks_[i].buf);
     chunks_.clear();
-    words_.clear();
+    words_.clear(), prologue_.clear();
     w_.ok = true;
     gpu_ = nullptr, ctx_ = nullptr, cur_ = 0, last_ = 0, last_seq_ = 0;
 }
@@ -56,13 +56,14 @@ bool Queue::scratch(uint64_t bytes, uint32_t align, uint64_t& iova, uint8_t*& cp
 
 bool Queue::flush() {
     if (empty()) return true;
-    const uint32_t n = static_cast<uint32_t>(words_.size());
+    const uint32_t pro = static_cast<uint32_t>(prologue_.size()), n = pro + static_cast<uint32_t>(words_.size());
     uint64_t iova = 0;
     uint8_t* cpu = nullptr;
     bool ok = w_.ok && gpu_ && scratch(uint64_t(n) * 4, 32, iova, cpu);
     uint32_t seq = 0;
     if (ok) {
-        __builtin_memcpy(cpu, words_.data(), size_t(n) * 4);
+        if (pro) __builtin_memcpy(cpu, prologue_.data(), size_t(pro) * 4);
+        __builtin_memcpy(cpu + size_t(pro) * 4, words_.data(), words_.size() * 4);
         const Ib ib{iova, n};
         ok = gpu_->submit(*ctx_, &ib, 1, seq);
     }

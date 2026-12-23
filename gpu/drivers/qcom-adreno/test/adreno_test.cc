@@ -26,6 +26,7 @@
 #include "drivers/qcom-adreno/surf.h"
 #include "drivers/qcom-adreno/queue.h"
 #include "drivers/qcom-adreno/hooks.h"
+#include "drivers/qcom-adreno/static_regs.h"
 #include "drivers/qcom-adreno/draw.h"
 #include "drivers/qcom-adreno/border.h"
 #include "drivers/qcom-adreno/desc.h"
@@ -195,6 +196,18 @@ struct Model {
     bool smmu_fault_pending = false;
     uint64_t fault_iova = 0;
     std::string cp_error;
+
+    // The CP_PROTECT ranges the driver programmed; with them off, everything below 0x1000
+    bool protected_reg(uint32_t r) const {
+        const uint32_t cntl = gpu[reg::kCpProtectCntl];
+        if (!(cntl & reg::kProtectAccessEn)) return r < 0x1000;
+        for (uint32_t i = 0; i < 48; ++i) {
+            const uint32_t v = gpu[reg::kCpProtect0 + i], base = v & 0x3ffff, len = (v >> 18) & 0x1fff;
+            if (!v) continue;
+            if (r >= base && (r <= base + len || (i == 47 && cntl & reg::kProtectLastSpanInfRange))) return true;
+        }
+        return false;
+    }
 
     Model() {
         gpu.assign(0x40000 / 4, 0);
@@ -428,7 +441,8 @@ struct Model {
                 n = h & 0x7f;
                 const uint32_t r = (h >> 8) & 0x3ffff;
                 if (!parity_ok(n, (h >> 7) & 1) || !parity_ok(r, (h >> 27) & 1)) return cp_fail("type 4 parity"), false;
-                if (!ring && r < 0x1000) return cp_fail("protected register from an IB"), false;
+                for (uint32_t i = 0; !ring && i < n; ++i)
+                    if (protected_reg(r + i)) return cp_fail("protected register from an IB"), false;
                 for (uint32_t i = 0; i < n; ++i) {
                     gpu[r + i] = fetch(pos + 1 + i);
                     if (r + i == reg::kRbbmPerfctrSramInitCmd) gpu[reg::kRbbmPerfctrSramInitStatus] = 1;
@@ -1171,7 +1185,7 @@ static void test_gpu(uint32_t chip_id, int zap) {
         CHECK(m.phys.alloc(4096, ib));
         CHECK(ctx.pt.map(kUserVaBase, ib.pa, 4096, mmu::kRead | mmu::kWrite));
         uint32_t* ibw = reinterpret_cast<uint32_t*>(ib.cpu);
-        ibw[0] = pm4::type4(0x8e00, 1), ibw[1] = 0x1234;
+        ibw[0] = pm4::type4(0x8e01, 1), ibw[1] = 0x1234;
         ibw[2] = pm4::type7(pm4::kNop, 1), ibw[3] = 7;
         Ib one{kUserVaBase, 4};
         uint32_t seq = 0;
@@ -1179,7 +1193,9 @@ static void test_gpu(uint32_t chip_id, int zap) {
         CHECK_EQ(seq, 1u);
         CHECK_EQ(m.cur_ttbr0, ctx.pt.root_pa());
         CHECK_EQ(m.cur_asid, ctx.asid);
-        CHECK_EQ(m.gpu[0x8e00], 0x1234u);
+        CHECK_EQ(m.gpu[0x8e01], 0x1234u);
+        CHECK(m.protected_reg(0x8e00) && m.protected_reg(0x20000) && !m.protected_reg(reg::kUcheUnknown0e10) &&
+              !m.protected_reg(reg::kSpUnknown0ce2 + 5));
         CHECK_EQ(m.ibs_run, 1u);
         CHECK(g.irq());
         CHECK_EQ(g.retired(), 1u);
@@ -2745,11 +2761,11 @@ static void test_queue() {
         CHECK(q.init(g, ctx, true));
         CHECK_EQ(q.fence(), 0u);
         CHECK(q.wait_idle(10));
-        q.cmd().reg(0x8e00, 0x55);
+        q.cmd().reg(0x8e05, 0x55);
         const uint64_t t1 = q.fence();
         CHECK_EQ(t1, 1u);
         CHECK(q.passed(t1));
-        CHECK_EQ(m.gpu[0x8e00], 0x55u);
+        CHECK_EQ(m.gpu[0x8e05], 0x55u);
         CHECK(q.empty());
         // Work held by WAIT_REG_MEM: its chunk stays in use, scratch moves to a new one
         uint64_t va = 0;
@@ -2780,11 +2796,11 @@ static void test_queue() {
         const uint32_t n2 = q.chunks();
         for (uint32_t i = 0; i < 8; ++i) {
             CHECK(q.scratch(Queue::kChunkBytes / 2 + 1, 64, va, cpu));
-            q.cmd().reg(0x8e00, i);
+            q.cmd().reg(0x8e05, i);
             CHECK(q.flush());
         }
         CHECK_EQ(q.chunks(), n2);
-        CHECK_EQ(m.gpu[0x8e00], 7u);
+        CHECK_EQ(m.gpu[0x8e05], 7u);
         // Scratch larger than a chunk gets its own
         CHECK(q.scratch(3 * Queue::kChunkBytes, 4096, va, cpu));
         CHECK_EQ(va % 4096, 0u);
@@ -2817,6 +2833,26 @@ static void test_hooks() {
         CHECK(d.hw_fence && d.hw_wait_idle && d.pipe_tex_write && d.pipe_clear && d.hw_sys_map);
         CHECK_EQ(d.sys_reach, 64ull << 20);
 
+        // Every submission starts with the static registers of the chip family (a740 list, gen2 adjustments)
+        const uint32_t word = 0x12345678;
+        CHECK(d.pipe_write(&d, 0x1000, &word, 4));
+        d.hw_wait_idle(&d);
+        CHECK(!m.cp_bad);
+        if (m.cp_bad) std::printf("cp: %s\n", m.cp_error.c_str());
+        CHECK_EQ(m.gpu[reg::kSpChickenBits], 0x10001400u); // without EOLM_ENABLE
+        CHECK_EQ(m.gpu[reg::kTpl1DbgEcoCntl], 0x13100000u); // linear threshold in blocks
+        CHECK_EQ(m.gpu[reg::kTpl1DbgEcoCntl1], 0x00000724u); // no UBWC flag hint on gen2
+        CHECK_EQ(m.gpu[reg::kPcUnknown9e24], 0x21585600u);
+        CHECK_EQ(m.gpu[reg::kUcheUnknown0e11], 0u);
+        for (uint32_t id : {0x07030001u, 0x43050a01u, 0x43050c01u, 0x43051401u}) {
+            uint32_t n = 0;
+            CHECK(static_regs::list(*find_chip(id), n) && n >= 38);
+        }
+        ChipInfo unknown = chip;
+        unknown.chip_id = 0x43050b00;
+        uint32_t un = 1;
+        CHECK(!static_regs::list(unknown, un) && un == 0);
+
         // System memory past the display memory
         uint64_t off = 0;
         uint8_t* cpu = nullptr;
@@ -2845,9 +2881,10 @@ static void test_hooks() {
 
         // Writes go through staging memory and the 2D engine, ordered by fences
         const uint8_t data[100] = {1, 2, 3, 4, 5};
+        const uint32_t blits0 = m.blits;
         CHECK(d.pipe_write(&d, 0x1003, data, sizeof data));
         const uint64_t t = d.hw_fence(&d);
-        CHECK_EQ(m.blits, 1u);
+        CHECK_EQ(m.blits, blits0 + 1);
         CHECK(t != 0);
         CHECK(d.hw_fence_passed(&d, t));
         CHECK(!m.cp_bad);

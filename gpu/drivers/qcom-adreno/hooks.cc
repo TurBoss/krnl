@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/qcom-adreno/hooks.h"
+#include "drivers/qcom-adreno/static_regs.h"
 
 #include "drivers/qcom-adreno/blit.h"
 #include "drivers/qcom-adreno/fmt.h"
@@ -69,6 +70,8 @@ bool Driver::init(Gpu& g, const ChipInfo& chip, const Platform& p, uint64_t vram
         release();
         return fail("no GPU address space");
     }
+    pm4::Writer pro(q_.prologue());
+    if (!static_regs::emit(pro, chip)) return release(), fail("no static registers for the chip");
     ready_ = true;
     return true;
 }

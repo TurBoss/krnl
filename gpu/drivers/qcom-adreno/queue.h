@@ -36,6 +36,8 @@ public:
         if (m < words_.size()) (void)words_.resize(m);
         w_.ok = true;
     }
+    // Packets every submission starts with (static registers)
+    usr::Vec<uint32_t>& prologue() { return prologue_; }
     // Submits the recorded packets; true when there were none
     bool flush();
     // Token of the work submitted so far (flushing first), 0 when there is none; tokens grow monotonically
@@ -61,7 +63,7 @@ private:
     uint32_t flags_ = 0;
     usr::Vec<Chunk> chunks_;
     size_t cur_ = 0; // chunk scratch comes from, chunks_.size() for none
-    usr::Vec<uint32_t> words_;
+    usr::Vec<uint32_t> words_, prologue_;
     pm4::Writer w_{words_};
     uint64_t last_ = 0;     // token of the last submission
     uint32_t last_seq_ = 0; // its seqno
