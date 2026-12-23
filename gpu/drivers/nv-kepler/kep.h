@@ -130,6 +130,17 @@ void gr_poll_errors(Device& d);
 inline constexpr uint32_t kSubc3d = 0, kSubcCompute = 1, kSubcI2m = 2, kSubc2d = 3;
 
 // ce.cc
+// One side of a copy: pitch linear (pitch > 0) or block-linear with GF100 GOBs; x and width in bytes.
+struct CeSurf {
+    uint64_t va = 0;
+    uint32_t pitch = 0;
+    uint32_t width = 0, height = 0, depth = 1; // block-linear level
+    uint8_t bh = 0, bd = 0;                    // log2 GOBs per block in y and z
+    uint32_t x = 0, y = 0, z = 0;
+};
+bool ce_surf_ok(const CeSurf& s, uint32_t w_bytes, uint32_t h);
+// Queues a copy of w_bytes x h on the copy engine channel; callers fence it as needed.
+bool ce_copy(Device& d, const CeSurf& dst, const CeSurf& src, uint32_t w_bytes, uint32_t h);
 bool ce_init(Device& d);
 void ce_hook(Device& d);
 void ce_lost(Device& d);

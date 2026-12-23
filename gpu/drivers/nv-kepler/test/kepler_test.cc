@@ -325,6 +325,41 @@ void check_2d(sim::Gpu& g, fb::FbDev* fb, const Case& c, uint32_t seed) {
           "%s copy past the BO range taken", c.cfg.name);
 }
 
+// Pitch -> block-linear -> pitch through the copy engine, the tiled bytes against the envytools formula.
+void check_bl(sim::Gpu& g, fb::FbDev* fb, const Case& c, uint32_t seed) {
+    using fb::kep::CeSurf;
+    auto& d = fb::kep::dev(fb);
+    std::mt19937 rng(seed * 7 + c.cfg.chipset);
+    constexpr uint64_t kSrc = 4 << 20, kBl = 8 << 20, kDst = 12 << 20;
+    size_t bad = 0, rt_bad = 0;
+    for (int it = 0; it < 12; ++it) {
+        CeSurf bl;
+        bl.bh = uint8_t(rng() % 5), bl.bd = uint8_t(rng() % 3);
+        bl.width = 64 + rng() % 1200, bl.height = 1 + rng() % 120, bl.depth = 1 + rng() % 5;
+        bl.x = rng() % (bl.width / 2), bl.y = rng() % (bl.height / 2 + 1), bl.z = rng() % bl.depth;
+        bl.va = fb::kep::kVmBlBase + kBl;
+        const uint32_t w = 1 + rng() % (bl.width - bl.x), h = 1 + rng() % (bl.height - bl.y);
+        CeSurf src, dst;
+        src.va = fb::kep::kVmBase + kSrc, src.pitch = (w + 255) & ~255u;
+        dst.va = fb::kep::kVmBase + kDst, dst.pitch = src.pitch;
+        for (uint32_t i = 0; i < src.pitch * h; ++i) g.lower[kSrc + i] = uint8_t(rng());
+        std::memset(&g.lower[kDst], 0, src.pitch * h);
+        CHECK(fb::kep::ce_copy(d, bl, src, w, h) && fb::kep::ce_copy(d, dst, bl, w, h), "%s bl copy refused",
+              c.cfg.name);
+        fb->hw_wait_idle(fb);
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                const uint64_t o = sim::bl_offset(bl.x + x, bl.y + y, bl.z, bl.width, bl.height, bl.bh, bl.bd);
+                bad += g.lower[kBl + o] != g.lower[kSrc + y * src.pitch + x];
+                rt_bad += g.lower[kDst + y * dst.pitch + x] != g.lower[kSrc + y * src.pitch + x];
+            }
+    }
+    CHECK(!bad && !rt_bad, "%s block-linear: %zu tiled, %zu round-trip bytes differ", c.cfg.name, bad, rt_bad);
+    CeSurf over;
+    over.va = fb::kep::kVmBlBase, over.width = 64, over.height = 8;
+    CHECK(!fb::kep::ce_surf_ok(over, 65, 1) && !fb::kep::ce_surf_ok(over, 64, 9), "%s bl bounds", c.cfg.name);
+}
+
 uint32_t g_resets = 0, g_reset_engine = ~0u;
 
 void check_lost(sim::Gpu& g, fb::FbDev* fb, const Case& c) {
@@ -375,6 +410,7 @@ void run_case(const Case& c, uint32_t seed) {
     check_fifo(g, d, c);
     if (c.fw == Fw::kFiles || c.fw == Fw::kLegacy) check_gr(g, d, c, files);
     check_2d(g, fb, c, seed);
+    check_bl(g, fb, c, seed);
     for (const auto& e : g.errors) CHECK(false, "%s sim: %s", c.cfg.name, e.c_str());
     g.errors.clear();
     check_lost(g, fb, c);
