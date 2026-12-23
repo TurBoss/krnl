@@ -17,6 +17,9 @@ public:
     ~Console() { close(); }
     void open();
     void close();
+    // Without input: the output goes where errors do, or its last part is kept for print_log().
+    void record(bool shown) { _records = !shown, _eof = true, _output_fd = 2; }
+    void print_log();
 
     // Next typed byte, waiting up to ms (-1: until there is one), or -1. quit() tells of Ctrl-A x.
     int read(int ms);
@@ -27,12 +30,14 @@ public:
 
     // Output goes out with flush().
     void write(uint8_t c);
+    void write(const uint8_t* p, size_t n);
     void flush();
     bool shares_errors() const { return _shared; } // output and errors go to the same terminal
 
 private:
     termios _saved{};
-    bool _raw = false, _eof = false, _quit = false, _escape = false, _shared = false;
+    int _output_fd = 1;
+    bool _records = false, _raw = false, _eof = false, _quit = false, _escape = false, _shared = false;
     usr::Vec<uint8_t> _output;
 };
 

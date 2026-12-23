@@ -50,6 +50,7 @@ struct Interrupt {
 class Machine final : public IrqSink {
 public:
     enum Stop : uint32_t { kNone, kPowerOff, kReset, kHalted, kQuit, kError };
+    static const char* stop_name(Stop s);
 
     // With one CPU and no local APIC, which only DOS programs do with
     Machine(Vm& vm, Console& console, PciBus& pci, Firmware* firmware = nullptr, Screen* screen = nullptr);
@@ -118,7 +119,7 @@ private:
     Pics _pics;
     IoApic _ioapic{*this};
     Pit _pit;
-    Uart _uart;
+    Uart _uart{_console};
     Ps2 _ps2;
     Rtc _rtc;
     Vga _vga;
@@ -140,6 +141,9 @@ struct Image {
     ~Image();
     bool read(const char* path);
 };
+constexpr unsigned long kMaxMib = 3072; // of RAM, below the PCI hole
+constexpr unsigned long kMaxCpus = 254; // with 8 bits of an APIC ID
+bool can_run_kernel(Vm& vm, uint32_t cpus); // prints why not
 bool load_kernel(Vm& vm, const Image& kernel, const Image& initrd, const char* cmdline);
 
 constexpr uint64_t kRealMemory = 0x110000; // what real mode can address

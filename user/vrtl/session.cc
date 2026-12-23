@@ -1,0 +1,138 @@
+// vrtl: the program of a container: its start, input, output and end, over vsock
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "session.h"
+#include "machine.h"
+#include "vsock.h"
+
+#include "libc/errno.h"
+#include "libc/fcntl.h"
+#include "libc/signal.h"
+#include "libc/stdio.h"
+#include "libc/sys/ioctl.h"
+#include "libc/unistd.h"
+
+namespace vrtl {
+
+static Waker* g_waker;
+static uint32_t g_signals;
+static constexpr int kSignals[] = {SIGHUP, SIGINT, SIGQUIT, SIGTERM}; // with Linux's numbers
+
+static void note_signal(int number) {
+    __atomic_or_fetch(&g_signals, 1u << number, __ATOMIC_SEQ_CST);
+    g_waker->wake();
+}
+
+Session::~Session() {
+    if (_from >= 0) close(_from);
+    if (_to >= 0) close(_to);
+}
+
+void Session::send(uint32_t type, const void* data, size_t n) {
+    const AgentHeader h{type, static_cast<uint32_t>(n)};
+    _output.append(reinterpret_cast<const uint8_t*>(&h), sizeof(h));
+    _output.append(static_cast<const uint8_t*>(data), n);
+}
+
+static AgentWindow window_size() {
+    winsize w{};
+    (void)ioctl(0, TIOCGWINSZ, &w);
+    return {w.ws_row, w.ws_col, w.ws_xpixel, w.ws_ypixel};
+}
+
+bool Session::open(Vsock& sockets, const Program& program) {
+    int in[2], out[2];
+    if (!_waker.open() || pipe(in) != 0) return perror("vrtl"), false;
+    if (pipe(out) != 0) return perror("vrtl"), close(in[0]), close(in[1]), false;
+    _from = in[0], _to = out[1];
+    fcntl(_from, F_SETFL, O_NONBLOCK), fcntl(_to, F_SETFL, O_NONBLOCK);
+    sockets.serve(AGENT_PORT, out[0], in[1]);
+
+    _terminal = program.flags & AGENT_TTY;
+    _window = window_size();
+    const AgentStart start{program.flags, static_cast<uint32_t>(program.mounts.size()), static_cast<uint32_t>(program.arguments.size()), static_cast<uint32_t>(program.variables.size()), _window};
+    std::string message(reinterpret_cast<const char*>(&start), sizeof(start));
+    auto put = [&message](const std::string& s) { message.append(s.c_str(), s.size() + 1u); };
+    put(program.host_name), put(program.directory), put(program.user);
+    for (const Program::Mount& m : program.mounts) put(m.share), put(m.path), put(m.read_only ? "ro" : "");
+    for (const std::string& s : program.arguments) put(s);
+    for (const std::string& s : program.variables) put(s);
+    send(AGENT_START, message.data(), message.size());
+    return true;
+}
+
+bool Session::start(Machine& machine) {
+    _machine = &machine;
+    g_waker = &_waker;
+    for (const int s : kSignals) signal(s, note_signal);
+    return _thread.start<Session, &Session::work>(*this);
+}
+
+void Session::tell_window() {
+    const AgentWindow now = window_size();
+    if (!_terminal || !__builtin_memcmp(&now, &_window, sizeof(now))) return;
+    _window = now;
+    send(AGENT_WINDOW, &now, sizeof(now));
+}
+
+void Session::read_input() {
+    uint8_t bytes[4096];
+    const ssize_t n = read(0, bytes, sizeof(bytes));
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return;
+    _input = n > 0;
+    send(AGENT_INPUT, bytes, n > 0 ? static_cast<size_t>(n) : 0);
+}
+
+bool Session::receive() {
+    uint8_t bytes[16384];
+    for (ssize_t n; (n = read(_from, bytes, sizeof(bytes))) != 0;) {
+        if (n < 0) return errno == EAGAIN || errno == EINTR;
+        _messages.append(bytes, static_cast<size_t>(n));
+        for (AgentHeader h; _messages.size() >= sizeof(h);) {
+            __builtin_memcpy(&h, _messages.data(), sizeof(h));
+            if (_messages.size() - sizeof(h) < h.size) break;
+            const uint8_t* data = _messages.data() + sizeof(h);
+            if (h.type == AGENT_EXIT && h.size == sizeof(uint32_t)) {
+                uint32_t code = 0;
+                __builtin_memcpy(&code, data, sizeof(code));
+                _code = static_cast<int>(code & 0xFFu);
+                return false;
+            }
+            const int fd = h.type == AGENT_OUTPUT ? 1 : 2;
+            size_t left = h.type == AGENT_OUTPUT || h.type == AGENT_ERRORS ? h.size : 0;
+            for (ssize_t w = 0; left && (w = write(fd, data, left)) > 0; left -= static_cast<size_t>(w)) data += w;
+            _messages.consume(sizeof(h) + h.size);
+        }
+    }
+    return false;
+}
+
+void Session::work() {
+    constexpr size_t kEnough = 65536; // for the guest, until more input is read
+    constexpr int kWindowMs = 500;    // between looks at the size of the terminal
+    constexpr uint32_t kPatience = 3; // signals until the machine ends
+    for (uint32_t signals = 0; !_machine->stopped();) {
+        pollfd fds[] = {
+            {_waker.fd(), POLLIN, 0},
+            {_from, POLLIN, 0},
+            {_output.size() ? _to : -1, POLLOUT, 0},
+            {_input && _output.size() < kEnough ? 0 : -1, POLLIN, 0},
+        };
+        poll(fds, sizeof(fds) / sizeof(fds[0]), _terminal ? kWindowMs : -1);
+        _waker.clear();
+        const uint32_t noted = __atomic_exchange_n(&g_signals, 0u, __ATOMIC_SEQ_CST);
+        for (const int s : kSignals) {
+            const uint32_t number = static_cast<uint32_t>(s);
+            if (!(noted >> number & 1u)) continue;
+            send(AGENT_SIGNAL, &number, sizeof(number));
+            if (++signals == kPatience) return _machine->stop(Machine::kQuit);
+        }
+        if (fds[3].revents) read_input();
+        tell_window();
+        if (fds[1].revents && !receive()) return _machine->stop(Machine::kPowerOff);
+        for (ssize_t n; _output.size() && (n = write(_to, _output.data(), _output.size())) > 0;) _output.consume(static_cast<size_t>(n));
+    }
+}
+
+} // namespace vrtl

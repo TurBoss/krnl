@@ -10,9 +10,9 @@ namespace vrtl {
 
 class VirtioWorkers : public VirtioDevice {
 protected:
-    static constexpr uint32_t kThreads = 4;
-
-    using VirtioDevice::VirtioDevice;
+    VirtioWorkers(Vm& vm, const PciId& id, uint64_t features, uint32_t queues, uint32_t threads = 4)
+        : VirtioDevice(vm, id, features, queues), _threads(new Thread[threads]), _thread_count(threads) {}
+    ~VirtioWorkers() override { delete[] _threads; }
 
     // Carries out a request and returns how many bytes it wrote.
     virtual size_t request(uint32_t queue, Chain& chain) = 0;
@@ -25,7 +25,8 @@ private:
     bool take(uint32_t queue, Chain& chain);
     void finish(uint32_t queue, const Chain& chain, size_t written);
 
-    Thread _threads[kThreads];
+    Thread* _threads;
+    uint32_t _thread_count;
     Event _work;
     uint32_t _idle = 0, _busy = 0; // threads, requests
 };

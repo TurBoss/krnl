@@ -16,8 +16,6 @@
 #include <time.h>
 #include <unistd.h>
 
-static long ms_since(const struct timespec *a);
-
 // "disk": reads a file of the first disk, and writes a big one that another mount has to find again.
 static const char *disk(void) {
     enum { WORDS = 1 << 18 };
@@ -128,6 +126,50 @@ static const char *clear(void) {
     for (int i = 0; i < SIZE; ++i)
         if (data[i] != (i >= AT && i < AT + BYTES + 4096 ? 0 : 0xA5)) return "wrong data";
     close(fd);
+    return "OK";
+}
+
+static long ms_since(const struct timespec *a);
+
+// "vsock OWN HOST": a port of the host leads to an own one, and sends back all.
+static const char *vsock(unsigned int own, unsigned int host) {
+    enum { SIZE = 3 << 20, STREAM = 1, SEND = 1, FAMILY = 40 };
+    struct { unsigned short family, zero; unsigned int port, cid, more; } a = {FAMILY, 0, own, -1u, 0};
+    static unsigned int sent[16384], got[16384];
+    const int listener = syscall(__NR_socket, FAMILY, STREAM, 0), s = syscall(__NR_socket, FAMILY, STREAM, 0);
+    if (syscall(__NR_bind, listener, &a, sizeof(a)) || syscall(__NR_listen, listener, 1)) return "cannot listen";
+    if (fork() == 0) {
+        const int c = syscall(__NR_accept4, listener, 0, 0, 0);
+        for (ssize_t n; (n = read(c, got, sizeof(got))) > 0;)
+            for (ssize_t at = 0, w; at < n; at += w)
+                if ((w = write(c, (char *)got + at, n - at)) <= 0) exit(1);
+        exit(0);
+    }
+    a.port = host, a.cid = 2;
+    if (syscall(__NR_connect, s, &a, sizeof(a))) return "cannot connect";
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (int part = 0; part < SIZE / (int)sizeof(sent); ++part) {
+        for (size_t k = 0; k < sizeof(sent) / sizeof(sent[0]); ++k) sent[k] = (k + part) * 2654435761u;
+        for (size_t at = 0; at < sizeof(sent);) {
+            const ssize_t n = write(s, (char *)sent + at, sizeof(sent) - at);
+            if (n <= 0) return "cannot write";
+            at += n;
+        }
+        for (size_t at = 0; at < sizeof(got);) {
+            const ssize_t n = read(s, (char *)got + at, sizeof(got) - at);
+            if (n <= 0) return "cannot read";
+            at += n;
+        }
+        if (memcmp(sent, got, sizeof(got))) return "wrong data";
+    }
+    printf("init: 3 MiB there and back in %ld ms\n", ms_since(&start));
+    int status = 1;
+    if (syscall(__NR_shutdown, s, SEND) || read(s, got, 1) != 0 || wait(&status) < 0 || status) return "no end";
+    close(s);
+    a.port = 1;
+    const int none = syscall(__NR_socket, FAMILY, STREAM, 0);
+    if (syscall(__NR_connect, none, &a, sizeof(a)) == 0 || errno != ECONNRESET) return "a closed port answers";
     return "OK";
 }
 
@@ -265,6 +307,7 @@ int main(void) {
         if (!strcmp(line, "disk")) printf("init: disk %s\n", disk());
         else if (!strncmp(line, "net ", 4)) printf("init: net %s\n", net(atoi(line + 4)));
         else if (!strncmp(line, "serve ", 6)) printf("init: serve %s\n", serve(atoi(line + 6)));
+        else if (!strncmp(line, "vsock ", 6)) printf("init: vsock %s\n", vsock(atoi(line + 6), atoi(strchr(line + 6, ' ') + 1)));
         else if (!strncmp(line, "share ", 6)) {
             char *name = strchr(line + 6, ' ');
             *name = 0;

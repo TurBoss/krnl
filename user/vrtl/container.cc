@@ -1,0 +1,227 @@
+// vrtl: "vrtl run", a program of a container image in a Linux guest of its own
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "container.h"
+
+#include "common/json.h"
+#include "devices.h"
+#include "machine.h"
+#include "session.h"
+#include "share.h"
+#include "virtio_fs.h"
+#include "virtio_rng.h"
+#include "virtio_vsock.h"
+
+#include "libc/errno.h"
+#include "libc/stdio.h"
+#include "libc/stdlib.h"
+#include "libc/string.h"
+#include "libc/unistd.h"
+
+namespace vrtl {
+
+namespace {
+
+constexpr int kFailed = 125; // the exit code when not even the program failed, as other tools have it
+
+int usage() {
+    fputs("usage: vrtl run [OPTIONS] IMAGE [COMMAND [ARGS]]\n"
+          "Runs a program of a container image in a Linux guest of its own. IMAGE is a directory with\n"
+          "the files, an OCI bundle (config.json) or a disk with a file system.\n"
+          "  -m MiB, -smp CPUS\n"
+          "  -net user|none|bridge=INTERFACE   network, user by default\n"
+          "  -publish [ADDRESS:]PORT:GUEST-PORT[/udp]\n"
+          "  -volume DIRECTORY:PATH[,ro]       a directory of the host in the container\n"
+          "  -env NAME=VALUE, -user USER[:GROUP], -dir PATH, -hostname NAME\n"
+          "  -tty on|off                       a terminal, by default if there is one\n"
+          "  -keep on|off                      changes go to the image, not to memory; off by default\n"
+          "  -kernel FILE, -initrd FILE, -verbose on|off\n",
+          stderr);
+    return kFailed;
+}
+
+struct Container {
+    unsigned long mib = 512, cpus = 0;
+    NetSpec net;
+    std::string image, root;
+    const char *kernel = "/lib/vrtl/linux", *initrd = "/lib/vrtl/initrd";
+    bool verbose = false, tty = isatty(0) && isatty(1), keep = false, disk = false;
+    std::vector<ShareSpec> shares;
+    Program program;
+
+    Container() { net.kind = "user"; }
+    bool parse(int argc, char** argv); // false: not understood
+    bool read_image();                 // prints why it cannot
+    void set_defaults();
+
+private:
+    bool parse_option(const char* option, const char* value);
+    void add_volume(const std::string& directory, const std::string& path, bool read_only);
+    void read_bundle(const usr::Json& json);
+};
+
+std::string text(const usr::Json::Node* v) {
+    std::string s;
+    if (v && v->type == usr::Json::Type::kString) usr::Json::each_byte(*v, [&s](char c) { s += c; });
+    return s;
+}
+
+void Container::add_volume(const std::string& directory, const std::string& path, bool read_only) {
+    char name[24];
+    snprintf(name, sizeof(name), "volume%zu", shares.size());
+    shares.push_back({name, directory, read_only});
+    program.mounts.push_back({name, path, read_only});
+}
+
+bool Container::parse_option(const char* option, const char* value) {
+    if (!strcmp(option, "-m")) {
+        constexpr unsigned long kMinMib = 64;
+        return parse_number(option, value, kMinMib, kMaxMib, mib);
+    }
+    if (!strcmp(option, "-smp")) return parse_number(option, value, 1, kMaxCpus, cpus);
+    if (!strcmp(option, "-volume")) {
+        std::string_view v = value;
+        constexpr std::string_view kReadOnly = ",ro";
+        const bool read_only = v.size() > kReadOnly.size() && v.substr(v.size() - kReadOnly.size()) == kReadOnly;
+        if (read_only) v = v.substr(0, v.size() - kReadOnly.size());
+        const size_t colon = v.rfind(':');
+        if (colon == v.npos || colon == 0 || colon + 1 >= v.size() || v[colon + 1] != '/') return false;
+        add_volume(std::string(v.substr(0, colon)), std::string(v.substr(colon + 1)), read_only);
+        return true;
+    }
+    if (!strcmp(option, "-env")) return program.variables.push_back(value), strchr(value, '=') != nullptr;
+    if (!strcmp(option, "-user")) return program.user = value, true;
+    if (!strcmp(option, "-dir")) return program.directory = value, true;
+    if (!strcmp(option, "-hostname")) return program.host_name = value, true;
+    if (!strcmp(option, "-kernel")) return kernel = value, true;
+    if (!strcmp(option, "-initrd")) return initrd = value, true;
+    return parse_switch(option, "-tty", value, tty) || parse_switch(option, "-keep", value, keep) || parse_switch(option, "-verbose", value, verbose) || net.parse(option, value);
+}
+
+bool Container::parse(int argc, char** argv) {
+    int i = 0;
+    for (; i < argc && argv[i][0] == '-'; i += 2)
+        if (i + 1 == argc || !parse_option(argv[i], argv[i + 1])) return false;
+    if (i == argc || !net.valid()) return false;
+    image = argv[i];
+    while (++i < argc) program.arguments.push_back(argv[i]);
+    return true;
+}
+
+// The options and the command line have precedence over the bundle.
+void Container::read_bundle(const usr::Json& json) {
+    const usr::Json::Node *config = json.root(), *process = json.get(config, "process"), *user = json.get(process, "user"), *files = json.get(config, "root");
+    auto is_true = [](const usr::Json::Node* v) { return v && v->type == usr::Json::Type::kBool && v->text[0] == 't'; };
+    if (program.arguments.empty())
+        for (const auto* v = json.first(json.get(process, "args")); v; v = json.next(v)) program.arguments.push_back(text(v));
+    std::vector<std::string> variables;
+    for (const auto* v = json.first(json.get(process, "env")); v; v = json.next(v)) variables.push_back(text(v));
+    variables.insert(variables.end(), program.variables.begin(), program.variables.end());
+    program.variables = std::move(variables);
+    if (program.directory.empty()) program.directory = text(json.get(process, "cwd"));
+    uint64_t uid = 0, gid = 0;
+    if (program.user.empty() && usr::Json::number(json.get(user, "uid"), uid)) {
+        char numbers[48];
+        (void)usr::Json::number(json.get(user, "gid"), gid);
+        snprintf(numbers, sizeof(numbers), "%llu:%llu", static_cast<unsigned long long>(uid), static_cast<unsigned long long>(gid));
+        program.user = numbers;
+    }
+    if (const std::string name = text(json.get(config, "hostname")); !name.empty() && program.host_name == Program().host_name) program.host_name = name;
+    if (is_true(json.get(files, "readonly"))) program.flags |= AGENT_READ_ONLY;
+    const std::string path = text(json.get(files, "path"));
+    root = path.empty() ? image + "/rootfs" : path[0] == '/' ? path : image + "/" + path;
+    for (const auto* v = json.first(json.get(config, "mounts")); v; v = json.next(v)) {
+        const auto* options = json.get(v, "options");
+        constexpr char kReadOnly[] = "ro", kBind[] = "bind", kTree[] = "rbind";
+        auto has = [&](const auto& option) { return json.lists(options, option, option + sizeof(option) - 1u); };
+        const std::string source = text(json.get(v, "source"));
+        struct stat st{};
+        if ((!usr::Json::is(json.get(v, "type"), "bind") && !has(kBind) && !has(kTree)) || stat(source.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) add_volume(source, text(json.get(v, "destination")), has(kReadOnly));
+        else fprintf(stderr, "vrtl: %s is no directory and not mounted\n", source.c_str());
+    }
+}
+
+bool Container::read_image() {
+    struct stat st{};
+    if (stat(image.c_str(), &st) != 0) return perror(image.c_str()), false;
+    disk = !S_ISDIR(st.st_mode);
+    root = image;
+    if (disk || stat((image + "/config.json").c_str(), &st) != 0) return true;
+    std::string all;
+    FILE* f = fopen((image + "/config.json").c_str(), "r");
+    char part[4096];
+    for (size_t n; f && (n = fread(part, 1, sizeof(part), f)) > 0;) all.append(part, n);
+    if (f) fclose(f);
+    usr::Json json;
+    if (json.parse(all.data(), all.size()) && json.root()->type == usr::Json::Type::kObject) return read_bundle(json), true;
+    fprintf(stderr, "vrtl: %s/config.json is not understood\n", image.c_str());
+    return false;
+}
+
+void Container::set_defaults() {
+    auto has = [this](std::string_view name) {
+        for (const std::string& v : program.variables)
+            if (v.size() > name.size() && v[name.size()] == '=' && std::string_view(v).substr(0, name.size()) == name) return true;
+        return false;
+    };
+    const char* term = getenv("TERM");
+    if (!has("PATH")) program.variables.push_back("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+    if (tty && !has("TERM")) program.variables.push_back(std::string("TERM=") + (term ? term : "xterm"));
+    if (program.arguments.empty()) program.arguments.push_back("/bin/sh");
+    if (tty) program.flags |= AGENT_TTY;
+    if (disk) program.flags |= AGENT_DISK;
+    if (keep) program.flags |= AGENT_KEEP;
+    constexpr long kEnough = 8;
+    const long online = sysconf(_SC_NPROCESSORS_ONLN);
+    if (!cpus) cpus = static_cast<unsigned long>(online < 1 ? 1 : online < kEnough ? online : kEnough);
+}
+
+std::string command_line(const Container& c) {
+    std::string s = "console=ttyS0 reboot=k panic=-1";
+    if (!c.verbose) s += " quiet";
+    if (c.net.is_user()) s += " ip=10.0.3.15::10.0.3.2:255.255.255.0::eth0:off:10.0.3.3";
+    else if (c.net.kind) s += " ip=dhcp";
+    return s;
+}
+
+} // namespace
+
+int run_container(int argc, char** argv) {
+    Container c;
+    if (!c.parse(argc, argv)) return usage();
+    if (!c.read_image()) return kFailed;
+    c.set_defaults();
+    const uint32_t cpus = static_cast<uint32_t>(c.cpus);
+
+    Vm vm;
+    Console console;
+    Image kernel, initrd;
+    if (!kernel.read(c.kernel) || !initrd.read(c.initrd) || !vm.create(static_cast<uint64_t>(c.mib) << 20)) return kFailed;
+    if (!can_run_kernel(vm, cpus) || !load_kernel(vm, kernel, initrd, command_line(c).c_str())) return kFailed;
+    Devices devices;
+    if (c.disk ? !devices.add_disk(vm, (c.root + (c.keep ? "" : ",ro")).c_str(), cpus) : !devices.add(VirtioFs::open(vm, {"root", c.root, !c.keep}))) return kFailed;
+    for (const ShareSpec& s : c.shares)
+        if (!devices.add(VirtioFs::open(vm, s))) return kFailed;
+    VirtioVsock* const vsock = new VirtioVsock(vm);
+    if (!devices.add(vsock) || !devices.add(VirtioRng::open(vm)) || !devices.add_net(vm, c.net, cpus)) return kFailed;
+    Session session;
+    Machine machine(vm, console, devices.pci);
+    if (!machine.set_cpus(cpus) || !session.open(vsock->sockets(), c.program)) return kFailed;
+
+    console.record(c.verbose);
+    if (c.tty) console.open();
+    if (!session.start(machine)) return kFailed;
+    const Machine::Stop stop = machine.run();
+    if (stop != Machine::kPowerOff) machine.stop(stop);
+    console.close();
+    const int code = session.exit_code();
+    if (code < 0) {
+        console.print_log();
+        fprintf(stderr, "\nvrtl: guest %s\n", Machine::stop_name(stop));
+    }
+    exit(code < 0 ? kFailed : code); // the threads of the devices still run
+}
+
+} // namespace vrtl

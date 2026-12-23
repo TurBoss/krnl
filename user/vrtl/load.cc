@@ -149,6 +149,14 @@ static bool load_multiboot(Vm& vm, const Image& kernel, const char* cmdline) {
     return enter_flat32(vm, eh.e_entry, kMultibootEax, kBootInfo, 0);
 }
 
+bool can_run_kernel(Vm& vm, uint32_t cpus) {
+    const abi::VmCaps& caps = vm.caps();
+    const bool can = caps.caps & abi::kVmCapProtected32;
+    if (!can) fprintf(stderr, "vrtl: %s cannot run protected mode, only DOS programs\n", abi::vm_backend_name(caps.backend));
+    else if (cpus > caps.max_vcpus) fprintf(stderr, "vrtl: the kernel has only %u CPUs for a VM\n", caps.max_vcpus);
+    return can && cpus <= caps.max_vcpus;
+}
+
 bool load_kernel(Vm& vm, const Image& kernel, const Image& initrd, const char* cmdline) {
     if (strlen(cmdline) >= kCmdlineMax) return fail("the command line is too long");
     if (load<uint16_t>(kernel, kHdrBootFlag) == kHdrBootFlagValue && load<uint32_t>(kernel, kHdrMagic) == kHdrMagicValue) return load_linux(vm, kernel, initrd, cmdline);

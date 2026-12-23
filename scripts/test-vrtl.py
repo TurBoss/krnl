@@ -4,6 +4,7 @@
 """Run guests with vrtl on an INTERACTIVE=1 krnl in QEMU: a DOS program, and with SVM or VT-x also Linux and krnl.
 Bochs (--bochs) emulates VT-x if configured with --enable-x86-64 --enable-avx --enable-vmx=2; this needs GRUB's tools."""
 import argparse
+import json
 from contextlib import contextmanager
 from pathlib import Path
 import shutil
@@ -166,18 +167,54 @@ def test_linux(console, peer, start=b"vrtl -m 64 -kernel /linux", net=b"-net bri
 def test_share(console, _peer):
     console.run("mkdir /shared")
     console.run("cp /guest.txt /shared/hello.txt")
-    console.send(b"vrtl -smp 2 -m 256 -kernel /linux64 -initrd /initrd -share fast=/shared -9p plain=/shared "
+    console.send(b"vrtl -smp 2 -m 256 -kernel /linux64 -initrd /initrd -share fast=/shared -9p plain=/shared -vsock 7000:5000 "
                  b"-append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k'\r")
     console.expect(b"init: ready", 60)
     for kind, name in ((b"virtiofs", b"fast"), (b"9p", b"plain")):
         console.send(b"share %s %s\r" % (kind, name))
         if DISK_TEXT not in console.expect(b"init: share OK"):
             raise RuntimeError("The Linux guest read the wrong file")
+    console.send(b"vsock 5000 7000\r")
+    console.expect(b"init: vsock OK")
     console.send(b"reset\r")
     console.expect(b"vrtl: guest reset")
     console.receive()
     if b"written by the guest" not in console.run("cat /shared/from-guest"):
         raise RuntimeError("The file of the guest is missing")
+
+
+BUNDLE = {"process": {"args": ["sh", "-c", "id -u; echo \u00e4$X; pwd; ls /v; touch /none"], "env": ["X=1"], "cwd": "/usr", "user": {"uid": 7, "gid": 7}},
+          "root": {"path": "/image", "readonly": True}, "mounts": [{"type": "bind", "source": "/work", "destination": "/v", "options": ["rbind", "ro"]}]}
+
+
+def test_container(console, peer):
+    def run(command, status, *texts, before="", options="-tty off", image="/image"):
+        output = console.run(f"{before}vrtl run -m 256 -smp 2 {options} {image} {command}")
+        code = console.status()
+        if code != status or not all(text in output for text in texts):
+            raise RuntimeError(f"{command}: {code}")
+
+    console.run("mkdir /work")
+    run("sh -c 'cat /etc/alpine-release; hostname; ps; exit 7'", 7, b"\nbox\n", b" 1 root ", options="-tty off -hostname box")
+    run("nothing", 127, b"nothing: not found")
+    run("tr a-z A-Z", 0, b"FROM OUTSIDE", before="echo from outside | ")
+    run("sh -c 'id; echo $A $PWD; touch /none'", 1, b"nobody", b"b=c /tmp", options="-tty off -user nobody -env A=b=c -dir /tmp")
+    run("sh -c 'echo kept > /data/file; echo lost > /lost; wget -qO- http://10.0.2.2:%d/'" % peer.port, 0, DISK_TEXT, options="-tty off -volume /work:/data")
+    if b"kept" not in console.run("cat /work/file") or b"lost" in console.run("ls /image"):
+        raise RuntimeError("Changes went to the wrong place")
+    run("", 1, b"\n7\n", "\u00e41\n/usr\nfile".encode(), b"Read-only", image="/bundle")
+    run("sh -c 'tty; stty size'", 0, b"/dev/pts/0", b"24 80", options="-net none")
+    console.send(b"vrtl run -m 256 -smp 2 -net none /image\r")
+    for keys, answer in ((b"echo $((6 * 7))\r", b"\n42"), (b"sleep 1000\r", b"sleep 1000\r"), (b"\x03", b"^C"), (b"exit 5\r", b"exit 5")):
+        console.expect(b"/ # ")
+        console.send(keys)
+        console.expect(answer)
+        if keys == b"sleep 1000\r":
+            time.sleep(0.5)  # until it runs and the terminal is no longer the line editor's
+            console.pending[:0] = b"/ # "
+    console.receive()
+    if console.status() != 5:
+        raise RuntimeError("The terminal does not work")
 
 
 def test_smp(console, peer):
@@ -298,6 +335,14 @@ def test(options, directory):
             shutil.copyfile(options.linux64, root / "linux64")
             shutil.copyfile(Path(options.linux64).parents[3] / "guest-initrd", root / "initrd")
             tests += [test_smp, test_share]
+            if options.image:
+                (root / "lib/vrtl").mkdir(parents=True)
+                (root / "lib/vrtl/linux").hardlink_to(root / "linux64")
+                shutil.copyfile(Path(options.linux64).parents[3] / "container-initrd", root / "lib/vrtl/initrd")
+                shutil.copytree(options.image, root / "image", symlinks=True)
+                (root / "bundle").mkdir()
+                (root / "bundle/config.json").write_text(json.dumps(BUNDLE))
+                tests.append(test_container)
         shutil.copyfile(kernel, root / "krnl")
         tests.append(test_krnl)
         guest = directory / "guest"
@@ -325,7 +370,8 @@ if __name__ == "__main__":
     parser.add_argument("--arch", choices=("x86", "x86_64"), default="x86_64", help="x86 tests the VM86 backend, with --bochs also VT-x")
     parser.add_argument("--linux", help="also start this 32-bit Linux bzImage, built with tests/vrtl/init.c as its /init")
     parser.add_argument("--linux64", help="also start this x86_64 one with several CPUs")
-    parser.add_argument("--only", choices=("interface", "dos", "linux", "smp", "share", "krnl"), help="run one of the tests")
+    parser.add_argument("--image", help="also run programs of this container image, a directory with Alpine Linux")
+    parser.add_argument("--only", choices=("interface", "dos", "linux", "smp", "share", "container", "krnl"), help="run one of the tests")
     parser.add_argument("--accel", default="kvm")
     parser.add_argument("--cpu", default="host")
     parser.add_argument("--bochs", metavar="PROGRAM", help="run this Bochs instead of QEMU")

@@ -5,6 +5,7 @@
 #include "console.h"
 
 #include "libc/poll.h"
+#include "libc/string.h"
 #include "libc/unistd.h"
 
 namespace vrtl {
@@ -36,11 +37,26 @@ void Console::write(uint8_t c) {
     if (_output.size() >= kEnough) flush();
 }
 
+void Console::write(const uint8_t* p, size_t n) { _output.append(p, n); }
+
 void Console::flush() {
+    constexpr size_t kLog = 16384;
+    if (_records) {
+        if (const size_t n = _output.size(); n > 2u * kLog) {
+            memmove(_output.data(), _output.data() + n - kLog, kLog);
+            _output.resize(kLog);
+        }
+        return;
+    }
     const uint8_t* p = _output.data();
     size_t n = _output.size();
-    for (ssize_t w = 0; n && (w = ::write(1, p, n)) > 0; n -= static_cast<size_t>(w)) p += w;
+    for (ssize_t w = 0; n && (w = ::write(_output_fd, p, n)) > 0; n -= static_cast<size_t>(w)) p += w;
     _output.clear();
+}
+
+void Console::print_log() {
+    _records = false;
+    flush();
 }
 
 int Console::read(int ms) {

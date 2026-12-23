@@ -12,16 +12,6 @@
 
 namespace vrtl {
 
-void ByteQueue::consume(size_t n) {
-    _head += n;
-    if (_head == _bytes.size()) return clear();
-    if (_head < _bytes.size() / 2) return;
-    const size_t left = size();
-    memmove(_bytes.data(), data(), left);
-    _bytes.resize(left);
-    _head = 0;
-}
-
 void Nat::Tcp::read_options(const uint8_t* p, size_t head) {
     for (size_t at = kTcpBytes; at < head && p[at] != 0;) {
         if (p[at] == 1) {

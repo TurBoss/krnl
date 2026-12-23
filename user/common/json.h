@@ -134,6 +134,27 @@ public:
         return v < 0x80 ? v : -1;
     }
 
+    // Calls f for each byte of a string in UTF-8, with escapes resolved.
+    template <class F> static void each_byte(const Node& v, F&& f) {
+        auto unit = [](const char* s) { return static_cast<uint32_t>(hex(s[2]) << 12 | hex(s[3]) << 8 | hex(s[4]) << 4 | hex(s[5])); };
+        for (const char* s = v.text; s < v.text_end;) {
+            if (static_cast<uint8_t>(*s) >= 0x80) {
+                f(*s++);
+                continue;
+            }
+            const char* const start = s;
+            if (const int c = take(s); c >= 0) {
+                f(static_cast<char>(c));
+                continue;
+            }
+            uint32_t c = unit(start);
+            if (c >> 10 == 0xD800u >> 10 && v.text_end - s >= 6 && s[0] == '\\' && s[1] == 'u' && unit(s) >> 10 == 0xDC00u >> 10) c = 0x10000u + ((c & 0x3FFu) << 10 | (unit(s) & 0x3FFu)), s += 6;
+            const int more = c < 0x800 ? 1 : c < 0x10000 ? 2 : 3;
+            f(static_cast<char>((0xFF00u >> (more + 1) & 0xFFu) | c >> 6 * more));
+            for (int i = more; i-- > 0;) f(static_cast<char>(0x80u | (c >> 6 * i & 0x3Fu)));
+        }
+    }
+
 private:
     static char closing(Type t) { return t == Type::kObject ? '}' : ']'; }
     static bool digit(char c) { return c >= '0' && c <= '9'; }

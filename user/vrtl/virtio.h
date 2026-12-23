@@ -93,7 +93,7 @@ protected:
     virtual void activate() {} // the driver is ready
     virtual void reset() = 0;  // returns once no request is being worked on; running() is false already
     // The device's own registers
-    virtual const uint8_t* config(size_t& size) const = 0;
+    virtual const uint8_t* config(size_t& size) const { return size = 0, nullptr; }
     virtual void config_write(uint32_t /*at*/, uint32_t /*size*/, uint32_t /*v*/) {}
     void config_changed();
 

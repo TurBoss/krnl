@@ -6,7 +6,9 @@
 ```
 vrtl [-m MiB] [-smp CPUS] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]...
      [-share NAME=DIRECTORY[,ro]]... [-9p NAME=DIRECTORY[,ro]]...
-     [-net user|bridge=INTERFACE] [-publish [ADDRESS:]PORT:GUEST-PORT[/udp]]... [-mac ADDRESS]
+     [-net none|user|bridge=INTERFACE] [-publish [ADDRESS:]PORT:GUEST-PORT[/udp]]... [-mac ADDRESS]
+     [-vsock on|[ADDRESS:]PORT:GUEST-PORT]...
+vrtl run [OPTIONS] IMAGE [COMMAND [ARGS]]
 vrtl [-m MiB] [-screen auto|window|none] [-jit on|off] FILE [ARGS]
 ```
 
@@ -23,6 +25,30 @@ vrtl -m 128 -kernel krnl.bzImage -disk root.img -append root=/dev/blk0
 `-share` and `-9p` give the guest a directory of the host, `-net` connects it to the host's network, see below.
 
 Ctrl-A x ends the guest, Ctrl-A Ctrl-A sends a Ctrl-A. `vrtl` returns the exit code of a DOS program.
+
+## Containers
+
+`vrtl run` starts a program of a container image in a Linux guest of its own, and ends with its exit code:
+
+```
+vrtl run alpine cat /etc/alpine-release
+echo text | vrtl run -tty off alpine tr a-z A-Z
+vrtl run -publish 8080:80 -volume /srv/www:/www,ro -env MODE=test -user nobody alpine httpd -f -h /www
+```
+
+IMAGE is a directory with the files of the root (`docker export` or a distribution's root archive, unpacked), an OCI bundle,
+whose `config.json` gives the arguments, environment, directory, user, host name and bind mounts, or a disk image or block
+device with a file system. The image stays as it is: changes go to an overlay in the guest's memory, unless `-keep on` is
+given. `vrtl run` without arguments lists the options. The guest has 512 MiB, up to 8 CPUs and the network behind the NAT
+unless told otherwise. The exit code is 127 for a missing program, 126 for one that cannot run and 125 if the guest failed,
+with its last kernel messages; `-verbose on` shows them all.
+
+It needs `/lib/vrtl/linux` and `/lib/vrtl/initrd` (`-kernel`, `-initrd`): the x86_64 kernel and the `container-initrd` that
+`tests/vrtl/mk_linux.sh` builds. The latter holds only `/init` (`user/vrtl/guest/init.c`). It connects to `vrtl` by vsock,
+mounts the image, runs the program as process 1 of a namespace, and carries its input, output, signals and the size of the
+terminal in the messages of `user/vrtl/guest/agent.h`. The third SIGINT or SIGTERM ends a guest that does not react.
+
+There are no registries: images come from the network by other means. Volumes are directories, not files.
 
 ## Backends
 
@@ -166,6 +192,14 @@ there. Its card gets a random address unless `-mac` gives one. The frames go thr
 ([networking.md](networking.md)), which reaches the host as well. The card has one pair of queues then and no offloads.
 WiFi cannot do this, as an access point takes only the address that has associated.
 
+## Sockets between host and guest
+
+`-vsock on` lets programs of the guest (CID 3) connect to the host: port N of CID 2 is the TCP port N at 127.0.0.1.
+`-vsock 7000:5000` leads connections to the TCP port 7000 of the host to port 5000 of the guest's vsock. The device
+(`virtio_vsock.cc`) has one thread; `vsock.cc` has the connections with their flow control, and those that `vrtl run` uses.
+
+Each Linux or krnl guest has a VirtIO source of random numbers, `/dev/urandom` of the host (`virtio_rng.cc`).
+
 ## Shared directories
 
 `-share NAME=DIRECTORY` offers a directory by virtio-fs, `-9p` by 9P2000.L for guests without it. In the guest:
@@ -203,7 +237,7 @@ the PIT in each tick makes no progress. Give the outer krnl the option `tsc` the
 
 ```
 make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage build/x86_64/user/ext2_{vrtl,cat,cp,mkdir,fetch,ping}.elf
-scripts/test-vrtl.py --linux bzImage --linux64 bzImage64   # SVM in QEMU, nested in KVM
+scripts/test-vrtl.py --linux bzImage --linux64 bzImage64 --image alpine   # SVM in QEMU, nested in KVM
 scripts/test-vrtl.py --linux bzImage --accel tcg --cpu max   # SVM emulated by QEMU
 scripts/test-vrtl.py --linux bzImage --bochs .../bin/bochs   # VT-x emulated by Bochs
 scripts/test-vrtl.py --linux bzImage --bochs .../bin/bochs --bochs-cpu corei5_lynnfield_750   # no unrestricted guest
@@ -218,4 +252,4 @@ distribution may lack VT-x (T2's does): the kernel then reports only VM86.
 
 `tests/vrtl/mk_linux.sh LINUX-SOURCE OBJECT-DIR` builds the Linux guest: a small i386 kernel with
 `tests/vrtl/init.c` as its only program. With `x86_64` as a third argument it builds an SMP kernel with what containers
-need, for `--linux64`, and its `guest-initrd`. The i386 guest runs on a bridge, the x86_64 one behind the NAT with published ports.
+need, for `--linux64`, and its `guest-initrd` and `container-initrd`. `--image` takes a directory with Alpine Linux. The i386 guest runs on a bridge, the x86_64 one behind the NAT with published ports.

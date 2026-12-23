@@ -4,24 +4,11 @@
 
 #pragma once
 
+#include "byte_queue.h"
 #include "clock.h"
 #include "net.h"
 
 namespace vrtl {
-
-// Bytes in order: more at the end, consumed from the front
-class ByteQueue {
-public:
-    size_t size() const { return _bytes.size() - _head; }
-    const uint8_t* data() const { return _bytes.data() + _head; }
-    bool append(const uint8_t* p, size_t n) { return _bytes.append(p, n); }
-    void consume(size_t n);
-    void clear() { _bytes.clear(), _head = 0; }
-
-private:
-    usr::Vec<uint8_t> _bytes;
-    size_t _head = 0;
-};
 
 // The network 10.0.3.0/24 of one guest: a router with DHCP that carries TCP and UDP to the network of the host. The guest
 // reaches the host's own services at the router's address.

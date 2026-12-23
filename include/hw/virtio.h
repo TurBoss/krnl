@@ -114,6 +114,26 @@ struct [[gnu::packed]] VirtioFsConfig {
     uint32_t request_queues;
 };
 
+// Sockets between guest and host: queue 0 is for packets to the guest, 1 for those from it, 2 for events
+struct [[gnu::packed]] VirtioVsockHdr {
+    uint64_t src_cid, dst_cid;
+    uint32_t src_port, dst_port, len;
+    uint16_t type, op;
+    uint32_t flags, buf_alloc, fwd_cnt; // the sender's buffer, and how many bytes have left it
+};
+inline constexpr uint64_t kVirtioVsockHostCid = 2;
+inline constexpr uint16_t kVirtioVsockStream = 1;
+enum VirtioVsockOp : uint16_t {
+    kVirtioVsockRequest = 1,
+    kVirtioVsockResponse = 2,
+    kVirtioVsockReset = 3,
+    kVirtioVsockShutdown = 4,
+    kVirtioVsockData = 5,
+    kVirtioVsockCreditUpdate = 6,
+    kVirtioVsockCreditRequest = 7,
+};
+inline constexpr uint32_t kVirtioVsockNoReceive = 1, kVirtioVsockNoSend = 2; // flags of kVirtioVsockShutdown
+
 // Network device: queue 0 receives, 1 sends, and so on for each pair; the control queue is behind all of them, with one pair the third
 inline constexpr uint32_t kVirtioNetFCsum = 1u << 0, kVirtioNetFGuestCsum = 1u << 1, kVirtioNetFMac = 1u << 5, kVirtioNetFGuestTso4 = 1u << 7, kVirtioNetFHostTso4 = 1u << 11,
                           kVirtioNetFHostTso6 = 1u << 12, kVirtioNetFMergeable = 1u << 15, kVirtioNetFStatus = 1u << 16, kVirtioNetFCtrlVq = 1u << 17, kVirtioNetFCtrlRx = 1u << 18,

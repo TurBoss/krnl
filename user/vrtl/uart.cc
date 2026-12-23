@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "uart.h"
+#include "console.h"
 
 #include "libc/unistd.h"
 
@@ -27,13 +28,9 @@ void Uart::receive(uint8_t c) {
     _rx[(_rx_head + _rx_count++) % sizeof(_rx)] = c;
 }
 
-void Uart::flush(int fd) {
-    _tx_fd = fd;
-    for (size_t done = 0; done < _tx_count;) {
-        const ssize_t n = write(fd, _tx + done, _tx_count - done);
-        if (n <= 0) break;
-        done += static_cast<size_t>(n);
-    }
+void Uart::flush() {
+    _console.write(_tx, _tx_count);
+    _console.flush();
     _tx_count = 0;
 }
 
@@ -71,7 +68,7 @@ void Uart::io(uint32_t reg, bool in, uint8_t& v) {
     case kUartThr:
         _thre_irq = true;
         if (_mcr & kUartMcrLoop) return receive(v);
-        if (_tx_count == sizeof(_tx)) flush(_tx_fd);
+        if (_tx_count == sizeof(_tx)) flush();
         _tx[_tx_count++] = v;
         return;
     case kUartIer:

@@ -7,7 +7,7 @@
 namespace vrtl {
 
 void VirtioWorkers::start() {
-    for (Thread& t : _threads) t.start<VirtioWorkers, &VirtioWorkers::work>(*this);
+    for (uint32_t i = 0; i < _thread_count; ++i) _threads[i].start<VirtioWorkers, &VirtioWorkers::work>(*this);
 }
 
 // running() is false: no thread takes another request.
