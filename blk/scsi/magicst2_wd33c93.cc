@@ -20,8 +20,7 @@ constexpr uint32_t kPortData = 0x8u;
 constexpr uint8_t kAuxInt = 0x80u, kAuxLci = 0x40u, kAuxBsy = 0x20u, kAuxDbr = 0x01u;
 
 constexpr uint8_t kRegOwnId = 0x00u;   // host ID at reset, CDB length for Select-and-Transfer
-constexpr uint8_t kRegControl = 0x01u; // followed by the timeout period
-constexpr uint8_t kRegCdb = 0x03u;
+constexpr uint8_t kRegControl = 0x01u; // followed by the timeout period and the CDB
 constexpr uint8_t kRegTargetLun = 0x0Fu; // holds the status byte when the command completes
 constexpr uint8_t kRegPhase = 0x10u;
 constexpr uint8_t kRegCount = 0x12u; // 24 bit, MSB first
