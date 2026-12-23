@@ -1,0 +1,227 @@
+// Qualcomm Adreno 7xx register offsets of the GPU, GMU, RSCC, PDC and CX_MISC blocks
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <stdint.h>
+
+// Dword offsets from freedreno's register descriptions (src/freedreno/registers/adreno/a6xx.xml, a6xx_gmu.xml), a7xx
+// variants. GPU and GMU offsets count from the start of the GPU block (DT "kgsl_3d0_reg_memory"); the GMU region of
+// the DT starts inside that address map, so GMU accesses subtract the distance of the two regions.
+namespace fb::adreno::reg {
+
+// RBBM
+constexpr uint32_t kRbbmGbifClientQosCntl = 0x00011;
+constexpr uint32_t kRbbmGbifHalt = 0x00016;
+constexpr uint32_t kRbbmGbifHaltAck = 0x00017;
+constexpr uint32_t kRbbmInterfaceHangIntCntl = 0x0001f;
+constexpr uint32_t kRbbmIntClearCmd = 0x00037;
+constexpr uint32_t kRbbmInt0Mask = 0x00038;
+constexpr uint32_t kRbbmSwResetCmd = 0x00043;
+constexpr uint32_t kRbbmClockCntlGlobal = 0x000ad;
+constexpr uint32_t kRbbmInt0Status = 0x00201;
+constexpr uint32_t kRbbmStatus = 0x00210;
+constexpr uint32_t kRbbmStatus3 = 0x00213;
+constexpr uint32_t kRbbmPerfctrCp0 = 0x00300; // RBBM_PERFCTR_CP(0), 64 bit
+constexpr uint32_t kRbbmPerfctrCntl = 0x00500;
+constexpr uint32_t kRbbmPerfctrGpuBusyMasked = 0x0050b;
+constexpr uint32_t kRbbmPerfctrSramInitCmd = 0x0050e;
+constexpr uint32_t kRbbmPerfctrSramInitStatus = 0x0050f;
+constexpr uint32_t kRbbmNcModeCntl = 0x00534;
+constexpr uint32_t kRbbmSecvidTrustCntl = 0x0f400;
+constexpr uint32_t kRbbmSecvidTsbTrustedBase = 0x0f800; // 64 bit
+constexpr uint32_t kRbbmSecvidTsbTrustedSize = 0x0f802;
+constexpr uint32_t kRbbmSecvidTsbCntl = 0x0f803;
+
+// RBBM_INT_0 bits (A6XX_RBBM_INT_0_MASK bitset)
+constexpr uint32_t kIntCpAhbError = 1u << 1;
+constexpr uint32_t kIntAtbAsyncFifoOverflow = 1u << 6;
+constexpr uint32_t kIntGpcError = 1u << 7;
+constexpr uint32_t kIntCpSw = 1u << 8;
+constexpr uint32_t kIntCpHwError = 1u << 9;
+constexpr uint32_t kIntPm4CpInterrupt = 1u << 15;
+constexpr uint32_t kIntCpRbDoneTs = 1u << 17;
+constexpr uint32_t kIntCpCacheFlushTs = 1u << 20;
+constexpr uint32_t kIntAtbBusOverflow = 1u << 22;
+constexpr uint32_t kIntHangDetect = 1u << 23;
+constexpr uint32_t kIntUcheOobAccess = 1u << 24;
+constexpr uint32_t kIntUcheTrap = 1u << 25;
+constexpr uint32_t kIntTsbWriteError = 1u << 28;
+constexpr uint32_t kIntSwFuseViolation = 1u << 29;
+
+// RBBM_STATUS bit 0: only the CX master (AHB access from the CPU) is busy
+constexpr uint32_t kRbbmStatusCpAhbBusyCxMaster = 1u << 0;
+
+// CP
+constexpr uint32_t kCpRbBase = 0x0800; // 64 bit
+constexpr uint32_t kCpRbCntl = 0x0802;
+constexpr uint32_t kCpRbRptrAddr = 0x0804; // 64 bit
+constexpr uint32_t kCpRbRptr = 0x0806;
+constexpr uint32_t kCpRbWptr = 0x0807;
+constexpr uint32_t kCpSqeCntl = 0x0808;
+constexpr uint32_t kCpHwFault = 0x0821;
+constexpr uint32_t kCpInterruptStatus = 0x0823;
+constexpr uint32_t kCpSqeInstrBase = 0x0830; // 64 bit
+constexpr uint32_t kCpChickenDbg = 0x0841;
+constexpr uint32_t kCpAprivCntl = 0x0844;
+constexpr uint32_t kCpProtectCntl = 0x084f;
+constexpr uint32_t kCpProtect0 = 0x0850;
+constexpr uint32_t kCpScratch0 = 0x0883;
+constexpr uint32_t kCpContextSwitchCntl = 0x08a0;
+constexpr uint32_t kCpPerfctrCpSel0 = 0x08d0;
+constexpr uint32_t kCpSqeStatAddr = 0x0908;
+constexpr uint32_t kCpIb1Base = 0x0928; // 64 bit
+constexpr uint32_t kCpIb1RemSize = 0x092a;
+constexpr uint32_t kCpAlwaysOnCounter = 0x0980; // 64 bit
+constexpr uint32_t kCpAlwaysOnContext = 0x0982; // 64 bit
+constexpr uint32_t kCpAhbCntl = 0x098d;
+constexpr uint32_t kCpApertureCntlHost = 0x0a00;
+constexpr uint32_t kCpBvRbRptr = 0x0a66;
+constexpr uint32_t kCpBvRbRptrAddr = 0x0a98; // 64 bit
+constexpr uint32_t kCpBvAprivCntl = 0x0ad0;
+constexpr uint32_t kCpLpacAprivCntl = 0x0b31;
+
+// CP_RB_CNTL fields (adreno_common.xml AXXX_CP_RB_CNTL)
+constexpr uint32_t kRbCntlBufszShift = 0;  // log2(ring bytes / 8), 6 bits
+constexpr uint32_t kRbCntlBlkszShift = 8;  // log2(rptr report block bytes / 8), 6 bits
+constexpr uint32_t kRbCntlNoUpdate = 1u << 27;
+
+// CP_PROTECT_CNTL
+constexpr uint32_t kProtectAccessEn = 1u << 0;
+constexpr uint32_t kProtectFaultOnViolation = 1u << 1;
+constexpr uint32_t kProtectLastSpanInfRange = 1u << 3;
+// CP_PROTECT(n): register base in bits 0..17, length in 18..31 (Linux a6xx_gpu.h A6XX_PROTECT_*), bit 31 also blocks reads
+constexpr uint32_t protect_entry(uint32_t reg, uint32_t len, bool no_read) {
+    return (no_read ? 1u << 31 : 0u) | ((len & 0x3fffu) << 18) | (reg & 0x3ffffu);
+}
+
+// CP_APRIV_CNTL bits: which CP accesses use the privileged (TTBR1) context
+constexpr uint32_t kAprivIcache = 1u << 0;
+constexpr uint32_t kAprivRbFetch = 1u << 1;
+constexpr uint32_t kAprivRbPrivLevel = 1u << 2;
+constexpr uint32_t kAprivRbRptrWb = 1u << 3;
+constexpr uint32_t kAprivCdRead = 1u << 5;
+constexpr uint32_t kAprivCdWrite = 1u << 6;
+
+// CP_INTERRUPT_STATUS bits (A6XX_CP_INT)
+constexpr uint32_t kCpIntOpcodeError = 1u << 0;
+constexpr uint32_t kCpIntUcodeError = 1u << 1;
+constexpr uint32_t kCpIntHwFault = 1u << 2;
+constexpr uint32_t kCpIntRegisterProtection = 1u << 4;
+constexpr uint32_t kCpIntAhbError = 1u << 5;
+constexpr uint32_t kCpIntIllegalInstr = 1u << 7;
+constexpr uint32_t kCpIntOpcodeErrorBv = 1u << 13;
+constexpr uint32_t kCpIntHwFaultBv = 1u << 15;
+constexpr uint32_t kCpIntRegisterProtectionBv = 1u << 16;
+constexpr uint32_t kCpIntIllegalInstrBv = 1u << 17;
+
+// CP_APERTURE_CNTL_HOST pipe field (bits 12..13)
+constexpr uint32_t kPipeNone = 0, kPipeBr = 1, kPipeBv = 2;
+constexpr uint32_t aperture_pipe(uint32_t pipe) { return (pipe & 3u) << 12; }
+
+// UCHE, RB, SP, TP, GRAS
+constexpr uint32_t kUcheModeCntl = 0x0e01;
+constexpr uint32_t kUcheWriteThruBase = 0x0e07; // 64 bit
+constexpr uint32_t kUcheTrapBase = 0x0e09;      // 64 bit
+constexpr uint32_t kUcheGmemRangeMin = 0x0e0b;  // 64 bit
+constexpr uint32_t kUcheGmemRangeMax = 0x0e0d;  // 64 bit
+constexpr uint32_t kUcheCacheWays = 0x0e17;
+constexpr uint32_t kUcheClientPf = 0x0e19;
+constexpr uint32_t kUcheGbifGxConfig = 0x0e3a;
+constexpr uint32_t kUcheCmdqConfig = 0x0e3c;
+constexpr uint32_t kGrasNcModeCntl = 0x8602;
+constexpr uint32_t kRbNcModeCntl = 0x8e08;
+constexpr uint32_t kRbCmpDbgEcoCntl = 0x8e28;
+constexpr uint32_t kSpNcModeCntl = 0xae02;
+constexpr uint32_t kTpl1DbgEcoCntl1 = 0xb602;
+constexpr uint32_t kTpl1NcModeCntl = 0xb604;
+
+// GBIF
+constexpr uint32_t kGbifCxConfig = 0x3c00;
+constexpr uint32_t kGbifQsbSide0 = 0x3c03; // four registers
+constexpr uint32_t kGbifHalt = 0x3c45;
+constexpr uint32_t kGbifHaltAck = 0x3c46;
+
+// GMU (offsets in the GPU address map)
+constexpr uint32_t kGmuCm3ItcmStart = 0x1b400;
+constexpr uint32_t kGmuCm3DtcmStart = 0x1c400;
+constexpr uint32_t kGmuCoreFwVersion = 0x1d3f8;
+constexpr uint32_t kGmuIcacheConfig = 0x1f400;
+constexpr uint32_t kGmuDcacheConfig = 0x1f401;
+constexpr uint32_t kGmuSysBusConfig = 0x1f40f;
+constexpr uint32_t kGmuCm3Sysreset = 0x1f800;
+constexpr uint32_t kGmuCm3BootConfig = 0x1f801;
+constexpr uint32_t kGmuCm3FwInitResult = 0x1f81c;
+constexpr uint32_t kGmuCm3Cfg = 0x1f82d;
+constexpr uint32_t kGmuPowerCounterEnable = 0x1f840;
+constexpr uint32_t kGmuPowerCounterSelect0 = 0x1f841;
+constexpr uint32_t kGmuPowerCounterSelect1 = 0x1f842;
+constexpr uint32_t kGmuAoCounterLo = 0x1f880; // a750 family
+constexpr uint32_t kGmuAoCounterHi = 0x1f881;
+constexpr uint32_t kGmuAlwaysOnCounterLo = 0x1f888;
+constexpr uint32_t kGmuAlwaysOnCounterHi = 0x1f889;
+constexpr uint32_t kGmuPwrColKeepalive = 0x1f8c3;
+constexpr uint32_t kGmuSptpracPwrClkStatus = 0x1f8d0;
+constexpr uint32_t kGmuRpmhPowerState = 0x1f8ec;
+constexpr uint32_t kGmuCxFalIntf = 0x1f8f0;
+constexpr uint32_t kGmuCxFalNextIntf = 0x1f8f1;
+constexpr uint32_t kGmuHfiCtrlStatus = 0x1f980;
+constexpr uint32_t kGmuHfiQtblInfo = 0x1f984;
+constexpr uint32_t kGmuHfiQtblAddr = 0x1f985;
+constexpr uint32_t kGmuHfiCtrlInit = 0x1f986;
+constexpr uint32_t kGmuGmu2HostIntrClr = 0x1f991;
+constexpr uint32_t kGmuGmu2HostIntrInfo = 0x1f992;
+constexpr uint32_t kGmuGmu2HostIntrMask = 0x1f993;
+constexpr uint32_t kGmuHost2GmuIntrSet = 0x1f994;
+constexpr uint32_t kGmuGeneral8 = 0x1f9cd;  // log buffer address and size
+constexpr uint32_t kGmuGeneral9 = 0x1f9ce;  // log write index
+constexpr uint32_t kGmuGeneral10 = 0x1f9cf; // chip id in the GMU layout
+constexpr uint32_t kGmuAoHostInterruptClr = 0x23b04;
+constexpr uint32_t kGmuAoHostInterruptStatus = 0x23b05;
+constexpr uint32_t kGmuAoHostInterruptMask = 0x23b06;
+constexpr uint32_t kGmuRscControlReq = 0x23b07;
+constexpr uint32_t kGmuRscControlAck = 0x23b08;
+constexpr uint32_t kGmuAoGpuCxBusyStatus = 0x23b0c;
+constexpr uint32_t kGmuAoGpuCxBusyStatus2 = 0x23b0d;
+constexpr uint32_t kGmuAoGpuCxBusyMask = 0x23b0e;
+constexpr uint32_t kGmuAoAhbFenceCtrl = 0x23b10;
+constexpr uint32_t kGmuAhbFenceRange0 = 0x23b11;
+constexpr uint32_t kGmuAhbFenceStatus = 0x23b13;
+constexpr uint32_t kGmuAhbFenceStatusClr = 0x23b14;
+
+constexpr uint32_t kGmu2HostMsgq = 1u << 0;
+constexpr uint32_t kGmu2HostCm3Fault = 1u << 23;
+constexpr uint32_t kAoIntWdogBite = 1u << 0;
+constexpr uint32_t kAoIntFenceErr = 1u << 3;
+constexpr uint32_t kAoIntHostAhbBusError = 1u << 5;
+constexpr uint32_t kGxHmGdscPowerOff = 1u << 0;
+constexpr uint32_t kGxHmClkOff = 1u << 1;
+constexpr uint32_t kCxBusyGpuBusyIgnAhb = 1u << 23;
+
+// RSCC (offsets in the DT "rscc" region)
+constexpr uint32_t kRscStatus0Drv0 = 0x0004;
+constexpr uint32_t kRscPdcSeqStartAddr = 0x0008;
+constexpr uint32_t kRscPdcMatchValueLo = 0x0009;
+constexpr uint32_t kRscPdcMatchValueHi = 0x000a;
+constexpr uint32_t kRscPdcSlaveIdDrv0 = 0x000b;
+constexpr uint32_t kRscHiddenTcsCmd0Addr = 0x000d;
+constexpr uint32_t kRscHiddenTcsCmd0Data = 0x000e;
+constexpr uint32_t kRscOverrideStartAddr = 0x0100;
+constexpr uint32_t kRscSeqBusyDrv0 = 0x0101;
+constexpr uint32_t kRscSeqMem0Drv0A730 = 0x0180;
+constexpr uint32_t kRscSeqMem0Drv0A740 = 0x0154; // moved on the a740 family
+constexpr uint32_t kRscTcs0Drv0Status = 0x0346; // + 4 on the a740 family, TCS n at + n * 0xa8
+
+// PDC (offsets in the DT "gmu_pdc" region)
+constexpr uint32_t kPdcGpuEnablePdc = 0x1140;
+constexpr uint32_t kPdcGpuSeqStartAddr = 0x1148;
+
+// CX_MISC (offsets in the DT "cx_mem" region)
+constexpr uint32_t kCxMiscTcmRetCntl = 0x0039;
+constexpr uint32_t kCxMiscSwFuseValue = 0x0400;
+constexpr uint32_t kFuseFastblend = 1u << 0;
+constexpr uint32_t kFuseLpac = 1u << 1;
+constexpr uint32_t kFuseRaytracing = 1u << 2;
+
+} // namespace fb::adreno::reg

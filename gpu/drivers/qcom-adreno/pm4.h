@@ -1,0 +1,125 @@
+// Qualcomm Adreno 7xx command processor packets (PM4 type 4 register writes and type 7 opcodes)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <stdint.h>
+
+// Packet layout after freedreno's adreno_pm4.xml and Linux adreno_gpu.h (PKT4/PKT7): both carry an odd parity bit
+// for the count and for the register or opcode field.
+namespace fb::adreno::pm4 {
+
+constexpr uint32_t kType4 = 4u << 28;
+constexpr uint32_t kType7 = 7u << 28;
+constexpr uint32_t kType4MaxCount = 0x7f;
+constexpr uint32_t kType7MaxCount = 0x3fff;
+constexpr uint32_t kRegMask = 0x3ffff;
+
+// 1 when the number of set bits is even, so that value and parity bit together hold an odd number of ones
+constexpr uint32_t odd_parity(uint32_t v) { return (__builtin_popcount(v) & 1u) ^ 1u; }
+
+constexpr uint32_t type4(uint32_t reg, uint32_t count) {
+    return kType4 | (count & kType4MaxCount) | (odd_parity(count & kType4MaxCount) << 7) |
+           ((reg & kRegMask) << 8) | (odd_parity(reg & kRegMask) << 27);
+}
+
+constexpr uint32_t type7(uint32_t opcode, uint32_t count) {
+    return kType7 | (count & kType7MaxCount) | (odd_parity(count & kType7MaxCount) << 15) |
+           ((opcode & 0x7fu) << 16) | (odd_parity(opcode & 0x7fu) << 23);
+}
+
+// Type 7 opcodes (adreno_pm4.xml enum adreno_pm4_type3_packets, a7xx values)
+enum Op : uint8_t {
+    kNop = 0x10,
+    kWaitMemWrites = 0x12,
+    kWaitForMe = 0x13,
+    kWaitTimestamp = 0x14,
+    kThreadControl = 0x17,
+    kResetContextState = 0x1f,
+    kWaitForIdle = 0x26,
+    kLoadState6Geom = 0x32,
+    kExecCs = 0x33,
+    kLoadState6Frag = 0x34,
+    kLoadState6 = 0x36,
+    kDrawIndxOffset = 0x38,
+    kWaitRegMem = 0x3c,
+    kMemWrite = 0x3d,
+    kRegToMem = 0x3e,
+    kIndirectBuffer = 0x3f,
+    kMemToReg = 0x42,
+    kSetDrawState = 0x43,
+    kEventWrite7 = 0x46,
+    kMeInit = 0x48,
+    kSmmuTableUpdate = 0x53,
+    kSetProtectedMode = 0x5f,
+    kWhereAmI = 0x62,
+    kSetMode = 0x63,
+    kSetMarker = 0x65,
+    kSetSecureMode = 0x66,
+    kContextSwitchYield = 0x6b,
+};
+
+// CP_EVENT_WRITE7 events (vgt_event_type, a7xx values)
+enum Event : uint8_t {
+    kCacheFlushTs = 0x04,
+    kRbDoneTs = 0x16,
+    kCcuInvalidateDepth = 0x18,
+    kCcuInvalidateColor = 0x19,
+    kCcuCleanDepth = 0x20,
+    kCcuCleanColor = 0x21,
+    kLrzCacheFlush = 0x26,
+    kCacheClean = 0x31,
+    kCacheInvalidate7 = 0x33,
+};
+
+// CP_EVENT_WRITE7 dword 0
+constexpr uint32_t kEvWriteEnabled = 1u << 27;
+constexpr uint32_t kEvIrq = 1u << 31;
+constexpr uint32_t kEvSrcUser32 = 0u << 20;
+
+// CP_THREAD_CONTROL
+constexpr uint32_t kThreadBr = 1, kThreadBv = 2, kThreadBoth = 3;
+constexpr uint32_t kThreadConcurrentBinDisable = 1u << 27;
+constexpr uint32_t kThreadSync = 1u << 31;
+
+// CP_RESET_CONTEXT_STATE
+constexpr uint32_t kResetOnChipTs = 1u << 0;
+constexpr uint32_t kResetResourceTable = 1u << 1;
+constexpr uint32_t kResetBvBrCounter = 1u << 2;
+constexpr uint32_t kResetGlobalLocalTs = 1u << 3;
+
+// CP_WAIT_REG_MEM dword 0: compare function, poll a register (0) or memory (1)
+constexpr uint32_t kWaitEq = 3, kWaitGe = 5;
+constexpr uint32_t kWaitPollMemory = 1u << 4;
+
+// CP_REG_TO_MEM dword 0
+constexpr uint32_t reg_to_mem(uint32_t reg, uint32_t count, bool is64) {
+    return (reg & kRegMask) | ((count & 0xfffu) << 18) | (is64 ? 1u << 30 : 0u);
+}
+
+constexpr uint32_t kIbSizeMask = 0xfffff; // CP_INDIRECT_BUFFER dword 2: size in dwords
+
+// Decoded header, for checks of command streams and hang reports
+struct Header {
+    uint32_t type = 0;  // 4, 7, or 0 when invalid
+    uint32_t count = 0; // payload dwords
+    uint32_t reg = 0;   // type 4
+    uint32_t op = 0;    // type 7
+    bool parity_ok = false;
+};
+
+constexpr Header decode(uint32_t w) {
+    Header h{};
+    const uint32_t t = w >> 28;
+    if (t == 4) {
+        h.type = 4, h.count = w & kType4MaxCount, h.reg = (w >> 8) & kRegMask;
+        h.parity_ok = ((w >> 7) & 1u) == odd_parity(h.count) && ((w >> 27) & 1u) == odd_parity(h.reg);
+    } else if (t == 7 && ((w >> 24) & 0xfu) == 0 && ((w >> 14) & 1u) == 0) {
+        h.type = 7, h.count = w & kType7MaxCount, h.op = (w >> 16) & 0x7fu;
+        h.parity_ok = ((w >> 15) & 1u) == odd_parity(h.count) && ((w >> 23) & 1u) == odd_parity(h.op);
+    }
+    return h;
+}
+
+} // namespace fb::adreno::pm4

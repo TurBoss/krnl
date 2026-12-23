@@ -1,0 +1,16 @@
+#!/bin/sh
+# Builds and runs the host test of the Qualcomm Adreno 7xx driver against its GMU and GPU model
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# SPDX-License-Identifier: GPL-2.0-only
+cd "$(dirname "$0")/../../../.." || exit 1
+mkdir -p objs/adreno-test
+. scripts/host-objs.sh
+export ADRENO_FLAGS="-std=c++20 -O1 -g -Wall -Wextra -Werror -fno-rtti -Igpu/drivers/qcom-adreno/test/shadow -Iinclude -Iuser -Igpu -I. -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+srcs="gpu/drivers/qcom-adreno/chip.cc gpu/drivers/qcom-adreno/hfi.cc gpu/drivers/qcom-adreno/rpmh.cc
+      gpu/drivers/qcom-adreno/mmu.cc gpu/drivers/qcom-adreno/gmu.cc gpu/drivers/qcom-adreno/test/adreno_test.cc"
+objs=""
+for f in $srcs; do objs="$objs objs/adreno-test/$(echo "$f" | tr / _).o"; done
+for f in $srcs; do host_stale objs/adreno-test/$(echo "$f" | tr / _).o && echo "$f"; done | xargs -r -P "${JOBS:-3}" -I{} sh -c '
+    ${CXX:-g++} $ADRENO_FLAGS -MD -c "{}" -o objs/adreno-test/$(echo "{}" | tr / _).o' || exit 1
+${CXX:-g++} -fsanitize=address,undefined $objs -o objs/adreno-test/adreno_test || exit 1
+exec objs/adreno-test/adreno_test "$@"
