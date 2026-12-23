@@ -94,6 +94,31 @@ struct RenderStats {
     uint64_t scenes = 0, input = 0, tris = 0, items = 0, full = 0, waits = 0, timeouts = 0, upload_kib = 0, clipped = 0;
 };
 
+// PMX2 firmware (kyro_ucode.cc): from kUcodeBase to 16 MiB, its rings, status and the BG3D render packet state
+constexpr uint32_t kUcodeBase = 0x00f80000u, kUcFiles = 4;
+struct UcSymbol {
+    uint32_t module, name, value; // module and name: offsets into Ucode::names; value: device address or register
+};
+struct UcFile {
+    const uint8_t* data = nullptr;
+    size_t size = 0;
+};
+struct Ucode {
+    bool on = false;                // BG3D renders the scenes
+    uint32_t fb_phys = 0, reg_phys = 0; // bus addresses of BAR0 and BAR1
+    struct Heap {
+        uint32_t next, end;
+    } heap[3] = {};
+    uint8_t used[2][32] = {}, tshared[2][2][32] = {};
+    uint32_t free[2] = {}, tcount[2][2] = {};
+    gpu::Vec<UcSymbol> symbols, regs;
+    gpu::Vec<char> names;
+    uint32_t t0_entry = 0, rt3d_api[4] = {}, bg3d_api[20] = {};
+    uint32_t render_regs[30] = {}, fog_table[128] = {}, render_mapping[4] = {};
+    uint32_t comif[3] = {}, ring_dev[2] = {}, ctl_dev[2] = {}, ring_write[2] = {};
+    uint32_t ta_status_dev = 0, vbuffer_dev = 0, pb_ring_dev = 0, pb_list_dev = 0, event_mask = 0;
+};
+
 struct KyroDev {
     FbDev base;
     abi::IoRing* ring = nullptr;
@@ -119,6 +144,7 @@ struct KyroDev {
     bool dead = false;    // a render did not finish
     uint32_t reset_bits = 0;
     RenderStats rstats;
+    Ucode uc;
     // Counters
     uint64_t modesets = 0, flips = 0;
 };
@@ -164,6 +190,15 @@ bool render_scene(KyroDev* d, bool wait);
 bool render_wait(KyroDev* d);
 uint32_t pack_mode(abi::PipeFmt f);
 void zs_fill(KyroDev* d, const ZsTarget& z, uint32_t word);
+
+// kyro_ucode.cc
+int ucode_operands(uint32_t word, int* shift, int* bank);
+bool ucode_start(KyroDev* d, const UcFile* files, const char*& why);
+bool ucode_load(KyroDev* d, const char*& why);
+void ucode_stop(KyroDev* d);
+bool ucode_capture(KyroDev* d, uint32_t reg, uint32_t value);
+bool ucode_render_submit(KyroDev* d);
+bool ucode_render_wait(KyroDev* d);
 
 // kyro_3d.cc
 uint32_t zs_pitch(uint32_t width);

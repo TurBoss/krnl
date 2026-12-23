@@ -17,6 +17,8 @@ constexpr uint32_t kVramMin = 16u << 20, kVramMax = 64u << 20;
 
 // Core, reset, interrupts
 constexpr uint32_t kThread0 = 0x000, kThread1 = 0x004;
+// PCore firmware (kyro_ucode.c): thread 0 entry, doorbells of the two threads' COMIF and CCB, core 1 translation
+constexpr uint32_t kThread0Entry = 0x020, kDoorbell0 = 0x040, kDoorbell1 = 0x050, kCore1Translation = 0xc00;
 constexpr uint32_t kOutputMux = 0x054;
 constexpr uint32_t kI2cEncoder = 0x064, kI2cDdc = 0x084; // §22.12: chip 0x10 has the monitor DDC on 0x084
 constexpr uint32_t kSoftReset = 0x080;

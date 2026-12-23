@@ -10,6 +10,7 @@
 #include "drivers/powervr-kyro/kyro_display.cc"
 #include "drivers/powervr-kyro/kyro_3d.cc"
 #include "drivers/powervr-kyro/kyro_render.cc"
+#include "drivers/powervr-kyro/kyro_ucode.cc"
 #include "drivers/powervr-kyro/test/emu.h"
 #include "drivers/common/test/fixed_driver.h"
 #include <algorithm>
