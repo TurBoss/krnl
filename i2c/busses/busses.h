@@ -50,6 +50,7 @@ bool pci_cfg_write8(abi::IoRing& ring, uint32_t bdf, uint16_t off, uint8_t v);
 size_t i801_probe(PciFn& fn, Vec<SmbusHost*>& out);
 size_t piix4_probe(PciFn& fn, Vec<SmbusHost*>& out);
 size_t ali15x3_probe(PciFn& fn, Vec<SmbusHost*>& out);
+size_t probe_dw_i2c_pci(PciFn& fn, Vec<SmbusHost*>& out);
 
 // Add the controllers that are not in out yet: those of /dev/pci that devmgr has bound to this task, and those of ACPI.
 size_t probe_pci_hosts(abi::IoRing& ring, Vec<SmbusHost*>& out);

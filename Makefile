@@ -2051,10 +2051,8 @@ I2C_SRV_OBJS := \
 	$(USER_DIR)/i2c_acpi_ec.o \
 	$(USER_DIR)/acpi_client_client.o \
 	$(USER_DIR)/i2c_chips.o \
-	$(USER_DIR)/i2c_spd.o
-ifeq ($(VF2_I2C),1)
-I2C_SRV_OBJS += $(USER_DIR)/i2c_dw_i2c.o
-endif
+	$(USER_DIR)/i2c_spd.o \
+	$(USER_DIR)/i2c_dw_i2c.o
 I2C_BUS_HDRS := i2c/busses/busses.h i2c/busses/smbus_host.h i2c/busses/ec_smbus.h i2c/busses/match.h i2c/busses/i801_ids.h \
 	i2c/busses/piix4_ids.h gpu/core/vec.h user/common/vec.h
 
@@ -2271,6 +2269,8 @@ HID_DRV_OBJS := \
 	$(USER_DIR)/hid_probe.o \
 	$(USER_DIR)/hid_ipc.o \
 	$(USER_DIR)/hid_ps2.o \
+	$(USER_DIR)/hid_i2c.o \
+	$(USER_DIR)/acpi_client_client.o \
 	$(USER_DIR)/hid_ioc3_ps2.o \
 	$(USER_DIR)/hid_rk_gamepad.o \
 	$(USER_DIR)/hid_gameport.o \
@@ -2319,6 +2319,10 @@ $(USER_DIR)/hid_probe.o: hid/drivers/probe.cc $(HID_DRV_H) usb/core/usb_hid.h $(
 $(USER_DIR)/hid_ps2.o: hid/drivers/ps2/driver.cc $(HID_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
+
+$(USER_DIR)/hid_i2c.o: hid/drivers/i2c-hid/driver.cc $(HID_CORE_HDRS) i2c/client/client.h acpi/client/client.h acpi/client/value.h user/common/klog.h user/common/shm_map.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Ihid -I. -c $< -o $@
 
 $(USER_DIR)/hid_ioc3_ps2.o: hid/drivers/ioc3-ps2/driver.cc $(HID_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)

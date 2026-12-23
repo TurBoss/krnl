@@ -46,6 +46,7 @@ constexpr uint8_t kReqGetDescriptor   = 0x06u;
 constexpr uint8_t kReqSetAddress      = 0x05u;
 constexpr uint8_t kReqSetConfig       = 0x09u;
 constexpr uint8_t kReqSetInterface    = 0x0Bu;
+constexpr uint8_t kReqHidSetReport    = 0x09u;
 constexpr uint8_t kReqHidSetIdle      = 0x0Au;
 constexpr uint8_t kReqHidSetProtocol  = 0x0Bu;
 
