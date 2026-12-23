@@ -364,4 +364,64 @@ constexpr uint32_t kCcuDepthOffsetHiShift = 0, kCcuColorOffsetHiShift = 2, kCcuD
                    kCcuColorSizeShift = 21, kCcuColorOffsetShift = 11;
 constexpr uint32_t kCcuOffsetLowMask = 0x1ff000;
 
+// Fixed function draw state (a6xx.xml, A7XX variants)
+constexpr uint32_t kGrasClCntl = 0x8000;
+constexpr uint32_t kGrasClGuardbandClipAdj = 0x8006;
+constexpr uint32_t kGrasClViewport = 0x8010; // 16 viewports, stride 6: x, y, z offset and scale
+constexpr uint32_t kGrasClViewportStride = 6;
+constexpr uint32_t kGrasClViewportZclamp = 0x8070; // 16 viewports, stride 2: min, max
+constexpr uint32_t kGrasSuCntl = 0x8090;
+constexpr uint32_t kGrasSuPointMinmax = 0x8091;
+constexpr uint32_t kGrasSuPointSize = 0x8092;
+constexpr uint32_t kGrasSuPolyOffsetScale = 0x8095;
+constexpr uint32_t kGrasSuPolyOffsetOffset = 0x8096;
+constexpr uint32_t kGrasSuPolyOffsetClamp = 0x8097;
+constexpr uint32_t kGrasSuDepthCntl = 0x8114;
+constexpr uint32_t kGrasSuStencilCntl = 0x8115;
+constexpr uint32_t kGrasScScreenScissor = 0x80b0;   // 16 viewports, stride 2: TL, BR
+constexpr uint32_t kGrasScViewportScissor = 0x80d0; // 16 viewports, stride 2: TL, BR
+constexpr uint32_t kRbDitherCntl = 0x880e;
+constexpr uint32_t kRbBlendConstant = 0x8860; // red, green, blue, alpha as fp32
+constexpr uint32_t kRbAlphaTestCntl = 0x8864;
+constexpr uint32_t kRbBlendCntl = 0x8865;
+constexpr uint32_t kRbDepthCntl = 0x8871;
+constexpr uint32_t kRbDepthBoundMin = 0x8878;
+constexpr uint32_t kRbDepthBoundMax = 0x8879;
+constexpr uint32_t kRbStencilCntl = 0x8880;
+constexpr uint32_t kRbStencilRefCntl = 0x8887;
+constexpr uint32_t kRbStencilMask = 0x8888;
+constexpr uint32_t kRbStencilWriteMask = 0x8889;
+constexpr uint32_t kRbViewportZclampMin = 0x88c0;
+constexpr uint32_t kRbViewportZclampMax = 0x88c1;
+constexpr uint32_t kVpcRastStreamCntl = 0x9107;
+constexpr uint32_t kVpcRastCntl = 0x9108;
+constexpr uint32_t kVpcPcCntl = 0x9109;
+constexpr uint32_t kVpcPsRastCntl = 0x9307;
+constexpr uint32_t kPcDgenRastCntl = 0x9809;
+constexpr uint32_t kPcCntl = 0x9b00;
+constexpr uint32_t kSpBlendCntl = 0xa989;
+// GRAS_CL_CNTL
+constexpr uint32_t kClZnearClipDisable = 1u << 1, kClZfarClipDisable = 1u << 2, kClZClampEnable = 1u << 5,
+                   kClZeroGbScaleZ = 1u << 6, kClVpClipCodeIgnore = 1u << 7;
+// GRAS_SU_CNTL: LINEHALFWIDTH in bits 3..10, 2 fraction bits
+constexpr uint32_t kSuCullFront = 1u << 0, kSuCullBack = 1u << 1, kSuFrontCw = 1u << 2, kSuLineHalfWidthShift = 3,
+                   kSuPolyOffset = 1u << 11, kSuLineModeRect = 1u << 13;
+// PC_CNTL, VPC_PC_CNTL
+constexpr uint32_t kPcPrimitiveRestart = 1u << 0, kPcProvokingVtxLast = 1u << 1;
+// a6xx_polygon_mode
+constexpr uint32_t kPolyPoints = 1, kPolyLines = 2, kPolyTriangles = 3;
+// VPC_RAST_STREAM_CNTL
+constexpr uint32_t kRastStreamDiscard = 1u << 2;
+// RB_DEPTH_CNTL
+constexpr uint32_t kDepthTest = 1u << 0, kDepthWrite = 1u << 1, kDepthFuncShift = 2, kDepthClamp = 1u << 5,
+                   kDepthRead = 1u << 6, kDepthBounds = 1u << 7;
+// RB_STENCIL_CNTL: front func/fail/zpass/zfail at 8/11/14/17, back at 20/23/26/29
+constexpr uint32_t kStencilEnable = 1u << 0, kStencilEnableBf = 1u << 1, kStencilRead = 1u << 2;
+// RB_MRT_CONTROL
+constexpr uint32_t kMrtColorBlend = 1u << 0, kMrtAlphaBlend = 1u << 1, kMrtRop = 1u << 2, kMrtRopShift = 3,
+                   kMrtComponentShift = 7;
+// RB_BLEND_CNTL and SP_BLEND_CNTL: per target masks in bits 0..7
+constexpr uint32_t kBlendIndependent = 1u << 8, kBlendDualColor = 1u << 9, kBlendAlphaToCoverage = 1u << 10,
+                   kBlendAlphaToOne = 1u << 11, kBlendSampleMaskShift = 16;
+
 } // namespace fb::adreno::reg

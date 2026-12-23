@@ -15,6 +15,7 @@
 #include "drivers/qcom-adreno/border.h"
 #include "drivers/qcom-adreno/cs.h"
 #include "drivers/qcom-adreno/rt.h"
+#include "drivers/qcom-adreno/gfx.h"
 #include "drivers/qcom-adreno/desc.h"
 #include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/hfi.h"
@@ -1843,6 +1844,152 @@ static void test_rt() {
     CHECK(refused([](rt::Framebuffer& f) { f.zs.format = P::kZ32Float; f.zs.layers = 0; }));
 }
 
+// ---- fixed function graphics state ----
+
+static void test_gfx() {
+    using namespace reg;
+    using P = abi::PipeFmt;
+    auto f = [](float v) { return __builtin_bit_cast(uint32_t, v); };
+    // Guard band: freedreno's 3.6 float, rounded down
+    CHECK_EQ(gfx::guardband(960, 960), 5u << 6 | 2u);
+    CHECK_EQ(gfx::guardband(0, 1), 0x1ffu);
+    CHECK_EQ(gfx::guardband(0, 0), 0x1ffu);
+    CHECK_EQ(gfx::guardband(8192, 8192), 1u << 6 | 31u); // (32767 - 8192) / 8192 = 2.9999: 1.49994 * 2
+    CHECK_EQ(gfx::guardband(100, -50), gfx::guardband(100, 50));
+
+    gpu::pipe::Raster rs;
+    abi::PipePolyMode pm;
+    rs.poly_front = abi::PipePolyMode::kLine, rs.poly_back = abi::PipePolyMode::kPoint;
+    CHECK(!gfx::polygon_mode(rs, pm));
+    rs.cull = abi::PipeCull::kBack;
+    CHECK(gfx::polygon_mode(rs, pm) && pm == abi::PipePolyMode::kLine);
+    rs.cull = abi::PipeCull::kFront;
+    CHECK(gfx::polygon_mode(rs, pm) && pm == abi::PipePolyMode::kPoint);
+
+    static gpu::pipe::State st;
+    st.rs = gpu::pipe::Raster{};
+    st.rs.cull = abi::PipeCull::kBack, st.rs.line_width = 2.0f, st.rs.point_size = 3.5f;
+    st.rs.flags = abi::kPipeRsFrontCcw | abi::kPipeRsOffsetFill | abi::kPipeRsMultisample | abi::kPipeRsFlatFirst;
+    st.rs.offset_factor = 1.5f, st.rs.offset_units = 2.0f;
+    st.vp = {10, 20, 100, 50, 0, 1};
+    st.scissor_en = true, st.scissor = {5, 6, 7, 8};
+    st.views = 2;
+    st.more_views[0].vp = {0, 0, 64, -32, 0.25f, 0.75f};
+    st.ds.depth_test = st.ds.depth_write = true, st.ds.depth_func = abi::PipeCompare::kLessEqual;
+    st.ds.stencil = true;
+    st.ds.front = {abi::PipeCompare::kEqual, abi::PipeStencilOp::kZero, abi::PipeStencilOp::kIncrWrap,
+                   abi::PipeStencilOp::kReplace, 0x12, 0x34, 0x56};
+    st.ds.back.ref = 0x78;
+    st.blend[0].enable = true;
+    st.blend[0].src_rgb = abi::PipeBlendFactor::kSrcAlpha, st.blend[0].dst_rgb = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+    st.blend[0].eq_a = abi::PipeBlendEq::kMax, st.blend[0].src_a = abi::PipeBlendFactor::kDstColor;
+    st.blend[0].color_mask = 0x7;
+    st.blend[1].enable = true; // integer target: no blending
+    st.blend[2].logic = true, st.blend[2].logic_op = abi::PipeLogicOp::kXor;
+    st.blend[3].logic = true, st.blend[3].logic_op = abi::PipeLogicOp::kXor; // float target: no logic op
+    st.blend_color[0] = 0.5f;
+    st.ms.mask = 0xffff00ffu;
+    gfx::Targets t;
+    t.width = 300, t.height = 200;
+    t.color[0] = P::kR8G8B8A8Unorm, t.color[1] = P::kR32Uint, t.color[2] = P::kR8G8B8A8Unorm, t.color[3] = P::kR16Float;
+    t.depth = t.stencil = true;
+    usr::Vec<uint32_t> ib;
+    pm4::Writer o{ib};
+    CHECK(gfx::emit(o, st, t, true));
+    Regs r;
+    CHECK(r.parse(ib));
+    CHECK_EQ(r.at(kGrasClCntl), kClZClampEnable | kClVpClipCodeIgnore);
+    CHECK_EQ(r.at(kGrasSuCntl), kSuCullBack | 4u << 3 | kSuPolyOffset | kSuLineModeRect);
+    CHECK_EQ(r.at(kGrasSuPointSize), 56u);
+    CHECK_EQ(r.at(kGrasSuPointMinmax), 56u | 56u << 16);
+    CHECK_EQ(r.at(kGrasSuPolyOffsetScale), f(1.5f));
+    CHECK_EQ(r.at(kGrasSuPolyOffsetOffset), f(2.0f));
+    CHECK_EQ(r.at(kPcCntl), 0u);
+    CHECK_EQ(r.at(kVpcRastCntl), kPolyTriangles);
+    CHECK_EQ(r.at(kGrasClViewport + 0), f(60.0f));
+    CHECK_EQ(r.at(kGrasClViewport + 1), f(50.0f));
+    CHECK_EQ(r.at(kGrasClViewport + 2), f(45.0f));
+    CHECK_EQ(r.at(kGrasClViewport + 3), f(25.0f));
+    CHECK_EQ(r.at(kGrasClViewport + 4), f(0.5f));
+    CHECK_EQ(r.at(kGrasClViewport + 5), f(0.5f));
+    CHECK_EQ(r.at(kGrasScViewportScissor), 10u | 20u << 16);
+    CHECK_EQ(r.at(kGrasScViewportScissor + 1), 109u | 69u << 16);
+    CHECK_EQ(r.at(kGrasScScreenScissor), 5u | 6u << 16);
+    CHECK_EQ(r.at(kGrasScScreenScissor + 1), 11u | 13u << 16);
+    // Viewport 1: flipped, no scissor: the whole target
+    CHECK_EQ(r.at(kGrasClViewport + 6 + 3), f(-16.0f));
+    CHECK_EQ(r.at(kGrasScViewportScissor + 2), 0u);
+    CHECK_EQ(r.at(kGrasScViewportScissor + 3), 63u);
+    CHECK_EQ(r.at(kGrasScScreenScissor + 3), 299u | 199u << 16);
+    CHECK_EQ(r.at(kGrasClViewportZclamp + 2), f(0.0f));
+    CHECK_EQ(r.at(kGrasClViewportZclamp + 3), f(1.0f));
+    CHECK_EQ(r.at(kGrasClGuardbandClipAdj), gfx::guardband(60, 50) < gfx::guardband(32, 32)
+                                                ? gfx::guardband(60, 50) | gfx::guardband(16, -16) << 10
+                                                : gfx::guardband(32, 32) | gfx::guardband(16, -16) << 10);
+    CHECK_EQ(r.at(kRbDepthCntl), kDepthTest | kDepthWrite | 3u << 2 | kDepthClamp | kDepthRead);
+    CHECK_EQ(r.at(kGrasSuDepthCntl), 1u);
+    CHECK_EQ(r.at(kRbStencilCntl), kStencilEnable | kStencilEnableBf | kStencilRead | 2u << 8 | 1u << 11 | 2u << 14 |
+                                       6u << 17 | 7u << 20);
+    CHECK_EQ(r.at(kRbStencilRefCntl), 0x12u | 0x78u << 8);
+    CHECK_EQ(r.at(kRbStencilMask), 0x34u | 0xffu << 8);
+    CHECK_EQ(r.at(kRbStencilWriteMask), 0x56u | 0xffu << 8);
+    CHECK_EQ(r.at(kRbMrt + kRbMrtControl), kMrtColorBlend | kMrtAlphaBlend | 12u << 3 | 7u << 7);
+    CHECK_EQ(r.at(kRbMrt + kRbMrtBlendControl), 6u | 0u << 5 | 7u << 8 | 1u << 16 | 4u << 21 | 1u << 24);
+    CHECK_EQ(r.at(kRbMrt + kRbMrtStride + kRbMrtControl), 12u << 3 | 0xfu << 7);
+    CHECK_EQ(r.at(kRbMrt + 2 * kRbMrtStride + kRbMrtControl), kMrtRop | 6u << 3 | 0xfu << 7);
+    CHECK_EQ(r.at(kRbMrt + 3 * kRbMrtStride + kRbMrtControl), 12u << 3 | 0xfu << 7);
+    CHECK_EQ(r.at(kRbMrt + 4 * kRbMrtStride + kRbMrtControl), 0u); // unbound: no components written
+    CHECK_EQ(r.at(kSpBlendCntl), 1u | kBlendIndependent);
+    CHECK_EQ(r.at(kRbBlendCntl), 5u | kBlendIndependent | 0x00ffu << 16);
+    CHECK_EQ(r.at(kRbBlendConstant), f(0.5f));
+
+    // GL logic op numbering to a3xx_rop_code
+    const uint32_t rops[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+    for (uint32_t i = 0; i < 16; ++i) {
+        st.blend[2].logic_op = abi::PipeLogicOp(i);
+        usr::Vec<uint32_t> v;
+        pm4::Writer w{v};
+        CHECK(gfx::emit(w, st, t, true));
+        Regs q;
+        CHECK(q.parse(v));
+        CHECK_EQ(q.at(kRbMrt + 2 * kRbMrtStride + kRbMrtControl) >> 3 & 0xfu, rops[i]);
+    }
+
+    // Without targets for them, depth and stencil are off; depth clamping clamps to the depth range
+    t.depth = t.stencil = false;
+    st.rs.flags |= abi::kPipeRsDepthClamp | abi::kPipeRsClipHalfZ;
+    st.views = 1, st.vp = {0, 0, 16, 16, 0.75f, 0.25f};
+    st.scissor = {0, 0, 0, 4};
+    usr::Vec<uint32_t> v2;
+    pm4::Writer w2{v2};
+    CHECK(gfx::emit(w2, st, t, true));
+    Regs r2;
+    CHECK(r2.parse(v2));
+    CHECK_EQ(r2.at(kRbDepthCntl), 0u);
+    CHECK_EQ(r2.at(kRbStencilCntl), 0u);
+    CHECK_EQ(r2.at(kGrasClCntl), kClZnearClipDisable | kClZfarClipDisable | kClZClampEnable | kClZeroGbScaleZ |
+                                     kClVpClipCodeIgnore);
+    CHECK_EQ(r2.at(kGrasClViewport + 4), f(0.75f));
+    CHECK_EQ(r2.at(kGrasClViewport + 5), f(-0.5f));
+    CHECK_EQ(r2.at(kGrasClViewportZclamp), f(0.25f));
+    CHECK_EQ(r2.at(kRbViewportZclampMax), f(0.75f));
+    CHECK_EQ(r2.at(kGrasScScreenScissor), 1u | 1u << 16); // empty scissor
+    CHECK_EQ(r2.at(kGrasScScreenScissor + 1), 0u);
+    // Lines: no culling and no polygon offset; differing polygon modes need two passes
+    usr::Vec<uint32_t> v3;
+    pm4::Writer w3{v3};
+    CHECK(gfx::emit(w3, st, t, false));
+    Regs r3;
+    CHECK(r3.parse(v3));
+    CHECK_EQ(r3.at(kGrasSuCntl) & (kSuCullBack | kSuPolyOffset), 0u);
+    st.rs.cull = abi::PipeCull::kNone, st.rs.poly_front = abi::PipePolyMode::kLine;
+    usr::Vec<uint32_t> v4;
+    pm4::Writer w4{v4};
+    CHECK(!gfx::emit(w4, st, t, true));
+    st.views = gfx::kMaxViewports + 1;
+    CHECK(!gfx::emit(w4, st, t, false));
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -1858,6 +2005,7 @@ int main() {
     test_desc();
     test_border();
     test_rt();
+    test_gfx();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
