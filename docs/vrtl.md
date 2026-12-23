@@ -4,7 +4,8 @@
 `include/abi/vm.h`). Only root may create virtual machines.
 
 ```
-vrtl [-m MiB] [-smp CPUS] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]... [-net user]
+vrtl [-m MiB] [-smp CPUS] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]...
+     [-net user|bridge=INTERFACE] [-publish [ADDRESS:]PORT:GUEST-PORT[/udp]]... [-mac ADDRESS]
 vrtl [-m MiB] [-screen auto|window|none] [-jit on|off] FILE [ARGS]
 ```
 
@@ -18,7 +19,7 @@ vrtl -m 128 -kernel krnl.bzImage -disk root.img -append root=/dev/blk0
 
 `-smp` gives a kernel several CPUs, each on a thread of the host.
 `-disk` takes an image or a block device of the host, with `,ro` read-only.
-`-net user` connects the guest to the network of the host, see below.
+`-net` connects the guest to the network of the host, see below.
 
 Ctrl-A x ends the guest, Ctrl-A Ctrl-A sends a Ctrl-A. `vrtl` returns the exit code of a DOS program.
 
@@ -65,8 +66,8 @@ A DOS program has one CPU without a local APIC, and all of its machine runs in o
 - **PCI** (`pci.cc`, configuration mechanism #1): each device has I/O ports from 0xC000, memory from 0xE0000000 with its
   MSI-X table, and without MSI-X a level-triggered interrupt, 11, 10, 9 or 5.
 - **VirtIO** (`virtio.cc`): devices are transitional, 1.x or legacy, with indirect descriptors and event indices. The disk
-  has a queue for each CPU and four threads that carry out requests at once; the network card and its NAT have one thread.
-  A notification only wakes them.
+  has a queue for each CPU and four threads that carry out requests at once. It writes zeroes without data from the guest,
+  and discards if it is a block device (`/dev/blkN`, `/dev/blkNpM`) whose drive can. A notification only wakes the threads.
 
 A lock guards the 8259A, 8254, UART, CMOS, 8042, VGA and I/O APIC; threads of PCI devices take it after their own locks,
 never before. With several CPUs the interpreter carries out one instruction at each exit and there is no JIT, since its
@@ -149,8 +150,18 @@ gives the guest the address 10.0.3.15 and the name server 10.0.3.3 by DHCP. It e
 flows and carries their data over sockets of the host, which needs neither rights nor configuration there. 10.0.3.2 also
 stands for the host itself (its 127.0.0.1), 10.0.3.3 for the name server of the host.
 
-Nobody can connect to the guest. ICMP echo is answered by the router only, and there is no IPv6. The card takes checksums
-and segmentation (TSO) off the guest. The network is not the usual 10.0.2.0/24 as krnl itself often runs in it.
+`-publish 8080:80` leads port 8080 of the host to port 80 of the guest, `127.0.0.1:8080:80` only that of one address, and
+with `/udp` behind it datagrams. The guest sees the address of the peer, or 10.0.3.2 for programs of the host. ICMP echo is
+answered by the router only, and there is no IPv6. The network is not the usual 10.0.2.0/24 as krnl itself often runs in it.
+
+The card takes checksums and segmentation (TSO) off the guest and gives it large segments in mergeable buffers. It has a pair
+of queues for each CPU, up to 8, and a thread with a NAT of its own for each pair (`VirtioNet::Lane`). The guest's TCP flows
+are spread over these by a hash; UDP and all else belong to the first.
+
+`-net bridge=eth0` makes the guest a station of the network at an Ethernet interface, with an address by the DHCP server
+there. Its card gets a random address unless `-mac` gives one. The frames go through `/dev/net/eth0/port`
+([networking.md](networking.md)), which reaches the host as well. The card has one pair of queues then and no offloads.
+WiFi cannot do this, as an access point takes only the address that has associated.
 
 ## Interrupts and time
 
@@ -182,4 +193,4 @@ distribution may lack VT-x (T2's does): the kernel then reports only VM86.
 
 `tests/vrtl/mk_linux.sh LINUX-SOURCE OBJECT-DIR` builds the Linux guest: a small i386 kernel with
 `tests/vrtl/init.c` as its only program. With `x86_64` as a third argument it builds an SMP kernel with what containers
-need, for `--linux64`, and its `guest-initrd`.
+need, for `--linux64`, and its `guest-initrd`. The i386 guest runs on a bridge, the x86_64 one behind the NAT with published ports.

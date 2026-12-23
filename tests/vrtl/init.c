@@ -1,11 +1,13 @@
-// First program of the Linux guests: echoes lines typed on the console, "disk" tests the first disk, "net PORT" the network, "cpus" all CPUs, "reset" ends it
+// First program of the Linux guests: echoes lines typed on the console, "disk" tests the first disk, "net PORT" the network, "serve PORT" connections to the guest, "clear" discards and zeroes on the second disk, "cpus" all CPUs, "reset" ends it
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <linux/fs.h>
 #include <linux/in.h>
+#include <sys/ioctl.h>
 #include <stdlib.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
@@ -84,6 +86,48 @@ static const char *net(int port) {
     return "OK";
 }
 
+// "serve PORT": sends back what one connection and then one datagram bring.
+static const char *serve(int port) {
+    static char data[4096];
+    struct sockaddr_in at = {.sin_family = 2, .sin_port = __builtin_bswap16(port)};
+    const int tcp = syscall(__NR_socket, 2, 1, 0), udp = syscall(__NR_socket, 2, 2, 0);
+    if (syscall(__NR_bind, tcp, &at, sizeof(at)) || syscall(__NR_bind, udp, &at, sizeof(at)) || syscall(__NR_listen, tcp, 1)) return "cannot listen";
+    printf("init: serving\n");
+    int fd = syscall(__NR_accept4, tcp, 0, 0, 0);
+    size_t all = 0;
+    for (ssize_t n; (n = read(fd, data, sizeof(data))) > 0; all += n)
+        for (ssize_t at = 0, w; at < n; at += w)
+            if ((w = write(fd, data + at, n - at)) <= 0) return "cannot send";
+    close(fd);
+    unsigned int size = sizeof(at);
+    const ssize_t n = syscall(__NR_recvfrom, udp, data, sizeof(data), 0, &at, &size);
+    if (n <= 0 || syscall(__NR_sendto, udp, data, n, 0, &at, size) != n) return "cannot answer";
+    close(tcp), close(udp);
+    printf("init: %zu bytes came\n", all);
+    return "OK";
+}
+
+// "clear": the second disk
+static const char *clear(void) {
+    enum { SIZE = 1 << 20, AT = 1 << 16, BYTES = 1 << 19 };
+    static unsigned char data[SIZE];
+    const int fd = open("/dev/vdb", O_RDWR);
+    memset(data, 0xA5, sizeof(data));
+    if (fd < 0 || write(fd, data, sizeof(data)) != sizeof(data) || fsync(fd)) return "cannot write";
+    unsigned long long range[2] = {AT, BYTES};
+    if (ioctl(fd, BLKZEROOUT, range)) return "cannot zero";
+    if (ioctl(fd, BLKDISCARD, range)) return "cannot discard";
+    range[0] = AT + BYTES, range[1] = 4096;
+    if (ioctl(fd, BLKZEROOUT, range)) return "cannot zero";
+    ioctl(fd, BLKFLSBUF, 0);
+    lseek(fd, 0, SEEK_SET);
+    if (read(fd, data, sizeof(data)) != sizeof(data)) return "cannot read";
+    for (int i = 0; i < SIZE; ++i)
+        if (data[i] != (i >= AT && i < AT + BYTES + 4096 ? 0 : 0xA5)) return "wrong data";
+    close(fd);
+    return "OK";
+}
+
 static long ms_since(const struct timespec *a) {
     struct timespec b;
     clock_gettime(CLOCK_MONOTONIC, &b);
@@ -148,6 +192,8 @@ int main(void) {
         if (!strcmp(line, "reset")) reboot(LINUX_REBOOT_CMD_RESTART);
         if (!strcmp(line, "disk")) printf("init: disk %s\n", disk());
         else if (!strncmp(line, "net ", 4)) printf("init: net %s\n", net(atoi(line + 4)));
+        else if (!strncmp(line, "serve ", 6)) printf("init: serve %s\n", serve(atoi(line + 6)));
+        else if (!strcmp(line, "clear")) printf("init: clear %s\n", clear());
         else if (!strcmp(line, "cpus")) printf("init: cpus %s\n", cpus());
         else printf("init: echo %s\n", line);
     }

@@ -13,7 +13,7 @@ class VirtioBlk : public VirtioDevice {
 public:
     static constexpr uint32_t kThreads = 4, kMaxQueues = 64;
 
-    VirtioBlk(Vm& vm, int fd, uint64_t bytes, bool read_only, uint32_t queues);
+    VirtioBlk(Vm& vm, int fd, uint64_t bytes, bool read_only, bool discards, uint32_t queues);
 
     // Opens an image, or prints why it cannot.
     static VirtioBlk* open(Vm& vm, const char* path, bool read_only, uint32_t queues);
@@ -30,6 +30,8 @@ private:
     bool take(uint32_t queue, Chain& chain);
     void finish(uint32_t queue, Chain& chain);
     uint8_t request(Chain& chain, size_t& written);
+    bool holds(uint64_t sector, size_t bytes) const { return sector <= _config.capacity && bytes / hw::kVirtioBlkSector <= _config.capacity - sector; }
+    uint8_t clear(const Chain& chain, bool discard); // or write zeroes
     uint8_t transfer(const Chain& chain, bool in, uint64_t sector, size_t from, size_t n);
 
     int _fd;

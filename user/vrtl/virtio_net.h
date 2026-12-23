@@ -5,42 +5,64 @@
 #pragma once
 
 #include "net.h"
+#include "publish.h"
 #include "virtio.h"
 
 namespace vrtl {
 
-// A network card on the Nat, both in one thread
-class VirtioNet : public VirtioDevice, private Link {
+// A pair of queues for each lane, up to one per CPU. A lane is a thread that carries the frames of its sending queue to the
+// networks, and those of its own network to a receiving queue. The guest's TCP flows are spread over the networks.
+class VirtioNet : public VirtioDevice {
 public:
-    explicit VirtioNet(Vm& vm);
+    static constexpr uint32_t kMaxLanes = 8;
+
+    // On NATs with some ports of the host, or on an interface of it; nullptr if that does not work
+    static VirtioNet* user(Vm& vm, uint32_t lanes, const uint8_t* mac, usr::Vec<PublishedPort>& ports);
+    static VirtioNet* bridged(Vm& vm, const uint8_t* mac, const char* interface);
+    ~VirtioNet() override;
 
 private:
-    enum { kReceive, kSend, kQueues };
+    struct Lane final : Link {
+        VirtioNet* card = nullptr;
+        Net* net = nullptr;
+        uint32_t index = 0;
+        Thread thread;
+        Waker waker;
+        Mutex mutex; // for net and what follows; comes after that of a sending queue and before that of a receiving one
+        uint32_t resets = 0;
+        Chain first, more;
+        usr::Vec<hw::VirtqUsedElem> used;
+
+        bool room() const override;
+        bool send(const Frame& f) override;
+        bool completes_checksums() const override { return card->accepted(hw::kVirtioNetFGuestCsum); }
+        bool takes_segments() const override { return card->accepted(hw::kVirtioNetFGuestTso4); }
+        void work();
+    };
+
+    VirtioNet(Vm& vm, uint32_t lanes, uint64_t features, const uint8_t* mac);
 
     void start() override;
-    void notify(uint32_t) override { _waker.wake(); }
-    void activate() override { _waker.wake(); }
+    void notify(uint32_t queue) override;
+    void activate() override;
     void reset() override;
     const uint8_t* config(size_t& size) const override {
-        size = sizeof(_config);
+        size = _lane_count > 1 ? sizeof(_config) : offsetof(hw::VirtioNetConfig, max_pairs);
         return reinterpret_cast<const uint8_t*>(&_config);
     }
-    size_t room() const override { return running() ? queue(kReceive).waiting(_vm) : 0; }
-    void send(const uint8_t* head, size_t head_bytes, const uint8_t* data, size_t bytes) override;
-    bool trusts_checksums() const override { return accepted(hw::kVirtioNetFGuestCsum); }
 
-    void work();
-    void transmit();
+    uint32_t control_queue() const { return accepted(hw::kVirtioNetFMultiQueue) ? _lane_count * 2u : 2u; }
+    Virtqueue& receiving(uint32_t lane) { return queue(receiving_index(lane)); }
+    uint32_t receiving_index(uint32_t lane) const { return lane % __atomic_load_n(&_pairs, __ATOMIC_SEQ_CST) * 2u; }
+    size_t header() const { return sizeof(hw::VirtioNetHdr) + (accepted(hw::kVirtioFVersion1) || accepted(hw::kVirtioNetFMergeable) ? sizeof(uint16_t) : 0u); }
+    bool transmit(Lane& lane, Chain& chain, usr::Vec<uint8_t>& frame);
+    void control();
+    void accept_connections(const pollfd* fds);
 
-    hw::VirtioNetConfig _config{{0x52, 0x54, 0x00, 0x12, 0x34, 0x57}, hw::kVirtioNetLinkUp};
-    Thread _thread;
-    Waker _waker;
-    Mutex _mutex; // for the Nat and all of the queues
-    uint32_t _resets = 0;
-    size_t _header = sizeof(hw::VirtioNetHdr);
-    Chain _chain, _received;
-    usr::Vec<uint8_t> _frame;
-    Nat _nat{*this};
+    hw::VirtioNetConfig _config{};
+    Lane* _lanes;
+    uint32_t _lane_count, _pairs = 1; // _pairs: what the guest uses
+    usr::Vec<PublishedPort> _ports;
 };
 
 } // namespace vrtl

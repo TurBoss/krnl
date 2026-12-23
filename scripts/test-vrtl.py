@@ -27,7 +27,7 @@ ECHO_COM = b"\xb4\x3f\x31\xdb\xb9\x50\x00\xba\x00\x02\xcd\x21\x09\xc0\x74\x0a\x9
 # QEMU may hide that the TSC is invariant, and reading the HPET instead leaves the VM.
 CMDLINE = "root=/dev/blk0 tsc"
 DISK_TEXT = b"hello from the guest's disk"
-NET = (b"", b"-net user")
+PUBLISHED = 8080  # port of krnl that leads to the guest
 CYLINDER = 16 * 63 * 512  # Bochs wants whole ones
 
 
@@ -39,6 +39,8 @@ class Peer:
         self.port = self.tcp.getsockname()[1]
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp.bind(("127.0.0.1", self.port))
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            self.forward = free.getsockname()[1]  # for QEMU
         self.error = None
         for serve in (self.serve_tcp, self.serve_udp):
             threading.Thread(target=serve, daemon=True).start()
@@ -110,8 +112,28 @@ def test_dos(console, _peer):
     console.run("cd /")
 
 
-def test_linux(console, peer, start=b"vrtl -m 64 -kernel /linux", cpus=0):
-    console.send(start + b" -disk /guest.img " + NET[bool(peer)] + b" -append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k" + (b" ip=dhcp" if peer else b"") + b"'\r")
+def check_inbound(peer):
+    """What goes to the published port comes back from the guest."""
+    data = Peer.numbers(1 << 19, 2654435761)
+    with socket.create_connection(("127.0.0.1", peer.forward), 20) as s:
+        def send():
+            s.sendall(data)
+            s.shutdown(socket.SHUT_WR)
+        threading.Thread(target=send, daemon=True).start()
+        back = bytearray()
+        while part := s.recv(1 << 16):
+            back += part
+    if back != data:
+        raise RuntimeError(f"{len(back)} of {len(data)} bytes came back from the guest")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(20)
+        s.sendto(b"datagram", ("127.0.0.1", peer.forward))
+        if s.recv(100) != b"datagram":
+            raise RuntimeError("wrong datagram")
+
+
+def test_linux(console, peer, start=b"vrtl -m 64 -kernel /linux", net=b"-net bridge=eth0", cpus=0):
+    console.send(start + b" -disk /guest.img " + (net if peer else b"") + b" -append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k" + (b" ip=dhcp" if peer else b"") + b"'\r")
     boot = console.expect(b"init: ready", 90)
     if b"init: slept 200 ms" not in boot:
         raise RuntimeError("The timer of the Linux guest is wrong: " + boot[-200:].decode(errors="replace"))
@@ -129,17 +151,26 @@ def test_linux(console, peer, start=b"vrtl -m 64 -kernel /linux", cpus=0):
         console.expect(b"init: net OK")
         if peer.error:
             raise RuntimeError(peer.error)
+    if peer and cpus:
+        console.send(b"serve 80\r")
+        console.expect(b"init: serving")
+        check_inbound(peer)
+        console.expect(b"init: serve OK")
+        console.send(b"clear\r")
+        console.expect(b"init: clear OK")
     console.send(b"reset\r")
     console.expect(b"vrtl: guest reset")
     console.receive()
 
 
 def test_smp(console, peer):
-    test_linux(console, peer, b"vrtl -smp 4 -m 256 -kernel /linux64 -initrd /initrd", 4)
+    ports = b"%d:80" % PUBLISHED
+    test_linux(console, peer, b"vrtl -smp 4 -m 256 -kernel /linux64 -initrd /initrd",
+               b"-disk /dev/blk1 -net user -publish " + ports + b" -publish " + ports + b"/udp", 4)
 
 
 def test_krnl(console, peer):
-    console.send(b"vrtl -m 128 -smp 2 -kernel /krnl -disk /guest.img,ro " + NET[bool(peer)] + b" -append 'guest=1 root=/dev/blk0'\r")
+    console.send(b"vrtl -m 128 -smp 2 -kernel /krnl -disk /guest.img,ro " + (b"-net user" if peer else b"") + b" -append 'guest=1 root=/dev/blk0'\r")
     console.expect(b"\r$ \x1b[K", 60)
     console.send(b"/boot/sh -c 'echo inner; cat /proc/cmdline'\r")
     console.expect(b"guest=1")
@@ -155,11 +186,15 @@ def test_krnl(console, peer):
 
 
 @contextmanager
-def qemu(kernel, disk, options):
+def qemu(kernel, disk, options, forward):
+    spare = disk.with_name("spare.img")
+    with spare.open("wb") as image:
+        image.truncate(4 << 20)
     args = ["qemu-system-x86_64", "-accel", options.accel, "-cpu", options.cpu, "-smp", "4", "-m", "512M", "-display", "none",
             "-serial", "stdio", "-monitor", "none", "-no-reboot",
             "-drive", f"file={disk},format=raw,if=none,id=hd0", "-device", "virtio-blk-pci,drive=hd0,disable-modern=on",
-            "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0,disable-modern=on",
+            "-drive", f"file={spare},format=raw,if=none,id=hd1,discard=unmap", "-device", "virtio-blk-pci,drive=hd1,disable-modern=on",
+            "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{forward}-:{PUBLISHED},hostfwd=udp:127.0.0.1:{forward}-:{PUBLISHED}", "-device", "virtio-net-pci,netdev=net0,disable-modern=on",
             "-kernel", kernel, "-append", CMDLINE]
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as vm:
         try:
@@ -169,7 +204,7 @@ def qemu(kernel, disk, options):
 
 
 @contextmanager
-def bochs(kernel, disk, options):
+def bochs(kernel, disk, options, _forward):
     work = disk.parent
     share = Path(options.bochs).resolve().parents[1] / "share/bochs"
     boot = work / "iso/boot"
@@ -250,9 +285,9 @@ def test(options, directory):
         make_disk(root / "guest.img", guest, 16 << 20)
     disk = directory / "disk.img"
     make_disk(disk, root, 200 * CYLINDER)
-    with (bochs if options.bochs else qemu)(kernel, disk, options) as vm:
+    peer = None if options.bochs else Peer()  # Bochs has no network here
+    with (bochs if options.bochs else qemu)(kernel, disk, options, peer and peer.forward) as vm:
         console = Console(vm)
-        peer = None if options.bochs else Peer()  # Bochs has no network here
         for run in tests:
             if options.only and run.__name__ != f"test_{options.only}":
                 continue

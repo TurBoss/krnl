@@ -37,7 +37,7 @@ void Nat::udp(const Packet& p) {
     const uint32_t alias = own ? p.dst : 0;
     Udp* u = nullptr;
     for (Udp* each : _udp)
-        if (each->port == sport && each->alias == alias) u = each;
+        if (each->port == sport && (each->published ? alias != kDns : each->alias == alias && !u)) u = each;
     if (!u) {
         const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (fd < 0) return;
@@ -53,6 +53,13 @@ void Nat::udp(const Packet& p) {
     sendto(u->fd, data, n, MSG_DONTWAIT, reinterpret_cast<const sockaddr*>(&a), sizeof(a));
 }
 
+bool Nat::publish(int fd, uint16_t guest_port) {
+    Udp* u = new Udp{guest_port, 0, fd, _now, true};
+    if (u && _udp.push(u)) return true;
+    delete u;
+    return false;
+}
+
 void Nat::dhcp(const uint8_t* p, size_t n) {
     constexpr size_t kOptions = 240;
     constexpr uint32_t kCookie = 0x63825363;
@@ -62,7 +69,6 @@ void Nat::dhcp(const uint8_t* p, size_t n) {
     for (size_t at = kOptions; at + 2 < n && p[at] != 255; at += p[at] ? 2u + p[at + 1] : 1u)
         if (p[at] == 53) type = p[at + 2];
     if (type != kDiscover && type != kRequest) return;
-    memcpy(_guest_mac, p + 28, sizeof(_guest_mac));
     uint8_t out[300]{};
     out[0] = 2;
     memcpy(out + 1, p + 1, 7);                 // hardware type, transaction

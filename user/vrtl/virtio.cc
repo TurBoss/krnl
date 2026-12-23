@@ -59,10 +59,13 @@ bool Virtqueue::pop(Vm& vm, Chain& chain) {
     return false;
 }
 
-void Virtqueue::push(Vm& vm, const Chain& chain, size_t written) {
-    vm.put(used + kVringEntries + _used % size * sizeof(VirtqUsedElem), VirtqUsedElem{chain._head, static_cast<uint32_t>(written)});
+void Virtqueue::put(Vm& vm, uint16_t head, size_t written) {
+    vm.put(used + kVringEntries + _used++ % size * sizeof(VirtqUsedElem), VirtqUsedElem{head, static_cast<uint32_t>(written)});
+}
+
+void Virtqueue::publish(Vm& vm) {
     __atomic_thread_fence(__ATOMIC_RELEASE);
-    vm.put(used + kVringIdx, ++_used);
+    vm.put(used + kVringIdx, _used);
 }
 
 bool Virtqueue::ask(Vm& vm, bool wanted) {

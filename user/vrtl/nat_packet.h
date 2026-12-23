@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "net.h"
+#include "nat.h"
 
 #include "abi/endian.h"
 #include "libc/sys/socket.h"
@@ -60,10 +60,11 @@ struct Nat::Udp {
     uint32_t alias; // or 0
     int fd;
     uint64_t used;
+    bool published = false;
 };
 
 struct Nat::Tcp {
-    enum State : uint8_t { kConnecting, kSynSent, kOpen, kLinger, kDead };
+    enum State : uint8_t { kConnecting, kAccepted, kSynSent, kOpen, kLinger, kDead }; // kAccepted: from the host, kSynSent: the answer to the guest's
 
     uint32_t remote;
     uint16_t port, remote_port;
@@ -84,6 +85,7 @@ struct Nat::Tcp {
         if (state != kOpen) return 0;
         return static_cast<short>((!host_eof && to_guest.size() < kTcpBuffer ? POLLIN : 0) | (to_host.size() ? POLLOUT : 0));
     }
+    void read_options(const uint8_t* p, size_t head); // of a SYN
     void close_socket() {
         if (fd >= 0) close(fd);
         fd = -1;

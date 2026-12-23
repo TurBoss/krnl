@@ -69,7 +69,7 @@ inline constexpr uint64_t kVirtioFIndirect = 1ull << 28, kVirtioFEventIdx = 1ull
 // Block device
 inline constexpr uint32_t kVirtioBlkFSegMax = 1u << 2, kVirtioBlkFReadOnly = 1u << 5, kVirtioBlkFFlush = 1u << 9, kVirtioBlkFMultiQueue = 1u << 12, kVirtioBlkFDiscard = 1u << 13,
                           kVirtioBlkFWriteZeroes = 1u << 14;
-inline constexpr uint32_t kVirtioBlkTIn = 0, kVirtioBlkTOut = 1, kVirtioBlkTFlush = 4, kVirtioBlkTGetId = 8, kVirtioBlkTDiscard = 11;
+inline constexpr uint32_t kVirtioBlkTIn = 0, kVirtioBlkTOut = 1, kVirtioBlkTFlush = 4, kVirtioBlkTGetId = 8, kVirtioBlkTDiscard = 11, kVirtioBlkTWriteZeroes = 13;
 inline constexpr uint8_t kVirtioBlkOk = 0, kVirtioBlkIoError = 1, kVirtioBlkUnsupported = 2;
 inline constexpr uint32_t kVirtioBlkSector = 512, kVirtioBlkIdBytes = 20;
 
@@ -77,6 +77,13 @@ struct VirtioBlkReqHdr {
     uint32_t type;
     uint32_t reserved;
     uint64_t sector;
+};
+
+// The data of kVirtioBlkTDiscard and kVirtioBlkTWriteZeroes: one or more of these
+struct VirtioBlkRange {
+    uint64_t sector;
+    uint32_t sectors;
+    uint32_t flags; // 1: writing zeroes may unmap
 };
 
 struct [[gnu::packed]] VirtioBlkConfig {
@@ -97,11 +104,15 @@ struct [[gnu::packed]] VirtioBlkConfig {
 };
 static_assert(sizeof(VirtioBlkConfig) == 60);
 
-// Network device: queue 0 receives, 1 sends
-inline constexpr uint32_t kVirtioNetFCsum = 1u << 0, kVirtioNetFGuestCsum = 1u << 1, kVirtioNetFMac = 1u << 5, kVirtioNetFHostTso4 = 1u << 11, kVirtioNetFHostTso6 = 1u << 12,
-                          kVirtioNetFStatus = 1u << 16, kVirtioNetFCtrlVq = 1u << 17, kVirtioNetFCtrlRx = 1u << 18;
+// Network device: queue 0 receives, 1 sends, and so on for each pair; the control queue is behind all of them, with one pair the third
+inline constexpr uint32_t kVirtioNetFCsum = 1u << 0, kVirtioNetFGuestCsum = 1u << 1, kVirtioNetFMac = 1u << 5, kVirtioNetFGuestTso4 = 1u << 7, kVirtioNetFHostTso4 = 1u << 11,
+                          kVirtioNetFHostTso6 = 1u << 12, kVirtioNetFMergeable = 1u << 15, kVirtioNetFStatus = 1u << 16, kVirtioNetFCtrlVq = 1u << 17, kVirtioNetFCtrlRx = 1u << 18,
+                          kVirtioNetFMultiQueue = 1u << 22;
 inline constexpr uint8_t kVirtioNetHdrNeedsCsum = 1, kVirtioNetHdrDataValid = 2;
+inline constexpr uint8_t kVirtioNetGsoTcp4 = 1;
 inline constexpr uint16_t kVirtioNetLinkUp = 1;
+// Control requests: class, command, data, and a byte for the answer
+inline constexpr uint8_t kVirtioNetCtrlMq = 4, kVirtioNetCtrlMqPairs = 0, kVirtioNetCtrlOk = 0, kVirtioNetCtrlError = 1;
 
 struct [[gnu::packed]] VirtioNetHdr {
     uint8_t flags;
@@ -115,6 +126,7 @@ struct [[gnu::packed]] VirtioNetHdr {
 struct [[gnu::packed]] VirtioNetConfig {
     uint8_t mac[6];
     uint16_t status;
+    uint16_t max_pairs;
 };
 
 } // namespace hw

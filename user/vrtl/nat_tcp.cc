@@ -22,14 +22,28 @@ void ByteQueue::consume(size_t n) {
     _head = 0;
 }
 
-void Nat::tcp_segment(Tcp& c, uint32_t seq, uint8_t flags, const uint8_t* data, size_t n) {
+void Nat::Tcp::read_options(const uint8_t* p, size_t head) {
+    for (size_t at = kTcpBytes; at < head && p[at] != 0;) {
+        if (p[at] == 1) {
+            ++at;
+            continue;
+        }
+        if (at + 1 >= head || p[at + 1] < 2 || at + p[at + 1] > head) break;
+        if (p[at] == 2 && p[at + 1] == 4) mss = rd_be16(p + at + 2);
+        if (p[at] == 3 && p[at + 1] == 3) scaled = true, guest_shift = p[at + 2] < 14 ? p[at + 2] : 14;
+        at += p[at + 1];
+    }
+    if (mss < 64) mss = 64;
+    if (mss > kMtu - kIpBytes - kTcpBytes) mss = kMtu - kIpBytes - kTcpBytes;
+}
+
+// False if the link has no room for it.
+bool Nat::tcp_segment(Tcp& c, uint32_t seq, uint8_t flags, const uint8_t* data, size_t n) {
     uint8_t h[kTcpBytes + 8];
     const size_t head = flags & kSyn ? sizeof(h) : kTcpBytes;
     const uint8_t shift = c.scaled && !(flags & kSyn) ? kWindowShift : 0;
     size_t window = c.space() >> shift;
     if (window > 0xFFFFu) window = 0xFFFFu;
-    c.told = c.rcv + static_cast<uint32_t>(window << shift);
-    c.ack_due = false;
     wr_be16(h, c.remote_port), wr_be16(h + 2, c.port);
     wr_be32(h + 4, seq), wr_be32(h + 8, c.rcv);
     h[12] = static_cast<uint8_t>(head / 4u << 4), h[13] = flags;
@@ -40,8 +54,12 @@ void Nat::tcp_segment(Tcp& c, uint32_t seq, uint8_t flags, const uint8_t* data, 
         wr_be16(h + 22, kMtu - kIpBytes - kTcpBytes);
         h[24] = 1, h[25] = c.scaled ? 3 : 1, h[26] = c.scaled ? 3 : 1, h[27] = c.scaled ? kWindowShift : 1; // or padding
     }
-    if (!_link.trusts_checksums()) wr_be16(h + 16, fold(sum(data, n, sum(h, head, pseudo(c.remote, kGuest, kTcpProto, head + n)))));
-    send_ip(c.remote, kTcpProto, h, head, data, n);
+    const uint32_t to_all = pseudo(c.remote, kGuest, kTcpProto, head + n);
+    wr_be16(h + 16, _link.completes_checksums() ? static_cast<uint16_t>(~fold(to_all)) : fold(sum(data, n, sum(h, head, to_all))));
+    if (!send_ip(c.remote, kTcpProto, h, head, data, n, kGuest, n > c.mss ? c.mss : uint16_t{0})) return false;
+    c.told = c.rcv + static_cast<uint32_t>(window << shift);
+    c.ack_due = false;
+    return true;
 }
 
 // A reset for a segment that belongs to nothing
@@ -52,6 +70,23 @@ void Nat::refuse(const Packet& p) {
     const size_t head = (p.data[12] >> 4) * 4u;
     c.rcv = rd_be32(p.data + 4) + static_cast<uint32_t>(p.size > head ? p.size - head : 0) + !!(flags & kSyn) + !!(flags & kFin);
     tcp_segment(c, flags & kAck ? rd_be32(p.data + 8) : 0, flags & kAck ? kRst : kRst | kAck, nullptr, 0);
+}
+
+bool Nat::add_tcp(Tcp* c) {
+    if (!c || !_tcp.push(c)) {
+        delete c;
+        return false;
+    }
+    c->una = c->nxt = c->top = static_cast<uint32_t>(_now >> 8) * 2654435761u;
+    return true;
+}
+
+void Nat::accept(int fd, uint16_t guest_port, uint32_t remote, uint16_t remote_port) {
+    for (const Tcp* c : _tcp)
+        if (c->port == guest_port && c->remote_port == remote_port && c->remote == remote && c->state != Tcp::kDead) return static_cast<void>(close(fd)); // by another published port
+    _now = now_ns();
+    // With a window it is given up after some tries.
+    if (!add_tcp(new Tcp{.remote = remote, .port = guest_port, .remote_port = remote_port, .fd = fd, .state = Tcp::kAccepted, .scaled = true, .window = 1})) close(fd);
 }
 
 bool Nat::open_tcp(const Packet& p) {
@@ -66,27 +101,13 @@ bool Nat::open_tcp(const Packet& p) {
         return false;
     }
     Tcp* c = new Tcp{.remote = p.dst, .port = rd_be16(p.data), .remote_port = dport, .fd = fd};
-    if (!c || !_tcp.push(c)) {
+    if (!add_tcp(c)) {
         close(fd);
-        delete c;
         return false;
     }
-    c->una = c->nxt = c->top = static_cast<uint32_t>(_now >> 8) * 2654435761u;
     c->rcv = rd_be32(p.data + 4) + 1u;
     c->window = rd_be16(p.data + 14);
-    const size_t head = (p.data[12] >> 4) * 4u;
-    for (size_t at = kTcpBytes; at < head && p.data[at] != 0;) {
-        if (p.data[at] == 1) {
-            ++at;
-            continue;
-        }
-        if (at + 1 >= head || p.data[at + 1] < 2 || at + p.data[at + 1] > head) break;
-        if (p.data[at] == 2 && p.data[at + 1] == 4) c->mss = rd_be16(p.data + at + 2);
-        if (p.data[at] == 3 && p.data[at + 1] == 3) c->scaled = true, c->guest_shift = p.data[at + 2] < 14 ? p.data[at + 2] : 14;
-        at += p.data[at + 1];
-    }
-    if (c->mss < 64) c->mss = 64;
-    if (c->mss > kMtu - kIpBytes - kTcpBytes) c->mss = kMtu - kIpBytes - kTcpBytes;
+    c->read_options(p.data, (p.data[12] >> 4) * 4u);
     return true;
 }
 
@@ -110,10 +131,22 @@ void Nat::tcp(const Packet& p) {
         return;
     }
     if (c->state == Tcp::kConnecting) return; // the SYN again
-    tcp_input(*c, rd_be32(p.data + 4), rd_be32(p.data + 8), flags, rd_be16(p.data + 14), p.data + head, p.size - head);
+    tcp_input(*c, rd_be32(p.data + 4), rd_be32(p.data + 8), flags, rd_be16(p.data + 14), p.data + head, p.size - head, head);
 }
 
-void Nat::tcp_input(Tcp& c, uint32_t seq, uint32_t ack, uint8_t flags, uint32_t window, const uint8_t* data, size_t n) {
+void Nat::tcp_input(Tcp& c, uint32_t seq, uint32_t ack, uint8_t flags, uint32_t window, const uint8_t* data, size_t n, size_t head) {
+    if (c.state == Tcp::kAccepted) {
+        if ((flags & (kSyn | kAck)) != (kSyn | kAck) || ack != c.una + 1u) return;
+        c.state = Tcp::kOpen;
+        c.scaled = false;
+        c.read_options(data - head, head);
+        c.una = c.nxt = c.top = ack;
+        c.rcv = seq + 1u;
+        c.window = window; // not scaled yet
+        c.tries = 0, c.timer = kNoTime;
+        c.ack_due = true;
+        return;
+    }
     if (flags & kSyn) { // our answer was lost
         c.nxt = c.una;
         return;
@@ -146,9 +179,8 @@ void Nat::tcp_input(Tcp& c, uint32_t seq, uint32_t ack, uint8_t flags, uint32_t 
 }
 
 void Nat::tcp_output(Tcp& c) {
-    if (c.state == Tcp::kSynSent) {
-        if (c.nxt != c.una || !_link.room()) return;
-        tcp_segment(c, c.una, kSyn | kAck, nullptr, 0);
+    if (c.state == Tcp::kSynSent || c.state == Tcp::kAccepted) {
+        if (c.nxt != c.una || !tcp_segment(c, c.una, c.state == Tcp::kSynSent ? kSyn | kAck : kSyn, nullptr, 0)) return;
         c.nxt = c.top = c.una + 1u;
         c.timer = _now + (kRto << c.tries);
         return;
@@ -157,16 +189,22 @@ void Nat::tcp_output(Tcp& c) {
         if (c.state == Tcp::kLinger && c.ack_due) tcp_segment(c, c.nxt, kAck, nullptr, 0);
         return;
     }
+    // As long as they fit into the length of an IP packet, all segments go at once.
+    size_t largest = _link.takes_segments() ? (0xFFFFu - kIpBytes - kTcpBytes) / c.mss * c.mss : c.mss;
     while (_link.room()) {
         const uint32_t sent = c.nxt - c.una;
         const size_t left = sent < c.to_guest.size() ? c.to_guest.size() - sent : 0;
-        size_t n = left < c.mss ? left : c.mss;
+        size_t n = left < largest ? left : largest;
         const size_t open = c.window > sent ? c.window - sent : c.retry ? 1u : 0u; // one byte asks for the window again
         c.retry = false;
         if (n > open) n = open;
         const bool fin = c.host_eof && n == left && sent <= c.to_guest.size() && !c.fin_acked;
         if (!n && !fin) break;
-        tcp_segment(c, c.nxt, static_cast<uint8_t>(kAck | (n && n == left ? kPush : 0) | (fin ? kFin : 0)), c.to_guest.data() + sent, n);
+        if (!tcp_segment(c, c.nxt, static_cast<uint8_t>(kAck | (n && n == left ? kPush : 0) | (fin ? kFin : 0)), c.to_guest.data() + sent, n)) {
+            if (n <= c.mss) break;
+            largest = c.mss; // the guest has few buffers
+            continue;
+        }
         c.nxt += static_cast<uint32_t>(n) + fin;
         if (fin) c.fin_sent = true;
         if (before(c.top, c.nxt)) c.top = c.nxt;

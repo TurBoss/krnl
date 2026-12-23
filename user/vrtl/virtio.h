@@ -19,6 +19,7 @@ public:
     };
 
     // Bytes the device reads or writes
+    uint16_t head() const { return _head; }
     size_t readable() const { return _readable; }
     size_t writable() const { return _writable; }
     // Copies from the readable or to the writable bytes at an offset; returns how many there were.
@@ -55,8 +56,11 @@ public:
 
     // The next request, or false: none, or the queue is broken
     bool pop(Vm& vm, Chain& chain);
-    void unpop() { --_next; } // the last one
-    void push(Vm& vm, const Chain& chain, size_t written);
+    void unpop(uint16_t n) { _next = static_cast<uint16_t>(_next - n); } // the last ones
+    void push(Vm& vm, const Chain& chain, size_t written) { put(vm, chain.head(), written), publish(vm); }
+    // Several at once: the guest sees them at publish().
+    void put(Vm& vm, uint16_t head, size_t written);
+    void publish(Vm& vm);
     size_t waiting(Vm& vm) const { return enabled ? static_cast<uint16_t>(vm.get<uint16_t>(avail + hw::kVringIdx) - _next) : 0; }
     // Whether the guest shall notify of the next request; true if one waits already
     bool ask(Vm& vm, bool wanted);

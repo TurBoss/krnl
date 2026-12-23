@@ -8,16 +8,19 @@
 #include "virtio_net.h"
 #include "window.h"
 
+#include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
+#include "libc/unistd.h"
 
 using namespace vrtl;
 
 namespace {
 
 int usage() {
-    fputs("usage: vrtl [-m MiB] [-smp CPUS] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]... [-net user]\n"
+    fputs("usage: vrtl [-m MiB] [-smp CPUS] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]...\n"
+          "            [-net user|bridge=INTERFACE] [-publish [ADDRESS:]PORT:GUEST-PORT[/udp]]... [-mac ADDRESS]\n"
           "       vrtl [-m MiB] [-screen auto|window|none] [-jit on|off] FILE [ARGS]\n"
           "Runs a Linux bzImage or a Multiboot kernel with a serial console, or a DOS program,\n"
           "whose drive C is the current directory.\n"
@@ -48,6 +51,33 @@ bool add_disk(Vm& vm, Devices& devices, char* spec, uint32_t cpus) {
     return devices.add(VirtioBlk::open(vm, spec, read_only, cpus < VirtioBlk::kMaxQueues ? cpus : VirtioBlk::kMaxQueues));
 }
 
+bool parse_mac(const char* text, uint8_t* mac) {
+    char* end = nullptr;
+    for (int i = 0; i < 6; ++i, text = end + 1) {
+        const unsigned long v = strtoul(text, &end, 16);
+        if (end == text || v > 0xFF || *end != (i < 5 ? ':' : 0)) return false;
+        mac[i] = static_cast<uint8_t>(v);
+    }
+    return !(mac[0] & 1u);
+}
+
+// Behind a NAT all guests may have the same address, on a real network each has its own.
+VirtioNet* open_net(Vm& vm, uint32_t cpus, const char* net, const char* address, usr::Vec<PublishedPort>& ports) {
+    uint8_t mac[6] = {0x52, 0x54, 0x00, 0x12, 0x34, 0x57};
+    if (address && !parse_mac(address, mac)) {
+        fprintf(stderr, "vrtl: %s is not an address of a network card\n", address);
+        return nullptr;
+    }
+    if (!strcmp(net, "user")) return VirtioNet::user(vm, cpus, mac, ports);
+    if (!address) {
+        const int fd = open("/dev/urandom", O_RDONLY);
+        const bool ok = fd >= 0 && read(fd, mac + 3, 3) == 3;
+        if (fd >= 0) close(fd);
+        if (!ok) return nullptr;
+    }
+    return VirtioNet::bridged(vm, mac, strchr(net, '=') + 1);
+}
+
 bool number(const char* option, const char* value, unsigned long min, unsigned long max, unsigned long& v) {
     char* end = nullptr;
     v = strtoul(value, &end, 10);
@@ -69,9 +99,10 @@ const char* stop_name(Machine::Stop s) {
 } // namespace
 
 extern "C" int main(int argc, char** argv) {
-    const char *kernel = nullptr, *append = "", *initrd = nullptr;
+    const char *kernel = nullptr, *append = "", *initrd = nullptr, *net = nullptr, *mac = nullptr;
+    usr::Vec<PublishedPort> ports;
     usr::Vec<char*> disks;
-    bool net = false, window = true, window_text = false, jit = true;
+    bool window = true, window_text = false, jit = true;
     unsigned long mib = 128, cpus = 1;
     constexpr unsigned long kMaxCpus = 254; // with 8 bits of an APIC ID
     constexpr unsigned long kMinMib = 2, kMaxMib = 3072; // below the PCI hole
@@ -83,7 +114,9 @@ extern "C" int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "-append")) append = value;
         else if (!strcmp(argv[i], "-initrd")) initrd = value;
         else if (!strcmp(argv[i], "-disk")) disks.push(value);
-        else if (!strcmp(argv[i], "-net") && !strcmp(value, "user")) net = true;
+        else if (!strcmp(argv[i], "-net") && (!strcmp(value, "user") || !strncmp(value, "bridge=", 7))) net = value;
+        else if (!strcmp(argv[i], "-mac")) mac = value;
+        else if (PublishedPort p; !strcmp(argv[i], "-publish") && p.parse(value)) ports.push(p);
         else if (!strcmp(argv[i], "-screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w';
         else if (!strcmp(argv[i], "-jit") && (!strcmp(value, "on") || !strcmp(value, "off"))) jit = !strcmp(value, "on");
         else if (!strcmp(argv[i], "-m")) {
@@ -92,7 +125,7 @@ extern "C" int main(int argc, char** argv) {
             if (!number(argv[i], value, 1, kMaxCpus, cpus)) return 2;
         } else return usage();
     }
-    if ((kernel == nullptr) == (i == argc)) return usage();
+    if ((kernel == nullptr) == (i == argc) || (ports.size() && (!net || strcmp(net, "user") != 0))) return usage();
 
     Vm vm;
     Console console;
@@ -127,7 +160,7 @@ extern "C" int main(int argc, char** argv) {
     Devices devices;
     for (char* spec : disks)
         if (!add_disk(vm, devices, spec, static_cast<uint32_t>(cpus))) return 1;
-    if (net && !devices.add(new VirtioNet(vm))) return 1;
+    if (net && !devices.add(open_net(vm, static_cast<uint32_t>(cpus), net, mac, ports))) return 1;
     Machine machine(vm, console, devices.pci);
     if (!machine.set_cpus(static_cast<uint32_t>(cpus))) return 1;
     console.open();
