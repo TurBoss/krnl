@@ -572,6 +572,26 @@ void emit_vertex(VisfxDev* d, const Draw& w, const tnl::Batch& b, uint32_t i) {
     }
 }
 
+// Bits of what the per vertex sum and fog fold make of a triangle that GL's per fragment ones would not
+enum : uint32_t { kInexactSum = 1, kInexactFog = 2 };
+uint32_t tri_inexact(const Draw& w, const tnl::Batch& b, uint32_t t) {
+    const tnl::Vertex* v[3] = {&b.vertex(t), &b.vertex(t + 1), &b.vertex(t + 2)};
+    const bool sum = w.sum && !w.tex; // with textures the sum is noted as such
+    uint32_t r = 0, c[3];
+    for (uint32_t i = 0; i < 3; ++i) c[i] = w.sum ? tnl::color_with_spec(*v[i]) : v[i]->argb;
+    for (uint32_t k = 0; k < 24 && sum; k += 8) { // clamped at some vertices, below 1 at others
+        bool over = false, under = false;
+        for (uint32_t i = 0; i < 3; ++i) {
+            const uint32_t s = (v[i]->argb >> k & 255u) + (v[i]->spec >> k & 255u);
+            over |= s > 255, under |= s < 255;
+        }
+        if (over && under) r |= kInexactSum;
+    }
+    const bool smooth = ((c[0] ^ c[1]) | (c[0] ^ c[2])) & 0xffffffu, varying = ((v[0]->spec ^ v[1]->spec) | (v[0]->spec ^ v[2]->spec)) >> 24;
+    if (w.fog_fold && smooth && varying) r |= kInexactFog;
+    return r;
+}
+
 bool target_mirror(VisfxDev* d, const pipe::Surface& c, Mirror*& m) {
     if (c.fmt != PipeFmt::kB8G8R8A8Unorm || !c.pitch || c.tiling || c.samples > 1 || c.width > kMaxTex || c.height > kMaxTex)
         return pipe_decline(d->base, "colour target");
@@ -606,16 +626,20 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     if (!d->gl_ready) gl_init(d, w.depth), d->gl_ready = true;
     emit_state(d, st, w);
     d->in_3d = true, d->tex_used |= w.tex;
+    uint32_t inexact = 0;
     for (uint32_t t = 0; t + 3 <= b.verts; t += 3) {
         if (!(t / 3 % kTrisPerPrim)) {
             if (t) put(d, kGaEnd, kGaEndWord), commit(d);
             prim_begin(d, w);
         }
+        if (w.sum || w.fog_fold) inexact |= tri_inexact(w, b, t);
         for (uint32_t k = 0; k < 3; ++k) emit_vertex(d, w, b, t + k);
         ++d->triangles;
     }
     put(d, kGaEnd, kGaEndWord);
     commit(d);
+    if (inexact & kInexactSum) fixed::note(self, "secondary colour above 1 (added per vertex)");
+    if (inexact & kInexactFog) fixed::note(self, "fog of smooth colours (folded per vertex)");
     ++d->draws;
     m = mirror_find(d, st.color[0].mem.vram, st.color[0].pitch);
     if (m) mirror_drawn(d, *m, w.clip.x, w.clip.y, w.clip.x + w.clip.w, w.clip.y + w.clip.h);
