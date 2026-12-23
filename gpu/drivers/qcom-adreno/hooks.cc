@@ -125,7 +125,7 @@ bool Driver::copy_from(uint64_t dst_iova, uint64_t src_iova, uint64_t bytes) {
 uint64_t Driver::tex_size(const gpu::pipe::Texture& t) const {
     // Compressed formats stay linear until the 2D engine copies them as blocks
     const fmt::Info fi = fmt::info(t.fmt == P::kZ32FloatS8X24Uint ? P::kZ32Float : t.fmt);
-    if (!fi.cpp || fi.block_w != 1 || t.fmt == P::kZ24UnormS8Uint) return 0;
+    if (!fi.cpp || fi.block_w != 1) return 0;
     surf::Planes p;
     return surf::planes(surf::shape(t), p) ? p.size : 0;
 }
@@ -280,24 +280,35 @@ bool Driver::clear(const gpu::pipe::State& st, const gpu::pipe::Clear& c) {
 }
 
 bool Driver::blit(const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src, const gpu::pipe::Blit& b) {
-    const bool zs = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
+    const uint32_t zs = b.mask & (abi::kPipeBlitDepth | abi::kPipeBlitStencil);
     if (zs && (b.mask & abi::kPipeBlitColor)) return fail("mixed blit");
-    // Depth: Z16 and Z32F within one format; stencil and Z24S8 need the 3D path
-    if (zs && (b.mask != abi::kPipeBlitDepth || dst.fmt != src.fmt ||
-               (dst.fmt != P::kZ16Unorm && dst.fmt != P::kZ32Float)))
-        return fail("depth/stencil blit");
-    Target d, s;
-    if (!target_of(dst, false, d) || !target_of(src, false, s)) return fail("blit surfaces");
-    if (d.rt.layers != s.rt.layers) return fail("blit layers");
+    if (zs && dst.fmt != src.fmt) return fail("depth/stencil blit formats");
+    const bool depth = zs & abi::kPipeBlitDepth, stencil = zs & abi::kPipeBlitStencil;
+    // Z24S8 in one pass with a channel mask, Z32F_S8 plane by plane
+    const bool split = dst.fmt == P::kZ32FloatS8X24Uint;
+    if (zs) {
+        const uint8_t fl = split ? fmt::kDepth | fmt::kStencil : fmt::info(dst.fmt).flags;
+        if ((depth && !(fl & fmt::kDepth)) || (stencil && !(fl & fmt::kStencil))) return fail("depth/stencil blit aspects");
+        if (stencil && b.filter == abi::PipeFilter::kLinear) return fail("filtered stencil blit");
+    }
     blit::Blit bb;
     for (uint32_t i = 0; i < 4; ++i) bb.dst[i] = b.dst[i], bb.src[i] = b.src[i];
     bb.linear = b.filter == abi::PipeFilter::kLinear;
+    if (dst.fmt == P::kZ24UnormS8Uint) bb.mask = (depth ? 0x7u : 0) | (stencil ? 0x8u : 0);
     const blit::Rect clip{b.clip.x, b.clip.y, b.clip.w, b.clip.h};
     bb.scissor = &clip;
     const size_t mk = q_.mark();
     pm4::Writer& o = q_.cmd();
     blit::begin(o, *chip_);
-    if (!blit::blit(o, d.rt, s.rt, bb)) return undo(mk, "blit");
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        const bool plane = pass == 1;
+        if (plane && !(split && stencil)) break;
+        if (!plane && split && !depth) continue;
+        Target d, s;
+        if (!target_of(dst, plane, d) || !target_of(src, plane, s)) return undo(mk, "blit surfaces");
+        if (d.rt.layers != s.rt.layers) return undo(mk, "blit layers");
+        if (!blit::blit(o, d.rt, s.rt, bb)) return undo(mk, "blit");
+    }
     blit::end(o);
     return o.ok || undo(mk, "no command memory");
 }

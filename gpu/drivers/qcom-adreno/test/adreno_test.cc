@@ -2312,6 +2312,37 @@ static void test_blit() {
     CHECK_EQ(r9.at(kGrasA2dScissorTl), 4u | 4u << 16);
     CHECK_EQ(r9.at(kGrasA2dScissorBr), 11u | 11u << 16);
     CHECK_EQ(r9.at(kRbA2dBltCntl) & (kA2dScissor | 0xfu << kA2dMaskShift), kA2dScissor | 0x7u << kA2dMaskShift);
+
+    // Z24S8: as R8G8B8A8, the UBWC variant on compressed sides, stencil selected by the mask
+    layout::Layout zt, zl;
+    layout::Desc zd;
+    zd.width = zd.height = 64, zd.depth_stencil = true;
+    CHECK(layout::compute(zd, zt) && zt.levels[0].ubwc);
+    zd.tile = layout::Tile::kLinear, zd.ubwc = false;
+    CHECK(layout::compute(zd, zl));
+    bb = blit::Blit{};
+    bb.src[2] = bb.dst[2] = 64, bb.src[3] = bb.dst[3] = 64, bb.mask = 0x8;
+    usr::Vec<uint32_t> v10;
+    pm4::Writer o10{v10};
+    CHECK(blit::blit(o10, {&zt, 0x60000000, P::kZ24UnormS8Uint, 0, 0, 1}, {&zl, 0x70000000, P::kZ24UnormS8Uint, 0, 0, 1}, bb));
+    Regs r10;
+    CHECK(r10.parse(v10));
+    CHECK_EQ(r10.at(kRbA2dBltCntl) >> kA2dFormatShift & 0xffu, 0x91u);
+    CHECK_EQ(r10.at(kRbA2dBltCntl) >> kA2dMaskShift & 0xfu, 0x8u);
+    CHECK(r10.at(kRbA2dBltCntl) & kA2dSrcYuv);
+    CHECK_EQ(r10.at(kRbA2dBltCntl) >> kA2dIfmtShift & 7u, uint32_t(kR2dInt8));
+    CHECK_EQ(r10.at(kRbA2dDestBufferInfo) & 0xffu, 0x91u);
+    CHECK_EQ(r10.at(kTpl1A2dSrcTextureInfo) & 0xffu, 0x30u);
+    usr::Vec<uint32_t> v11;
+    pm4::Writer o11{v11};
+    CHECK(blit::blit(o11, {&zl, 0x60000000, P::kZ24UnormS8Uint, 0, 0, 1}, {&zt, 0x70000000, P::kZ24UnormS8Uint, 0, 0, 1}, bb));
+    Regs r11;
+    CHECK(r11.parse(v11));
+    CHECK_EQ(r11.at(kRbA2dBltCntl) >> kA2dFormatShift & 0xffu, 0x30u);
+    CHECK(!(r11.at(kRbA2dBltCntl) & kA2dSrcYuv));
+    CHECK_EQ(r11.at(kTpl1A2dSrcTextureInfo) & 0xffu, 0x91u);
+    bb.linear = true;
+    CHECK(!blit::blit(o11, {&zl, 0x60000000, P::kZ24UnormS8Uint, 0, 0, 1}, {&zt, 0x70000000, P::kZ24UnormS8Uint, 0, 0, 1}, bb));
 }
 
 static void test_tex() {
@@ -2705,7 +2736,7 @@ static void test_hooks() {
         d.hw_wait_idle(&d);
         CHECK(!m.cp_bad);
 
-        // Driver layouts: tiled colour; compressed and Z24S8 stay linear for now
+        // Driver layouts: tiled colour and depth; compressed formats stay linear for now
         gpu::pipe::Texture tx;
         tx.fmt = P::kR8G8B8A8Unorm, tx.width = tx.height = 64, tx.mem = {0x100000, 0};
         surf::Planes pl;
@@ -2716,7 +2747,7 @@ static void test_hooks() {
         bc.fmt = P::kBc1Unorm;
         CHECK_EQ(d.pipe_tex_size(&d, bc), 0u);
         bc.fmt = P::kZ24UnormS8Uint;
-        CHECK_EQ(d.pipe_tex_size(&d, bc), 0u);
+        CHECK(d.pipe_tex_size(&d, bc) > 0);
         std::vector<uint32_t> px(16 * 8, 0x11223344u);
         CHECK(d.pipe_tex_write(&d, tx, 0, 0, 8, 8, 16, 8, px.data()));
         std::vector<uint32_t> back(16 * 8, 0xffffffffu);
@@ -2763,12 +2794,35 @@ static void test_hooks() {
         st.scissor_en = true, st.scissor = {100, 100, 4, 4}; // outside: nothing to do
         CHECK(d.pipe_clear(&d, st, c));
 
-        // Blits between colour surfaces, depth only within Z16/Z32F
+        // Blits: colour; Z32F_S8 plane by plane, Z24S8 in one pass
         gpu::pipe::Blit b;
-        b.dst[2] = b.dst[3] = 32, b.src[2] = b.src[3] = 64, b.clip = {0, 0, 32, 32};
+        b.dst[2] = 16, b.dst[3] = 8, b.src[2] = 32, b.src[3] = 16, b.clip = {0, 0, 16, 8};
+        d.hw_flush(&d);
+        uint32_t b2 = m.blits;
         CHECK(d.pipe_blit_region(&d, st.color[0], st.color[0], b));
         b.mask = abi::kPipeBlitStencil;
-        CHECK(!d.pipe_blit_region(&d, st.zs, st.zs, b));
+        CHECK(d.pipe_blit_region(&d, st.zs, st.zs, b));
+        b.mask = abi::kPipeBlitDepth | abi::kPipeBlitStencil;
+        CHECK(d.pipe_blit_region(&d, st.zs, st.zs, b));
+        d.hw_flush(&d);
+        CHECK_EQ(m.blits, b2 + 4);
+        gpu::pipe::Texture z24;
+        z24.fmt = P::kZ24UnormS8Uint, z24.width = z24.height = 32, z24.mem = {0x300000, 0};
+        z24.mem.size = d.pipe_tex_size(&d, z24);
+        std::vector<uint32_t> zz(8 * 8, 0x7f800000u);
+        CHECK(d.pipe_tex_write(&d, z24, 0, 0, 0, 0, 8, 8, zz.data()));
+        gpu::pipe::Surface zs = st.zs;
+        zs.fmt = z24.fmt, zs.mem = z24.mem;
+        b2 = m.blits;
+        CHECK(d.pipe_blit_region(&d, zs, zs, b));
+        d.hw_flush(&d);
+        CHECK_EQ(m.blits, b2 + 2); // upload and blit
+        b.filter = abi::PipeFilter::kLinear;
+        CHECK(!d.pipe_blit_region(&d, zs, zs, b));
+        b.filter = abi::PipeFilter::kNearest, b.mask |= abi::kPipeBlitColor;
+        CHECK(!d.pipe_blit_region(&d, zs, zs, b));
+        b.mask = abi::kPipeBlitStencil;
+        CHECK(!d.pipe_blit_region(&d, zs, st.zs, b));
         d.hw_wait_idle(&d);
         CHECK(!m.cp_bad);
         if (m.cp_bad) std::printf("cp: %s\n", m.cp_error.c_str());

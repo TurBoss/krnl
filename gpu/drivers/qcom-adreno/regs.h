@@ -460,6 +460,7 @@ constexpr uint32_t kTpl1A2dSrcTextureFlagPitch = 0xb2cc;
 constexpr uint32_t kTpl1A2dBltCntl = 0xb2d2;
 // RB/GRAS_A2D_BLT_CNTL
 constexpr uint32_t kA2dSolidColor = 1u << 7, kA2dFormatShift = 8, kA2dMaskShift = 20, kA2dIfmtShift = 24;
+constexpr uint32_t kA2dSrcYuv = 1u << 19; // a6xx.xml: required when blitting D24S8
 // adreno_2d_ifmt
 constexpr uint32_t kR2dUnorm8 = 0, kR2dUnorm8Srgb = 1, kR2dFloat16 = 3, kR2dFloat32 = 4, kR2dInt8 = 5, kR2dInt16 = 6,
                    kR2dInt32 = 7;

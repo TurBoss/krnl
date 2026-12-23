@@ -18,7 +18,7 @@ namespace {
 
 using namespace reg;
 
-constexpr uint32_t kFmt8Unorm = 0x03, kFmt32Uint = 0x4b, kFmt32x4Uint = 0x83, kFmtZ24S8 = 0xa0,
+constexpr uint32_t kFmt8Unorm = 0x03, kFmt8888Unorm = 0x30, kFmt32Uint = 0x4b, kFmt32x4Uint = 0x83, kFmtZ24S8 = 0xa0,
                    kFmtZ24S8AsRgba8 = 0x91, kFmt10102UnormDest = 0x37, kFmt16x4Float = 0x62, kFmt8Uint = 0x05,
                    kFmt16Unorm = 0x15, kFmt32Float = 0x4a;
 constexpr uint32_t kFactorOne = 1;
@@ -41,7 +41,8 @@ uint32_t ifmt(uint32_t rt) {
         case 0x32: return kR2dUnorm8;
         case 0x4b: case 0x4c: case 0x68: case 0x69: case 0x83: case 0x84: return kR2dInt32;
         case 0x18: case 0x19: case 0x46: case 0x47: case 0x63: case 0x64: case 0x3a: return kR2dInt16;
-        case 0x05: case 0x06: case 0x11: case 0x12: case 0x33: case 0x34: case kFmtZ24S8: return kR2dInt8;
+        case 0x05: case 0x06: case 0x11: case 0x12: case 0x33: case 0x34: case kFmtZ24S8: case kFmtZ24S8AsRgba8:
+            return kR2dInt8;
         case 0x15: case 0x16: case 0x43: case 0x44: case 0x60: case 0x61: case 0x4a: case 0x67: case 0x82: return kR2dFloat32;
         case 0x17: case 0x45: case 0x62: case 0x42: case kFmt10102UnormDest: return kR2dFloat16;
         default: return 0xff;
@@ -167,6 +168,9 @@ bool surface_ok(const rt::Surface& s, uint32_t cpp) {
     return l.surface_offset(s.level, uint32_t(last)) + lv.size0 <= l.size;
 }
 
+// Z24S8 blits as R8G8B8A8: the UBWC compatible variant on compressed levels (freedreno fd6_blitter)
+uint32_t z24s8_fmt(const rt::Surface& s) { return s.layout->levels[s.level].ubwc ? kFmtZ24S8AsRgba8 : kFmt8888Unorm; }
+
 uint32_t level_w(const rt::Surface& s) { return s.layout->width >> s.level ? s.layout->width >> s.level : 1; }
 uint32_t level_h(const rt::Surface& s) { return s.layout->height >> s.level ? s.layout->height >> s.level : 1; }
 
@@ -217,7 +221,7 @@ bool clear(pm4::Writer& o, const rt::Surface& s, const Rect& r, const uint32_t v
 
 bool blit(pm4::Writer& o, const rt::Surface& dst, const rt::Surface& src, const Blit& b) {
     const bool depth = gpu::pipe::fmt_info(dst.format).kind == gpu::pipe::kDepth;
-    if (depth && (dst.format != src.format || b.linear || dst.format == abi::PipeFmt::kZ24UnormS8Uint)) return false;
+    if (depth && (dst.format != src.format || b.linear)) return false;
     Target t;
     if (!target(dst.format, t) || dst.layers != src.layers) return false;
     const fmt::Info si = fmt::info(src.format);
@@ -225,6 +229,9 @@ bool blit(pm4::Writer& o, const rt::Surface& dst, const rt::Surface& src, const 
     if (src.format == abi::PipeFmt::kZ16Unorm || src.format == abi::PipeFmt::kZ32Float) sfmt = t.fmt;
     if (!si.cpp || sfmt == fmt::kFmtNone || si.block_w != 1) return false;
     if (!surface_ok(dst, fmt::info(dst.format).cpp) || !surface_ok(src, si.cpp)) return false;
+    // Depth in RGB and stencil in A, selected by the mask
+    const bool z24s8 = dst.format == abi::PipeFmt::kZ24UnormS8Uint;
+    if (z24s8) t.fmt = t.dst_fmt = t.out_fmt = z24s8_fmt(dst), t.ifmt = ifmt(t.fmt), sfmt = z24s8_fmt(src);
     const layout::Layout& dl = *dst.layout;
     const layout::Layout& sl = *src.layout;
     const layout::Level& sv = sl.levels[src.level];
@@ -262,7 +269,10 @@ bool blit(pm4::Writer& o, const rt::Surface& dst, const rt::Surface& src, const 
     }
     const bool half = src.format == abi::PipeFmt::kR16Float || src.format == abi::PipeFmt::kR16G16Float ||
                       src.format == abi::PipeFmt::kR16G16B16A16Float || src.format == abi::PipeFmt::kR11G11B10Float;
-    setup(o, t, false, 0, rotate | (b.scissor ? kA2dScissor : 0) | (b.mask & 0xfu) << kA2dMaskShift, half);
+    setup(o, t, false, 0,
+          rotate | (b.scissor ? kA2dScissor : 0) | (b.mask & 0xfu) << kA2dMaskShift |
+              (t.fmt == kFmtZ24S8AsRgba8 ? kA2dSrcYuv : 0),
+          half);
 
     const bool stiled = sv.tile == layout::Tile::kTiled;
     const uint32_t sswap = uint32_t(stiled ? fmt::Swap::kWzyx : si.swap);
