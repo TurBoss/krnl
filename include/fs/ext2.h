@@ -82,10 +82,12 @@ constexpr uint32_t kSbDescSize         = 254; // 16 bit, with kIncompat64Bit
 constexpr uint32_t kSbDefaultMountOpts = 256;
 constexpr uint32_t kSbFirstMetaBg      = 260;
 constexpr uint32_t kSbMkfsTime         = 264;
+constexpr uint32_t kSbBlocksCountHi    = 336; // with kIncompat64Bit
 constexpr uint32_t kSbMinExtraIsize    = 348; // 16 bit
 constexpr uint32_t kSbWantExtraIsize   = 350; // 16 bit
 constexpr uint32_t kSbFlags            = 352;
 constexpr uint32_t kSbChecksumSeed     = 624; // 32 bit, with kIncompatCsumSeed
+constexpr uint32_t kSbOrphanFileInum   = 640; // with kCompatOrphanFile
 constexpr uint32_t kSbChecksum         = 1020; // 32 bit, with kRoCompatMetadataCsum
 
 constexpr uint32_t kUuidLen        = 16;
@@ -98,6 +100,7 @@ constexpr uint32_t kCompatHasJournal   = 0x0004u;
 constexpr uint32_t kCompatExtAttr      = 0x0008u;
 constexpr uint32_t kCompatResizeInode  = 0x0010u;
 constexpr uint32_t kCompatDirIndex     = 0x0020u;
+constexpr uint32_t kCompatOrphanFile   = 0x1000u;
 
 constexpr uint32_t kIncompatCompression = 0x0001u;
 constexpr uint32_t kIncompatFiletype    = 0x0002u;
@@ -117,6 +120,7 @@ constexpr uint32_t kRoCompatGdtCsum     = 0x0010u;
 constexpr uint32_t kRoCompatDirNlink    = 0x0020u;
 constexpr uint32_t kRoCompatExtraIsize  = 0x0040u;
 constexpr uint32_t kRoCompatMetadataCsum = 0x0400u;
+constexpr uint32_t kRoCompatOrphanPresent = 0x10000u; // the orphan file has entries
 
 // Group descriptor
 constexpr uint32_t kDescSize          = 32u;
@@ -149,6 +153,8 @@ constexpr uint32_t kInoCtime       = 12;
 constexpr uint32_t kInoMtime       = 16;
 constexpr uint32_t kInoDtime       = 20;
 constexpr uint32_t kInoGid         = 24;  // 16 bit
+constexpr uint32_t kInoUidHigh     = 120; // upper 16 bits
+constexpr uint32_t kInoGidHigh     = 122;
 constexpr uint32_t kInoLinksCount  = 26;  // 16 bit
 constexpr uint32_t kInoBlocks      = 28;  // 512-byte sectors
 constexpr uint32_t kInoFlags       = 32;
@@ -218,6 +224,10 @@ constexpr uint32_t kExtIdxLeafLo     = 4;  // ei_leaf_lo
 constexpr uint32_t kExtIdxLeafHi     = 8;  // 16 bit ei_leaf_hi
 constexpr uint32_t kExtIdxUnused     = 10; // 16 bit
 constexpr uint16_t kExtInitMaxLen  = 32768u; // larger ee_len marks an uninitialized extent
+
+// Block of the orphan file: inode numbers up to a tail of magic and checksum
+constexpr uint32_t kOrphanMagic      = 0x0B10CA04u;
+constexpr uint32_t kOrphanTail       = 8;
 
 // With sparse_super only groups 0, 1 and powers of 3, 5 and 7 hold superblock and descriptor backups.
 constexpr bool group_has_super(uint32_t group, bool sparse_super) {

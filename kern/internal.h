@@ -513,6 +513,7 @@ struct ServiceEndpoint {
     bool files;       // kServeFiles
     bool fs_space;    // kServeFsSpace
     bool read_only;   // kServeReadOnly
+    uint16_t mode, gid; // who may open an exact path, see kServeMode
     char fs_type[16]; // optional registered filesystem type name (from kServe aux[0]/aux[1])
     Readiness ready;  // of all files of an exact path, which share fid 0
     uint32_t remote_cpu;
@@ -568,6 +569,8 @@ struct Task {
     kern::ByteBuf args;
     bool reserve_stdio;
     kern::ByteBuf env;
+    kern::ByteBuf groups; // supplementary, uint16_t each
+    uint16_t umask;
     kern::ByteBuf cwd;
     uint32_t id;
     uint32_t pid;        // id of the process; its leader has it as id
@@ -617,7 +620,7 @@ struct Task {
     uint8_t batch_done;
     bool batch_ready;
     hal::VirtAddr code_lo, code_hi; // executable image span, for fault backtraces
-    // The leader of a process has its state for all threads (process_of()): vm, owned, fds, args, env, cwd, ns,
+    // The leader of a process has its state for all threads (process_of()): vm, owned, fds, args, env, groups, cwd, ns,
     // signal handlers, alarm, exit code; also services, shared memory and devices belong to it.
     kern::VmMap vm;
     uint32_t vm_slot;      // the leader
@@ -1029,7 +1032,17 @@ extern uint32_t g_req_sender_mask;
 extern uint32_t g_ipc_replies;
 extern size_t g_handoff_target;
 extern kern::Vec<LostOpen> g_lost_opens;
-extern uint32_t g_vm_refs[16];
+template <typename T, size_t N> constexpr size_t countof(const T (&)[N]) { return N; }
+
+// A virtual machine of the HAL, by its id (kern lock held)
+struct VmObject {
+    uint32_t refs;             // descriptors, and the task that runs it
+    bool running;              // a CPU is in vm_run without the kernel lock
+    kern::Vec<uint32_t> shms;  // memory mapped into the guest
+};
+extern VmObject g_vms[16];
+void vm_release(uint32_t vm_id);
+void limit_timer(uint64_t at);
 extern IdleChoice* g_idle_choices;
 extern IdleUse* g_idle_use;
 extern uint32_t g_idle_count;
@@ -1115,6 +1128,7 @@ void share_ns(Task& dst, const Task* src);
 bool add_bind(Namespace& ns, const char* alias, size_t alias_len, const char* target, size_t target_len);
 bool copy_binds(Namespace& dst, const Namespace& src);
 Namespace* own_ns(Task& t);
+bool inherit_settings(Task& t, const Task* parent);
 void release_task_strings(Task& t);
 size_t user_stack_reserve();
 hal::VirtAddr user_stack_low();
@@ -1273,6 +1287,9 @@ int32_t prefix_service(const char* resolved, size_t resolved_len);
 bool is_kernel_mount_path(const char* p, size_t len);
 void prefix_subpath(const char* path, size_t plen, size_t best_len, const char*& sub, size_t& sub_len);
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched);
+int32_t handle_groups(Task* t, const abi::Sqe& sqe);
+uint32_t masked_mode(const Task* t, uint32_t flags, abi::OpCode op);
+bool may_open_service(Task& t, const ServiceEndpoint& svc, uint32_t flags);
 int32_t put_synthetic_stat(const abi::Sqe& sqe, const abi::StatInfo& info);
 int32_t stat_boot_module(const abi::Sqe& sqe, uint32_t i);
 int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flags, const char* sub, size_t sub_len, uint32_t fid,

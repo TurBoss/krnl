@@ -966,7 +966,7 @@ uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     if (f == PipeFmt::kNone || f >= PipeFmt::kCount) return c;
     const P::FmtInfo& fi = P::fmt_info(f);
     const bool tex = nv::g80::tex_fmt(f).size != 0, integer = P::fmt_is_integer(f);
-    if (tex && !integer) c |= abi::kFmtCapFilter;
+    if (tex && !integer) c |= abi::kFmtCapFilter | (P::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
     if (tex && !fi.compressed && fi.kind != P::kDepth) c |= abi::kFmtCapTexBuffer;
     const bool zs = zeta_fmt(f) != kZetaFmtNone, colour = !fi.compressed && fi.kind != P::kDepth && nv::g80::rt_fmt(f);
     if (!zs && !colour) return c;

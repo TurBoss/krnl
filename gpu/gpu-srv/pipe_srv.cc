@@ -598,6 +598,12 @@ bool bo_read_zs(fb::FbDev* dev, const BoView& v, const pipe::Rect& r, uint32_t* 
 
 namespace {
 
+// Formats of pipe::fmt_texture_by_caps sample and bind as images only where the pipe reports kFmtCapTexture
+bool caps_texture(fb::FbDev* dev, PipeFmt f, const PipeClient* pc) {
+    uint32_t c = 0;
+    return !pipe::fmt_texture_by_caps(f) || (pipe_fmt_caps(dev, f, c, pc) && (c & abi::kFmtCapTexture));
+}
+
 // Images the shader declares, from the n slots bound
 int32_t resolve_images(fb::FbDev* dev, FileId file, const shader::Module& m, const ImgBind* bind, pipe::Image* out, uint32_t n_slots) {
     for (uint32_t i = 0; i < n_slots; ++i) out[i] = {};
@@ -612,6 +618,7 @@ int32_t resolve_images(fb::FbDev* dev, FileId file, const shader::Module& m, con
             if (!bo_view(dev, b.handle, file, v) || v.tex.fmt != PipeFmt::kNone ||
                 !bo_mem(dev, v, b.first_layer, uint64_t{b.layers} * pipe::fmt_info(b.fmt).bytes, im.tex.mem))
                 return abi::kErrInval;
+            if (!caps_texture(dev, b.fmt, nullptr)) return abi::kErrNotImpl;
             im.tex.fmt = b.fmt, im.tex.target = abi::PipeTexTarget::kBuffer;
             im.tex.width = b.layers, im.tex.height = im.tex.depth = im.tex.levels = im.tex.layers = 1;
             continue;
@@ -627,6 +634,7 @@ int32_t resolve_images(fb::FbDev* dev, FileId file, const shader::Module& m, con
         const PipeFmt f = b.fmt != PipeFmt::kNone ? b.fmt : v.tex.fmt;
         if (!pipe::fmt_view_ok(v.tex.fmt, f) || pipe::fmt_info(f).compressed || pipe::fmt_info(f).kind == pipe::kDepth)
             return abi::kErrInval;
+        if (!caps_texture(dev, f, nullptr)) return abi::kErrNotImpl;
         const pipe::Mem mem = im.tex.mem;
         im.tex = v.tex;
         im.tex.mem = mem, im.tex.fmt = f, im.level = b.level;
@@ -682,6 +690,7 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t s, c
             if (!bo_view(dev, b.handle, file, v) || v.tex.fmt != PipeFmt::kNone ||
                 !bo_mem(dev, v, b.offset, uint64_t{b.elements} * pipe::fmt_info(fmt).bytes, tb.tex.mem))
                 return abi::kErrInval;
+            if (!caps_texture(dev, fmt, &pc)) return abi::kErrNotImpl;
             tb.tex.fmt = fmt, tb.tex.target = abi::PipeTexTarget::kBuffer;
             tb.tex.width = b.elements, tb.tex.height = tb.tex.depth = tb.tex.levels = tb.tex.layers = 1;
             for (uint32_t k = 0; k < 4; ++k) tb.tex.swizzle[k] = b.swizzle[k];
@@ -704,11 +713,9 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t s, c
         const pipe::Mem m = tb.tex.mem;
         pc.tex_views |= (!ms && vt != v.tex.target) || first || n != depth || st.tex[s][u].samp.unnormalized;
         const bool stencil = b.fmt == PipeFmt::kS8Uint;
-        uint32_t fcaps = 0;
-        if (stencil && (!pipe::fmt_has_stencil(v.tex.fmt) || !pipe_fmt_caps(dev, PipeFmt::kS8Uint, fcaps)))
-            return abi::kErrInval;
-        if (stencil && !(fcaps & abi::kFmtCapTexture)) return abi::kErrNotImpl;
+        if (stencil && !pipe::fmt_has_stencil(v.tex.fmt)) return abi::kErrInval;
         if (b.fmt != PipeFmt::kNone && !stencil && !pipe::fmt_view_ok(v.tex.fmt, b.fmt)) return abi::kErrInval;
+        if (!caps_texture(dev, stencil ? PipeFmt::kS8Uint : b.fmt != PipeFmt::kNone ? b.fmt : v.tex.fmt, &pc)) return abi::kErrNotImpl;
         tb.tex = v.tex;
         tb.tex.mem = m;
         if (b.fmt != PipeFmt::kNone && !stencil) tb.tex.fmt = b.fmt;
@@ -2682,7 +2689,8 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
         pipe_caps(dev, caps);
         uint32_t can = 0;
         if (!caps.max_texel_buffer || (!pipe::fmt_is_texture(static_cast<PipeFmt>(fmt)) &&
-                                       (!pipe_fmt_caps(dev, static_cast<PipeFmt>(fmt), can) || !(can & abi::kFmtCapTexBuffer))))
+                                       (!pipe_fmt_caps(dev, static_cast<PipeFmt>(fmt), can) || !(can & abi::kFmtCapTexBuffer))) ||
+            !caps_texture(dev, static_cast<PipeFmt>(fmt), &pc))
             return abi::kErrNotImpl;
         if (!arg(6) || arg(6) > caps.max_texel_buffer) return abi::kErrInval;
         TexBind& b = pc.tex[stage][unit];
@@ -2755,6 +2763,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
             (fmt != kPipeNone && fmt >= static_cast<uint32_t>(PipeFmt::kCount)))
             return abi::kErrInval;
         if (const int32_t r = gfx_image_slot(dev, stage, slot)) return r;
+        if (fmt != kPipeNone && !caps_texture(dev, static_cast<PipeFmt>(fmt), &pc)) return abi::kErrNotImpl;
         ImgBind& b = stage == pipe::kStageCs ? pc.img[slot] : pc.gfx_img[stage][slot];
         b = {};
         b.handle = arg(3), b.fmt = fmt == kPipeNone ? PipeFmt::kNone : static_cast<PipeFmt>(fmt);
@@ -2773,6 +2782,7 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
         if (fmt >= static_cast<uint32_t>(PipeFmt::kCount) || !pipe::fmt_is_texture(static_cast<PipeFmt>(fmt)) ||
             pipe::fmt_info(static_cast<PipeFmt>(fmt)).compressed || pipe::fmt_info(static_cast<PipeFmt>(fmt)).kind == pipe::kDepth)
             return abi::kErrInval;
+        if (!caps_texture(dev, static_cast<PipeFmt>(fmt), &pc)) return abi::kErrNotImpl;
         abi::PipeCaps caps;
         pipe_caps(dev, caps);
         if (!arg(6) || arg(6) > caps.max_texel_buffer) return abi::kErrInval;

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "sh_internal.h"
+#include "../common/accounts.h"
 
 namespace sh_int {
 
@@ -979,21 +980,13 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
     } else if (cmd_eq(cmd, "whoami")) {
         const int32_t cur = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 0xFFFFFFFFu, 0, 0, 0, 212));
         const uint32_t uid = static_cast<uint32_t>(cur) & 0xFFFFu;
-        char uname[24]{};
-        if (!lookup_passwd_user(ring, shm_id, shm_buf, nullptr, uid, false, uname, sizeof(uname), nullptr, nullptr)) {
-            usr::append_str(uname, 0, uid == 0 ? "root" : "unknown");
-        }
+        usr::Accounts accounts;
+        usr::Account a;
+        const bool known = accounts.load(ring) && accounts.by_uid(uid, a);
+        const char* const uname = known ? a.name : uid == 0 ? "root" : "unknown";
         sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] ");
         sh_print(ring, cons_fd, shm_id, shm_buf, uname);
         sh_print(ring, cons_fd, shm_id, shm_buf, "\n");
-    } else if (starts_with(cmd, "login ") && cmd[6] != '\0') {
-        uint32_t u = 0, g = 0;
-        if (lookup_passwd_user(ring, shm_id, shm_buf, cmd + 6, 0, true, nullptr, 0, &u, &g)) {
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, u, 0, 0, g, 213));
-            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] login OK\n");
-        } else {
-            sh_print(ring, cons_fd, shm_id, shm_buf, "[sh] login FAIL\n");
-        }
     } else if (starts_with(cmd, "svc ") && cmd[4] != '\0') {
         const int32_t fd = usr::p9_open(ring, "/proc/svc", abi::kOpenWrite);
         if (fd >= 0) {
@@ -2715,6 +2708,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smptest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "smpschedtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "vmtest");
+    run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "exec /boot/vmtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "vmstress");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "threadtest");
     run_cmd(ring, cons_fd, ticks_fd, static_cast<uint32_t>(shm_id), shm_buf, "mounttest");

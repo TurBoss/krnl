@@ -107,8 +107,9 @@ inline uint32_t dst_format(PipeFmt f) {
     default: return 0;
     }
 }
-inline uint32_t tex_format(PipeFmt f) { return f == PipeFmt::kB4G4R4A4Unorm ? kDt4444 : dst_format(f); }
-inline bool fmt_alpha(PipeFmt f) { return f != PipeFmt::kB5G6R5Unorm; }
+// UNVERIFIED: RGB332 textures from Mesa r128_texstate.c:54 (MESA_FORMAT_B2G3R3_UNORM, r128_reg.h:1182)
+inline uint32_t tex_format(PipeFmt f) { return f == PipeFmt::kB4G4R4A4Unorm ? kDt4444 : f == PipeFmt::kB2G3R3Unorm ? kDt332 : dst_format(f); }
+inline bool fmt_alpha(PipeFmt f) { return f != PipeFmt::kB5G6R5Unorm && f != PipeFmt::kB2G3R3Unorm; }
 inline uint32_t depth_cpp(PipeFmt f) { return f == PipeFmt::kZ16Unorm ? 2u : f == PipeFmt::kZ24UnormS8Uint ? 4u : 0u; }
 
 // Blend factors of MISC_3D_STATE_CNTL_REG, 0xff: none; SRC_ALPHA_SATURATE only as a source

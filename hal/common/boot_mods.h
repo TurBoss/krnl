@@ -253,6 +253,8 @@ template <class Add> constexpr void each_boot_module(Add add) {
     KRNL_SYSINFO_TOOLS(ADD_SYSINFO)
 #undef ADD_SYSINFO
     add("free", g_mod_sysinfo_start, g_mod_sysinfo_end);
+    add("su", g_mod_login_start, g_mod_login_end);
+    add("passwd", g_mod_login_start, g_mod_login_end);
     add("halt", g_mod_poweroff_start, g_mod_poweroff_end);
     add("shutdown", g_mod_poweroff_start, g_mod_poweroff_end);
 #endif

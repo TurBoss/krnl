@@ -158,6 +158,8 @@ uint32_t caps(abi::PipeFmt f) {
     if (i.flags & kTex && i.block_w == 1 && !zs) c |= abi::kFmtCapTexBuffer;
     if (i.flags & kVtx) c |= abi::kFmtCapVertex;
     if (f == abi::PipeFmt::kS8Uint) c |= abi::kFmtCapTexture; // the S8 plane and the stencil view of Z24S8
+    // UNVERIFIED: freedreno fd6_format_table.c:190 X8B8G8R8_UNORM _TC 8_8_8_8 XYZW; its R8G8B8_UNORM (:132) is vertex only
+    if (f == abi::PipeFmt::kX8B8G8R8Unorm) c |= abi::kFmtCapTexture;
     return c;
 }
 

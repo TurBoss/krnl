@@ -60,6 +60,8 @@ bool screen_only(PipeFmt f) { return f == PipeFmt::kB8G8R8Unorm || f == PipeFmt:
 
 const FmtInfo& fmt_info(PipeFmt f) { return kFmt[f < PipeFmt::kCount ? static_cast<uint32_t>(f) : 0]; }
 
+bool fmt_texture_by_caps(PipeFmt f) { return f == PipeFmt::kS8Uint || screen_only(f); }
+
 bool fmt_is_texture(PipeFmt f) {
     if ((f > PipeFmt::kNone && f <= PipeFmt::kBc3Unorm) || screen_only(f)) return true;
     if (f >= PipeFmt::kCount || f == PipeFmt::kS8Uint) return false; // kS8Uint only views a depth/stencil texture

@@ -13,9 +13,12 @@ namespace fb {
 namespace gen6 {
 namespace {
 
-// include/drm/intel/pciids.h: Sandy Bridge GT2 and INTEL_HSW_IDS without pre-production parts
+// include/drm/intel/pciids.h: Sandy Bridge GT2, INTEL_IVB_IDS (Linux 7.2 pciids.h:156-172) and INTEL_HSW_IDS without
+// pre-production parts
 constexpr Chip kChips[] = {
     {0x0112, 60, 2, "snb gt2"}, {0x0116, 60, 2, "snb mobile gt2"}, {0x0126, 60, 2, "snb mobile gt2"},
+    {0x0152, 70, 1, "ivb gt1"}, {0x0156, 70, 1, "ivb mobile gt1"}, {0x015a, 70, 1, "ivb server gt1"},
+    {0x0162, 70, 2, "ivb gt2"}, {0x0166, 70, 2, "ivb mobile gt2"}, {0x016a, 70, 2, "ivb server gt2"},
     {0x0402, 75, 1, "hsw gt1"}, {0x0406, 75, 1, "hsw gt1"}, {0x040a, 75, 1, "hsw gt1"},
     {0x0412, 75, 2, "hsw gt2"}, {0x0416, 75, 2, "hsw gt2"}, {0x041a, 75, 2, "hsw gt2"}, {0x041e, 75, 2, "hsw gt2"},
     {0x0422, 75, 3, "hsw gt3"}, {0x0426, 75, 3, "hsw gt3"}, {0x042a, 75, 3, "hsw gt3"},

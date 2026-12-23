@@ -91,6 +91,8 @@ inline const TexFmt& tex_fmt(PipeFmt f) {
         return kTexFmt[static_cast<uint32_t>(kBase[k])];
     }
     case PipeFmt::kB8G8R8A8Srgb: return kTexFmt[static_cast<uint32_t>(PipeFmt::kB8G8R8A8Unorm)];
+    // bytes X, B, G, R as A8B8G8R8: R G B from IN_A, IN_B, IN_G, alpha IN_ONE_FLOAT (cl9097tex.h TEXHEAD0 sources)
+    case PipeFmt::kX8B8G8R8Unorm: { static constexpr TexFmt t{0x08, kU, {5, 4, 3, 7}, 0, 0}; return t; }
     case PipeFmt::kZ32FloatS8X24Uint: { static constexpr TexFmt t{0x30, kF, {2, 2, 2, 7}, 0, 0x19}; return t; }
     case PipeFmt::kR11G11B10Float: { static constexpr TexFmt t{0x21, kF, {2, 3, 4, 7}, 0xe0, 0}; return t; }
     case PipeFmt::kR9G9B9E5Float: { static constexpr TexFmt t{0x20, kF, {2, 3, 4, 7}, 0, 0}; return t; }

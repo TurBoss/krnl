@@ -474,9 +474,9 @@ void link_mn(Device& d, uint32_t base, const intel::DpMn& mn) {
 void plane_on(Device& d, uint32_t pipe, const modes::ModeTiming& t) {
     const uint32_t a = at(pipe);
     d.wr(a + reg::kDspStride, (t.hdisplay * 4u + 63) & ~63u);
-    if (d.snb()) d.wr(a + reg::kDspLinOff, 0);
+    d.wr(a + reg::kDspLinOff, 0);
     d.wr(a + reg::kDspOffset, 0);
-    d.wr(a + reg::kDspCntr, reg::kDspEnable | 6u << 26 | (d.snb() ? reg::kNoTrickle : 0u));
+    d.wr(a + reg::kDspCntr, reg::kDspEnable | 6u << 26 | reg::kNoTrickle);
     d.wr(a + reg::kDspSurf, d.pool);
 }
 

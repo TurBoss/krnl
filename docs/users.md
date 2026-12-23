@@ -1,0 +1,62 @@
+# Users and Permissions
+
+Every process has a uid, a gid and supplementary groups (`kSetUid`, `kGroups`). The kernel puts uid and gid into each request to a server, so
+a client cannot claim to be somebody else. uid 0 may do everything; any other uid loses the capabilities of root with `kSetUid` and cannot get
+them back. There are no set-uid programs.
+
+## Files
+
+All file servers use the same check. A server only tells what it knows about a file; it contains no rules of its own.
+
+| Header | Content |
+|--------|---------|
+| `user/common/access.h` | `Owner` (uid, gid, mode) and `Client`, the process behind a request: may it read, write, search, remove, chmod or chown? |
+| `user/common/path_walk.h` | path lookup with symbolic links, and the checks for open, create, remove and rename |
+
+The rules are those of POSIX:
+
+- The owner bits count for the owner, the group bits for the group and its supplementary members, the others for everybody else.
+- Each directory of a path needs the search permission (x), also behind symbolic links.
+- Creating, removing and renaming need write and search permission of the directory. In a directory with the sticky bit, as `/tmp`, only the
+  owner of the file or of the directory removes and renames.
+- A directory with the set-group-id bit passes its group on to new files.
+- Only the owner changes permissions and times. Only root gives a file away.
+
+The mode is checked when a file is opened. The check costs no extra message, except for the group bits of a file: then the server asks the
+kernel for the supplementary groups, and only if the result depends on them.
+
+| Server | Owner and mode |
+|--------|----------------|
+| `ext2-srv`, `btrfs-srv`, `tmpfs-srv` | stored, can be changed |
+| `squashfs-srv`, `udf-srv`, `hfs-srv` | stored, read only |
+| `nfs-srv` | the NFS server checks uid and gid of each request (AUTH_SYS, without supplementary groups) |
+| `fat-srv`, `iso9660-srv`, `cdda-srv`, `p9-srv`, `smb-srv` | none, or those of one account on the server: everybody reads, only root writes |
+
+The kernel leaves the bits of the umask of the process (`kUmask`, 022 at first) out of the mode of new files.
+
+## Devices
+
+Paths in `/dev` are for root alone unless the server says otherwise ([device-model.md](device-model.md)). The groups are those of T2: `video` 16,
+`audio` 17, `input` 31.
+
+A pseudo-terminal belongs to the user who opened `/dev/pts/ptmx`; `login` passes it on to the user who logs in.
+
+## Accounts
+
+`/etc/passwd`, `/etc/group` and `/etc/shadow` have the format of Linux; if the root file system has none, those of the disk at `/ext2` count. Ids
+have 16 bits. Passwords are SHA-512 hashes (`$6$`), as from `openssl passwd -6`. An account without such a hash cannot log in with a password.
+
+| Command | Use |
+|---------|-----|
+| `login` | asks for name and password and starts the shell of the user; for uid 0 only |
+| `su [user] [-c command]` | the same from a shell of root, without a password |
+| `passwd [user]` | sets a password; for uid 0 only |
+| `chown`, `chgrp`, `chmod`, `id`, `whoami` | as usual |
+
+With `rshd.login` on the kernel command line, `rshd` starts `login` for each connection ([remote-login.md](remote-login.md)). The console still starts
+with a shell of root.
+
+## Tests
+
+    make test-access                    # the check itself, on the host
+    python3 scripts/test-users.py       # several users on an ext4 disk in QEMU

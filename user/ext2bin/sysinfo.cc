@@ -1,6 +1,7 @@
 // Read-only system information commands formerly provided by the C++ shell.
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/accounts.h"
 #include "common/ring_client.h"
 #include "libc/fcntl.h"
 #include "libc/stdlib.h"
@@ -9,27 +10,31 @@
 #include "libc/unistd.h"
 #include <stdint.h>
 
-// krnl's account file has name:uid:gid records.
-static int whoami(unsigned uid) {
-    FILE* file = fopen("/ext2/tmp/passwd", "r");
-    if (file) {
-        char* line = nullptr;
-        size_t capacity = 0;
-        while (getline(&line, &capacity, file) >= 0) {
-            char* sep = strchr(line, ':');
-            if (!sep || sep == line || sep[1] < '0' || sep[1] > '9') continue;
-            char* end = nullptr;
-            if (strtoul(sep + 1, &end, 10) != uid || *end != ':') continue;
-            *sep = 0;
-            const int rc = puts(line);
-            free(line);
-            fclose(file);
-            return rc < 0;
-        }
-        free(line);
-        fclose(file);
-    }
+static int whoami(abi::IoRing& ring, uint32_t uid) {
+    usr::Accounts accounts;
+    usr::Account a;
+    if (accounts.load(ring) && accounts.by_uid(uid, a)) return puts(a.name) < 0;
     return puts(uid == 0 ? "root" : "unknown") < 0;
+}
+
+static int id(abi::IoRing& ring, uint32_t uid, uint32_t gid) {
+    usr::Accounts accounts;
+    usr::Account a;
+    (void)accounts.load(ring);
+    auto name = [](const char* s) { if (s) printf("(%s)", s); };
+    printf("uid=%u", uid);
+    if (accounts.by_uid(uid, a)) name(a.name);
+    printf(" gid=%u", gid);
+    name(accounts.group_name(gid));
+    const int n = getgroups(0, nullptr);
+    usr::Vec<gid_t> groups;
+    if (n > 0 && groups.resize(static_cast<size_t>(n)) && getgroups(n, groups.data()) == n) {
+        for (const gid_t& g : groups) {
+            printf(&g == groups.begin() ? " groups=%u" : ",%u", static_cast<unsigned>(g));
+            name(accounts.group_name(g));
+        }
+    }
+    return puts("") < 0;
 }
 
 extern "C" int main(int argc, char** argv) {
@@ -44,8 +49,8 @@ extern "C" int main(int argc, char** argv) {
         abi::IoRing ring;
         usr::ring_init(ring);
         const uint32_t ids = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 0xffffffffu, 0, 0, 0, 1));
-        if (!strcmp(name, "whoami")) return whoami(ids & 0xffffu);
-        return printf("uid=%u gid=%u\n", ids & 0xffffu, ids >> 16) < 0;
+        if (!strcmp(name, "whoami")) return whoami(ring, ids & 0xffffu);
+        return id(ring, ids & 0xffffu, ids >> 16);
     }
     const char* path = nullptr;
     if (!strcmp(name, "mounts")) path = "/proc/mounts";

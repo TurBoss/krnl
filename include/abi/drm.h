@@ -46,7 +46,9 @@ constexpr uint32_t kFmtCapFilter      = 1u << 2; // linear texture filtering
 constexpr uint32_t kFmtCapMultisample = 1u << 3; // multisampled target at the PipeCaps sample counts
 constexpr uint32_t kFmtCapTexBuffer   = 1u << 4; // texel buffer format
 constexpr uint32_t kFmtCapVertex      = 1u << 5; // vertex attribute format
-constexpr uint32_t kFmtCapTexture     = 1u << 6; // kS8Uint: stencil views can be sampled (other formats: fmt_is_texture)
+constexpr uint32_t kFmtCapTexture     = 1u << 6; // kS8Uint stencil views and the screen formats kB8G8R8Unorm, kB2G3R3Unorm,
+                                                  // kX8B8G8R8Unorm sample and bind as images only where reported
+                                                  // (pipe::fmt_texture_by_caps); other formats: fmt_is_texture
 
 // Capability bits reported in DrmResp::caps
 constexpr uint32_t kDrmCapDumbBuffer = 1u << 0; // CPU-accessible SHM GEM buffers

@@ -221,8 +221,8 @@ void serve(Runtime& rt, const char* path, Registry& reg) {
 }
 
 void serve(Runtime& rt, const char* path, const Text& text) {
-    const int32_t ep = usr::ring_call(rt.ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(path),
-                                                             static_cast<uint32_t>(usr::cstr_len(path)), 0, 310));
+    const int32_t ep = usr::ring_call(rt.ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(path),
+                                                             static_cast<uint32_t>(usr::cstr_len(path)), 0, 310), 0644));
     if (ep < 0) {
         Line l;
         log(rt, l.s("[hwmon] cannot serve ").s(path).s(" (").i(ep).c(')'));

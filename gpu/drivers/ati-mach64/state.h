@@ -97,10 +97,11 @@ inline uint32_t dst_format(PipeFmt f) {
     default: return 0;
     }
 }
+// UNVERIFIED: RGB332 textures from Mesa mach64_reg.h:389 (MACH64_DATATYPE_RGB332), no Mesa driver samples them
 inline uint32_t tex_format(PipeFmt f) {
-    return f == PipeFmt::kB4G4R4A4Unorm ? kPix4444 : dst_format(f);
+    return f == PipeFmt::kB4G4R4A4Unorm ? kPix4444 : f == PipeFmt::kB2G3R3Unorm ? kPix332 : dst_format(f);
 }
-inline bool fmt_alpha(PipeFmt f) { return f != PipeFmt::kB5G6R5Unorm; }
+inline bool fmt_alpha(PipeFmt f) { return f != PipeFmt::kB5G6R5Unorm && f != PipeFmt::kB2G3R3Unorm; }
 
 // Blend factors the engine has, 0xff: none (SRC_ALPHA_SATURATE is SRCALPHA with the saturate bit)
 inline uint32_t blend_src(abi::PipeBlendFactor f) {

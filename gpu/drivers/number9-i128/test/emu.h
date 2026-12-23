@@ -217,9 +217,13 @@ struct Card {
     // --- 3D ---
     static uint32_t tex_cpp(uint32_t tc) {
         const uint32_t f = tc >> R::kTxFmtShift & 0x3f;
-        return f == R::kTf8888 ? 4 : f == R::kTf565 || f == R::kTf4444 || f == R::kTf1555 ? 2 : 0;
+        return f == R::kTf8888 ? 4 : f == R::kTf565 || f == R::kTf4444 || f == R::kTf1555 ? 2 : f == R::kTf332 ? 1 : 0;
     }
-    static uint32_t widen(uint32_t v, uint32_t bits) { return bits == 8 ? v : bits == 1 ? v * 255 : (v << (8 - bits)) | (v >> (2 * bits - 8)); }
+    static uint32_t widen(uint32_t v, uint32_t bits) { // the bits repeated
+        uint32_t r = 0;
+        for (int at = 8 - static_cast<int>(bits); at > -static_cast<int>(bits); at -= static_cast<int>(bits)) r |= at >= 0 ? v << at : v >> -at;
+        return r & 255;
+    }
     Rgba8 decode(uint32_t fmt, uint32_t v) {
         auto f = [v](int shift, uint32_t bits) { return widen(v >> shift & ((1u << bits) - 1), bits); };
         switch (fmt) {
@@ -227,6 +231,7 @@ struct Card {
         case R::kTf565: return {{f(11, 5), f(5, 6), f(0, 5), 255}};
         case R::kTf4444: return {{f(8, 4), f(4, 4), f(0, 4), f(12, 4)}};
         case R::kTf1555: return {{f(10, 5), f(5, 5), f(0, 5), f(15, 1)}};
+        case R::kTf332: return {{f(5, 3), f(2, 3), f(0, 2), 255}};
         default: return fail("texel format %x", fmt), Rgba8{};
         }
     }

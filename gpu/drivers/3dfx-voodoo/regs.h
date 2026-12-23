@@ -106,8 +106,9 @@ inline constexpr uint32_t kFastfillNoDither = 1u << 0;
 // textureMode
 inline constexpr uint32_t kTmPersp = 1u << 0, kTmMinLinear = 1u << 1, kTmMagLinear = 1u << 2, kTmClampW = 1u << 3;
 inline constexpr uint32_t kTmClampS = 1u << 6, kTmClampT = 1u << 7, kTmFmtShift = 8, kTmTcShift = 12, kTmTcaShift = 21, kTmTrilinear = 1u << 30;
-inline constexpr uint32_t kTexA8 = 2, kTexI8 = 3, kTexAI44 = 4, kTexRgb565 = 10, kTexArgb1555 = 11, kTexArgb4444 = 12, kTexAI88 = 13;
+inline constexpr uint32_t kTexRgb332 = 0, kTexA8 = 2, kTexI8 = 3, kTexAI44 = 4, kTexRgb565 = 10, kTexArgb1555 = 11, kTexArgb4444 = 12, kTexAI88 = 13;
 inline constexpr uint32_t kTexArgb8888 = 15; // VSA-100
+inline constexpr uint32_t kTexNone = ~0u;      // no tformat
 // tLOD
 inline constexpr uint32_t kLodMaxShift = 6, kLodBiasShift = 12, kLodOdd = 1u << 18, kLodTsplit = 1u << 19, kLodSWider = 1u << 20;
 inline constexpr uint32_t kLodAspectShift = 21, kLodMirrorS = 1u << 28, kLodMirrorT = 1u << 29, kLodTBig = 1u << 30;

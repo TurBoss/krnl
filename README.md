@@ -37,7 +37,7 @@ On `riscv64`, krnl preserves all 32 vector registers and vector control state ac
 ## Subsystems
 
 - **Graphics, 3D & Compositing:** User-space `gpu-srv` with drivers for AMD (RDNA 2/3, GCN), Intel (Gen6, DG1/Xe), NVIDIA (Tesla, Fermi), VirGL, and software rasterization; native OpenGL and Vulkan stacks with an in-tree shader compiler; cross-process capability-backed shared GEM BOs; and the `wm-srv` compositing window manager with fullscreen direct scanout.
-- **Virtualization & IOMMU:** Unified capability-based VM interface (`OpCode::kVm`) spanning `x86` VM86 (1 MiB + HMA), `x86_64` AMD SVM + NPT, and Intel VT-x + EPT (Unrestricted Guest plus transparent guest-VM86 real-mode fallback on pre-Westmere CPUs), alongside an AMD-Vi IOMMU driver (`IVRS`, 4-level I/O page tables, `/proc/iommu`).
+- **Virtualization & IOMMU:** Unified capability-based VM interface (`OpCode::kVm`) spanning `x86` VM86 (1 MiB + HMA), `x86_64` AMD SVM + NPT, and Intel VT-x + EPT (Unrestricted Guest, or guest VM86 and an identity map on pre-Westmere CPUs), alongside an AMD-Vi IOMMU driver (`IVRS`, 4-level I/O page tables, `/proc/iommu`). `vrtl` runs DOS programs, 32-bit Linux and krnl itself in it, see [docs/vrtl.md](docs/vrtl.md).
 - **Storage & Filesystems:** User-space block drivers for NVMe, AHCI, PATA, SCSI, VirtIO-blk, USB MSC/UAS, and SD/MMC; ext2/ext4, FAT, tmpfs, and NFS filesystems with write-back caching and firmware loading.
 - **Networking & Wireless:** Plan 9 `/net` stack (IPv4/IPv6, TCP, UDP, ICMP, DHCP, DNS) with drivers for VirtIO-net, e1000, RTL8111/8126/8139, SunGEM, tg3, USB NCM/ECM/RNDIS, Wi-Fi (ath9k, Orinoco/AirPort), and PCMCIA/CardBus (Yenta).
 - **Peripherals & Platform:** USB host controllers (UHCI, OHCI, EHCI with HS isochronous, xHCI), HID input, UVC camera service (`uvc-srv`), Bluetooth (`bt-srv`), ALSA-style audio (`snd-srv`), I2C/hwmon, ACPI AML interpreter, and CPU idle states (`/proc/cpuidle`).
@@ -58,5 +58,5 @@ make ARCH=aarch64 PLATFORM=pine-a64-plus  # Board-specific image build
 ## Documentation
 
 - **Core:** [Memory Management](docs/memory-management.md) · [Scheduling](docs/scheduling.md) · [Poll / Multiplexed I/O](docs/poll.md) · [Power Management](docs/power-management.md) · [ACPI](docs/acpi.md) · [Debugging](docs/debugging.md) · [Coding Style](docs/coding-style.md)
-- **Subsystems:** [Device Model](docs/device-model.md) · [Networking](docs/networking.md) · [GPU 3D Interface](docs/gpu-3d-interface.md) · [GPU Shared Memory](docs/gpu-shared-memory.md) · [Rivr Utilities](docs/rivr-utilities.md)
+- **Subsystems:** [Device Model](docs/device-model.md) · [Virtual Machines](docs/vrtl.md) · [Networking](docs/networking.md) · [GPU 3D Interface](docs/gpu-3d-interface.md) · [GPU Shared Memory](docs/gpu-shared-memory.md) · [Rivr Utilities](docs/rivr-utilities.md)
 - **Boards:** [VisionFive 2](docs/visionfive2.md) · [PINE A64+](docs/pine-a64-plus.md) · [Hardware Testing](docs/hardware-testing.md)

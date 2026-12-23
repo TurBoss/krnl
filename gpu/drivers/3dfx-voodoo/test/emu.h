@@ -428,6 +428,7 @@ struct Card {
         }
         auto f = [px](int shift, int bits) { return (px >> shift & ((1u << bits) - 1)) / static_cast<double>((1u << bits) - 1); };
         switch (fmt) {
+        case 0: return {{f(5, 3), f(2, 3), f(0, 2), 1}};
         case 2: return {{1, 1, 1, f(0, 8)}};
         case 10: return {{f(11, 5), f(5, 6), f(0, 5), 1}};
         case 11: return {{f(10, 5), f(5, 5), f(0, 5), f(15, 1)}};

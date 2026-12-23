@@ -109,7 +109,7 @@ inline constexpr uint32_t kMemSelfRefresh = 0x145060; // of the memory controlle
 inline constexpr uint32_t kDispChicken1 = 0x42000, kDispChicken2 = 0x42004, kDispClockGate = 0x42020;
 inline constexpr uint32_t kDeImr = 0x44004, kDeIir = 0x44008, kDeIer = 0x4400c;
 inline constexpr uint32_t kErrInt = 0x44040; // Gen7: bit 3n = the FIFO of pipe n ran empty, 3n + 2 = its checksum is done
-inline constexpr uint32_t kCrcCtl = 0x60050, kCrcEnable = 1u << 31, kCrcSnb = 0x60060, kCrcHsw = 0x60064;
+inline constexpr uint32_t kCrcCtl = 0x60050, kCrcEnable = 1u << 31, kCrcSnb = 0x60060, kCrcGen7 = 0x60064;
 inline constexpr uint32_t kPfWinPos = 0x68070, kPfWinSize = 0x68074, kPfCtl = 0x68080, kPfStride = 0x800;
 inline constexpr uint32_t kPfEnable = 1u << 31, kPfMedium = 1u << 23;
 inline constexpr uint32_t kDpfcCtl = 0x43208, kDpfcStride = 0x40, kDpfcEnable = 1u << 31;

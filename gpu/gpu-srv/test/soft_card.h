@@ -104,7 +104,7 @@ inline void card_caps(fb::FbDev*, abi::PipeCaps& c) {
 }
 inline uint32_t card_fmt_caps(fb::FbDev*, PipeFmt f) {
     const bool more = f == PipeFmt::kB5G6R5Unorm || f == PipeFmt::kB5G5R5A1Unorm || f == PipeFmt::kB4G4R4A4Unorm ||
-                      f == PipeFmt::kZ24UnormS8Uint || f == PipeFmt::kZ16Unorm;
+                      f == PipeFmt::kZ24UnormS8Uint || f == PipeFmt::kZ16Unorm || f == PipeFmt::kB2G3R3Unorm || f == PipeFmt::kB8G8R8Unorm;
     return f == PipeFmt::kB8G8R8A8Unorm || (g_full && more) ? gpu::sw::sw_pipe_fmt_caps(f) : 0;
 }
 inline std::string num(double v) {

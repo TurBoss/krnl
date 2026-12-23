@@ -7,6 +7,7 @@
 #include "abi/endian.h"
 #include "abi/ring.h"
 #include "common/open_files.h"
+#include "common/path_walk.h"
 #include "common/ring_client.h"
 
 // Read-only HFS+ / HFSX (Mac OS Extended) filesystem server mounted at /hfs.
@@ -183,9 +184,15 @@ struct HfsNode {
     bool      is_dir = false;
     uint32_t  cnid = 0;
     uint64_t  size = 0;
-    uint16_t  mode = 0;
+    usr::Owner owner{}; // the default without a mode, as from Mac OS 9
     HfsExtent extents[8]{};
 };
+
+// HFSPlusBSDInfo of a catalog record
+void read_owner(const uint8_t* p, usr::Owner& out) {
+    const uint16_t mode = abi::rd_be16(p + 10);
+    if (mode != 0) out = {abi::rd_be32(p), abi::rd_be32(p + 4), static_cast<uint16_t>(mode & 07777u)};
+}
 
 bool lookup_child(abi::IoRing& ring, uint32_t parent_cnid, const char* name, size_t nlen, HfsNode* out) {
     uint32_t node = g_hfs.cat_first_leaf;
@@ -212,14 +219,14 @@ bool lookup_child(abi::IoRing& ring, uint32_t parent_cnid, const char* name, siz
                 out->valid = true;
                 out->is_dir = true;
                 out->cnid = abi::rd_be32(g_node_buf + doff + 8);
-                out->mode = (doff + 48u <= g_hfs.cat_node_size) ? abi::rd_be16(g_node_buf + doff + 46) : 0040755u;
+                if (doff + 48u <= g_hfs.cat_node_size) read_owner(g_node_buf + doff + 32, out->owner);
                 return true;
             } else if (rtype == 0x0002u && doff + 168u <= g_hfs.cat_node_size) { // File
                 *out = HfsNode{};
                 out->valid = true;
                 out->is_dir = false;
                 out->cnid = abi::rd_be32(g_node_buf + doff + 8);
-                out->mode = abi::rd_be16(g_node_buf + doff + 46);
+                read_owner(g_node_buf + doff + 32, out->owner);
                 out->size = abi::rd_be64(g_node_buf + doff + 88);
                 for (int e = 0; e < 8; ++e) {
                     out->extents[e].start_block = abi::rd_be32(g_node_buf + doff + 104 + e * 8);
@@ -233,28 +240,24 @@ bool lookup_child(abi::IoRing& ring, uint32_t parent_cnid, const char* name, siz
     return false;
 }
 
-bool resolve_path(abi::IoRing& ring, const char* path, size_t plen, HfsNode* out) {
-    *out = HfsNode{};
-    out->valid = true;
-    out->is_dir = true;
-    out->cnid = kHfsRootCnid;
-    out->mode = 0040755u;
+// The file system as usr::walk() sees it
+struct Tree {
+    using Node = HfsNode;
+    abi::IoRing& ring;
 
-    size_t i = 0;
-    while (i < plen && path[i] == '/') ++i;
-    while (i < plen) {
-        if (!out->is_dir) return false;
-        size_t s = i;
-        while (i < plen && path[i] != '/') ++i;
-        const size_t clen = i - s;
-        while (i < plen && path[i] == '/') ++i;
-        if (clen == 0 || (clen == 1 && path[s] == '.')) continue;
-        HfsNode child{};
-        if (!lookup_child(ring, out->cnid, path + s, clen, &child)) return false;
-        *out = child;
+    Node root() const {
+        Node n;
+        n.valid = n.is_dir = true;
+        n.cnid = kHfsRootCnid;
+        return n;
     }
-    return true;
-}
+    static bool same(const Node& a, const Node& b) { return a.cnid == b.cnid; }
+    static bool is_dir(const Node& n) { return n.is_dir; }
+    static usr::Owner owner(const Node& n) { return n.owner; }
+    int32_t lookup(const Node& dir, const char* name, size_t len, Node& out) const {
+        return lookup_child(ring, dir.cnid, name, len, &out) ? abi::kErrOk : abi::kErrNoEnt;
+    }
+};
 
 size_t list_dir(abi::IoRing& ring, uint32_t dir_cnid, char* dst, size_t cap) {
     size_t pos = 0;
@@ -373,12 +376,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 rc = abi::kErrNoEnt;
             } else {
                 HfsNode node{};
-                if (resolve_path(ring, sub, slen, &node)) {
-                    if (abi::must_create(msg.file_offset)) rc = abi::kErrExists;
-                    else g_fids[slot] = OpenFid{true, false, node}, rc = slot + 1;
-                } else {
-                    rc = abi::kErrNoEnt;
-                }
+                Tree tree{ring};
+                rc = usr::open_read_only(tree, usr::Client(ring, msg), sub, slen, msg.file_offset, node);
+                if (rc == abi::kErrOk) g_fids[slot] = OpenFid{true, false, node}, rc = slot + 1;
             }
             }
             if (is_link) {
@@ -438,10 +438,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const char* sub = pv.data();
                 size_t slen = pv.len();
                 skip_mount(sub, slen);
-                found = resolve_path(ring, sub, slen, &node);
+                Tree tree{ring};
+                rc = usr::open_read_only(tree, usr::Client(ring, msg), sub, slen, 0, node);
+                found = rc == abi::kErrOk;
             }
             const uint32_t size = node.is_dir ? 0u : static_cast<uint32_t>(node.size) & 0x0FFFFFFFu;
-            rc = found ? static_cast<int32_t>((is_ctl ? 4u : node.is_dir ? 2u : 1u) << 28 | size) : abi::kErrNoEnt;
+            rc = found ? static_cast<int32_t>((is_ctl ? 4u : node.is_dir ? 2u : 1u) << 28 | size) : rc < 0 ? rc : static_cast<int32_t>(abi::kErrNoEnt);
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             g_fids.close(fid);
             if (!is_link) { ch.fid = 0; ch.err = 0; }

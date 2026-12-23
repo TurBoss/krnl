@@ -145,6 +145,7 @@ int32_t udp_send_in_place(Udp* u, const Ip& src, const Ip& dst, uint16_t port, I
 void udp_raw(Iface* ifc, const Ip& src, uint16_t sport, const Ip& dst, uint16_t dport, const void* data, size_t len) {
     Hop hop;
     if (dst.broadcast() || !route_find(dst, src, ifc, &hop)) hop = Hop{ifc, dst, src};
+    hop.control = true;
     (void)output(hop, dst, sport, dport, data, len, 64);
 }
 

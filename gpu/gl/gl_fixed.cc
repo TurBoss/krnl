@@ -476,18 +476,29 @@ bool fixed_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t
 
 // --- Texture formats -----------------------------------------------------------------------------------
 
+// A screen format the pipe samples with filtering (kFmtCapTexture, pipe::fmt_texture_by_caps)
+static bool screen_tex(abi::PipeFmt f) {
+    constexpr uint32_t kNeed = abi::kFmtCapTexture | abi::kFmtCapFilter;
+    return (glsl_fmt_caps(f, 0u) & kNeed) == kNeed;
+}
+
 // Storage of a colour image: the 16-bit format of the requested sizes where the hardware samples it; RGB of up to 8
-// bits in the device's format of them (PipeCaps::fixed_tex_rgb)
+// bits in the device's format of them (PipeCaps::fixed_tex_rgb); 3-3-2 and 8-8-8 RGB in the screen formats where sampled
 abi::PipeFmt fixed_store_fmt(GLenum ifmt) {
     using F = abi::PipeFmt;
     F f = F::kNone;
     switch (ifmt) {
-    case GL_R3_G3_B2: case GL_RGB4: case GL_RGB5: case GL_RGB565: f = F::kB5G6R5Unorm; break;
+    case GL_R3_G3_B2:
+        if (screen_tex(F::kB2G3R3Unorm)) return F::kB2G3R3Unorm;
+        f = F::kB5G6R5Unorm;
+        break;
+    case GL_RGB4: case GL_RGB5: case GL_RGB565: f = F::kB5G6R5Unorm; break;
     case GL_RGBA2: case GL_RGBA4: f = F::kB4G4R4A4Unorm; break;
     case GL_RGB5_A1: f = F::kB5G5R5A1Unorm; break;
     case 3: case GL_RGB: case GL_RGB8: {
         const F p = static_cast<F>(ctx().pipe_caps.fixed_tex_rgb);
-        if (p != F::kB5G6R5Unorm && p != F::kB5G5R5A1Unorm && p != F::kB4G4R4A4Unorm) return kColorFmt;
+        if (p != F::kB5G6R5Unorm && p != F::kB5G5R5A1Unorm && p != F::kB4G4R4A4Unorm)
+            return ifmt == GL_RGB8 && screen_tex(F::kB8G8R8Unorm) ? F::kB8G8R8Unorm : kColorFmt;
         f = p;
         break;
     }
@@ -497,7 +508,16 @@ abi::PipeFmt fixed_store_fmt(GLenum ifmt) {
 }
 
 // B8G8R8A8 texels to one of those formats
-void fixed_pack16(abi::PipeFmt f, const uint32_t* src, uint32_t n, uint8_t* dst) {
+void fixed_pack(abi::PipeFmt f, const uint32_t* src, uint32_t n, uint8_t* dst) {
+    auto ch = [](uint32_t v, uint32_t c, uint32_t bits) { return ((v >> 8 * c & 255u) * ((1u << bits) - 1u) + 127u) / 255u; };
+    if (f == abi::PipeFmt::kB2G3R3Unorm) {
+        for (uint32_t i = 0; i < n; ++i) dst[i] = static_cast<uint8_t>(ch(src[i], 2, 3) << 5 | ch(src[i], 1, 3) << 2 | ch(src[i], 0, 2));
+        return;
+    }
+    if (f == abi::PipeFmt::kB8G8R8Unorm) {
+        for (uint32_t i = 0; i < n; ++i, dst += 3) dst[0] = static_cast<uint8_t>(src[i]), dst[1] = static_cast<uint8_t>(src[i] >> 8), dst[2] = static_cast<uint8_t>(src[i] >> 16);
+        return;
+    }
     const bool c565 = f == abi::PipeFmt::kB5G6R5Unorm, c444 = f == abi::PipeFmt::kB4G4R4A4Unorm;
     const uint32_t bits[4] = {c444 ? 4u : 5u, c565 ? 6u : c444 ? 4u : 5u, c444 ? 4u : 5u, c565 ? 0u : c444 ? 4u : 1u}; // B, G, R, A
     for (uint32_t i = 0; i < n; ++i, dst += 2) {

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/access.h"
 #include "common/open_files.h"
 #include "common/pci_client.h"
 #include "common/ring_client.h"
@@ -536,6 +537,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         if (!dev.ready) {
             reply_status = abi::kErrNoEnt;
+        } else if (!usr::may_request(ring, msg)) {
+            reply_status = abi::kErrPerm;
         } else if (ch && ch->err < 0) {
             if (op == static_cast<uint32_t>(abi::OpCode::kClose) && use_last_fid &&
                 g_fids.open(ch->fid)) {

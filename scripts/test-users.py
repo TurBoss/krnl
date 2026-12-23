@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# SPDX-License-Identifier: GPL-2.0-only
+"""Test users, file permissions and login of an interactive x86_64 guest with an ext4 disk."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+
+from rivr_console import RivrConsole
+
+TOOLS = "sh cat ls tail chmod id rm mv mkdir ln touch cp stat login su passwd whoami sync readlink env usertest chown chgrp".split()
+# "secret-ann" and "secret-root" by `openssl passwd -6`
+PASSWD = "root:x:0:0:root:/root:/boot/sh\nann:x:1000:100:Ann:/home/ann:/bin/bash\nbob:x:1001:100::/home/bob:/boot/sh\n"
+GROUP = "root:x:0:\nusers:x:100:\naudio:x:17:bob\nproject:x:500:ann,bob\n"
+
+
+def tool(name):
+    return shutil.which(name) or f"/sbin/{name}"
+
+
+def make_disk(work, passwords):
+    root = work / "root"
+    for name in ("bin", "etc", "var/tmp", "home/ann", "home/bob", "project"):
+        (root / name).mkdir(parents=True)
+    for name in TOOLS:
+        shutil.copy(f"build/x86_64/user/ext2_{name}.elf", root / "bin" / name)
+        (root / "bin" / name).chmod(0o755)
+    files = {"etc/passwd": (PASSWD, 0o644), "etc/group": (GROUP, 0o644), "etc/motd": ("hello\n", 0o644),
+             "home/ann/private": ("of ann\n", 0o600), "home/ann/public": ("for all\n", 0o644), "project/plan": ("of the project\n", 0o660), "var/tmp/drop": ("not to be read\n", 0o622)}
+    hashes = {user: subprocess.run(["openssl", "passwd", "-6", word], check=True, capture_output=True, text=True).stdout.strip()
+              for user, word in passwords.items()}
+    files["etc/shadow"] = ("".join(f"{user}:{hashes.get(user, '!')}:20000:0:99999:7:::\n" for user in ("root", "ann", "bob")), 0o600)
+    for name, (text, mode) in files.items():
+        (root / name).write_text(text)
+        (root / name).chmod(mode)
+    disk = work / "disk.img"
+    subprocess.run([tool("mke2fs"), "-q", "-t", "ext4", "-F", "-E", "root_owner=0:0", "-d", root, disk, "32M"], check=True)
+    owners = {"/home/ann": (1000, 100, 0o040755), "/home/ann/private": (1000, 100, 0), "/home/ann/public": (1000, 100, 0),
+              "/home/bob": (1001, 100, 0o040700), "/project": (0, 500, 0o042770), "/project/plan": (70000, 500, 0), "/var/tmp": (0, 0, 0o041777)}
+    commands = []
+    for path in [Path("/")] + [Path("/") / p.relative_to(root) for p in root.rglob("*")]:
+        uid, gid, mode = owners.get(str(path), (0, 0, 0))
+        commands += [f"sif {path} uid {uid}", f"sif {path} gid {gid}"]
+        if mode:
+            commands.append(f"sif {path} mode 0{mode:o}")
+    (work / "owners").write_text("\n".join(commands) + "\n")
+    subprocess.run([tool("debugfs"), "-w", "-f", work / "owners", disk], check=True, capture_output=True)
+    return disk
+
+
+class Guest:
+    def __init__(self, disk, port):
+        args = ["qemu-system-x86_64", "-machine", "pc", "-smp", "2", "-m", "256M", "-display", "none", "-serial", "stdio",
+                "-monitor", "none", "-no-reboot", "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:2323",
+                "-device", "virtio-net-pci,netdev=net0", "-drive", f"file={disk},format=raw,if=none,id=hd0",
+                "-device", "virtio-blk-pci,drive=hd0,disable-modern=on", "-kernel", "build/x86_64-efi/krnl.bzImage",
+                "-append", "root=/dev/blk0 rshd.login"]
+        if os.access("/dev/kvm", os.W_OK):
+            args += ["-accel", "kvm", "-cpu", "host"]
+        self.vm = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.failed = self.passed = 0
+
+    def ready(self):
+        self.console = RivrConsole(self.vm)
+        self.console.command("export PATH=/bin:/boot")
+
+    def run(self, line, timeout=20):
+        out, _ = self.console.command(line, timeout)
+        return out.decode(errors="replace"), self.console.status()
+
+    def check(self, line, ok, expected=""):
+        out, status = self.run(line)
+        good = (status == 0) == ok and expected in out
+        self.passed += good
+        self.failed += not good
+        if not good:
+            print(f"FAIL: {line}\n  expected {'success' if ok else 'failure'} {expected!r}, got status {status}: {out.strip()[-400:]!r}")
+        return out
+
+    def user(self, name, command, ok, expected=""):
+        return self.check(f"su {name} -c '{command}'", ok, expected)
+
+
+class Telnet:
+    def __init__(self, port):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        self.data = b""
+
+    def until(self, text, timeout=15):
+        end = time.monotonic() + timeout
+        while text not in self.data:
+            left = end - time.monotonic()
+            if left <= 0 or not select.select([self.sock], [], [], left)[0]:
+                raise TimeoutError(f"telnet: waiting for {text!r}: {self.data[-600:]!r}")
+            got = self.sock.recv(4096)
+            if not got:
+                raise RuntimeError(f"telnet: closed, waiting for {text!r}: {self.data[-600:]!r}")
+            self.data += re.sub(rb"\xff[\xfb-\xfe].", b"", got)
+        out, _, self.data = self.data.partition(text)
+        return out
+
+    def login(self, user, password):
+        self.until(b"login: ")
+        self.sock.sendall(user.encode() + b"\r")
+        self.until(b"Password: ")
+        self.sock.sendall(password.encode() + b"\r")
+
+
+def test_files(g):
+    g.check("id", True, "uid=0")
+    g.user("ann", "id", True, "uid=1000")
+    g.user("ann", "whoami", True, "ann")
+    g.user("nobody", "id", False)
+    # Reading and writing
+    g.user("ann", "cat /home/ann/private", True, "of ann")
+    g.user("bob", "cat /home/ann/private", False)
+    g.user("bob", "cat /home/ann/public", True, "for all")
+    g.user("bob", "echo x >> /home/ann/public", False)
+    g.user("bob", "cat /etc/shadow", False)
+    g.check("cat /etc/shadow", True, "$6$")
+    g.user("ann", "echo mine > /home/ann/new && cat /home/ann/new", True, "mine")
+    g.user("bob", "echo x > /home/ann/bobs", False)
+    g.user("ann", "ls /home/bob", False)
+    g.user("ann", "cat /home/bob/none", False)
+    g.user("ann", "mkdir /etc/d", False)
+    # The owner changes permissions, others do not.
+    g.user("bob", "usertest chmod 666 /home/ann/public", False)
+    g.user("ann", "usertest chmod 600 /home/ann/public", True)
+    g.user("bob", "cat /home/ann/public", False)
+    g.user("ann", "usertest chmod 644 /etc/passwd", False)
+    # A supplementary group and a directory that passes it on
+    g.user("bob", "cat /project/plan", True, "of the project")
+    g.user("bob", "echo more > /project/bobs", True)
+    g.user("ann", "cat /project/bobs", True, "more")
+    # Links do not lead around the check; the sticky bit
+    g.user("bob", "usertest symlink /home/ann/private /var/tmp/way", True)
+    g.user("bob", "cat /var/tmp/way", False)
+    g.user("ann", "cat /var/tmp/way", True, "of ann")
+    g.user("ann", "rm /var/tmp/way", False)
+    g.user("ann", "echo a > /var/tmp/a", True)
+    g.user("bob", "mv /var/tmp/a /var/tmp/b", False)
+    g.user("bob", "rm -f /var/tmp/way", True)
+    g.user("ann", "mv /var/tmp/a /var/tmp/b", True)
+    # /tmp in memory
+    g.user("ann", "echo a > /tmp/a && usertest chmod 600 /tmp/a", True)
+    g.user("bob", "cat /tmp/a", False)
+    g.user("bob", "rm -f /tmp/a; cat /tmp/a", False)
+    g.check("cat /tmp/a", True, "a")
+    # chown, also of a whole directory
+    g.check("mkdir -p /var/tmp/tree/sub && touch /var/tmp/tree/sub/f && chown -R ann:project /var/tmp/tree", True)
+    g.user("ann", "echo x > /var/tmp/tree/sub/f", True)
+    g.user("ann", "chown bob /var/tmp/tree/sub/f", False)
+    g.user("ann", "chgrp audio /var/tmp/tree/sub/f", False)
+    g.user("ann", "chgrp users /var/tmp/tree/sub/f", True)
+    g.user("ann", "usertest umask 077 /var/tmp/closed", True)
+    # Devices and the system
+    g.user("ann", "usertest /var/tmp/drop /etc/motd", True, "usertest: OK")
+    g.user("ann", "cat /dev/blk0", False)
+    g.user("ann", "echo x > /dev/blk0", False)
+    g.user("ann", "cat /proc/cmdline", False)
+    g.user("ann", "cat /dev/drivers > /dev/null", True)
+    g.user("ann", "echo stop ext2-srv > /proc/svc", False)
+    g.user("ann", "su root -c id", False)
+    g.user("ann", "passwd ann", False)
+
+
+def test_login(g, port):
+    t = Telnet(port)
+    t.login("ann", "wrong")
+    t.until(b"Login incorrect")
+    t.login("nobody", "secret-ann")
+    t.until(b"Login incorrect")
+    t.login("bob", "")  # has no password
+    t.until(b"Login incorrect")
+    t.login("ann", "secret-ann")
+    time.sleep(0.5)
+    t.sock.sendall(b"id; echo at $HOME; cat /etc/shadow; echo done.$((1+1))\r")
+    out = t.until(b"done.2")
+    good = b"uid=1000" in out and b"at /home/ann" in out and b"$6$" not in out and b"secret" not in out
+    g.passed += good
+    g.failed += not good
+    if not good:
+        print(f"FAIL: telnet login: {out!r}")
+    # Another user must not open the terminal, its own user must.
+    pts = re.search(r"\n(\d+)\n", g.run("ls /dev/pts | tail -1")[0])
+    if pts:
+        g.user("bob", f"echo x > /dev/pts/{pts[1]}/slave", False)
+    t.sock.close()
+
+
+def test_passwd(g):
+    g.console.send(b"passwd bob\r")
+    g.console.receive(15, b"New password: ")
+    g.console.send(b"for-bob\r")
+    g.console.receive(15, b"Again: ")
+    g.console.send(b"for-bob\r")
+    g.console.receive()
+    out = g.check("cat /etc/shadow", True, "bob:$6$")
+    salt, digest = re.search(r"bob:\$6\$([^$]+)\$([^:]+):20000", out).groups()
+    want = subprocess.run(["openssl", "passwd", "-6", "-salt", salt, "for-bob"], check=True, capture_output=True, text=True).stdout.strip()
+    good = want == f"$6${salt}${digest}"
+    g.passed += good
+    g.failed += not good
+    if not good:
+        print("FAIL: passwd wrote another hash than openssl")
+
+
+def test_disk(g, disk):
+    """What is on the disk afterwards, by e2fsprogs"""
+    subprocess.run([tool("e2fsck"), "-y", "-E", "journal_only", disk], capture_output=True) # the guest ends without umount
+    def stat(path):
+        out = subprocess.run([tool("debugfs"), "-R", f"stat {path}", disk], capture_output=True, text=True).stdout
+        found = re.search(r"Mode:\s+0*(\d+).*\n(?:Generation.*\n)?User:\s*(\d+)\s+Group:\s*(\d+)", out)
+        return tuple(int(x) for x in found.groups()) if found else out[-300:]
+    for path, want in {"/home/ann/new": (644, 1000, 100), "/home/ann/public": (600, 1000, 100), "/project/bobs": (644, 1001, 500),
+                       "/project/plan": (660, 70000, 500), "/etc/shadow": (600, 0, 0), "/var/tmp/tree/sub": (755, 1000, 500), "/var/tmp/tree/sub/f": (644, 1000, 100), "/var/tmp/b": (644, 1000, 100), "/var/tmp/closed": (700, 1000, 100)}.items():
+        got = stat(path)
+        g.passed += got == want
+        g.failed += got != want
+        if got != want:
+            print(f"FAIL: {path} on the disk: expected {want}, got {got}")
+    check = subprocess.run([tool("e2fsck"), "-fn", disk], capture_output=True, text=True)
+    g.passed += check.returncode == 0
+    g.failed += check.returncode != 0
+    if check.returncode:
+        print(f"FAIL: e2fsck: {check.stdout}")
+
+
+def main():
+    argparse.ArgumentParser(description=__doc__).parse_args()
+    begin = time.monotonic()
+    with tempfile.TemporaryDirectory(dir=Path("tmp").resolve() if Path("tmp").is_dir() else Path("build").resolve()) as work:
+        disk = make_disk(Path(work), {"root": "secret-root", "ann": "secret-ann"})
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        g = Guest(disk, port)
+        try:
+            g.ready()
+            test_files(g)
+            test_login(g, port)
+            test_passwd(g)
+            g.run("sync")
+        finally:
+            g.vm.terminate()
+            g.vm.wait(timeout=10)
+        test_disk(g, disk)
+    print(f"test-users: {g.passed} passed, {g.failed} failed in {time.monotonic() - begin:.0f} s")
+    return g.failed != 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

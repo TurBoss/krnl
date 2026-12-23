@@ -417,6 +417,45 @@ void test_far_coordinates(Chip chip) {
     }
 }
 
+// Permedia 3 levels of detail per pixel beyond the coordinates of clamped axes the unit samples right (seed 1 scene 73 on
+// a base of other random scenes): a trilinear 5-6-5 mipmap on unit 1 alone, minified, its corners far outside the map
+void test_clamp_lod() {
+    open_card(Chip::kPm3);
+    P::TexBinding b;
+    b.tex = make_texture(PipeTexTarget::k2D, 128, 32, PipeFmt::kB5G6R5Unorm, 8, kTexAt);
+    b.samp.min = b.samp.mag = abi::PipeFilter::kLinear, b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kClampToEdge;
+    for (const abi::PipeMipFilter m : {abi::PipeMipFilter::kLinear, abi::PipeMipFilter::kNearest}) {
+        g_where = std::string("Permedia 3, levels beyond clamped coordinates, mip filter ") + std::to_string(static_cast<uint32_t>(m));
+        b.samp.mip = m;
+        auto f = std::make_unique<P::Fixed>();
+        std::unique_ptr<P::State> st(new_state(*f));
+        *f = {};
+        st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->tex[1][1] = b;
+        f->unit[1].flags = abi::kPipeEnvEnable;
+        plain_env(f->unit[1].env), f->unit[1].env.op_rgb = f->unit[1].env.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
+        // about 2^4.5 texels of level 0 per pixel, beyond -8 and 8 map units on both axes
+        constexpr float kSize = 160, kLo[2] = {-14.0f, -12.0f}, kHi[2] = {13.0f, 15.0f};
+        std::vector<float> data;
+        for (const int k : {0, 1, 2, 2, 1, 3}) {
+            const fb::tnl::Vertex v = {k & 1 ? kSize : 0, k >> 1 ? kSize : 0, 0, 1.0f, ~0u, 0xff000000u};
+            const float tc[2][4] = {{0, 0, 0, 1}, {k & 1 ? kHi[0] : kLo[0], k >> 1 ? kHi[1] : kLo[1], 0, 1}};
+            const size_t at = data.size();
+            data.resize(at + 14), memcpy(&data[at], &v, sizeof(v)), memcpy(&data[at + 6], tc, sizeof(tc));
+        }
+        fb::tnl::Batch tri;
+        tri.data = data.data(), tri.verts = 6, tri.stride = 14, tri.units = 2;
+        g_notes.clear();
+        check(dev()->draw_tris(dev(), *st, tri), "%s: draw", g_where.c_str());
+        on_reference(*st, nullptr, &tri);
+        g_rig.finish();
+        const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
+        uint32_t bad = 0, at = 0;
+        for (uint32_t i = 0; i < kW * kH; ++i)
+            if (distance(PipeFmt::kB8G8R8A8Unorm, hw[i], sw[i]) > 5) ++bad, at = i;
+        check(bad <= 12 && g_notes.empty(), "%s: %u pixels differ, card %08x software %08x at %u, %u", g_where.c_str(), bad, hw[at], sw[at], at % kW, at / kW);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -427,6 +466,7 @@ int main(int argc, char** argv) {
     for (const Chip chip : {Chip::kPm2, Chip::kPm3}) {
         test_display(chip), test_notes(chip), test_lod(chip), test_far_coordinates(chip);
         if (chip == Chip::kPm2) test_pm2_alpha(rounds / 3);
+        if (chip == Chip::kPm3) test_clamp_lod();
         open_card(chip);
         test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
     }

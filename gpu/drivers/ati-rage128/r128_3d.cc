@@ -471,7 +471,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
 
 uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u; // the CPU reads vertices
-    if (tex_format(f)) c |= abi::kFmtCapFilter;
+    if (tex_format(f)) c |= abi::kFmtCapFilter | (pipe::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
     if (dst_format(f)) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
     return depth_cpp(f) ? c | abi::kFmtCapRender : c;
 }

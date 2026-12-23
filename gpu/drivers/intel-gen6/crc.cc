@@ -11,8 +11,8 @@ namespace {
 
 constexpr uint32_t kFramesUs = 100000;
 
-uint32_t done_reg(const Device& d) { return d.hsw() ? reg::kErrInt : reg::kDeIir; }
-uint32_t done_bit(const Device& d) { return 4u << (d.hsw() ? 3 : 8) * (d.disp.pipe / reg::kPipeStride); }
+uint32_t done_reg(const Device& d) { return d.gen7() ? reg::kErrInt : reg::kDeIir; }
+uint32_t done_bit(const Device& d) { return 4u << (d.gen7() ? 3 : 8) * (d.disp.pipe / reg::kPipeStride); }
 
 // A frame ended since the last call; its sums stay until the next one ends.
 bool frame_done(const Device& d) {
@@ -36,7 +36,7 @@ bool crc_set(Device& d, uint32_t source) {
         d.rmw(reg::kDeImr, done_bit(d), 0);
     }
     d.wr(done_reg(d), done_bit(d));
-    d.wr(ctl, reg::kCrcEnable | (source == 2 ? 2u << (d.hsw() ? 29 : 28) : 0u));
+    d.wr(ctl, reg::kCrcEnable | (source == 2 ? 2u << (d.gen7() ? 29 : 28) : 0u));
     d.disp.crc = frame_done(d); // the first sums are wrong, as i915 found
     if (!d.disp.crc) d.wr(ctl, 0);
     return d.disp.crc;
@@ -48,7 +48,7 @@ bool crc_read(const Device& d, Crc& c) {
         if (!d.disp.crc || !frame_done(d)) return false;
         c.frame = d.rd(d.disp.pipe + reg::kFrameCount);
         for (uint32_t i = 0; i < (d.snb() ? 3u : 1u); ++i)
-            c.sum[i] = d.rd(d.disp.pipe + (d.hsw() ? reg::kCrcHsw : reg::kCrcSnb) + i * 4);
+            c.sum[i] = d.rd(d.disp.pipe + (d.gen7() ? reg::kCrcGen7 : reg::kCrcSnb) + i * 4);
     } while (d.rd(done_reg(d)) & done_bit(d));
     return true;
 }

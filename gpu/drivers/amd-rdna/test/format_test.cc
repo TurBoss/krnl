@@ -21,6 +21,10 @@ void formats() {
     assert(f->cb == 10 && f->number == 0 && f->swap == 0 && f->sel == 0xfac);
     f = format_info(F::kB8G8R8A8Unorm);
     assert(f && f->swap == 1 && f->sel == 0xf2e);
+    // X8B8G8R8: bytes X, B, G, R; red from W (7), green Z (6), blue Y (5), alpha one (1); not a colour target
+    f = format_info(F::kX8B8G8R8Unorm);
+    assert(f && img_format(Isa::kGfx103, *f) == 56 && img_format(Isa::kGfx11, *f) == 42 && f->cb == 0 && f->sel == (7u | 6u << 3 | 5u << 6 | 1u << 9));
+    assert(!format_info(F::kB8G8R8Unorm) && !format_info(F::kB2G3R3Unorm));
     f = format_info(F::kR32G32B32A32Float);
     assert(f && img_format(Isa::kGfx103, *f) == 77 && img_format(Isa::kGfx11, *f) == 63 && f->cb == 14 && f->number == 7);
     f = format_info(F::kB5G6R5Unorm);

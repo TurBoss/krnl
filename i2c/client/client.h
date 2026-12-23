@@ -21,6 +21,59 @@ public:
         if (fd_ >= 0) (void)usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd_), 0, 0, 0, 60));
         fd_ = -1;
     }
+    // Open /dev/i2c/<index> directly and optionally return its I2cAdapterInfo.
+    bool open_index(uint32_t index, abi::I2cAdapterInfo* info_out = nullptr) {
+        char path[32];
+        path[usr::append_uint(path, usr::append_str(path, 0, "/dev/i2c/"), index)] = '\0';
+        close();
+        fd_ = usr::p9_open(ring_, path, abi::kOpenRead | abi::kOpenWrite);
+        if (fd_ < 0) return false;
+        if (!info_out) return true;
+        abi::I2cReq q{};
+        q.op = static_cast<uint16_t>(abi::I2cReqOp::kInfo);
+        if (call(q, nullptr, 0, info_out, sizeof(*info_out)) != static_cast<int32_t>(sizeof(*info_out))) {
+            close();
+            return false;
+        }
+        return true;
+    }
+    // Combined raw I2C transaction (I2cReqOp::kXfer). Returns total bytes read or negative error.
+    int32_t xfer(const abi::I2cMsg* msgs, uint8_t nmsgs, const uint8_t* tx, uint16_t tx_len,
+                 uint8_t* rx, uint16_t rx_cap, uint16_t flags = 0) {
+        if (fd_ < 0 || !msgs || nmsgs == 0 || nmsgs > abi::kI2cXferMaxMsgs) return abi::kErrInval;
+        const size_t msg_bytes = static_cast<size_t>(nmsgs) * sizeof(abi::I2cMsg);
+        const size_t total = sizeof(abi::I2cReq) + msg_bytes + tx_len;
+        if (total > abi::kI2cIoMax || rx_cap > abi::kI2cIoMax - sizeof(abi::I2cResp)) return abi::kErrInval;
+        uint8_t buf[abi::kI2cIoMax];
+        abi::I2cReq q{};
+        q.op = static_cast<uint16_t>(abi::I2cReqOp::kXfer);
+        q.flags = flags;
+        q.addr = msgs[0].addr;
+        q.nmsgs = nmsgs;
+        q.len = tx_len;
+        __builtin_memcpy(buf, &q, sizeof(q));
+        __builtin_memcpy(buf + sizeof(q), msgs, msg_bytes);
+        if (tx_len && tx) __builtin_memcpy(buf + sizeof(q) + msg_bytes, tx, tx_len);
+        // Write request in chunks <= 512 bytes if needed; i2c-srv reassembles until req_total() bytes arrive.
+        size_t sent = 0;
+        while (sent < total) {
+            const size_t chunk = (total - sent > 512u) ? 512u : (total - sent);
+            abi::Sqe s = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd_),
+                                       reinterpret_cast<uintptr_t>(buf + sent), static_cast<uint32_t>(chunk), 0, 61);
+            s.flags = abi::kSqeFlagWaitReply;
+            const int32_t r = usr::call_service(ring_, s);
+            if (r < 0) return r;
+            sent += chunk;
+        }
+        abi::I2cResp h{};
+        const int32_t got = page_.read(fd_, 0, true, static_cast<uint32_t>(sizeof(h) + rx_cap));
+        if (got < static_cast<int32_t>(sizeof(h))) return got < 0 ? got : static_cast<int32_t>(abi::kErrIo);
+        __builtin_memcpy(&h, page_.data(), sizeof(h));
+        if (h.status < 0) return h.status;
+        if (h.len > rx_cap || h.len + sizeof(h) > static_cast<size_t>(got)) return abi::kErrIo;
+        if (h.len && rx) __builtin_memcpy(rx, page_.data() + sizeof(h), h.len);
+        return h.len;
+    }
     // The bus with this driver and register base.
     bool open(const char* driver, uint16_t base) {
         for (uint32_t i = 0;; ++i) {

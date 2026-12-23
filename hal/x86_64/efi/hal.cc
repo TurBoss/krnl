@@ -4,6 +4,15 @@
 
 #include "hal/hal.h"
 #include "abi/vdso.h"
+#include "hw/i8042.h"
+#include "hw/i8254.h"
+#include "hw/i8259.h"
+#include "hw/linux_boot.h"
+#include "hw/mc146818.h"
+#include "hw/multiboot.h"
+#include "hw/pci_config.h"
+#include "hw/uart16550.h"
+#include "hw/x86_regs.h"
 #include "../../common/acpi.h"
 #include "../../common/x86_pci.h"
 #include "../../common/x86_vga.h"
@@ -144,11 +153,7 @@ void each_efi_range(F&& f) {
         f(*reinterpret_cast<EfiMemoryDescriptor*>(g_efi_mmap_buf + off));
 }
 
-constexpr uint16_t kCom1 = 0x3F8;
-constexpr uint16_t kPic1Cmd = 0x20, kPic1Data = 0x21;
-constexpr uint16_t kPic2Cmd = 0xA0, kPic2Data = 0xA1;
-constexpr uint16_t kPitCh0 = 0x40, kPitCmd = 0x43;
-constexpr uint64_t kPitBaseHz = 1'193'182ULL;
+using namespace hw;
 
 constexpr uint64_t kUserVirtBase = 0x0000001000000000ULL; // PML4[0], PDPT[64] (64 GiB)
 constexpr size_t   kUserPdptFirst = 64;
@@ -238,7 +243,7 @@ bool irq_enable(hal::IrqId irq) {
     if (irq < 8) {
         outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) & ~(1u << irq)));
     } else {
-        outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) & ~(1u << 2)));
+        outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) & ~(1u << kPicCascadeIrq)));
         outb(kPic2Data, static_cast<uint8_t>(inb(kPic2Data) & ~(1u << (irq - 8))));
     }
     return true;
@@ -277,18 +282,18 @@ void serial_init() {
             return;
         }
     }
-    outb(kCom1 + 7, 0xA5);
-    g_has_com1 = (inb(kCom1 + 7) == 0xA5);
+    outb(kCom1 + kUartScr, 0xA5);
+    g_has_com1 = (inb(kCom1 + kUartScr) == 0xA5);
     if (!g_has_com1) return;
-    outb(kCom1 + 1, 0x00); outb(kCom1 + 3, 0x80);
-    outb(kCom1 + 0, 0x01); outb(kCom1 + 1, 0x00);
-    outb(kCom1 + 3, 0x03); outb(kCom1 + 2, 0xC7); outb(kCom1 + 4, 0x0B);
+    outb(kCom1 + kUartIer, 0); outb(kCom1 + kUartLcr, kUartLcrDlab);
+    outb(kCom1 + kUartDll, 1); outb(kCom1 + kUartDlm, 0);
+    outb(kCom1 + kUartLcr, kUartLcr8); outb(kCom1 + kUartFcr, kUartFcrStart); outb(kCom1 + kUartMcr, kUartMcrStart);
 }
 
 void serial_putc_raw(char c) {
     if (!g_has_com1) return;
     for (uint32_t spin = 0; spin < 100000u; ++spin) {
-        if ((inb(kCom1 + 5) & 0x20) != 0) break;
+        if ((inb(kCom1 + kUartLsr) & kUartLsrThre) != 0) break;
     }
     outb(kCom1, static_cast<uint8_t>(c));
 }
@@ -392,11 +397,11 @@ void init_cpu_record(Cpu& c, uint32_t id, uint32_t hw_id) {
     // Pre-initialize the allowed I/O bitmap once and toggle iomap_base in O(1).
     c.tss.iomap[8192] = 0xFFu;
     auto deny = [&](uint16_t port) { c.tss.iomap[port >> 3] |= static_cast<uint8_t>(1u << (port & 7u)); };
-    for (uint16_t p = 0x20; p <= 0x21; ++p) deny(p);
-    for (uint16_t p = 0x40; p <= 0x43; ++p) deny(p);
-    for (uint16_t p = 0x70; p <= 0x71; ++p) deny(p);
-    for (uint16_t p = 0xA0; p <= 0xA1; ++p) deny(p);
-    for (uint16_t p = 0xCF8; p <= 0xCFF; ++p) deny(p);
+    for (uint16_t p = kPic1Cmd; p <= kPic1Data; ++p) deny(p);
+    for (uint16_t p = kPitCh0; p <= kPitCmd; ++p) deny(p);
+    for (uint16_t p = kCmosIndex; p <= kCmosData; ++p) deny(p);
+    for (uint16_t p = kPic2Cmd; p <= kPic2Data; ++p) deny(p);
+    for (uint16_t p = kPciConfigAddr; p <= kPciConfigEnd; ++p) deny(p);
     c.tss.iomap_base = static_cast<uint16_t>(sizeof(Tss64));
 
     c.gdt[1] = 0x00AF9A000000FFFFULL;
@@ -496,7 +501,7 @@ void init_paging() {
 
     // Cache IA32_EFER.NXE once instead of running rdmsr on every aspace_map_page.
     uint32_t efer_lo = 0, efer_hi = 0;
-    asm volatile("rdmsr" : "=a"(efer_lo), "=d"(efer_hi) : "c"(0xC0000080u));
+    asm volatile("rdmsr" : "=a"(efer_lo), "=d"(efer_hi) : "c"(hw::kMsrEfer));
     g_nxe_enabled = (efer_lo & (1u << 11)) != 0;
 
     // Probe CPUID.01H for PCID (ECX[17]) and CPUID.80000001H for 1 GiB pages (EDX[26]).
@@ -925,14 +930,14 @@ void init_idt_and_pic() {
     g_idt_ptr.base = reinterpret_cast<uint64_t>(&g_idt[0]);
     asm volatile("lidt %0" : : "m"(g_idt_ptr));
 
-    outb(kPic1Cmd, 0x11); io_wait();
-    outb(kPic2Cmd, 0x11); io_wait();
+    outb(kPic1Cmd, kPicIcw1 | kPicIcw1Icw4); io_wait();
+    outb(kPic2Cmd, kPicIcw1 | kPicIcw1Icw4); io_wait();
     outb(kPic1Data, 0x20); io_wait();
     outb(kPic2Data, 0x28); io_wait();
-    outb(kPic1Data, 0x04); io_wait();
-    outb(kPic2Data, 0x02); io_wait();
-    outb(kPic1Data, 0x01); io_wait();
-    outb(kPic2Data, 0x01); io_wait();
+    outb(kPic1Data, 1u << kPicCascadeIrq); io_wait();
+    outb(kPic2Data, kPicCascadeIrq); io_wait();
+    outb(kPic1Data, kPicIcw4X86); io_wait();
+    outb(kPic2Data, kPicIcw4X86); io_wait();
     outb(kPic1Data, 0xFE);
     outb(kPic2Data, 0xFF);
 }
@@ -948,8 +953,8 @@ inline void wrmsr(uint32_t msr, uint64_t val) {
 }
 
 void init_cpu_gs(Cpu& c) {
-    wrmsr(0xC0000101u, reinterpret_cast<uint64_t>(&c)); // IA32_GS_BASE (kernel active in Ring 0)
-    wrmsr(0xC0000102u, 0ULL);                           // IA32_KERNEL_GS_BASE (user GS = 0)
+    wrmsr(hw::kMsrGsBase, reinterpret_cast<uint64_t>(&c)); // IA32_GS_BASE (kernel active in Ring 0)
+    wrmsr(hw::kMsrKernelGsBase, 0ULL);                     // IA32_KERNEL_GS_BASE (user GS = 0)
 }
 
 // IA32_PAT: power-on layout (WB, WT, UC-, UC) x2 with entry 1 changed to WC; same value on every CPU.
@@ -957,20 +962,20 @@ void init_pat() {
     uint32_t eax = 1, ebx = 0, ecx = 0, edx = 0;
     asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
     if ((edx & (1u << 16)) == 0) return;
-    wrmsr(0x277u, 0x0007040600070106ULL);
+    wrmsr(hw::kMsrPat, 0x0007040600070106ULL);
     asm volatile("wbinvd" ::: "memory");
     g_pat_wc = true;
 }
 
 void init_syscall_msrs() {
     // Enable IA32_EFER.SCE (bit 0) for x86_64 syscall/sysret.
-    wrmsr(0xC0000080u, rdmsr(0xC0000080u) | 1ULL);
+    wrmsr(hw::kMsrEfer, rdmsr(hw::kMsrEfer) | 1ULL);
     // IA32_STAR: syscall CS=0x08 (SS=0x10), sysretq CS=0x13+16=0x23 (SS=0x13+8=0x1B).
-    wrmsr(0xC0000081u, (0x0013ULL << 48) | (0x0008ULL << 32));
+    wrmsr(hw::kMsrStar, (0x0013ULL << 48) | (0x0008ULL << 32));
     // IA32_LSTAR: 64-bit syscall entry point.
-    wrmsr(0xC0000082u, reinterpret_cast<uint64_t>(&hal_syscall_entry));
+    wrmsr(hw::kMsrLstar, reinterpret_cast<uint64_t>(&hal_syscall_entry));
     // IA32_FMASK: no interrupt or single-step trap before the stack is switched, and no other flags of the program.
-    wrmsr(0xC0000084u, 0x00047700ULL); // TF IF DF IOPL NT AC
+    wrmsr(hw::kMsrSfmask, 0x00047700ULL); // TF IF DF IOPL NT AC
 }
 
 // CPUs a machine without MADT reports through CPUID.
@@ -1092,21 +1097,19 @@ void calibrate_tsc() {
     }
 
     // 2. Fallback: calibrate TSC against PIT channel 2 one-shot countdown (11932 ticks = 10 ms).
-    constexpr uint16_t kPitCh2 = 0x42;
-    constexpr uint16_t kPort61 = 0x61;
     constexpr uint16_t kCalTicks = 11932;
-    const uint8_t p61 = static_cast<uint8_t>((inb(kPort61) & 0xFCu) | 0x01u); // gate2=1, speaker=0
-    outb(kPort61, static_cast<uint8_t>(p61 & ~0x01u)); // gate2=0
-    outb(kPitCmd, 0xB0u);                              // ch2, lobyte/hibyte, mode 0 (one-shot)
+    const uint8_t p61 = static_cast<uint8_t>((inb(kPort61) & ~(kPort61Gate2 | kPort61Speaker)) | kPort61Gate2);
+    outb(kPort61, static_cast<uint8_t>(p61 & ~kPort61Gate2));
+    outb(kPitCmd, pit_channel(2) | kPitLowHigh | kPitOneShot);
     outb(kPitCh2, static_cast<uint8_t>(kCalTicks & 0xFFu));
     outb(kPitCh2, static_cast<uint8_t>((kCalTicks >> 8) & 0xFFu));
     outb(kPort61, p61);                                // gate2=1 starts countdown
     const uint64_t t0 = rdtsc64();
     for (uint32_t spin = 0; spin < 50000000u; ++spin) {
-        if ((inb(kPort61) & 0x20u) != 0) break;        // OUT2 goes high when count reaches 0
+        if ((inb(kPort61) & kPort61Out2) != 0) break; // OUT2 goes high when count reaches 0
     }
     const uint64_t t1 = rdtsc64();
-    outb(kPort61, static_cast<uint8_t>(p61 & ~0x01u));
+    outb(kPort61, static_cast<uint8_t>(p61 & ~kPort61Gate2));
     const uint64_t dt = (t1 > t0) ? (t1 - t0) : 0ULL;
     if (dt >= 1000ULL) {
         g_tsc_base = t1;
@@ -1144,14 +1147,14 @@ void timer_set_next(uint64_t deadline_ticks) {
         pit_delta = static_cast<uint32_t>(delta > 65535ULL ? 65535ULL : delta);
     }
     g_pit_armed_delta = pit_delta;
-    outb(kPitCmd, 0x30);
+    outb(kPitCmd, pit_channel(0) | kPitLowHigh | kPitOneShot);
     outb(kPitCh0, static_cast<uint8_t>(pit_delta & 0xFFu));
     outb(kPitCh0, static_cast<uint8_t>((pit_delta >> 8) & 0xFFu));
 }
 
 // Channel 0 counts down once more and then stays quiet, whatever the firmware left running.
 void pit_stop() {
-    outb(kPitCmd, 0x30);
+    outb(kPitCmd, pit_channel(0) | kPitLowHigh | kPitOneShot);
     outb(kPitCh0, 0);
     outb(kPitCh0, 0);
 }
@@ -1165,7 +1168,7 @@ kern::SpinLock g_alarm_lock;
 hal::x86::IdleAlarm g_alarm;
 
 void pit_alarm(uint32_t count) {
-    outb(kPitCmd, 0x30);
+    outb(kPitCmd, pit_channel(0) | kPitLowHigh | kPitOneShot);
     outb(kPitCh0, static_cast<uint8_t>(count));
     outb(kPitCh0, static_cast<uint8_t>(count >> 8));
 }
@@ -1216,7 +1219,8 @@ alignas(4096) uint8_t  g_iommu_devtab[hal::x86::AmdIommu::kDevTabBytes];
 alignas(4096) uint8_t  g_iommu_cmd[4096];
 alignas(4096) uint8_t  g_iommu_evt[4096];
 alignas(64)   uint64_t g_iommu_comp = 0;
-alignas(4096) uint8_t  g_svm_iopm[12288];
+alignas(4096) uint8_t  g_svm_iopm[hal::x86::AmdSvm::kIopmBytes];
+alignas(4096) uint8_t  g_svm_msrpm[hal::x86::AmdSvm::kMsrpmBytes];
 hal::x86::AmdIommu     g_amd_iommu;
 hal::x86::AmdSvm       g_amd_svm;
 hal::x86::IntelVmx     g_intel_vmx;
@@ -1263,7 +1267,7 @@ bool vm_query_op(abi::VmCaps* out) {
     if (g_amd_svm.available) {
         out->backend = abi::kVmBackendAmdSvm;
         out->caps = abi::kVmCapRealMode | abi::kVmCapProtected32 | abi::kVmCapLong64 |
-                    abi::kVmCapCpuid | abi::kVmCapMsr;
+                    abi::kVmCapCpuid | abi::kVmCapMsr | abi::kVmCapIrqInject;
         if (g_amd_svm.npt_available) out->caps |= abi::kVmCapNestedPaging;
         out->revision = g_amd_svm.svm_rev;
         out->max_vcpus = g_amd_svm.max_asid;
@@ -1272,7 +1276,7 @@ bool vm_query_op(abi::VmCaps* out) {
         out->backend = abi::kVmBackendIntelVtx;
         // Real mode is native with Unrestricted Guest, or transparently via guest-VM86 on pre-Westmere VT-x.
         out->caps = abi::kVmCapRealMode | abi::kVmCapProtected32 | abi::kVmCapLong64 |
-                    abi::kVmCapCpuid | abi::kVmCapMsr;
+                    abi::kVmCapCpuid | abi::kVmCapMsr | abi::kVmCapIrqInject;
         if (g_intel_vmx.ept_available) out->caps |= abi::kVmCapNestedPaging;
         out->revision = g_intel_vmx.vmcs_rev;
         out->max_vcpus = static_cast<uint32_t>(hal::x86::IntelVmx::kMaxVms);
@@ -1284,10 +1288,20 @@ bool vm_query_op(abi::VmCaps* out) {
     return true;
 }
 
+void ctx_store(hal::TaskContext* ctx);
+void ctx_load(const hal::TaskContext* ctx);
+void fpu_save(uint8_t* area);
+void fpu_restore(const uint8_t* area);
+extern uint8_t g_zero_fxsave[];
+
 int32_t vm_create_op() {
-    if (g_amd_svm.available) return g_amd_svm.create_vm();
-    if (g_intel_vmx.available) return g_intel_vmx.create_vm();
-    return -1;
+    const int32_t id = g_amd_svm.available ? g_amd_svm.create_vm() : g_intel_vmx.available ? g_intel_vmx.create_vm() : -1;
+    if (id < 1) return id;
+    const uint64_t fpu = g_amd_svm.available ? g_amd_svm.vms[id - 1].fpu_pa : g_intel_vmx.vms[id - 1].fpu_pa;
+    static_assert(sizeof(hal::TaskContext::fpu) <= 4096);
+    memset(reinterpret_cast<void*>(fpu), 0, 4096);
+    memcpy(reinterpret_cast<void*>(fpu), g_zero_fxsave, 512);
+    return id;
 }
 
 void vm_destroy_op(int32_t vm_id) {
@@ -1341,15 +1355,19 @@ bool vm_set_regs_op(int32_t vm_id, const abi::VmRegs& in) {
     return false;
 }
 
-bool vm_run_op(int32_t vm_id, abi::VmExit* out) {
-    if (g_amd_svm.available) {
-        Cpu& me = this_cpu();
-        return g_amd_svm.run(vm_id, reinterpret_cast<uint64_t>(&me.svm_host_vmcb[0]), out);
-    }
-    if (g_intel_vmx.available) {
-        return g_intel_vmx.run(vm_id, out);
-    }
-    return false;
+bool vm_run_op(int32_t vm_id, abi::VmRun* run) {
+    const size_t i = static_cast<size_t>(vm_id - 1);
+    Cpu& me = this_cpu();
+    uint64_t fpu = 0;
+    if (g_amd_svm.available && i < g_amd_svm.kMaxVms) fpu = g_amd_svm.vms[i].fpu_pa;
+    else if (g_intel_vmx.available && i < g_intel_vmx.kMaxVms) fpu = g_intel_vmx.vms[i].fpu_pa;
+    if (fpu == 0) return false;
+    ctx_store(me.ctx);
+    fpu_restore(reinterpret_cast<const uint8_t*>(fpu));
+    const bool ok = g_amd_svm.available ? g_amd_svm.run(vm_id, me.id, reinterpret_cast<uint64_t>(&me.svm_host_vmcb[0]), run) : g_intel_vmx.run(vm_id, me.id, run);
+    fpu_save(reinterpret_cast<uint8_t*>(fpu));
+    ctx_load(me.ctx);
+    return ok;
 }
 
 bool vm_attach_pci_op(int32_t vm_id, uint16_t bdf) {
@@ -1373,7 +1391,7 @@ void register_callbacks(const hal::KernelCallbacks* callbacks) {
                          g_iommu_devtab, g_iommu_cmd, g_iommu_evt, &g_iommu_comp,
                          callbacks->alloc_pt_page, callbacks->free_pt_page);
     }
-    g_amd_svm.init(g_svm_iopm, reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]),
+    g_amd_svm.init(g_svm_iopm, g_svm_msrpm, reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]),
                    callbacks->alloc_pt_page, callbacks->free_pt_page);
     if (!g_amd_svm.available) {
         g_intel_vmx.init(reinterpret_cast<uint64_t>(&g_cpu[0].svm_hsave[0]),
@@ -1491,32 +1509,35 @@ void task_grant_io(hal::TaskContext* /*ctx*/) {
     }
 }
 
+void fpu_save(uint8_t* area) {
+    if (g_xsave_mask) {
+        asm volatile("xsave64 %0" : "=m"(*area) : "a"(static_cast<uint32_t>(g_xsave_mask)), "d"(static_cast<uint32_t>(g_xsave_mask >> 32)) : "memory");
+    } else {
+        asm volatile("fxsave64 %0" : "=m"(*area) :: "memory");
+    }
+}
+
+void fpu_restore(const uint8_t* area) {
+    if (g_xsave_mask) {
+        asm volatile("xrstor64 %0" : : "m"(*area), "a"(static_cast<uint32_t>(g_xsave_mask)), "d"(static_cast<uint32_t>(g_xsave_mask >> 32)) : "memory");
+    } else {
+        asm volatile("fxrstor64 %0" : : "m"(*area) : "memory");
+    }
+}
+
 void ctx_store(hal::TaskContext* ctx) {
     if (!ctx || this_cpu().ctx != ctx) return;
-    if (g_xsave_mask) {
-        if (!ctx->fpu_valid) {
-            for (size_t i = 512; i < 576; ++i) ctx->fpu[i] = 0;
-        }
-        const uint32_t lo = static_cast<uint32_t>(g_xsave_mask);
-        const uint32_t hi = static_cast<uint32_t>(g_xsave_mask >> 32);
-        asm volatile("xsave64 %0" : "=m"(*ctx->fpu) : "a"(lo), "d"(hi) : "memory");
-    } else {
-        asm volatile("fxsave64 %0" : "=m"(*ctx->fpu) :: "memory");
+    if (g_xsave_mask && !ctx->fpu_valid) {
+        for (size_t i = 512; i < 576; ++i) ctx->fpu[i] = 0;
     }
+    fpu_save(ctx->fpu);
     ctx->fpu_valid = 1;
 }
 
 void ctx_load(const hal::TaskContext* ctx) {
     if (!ctx || this_cpu().ctx != ctx) return;
-    const uint8_t* src = ctx->fpu_valid ? ctx->fpu : g_zero_fxsave;
-    if (g_xsave_mask) {
-        const uint32_t lo = static_cast<uint32_t>(g_xsave_mask);
-        const uint32_t hi = static_cast<uint32_t>(g_xsave_mask >> 32);
-        asm volatile("xrstor64 %0" : : "m"(*src), "a"(lo), "d"(hi) : "memory");
-    } else {
-        asm volatile("fxrstor64 %0" : : "m"(*src) : "memory");
-    }
-    wrmsr(0xC0000100u, ctx->tls); // IA32_FS_BASE
+    fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fxsave);
+    wrmsr(hw::kMsrFsBase, ctx->tls); // IA32_FS_BASE
 }
 
 void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) {
@@ -1632,7 +1653,7 @@ const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     *reinterpret_cast<volatile uint64_t*>(0x8F18) = reinterpret_cast<uint64_t>(entry);
     // Mask IA32_EFER to writable bits only (SCE|LME|NXE = 0x901); writing read-only LMA (bit 10)
     // before CR0.PG=1 causes #GP -> triple fault on real AMD64 hardware!
-    *reinterpret_cast<volatile uint32_t*>(0x8F20) = static_cast<uint32_t>(rdmsr(0xC0000080u) & 0x00000901u);
+    *reinterpret_cast<volatile uint32_t*>(0x8F20) = static_cast<uint32_t>(rdmsr(hw::kMsrEfer) & 0x00000901u);
 
     auto* tmp_gdt = reinterpret_cast<volatile uint64_t*>(0x8F28);
     tmp_gdt[0] = 0x0000000000000000ULL; // null
@@ -1806,9 +1827,9 @@ bool idle_state_add(const hal::IdleStateSpec& spec) {
     outb(0xCF9, 0x06);
     // 2. 8042 PS/2 keyboard controller CPU reset pulse
     for (int i = 0; i < 10000; ++i) {
-        if ((inb(0x64) & 0x02u) == 0u) break;
+        if ((inb(kPs2Stat) & kPs2StatInFull) == 0u) break;
     }
-    outb(0x64, 0xFE);
+    outb(kPs2Cmd, kPs2CmdReset);
     // 3. Fallback: triple-fault via null IDT
     struct { uint16_t lim; uint64_t base; } __attribute__((packed)) null_idtr{0, 0};
     asm volatile("lidt %0; int3" : : "m"(null_idtr));
@@ -2054,11 +2075,7 @@ void take_boot_services_memory() {
 
 // Save usable ranges before HAL and kernel allocations, including the range occupied by
 // a bzImage. Reusing the allocator's remaining ranges would leak RAM on every reboot.
-struct [[gnu::packed]] RamEntry {
-    uint64_t base, size;
-    uint32_t type;
-};
-RamEntry g_boot_ram[128];
+hw::E820Entry g_boot_ram[hw::kBpE820Max];
 uint32_t g_boot_ram_count = 0;
 bool g_boot_ram_full = false;
 
@@ -2076,8 +2093,8 @@ void remember_ram(uint64_t base, uint64_t end) {
         g_boot_ram[i] = g_boot_ram[--g_boot_ram_count];
         i = 0;
     }
-    if (g_boot_ram_count == 128) g_boot_ram_full = true;
-    else g_boot_ram[g_boot_ram_count++] = {base, end - base, 1u};
+    if (g_boot_ram_count == hw::kBpE820Max) g_boot_ram_full = true;
+    else g_boot_ram[g_boot_ram_count++] = {base, end - base, hw::kE820Ram};
 }
 
 void remember_efi_ram() {
@@ -2130,30 +2147,30 @@ bool kexec(uint32_t entry, hal::PhysAddr scratch, bool execute) {
     auto* trampoline = reinterpret_cast<uint8_t*>(scratch);
     auto* bp = trampoline + 4096u;
     memcpy(trampoline, hal_reboot_start, length);
-    memset(bp, 0, 4096);
+    memset(bp, 0, hw::kBootParamsSize);
     auto store = [bp](size_t offset, auto value) { memcpy(bp + offset, &value, sizeof(value)); };
-    store(0x70, g_acpi.rsdp);
-    store(0x228, static_cast<uint32_t>(scratch + 8192u));
+    store(hw::kBpRsdp, g_acpi.rsdp);
+    store(hw::kHdrCmdline, static_cast<uint32_t>(scratch + 8192u));
     memcpy(bp + 4096, g_cmdline, sizeof(g_cmdline));
-    bp[0x1e8] = static_cast<uint8_t>(g_boot_ram_count);
-    memcpy(bp + 0x2d0, g_boot_ram, g_boot_ram_count * sizeof(RamEntry));
+    bp[hw::kBpE820Count] = static_cast<uint8_t>(g_boot_ram_count);
+    memcpy(bp + hw::kBpE820, g_boot_ram, g_boot_ram_count * sizeof(hw::E820Entry));
     if (g_gop_fb_phys && g_gop_fb_bpp == 32u && g_gop_fb_pitch <= 65535u &&
         g_gop_fb_w <= 65535u && g_gop_fb_h <= 65535u) {
-        bp[0x0f] = 0x70;
-        store(0x12, static_cast<uint16_t>(g_gop_fb_w));
-        store(0x14, static_cast<uint16_t>(g_gop_fb_h));
-        store(0x16, uint16_t{32});
-        store(0x18, static_cast<uint32_t>(g_gop_fb_phys));
-        store(0x24, static_cast<uint16_t>(g_gop_fb_pitch));
-        store(0x36, uint32_t{2});
-        store(0x3a, static_cast<uint32_t>(g_gop_fb_phys >> 32));
+        bp[hw::kBpVideoType] = hw::kVideoEfi;
+        store(hw::kBpLfbWidth, static_cast<uint16_t>(g_gop_fb_w));
+        store(hw::kBpLfbHeight, static_cast<uint16_t>(g_gop_fb_h));
+        store(hw::kBpLfbDepth, uint16_t{32});
+        store(hw::kBpLfbBase, static_cast<uint32_t>(g_gop_fb_phys));
+        store(hw::kBpLfbPitch, static_cast<uint16_t>(g_gop_fb_pitch));
+        store(hw::kBpLfbCaps, hw::kLfbCap64Bit);
+        store(hw::kBpLfbBaseHigh, static_cast<uint32_t>(g_gop_fb_phys >> 32));
     }
 
     asm volatile("cli" ::: "memory");
     if (!stop_firmware_dma()) reboot();
     stop_vmx_for_kexec();
-    outb(0x21, 0xff);
-    outb(0xa1, 0xff);
+    outb(kPic1Data, 0xFF);
+    outb(kPic2Data, 0xFF);
     if (g_ioapic.active())
         for (uint32_t irq = 0; irq < hal::x86::g_msi_first_irq; ++irq) g_ioapic.mask(irq);
     if (g_lapic.active()) {
@@ -2238,13 +2255,8 @@ uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
     if (offset >= 0x1000u) return 0xFFFFFFFFu;
     if (volatile uint32_t* r = ecam_reg(bus, slot, func, offset)) return *r;
     if (offset >= 0x100u) return 0xFFFFFFFFu;
-    const uint32_t addr = (1u << 31) |
-                          (static_cast<uint32_t>(bus) << 16) |
-                          (static_cast<uint32_t>(slot) << 11) |
-                          (static_cast<uint32_t>(func) << 8) |
-                          (offset & 0xFCu);
-    outl(0xCF8, addr);
-    return inl(0xCFC);
+    outl(kPciConfigAddr, pci_config_addr(bus, slot, func, offset));
+    return inl(kPciConfigData);
 }
 
 void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val) {
@@ -2254,13 +2266,8 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint3
         return;
     }
     if (offset >= 0x100u) return;
-    const uint32_t addr = (1u << 31) |
-                          (static_cast<uint32_t>(bus) << 16) |
-                          (static_cast<uint32_t>(slot) << 11) |
-                          (static_cast<uint32_t>(func) << 8) |
-                          (offset & 0xFCu);
-    outl(0xCF8, addr);
-    outl(0xCFC, val);
+    outl(kPciConfigAddr, pci_config_addr(bus, slot, func, offset));
+    outl(kPciConfigData, val);
 }
 
 // The 8259A only has the ISA interrupts, and the firmware has set their modes.
@@ -2543,7 +2550,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     if (frame->vector == 0x20) {
         g_pit_ticks += g_pit_armed_delta;
         if (g_ioapic.active()) g_lapic.eoi();
-        else outb(kPic1Cmd, 0x20);
+        else outb(kPic1Cmd, kPicEoi);
         if (g_atom_probe) atom_alarm_irq();
         if ((g_clock_from_pit || !g_lapic_timer.active()) && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && me.task) *frame = *me.task;
@@ -2560,9 +2567,9 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
                 outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) | (1u << irq)));
             } else {
                 outb(kPic2Data, static_cast<uint8_t>(inb(kPic2Data) | (1u << (irq - 8))));
-                outb(kPic2Cmd, 0x20);
+                outb(kPic2Cmd, kPicEoi);
             }
-            outb(kPic1Cmd, 0x20);
+            outb(kPic1Cmd, kPicEoi);
         }
         if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
         if (from_user && me.task) *frame = *me.task;
@@ -2662,7 +2669,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     if (!g_hpet.active) calibrate_tsc();
     g_clock_from_pit = !g_hpet.active && g_pit_per_tsc_fp32 == 0;
     init_idt_and_pic();
-    const uint64_t apic_base = rdmsr(0x1Bu) & 0x000FFFFFFFFFF000ULL; // IA32_APIC_BASE
+    const uint64_t apic_base = rdmsr(hw::kMsrApicBase) & 0x000FFFFFFFFFF000ULL; // IA32_APIC_BASE
     g_lapic.init_boot(apic_base, !g_acpi.x2apic_opt_out && !hal::cmdline_has(g_cmdline, "nox2apic"));
     g_clock.set_publish_hook(vdso_publish_clock);
     const bool tsc = g_hpet.active && hal::x86::use_cycles(g_clock, hal::x86::native_source(), g_cmdline);
@@ -2732,7 +2739,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .kexec = kexec,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = []() -> uint64_t {
-            return hal::mc146818_unix_secs([](uint8_t reg) -> uint8_t { outb(0x70, reg); return inb(0x71); });
+            return hal::mc146818_unix_secs([](uint8_t reg) -> uint8_t { outb(kCmosIndex, reg); return inb(kCmosData); });
         },
         .pci_route_irq = pci_route_irq,
         .irq_of_line = irq_of_line,
@@ -2941,7 +2948,7 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
     g_mem.clear();
     uint64_t rsdp_pa = 0ULL;
 
-    if (mb_magic == 0x2BADB002u && mb_info_pa != 0u) {
+    if (mb_magic == hw::kMultibootEax && mb_info_pa != 0u) {
         // Real-mode bzimage_setup.S handoff: Multiboot1 info at mb_info_pa
         const auto* mb = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(mb_info_pa));
         auto rd16 = [](const uint8_t* p, size_t off) -> uint16_t {
@@ -2952,12 +2959,12 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
                    (static_cast<uint32_t>(p[off + 2]) << 16) | (static_cast<uint32_t>(p[off + 3]) << 24);
         };
         const uint32_t flags = rd32(mb, 0x00);
-        if ((flags & (1u << 2)) != 0u && rd32(mb, 0x10) != 0u) {
-            (void)set_cmdline(reinterpret_cast<const char*>(static_cast<uintptr_t>(rd32(mb, 0x10))), sizeof(g_cmdline));
+        if ((flags & hw::kMultibootCmdline) != 0u && rd32(mb, offsetof(hw::MultibootInfo, cmdline)) != 0u) {
+            (void)set_cmdline(reinterpret_cast<const char*>(static_cast<uintptr_t>(rd32(mb, offsetof(hw::MultibootInfo, cmdline)))), sizeof(g_cmdline));
         }
-        if ((flags & (1u << 6)) != 0u) {
-            const uint32_t mmap_len  = rd32(mb, 0x2C);
-            const uint32_t mmap_addr = rd32(mb, 0x30);
+        if ((flags & hw::kMultibootMmap) != 0u) {
+            const uint32_t mmap_len  = rd32(mb, offsetof(hw::MultibootInfo, mmap_length));
+            const uint32_t mmap_addr = rd32(mb, offsetof(hw::MultibootInfo, mmap_addr));
             uint32_t off = 0;
             while (off + 24u <= mmap_len) {
                 const auto* e = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(mmap_addr + off));
@@ -2965,12 +2972,12 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
                 const uint64_t base = static_cast<uint64_t>(rd32(e, 4)) | (static_cast<uint64_t>(rd32(e, 8)) << 32);
                 const uint64_t size = static_cast<uint64_t>(rd32(e, 12)) | (static_cast<uint64_t>(rd32(e, 16)) << 32);
                 const uint32_t type = rd32(e, 20);
-                if (type == 1u) add_usable(base, size);
+                if (type == hw::kE820Ram) add_usable(base, size);
                 off += (esz >= 20u) ? (esz + 4u) : 24u;
             }
         }
-        if ((flags & (1u << 11)) != 0u) {
-            const uint32_t vbe_pa = rd32(mb, 0x4C);
+        if ((flags & hw::kMultibootVbe) != 0u) {
+            const uint32_t vbe_pa = rd32(mb, offsetof(hw::MultibootInfo, vbe_mode_info));
             if (vbe_pa != 0u) {
                 const auto* vbe = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(vbe_pa));
                 const uint32_t pitch = rd16(vbe, 0x10);
@@ -3002,20 +3009,20 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
             return static_cast<uint64_t>(rd32(off)) | (static_cast<uint64_t>(rd32(off + 4)) << 32);
         };
 
-        // setup_header cmd_line_ptr (0x228) with the 64-bit ext_cmd_line_ptr high half (0x0C8).
-        const uint64_t cmd_pa = rd32(0x228) | (static_cast<uint64_t>(rd32(0x0C8)) << 32);
+        // setup_header cmd_line_ptr with the high half in ext_cmd_line_ptr.
+        const uint64_t cmd_pa = rd32(hw::kHdrCmdline) | (static_cast<uint64_t>(rd32(hw::kBpExtCmdline)) << 32);
         if (cmd_pa != 0u) {
             (void)set_cmdline(reinterpret_cast<const char*>(static_cast<uintptr_t>(cmd_pa)), sizeof(g_cmdline));
         }
 
-        const uint8_t is_vga = bp[0x0F];
-        if (is_vga == 0x23u || is_vga == 0x70u) {
-            const uint32_t w = rd16(0x12);
-            const uint32_t h = rd16(0x14);
-            const uint32_t bpp = rd16(0x16);
-            const uint32_t pitch = rd16(0x24);
-            const uint64_t fb_lo = rd32(0x18);
-            const uint64_t fb_hi = (rd32(0x36) & 2u) ? static_cast<uint64_t>(rd32(0x3A)) : 0ULL;
+        const uint8_t is_vga = bp[hw::kBpVideoType];
+        if (is_vga == hw::kVideoVesa || is_vga == hw::kVideoEfi) {
+            const uint32_t w = rd16(hw::kBpLfbWidth);
+            const uint32_t h = rd16(hw::kBpLfbHeight);
+            const uint32_t bpp = rd16(hw::kBpLfbDepth);
+            const uint32_t pitch = rd16(hw::kBpLfbPitch);
+            const uint64_t fb_lo = rd32(hw::kBpLfbBase);
+            const uint64_t fb_hi = (rd32(hw::kBpLfbCaps) & hw::kLfbCap64Bit) ? static_cast<uint64_t>(rd32(hw::kBpLfbBaseHigh)) : 0ULL;
             const uint64_t fb_pa = fb_lo | (fb_hi << 32);
             if (fb_pa != 0ULL && w > 0u && h > 0u && bpp == 32u && pitch >= w * 4u) {
                 g_gop_fb_phys  = fb_pa;
@@ -3026,14 +3033,14 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
             }
         }
 
-        const uint32_t e820_n = bp[0x1E8];
-        const uint32_t max_n = (e820_n < 128u) ? e820_n : 128u;
-        rsdp_pa = rd64(0x070);
+        const uint32_t e820_n = bp[hw::kBpE820Count];
+        const uint32_t max_n = (e820_n < hw::kBpE820Max) ? e820_n : hw::kBpE820Max;
+        rsdp_pa = rd64(hw::kBpRsdp);
         // MemMap can grow into the former scratch area. Read the whole table first.
-        RamEntry ranges[128];
-        memcpy(ranges, bp + 0x2d0, max_n * sizeof(RamEntry));
+        hw::E820Entry ranges[hw::kBpE820Max];
+        memcpy(ranges, bp + hw::kBpE820, max_n * sizeof(hw::E820Entry));
         for (uint32_t i = 0; i < max_n; ++i)
-            if (ranges[i].type == 1u) add_usable(ranges[i].base, ranges[i].size);
+            if (ranges[i].type == hw::kE820Ram) add_usable(ranges[i].base, ranges[i].size);
     }
 
     if (rsdp_pa == 0ULL) rsdp_pa = hal::acpi_find_rsdp_bios();
@@ -3044,5 +3051,5 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
         add_usable(kern_end, (0x08000000ULL > kern_end) ? (0x08000000ULL - kern_end) : 0x04000000ULL);
     }
 
-    boot_common("bzimage", static_cast<hal::PhysAddr>(mb_magic == 0x2BADB002u ? mb_info_pa : boot_params_pa));
+    boot_common("bzimage", static_cast<hal::PhysAddr>(mb_magic == hw::kMultibootEax ? mb_info_pa : boot_params_pa));
 }

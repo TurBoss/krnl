@@ -172,16 +172,17 @@ struct Card {
         const uint32_t sw = 16u << (tc & 7), sh = 16u << (tc >> 4 & 7), fmt = tc >> 8 & 15;
         i = tc & R::kTcClampU ? std::clamp(i, 0, static_cast<int>(sw) - 1) : i & static_cast<int>(sw - 1);
         j = tc & R::kTcClampV ? std::clamp(j, 0, static_cast<int>(sh) - 1) : j & static_cast<int>(sh - 1);
-        const uint32_t bx = base & 0x1fe0, by = (base >> 20) << 4, cpp = fmt == R::kTf8888 ? 4 : 2;
+        const uint32_t bx = base & 0x1fe0, by = (base >> 20) << 4, cpp = fmt == R::kTf8888 ? 4 : fmt == R::kTf332 ? 1 : 2;
         if (bx + sw * cpp > pitch()) fail("texture of %u bytes at x %u beyond the pitch", sw * cpp, bx);
         const uint64_t a = uint64_t{by + j} * pitch() + bx + i * cpp;
-        const uint32_t v = at(a) | at(a + 1) << 8 | (cpp == 4 ? at(a + 2) << 16 | uint32_t{at(a + 3)} << 24 : 0u);
-        auto ex = [](uint32_t x, int bits) { return bits == 4 ? x * 17 : bits == 5 ? (x << 3 | x >> 2) : bits == 6 ? (x << 2 | x >> 4) : x ? 255u : 0u; };
+        const uint32_t v = at(a) | (cpp > 1 ? at(a + 1) << 8 : 0u) | (cpp == 4 ? at(a + 2) << 16 | uint32_t{at(a + 3)} << 24 : 0u);
+        auto ex = [](uint32_t x, int bits) { return bits == 2 ? x * 0x55 : bits == 3 ? (x << 5 | x << 2 | x >> 1) : bits == 4 ? x * 17 : bits == 5 ? (x << 3 | x >> 2) : bits == 6 ? (x << 2 | x >> 4) : x ? 255u : 0u; };
         switch (fmt) {
         case R::kTf565: return {{ex(v >> 11, 5), ex(v >> 5 & 63, 6), ex(v & 31, 5), 255}};
         case R::kTf1555: return {{ex(v >> 10 & 31, 5), ex(v >> 5 & 31, 5), ex(v & 31, 5), ex(v >> 15, 1)}};
         case R::kTf4444: return {{ex(v >> 8 & 15, 4), ex(v >> 4 & 15, 4), ex(v & 15, 4), ex(v >> 12, 4)}};
         case R::kTf8888: return {{v >> 16 & 255, v >> 8 & 255, v & 255, v >> 24}};
+        case R::kTf332: return {{ex(v >> 5, 3), ex(v >> 2 & 7, 3), ex(v & 3, 2), 255}};
         default: return fail("texture format %u", fmt), Texel{};
         }
     }

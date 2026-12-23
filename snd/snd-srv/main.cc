@@ -135,38 +135,38 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         cards[i].apply_format(ring);
         char pcm_path[32] = "/dev/snd/pcmC0D0p";
         pcm_path[13] = static_cast<char>('0' + i);
-        cards[i].ep_pcm = usr::ring_call(ring, usr::make_sqe(
+        cards[i].ep_pcm = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
             abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(pcm_path), 17, 0,
-            static_cast<uint64_t>(240 + i)));
+            static_cast<uint64_t>(240 + i)), 0660, abi::kGidAudio));
         if (probed[i]->read_pcm) {
             char cap_path[32] = "/dev/snd/pcmC0D0c";
             cap_path[13] = static_cast<char>('0' + i);
-            cards[i].ep_cap = usr::ring_call(ring, usr::make_sqe(
+            cards[i].ep_cap = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
                 abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(cap_path), 17, probed[i]->stop_capture ? abi::kServeOpenNotify : 0u,
-                static_cast<uint64_t>(260 + i)));
+                static_cast<uint64_t>(260 + i)), 0660, abi::kGidAudio));
         }
     }
     for (size_t i = 0; i < card_count; ++i) {
         char ctl_path[32] = "/dev/snd/controlC0";
         ctl_path[17] = static_cast<char>('0' + i);
-        cards[i].ep_ctl = usr::ring_call(ring, usr::make_sqe(
+        cards[i].ep_ctl = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
             abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(ctl_path), 18, 0,
-            static_cast<uint64_t>(248 + i)));
+            static_cast<uint64_t>(248 + i)), 0660, abi::kGidAudio));
     }
     static constexpr char kSeqPath[] = "/dev/snd/seq";
-    const int32_t ep_seq = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kSeqPath), sizeof(kSeqPath) - 1, 0, 255));
+    const int32_t ep_seq = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kSeqPath), sizeof(kSeqPath) - 1, 0, 255), 0660, abi::kGidAudio));
     int32_t ep_opl3 = -1;
     if (opl3) {
         static constexpr char kOpl3Path[] = "/dev/snd/opl3";
-        ep_opl3 = usr::ring_call(ring, usr::make_sqe(
-            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kOpl3Path), sizeof(kOpl3Path) - 1, 0, 258));
+        ep_opl3 = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kOpl3Path), sizeof(kOpl3Path) - 1, 0, 258), 0660, abi::kGidAudio));
     }
     int32_t ep_midi = -1;
     if (midi) {
         static constexpr char kMidiPath[] = "/dev/snd/midi";
-        ep_midi = usr::ring_call(ring, usr::make_sqe(
-            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMidiPath), sizeof(kMidiPath) - 1, 0, 259));
+        ep_midi = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMidiPath), sizeof(kMidiPath) - 1, 0, 259), 0660, abi::kGidAudio));
     }
 
     size_t seq_card = 0;

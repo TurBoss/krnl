@@ -74,7 +74,7 @@ uint32_t tex_pitch_300(uint32_t pitch) {
 bool Layout::init(Gen g, PipeFmt fmt, uint32_t w, uint32_t h, uint32_t n) {
     cpp = pipe::fmt_info(fmt).bytes, levels = n;
     const uint32_t max = g == Gen::k6326 ? k6TexLevels : kTexMaxLog2 + 1;
-    if (!w || !h || !n || n > max || !pow2(w) || !pow2(h) || (cpp != 2 && cpp != 4)) return false;
+    if (!w || !h || !n || n > max || !pow2(w) || !pow2(h) || (cpp != 1 && cpp != 2 && cpp != 4)) return false;
     off[0] = 0;
     for (uint32_t l = 0; l < n; ++l) {
         const uint32_t lw = fm::max(w >> l, 1u), lh = fm::max(h >> l, 1u);
@@ -91,6 +91,8 @@ uint32_t texel_format(Gen g, PipeFmt fmt) {
     case PipeFmt::kB5G6R5Unorm: return old ? 0x51 : 0x61;
     case PipeFmt::kB5G5R5A1Unorm: return old ? 0x52 : 0x62;
     case PipeFmt::kB4G4R4A4Unorm: return old ? 0x53 : 0x63;
+    // 6326 TTXFM RGB332 (datasheet 8A38h); UNVERIFIED on the 300: Mesa sis_reg.h:749 TEXEL_RGB_332_8, sis_texstate.c:58
+    case PipeFmt::kB2G3R3Unorm: return old ? 0x40 : 0x50;
     default: return 0;
     }
 }
@@ -279,7 +281,7 @@ bool same_stencil(const pipe::Stencil& a, const pipe::Stencil& b) {
 
 bool swizzled(const pipe::Texture& t) {
     for (uint32_t i = 0; i < 4; ++i)
-        if (t.swizzle[i] != abi::kPipeSwzR + i && !(i == 3 && t.fmt == PipeFmt::kB5G6R5Unorm && t.swizzle[i] == abi::kPipeSwz1)) return true;
+        if (t.swizzle[i] != abi::kPipeSwzR + i && !(i == 3 && !tex_alpha(t.fmt) && t.swizzle[i] == abi::kPipeSwz1)) return true;
     return false;
 }
 
@@ -403,7 +405,7 @@ bool build_300(SisDev* d, const pipe::State& st, Draw300& c, bool& none) {
         if (swizzled(t)) note(dev, "texture swizzle");
         const uint32_t s = c.stages++;
         Stage300 env;
-        if (!env_300(f.unit[u].env, u, s, s == 0, t.fmt != PipeFmt::kB5G6R5Unorm, env)) note(dev, "texture environment");
+        if (!env_300(f.unit[u].env, u, s, s == 0, tex_alpha(t.fmt), env)) note(dev, "texture environment");
         c.alpha_one |= env.alpha_one;
         const uint32_t env_color = pack_constant(f.unit[u].env.constant);
         if (env.factor) {
@@ -512,7 +514,7 @@ bool build_6326(SisDev* d, const pipe::State& st, Draw6326& c, bool& none) {
         if (swizzled(t)) note(dev, "texture swizzle");
         if (sm.lod_bias != 0.0f && lv.count > 1) note(dev, "texture level of detail bias");
         Tex6326& x = c.tex;
-        if (!env_6326(f.unit[u].env, u, t.fmt != PipeFmt::kB5G6R5Unorm, x.blend, c.alpha_one)) note(dev, "texture environment");
+        if (!env_6326(f.unit[u].env, u, tex_alpha(t.fmt), x.blend, c.alpha_one)) note(dev, "texture environment");
         x.levels = lv.count;
         uint32_t wrap = 0;
         bool edge = false, border = false;
@@ -537,7 +539,7 @@ bool build_6326(SisDev* d, const pipe::State& st, Draw6326& c, bool& none) {
         const uint32_t min = lv.count > 1 ? (sm.mip == abi::PipeMipFilter::kLinear ? (lin ? 5u : 3u) : (lin ? 4u : 2u)) : (lin ? 1u : 0u);
         x.set = fmt << 24 | wrap | (lv.count - 1) << 8 | (sm.mag == abi::PipeFilter::kLinear ? k6TsMagLinear : 0u) | min;
         x.size = lv.log2w << 28 | lv.log2h << 24;
-        x.border = pack_constant(sm.border) | (t.fmt == PipeFmt::kB5G6R5Unorm ? 0xff000000u : 0u); // RGB: alpha 1
+        x.border = pack_constant(sm.border) | (tex_alpha(t.fmt) ? 0u : 0xff000000u); // RGB: alpha 1
         for (uint32_t i = 0; i < k6TexLevels; ++i) {
             const uint32_t lvl = lv.base + (i < lv.count ? i : lv.count - 1);
             x.addr[i] = static_cast<uint32_t>(t.mem.vram) + l.off[lvl];

@@ -8,6 +8,7 @@
 #include "abi/vdso.h"
 #include "hal/fdt.h"
 #include "hal/hal.h"
+#include "hw/uart16550.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/cmdline.h"
@@ -221,9 +222,6 @@ SbiRet sbi_call(uint32_t eid, uint32_t fid, uint32_t a0 = 0, uint32_t a1 = 0,
 }
 
 // 16550 UART console
-constexpr uint32_t kUartThr = 0u;
-constexpr uint32_t kUartLsr = 5u;
-constexpr uint32_t kLsrThre = 0x20u;
 
 uint32_t uart_read(uint32_t reg) {
     const uintptr_t at = phys_ptr(g_hw.uart_base + (reg << g_hw.uart_shift));
@@ -239,8 +237,8 @@ void uart_write(uint32_t reg, uint8_t val) {
 
 void console_putc(char c) {
     if (c == '\n') console_putc('\r');
-    for (uint32_t i = 0; i < 1000000u && (uart_read(kUartLsr) & kLsrThre) == 0; ++i) {}
-    uart_write(kUartThr, static_cast<uint8_t>(c));
+    for (uint32_t i = 0; i < 1000000u && (uart_read(hw::kUartLsr) & hw::kUartLsrThre) == 0; ++i) {}
+    uart_write(hw::kUartThr, static_cast<uint8_t>(c));
 }
 
 void console_write(const char* s, size_t n) {

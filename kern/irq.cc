@@ -391,14 +391,24 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 return abi::kErrPerm;
             }
             {
+                if (sqe.handle > 0xFFFFu || sqe.op_flags > 0xFFFFu) return abi::kErrInval;
                 auto set_ids = [&](Task& th) {
-                    th.uid = static_cast<uint16_t>(sqe.handle & 0xFFFFu);
-                    th.gid = static_cast<uint16_t>(sqe.op_flags & 0xFFFFu);
+                    th.uid = static_cast<uint16_t>(sqe.handle);
+                    th.gid = static_cast<uint16_t>(sqe.op_flags);
+                    if (th.uid != 0) th.caps &= kCapSpawn | kCapBind;
                 };
                 set_ids(process_of(t));
                 for_threads(process_of(t), set_ids);
             }
             return abi::kErrOk;
+        }
+        case abi::OpCode::kGroups:
+            return handle_groups(t, sqe);
+        case abi::OpCode::kUmask: {
+            Task& p = process_of(t);
+            const uint16_t old = p.umask;
+            if (sqe.handle != 0xFFFFFFFFu) p.umask = static_cast<uint16_t>(sqe.handle & 0777u);
+            return old;
         }
         case abi::OpCode::kAlarm: {
             if (sqe.op_flags == 0) {

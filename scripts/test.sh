@@ -143,7 +143,7 @@ test_arch() {
         '\[sh\] cow_fork OK \(faults=[2-9][0-9]* exit=0\)' \
         '\[sh\] sig_handler OK \(usr1=OK alrm=OK ign=OK exit=0\)' \
         '\[sh\] sh_script OK \(var=hello-rc-ok chain=OK if=OK for=abc rc=/ext2/tmp/rc\)' \
-        '\[sh\] multiuser_svc OK \(login=guest/root svc_start=OK svc_stop=OK\)' \
+        '\[sh\] multiuser_svc OK \(uid_perm=OK svc_start=OK svc_stop=OK\)' \
         '\[sh\] nc_stream OK \(rx=NC-OK:part1-part2-END exit=0\)' \
         '\[sh\] mmap_shared OK \(shared_fork=OK boot_elf=OK fs_mmap=OK\)' \
         '\[sh\] socketpair OK \(duplex=OK shm_pass=OK hup=OK exit=0\)' \
@@ -228,6 +228,12 @@ test_arch() {
                 exit 1
             fi
         done
+    fi
+
+    if [[ $arch == x86 ]] && ! grep -Fq '[vmtest] vm86 PASS' <<<"${out}"; then
+        echo "FAIL (${arch}): the VM86 guest did not run"
+        grep -F '[vmtest]' <<<"${out}" || true
+        exit 1
     fi
 
     if [[ "${arch}" == "riscv64" || "${arch}" == "riscv32" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then

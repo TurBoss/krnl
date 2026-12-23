@@ -517,6 +517,7 @@ void verite_pipe_caps(FbDev*, abi::PipeCaps& c) {
 uint32_t verite_pipe_fmt_caps(FbDev*, PipeFmt f) {
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u; // the CPU reads vertices
     if (dst_format(f)) c |= abi::kFmtCapFilter | abi::kFmtCapRender | abi::kFmtCapBlend;
+    if (dst_format(f) && pipe::fmt_texture_by_caps(f)) c |= abi::kFmtCapTexture; // V2200 SrcFmt 1: 3-3-2
     return f == PipeFmt::kZ16Unorm ? c | abi::kFmtCapRender : c;
 }
 

@@ -110,6 +110,7 @@ uint32_t texel_format(PipeFmt fmt) {
     case PipeFmt::kB5G6R5Unorm: return kTf565;
     case PipeFmt::kB4G4R4A4Unorm: return kTf4444;
     case PipeFmt::kB5G5R5A1Unorm: return kTf1555;
+    case PipeFmt::kB2G3R3Unorm: return kTf332; // 8 bpt 0332, 3D_CTRL P8 clear (manual 5-75)
     default: return 0;
     }
 }
@@ -537,7 +538,7 @@ void i128_pipe_caps(FbDev*, abi::PipeCaps& c) {
 uint32_t i128_pipe_fmt_caps(FbDev*, PipeFmt f) {
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u; // the CPU reads vertices
     uint32_t dsize, cpp;
-    if (texel_format(f)) c |= abi::kFmtCapFilter;
+    if (texel_format(f)) c |= abi::kFmtCapFilter | (pipe::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
     if (target_format(f, dsize, cpp)) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
     return f == PipeFmt::kZ16Unorm || f == PipeFmt::kZ24UnormS8Uint ? c | abi::kFmtCapRender : c;
 }

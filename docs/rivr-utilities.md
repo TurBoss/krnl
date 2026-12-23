@@ -35,7 +35,7 @@ cat "$TMPDIR/afile"
 rm "$TMPDIR/afile"
 ```
 
-The RAM-backed `tmpfs-srv` exposes only `/tmp/note` for mount, cross-core I/O and recovery tests. Creating other files under `/tmp` fails. The shell prints the destination and an error if output redirection fails. Run `echo $?` immediately afterwards to see the exit status.
+`/tmp` is in memory, takes at most half of it, and is empty after a reboot. The shell prints the destination and an error if output redirection fails. Run `echo $?` immediately afterwards to see the exit status.
 
 ## Additional utilities
 
@@ -47,7 +47,7 @@ The RAM-backed `tmpfs-srv` exposes only `/tmp/note` for mount, cross-core I/O an
 | `rsync` | Synchronize files locally, through a remote shell (`rsync -e ssh SRC host:DEST`, also as its server) and with an rsync daemon (`rsync://host/module/path`), protocols 30 and 31. The runtime cannot preserve arbitrary timestamps with `-t`, so add `-c` to skip unchanged files on a later run. |
 | `shred`, `strip`, `zip` | Overwrite file contents, strip ELF files and create ZIP archives. |
 | `mkswap` | Write a swap header to a file. Activating swap requires VM support. |
-| `truncate` | Resize regular files on ext2. Growth reads as zeros. The stat format limits sizes to 268,435,455 bytes and filesystem limits can be lower. Partial shrink of ext4 extents is unsupported. |
+| `truncate` | Resize regular files on ext2. Growth reads as zeros. The stat format limits sizes to 268,435,455 bytes and filesystem limits can be lower. |
 | `ntpdate` | Query an IPv4 NTP server or set the guest clock. Use `-q` or `-d` for read-only queries, `-p` for a custom UDP port and `-t` for the timeout in seconds. The guest real-time clock has whole-second resolution. |
 | `uptime` | Read uptime and one-, five- and fifteen-minute runnable task averages. The kernel samples every five seconds. |
 | `time`, `timeout` | Measure elapsed time and combined child CPU time, or signal a command after a deadline. The scheduler counts 10 ms ticks and has no user/system split. |
@@ -75,7 +75,6 @@ Each open of `/net/udp/datagram` allocates a socket from the UDP connection tabl
 
 | Commands | Work needed |
 | --- | --- |
-| `chgrp`, `chown` | Implement permission checks, persist UID and GID in the filesystem servers and return them from stat. Replace Rivr's no-op ownership calls, including the no-follow variant. |
 | `mknod` | Support special inode types and device numbers in the filesystem and route opens to the correct service. Implement the runtime call. |
 | `chroot`, `pivot_root`, `switch_root` | Add per-namespace root changes, root-relative path resolution and mount moves. Expose those operations and executable replacement to Rivr. |
 | `losetup`, `swapon` | Provide file-backed loop devices with attach, status and detach operations. For swap, add VM backing-store management, paging and an activation interface. |

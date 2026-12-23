@@ -71,6 +71,34 @@ bool start_iface(UsbHcd* hcd, HidIface* h) {
     if (boot) (void)request(hcd, h->ep, 0x21u, kReqHidSetProtocol, own ? 1u : 0u);
     (void)request(hcd, h->ep, 0x21u, kReqHidSetIdle, 0u);
 
+    // Switch Precision Touchpads from legacy mouse emulation into full multitouch mode.
+    if (h->input.touchpad()) {
+        auto send_feature = [&](uint8_t rid, const uint8_t* pay, size_t pay_len) -> bool {
+            uint8_t pkt[65]{};
+            size_t total = pay_len;
+            if (h->input.map().numbered && rid != 0u) {
+                if (1u + pay_len > sizeof(pkt)) return false;
+                pkt[0] = rid;
+                __builtin_memcpy(pkt + 1, pay, pay_len);
+                total = 1u + pay_len;
+            } else {
+                if (pay_len > sizeof(pkt)) return false;
+                __builtin_memcpy(pkt, pay, pay_len);
+            }
+            const uint16_t val = static_cast<uint16_t>((3u << 8) | rid); // 3 = Feature report
+            return request(hcd, h->ep, 0x21u, kReqHidSetReport, val, pkt, static_cast<uint16_t>(total)) >= 0;
+        };
+        uint8_t rid = 0;
+        uint8_t pay[64]{};
+        size_t pay_len = 0;
+        if (h->input.ptp_mode_report(&rid, pay, sizeof(pay), &pay_len) && send_feature(rid, pay, pay_len)) {
+            h->input.set_touchpad_active(true);
+            if (h->input.ptp_selective_report(&rid, pay, sizeof(pay), &pay_len)) {
+                (void)send_feature(rid, pay, pay_len);
+            }
+        }
+    }
+
     UsbPipe& p = h->pipe;
     usb_pipe_endpoint(&p, client_device(hcd), h->ep.ep_num, true, h->ep.max_pkt);
     p.is_intr  = true;

@@ -27,7 +27,7 @@ struct AhciPrdtEntry {
 };
 
 constexpr uint32_t kLinkEvents = (1u << 16) | (1u << 26); // PxSERR.DIAG.N and X
-constexpr size_t kAhciMaxPrdt = 16;
+constexpr size_t kAhciMaxPrdt = 64; // 256 KiB of single pages, the largest request of a client
 
 struct AhciCmdTable {
     uint8_t cfis[64];
@@ -67,7 +67,7 @@ inline void a_w32(uintptr_t addr, uint32_t v) {
 // DMA page layout inside 8 KiB contiguous allocation:
 //   0x0000..0x03FF: Command List (1 KiB, 1024-byte aligned)
 //   0x0400..0x04FF: Received FIS (256 B, 256-byte aligned)
-//   0x0800..0x08FF: Command Table 0 (256 B, 128-byte aligned)
+//   0x0800..0x0C7F: Command Table 0 (128-byte aligned)
 //   0x1000..0x1FFF: 4 KiB bounce buffer for non-direct sector I/O
 constexpr uint32_t kClbOff    = 0x0000;
 constexpr uint32_t kFbOff     = 0x0400;
@@ -245,7 +245,7 @@ bool ahci_exec_sg(AhciDev* d, abi::IoRing& ring, bool is_write, uint64_t sector,
     uint32_t total_bytes = 0;
     for (size_t i = 0; i < seg_count; ++i) {
         if (segs[i].phys_addr == 0 || segs[i].byte_len == 0 || segs[i].byte_len > 4194304u) return false;
-        if (total_bytes > 131072u - segs[i].byte_len) return false;
+        if (total_bytes > 0xFFFFu * 512u - segs[i].byte_len) return false;
         total_bytes += segs[i].byte_len;
     }
     if (total_bytes == 0 || (total_bytes & 511u) != 0) return false;

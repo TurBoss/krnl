@@ -193,6 +193,108 @@ bool remote_login_configured(abi::IoRing& ring) {
     return !disabled;
 }
 
+bool file_exists(abi::IoRing& ring, const char* path) {
+    const int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
+    if (fd < 0) return false;
+    usr::close(ring, fd);
+    return true;
+}
+
+int32_t spawn_elf_daemon(abi::IoRing& ring, const char* path, uint32_t caps,
+                         const char* const* argv, size_t argc) {
+    usr::Vec<char> elf;
+    if (!usr::read_all(ring, path, elf) || elf.size() < 52u) return -1;
+    // read_all appends a synthetic NUL byte; strip it for the exact ELF size.
+    const size_t elf_len = elf.size() - 1u;
+    usr::Vec<char> args;
+    for (size_t i = 0; i < argc; ++i) {
+        const size_t n = usr::cstr_len(argv[i]);
+        if (!args.append(argv[i], n + 1u)) return -1;
+    }
+    abi::Sqe sq = usr::make_sqe(abi::OpCode::kSpawn, caps,
+                                reinterpret_cast<uintptr_t>(elf.data()),
+                                static_cast<uint32_t>(elf_len),
+                                abi::kSpawnElfBuf | abi::kSpawnArgv | abi::kSpawnServer, 10);
+    sq.aux[0] = reinterpret_cast<uintptr_t>(args.data());
+    sq.aux[1] = static_cast<uint64_t>(args.size());
+    return usr::ring_call(ring, sq);
+}
+
+int32_t start_sshd(abi::IoRing& ring, bool ext2_is_root) {
+    char cmdline[256]{};
+    const int32_t cfd = usr::p9_open(ring, "/proc/cmdline", abi::kOpenRead);
+    int32_t cn = 0;
+    if (cfd >= 0) {
+        cn = usr::p9_read(ring, cfd, cmdline, sizeof(cmdline) - 1);
+        usr::close(ring, cfd);
+    }
+
+    char port[16] = "22";
+    char pass[64] = "test";
+    bool force_login = false;
+    for (int32_t i = 0; i < cn; ++i) {
+        if (i != 0 && cmdline[i - 1] != ' ') continue;
+        if (starts_with(cmdline + i, "sshd.disable") &&
+            (cmdline[i + 12] == '\0' || cmdline[i + 12] == ' ' || cmdline[i + 12] == '\n')) {
+            for (size_t k = 0; k < sizeof(cmdline); ++k) cmdline[k] = '\0';
+            return -1;
+        }
+        if (starts_with(cmdline + i, "sshd.login") &&
+            (cmdline[i + 10] == '\0' || cmdline[i + 10] == ' ' || cmdline[i + 10] == '\n')) {
+            force_login = true;
+        }
+        auto copy_opt = [&](const char* key, char* dst, size_t cap) {
+            const size_t klen = usr::cstr_len(key);
+            if (!starts_with(cmdline + i, key)) return false;
+            size_t p = 0;
+            for (int32_t j = i + static_cast<int32_t>(klen);
+                 j < cn && cmdline[j] != ' ' && cmdline[j] != '\n' && p + 1 < cap; ++j) {
+                dst[p++] = cmdline[j];
+            }
+            if (p > 0) dst[p] = '\0';
+            return p > 0;
+        };
+        (void)copy_opt("sshd.port=", port, sizeof(port));
+        if (!copy_opt("sshd.password=", pass, sizeof(pass))) {
+            (void)copy_opt("rshd.password=", pass, sizeof(pass));
+        }
+    }
+    for (size_t k = 0; k < sizeof(cmdline); ++k) cmdline[k] = '\0';
+
+    const char* bin = file_exists(ring, "/bin/sshd") ? "/bin/sshd"
+                    : file_exists(ring, "/ext2/bin/sshd") ? "/ext2/bin/sshd" : nullptr;
+    if (!bin) return -1;
+
+    const char* host_key = ext2_is_root ? "/etc/ssh/ssh_host_ecdsa_key" : "/ext2/etc/ssh/ssh_host_ecdsa_key";
+    const char* auth_keys = file_exists(ring, "/etc/ssh/authorized_keys") ? "/etc/ssh/authorized_keys"
+                          : file_exists(ring, "/ext2/etc/ssh/authorized_keys") ? "/ext2/etc/ssh/authorized_keys"
+                          : nullptr;
+    const bool use_sys_auth = force_login || file_exists(ring, "/etc/shadow") || file_exists(ring, "/ext2/etc/shadow");
+
+    const char* argv[12]{};
+    size_t argc = 0;
+    argv[argc++] = "sshd";
+    argv[argc++] = "-p";
+    argv[argc++] = port;
+    argv[argc++] = "-h";
+    argv[argc++] = host_key;
+    if (auth_keys) {
+        argv[argc++] = "-k";
+        argv[argc++] = auth_keys;
+    }
+    if (use_sys_auth) {
+        argv[argc++] = "-A";
+    } else {
+        argv[argc++] = "-u";
+        argv[argc++] = "root";
+        argv[argc++] = "-w";
+        argv[argc++] = pass;
+    }
+    const int32_t pid = spawn_elf_daemon(ring, bin, abi::kCapSuper | abi::kCapSpawn | abi::kCapBind, argv, argc);
+    for (size_t k = 0; k < sizeof(pass); ++k) pass[k] = '\0';
+    return pid;
+}
+
 // "dev=<volume> at=<directory> [rw] [root]" for a file system service
 struct VolumeArgs {
     void set(const char* dev, size_t dev_len, const char* at, const char* options) {
@@ -571,9 +673,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     // 3. Serve /proc/svc for live service inspection and supervised restarts. Early requests wait for the loop below.
     static constexpr char kSvcPath[] = "/proc/svc";
-    const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+    const int32_t ep = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
                                                           reinterpret_cast<uintptr_t>(kSvcPath),
-                                                          sizeof(kSvcPath) - 1, 0, 12));
+                                                          sizeof(kSvcPath) - 1, 0, 12), 0644));
     if (ep < 0) {
         usr::queue_exit(ring, 1);
         abi::sys_ring_enter(&ring, 0);
@@ -629,6 +731,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
     // Started as a server like the other resident daemons, so it does not keep a client session alive.
     if (remote_login_configured(ring)) daemons[2].pid = spawn_with_caps(ring, daemons[2].name, daemons[2].caps, abi::kSpawnServer);
+    (void)start_sshd(ring, root_len != 0);
 #if defined(KRNL_GUI) || defined(KRNL_INTERACTIVE)
     // The first read of /dev/drivers binds the rest of the hardware (SMBus, CPU temperature sensors).
     if (daemons[4].pid < 0) daemons[4].pid = spawn_with_caps(ring, daemons[4].name, daemons[4].caps, abi::kSpawnServer);

@@ -162,6 +162,35 @@ void test_upload565() {
     }
 }
 
+// An 8-bit 3-3-2 texture (tformat 0) replaces the colour: the 565 window gets its texel
+void test_tex332() {
+    g_where = g_rig.name + ", 3-3-2 texture";
+    check(dev()->pipe_fmt_caps(dev(), PipeFmt::kB2G3R3Unorm) & abi::kFmtCapTexture, "%s: caps", g_where.c_str());
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB5G6R5Unorm, kColorAt);
+    f->unit[0].flags = abi::kPipeEnvEnable;
+    plain_env(f->unit[0].env), f->unit[0].env.op_rgb = f->unit[0].env.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
+    P::TexBinding& b = st->tex[1][0];
+    b.tex = make_texture(PipeTexTarget::k2D, 8, 8, PipeFmt::kB2G3R3Unorm, 1, kTexAt), b.samp.mip = abi::PipeMipFilter::kNone;
+    Triangles tri;
+    random_triangles(tri, 1, 1, *st, false, false, false);
+    const float at[3][2] = {{-1, -1}, {3 * kW, -1}, {-1, 3 * kH}};
+    for (uint32_t i = 0; i < 3; ++i) memcpy(&tri.data[i * tri.b.stride], at[i], 8);
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint8_t v = static_cast<uint8_t>(rnd(256));
+        const std::vector<uint8_t> px(64, v);
+        const bool ok = dev()->pipe_tex_write(dev(), b.tex, 0, 0, 0, 0, 8, 8, px.data()) && dev()->draw_tris(dev(), *st, tri.b);
+        g_rig.finish();
+        const uint32_t r = v >> 5, g = v >> 2 & 7, bl = v & 3; // replicated to 8 bits, cut to 5-6-5
+        const uint32_t r8 = r << 5 | r << 2 | r >> 1, g8 = g << 5 | g << 2 | g >> 1, b8 = bl * 0x55u;
+        const uint32_t want = (r8 >> 3) << 11 | (g8 >> 2) << 5 | b8 >> 3;
+        size_t bad = 0;
+        for (const uint32_t p : pixels(st->color[0], true)) bad += distance(PipeFmt::kB5G6R5Unorm, p, want) > 1;
+        check(ok && !bad, "%s %u: %zu pixels", g_where.c_str(), i, bad);
+    }
+}
+
 // Drawn to a level of a 565 texture and sampled by the next draw without a wait
 void test_rtt565(uint32_t rounds) {
     const P::Texture t = make_texture(PipeTexTarget::k2D, 128, 64, PipeFmt::kB5G6R5Unorm, 8, kTexAt);
@@ -459,7 +488,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < kCards; ++i) {
         const auto k = static_cast<CardKind>(i);
         test_combine(k, 2000);
-        open_card(k), test_upload565(), test_rtt565(rounds / 4 + 1), test_clear565(rounds / 4 + 1), test_color_sum();
+        open_card(k), test_upload565(), test_tex332(), test_rtt565(rounds / 4 + 1), test_clear565(rounds / 4 + 1), test_color_sum();
         test_2d(rounds), test_pictures(rounds), test_tiles(rounds), test_show(), test_window_depth();
         g_linear = true, test_pictures(rounds / 4 + 1), g_linear = false; // the fallback in linear rows
         if (k == kVsa100) test_upload(), test_levels(), test_render_to_texture(rounds), test_max_lod(); // they draw to ARGB8888

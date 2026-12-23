@@ -19,8 +19,8 @@ void cur_wr(const Device& d, uint32_t r, uint32_t v) { d.wr(d.disp.pipe / reg::k
 // Taken up with the next write of the address
 void plane_layout(Device& d, uint32_t pitch, bool tiled) {
     wr(d, reg::kDspStride, pitch);
-    if (d.snb()) wr(d, reg::kDspLinOff, 0);
-    wr(d, reg::kDspOffset, 0); // Sandy Bridge: of tiles only
+    if (!d.hsw()) wr(d, reg::kDspLinOff, 0);
+    wr(d, reg::kDspOffset, 0); // Sandy and Ivy Bridge: of tiles only
     wr(d, reg::kDspCntr, (rd(d, reg::kDspCntr) & ~reg::kDspTiled) | (tiled ? reg::kDspTiled : 0u));
     d.disp.stride = pitch, d.disp.tiled = tiled;
 }
@@ -73,7 +73,7 @@ bool cursor_move_hook(FbDev* self, int32_t x, int32_t y, bool visible) {
         // The cursor takes the plane's way through gamma and colour conversion.
         const uint32_t plane = rd(d, reg::kDspCntr);
         if (!d.snb()) cur_wr(d, reg::kCurFbc, 0);
-        cur_wr(d, reg::kCurCntr, !on ? 0u : reg::kCurMode64Argb | (d.snb() ? reg::kNoTrickle : 0u) |
+        cur_wr(d, reg::kCurCntr, !on ? 0u : reg::kCurMode64Argb | (!d.hsw() ? reg::kNoTrickle : 0u) |
                                             (plane & reg::kDspGamma ? reg::kCurGamma : 0u) | (plane & reg::kDspCsc ? reg::kCurCsc : 0u));
         s.cursor_on = on;
     }
@@ -153,12 +153,13 @@ bool mode_apply(Device& d, const modes::ModeTiming& t) {
     return d.width == t.hdisplay && d.height == t.vdisplay;
 }
 
-// 0: not known. Sandy Bridge drives a panel on its own port or else the link to the PCH, which has one clock.
+// 0: not known. Sandy and Ivy Bridge drive a panel on their own port or else the link to the PCH, which has one clock.
 uint32_t link_khz(const Device& d) {
     static constexpr uint32_t kLinkKhz[] = {540000, 270000, 162000};
-    const uint32_t sel = d.rd(reg::kPortClkSelA) >> 29, port = d.snb() ? d.rd(reg::kDpA) : 0;
-    if (!d.snb()) return d.disp.trans == reg::kTransEdp && sel < 3 ? kLinkKhz[sel] : 0;
-    return port >> 31 && (port >> 30 & 1) == d.disp.pipe / reg::kPipeStride && (port >> 16 & 3) == 1 ? 162000 : 270000;
+    const uint32_t sel = d.rd(reg::kPortClkSelA) >> 29, port = d.hsw() ? 0 : d.rd(reg::kDpA);
+    if (d.hsw()) return d.disp.trans == reg::kTransEdp && sel < 3 ? kLinkKhz[sel] : 0;
+    const uint32_t pipe = d.snb() ? port >> 30 & 1 : port >> 29 & 3;
+    return port >> 31 && pipe == d.disp.pipe / reg::kPipeStride && (port >> 16 & 3) == 1 ? 162000 : 270000;
 }
 
 // Pixel clock from the link clock and its M/N ratio
@@ -186,6 +187,19 @@ bool find_pipe(Device& d) {
         if (!(d.rd(reg::kDdiFuncCtl + n * reg::kPipeStride) >> 31)) continue;
         d.disp.pipe = d.disp.trans = n * reg::kPipeStride;
         d.disp.can_scale = true;
+        return true;
+    }
+    return d.fail("display: no active pipe");
+}
+
+// Ivy Bridge: the pipe of the firmware's plane, whose transcoder has the same number
+bool find_pipe_ivb(Device& d) {
+    for (uint32_t n = 0; n < 3; ++n) {
+        const uint32_t at = n * reg::kPipeStride;
+        if (!(d.rd(at + reg::kPipeConf) >> 31) || !(d.rd(at + reg::kDspCntr) & reg::kDspEnable)) continue;
+        d.disp.pipe = d.disp.trans = at;
+        d.disp.can_scale = true;
+        d.log("display: pipe ", n);
         return true;
     }
     return d.fail("display: no active pipe");
@@ -329,16 +343,15 @@ void tiling_log(const Device& d) {
 
 // An earlier instance of the driver may have left another surface and the cursor on, in memory that is gone.
 bool display_take(Device& d, uint32_t fb) {
-    if (!d.snb() && !d.hsw()) return d.fail("display: needs a Sandy Bridge or Haswell display engine");
-    if (d.hsw() && !find_pipe(d)) return false;
+    if (!d.snb() && !(d.hsw() ? find_pipe(d) : find_pipe_ivb(d))) return false;
     for (uint32_t i = 0; i < (d.snb() ? 2u : 1u); ++i) {
         const uint32_t at = d.snb() ? i * reg::kSnbCurStride : d.disp.pipe;
         d.wr(reg::kCurCntr + at, 0);
         d.wr(reg::kCurBase + at, 0);
     }
     const bool tiled = rd(d, reg::kDspCntr) & reg::kDspTiled;
-    const uint32_t skip = d.snb() && !tiled ? rd(d, reg::kDspLinOff) : 0;
-    if (!d.snb() && rd(d, reg::kDspOffset)) return true;
+    const uint32_t skip = !d.hsw() && !tiled ? rd(d, reg::kDspLinOff) : 0;
+    if (!d.snb() && (d.hsw() || tiled) && rd(d, reg::kDspOffset)) return true;
     // Tiles there are the firmware's own if a fence makes rows of them, else an instance was killed in the middle of a flip.
     if ((rd(d, reg::kDspSurf) & ~(kPage - 1)) == fb && !skip && (d.snb() || !tiled || fenced(d, fb))) return true;
     if (tiled) plane_layout(d, d.pitch, false), d.log("display: X tiles of an earlier instance were shown");

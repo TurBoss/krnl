@@ -571,6 +571,7 @@ void pcx_pipe_caps(FbDev* self, abi::PipeCaps& c) {
 uint32_t pcx_pipe_fmt_caps(FbDev*, PipeFmt f) {
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u; // the CPU reads vertices
     if (tex_format_ok(f)) c |= abi::kFmtCapFilter;
+    if (f == PipeFmt::kB2G3R3Unorm) c |= abi::kFmtCapTexture; // 8-bit 3-3-2 maps, hwtexas.h MASK_8_16_MAPS
     if (f == PipeFmt::kB8G8R8A8Unorm || f == PipeFmt::kB5G6R5Unorm) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
     if (f == PipeFmt::kZ16Unorm || f == PipeFmt::kZ24UnormS8Uint) c |= abi::kFmtCapRender;
     return c;

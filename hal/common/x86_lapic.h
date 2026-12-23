@@ -54,7 +54,10 @@ public:
 
     bool active() const { return base_ != 0; }
     bool x2apic() const { return x2_; }
-    uint32_t id() const { return x2_ ? read(kId) : read(kId) >> 24; }
+    uint32_t id() const {
+        if (base_ == 0) return cpuid_native(nullptr, 1, 0).b >> 24; // a PC without one
+        return x2_ ? read(kId) : read(kId) >> 24;
+    }
     void eoi() const { if (base_ != 0) write(kEoi, 0); }
 
     void ipi(uint32_t apic_id, uint8_t vector) const { command(apic_id, 0x4000u | vector); }

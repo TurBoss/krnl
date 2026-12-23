@@ -199,17 +199,14 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
   (`hal/mips64/sgi-ip32/hal.cc:175`); ASID reused without flush → new process can
   reach the previous owner's freed frames.
 
-### H11. ext2-srv ignores permission bits on open (separate change)
-- `fs/ext2-srv/main.cc` only refuses writes to a regular file without any write bit; owner, group
-  and other bits against `client_uid`/`client_gid` are not checked, so uid 1000 reads a root file
-  with mode 0600. KPFS had this check and the `uid_perm` self-test (uid 1000: 0600 file → EPERM,
-  0644 file read OK and write EPERM); both went with KPFS. Add the check to the open path of
-  ext2-srv and bring the test back on `/ext2/tmp`.
+### H11. ext2-srv ignores permission bits on open
+- **Fixed** (2026-12-23): all file servers check owner, group and other bits with the same code (`user/common/access.h`,
+  `user/common/path_walk.h`, docs/users.md). `scripts/test-access.cc` and `scripts/test-users.py` cover it, and the
+  `uid_perm` self-test is back.
 
 ### H12. No file locks
-- KPFS had the only advisory locks (`flock` through `/fs/ctl`); nothing else implements them and no
-  program in the tree uses them now. A future `flock()`/`fcntl(F_SETLK)` has to fail with
-  `ENOLCK` (or `ENOSYS`) on servers without locks, never report a lock it does not hold.
+- **Fixed** for `fcntl()`: `ext2-srv` has record locks (`FileControl::kSetLock`); servers without locks return an error. There
+  is no `flock()`.
 
 ---
 
@@ -237,6 +234,7 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
   seed.*
 - **M7** Information exposure to every task: `/proc/<pid>/status` incl. caps,
   `/proc/<pid>/fds`, `/proc/top`, `/dev/klog`, `/dev/pci`, `/boot/*`.
+  *`/proc/cmdline` is for uid 0 only since 2026-12-23, and paths in `/dev` that a server opens to nobody else.*
 - **M8** Fallback ring path writes back user-owned `sq_tail`/`cq_head`
   (`kern/main.cc:5096`) → lost updates; neither ring path checks CQ overflow.
 - **M9** Service `kRead` returns `sqe.len` regardless of server result
@@ -271,9 +269,8 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
   `kCapSuper | kCapSpawn | kCapBind`, the capabilities of the console `sh`. Each login gets
   `sh --pty` with exactly those capabilities, so a login equals console access. The comparison is
   constant-time, failures are delayed by 2 s and logged with the peer, three failures close the
-  connection, idle logins time out after 60 s. Residual risks: telnet is clear text, every
-  local task can read the password from `/proc/cmdline` (see `M7`), and there is no per-user
-  account or capability reduction for remote shells.
+  connection, idle logins time out after 60 s. Residual risk: telnet is clear text. With `rshd.login`
+  users log in with their own account and without root's capabilities (docs/users.md).
 - **M19** ~~Console tools truncate and drop data on real hardware~~ **Fixed** (2026-12-14, verified on
   the K8 test machine): the shell's `cat`, `dmesg`, `lspci` and term read to EOF; the kernel applied
   the `/dev/klog` and boot-module read offset twice; devmgr, init, tmpfs-srv, net-srv, wm-srv,

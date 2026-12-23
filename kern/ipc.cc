@@ -438,11 +438,21 @@ void close_pipe_end(uint32_t idx, bool writer) {
     if (p->read_open == 0 && p->write_open == 0) pipe_free(idx);
 }
 
+// Drops a reference of a VM; the last one destroys it and lets go of its memory.
+void vm_release(uint32_t vm_id) {
+    if (vm_id == 0 || vm_id >= countof(g_vms) || g_vms[vm_id].refs == 0 || --g_vms[vm_id].refs != 0) return;
+    VmObject dead = g_vms[vm_id];
+    g_vms[vm_id] = VmObject{};
+    if (g_hal && g_hal->vm_destroy) g_hal->vm_destroy(static_cast<int32_t>(vm_id));
+    for (const uint32_t id : dead.shms) shm_unref(id, 1);
+    dead.shms.release();
+}
+
 // Counts a copied pipe, socket pair, capability, or VM descriptor.
 void retain_pipe_fd(const FdEntry& fd) {
     if (fd.kind == FdKind::kCap) { cap_retain(fd.service_idx); return; }
     if (fd.kind == FdKind::kVm) {
-        if (fd.service_idx > 0 && fd.service_idx < 16u) ++g_vm_refs[fd.service_idx];
+        if (fd.service_idx > 0 && fd.service_idx < countof(g_vms)) ++g_vms[fd.service_idx].refs;
         return;
     }
     Pipe* p = active_pipe(fd.service_idx);
@@ -455,11 +465,7 @@ void retain_pipe_fd(const FdEntry& fd) {
 void close_pipe_fd(const FdEntry& fd) {
     if (fd.kind == FdKind::kCap) { cap_release(fd.service_idx); return; }
     if (fd.kind == FdKind::kVm) {
-        if (fd.service_idx > 0 && fd.service_idx < 16u && g_vm_refs[fd.service_idx] > 0) {
-            if (--g_vm_refs[fd.service_idx] == 0 && g_hal && g_hal->vm_destroy) {
-                g_hal->vm_destroy(static_cast<int32_t>(fd.service_idx));
-            }
-        }
+        vm_release(fd.service_idx);
         return;
     }
     if (fd.kind == FdKind::kPipeRead || fd.kind == FdKind::kSocket) close_pipe_end(fd.service_idx, false);
@@ -572,6 +578,9 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     svc.files = (sqe.op_flags & abi::kServeFiles) != 0;
     svc.fs_space = (sqe.op_flags & abi::kServeFsSpace) != 0;
     svc.read_only = (sqe.op_flags & abi::kServeReadOnly) != 0;
+    svc.mode = (sqe.offset & abi::kServeMode) != 0 ? static_cast<uint16_t>(sqe.offset & 0777u)
+             : str_starts_with(path.data(), path.size(), "/dev/") ? uint16_t{0600} : uint16_t{0666};
+    svc.gid = static_cast<uint16_t>(sqe.offset >> 16);
     svc.fs_type[0] = '\0';
     if (sqe.aux[0] != 0 && sqe.aux[1] > 0) {
         size_t flen = static_cast<size_t>(sqe.aux[1]);
@@ -1064,19 +1073,22 @@ int32_t handle_vm(Task* t, const abi::Sqe& sqe) {
     if (sqe.op_flags == abi::kVmCreate) {
         if (!g_hal->vm_create) return abi::kErrNotImpl;
         const int32_t vm_id = g_hal->vm_create();
-        if (vm_id <= 0 || vm_id >= 16) return abi::kErrNoMem;
+        if (vm_id <= 0 || static_cast<size_t>(vm_id) >= countof(g_vms)) return abi::kErrNoMem;
         const int32_t fd = alloc_fd(t, FdKind::kVm, static_cast<uint32_t>(vm_id), abi::kOpenCloseOnExec);
         if (fd < 0) {
             if (g_hal->vm_destroy) g_hal->vm_destroy(vm_id);
             return fd;
         }
-        g_vm_refs[vm_id] = 1u;
+        g_vms[vm_id] = VmObject{};
+        g_vms[vm_id].refs = 1u;
         return fd;
     }
     if (!process_of(t).fds.open(sqe.handle)) return abi::kErrBadFd;
     const FdEntry& fe = process_of(t).fds[sqe.handle];
-    if (fe.kind != FdKind::kVm || fe.service_idx == 0 || fe.service_idx >= 16u) return abi::kErrInval;
+    if (fe.kind != FdKind::kVm || fe.service_idx == 0 || fe.service_idx >= countof(g_vms)) return abi::kErrInval;
     const int32_t vm_id = static_cast<int32_t>(fe.service_idx);
+    VmObject& vm = g_vms[vm_id];
+    if (vm.running) return abi::kErrBusy;
 
     if (sqe.op_flags == abi::kVmMapMem) {
         if (!g_hal->vm_map_page) return abi::kErrNotImpl;
@@ -1096,6 +1108,12 @@ int32_t handle_vm(Task* t, const abi::Sqe& sqe) {
             ? static_cast<uint32_t>((req.size + 4095u) / 4096u)
             : o->npages;
         if (npages == 0 || npages > o->npages) return abi::kErrInval;
+        bool held = false;
+        for (const uint32_t id : vm.shms) held |= id == req.shm_id;
+        if (!held) {
+            if (!vm.shms.push_back(req.shm_id)) return abi::kErrNoMem;
+            ++o->refs;
+        }
         for (uint32_t p = 0; p < npages; ++p) {
             if (!g_hal->vm_map_page(vm_id, req.gpa + static_cast<uint64_t>(p) * 4096u, o->page(p), writable)) {
                 return abi::kErrNoMem;
@@ -1122,12 +1140,20 @@ int32_t handle_vm(Task* t, const abi::Sqe& sqe) {
     }
     if (sqe.op_flags == abi::kVmRun) {
         if (!g_hal->vm_run) return abi::kErrNotImpl;
-        abi::VmExit ex{};
-        if (!g_hal->vm_run(vm_id, &ex)) return abi::kErrInval;
-        if (sqe.addr != 0 && !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &ex, sizeof(ex))) {
-            return abi::kErrPerm;
+        abi::VmRun run{};
+        if (sqe.addr == 0 || !copy_from_user(&run, static_cast<hal::VirtAddr>(sqe.addr), sizeof(run))) return abi::kErrPerm;
+        ++vm.refs;
+        vm.running = true;
+        if (run.limit_us != 0) {
+            limit_timer(g_hal->timer_now() + static_cast<uint64_t>(run.limit_us) * g_boot->timer_freq_hz / 1'000'000u + 1u);
         }
-        return abi::kErrOk;
+        kern_lock_release(); // other CPUs go on while the guest runs
+        const bool ok = g_hal->vm_run(vm_id, &run);
+        kern_lock_acquire();
+        vm.running = false;
+        vm_release(static_cast<uint32_t>(vm_id));
+        if (!ok) return abi::kErrInval;
+        return copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &run, sizeof(run)) ? abi::kErrOk : abi::kErrPerm;
     }
     if (sqe.op_flags == abi::kVmAttachPci) {
         if (!g_hal->vm_attach_pci) return abi::kErrNotImpl;

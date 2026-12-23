@@ -2694,6 +2694,10 @@ static void test_surf() {
     CHECK_EQ(fmt::caps(P::kZ32FloatS8X24Uint), abi::kFmtCapRender | abi::kFmtCapFilter | abi::kFmtCapMultisample);
     CHECK(fmt::caps(P::kZ24UnormS8Uint) & abi::kFmtCapFilter);
     CHECK(fmt::caps(P::kS8Uint) & abi::kFmtCapTexture);
+    CHECK(fmt::caps(P::kX8B8G8R8Unorm) & abi::kFmtCapTexture); // the screen formats: X, B, G, R as 8_8_8_8 XYZW, alpha one
+    CHECK(fmt::info(P::kX8B8G8R8Unorm).tex == 0x30 && fmt::info(P::kX8B8G8R8Unorm).swap == fmt::Swap::kXyzw && fmt::info(P::kX8B8G8R8Unorm).swiz[3] == fmt::kOne);
+    CHECK_EQ(fmt::caps(P::kB8G8R8Unorm) & abi::kFmtCapTexture, 0u);
+    CHECK_EQ(fmt::caps(P::kB2G3R3Unorm) & abi::kFmtCapTexture, 0u);
     CHECK_EQ(fmt::caps(P::kR32G32B32Float) & abi::kFmtCapRender, 0u);
 
     // Formats UBWC cannot compress stay uncompressed in the tiled layout

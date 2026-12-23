@@ -1025,7 +1025,9 @@ void test_levels() {
                                       {PipeTexTarget::kCube, 64, 64, 6}, {PipeTexTarget::kCube, 32, 32, 6}, {PipeTexTarget::kCube, 16, 16, 6}, {PipeTexTarget::kCube, 8, 8, 6}, {PipeTexTarget::kCube, 4, 4, 6},
                                       {PipeTexTarget::kCube, 2, 2, 6}, {PipeTexTarget::kCube, 1, 1, 6}, {PipeTexTarget::k3D, 32, 16, 16}, {PipeTexTarget::k3D, 21, 13, 7}, {PipeTexTarget::k3D, 2, 4, 8}};
     for (const Kind& k : kKinds)
-        for (const PipeFmt fmt : {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kBc1Unorm, PipeFmt::kBc3Unorm}) {
+        for (const PipeFmt fmt : {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kBc1Unorm, PipeFmt::kBc3Unorm, PipeFmt::kB2G3R3Unorm, PipeFmt::kB8G8R8Unorm,
+                                  PipeFmt::kX8B8G8R8Unorm}) {
+            if (P::fmt_texture_by_caps(fmt) && !(dev()->pipe_fmt_caps(dev(), fmt) & abi::kFmtCapTexture)) continue; // the screen formats where reported
             const bool cube = k.target == PipeTexTarget::kCube, volume = k.target == PipeTexTarget::k3D;
             P::Texture t;
             t.fmt = fmt, t.target = k.target, t.width = k.w, t.height = k.h, t.depth = k.d, t.levels = 1, t.driver_layout = true;

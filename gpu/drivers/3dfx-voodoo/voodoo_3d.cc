@@ -532,7 +532,7 @@ bool vd_pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, co
     const uint32_t tw = src.stride / src.cpp, max = is_vsa(d) ? 2048u : 256u;
     uint32_t th = tw >> kMaxAspect ? tw >> kMaxAspect : 1u;
     while (th < src.height) th <<= 1;
-    if (!render_fmt(d, ds.fmt) || !tex_format(ss.fmt, is_vsa(d)) || src.stride % src.cpp || !fixed::pow2(tw) || tw > max || th > max ||
+    if (!render_fmt(d, ds.fmt) || tex_format(ss.fmt, is_vsa(d)) == kTexNone || src.stride % src.cpp || !fixed::pow2(tw) || tw > max || th > max ||
         th > tw << kMaxAspect || (src.off & 15u) || src.off + uint64_t{tw} * th * src.cpp > d->base.vram_bytes)
         return pipe_decline(*self, "blit: scaled, mirrored or converting");
 
@@ -596,7 +596,7 @@ void vd_pipe_caps(FbDev* self, abi::PipeCaps& c) {
 uint32_t vd_pipe_fmt_caps(FbDev* self, PipeFmt f) {
     const VoodooDev* d = dev_of(self);
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u; // the CPU reads vertices
-    if (tex_format(f, is_vsa(d))) c |= abi::kFmtCapFilter;
+    if (tex_format(f, is_vsa(d)) != kTexNone) c |= abi::kFmtCapFilter | (pipe::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
     if (render_fmt(d, f)) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
     return depth_fmt(d, f) ? c | abi::kFmtCapRender : c;
 }

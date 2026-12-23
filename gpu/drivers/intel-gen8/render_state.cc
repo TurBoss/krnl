@@ -561,7 +561,8 @@ template <uint32_t G> bool emit_draw_g(Device& d, Batch& b, const DrawSetup& s, 
         }
         const auto constants = [&b](auto c, const eu::Program* p, uint32_t push) {
             const uint32_t n = p ? p->push_regs : 0;
-            if (n) c.MOCS = kMocs<G>, c.ConstantBody.ReadLength[3] = n, c.ConstantBody.Buffer[3] = push;
+            // BDW: "Constant Buffer Object Control State must be always programmed to zero" (vol 2b 3DSTATE_CONSTANT_*)
+            if (n) c.MOCS = G == 80 ? 0 : kMocs<G>, c.ConstantBody.ReadLength[3] = n, c.ConstantBody.Buffer[3] = push;
             if (uint32_t* x = put_cmd(b, c); x && n) b.reloc_cmd(x + 9);
         };
         constants(T3DSTATE_CONSTANT_VS<G>{}, &vs, st[0].push);
@@ -763,7 +764,7 @@ template <uint32_t G> bool emit_draw_g(Device& d, Batch& b, const DrawSetup& s, 
         e.PixelShaderUsesInputCoverageMask = fs.sample_mask_in; // BDW, SKL+ the state below
         e.InputCoverageMaskState = fs.sample_mask_in ? E::ICMS_NORMAL : E::ICMS_NONE;
         e.oMaskPresenttoRenderTarget = fs.sample_mask;
-        e.AttributeEnable = fs.fs_inputs.size() || !fs.push_regs;
+        e.AttributeEnable = fs.fs_inputs.size() || !fs.push_regs || G == 80; // as the SBE attribute count (vol 2b PS_EXTRA bit 8)
         put_cmd(b, e);
     }
     {

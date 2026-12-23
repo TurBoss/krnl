@@ -493,6 +493,12 @@ void note_timer_deadline(uint64_t at) {
     if (at < pc.timer_at) set_timer(pc, at);
 }
 
+// Interrupts this CPU at the given time at the latest, whatever it runs.
+void limit_timer(uint64_t at) {
+    PerCpu& pc = g_per_cpu[current_cpu()];
+    if (at < pc.timer_at) set_timer(pc, at);
+}
+
 void arm_sleep(Task& t, const abi::Sqe& sqe, uint64_t ms, bool lazy) {
     t.sleep_until = time_after_ms(ms);
     t.sleep_call = TimedCall::of(sqe);
@@ -1547,10 +1553,7 @@ void name_from_argv0(char (&name)[32], const StrBlock& args) {
     t.pinned_ring_ptr = nullptr;
     release_task_strings(t);
     bool str_ok = pack_args(t.args, args);
-    if (str_ok && parent && !process_of(parent).env.empty()) str_ok = t.env.assign(process_of(parent).env);
-    if (str_ok) {
-        str_ok = (parent && !process_of(parent).cwd.empty()) ? t.cwd.assign(process_of(parent).cwd) : t.cwd.assign("/", 1);
-    }
+    str_ok = str_ok && inherit_settings(t, parent);
     if (!str_ok) {
         release_task_strings(t);
         t.owned.free_all_and_clear(g_pmm);
@@ -2240,7 +2243,8 @@ int32_t handle_fork(Task* caller, hal::VirtAddr ring_user_addr, Task** forked_ch
     child.ctx = caller->ctx;
     for (size_t i = 0; i < sizeof(child.name); ++i) child.name[i] = parent->name[i];
     release_task_strings(child);
-    if (!child.args.assign(parent->args) || !child.env.assign(parent->env) ||
+    child.umask = parent->umask;
+    if (!child.args.assign(parent->args) || !child.env.assign(parent->env) || !child.groups.assign(parent->groups) ||
         !child.cwd.assign(parent->cwd) || !child.fds.reserve(parent->fds.size())) {
         reap_task(child);
         return fork_failed("strings or files", *parent);

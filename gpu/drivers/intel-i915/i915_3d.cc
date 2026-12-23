@@ -227,18 +227,9 @@ void i915_emit_tex_state(I915Dev* d, uint32_t num_tmus,
 
     auto emit_map = [&](uint32_t unit, uint32_t off, uint32_t w, uint32_t h) {
         const I915TexMeta& tm = d->tex_meta[unit];
-        uint32_t fmt_bits = (3u << 7) | (3u << 3); // MAPSURF_32BIT | MT_32BIT_ARGB8888
-        uint32_t bpp_bytes = 4u;
-        if (tm.fmt == 1u) {
-            fmt_bits = (2u << 7) | (0u << 3); // MAPSURF_16BIT | MT_16BIT_RGB565
-            bpp_bytes = 2u;
-        } else if (tm.fmt == 2u) {
-            fmt_bits = (2u << 7) | (2u << 3); // MAPSURF_16BIT | MT_16BIT_ARGB4444
-            bpp_bytes = 2u;
-        } else if (tm.fmt == 3u) {
-            fmt_bits = (2u << 7) | (1u << 3); // MAPSURF_16BIT | MT_16BIT_ARGB1555
-            bpp_bytes = 2u;
-        }
+        // tex_fmt of gpu-srv: 0 ARGB8888, 1 RGB565, 2 ARGB4444, 3 ARGB1555; the map formats of the pipe
+        const PipeFmt pf = tm.fmt == 1u ? PipeFmt::kB5G6R5Unorm : tm.fmt == 2u ? PipeFmt::kB4G4R4A4Unorm : tm.fmt == 3u ? PipeFmt::kB5G5R5A1Unorm : PipeFmt::kB8G8R8A8Unorm;
+        const uint32_t fmt_bits = map_format(pf), bpp_bytes = pipe::fmt_info(pf).bytes;
         const uint32_t pitch_dwords = ((w * bpp_bytes) + 3u) >> 2;
         const uint32_t max_lod = (tm.mip_levels > 1u) ? (tm.mip_levels - 1u) : 0u;
         const uint32_t ms3 = (((h - 1u) & 0x7FFu) << 21) | (((w - 1u) & 0x7FFu) << 10) | fmt_bits;

@@ -4,6 +4,7 @@
 
 #include "common/fs_space.h"
 #include "common/open_files.h"
+#include "common/path_walk.h"
 #include "common/read_all.h"
 #include "common/ring_client.h"
 #include "common/shm_map.h"
@@ -11,10 +12,8 @@
 
 namespace {
 
-constexpr uint32_t kMaxNodes = 512u;
-constexpr uint32_t kNameMax  = 64u;
-constexpr uint32_t kBlockSz  = 4096u;
-constexpr uint32_t kMaxBlocks = 4096u; // 16 MiB reported capacity
+constexpr uint32_t kBlockSz = 4096u;
+constexpr uint16_t kIfDir = 0040000u, kIfReg = 0100000u;
 
 abi::ClockTime now(abi::IoRing& ring) {
     abi::ClockTime ct{};
@@ -24,207 +23,346 @@ abi::ClockTime now(abi::IoRing& ring) {
 }
 
 struct Node {
-    abi::ClockTime mtime{};
-    bool     used = false;
-    bool     is_dir = false;
-    bool     is_note = false;
-    uint32_t parent = 0u; // 1-based inode (1 = root)
-    char     name[kNameMax]{};
-    uint32_t name_len = 0u;
+    abi::ClockTime atime{}, mtime{}, ctime{};
+    usr::Owner owner{};
+    bool is_dir = false;
+    bool is_note = false;
+    uint32_t ino = 0u;
+    uint32_t opens = 0u;
+    Node* parent = nullptr; // none once it is deleted
+    Node* children = nullptr;
+    Node* next = nullptr;
+    Node* prev = nullptr;
+    char* name = nullptr;
+    size_t name_len = 0u;
     uint8_t* data = nullptr;
-    size_t   size = 0u;
-    size_t   cap = 0u;
+    size_t size = 0u;
+    size_t cap = 0u;
 };
 
 struct OpenFid {
-    bool     used = false;
-    bool     readable = false;
-    bool     writable = false;
-    bool     append = false;
-    uint32_t ino = 0u;
+    bool used = false;
+    bool writable = false;
+    Node* node = nullptr;
 };
 
-Node g_nodes[kMaxNodes]{};
-usr::OpenFiles<OpenFid> g_fids;
-uint64_t g_used_bytes = 0u;
+class Tmpfs {
+public:
+    using Node = ::Node*;
 
-bool name_eq(const Node& n, const char* s, size_t len) {
-    if (n.name_len != len) return false;
-    for (size_t i = 0; i < len; ++i)
-        if (n.name[i] != s[i]) return false;
-    return true;
-}
+    bool init(abi::IoRing& ring) {
+        // Half of the memory, like others do it
+        usr::Vec<char> info;
+        uint64_t pages = 0u;
+        static constexpr char kTotal[] = "total_pages=";
+        if (usr::read_all(ring, "/proc/meminfo", info))
+            for (const char* p = info.data(); *p; ++p)
+                if (usr::starts_with(p, kTotal)) {
+                    for (p += sizeof(kTotal) - 1u; *p >= '0' && *p <= '9'; ++p) pages = pages * 10u + static_cast<uint64_t>(*p - '0');
+                    break;
+                }
+        limit_ = pages * kBlockSz / 2u;
+        root_ = make(nullptr, "/", 1u, {}, true);
+        return root_ != nullptr;
+    }
 
-uint32_t alloc_node(uint32_t parent, const char* name, size_t len, bool is_dir, bool is_note = false) {
-    if (len == 0 || len >= kNameMax) return 0u;
-    for (uint32_t i = 1u; i < kMaxNodes; ++i) {
-        if (!g_nodes[i].used) {
-            Node& n = g_nodes[i];
-            n = Node{};
-            n.used = true;
-            n.is_dir = is_dir;
-            n.is_note = is_note;
-            n.parent = parent;
-            n.name_len = static_cast<uint32_t>(len);
-            for (size_t k = 0; k < len; ++k) n.name[k] = name[k];
-            n.name[len] = '\0';
-            return i + 1u; // 1-based inode (root is 1)
+    Node root() const { return root_; }
+    bool is_dir(const Node& n) const { return n->is_dir; }
+    bool same(const Node& a, const Node& b) const { return a == b; }
+    usr::Owner owner(const Node& n) const { return n->owner; }
+
+    int32_t lookup(const Node& dir, const char* name, size_t len, Node& out) const {
+        if (len == 2u && name[0] == '.' && name[1] == '.') {
+            out = dir->parent ? dir->parent : root_;
+            return abi::kErrOk;
         }
-    }
-    return 0u;
-}
-
-uint32_t create_node(abi::IoRing& ring, uint32_t parent, const char* name, size_t len, bool is_dir) {
-    const uint32_t ino = alloc_node(parent, name, len, is_dir);
-    if (ino) g_nodes[ino - 1u].mtime = g_nodes[parent - 1u].mtime = now(ring);
-    return ino;
-}
-
-void free_node(uint32_t ino) {
-    if (ino <= 1u || ino > kMaxNodes) return;
-    Node& n = g_nodes[ino - 1u];
-    if (!n.used) return;
-    if (n.data) {
-        g_used_bytes -= n.cap;
-        usr::free(n.data);
-        n.data = nullptr;
-    }
-    n.used = false;
-    n.size = n.cap = 0u;
-}
-
-uint32_t dir_lookup(uint32_t parent, const char* name, size_t len) {
-    if (len == 1 && name[0] == '.') return parent;
-    if (len == 2 && name[0] == '.' && name[1] == '.') return g_nodes[parent - 1u].parent ? g_nodes[parent - 1u].parent : 1u;
-    for (uint32_t i = 1u; i < kMaxNodes; ++i) {
-        if (g_nodes[i].used && g_nodes[i].parent == parent && name_eq(g_nodes[i], name, len)) {
-            return i + 1u;
-        }
-    }
-    return 0u;
-}
-
-bool dir_has_children(uint32_t ino) {
-    for (uint32_t i = 1u; i < kMaxNodes; ++i) {
-        if (g_nodes[i].used && g_nodes[i].parent == ino) return true;
-    }
-    return false;
-}
-
-struct MissingLeaf {
-    uint32_t    parent = 0u;
-    const char* name = nullptr;
-    size_t      len = 0u;
-};
-
-uint32_t resolve_path(const char* rel, size_t rlen, MissingLeaf* missing = nullptr) {
-    if (missing) *missing = MissingLeaf{};
-    uint32_t cur = 1u;
-    size_t pos = 0u;
-    while (pos < rlen) {
-        while (pos < rlen && rel[pos] == '/') ++pos;
-        if (pos >= rlen) break;
-        const size_t start = pos;
-        while (pos < rlen && rel[pos] != '/') ++pos;
-        const size_t clen = pos - start;
-        if (!g_nodes[cur - 1u].is_dir) return 0u;
-        const uint32_t next = dir_lookup(cur, rel + start, clen);
-        if (next == 0u) {
-            // Check if this is the final component
-            size_t tail = pos;
-            while (tail < rlen && rel[tail] == '/') ++tail;
-            if (tail >= rlen && missing) {
-                missing->parent = cur;
-                missing->name = rel + start;
-                missing->len = clen;
+        for (Node n = dir->children; n; n = n->next)
+            if (n->name_len == len && __builtin_memcmp(n->name, name, len) == 0) {
+                out = n;
+                return abi::kErrOk;
             }
-            return 0u;
-        }
-        cur = next;
+        return abi::kErrNoEnt;
     }
-    return cur;
-}
 
-bool resolve_parent(const char* rel, size_t rlen, uint32_t& parent_out, const char*& leaf_out, size_t& leaf_len) {
-    while (rlen > 0 && rel[rlen - 1] == '/') --rlen;
-    if (rlen == 0) return false;
-    size_t slash = rlen;
-    while (slash > 0 && rel[slash - 1] != '/') --slash;
-    leaf_out = rel + slash;
-    leaf_len = rlen - slash;
-    if (leaf_len == 0 || (leaf_len == 1 && leaf_out[0] == '.') || (leaf_len == 2 && leaf_out[0] == '.' && leaf_out[1] == '.')) {
-        return false;
+    // nullptr without memory
+    Node make(Node dir, const char* name, size_t len, const usr::Owner& owner, bool is_dir, bool is_note = false) {
+        auto* n = static_cast<Node>(usr::malloc(sizeof(::Node)));
+        char* const text = n && used_ + sizeof(::Node) <= limit_ ? static_cast<char*>(usr::malloc(len)) : nullptr;
+        if (!text) {
+            usr::free(n);
+            return nullptr;
+        }
+        *n = ::Node{};
+        __builtin_memcpy(text, name, len);
+        n->name = text;
+        n->name_len = len;
+        n->owner = owner;
+        n->is_dir = is_dir;
+        n->is_note = is_note;
+        n->ino = ++last_ino_;
+        used_ += sizeof(::Node);
+        ++nodes_;
+        if (dir) link(n, dir);
+        return n;
     }
-    if (slash == 0) {
-        parent_out = 1u;
+
+    void close(Node n) {
+        if (--n->opens == 0u && !n->parent && n != root_) release(n);
+    }
+
+    // An open file stays until its last close.
+    void remove(Node n) {
+        unlink(n);
+        if (n->opens == 0u) release(n);
+    }
+
+    bool rename(Node n, Node dir, const char* name, size_t len) {
+        char* const text = static_cast<char*>(usr::malloc(len));
+        if (!text) return false;
+        __builtin_memcpy(text, name, len);
+        usr::free(n->name);
+        n->name = text;
+        n->name_len = len;
+        unlink(n);
+        link(n, dir);
         return true;
     }
-    parent_out = resolve_path(rel, slash - 1u);
-    return parent_out != 0u && g_nodes[parent_out - 1u].is_dir;
-}
 
-bool ensure_capacity(Node& n, size_t need) {
-    if (need <= n.cap) return true;
-    size_t ncap = n.cap ? n.cap * 2u : 256u;
-    while (ncap < need) ncap *= 2u;
-    auto* p = static_cast<uint8_t*>(usr::malloc(ncap));
-    if (!p) return false;
-    if (n.data && n.size) __builtin_memcpy(p, n.data, n.size);
-    if (ncap > n.size) __builtin_memset(p + n.size, 0, ncap - n.size);
-    if (n.data) {
-        g_used_bytes -= n.cap;
-        usr::free(n.data);
+    // Bytes from the old to a larger size read as zeros.
+    int32_t resize(::Node& n, uint64_t size) {
+        if (size > n.cap) {
+            if (size > limit_ || used_ - n.cap + size > limit_) return abi::kErrNoMem;
+            uint64_t cap = n.cap ? uint64_t{n.cap} * 2u : 256u;
+            while (cap < size) cap *= 2u;
+            if (used_ - n.cap + cap > limit_) cap = size;
+            auto* p = static_cast<uint8_t*>(usr::malloc(static_cast<size_t>(cap)));
+            if (!p) return abi::kErrNoMem;
+            if (n.size) __builtin_memcpy(p, n.data, n.size);
+            usr::free(n.data);
+            used_ += cap - n.cap;
+            n.data = p;
+            n.cap = static_cast<size_t>(cap);
+        }
+        if (size > n.size) __builtin_memset(n.data + n.size, 0, static_cast<size_t>(size) - n.size);
+        n.size = static_cast<size_t>(size);
+        return abi::kErrOk;
     }
-    n.data = p;
-    n.cap = ncap;
-    g_used_bytes += ncap;
-    return true;
-}
 
-int32_t read_dir_listing(uint32_t ino, uint64_t offset, char* dst, uint32_t len) {
+    abi::FsSpace space() const {
+        const uint64_t all = limit_ / kBlockSz, used = (used_ + kBlockSz - 1u) / kBlockSz;
+        const uint64_t left = used < all ? all - used : 0u;
+        return {.blocks = all, .free_blocks = left, .available_blocks = left, .inodes = nodes_ + (limit_ - used_) / sizeof(::Node),
+                .free_inodes = (limit_ - used_) / sizeof(::Node), .block_size = kBlockSz};
+    }
+
+private:
+    void link(Node n, Node dir) {
+        n->parent = dir;
+        n->prev = nullptr;
+        n->next = dir->children;
+        if (n->next) n->next->prev = n;
+        dir->children = n;
+    }
+
+    void unlink(Node n) {
+        if (n->next) n->next->prev = n->prev;
+        if (n->prev) n->prev->next = n->next;
+        else n->parent->children = n->next;
+        n->parent = n->next = n->prev = nullptr;
+    }
+
+    void release(Node n) {
+        used_ -= n->cap + sizeof(::Node);
+        --nodes_;
+        usr::free(n->data);
+        usr::free(n->name);
+        usr::free(n);
+    }
+
+    Node root_ = nullptr;
+    uint64_t limit_ = 0u, used_ = 0u, nodes_ = 0u;
+    uint32_t last_ino_ = 0u;
+};
+
+using Walked = usr::Walked<Node*>;
+
+Tmpfs g_fs;
+usr::OpenFiles<OpenFid> g_fids;
+
+int32_t read_dir_listing(const Node& dir, uint64_t offset, char* dst, uint32_t len) {
     usr::Vec<char> buf;
-    bool first = true;
-    for (uint32_t i = 1u; i < kMaxNodes; ++i) {
-        const Node& c = g_nodes[i];
-        if (!c.used || c.parent != ino) continue;
-        if (!first) (void)buf.push('\0');
-        first = false;
-        for (uint32_t k = 0; k < c.name_len; ++k) (void)buf.push(c.name[k]);
-        if (c.is_dir) (void)buf.push('/');
+    for (const Node* c = dir.children; c; c = c->next) {
+        if (!buf.empty()) (void)buf.push('\0');
+        (void)buf.append(c->name, c->name_len);
+        if (c->is_dir) (void)buf.push('/');
     }
     return static_cast<int32_t>(usr::read_slice(buf.data(), buf.size(), offset, dst, len));
 }
 
-bool is_ancestor(uint32_t anc, uint32_t node) {
-    uint32_t cur = node;
-    while (cur != 0u) {
-        if (cur == anc) return true;
-        if (cur == 1u) break;
-        cur = g_nodes[cur - 1u].parent;
-    }
-    return false;
+bool is_ancestor(const Node* anc, const Node* node) {
+    while (node && node != anc) node = node->parent;
+    return node != nullptr;
 }
 
-void init_tree(bool is_root, bool nfs) {
-    g_nodes[0] = Node{};
-    g_nodes[0].used = true;
-    g_nodes[0].is_dir = true;
-    g_nodes[0].parent = 1u;
-    g_nodes[0].name[0] = '/';
-    g_nodes[0].name_len = 1u;
-
+bool init_tree(bool is_root, bool nfs) {
+    Node* const root = g_fs.root();
+    constexpr usr::Owner kShared{0, 0, 01777};
+    Node* tmp = root;
     if (is_root) {
-        static constexpr const char* kDirs[] = {"boot", "dev", "etc", "mnt", "proc", "srv", "tmp"};
-        uint32_t tmp_ino = 0u;
-        for (const char* d : kDirs) {
-            const uint32_t ino = alloc_node(1u, d, usr::cstr_len(d), true);
-            if (usr::str_eq(d, "tmp")) tmp_ino = ino;
-        }
-        if (nfs) (void)alloc_node(1u, "nfs", 3u, true);
-        if (tmp_ino) (void)alloc_node(tmp_ino, "note", 4u, false, true);
+        static constexpr const char* kDirs[] = {"boot", "dev", "etc", "mnt", "proc", "srv"};
+        for (const char* d : kDirs)
+            if (!g_fs.make(root, d, usr::cstr_len(d), {}, true)) return false;
+        if (nfs && !g_fs.make(root, "nfs", 3u, {}, true)) return false;
+        tmp = g_fs.make(root, "tmp", 3u, kShared, true);
     } else {
-        (void)alloc_node(1u, "note", 4u, false, true);
+        root->owner = kShared;
     }
+    return tmp && g_fs.make(tmp, "note", 4u, {0, 0, 0644}, false, true);
+}
+
+int32_t open_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
+    const usr::IpcPathView pv(ring, msg);
+    if (!pv.ok()) return abi::kErrInval;
+    if (usr::is_fs_space(pv)) return usr::open_fs_space(msg.file_offset);
+    const usr::Client who(ring, msg);
+    Walked at;
+    const int32_t found = usr::walk(g_fs, who, pv.data(), pv.len(), true, at);
+    const int32_t status = usr::may_open(g_fs, who, found, at, msg.file_offset);
+    if (status < 0) return status;
+    const int32_t slot = g_fids.free_slot();
+    if (slot < 0) return abi::kErrNoMem;
+    if (found < 0) {
+        at.node = g_fs.make(at.dir, at.name, at.len,
+                            who.creates(at.dir->owner, abi::creation_mode(static_cast<uint32_t>(msg.file_offset), 0644u), false), false);
+        if (!at.node) return abi::kErrNoMem;
+        at.node->atime = at.node->mtime = at.node->ctime = at.dir->mtime = now(ring);
+    } else if ((msg.file_offset & abi::kOpenTrunc) != 0u && !at.node->is_dir) {
+        at.node->size = 0u;
+        at.node->mtime = now(ring);
+    }
+    ++at.node->opens;
+    g_fids[slot] = {true, (msg.file_offset & abi::kOpenWrite) != 0u, at.node};
+    return slot + 1;
+}
+
+int32_t write_file(abi::IoRing& ring, const abi::IpcMsg& msg, const char* client_page) {
+    if (!g_fids.open(msg.fid)) return abi::kErrBadFd;
+    Node& n = *g_fids[msg.fid - 1u].node;
+    if (!g_fids[msg.fid - 1u].writable) return abi::kErrPerm;
+    if (n.is_dir) return abi::kErrInval;
+    size_t len = msg.len;
+    if (!msg.shm_id && len > sizeof(msg.data)) len = sizeof(msg.data);
+    const char* const src = !msg.shm_id ? msg.data : client_page ? client_page + msg.shm_offset : nullptr;
+    if (!src) return abi::kErrInval;
+    if (len == 0u) return 0;
+    const uint64_t off = (msg.reserved & abi::kIpcFlagAppend) != 0u ? n.size : msg.file_offset;
+    if (off + len < off) return abi::kErrInval;
+    if (off + len > n.size) {
+        const int32_t status = g_fs.resize(n, off + len);
+        if (status < 0) return status;
+    }
+    __builtin_memcpy(n.data + off, src, len);
+    n.mtime = now(ring);
+    // Fault-injection hook for watchdog crash-recovery testing on /tmp/note.
+    if (n.is_note && msg.client_uid == 0 && usr::str_eq(reinterpret_cast<const char*>(n.data), n.size, "__CRASH__")) {
+        volatile uint32_t* bad = reinterpret_cast<volatile uint32_t*>(0x4);
+        *bad = 0xDEADu;
+    }
+    return static_cast<int32_t>(len);
+}
+
+int32_t make_dir(abi::IoRing& ring, const abi::IpcMsg& msg) {
+    const usr::IpcPathView pv(ring, msg);
+    if (!pv.ok()) return abi::kErrInval;
+    const usr::Client who(ring, msg);
+    Walked at;
+    const int32_t status = usr::may_create(g_fs, who, usr::walk(g_fs, who, pv.data(), pv.len(), false, at), at);
+    if (status < 0) return status;
+    const auto mode = abi::creation_mode(static_cast<uint32_t>(msg.file_offset), 0755u);
+    Node* const n = g_fs.make(at.dir, at.name, at.len, who.creates(at.dir->owner, mode, true), true);
+    if (!n) return abi::kErrNoMem;
+    n->atime = n->mtime = n->ctime = at.dir->mtime = now(ring);
+    return abi::kErrOk;
+}
+
+int32_t remove_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
+    const usr::IpcPathView pv(ring, msg);
+    if (!pv.ok()) return abi::kErrInval;
+    const usr::Client who(ring, msg);
+    Walked at;
+    const int32_t status = usr::may_remove(g_fs, who, usr::walk(g_fs, who, pv.data(), pv.len(), false, at), at);
+    if (status < 0) return status;
+    if (at.node->children) return abi::kErrBusy;
+    at.dir->mtime = now(ring);
+    g_fs.remove(at.node);
+    return abi::kErrOk;
+}
+
+int32_t rename_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
+    const usr::IpcRenamePaths rp(ring, msg);
+    if (!rp.ok()) return abi::kErrInval;
+    const usr::Client who(ring, msg);
+    Walked from, to;
+    const int32_t found = usr::walk(g_fs, who, rp.src(), rp.slen(), false, from);
+    const int32_t to_found = usr::walk(g_fs, who, rp.dst(), rp.dlen(), false, to);
+    const int32_t status = usr::may_rename(g_fs, who, found, from, to_found, to);
+    if (status < 0) return status;
+    Node* const old = to_found == abi::kErrOk ? to.node : nullptr;
+    if (old == from.node) return abi::kErrOk;
+    if (is_ancestor(from.node, to.dir) || (old && old->is_dir != from.node->is_dir)) return abi::kErrInval;
+    if (old && old->children) return abi::kErrBusy;
+    if (!g_fs.rename(from.node, to.dir, to.name, to.len)) return abi::kErrNoMem;
+    if (old) g_fs.remove(old);
+    from.dir->mtime = to.dir->mtime = now(ring);
+    return abi::kErrOk;
+}
+
+// The file of a request with a fid or a path, nullptr with the reason in status
+Node* find(abi::IoRing& ring, const usr::Client& who, const abi::IpcMsg& msg, int32_t& status) {
+    if (msg.fid != 0u) {
+        status = abi::kErrBadFd;
+        return g_fids.open(msg.fid) ? g_fids[msg.fid - 1u].node : nullptr;
+    }
+    const usr::IpcPathView pv(ring, msg);
+    Walked at;
+    status = pv.ok() ? usr::walk(g_fs, who, pv.data(), pv.len(), true, at) : static_cast<int32_t>(abi::kErrInval);
+    return status < 0 ? nullptr : at.node;
+}
+
+int32_t file_control(abi::IoRing& ring, const abi::IpcMsg& msg) {
+    using Op = abi::FileControl;
+    const auto op = static_cast<Op>(static_cast<uint32_t>(msg.file_offset));
+    if (op == Op::kSync) return abi::kErrOk;
+    if (op == Op::kReadlink) return abi::kErrInval;
+    if (op == Op::kGetLock || op == Op::kSetLock) return abi::kErrNotImpl;
+    char* const page = usr::map_client_shm(ring, static_cast<uint32_t>(msg.file_offset >> 32), 0u, 4096u);
+    if (!page) return abi::kErrInval;
+    const usr::Client who(ring, msg);
+    int32_t status = 0;
+    Node* const n = find(ring, who, msg, status);
+    if (!n) return status;
+    abi::FileAttributes a{};
+    if (op == Op::kStat || op == Op::kLstat) {
+        a.inode = n->ino;
+        a.mode = (n->is_dir ? kIfDir : kIfReg) | n->owner.mode;
+        a.size = static_cast<uint32_t>(n->size);
+        a.blocks = static_cast<uint32_t>((n->cap + 511u) / 512u);
+        a.block_size = kBlockSz;
+        a.links = n->parent || n == g_fs.root() ? 1u : 0u;
+        a.uid = n->owner.uid;
+        a.gid = n->owner.gid;
+        a.atime = static_cast<uint32_t>(n->atime.sec);
+        a.mtime = static_cast<uint32_t>(n->mtime.sec);
+        a.ctime = static_cast<uint32_t>(n->ctime.sec);
+        __builtin_memcpy(page, &a, sizeof(a));
+        return abi::kErrOk;
+    }
+    __builtin_memcpy(&a, page, sizeof(a));
+    status = who.change(n->owner, op, a);
+    if (status < 0) return status;
+    if (op == Op::kSetTimes) n->atime = {a.atime, 0u, 0u}, n->mtime = {a.mtime, 0u, 0u};
+    n->ctime = now(ring);
+    return abi::kErrOk;
 }
 
 } // namespace
@@ -249,18 +387,20 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
     }
-    const bool is_root = usr::str_eq(mount_at, "/");
-    init_tree(is_root, nfs);
+    if (!g_fs.init(ring) || !init_tree(usr::str_eq(mount_at, "/"), nfs)) usr::exit(ring, 1);
 
     // All entries in the initial tree share the mount time.
     const auto mounted = now(ring);
-    for (auto& node : g_nodes)
-        if (node.used) node.mtime = mounted;
+    auto stamp = [&](auto& self, Node* n) -> void {
+        n->atime = n->mtime = n->ctime = mounted;
+        for (Node* c = n->children; c; c = c->next) self(self, c);
+    };
+    stamp(stamp, g_fs.root());
 
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0,
                                reinterpret_cast<uintptr_t>(mount_at),
                                static_cast<uint32_t>(usr::cstr_len(mount_at)),
-                               abi::kServePrefix | abi::kServeFiles | abi::kServeFsSpace, 101);
+                               abi::kServePrefix | abi::kServeFiles | abi::kServeFsSpace | abi::kServeFileControl, 101);
     usr::set_serve_fstype(serve, "tmpfs");
     const int32_t ep = usr::ring_call(ring, serve);
     if (ep < 0) usr::exit(ring, 1);
@@ -275,209 +415,70 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         int32_t reply_status = abi::kErrInval;
         uint32_t stat_high = 0u;
-        const abi::ClockTime* mtime = nullptr;
-        const uint32_t op = msg.op;
+        const Node* seen = nullptr;
         const bool is_path_shm = (msg.reserved & abi::kIpcFlagPathShm) != 0u;
-        char* client_page = is_path_shm
+        const auto op = static_cast<abi::OpCode>(msg.op);
+        char* client_page = is_path_shm || op == abi::OpCode::kFileControl
             ? nullptr
             : usr::map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len);
 
-        if (op == static_cast<uint32_t>(abi::OpCode::kClose)) {
-            if (g_fids.open(msg.fid)) g_fids.close(msg.fid);
-            reply_status = abi::kErrOk;
-        } else if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
-            usr::IpcPathView pv(ring, msg);
-            if (!pv.ok()) {
-                reply_status = abi::kErrInval;
-            } else if (usr::is_fs_space(pv)) {
-                reply_status = usr::open_fs_space(msg.file_offset);
-            } else {
-                const bool excl = abi::must_create(msg.file_offset);
-                const bool create = (msg.file_offset & abi::kOpenCreate) != 0u;
-                MissingLeaf missing{};
-                uint32_t ino = resolve_path(pv.data(), pv.len(), create ? &missing : nullptr);
-                if (excl && ino != 0u) {
-                    reply_status = abi::kErrExists;
-                } else {
-                    if (ino == 0u && create && missing.parent != 0u) {
-                        ino = create_node(ring, missing.parent, missing.name, missing.len, false);
-                    }
-                    if (ino == 0u) {
-                        reply_status = create && missing.parent != 0u ? abi::kErrNoMem : abi::kErrNoEnt;
-                    } else {
-                        Node& n = g_nodes[ino - 1u];
-                        if ((msg.file_offset & abi::kOpenTrunc) != 0u && (msg.file_offset & abi::kOpenWrite) != 0u && !n.is_dir) {
-                            n.size = 0u;
-                            n.mtime = now(ring);
-                        }
-                        const int32_t slot = g_fids.free_slot();
-                        if (slot < 0) {
-                            reply_status = abi::kErrNoMem;
-                        } else {
-                            g_fids[slot].used = true;
-                            g_fids[slot].readable = (msg.file_offset & abi::kOpenRead) != 0u;
-                            g_fids[slot].writable = (msg.file_offset & abi::kOpenWrite) != 0u;
-                            g_fids[slot].append = (msg.file_offset & abi::kOpenAppend) != 0u;
-                            g_fids[slot].ino = ino;
-                            reply_status = slot + 1;
-                        }
-                    }
-                }
+        if (op == abi::OpCode::kClose) {
+            if (g_fids.open(msg.fid)) {
+                g_fs.close(g_fids[msg.fid - 1u].node);
+                g_fids.close(msg.fid);
             }
-        } else if (op == static_cast<uint32_t>(abi::OpCode::kRead)) {
+            reply_status = abi::kErrOk;
+        } else if (op == abi::OpCode::kDropLocks) {
+            reply_status = abi::kErrOk;
+        } else if (op == abi::OpCode::kOpen) {
+            reply_status = open_file(ring, msg);
+        } else if (op == abi::OpCode::kRead) {
             if (msg.shm_id == 0u || !client_page) {
                 reply_status = abi::kErrInval;
             } else if (msg.fid == usr::kFsSpaceFid) {
-                uint32_t used_inodes = 0u;
-                for (uint32_t i = 0u; i < kMaxNodes; ++i)
-                    if (g_nodes[i].used) ++used_inodes;
-                const uint64_t used_blocks = (g_used_bytes + kBlockSz - 1u) / kBlockSz;
-                const uint64_t free_blocks = used_blocks < kMaxBlocks ? (kMaxBlocks - used_blocks) : 0u;
-                reply_status = usr::read_fs_space(msg, client_page,
-                    {.blocks = kMaxBlocks, .free_blocks = free_blocks, .available_blocks = free_blocks,
-                     .inodes = kMaxNodes, .free_inodes = kMaxNodes - used_inodes, .block_size = kBlockSz},
-                    "tmpfs");
+                reply_status = usr::read_fs_space(msg, client_page, g_fs.space(), "tmpfs");
             } else if (!g_fids.open(msg.fid)) {
                 reply_status = abi::kErrBadFd;
             } else {
-                const uint32_t ino = g_fids[msg.fid - 1u].ino;
-                const Node& n = g_nodes[ino - 1u];
-                if (!n.used) {
-                    reply_status = abi::kErrNoEnt;
-                } else if (n.is_dir) {
-                    reply_status = read_dir_listing(ino, msg.file_offset, client_page + msg.shm_offset, msg.len);
-                } else {
-                    reply_status = static_cast<int32_t>(usr::read_slice(
-                        reinterpret_cast<const char*>(n.data), n.size, msg.file_offset,
-                        client_page + msg.shm_offset, msg.len));
-                }
+                const Node& n = *g_fids[msg.fid - 1u].node;
+                reply_status = n.is_dir
+                    ? read_dir_listing(n, msg.file_offset, client_page + msg.shm_offset, msg.len)
+                    : static_cast<int32_t>(usr::read_slice(reinterpret_cast<const char*>(n.data), n.size, msg.file_offset,
+                                                           client_page + msg.shm_offset, msg.len));
             }
-        } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-            if (!g_fids.open(msg.fid)) {
+        } else if (op == abi::OpCode::kWrite) {
+            reply_status = write_file(ring, msg, client_page);
+        } else if (op == abi::OpCode::kFtruncate) {
+            if (!g_fids.open(msg.fid) || !g_fids[msg.fid - 1u].writable) {
                 reply_status = abi::kErrBadFd;
-            } else {
-                const OpenFid& f = g_fids[msg.fid - 1u];
-                Node& n = g_nodes[f.ino - 1u];
-                if (!n.used || n.is_dir) {
-                    reply_status = abi::kErrInval;
-                } else {
-                    size_t nbytes = msg.len;
-                    if (!msg.shm_id && nbytes > sizeof(msg.data)) nbytes = sizeof(msg.data);
-                    const char* src = msg.shm_id ? (client_page ? client_page + msg.shm_offset : nullptr) : msg.data;
-                    if (!src) {
-                        reply_status = abi::kErrInval;
-                    } else {
-                        const size_t off = f.append ? n.size : static_cast<size_t>(msg.file_offset);
-                        if (!ensure_capacity(n, off + nbytes)) {
-                            reply_status = abi::kErrNoMem;
-                        } else {
-                            if (nbytes) {
-                                __builtin_memcpy(n.data + off, src, nbytes);
-                                n.mtime = now(ring);
-                            }
-                            if (off + nbytes > n.size) n.size = off + nbytes;
-                            reply_status = static_cast<int32_t>(nbytes);
-                            // Fault-injection hook for watchdog crash-recovery testing on /tmp/note.
-                            if (n.is_note && n.size == 9u &&
-                                usr::str_eq(reinterpret_cast<const char*>(n.data), n.size, "__CRASH__")) {
-                                volatile uint32_t* bad = reinterpret_cast<volatile uint32_t*>(0x4);
-                                *bad = 0xDEADu;
-                            }
-                        }
-                    }
-                }
+            } else if (!g_fids[msg.fid - 1u].node->is_dir) {
+                Node& n = *g_fids[msg.fid - 1u].node;
+                reply_status = g_fs.resize(n, msg.file_offset);
+                n.mtime = now(ring);
             }
-        } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
-            usr::IpcPathView pv(ring, msg);
-            uint32_t parent = 0u;
-            const char* leaf = nullptr;
-            size_t leaf_len = 0u;
-            if (!pv.ok() || !resolve_parent(pv.data(), pv.len(), parent, leaf, leaf_len)) {
-                reply_status = abi::kErrNoEnt;
-            } else if (dir_lookup(parent, leaf, leaf_len) != 0u) {
-                reply_status = abi::kErrExists;
-            } else {
-                reply_status = create_node(ring, parent, leaf, leaf_len, true) ? abi::kErrOk : abi::kErrNoMem;
-            }
-        } else if (op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
-            usr::IpcPathView pv(ring, msg);
-            if (!pv.ok()) {
-                reply_status = abi::kErrInval;
-            } else {
-                const uint32_t ino = resolve_path(pv.data(), pv.len());
-                if (ino <= 1u) {
-                    reply_status = ino == 1u ? abi::kErrPerm : abi::kErrNoEnt;
-                } else if (g_nodes[ino - 1u].is_dir && dir_has_children(ino)) {
-                    reply_status = abi::kErrBusy;
-                } else {
-                    g_nodes[g_nodes[ino - 1u].parent - 1u].mtime = now(ring);
-                    free_node(ino);
-                    reply_status = abi::kErrOk;
-                }
-            }
-        } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
-            usr::IpcPathView pv(ring, msg);
-            const char* s = pv.ok() ? pv.data() : nullptr;
-            const size_t slen = pv.ok() ? msg.len : 0u;
-            const char* d = (s && msg.shm_offset > 0u) ? (s + slen + 1u) : nullptr;
-            const size_t dlen = d ? msg.shm_offset : 0u;
-            uint32_t sp = 0u, dp = 0u;
-            const char *sleaf = nullptr, *dleaf = nullptr;
-            size_t sleaf_len = 0u, dleaf_len = 0u;
-            if (!s || !d || !resolve_parent(s, slen, sp, sleaf, sleaf_len) ||
-                !resolve_parent(d, dlen, dp, dleaf, dleaf_len)) {
-                reply_status = abi::kErrNoEnt;
-            } else {
-                const uint32_t ino = dir_lookup(sp, sleaf, sleaf_len);
-                if (ino <= 1u) {
-                    reply_status = abi::kErrNoEnt;
-                } else if (g_nodes[ino - 1u].is_dir && is_ancestor(ino, dp)) {
-                    reply_status = abi::kErrInval;
-                } else {
-                    const uint32_t dst_ino = dir_lookup(dp, dleaf, dleaf_len);
-                    if (dst_ino == ino) {
-                        reply_status = abi::kErrOk;
-                    } else if (dst_ino != 0u && g_nodes[dst_ino - 1u].is_dir && dir_has_children(dst_ino)) {
-                        reply_status = abi::kErrBusy;
-                    } else if (dleaf_len >= kNameMax) {
-                        reply_status = abi::kErrInval;
-                    } else {
-                        if (dst_ino != 0u) free_node(dst_ino);
-                        Node& n = g_nodes[ino - 1u];
-                        g_nodes[sp - 1u].mtime = g_nodes[dp - 1u].mtime = now(ring);
-                        n.parent = dp;
-                        n.name_len = static_cast<uint32_t>(dleaf_len);
-                        for (size_t k = 0; k < dleaf_len; ++k) n.name[k] = dleaf[k];
-                        n.name[dleaf_len] = '\0';
-                        reply_status = abi::kErrOk;
-                    }
-                }
-            }
-        } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
-            usr::IpcPathView pv(ring, msg);
-            const uint32_t ino = msg.fid != 0u
-                ? (g_fids.open(msg.fid) ? g_fids[msg.fid - 1u].ino : 0u)
-                : (pv.ok() ? resolve_path(pv.data(), pv.len()) : 0u);
-            if (ino == 0u || !g_nodes[ino - 1u].used) {
-                reply_status = abi::kErrNoEnt;
-            } else {
-                const Node& n = g_nodes[ino - 1u];
-                const uint32_t kind = n.is_dir ? 2u : 1u;
-                const uint32_t size = static_cast<uint32_t>(n.size);
-                mtime = &n.mtime;
+        } else if (op == abi::OpCode::kMkdir) {
+            reply_status = make_dir(ring, msg);
+        } else if (op == abi::OpCode::kUnlink) {
+            reply_status = remove_file(ring, msg);
+        } else if (op == abi::OpCode::kRename) {
+            reply_status = rename_file(ring, msg);
+        } else if (op == abi::OpCode::kFileControl) {
+            reply_status = file_control(ring, msg);
+        } else if (op == abi::OpCode::kStat) {
+            seen = find(ring, usr::Client(ring, msg), msg, reply_status);
+            if (seen) {
+                const uint32_t kind = seen->is_dir ? 2u : 1u;
+                const uint32_t size = static_cast<uint32_t>(seen->size);
                 stat_high = size >> 28;
-                abi::StatInfo st{};
-                st.size = size;
-                st.kind = kind;
+                reply_status = static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu));
                 if (!is_path_shm && msg.shm_id != 0u) {
-                    if (msg.shm_offset > 4096u || sizeof(abi::StatInfo) > 4096u - msg.shm_offset || !client_page) {
+                    abi::StatInfo st{};
+                    st.size = size;
+                    st.kind = kind;
+                    if (msg.shm_offset > 4096u || sizeof(abi::StatInfo) > 4096u - msg.shm_offset || !client_page)
                         reply_status = abi::kErrInval;
-                    } else {
+                    else
                         __builtin_memcpy(client_page + msg.shm_offset, &st, sizeof(st));
-                        reply_status = static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu));
-                    }
-                } else {
-                    reply_status = static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu));
                 }
             }
         } else {
@@ -485,11 +486,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
 
         auto reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_status), 104);
-        if (mtime) {
+        if (seen) {
             reply.aux[0] = abi::kReplyStat;
             reply.aux[1] = stat_high | abi::kReplyStatMtime;
-            reply.offset = mtime->sec;
-            reply.len = mtime->nsec;
+            reply.aux[2] = abi::kStatModeValid | seen->owner.mode;
+            reply.offset = seen->mtime.sec;
+            reply.len = seen->mtime.nsec;
         }
         usr::ring_call(ring, reply);
     }

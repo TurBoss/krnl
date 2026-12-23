@@ -35,7 +35,7 @@ void send(Iface* ifc, const Ip& src, const Ip& dst, size_t len) {
     uint8_t* m = tx_l4(false);
     m[2] = m[3] = 0;
     csum_store(m + 2, csum_end(csum_add(csum_pseudo(src, dst, kProtoIcmp6, len), m, len)));
-    (void)ip_output(Hop{ifc, dst, src}, dst, kProtoIcmp6, len, 255);
+    (void)ip_output(Hop{ifc, dst, src, true}, dst, kProtoIcmp6, len, 255);
 }
 
 size_t put_mac(uint8_t* m, uint8_t option, const Iface* ifc) {
@@ -149,7 +149,7 @@ void ndp_report(Iface* ifc, const Ip& ip) {
     m[0] = kListenerReport;
     __builtin_memcpy(m + 8, group.b, 16);
     csum_store(m + 2, csum_end(csum_add(csum_pseudo(src, group, kProtoIcmp6, 24), m, 24)));
-    (void)ip_output(Hop{ifc, group, src}, group, 0, 32, 1);
+    (void)ip_output(Hop{ifc, group, src, true}, group, 0, 32, 1);
 }
 
 bool ndp_input(const Rx& rx, const uint8_t* m, size_t len) {

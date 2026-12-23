@@ -104,7 +104,7 @@ inline bool fixed_textures(Cmd& c, const gpu::pipe::State& st, volatile uint32_t
             if (u != units || u >= 2 || !fixed_combiner(env.env, u)) return false;
         }
         const auto& t = b.tex;
-        if ((t.fmt != F::kR8G8B8A8Unorm && t.fmt != F::kB8G8R8A8Unorm) ||
+        if ((t.fmt != F::kR8G8B8A8Unorm && t.fmt != F::kB8G8R8A8Unorm && t.fmt != F::kX8B8G8R8Unorm) ||
             t.target != abi::PipeTexTarget::k2D || t.depth != 1 || t.samples != 1 || t.first_layer ||
             t.driver_layout || t.tiling || t.driver_zs || !t.width || !t.height || t.width > 16384 ||
             t.height > 16384 || t.levels > 15 || t.base_level >= t.levels || t.max_level < t.base_level ||
@@ -119,6 +119,8 @@ inline bool fixed_textures(Cmd& c, const gpu::pipe::State& st, volatile uint32_t
             unsigned sel = t.swizzle[i];
             if (sel > abi::kPipeSwz1) return false;
             if (t.fmt == F::kB8G8R8A8Unorm && (sel == 0 || sel == 2)) sel ^= 2;
+            constexpr unsigned kXbgr[4] = {3, 2, 1, 5}; // bytes X, B, G, R of FMT_8_8_8_8: R G B from W Z Y, alpha SEL_1
+            if (t.fmt == F::kX8B8G8R8Unorm && sel <= 3) sel = kXbgr[sel];
             swizzle |= sel << (16 + i * 3);
         }
         const unsigned width = (t.width >> t.base_level) ? t.width >> t.base_level : 1;

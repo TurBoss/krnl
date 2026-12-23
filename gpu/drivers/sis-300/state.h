@@ -22,6 +22,7 @@ uint32_t tex_pitch_300(uint32_t pitch); // mantissa | shift << 9, 0: none
 uint32_t tex_max_log2(Gen g);
 
 uint32_t texel_format(Gen g, PipeFmt fmt); // TextureSet format, 0: none
+inline bool tex_alpha(PipeFmt f) { return f != PipeFmt::kB5G6R5Unorm && f != PipeFmt::kB2G3R3Unorm; }
 bool target_format(PipeFmt fmt, uint32_t& dst, uint32_t& cpp);
 uint32_t pack_pixel(PipeFmt fmt, const float* rgba);
 // Origin and pitch of a linear surface or a texture level in the driver's layout, inside what the engines reach

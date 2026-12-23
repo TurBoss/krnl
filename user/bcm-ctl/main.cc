@@ -136,12 +136,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     static constexpr char kThermalPath[] = "/dev/thermal";
     static constexpr char kCpufreqPath[] = "/dev/cpufreq";
-    const int32_t ep_thermal = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+    const int32_t ep_thermal = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
                                                                   reinterpret_cast<uintptr_t>(kThermalPath),
-                                                                  sizeof(kThermalPath) - 1, 0, 20));
-    const int32_t ep_cpufreq = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                                  sizeof(kThermalPath) - 1, 0, 20), 0644));
+    const int32_t ep_cpufreq = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
                                                                   reinterpret_cast<uintptr_t>(kCpufreqPath),
-                                                                  sizeof(kCpufreqPath) - 1, 0, 21));
+                                                                  sizeof(kCpufreqPath) - 1, 0, 21), 0644));
     if (ep_thermal < 0 || ep_cpufreq < 0) usr::exit(ring, 1);
 
     const uint32_t t0 = mbox.query_u32(kTagGetTemperature, 0u);

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "hal/hal.h"
+#include "hw/uart16550.h"
 #include "platform.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
@@ -240,11 +241,11 @@ void uart_write(uint32_t reg, uint8_t val) {
 }
 
 void uart_putc_raw(char c) {
-    constexpr uint32_t kThr = 0, kLsr = 5, kLsrThre = 1u << 5;
+    using namespace hw;
     // Bounded, so that a UART that does not answer cannot stop the boot.
-    for (uint32_t i = 0; i < 1000000u && (uart_read(kLsr) & kLsrThre) == 0; ++i) {
+    for (uint32_t i = 0; i < 1000000u && (uart_read(kUartLsr) & kUartLsrThre) == 0; ++i) {
     }
-    uart_write(kThr, static_cast<uint8_t>(c));
+    uart_write(kUartThr, static_cast<uint8_t>(c));
 }
 
 void console_putc(char c) {

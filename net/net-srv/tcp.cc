@@ -218,9 +218,10 @@ void finish(const Hop& hop, const Ip& dst, uint8_t* t, size_t len) {
     (void)ip_output(hop, dst, kProtoTcp, len, 64, true);
 }
 
-void send_reset(const Rx& rx, uint16_t lport, uint16_t rport, uint32_t seq, uint32_t ack, uint8_t flags) {
+void send_reset(const Rx& rx, uint16_t lport, uint16_t rport, uint32_t seq, uint32_t ack, uint8_t flags, bool control = false) {
     Hop hop;
     if (!route_find(rx.src, rx.dst, rx.src.link_local() ? rx.ifc : nullptr, &hop)) return;
+    hop.control = control;
     uint8_t* t = tx_l4(rx.src.v4());
     wr_be16(t, lport);
     wr_be16(t + 2, rport);
@@ -898,9 +899,20 @@ void tcp_input(const Rx& rx, const uint8_t* t, size_t len) {
     if (flags & kRst) return;
     Conn* l = listener(rx.dst, dport);
     if ((flags & (kSyn | kAck)) == kSyn && (l || (dport == 80 && rx.dst.loopback()))) return accept_syn(l, rx, t, hl);
-    if (flags & kAck) send_reset(rx, dport, sport, ack, 0, kRst);
-    else send_reset(rx, dport, sport, 0, seq + n + (flags & kSyn ? 1u : 0u) + (flags & kFin ? 1u : 0u), kRst | kAck);
+    tcp_refuse(rx, t, len);
 }
+
+void tcp_refuse(const Rx& rx, const uint8_t* t, size_t len, bool control) {
+    const size_t hl = (t[12] >> 4) * 4u;
+    const uint8_t flags = t[13];
+    if (hl > len || (flags & kRst) || rx.group || rx.src.any() || rx.src.multicast()) return;
+    const uint16_t sport = rd_be16(t), dport = rd_be16(t + 2);
+    const uint32_t end = rd_be32(t + 4) + static_cast<uint32_t>(len - hl) + (flags & kSyn ? 1u : 0u) + (flags & kFin ? 1u : 0u);
+    if (flags & kAck) send_reset(rx, dport, sport, rd_be32(t + 8), 0, kRst, control);
+    else send_reset(rx, dport, sport, 0, end, kRst | kAck, control);
+}
+
+bool tcp_known(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport) { return lookup(local, lport, remote, rport); }
 
 void tcp_icmp(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport, uint32_t seq, IcmpErr err, uint32_t mtu) {
     Conn* c = lookup(local, lport, remote, rport);

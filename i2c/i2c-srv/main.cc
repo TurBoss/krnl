@@ -18,6 +18,7 @@ KRNL_MOD_ROLE("i2c");
 KRNL_MOD_CAPS("server");
 KRNL_MOD_AUTO(1);
 KRNL_MATCH_PCI_CLASS("0c:05");
+KRNL_MATCH_PCI_CLASS("0c:80");
 KRNL_MATCH_ACPI("ACPI0001");
 KRNL_MATCH_ACPI("ACPI0005");
 KRNL_MATCH_DT("brcm,bcm2835-i2c");
@@ -505,9 +506,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kHwmonPath[] = "/dev/hwmon/i2c";
     const int32_t ep_i2c = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kI2cPath),
                                                               sizeof(kI2cPath) - 1, 1, 20));
-    const int32_t ep_hwmon = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+    const int32_t ep_hwmon = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
                                                                   reinterpret_cast<uintptr_t>(kHwmonPath),
-                                                                  sizeof(kHwmonPath) - 1, 0, 21));
+                                                                  sizeof(kHwmonPath) - 1, 0, 21), 0644));
     if (ep_i2c < 0 || ep_hwmon < 0) {
         i2c::host_log("[i2c] cannot register /dev/i2c or /dev/hwmon/i2c");
         usr::exit(ring, 1);

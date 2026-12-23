@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/modinfo.h"
+#include "common/lru_cache.h"
 #include "common/random.h"
 #include "common/stop.h"
 #include "net.h"
@@ -42,6 +43,7 @@ void run_timers() {
     ip_timers();
     tcp_timers();
     wg_timers();
+    fw_timers();
     queries_timers();
     files_timers();
 }
@@ -106,6 +108,8 @@ bool utc_time(uint64_t* sec, uint32_t* nsec) {
     *sec = t.sec, *nsec = t.nsec;
     return true;
 }
+
+uint64_t ram_bytes() { return usr::query_system_ram_bytes(g_ring); }
 
 } // namespace net
 

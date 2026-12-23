@@ -270,6 +270,7 @@ struct Card {
         case 3: return {{f(10, 5), f(5, 5), f(0, 5), f(15, 1)}};
         case 4: return {{f(11, 5), f(5, 6), f(0, 5), 1}};
         case 15: return {{f(8, 4), f(4, 4), f(0, 4), f(12, 4)}};
+        case 7: return {{f(5, 3), f(2, 3), f(0, 2), 1}};
         default: return unpack(v);
         }
     }
@@ -336,7 +337,7 @@ struct Card {
         return t;
     }
     bool texture_ok(const Tex& t, bool primary) {
-        if (!cpp_of(t.fmt) || t.fmt == 2 || t.fmt == 7 || t.lw > 10 || t.lh > 10) return fail("texture format %u, size %x", t.fmt, R(kTexSizePitch)), false;
+        if (!cpp_of(t.fmt) || t.fmt == 2 || t.lw > 10 || t.lh > 10) return fail("texture format %u, size %x", t.fmt, R(kTexSizePitch)), false;
         if (primary && t.lmax != std::max(t.lw, t.lh)) return fail("TEX_SIZE_PITCH %x", R(kTexSizePitch)), false;
         for (uint32_t i = 0; i <= t.lmax; ++i)
             if (t.off[i] & 7) return fail("TEX_%u_OFF %x", i, t.off[i]), false;
