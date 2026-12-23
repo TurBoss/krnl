@@ -497,6 +497,7 @@ bool dp_config(const Output& o, const modes::ModeTiming& t, intel::DpLink& l) {
 bool modeset(Device& d, Port port, const modes::ModeTiming& t) {
     const uint32_t pitch = (t.hdisplay * 4u + 63) & ~63u;
     if (uint64_t{pitch} * t.vdisplay > d.vram_bytes) return d.fail("display: mode exceeds the pool");
+    if (pitch > 32768) return d.fail("display: stride above 32 KiB"); // DSPSTRIDE limit of SNB, IVB and HSW (HSW vol. 2c p.725)
     if (!(d.hsw() ? hsw_modeset(d, port, t) : snb_modeset(d, port, t))) return false;
     Display& s = d.disp;
     s.out = port, s.width = t.hdisplay, s.height = t.vdisplay, s.refresh = modes::mode_refresh(t), s.can_scale = true;

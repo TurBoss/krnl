@@ -250,15 +250,43 @@ bool snb_display_init(Device& d, uint32_t fb) {
 }
 
 // The preferred timing of the lit port's sink, or of the first port with one when the firmware lit none we know
-static bool boot_modeset(Device& d) {
+static bool boot_timing(Device& d, modes::ModeTiming& t) {
     Display& s = d.disp;
     for (uint32_t p = 0; p < static_cast<uint32_t>(Port::kCount) && !active_output(d); ++p)
         if (s.outputs[p].sink != Sink::kNone) s.out = static_cast<Port>(p), s.pipe = s.trans = 0;
     const Output* o = active_output(d);
+    return (o && modes::mode_preferred(o->edid, o->max_clock, t)) || d.fail("display: no sink with a timing for a mode set");
+}
+
+static bool boot_modeset(Device& d) {
     modes::ModeTiming t;
-    if (!o || !modes::mode_preferred(o->edid, o->max_clock, t)) return d.fail("display: no sink with a timing for a mode set");
-    d.log("display: full mode set at boot on port ", static_cast<uint32_t>(s.out));
+    if (!boot_timing(d, t)) return false;
+    d.log("display: full mode set at boot on port ", static_cast<uint32_t>(d.disp.out));
     return mode_apply(d, t);
+}
+
+static uint32_t pipes(const Device& d);
+
+// Without a firmware framebuffer: planes and cursors off, the sinks found; bytes of the scanout boot_modeset() sets
+uint64_t display_cold_bytes(Device& d) {
+    for (uint32_t p = 0; p < pipes(d); ++p) {
+        planes_off(d, p);
+        d.wr(reg::kCurCntr + p * cursor_stride(d), 0);
+    }
+    outputs_detect(d);
+    modes::ModeTiming t;
+    if (!boot_timing(d, t)) return 0;
+    return uint64_t{(t.hdisplay * 4u + 63) & ~63u} * t.vdisplay;
+}
+
+bool display_cold(Device& d, uint64_t bytes) {
+    d.fb_bytes = bytes;
+    fences_clear(d);
+    flips_and_cursor(d);
+    outputs_hooks(d);
+    d.disp.can_scale = true;
+    d.hw_set_mode = set_mode_hook;
+    return boot_modeset(d);
 }
 
 // Apple's firmware shows an X-tiled surface behind a fence; the kernel writes linear rows there.

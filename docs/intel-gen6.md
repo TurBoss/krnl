@@ -290,7 +290,7 @@ A failed mode set falls back to the EDID's preferred timing. The sequence is tha
 - Host model and tests in `tmp/gen6-disp` (not committed).
 - Open: Ivy Bridge has no PCI IDs in the driver yet; interlaced modes; HDMI 12 bpc and audio; HDMI clocks below 25 MHz
   (multiplier); the IVB "enable during vertical active with inverted VSYNC" HDMI workaround; backlight PWM (the firmware's is
-  kept); eDP on PCH port D without the VBT; boot without a firmware framebuffer.
+  kept); eDP on PCH port D without the VBT.
 
 ### Haswell (`modeset_hsw.cc`, `iclk.cc`)
 
@@ -334,6 +334,11 @@ A failed mode set falls back to the EDID's preferred timing. The sequence is tha
   timing of the lit port's sink at boot (Sandy Bridge and Haswell); without a known lit port the first port with a sink.
   Haswell does the same when the firmware's plane shows X tiles or no size fits. A DDI the firmware left on without a
   transcoder goes off before it is enabled.
+- Without a firmware framebuffer the driver finds the sinks first, maps the scanout for the preferred timing at GTT offset 0
+  to the start of stolen memory (below `0x1082c0` reserved, else the last MiB), or to system pages when stolen memory is too
+  small, and anchors the pool there; the mode set follows. The plane reads through the GTT, so the pages need not be
+  contiguous; the base is 4 KiB aligned (256 KiB at 0), the 128 PTEs behind the surface are mapped with the pool, the linear
+  stride is a multiple of 64 bytes and at most 32 KiB (HSW vol. 2c p.725-727, the same limit in SNB/IVB `DSPSTRIDE`).
 - After a mode set WM0 and the line time are those of the new timing; the LP watermarks of self refresh are computed again
   when self refresh was on.
 - Order on hardware (TWO, desktop Haswell with LPT-H; Surface Pro 3 for eDP on DDI A):
