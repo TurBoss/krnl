@@ -100,6 +100,13 @@ bool Driver::wait_idle() {
     return fail("GPU hang");
 }
 
+const uint8_t* Driver::cpu_of(uint64_t off, uint64_t bytes) const {
+    const uint64_t vram = space_.vram();
+    if (off >= vram) return space_.cpu(off, bytes);
+    if (!dev_ || !dev_->pixels || bytes > vram - off) return nullptr;
+    return reinterpret_cast<const uint8_t*>(const_cast<const uint32_t*>(dev_->pixels)) + off;
+}
+
 bool Driver::write(uint64_t off, const void* data, uint32_t bytes) {
     if (!bytes) return true;
     uint64_t iova = 0;
@@ -393,11 +400,8 @@ void Driver::hook(FbDev& d) {
         };
         d.hw_sys_unmap = [](FbDev*, uint64_t off) { g_driver->space_.unmap(off); };
     }
-    d.hw_sys_cpu = [](const FbDev* self, uint64_t off, uint64_t bytes) -> uint8_t* {
-        const uint64_t vram = g_driver->space_.vram();
-        if (off >= vram) return g_driver->space_.cpu(off, bytes);
-        if (!self->pixels || bytes > vram - off) return nullptr;
-        return reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(self->pixels)) + off;
+    d.hw_sys_cpu = [](const FbDev*, uint64_t off, uint64_t bytes) -> uint8_t* {
+        return const_cast<uint8_t*>(g_driver->cpu_of(off, bytes));
     };
 
     d.pipe_write = [](FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {

@@ -11,8 +11,9 @@ constexpr uint64_t kPage = mmu::kPage;
 constexpr uint64_t page_up(uint64_t v) { return (v + kPage - 1) & ~(kPage - 1); }
 } // namespace
 
-uint32_t Space::flags() const {
-    return mmu::kRead | mmu::kWrite | mmu::kNoExec | (p_->dma_coherent ? uint32_t(mmu::kCached) : 0u);
+uint32_t Space::flags(bool exec) const {
+    return mmu::kRead | mmu::kWrite | (exec ? 0u : uint32_t(mmu::kNoExec)) |
+           (p_->dma_coherent ? uint32_t(mmu::kCached) : 0u);
 }
 
 bool Space::init(const Platform& p, mmu::PageTable& pt, uint32_t asid, uint64_t vram_pa, uint64_t vram_bytes,
@@ -77,7 +78,7 @@ void Space::drop(size_t i) {
     maps_.pop();
 }
 
-bool Space::take(uint64_t bytes, uint64_t& off, uint8_t*& cpu, uint64_t& size) {
+bool Space::take(uint64_t bytes, uint64_t& off, uint8_t*& cpu, uint64_t& size, bool exec) {
     if (!p_ || !bytes || !p_->dma_alloc || bytes > reach_) return false;
     const uint64_t sz = page_up(bytes);
     // 2 MiB alignment lets large buffers use block mappings
@@ -85,7 +86,7 @@ bool Space::take(uint64_t bytes, uint64_t& off, uint8_t*& cpu, uint64_t& size) {
     if (!o) return false;
     Map m{o, sz, nullptr, {}};
     if (!p_->dma_alloc(p_->ctx, sz, m.buf) || !m.buf.cpu) return heap_.release(o, sz), false;
-    if (!pt_->map(kBase + o, m.buf.pa, sz, flags()) || !add({o, sz, m.buf.cpu, m.buf})) {
+    if (!pt_->map(kBase + o, m.buf.pa, sz, flags(exec)) || !add({o, sz, m.buf.cpu, m.buf})) {
         pt_->unmap(kBase + o, sz);
         p_->dma_free(p_->ctx, m.buf);
         heap_.release(o, sz);

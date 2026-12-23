@@ -27,6 +27,8 @@ public:
     void release();
 
     pm4::Writer& cmd() { return w_; }
+    // The recorded words, for emitters that append to an IB vector
+    usr::Vec<uint32_t>& words() { return words_; }
     bool empty() const { return words_.size() == 0; }
     // Drops what was recorded after mark(), for operations that fail halfway
     size_t mark() const { return words_.size(); }

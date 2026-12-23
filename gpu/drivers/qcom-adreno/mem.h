@@ -35,8 +35,8 @@ public:
     // Shared buffers need IO-coherent GPU accesses: the CPU does not flush them
     bool can_share() const { return p_ && p_->dma_coherent; }
 
-    // Zeroed system memory; size: what it holds of the address space
-    bool take(uint64_t bytes, uint64_t& off, uint8_t*& cpu, uint64_t& size);
+    // Zeroed system memory; size: what it holds of the address space; exec: shader code may be fetched from it
+    bool take(uint64_t bytes, uint64_t& off, uint8_t*& cpu, uint64_t& size, bool exec = false);
     // Frees system memory of take; returns its size, 0 for an unknown offset
     uint64_t give(uint64_t off);
     // count pages of page bytes at the bus addresses, the CPU mapping cpu
@@ -56,7 +56,7 @@ private:
     const Map* at(uint64_t off) const;
     bool add(const Map& m);
     void drop(size_t i);
-    uint32_t flags() const;
+    uint32_t flags(bool exec = false) const;
 
     const Platform* p_ = nullptr;
     mmu::PageTable* pt_ = nullptr;

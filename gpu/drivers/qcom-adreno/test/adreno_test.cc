@@ -2778,6 +2778,20 @@ static void test_hooks() {
         CHECK(!d.hw_sys_cpu(&d, (4u << 20) - 8, 16));
         d.hw_sys_give(&d, off);
         CHECK_EQ(d.sys_used, 0u);
+        // Shader memory: executable, the gpu-srv window is not
+        uint64_t co = 0, cs = 0;
+        uint8_t* cc = nullptr;
+        CHECK(drv.space().take(100, co, cc, cs, true) && cs == 4096);
+        CHECK(drv.space().cpu(co, 100) == cc);
+        uint64_t desc = 0;
+        const uint64_t root = drv.context().pt.root_pa();
+        CHECK(walk(m.phys, root, 48, mem::Space::iova(co), &desc) != ~0ull && !(desc & mmu::kDescXn));
+        uint64_t so = 0, ss = 0;
+        uint8_t* sc = nullptr;
+        CHECK(drv.space().take(100, so, sc, ss));
+        CHECK(walk(m.phys, root, 48, mem::Space::iova(so), &desc) != ~0ull && (desc & mmu::kDescXn));
+        CHECK_EQ(drv.space().give(so), 4096u);
+        CHECK_EQ(drv.space().give(co), 4096u);
         CHECK(!d.hw_sys_take(&d, 17u << 20, off, cpu));
 
         // Writes go through staging memory and the 2D engine, ordered by fences
