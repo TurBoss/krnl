@@ -59,7 +59,8 @@ bool display_mode_ok(const Display& d, const modes::ModeTiming& m);
 // Full modeset of DC, PLL and HDMI; the scanout is kept if it fits the new mode
 bool display_set_mode(Display& d, const modes::ModeTiming& m);
 // Window A from an IOVA (no scaling, at 0,0). Takes effect at the next frame start; wait: until latched (vblank).
-// Linear: pitch multiple of 8 (Linux pitch_align), tiled: pitch multiple of 256 and iova 256-byte aligned.
+// Linear: pitch multiple of 8 (Linux pitch_align), tiled: pitch multiple of 256 and iova 256-byte aligned (the DC
+// tiled base alignment is UNVERIFIED; 256 = one tile).
 bool display_scanout(Display& d, uint32_t iova, uint32_t pitch, uint32_t w, uint32_t h, Format fmt, bool tiled, bool wait);
 // A queued scanout change that the DC has not latched yet
 bool display_flip_pending(Display& d);

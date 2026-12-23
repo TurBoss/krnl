@@ -72,10 +72,13 @@ bool poll_clear(const Display& d, uint32_t off, uint32_t mask) {
     return false;
 }
 
-// Latches the assembly copies: immediately when stopped, else at the next frame start (Linux tegra_dc_commit)
+// Latches the assembly copies: immediately when stopped, else at the next frame start (Linux tegra_dc_commit).
+// ACT_REQ reads back set until latched: U-Boot tegra124/display.c:120-129 polls it; for T20/T30 UNVERIFIED
 void commit(const Display& d, uint32_t windows) {
     dw(d, kStateControl, (windows << 8) | kGeneralUpdate);
+    (void)dr(d, kStateControl);
     dw(d, kStateControl, windows | kGeneralActReq);
+    (void)dr(d, kStateControl);
 }
 
 uint32_t bytes_pp(Format f) { return f == Format::kB5G6R5 ? 2 : 4; }
@@ -171,7 +174,8 @@ void dc_program(const Display& d, const modes::ModeTiming& m) {
     dw(d, kIntPolarity, kUfOfInts);
     dw(d, kMemHighPriority, 0x20u << 16 | 0x20u << 8 | 0x20u);
     dw(d, kMemHighPriorityTimer, 1u << 16 | 1u << 8 | 1u);
-    // VBLANK status is polled; no DC interrupt reaches the CPU (INT_MASK stays 0)
+    // VBLANK status is polled, INT_MASK 0: ENABLE gating the status and MASK the IRQ line is taken from the Linux
+    // usage (dc.c:1887, 2331-2337), UNVERIFIED in documentation
     dw(d, kIntEnable, kVblankInt | kUfOfInts);
     dw(d, kIntMask, 0);
     dw(d, kBorderColor, 0);

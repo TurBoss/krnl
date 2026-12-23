@@ -179,6 +179,7 @@ void hdmi_disable(uintptr_t hdmi) {
     wr(hdmi + kIntMask, 0);
 }
 
+// A running HDMI output: SOR attached and awake, powered up; the head from INPUT_CONTROL (bootloader state UNVERIFIED)
 int32_t hdmi_active_head(uintptr_t hdmi) {
     const uint32_t st1 = rd(hdmi + kSorState1), pwr = rd(hdmi + kSorPwr);
     if (!(st1 & kStateAttached) || (st1 & 3u) != kStateAwake || !(pwr & kPwrNormalPu)) return -1;
