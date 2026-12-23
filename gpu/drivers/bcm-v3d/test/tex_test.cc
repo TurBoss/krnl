@@ -1,0 +1,130 @@
+// Host tests of the V3D texture and sampler records, formats and texture copies
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/bcm-v3d/format.h"
+#include "drivers/bcm-v3d/records.h"
+#include "drivers/bcm-v3d/texture.h"
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
+
+using namespace fb::v3d;
+namespace P = gpu::pipe;
+
+static int g_fail = 0;
+#define CHECK(c)                                                                 \
+    do {                                                                         \
+        if (!(c)) ++g_fail, std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c); \
+    } while (0)
+
+static void test_half() {
+    CHECK(half(1.0f) == 0x3c00 && half(-2.0f) == 0xc000 && half(0.0f) == 0 && half(65504.0f) == 0x7bff);
+    CHECK(half(1e6f) == 0x7c00 && half(5.9604645e-8f) == 1 && half(0.5f) == 0x3800);
+}
+
+static void test_clear_color() {
+    const float c[4] = {1.0f, 0.5f, 0.0f, 0.25f};
+    const uint32_t bits[4] = {};
+    uint32_t out[4];
+    clear_color(rt_format(abi::PipeFmt::kR8G8B8A8Unorm), c, bits, out);
+    CHECK(out[0] == (0xffu | 0x80u << 8 | 0x00u << 16 | 0x40u << 24));
+    clear_color(rt_format(abi::PipeFmt::kB8G8R8A8Unorm), c, bits, out); // the TLB holds it R/B swapped
+    CHECK(out[0] == (0x00u | 0x80u << 8 | 0xffu << 16 | 0x40u << 24));
+    clear_color(rt_format(abi::PipeFmt::kR16G16B16A16Float), c, bits, out);
+    CHECK(out[0] == (0x3c00u | 0x3800u << 16) && out[1] == (0u | 0x3400u << 16));
+    const uint32_t ints[4] = {1, 2, 3, 0xffffffffu};
+    clear_color(rt_format(abi::PipeFmt::kR32G32B32A32Uint), c, ints, out);
+    CHECK(out[0] == 1 && out[3] == 0xffffffffu);
+}
+
+static void test_records() {
+    for (uint32_t ver : {42u, 71u}) {
+        rec::ShaderState s;
+        s.fs.code = 0x123450, s.fs.uniforms = 0x200000, s.vs.code = 0x223458, s.cs.code = 0x323460, s.varyings = 5;
+        s.fs.four_thread = true, s.cs.min_in = 3, s.vs.out_seg = 2;
+        uint8_t b[64] = {};
+        rec::shader_state(b, ver, s);
+        const cl::Bits p{b};
+        const uint32_t base = ver >= 71 ? 64 : 96;
+        CHECK(p.get(24, 8) == 5 && p.get(44, 4) == 2 && p.get(48, 4) == 2);
+        CHECK(p.get(base, 1) == 1 && (p.get(base, 32) & ~7u) == 0x123450 && p.get(base + 32, 32) == 0x200000);
+        CHECK((p.get(base + 64, 32) & ~7u) == 0x223458 && (p.get(base + 128, 32) & ~7u) == 0x323460);
+        CHECK(p.get(rec::shader_state_bytes(ver) * 8, 32) == 0);
+    }
+    rec::Attr a;
+    CHECK(rec::attr_format(abi::PipeFmt::kR8G8B8A8Unorm, a) && a.size == 4 && a.type == rec::kByte && a.normalized);
+    a.addr = 0x1000, a.stride = 16, a.max_index = 99, a.vs_reads = 4, a.cs_reads = 1;
+    uint8_t b[16] = {};
+    rec::attr(b, a);
+    const cl::Bits p{b};
+    CHECK(p.get(0, 32) == 0x1000 && p.get(32, 2) == 0 && p.get(34, 3) == rec::kByte && p.get(38, 1) == 1);
+    CHECK(p.get(40, 4) == 1 && p.get(44, 4) == 4 && p.get(64, 32) == 16 && p.get(96, 32) == 99);
+}
+
+static void test_tex_state() {
+    P::Texture t;
+    t.fmt = abi::PipeFmt::kB8G8R8A8Unorm, t.width = 256, t.height = 128, t.levels = 9;
+    t.swizzle[3] = abi::kPipeSwz1;
+    for (uint32_t ver : {42u, 71u}) {
+        Layout l;
+        CHECK(tex_layout(ver, t, l));
+        tex::State s;
+        CHECK(tex_state(ver, t, l, 0x400000, s));
+        uint8_t b[tex::kStateBytes] = {};
+        tex::texture_state(b, ver, s);
+        const cl::Bits p{b};
+        CHECK(p.get(0, 32) == 0x400000 && p.get(58, 14) == 256 && p.get(72, 14) == 128 && p.get(100, 7) == 4);
+        CHECK(p.get(108, 3) == tex::kB && p.get(111, 3) == tex::kG && p.get(114, 3) == tex::kR && p.get(117, 3) == tex::kOne);
+        CHECK(p.get(120, 4) == 8 && p.get(124, 4) == 0);
+        CHECK(p.get(134, 1) == s.level0_uif && p.get(107, 1) == s.level0_uif);
+    }
+    CHECK(!tex::format(abi::PipeFmt::kB5G5R5A1Unorm).ok());
+}
+
+static void test_sampler() {
+    P::Sampler in;
+    in.border[0] = 1.0f, in.border[1] = 0.5f, in.border[2] = 0.25f, in.border[3] = 2.0f;
+    in.wrap[0] = abi::PipeWrap::kClampToBorder, in.mip = abi::PipeMipFilter::kNone, in.max_aniso = 16;
+    P::Texture t;
+    t.fmt = abi::PipeFmt::kB8G8R8A8Unorm;
+    tex::Sampler s;
+    sampler(42, in, t, s);
+    // BGRA in memory: the first channel of the TMU is blue; 16-bit returns take halfs on 4.2, clamped to [0, 1]
+    CHECK(s.border[0] == half(0.25f) && s.border[1] == half(0.5f) && s.border[2] == half(1.0f) && s.border[3] == half(1.0f));
+    CHECK(s.max_lod <= 1.0f / 256.0f && s.aniso && s.max_aniso == 3 && s.wrap_s == tex::kBorder);
+    sampler(71, in, t, s);
+    CHECK(s.border[0] == __builtin_bit_cast(uint32_t, 0.25f));
+    uint8_t b[tex::kSamplerBytes] = {};
+    tex::sampler_state(b, s);
+    const cl::Bits p{b};
+    CHECK(p.get(48, 3) == tex::kBorder && p.get(58, 3) == 7 && p.get(61, 2) == 3 && p.get(64, 32) == s.border[0]);
+}
+
+static void test_copy() {
+    std::mt19937 rng(7);
+    P::Texture t;
+    t.fmt = abi::PipeFmt::kR8G8B8A8Unorm, t.width = 100, t.height = 70, t.levels = 3, t.depth = 2;
+    t.target = abi::PipeTexTarget::k2DArray;
+    Layout l;
+    CHECK(tex_layout(42, t, l));
+    std::vector<uint8_t> mem(l.alloc_size), in(100 * 70 * 4), out(in.size());
+    for (auto& v : in) v = static_cast<uint8_t>(rng());
+    CHECK(tex_copy(l, mem.data(), 1, 1, 3, 5, 40, 20, in.data(), true));
+    CHECK(tex_copy(l, mem.data(), 1, 1, 3, 5, 40, 20, out.data(), false));
+    CHECK(std::memcmp(in.data(), out.data(), 40 * 20 * 4) == 0);
+    CHECK(!tex_copy(l, mem.data(), 1, 1, 30, 0, 40, 20, in.data(), true)); // level 1 is 50 wide
+}
+
+int main() {
+    test_half();
+    test_clear_color();
+    test_records();
+    test_tex_state();
+    test_sampler();
+    test_copy();
+    if (g_fail) return std::fprintf(stderr, "tex_test: %d failures\n", g_fail), 1;
+    std::printf("tex_test: all passed\n");
+    return 0;
+}
