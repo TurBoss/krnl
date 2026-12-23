@@ -1493,7 +1493,6 @@ bool emit_vertex(Device& d, Pb& pb, const P::State& st, const Prog& vp) {
         if ((c.inst_mask ^ inst) >> loc & 1) pb.mthd(k3d, mVtxPerInstance + loc * 4, inst >> loc & 1);
     }
     c.fetch_mask = fetch, c.inst_mask = inst;
-    d.accel->fetch_mask = fetch;
     return true;
 }
 

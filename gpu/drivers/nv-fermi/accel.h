@@ -1,4 +1,4 @@
-// NVIDIA GF100 3D context shared by the fixed-function hooks (accel.cc) and the programmable pipe (pipe.cc)
+// NVIDIA GF100 3D context shared by the 2D hooks and 3D setup (accel.cc) and the programmable pipe (pipe.cc)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -14,8 +14,8 @@ namespace fb::nvf {
 
 inline constexpr uint32_t k3d = 0, kCp = 1, kM2mf = 2, k2d = 3;
 inline constexpr uint32_t kTexEntries = 2048;
-inline constexpr uint32_t kTexAccel = 1024; // TIC/TSC [0, kTexAccel) for accel.cc, the rest for pipe.cc
-inline constexpr uint64_t kCodeAccel = 256 * 1024;  // append-only fixed-function programs
+inline constexpr uint32_t kTexAccel = 1024; // TIC/TSC [kTexAccel, kTexEntries) for pipe.cc
+inline constexpr uint64_t kCodeAccel = 256 * 1024;  // start of the pipe programs in the code segment
 inline constexpr uint64_t kCodeSize = 2048 * 1024; // initial code segment, [kCodeAccel, size) for pipe programs
 inline constexpr uint64_t kCodeMax = 8u << 20;     // code_grow() limit, as Mesa nvc0_program_upload
 inline constexpr uint64_t kCodePad = 0x800;
@@ -26,8 +26,6 @@ static_assert(k3d == nv::gf100::k3d && k2d == nv::gf100::k2d);
 using nv::gf100::fu;
 using nv::gf100::hi;
 using nv::gf100::lo;
-using nv::gf100::nv_cmp;
-using nv::gf100::nv_stencil_op;
 
 inline uint32_t next_seq(const Device& d) { return d.chan.seq + 1; }
 inline void wait_seq(Device& d, uint32_t seq) {
@@ -39,54 +37,14 @@ using Ring = nv::SegRing<Device>; // streaming ring of the channel (nv-common/se
 struct PipeCtx;
 
 struct Accel {
-    struct Prog {
-        uint32_t key, off;
-        uint8_t gprs;
-    };
-    struct ZSurf {
-        uint64_t vram = ~0ull;
-        uint32_t pitch_px = 0, height = 0;
-        bool z24 = false;
-    };
-
     Mem code, txc, cb, runout, tls, vab;
     uint32_t tls_thread = kTlsThreadMin; // l[] bytes per thread the TLS area holds
-    Ring vtx;
-    uint64_t code_put = 0;
     gpu::RangeHeap code_heap; // [kCodeAccel, code.size - kCodePad) for pipe programs
     bool code_dirty = false;
-    Prog* progs = nullptr;
-    uint32_t prog_n = 0, prog_cap = 0;
-    uint32_t* tex_seq = nullptr;
-    uint32_t tex_next = 0;
-
-    uint32_t flags = 0, sc_x = 0, sc_y = 0, sc_w = 0, sc_h = 0;
-    uint32_t alpha_func = 4;
-    uint8_t alpha_ref = 128;
-    bool fog = false;
-    uint32_t fog_rgb = 0;
-    uint32_t st_func = 7, st_sfail = 0, st_zfail = 0, st_zpass = 0;
-    uint8_t st_ref = 0, st_mask = 0xff, st_wmask = 0xff;
-    bool z24s8 = false;
-    uint8_t tex_fmt[2]{};
-    ZSurf z;
 
     PipeCtx* pipe = nullptr;
     bool pipe_state = false; // 3D state currently programmed by pipe.cc
 };
-
-template <class T> bool grow(T*& p, uint32_t& cap, uint32_t need) {
-    if (need <= cap) return true;
-    uint32_t ncap = cap ? cap : 16;
-    while (ncap < need) ncap *= 2;
-    auto* n = static_cast<T*>(usr::malloc(sizeof(T) * ncap));
-    if (!n) return false;
-    for (uint32_t i = 0; i < cap; ++i) n[i] = p[i];
-    usr::free(p);
-    p = n;
-    cap = ncap;
-    return true;
-}
 
 // accel.cc
 void m2mf_push(Device& d, uint64_t vram, const void* src, uint32_t bytes);
@@ -101,7 +59,7 @@ inline constexpr uint32_t kCpSetupWords = 0x100 + 64;
 // pipe.cc
 bool pipe_init(Device& d);
 void pipe_hook(Device& d);
-void pipe_leave(Device& d, Pb& pb); // restores the state accel.cc expects; Pb needs kPipeLeaveWords
+void pipe_leave(Device& d, Pb& pb); // restores the state hw_fill_rect expects; Pb needs kPipeLeaveWords
 inline constexpr uint32_t kPipeLeaveWords = 192;
 
 } // namespace fb::nvf

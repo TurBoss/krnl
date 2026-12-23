@@ -1,4 +1,4 @@
-// NVIDIA Fermi (SM20) shader encoder, program header builder and built-in fixed-function shaders
+// NVIDIA Fermi (SM20) shader encoder and program header builder
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -603,57 +603,9 @@ struct FpIo {
 [[nodiscard]] bool sph_vp(Sph& h, const VpIo& io);
 [[nodiscard]] bool sph_fp(Sph& h, const FpIo& io);
 
-// --- Built-in fixed-function shaders ---
-// Vertex buffer layout (float unless noted), VERTEX_ATTRIB_FORMAT index:
-enum VtxAttr : uint8_t {
-    kAttrPos    = 0, // x_screen, y_screen, z (0..1), rhw     4 x f32
-    kAttrColor0 = 1, // diffuse  0xAARRGGBB                  4 x u8 unorm, BGRA swizzle
-    kAttrColor1 = 2, // specular 0xAARRGGBB                  4 x u8 unorm, BGRA swizzle
-    kAttrTex0   = 3, // u0, v0 (not divided by w)            2 x f32
-    kAttrTex1   = 4, // u1, v1                               2 x f32
-};
-
-// VP output / FP input generic varying slots
-enum Varying : uint8_t { kVarColor0 = 0, kVarColor1 = 1, kVarTex0 = 2, kVarTex1 = 3 };
-
-// Constant buffer c0[] shared by VP (CB_BIND stage 0) and FP (stage 4)
+// Driver constant buffer
 namespace cb {
-inline constexpr uint8_t  kBank      = 0;
-inline constexpr uint16_t kVpScale   = 0x00; // vec4: ndc = pos.xyz * scale + offset
-inline constexpr uint16_t kVpOffset  = 0x10; // vec4
-inline constexpr uint16_t kFogColor  = 0x20; // vec4 r,g,b,-
-inline constexpr uint16_t kFogEnd    = 0x30; // f = sat((end - c) * scale)
-inline constexpr uint16_t kFogScale  = 0x34; // 1 / (end - start)
-inline constexpr uint16_t kAlphaRef  = 0x38; // shader alpha kill reference
-inline constexpr uint32_t kSize      = 0x100; // CB_SIZE granularity (nvc0_transfer.c:587)
+inline constexpr uint32_t kSize = 0x100; // CB_SIZE granularity (nvc0_transfer.c:587)
 } // namespace cb
-
-enum class TexEnv : uint8_t { kModulate, kModulate2x, kAdd, kReplace, kDecal };
-enum class FogSrc : uint8_t { kNone, kW, kZ, kSpecAlpha }; // kSpecAlpha: f = specular.a (WARP)
-
-struct VpDesc {
-    bool    color1    = false;
-    uint8_t texcoords = 0; // 0..2
-};
-
-struct FpDesc {
-    uint8_t textures   = 0; // 0..2, TIC/TSC slot i = texture unit i
-    TexEnv  env0       = TexEnv::kModulate;
-    TexEnv  env1       = TexEnv::kModulate;
-    bool    color_sum  = false;
-    FogSrc  fog        = FogSrc::kNone;
-    Cmp     alpha_kill = Cmp::kF; // discard when (alpha cmp c0[kAlphaRef]); kF = off
-};
-
-struct Built {
-    size_t  words = 0; // SPH + code, 0 on failure
-    uint8_t gprs  = 0; // SP_GPR_ALLOC value
-};
-
-inline constexpr size_t kMaxProgramWords = kSphWords + 2 * 96;
-inline constexpr uint32_t kProgramAlign  = 0x40; // SP_START_ID alignment (nvc0_program.c:776)
-
-[[nodiscard]] Built nvf_build_vp(uint32_t* out, size_t cap, const VpDesc& d);
-[[nodiscard]] Built nvf_build_fp(uint32_t* out, size_t cap, const FpDesc& d);
 
 } // namespace fb::nvf

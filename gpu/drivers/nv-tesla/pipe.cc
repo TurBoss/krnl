@@ -391,10 +391,8 @@ bool draw_checked(FbDev* self, P::State& st, const P::Draw& dr) {
     if (const uint32_t m = shadow_mask(st)) return draw_shadowed(self, st, dr, m);
     if (aa_lines(d, st, dr))
         if (const int r = draw_aa_lines(self, st, dr); r >= 0) return r;
-    batch_flush(d);
     const Prog* progs[kDrvStages] = {prog(st.vs), fp_for(d, st), st.gs ? prog(st.gs) : nullptr};
     const Prog* last = progs[2] ? progs[2] : progs[0];
-    if (!a.pipe_state) c.valid = false, c.fetch_mask |= a.fetch_mask;
     if (!c.valid) {
         __builtin_memset(c.tsc_bound, 0, sizeof(c.tsc_bound)), __builtin_memset(c.tic_bound, 0, sizeof(c.tic_bound));
         c.vtx_known = 0;
@@ -501,7 +499,6 @@ bool draw_checked(FbDev* self, P::State& st, const P::Draw& dr) {
         emit_ms(mw, st, t.ms_mode);
         if (!ms_valid || !(mw == c.ms)) pb.words(mw.w, mw.n), c.ms = mw;
     }
-    a.pipe_state = true;
     if (!emit_cbufs(d, st, t, progs)) return false;
     {
         Pb pb(d, 8 + kDrvStages * (4 * kHwUnits + 2 * kG80FetchUnits + 2 * kG80GfxSbufs + 2) + kVertexWords + 12);
@@ -658,14 +655,12 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     for (uint32_t i = 0; i < st.ncolor && (cl.mask & abi::kPipeClearColor); ++i)
         if (st.color[i].valid()) cany |= cmask[i] = masks ? st.blend[i].color_mask & 0xfu : 0xfu;
     if (!zs_mode && !cany) return true;
-    batch_flush(d);
     uint32_t x0 = 0, y0 = 0, x1 = 8192, y1 = 8192;
     if (st.scissor_en) {
         x0 = st.scissor.x, y0 = st.scissor.y;
         x1 = st.scissor.x + uint64_t{st.scissor.w} < 8192 ? st.scissor.x + st.scissor.w : 8192;
         y1 = st.scissor.y + uint64_t{st.scissor.h} < 8192 ? st.scissor.y + st.scissor.h : 8192;
     }
-    if (!a.pipe_state) c.fetch_mask |= a.fetch_mask;
     Targets t;
     uint32_t fill_c = 0;
     for (uint32_t i = 0; i < st.ncolor; ++i)
@@ -693,7 +688,6 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
     pb.mthd(k3d, mRasterizeEnable, 1); // discarding draws drop clears too
     so_off(pb, c);
     emit_targets(pb, t);
-    a.pipe_state = true;
     c.valid = false; // viewport, colour mask and depth state change outside the draw diff
     pb.mthd(k3d, mVpHoriz, (x1 - x0) << 16 | x0, (y1 - y0) << 16 | y0);
     pb.mthd(k3d, mScissorEnable, 1, 8192u << 16, 8192u << 16);
@@ -752,7 +746,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& cl) {
         for (uint32_t loc = 1; loc < P::kMaxAttribs; ++loc)
             if (c.fetch_mask >> loc & 1) pb.mthd(k3d, mVtxFetch + loc * 16, 0);
         if (c.inst_mask & 1) pb.mthd(k3d, mVtxPerInstance, 0);
-        c.fetch_mask = a.fetch_mask = 1, c.inst_mask &= ~1u;
+        c.fetch_mask = 1, c.inst_mask &= ~1u;
         const uint64_t va = kVmBase + vb, end = va + 6 * 4 - 1;
         pb.mthd(k3d, mVtxAttrib, kAttrFloat2);
         pb.mthd(k3d, mVtxFetch, 0x20000000u | 8, hi(va), lo(va), 0);
@@ -884,7 +878,7 @@ bool query_begin(FbDev* self, P::Query* q) {
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
     return nv::q_begin(
-        d, c, q, c.cs_query, fence_done, batch_flush, time_get,
+        d, c, q, c.cs_query, fence_done, [](Device&) {}, time_get,
         [](Device& dd) {
             Pb pb(dd, 2);
             if (!pb.ok()) return false;
@@ -898,7 +892,7 @@ bool query_end(FbDev* self, P::Query* q) {
     Device& d = dev(self);
     PipeCtx& c = ctx(d);
     return nv::q_end(
-        d, c, q, c.cs_query, fence_done, fence_emit, batch_flush, time_get,
+        d, c, q, c.cs_query, fence_done, fence_emit, [](Device&) {}, time_get,
         [](Device& dd, PipeCtx& cc, const QSlot& open) {
             Pb pb(dd, 7);
             if (!pb.ok()) return false;
@@ -1114,33 +1108,6 @@ void pipe_hook(Device& d) {
     b.color_layout = color_layout, b.color_show = color_show;
     b.color_cpu_begin = color_cpu_begin, b.color_cpu_end = color_cpu_end;
     b.tile_scanout = true; // flips to block-linear buffers, verified on the G86
-}
-
-// Restores what the fixed-function draws expect after the pipe path programmed the 3D object.
-void pipe_leave(Device& d, Pb& pb) {
-    Accel& a = *d.accel;
-    emit_fixed_defaults(pb);
-    pb.mthd(k3d, mDepthRange, fu(0.0f), fu(1.0f));
-    pb.mthd(k3d, mViewVolumeClip, 0x1080);
-    pb.mthd(k3d, mVbElementBase, 0);
-    pb.mthd(k3d, mVertexIdBase, 0);
-    pb.mthd(k3d, mVbInstanceBase, 0);
-    a.fetch_mask = 0;
-    a.pipe_state = false;
-    if (a.pipe) a.pipe->texel_any = true; // fixed-function draws render to targets the pipe does not see
-    pb.mthd(k3d, mRasterizeEnable, 1);
-    pb.mthd(k3d, mFragColorClamp, 0x11111111);
-    pb.mthd(k3d, mMsMode, 0);
-    pb.mthd(k3d, mMsEnable, 0);
-    if (PipeCtx* c = a.pipe) {
-        samplecnt(pb, *c, false), c->valid = false, c->fetch_mask = 0, c->inst_mask = 0;
-        so_off(pb, *c);
-        c->so_nbuf = 0, c->so_decl.clear();
-        // fixed-function constants go to the driver buffers
-        for (uint32_t s = 0; s < kDrvStages; ++s)
-            for (uint32_t b = 0; b < kCbSlots; ++b)
-                if (c->cb_obj[s][b]) cb_define(d, pb, s, b, 0, 0);
-    }
 }
 
 } // namespace fb::nvt

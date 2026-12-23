@@ -381,9 +381,6 @@ bool hw_blit_2d(FbDev* self, uint32_t dst, uint32_t src, uint32_t pitch_px, uint
     const uint32_t cpp = self->bpp / 8;
     return nv3_copy(dev_of(self), {dst, pitch_px * cpp, cpp}, dx, dy, {src, pitch_px * cpp, cpp}, sx, sy, w, h);
 }
-bool hw_clear_z16(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t w, uint32_t h, uint16_t z) {
-    return nv3_clear_y16(dev_of(self), off, pitch_px * 2, 0, 0, w, h, z);
-}
 bool hw_fill_area(FbDev* self, const Area& a, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) {
     if (a.off > UINT32_MAX) return false;
     return nv3_fill(dev_of(self), {static_cast<uint32_t>(a.off), a.pitch, bytes}, a.x, a.y, w, h, pixel);
@@ -562,7 +559,7 @@ void nv3_init_card(RivaDev* d) {
     d->base.hw_set_mode = nv3_set_mode, d->base.hw_set_scanout = nv3_set_scanout;
     d->base.scanout_align = 32;
     d->base.depths = kDepth8 | kDepth15 | kDepth32; // RGB555 only, no 565
-    d->base.hw_fill_rect = hw_fill_rect, d->base.hw_blit_2d = hw_blit_2d, d->base.hw_clear_z16 = hw_clear_z16;
+    d->base.hw_fill_rect = hw_fill_rect, d->base.hw_blit_2d = hw_blit_2d;
     d->base.hw_fill_area = hw_fill_area, d->base.hw_copy_area = hw_copy_area;
     nv3_init_pipe(d->base);
     nv3_wait_idle(&d->base);

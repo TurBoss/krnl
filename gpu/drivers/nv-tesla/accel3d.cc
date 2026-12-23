@@ -1,4 +1,4 @@
-// NVIDIA Tesla 3D acceleration: fixed-function FbDev hooks on the 3D class (0x5097/0x8297/...) and 2D SIFC uploads
+// NVIDIA Tesla 3D acceleration: 3D class (0x5097/0x8297/...) setup, colour and depth copies, staging, 2D wrappers
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -7,7 +7,6 @@
 // vendor-neutral IR modules compiled by cg/ (docs/nv-tesla-3d.md).
 
 #include "accel.h"
-#include "../nv-common/accel3d_common.h"
 #include "../nv-common/g80_state.h"
 #include "core/mem.h"
 
@@ -18,19 +17,6 @@ namespace S = gpu::shader;
 namespace {
 
 constexpr uint32_t kVtxSegShift = 18, kVtxSegs = 8; // 8 x 256 KiB
-constexpr uint32_t kMaxDim = 8192;
-constexpr uint32_t kFmtR16 = 0xee;   // G80_SURFACE_FORMAT_R16_UNORM: raw 16-bit copies (Mesa nv50_2d_format)
-
-struct TexBind {
-    uint64_t vram;
-    uint32_t w, h;
-    uint8_t fmt;
-    uint32_t pitch; // bytes
-    bool linear, clamp_u, clamp_v, mirror_u, mirror_v;
-    uint32_t levels;   // > 1: mipmapped, sampled from a block-linear TexMip copy
-    uint64_t lvl[abi::kMaxTexLevels]; // VRAM address of each source level
-    bool block;        // vram is a TexMip copy
-};
 
 // gpu-srv VRAM offsets are relative to the scanout base; the driver pools above them are off limits.
 bool to_vram(const Device& d, uint32_t off, uint64_t bytes, uint64_t& vram) {
@@ -38,252 +24,9 @@ bool to_vram(const Device& d, uint32_t off, uint64_t bytes, uint64_t& vram) {
     return bytes && uint64_t{off} + bytes <= d.base.vram_bytes;
 }
 
-// Linear targets and their 2D resolves need a 64-byte pitch and 256-byte base (DATA_ERROR otherwise).
-bool linear_target_ok(const Device& d, uint32_t dst, uint32_t pitch_px) {
-    return !((pitch_px * 4) & 63) && !((d.scanout_vram + dst) & 0xff);
-}
-
-bool rect_ok(uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    return pitch_px && pitch_px <= kMaxDim && w && h && uint64_t{x} + w <= pitch_px && uint64_t{y} + h <= kMaxDim;
-}
-
-uint32_t rows_avail(const Device& d, uint64_t vram, uint32_t pitch_bytes) {
-    const uint64_t end = d.scanout_vram + d.base.vram_bytes;
-    const uint64_t avail = end > vram ? end - vram : 0;
-    const uint64_t cap = uint64_t{kMaxDim} * pitch_bytes;
-    return static_cast<uint32_t>((avail < cap ? avail : cap) / pitch_bytes);
-}
-
-// Hand the 3D object back from the pipe path before fixed-function use.
-void take_3d(Device& d, Pb& pb) {
-    if (d.accel->pipe_state) pipe_leave(d, pb);
-}
-
-// ---- programs ----
-
-bool ff_compile(Device& d, const S::Module& m, Prog& pr) {
-    G80Options o;
-    o.max_local_bytes = kG80LocalMax;
-    const char* err = nullptr;
-    if (!g80_compile(m, o, pr.p, &err)) {
-        d.log(err ? err : "cg: compile failed");
-        return false;
-    }
-    if (!tls_reserve(d, pr.p.local_bytes)) {
-        d.log("accel3d: no VRAM for the program's local memory");
-        return false;
-    }
-    pr.stage = m.stage;
-    for (const S::Io& io : m.stage == S::Stage::kVertex ? m.outputs : m.inputs)
-        if (!pr.io.push(io)) return false;
-    return code_upload(d, pr);
-}
-
-// Fixed-function vertex program: clip = ((pos.xy * scale + offset, z) * w, w), w = 1 / rhw (rhw 0: 1).
-// Attribute locations: 0 position, 1 colour, 2 specular, 3/4 texture coordinates; c[1][0] = scale, offset.
-bool ff_build_vp(S::Module& m, bool rhw, bool spec, uint32_t ntex) {
-    m.stage = S::Stage::kVertex;
-    const uint32_t pos = m.input(S::Sem::kGeneric, 0, S::Interp::kSmooth, rhw ? 0xf : 0x7);
-    const uint32_t col = m.input(S::Sem::kGeneric, 1);
-    const uint32_t sp = spec ? m.input(S::Sem::kGeneric, 2) : 0;
-    uint32_t tc[2]{};
-    for (uint32_t t = 0; t < ntex; ++t) tc[t] = m.input(S::Sem::kGeneric, static_cast<uint8_t>(3 + t), S::Interp::kSmooth, 0x3);
-    const uint32_t opos = m.output(S::Sem::kPosition);
-    const uint32_t ocol = m.output(S::Sem::kColor, 0);
-    const uint32_t osp = spec ? m.output(S::Sem::kColor, 1) : 0;
-    uint32_t otc[2]{};
-    for (uint32_t t = 0; t < ntex; ++t) otc[t] = m.output(S::Sem::kTexCoord, static_cast<uint8_t>(t), 0x3);
-    m.cbuf(0, 1);
-    const uint32_t one = m.imm_f(1.0f, 0.0f, 0.0f, 0.0f);
-    const uint32_t r = m.temp(2);
-    S::Src w = S::msrc(one, S::swz_rep(0));
-    if (rhw) {
-        m.emit(S::Op::kSne, S::rdst(r, 0x1), S::isrc(pos, S::swz_rep(3)), S::msrc(one, S::swz_rep(1)));
-        m.emit(S::Op::kRcp, S::rdst(r, 0x2), S::isrc(pos, S::swz_rep(3)));
-        m.emit(S::Op::kSel, S::rdst(r, 0x4), S::rsrc(r, S::swz_rep(0)), S::rsrc(r, S::swz_rep(1)), S::msrc(one, S::swz_rep(0)));
-        w = S::rsrc(r, S::swz_rep(2));
-    }
-    m.emit(S::Op::kMad, S::rdst(r + 1, 0x3), S::isrc(pos), S::csrc(0, 0), S::csrc(0, 0, S::swz(2, 3, 2, 3)));
-    m.emit(S::Op::kMov, S::rdst(r + 1, 0x4), S::isrc(pos));
-    m.emit(S::Op::kMov, S::rdst(r + 1, 0x8), S::msrc(one, S::swz_rep(0)));
-    m.emit(S::Op::kMul, S::odst(opos), S::rsrc(r + 1), w);
-    m.emit(S::Op::kMov, S::odst(ocol), S::isrc(col));
-    if (spec) m.emit(S::Op::kMov, S::odst(osp), S::isrc(sp));
-    for (uint32_t t = 0; t < ntex; ++t) m.emit(S::Op::kMov, S::odst(otc[t], 0x3), S::isrc(tc[t]));
-    return !m.failed();
-}
-
-enum class TexEnv : uint8_t { kModulate, kModulate2x, kAdd, kDecal };
-
-struct FpKey {
-    uint8_t ntex = 0;
-    TexEnv env0 = TexEnv::kModulate, env1 = TexEnv::kModulate;
-    bool color_sum = false, fog = false; // fog factor = specular alpha (WARP), colour c[1][0]
-
-    [[nodiscard]] uint32_t bits() const {
-        return ntex | uint32_t(env0) << 2 | uint32_t(env1) << 4 | (color_sum ? 1u << 6 : 0u) | (fog ? 1u << 7 : 0u);
-    }
-};
-
-void tex_env(S::Module& m, TexEnv env, uint32_t col, uint32_t tx, uint32_t tmp, uint32_t two) {
-    switch (env) {
-    case TexEnv::kModulate: m.emit(S::Op::kMul, S::rdst(col), S::rsrc(col), S::rsrc(tx)); break;
-    case TexEnv::kModulate2x:
-        m.emit(S::Op::kMul, S::rdst(col), S::rsrc(col), S::rsrc(tx));
-        m.emit(S::Op::kMul, S::Dst{S::File::kTemp, 0x7, true, 0, col, S::kNoRel}, S::rsrc(col), S::msrc(two, S::swz_rep(0)));
-        break;
-    case TexEnv::kAdd:
-        m.emit(S::Op::kAdd, S::Dst{S::File::kTemp, 0x7, true, 0, col, S::kNoRel}, S::rsrc(col), S::rsrc(tx));
-        m.emit(S::Op::kMul, S::rdst(col, 0x8), S::rsrc(col), S::rsrc(tx));
-        break;
-    case TexEnv::kDecal: // rgb = prev + t.a * (t - prev), alpha = prev.a
-        m.emit(S::Op::kAdd, S::rdst(tmp, 0x7), S::rsrc(tx), S::neg(S::rsrc(col)));
-        m.emit(S::Op::kMad, S::rdst(col, 0x7), S::rsrc(tmp), S::rsrc(tx, S::swz_rep(3)), S::rsrc(col));
-        break;
-    }
-}
-
-bool ff_build_fp(S::Module& m, const FpKey& k) {
-    m.stage = S::Stage::kFragment;
-    const bool spec = k.color_sum || k.fog;
-    const uint32_t col = m.input(S::Sem::kColor, 0);
-    const uint32_t sp = spec ? m.input(S::Sem::kColor, 1) : 0;
-    uint32_t tc[2]{};
-    for (uint32_t t = 0; t < k.ntex; ++t) {
-        tc[t] = m.input(S::Sem::kTexCoord, static_cast<uint8_t>(t), S::Interp::kSmooth, 0x3);
-        m.sampler(static_cast<uint8_t>(t), S::TexTarget::k2D);
-    }
-    const uint32_t out = m.output(S::Sem::kColor, 0);
-    m.cbuf(0, 1);
-    const uint32_t two = m.imm_f(2.0f, 0.0f, 0.0f, 0.0f);
-    const uint32_t r = m.temp(4);
-    m.emit(S::Op::kMov, S::rdst(r), S::isrc(col));
-    for (uint32_t t = 0; t < k.ntex; ++t) {
-        S::Inst& in = m.emit(S::Op::kTex, S::rdst(r + 1), S::isrc(tc[t], S::swz(0, 1, 1, 1)));
-        in.unit = static_cast<uint8_t>(t);
-        in.target = S::TexTarget::k2D;
-        tex_env(m, t ? k.env1 : k.env0, r, r + 1, r + 2, two);
-    }
-    if (k.color_sum)
-        m.emit(S::Op::kAdd, S::Dst{S::File::kTemp, 0x7, true, 0, r, S::kNoRel}, S::rsrc(r), S::isrc(sp));
-    if (k.fog) { // rgb = fog + f * (rgb - fog)
-        m.emit(S::Op::kAdd, S::rdst(r + 2, 0x7), S::rsrc(r), S::neg(S::csrc(0, 0)));
-        m.emit(S::Op::kMad, S::rdst(r, 0x7), S::rsrc(r + 2), S::isrc(sp, S::swz_rep(3)), S::csrc(0, 0));
-    }
-    m.emit(S::Op::kMov, S::odst(out), S::rsrc(r));
-    return !m.failed();
-}
-
-// Cached per key; a failed compile is cached as nullptr so the draw falls back without retrying.
-Prog* ff_prog(Device& d, uint32_t key, auto&& build) {
-    Accel& a = *d.accel;
-    for (size_t i = 0; i < a.ff_key.size(); ++i)
-        if (a.ff_key[i] == key) return a.ff[i];
-    S::Module m;
-    Prog* pr = gpu::make<Prog>();
-    if (pr && (!build(m) || !ff_compile(d, m, *pr))) {
-        gpu::destroy(pr);
-        pr = nullptr;
-    }
-    if (!a.ff.push(pr)) {
-        if (pr) code_free(d, *pr), gpu::destroy(pr);
-        return nullptr;
-    }
-    if (!a.ff_key.push(key)) {
-        a.ff.pop();
-        if (pr) code_free(d, *pr), gpu::destroy(pr);
-        return nullptr;
-    }
-    return pr;
-}
-
-// ---- 2D SIFC uploads (Mesa nv50_sifc_linear_u8 and 32 bpp variant) ----
-
-void sifc_dst(Pb& pb, uint64_t vram, uint32_t fmt, uint32_t pitch, uint32_t width, uint32_t rows) {
-    const uint64_t va = kVmBase + vram;
-    pb.mthd(k2d, k2dDstFormat, fmt, 1);
-    pb.mthd(k2d, k2dDstFormat + 0x14, pitch, width, rows, hi(va), lo(va));
-}
-
-// The 2D engine writes no rows past the first into pitch surfaces under 64 bytes (measured on G86): such rows
-// go one at a time into a one-row surface at the 256-byte boundary below them, as pipe_write does.
-bool sifc_row_setup(Device& d, uint64_t row, uint32_t fmt, uint32_t bpp, uint32_t w) {
-    const uint64_t base = row & ~uint64_t{0xff};
-    Pb pb(d, 9 + 3 + 11);
-    if (!pb.ok()) return false;
-    sifc_dst(pb, base, fmt, 262144, 65536, 1);
-    pb.mthd(k2d, k2dSifcBitmap, 0, fmt);
-    pb.mthd(k2d, k2dSifcWidth, w, 1, 0, 1, 0, 1, 0, static_cast<uint32_t>(row - base) / bpp, 0, 0);
-    return true;
-}
-
-bool sifc_words(Device& d, const uint32_t* px, size_t words) {
-    for (size_t done = 0; done < words;) {
-        const uint32_t n = static_cast<uint32_t>(words - done < kSifcChunk ? words - done : kSifcChunk);
-        Pb pb(d, n + 1);
-        if (!pb.ok()) return false;
-        pb.hdr(k2d, k2dSifcData, n, true);
-        for (uint32_t i = 0; i < n; ++i) pb.word(px[done + i]);
-        done += n;
-    }
-    return true;
-}
-
-// Rect of 32 bpp texels into a pitch surface, ordered with the channel.
-bool sifc_rect(Device& d, uint64_t vram, uint32_t pitch_px, uint32_t rows, uint32_t x, uint32_t y, uint32_t w,
-               uint32_t h, const uint32_t* px) {
-    if ((pitch_px * 4) & 63) {
-        for (uint32_t r = 0; r < h; ++r)
-            if (!sifc_row_setup(d, vram + (uint64_t{y} + r) * pitch_px * 4 + x * 4ull, kFmtBgra8, 4, w) ||
-                !sifc_words(d, px + size_t{r} * w, w))
-                return false;
-        return true;
-    }
-    {
-        Pb pb(d, 9 + 3 + 11);
-        if (!pb.ok()) return false;
-        sifc_dst(pb, vram, kFmtBgra8, pitch_px * 4, pitch_px, rows);
-        pb.mthd(k2d, k2dSifcBitmap, 0, kFmtBgra8);
-        pb.mthd(k2d, k2dSifcWidth, w, h, 0, 1, 0, 1, 0, x, 0, y);
-    }
-    return sifc_words(d, px, size_t{w} * h);
-}
-
-// 16-bit texels copied bit for bit as R16, two per data word with the first in bits 15:0.
-// Odd widths go one row per transfer so no row has to start inside a data word.
-bool sifc_rect16(Device& d, uint64_t vram, uint32_t pitch_px, uint32_t rows, uint32_t x, uint32_t y, uint32_t w,
-                 uint32_t h, const uint16_t* px) {
-    const bool narrow = (pitch_px * 2) & 63;
-    const uint32_t step = (w & 1) || narrow ? 1 : h;
-    for (uint32_t r = 0; r < h; r += step) {
-        if (narrow) {
-            if (!sifc_row_setup(d, vram + (uint64_t{y} + r) * pitch_px * 2 + x * 2ull, kFmtR16, 2, w)) return false;
-        } else {
-            Pb pb(d, 9 + 3 + 11);
-            if (!pb.ok()) return false;
-            sifc_dst(pb, vram, kFmtR16, pitch_px * 2, pitch_px, rows);
-            pb.mthd(k2d, k2dSifcBitmap, 0, kFmtR16);
-            pb.mthd(k2d, k2dSifcWidth, w, step, 0, 1, 0, 1, 0, x, 0, y + r);
-        }
-        const uint16_t* src = px + size_t{r} * w;
-        const size_t n16 = size_t{w} * step, words = (n16 + 1) / 2;
-        for (size_t done = 0; done < words;) {
-            const uint32_t n = static_cast<uint32_t>(words - done < kSifcChunk ? words - done : kSifcChunk);
-            Pb pb(d, n + 1);
-            if (!pb.ok()) return false;
-            pb.hdr(k2d, k2dSifcData, n, true);
-            for (uint32_t i = 0; i < n; ++i) {
-                const size_t k = (done + i) * 2;
-                pb.word(uint32_t{src[k]} | (k + 1 < n16 ? uint32_t{src[k + 1]} << 16 : 0u));
-            }
-            done += n;
-        }
-    }
-    return true;
-}
+uint32_t mip(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1; }
 
 } // namespace
-
 
 namespace {
 
@@ -688,7 +431,6 @@ void rt_pitch(Pb& pb, uint64_t vram, uint32_t pitch_bytes, uint32_t w, uint32_t 
     pb.mthd(k3d, mScreenScissor, w << 16, h << 16);
     pb.mthd(k3d, mVpHoriz, w << 16, h << 16);
 }
-constexpr uint32_t kRtWords = 19;
 
 // Block-linear colour target, tile mode 0 (nv50_validate_fb tiled branch).
 void rt_block(Pb& pb, const CSurf& c) {
@@ -723,18 +465,6 @@ void copy2d(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t w, uint32_t h
     pb.mthd(k2d, mSerialize, 0);
     pb.mthd(k2d, 0x088c, 0); // BLIT_CONTROL: point sampling
     pb.mthd(k2d, 0x08b0, 0, 0, w, h, 0, 1, 0, 1, 0, 0, 0, 0);
-    pb.mthd(k2d, mSerialize, 0);
-    pb.mthd(k3d, mSerialize, 0);
-}
-
-// One row from x = src_x of src to x = 0 of dst, ordered like copy2d.
-void copy_row(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t src_x, uint32_t w) {
-    pb.mthd(k3d, mSerialize, 0);
-    surf2d(pb, k2dDstFormat, dst);
-    surf2d(pb, k2dDstFormat + 0x30, src);
-    pb.mthd(k2d, mSerialize, 0);
-    pb.mthd(k2d, 0x088c, 0);
-    pb.mthd(k2d, 0x08b0, 0, 0, w, 1, 0, 1, 0, 1, 0, src_x, 0, 0);
     pb.mthd(k2d, mSerialize, 0);
     pb.mthd(k3d, mSerialize, 0);
 }
@@ -848,7 +578,7 @@ template <class T> bool drop_oldest(Device& d, gpu::Vec<T>& v) {
     return false;
 }
 
-bool pad_drop_oldest(Device& d) { return drop_oldest(d, d.accel->pads) || drop_oldest(d, d.accel->mips); }
+bool pad_drop_oldest(Device& d) { return drop_oldest(d, d.accel->mips); }
 
 void csurf_release(Device& d, CSurf& c) {
     unscan(d, c);
@@ -863,8 +593,6 @@ void csurf_release(Device& d, CSurf& c) {
 void pad_dirty(Device& d, uint64_t vram, uint64_t bytes) {
     Accel* a = d.accel;
     if (!a) return;
-    for (TexPad& p : a->pads)
-        if (!bytes || (p.key < vram + bytes && vram < p.key + uint64_t{p.w} * p.bpp * p.h)) p.valid = false;
     for (TexMip& m : a->mips)
         if (!bytes || (m.key < vram + bytes && vram < m.key + m.span)) m.valid = false;
 }
@@ -1124,524 +852,11 @@ void emit_zclear(Pb& pb, const ZSurf* z, uint32_t w, uint32_t h, float depth, ui
     pb.mthd(k3d, mClearBuffers, mode);
 }
 constexpr uint32_t kZclearWords = 19 + kZetaWords;
-
-// gpu-srv clears whole depth BOs (w x h = the BO); Z16 BOs stay in software (no Z16 zeta before GT200).
-bool hw_clear_z24s8(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t w, uint32_t h, uint32_t z24s8,
-                    uint32_t mask) {
-    Device& d = dev(self);
-    const uint32_t mode = ((mask & 1) ? 1u : 0u) | ((mask & 2) ? 2u : 0u);
-    if (!mode) return true;
-    uint64_t key;
-    batch_flush(d);
-    if (!rect_ok(pitch_px, 0, 0, w, h) || w != pitch_px || !to_vram(d, off, uint64_t{pitch_px} * h * 4, key))
-        return false;
-    ZSurf* z = zeta_acquire(d, key, pitch_px, h, mode == 3);
-    if (!z) return false;
-    Pb pb(d, kZclearWords + kPipeLeaveWords);
-    if (!pb.ok()) return false;
-    take_3d(d, pb);
-    emit_zclear(pb, z, z->width_al, z->height_al, static_cast<float>(z24s8 & 0xffffff) / 16777215.0f, z24s8 >> 24,
-                mode);
-    z->last_use = next_seq(d);
-    return true;
-}
-
-// ---- state hooks: a pending Gouraud batch is drawn before state changes ----
-
-void hw_set_3d_state(FbDev* self, uint32_t flags, uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) {
-    Device& d = dev(self);
-    nv::set_3d_state(*d.accel, flags, sx, sy, sw, sh, [&] { batch_flush(d); });
-}
-
-void hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref) {
-    Device& d = dev(self);
-    nv::set_alpha_func(*d.accel, func, ref, [&] { batch_flush(d); });
-}
-
-void hw_set_fog(FbDev* self, bool enabled, uint32_t rgb) {
-    Device& d = dev(self);
-    nv::set_fog(*d.accel, enabled, rgb, [&] { batch_flush(d); });
-}
-
-void hw_set_stencil(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t wmask, uint32_t sfail,
-                    uint32_t zfail, uint32_t zpass) {
-    Device& d = dev(self);
-    nv::set_stencil(*d.accel, func, ref, mask, wmask, sfail, zfail, zpass, [&] { batch_flush(d); });
-}
-
-void hw_set_z_format(FbDev* self, bool z24s8) {
-    Device& d = dev(self);
-    nv::set_z_format(*d.accel, z24s8, [&] { batch_flush(d); });
-}
-
-void hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt, uint8_t levels, const uint32_t* mip_off) {
-    Accel& a = *dev(self).accel;
-    if (unit >= 2) return;
-    a.tex_fmt[unit] = fmt;
-    a.tex_levels[unit] = mip_off && levels > 1 ? (levels < abi::kMaxTexLevels ? levels : abi::kMaxTexLevels) : 1;
-    for (uint32_t l = 1; l < a.tex_levels[unit]; ++l) a.tex_mip_off[unit][l - 1] = mip_off[l - 1];
-}
-
-// ---- draws ----
-
-uint32_t tex_bpp(uint8_t fmt) { return fmt ? 2 : 4; }
-
-bool tex_bind(const Device& d, uint32_t off, uint32_t w, uint32_t h, uint8_t fmt, TexBind& t) {
-    uint64_t vram;
-    if (!w || !h || w > 8192 || h > 8192 || !to_vram(d, off, uint64_t{w} * h * tex_bpp(fmt), vram)) return false;
-    t = {vram, w, h, fmt, w * tex_bpp(fmt), false, false, false, false, false, 1, {vram}, false};
-    return true;
-}
-
-uint32_t mip(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1; }
-
-// The mip levels of hw_set_tex_meta for unit, when the draw samples with a mipmap min filter.
-void tex_bind_mips(const Device& d, uint32_t unit, TexBind& t) {
-    const Accel& a = *d.accel;
-    const uint32_t bpp = tex_bpp(t.fmt);
-    for (uint32_t l = 1; l < a.tex_levels[unit]; ++l) {
-        uint64_t vram;
-        if (!to_vram(d, a.tex_mip_off[unit][l - 1], uint64_t{mip(t.w, l)} * mip(t.h, l) * bpp, vram)) break;
-        t.lvl[l] = vram, t.levels = l + 1;
-    }
-}
-
-// Bytes from level 0 to the end of the last source level.
-uint64_t tex_span(const TexBind& t) {
-    const uint32_t l = t.levels - 1;
-    return t.lvl[l] - t.vram + uint64_t{mip(t.w, l)} * mip(t.h, l) * tex_bpp(t.fmt);
-}
-
-bool tex_mip(Device& d, TexBind& t) {
-    TexMip* m = mip_chain(d, t.lvl, t.levels, t.w, t.h, 1, tex_bpp(t.fmt), tex_span(t));
-    if (!m) return false;
-    t.vram = m->mem.vram, t.block = true;
-    return true;
-}
-
-// Linear TICs need a 64-byte pitch and a 256-byte aligned base: other textures sample a padded copy, made
-// by the 2D engine (R16_UNORM for 16-bit texels, so no conversion happens) and kept until the range changes.
-bool tex_pad(Device& d, TexBind& t) {
-    if (!(t.pitch & 63) && !(t.vram & 0xff)) return true;
-    Accel& a = *d.accel;
-    const uint32_t bpp = tex_bpp(t.fmt);
-    TexPad* p = nullptr;
-    for (TexPad& o : a.pads)
-        if (o.key == t.vram && o.w == t.w && o.h == t.h && o.bpp == bpp) p = &o;
-    if (!p) {
-        TexPad n;
-        n.key = t.vram, n.w = t.w, n.h = t.h, n.bpp = bpp, n.pitch = align_up(t.w * bpp, 64);
-        while (!(n.mem = d.alloc(d.gpu_heap, uint64_t{n.pitch} * t.h, 0x100)))
-            if (!evict_oldest(d)) return false;
-        if (!a.pads.push(n)) {
-            d.gpu_heap.release(n.mem.vram, n.mem.size);
-            return false;
-        }
-        p = &a.pads[a.pads.size() - 1];
-    }
-    if (!p->valid) {
-        const uint32_t fmt = bpp == 4 ? kFmtBgra8 : kFmtR16;
-        for (uint32_t y = 0; y < t.h; ++y) { // row by row: the source pitch is below 64 bytes or unaligned
-            const uint64_t src = t.vram + uint64_t{y} * t.pitch, sb = src & ~uint64_t{0xff};
-            Pb pb(d, kCopyWords);
-            if (!pb.ok()) return false;
-            copy_row(pb, {kVmBase + p->mem.vram + uint64_t{y} * p->pitch, p->pitch, t.w, 1, false, fmt},
-                     {kVmBase + sb, 262144, 65536, 1, false, fmt}, static_cast<uint32_t>(src - sb) / bpp, t.w);
-        }
-        p->valid = true;
-    }
-    p->last_use = next_seq(d);
-    t.vram = p->mem.vram, t.pitch = p->pitch;
-    return true;
-}
-
-// One TIC/TSC pair in a ring slot whose previous user has completed (g80_texture.xml.h layouts).
-uint32_t tex_entry(Device& d, const TexBind& t) {
-    Accel& a = *d.accel;
-    const uint32_t idx = a.tex_next;
-    a.tex_next = (a.tex_next + 1) % kTexAccel;
-    wait_seq(d, a.tex_seq[idx]);
-    a.tex_seq[idx] = next_seq(d);
-    // A8B8G8R8 / B5G6R5 / A4B4G4R4 / A1B5G5R5 UNORM with the swizzle of memory order B, G, R, A
-    constexpr uint32_t kTicFmt[] = {0x2a712488, 0x3a712495, 0x2a712492, 0x2a712494};
-    const uint64_t va = (t.block ? kVmColorBase : kVmBase) + t.vram;
-    const uint32_t last = t.levels - 1;
-    // NORMALIZED_COORDS | BORDER_SOURCE_COLOR | LAYOUT_PITCH | TWO_D_NO_MIPMAP | 0x1000 (Mesa linear TIC);
-    // block-linear: TWO_D, GOB height 1, LOD quality high, header v2 with the level range (G84+, Mesa nv50_tex.c)
-    const uint32_t fmt = kTicFmt[t.fmt < 4 ? t.fmt : 0];
-    uint32_t tic[8] = {fmt, lo(va), 0xc005d000u | hi(va), t.pitch, t.w, 0x00010000u | t.h, 0, 0};
-    if (t.block) {
-        tic[2] = 0xc0005000u | hi(va), tic[3] = 0x00300000u, tic[4] = 0x80000000u | t.w;
-        tic[5] = last << 28 | 0x00010000u | t.h, tic[6] = 0x03000000u;
-        tic[7] = d.chip->cls_3d > 0x5097 ? last << 4 : 0u;
-    }
-    auto wrap = [](bool clamp, bool mirror) { return clamp ? 2u : mirror ? 1u : 0u; };
-    const uint32_t filt = t.linear ? 2 : 1;
-    const uint32_t tsc[8] = {0x00026000u | wrap(t.clamp_u, t.mirror_u) | wrap(t.clamp_v, t.mirror_v) << 3 | 2u << 6,
-                             filt | filt << 4 | (last ? 2u : 1u) << 6, 0x00f00000, 0, 0, 0, 0, 0}; // mip NEAREST / NONE
-    for (uint32_t i = 0; i < 8; ++i) {
-        d.vwr32(a.txc.vram + idx * 32ull + i * 4, tic[i]);
-        d.vwr32(a.txc.vram + 0x10000 + idx * 32ull + i * 4, tsc[i]);
-    }
-    return idx;
-}
-
-void emit_blend_zsa(Device& d, Pb& pb, bool has_z, bool z_write) {
-    const Accel& a = *d.accel;
-    const uint32_t st = a.flags;
-    pb.mthd(k3d, mLogicOp, 0);
-    if (d.chip->cls_3d >= 0x8597) pb.mthd(k3d, mBlendIndependent, 0); // GT215+ (nv50_blend_state_create); G86 traps
-    const bool blend = st & abi::k3dStateBlend;
-    uint32_t src, dst;
-    nv::decode_blend_factors(st, src, dst);
-    if (blend) {
-        pb.mthd(k3d, mBlendEquationRgb, 0x8006, src, dst, 0x8006, src);
-        pb.mthd(k3d, mBlendFuncDstAlpha, dst);
-    }
-    pb.mthd(k3d, mBlendEnableCommon, 1);
-    pb.mthd(k3d, mBlendEnable, blend ? 1 : 0);
-    pb.mthd(k3d, mColorMaskCommon, 1);
-    pb.mthd(k3d, mColorMask, (st & abi::k3dStateNoColorWrite) ? 0 : 0x1111);
-
-    const bool z_en = has_z && (st & abi::k3dStateDepthTest);
-    const bool z_wr = has_z && (z_write || (st & abi::k3dStateDepthWrite));
-    const uint32_t zf = nv::decode_depth_func(st);
-    // GL writes depth only while the test is enabled; ALWAYS keeps z_write-only draws working.
-    pb.mthd(k3d, mDepthTest, (z_en || z_wr) ? 1 : 0);
-    pb.mthd(k3d, mDepthWrite, z_wr ? 1 : 0);
-    pb.mthd(k3d, mDepthFunc, z_en ? zf : 0x207);
-    pb.mthd(k3d, mDepthBounds, 0);
-
-    const bool st_en = has_z && (st & abi::k3dStateStencilTest);
-    if (st_en) {
-        pb.mthd(k3d, mStencilEnable, 1, nv_stencil_op(a.st_sfail), nv_stencil_op(a.st_zfail),
-                nv_stencil_op(a.st_zpass), nv_cmp(a.st_func));
-        pb.mthd(k3d, mStencilFrontRef, a.st_ref, a.st_wmask, a.st_mask); // FUNC_REF, MASK, FUNC_MASK
-    } else {
-        pb.mthd(k3d, mStencilEnable, 0);
-    }
-    pb.mthd(k3d, mStencilTwoSide, 0);
-
-    const bool at = st & abi::k3dStateAlphaTest;
-    pb.mthd(k3d, mAlphaTest, at ? 1 : 0);
-    if (at) pb.mthd(k3d, mAlphaRef, fu(static_cast<float>(a.alpha_ref) / 255.0f), nv_cmp(a.alpha_func));
-}
-constexpr uint32_t kBlendWords = 50;
-
-struct Attr {
-    uint32_t loc, fmt, offset;
-};
-
-struct Draw {
-    uint32_t dst, pitch_px, z_off;
-    bool z_write;
-    TexBind tex[2];
-    uint32_t ntex;
-    FpKey fk;
-    bool rhw, spec;
-    const void* verts;
-    uint32_t stride, tris;
-    Attr attr[5];
-    uint32_t nattr;
-};
-
-bool ff_progs(Device& d, const Draw& dr, Prog*& vp, Prog*& fp) {
-    const uint32_t vkey = 0x80000000u | (dr.rhw ? 1u : 0u) | (dr.spec ? 2u : 0u) | dr.ntex << 2;
-    vp = ff_prog(d, vkey, [&](S::Module& m) { return ff_build_vp(m, dr.rhw, dr.spec, dr.ntex); });
-    fp = ff_prog(d, dr.fk.bits(), [&](S::Module& m) { return ff_build_fp(m, dr.fk); });
-    return vp && fp;
-}
-
-bool draw_hw(Device& d, const Draw& dr) {
-    Accel& a = *d.accel;
-    if (!dr.tris || !rect_ok(dr.pitch_px, 0, 0, 1, 1) || !linear_target_ok(d, dr.dst, dr.pitch_px)) return false;
-    const uint32_t pitch = dr.pitch_px * 4;
-    uint64_t dst;
-    if (!to_vram(d, dr.dst, pitch, dst)) return false;
-    uint32_t W = dr.pitch_px, H = rows_avail(d, dst, pitch);
-    const bool has_z = dr.z_off != 0xffffffffu;
-    ZSurf* z = nullptr;
-    uint64_t zkey = 0;
-    if (has_z) {
-        // A depth BO the GPU never cleared has no known size: such draws stay in software.
-        if (!a.z24s8 || !to_vram(d, dr.z_off, 1, zkey) || !(z = zeta_find(a, zkey)) || z->fmt != kZetaFmtZ24S8) return false;
-        if (W > z->pitch_px) W = z->pitch_px;
-        if (H > z->height) H = z->height;
-        if (!(z = zeta_acquire(d, zkey, z->pitch_px, z->height, false))) return false;
-    }
-    if (!W || !H) return false;
-    TexBind tb[2]{};
-    for (uint32_t t = 0; t < dr.ntex; ++t) {
-        resolve(d, dr.tex[t].vram, tex_span(dr.tex[t]));
-        tb[t] = dr.tex[t];
-        if (tb[t].levels > 1 ? !tex_mip(d, tb[t]) : !tex_pad(d, tb[t])) return false;
-    }
-    // Zeta needs a block-linear colour target; without depth a current copy stays the target (order, no load).
-    CSurf* cs = csurf_find(a, dst, pitch);
-    if (cs && !cs->active && !cs->clean) cs = nullptr;
-    if (!csurf_unwide(d, cs)) return false;
-    if (has_z || cs) {
-        if (cs && (cs->w != W || cs->h != H) && !has_z) W = cs->w, H = cs->h;
-        if (!(cs = csurf_acquire(d, dst, pitch, W, H, false))) return false;
-    }
-    Prog *vp, *fp;
-    if (!ff_progs(d, dr, vp, fp)) return false;
-
-    const uint32_t per_seg = static_cast<uint32_t>(a.vtx.seg_bytes()) / (3 * dr.stride);
-    const auto* src = static_cast<const uint8_t*>(dr.verts);
-    for (uint32_t done = 0; done < dr.tris;) {
-        const uint32_t tris = dr.tris - done < per_seg ? dr.tris - done : per_seg;
-        const uint32_t bytes = tris * 3 * dr.stride;
-        uint64_t vb;
-        if (!a.vtx.alloc(d, bytes, 256, vb)) return false;
-        volatile uint32_t* out = d.cpu32(vb);
-        for (uint32_t i = 0; i < bytes; i += 4) {
-            uint32_t v;
-            __builtin_memcpy(&v, src + i, 4);
-            if (dr.rhw && (i % dr.stride) == 12 && (v & 0x7fffffff) == 0) v = fu(1.0f);
-            out[i / 4] = abi::cpu_to_le32(v);
-        }
-        uint32_t tix[2]{};
-        for (uint32_t t = 0; t < dr.ntex; ++t) tix[t] = tex_entry(d, tb[t]);
-
-        Pb pb(d, 200 + kRtWords + kZetaWords + kBlendWords + kLinkageWords + 2 * kProgramWords + kPipeLeaveWords);
-        if (!pb.ok()) return false;
-        take_3d(d, pb);
-        if (a.code_dirty) {
-            pb.mthd(k3d, mCodeCbFlush, 0);
-            a.code_dirty = false;
-        }
-        if (cs) rt_block(pb, *cs);
-        else rt_pitch(pb, dst, pitch, W, H);
-        zeta_bind(pb, z);
-        pb.mthd(k3d, mVpScale, fu(W * 0.5f), fu(H * 0.5f), fu(1.0f), fu(W * 0.5f), fu(H * 0.5f), fu(0.0f));
-        if (a.flags & abi::k3dStateScissor) {
-            const uint32_t x0 = a.sc_x < W ? a.sc_x : W, y0 = a.sc_y < H ? a.sc_y : H;
-            const uint64_t x1_64 = uint64_t{a.sc_x} + a.sc_w, y1_64 = uint64_t{a.sc_y} + a.sc_h;
-            const uint32_t x1 = x1_64 > W ? W : static_cast<uint32_t>(x1_64);
-            const uint32_t y1 = y1_64 > H ? H : static_cast<uint32_t>(y1_64);
-            pb.mthd(k3d, mScissorEnable, 1, x1 << 16 | x0, y1 << 16 | y0);
-        } else {
-            pb.mthd(k3d, mScissorEnable, 1, W << 16, H << 16);
-        }
-
-        // c[1] of the VP: NDC scale/offset; c[1] of the FP: fog colour
-        auto ch = [&](uint32_t s) { return fu(static_cast<float>((a.fog_rgb >> s) & 0xff) / 255.0f); };
-        pb.mthd(k3d, mCbAddr, cb_index(kStageVp, 1));
-        pb.hdr(k3d, mCbData, 4, true);
-        const uint32_t vc[4] = {fu(2.0f / W), fu(2.0f / H), fu(-1.0f), fu(-1.0f)};
-        for (uint32_t v : vc) pb.word(v);
-        pb.mthd(k3d, mCbAddr, cb_index(kStageFp, 1));
-        pb.hdr(k3d, mCbData, 4, true);
-        const uint32_t fc[4] = {ch(16), ch(8), ch(0), fu(1.0f)};
-        for (uint32_t v : fc) pb.word(v);
-
-        emit_blend_zsa(d, pb, has_z, dr.z_write);
-
-        if (dr.ntex) {
-            pb.mthd(k3d, mTicFlush, 0);
-            pb.mthd(k3d, mTscFlush, 0);
-            pb.mthd(k3d, mTexCacheCtl, 0x20);
-            for (uint32_t t = 0; t < dr.ntex; ++t) {
-                pb.mthd(k3d, mBindTsc + kStageFp * 8, tix[t] << 12 | t << 4 | 1);
-                pb.mthd(k3d, mBindTic + kStageFp * 8, tix[t] << 9 | t << 1 | 1);
-            }
-        }
-        emit_program(pb, *vp);
-        emit_program(pb, *fp);
-        emit_linkage(&pb, *vp, *fp);
-
-        const uint64_t vva = kVmBase + vb, vend = vva + bytes - 1;
-        uint32_t used = 0;
-        for (uint32_t i = 0; i < dr.nattr; ++i) used |= 1u << dr.attr[i].loc;
-        for (uint32_t i = 0; i < 16; ++i)
-            if (a.fetch_mask & ~used & (1u << i)) pb.mthd(k3d, mVtxFetch + i * 16, 0);
-        a.fetch_mask = used;
-        for (uint32_t i = 0; i < dr.nattr; ++i) {
-            const Attr& at = dr.attr[i];
-            pb.mthd(k3d, mVtxAttrib + at.loc * 4, at.fmt | at.loc);
-            pb.mthd(k3d, mVtxFetch + at.loc * 16, 0x20000000u | dr.stride, hi(vva + at.offset), lo(vva + at.offset), 0);
-            pb.mthd(k3d, mVtxLimit + at.loc * 8, hi(vend), lo(vend));
-        }
-        pb.mthd(k3d, mVtxArrayFlush, 0);
-        pb.mthd(k3d, mVertexBegin, 4); // TRIANGLES
-        pb.mthd(k3d, mVbFirst, 0, tris * 3);
-        pb.mthd(k3d, mVertexEnd, 0);
-
-        vp->last_use = fp->last_use = next_seq(d);
-        a.vtx.used(d, vb, bytes);
-        for (uint32_t t = 0; t < dr.ntex; ++t) a.tex_seq[tix[t]] = next_seq(d);
-        if (z) z->last_use = next_seq(d);
-        if (cs) cs->last_use = next_seq(d);
-        src += bytes;
-        done += tris;
-    }
-    if (!cs) { // drawn straight into the pitch target: rows the triangles cover (y is the second float)
-        float y0 = static_cast<float>(H), y1 = 0.0f;
-        const auto* vs = static_cast<const uint8_t*>(dr.verts);
-        for (uint32_t i = 0; i < dr.tris * 3; ++i) {
-            float y;
-            __builtin_memcpy(&y, vs + uint64_t{i} * dr.stride + 4, 4);
-            if (y < y0) y0 = y;
-            if (y > y1) y1 = y;
-        }
-        const uint32_t r0 = y0 > 0.0f ? static_cast<uint32_t>(y0) : 0;
-        const uint32_t r1 = y1 + 1.0f < static_cast<float>(H) ? static_cast<uint32_t>(y1) + 1 : H;
-        if (r1 > r0) pad_dirty(d, dst + uint64_t{r0} * pitch, uint64_t{r1 - r0} * pitch);
-    }
-    return true;
-}
-
-Draw gouraud_draw(const Accel& a) {
-    Draw dr{};
-    dr.dst = a.b_dst, dr.pitch_px = a.b_pitch, dr.z_off = a.b_z, dr.z_write = a.b_zw;
-    dr.verts = a.batch.data(), dr.stride = sizeof(Accel::GVtx), dr.tris = static_cast<uint32_t>(a.batch.size() / 3);
-    dr.attr[0] = {0, kAttrFloat3, 0};
-    dr.attr[1] = {1, kAttrUnorm4Bgra, 12};
-    dr.nattr = 2;
-    dr.fk.fog = false; // WARP fog uses the specular alpha, which Gouraud vertices do not carry
-    return dr;
-}
-
-// A refused draw is done in software on the pitch surfaces: driver copies are written back first.
-bool draw(Device& d, const Draw& dr) {
-    if (draw_hw(d, dr)) return true;
-    resolve(d);
-    return false;
-}
-
-FpKey fp_key(const Accel& a, uint32_t ntex, uint32_t t1f) {
-    const uint32_t st = a.flags;
-    FpKey k;
-    k.ntex = static_cast<uint8_t>(ntex);
-    k.env0 = (st & abi::k3dStateTexAdd) ? TexEnv::kAdd : (st & abi::k3dStateTexMod2x) ? TexEnv::kModulate2x : TexEnv::kModulate;
-    const bool decal1 = t1f & abi::kDualTex1Decal, add1 = !decal1 && (t1f & abi::kDualTex1Add);
-    const bool mod2x1 = !decal1 && !add1 && (t1f & abi::kDualTex1Mod2x);
-    k.env1 = decal1 ? TexEnv::kDecal : add1 ? TexEnv::kAdd : mod2x1 ? TexEnv::kModulate2x : TexEnv::kModulate;
-    if (ntex < 2) k.env1 = TexEnv::kModulate;
-    k.color_sum = st & abi::k3dStateColorSum;
-    k.fog = a.fog;
-    return k;
-}
-
-void warp_attrs(Draw& dr) {
-    dr.attr[0] = {0, kAttrFloat4, 0};
-    dr.attr[1] = {1, kAttrUnorm4Bgra, 16};
-    dr.attr[2] = {2, kAttrUnorm4Bgra, 20};
-    dr.attr[3] = {3, kAttrFloat2, 24};
-    dr.attr[4] = {4, kAttrFloat2, 32};
-    dr.nattr = 3 + dr.ntex;
-    if (!dr.spec) dr.attr[2] = dr.attr[3], dr.attr[3] = dr.attr[4], --dr.nattr;
-}
-
-bool hw_draw_tex_tris_f(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t z_off, bool z_write, uint32_t tex,
-                        uint32_t tw, uint32_t th, const abi::GpuWarpVtx1F* v, uint32_t tris) {
-    Device& d = dev(self);
-    batch_flush(d);
-    const Accel& a = *d.accel;
-    Draw dr{};
-    dr.dst = dst, dr.pitch_px = pitch_px, dr.z_off = z_off, dr.z_write = z_write;
-    dr.ntex = 1, dr.verts = v, dr.stride = sizeof(abi::GpuWarpVtx1F), dr.tris = tris, dr.rhw = true;
-    TexBind t;
-    if (!tex_bind(d, tex, tw, th, a.tex_fmt[0], t)) return resolve(d), false;
-    const uint32_t st = a.flags;
-    if (st & abi::k3dStateTexMipmap) tex_bind_mips(d, 0, t);
-    dr.tex[0] = nv::apply_tex0_flags(t, st);
-    dr.fk = fp_key(a, 1, 0);
-    dr.spec = dr.fk.color_sum || dr.fk.fog;
-    warp_attrs(dr);
-    return draw(d, dr);
-}
-
-bool hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t z_off, bool z_write,
-                             uint32_t tex0, uint32_t t0w, uint32_t t0h, uint32_t tex1, uint32_t t1w, uint32_t t1h,
-                             uint32_t t1f, const abi::GpuWarpVtx2F* v, uint32_t tris) {
-    Device& d = dev(self);
-    batch_flush(d);
-    const Accel& a = *d.accel;
-    Draw dr{};
-    dr.dst = dst, dr.pitch_px = pitch_px, dr.z_off = z_off, dr.z_write = z_write;
-    dr.ntex = 2, dr.verts = v, dr.stride = sizeof(abi::GpuWarpVtx2F), dr.tris = tris, dr.rhw = true;
-    TexBind t0, t1;
-    if (!tex_bind(d, tex0, t0w, t0h, a.tex_fmt[0], t0) || !tex_bind(d, tex1, t1w, t1h, a.tex_fmt[1], t1))
-        return resolve(d), false;
-    const uint32_t st = a.flags;
-    if (st & abi::k3dStateTexMipmap) tex_bind_mips(d, 0, t0);
-    if (t1f & abi::kDualTex1Mipmap) tex_bind_mips(d, 1, t1);
-    dr.tex[0] = nv::apply_tex0_flags(t0, st);
-    dr.tex[1] = nv::apply_tex1_flags(t1, t1f);
-    dr.fk = fp_key(a, 2, t1f);
-    dr.spec = dr.fk.color_sum || dr.fk.fog;
-    warp_attrs(dr);
-    return draw(d, dr);
-}
-
-// Gouraud triangles are collected per target/depth/state and drawn as one vertex array.
-bool gouraud_tri(Device& d, uint32_t dst, uint32_t pitch_px, uint32_t z_off, bool z_write, int32_t x0, int32_t y0,
-                 int32_t z0, uint32_t c0, int32_t x1, int32_t y1, int32_t z1, uint32_t c1, int32_t x2, int32_t y2,
-                 int32_t z2, uint32_t c2) {
-    Accel& a = *d.accel;
-    if (!rect_ok(pitch_px, 0, 0, 1, 1) || !linear_target_ok(d, dst, pitch_px)) return false;
-    if (a.batch.size() && (a.b_dst != dst || a.b_pitch != pitch_px || a.b_z != z_off || a.b_zw != z_write))
-        batch_flush(d);
-    uint64_t key;
-    const ZSurf* zsurf = z_off != 0xffffffffu && a.z24s8 && to_vram(d, z_off, 1, key) ? zeta_find(a, key) : nullptr;
-    if (z_off != 0xffffffffu && (!zsurf || zsurf->fmt != kZetaFmtZ24S8)) return false;
-    a.b_dst = dst, a.b_pitch = pitch_px, a.b_z = z_off, a.b_zw = z_write;
-    Prog *vp, *fp;
-    if (!a.batch.size() && !ff_progs(d, gouraud_draw(a), vp, fp)) return false; // batch only what can be drawn
-    // Software semantics: one alpha per triangle, the mean of the vertex alphas with 0 read as 255.
-    auto al = [](uint32_t c) { return (c >> 24) ? c >> 24 : 255u; };
-    const uint32_t alpha = (al(c0) + al(c1) + al(c2)) / 3u;
-    auto zf = [](int32_t z) { return static_cast<float>(z < 0 ? 0 : z > 65535 ? 65535 : z) / 65535.0f; };
-    auto vtx = [&](int32_t x, int32_t y, int32_t z, uint32_t c) {
-        return Accel::GVtx{static_cast<float>(x), static_cast<float>(y), zf(z), (c & 0x00ffffffu) | alpha << 24};
-    };
-    return (a.batch.push(vtx(x0, y0, z0, c0)) && a.batch.push(vtx(x1, y1, z1, c1)) && a.batch.push(vtx(x2, y2, z2, c2))) ||
-           (a.batch.resize(a.batch.size() / 3 * 3), false);
-}
-
-// Refused triangles are drawn in software after the batch and the driver copies are written back.
-bool hw_draw_gouraud_tri(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t z_off, bool z_write, int32_t x0,
-                         int32_t y0, int32_t z0, uint32_t c0, int32_t x1, int32_t y1, int32_t z1, uint32_t c1,
-                         int32_t x2, int32_t y2, int32_t z2, uint32_t c2) {
-    Device& d = dev(self);
-    if (gouraud_tri(d, dst, pitch_px, z_off, z_write, x0, y0, z0, c0, x1, y1, z1, c1, x2, y2, z2, c2)) return true;
-    batch_flush(d);
-    resolve(d);
-    return false;
-}
-
-bool hw_upload_tex(FbDev* self, uint32_t tex, uint32_t tex_w, uint32_t tex_h, uint32_t x, uint32_t y, uint32_t w,
-                   uint32_t h, const uint32_t* px) {
-    Device& d = dev(self);
-    uint64_t vram;
-    if (!w || !h || tex_w > kMaxDim || tex_h > kMaxDim || uint64_t{x} + w > tex_w || uint64_t{y} + h > tex_h ||
-        !to_vram(d, tex, uint64_t{tex_w} * tex_h * 4, vram))
-        return false;
-    batch_flush(d);
-    csurf_dirty(d, vram, uint64_t{tex_w} * tex_h * 4);
-    return sifc_rect(d, vram, tex_w, tex_h, x, y, w, h, px);
-}
-
-bool hw_upload_tex16(FbDev* self, uint32_t tex, uint32_t tex_w, uint32_t tex_h, uint32_t x, uint32_t y, uint32_t w,
-                     uint32_t h, const uint16_t* px) {
-    Device& d = dev(self);
-    uint64_t vram;
-    if (!w || !h || tex_w > kMaxDim || tex_h > kMaxDim || uint64_t{x} + w > tex_w || uint64_t{y} + h > tex_h ||
-        !to_vram(d, tex, uint64_t{tex_w} * tex_h * 2, vram))
-        return false;
-    batch_flush(d);
-    csurf_dirty(d, vram, uint64_t{tex_w} * tex_h * 2);
-    return sifc_rect16(d, vram, tex_w, tex_h, x, y, w, h, px);
-}
-
 // End of a gpu-srv command buffer: at most kFlushesInFlight of them queue on the GPU, so the queue stays short
 // against the fence timeout and the CPU does not run frames ahead.
 void hw_flush(FbDev* self) {
     Device& d = dev(self);
     Accel& a = *d.accel;
-    batch_flush(d);
     // Back buffers resolve when they are flipped to; only the displayed surface must be current now.
     resolve_colour(d, d.disp && d.disp->surf ? d.disp->surf : d.scanout_vram, d.base.fb_bytes);
     const uint32_t seq = fence_emit(d);
@@ -1653,7 +868,6 @@ void hw_flush(FbDev* self) {
 
 void hw_wait_idle(FbDev* self) {
     Device& d = dev(self);
-    batch_flush(d);
     resolve(d);
     csurf_dirty(d); // the CPU may write any surface next
     (void)gr_drain(d);
@@ -1663,7 +877,6 @@ void hw_wait_idle(FbDev* self) {
 bool hw_sync_read(FbDev* self, uint64_t vram_off, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     Device& d = dev(self);
     Accel& a = *d.accel;
-    batch_flush(d);
     uint64_t key;
     if (!to_vram(d, vram_off, 1, key)) return false;
     for (size_t i = 0; i < a.cs.size(); ++i) {
@@ -1856,7 +1069,6 @@ bool stage_read_tiled(Device& d, uint64_t blk, uint32_t width_bytes, uint32_t he
     const bool m2mf = width_bytes <= 65536; // M2MF breaks at the 64 KiB boundary of tiled rows (Mesa nv50_transfer.c)
     if (!st.bytes || !lines || sp > st.bytes || (!m2mf && (!texel || line_bytes % texel || x_bytes % texel))) return false;
     if (!stage_map(d) || !stage_drain(d)) return false;
-    batch_flush(d);
     const uint32_t rows = st.bytes / sp;
     for (uint32_t r = 0; r < lines; r += rows) {
         const uint32_t n = lines - r < rows ? lines - r : rows;
@@ -1897,7 +1109,6 @@ bool hw_read_rect(FbDev* self, uint64_t vram_off, uint32_t level_off, uint32_t p
     if (!st.bytes || uint64_t{w} * h < 256 || w > 8192 || sp > st.bytes || !to_vram(d, vram_off, uint64_t{pitch} * (y + h), key))
         return false;
     if (!stage_map(d) || !stage_drain(d)) return false;
-    batch_flush(d);
     Surf2d src{kVmBase + key, pitch, pitch / 4, y + h, false};
     for (size_t i = 0; i < a.cs.size(); ++i)
         if (a.cs[i].active && a.cs[i].layers > 1 && key > a.cs[i].key && key < a.cs[i].key + csurf_span(a.cs[i])) {
@@ -1928,6 +1139,33 @@ bool hw_read_rect(FbDev* self, uint64_t vram_off, uint32_t level_off, uint32_t p
         }
     }
     return true;
+}
+
+// Rasterizer, vertex fetch and clip defaults of the 3D context.
+void emit_fixed_defaults(Pb& pb) {
+    pb.mthd(k3d, mProvokingLast, 1);
+    pb.mthd(k3d, mTwoSide, 0);
+    pb.mthd(k3d, mLineWidth, fu(1.0f));
+    pb.mthd(k3d, mLineSmooth, 0);
+    pb.mthd(k3d, mLineStipple, 0);
+    pb.mthd(k3d, mPointSize, fu(1.0f));
+    pb.mthd(k3d, mPointSprite, 0);
+    pb.mthd(k3d, mPointSmooth, 0);
+    pb.mthd(k3d, mPolyModeFront, 0x1b02, 0x1b02, 0); // FILL, FILL, POLYGON_SMOOTH off
+    pb.mthd(k3d, mCullEnable, 0, 0x0901, 0x0405);   // off, CCW, BACK
+    pb.mthd(k3d, mPolyStipple, 0);
+    pb.mthd(k3d, mPolyOffsetPoint, 0, 0, 0);
+    pb.mthd(k3d, mDepthClipNegZ, 0);
+    pb.mthd(k3d, mPixelCenterInteger, 0);
+    pb.mthd(k3d, mShadeModel, 0x1d01);
+    pb.mthd(k3d, mClipDistanceEnable, 0);
+    pb.mthd(k3d, mPrimRestart, 0);
+    pb.mthd(k3d, mStrmoutEnable, 0);
+    pb.mthd(k3d, mMsEnable, 0);
+    for (uint32_t i = 0; i < 16; ++i) pb.mthd(k3d, mVtxAttrib + i * 4, kAttrConst);
+    pb.hdr(k3d, mVtxPerInstance, 16);
+    for (uint32_t i = 0; i < 16; ++i) pb.word(0);
+    for (uint32_t i = 0; i < 16; ++i) pb.mthd(k3d, mVtxFetch + i * 16, 0);
 }
 
 // One-time object binding and 3D defaults (Mesa nv50_screen_init_hwctx order).
@@ -2236,49 +1474,10 @@ void resolve(Device& d, uint64_t vram, uint64_t bytes) {
     }
 }
 
-// Draws the pending Gouraud batch.
-
-void batch_flush(Device& d) {
-    Accel* a = d.accel;
-    if (!a || !a->batch.size()) return;
-    const Draw dr = gouraud_draw(*a);
-    if (!draw(d, dr)) d.log("accel3d: Gouraud batch dropped, triangles ", dr.tris);
-    a->batch.clear();
-}
-
-// Rasterizer, vertex fetch and clip state the fixed-function draws rely on (also restored by pipe_leave).
-void emit_fixed_defaults(Pb& pb) {
-    pb.mthd(k3d, mProvokingLast, 1);
-    pb.mthd(k3d, mTwoSide, 0);
-    pb.mthd(k3d, mLineWidth, fu(1.0f));
-    pb.mthd(k3d, mLineSmooth, 0);
-    pb.mthd(k3d, mLineStipple, 0);
-    pb.mthd(k3d, mPointSize, fu(1.0f));
-    pb.mthd(k3d, mPointSprite, 0);
-    pb.mthd(k3d, mPointSmooth, 0);
-    pb.mthd(k3d, mPolyModeFront, 0x1b02, 0x1b02, 0); // FILL, FILL, POLYGON_SMOOTH off
-    pb.mthd(k3d, mCullEnable, 0, 0x0901, 0x0405);   // off, CCW, BACK
-    pb.mthd(k3d, mPolyStipple, 0);
-    pb.mthd(k3d, mPolyOffsetPoint, 0, 0, 0);
-    pb.mthd(k3d, mDepthClipNegZ, 0);
-    pb.mthd(k3d, mPixelCenterInteger, 0);
-    pb.mthd(k3d, mShadeModel, 0x1d01);
-    pb.mthd(k3d, mClipDistanceEnable, 0);
-    pb.mthd(k3d, mPrimRestart, 0);
-    pb.mthd(k3d, mStrmoutEnable, 0);
-    pb.mthd(k3d, mMsEnable, 0);
-    for (uint32_t i = 0; i < 16; ++i) pb.mthd(k3d, mVtxAttrib + i * 4, kAttrConst);
-    pb.hdr(k3d, mVtxPerInstance, 16);
-    for (uint32_t i = 0; i < 16; ++i) pb.word(0);
-    for (uint32_t i = 0; i < 16; ++i) pb.mthd(k3d, mVtxFetch + i * 16, 0);
-}
-
 bool accel3d_init(Device& d) {
     auto* a = gpu::make<Accel>();
     if (!a) return d.fail("accel3d: no memory");
     d.accel = a;
-    if (!a->tex_seq.resize(kTexAccel)) return d.fail("accel3d: no memory");
-    for (uint32_t i = 0; i < kTexAccel; ++i) a->tex_seq[i] = 0;
     // nv50_screen_create: TPs = popcount(0x1540 & 0xffff), MPs per TP = popcount(0x1540 & 0x0f000000)
     const uint32_t units = d.mmio.rd(0x001540);
     a->tps = static_cast<uint32_t>(__builtin_popcount(units & 0xffff));
@@ -2322,7 +1521,6 @@ bool surf_range(Device& d, uint32_t off, uint32_t pitch_px, uint32_t y, uint32_t
 
 void resolve_surf(Device& d, uint32_t off, uint32_t pitch_px, uint32_t y, uint32_t h) {
     uint64_t vram, bytes;
-    batch_flush(d);
     if (surf_range(d, off, pitch_px, y, h, vram, bytes)) resolve(d, vram, bytes);
     else resolve(d);
 }
@@ -2352,7 +1550,6 @@ bool fill_block(Device& d, CSurf& c, uint32_t x, uint32_t y, uint32_t w, uint32_
 bool fill_2d(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
              uint32_t rgb) {
     Device& d = dev(self);
-    batch_flush(d);
     // A current colour copy, or one the fill overwrites completely, takes the fill and skips a copy each way.
     uint64_t vram;
     CSurf* fc = to_vram(d, dst, 4, vram) ? csurf_find(*d.accel, vram, pitch_px * 4) : nullptr;
@@ -2383,86 +1580,6 @@ bool mono_2d(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, uint32_t 
     return d.accel->mono_2d(self, dst, pitch_px, x, y, w, h, fg, bg, bits, len);
 }
 
-// 2D formats of the texture formats (ARGB8888, RGB565, ARGB4444, ARGB1555); the 2D engine has no 4444.
-bool tex_fmt2d(uint8_t tex_fmt, uint32_t& fmt, uint32_t& bpp) {
-    static constexpr uint32_t kFmt[4] = {kFmtBgra8, 0xe8, 0, 0xe9}; // B5G6R5, BGR5_A1
-    if (tex_fmt > 3 || !kFmt[tex_fmt]) return false;
-    fmt = kFmt[tex_fmt], bpp = tex_fmt ? 2 : 4;
-    return true;
-}
-
-// Colour rect into a texture with format conversion, one blit per row so flip_y needs no negative step.
-bool hw_tex_copy(FbDev* self, uint32_t dst_off, uint32_t dst_pitch_px, uint32_t dst_h, uint8_t tex_fmt, uint32_t dx,
-                 uint32_t dy, uint32_t src_off, uint32_t src_pitch_px, uint32_t src_h, uint32_t sx, uint32_t sy,
-                 uint32_t w, uint32_t h, bool flip_y) {
-    Device& d = dev(self);
-    uint32_t fmt, bpp;
-    uint64_t dv, sv;
-    if (!w || !h || !tex_fmt2d(tex_fmt, fmt, bpp) || dst_pitch_px > kMaxDim || dst_h > kMaxDim ||
-        src_pitch_px > kMaxDim || src_h > kMaxDim || !rect_ok(dst_pitch_px, dx, dy, w, h) ||
-        uint64_t{dy} + h > dst_h || !rect_ok(src_pitch_px, sx, sy, w, h) || uint64_t{sy} + h > src_h ||
-        !to_vram(d, dst_off, uint64_t{dst_pitch_px} * dst_h * bpp, dv) ||
-        !to_vram(d, src_off, uint64_t{src_pitch_px} * src_h * 4, sv))
-        return false;
-    batch_flush(d);
-    csurf_dirty(d, dv, uint64_t{dst_pitch_px} * dst_h * bpp);
-    // A current block-linear colour copy is the up to date source; the pitch surface otherwise.
-    CSurf* c = csurf_find(*d.accel, sv, src_pitch_px * 4);
-    if (!csurf_unwide(d, c)) return false;
-    const Surf2d src = c && c->active ? block_of(*c) : Surf2d{kVmBase + sv, src_pitch_px * 4, src_pitch_px, src_h, false};
-    const Surf2d dst{kVmBase + dv, dst_pitch_px * bpp, dst_pitch_px, dst_h, false, fmt};
-    constexpr uint32_t kRowsPerPb = 64;
-    for (uint32_t r0 = 0; r0 < h; r0 += kRowsPerPb) {
-        const uint32_t n = h - r0 < kRowsPerPb ? h - r0 : kRowsPerPb;
-        Pb pb(d, 40 + n * 9);
-        if (!pb.ok()) return false;
-        pb.mthd(k3d, mSerialize, 0);
-        surf2d(pb, k2dDstFormat, dst);
-        surf2d(pb, k2dDstFormat + 0x30, src);
-        pb.mthd(k2d, mSerialize, 0);
-        pb.mthd(k2d, 0x088c, 0); // BLIT_CONTROL: point sampling
-        pb.mthd(k2d, 0x08b0 + 0x10, 0, 1, 0, 1, 0); // BLIT_DU_DX, BLIT_DV_DY: 1.0, SRC_X_FRACT
-        for (uint32_t r = r0; r < r0 + n; ++r) {
-            pb.mthd(k2d, 0x08b0, dx, dy + r, w, 1);
-            pb.mthd(k2d, 0x08b0 + 0x24, sx, 0, sy + (flip_y ? h - 1 - r : r)); // SRC_X_INT, SRC_Y_FRACT, SRC_Y_INT
-        }
-        pb.mthd(k2d, mSerialize, 0);
-        pb.mthd(k3d, mSerialize, 0);
-    }
-    if (c) c->last_use = next_seq(d);
-    return true;
-}
-
-// Half-size mip level: a bilinear blit with centre origin. Positions address texel centres (g80_state.h blit_axis):
-// pixel i reads at step * i + step / 2 - 0.5, so 2:1 averages each 2x2 block; NPOT steps are 32.32 fixed point.
-bool hw_tex_downsample(FbDev* self, uint32_t dst_off, uint32_t src_off, uint32_t w, uint32_t h, uint8_t tex_fmt) {
-    Device& d = dev(self);
-    uint32_t fmt, bpp;
-    uint64_t dv, sv;
-    const uint32_t dw = w > 1 ? w / 2 : 1, dh = h > 1 ? h / 2 : 1;
-    if ((w < 2 && h < 2) || w > kMaxDim || h > kMaxDim || !tex_fmt2d(tex_fmt, fmt, bpp) ||
-        !to_vram(d, dst_off, uint64_t{dw} * dh * bpp, dv) || !to_vram(d, src_off, uint64_t{w} * h * bpp, sv))
-        return false;
-    // 2D pitch surfaces need 64-byte pitches and 256-byte aligned bases (as tex_pad); small levels stay on the CPU
-    if (((dw * bpp) | (w * bpp)) & 63 || (dv | sv) & 0xff) return false;
-    batch_flush(d);
-    csurf_dirty(d, dv, uint64_t{dw} * dh * bpp);
-    Pb pb(d, 41);
-    if (!pb.ok()) return false;
-    pb.mthd(k3d, mSerialize, 0);
-    surf2d(pb, k2dDstFormat, {kVmBase + dv, dw * bpp, dw, dh, false, fmt});
-    surf2d(pb, k2dDstFormat + 0x30, {kVmBase + sv, w * bpp, w, h, false, fmt});
-    pb.mthd(k2d, mSerialize, 0);
-    pb.mthd(k2d, 0x088c, 0x10); // BLIT_CONTROL: bilinear, centre origin
-    const uint64_t du = nv::g80::step_32_32(w, dw, false), dv_dy = nv::g80::step_32_32(h, dh, false);
-    const uint64_t ox = (du >> 1) - (1ull << 31), oy = (dv_dy >> 1) - (1ull << 31);
-    pb.mthd(k2d, 0x08b0, 0, 0, dw, dh, static_cast<uint32_t>(du), static_cast<uint32_t>(du >> 32),
-            static_cast<uint32_t>(dv_dy), static_cast<uint32_t>(dv_dy >> 32), static_cast<uint32_t>(ox),
-            static_cast<uint32_t>(ox >> 32), static_cast<uint32_t>(oy), static_cast<uint32_t>(oy >> 32));
-    pb.mthd(k2d, mSerialize, 0);
-    pb.mthd(k3d, mSerialize, 0);
-    return true;
-}
 
 // Upload counters per kStatFlips scanout flips (writes of the interval, not averaged)
 void stage_stats(Device& d) {
@@ -2484,7 +1601,6 @@ bool set_scanout(FbDev* self, uint32_t off, bool vsync) {
     Device& d = dev(self);
     stage_stats(d);
     stage_shrink(d);
-    batch_flush(d);
     uint64_t sv;
     if (!to_vram(d, off, d.base.fb_bytes, sv)) return false;
     // A current colour copy is scanned out as it is once its rendering is done, sparing the resolve.
@@ -2524,7 +1640,6 @@ void hw_vram_free(FbDev* self, uint64_t vram_off, uint64_t bytes) {
     Accel& a = *d.accel;
     uint64_t vram;
     if (!to_vram(d, vram_off, bytes, vram)) return;
-    batch_flush(d);
     for (CSurf& c : a.cs)
         if (c.key < vram + bytes && vram < c.key + csurf_span(c) && scanned(d, c))
             (void)nv::disp_flip(d, d.scanout_vram, 0, false);
@@ -2533,7 +1648,6 @@ void hw_vram_free(FbDev* self, uint64_t vram_off, uint64_t bytes) {
         (void)nv::disp_flip(d, d.scanout_vram, 0, false);
     drop_range(d, a.cs, &CSurf::mem, vram, bytes, [](const CSurf& c) { return csurf_span(c); });
     drop_range(d, a.zs, &ZSurf::shadow, vram, bytes, [](const ZSurf& z) { return zeta_span(z); });
-    drop_range(d, a.pads, &TexPad::mem, vram, bytes, [](const TexPad& p) { return uint64_t{p.w} * p.bpp * p.h; });
     drop_range(d, a.mips, &TexMip::mem, vram, bytes, [](const TexMip& m) { return m.span; });
 }
 
@@ -2541,7 +1655,6 @@ void hw_vram_free(FbDev* self, uint64_t vram_off, uint64_t bytes) {
 // the queued work (a channel fence passes when PFIFO handed it on); 0 without staging
 uint64_t hw_fence(FbDev* self) {
     Device& d = dev(self);
-    batch_flush(d);
     if (!stage_map(d)) return 0;
     const uint32_t seq = stage_fence(d, true);
     if (seq) push_kick(d);
@@ -2554,7 +1667,6 @@ bool hw_fence_passed(FbDev* self, uint64_t token) { return report_done(dev(self)
 // range go, unresolved, and the rest keep rendering
 void hw_vram_retire(FbDev* self, uint64_t vram_off, uint64_t bytes) {
     Device& d = dev(self);
-    batch_flush(d);
     (void)gr_drain(d);
     hw_vram_free(self, vram_off, bytes);
 }
@@ -2579,12 +1691,9 @@ void accel3d_lost(Device& d) {
     FbDev& b = d.base;
     if (d.accel) {
         Accel& a = *d.accel;
-        a.batch.clear();
         if (d.disp && d.disp->blocks) (void)nv::disp_flip(d, d.scanout_vram, 0, false); // colour copies go away
         for (size_t i = 0; i < a.cs.size(); ++i) d.gpu_heap.release(a.cs[i].mem.vram, a.cs[i].mem.size);
         a.cs.clear(); // unresolved 3D rendering is lost with the channel
-        for (const TexPad& p : a.pads) d.gpu_heap.release(p.mem.vram, p.mem.size);
-        a.pads.clear();
         for (const TexMip& m : a.mips) d.gpu_heap.release(m.mem.vram, m.mem.size);
         a.mips.clear();
         if (b.hw_fill_rect == fill_2d) b.hw_fill_rect = a.fill_2d;
@@ -2593,7 +1702,7 @@ void accel3d_lost(Device& d) {
         if (b.hw_set_scanout == set_scanout) b.hw_set_scanout = a.set_scanout;
     }
     if (!b.hw_3d_accel) return;
-    b.hw_3d_accel = b.hw_dual_tex = b.hw_warp1 = b.hw_tex16 = b.hw_stencil = b.hw_depth24 = b.hw_tex_any = false;
+    b.hw_3d_accel = b.hw_stencil = b.hw_depth24 = false;
     b.hw_flush = nullptr;
     b.hw_vram_free = nullptr;
     b.hw_vram_retire = nullptr;
@@ -2601,21 +1710,6 @@ void accel3d_lost(Device& d) {
     b.hw_fence_passed = nullptr;
     b.hw_sync_read = nullptr;
     b.hw_read_rect = nullptr;
-    b.hw_upload_tex = nullptr;
-    b.hw_upload_tex16 = nullptr;
-    b.hw_tex_copy = nullptr;
-    b.hw_tex_downsample = nullptr;
-    b.hw_clear_z16 = nullptr;
-    b.hw_clear_z24s8 = nullptr;
-    b.hw_draw_gouraud_tri = nullptr;
-    b.hw_draw_tex_tris_f = nullptr;
-    b.hw_draw_dual_tex_tris_f = nullptr;
-    b.hw_set_3d_state = nullptr;
-    b.hw_set_alpha_func = nullptr;
-    b.hw_set_fog = nullptr;
-    b.hw_set_stencil = nullptr;
-    b.hw_set_z_format = nullptr;
-    b.hw_set_tex_meta = nullptr;
     b.hw_vram_clear = nullptr;
     // The pipe hooks stay: the driver has them from its start, gpu-srv calls none of them while hw_lost
     b.pipe_tex_size = nullptr, b.pipe_zs_size = nullptr;
@@ -2631,10 +1725,6 @@ void accel3d_lost(Device& d) {
 void accel3d_hook(Device& d) {
     FbDev& b = d.base;
     b.hw_3d_accel = true;
-    b.hw_dual_tex = true;
-    b.hw_warp1 = true;
-    b.hw_tex_any = true; // pitch TICs take any size (narrow rows via TexPad), NPOT and mirror
-    b.hw_tex16 = true;
     b.hw_stencil = true;
     b.hw_depth24 = true;
     b.hw_flush = hw_flush;
@@ -2645,20 +1735,6 @@ void accel3d_hook(Device& d) {
     b.hw_fence_passed = hw_fence_passed;
     b.hw_sync_read = hw_sync_read;
     b.hw_read_rect = hw_read_rect;
-    b.hw_upload_tex = hw_upload_tex;
-    b.hw_upload_tex16 = hw_upload_tex16;
-    b.hw_tex_copy = hw_tex_copy;
-    b.hw_tex_downsample = hw_tex_downsample;
-    b.hw_clear_z24s8 = hw_clear_z24s8;
-    b.hw_draw_gouraud_tri = hw_draw_gouraud_tri;
-    b.hw_draw_tex_tris_f = hw_draw_tex_tris_f;
-    b.hw_draw_dual_tex_tris_f = hw_draw_dual_tex_tris_f;
-    b.hw_set_3d_state = hw_set_3d_state;
-    b.hw_set_alpha_func = hw_set_alpha_func;
-    b.hw_set_fog = hw_set_fog;
-    b.hw_set_stencil = hw_set_stencil;
-    b.hw_set_z_format = hw_set_z_format;
-    b.hw_set_tex_meta = hw_set_tex_meta;
     Accel& a = *d.accel;
     if (b.hw_fill_rect) a.fill_2d = b.hw_fill_rect, b.hw_fill_rect = fill_2d;
     if (b.hw_blit_2d) a.blit_2d = b.hw_blit_2d, b.hw_blit_2d = blit_2d;

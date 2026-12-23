@@ -71,7 +71,6 @@ bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
         c.mem_dirty = true;
         return true;
     }
-    batch_flush(d);
     resolve(d, vram, bytes);     // active copies of the range land first
     csurf_dirty(d, vram, bytes); // clean copies of it are stale afterwards
     if (c.busy3d) {
@@ -129,7 +128,6 @@ bool hw_vram_clear(FbDev* self, uint64_t off, uint64_t bytes) {
     constexpr uint32_t kRow = 4096, kRows = 8192;
     const uint64_t vram = d.scanout_vram + off;
     if (!bytes || bytes % kRow || vram & 0xff || !in_fb(d, off, bytes)) return false;
-    batch_flush(d);
     csurf_dirty(d, vram, bytes);
     for (uint64_t done = 0; done < bytes;) {
         const auto rows = static_cast<uint32_t>((bytes - done) / kRow < kRows ? (bytes - done) / kRow : kRows);
@@ -246,7 +244,6 @@ bool raw_copy(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Surf
     if (!raw_side(d, dst, dr, ds) || !raw_side(d, src, sr, ss)) return no(d, "raw copy surface");
     const uint32_t bpp = P::fmt_info(src.fmt).bytes, line = dr.w * bpp, lines = dr.h;
     const uint32_t spitch = (line + 63) & ~63u;
-    batch_flush(d);
     // pitch sides: newer pixels in a colour copy come back first, a written range drops its copies
     if (!ss.tiled) resolve(d, ss.key, ss.bytes);
     if (!ds.tiled) resolve(d, ds.key, ds.bytes), csurf_dirty(d, ds.key, ds.bytes);
@@ -294,7 +291,6 @@ bool blit_formats(PipeFmt df, PipeFmt sf, bool raw, uint32_t& dfmt, uint32_t& sf
 
 // Zeta memory drawn as a colour target and back: the GPU finishes the draws in the other mode first (Mesa nv50_blit_3d)
 bool zs_serialize(Device& d) {
-    batch_flush(d);
     Pb pb(d, 2);
     if (!pb.ok()) return no(d, "push buffer");
     pb.mthd(k3d, mSerialize, 0);
@@ -702,7 +698,6 @@ bool ms_zs_copy(Device& d, const P::Surface& dst, const P::Rect& dr, const P::Su
     const uint32_t pitch = (line + 63) & ~63u;
     const uint64_t dva = ms_va(d, dst), sva = ms_va(d, src);
     if (!dva || !sva) return no(d, "multisampled view");
-    batch_flush(d);
     if (!stage_reserve(d, c, uint64_t{pitch} * lines)) return no(d, "blit staging memory");
     const uint64_t stage_va = kVmBase + c.stage.vram;
     auto wb = [&](const P::Surface& s) { return (((s.width << ms.sx) * bpp) + 63) & ~63u; };
@@ -737,7 +732,6 @@ bool ms_copy(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Sur
     if (dst.fmt != src.fmt || !fmt || mx || my) return ms_resolve(self, dst, dr, src, sr, mx, my);
     const uint64_t dva = ms_va(d, dst), sva = ms_va(d, src);
     if (!dva || !sva) return no(d, "multisampled view");
-    batch_flush(d);
     const Surf2d ds{dva, 0, dst.width << ms.sx, dst.height << ms.sy, true, fmt};
     const Surf2d ss{sva, 0, src.width << ms.sx, src.height << ms.sy, true, fmt};
     Pb pb(d, kCopyWords);
@@ -810,7 +804,6 @@ bool pipe_blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
         (k == 2 && (!plain || dr.w * k > kMaxDim)))
         return blit_3d(self, dst, dr, src, sr, filter, mirror_x, mirror_y);
     if (k > 1) dfmt = sfmt = kFmtBgra8;
-    batch_flush(d);
     const uint32_t spitch = (sr.w * sb + 63) & ~63u, dpitch = (dr.w * db + 63) & ~63u;
     const uint64_t soff = 0, doff = (uint64_t{spitch} * sr.h + 0xff) & ~uint64_t{0xff};
     Surf2d dv, sv;
@@ -926,7 +919,6 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     };
     // Rows fill staging slots with wide stores; the 2D engine copies each slot into the block-linear level
     if (stage_map(d) && pitch <= Staging::kSlotBytes) {
-        batch_flush(d);
         const uint32_t per = Staging::kSlotBytes / pitch;
         for (uint32_t done = 0; done < h;) {
             const uint32_t n = h - done < per ? h - done : per;
@@ -943,7 +935,6 @@ bool pipe_tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t l
     }
     const uint32_t per = static_cast<uint32_t>(a.vtx.seg_bytes()) / pitch;
     if (!per) return false;
-    batch_flush(d);
     for (uint32_t done = 0; done < h;) {
         const uint32_t n = h - done < per ? h - done : per;
         uint64_t stage;
@@ -989,7 +980,6 @@ bool pipe_tex_copy(FbDev* self, const P::Texture& t, uint32_t level, uint32_t la
         !in_fb(d, vram_off, uint64_t{pitch} * (r.h - 1) + row))
         return false;
     const uint64_t mem = d.scanout_vram + vram_off, bytes = uint64_t{pitch} * (r.h - 1) + row;
-    batch_flush(d);
     resolve(d, mem, bytes);
     if (to_mem) csurf_dirty(d, mem, bytes);
     Pb pb(d, 4 + m2mf_tiled_words(r.h));
@@ -1024,7 +1014,6 @@ bool color_layout(FbDev* self, fb::ColorSurf& s) {
 bool color_show(FbDev* self, const fb::ColorSurf& s, bool vsync) {
     Device& d = dev(self);
     if (s.tiling != kTiled || !s.shows || !in_fb(d, s.vram_off, s.bytes)) return false;
-    batch_flush(d);
     (void)fence_wait(d, fence_emit(d)); // the display reads it once the queued rendering is done
     return nv::disp_flip(d, d.scanout_vram + s.vram_off, s.pitch / 64, vsync);
 }
@@ -1064,7 +1053,6 @@ void color_cpu_end(FbDev* self, const fb::ColorSurf& s, const P::Rect& r, bool w
     if (!color_slice(d, s, r, o) || c.cpu_rows.size() < size_t{row} * r.h || pitch > Staging::kSlotBytes || !stage_map(d))
         return d.log("color_cpu_end: CPU rows not written back, rows", r.h);
     const Surf2d dst{o.va, 0, s.width, o.rows, true, raw_2d_fmt(4), o.tile};
-    batch_flush(d);
     const uint32_t per = Staging::kSlotBytes / pitch;
     for (uint32_t done = 0; done < r.h;) {
         const uint32_t n = r.h - done < per ? r.h - done : per;

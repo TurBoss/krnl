@@ -22,7 +22,7 @@ constexpr uint32_t kHwStage[P::kGfxStages] = {0, 4}; // VP, FP bind groups
 constexpr uint32_t kTexPipe = kTexEntries - kTexAccel;
 constexpr uint32_t kStagingShift = 18, kStagingSegs = 8; // 8 x 256 KiB: one maximum texture row per segment
 
-// SAMPLECNT_ENABLE: draws count samples only with count_samples (FbDev::pipe_query_*); clears and fixed-function draws never
+// SAMPLECNT_ENABLE: draws count samples only with count_samples (FbDev::pipe_query_*); clears and the 2D fill never
 void samplecnt(Pb& pb, PipeCtx& c, bool on) {
     if (c.samplecnt == on) return;
     pb.imm(k3d, 0x1514, on ? 1u : 0u);
@@ -766,7 +766,7 @@ bool pipe_init(Device& d) {
     return true;
 }
 
-// Restores what the fixed-function draws expect after the pipe path programmed the 3D object.
+// Restores what the 3D-class fill (hw_fill_rect) expects after the pipe path programmed the 3D object.
 void pipe_leave(Device& d, Pb& pb) {
     Accel& a = *d.accel;
     PipeCtx& c = ctx(d);

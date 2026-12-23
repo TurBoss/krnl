@@ -1,4 +1,4 @@
-// NVIDIA Tesla 3D context shared by the fixed-function hooks (accel3d.cc) and the programmable pipe (pipe.cc)
+// NVIDIA Tesla 3D context shared by the 3D setup and copies (accel3d.cc) and the programmable pipe (pipe.cc)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -14,7 +14,7 @@ namespace fb::nvt {
 inline constexpr uint32_t k3d = 3, k2d = 4, kM2mf = 5, kCp = 6; // Mesa SUBC_3D, SUBC_2D, SUBC_M2MF, SUBC_CP
 inline constexpr uint32_t kCpGlobals = 16;              // COMPUTE g[] slots
 inline constexpr uint32_t kTexEntries = 2048;           // NV50_TIC/TSC_MAX_ENTRIES
-inline constexpr uint32_t kTexAccel = 1024;             // TIC/TSC [0, kTexAccel) for accel3d.cc, the rest for pipe.cc
+inline constexpr uint32_t kTexAccel = 1024;             // TIC/TSC [kTexAccel, kTexEntries) for pipe.cc
 inline constexpr uint64_t kCodeStage = 512 * 1024;      // initial per stage code window (VP, FP), as Mesa nv50
 inline constexpr uint64_t kCodeMax = 16u << 20;         // windows grow up to the 22-bit word branch targets
 inline constexpr uint64_t kCodeBias = 1ull << 40;       // code_heap ranges: window offset + kCodeBias
@@ -173,17 +173,7 @@ struct CSurf {
 // Pitch bytes the copy stands for
 inline uint64_t csurf_span(const CSurf& c) { return c.src_stride * (c.layers - 1) + uint64_t{c.pitch} * c.h; }
 
-// Raw 2D copy of a fixed-function texture whose row pitch is not a multiple of the 64 bytes linear TICs
-// need (Mesa nv50_miptree_init_layout_linear), or whose base is not 256-byte aligned.
-struct TexPad {
-    uint64_t key = ~0ull; // VRAM address of the texture
-    uint32_t w = 0, h = 0, bpp = 0, pitch = 0;
-    Mem mem;
-    uint32_t last_use = 0;
-    bool valid = false;
-};
-
-// Block-linear mip chain of a fixed-function texture: pitch TICs hold one level, so mipmapped sampling reads
+// Block-linear mip chain of a pitch texture: pitch TICs hold one level, so mipmapped sampling reads
 // this copy, made by the 2D engine with GOB height 1 (tile mode 0) on every level.
 struct TexMip {
     uint64_t key = ~0ull; // VRAM address of level 0
@@ -207,8 +197,7 @@ inline constexpr uint32_t kZetaZ24S8 = 0x16;              // G80_ZETA_FORMAT_Z24
 inline constexpr uint32_t kZetaZ32 = 0x0a;                // G80_ZETA_FORMAT_Z32_FLOAT
 inline constexpr uint32_t kZetaZ32S8 = 0x19;              // G80_ZETA_FORMAT_Z32_S8_X24_FLOAT: Z32F, then S8 X24
 inline constexpr uint32_t kRtControl1 = 0x0fac6881;        // RT_CONTROL: map i -> i (076543210 << 4), 1 target
-inline constexpr uint32_t kAttrFloat4 = 0x7e080000, kAttrFloat3 = 0x7e100000, kAttrFloat2 = 0x7e200000;
-inline constexpr uint32_t kAttrUnorm4Bgra = 0xa4500000; // UNORM 8_8_8_8 with B/R swap
+inline constexpr uint32_t kAttrFloat2 = 0x7e200000;
 inline constexpr uint32_t kAttrConst = 0x7e080010;      // FLOAT 32_32_32_32 CONST (unused attribute)
 
 // 3D methods (nv50_3d.xml.h)
@@ -280,14 +269,9 @@ struct Accel {
     uint32_t code_epoch = 0;          // counts evictions: programs move
     uint32_t draw_checks = 0;         // draw_ok runs
     bool code_dirty = false;
-    gpu::Vec<Prog*> ff;          // fixed-function programs, keyed by ff_key
-    gpu::Vec<uint32_t> ff_key;
-    gpu::Vec<uint32_t> tex_seq;
-    uint32_t tex_next = 0;
     gpu::Vec<ZSurf> zs;          // depth surfaces in use, most recent last
     ZSurf zcount;                // zeta of sample-counting draws without depth (no BO, never resolved)
     gpu::Vec<CSurf> cs;          // colour copies, most recent last
-    gpu::Vec<TexPad> pads;       // padded texture copies, most recent last
     gpu::Vec<TexMip> mips;       // block-linear mip chains, most recent last
     uint32_t flush_seq[kFlushesInFlight]{}; // fences of the last command buffers
     uint32_t flush_next = 0;
@@ -299,32 +283,8 @@ struct Accel {
     uint32_t tps = 1, mps = 1;   // 0x1540: TP count, MPs per TP
     uint32_t tls_thread = kTlsThreadMin; // l[] bytes per thread the TLS area holds (power of two)
     uint32_t tp2 = 1;            // TP count rounded up to a power of two
-    uint32_t fetch_mask = 0;     // vertex arrays enabled by the last draw
-
-    // Fixed-function state from the hw_set_* hooks
-    uint32_t flags = 0, sc_x = 0, sc_y = 0, sc_w = 0, sc_h = 0;
-    uint32_t alpha_func = 4;
-    uint8_t alpha_ref = 128;
-    bool fog = false;
-    uint32_t fog_rgb = 0;
-    uint32_t st_func = 7, st_sfail = 0, st_zfail = 0, st_zpass = 0;
-    uint8_t st_ref = 0, st_mask = 0xff, st_wmask = 0xff;
-    bool z24s8 = false;
-    uint8_t tex_fmt[2]{};
-    uint8_t tex_levels[2]{};
-    uint32_t tex_mip_off[2][abi::kMaxTexLevels - 1]{}; // gpu-srv offsets of levels 1.. (hw_set_tex_meta)
-
-    // Batched Gouraud triangles: vertices of draws sharing target, depth and state
-    struct GVtx {
-        float x, y, z;
-        uint32_t color;
-    };
-    gpu::Vec<GVtx> batch;
-    uint32_t b_dst = 0, b_pitch = 0, b_z = 0, b_flags = 0;
-    bool b_zw = false;
 
     PipeCtx* pipe = nullptr;
-    bool pipe_state = false; // 3D state currently programmed by pipe.cc
 
     // Compute: driver constant buffers (cb_offset(0, slot) layout), memory barrier scratch, per-group shared
     // memory of a launch (cp_groups groups of cp_group_bytes)
@@ -349,7 +309,6 @@ inline constexpr uint32_t kSurf2dWords = 11;
 void copy_rect(Pb& pb, const Surf2d& dst, const Surf2d& src, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy,
                uint32_t w, uint32_t h);
 inline constexpr uint32_t kCopyWords = 2 + 2 * kSurf2dWords + 2 + 2 + 13 + 2 + 2;
-void emit_fixed_defaults(Pb& pb);
 bool code_upload(Device& d, Prog& pr);
 // Grows the TLS area to hold `bytes` of l[] per thread; false if VRAM runs out.
 bool tls_reserve(Device& d, uint32_t bytes);
@@ -372,7 +331,6 @@ const Prog* pipe_cp_variant(Device& d, Prog& base, const gpu::pipe::State& st);
 void pipe_cs_invocations(Device& d, uint64_t n); // adds a dispatch to the open kCsInvocations query
 inline constexpr uint32_t kPipeAfterCpWords = 8;
 void code_free(Device& d, Prog& pr);
-void batch_flush(Device& d);
 // Brings every active colour and depth copy overlapping [vram, vram + bytes) back to its BO (all for bytes 0).
 void resolve(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
 // Upload staging (d.stage): mapped into the channel VM on first use, false without DMA memory.
@@ -431,7 +389,7 @@ CSurf* csurf_find(Accel& a, uint64_t key, uint32_t pitch);
 CSurf* csurf_acquire(Device& d, uint64_t key, uint32_t pitch, uint32_t w, uint32_t h, bool fill, bool b128 = false,
                      uint32_t layers = 1, uint64_t src_stride = 0);
 inline uint64_t csurf_va(const CSurf& c) { return (c.b128 ? kVmColor128Base : kVmColorBase) + c.mem.vram; }
-// The copy written back and its pitch surface used instead: 2D and fixed-function users of 4-byte texels.
+// The copy written back and its pitch surface used instead: 2D users of 4-byte texels.
 bool csurf_unwide(Device& d, CSurf*& c);
 ZSurf* zeta_find(Accel& a, uint64_t key);
 ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height, bool fill, uint8_t fmt = kZetaFmtZ24S8,
@@ -440,7 +398,7 @@ ZSurf* zeta_acquire(Device& d, uint64_t key, uint32_t pitch_px, uint32_t height,
 ZSurf* zeta_count(Device& d, uint32_t pitch_px, uint32_t height, uint32_t layers = 1);
 // The pitch range is about to change behind the colour copies (CPU access, 2D engine).
 void csurf_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0);
-void pad_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0); // pitch range written: padded copies stale
+void pad_dirty(Device& d, uint64_t vram = 0, uint64_t bytes = 0); // pitch range written: mip chain copies stale
 // Block-linear copy of the mip chain whose levels start at lvl[0 .. levels): made current, used by the next draw.
 // Depth formats (zeta) live in zeta-kind pages: the texture unit traps STORAGE_TYPE_MISMATCH on colour-kind ones.
 // layers > 1: source level l holds the layers' images back to back from lvl[l] (cube map faces).
@@ -460,7 +418,5 @@ inline uint64_t native_base(uint32_t bpp) { return bpp == 16 ? kVmColor128Base :
 // pipe.cc
 bool pipe_init(Device& d);
 void pipe_hook(Device& d);
-void pipe_leave(Device& d, Pb& pb); // restores the state accel3d.cc expects; Pb needs kPipeLeaveWords
-inline constexpr uint32_t kPipeLeaveWords = 162 + 2 + 2 + 6 + 4 + 3 * kCbSlots * 4; // + constant buffer object restores (VP, FP, GP)
 
 } // namespace fb::nvt

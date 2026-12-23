@@ -6,25 +6,12 @@
 #include "sm20.h"
 #include "cg/sm20_cg.h"
 #include "core/mem.h"
-#include "drivers/nv-common/accel3d_common.h"
 
 #include "usr/usr.h"
 
 namespace fb::nvf {
 
 namespace {
-
-constexpr uint32_t kVtxSegShift = 18, kVtxSegs = 8; // 8 x 256 KiB
-
-struct TexBind {
-    uint64_t vram;
-    uint32_t w, h;
-    uint8_t fmt;
-    bool linear, clamp_u, clamp_v, mirror_u, mirror_v;
-};
-
-using Shader = Accel::Prog;
-using ZSurf = Accel::ZSurf;
 
 // gpu-srv VRAM offsets are relative to the scanout base; the driver pool above them is off limits.
 bool to_vram(const Device& d, uint32_t off, uint64_t bytes, uint64_t& vram) {
@@ -39,25 +26,9 @@ bool rect_ok(uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h) 
     return pitch_px && pitch_px <= kMaxDim && w && h && uint64_t{x} + w <= pitch_px && uint64_t{y} + h <= kMaxDim;
 }
 
-// Hand the 3D object back from the pipe path before fixed-function use.
+// Hand the 3D object back from the pipe path before the 3D-class fill.
 void take_3d(Device& d, Pb& pb) {
     if (d.accel->pipe_state) pipe_leave(d, pb);
-}
-
-// Build a fixed-function program once and keep it in the append-only code segment.
-const Shader* shader(Device& d, uint32_t key, auto&& build) {
-    Accel& a = *d.accel;
-    for (uint32_t i = 0; i < a.prog_n; ++i)
-        if (a.progs[i].key == key) return &a.progs[i];
-    uint32_t words[kMaxProgramWords];
-    const Built b = build(words, kMaxProgramWords);
-    const uint64_t bytes = (b.words * 4 + kProgramAlign - 1) & ~uint64_t{kProgramAlign - 1};
-    if (!b.words || a.code_put + bytes > kCodeAccel || !grow(a.progs, a.prog_cap, a.prog_n + 1)) return nullptr;
-    for (size_t i = 0; i < b.words; ++i) d.vwr32(a.code.vram + a.code_put + i * 4, words[i]);
-    a.progs[a.prog_n] = {key, static_cast<uint32_t>(a.code_put), b.gprs};
-    a.code_put += bytes;
-    a.code_dirty = true;
-    return &a.progs[a.prog_n++];
 }
 
 void m2mf_upload(Device& d, uint64_t vram, const uint32_t* src, uint32_t words) {
@@ -108,27 +79,6 @@ void rt_pitch(Pb& pb, uint64_t vram, uint32_t pitch_bytes, uint32_t height) {
     const uint64_t va = kVmBase + vram;
     pb.sq(k3d, 0x0800, hi(va), lo(va), pitch_bytes, height, 0xcf, 0x1000, 1, 0, 0);
     pb.sq(k3d, 0x121c, 0x0fac6881);
-}
-
-uint32_t rows_avail(const Device& d, uint64_t vram, uint32_t pitch_bytes) {
-    const uint64_t avail = d.bar1_size - kCpuPoolSize - vram;
-    const uint64_t cap = uint64_t{kMaxDim} * pitch_bytes;
-    return static_cast<uint32_t>(avail < cap ? avail : cap) / pitch_bytes;
-}
-
-bool zeta_fits(const Device& d, uint64_t vram, uint32_t pitch_px, uint32_t h, uint32_t bpp) {
-    const uint64_t bl_pitch = (static_cast<uint64_t>(pitch_px) * bpp + 63) & ~63ull;
-    // Block-linear (1 GOB high) must stay inside the pitch-sized BO gpu-srv allocated.
-    return bl_pitch == static_cast<uint64_t>(pitch_px) * bpp && !(h & 7) &&
-           vram + bl_pitch * h <= d.bar1_size - kCpuPoolSize;
-}
-
-void bind_zeta(Pb& pb, const ZSurf& z) {
-    const uint64_t va = (z.z24 ? kVmZ24Base : kVmZ16Base) + z.vram;
-    pb.sq(k3d, 0x0fe0, hi(va), lo(va), z.z24 ? 0x16 : 0x13, 0, 0);
-    pb.imm(k3d, 0x1538, 1);
-    pb.sq(k3d, 0x1228, z.pitch_px, z.height, 0x00010001);
-    pb.imm(k3d, 0x179c, 0);
 }
 
 // ---- 2D ----
@@ -225,310 +175,9 @@ bool hw_blit_mono1bpp(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, 
     return true;
 }
 
-bool hw_upload_tex(FbDev* self, uint32_t tex, uint32_t tex_w, uint32_t tex_h, uint32_t x, uint32_t y, uint32_t w,
-                   uint32_t h, const uint32_t* px) {
-    Device& d = dev(self);
-    uint64_t vram;
-    if (!w || !h || uint64_t{x} + w > tex_w || uint64_t{y} + h > tex_h ||
-        !to_vram(d, tex, uint64_t{tex_w} * tex_h * 4, vram))
-        return false;
-    for (uint32_t r = 0; r < h; ++r) m2mf_upload(d, vram + (uint64_t{y + r} * tex_w + x) * 4, px + uint64_t{r} * w, w);
-    return true;
-}
-
 void hw_wait_idle(FbDev* self) {
     Device& d = dev(self);
     (void)fence_wait(d, fence_emit(d));
-}
-
-// ---- depth ----
-
-bool clear_zs(Device& d, uint32_t off, uint32_t pitch_px, uint32_t w, uint32_t h, bool z24, uint32_t zbits,
-              uint32_t stencil, uint32_t mode) {
-    uint64_t vram;
-    const uint32_t bpp = z24 ? 4 : 2;
-    if (!rect_ok(pitch_px, 0, 0, w, h) || !to_vram(d, off, uint64_t{pitch_px} * h * bpp, vram) ||
-        !zeta_fits(d, vram, pitch_px, h, bpp)) {
-        if (d.accel->z.vram == d.scanout_vram + off) d.accel->z = {};
-        return false;
-    }
-    const ZSurf nz = {vram, pitch_px, h, z24};
-    const float depth = z24 ? static_cast<float>(zbits & 0xffffff) / 16777215.0f : static_cast<float>(zbits) / 65535.0f;
-    Pb pb(d, 32 + kPipeLeaveWords);
-    if (!pb.ok()) return false;
-    ZSurf& z = d.accel->z;
-    z = nz;
-    take_3d(d, pb);
-    pb.sq(k3d, 0x0d90, fu(depth));
-    pb.sq(k3d, 0x0da0, stencil & 0xff);
-    pb.sq(k3d, 0x0ff4, w << 16, h << 16);
-    bind_zeta(pb, z);
-    pb.imm(k3d, 0x15d0, 0);
-    pb.sq(k3d, 0x19d0, mode);
-    return true;
-}
-
-bool hw_clear_z16(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t w, uint32_t h, uint16_t z16) {
-    return clear_zs(dev(self), off, pitch_px, w, h, false, z16, 0, 1);
-}
-
-bool hw_clear_z24s8(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t w, uint32_t h, uint32_t z24s8,
-                    uint32_t mask) {
-    const uint32_t mode = ((mask & 1) ? 1u : 0u) | ((mask & 2) ? 2u : 0u);
-    if (!mode) return true;
-    return clear_zs(dev(self), off, pitch_px, w, h, true, z24s8 & 0xffffff, z24s8 >> 24, mode);
-}
-
-// ---- 3D state hooks ----
-
-void hw_set_3d_state(FbDev* self, uint32_t flags, uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) {
-    nv::set_3d_state(*dev(self).accel, flags, sx, sy, sw, sh);
-}
-
-void hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref) { nv::set_alpha_func(*dev(self).accel, func, ref); }
-
-void hw_set_fog(FbDev* self, bool enabled, uint32_t rgb) { nv::set_fog(*dev(self).accel, enabled, rgb); }
-
-void hw_set_stencil(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t wmask, uint32_t sfail,
-                    uint32_t zfail, uint32_t zpass) {
-    nv::set_stencil(*dev(self).accel, func, ref, mask, wmask, sfail, zfail, zpass);
-}
-
-void hw_set_z_format(FbDev* self, bool z24s8) { nv::set_z_format(*dev(self).accel, z24s8); }
-
-// Pitch TICs carry a single level, so mip chains are sampled from level 0 only.
-void hw_set_tex_meta(FbDev* self, uint32_t unit, uint8_t fmt, uint8_t, const uint32_t*) {
-    if (unit < 2) dev(self).accel->tex_fmt[unit] = fmt;
-}
-
-// ---- 3D draws ----
-
-struct Draw {
-    uint32_t dst, pitch_px, z_off;
-    bool z_write;
-    TexBind tex[2];
-    uint32_t ntex;
-    uint32_t tex1_flags;
-    const void* verts;
-    uint32_t stride, tris;
-};
-
-uint32_t tex_bpp(uint8_t fmt) { return fmt ? 2 : 4; }
-
-bool tex_bind(const Device& d, uint32_t off, uint32_t w, uint32_t h, uint8_t fmt, TexBind& t) {
-    uint64_t vram;
-    if (!w || !h || w > 0x10000 || h > 0x10000 || !to_vram(d, off, uint64_t{w} * h * tex_bpp(fmt), vram)) return false;
-    t = {vram, w, h, fmt, false, false, false, false, false};
-    return true;
-}
-
-// Write one TIC/TSC pair into a ring slot whose previous user has completed.
-uint32_t tex_entry(Device& d, const TexBind& t) {
-    Accel& a = *d.accel;
-    const uint32_t idx = a.tex_next;
-    a.tex_next = (a.tex_next + 1) % kTexAccel;
-    wait_seq(d, a.tex_seq[idx]);
-    a.tex_seq[idx] = next_seq(d);
-
-    constexpr uint32_t kTicFmt[] = {0x2a712488, 0x3a712495, 0x2a712492, 0x2a712494};
-    const uint64_t va = kVmBase + t.vram;
-    const uint32_t tic[8] = {kTicFmt[t.fmt < 4 ? t.fmt : 0], lo(va), 0xc005d000 | hi(va), t.w * tex_bpp(t.fmt), t.w,
-                             0x00010000 | t.h, 0, 0};
-    auto wrap = [](bool clamp, bool mirror) { return clamp ? 2u : mirror ? 1u : 0u; };
-    const uint32_t filt = t.linear ? 2 : 1;
-    const uint32_t tsc[8] = {0x00026000 | wrap(t.clamp_u, t.mirror_u) | wrap(t.clamp_v, t.mirror_v) << 3 | 2u << 6,
-                             filt | filt << 4 | 1u << 6, 0x00f00000, 0, 0, 0, 0, 0};
-    for (uint32_t i = 0; i < 8; ++i) {
-        d.vwr32(a.txc.vram + idx * 32ull + i * 4, tic[i]);
-        d.vwr32(a.txc.vram + 0x10000 + idx * 32ull + i * 4, tsc[i]);
-    }
-    return idx;
-}
-
-void emit_blend_zsa(Device& d, Pb& pb, bool has_z, bool z_write) {
-    const Accel& a = *d.accel;
-    const uint32_t st = a.flags;
-    pb.imm(k3d, 0x19c4, 0);
-    pb.imm(k3d, 0x12e4, 0);
-    const bool blend = st & abi::k3dStateBlend;
-    uint32_t src, dst;
-    nv::decode_blend_factors(st, src, dst);
-    if (blend) {
-        pb.sq(k3d, 0x1340, 0x8006, src, dst, 0x8006, src);
-        pb.sq(k3d, 0x1358, dst);
-    }
-    pb.sq(k3d, 0x1360, blend ? 1 : 0);
-    pb.imm(k3d, 0x0f90, 1);
-    pb.sq(k3d, 0x1a00, (st & abi::k3dStateNoColorWrite) ? 0 : 0x1111);
-
-    const bool z_en = has_z && (st & abi::k3dStateDepthTest);
-    const bool z_wr = has_z && (z_write || (st & abi::k3dStateDepthWrite));
-    const uint32_t zf = nv::decode_depth_func(st);
-    // GL writes depth only while the test is enabled; ALWAYS keeps z_write-only draws working.
-    pb.imm(k3d, 0x12cc, (z_en || z_wr) ? 1 : 0);
-    pb.imm(k3d, 0x12e8, z_wr ? 1 : 0);
-    pb.sq(k3d, 0x130c, z_en ? zf : 0x207);
-    pb.imm(k3d, 0x19bc, 0);
-
-    const bool st_en = has_z && a.z.z24 && (st & abi::k3dStateStencilTest);
-    if (st_en) {
-        pb.sq(k3d, 0x1380, 1, nv_stencil_op(a.st_sfail), nv_stencil_op(a.st_zfail), nv_stencil_op(a.st_zpass),
-              nv_cmp(a.st_func));
-        pb.sq(k3d, 0x1394, a.st_ref, a.st_mask, a.st_wmask);
-    } else {
-        pb.imm(k3d, 0x1380, 0);
-    }
-    pb.imm(k3d, 0x1594, 0);
-
-    const bool at = st & abi::k3dStateAlphaTest;
-    pb.imm(k3d, 0x12ec, at ? 1 : 0);
-    if (at) pb.sq(k3d, 0x1310, fu(static_cast<float>(a.alpha_ref) / 255.0f), nv_cmp(a.alpha_func));
-}
-
-bool draw(Device& d, const Draw& dr) {
-    Accel& a = *d.accel;
-    if (!dr.tris || !rect_ok(dr.pitch_px, 0, 0, 1, 1)) return false;
-    const uint32_t pitch = dr.pitch_px * 4;
-    uint64_t dst;
-    if (!to_vram(d, dr.dst, pitch, dst)) return false;
-    const uint32_t W = dr.pitch_px, H = rows_avail(d, dst, pitch);
-    if (!W || !H) return false;
-    const bool has_z = dr.z_off != 0xffffffffu;
-    if (has_z && (a.z.vram != d.scanout_vram + dr.z_off || a.z.z24 != a.z24s8 || a.z.pitch_px != W || !a.z.height ||
-                  a.z.height > H))
-        return false;
-
-    // Fixed-function program selection
-    const bool dual = dr.ntex == 2;
-    const uint32_t st = a.flags;
-    const bool decal1 = dual && (dr.tex1_flags & abi::kDualTex1Decal);
-    const bool add1 = dual && !decal1 && (dr.tex1_flags & abi::kDualTex1Add);
-    const bool mod2x1 = dual && !decal1 && !add1 && (dr.tex1_flags & abi::kDualTex1Mod2x);
-    FpDesc fd;
-    fd.textures = static_cast<uint8_t>(dr.ntex);
-    fd.env0 = (st & abi::k3dStateTexAdd) ? TexEnv::kAdd : (st & abi::k3dStateTexMod2x) ? TexEnv::kModulate2x : TexEnv::kModulate;
-    fd.env1 = decal1 ? TexEnv::kDecal : add1 ? TexEnv::kAdd : mod2x1 ? TexEnv::kModulate2x : TexEnv::kModulate;
-    fd.color_sum = st & abi::k3dStateColorSum;
-    fd.fog = a.fog ? FogSrc::kSpecAlpha : FogSrc::kNone;
-    VpDesc vd;
-    vd.color1 = fd.color_sum || a.fog;
-    vd.texcoords = static_cast<uint8_t>(dr.ntex);
-    const uint32_t vkey = 0x80000000u | (vd.color1 ? 1u : 0u) | uint32_t{vd.texcoords} << 1;
-    const uint32_t fkey = fd.textures | uint32_t(fd.env0) << 2 | uint32_t(fd.env1) << 5 | (fd.color_sum ? 1u << 8 : 0u) |
-                          uint32_t(fd.fog) << 9;
-    const Shader* vp = shader(d, vkey, [&](uint32_t* o, size_t n) { return nvf_build_vp(o, n, vd); });
-    const Shader* fp = shader(d, fkey, [&](uint32_t* o, size_t n) { return nvf_build_fp(o, n, fd); });
-    if (!vp || !fp) return false;
-
-    const uint32_t per_seg = static_cast<uint32_t>(a.vtx.seg_bytes()) / (3 * dr.stride);
-    const auto* src = static_cast<const uint8_t*>(dr.verts);
-    for (uint32_t done = 0; done < dr.tris;) {
-        const uint32_t tris = dr.tris - done < per_seg ? dr.tris - done : per_seg;
-        const uint32_t bytes = tris * 3 * dr.stride; // <= one ring segment
-        uint64_t vb;
-        if (!a.vtx.alloc(d, bytes, 256, vb)) return false;
-        // ABI vertex layout matches the shader input; only rhw = 0 needs patching.
-        for (uint32_t i = 0; i < bytes; i += 4) {
-            uint32_t v;
-            __builtin_memcpy(&v, src + i, 4);
-            if ((i % dr.stride) == 12 && (v & 0x7fffffff) == 0) v = fu(1.0f);
-            d.vwr32(vb + i, v);
-        }
-        uint32_t tix[2]{};
-        for (uint32_t t = 0; t < dr.ntex; ++t) tix[t] = tex_entry(d, dr.tex[t]);
-
-        Pb pb(d, 300 + kPipeLeaveWords);
-        if (!pb.ok()) return false;
-        take_3d(d, pb);
-        if (a.code_dirty) {
-            pb.sq(k3d, 0x021c, 0x1011);
-            a.code_dirty = false;
-        }
-        rt_pitch(pb, dst, pitch, H);
-        pb.sq(k3d, 0x0ff4, W << 16, H << 16);
-        if (has_z) bind_zeta(pb, a.z);
-        else pb.imm(k3d, 0x1538, 0);
-
-        pb.sq(k3d, 0x0a00, fu(W * 0.5f), fu(H * 0.5f), fu(1.0f), fu(W * 0.5f), fu(H * 0.5f), fu(0.0f));
-        pb.sq(k3d, 0x0c00, W << 16, H << 16);
-        if (st & abi::k3dStateScissor) {
-            const uint32_t x0 = a.sc_x < W ? a.sc_x : W;
-            const uint32_t y0 = a.sc_y < H ? a.sc_y : H;
-            const uint64_t x1_64 = uint64_t{a.sc_x} + a.sc_w;
-            const uint64_t y1_64 = uint64_t{a.sc_y} + a.sc_h;
-            const uint32_t x1 = x1_64 > W ? W : static_cast<uint32_t>(x1_64);
-            const uint32_t y1 = y1_64 > H ? H : static_cast<uint32_t>(y1_64);
-            pb.sq(k3d, 0x0e04, x1 << 16 | x0, y1 << 16 | y0);
-        } else {
-            pb.sq(k3d, 0x0e04, 0xffff0000, 0xffff0000);
-        }
-
-        const uint64_t cbva = a.cb.va();
-        auto ch = [&](uint32_t s) { return fu(static_cast<float>((a.fog_rgb >> s) & 0xff) / 255.0f); };
-        pb.sq(k3d, 0x2380, cb::kSize, hi(cbva), lo(cbva));
-        pb.one_inc(k3d, 0x238c, 1 + 16);
-        pb.word(0);
-        const uint32_t c0[16] = {fu(2.0f / W), fu(2.0f / H), fu(1.0f), 0, fu(-1.0f), fu(-1.0f), 0, 0,
-                                 ch(16),       ch(8),        ch(0),    0, 0,         0,         0, 0};
-        for (uint32_t v : c0) pb.word(v);
-
-        emit_blend_zsa(d, pb, has_z, dr.z_write);
-
-        if (dr.ntex) {
-            pb.imm(k3d, 0x1334, 0);
-            pb.imm(k3d, 0x1330, 0);
-            pb.imm(k3d, 0x1338, 0);
-            pb.ni(k3d, 0x2480, dr.ntex);
-            for (uint32_t t = 0; t < dr.ntex; ++t) pb.word(tix[t] << 12 | t << 4 | 1);
-            pb.ni(k3d, 0x2484, dr.ntex);
-            for (uint32_t t = 0; t < dr.ntex; ++t) pb.word(tix[t] << 9 | t << 1 | 1);
-        }
-
-        pb.sq(k3d, 0x2040, 0x11, vp->off);
-        pb.sq(k3d, 0x204c, vp->gprs);
-        pb.sq(k3d, 0x2140, 0x51, fp->off);
-        pb.sq(k3d, 0x214c, fp->gprs);
-        pb.sq(k3d, 0x0360, 0x20164010, 0x20);
-        pb.sq(k3d, 0x196c, 0);
-
-        pb.sq(k3d, 0x1160, 0x38200000, 0x91400000 | 16u << 7, 0x91400000 | 20u << 7, 0x38800000 | 24u << 7,
-              dual ? 0x38800000 | 32u << 7 : 0x3a400040);
-        const uint64_t vva = kVmBase + vb;
-        pb.sq(k3d, 0x1c00, 0x1000 | dr.stride, hi(vva), lo(vva));
-        pb.sq(k3d, 0x1f00, hi(vva + bytes - 1), lo(vva + bytes - 1));
-        pb.imm(k3d, 0x142c, 0);
-        pb.imm(k3d, 0x1618, 4);
-        pb.sq(k3d, 0x0d74, 0, tris * 3);
-        pb.imm(k3d, 0x1614, 0);
-
-        src += bytes;
-        done += tris;
-    }
-    return true;
-}
-
-bool hw_draw_tex_tris_f(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t z_off, bool z_write, uint32_t tex,
-                        uint32_t tw, uint32_t th, const abi::GpuWarpVtx1F* v, uint32_t tris) {
-    Device& d = dev(self);
-    const Accel& a = *d.accel;
-    Draw dr{dst, pitch_px, z_off, z_write, {}, 1, 0, v, sizeof(abi::GpuWarpVtx1F), tris};
-    TexBind t;
-    if (!tex_bind(d, tex, tw, th, a.tex_fmt[0], t)) return false;
-    dr.tex[0] = nv::apply_tex0_flags(t, a.flags);
-    return draw(d, dr);
-}
-
-bool hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t z_off, bool z_write,
-                             uint32_t tex0, uint32_t t0w, uint32_t t0h, uint32_t tex1, uint32_t t1w, uint32_t t1h,
-                             uint32_t t1f, const abi::GpuWarpVtx2F* v, uint32_t tris) {
-    Device& d = dev(self);
-    const Accel& a = *d.accel;
-    Draw dr{dst, pitch_px, z_off, z_write, {}, 2, t1f, v, sizeof(abi::GpuWarpVtx2F), tris};
-    TexBind t0, t1;
-    if (!tex_bind(d, tex0, t0w, t0h, a.tex_fmt[0], t0) || !tex_bind(d, tex1, t1w, t1h, a.tex_fmt[1], t1)) return false;
-    dr.tex[0] = nv::apply_tex0_flags(t0, a.flags);
-    dr.tex[1] = nv::apply_tex1_flags(t1, t1f);
-    return draw(d, dr);
 }
 
 // One-time object binding and 3D defaults (Mesa nvc0_screen_create order, macros replaced by direct methods).
@@ -626,18 +275,13 @@ bool accel_init(Device& d) {
     auto* a = gpu::make<Accel>();
     if (!a) return d.fail("accel: no memory");
     d.accel = a;
-    a->tex_seq = static_cast<uint32_t*>(usr::malloc(kTexAccel * sizeof(uint32_t)));
-    if (!a->tex_seq) return d.fail("accel: no memory");
-    for (uint32_t i = 0; i < kTexAccel; ++i) a->tex_seq[i] = 0;
-
     a->code = d.alloc(d.cpu_heap, kCodeSize + kCodePad, 0x1000);
     a->txc = d.alloc(d.cpu_heap, 0x20000, 0x1000);
     a->cb = d.alloc(d.cpu_heap, cb::kSize, 0x100);
     a->runout = d.alloc(d.cpu_heap, 0x100, 0x100);
     a->tls = d.alloc(d.gpu_heap, tls_bytes(d, a->tls_thread), 0x20000);
     a->vab = d.alloc(d.gpu_heap, 1ull << 20, 0x20000);
-    if (!a->code || !a->txc || !a->cb || !a->runout || !a->vtx.init(d, d.cpu_heap, kVtxSegShift, kVtxSegs) || !a->tls ||
-        !a->vab)
+    if (!a->code || !a->txc || !a->cb || !a->runout || !a->tls || !a->vab)
         return d.fail("accel: no vram");
     d.vfill(a->txc);
     d.vfill(a->runout);
@@ -651,25 +295,11 @@ void accel_hook(Device& d) {
     FbDev& b = d.base;
     b.hw_2d_accel = true;
     b.hw_3d_accel = true;
-    b.hw_dual_tex = true;
-    b.hw_warp1 = true;
-    b.hw_tex16 = true;
     b.hw_stencil = true;
     b.hw_fill_rect = hw_fill_rect;
     b.hw_blit_2d = hw_blit_2d;
     b.hw_blit_mono1bpp = hw_blit_mono1bpp;
     b.hw_wait_idle = hw_wait_idle;
-    b.hw_upload_tex = hw_upload_tex;
-    b.hw_clear_z16 = hw_clear_z16;
-    b.hw_clear_z24s8 = hw_clear_z24s8;
-    b.hw_draw_tex_tris_f = hw_draw_tex_tris_f;
-    b.hw_draw_dual_tex_tris_f = hw_draw_dual_tex_tris_f;
-    b.hw_set_3d_state = hw_set_3d_state;
-    b.hw_set_alpha_func = hw_set_alpha_func;
-    b.hw_set_fog = hw_set_fog;
-    b.hw_set_stencil = hw_set_stencil;
-    b.hw_set_z_format = hw_set_z_format;
-    b.hw_set_tex_meta = hw_set_tex_meta;
     b.hw_work = hw_work;
     pipe_hook(d);
 }

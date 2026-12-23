@@ -173,7 +173,7 @@ bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
     }
     // buffers and textures may hold new data for 3D and later launches
     c.valid = false, c.mem_dirty = c.tex_dirty = c.cp_tex_dirty = true;
-    a.pipe_state = true; // the fixed-function draws rebind their constant buffer (pipe_leave)
+    a.pipe_state = true; // the 3D-class fill rebinds the driver constant buffer (pipe_leave)
     return true;
 }
 

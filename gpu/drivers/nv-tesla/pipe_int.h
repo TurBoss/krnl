@@ -142,7 +142,7 @@ struct PipeCtx {
     };
     gpu::Vec<Range> texel_writes; // ranges draws, clears, uploads and copies wrote
     uint32_t texel_eng = 0;       // EngTrace::count then: 2D and M2MF operations since write texels too
-    bool texel_any = true;        // writes anywhere (compute, fixed-function draws, the CPU)
+    bool texel_any = true;        // writes anywhere (compute, the CPU)
     Prog* null_fs = nullptr; // bound when the state has no fragment shader (depth-only passes)
     Prog* clear_vp = nullptr; // position from attribute 0 (stencil clears with a partial write mask)
     Prog* blit_vp = nullptr;  // conversion blits (blit_3d)

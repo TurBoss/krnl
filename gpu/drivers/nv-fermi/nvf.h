@@ -94,7 +94,7 @@ void gr_poll_errors(Device& d);
 // accel.cc
 bool accel_init(Device& d);
 void accel_hook(Device& d);
-// lost.cc: gives the channel up and drops the 2D and fixed-function hooks; the pipe hooks stay, gpu-srv refuses
+// lost.cc: gives the channel up and drops the 2D hooks and 3D flags; the pipe hooks stay, gpu-srv refuses
 // their work while hw_lost
 void accel_lost(Device& d);
 
