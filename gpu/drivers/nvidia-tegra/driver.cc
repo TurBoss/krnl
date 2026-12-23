@@ -2,11 +2,11 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/fdt_prop.h"
 #include "common/klog.h"
 #include "common/pci_client.h"
 #include "drivers/fb_drv.h"
 #include "drivers/nvidia-tegra/accel2d.h"
-#include "drivers/nvidia-tegra/board.h"
 #include "drivers/nvidia-tegra/core_krnl.h"
 #include "drivers/nvidia-tegra/dc.h"
 
@@ -37,18 +37,38 @@ bool compat_is(const abi::PlatformDevInfo& d, bool t30, const char* suffix) {
     return usr::dt_compat_is(d, c);
 }
 
-// DC heads by address (DC A 0x54200000, DC B 0x54240000), HDMI, the DDC I2C bus and the hotplug GPIO
+// DC heads by address (DC A 0x54200000, DC B 0x54240000), HDMI, and through the HDMI node's phandles the DDC I2C
+// bus and the hotplug GPIO
 DisplayBlocks display_blocks(abi::IoRing& ring, bool t30) {
     DisplayBlocks b;
-    usr::for_each_platform_dev(ring, [&](uint32_t, const abi::PlatformDevInfo& d) {
+    struct Dev {
+        uint32_t index;
+        uintptr_t va;
+        uint32_t clock_hz;
+    };
+    gpu::Vec<Dev> devs;
+    uint32_t hdmi = ~0u;
+    usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& d) {
         const uintptr_t va = static_cast<uintptr_t>(d.mmio_va);
         if (!va) return true;
-        if (compat_is(d, t30, "dc")) b.dc[block_phys(d) == 0x54240000u ? 1 : 0] = va;
-        else if (compat_is(d, t30, "hdmi")) b.hdmi = va;
-        else if (compat_is(d, t30, "i2c")) b.i2c = va, b.i2c_phys = block_phys(d), b.ddc_hz = d.clock_hz;
-        else if (const BoardPin p = hpd_pin(d); compat_is(d, t30, "gpio") && p.valid) b.hpd = {va, p.pin, p.active_low};
-        return true;
+        if (compat_is(d, t30, "dc")) b.dc[d.mmio_phys == 0x54240000u ? 1 : 0] = va;
+        else if (compat_is(d, t30, "hdmi")) b.hdmi = va, hdmi = i;
+        return devs.push({i, va, d.clock_hz});
     }, abi::kPlatformTegra);
+    if (hdmi == ~0u) return b;
+    auto dev = [&](uint32_t index) -> const Dev* {
+        for (size_t i = 0; i < devs.size(); ++i)
+            if (devs[i].index == index) return &devs[i];
+        return nullptr;
+    };
+    abi::DtPhandleTarget t{};
+    gpu::Vec<uint32_t> cells;
+    if (usr::dt_phandle(ring, hdmi, "nvidia,ddc-i2c-bus", nullptr, 0, t, cells) >= 0)
+        if (const Dev* d = dev(t.dev_index)) b.i2c = d->va, b.i2c_phys = static_cast<uint32_t>(t.mmio_phys), b.ddc_hz = d->clock_hz;
+    // GPIO specifier: pin, flags bit 0 active low; banks of 32 pins, 7 on Tegra20, 8 on Tegra30 (Linux dtsi gpio)
+    if (usr::dt_phandle(ring, hdmi, "nvidia,hpd-gpio", "#gpio-cells", 0, t, cells) >= 0 && cells.size() >= 2 &&
+        cells[0] < (t30 ? 8u : 7u) * 32u)
+        if (const Dev* d = dev(t.dev_index)) b.hpd = {d->va, cells[0], (cells[1] & 1u) != 0};
     return b;
 }
 
