@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "host_alloc.h"
 #include "drivers/amd-rdna/rdna_pipe3d.cc"
+#include "drivers/amd-rdna/rdna_pipe3d_draw.cc" // Plan, PendingPlan, linear_ms_plane
 
 #include <cassert>
 
