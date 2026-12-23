@@ -18,7 +18,7 @@ from pathlib import Path
 
 users = importlib.import_module("test-users")
 PROGRAMS = ["find", "test", "wc"]
-MODULES = ["udf", "nls_utf8", "hfsplus", "exfat", "virtio_blk", "virtio_pci"]
+MODULES = ["udf", "btrfs", "nls_utf8", "hfsplus", "exfat", "virtio_blk", "virtio_pci"]
 
 
 def modules_in_order(modules):

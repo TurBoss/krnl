@@ -91,6 +91,9 @@ struct ImageCfg {
     bool     dup_metadata = false;
     uint64_t num_devices = 1ULL;
     uint64_t compat_ro = 0ULL;
+    uint64_t fs_tree_refs = 1ULL;      // 2: shared with a snapshot
+    bool     fs_tree_known = true;     // in the extent tree
+    uint64_t log_root = 0ULL;
 };
 
 struct LeafItem {
@@ -231,6 +234,8 @@ void format_btrfs(RamDisk& disk, const ImageCfg& cfg) {
     write_meta_node(root_tree_log, node);
 
     // 3. Extent Tree at extent_tree_log (keys sorted strictly!).
+    auto fs_tree_extent = make_meta_extent(btrfs::kFsTreeObjectId, 1ULL);
+    wr_le64(fs_tree_extent.data(), cfg.fs_tree_refs);
     build_leaf(node.data(), cfg.nodesize, cfg.csum_type, fsid, cuuid,
                extent_tree_log, btrfs::kExtentTreeObjectId, 1ULL,
                {
@@ -239,7 +244,7 @@ void format_btrfs(RamDisk& disk, const ImageCfg& cfg) {
                    {{root_tree_log, btrfs::kKeyMetadataItem, 0}, make_meta_extent(btrfs::kRootTreeObjectId, 1ULL)},
                    {{meta_log, btrfs::kKeyBlockGroupItem, meta_len}, make_bg_item(4ULL * cfg.nodesize, meta_type)},
                    {{extent_tree_log, btrfs::kKeyMetadataItem, 0}, make_meta_extent(btrfs::kExtentTreeObjectId, 1ULL)},
-                   {{fs_tree_log, btrfs::kKeyMetadataItem, 0}, make_meta_extent(btrfs::kFsTreeObjectId, 1ULL)},
+                   {{fs_tree_log, cfg.fs_tree_known ? btrfs::kKeyMetadataItem : btrfs::kKeyTreeBlockRef, 0}, fs_tree_extent},
                    {{csum_tree_log, btrfs::kKeyMetadataItem, 0}, make_meta_extent(btrfs::kCsumTreeObjectId, 1ULL)},
                    {{data_log, btrfs::kKeyBlockGroupItem, data_len}, make_bg_item(0ULL, btrfs::kBgData)},
                });
@@ -272,6 +277,7 @@ void format_btrfs(RamDisk& disk, const ImageCfg& cfg) {
     wr_le64(sb + 0x48, 1ULL); // generation
     wr_le64(sb + 0x50, root_tree_log);
     wr_le64(sb + 0x58, chunk_root_log);
+    wr_le64(sb + 0x60, cfg.log_root);
     wr_le64(sb + 0x70, cfg.disk_size);
     wr_le64(sb + 0x78, 5ULL * cfg.nodesize);
     wr_le64(sb + 0x80, 6ULL);
@@ -337,7 +343,7 @@ void verify_tree_recursive(btrfs::BtrfsFs& fs, const RamDisk& disk, uint64_t log
 void verify_all_trees(btrfs::BtrfsFs& fs, const RamDisk& disk, bool check_dup) {
     CHECK(btrfs::verify_csum(fs.csum_type, disk.data.data() + btrfs::kSuperblockOffset, btrfs::kSuperblockSize));
     size_t nodes = 0;
-    verify_tree_recursive(fs, disk, fs.root_tree_logical, fs.root_tree_level, check_dup,
+    verify_tree_recursive(fs, disk, fs.root_tree.bytenr, fs.root_tree.level, check_dup,
                           0x200000ULL, 0x200000ULL, 0x600000ULL, 0x400000ULL, nodes);
     verify_tree_recursive(fs, disk, fs.chunk_tree_logical, 0, check_dup,
                           0x200000ULL, 0x200000ULL, 0x600000ULL, 0x400000ULL, nodes);
@@ -409,6 +415,42 @@ void test_compat_ro_fallback() {
     btrfs::BtrfsInode out{};
     CHECK(!fs.create_entry(fs.root_inode.ino, "denied.txt", 10, 0100644u, 0, 0, &out));
     std::printf("[PASS] compat_ro read-only fallback\n");
+}
+
+// Volumes that a change would damage
+void test_refused_volumes() {
+    ImageCfg snapshot{}, damaged{}, log{};
+    snapshot.fs_tree_refs = 2;
+    damaged.fs_tree_known = false;
+    log.log_root = 0x300000;
+    const std::pair<const ImageCfg*, const char*> cases[] = {{&snapshot, "snapshot"}, {&damaged, "missing"}, {&log, "log tree"}};
+    for (const auto& [cfg, reason] : cases) {
+        RamDisk disk;
+        format_btrfs(disk, *cfg);
+        const std::vector<uint8_t> before = disk.data;
+        btrfs::BtrfsFs fs{};
+        fs.io = make_io(disk, true);
+        CHECK(fs.probe_and_mount(true) && fs.read_only);
+        CHECK(disk.last_log.find(reason) != std::string::npos);
+        CHECK(!fs.create_entry(fs.root_inode.ino, "denied", 6, 0100644u, 0, 0, nullptr) && disk.data == before);
+    }
+    std::printf("[PASS] read only with snapshots, a damaged extent tree or a log tree\n");
+}
+
+// A drive that fails in a transaction: the volume is as before it.
+void test_failed_transaction() {
+    RamDisk disk;
+    format_btrfs(disk, ImageCfg{});
+    btrfs::BtrfsFs fs{};
+    fs.io = make_io(disk, true);
+    CHECK(fs.probe_and_mount(true) && fs.create_entry(fs.root_inode.ino, "kept", 4, 0100644u, 0, 0, nullptr) && fs.commit_transaction());
+    CHECK(fs.create_entry(fs.root_inode.ino, "lost", 4, 0100644u, 0, 0, nullptr));
+    fs.io.sync = [](void*) { return false; };
+    CHECK(!fs.commit_transaction() && fs.aborted && fs.read_only && !fs.commit_transaction());
+    btrfs::BtrfsInode n{};
+    CHECK(fs.resolve_path("kept", 4, &n) && !fs.resolve_path("lost", 4, &n));
+    verify_all_trees(fs, disk, false);
+    std::printf("[PASS] failed transaction\n");
 }
 
 void test_full_rw_crc32c_and_splits() {
@@ -627,6 +669,8 @@ void test_xxh64_dup_metadata() {
 int main() {
     test_multidevice_rejected();
     test_compat_ro_fallback();
+    test_refused_volumes();
+    test_failed_transaction();
     test_full_rw_crc32c_and_splits();
     test_xxh64_dup_metadata();
     std::printf("ALL BTRFS TESTS PASSED\n");

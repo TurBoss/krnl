@@ -18,7 +18,7 @@ from pathlib import Path
 
 users = importlib.import_module("test-users")
 links = importlib.import_module("test-readonly-links")
-PROGRAMS = ["find", "test", "wc", "sensors", "sleep", "cmp", "sync", "cp", "rmdir"]
+PROGRAMS = ["find", "test", "wc", "sensors", "sleep", "cmp", "sync", "cp", "rmdir", "dd", "grep"]
 
 
 # Names beyond ASCII, whose case Linux and the server have to see the same way. The line editor of the shell takes ASCII only.
@@ -77,11 +77,11 @@ def main():
         exfat.touch()
         os.truncate(exfat, 64 << 20)
         subprocess.run([users.tool("mkfs.exfat"), exfat], check=True, capture_output=True)
-        links.fill_with_linux(work, [("exfat", exfat)])
         btrfs = work / "btrfs.img"
         btrfs.touch()
         os.truncate(btrfs, 128 << 20)
         subprocess.run([users.tool("mkfs.btrfs"), "-q", "-O", "^free-space-tree,^block-group-tree", btrfs], check=True, capture_output=True)
+        links.fill_with_linux(work, [("exfat", exfat), ("btrfs", btrfs)])
         (tree / "names.sh").write_text(NAMES)
         g = users.Guest(users.make_disk(work / "users", {"root": "secret-root"}), users.free_port(), [fat, iso, exfat, btrfs],
                         ["-machine", "q35", "-fsdev", f"local,id=fs0,path={tree},security_model=none", "-device", "virtio-9p-pci,fsdev=fs0,mount_tag=host"])
@@ -107,6 +107,16 @@ def main():
             for at in ("/fat", "/exfat", "/btrfs", "/host", "/tmp", "/home"):
                 g.check_removal(at)
             g.check("sh /host/names.sh", True, "\n".join(["日本語 😀.txt", "text", "no second", "text", "Привет", "ПРИВЕТ"]))
+            # A file without a name while it is open, then extents that are split, trimmed and freed
+            g.check("exec 3> /btrfs/gone; echo one >&3; rm /btrfs/gone; echo two >&3; exec 3>&-; ls /btrfs/gone", False)
+            # Data that Linux shared between files
+            g.check("rm /btrfs/clones/0* /btrfs/clones/5[5-9] && ls /btrfs/clones | wc -l", True, "45")
+            g.check("echo changed | dd of=/btrfs/clones/10 bs=4096 seek=5 conv=notrunc 2> /dev/null; cmp /btrfs/clones/10 /btrfs/clones/11", False)
+            g.check("cmp /btrfs/clones/11 /btrfs/clones/54 && grep -c 0002559 /btrfs/clones/10 && grep changed /btrfs/clones/10", True, "changed")
+            g.check("mkdir /btrfs/many && cp /host/many/*17 /host/many/*27 /btrfs/many/ && ls /btrfs/many | wc -l", True, "14")
+            g.check("cp /boot/sh /btrfs/sh && cp /btrfs/sh /btrfs/copy && rm /btrfs/sh && cmp /boot/sh /btrfs/copy", True)
+            g.check("echo x | dd of=/btrfs/copy bs=4096 seek=2 conv=notrunc 2> /dev/null; rm /btrfs/many/*17; mv /btrfs/copy /btrfs/many/moved && ls /btrfs/many | wc -l",
+                    True, "8")
             g.check("sync; for i in fat exfat btrfs; do echo umount /$i > /proc/svc; done", True)
             # 255 bytes: the longest name
             g.check(f"mkdir /tmp/{'d' * 255} && ls -l /tmp | wc -l && test -d /tmp/{'d' * 255} && find /tmp -type d | wc -l", True, "2")
@@ -129,14 +139,13 @@ def main():
         finally:
             g.vm.kill()
             g.vm.wait()
-        # Not btrfs: its server leaves wrong back references in the extent tree after any change, says "btrfs check".
-        for image, program in ((fat, "fsck.fat"), (exfat, "fsck.exfat")):
-            r = subprocess.run([users.tool(program), "-n", image], capture_output=True, text=True)
+        for image, program, *how in ((fat, "fsck.fat", "-n"), (exfat, "fsck.exfat", "-n"), (btrfs, "btrfs", "check", "--readonly", "--check-data-csum")):
+            r = subprocess.run([users.tool(program), *how, image], capture_output=True, text=True)
             g.passed, g.failed = g.passed + (r.returncode == 0), g.failed + (r.returncode != 0)
             if r.returncode:
                 print(f"FAIL: {program}:\n{r.stdout[-1500:]}{r.stderr[-500:]}")
-        found = set(re.findall(r"^look: (.+)$", links.fill_with_linux(work, [("exfat", exfat)], "look"), re.M))
-        missing = {"Grüße €/", "ñandú", "ПРИВЕТ", "d/grün €", "a longer name than before", "other/moved/", "many/zz-directory/"} - found
+        found = set(re.findall(r"^look: (.+)$", links.fill_with_linux(work, [("exfat", exfat), ("btrfs", btrfs)], "look"), re.M))
+        missing = {"Grüße €/", "ñandú", "ПРИВЕТ", "d/grün €", "a longer name than before", "other/moved/", "many/zz-directory/", "many/moved", "clones/10"} - found
         ok = not missing and "ÉTÉ" not in found and len(found) > users.MANY
         g.passed, g.failed = g.passed + ok, g.failed + (not ok)
         if not ok:

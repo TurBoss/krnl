@@ -107,6 +107,22 @@ passphrase on the console and then mounts `/dev/mapper/<name>`; `blk-srv` needs 
 Tests: `scripts/test-luks.sh` (headers and keys on the host, against `cryptsetup`), `scripts/test-luks-guest.py` (volumes in a QEMU guest) and
 `scripts/test-crypto.cc`.
 
+## btrfs
+
+`mount /dev/blk0p1 /btrfs rw` changes files and directories in the top level tree of a volume on one device. Reading knows zlib and zstd;
+new data is not compressed. A volume is mounted read only, with the reason in the kernel log, if it has
+
+- a free space or block group tree, as `mkfs.btrfs` makes by default: use `mkfs.btrfs -O ^free-space-tree,^block-group-tree`,
+- a snapshot of the top level tree, a log tree to replay, or a feature newer than `no-holes`,
+- an extent tree without the blocks of the trees. Versions until 2026-12-23 left it so after any change: copy the files from such a volume
+  and make a new one.
+
+Each operation ends with a commit. A power cut leaves the volume as of the last commit, and so does an error in a transaction, which also makes
+the mount read only. The service uses the block groups that exist and does not add any: a new volume from `mkfs.btrfs` has 8 MiB for data
+until Linux has written more to it.
+
+`scripts/test-btrfs.sh` changes volumes of several formats at random, for `btrfs check` and `btrfs restore` to judge.
+
 ## exFAT
 
 The FAT service recognizes exFAT 1.x on a partition or a whole disk. Use

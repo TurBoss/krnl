@@ -161,11 +161,21 @@ void refresh_open_inodes(const btrfs::BtrfsInode& updated) {
     }
 }
 
+bool is_open(void* /*ctx*/, uint64_t ino) {
+    for (size_t i = 0; i < g_fids.size(); ++i) {
+        if (g_fids[i].used && !g_fids[i].is_ctl && g_fids[i].inode.ino == ino) return true;
+    }
+    return false;
+}
+
 void close_fid(btrfs::BtrfsFs& fs, uint32_t fid) {
     if (!g_fids.open(fid)) return;
-    const bool was_writable = g_fids[fid - 1u].writable && !g_fids[fid - 1u].is_ctl;
+    const OpenFid f = g_fids[fid - 1u];
     g_fids.close(fid);
-    if (was_writable && fs.dirty) (void)fs.commit_transaction();
+    if (f.is_ctl) return;
+    const bool was_dirty = fs.dirty;
+    if (!is_open(nullptr, f.inode.ino)) (void)fs.closed(f.inode.ino);
+    if (fs.dirty && (f.writable || !was_dirty)) (void)fs.commit_transaction();
 }
 
 int32_t file_control(Tree& tree, abi::IoRing& ring, const abi::IpcMsg& msg, abi::FileControl op) {
@@ -252,6 +262,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         blk_sync,
         blk_now_sec,
         blk_log,
+        is_open,
     };
 
     if (!fs.probe_and_mount(args.rw)) usr::exit(ring, 1);
@@ -506,6 +517,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         reply_status = abi::kErrNotEmpty;
                     } else if (!fs.unlink_in(w.dir, w.name, w.len) || !fs.commit_transaction()) {
                         reply_status = abi::kErrIo;
+                    } else if (fs.read_inode(w.node.ino, &w.node)) {
+                        refresh_open_inodes(w.node); // one link less
                     }
                 }
             }
@@ -537,6 +550,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (reply_status == abi::kErrOk &&
                         (!fs.rename_in(from.dir, from.name, from.len, to.dir, to.name, to.len) || !fs.commit_transaction()))
                         reply_status = abi::kErrIo;
+                    else if (reply_status == abi::kErrOk && to_found == abi::kErrOk && fs.read_inode(to.node.ino, &to.node))
+                        refresh_open_inodes(to.node);
                 }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kFileControl)) {

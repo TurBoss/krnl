@@ -8,9 +8,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/fs.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -30,7 +32,24 @@ static void put(const char* path, const char* text) {
     need(fd >= 0 && write(fd, text, strlen(text)) == (ssize_t)strlen(text) && close(fd) == 0, path);
 }
 
+// Files that share their data: with this many, not all references fit into the item of the extent.
+static void clone_files(void) {
+    char name[32];
+    int first = -1;
+    need(mkdir("clones", 0755) == 0, "clones");
+    for (int i = 0; i < 60; ++i) {
+        snprintf(name, sizeof(name), "clones/%02d", i);
+        const int fd = open(name, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        need(fd >= 0, name);
+        for (int n = 0; i == 0 && n < 10000; ++n) need(dprintf(fd, "%07d\n", n) == 8, name);
+        if (i == 0) first = fd;
+        else need(ioctl(fd, FICLONE, first) == 0 && close(fd) == 0, name);
+    }
+    close(first);
+}
+
 static void fill(const char* type) {
+    if (strcmp(type, "btrfs") == 0) return clone_files();
     char text[64], far[700] = "";
     const int links_too = strcmp(type, "exfat") != 0;
     snprintf(text, sizeof(text), "in %s\n", type);
