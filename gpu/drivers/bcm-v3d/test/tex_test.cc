@@ -90,6 +90,17 @@ static void test_tex_state() {
         CHECK(p.get(134, 1) == s.level0_uif && p.get(107, 1) == s.level0_uif);
     }
     CHECK(!tex::format(abi::PipeFmt::kB5G5R5A1Unorm).ok());
+    // The stencil view of D24S8: RGBA8UI with only its low byte in R
+    P::Texture z;
+    z.fmt = abi::PipeFmt::kZ24UnormS8Uint, z.width = z.height = 64, z.stencil = true;
+    Layout l;
+    tex::State s;
+    CHECK(tex_layout(42, z, l) && tex_state(42, z, l, 0x400000, s));
+    CHECK(s.type == 101 && s.swz[0] == tex::kR && s.swz[1] == tex::kZero && s.swz[2] == tex::kZero && s.swz[3] == tex::kOne);
+    z.stencil = false;
+    CHECK(tex_state(42, z, l, 0x400000, s) && s.type == 24);
+    z.fmt = abi::PipeFmt::kZ32FloatS8X24Uint, z.stencil = true;
+    CHECK(!tex::view_format(z.fmt, true).ok());
 }
 
 static void test_sampler() {

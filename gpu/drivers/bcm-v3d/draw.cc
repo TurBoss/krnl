@@ -206,7 +206,7 @@ uint8_t tex16_units(const P::State& st, uint32_t stage) {
     uint8_t m = 0;
     for (uint32_t i = 0; i < 8; ++i) {
         const P::TexBinding& tb = st.tex[stage][i];
-        if (tb.bound() && tex::format(tb.tex.fmt).return_bits == 16) m |= static_cast<uint8_t>(1u << i);
+        if (tb.bound() && tex::view_format(tb.tex.fmt, tb.tex.stencil).return_bits == 16) m |= static_cast<uint8_t>(1u << i);
     }
     return m;
 }

@@ -105,6 +105,12 @@ constexpr Format format(abi::PipeFmt p) {
 }
 
 // The format's channels after the view's swizzle (abi kPipeSwz*)
+// What the TMU reads of a texture view: the stencil view of D24S8 reads its low byte, the stencil (Mesa S8X24_UINT)
+inline Format view_format(abi::PipeFmt fmt, bool stencil) {
+    if (!stencil) return format(fmt);
+    return fmt == abi::PipeFmt::kZ24UnormS8Uint ? make(101, kR, kZero, kZero, kOne, 16, 0, false) : Format{};
+}
+
 inline void view_swizzle(const Format& f, const uint8_t view[4], uint8_t out[4]) {
     for (uint32_t i = 0; i < 4; ++i)
         out[i] = view[i] <= abi::kPipeSwzA ? f.swz[view[i]] : view[i] == abi::kPipeSwz1 ? uint8_t{kOne} : uint8_t{kZero};

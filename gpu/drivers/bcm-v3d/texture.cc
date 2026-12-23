@@ -88,7 +88,7 @@ bool tex_copy(const Layout& l, uint8_t* tiled, uint32_t level, uint32_t layer, u
 }
 
 bool tex_state(uint32_t ver, const P::Texture& t, const Layout& l, uint32_t base, tex::State& s) {
-    const tex::Format f = tex::format(t.fmt);
+    const tex::Format f = tex::view_format(t.fmt, t.stencil);
     if (!f.ok() || (base & 63u)) return false;
     s = {};
     s.base = base;
@@ -128,7 +128,7 @@ void sampler(uint32_t ver, const P::Sampler& in, const P::Texture& t, tex::Sampl
         s.aniso = true;
         s.max_aniso = in.max_aniso > 8 ? 3u : in.max_aniso > 4 ? 2u : in.max_aniso > 2 ? 1u : 0u;
     }
-    border(ver, t.fmt, in.border, s);
+    border(ver, t.stencil ? abi::PipeFmt::kR8Uint : t.fmt, in.border, s);
 }
 
 } // namespace fb::v3d
