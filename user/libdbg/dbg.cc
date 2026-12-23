@@ -112,7 +112,7 @@ void Session::restore(Process& in) {
 int32_t Session::set_break(uint64_t addr) {
     if (has_break(addr)) return abi::kErrExists;
     if (addr % kInsnAlign != 0) return abi::kErrInval;
-#if defined(__mips__)
+#if defined(__mips__) || defined(__i860__)
     // In a delay slot the CPU reports the branch, and cannot continue in between.
     uint8_t before[4];
     constexpr uint64_t kNoRegs[32]{};
@@ -205,7 +205,7 @@ bool Session::program_break(uint64_t pc) {
 // its store-conditional would cancel the reservation again and again, so these count as one.
 bool Session::plan(uint32_t tid, uint64_t pc, usr::Vec<uint64_t>& stops) {
     uint64_t numbers[32]{};
-#if defined(__riscv) || defined(__mips__) || defined(__sparc__)
+#if defined(__riscv) || defined(__mips__) || defined(__sparc__) || defined(__i860__)
     usr::Vec<abi::DebugReg> r;
     if (regs(tid, r) < 0) return false;
 #if defined(__riscv)
@@ -214,6 +214,9 @@ bool Session::plan(uint32_t tid, uint64_t pc, usr::Vec<uint64_t>& stops) {
 #elif defined(__mips__)
     static constexpr const char* kNames[] = {"", "at", "v0", "v1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "t0", "t1", "t2", "t3",
                                              "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "t8", "t9", "k0", "k1", "gp", "sp", "s8", "ra"};
+#elif defined(__i860__)
+    static constexpr const char* kNames[] = {"", "r1", "sp", "fp", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+                                             "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25", "r26", "r27", "r28", "r29", "r30", "r31"};
 #else
     static constexpr const char* kNames[] = {"npc"};
 #endif

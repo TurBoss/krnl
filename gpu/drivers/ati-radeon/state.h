@@ -84,6 +84,7 @@ inline uint32_t tx_format(PipeFmt f) {
     case PipeFmt::kB5G6R5Unorm: return 4u; // alpha reads one
     case PipeFmt::kB4G4R4A4Unorm: return 5u | kAlphaInMap;
     case PipeFmt::kB5G5R5A1Unorm: return 3u | kAlphaInMap;
+    case PipeFmt::kB2G3R3Unorm: return 2u; // UNVERIFIED: Mesa radeon/server/radeon_reg.h:1263 RGB332, no Mesa driver samples it
     case PipeFmt::kBc1Unorm: return 12u | kAlphaInMap;
     case PipeFmt::kBc2Unorm: return 14u | kAlphaInMap;
     case PipeFmt::kBc3Unorm: return 15u | kAlphaInMap;

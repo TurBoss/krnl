@@ -608,7 +608,7 @@ uintptr_t make_tls(uintptr_t at) {
     at = (at + kTlsAlign - 1) & ~(kTlsAlign - 1);
     const size_t image = (__tdata_start && __tdata_end) ? static_cast<size_t>(__tdata_end - __tdata_start) : 0u;
     const size_t all = (__tdata_start && __tbss_end) ? static_cast<size_t>(__tbss_end - __tdata_start) : 0u;
-#if defined(__i386__) || defined(__x86_64__) || defined(__sparc__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__sparc__) || defined(__i860__)
     const uintptr_t data = at, tp = at + ((all + kTlsAlign - 1) & ~(kTlsAlign - 1));
     *reinterpret_cast<uintptr_t*>(tp) = tp; // read through the segment on x86
 #elif defined(__aarch64__) || defined(__arm__) || defined(__ia64__) || defined(__hppa__)

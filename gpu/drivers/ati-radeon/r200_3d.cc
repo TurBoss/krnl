@@ -187,7 +187,7 @@ void r200_pipe_caps(FbDev*, abi::PipeCaps& c) {
 
 uint32_t r200_pipe_fmt_caps(FbDev*, PipeFmt f) {
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u; // the CPU reads vertices
-    if (R::sampled_fmt(f)) c |= abi::kFmtCapFilter;
+    if (R::sampled_fmt(f)) c |= abi::kFmtCapFilter | (pipe::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
     if (R::color_format(f)) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
     return f == PipeFmt::kZ16Unorm || f == PipeFmt::kZ24UnormS8Uint ? c | abi::kFmtCapRender : c;
 }

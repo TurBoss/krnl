@@ -304,7 +304,7 @@ struct Card {
     uint64_t content(uint32_t u) {
         const Tmu& t = tmu[u];
         const uint32_t fmt = t.format & 31;
-        const uint32_t bits = fmt == 6 || fmt == 22 ? 32 : fmt == 12 ? 4 : fmt >= 14 ? 8 : 16, n = (t.rect ? (t.pitch + 32) * static_cast<uint32_t>(t.h) : static_cast<uint32_t>(t.w * t.h) * bits / 8) & ~3u;
+        const uint32_t bits = fmt == 6 || fmt == 22 ? 32 : fmt == 12 ? 4 : fmt >= 14 || fmt == 2 ? 8 : 16, n = (t.rect ? (t.pitch + 32) * static_cast<uint32_t>(t.h) : static_cast<uint32_t>(t.w * t.h) * bits / 8) & ~3u;
         uint64_t h = 1469598103934665603ull;
         for (uint32_t i = 0; i < n; i += 4) h = (h ^ load(int64_t{t.offset} + i, 4)) * 1099511628211ull;
         return h | 1;
@@ -625,7 +625,7 @@ struct Card {
         x = wrap(x, w, t.filter >> 23 & 7), y = wrap(y, h, t.filter >> 27 & 7);
         if (x < 0 || y < 0 || x >= w || y >= h) return unpack(t.border);
         const bool block = fmt >= 12 && fmt <= 15;
-        const uint32_t n = fmt == 6 || fmt == 22 ? 4 : fmt == 12 ? 8 : block ? 16 : 2;
+        const uint32_t n = fmt == 6 || fmt == 22 ? 4 : fmt == 12 ? 8 : block ? 16 : fmt == 2 ? 1 : 2;
         auto pitch = [&](uint32_t l) {
             const uint32_t lw = static_cast<uint32_t>(std::max(t.w >> l, 1));
             return t.rect ? t.pitch + 32 : ((block ? (lw + 3) / 4 : lw) * n + 31) & ~31u;
@@ -644,6 +644,7 @@ struct Card {
             case 5: c = {{f(8, 4), f(4, 4), f(0, 4), f(12, 4)}}; break;
             case 4: c = {{f(11, 5), f(5, 6), f(0, 5), 1}}; break;
             case 3: c = {{f(10, 5), f(5, 5), f(0, 5), f(15, 1)}}; break;
+            case 2: c = {{f(5, 3), f(2, 3), f(0, 2), 1}}; break;
             default: return fail("texture format %u", fmt), unpack(0);
             }
             alpha = c.c[3];
@@ -698,9 +699,9 @@ struct Card {
         const auto raw = static_cast<int8_t>(t.filter >> 8 & 255);
         const double bias = r200() ? (static_cast<int32_t>(t.format_x) >> 19) / 256.0 : raw / (raw < 0 ? 127.5 : 31.875);
         if (r200() && (t.filter & 0x7f00u)) fail("TXFILTER %x", t.filter);
-        // the R200 minifies above 0 with every filter, as Direct3D 8 (no document has it; the R100 model keeps GL's 0.5)
-        const double lod = std::log2(std::max(rho, 1e-9)) + bias, thres = mag && min >= 2 && !(min & 1) && !r200() ? 0.5 : 0.0;
-        if (lod <= thres) return plane(u, at, 0, s, v, mag);
+        // minification above 0 with every filter, as GL 4.6 and Direct3D; no document gives the R100/R200 switch point
+        const double lod = std::log2(std::max(rho, 1e-9)) + bias;
+        if (lod <= 0.0) return plane(u, at, 0, s, v, mag);
         if (min < 2) return plane(u, at, 0, s, v, min & 1);
         const double l = std::min(lod, double(last));
         if (!(min & 4)) return plane(u, at, static_cast<uint32_t>(std::min(std::ceil(l + 0.5) - 1, double(last))), s, v, min & 1);

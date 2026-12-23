@@ -1,0 +1,49 @@
+From b7a44a11fa7d3077b6485a93eba583a0418b1f8c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Ren=C3=A9=20Rebe?= <rene@exactco.de>
+Date: Wed, 23 Dec 2026 19:09:30 +0100
+Subject: [PATCH] i860: link a branch to an undefined weak symbol
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A call guarded by a test of the symbol's address failed to link when the
+program is more than 128 MB away from address 0:
+
+  relocation truncated to fit: R_860_PC26 against undefined symbol
+
+Such a branch is never taken. Let it continue after the branch
+instruction, and after its delay slot for br, call, bc.t and bnc.t.
+
+Signed-off-by: René Rebe <rene@exactco.de>
+---
+ bfd/elf32-i860.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/bfd/elf32-i860.c b/bfd/elf32-i860.c
+index 98a390ed397..6010a12eec3 100644
+--- a/bfd/elf32-i860.c
++++ b/bfd/elf32-i860.c
+@@ -2410,6 +2410,20 @@ i860_relocate_section (struct bfd_link_info *info, bfd *input_bfd,
+ 	  if (h != NULL && h->plt.offset != (bfd_vma) -1
+ 	      && htab->splt != NULL)
+ 	    relocation = (i860_section_addr (htab->splt) + h->plt.offset);
++	  else if (h != NULL && h->root.type == bfd_link_hash_undefweak)
++	    {
++	      /* A branch to an undefined weak symbol is never taken; address
++		 0 may be out of reach.  Continue after the branch, and after
++		 the delay slot of br, call, bc.t and bnc.t.  */
++	      bfd_vma insn = bfd_get_32 (input_bfd, contents + rel->r_offset);
++	      unsigned int op = insn >> 26;
++	      bool delayed = (op == 0x1a || op == 0x1b || op == 0x1d
++			      || op == 0x1f);
++
++	      relocation = (input_section->output_section->vma
++			    + input_section->output_offset + rel->r_offset
++			    + (delayed ? 8 : 4) - rel->r_addend);
++	    }
+ 	  r = elf32_i860_relocate_pc26 (input_bfd, input_section, rel,
+ 					contents, relocation);
+ 	  break;
+-- 
+2.54.0
+

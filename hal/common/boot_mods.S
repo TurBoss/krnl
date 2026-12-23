@@ -298,7 +298,7 @@ g_mod_nfs_srv_start:
     .incbin "nfs-srv.elf"
 g_mod_nfs_srv_end:
 
-#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(KRNL_COMPACT_BOOT_MODS)
+#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(__i860__) && !defined(KRNL_COMPACT_BOOT_MODS)
 .balign 16
 .global g_mod_btrfs_srv_start
 .global g_mod_btrfs_srv_end
@@ -393,7 +393,7 @@ g_mod_i2c_srv_start:
     .incbin "i2c-srv.elf"
 g_mod_i2c_srv_end:
 
-#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(KRNL_COMPACT_BOOT_MODS)
+#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(__i860__) && !defined(KRNL_COMPACT_BOOT_MODS)
 .balign 16
 .global g_mod_gpu_srv_start
 .global g_mod_gpu_srv_end
@@ -437,7 +437,7 @@ g_mod_tri3d_start:
     .incbin "tri3d.elf"
 g_mod_tri3d_end:
 
-#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(KRNL_COMPACT_BOOT_MODS)
+#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(__i860__) && !defined(KRNL_COMPACT_BOOT_MODS)
 .balign 16
 .global g_mod_gldemo_start
 .global g_mod_gldemo_end

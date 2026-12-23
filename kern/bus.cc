@@ -891,7 +891,7 @@ uint32_t platform_cap(uint32_t kind) {
         kind == abi::kPlatformStarFiveGmac)
         return kCapNet;
     if (kind == abi::kPlatformSunxiMmc || kind == abi::kPlatformSdhci || kind == abi::kPlatformDwMmc ||
-        kind == abi::kPlatformEspScsi)
+        kind == abi::kPlatformEspScsi || kind == abi::kPlatformMagicst2Scsi)
         return kCapBlk;
     if (kind == abi::kPlatformBcmI2c || kind == abi::kPlatformSunxiTwi ||
         kind == abi::kPlatformJh7110I2c)
