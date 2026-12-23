@@ -506,7 +506,7 @@ int main(int argc, char** argv) {
     for (const Cfg& c : kCfgs) {
         g_cfg = &c;
         test_model(), test_display(), test_screen_2d(rounds), test_flip(), test_cursor();
-        test_upload(), test_pictures(rounds), test_levels(), test_max_lod(), test_notes(), test_zstore(), test_dma(), test_lockup();
+        test_upload(), test_pictures(rounds), test_alpha_tie(), test_levels(), test_max_lod(), test_notes(), test_zstore(), test_dma(), test_lockup();
     }
     printf("VISFX TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
