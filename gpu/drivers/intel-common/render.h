@@ -515,7 +515,7 @@ bool open_store(Device& d, uint64_t va, uint64_t pitch, const void* data, uint32
 bool depth_supported(Device& d, const gpu::pipe::Surface& zs);
 uint8_t channel_select(uint8_t swizzle); // of a pipe texture, as in HwSurf::swizzle
 uint8_t channel_select(const Device& d, const gpu::pipe::Texture& t, uint32_t c); // also where its stencil is
-bool gather_surface(HwSurf& s); // Gfx7.5: changes the surface of a texture to what gather4 needs; false: nothing to change
+bool gather_surface(HwSurf& s); // Gfx7 and Gfx7.5: changes the surface of a texture to what gather4 needs; false: nothing to change
 Mem driver_alloc(Device& d, uint64_t bytes, bool cpu_visible = false);
 bool tex_supported(Device& d, const gpu::pipe::Texture& t);
 bool has_stencil(const gpu::pipe::Surface& zs);
