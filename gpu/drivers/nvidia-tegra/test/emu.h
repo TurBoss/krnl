@@ -19,7 +19,8 @@ using namespace fb::tegra;
 
 // Block addresses as the driver sees them (the model never dereferences them)
 constexpr uintptr_t kHost1x = 0x50000000, kCar = 0x60006000, kPmc = 0x7000e400, kMc = 0x7000f000;
-constexpr uint64_t kRamBase = 0x80000000u;
+// DRAM: Tegra30 at 2 GiB, Tegra20 at 0 (Linux tegra30-ouya.dts, tegra20.dtsi memory nodes)
+constexpr uint64_t kRamBaseT30 = 0x80000000u, kRamBaseT20 = 0;
 
 struct Gr3dWrite {
     uint32_t reg, value;
@@ -27,6 +28,7 @@ struct Gr3dWrite {
 
 struct Model {
     bool t30 = true;
+    uint64_t ram_base = kRamBaseT30;
     std::vector<uint8_t> ram;
     std::map<uintptr_t, uint32_t> regs;
     uint32_t syncpt[32] = {};
@@ -38,7 +40,8 @@ struct Model {
     uint64_t next_page = 0; // page allocator: from the top of RAM down
     uint32_t fills = 0, copies = 0;
 
-    explicit Model(size_t ram_bytes = 64u << 20, bool tegra30 = true) : t30(tegra30), ram(ram_bytes), next_page(ram_bytes) {}
+    explicit Model(size_t ram_bytes = 64u << 20, bool tegra30 = true)
+        : t30(tegra30), ram_base(tegra30 ? kRamBaseT30 : kRamBaseT20), ram(ram_bytes), next_page(ram_bytes) {}
 
     void fail(const std::string& e) {
         if (error.empty()) error = e;
@@ -46,18 +49,18 @@ struct Model {
 
     // System memory
     uint8_t* bus_ptr(uint64_t bus, uint32_t bytes) {
-        if (bus < kRamBase || bus - kRamBase + bytes > ram.size()) {
+        if (bus < ram_base || bus - ram_base + bytes > ram.size()) {
             fail("bus address out of RAM");
             return nullptr;
         }
-        return ram.data() + (bus - kRamBase);
+        return ram.data() + (bus - ram_base);
     }
     bool alloc_pages(uint32_t bytes, uint8_t*& cpu, uint64_t* bus) {
         const uint32_t pages = bytes / kPage;
         if (next_page < uint64_t{pages} * kPage) return false;
         next_page -= uint64_t{pages} * kPage;
         cpu = ram.data() + next_page;
-        for (uint32_t i = 0; i < pages; ++i) bus[i] = kRamBase + next_page + uint64_t{i} * kPage;
+        for (uint32_t i = 0; i < pages; ++i) bus[i] = ram_base + next_page + uint64_t{i} * kPage;
         return true;
     }
 

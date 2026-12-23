@@ -137,6 +137,7 @@ Soc soc_of(bool t30) {
 }
 
 constexpr uint32_t kVram = 16u << 20;
+bool g_t30 = true; // chip of the Rigs
 
 struct Rig {
     emu::Model m;
@@ -144,13 +145,14 @@ struct Rig {
     fb::FbDev fb;
     G3 g3;
     uint64_t next = 1u << 20; // vram offsets handed out by take()
-    Rig() : m(96u << 20, true) {
+    explicit Rig(bool t30 = g_t30) : m(96u << 20, t30) {
         emu::install(m);
-        drv.dev.soc = soc_of(true);
+        drv.dev.soc = soc_of(t30);
         drv.dev.host.base = emu::kHost1x;
         drv.dev.pages = emu::page_source(m);
         CHECK(drv.dev.mmu.init(drv.dev.soc, emu::table_alloc(m)) && device_init(drv.dev));
         CHECK(bo_alloc(drv.dev, kVram, drv.vram));
+        CHECK(t30 || (drv.vram.iova >= gart::kBase && drv.vram.iova - gart::kBase + kVram <= gart::kSize));
         fb.vram_bytes = kVram, fb.width = 640, fb.height = 480, fb.pitch = 2560;
         attach_2d(fb, drv);
         g_gr3d = Gr3d{};
@@ -271,7 +273,7 @@ bool logged(const emu::Model& m, const char* e) {
 
 void test_power() {
     {
-        // Tegra20: one partition without MC flush; the model's RAM lies above the GART limit, so no device here
+        // Tegra20: one partition without MC flush and no gr3d2 (the device tests run once per chip)
         emu::Model m(16u << 20, false);
         emu::install(m);
         Driver drv;
@@ -477,7 +479,7 @@ void test_first_job() {
     if (r.g3.draws.empty()) return;
     const std::vector<uint32_t>& g = r.g3.draws[0].regs;
     CHECK_EQ(g[0xe80], 0x0f00u);
-    CHECK_EQ(g[0xa07], 0x30u);
+    CHECK_EQ(g[0xa07], g_t30 ? 0x30u : 0x1ffu);
     CHECK_EQ(g[kDrawParams], draw_params(kIndexNone, true, kPrimTriangles));
     CHECK_EQ(g[kDrawPrimitives], 2u << 20);
     // 0xe27 = 2 right after every DRAW_PRIMITIVES
@@ -1031,19 +1033,23 @@ void test_logic_op() {
 
 int main() {
     test_power();
-    test_layouts();
-    test_descriptors();
-    test_rows();
-    test_first_job();
-    test_split_and_convert();
-    test_instancing();
-    test_depth_stencil();
-    test_textures();
-    test_fp_dma();
-    test_clear_and_layout();
-    test_fences_and_2d();
-    test_declines();
-    test_logic_op();
+    for (bool t30 : {true, false}) {
+        g_t30 = t30;
+        std::fprintf(stderr, "gr3d: Tegra%s\n", t30 ? "30" : "20");
+        test_layouts();
+        test_descriptors();
+        test_rows();
+        test_first_job();
+        test_split_and_convert();
+        test_instancing();
+        test_depth_stencil();
+        test_textures();
+        test_fp_dma();
+        test_clear_and_layout();
+        test_fences_and_2d();
+        test_declines();
+        test_logic_op();
+    }
     std::printf("gr3d: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
