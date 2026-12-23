@@ -6,6 +6,7 @@
 #include "common/klog.h"
 #include "common/lru_cache.h"
 #include "common/pci_client.h"
+#include "drivers/bcm-v3d/draw.h"
 #include "drivers/bcm-v3d/pipe.h"
 #include "drivers/bcm-v3d/selftest.h"
 #include "drivers/fb_drv.h"
@@ -67,6 +68,18 @@ void attach_bcm_v3d(abi::IoRing& ring, FbDev& display) {
     g_dev.ready = bring_up(ring, display, g_dev);
     // No 3D for the display unless the binner, renderer, MMU and interrupt path work
     if (g_dev.ready && !selftest(g_dev, g_pipe.queue)) g_dev.ready = false;
+    if (!g_dev.ready) return;
+    // Targets in display memory are only drawn with when the GPU reaches it (FbDev::fb_dma)
+    if (display.vram_bytes && !g_dev.display_bytes) {
+        fail(ring, "display memory not mapped: no 3D");
+        return;
+    }
+    attach_memory(display, g_dev);
+    attach_draw(display);
+    display.hw_3d_accel = display.hw_stencil = true;
+    display.pipe_tex_vram = true;    // server memory is out of the GPU's reach
+    display.pipe_native_only = true; // what the driver refuses is not drawn in software
+    display.hw_info = "bcm-v3d";
 }
 
 } // namespace fb
