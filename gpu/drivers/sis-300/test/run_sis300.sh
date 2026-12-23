@@ -5,6 +5,7 @@
 cd "$(dirname "$0")/../../../.." || exit 1
 mkdir -p objs/sis300-test
 . scripts/host-rivr.sh
+. scripts/host-objs.sh
 flags="-std=c++20 -O2 -g -Wall -Wextra -fno-rtti -Igpu/drivers/sis-300/test/shadow -Iinclude -Iuser -Igpu -Ii2c -I. -isystem rivr -isystem rivr/comp -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
 objs="" pids=""
 for f in gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/shader/spirv.cc gpu/core/shader/glsl/*.cc gpu/core/util/sw_pipe.cc gpu/core/util/sw_pipe_*.cc gpu/core/util/sw_tess.cc gpu/core/util/sw_tex.cc \
@@ -15,9 +16,8 @@ for f in gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc 
     objs="$objs $o"
     extra=""
     case "$f" in *sis300_test.cc) extra="-Wno-unused-function" ;; esac
-    # objects newer than all their sources and headers stay
-    if [ -f "$o" ] && [ -f "${o%.o}.d" ] && [ -z "$(find $(sed -e 's/^[^:]*://' -e 's/\\$//' "${o%.o}.d") -newer "$o" 2>/dev/null | head -1)" ]; then continue; fi
-    ${CXX:-g++} $flags $extra -MMD -c "$f" -o "$o" &
+    host_stale "$o" || continue
+    ${CXX:-g++} $flags $extra -MD -c "$f" -o "$o" &
     pids="$pids $!"
 done
 for p in $pids; do wait "$p" || exit 1; done
