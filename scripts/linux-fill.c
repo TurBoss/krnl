@@ -1,11 +1,13 @@
-// First process of a Linux guest: fills volumes with files and symbolic links, for scripts/test-readonly-links.py
+// First process of a Linux guest: fills volumes with files and symbolic links, for scripts/test-readonly-links.py and test-listings.py
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
-// The kernel command line names them as fill=<device>:<file system>, the modules are /0.ko, /1.ko, ...
+// The kernel command line names them as fill=<device>:<file system>, or as look=... to list the files on them; the modules are /0.ko, /1.ko, ...
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,6 +56,21 @@ static void fill(const char* type) {
     need(utimensat(AT_FDCWD, "d/f", times, 0) == 0, "time");
 }
 
+// Opens each file by its name, which the file system has to find, and prints it.
+static void look(char* path, size_t len) {
+    struct stat st;
+    if (stat(path, &st) != 0) return need(0, path);
+    if (len > 1) printf("look: %s%s\n", path + 2, S_ISDIR(st.st_mode) ? "/" : "");
+    DIR* const dir = S_ISDIR(st.st_mode) ? opendir(path) : NULL;
+    for (struct dirent* e; dir && (e = readdir(dir));) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        snprintf(path + len, PATH_MAX - len, "/%s", e->d_name);
+        look(path, strlen(path));
+        path[len] = '\0';
+    }
+    if (dir) closedir(dir);
+}
+
 int main(void) {
     char path[32], line[4096] = "";
     for (int i = 0; snprintf(path, sizeof(path), "/%d.ko", i), access(path, F_OK) == 0; ++i) {
@@ -67,12 +84,15 @@ int main(void) {
     need(fd >= 0 && read(fd, line, sizeof(line) - 1) > 0, "command line");
     for (char* word = strtok(line, " \n"); word; word = strtok(NULL, " \n")) {
         char* const type = strchr(word, ':');
-        if (strncmp(word, "fill=", 5) != 0 || !type) continue;
+        const int fills = strncmp(word, "fill=", 5) == 0;
+        if ((!fills && strncmp(word, "look=", 5) != 0) || !type) continue;
         *type = '\0';
         if (mount(word + 5, "/v", type + 1, 0, "") != 0) need(0, type + 1);
         else {
             need(chdir("/v") == 0, "chdir");
-            fill(type + 1);
+            char at[PATH_MAX] = ".";
+            if (fills) fill(type + 1);
+            else look(at, 1);
             need(chdir("/") == 0 && umount("/v") == 0, "umount");
         }
     }

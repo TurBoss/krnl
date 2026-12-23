@@ -118,22 +118,22 @@ chains and contiguous streams and returns zeros for uninitialized file data.
 For regular file writes, use `mount /dev/blk0p1 /sd rw` on a clean
 single-FAT volume with a contiguous allocation bitmap. The service supports
 overwrite, append and truncation, and creation, removal and rename of files
-and directories. New names have printable ASCII characters only; a file keeps
-its other name when it moves to another directory. The clusters of a removed
+and directories. Names are UTF-8 with up to 255 UTF-16 units; upper and lower
+case are the same as in the upper case table of the volume. If that table is
+damaged, new names can have ASCII characters only. The clusters of a removed
 file that is still open are free after its last close. A full directory grows
 by one cluster. A rename over an existing file reuses the entries of that file
 and needs no free space. Use
 `umount /sd` before disconnecting the device. The service sets the dirty
 flag before the first change and clears it after flushing on unmount.
 
-Volumes are limited to 32-bit counts of 512-byte blocks. Names are exposed
-as UTF-8 with case folding for ASCII letters only. The 32-bit file size
+Volumes are limited to 32-bit counts of 512-byte blocks. The 32-bit file size
 in StatInfo saturates at 4 GiB minus one byte. The read path uses 64-bit
 offsets. The generic service listing in `/proc/mounts` does not describe
 a volume's effective write permissions.
 
 To run the host tests for fragmented and contiguous files, partial reads,
-UTF-16 names, allocation, truncation, failed flushes, checksums and random
+UTF-16 names and their case, allocation, truncation, failed flushes, checksums and random
 changes of a directory tree, build and run the test from the repository root.
 
 ```sh

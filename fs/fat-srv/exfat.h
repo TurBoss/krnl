@@ -18,8 +18,50 @@ struct File {
     bool contiguous = false;
 };
 
+// A character whose upper case is another one, as the volume defines it
+struct Fold { uint16_t from, to; };
+
 struct Volume {
     uint32_t fat = 0, heap = 0, clusters = 0, sectors = 0, root = 0;
+    const Fold* folds = nullptr; // beyond ASCII, in order, by WritableVolume::read_folds()
+    uint32_t fold_count = 0;
+    bool has_folds = false;
+
+    uint16_t upper(uint16_t c) const {
+        if (c < 128) return c >= 'a' && c <= 'z' ? c - 32 : c;
+        uint32_t lo = 0, hi = fold_count;
+        while (lo < hi) {
+            const uint32_t mid = (lo + hi) / 2;
+            if (folds[mid].from < c) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo < fold_count && folds[lo].from == c ? folds[lo].to : c;
+    }
+
+    // Takes one character off UTF-8 text; false if that is not valid.
+    static bool take(const char*& p, const char* end, uint32_t& c) {
+        c = static_cast<uint8_t>(*p++);
+        if (c < 0x80) return true;
+        const int tail = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : 1;
+        if (c < 0xc2 || c > 0xf4 || end - p < tail) return false;
+        c &= 0x3fu >> tail;
+        for (int i = 0; i < tail; ++i) {
+            const uint8_t next = static_cast<uint8_t>(*p++);
+            if ((next & 0xc0) != 0x80) return false;
+            c = c << 6 | (next & 0x3fu);
+        }
+        return c >= (tail == 1 ? 0x80u : tail == 2 ? 0x800u : 0x10000u) && c <= 0x10ffff && (c < 0xd800 || c > 0xdfff);
+    }
+
+    bool same_name(const char* a, size_t alen, const char* b, size_t blen) const {
+        const char *const aend = a + alen, *const bend = b + blen;
+        while (a < aend && b < bend) {
+            uint32_t x, y;
+            if (!take(a, aend, x) || !take(b, bend, y)) return false;
+            if (x != y && (x > 0xffff || y > 0xffff || upper(x) != upper(y))) return false;
+        }
+        return a == aend && b == bend;
+    }
 
     bool contains(uint32_t c) const { return c >= 2 && c - 2 < clusters; }
     uint32_t sector(uint32_t c) const { return heap + (c - 2) * sectors; }

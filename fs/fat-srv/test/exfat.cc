@@ -145,6 +145,7 @@ struct Tree {
     Disk disk{std::vector<uint8_t>(64 * 512)};
     exfat::WritableVolume v;
     std::map<std::string, std::string> files;
+    std::vector<exfat::Fold> folds;
 
     Tree() {
         fixture(disk);
@@ -153,8 +154,31 @@ struct Tree {
         abi::wr_le32(primary + 20, 3);
         abi::wr_le64(primary + 24, 5);
         abi::wr_le32(disk.sec_get(24) + 12, 0xffffffff);
-        disk.sec_get(26)[0] = 0x2f;
+        disk.sec_get(26)[0] = 0x6f;
         assert(v.mount(disk, disk.sec_get(0)) && v.prepare(disk));
+        assert(!v.read_folds(disk, [](exfat::Fold) { return true; }));
+        // The upper case table in cluster 8: ASCII, Latin-1, and one far character
+        std::vector<uint16_t> table{0xffff, 97};
+        for (unsigned c = 'A'; c <= 'Z'; ++c) table.push_back(c);
+        table.insert(table.end(), {0xffff, 0xe0 - 0x7b});
+        for (unsigned c = 0xe0; c < 0xff; ++c) table.push_back(c == 0xf7 ? c : c - 32);
+        table.insert(table.end(), {0x178, 0xffff, 0xff41 - 0x100, 0xff21});
+        uint32_t sum = 0;
+        auto* at = disk.sec_get(31);
+        for (const uint16_t c : table) {
+            abi::wr_le16(at, c);
+            for (int i = 0; i < 2; ++i) sum = ((sum >> 1) | (sum << 31)) + *at++;
+        }
+        auto* entry = primary + 32;
+        entry[0] = 0x82;
+        abi::wr_le32(entry + 4, sum);
+        abi::wr_le32(entry + 20, 8);
+        abi::wr_le64(entry + 24, table.size() * 2);
+        abi::wr_le32(disk.sec_get(24) + 8 * 4, 0xffffffff);
+        assert(v.read_folds(disk, [&](exfat::Fold f) { return folds.push_back(f), true; }) && folds.size() == 32);
+        v.folds = folds.data();
+        v.fold_count = folds.size();
+        v.has_folds = true;
         files["/a\xf0\x9f\x98\x80"] = std::string(512, 'A') + "CCCCCCC" + std::string(281, '\0');
     }
 
@@ -205,7 +229,7 @@ struct Tree {
     void check() {
         std::map<std::string, std::string> seen;
         std::vector<bool> used(v.clusters + 2);
-        used[3] = true; // the bitmap itself
+        used[3] = used[8] = true; // the bitmap itself and the upper case table
         exfat::File root;
         root.first_clus = v.root;
         walk("", root, seen, used);
@@ -243,13 +267,28 @@ void tree(unsigned seed, unsigned (&done)[5]) {
     exfat::File f, dir;
     dir.first_clus = t.v.root;
     if (!seed) {
-        // A name of other characters can stay, but is not made.
         assert(!t.v.create(t.disk, dir, "d", 1, f, kStamp, true) && (f.attr & 16) && t.v.empty(t.disk, f));
         t.files["/d"] = "directory";
         assert(!t.rename("/" + emoji, "/d/" + emoji));
         t.check();
         assert(t.find("/d", f) && !t.v.empty(t.disk, f));
-        assert(t.rename("/d", "/" + emoji) == abi::kErrInval);
+        t.check();
+        auto same = [&](const char* a, const char* b) { return t.v.same_name(a, strlen(a), b, strlen(b)); };
+        assert(same("Gr\xc3\x9c\x4e \xe2\x82\xac", "gr\xc3\xbcn \xe2\x82\xac") && same("\xef\xbd\x81", "\xef\xbc\xa1") && same("\xc3\xbf", "\xc5\xb8"));
+        assert(!same("\xc3\xb7", "\xc3\x97") && !same("\xc3\xa4", "\xc3\xa4\xc3\xa4") && !same("\xf0\x9f\x98\x80", "\xf0\x9f\x98\x81"));
+        // Hash of "GR\u00dcN": as the specification computes it from the upper case
+        uint16_t hash = 0;
+        for (const unsigned c : {0x47u, 0u, 0x52u, 0u, 0xdcu, 0u, 0x4eu, 0u}) hash = static_cast<uint16_t>(((hash << 15) | (hash >> 1)) + c);
+        assert(!t.rename("/d", "/gr\xc3\xbcn") && t.find("/gr\xc3\xbcn", f));
+        exfat::WritableVolume::Set set;
+        assert(set.load(t.disk, t.v, f) && set.data[1][3] == 4 && abi::rd_le16(set.data[1] + 4) == hash);
+        // Truncated, overlong and surrogate characters; one more than 255 units
+        for (const std::string& bad : {std::string("\xc3"), std::string("a\xc0\xaf"), std::string("\xe0\x80\x80"), std::string("\xed\xa0\x80"),
+                                       std::string("\xf4\x90\x80\x80"), std::string("\x80"), std::string("a\x01"), std::string(256, 'x')})
+            assert(t.v.create(t.disk, dir, bad.data(), bad.size(), f, kStamp) == abi::kErrInval);
+        t.v.has_folds = false;
+        assert(t.v.create(t.disk, dir, "\xc3\xa4", 2, f, kStamp) == abi::kErrInval);
+        t.v.has_folds = true;
         t.check();
     }
     for (int step = 0; step < 1500; ++step) {
@@ -257,7 +296,10 @@ void tree(unsigned seed, unsigned (&done)[5]) {
         const std::string old = t.files.empty() ? "" : any();
         std::string in = random() % 3 && !old.empty() ? old : "";
         if (!in.empty() && t.files[in] != "directory") in = Tree::parent(in);
-        const std::string path = in + "/" + std::string(1 + random() % (random() % 4 ? 9 : 100), static_cast<char>('a' + random() % 3));
+        static const std::string kChars[] = {"a", "b", "\xc3\xa4", "\xe2\x82\xac", "\xf0\x9f\x98\x80"};
+        const std::string& one = kChars[random() % std::size(kChars)];
+        std::string path = in + "/";
+        for (unsigned n = 1 + random() % (random() % 4 ? 9 : 100); n; --n) path += one;
         const std::string name = Tree::leaf(path);
         const bool exists = t.files.count(path) != 0;
         const unsigned op = random() % 5;

@@ -4,12 +4,13 @@
 """Listings of directories with more names than fit into a page, on ext4, tmpfs, FAT, exFAT, plain ISO 9660 and 9P, and the
 reading of directories by libc. test-readonly-links.py does the same for the other file systems.
 
-Needs make INTERACTIVE=1, the ext2_* programs of test-users.py and those in PROGRAMS below, mkfs.fat, mkfs.exfat, mtools,
+Needs make INTERACTIVE=1, the ext2_* programs of test-users.py and those in PROGRAMS below, mkfs.fat, mkfs.exfat, btrfs-progs, mtools,
 genisoimage and the kernel of the host with its modules.
 usage: test-listings.py
 """
 import importlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,23 @@ from pathlib import Path
 users = importlib.import_module("test-users")
 links = importlib.import_module("test-readonly-links")
 PROGRAMS = ["find", "test", "wc", "sensors", "sleep", "cmp", "sync", "cp", "rmdir"]
+
+
+# Names beyond ASCII, whose case Linux and the server have to see the same way. The line editor of the shell takes ASCII only.
+NAMES = """set -e
+cd /exfat
+mkdir 'Grüße €'
+echo text > 'Grüße €/日本語 😀.txt'
+ls 'Grüße €'
+cat 'GRÜßE €/日本語 😀.TXT'
+mkdir 'grüßE €' 2> /dev/null || echo no second
+mv 'grüße €/日本語 😀.txt' ÉTÉ
+mv été ñandú
+echo Привет > Привет
+mv привет ПРИВЕТ
+cat Ñandú Привет
+ls | cat | while read name; do case $name in ПР*) echo $name;; esac; done
+"""
 
 
 def change_directories(g, at):
@@ -60,11 +78,16 @@ def main():
         os.truncate(exfat, 64 << 20)
         subprocess.run([users.tool("mkfs.exfat"), exfat], check=True, capture_output=True)
         links.fill_with_linux(work, [("exfat", exfat)])
-        g = users.Guest(users.make_disk(work / "users", {"root": "secret-root"}), users.free_port(), [fat, iso, exfat],
-                        ["-machine", "q35", "-fsdev", f"local,id=fs0,path={tree},security_model=none,readonly=on", "-device", "virtio-9p-pci,fsdev=fs0,mount_tag=host"])
+        btrfs = work / "btrfs.img"
+        btrfs.touch()
+        os.truncate(btrfs, 128 << 20)
+        subprocess.run([users.tool("mkfs.btrfs"), "-q", "-O", "^free-space-tree,^block-group-tree", btrfs], check=True, capture_output=True)
+        (tree / "names.sh").write_text(NAMES)
+        g = users.Guest(users.make_disk(work / "users", {"root": "secret-root"}), users.free_port(), [fat, iso, exfat, btrfs],
+                        ["-machine", "q35", "-fsdev", f"local,id=fs0,path={tree},security_model=none", "-device", "virtio-9p-pci,fsdev=fs0,mount_tag=host"])
         try:
             g.ready()
-            for i, (at, fstype) in enumerate([("/fat rw", "vfat"), ("/iso", "iso9660"), ("/exfat rw", "exfat")]):
+            for i, (at, fstype) in enumerate([("/fat rw", "vfat"), ("/iso", "iso9660"), ("/exfat rw", "exfat"), ("/btrfs rw", "btrfs")]):
                 g.check(f"echo 'mount /dev/blk{i + 1} {at}' > /proc/svc; cat /proc/mounts", True, f" {at.split()[0]} {fstype}")
             g.check("cat /fat/file /iso/file", True, "text")
             g.check_many("/fat/many")
@@ -81,7 +104,10 @@ def main():
             g.check("cp /host/many/*7 /exfat/ && cp /boot/sh /exfat/a-program && cmp /boot/sh /exfat/a-program && ls /exfat/*7 | wc -l", True, "70")
             for at in ("/fat", "/exfat"):
                 change_directories(g, at)
-            g.check("sync; echo umount /fat > /proc/svc; echo umount /exfat > /proc/svc", True)
+            for at in ("/fat", "/exfat", "/btrfs", "/host", "/tmp", "/home"):
+                g.check_removal(at)
+            g.check("sh /host/names.sh", True, "\n".join(["日本語 😀.txt", "text", "no second", "text", "Привет", "ПРИВЕТ"]))
+            g.check("sync; for i in fat exfat btrfs; do echo umount /$i > /proc/svc; done", True)
             # 255 bytes: the longest name
             g.check(f"mkdir /tmp/{'d' * 255} && ls -l /tmp | wc -l && test -d /tmp/{'d' * 255} && find /tmp -type d | wc -l", True, "2")
             for at in ("/many", "/tmp/many"):
@@ -103,11 +129,18 @@ def main():
         finally:
             g.vm.kill()
             g.vm.wait()
+        # Not btrfs: its server leaves wrong back references in the extent tree after any change, says "btrfs check".
         for image, program in ((fat, "fsck.fat"), (exfat, "fsck.exfat")):
             r = subprocess.run([users.tool(program), "-n", image], capture_output=True, text=True)
             g.passed, g.failed = g.passed + (r.returncode == 0), g.failed + (r.returncode != 0)
             if r.returncode:
                 print(f"FAIL: {program}:\n{r.stdout[-1500:]}{r.stderr[-500:]}")
+        found = set(re.findall(r"^look: (.+)$", links.fill_with_linux(work, [("exfat", exfat)], "look"), re.M))
+        missing = {"Grüße €/", "ñandú", "ПРИВЕТ", "d/grün €", "a longer name than before", "other/moved/", "many/zz-directory/"} - found
+        ok = not missing and "ÉTÉ" not in found and len(found) > users.MANY
+        g.passed, g.failed = g.passed + ok, g.failed + (not ok)
+        if not ok:
+            print(f"FAIL: Linux finds {len(found)} files, but not {missing}")
     print(f"test-listings: {g.passed} passed, {g.failed} failed")
     return g.failed != 0
 

@@ -8,6 +8,7 @@
 #include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/ring_client.h"
+#include "common/vec.h"
 #include "abi/endian.h"
 #include "exfat_write.h"
 
@@ -293,6 +294,13 @@ struct Fat32Fs {
         if (!__builtin_memcmp(bpb + 3, "EXFAT   ", 8)) {
             if (!ex.mount(*this, bpb)) return false;
             root_clus = ex.root;
+            // A damaged table leaves only names of ASCII to be made.
+            static usr::Vec<exfat::Fold> folds;
+            if (ex.read_folds(*this, [](exfat::Fold f) { return folds.push(f); })) {
+                ex.folds = folds.data();
+                ex.fold_count = static_cast<uint32_t>(folds.size());
+                ex.has_folds = true;
+            }
             return true;
         }
         const uint16_t bps = rd_le16(bpb + 11);
@@ -552,7 +560,7 @@ struct Fat32Fs {
             if (ex.fat) {
                 bool found = false;
                 ex.scan(*this, loc, [&](const exfat::Volume::Entry& e) {
-                    if (!name_eq_ci(e.name, e.used, rel + start, p - start)) return false;
+                    if (!ex.same_name(e.name, e.used, rel + start, p - start)) return false;
                     static_cast<exfat::File&>(loc) = e.file;
                     return found = true;
                 });

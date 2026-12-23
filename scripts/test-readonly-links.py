@@ -36,8 +36,9 @@ def modules_in_order(modules):
     return order
 
 
-def fill_with_linux(work, volumes):
-    root = work / "initramfs"
+def fill_with_linux(work, volumes, action="fill"):
+    """Fills the volumes, or with action "look" lists what Linux finds on them."""
+    root = work / f"initramfs-{action}"
     root.mkdir()
     subprocess.run(["cc", "-O1", "-static", "-o", root / "init", "scripts/linux-fill.c"], check=True)
     for i, module in enumerate(modules_in_order(MODULES)):
@@ -50,12 +51,13 @@ def fill_with_linux(work, volumes):
     line = "console=ttyS0 quiet panic=-1"
     for i, (fstype, image) in enumerate(volumes):
         args += ["-drive", f"file={image},format=raw,if=none,id=v{i}", "-device", f"virtio-blk-pci,drive=v{i}"]
-        line += f" fill=/dev/vd{'abcdef'[i]}:{fstype}"
+        line += f" {action}=/dev/vd{'abcdef'[i]}:{fstype}"
     if os.access("/dev/kvm", os.W_OK):
         args += ["-accel", "kvm", "-cpu", "host"]
     out = subprocess.run(args + ["-append", line], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60).stdout
     if "fill: done" not in out:
-        sys.exit(f"Linux did not fill the volumes:\n{out[-3000:]}")
+        sys.exit(f"Linux did not {action} the volumes:\n{out[-3000:]}")
+    return out
 
 
 def make_volumes(work):

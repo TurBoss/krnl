@@ -66,24 +66,58 @@ struct WritableVolume : Volume {
         return bit(disk, root) == 1;
     }
 
+    // The entry of an allocation bitmap or of the upper case table in the root directory
     template<class Disk>
-    bool count_free(Disk& disk, uint32_t& free) const {
-        const uint8_t* boot = disk.sec_get(0);
-        if (!boot) return false;
-        const unsigned active = boot[106] & 1u;
-        uint32_t start = 0;
+    bool system_entry(Disk& disk, uint8_t type, uint8_t flags, uint8_t out[32]) const {
         Cursor pos{sector(root), 0, false};
         for (uint32_t n = 0; n < (256u << 20) / 32; ++n) {
             const uint8_t* p = disk.sec_get(pos.sec);
-            if (!p || !p[pos.off]) break;
+            if (!p || !p[pos.off]) return false;
             p += pos.off;
-            if (p[0] == 0x81 && p[1] == active) {
-                if (abi::rd_le64(p + 24) < (uint64_t{clusters} + 7) / 8) return false;
-                start = abi::rd_le32(p + 20);
-                break;
+            if (p[0] == type && p[1] == flags) {
+                __builtin_memcpy(out, p, 32);
+                return true;
             }
-            if (!pos.step(disk, *this)) break;
+            if (!pos.step(disk, *this)) return false;
         }
+        return false;
+    }
+
+    // Reads the upper case table, in which 0xffff and a count stand for characters that stay.
+    // Its content counts only if this returns true: the checksum comes last.
+    template<class Disk, class Emit>
+    bool read_folds(Disk& disk, Emit emit) const {
+        uint8_t entry[32];
+        if (!system_entry(disk, 0x82, 0, entry)) return false;
+        uint32_t c = abi::rd_le32(entry + 20);
+        const uint64_t size = abi::rd_le64(entry + 24);
+        if (!size || size > 0x20000 || size % 2) return false;
+        uint32_t sum = 0, at = 0;
+        bool skip = false;
+        for (uint32_t i = 0; i < size; i += 2) {
+            const uint32_t in = i % (sectors * 512);
+            if (i && !in) c = next(disk, c, false);
+            const uint8_t* p = contains(c) ? disk.sec_get(sector(c) + in / 512) : nullptr;
+            if (!p) return false;
+            p += in % 512;
+            for (unsigned k = 0; k < 2; ++k) sum = ((sum >> 1) | (sum << 31)) + p[k];
+            const uint16_t to = abi::rd_le16(p);
+            if (skip) at += to, skip = false;
+            else if (to == 0xffff && at != 0xffff) skip = true;
+            else {
+                if (at > 0xffff || (at != to && at >= 128 && !emit(Fold{static_cast<uint16_t>(at), to}))) return false;
+                ++at;
+            }
+        }
+        return sum == abi::rd_le32(entry + 4);
+    }
+
+    template<class Disk>
+    bool count_free(Disk& disk, uint32_t& free) const {
+        const uint8_t* boot = disk.sec_get(0);
+        uint8_t entry[32];
+        if (!boot || !system_entry(disk, 0x81, boot[106] & 1u, entry) || abi::rd_le64(entry + 24) < (uint64_t{clusters} + 7) / 8) return false;
+        const uint32_t start = abi::rd_le32(entry + 20);
         free = 0;
         uint32_t c = start, remain = clusters;
         while (remain && contains(c)) {
@@ -261,19 +295,31 @@ struct WritableVolume : Volume {
     struct Set {
         uint8_t data[19][32]{};
 
-        void name(const char* text, size_t len) {
+        // False if a volume cannot have this name. Beyond ASCII its hash needs the upper case table.
+        bool name(const Volume& v, const char* text, size_t len) {
+            if (!len || text[len - 1] == '.' || text[len - 1] == ' ') return false;
             __builtin_memset(data[2], 0, sizeof(data) - sizeof(data[0]) * 2);
-            data[0][1] = 1 + (len + 14) / 15;
-            data[1][3] = len;
             uint16_t hash = 0;
-            for (size_t i = 0; i < len; ++i) {
-                const unsigned char c = text[i];
-                hash = add(add(hash, c >= 'a' && c <= 'z' ? c - 32 : c), 0);
-                auto* part = data[2 + i / 15];
+            unsigned n = 0;
+            auto put = [&](uint16_t c) {
+                if (n == 255) return false;
+                auto* part = data[2 + n / 15];
                 part[0] = 0xc1;
-                part[2 + 2 * (i % 15)] = c;
+                abi::wr_le16(part + 2 + 2 * (n++ % 15), c);
+                const uint16_t up = v.upper(c);
+                hash = add(add(hash, up & 0xff), up >> 8);
+                return true;
+            };
+            for (const char *p = text, *const end = text + len; p < end;) {
+                uint32_t c;
+                if (!Volume::take(p, end, c) || c < 32 || c == '"' || c == '*' || c == '/' || c == ':' || c == '<' || c == '>' || c == '?' ||
+                    c == '\\' || c == '|' || (c >= 128 && !v.has_folds)) return false;
+                if (c < 0x10000 ? !put(c) : !put(0xd800 + ((c - 0x10000) >> 10)) || !put(0xdc00 + (c & 0x3ff))) return false;
             }
+            data[0][1] = 1 + (n + 14) / 15;
+            data[1][3] = n;
             abi::wr_le16(data[1] + 4, hash);
+            return true;
         }
 
         template<class Disk>
@@ -356,17 +402,6 @@ struct WritableVolume : Volume {
         return !failed;
     }
 
-    // Names of printable ASCII: their upper case is known without the table of the volume.
-    static bool valid_name(const char* name, size_t len) {
-        if (!len || len > 255 || name[len - 1] == '.' || name[len - 1] == ' ') return false;
-        for (size_t i = 0; i < len; ++i) {
-            const unsigned char c = name[i];
-            if (c < 32 || c >= 127 || c == '"' || c == '*' || c == '/' || c == ':' || c == '<' ||
-                c == '>' || c == '?' || c == '\\' || c == '|') return false;
-        }
-        return true;
-    }
-
     int32_t error() const { return failed ? abi::kErrIo : abi::kErrNoMem; }
 
     // Finds room for n entries in a directory, which may grow for them.
@@ -397,16 +432,15 @@ struct WritableVolume : Volume {
     // A new file, or a directory with one cluster of free entries
     template<class Disk>
     int32_t create(Disk& disk, File& dir, const char* name, size_t len, File& f, uint32_t stamp, bool directory = false) {
-        if (!valid_name(name, len)) return abi::kErrInval;
-        if (dir.attr & 1) return abi::kErrPerm;
         Set set;
+        if (!set.name(*this, name, len)) return abi::kErrInval;
+        if (dir.attr & 1) return abi::kErrPerm;
         auto& data = set.data;
         data[0][0] = 0x85;
         data[0][4] = directory ? 16 : 32;
         abi::wr_le32(data[0] + 8, stamp);
         abi::wr_le32(data[0] + 16, stamp);
         data[1][0] = 0xc0;
-        set.name(name, len);
         File made;
         made.attr = data[0][4];
         if (!place(disk, dir, data[0][1] + 1u, made, stamp) || !mark(disk, true)) return error();
@@ -459,11 +493,10 @@ struct WritableVolume : Volume {
         Entry e;
         if (!from.load(disk, *this, src, e)) return abi::kErrIo;
         set = from;
-        // An unchanged name may have any characters.
+        // A name that stays needs no table.
         const bool same = e.used == len && !__builtin_memcmp(e.name, name, len);
-        if (!same && !valid_name(name, len)) return abi::kErrInval;
+        if (!same && !set.name(*this, name, len)) return abi::kErrInval;
         if (dir.attr & 1) return abi::kErrPerm;
-        if (!same) set.name(name, len);
         File at, moved = src;
         if (old) {
             Set was;
