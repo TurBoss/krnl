@@ -1248,10 +1248,10 @@ static void test_layout() {
         CHECK_EQ(L.surface_offset(0, 2), 12288u + 2 * 16384u);
         CHECK_EQ(L.meta_offset(0, 2), 8192u);
         CHECK_EQ(L.size, 61440u);
-        CHECK_EQ(L.base_align, 256u);
+        CHECK_EQ(L.base_align, 4096u);
     }
     {
-        // 3D: no UBWC, tiled levels use the power of two height, small slices keep the previous size
+        // 3D with mipmaps: no UBWC; slices stop shrinking once the pitch no longer halves
         Desc d;
         d.width = 32, d.height = 24, d.depth = 8, d.levels = 3, d.is_3d = true;
         CHECK(compute(d, L));
@@ -1259,12 +1259,20 @@ static void test_layout() {
         CHECK(L.levels[0].tile == Tile::kTiled && L.levels[1].tile == Tile::kTiled);
         CHECK(L.levels[2].tile == Tile::kLinear);
         CHECK_EQ(L.levels[0].size0, 8192u);
-        CHECK_EQ(L.levels[1].size0, 8192u);
+        CHECK_EQ(L.levels[1].size0, 4096u);
+        CHECK_EQ(L.min_slice, 4096u);
         CHECK_EQ(L.levels[1].offset, 65536u);
-        CHECK_EQ(L.levels[2].offset, 98304u);
+        CHECK_EQ(L.levels[2].size0, 4096u);
+        CHECK_EQ(L.levels[2].offset, 81920u);
         CHECK_EQ(L.levels[2].pitch, 256u);
-        CHECK_EQ(L.surface_offset(1, 3), 65536u + 3 * 8192u);
-        CHECK_EQ(L.size, 114688u);
+        CHECK_EQ(L.surface_offset(1, 3), 65536u + 3 * 4096u);
+        CHECK_EQ(L.size, 90112u);
+        // Without mipmaps 3D keeps UBWC, flags for every slice
+        d.levels = 1;
+        CHECK(compute(d, L));
+        CHECK(L.ubwc && L.levels[0].ubwc);
+        CHECK_EQ(L.meta_layer_stride, 4096u);
+        CHECK_EQ(L.levels[0].offset, 8u * 4096);
     }
     {
         // Imported linear buffer: 64 byte rows suffice, the offset counts into the size
@@ -1308,13 +1316,40 @@ static void test_layout() {
         CHECK_EQ(L.levels[0].pitch, 128u);
         CHECK_EQ(L.meta_block_w, 16u);
         CHECK_EQ(L.meta_block_h, 8u);
-        CHECK_EQ(L.base_align, 128u);
+        CHECK_EQ(L.base_align, 4096u);
         CHECK_EQ(L.levels[0].size0, 128u * 64);
     }
     {
+        // Three channel formats: linear, pitch aligned as for four channels
         Desc d;
-        d.cpp = 3;
+        d.cpp = 3, d.width = 100;
+        CHECK(compute(d, L));
+        CHECK(L.levels[0].tile == Tile::kLinear && !L.ubwc);
+        CHECK_EQ(L.levels[0].pitch, 512u);
+        d.cpp = 0;
         CHECK(!compute(d, L));
+        // Narrow surfaces are linear without UBWC, unless shared with UBWC
+        d = Desc{};
+        d.width = 8, d.height = 64;
+        CHECK(compute(d, L));
+        CHECK(!L.ubwc && L.levels[0].tile == Tile::kLinear);
+        d.force_ubwc = true;
+        CHECK(compute(d, L));
+        CHECK(L.ubwc && L.levels[0].tile == Tile::kTiled);
+        d.cpp = 16, d.samples = 4;
+        CHECK(!compute(d, L));
+        // UBWC mips: small linear levels have no flags
+        d = Desc{};
+        d.width = d.height = 64, d.levels = 7;
+        CHECK(compute(d, L));
+        CHECK(L.levels[2].ubwc && !L.levels[3].ubwc && L.levels[3].tile == Tile::kLinear);
+        CHECK_EQ(L.levels[3].meta_size, 0u);
+        // 16 bit MSAA has its own flag blocks
+        uint32_t bw = 0, bh = 0;
+        CHECK(ubwc_block(2, 4, false, bw, bh) && bw == 4 && bh == 4);
+        CHECK(ubwc_block(1, 8, false, bw, bh) && bw == 4 && bh == 2);
+        CHECK(ubwc_block(4, 4, false, bw, bh) && bw == 4 && bh == 4);
+        CHECK(!ubwc_block(16, 4, false, bw, bh));
         d = Desc{};
         d.width = d.height = 64, d.levels = 8;
         CHECK(!compute(d, L));
