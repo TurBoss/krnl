@@ -89,6 +89,8 @@ int32_t spawn_with_caps(abi::IoRing& ring, const char* name, uint32_t caps, uint
     return usr::ring_call(ring, sq);
 }
 
+int32_t spawn_daemon(abi::IoRing& ring, const ManagedSvc& d, uint32_t op_flags);
+
 // The known task in /proc/ps ("#<id> <name> <state> ..."), or one of that name, which has not exited; otherwise -1.
 // A program from a file has another name there.
 int32_t find_live_pid(abi::IoRing& ring, const char* name, int32_t known) {
@@ -164,7 +166,7 @@ void supervise_daemon(abi::IoRing& ring, ManagedSvc& d, uint32_t& restarts) {
     if (w == abi::kErrAgain || w < 0) return;
     d.pid = -1;
     if (w == 0 || d.gave_up || ++d.crash_count > kMaxCrashRestarts) return;
-    d.pid = spawn_with_caps(ring, d.name, d.caps, abi::kSpawnServer, d.args);
+    d.pid = spawn_daemon(ring, d, abi::kSpawnServer);
     ++restarts;
 }
 
@@ -201,7 +203,7 @@ bool file_exists(abi::IoRing& ring, const char* path) {
 }
 
 int32_t spawn_elf_daemon(abi::IoRing& ring, const char* path, uint32_t caps,
-                         const char* const* argv, size_t argc) {
+                         const char* const* argv, size_t argc, uint32_t op_flags = abi::kSpawnServer) {
     usr::Vec<char> elf;
     if (!usr::read_all(ring, path, elf) || elf.size() < 52u) return -1;
     // read_all appends a synthetic NUL byte; strip it for the exact ELF size.
@@ -214,10 +216,31 @@ int32_t spawn_elf_daemon(abi::IoRing& ring, const char* path, uint32_t caps,
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kSpawn, caps,
                                 reinterpret_cast<uintptr_t>(elf.data()),
                                 static_cast<uint32_t>(elf_len),
-                                abi::kSpawnElfBuf | abi::kSpawnArgv | abi::kSpawnServer, 10);
+                                abi::kSpawnElfBuf | abi::kSpawnArgv | op_flags, 10);
     sq.aux[0] = reinterpret_cast<uintptr_t>(args.data());
     sq.aux[1] = static_cast<uint64_t>(args.size());
     return usr::ring_call(ring, sq);
+}
+
+// A daemon that the boot image does not hold starts from the bin directory of the root file system.
+int32_t spawn_daemon(abi::IoRing& ring, const ManagedSvc& d, uint32_t op_flags) {
+    const int32_t pid = spawn_with_caps(ring, d.name, d.caps, op_flags, d.args);
+    if (pid >= 0) return pid;
+    usr::Vec<char> words;
+    usr::Vec<const char*> argv;
+    const size_t name_len = usr::cstr_len(d.name), args_len = d.args ? usr::cstr_len(d.args) : 0u;
+    if (!words.append(d.name, name_len + 1u) || (args_len && !words.append(d.args, args_len + 1u))) return pid;
+    for (size_t i = 0; i < words.size(); ++i) {
+        if (words[i] == ' ') words[i] = '\0';
+        else if (words[i] && (!i || !words[i - 1u]) && !argv.push(&words[i])) return pid;
+    }
+    static constexpr const char* kDirs[] = {"/bin/", "/ext2/bin/"};
+    for (const char* dir : kDirs) {
+        usr::Vec<char> path;
+        if (!path.append(dir, usr::cstr_len(dir)) || !path.append(d.name, name_len + 1u)) return pid;
+        if (file_exists(ring, path.data())) return spawn_elf_daemon(ring, path.data(), d.caps, argv.data(), argv.size(), op_flags);
+    }
+    return pid;
 }
 
 int32_t start_sshd(abi::IoRing& ring, bool ext2_is_root) {
@@ -694,7 +717,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         ManagedSvc& hid = daemons[5];
         ManagedSvc& gpu = daemons[6];
         if (hid.pid < 0) hid.pid = spawn_with_caps(ring, hid.name, hid.caps, abi::kSpawnServer);
-        gpu.pid = spawn_with_caps(ring, gpu.name, gpu.caps, abi::kSpawnServer);
+        gpu.pid = spawn_daemon(ring, gpu, abi::kSpawnServer);
         if (gpu.pid >= 0) wait_for_service(ring, "/dev/dri/card0", gpu.pid);
         if (!pine_graphical) {
             const int32_t dri_fd = usr::p9_open(ring, "/dev/dri/card0", abi::kOpenRead);
@@ -895,7 +918,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                          0, 0, abi::kWaitNoHang, 25));
                             }
                             const uint32_t fl = ((daemons[i].caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u;
-                            daemons[i].pid = spawn_with_caps(ring, daemons[i].name, daemons[i].caps, fl, daemons[i].args);
+                            daemons[i].pid = spawn_daemon(ring, daemons[i], fl);
                             daemons[i].gave_up = false;
                         }
                         break;
