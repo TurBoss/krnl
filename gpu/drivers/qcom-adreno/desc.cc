@@ -35,7 +35,9 @@ int32_t fixed8(float v, int32_t lo, int32_t hi) {
 } // namespace
 
 bool image(uint32_t d[kDwords], const layout::Layout& l, uint64_t iova, const View& v) {
-    const fmt::Info fi = fmt::info(v.format);
+    // Stencil of Z24S8: 8_8_8_8_UINT with the stencil byte swapped into X also when tiled (freedreno X24S8_UINT)
+    if (v.z24s8_stencil && v.format != abi::PipeFmt::kZ24UnormS8Uint) return false;
+    const fmt::Info fi = fmt::info(v.z24s8_stencil ? abi::PipeFmt::kR8G8B8A8Uint : v.format);
     if (!fi.cpp || fi.tex == fmt::kFmtNone || !v.levels || !v.layers || v.base_level + v.levels > l.levels.size())
         return false;
     if (v.type == Type::kBuffer || (v.type == Type::kCube && v.layers % 6) || iova % kBaseAlign) return false;
@@ -49,7 +51,7 @@ bool image(uint32_t d[kDwords], const layout::Layout& l, uint64_t iova, const Vi
 
     for (uint32_t i = 0; i < kDwords; ++i) d[i] = 0;
     const bool tiled = lv.tile == layout::Tile::kTiled;
-    const fmt::Swap swap = tiled ? fmt::Swap::kWzyx : fi.swap;
+    const fmt::Swap swap = v.z24s8_stencil ? fmt::Swap::kXyzw : tiled ? fmt::Swap::kWzyx : fi.swap;
     d[0] = uint32_t(lv.tile) | (fi.flags & fmt::kSrgb ? 1u << 2 : 0) | swizzle(fi, v.swiz) | (v.levels - 1) << 16 |
            log2_ceil(l.samples) << 20 | uint32_t(fi.tex) << 22 | uint32_t(swap) << 30;
     d[1] = width | height << 15;

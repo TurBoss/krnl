@@ -21,6 +21,7 @@ struct View {
     uint32_t base_layer = 0, layers = 1; // cube: six per cube
     fmt::Swiz swiz[4] = {fmt::kX, fmt::kY, fmt::kZ, fmt::kW};
     uint32_t min_lod_clamp = 0; // 8.8 fixed point
+    bool z24s8_stencil = false; // the stencil of a Z24S8 surface as uint in X (format: kZ24UnormS8Uint)
 };
 
 struct Sampler {

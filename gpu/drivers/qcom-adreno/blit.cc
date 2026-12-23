@@ -188,7 +188,7 @@ void end(pm4::Writer& o) {
 bool clear(pm4::Writer& o, const rt::Surface& s, const Rect& r, const uint32_t value[4], uint32_t aspects) {
     Target t;
     if (!r.w || !r.h || !target(s.format, t)) return false;
-    if (!surface_ok(s, s.format == abi::PipeFmt::kS8Uint ? 1 : fmt::info(s.format).cpp)) return false;
+    if (!surface_ok(s, fmt::info(s.format).cpp)) return false;
     const layout::Layout& l = *s.layout;
     if (uint64_t(r.x) + r.w > level_w(s) || uint64_t(r.y) + r.h > level_h(s)) return false;
     if ((uint64_t(r.x) + r.w) * l.samples > kMaxWidth || uint64_t(r.y) + r.h > kMaxWidth) return false;

@@ -23,6 +23,7 @@
 #include "drivers/qcom-adreno/tex.h"
 #include "drivers/qcom-adreno/mem.h"
 #include "drivers/qcom-adreno/prog.h"
+#include "drivers/qcom-adreno/surf.h"
 #include "drivers/qcom-adreno/desc.h"
 #include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/hfi.h"
@@ -2501,6 +2502,80 @@ static void test_prog() {
     CHECK(!prog::emit(o4, *a750, vs, fs, opt));
 }
 
+static void test_surf() {
+    using P = abi::PipeFmt;
+    using T = abi::PipeTexTarget;
+    gpu::pipe::Texture t;
+    t.fmt = P::kR8G8B8A8Unorm, t.target = T::k2DArray, t.width = 64, t.height = 64, t.depth = 3, t.levels = 2;
+    surf::Planes p;
+    CHECK(surf::planes(surf::shape(t), p));
+    layout::Desc ld;
+    ld.width = ld.height = 64, ld.layers = 3, ld.levels = 2;
+    layout::Layout ref;
+    CHECK(layout::compute(ld, ref));
+    CHECK_EQ(p.size, ref.size);
+    CHECK(p.main.ubwc && p.stencil_offset == 0);
+    // Scanout textures stay linear, storage images without UBWC
+    t.use = abi::kTexUseScanout;
+    CHECK(surf::planes(surf::shape(t), p));
+    CHECK(p.main.levels[0].tile == layout::Tile::kLinear && !p.main.ubwc);
+    t.use = abi::kTexUseStorage;
+    CHECK(surf::planes(surf::shape(t), p));
+    CHECK(p.main.levels[0].tile == layout::Tile::kTiled && !p.main.ubwc);
+    t.use = 0;
+    // Views: level range and layers
+    desc::View v;
+    bool sp = true;
+    t.base_level = 1, t.first_layer = 1, t.layers = 2;
+    CHECK(surf::view(t, v, sp));
+    CHECK(!sp && v.base_level == 1 && v.levels == 1 && v.base_layer == 1 && v.layers == 2 && v.type == desc::Type::k2d);
+    t.first_layer = 2;
+    CHECK(!surf::view(t, v, sp));
+    t.first_layer = 0, t.layers = 0, t.base_level = 0, t.max_level = 0;
+    CHECK(surf::view(t, v, sp));
+    CHECK(v.levels == 1 && v.layers == 3);
+    t.swizzle[0] = abi::kPipeSwzB, t.swizzle[3] = abi::kPipeSwz1;
+    CHECK(surf::view(t, v, sp));
+    CHECK(v.swiz[0] == fmt::kZ && v.swiz[3] == fmt::kOne);
+
+    // Z32F_S8: depth and a page aligned stencil plane
+    gpu::pipe::Texture z;
+    z.fmt = P::kZ32FloatS8X24Uint, z.width = 100, z.height = 50;
+    CHECK(surf::planes(surf::shape(z), p));
+    CHECK(p.stencil_offset && p.stencil_offset % surf::kAlign == 0 && p.stencil_offset >= p.main.size);
+    CHECK_EQ(p.size, p.stencil_offset + p.stencil.size);
+    CHECK_EQ(p.stencil.cpp, 1u);
+    z.stencil = true;
+    CHECK(surf::view(z, v, sp));
+    CHECK(sp && v.format == P::kS8Uint);
+    gpu::pipe::Surface zs;
+    zs.fmt = z.fmt, zs.tex_width = 100, zs.tex_height = 50;
+    rt::Surface rs;
+    CHECK(surf::target(zs, p, 0x100000, true, rs));
+    CHECK(rs.iova == 0x100000 + p.stencil_offset && rs.format == P::kS8Uint && rs.layout == &p.stencil);
+    CHECK(surf::target(zs, p, 0x100000, false, rs));
+    CHECK(rs.iova == 0x100000 && rs.format == P::kZ32Float);
+    zs.level = 1;
+    CHECK(!surf::target(zs, p, 0x100000, false, rs));
+
+    // Stencil of Z24S8: 8_8_8_8_UINT, swap XYZW
+    z.fmt = P::kZ24UnormS8Uint;
+    CHECK(surf::planes(surf::shape(z), p));
+    CHECK(surf::view(z, v, sp));
+    CHECK(!sp && v.z24s8_stencil);
+    uint32_t d[desc::kDwords];
+    CHECK(desc::image(d, p.main, 0x200000, v));
+    CHECK_EQ(d[0] >> 22 & 0xffu, uint32_t(fmt::info(P::kR8G8B8A8Uint).tex));
+    CHECK_EQ(d[0] >> 30, 3u);
+    z.fmt = P::kZ16Unorm;
+    CHECK(!surf::view(z, v, sp));
+    // Buffers and unknown formats have no driver layout
+    t.target = T::kBuffer;
+    CHECK(!surf::planes(surf::shape(t), p));
+    t.target = T::k2D, t.fmt = P::kNone;
+    CHECK(!surf::planes(surf::shape(t), p));
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -2523,6 +2598,7 @@ int main() {
     test_tex();
     test_mem();
     test_prog();
+    test_surf();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -85,12 +85,8 @@ Info info(abi::PipeFmt f) {
         case P::kZ16Unorm: return make(0x15, 2, kTR | kDepth);
         case P::kZ24UnormS8Uint: return make(0xa0, 4, kTR | kDepth | kStencil);
         case P::kZ32Float: return make(0x4a, 4, kTR | kDepth);
-        // Stencil view of Z24S8: four 8 bit integers in XYZW order put the stencil into X
-        case P::kS8Uint: {
-            Info i = make(0x33, 4, kTex, Swap::kXyzw);
-            i.swiz[1] = i.swiz[2] = kZero, i.swiz[3] = kOne;
-            return i;
-        }
+        // Separate stencil planes; the stencil of Z24S8 is sampled through desc::View::z24s8_stencil
+        case P::kS8Uint: return make(0x05, 1, kTR | kStencil);
 
         case P::kBc1Unorm: return block(0xb3, 8, 0);
         case P::kBc1Srgb: return block(0xb3, 8, kSrgb);
