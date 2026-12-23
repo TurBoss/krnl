@@ -33,6 +33,7 @@ start, so SMBus, CPU temperature and power counters have their drivers without a
 since `_PRT` is usually a method that returns other lines for the I/O APIC. An entry gives a line, or names an interrupt
 link (`PNP0C0F`). A link keeps the line of its `_CRS` when `_PRS` offers it; otherwise it gets the least used one
 through `_SRS`.
+The kernel itself does not touch the router: functions have the lines of the firmware until then, and without ACPI.
 
 The kernel takes the list with `kDevMapPciRoutes`. It knows no ACPI: an entry is bus, device, pin, line, trigger and
 polarity. Functions behind a bridge without entries use those of the bridge, with the pin rotated by the slot. Drivers

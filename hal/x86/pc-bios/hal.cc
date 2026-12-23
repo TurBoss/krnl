@@ -1439,26 +1439,6 @@ uint32_t pci_route_irq(uint8_t bus, uint8_t slot, uint8_t /*func*/, uint8_t pin,
     return hal::x86::pci_route_irq_acpi(g_acpi, pci_read32, irq_of_line, bus, slot, pin, legacy_irq);
 }
 
-uint32_t probe_virtio_pci_io(uint16_t target_device_id, uint32_t* out_irq) {
-    if (out_irq) *out_irq = 0;
-    for (uint8_t slot = 0; slot < 32; ++slot) {
-        const uint32_t id = pci_read32(0, slot, 0, 0x00);
-        const uint16_t vendor = static_cast<uint16_t>(id & 0xFFFFu);
-        const uint16_t device = static_cast<uint16_t>((id >> 16) & 0xFFFFu);
-        if (vendor == 0x1AF4u && device == target_device_id) {
-            const uint32_t bar0 = pci_read32(0, slot, 0, 0x10);
-            if ((bar0 & 1u) != 0) {
-                const uint32_t cmd = pci_read32(0, slot, 0, 0x04);
-                pci_write32(0, slot, 0, 0x04, (cmd | 0x05u) & ~(1u << 10)); // I/O Space + Bus Master + IRQ enable
-                const uint32_t irq_line = pci_read32(0, slot, 0, 0x3C) & 0xFFu;
-                if (out_irq && irq_line > 0 && irq_line < 16) *out_irq = irq_line;
-                return bar0 & ~3u;
-            }
-        }
-    }
-    return 0;
-}
-
 } // namespace
 
 void apply_fast_syscall_cpu(const Cpu& cpu) {
@@ -2298,8 +2278,6 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .vcpu_run = vcpu_run_op,
         .random = hal::x86::random_op,
     };
-
-    (void)&probe_virtio_pci_io;
 
     const bool vga_console = g_vbe_fb_phys == 0 && hal::cmdline_has(g_cmdline, "console=vga");
     const hal::BootInfo boot{

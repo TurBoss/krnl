@@ -2269,47 +2269,6 @@ uint32_t pci_route_irq(uint8_t bus, uint8_t slot, uint8_t /*func*/, uint8_t pin,
     return hal::x86::pci_route_irq_acpi(g_acpi, pci_read32, irq_of_line, bus, slot, pin, legacy_irq);
 }
 
-uint32_t probe_virtio_pci_io(uint16_t target_device_id, uint32_t* out_irq) {
-    if (out_irq) *out_irq = 0;
-    // Ensure PIIX3 PIRQ[A..D] routing (bus 0, dev 1, fn 0, reg 0x60) is enabled for 8259A PIC.
-    const uint32_t piix_id = pci_read32(0, 1, 0, 0x00);
-    if ((piix_id & 0xFFFFu) == 0x8086u) {
-        const uint32_t pirq = pci_read32(0, 1, 0, 0x60);
-        if ((pirq & 0x80808080u) != 0) {
-            pci_write32(0, 1, 0, 0x60, 0x0B0A0B0Au); // PIRQA=10, PIRQB=11, PIRQC=10, PIRQD=11
-            outb(0x4D1, static_cast<uint8_t>(inb(0x4D1) | 0x0Cu)); // Level-triggered IRQ 10 & 11
-        }
-    }
-    for (uint8_t slot = 0; slot < 32; ++slot) {
-        const uint32_t id = pci_read32(0, slot, 0, 0x00);
-        const uint16_t vendor = static_cast<uint16_t>(id & 0xFFFFu);
-        const uint16_t device = static_cast<uint16_t>((id >> 16) & 0xFFFFu);
-        if (vendor == 0x1AF4u && device == target_device_id) {
-            const uint32_t bar0 = pci_read32(0, slot, 0, 0x10);
-            if ((bar0 & 1u) != 0) {
-                const uint32_t cmd = pci_read32(0, slot, 0, 0x04);
-                pci_write32(0, slot, 0, 0x04, (cmd | 0x05u) & ~(1u << 10)); // I/O Space + Bus Master + IRQ enable
-                const uint32_t intr = pci_read32(0, slot, 0, 0x3C);
-                uint32_t irq_line = intr & 0xFFu;
-                const uint32_t pin = (intr >> 8) & 0xFFu;
-                if ((piix_id & 0xFFFFu) == 0x8086u && pin >= 1 && pin <= 4) {
-                    const uint32_t pirq_idx = (static_cast<uint32_t>(slot) + pin - 2u) & 3u;
-                    const uint32_t routed = (pci_read32(0, 1, 0, 0x60) >> (pirq_idx * 8u)) & 0x0Fu;
-                    if (routed > 0 && routed < 16) irq_line = routed;
-                }
-                if (out_irq && irq_line > 0 && irq_line < 16) {
-                    if (irq_line >= 8) {
-                        outb(0x4D1, static_cast<uint8_t>(inb(0x4D1) | (1u << (irq_line - 8))));
-                    }
-                    *out_irq = irq_line;
-                }
-                return bar0 & ~3u;
-            }
-        }
-    }
-    return 0;
-}
-
 uint32_t g_early_fb_x = 0;
 uint32_t g_early_fb_y = 0;
 bool g_early_fb_cleared = false;
@@ -2763,14 +2722,6 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .vcpu_run = vcpu_run_op,
         .random = hal::x86::random_op,
     };
-
-    // Ensure PIIX3 PIRQ[A..D] routing (bus 0, dev 1, fn 0, reg 0x60) is enabled for 8259A PIC.
-    const uint32_t piix_id = pci_read32(0, 1, 0, 0x00);
-    if ((piix_id & 0xFFFFu) == 0x8086u) {
-        pci_write32(0, 1, 0, 0x60, 0x0B0B0B0Bu);
-        outb(0x4D1, static_cast<uint8_t>(inb(0x4D1) | 0x08u));
-    }
-    (void)&probe_virtio_pci_io;
 
     const hal::BootInfo boot{
         .abi_version = hal::kAbiVersion,
